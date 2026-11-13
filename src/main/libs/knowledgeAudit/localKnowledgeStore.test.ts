@@ -130,6 +130,107 @@ describe('KnowledgeAuditStore', () => {
       expect(fetched?.status).toBe(KnowledgeAuditStatus.Uploaded);
     });
 
+    test('resetCloudBindings reverts uploaded jobs and clears the facts row binding', () => {
+      const uploaded = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'hash-a',
+        sourceType: 'manual',
+      });
+      const unrelated = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/b.md',
+        fileName: 'b.md',
+        fileHash: 'hash-b',
+        sourceType: 'manual',
+      });
+      const otherScope = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-b',
+        filePath: '/c.md',
+        fileName: 'c.md',
+        fileHash: 'hash-a',
+        sourceType: 'manual',
+      });
+      store.markUploaded(uploaded.jobId, 'doc-1');
+      store.markUploaded(unrelated.jobId, 'doc-other');
+      store.markUploaded(otherScope.jobId, 'doc-1');
+      store.saveLocalDocument({
+        fileId: uploaded.jobId,
+        ownerScope: 'user-a',
+        tenantId: 'tenant-1',
+        knowledgeBaseId: 'kb-1',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'hash-a',
+        title: 'a',
+        knowledge: knowledge(uploaded.jobId),
+        uploaded: true,
+        tianwenDocumentId: 'doc-1',
+        uploadedFileHash: 'hash-a',
+      });
+
+      const affected = store.resetCloudBindings('user-a', 'doc-1');
+
+      expect(affected.map((job) => job.jobId)).toEqual([uploaded.jobId]);
+      const reverted = store.getJob(uploaded.jobId);
+      expect(reverted?.uploaded).toBe(false);
+      expect(reverted?.tianwenDocumentId).toBeUndefined();
+      expect(reverted?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+      expect(reverted?.selected).toBe(true);
+      // 解除绑定不迁移到其他云文档或其他账号。
+      expect(store.getJob(unrelated.jobId)?.tianwenDocumentId).toBe('doc-other');
+      expect(store.getJob(otherScope.jobId)?.tianwenDocumentId).toBe('doc-1');
+      // 事实行只清云端三件套，检测事实（fileHash/claims）保留。
+      const facts = store.findHistoryDocumentByPath('user-a', '/a.md');
+      expect(facts?.uploaded).toBe(false);
+      expect(facts?.tianwenDocumentId).toBeUndefined();
+      expect(facts?.uploadedFileHash).toBeUndefined();
+      expect(facts?.fileHash).toBe('hash-a');
+      expect(facts?.knowledge.claims.length).toBe(1);
+    });
+
+    test('resetCloudBindings only clears the binding on dirty non-uploaded rows', () => {
+      const dirty = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'hash-a',
+        sourceType: 'manual',
+      });
+      // 非常规脏行：绑定了云文档但任务未处于 uploaded 终态。
+      store.markUploaded(dirty.jobId, 'doc-1');
+      store.updateJob(dirty.jobId, { status: KnowledgeAuditStatus.AwaitingReview });
+
+      const affected = store.resetCloudBindings('user-a', 'doc-1');
+
+      expect(affected.map((job) => job.jobId)).toEqual([dirty.jobId]);
+      const reverted = store.getJob(dirty.jobId);
+      expect(reverted?.uploaded).toBe(false);
+      expect(reverted?.tianwenDocumentId).toBeUndefined();
+      // 状态保持不变，不做无依据的转放行。
+      expect(reverted?.status).toBe(KnowledgeAuditStatus.AwaitingReview);
+    });
+
+    test('resetCloudBindings returns empty and touches nothing for an unknown document id', () => {
+      const job = store.createJob({
+        batchId: 'b1',
+        ownerScope: 'user-a',
+        filePath: '/a.md',
+        fileName: 'a.md',
+        fileHash: 'hash-a',
+        sourceType: 'manual',
+      });
+      store.markUploaded(job.jobId, 'doc-1');
+
+      expect(store.resetCloudBindings('user-a', 'doc-missing')).toEqual([]);
+      expect(store.getJob(job.jobId)?.tianwenDocumentId).toBe('doc-1');
+    });
+
     test('restores resumable jobs after restart', () => {
       for (const status of [
         KnowledgeAuditStatus.Pending,

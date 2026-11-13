@@ -26,6 +26,8 @@ import {
   type KnowledgeAuditSubmitBatchResponse,
   type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
+  type KnowledgeResetCloudBindingRequest,
+  type KnowledgeResetCloudBindingResponse,
   type KnowledgeStaleReuploadResponse,
   type KnowledgeStaleReuploadResultItem,
   KnowledgeStaleReuploadState,
@@ -799,6 +801,29 @@ export class KnowledgeAuditCoordinator {
     const uploaded = upload.results[0];
     if (uploaded?.ok) return { filePath, state: KnowledgeStaleReuploadState.Uploaded, ok: true };
     return fail(uploaded?.errorMessage ?? '上传失败');
+  }
+
+  /**
+   * 「删除解析」删云端成功后的本地配套：按云文档 id 清绑定，任务回可放行态，
+   * 相关本地记录（含共享同一份云文档的同内容兄弟记录）回落「未解析」、可再点「解析」。
+   * 云端可能已删成功但响应报错（404/超时），重置一律执行 —— 云端那份若还在，
+   * 列表刷新会按文件名重新配对回「已解析」，菜单可重试。
+   *
+   * 与 handleLocalDocumentRemoved 语义相反：这里不删任何事实与冲突关系 ——
+   * 删除解析只删云端那份解析，本地检查记录按语义保留。
+   */
+  resetCloudBinding(request: KnowledgeResetCloudBindingRequest): KnowledgeResetCloudBindingResponse {
+    const ownerScope = this.deps.getOwnerScope();
+    const affected = this.deps.store.resetCloudBindings(ownerScope, request.tianwenDocumentId);
+    for (const job of affected) {
+      this.emit(job.jobId, job.batchId, Status.ReadyForSelection);
+    }
+    if (affected.length > 0) {
+      console.log(
+        `[KnowledgeAudit] Cloud binding reset for a deleted document; ${affected.length} job(s) reverted to selectable`,
+      );
+    }
+    return { affectedJobs: affected.map((job) => job.jobId) };
   }
 
   // —— 批次执行（状态机 §12.1）——

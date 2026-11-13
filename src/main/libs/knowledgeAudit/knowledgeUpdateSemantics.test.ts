@@ -137,6 +137,50 @@ describe('document update semantics', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  test('deleting the parse only clears the cloud binding: the job returns to selectable and parses again without re-audit', async () => {
+    const original = '# 指南\n\n接口超时时间为60秒。';
+    const { batch } = await setup('del-parse.md', original);
+
+    // 同一云文档被第二条任务复用（409 收编/覆盖重传后的常态）：一并检验兄弟绑定同时回落。
+    const twin = store.createJob({
+      batchId: batch.batchId,
+      ownerScope: 'owner',
+      filePath: '/elsewhere/twin.md',
+      fileName: 'twin.md',
+      fileHash: 'irrelevant',
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    store.markUploaded(twin.jobId, 'cloud-1');
+
+    changed.mockClear();
+    const reset = coordinator.resetCloudBinding({ tianwenDocumentId: 'cloud-1' });
+    expect(reset.affectedJobs).toHaveLength(2);
+
+    for (const jobId of [batch.jobIds[0], twin.jobId]) {
+      const job = store.getJob(jobId);
+      expect(job?.uploaded).toBe(false);
+      expect(job?.tianwenDocumentId).toBeUndefined();
+      expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+      expect(job?.selected).toBe(true);
+    }
+    // 事实行只清云端三件套：检测事实（哈希）保留，不再标“不同步”。
+    const row = store.findHistoryDocumentByPath('owner', library.getState().documents[0].filePath);
+    expect(row?.uploaded).toBe(false);
+    expect(row?.tianwenDocumentId).toBeUndefined();
+    expect(row?.uploadedFileHash).toBeUndefined();
+    expect(row?.fileHash).toBe(sha256(original));
+    expect(isStale(row)).toBe(false);
+    // 状态变更广播（渲染层据此刷新任务与云列表）。
+    expect(changed).toHaveBeenCalled();
+
+    // 再点「解析」：任务在可放行态、哈希未变，直接上传成功并绑新云文档 —— 不重跑冲突检查。
+    upload.mockResolvedValueOnce({ success: true, documentId: 'cloud-9' });
+    const uploadedAgain = await coordinator.uploadSelected({ batchId: batch.batchId, fileIds: [batch.jobIds[0]] });
+    expect(uploadedAgain.results[0].ok).toBe(true);
+    expect(store.getJob(batch.jobIds[0])?.tianwenDocumentId).toBe('cloud-9');
+    expect(store.getJob(batch.jobIds[0])?.uploaded).toBe(true);
+  });
+
   test('agent update refreshes facts and only marks the document stale — cloud untouched until the user acts', async () => {
     const original = '# 指南\n\n接口超时时间为60秒。';
     const updated = '# 指南\n\n接口超时时间为120秒。';

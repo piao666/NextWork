@@ -79,7 +79,7 @@ export interface KnowledgeDocActions {
   onAccept: (docId: string) => void;
   onDeepProcess: (docId: string) => void;
   onOpenCloud: (doc: TianwenKbDocument) => void;
-  /** 删除解析（已解析条目的逃生舱）：天问端文档与解析结果 + 本地副本与冲突检查记录。 */
+  /** 删除解析（已解析条目的自救口）：只删天问端文档与解析结果，本地记录与检查记录保留。 */
   onDeleteParse: (row: KnowledgeDocRow) => void;
 }
 
@@ -175,8 +175,8 @@ const buildMenuItems = (
       onSelect: () => actions.onDeepProcess(local.id),
     });
   }
-  // 删除解析（已解析条目的逃生舱）：天问那份 + 本地副本 + 冲突检查记录一并删除；
-  // 与「移除」同组共用一条分隔线（移除仅删本地、留云端）。
+  // 删除解析（已解析条目的自救口）：只删天问端文档与解析结果，本地记录与冲突检查记录保留；
+  // 与「移除」同组共用一条分隔线（移除 = 删本地记录与审计足迹，留云端）。
   const canDelete = canDeleteParse(row);
   if (canDelete) {
     items.push({

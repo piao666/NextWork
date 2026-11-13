@@ -201,6 +201,12 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     modelRef.current = model;
   }, [model]);
 
+  /** 解析计划需要云端列表判孤儿绑定；用 ref 避免云端刷新导致 submitParse 身份变化。 */
+  const cloudStateRef = useRef(cloud);
+  useEffect(() => {
+    cloudStateRef.current = cloud;
+  }, [cloud]);
+
   const showNotice = useCallback((tone: NoticeTone, text: string) => {
     noticeIdRef.current += 1;
     setNotice({ id: noticeIdRef.current, tone, text });
@@ -482,8 +488,23 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     setSubmitting(true);
     void (async () => {
       try {
-        const jobs = await audit.list({});
-        const plan = planParseUploads(docs, jobs);
+        const cloudState = cloudStateRef.current;
+        // 云端列表加载无误才参与孤儿判定：没加载成功时的空集会把所有绑定误判成孤儿。
+        const visibleCloudDocIds = cloudState.cloudLoaded && !cloudState.cloudError
+          ? new Set(cloudState.cloudDocs.map((doc) => doc.id))
+          : undefined;
+        let jobs = await audit.list({});
+        let plan = planParseUploads(docs, jobs, { visibleCloudDocIds });
+        if (plan.orphans.length > 0) {
+          // 幽灵绑定自愈：任务声称已上传、绑定的云文档却已不在云端列表（外部删除等）。
+          // 条目显示未解析、但所有桶都不收 → 点解析静默无反应且无出口；这里清绑定
+          // 让任务回可放行态，重新取任务再计划（按云端可见集合，409 复用会自动绑回仍存在的那份）。
+          for (const tianwenDocumentId of new Set(plan.orphans.map((orphan) => orphan.tianwenDocumentId))) {
+            await audit.resetCloudBinding({ tianwenDocumentId });
+          }
+          jobs = await audit.list({});
+          plan = planParseUploads(docs, jobs, { visibleCloudDocIds });
+        }
         const messages: string[] = [];
         let uploaded = 0;
         let failed = 0;
@@ -602,32 +623,38 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     void callDocClassify(() => api.removeDocument(docId)).then(report);
   };
 
-  // 删除解析（已解析条目的逃生舱）：先删天问端文档与解析结果（失败即中止，便于重试），
-  // 成功后移除本地库副本——冲突检查任务、事实缓存等审计足迹随移除链路一并清空。
+  // 删除解析（已解析条目的自救口）：只删天问端文档与解析结果，本地记录与冲突检查记录保留。
+  // 云端删除结果不做成败分支：删除成功、云端 404（早已删）或超时（清理可能已实际完成）
+  // 都继续清本地绑定；云端那份若还在，列表刷新会按文件名重新配对回「已解析」，可重试。
+  // 绑定重置只清云端三件套：任务回可放行态、事实行去掉上传标记，检测事实与冲突关系保留。
   const confirmDeleteParse = (): void => {
     const row = deletingParseRow;
     setDeletingParseRow(null);
-    if (!row) return;
-    const name = getRowName(row);
+    if (!row || !row.cloud) return;
+    const cloudId = row.cloud.id;
     void (async () => {
       const tw = window.electron?.tianwen;
-      if (row.cloud) {
-        try {
-          const result = tw ? await tw.deleteKbDocument(row.cloud.id) : undefined;
-          if (!result?.success) {
-            const detail = result?.message ? `：${result.message}` : '';
-            showNotice(NoticeTone.Error, tf('knowledgeDocDeleteParseFailed', { name }) + detail);
-            return;
-          }
-        } catch (error) {
-          console.error('[KnowledgeDocs] failed to delete the Tianwen document:', error);
-          showNotice(NoticeTone.Error, tf('knowledgeDocDeleteParseFailed', { name }));
-          return;
+      const audit = window.electron?.knowledgeAudit;
+      try {
+        const result = tw ? await tw.deleteKbDocument(cloudId) : undefined;
+        if (result && !result.success) {
+          console.warn(
+            '[KnowledgeDocs] Tianwen delete reported a failure; resetting the binding anyway:',
+            result.message,
+          );
         }
-        void cloud.refreshCloud();
+      } catch (error) {
+        console.warn('[KnowledgeDocs] Tianwen delete threw; resetting the binding anyway:', error);
       }
-      const local = row.local;
-      if (local && api) await callDocClassify(() => api.removeDocument(local.id)).then(report);
+      try {
+        const reset = audit?.resetCloudBinding({ tianwenDocumentId: cloudId });
+        if (reset) await reset;
+      } catch (error) {
+        // 极端边角：云端已删但绑定没清掉 —— 记录会停在「已解析」指向已删云文档；
+        // 恢复出口 =「移除」或文件内容变更后走 Stale 自愈，这里只留痕不弹错。
+        console.error('[KnowledgeDocs] failed to reset the cloud binding after deleting the parse:', error);
+      }
+      void cloud.refreshCloud();
     })();
   };
 

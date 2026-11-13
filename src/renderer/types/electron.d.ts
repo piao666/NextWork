@@ -959,6 +959,7 @@ interface IElectronAPI {
     selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) => Promise<{ success: boolean }>;
     uploadSelected: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
     reuploadStale: (request: { filePaths: string[] }) => Promise<KnowledgeStaleReuploadResponse>;
+    resetCloudBinding: (request: { tianwenDocumentId: string }) => Promise<{ affectedJobs: string[] }>;
     addToLocal: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
     retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
     cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;

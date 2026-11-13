@@ -120,4 +120,51 @@ describe('planParseUploads', () => {
     expect(plan.uploadCount).toBe(0);
     expect(plan.waiting).toEqual([]);
   });
+
+  test('flags uploaded jobs whose cloud document vanished from the list as orphans', () => {
+    // 发版邮件现场：云文档被外部删除后任务仍标 uploaded，条目显示未解析、
+    // 但四个桶都不收 → 点解析静默无反应。列表可见集合指出孤儿绑定后走重置自愈。
+    const plan = planParseUploads(
+      [doc('发版邮件.md'), doc('健康.md')],
+      [
+        job('j1', '发版邮件.md', KnowledgeAuditStatus.Uploaded, {
+          localDocumentId: '发版邮件.md', uploaded: true, tianwenDocumentId: 'cloud-gone',
+        }),
+        job('j2', '健康.md', KnowledgeAuditStatus.Uploaded, {
+          localDocumentId: '健康.md', uploaded: true, tianwenDocumentId: 'cloud-alive',
+        }),
+      ],
+      { visibleCloudDocIds: new Set(['cloud-alive']) },
+    );
+    expect(plan.orphans).toEqual([{ doc: doc('发版邮件.md'), tianwenDocumentId: 'cloud-gone' }]);
+    expect(plan.uploadCount).toBe(0);
+    expect(plan.reupload).toEqual([]);
+    expect(plan.waiting).toEqual([]);
+    // 云端还在的那条维持“四桶都不收”的现状，不算孤儿。
+  });
+
+  test('keeps legacy fall-through when the cloud list is unknown', () => {
+    // 云端列表没加载成功时不做孤儿判定：空集会把所有 uploaded 都误判成孤儿。
+    const plan = planParseUploads(
+      [doc('done.md')],
+      [job('j1', 'done.md', KnowledgeAuditStatus.Uploaded, {
+        localDocumentId: 'done.md', uploaded: true, tianwenDocumentId: 'cloud-1',
+      })],
+    );
+    expect(plan.orphans).toEqual([]);
+    expect(plan.waiting).toEqual([]);
+  });
+
+  test('stale takes precedence over the orphan flag', () => {
+    // 内容已变且云端旧版也没了：仍按覆盖重传走 —— force 重检后上传自然换新绑定。
+    const plan = planParseUploads(
+      [doc('双态.md')],
+      [job('j1', '双态.md', KnowledgeAuditStatus.Uploaded, {
+        localDocumentId: '双态.md', uploaded: true, tianwenDocumentId: 'cloud-gone', stale: true,
+      })],
+      { visibleCloudDocIds: new Set() },
+    );
+    expect(plan.reupload.map((d) => d.name)).toEqual(['双态.md']);
+    expect(plan.orphans).toEqual([]);
+  });
 });

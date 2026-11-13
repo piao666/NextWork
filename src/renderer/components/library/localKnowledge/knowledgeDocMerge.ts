@@ -266,9 +266,9 @@ export const canDeepProcess = (row: KnowledgeDocRow): boolean => (
 );
 
 /**
- * 「删除解析」 offered whenever the document has a cloud copy（已解析条目的兜底逃生舱）：
- * 天问端文档与解析结果、本地副本与冲突检查记录一键全清。未同步条目同样提供——
- * 覆盖重传（解析）是首选，删除解析是“真出问题”时的自救出口。
+ * 「删除解析」 offered whenever the document has a cloud copy（已解析条目的自救口）：
+ * 只删天问端文档与解析结果；本地记录与冲突检查记录保留，回落「未解析」可再解析。
+ * 未同步条目同样提供——覆盖重传（解析）是首选，删除解析是“真出问题”时的自救出口。
  */
 export const canDeleteParse = (row: KnowledgeDocRow): boolean => row.cloud !== null;
 

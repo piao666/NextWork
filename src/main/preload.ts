@@ -357,6 +357,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(KnowledgeAuditIpc.UploadSelected, request),
     reuploadStale: (request: { filePaths: string[] }) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.ReuploadStale, request),
+    resetCloudBinding: (request: { tianwenDocumentId: string }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.ResetCloudBinding, request),
     addToLocal: (request: { batchId: string; fileIds: string[] }) =>
       ipcRenderer.invoke(KnowledgeAuditIpc.AddToLocal, request),
     retry: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Retry, jobId),

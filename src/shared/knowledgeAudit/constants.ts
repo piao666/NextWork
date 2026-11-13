@@ -45,6 +45,8 @@ export const KnowledgeAuditIpc = {
   DeleteJob: 'knowledgeAudit:deleteJob',
   /** 覆盖重传：本地内容已更新、天问端是旧版的文档，重检后上传并替换天问端旧文档。 */
   ReuploadStale: 'knowledgeAudit:reuploadStale',
+  /** 删除解析的本地配套：云端解析被删后清绑定，任务回可放行态，检测事实与冲突记录保留。 */
+  ResetCloudBinding: 'knowledgeAudit:resetCloudBinding',
   /** 主进程 → 渲染进程的状态变更推送。 */
   Changed: 'knowledgeAudit:changed',
 } as const;
@@ -622,6 +624,16 @@ export interface KnowledgeStaleReuploadResultItem {
 /** 覆盖重传（ReuploadStale）返回。 */
 export interface KnowledgeStaleReuploadResponse {
   results: KnowledgeStaleReuploadResultItem[];
+}
+
+/** 删除解析后的绑定重置（ResetCloudBinding）请求：tianwenDocumentId 是刚删掉的云端文档 id。 */
+export interface KnowledgeResetCloudBindingRequest {
+  tianwenDocumentId: string;
+}
+
+/** 绑定重置返回：受影响的任务 id（含与该云文档绑定的同内容兄弟记录）。 */
+export interface KnowledgeResetCloudBindingResponse {
+  affectedJobs: string[];
 }
 
 /** 主进程 → 渲染进程变更推送载荷。 */

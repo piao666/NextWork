@@ -43,6 +43,12 @@ import {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * 天问单删是同步级联清理（切片、向量、图谱、wiki 引用跑完才响应），
+ * 服务端无自超时且清理链绑定请求连接 —— 30s 客户端超时会当场打断清理。
+ * 删除是用户显式确认的低频操作、不阻塞 UI，放宽到 120s 给慢清理跑完的机会。
+ */
+const DELETE_TIMEOUT_MS = 120_000;
 const SEARCH_TOP_K_MAX = 10;
 const NEXTWORK_KNOWLEDGE_BASE_NAME = 'NextWork知识库';
 
@@ -279,10 +285,14 @@ export async function deleteKbDocument(
   documentId: string,
 ): Promise<TianwenDeleteResult> {
   const baseUrl = resolveBaseUrl(config);
-  const resp = await tianwenFetch(`${baseUrl}/knowledge/${documentId}`, {
-    method: 'DELETE',
-    headers: { 'X-API-Key': config.apiKey },
-  });
+  const resp = await tianwenFetch(
+    `${baseUrl}/knowledge/${documentId}`,
+    {
+      method: 'DELETE',
+      headers: { 'X-API-Key': config.apiKey },
+    },
+    DELETE_TIMEOUT_MS,
+  );
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
     return { success: false, message: `删除天问文档失败: HTTP ${resp.status} ${text}`.trim() };

@@ -389,4 +389,23 @@ describe('knowledge audit handlers', () => {
       })),
     });
   });
+
+  test('ResetCloudBinding delegates to the coordinator and returns empty when it is unavailable', () => {
+    const request = { tianwenDocumentId: 'cloud-1' };
+    const response = { affectedJobs: ['job-1'] };
+    const resetCloudBinding = vi.fn().mockReturnValue(response);
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => ({ resetCloudBinding } as unknown as KnowledgeAuditCoordinator),
+      getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    expect(getHandler(KnowledgeAuditIpc.ResetCloudBinding)({}, request)).toEqual(response);
+    expect(resetCloudBinding).toHaveBeenCalledExactlyOnceWith(request);
+
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner',
+    });
+    expect(getHandler(KnowledgeAuditIpc.ResetCloudBinding)({}, request)).toEqual({ affectedJobs: [] });
+  });
 });

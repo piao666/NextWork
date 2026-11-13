@@ -555,6 +555,45 @@ export class KnowledgeAuditStore {
       .run(tianwenDocumentId ?? null, Status.Uploaded, now(), jobId);
   }
 
+  /**
+   * 「删除解析」删除云端成功后的绑定重置：按云文档 id 清掉所有绑定
+   * （天问按内容去重，同内容多条本地记录共用同一份云文档），任务回到可放行态
+   * 并保留勾选（放行哈希未变可直接再上传），事实行只清云端三件套。
+   *
+   * 与 deleteJob 语义相反：这里**不删任何**检测事实、冲突关系或足迹 ——
+   * 删除解析只删云端那份解析，本地检查记录按语义保留。
+   */
+  resetCloudBindings(ownerScope: string, tianwenDocumentId: string): Array<{ jobId: string; batchId: string }> {
+    return this.db.transaction(() => {
+      const jobs = this.db
+        .prepare(
+          `SELECT id AS jobId, batch_id AS batchId FROM knowledge_audit_jobs
+           WHERE owner_scope = ? AND tianwen_document_id = ? ORDER BY created_at ASC`,
+        )
+        .all(ownerScope, tianwenDocumentId) as Array<{ jobId: string; batchId: string }>;
+      this.db
+        .prepare(
+          `UPDATE knowledge_audit_jobs
+           SET uploaded = 0,
+               tianwen_document_id = NULL,
+               -- 任务状态里的绑定态随之回落；其他状态的脏行只清绑定，不改状态。
+               status = CASE WHEN status = 'uploaded' THEN 'ready_for_selection' ELSE status END,
+               selected = CASE WHEN status = 'uploaded' THEN 1 ELSE selected END,
+               updated_at = ?
+           WHERE owner_scope = ? AND tianwen_document_id = ?`,
+        )
+        .run(now(), ownerScope, tianwenDocumentId);
+      this.db
+        .prepare(
+          `UPDATE knowledge_local_documents
+           SET uploaded = 0, tianwen_document_id = NULL, uploaded_file_hash = NULL, updated_at = ?
+           WHERE owner_scope = ? AND tianwen_document_id = ?`,
+        )
+        .run(now(), ownerScope, tianwenDocumentId);
+      return jobs;
+    })();
+  }
+
   setSelection(jobId: string, selected: boolean): void {
     this.db
       .prepare('UPDATE knowledge_audit_jobs SET selected = ?, updated_at = ? WHERE id = ?')

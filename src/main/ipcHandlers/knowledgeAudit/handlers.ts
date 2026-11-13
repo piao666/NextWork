@@ -20,6 +20,8 @@ import {
   KnowledgeAuditStatus,
   type KnowledgeAuditSubmitBatchRequest,
   type KnowledgeRelationView,
+  type KnowledgeResetCloudBindingRequest,
+  type KnowledgeResetCloudBindingResponse,
   type KnowledgeStaleReuploadResultItem,
   KnowledgeStaleReuploadState,
 } from '../../../shared/knowledgeAudit/constants';
@@ -244,6 +246,18 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
         };
       }
       return coordinator.reuploadStaleDocuments(request);
+    },
+  );
+
+  // 删除解析的本地配套：云端解析删除后按云文档 id 清绑定（检测事实与冲突记录保留）。
+  ipcMain.handle(
+    KnowledgeAuditIpc.ResetCloudBinding,
+    (_event, request: KnowledgeResetCloudBindingRequest): KnowledgeResetCloudBindingResponse => {
+      const coordinator = getCoordinator();
+      if (!coordinator) return { affectedJobs: [] };
+      const response = coordinator.resetCloudBinding(request);
+      notifyChanged({});
+      return response;
     },
   );
 
