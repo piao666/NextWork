@@ -85,8 +85,15 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
   // marketplaceId：从市场安装时渲染层带上的市场条目 id。主进程用它把「市场 id →
   // 落地技能 key」这条绑定记进 skills_state（包内 SKILL.md 的 name 可能与市场 id
   // 完全不同，2026-10-28 openpods）。本地导入不传。
-  ipcMain.handle('skills:download', async (_event, source: string, marketplaceId?: string) => {
-    return getSkillManager().downloadSkill(source, marketplaceId);
+  // 11-12：marketMeta 为市场密文包元数据(服务端 §14.6 契约字段;installDir
+  // 是 AAD 三方契约的客户端侧输入)。旧市场记录不传 → 明文包流程零变化。
+  ipcMain.handle('skills:download', async (
+    _event,
+    source: string,
+    marketplaceId?: string,
+    marketMeta?: { encrypted?: boolean; keyId?: string; installDir?: string },
+  ) => {
+    return getSkillManager().downloadSkill(source, marketplaceId, marketMeta);
   });
 
   ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string, marketplaceId?: string) => {

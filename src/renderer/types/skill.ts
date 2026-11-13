@@ -59,4 +59,11 @@ export interface MarketplaceSkill {
     url: string;            // Source repo URL
     author?: string;        // Author name
   };
+  /** 11-12 技能加密分发: true = 包内 SKILL.md 为 OCENC1 密文(服务端 §3 契约,
+   *  仅 true 时输出;明文技能无此字段)。 */
+  encrypted?: boolean;
+  /** 密文头自声明的 kid(仅加密技能输出)。 */
+  keyId?: string;
+  /** 安装目录名(AAD 三方契约权威源;缺省 = 按 name 落位,现状行为)。 */
+  installDir?: string;
 }

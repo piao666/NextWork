@@ -170,8 +170,14 @@ contextBridge.exposeInMainWorld('electron', {
     delete: (id: string) => ipcRenderer.invoke('skills:delete', id),
     // marketplaceId：从技能市场安装时带上的市场条目 id，主进程会把它记进 skills_state
     // 作为「市场 id → 落地技能 key」的绑定（见 skillManager 的 SkillMarketplaceOrigin）。
-    download: (source: string, marketplaceId?: string) =>
-      ipcRenderer.invoke('skills:download', source, marketplaceId),
+    // 11-12：marketMeta 为市场密文包元数据（服务端加密字段；installDir 是
+    // AAD 三方契约输入）。旧市场记录不传 → 明文包流程零变化。
+    download: (
+      source: string,
+      marketplaceId?: string,
+      marketMeta?: { encrypted?: boolean; keyId?: string; installDir?: string },
+    ) =>
+      ipcRenderer.invoke('skills:download', source, marketplaceId, marketMeta),
     upgrade: (skillId: string, downloadUrl: string, marketplaceId?: string) =>
       ipcRenderer.invoke('skills:upgrade', skillId, downloadUrl, marketplaceId),
     confirmInstall: (pendingId: string, action: string) =>

@@ -11,6 +11,15 @@ import {
   SkillSecurityReport,
 } from './skillSecurityTypes';
 
+/**
+ * 11-12 技能静态加密(§14.3/§6 扫描时序):密文包的 SKILL.md 明文只存在于内存,
+ * 内容级安全扫描入口——加密装机环在内存明文上调用,与目录级扫描同规则
+ * (提示注入规则本就是内容级函数)。dirPath 仅用于 finding 定位展示。
+ */
+export function scanSkillMarkdownContent(content: string, filePath: string): SecurityFinding[] {
+  return scanPromptInjection(content, filePath);
+}
+
 const MAX_FILES = 500;
 const MAX_FILE_SIZE_BYTES = 512 * 1024;
 const MAX_FINDINGS = 100;

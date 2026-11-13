@@ -19,6 +19,7 @@ import {
   resolveMarketplaceSkillNameSync,
   resolveSkillSourceFromSync,
   sanitizeUserFacingSkillText,
+  buildMarketEncryptedMeta,
   skillService,
 } from '../../services/skill';
 import { RootState } from '../../store';
@@ -724,7 +725,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       // 第二个参数是市场条目 id：主进程据此把「市场 id → 落地 key」写进 skills_state。
       // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
-      const result = await skillService.downloadSkill(skill.url, skill.id);
+      // 11-12：加密技能带市场元数据（installDir 是 AAD 契约输入），明文技能为 undefined。
+      const result = await skillService.downloadSkill(skill.url, skill.id, buildMarketEncryptedMeta(skill));
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));

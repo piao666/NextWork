@@ -19,18 +19,40 @@ import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { sanitizeUrlForLog } from '../libs/sanitizeForLog';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
-import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
+import type { SecurityReportAction, SecurityFinding, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
+
+/**
+ * 11-12:按 findings 最高严重度推导 riskLevel(danger→high / critical→critical /
+ * warning→low;与既有报告级取较高者由调用方处理)。映射保守:宁可进风险确认环。
+ */
+const maxRiskLevelFromFindings = (findings: SecurityFinding[]): 'safe' | 'low' | 'medium' | 'high' | 'critical' => {
+  let rank = 0;
+  for (const finding of findings) {
+    if (finding.severity === 'critical') rank = Math.max(rank, 4);
+    else if (finding.severity === 'danger') rank = Math.max(rank, 3);
+    else if (finding.severity === 'warning') rank = Math.max(rank, 1);
+  }
+  if (rank >= 4) return 'critical';
+  if (rank >= 3) return 'high';
+  if (rank >= 1) return 'low';
+  return 'safe';
+};
 import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp } from './skillCrypto';
+import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
 import {
   encryptSkillDirInPlace,
   isEncryptedSkillBytes,
   isEncryptedSkillFileSync,
   readSkillMarkdownWithKeys,
+  sealSkillMarkdown,
+  skillSealKeyId,
+  unsealSkillMarkdown,
 } from './skillSeal';
+import { scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
@@ -634,6 +656,30 @@ export type SkillMarketplaceOrigin = {
   marketplaceId?: string;
   /** 当初用的下载地址；市场包的 URL 带唯一前缀，比名字可靠得多。 */
   sourceUrl?: string;
+};
+
+/**
+ * 11-12 §14.3:市场密文包的元数据(市场记录新字段,服务端 §14.6 契约)。
+ * `installDir` 是 AAD 三方契约的客户端侧输入——必须在解密之前到达;
+ * 服务端字段未上线时调用方不传,密文包(魔数命中)会 fail-loud 要求它。
+ */
+export type SkillMarketEncryptedMeta = {
+  /** true = 包内 SKILL.md 为 OCENC1 密文。 */
+  encrypted?: boolean;
+  /** 密文头 kid(仅校验用,真实 kid 以密文头为准)。 */
+  keyId?: string;
+  /** 最终安装目录名(= 加密 AAD = 落位目录名,三方契约权威源)。 */
+  installDir?: string;
+};
+
+/** 11-12:暂存密文包解密后的内存视图(明文只存在于内存,§14.3)。ok=判别标
+ *(本项目 tsc 非 strict,布尔判别联合窄化失效,失败分支访问处用类型收窄守卫)。 */
+type EncryptedStagingView = {
+  ok: true;
+  plain: string;
+  kid: string;
+  installDir: string;
+  frontmatterName: string;
 };
 
 /**
@@ -2212,6 +2258,8 @@ export class SkillManager {
      * 恰恰最常走这条路，漏了等于对最容易翻车的那批没兜底。
      */
     origin?: SkillMarketplaceOrigin;
+    /** 11-12 §14.3:市场密文包元数据(风险确认路径复用:确认时按它解密落位)。 */
+    marketMeta?: SkillMarketEncryptedMeta;
   }>();
   private upgradingSkillIds = new Set<string>();
   private deletingSkillIds = new Set<string>();
@@ -3348,6 +3396,7 @@ export class SkillManager {
   async downloadSkill(
     source: string,
     marketplaceId?: string,
+    marketMeta?: SkillMarketEncryptedMeta,
   ): Promise<{
     success: boolean;
     skills?: SkillRecord[];
@@ -3493,11 +3542,49 @@ export class SkillManager {
         localSource,
         skillDirs.map(dir => `${path.basename(dir)}@v${readSkillDirVersionForLog(dir)}`));
 
+      // 11-12 §14.3:密文包处理(明文只进内存)。检测按魔数(与市场记录标记无关,
+      // 记录只是元数据来源);解密 AAD = 市场记录的安装目录名(三方契约权威源,必须
+      // 先于解密到达)。内存明文完成内容级扫描与身份解析;落位时写本地主钥密文。
+      const sealedStagingViews = new Map<string, EncryptedStagingView>();
+      const sealedFindings: SecurityFinding[] = [];
+      for (const skillDir of skillDirs) {
+        if (!isEncryptedSkillFileSync(path.join(skillDir, SKILL_FILE_NAME))) continue;
+        if (!marketMeta?.installDir?.trim()) {
+          cleanupPathSafely(cleanupPath);
+          return {
+            success: false,
+            error: 'Encrypted skill package requires the marketplace record install directory name (AAD contract); none was provided.',
+          };
+        }
+        if (skillDirs.filter(dir => isEncryptedSkillFileSync(path.join(dir, SKILL_FILE_NAME))).length > 1) {
+          cleanupPathSafely(cleanupPath);
+          return { success: false, error: 'Encrypted packages with multiple skill directories are not supported yet.' };
+        }
+        const view = await this.unsealEncryptedStagingDir(skillDir, marketMeta.installDir.trim());
+        if (view.ok !== true) {
+          const reason = (view as { reason: string }).reason;
+          cleanupPathSafely(cleanupPath);
+          cleanupPath = null;
+          console.error(`[SkillManager] encrypted staging skill rejected: ${reason}`);
+          return { success: false, error: reason };
+        }
+        sealedFindings.push(...scanSkillMarkdownContent(
+          view.plain,
+          path.join(marketMeta.installDir.trim(), SKILL_FILE_NAME),
+        ));
+        sealedStagingViews.set(skillDir, view);
+      }
+
       const installedIdentitySnapshot = new Set(
         this.listSkills().map(skill => canonicalSkillKey(skill.skillKey, skill.id)),
       );
       const downloadIdentitySnapshot = new Set(installedIdentitySnapshot);
       const installableSkillDirs = skillDirs.filter(skillDir => {
+        // 加密包身份来自内存明文(AAD 目录名即最终目录名)。
+        const sealedView = sealedStagingViews.get(skillDir);
+        if (sealedView) {
+          return reserveSkillIdentity(downloadIdentitySnapshot, sealedView.frontmatterName, sealedView.installDir);
+        }
         const identity = readSkillDirIdentity(skillDir);
         return reserveSkillIdentity(downloadIdentitySnapshot, identity.skillKey, identity.id);
       });
@@ -3521,6 +3608,25 @@ export class SkillManager {
         console.log(`[SkillManager] Starting security scan for ${skillDirs.length} skill dir(s)...`);
         const reports = await scanMultipleSkillDirs(skillDirs);
         auditReport = mergeReports(reports);
+        // 11-12:密文包的内容级扫描结果(内存明文上跑的)并入报告——目录级扫描对
+        // 暂存密文只能产出零发现,这里才是加密技能的 SKILL.md 扫描真身。追加后按
+        // 全部 findings 的最高严重度重算 riskLevel(追加 critical 而 merged 报 safe
+        // 会绕过风险确认环)。
+        if (sealedFindings.length > 0) {
+          if (!auditReport) {
+            auditReport = {
+              scannedAt: Date.now(),
+              skillName: marketMeta?.installDir ?? 'encrypted-skill',
+              riskLevel: 'safe',
+              riskScore: 0,
+              findings: [],
+              dimensionSummary: {},
+              scanDurationMs: 0,
+            };
+          }
+          auditReport.findings.push(...sealedFindings);
+          auditReport.riskLevel = maxRiskLevelFromFindings(auditReport.findings);
+        }
         if (auditReport) {
           console.log(`[SkillManager] Security scan complete: riskLevel=${auditReport.riskLevel}, score=${auditReport.riskScore}, findings=${auditReport.findings.length}, duration=${auditReport.scanDurationMs}ms`);
           for (const f of auditReport.findings) {
@@ -3556,6 +3662,7 @@ export class SkillManager {
           skillDirs,
           timer,
           origin,
+          ...(marketMeta ? { marketMeta } : {}),
         });
 
         return {
@@ -3577,7 +3684,11 @@ export class SkillManager {
       // 11-12:加密标记一次读入,循环里按最终落位目录名判。
       const defaultsForEncryption = this.loadSkillsDefaults([root]);
       for (const skillDir of skillDirs) {
-        const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
+        // 11-12 §14.3:密文包走内存分支——身份来自解密明文,最终目录名 = AAD 目录名
+        //(三方契约),落位写本地主钥密文,装毕写加密标记。
+        const sealedView = sealedStagingViews.get(skillDir);
+        const sourceId = sealedView ? sealedView.installDir : readSkillDirIdentity(skillDir).id;
+        const skillKey = sealedView ? sealedView.frontmatterName : readSkillDirIdentity(skillDir).skillKey;
         const canonicalKey = canonicalSkillKey(skillKey, sourceId);
         if (!reserveSkillIdentity(installedIdentities, canonicalKey, sourceId)) {
           console.log('[skills] Skipping duplicate skill install for key "%s" from %s', canonicalKey, skillDir);
@@ -3587,6 +3698,16 @@ export class SkillManager {
         console.log('[SkillManager] installing "%s": targetExists=%s source=v%s',
           canonicalKey, fs.existsSync(targetDir), readSkillDirVersionForLog(skillDir));
         cpRecursiveSync(skillDir, targetDir);
+        if (sealedView) {
+          const sealed = this.materializeEncryptedSkill(targetDir, sealedView);
+          if (!sealed) {
+            console.error(`[SkillManager] failed to seal encrypted skill "${canonicalKey}" at ${targetDir}`);
+            cleanupPathSafely(cleanupPath);
+            cleanupPath = null;
+            return { success: false, error: 'Failed to re-encrypt the skill with the local master key' };
+          }
+          this.markSkillEncrypted(root, canonicalKey);
+        }
         console.log('[SkillManager] installed "%s": source=v%s landed=v%s at %s',
           canonicalKey,
           readSkillDirVersionForLog(skillDir),
@@ -3596,10 +3717,12 @@ export class SkillManager {
         if (originState && mergeSkillOrigin(originState, canonicalKey, origin!)) {
           originDirty = true;
         }
-        try {
-          this.ensureSkillChineseFields(targetDir);
-        } catch (error) {
-          console.warn('[skills] ensureChineseFields failed during upload install:', error);
+        if (!sealedView) {
+          try {
+            this.ensureSkillChineseFields(targetDir);
+          } catch (error) {
+            console.warn('[skills] ensureChineseFields failed during upload install:', error);
+          }
         }
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
         if (!normalizeResult.success) {
@@ -3607,7 +3730,7 @@ export class SkillManager {
         }
         // 11-12:标记加密的技能在明文后处理(扫描/中文补齐/属性归一)全部完成后、
         // 离开安装环之前原地加密(AAD=最终落位目录名;先扫描后加密的硬条款不破)。
-        if (this.isSkillMarkedEncrypted(skillKey, canonicalKey, defaultsForEncryption)) {
+        if (!sealedView && this.isSkillMarkedEncrypted(skillKey, canonicalKey, defaultsForEncryption)) {
           this.encryptSkillTargetInPlace(targetDir);
         }
       }
@@ -3939,6 +4062,117 @@ export class SkillManager {
   }
 
   /**
+   * 11-12 §14.3:解密暂存密文包(同步基座,显式 keyring)。AAD = installDir
+   * (市场记录,三方契约)。kid 校验:expectedKeyId 与密文头不一致时报错(发布错配)。
+   */
+  private unsealEncryptedStagingDirSync(
+    skillDir: string,
+    installDir: string,
+    keyring: ReadonlyMap<string, Buffer>,
+    expectedKeyId?: string,
+  ): EncryptedStagingView | { ok: false; reason: string } {
+    const bytes = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME));
+    const kid = skillSealKeyId(bytes);
+    if (!kid) {
+      return { ok: false, reason: `staged SKILL.md is not a valid OCENC1 seal: ${skillDir}` };
+    }
+    if (expectedKeyId && expectedKeyId.toLowerCase() !== kid) {
+      return {
+        ok: false,
+        reason: `marketplace record key_id ${expectedKeyId} does not match the package seal kid ${kid}`,
+      };
+    }
+    const key = keyring.get(kid);
+    if (!key) {
+      return { ok: false, reason: `缺少分发密钥 kid=${kid}(请升级应用或联网后重试)` };
+    }
+    const unsealed = unsealSkillMarkdown({ bytes, dirName: installDir, keys: new Map([[kid, key]]) });
+    if (!unsealed.ok) {
+      return { ok: false, reason: `encrypted package failed to decrypt (kid=${kid}): ${unsealed.message}` };
+    }
+    const { frontmatter } = parseFrontmatter(unsealed.plain);
+    const frontmatterName = (String(frontmatter.name || '') || installDir).trim() || installDir;
+    return { ok: true, plain: unsealed.plain, kid, installDir, frontmatterName };
+  }
+
+  /**
+   * 11-12 §14.3:异步包装——当前 keyring miss 时懒刷新一次(§14.4 kid miss 路径)
+   * 再复查;仍未命中交回失败理由。
+   */
+  private async unsealEncryptedStagingDir(
+    skillDir: string,
+    installDir: string,
+    expectedKeyId?: string,
+  ): Promise<EncryptedStagingView | { ok: false; reason: string }> {
+    const first = this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
+    if (!('ok' in first && first.ok === false)) return first;
+    // miss 且原因是缺钥 → 懒刷新一次再试(其余错误重试无意义)。
+    if (!first.reason.includes('缺少分发密钥')) return first;
+    const fetched = await fetchDistributionKeysOnce();
+    if (!fetched) return first;
+    return this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
+  }
+
+  /**
+   * 11-12 §14.3:密文包落位——SKILL.md 写本地主钥密封(AAD=最终目录名),中文
+   * 补齐在内存字符串上做(明文不落盘,终检明文暴露面每环收窄)。
+   */
+  private materializeEncryptedSkill(targetDir: string, view: EncryptedStagingView): boolean {
+    const masterKey = ensureSkillMasterKey();
+    if (!masterKey) {
+      console.warn('[skills] encrypted install skipped: master key unavailable for', targetDir);
+      return false;
+    }
+    const processedPlain = this.ensureChineseFieldsInMemory(view.plain);
+    const sealed = sealSkillMarkdown({
+      plain: processedPlain,
+      dirName: path.basename(targetDir),
+      key: masterKey.key,
+      kid: masterKey.kid,
+    });
+    fs.writeFileSync(path.join(targetDir, SKILL_FILE_NAME), sealed);
+    return true;
+  }
+
+  /**
+   * 11-12 §14.3:ensureSkillChineseFields 的纯内存版(同启发式:nameZh=正文首个
+   * 中文 H1 或中文描述前 12 字;descZh=中文描述原样)。密文包的明文只存在于内存,
+   * 文件版不可用;返回可能被修改的字符串。
+   */
+  private ensureChineseFieldsInMemory(raw: string): string {
+    try {
+      const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+      if (!fmMatch) return raw;
+      const { frontmatter } = parseFrontmatter(raw);
+      const fm = frontmatter as Record<string, unknown>;
+      const desc = typeof fm.description === 'string' ? fm.description : '';
+      const hasNameZh = this.hasChinese(fm.nameZh) || this.hasChinese(fm.name_zh);
+      const hasDescZh = this.hasChinese(fm.descriptionZh) || this.hasChinese(fm.description_zh);
+      if (hasNameZh && hasDescZh) return raw;
+
+      const bodyZhHeading = this.firstChineseHeading(raw, fmMatch[0].length);
+      const zhTitle = hasNameZh ? undefined : (bodyZhHeading
+        ?? (this.hasChinese(desc) ? desc.slice(0, 12) : undefined));
+      const zhDesc = hasDescZh ? undefined : this.hasChinese(desc) ? desc : undefined;
+      if (zhTitle === undefined && zhDesc === undefined) return raw;
+
+      const insertLines: string[] = [];
+      if (!hasNameZh && zhTitle !== undefined) insertLines.push(`nameZh: "${zhTitle}"`);
+      if (!hasDescZh && zhDesc !== undefined) insertLines.push(`descriptionZh: "${zhDesc}"`);
+      const lines = fmMatch[1].split(/\r?\n/);
+      let anchor = -1;
+      for (let li = 0; li < lines.length; li++) {
+        if (/^(name|metadata\.name)\s*:/.test(lines[li].trim())) { anchor = li; break; }
+      }
+      if (anchor < 0) anchor = 0;
+      lines.splice(anchor + 1, 0, ...insertLines);
+      return raw.replace(fmMatch[1], lines.join('\n'));
+    } catch {
+      return raw;
+    }
+  }
+
+  /**
    * 11-12:升级加密判定——旧键+新键双查(升级改 frontmatter name 不丢加密语义,
    * 终检-5),命中即加密暂存目录并把标记迁移到新键。
    */
@@ -4164,7 +4398,25 @@ export class SkillManager {
       // 11-12:确认安装路径的加密标记一次读入。
       const pendingDefaults = this.loadSkillsDefaults([pending.root]);
       for (const skillDir of pending.skillDirs) {
-        const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
+        // 11-12 §14.3:密文包在确认路径同样解密落位——密文包的内存明文视图不跨
+        // downloadSkill 边界保存(风险确认窗口分钟级,持明文不划算),确认时用
+        // 当前分发 keyring(下载时懒刷新过的钥匙已在内存缓存)重新解密。
+        let sealedView: EncryptedStagingView | null = null;
+        if (isEncryptedSkillFileSync(path.join(skillDir, SKILL_FILE_NAME))) {
+          const installDir = pending.marketMeta?.installDir?.trim();
+          if (!installDir) {
+            console.error('[skills] pending encrypted install missing installDir:', skillDir);
+            continue;
+          }
+          const view = this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring());
+          if (view.ok !== true) {
+            console.error('[skills] pending encrypted install failed to decrypt:', (view as { reason: string }).reason);
+            continue;
+          }
+          sealedView = view;
+        }
+        const sourceId = sealedView ? sealedView.installDir : readSkillDirIdentity(skillDir).id;
+        const skillKey = sealedView ? sealedView.frontmatterName : readSkillDirIdentity(skillDir).skillKey;
         const canonicalKey = canonicalSkillKey(skillKey, sourceId);
         if (!reserveSkillIdentity(installedIdentities, canonicalKey, sourceId)) {
           console.log('[skills] Skipping duplicate pending install for key "%s" from %s', canonicalKey, skillDir);
@@ -4172,11 +4424,14 @@ export class SkillManager {
         }
         const targetDir = resolveWithin(pending.root, canonicalKey);
         cpRecursiveSync(skillDir, targetDir);
+        if (sealedView && this.materializeEncryptedSkill(targetDir, sealedView)) {
+          this.markSkillEncrypted(pending.root, canonicalKey);
+        }
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
         if (!normalizeResult.success) {
           console.warn('[skills] install normalization failed for "%s" at %s: %s', canonicalKey, targetDir, normalizeResult.detail || 'unknown');
         }
-        if (this.isSkillMarkedEncrypted(skillKey, canonicalKey, pendingDefaults)) {
+        if (!sealedView && this.isSkillMarkedEncrypted(skillKey, canonicalKey, pendingDefaults)) {
           this.encryptSkillTargetInPlace(targetDir);
         }
         installedIds.push(canonicalKey);

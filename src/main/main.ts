@@ -636,6 +636,7 @@ import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
 import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
+import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -7635,6 +7636,11 @@ if (!gotTheLock) {
 
   const fetchWithAuth = (url: string, options?: RequestInit): Promise<Response> =>
     authSessionManager.fetchWithAuth(url, options);
+
+  // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
+  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys(与 /api/library
+  // 同一套 TokenAuthenticator)。失败静默退化,永不阻塞明文技能。
+  setDistributionKeysAuthProvider(fetchWithAuth);
 
   getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
     fetchWithAuth,
