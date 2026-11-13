@@ -17,6 +17,7 @@ import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import {
   classifyRateLimitDetail,
   hasCoworkBalanceEvidence,
+  isEngineFailureFallbackText,
   localizeEngineFallbackAssistantText,
   resolveFriendlyCoworkErrorText,
 } from '../../services/coworkErrorDisplay';
@@ -47,7 +48,6 @@ import AssistantMessageMeta from './AssistantMessageMeta';
 import {
   isConversationOnlyError,
   isCoworkErrorBearingMessage,
-  isLegacyCronPausedErrorMessage,
   resolveCoworkErrorGroupDisplay,
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
@@ -80,7 +80,9 @@ import {
   isActivityConsolidatedItem,
   isActivityItemLive,
   isContextCompactionMessage,
+  isCronThinkingRestatementSegment,
   isDuplicateGeneratedVideoAssistantMessage,
+  isScheduledTaskTurn,
   shouldHideContextCompactionMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -252,15 +254,12 @@ const getSystemMessageErrorKey = (message: CoworkMessage, content: string): stri
 /**
  * 余额横幅的 key 判据 = 「余额不足，找管理员充值」这一族。
  *
- * 2026-10-13 补进 `InsufficientBalance`：`1f1ce103a` 已把这一族的译文统一成同一句
- * 「当前余额不足，请企业管理员充值后继续使用」，`coworkActiveError` 的
- * `RECHARGE_ERROR_KEYS` 也一直把三个 key 当同一族（都走「找管理员/充值」动作），
- * 只有这里漏了一个。同一天主进程改成直传真实 key（不再从文案反推）之后，
- * 原本被反推伪装成 QuotaExhausted 的那些出口会如实落 InsufficientBalance ——
- * 判据不跟着补齐，横幅又会消失。
+ * 2026-11-11 二次收敛后的定位：**历史轮**的余额报错在消息流里渲染这条横幅（报错
+ * 是最新的时候由输入框上方的 warning 接管、不在流内，见 renderSystemMessage 顶部
+ * 注释与 renderConversationItem 的 suppressedMessageIds）；系统级报错不受影响。
  *
  * ⚠️ 调用方必须再拿 `classifyRateLimitDetail` 复核一遍：errorDetail 里的 429 /
- * 限流是硬证据，压过 key（见下面两处 call site）。
+ * 限流是硬证据，压过 key（见下面 call site）。
  */
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
   key === CoworkErrorI18nKey.QuotaExhausted
@@ -269,7 +268,7 @@ const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
 );
 
 /**
- * 余额用完时的会话内提示条。
+ * 余额用完时的会话内提示条（历史轮报错的流内形态）。
  *
  * **没有「去购买」按钮**（2026-10-12 用户拍板）：企业账号的余额由管理员充值，
  * 员工自己点了也买不了 —— 原先那颗按钮指向 portal 的定价页，文案还写着
@@ -482,6 +481,25 @@ const AssistantTurnHeader: React.FC<{
   processedMs?: number | null;
   /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
   isStreaming?: boolean;
+  /**
+   * 本轮以「操作者暂停定时任务」收尾（判据是 system 消息带暂停的 errorKey，
+   * 见 settleCronRunDisabledByOperator）。完成态文案不写「已完成 · Xs」，写
+   * 「已暂停 · Xs」—— 2026-11-10 用户报障「关闭正在执行的定时任务后对话窗口提示
+   * 不正确，与定时任务详情不统一」：详情页对同一动作显示的就是「已暂停」，同一屏里
+   * turn 头说「已完成」、底下的暂停卡片说「任务已暂停」，两头打架。时长照旧保留
+   *（含引擎空转，那是如实测量）。
+   */
+  isCronPausedTurn?: boolean;
+  /**
+   * 本轮以「失败」收尾（轮内有承载错误的 system 消息，且没有被同轮后续的成功
+   * 回复覆盖）。完成态文案改写成「执行失败 · Xs」—— 2026-11-12 测试反馈「历史
+   * 详情显示余额不足，点击进入里面显示已完成」：失败轮同样「跑完了」，旧的
+   * `!isStreaming && processedMs > 0` 就写「已完成」，于是和错误卡同屏打架。
+   *
+   * 判据与 `turnErrorDisplay` 同源（system + isCoworkErrorBearingMessage，排除
+   * conversation-only 与 superseded），暂停轮走 `isCronPausedTurn` 优先。
+   */
+  isFailedTurn?: boolean;
   /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
   isProcessCollapsed?: boolean;
   /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
@@ -493,6 +511,8 @@ const AssistantTurnHeader: React.FC<{
   agent,
   processedMs,
   isStreaming = false,
+  isCronPausedTurn = false,
+  isFailedTurn = false,
   isProcessCollapsed = false,
   canToggleProcess = false,
   onToggleProcess,
@@ -528,9 +548,22 @@ const AssistantTurnHeader: React.FC<{
   // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
   // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
   // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
-  const completedDurationText = hasDuration && processedMs > 0
-    ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
-    : null;
+  // 2026-11-12 拍板（用户报障「历史详情显示余额不足，点击进入里面显示已完成」）：
+  // 失败轮这一行改说「执行失败 · Xs」。上面 2026-09-29 记的那个缺口等到了口径 ——
+  // 保留耗时（如实测量，有信息量），只把谓词从「已完成」换成「执行失败」，与同屏
+  // 的错误卡说的是同一件事。暂停轮优先级更高（它也是 system 消息，但结局是操作者
+  // 主动暂停，不是失败）。
+  const completedDurationText = isCronPausedTurn
+    ? (hasDuration && processedMs > 0
+      ? i18nService.t('coworkTurnPausedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : i18nService.t('coworkTurnPaused'))
+    : isFailedTurn
+      ? (hasDuration && processedMs > 0
+        ? i18nService.t('coworkTurnFailedFor').replace('{duration}', formatElapsedDuration(processedMs))
+        : i18nService.t('coworkTurnFailed'))
+      : hasDuration && processedMs > 0
+        ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+        : null;
   const summaryText = isStreaming
     ? i18nService.t('coworkTurnProcessedFor')
       .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
@@ -667,6 +700,9 @@ const AssistantTurnBlock: React.FC<{
   // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
   // 跑到一半没有终点消息，就用当前时刻 —— 所以流式期间这行一直有数、且实时递增。
   const turnStartMs = turn.userMessage?.timestamp;
+  // 定时任务轮：思考誊抄过滤（2026-11-09）只对 cron 轮开。判定用 isScheduledTaskTurn
+  // 同源判据（userMessage 带 cron 唤醒标记），普通会话思考照常展示。
+  const isCronTurn = isScheduledTaskTurn(turn);
   const processedMs = useMemo(() => {
     if (typeof turnStartMs !== 'number' || !Number.isFinite(turnStartMs)) return null;
     const endMs = isStreamingTurn ? liveNowMs : getTurnEndTimestamp(turn);
@@ -758,11 +794,17 @@ const AssistantTurnBlock: React.FC<{
    *
    * 2026-11-07 现场（诊断包 定时 小妙招分享 0c3b20f5 等三个任务）：任务跑着时用户
    * 退出并重启应用，本轮落的是 `CronRunNoResult`「这一轮没有跑完，也没有任何
-   * 结果」。这条 key 在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
+   * 结果」。这条 key 当时在 CONVERSATION_ONLY_ERROR_KEYS 里 —— 它**不进错误条**
    * （错误条那颗「重试」会重跑整个任务，与「应用被关掉」毫无关系），于是
    * `suppressFailureActivity`（= Boolean(activeError)）为假；这一轮又没吐正文，
    * `hasAssistantOutput` 也为假 —— 两条收掉来路都不成立，界面上就是「系统消息卡
    * 说没跑完」+ 紧跟一行红叉「任务执行失败」，用户读成「报错里多了一句失败」。
+   *
+   * 2026-11-11 更新：CronRunNoResult 已移出 CONVERSATION_ONLY_ERROR_KEYS
+   * （用户拍板「只看报错是不是最新的」）—— 它最新的那条现在上抬 warning，
+   * 失败行改由 suppressFailureActivity 收掉，不再走这条来路；这条来路继续服务
+   * 剩下的「告知」族（限流/超时预算用尽、投递渠道未启用、暂停告知）——它们仍然
+   * 不进错误条，suppressFailureActivity 为假，需要第三条来路。
    *
    * 判据只认**本轮真的渲染出来**的那条告知：被后续错误取代（stale）或整组被
    * 成功回复覆盖（superseded）的都不算 —— 那种情况另有更新的消息负责讲清现状，
@@ -791,6 +833,32 @@ const AssistantTurnBlock: React.FC<{
     [consolidatedItems],
   );
   const [isTranslating, setIsTranslating] = useState(false);
+  // 本轮以「操作者暂停定时任务」收尾：turn 头的完成态文案改写为「已暂停 · Xs」
+  //（判据与理由见 AssistantTurnHeader 的 isCronPausedTurn 注释）。只认 errorKey：
+  // 2026-11-12 起暂停通知也带 metadata.error（走 warning 组件），形态与旧错误条
+  // 一致，key 仍是唯一的稳定判据。
+  const isCronPausedTurn = useMemo(
+    () => turn.assistantItems.some((item) => (
+      item.type === 'system'
+      && typeof item.message.metadata?.errorKey === 'string'
+      && item.message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
+    )),
+    [turn.assistantItems],
+  );
+  /**
+   * 本轮是不是「失败轮」—— turn 头的完成态文案据此改写（2026-11-12 用户拍板：
+   * 运行历史里外都要说「余额不足」，详情里不能写「已完成」）。
+   *
+   * 判据直接复用 `turnErrorDisplay`（整组错误收敛，与 warning 条同源），只多一道
+   * superseded 闸：错误被同轮后续成功回复覆盖的轮次（先欠费失败、充值后同一轮
+   * 里跑出最终回复），结局是**跑成了**，写「执行失败」同样是两句话打架。
+   * conversation-only（限流重试额度用尽、投递未送达这类「告知」）本就不进
+   * turnErrorDisplay，天然不算失败轮。
+   */
+  const isFailedTurn = useMemo(() => {
+    if (!turnErrorDisplay) return false;
+    return turnErrorDisplay.messageIds.some(id => !supersededErrorIds.has(id));
+  }, [supersededErrorIds, turnErrorDisplay]);
   // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showTranslation, setShowTranslation] = useState(false);
@@ -879,16 +947,47 @@ const AssistantTurnBlock: React.FC<{
       )}
     </button>
   ) : null;
+  // 本轮有没有「真因 system 错误条」——客户端 settle 落库的那条（余额不足 / 限流 /
+  // 超时…，metadata 带 error / isError）。引擎在失败轮还会把兜底文案（"The agent
+  // run failed before producing a reply." 等）作为**普通 assistant 消息**写进转录，
+  // 两者常在同轮并存（2026-11-11 诗词分享现场：system「当前余额不足」+ assistant
+  // 兜底条，对话窗口的 warning 按 errorGroup 取真因说「余额不足」，运行历史弹窗
+  // 直接渲染消息却把兜底条归一成「模型这一轮没有生成回复」——同一个失败两句话）。
+  // 判据与 coworkActiveError.isCoworkErrorBearingMessage 的 system 半边同源，这里
+  // 只认 system（真因卡由 renderSystemMessage 渲染），不把 assistant 兜底条自身算进来。
+  const turnHasErrorBearingSystemMessage = useMemo(() => (
+    turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      return message.type === 'system'
+        && (message.metadata?.isError === true || hasText(message.metadata?.error));
+    })
+  ), [turn.assistantItems]);
   // 思考项不再从渲染列表里剔除：它按原顺序逐条成块、跟在它对应的步骤附近
   // （2026-10-19 用户要求还回 09-24 之前的逐条形态）。只丢掉内容为空的思考项 ——
   // 它渲染出来只是一行没有正文的「深度思考」，还会把前后两段工具调用切成两组。
+  // 另外丢掉「与真因错误卡并存的引擎兜底 assistant 条」：错误一轮只说一次，以
+  // settle 落库的真因为准（上面那段注释的修法）。没有真因卡的轮子照旧渲染兜底条
+  // ——那种轮里它是唯一的错误信息，不能把话说没。
   const renderItems = useMemo(
-    () => consolidatedItems.filter((item) => !(
-      item.type === 'assistant'
-      && item.message.metadata?.isThinking === true
-      && !hasText(item.message.content)
-    )),
-    [consolidatedItems],
+    () => consolidatedItems.filter((item) => {
+      if (
+        item.type === 'assistant'
+        && item.message.metadata?.isThinking === true
+        && !hasText(item.message.content)
+      ) {
+        return false;
+      }
+      if (
+        turnHasErrorBearingSystemMessage
+        && item.type === 'assistant'
+        && isEngineFailureFallbackText(item.message.content)
+      ) {
+        return false;
+      }
+      return true;
+    }),
+    [consolidatedItems, turnHasErrorBearingSystemMessage],
   );
   // 思考项不参与活动分组：并进组里会被组头收起来，得展开两层才看得到那一段思考，
   // 「每段思考跟在它对应的步骤附近」就没了。它自己成一个 chunk，穿插在组之间。
@@ -992,6 +1091,16 @@ const AssistantTurnBlock: React.FC<{
     // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
     // 2026-10-15 用户口径「这块其他的报错不要展示」。
     if (shouldHideContextCompactionMessage(message)) return null;
+    // 2026-11-11 用户拍板（二次收敛，**只看报错是不是最新的**）：
+    //   - 报错是会话里最新的（尾部之后没有新的 user 消息 / 成功回复）→ 由输入框
+    //     上方的 warning（CoworkModelErrorNotice）承接，消息流里不再渲染 —— 这条
+    //     收敛由 renderConversationItem 的 suppressedMessageIds（= activeError 接管
+    //     的那组 id）完成，**不在这里整条判**。
+    //   - 报错已属于历史（对话已推进）→ warning 收掉，报错在这里照常渲染卡片
+    //     （红卡 / 灰卡 / 余额横幅，见下面各分支）—— 历史报错不能再挂 warning，
+    //     否则新对话会被旧报错拦在输入框上方。
+    // 系统级报错（引擎启动 / 网关 / 基础设施，isSystemLevelCoworkError）无论新旧都
+    // 不上抬 warning，一律在这里渲染卡片。
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
     //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
     const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)
@@ -1021,11 +1130,17 @@ const AssistantTurnBlock: React.FC<{
     // 判据改与错误条/错误组同源：isCoworkErrorBearingMessage（metadata.isError 或
     // metadata.error），只认「这条消息承载错误」，不认落库时 content 填没填。
     //
-    // 例外（2026-11-07）：「操作者停用任务」的**存量旧形态**（带 error + 暂停
-    // errorKey）退回灰色提示卡 —— 用户主动暂停是正常收尾不是故障，主进程新落库的
-    // 中性通知本来就是灰卡，两个形态必须说同一句话（见 isLegacyCronPausedErrorMessage）。
-    const styledAsError = isCoworkErrorBearingMessage(message)
-      && !isLegacyCronPausedErrorMessage(message);
+    // 2026-11-12 用户拍板「我要求这块的报错走 warning」：暂停那一轮不再退灰
+    // —— 主进程落的暂停通知改带 metadata.error（走 warning 组件），卡片与其它
+    // 失败判词一样按错误样式渲染（原先 2026-11-07 的 isLegacyCronPausedErrorMessage
+    // 退灰例外随这次拍板一并撤掉）。
+    //
+    // 同日再拍板（用户原话「上下文对话报错，这块从红色，改成默认的灰色」）：这张
+    // 系统消息卡的**文字与图标**一律用 `text-secondary`（浅色 #6B7280 / 深色
+    // #8B8FA3，走主题 token 不写死 hex），不再走红色。styledAsError 判据保留，
+    // 只决定挂哪颗图标（错误叉 / 绿勾 / 提示感叹号）—— 失败与中性通知的区分
+    // 交给图标形状和输入框上方的 warning 条，不再靠红字。
+    const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
@@ -1057,7 +1172,7 @@ const AssistantTurnBlock: React.FC<{
         <div className="flex items-center gap-2">
           {styledAsError
             ? <i
-              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-red-500"
+              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-secondary"
               style={{ lineHeight: 1 }}
               aria-hidden="true"
             />
@@ -1073,16 +1188,13 @@ const AssistantTurnBlock: React.FC<{
                 aria-hidden="true"
               />
           }
-          {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
-              （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
-              保持原来的次要文字色；CONVERSATION_ONLY 那几条失败判词照错误样式
-              （见上方 styledAsError 的注释）。 */}
-          <div className={`min-w-0 text-xs ${styledAsError ? 'text-red-500' : 'text-secondary'}`}>
+          {/* 2026-11-12 用户拍板：报错卡的文字与图标统一退成 `text-secondary`
+              （浅色 #6B7280），不再走红字。此前 2026-09-22 曾要求「与模型选择器
+              下面的 agentModelInvalidHint 一致」，那条红字要求随之作废。 */}
+          <div className="min-w-0 text-xs text-secondary">
             <MarkdownContent
               content={content}
-              className={`!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 ${
-                styledAsError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
-              }`}
+              className="!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 [&_p]:!text-secondary"
               resolveLocalFilePath={resolveLocalFilePath}
               showRevealInFolderAction
             />
@@ -1203,6 +1315,20 @@ const AssistantTurnBlock: React.FC<{
       // 译文由本轮那颗「译成中文」统一下发：翻哪一段由消息 id 查表决定，
       // 没译文（本来就是中文）的段照旧显示原文。
       if (item.message.metadata?.isThinking) {
+        // 定时任务轮的「清单誊抄段」整段不渲染（2026-11-09）：cron 回灌块把已发
+        // 清单注入 user 消息后，qwen3.6-plus 在 thinking 里反复整段重抄（引擎侧
+        // FOOTER 禁令 b70b46879 实测拦不住），誊抄内容与唤醒消息里的清单完全冗余。
+        // 判据对**原始**文本算（isCronThinkingRestatementSegment），翻译与否不影响；
+        // 落库不动，只过滤展示。普通会话思考不走这条闸。
+        // 2026-11-12：必须把本轮唤醒消息原文一起传下去 —— 判据靠它做内容闸，
+        // 只数编号行形状会把「模型自己列候选主题」当成誊抄整段吞掉（265809a7 会话
+        // 11/01 起 8 轮误杀，11-12 11:27 那轮 10/21 行全灭）。
+        if (
+          isCronTurn
+          && isCronThinkingRestatementSegment(item.message.content, turn.userMessage?.content)
+        ) {
+          return null;
+        }
         // 展开与否按「本轮在跑 且 这一段还在长」算，不直接信消息自带的 isStreaming：
         // 逐条渲染后，任何一段残留 true 都会让它在跑完后仍摊开着（原来合并块用的是
         // 整轮标记，跑完必收起，所以没这问题）。判据与 turnHasSelfIndicatingActivity 同源。
@@ -1370,19 +1496,21 @@ const AssistantTurnBlock: React.FC<{
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
-          <div className="flex-1 min-w-0 py-3">
+          <div className={`flex-1 min-w-0 ${turn.userMessage ? 'pt-6 pb-3' : 'py-3'}`}>
             {headerAgent ? (
               <AssistantTurnHeader
                 agent={headerAgent}
                 processedMs={processedMs}
                 isStreaming={isStreamingTurn}
+                isCronPausedTurn={isCronPausedTurn}
+                isFailedTurn={isFailedTurn}
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
                 action={translateAction}
               />
             ) : null}
-            <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
+            <div className={`flex flex-col gap-[10px] [&>.cowork-assistant-message-meta]:mt-1.5${headerAgent ? ' mt-4' : ''}`}>
             {!headerAgent && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}
@@ -1410,7 +1538,6 @@ const AssistantTurnBlock: React.FC<{
                         onDeployLocalService={onDeployLocalService}
                         onOpenHtmlFile={onOpenHtmlFile}
                         onOpenPreview={onOpenArtifactPreview}
-                        reserveShareSlot={artifactCards.length > 1}
                       />
                     ))}
                   </div>

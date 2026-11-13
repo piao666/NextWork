@@ -55,7 +55,7 @@ export const PROFILE_FILES = Object.values(ProfileFile);
 export const AGENTS_MANAGED_MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
 export const DISTILLED_SKILL_PREFIX = 'distilled-';
 export const DistillationLimits = {
-  Name: 20, Goal: 4000, TaskPlan: 12000, Note: 1000, FileCount: 10,
+  Name: 20, Goal: 4000, TaskPlan: 12000, InitialSoulCharacters: 12000, Note: 1000, FileCount: 10,
   FileBytes: 20 * 1024 * 1024, ExpandedBytes: 64 * 1024 * 1024,
   PdfVisionPages: 20, PdfVisionPageBytes: 5 * 1024 * 1024, DistillationVisionPages: 20,
   TextCharacters: 2_000_000, ChunkCharacters: 6000, ModelResponseBytes: 256 * 1024,
@@ -68,7 +68,7 @@ export const DISTILLATION_EXTENSIONS = ['jpg', 'jpeg', 'png', 'pdf', 'ppt', 'ppt
 export const initialProfileSchema = z.object({
   [ProfileFile.Agents]: z.string().max(8000),
   [ProfileFile.Identity]: z.string().max(600),
-  [ProfileFile.Soul]: z.string().max(3000),
+  [ProfileFile.Soul]: z.string().max(DistillationLimits.InitialSoulCharacters),
   [ProfileFile.User]: z.string().max(4000),
 }).partial().strict().refine(files => Object.values(files).every(content => content === undefined
   || (!content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))));

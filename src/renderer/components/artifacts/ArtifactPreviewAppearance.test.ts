@@ -102,3 +102,16 @@ test('keeps default card colors separate from dark mode and custom skins', () =>
   expect(css).toContain('[data-skin-active="true"] .artifact-preview-card-row {\n  background-color: var(--lobster-surface-raised);');
   expect(css).toContain('[data-skin-active="true"] .artifact-preview-card-action {\n  border-color: var(--lobster-border);');
 });
+
+test('keeps the only open-with action on the right without a hidden share slot', () => {
+  const store = configureStore({ reducer: () => ({}) });
+  const html = renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(ArtifactPreviewCard, {
+      artifact: { ...artifactFixture, type: ArtifactTypeValue.Video, title: 'movie.mp4', fileName: 'movie.mp4', filePath: 'C:/movie.mp4' },
+    }),
+  }));
+  expect(html.match(/class="artifact-preview-card-action/g)).toHaveLength(1);
+  expect(html).toContain('artifact-preview-card-action ml-auto');
+  expect(html).not.toContain('invisible inline-flex');
+});

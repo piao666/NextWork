@@ -314,6 +314,40 @@ export type TurnRetryEligibilityInput = {
    * 保鲜窗口内的证据，三重收窄，不认裸文本。
    */
   endpointClosed?: boolean;
+  /**
+   * 同参数工具调用死循环（2026-11-11 线上客户端反馈新增）。
+   *
+   * 现场原话：「线上客户端反馈，这块工具调用超过 20 次结果任务失败了……是否把这些
+   * 信息反馈给大模型判断了？」以及用户定的方向：「这块调用 20 次停了，重试然后
+   * 使用大模型进行判断，加个条件呗」。
+   *
+   * 形态：同一个工具、**字节级完全相同**的参数连续重发到适配层硬闸
+   *（`resolveMaxIdenticalToolRepeatStop`，默认 20）。这一位与上面那几个
+   * **同族但方向相反** —— 它们都是「引擎报成功、这一轮没拿到结果」，这条是
+   * 「这一轮在原地打转」：引擎每次调用都正常执行了，只是模型自己**看不见**
+   * 「我刚刚已经用一模一样的参数发过一次」（它每轮都以为自己是在第一次做这件事）。
+   *
+   * 为什么归 `retryable` 而不是 `switch-now`：死循环的成因可能在**任务理解**
+   *（模型不知道该换一条路），也可能在**上下文**（第 8 次那记 steer 被已经排队的
+   * 同批调用吞掉了，见 adapter 的 `buildIdenticalToolCallRepeatFeedback` 注释）。
+   * 这两种都是「给一次带判词的重发就能改」，不是「这个模型拿不到」。重发时
+   * `buildTurnRecoveryPrompt` 会把「你已经用完全相同的参数调用了 N 次」这条
+   * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
+   */
+  identicalToolCallLoop?: boolean;
+};
+
+/** `buildTurnRecoveryPrompt` 的取证上下文（目前只有同参数死循环一位）。 */
+export type TurnRecoveryPromptContext = {
+  /**
+   * 同参数死循环的取证：工具名 + 连续重复次数。见
+   * `TurnRetryEligibilityInput.identicalToolCallLoop` 的形态说明。
+   *
+   * 刻意不写成布尔：重发判词里必须给出**具体是哪把工具、重复了多少次** ——
+   * 只陈述可验证的事实（理由同 adapter 的 buildIdenticalToolCallRepeatFeedback：
+   * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
+   */
+  identicalToolCallLoop?: { toolName: string; repeats: number };
 };
 
 /**
@@ -402,6 +436,10 @@ export function classifyTurnRetryFailure(
   // 的口径（默认重试，只在明确知道重试无意义时才排除）进重试集合。noSpace 形态
   // （窗口写满）在调用点就被排除，不会走到这里。
   if (input.outputLengthTruncated) return 'retryable';
+  // 同参数工具调用死循环（2026-11-11）：与上面三位同族 —— 引擎每次都报成功
+  // （工具确实执行了、有结果），所以拿不到任何错误文本；但这一轮**明确没推进**
+  // （同一个调用原样重发了 N 次）。放在最后：真错误文本优先按原分类走。
+  if (input.identicalToolCallLoop) return 'retryable';
   return null;
 }
 
@@ -496,21 +534,19 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
   /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
   totalStepsUsed: number;
   /**
-   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（换模型只会抖 ——
-   * 见 coworkAutoFailover 文件头的「NOT switchable: … timeouts」，那条纪律没动）。
+   * 该形态允不允许换模型。缺省 true。2026-11-10 用户改判起，**timeout 一类在
+   * auto 态下不再传 false**（原话「auto 模式，只要是报错：重试 3 次，+ 自动换
+   * 其他下发的模型」）—— 旧纪律「timeout 不换模型」被 2026-11-09 现场推翻：
+   * 「无可用渠道」503 被引擎归成 timeout 后，auto 3 次同模型重试即放弃
+   * （reason=switch-not-allowed），路由链形同虚设。真断链由调用方更前面的
+   * isOfflineNetworkFailure 拦、账号类由 classifyTurnRetryFailure 停，放开的
+   * 只是「引擎报错」这半边。
    *
-   * **别把这句读成「超时不用管」**（2026-10-14 线上「模型响应超时」复盘改）：
-   * `switchAllowed: false` 只在**预算用尽后的 switch 分支**生效 —— timeout 形态照样
-   * 会先在本模型上重试满 3 次，用尽才落到 `give-up reason=switch-not-allowed`。
-   * 引擎侧那条同模型 idle 重试（`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1`）另有
-   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
-   * 长工具链跑完再收尾超时的形态**不满足**，指望不上它。
-   *
-   * 另一个 `switchAllowed: false` 的来源是**手选态**（非 auto，2026-10-20 改判）：
-   * 语义完全相同 —— 关掉「换模型」、保留「同模型重试」，3 次用尽后落同一个
-   * `give-up reason=switch-not-allowed`。唯一额外的要求是调用方得把
-   * `emptyResponse` 一起收起，否则 D5（空响应直接换）会在「换不动」时退化成
-   * 一次都不重试。判据是那个 `!userPickedModel`，见 adapter 的护栏。
+   * 仍传 false 的来源只剩**手选态**（非 auto，2026-09-22 纪律）：语义是关掉
+   * 「换模型」、保留「同模型重试」，3 次用尽后落 `give-up reason=switch-not-allowed`。
+   * 唯一额外的要求是调用方得把 `emptyResponse` 一起收起，否则 D5（空响应直接换）
+   * 会在「换不动」时退化成一次都不重试。判据是那个 `!userPickedModel`，见
+   * adapter 的护栏。
    */
   switchAllowed?: boolean;
   /** 空响应：直接换模型，不走同模型重试（D5）。 */
@@ -571,11 +607,32 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
  * attempt failed mid-flight and it must continue (not restart) the task.
  * The re-drive reuses the turn's original prompt/options (autoFailover
  * payload shape) — this text is only used when that payload is unavailable.
+ *
+ * `context` 是 2026-11-11 新增的取证通道（目前只有同参数死循环一位）。
+ *
+ * 为什么必须要它：重发轮本身是「原任务重放」，模型看不到「我上一轮已经原样
+ * 发过 20 次」——它每轮都以为自己第一次做这件事。没有这句判词，重发只是在
+ * 同一个死循环上再烧一次预算；有了它，模型才拿得到「这条路走不通」这个
+ * 它自己无法观测到的事实。判词只陈述**可验证的事实**（工具名 + 次数），
+ * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
+ * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  */
-export function buildTurnRecoveryPrompt(originalPrompt: string): string {
+export function buildTurnRecoveryPrompt(
+  originalPrompt: string,
+  context?: TurnRecoveryPromptContext,
+): string {
   const trimmed = originalPrompt?.trim();
+  const loopHint = context?.identicalToolCallLoop
+    ? [
+      `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
+      + `被用完全相同的参数连续调用了 ${context.identicalToolCallLoop.repeats} 次，任务没有推进。`
+      + '这条路走不通：不要再用同样的参数调用它。请换一种做法（改参数、换工具，'
+      + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
+    ]
+    : [];
   return [
     '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。',
+    ...loopHint,
     '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
     ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
   ].join('\n');
@@ -633,12 +690,49 @@ const DEFERRED_PROMISE_MARKERS =
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
+/**
+ * 句界切分 —— 口径与 DEFERRED_PROMISE_MARKERS 认「先…」句界的那套一致
+ * （`。！？\n；`），供逐句判定用。
+ */
+const DEFERRED_PROMISE_SENTENCE_SPLIT = /[。！？\n；]/;
+/**
+ * 第二人称 / 条件式引导信号（2026-11-10 客户机 TWT 现场新增，同族第三案）。
+ *
+ * 现场（会话 2813bd7c「什么是星枢」，qwen3.7-max）：一轮带 exec 工具、答案完整
+ * 正确 ——「当前会话没有收到任何文件，项目目录也是空的」—— 但收尾是对**用户**
+ * 的客套提议：
+ *   「…如果你手边有《星枢智能体工作平台产品白皮书》的文件，直接发到这个对话里
+ *    就行，**我来帮你分析**。」
+ * 尾窗命中 `我来` ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次（每次重驱又过一遍路由
+ * 分级把模型切到 deepseek-v4-flash-0731），每次重驱各落一条新消息 —— 用户看到
+ * **同一段答案刷了 3 遍**、模型名还换了（16:20:15 / 16:20:35 / 16:20:47 三条终稿）。
+ * 第二轮重驱的答案收尾几乎复刻（「发给我就行，**我来帮你分析整理**。」）—— 自愈
+ * prompt 本身就劝模型「从中断处继续」，答完还是这句客套，于是连环命中到预算烧完。
+ *
+ * 区分点：`我来/让我` 在真案（10-22 PPT 现场）里是**模型自述**——「我来构造函数
+ * 生成单个卡片 XML。让我写这个生成脚本。」——句子里没有第二人称；而客套案的
+ * 承诺句是对用户说的，句子内必带 `你/您`（或「如果/一旦/的话」这类条件式引导）。
+ * 所以判定改为**逐句**：命中承诺词的句子若同时带这些信号，是「面向用户的提议」
+ * 而不是「只规划不动手」，不算承诺句。
+ *
+ * 取窄代价照旧：模型自述里真带「你」的承诺句（「让我先把你说的目录解包」）会被
+ * 放过 —— 少一次自动续写，比给已答完的轮白追一轮（还得重计费、再刷一条重复
+ * 回复）便宜，与上方 10-28 收窄注释同一取舍。
+ */
+const DEFERRED_PROMISE_USER_FACING_SIGNALS =
+  /[你您]|如果|一旦|的话/;
 
 export function looksLikeDeferredExecutionPromise(text: string): boolean {
   const tail = text.trimEnd().slice(-DEFERRED_PROMISE_TAIL_WINDOW);
   if (!tail) return false;
   if (DEFERRED_PROMISE_COMPLETION_MARKERS.test(tail)) return false;
-  return DEFERRED_PROMISE_MARKERS.test(tail);
+  // 逐句判定：承诺词与「第二人称/条件式信号」落在同一句 ⇒ 面向用户的收尾客套，
+  // 不算承诺句（2026-11-10 现场，见上方注释）。句界口径与「先…」判据一致。
+  return tail
+    .split(DEFERRED_PROMISE_SENTENCE_SPLIT)
+    .some(sentence =>
+      DEFERRED_PROMISE_MARKERS.test(sentence)
+      && !DEFERRED_PROMISE_USER_FACING_SIGNALS.test(sentence));
 }
 
 /**

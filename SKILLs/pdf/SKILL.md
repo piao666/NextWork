@@ -50,6 +50,31 @@ const fontkit = require('@pdf-lib/fontkit');
 })();
 ```
 
+### Layout discipline for pdf-lib drawing
+
+A PDF that "compiles" can still be unreadable. Follow these rules for anything
+beyond a single line of text:
+
+1. **`drawCircle` takes `size` (= the RADIUS). There is no `radius` option.**
+   Passing `radius:` is silently ignored; with no valid `size` pdf-lib draws a
+   ~200 pt circle that swallows half the page. Always write
+   `page.drawCircle({ x, y, size: r, ... })`.
+2. **Measure, then draw.** Size every box from the text it must hold:
+   `lines = wrap(text)` → `boxH = lines.length * lineHeight + padding`. Never
+   hard-code box heights or table row heights — a fixed-height box overflows
+   and overlaps neighbouring rows as soon as the content is longer than you
+   guessed. pdf-lib has `font.heightAtSize(size)` (no `heightOfTextAtSize`).
+3. **Draw backgrounds first, text last.** Later draws paint over earlier
+   ones; a rectangle drawn after its text covers the text.
+4. **Center text inside a circle by metrics, not by guessed offsets:**
+   `x = cx - font.widthOfTextAtSize(t, size) / 2`,
+   baseline `y ≈ cy - size * 0.36`.
+5. **Wrap CJK text character by character** (no spaces to break on), and
+   never drop lines silently at the page bottom — start a new page instead.
+6. **A table of contents needs page numbers.** Track the page number as you
+   add pages, and put dotted leaders + the number on each TOC row. Stripe
+   rows by row index (`i % 2`), never by y-coordinate modulo.
+
 Save it as a `.js` file and run it with `node your-script.js`. For the full font-scan
 helper, text wrapping, tables and more drawing APIs, read
 [reference.md](reference.md) before building anything non-trivial.

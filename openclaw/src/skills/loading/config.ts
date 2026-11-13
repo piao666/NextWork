@@ -126,8 +126,10 @@ export function shouldIncludeSkill(params: {
   config?: OpenClawConfig;
   bundledAllowlist: ReadonlySet<string> | undefined;
   eligibility?: SkillEligibilityContext;
+  /** Precomputed PATH probe signature so a fleet pass stats PATH once, not per skill. */
+  pathProbeSignature?: string;
 }): boolean {
-  const { entry, config, bundledAllowlist, eligibility } = params;
+  const { entry, config, bundledAllowlist, eligibility, pathProbeSignature } = params;
   const skillKey = resolveSkillKey(entry.skill, entry);
   const skillConfig = resolveSkillConfig(config, skillKey);
 
@@ -145,7 +147,9 @@ export function shouldIncludeSkill(params: {
     remotePlatforms: eligibility?.remote?.platforms,
     always: entry.metadata?.always,
     requires: entry.metadata?.requires,
-    hasBin: hasBinary,
+    hasBin: pathProbeSignature
+      ? (bin: string) => hasBinary(bin, pathProbeSignature)
+      : hasBinary,
     hasRemoteBin: eligibility?.remote?.hasBin,
     hasAnyRemoteBin: eligibility?.remote?.hasAnyBin,
     hasEnv: (envName) =>

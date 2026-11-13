@@ -3434,6 +3434,58 @@ describe("cron service timer regressions", () => {
     expect(job.state.nextRunAtMs).toBe(expectedNextMs);
   });
 
+  it("force run covering an expired backoff slot advances to the natural slot", () => {
+    // 2026-11-12 现场定案（客户机 job 833bc376，NextWork patch 同名）：失败轮写
+    // 30s retry-backoff 槽位后，客户端 any-error 换模型用 cron.run(force) 立即
+    // 重跑。run 执行期间槽位到期，preserve 若原样保留过期时间戳，run 一结束
+    // 调度器就按「未消费的到期槽」立刻补跑一轮（现场 16:51:38 第三轮，近史
+    // 去重把它压成无产出）。过期槽位由本次 run 覆盖，推进到下一个自然槽。
+    const failedStartMs = Date.parse("2026-11-12T16:50:00.000Z");
+    const failedEndMs = failedStartMs + 3_000;
+    const backoffSlotMs = failedEndMs + 30_000; // 16:50:33
+    const forceStartMs = Date.parse("2026-11-12T16:50:09.000Z");
+    const forceEndMs = Date.parse("2026-11-12T16:51:36.000Z");
+    const naturalNextMs = Date.parse("2026-11-12T17:00:00.000Z");
+
+    const job = createIsolatedRegressionJob({
+      id: "force-run-expired-backoff-slot",
+      name: "force run expired backoff slot",
+      scheduledAt: failedStartMs,
+      schedule: { kind: "cron", expr: "*/10 * * * *", tz: "UTC" },
+      payload: { kind: "agentTurn", message: "run" },
+      state: {},
+    });
+    const state = createRunningCronServiceState({
+      storePath: "/tmp/cron-force-run-expired-backoff-slot.json",
+      log: noopLogger,
+      nowMs: () => forceEndMs,
+      jobs: [job],
+    });
+
+    // 第 1 轮：定时触发失败 → 30s error backoff（对应引擎日志
+    // "cron: applying error backoff backoffMs: 30000"）。
+    applyJobResult(state, job, {
+      status: "error",
+      error: "LLM request failed: provider rejected the request schema or tool payload.",
+      startedAt: failedStartMs,
+      endedAt: failedEndMs,
+    });
+    expect(job.state.nextRunAtMs).toBe(backoffSlotMs);
+
+    // 第 2 轮：客户端换模型后 cron.run(force) 重跑成功，执行窗口覆盖退避槽。
+    applyJobResult(
+      state,
+      job,
+      { status: "ok", startedAt: forceStartMs, endedAt: forceEndMs },
+      { scheduleMode: "preserve" },
+    );
+
+    expect(job.state.lastRunAtMs).toBe(forceStartMs);
+    expect(job.state.lastStatus).toBe("ok");
+    expect(job.state.nextRunAtMs).toBe(naturalNextMs);
+    expect(job.state.forcePreservedNextRunAtMs).toBeUndefined();
+  });
+
   it("persists and warns with last cron run diagnostics", () => {
     const startedAt = Date.parse("2026-04-14T12:00:00.000Z");
     const endedAt = startedAt + 500;

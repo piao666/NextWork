@@ -220,10 +220,68 @@ const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
   && isEngineFailureFallbackText(message.content)
 );
 
+/**
+ * 暂停通知（操作者亲手停用任务）的统一识别：`type:'system'` + 暂停 errorKey。
+ * 覆盖两种落库形态 —— 1112 起带 metadata.error 的新形态，与 1112 前只带 errorKey
+ * 的存量形态（见 isLegacyCronDisabledNotice 的说明）。errorKey 判据的纪律同
+ * sessionTailHasCronDisabledNotice：这个 key 只会由暂停出口落，别的出口不会写它。
+ */
+const isCronDisabledNotice = (message: CoworkMessage): boolean => (
+  message.type === 'system'
+  && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
+);
+
+/**
+ * 2026-11-07 ~ 2026-11-12 窗口期落库的**存量**暂停通知：1107 第三态只带 errorKey、
+ * 不带 `metadata.error`（中性通知形态）。1112 拍板翻案后 settleCronRunDisabledByOperator
+ * 落库带 error，新消息没问题；但存量那条（用户 2026-11-13 报障现场，会话 61c660ba
+ * seq 118「测试8」）永远不满足下面 isError/error 两个判据 → warning 一次都不弹，
+ * 暂停通知只以提示卡躺在消息流里 —— 与拍板口径正好相反。
+ *
+ * ⚠️ 绝不能放宽成「带 errorKey 就算 error-bearing」：CronSilentCompletion /
+ * TurnRetriesExhausted / CronRateLimitExhausted 等一整族中性告知落库时**刻意**只带
+ * errorKey 不带 error（见 coworkErrorClassify 与 openclawRuntimeAdapter 各处的注释），
+ * 卷进来会把成功轮渲染成红色待办、把警告条弹到本不该弹的位置。
+ */
+const isLegacyCronDisabledNotice = isCronDisabledNotice;
+
 export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => (
   ERROR_BEARING_TYPES.has(message.type)
   && (message.metadata?.isError === true || hasText(message.metadata?.error))
-) || isEngineFailureFallbackMessage(message);
+) || isEngineFailureFallbackMessage(message) || isLegacyCronDisabledNotice(message);
+
+/**
+ * 「报错已经属于历史」的分界信号 —— 收掉输入框上方 warning 的依据
+ * （2026-11-11 用户拍板二次收敛：**只看报错是不是最新的**）。
+ *
+ * 报错之后对话已推进过的两种形态：
+ *  - **用户又发了消息**：新一轮对话开始，历史报错不能再挂 warning —— 否则新对话
+ *    被那条旧报错拦在输入框上方（用户原话「没办法使用 warning，不然新对话会被
+ *    拦截发送」）。报错回到消息流里的卡片样式。
+ *  - **成功的 assistant 回复**：有正文、不是思考流、也不是引擎失败时的那句兜底
+ *    文案（后者由 isEngineFailureFallbackMessage 划到「错误」那边去了）。
+ *
+ * **不算**推进：中性系统通知、thinking 流、tool 消息 —— 报错后面只跟着这些时，
+ * 它仍是「最新的报错」，warning 照挂（2026-11-11 测试反馈的现场：余额报错之后跟了
+ * 一条暂停通知，报错正是最新的、该走 warning，原先却被「尾部不是错误」整个吞掉）。
+ * ⚠️ 2026-11-12 拍板后暂停通知本身已是 error-bearing（1112 落库带 error，1113 起
+ * 存量 errorKey-only 形态也由 isLegacyCronDisabledNotice 兜住），所以「报错 → 暂停
+ * 通知」的尾部在倒扫时**先命中暂停通知自己**（它是更新的报错，且是 run 终局），
+ * 不会再走到这里问它算不算推进 —— 本分支认的中性通知只剩真正告知类的 key。另有成功的系统告知：定时任务「静默完成」
+ * （CronSilentCompletion，成功的一种形态）。
+ */
+const isHistoricizingMessage = (message: CoworkMessage): boolean => {
+  if (message.type === 'user') return true;
+  if (message.type === 'assistant') {
+    return message.metadata?.isThinking !== true
+      && !isEngineFailureFallbackMessage(message)
+      && hasText(message.content);
+  }
+  if (message.type === 'system') {
+    return message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion;
+  }
+  return false;
+};
 
 /**
  * 只在对话流里讲、**不上升为输入框上方错误条**的错误。
@@ -272,41 +330,44 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
-  /**
-   * 「这一轮定时任务从头到尾没回报过任何终态」——客户端等满追踪窗口后补判的那条
-   * （落点见 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice）。
-   *
-   * 与上面三条同构的**告知**，也是一条已经过时的判词：它是几十小时前某一轮丢了
-   * 终态的历史记录，留在对话流里能让人翻回去看清当时发生了什么；一旦被抬到输入框
-   * 上方，就成了「现在这一轮挂了、点重试」的待办 —— 而那颗「重试」重跑的是**整个
-   * 任务**（模型再跑一遍、再花一次钱），且重跑与当初丢终态的原因（应用退出/重启）
-   * 毫无关系。
-   *
-   * 2026-11-05 实机现场（钉钉私聊，job fa5805df「每日英语学习」）：会话中部躺着
-   * 11:01 与 11:09 两条这条错误（`coworkErrorCronRunNoResult`），尾部是同一天
-   * 18:13 的 `coworkErrorCronSilentCompletion`「已正常完成」—— 历史卡片被读成
-   * 「电脑端先报错并提前输出结束」，与手机端收到的那条正文对不上，用户据此判定
-   * 「同一轮既完成又失败」。silent completion 那条本来就只带 errorKey、不进错误条
-   * （见 coworkErrorClassify 里 CronSilentCompletion 的注释），这条也照同一口径，
-   * 两条判词才不会在同一屏上互相打架。
-   */
-  CoworkErrorI18nKey.CronRunNoResult,
-  /**
-   * 「操作者亲手停用任务」中止的那一轮（2026-11-07，诊断包 d97cd0b7「任务暂停
-   * 报错」定案）—— 用户主动暂停是正常收尾，不是待办更不是故障。
-   *
-   * ⚠️ 这一条只管**存量数据**：2026-11-07 起主进程的暂停出口
-   * （settleCronRunDisabledByOperator）落的是不带 `metadata.error` 的中性通知，
-   * 本来就不进这条判定链；但升级前落库的旧会话里躺着带 error + errorKey 的
-   * 旧形态（诊断包里 seq 365 那条），不加的话用户翻旧会话照样弹错误条 +
-   * 红卡，同一个动作新旧两个说法。
-   *
-   * 与上面四条同构地「留在对话流」；样式侧由 AssistantTurnBlock 对这个 key
-   * 退灰（见 renderSystemMessage 的 styledAsError）—— 旧消息因此从红卡回到
-   * 灰提示卡，与新落库形态一致。
-   */
-  CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
+
+/**
+ * ⚠️ **不在这个集合里**：CronRunDisabledByOperator「操作者亲手停用任务」。
+ *
+ * **2026-11-12 用户拍板移出**（原话「我要求这块的报错走 warning」）—— 暂停那一轮
+ * 现在走输入框上方的 warning 组件，卡片也回到红色错误样式。
+ *
+ * 决策史（此前翻过三轮，均已被这次拍板推翻，留作记录别再翻回去）：
+ *   - 2026-10-10 静默结算；
+ *   - 2026-10-12 落错误条（用户读成「任务出故障了」）；
+ *   - 2026-11-07 第三态：主进程落**不带 metadata.error** 的中性通知、只留在对话流，
+ *     本集合收下旧版存量形态（带 error + 暂停 key）兜底；
+ *   - **2026-11-12 拍板**：暂停也上抬 warning。主进程落库改为带 `metadata.error`
+ *     （见 settleCronRunDisabledByOperator），本集合同步移出。
+ *
+ * ⚠️ 别顺手翻掉 CronRunCancelledByOperator（删除任务 / 取消某次运行）：那句是另一
+ * 件事，维持错误条行为不动（重试按钮还有「重跑那个任务」的实际出路）。
+ */
+
+/**
+ * ⚠️ **不在这个集合里**：CronRunNoResult「这一轮没有跑完，也没有任何结果」。
+ * 2026-11-05 它曾被收进来（现场：钉钉私聊 job fa5805df，会话中部躺着 11:01 /
+ * 11:09 两条丢终态的历史判词，尾部是 18:13 的「已正常完成」，用户读成「同一轮
+ * 既完成又失败」）；2026-11-11 用户拍板「**只看报错是不是最新的**」后移出：
+ *
+ *   - 11-05 那个现场由尾扫自然兜住，不再需要这条豁免：resolveActiveCoworkError
+ *     从尾部倒扫，先命中 18:13 的 CronSilentCompletion（isHistoricizingMessage
+ *     认它）→ return null，warning 不弹；错误照常留在消息流里当历史卡片。
+ *   - 而豁免留在集合里的唯一剩余作用，是把**尾部就是这条错误**的现场也一并拦掉
+ *     —— 2026-11-11 13:37 实证（job 955dccb3「娱乐新闻推荐」：13:37 唤醒 →
+ *     13:40:39 落 CronRunNoResult，是会话最后一条），用户原话「我当前的这条定时
+ *     任务，是最后一条啊？应该展示warning组件啊？」。任务执行没跑完就是当前执行
+ *     报错，与 CronRunInterruptedByRestart（同日已从 SYSTEM_LEVEL_ERROR_KEYS
+ *     移出，见那段注释）同一口径：最新 → 上抬 warning，历史 → 消息流卡片。
+ *   - 移出后 11-07 现场（turnHasCronFailureNotice 的立身之本）不再依赖第三条
+ *     来路：NoResult 上抬 warning → suppressFailureActivity（= Boolean
+ *     (activeError)）为真，底部「任务执行失败」行照旧被收掉。
 
 /**
  * 导出给渲染侧用：AssistantTurnBlock 要把它从「本轮报错组」里摘出去 —— 它跟引擎那条
@@ -319,22 +380,78 @@ export const isConversationOnlyError = (message: CoworkMessage): boolean => (
 );
 
 /**
- * 这条消息是不是「操作者停用任务」的**旧版错误条形态**（带 error + 暂停 errorKey）。
+ * **系统级**报错 —— 成因在本机引擎 / 网关 / 会话基础设施，不是「这一轮模型请求 /
+ * 上下文输出」本身（2026-11-11 用户拍板口径：输入框上方的 warning 只承接 agent
+ * 输入交互、上下文输出这一链路的报错；引擎启动这类系统 message 报错留在对话流里
+ * 照常渲染成卡片）。
  *
- * 2026-11-07 起主进程对暂停落的是中性通知（不带 metadata.error，见
- * settleCronRunDisabledByOperator）—— 那种形态 `isCoworkErrorBearingMessage`
- * 本来就判 false，不走错误样式。这个 helper 认的是**升级前的存量消息**：
- * 带着旧版的 error / isError 字段、errorKey 却是暂停 key。渲染成红卡会把它
- * 说成故障，退灰（提示图标）才与新形态、与「暂停是用户自己的动作」一致。
- *
- * 唯一调用点：AssistantTurnBlock 的 styledAsError —— 把这类存量消息从错误
- * 样式里摘出去。新形态不经过这里（非 error-bearing），不重复。
+ * 判定按 key 精确命中（与 isConversationOnlyError 同构），不按文案反推 —— 多条
+ * 余额文案共用同一句话的前车之鉴见 getSystemMessageErrorKey 的注释。**唯一例外**
+ * 是 errorKey 落库之前（2026-10-12 起 buildRuntimeErrorMetadata 才写）的历史消息：
+ * 它们只有 metadata.error / content 里的引擎原文，两道闸（这里与
+ * AssistantTurnBlock renderSystemMessage 的收卡片判定）都只认 key 的话整条漏过 ——
+ * 2026-11-11 报障实证：11-09 落库的 `Agent "twin-…" no longer exists in
+ * configuration`（无 errorKey）在新包上被反推出 AgentConfigMissing，卡片被收走、
+ * 错误条照弹「这个数字分身当前不可用」，把两天前已自愈的瞬时错当成了当前错。
+ * 所以对**无 key** 的消息回落一次 classifyErrorKey（优先 metadata.error，与
+ * getSystemMessageErrorKey 同一优先级）：能分到系统级 key 的按系统级走 —— 卡片
+ * 留在对话流里当历史痕迹，不上抬 warning。有 key 的仍只认 key（key 压过文案，
+ * 语义见 hasNamedCause 里那段说明）。
  */
-export const isLegacyCronPausedErrorMessage = (message: CoworkMessage): boolean => (
-  isCoworkErrorBearingMessage(message)
-  && typeof message.metadata?.errorKey === 'string'
-  && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronRunDisabledByOperator
-);
+const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
+  /** 引擎未就绪（会话建立时网关还没起来）。 */
+  CoworkErrorI18nKey.EngineNotReady,
+  /** 引擎连接中断 —— 本机 gateway 断了，不是模型请求本身失败。 */
+  CoworkErrorI18nKey.GatewayDisconnected,
+  /** 引擎正在重启（draining）。 */
+  CoworkErrorI18nKey.GatewayDraining,
+  /** 引擎内存不足并已自动重启 —— 基础设施事件。 */
+  CoworkErrorI18nKey.GatewayHeapOutOfMemory,
+  /** 引擎服务正在重启。 */
+  CoworkErrorI18nKey.ServiceRestart,
+  /** 会话启动失败（引擎侧 session start 报错）。 */
+  CoworkErrorI18nKey.SessionStartFailed,
+  /** 会话续发失败（引擎侧 continue 报错，基础设施层）。 */
+  CoworkErrorI18nKey.SessionContinueFailed,
+  /** 会话文件被锁（本地文件系统问题）。 */
+  CoworkErrorI18nKey.SessionFileLocked,
+  /** 历史记录过大、引擎保护性拒发 —— 引擎侧保护，不是这一轮请求挂了。 */
+  CoworkErrorI18nKey.TranscriptOversized,
+  /** 引擎 transcript 投影重建中（可自愈的瞬时态）。 */
+  CoworkErrorI18nKey.TranscriptProjectionRebuilding,
+  /** 引擎插件世代更换导致这一轮被拒（配置同步 / 引擎重载触发）。 */
+  CoworkErrorI18nKey.RuntimeReloaded,
+  /**
+   * ⚠️ **不在**这个集合里：CronRunInterruptedByRestart（应用重启打断了正在跑的
+   * 任务轮）。2026-11-11 用户拍板（对着实录纠正）：任务**执行**被中断是当前执行
+   * 报错，报错是最新一条时走输入框上方的 warning 组件 —— 它不属于「引擎启动
+   * message 报错」那类系统级例外。此前把它归进系统级还连带制造了重复：warning
+   * 不弹 → activeError 为空 → suppressFailureActivity（= Boolean(activeError)）
+   * 为假，turn 底部那行「任务执行失败」照旧渲染，与消息流里的错误卡片并排两条。
+   * 上抬 warning 后两处一起被收敛（suppressedMessageIds 收卡片、
+   * suppressFailureActivity 收失败行）。
+   */
+  /** 分身配置未送达引擎内存 / 分身已删（引擎配置侧，可自愈）。 */
+  CoworkErrorI18nKey.AgentConfigMissing,
+  /** 会话归属的 agent 在引擎里不存在（引擎配置侧）。 */
+  CoworkErrorI18nKey.AgentMissing,
+]);
+
+/** 系统级报错：留在对话流里渲染卡片，不上抬输入框上方的 warning。 */
+export const isSystemLevelCoworkError = (message: CoworkMessage): boolean => {
+  const storedKey = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey.trim()
+    : '';
+  if (storedKey) return SYSTEM_LEVEL_ERROR_KEYS.has(storedKey);
+
+  // 历史（errorKey 落库之前的）消息：回落一次原文分类，判定优先级与
+  // getSystemMessageErrorKey 一致 —— metadata.error 优先于 content。只对
+  // 「能分到系统级 key」生效，分不到的一律 false，行为与旧版完全一致。
+  const errorText = hasText(message.metadata?.error) ? message.metadata?.error : message.content;
+  if (typeof errorText !== 'string') return false;
+  const classified = classifyErrorKey(errorText);
+  return classified !== null && SYSTEM_LEVEL_ERROR_KEYS.has(classified);
+};
 
 /**
  * 引擎表示「这一轮输出被长度上限截断」的 stopReason 取值。
@@ -1101,11 +1218,11 @@ const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
 /**
  * 这一条错误值不值得被「本轮后来跑成了」覆盖 —— 参与 superseded 判定的错误。
  *
- * 排除掉只在对话流里讲的那条（CONVERSATION_ONLY_ERROR_KEYS，目前只有「限流重试额度
- * 用尽」）：上面那套语义说的是「**这一轮**后来又跑成了，那句『这轮失败』的判词已经
- * 过时」，而这条讲的根本不是这一轮 —— 它说的是「这个定时任务该换个模型了」。后面那条
- * 成功回复是用户在会话里另发的一句话，并没有把「任务该换模型」解决掉，凭什么把提示
- * 收走。
+ * 排除掉只在对话流里讲的那几条（CONVERSATION_ONLY_ERROR_KEYS 的「告知」族，如
+ * 「限流重试额度用尽」）：上面那套语义说的是「**这一轮**后来又跑成了，那句『这轮
+ * 失败』的判词已经过时」，而这条讲的根本不是这一轮 —— 它说的是「这个定时任务该
+ * 换个模型了」。后面那条成功回复是用户在会话里另发的一句话，并没有把「任务该换
+ * 模型」解决掉，凭什么把提示收走。
  *
  * 2026-10-19 调试面板上一眼看出（用户原话：「点击一个报错按钮，显示之前的末尾报错
  * 信息，这块是啥啊？」）：写入后界面什么都不显示。查库发现消息在，`sequence` 是 2，
@@ -1115,15 +1232,66 @@ const isSupersedableCoworkError = (message: CoworkMessage): boolean => (
   isCoworkErrorBearingMessage(message) && !isConversationOnlyError(message)
 );
 
+/**
+ * 「这一轮 run 已经死了」的错误族 —— **不存在**「同轮后来跑成了」的可能。
+ *
+ * CronRunNoResult（丢终态：客户端等满追踪窗口也没等到结局）与
+ * CronRunInterruptedByRestart（应用重启把 run 打断）都是 run 的**终局**：
+ * run 死了引擎不会再续跑它，错误之后出现的成功正文必然属于**另一个 run**
+ * （下一次调度/手动重试）。它们不参与 superseded 判定 —— 否则 IM 播报型镜像
+ * 会话里（没有 user 唤醒消息分轮，报错与投递交替在同一 turn），任何一条后续
+ * 成功投递都会把历史报错判成「已被覆盖」整组吞掉：数据在库里、界面上一张卡
+ * 都看不到（2026-11-11 微信镜像会话 931e5b01 现场，用户原话「好像被过滤了」）。
+ *
+ * 与瞬态错误（余额不足/限流）的分工：那几类在同轮内充值/恢复后引擎**确实会**
+ * 续跑并产出最终回复（2026-09-28 欠费续跑现场），superseded 语义对它们成立。
+ */
+const TERMINAL_RUN_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
+  CoworkErrorI18nKey.CronRunNoResult,
+  CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  // 2026-11-12 拍板移出 CONVERSATION_ONLY_ERROR_KEYS 后补进这里：暂停
+  // （操作者亲手停用任务）是 run 的**终局** —— run 被取消后引擎不会再续跑它，
+  // 之后 15 分钟窗内出现的任何成功投递必然属于**另一个 run**（下一次调度
+  // 恢复后的产出）。不放进终局排除的实锤（钉钉私聊 b697a64e，job 3e2624f6
+  // */15 任务）：17:30:08 暂停卡落库 → 17:35 那轮的产出 17:36:28 投递成功
+  // （上一轮延迟投递）→ 相差 6 分 18 秒，落在 SUPERSEDED_SAME_RUN_WINDOW_MS
+  // 窗内 → 暂停卡被整组吞掉，用户「还有一次任务暂停的错误提示没有了」。
+  // 语义与 CronRunInterruptedByRestart 同族：run 死了，后续成功必属另一轮。
+  CoworkErrorI18nKey.CronRunDisabledByOperator,
+]);
+
+const isTerminalRunError = (message: CoworkMessage): boolean => {
+  const key = message.metadata?.errorKey;
+  return typeof key === 'string' && TERMINAL_RUN_ERROR_KEYS.has(key);
+};
+
+const isSupersedeEligibleError = (message: CoworkMessage): boolean => (
+  isSupersedableCoworkError(message) && !isTerminalRunError(message)
+);
+
+/**
+ * 「覆盖信号（同轮成功正文）与错误的间隔」仍算同一轮 run 的窗宽。
+ *
+ * 取 15 分钟（与 scheduledTasks/utils.ts 的 RUNNING_STALE_MS、messageDisplayUtils
+ * 的 CRON_RUN_ANCHOR_MAX_DRIFT_MS 同量级口径）：run 内重试/续跑成功（欠费充值后
+ * 引擎接着跑，2026-09-28 现场）间隔在秒级到分钟级；任何两个调度周期之间至少
+ * 隔 15 分钟（每 15 分钟跑一次的任务已是最小刻度）。窗宽取在两者之间，才能把「同轮跑成了」与
+ * 「新一轮的成功投递」分开。判据用途与边界见 resolveSupersededCoworkErrorIds
+ * 里 2026-11-11 的现场注释。
+ */
+const SUPERSEDED_SAME_RUN_WINDOW_MS = 15 * 60 * 1000;
+
 export const resolveSupersededCoworkErrorIds = (
   messages: readonly CoworkMessage[],
 ): ReadonlySet<string> => {
-  const group = messages.filter(isSupersedableCoworkError);
+  // 终局型错误（run 已死：丢终态/重启打断）排除在覆盖语义之外 —— run 不会续跑，
+  // 后续成功必属另一轮（判据与现场见 isTerminalRunError 的注释）。
+  const group = messages.filter(isSupersedeEligibleError);
   if (group.length === 0) return EMPTY_ERROR_ID_SET;
 
   let lastErrorIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (isSupersedableCoworkError(messages[index])) {
+    if (isSupersedeEligibleError(messages[index])) {
       lastErrorIndex = index;
       break;
     }
@@ -1133,7 +1301,43 @@ export const resolveSupersededCoworkErrorIds = (
     const message = messages[index];
     if (message.type !== 'assistant' || message.metadata?.isThinking === true) continue;
     if (isCoworkErrorBearingMessage(message) || !hasText(message.content)) continue;
-    return new Set(group.map(entry => entry.id));
+    // [2026-11-11 微信镜像会话 931e5b01 实锤] 「覆盖信号必须与错误同轮」这道闸
+    // 原先不存在，IM 播报型（announce）任务会把它整个踩穿：这类镜像会话没有 user
+    // 唤醒消息分轮 —— 一次 user「你好」起的 turn 把后续**所有**投递产物装在一起，
+    // 报错与成功投递按调度周期交替（20:18 报错 → 20:19 投递 → 20:39 报错 →
+    // 20:43 投递）。旧判据按「位置」不按「轮」，20:43 那条成功投递把 20:18 与
+    // 20:39 两条报错全判成 superseded 整组吞掉 —— 数据在库里（两条 system 行
+    // 完好）、界面上却一张卡都看不到（用户原话：「好像被过滤了，你看都在这里了」）。
+    // 而 20:43 那条投递讲的是**更晚一轮 run** 的结局，不是「同一轮里充值后跑成了」
+    // —— 原语义（2026-09-28 欠费后同轮续跑成功）根本不覆盖这种形状。
+    //
+    // 修法：覆盖信号与错误之间的间隔必须仍在「一轮 run」的量级内 —— 同轮重试
+    // 成功（含欠费充值后引擎续跑）间隔秒级到分钟级，而调度周期最小是分钟级
+    // （每 15 分钟一次的任务两轮至少隔 15 分钟）。这里取 15 分钟窗（与 RUNNING_STALE_MS、
+    // CRON_RUN_ANCHOR_MAX_DRIFT_MS 同量级口径）：错误之后 15 分钟内出现成功
+    // 正文才可能是同轮覆盖；更晚的成功属于新一轮，历史报错照常渲染卡片。
+    // timestamp 缺失/非法时无法判轮，保守起见**不吞**（宁多展示一张历史卡，
+    // 不可让真实报错凭空消失）。
+    const lastErrorTimestamp = messages[lastErrorIndex].timestamp;
+    const supersederTimestamp = message.timestamp;
+    const sameRunWindow = typeof lastErrorTimestamp === 'number'
+      && typeof supersederTimestamp === 'number'
+      && Number.isFinite(lastErrorTimestamp)
+      && Number.isFinite(supersederTimestamp)
+      && supersederTimestamp - lastErrorTimestamp <= SUPERSEDED_SAME_RUN_WINDOW_MS;
+    if (!sameRunWindow) {
+      return EMPTY_ERROR_ID_SET;
+    }
+    // 吞卡粒度同样按窗收窄（同一个现场的另一半）：覆盖信号只覆盖**与它同窗**
+    // 的错误；组里更早、隔着调度周期的报错属于更早的轮，照常渲染。整组吞的
+    // 旧形态只在「组内全部错误都在窗内」（原语义：同一轮里连落的几条错误）
+    // 时才成立 —— 用窗过滤代替全组 map，正好保住那一形态。
+    const superseded = group
+      .filter(entry => typeof entry.timestamp === 'number'
+        && Number.isFinite(entry.timestamp)
+        && supersederTimestamp - entry.timestamp <= SUPERSEDED_SAME_RUN_WINDOW_MS)
+      .map(entry => entry.id);
+    return superseded.length > 0 ? new Set(superseded) : EMPTY_ERROR_ID_SET;
   }
   return EMPTY_ERROR_ID_SET;
 };
@@ -1142,15 +1346,18 @@ export const resolveSupersededCoworkErrorIds = (
  * 「只留在对话流」的错误提示被**背靠背的后续错误**取代时，旧提示不再渲染。
  *
  * 2026-11-07 用户拍板（1106 报障「17:30 报了 2 次提示」定案后续）：一次 run 丢终态
- * 落下的 conversation-only 告知（如 CronRunNoResult「运行失败没有结果」）与**下一个
- * 调度周期**的失败播报（如 CronModelPreflightSkipped「模型服务暂时无响应」）常在
- * 同一 turn 尾部背靠背连挂——两次都是真实失败、无法按语义去重，但用户读到的就是
- * 「报了两遍」。拍板口径：**展示最新的报错**——旧的那条讲的是更早一轮的结局，
- * 新失败出现的那一刻它就过时了。
+ * 落下的 conversation-only 告知与**下一个调度周期**的失败播报（如
+ * CronModelPreflightSkipped「模型服务暂时无响应」）常在同一 turn 尾部背靠背连挂
+ * ——两次都是真实失败、无法按语义去重，但用户读到的就是「报了两遍」。拍板口径：
+ * **展示最新的报错**——旧的那条讲的是更早一轮的结局，新失败出现的那一刻它就过时了。
+ *
+ * ⚠️ 2026-11-11 CronRunNoResult 移出 CONVERSATION_ONLY_ERROR_KEYS 后，它不再是
+ * 这个去重的服务对象：它与后续错误背靠背时由错误组并卡（turnErrorDisplay 整组
+ * 一张卡）+ activeError 的 suppressedMessageIds 接手，不会退回「报了两遍」。
  *
  * 判据（刻意收窄，只动 conversation-only 那一族）：
- *   - 消息 X 是 conversation-only 错误（CronRunNoResult / 限流、超时预算用尽 / 投递
- *     渠道未启用 / 暂停告知——全是「告知」，不是待办）；
+ *   - 消息 X 是 conversation-only 错误（限流、超时预算用尽 / 投递渠道未启用
+ *     ——全是「告知」，不是待办）；
  *   - X 之后**下一条非噪声消息**也是错误（isCoworkErrorBearingMessage，不限 key）；
  *     「背靠背」是硬条件——中间隔过任何有内容的正常消息（成功回复、用户消息）都
  *     不算取代，历史提示照常保留（用户翻回去还能看清当时发生了什么）。
@@ -1345,29 +1552,55 @@ export const resolveActiveCoworkError = (
     if (isStreamNoise(message)) continue;
 
     if (!isCoworkErrorBearingMessage(message)) {
-      // 2026-09-29 用户拍板：这里**不再兜底弹条**。
-      //
-      // 原先的写法是「整场会话停在 error、尾部挂着一条没人回的用户消息」就给一条
-      // coworkErrorUnknown + 重试按钮 —— 那是纯粹靠 session 状态硬造出来的报错：
-      // 没有错误消息、没有 errorDetail、也没有任何指向模型/额度/认证的证据。
-      // 用户原话：「执行过程中我们有一部分失败的，引擎结束还有很多内容没执行完毕的，
-      // 咱状态不可能都兜住。原来没有 warning 组件的时候，返回什么就展示什么，
-      // 引擎会自己引导用户什么东西失败了。」
-      //
-      // 所以尾部只要是正常消息（user 或 assistant），一律不展示 —— 该告诉用户
-      // 什么，由引擎写进对话流的内容负责。`sessionStatus` 参数保留只为调用方签名
-      // 不变，不再参与判断。
-      return null;
+      // 2026-11-11 用户拍板（二次收敛）：**只看报错是不是最新的**。
+      //   - 报错之后对话已推进（用户又发了消息 / 得到成功回复）→ 报错属于历史，
+      //     warning 收掉，报错回到消息流里的卡片样式（否则旧报错挂着 warning 会
+      //     把新对话拦在输入框上方）。
+      //   - 尾部只跟着中性通知（「任务已暂停」）、thinking 流、tool 消息 → 报错
+      //     仍是最新，warning 照挂（2026-11-11 测试反馈的余额现场正是这个形状：
+      //     报错后跟一条暂停通知，原先被「尾部不是错误」整个吞掉）。
+      // 2026-09-29 那条「不再兜底弹条」的拍板不受影响：这里仍只认转录里真实
+      // 落下的报错消息，不靠 session 状态硬造。
+      if (isHistoricizingMessage(message)) return null;
+      continue;
     }
 
-    // 只在对话流里讲的错误（目前只有「限流重试额度用尽」，见
-    // CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
+    // 只在对话流里讲的错误（限流/超时预算用尽、投递渠道未启用这几个「告知」，
+    // 见 CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
     // AssistantTurnBlock 的 renderSystemMessage 渲染成一张系统消息卡片，
     // 只是不进错误条、也就不会顺带把那条从对话流里收走。
+    //
+    // ⚠️ CronRunNoResult 曾在这里被拦（2026-11-05 收进集合），2026-11-11 移出：
+    // 任务没跑完是当前执行报错，最新的那条要上抬 warning（见集合定义下那段注释）。
     //
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。
     if (isConversationOnlyError(message)) return null;
+
+    // 暂停通知是本轮的**收尾判词**（run 终局，TERMINAL_RUN_ERROR_KEYS 同族语义），
+    // 只在「本轮没有别的判词」时才当当前错误出面（2026-11-13 报障现场：纯暂停收尾
+    // 的尾部要挂暂停 warning）。本轮它之前若已有别的 error-bearing 错误，把 warning
+    // 让给那条 —— 2026-11-11 用户原话钉过这个场景（「余额报错后跟任务已暂停通知，
+    // 这条报错是最新的，应该走 warning」），让位后倒扫继续往前自然命中那条错误。
+    // 两种落库形态统一适用：1112 起带 metadata.error 的新形态，与 1112 前只带
+    // errorKey 的存量形态（isLegacyCronDisabledNotice 兜进 error-bearing）。
+    if (isCronDisabledNotice(message)) {
+      const pausedTurnStartIndex = findRetrySourceIndex(messages, index);
+      let hasEarlierVerdict = false;
+      for (let earlier = index - 1; earlier > pausedTurnStartIndex; earlier -= 1) {
+        const candidate = messages[earlier];
+        if (isCoworkErrorBearingMessage(candidate) && !isCronDisabledNotice(candidate)) {
+          hasEarlierVerdict = true;
+          break;
+        }
+      }
+      if (hasEarlierVerdict) continue;
+    }
+
+    // 系统级报错（引擎启动 / 网关 / 会话基础设施，见 SYSTEM_LEVEL_ERROR_KEYS）
+    // 同样留在对话流里，不上抬 warning —— 2026-11-11 用户拍板：输入框上方的
+    // warning 只承接「agent 输入交互 / 上下文输出」这一链路的报错。
+    if (isSystemLevelCoworkError(message)) return null;
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;

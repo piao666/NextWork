@@ -852,6 +852,7 @@ test('channel sync drops the stale local cron binding once the job is known to a
 // 和「成语」各两条，taskId 完全相同，侧边栏看起来就是「一个任务两个对话」。
 test('channel sync reclaims the extra local cron sessions of a job that keeps a local one', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const listSessionIdsByScheduledTaskId = vi.fn(() => ['live-session', 'stale-session']);
   const getSession = vi.fn((id: string) => ({
     id,
@@ -890,17 +891,22 @@ test('channel sync reclaims the extra local cron sessions of a job that keeps a 
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   // 复用的还是最近那条；回收的只有死壳 —— 正在用的那条绝不能被删。
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(listSessionIdsByScheduledTaskId).toHaveBeenCalledWith('fanout-job', 'main');
   expect(deleteSessions).toHaveBeenCalledWith(['stale-session']);
+  // reclaim 是主进程发起的删除：不广播 cowork:sessions:changed 的话渲染侧
+  // 侧边栏会留着死条目（2026-11-09 现场）。
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['stale-session']);
 });
 
 // 正在跑的 run 不能被回收掉：下一轮还会往它写，界面会瞬间闪空。
 test('channel sync keeps a reclaimable cron session that is still running', () => {
   const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
   const getSession = vi.fn((id: string) => ({
     id,
     title: '[定时] 小妙招分享',
@@ -938,10 +944,13 @@ test('channel sync keeps a reclaimable cron session that is still running', () =
     getDefaultCwd: () => '/repo/main',
     resolveJobName: () => '小妙招分享',
     resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+    notifySessionsRemoved,
   });
 
   expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
   expect(deleteSessions).not.toHaveBeenCalled();
+  // 没有回收就不得广播，否则渲染侧会误删还活着的会话条目。
+  expect(notifySessionsRemoved).not.toHaveBeenCalled();
 });
 
 test('channel sync treats stale agent ids as non-current after platform binding changes', () => {
@@ -1323,4 +1332,279 @@ test('buildChannelDisplayName keeps platforms outside the fallback map unaffecte
   // fallback 表按平台整体生效（微信的 direct peer 全是 openid，没有可读形态）；
   // 表外平台（如 feishu）的 direct peer 仍按原逻辑剥前缀显示。
   expect(buildChannelDisplayName('direct:alice@corp.example.com', 'feishu')).toBe('alice');
+});
+
+// 2026-11-11 本机现场（微信私聊 / job 955dccb3「娱乐新闻推荐」）：应用退出打断
+// 在跑的 cron run，引擎侧 job.state 落 error（`cron: job interrupted by gateway
+// restart`）、运行历史弹窗能拿到会话，可左侧列表一行报错都没有 —— reconcile 闸①
+// 直接打 `no local session for the job; skipping` 早退了。
+//
+// 根因：findCronSessionIdByJobId 原先对「播报到 IM」的 job 一律返回 null。那条
+// 取舍抄自 findExistingCronSessionId（「别给 IM 播报型任务另建本地 [定时] 壳」），
+// 但这里查的是**已存在的会话**，播报型任务的结果恰恰落在 attributed 会话里 ——
+// 那条就是用户在列表里盯着的行。
+test('findCronSessionIdByJobId 对 IM 播报型任务回到 attributed 会话，不再一律 null', () => {
+  const imSession = { id: 'weixin-live' };
+  const localSession = { id: 'local-cron' };
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (
+        id === imSession.id ? imSession : id === localSession.id ? localSession : null
+      ),
+      // 本地 "[定时]" 型任务：scheduled_task_id 命中。
+      getSessionIdByScheduledTaskId: (taskId: string) => (
+        taskId === 'local-job' ? localSession.id : null
+      ),
+      // IM 播报型任务：结果写进 IM 会话，只记 attributed。
+      getSessionIdByAttributedTaskId: (taskId: string) => (
+        taskId === 'im-job' ? imSession.id : null
+      ),
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: (jobId: string) => (
+      jobId === 'im-job'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+  });
+
+  // 播报型任务：必须拿得到那条 IM 会话 —— reconcile 靠它落报错条、置 error。
+  expect(sync.findCronSessionIdByJobId('im-job')).toBe(imSession.id);
+  // 本地型任务照旧。
+  expect(sync.findCronSessionIdByJobId('local-job')).toBe(localSession.id);
+  // 两类都落空 → null（只读不建，不会凭空造会话）。
+  expect(sync.findCronSessionIdByJobId('unknown-job')).toBeNull();
+});
+
+// 反面：attributed 会话已被回收（getSession 查不到）时仍然返回 null —— 宁缺勿错，
+// 不能把报错条写进一条已经不存在的会话。
+test('findCronSessionIdByJobId 对已回收的 attributed 会话返回 null', () => {
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      getSessionIdByScheduledTaskId: () => null,
+      getSessionIdByAttributedTaskId: () => 'gone-session',
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'o9cq80@im.wechat',
+    }),
+  });
+
+  expect(sync.findCronSessionIdByJobId('im-job')).toBeNull();
+});
+
+// 2026-11-12 灰度包现场（生活妙招分享 / 每 5 分钟）：任务通知从「不通知」切到
+// 微信、再切回「不通知」，每切一次左侧对话列表就多一条任务记录，旧的那条在
+// DB 里已被 reclaim 删掉、点开 not found。根因：announce 分支把该 job 名下本地
+// 「[定时]」会话全删（包括「不通知」时期的正主），切回后复用查询落空只能新建。
+// 修法：announce 期间正主**休眠保留**（事件照旧只归 IM 会话），切回后原对话续写。
+test('渠道来回切换时本地任务会话休眠保留、切回不通知后原对话续写', () => {
+  const createSession = vi.fn(() => {
+    throw new Error('切换渠道绝不允许新建任务会话');
+  });
+  const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
+  const setSessionAttributedTaskId = vi.fn();
+  const localSession = {
+    id: 'cron-live',
+    title: '[定时] 生活妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'tips-job',
+    status: 'idle' as const,
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const weixinSession = { id: 'weixin-live' };
+  let deliveryPhase: 'none' | 'announce' = 'none';
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string, _depth?: number) => (
+        id === localSession.id ? localSession
+          : id === weixinSession.id ? weixinSession
+            : null
+      ),
+      createSession,
+      getSessionIdByScheduledTaskId: (taskId: string) => (
+        taskId === 'tips-job' ? localSession.id : null
+      ),
+      listSessionIdsByScheduledTaskId: () => [localSession.id],
+      deleteSessions,
+      setSessionAttributedTaskId,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+      listSessionMappings: () => [{
+        imConversationId: '57bf1451bd53-im-bot:direct:o9cq80@im.wechat',
+        platform: 'weixin',
+        coworkSessionId: weixinSession.id,
+        agentId: 'main',
+        openClawSessionKey:
+          'agent:main:openclaw-weixin:57bf1451bd53-im-bot:direct:o9cq80@im.wechat',
+        createdAt: 1,
+        lastActiveAt: 1,
+      }],
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobName: () => '生活妙招分享',
+    resolveJobDelivery: () => (
+      deliveryPhase === 'announce'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+    notifySessionsRemoved,
+  });
+
+  // 1. 不通知时期：事件落到本地任务会话（既有行为）。
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r1')).toBe(localSession.id);
+
+  // 2. 切到微信播报：这一轮归属 IM 会话（既有行为不变）……
+  deliveryPhase = 'announce';
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r2')).toBe(weixinSession.id);
+  expect(setSessionAttributedTaskId).toHaveBeenCalledWith(weixinSession.id, 'tips-job');
+  // ……但本地任务会话必须休眠保留，不能被回收 —— 这是「每切一次多一条记录」的病根。
+  expect(deleteSessions).not.toHaveBeenCalled();
+  expect(notifySessionsRemoved).not.toHaveBeenCalled();
+
+  // 3. 切回不通知：复用最开始那条本地会话续写，而不是新建。
+  deliveryPhase = 'none';
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r3')).toBe(localSession.id);
+  expect(createSession).not.toHaveBeenCalled();
+  expect(deleteSessions).not.toHaveBeenCalled();
+});
+
+// announce 分支的回收从「全删」改成「保最近一条」之后，多余死壳仍要清掉：
+// 冷缓存窗口反复误建留下的旧壳（2026-10-13 现象）不能借这次修复还魂。
+test('IM 播报期回收只清多余死壳，保留最近那条休眠会话', () => {
+  const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
+  const getSession = vi.fn((id: string) => ({
+    id,
+    title: '[定时] 生活妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'tips-job',
+    status: 'idle' as const,
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: id === 'stale-shell' ? 0 : 1,
+    updatedAt: 1,
+  }));
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession,
+      createSession: () => {
+        throw new Error('announce 期不该新建本地会话');
+      },
+      getSessionIdByScheduledTaskId: () => 'cron-live',
+      listSessionIdsByScheduledTaskId: () => ['cron-live', 'stale-shell'],
+      deleteSessions,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      // 不带 to：resolveImDeliverySession 解析不出 IM 会话返回 null，
+      // 正好把测试聚焦在「回收保留了谁」上。
+    }),
+    notifySessionsRemoved,
+  });
+
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r1')).toBeNull();
+  // 死壳被清，正主保留。
+  expect(deleteSessions).toHaveBeenCalledWith(['stale-shell']);
+  expect(deleteSessions).not.toHaveBeenCalledWith(['cron-live']);
+  expect(deleteSessions).not.toHaveBeenCalledWith(['cron-live', 'stale-shell']);
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['stale-shell']);
+});
+
+// 休眠保留之后，「announce 型 job 名下有本地会话」不再是空集 —— 归属查询必须
+// 投递感知：announce 期 attributed（用户正盯着的 IM 会话）优先，休眠壳只做兜底；
+// 不通知期正主优先，上一段播报期留下的 attributed 残留不能抢归属。
+test('findCronSessionIdByJobId 在本地会话休眠保留后按投递形态排序归属', () => {
+  const imSession = { id: 'weixin-live' };
+  const localSession = { id: 'cron-live' };
+  let deliveryPhase: 'none' | 'announce' = 'announce';
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (
+        id === imSession.id ? imSession : id === localSession.id ? localSession : null
+      ),
+      // 两种归属同时存在（休眠壳 + IM 归属）。
+      getSessionIdByScheduledTaskId: () => localSession.id,
+      getSessionIdByAttributedTaskId: () => imSession.id,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => (
+      deliveryPhase === 'announce'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+  });
+
+  // 播报期：错误/打断对账要落进用户盯着的 IM 会话，不是休眠壳。
+  expect(sync.findCronSessionIdByJobId('tips-job')).toBe(imSession.id);
+  // 切回不通知：正主接回归属，IM 那条 attributed 是残留，不能抢。
+  deliveryPhase = 'none';
+  expect(sync.findCronSessionIdByJobId('tips-job')).toBe(localSession.id);
 });

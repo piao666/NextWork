@@ -558,20 +558,11 @@ export function recomputeJobNextRunAtMs(params: {
 }) {
   let changed = false;
   try {
-    let newNext = computeJobNextRunAtMs(params.job, params.nowMs);
-    if (
-      params.job.schedule.kind !== "at" &&
-      resolveJobLastRunStatus(params.job) === "error" &&
-      isFiniteTimestamp(params.job.state.lastRunAtMs)
-    ) {
-      const backoffFloor = resolveJobErrorBackoffUntilMs(
-        params.job,
-        DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
-      );
-      if (newNext !== undefined) {
-        newNext = backoffFloor !== undefined ? Math.max(newNext, backoffFloor) : newNext;
-      }
-    }
+    // Error backoff is a retry timeline, not a schedule edit. Recomputing the
+    // natural slot must never push it later than the configured cadence, or a
+    // 10-minute job that keeps failing starves for the whole retry chain.
+    // `applyJobResult` already takes the earlier of the two timelines.
+    const newNext = computeJobNextRunAtMs(params.job, params.nowMs);
     if (params.job.state.nextRunAtMs !== newNext) {
       params.job.state.nextRunAtMs = newNext;
       changed = true;

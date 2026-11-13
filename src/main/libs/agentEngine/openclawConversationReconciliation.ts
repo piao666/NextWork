@@ -131,8 +131,19 @@ export type MergePendingScheduledTaskRunOptions = {
    * 回调收到 metadata 里的 run 级 key；runKey 为 null（无法判定归属 run）时
    * 调用方应返回 false —— 判不出活跃就当不活跃，宁可少插一条也不养僵尸。
    * 不传整个 options 时维持旧行为（全部插回），供历史调用方与回归测试使用。
+   *
+   * ⚠️ **runKey 为 null 是常态，不是异常**（2026-11-11 本机现场定案）。
+   * 引擎的 cron `started` 事件**不带 runId**，sessionKey 又常是 legacy 写法
+   * `cron:<jobId>`（没有 `:run:` 段）—— `resolveOpenClawCronRunHistoryKey`
+   * 两条路都拿不到 runId，pending 条的 metadata 里因此没有
+   * `openclawCronRunSessionKey`。按「null 就返回 false」处理，这一轮的唤醒条
+   * 会在 run 中途的任何一次 full replace 里被当成僵尸条抹掉，随后 reconcile
+   * 闸③「no wake message in the run window」早退 —— 失败播报一个字都落不进去。
+   *
+   * 所以回调多了第二个参数 `timestamp`（pending 条的落库时刻）：调用方在
+   * runKey 缺席时改用会话级兜底（本轮 run 在飞 + 条不早于起跑时刻）。
    */
-  isRunActive?: (runKey: string | null) => boolean;
+  isRunActive?: (runKey: string | null, timestamp: number | undefined) => boolean;
 };
 
 /**
@@ -299,7 +310,10 @@ export const mergePendingScheduledTaskRunEntries = (
     // 插回 —— 下一次 full replace 自然把它收敛掉，对齐点从 -1 回到真实值。
     // 2026-11-06 实机（诊断包 969d0d7b）：13 条早已 finished 的僵尸 pending
     // 每轮无条件插回，钉钉 PC 端抖了一整天。
-    if (options?.isRunActive && !options.isRunActive(readCronRunMetadataKey(entry.metadata))) {
+    if (
+      options?.isRunActive
+      && !options.isRunActive(readCronRunMetadataKey(entry.metadata), entry.timestamp)
+    ) {
       return false;
     }
     return true;
@@ -313,6 +327,67 @@ export const mergePendingScheduledTaskRunEntries = (
     ...missing,
     ...merged.slice(lastAssistantIdx),
   ];
+};
+
+/**
+ * 「本地 = 权威 + 唤醒条 + 本地独有尾部」是否已经同步（2026-11-12 方案 A）。
+ *
+ * IM 播报型（announce）cron 镜像会话里，本地与网关权威之间存在**结构性**差异，
+ * 且这个差异永远不会收敛：
+ *
+ *   1. **唤醒条**：每轮 run 开始 app 把任务提示词 surface 成 user 消息
+ *      （pendingScheduledTaskRun 标记）。任务指令不是在 IM 里发的，引擎的
+ *      IM transcript 里永远没有对应项（delivery mirror 只带结果）——本地恒多。
+ *   2. **本地独有尾部**：半截的 streaming/thinking 条（run 死后 isFinal 永远
+ *      false）、或刚从别的通道写进来的消息，权威里同样没有对应项。
+ *
+ * 旧判据（长度相等 + 逐条严格比对）对这种形态永远判「不同步」→ 每次对账都走
+ * full replace 整窗重写（DELETE 全部 user/assistant 再重插）→ notifySessionsChanged
+ * → renderer reloadActive。2026-11-12 钉钉私聊现场（诊断包 b697a64e）：唤醒条
+ * 让 user 锚匹配全灭、对齐点 -1，17:36 一次 full replace 把本地 100 条洗成权威的
+ * 43 条 —— 10:14 之后所有 user 消息（含唤醒条）全没了，assistant/system 失去
+ * user 分轮，buildConversationTurns 把它们归并进同一个 orphan turn 堆成一块；
+ * 剩下的一条本地独有 thinking 尾巴再让此后每 10 秒一次 full replace
+ * （local 44 → auth 43, alignIdx 0, preservedLocalTail 1）刮一整晚的风暴。
+ *
+ * 判稳口径（三步）：
+ *   1. 滤掉唤醒条，得到可比视图 —— 唤醒条是 app 自己写的结构性差异，不算分歧；
+ *   2. 从可比视图尾部剥掉「权威里找不到对应项」的连续独有条 —— full replace
+ *      的 collectLocalOnlyTailEntries 分支本来就把这类尾巴原样保留
+ *      （preservedLocalTail），既然替换后的内容与替换前一模一样，这次替换
+ *      就是纯重写：唯一的效果是 renderer 重载抖动。容忍它 = 判稳跳过；
+ *   3. 剥完之后剩余部分必须与权威**逐条**（含 cron 包装等价、媒体附件键）全等
+ *      —— 权威的全部内容都在本地，且本地多出来的只有上面两类被认可的差异。
+ *
+ * 不满足时的形态（本地比权威多老前缀、权威有本地缺的新条等）交回原有
+ * tail replace / full replace 路径，语义不变。唤醒条的插回/合并仍由
+ * mergePendingScheduledTaskRunEntries 按原有口径（isRunActive 闸）负责。
+ */
+export const isInSyncToleratingCronWakeAndLocalTail = (
+  localEntries: ReadonlyArray<ReconciledConversationEntry>,
+  authEntries: ReadonlyArray<ReconciledConversationEntry>,
+): boolean => {
+  if (authEntries.length === 0) return false;
+
+  // 1. 滤掉唤醒条（app 自己 surface 的结构性差异）。
+  const comparable = localEntries.filter(
+    (entry) => !isPendingScheduledTaskRunEntry(entry),
+  );
+  if (comparable.length < authEntries.length) return false;
+
+  // 2. 从尾部剥掉连续的本地独有条（与 collectLocalOnlyTailEntries 同口径：
+  //    role+text 在权威全集里找不到对应项就继续剥）。
+  const authKeys = new Set(authEntries.map((entry) => historyEntryKey(entry)));
+  let end = comparable.length;
+  while (end > 0 && !authKeys.has(historyEntryKey(comparable[end - 1]))) {
+    end -= 1;
+  }
+
+  // 3. 剥掉独有尾巴后，剩余部分必须与权威逐条全等（含 cron 包装等价）。
+  if (end !== authEntries.length) return false;
+  return authEntries.every((entry, idx) =>
+    isSameReconciledEntryWithCronWrapper(comparable[idx], entry),
+  );
 };
 
 /**

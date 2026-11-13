@@ -79,7 +79,7 @@ const PostpaidUserMenu = forwardRef<HTMLDivElement, PostpaidUserMenuProps>(funct
                   src={`${import.meta.env.BASE_URL}new/NW_icon_copy.svg`}
                   alt=""
                   aria-hidden="true"
-                  className="h-4 w-4 hover:brightness-0"
+                  className="h-3 w-3 hover:brightness-0"
                 />
               )}
             />

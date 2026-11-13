@@ -1,0 +1,483 @@
+diff --git a/src/shared/config-eval.test.ts b/src/shared/config-eval.test.ts
+index b19ba75..26b1ef5 100644
+--- a/src/shared/config-eval.test.ts
++++ b/src/shared/config-eval.test.ts
+@@ -8,6 +8,7 @@ import {
+   evaluateRuntimeEligibility,
+   hasBinary,
+   isConfigPathTruthyWithDefaults,
++  resetHasBinaryCacheForTest,
+ } from "./config-eval.js";
+ 
+ function setPlatform(platform: NodeJS.Platform): void {
+@@ -17,6 +18,7 @@ function setPlatform(platform: NodeJS.Platform): void {
+ afterEach(() => {
+   vi.restoreAllMocks();
+   vi.unstubAllEnvs();
++  resetHasBinaryCacheForTest();
+ });
+ 
+ describe("config-eval helpers", () => {
+diff --git a/src/shared/config-eval.ts b/src/shared/config-eval.ts
+index 59521ec..e382feb 100644
+--- a/src/shared/config-eval.ts
++++ b/src/shared/config-eval.ts
+@@ -171,9 +171,45 @@ let cachedHasBinaryPath: string | undefined;
+ let cachedHasBinaryPathExt: string | undefined;
+ // Installs can create binaries under unchanged PATH/PATHEXT, so cache only successful probes.
+ const hasBinaryCache = new Set<string>();
++// Negative probes dominate skill filtering: every workspace pass re-probes each
++// skill's required bins, and one miss scans every PATH directory × PATHEXT
++// candidate (~480 accessSync calls, ~17ms per bin on Windows). 2026-11-10
++// incident: ~250 distilled twin workspaces × ~54 skills per pass kept the
++// gateway event loop frozen for minutes, starving a 19:00 cron tick until
++// 19:03 (and blowing a 19:41 isolated-agent setup past its 60s budget).
++// Misses are therefore memoized against a PATH-directory signature: installing
++// a binary updates its directory's mtime/ctime, so the next probe rescans and
++// finds it. Callers that already hold a signature (skill filtering) pass it in
++// to avoid re-statting the whole PATH per skill.
++const missingBinaryCache = new Map<string, string>();
++const MAX_MISSING_BINARY_CACHE_SIZE = 4096;
++
++/** Drops memoized probes so tests can assert scanning behavior from a clean slate. */
++export function resetHasBinaryCacheForTest(): void {
++  cachedHasBinaryPath = undefined;
++  cachedHasBinaryPathExt = undefined;
++  hasBinaryCache.clear();
++  missingBinaryCache.clear();
++}
++
++/** Fingerprint of the current PATH directories, used to expire negative probes. */
++export function resolvePathProbeSignature(): string {
++  const parts = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
++  const stamps: string[] = [];
++  for (const part of parts) {
++    try {
++      const stat = fs.statSync(part, { throwIfNoEntry: false });
++      stamps.push(stat ? `${stat.mtimeMs}:${stat.ctimeMs}` : "-");
++    } catch {
++      stamps.push("-");
++    }
++  }
++  const pathExt = process.platform === "win32" ? (process.env.PATHEXT ?? "") : "";
++  return `${pathExt}\u0000${stamps.join("|")}`;
++}
+ 
+ /** Checks PATH for an executable binary, including PATHEXT candidates on Windows. */
+-export function hasBinary(bin: string): boolean {
++export function hasBinary(bin: string, pathProbeSignature?: string): boolean {
+   const pathEnv = process.env.PATH ?? "";
+   const pathExt = process.platform === "win32" ? (process.env.PATHEXT ?? "") : "";
+   if (cachedHasBinaryPath !== pathEnv || cachedHasBinaryPathExt !== pathExt) {
+@@ -184,6 +220,10 @@ export function hasBinary(bin: string): boolean {
+   if (hasBinaryCache.has(bin)) {
+     return true;
+   }
++  const signature = pathProbeSignature ?? resolvePathProbeSignature();
++  if (missingBinaryCache.get(bin) === signature) {
++    return false;
++  }
+ 
+   const parts = pathEnv.split(path.delimiter).filter(Boolean);
+   const extensions = process.platform === "win32" ? windowsPathExtensions() : [""];
+@@ -193,11 +233,16 @@ export function hasBinary(bin: string): boolean {
+       try {
+         fs.accessSync(candidate, fs.constants.X_OK);
+         hasBinaryCache.add(bin);
++        missingBinaryCache.delete(bin);
+         return true;
+       } catch {
+         // keep scanning
+       }
+     }
+   }
++  if (missingBinaryCache.size >= MAX_MISSING_BINARY_CACHE_SIZE) {
++    missingBinaryCache.clear();
++  }
++  missingBinaryCache.set(bin, signature);
+   return false;
+ }
+diff --git a/src/skills/loading/config.ts b/src/skills/loading/config.ts
+index 8279b4a..93013d0 100644
+--- a/src/skills/loading/config.ts
++++ b/src/skills/loading/config.ts
+@@ -126,8 +126,10 @@ export function shouldIncludeSkill(params: {
+   config?: OpenClawConfig;
+   bundledAllowlist: ReadonlySet<string> | undefined;
+   eligibility?: SkillEligibilityContext;
++  /** Precomputed PATH probe signature so a fleet pass stats PATH once, not per skill. */
++  pathProbeSignature?: string;
+ }): boolean {
+-  const { entry, config, bundledAllowlist, eligibility } = params;
++  const { entry, config, bundledAllowlist, eligibility, pathProbeSignature } = params;
+   const skillKey = resolveSkillKey(entry.skill, entry);
+   const skillConfig = resolveSkillConfig(config, skillKey);
+ 
+@@ -145,7 +147,9 @@ export function shouldIncludeSkill(params: {
+     remotePlatforms: eligibility?.remote?.platforms,
+     always: entry.metadata?.always,
+     requires: entry.metadata?.requires,
+-    hasBin: hasBinary,
++    hasBin: pathProbeSignature
++      ? (bin: string) => hasBinary(bin, pathProbeSignature)
++      : hasBinary,
+     hasRemoteBin: eligibility?.remote?.hasBin,
+     hasAnyRemoteBin: eligibility?.remote?.hasAnyBin,
+     hasEnv: (envName) =>
+diff --git a/src/skills/loading/workspace-skill-loader.ts b/src/skills/loading/workspace-skill-loader.ts
+index 8356af0..52aacd3 100644
+--- a/src/skills/loading/workspace-skill-loader.ts
++++ b/src/skills/loading/workspace-skill-loader.ts
+@@ -13,13 +13,17 @@ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { shouldRejectHardlinkedPluginFiles } from "../../plugins/hardlink-policy.js";
+ import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
+ import { normalizeAgentId } from "../../routing/session-key.js";
++import { resolvePathProbeSignature } from "../../shared/config-eval.js";
+ import { CONFIG_DIR, resolveUserPath } from "../../utils.js";
+ import {
+   isSessionSkillEnabled,
+   resolveEffectiveAgentSkillFilter,
+ } from "../discovery/agent-filter.js";
+ import { normalizeSkillFilter } from "../discovery/filter.js";
+-import { getSkillsSnapshotVersion } from "../runtime/refresh-state.js";
++import {
++  getSkillsChangeGeneration,
++  getSkillsSnapshotVersion,
++} from "../runtime/refresh-state.js";
+ import { mergeRemoteNodeSkillEntries } from "../runtime/remote-skills.js";
+ import { fingerprintSkillSnapshotConfig } from "../runtime/snapshot-config-fingerprint.js";
+ import type {
+@@ -65,9 +69,42 @@ const SKILL_SOURCE_ORIGIN_RELATIVE_PATH = path.join(".openclaw", "source-origin.
+ const MAX_SKILL_SOURCE_ORIGIN_BYTES = 16 * 1024;
+ const SKILL_RUNTIME_METADATA_FILE = "openclaw.skill.json";
+ const MAX_SKILL_RUNTIME_METADATA_BYTES = 64 * 1024;
+-const MAX_SKILL_ENTRY_CACHE_SIZE = 64;
++// 64 covered single-agent deployments; agent fleets (2026-11-10: ~250 distilled
++// twins) each resolve a distinct workspace and FIFO-pruned at 64, so every fleet
++// iteration re-scanned every workspace from disk. 256 keeps the fleet resident
++// while twin workspaces hold few entries each.
++const MAX_SKILL_ENTRY_CACHE_SIZE = 256;
+ const skillEntryCache = new Map<string, SkillEntry[]>();
+ const reportedSkillCollisions = new Map<string, true>();
++// Shared-source record cache. loadSkillEntries re-reads every shared skill
++// source (bundled/managed/extra dirs — hundreds of file reads) for each
++// distinct workspace, because its cache key is workspace-scoped. Records for a
++// given (dir, source, limits, symlink targets) are identical across workspaces
++// until skills change, so they are keyed by the skills-change generation here
++// and reused fleet-wide. Bounded at 1024 keys (dirs per generation, not skills).
++const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024;
++const skillSourceRecordCache = new Map<string, LoadedSkillRecord[]>();
++// Per-record entry resolution memo (invocation policy + manifest metadata).
++// resolveSkillEntryMetadata stats and reads the openclaw.skill.json sidecar for
++// every skill on every entries-cache miss; with shared records the resolution
++// is identical, so memo it by record identity.
++type SkillEntryResolution = {
++  invocation: ReturnType<typeof resolveSkillInvocationPolicy>;
++  metadata: OpenClawSkillMetadata | undefined;
++};
++const skillEntryResolutionCache = new WeakMap<LoadedSkillRecord, SkillEntryResolution>();
++
++// Bounded skill-name summary for per-call filter debug lines: the full join
++// produced multi-KB lines on every fleet iteration (~9k lines/day in the
++// 2026-11-10 diagnostics bundle).
++function summarizeSkillNames(names: readonly string[]): string {
++  const total = names.length;
++  if (total === 0) {
++    return "(none)";
++  }
++  const head = names.slice(0, 8).join(", ");
++  return total > 8 ? `${head} … +${total - 8} more (total ${total})` : `${head} (total ${total})`;
++}
+ 
+ type LoadedSkillRecord = {
+   skill: Skill;
+@@ -182,15 +219,22 @@ function filterSkillEntries(
+   skillFilter?: string[],
+   skillOverrides?: Readonly<Record<string, boolean>>,
+   eligibility?: SkillEligibilityContext,
++  context?: string,
+ ): SkillEntry[] {
+   const bundledAllowlist = resolveBundledAllowlist(config);
++  // One PATH stat per filter pass: without the shared signature every skill's
++  // binary probe re-scans PATH, and a 250-workspace fleet froze the event loop
++  // (2026-11-10 cron tick 19:00 → 19:03).
++  const pathProbeSignature = resolvePathProbeSignature();
+   let filtered = entries.filter((entry) =>
+-    shouldIncludeSkill({ entry, config, bundledAllowlist, eligibility }),
++    shouldIncludeSkill({ entry, config, bundledAllowlist, eligibility, pathProbeSignature }),
+   );
+   if (skillFilter !== undefined || skillOverrides !== undefined) {
+     const normalized = normalizeSkillFilter(skillFilter) ?? [];
+     const label = normalized.length > 0 ? normalized.join(", ") : "(none)";
+-    skillsLogger.debug(`Applying skill filter: ${label}`);
++    skillsLogger.debug(
++      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`,
++    );
+     const resolvedFilter = skillFilter === undefined ? undefined : normalized;
+     filtered = filtered.filter((entry) =>
+       isSessionSkillEnabled(
+@@ -201,7 +245,7 @@ function filterSkillEntries(
+       ),
+     );
+     skillsLogger.debug(
+-      `After skill filter: ${filtered.map((entry) => entry.skill.name).join(", ") || "(none)"}`,
++      `After skill filter: ${summarizeSkillNames(filtered.map((entry) => entry.skill.name))}`,
+     );
+   }
+   return filtered;
+@@ -401,6 +445,69 @@ function loadGeneratedPluginSkillRecords(params: {
+   return loadedSkills;
+ }
+ 
++function resolveSkillSourceRecordsCached(params: {
++  dir: string;
++  source: string;
++  rejectHardlinks?: boolean;
++  limits: ResolvedSkillDiscoveryLimits;
++  allowedSymlinkTargetRealPaths: readonly string[];
++}): LoadedSkillRecord[] {
++  const rejectHardlinks =
++    params.rejectHardlinks ??
++    shouldRejectHardlinkedPluginFiles({
++      origin:
++        resolveSkillTelemetrySourceValue(params.source) === "bundled" ? "bundled" : "workspace",
++      rootDir: params.dir,
++    });
++  const cacheKey = JSON.stringify([
++    "skill-source-records",
++    params.dir,
++    params.source,
++    rejectHardlinks,
++    params.limits,
++    params.allowedSymlinkTargetRealPaths,
++    getSkillsChangeGeneration(),
++  ]);
++  const cached = skillSourceRecordCache.get(cacheKey);
++  if (cached) {
++    return cached;
++  }
++  const records = loadDiscoveredSkillRecords({
++    dir: params.dir,
++    source: params.source,
++    limits: params.limits,
++    allowedSymlinkTargetRealPaths: params.allowedSymlinkTargetRealPaths,
++    rejectHardlinks,
++  });
++  skillSourceRecordCache.set(cacheKey, records);
++  pruneMapToMaxSize(skillSourceRecordCache, MAX_SKILL_SOURCE_RECORD_CACHE_SIZE);
++  return records;
++}
++
++function resolveGeneratedPluginSkillRecordsCached(params: {
++  pluginSkillsDir: string;
++  pluginSkillRoots: readonly PluginSkillRoot[];
++  source: string;
++  limits: ResolvedSkillDiscoveryLimits;
++}): LoadedSkillRecord[] {
++  const cacheKey = JSON.stringify([
++    "generated-plugin-records",
++    params.pluginSkillsDir,
++    params.pluginSkillRoots.map((root) => [root.dir, root.rejectHardlinks === true]),
++    params.source,
++    params.limits,
++    getSkillsChangeGeneration(),
++  ]);
++  const cached = skillSourceRecordCache.get(cacheKey);
++  if (cached) {
++    return cached;
++  }
++  const records = loadGeneratedPluginSkillRecords(params);
++  skillSourceRecordCache.set(cacheKey, records);
++  pruneMapToMaxSize(skillSourceRecordCache, MAX_SKILL_SOURCE_RECORD_CACHE_SIZE);
++  return records;
++}
++
+ function loadSkillEntries(
+   workspaceDir: string,
+   opts?: {
+@@ -448,22 +555,17 @@ function loadSkillEntries(
+ 
+   const limits = resolveSkillDiscoveryLimits(opts?.config);
+   const allowedSymlinkTargetRealPaths = resolveAllowedSkillSymlinkTargetRealPaths(opts?.config);
++  // Records for shared skill sources are cached fleet-wide (keyed by the
++  // skills-change generation); only this closure is workspace-scoped.
+   const loadSkills = (params: {
+     dir: string;
+     source: string;
+     rejectHardlinks?: boolean;
+   }): LoadedSkillRecord[] =>
+-    loadDiscoveredSkillRecords({
++    resolveSkillSourceRecordsCached({
+       ...params,
+       limits,
+       allowedSymlinkTargetRealPaths,
+-      rejectHardlinks:
+-        params.rejectHardlinks ??
+-        shouldRejectHardlinkedPluginFiles({
+-          origin:
+-            resolveSkillTelemetrySourceValue(params.source) === "bundled" ? "bundled" : "workspace",
+-          rootDir: params.dir,
+-        }),
+     });
+   const managedSkillsDir = opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills");
+   const bundledSkillsDir = workspaceOnly
+@@ -504,7 +606,7 @@ function loadSkillEntries(
+         rejectHardlinks: root.rejectHardlinks,
+       }),
+     ),
+-    ...loadGeneratedPluginSkillRecords({
++    ...resolveGeneratedPluginSkillRecordsCached({
+       pluginSkillsDir,
+       pluginSkillRoots,
+       source: "openclaw-extra",
+@@ -565,8 +667,9 @@ function loadSkillEntries(
+     .toSorted((a, b) => a.skill.name.localeCompare(b.skill.name, "en"))
+     .map((record) => {
+       const skill = record.skill;
++      const cachedFrontmatter = record.frontmatter;
+       const frontmatter =
+-        record.frontmatter ??
++        cachedFrontmatter ??
+         readSkillFrontmatterSafe({
+           rootDir: skill.baseDir,
+           filePath: skill.filePath,
+@@ -574,16 +677,30 @@ function loadSkillEntries(
+           rejectHardlinks: record.rejectHardlinks,
+         }) ??
+         ({} as ParsedSkillFrontmatter);
+-      const invocation = resolveSkillInvocationPolicy(frontmatter);
++      // Shared records (source cache) resolve identical invocation/metadata;
++      // memo by record identity so entries-cache misses stop re-reading the
++      // openclaw.skill.json sidecar for every skill on every workspace pass.
++      let resolution = cachedFrontmatter
++        ? skillEntryResolutionCache.get(record)
++        : undefined;
++      if (!resolution) {
++        resolution = {
++          invocation: resolveSkillInvocationPolicy(frontmatter),
++          metadata: resolveSkillEntryMetadata({ frontmatter, skillDir: skill.baseDir }),
++        };
++        if (cachedFrontmatter) {
++          skillEntryResolutionCache.set(record, resolution);
++        }
++      }
+       const entry: SkillEntry = {
+         skill,
+         frontmatter,
+-        metadata: resolveSkillEntryMetadata({ frontmatter, skillDir: skill.baseDir }),
+-        invocation,
++        metadata: resolution.metadata,
++        invocation: resolution.invocation,
+         exposure: {
+           includeInRuntimeRegistry: true,
+-          includeInAvailableSkillsPrompt: !invocation.disableModelInvocation,
+-          userInvocable: invocation.userInvocable ?? true,
++          includeInAvailableSkillsPrompt: !resolution.invocation.disableModelInvocation,
++          userInvocable: resolution.invocation.userInvocable ?? true,
+         },
+       };
+       if (record.syncSourceDir !== undefined) {
+@@ -614,6 +731,13 @@ function resolveEffectiveWorkspaceSkillFilter(opts?: {
+   return resolveEffectiveAgentSkillFilter(opts.config, opts.agentId);
+ }
+ 
++function describeSkillLoadContext(
++  workspaceDir: string,
++  agentId?: string,
++): string {
++  return `workspace=${compactSkillPath(workspaceDir)}${agentId ? ` agent=${agentId}` : ""}`;
++}
++
+ export function resolveWorkspaceSkillPromptEntries(
+   workspaceDir: string,
+   opts?: {
+@@ -642,6 +766,7 @@ export function resolveWorkspaceSkillPromptEntries(
+       skillFilter,
+       opts?.skillOverrides,
+       opts?.eligibility,
++      describeSkillLoadContext(workspaceDir, opts?.agentId),
+     ),
+     skillFilter,
+   };
+@@ -669,6 +794,7 @@ export function loadWorkspaceSkills(
+     effectiveSkillFilter,
+     opts?.skillOverrides,
+     opts?.eligibility,
++    describeSkillLoadContext(workspaceDir, opts?.agentId),
+   );
+ }
+ 
+@@ -705,6 +831,7 @@ export function loadMergedWorkspaceSkills(
+     effectiveSkillFilter,
+     params.skillOverrides,
+     params.eligibility,
++    describeSkillLoadContext(agentWorkspaceDir, params.agentId),
+   );
+ }
+ 
+@@ -732,6 +859,7 @@ export function loadVisibleSkills(
+     effectiveSkillFilter,
+     opts?.skillOverrides,
+     opts?.eligibility,
++    describeSkillLoadContext(workspaceDir, opts?.agentId),
+   );
+ }
+ 
+diff --git a/src/skills/runtime/refresh-state.ts b/src/skills/runtime/refresh-state.ts
+index cdd1512..3231216 100644
+--- a/src/skills/runtime/refresh-state.ts
++++ b/src/skills/runtime/refresh-state.ts
+@@ -9,8 +9,20 @@ const listeners = new Set<(event: SkillsChangeEvent) => void>();
+ const workspaceVersions = new Map<string, number>();
+ const INITIAL_SKILLS_SNAPSHOT_VERSION = Date.now();
+ let globalVersion = INITIAL_SKILLS_SNAPSHOT_VERSION;
++// Monotonic counter advanced by every invalidation (workspace-scoped or global).
++// The shared-source skill record cache in workspace-skill-loader.ts keys off this
++// generation so a fleet of agent workspaces reuses one disk scan per change
++// instead of re-reading every shared skill directory per workspace. 2026-11-10
++// incident: ~250 distilled twins each resolved their own workspace, the
++// 64-entry caches thrashed, and one fleet iteration froze the gateway event
++// loop for 3.5 minutes — a 19:00 cron tick only fired at 19:03.
++let skillsChangeGeneration = 0;
+ let listenerErrorHandler: ((err: unknown) => void) | undefined;
+ 
++export function getSkillsChangeGeneration(): number {
++  return skillsChangeGeneration;
++}
++
+ function bumpVersion(current: number): number {
+   const now = Date.now();
+   return now <= current ? current + 1 : now;
+@@ -44,6 +56,7 @@ export function bumpSkillsSnapshotVersion(params?: {
+ }): number {
+   const reason = params?.reason ?? "manual";
+   const changedPath = params?.changedPath;
++  skillsChangeGeneration += 1;
+   if (params?.workspaceDir) {
+     const current = Math.max(globalVersion, workspaceVersions.get(params.workspaceDir) ?? 0);
+     const next = bumpVersion(current);
+@@ -87,5 +100,6 @@ export function resetSkillsRefreshStateForTest(): void {
+   listeners.clear();
+   workspaceVersions.clear();
+   globalVersion = INITIAL_SKILLS_SNAPSHOT_VERSION;
++  skillsChangeGeneration = 0;
+   listenerErrorHandler = undefined;
+ }
+diff --git a/src/skills/runtime/session-snapshot.ts b/src/skills/runtime/session-snapshot.ts
+index 40f3d46..d4b0d16 100644
+--- a/src/skills/runtime/session-snapshot.ts
++++ b/src/skills/runtime/session-snapshot.ts
+@@ -17,8 +17,12 @@ import { fingerprintSkillSnapshotConfig } from "./snapshot-config-fingerprint.js
+ import { hydrateResolvedSkills } from "./snapshot-hydration.js";
+ 
+ // Full snapshots let fresh sessions and runtime-only hydration share one versioned rebuild.
++// 10 covered single-agent polling; agent fleets (2026-11-10: ~250 distilled
++// twins polled on the same gateway) FIFO-evicted at 10 and rebuilt each pass.
++// Rebuilds after the source-record cache are CPU-only, but 256 keeps fleet
++// polling on cache hits entirely.
+ const skillSnapshotCache = new Map<string, SkillSnapshot>();
+-const SKILL_SNAPSHOT_CACHE_MAX = 10;
++const SKILL_SNAPSHOT_CACHE_MAX = 256;
+ 
+ /** Inputs that make a resolved skill snapshot reusable within a process. */
+ type ReusableSkillSnapshotParams = {

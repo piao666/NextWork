@@ -273,6 +273,19 @@ export interface AvailableServerModelEntry {
   priceIndex?: number;
   sortOrder?: number;
   tags?: string[];
+  /** 模型评分（2026-11-09 后端新增，9 字段）：1 个综合分 + 8 个维度分。
+   *  字段 → 维度的映射见 main 进程 intentModelRouting.ts 的
+   *  SERVER_SCORE_DIMENSION_KEYS。null = 未评测（映射层已归一成 undefined），
+   *  绝不当 0 分用。renderer 侧目前只透传，路由决策在主进程。 */
+  score?: number;
+  scoreAg?: number;
+  scoreCo?: number;
+  scoreRe?: number;
+  scoreMm?: number;
+  scoreKn?: number;
+  scoreMl?: number;
+  scoreIf?: number;
+  scoreMa?: number;
 }
 
 const readString = (value: unknown): string => (
@@ -404,6 +417,19 @@ export function mapAvailableServerModelsToModels(
       priceIndex: model.priceIndex,
       sortOrder: model.sortOrder,
       tags: model.tags,
+      // 模型评分（2026-11-12 补）：与主进程 toServerModel 同款透传。路由决策在
+      // 主进程（intentModelRouting / coworkAutoFailover 读 serverModelMetadataCache），
+      // renderer 这份是同一批数据的镜像 —— 缺字段会让「按任务类别选模型」在
+      // 展示侧与决策侧看到两套数据。
+      score: model.score,
+      scoreAg: model.scoreAg,
+      scoreCo: model.scoreCo,
+      scoreRe: model.scoreRe,
+      scoreMm: model.scoreMm,
+      scoreKn: model.scoreKn,
+      scoreMl: model.scoreMl,
+      scoreIf: model.scoreIf,
+      scoreMa: model.scoreMa,
     };
   });
 }
@@ -1368,8 +1394,10 @@ class AuthService {
    * 就会重写 openclaw.json 并让引擎 reload 运行时 —— **而引擎 reload 会作废正在跑
    * 的那一轮**，界面报「模型运行时刚随配置或插件更新重新加载，本次运行已取消」
    * （2026-09-28 实机：定时任务刚起跑就撞上 reload，整轮白跑。该文案同日已改写成
-   * 「刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需
-   * 操作。」，上面引的是当时的原文，段落说明见 i18n.ts）。
+   * 「刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。
+   * 稍后会自动重试，无需操作。」（2026-11-11 又并列补了「系统从睡眠唤醒」成因，
+   * host-thaw 渠道重启也走这个出口——见 i18n.ts），上面引的是当时的原文，
+   * 段落说明见 i18n.ts）。
    *
    * 判据只有一条：**这个调用点是不是「后台改了模型」的权威信号**。
    *   - 是 → force。目前只有两处：WS 的 model-list-update 推送（见

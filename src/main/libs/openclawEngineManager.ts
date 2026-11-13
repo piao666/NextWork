@@ -20,6 +20,7 @@ import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
+import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
   type GatewayLogEntry,
@@ -573,6 +574,11 @@ export class OpenClawEngineManager extends EventEmitter {
   private secretEnvVars: Record<string, string> = {};
   private secretEnvVarsProvider?: () => Record<string, string>;
   private gatewaySpawnedAt: number | null = null;
+  // 2026-11-12 补丁（B 腿前置）：本次 OS 级 spawn 是否带 OPENCLAW_SKIP_CHANNELS=1。
+  // SKIP 标志烧在进程 env 里，config.set 热送达 / SIGUSR1 进程内重启
+  // （OPENCLAW_NO_RESPAWN）都洗不掉——只有客户端重新 spawn 才能换掉 env。
+  // 每次 spawn 时随 shouldSkipChannelStartup() 一并重算。
+  private gatewaySpawnedSkipChannels = false;
   private gatewayLogPrunedDateKey: string | null = null;
   /** 最近一次网关真正 ready 的时间戳（ready 之后的自愿退出不按启动崩溃计数）。 */
   private lastGatewayReadyAt: number | null = null;
@@ -1229,6 +1235,32 @@ export class OpenClawEngineManager extends EventEmitter {
     }
   }
 
+  /**
+   * 2026-11-12 补丁（B 腿）：当前网关进程的 SKIP_CHANNELS env 是否已与盘上配置脱节。
+   *
+   * 登出态下 spawn 的进程带着 OPENCLAW_SKIP_CHANNELS=1（当时 enabledChannels=none）。
+   * 重登后配置恢复了非 lazy 渠道（钉钉/飞书等），但 SKIP 标志烧在进程 env 里——
+   * config.set 热送达、SIGUSR1 进程内重启（OPENCLAW_NO_RESPAWN）都洗不掉，渠道账号
+   * 永远起不来（1112 事故：钉钉 cron 投递以「Invalid DingtalkConfig: clientId is
+   * required」全灭，运行历史仍显示成功）。判定「spawn 于 SKIP 态、且当前配置已要求
+   * 非 lazy 渠道启动」时，唯一可靠的恢复手段是换进程（重新 spawn 重建 env）。
+   *
+   * 读取失败按 false 处理：拿不准时不额外触发硬重启（fail-safe，重启兜底走原链路）。
+   */
+  gatewayChannelEnvStale(): boolean {
+    if (!this.gatewaySpawnedSkipChannels) {
+      return false;
+    }
+    try {
+      const config = parseJsonFile<{ channels?: Record<string, { enabled?: boolean }> }>(this.configPath);
+      const decision = resolveShouldSkipChannelStartup(config?.channels ?? {});
+      return !decision.skip;
+    } catch (err) {
+      console.warn('[OpenClaw] gatewayChannelEnvStale: cannot read config, treating as not stale: ', err);
+      return false;
+    }
+  }
+
   async startGateway(reason = 'unknown'): Promise<OpenClawEngineStatus> {
     const generation = this.gatewayLifecycleGeneration;
     if (this.stopGatewayPromise) {
@@ -1445,6 +1477,10 @@ export class OpenClawEngineManager extends EventEmitter {
     console.log(
       `[OpenClaw] spawn #${this.gatewayGeneration + 1} prewarm policy: OPENCLAW_SKIP_STARTUP_MODEL_PREWARM=${this.gatewayGeneration === 0 ? '1 (first spawn — cold-start critical path, unchanged)' : 'unset (mid-session restart — engine background prewarm rides along)'}`,
     );
+    // 2026-11-12 补丁（B 腿前置）：spawn 决策只做一次并记录在案——重登后
+    // openclawConfigSync 侧靠 gatewayChannelEnvStale() 对出「进程 env 已过期」。
+    const spawnSkipChannels = this.shouldSkipChannelStartup();
+    this.gatewaySpawnedSkipChannels = spawnSkipChannels;
 
     const env: NodeJS.ProcessEnv = {
       // Strip direct provider API keys that would otherwise make the 8.1 runtime
@@ -1503,7 +1539,7 @@ export class OpenClawEngineManager extends EventEmitter {
       // NOTE: SKIP_CHANNELS/SKIP_PROVIDERS are gated on whether any NON-skip-safe
       // channel is enabled (see shouldSkipChannelStartup). Core chat rides the WS
       // gateway methods, not channels.
-      ...(this.shouldSkipChannelStartup() ? { OPENCLAW_SKIP_CHANNELS: '1', OPENCLAW_SKIP_PROVIDERS: '1' } : {}),
+      ...(spawnSkipChannels ? { OPENCLAW_SKIP_CHANNELS: '1', OPENCLAW_SKIP_PROVIDERS: '1' } : {}),
       // 刀3(预热冷热分离)：模型预热跳过只给**app 会话首次 spawn**（冷启动关键
       // 路径，字节行为与旧版一致）。中途重启（config-sync/crash 恢复/自重启）
       // 不再跳过：引擎侧该预热在后台跑、不阻塞 /startupz（server-startup-
@@ -1571,6 +1607,13 @@ export class OpenClawEngineManager extends EventEmitter {
       env.PATH = [nodeShimDir, curPath].filter(Boolean).join(path.delimiter);
       env.LOBSTERAI_NPM_BIN_DIR = npmBinDir || '';
     }
+
+    // 前置 dws（钉钉工作台 CLI）bin 目录。B 轨 dingtalk-* 技能靠引擎 exec 直接跑
+    // `dws …`，exec 继承的是这里构造的网关进程 env——这条链不走 applyPackagedEnvOverrides
+    // （那是 app 侧 MCP 子进程的 env 通道），漏注就会表现为「连接成功、exec 却报
+    // command not found: dws」（2026-11-10 macOS 客户机考勤查询实录）。放在 node shim
+    // 之后注入：dws 的 bin 是 `#!/usr/bin/env node` 脚本，node 由 PATH 后段的 shim 解析。
+    injectDwsBinDirToPath(env as Record<string, string | undefined>);
 
     if (isSystemProxyEnabled()) {
       const { proxyUrl, targetUrl } = await resolveSystemProxyUrlForTargets();
@@ -1772,10 +1815,17 @@ export class OpenClawEngineManager extends EventEmitter {
       await this.stopGatewayProcess(this.gatewayProcess);
       console.log('[OpenClaw] gateway process stopped');
       this.gatewayProcess = null;
-      // On Windows the kill is TerminateProcess — the gateway had no chance
-      // to release its single-instance lock, so reclaim it now.
-      this.cleanupStaleGatewayLocksSafely('post-stop');
     }
+    // On Windows the kill is TerminateProcess — the gateway had no chance
+    // to release its single-instance lock, so reclaim it now. This also runs
+    // when we have no gateway child at all (error/circuit-broken phase, e.g.
+    // after "gateway already running" × 5): the stale lock is held by an
+    // orphan from a *previous* app run instead, and skipping the cleanup here
+    // left the manual repair flow (stopGateway → backup config → bootstrap)
+    // reclaiming nothing — the user's 2026-11-10 "one-click repair changed
+    // nothing" report. cleanupStaleGatewayLocksSafely is idempotent and guards
+    // on live children itself.
+    this.cleanupStaleGatewayLocksSafely('post-stop');
 
     // Let an in-flight startup observe cancellation before allowing its
     // replacement to begin (startup may still be awaiting a probe/migration).

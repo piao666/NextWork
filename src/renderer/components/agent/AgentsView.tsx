@@ -48,10 +48,11 @@ import AgentSettingsPanel from './AgentSettingsPanel';
 import AgentSkillSelector from './AgentSkillSelector';
 import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import DistillationSuccessToast from './DistillationSuccessToast';
-import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
+import { EMPLOYEE_AVATAR_PATHS, getEmployeeCardAvatarScale } from './employeeAvatars';
 import EmployeeDeleteDialog from './EmployeeDeleteDialog';
 import { EmployeeFeedbackKind, EmployeeUpdateButtonState, getEmployeeUpdateButtonState } from './employeeFeedback';
 import EmployeeFeedbackToast from './EmployeeFeedbackToast';
+import { useAutoHideScrollbar } from './useAutoHideScrollbar';
 
 interface AgentsViewProps {
   isSidebarCollapsed?: boolean;
@@ -180,6 +181,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   onDistillationSucceeded,
 }) => {
   const isMac = window.electron?.platform === 'darwin';
+  const handleScrollCapture = useAutoHideScrollbar();
   const isWindows = window.electron?.platform === 'win32';
   const agents = useSelector((state: RootState) => state.agent.agents);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
@@ -264,6 +266,14 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const lastAppliedSearchKeywordRef = useRef('');
   const activePrimaryCategoryId = getPrimaryCategoryIdFromTab(activeTab);
   const currentPrimaryCategoryId = activePrimaryCategoryId;
+
+  // 用户手动切换 tab：初始 tab 的自动应用让位于用户已做出的选择，
+  // 否则市场数据（一级分类）加载完成时会把用户已点开的「我的数字分身」
+  // 覆盖回第一个分类 tab（未加载完成时点击尤其如此）
+  const selectTab = useCallback((tab: TabType) => {
+    hasAppliedInitialPrimaryTabRef.current = true;
+    setActiveTab(tab);
+  }, []);
   // @ts-ignore - used in JSX
 
 
@@ -1034,6 +1044,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   return (
     <div
       data-skin-management-page="true"
+      onScrollCapture={handleScrollCapture}
       className="employee-page relative z-10 flex min-w-0 flex-1 flex-col bg-white h-full dark:bg-background"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1069,7 +1080,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             className="employee-installed-back non-draggable"
             onClick={() => {
               const firstCategory = orderedPrimaryCategories[0];
-              if (firstCategory) setActiveTab(getPrimaryTabKey(firstCategory.id));
+              if (firstCategory) selectTab(getPrimaryTabKey(firstCategory.id));
               setSearchKeyword('');
             }}
           >
@@ -1083,7 +1094,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               type="button"
               onClick={() => scrollPrimaryTabs('left')}
               aria-label={i18nService.t('employeeCategoriesScrollLeft')}
-              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#868686] hover:bg-surface-raised dark:text-secondary"
             >
               <ChevronLeftIcon className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -1091,6 +1102,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
           <div
             ref={primaryTabsRef}
             data-employee-primary-tabs="true"
+            style={{ maskImage: `linear-gradient(to right, ${canScrollPrimaryTabsLeft ? 'transparent, black 40px' : 'black'}, ${canScrollPrimaryTabsRight ? 'black calc(100% - 40px), transparent' : 'black'})` }}
             className="scrollbar-hidden flex h-8 min-w-0 items-center gap-6 overflow-x-auto"
           >
             {orderedPrimaryCategories.map((category) => {
@@ -1105,7 +1117,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveTab(tabKey);
+                      selectTab(tabKey);
                       setSearchKeyword('');
                     }}
                     aria-current={activeTab === tabKey ? 'page' : undefined}
@@ -1126,7 +1138,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               type="button"
               onClick={() => scrollPrimaryTabs('right')}
               aria-label={i18nService.t('employeeCategoriesScrollRight')}
-              className="flex h-8 w-5 shrink-0 items-center justify-center rounded-md text-[#868686] hover:bg-surface-raised dark:text-secondary"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#868686] hover:bg-surface-raised dark:text-secondary"
             >
               <ChevronRightIcon className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -1199,15 +1211,15 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             data-employee-added-entry="true"
             aria-label={i18nService.t('employeeAddedEntry')}
             onClick={() => {
-              setActiveTab('myAgents');
+              selectTab('myAgents');
               setSearchKeyword('');
             }}
             aria-pressed={activeTab === 'myAgents'}
-            className={`relative z-[2] flex h-8 w-[120px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] px-3 text-[13px] leading-[22px] text-[#2B2B2B] transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground ${activeTab === 'myAgents' ? 'bg-[#F2F2F2] dark:bg-surface-raised' : 'bg-white dark:bg-surface'}`}
+            className={`relative z-[2] flex h-8 w-[120px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[#EBEBEB] px-3 text-[13px] leading-[22px] text-[#181818] transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground ${activeTab === 'myAgents' ? 'bg-[#F2F2F2] dark:bg-surface-raised' : 'bg-white dark:bg-surface'}`}
           >
             <EmployeeIcon name={EmployeeIconName.Added} className="h-4 w-4 shrink-0" />
             <span className="whitespace-nowrap">{i18nService.t('employeeAddedEntry')}</span>
-            <span className="min-w-3 shrink-0 rounded-full bg-[#E1E3E8] px-0.5 text-center text-[10px] leading-3 text-[#585858] dark:bg-surface-raised dark:text-secondary">{enabledAgents.length}</span>
+            <span className="min-w-3 shrink-0 rounded-full bg-black/[0.08] px-0.5 text-center text-[10px] leading-3 text-[#585858] dark:bg-surface-raised dark:text-secondary">{enabledAgents.length}</span>
           </button>
           <button
             type="button"
@@ -2438,22 +2450,19 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     ? { value: editedSystemPrompt, onChange: setEditedSystemPrompt, limit: 3000, placeholder: i18nService.t('employeeDistillSoulDefault') }
                     : { value: editedUserInfo, onChange: setEditedUserInfo, limit: 4000, placeholder: i18nService.t('employeeDistillUserDefault') };
               return (
-                <>
-                  <AgentProfileMarkdownEditor
-                    key={`${agent.id}:${settingsSubTab}`}
-                    value={config.value}
-                    disabled={saving || profileSnapshot?.agentId !== agent.id}
-                    onChange={config.onChange}
-                    label={i18nService.t(settingsSubTab === 'role' ? 'employeeDistillRole'
-                      : settingsSubTab === 'identity' ? 'employeeDistillIdentity'
-                        : settingsSubTab === 'soul' ? 'employeeDistillSoul' : 'employeeDistillUser')}
-                    placeholder={config.placeholder}
-                    maxLength={config.limit}
-                  />
-                  <div className="employee-settings-count">
-                    {config.value.length}/{config.limit}
-                  </div>
-                </>
+                <AgentProfileMarkdownEditor
+                  key={`${agent.id}:${settingsSubTab}`}
+                  value={config.value}
+                  disabled={saving || profileSnapshot?.agentId !== agent.id}
+                  onChange={config.onChange}
+                  label={i18nService.t(settingsSubTab === 'role' ? 'employeeDistillRole'
+                    : settingsSubTab === 'identity' ? 'employeeDistillIdentity'
+                      : settingsSubTab === 'soul' ? 'employeeDistillSoul' : 'employeeDistillUser')}
+                  placeholder={config.placeholder}
+                  maxLength={config.limit}
+                  employeeAppearance
+                  showCharacterCount
+                />
               );
             })()}
           </div>
@@ -2589,7 +2598,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
         {(activeTab === 'basic' || activeTab === 'settings' || activeTab === 'collaboration') && (
           <div className="employee-form-actions employee-installed-footer">
-            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('cancel')}</button>
+            <button type="button" onClick={handleCancel} disabled={saving || profileSnapshot?.agentId !== agent.id}>{i18nService.t('reset')}</button>
             <button type="button" onClick={handleSave} disabled={saving || profileSnapshot?.agentId !== agent.id || !editedName.trim() || !editedDescription.trim()}>{i18nService.t('save')}</button>
           </div>
         )}
@@ -2728,7 +2737,7 @@ const CategoryTabs = React.memo<{
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollLeft')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
           <ChevronLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -2737,6 +2746,7 @@ const CategoryTabs = React.memo<{
       <div
         ref={categoryScrollRef}
         onScroll={updateCategoryScrollButtons}
+        style={{ maskImage: `linear-gradient(to right, ${canScrollCategoriesLeft ? 'transparent, black 40px' : 'black'}, ${canScrollCategoriesRight ? 'black calc(100% - 40px), transparent' : 'black'})` }}
         className={`scrollbar-hidden flex h-8 min-w-0 flex-1 items-center gap-2 overflow-x-auto select-none ${
           isDraggingCategories ? 'cursor-grabbing' : 'cursor-grab'
         }`}
@@ -2776,7 +2786,7 @@ const CategoryTabs = React.memo<{
           type="button"
           onClick={() => categoryScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
           aria-label={i18nService.t('employeeCategoriesScrollRight')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-[#181818] hover:bg-[#F2F2F2] dark:bg-background dark:text-secondary"
         >
           <ChevronRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -3123,11 +3133,16 @@ const MarketTab: React.FC<MarketTabProps> = ({
                   onClick={() => setSelectedEmployee(displayData)}
                 >
                   <div className="flex h-9 shrink-0 items-start gap-3">
-                    <div data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl bg-surface-raised">
+                    <div data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl bg-white dark:bg-surface">
                       <img
                         src={displayData.avatar || `${import.meta.env.BASE_URL}default.webp`}
                         alt={displayData.name}
                         className="h-full w-full object-cover"
+                        onLoad={(event) => {
+                          const image = event.currentTarget;
+                          const assetBaseUrl = new URL(import.meta.env.BASE_URL, window.location.href).href;
+                          image.style.transform = `scale(${getEmployeeCardAvatarScale(image.currentSrc || image.src, assetBaseUrl)})`;
+                        }}
                         onError={(event) => {
                           const fallback = new URL(`${import.meta.env.BASE_URL}default.webp`, window.location.href).href;
                           if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
@@ -3295,16 +3310,23 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
       }}
     >
       <header className="employee-market-detail-header">
-        <img
-          src={employee.avatar || FALLBACK_AGENT_AVATAR_SRC}
-          alt=""
-          className="employee-market-detail-avatar"
-          onError={(event) => {
-            const fallback = new URL(FALLBACK_AGENT_AVATAR_SRC, window.location.href).href;
-            if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
-          }}
-          draggable={false}
-        />
+        <div className="employee-market-detail-avatar-frame">
+          <img
+            src={employee.avatar || FALLBACK_AGENT_AVATAR_SRC}
+            alt=""
+            className="employee-market-detail-avatar"
+            onLoad={(event) => {
+              const image = event.currentTarget;
+              const assetBaseUrl = new URL(import.meta.env.BASE_URL, window.location.href).href;
+              image.style.transform = `scale(${getEmployeeCardAvatarScale(image.currentSrc || image.src, assetBaseUrl)})`;
+            }}
+            onError={(event) => {
+              const fallback = new URL(FALLBACK_AGENT_AVATAR_SRC, window.location.href).href;
+              if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback;
+            }}
+            draggable={false}
+          />
+        </div>
         <div className="employee-market-detail-identity">
           <h2 id="employee-market-detail-title" title={employee.name}>{employee.name}</h2>
           <div className="flex items-center gap-2">

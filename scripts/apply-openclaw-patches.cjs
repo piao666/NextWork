@@ -1412,6 +1412,40 @@ const v20260801StrongPatchValidators = {
       snippets: ['"requires"', '"op"'],
     },
   ],
+  // 2026-11-10（测试机 twin 报障，11-02 三次实证）：app 写 agents 配置（twin 发布
+  // / sessionStore 归属）触发网关热重载，引擎把在跑轮的插件代际作废——「引擎重启
+  // 中断」+ late_completion_after_downstream_close 三天 841 次。两处治本：
+  // ① reload 作用域剔除 model-runtime 无关路径（sessionStore/skills/meta/session/
+  //    heartbeat），全无关=空集只推 config 戳不换代；② 被作废 publication 的悬空
+  // 重建 owner 并入最新作用域，不再降级全量刷新（全量=杀所有在跑轮租约）。
+  'openclaw-model-runtime-reload-scope.patch': [
+    {
+      file: 'src/gateway/server-reload-model-runtime-scope.ts',
+      snippets: [
+        'MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES',
+        '"agents.defaults.sessionStore"',
+      ],
+      orderedSnippets: [
+        'if (isModelRuntimeIrrelevantReloadPath(path)) {',
+        'continue;',
+        'const match = /^agents\\.entries\\.([^.]+)(?:\\.|$)/.exec(path);',
+        'agentIds.add(normalizeAgentId(match[1]));',
+        'return agentIds;',
+      ],
+    },
+    {
+      file: 'src/agents/prepared-model-runtime.refresh-scope.ts',
+      snippets: [
+        "The invalidated owner's rebuild was orphaned by a superseded publication",
+      ],
+      orderedSnippets: [
+        'if (owner.needsRefresh) {',
+        'resolved.add(owner.input.agentId);',
+        'continue;',
+        '}',
+      ],
+    },
+  ],
 };
 
 v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [
@@ -1625,6 +1659,38 @@ v20260801StrongPatchValidators['openclaw-cron-recent-run-no-thinking-restate.pat
   {
     file: 'src/cron/isolated-agent/run-recent-history.runtime.test.ts',
     snippets: ['restating the list in thinking'],
+  },
+];
+// [ST-20261110] 旧 MCP 工具 id 别名归一（客户现场 4c02ae02：nextppt 技能文本写
+// `mcp__nextclaw-media-tools__generate_image`，tool_call 拿 Unknown tool id 白烧一
+// 轮纠错）。三条 snippet 缺一不可：别名表本体、双路匹配（findEntryByExactId 只比
+// id 会 miss openclaw:core: 前缀形态——单测实测过）、测试锁。forbidden 钉死
+// 「归一后仍走 id 单路」的半还原。
+v20260801StrongPatchValidators['openclaw-tool-search-legacy-id-aliases.patch'] = [
+  {
+    file: 'src/agents/tool-search-runtime.ts',
+    snippets: [
+      'const LEGACY_TOOL_ID_ALIASES',
+      'mcp__nextclaw-media-tools__generate_image',
+      'entryMatchesLookupKey',
+    ],
+  },
+  {
+    file: 'src/agents/tool-search-runtime.test.ts',
+    snippets: ['legacy MCP tool id'],
+  },
+];
+// [ST-20261110] Windows exec 描述告知 shell 是 PowerShell（同场 seq 60/61：模型写
+// cmd 语法 `dir /b`，PowerShell 把 /b 解析成路径报「找不到路径"E:\b"」）。两条
+// snippet 缺一不可：shell 声明本体 + cmd 禁用示例（含 Get-ChildItem 替代）。
+v20260801StrongPatchValidators['openclaw-exec-description-powershell-hint.patch'] = [
+  {
+    file: 'src/agents/bash-tools.descriptions.ts',
+    snippets: ['Commands execute in PowerShell (not cmd.exe)', 'Get-ChildItem'],
+  },
+  {
+    file: 'src/agents/bash-tools.descriptions.test.ts',
+    snippets: ['the shell is PowerShell'],
   },
 ];
 // [ST-20261105] 纯 NO_REPLY 轮不进回灌块（同场 7e16bbaf：14:20 NO_REPLY 轮被
@@ -2263,6 +2329,158 @@ v20260801StrongPatchValidators['zzzzz-openclaw-skill-workshop-p1-subagent-attrib
     file: 'src/skills/workshop/experience-review.test.ts',
     snippets: ['prompt.indexOf("Skills READ this turn")'],
     forbiddenSnippets: ['prompt.indexOf("Skills actually used in this trajectory")'],
+  },
+];
+
+// 2026-11-10（会话 465cc808）：xjyh-ds-flash 对超大请求体回无 body 的
+// "413 openai_error"，引擎状态表与溢出判词都不认裸 413 → unclassified →
+// empty-error-retry 原样重发必然再败，客户端只剩泛文案「模型请求失败，请重试」。
+// 两处收编：① status 表 413 分支（message 已判 rate_limit/overloaded/billing/auth
+// 时让位——Groq TPM 413 保持限流语义）；② failover-explicit 判词加裸 413 前缀
+// （TPM hint 已在 isContextOverflowErrorFromTables 前置排除，不会被误伤）。
+v20260801StrongPatchValidators['openclaw-413-context-overflow-classification.patch'] = [
+  {
+    file: 'src/agents/failover/classification-rules.ts',
+    snippets: [
+      'if (status === 413) {',
+      // 回退 = 让位名单里多出 context_overflow，裸 413 会被自己的 message 分类
+      // 抢答回 unclassified。钉死这五个 reason 之外的唯一出路是 context_overflow。
+      "messageReason === \"rate_limit\"",
+      'return { kind: "context_overflow" };',
+    ],
+  },
+  {
+    file: 'packages/ai/src/utils/overflow.ts',
+    snippets: ['/^413\\b/,'],
+  },
+  {
+    // 配套断言：corpus 新增 row + 重试期望表登记，分类回退时 corpus 即红。
+    file: 'src/agents/failover/failover-classification.overflow.cases.ts',
+    snippets: ['billing-context-413-openai-error'],
+  },
+];
+
+// 2026-11-10（Intel 测试机 wutata，1130 周报报障）：双运行时树分裂——钉钉主会话
+// 沿用 legacy home 时代的绝对路径写 memory 日记，write 的 recursive mkdir 静默复活
+// 死树，而 cron workspace-memory 注入只读活树（openclaw-8.1），当天日记落死树、
+// 周报 cron 轮看不见 → 周一发的还是上周周报。resolveToCwd 统一重定向覆盖全部
+// session 文件工具（read/write/edit/find/grep/ls）；write 结果消息仅在实际发生
+// 重定向时回显活树路径，让下一轮自愈。zz- 前缀：必须排在
+// openclaw-write-noop-no-terminate.patch（动过 write.ts 同一区域）之后。
+v20260801StrongPatchValidators['zz-openclaw-legacy-home-path-redirect.patch'] = [
+  {
+    file: 'src/agents/sessions/tools/path-utils.ts',
+    snippets: [
+      // 回退 = 重定向函数整个消失，所有文件工具回到「绝对路径原样透传」。
+      'export function redirectLegacyHomePath(',
+      'return redirectLegacyHomePath(resolveToCwdLiteral(filePath, cwd));',
+      // OPENCLAW_HOME 未设置（上游 CLI 用法）必须 pass-through，上游兼容性防线。
+      'if (!home || !isAbsolute(home)) {',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.ts',
+    snippets: [
+      // 回显修复回退 = reportedPath 消失，模型下一轮继续抄死树路径。
+      'const reportedPath =',
+      'absolutePath !== resolveToCwdLiteral(path, cwd) ? absolutePath : path',
+    ],
+  },
+  {
+    // 配套断言：重定向语义（死树→活树、活树/无关树不动、无 OPENCLAW_HOME 透传）
+    // 与 write 端到端（落盘活树 + 回显活树路径 + 死树不复活）回退时测试即红。
+    file: 'src/agents/sessions/tools/path-utils.test.ts',
+    snippets: [
+      'describe("redirectLegacyHomePath (LobsterAI legacy home adoption)"',
+      'rewrites absolute paths under the legacy home into the live home',
+    ],
+  },
+  {
+    file: 'src/agents/sessions/tools/write.test.ts',
+    snippets: [
+      'redirects a legacy-home absolute path to the live home and reports the live path',
+    ],
+  },
+];
+
+// 2026-11-10: skill filter storm froze the gateway event loop (cron 19:00→19:03
+// delayed tick; 19:41 isolated-agent setup timeout). Sentinels must exist on
+// both the patched source tree and inside the patch file itself.
+v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.patch'] = [
+  {
+    file: 'src/skills/runtime/refresh-state.ts',
+    snippets: [
+      'let skillsChangeGeneration = 0',
+      'export function getSkillsChangeGeneration',
+      'skillsChangeGeneration += 1',
+    ],
+  },
+  {
+    file: 'src/skills/loading/workspace-skill-loader.ts',
+    snippets: [
+      'const MAX_SKILL_ENTRY_CACHE_SIZE = 256',
+      'const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024',
+      'function resolveSkillSourceRecordsCached',
+      'function resolveGeneratedPluginSkillRecordsCached',
+      'function summarizeSkillNames',
+      'function describeSkillLoadContext',
+    ],
+    forbiddenSnippets: ['const MAX_SKILL_ENTRY_CACHE_SIZE = 64'],
+  },
+  {
+    file: 'src/skills/runtime/session-snapshot.ts',
+    snippets: ['const SKILL_SNAPSHOT_CACHE_MAX = 256'],
+  },
+  {
+    file: 'src/shared/config-eval.ts',
+    snippets: [
+      'const missingBinaryCache = new Map<string, string>()',
+      'export function resolvePathProbeSignature',
+      'const MAX_MISSING_BINARY_CACHE_SIZE = 4096',
+    ],
+    forbiddenSnippets: ['const hasBinaryCache = new Set<string>();\n\n/** Checks PATH'],
+  },
+  {
+    file: 'src/skills/loading/config.ts',
+    snippets: [
+      'pathProbeSignature?: string',
+      'hasBin: pathProbeSignature',
+    ],
+    forbiddenSnippets: ['hasBin: hasBinary,'],
+  },
+  {
+    file: 'src/shared/config-eval.test.ts',
+    snippets: ['resetHasBinaryCacheForTest()'],
+  },
+];
+
+// 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，「治本」拍板）：cron 投递文本
+// 剥离回环 URL。Sentinels 钉住剥离子进 normalizeDirectPayload 与 summary
+// fallback 两个调用点——partial revert 把 strip 从任一腿拆掉时哨兵即失锚。
+v20260801StrongPatchValidators['zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.ts',
+    snippets: [
+      'export function stripLoopbackUrlsFromCronDeliveryText',
+      'function isLoopbackHostname',
+      'const LOOPBACK_URL_TOKEN_RE',
+      'function stripLoopbackUrlsOutsideCode',
+      'import { findCodeRegions } from "../../shared/text/code-regions.js"',
+    ],
+    orderedSnippets: [
+      'function normalizeDirectPayload(payload: ReplyPayload): ReplyPayload {',
+      'const normalized = normalizeSilentReplyText(stripLoopbackUrlsFromCronDeliveryText(payload.text));',
+    ],
+    forbiddenSnippets: [
+      'const fallback = normalizeSilentReplyText(resolveDirectCronSummaryFallbackText(params));',
+    ],
+  },
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.test.ts',
+    snippets: [
+      'describe("cron delivery loopback URL stripping"',
+      'import { normalizeDirectCronDeliveryPayloads, stripLoopbackUrlsFromCronDeliveryText } from "./delivery-payload-normalization.js"',
+    ],
   },
 ];
 

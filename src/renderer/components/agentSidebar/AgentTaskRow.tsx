@@ -1,6 +1,6 @@
-import { ShareIcon } from '@heroicons/react/20/solid';
 import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
 import { CoworkSessionStatusValue } from '../../types/cowork';
@@ -11,14 +11,15 @@ import {
   getIMSessionPlatformLogo,
 } from '../cowork/imSessionDisplay';
 import AliTaskErrorIcon from '../icons/AliTaskErrorIcon';
-import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import IMTaskPlatformIcon, { hasIMTaskPlatformIcon } from '../icons/IMTaskPlatformIcon';
-import ListChecksIcon from '../icons/ListChecksIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
+import { getActionMenuPosition } from './actionMenuPosition';
 import { AgentSidebarIndicator } from './constants';
 import {
   getScheduledTaskDisplayTitle,
@@ -45,10 +46,8 @@ interface AgentTaskRowProps {
   onEnterBatchMode: () => void;
 }
 
-const ACTION_MENU_VIEWPORT_PADDING = 8;
-const ACTION_MENU_VERTICAL_GAP = 4;
 const ACTION_MENU_HEIGHT = 164;
-const ACTION_MENU_WITH_BATCH_HEIGHT = 196;
+const ACTION_MENU_WITH_BATCH_HEIGHT = 198;
 
 const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   task,
@@ -78,7 +77,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const editableTitle = task.isScheduledTask && hasLegacyScheduledTaskTitle(task.title)
     ? task.title
     : displayTitle;
-  const [menuPosition, setMenuPosition] = useState<{ right: number; top: number } | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const [suppressPinHover, setSuppressPinHover] = useState(false);
@@ -93,16 +92,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
     if (!rect) return null;
 
     const menuHeight = showBatchOption ? ACTION_MENU_WITH_BATCH_HEIGHT : ACTION_MENU_HEIGHT;
-    const right = Math.max(ACTION_MENU_VIEWPORT_PADDING, window.innerWidth - rect.right);
-    const top = Math.max(
-      ACTION_MENU_VIEWPORT_PADDING,
-      Math.min(
-        rect.bottom + ACTION_MENU_VERTICAL_GAP,
-        window.innerHeight - menuHeight - ACTION_MENU_VIEWPORT_PADDING,
-      ),
+    return getActionMenuPosition(
+      rect,
+      actionButtonRef.current?.closest('[data-skin-sidebar]')?.getBoundingClientRect().right ?? rect.right,
+      { width: window.innerWidth, height: window.innerHeight },
+      menuHeight,
     );
-
-    return { right, top };
   }, [showBatchOption]);
 
   const closeMenu = useCallback(() => {
@@ -165,10 +160,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       }
     };
     window.addEventListener('resize', updateMenuPosition);
-    window.addEventListener('scroll', updateMenuPosition, true);
     return () => {
       window.removeEventListener('resize', updateMenuPosition);
-      window.removeEventListener('scroll', updateMenuPosition, true);
     };
   }, [calculateMenuPosition, closeMenu, isMenuOpen]);
 
@@ -236,8 +229,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       ? i18nService.t('myAgentSidebarRunning')
       : i18nService.t('myAgentSidebarUnreadResult');
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
-  const menuIconClassName = 'h-4 w-4';
+    'flex h-8 w-full items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-left text-[14px] font-normal leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus-visible:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-surface-raised dark:focus-visible:bg-surface-raised';
+  const menuIconClassName = 'h-4 w-4 shrink-0';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
   const showRelativeTime = !task.pinned && !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
@@ -263,7 +256,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-2.5' : 'pl-[30px]'
-      } ${task.pinned && !isActivityRow && !isBatchMode ? 'pr-[50px]' : 'pr-2.5'} text-sm font-[400] transition-colors ${
+      } ${!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled ? (isMenuOpen ? 'pr-[50px]' : `${task.pinned ? 'pr-7' : 'pr-2.5'} hover:pr-[50px] focus-within:pr-[50px]`) : 'pr-2.5'} text-sm font-[400] transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : 'sidebar-interactive-row cursor-pointer text-[#181818] dark:text-foreground'
@@ -395,7 +388,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           </span>
           {task.indicator === AgentSidebarIndicator.PendingPermission && (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] leading-3 text-primary transition-opacity group-hover:opacity-0"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] leading-3 text-primary group-hover/task:hidden group-focus-within/task:hidden"
               title={indicatorLabel}
               aria-label={indicatorLabel}
             >
@@ -405,7 +398,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {showRelativeTime && (
             <span
-              className="shrink-0 whitespace-nowrap text-[12px] font-[400] text-foreground/45 transition-opacity group-hover:opacity-0"
+              className="shrink-0 whitespace-nowrap text-[12px] font-[400] text-foreground/45 group-hover/task:hidden group-focus-within/task:hidden"
               title={relativeTime.full}
             >
               {relativeTime.compact}
@@ -468,68 +461,72 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </button>
       )}
 
-      {menuPosition && (
+      {menuPosition && createPortal(
         <div
           ref={menuRef}
-          className="fixed z-[60] w-max min-w-[124px] max-w-[calc(100vw-16px)] overflow-hidden rounded-lg border border-border bg-surface shadow-lg"
-          style={{ top: menuPosition.top, right: menuPosition.right }}
+          className="fixed z-[60] flex w-[140px] max-w-[calc(100vw-16px)] flex-col rounded-2xl bg-white p-2 shadow-[0_0_12px_rgba(0,0,0,0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-surface dark:ring-border"
+          style={menuPosition}
+          onClick={event => event.stopPropagation()}
           role="menu"
           onKeyDown={handleMenuKeyDown}
         >
-          {showBatchOption && (
+          <div className="flex flex-col gap-0.5">
+            {showBatchOption && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  closeMenu();
+                  onEnterBatchMode();
+                }}
+                className={menuItemClassName}
+                role="menuitem"
+              >
+                <EmployeeIcon name={EmployeeIconName.BatchTasks} className={menuIconClassName} />
+                {i18nService.t('batchOperations')}
+              </button>
+            )}
             <button
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
                 closeMenu();
-                onEnterBatchMode();
+                setIsRenaming(true);
               }}
               className={menuItemClassName}
               role="menuitem"
             >
-              <ListChecksIcon className={menuIconClassName} />
-              {i18nService.t('batchOperations')}
+              <EmployeeIcon name={EmployeeIconName.RenameTask} className={menuIconClassName} />
+              {i18nService.t('renameConversation')}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              setIsRenaming(true);
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <EditIcon className={menuIconClassName} />
-            {i18nService.t('renameConversation')}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              void onTogglePin(!task.pinned);
-            }}
-            className={`${menuItemClassName} group/pin-menu`}
-            role="menuitem"
-          >
-            <PushPinIcon slashed={task.pinned} className={`${menuIconClassName} text-[#8D8D8D] group-hover/pin-menu:text-[#181818] dark:group-hover/pin-menu:text-foreground`} />
-            {task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession')}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              void onShare();
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <ShareIcon className={menuIconClassName} />
-            {i18nService.t('coworkShareSession')}
-          </button>
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                void onTogglePin(!task.pinned);
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
+              {task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession')}
+            </button>
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                void onShare();
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <EmployeeIcon name={EmployeeIconName.ShareTask} className={menuIconClassName} />
+              {i18nService.t('coworkShareSession')}
+            </button>
+          </div>
+          <div role="separator" className="my-2 h-0 shadow-[0_0_0_0.5px_rgba(225,227,232,0.5)] dark:shadow-[0_0_0_0.5px_var(--lobster-border)]" />
           <button
             type="button"
             onClick={(event) => {
@@ -537,13 +534,14 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               closeMenu();
               setShowConfirmDelete(true);
             }}
-            className={menuItemClassName}
+            className={`${menuItemClassName} !text-[#F00E0E]`}
             role="menuitem"
           >
             <TrashIcon className={menuIconClassName} />
             {i18nService.t('deleteSession')}
           </button>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {showConfirmDelete && (

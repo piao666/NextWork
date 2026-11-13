@@ -1,5 +1,7 @@
 import { net } from 'electron';
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
 
 import {
   isLobsterAIQuotaExhaustedError,
@@ -166,6 +168,69 @@ const summarizeProxyRequestBody = (
   }
 };
 
+/**
+ * 请求体 dump 的轮转上限。每个文件 80KB~1MB（含 system prompt 与 tools schema），
+ * 20 个封顶 ≈ 最坏 20MB，且只在 4xx 时产生 —— 出问题的排障期远到不了上限。
+ */
+const PROXY_REQUEST_DUMP_KEEP = 20;
+const PROXY_REQUEST_DUMP_PREFIX = 'proxy-request-dump-';
+
+/**
+ * 上游 4xx 时把**原样发出的请求体**落盘（原始 body，不含后续任何补救改动）。
+ *
+ * 取证价值见 OpenClawTokenProxyConfig.getRequestDumpDir 的注释 —— 一句话：
+ * 「我们发出去的 body 里有没有 X 字段」这类定责问题，以后拿文件说话。
+ * 失败静默：取证绝不能反过来弄挂转发主路径。
+ */
+function dumpUpstreamRejectedRequestBody(
+  requestBody: Buffer,
+  upstreamUrl: string,
+  status: number,
+): void {
+  if (!requestDumpDirGetter) return;
+  let dir: string | null = null;
+  try {
+    dir = requestDumpDirGetter();
+  } catch {
+    return;
+  }
+  if (!dir) return;
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const shape = summarizeProxyRequestBody(requestBody);
+    const stamp = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fileName = `${PROXY_REQUEST_DUMP_PREFIX}`
+      + `${stamp.getFullYear()}${pad(stamp.getMonth() + 1)}${pad(stamp.getDate())}`
+      + `-${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}`
+      + `-${shape.model.replace(/[^A-Za-z0-9._-]+/g, '_')}`
+      + `-${status}.log`;
+    const header = [
+      `# proxy request dump @ ${stamp.toISOString()}`,
+      `# upstream=${upstreamUrl}`,
+      `# status=${status} bytes=${requestBody.length}`
+      + ` messages=${shape.messageCount} toolMessages=${shape.toolMessageCount}`,
+      '# body below is exactly what we sent to the upstream (pre-any-retry-fix)',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(dir, fileName), header + requestBody.toString('utf8'));
+
+    const dumps = fs.readdirSync(dir)
+      .filter((name) => name.startsWith(PROXY_REQUEST_DUMP_PREFIX))
+      .sort();
+    for (const stale of dumps.slice(0, Math.max(0, dumps.length - PROXY_REQUEST_DUMP_KEEP))) {
+      try {
+        fs.unlinkSync(path.join(dir, stale));
+      } catch {
+        // 单个删除失败不挡其余轮转
+      }
+    }
+  } catch (error) {
+    console.warn('[OpenClawTokenProxy] failed to dump rejected request body:', error);
+  }
+}
+
 // Injected dependencies
 let tokenGetter: (() => { accessToken: string; refreshToken: string } | null) | null = null;
 let tokenRefresher: (
@@ -175,6 +240,7 @@ let serverBaseUrlGetter: (() => string) | null = null;
 let newapiConfigGetter: (() => { apiUrl: string; apiKey: string } | null) | null = null;
 let clientVersionGetter: (() => string) | null = null;
 let serverModelsGetter: (() => { modelId: string }[]) | null = null;
+let requestDumpDirGetter: (() => string | null) | null = null;
 
 export type OpenClawTokenProxyConfig = {
   getAuthTokens: () => { accessToken: string; refreshToken: string } | null;
@@ -191,6 +257,18 @@ export type OpenClawTokenProxyConfig = {
    * response as "endpoint alive"), so cron runs are no longer skipped.
    */
   getServerModels?: () => { modelId: string }[];
+  /**
+   * 上游 4xx 时把**原样发出的请求体**落盘的目录（app 日志目录）。不提供就不落。
+   *
+   * 2026-11-09/10 的 kimi-k2.5 thinking_budget 注入之争（诊断包两个 + 钉钉包一个）
+   * 逼出来的能力：客户端从不落完整请求体（隐私+体积），proxy 日志只有
+   * `bytes=84455 messages=2 model=...` 概要，于是「我们发出去的 body 里到底有没有
+   * thinking_budget」这个定责问题，客户端侧拿不出原文。落盘后文件名形如
+   * `proxy-request-dump-<时间>-<model>-<status>.log`，`*.log` 命名让它随
+   * sessionDiagnostics 的 app 日志源自动进诊断包。只在上游明确拒了（4xx）时才写，
+   * 轮转上限见 PROXY_REQUEST_DUMP_KEEP，正常流量零开销。
+   */
+  getRequestDumpDir?: () => string | null;
   onUnexpectedClose?: () => void;
 };
 
@@ -278,6 +356,7 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
   newapiConfigGetter = config.getNewapiConfig || null;
   clientVersionGetter = config.getClientVersion;
   serverModelsGetter = config.getServerModels || null;
+  requestDumpDirGetter = config.getRequestDumpDir || null;
 
   return new Promise((resolve, reject) => {
     if (proxyServer) {
@@ -664,6 +743,26 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       clientVersion,
     );
 
+    // 上游明确拒了（4xx）才落盘原文 —— 这份 body 还没被任何补救（thinking_budget
+    // 钳制等）改过，是「我们到底发了什么」的唯一证据。见 getRequestDumpDir 注释。
+    if (
+      result.status >= 400
+      && result.status < 500
+      && req.method === 'POST'
+      && Buffer.isBuffer(requestBody)
+    ) {
+      dumpUpstreamRejectedRequestBody(requestBody, upstreamUrl, result.status);
+    }
+
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：NewAPI 对流式请求连 400
+    // 错误响应都套 text/event-stream 的 content-type —— isStream=true 让下面的
+    // thinking_budget 修复分支整段跳过，400 原样透给引擎。错误体很小（实测
+    // 215 字节，完整 JSON），先读干成 Buffer 再走同一套修复判定；读干失败就
+    // 维持原样（交给后续透传），只对 status===400 生效，正常流响应不受影响。
+    if (isNewAPI && result.status === 400 && result.isStream && !Buffer.isBuffer(result.body)) {
+      result = await drainUpstreamErrorStreamBody(result);
+    }
+
     if (isNewAPI && result.status === 400 && !result.isStream && Buffer.isBuffer(result.body)) {
       const firstErrorMessage = extractErrorMessageFromBody(result.body);
       const thinkingBudgetFixResult = fixThinkingBudgetConstraintInBuffer(requestBody, firstErrorMessage);
@@ -912,6 +1011,48 @@ function extractErrorMessageFromBody(body: Buffer): string {
   return body.toString('utf8');
 }
 
+/**
+ * 把流式 400 错误响应读干成 Buffer，供 thinking_budget 修复分支统一处理。
+ * 只用于错误响应（体积极小）；读干失败时原样返回，由后续管道透传兜底。
+ */
+async function drainUpstreamErrorStreamBody(result: UpstreamResult): Promise<UpstreamResult> {
+  const chunks: Buffer[] = [];
+  try {
+    if (isNodeReadableStream(result.body)) {
+      await new Promise<void>((resolve, reject) => {
+        const stream = result.body as NodeJS.ReadableStream;
+        stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        stream.on('end', () => resolve());
+        stream.on('error', reject);
+      });
+    } else {
+      const reader = (result.body as unknown as ReadableStream<Uint8Array>).getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(value));
+      }
+    }
+  } catch (err) {
+    console.error('[OpenClawTokenProxy] failed to drain 400 stream body for thinking-budget fix', err);
+    return result;
+  }
+
+  const body = Buffer.concat(chunks);
+  if (body.length === 0) {
+    return result;
+  }
+
+  return {
+    status: result.status,
+    headers: result.headers,
+    body,
+    isStream: false,
+  };
+}
+
 function fixThinkingBudgetConstraintInBuffer(
   body: Buffer,
   errorMessage: string,
@@ -948,13 +1089,33 @@ function fixThinkingBudgetConstraintInBuffer(
     if (
       maxCompletionTokens === null
       || !Number.isFinite(maxCompletionTokens)
-      || thinkingBudget === null
-      || !Number.isFinite(thinkingBudget)
     ) {
       return { changed: false, body };
     }
 
     const normalizedMaxCompletionTokens = Math.max(1, Math.floor(maxCompletionTokens));
+
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：body 里根本没有
+    // thinking_budget —— 32768 是 NewAPI 网关按 reasoning 档位替我们注入的，
+    // 注入值反超 max_completion_tokens（16384）直接 400。缺失即显式注入
+    // max - 1：网关尊重 body 里的显式值，带上后冲突即消；若网关哪天改成
+    // 无条件覆盖，重试仍会 400，行为退化为透传（交给上层换模型兜底），不变差。
+    if (
+      thinkingBudget === null
+      || !Number.isFinite(thinkingBudget)
+    ) {
+      if (normalizedMaxCompletionTokens > 1) {
+        const injectedThinkingBudget = normalizedMaxCompletionTokens - 1;
+        parsed.thinking_budget = injectedThinkingBudget;
+        return {
+          changed: true,
+          body: Buffer.from(JSON.stringify(parsed)),
+          adjustedThinkingBudget: injectedThinkingBudget,
+        };
+      }
+      return { changed: false, body };
+    }
+
     const normalizedThinkingBudget = Math.max(0, Math.floor(thinkingBudget));
 
     if (normalizedMaxCompletionTokens > normalizedThinkingBudget) {

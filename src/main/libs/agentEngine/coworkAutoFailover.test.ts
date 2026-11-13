@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
+  getAutoFailoverCandidateChains,
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isAutoFailoverManualOnlyModel,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
   resolveMidTurnUpgrade,
@@ -12,6 +14,36 @@ import {
   resolveTierForModel,
   resolveVisionCapableModel,
 } from './coworkAutoFailover';
+import type { ModelRoutingCatalogEntry } from './intentModelRouting';
+import { setModelRoutingCatalogProvider } from './intentModelRouting';
+
+/**
+ * provider 是模块级单例，用例间会残留 —— 文件级复位保证「未注入」态是默认态
+ * （既有那批「期望 glm-5.3 / 静态链」的断言全靠目录缺场的恒等分支）。
+ */
+afterEach(() => {
+  setModelRoutingCatalogProvider(() => null);
+});
+
+/**
+ * 维度重排用例的评分目录夹具（2026-11-09 动态化后，维度分来自服务端目录；
+ * 旧写死表年代的数值断言改为注入这份合成目录）。数值自洽即可 —— 测试锁的是
+ * 「维度链位次 vs 综合链位次」的分档行为，不是某模型某天的具体分数。
+ *
+ * 设计的链序事实（断言依赖）：
+ *   code 链：      glm-5.3(61.0) ≈ glm-5.2(61.0) > glm-5.1(56.5) > pro-0813(52.0)
+ *   reasoning 链： flash-0731(79.7) > glm-5.3(75.0) > glm-5.2(74.0) > pro-0813(70.0)
+ *   综合链（score 降序）：kimi-k2.6(70.9) > pro-0813(69.1) > …
+ */
+const DIMENSION_FIXTURE: readonly ModelRoutingCatalogEntry[] = [
+  { modelId: 'glm-5.3', group: '3', score: 61.3, scoreCo: 61.0, scoreRe: 75.0 },
+  { modelId: 'deepseek-v4-pro-0813', group: '2', score: 69.1, scoreCo: 52.0, scoreRe: 70.0 },
+  { modelId: 'kimi-k2.6', group: '2', score: 70.9 },
+  { modelId: 'glm-5.2', group: '3', score: 68.1, scoreCo: 61.0, scoreRe: 74.0 },
+  { modelId: 'glm-5.1', group: '2', score: 62.9, scoreCo: 56.5 },
+  { modelId: 'deepseek-v4-flash-0731', group: '2', score: 61.6, scoreRe: 79.7 },
+];
+const injectDimensionFixture = (): void => setModelRoutingCatalogProvider(() => DIMENSION_FIXTURE);
 
 /**
  * Auto-mode failover rules (2026-09-17 leader decision ①: "auto 模式不能
@@ -242,9 +274,10 @@ describe('resolveStrongTierModel 升档目标', () => {
  */
 describe('isStrongTierUpgradeAllowed 升档方向闸', () => {
   test('带维度：位次用维度重排链 —— 实测场景（failover 到 pro-0813 后仍能升到推理头）', () => {
-    // 真机 2026-10-02：pre-run failover 把基线换成 pro-0813（原链位次 1）之后，
-    // reasoning 的目标 flash-0731（原链位次 8）被旧口径判成「越升越差」，
+    // 真机 2026-10-02：pre-run failover 把基线换成 pro-0813（综合链位次 1）之后，
+    // reasoning 的目标 flash-0731（综合链位次 8）被旧口径判成「越升越差」，
     // 每轮 directionGate=blocked、upgraded=false。换成维度链位次后放行。
+    injectDimensionFixture();
     expect(isStrongTierUpgradeAllowed(
       'lobsterai-server/deepseek-v4-pro-0813',
       'deepseek-v4-flash-0731',
@@ -431,12 +464,105 @@ describe('resolveMidTurnUpgrade 执行中升档目标（Phase ①）', () => {
   });
 
   test('带维度 → 维度链 head（与「选目标」同一把尺子）', () => {
-    // reasoning 维度链头是 flash-0731（实测 79.7），与综合链 head glm-5.3 不同 ——
+    injectDimensionFixture();
+    // reasoning 维度链头是 flash-0731（维度分 79.7），与综合链 head 不同 ——
     // 这正是 Phase 3「按任务类型选模型」在执行中升档上的延续。
     expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'reasoning' }))
       .toBe('deepseek-v4-flash-0731');
-    // general / null → 恒等重排，回到综合链序。
-    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'general' })).toBe('glm-5.3');
-    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: null })).toBe('glm-5.3');
+    // general / null → 恒等重排，回到综合链序（动态链 head = score 最高者，
+    // 夹具里是 kimi-k2.6 70.9 —— 与静态链的产品指定 glm-5.3 不同，排序交给数据）。
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'general' })).toBe('kimi-k2.6');
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: null })).toBe('kimi-k2.6');
+  });
+});
+
+/**
+ * 动态候选链（2026-11-09 评分/队列动态化）。锁的行为契约：
+ *  ① group 分档（佳彤口径：'3' 顶级 / '2' 主力 → strong，'1' 极速 → default，
+ *     group 缺失/未知 → default 保守档）；
+ *  ② 档内 score 降序、同分保目录原序、无分殿后（null ≠ 0 分，不惩罚不优待）；
+ *  ③ modelType === 2（生图）与手选专用模型（xjyh-ds-flash）彻底不进链；
+ *  ④ 目录缺场 / 两档全空 → 回退静态链（同一引用，行为与动态化前逐字相同）；
+ *  ⑤ provider 惰性读取：换目录内容后下一次调用即时可见（ws 增减模型的链路）。
+ */
+describe('getAutoFailoverCandidateChains 动态候选链（2026-11-09）', () => {
+  const CHAIN_FIXTURE: readonly ModelRoutingCatalogEntry[] = [
+    // strong 档（group '3' / '2'）：score 降序 + 无分殿后
+    { modelId: 'kimi-k2.6', group: '2', score: 70.9 },
+    { modelId: 'deepseek-v4-pro-0813', group: '3', score: 69.1 },
+    { modelId: 'glm-5.3', group: '3', score: 61.3 },
+    { modelId: 'no-score-strong', group: '3' },
+    // default 档（group '1' / 缺失）
+    { modelId: 'qwen3.6-flash', group: '1', score: 54.3 },
+    { modelId: 'xjyh-ds-flash', group: '1', score: 90.0 },
+    { modelId: 'groupless-model', score: 40.0 },
+    // 生图模型：不进链
+    { modelId: 'doubao-seedream-4-0', group: '1', modelType: 2, score: 88.0 },
+  ];
+
+  beforeEach(() => {
+    setModelRoutingCatalogProvider(() => CHAIN_FIXTURE);
+  });
+
+  test('目录在场 → 按 group 分档 + score 降序构链；无分殿后、group 缺失归 default', () => {
+    const chains = getAutoFailoverCandidateChains();
+    expect(chains.strong).toEqual(['kimi-k2.6', 'deepseek-v4-pro-0813', 'glm-5.3', 'no-score-strong']);
+    expect(chains.default).toEqual(['qwen3.6-flash', 'groupless-model']);
+  });
+
+  test('手选专用模型（xjyh-ds-flash）与生图模型（modelType 2）彻底不进链', () => {
+    const chains = getAutoFailoverCandidateChains();
+    const all = [...chains.strong, ...chains.default];
+    expect(all).not.toContain('xjyh-ds-flash');
+    expect(all).not.toContain('doubao-seedream-4-0');
+  });
+
+  test('目录缺场（null / 空数组）→ 回退静态链（同一引用：既有「期望 glm-5.3」断言的恒等分支）', () => {
+    setModelRoutingCatalogProvider(() => null);
+    expect(getAutoFailoverCandidateChains()).toBe(AUTO_FAILOVER_CANDIDATE_CHAINS);
+    setModelRoutingCatalogProvider(() => []);
+    expect(getAutoFailoverCandidateChains()).toBe(AUTO_FAILOVER_CANDIDATE_CHAINS);
+  });
+
+  test('两档全空 → 整体回退静态链（auto 不能没有保底，2026-09-17 产品决定）', () => {
+    setModelRoutingCatalogProvider(() => [{ modelId: 'only-image-model', modelType: 2 }]);
+    expect(getAutoFailoverCandidateChains()).toBe(AUTO_FAILOVER_CANDIDATE_CHAINS);
+  });
+
+  test('动态链驱动 resolveNextAutoFailoverModel：已试跳过按新链序走', () => {
+    expect(resolveNextAutoFailoverModel({ tier: 'strong', triedModels: ['kimi-k2.6'] }))
+      .toBe('deepseek-v4-pro-0813');
+    expect(resolveNextAutoFailoverModel({ tier: 'default', triedModels: [] }))
+      .toBe('qwen3.6-flash');
+  });
+
+  test('动态链驱动 resolveTierForModel：group 分档决定档位', () => {
+    expect(resolveTierForModel('no-score-strong')).toBe('strong');
+    expect(resolveTierForModel('groupless-model')).toBe('default');
+    // xjyh-ds-flash 不在链里 → default：只影响 auto 台账/兜底判档，手选态不受影响。
+    expect(resolveTierForModel('xjyh-ds-flash')).toBe('default');
+  });
+
+  test('provider 惰性读取：目录刷新（ws model-list-update）后下一次调用即时可见', () => {
+    setModelRoutingCatalogProvider(() => [{ modelId: 'fresh-model', group: '2', score: 50.0 }]);
+    const chains = getAutoFailoverCandidateChains();
+    // 一档空一档非空不整体回退 —— 空档是数据事实。
+    expect(chains.strong).toEqual(['fresh-model']);
+    expect(chains.default).toEqual([]);
+  });
+});
+
+describe('isAutoFailoverManualOnlyModel 手选专用判定', () => {
+  test('xjyh-ds-flash 命中（含 ref 前缀与首尾空白）', () => {
+    expect(isAutoFailoverManualOnlyModel('xjyh-ds-flash')).toBe(true);
+    expect(isAutoFailoverManualOnlyModel('lobsterai-server/xjyh-ds-flash')).toBe(true);
+    expect(isAutoFailoverManualOnlyModel('  xjyh-ds-flash  ')).toBe(true);
+  });
+
+  test('其他模型 / 空值不命中', () => {
+    expect(isAutoFailoverManualOnlyModel('glm-5.3')).toBe(false);
+    expect(isAutoFailoverManualOnlyModel('')).toBe(false);
+    expect(isAutoFailoverManualOnlyModel(null)).toBe(false);
+    expect(isAutoFailoverManualOnlyModel(undefined)).toBe(false);
   });
 });

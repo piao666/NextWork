@@ -5,7 +5,7 @@ import {
   CheckIcon,
 } from '@heroicons/react/24/outline';
 import { PlatformRegistry } from '@shared/platform';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { DeliveryMode, PayloadKind, ScheduleKind, SessionTarget, WakeMode } from '../../../scheduledTask/constants';
@@ -273,6 +273,62 @@ function previewCron(expr: string): { ok: true; label: string } | { ok: false } 
   }
 }
 
+/**
+ * 提交时把表单态组装成 ScheduledTaskInput。抽成纯函数是为了可测：
+ * enabled 的取值规则（编辑沿用任务现状、新建默认开启）是 1112 修复的回归点。
+ */
+export function buildScheduledTaskInput(
+  form: FormState,
+  opts: { mode: 'create' | 'edit'; task?: ScheduledTask },
+): ScheduledTaskInput {
+  const { mode, task } = opts;
+  const isAdvanced = form.planType === 'advanced';
+  const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
+  const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
+
+  const payload: ScheduledTaskInput['payload'] = isSystemEventTask
+    ? {
+        kind: PayloadKind.SystemEvent,
+        text: form.payloadText.trim(),
+      }
+    : {
+        kind: PayloadKind.AgentTurn,
+        message: form.payloadText.trim(),
+        model: form.modelId,
+      };
+
+  return {
+    name: form.name.trim(),
+    description: '',
+    // 1112 现场：表单里没有启停开关，此前硬编码 true——用户改模型列表等任意
+    // 字段保存一次，updateJob 的 patch 通道就把「已关闭」任务原样覆盖成开启。
+    // 编辑沿用任务当前状态（与下面 sessionTarget 的「不篡改表单未管字段」同一
+    // 原则），新建仍默认开启。
+    enabled: mode === 'edit' && task ? task.enabled : true,
+    schedule,
+    // systemEvent（引擎自有文案型任务）只能用 main；agentTurn 反过来不能用 main
+    // —— 引擎的 cron 校验只允许 main 配 systemEvent / script。agentTurn 给
+    // isolated，主进程侧还会按 sessionTargetPolicy 再归一一次（那个文件头部记着：
+    // 0925 试过的 session:cron:<jobId> 会让每次运行都卡在引擎准入，不要再走回去）。
+    // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
+    //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
+    ...(mode === 'edit' && task
+      ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
+      : { sessionTarget: isSystemEventTask ? SessionTarget.Main : SessionTarget.Isolated }),
+    wakeMode: WakeMode.Now,
+    payload,
+    delivery:
+      form.notifyChannel === 'none'
+        ? { mode: DeliveryMode.None }
+        : {
+            mode: DeliveryMode.Announce,
+            channel: form.notifyChannel,
+            ...(form.notifyTo ? { to: form.notifyTo } : {}),
+            ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
+          },
+  };
+}
+
 const TaskForm: React.FC<TaskFormProps> = ({
   mode,
   task,
@@ -383,13 +439,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (!showConversationSelector) {
-      setConversations([]);
-      return;
-    }
-
-    let cancelled = false;
+  // 拉取当前渠道 + 账号下的会话列表（可被下拉点开动作重放）。
+  // 1111：此前只在渠道/账号变化时拉一次，用户点开下拉看到的是陈旧列表
+  // （「该机器人还没有会话」），新收到的 IM 对话不出现——点开时重拉一次。
+  const refreshConversations = useCallback(() => {
+    if (!showConversationSelector) return;
     const selectedChannelOption = channelOptions.find(option =>
       channelOptionMatchesSelection(option, form.notifyChannel, form.notifyAccountId),
     );
@@ -399,27 +453,31 @@ const TaskForm: React.FC<TaskFormProps> = ({
       form.notifyAccountId,
       selectedChannelOption?.filterAccountId ?? form.notifyAccountId,
     ).then((result) => {
-      if (cancelled) return;
       setConversations(result);
       setConversationsLoading(false);
 
-        // Pre-select a sensible default (most recent DM with the selected bot)
-        // when nothing is chosen yet; the user can still override the target via
-        // the conversation dropdown below.
-        const defaultConversation = pickDefaultConversation(result);
-        if (defaultConversation && !form.notifyTo) {
-          setForm(current => ({ ...current, notifyTo: defaultConversation.conversationId }));
-          setErrors(current => {
-            if (!current.notifyTo) return current;
-            const { notifyTo: _ignored, ...rest } = current;
-            return rest;
-          });
-        }
-      });
+      // Pre-select a sensible default (most recent DM with the selected bot)
+      // when nothing is chosen yet; the user can still override the target via
+      // the conversation dropdown below.
+      const defaultConversation = pickDefaultConversation(result);
+      if (defaultConversation && !form.notifyTo) {
+        setForm(current => ({ ...current, notifyTo: defaultConversation.conversationId }));
+        setErrors(current => {
+          if (!current.notifyTo) return current;
+          const { notifyTo: _ignored, ...rest } = current;
+          return rest;
+        });
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.notifyChannel, form.notifyAccountId, channelOptions, showConversationSelector, form.notifyTo]);
 
-    return () => {
-      cancelled = true;
-    };
+  useEffect(() => {
+    if (!showConversationSelector) {
+      setConversations([]);
+      return;
+    }
+    refreshConversations();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.notifyChannel, form.notifyAccountId, channelOptions]);
 
@@ -542,45 +600,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
-
-      const payload: ScheduledTaskInput['payload'] = isSystemEventTask
-        ? {
-            kind: PayloadKind.SystemEvent,
-            text: form.payloadText.trim(),
-          }
-        : {
-            kind: PayloadKind.AgentTurn,
-            message: form.payloadText.trim(),
-            model: form.modelId,
-          };
-
-      const input: ScheduledTaskInput = {
-        name: form.name.trim(),
-        description: '',
-        enabled: true,
-        schedule,
-        // systemEvent（引擎自有文案型任务）只能用 main；agentTurn 反过来不能用 main
-        // —— 引擎的 cron 校验只允许 main 配 systemEvent / script。agentTurn 给
-        // isolated，主进程侧还会按 sessionTargetPolicy 再归一一次（那个文件头部记着：
-        // 0925 试过的 session:cron:<jobId> 会让每次运行都卡在引擎准入，不要再走回去）。
-        // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
-        //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
-        ...(mode === 'edit' && task
-          ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
-          : { sessionTarget: isSystemEventTask ? SessionTarget.Main : SessionTarget.Isolated }),
-        wakeMode: WakeMode.Now,
-        payload,
-        delivery:
-          form.notifyChannel === 'none'
-            ? { mode: DeliveryMode.None }
-            : {
-                mode: DeliveryMode.Announce,
-                channel: form.notifyChannel,
-                ...(form.notifyTo ? { to: form.notifyTo } : {}),
-                ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
-              },
-      };
+      const input = buildScheduledTaskInput(form, { mode, task });
 
       if (mode === 'create') {
         const newId = await scheduledTaskService.createTask(input);
@@ -1307,7 +1327,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (!conversationsLoading) setConvDropdownOpen(!convDropdownOpen);
+                  if (conversationsLoading) return;
+                  // 每次点开都重拉：列表可能已经陈旧（新对话 / 换绑后账号迁移），
+                  // 见 refreshConversations 的 1111 注释。
+                  if (!convDropdownOpen) refreshConversations();
+                  setConvDropdownOpen(!convDropdownOpen);
                 }}
                 disabled={conversationsLoading}
                 title={selectedConversation?.conversationId ?? form.notifyTo}

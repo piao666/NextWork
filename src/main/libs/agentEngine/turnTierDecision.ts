@@ -20,8 +20,8 @@
  *
  * 第三态 undecided 的语义：**不把「未知」伪装成「L2 认为 default」**。通道映射
  * （v3 §7.2 通道适配）：Engine/Direct → 不升档、按基线跑（执行上与 default 同
- * 效，差别在台账与统计口径）；Cron → 映射回既有 null，由 planCronModelFallback
- * 沿用自己的调度策略，**不得强制转 default**。
+ * 效，差别在台账与统计口径）；Cron → 映射回既有 null 沿用既有调度策略，
+ * **不得强制转 default**。
  *
  * L3 输入的现状（B3 未裁决的过渡口径）：调用方传 `isLongTaskShaped(prompt)`
  * 的命中位。B3 若裁决「四条高置信规则」，调用方换成 evaluateL3Evidence 的命中

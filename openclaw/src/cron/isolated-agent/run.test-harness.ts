@@ -104,6 +104,7 @@ export const mergeEmbeddedAgentRunResultForModelFallbackExhaustionMock = createM
 
 const resolveBootstrapWarningSignaturesSeenMock = createMock();
 const resolveCronStyleNowMock = createMock();
+const buildCronWeekdayAnchorMock = createMock();
 export const resolveCronAgentLaneMock = createMock();
 const resolveAgentTimeoutMsMock = createMock();
 export const deriveSessionTotalTokensMock = createMock();
@@ -142,6 +143,7 @@ vi.mock("./run.runtime.js", async () => ({
   resolveAgentModelFallbacksOverride: resolveAgentModelFallbacksOverrideMock,
   resolveAgentWorkspaceDir: resolveAgentWorkspaceDirMock,
   resolveCronStyleNow: resolveCronStyleNowMock,
+  buildCronWeekdayAnchor: buildCronWeekdayAnchorMock,
   DEFAULT_CONTEXT_TOKENS: 128000,
   isCliProvider: isCliProviderMock,
   resolveThinkingDefault: resolveThinkingDefaultMock,
@@ -551,6 +553,10 @@ function resetRunConfigMocks(): void {
     formattedTime: "2026-02-10 12:00",
     timeLine: "Current time: 2026-02-10 12:00 UTC",
   });
+  // 测试里不注入真实中文星期表：默认返回 undefined 走 timeLine 原样分支，
+  // 需要断言锚块内容的用例自行 mockReturnValue。
+  buildCronWeekdayAnchorMock.mockReset();
+  buildCronWeekdayAnchorMock.mockReturnValue(undefined);
   resolveAgentTimeoutMsMock.mockReturnValue(60_000);
   deriveSessionTotalTokensMock.mockReturnValue(30);
   hasNonzeroUsageMock.mockImplementation(

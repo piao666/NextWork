@@ -794,7 +794,7 @@ describe("CronService restart catch-up", () => {
     );
   });
 
-  it("does not replay missed cron slots while error backoff is pending after restart", async () => {
+  it("replays a missed cron slot even while run-end error backoff is pending after restart", async () => {
     vi.setSystemTime(new Date("2025-12-13T04:02:00.000Z"));
     await withRestartedCron(
       [
@@ -809,7 +809,9 @@ describe("CronService restart catch-up", () => {
           wakeMode: "next-heartbeat",
           payload: { kind: "systemEvent", text: "do not run during backoff" },
           state: {
-            // Next retry is intentionally delayed by backoff despite a newer cron slot.
+            // The persisted retry sits at 04:10 (run-end + 9 min backoff), but
+            // the 04:02 natural slot is already due: retries and scheduled
+            // occurrences are independent timelines.
             nextRunAtMs: Date.parse("2025-12-13T04:10:00.000Z"),
             lastRunAtMs: Date.parse("2025-12-13T04:01:00.000Z"),
             lastStatus: "error",
@@ -818,13 +820,13 @@ describe("CronService restart catch-up", () => {
         },
       ],
       async ({ enqueueSystemEvent, requestHeartbeat }) => {
-        expect(enqueueSystemEvent).not.toHaveBeenCalled();
-        expect(requestHeartbeat).not.toHaveBeenCalled();
+        expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+        expect(requestHeartbeat).toHaveBeenCalled();
       },
     );
   });
 
-  it("keeps missed cron slots paused until run-end error backoff expires after restart", async () => {
+  it("replays missed cron slots even while run-end error backoff is pending after restart", async () => {
     vi.setSystemTime(new Date("2025-12-13T04:01:59.000Z"));
     await withRestartedCron(
       [
@@ -848,17 +850,21 @@ describe("CronService restart catch-up", () => {
         },
       ],
       async ({ cron, enqueueSystemEvent, requestHeartbeat }) => {
-        expect(enqueueSystemEvent).not.toHaveBeenCalled();
-        expect(requestHeartbeat).not.toHaveBeenCalled();
+        // The 04:01 slot was missed while the 04:00 run's retry backoff was
+        // still pending (run end 04:01:30 + 30s). Retries and scheduled
+        // occurrences are independent timelines, so the missed slot replays.
+        expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+        expect(requestHeartbeat).toHaveBeenCalled();
 
         const listedJobs = await cron.list({ includeDisabled: true });
         const updated = listedJobs.find((job) => job.id === "restart-long-run-backoff-pending");
-        expect(updated?.state.nextRunAtMs).toBe(Date.parse("2025-12-13T04:02:00.000Z"));
+        // The replayed slot consumed, so the next run advances past restart time.
+        expect(updated?.state.nextRunAtMs).toBeGreaterThan(Date.parse("2025-12-13T04:01:59.000Z"));
       },
     );
   });
 
-  it("keeps past-due retries paused until run-end error backoff expires after restart", async () => {
+  it("replays a past-due retry even while run-end error backoff is pending after restart", async () => {
     vi.setSystemTime(new Date("2025-12-13T04:01:59.000Z"));
     await withRestartedCron(
       [
@@ -886,8 +892,10 @@ describe("CronService restart catch-up", () => {
         },
       ],
       async ({ cron, enqueueSystemEvent, requestHeartbeat }) => {
-        expect(enqueueSystemEvent).not.toHaveBeenCalled();
-        expect(requestHeartbeat).not.toHaveBeenCalled();
+        // The 04:00:30 retry is already due; a pending backoff window (run end
+        // 04:01:30 + 30s) must not park it — retries are their own timeline.
+        expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+        expect(requestHeartbeat).toHaveBeenCalled();
 
         const listedJobs = await cron.list({ includeDisabled: true });
         const updated = listedJobs.find((job) => job.id === "restart-long-run-due-retry");
@@ -896,7 +904,7 @@ describe("CronService restart catch-up", () => {
     );
   });
 
-  it("keeps past-due retries paused when restored with lastRunStatus only", async () => {
+  it("replays a past-due retry restored with lastRunStatus only", async () => {
     vi.setSystemTime(new Date("2025-12-13T17:00:00.000Z"));
     await withRestartedCron(
       [
@@ -924,14 +932,18 @@ describe("CronService restart catch-up", () => {
         },
       ],
       async ({ cron, enqueueSystemEvent, requestHeartbeat }) => {
-        expect(enqueueSystemEvent).not.toHaveBeenCalled();
-        expect(requestHeartbeat).not.toHaveBeenCalled();
+        // Restored with `lastRunStatus` only (no legacy `lastStatus`): the
+        // 16:59:50 retry is due and must not be parked by the pending backoff.
+        expect(enqueueSystemEvent).toHaveBeenCalledOnce();
+        expect(requestHeartbeat).toHaveBeenCalled();
 
         const listedJobs = await cron.list({ includeDisabled: true });
         const updated = listedJobs.find((job) => job.id === "restart-backoff-last-run-status");
         expect(updated?.state.nextRunAtMs).toBeGreaterThan(Date.parse("2025-12-13T17:00:00.000Z"));
-        expect(updated?.state.lastRunStatus).toBe("error");
-        expect(updated?.state.lastStatus).toBeUndefined();
+        // The systemEvent payload completed successfully, so the persisted
+        // history now reflects this run rather than the pre-restart failure.
+        expect(updated?.state.lastRunStatus).toBe("ok");
+        expect(updated?.state.lastStatus).toBe("ok");
       },
     );
   });

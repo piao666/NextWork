@@ -4,7 +4,7 @@ export {
   resolveAgentDir,
   resolveAgentWorkspaceDir,
 } from "../../agents/agent-scope-config.js";
-export { resolveCronStyleNow } from "../../agents/current-time.js";
+export { buildCronWeekdayAnchor, resolveCronStyleNow } from "../../agents/current-time.js";
 export { DEFAULT_CONTEXT_TOKENS } from "../../agents/defaults.js";
 export { isCliProvider } from "../../agents/model-selection-cli.js";
 export { resolveThinkingDefault } from "../../agents/model-thinking-default.js";

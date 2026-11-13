@@ -107,6 +107,41 @@ function scoreUnknownToolSuggestion(needle: string, entry: ToolSearchCatalogEntr
   return score;
 }
 
+/**
+ * 下发技能（如 nextppt）仍按早期 MCP server 命名写工具 id：`mcp__nextclaw-media-tools__generate_image`。
+ * 那套 server 早已并入平台工具（`nextclaw_image_generate`），技能文本里的旧 id 落到 tool_call 时
+ * 只拿到 "Unknown tool id" + 一轮 tool_search 纠错（2026-11-09 客户现场，seq 23/24）。
+ * 这里把已知旧 id 直接归一到当前注册名，让第一次调用就命中。
+ * 连字符与下划线两种拼写都登记：MCP 惯例是连字符，模型抄写时常两种混出。
+ */
+const LEGACY_TOOL_ID_ALIASES: Readonly<Record<string, string>> = {
+  "mcp__nextclaw-media-tools__generate_image": "nextclaw_image_generate",
+  "mcp__nextclaw-media-tools__generate_video": "nextclaw_video_generate",
+  "mcp__nextclaw_media_tools__generate_image": "nextclaw_image_generate",
+  "mcp__nextclaw_media_tools__generate_video": "nextclaw_video_generate",
+};
+
+/**
+ * Lookup key after legacy-id normalization; unknown ids pass through untouched.
+ * 归一目标是工具的 `name`（目录形态是 `name: nextclaw_image_generate` +
+ * `id: openclaw:core:nextclaw_image_generate`），所以 id 串与 name 串都会比较。
+ */
+function resolveToolLookupKey(id: string): string {
+  const trimmed = id.trim();
+  return LEGACY_TOOL_ID_ALIASES[trimmed] ?? trimmed;
+}
+
+/**
+ * Exact-id / name 双路匹配。上游的 catalog entry 有两种 id 形态：MCP 工具的
+ * `id` 就是 `mcp__...` 串，openclaw 自带工具的 `id` 带 `openclaw:core:` 前缀而
+ * `name` 是裸名。旧别名归一到裸名后，两条查找路径（findEntry 的 name 兜底、
+ * findEntryByExactId 的 id 直查）都必须同时比对 id 与 name，否则归一结果
+ * 在 exact-id 路径下永远 miss（单测实测：`Unknown tool id` 原样抛出）。
+ */
+function entryMatchesLookupKey(entry: ToolSearchCatalogEntry, key: string): boolean {
+  return entry.id === key || (key !== entry.id && entry.name === key);
+}
+
 function formatUnknownToolIdError(
   needle: string,
   entries: readonly ToolSearchCatalogEntry[],
@@ -146,11 +181,15 @@ function findEntry(
 ): ToolSearchCatalogEntry {
   const needle = id.trim();
   const entries = visibleCatalogEntries(catalog, options);
-  const exactIdEntry = entries.find((candidate) => candidate.id === needle);
+  // Legacy skill-authored ids (LEGACY_TOOL_ID_ALIASES) resolve to the current
+  // registration before any exact-id or name lookup. Error text keeps the raw
+  // needle so the model still sees what it typed when nothing matches.
+  const lookupKey = resolveToolLookupKey(needle);
+  const exactIdEntry = entries.find((candidate) => entryMatchesLookupKey(candidate, lookupKey));
   if (exactIdEntry) {
     return exactIdEntry;
   }
-  const namedEntries = entries.filter((candidate) => candidate.name === needle);
+  const namedEntries = entries.filter((candidate) => candidate.name === lookupKey);
   if (namedEntries.length > 1) {
     throw new ToolInputError(`Ambiguous tool name: ${needle}; use an exact tool id.`);
   }
@@ -167,7 +206,8 @@ function findEntryByExactId(
   errorOptions: UnknownToolErrorOptions = {},
 ): ToolSearchCatalogEntry {
   const needle = id.trim();
-  const entry = catalog.entries.find((candidate) => candidate.id === needle);
+  const lookupKey = resolveToolLookupKey(needle);
+  const entry = catalog.entries.find((candidate) => entryMatchesLookupKey(candidate, lookupKey));
   if (!entry) {
     throw new ToolInputError(
       formatUnknownToolIdError(needle, catalog.entries, { ...errorOptions, exactIdOnly: true }),

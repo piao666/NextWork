@@ -1,0 +1,39 @@
+diff --git a/src/agents/system-prompt.test.ts b/src/agents/system-prompt.test.ts
+index b0482f885..4f344d89b 100644
+--- a/src/agents/system-prompt.test.ts
++++ b/src/agents/system-prompt.test.ts
+@@ -412,6 +412,19 @@ describe("buildAgentSystemPrompt", () => {
+     expect(prompt).toContain("Directives stripped before render");
+   });
+ 
++  it("restricts file delivery to files produced in the current turn", () => {
++    // 2026-11-10 跨轮交付串号回归：模型曾把上一轮的交付行（文件链接/MEDIA
++    // 指令）原样模仿进新回复，旧产物卡片跟着出现在最新轮次里。钉住这条
++    // 指令不被上游合并或重构静默冲掉。
++    const prompt = buildAgentSystemPrompt({
++      workspaceDir: "/tmp/openclaw",
++    });
++
++    expect(prompt).toContain(
++      "Attach only files produced this turn",
++    );
++  });
++
+   it("teaches structured speech fields for message-tool-only replies", () => {
+     const prompt = buildAgentSystemPrompt({
+       workspaceDir: "/tmp/openclaw",
+diff --git a/src/agents/system-prompt.ts b/src/agents/system-prompt.ts
+index 28f8c25c8..d17c0b747 100644
+--- a/src/agents/system-prompt.ts
++++ b/src/agents/system-prompt.ts
+@@ -462,6 +462,10 @@ function buildAssistantOutputDirectivesSection(params: {
+   return [
+     "## Assistant Output Directives",
+     "- Media attachment: own line `MEDIA:<path-or-url>` per item; path is not prose.",
++    // 2026-11-10 跨轮交付串号（会话 23f81336，xjyh-ds-flash）：模型把上一轮
++    // 「文件：<旧产物>」交付行原样模仿进最新回复，旧产物卡片被客户端忠实
++    // 渲染进新轮。MEDIA 指令与 markdown 文件链接两条交付路都要钉住。
++    "- Attach only files produced this turn: no `MEDIA:` directive or file link for a file already delivered in an earlier turn; referencing an earlier file by name in prose is fine.",
+     "- Directive starts line, plain text, outside fences/Markdown; never inline or wrapped.",
+     "- Attached voice note: `[[audio_as_voice]]`.",
+     "- Native reply starts with `[[reply_to_current]]`; explicit id only: `[[reply_to:<id>]]`.",

@@ -68,7 +68,7 @@ const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
       data-skin-management-page="true"
       className="relative z-10 flex-1 flex flex-col bg-background h-full"
     >
-      <div className="draggable flex h-12 items-center px-4 border-b border-border shrink-0">
+      <div className="draggable flex h-16 items-center px-4 border-b border-border shrink-0">
         {isSidebarCollapsed && !isWindows && (
           <div className={`non-draggable mr-3 flex items-center gap-1 ${isMac ? 'pl-[68px]' : ''}`}>
             <button

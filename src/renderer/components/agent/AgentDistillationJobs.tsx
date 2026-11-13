@@ -179,8 +179,10 @@ export default function AgentDistillationJobs({ visible, onSucceeded, recentJob 
       onKeyDown={event => { if (event.key === 'Escape') { clearTimeout(closeTimer.current); setExpanded(false); } }}>
       <button type="button" className="distillation-jobs-badge" aria-expanded={expanded}
         style={{ right: position.badgeRight, top: position.badgeTop }} onMouseEnter={openList} onMouseLeave={closeList} onMouseMove={openList}>
-        {i18nService.t(activeCount > 0 ? 'distillation.activeCount' : hasPartialSuccess ? 'distillation.recordsCount' : 'distillation.failedCount')
-          .replace('{count}', String(activeCount > 0 ? activeCount : shownJobs.length))}
+        <span className={activeCount > 0 ? 'distillation-jobs-count shimmer-text' : undefined}>
+          {i18nService.t(activeCount > 0 ? 'distillation.activeCount' : hasPartialSuccess ? 'distillation.recordsCount' : 'distillation.failedCount')
+            .replace('{count}', String(activeCount > 0 ? activeCount : shownJobs.length))}
+        </span>
       </button>
       {expanded && <aside className="distillation-jobs" aria-label={i18nService.t('distillation.title')} onMouseEnter={openList} onMouseLeave={closeList}
         style={{ left: position.left, top: position.top, maxHeight: position.maxHeight }}>

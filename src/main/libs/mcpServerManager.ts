@@ -5,17 +5,19 @@
  * Starts enabled MCP servers via MCP SDK transports (stdio, SSE, Streamable HTTP),
  * discovers available tools, and routes tool calls to the correct server.
  */
-import { app } from 'electron';
-import fs from 'fs';
-import path from 'path';
-import { spawnSync } from 'child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { spawnSync } from 'child_process';
+import { app } from 'electron';
+import fs from 'fs';
+import path from 'path';
+
 import type { McpServerRecord } from '../mcpStore';
 import { getElectronNodeRuntimePath, getEnhancedEnv } from './coworkUtil';
+import { argsProvideNodeScript, isNodeFamilyCommand } from './nodeScriptGuard';
 
 export interface McpToolManifestEntry {
   server: string;
@@ -83,6 +85,9 @@ interface ResolvedStdioCommand {
   command: string;
   args: string[];
   env: Record<string, string> | undefined;
+  /** [2026-11-11 W1-2] 同 resolveStdioCommand 的同名旗标：无主脚本的 node 进程
+   *  说不了 MCP（1111 现场实锤），调用方应跳过启动。 */
+  nodeScriptMissing?: boolean;
 }
 
 /**
@@ -160,9 +165,13 @@ async function resolveStdioCommand(server: McpServerRecord): Promise<ResolvedStd
 
   const electronNodeRuntimePath = getElectronNodeRuntimePath();
 
+  // [W1-2] 原命令是否 node 家族（Electron 回退分支换掉 effectiveCommand 后按名字
+  // 认不出来，只能靠旗标补判）。
+  let rawCommandWasNode = false;
   if (process.platform === 'win32' && app.isPackaged && effectiveCommand) {
     const normalized = effectiveCommand.trim().toLowerCase();
     const nodeCommandType = isNodeCommand(normalized);
+    rawCommandWasNode = nodeCommandType === 'node';
 
     if (nodeCommandType) {
       const systemNode = findSystemNodePath();
@@ -249,7 +258,12 @@ async function resolveStdioCommand(server: McpServerRecord): Promise<ResolvedStd
     }
   }
 
-  return { command: effectiveCommand, args: effectiveArgs, env: stdioEnv };
+  // [W1-2] 无主脚本守卫（判定逻辑与 resolveStdioCommand 保持一致，见
+  // nodeScriptGuard.ts 文件头）。
+  const nodeScriptMissing = (rawCommandWasNode || isNodeFamilyCommand(effectiveCommand))
+    && !argsProvideNodeScript(effectiveArgs);
+
+  return { command: effectiveCommand, args: effectiveArgs, env: stdioEnv, nodeScriptMissing };
 }
 
 // ── McpServerManager ─────────────────────────────────────────────
@@ -313,6 +327,16 @@ export class McpServerManager {
       const resolved = await resolveStdioCommand(record);
       if (!resolved.command) {
         log('WARN', `Server "${record.name}" has no command, skipping`);
+        return null;
+      }
+      // [2026-11-11 W1-2] 无主脚本的 node 进程直接跳过：起它只会收到把 STDIN 当
+      // JS 求值的 SyntaxError（1111 现场「委屈」形态），并让连接测试挂到超时。
+      if (resolved.nodeScriptMissing) {
+        log(
+          'WARN',
+          `Server "${record.name}" skipped: command 是 node 但没有主脚本参数（args 为空或全是选项），`
+          + '这样的进程不会说 MCP 协议；请补上脚本参数（如 node server.js）。',
+        );
         return null;
       }
 

@@ -11,6 +11,12 @@ const LANGUAGE_HINT_STORAGE_KEY = 'lobster-language';
 // 语言文本映射
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    workshopModifySkill: '修改SKILL',
+    workshopDisabled: '未开启',
+    workshopScanning: '扫描中',
+    workshopPending: '待处理',
+    workshopNextCategories: '向右滚动分类',
+    workshopPreviousCategories: '向左滚动分类',
     ...distillationMessages.zh,
     enterpriseAuthWelcome: '欢迎登录',
     enterpriseAuthWorkspaceTitle: '企业级AI工作台',
@@ -86,6 +92,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     // 通用
     save: '保存',
     cancel: '取消',
+    reset: '重置',
+    coworkPreviousAttachments: '查看前面的附件',
+    coworkNextAttachments: '查看后面的附件',
     saving: '保存中...',
     delete: '删除',
     edit: '编辑',
@@ -609,6 +618,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     codeSearchClose: '关闭',
     saveToFile: '保存为文件',
     fileSaved: '文件已保存',
+    settingsSaved: '设置已保存',
+    imInstanceToggleSaveFailed: '保存开关状态失败，请重试',
     codeBlockCollapse: '折叠代码',
     codeBlockExpand: '展开代码',
     codeBlockSearch: '搜索代码 (Cmd+F)',
@@ -663,7 +674,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     artifactFileShareCreateAction: '创建分享',
     artifactFileShareCreateLink: '创建链接',
     artifactFileShareEnableToCreateHint: '开启访问权限后才能创建分享链接。',
-    artifactFileShareCreating: '正在创建…',
+    artifactFileShareCreating: '正在创建',
     artifactFileShareUpdatePermissionAction: '更新访问权限',
     artifactFileSharePermissionUpdating: '正在更新…',
     artifactFileSharePermissionUpdated: '访问权限已更新',
@@ -1829,6 +1840,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillRole: '岗位职责',
     agentProfileFieldRequired: '{field}不能为空',
     agentProfileMarkdownEdit: '编辑原文',
+    agentProfileMarkdownEditShort: '编辑',
     agentProfileMarkdownPreview: '预览',
     agentProfileMarkdownEmpty: '暂无内容，请切换到编辑原文填写。',
     employeeDistillIdentity: '身份',
@@ -1866,8 +1878,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDetailExample: '使用示例',
     employeeDetailSafety: '已通过安全合规验证，无恶意代码或数据泄漏风险。',
     employeeGoUse: '去使用',
-    employeeCardInstall: '召唤',
-    employeeCardUse: '使用',
+    employeeCardInstall: '添加',
+    employeeCardUse: '召唤',
     employeeCardUpdate: '更新',
     employeeCardAdding: '正在添加',
     employeeSearchClear: '清空搜索',
@@ -2179,6 +2191,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkDurationMinutes: '{minutes}分钟 {seconds}秒',
     coworkDurationHours: '{hours}小时 {minutes}分钟',
     coworkTurnCompletedFor: '已完成 · {duration}',
+    coworkTurnPausedFor: '已暂停 · {duration}',
+    coworkTurnPaused: '已暂停',
+    // 2026-11-12 用户报障「历史详情显示余额不足，点击进入里面显示已完成」：失败轮
+    // 同样是「跑完了」，旧的完成态文案照写「已完成 · Xs」，与同屏错误卡打架。耗时
+    // 保留（如实测量），只把谓词换成「执行失败」。
+    coworkTurnFailedFor: '执行失败 · {duration}',
+    coworkTurnFailed: '执行失败',
     coworkTurnToggleProcess: '展开或收起处理过程',
     coworkGoalStatusActive: '进行中',
     coworkGoalStatusPaused: '已暂停',
@@ -2265,6 +2284,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'PDF「{name}」转成图片后总体积超过 {limit}，请拆分或压缩后再添加。',
     coworkPdfRenderFailed: 'PDF「{name}」读取失败，请确认文件是否损坏，或换一种格式。',
     coworkAttachmentPageCount: '{count} 页',
+    coworkExpandAllImages: '展开全部',
+    coworkCollapseAllImages: '收起全部',
     // PDF 分批发送（2026-10-23）：首批随本轮发出，其余批次排队，每轮结束后自动继续。
     // 文案同时喂给模型（前三条）和用户（后三条），所以都写清页范围与批号。
     coworkPdfBatchNotice: '（本文件「{name}」共 {pages} 页，分 {batches} 批送入，本轮是第 1 批，含第 1-{to} 页。这一批只用于读入：本轮不要输出任何总结、分析或结论（暂定结论也不要），只回一行「已读第 1-{to} 页」即可，不要写别的话。后续批次会自动送到，全部到齐后再一次性给出完整结果。）',
@@ -2443,7 +2464,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 改这句时**两份表必须同步**（这里与 src/main/i18n.ts）：coworkActiveError 的
     // isNamedCauseCopy 是按落库的整句比对的。
     coworkErrorContextOverflow:
-      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，或换用更大上下文的模型；原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -2460,6 +2481,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // ⚠️ 文案必须与 src/main/i18n.ts 的同名条目**一字不差**：渲染侧就是靠整句比对
     // 判定「这条错误说没说出原因」的。
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    // 2026-11-10 加（11-09/11-10 诊断包定案）。⚠️ 必须与 src/main/i18n.ts 同名条目
+    // 一字不差：isNamedCauseCopy 按整句比对。成因与判据见
+    // common/coworkErrorClassify.ts 枚举里 AgentConfigMissing 的注释 —— 引擎原文
+    // `Agent "…" no longer exists in configuration` 此前落兜底「模型请求失败」，
+    // 实际是分身配置未送达引擎内存（可自愈：重投/重启）或分身已删，两种文案两可。
+    coworkErrorAgentConfigMissing: '这个数字分身当前不可用：可能刚创建还未同步到本地引擎，或已被删除。刚创建的请稍候重试或重启应用；已删除的请新建分身后重试。',
     coworkErrorEnterpriseCreditBatchesExpired: '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorEnterpriseMemberQuotaExhausted: '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted: '企业共享额度已用完，请联系企业管理员充值后继续使用。',
@@ -2541,8 +2568,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 我做什么」。**语义一个字没改**：仍是「可自愈 + 用户不必操作」，其余出口的
     // 判据（isSelfHealingCronRunError 挂起 cron 失败）就压在这层语义上，
     // 别顺手把「自动重试」这半句改没。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
-    coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // [2026-11-11 W1-4] 与 main/i18n 同步加了「或系统刚从睡眠唤醒」成因（1111 诊断
+    // 包 04:26 实锤：host-thaw 唤醒渠道重启也会世代翻转杀轮）。两份中文文案必须
+    // 一字不差（main 侧 t() 缺词条会落 key 字面量）。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
+    // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
+    // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
+    coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 与 main 侧同句，改一处必须改另一处。
@@ -2569,6 +2602,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因。⚠️ 与 main 侧一字不差：
     // 渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
     coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务「静默完成」（模型回了 NO_REPLY，run 正常成功）：会话流落库的是 main 侧
+    // 这句中文（openclawRuntimeAdapter），而引擎台账 run.summary 存的是裸 `NO_REPLY`
+    // 字面量 —— 运行历史弹窗把 summary 原样端出来用户看到的就是那串黑话（2026-11-11
+    // 报障：成功轮点开详情正文只有一行「NO_REPLY」）。这里给渲染层同句文案做本地化
+    // 兜底。⚠️ 与 main/i18n.ts 同 key 一字不差，改一处必须改另一处。
+    coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
     // 定时任务**跑完了、引擎报 ok，却一个字产出都没有**。与上一条的分界是「跑没跑完」：
     // 上一条连终态事件都没等到（客户端等满追踪窗口后补判），这条**有**终态、引擎认为
     // 成功、状态也已结算成 completed，只是产出是空的。
@@ -3313,7 +3352,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mcpInstall: '安装',
     mcpInstalling: '安装中...',
     mcpAuthorized: '已授权',
-    mcpLinked: '已链接',
+    mcpLinked: '已连接',
     mcpDingtalkReset: '重置钉钉授权',
     mcpGoToChat: '去对话',
     mcpServersCount: '{count} 个服务',
@@ -4456,6 +4495,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     emailDeleting: '删除中...',
   },
   en: {
+    workshopModifySkill: 'Modify SKILL',
+    workshopDisabled: 'Not enabled',
+    workshopScanning: 'Scanning',
+    workshopPending: 'Pending',
+    workshopNextCategories: 'Scroll categories right',
+    workshopPreviousCategories: 'Scroll categories left',
     ...distillationMessages.en,
     enterpriseAuthWelcome: 'Welcome',
     enterpriseAuthWorkspaceTitle: 'Enterprise AI workspace',
@@ -4531,6 +4576,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Common
     save: 'Save',
     cancel: 'Cancel',
+    reset: 'Reset',
+    coworkPreviousAttachments: 'Previous attachments',
+    coworkNextAttachments: 'Next attachments',
     saving: 'Saving...',
     delete: 'Delete',
     edit: 'Edit',
@@ -5091,6 +5139,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     codeSearchClose: 'close',
     saveToFile: 'Save to file',
     fileSaved: 'File saved',
+    settingsSaved: 'Settings saved',
+    imInstanceToggleSaveFailed: 'Failed to save the toggle state. Please retry.',
     codeBlockCollapse: 'Collapse code',
     codeBlockExpand: 'Expand code',
     codeBlockSearch: 'Search in code (Cmd+F)',
@@ -5146,7 +5196,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     artifactFileShareCreateAction: 'Create share',
     artifactFileShareCreateLink: 'Create link',
     artifactFileShareEnableToCreateHint: 'Turn on access permission to create a share link.',
-    artifactFileShareCreating: 'Creating…',
+    artifactFileShareCreating: 'Creating',
     artifactFileShareUpdatePermissionAction: 'Update access permission',
     artifactFileSharePermissionUpdating: 'Updating…',
     artifactFileSharePermissionUpdated: 'Access permission updated',
@@ -6370,6 +6420,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDistillRole: 'Responsibilities',
     agentProfileFieldRequired: '{field} cannot be empty',
     agentProfileMarkdownEdit: 'Edit Markdown',
+    agentProfileMarkdownEditShort: 'Edit',
     agentProfileMarkdownPreview: 'Preview',
     agentProfileMarkdownEmpty: 'No content yet. Switch to Edit Markdown to add it.',
     employeeDistillIdentity: 'Identity',
@@ -6407,8 +6458,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     employeeDetailExample: 'Usage examples',
     employeeDetailSafety: 'Security and compliance verified. No malicious code or data leakage risks detected.',
     employeeGoUse: 'Use',
-    employeeCardInstall: 'Summon',
-    employeeCardUse: 'Use',
+    employeeCardInstall: 'Add',
+    employeeCardUse: 'Summon',
     employeeCardUpdate: 'Update',
     employeeCardAdding: 'Adding',
     employeeSearchClear: 'Clear search',
@@ -6721,6 +6772,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkDurationMinutes: '{minutes}m {seconds}s',
     coworkDurationHours: '{hours}h {minutes}m',
     coworkTurnCompletedFor: 'Completed in {duration}',
+    coworkTurnPausedFor: 'Paused · {duration}',
+    coworkTurnPaused: 'Paused',
+    coworkTurnFailedFor: 'Failed · {duration}',
+    coworkTurnFailed: 'Failed',
     coworkTurnToggleProcess: 'Expand or collapse the work process',
     coworkGoalStatusActive: 'Pursuing',
     coworkGoalStatusPaused: 'Paused',
@@ -6813,6 +6868,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} in total once converted to images. Split or compress it and try again.',
     coworkPdfRenderFailed: 'Could not read the PDF “{name}”. Check that the file is not damaged, or try another format.',
     coworkAttachmentPageCount: '{count} pages',
+    coworkExpandAllImages: 'Expand all',
+    coworkCollapseAllImages: 'Collapse all',
     // Batched PDF sending (2026-10-23): the first batch rides the current turn, the rest
     // are queued and continue automatically after each turn. The first three strings go
     // to the model, the last three to the user, so all of them name pages and batch index.
@@ -7006,6 +7063,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // whole sentences.
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    // 2026-11-10: mirrors the Chinese entry; see CoworkErrorI18nKey.AgentConfigMissing.
+    coworkErrorAgentConfigMissing:
+      'This digital twin is currently unavailable: it may have just been created and not yet synced to the local engine, or it has been deleted. If it was just created, wait and retry or restart the app; if deleted, recreate the twin and try again.',
     coworkErrorEnterpriseCreditBatchesExpired:
       'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -7084,9 +7144,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被
     // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
+    // [2026-11-11 W1-4] 与中文段同步补 "system woke from sleep" 成因。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
-    coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
+    // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
+    coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',
@@ -7109,6 +7171,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // run tracking window expires or after a restart finds a stale 执行中 leftover.
     // Keep identical to the main-process copy.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // Silent completion (the model replied NO_REPLY; the run finished normally). The
+    // session flow logs this Chinese/English sentence, but the engine ledger stores the
+    // bare `NO_REPLY` token in run.summary — localize it for the run-history modal.
+    // Keep identical to the main-process copy.
+    coworkErrorCronSilentCompletion: 'This run had nothing to send. The model judged no reply was needed, so it finished normally.',
     coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
     // Cron run hit an upstream rate limit and burned through the automatic retry budget.
     // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.

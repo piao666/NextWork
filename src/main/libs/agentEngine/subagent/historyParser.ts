@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 
 import type { CoworkMessage } from '../../../coworkStore';
+import { stripToolCallXmlFromAssistantText } from '../../openclawAssistantText';
 import {
   extractGatewayMessageText,
+  extractGatewayMessageThinking,
   shouldSuppressHeartbeatText,
 } from '../../openclawHistory';
 import { sanitizeUserVisibleBrandText } from '../../userVisibleBranding';
@@ -214,6 +216,40 @@ const synthesizeMissingToolUses = (
   return output;
 };
 
+const getEngineMessageId = (value: Record<string, unknown>): string => {
+  // 引擎 chat.history 的稳定消息 id 在 __openclaw.id（transcript 信封 id，由
+  // projectTranscriptEntryMessage 读取时附加；llm-core 的 AssistantMessage 本身
+  // 没有顶层 id，只有 responseId/turnId）——评审实测 d53675a8 转录确认。顶层
+  // id/messageId/message_id 仅作兜底。
+  const openclawMeta = isRecord(value.__openclaw) ? value.__openclaw : null;
+  if (openclawMeta) {
+    const nestedId = getStringField(openclawMeta, ['id']);
+    if (nestedId) return nestedId;
+  }
+  return getStringField(value, ['id', 'messageId', 'message_id']);
+};
+
+/**
+ * 2026-11-11 定时任务诊断（d53675a8）：子任务思考行的幂等 id。优先用引擎消息
+ * id 派生（`<引擎消息id>:thinking:0`），重拉/重放时 INSERT OR IGNORE 能认出
+ * 同一行；引擎 id 缺失时退回随机 id（与既有文本行一致，幂等由
+ * isMessagesPersisted 一次性守卫兜底）。
+ */
+const createThinkingRowId = (
+  raw: Record<string, unknown>,
+  createId: () => string,
+): string => {
+  const engineMessageId = getEngineMessageId(raw);
+  return engineMessageId
+    ? `${engineMessageId}:thinking:0`
+    : `${createId()}:thinking:0`;
+};
+
+/** 思考行沿用主会话的可见性清洗（至少挡住工具调用 XML 泄漏这一类）。 */
+const sanitizeSubagentThinkingText = (text: string): string => (
+  stripToolCallXmlFromAssistantText(text).trim()
+);
+
 export const parseSubagentGatewayHistoryMessages = (
   historyMessages: unknown[],
   options: ParseSubagentGatewayHistoryOptions = {},
@@ -245,6 +281,21 @@ export const parseSubagentGatewayHistoryMessages = (
         : rawText;
 
       if (role === 'assistant') {
+        // 2026-11-11 定时任务诊断（d53675a8）：思考块按主会话同款契约落成独立
+        // 的 isThinking 行（AssistantTurnBlock 折叠渲染）。此前思考块在提取时
+        // 被直接丢弃，模型的过程文本只能以正文形态出现在子任务面板。
+        const thinkingText = sanitizeSubagentThinkingText(
+          extractGatewayMessageThinking(raw),
+        );
+        if (thinkingText) {
+          messages.push({
+            id: createThinkingRowId(raw, createId),
+            type: 'assistant',
+            content: thinkingText,
+            timestamp: nextTimestamp(raw),
+            metadata: { isThinking: true, isStreaming: false, isFinal: true },
+          });
+        }
         if (text && !shouldSuppressHeartbeatText(role, text)) {
           messages.push({
             id: createId(),

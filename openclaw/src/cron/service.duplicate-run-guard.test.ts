@@ -77,10 +77,11 @@ describe("recurring job does not re-run a slot it already consumed", () => {
         },
       });
 
-    // Retries are owned by the backoff path: while the backoff window is open
-    // the job stays parked...
-    expect(plainTimerTick(failedJob({ consecutiveErrors: 1 }), now)).toBe(false);
-    // ...and once it elapses the failed slot is retried.
+    // A failed run never consumes its slot: retries and scheduled occurrences
+    // are independent timelines, so a due natural slot stays runnable no
+    // matter how much error backoff is pending.
+    expect(plainTimerTick(failedJob({ consecutiveErrors: 1 }), now)).toBe(true);
+    // ...and it keeps firing for as long as the slot is due.
     expect(plainTimerTick(failedJob({ consecutiveErrors: 1 }), now + 7 * 24 * 3600_000)).toBe(true);
   });
 

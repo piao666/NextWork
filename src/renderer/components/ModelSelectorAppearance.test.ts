@@ -113,6 +113,16 @@ test.each([false, true])('chat trigger keeps rounded corners and 8px horizontal 
   expect(trigger).toContain('rounded-2xl px-2');
 });
 
+test.each([false, true])('compact chat trigger uses the same rotating 12px Alibaba dropdown arrow when open=%s', (open) => {
+  const html = renderSelector(modelFixture, { compact: true, open });
+  const arrow = html.match(/<i\b[^>]*icon-icon_xiala[^>]*>/)?.[0] ?? '';
+  expect(arrow).toContain('h-3 w-3');
+  expect(arrow).toContain('transition-transform duration-200');
+  expect(arrow.includes('rotate-180')).toBe(open);
+  expect(arrow).toContain('[&amp;::before]:w-full [&amp;::before]:shrink-0 [&amp;::before]:text-left');
+  expect(arrow).toContain('font-size:12px');
+});
+
 test.each([false, true])('selected chat model uses a checkmark without a background when server=%s', (isServerModel) => {
   const html = renderSelector({ ...modelFixture, isServerModel, group: '3' });
   const row = html.match(/<button[^>]*aria-pressed="true"[\s\S]*?<\/button>/)?.[0];

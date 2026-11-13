@@ -79,6 +79,10 @@ vite-dev.log
 SKILLs/**/.qa-server.*.log
 # Packaged diagnostic log dumps (nextwork-logs-<timestamp>.zip) — never source.
 nextwork-logs-*.zip
+# 本地取证目录（诊断包解包/DB 导出/一次性查询脚本）——体积可达数 GB，永远不进版本库
+.diag/
+# 定时任务运行日志导出包（定时 <任务名>-<runId>-<时间戳>.zip）
+/定时 *.zip
 
 # Editor-local files
 .vscode/

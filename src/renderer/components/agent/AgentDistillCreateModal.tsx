@@ -1,7 +1,7 @@
 import './employeeCreateAppearance.css';
 import './employeeDistillAppearance.css';
 
-import { CloudArrowUpIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { XMarkIcon } from '@heroicons/react/24/outline';
 import { PlatformRegistry } from '@shared/platform';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -19,6 +19,8 @@ import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import GeneratedFileTypeIcon from '../artifacts/GeneratedFileTypeIcon';
 import Toast from '../common/Toast';
+import EmployeeIcon from '../icons/EmployeeIcon';
+import { EmployeeIconName } from '../icons/employeeIconData';
 import AgentAvatarIcon from './AgentAvatarIcon';
 import AgentProfileMarkdownEditor from './AgentProfileMarkdownEditor';
 import AgentSkillSelector from './AgentSkillSelector';
@@ -26,7 +28,7 @@ import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import DistillationProgressDialog from './DistillationProgressDialog';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
-import EmployeeTaskErrorIcon from './EmployeeTaskErrorIcon';
+import EmployeeHintIcon from './EmployeeHintIcon';
 
 const DistillTab = {
   Basic: 'basic',
@@ -81,6 +83,7 @@ interface ExperienceFile {
 interface TooltipPosition {
   left: number;
   top: number;
+  arrowLeft: number;
 }
 
 const MAX_NAME_LENGTH = DistillationLimits.Name;
@@ -203,7 +206,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const settingsSections: { key: SettingsSection; label: string; limit: number }[] = [
     { key: SettingsSection.Role, label: i18nService.t('employeeDistillRole'), limit: 8000 },
     { key: SettingsSection.Identity, label: i18nService.t('employeeDistillIdentity'), limit: 600 },
-    { key: SettingsSection.Soul, label: i18nService.t('employeeDistillSoul'), limit: 3000 },
+    { key: SettingsSection.Soul, label: i18nService.t('employeeDistillSoul'), limit: DistillationLimits.InitialSoulCharacters },
     { key: SettingsSection.User, label: i18nService.t('employeeDistillUser'), limit: 4000 },
   ];
 
@@ -285,9 +288,12 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
   const showFileRequirementsTooltip = (element: HTMLElement) => {
     const rect = element.getBoundingClientRect();
+    const anchorCenter = rect.left + rect.width / 2;
+    const left = Math.max(8, Math.min(anchorCenter - 265 / 2, window.innerWidth - 273));
     setFileRequirementsTooltip({
-      left: Math.max(8, Math.min(rect.left - 98, window.innerWidth - 273)),
+      left,
       top: Math.max(8, rect.top - 70),
+      arrowLeft: Math.max(10, Math.min(anchorCenter - left, 255)),
     });
   };
 
@@ -332,7 +338,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
               <p>{i18nService.t('employeeDistillIntroTitle')}</p>
             </div>
             <button type="button" className="employee-distill-close" aria-label={i18nService.t('close')} onClick={onClose}>
-              <XMarkIcon />
+              <EmployeeIcon name={EmployeeIconName.Close} />
             </button>
           </div>
           <nav className="employee-distill-tabs" aria-label={i18nService.t('employeeDistillCreateTitle')}>
@@ -385,7 +391,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                     onFocus={(event) => showFileRequirementsTooltip(event.currentTarget)}
                     onBlur={() => setFileRequirementsTooltip(null)}
                   >
-                    <EmployeeTaskErrorIcon />
+                    <EmployeeHintIcon />
                     <span>{i18nService.t('employeeDistillFileRequirements')}</span>
                   </div>
                 </div>
@@ -400,7 +406,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                   onDragLeave={(event) => { event.preventDefault(); setIsDragging(false); }}
                   onDrop={(event) => { event.preventDefault(); setIsDragging(false); addFiles(Array.from(event.dataTransfer.files)); }}
                 >
-                  <CloudArrowUpIcon />
+                  <EmployeeIcon name={EmployeeIconName.Upload} />
                   <span>{uploadTitle}</span>
                 </button>
                 <input ref={uploadInputRef} type="file" multiple hidden accept=".jpg,.jpeg,.png,.pdf,.ppt,.pptx,.doc,.docx,.xls,.xlsx,.csv,.txt,.md" onChange={(event) => { addFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
@@ -433,7 +439,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                             aria-label={`${i18nService.t(isUploading ? 'cancel' : 'delete')} ${item.file.name}`}
                             onClick={() => removeExperienceFile(item.id)}
                           >
-                            {isUploading ? <XMarkIcon /> : <TrashIcon />}
+                            {isUploading ? <XMarkIcon /> : <EmployeeIcon name={EmployeeIconName.DistillationDelete} />}
                           </button>
                         </div>
                       );
@@ -485,7 +491,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         {activeTab === DistillTab.Collaboration && (
           <div className="employee-distill-selection-page employee-distill-collaboration-page">
             <div className="employee-distill-selection-hint">
-              <EmployeeTaskErrorIcon className="employee-task-error-icon" aria-hidden="true" />
+              <EmployeeHintIcon className="employee-task-error-icon" />
               <span>{i18nService.t('employeeDistillCollaborationHint')}</span>
             </div>
             {availableCollaborators.length === 0 ? (
@@ -566,7 +572,11 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         <div
           className="employee-distill-requirements-tooltip"
           role="tooltip"
-          style={{ left: fileRequirementsTooltip.left, top: fileRequirementsTooltip.top }}
+          style={{
+            left: fileRequirementsTooltip.left,
+            top: fileRequirementsTooltip.top,
+            '--requirements-arrow-left': `${fileRequirementsTooltip.arrowLeft}px`,
+          } as React.CSSProperties}
         >
           {i18nService.t('employeeDistillFileRequirementsDetail')}
         </div>

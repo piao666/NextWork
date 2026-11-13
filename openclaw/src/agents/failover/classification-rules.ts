@@ -242,6 +242,26 @@ export function classifyFailoverClassificationFromHttpStatus(
   if (status === 408) {
     return toReasonClassification("timeout");
   }
+  if (status === 413) {
+    // HTTP 413 is a request-size refusal. Groq's TPM-denominated 413s carry
+    // rate-limit wording and are classified from the message first; when that
+    // classification exists (rate_limit / overloaded / any provider-specific
+    // reason) it wins. Otherwise — including body-less shapes like
+    // "413 openai_error" — the request exceeded what the provider accepts, so
+    // route it to context-overflow recovery (compaction / model failover)
+    // instead of the empty-error retry loop, which resubmits the identical
+    // oversized payload and can never succeed (2026-11-10 session 465cc808).
+    if (
+      messageReason === "rate_limit" ||
+      messageReason === "overloaded" ||
+      messageReason === "billing" ||
+      messageReason === "auth" ||
+      messageReason === "auth_permanent"
+    ) {
+      return messageClassification;
+    }
+    return { kind: "context_overflow" };
+  }
   if (status === 410) {
     // Generic 410/no-body responses behave like transport failures, not session expiry.
     if (

@@ -522,6 +522,90 @@ describe('CronJobService run history filtering', () => {
     });
   });
 
+  // 2026-11-12 测试反馈（诊断包 定时 分享一首古诗 ca63bbd6，job afd0d132）：
+  // 「10:16:03 有两条、重跑那条不在最上面」。列表请求（10:16:05.328）早于引擎
+  // finished 事件（10:16:05.601）273ms，`job.state.runningAtMs` 还是陈旧的；引擎
+  // 随后为同一轮补写了 task_runs 行（`runAtMs` 与 `runningAtMs` 同源，毫秒相等）。
+  // 合成行必须让位给引擎真行，否则同一轮列两条、同毫秒稳定排序还把合成行压后。
+  test('synthesized running run yields to the engine row for the same start millisecond', async () => {
+    const runningAtMs = 1_700_000_000_000;
+    const job = makeGatewayJob({
+      id: 'job-1',
+      name: '分享一首古诗',
+      state: { runningAtMs },
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [job] } as T;
+          }
+          if (method === 'cron.runs') {
+            return {
+              entries: [{
+                ts: runningAtMs + 1900,
+                runAtMs: runningAtMs,
+                jobId: 'job-1',
+                jobName: '分享一首古诗',
+                status: GatewayStatus.Error,
+                error: '当前余额不足，请企业管理员充值后继续使用',
+                durationMs: 1900,
+              }],
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${runningAtMs + 1900}`);
+    expect(runs[0].status).toBe(TaskStatus.Error);
+    expect(runs.some(run => run.status === TaskStatus.Running)).toBe(false);
+  });
+
+  test('synthesized running run yields to the engine row across jobs as well', async () => {
+    const runningAtMs = 1_700_000_000_000;
+    const job = makeGatewayJob({
+      id: 'job-1',
+      name: '分享一首古诗',
+      state: { runningAtMs },
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [job] } as T;
+          }
+          if (method === 'cron.runs') {
+            return {
+              entries: [{
+                ts: runningAtMs + 1900,
+                runAtMs: runningAtMs,
+                jobId: 'job-1',
+                jobName: '分享一首古诗',
+                status: GatewayStatus.Error,
+                error: '当前余额不足，请企业管理员充值后继续使用',
+                durationMs: 1900,
+              }],
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${runningAtMs + 1900}`);
+    expect(runs.some(run => run.status === TaskStatus.Running)).toBe(false);
+  });
+
   test('filters global runs by date without sending unsupported gateway params', async () => {
     const job = makeGatewayJob({ id: 'job-1', name: 'User task' });
     const inRangeTs = Date.parse('2026-07-10T12:00:00.000Z');
@@ -769,6 +853,200 @@ describe('CronJobService delivery cache', () => {
     expect(service.getJobDeliverySync('wx-job')).toEqual({ mode: DeliveryMode.None });
 
     expect(service.getJobDeliverySync('missing-job')).toBeNull();
+  });
+});
+
+// 【1112】定时任务会话的消息模型标签在 turn 起飞时同步取数（openclawRuntimeAdapter
+// 的 ensureActiveTurn），取的就是这里缓存的 payload.model —— 换挡
+// （applyCronModelFallback → updateJob）改的也正是它。缓存跟不上就会出现「结构
+// qwen3.6-plus、结尾 kimi-k3.1-pro」这种同一轮两个模型名。
+describe('CronJobService job model cache', () => {
+  test('caches the pinned payload.model on add and update for synchronous lookups', async () => {
+    const added = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief', model: 'lobsterai-server/qwen3.6-plus' },
+    });
+    const updated = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief', model: 'lobsterai-server/doubao-seed-2-0-pro-260215' },
+    });
+    // 第三次 update 把模型钉去掉（payload.model 为空）—— 引擎侧 cron.update 的
+    // patch 语义，这里 mock 出「更新后的 job 不再带 model」。
+    const cleared = makeGatewayJob({
+      id: 'cron-job',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+    });
+    let updateCalls = 0;
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        // normalizeJobSessionTarget 会先发一次 cron.get（getJobRaw），只有
+        // cron.update 的返回才是「改完的 job」—— 按 method 分派，别按次数。
+        request: async <T>(method: string) => {
+          if (method === 'cron.add') return added as T;
+          if (method === 'cron.update') {
+            updateCalls += 1;
+            return (updateCalls === 1 ? updated : cleared) as T;
+          }
+          return added as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: '文案',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'brief',
+        model: 'lobsterai-server/qwen3.6-plus',
+      },
+      delivery: { mode: DeliveryMode.None },
+    });
+    expect(service.getJobModelSync('cron-job')).toBe('lobsterai-server/qwen3.6-plus');
+
+    // 换挡走的是 updateJob —— 缓存必须跟着换，否则下一轮 turn 起飞时 seed 的
+    // 还是旧模型，用户点了重试界面仍然显示旧名字。
+    await service.updateJob('cron-job', {
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'brief',
+        model: 'lobsterai-server/doubao-seed-2-0-pro-260215',
+      },
+    });
+    expect(service.getJobModelSync('cron-job')).toBe('lobsterai-server/doubao-seed-2-0-pro-260215');
+
+    // 没钉模型 = 跑 agent 默认，适配器据此回落，缓存里不该留残值。
+    await service.updateJob('cron-job', {
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+    });
+    expect(service.getJobModelSync('cron-job')).toBeNull();
+
+    expect(service.getJobModelSync('missing-job')).toBeNull();
+  });
+});
+
+// [1110 需求] announce 投递默认下发 bestEffort=true：引擎的 bestEffort 分支让
+// 「通知没送出去（如钉钉连接器被关）」只降级为未投递，任务主体不再整轮 error。
+// none/webhook 不盖；显式 boolean 照传（将来做开关时直接用）。
+describe('CronJobService announce bestEffort on add/update', () => {
+  test('cron.add stamps bestEffort=true on announce delivery', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'WeChat brief',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
+    });
+
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect(addCall?.[1]).toMatchObject({
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: true,
+      },
+    });
+  });
+
+  test('cron.update passes an explicit bestEffort through untouched', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.update') {
+        return makeGatewayJob({
+          id: 'wx-job',
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'openclaw-weixin',
+            to: 'x@im.wechat',
+            bestEffort: false,
+          },
+        }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.updateJob('wx-job', {
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'x@im.wechat',
+        bestEffort: false,
+      },
+    });
+
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect(updateCall?.[1]).toMatchObject({
+      id: 'wx-job',
+      patch: {
+        delivery: { bestEffort: false },
+      },
+    });
+  });
+
+  test('webhook and none delivery carry no bestEffort', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.add') {
+        return makeGatewayJob({
+          id: 'hook-job',
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as T;
+      }
+      if (method === 'cron.update') {
+        return makeGatewayJob({ id: 'none-job', delivery: { mode: DeliveryMode.None } }) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'Hook task',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 13 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+      delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+    });
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect((addCall?.[1] as { delivery?: { bestEffort?: boolean } }).delivery).not.toHaveProperty(
+      'bestEffort',
+    );
+
+    await service.updateJob('none-job', { delivery: { mode: DeliveryMode.None } });
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect((updateCall?.[1] as { patch?: { delivery?: { bestEffort?: boolean } } }).patch?.delivery).not.toHaveProperty(
+      'bestEffort',
+    );
   });
 });
 
@@ -1276,7 +1554,11 @@ describe('buildGatewayJobRepairPatch', () => {
       delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'oc_group' },
     }) as never);
 
-    expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+    // [1110] 该 job 同时缺 bestEffort，一并补盖（见下面那组专测）。
+    expect(patch).toEqual({
+      sessionTarget: SessionTarget.Isolated,
+      delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+    });
   });
 
   test('leaves a legal session target alone', () => {
@@ -1300,6 +1582,60 @@ describe('buildGatewayJobRepairPatch', () => {
     }) as never);
 
     expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+  });
+
+  // [1110 需求] 存量 announce 任务补盖 bestEffort=true：连接器关闭时任务主体降级
+  // 为「运行成功 + 未投递徽标」，而不是整轮 error。引擎的 bestEffort 分支
+  // （delivery-dispatch）早已就绪，此前客户端从未下发过这个字段。
+  describe('announce bestEffort stamping', () => {
+    test('stamps bestEffort on an announce job that never set it', () => {
+      const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+        delivery: { mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: '060600' },
+      }) as never);
+
+      expect(patch).toEqual({
+        delivery: { mode: DeliveryMode.Announce, bestEffort: true },
+      });
+    });
+
+    test('does not re-stamp once bestEffort is already true (idempotent)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: true,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('respects an explicit bestEffort=false (future opt-out switch)', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: {
+            mode: DeliveryMode.Announce,
+            channel: 'dingtalk-connector',
+            to: '060600',
+            bestEffort: false,
+          },
+        }) as never),
+      ).toBeNull();
+    });
+
+    test('leaves webhook and none delivery alone', () => {
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.Webhook, to: 'https://example.com/hook' },
+        }) as never),
+      ).toBeNull();
+      expect(
+        buildGatewayJobRepairPatch(makeGatewayJob({
+          delivery: { mode: DeliveryMode.None },
+        }) as never),
+      ).toBeNull();
+    });
   });
 });
 
@@ -1459,240 +1795,6 @@ describe('mapGatewayTaskState', () => {
     expect(state.lastStatus).toBe(TaskStatus.Error);
     expect(state.lastError).toBe(rawError);
     expect(state.consecutiveErrors).toBe(3);
-  });
-});
-
-describe('CronJobService model-unavailable auto retry', () => {
-  const MODEL_ALLOWLIST_ERROR =
-    'cron payload.model "qwen3.6-plus" rejected by agents.defaults.models allowlist';
-
-  function makePollingService(options: {
-    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
-    onModelUnavailableFailure?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
-  }) {
-    const request = vi.fn(async <T>(method: string) => {
-      if (method === 'cron.list') {
-        return { jobs: options.jobs() } as T;
-      }
-      return {} as T;
-    });
-    const service = new CronJobService({
-      getGatewayClient: () => ({ request }),
-      ensureGatewayReady: async () => {},
-      onModelUnavailableFailure: options.onModelUnavailableFailure,
-    });
-    return { service, request };
-  }
-
-  test('invokes the auto-retry hook when a run fails on the model allowlist', async () => {
-    let job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    // Engine-side run fails with the allowlist rejection → state changes.
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({
-        jobId: 'job-1',
-        modelRef: 'qwen3.6-plus',
-        reason: 'model-unavailable',
-      }),
-    );
-    service.stopPolling();
-  });
-
-  test('does not auto-retry failures observed on the very first poll', async () => {
-    // App launched after the task had already failed: no state transition is
-    // observed, so the failure is left to the existing UI guidance.
-    const job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
-      state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('auto-retries a context-overflow failure by switching the job to another model', async () => {
-    // 2026-10-15 现场（会话 97eccf36 / 任务 7a8de524「科技早报」手动运行的那一轮）：
-    // 33 秒整轮落 error，原文 `Context overflow: prompt too large for the model.`。
-    // 它既不是「模型不可用」（模型好端端躺在目录里）也不是限流 —— 两条既有钩子各自
-    // 静默早退，自动重试整个没发生，任务就躺着失败（用户原话：「对定时任务都有自动
-    // 重试3次不行，自动切换其他模型的啊」）。撑爆窗口的是会话自己的历史，同模型重跑
-    // 必然同败，所以走的是**换模型**那条路：reason 一路传到 main 侧，由
-    // applyCronModelFallback 转成 planCronModelFallback 的
-    // currentModelFailedByContextOverflow（跳过 retry-current）。
-    let job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    job = {
-      ...job,
-      state: {
-        lastRunAtMs: 2,
-        lastRunStatus: GatewayStatus.Error,
-        lastError: 'Context overflow: prompt too large for the model.'
-          + ' Try /reset (or /new) to start a fresh session, or use a larger-context model.',
-      },
-    };
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({
-        jobId: 'job-1',
-        modelRef: 'qwen3.6-flash',
-        reason: 'context-overflow',
-      }),
-    );
-    service.stopPolling();
-  });
-
-  test('auto-retries a scrubbed 403 using the proxy pre-deduction evidence', async () => {
-    // 2026-10-13 客户机现场（定时任务「娱乐新闻」Job 69e0512b 相邻两轮）：引擎把上游
-    // 403 洗成 `LLM request failed.` 的那一轮，job.state.lastError 里两个金额一个字
-    // 都不剩，光看文本判不出面别，整个换模型环节失效 —— 而拿到原文的相邻那轮自动换了
-    // 便宜模型并跑通。proxy 见过上游原文，它手里的面别是唯一能救回这一轮的东西。
-    let job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    consumeRecentOpenClawTokenProxyQuotaError();
-    __openClawTokenProxyTestUtils.rememberQuotaError({
-      message: '预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785',
-      preDeductionShortOfBalance: true,
-    });
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'LLM request failed.' } };
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({
-        jobId: 'job-1',
-        modelRef: 'qwen3.6-flash',
-        reason: 'model-unavailable',
-      }),
-    );
-    service.stopPolling();
-    // 模块级证据，别漏给下面的用例。
-    consumeRecentOpenClawTokenProxyQuotaError();
-  });
-
-  test('a scrubbed 403 with no proxy evidence is still left alone', async () => {
-    // 反向：没有这份证据时行为一个字不变 —— 「引擎说不出原因」整类不能被拉进换模型。
-    consumeRecentOpenClawTokenProxyQuotaError();
-    let job = makeGatewayJob({
-      id: 'job-2',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'LLM request failed.' } };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('rate-limits retries: one hook call per cooldown window', async () => {
-    let job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
-    service.notifyGatewayReady();
-    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
-
-    // The retried run fails again (model genuinely gone): no second retry.
-    job = { ...job, state: { lastRunAtMs: 3, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR, consecutiveErrors: 2 } };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).toHaveBeenCalledTimes(1);
-    service.stopPolling();
-  });
-
-  test('ignores non-model failures and jobs without a model ref', async () => {
-    let job = makeGatewayJob({
-      id: 'job-1',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    let noModelJob = makeGatewayJob({
-      id: 'job-2',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePollingService({
-      jobs: () => [job, noModelJob],
-      onModelUnavailableFailure: hook,
-    });
-
-    service.startPolling();
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'agent timeout' } };
-    noModelJob = { ...noModelJob, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('ignores disabled jobs', async () => {
-    let job = makeGatewayJob({
-      id: 'job-1',
-      enabled: false,
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
-      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
-
-    service.startPolling();
-    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
   });
 });
 
@@ -2107,320 +2209,6 @@ describe('CronJobService 1109 重启后丢播报对账', () => {
   });
 });
 
-describe('CronJobService run-preflight model check', () => {
-  // 只在下一轮开始前 1 分钟内检查（PREFLIGHT_WINDOW_MS = 60_000），所以
-  // nextRunAtMs 要贴着现在。
-  function makePreflightService(options: {
-    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
-    onRunPreflightModelCheck?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
-  }) {
-    const request = vi.fn(async <T>(method: string) => {
-      if (method === 'cron.list') {
-        return { jobs: options.jobs() } as T;
-      }
-      return {} as T;
-    });
-    const service = new CronJobService({
-      getGatewayClient: () => ({ request }),
-      ensureGatewayReady: async () => {},
-      onRunPreflightModelCheck: options.onRunPreflightModelCheck,
-    });
-    return { service, request };
-  }
-
-  test('hands over a job whose model ref was cleared (the Auto-stuck job)', async () => {
-    // 2026-09-28：旧版兜底把 payload.model 清空成 Auto 之后，这一处原来以
-    // `if (!modelRef) return` 早退，任务从此永久停在 Auto（实机：成语任务
-    // 2026-09-27 20:13 被清空，次日仍是 Auto）。任务表单里模型是必填的
-    // （TaskForm 连 auto 项都没有），用户造不出"故意不钉模型"的任务 —— 所以
-    // 空 model 是损坏态，必须交下去让 main 侧按任务内容重挑一个。
-    const job = makeGatewayJob({
-      id: 'job-cleared',
-      payload: { kind: PayloadKind.AgentTurn, message: '每日发送3个成语给我' },
-      state: { nextRunAtMs: Date.now() + 1_000 },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePreflightService({
-      jobs: () => [job],
-      onRunPreflightModelCheck: hook,
-    });
-
-    service.startPolling();
-    service.notifyGatewayReady();
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({ jobId: 'job-cleared', modelRef: '' }),
-    );
-    expect(request).toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('keeps checking a job that still carries a pinned model', async () => {
-    const job = makeGatewayJob({
-      id: 'job-pinned',
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: 'Report',
-        model: 'lobsterai-server/qwen3.6-flash',
-      },
-      state: { nextRunAtMs: Date.now() + 1_000 },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePreflightService({ jobs: () => [job], onRunPreflightModelCheck: hook });
-
-    service.startPolling();
-    service.notifyGatewayReady();
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({
-        jobId: 'job-pinned',
-        modelRef: 'lobsterai-server/qwen3.6-flash',
-      }),
-    );
-    service.stopPolling();
-  });
-
-  test('never touches built-in jobs that carry no model by design', async () => {
-    // heartbeat / skillCollectionReview 走的不是这条模型路径（它们本来就不带
-    // model 字段），给它们补模型是纯粹的误伤 —— 这一刀保证放宽闸门只影响
-    // agentTurn。
-    const job = makeGatewayJob({
-      id: 'job-heartbeat',
-      payload: { kind: OpenClawSystemPayloadKind.Heartbeat },
-      state: { nextRunAtMs: Date.now() + 1_000 },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePreflightService({
-      jobs: () => [job],
-      onRunPreflightModelCheck: hook,
-    });
-
-    service.startPolling();
-    service.notifyGatewayReady();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('leaves jobs whose next run is not imminent alone', async () => {
-    const job = makeGatewayJob({
-      id: 'job-far',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
-      state: { nextRunAtMs: Date.now() + 10 * 60_000 },
-    });
-    const hook = vi.fn(async () => true);
-    const { service, request } = makePreflightService({
-      jobs: () => [job],
-      onRunPreflightModelCheck: hook,
-    });
-
-    service.startPolling();
-    service.notifyGatewayReady();
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    expect(hook).not.toHaveBeenCalled();
-    service.stopPolling();
-  });
-
-  test('checks each upcoming run at most once', async () => {
-    const job = makeGatewayJob({
-      id: 'job-once',
-      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
-      state: { nextRunAtMs: Date.now() + 1_000 },
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makePreflightService({ jobs: () => [job], onRunPreflightModelCheck: hook });
-
-    service.startPolling();
-    service.notifyGatewayReady();
-    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
-
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 30));
-    expect(hook).toHaveBeenCalledTimes(1);
-    service.stopPolling();
-  });
-});
-
-describe('CronJobService model auto-switch record', () => {
-  // 任务钉住的模型被兜底换掉之后，要能记住「换过了、原来是哪个」—— 执行前检查靠
-  // 这份记录在原模型恢复后把任务换回去（见 restoreAutoSwitchedModel）。记录存在任务
-  // payload 里（引擎的 mergeCronPayload 用 `{...existing}` 透传未知字段），所以这里
-  // 既测写入，也测它读回来还在。
-  //
-  // 界面**不读**这两个字段：模型胶囊一直如实显示 payload.model。2026-09-28 上午
-  // 曾用它们把胶囊显示成 "Auto"，当天下午用户改了口径 ——「不要求切换 auto 模式了，
-  // 展示切换的模型即可」—— 展示层那段判据已经删掉。
-  const mockedCatalog = vi.mocked(getAllServerModelMetadata);
-
-  beforeEach(() => {
-    mockedCatalog.mockReset();
-    mockedCatalog.mockReturnValue([]);
-  });
-
-  function makeAutoSwitchService(
-    jobs: Array<ReturnType<typeof makeGatewayJob>>,
-    options: {
-      onRunPreflightModelCheck?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
-    } = {},
-  ) {
-    const request = vi.fn(async <T>(method: string, params?: unknown) => {
-      if (method === 'cron.list') {
-        return { jobs } as T;
-      }
-      if (method === 'cron.update') {
-        const update = params as { id: string; patch?: { payload?: Record<string, unknown> } };
-        const target = (jobs as unknown as Array<Record<string, unknown>>).find(
-          job => job.id === update.id,
-        );
-        if (target && update.patch?.payload) {
-          target.payload = { ...(target.payload as Record<string, unknown>), ...update.patch.payload };
-        }
-        return (target ?? jobs[0]) as T;
-      }
-      return {} as T;
-    });
-    const service = new CronJobService({
-      getGatewayClient: () => ({ request }),
-      ensureGatewayReady: async () => {},
-      onRunPreflightModelCheck: options.onRunPreflightModelCheck,
-    });
-    return { service, request };
-  }
-
-  /** 每一次 cron.update 实际发出去的 payload。 */
-  function payloadPatches(request: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
-    return request.mock.calls
-      .filter(call => call[0] === 'cron.update')
-      .map(call => (call[1] as { patch?: { payload?: Record<string, unknown> } }).patch?.payload)
-      .filter((payload): payload is Record<string, unknown> => Boolean(payload));
-  }
-
-  const restore = (
-    service: CronJobService,
-    job: ReturnType<typeof makeGatewayJob>,
-  ): Promise<void> =>
-    (
-      service as unknown as {
-        restoreAutoSwitchedModel(target: unknown): Promise<void>;
-      }
-    ).restoreAutoSwitchedModel(job);
-
-  function switchedJob(overrides: Record<string, unknown> = {}) {
-    return makeGatewayJob({
-      id: 'job-switch',
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: '每日发送3个成语',
-        model: 'lobsterai-server/MiniMax-M2.5',
-        modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
-        modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
-      },
-      ...overrides,
-    });
-  }
-
-  // [S2b/P-04] 2026-10-21：标记改存 kv，mapGatewayPayload 不再透传这两个字段
-  // （引擎闭环 schema 拒收——写进去也不生效，透传只会白耗一次失败的 cron.update）。
-  test('mapGatewayJob strips the auto-switch record from the payload (S2b)', () => {
-    const job = mapGatewayJob(switchedJob());
-    expect(job.payload).not.toHaveProperty('modelAutoSwitchFrom');
-    expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
-  });
-
-  test('a job that was never auto-switched carries neither field', () => {
-    const job = mapGatewayJob(makeGatewayJob());
-
-    expect(job.payload).not.toHaveProperty('modelAutoSwitchFrom');
-    expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
-  });
-
-  // [S2b/P-04] 标记改存 kv——无 ledger DB 时（默认 deps 不传 getLedgerDb）
-  // 不发 payload patch（此前每次兜底都白发一次被 schema 拒的 cron.update）。
-  test('notifyModelAutoSwitched does not send a payload patch without a ledger DB', async () => {
-    const job = makeGatewayJob({
-      id: 'job-switch',
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: '每日发送3个成语',
-        model: 'lobsterai-server/MiniMax-M2.5',
-      },
-    });
-    const { service, request } = makeAutoSwitchService([job]);
-
-    service.notifyModelAutoSwitched({
-      jobId: 'job-switch',
-      fromModel: 'lobsterai-server/qwen3.6-flash',
-      toModel: 'lobsterai-server/MiniMax-M2.5',
-    });
-
-    await new Promise(resolve => setTimeout(resolve, 50));
-    // 无 DB → 记录丢失但不发 payload patch（S2b 前的旧行为是每次都发被拒的 patch）
-    expect(payloadPatches(request)).toHaveLength(0);
-  });
-
-  // [S2b] 无 DB 时两次通知都不发 patch——去重逻辑在 kv 写入侧（见 modelSwitchLedger.test）
-  test('re-notifying without a ledger DB sends no patches at all', async () => {
-    const job = makeGatewayJob({
-      id: 'job-switch',
-      payload: {
-        kind: PayloadKind.AgentTurn,
-        message: '每日发送3个成语',
-        model: 'lobsterai-server/MiniMax-M2.5',
-      },
-    });
-    const { service, request } = makeAutoSwitchService([job]);
-    const event = {
-      jobId: 'job-switch',
-      fromModel: 'lobsterai-server/qwen3.6-flash',
-      toModel: 'lobsterai-server/MiniMax-M2.5',
-    };
-    service.notifyModelAutoSwitched(event);
-    service.notifyModelAutoSwitched(event);
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(payloadPatches(request)).toHaveLength(0);
-  });
-
-  // [S2b] restore 现在读 kv（无 DB 的测试环境读不到标记）——三个旧 restore 测试
-  // 合并为一个「无 DB 不触发」断言。有 DB 的 restore 行为由 modelSwitchLedger.test
-  // + ST-T102 的 kv 集成测试覆盖。
-  test('restore does nothing without a ledger DB (kv unavailable)', async () => {
-    const job = switchedJob();
-    mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
-    const { service, request } = makeAutoSwitchService([job]);
-
-    await restore(service, job);
-
-    // kv 读不到标记 → 不换回 → 零 patch
-    expect(payloadPatches(request)).toEqual([]);
-  });
-
-  test('still hands the job to the preflight hook when restoring blows up', async () => {
-    // 换回原模型那一步抛错时（读目录、写任务都可能失败），这条执行前检查必须照旧
-    // 交给 hook —— 漏掉这次调用等于让整轮检查凭空消失，比"没换回原模型"严重得多。
-    const job = switchedJob({
-      id: 'job-restore-throws',
-      state: { nextRunAtMs: Date.now() + 1_000 },
-    });
-    mockedCatalog.mockImplementation(() => {
-      throw new Error('catalog exploded');
-    });
-    const hook = vi.fn(async () => true);
-    const { service } = makeAutoSwitchService([job], { onRunPreflightModelCheck: hook });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    service.startPolling();
-    service.notifyGatewayReady();
-
-    await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({
-        jobId: 'job-restore-throws',
-        modelRef: 'lobsterai-server/MiniMax-M2.5',
-      }),
-    );
-
-    service.stopPolling();
-    warn.mockRestore();
-  });
-});
-
 // ──「照杀但补记录」（2026-11-07，1106 报障 17:15 那轮 8ae855e6）──────────────
 // 被网关重启硬杀的 run 在引擎 cron.runs 永远缺行，本地 kv 台账（droppedRunLedger）
 // 是运行历史的唯一痕迹来源：listRuns / listAllRuns 合成 error 行并入，引擎后来
@@ -2538,5 +2326,132 @@ describe('dropped-run ledger merge (2026-11-07)', () => {
       taskDeleted: false,
       status: TaskStatus.Error,
     });
+  });
+});
+
+// ──「执行中退出应用 → 运行历史 2 条记录」（2026-11-11 1111 现场 job 69e0512b）──
+// 手动执行定时任务、执行过程中退出应用、重进后运行历史出现两条同一时间戳
+// （10:32:49）同一文案的记录。两条来路：
+//   ① 新进程引擎 startup repair 给被打断的 run 补写 task_runs 行（runAtMs =
+//      job.state.lastRunAtMs = 10:32:49.155）；
+//   ② 客户端 reconcile 兜底落 CronRunNoResult + writeDroppedRun 写台账。
+// 被重启打断的轮等不到 runKey 回灌（回灌发生在收尾之后），台账行 runId 恒为
+// null，key 落成 `ts-<startedAtMs>`；而判重只比 runId（`entry.runId && ...`），
+// 恒短路 → 两条同时列出。下面三条用例锁住「runId 缺席时按起跑毫秒判重」。
+describe('dropped-run ledger merge: runId-less rows (2026-11-11)', () => {
+  const STARTED_AT_MS = 1_763_000_000_000;
+  const DROPPED_ERROR = '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。';
+
+  function makeRunIdLessService(
+    entries: Array<Record<string, unknown>>,
+    options: {
+      jobs?: Array<ReturnType<typeof makeGatewayJob>>;
+      droppedJobId?: string;
+      droppedStartedAtMs?: number;
+    } = {},
+  ) {
+    const db = new BetterSqlite3(':memory:');
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    writeDroppedRun(db, {
+      jobId: options.droppedJobId ?? 'job-1',
+      runId: null,
+      sessionId: 'session-1',
+      startedAtMs: options.droppedStartedAtMs ?? STARTED_AT_MS,
+      errorKey: 'coworkErrorCronRunNoResult',
+      errorText: DROPPED_ERROR,
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: options.jobs ?? [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { total: entries.length, entries } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+    });
+    return { service, db };
+  }
+
+  test('listRuns folds the runId-less ledger row into the gateway row with the same start time', async () => {
+    // 现场形态：引擎 startup repair 补的行，runAtMs 与本轮起跑时刻同源。
+    const { service, db } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS + 2_700,
+        runAtMs: STARTED_AT_MS,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        error: 'cron: job interrupted by gateway restart',
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    // 只剩引擎那条 —— 同一轮不该出现两次。台账行顺手清掉，下轮不再参与合并。
+    expect(runs).toHaveLength(1);
+    expect(runs[0].id).toBe(`job-1-${STARTED_AT_MS + 2_700}`);
+    expect(listDroppedRuns(db, 'job-1')).toEqual([]);
+  });
+
+  test('listRuns keeps the runId-less ledger row when the gateway has no row for that start time', async () => {
+    // 反向：引擎从未收到这一轮（cron.run 入队前被杀）→ 台账是唯一痕迹，必须留。
+    const { service, db } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS - 600_000,
+        runAtMs: STARTED_AT_MS - 600_000,
+        jobId: 'job-1',
+        status: GatewayStatus.Ok,
+      },
+    ]);
+
+    const runs = await service.listRuns('job-1', 10, 0);
+
+    expect(runs.map(run => run.id)).toEqual([
+      `job-1-dropped-${STARTED_AT_MS}`,
+      `job-1-${STARTED_AT_MS - 600_000}`,
+    ]);
+    expect(listDroppedRuns(db, 'job-1')).toHaveLength(1);
+  });
+
+  test('listAllRuns does not fold a same-millisecond row from a different job', async () => {
+    // 跨任务列表：两个任务的起跑毫秒恰好相同（整点任务常见），只比毫秒会误删。
+    const { service, db } = makeRunIdLessService(
+      [
+        {
+          ts: STARTED_AT_MS,
+          runAtMs: STARTED_AT_MS,
+          jobId: 'job-2',
+          status: GatewayStatus.Ok,
+        },
+      ],
+      {
+        jobs: [makeGatewayJob({ id: 'job-1' }), makeGatewayJob({ id: 'job-2' })],
+        droppedJobId: 'job-1',
+      },
+    );
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['job-2', 'job-1']);
+    expect(listDroppedRuns(db, 'job-1')).toHaveLength(1);
+  });
+
+  test('countRuns does not double-count the runId-less ledger row the gateway already has', async () => {
+    const { service } = makeRunIdLessService([
+      {
+        ts: STARTED_AT_MS + 2_700,
+        runAtMs: STARTED_AT_MS,
+        jobId: 'job-1',
+        status: GatewayStatus.Error,
+        error: 'cron: job interrupted by gateway restart',
+      },
+    ]);
+
+    expect(await service.countRuns('job-1')).toBe(1);
   });
 });

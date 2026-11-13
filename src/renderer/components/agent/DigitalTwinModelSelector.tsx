@@ -45,7 +45,7 @@ const DigitalTwinModelSelector: React.FC<DigitalTwinModelSelectorProps> = ({
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
     const viewportPadding = 8;
-    const menuWidth = compactMenu ? 350 : 400;
+    const menuWidth = rect.width;
     const width = Math.min(menuWidth, window.innerWidth - viewportPadding * 2);
     const left = Math.min(Math.max(viewportPadding, rect.left), window.innerWidth - width - viewportPadding);
     const preferredHeight = Math.min(232, models.length * 36 + 53);
@@ -60,7 +60,7 @@ const DigitalTwinModelSelector: React.FC<DigitalTwinModelSelectorProps> = ({
       bottom: openBelow ? undefined : window.innerHeight - rect.top + 4,
       maxHeight: Math.max(80, Math.min(232, openBelow ? spaceBelow : rect.top - viewportPadding)),
     });
-  }, [compactMenu, models.length]);
+  }, [models.length]);
 
   useLayoutEffect(() => {
     if (!open) return;

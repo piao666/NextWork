@@ -5,6 +5,7 @@ import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentCo
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
+import { stripCronWeekdayAnchorBlock } from '../../../common/cronWeekdayAnchor';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
@@ -126,6 +127,30 @@ function shouldRewriteAsTimeout(
     durationMs: evidence.durationMs,
     timeoutSeconds: evidence.timeoutSeconds,
   });
+}
+
+/**
+ * 运行详情弹窗是否要去拉会话内容（RunSessionModal.loadSession 的闸门）。
+ *
+ * 两个来源全部缺席时不必拉 —— 本地无 id 可查、也没有 sessionKey 可去引擎解析，
+ * 拉也是空转，最后只会把「会话记录同步失败，请稍后重试」端给用户（2026-11-12
+ * 测试反馈：没有会话的时候别展示同步失败，本来就没数据，加载也是失败）。
+ *
+ * 失败 / 跳过的 run 也不必拉 —— 这两类轮次**没有**「跑成功对应的一段会话」：
+ * 要么根本没进模型（预检跳过）、要么被退出/重启打断，正文本来就不存在。用户
+ * 口径（2026-11-12）：「定时任务报错的时候，只展示报错信息」。报错由弹窗顶部
+ * 错误行承担（与运行历史列表行同函数同参数），正文区留空。
+ *
+ * 成功轮维持原逻辑：照常加载会话、按 run 切片渲染。
+ */
+export function shouldLoadRunSessionContent(input: {
+  runStatus?: string | null;
+  sessionId?: string | null;
+  sessionKey?: string | null;
+}): boolean {
+  if (input.runStatus === 'error' || input.runStatus === 'skipped') return false;
+  // 纯空白与缺席同视：引擎回填的空串会让 getSession('') / resolveSession 白跑一趟。
+  return Boolean(input.sessionId?.trim() || input.sessionKey?.trim());
 }
 
 export function formatScheduledTaskLastError(
@@ -575,14 +600,21 @@ export function isEngineInternalSessionKey(sessionKey: string | null | undefined
  * 工作区每日记录块（isolated 任务才注入，见 src/common/cronWorkspaceMemory.ts）
  * 排在历轮回灌块之后，里面是用户的日记原文 —— 必须剥，且必须**先**剥：历轮回灌
  * 块的兜底锚是「文末」，它会先把后面的内容整段吞掉，之后就找不到记录块的头了。
+ *
+ * 日期星期对照表（2026-11-10 引擎新加的中文锚表，见 src/common/cronWeekdayAnchor.ts）
+ * 紧跟 Current time 行之后，剥离清单当时没同步 —— 2026-11-11 用户在运行视图里
+ * 看到 user 气泡顶着 30 行日期表。它以行形态为锚，插在时间行剥离之后即可，
+ * 顺序上与历轮回灌/工作区记忆互不依赖。
  */
 export function stripCronMetadataPrefix(text: string): string {
   return stripCronRecentRunHistoryBlock(
     stripCronWorkspaceMemoryBlock(
       stripCronUnattendedPreamble(
-        stripCronCurrentConversationBlock(
-          text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
-        ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        stripCronWeekdayAnchorBlock(
+          stripCronCurrentConversationBlock(
+            text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, ''),
+          ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+        ),
       ),
     ),
   )

@@ -26,6 +26,12 @@ export const AppQuitRequestVerdict = {
 export type AppQuitRequestVerdict =
   typeof AppQuitRequestVerdict[keyof typeof AppQuitRequestVerdict];
 
+/** finishPrompt 的结果来源（归因口径，见其注释）。 */
+export type AppQuitPromptSource =
+  | 'user-confirmed'
+  | 'armed-bypass'
+  | 'user-cancelled';
+
 /** Indexes into the message box `buttons` array. */
 export const APP_QUIT_CONFIRM_BUTTON_INDEX = 0;
 export const APP_QUIT_CANCEL_BUTTON_INDEX = 1;
@@ -62,16 +68,27 @@ export class AppQuitConfirmationGate {
   }
 
   /**
-   * Close the prompt with the user's answer and report whether to quit: the
-   * user's choice, or `true` when a programmatic quit (update install,
-   * relaunch) arrived while the prompt was open — that flow has already
-   * launched its installer or restart and is waiting for the exit.
+   * Close the prompt with the user's answer and report the outcome.
+   * `proceed` 为 true 的来源必须可区分（归因口径，2026-11-11 W1-1 复核修正）：
+   *   - `user-confirmed`：用户在弹窗点了退出；
+   *   - `armed-bypass`：弹窗开着时来了程序化退出（quitAppWithoutConfirmation
+   *     先 armBypass 再 app.quit()，resolveQuitRequest 因 promptOpen 返回 Ignore
+   *     不消费 bypass，留到这里）——用户可能点了取消，但退出是既定事实，
+   *     归因不能记到「用户确认」头上；
+   *   - `user-cancelled`：用户点了取消且无程序化退出插队 → proceed false。
+   * 弹窗自身出错的情况调用方才知道（它持有 catch），由调用方另行打标。
    */
-  finishPrompt(userConfirmed: boolean): boolean {
+  finishPrompt(userConfirmed: boolean): { proceed: boolean; source: AppQuitPromptSource } {
     this.promptOpen = false;
     const bypassArmed = this.bypassArmed;
     this.bypassArmed = false;
-    return userConfirmed || bypassArmed;
+    if (userConfirmed) {
+      return { proceed: true, source: 'user-confirmed' };
+    }
+    if (bypassArmed) {
+      return { proceed: true, source: 'armed-bypass' };
+    }
+    return { proceed: false, source: 'user-cancelled' };
   }
 
   isPromptOpen(): boolean {

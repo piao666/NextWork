@@ -5,12 +5,7 @@ import {
   releaseLocalCronRunReceiptOwnership,
 } from "../store/run-receipt-store.js";
 import type { CronJob } from "../types.js";
-import {
-  DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
-  isJobEnabled,
-  recomputeJobNextRunAtMs,
-  resolveJobErrorBackoffUntilMs,
-} from "./jobs-scheduling.js";
+import { isJobEnabled, recomputeJobNextRunAtMs } from "./jobs-scheduling.js";
 import { locked } from "./locked.js";
 import {
   cleanupQueuedCronRunReservations,
@@ -35,54 +30,8 @@ import {
 } from "./timer-execution-timeout.js";
 import { maybeNotifyIsolatedAgentSetupTimeout } from "./timer-notifications.js";
 import { createCompletedCronRunOutcomeDrain } from "./timer-outcome-finalization.js";
-import { collectRunnableJobs, hasMissedCronSlotSinceLastRun } from "./timer-runnable.js";
+import { collectRunnableJobs } from "./timer-runnable.js";
 import { resolveNextRunAtMsOrDisable } from "./timer-trigger.js";
-
-function deferPendingBackoffMissedCronSlots(
-  state: CronServiceState,
-  nowMs: number,
-  opts?: { skipJobIds?: ReadonlySet<string> },
-): boolean {
-  if (!state.store) {
-    return false;
-  }
-  const committedJobs = commitCronRuntimeRows({
-    state,
-    jobIds: state.store.jobs.map((job) => job.id),
-    operationLabel: "cron.startup-backoff",
-    mutate: ({ jobs }) => {
-      const committed: CronJob[] = [];
-      for (const job of jobs.values()) {
-        if (
-          !isJobEnabled(job) ||
-          job.schedule.kind !== "cron" ||
-          opts?.skipJobIds?.has(job.id) ||
-          typeof job.state.queuedAtMs === "number" ||
-          typeof job.state.runningAtMs === "number"
-        ) {
-          continue;
-        }
-        const backoffUntilMs = resolveJobErrorBackoffUntilMs(
-          job,
-          DEFAULT_ERROR_BACKOFF_SCHEDULE_MS,
-        );
-        if (
-          backoffUntilMs === undefined ||
-          nowMs >= backoffUntilMs ||
-          !hasMissedCronSlotSinceLastRun(job, nowMs) ||
-          job.state.nextRunAtMs === backoffUntilMs
-        ) {
-          continue;
-        }
-        job.state.nextRunAtMs = backoffUntilMs;
-        committed.push(job);
-      }
-      return { upsertJobIds: committed.map((job) => job.id), value: committed };
-    },
-  });
-  applyCronRuntimeRowsToState(state, committedJobs);
-  return committedJobs.length > 0;
-}
 
 function fastForwardMissedRecurringJobs(
   state: CronServiceState,
@@ -344,9 +293,12 @@ async function planStartupCatchup(
         skipJobIds = new Set([...(skipJobIds ?? []), ...fastForwardedJobIds]);
       }
     }
-    deferPendingBackoffMissedCronSlots(state, now, {
-      skipJobIds,
-    });
+    // No startup error-backoff deferral. Retries and scheduled occurrences are
+    // independent timelines, and `nextRunAtMs` already holds whichever fires
+    // first; rewriting a due natural slot to the backoff floor on startup would
+    // re-introduce the starvation this model exists to remove (a 10-minute job
+    // would wait out the whole retry chain). Overdue slots are still subject to
+    // the ordinary catch-up limits below.
     const missed = collectRunnableJobs(state, now, {
       skipJobIds,
       skipAtIfAlreadyRan: true,

@@ -819,7 +819,7 @@ const MANAGED_SUBAGENT_DELEGATION_PROMPT = [
   '- Pass `agentId` on every `sessions_spawn` call, using an id `agents_list` returns — check that list before the first spawn of a turn. A session that limits which agents may be used rejects a spawn that omits it, and `label` / `taskName` are display names that cannot stand in for an id.',
   '- While children run, do only non-overlapping work — never do a child\'s job.',
   '- Use hidden children (the default) for internal legwork; use `visible=true` only when the user should follow that child or it owns its own deliverable.',
-  '- Collect every child\'s terminal result (`sessions_resume` / `sessions_read`) before summarizing the task. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
+  '- Collect every child\'s terminal result (`sessions_history`) before summarizing the task. Completion events deliver a bounded excerpt; when one ends with `[child result truncated…]`, read that child session via `sessions_history` for the full reply first — never summarize from a truncated child result. Do not spawn the same step twice; a child result that misses the step\'s success criteria is a failed step, not a success. Sub-agents are leaves and cannot spawn further children.',
   '- The plan decides when the task is done, not the children. A spawn result of `accepted` means the child has merely started, and a completion event that covers only part of the plan is not the end of the task: until every planned step has a verified result or is explicitly reported as failed, dispatch whatever is still unspawned and `sessions_yield` again — never write the user-facing final answer, and never list delivered artifacts you have not read.',
   '- When a child or a tool reports failure, read the failure text before acting on it: fix the prerequisite it names, re-acquire anything it reports as stale, or take an allowed alternative. Never replay the same call with the same arguments — when the same failure comes back again, change approach instead of retrying.',
   '- A `[system]` note saying a tool has returned the same failure N times in a row is a fact about this turn, not a new request from the user: take one of the routes it names instead of issuing that call again.',
@@ -959,6 +959,7 @@ const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
   '- **先在正确的通道里找能力，找不到就停**：`dingtalk_list_servers` 只枚举 mcp-gw 网关暴露的能力（消息、通讯录、待办、日程、文档、审批等）。**考勤、打卡、工时、听记这类「钉钉工作台」能力由本机的钉钉工作台命令行工具提供，不在这个网关里**——用 `dingtalk_list_servers` 带「考勤」之类的关键词查询返回空，就是「没有」，不是「换个词再找找」。此时禁止反复换关键词重列目录、禁止改用浏览器或桌面自动化去凑，直接如实告诉用户：本机缺少钉钉工作台命令行工具，请到「连接器」页点钉钉卡片的「连接」，安装并授权后即可使用；同时给出你确实能做的替代方案（如果有）。（2026-09-27 实测事故：用户问「查询下9月24日的考勤」，模型先在钉钉目录里找不到考勤工具，随后把整份 20KB+ 的工具目录反复灌进上下文，打转 447 秒直到引擎停滞看门狗介入，最后被兜底终结器代写了一句「让我尝试通过浏览器直接访问钉钉考勤页面」的空头承诺，界面却显示「已完成」。）',
   '- **工具目录查两遍就够**：同一个能力最多查两次（一次全量、一次带关键词）。两遍都没有就说明网关没有这个能力——如实告诉用户缺什么，不要继续换关键词、换 server、换工具名反复试，更不要用 exec 去翻本地技能文档碰运气。查到的目录被截断时如实说明「目录被截断」，不得据此判断功能缺失。',
   '- 考勤、工时、打卡、统计这类按日期汇总的查询必须逐日勾稽：覆盖查询范围内的每一天，某天无记录、接口报错、不在考勤组或休息日等缺数据情况单独一行说明，不得静默跳过让用户以为那天没有数据。加班时长、工时这类结论必须由工具返回的原始数据得出，并在回执里列出所依据的日期范围与原始数值，不得凭印象给一个数。',
+  '- **查本人数据先取身份、取不到再问**：查询当前登录用户自己的钉钉数据（考勤、打卡、待办、日程等）需要姓名或 userId 时，**必须先从确定性来源取**——`dingtalk_list_servers` 返回顶部的「当前钉钉账号：姓名（公司）」行，或本轮已拿到的工具返回（搜索结果、目录缓存）。身份已经在上下文里却再用 ask_user 反问「请提供您的姓名」属于无效打断（实测事故：查本人 10 月考勤，先问姓名，list_servers 顶部本来就写着当前账号）。只有确定性来源确实取不到（调用了但返回空、身份行缺失）才用 ask_user 问，且问时说明已尝试的途径；查**别人**且上下文无对方身份时同此办理。技能文档里写「Get user\'s name」之类占位步骤时，同样先走确定性来源，技能没写来源不等于要问用户。',
   '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
 ].join('\n');
 
@@ -2930,6 +2931,61 @@ export class OpenClawConfigSync {
     return minor >= 8;
   }
 
+  /**
+   * Whether the resolved engine runtime's config schema actually recognises
+   * `cron.runRetentionDays` — the capability gate for writing that key.
+   *
+   * Version numbers can NOT gate this: the key landed in engine commit 05cbdc71e
+   * (2026-10-21, ST-T110) while the engine version string stayed `2026.8.1`,
+   * and runtime bundles built from other branches after that date also lack it
+   * (2026-11-03 incident: main-line bundle overwriting this branch's vendor
+   * runtime). The only honest signal is the runtime's own build artifact:
+   * the zod schema compiles the literal `runRetentionDays` into
+   * `gateway-bundle.mjs`, so a byte search there tells us whether THIS runtime
+   * accepts the key. Fails closed (no key on doubt) — a 7-day default is a
+   * recoverable nuisance, an exit-78 dead gateway is not.
+   */
+  private runRetentionSupportCache = new Map<string, boolean>();
+
+  private engineSupportsRunRetentionDays(): boolean {
+    let root: string | null = null;
+    try {
+      root = this.engineManager.getRuntimeRoot();
+    } catch {
+      return false;
+    }
+    if (!root) {
+      return false;
+    }
+
+    // Cache by root + bundle mtime so an in-place vendor rebuild (dev flow)
+    // is re-evaluated without restarting the app.
+    const bundlePath = path.join(root, 'gateway-bundle.mjs');
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(bundlePath).mtimeMs;
+    } catch {
+      // No bundle entry (pre-bundle runtimes) — cannot attest the key; fail closed.
+      return false;
+    }
+    const cacheKey = `${root}\u0000${mtimeMs}`;
+    const cached = this.runRetentionSupportCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let supported = false;
+    try {
+      // ASCII literal → raw byte search, no utf8 decode of the ~32MB bundle.
+      const bundle = fs.readFileSync(bundlePath);
+      supported = bundle.indexOf('runRetentionDays') !== -1;
+    } catch {
+      supported = false;
+    }
+    this.runRetentionSupportCache.set(cacheKey, supported);
+    return supported;
+  }
+
   private buildSessionConfig(): Record<string, unknown> {
     const policy = this.getOpenClawSessionPolicy?.() ?? {
       keepAlive: OpenClawSessionKeepAlive.ThirtyDays,
@@ -3660,7 +3716,15 @@ export class OpenClawConfigSync {
         sessionRetention: '7d',
         // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
         // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
-        runRetentionDays: 90,
+        //
+        // ⚠️ 2026-11-09 fengyan 机（dev 包 + 旧 schema 引擎）：此键是 2026-10-21 P1B
+        // 引擎补丁才引入的（CronConfig.runRetentionDays + zod schema），usesOpenClaw831
+        // 判据只认「2026.8+」，早于 10-21 构建的 2026.8.x runtime 不认这个键 ⇒ 引擎
+        // config 校验直接 exit 78「Unrecognized key: runRetentionDays」——界面报
+        // 「引擎配置无效，网关启动已停止」，一键修复无效（修完 config sync 又写回）。
+        // 处置照抄上面 skipMissedJobs 的分流模式：只有引擎 build-info 落在补丁之后
+        // 才发键；判不到版本时宁可不发（引擎默认 7 天），不能把网关打死。
+        ...(this.engineSupportsRunRetentionDays() ? { runRetentionDays: 90 } : {}),
       },
       ...((() => {
         // Remove legacy package/directory ids from plugin entries.  OpenClaw
@@ -5574,6 +5638,20 @@ export class OpenClawConfigSync {
           mergedConfig.agents = existing.agents;
           console.log(
             '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
+          );
+        }
+        // Preserve the IM channels section (dingtalk/weixin accounts with their
+        // ${LOBSTER_*} credential placeholders). Channel accounts are app-local
+        // IM config — they do not depend on the server login, and their env vars
+        // stay injected (same rationale as the plugins preservation above).
+        // 2026-11-09 incident: dropping `channels` on logout left the gateway
+        // with no dingtalk account after the post-logout restart, and every
+        // cron delivery failed with "Invalid DingtalkConfig: clientId is
+        // required" until a full re-sync + gateway restart happened to line up.
+        if (existing.channels) {
+          mergedConfig.channels = existing.channels;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing channels section (IM accounts kept across a model-less sync)',
           );
         }
         // existing.models is intentionally NOT preserved — it references

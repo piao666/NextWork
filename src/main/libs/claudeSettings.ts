@@ -88,6 +88,27 @@ export type ServerModelMetadata = {
   modelType?: number;
   group?: string;
   sortOrder?: number;
+  /**
+   * 模型评分（2026-11-09 后端在 /api/platform/modellist 新增，共 9 个字段：
+   * 1 个综合分 + 8 个维度分，来自 model_type_mapping 表，运营改表即时生效）。
+   *
+   * 字段 → 意图路由维度的映射见 intentModelRouting.ts 的 SERVER_SCORE_DIMENSION_KEYS：
+   * score=综合（BenchAlign 加权），scoreAg/scoreCo/scoreRe/scoreMm/scoreKn/scoreMl/
+   * scoreIf/scoreMa = 智能体/编程/推理/多模态/知识/多语言/指令遵循/数学。
+   *
+   * ⚠️ null 语义是「未核实」，映射层已归一成 undefined —— 消费方判空即可，
+   * **绝不能当 0 分**（对接文档《模型评分字段-前端对接文档.md》§4.1/4.3）。
+   * 两套分数量纲不同（综合分≠维度分加权可推导），别混排。
+   */
+  score?: number;
+  scoreAg?: number;
+  scoreCo?: number;
+  scoreRe?: number;
+  scoreMm?: number;
+  scoreKn?: number;
+  scoreMl?: number;
+  scoreIf?: number;
+  scoreMa?: number;
 };
 
 type CachedServerModelMetadata = Omit<ServerModelMetadata, 'modelId'> & {
@@ -217,6 +238,15 @@ const serializeServerModelMetadata = (
       modelType: model.modelType,
       group: model.group,
       sortOrder: model.sortOrder,
+      score: model.score,
+      scoreAg: model.scoreAg,
+      scoreCo: model.scoreCo,
+      scoreRe: model.scoreRe,
+      scoreMm: model.scoreMm,
+      scoreKn: model.scoreKn,
+      scoreMl: model.scoreMl,
+      scoreIf: model.scoreIf,
+      scoreMa: model.scoreMa,
     }))
     .sort((a, b) => a.modelId.localeCompare(b.modelId)),
 );
@@ -244,6 +274,15 @@ const getComparableServerModelMetadata = (
   modelType: meta.modelType,
   group: meta.group,
   sortOrder: meta.sortOrder,
+  score: meta.score,
+  scoreAg: meta.scoreAg,
+  scoreCo: meta.scoreCo,
+  scoreRe: meta.scoreRe,
+  scoreMm: meta.scoreMm,
+  scoreKn: meta.scoreKn,
+  scoreMl: meta.scoreMl,
+  scoreIf: meta.scoreIf,
+  scoreMa: meta.scoreMa,
 }));
 
 export function updateServerModelMetadata(models: ServerModelMetadataInput[]): boolean {
@@ -300,6 +339,15 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
       modelType: model.modelType,
       group: model.group,
       sortOrder: model.sortOrder,
+      score: model.score,
+      scoreAg: model.scoreAg,
+      scoreCo: model.scoreCo,
+      scoreRe: model.scoreRe,
+      scoreMm: model.scoreMm,
+      scoreKn: model.scoreKn,
+      scoreMl: model.scoreMl,
+      scoreIf: model.scoreIf,
+      scoreMa: model.scoreMa,
     });
   }
   const defaultImageModel = models.find(m => m.isDefaultImage === 1);
@@ -346,6 +394,20 @@ export function getAllServerModelMetadata(): ServerModelMetadata[] {
     modelType: meta.modelType,
     group: meta.group,
     sortOrder: meta.sortOrder,
+    // 模型评分（2026-11-12 补）：这 9 个字段此前只在 getServerModelMetadata
+    // 单条查询里透传，本函数（**意图路由 provider 唯一的数据源**，见 main.ts 的
+    // setModelRoutingCatalogProvider）漏了，导致 resolveModelDimensionScore 连
+    // composite 回落都拿不到 → 维度链恒等、按任务类型选模型整条链路不生效。
+    // 与 serializeServerModelMetadata / getComparableServerModelMetadata 保持同款。
+    score: meta.score,
+    scoreAg: meta.scoreAg,
+    scoreCo: meta.scoreCo,
+    scoreRe: meta.scoreRe,
+    scoreMm: meta.scoreMm,
+    scoreKn: meta.scoreKn,
+    scoreMl: meta.scoreMl,
+    scoreIf: meta.scoreIf,
+    scoreMa: meta.scoreMa,
   }));
 }
 
@@ -372,6 +434,15 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
     explicitContextCache: metadata.explicitContextCache,
     group: metadata.group,
     sortOrder: metadata.sortOrder,
+    score: metadata.score,
+    scoreAg: metadata.scoreAg,
+    scoreCo: metadata.scoreCo,
+    scoreRe: metadata.scoreRe,
+    scoreMm: metadata.scoreMm,
+    scoreKn: metadata.scoreKn,
+    scoreMl: metadata.scoreMl,
+    scoreIf: metadata.scoreIf,
+    scoreMa: metadata.scoreMa,
   };
 }
 

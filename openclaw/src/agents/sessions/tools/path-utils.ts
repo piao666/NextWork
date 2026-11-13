@@ -3,7 +3,7 @@
  *
  * Expands user/file URL inputs and resolves read/write paths against the active cwd with macOS filename variants.
  */
-import { basename, isAbsolute, resolve as resolvePath } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHomePrefix, resolveOsHomeDir } from "../../../infra/home-dir.js";
 
@@ -47,12 +47,72 @@ function expandPath(filePath: string): string {
 }
 
 /**
+ * Resolve a path relative to the given cwd WITHOUT the LobsterAI legacy-home
+ * redirect. Exported for callers that need to detect whether resolveToCwd
+ * redirected (the write tool reports the redirected path only then).
+ */
+export function resolveToCwdLiteral(filePath: string, cwd: string): string {
+  const expanded = expandPath(filePath);
+  return isAbsolute(expanded) ? expanded : resolvePath(cwd, expanded);
+}
+
+/**
  * Resolve a path relative to the given cwd.
  * Handles ~ expansion and absolute paths.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-  const expanded = expandPath(filePath);
-  return isAbsolute(expanded) ? expanded : resolvePath(cwd, expanded);
+  return redirectLegacyHomePath(resolveToCwdLiteral(filePath, cwd));
+}
+
+/**
+ * LobsterAI: rewrite absolute paths that fall inside the retired legacy
+ * engine home into the live engine home.
+ *
+ * The desktop app gives each runtime generation its own home
+ * (`OPENCLAW_HOME=<userData>/openclaw-8.1`) and adopts the 6.1-era shared
+ * dir (`<userData>/openclaw`) once at startup (openclawLegacyHomeAdoption).
+ * Long-lived IM sessions keep tool-call history from before that switch, and
+ * models copy those absolute paths verbatim — `write memory/2026-11-09.md`
+ * became `/…/NextWorkTest/openclaw/state/workspace-main/memory/2026-11-09.md`
+ * in the 2026-11-10 field diagnosis. The write tool's recursive mkdir then
+ * silently revives the dead tree while every reader (cron workspace-memory
+ * injection, skills, state) reads the live one: the daily note landed in the
+ * dead tree, the cron weekly draft could not see it, and the weekly report
+ * shipped the previous week. Redirecting here covers every session file tool
+ * that resolves through resolveToCwd (read, write, edit, find, grep, ls) and
+ * keeps reads and writes on the same tree.
+ *
+ * Only the desktop app sets OPENCLAW_HOME to a versioned home; when unset
+ * (upstream CLI usage) this is a pass-through. A custom base dir that already
+ * points at the legacy name is likewise a pass-through.
+ */
+export function redirectLegacyHomePath(
+  absolutePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const home = env.OPENCLAW_HOME;
+  if (!home || !isAbsolute(home)) {
+    return absolutePath;
+  }
+  const live = resolvePath(home);
+  const legacy = resolvePath(dirname(live), "openclaw");
+  if (legacy === live || !isAbsolute(absolutePath)) {
+    return absolutePath;
+  }
+  // Prefix compare is equality on `legacy + sep`, so the live home itself
+  // (`openclaw-8.1`) never matches (its next separator position differs) and
+  // the matched length is exact for the suffix slice below.
+  const prefix = legacy + sep;
+  const target = resolvePath(absolutePath);
+  const candidate = target.slice(0, prefix.length);
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const matchesPrefix = caseInsensitive
+    ? candidate.toLowerCase() === prefix.toLowerCase()
+    : candidate === prefix;
+  if (!matchesPrefix) {
+    return absolutePath;
+  }
+  return join(live, target.slice(prefix.length));
 }
 
 function collectReadPathVariants(filePath: string, includeNfd: boolean): string[] {

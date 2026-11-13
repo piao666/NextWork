@@ -69,16 +69,16 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   return (
     <div
       data-skin-app-titlebar="true"
-      className="draggable relative flex h-12 shrink-0 items-center justify-end bg-surface-raised px-3 py-3"
+      className="draggable relative flex h-16 shrink-0 items-center justify-end bg-surface-raised px-3"
     >
         <div
           data-skin-app-titlebar-sidebar="true"
-          className={`absolute left-0 top-0 z-10 flex h-[92px] shrink-0 ${
-          isSidebarCollapsed ? 'items-start gap-1 pl-5 pt-5' : 'flex-col bg-[var(--sidebar-background)] px-5 pt-5'
+          className={`absolute left-0 top-0 z-10 flex shrink-0 ${
+          isSidebarCollapsed ? 'h-16 items-center gap-1 pl-5' : 'h-[102px] flex-col bg-[var(--sidebar-background)] px-5'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
       >
-        <div className="flex h-4 w-full shrink-0 items-center justify-end">
+        <div className="flex h-16 w-full shrink-0 items-center justify-end">
           {(onToggleSidebar || onNewChat || updateBadge) && (
             <div className="non-draggable flex shrink-0 items-center gap-2">
               <div className="flex shrink-0 items-center gap-4">
@@ -87,7 +87,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
                   <button
                     type="button"
                     onClick={onToggleSidebar}
-                    className="inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    className="sidebar-utility-button -m-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                     aria-label={sidebarToggleLabel}
                     title={sidebarToggleLabel}
                   >
@@ -98,7 +98,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
                   <button
                     type="button"
                     onClick={handleSearchClick}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    className="sidebar-utility-button -m-1.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                     aria-label={i18nService.t('search')}
                     title={i18nService.t('search')}
                   >
@@ -121,7 +121,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
           )}
         </div>
         {!isSidebarCollapsed && (
-          <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch">
+          <div className="flex h-[38px] min-w-0 flex-col gap-1 self-stretch">
             <span
               className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
               title={systemName ?? undefined}

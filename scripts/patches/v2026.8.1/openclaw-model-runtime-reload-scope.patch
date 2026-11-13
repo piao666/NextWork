@@ -1,0 +1,270 @@
+diff --git a/src/agents/prepared-model-runtime.refresh-scope.ts b/src/agents/prepared-model-runtime.refresh-scope.ts
+index b9ba5c146..94d8eadbb 100644
+--- a/src/agents/prepared-model-runtime.refresh-scope.ts
++++ b/src/agents/prepared-model-runtime.refresh-scope.ts
+@@ -112,7 +112,16 @@ export function updateOwnersForScopedRefresh(
+   }
+ }
+ 
+-/** Keeps a requested scope only when every retained owner has identical prepared dependencies. */
++/** Keeps a requested scope only when every retained owner has identical prepared dependencies.
++ *
++ * An owner invalidated by an earlier (now superseded) publication — `needsRefresh`
++ * still set — is adopted into the returned scope instead of degrading it to a full
++ * refresh: every refresh request bumps `refreshRequestEpoch`, so the earlier
++ * publication's queued rebuild is skipped and this latest publication is the only
++ * one left able to rebuild it. Degrading to a full refresh here would supersede
++ * every published generation — killing unrelated in-flight turns — exactly to
++ * rebuild owners a scoped rebuild would have covered.
++ */
+ export function resolveSafeRefreshAgentIds(
+   config: OpenClawConfig,
+   options: PreparedModelRuntimeRefreshOptions,
+@@ -122,6 +131,7 @@ export function resolveSafeRefreshAgentIds(
+   if (!requested) {
+     return undefined;
+   }
++  const resolved = new Set(requested);
+   const inputs = new Map(
+     listConfiguredRefreshInputs(config, options, owners).flatMap((input) =>
+       input.agentId ? [[input.agentId, input] as const] : [],
+@@ -135,11 +145,16 @@ export function resolveSafeRefreshAgentIds(
+     ) {
+       continue;
+     }
++    if (owner.needsRefresh) {
++      // The invalidated owner's rebuild was orphaned by a superseded publication;
++      // this publication adopts it (a missing input retires the owner instead).
++      resolved.add(owner.input.agentId);
++      continue;
++    }
+     const input = inputs.get(owner.input.agentId);
+     if (
+       !input ||
+       !owner.snapshot ||
+-      owner.needsRefresh ||
+       owner.catalogMode !== (options.catalogMode ?? "live") ||
+       (options.pluginMetadataSnapshot &&
+         owner.snapshot.metadataSnapshot !== options.pluginMetadataSnapshot) ||
+@@ -148,5 +163,5 @@ export function resolveSafeRefreshAgentIds(
+       return undefined;
+     }
+   }
+-  return requested;
++  return resolved;
+ }
+diff --git a/src/agents/prepared-model-runtime.scoped-refresh.test.ts b/src/agents/prepared-model-runtime.scoped-refresh.test.ts
+index bbe62af73..4ae759e8c 100644
+--- a/src/agents/prepared-model-runtime.scoped-refresh.test.ts
++++ b/src/agents/prepared-model-runtime.scoped-refresh.test.ts
+@@ -14,6 +14,7 @@ import {
+ import { getPreparedModelRuntimeAuthStore } from "./prepared-model-runtime-auth.js";
+ import {
+   getPreparedModelRuntimeSnapshot,
++  markPreparedModelRuntimeSnapshotsStale,
+   refreshPreparedModelRuntimeSnapshots,
+ } from "./prepared-model-runtime.js";
+ 
+@@ -171,6 +172,72 @@ describe("prepared model runtime scoped refresh", () => {
+       }),
+     ).toMatchObject({ agentId: "pro", config: nextConfig });
+   });
++
++  // 2026-11-02 field incident: a second config write (sessionStore-only churn)
++  // landed while the first reload's scoped rebuild was still in flight, so an
++  // out-of-scope owner sat at needsRefresh. The empty requested scope must not
++  // degrade to a full refresh there — full invalidation is what superseded
++  // every in-flight turn's plugin generation.
++  it("keeps an empty scope when an out-of-scope owner is mid-rebuild", async () => {
++    mocks.configuredAgentIds = ["pro", "free"];
++    const initialConfig = {
++      agents: {
++        defaults: { model: "openai/gpt-5.5" },
++        entries: { pro: {}, free: {} },
++      },
++    } satisfies OpenClawConfig;
++    const firstReloadConfig = {
++      agents: {
++        defaults: { model: "openai/gpt-5.5" },
++        entries: { pro: {}, free: { model: "openai/gpt-5.6" } },
++      },
++    } satisfies OpenClawConfig;
++    const churnedConfig = {
++      agents: {
++        defaults: { model: "openai/gpt-5.5", sessionStore: { agentId: "pro" } },
++        entries: { pro: {}, free: { model: "openai/gpt-5.6" } },
++      },
++    } satisfies OpenClawConfig;
++    const buildCounts: number[] = [];
++    const onBuildStats = (stats: { agentCount: number }) => {
++      if (stats.agentCount > 0) buildCounts.push(stats.agentCount);
++    };
++
++    await refreshPreparedModelRuntimeSnapshots(initialConfig, {
++      gatewayLifecycle: true,
++      onBuildStats,
++    });
++    // First reload: scoped rebuild of `free` is in flight (its owner is staled
++    // and its publication is queued, not yet completed).
++    const firstReload = refreshPreparedModelRuntimeSnapshots(firstReloadConfig, {
++      gatewayLifecycle: true,
++      agentIds: new Set(["free"]),
++      onBuildStats,
++    });
++    // Second write only churns model-runtime-irrelevant paths and evaluates its
++    // scope synchronously while the first rebuild is still pending.
++    const churnReload = refreshPreparedModelRuntimeSnapshots(churnedConfig, {
++      gatewayLifecycle: true,
++      agentIds: new Set([]),
++      onBuildStats,
++    });
++    await Promise.all([firstReload, churnReload]);
++
++    // No full rebuild: initial(2) + scoped free(1). A degrade would have
++    // rebuilt both agents ([2, 2]) and superseded every lease.
++    expect(buildCounts).toEqual([2, 1]);
++    // The retained owner's config stamp still advanced, so strict catalog
++    // readers accept the new config identity without a new generation.
++    expect(
++      getPreparedModelRuntimeSnapshot({
++        config: churnedConfig,
++        agentId: "pro",
++        agentDir: state.agentDir("pro"),
++        inheritedAuthDir: state.agentDir("default"),
++        workspaceDir: "/tmp/workspace-pro",
++      }),
++    ).toMatchObject({ agentId: "pro", config: churnedConfig });
++  });
+ });
+ 
+ afterEach(async ({ task }) => {
+diff --git a/src/gateway/server-reload-model-runtime-scope.test.ts b/src/gateway/server-reload-model-runtime-scope.test.ts
+index 6e407237d..c75bdeb9d 100644
+--- a/src/gateway/server-reload-model-runtime-scope.test.ts
++++ b/src/gateway/server-reload-model-runtime-scope.test.ts
+@@ -21,4 +21,62 @@ describe("prepared model runtime reload scope", () => {
+   ])("falls back to full refresh for an unbounded path set: %j", (paths) => {
+     expect(resolveReloadAgentIds(paths)).toBeUndefined();
+   });
++
++  // 2026-11-02 field incidents (NextWork twin publication): a config write that
++  // touches only model-runtime-irrelevant paths must resolve to a scoped
++  // refresh, never a full one. A full refresh superseded every published
++  // plugin generation and failed unrelated in-flight turns with
++  // "prepared model runtime plugin generation was superseded".
++  it.each([
++    // 11:29:20 reload — sessionStore-only write (app↔engine ownership churn).
++    [["agents.defaults.sessionStore"]],
++    [["agents.defaults.sessionStore.agentId"]],
++    // 11:29:14 reload — a new twin entry beside the sessionStore churn.
++    [
++      [
++        "agents.defaults.sessionStore",
++        "agents.entries.twin-f137a53c-7f89-45b9-bc03-0bae88c10eb4",
++      ],
++    ],
++    // 20:49:51 reload — twin entry + its distilled skill entry + sessionStore.
++    [
++      [
++        "agents.defaults.sessionStore",
++        "agents.entries.twin-3427aa99-d903-484a-b30d-d9d8faf81730",
++        "skills.entries.distilled-twin-3427aa99-d903-484a-b30d-d9d8faf81730-skill-01",
++      ],
++    ],
++    [["skills.entries.distilled-twin-x-skill-01"], ["session.store"], ["meta"]],
++  ])(
++    "keeps model-runtime-irrelevant paths out of the full-refresh trigger: %j",
++    (paths) => {
++      const scope = resolveReloadAgentIds(paths as string[]);
++      expect(scope).toBeDefined();
++      // Entry-local changes scope to their agents; irrelevant-only changes
++      // resolve to an empty scope (stamp-advance refresh, nothing superseded).
++      expect(scope!.size).toBeLessThanOrEqual(1);
++    },
++  );
++
++  it("resolves an empty scope when every changed path is model-runtime-irrelevant", () => {
++    expect(resolveReloadAgentIds(["agents.defaults.sessionStore", "skills.entries.x"])).toEqual(
++      new Set(),
++    );
++  });
++
++  it("still scopes an irrelevant path beside agent-entry changes", () => {
++    expect(
++      resolveReloadAgentIds([
++        "agents.defaults.sessionStore",
++        "agents.entries.twin-a",
++        "skills.entries.anything",
++      ]),
++    ).toEqual(new Set(["twin-a"]));
++  });
++
++  it("still full-refreshes for model-runtime-relevant defaults", () => {
++    expect(resolveReloadAgentIds(["agents.defaults.model.primary"])).toBeUndefined();
++    expect(resolveReloadAgentIds(["agents.defaults.sandbox.mode"])).toBeUndefined();
++    expect(resolveReloadAgentIds(["models.providers.openai.apiKey"])).toBeUndefined();
++  });
+ });
+diff --git a/src/gateway/server-reload-model-runtime-scope.ts b/src/gateway/server-reload-model-runtime-scope.ts
+index 037ba9af8..39521680b 100644
+--- a/src/gateway/server-reload-model-runtime-scope.ts
++++ b/src/gateway/server-reload-model-runtime-scope.ts
+@@ -3,7 +3,39 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+ import { normalizeAgentId } from "../routing/session-key.js";
+ 
+-/** Returns affected agent ids when every meaningful reload path is agent-entry-local. */
++/**
++ * Reload paths that never feed prepared model runtime owner identity.
++ *
++ * Each prefix maps to `kind: "none"` or to hooks/heartbeat-only hot actions in
++ * config-reload-plan.ts, and none of them participates in a prepared runtime
++ * owner key (agent id, agent dir, workspace, runtime plugin selections) or its
++ * catalog stamp. Treating them as ignorable keeps a config write that only
++ * touches these paths from superseding every in-flight run lease: full
++ * invalidation there is what turns the unrelated-running-turn failure
++ * `prepared model runtime plugin generation was superseded` into the visible
++ * "engine restarted, this turn was interrupted" error.
++ */
++const MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES: readonly string[] = [
++  "meta",
++  "skills",
++  "session",
++  "agents.defaults.sessionStore",
++  "agents.defaults.heartbeat",
++];
++
++function isModelRuntimeIrrelevantReloadPath(path: string): boolean {
++  return MODEL_RUNTIME_IRRELEVANT_PATH_PREFIXES.some(
++    (prefix) => path === prefix || path.startsWith(`${prefix}.`),
++  );
++}
++
++/** Returns affected agent ids when every meaningful reload path is agent-entry-local.
++ *
++ * An empty set means every changed path is model-runtime-irrelevant: callers
++ * forward it as a scoped refresh that only advances retained owners' config
++ * stamps, so no published generation (and therefore no in-flight turn lease)
++ * is superseded.
++ */
+ export function resolveReloadAgentIds(
+   changedPaths: readonly string[],
+ ): ReadonlySet<string> | undefined {
+@@ -12,7 +44,7 @@ export function resolveReloadAgentIds(
+   }
+   const agentIds = new Set<string>();
+   for (const path of changedPaths) {
+-    if (path === "meta" || path.startsWith("meta.")) {
++    if (isModelRuntimeIrrelevantReloadPath(path)) {
+       continue;
+     }
+     const match = /^agents\.entries\.([^.]+)(?:\.|$)/.exec(path);
+@@ -21,7 +53,7 @@ export function resolveReloadAgentIds(
+     }
+     agentIds.add(normalizeAgentId(match[1]));
+   }
+-  return agentIds.size > 0 ? agentIds : undefined;
++  return agentIds;
+ }
+ 
+ export function refreshModelRuntimeAfterHotReload(params: {

@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { ipcMain } from 'electron';
 
 import {
@@ -343,6 +346,141 @@ function resolveUnavailableAnnounceDelivery(
 }
 
 /**
+ * 微信换绑对账（2026-11-09 现场，任务 d8803219「儿歌分享」/ 用户 o9cq80xtk…）：
+ * 任务投递靶标钉着 accountId=55102068343e，18:58 用户在微信端重新扫码，引擎
+ * clearStaleAccountsForUserId 按同一 userId 删掉旧账号、只留新账号 373f6ccf…。
+ * 之后每轮 cron 直投都撞在死账号上：
+ *   sendWeixinOutbound: account not configured
+ *   → delivery-recovery 拒绝盲重放（send_attempt_started）
+ *   → 每轮新建的投递条目永久失败，微信端一条也收不到。
+ * 客户端不在引擎调度链路上，唯一可靠的修法是像钉钉机器人被删（BUG-008）一样
+ * 在「保存任务 / IM 配置变更 / 启动迁移」这几个时点把失效绑定对账掉。区别在于：
+ * 钉钉账号删了只能降级（mode→none），微信换绑是**同一个用户换了个 bot 账号**，
+ * to 没变，把 accountId 迁到当前账号即可原地救活。
+ *
+ * 判定铁证（与插件 resolveWeixinAccount 同一数据源，只读不猜）：
+ * - bound accountId 不在 `openclaw-weixin/accounts.json` 索引里（大小写不敏感，
+ *   与 IMStore.hasInstanceForAccountKey 同口径）= 账号已被换绑清理；
+ * - 目标账号按 userId 匹配 delivery.to（账号文件 accounts/{id}.json 的 userId）；
+ *   匹配不出且索引唯一时才用「唯一账号」兜底——多账号场景判不准就不动，
+ *   与降级同一取舍：改绑定是持久化的，误伤代价大于漏过。
+ *
+ * 返回修正后的 delivery（accountId 已换新）；账号活着 / 判不了 / 无可换目标
+ * 一律返回 null（调用方按原逻辑走）。
+ */
+function repairWeixinReboundDeliveryAccount(
+  delivery: ScheduledTaskDelivery | undefined,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getOpenClawEngineStateDir'>,
+): ScheduledTaskDelivery | null {
+  if (!delivery || delivery.mode !== STDeliveryMode.Announce) return null;
+  const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
+  if (!channel || PlatformRegistry.platformOfChannel(channel) !== 'weixin') return null;
+  const boundAccountId = typeof delivery.accountId === 'string' ? delivery.accountId.trim() : '';
+  if (!boundAccountId) return null;
+
+  const stateDir = deps.getOpenClawEngineStateDir?.();
+  if (!stateDir) return null;
+
+  const accountIds = readWeixinAccountIndex(stateDir);
+  // 索引读不到 = 引擎没起来或目录结构变了：判不了，不动。
+  if (!accountIds) return null;
+  const bound = boundAccountId.toLowerCase();
+  if (accountIds.some(id => id.trim().toLowerCase() === bound)) return null;
+
+  // 账号确实没了。未登录（索引为空）交给平台级降级/错误文案兜底，不在这猜。
+  if (accountIds.length === 0) return null;
+
+  const to = typeof delivery.to === 'string' ? delivery.to.trim() : '';
+  const matchedByUser = to
+    ? accountIds.filter(id => {
+      const userId = readWeixinAccountUserId(stateDir, id);
+      return userId != null && userId.toLowerCase() === to.toLowerCase();
+    })
+    : [];
+  if (matchedByUser.length === 1) {
+    return { ...delivery, accountId: matchedByUser[0] };
+  }
+  if (accountIds.length === 1) {
+    return { ...delivery, accountId: accountIds[0] };
+  }
+  // 多账号且 userId 匹配不出唯一目标：判不准，不动。
+  return null;
+}
+
+/** 读微信账号索引（QR 登录时写入）；读不到 / 形态不对返回 null（= 判不了）。 */
+function readWeixinAccountIndex(stateDir: string): string[] | null {
+  try {
+    const indexPath = path.join(stateDir, 'openclaw-weixin', 'accounts.json');
+    if (!fs.existsSync(indexPath)) return null;
+    const parsed: unknown = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+    if (!Array.isArray(parsed)) return null;
+    const ids = parsed.filter((id): id is string => typeof id === 'string' && id.trim() !== '');
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+/** 读账号文件里的 userId（换绑匹配用）；读不到返回 null。 */
+function readWeixinAccountUserId(stateDir: string, accountId: string): string | null {
+  try {
+    const filePath = path.join(stateDir, 'openclaw-weixin', 'accounts', `${accountId.trim()}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as { userId?: unknown };
+    return typeof parsed.userId === 'string' && parsed.userId.trim() !== ''
+      ? parsed.userId.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * gateway hints 注入之后的换绑复核（2026-11-12 现场，job d8803219「儿歌分享1」，
+ * 16:00 轮未投递）：
+ *
+ * 表单保存可以不带 accountId（微信单实例渠道选渠道时 channel.accountId 为
+ * undefined、选会话只设 notifyTo）。归一化入口的前置对账
+ * （repairWeixinReboundDeliveryAccount）对空 accountId 直接放行，随后
+ * restoreAnnounceDeliveryHintsFromGateway 的 `!delivery.accountId && hints.accountId`
+ * 分支把 gateway 会话里的 lastAccountId 填进空缺——但 gateway sessions.list 里
+ * 该 peer 名下可能只剩**换绑前死账号**的残留会话（活账号名下的会话还没建），
+ * hints 就把死账号洗回 job。之后到点运行是引擎自主调度的（客户端不在链路上，
+ * 见 downgradeJobsWithMissingDeliveryChannels 的注释），
+ * `sendWeixinOutbound: account not configured` + delivery-recovery 拒绝盲重放
+ * = 这一轮投递永久丢失，直到下一次人工保存/详情/手动运行触发 migrate 才自愈。
+ *
+ * 所以对账不能只跑在注入之前：hints 填完 accountId 后必须再复核一次，
+ * 死账号当场换到活账号。判据复用 repairWeixinReboundDeliveryAccount（索引里
+ * 查不到 = 死账号；userId 匹配 / 唯一账号才换），账号活着或判不了就原样不动。
+ */
+function recheckWeixinReboundAfterGatewayHints(
+  normalizedInput: Record<string, any>,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getOpenClawEngineStateDir'>,
+): void {
+  const delivery = normalizedInput?.delivery;
+  if (
+    !(delivery && delivery.mode === STDeliveryMode.Announce) ||
+    typeof delivery.accountId !== 'string' ||
+    !delivery.accountId.trim()
+  ) {
+    return;
+  }
+  const rebound = repairWeixinReboundDeliveryAccount(delivery, deps);
+  if (rebound && rebound.accountId !== delivery.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after gateway hint injection:',
+      JSON.stringify({
+        from: delivery.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
+}
+
+/**
  * BUG-008（2026-11-03）：判定分两级，先账号级后平台级。
  *
  * 账号级（新增）：job 的 delivery 绑了 accountId 时，反查该 key 是否还有
@@ -510,13 +648,6 @@ export interface ScheduledTaskHandlerDeps {
     ) => Promise<unknown>;
   } | null;
   /**
-   * 手动运行前的模型兜底（可选）：任务里钉的模型已不可用时换一个能用的，返回换
-   * 成的模型 ref；没换返回 null。实现在 main 的 applyCronModelFallback —— 与
-   * “失败后自动兜底”同一套决议（同档优先 → 按任务内容判档 → 跨档）。
-   * 2026-09-24 用户要求：模型报错也要走其他模型兜底，不是让用户自己改。
-   */
-  ensureCronTaskModelRunnable?: (jobId: string) => Promise<{ switchedTo: string | null }>;
-  /**
    * 该定时任务名下**仍然绑着**它的本地会话（id + 当前标题），改名后要回写标题。
    * 可选：轻量测试替身不实现就跳过同步（见 syncScheduledTaskSessionTitles）。
    */
@@ -526,6 +657,11 @@ export interface ScheduledTaskHandlerDeps {
   ) => Array<{ id: string; title: string }>;
   /** 写回会话标题。实现在 main，走 CoworkStore.updateSession（会通知渲染层刷侧边栏）。 */
   updateCoworkSessionTitle?: (sessionId: string, title: string) => void;
+  /**
+   * 引擎 state 目录（openclawEngineManager.getStateDir()），微信换绑对账要读
+   * `openclaw-weixin/accounts.json` 账号索引。可选：轻量测试替身不实现就跳过对账。
+   */
+  getOpenClawEngineStateDir?: () => string | null;
 }
 
 /** Structural view of the OpenClaw gateway client needed for session lookups. */
@@ -782,11 +918,33 @@ async function primeAnnounceReplyRoute(
  */
 async function applyAnnounceDeliveryNormalization(
   normalizedInput: Record<string, any>,
-  deps: Pick<ScheduledTaskHandlerDeps, 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'>,
+  deps: Pick<ScheduledTaskHandlerDeps, 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'>,
 ): Promise<void> {
+  // 微信换绑对账要排在一切归一化之前（与 buildAnnounceNormalizationPatch 同序）：
+  // 失效的 accountId 先换到当前活账号，后续 gateway hints 的账号路由
+  //（preferredAccountId）与本地会话过滤才不会继续撞在死账号上。1111 现场：
+  // 用户把任务渠道从钉钉改成微信保存，从旧会话带出的死 accountId 在 Update
+  // 入口无人对账，每轮投递都报 weixin not configured（未投递），且表单的
+  // 对话下拉按死账号过滤后显示「该机器人还没有会话」。
+  const rebound = repairWeixinReboundDeliveryAccount(normalizedInput.delivery, deps);
+  if (rebound && rebound.accountId !== normalizedInput.delivery?.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after re-login:',
+      JSON.stringify({
+        from: normalizedInput.delivery?.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
   const context = applyLocalAnnounceDeliveryNormalization(normalizedInput, deps);
   if (!context) return;
   await restoreAnnounceDeliveryHintsFromGateway(normalizedInput, context, deps);
+  // hints 填进来的 accountId 可能是换绑前死账号的残留（见
+  // recheckWeixinReboundAfterGatewayHints 的现场注释）：注入之后必须复核，
+  // 否则死账号落库，到点轮由引擎自主投递，客户端再无对账时机。
+  recheckWeixinReboundAfterGatewayHints(normalizedInput, deps);
   await primeAnnounceReplyRoute(context, deps);
 }
 
@@ -842,7 +1000,7 @@ async function buildAnnounceNormalizationPatch(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<Partial<ScheduledTaskInput> | null> {
   // 降级判定必须排在一切归一化之前：一旦确定这个渠道已经没有实例可解析，后面
@@ -872,6 +1030,21 @@ async function buildAnnounceNormalizationPatch(
     agentId: task.agentId ?? undefined,
     sessionKey: task.sessionKey ?? undefined,
   };
+  // 微信换绑对账排在归一化之前：失效的 accountId 要先换到当前账号，
+  // 后续 gateway hints 的账号路由（preferredAccountId）才能落到活账号上。
+  const rebound = repairWeixinReboundDeliveryAccount(normalizedInput.delivery, deps);
+  if (rebound && rebound.accountId !== normalizedInput.delivery?.accountId) {
+    console.log(
+      '[ScheduledTask] rebound weixin delivery account after re-login:',
+      JSON.stringify({
+        id: task.id,
+        from: normalizedInput.delivery?.accountId,
+        to: rebound.accountId,
+        deliveryTo: rebound.to,
+      }),
+    );
+    normalizedInput.delivery = rebound;
+  }
   const context = applyLocalAnnounceDeliveryNormalization(normalizedInput, deps);
   if (!context) return null;
   const normalizedTo = typeof normalizedInput.delivery?.to === 'string'
@@ -920,7 +1093,7 @@ async function migrateScheduledTaskAnnounceJob(
   task: ScheduledTask,
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<boolean> {
   const patch = await buildAnnounceNormalizationPatch(task, deps);
@@ -941,7 +1114,7 @@ async function migrateScheduledTaskAnnounceJob(
 export async function migrateScheduledTaskAnnounceJobs(
   deps: Pick<
     ScheduledTaskHandlerDeps,
-    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter'
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawRuntimeAdapter' | 'getOpenClawEngineStateDir'
   >,
 ): Promise<{ checked: number; updated: number }> {
   const tasks = await deps.getCronJobService().listJobs();
@@ -974,12 +1147,33 @@ export async function migrateScheduledTaskAnnounceJobs(
  * 任务再扫一遍直接返回 null。
  */
 export async function downgradeJobsWithMissingDeliveryChannels(
-  deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService' | 'getIMGatewayManager'>,
+  deps: Pick<
+    ScheduledTaskHandlerDeps,
+    'getCronJobService' | 'getIMGatewayManager' | 'getOpenClawEngineStateDir'
+  >,
 ): Promise<{ checked: number; downgraded: number }> {
   const jobs = await deps.getCronJobService().listJobs();
   const imStore = deps.getIMGatewayManager()?.getIMStore();
   let downgraded = 0;
   for (const job of jobs) {
+    // 微信换绑先对账再降级：同一个用户换了个 bot 账号（to 没变）属于「可救活」，
+    // 直接降级会把用户还想要的微信播报改成本地运行（见
+    // repairWeixinReboundDeliveryAccount 的现场注释）。
+    const rebound = repairWeixinReboundDeliveryAccount(job.delivery, deps);
+    if (rebound) {
+      try {
+        await deps.getCronJobService().updateJob(job.id, { delivery: rebound });
+        console.log(
+          '[ScheduledTask] rebound weixin delivery account after re-login:',
+          JSON.stringify({ id: job.id, from: job.delivery?.accountId, to: rebound.accountId }),
+        );
+      } catch (error) {
+        // 引擎没起来 / 正在重启时 updateJob 会失败 —— 下一次配置变更或启动迁移
+        //（migrateScheduledTaskAnnounceJobs 同样带对账）还会补上。
+        console.warn('[ScheduledTask] failed to rebound weixin delivery account:', job.id, error);
+      }
+      continue;
+    }
     const next = resolveUnavailableAnnounceDelivery(job.delivery, imStore);
     if (!next) continue;
     try {
@@ -1102,7 +1296,7 @@ const syncScheduledTaskSessionTitles = (
 };
 
 export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): void {
-  const { getCronJobService, getIMGatewayManager, getOpenClawRuntimeAdapter, getCoworkSessionTitle, ensureCronTaskModelRunnable } = deps;
+  const { getCronJobService, getIMGatewayManager, getOpenClawRuntimeAdapter, getCoworkSessionTitle, getOpenClawEngineStateDir } = deps;
 
   ipcMain.handle(ScheduledTaskIpc.List, async () => {
     try {
@@ -1146,6 +1340,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       await applyAnnounceDeliveryNormalization(normalizedInput, {
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
+        getOpenClawEngineStateDir,
       });
 
       const task = await getCronJobService().addJob(normalizedInput);
@@ -1164,6 +1359,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       await applyAnnounceDeliveryNormalization(normalizedInput, {
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
+        getOpenClawEngineStateDir,
       });
 
       const task = await getCronJobService().updateJob(id, normalizedInput);
@@ -1213,23 +1409,17 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           getCronJobService,
           getIMGatewayManager,
           getOpenClawRuntimeAdapter,
+          // 1111：此前漏传，repairWeixinReboundDeliveryAccount 第一步就靠它读
+          // 引擎 state 的微信账号索引，拿不到直接静默跳过——手动运行成了换绑
+          // 对账的盲区（现场：15:58 手动运行，死 accountId 原样进了引擎）。
+          getOpenClawEngineStateDir,
         });
       }
-      // 兜底要在 runJob 之前：任务模型已不可用时先换掉再跑，否则这一跑还是死模型。
-      // 回调的返回类型要显式标注：`.catch<TResult>` 的 TResult 只能从它推断，
-      // 而本工程的 electron-tsconfig 只开 noImplicitAny（没有 strictNullChecks），
-      // 裸 `error => { …; return null }` 会落进 TS7011「隐式 any 返回类型」。
-      // 第二个 `?.` 不能省：deps 不提供兜底时 `?.()` 会短路成 undefined，
-      // 裸 `.catch` 会直接 TypeError（本工程没有 strictNullChecks，TS 查不出来）。
-      const switchedTo =
-        (await ensureCronTaskModelRunnable?.(id)?.catch(
-          (error): { switchedTo: string | null } | null => {
-            console.warn('[ScheduledTask] manual-run model fallback failed:', id, error);
-            return null;
-          },
-        ))?.switchedTo ?? null;
+      // 2026-11-12 用户拍板删除「自动换模型」链路：手动运行不再先换模型（任务里钉
+      // 的是用户自己选的模型，报错就按报错展示）。switchedTo 恒 null —— 渲染层
+      // runManually 对 null 不弹「已切换」toast。
       await cronJobService.runJob(id);
-      return { success: true, switchedTo };
+      return { success: true, switchedTo: null };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`[IPC] Manual run failed for ${id}:`, msg);

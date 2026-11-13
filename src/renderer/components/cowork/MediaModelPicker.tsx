@@ -841,6 +841,7 @@ interface MediaModelPickerProps {
   menuEntry?: boolean;
   /** 首页同时展示独立的图片生成、视频生成入口。 */
   splitTriggers?: boolean;
+  compactTriggers?: boolean;
 }
 
 const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
@@ -848,6 +849,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   disabled,
   menuEntry = false,
   splitTriggers = false,
+  compactTriggers = false,
   onOpenChange,
 }) => {
   const useSeparateModelList = splitTriggers || menuEntry;
@@ -1664,10 +1666,10 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
                   style={{ fontSize: 16, lineHeight: 1 }}
                 />
-                <span className="whitespace-nowrap">
+                <span className={compactTriggers ? 'hidden' : 'whitespace-nowrap'}>
                   {i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
                 </span>
-                <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left" style={{ fontSize: 12, lineHeight: 1 }} />
+                {!compactTriggers && <i aria-hidden="true" className={`iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center transition-transform duration-200 ${isOpen && activeTab === mediaType ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />}
               </button>
             </Tooltip>
           ))}

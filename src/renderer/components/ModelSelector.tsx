@@ -5,8 +5,8 @@ import {
   LockClosedIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
 import { AuthSessionStatus } from '@shared/auth/constants';
+import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -861,7 +861,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {renderProviderIcon(selectedModel)}
             </span>
             <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </button>
         </div>
       );
@@ -1093,7 +1101,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryDivider = (category: ServerModelCategory) => (
-    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
+    <div className="flex h-6 items-center px-2 py-0.5 text-[12px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
       {category}
     </div>
   );
@@ -1310,7 +1318,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       </span>
       <span
         aria-hidden="true"
-        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-[#294AFB]' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
+        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-black' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
       >
         <span className={`h-3 w-3 shrink-0 rounded-full bg-white shadow-sm transition-transform ${autoSwitch.on ? 'translate-x-[10px]' : 'translate-x-0'}`} />
       </span>
@@ -1412,7 +1420,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 aria-label={i18nService.t('serverModelAgenticNotReady')}
               />
             )}
-            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+            {compact ? (
+              <i
+                aria-hidden="true"
+                className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`}
+                style={{ fontSize: 12, lineHeight: 1 }}
+              />
+            ) : (
+              <ChevronDownIcon className={`${triggerIconClassName} shrink-0 text-claude-textSecondary transition-transform duration-200 dark:text-claude-darkTextSecondary ${isOpen ? 'rotate-180' : ''}`} />
+            )}
           </>
         )}
       </button>

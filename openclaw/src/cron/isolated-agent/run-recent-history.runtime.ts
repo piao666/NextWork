@@ -70,6 +70,26 @@ const RECENT_RUN_FOOTER = [
 ].join("\n");
 
 /**
+ * 手动触发（测试运行）专用 FOOTER：第 5 条频率闸整条换掉——用户点「立即执行」
+ * 的意图就是「按当前时间实际跑一次给我看」，链路照常（查重规则全部保留），
+ * 只解除「今天已有产出→NO_REPLY」的静默闸。2026-11-09 客户机实证（job
+ * 955dccb3「娱乐新闻推荐」）：15:40 与 19:26 两次手动 run 都被第 5 条压成
+ * NO_REPLY——手动触发在这套机制里没有任何特权，模型严格照办，界面上只剩
+ * 「模型判断无需回复，已正常完成」。其余条目与普通轮逐字相同，只有第 5 条
+ * 不同——刻意整条替换而不是追加豁免句：两条语义相反的规则并排只会让模型
+ * 自己挑，挑中哪条全看运气。
+ */
+const RECENT_RUN_FOOTER_MANUAL = [
+  // 与 RECENT_RUN_FOOTER 前 4 条逐字相同（拷贝而非切片拼接：文本锁测试按整串
+  // 断言，拼出来的串在断言里对不上）。
+  RECENT_RUN_FOOTER[0],
+  RECENT_RUN_FOOTER[1],
+  RECENT_RUN_FOOTER[2],
+  RECENT_RUN_FOOTER[3],
+  "本轮是用户手动触发的立即执行（测试运行），按当前时间实际运行一次：上面关于发送频率的限制不适用于本轮——即使历史里已有今天的产出，也要照常完成本轮任务并交付结果，仅避开已出现过的具体条目即可。",
+].join("\n");
+
+/**
  * 历史行的日期前缀（本地时区，`YYYY-MM-DD HH:mm`）。
  *
  * 为什么必须有：FOOTER 第 5 条要判断「历史里是否已有**今天**的产出」，可摘要文本
@@ -93,7 +113,10 @@ function formatRunTimestamp(tsMs: number): string {
  *
  * 失败一律吞掉：这是增益而非运行前提，读不到历史绝不能让任务跑不起来。
  */
-export function buildRecentRunHistoryBlock(jobId: string): string | undefined {
+export function buildRecentRunHistoryBlock(
+  jobId: string,
+  userInvoked?: boolean,
+): string | undefined {
   const normalizedJobId = jobId.trim();
   if (!normalizedJobId) {
     return undefined;
@@ -123,7 +146,7 @@ export function buildRecentRunHistoryBlock(jobId: string): string | undefined {
       "",
       ...lines.map((line, index) => `${index + 1}. ${line}`),
       "",
-      RECENT_RUN_FOOTER,
+      userInvoked === true ? RECENT_RUN_FOOTER_MANUAL : RECENT_RUN_FOOTER,
     ].join("\n");
   } catch {
     return undefined;

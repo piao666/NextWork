@@ -2148,11 +2148,6 @@ interface IElectronAPI {
       callback: (data: import('../../scheduledTask/types').ScheduledTaskRunEvent) => void,
     ) => () => void;
     onRefresh: (callback: () => void) => () => void;
-    onModelAutoSwitched: (
-      callback: (
-        data: import('../../scheduledTask/types').ScheduledTaskModelAutoSwitchEvent,
-      ) => void,
-    ) => () => void;
   };
   permissions: {
     checkCalendar: () => Promise<{
@@ -2223,6 +2218,18 @@ interface IElectronAPI {
         priceIndex?: number;
         sortOrder?: number;
         tags?: string[];
+        // 模型评分（2026-11-09 后端新增，9 字段）：1 个综合分 + 8 个维度分。
+        // 字段 → 意图路由维度的映射见主进程 intentModelRouting.ts 的
+        // SERVER_SCORE_DIMENSION_KEYS。null = 未评测（映射层归一成 undefined）。
+        score?: number;
+        scoreAg?: number;
+        scoreCo?: number;
+        scoreRe?: number;
+        scoreMm?: number;
+        scoreKn?: number;
+        scoreMl?: number;
+        scoreIf?: number;
+        scoreMa?: number;
       }>;
     }>;
     getPricingCatalog: () => Promise<{

@@ -184,6 +184,11 @@ export const overflowCases = [
       message: 'Context overflow: Summarization failed: 400 {"message":"prompt is too long"}',
     },
     { id: "billing-context-compaction-prompt", message: "Compaction failed: prompt is too long" },
+    // 2026-11-10 session 465cc808: lobsterai-server/xjyh-ds-flash returns a body-less
+    // "413 openai_error" once view_image accumulates page images and the request body
+    // exceeds the provider's size ceiling. A bare leading 413 must classify as
+    // context overflow so recovery compacts instead of resubmitting the same payload.
+    { id: "billing-context-413-openai-error", message: "413 openai_error", status: 413 },
   ]),
   ...messageRows(patternsSource, contextOverflow, [
     { id: "patterns-context-generic-input", message: "input is too long for model gpt-5.4" },

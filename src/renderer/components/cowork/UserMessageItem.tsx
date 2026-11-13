@@ -1,4 +1,4 @@
-import { ArrowPathIcon, ChatBubbleLeftIcon, PhotoIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChatBubbleLeftIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -23,9 +23,10 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
+import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import GoalIcon from '../icons/GoalIcon';
-import SidebarKitsIcon from '../icons/SidebarKitsIcon';
-import SkillIcon from '../icons/SkillIcon';
+import SkillSelectionIcon from '../icons/SkillSelectionIcon';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
@@ -35,6 +36,7 @@ import {
 } from './messageDisplayUtils';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import UserMessageContent from './UserMessageContent';
+import UserMessageImages from './UserMessageImages';
 
 // ── CopyButton (local) ──────────────────────────────────────────────────────
 
@@ -65,7 +67,7 @@ const CopyButton: React.FC<{
     <button
       type="button"
       onClick={handleCopy}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('copyToClipboard')}
       aria-label={i18nService.t('copyToClipboard')}
     >
@@ -87,7 +89,7 @@ const CopyButton: React.FC<{
         </svg>
       ) : (
         <i
-          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
+          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B] dark:text-secondary"
           aria-hidden="true"
         />
       )}
@@ -106,11 +108,11 @@ const ReEditButton: React.FC<{
         e.stopPropagation();
         onClick();
       }}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('coworkReEdit')}
     >
       <i
-        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
+        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B] dark:text-secondary"
         aria-hidden="true"
       />
     </button>
@@ -141,18 +143,18 @@ const ResendButton: React.FC<{
         e.stopPropagation();
         onClick();
       }}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('coworkResend')}
       aria-label={i18nService.t('coworkResend')}
     >
-      <ArrowPathIcon className="h-4 w-4 text-secondary" aria-hidden="true" />
+      <ArrowPathIcon className="h-4 w-4 text-[#6B6B6B] dark:text-secondary" aria-hidden="true" />
     </button>
   );
 };
 
 // ── UserMessageSkillBadges ───────────────────────────────────────────────────
 
-const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({ skill, className }) => {
+const UserMessageSkillBadge: React.FC<{ skill: Skill }> = ({ skill }) => {
   const displayName = resolveInstalledSkillNameSync(skill);
   const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
     skill.id,
@@ -161,22 +163,22 @@ const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({
     skill.descriptionZh,
   ));
   return (
-    <div
-      className={`inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground${className ? ` ${className}` : ''}`}
+    <span
+      className={PROMPT_SKILL_BADGE_CLASS.replace('align-top', 'align-middle')}
       title={description}
     >
-      <SkillIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+      <SkillSelectionIcon className="h-4 w-4 shrink-0" />
       <span className="min-w-0 truncate">{displayName}</span>
-    </div>
+    </span>
   );
 };
 
 const UserMessageSkillBadges: React.FC<{ skills: Skill[] }> = ({ skills }) => {
   if (skills.length === 0) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <>
       {skills.map(skill => <UserMessageSkillBadge key={skill.skillKey} skill={skill} />)}
-    </div>
+    </>
   );
 };
 
@@ -188,16 +190,16 @@ const UserMessageKitBadges: React.FC<{ kitReferences: KitReference[] }> = ({ kit
       {kitReferences.map(kitReference => {
         const displayName = kitReference.name?.trim() || `@${kitReference.id}`;
         return (
-          <div
+          <span
             key={kitReference.uri || kitReference.id}
-            className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-5 text-foreground"
+            className={PROMPT_KIT_BADGE_CLASS.replace('align-top', 'align-middle')}
             title={kitReference.uri}
           >
-            <SidebarKitsIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <i className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none" aria-hidden="true" />
             <span className="min-w-0 truncate">
               {displayName}
             </span>
-          </div>
+          </span>
         );
       })}
     </>
@@ -211,10 +213,10 @@ const UserMessageCapabilityBadges: React.FC<{
   if (kitReferences.length === 0 && skills.length === 0) return null;
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <>
       <UserMessageKitBadges kitReferences={kitReferences} />
       <UserMessageSkillBadges skills={skills} />
-    </div>
+    </>
   );
 };
 
@@ -243,6 +245,7 @@ const UserMessageItem: React.FC<{
   onLocateSelectedText,
   showTimestamp = true,
 }) => {
+  const handleAutoHideScrollbar = useAutoHideScrollbar();
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const [, setDescriptionTranslationTick] = useState(0);
   // 市场描述缓存落地后强制重渲染，让技能徽标 tooltip 里出现中文字幕
@@ -303,6 +306,7 @@ const UserMessageItem: React.FC<{
     : legacyImageAttachments;
   const displayImageAttachments = allImageAttachments;
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
+  const hasBubbleContent = Boolean(displayContent?.trim() || hasCapabilityBadges || selectedTextSnippets.length > 0 || browserAnnotationCount > 0);
   const handleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
     setExpandedImage(image);
   }, []);
@@ -320,107 +324,83 @@ const UserMessageItem: React.FC<{
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div>
           <div className="flex items-start gap-3 flex-row-reverse">
-            <div className="w-full min-w-0 flex flex-col items-end">
-              <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
-                {browserAnnotationCount > 0 && (
-                  <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
-                    <div
-                      className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-raised px-2.5 text-xs text-foreground"
-                      title={browserAnnotations.flatMap(batch => batch.annotations.map(item => item.comment)).join('\n')}
-                    >
-                      <ChatBubbleLeftIcon className="h-3.5 w-3.5" />
-                      {i18nService.t('browserAnnotationsCount').replace('{count}', String(browserAnnotationCount))}
+            <div className="relative w-full min-w-0 flex flex-col items-end">
+              {displayImageAttachments.length > 0 && (
+                <UserMessageImages
+                  images={displayImageAttachments}
+                  onPreview={handleImagePreviewOpen}
+                  className={hasBubbleContent ? 'mb-4' : ''}
+                />
+              )}
+              {hasBubbleContent && (
+                <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
+                  {browserAnnotationCount > 0 && (
+                    <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                      <div
+                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-raised px-2.5 text-xs text-foreground"
+                        title={browserAnnotations.flatMap(batch => batch.annotations.map(item => item.comment)).join('\n')}
+                      >
+                        <ChatBubbleLeftIcon className="h-3.5 w-3.5" />
+                        {i18nService.t('browserAnnotationsCount').replace('{count}', String(browserAnnotationCount))}
+                      </div>
                     </div>
-                  </div>
-                )}
-                {selectedTextSnippets.length > 0 && (
-                  <div className={(displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
-                    <SelectedTextSnippetBadge
-                      snippets={selectedTextSnippets}
-                      align="right"
-                      onLocate={onLocateSelectedText}
-                    />
-                  </div>
-                )}
-                {hasCapabilityBadges && !hasOrderedSkills && (
-                  <div className={(displayContent?.trim() || displayImageAttachments.length > 0) ? 'mb-2' : ''}>
-                    <UserMessageCapabilityBadges
-                      kitReferences={messageKitReferences}
-                      skills={messageSkills}
-                    />
-                  </div>
-                )}
-                {hasOrderedSkills && messageKitReferences.length > 0 && (
-                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                    <UserMessageKitBadges kitReferences={messageKitReferences} />
-                  </div>
-                )}
-                {hasOrderedSkills && (
-                  // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
-                  // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
-                  // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
-                  // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
-                  // 徽标的 mr-1.5/align-middle 由调用点传入，避免影响 flex 分支（无 placement 场景）的间距。
-                  <div className="whitespace-pre-wrap break-words">
-                    {orderedCapabilitySegments.map((segment, index) => {
-                      if (segment.kind === 'text') {
-                        return segment.text
+                  )}
+                  {selectedTextSnippets.length > 0 && (
+                    <div className={(displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                      <SelectedTextSnippetBadge
+                        snippets={selectedTextSnippets}
+                        align="right"
+                        onLocate={onLocateSelectedText}
+                      />
+                    </div>
+                  )}
+                  {hasOrderedSkills && (
+                    // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
+                    // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
+                    // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
+                    // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
+                    <div onScroll={handleAutoHideScrollbar} className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words">
+                      <UserMessageKitBadges kitReferences={messageKitReferences} />
+                      {orderedCapabilitySegments.map((segment, index) => {
+                        if (segment.kind === 'text') {
+                          return segment.text
+                            ? (
+                              <span
+                                key={`text-${index}`}
+                                className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                              >
+                                {segment.text}
+                              </span>
+                            )
+                            : null;
+                        }
+                        const skill = skillById.get(segment.skillId);
+                        return skill
                           ? (
-                            <span
-                              key={`text-${index}`}
-                              className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
-                            >
-                              {segment.text}
-                            </span>
+                            <UserMessageSkillBadge
+                              key={`skill-${segment.skillId}-${index}`}
+                              skill={skill}
+                            />
                           )
                           : null;
-                      }
-                      const skill = skillById.get(segment.skillId);
-                      return skill
-                        ? (
-                          <UserMessageSkillBadge
-                            key={`skill-${segment.skillId}-${index}`}
-                            skill={skill}
-                            className="mr-1.5 align-middle"
-                          />
-                        )
-                        : null;
-                    })}
-                  </div>
-                )}
-                {!hasOrderedSkills && displayContent?.trim() && (
-                  <UserMessageContent
-                    content={displayContent}
-                    className="max-w-none"
-                    onImageClick={handleImagePreviewOpen}
-                  />
-                )}
-                {displayImageAttachments.length > 0 && (
-                  <div className={`flex flex-wrap gap-2 ${displayContent?.trim() ? 'mt-2' : ''}`}>
-                    {displayImageAttachments.map((img, idx) => (
-                      <div key={idx} className="relative group">
-                        <img
-                          src={`data:${img.mimeType};base64,${img.base64Data}`}
-                          alt={img.name}
-                          className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-pointer border border-border hover:border-primary transition-colors"
-                          title={img.name}
-                          onClick={() => handleImagePreviewOpen({
-                            src: `data:${img.mimeType};base64,${img.base64Data}`,
-                            alt: img.name,
-                            name: img.name,
-                          })}
-                        />
-                        <div className="absolute bottom-1 left-1 right-1 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/50 text-white text-[10px] opacity-0 group-hover:opacity-100 transition-opacity truncate pointer-events-none">
-                          <PhotoIcon className="h-3 w-3 flex-shrink-0" />
-                          <span className="truncate">{img.name}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
-                <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
+                      })}
+                    </div>
+                  )}
+                  {!hasOrderedSkills && (displayContent?.trim() || hasCapabilityBadges) && (
+                    <UserMessageContent
+                      content={displayContent}
+                      className="max-w-none"
+                      onImageClick={handleImagePreviewOpen}
+                      onScroll={handleAutoHideScrollbar}
+                      leadingContent={hasCapabilityBadges ? (
+                        <UserMessageCapabilityBadges kitReferences={messageKitReferences} skills={messageSkills} />
+                      ) : undefined}
+                    />
+                  )}
+                </div>
+              )}
+              <div className="absolute right-0 top-full flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
+                <div className={`${messageMetaClassName(true, 'right', 'gap-2', 'mt-0')} -mr-1 [&>.cowork-user-message-time]:mr-1`}>
                   {showTimestamp && (
                     <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   )}

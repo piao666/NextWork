@@ -27,12 +27,12 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
   CoworkSystemMessageKind,
 } from '../../../common/coworkSystemMessages';
+import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
 import {
   BrowserControlRequestMethod,
   OpenClawBrowserGatewayMethod,
@@ -56,6 +56,7 @@ import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscrip
 import { setLanguage, t } from '../../i18n';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
+import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
 import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
@@ -3558,6 +3559,8 @@ function createRunTurnAdapter(options: {
   holdFirstModelPatch?: boolean;
   sessionCwd?: string;
   chatSendError?: Error;
+  /** 按序消费的 chat.send 错误：第 N 次请求抛 sequence[N]，用尽后正常处理。 */
+  chatSendErrorSequence?: Error[];
   autoFinalizeChatSend?: boolean;
   holdChatSend?: boolean;
   stateDir?: string;
@@ -3675,6 +3678,10 @@ function createRunTurnAdapter(options: {
         return { messages: [] };
       }
       if (method === 'chat.send') {
+        const sequencedError = options.chatSendErrorSequence?.shift();
+        if (sequencedError) {
+          throw sequencedError;
+        }
         if (options.chatSendError) {
           throw options.chatSendError;
         }
@@ -5134,6 +5141,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
+    pendingThinkingOnlyHint: false,
     pendingUserSync: false,
     bufferedChatPayloads: [],
     bufferedAgentPayloads: [],
@@ -5678,6 +5686,158 @@ test('stopSession falls back to a session-scoped abort when the run-scoped abort
   expect(abortCalls[1]).toEqual({ sessionKey, preserveSideRuns: true });
 });
 
+test('stopSession keeps a settled error status and skips the idle broadcast', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+  ]);
+  // 2026-11-10「什么是星枢」现场形状：chat.send 失败已把会话结算成 error，
+  // 退出流程/手动停止只是收摊 —— 终态保护不许把红叉抹掉（session.json 的
+  // updated_at 与 [Main] Stopping cowork sessions... 同一毫秒级对账定案）。
+  session.status = 'error';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-stop'));
+
+  adapter.stopSession(session.id);
+
+  // 库里保留 error；idle 广播也一起省掉 —— renderer 左侧红叉只认
+  // sessionStatus 事件，广播 idle 会当场把它冲回灰。
+  expect(session.status).toBe('error');
+  expect(statusListener).not.toHaveBeenCalled();
+});
+
+test('continueSession broadcasts the error session status when chat.send fails', async () => {
+  const { adapter, session } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  adapter.on('error', () => undefined);
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+
+  await expect(adapter.continueSession('session-1', 'hello'))
+    .rejects.toThrow('gateway request timeout for chat.send');
+
+  // settleSessionError = 写库 + 广播：renderer 左侧任务列表的红叉只认
+  // sessionStatus 事件，emit('error') 推不动列表行（2026-11-10 实证）。
+  expect(session.status).toBe('error');
+  expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+});
+
+// 2026-11-10 两诊断包（11-09 doc / 11-10 csv）定案：数字分身蒸馏完成后配置「盘上有、
+// 内存无」，chat.send 被引擎以 `Agent "twin-…" no longer exists in configuration`
+// 拒收，界面兜底成「模型请求失败」，重发多少次都一样。
+const AGENT_MISSING_COPY =
+  'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
+
+const mockConfigDelivery = (mode: string) => vi.fn(async () => ({
+  mode,
+  detail: 'test delivery',
+  restartScheduled: false,
+  elapsedMs: 1,
+}));
+
+test('agent-missing: 配置重投确认后用同一 runId 原参重发一次', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await adapter.continueSession('session-1', 'hello');
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const chatSends = requests.filter((request) => request.method === 'chat.send');
+    // 第一次被拒 + 恢复后重发一次，且是同 runId（引擎按 idempotencyKey 幂等）。
+    expect(chatSends).toHaveLength(2);
+    expect(chatSends[1].params).toEqual(chatSends[0].params);
+    expect(chatSends[1].params.idempotencyKey).toBe(chatSends[0].params.idempotencyKey);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 配置重投未确认 → 走原失败路径（不重发、当场亮红叉）', async () => {
+  const { adapter, requests, session } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Fallback);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  const errorListener = vi.fn();
+  adapter.on('error', errorListener);
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+
+    // Fallback 自己排好了延迟重启，这里不重发、不硬撑。
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+    expect(session.status).toBe('error');
+    expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+    expect(errorListener).toHaveBeenCalledWith('session-1', AGENT_MISSING_COPY);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 没有注入重投委托时直接失败（不猜、不无限重试）', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY)],
+  });
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 恢复后重发仍被拒 → 抛出重发那次错误，只重试一次', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendErrorSequence: [new Error(AGENT_MISSING_COPY), new Error(AGENT_MISSING_COPY)],
+  });
+  adapter.setConfigRedeliveryDelegate(mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc));
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow(AGENT_MISSING_COPY);
+    // 第三次不会再发：恢复只做一轮，避免引擎真删了 agent 时打成死循环。
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(2);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('agent-missing: 非该判词不触发重投（普通 chat.send 失败照旧）', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc);
+  adapter.setConfigRedeliveryDelegate(deliver);
+  adapter.on('error', () => undefined);
+  await expect(adapter.continueSession('session-1', 'hello'))
+    .rejects.toThrow('gateway request timeout for chat.send');
+  expect(deliver).not.toHaveBeenCalled();
+  expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+});
+
 test('reconcileWithHistory: already in sync — skips replace', async () => {
   const { session, store, getReplaceCallCount } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
@@ -6176,6 +6336,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
+    pendingThinkingOnlyHint: false,
     pendingUserSync: false,
     bufferedChatPayloads: [],
     bufferedAgentPayloads: [],
@@ -7200,6 +7361,141 @@ test('chat final: a silent unattended cron run leaves one notice and stays compl
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-12 用户拍板「没出结果，补跑」：内容型任务的空产出（模型交白卷、引擎报
+// 成功）先同模型补跑一轮，补跑仍空 / 预算耗尽才落静默提示。委托走 runJob 通道
+// （与超时重试 BUG-004 同入口）；预算 1 次，真有产出的轮清零。
+// ─────────────────────────────────────────────────────────────────────────────
+const SILENT_JOB_ID = '11cdc30b-55e0-49e4-9d9d-23cd813ff70c';
+
+const driveSilentCronFinal = async (
+  adapter: OpenClawRuntimeAdapter,
+  sessionId: string,
+  runId: string,
+): Promise<void> => {
+  const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:${runId}`;
+  const turn = createActiveTurn(sessionId, sessionKey, runId);
+  adapter.sessionIdByRunId.set(runId, sessionId);
+  adapter.activeTurns.set(sessionId, turn);
+  adapter.latestTurnTokenBySession.set(sessionId, turn.turnToken);
+  adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+  await vi.advanceTimersByTimeAsync(1_000);
+};
+
+test('chat final: a silent cron run re-runs the job once before surfacing the notice', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 第一轮静默：补跑被唤起（同模型 runJob），不落静默提示，会话回 running。
+    await driveSilentCronFinal(adapter, session.id, 'run-a1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(false);
+    expect(session.status).toBe('running');
+
+    // 第二轮仍静默（补跑那轮又交白卷）：预算已花，不再补，回落静默提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-a2');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a rejected empty-run re-run falls back to the notice without spending the budget', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => false);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 受理失败（引擎没起等）：回落静默提示，预算不扣。
+    await driveSilentCronFinal(adapter, session.id, 'run-b1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+    expect(session.status).toBe('completed');
+
+    // 下一轮静默仍能补跑（预算上一轮没花出去）。
+    const reRunAccepted = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRunAccepted);
+    await driveSilentCronFinal(adapter, session.id, 'run-b2');
+    expect(reRunAccepted).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a cron run with visible output clears the empty-run retry budget', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 第一轮静默：花掉预算，补跑。
+    await driveSilentCronFinal(adapter, session.id, 'run-c1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+
+    // 第二轮真有产出：history 里有 assistant 正文，预算清零。
+    const outputRunId = 'run-c2';
+    const outputSessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:${outputRunId}`;
+    const turn = createActiveTurn(session.id, outputSessionKey, outputRunId);
+    adapter.sessionIdByRunId.set(outputRunId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: outputRunId,
+      sessionKey: outputSessionKey,
+      // chat.final 自带正文：走「有产出」的完成路径。
+      message: { role: 'assistant', content: '今天的英语口语练习来啦！' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reRun).toHaveBeenCalledTimes(1);
+
+    // 第三轮又静默：预算已清零，重新补跑而不是直接落提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-c3');
+    expect(reRun).toHaveBeenCalledTimes(2);
+    expect(reRun).toHaveBeenLastCalledWith(SILENT_JOB_ID);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 同一件事的**反面**：不是无人值守 run 的会话，零可见仍要落「空回复故障」，不能被
 // 上面那条静默出口连坐 —— 判据是会话键（`:cron:<jobId>:run:`），不是「空」本身。
 test('chat final: an empty final outside a cron run is not treated as a silent completion', async () => {
@@ -7231,6 +7527,366 @@ test('chat final: an empty final outside a cron run is not treated as a silent c
       (message) => message.content === t('coworkErrorCronSilentCompletion'),
     )).toBe(false);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: empty final after sessions_yield parks the turn without the thinking-only hint', async () => {
+  vi.useFakeTimers();
+  try {
+    const historyMessages = [
+      { role: 'user', content: '起两个subagent 查考勤' },
+      { role: 'toolResult', toolCallId: 'call-spawn-1', content: '{"status":"accepted"}' },
+      { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+    ];
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-4',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 4,
+        metadata: { toolUseId: 'call-yield' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-3');
+    turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+    adapter.sessionIdByRunId.set('run-1', session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+    // 远超 60s 宽限——挂起轮不该武装任何提示定时器，turn 应保持打开等 announce。
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(turn.finalCompletionTimer).toBeUndefined();
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: yield park detection is immune to backfilled rows shuffling sequence order', async () => {
+  vi.useFakeTimers();
+  try {
+    const historyMessages = [
+      { role: 'user', content: '起两个subagent 查考勤' },
+      { role: 'toolResult', toolCallId: 'call-earlier-exec', content: 'ok' },
+      { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+    ];
+    // msg-5 模拟「分类点之前的预同步把更早的缺失工具行以新序号回填到尾部」——
+    // 位置判定会被它遮蔽，按 toolCallId 的映射判定不受影响。
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield' },
+      },
+      {
+        id: 'msg-5',
+        type: 'tool_use',
+        content: 'Using tool: exec',
+        timestamp: 5,
+        metadata: { toolUseId: 'call-earlier-exec', toolName: 'exec' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+    turn.toolUseMessageIdByToolCallId.set('call-earlier-exec', 'msg-5');
+    adapter.sessionIdByRunId.set('run-1', session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint is skipped when a follow-up run owns the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    // 走真实武装路径：deferChatFinalCompletion 落下 run 集合快照，随后
+    // settle-wake 的 announce 轮被收编（bindRunIdToTurn）——快照之后新增。
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    turn.knownRunIds.add('run-announce-1');
+
+    // 武装的 60s 定时器触发（内层同步重试的 sleep 同窗刷完）。
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    expect(adapter.activeTurns.get(session.id)).toBe(turn);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint waits for running subagent runs before inserting', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    const listSubagentRunsMock = vi
+      .spyOn(adapter.subagentTracker, 'listSubagentRuns')
+      .mockReturnValue([
+        {
+          id: 'run-child-1',
+          agentId: 'main',
+          task: '查询考勤',
+          label: null,
+          sessionKey: 'agent:main:subagent:child-1',
+          childCoworkSessionId: null,
+          status: 'running',
+          createdAt: 1,
+          endedAt: null,
+        },
+      ]);
+
+    // 同步重试的 sleep（0/120/250/500ms）在假定时器下需要推进虚拟时间才能走完。
+    const firstCompletion = adapter.completeDeferredChatFinalNow(session.id, turn, 'run-1');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await firstCompletion;
+    // 子任务在跑 → 重挂 60s 宽限，不插提示。
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+
+    // 重挂的定时器在 ~60s 触发：内层同步的 sleep 同窗刷完，守卫再次重挂（下一次
+    // 触发在 ~120s，落在本窗口之外）——全程不插提示。
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+
+    // 子任务全部结束 → 宽限到期后允许插入（诚实终态出口保持原行为）。
+    listSubagentRunsMock.mockReturnValue([
+      {
+        id: 'run-child-1',
+        agentId: 'main',
+        task: '查询考勤',
+        label: null,
+        sessionKey: 'agent:main:subagent:child-1',
+        childCoworkSessionId: null,
+        status: 'done',
+        createdAt: 1,
+        endedAt: 2,
+      },
+    ]);
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    // 恢复 spyOn 的 listSubagentRuns，避免泄漏到同文件的后续测试。
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: an empty final from the announce run after a yield park does not re-park', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_yield',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+      },
+      {
+        id: 'msg-3',
+        type: 'tool_result',
+        content: '{"status":"yielded"}',
+        timestamp: 3,
+        metadata: { toolUseId: 'call-yield' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '起两个subagent 查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+    turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    // 模拟挂起后 announce 轮已收编到幸存 turn（路由注册 + knownRunIds 收编）。
+    adapter.sessionIdByRunId.set('run-announce-1', session.id);
+    turn.knownRunIds.add('run-announce-1');
+
+    // announce 轮自己的空终局：runId ≠ turn.runId → 不该再次挂起（否则会话
+    // 锁死到看门狗超时）；应走旧路径，60s 后给出诚实的 thinking-only 提示。
+    // advance 取 70s：handleChatEvent 先内跑一轮同步（~0.9s），defer 实际
+    // ~60.9s 才触发，其二轮同步的尾巴要到 ~61.8s 才走完。
+    adapter.handleChatEvent({ state: 'final', runId: 'run-announce-1', sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(70_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('deferred thinking-only hint still inserts when extra runs were bound before arming', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    // 快照语义的判别用例：武装之前 turn 已收编过第二个 run（重试/恢复形态）。
+    // 朴素判定（knownRunIds ≠ turn.runId 即后续轮）会误拦提示；快照判定只认
+    // 武装之后新收编的 run，提示照常插入。
+    turn.knownRunIds.add('run-retry-1');
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    vi.spyOn(adapter.subagentTracker, 'listSubagentRuns').mockReturnValue([]);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(true);
+  } finally {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   }
 });
@@ -7770,10 +8426,190 @@ test('started cron event surfaces the prompt again after a silent-completion tai
   );
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-11 微信 51a2fb47 实证（job 21e110af「歌曲分享」*/5 从微信改投钉钉）：
+// started 按当时归属把微信镜像会话置 running 后，用户改了投递目标，轮询/事件路由
+// 把 job 的动态归属换到钉钉镜像会话 —— 在飞的 agent 事件流跟着去了新会话，而
+// finished 收口解析到的也是新会话（它先一步被 sweep 判成丢终态置了 error，收口
+// 走「leaving the earlier state untouched」跳过），旧会话的 running 从此没有任何
+// 路径收口（session.json 挂了一小时仍「执行中」）。修复口径 = 归属钉
+// （cronRunOwnerByJobId / cronRunOwnerByRunKey）：run 在哪个会话起飞，这一轮的
+// 事件流与 finished 收口就落在哪个会话，不跟随 job 当前的投递目标。
+// ─────────────────────────────────────────────────────────────────────────────
+test('cron run keeps its takeoff session after the delivery target changes mid-run', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
+    adapter.syncSessionHistoryFromGateway = syncSessionHistory;
+    const runId = 'run-77';
+    const runSessionKey = `agent:main:cron:job-77:run:${runId}`;
+    const job = {
+      id: 'job-77',
+      name: '歌曲分享',
+      payload: { kind: 'agentTurn', message: '分享一首今天的歌曲' },
+    };
+
+    // 起飞时归属还是微信镜像会话 A。
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: { action: 'started', runId, jobId: 'job-77', job, sessionKey: runSessionKey },
+    });
+
+    expect(store.getSession(session.id)?.status).toBe('running');
+    const pins = adapter as unknown as {
+      cronRunOwnerByJobId: Map<string, { sessionId: string }>;
+      cronRunOwnerByRunKey: Map<string, string>;
+    };
+    expect(pins.cronRunOwnerByJobId.get('job-77')).toMatchObject({ sessionId: session.id });
+    expect(pins.cronRunOwnerByRunKey.get('cron:job-77:run:run-77')).toBe(session.id);
+
+    // 用户把投递改成钉钉：动态归属换向 + 轮询把内存映射重指到钉钉镜像会话 B
+    //（51a2fb47 现场：job 级 key 的 rememberSessionKey 被 poll 重写）。
+    const sessionB = 'session-b-dingtalk';
+    const dingtalkSync = {
+      findExistingCronSessionId: vi.fn(() => sessionB),
+      resolveOrCreateCronSession: vi.fn(() => sessionB),
+      isChannelSessionKey: vi.fn(() => false),
+    };
+    adapter.channelSessionSync = dingtalkSync as never;
+    adapter.rememberSessionKey(sessionB, runSessionKey);
+
+    // 在飞的 agent 事件流：必须仍落回起飞会话 A（钉子优先于被轮询改向的动态归属）。
+    adapter.handleGatewayEvent({
+      event: 'agent',
+      seq: 1,
+      payload: {
+        runId,
+        sessionKey: runSessionKey,
+        stream: 'assistant',
+        data: { text: '今日歌曲分享：《后来》——刘若英。' },
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    expect(messages.some(m => m.type === 'assistant' && String(m.content).includes('后来'))).toBe(true);
+    // 事件没被引去新归属：B 的解析/创建路径一次都没走。
+    expect(dingtalkSync.findExistingCronSessionId).not.toHaveBeenCalled();
+    expect(dingtalkSync.resolveOrCreateCronSession).not.toHaveBeenCalled();
+
+    // finished（job 级 key、自动轮不带 runId —— 现场实测形态）→ 收口必须落回 A。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: { action: 'finished', status: 'ok', jobId: 'job-77', job, sessionKey: 'agent:main:cron:job-77' },
+    });
+
+    expect(store.getSession(session.id)?.status).toBe('completed');
+    // 收口后钉必须摘掉：后续事件回落动态归属，不再被钉在 A 上。
+    expect(pins.cronRunOwnerByJobId.size).toBe(0);
+    expect(pins.cronRunOwnerByRunKey.size).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    // 收尾 history sync 同样按钉子解析（= A）：同一轮转录不灌进改向后的新会话。
+    expect(syncSessionHistory).toHaveBeenCalledWith(
+      session.id,
+      'agent:main:cron:job-77',
+      { isCronRunFinish: true },
+    );
+    expect(syncSessionHistory).not.toHaveBeenCalledWith(sessionB, expect.anything(), expect.anything());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 51a2fb47 现场的另一半：投递改向后，旧会话不再是任何轮询行的解析目标，sweep 的
+// 丢终态路径永远走不到它 —— finished 事件一旦丢失，它就永挂「执行中」。兜底 =
+// job 级钉过期（cronRunInFlightMaxAgeMs 同口径）时 freshCronRunOwnerForJob 替钉
+// 住的旧会话走「丢终态」收口（error + CronRunNoResult 通知 + 清追踪标记）。
+test('a pinned cron run whose finish event never arrives settles its takeoff session when the pin expires', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const runId = 'run-78';
+    const runSessionKey = `agent:main:cron:job-78:run:${runId}`;
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId,
+        jobId: 'job-78',
+        job: {
+          id: 'job-78',
+          name: '歌曲分享',
+          payload: { kind: 'agentTurn', message: '分享一首今天的歌曲' },
+        },
+        sessionKey: runSessionKey,
+      },
+    });
+    expect(store.getSession(session.id)?.status).toBe('running');
+
+    // finished 丢了：钉子过了保鲜期（agent 超时 + 宽限）才被下一次归属查询读到。
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+
+    // 任何走 job 级 key 的归属解析都会触发过期收口（与 14654 行
+    // syncCronRunStatus 直调私有方法的先例同款入径）。不用 agent 事件整链
+    // 触发：保鲜期已过的 run 还在吐事件 = 「判死」与「引擎活着」自相矛盾的
+    // 构造场景，状态翻回 running 属于 turn watchdog 的属地，不是这里的口径。
+    (adapter as unknown as {
+      resolveSessionIdBySessionKey: (sessionKey: string) => string | null;
+    }).resolveSessionIdBySessionKey('agent:main:cron:job-78');
+
+    const settled = store.getSession(session.id);
+    expect(settled?.status).toBe('error');
+    const settledMessages = (settled as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const notice = settledMessages[settledMessages.length - 1];
+    expect(notice.type).toBe('system');
+    expect((notice.metadata as Record<string, unknown>).errorKey)
+      .toBe(CoworkErrorI18nKey.CronRunNoResult);
+    expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-78');
+
+    const pins = adapter as unknown as {
+      cronRunOwnerByJobId: Map<string, unknown>;
+      cronRunOwnerByRunKey: Map<string, string>;
+      cronRunsInFlight: Map<string, number>;
+    };
+    // job 级钉已摘、追踪标记已清 —— 旧会话不再会被任何路径判成「在飞」。
+    expect(pins.cronRunOwnerByJobId.has('job-78')).toBe(false);
+    expect(pins.cronRunsInFlight.has(session.id)).toBe(false);
+    // run 级钉按设计保留（不过期）：这轮迟到的 run 级事件仍应落回起飞会话。
+    expect(pins.cronRunOwnerByRunKey.get('cron:job-78:run:run-78')).toBe(session.id);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('started cron event still skips a repeat broadcast whose tail is the very prompt', () => {
   const prompt = '每日发送2段简短的英语对话给我，旅行，日常口语相关的';
+  // 重复广播的实形：尾部条是同一次 run 刚落下的（同 run key + 秒级时间戳）。
+  // 只按「同文案」判重的老判据见 2026-11-11 注释；现在 key 与时间缺一不可。
   const { session, store } = createReconcileStore([
-    { id: 'msg-1', type: 'user', content: prompt, timestamp: 1, metadata: { pendingScheduledTaskRun: true } },
+    {
+      id: 'msg-1',
+      type: 'user',
+      content: prompt,
+      timestamp: Date.now() - 2_000,
+      metadata: {
+        pendingScheduledTaskRun: true,
+        openclawCronRunSessionKey: 'cron:job-77:run:run-11',
+      },
+    },
   ]);
   const adapter = new OpenClawRuntimeAdapter(store, {});
   const sessionKey = 'agent:main:cron:job-77:run:run-11';
@@ -7801,6 +8637,105 @@ test('started cron event still skips a repeat broadcast whose tail is the very p
   const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
   // 尾部本来就是这条提示词 —— 同一轮重复广播，不能落第二条。
   expect(messages.filter(m => m.type === 'user' && m.content === prompt)).toHaveLength(1);
+});
+
+// 2026-11-11 客户机实锤（会话 058d3126 / job 9792846d 菜品学习）：11-10 20:00 那轮
+// 唤醒条刚落、app 就退出，billing 失败播报死在退出窗口（不在 interrupted 对账范围），
+// 会话尾部从此永远停在它身上；18 小时后（11-11 14:04）新一轮 started 撞上同文案，
+// 被旧的「尾部同文案即跳过」判重吞掉 —— 本轮没有自己的唤醒条，回复被拼进 18h 前
+// 的 turn，turn 头显示「已完成 · 18h 04m」（真实 run 只有 22 秒）。修复后：旧轮
+// 遗留的同文案尾部（key 不同 / key 缺席且时间久远）不再吞掉新一轮的唤醒条。
+test('started cron event surfaces a new wake when the tail prompt is a stale leftover from a previous interrupted round', () => {
+  const prompt = '每次推荐一个菜品，告诉我做法以及这个菜的热量是多少';
+  const EIGHTEEN_HOURS_MS = 18 * 60 * 60 * 1000;
+  // 形状一（现场原样）：旧唤醒条没有 run key（被退出打断，收尾回灌从未发生）。
+  {
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-1',
+        type: 'user',
+        content: prompt,
+        timestamp: Date.now() - EIGHTEEN_HOURS_MS,
+        metadata: { pendingScheduledTaskRun: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = 'agent:main:cron:job-9792:run:run-14';
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId: 'run-14',
+        jobId: 'job-9792',
+        job: {
+          id: 'job-9792',
+          name: '菜品学习',
+          payload: { kind: 'agentTurn', message: prompt },
+        },
+        sessionKey,
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+    // 18h 前的遗留条不是本轮的锚点 —— 必须落新唤醒条，否则回复拼进旧 turn。
+    expect(surfaced).toHaveLength(2);
+    expect(surfaced[1].metadata).toMatchObject({
+      pendingScheduledTaskRun: true,
+      openclawCronRunSessionKey: 'cron:job-9792:run:run-14',
+    });
+  }
+  // 形状二：旧唤醒条带上一轮的 run key（收尾回灌发生过）—— key 不同照样落新条。
+  {
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-1',
+        type: 'user',
+        content: prompt,
+        timestamp: Date.now() - EIGHTEEN_HOURS_MS,
+        metadata: {
+          pendingScheduledTaskRun: true,
+          openclawCronRunSessionKey: 'cron:job-9792:run:run-20-00',
+        },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = 'agent:main:cron:job-9792:run:run-14b';
+
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+    } as never;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        runId: 'run-14b',
+        jobId: 'job-9792',
+        job: {
+          id: 'job-9792',
+          name: '菜品学习',
+          payload: { kind: 'agentTurn', message: prompt },
+        },
+        sessionKey,
+      },
+    });
+
+    const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+    const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+    expect(surfaced).toHaveLength(2);
+    expect(surfaced[1].metadata).toMatchObject({
+      pendingScheduledTaskRun: true,
+      openclawCronRunSessionKey: 'cron:job-9792:run:run-14b',
+    });
+  }
 });
 
 test('delivered cron event syncs the run into its IM conversation, not a local cron session', async () => {
@@ -7930,27 +8865,32 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
 });
 
 // 2026-10-10 客户诊断包 b5cf3031：操作者在界面上把定时任务停用了，引擎中止在跑的
-// 那一轮并给出 `Cron job disabled by operator.`。这条的形态翻过三轮：
+// 那一轮并给出 `Cron job disabled by operator.`。这条的形态翻过四轮：
 //   - 最初归成「模型请求失败。可以点『重试』…」落进会话；
 //   - 2026-10-10 改静默结算（不落消息、不置 error）；
 //   - 2026-10-12 收回静默 —— 与其它 cron 失败同路（置 error + 错误条消息），因为
 //     会话里要留痕迹、要与详情页对上；
 //   - 2026-11-07（诊断包 d97cd0b7「任务暂停报错」实证定案）：第三态 —— 痕迹保留
-//     但不按故障表达。置 completed + 落一条**不带 metadata.error** 的中性通知：
-//     错误条不亮（isCoworkErrorBearingMessage 对它判 false）、卡片走灰提示样式，
-//     文案与详情页仍然一字不差。用户主动暂停是正常收尾，不是「报错」。
+//     但不按故障表达，落**不带 metadata.error** 的中性通知；
+//   - **2026-11-12 用户拍板翻案**：「我要求这块的报错走 warning」—— 暂停那一轮
+//     也走输入框上方的 warning 组件，落库改带 metadata.error（内容同 content，
+//     不带 isError，与 writeRateLimitExhaustedNotice 的参考形态一致）。轮头
+//     「已暂停 · Xs」与文案不变。
 //
 // payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
 // jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
 // run），而同一 job 在 agent 事件流里的写法是带 run 的
 // `agent:main:cron:<jobId>:run:<runId>`（客户端 turn 的 sessionKey 就是这一种）。
 // 两种写法都必须能对上，判据靠 cacheKey。
-test('cron finished: a job the operator disabled settles as a neutral notice, not a failure', () => {
+test('cron finished: a job the operator disabled settles with the pause notice', () => {
   const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
   session.status = 'running';
   const adapter = new OpenClawRuntimeAdapter(store, {});
   const errorHandler = vi.fn();
   adapter.on('error', errorHandler);
+  // 活动时间线事件收集：暂停 settle 也必须落终态（断言见用例尾部）。
+  const activityEvents: Array<{ stage: string }> = [];
+  adapter.on('activity', (event: { stage: string }) => activityEvents.push(event));
   adapter.channelSessionSync = {
     findExistingCronSessionId: vi.fn(() => null),
     resolveOrCreateCronSession: vi.fn(() => session.id),
@@ -7977,23 +8917,29 @@ test('cron finished: a job the operator disabled settles as a neutral notice, no
   expect(systemMessages).toHaveLength(1);
   // 与定时任务详情页 / 运行历史同一句话 —— 痕迹保留（2026-10-12 的诉求）。
   expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
-  // 不带 error / isError —— 错误条、红卡、错误组全部不认它（本次改动的全部要点）。
-  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  // 2026-11-12：带 metadata.error（warning 组件的数据源），不带 isError
+  //（与 writeRateLimitExhaustedNotice 同形态）。
+  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
   expect(systemMessages[0].metadata?.isError).toBeUndefined();
   expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-1');
   // 正常收尾，不是报错。
   expect(session.status).toBe('completed');
+  // 2026-11-10：活动时间线的终态必须照发（诊断包 e3f78708 实锤：漏了这条，
+  // 渲染侧 RuntimeActivityTimeline 的末条停在 Thinking，暂停后「正在思考…」
+  // 永转、秒数递增 —— 与正常收尾分支 / 手动停止的收尾同一纪律）。
+  expect(activityEvents.at(-1)?.stage).toBe('completed');
   // 不发 'error' 事件：main.ts 的 runtime.on('error') 会再置 error + 补落错误消息。
   expect(errorHandler).not.toHaveBeenCalled();
   // 两种写法对上了，这一轮的 turn 也就收掉了。
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
-// 暂停表达第三态（2026-11-07）的第二条出口：chat.error 先到 / cron 终态不来的形态。
-// 不拦的话 handleChatError 会置 error，并把（已落或将落的）中性通知合并成带
-// metadata.error 的错误条形态 —— 挡这个的分叉见 handleChatError 的暂停分支。
-test('chat error on a cron turn cancelled by the operator settles as a neutral notice too', () => {
+// 2026-11-07 暂停收口的第二条出口：chat.error 先到 / cron 终态不来的形态。
+// 不拦的话 handleChatError 会置 error 并另落一条错误消息，同一轮说两遍 —— 挡这个的
+// 分叉见 handleChatError 的暂停分支。2026-11-12 起落库形态带 metadata.error
+//（走 warning 组件），但两条出口仍必须收敛成**同一条**消息。
+test('chat error on a cron turn cancelled by the operator settles with the pause notice too', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
   ], { sessionId: 'cron-session-chat-err' });
@@ -8024,7 +8970,7 @@ test('chat error on a cron turn cancelled by the operator settles as a neutral n
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
   expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
-  expect(systemMessages[0].metadata?.error).toBeUndefined();
+  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
   expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
   // jobId 从 turn.sessionKey 提取（chat.error 载荷里没有 jobId）。
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-2');
@@ -8080,19 +9026,20 @@ test('both cron-finished and chat-error report the same paused run as one notice
 // 暂停轮的空历史收尾（settleCronRunWithoutOutput）不按「跑完了没产出」翻状态：
 // 取消的 run 在引擎转录里拉不回条目是**取消的副作用**，不是故障。completed 是
 // settleCronRunDisabledByOperator 写下的正常收尾，这里再翻 error + 错误条等于把
-// 刚摘掉的故障表达装回去。排除判据 = 尾部有暂停的中性通知（结构化 errorKey）。
-test('an empty-history settle after a paused run keeps the neutral completion', () => {
+// 同一轮的暂停说成「没产出」。排除判据 = 尾部有暂停通知（结构化 errorKey）。
+test('an empty-history settle after a paused run keeps the pause notice', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
   ], { sessionId: 'cron-session-empty-hist' });
   session.status = 'completed';
   const adapter = new OpenClawRuntimeAdapter(store, {});
   // 直接落那条暂停通知（正常路径由 settleCronRunDisabledByOperator 写下，这里
-  // 手工摆出它的落库形态）。
+  // 手工摆出它的落库形态 —— 2026-11-12 起带 metadata.error）。
   adapter.store.addMessage(session.id, {
     type: 'system',
     content: '任务已暂停，正在执行的本次运行已取消。',
     metadata: {
+      error: '任务已暂停，正在执行的本次运行已取消。',
       errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
       cronJobId: 'job-4',
     },
@@ -12150,6 +13097,226 @@ test('usage metadata sync keeps the persisted model label when the engine report
   });
 });
 
+// 2026-11-09 客户机 TWT 会话 9d7b7f9e（孪生 agent，底部模型名缺失）定案：
+// chat.history 单次 8s 超时（gateway 高负载降级窗）曾让 syncUsageMetadata 直接
+// 放弃，本轮唯一的模型名来源就此断流。现在失败后按 10s/30s/60s 退避重试。
+test('usage metadata sync retries after a gateway timeout and lands the model label', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: 'Visible answer',
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    let attempts = 0;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => {
+        if (method !== 'chat.history') {
+          // refreshSessionContextTokens 的 sessions.list 之类旁路请求不算重试次数。
+          return { entries: [] };
+        }
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error('gateway request timeout for chat.history'), {
+            code: 'CLIENT_TIMEOUT',
+            method: 'chat.history',
+          });
+        }
+        return {
+          messages: [
+            { role: 'user', content: 'Hello' },
+            {
+              role: 'assistant',
+              content: 'Visible answer',
+              model: 'lobsterai-server/qwen3.7-max',
+              usage: { input: 120, output: 30 },
+            },
+          ],
+        };
+      },
+    };
+
+    await (adapter as unknown as {
+      syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+    }).syncUsageMetadata(session.id, sessionKey, 'msg-2');
+    expect(attempts).toBe(1);
+    // 首次失败后没有写入任何 usage / model。
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(attempts).toBe(2);
+    expect(session.messages[1].metadata).toMatchObject({
+      model: 'lobsterai-server/qwen3.7-max',
+      usage: { inputTokens: 120, outputTokens: 30 },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 同案另一面：终态 metadata 构造时 existing 里残留的空串 model 不能跟着
+// spread 活下去 —— 守卫 `...(model ? { model } : {})` 会被 `...existing` 的
+// `model: ''` 顶穿（该空串来自孪生 agent 的 turn.model）。
+test('final assistant metadata strips a stale empty-string model instead of persisting it', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: true, isFinal: false, model: '' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+
+  const build = (adapter as unknown as {
+    buildFinalAssistantMetadata: (
+      sessionId: string,
+      messageId: string | null | undefined,
+      fallbackModel?: string | null,
+    ) => Record<string, unknown>;
+  }).buildFinalAssistantMetadata.bind(adapter);
+
+  // 无 fallback：空串被剥掉，键不存在（而不是值变成 ''）。
+  expect(build(session.id, 'msg-2')).toEqual({ isStreaming: false, isFinal: true });
+  expect('model' in build(session.id, 'msg-2')).toBe(false);
+
+  // 有 fallback：fallback 生效。
+  expect(build(session.id, 'msg-2', 'lobsterai-server/qwen3.7-max')).toEqual({
+    isStreaming: false,
+    isFinal: true,
+    model: 'lobsterai-server/qwen3.7-max',
+  });
+});
+
+// 2026-11-12 客户机 TWT 孪生会话 d7529973（底部模型名缺失）定案：
+// config-sync 的 `reason=server-models-restored` 硬重启把 gatewayClient 置 null
+// 达 58 秒（14:10:51.868 拆 → 14:11:50.454 重建），恰好盖住 chat.final 之后
+// 2 秒那唯一的补写时机。此前 `if (!client) return;` 在 try 之外，退避重试一次
+// 都用不上，模型名整块丢失且全程零日志。现在「拿不到客户端」同样进重试队列，
+// 并把这条消息登记进 pendingUsageSyncBackfill，等客户端重建后补。
+test('usage metadata sync survives a gateway restart window and backfills after reconnect', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: 'Visible answer',
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 硬重启空窗：客户端已被 disconnectGatewayClient 置 null。
+    adapter.gatewayClient = null;
+
+    await (adapter as unknown as {
+      syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+    }).syncUsageMetadata(session.id, sessionKey, 'msg-2');
+
+    // 客户端为空时什么都没写（空值守卫同样不该落空串）。
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    // 退避 10s/30s/60s 全部落在空窗里 —— 这正是现场的 58 秒形态。
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(session.messages[1].metadata).toEqual({ isStreaming: false, isFinal: true });
+
+    // 空窗期间登记项必须还在（每条重试都会重复 set 同一个 key，天然去重）。
+    const pending = (adapter as unknown as {
+      pendingUsageSyncBackfill: Map<string, unknown>;
+    }).pendingUsageSyncBackfill;
+    expect(pending.has(`${session.id}:msg-2`)).toBe(true);
+
+    // 14:11:50 客户端重建（onHelloOk）。补写走的是确定信号，不掐时间。
+    let historyRequests = 0;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => {
+        if (method !== 'chat.history') {
+          // refreshSessionContextTokens 的 sessions.list 之类旁路请求。
+          return { entries: [] };
+        }
+        historyRequests += 1;
+        return {
+          messages: [
+            { role: 'user', content: 'Hello' },
+            {
+              role: 'assistant',
+              content: 'Visible answer',
+              model: 'lobsterai-server/qwen3.7-max',
+              usage: { input: 1635, output: 691 },
+            },
+          ],
+        };
+      },
+    };
+
+    await (adapter as unknown as { backfillPendingUsageSyncs: () => Promise<void> })
+      .backfillPendingUsageSyncs();
+
+    expect(historyRequests).toBe(1);
+    expect(session.messages[1].metadata).toMatchObject({
+      model: 'lobsterai-server/qwen3.7-max',
+      usage: { inputTokens: 1635, outputTokens: 691 },
+    });
+    // 补上即销账，重复的 onHelloOk 不会二次写。
+    expect(pending.size).toBe(0);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+// 与上一条互补：退避重试和 onHelloOk 补偿是两条并行的路，重启短于 100s 时
+// 两条都可能先到。先到的那条已经落了模型名，后到的必须直接跳过（否则会拿
+// 同一个 chat.history 结果再写一遍，白白多一次请求）。
+test('model label backfill skips messages that already carry a model', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const requestSpy = vi.fn(async () => ({ messages: [] }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request: requestSpy };
+  (adapter as unknown as {
+    pendingUsageSyncBackfill: Map<string, { sessionId: string; sessionKey: string; assistantMessageId: string }>;
+  }).pendingUsageSyncBackfill.set(`${session.id}:msg-2`, {
+    sessionId: session.id,
+    sessionKey,
+    assistantMessageId: 'msg-2',
+  });
+
+  await (adapter as unknown as { backfillPendingUsageSyncs: () => Promise<void> })
+    .backfillPendingUsageSyncs();
+
+  expect(requestSpy).not.toHaveBeenCalled();
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/qwen3.7-max',
+  });
+});
+
 test('memory maintenance wait is canceled when a follow-up run starts', async () => {
   vi.useFakeTimers();
   try {
@@ -13305,6 +14472,106 @@ test('syncCronRunHistory: cron pair pushed out of the 30-message page is not re-
   expect(conversation).toHaveLength(34);
 });
 
+test('syncCronRunHistory: IM mirror session never receives the cron run prompt entry', async () => {
+  // 2026-11-11 钉钉私聊实锤（「输出后又跟着指令」）的回归：cron run 的产出经流式
+  // 事件先落进 IM 会话（带 runKey/entryIndex），指令条从未写过 —— IM 播报型会话
+  // 没有 pending 载体。引擎重启后 poll 把 job 会话转录（指令+产出）当新历史对账，
+  // 指令条走 addMessage 兜底被追加到产出之后，用户在输出 17 秒后看到整段原指令。
+  // 修复：IM 镜像会话（im_session_mappings 有绑定）对 user 指令条既不追加、
+  // 也不随 full replace 写回。
+  const cronKey = 'agent:main:cron:daily-copy:run:run-1';
+  const promptText = '[cron:daily-copy 每日文案] 每日文案2条（适合发朋友圈），每条150字左右';
+  const outputText = '1. 十一月的午后…… 2. 下午两点……';
+  const { session, store, getReplaceCallCount, getLastReplaceArgs } = createReconcileStore([
+    {
+      id: 'msg-1',
+      type: 'assistant',
+      content: outputText,
+      timestamp: 1,
+      metadata: {
+        isStreaming: false,
+        isFinal: true,
+        openclawCronRunSessionKey: 'cron:daily-copy:run:run-1',
+        openclawCronRunEntryIndex: 1,
+      },
+    },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: promptText },
+        { role: 'assistant', content: outputText, usage: { input: 19457, output: 1036 }, model: 'glm-5.1' },
+      ],
+    }),
+  };
+  adapter.channelSessionSync = new OpenClawChannelSessionSync({
+    coworkStore: store as never,
+    imStore: {
+      getSessionMappingByCoworkSessionId: () => ({
+        coworkSessionId: session.id,
+        openClawSessionKey: 'agent:main:dingtalk-connector:7d755fda:direct:0236',
+      }),
+    } as never,
+    getDefaultCwd: () => '/repo',
+  });
+
+  await adapter.syncSessionHistoryFromGateway(session.id, cronKey);
+
+  // local 恰好是权威子集时 full replace 是合法路径——但写入的条目里
+  // 不允许出现 user 指令条（未修复时 entry 0 会随整批一起写回）。
+  const lastReplaceArgs = getLastReplaceArgs();
+  if (getReplaceCallCount() > 0) {
+    expect(lastReplaceArgs?.authoritative.every((entry) => entry.type !== 'user')).toBe(true);
+  }
+  const conversation = session.messages
+    .filter((message) => message.type === 'user' || message.type === 'assistant')
+    .map((message) => `${message.type}:${message.content}`);
+  // 指令条一条都不进；产出条只维持原有的那一条。
+  expect(conversation).toEqual([`assistant:${outputText}`]);
+});
+
+test('syncCronRunHistory: IM mirror session with prompt-only history is neither wiped nor seeded', async () => {
+  // 同一修复的另一半：full replace 的输入滤掉指令条后可能一条不剩，此时必须直接
+  // 跳过 —— 拿空数组去 replace 会把整个 IM 会话清空。
+  const cronKey = 'agent:main:cron:daily-copy:run:run-1';
+  const { session, store, getReplaceCallCount } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '今天周几？', timestamp: 1, metadata: {} },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '[cron:daily-copy 每日文案] 每日文案2条（适合发朋友圈），每条150字左右' },
+      ],
+    }),
+  };
+  adapter.channelSessionSync = new OpenClawChannelSessionSync({
+    coworkStore: store as never,
+    imStore: {
+      getSessionMappingByCoworkSessionId: () => ({
+        coworkSessionId: session.id,
+        openClawSessionKey: 'agent:main:dingtalk-connector:7d755fda:direct:0236',
+      }),
+    } as never,
+    getDefaultCwd: () => '/repo',
+  });
+
+  await adapter.syncSessionHistoryFromGateway(session.id, cronKey);
+
+  expect(getReplaceCallCount()).toBe(0);
+  const conversation = session.messages
+    .filter((message) => message.type === 'user' || message.type === 'assistant')
+    .map((message) => `${message.type}:${message.content}`);
+  expect(conversation).toEqual(['user:今天周几？']);
+});
+
 test('prefetchChannelUserMessages also consumes existing reminder history backlog', async () => {
   const { session, store } = createHistoryStore([
     { id: 'msg-1', type: 'user', content: 'old user', timestamp: 1, metadata: {} },
@@ -13928,6 +15195,63 @@ test('刀2: ensureGatewayClientReady rejects with the tolerant-window error inst
   }
 });
 
+test('端口漂移: ensureGatewayClientReady 在网关换端口后强制重建客户端而不是复用指向死端口的旧客户端', async () => {
+  // 2026-11-11 登录慢 198–218s 现场：网关 18871→18870 重启，version/entryPath 都没变，
+  // 旧 needsNewClient 判「无需新建」→ 旧客户端对 18871 死端口 ECONNREFUSED 空转 3 分钟。
+  vi.useFakeTimers();
+  try {
+    const clientHelpers = createSocketAwareTestClient();
+    let gatewayUrl = 'ws://127.0.0.1:18871';
+    const adapter = new OpenClawRuntimeAdapter({
+      updateSession: () => {},
+      getSession: () => null,
+    } as never, {
+      startGateway: async () => ({ phase: 'running', message: '' }),
+      getGatewayConnectionInfo: () => ({
+        url: gatewayUrl,
+        token: 'token',
+        version: 'test-version',
+        clientEntryPath: '/tmp/openclaw-gateway-client.js',
+        port: 18871,
+        generation: 4,
+      }),
+      getGatewayProcessPid: () => 4242,
+      noteGatewaySelfRestart: () => {},
+      getLastGatewayFailure: () => null,
+    } as never);
+    adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
+    const internals = adapter as unknown as { ensureGatewayClientReady: () => Promise<void> };
+
+    // 第一次握手成功：客户端连 18871，url 记账生效。
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+    expect(firstClient).not.toBeNull();
+    expect((firstClient as { stopped: boolean }).stopped).toBe(false);
+    expect(clientHelpers.isOpen()).toBe(true);
+
+    // 网关重启换端口（resolveGatewayPort 的合法行为）。
+    gatewayUrl = 'ws://127.0.0.1:18870';
+
+    // 换端口后第一次 ensure：旧客户端必须被停掉（它只认 18871），按新 url 重建。
+    await internals.ensureGatewayClientReady();
+    expect((firstClient as { stopped: boolean }).stopped).toBe(true);
+    expect(adapter.gatewayClient).not.toBe(firstClient);
+    expect(adapter.gatewayClient).not.toBeNull();
+    expect(clientHelpers.isOpen()).toBe(true);
+    // 重建后的客户端真的可用。
+    await expect(adapter.gatewayClient!.request('sessions.patch', {})).resolves.toEqual({
+      subscribed: true,
+    });
+
+    // url 未变时的重复 ensure 走复用：不 stop、不换实例（保护正常路径不被重建风暴）。
+    const secondClient = adapter.gatewayClient;
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).toBe(secondClient);
+    expect((secondClient as { stopped: boolean }).stopped).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 test('刀2: service restart close (1012) is transient — keeps turns alive and flags the supervisor', async () => {
   vi.useFakeTimers();
   try {
@@ -14300,7 +15624,7 @@ function createCronFetchStore(options: {
   };
 }
 
-test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 transient', async () => {
+test('fetchSessionByKey 对定时任务 job key 回到落库会话，不造 transient', async () => {
   const { persisted, store, getSession } = createCronFetchStore({
     byAttributedTaskId: 'im-session-1',
   });
@@ -14308,8 +15632,9 @@ test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 tran
   const request = vi.fn(async () => ({ messages: [{ role: 'user', content: 'hi' }] }));
   adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
 
+  // job 级 key（不带 :run: 段）：本地归属优先（2026-11-06 场景原样保留）。
   const session = await adapter.fetchSessionByKey(
-    'agent:main:cron:job-english:run:run-1600',
+    'agent:main:cron:job-english',
   );
 
   // 拿到的必须是落库那一条：里面才有 system 报错，弹窗据此才能和列表行写成同一句话。
@@ -14321,6 +15646,81 @@ test('fetchSessionByKey 对定时任务 run key 回到落库会话，不造 tran
   expect(getSession).toHaveBeenCalledWith('im-session-1', 50);
   // 命中本地会话就不该再去问引擎 —— 一旦问了，chat.history 那份会盖掉真会话。
   expect(request).not.toHaveBeenCalled();
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-09 b5cf3031（钉钉私聊 / job e063ea24「发送英语口语对话」）：点运行历史
+// 15:20 那条，弹窗渲染出 10/16、11/06 到 11/09 各轮的大杂烩。根因：run 级 key
+// （`agent:<agent>:cron:<job>:run:<runId>`）也被「按 job 归属回落本地会话」劫持，
+// 拿回 IM 播报会话最近 50 条（多轮多天叠加）；而 runId 在引擎台账自动轮恒缺席、
+// 旧轮唤醒条又没有 openclawCronRunSessionKey，切片锚不中 → 整窗渲染。修法：run 级
+// key 先走 chat.history 拿那一轮的 isolated transcript；只有拿不到/全是引擎错误
+// 兜底文案（失败轮）才回落本地归属。
+// ---------------------------------------------------------------------------
+
+test('fetchSessionByKey 对 run key 优先引擎那一轮 transcript，不被本地 IM 会话劫持', async () => {
+  // 本地归属按 job 会命中 im-session-1（里面的消息全是别的轮次）——但 run 级 key
+  // 不该看它。
+  const { store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({
+    messages: [
+      { role: 'user', content: '[cron:job-english] 每次发送2段简短的英语对话' },
+      { role: 'assistant', content: '今天的英语口语练习来啦！' },
+    ],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1520',
+  );
+
+  // 引擎侧那一轮的 transcript 才是「这一轮」的权威记录。
+  expect(request).toHaveBeenCalledWith(
+    'chat.history',
+    expect.objectContaining({ sessionKey: 'agent:main:cron:job-english:run:run-1520' }),
+    expect.anything(),
+  );
+  expect(session?.id).toBe('transient-agent:main:cron:job-english:run:run-1520');
+  expect(session?.messages.some((message) => message.content === '今天的英语口语练习来啦！'))
+    .toBe(true);
+  // 本地归属那一步（job 级才走）不应被查询。
+  expect(store.getSessionIdByAttributedTaskId).not.toHaveBeenCalled();
+});
+
+test('fetchSessionByKey 对 run key 拿到纯错误兜底文案时回落本地归属会话', async () => {
+  const { persisted, store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  // 失败轮：chat.history 投影层只给了英文兜底（引擎侧没真正文）。
+  const request = vi.fn(async () => ({
+    messages: [
+      { role: 'user', content: '[cron:job-english] 每次发送2段简短的英语对话' },
+      { role: 'assistant', content: 'The agent run failed before producing a reply.' },
+    ],
+  }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1600',
+  );
+
+  // 2026-11-06 场景保住：回落本地会话，里面的中文 system 报错条才是弹窗该显示的。
+  expect(session?.id).toBe(persisted.id);
+  expect(session?.messages.some((message) => message.type === 'system')).toBe(true);
+  expect(store.getSessionIdByAttributedTaskId).toHaveBeenCalledWith('job-english');
+});
+
+test('fetchSessionByKey 对 run key 引擎无 transcript 时回落本地归属会话', async () => {
+  const { persisted, store } = createCronFetchStore({ byAttributedTaskId: 'im-session-1' });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  const request = vi.fn(async () => ({ messages: [] }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+
+  const session = await adapter.fetchSessionByKey(
+    'agent:main:cron:job-english:run:run-1600',
+  );
+
+  expect(session?.id).toBe(persisted.id);
 });
 
 test('fetchSessionByKey 优先按 scheduled_task_id 归属，落空才用 attributed', async () => {
@@ -14339,6 +15739,28 @@ test('fetchSessionByKey 优先按 scheduled_task_id 归属，落空才用 attrib
   expect(session?.id).toBe('cron-session-9');
   expect(store.getSessionIdByScheduledTaskId).toHaveBeenCalledWith('job-a', 'main');
   expect(store.getSessionIdByAttributedTaskId).not.toHaveBeenCalled();
+});
+
+// 2026-11-12 渠道来回切换修复的配套口径：announce 型 job 的本地 "[定时]" 会话改为
+// 休眠保留后，「按 job 归属」不再天然只命中 attributed —— 必须显式判投递形态，
+// announce 期 attributed（用户盯着的 IM 会话，近几轮都在里面）优先，休眠壳兜底。
+// 否则运行历史弹窗会指去旧历史的休眠壳，和列表侧（findCronSessionIdByJobId）
+// 的归属分叉。
+test('fetchSessionByKey 对 announce 型 job 优先 attributed 会话，休眠的本地壳只做兜底', async () => {
+  const { persisted, store } = createCronFetchStore({
+    byScheduledTaskId: 'cron-session-9',
+    byAttributedTaskId: 'im-session-1',
+  });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  adapter.channelSessionSync = {
+    resolveSession: () => null,
+    isCronJobAnnouncingToIm: () => true,
+  } as never;
+
+  const session = await adapter.fetchSessionByKey('agent:main:cron:job-a:run:run-1');
+
+  expect(session?.id).toBe(persisted.id);
+  expect(store.getSessionIdByAttributedTaskId).toHaveBeenCalledWith('job-a');
 });
 
 test('fetchSessionByKey 本地查不到归属时仍回落引擎历史', async () => {
@@ -14657,6 +16079,60 @@ test('reconcileUnsurfacedInterruptedCronRun 窗口反查不到唤醒消息时静
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
 
+test('reconcileUnsurfacedInterruptedCronRun 唤醒条没有 run key（被打断，回灌未发生）时降级认 pending 唤醒条', () => {
+  // [2026-11-10 会话 5f7d9d94 实锤] 引擎 cron started 事件不带 runId —— run 起飞
+  // 时 surfaceCronRunTaskMessage 写下的唤醒条只有 pendingScheduledTaskRun flag，
+  // runKey 全靠收尾后的 chat.history 回灌补写；被重启打断的轮回灌永不发生，
+  // 窗口反查永远拿不到 key。降级：窗口内有 pending 唤醒条即可认定归属 → 补报；
+  // runId 缺席，台账按 startedAtMs 记账（④ 层兜底比对已支持）。
+  const { adapter, session, store, kvDb, statusEvents } = createInterruptedReconcileHarness([
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
+  ]);
+  store.getCronRunKeyFromSessionWindow = () => null;
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.status).toBe('error');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunNoResult);
+
+  const ledger = listDroppedRuns(kvDb, 'job-1');
+  expect(ledger).toHaveLength(1);
+  expect(ledger[0]).toMatchObject({
+    jobId: 'job-1',
+    runId: null,
+    sessionId: session.id,
+    startedAtMs: WAKE_AT,
+    errorKey: CoworkErrorI18nKey.CronRunNoResult,
+  });
+
+  // 幂等：同一轮再对账，台账按 startedAtMs 兜底拦下，不重落。
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+  expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
+  expect(statusEvents).toHaveLength(1);
+});
+
+test('reconcileUnsurfacedInterruptedCronRun run key 缺席且窗口内只有非 pending 消息时仍跳过', () => {
+  // 降级判据不放宽到「窗口内任意 user 消息」：没有 pending 标记的 user 条
+  // 可能是用户手打的聊天，不构成这一轮的唤醒证据，宁缺勿错。
+  const { adapter, session, store, kvDb } = createInterruptedReconcileHarness([
+    { type: 'user', content: '普通聊天消息', timestamp: WAKE_AT, metadata: {} },
+  ]);
+  store.getCronRunKeyFromSessionWindow = () => null;
+
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+
+  expect(session.messages).toHaveLength(0);
+  expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
+});
+
 test('reconcileUnsurfacedInterruptedCronRun kv 台账已有该 run（跨进程已报过）时静默跳过', () => {
   // 前一个进程已补过报（surfaceDroppedCronRunNotice 落条时写台账）→ 本进程
   // 重启后再对账同一轮：第 ④ 层跨进程闸拦下，不重报。
@@ -14691,20 +16167,45 @@ test('reconcileUnsurfacedInterruptedCronRun 唤醒消息之后已有错误 syste
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
 });
 
-test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时静默跳过', () => {
-  // ⑤ 后半：assistant 有非空正文 —— CronRunNoResult 的「也没有任何结果」
-  // 会成谎话，只能不补（半截产出本身就在讲「跑到一半没了」）。
-  const { adapter, session, kvDb } = createInterruptedReconcileHarness([
+test('reconcileUnsurfacedInterruptedCronRun 被杀前已吐过字（半截产出）时落 CronRunInterruptedByRestart 条', () => {
+  // [2026-11-11 用户拍板] 「执行中被退出就要报」—— 1111 现场（会话 64d252ae /
+  // job 955dccb3）：run 起飞 6 秒、模型流式吐了字、退出硬杀，原先这条分支静默
+  // 跳过，会话里只剩 turn 头「已完成 · 4s」，用户看不到任何报错。现在改落
+  // CronRunInterruptedByRestart（不是 NoResult —— 那句「也没有任何结果」在正文
+  // 已在眼前的场景是谎话）。不写 kv 台账：引擎 receipt 已有 interrupted 行，
+  // 合成会双记。幂等：再 reconcile 一次，闸⑤ hasErrorNotice 看见这条 system 拦下。
+  const { adapter, session, store, kvDb, statusEvents } = createInterruptedReconcileHarness([
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
     { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
   ]);
+  // harness 只把消息装进 getSessionMessagesFrom 的固定返回值，session.messages
+  // 是空的。覆写成动态读 session.messages（真 store 行为，能看见本方法落的新条，
+  // 幂等断言才成立），就得先把消息真正放进会话。
+  session.messages.push(
+    { type: 'user', content: '任务提示词', timestamp: WAKE_AT, metadata: { pendingScheduledTaskRun: true } },
+    { type: 'assistant', content: '正在为您整理今天的科技', metadata: {} },
+  );
+  (store as Record<string, unknown>).getSessionMessagesFrom = () => [...session.messages];
 
   (adapter as unknown as InterruptedReconcileAdapter)
     .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
 
-  expect(session.messages).toHaveLength(0);
+  expect(session.status).toBe('error');
+  expect(statusEvents).toEqual([{ sessionId: session.id, status: 'error' }]);
+  const notice = session.messages[session.messages.length - 1];
+  expect(notice.type).toBe('system');
+  expect((notice.metadata as Record<string, unknown>).errorKey)
+    .toBe(CoworkErrorI18nKey.CronRunInterruptedByRestart);
+  expect((notice.metadata as Record<string, unknown>).cronJobId).toBe('job-1');
+  // 不写台账（引擎侧已有 interrupted receipt）。
   expect(listDroppedRuns(kvDb, 'job-1')).toEqual([]);
-});
 
+  // 幂等：同一轮再对账，闸⑤前半的 hasErrorNotice 已能看见这条 system 条。
+  (adapter as unknown as InterruptedReconcileAdapter)
+    .reconcileUnsurfacedInterruptedCronRun('job-1', WAKE_AT);
+  expect(session.messages.filter((m) => m.type === 'system')).toHaveLength(1);
+  expect(statusEvents).toHaveLength(1);
+});
 test('reconcileUnsurfacedInterruptedCronRun 半截产出是空串时不拦（run 零字被杀）', () => {
   // 与上一条相对：assistant 空正文不算产出 —— 1109 现场正是零产出被杀。
   const { adapter, session, kvDb } = createInterruptedReconcileHarness([
@@ -14842,4 +16343,136 @@ test('input_delta 的 diff 字段残缺时不落占位步骤', () => {
 
   expect(session.messages.filter((m) => m.type === 'tool_use')).toHaveLength(0);
   expect(turn.toolUseMessageIdByToolCallId.has('call-delta-bad')).toBe(false);
+});
+
+// ─── 退化输出清理（2026-11-12 客户机 a4b51ff0）─────────────────────────────
+// 现场：kimi-k2.6 的可见回答退化成一长串「!」（251 个，两次），引擎侧的
+// repetitive-output-recovery 正确重试并报 incomplete-turn，但它只替换 transcript，
+// 已经通过 agent 流式 / chat.delta / chat.final 落进本地 store 的三条 assistant
+// 消息（两条 isCommentary:true 的终态 + 一条 isStreaming:true 的中间态）原样留在
+// 会话里 —— 用户看到的就是两三行感叹号。客户端在错误终态出口清掉它们。
+test('chat error removes assistant messages whose answer degenerated to a repeated character run', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const degeneration = '!'.repeat(251);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '现在接着修改【清欠工作辅助】', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: degeneration,
+        timestamp: 2,
+        metadata: { isStreaming: false, isFinal: true, isCommentary: true },
+      },
+      {
+        id: 'msg-3',
+        type: 'assistant',
+        content: degeneration,
+        timestamp: 3,
+        metadata: { isStreaming: true, isFinal: false },
+      },
+      {
+        id: 'msg-4',
+        type: 'assistant',
+        content: 'Let me read the Excel template to understand the fields.',
+        timestamp: 4,
+        metadata: { isStreaming: false, isFinal: true, isCommentary: true },
+      },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-repetitive');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-repetitive',
+      sessionKey,
+      errorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+    }, 1);
+
+    // 两条退化的 assistant 消息被清掉，正常的那条（读 Excel 的说明）留着。
+    const assistantContents = session.messages
+      .filter((message) => message.type === 'assistant')
+      .map((message) => message.content);
+    expect(assistantContents).toEqual(['Let me read the Excel template to understand the fields.']);
+    // 错误条照常落库 —— 用户看到的是「模型这一轮没有生成回复」，不是感叹号。
+    expect(session.status).toBe('error');
+    expect(session.messages.some((message) => message.type === 'system')).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
+});
+
+// 只清**本轮**（最后一条 user 之后）。历史轮里用户自己发的「!!!」、上一条正常回答
+// 里恰好出现的分隔线都在那条线之前，不能碰 —— 判据见 deleteRepetitiveAssistantMessages
+// 的窗口注释。
+test('degenerate assistant text from an earlier turn survives a later chat error', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const degeneration = '!'.repeat(251);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '上一轮的问题', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: degeneration, timestamp: 2, metadata: {} },
+      { id: 'msg-3', type: 'user', content: '这一轮的问题', timestamp: 3, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-repetitive-history');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-repetitive-history',
+      sessionKey,
+      errorMessage: 'LLM request failed.',
+    }, 1);
+
+    expect(session.messages.some((message) => (
+      message.type === 'assistant' && message.content === degeneration
+    ))).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
+});
+
+// 正常回答里的重复字符形态（表格分隔线、强调用的 `---`）不能误删。
+test('chat error keeps ordinary assistant answers that merely repeat a character', () => {
+  const originalEnv = process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+  process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
+  try {
+    const tableSeparator = '|---|---|'.repeat(20);
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '整理台账', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: tableSeparator, timestamp: 2, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-table-answer');
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleChatEvent({
+      state: 'error',
+      runId: 'run-table-answer',
+      sessionKey,
+      errorMessage: 'LLM request failed.',
+    }, 1);
+
+    expect(session.messages.some((message) => (
+      message.type === 'assistant' && message.content === tableSeparator
+    ))).toBe(true);
+  } finally {
+    if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
+    else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
+  }
 });

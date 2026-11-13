@@ -8,17 +8,20 @@ const flushText = (
   nodes: React.ReactNode[],
   buffer: string[],
   keyPrefix: string,
+  leadingContent?: React.ReactNode,
+  onScroll?: React.UIEventHandler<HTMLDivElement>,
 ): void => {
   if (buffer.length === 0) return;
   const text = buffer.join('\n');
   buffer.length = 0;
-  if (!text.trim()) return;
+  if (!text.trim() && !leadingContent) return;
   nodes.push(
     <div
       key={`${keyPrefix}-${nodes.length}`}
+      onScroll={onScroll}
       className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words dark:text-foreground/90"
     >
-      {text}
+      {leadingContent}{text}
     </div>
   );
 };
@@ -26,6 +29,8 @@ const flushText = (
 const renderUserMessageParts = (
   content: string,
   onImageClick?: (image: { src: string; alt?: string | null }) => void,
+  leadingContent?: React.ReactNode,
+  onScroll?: React.UIEventHandler<HTMLDivElement>,
 ): React.ReactNode[] => {
   const nodes: React.ReactNode[] = [];
   const textBuffer: string[] = [];
@@ -36,7 +41,9 @@ const renderUserMessageParts = (
       return;
     }
 
-    flushText(nodes, textBuffer, `text-${index}`);
+    if (leadingContent && textBuffer.length === 0) textBuffer.push('');
+    flushText(nodes, textBuffer, `text-${index}`, leadingContent, onScroll);
+    leadingContent = undefined;
     nodes.push(
       <MarkdownContent
         key={`image-${index}`}
@@ -48,7 +55,7 @@ const renderUserMessageParts = (
     );
   });
 
-  flushText(nodes, textBuffer, 'text-tail');
+  flushText(nodes, textBuffer, 'text-tail', leadingContent, onScroll);
   return nodes;
 };
 
@@ -56,16 +63,20 @@ interface UserMessageContentProps {
   content: string;
   className?: string;
   onImageClick?: (image: { src: string; alt?: string | null }) => void;
+  leadingContent?: React.ReactNode;
+  onScroll?: React.UIEventHandler<HTMLDivElement>;
 }
 
 const UserMessageContent: React.FC<UserMessageContentProps> = ({
   content,
   className = '',
   onImageClick,
+  leadingContent,
+  onScroll,
 }) => {
   return (
     <div className={`min-w-0 max-w-full text-markdown-body-compact ${className}`}>
-      {renderUserMessageParts(content, onImageClick)}
+      {renderUserMessageParts(content, onImageClick, leadingContent, onScroll)}
     </div>
   );
 };

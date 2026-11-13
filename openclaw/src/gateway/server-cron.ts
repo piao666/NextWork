@@ -930,6 +930,7 @@ export function buildGatewayCronService(params: {
       onExecutionPhase,
       onLaneWait,
       executionIdentity,
+      userInvoked,
     }) => {
       const { agentId, cfg: runtimeConfig } = resolveCronAgent(job.agentId);
       const sessionKey = resolveCronSessionTargetSessionKey(job.sessionTarget) ?? `cron:${job.id}`;
@@ -943,6 +944,7 @@ export function buildGatewayCronService(params: {
         onExecutionPhase,
         onLaneWait,
         executionIdentity,
+        userInvoked,
         agentId,
         sessionKey,
         lane: "cron",

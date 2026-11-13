@@ -76,3 +76,16 @@ test.each([true, false])('places translation beside the thinking heading while s
   expect(html).toContain('<div class="flex items-center gap-2"><button');
   expect(html).toContain(`</button><div class="ml-auto flex shrink-0 items-center"><button>${i18nService.t('thinkingTranslate')}</button></div></div>`);
 });
+
+
+test.each([false, true])('expanded thinking has a 200px scroll limit (streaming=%s)', (isStreaming) => {
+  vi.mocked(useState).mockReturnValueOnce([true, vi.fn()]);
+  const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
+    message: { id: 'height-limit', type: 'assistant', content: 'Thinking content', timestamp: 1,
+      metadata: { isThinking: true, isStreaming } },
+  }));
+  expect(html).toContain('max-h-[200px] overflow-y-auto');
+  expect(html).toContain('border-l-4 border-border py-2 pl-4 pr-3');
+  expect(html).not.toContain('pl-4 pr-3 pb-2');
+  expect(html).toContain('Thinking content');
+});

@@ -421,6 +421,17 @@ export interface ChannelSessionSyncDeps {
   /** Optional synchronous lookup: jobId → delivery routing (to suppress local
    *  cron sessions for jobs that announce into an IM conversation). */
   resolveJobDelivery?: (jobId: string) => ScheduledTaskJobDelivery | null;
+  /**
+   * 本地 cron 会话被 reclaimLocalCronSessions 删除后通知渲染侧（发
+   * `cowork:sessions:changed`，渲染侧 loadSessions 会把死条目从侧边栏摘掉）。
+   *
+   * 可选：测试替身不实现就跳过。缺了这个回调的现场（2026-11-09 任务
+   * d8803219「儿歌分享」切到微信投递）：旧会话 c7d7c7d4 在 DB 里被删了，
+   * 但删除是主进程自己发起的、没有广播，侧边栏死条目一直挂着 ——
+   * 18:59 删的会话，19:12 用户还能看到「儿歌分享 · 11 分钟前」，
+   * 点进去 load 报 session not found，界面什么都不做。
+   */
+  notifySessionsRemoved?: (sessionIds: string[]) => void;
 }
 
 export class OpenClawChannelSessionSync {
@@ -429,6 +440,7 @@ export class OpenClawChannelSessionSync {
   private readonly getDefaultCwd: (agentId?: string) => string;
   private readonly resolveJobName: ((jobId: string) => string | null) | null;
   private readonly resolveJobDelivery: ((jobId: string) => ScheduledTaskJobDelivery | null) | null;
+  private readonly notifySessionsRemoved: ((sessionIds: string[]) => void) | null;
 
   /** In-memory cache: openclawSessionKey → local sessionId. */
   private readonly syncedSessionKeys = new Map<string, string>();
@@ -449,6 +461,7 @@ export class OpenClawChannelSessionSync {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.resolveJobName = deps.resolveJobName ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
+    this.notifySessionsRemoved = deps.notifySessionsRemoved ?? null;
   }
 
   private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
@@ -1021,6 +1034,14 @@ export class OpenClawChannelSessionSync {
       { jobId, agentId, sessionIds: reclaimable },
     );
     this.coworkStore.deleteSessions(reclaimable);
+    // 删除是主进程发起的，渲染侧列表只有 `cowork:sessions:changed` 这一个刷新入口
+    //（services/cowork.ts 的 onSessionsChanged → loadSessions）——不推的话侧边栏
+    // 死条目一直挂着，点进去 load 报 not found（2026-11-09 现场，见 dep 的注释）。
+    try {
+      this.notifySessionsRemoved?.(reclaimable);
+    } catch (error) {
+      console.warn('[ChannelSessionSync] failed to notify renderer of reclaimed sessions:', error);
+    }
   }
 
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
@@ -1057,14 +1078,23 @@ export class OpenClawChannelSessionSync {
       // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
       // 所以这里不摘，这条路径就永远有这个漏。
       //
-      // 摘绑定，并回收历史上已经建出来的旧 "[定时]" 会话 —— 缓存冷时先建、
+      // 摘绑定，并回收这个 job 名下**多余的**旧 "[定时]" 会话 —— 缓存冷时先建、
       // 之后确认是 IM 播报的那些，就靠这里收尾。见 reclaimLocalCronSessions。
+      //
+      // ⚠️ 2026-11-12 起回收必须带 keep：任务在「不通知」时期攒下的正主会话**保留
+      // 休眠**，不再跟着删。删了的话，用户把通知从微信/钉钉切回「不通知」（每切换
+      // 一次都会走一遍这里），下一轮 run 的持久会话查询（resolveOrCreateCronSession
+      // 复用路径）查不到，只能新建 —— 左侧对话列表每切一次渠道就多一条记录，旧的那
+      // 条在 DB 里已死、点开 not found（1.1.1 灰度包实机：生活妙招分享来回切，旧壳
+      // 全部点不开）。休眠期间事件照旧只归 IM 会话（本分支的返回值不变），切回
+      // 「不通知」后复用路径把这条会话接回来继续写 —— 一个 job 始终只有一条对话。
+      const announceAgentId = cronKey.agentId || DEFAULT_MANAGED_AGENT_ID;
+      const newestLocalSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(cronKey.scheduledTaskId, announceAgentId)
+        : null;
       this.syncedSessionKeys.delete(cronKey.cacheKey);
       this.syncedSessionKeys.delete(sessionKey);
-      this.reclaimLocalCronSessions(
-        cronKey.scheduledTaskId,
-        cronKey.agentId || DEFAULT_MANAGED_AGENT_ID,
-      );
+      this.reclaimLocalCronSessions(cronKey.scheduledTaskId, announceAgentId, newestLocalSessionId ?? undefined);
       return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
 
@@ -1241,39 +1271,95 @@ export class OpenClawChannelSessionSync {
   }
 
   /**
-   * 按 jobId 找该任务**当前那条本地会话**（没有则 null）。
+   * 按 jobId 找该任务**当前那条会话**（没有则 null）。
    *
    * 与 findExistingCronSessionId 的差别只在入参：那条要一个
    * `agent:<id>:cron:<jobId>` 形态的 sessionKey（调用方都在处理 cron 事件，手上
-   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用。目前唯一的调用方是
-   * OpenClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted：限流重试额度用尽是
-   * CronJobService 的账本说了算的（它按 jobId 记账），那一刻没有任何 run 上下文。
-   *
-   * 口径与 findExistingCronSessionId 保持一致：播报到 IM 的 job 一律返回 null
-   *（理由见那条的说明）—— 这类任务的失败提示该走 IM 自己的投递链路，不在本地
-   *「[定时]」会话里另开一处说法。
+   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用（限流重试用尽、
+   * 超时重试用尽、重启打断对账）。
    *
    * 只读不建：找不到就返回 null，绝不顺手 resolveOrCreate —— 这个出口的语义是
    *「往已有会话里补一条说明」，没有会话可补时静默跳过，不该因为一条提示凭空造出一个
-   * 会话来。也刻意不写 syncedSessionKeys 缓存：额度用尽只结算一次（见 CronJobService
-   * 的 countedRunAtMs），一次任务运行最多走到这里一次，没有热路径可言。
+   * 会话来。也刻意不写 syncedSessionKeys 缓存：这些出口每次任务运行最多走到一次，
+   * 没有热路径可言。
+   *
+   * ⚠️ **IM 播报型任务也必须能定位到会话**（2026-11-11 本机现场定案）。这里原先
+   * 有一句 `if (this.cronJobAnnouncesToIm(jobId)) return null;`，理由抄的是
+   * findExistingCronSessionId 那条：「这类任务的失败提示该走 IM 自己的投递链路，
+   * 不在本地 "[定时]" 会话里另开一处说法」。但那条理由只对「给 job 另建一个本地
+   * [定时] 壳」成立，对 **attributed 会话**恰恰相反 —— 播报型任务的结果本身就落在
+   * IM 会话里（`attributed_task_id` 列），那条会话就是用户在左侧列表里盯着的那一行。
+   * 返回 null 之后 reconcile 闸① 直接早退，一个字都落不进去：
+   *
+   *   17:50:53 引擎把这一轮判成 error（`cron: job interrupted by gateway restart`）→
+   *   `[CronRunStatus] interrupted-run reconcile: no local session for the job; skipping`
+   *   → 会话 26c9acfb 停在 completed、左侧无红叉、会话里也没有任何报错条。
+   *
+   * 而且运行历史弹窗走的是另一条路（OpenClawRuntimeAdapter.resolveLocalSessionIdForCronJob
+   * 直接查 scheduled_task_id → attributed_task_id，没有这层 announce 判断），
+   * 于是同一个 job 弹窗能拿到会话、列表拿不到 —— 两条路口径分叉。
+   *
+   * 现在改成「scheduled_task_id 落空后回落 attributed_task_id」，与弹窗那条同序。
+   * 仍然只读不建，不会给播报型任务凭空造出本地 [定时] 壳。
+   *
+   * 注意与 resolveOrCreateCronSession / findExistingCronSessionId 的区别：那两条是
+   * **给 run 找落点**（会新建、要服从投递路由），announce 型必须让位给 IM 会话；
+   * 本条只**读**已存在的归属，两类都要认。
+   *
+   * 2026-11-12 起顺序投递感知：announce 型 job 的本地 "[定时]" 会话改为**休眠保留**
+   * （不再删除，见 resolveOrCreateCronSession 的 announce 分支），于是第 1 步
+   * （scheduled_task_id）不再天然为空 —— 不加处理的话，错误/打断对账会落进那条
+   * 休眠会话，而用户在 IM 渠道里盯着的 attributed 会话反而拿不到红叉，等于把
+   * 1111 的修复翻回去。announce 型一律 attributed 优先、休眠会话兜底；
+   * 「不通知」型维持 scheduled 优先（此时 attributed 若有也是上一段播报期的
+   * 残留，不该抢正主的归属）。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return null;
-    if (this.cronJobAnnouncesToIm(normalizedJobId)) return null;
 
-    const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
-      ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
-      : null;
-    if (!persistedSessionId) return null;
-    if (!this.coworkStore.getSession(persistedSessionId, 0)) return null;
-    return persistedSessionId;
+    const resolveScheduled = (): string | null => {
+      const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
+        : null;
+      if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
+        return persistedSessionId;
+      }
+      return null;
+    };
+
+    // IM 播报型任务：结果落在 attributed 会话里，那条就是用户盯着的行。
+    const resolveAttributed = (): string | null => {
+      const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
+        ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
+        : null;
+      if (!attributedSessionId) return null;
+      if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
+      return attributedSessionId;
+    };
+
+    if (this.cronJobAnnouncesToIm(normalizedJobId)) {
+      return resolveAttributed() ?? resolveScheduled();
+    }
+    return resolveScheduled() ?? resolveAttributed();
   }
 
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();
+  }
+
+  /**
+   * job 当前是否把结果播报进 IM 会话（只读投递配置，不碰任何绑定）。
+   *
+   * 给 ChannelSessionSync 之外的归属查询用（如 adapter 的
+   * resolveLocalSessionIdForCronJob）：本地 "[定时]" 会话休眠保留后，「这个 job
+   * 的会话在哪」的答案取决于投递形态 —— announce 型看 attributed_task_id，
+   * 不通知型看 scheduled_task_id —— 两个查询口必须同一个判据，否则弹窗和列表
+   * 各指各的。缓存冷时判不出返回 false，调用方回落既有的兜底顺序。
+   */
+  isCronJobAnnouncingToIm(jobId: string): boolean {
+    return this.cronJobAnnouncesToIm(jobId.trim());
   }
 
   /**

@@ -8,6 +8,7 @@ const source = readFileSync(path.resolve('src/renderer/components/agent/AgentsVi
 const skillSelector = readFileSync(path.resolve('src/renderer/components/agent/AgentSkillSelector.tsx'), 'utf8');
 const translations = readFileSync(path.resolve('src/renderer/services/i18n.ts'), 'utf8');
 const appearance = readFileSync(path.resolve('src/renderer/components/agent/employeeAppearance.css'), 'utf8');
+const markdownAppearance = readFileSync(path.resolve('src/renderer/components/agent/agentProfileMarkdownEditor.css'), 'utf8');
 const globalAppearance = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
 const toolbar = source.slice(source.indexOf('data-employee-toolbar="true"'), source.indexOf('{/* Content */}'));
 const secondaryTabs = source.slice(source.indexOf('const CategoryTabs ='), source.indexOf("CategoryTabs.displayName ="));
@@ -16,6 +17,16 @@ const market = source.slice(source.indexOf('const MarketTab:'));
 const declarationsFor = (selector: string) => {
   const declarations: Record<string, string> = {};
   postcss.parse(appearance).walkRules(rule => {
+    if (rule.selector !== selector) return;
+    if (rule.parent?.type === 'atrule') return;
+    rule.walkDecls(declaration => { declarations[declaration.prop] = declaration.value; });
+  });
+  return declarations;
+};
+
+const markdownDeclarationsFor = (selector: string) => {
+  const declarations: Record<string, string> = {};
+  postcss.parse(markdownAppearance).walkRules(rule => {
     if (rule.selector !== selector) return;
     if (rule.parent?.type === 'atrule') return;
     rule.walkDecls(declaration => { declarations[declaration.prop] = declaration.value; });
@@ -61,7 +72,7 @@ describe('employee design component states', () => {
     expect(toolbar).toContain('orderedPrimaryCategories.map');
     expect(toolbar).toContain("activeTab === 'myAgents' ? (");
     expect(toolbar).toContain('EmployeeIconName.Back');
-    expect(toolbar).toContain('setActiveTab(getPrimaryTabKey(firstCategory.id))');
+    expect(toolbar).toContain('selectTab(getPrimaryTabKey(firstCategory.id))');
   });
 
   test('uses a 32px secondary category row and single-column 500px cards at a 540px content width', () => {
@@ -81,6 +92,17 @@ describe('employee design component states', () => {
     const refresh = source.slice(source.indexOf('const refreshMarketCascade ='), source.indexOf('const loadMarketData ='));
     expect(refresh).toContain('setPrimaryCategories(employeesService.toPrimaryCategories(tree))');
     expect(refresh).not.toContain('setActiveTab');
+  });
+
+  test('manual tab selection wins over the deferred initial-tab application', () => {
+    // 用户手动切换 tab 时必须置 hasAppliedInitialPrimaryTabRef，
+    // 否则一级分类加载完成后 loadPrimaryCategories 会把用户已点开的
+    // 「我的数字分身」覆盖回第一个分类 tab（未加载完成时点击尤其如此）
+    expect(source).toContain('const selectTab = useCallback((tab: TabType) => {');
+    expect(source).toContain('hasAppliedInitialPrimaryTabRef.current = true');
+    expect(source).toContain('setActiveTab(tab)');
+    const initialApply = source.slice(source.indexOf('const loadPrimaryCategories ='), source.indexOf('const deriveCategoryView ='));
+    expect(initialApply).toContain('if (!hasAppliedInitialPrimaryTabRef.current)');
   });
 
   test('uses the design backdrop and lets description height follow its content', () => {
@@ -212,6 +234,30 @@ describe('installed employee design', () => {
     expect(source).toContain('onClick={handleCancel}');
   });
 
+  test('matches the settings edit and preview controls at regular width', () => {
+    expect(source).toContain('employeeAppearance');
+    expect(source).toContain('showCharacterCount');
+    expect(declarationsFor('.employee-settings-switch')).toMatchObject({ width: '306px', height: '38px', gap: '6px', padding: '3px' });
+    expect(markdownDeclarationsFor('.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar')).toMatchObject({
+      position: 'absolute', top: '-49px', right: '0', width: '120px', height: '28px', gap: '0', padding: '2px', 'border-radius': '10px',
+    });
+    expect(markdownDeclarationsFor('.agent-profile-markdown-editor--employee .agent-profile-markdown-toolbar button')).toMatchObject({
+      width: '58px', height: '24px', gap: '2px', padding: '4px 8px', 'border-radius': '8px', 'font-size': '12px', 'line-height': '16px',
+    });
+    expect(markdownDeclarationsFor('.agent-profile-markdown-count')).toMatchObject({ right: '12px', bottom: '8px', 'font-size': '12px', 'line-height': '16px' });
+  });
+
+  test('uses the compact 340px settings controls from the minimum-width design', () => {
+    expect(markdownAppearance).toContain('@container employee-page (max-width: 760px)');
+    expect(markdownAppearance).toContain('width: 68px;');
+    expect(markdownAppearance).toContain('width: 32px;');
+    expect(markdownAppearance).toContain('button > span');
+    expect(appearance).toContain('width: 240px;');
+    expect(appearance).toContain('width: 76px;');
+    expect(appearance).toContain('width: 48px;');
+    expect(appearance).toContain('width: 62px;');
+  });
+
   test('matches the avatar switch state and keeps the selected tab underline visible', () => {
     expect(source).toContain('employee-avatar-mask');
     expect(source).toContain('iconfont icon-NC_icon_qiehuan1');
@@ -231,7 +277,7 @@ describe('installed employee design', () => {
   });
 
   test('keeps the skill hint icon aligned without adding a settings hint row', () => {
-    expect(skillSelector).toContain('<EmployeeTaskErrorIcon className="employee-task-error-icon"');
+    expect(skillSelector).toContain('<EmployeeHintIcon className="employee-task-error-icon mt-[3px] h-3.5 w-3.5 shrink-0"');
     expect(source).not.toContain('InformationCircleIcon');
     expect(declarationsFor('.my-employee-skill-picker [data-employee-skill-hint]')).toMatchObject({
       height: '20px', 'align-items': 'flex-start', gap: '6px', padding: '0', color: '#868686',
@@ -298,7 +344,7 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain('text-[16px] font-medium leading-[22px]');
     expect(toolbar).toContain('text-[#868686] hover:text-black');
     expect(toolbar).toContain("? 'text-black dark:text-foreground'");
-    expect(toolbar).toContain('setActiveTab(tabKey)');
+    expect(toolbar).toContain('selectTab(tabKey)');
     expect(toolbar).toContain('loadEmployeesBySearchRef.current(searchKeyword)');
     expect(toolbar).toContain('canScrollPrimaryTabsLeft &&');
     expect(toolbar).toContain('canScrollPrimaryTabsRight &&');
@@ -311,9 +357,9 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain('h-8 w-[72px]');
     expect(toolbar).toContain('rounded-lg bg-[#181818] px-3');
     expect(toolbar).toContain('border border-[#EBEBEB]');
-    expect(toolbar).toContain('bg-[#E1E3E8]');
+    expect(toolbar).toContain('bg-black/[0.08]');
     expect(toolbar).toContain('text-[#585858]');
-    expect(toolbar).toContain("setActiveTab('myAgents')");
+    expect(toolbar).toContain("selectTab('myAgents')");
     expect(toolbar).toContain('enabledAgents.length');
     expect(toolbar).toContain('onClick={() => setIsCreateOpen(true)}');
     expect(toolbar).toContain('disabled={updatableCount === 0 || isUpdating}');
@@ -326,8 +372,10 @@ describe('employee market toolbar appearance', () => {
     expect(translations).toContain("createDigitalEmployee: '创建数字员工'");
     expect(translations).toContain("myAgents: '\u6570\u5b57\u5206\u8eab'");
     expect(translations).toContain("myAgents: 'Digital Twin'");
-    expect(translations).toContain("employeeCardInstall: '\u53ec\u5524'");
-    expect(translations).toContain("employeeCardInstall: 'Summon'");
+    expect(translations).toContain("employeeCardInstall: '添加'");
+    expect(translations).toContain("employeeCardInstall: 'Add'");
+    expect(translations).toContain("employeeCardUse: '召唤'");
+    expect(translations).toContain("employeeCardUse: 'Summon'");
     expect(toolbar).toContain("i18nService.t('employeeAddedEntry')");
     expect(toolbar).toContain("i18nService.t('searchDigitalEmployee')");
     expect(toolbar).toContain("i18nService.t('create')");
@@ -371,6 +419,7 @@ describe('employee market cards', () => {
     expect(market).toContain('h-32 w-full min-w-0 grow');
     expect(market).toContain('gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5');
     expect(market).toContain('data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl');
+    expect(market).toContain('image.style.transform = `scale(${getEmployeeCardAvatarScale(image.currentSrc || image.src, assetBaseUrl)})`');
     expect(market).toContain('flex h-9 shrink-0 items-start gap-3');
     expect(market).toContain('min-w-0 flex-1 self-center truncate text-[14px]');
     expect(source).toContain('h-6 w-6 shrink-0 items-center justify-center gap-0.5 rounded-md bg-black/[0.05] p-2');

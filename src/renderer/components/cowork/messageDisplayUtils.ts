@@ -91,7 +91,7 @@ const ANSI_ESCAPE_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 // 剥离时若不连前导 `[` 一起吃掉，界面上就会留下一个孤零零的 `[`
 // ——那正是用户看到的那一行。
 export const MEDIA_TOKEN_DISPLAY_RE = /\n?[ \t]*\[?MEDIA:\s*`?[^`\n]+?`?\]?\s*$/gim;
-const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
+export const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
 export const TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS = 16 * 1024;
 export const TOOL_RESULT_COLLAPSED_PREVIEW_MAX_CHARS = 4 * 1024;
 export const STRUCTURED_TEXT_FORMAT_MAX_CHARS = 128 * 1024;
@@ -1149,6 +1149,114 @@ export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefin
   isSurfacedCronPrompt(message ?? undefined) || isEngineCronRunPrompt(message ?? undefined);
 
 /**
+ * 定时任务轮的「思考段」是不是被回灌清单支配的誊抄段（仅展示层过滤，不动落库）。
+ *
+ * 背景（2026-11-05 修复 + 2026-11-09 fengyan 机复发定案）：cron 回灌块为防重复把
+ * 「已发过的内容」整份注入 user 消息，引擎侧 FOOTER 禁令已扩到思考过程
+ * （b70b46879「也不要在思考过程里逐条誊抄」），但 qwen3.6-plus 实测拿到明确禁令
+ * 仍在 thinking 里整段重抄清单（e72ac228 轮 5 段思考有 3 段誊抄，措辞各不相同，
+ * 逐字比对排除投递层重复）。软约束对它失效，展示侧兜底成了唯一防线。
+ *
+ * 形态判据（对**原始** thinking 文本算，不翻译后算）：
+ * - 编号行 = `1. xxx` / `2、xxx` 这类 ≤2 位数序号打头的短行；
+ * - 路径一（占比）：非空行里编号行占比 ≥ 40% 且编号行 ≥ 3 行 → 判为誊抄段。
+ *   誊抄段的主体就是清单本身（实测 seq 10/13/18 三段占比 70%+），阈值收得
+ *   宁漏勿误：正常思考里偶尔列个两三条要点（如「方案 A/B」枚举）不会中招。
+ * - 路径二（引导句，2026-11-10 补）：段内出现「已发送过的内容（避免重复）：」
+ *   这类**清单引导句**且其后跟 ≥3 行编号行 → 也判誊抄段，不看占比。zskjyxgs 机
+ *   15:20 轮实证（e3f78708）：第 4 段把 5 条已发清单誊抄后**混排**了 12 行新搜索
+ *   结果，编号行占比被稀释到 29%，路径一漏判——但「已发送过的内容（避免重复）：」
+ *   引导句在，誊抄动作的指纹比占比更稳。qwen 中英措辞都收（`Previously covered`
+ *   / `Already sent` 等，1109 fengyan 机实录）。仍限 cron 轮，普通会话列要点不中招。
+ *
+ * 内容闸（2026-11-12 补，修误杀）：上面两条路径只看**形状**（编号行多少、占比、
+ * 有没有引导句），分不出「誊抄回灌清单」和「模型自己列候选主题」——两者都是
+ * 一屏编号行。zoeclaw 机 265809a7 会话语料回放：10/26~10/31 那批编号行与唤醒
+ * 消息逐字重合（真誊抄），11/01 起的 8 轮编号行是模型自列的候选方向，与唤醒
+ * 消息**零重合**，却被旧判据整段吞掉（用户报「思考过程啥都没有」，11-12 11:27
+ * 那轮 10/21 行全灭）。现要求：编号行里至少 3 行能在本轮唤醒消息原文里找到
+ * （粗切词后覆盖率 ≥60%），才认形状判据。调用方不传唤醒消息时一律不判
+ * （宁漏勿误：漏渲染一段誊抄只是啰嗦，误杀正常思考是功能缺失）。
+ */
+const NUMBERED_LINE_RE = /^\s*\d{1,2}[.、)）]\s*\S/;
+
+/** 清单引导句：模型重抄回灌清单前的自报家门。中英常见措辞都收，宁漏勿滥。 */
+const RESTATEMENT_CUE_RE =
+  /已发送过的|已发送的|已发过的|避免重复|已涵盖|已推送过|previously\s+(?:covered|sent|recommended|shared)|already\s+sent|already\s+covered|sent\s+before|avoid\s+repeat/i;
+
+/** 内容闸阈值：单行覆盖率达到它才算「这行是从唤醒消息里抄来的」。 */
+const RESTATEMENT_ROW_COVERAGE = 0.6;
+
+/** 内容闸阈值：至少这么多行命中，才认形状判据（照旧 3 行的口径）。 */
+const RESTATEMENT_MIN_ROWS = 3;
+
+/**
+ * 重叠度用的粗切词：英文按 ≥3 字符整词，中文按 bigram（双字滑窗）。
+ * 全角先折半角、统一小写，标点全部丢弃 —— 只比「内容」，不比排版。
+ */
+const tokenizeForOverlap = (text: string): string[] => {
+  const normalized = text
+    .replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .toLowerCase();
+  const tokens: string[] = [];
+  for (const match of normalized.matchAll(/[a-z][a-z0-9'-]{2,}/g)) tokens.push(match[0]);
+  const cjkOnly = normalized.replace(/[^一-鿿]+/g, ' ');
+  for (const segment of cjkOnly.split(' ')) {
+    if (segment.length === 0) continue;
+    if (segment.length === 1) {
+      tokens.push(segment);
+      continue;
+    }
+    for (let i = 0; i + 1 < segment.length; i += 1) tokens.push(segment.slice(i, i + 2));
+  }
+  return tokens;
+};
+
+/** 这些编号行里有几行是真从唤醒消息里抄来的（覆盖率 ≥ 阈值）。 */
+const countRestatedRows = (
+  numberedLines: readonly string[],
+  wakeMessageText: string | null | undefined,
+): number => {
+  if (!wakeMessageText) return 0;
+  const referenceTokens = new Set(tokenizeForOverlap(wakeMessageText));
+  if (referenceTokens.size === 0) return 0;
+  let restated = 0;
+  for (const line of numberedLines) {
+    const tokens = tokenizeForOverlap(line);
+    if (tokens.length === 0) continue;
+    let hits = 0;
+    for (const token of tokens) {
+      if (referenceTokens.has(token)) hits += 1;
+    }
+    if (hits / tokens.length >= RESTATEMENT_ROW_COVERAGE) restated += 1;
+  }
+  return restated;
+};
+
+/**
+ * @param wakeMessageText 本轮唤醒消息原文（`turn.userMessage.content`）。誊抄的
+ *   比对源；缺省时任何段都不判誊抄（见上面「内容闸」段）。
+ */
+export const isCronThinkingRestatementSegment = (
+  text: string | null | undefined,
+  wakeMessageText?: string | null,
+): boolean => {
+  if (!text) return false;
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line !== '');
+  if (lines.length === 0) return false;
+  const numberedLines = lines.filter(line => NUMBERED_LINE_RE.test(line));
+  if (numberedLines.length < RESTATEMENT_MIN_ROWS) return false;
+  // 内容闸：编号行得真能在唤醒消息里找到，否则只是模型自己在列候选，不能吞。
+  if (countRestatedRows(numberedLines, wakeMessageText) < RESTATEMENT_MIN_ROWS) return false;
+  if (numberedLines.length / lines.length >= 0.4) return true;
+  return RESTATEMENT_CUE_RE.test(text);
+};
+
+/** 该轮是不是定时任务轮（思考誊抄过滤只对 cron 轮开，普通会话思考照常展示）。 */
+export const isScheduledTaskTurn = (turn: ConversationTurn | null | undefined): boolean =>
+  Boolean(turn?.userMessage) && isScheduledTaskTurnStart(turn?.userMessage ?? undefined);
+
+/**
  * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。
  *
  * 同一轮 run 会在会话里并排留下两条 user 消息：app 在 run 一开始就把任务提示词
@@ -1208,6 +1316,15 @@ const cronWakeRunKey = (message: CoworkMessage): { isWake: boolean; key: string 
 };
 
 /**
+ * runId 锚点的时间戳与 run.startedAt 允许的最大偏差（毫秒）。
+ * 唤醒条在 run started 事件后毫秒级落库，正常偏差只有秒级；留到 15 分钟是
+ * 给「调度排队 + 执行窗」的余量（每 10 分钟调度一轮的 job 一轮最长也就是
+ * 十几分钟）。超过它 = 锚到的是被写侧污染过的错位条（2026-11-09 e3f78708：
+ * 03:22 的条挂着 17:20 轮的 key），按锚失效处理。
+ */
+const CRON_RUN_ANCHOR_MAX_DRIFT_MS = 15 * 60 * 1000;
+
+/**
  * 把**整个会话**的消息切片成「指定那一轮 run」的消息（仅展示层，不改落库数据）。
  *
  * 为什么非有它不可（2026-11-05 定时娱乐新闻推荐 7e16bbaf 实测定案）：一个定时任务
@@ -1247,6 +1364,26 @@ export const sliceMessagesForCronRun = (
     const wakePos = wakes.findIndex(wake => wake.key?.endsWith(suffix) === true);
     // findIndex 给的是 wakes 数组内位置，别当成消息索引用（测试第一轮就抓到了）。
     anchor = wakePos >= 0 ? wakes[wakePos].index : -1;
+    // 2026-11-09 e3f78708 定案（存量数据防线）：写侧曾把别的轮的 runKey 并到
+    // 这条唤醒消息上（见 openclawCronRunHistorySync.findCronRunHistoryLocalMatch
+    // 的修复注释），按 key 锚到的可能是「内容/时间都属于别的轮」的污染条 ——
+    // 实机 03:22 落库的条挂 17:20 轮的 key，点 17:20 弹窗切出来的是凌晨的
+    // 余额不足报错。锚点时间戳与 run.startedAt 偏差超过一个调度周期+执行窗，
+    // 就当锚失效，落回时间就近兜底（污染存量不会自愈，只能读侧防御）。
+    if (
+      anchor >= 0
+      && typeof runStartedAtMs === 'number'
+      && Number.isFinite(runStartedAtMs)
+    ) {
+      const anchorTimestamp = messages[anchor].timestamp;
+      if (
+        typeof anchorTimestamp !== 'number'
+        || !(anchorTimestamp > 0)
+        || Math.abs(anchorTimestamp - runStartedAtMs) > CRON_RUN_ANCHOR_MAX_DRIFT_MS
+      ) {
+        anchor = -1;
+      }
+    }
   }
 
   // 二级：时间戳就近（老记录没有 runId，或 runId 没匹配上——比如消息还没回灌）。
@@ -2270,17 +2407,16 @@ export const isViewSemanticTool = (
 const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
   view: ExecutionIconName.View,
   create: ExecutionIconName.Create,
-  edit: 'icon-NW_icon_duihua_bianjixiugai',
+  edit: ExecutionIconName.Edit,
   analyze: 'icon-NW_icon_duihua_fenxi',
   fetch: ExecutionIconName.Fetch,
-  browse: 'icon-NC_icon_wangzhan',
-  search: 'icon-NC_icon_sousuo',
-  delete: 'icon-NC_icon_shanchu',
-  copy: 'icon-NW_icon_fuzhi',
+  browse: ExecutionIconName.NetworkFetch,
+  search: ExecutionIconName.Search,
+  delete: ExecutionIconName.Delete,
+  copy: ExecutionIconName.Copy,
   run: ExecutionIconName.Run,
-  // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
-  move: ExecutionIconName.Default,
-  task: ExecutionIconName.Default,
+  move: ExecutionIconName.Move,
+  task: ExecutionIconName.Task,
 };
 
 const DEFAULT_TOOL_ICON = ExecutionIconName.Default;
@@ -2289,6 +2425,9 @@ export const getToolRowStatusIcon = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): string => {
+  if (rawToolName && normalizeToolName(rawToolName) === normalizeToolName('web_fetch')) {
+    return ExecutionIconName.NetworkFetch;
+  }
   const kind = getToolSemanticKind(rawToolName, toolInput);
   return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
 };

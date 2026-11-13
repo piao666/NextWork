@@ -148,6 +148,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
   AgentBrowserInAppPanel,
   ArtifactPanel,
@@ -1409,6 +1410,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   updateBadge,
   enginePreparing = false,
 }) => {
+  const handleAutoHideScrollbar = useAutoHideScrollbar();
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
@@ -1529,14 +1531,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // reaches a terminal state, without changing the persisted parent status.
   const isSessionBusy = isStreaming || isContextMaintenance || hasRunningSubagents;
   /**
-   * 这一轮的失败**正在被重跑**（定时任务的兜底换模型重跑）。
+   * 这一轮的失败**正在被重跑**（定时任务的同模型自动重试 / 用户手点重跑）。
    *
-   * 定时任务撞上模型不可用 / 上游 403 时，主进程会换一个模型把任务重新跑一遍
-   * （main.ts 的 handleCronModelUnavailableFailure），引擎随即广播新一轮的
-   * cron started —— 会话回到「执行中」，可活动时间线还停在上一条 Failed 上
-   *（定时任务的轮次不走 cowork 的活动事件通道，coworkSlice 的 setActivity 又有
-   * 「上一轮已终态」守卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着
-   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证）。
+   * 定时任务超时失败后主进程会同模型重跑（onRunTimeoutFailure，最多 3 次），
+   * 用户也可以手点重跑 —— 两种都会让引擎随即广播新一轮的 cron started，会话
+   * 回到「执行中」，可活动时间线还停在上一条 Failed 上（定时任务的轮次不走
+   * cowork 的活动事件通道，coworkSlice 的 setActivity 又有「上一轮已终态」守
+   * 卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着任务执行失败」，
+   * 以为又挂了一次（2026-10-13 用户实证）。
    *
    * 两个判据都由权威来源给出，不靠猜：
    *   - 会话 running：引擎 cron started 事件推来的状态（openclawRuntimeAdapter 的
@@ -4044,7 +4046,7 @@ if (isAgentBrowserPreviewTabOpen) {
       });
       if (result.success && !result.canceled) {
         window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkExportTextSuccess'),
+          detail: { message: i18nService.t('coworkExportTextSuccess'), success: true },
         }));
       } else if (!result.canceled) {
         throw new Error(result.error || 'Export failed');
@@ -4086,6 +4088,7 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!currentSession || isExportingImage) return;
+    const initialScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
     setIsExportingImage(true);
 
     window.requestAnimationFrame(() => {
@@ -4095,7 +4098,6 @@ if (isAgentBrowserPreviewTabOpen) {
           if (!scrollContainer) {
             throw new Error('Capture target not found');
           }
-          const initialScrollTop = scrollContainer.scrollTop;
           try {
             const scrollRect = domRectToCaptureRect(scrollContainer.getBoundingClientRect());
             if (scrollRect.width <= 0 || scrollRect.height <= 0) {
@@ -4223,7 +4225,7 @@ if (isAgentBrowserPreviewTabOpen) {
             });
             if (saveResult.success && !saveResult.canceled) {
               window.dispatchEvent(new CustomEvent('app:showToast', {
-                detail: i18nService.t('coworkExportImageSuccess'),
+                detail: { message: i18nService.t('coworkExportImageSuccess'), success: true },
               }));
               return;
             }
@@ -4240,6 +4242,11 @@ if (isAgentBrowserPreviewTabOpen) {
           }));
         } finally {
           setIsExportingImage(false);
+          window.requestAnimationFrame(() => {
+            if (scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop = initialScrollTop;
+            }
+          });
         }
       })();
     });
@@ -4269,7 +4276,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || isExportingImage) return;
     probeScrollJitterThrottled(
       'conversation-scroll',
       () => `scroll session=${currentSession?.id ?? 'unknown'} top=${Math.round(container.scrollTop)} height=${container.scrollHeight} client=${container.clientHeight} distance=${Math.round(container.scrollHeight - container.scrollTop - container.clientHeight)} autoScroll=${shouldAutoScrollRef.current} userDetached=${userDetachedFromBottomRef.current} domChildren=${container.children.length}`,
@@ -4413,6 +4420,7 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.messages.length,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
+    isExportingImage,
     syncRailThumb,
     syncConversationScrollFade,
     updateShouldAutoScroll,
@@ -5431,6 +5439,11 @@ if (isAgentBrowserPreviewTabOpen) {
    * cronJobService.runJob 才是「重跑任务」那条路（按钮文案 2026-10-19 起就叫
    * 「重试」，与默认相同 —— 差别在动作）：投递照常、运行记录照常。
    *
+   * 2026-11-13 再补 resumeIfPaused：用户跑着任务时手动把开关关了（暂停），点
+   * 「重试」后这一轮照跑，但开关仍关着 —— 跑完列表显示「已完成」+「已暂停」，
+   * 用户读成「任务没恢复」。重试带上这个旗子，service 会先把开关打开再派发；
+   * 「立即运行」（详情页 / 列表卡片）不带 —— 那是测一轮，不该重新武装计划。
+   *
    * 失败时 runManually 自己已经 toast + 解锁按钮（见 services/scheduledTask.ts），
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
    */
@@ -5449,11 +5462,13 @@ if (isAgentBrowserPreviewTabOpen) {
           : [...new Set([...previous, ...activeError.suppressedMessageIds])]
       ));
     }
-    void scheduledTaskService.runManually(jobId).catch(() => {
-      // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
-      setDismissedErrorMessageId(null);
-      setDismissedErrorGroupIds([]);
-    });
+    void scheduledTaskService
+      .runManually(jobId, { resumeIfPaused: true })
+      .catch(() => {
+        // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
+        setDismissedErrorMessageId(null);
+        setDismissedErrorGroupIds([]);
+      });
   }, [activeError]);
 
   /**
@@ -6186,10 +6201,9 @@ if (isAgentBrowserPreviewTabOpen) {
   const artifactPanelFrameWidth = isArtifactPanelVisible
     ? artifactPanelContentWidth + ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH
     : 0;
-  const artifactHeaderWidth = isArtifactPanelVisible
-    ? isArtifactPanelExpanded && contentRowWidth > 0
-      ? contentRowWidth
-      : Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
+  const showHeaderNavigation = isSidebarCollapsed && !isWindows;
+  const artifactHeaderWidth = isArtifactPanelVisible && !isArtifactPanelExpanded
+    ? Math.max(0, artifactPanelFrameWidth - ARTIFACT_PANEL_RESIZE_HANDLE_WIDTH)
     : undefined;
   const artifactPanelRenderMinWidth = isArtifactPanelExpanded
     ? expandedArtifactPanelContentWidth
@@ -6287,7 +6301,7 @@ if (isAgentBrowserPreviewTabOpen) {
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
-      const alwaysRender = index >= turns.length - 3
+      const alwaysRender = isExportingImage || index >= turns.length - 3
         || index === forcedRailTurnIndex;
 
       // Compute one rail index per conversation turn (must match grouped rail item logic).
@@ -6308,7 +6322,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="user-message"
               data-rail-message-id={turn.userMessage.id}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <UserMessageItem
@@ -6325,7 +6339,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               data-export-role="assistant-block"
               {...(assistantRailMessageId ? { 'data-rail-message-id': assistantRailMessageId } : undefined)}
-              className={isLastTurn ? 'animate-message-in' : undefined}
+              className={isLastTurn && isStreaming ? 'animate-message-in' : undefined}
               {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
             >
               <AssistantTurnBlock
@@ -6383,40 +6397,50 @@ if (isAgentBrowserPreviewTabOpen) {
       {/* Header - spans full width */}
       <div
         data-skin-session-titlebar="true"
-        className={`draggable flex h-12 items-center justify-between border-b border-border bg-background shrink-0 ${
-          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
+        className={`draggable flex h-16 items-center justify-between bg-background shrink-0 ${
+          isArtifactPanelExpanded ? 'pl-0 pr-4' : 'pl-6 pr-4'
         }`}
       >
         {/* Left side: Toggle buttons (when collapsed) + Title */}
-        <div className="flex h-full min-w-0 flex-1 items-center gap-2 pr-4">
-          {isSidebarCollapsed && !isWindows && (
-            <div className="non-draggable pl-[68px] flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
-              </button>
-              <button
-                type="button"
-                onClick={onNewChat}
-                className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-              >
-                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
-              </button>
-              {updateBadge}
-            </div>
-          )}
-          <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
-            {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
-          </h1>
-        </div>
+        {(!isArtifactPanelExpanded || showHeaderNavigation) && (
+          <div className={`flex h-full items-center gap-2 pr-4 ${
+            isArtifactPanelExpanded ? 'shrink-0' : 'min-w-0 flex-1'
+          }`}>
+            {showHeaderNavigation && (
+              <div className={`non-draggable flex shrink-0 items-center gap-1 ${
+                isMac && isArtifactPanelExpanded ? 'pl-[84px]' : 'pl-[68px]'
+              }`}>
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+                >
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+                </button>
+                {updateBadge}
+              </div>
+            )}
+            {!isArtifactPanelExpanded && (
+              <h1 className="min-w-0 flex-1 truncate text-[16px] leading-5 font-medium text-foreground">
+                {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
+              </h1>
+            )}
+          </div>
+        )}
 
         {/* Right side: Artifact toggle */}
         <div
           ref={artifactHeaderRef}
-          className={`flex h-full shrink-0 items-center gap-1 ${
+          className={`flex h-full items-center gap-1 ${
+            isArtifactPanelExpanded ? 'min-w-0 flex-1' : 'shrink-0'
+          } ${
             isArtifactPanelVisible
               ? isArtifactPanelExpanded
                 ? '-mr-4 pr-4'
@@ -6692,7 +6716,7 @@ if (isAgentBrowserPreviewTabOpen) {
             <button
               type="button"
               onClick={handleToggleArtifactPanelExpanded}
-              className={`non-draggable relative inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+              className={`non-draggable relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
                 isArtifactPanelExpanded
                   ? 'bg-surface-raised text-foreground hover:bg-surface-hover'
                   : 'text-secondary hover:bg-surface-raised hover:text-foreground'
@@ -6718,7 +6742,7 @@ if (isAgentBrowserPreviewTabOpen) {
           <button
             type="button"
             onClick={handleToggleArtifactPanel}
-            className="non-draggable relative h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            className="non-draggable relative h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             aria-label={i18nService.t('artifactPanelToggle')}
           >
             <ArtifactPanelIcon className="h-4 w-4" open={isPanelOpen} />
@@ -6850,6 +6874,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div ref={contentRowRef} className="relative flex-1 flex overflow-hidden">
       <div
         ref={detailRootRef}
+        data-exporting={isExportingImage}
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
@@ -6863,13 +6888,16 @@ if (isAgentBrowserPreviewTabOpen) {
         */}
         <div
           ref={scrollContainerRef}
-          onScroll={handleMessagesScroll}
+          onScroll={(event) => {
+            handleAutoHideScrollbar(event);
+            handleMessagesScroll();
+          }}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
           className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
-          style={{ scrollbarGutter: 'stable both-edges', overflowAnchor: 'none' }}
+          style={{ overflowAnchor: 'none' }}
         >
-          {selectedTextAction && (
+          {!isExportingImage && selectedTextAction && (
             <SelectedTextActionToolbar
               left={selectedTextAction.left}
               top={selectedTextAction.top}
@@ -6905,7 +6933,7 @@ if (isAgentBrowserPreviewTabOpen) {
         </div>
 
         {/* Turn Navigation Rail 鈥?to the left of scrollbar */}
-        {shouldShowTurnNavigationRail && (
+        {!isExportingImage && shouldShowTurnNavigationRail && (
           <div
             className="absolute right-[18px] top-1/2 -translate-y-1/2 w-5 flex flex-col items-end z-10"
             style={{ maxHeight: 'calc(100% - 40px)' }}
@@ -7040,7 +7068,7 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>
         )}
 
-        {railTooltip && railTooltipItem && createPortal(
+        {!isExportingImage && railTooltip && railTooltipItem && createPortal(
           <div
             className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
               rounded-2xl bg-surface
@@ -7082,14 +7110,14 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>,
           document.body
         )}
-        {!isArtifactPanelExpanded && showConversationScrollFade && (
+        {!isExportingImage && !isArtifactPanelExpanded && showConversationScrollFade && (
           <div
             aria-hidden="true"
             data-skin-conversation-scroll-fade="true"
             className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-16"
           />
         )}
-        {shouldShowScrollToBottom && (
+        {!isExportingImage && shouldShowScrollToBottom && (
           <button
             type="button"
             onClick={handleScrollToBottom}
@@ -7107,7 +7135,7 @@ if (isAgentBrowserPreviewTabOpen) {
       <div
         ref={promptInputAreaRef}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
-          isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-4 pt-0'
+          isArtifactPanelExpanded ? 'z-50 bg-background pb-0 pt-1' : 'pb-0 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
       >
         {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (

@@ -1489,7 +1489,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isAgentImageAvatar(icon)) {
         return (
           <div
-            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
+            className="cowork-home-avatar cowork-home-avatar-custom relative flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
             style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
           >
             <RecoverableAgentImageAvatar
@@ -1505,7 +1505,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return (
         <AgentAvatarIcon
           value={icon}
-          className="cowork-home-avatar cowork-home-avatar-custom mx-auto rounded-full"
+          className="cowork-home-avatar cowork-home-avatar-custom rounded-full"
           iconClassName="h-12 w-12"
           legacyClassName="cowork-home-emoji-avatar"
           fallbackText={currentAgent ? (getAgentDisplayName(currentAgent).trim().slice(0, 1).toUpperCase() || 'A') : 'A'}
@@ -1515,10 +1515,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     return (
       <div
-        className="cowork-home-avatar relative mx-auto flex-shrink-0 overflow-visible"
+        className="cowork-home-avatar relative flex-shrink-0 overflow-visible"
       >
         <img
-          src={`${import.meta.env.BASE_URL}new/logo-input.gif`}
+          src={`${import.meta.env.BASE_URL}blue_robot.gif`}
           alt="main agent"
           draggable={false}
           className="block h-full w-full object-contain"
@@ -1747,7 +1747,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEnginePreparing = isEngineStarting || enginePreparingHold;
 
   const homeHeader = (
-    <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
+    <div className="draggable relative z-10 flex h-16 items-center justify-between px-4 shrink-0">
       <div className="non-draggable h-8 flex items-center">
         {isSidebarCollapsed && !isWindows && (
           <div className="flex items-center gap-1 mr-2 pl-[68px]">
@@ -1883,8 +1883,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           <div className="cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0">
             <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start px-4">
               {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
-                <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+              <div data-skin-home-copy="true" className="w-full max-w-[800px] text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-3 animate-fade-in-up">
                   {shouldUseHomeEmblem ? (
                     <img
                       src={homeEmblemUrl ?? ''}
@@ -1910,7 +1910,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Prompt Input Area - Large version with folder selector */}
               <div
                 ref={homePromptLayoutRef}
-                className="cowork-home-prompt relative z-30 w-full max-w-3xl animate-fade-in-up"
+                className="cowork-home-prompt relative z-30 w-full max-w-[800px] animate-fade-in-up"
                 style={{ animationDelay: '180ms', animationFillMode: 'both' }}
               >
                 <CoworkPromptInput
@@ -1946,7 +1946,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Quick Actions */}
               {currentAgentId === 'main' ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-col items-start animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   <QuickActionBar
@@ -1966,7 +1966,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                 </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   {currentAgent.quickCommands.map((command, index) => (

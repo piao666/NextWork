@@ -1589,11 +1589,6 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(ScheduledTaskIpc.Refresh, handler);
       return () => ipcRenderer.removeListener(ScheduledTaskIpc.Refresh, handler);
     },
-    onModelAutoSwitched: (callback: (data: any) => void) => {
-      const handler = (_event: any, data: any) => callback(data);
-      ipcRenderer.on(ScheduledTaskIpc.ModelAutoSwitched, handler);
-      return () => ipcRenderer.removeListener(ScheduledTaskIpc.ModelAutoSwitched, handler);
-    },
   },
   networkStatus: {
     send: (status: 'online' | 'offline') => ipcRenderer.send('network:status-change', status),

@@ -85,4 +85,34 @@ describe('hasMediaGenerationIntent', () => {
     // 英文同句共现（段内无中文句读）。
     expect(hasMediaGenerationIntent('please create an image of a beach')).toBe(true);
   });
+
+  /**
+   * 2026-11-10 两例真机报障的回归锁（会话 23f81336 / f0def795）：手选模型被
+   * 媒体轮判据悄悄换掉，用户看到「切换模型没生效」。两次都不是切换坏了，是
+   * 同句共现判据把「不是要图」的句子判成了媒体轮。
+   */
+  test('否定语境里的媒体名词不算生成请求（2026-11-10 报障 f0def795）', () => {
+    // 原文：用户明确拒绝生图，判据却因此把她判进媒体轮。
+    expect(hasMediaGenerationIntent(
+      '请直接在当前对话中画一个用户登录流程图，不要生成文件，也不要调用图片生成模型。',
+    )).toBe(false);
+    expect(hasMediaGenerationIntent('帮我写个说明，不需要配图')).toBe(false);
+    expect(hasMediaGenerationIntent('生成代码就行，别生成图片')).toBe(false);
+  });
+
+  test('要的是文字成品时不算生成请求（2026-11-10 报障 23f81336）', () => {
+    // 原文：交付物是「提示词」，不是视频。
+    expect(hasMediaGenerationIntent('帮我生成两只小狗对话的视频的提示词')).toBe(false);
+    expect(hasMediaGenerationIntent('帮我生成海报的文案')).toBe(false);
+    // 定语之后仍是真请求，不能被一起豁免。
+    expect(hasMediaGenerationIntent('生成一张图片作为文章配图')).toBe(true);
+  });
+
+  test('图示类交付物不算媒体轮（流程图/架构图/mermaid 都是文本）', () => {
+    expect(hasMediaGenerationIntent('画一个系统架构图')).toBe(false);
+    expect(hasMediaGenerationIntent('帮我画个思维导图')).toBe(false);
+    expect(hasMediaGenerationIntent('做个用户登录流程图')).toBe(false);
+    // 图示与真媒体请求同句时，真请求照常命中。
+    expect(hasMediaGenerationIntent('画一个流程图，再生成一张配图海报')).toBe(true);
+  });
 });

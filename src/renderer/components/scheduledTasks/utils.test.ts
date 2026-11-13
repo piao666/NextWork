@@ -21,6 +21,7 @@ import {
   isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
+  shouldLoadRunSessionContent,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -768,6 +769,34 @@ describe('stripCronMetadataPrefix', () => {
 
     expect(stripCronMetadataPrefix(input)).toBe('请分享今天的成语');
   });
+
+  // 2026-11-11 客户机（娱乐新闻 e3f78708）：引擎 11-10 起在 Current time 行后拼
+  // 中文日期星期对照锚表（治 qwen 星期算错），剥离清单没同步 —— 气泡顶着 30 行
+  // 日期表。表以行形态为锚剥掉（见 src/common/cronWeekdayAnchor.ts）。
+  test('strips the engine weekday anchor table from cron prompts', () => {
+    const input = [
+      '[cron:69e0512b 娱乐新闻] 收集今日的娱乐新闻，每次发送3条娱乐新闻',
+      'Current time: Wednesday, November 11th, 2026 - 10:10 (Asia/Shanghai)',
+      'Reference UTC: 2026-11-11 02:10 UTC',
+      '日期星期对照（星期一律照抄本表，禁止自己推算）:',
+      '- 当前日期: 2026-11-11 星期三',
+      '- 日期 → 星期（照抄，禁止心算）:',
+      '  2026-11-11 星期三（今天）',
+      '  2026-11-12 星期四',
+      '  2026-11-15 星期日',
+      '  2026-11-24 星期二',
+      '- 周 → 日期（照抄，禁止心算）:',
+      '  本周一 2026-11-09',
+      '  本周三 2026-11-11（今天）',
+      '  下周日 2026-11-22',
+      '',
+      '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+      '',
+      '1. 上一轮发过的娱乐新闻',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('收集今日的娱乐新闻，每次发送3条娱乐新闻');
+  });
 });
 
 describe('isEngineInternalSessionKey', () => {
@@ -889,5 +918,48 @@ describe('isValidCronTimeZone', () => {
   test('留空合法（表示用系统时区），纯空白同视', () => {
     expect(isValidCronTimeZone('')).toBe(true);
     expect(isValidCronTimeZone('   ')).toBe(true);
+  });
+});
+
+// 2026-11-12 测试口径：「定时任务报错的时候，只展示报错信息」，没有会话来源时
+// 也别再空转重试、最后端出「会话记录同步失败，请稍后重试」。
+describe('shouldLoadRunSessionContent', () => {
+  test('失败 / 跳过的 run 不拉会话内容（只展示报错）', () => {
+    // 即使 sessionId / sessionKey 都在，失败轮也没有「跑成功对应的一段会话」，
+    // 正文区应当留空、只由顶部错误行承担。
+    expect(
+      shouldLoadRunSessionContent({
+        runStatus: 'error',
+        sessionId: 'sess-1',
+        sessionKey: 'agent:main:cron:job-1:run:run-1',
+      }),
+    ).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'skipped', sessionId: 'sess-1' }),
+    ).toBe(false);
+  });
+
+  test('成功 run 照常加载（原默认逻辑不变）', () => {
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: 'sess-1' }),
+    ).toBe(true);
+    expect(
+      shouldLoadRunSessionContent({
+        runStatus: 'success',
+        sessionKey: 'agent:main:cron:job-1',
+      }),
+    ).toBe(true);
+    // runStatus 缺席（老调用方 / 老台账记录）按原逻辑：有来源就拉。
+    expect(shouldLoadRunSessionContent({ sessionId: 'sess-1' })).toBe(true);
+  });
+
+  test('完全没有会话来源时不发请求、不进重试', () => {
+    expect(shouldLoadRunSessionContent({ runStatus: 'success' })).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: null, sessionKey: null }),
+    ).toBe(false);
+    expect(
+      shouldLoadRunSessionContent({ runStatus: 'success', sessionId: '   ', sessionKey: '' }),
+    ).toBe(false);
   });
 });

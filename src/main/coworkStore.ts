@@ -47,6 +47,7 @@ import {
   PlatformRegistry,
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { reconcileAgentUsage } from './agentUsage';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -1023,6 +1024,7 @@ interface CoworkSessionSearchOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private agentUsageReconciled = false;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
   /**
@@ -1063,7 +1065,9 @@ export class CoworkStore {
   private writeSessionProjections<T>(sessionIds: readonly string[], operation: () => T): T {
     return this.runSessionTransaction(() => {
       this.sessionProjectionNotifications.capture(sessionIds);
-      return operation();
+      const result = operation();
+      reconcileAgentUsage(this.db, sessionIds);
+      return result;
     });
   }
 
@@ -2565,9 +2569,25 @@ this.writeSessionProjections([id], () => {
   getSessionMessagesFrom(sessionId: string, fromMs: number): CoworkMessage[] | null {
     if (!sessionId || !Number.isFinite(fromMs)) return null;
     try {
-      const messages = this.getAllConversationMessages(sessionId);
-      if (!Array.isArray(messages)) return null;
-      return messages.filter(message => message.timestamp >= fromMs);
+      // ⚠️ **必须包含 `system` 行**（2026-11-11 修）。旧实现走
+      // getAllConversationMessages()，其 SQL 是 `type IN ('user','assistant')`
+      // —— 错误条恰恰是 system，被过滤得干干净净，reconcile 闸⑤的 hasErrorNotice
+      // 恒 false、闸门静默失效（与 getRecentSessionMessages 注释里 2026-09-27 那条
+      // 同款坑，同一个读取器又踩了一次）。2026-11-11 现场（[定时] 会议准备，
+      // job 3660a796）：退出应用打断 cron run，09:54:46 的 cron 终态事件正常
+      // 送达并落了 CronRunInterruptedByRestart 系统条，13 秒后 reconcile 看不见
+      // 它，又补了一条 CronRunNoResult —— 同一次失败在会话里报了两遍。
+      // 时间下界顺带下沉到 SQL（等价，只读该轮之后的窗口）。
+      const rows = this.getAll<CoworkMessageRow>(
+        `
+        SELECT id, type, content, metadata, created_at, sequence
+        FROM cowork_messages
+        WHERE session_id = ? AND created_at >= ?
+        ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+      `,
+        [sessionId, fromMs],
+      );
+      return this.mapConversationMessageRows(sessionId, rows);
     } catch {
       return null;
     }
@@ -4032,6 +4052,10 @@ this.writeSessionProjections([id], () => {
   // ========== Agent CRUD ==========
 
   listAgents(): Agent[] {
+    if (!this.agentUsageReconciled) {
+      reconcileAgentUsage(this.db);
+      this.agentUsageReconciled = !this.db.inTransaction;
+    }
     interface AgentRow {
       id: string;
       name: string;
@@ -4272,7 +4296,7 @@ this.writeSessionProjections([id], () => {
 
   markAgentAsUsed(id: string): void {
     const now = Date.now();
-    this.db.prepare('UPDATE agents SET last_used_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
+    this.db.prepare('UPDATE agents SET last_used_at = MAX(COALESCE(last_used_at, 0), ?), updated_at = ? WHERE id = ?').run(now, now, id);
   }
 
   markAgentReadAtEntry(id: string, entry: AgentReadEntry): void {

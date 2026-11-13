@@ -23,7 +23,6 @@ import {
   PENDING_DOT_CLASS,
   PROPOSAL_KIND_BADGE_CLASS,
   proposalKindLabel,
-  proposalStatusBadgeClass,
   SKILL_PROPOSAL_STATUS_LABEL,
 } from './proposalView';
 
@@ -34,7 +33,7 @@ import {
  * 那对**随主题翻转**的反色，不写死。
  */
 export const PROPOSAL_ACTION_BUTTON_CLASS =
-  'rounded-lg px-4 py-[5px] text-sm font-normal leading-[22px] disabled:opacity-50';
+  'h-8 rounded-lg px-4 text-sm font-normal leading-[22px] disabled:opacity-50';
 
 /** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。 */
 export const PROPOSAL_AUTHOR = 'Nextwork';
@@ -96,8 +95,8 @@ export const KindBadge: React.FC<{ kind: SkillProposalKind }> = ({ kind }) => (
 export const ProposalStatusIndicator: React.FC<{ entry: SkillProposalManifestEntry }> = ({ entry }) => {
   if (entry.status !== 'pending') {
     return (
-      <span className={proposalStatusBadgeClass(entry.status, 'sm')}>
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${boardStatusDotClass(entry.status) ?? 'bg-[#B5B5B5]'}`} />
+      <span className="inline-flex shrink-0 items-center gap-1.5 px-2 text-xs leading-4 text-[#585858]">
+        <span className={`h-2 w-2 shrink-0 rounded-full ${boardStatusDotClass(entry.status) ?? 'border border-white bg-[#868686]'}`} />
         {SKILL_PROPOSAL_STATUS_LABEL[entry.status]}
       </span>
     );

@@ -96,13 +96,66 @@ const CONFIG_GET_TIMEOUT_MS = 10_000;
 const CONFIG_SET_TIMEOUT_MS = 15_000;
 /** Rate limit for fallback-triggered auto restarts, guarding against loops. */
 const FALLBACK_RESTART_MIN_INTERVAL_MS = 10 * 60 * 1000;
+/**
+ * 2026-11-10 投递吞单事故：限速窗内的 fallback 直接返回 restartScheduled=false，
+ * 调用方拿到 Fallback 当作「已处理」，从此无人重试——盘上配置永远到不了网关
+ * （twin 发布后 chat.send 报 Agent no longer exists）。现在限速吞单时调度一个
+ * 「限速窗剩余时间 + 此缓冲」后的延迟重投；input 的闭包（readConfigFile /
+ * ensureRpcClient）是活的，重投读到的就是最新盘上内容。连续失败有次数上限，
+ * 放弃后留 error 日志（下次 sync / 网关重启仍会收敛）。
+ */
+const RATE_LIMIT_RETRY_BUFFER_MS = 2_000;
+const RATE_LIMIT_RETRY_MAX = 6;
 
 let lastFallbackRestartAtMs = 0;
 const pendingStartupDeliveries = new Map<string | undefined, OpenClawConfigDeliveryInput>();
+let rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let rateLimitRetryAttempts = 0;
+
+const scheduleRateLimitedRedelivery = (
+  input: OpenClawConfigDeliveryInput,
+  delayMs: number,
+): void => {
+  // 已有重投在途：它触发时会读最新盘上内容，本次变更被同一投递覆盖。
+  if (rateLimitRetryTimer) return;
+  rateLimitRetryAttempts += 1;
+  if (rateLimitRetryAttempts > RATE_LIMIT_RETRY_MAX) {
+    console.error(
+      `[ConfigDelivery] rate-limited redelivery abandoned after ${RATE_LIMIT_RETRY_MAX} attempts`
+      + ` (reason=${input.reason}); config stays on disk until the next sync or gateway restart`,
+    );
+    return;
+  }
+  rateLimitRetryTimer = setTimeout(() => {
+    rateLimitRetryTimer = null;
+    console.log(
+      `[ConfigDelivery] retrying rate-limited delivery`
+      + ` (reason=${input.reason}, attempt ${rateLimitRetryAttempts}/${RATE_LIMIT_RETRY_MAX})`,
+    );
+    void deliverOpenClawConfigToGateway(input).then((result) => {
+      // 重投成功即收敛，计数清零；失败会经由 fallback 再调度或放弃。
+      if (result.mode === OpenClawConfigDeliveryMode.Rpc
+        || result.mode === OpenClawConfigDeliveryMode.Applied) {
+        rateLimitRetryAttempts = 0;
+      }
+    });
+  }, delayMs);
+  // 主进程常驻但别让测试或退出被这个 timer 拖住。
+  rateLimitRetryTimer.unref?.();
+  console.warn(
+    `[ConfigDelivery] rate-limited; delayed redelivery scheduled in ${Math.round(delayMs / 1000)}s`
+    + ` (reason=${input.reason}, attempt ${rateLimitRetryAttempts}/${RATE_LIMIT_RETRY_MAX})`,
+  );
+};
 
 export function __resetOpenClawConfigDeliveryStateForTests(): void {
   lastFallbackRestartAtMs = 0;
   pendingStartupDeliveries.clear();
+  if (rateLimitRetryTimer) {
+    clearTimeout(rateLimitRetryTimer);
+    rateLimitRetryTimer = null;
+  }
+  rateLimitRetryAttempts = 0;
 }
 
 export async function flushPendingOpenClawConfigDelivery(
@@ -259,6 +312,13 @@ export async function deliverOpenClawConfigToGateway(
   const fallback = (detail: string): OpenClawConfigDeliveryResult => {
     const sinceLast = now() - lastFallbackRestartAtMs;
     if (sinceLast < FALLBACK_RESTART_MIN_INTERVAL_MS) {
+      // 限速不能变成吞单：重新调度一次延迟热投递（见
+      // RATE_LIMIT_RETRY_BUFFER_MS 的 2026-11-10 说明），而不是等一次
+      // 永远不会来的下一次 sync。
+      scheduleRateLimitedRedelivery(
+        input,
+        FALLBACK_RESTART_MIN_INTERVAL_MS - sinceLast + RATE_LIMIT_RETRY_BUFFER_MS,
+      );
       return finish(
         OpenClawConfigDeliveryMode.Fallback,
         `${detail}; restart rate-limited (${Math.round(sinceLast / 1000)}s since last)`,

@@ -23,6 +23,10 @@ import {
   OpenClawSessionReasoningLevel,
 } from '../../../common/openclawSession';
 import { listDroppedRuns, writeDroppedRun } from '../../../scheduledTask/droppedRunLedger';
+import {
+  readExpectedInterruption,
+  shouldLogExpectedInterruptionHit,
+} from '../../../scheduledTask/expectedInterruptionLedger';
 import { resolveScheduledTaskOnlyErrorKey } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
 import {
@@ -70,6 +74,7 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import {
   buildOpenClawCronCacheKey,
+  extractOpenClawCronRunIdFromSessionKey,
   OpenClawCronRunMetadataKey,
   parseOpenClawCronSessionKey,
   resolveOpenClawCronRunHistoryKey,
@@ -137,6 +142,10 @@ import {
   parseManagedSessionKey,
   resolveEngineSessionKey,
 } from '../openclawChannelSessionSync';
+import {
+  OpenClawConfigDeliveryMode,
+  type OpenClawConfigDeliveryResult,
+} from '../openclawConfigDelivery';
 import { ConfigWorkloadState } from '../openclawConfigObservation';
 import {
   OPENCLAW_AGENT_TIMEOUT_SECONDS,
@@ -151,6 +160,7 @@ import {
 import {
   extractGatewayHistoryEntries,
   extractGatewayMessageText,
+  type GatewayHistoryEntry,
   isGatewayMessageDegraded,
   isHeartbeatAckText,
   isPreCompactionMemoryFlushPromptText,
@@ -174,6 +184,7 @@ import {
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
 import { peekQuotaExhaustionEvidence } from '../quotaExhaustionEvidence';
+import { isRepetitiveAssistantText } from '../repetitiveAssistantText';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -266,6 +277,7 @@ import {
   isCronPromptCoveredBy,
   isPendingScheduledTaskRunEntry,
   isSameReconciledEntryWithCronWrapper,
+  isInSyncToleratingCronWakeAndLocalTail,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -349,6 +361,29 @@ import type {
 
 const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
 const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
+
+/**
+ * 引擎 chat.history 投影层对失败轮的兜底文案（openclaw/src/gateway/
+ * chat-display-projection.core.ts 的 GATEWAY_ASSISTANT_ERROR_FALLBACK_TEXT 与
+ * GATEWAY_ASSISTANT_CONTEXT_OVERFLOW_FALLBACK_TEXT）。跨进程没法直接 import 引擎
+ * 常量，这里按字面量对齐 —— 引擎改文案时这里要跟着改（判据宽松：只用于
+ * 「这一轮全是兜底文案 = 失败轮」的判定，正常轮永远有真正文，不会踩到）。
+ */
+const CRON_RUN_ENGINE_ERROR_FALLBACK_TEXTS = new Set([
+  'The agent run failed before producing a reply.',
+  'Context overflow: this conversation is too large for the model. Try /compact, use /new to start a fresh session, or retry the command with a tighter output limit.',
+]);
+
+/**
+ * chat.history 拿到的这批条目是不是「纯错误兜底」——存在 assistant 消息、且每条
+ * assistant 的可见正文都精确等于引擎兜底文案。run 级 cron key 命中即判定该轮
+ * 失败、引擎侧没有真正文（2026-11-09 b5cf3031 定案的回落判据）。
+ */
+const isPureAssistantErrorFallbackEntries = (entries: GatewayHistoryEntry[]): boolean => {
+  const assistantEntries = entries.filter(entry => entry.role === 'assistant');
+  if (assistantEntries.length === 0) return false;
+  return assistantEntries.every(entry => CRON_RUN_ENGINE_ERROR_FALLBACK_TEXTS.has(entry.text.trim()));
+};
 const OpenClawGatewayEvent = {
   ChatSideResult: 'chat.side_result',
   QuestionRequested: 'question.requested',
@@ -805,6 +840,16 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 const SKILL_ROUTE_START_DELAY_MS = 300;
 const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
 
+/**
+ * surfaceCronRunTaskMessage 尾部判重的「刚落」时间窗。唤醒条 run key 缺席时
+ * （引擎 cron started 事件不带 runId 的那批，2026-11-10 会话 5f7d9d94 实锤），
+ * 同轮重复广播只能按「尾部条是多久前落的」区分：重复广播间隔秒级，任意两轮
+ * 之间至少隔一个调度周期（分钟级）。60s 是两个量级之间的分界。取大了会把
+ * 快速连续两轮（含手动重跑）误判成同轮；取小了挡不住慢半拍的重复广播。
+ * 见 surfaceCronRunTaskMessage 尾部判据处的注释（2026-11-11 会话 058d3126）。
+ */
+const CRON_WAKE_TAIL_DEDUPE_WINDOW_MS = 60_000;
+
 const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -966,6 +1011,19 @@ type OpenClawRuntimeAdapterOptions = {
    * (2026-09-22 user request). Injected from main.ts, same source as the
    * failover snapshot above. */
   getVisionCapableModelIds?: () => ReadonlyArray<string> | null;
+  /** 【1112】同步读一个定时任务钉住的模型（`payload.model`，空串/null = 没钉，
+   *  跑 agent 默认）。注入自 main.ts（CronJobService.getJobModelSync）。
+   *
+   *  为什么要它：cron 轮**没有** `runTurn` 的 `effectiveModel` —— 它们是引擎主动
+   *  推进来的（`ensureActiveTurn`），turn 起飞时只有同步取数的机会。此前那里取的是
+   *  `resolveCurrentModelForSession`（会话 modelOverride || agent 默认模型），**与
+   *  定时任务实际跑的模型无关**：任务钉的是 qwen3.6-plus，标签却先写成 agent 默认
+   *  的 kimi-k3.1-pro，随后 cron-history-reconcile 用引擎真值覆盖。同一轮两个模型
+   *  名（1112 钉钉私聊：结构 qwen3.6-plus、结尾 kimi-k3.1-pro）。
+   *
+   *  任务模型的唯一改写入口是用户自己在表单里改（2026-11-12 起自动换挡已删），
+   *  改的正是 `payload.model`，所以从这里取即可。 */
+  getCronJobModelRef?: (jobId: string) => string | null;
 };
 
 const SessionModelPatchSource = {
@@ -1528,6 +1586,7 @@ type ActiveTurn = {
    */
   finalCompletionTimer?: ReturnType<typeof setTimeout>;
   finalCompletionRunId?: string;
+  finalCompletionKnownRunIds?: Set<string>;
   finalCompletionFlushOnLifecycleEnd?: boolean;
   finalCompletionAllowLateContinuation?: boolean;
   allowRecentlyClosedRunRetryReopenOnCleanup?: boolean;
@@ -4505,6 +4564,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly lifecycleErroredRunIdAtMs = new Map<string, number>();
   private readonly lifecycleRestartedRunIdAtMs = new Map<string, number>();
+  /**
+   * 「因 gatewayClient 为空而没补上模型名」的消息，等客户端重建后立刻补一次。
+   *
+   * 2026-11-12 客户机 TWT（孪生会话 d7529973）：config-sync 硬重启把客户端置 null
+   * 58 秒，恰好吃掉 chat.final 之后 2 秒那次唯一的补写时机。退避重试（10s/30s/60s）
+   * 本身能盖住这个窗口，但它靠的是「重启时长 < 累计 100s」这个运气前提；客户端
+   * 重建成功是**确定信号**，拿它当触发器比掐时间可靠。两条路并存，先到先用。
+   *
+   * key 用 `sessionId:messageId`，天然去重；补写成功后即删除，幂等。
+   */
+  private readonly pendingUsageSyncBackfill = new Map<
+    string,
+    { sessionId: string; sessionKey: string; assistantMessageId: string }
+  >();
   private static readonly STOP_COOLDOWN_MS = 10_000; // 10 seconds
   private static readonly RECENTLY_CLOSED_RUN_ID_TTL_MS = 120_000;
   private static readonly RECENTLY_CLOSED_RUN_ID_LIMIT = 1000;
@@ -4513,9 +4586,36 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
   private static readonly LIFECYCLE_ERROR_RESTART_TTL_MS = 120_000;
   private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
+  /** syncUsageMetadata 失败后的退避重试间隔（chat.history 拉模型名/用量）。 */
+  private static readonly USAGE_SYNC_RETRY_DELAYS_MS: readonly number[] = [10_000, 30_000, 60_000];
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
+  /**
+   * cron 空产出补跑预算（maybeAutoRetrySilentCronRun）：同一 job 连续静默完成时
+   * 只补跑这么多次。1 = 「补一次，还空就认」——补跑那轮模型多半会照旧判「无需
+   * 回复」，连补只烧 token 不产出；真静默任务（「有新消息才发」型）也只多挨一轮，
+   * 下个调度周期照旧。
+   */
+  private static readonly CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS = 1;
+  /**
+   * 2026-11-11 定时任务诊断（会话 d53675a8）：sessions_yield 挂起等待子代理期间，
+   * 引擎以「空的 chat.final」正常结束本轮是 yield 的预期产物——settle-wake 的
+   * announce 轮会在全部子任务结束后唤醒本会话交付真实答案。但 empty-final 分支
+   * 把它当成异常，60s 后插入 [模型未输出内容] 误报并销毁 turn（连带销毁去重
+   * 映射，引发历史重放重复）。此开关统辖两道守卫：
+   * ① 分类点（handleChatFinal）：yield 终局识别为有意挂起，不武装提示；
+   * ② 兜底点（completeDeferredChatFinalNow）：有运行中子代理时延迟插入、
+   *    有后续 run 已收编时放弃插入。
+   * 运行期可用环境变量 NEXTWORK_DISABLE_SUBAGENT_AWARE_GUARDS=1 整体关闭
+   * （无需重编译；静态常量 false 为编译期默认，双保险）。
+   */
+  private static readonly SUBAGENT_AWARE_COMPLETION_GUARDS_ENABLED = true;
+
+  private areSubagentAwareCompletionGuardsEnabled(): boolean {
+    if (!OpenClawRuntimeAdapter.SUBAGENT_AWARE_COMPLETION_GUARDS_ENABLED) return false;
+    return process.env.NEXTWORK_DISABLE_SUBAGENT_AWARE_GUARDS !== '1';
+  }
   private static readonly VISIBLE_FINAL_CONTINUATION_GRACE_MS = 120_000;
   private static readonly VISIBLE_FINAL_LARGE_TOOL_CONFIRMATION_GRACE_MS = 8_000;
   private static readonly VISIBLE_FINAL_TOOL_RESULT_CHAR_THRESHOLD = 20_000;
@@ -4556,6 +4656,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayClientVersion: string | null = null;
   private gatewayClientEntryPath: string | null = null;
   /**
+   * The gateway url the current gatewayClient was built to connect to.
+   * resolveGatewayPort can legitimately pick a different loopback port on
+   * gateway restart (old port still held by the dying process → new gateway
+   * lands on 18871, next restart back on 18870). Without tracking the url,
+   * needsNewClient would happily keep a client that points at a dead port.
+   * 2026-11-11 登录慢 198–218s：网关 18871→18870 后旧客户端对死端口空转 3 分钟。
+   */
+  private gatewayClientUrl: string | null = null;
+  /**
    * True when the running engine uses the v2026.8.x gateway schema, which
    * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
    * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
@@ -4592,7 +4701,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayReadyReject: ((error: Error) => void) | null = null;
   /** Serializes concurrent calls to ensureGatewayClientReady to prevent duplicate clients. */
   private gatewayClientInitLock: Promise<void> | null = null;
+  /**
+   * 端口漂移重建的去重闸：ECONNREFUSED 会随引擎客户端的内置重连反复触发，
+   * 没有闸的话每次都会再排一轮 rebuild。真重建由 ensureGatewayClientReady 的
+   * init 锁串行化，这里只保证「同一波漂移只排一次」。
+   */
+  private gatewayClientRebuildPending = false;
   private channelSessionSync: OpenClawChannelSessionSync | null = null;
+  /**
+   * 按需把盘上 openclaw.json 重投给在跑网关的委托（main.ts 注入，构造走
+   * deliverOpenClawConfigToGateway 的 config.set 通道）。只在 chat.send 被
+   * `Agent "…" no longer exists in configuration` 拒时触发 —— 见
+   * tryRecoverChatSendAfterAgentMissing 的注释（2026-11-10 agent-missing 恢复）。
+   */
+  private configRedeliveryDelegate: (() => Promise<OpenClawConfigDeliveryResult | null>) | null = null;
+
+  /**
+   * cron 空产出补跑委托（main.ts 注入，见 setCronEmptyRunRetryDelegate）。
+   * 无人值守 run 判成静默完成时先补跑一轮（同模型），预算见
+   * cronEmptyRunRetryAttempts。
+   */
+  private cronEmptyRunRetryDelegate: ((jobId: string) => Promise<boolean>) | null = null;
+
+  /**
+   * cron 空产出补跑账本：jobId → 连续空产出的**已补跑**次数。语义与超时重试的
+   * timeoutRetryAttempts 对齐——同 job 连续空产出只补 CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS
+   * 次，之后每轮空都直接落静默提示；某轮真有产出的那一刻清零（handleChatFinal 的
+   * 正常完成出口）。内存账本，跨重启丢一次预算可接受（多补跑一轮无副作用，引擎
+   * 侧幂等收 run entry）。
+   */
+  private readonly cronEmptyRunRetryAttempts = new Map<string, number>();
+  /** agent-missing 恢复重投的在飞去重：并发撞同一句判词的 turn 共享一次投递。 */
+  private agentConfigRedeliveryInFlight: Promise<OpenClawConfigDeliveryResult | null> | null = null;
   private readonly knownChannelSessionIds = new Set<string>();
   private readonly fullySyncedSessions = new Set<string>();
   /** Per-session cursor: number of gateway history entries (user+assistant) already synced locally. */
@@ -4655,6 +4795,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * finished 事件丢失（重启、断连）时靠 ACTIVE_CRON_RUN_STALE_MS 兜底摘除。
    */
   private readonly activeCronRunsByRunKey = new Map<string, number>();
+  /**
+   * 在飞 cron run 的「归属钉」：run 起飞那一刻（started 事件）按**当时**的投递
+   * 归属解析出的本地会话。run 生命周期内，它的一切事件（agent/chat 流、终态、
+   * finished 收口、收尾 history sync）都以这颗钉为准 —— 不再跟随 job 当前的
+   * 投递目标。
+   *
+   * 为什么必须有（2026-11-11 诊断包「微信 私聊-51a2fb47」实证）：run 中途把任务
+   * 投递目标从微信改成钉钉后，ChannelSync 轮询立刻按**新**目标把 job 级
+   * sessionKey 重指到钉钉镜像会话（poll 的 rememberSessionKey），在飞 run 的
+   * 事件被整轮流到新会话；finished 收口也按新归属解析 → 旧会话的 running 从
+   * 此没有任何路径收口（「微信私聊一直运行中」报障，session.json 停在
+   * running、updated_at 15:05:49 后再无人碰）。修复口径：**run 在哪个会话起飞，
+   * 就在哪个会话落地**。
+   *
+   * 两把钥匙双登记：started / finished 事件的 sessionKey 形态不稳定（legacy
+   * `cron:<jobId>` 不带 runId，agent/chat 事件流才带 `:run:<runId>` 段），只登记
+   * 一把会对不上。job 级键随每轮 started 覆盖（job 的 lane 串行，新一轮起飞即
+   * 旧一轮已终结）；run 级键唯一、由 finished 的 forgetCronRunOwner 摘除。两者
+   * 都靠 cronRunInFlightMaxAgeMs 惰性过期兜底（finished 丢失时）。
+   */
+  private readonly cronRunOwnerByJobId = new Map<string, { sessionId: string; startedAt: number }>();
+  private readonly cronRunOwnerByRunKey = new Map<string, string>();
   /**
    * 同一 cron run 失败播报的互斥闸（runId → 已落的那条错误消息 + 时刻）。
    *
@@ -4799,6 +4961,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private static readonly CRON_SELF_HEALING_FAILURE_HOLD_MS = 5 * 60_000;
   private static readonly FULL_HISTORY_SYNC_LIMIT = 50;
+
+  /**
+   * 退化输出清理（见 deleteRepetitiveAssistantMessages）回看的消息条数。
+   *
+   * 2026-11-12 现场那一段是 1 条 user + 3 条退化 assistant 紧贴在一起，但坏形态
+   * 也可能是「退化 → 工具调用 → 再退化」：一轮里上百条 tool_use / tool_result 把
+   * 前一次退化隔到窗口外。取 400（比 `COWORK_MESSAGE_PAGE_SIZE` 宽一档），且只在
+   * 终态出口调用一次，代价可忽略。
+   */
+  private static readonly REPETITIVE_OUTPUT_SCAN_LIMIT = 400;
 
   /** Gateway WS auto-reconnect state */
   private gatewayReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4948,6 +5120,50 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
   private emitSessionStatus(sessionId: string, status: CoworkSessionStatus): void {
     this.emit('sessionStatus', sessionId, status);
+  }
+
+  /**
+   * 把会话结算成 error 并广播状态（缺广播的失败出口修法见 2026-11-10 定案）。
+   *
+   * 为什么要在「写库」旁边补「emitSessionStatus」：renderer 左侧任务列表的
+   * 红/绿标记只认 sessionStatus 事件（StreamSessionStatus），emit('error') 只
+   * 驱动错误条与错误消息，推不动列表行。此前 22 个 error 出口里 16 个只写库
+   * 不广播 —— 运行中失败当场不亮红叉；落库的 error 又会被退出流程的
+   * stopSession 覆盖成 idle（2026-11-10 用户实证「什么是星枢」，诊断包
+   * 3b90c8f0：updated_at 与 [Main] Stopping cowork sessions... 同一毫秒级），
+   * 重启后左侧依旧无标识。双管齐下：这里补广播，下方
+   * setSessionStatusGuarded 提供终态保护。
+   */
+  private settleSessionError(sessionId: string): void {
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+  }
+
+  /**
+   * 写状态时的终态保护：已结算的 error 不许被 idle/completed 覆盖。
+   *
+   * 与 ChannelSync 的「error 不许被 lifecycle end 翻成 completed」同一条纪律
+   * （2026-11-06 b5cf3031 定案）：退出流程的 stopSession / 用户手动停止 /
+   * abort 兜底都只是「收摊」，不是对那轮失败的翻案 —— 失败的红叉必须留到
+   * 用户自己发下一条消息（新一轮 running）或点重试为止。返回是否真写了。
+   * getSession 可能返回 null（测试替身与极端竞态），null 时按「无既往状态」
+   * 直接写，不能因为读不到就不结算。
+   */
+  private setSessionStatusGuarded(
+    sessionId: string,
+    status: 'idle' | 'completed',
+  ): boolean {
+    const current = this.store.getSession(sessionId);
+    if (current && current.status === 'error') {
+      console.debug(
+        '[OpenClawRuntime] kept the settled error status — this transition does not clear it.',
+        `Session ${sessionId}.`,
+        `Attempted ${status}.`,
+      );
+      return false;
+    }
+    this.store.updateSession(sessionId, { status });
+    return true;
   }
 
   private emitActivity(
@@ -6322,6 +6538,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // and the session still reads 执行中, the tracking was lost (a dropped finish
     // event, or a stale flag from an earlier version) and the run is over.
     if (isCronRun) {
+      // 在飞 run 的归属钉（2026-11-11 微信 51a2fb47 实证）：run 中途改投递目标后，
+      // 这一行按**当前**归属解析到新会话，而在飞的 run 钉在旧会话上 —— 新会话的
+      // running 与这轮 run 无关，不能被当成「丢了终态的孤儿」收掉。run 收口
+      // （finished）会摘钉；钉子过期（finished 丢失）时 freshCronRunOwnerForJob
+      // 会替旧会话走丢终态收口，然后回到这里的常规路径。
+      const sweepCronKey = parseOpenClawCronSessionKey(openClawSessionKey);
+      if (sweepCronKey) {
+        const pinnedOwnerSessionId = this.freshCronRunOwnerForJob(sweepCronKey.scheduledTaskId);
+        if (pinnedOwnerSessionId && pinnedOwnerSessionId !== coworkSessionId) {
+          return false;
+        }
+      }
       // 先读起始时间再问：isCronRunInFlight 一旦判定过期，会顺手把标记删掉。
       const cronRunStartedAtMs = this.cronRunsInFlight.get(coworkSessionId);
       if (this.isCronRunInFlight(coworkSessionId)) return false;
@@ -6402,7 +6630,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           : 'Status running -> error (run never reported back).',
       );
       this.emitSessionStatus(coworkSessionId, 'error');
-      this.surfaceDroppedCronRunNotice(coworkSessionId, cronRunStartedAtMs);
+      // fallbackJobId：从手头的 sessionKey 直接解析 job 身份 —— 被打断轮的唤醒条
+      // 没有 runKey，消息反查必落空（同 2026-11-10 reconcile 盲区）。非 cron key
+      // 解析出 null，维持旧行为。
+      this.surfaceDroppedCronRunNotice(
+        coworkSessionId,
+        cronRunStartedAtMs,
+        parseOpenClawCronSessionKey(openClawSessionKey)?.scheduledTaskId ?? null,
+      );
       return true;
     }
 
@@ -6584,18 +6819,46 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const startedAtMs = this.cronRunsInFlight.get(coworkSessionId);
     if (startedAtMs === undefined) return false;
 
-    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
-      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
-      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
-    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
-    if (Date.now() - startedAtMs <= maxAgeMs) return true;
+    if (Date.now() - startedAtMs <= this.cronRunInFlightMaxAgeMs()) return true;
 
     this.cronRunsInFlight.delete(coworkSessionId);
     return false;
   }
 
+  /**
+   * 在飞 cron run 的最长寿命：agent 超时 + 渠道 lifecycle 宽裕窗。
+   * isCronRunInFlight 与归属钉（cronRunOwnerByJobId）共用同一口径，钉子的
+   * 过期语义才与「run 丢了 finished」的既有判定一致。
+   */
+  private cronRunInFlightMaxAgeMs(): number {
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    return configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+  }
+
   setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
     this.channelSessionSync = sync;
+  }
+
+  /** main.ts 注入 agent-missing 恢复用的配置重投委托（见字段注释）。 */
+  setConfigRedeliveryDelegate(
+    delegate: () => Promise<OpenClawConfigDeliveryResult | null>,
+  ): void {
+    this.configRedeliveryDelegate = delegate;
+  }
+
+  /**
+   * main.ts 注入「cron 空产出补跑」委托：无人值守 run 静默完成（模型交白卷、
+   * 引擎却报成功）时，先原样再跑一轮（同模型，`cron.run` 通道），补跑仍空才落
+   * 静默提示。与超时重试（BUG-004）走同一个 runJob 入口，语义同为「同模型补跑」
+   * ——2026-11-12 用户拍板「没出结果就补跑」。
+   *
+   * 委托返回 true = 补跑已受理（这一轮不落静默提示，新一轮马上会写内容进来）；
+   * false = 受理失败（引擎没起等），这一轮回落原有静默提示，不算补跑次数。
+   */
+  setCronEmptyRunRetryDelegate(delegate: (jobId: string) => Promise<boolean>): void {
+    this.cronEmptyRunRetryDelegate = delegate;
   }
 
   clearChannelSessionCache(): void {
@@ -6607,6 +6870,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.channelSessionSync.clearCache();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 归属钉随在飞追踪一起作废：缓存重建后动态归属重新解析，旧钉只会把事件
+    // 引向已不确定的会话。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     // 挂起中的「自愈中」失败一并作废：引擎缓存都清了，那几轮早翻篇，
     // 到点再补报一条迟到几分钟的错只会误导。
     this.clearPendingSelfHealingCronFailures();
@@ -6645,7 +6912,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
-    // 1.5 定时任务：先按 job 归属回到**本地落库的那条会话**，别急着让引擎现造。
+    // 1.5 定时任务：按 job 归属回到**本地落库的那条会话**，别急着让引擎现造。
     //
     // 为什么这一步不能省（2026-11-06 客户实机报障「列表说余额不足、详情说没生成回复」）：
     // 运行历史弹窗手里只有引擎给的 run sessionKey（`agent:<agent>:cron:<jobId>:run:<runId>`），
@@ -6657,25 +6924,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // `The agent run failed before producing a reply.`，归一成「模型这一轮没有生成
     // 回复」；而列表行读的是 run.error，写着「当前余额不足」。同一个失败两句话。
     //
+    // 但这一步的适用范围在 2026-11-09 之后收窄到 **job 级 key**（`cron:<jobId>` /
+    // `agent:<agent>:cron:<jobId>`，不带 run 段）。run 级 key 指的是「那一轮」的
+    // isolated run session —— 若也按 job 归属回落，拿到的是整个会话最近 50 条
+    // （b5cf3031 钉钉私聊实测：多轮、多天、甚至用户手聊消息全叠在一起），切片在
+    // runId 缺席（引擎台账 task_runs 的 detail.runId 自动轮恒为 null）+ 旧轮唤醒
+    // 条没有 openclawCronRunSessionKey 的数据上锚不中，弹窗渲染出「点 15:20 那条、
+    // 看到 10/16 与 11/06 内容」的大杂烩。run 级 key 先走第 2 步 chat.history 拿
+    // 那一轮的 transcript；只有拿不到（无 transcript）或拿到的全是引擎错误兜底
+    // 文案（=失败轮，2026-11-06 的原始场景）时才回落本地归属。
+    //
     // 归属分两类，两种列都要查：IM 播报型任务只写 attributed_task_id（scheduled_task_id
     // 刻意留空），本地 "[定时]" 型任务才写 scheduled_task_id。
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
-    if (cronKey) {
-      const localSessionId = this.resolveLocalSessionIdForCronJob(
-        cronKey.scheduledTaskId,
-        cronKey.agentId,
-      );
-      if (localSessionId) {
-        // 取 50 条而不是默认的 30：弹窗要按 runId 切出「本轮」那一段，切片的锚点
-        // （这一轮的唤醒 user 消息）得在窗口里；截在锚点之后会让 sliceMessagesForCronRun
-        // 锚不中、退回整段窗口。上限与 chat.history 那侧保持同一个常量。
-        const session = this.store.getSession(
-          localSessionId,
-          OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
-        );
-        if (session && session.messages.length > 0) {
-          return session;
-        }
+    const cronRunScoped = cronKey !== null
+      && extractOpenClawCronRunIdFromSessionKey(sessionKey) !== null;
+    if (cronKey && !cronRunScoped) {
+      const localSession = this.fetchCronJobLocalSession(cronKey);
+      if (localSession) {
+        return localSession;
       }
     }
 
@@ -6685,6 +6952,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return (
         await this.readFromTranscript(sessionKey, options?.sessionId)
         ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+        ?? (cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null)
       );
     }
 
@@ -6698,20 +6966,44 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         return (
           await this.readFromTranscript(sessionKey, options?.sessionId)
           ?? await this.readFromDeletedTranscript(sessionKey, options?.sessionId)
+          // run 级 cron key：引擎没有那一轮的 transcript（失败轮常这样）时，
+          // 回落本地归属会话 —— 2026-11-06 报障的中文 system 报错条在那里。
+          ?? (cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null)
         );
+      }
+
+      const entries = extractGatewayHistoryEntries(history.messages);
+
+      // run 级 cron key 拿到的全是引擎错误兜底文案 = 失败轮，引擎侧没有真正文。
+      // 回落本地归属会话（里面才有客户端落的中文 system 报错条，2026-11-06 场景）。
+      // 成功轮的 transcript 一定带真正文，不会误伤。
+      if (cronRunScoped && isPureAssistantErrorFallbackEntries(entries)) {
+        const localSession = this.fetchCronJobLocalSession(cronKey);
+        if (localSession) {
+          return localSession;
+        }
       }
 
       const now = Date.now();
       const messages: CoworkMessage[] = [];
       let msgIndex = 0;
 
-      for (const entry of extractGatewayHistoryEntries(history.messages)) {
+      for (const entry of entries) {
         const mediaMetadata = entry.role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
         messages.push({
           id: `transient-${msgIndex++}`,
           type: entry.role,
           content: entry.text,
-          timestamp: now,
+          // 引擎 history 条目自带真实时间戳 —— 必须透传，不能用 now 伪造：
+          // 运行历史弹窗对这份 transient 会话靠「时间窗切片」兜底捞本轮消息
+          // （RunSessionModal.timeWindowMessages，锚不中时的二级兜底），时间戳
+          // 全写成 now 会让窗永远锚不中 → turns 空 → 弹窗只剩台账 summary 一行
+          // markdown 源码裸文本（2026-11-11 晚报障「有的任务有执行内容、有的
+          // 点开只有一句话」）。与 readFromTranscript 路径同口径（那边一直用
+          // 原始 ts）。缺 ts 的老数据退回 now。
+          timestamp: typeof entry.timestamp === 'number' && entry.timestamp > 0
+            ? entry.timestamp
+            : now,
           metadata: entry.role === 'assistant'
             ? { isStreaming: false, isFinal: true }
             : mediaMetadata ?? {},
@@ -6742,17 +7034,49 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       };
     } catch (error) {
       console.error('[OpenClawRuntime] fetchSessionByKey: failed to fetch history:', error);
-      return null;
+      // run 级 cron key：chat.history 请求本身失败（超时/断连）也别让弹窗空手，
+      // 回落本地归属会话。
+      return cronRunScoped ? this.fetchCronJobLocalSession(cronKey) : null;
     }
+  }
+
+  /**
+   * fetchSessionByKey 的 cron 本地归属回落（原 1.5 步的取会话部分）：
+   * 按 job 找到本地落库的那条会话并取最近 50 条。
+   *
+   * 取 50 条而不是默认的 30：弹窗要按 runId 切出「本轮」那一段，切片的锚点
+   * （这一轮的唤醒 user 消息）得在窗口里；截在锚点之后会让 sliceMessagesForCronRun
+   * 锚不中、退回整段窗口。上限与 chat.history 那侧保持同一个常量。
+   */
+  private fetchCronJobLocalSession(
+    cronKey: ReturnType<typeof parseOpenClawCronSessionKey>,
+  ): CoworkSession | null {
+    if (!cronKey) return null;
+    const localSessionId = this.resolveLocalSessionIdForCronJob(
+      cronKey.scheduledTaskId,
+      cronKey.agentId,
+    );
+    if (!localSessionId) return null;
+    const session = this.store.getSession(
+      localSessionId,
+      OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+    );
+    return session && session.messages.length > 0 ? session : null;
   }
 
   /**
    * 定时任务 job → 本地落库会话 id（就是「该 job 的结果写在哪条会话里」）。
    *
-   * 两种归属都吃，顺序有讲究：
+   * 两种归属都吃，顺序**投递感知**：
    *   1. `scheduled_task_id` —— 本地 "[定时]" 型任务，有明确 agentId 归属，最准；
    *   2. `attributed_task_id` —— IM 播报型任务，只在写侧记「最近一次播报进了哪条 IM
    *      会话」，所以只在第 1 步落空时才用，且取 updated_at 最近的那条。
+   *
+   * 2026-11-12 起第 1 步不再对 announce 型 job 天然落空（本地会话休眠保留、不再
+   * 删除），必须显式判投递形态：announce 型**先**查 attributed —— 这段时期的
+   * run 落的是 IM 会话，弹窗指去休眠的本地壳就是旧历史，口径也和列表侧
+   * （ChannelSessionSync.findCronSessionIdByJobId）分叉。channelSessionSync 没接线
+   * 或缓存冷时判不出，保持原顺序（判不出的兜底行为不变）。
    *
    * 两个方法都做了存在性检查：轻量测试替身只实现 store 的一部分，缺方法就跳过
    * 这一级（与 reclaimLocalCronSessions 同一套防御写法）。
@@ -6764,20 +7088,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const store = this.store as Partial<CoworkStore> | undefined;
     if (!store) return null;
 
-    if (typeof store.getSessionIdByScheduledTaskId === 'function') {
+    const resolveByTask = (): string | null => {
+      if (typeof store.getSessionIdByScheduledTaskId !== 'function') return null;
       // 空串交给 store 内部归一成 AgentId.Main，与它自己的 normalize 口径一致。
-      const byTask = store.getSessionIdByScheduledTaskId(
-        scheduledTaskId,
-        agentId?.trim() || '',
-      );
-      if (byTask) return byTask;
-    }
-
-    if (typeof store.getSessionIdByAttributedTaskId === 'function') {
+      return store.getSessionIdByScheduledTaskId(scheduledTaskId, agentId?.trim() || '');
+    };
+    const resolveByAttribution = (): string | null => {
+      if (typeof store.getSessionIdByAttributedTaskId !== 'function') return null;
       return store.getSessionIdByAttributedTaskId(scheduledTaskId);
-    }
+    };
 
-    return null;
+    const announcing = (
+      this.channelSessionSync as { isCronJobAnnouncingToIm?: (jobId: string) => boolean } | null
+    )?.isCronJobAnnouncingToIm?.(scheduledTaskId) ?? false;
+    if (announcing) {
+      return resolveByAttribution() ?? resolveByTask();
+    }
+    return resolveByTask() ?? resolveByAttribution();
   }
 
   /**
@@ -6940,8 +7267,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   async connectGatewayIfNeeded(): Promise<void> {
     this.gatewayReconnectSuppressed = false;
     if (this.gatewayClient) {
-      console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
-      return;
+      // 存在 ≠ 可用：网关换端口重启后 url 会漂（resolveGatewayPort 的合法行为），
+      // 此时旧客户端指着死端口，直接跳过会把「重建」无限推迟。转给
+      // ensureGatewayClientReady，它的 needsNewClient 会做 url/version/entryPath
+      // 三重比对，决定复用还是重建。2026-11-11 登录慢 3 分钟正是这个短路漏的。
+      const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+      if (this.gatewayClientUrl == null || this.gatewayClientUrl === currentUrl) {
+        console.log('[ChannelSync] connectGatewayIfNeeded: gateway client already exists, skipping');
+        return;
+      }
+      console.log(
+        `[ChannelSync] connectGatewayIfNeeded: gateway client url drifted (${this.gatewayClientUrl} -> ${currentUrl}), re-resolving client...`,
+      );
     }
     console.log('[ChannelSync] connectGatewayIfNeeded: no gateway client, initializing...');
     try {
@@ -8026,8 +8363,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     this.cleanupSessionTurn(sessionId);
     this.approvalController.clearBySession(sessionId);
-    this.store.updateSession(sessionId, { status: 'idle' });
-    this.emitSessionStatus(sessionId, 'idle');
+    // 终态保护（setSessionStatusGuarded 的注释）：退出流程走到这里时，这一轮
+    // 可能早已由 chat.send 失败结算成 error —— stop 只是收摊，不许把红叉抹掉
+    // （2026-11-10「什么是星枢」正是 exit 覆盖：session.json updated_at 与本行
+    // 同一毫秒级对上 stopAllSessions）。保留 error 时连 idle 广播也一起省掉：
+    // renderer 左侧红叉只认 sessionStatus 事件，广播 idle 会当场把它冲回灰；
+    // isStreaming/inputLock 的复位由 renderer 侧 stopSessionRuntime 自己做
+    // （setCurrentSessionStreaming(false)），不依赖这条广播。
+    if (this.setSessionStatusGuarded(sessionId, 'idle')) {
+      this.emitSessionStatus(sessionId, 'idle');
+    }
     this.emit('sessionStopped', sessionId);
     this.resolveTurn(sessionId);
   }
@@ -8131,8 +8476,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.cleanupSessionTurn(sessionId);
     this.stoppedSessions.delete(sessionId);
     this.manuallyStoppedSessions.delete(sessionId);
-    this.store.updateSession(sessionId, { status: 'idle' });
-    this.emitSessionStatus(sessionId, 'idle');
+    // 终态保护：这里取消的 turn 可能是「引擎在自己重试的那轮」（失败已结算
+    // error），取消它同样不许把红叉抹掉。广播与写库挂同一个闸，理由同
+    // stopSession 末尾那段注释。
+    if (this.setSessionStatusGuarded(sessionId, 'idle')) {
+      this.emitSessionStatus(sessionId, 'idle');
+    }
     this.resolveTurn(sessionId);
     return true;
   }
@@ -9913,17 +10262,160 @@ this.logAssistantModelLabel(
         this.holdChatSendForTolerantReflush(sessionId, chatSendParams);
         // Keep awaiting the completion promise: the turn is still bound and
         // either the replayed stream or the fallback rejection settles it.
+      } else if (this.isOpenClawAgentMissingError(error)) {
+        // 2026-11-10 agent-missing 自动恢复（见 tryRecoverChatSendAfterAgentMissing
+        // 注释里的完整链条）。恢复确认后原参重发一次；救不回仍走原失败路径，
+        // 由渲染侧 CoworkErrorI18nKey.AgentConfigMissing 的文案接住（不再冒充
+        // 「模型请求失败」）。
+        let recovered = false;
+        try {
+          recovered = await this.tryRecoverChatSendAfterAgentMissing(
+            sessionId,
+            chatSendParams,
+            client,
+            runId,
+            firstResponseTiming,
+          );
+        } catch (retryError) {
+          console.warn(
+            '[OpenClawRuntime] agent-missing recovery resend failed; settling with the original error.',
+            `Session ${sessionId}. Run ${runId}.`,
+            retryError,
+          );
+        }
+        if (!recovered) {
+          this.failChatSendTurn(sessionId, error);
+        }
       } else {
-        this.cleanupSessionTurn(sessionId);
-        this.store.updateSession(sessionId, { status: 'error' });
-        const message = error instanceof Error ? error.message : String(error);
-        this.emit('error', sessionId, message);
-        this.pendingTurns.delete(sessionId);
-        throw error;
+        this.failChatSendTurn(sessionId, error);
       }
     }
 
     await completionPromise;
+  }
+
+  /** chat.send 失败收尾三件套：清 turn + 写库广播 + emit error（原 catch 内联逻辑）。 */
+  private failChatSendTurn(sessionId: string, error: unknown): never {
+    this.cleanupSessionTurn(sessionId);
+    // settleSessionError = 写库 + 广播：2026-11-10「什么是星枢」实证这里只
+    // 写库不广播，运行中失败当场不亮红叉（renderer 左侧只认 sessionStatus
+    // 事件，emit('error') 推不动列表行）。
+    this.settleSessionError(sessionId);
+    const message = error instanceof Error ? error.message : String(error);
+    this.emit('error', sessionId, message);
+    this.pendingTurns.delete(sessionId);
+    throw error;
+  }
+
+  /**
+   * 引擎拒收 chat.send：会话归属的 agent 不在其当前内存配置里。引擎原文固定形如
+   * `Agent "twin-…" no longer exists in configuration`（errorCode INVALID_REQUEST）。
+   * 与渲染侧 classifyErrorKey 的 AgentConfigMissing 规则认的是同一句（key 侧已
+   * 2026-11-10 落地；这里主进程侧再加一道是为了触发自动恢复）。
+   */
+  private isOpenClawAgentMissingError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return /no\s+longer\s+exists\s+in\s+configuration/i.test(message);
+  }
+
+  /**
+   * agent-missing 恢复的第一步：把盘上 openclaw.json 重投给在跑网关，返回引擎是否
+   * 已**确认**加载（config.set ack 或 read-back Applied）。并发撞同一句判词的
+   * turn 共享一次投递（在飞去重）；投递确认失败（Fallback/Skipped/Rejected/
+   * 异常）返回 false —— Fallback 路径已自行排好 workload-aware 延迟重启，
+   * 这里不硬撑。
+   */
+  private async redeliverConfigForMissingAgent(): Promise<boolean> {
+    const delegate = this.configRedeliveryDelegate;
+    if (!delegate) return false;
+    if (!this.agentConfigRedeliveryInFlight) {
+      this.agentConfigRedeliveryInFlight = (async () => {
+        try {
+          return await delegate();
+        } catch (error) {
+          console.error('[OpenClawRuntime] agent-missing config redelivery threw:', error);
+          return null;
+        }
+      })();
+      // 结束后释放（留在微任务之后：并发的后来者共享这一次，串行的后来者重新发起）。
+      void this.agentConfigRedeliveryInFlight.finally(() => {
+        setTimeout(() => {
+          this.agentConfigRedeliveryInFlight = null;
+        }, 0);
+      });
+    }
+    const delivery = await this.agentConfigRedeliveryInFlight;
+    const confirmed = delivery?.mode === OpenClawConfigDeliveryMode.Rpc
+      || delivery?.mode === OpenClawConfigDeliveryMode.Applied;
+    console.log(
+      `[OpenClawRuntime] agent-missing config redelivery mode=${delivery?.mode ?? 'unavailable'}`
+      + ` restartScheduled=${delivery?.restartScheduled ?? false} confirmed=${confirmed}`,
+    );
+    return confirmed;
+  }
+
+  /**
+   * 2026-11-10 agent-missing 自动恢复（11-09 doc / 11-10 csv 两诊断包定案）。
+   *
+   * 病根：数字分身蒸馏完成后，syncOpenClawConfig 首选 config.set 撞上
+   * openclaw.json 文件锁竞争（等锁 20~100s）超时 → fallback 直写盘成功，但网关
+   * watcher 没拾起这次写入、硬重启又被限速吞单 —— 配置「盘上有、内存无」。此后
+   * 该分身所有 chat.send 必被 `Agent "…" no longer exists in configuration` 拒；
+   * 界面把它伪装成兜底「模型请求失败」，用户重发三次全同错，只能重启应用自愈。
+   *
+   * 治法：撞上这句判词时，把盘上 openclaw.json 再走一次 config.set 热投递
+   * （deliverOpenClawConfigToGateway 先 config.get 对账：盘上内容已是引擎想要的
+   * 时直接确认 Applied，否则热应用并等 reload 完成再返回）；确认后用**同一
+   * idempotencyKey（runId）与同一 params** 重发一次 chat.send —— 引擎按 key 幂等，
+   * 不会跑两轮。
+   *
+   * 权衡（为什么不先等空闲）：重投触发引擎 config reload，理论上可能把**其他**
+   * 会话正在跑的轮 supersede（prepared model runtime 换代，见 configSyncGate 的
+   * 0926 案例）。但那种失败可自愈重试（RuntimeReloaded 文案「稍后会自动重试」），
+   * 而不重投的代价是本分身在网关下次重启前**完全不可用**——两者不对等。且
+   * fallback 延迟重启同样会 reload，副作用本来就有，不因这条恢复路径新增。
+   */
+  private async tryRecoverChatSendAfterAgentMissing(
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+    client: GatewayClientLike,
+    runId: string,
+    firstResponseTiming: FirstResponseTiming,
+  ): Promise<boolean> {
+    console.warn(
+      '[OpenClawRuntime] chat.send rejected: agent missing from gateway config; attempting config redelivery.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+    );
+    const confirmed = await this.redeliverConfigForMissingAgent();
+    if (!confirmed) return false;
+    console.log(
+      '[OpenClawRuntime] config redelivery confirmed after agent-missing; re-sending chat.send once.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+    );
+    const resendStartMs = Date.now();
+    const sendResult = await client.request<Record<string, unknown>>(
+      OpenClawGatewayMethod.ChatSend,
+      chatSendParams,
+      { timeoutMs: 90_000 },
+    );
+    firstResponseTiming.chatSendAckAtMs = Date.now();
+    this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
+    const resendElapsedMs = Date.now() - resendStartMs;
+    coworkTrace(sessionId, 'adapter.ack', `run=${runId} agent-missing-recovered elapsed=${resendElapsedMs}ms`);
+    console.log(
+      '[OpenClawRuntimeTiming] chat.send re-acknowledged after agent-missing config redelivery.',
+      `Session ${sessionId}.`,
+      `Run ${runId}.`,
+      `Elapsed ${resendElapsedMs}ms.`,
+      `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.chatSendAckAtMs)}.`,
+    );
+    const returnedRunId = typeof sendResult?.runId === 'string' ? sendResult.runId.trim() : '';
+    if (returnedRunId) {
+      this.bindRunIdToTurn(sessionId, returnedRunId);
+    }
+    return true;
   }
 
   private async buildOutboundPrompt(
@@ -10200,7 +10692,16 @@ this.logAssistantModelLabel(
       throw new Error(`OpenClaw gateway connection info is incomplete (missing: ${missing.join(', ')})`);
     }
 
+    // url 比对是治本项：version/clientEntryPath 不变时端口也可能漂移
+    // （kill 旧网关后立即 resolveGatewayPort 的竞态、双实例都会触发）。
+    // 2026-11-11 实证：网关 18871→18870 重启后，旧客户端被这条判成「无需新建」，
+    // 对死端口 ECONNREFUSED 重试 3 分钟，登录 session 初始化被拖到 198–218s。
+    // null = 「不知道连的哪个 url」（真实路径 onHelloOk 必同步赋值，null 只出现在
+    // 测试直插 gatewayClient 的场景）——未知不比对，保持 version/entryPath 判定。
+    const clientUrlDrifted = this.gatewayClientUrl != null
+      && this.gatewayClientUrl !== connection.url;
     const needsNewClient = !this.gatewayClient
+      || clientUrlDrifted
       || this.gatewayClientVersion !== connection.version
       || this.gatewayClientEntryPath !== connection.clientEntryPath;
     console.log('[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient, 'hasExistingClient=', !!this.gatewayClient);
@@ -10271,6 +10772,7 @@ this.logAssistantModelLabel(
         this.gatewayClient = client;
         this.gatewayClientVersion = connection.version;
         this.gatewayClientEntryPath = connection.clientEntryPath;
+        this.gatewayClientUrl = connection.url;
         this.gatewayReconnectSuppressed = false;
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
@@ -10291,6 +10793,11 @@ this.logAssistantModelLabel(
           this.recoverFromTolerantDisconnect();
           void this.replayHeldChatSends();
         }
+        // 客户端重建 = 「补模型名」的确定时机（2026-11-12 客户机 TWT 孪生会话
+        // d7529973：硬重启空窗 58 秒吃掉 chat.final 后 2 秒那次唯一补写）。
+        // 与上面的容忍模式恢复互不依赖——后者只处理 activeTurns 里存活的 turn，
+        // 而本轮 turn 早已在 chat.final 处结算掉了。
+        void this.backfillPendingUsageSyncs();
       },
       onConnectError: (error: Error) => {
         console.error('[ChannelSync] GatewayClient: onConnectError —', error.message);
@@ -10303,9 +10810,28 @@ this.logAssistantModelLabel(
         const isAuthFailure = msg.includes('auth') || msg.includes('denied') || msg.includes('forbidden');
         if (isAuthFailure) {
           settleReject(error);
-        } else {
-          console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
+          return;
         }
+        // ECONNREFUSED = 端口上根本没人听。引擎客户端的内置重连只会对**建客户端时
+        // 的那个 url** 重试，网关换端口重启后这是死端口，等多久都不会成。容忍窗口
+        // 是给「同端口网关抖动自愈」设计的（60s），对被拒端口纯属空转——2026-11-11
+        // 登录慢 198–218s 就是这么叠出来的。这里不等窗口：清掉容忍态，立刻停掉旧
+        // 客户端、按当前 connection info 重建（ensureGatewayClientReady 的
+        // needsNewClient 会因 url 漂移放行重建）。
+        if (msg.includes('econnrefused')) {
+          const currentUrl = this.engineManager.getGatewayConnectionInfo().url;
+          if (connection.url !== currentUrl) {
+            console.warn(
+              `[ChannelSync] GatewayClient: ECONNREFUSED on ${connection.url} while gateway reports ${currentUrl} — port drifted, rebuilding client immediately`,
+            );
+            // settle 用容忍路径自己的收尾，保证正在 await 的调用方不悬挂。
+            this.settleTolerantReady(false, error);
+            settleReject(error);
+            void this.rebuildGatewayClientAfterPortDrift();
+            return;
+          }
+        }
+        console.log('[ChannelSync] GatewayClient: transient connect error, waiting for auto-reconnect...');
       },
       onClose: (_code: number, reason: string) => {
         console.log('[ChannelSync] GatewayClient: onClose — code:', _code, 'reason:', reason, 'settled:', settled);
@@ -10447,6 +10973,7 @@ this.logAssistantModelLabel(
     this.pendingGatewayClient = null;
     this.gatewayClientVersion = null;
     this.gatewayClientEntryPath = null;
+    this.gatewayClientUrl = null;
     // 容忍窗口挂起的那份 readiness 不是 createGatewayClient 建的那份，它的
     // reject 不走下面的 `gatewayReadyReject`。这里一并收掉，免得调用方悬挂。
     this.settleTolerantReady(false, new Error('OpenClaw gateway client stopped before reconnecting.'));
@@ -10469,6 +10996,9 @@ this.logAssistantModelLabel(
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 同 clearChannelSessionCache：归属钉是在飞追踪的一部分，一并作废。
+    this.cronRunOwnerByJobId.clear();
+    this.cronRunOwnerByRunKey.clear();
     this.configRestartImWorkloads.reset();
     // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
     // 不再补报（见 clearPendingSelfHealingCronFailures）。
@@ -10963,7 +11493,7 @@ this.logAssistantModelLabel(
     const messageId = existingMessageId || this.store.addMessage(sessionId, {
       type: 'assistant',
       content: firstContent,
-      metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
     }, timestamp).id;
     turn.assistantMessageId = messageId;
     turn.currentAssistantSegmentText = firstContent;
@@ -10971,12 +11501,12 @@ this.logAssistantModelLabel(
     if (existingMessageId) {
       this.store.updateMessage(sessionId, messageId, {
         content: firstContent,
-        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+        metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
       });
       this.emit('messageUpdate', sessionId, messageId, firstContent, {
         isStreaming: true,
         isFinal: false,
-        model: turn.model,
+        ...(turn.model ? { model: turn.model } : {}),
       });
     } else {
       const message = this.store.getSession(sessionId)?.messages.find(item => item.id === messageId);
@@ -10991,12 +11521,12 @@ this.logAssistantModelLabel(
       turn.currentText = nextContent;
       this.store.updateMessage(sessionId, messageId, {
         content: nextContent,
-        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+        metadata: { isStreaming: true, isFinal: false, ...(turn.model ? { model: turn.model } : {}) },
       });
       this.emit('messageUpdate', sessionId, messageId, nextContent, {
         isStreaming: true,
         isFinal: false,
-        model: turn.model,
+        ...(turn.model ? { model: turn.model } : {}),
       });
     }
 
@@ -11022,6 +11552,36 @@ this.logAssistantModelLabel(
     const rawCurrentModel = agent?.model || '';
     if (!rawCurrentModel) return '';
     return this.normalizeModelRef(rawCurrentModel);
+  }
+
+  /**
+   * 【1112】turn 起飞时该写进 `turn.model` 的模型 —— 也就是这一轮**实际跑的**
+   * 那个模型，消息末尾标签 / 报错卡片「模型: xxx」都从这里取。
+   *
+   * 定时任务会话（`session.scheduledTaskId` 非空）由引擎按 job 的
+   * `payload.model` 起跑，与「会话 modelOverride || agent 默认模型」是两条不相干
+   * 的取值链。此前一律走 `resolveCurrentModelForSession`，于是：
+   *   - turn 起飞时把 agent 默认模型写进消息（kimi-k3.1-pro）；
+   *   - 收尾后 `cron-history-reconcile` 又用引擎 chat.history 里的真值覆盖
+   *     同一个 `metadata.model`（qwen3.6-plus）。
+   * 同一轮两个模型名（1112 钉钉私聊报障：结构 qwen3.6-plus、结尾
+   * kimi-k3.1-pro）。用户口径：「如果冲突也不应该展示不同的模型啊？直接按照
+   * 换挡的模型就行了」。
+   *
+   * `payload.model` 是模型标签的权威来源（2026-11-12 起自动换挡已删，任务模型
+   * 只由用户自己改）。
+   *
+   * 任务没钉模型（payload.model 为空）时回落到 agent 默认，与修复前一致。
+   * 非 cron 会话完全不受影响。
+   */
+  private resolveTurnStartModel(sessionId: string): string {
+    const session = this.store.getSession(sessionId);
+    const jobId = session?.scheduledTaskId?.trim();
+    if (jobId) {
+      const jobModel = this.options.getCronJobModelRef?.(jobId)?.trim() ?? '';
+      if (jobModel) return this.normalizeModelRef(jobModel);
+    }
+    return this.resolveCurrentModelForSession(sessionId);
   }
 
   /** Builds the persisted error detail, annotated with the failing model's LobsterAI source. */
@@ -11231,8 +11791,11 @@ this.logAssistantModelLabel(
     const existingModel = typeof message.metadata?.model === 'string' && message.metadata.model.trim()
       ? message.metadata.model
       : '';
+    // 与 buildFinalAssistantMetadata 同理：剥掉残留空串再 spread，别让流式阶段的
+    // `model: ''` 穿过守卫活到终态。
+    const { model: _staleEmptyModel, ...existingMetadata } = message.metadata ?? {};
     const metadata: CoworkMessageMetadata = {
-      ...message.metadata,
+      ...existingMetadata,
       isStreaming: false,
       isFinal: true,
       ...(existingModel ? { model: existingModel } : model ? { model } : {}),
@@ -11883,6 +12446,41 @@ this.logAssistantModelLabel(
     if (this.tolerantFallbackTimer) {
       clearTimeout(this.tolerantFallbackTimer);
       this.tolerantFallbackTimer = null;
+    }
+  }
+
+  /**
+   * 网关端口漂移后的立即重建（onConnectError 收到 ECONNREFUSED 且 url 已变时调用）。
+   *
+   * 为什么不等容忍窗口（60s）兜底：引擎客户端的内置重连只认**建客户端时的 url**，
+   * 对已漂移的死端口重连到天亮也不会成；窗口是给「同端口抖动自愈」设计的，
+   * 对被拒端口是纯空转（2026-11-11 登录慢 198–218s 的放大器）。
+   *
+   * 路径：容忍态则先走 fallback 的破坏性收尾（结算 turns、清定时器、停旧客户端），
+   * 再立刻 attemptGatewayReconnect —— connectGatewayIfNeeded / needsNewClient 都已
+   * 带 url 比对，会用新 url 重建客户端。不在容忍态时客户端由 needsNewClient 停。
+   */
+  private async rebuildGatewayClientAfterPortDrift(): Promise<void> {
+    if (this.gatewayClientRebuildPending) {
+      console.debug('[ChannelSync] port-drift rebuild already queued, skipping duplicate trigger');
+      return;
+    }
+    this.gatewayClientRebuildPending = true;
+    try {
+      if (this.tolerantDisconnectStartedAt != null) {
+        this.fallbackFromTolerantDisconnect();
+      }
+      // fallback 排的重连带退避；端口漂移是确定性事实，不值得等退避。
+      this.cancelGatewayReconnect();
+      this.gatewayReconnectAttempt = 0;
+      await this.attemptGatewayReconnect();
+      console.log('[ChannelSync] gateway client rebuilt after port drift');
+    } catch (error) {
+      console.warn('[ChannelSync] gateway client rebuild after port drift failed:', error);
+      // 退回常规重连节奏兜底。
+      this.scheduleGatewayReconnect();
+    } finally {
+      this.gatewayClientRebuildPending = false;
     }
   }
 
@@ -12721,6 +13319,10 @@ this.logAssistantModelLabel(
       this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
+      // 摘归属钉必须排在最后：markCronSessionFinished（收口结算）与
+      // scheduleCronSessionSyncAfterFinish（收尾 history sync 的会话解析）都要
+      // 先按钉子找到 run 起飞的会话，读完才能摘（见 forgetCronRunOwnerOnFinished）。
+      this.forgetCronRunOwnerOnFinished(event.payload);
       this.notifySkillHistoryScanFinished(event.payload);
     }
   }
@@ -12975,14 +13577,155 @@ this.logAssistantModelLabel(
     }
   }
 
-  /** mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。 */
-  private isCronRunActive(runKey: string | null): boolean {
-    if (!runKey) return false;
-    const startedAt = this.activeCronRunsByRunKey.get(runKey);
-    if (startedAt == null) return false;
-    if (Date.now() - startedAt > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
-      this.activeCronRunsByRunKey.delete(runKey);
-      return false;
+  /**
+   * 登记归属钉（started 路径，markCronSessionRunning 在解析出本地会话后调用）。
+   *
+   * job 级键覆盖式写入；同 job 旧的 run 级钉先前缀清一遍 —— job 的 lane 串行，
+   * 新一轮起飞即旧一轮已终结，残钉只会把旧轮的迟到事件引去别处。
+   */
+  private pinCronRunOwner(sessionId: string, sessionKey: string, payload: unknown): void {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!cronKey) return;
+    this.cronRunOwnerByJobId.set(cronKey.scheduledTaskId, { sessionId, startedAt: Date.now() });
+    const runPrefix = `${cronKey.cacheKey}:run:`;
+    for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+      if (key.startsWith(runPrefix)) this.cronRunOwnerByRunKey.delete(key);
+    }
+    const runKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (runKey) this.cronRunOwnerByRunKey.set(runKey, sessionId);
+  }
+
+  /**
+   * job 级归属钉的保鲜读取。过期 = finished 丢了：摘钉，并把钉住的旧会话按
+   * 「run 丢了终态」收口（error + dropped-run 通知，与 syncChannelSessionRunStatus
+   * 的 cron 分支同一套收口）。这层兜底必须有：投递改向后，旧会话不再是任何轮询
+   * 行的解析目标，sweep 的丢终态路径永远走不到它，没有这里它就永挂「执行中」。
+   */
+  private freshCronRunOwnerForJob(jobId: string): string | null {
+    const pin = this.cronRunOwnerByJobId.get(jobId);
+    if (!pin) return null;
+    if (Date.now() - pin.startedAt <= this.cronRunInFlightMaxAgeMs()) {
+      if (this.store.getSession(pin.sessionId)) return pin.sessionId;
+      // 会话没了（被回收/删除）：钉子作废。
+      this.cronRunOwnerByJobId.delete(jobId);
+      return null;
+    }
+    this.cronRunOwnerByJobId.delete(jobId);
+    const startedAtMs = this.cronRunsInFlight.get(pin.sessionId);
+    const session = this.store.getSession(pin.sessionId);
+    console.warn(
+      '[CronRunStatus] pinned cron run owner expired without a finish event — settling the run-away session.',
+      `Session ${pin.sessionId}.`,
+      `Job ${jobId}.`,
+    );
+    if (session && session.status === 'running' && !this.isCronRunInFlight(pin.sessionId)) {
+      this.store.updateSession(pin.sessionId, { status: 'error' });
+      this.emitSessionStatus(pin.sessionId, 'error');
+      this.surfaceDroppedCronRunNotice(pin.sessionId, startedAtMs, jobId);
+    }
+    this.cronRunsInFlight.delete(pin.sessionId);
+    return null;
+  }
+
+  /**
+   * 查归属钉（事件路由 / finished 收口用）。run 级键优先 —— 它唯一、且专属于
+   * 那一轮（job 级钉可能已被更新一轮的 started 覆盖）；job 级键走保鲜读取。
+   * run 级钉不做时间过期：那把钥匙只服务于同一轮的事件，迟到终态事件本就该
+   * 落回起飞会话；它的清理靠 finished 摘除 + 新一轮 started 的前缀清 +
+   * clearChannelSessionCache。
+   */
+  private lookupPinnedCronRunOwner(sessionKey: string, runId?: unknown): string | null {
+    const normalizedSessionKey = sessionKey.trim();
+    if (!normalizedSessionKey) return null;
+    const explicitRunId = typeof runId === 'string' && runId.trim() ? runId : undefined;
+    const runKey = resolveOpenClawCronRunHistoryKey(normalizedSessionKey, explicitRunId);
+    if (runKey) {
+      const owner = this.cronRunOwnerByRunKey.get(runKey);
+      if (owner && this.store.getSession(owner)) return owner;
+    }
+    const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    if (!cronKey) return null;
+    return this.freshCronRunOwnerForJob(cronKey.scheduledTaskId);
+  }
+
+  /**
+   * finished 收口时摘归属钉。放在 handleGatewayEvent cron 分支的**最后**一个
+   * 调用（markCronSessionFinished 与 scheduleCronSessionSyncAfterFinish 都要先
+   * 读钉，读完才能摘）。run 级键解不出时按 job 前缀兜底清（与
+   * forgetActiveCronRun 同一对形态）。
+   */
+  private forgetCronRunOwnerOnFinished(payload: unknown): void {
+    if (!isRecord(payload) || payload.action !== 'finished') return;
+    const sessionKey = extractCronRunSessionKey(payload);
+    const cronKey = sessionKey ? parseOpenClawCronSessionKey(sessionKey) : null;
+    if (!sessionKey || !cronKey) return;
+
+    const explicitRunKey = resolveOpenClawCronRunHistoryKey(
+      sessionKey,
+      typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    if (explicitRunKey) {
+      this.cronRunOwnerByRunKey.delete(explicitRunKey);
+    } else {
+      const prefix = `${cronKey.cacheKey}:run:`;
+      for (const key of [...this.cronRunOwnerByRunKey.keys()]) {
+        if (key.startsWith(prefix)) this.cronRunOwnerByRunKey.delete(key);
+      }
+    }
+    this.cronRunOwnerByJobId.delete(cronKey.scheduledTaskId);
+  }
+
+  /**
+   * mergePending 插回判据：这条 pending 的 run 还在飞吗（含 stale 兜底）。
+   *
+   * **runKey 缺席是常态**（2026-11-11 本机现场定案）：引擎的 cron `started` 事件
+   * 不带 runId，sessionKey 又常是 legacy `cron:<jobId>` 写法（没有 `:run:` 段），
+   * `resolveOpenClawCronRunHistoryKey` 两条路都拿不到 runId —— 这一轮的 pending
+   * 条 metadata 里就没有 `openclawCronRunSessionKey`。旧实现 `if (!runKey) return
+   * false` 会把这条**正在飞的**唤醒条判成僵尸，run 中途任何一次 full replace 都
+   * 把它抹掉；随后 reconcile 闸③ 报 `no wake message in the run window`，
+   * 失败播报一个字都落不进去（18:31:46 现场：started 3 秒后唤醒条就没了）。
+   *
+   * 现在补会话级兜底：runKey 拿不到时，改看**该会话**这一轮 run 是否在飞
+   * （cronRunsInFlight，started 登记、finished 收口、超时兜底），且这条 pending
+   * 不早于起跑时刻（timestamp 是落库时刻，早于起跑的一定是历史遗留条）。
+   * 按会话判活跃在这里是安全的：本方法只服务「IM 播报镜像会话里由 cron 写的
+   * pending 条」，而 cronRunsInFlight 的键正是这个会话 id。
+   *
+   * @param runKey pending 条 metadata 里的 run 级 key（可能为 null）。
+   * @param sessionId 该 pending 条所在的本地会话（runKey 缺席时用它兜底）。
+   * @param timestamp pending 条的落库时刻（用于排除历史遗留条）。
+   */
+  private isCronRunActive(
+    runKey: string | null,
+    sessionId?: string,
+    timestamp?: number,
+  ): boolean {
+    if (runKey) {
+      const startedAt = this.activeCronRunsByRunKey.get(runKey);
+      if (startedAt == null) return false;
+      if (Date.now() - startedAt > OpenClawRuntimeAdapter.ACTIVE_CRON_RUN_STALE_MS) {
+        this.activeCronRunsByRunKey.delete(runKey);
+        return false;
+      }
+      return true;
+    }
+
+    // runKey 缺席：按会话兜底（见方法头注释）。判不出会话就当不活跃 ——
+    // 宁可少插一条也不养僵尸。
+    if (!sessionId) return false;
+    // 复用同一套 stale 兜底：cronRunsInFlight 里的起跑时刻过期即视为收口。
+    if (!this.isCronRunInFlight(sessionId)) return false;
+    const startedAtMs = this.cronRunsInFlight.get(sessionId);
+    if (startedAtMs === undefined) return false;
+    // 早于起跑时刻的条是上一轮遗留，不许借这一轮的活跃位复活。
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+      // 留 5 秒容差：唤醒条与 cronRunsInFlight.set 在同一处、但落库时刻由
+      // store 打点，时钟精度与事务提交顺序都可能让 timestamp 略早于起跑时刻。
+      return timestamp >= startedAtMs - 5_000;
     }
     return true;
   }
@@ -13027,6 +13770,9 @@ this.logAssistantModelLabel(
     if (!sessionId) return;
 
     this.rememberSessionKey(sessionId, sessionKey);
+    // 归属钉：run 在这个会话起飞，后续一切事件与收口就钉在这个会话上 ——
+    // run 中途改投递目标不再把在飞事件引去新归属（见 cronRunOwnerByJobId 注释）。
+    this.pinCronRunOwner(sessionId, sessionKey, payload);
     // 上一轮失败被挂起、这一轮又跑起来了 —— 就是引擎/调度器在重载窗口过后把
     // 它补跑回来。那条错误属于中间态，整项丢掉，永不展示（见
     // holdSelfHealingCronFailure）。
@@ -13073,6 +13819,11 @@ this.logAssistantModelLabel(
    * counterpart for this entry (the task was never sent in this conversation),
    * so reconciliation would otherwise drop it on the first replace after the
    * run settles.
+   *
+   * 尾部判重（同文案跳过）只认两种「真重复」形状：同一 run key 的重复广播，
+   * 或 key 缺席但尾部条是刚落下的（60s 窗口）。旧一轮遗留的同文案尾部（上一
+   * 轮没跑完就退出/被打断，终态永远没来）不再吞掉新一轮的唤醒条 —— 完整
+   * 现场与判据演进见方法体内 2026-11-11 的注释。
    */
   private surfaceCronRunTaskMessage(
     sessionId: string,
@@ -13111,7 +13862,27 @@ this.logAssistantModelLabel(
       && last.type === 'user'
       && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
     ) {
-      return;
+      // [2026-11-11 会话 058d3126 / job 9792846d 实锤] 尾部同文案 ≠ 本轮已经落过。
+      // 上一轮（11-10 20:00）唤醒条刚落，app 就退出了，失败播报死在退出窗口 ——
+      // 会话尾部从此永远停在它身上（终态一条都没补，billing 失败不在 interrupted
+      // 对账范围，reconcile 也不管）；18 小时后下一轮（11-11 14:04）started 撞上
+      // 同文案，被这里当成重复跳过 —— 本轮没有自己的唤醒条，收尾回灌只好把上一
+      // 轮那条原地认领（内容换成本轮的、timestamp 仍停在 20:00），回复被拼进
+      // 18h 前的 turn，turn 头显示「已完成 · 18h 04m」（真实 run 只有 22 秒）。
+      // 真正的「重复」只有两种形状，命中其一才跳过：
+      // ① 尾部条与本轮是同一个 run key —— 引擎对同一次 run 重复广播 started；
+      // ② 没有 key 可比时，尾部条是**本轮刚落下的**（同轮重复广播间隔秒级，而
+      //    任意两轮之间至少隔一个调度周期，分钟级）。旧的按 runAtMs 槽位短路
+      //    曾被槽位复用坑过（2026-09-27），所以 key 缺席时只认时间不认 key。
+      // 旧轮遗留的同文案尾部（key 不同 / key 缺席且时间久远）照常落库。
+      const lastMetadata = isRecord(last.metadata) ? last.metadata : {};
+      const lastRunKeyValue = lastMetadata[OpenClawCronRunMetadataKey.SessionKey];
+      const lastRunKey = typeof lastRunKeyValue === 'string' ? lastRunKeyValue : null;
+      const sameRunKey = lastRunKey !== null && runKey !== null && lastRunKey === runKey;
+      const tailJustNow = typeof last.timestamp === 'number'
+        && Number.isFinite(last.timestamp)
+        && Date.now() - last.timestamp <= CRON_WAKE_TAIL_DEDUPE_WINDOW_MS;
+      if (sameRunKey || (lastRunKey === null && tailJustNow)) return;
     }
 
     this.store.addMessage(sessionId, {
@@ -13178,7 +13949,16 @@ this.logAssistantModelLabel(
     // Resolve the same way the run's start did, so 执行中 settles on the very
     // session that raised it (the polling fallback deliberately stands down
     // while the in-flight marker is held).
-    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
+    // 归属钉优先（2026-11-11 微信 51a2fb47）：run 中途改投递目标后，下面的
+    // 动态归属会解析到**新**会话 —— 钉子保证这轮 run 的终态落回起飞会话，把
+    // 它的 running 收掉。钉子本体由 handleGatewayEvent cron 分支末尾的
+    // forgetCronRunOwnerOnFinished 摘（scheduleCronSessionSyncAfterFinish 还要读）。
+    const pinnedOwnerSessionId = this.lookupPinnedCronRunOwner(
+      sessionKey,
+      isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+    );
+    const sessionId = pinnedOwnerSessionId
+      ?? this.channelSessionSync.findExistingCronSessionId(sessionKey)
       ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     if (!sessionId) return;
 
@@ -13222,17 +14002,15 @@ this.logAssistantModelLabel(
         return;
       }
       // 「操作者亲手把任务停用了」（CoworkErrorI18nKey.CronRunDisabledByOperator）
-      // 这条决策翻转过两轮，第三次是 2026-11-07 的当前形态（诊断包 d97cd0b7
-      // 「任务暂停报错」实证定案）：
+      // 这条决策翻转过四轮，当前形态是 2026-11-12 的：
       //   - 2026-10-10：静默结算（不落消息、不置 error）；
       //   - 2026-10-12：收回静默 —— 与其它 cron 失败同路（置 error + 错误条消息），
       //     因为会话里要留痕迹、要与详情页对上；
-      //   - 2026-11-07：痕迹保留，但**不按故障表达**。用户主动暂停是正常收尾，
-      //     落成 error 状态 + 红卡 + 输入框上方错误条（还带一颗「重试」按钮——
-      //     任务都停了，重试什么）等于把用户自己的动作报成故障。第三态 =
-      //     settleCronRunDisabledByOperator：置 completed + 一条**不带 error
-      //     metadata** 的中性通知（灰提示卡，不进错误条），文案与详情页仍然
-      //     一字不差 —— 10-12 要的两点（有痕迹、两处同句）全保留。
+      //   - 2026-11-07：痕迹保留，但**不按故障表达**（落不带 error metadata 的
+      //     中性通知、灰提示卡、不进错误条）；
+      //   - **2026-11-12 用户拍板翻案**（原话「我要求这块的报错走 warning」）：
+      //     暂停那一轮也上抬输入框上方的 warning 组件，落库带 metadata.error。
+      //     会话状态仍置 completed（不是故障），文案与详情页一字不差。
       if (classifyErrorKey(runError) === CoworkErrorI18nKey.CronRunDisabledByOperator) {
         const jobId = typeof payload.jobId === 'string' && payload.jobId ? payload.jobId : null;
         this.settleCronRunDisabledByOperator(sessionId, sessionKey, jobId);
@@ -13288,24 +14066,28 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 「操作者亲手把任务停用」的那一轮：按**正常收尾**结算，落一条中性通知。
+   * 「操作者亲手把任务停用」的那一轮：按**正常收尾**结算，落一条暂停通知。
    *
-   * 这是暂停表达的第三态（决策史见 markCronSessionFinished 失败分支的注释）：
-   * 有痕迹（与详情页同一句文案），但不按故障表达 —— 不置 error、落库的 system
-   * 消息**不带 `metadata.error` / `isError`**。渲染侧的形态判据
-   * `isCoworkErrorBearingMessage`（见 coworkActiveError.ts）对它返回 false：
-   * 错误条不点亮、卡片走灰色提示样式（icon-NC_icon_tishiL，与 friendlyNotice
-   * 的落库形态同构，见 handleChatError 的 friendlyNoticeKey 分支）。
+   * 决策史（三次翻转）：
+   *   - 2026-10-10：静默收尾，什么都不说；
+   *   - 2026-10-12：落错误条，用户读成「任务出故障了」；
+   *   - 2026-11-07：第三态 —— 落不带 `metadata.error` / `isError` 的中性通知，
+   *     错误条不点亮、卡片走灰色提示样式（只留在对话流里）；
+   *   - **2026-11-12 用户拍板翻案**：暂停那一轮**也走输入框上方的 warning
+   *     组件**（`CoworkModelErrorNotice`）。用户口径是「我要求这块的报错走
+   *     warning」—— 1107 / 1111 两次「中性通知不上抬」的定案就此作废。落库改成
+   *     带 `metadata.error`（内容同 content）的 error-bearing 形态，渲染侧
+   *     `CONVERSATION_ONLY_ERROR_KEYS` 同步把暂停 key 移出。
    *
    * 两条调用点：
    *   - markCronSessionFinished 的暂停分叉（cron 终态出口，先到）；
    *   - handleChatError 的暂停分叉（chat.error 出口，晚到或不来 —— 防御性的：
-   *     若不拦，它会置 error 并把已落的中性通知合并成带 error 的错误条形态）。
+   *     若不拦，它会自己置 error 并另落一条错误消息，同一轮说两遍）。
    * 同一 run 两条出口各来一次，靠 findAlreadySurfacedError 按**同句文案 + 同轮
-   * 窗口**去重（通知与错误条形态共用一句文案，窗口判据同源）。
+   * 窗口**去重（两条出口共用一句文案，窗口判据同源）。
    *
    * ⚠️ 刻意不 emit('error')：那条事件的消费者（main.ts 的 runtime.on('error')）
-   * 会再置一次 error 并补落一条错误消息 —— 对暂停场景恰恰是要摘掉的那两次表达。
+   * 会再置一次 error 并补落一条错误消息 —— 同一轮说两遍。
    * 界面流式标记的清理由 emitSessionStatus('completed') 这条 sessionStatus 事件
    * 承担（与 handleChatError 里 2026-09-28 的教训同源：终态必须推给 renderer，
    * 不能只在「新落了一条消息」的分支里推）。
@@ -13334,16 +14116,21 @@ this.logAssistantModelLabel(
       const noticeMessage = this.store.addMessage(sessionId, {
         type: 'system',
         content,
-        // 刻意不带 metadata.error / isError（理由见方法头注释）。errorKey 保留：
-        // 渲染侧的结构化识别（如 settleCronRunWithoutOutput 的暂停排除）靠它，
-        // 不靠整句文案比对。
+        // 2026-11-12 用户拍板翻案：暂停的那一轮**也走输入框上方的 warning 组件**
+        // （原 2026-11-07 口径是「中性通知、只留在对话流」，见下方方法头注释的
+        // 决策史）。warning 的唯一数据源是转录里 isCoworkErrorBearingMessage 为真
+        // 的 system 消息，所以这里必须带 metadata.error（与 writeRateLimitExhaustedNotice
+        // 的参考形态一致：带 error 文案，不带 isError）。
+        // errorKey 照旧保留：渲染侧的结构化识别（如 settleCronRunWithoutOutput 的
+        // 暂停排除、轮头「已暂停 · Xs」）靠它，不靠整句文案比对。
         metadata: {
+          error: content,
           errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
           ...(jobId ? { cronJobId: jobId } : {}),
         },
       });
       console.log(
-        '[CronRunStatus] cron run cancelled by the operator; settling with a neutral notice.',
+        '[CronRunStatus] cron run cancelled by the operator; surfacing the pause notice.',
         `Session ${sessionId}.`,
         `SessionKey ${sessionKey}.`,
         `Job ${jobId ?? '(unknown)'}.`,
@@ -13358,6 +14145,14 @@ this.logAssistantModelLabel(
       this.store.updateSession(sessionId, { status: 'completed' });
       this.emitSessionStatus(sessionId, 'completed');
       this.notifySessionsChanged(sessionId);
+      // 2026-11-10 修复（诊断包 e3f78708「娱乐新闻」15:21 暂停实锤）：活动时间线的
+      // 终态必须照发。正常收尾分支（上方 markCronSessionFinished 尾）与渲染侧手动
+      // 停止（stopSessionRuntime）都补了同款 Completed，唯独这条暂停出口漏了 ——
+      // 渲染侧时间线末条停在 Thinking/Generating，RuntimeActivityTimeline 就一直
+      // 转着「正在思考…」秒数递增（与会话已 completed、详情页已暂停同屏矛盾）。
+      // Completed 在状态行上等价于「不渲染」（见上方 Retrying 收口的注释），发了
+      // 也无害；会话不 running 时下面这行不该补 —— 更早轮次的终态轮不到暂停来盖。
+      this.emitActivity(sessionId, CoworkActivityStage.Completed);
     }
 
     // turn 收尾照做（防 3630s 假超时，判据与理由见 settleCronTurnForRun）。
@@ -13365,26 +14160,27 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 会话尾部（最近 5 条）有没有「任务已暂停」的中性收尾通知 —— 判据是结构化的
-   * errorKey 而不是文案比对：暂停通知与错误条形态共用同一句文案，但只有中性形态
-   * **不带** metadata.error / isError（见 settleCronRunDisabledByOperator）。
+   * 会话尾部（最近 5 条）有没有「任务已暂停」的收尾通知 —— 判据是结构化的
+   * errorKey 而不是文案比对。
+   *
+   * ⚠️ 2026-11-12 用户拍板翻案后，暂停通知**也带** `metadata.error`（走输入框
+   * 上方的 warning 组件，见 settleCronRunDisabledByOperator）—— 旧判据里
+   * 「不带 error / 不带 isError」那两条必须撤掉，否则本方法永远返回 false。
+   * 现在还认「暂停 key」本身的唯一性就够：这个 key 只会由暂停出口落，别的出口
+   * 不会写它（`isError` 那条也一并不需要了，落库形态本来就是 system 消息）。
    *
    * 唯一调用点是 settleCronRunWithoutOutput 的暂停排除：暂停收的轮拉回空历史
-   * （取消的副作用，不是故障）不能按「跑完了没产出」翻成 error + 错误条 ——
-   * 那会把刚摘掉的故障表达又装回去。调用窗口就在暂停后几秒（cron finished 的
-   * 收尾同步），用户消息插不进来，不必再做轮次窗口判定。
+   * （取消的副作用，不是故障）不能按「跑完了没产出」再翻成一条 error —— 那会
+   * 把同一轮的暂停通知盖成「没有产出」的失败判词。调用窗口就在暂停后几秒
+   * （cron finished 的收尾同步），用户消息插不进来，不必再做轮次窗口判定。
    */
   private sessionTailHasCronDisabledNotice(sessionId: string): boolean {
     const recent = this.store.getRecentSessionMessages(sessionId, 5);
     for (let index = recent.length - 1; index >= 0; index -= 1) {
       const message = recent[index];
-      const metadata = message.metadata;
-      const errorText = typeof metadata?.error === 'string' ? metadata.error : '';
       if (
         message.type === 'system'
-        && metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
-        && metadata?.isError !== true
-        && !errorText.trim()
+        && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
       ) {
         return true;
       }
@@ -13433,6 +14229,10 @@ this.logAssistantModelLabel(
     rawError: string,
     payload: Record<string, unknown>,
   ): void {
+    // [W1-3 取证读点③] 引擎给了失败原文的浮出路径（含 RuntimeReloaded
+    // 「AI 引擎重启了一下」——1111 报障的真正落点，A1 host-thaw 场景就从这里
+    // 出文案）。与前两个 reconcile 读点同款：纯日志、fail-open、单条目去重。
+    this.logExpectedInterruptionHitIfAny();
     // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
     // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
@@ -13595,6 +14395,28 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [W1-3 预期中断取证] 中断 run 的兜底路径（surfaceDroppedCronRunNotice /
+   * reconcileUnsurfacedInterruptedCronRun）开头打一行：这轮失败是否落在最近一次
+   * 「应用主动杀网关」的窗口内（expectedInterruptionLedger，单槽 kv，写点在
+   * runAppCleanup 头部 / config-sync 硬重启第一行）。纯日志，不改变任何落条与
+   * 状态决策——下次 1111 类「引擎重启了一下」报障，这一行直接回答「这次中断
+   * 是不是我们自己干的、是哪条退出路径干的」。shouldLogExpectedInterruptionHit
+   * 做同条目单次去重（reconcile 是高频轮询路径）。读取 fail-open：台账异常时
+   * 静默跳过，主路径行为与现状逐字节一致。
+   */
+  private logExpectedInterruptionHitIfAny(): void {
+    try {
+      const entry = readExpectedInterruption(this.store.getDatabase());
+      if (!shouldLogExpectedInterruptionHit(entry, Date.now())) return;
+      console.log(
+        `[CronRunStatus] expected-interruption window hit: cause=${entry!.cause}, trigger=${entry!.trigger}, killedAt=${new Date(entry!.atMs).toISOString()}, gatewaySpawnedAt=${entry!.gatewaySpawnedAtMs != null ? new Date(entry!.gatewaySpawnedAtMs).toISOString() : 'none'}`,
+      );
+    } catch {
+      // 取证日志绝不允许影响兜底路径本体。
+    }
+  }
+
+  /**
    * 把「这一轮定时任务从未回报过结果」写进会话。
    *
    * 为什么必须写（2026-10-12 客户机实证，会话 da7f4b16「[定时] 查询北京天气」）：
@@ -13618,11 +14440,19 @@ this.logAssistantModelLabel(
    * @param startedAtMs 这一轮 cron run 开始的时间戳。进程重启丢标记的那种
    *   （cronRunsInFlight 是内存 Map）拿不到，传 undefined —— 此时改为从会话尾部
    *   反查最后一条带 `openclawCronRunSessionKey` 的消息，用它的时间戳当起跑时刻。
+   * @param fallbackJobId 归属降级提示。[2026-11-10 会话 5f7d9d94 实锤] 被重启
+   *   打断的轮，唤醒条只有 pendingScheduledTaskRun flag、永远等不到回灌补写
+   *   runKey，上面的窗口/尾部反查必失败 —— 兜底条从此连 cronJobId 都标不出。
+   *   反查失败时改用它：reconcile 路径闸③已用「jobId→会话 + 时间窗 + pending
+   *   flag」三条件锁定这一轮的归属；channel-sync 路径解析自手头的 sessionKey。
+   *   反查成功时它不参与（反查结果带 run 级信息，更精确）。
    */
   private surfaceDroppedCronRunNotice(
     sessionId: string,
     startedAtMs: number | undefined,
+    fallbackJobId?: string | null,
   ): void {
+    this.logExpectedInterruptionHitIfAny();
     const content = t(CoworkErrorI18nKey.CronRunNoResult);
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
@@ -13668,6 +14498,16 @@ this.logAssistantModelLabel(
       }
     } catch {
       // 反查失败不拦兜底消息本身：告知用户「这轮没结果」比归属标签更重要。
+    }
+    // [2026-11-10] 反查落空且调用方给了归属提示 → 降级采用（见签名注释）。
+    // cronRunId 保持 null：台账按 startedAtMs 比对（reconcile 闸④同口径）。
+    if (cronJobId === null && fallbackJobId) {
+      cronJobId = fallbackJobId;
+      console.log(
+        '[CronRunStatus] dropped-run notice: run key backfill never happened; attributing by the caller-provided job id.',
+        `Session ${sessionId}.`,
+        `Job ${cronJobId}.`,
+      );
     }
 
     const errorMsg = this.store.addMessage(sessionId, {
@@ -13744,9 +14584,11 @@ this.logAssistantModelLabel(
    *   ④ 已报过：进程内 surfacedCronFailureRuns 互斥闸（同 runId）+ kv
    *      droppedRunLedger（跨进程持久，surfaceDroppedCronRunNotice 落条时写）；
    *   ⑤ 唤醒消息之后已有错误 system 条（事件其实收到了 —— 那条走的是
-   *      surfaceCronRunFailureMessage，文案不同但同样是报过）或 assistant 正文
-   *      （run 被杀前已吐过字，CronRunNoResult 的「也没有任何结果」会成谎话，
-   *      只能不补：会话里那段半截产出本身就在讲「跑到一半没了」）。
+   *      surfaceCronRunFailureMessage，文案不同但同样是报过）→ 不补；assistant
+   *      有正文（run 被杀前已吐过字）→ **改落 CronRunInterruptedByRestart 中断条
+   *      而非 CronRunNoResult**（2026-11-11 用户拍板「执行中被退出就要报」；那句
+   *      「也没有任何结果」在正文已在眼前的场景是谎话，见
+   *      surfaceCronRunInterruptedNotice 的注释）。
    *
    * 落条复用 surfaceDroppedCronRunNotice(sessionId, lastRunAtMs)：CronRunNoResult
    * 文案（与详情页/运行历史 1107 统一口径一字不差）、metadata.cronJobId 归属、
@@ -13754,6 +14596,7 @@ this.logAssistantModelLabel(
    * 方 syncChannelSessionRunStatus：状态 + 消息 + 广播三件套）。
    */
   reconcileUnsurfacedInterruptedCronRun(jobId: string, lastRunAtMs: number): void {
+    this.logExpectedInterruptionHitIfAny();
     if (!jobId || !Number.isFinite(lastRunAtMs)) return;
     if (!this.channelSessionSync) return;
 
@@ -13785,16 +14628,43 @@ this.logAssistantModelLabel(
       lastRunAtMs - 5_000,
       lastRunAtMs + 60_000,
     );
-    if (!runKey) {
+    let runId: string | null = null;
+    if (runKey) {
+      runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
+    } else {
+      // [2026-11-10 会话 5f7d9d94 实锤] 引擎 cron started 事件不带 runId，
+      // resolveOpenClawCronRunHistoryKey 造不出 run 级 key —— run 起飞那一刻
+      // surfaceCronRunTaskMessage 写进会话的唤醒条就只有 pendingScheduledTaskRun
+      // flag；runKey 全靠**收尾后的** chat.history 回灌补写（match=local）。
+      // 被重启打断的轮收尾从未发生，回灌一次也不会跑，唤醒条永远无 key，
+      // 这层闸对它必拦 —— 823f06617 的补偿在「退出再重进」场景整体失效。
+      // 降级：窗口内改认 pending 唤醒条。归属安全性足够 —— jobId → 本地会话
+      // 已由 ① 锁定，时间窗 + flag 双条件定位这一轮；runId 缺席时 ④ 层台账按
+      // startedAtMs 兜底比对（代码已支持），⑤ 层判据不依赖 key。窗口内连
+      // pending 唤醒条都没有才维持不补（宁缺勿错，那说明这轮不属于此会话）。
+      const windowMessages = this.store.getSessionMessagesFrom(sessionId, lastRunAtMs - 5_000);
+      const hasPendingWakeInWindow = (windowMessages ?? []).some(
+        message => message.timestamp <= lastRunAtMs + 60_000
+          && message.type === 'user'
+          && isRecord(message.metadata)
+          && message.metadata[PENDING_SCHEDULED_TASK_RUN_FLAG] === true,
+      );
+      if (!hasPendingWakeInWindow) {
+        console.log(
+          '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+          `Session ${sessionId}.`,
+          `Job ${jobId}.`,
+          `Started ${new Date(lastRunAtMs).toISOString()}.`,
+        );
+        return;
+      }
       console.log(
-        '[CronRunStatus] interrupted-run reconcile: no wake message in the run window; skipping.',
+        '[CronRunStatus] interrupted-run reconcile: wake message has no run key (run interrupted before backfill); using the pending wake as the anchor.',
         `Session ${sessionId}.`,
         `Job ${jobId}.`,
         `Started ${new Date(lastRunAtMs).toISOString()}.`,
       );
-      return;
     }
-    const runId = runKey.match(/:run:([^:]+)$/)?.[1] ?? null;
 
     // ④ 已报过：进程内闸 + kv 台账（跨进程）。
     if (runId && this.surfacedCronFailureRuns.get(runId)) {
@@ -13843,11 +14713,21 @@ this.logAssistantModelLabel(
         message => message.type === 'assistant' && message.content.trim() !== '',
       );
       if (hasAssistantOutput) {
+        // [2026-11-11 用户拍板] 「执行中被退出」必须报，不能因为有半截产出就静默
+        // （1111 现场会话 64d252ae / job 955dccb3：run 起飞 6 秒、模型流式吐了字、
+        // 退出硬杀，重进后这条分支静默 —— 会话里只有 turn 头的「已完成 · 4s」，
+        // 用户原话「属于还在执行中，我退出了，这块定时任务就要报错」）。
+        // 但不能落 CronRunNoResult（surfaceDroppedCronRunNotice 那句「也没有任何
+        // 结果」在正文已在眼前的场景是谎话）—— 改落 CronRunInterruptedByRestart：
+        // 文案如实（被重启中断、需重跑）、key 现成（i18n / 渲染侧 / RESTART_WINDOW
+        // 判据全部复用）。幂等：落条后下一轮 reconcile 的 hasErrorNotice 检查（本
+        // 方法同层前半，system 行可见性 2026-11-11 已修）会拦下，不重报。
         console.log(
-          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; skipping (the copy would lie).',
+          '[CronRunStatus] interrupted-run reconcile: the interrupted run had partial output; surfacing the restart-interrupted notice (NoResult copy would lie about the output).',
           `Session ${sessionId}.`,
           `Job ${jobId}.`,
         );
+        this.surfaceCronRunInterruptedNotice(sessionId, jobId);
         return;
       }
     }
@@ -13861,7 +14741,55 @@ this.logAssistantModelLabel(
     );
     this.store.updateSession(sessionId, { status: 'error' });
     this.emitSessionStatus(sessionId, 'error');
-    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs);
+    // fallbackJobId：见 surfaceDroppedCronRunNotice 签名注释 —— 被打断轮的唤醒条
+    // 没有 runKey 可反查（回灌从未发生），闸①/③已锁定归属，直接把 jobId 传下去。
+    this.surfaceDroppedCronRunNotice(sessionId, lastRunAtMs, jobId);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-11 用户拍板] 「执行中被退出」的半截产出场景专用：reconcile 闸⑤ 后半
+   * 检出 assistant 有字时调这里落一条中断报错条，替代原先的静默跳过。
+   *
+   * 为什么不落 CronRunNoResult（surfaceDroppedCronRunNotice）：那句「也没有任何
+   * 结果」在正文已落库的场景是谎话；也不复用 surfaceCronRunFailureMessage：这里
+   * 没有引擎失败原文可归类（事件早于 ws 握手必丢，reconcile 靠 job.state 反推），
+   * 文案/成因我们自己都知道 —— 被重启打断 —— 直接用 CronRunInterruptedByRestart
+   * 的现成文案与 key（i18n、渲染侧错误条、RESTART_WINDOW 判据全复用）。
+   *
+   * 与本文件其它出口的幂等关系：落条后，同轮再进 reconcile 时闸⑤ 前半的
+   * hasErrorNotice（system 行可见性 2026-11-11 修好）能看见这条 system 而拦下；
+   * 本方法自己再过一道 findAlreadySurfacedError（防止与 ws 在场那侧出口的
+   * surfaceCronRunFailureMessage 同轮重复 —— 那条文案与本条一字不差）。
+   * 不写 kv droppedRunLedger：引擎 startup repair 已给该 run 落了 receipt
+   * （status=interrupted），运行历史不缺行，合成会双记。
+   *
+   * @param sessionId 本地会话 id（调用方已确认存在且非 running）。
+   * @param cronJobId 归属任务（reconcile 闸① 拿到的 jobId）；渲染侧错误条据此把
+   *                  按钮动作换成「重跑那个任务」。
+   */
+  private surfaceCronRunInterruptedNotice(sessionId: string, cronJobId: string | null): void {
+    const content = t(CoworkErrorI18nKey.CronRunInterruptedByRestart);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronRunInterruptedByRestart,
+        ...(cronJobId ? { cronJobId } : {}),
+      },
+    });
+    console.log(
+      '[CronRunStatus] interrupted run had partial output; surfacing the restart-interrupted notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId ?? '(unknown)'}.`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
     this.notifySessionsChanged(sessionId);
   }
 
@@ -14110,6 +15038,79 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * cron 无人值守 run 判成静默完成（模型交白卷、引擎报成功）→ 同模型原样补跑一轮。
+   *
+   * 2026-11-12 用户拍板（灰度包「英语学习」报障，大白话原话「没出结果，补跑啊？」）：
+   * 内容型任务每轮都该有产出，空产出大概率是模型当轮把「没有新内容」误套到了内容
+   * 任务上——静默提示只做事后解说，补跑一轮才是对症处置。补跑走的是
+   * cronEmptyRunRetryDelegate → main.ts 的 runJob（与超时重试 BUG-004 同一入口、
+   * 同语义：**不换模型**，2026-11-12 换模型链路已整体删除）。
+   *
+   * 预算（CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS = 1）：连续空产出只补 1 次。补跑那轮
+   * 还空（模型铁了心不干活）就别无限刷——落静默提示、等下个调度周期。某轮真有产出
+   * 时账本清零（handleChatFinal 尾部，与 timeoutRetryAttempts 的成功清零同构）。
+   *
+   * 返回 true = 已受理补跑（调用方不落静默提示；新一轮 started/final 会自己写内容
+   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败），
+   * 调用方回落原有静默提示。受理失败不扣预算——引擎没起时 runJob 抛错，这一轮空
+   * 产出还没被「补跑过」，下次该照样有机会。
+   */
+  private maybeAutoRetrySilentCronRun(sessionId: string, sessionKey: string, runId?: string): boolean {
+    const delegate = this.cronEmptyRunRetryDelegate;
+    if (!delegate) return false;
+    const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
+    if (!jobId) return false;
+
+    const attempts = this.cronEmptyRunRetryAttempts.get(jobId) ?? 0;
+    if (attempts >= OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS) {
+      console.debug(
+        '[OpenClawRuntime] silent cron run retry budget already spent; surfacing the notice as before.',
+        `jobId=${jobId}`,
+        `runId=${runId ?? 'unknown'}`,
+        `attempts=${attempts}`,
+      );
+      return false;
+    }
+
+    const attempt = attempts + 1;
+    this.cronEmptyRunRetryAttempts.set(jobId, attempt);
+    // 会话置回 running：补跑轮的 started 事件未必到得了（归属解析/事件竞态都有
+    // 先例），别让侧边栏在「已完成→running」之间闪一个错误中间态。补跑失败时
+    // surfaceSilentCronCompletion 那条出口自己会把状态收回 completed。
+    this.store.updateSession(sessionId, { status: 'running' });
+    console.log(
+      '[OpenClawRuntime] a silent unattended cron run produced nothing; re-running the job on the same model.',
+      `sessionId=${sessionId}`,
+      `jobId=${jobId}`,
+      `runId=${runId ?? 'unknown'}`,
+      `attempt=${attempt}/${OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS}`,
+    );
+    void delegate(jobId).then(accepted => {
+      if (!accepted) {
+        console.warn(
+          '[OpenClawRuntime] silent cron run re-run was not accepted by the job service; falling back to the silent-completion notice.',
+          `sessionId=${sessionId}`,
+          `jobId=${jobId}`,
+        );
+        // 受理失败：不扣预算（这笔没花出去），这一轮回落静默提示。
+        this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+        if (this.store.getSession(sessionId)) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
+        }
+      }
+    }).catch(error => {
+      console.warn('[OpenClawRuntime] silent cron run re-run delegate threw:', jobId, error);
+      this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+      if (this.store.getSession(sessionId)) {
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
+      }
+    });
+    return true;
+  }
+
+  /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY）→ 往会话里补一句说明。
    *
    * 为什么要有这条（2026-10-16 客户机诊断包
@@ -14343,7 +15344,8 @@ this.logAssistantModelLabel(
    *     一瞬间又没了？」）。
    *
    * ⚠️ 只收这两条。CronRunInterruptedByRestart
-   *（「应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。」）看着像
+   *（「本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行
+   *   过程中应用退出或被重启。」，2026-11-11 起与 CronRunNoResult 同句）看着像
    * 同类，其实是**终态** —— 没有任何东西会替用户补跑，必须立刻报出来。
    * 别把这条也并进来，那样用户重启 app 打断的任务会既没结果也不报错。
    */
@@ -14621,6 +15623,14 @@ this.logAssistantModelLabel(
     let sessionId = managedSession?.sessionId ?? null;
     if (sessionId && !this.store.getSession(sessionId)) {
       sessionId = null;
+    }
+    if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
+      // 归属钉优先（同 markCronSessionFinished）：收尾 history sync 也把这一轮的
+      // 转录同步回 run 起飞的会话，别按改后的投递目标把同一轮正文再灌一份进新会话。
+      sessionId = this.lookupPinnedCronRunOwner(
+        sessionKey,
+        isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+      );
     }
     if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
       // Hand over the event's job snapshot: this is the path that runs when a
@@ -15161,6 +16171,16 @@ this.logAssistantModelLabel(
     if (!normalizedSessionKey) return null;
 
     const cronKey = parseOpenClawCronSessionKey(normalizedSessionKey);
+    // 在飞 cron run 的归属钉优先于一切动态归属（2026-11-11 微信 51a2fb47 实证）：
+    // run 中途改投递目标后，轮询会把 job 级 key 重指到新会话、latest 映射跟着
+    // 换向 —— 钉子保证在飞的 agent/chat 事件流仍落回 run 起飞的会话，收口与
+    // 起飞才对得上。run 不在飞（钉已摘/过期）时此处返回 null，回落到原有链路。
+    if (cronKey) {
+      const pinnedOwner = this.lookupPinnedCronRunOwner(normalizedSessionKey);
+      if (pinnedOwner) {
+        return pinnedOwner;
+      }
+    }
     const latestCronSessionKey = cronKey
       ? this.latestCronSessionKeyByCacheKey.get(cronKey.cacheKey)
       : undefined;
@@ -15311,8 +16331,11 @@ this.logAssistantModelLabel(
     const existing = (messageId ? this.store.getMessageMetadata?.(sessionId, messageId) : null) ?? {};
     const existingModel = typeof existing.model === 'string' && existing.model.trim() ? existing.model : '';
     const model = existingModel || fallbackModel || '';
+    // 剥掉 existing 里可能残留的空串 model 再 spread（孪生 agent 的流式阶段会写下
+    // `model: ''`），否则空串跟着 spread 存活，`...(model ? …)` 的守卫形同虚设。
+    const { model: _staleEmptyModel, ...existingWithoutModel } = existing;
     return {
-      ...existing,
+      ...existingWithoutModel,
       isStreaming: false,
       isFinal: true,
       ...(model ? { model } : {}),
@@ -15622,6 +16645,9 @@ this.logAssistantModelLabel(
           });
         }
         const erroredSessionKey = turn.sessionKey;
+        // 同 chat.error 出口：退化输出的 assistant 消息已在流式阶段落库，这里清掉
+        //（判据与现场见 deleteRepetitiveAssistantMessages）。
+        this.deleteRepetitiveAssistantMessages(sessionId);
         this.store.updateSession(sessionId, { status: 'error' });
         const errorMsg = this.store.addMessage(sessionId, {
           type: 'system',
@@ -16476,6 +17502,36 @@ this.logAssistantModelLabel(
     turn.lastToolArgsRepeatSignature = argsSignature;
 
     if (turn.lastToolArgsRepeatCount >= resolveMaxIdenticalToolRepeatStop()) {
+      // 2026-11-11 线上客户端反馈（用户原话「这块调用 20 次停了，重试然后使用大模型
+      // 进行判断，加个条件呗」）：硬闸之前先交给**统一自愈链**。
+      //
+      // 为什么不直接停：停轮那句话只写给用户看，模型那一侧什么都没得到 —— 它看不见
+      // 「我刚刚已经用一模一样的参数发过一次」，下一轮照样重来。自愈链重发的是
+      // buildTurnRecoveryPrompt 包出来的「继续 + 你已经用相同参数调用了 N 次」，
+      // 模型才第一次拿到这条判据，也才有机会换一条路（或确认这步已经做完了）。
+      //
+      // 调用位置**必须**在 stopSession 之前：stopSession 会写
+      // manuallyStoppedSessions（:8103），而 maybeAutoRetryTurn 的 user-stopped
+      // 护栏读的正是这把刀 —— 先停再问，等于永远问不出「可以重试」。
+      //
+      // 返回 true = 自愈链已接管（重发已发起或已排队）：不落停轮文案、不停轮，
+      // 与既有「这一轮已被接管」的返回值语义一致（调用方就地 return）。
+      //
+      // 接管不了的情形一律回落原停轮逻辑，一条都不能少：cron/IM 轮没有重发载荷、
+      // 会话预算用尽、用户已主动停止、媒体轮（重发会重复生成/计费）、
+      // COWORK_TURN_RECOVERY=0 一键回退、手选态换不动模型（同模型 3 次仍照走）。
+      const loopEvidence = {
+        toolName: toolNameRaw,
+        repeats: turn.lastToolArgsRepeatCount,
+      };
+      if (this.maybeAutoRetryTurn(sessionId, turn, { identicalToolCallLoop: loopEvidence })) {
+        console.warn(
+          `[OpenClawRuntime] identical tool call loop: session ${sessionId} tool ${toolNameRaw}`
+          + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments;`
+          + ' handing the turn to the auto-retry chain instead of stopping it.',
+        );
+        return true;
+      }
       console.warn(
         `[OpenClawRuntime] identical tool call loop: session ${sessionId} tool ${toolNameRaw}`
         + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments`
@@ -16875,6 +17931,65 @@ this.logAssistantModelLabel(
     for (const messageId of silentAssistantIds) {
       this.deleteAssistantMessage(sessionId, messageId);
     }
+  }
+
+  /**
+   * 清掉本轮因模型输出退化而落库的 assistant 消息（正文退化成一长串重复字符）。
+   *
+   * 为什么必须在客户端删：引擎侧 `repetitive-output-recovery.ts` 只**替换 transcript**
+   * 里那一轮的正文，重试耗尽后落 incomplete-turn 终态文案 —— 但退化文本在终态到达
+   * 之前就已经通过 agent 流式 / chat.delta / chat.final 三条路写进了本地 store。
+   * 2026-11-12 客户机 a4b51ff0 现场（kimi-k2.6，run 5c8d4038）：
+   *   - 第一次退化 251 个「!」→ 引擎检测到并重试（`retrying 1/1`）；
+   *   - 重试仍然退化 251 个「!」→ 引擎报 `continuations exhausted`，落终态错误；
+   *   - 界面上那两条 `isCommentary:true` 的 assistant 消息（外加一条 `isStreaming:true`
+   *     的中间态残留）原样留在会话里，用户看到的就是两三行感叹号。
+   *
+   * ⚠️ 判据的**窗口**是「最后一条 user 消息之后的全部 assistant 消息」，不是
+   * `turn.assistantMessageId`：退化的那几段在工具调用前就被 `splitAssistantSegmentBeforeTool`
+   * 切成 commentary 段并置空了 `assistantMessageId`，而自动重试又会换一个新的 turn
+   * （见 performTurnRecoveryReDrive 的 cleanupSessionTurn + resolveTurn），拿 turn 上
+   * 的 id 只删得掉最后一次，前几次退化的会留下来。
+   *
+   * ⚠️ 只清**本轮**（最后一条 user 之后）：历史轮里用户自己发的「!!!」、上一条正常
+   * 回答里的分隔线都在这条线之前，不能碰。
+   *
+   * 渠道 / IM 会话的边界：这类会话在终态后还会 `syncSessionHistoryFromGateway` 从
+   * gateway 回灌，而引擎的 transcript 里退化 assistant 消息仍在（引擎只换了终态
+   * 文案），回灌会把它们捞回来。主窗口（managed）会话不走回灌，是本次现场修复的
+   * 目标形态；渠道侧的过滤等有实证再补，别在这里猜。
+   */
+  private deleteRepetitiveAssistantMessages(sessionId: string): number {
+    const recent = this.store.getRecentSessionMessages(
+      sessionId,
+      OpenClawRuntimeAdapter.REPETITIVE_OUTPUT_SCAN_LIMIT,
+    );
+    if (recent.length === 0) return 0;
+    // 本轮起点 = 最后一条 user 消息的下一条。
+    let turnStartIndex = 0;
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      if (recent[index].type === 'user') {
+        turnStartIndex = index + 1;
+        break;
+      }
+    }
+    const degenerate = recent
+      .slice(turnStartIndex)
+      .filter((message) => (
+        message.type === 'assistant' && isRepetitiveAssistantText(message.content)
+      ));
+    for (const message of degenerate) {
+      this.deleteAssistantMessage(sessionId, message.id);
+    }
+    if (degenerate.length > 0) {
+      console.warn(
+        '[OpenClawRuntime] removed assistant messages whose visible answer degenerated to a repeated character run.',
+        `sessionId=${sessionId}`,
+        `removed=${degenerate.length}`,
+        `lengths=${degenerate.map((message) => message.content.trim().length).join(',')}`,
+      );
+    }
+    return degenerate.length;
   }
 
   /**
@@ -17380,11 +18495,18 @@ this.logAssistantModelLabel(
         // already resolved tier / vision / failover by then), the two agree and
         // the label no longer flips on the usage-event write.
         const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
+        // 空值不落键（2026-11-09 客户机 TWT 会话 9d7b7f9e 实锤）：孪生 agent 的
+        // agent.model 为空串 → turn.model 为空串 → 这里曾把 `model: ''` 整键写进
+        // metadata。下游 usage 事件随后超时失守时，这条空串就是用户看到的
+        // 「底部没有模型名」。守卫后保持键不存在（undefined），与 buildFinalAssistantMetadata
+        // 的写法对齐；真正的模型名由 syncUsageMetadata 从 chat.history 补上。
+        const finalTurnModel = existingFinalMetadata.model || turn.model;
+        const { model: _droppedEmptyModel, ...existingWithoutModel } = existingFinalMetadata;
         const finalMetadata: CoworkMessageMetadata = {
-          ...existingFinalMetadata,
+          ...existingWithoutModel,
           isStreaming: false,
           isFinal: true,
-          model: existingFinalMetadata.model || turn.model,
+          ...(finalTurnModel ? { model: finalTurnModel } : {}),
         };
         console.debug(
           '[OpenClawRuntime] persisting assistant segment at chat.final',
@@ -17666,17 +18788,49 @@ this.logAssistantModelLabel(
         if (!this.isPrewarmTurnActive(turn)) {
           this.store.updateSession(sessionId, { status: 'completed' });
           this.emit('complete', sessionId, payload.runId ?? turn.runId);
-          // 2026-10-19 用户拍板「现在修，界面留痕」：静默仍然静默（状态照旧是
-          // completed、不进错误链路），但别再让绿色「已完成」孤零零地对着空白正文。
-          // 落点写在结算之后，与另外两条 cron 补录出口（settleCronRunWithoutOutput /
-          // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
-          this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
+          // 2026-11-12 用户拍板「没出结果，补跑」：内容型任务（每轮都该有产出）的
+          // 空产出大概率是模型当轮误判「无需回复」——静默提示对它是事后解说，补跑
+          // 一轮（同模型，复用超时重试的 runJob 通道）才是对症处置。预算语义与超时
+          // 重试对齐：连续空产出只补 1 次，补跑仍空 / 预算已耗尽才走 10-19 那条
+          // 「界面留痕」的静默提示；某轮真有产出时账本清零（见 handleChatFinal 尾部）。
+          // 委托未接线（测试替身）/ jobId 解析不出时保持原行为，不补也不挡提示。
+          // 注意不在这里 return：后面的 cleanupSessionTurn/resolveTurn 对补跑轮同样
+          // 必需——旧 turn 不清，新一轮的事件会被 stale turn 的 token 闸挡掉。
+          if (!this.maybeAutoRetrySilentCronRun(sessionId, turn.sessionKey, payload.runId ?? turn.runId)) {
+            // 2026-10-19 用户拍板「现在修，界面留痕」：静默仍然静默（状态照旧是
+            // completed、不进错误链路），但别再让绿色「已完成」孤零零地对着空白正文。
+            // 落点写在结算之后，与另外两条 cron 补录出口（settleCronRunWithoutOutput /
+            // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
+            this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
+          }
         }
         this.cleanupSessionTurn(sessionId);
         this.resolveTurn(sessionId);
         return;
       }
       if (this.hasTurnToolWork(sessionId, turn)) {
+        // 2026-11-11 定时任务诊断（d53675a8）：yield 挂起轮的空终局是引擎的
+        // 预期产物——不进恢复等待、不武装 thinking-only 提示，保持 turn 打开等
+        // settle-wake 的 announce 轮用自己的 chat.final 走正常完成（顺带保住
+        // turn 的去重映射，杜绝 announce 恢复后的历史重放重复）。
+        // runId 限定（评审加固）：挂起只归属「产出 yield 的那个引擎轮」自己的
+        // 终局（bindRunIdToTurn 不会改写 turn.runId，所以 yield 轮的终局
+        // payload.runId === turn.runId，而 attach 进来的 announce 轮不是）——
+        // 否则 announce 轮自己的空终局会再次挂起、没有任何唤醒方，会话锁死到
+        // 看门狗超时（runTurn 在 turn 存活期间拒绝新消息）。
+        if (
+          !syncedVisibleText
+          && (payload.runId ?? turn.runId) === turn.runId
+          && this.areSubagentAwareCompletionGuardsEnabled()
+          && this.isYieldParkedTurn(sessionId, turn)
+        ) {
+          console.log(
+            '[OpenClawRuntime] empty final after sessions_yield is an intentional park; keeping the turn open for the settle-wake announce run.',
+            `sessionId=${sessionId}`,
+            `runId=${payload.runId ?? turn.runId}`,
+          );
+          return;
+        }
         const visibleRetryRisk = this.shouldWaitForVisibleFinalContinuation(
           sessionId,
           turn,
@@ -17752,6 +18906,10 @@ this.logAssistantModelLabel(
         errorMetadata,
       );
       const erroredSessionKey = turn.sessionKey;
+      // 模型输出退化成一长串重复字符时，流式那几条 assistant 消息已经落了库 ——
+      // 引擎只替换 transcript，界面上那几行「!!!」得在这里清掉（判据与现场见
+      // deleteRepetitiveAssistantMessages）。
+      this.deleteRepetitiveAssistantMessages(sessionId);
       this.store.updateSession(sessionId, { status: 'error' });
       const errorMsg = this.store.addMessage(sessionId, {
         type: 'system',
@@ -17774,6 +18932,22 @@ this.logAssistantModelLabel(
     // Managed sessions keep local tool messages as the source of truth, but the
     // final assistant text should still be corrected from chat.history because
     // streaming merge heuristics can lose repeated boundary characters.
+    // 走到这里 = 非错误、非工具续跑、final 带可见文本 —— 无人值守 cron run 真有产出的
+    // 那一刻。空产出补跑账本在此清零（语义同超时重试的成功清零）：下一次空产出
+    // 重新从满预算开始，连续静默的「补一次就认」只约束同一串空轮。
+    if (
+      isUnattendedCronRunSessionKey(turn.sessionKey)
+      && (finalText.trim() || turn.currentText.trim() || turn.currentAssistantSegmentText.trim())
+    ) {
+      const succeededJobId = parseUnattendedCronRunSessionKey(turn.sessionKey)?.jobId;
+      if (succeededJobId && this.cronEmptyRunRetryAttempts.delete(succeededJobId)) {
+        console.debug(
+          '[OpenClawRuntime] cron run produced output; cleared the empty-run retry budget.',
+          `jobId=${succeededJobId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+      }
+    }
     if (isManagedSessionKey(turn.sessionKey)) {
       await this.syncFinalAssistantWithHistory(sessionId, turn);
     } else {
@@ -18111,6 +19285,7 @@ this.logAssistantModelLabel(
     clearTimeout(turn.finalCompletionTimer);
     turn.finalCompletionTimer = undefined;
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -18133,6 +19308,7 @@ this.logAssistantModelLabel(
     clearTimeout(turn.finalCompletionTimer);
     turn.finalCompletionTimer = undefined;
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -18156,6 +19332,10 @@ this.logAssistantModelLabel(
     const graceMs = options.graceMs ?? OpenClawRuntimeAdapter.CHAT_FINAL_COMPLETION_GRACE_MS;
     const turnToken = turn.turnToken;
     turn.finalCompletionRunId = runId;
+    // 2026-11-11 定时任务诊断（d53675a8）：武装时刻的 run 集合快照——兜底守卫
+    // 用「快照之后新收编的 run」判定后续轮，避免重试/恢复流程武装前就绑定的
+    // 历史 runId 被误当成后续轮、永久拦掉 thinking-only 提示。
+    turn.finalCompletionKnownRunIds = new Set(turn.knownRunIds);
     turn.finalCompletionFlushOnLifecycleEnd = options.flushOnLifecycleEnd;
     turn.finalCompletionAllowLateContinuation = options.allowLateContinuation;
     turn.finalCompletionTimer = setTimeout(() => {
@@ -18187,6 +19367,12 @@ this.logAssistantModelLabel(
         return;
       }
       if (!turn.currentText.trim()) {
+        // 2026-11-11 定时任务诊断（d53675a8）兜底：分类点漏判（例如未来出现
+        // 新的挂起类工具）时，也不允许在「子代理仍在跑 / announce 轮已收编」
+        // 的窗口里插入误报提示。
+        if (this.shouldDeferThinkingOnlyHintForSubagents(sessionId, turn, runId)) {
+          return;
+        }
         const hintMessage = this.store.addMessage(sessionId, {
           type: 'system',
           content: t('taskThinkingOnly'),
@@ -18231,6 +19417,7 @@ this.logAssistantModelLabel(
       turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
     }
     turn.finalCompletionRunId = undefined;
+    turn.finalCompletionKnownRunIds = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     this.clearContextMaintenanceState(sessionId, turn, 'deferred completion finished');
@@ -18241,6 +19428,118 @@ this.logAssistantModelLabel(
     }
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
+  }
+
+  /**
+   * 2026-11-11 定时任务诊断（d53675a8）：判定本轮是否经由 sessions_yield 有意
+   * 挂起。引擎侧 yield 的语义是「结束本轮，等所有派生子任务 settle 后由
+   * announce 轮唤醒」——yield 之后本轮不可能再执行工具，所以 turn 映射里存在
+   * 一个结果为 status:"yielded" 的 sessions_yield 调用，即等价于「本轮以挂起收
+   * 尾」。刻意不用「最后一个 tool_use 行」的位置判定：分类点之前跑的
+   * syncFinalAssistantWithHistory 可能把更早的缺失工具行以新序号回填到尾部，
+   * 位置判定会被遮蔽；按 toolCallId 查映射 + 按 id 找行则对序号洗牌免疫。
+   * 任何异常按「非挂起」处理（回退原行为）。
+   */
+  private isYieldParkedTurn(sessionId: string, turn: ActiveTurn): boolean {
+    try {
+      // 评审加固：默认 30 行页窗口在长轮上会静默漏判（预同步的回填行可把 yield
+      // 行挤出窗口 → 回落旧的误报行为）——这里显式取 500 行页；yield 行是本轮
+      // 最后的工具调用、其后至多跟几行结果，500 行余量充分。
+      const recentMessages = this.store.getSession(sessionId, 500)?.messages ?? [];
+      for (const [toolCallId, messageId] of turn.toolUseMessageIdByToolCallId) {
+        const toolUseMessage = recentMessages.find((message) => message.id === messageId);
+        if (!toolUseMessage || toolUseMessage.type !== 'tool_use') continue;
+        const metadata = (toolUseMessage.metadata ?? {}) as Record<string, unknown>;
+        const toolName = typeof metadata.toolName === 'string' ? metadata.toolName : '';
+        const isYieldTool = toolName.toLowerCase() === 'sessions_yield'
+          || toolUseMessage.content === 'Using tool: sessions_yield';
+        if (!isYieldTool) continue;
+        let yieldResultText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
+        if (!yieldResultText.trim()) {
+          for (let index = recentMessages.length - 1; index >= 0; index -= 1) {
+            const message = recentMessages[index];
+            if (!message || message.type !== 'tool_result') continue;
+            const resultMetadata = (message.metadata ?? {}) as Record<string, unknown>;
+            if (resultMetadata.toolUseId !== toolCallId) continue;
+            yieldResultText = typeof message.content === 'string' ? message.content : '';
+            break;
+          }
+        }
+        if (/"status"\s*:\s*"yielded"/.test(yieldResultText)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (error) {
+      console.warn(
+        '[OpenClawRuntime] failed to classify a possible sessions_yield park; treating it as a regular empty final.',
+        error,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * 2026-11-11 定时任务诊断（d53675a8）兜底守卫：thinking-only 提示插入前确认
+   * ① 没有已收编的后续引擎 run（announce 轮已附着本 turn，其 chat.final 才是
+   *    完成的归属方——此时插提示会在恢复轮刚起步时误报，对应诊断里 37 秒的
+   *    「子任务全部结束 → 首段可见文本」空窗）；
+   * ② 没有仍在运行的派生子任务（挂起等待是正常的，重挂宽限窗口等 settle）。
+   * 任何异常按「不延迟」处理（回退原行为）。
+   */
+  private shouldDeferThinkingOnlyHintForSubagents(
+    sessionId: string,
+    turn: ActiveTurn,
+    armedRunId: string,
+  ): boolean {
+    if (!this.areSubagentAwareCompletionGuardsEnabled()) return false;
+    try {
+      // 快照存在时按「武装后新收编的 run」判定后续轮（immune to 武装前的历史
+      // 绑定——重试/恢复链会在武装前绑过 runId）；快照缺失（直接调用路径）退
+      // 回「非 turn.runId 且非武装 runId」的旧判定。
+      const armedKnownRunIds = turn.finalCompletionKnownRunIds;
+      const hasFollowUpRun = armedKnownRunIds
+        ? Array.from(turn.knownRunIds).some((knownRunId) => !armedKnownRunIds.has(knownRunId))
+        : Array.from(turn.knownRunIds).some(
+          (knownRunId) => knownRunId !== turn.runId && knownRunId !== armedRunId,
+        );
+      if (hasFollowUpRun) {
+        console.debug(
+          '[OpenClawRuntime] skipped the thinking-only hint because a follow-up run owns the turn.',
+          `sessionId=${sessionId}`,
+        );
+        return true;
+      }
+      const hasRunningChild = this.subagentTracker.listSubagentRuns(sessionId).some(
+        (run) => run.status === 'running',
+      );
+      if (hasRunningChild) {
+        // 评审加固：重挂透传原武装的 defer 选项（flushOnLifecycleEnd:false /
+        // allowLateContinuation:true，waitForRecoverableOpenClawRetry 传入）——
+        // 丢弃它们会让生命周期 End 在重挂窗口里提前冲刷完成、且诚实终态后
+        // allowRecentlyClosedRunRetryReopenOnCleanup 不再置位。
+        this.deferChatFinalCompletion(sessionId, turn, armedRunId, {
+          graceMs: OpenClawRuntimeAdapter.SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS,
+          ...(turn.finalCompletionFlushOnLifecycleEnd !== undefined
+            ? { flushOnLifecycleEnd: turn.finalCompletionFlushOnLifecycleEnd }
+            : {}),
+          ...(turn.finalCompletionAllowLateContinuation !== undefined
+            ? { allowLateContinuation: turn.finalCompletionAllowLateContinuation }
+            : {}),
+        });
+        console.debug(
+          '[OpenClawRuntime] deferred the thinking-only hint while spawned subagent runs are still active.',
+          `sessionId=${sessionId}`,
+        );
+        return true;
+      }
+    } catch (error) {
+      console.warn(
+        '[OpenClawRuntime] failed to inspect subagent runs before the thinking-only hint; falling back to the original behavior.',
+        error,
+      );
+    }
+    return false;
   }
 
   /**
@@ -18430,9 +19729,26 @@ this.logAssistantModelLabel(
     sessionId: string,
     sessionKey: string,
     assistantMessageId: string,
+    retryAttempt = 0,
   ): Promise<void> {
     const client = this.gatewayClient;
-    if (!client) return;
+    // 2026-11-12 客户机 TWT（孪生会话 d7529973）实锤：这段早退**在 try 之外**，
+    // 于是 1130 加的 10s/30s/60s 退避一次都用不上。现场是 config-sync 的
+    // `reason=server-models-restored` 硬重启把 gatewayClient 置 null 达 58 秒
+    // （14:10:51.868 拆 → 14:11:50.454 重建），恰好盖住 chat.final 之后 2 秒
+    // 那次唯一的补写时机：模型名整块丢失，且全程零日志。这里把「拿不到客户端」
+    // 与非空判据一样送进退避队列，等客户端重建后再补。
+    if (!client) {
+      this.scheduleUsageSyncRetry({
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+        retryAttempt,
+        reason: 'gateway client unavailable',
+        registerBackfill: true,
+      });
+      return;
+    }
 
     try {
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
@@ -18536,6 +19852,8 @@ this.logAssistantModelLabel(
       this.store.updateMessage(sessionId, targetMessageId, {
         metadata: usageMetadata as CoworkMessageMetadata,
       });
+      // 补上了就撤掉待补偿登记，避免 onHelloOk 重复跑一遍。
+      this.pendingUsageSyncBackfill.delete(`${sessionId}:${targetMessageId}`);
 
       console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, resolvedModel ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
 
@@ -18548,7 +19866,109 @@ this.logAssistantModelLabel(
         }
       }
     } catch (error) {
-      console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
+      // 退避重试（2026-11-09 客户机 TWT 会话 9d7b7f9e 实锤）：chat.history 单次
+      // 超时就永久放弃，恰逢 gateway 高负载降级窗（8s 超时 + sessions.list 同时
+      // degraded），本轮唯一能落模型名的路径就此断流——孪生 agent 的 turn.model
+      // 本来就是空的，结果消息底部「模型名」整块消失。10s/30s/60s 三次退避覆盖
+      // 常见的抖动窗；会话/消息可能已被清理，重试内部各处都有判空，天然幂等。
+      this.scheduleUsageSyncRetry({
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+        retryAttempt,
+        reason: 'chat.history request failed',
+        detail: error,
+      });
+    }
+  }
+
+  /**
+   * 把一次「没拿到模型名」的同步失败排进退避队列。
+   *
+   * 两条触发路径共用（2026-11-12 客户机 TWT 会话 d7529973 定案）：
+   *   - `gatewayClient` 为 null——config-sync 硬重启的空窗，本次 58 秒；
+   *   - `chat.history` 请求抛错——gateway 高负载降级窗。
+   * 两者对「补模型名」的后果完全一样：这一轮唯一的数据来源断流。此前只有后者
+   * 进重试，前者在 try 之外静默 return，模型名就此永久丢失。
+   */
+  private scheduleUsageSyncRetry(options: {
+    sessionId: string;
+    sessionKey: string;
+    assistantMessageId: string;
+    retryAttempt: number;
+    reason: string;
+    /** 客户端为空时登记「重建后补偿」，见 pendingUsageSyncBackfill。 */
+    registerBackfill?: boolean;
+    detail?: unknown;
+  }): void {
+    const { sessionId, sessionKey, assistantMessageId, retryAttempt, reason, detail } = options;
+    const delays = OpenClawRuntimeAdapter.USAGE_SYNC_RETRY_DELAYS_MS;
+    if (retryAttempt >= delays.length) {
+      console.debug(
+        '[OpenClawRuntime] syncUsageMetadata gave up after retries:',
+        `sessionId=${sessionId}`,
+        `attempts=${retryAttempt}`,
+        `reason=${reason}`,
+        detail,
+      );
+      return;
+    }
+    const delayMs = delays[retryAttempt];
+    // 客户端为空时登记补偿：退避重试可能全部落在重启空窗里，客户端重建
+    // （onHelloOk）才是确定能补上的时机。两条路并存，谁先成谁落库。
+    if (options.registerBackfill) {
+      this.pendingUsageSyncBackfill.set(`${sessionId}:${assistantMessageId}`, {
+        sessionId,
+        sessionKey,
+        assistantMessageId,
+      });
+    }
+    console.debug(
+      '[OpenClawRuntime] syncUsageMetadata failed, will retry:',
+      `sessionId=${sessionId}`,
+      `attempt=${retryAttempt + 1}/${delays.length}`,
+      `delayMs=${delayMs}`,
+      `reason=${reason}`,
+      detail,
+    );
+    setTimeout(() => {
+      void this.syncUsageMetadata(sessionId, sessionKey, assistantMessageId, retryAttempt + 1);
+    }, delayMs);
+  }
+
+  /**
+   * 客户端重建后，把重启空窗里没补上模型名的消息一次性补回。
+   *
+   * 与退避重试是两条并行的路：退避掐时间（10s/30s/60s 累计 100s），这条认信号
+   * （onHelloOk）。重启短于 100s 时两条都可能先到，所以：
+   *   - 写入前先看消息 metadata 是否已有 model，有就当作已完成、直接销账；
+   *   - key 是 `sessionId:messageId`，重复登记天然去重；
+   *   - `syncUsageMetadata` 成功后会自己删除对应登记项。
+   * 三者叠加后这里可以无条件重入，不会写出重复或错误的标签。
+   *
+   * 单条失败不影响其余条目：整个循环放在 try 里，异常只记日志。
+   */
+  private async backfillPendingUsageSyncs(): Promise<void> {
+    if (this.pendingUsageSyncBackfill.size === 0) return;
+    const pending = Array.from(this.pendingUsageSyncBackfill.values());
+    this.pendingUsageSyncBackfill.clear();
+    console.log(
+      `[OpenClawRuntime] gateway client ready — backfilling model labels for ${pending.length} message(s)`,
+    );
+    for (const entry of pending) {
+      try {
+        const metadata = this.store.getMessageMetadata?.(entry.sessionId, entry.assistantMessageId);
+        const existingModel = typeof metadata?.model === 'string' ? metadata.model.trim() : '';
+        if (existingModel) continue; // 退避那条路已经补上了
+        await this.syncUsageMetadata(entry.sessionId, entry.sessionKey, entry.assistantMessageId);
+      } catch (error) {
+        console.warn(
+          '[OpenClawRuntime] model label backfill failed after gateway reconnect:',
+          `sessionId=${entry.sessionId}`,
+          `messageId=${entry.assistantMessageId}`,
+          error,
+        );
+      }
     }
   }
 
@@ -18805,9 +20225,15 @@ this.logAssistantModelLabel(
    *   - 2026-09-22：模型自动切换只属于 auto 模式（手选态不换模型）。
    *   - 2026-10-14：加预算状态机（同一模型先重试 3 次带退避，用尽再换候选），
    *     并把手选态扩到「连重试也一并退出，报错原样展示」。
-   *   - **2026-10-20（当前口径）：手选态改为「同模型重试 3 次照走、用尽即报错」**。
-   *     用户原话「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
+   *   - 2026-10-20：手选态改为「同模型重试 3 次照走、用尽即报错」。用户原话
+   *     「非 auto 的时候，报错。改下，3 次自动重试，超过了还是显示异常」。
    *     2026-09-22 那条核心（**手选态绝不换模型**）不变，仍由 switchAllowed 关掉。
+   *   - **2026-11-10（当前口径）：auto 态任何报错形态（含 timeout）用尽后一律换候选**。
+   *     用户原话「auto 模式，只要是报错：重试 3 次，+ 自动换其他下发的模型」。
+   *     旧纪律「timeout 不换模型」被 2026-11-09 现场推翻（无可用渠道 503 被引擎
+   *     归成 timeout，deepseek-v4-flash 渠道下线 12 连挂，auto 3 次重试后
+   *     switch-not-allowed 放弃，路由链形同虚设）。改点就一处：switchAllowed
+   *     不再对 timeout 传 false（isEngineWatchdogOwnedTimeout 已删）。
    *
    * 这条链路把原先分开的两层合并成一条带预算的状态机，并把顺序**倒过来**：
    * 先在本模型重试（3 次，带退避），用尽再换下一个候选。旧形态是 failover
@@ -18859,6 +20285,24 @@ this.logAssistantModelLabel(
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
       errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
+      /**
+       * 同参数工具调用死循环（2026-11-11 线上客户端反馈）。
+       *
+       * 与上面几位同族但**方向相反**：那几位是「引擎报成功、这一轮没拿到结果」，
+       * 这条是「引擎每次调用都成功，但这一轮在原地打转」—— 所以同样拿不到任何
+       * 错误文本（没有 errorMessage、stopReason 也不是 error），不传这一位，
+       * 分类层会判「形态未知」而交出终态。
+       *
+       * 为什么必须走重发而不是直接停（用户原话「这块调用 20 次停了，重试然后
+       * 使用大模型进行判断，加个条件呗」）：模型**看不见**自己刚刚用一模一样的
+       * 参数发过一次（它每轮都以为自己是在第一次做这件事）。停轮只是把这件事写给
+       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryPrompt` 会把
+       * 「工具 X 被相同参数调用了 N 次」这条可验证的事实带进上下文，那是模型唯一
+       * 的信息来源，也是它换一条路的唯一机会。
+       *
+       * 传的是**取证**而不是布尔：重发判词必须点名是哪把工具、重复了几次。
+       */
+      identicalToolCallLoop?: { toolName: string; repeats: number };
     },
   ): boolean {
     /**
@@ -19070,6 +20514,9 @@ this.logAssistantModelLabel(
         stalledWithoutToolCall: input.stalledWithoutToolCall === true,
         unbackedFileWriteClaim: input.unbackedFileWriteClaim === true,
         outputLengthTruncated: input.outputLengthTruncated === true,
+        // 同参数死循环（2026-11-11）：同样「引擎报成功」，判据由调用方从工具事件
+        // 流的重复计数给出。
+        identicalToolCallLoop: input.identicalToolCallLoop !== undefined,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
         endpointClosed: endpointClosedEvidence !== null,
       });
@@ -19079,13 +20526,17 @@ this.logAssistantModelLabel(
       failure,
       sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
       totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
-      // timeout 一类不换模型：切了只会抖（coworkAutoFailover 文件头的
-      // 「NOT switchable: … timeouts」）。**这只关掉「换模型」那一半** ——
-      // 同模型重试照走，别读成「超时不用兜」（引擎那条同模型 idle 重试有
-      // canRestartForLiveSwitch 门槛，长工具链后的收尾超时不满足）。
-      // 手选态多关一刀（2026-09-22 纪律，见上面 userPickedModel 的注释）：
+      // 2026-11-10 用户改判（推翻「timeout 一类不换模型」的旧纪律，原话「auto
+      // 模式，只要是报错：重试 3 次，+ 自动换其他下发的模型」）：auto 态下任何
+      // 报错形态——含 timeout——同模型重试用尽后一律换下一个候选。旧判据把
+      // 「无可用渠道」503 被引擎归成的 timeout 关在 switchAllowed 之外，
+      // 2026-11-09 现场 deepseek-v4-flash 渠道下线 12 连挂、auto 只会 3 次同模
+      // 重试后放弃（日志 reason=switch-not-allowed），路由链形同虚设。真网络
+      // 断链仍由上面的 isOfflineNetworkFailure 先拦（不烧预算），欠费/账号类由
+      // classifyTurnRetryFailure 判 account 停手 —— 放开的只有「引擎报错」这半边。
+      // 手选态那一刀保留（2026-09-22 纪律，见上面 userPickedModel 的注释）：
       // 换模型这一半关死，同模型重试那 3 次照走。
-      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage) && !userPickedModel,
+      switchAllowed: !userPickedModel,
       // ⚠️ 「空响应直接换、不走同模型重试」（D5）的前提是**换得动**。手选态换不动
       // （switchAllowed=false），D5 就退化成「零重试直接放弃」—— 而线上那次事故
       // （coworkErrorModelNoVisibleReply：思考跑完 28693 字、没出可见文本，正是
@@ -19234,12 +20685,6 @@ this.logAssistantModelLabel(
     return peekFreshOpenClawTokenProxyEndpointClosedError()?.message ?? null;
   }
 
-  private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
-    const text = errorMessage?.trim();
-    if (!text) return false;
-    return classifyErrorKey(text) === CoworkErrorI18nKey.ModelResponseTimeout;
-  }
-
   /**
    * 换模型重发（原 autoFailover 分支，2026-10-14 并入统一入口）。
    *
@@ -19339,7 +20784,12 @@ this.logAssistantModelLabel(
     turn: ActiveTurn,
     resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
     plan: { attempt: number; maxAttempts: number; delayMs: number },
-    input: { errorMessage?: string | null; stopReason?: string | null },
+    input: {
+      errorMessage?: string | null;
+      stopReason?: string | null;
+      /** 同参数死循环的取证（见 maybeAutoRetryTurn 同名字段）—— 重发判词要用它点名。 */
+      identicalToolCallLoop?: { toolName: string; repeats: number };
+    },
   ): boolean {
     // 预算在这一步**只读不写**：真正扣费落在 performTurnRecoveryReDrive。写在这里会有
     // 两处错 —— ①同一次失败的第二条终态出口会再扣一次（turnRecoveryInFlight 那段注释
@@ -19354,7 +20804,11 @@ this.logAssistantModelLabel(
     // 不动」或（提前翻转未拦下时）error↔running 闪烁。runTurn 真正起跑后
     // PreparingSession（新 runId）会把时间线重置回常规阶段，无需手动清除。
     this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
-    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt, {
+      // 同参数死循环：把「工具 X 被相同参数调用了 N 次」这条**模型自己观测不到**
+      // 的事实写进重发判词。没有它，重发就只是在同一个循环上再烧一次预算。
+      identicalToolCallLoop: input.identicalToolCallLoop,
+    });
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
@@ -19555,6 +21009,16 @@ this.logAssistantModelLabel(
       void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);
       return;
     }
+    // 模型输出退化成一长串重复字符时，流式那几条 assistant 消息在终态到达**之前**
+    // 就已经落了库（引擎侧的替换只作用于 transcript）—— 界面上那两三行「!!!」得在
+    // 这里清掉，否则用户看到的是感叹号而不是下面那条「模型这一轮没有生成回复」的
+    // 提示（判据、窗口与 2026-11-12 现场见 deleteRepetitiveAssistantMessages）。
+    //
+    // ⚠️ 位置在 maybeAutoRetryTurn **之前**：自动重试接管时那一轮还没结束，但退化
+    // 文本同样没有任何信息量，留着只会让用户在重试期间继续盯着感叹号。放在暂停
+    // 早退（settleCronRunDisabledByOperator）之后 —— 那种轮次落的是中性通知，正文
+    // 同样不该留。
+    this.deleteRepetitiveAssistantMessages(sessionId);
     // 2026-10-14 统一自愈入口 1/4：chat.error 终态先过重试预算（同模型 3 次 →
     // 换候选），恢复不了再走原终态（行为与现状一致）。
     if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {
@@ -20024,10 +21488,36 @@ this.logAssistantModelLabel(
       const localEntries = buildCronRunLocalHistoryEntries(
         this.store.getAllConversationMessages(sessionId),
       );
-      if (shouldReplaceLocalConversationWithCronHistory(localEntries, authoritativeEntries, runHistoryKey)) {
+
+      // 这个会话是不是「IM 播报镜像」——即用户在钉钉/微信里实际盯着的那个对话。
+      // 引擎 cron 会话历史里的 user 条目是任务指令本体（[cron:…] 前缀的整段包装
+      // 指令）。[定时] 会话里它是设计内容（run 启动时 app 先落一条 pending 裸提示词，
+      // 上面的宽松匹配把它和回灌指令合并成一条）；IM 镜像会话里**从来不写 pending**，
+      // 指令条在本地没有任何合法载体。历史上它落不进来只是因为 poll 的 full sync
+      // 常常赶在 run 转录合并进 job 会话之前拉空 —— 2026-11-11 实锤（钉钉私聊
+      // 「输出后又跟着指令」）：引擎重启后 poll 恢复，job 会话转录已合并完成，
+      // entry 0 无载体走到 addMessage 兜底，整段原指令被追加到刚送达的输出之后
+      // 17 秒处。IM 会话只该收到产出：user 指令条不再走兜底追加。
+      const isImMirrorSession = Boolean(
+        this.channelSessionSync?.getOpenClawSessionKeyForCoworkSession(sessionId).isChannelSession,
+      );
+
+      // IM 镜像会话的对账/替换基准同样滤掉指令条：full replace（本地为空的重建
+      // 会话）若不过滤，entry 0 会随整批权威条目一起写回，把刚修掉的口子从另一条
+      // 路径再开一遍。滤完一条不剩（历史里只有指令、没有产出）就什么都不做——
+      // 不能拿空数组去 replace，那会把整个会话清空。
+      const entriesToReconcile = isImMirrorSession
+        ? authoritativeEntries.filter((entry) => entry.role !== 'user')
+        : authoritativeEntries;
+      if (entriesToReconcile.length === 0) {
+        this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+        return;
+      }
+
+      if (shouldReplaceLocalConversationWithCronHistory(localEntries, entriesToReconcile, runHistoryKey)) {
         this.store.replaceConversationMessages(
           sessionId,
-          applyLocalTimestampsToEntries(authoritativeEntries, localEntries),
+          applyLocalTimestampsToEntries(entriesToReconcile, localEntries),
         );
         this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
         this.notifySessionsChanged(sessionId);
@@ -20036,7 +21526,7 @@ this.logAssistantModelLabel(
 
       const usedLocalMessageIds = new Set<string>();
       let didWrite = false;
-      for (const authoritative of authoritativeEntries) {
+      for (const authoritative of entriesToReconcile) {
         const indexedLocal = findCronRunHistoryLocalIndexMatch(
           authoritative,
           localEntries,
@@ -20299,8 +21789,26 @@ this.logAssistantModelLabel(
           isSameReconciledEntryWithCronWrapper(entry, authoritativeEntries[idx]),
         );
 
-      if (isInSync) {
-        console.log('[Reconcile] already in sync — sessionId:', sessionId, 'entries:', localEntries.length);
+      // 方案 A（2026-11-12）：IM 播报型 cron 镜像会话里，本地恒比权威多出
+      // 唤醒条（app 自己 surface 的任务提示词，引擎 IM transcript 里永远没有
+      // 对应项）与本地独有尾部（半截 thinking/streaming 条等）。旧判据对这种
+      // **结构性**差异永远判不同步，每次对账都 full replace 整窗重写：唤醒条
+      // 被洗掉后 assistant/system 失去 user 分轮、堆成一块（钉钉私聊 b697a64e
+      // 现场 local 100 → auth 43），独有尾巴再让此后每 10 秒刮一次重写风暴。
+      // 「滤掉唤醒条 + 剥掉独有尾部后与权威逐条全等」= 权威内容已全部在本地，
+      // 本地多出来的只是被认可的差异 —— 判稳跳过，库原样不动。
+      // 判据细节见 isInSyncToleratingCronWakeAndLocalTail 的注释。
+      const isInSyncToleratingDifferences = isInSyncToleratingCronWakeAndLocalTail(
+        localEntries,
+        authoritativeEntries,
+      );
+
+      if (isInSync || isInSyncToleratingDifferences) {
+        console.log(
+          '[Reconcile] already in sync — sessionId:', sessionId,
+          'entries:', localEntries.length,
+          isInSyncToleratingDifferences && !isInSync ? '(tolerating wake/local-only tail)' : '',
+        );
         this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
         return;
       }
@@ -20323,6 +21831,17 @@ this.logAssistantModelLabel(
           localEntries = buildLocalReconciledEntries(localMessages, platformFlags);
           alignment = findTailAlignment(localEntries, authoritativeEntries);
           tailState = getReconciliationTailState(localEntries, authoritativeEntries, alignment);
+          // 展开成全量本地视图后重判一次稳态：bounded 视图可能恰好把唤醒条 /
+          // 本地独有尾巴截在窗口外，看起来「多余」，展开后才能看到它们都是
+          // 被认可的结构性差异（见 isInSyncToleratingCronWakeAndLocalTail）。
+          if (isInSyncToleratingCronWakeAndLocalTail(localEntries, authoritativeEntries)) {
+            console.log(
+              '[Reconcile] already in sync (expanded view, tolerating wake/local-only tail) — sessionId:',
+              sessionId, 'entries:', localEntries.length,
+            );
+            this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+            return;
+          }
         }
       }
 
@@ -20384,7 +21903,7 @@ this.logAssistantModelLabel(
       // renderer reloadActive，钉钉 PC 端整日抖动 —— 手机端不走本地渲染链，
       // 所以只有 PC 抖。
       entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries, {
-        isRunActive: (runKey) => this.isCronRunActive(runKey),
+        isRunActive: (runKey, timestamp) => this.isCronRunActive(runKey, sessionId, timestamp),
       });
 
       this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));
@@ -21419,7 +22938,9 @@ this.logAssistantModelLabel(
       sessionId,
       sessionKey,
       runId: turnRunId,
-      model: this.resolveCurrentModelForSession(sessionId),
+      // 1112：cron 轮走这里（不走 runTurn，没有 effectiveModel 可用），标签必须
+      // 落到「这一轮实际跑的模型」= 任务 payload.model。见 resolveTurnStartModel。
+      model: this.resolveTurnStartModel(sessionId),
       turnToken,
       planMode: false,
       knownRunIds: new Set(runId ? [runId] : [turnRunId]),

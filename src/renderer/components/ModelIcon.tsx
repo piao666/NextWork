@@ -10,7 +10,7 @@ export const needsDarkInvert = (model: Pick<Model, 'name' | 'id' | 'iconUrl'>): 
   TIANYI_CLOUD_PATTERN.test(`${model.name} ${model.id ?? ''} ${model.iconUrl ?? ''}`)
   || GLM_PATTERN.test(`${model.name} ${model.id ?? ''}`);
 
-const ModelIcon: React.FC<{ model: Model }> = ({ model }) => {
+const ModelIcon: React.FC<{ model: Model; monochromeFallback?: boolean }> = ({ model, monochromeFallback = false }) => {
   const providerIcon = getProviderIcon(resolveModelIconProviderKey(model));
   const fallbackIcon = React.isValidElement<{ className?: string }>(providerIcon)
     ? React.cloneElement(providerIcon, { className: `${providerIcon.props.className ?? ''} h-4 w-4 shrink-0` })
@@ -32,6 +32,10 @@ const ModelIcon: React.FC<{ model: Model }> = ({ model }) => {
             className={`hidden h-4 w-4 rounded object-cover dark:block ${!model.iconUrlDark && needsDarkInvert(model) ? 'brightness-0 invert' : ''}`}
           />
         </>
+      ) : monochromeFallback ? (
+        <span className="inline-flex h-4 w-4 items-center justify-center brightness-0 dark:invert">
+          {fallbackIcon}
+        </span>
       ) : fallbackIcon}
     </span>
   );

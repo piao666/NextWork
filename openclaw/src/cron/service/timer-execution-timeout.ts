@@ -140,6 +140,8 @@ export type ExecuteJobCoreOptions = {
   // The key catches edits; the identity catches disable→re-enable and A→B→A.
   streamScheduleKey?: string;
   streamSourceIdentity?: string;
+  /** 用户手动触发的测试运行（见 ManualRunOptions.userInvoked）。 */
+  userInvoked?: boolean;
 };
 
 /** Payloads that execute outside the main session own cancellable task-run state. */

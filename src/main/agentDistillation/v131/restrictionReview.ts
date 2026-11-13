@@ -52,7 +52,7 @@ export async function reviewRestrictions(options: {
   };
   if (!checkpoint.result) {
     options.onStage(DistillationStage.Verify);
-    checkpoint.result = await runPrompt({ generate: request => options.generate({ ...request, stage: DistillationStage.Verify, maxOutputTokens: 4096 }),
+    checkpoint.result = await runPrompt({ generate: request => options.generate({ ...request, stage: DistillationStage.Verify, maxOutputTokens: request.maxOutputTokens ?? 4096 }),
       signal: options.signal, prompt: checkpoint.prompt, variables: { checks: options.checks },
       onValidationError: options.onValidationError, validate: text => validate(JSON.parse(text)) });
     checkCancelled(options.signal);

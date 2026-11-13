@@ -111,8 +111,25 @@ describe('safe and repeatable publication', () => {
     expect(fs.readFileSync(userFile, 'utf8')).toBe('manual owner fact');
   });
 
-  test('does not inherit another twin skills through an empty default binding', () => {
-    const ordinary = buildAgentEntry(makeAgent(), 'test/model', { defaultSkillKeys: ['ordinary-skill'] });
+  // 1112 治本（霍佳彤「看上去是存了空串，现在靠后扫描来补 完全是走了兜底了」）：
+  // 蒸馏弹窗里不选模型（Auto）时，`distillationInputSchema.model` 的默认值是空串，
+  // 空串原样落进 `agents.model` 会让 app 侧 `resolveCurrentModelForSession` 返回
+  // `''`，底部模型名只能靠 chat.history 事后回扫兜底。发布时必须回落到平台默认模型。
+  test('publishes the platform default model when the twin was created without an explicit pick', async () => {
+    const { stored, deps, agents } = setup();
+    stored.input.model = '';
+    await publishDistillation(stored, new AbortController().signal, deps);
+    expect(agents.getAgent()?.model).toBe('test/model');
+  });
+
+  test('keeps an explicitly picked model instead of the platform default', async () => {
+    const { stored, deps, agents } = setup();
+    stored.input.model = 'picked/model';
+    await publishDistillation(stored, new AbortController().signal, deps);
+    expect(agents.getAgent()?.model).toBe('picked/model');
+  });
+
+  test('does not inherit another twin skills through an empty default binding', () => {    const ordinary = buildAgentEntry(makeAgent(), 'test/model', { defaultSkillKeys: ['ordinary-skill'] });
     expect(ordinary.skills).toEqual(['ordinary-skill']);
     const isolated = buildAgentEntry(makeAgent(), 'test/model', { defaultSkillKeys: [] });
     expect(isolated.skills).toEqual([]);
