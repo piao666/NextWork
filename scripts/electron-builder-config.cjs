@@ -143,6 +143,35 @@ function mergeExtraResources(platformName) {
 const keyfrom = readBuildKeyfrom();
 const profile = normalizeProfile(process.env.NEXTWORK_APP_PROFILE);
 const isTestProfile = profile === 'test';
+
+// 2026-11-13 海总拍板：test 包「双击图标即 laya 全量」——llm key 必须随包
+// 发放（extraResources），main 侧的 applyTestLayaDefaults 读取
+// Resources/laya-test/New_api_key.txt 注入 NEXTWORK_LAYA_ACTIVE_API_KEY /
+// COWORK_L2_LAYA_API_KEY。默认从仓库 .work/l2-chain/New_api_key.txt 读（该
+// 目录被 .gitignore 掩护，key 永不入库）；构建机可用 NEXTWORK_LAYA_TEST_KEY
+// 指向任意路径。test 构建 fail-fast：缺 key 直接终止——半条链的包违背
+// 「双击即全量」的产品承诺，宁可不产。
+// prod/dev 构建不烤 key，applyTestLayaDefaults 的 profile 门也不会读它。
+const layaTestKeySource = process.env.NEXTWORK_LAYA_TEST_KEY
+  || path.resolve(__dirname, '..', '.work', 'l2-chain', 'New_api_key.txt');
+if (isTestProfile) {
+  if (!fs.existsSync(layaTestKeySource)) {
+    throw new Error(
+      `[LayaTestKey] test build requires the Laya API key file (default ${layaTestKeySource}; `
+      + 'override with NEXTWORK_LAYA_TEST_KEY). A test package without the bundled key '
+      + 'breaks the double-click full-laya contract on purpose — refusing to build.',
+    );
+  }
+  const keyPreview = fs.readFileSync(layaTestKeySource, 'utf8').trim();
+  if (!keyPreview || /\s/.test(keyPreview)) {
+    throw new Error('[LayaTestKey] key file is empty or contains whitespace — refusing to build.');
+  }
+  config.extraResources = [
+    ...asArray(config.extraResources),
+    { from: layaTestKeySource, to: 'laya-test' },
+  ];
+  console.log(`[LayaTestKey] bundled Laya test key into extraResources -> laya-test/New_api_key.txt (from ${layaTestKeySource})`);
+}
 const explicitMacNotarize = normalizeBooleanEnv(process.env.NEXTWORK_MAC_NOTARIZE);
 const shouldNotarizeMac = explicitMacNotarize ?? !isTestProfile;
 const productName = isTestProfile ? 'NextWork Test' : config.productName;

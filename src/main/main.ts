@@ -19817,6 +19817,71 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log(`[Migration] User data migration result: ${result.status}`);
   };
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // test 包双击直达的 laya 全量环境（2026-11-13 海总拍板）
+  //
+  // 目标形态：测试人员装 test 包后**双击桌面图标**即得完整实验环境，不再依赖
+  // 启动器脚本——等价于把 start-laya-installed.ps1 v2 的 env 块平移成 test
+  // profile 的进程内默认（管理员/测试人员仍可用真实环境变量逐项覆盖）。
+  //   · 意图判档：laya 主判（COWORK_L2_CHAIN=laya，ready 判定见 layaTierChain
+  //     的 resolveL2ChainMode）→ 失败时单 LLM 兜底（ic-model）；无影子竞速。
+  //   · 档位链：routingChain=next、L3=strict（P5/P4 终态）。
+  //   · Skill Stage2：全员 active（CONTROL_PERCENT 语义 = native 对照臂占比，
+  //     0 才是全量 laya——见 skillActivePolicy），margin 门 0.10，native 四型兜底。
+  //   · key：包内 Resources/laya-test/New_api_key.txt（extraResources 随
+  //     test 构建烤入，prod 构建不烤）。缺 key / 非 test profile 时本函数不注入
+  //     任何键值——不开半条链（honest-error）。
+  //   · dev（profile=dev）与其它环境零影响，实验台环境变量优先级不变。
+  // ─────────────────────────────────────────────────────────────────────────
+  const LAYA_TEST_ENDPOINT = 'https://model-api-test.maas.com.cn/v1/systemone';
+  const LAYA_TEST_MODEL = 'xjyh-jev-1.1';
+  const LAYA_TEST_KEY_FILE = path.join(process.resourcesPath ?? '', 'laya-test', 'New_api_key.txt');
+
+  const readBundledLayaTestApiKey = (): string => {
+    if (!app.isPackaged || !process.resourcesPath) return '';
+    try {
+      return fs.readFileSync(LAYA_TEST_KEY_FILE, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const applyTestLayaDefaults = (): void => {
+    if (APP_PROFILE !== 'test') return;
+    const setDefault = (key: string, value: string): void => {
+      if (!process.env[key]) process.env[key] = value;
+    };
+    const bundledKey = readBundledLayaTestApiKey();
+    if (bundledKey) {
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', bundledKey);
+      setDefault('COWORK_L2_LAYA_API_KEY', bundledKey);
+    }
+    setDefault('COWORK_ROUTING_CHAIN', 'next');
+    setDefault('COWORK_L3_MODE', 'strict');
+    setDefault('COWORK_L2_CHAIN', 'laya');
+    setDefault('COWORK_L2_SHADOW_RACE', '0');
+    setDefault('COWORK_L2_LAYA_TIMEOUT_MS', '2000');
+    setDefault('COWORK_L2_LAYA_FALLBACK_MODEL', 'ic-model');
+    setDefault('COWORK_L2_LAYA_ENDPOINT', LAYA_TEST_ENDPOINT);
+    setDefault('COWORK_L2_LAYA_MODEL', LAYA_TEST_MODEL);
+    setDefault('NEXTWORK_LAYA_ACTIVE_ENABLED', '1');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODE', 'active');
+    setDefault('NEXTWORK_LAYA_ACTIVE_SCOPE', 'all');
+    setDefault('NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_MARGIN', '0.10');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS', '900');
+    setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', LAYA_TEST_ENDPOINT);
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODEL', LAYA_TEST_MODEL);
+    // 双击图标也写 trace（观测与启动器一致）；缺 key 时 Stage2 gate 仍会后端证伪，
+    // 但判档/路由链已可用。
+    setDefault('LAYA_NATIVE_TRACE_ENABLED', '1');
+    console.log(
+      `[LayaTestDefaults] test-profile env applied (bundled key=${bundledKey ? 'ok' : 'MISSING — laya calls disabled until key present'},`
+      + ' chain=laya no-shadow-race, stage2=full-active, routing=next/strict)',
+    );
+  };
+
   const initApp = async () => {
     const profiler = new StartupProfiler();
 
@@ -19825,6 +19890,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     await app.whenReady();
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
+    // 2026-11-13：test 包的 laya 全量默认要赶在任何一轮对话 / cron / 判档读
+    // 环境变量之前注入——放 whenReady 后第一拍。
+    applyTestLayaDefaults();
 
     // 注入意图路由的评分目录（2026-11-09 评分/队列动态化）：intentModelRouting
     // 的维度分/综合分与 coworkAutoFailover 的动态候选链都从这里惰性读取
