@@ -5439,6 +5439,11 @@ if (isAgentBrowserPreviewTabOpen) {
    * cronJobService.runJob 才是「重跑任务」那条路（按钮文案 2026-10-19 起就叫
    * 「重试」，与默认相同 —— 差别在动作）：投递照常、运行记录照常。
    *
+   * 2026-11-13 再补 resumeIfPaused：用户跑着任务时手动把开关关了（暂停），点
+   * 「重试」后这一轮照跑，但开关仍关着 —— 跑完列表显示「已完成」+「已暂停」，
+   * 用户读成「任务没恢复」。重试带上这个旗子，service 会先把开关打开再派发；
+   * 「立即运行」（详情页 / 列表卡片）不带 —— 那是测一轮，不该重新武装计划。
+   *
    * 失败时 runManually 自己已经 toast + 解锁按钮（见 services/scheduledTask.ts），
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
    */
@@ -5457,11 +5462,13 @@ if (isAgentBrowserPreviewTabOpen) {
           : [...new Set([...previous, ...activeError.suppressedMessageIds])]
       ));
     }
-    void scheduledTaskService.runManually(jobId).catch(() => {
-      // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
-      setDismissedErrorMessageId(null);
-      setDismissedErrorGroupIds([]);
-    });
+    void scheduledTaskService
+      .runManually(jobId, { resumeIfPaused: true })
+      .catch(() => {
+        // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
+        setDismissedErrorMessageId(null);
+        setDismissedErrorGroupIds([]);
+      });
   }, [activeError]);
 
   /**

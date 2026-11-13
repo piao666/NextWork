@@ -263,3 +263,105 @@ describe('ScheduledTaskService runManually failure orchestration (bug #35)', () 
     expect(api?.runManually).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * [2026-11-13 用户拍板] 暂停的任务上点「重试」＝恢复任务：先把开关打开再派发这一轮。
+ * 现场：用户跑着任务时手动关掉开关（暂停），在会话错误条点「重试」——这一轮照跑、
+ * 跑完显示「已完成」，但列表开关仍关着、状态「已暂停」，用户读成「任务没恢复」。
+ * 只挂在错误条重试（resumeIfPaused）上；「立即运行」（详情页 / 列表卡片）不带
+ * 旗子——那是「测一轮」，不该顺手把关掉的计划重新武装起来。
+ */
+describe('ScheduledTaskService runManually resumeIfPaused (cron retry re-enables the task)', () => {
+  const getApi = () =>
+    (globalThis as { window?: { electron?: { scheduledTasks?: Record<string, unknown> } } }).window
+      ?.electron?.scheduledTasks;
+
+  const seedTask = (enabled: boolean) => {
+    const state = getState();
+    (state.scheduledTask as { tasks: unknown[] }).tasks = [
+      { id: 'task-c', name: '每日成语分享', enabled },
+    ];
+    (state.scheduledTask as { pendingRunAtMs: Record<string, number> }).pendingRunAtMs = {};
+  };
+
+  // 成功路径的收尾 refreshAfterRun 会回读运行历史；不给这个 stub 的话
+  // loadRuns 的 try/catch 会落一堆无关的 setRunsError/setError dispatch。
+  const stubListRuns = () => ({
+    listRuns: vi.fn(async () => ({ success: true, ready: true, runs: [] })),
+  });
+
+  test('re-enables a paused task (toggle → true) before dispatching the run', async () => {
+    const toggle = vi.fn(async () => ({
+      success: true,
+      task: { id: 'task-c', name: '每日成语分享', enabled: true },
+    }));
+    stubScheduledTaskApi({
+      ...stubListRuns(),
+      toggle,
+      runManually: vi.fn(async () => ({ success: true })),
+    });
+    seedTask(false);
+    const service = new ScheduledTaskService();
+
+    await service.runManually('task-c', { resumeIfPaused: true });
+
+    expect(toggle).toHaveBeenCalledWith('task-c', true);
+    expect(getApi()?.runManually).toHaveBeenCalledWith('task-c');
+    // 开关的乐观更新要落进 store（toggleTask 先 updateTask(previous, enabled:true)），
+    // 列表开关立刻翻过来，不等网关确认。
+    const updateActions = dispatch.mock.calls
+      .map(call => call[0] as { type: string; payload?: unknown })
+      .filter(action => action.type === 'scheduledTask/updateTask');
+    expect(updateActions.length).toBeGreaterThan(0);
+    expect((updateActions[0].payload as { enabled: boolean }).enabled).toBe(true);
+    service.destroy();
+  });
+
+  test('leaves the switch alone for an already-enabled task', async () => {
+    const toggle = vi.fn(async () => ({ success: true, task: {} }));
+    stubScheduledTaskApi({
+      ...stubListRuns(),
+      toggle,
+      runManually: vi.fn(async () => ({ success: true })),
+    });
+    seedTask(true);
+    const service = new ScheduledTaskService();
+
+    await service.runManually('task-c', { resumeIfPaused: true });
+
+    expect(toggle).not.toHaveBeenCalled();
+    expect(getApi()?.runManually).toHaveBeenCalledWith('task-c');
+    service.destroy();
+  });
+
+  test('still dispatches the run when the toggle fails (retry stays the primary intent)', async () => {
+    const toggle = vi.fn(async () => ({ success: false, error: 'gateway not connected' }));
+    const runManually = vi.fn(async () => ({ success: true }));
+    stubScheduledTaskApi({ ...stubListRuns(), toggle, runManually });
+    seedTask(false);
+    const service = new ScheduledTaskService();
+
+    await service.runManually('task-c', { resumeIfPaused: true });
+
+    // 开关打不开不拦路：失败 toast/回滚由 toggleTask 自己负责，重试照常派发。
+    expect(runManually).toHaveBeenCalledWith('task-c');
+    service.destroy();
+  });
+
+  test('plain runManually (立即运行) never touches the switch of a paused task', async () => {
+    const toggle = vi.fn(async () => ({ success: true, task: {} }));
+    stubScheduledTaskApi({
+      ...stubListRuns(),
+      toggle,
+      runManually: vi.fn(async () => ({ success: true })),
+    });
+    seedTask(false);
+    const service = new ScheduledTaskService();
+
+    await service.runManually('task-c');
+
+    expect(toggle).not.toHaveBeenCalled();
+    expect(getApi()?.runManually).toHaveBeenCalledWith('task-c');
+    service.destroy();
+  });
+});

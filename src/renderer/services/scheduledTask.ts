@@ -613,7 +613,15 @@ export class ScheduledTaskService {
     }
   }
 
-  async runManually(id: string): Promise<void> {
+  /**
+   * 手动派发一轮运行。`resumeIfPaused` 目前只有一个调用方：任务会话错误条上的
+   * 「重试」（handleRerunScheduledTask）——2026-11-13 用户拍板「点重试时任务本身
+   * 要打开」：任务在暂停（开关关着）状态下被重试，只重跑这一轮而开关不动的话，
+   * 跑完后列表永远显示「已暂停」，用户读成「任务没恢复」。所以这条路径先把开关
+   * 打开再派发。详情页 / 列表卡片的「立即运行」不带这个旗子：那是「测一轮」的
+   * 语义，不该顺手把已经关掉的计划重新武装起来（明天 10:00 又自己跑了）。
+   */
+  async runManually(id: string, options?: { resumeIfPaused?: boolean }): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
     // 已经派发、还在等结局的任务，按钮是锁的；这里再兜一道，防住旁路（列表菜单、
@@ -627,6 +635,11 @@ export class ScheduledTaskService {
     // 这个窗口里玩命点（0925 报障）。解锁条件见 settlePendingRun。
     this.lockRunButton(id);
     try {
+      // 开关打不开也照样派发这一轮：重试是主意图，toggleTask 失败自己已经 toast +
+      // 回滚，别把两个失败叠成两条提示、也别让开关故障把重试出口焊死。
+      if (options?.resumeIfPaused && task && !task.enabled) {
+        await this.toggleTask(id, true).catch(() => undefined);
+      }
       // 刷新服务端模型目录：管理端禁用模型后，store 里的目录可能还是 focus/WS
       // 触发前的旧快照，后续状态渲染（模型胶囊、不可用横幅）吃的是同一份目录。
       await authService.refreshServerModels();
