@@ -1053,6 +1053,97 @@ test('暂停任务中止的一轮：上抬 warning，标题与详情页同句', 
   expect(result?.title).toBe(PAUSED_COPY);
 });
 
+// 2026-11-13 报障（会话 61c660ba「测试8」seq 118 现场）：1107 第三态落库的**存量**
+// 暂停通知只有 errorKey、没有 metadata.error —— 用户口径下它同样是「当前/最后的
+// 任务失败」，必须照样点亮 warning（isLegacyCronDisabledNotice 兜底，判据见其注释：
+// 精确只认暂停这一个 key，刻意中性的 CronSilentCompletion / TurnRetriesExhausted
+// 一族不许卷进来）。
+test('存量暂停通知（只有 errorKey、不带 error）：同样上抬 warning', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  expect(result?.title).toBe(PAUSED_COPY);
+});
+
+// 存量形态的另一半（「只看报错是不是最新的」）：暂停通知之后对话已推进（成功回复），
+// 它属于历史 → warning 收掉、回到消息流的卡片（红图标样式）。
+test('存量暂停通知后有成功回复：warning 收掉，回消息流卡片', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: '📅 发送时间：2026年11月13日 09:48 **【厚积薄发】** …',
+      metadata: { isFinal: true },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
+// 防扩大闸：别的 key 的 errorKey-only 中性告知**不许**因为这次兼容变成 error-bearing
+//（CronSilentCompletion 是成功的一种形态，弹 warning 会把成功轮渲染成红色待办）。
+test('CronSilentCompletion 的 errorKey-only 形态仍不算错误', () => {
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
+// 让位规则（2026-11-13，统一适用新旧两种落库形态）：暂停通知是本轮**收尾判词**，
+// 本轮它之前已有别的错误时把 warning 让给那条 —— 1111 用户原话钉过这个现场
+//（余额报错后跟暂停通知，挂的是余额）。新形态（带 error）在这里一并钉住。
+test('余额报错后跟新形态暂停通知：warning 让位给余额错误', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每次发送2段简短的英语对话给我'),
+    message({
+      id: 'e-balance',
+      type: 'system',
+      content: '当前余额不足，请企业管理员充值后继续使用',
+      metadata: {
+        isError: true,
+        error: '当前余额不足，请企业管理员充值后继续使用',
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+      },
+    }),
+    message({
+      id: 's-paused',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { error: PAUSED_COPY, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-balance');
+  expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
+});
+
 // 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
 // （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
 //（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成

@@ -220,10 +220,35 @@ const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
   && isEngineFailureFallbackText(message.content)
 );
 
+/**
+ * 暂停通知（操作者亲手停用任务）的统一识别：`type:'system'` + 暂停 errorKey。
+ * 覆盖两种落库形态 —— 1112 起带 metadata.error 的新形态，与 1112 前只带 errorKey
+ * 的存量形态（见 isLegacyCronDisabledNotice 的说明）。errorKey 判据的纪律同
+ * sessionTailHasCronDisabledNotice：这个 key 只会由暂停出口落，别的出口不会写它。
+ */
+const isCronDisabledNotice = (message: CoworkMessage): boolean => (
+  message.type === 'system'
+  && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
+);
+
+/**
+ * 2026-11-07 ~ 2026-11-12 窗口期落库的**存量**暂停通知：1107 第三态只带 errorKey、
+ * 不带 `metadata.error`（中性通知形态）。1112 拍板翻案后 settleCronRunDisabledByOperator
+ * 落库带 error，新消息没问题；但存量那条（用户 2026-11-13 报障现场，会话 61c660ba
+ * seq 118「测试8」）永远不满足下面 isError/error 两个判据 → warning 一次都不弹，
+ * 暂停通知只以提示卡躺在消息流里 —— 与拍板口径正好相反。
+ *
+ * ⚠️ 绝不能放宽成「带 errorKey 就算 error-bearing」：CronSilentCompletion /
+ * TurnRetriesExhausted / CronRateLimitExhausted 等一整族中性告知落库时**刻意**只带
+ * errorKey 不带 error（见 coworkErrorClassify 与 openclawRuntimeAdapter 各处的注释），
+ * 卷进来会把成功轮渲染成红色待办、把警告条弹到本不该弹的位置。
+ */
+const isLegacyCronDisabledNotice = isCronDisabledNotice;
+
 export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => (
   ERROR_BEARING_TYPES.has(message.type)
   && (message.metadata?.isError === true || hasText(message.metadata?.error))
-) || isEngineFailureFallbackMessage(message);
+) || isEngineFailureFallbackMessage(message) || isLegacyCronDisabledNotice(message);
 
 /**
  * 「报错已经属于历史」的分界信号 —— 收掉输入框上方 warning 的依据
@@ -236,10 +261,13 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
  *  - **成功的 assistant 回复**：有正文、不是思考流、也不是引擎失败时的那句兜底
  *    文案（后者由 isEngineFailureFallbackMessage 划到「错误」那边去了）。
  *
- * **不算**推进：中性系统通知（「任务已暂停」这类告知）、thinking 流、tool 消息 ——
- * 报错后面只跟着这些时，它仍是「最新的报错」，warning 照挂（2026-11-11 测试反馈的
- * 现场：余额报错之后跟了一条暂停通知，报错正是最新的、该走 warning，原先却被
- * 「尾部不是错误」整个吞掉）。另有成功的系统告知：定时任务「静默完成」
+ * **不算**推进：中性系统通知、thinking 流、tool 消息 —— 报错后面只跟着这些时，
+ * 它仍是「最新的报错」，warning 照挂（2026-11-11 测试反馈的现场：余额报错之后跟了
+ * 一条暂停通知，报错正是最新的、该走 warning，原先却被「尾部不是错误」整个吞掉）。
+ * ⚠️ 2026-11-12 拍板后暂停通知本身已是 error-bearing（1112 落库带 error，1113 起
+ * 存量 errorKey-only 形态也由 isLegacyCronDisabledNotice 兜住），所以「报错 → 暂停
+ * 通知」的尾部在倒扫时**先命中暂停通知自己**（它是更新的报错，且是 run 终局），
+ * 不会再走到这里问它算不算推进 —— 本分支认的中性通知只剩真正告知类的 key。另有成功的系统告知：定时任务「静默完成」
  * （CronSilentCompletion，成功的一种形态）。
  */
 const isHistoricizingMessage = (message: CoworkMessage): boolean => {
@@ -1548,6 +1576,26 @@ export const resolveActiveCoworkError = (
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。
     if (isConversationOnlyError(message)) return null;
+
+    // 暂停通知是本轮的**收尾判词**（run 终局，TERMINAL_RUN_ERROR_KEYS 同族语义），
+    // 只在「本轮没有别的判词」时才当当前错误出面（2026-11-13 报障现场：纯暂停收尾
+    // 的尾部要挂暂停 warning）。本轮它之前若已有别的 error-bearing 错误，把 warning
+    // 让给那条 —— 2026-11-11 用户原话钉过这个场景（「余额报错后跟任务已暂停通知，
+    // 这条报错是最新的，应该走 warning」），让位后倒扫继续往前自然命中那条错误。
+    // 两种落库形态统一适用：1112 起带 metadata.error 的新形态，与 1112 前只带
+    // errorKey 的存量形态（isLegacyCronDisabledNotice 兜进 error-bearing）。
+    if (isCronDisabledNotice(message)) {
+      const pausedTurnStartIndex = findRetrySourceIndex(messages, index);
+      let hasEarlierVerdict = false;
+      for (let earlier = index - 1; earlier > pausedTurnStartIndex; earlier -= 1) {
+        const candidate = messages[earlier];
+        if (isCoworkErrorBearingMessage(candidate) && !isCronDisabledNotice(candidate)) {
+          hasEarlierVerdict = true;
+          break;
+        }
+      }
+      if (hasEarlierVerdict) continue;
+    }
 
     // 系统级报错（引擎启动 / 网关 / 会话基础设施，见 SYSTEM_LEVEL_ERROR_KEYS）
     // 同样留在对话流里，不上抬 warning —— 2026-11-11 用户拍板：输入框上方的
