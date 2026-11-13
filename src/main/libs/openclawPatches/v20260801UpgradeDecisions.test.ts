@@ -33,6 +33,11 @@ const RETAINED_PATCHES = [
   // 2026-11-10（客户现场 4c02ae02，nextppt）：Windows exec 描述告知 shell 是
   // PowerShell，杜绝 `dir /b` 这类 cmd 语法被解析成路径（「找不到路径"E:\b"」）。
   // 与 openclaw-windows-shell-redirect-utf8 不同文件，无叠加顺序要求。
+  // 2026-11-13（上游 LobsterAI e782e174 配套）：exec 工具 schema 加可选
+  // `description` 参数，模型才能传「这句命令在干什么」的白话说明。渲染侧
+  // getShellCommandDescription 读它当步骤行文案（本仓 16b229dbf 已落）。
+  // 少了这条引擎腿，模型只能把说明硬塞进命令串，渲染侧永远读不到。
+  'openclaw-exec-command-description.patch',
   'openclaw-exec-description-powershell-hint.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-channel-pairing-list-details.patch',
