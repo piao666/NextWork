@@ -7,8 +7,6 @@ export interface LocalKbToolbarProps {
   busy: boolean;
   modelReady: boolean;
   documentCount: number;
-  /** Whether folders exist yet. Placement is automatic after that, so 「一键整理」 only shows before the first run. */
-  organized: boolean;
   onAdd: () => void;
   onOrganize: () => void;
 }
@@ -17,7 +15,6 @@ const LocalKbToolbar: React.FC<LocalKbToolbarProps> = ({
   busy,
   modelReady,
   documentCount,
-  organized,
   onAdd,
   onOrganize,
 }) => (
@@ -26,18 +23,18 @@ const LocalKbToolbar: React.FC<LocalKbToolbarProps> = ({
       <PlusIcon className="h-4 w-4" aria-hidden="true" />
       {t('localKbAddFiles')}
     </button>
-    {!organized && (
-      <button
-        type="button"
-        onClick={onOrganize}
-        disabled={busy || documentCount === 0 || !modelReady}
-        title={modelReady ? t('localKbOrganizeTip') : t('localKbModelMissing')}
-        className={PRIMARY_BUTTON}
-      >
-        <SparklesIcon className="h-4 w-4" aria-hidden="true" />
-        {t('localKbOrganize')}
-      </button>
-    )}
+    {/* 常驻：随时可以对全部文档重新整理（全量重建目录，结果整份应用或不动）。
+        之前只在首整前显示，用户会以为按钮"时有时无" */}
+    <button
+      type="button"
+      onClick={onOrganize}
+      disabled={busy || documentCount === 0 || !modelReady}
+      title={modelReady ? t('localKbOrganizeTip') : t('localKbModelMissing')}
+      className={PRIMARY_BUTTON}
+    >
+      <SparklesIcon className="h-4 w-4" aria-hidden="true" />
+      {t('localKbOrganize')}
+    </button>
   </div>
 );
 

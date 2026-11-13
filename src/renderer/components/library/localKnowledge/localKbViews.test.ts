@@ -80,27 +80,26 @@ describe('local knowledge views render', () => {
     delete (globalThis as { window?: unknown }).window;
   });
 
-  test('toolbar keeps only 「添加文档」 once the folders exist', () => {
+  test('toolbar keeps 「一键整理」 available even after the first organize', () => {
     const html = renderToStaticMarkup(React.createElement(LocalKbToolbar, {
       busy: true,
       modelReady: true,
       documentCount: 4,
-      organized: true,
       onAdd: noop,
       onOrganize: noop,
     }));
     expect(html).toContain(t('localKbAddFiles'));
-    expect(html).not.toContain(t('localKbOrganize'));
-    expect(html).not.toContain('disabled=""');
+    // 常驻按钮：随时可全量重新整理；busy 时置灰而不是消失。
+    expect(html).toContain(t('localKbOrganize'));
+    expect(html).toContain('disabled=""');
     expect(html).not.toContain('aria-haspopup');
   });
 
-  test('toolbar offers the first organize, disabled without a model', () => {
+  test('toolbar offers organize, disabled without a model', () => {
     const html = renderToStaticMarkup(React.createElement(LocalKbToolbar, {
       busy: false,
       modelReady: false,
       documentCount: 4,
-      organized: false,
       onAdd: noop,
       onOrganize: noop,
     }));

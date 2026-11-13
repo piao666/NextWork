@@ -336,7 +336,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     })();
   }, [showNotice]);
 
-  /** The first organize only; afterwards new documents are placed automatically. */
+  /** 全量整理：任何时刻都可重新执行（主进程整份应用结果或不动，任务互斥）。 */
   const startOrganize = useCallback(() => {
     if (!api) return;
     setNotice(null);
@@ -919,7 +919,6 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         busy={busy}
         modelReady={modelReady}
         documentCount={model.counts.documents}
-        organized={organized}
         onAdd={handleAdd}
         onOrganize={startOrganize}
       />
