@@ -558,7 +558,8 @@ class SkillService {
       const result = await window.electron.skills.resetEncryptedKey();
       if (result.success) {
         // 重物化/锁定态变化 → 刷新列表(锁定态技能带 lockedReason)。
-        await this.fetchSkills().catch(() => undefined);
+        const generation = ++this.skillsGeneration;
+        await this.fetchSkills(generation).catch(() => undefined);
       }
       return result;
     } catch (error) {
