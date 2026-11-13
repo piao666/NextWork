@@ -291,10 +291,12 @@ import {
   isMediumRouteAllowed,
   isMediumRouteEnabled,
   isRetiredServerModelRef,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
   resolveMediumTierModel,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
 } from './libs/agentEngine/coworkAutoFailover';
@@ -13860,6 +13862,29 @@ if (sessionAgentId !== 'main') {
                   : ' dim=general(链序)'),
               );
             }
+          }
+        } else if (
+          // ── Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）──
+          // 修复前 simple 轮（含打招呼 rule=greeting 腿）turnModelId 保持 agent
+          // 默认模型 —— 而后端目录 isDefaultText=1 落在 qwen3.7-max（group3 旗舰）
+          // 时，最轻的寒暄跑最贵的档（2026-11-12 测试机与 dev 双复现；后端已确认
+          // 默认模型不会改）。与 medium 路由同结构、同一个门：strong 决不让位、
+          // 手选模型（userPickedModel）一律豁免；COWORK_SIMPLE_ROUTE=0 可整体
+          // 回退。目标恒取 group=1 综合分 head（resolveSimpleBaselineModel 已做
+          // 目录过滤与 honest-error 空串），目标与当前相同则不换。
+          !wantsStrongTierForTurn
+          && isSimpleRouteEnabled()
+          && effectiveComplexity === 'simple'
+          && !userPickedModel
+        ) {
+          const simpleTarget = resolveSimpleBaselineModel(directAvailableModelIds);
+          if (simpleTarget && simpleTarget !== turnModelId) {
+            console.log(
+              `[CoworkDirect] simple-route #${requestId} session=${sessionId} ` +
+              `${turnModelId || '(default)'} → ${simpleTarget}` +
+              (classifyRuleHit ? ` rule=${classifyRuleHit.ruleId}` : ''),
+            );
+            turnModelId = simpleTarget;
           }
         }
       }

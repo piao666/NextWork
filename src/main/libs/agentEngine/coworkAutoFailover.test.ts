@@ -9,11 +9,13 @@ import {
   isMediumPoolGroup,
   isMediumRouteAllowed,
   isMediumRouteEnabled,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
   resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
   resolveVisionCapableModel,
@@ -758,5 +760,77 @@ describe('medium 轮主力池路由', () => {
     // 扩充不能变成「所有维度都换模型」。
     expect(resolveMediumTierModel(expanded, null, 'code')).toBe('glm-5.1');
     expect(resolveMediumTierModel(expanded, null, 'agent')).toBe('glm-5.1');
+  });
+});
+
+/**
+ * Simple 轮收敛到极速池 head（2026-11-12 海总拍板）。
+ *
+ * 修复前 simple 轮（含打招呼 `rule=greeting` 腿）`effectiveModel = currentModel`
+ * —— 而 agent 默认模型是后端目录 isDefaultText=1 的 qwen3.7-max（group3 旗舰）
+ * 时，最轻的寒暄请求跑最贵的档（2026-11-12 测试机与 dev 双复现）。这组用例
+ * 锁定：group=1 池内按综合分取 head、目录过滤顺延、排除口径、开关默认开。
+ */
+describe('simple 轮极速池收敛', () => {
+  // 以 2026-11-12 test 目录为原型的合成夹具：group=1 三家 L120，
+  // group=2/3 各有代表——断言只依赖「谁在极速组、综合分谁高」这个结构。
+  const SIMPLE_CATALOG: readonly ModelRoutingCatalogEntry[] = [
+    { modelId: 'deepseek-v4.1-flash-1017', group: '1', score: 65 },
+    { modelId: 'deepseek-v4-flash-0731', group: '1', score: 55 },
+    { modelId: 'qwen3.6-plus', group: '2', score: 60.9 },
+    { modelId: 'qwen3.7-max', group: '3', score: 67.6 },
+  ];
+
+  test('开关默认开；COWORK_SIMPLE_ROUTE=0/false 才关', () => {
+    expect(isSimpleRouteEnabled({} as NodeJS.ProcessEnv)).toBe(true);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: '1' } as NodeJS.ProcessEnv)).toBe(true);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: '0' } as NodeJS.ProcessEnv)).toBe(false);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: 'FALSE' } as NodeJS.ProcessEnv)).toBe(false);
+  });
+
+  test('目录缺场 → 返回空串（simple 不换模型，honest-error 契约）', () => {
+    expect(resolveSimpleBaselineModel(null)).toBe('');
+    expect(resolveSimpleBaselineModel(new Set(['x']))).toBe('');
+  });
+
+  test('极速组内按综合分取 head：group=2/3 分更高也不越组', () => {
+    setModelRoutingCatalogProvider(() => SIMPLE_CATALOG);
+    // qwen3.7-max(67.6) / qwen3.6-plus(60.9) 分数都不低，但 simple 只认极速组：
+    // head 必须是 group=1 里综合分最高的 deepseek-v4.1-flash-1017(65)。
+    expect(resolveSimpleBaselineModel(null)).toBe('deepseek-v4.1-flash-1017');
+    // 目录顺序也不能救低分者：把 0731 挪到目录首位仍按分排。
+    setModelRoutingCatalogProvider(() => [SIMPLE_CATALOG[1], ...SIMPLE_CATALOG.filter((_, i) => i !== 1)]);
+    expect(resolveSimpleBaselineModel(null)).toBe('deepseek-v4.1-flash-1017');
+  });
+
+  test('head 被下架 → 顺延极速组内下一个 live 候选，组内全灭 → 空串', () => {
+    setModelRoutingCatalogProvider(() => SIMPLE_CATALOG);
+    expect(resolveSimpleBaselineModel(new Set(['deepseek-v4-flash-0731'])))
+      .toBe('deepseek-v4-flash-0731');
+    // 极速组两个 live 候选都下架 → 宁可空串也不无中生有（不留 currentModel
+    // 的调用方语义，也不把 group=2 抬进来）。
+    expect(resolveSimpleBaselineModel(new Set(['qwen3.6-plus', 'qwen3.7-max']))).toBe('');
+  });
+
+  test('排除口径与动态构链同款：生图模型与手选专用模型不进池', () => {
+    setModelRoutingCatalogProvider(() => ([
+      { modelId: 'image-model', group: '1', modelType: 2, score: 99 },
+      { modelId: 'xjyh-ds-flash', group: '1', score: 98 },
+      { modelId: 'plain-flash', group: '1', score: 70 },
+      { modelId: 'scoreless-flash', group: '1' },
+    ]));
+    // 生图 + 手选专用（AUTO_FAILOVER_MANUAL_ONLY_MODELS，产品决定它只服务
+    // 手选）都被排除，head 落到 plain-flash；无分模型殿后但不被淘汰。
+    expect(resolveSimpleBaselineModel(null)).toBe('plain-flash');
+    // plain-flash 下架 → 顺延到无分候选（保持目录序，-1 分不判死刑）。
+    expect(resolveSimpleBaselineModel(new Set(['scoreless-flash']))).toBe('scoreless-flash');
+  });
+
+  test('极速组整个没配（平台未下 group=1）→ 空串，保持现状不换', () => {
+    setModelRoutingCatalogProvider(() => [
+      { modelId: 'qwen3.7-max', group: '3', score: 67.6 },
+      { modelId: 'qwen3.6-plus', group: '2', score: 60.9 },
+    ]);
+    expect(resolveSimpleBaselineModel(null)).toBe('');
   });
 });

@@ -638,6 +638,76 @@ export function isMediumRouteAllowed(
   return targetIndex < currentIndex;
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）
+//
+// **为什么需要**：strong 轮有升档、medium 轮 2026-11-11 起有主力池收敛，simple 轮
+// （含打招呼 `rule=greeting` 腿）却是 `effectiveModel = currentModel` —— 不参与
+// 任何模型选择。实测（2026-11-12 测试机与 dev 双复现）：agent 默认模型是后端
+// 目录 isDefaultText=1 的 qwen3.7-max（group3 旗舰）时，最轻的寒暄请求跑在
+// 最贵的档上，比 medium 的收敛语义还倒挂。后端已确认默认模型就是
+// qwen3.7-max 且不会改，这个成本洞只能由 simple 档自己的收敛来补。
+//
+// **语义**：simple 轮该用「极速档」——取目录 group='1'（平台三档池的极速组）
+// 内综合分 head（含 available 过滤），不做维度重排（chitchat 等 simple 类的
+// category 映射到 'general' 维度，重排本来就是恒等返回）。与 medium 的分工：
+// medium 按任务类别在主力池内择优；simple 无类别可言，直接取极速池 head ——
+// 极速档本身就是「通用快」。
+//
+// **honest-error 契约**：group='1' 池空（平台没配极速组）/ 池内候选全部被
+// 服务端下架 → 返回 ''，调用方保持当前模型不换 —— 无中生有的 target 违背
+// 路由层一贯契约（与 medium 池空回退同款）。
+//
+// **默认开**：`COWORK_SIMPLE_ROUTE=0` 整体回退「simple 轮不换模型」，
+// 结构镜像 COWORK_MEDIUM_ROUTE。
+// ─────────────────────────────────────────────────────────────────────────
+
+export const SIMPLE_ROUTE_ENV = 'COWORK_SIMPLE_ROUTE' as const;
+
+/** simple 收敛开关：**默认开**，`'0'`/`'false'` 关闭（回退 simple 轮不换模型）。 */
+export function isSimpleRouteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[SIMPLE_ROUTE_ENV]?.trim().toLowerCase();
+  return raw !== '0' && raw !== 'false';
+}
+
+/**
+ * Simple 轮的收敛目标：group='1'（极速池）内综合分 head。
+ *
+ * 构池与 getAutoFailoverCandidateChains 同一份数据源、同一套排除口径：
+ * 排除生图模型（modelType === 2）与手选专用模型
+ * （AUTO_FAILOVER_MANUAL_ONLY_MODELS）；池内按综合分 score 降序、同分保持
+ * 目录原序（与动态构链的 byScoreDesc 同款稳定排序）。available 过滤照
+ * resolveMediumTierModel 的 find 语义：head 被服务端下架 → 顺延池内下一个
+ * live 候选；全下架 → ''。
+ *
+ * 不走 resolveDimensionOrderedChain：simple 的 category 恒映射 'general'
+ * （重排恒等），显式按综合分排序既是最简实现，也让「极速 = 通用快」的语义
+ * 直接可读。
+ */
+export function resolveSimpleBaselineModel(
+  availableModelIds?: ReadonlySet<string> | null,
+): string {
+  const catalog = getModelRoutingCatalog();
+  if (!catalog || catalog.length === 0) return '';
+  type Ranked = { id: string; score: number; index: number };
+  const pool: Ranked[] = [];
+  catalog.forEach((entry, index) => {
+    const id = entry.modelId?.trim();
+    if (!id) return;
+    if (String(entry.group ?? '').trim() !== '1') return;
+    if (AUTO_FAILOVER_MANUAL_ONLY_MODELS.has(id)) return;
+    if (entry.modelType === 2) return;
+    pool.push({ id, score: typeof entry.score === 'number' ? entry.score : -1, index });
+  });
+  if (pool.length === 0) return '';
+  pool.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  if (availableModelIds && availableModelIds.size > 0) {
+    const live = pool.find(candidate => availableModelIds.has(candidate.id));
+    return live ? live.id : '';
+  }
+  return pool[0].id;
+}
+
 /**
  * 升档方向闸（Phase 3, 2026-10-01；**2026-10-02 口径修正：改按维度链位次判**）
  * —— 防「越升越差」。
