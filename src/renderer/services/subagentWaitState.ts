@@ -41,7 +41,11 @@ export function getSubagentWaitPhase(
       } catch { waiting = false; }
     }
   }
-  const children = subagents.filter(child => spawnIds.has(child.id) && child.sessionKey);
+  // 2026-11-13 放宽：不再要求 child.sessionKey——spawn 占位行（tracker
+  // onToolStart 即入库）没有 sessionKey，等 result 补 key 的窗口期内照样要
+  // 显示「等待子 Agent」。error 的 spawn 失败行不算在等，等汇总/直接回复都
+  // 轮不到它。
+  const children = subagents.filter(child => spawnIds.has(child.id) && child.status !== 'error');
   if (!waiting || children.length === 0) return null;
   return children.some(child => child.status === 'running')
     ? SubagentWaitPhase.Children

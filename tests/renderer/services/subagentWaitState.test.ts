@@ -91,19 +91,42 @@ describe('getSubagentWaitPhase', () => {
     expect(result).toBeNull();
   });
 
-  it('没有子代理时不算等待（没 spawn 或没有 sessionKey）', () => {
+  it('没有子代理时不算等待（没 spawn 或列表为空）', () => {
     const messages = [
       message('user', '跑个任务'),
       message('tool_use', '', { toolName: 'sessions_yield', toolUseId: 'y' }),
       yieldResult('y', 'yielded'),
     ];
     expect(getSubagentWaitPhase(messages, [])).toBeNull();
+  });
+
+  it('spawn 占位行没有 sessionKey 也算等待（result 未回窗口期）', () => {
+    // 2026-11-13：tracker onToolStart 即插 running 占位行（无 sessionKey），
+    // 此窗口期等待态必须照样显示，否则回落「正在准备请求」。
     const withoutKey = [{ ...subagent('spawn-1', 'running'), sessionKey: undefined }] as SubagentSessionSummary[];
-    expect(getSubagentWaitPhase([
+    const result = getSubagentWaitPhase([
       message('user', 'x'),
       spawnMessage('spawn-1'),
       message('tool_use', '', { toolName: 'sessions_yield', toolUseId: 'y' }),
       yieldResult('y', 'yielded'),
-    ], withoutKey)).toBeNull();
+    ], withoutKey);
+    expect(result).toBe(SubagentWaitPhase.Children);
+  });
+
+  it('spawn 失败（error）的子代理不算在等，剩 done 的走等汇总', () => {
+    const base = [
+      message('user', 'x'),
+      spawnMessage('spawn-1'),
+      spawnMessage('spawn-2'),
+      message('tool_use', '', { toolName: 'sessions_yield', toolUseId: 'y' }),
+      yieldResult('y', 'yielded'),
+    ];
+    expect(getSubagentWaitPhase(base, [
+      subagent('spawn-1', 'error'),
+      subagent('spawn-2', 'done'),
+    ])).toBe(SubagentWaitPhase.Summary);
+    expect(getSubagentWaitPhase(base, [
+      subagent('spawn-1', 'error'),
+    ])).toBeNull();
   });
 });

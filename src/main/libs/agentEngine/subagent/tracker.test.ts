@@ -328,6 +328,90 @@ test('terminal subagent persists cached error messages for later reload', () => 
   expect(runStore.getSubagentRun('run-1')?.status).toBe('error');
 });
 
+test('onToolStart inserts a running placeholder row immediately (before spawn result)', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  tracker.onToolStart('call-placeholder-1', {
+    agentId: 'worker',
+    task: 'inspect files',
+    label: 'Worker',
+  }, 'parent-1');
+
+  // 占位行：running、无 sessionKey、无子会话——spawn result 到达前任务面板
+  // 就要能看到它（产品要求：子 agent 一执行即可见）。
+  expect(runStore.getSubagentRun('call-placeholder-1')).toEqual({
+    id: 'call-placeholder-1',
+    parentSessionId: 'parent-1',
+    sessionKey: null,
+    childCoworkSessionId: null,
+    agentId: 'worker',
+    task: 'inspect files',
+    label: 'Worker',
+    status: 'running',
+    createdAt: expect.any(Number),
+    endedAt: null,
+  });
+});
+
+test('placeholder row is completed by the late spawn result (sessionKey + materialization)', () => {
+  const onChildSessionMaterialized = vi.fn();
+  const tracker = new SubagentTracker(
+    runStore,
+    messageStore,
+    () => null,
+    onChildSessionMaterialized,
+  );
+
+  tracker.onToolStart('call-late-result', {
+    agentId: 'worker',
+    task: 'inspect files',
+  }, 'parent-1');
+
+  // result 晚于 yield 才回来（adapter 15686 竞态）——existingRun 分支补
+  // sessionKey、生成 childCoworkSessionId 并触发物化回调。
+  tracker.onSpawnResult('call-late-result', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:worker:subagent:late',
+  }), {});
+
+  const run = runStore.getSubagentRun('call-late-result');
+  expect(run?.status).toBe('running');
+  expect(run?.sessionKey).toBe('agent:worker:subagent:late');
+  expect(run?.childCoworkSessionId).toEqual(expect.any(String));
+  expect(onChildSessionMaterialized).toHaveBeenCalledWith(expect.objectContaining({
+    runId: 'call-late-result',
+    childSessionKey: 'agent:worker:subagent:late',
+  }));
+  // 登记清理：残留 pendingSpawnInfo 会压制 stale-running 兜底整个生命周期。
+  expect((tracker as unknown as { pendingSpawnInfo: Map<string, unknown> }).pendingSpawnInfo.has('call-late-result'))
+    .toBe(false);
+});
+
+test('placeholder row is not clobbered by a re-registered spawn with the same id', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  tracker.onToolStart('call-replay', {
+    agentId: 'worker',
+    task: 'inspect files',
+  }, 'parent-1');
+  tracker.onSpawnResult('call-replay', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:worker:subagent:replay',
+  }), {});
+  const firstRow = runStore.getSubagentRun('call-replay');
+
+  // 历史重放等场景再次走 onToolStart——不得把已补齐的 sessionKey 打回占位。
+  tracker.onToolStart('call-replay', {
+    agentId: 'worker',
+    task: 'inspect files',
+  }, 'parent-1');
+
+  const secondRow = runStore.getSubagentRun('call-replay');
+  expect(secondRow?.sessionKey).toBe('agent:worker:subagent:replay');
+  expect(secondRow?.childCoworkSessionId).toBe(firstRow?.childCoworkSessionId);
+  expect(secondRow?.status).toBe('running');
+});
+
 test('onHistorySpawnResult inserts a run without realtime tool state', () => {
   const tracker = new SubagentTracker(runStore, messageStore, () => null);
 

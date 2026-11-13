@@ -99,8 +99,18 @@ export class SubagentTracker {
 
   /**
    * Called when a sessions_spawn tool call starts.
-   * Stores spawn info in memory only — DB insertion is deferred until the result arrives
-   * so we can determine the correct initial status (running vs error).
+   *
+   * 2026-11-13 产品要求「子 agent 一执行就要在任务面板可见」：onToolStart
+   * 即插入 running 占位行，不再等 spawn result 才入库。此前 result 经常晚于
+   * yield 数秒才回来（见 adapter 15686 竞态注释），窗口期内面板整段空白。
+   *
+   * 占位行不预写 subagentStatus——commitSpawnResult 的 already-committed
+   * 早退分支会跳过 existingRun 分支的物化链路（childCoworkSessionId 生成 +
+   * onChildSessionMaterialized 回调）；留空让 result 到达时走 existingRun
+   * 分支补 sessionKey / 终态 / 物化。stale-running 兜底不误伤：占位期
+   * pendingSpawnInfo 必有登记。崩溃残留的占位行由重启后的
+   * listSubagentRuns stale 检测（memoryStatus + pendingSpawnInfo 双无）收口为
+   * error。
    */
   onToolStart(
     toolCallId: string,
@@ -497,6 +507,9 @@ export class SubagentTracker {
           childCoworkSessionId,
         });
       }
+      // 占位行路径的登记清理（原只有首次插入分支删它，残留会压制
+      // stale-running 兜底整个生命周期）。
+      this.pendingSpawnInfo.delete(toolCallId);
       return;
     }
 
@@ -647,6 +660,37 @@ export class SubagentTracker {
       parentSessionId,
       createdAt,
     });
+
+    // 占位行（见 onToolStart 注释）：spawn 一开始就可见。已有行不覆盖
+    //（INSERT OR REPLACE 会把已补齐 sessionKey/childCoworkSessionId 的行打回
+    // 占位形态）；store 为 null 的降级构造（adapter 无 runStore 时）跳过。
+    // getSubagentRun 与 commitSpawnResult 同款可选守卫——测试与降级路径的
+    // 部分 store 面可能缺这个方法。
+    if (this.store && typeof this.store.getSubagentRun === 'function') {
+      try {
+        if (!this.store.getSubagentRun(toolCallId)) {
+          this.store.insertSubagentRun({
+            id: toolCallId,
+            parentSessionId,
+            sessionKey: null,
+            childCoworkSessionId: null,
+            agentId,
+            task: task || null,
+            label,
+            status: 'running',
+            createdAt,
+          });
+          console.log(
+            '[SubagentTracker] inserted placeholder run:',
+            `runId=${toolCallId}`,
+            `agentId=${agentId}`,
+            `parentSessionId=${parentSessionId}`,
+          );
+        }
+      } catch (error) {
+        console.warn('[SubagentTracker] failed to insert placeholder run:', toolCallId, error);
+      }
+    }
   }
 
   private enqueueGatewaySessionDelete(sessionKey: string): void {
