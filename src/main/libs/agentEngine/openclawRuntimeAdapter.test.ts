@@ -70,6 +70,7 @@ import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
+  buildRepeatedToolFailureFeedback,
   buildRuntimeErrorMetadata,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
@@ -84,6 +85,7 @@ import {
   isPlanModeSafeExecCommand,
   isSignificantAssistantStreamReset,
   isStructuredToolFailure,
+  MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN,
   normalizeOpenClawRuntimeErrorMessage,
   OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
   OpenClawRuntimeAdapter,
@@ -5117,6 +5119,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     turnToken: 1,
     turnRetrySameModelAttempts: 0,
     startedAtMs: 1,
+    planMode: false,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
     committedAssistantText: '',
@@ -5136,6 +5139,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     toolInputByToolCallId: new Map(),
     toolResultFinalizedToolCallIds: new Set(),
     consecutiveToolErrorCount: 0,
+    toolDiagnosisCallCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
@@ -6315,6 +6319,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     runId: 'run-1',
     turnToken: 1,
     startedAtMs: 1,
+    planMode: false,
     knownRunIds: new Set(['run-1']),
     assistantMessageId: 'msg-2',
     committedAssistantText: '',
@@ -6331,6 +6336,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     toolInputByToolCallId: new Map(),
     toolResultFinalizedToolCallIds: new Set(),
     consecutiveToolErrorCount: 0,
+    toolDiagnosisCallCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
@@ -15200,4 +15206,567 @@ test('resolveToolIdentityArgs prefers event args and falls back to start args', 
   expect(resolveToolIdentityArgs(null, { command: 'b' })).toEqual({ command: 'b' });
   expect(resolveToolIdentityArgs(undefined, undefined)).toBeNull();
   expect(resolveToolIdentityArgs('not-an-object', 42)).toBeNull();
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// 形态 B 步骤 4：recordToolFailure 的 Laya 诊断接入
+//
+// 契约（设计文档 §4.2 + §7.2）：
+//   - 开关关闭时行为与改动前**逐字节一致**（回退纪律的可执行版本）；
+//   - 严格解析：任何非法响应都回退模板，不部分采信；
+//   - 每 turn 上限 3，超限只观测；
+//   - 外发只发脱敏摘要，不含明文路径/密钥。
+// ─────────────────────────────────────────────────────────────────────────
+
+const DIAG_FAILURE_TEXT = 'ENOENT: no such file or directory';
+
+/** 直接调用私有方法 `resolveToolFailureFeedback`（比走完整事件链更聚焦）。 */
+function runToolFailure(
+  adapter: OpenClawRuntimeAdapter,
+  turn: unknown,
+  overrides: Partial<{
+    toolName: string;
+    repeats: number;
+    identicalCallRepeats: number;
+    failureText: string;
+  }> = {},
+): Promise<string> {
+  const target = adapter as unknown as {
+    resolveToolFailureFeedback(input: {
+      sessionId: string;
+      turn: unknown;
+      toolName: string;
+      repeats: number;
+      identicalCallRepeats: number;
+      failureText: string;
+    }): Promise<string>;
+  };
+  return target.resolveToolFailureFeedback({
+    sessionId: 'session-1',
+    turn,
+    toolName: 'read',
+    repeats: 5,
+    identicalCallRepeats: 5,
+    failureText: DIAG_FAILURE_TEXT,
+    ...overrides,
+  });
+}
+
+const LAYA_ENV = {
+  COWORK_TOOL_DIAGNOSIS: 'laya',
+  COWORK_TOOL_DIAGNOSIS_ENDPOINT: 'https://laya.test/v1/systemone',
+  COWORK_TOOL_DIAGNOSIS_MODEL: 'xjyh-jev-1.1',
+  COWORK_TOOL_DIAGNOSIS_API_KEY: 'ak-test',
+} as const;
+
+const stubLayaEnv = () => {
+  for (const [key, value] of Object.entries(LAYA_ENV)) vi.stubEnv(key, value);
+};
+
+const diagnosisResponse = (failureClass: unknown, capability: unknown) => ({
+  answers: {
+    failure_class: { type: 'choice', choice: failureClass, confidence: 0.9 },
+    alternative_capability: { type: 'choice', choice: capability },
+  },
+  latency_ms: 120,
+});
+
+const expectTemplate = (feedback: string) => {
+  expect(feedback).toBe(buildRepeatedToolFailureFeedback('read', 5, 5, DIAG_FAILURE_TEXT));
+};
+
+test('步骤4 · 开关关闭时逐字节回退模板，且不发起任何 HTTP', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-off');
+  adapter.activeTurns.set(session.id, turn);
+
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  vi.stubEnv('COWORK_TOOL_DIAGNOSIS', '');
+
+  try {
+    expectTemplate(await runToolFailure(adapter, turn));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    // 开关关闭时计数器不动（保持改动前状态）。
+    expect(turn.toolDiagnosisCallCount).toBe(0);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · Laya 合法判定 → 判词含 playbook 与替代工具', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-valid');
+  adapter.activeTurns.set(session.id, turn);
+
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('missing_prerequisite', 'write_file')), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })));
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: vi.fn(async (method: string) => {
+      expect(method).toBe('tools.effective');
+      return {
+        groups: [
+          {
+            id: 'core',
+            tools: [
+              { id: 'write', label: 'Write', description: 'Write content to a file', source: 'core' },
+            ],
+          },
+        ],
+      };
+    }),
+  };
+  stubLayaEnv();
+
+  try {
+    const feedback = await runToolFailure(adapter, turn);
+    expect(feedback).toContain('A likely alternative is `write`.');
+    expect(feedback).toContain('A prerequisite is probably missing');
+    // 事实陈述仍在（与模板逐字一致）。
+    expect(feedback).toContain('the same failure 5 times in a row');
+    expect(turn.toolDiagnosisCallCount).toBe(1);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · 严格解析：failure_class 越界 → 回退模板（不部分采信）', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-invalid-class');
+  adapter.activeTurns.set(session.id, turn);
+
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('made_up', 'write_file')), { status: 200 })));
+  stubLayaEnv();
+
+  try {
+    const feedback = await runToolFailure(adapter, turn);
+    expectTemplate(feedback);
+    expect(feedback).not.toContain('A likely alternative is');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · 严格解析：alternative_capability 越界 → 回退模板', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-invalid-cap');
+  adapter.activeTurns.set(session.id, turn);
+
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('transient', 'fly_to_moon')), { status: 200 })));
+  stubLayaEnv();
+
+  try {
+    expectTemplate(await runToolFailure(adapter, turn));
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · HTTP 500 → 回退模板，不抛', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-http');
+  adapter.activeTurns.set(session.id, turn);
+
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 500 })));
+  stubLayaEnv();
+
+  try {
+    expectTemplate(await runToolFailure(adapter, turn));
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · tools.effective 失败 → L2 降级（playbook 保留，无替代工具）', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-rpc-fail');
+  adapter.activeTurns.set(session.id, turn);
+
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('missing_prerequisite', 'write_file')), {
+      status: 200,
+    })));
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: vi.fn(async () => {
+      throw new Error('gateway down');
+    }),
+  };
+  stubLayaEnv();
+
+  try {
+    const feedback = await runToolFailure(adapter, turn);
+    expect(feedback).toContain('A prerequisite is probably missing');
+    expect(feedback).not.toContain('A likely alternative is');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · 每 turn 上限 3：超限只观测，不再调 Laya', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-cap');
+  adapter.activeTurns.set(session.id, turn);
+  turn.toolDiagnosisCallCount = MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN;
+
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  stubLayaEnv();
+
+  try {
+    expectTemplate(await runToolFailure(adapter, turn));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(turn.toolDiagnosisCallCount).toBe(MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN + 1);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤4 · 外发内容是脱敏摘要（不含原始路径/密钥/邮箱）', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-diag-egress');
+  adapter.activeTurns.set(session.id, turn);
+
+  const sentBodies: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    sentBodies.push(String(init.body));
+    return new Response(JSON.stringify(diagnosisResponse('transient', 'none')), { status: 200 });
+  }));
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: vi.fn(async () => ({ groups: [] })),
+  };
+  stubLayaEnv();
+
+  try {
+    await runToolFailure(adapter, turn, {
+      failureText: 'ENOENT: E:\\Users\\secret\\token.txt sk-abcdefgh12345678 user@example.com',
+    });
+    expect(sentBodies).toHaveLength(1);
+    const body = sentBodies[0]!;
+    expect(body).not.toContain('sk-abcdefgh12345678');
+    expect(body).not.toContain('user@example.com');
+    expect(body).not.toContain('secret');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// 步骤 6：集成测试（真实事件链 + 真实 steer + 真实 trace 落盘）
+//
+// 与步骤 4 的差别：那批直接调私有方法，这批走 `handleAgentEvent` →
+// `recordToolFailure` → `submitSteer` 的完整路径，验证「接线本身」没断。
+// ─────────────────────────────────────────────────────────────────────────
+
+/** 构造一个能走完整 recordToolFailure 的适配器（含 gateway client 桩）。 */
+function createDiagnosisHarness(runId: string, options: {
+  fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
+  requestImpl?: (method: string, params: unknown) => Promise<unknown>;
+} = {}) {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'read a missing file', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, runId);
+  adapter.activeTurns.set(session.id, turn);
+
+  const steerCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: vi.fn(async (method: string, params: unknown) => {
+      if (method === 'chat.send') {
+        steerCalls.push({ method, params: params as Record<string, unknown> });
+        return { runId: `steer-${steerCalls.length}`, status: 'started' };
+      }
+      if (options.requestImpl) return options.requestImpl(method, params);
+      return { groups: [] };
+    }),
+  };
+
+  if (options.fetchImpl) vi.stubGlobal('fetch', vi.fn(options.fetchImpl));
+
+  // seq 必须全局单调递增：引擎侧按 run 的 seq 去重/丢弃乱序事件，
+  // 每个工具都从 1 重新计数会让第二组事件被当成 stale 静默丢弃（踩过）。
+  let eventSeq = 0;
+
+  /** 发一次「工具失败」事件（start + result），返回 result 事件之后的微任务。 */
+  const emitFailure = async (
+    index: number,
+    overrides: { name?: string; result?: string } = {},
+  ) => {
+    // toolCallId 必须全局唯一：`recordToolFailure` 按 id 幂等，
+    // 复用 id 会让第二次事件在幂等闸直接返回（踩过一次）。
+    const toolCallId = `call-${overrides.name ?? 'read'}-${index}`;
+    adapter.handleAgentEvent({
+      runId,
+      sessionKey,
+      stream: 'tool',
+      data: { toolCallId, phase: 'start', name: overrides.name ?? 'read', args: { path: 'x' } },
+    }, ++eventSeq);
+    adapter.handleAgentEvent({
+      runId,
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId,
+        phase: 'result',
+        name: overrides.name ?? 'read',
+        args: { path: 'x' },
+        result: overrides.result ?? 'ENOENT: no such file or directory',
+        isError: true,
+      },
+    }, ++eventSeq);
+    // recordToolFailure 里的 fire-and-forget 需要若干微任务才 settle。
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  return { adapter, session, store, sessionKey, turn, steerCalls, emitFailure };
+}
+
+/** 读 trace 文件的所有行（无文件 → 空数组）。 */
+function readDiagnosisTrace(file: string): Array<Record<string, unknown>> {
+  try {
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  } catch {
+    return [];
+  }
+}
+
+test('步骤6 · 开关关闭：完整事件链下判词与改动前逐字节一致，零 Laya 调用', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  vi.stubEnv('COWORK_TOOL_DIAGNOSIS', '');
+
+  const { steerCalls, emitFailure, turn } = createDiagnosisHarness('run-step6-off');
+
+  try {
+    // 连续 5 次同签名失败 → 宽轨阈值触发。
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(turn.toolDiagnosisCallCount).toBe(0);
+    // 判词由既有模板产出（不是 Laya 版本）。
+    const steer = steerCalls.find((call) => call.method === 'chat.send');
+    expect(steer).toBeDefined();
+    expect(String(steer?.params.message)).toContain('the same failure 5 times in a row');
+    expect(String(steer?.params.message)).not.toContain('A likely alternative is');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · 幂等：同一失败签名只调一次 Laya（后续失败不再诊断）', async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('missing_prerequisite', 'write_file')), {
+      status: 200,
+    }));
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-idempotent', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    // 8 次同签名失败：只有第 5 次跨过阈值并诊断一次，之后
+    // `steeredToolFailureSignature` 拦住重复提示。
+    for (let index = 1; index <= 8; index += 1) await emitFailure(index);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(turn.toolDiagnosisCallCount).toBe(1);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · 每 turn 上限：第 4 个不同签名的失败不再调 Laya', async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('transient', 'none')), { status: 200 }));
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-cap', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    // 4 个**不同**工具名 → 4 个不同签名 → 每个都能单独跨过 5 次阈值。
+    //
+    // 每次换工具要清掉 `consecutiveToolErrorCount`：它是「任意连续失败」的
+    // 硬停计数（默认 12），不清的话第 3 个工具跑到一半就会 stopSession，
+    // 根本轮不到本用例真正要验的「每 turn 诊断上限」。
+    for (const toolName of ['read', 'exec', 'write', 'edit']) {
+      turn.consecutiveToolErrorCount = 0;
+      for (let index = 1; index <= 5; index += 1) {
+        await emitFailure(index, { name: toolName });
+      }
+    }
+
+    // 前 3 个工具各诊断 1 次，第 4 个被判上限拦住。
+    expect(turn.toolDiagnosisCallCount).toBe(MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN + 1);
+    expect(fetchSpy).toHaveBeenCalledTimes(MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · Plan Mode 轮不请求 Laya（F09 纪律），且不消耗每轮配额', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  stubLayaEnv();
+
+  const { emitFailure, turn, steerCalls } = createDiagnosisHarness('run-step6-plan-mode');
+  // F09：Plan Mode 轮不请求 Laya（与 layaActiveRouter 同一道闸）。
+  turn.planMode = true;
+
+  try {
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    // 配额不被 Plan Mode 消耗：回到执行模式后仍有完整诊断能力。
+    expect(turn.toolDiagnosisCallCount).toBe(0);
+    // 判词仍是模板（行为与改动前一致）。
+    const steer = steerCalls.find((call) => call.method === 'chat.send');
+    expect(String(steer?.params.message)).not.toContain('A likely alternative is');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · Laya 判 none 时不查 tools.effective（省一次 2s 往返）', async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('unknown', 'none')), { status: 200 }));
+  const requestSpy = vi.fn(async () => ({ groups: [] }));
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-none', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+    requestImpl: requestSpy,
+  });
+
+  try {
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    // Laya 只调一次（第 5 次跨阈值）。
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(turn.toolDiagnosisCallCount).toBe(1);
+    // `none` 短路在 await 之前：tools.effective 一次都不该被调用。
+    expect(requestSpy.mock.calls.filter(([method]) => method === 'tools.effective')).toHaveLength(0);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · trace 落盘：只含 digest 与字节数，不含明文失败文本', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'laya-diag-trace-'));
+  const traceFile = path.join(dir, 'laya-tool-diagnosis.jsonl');
+  vi.stubEnv('COWORK_TOOL_DIAGNOSIS_TRACE_FILE', traceFile);
+  stubLayaEnv();
+
+  const secretText = 'ENOENT: /Users/secret/project/file.txt';
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('missing_prerequisite', 'write_file')), {
+      status: 200,
+    }));
+
+  const { emitFailure } = createDiagnosisHarness('run-step6-trace', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    for (let index = 1; index <= 5; index += 1) {
+      await emitFailure(index, { result: secretText });
+    }
+
+    const lines = readDiagnosisTrace(traceFile);
+    expect(lines.length).toBeGreaterThan(0);
+    const [entry] = lines;
+    expect(entry.status).toBe('valid');
+    expect(entry.failure_class).toBe('missing_prerequisite');
+    expect(entry.alternative_capability).toBe('write_file');
+    expect(entry.turn_call_index).toBe(1);
+    expect(typeof entry.egress_bytes).toBe('number');
+    expect(entry.egress_bytes).toBeGreaterThan(0);
+    expect(String(entry.egress_preview_digest)).toMatch(/^[0-9a-f]{16}$/);
+
+    // 明文不得进 trace 文件。
+    const raw = fs.readFileSync(traceFile, 'utf8');
+    expect(raw).not.toContain(secretText);
+    expect(raw).not.toContain('/Users/secret');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('步骤6 · 上限触发时 trace 记 skipped_reason=turn_call_cap', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'laya-diag-skip-'));
+  const traceFile = path.join(dir, 'laya-tool-diagnosis.jsonl');
+  vi.stubEnv('COWORK_TOOL_DIAGNOSIS_TRACE_FILE', traceFile);
+  stubLayaEnv();
+
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('transient', 'none')), { status: 200 }));
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-skip-trace', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    for (const toolName of ['read', 'exec', 'write', 'edit']) {
+      turn.consecutiveToolErrorCount = 0;
+      for (let index = 1; index <= 5; index += 1) {
+        await emitFailure(index, { name: toolName });
+      }
+    }
+
+    const lines = readDiagnosisTrace(traceFile);
+    const skipped = lines.filter((line) => line.status === 'skipped');
+    expect(skipped.length).toBeGreaterThan(0);
+    expect(skipped.every((line) => line.skipped_reason === 'turn_call_cap')).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

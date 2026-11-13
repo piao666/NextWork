@@ -199,6 +199,7 @@ import {
   persistBrowserScreenshot,
   resolveBrowserScreenshotTarget,
 } from './browserScreenshotPersist';
+import { type EffectiveToolInventory,resolveCapabilityTool } from './capabilityToolMatcher';
 import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
@@ -307,12 +308,7 @@ import {
   resolveDimensionForClassification,
 } from './intentModelRouting';
 import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
-import {
-  appendNativeTraceLine,
-  getNativeTraceBatch,
-  isNativeTraceEnabled,
-  setNativeTraceDir,
-} from './layaNativeTrace';
+import { appendNativeTraceLine, getNativeTraceBatch, isNativeTraceEnabled, setNativeTraceDir } from './layaNativeTrace';
 import { callSystemOneSilent } from './layaShadow/shadowClient';
 import { setShadowLedgerDir } from './layaShadow/shadowConfig';
 import { getShadowTimeoutMs } from './layaShadow/shadowConfig';
@@ -330,6 +326,16 @@ import {
   resolveL2ChainMode,
   settleShadowRaceTrace,
 } from './layaTierChain';
+import {
+  appendToolDiagnosisTraceLine,
+  buildLayaToolFailureFeedback,
+  callLayaToolDiagnosis,
+  isLayaToolDiagnosisEnabled,
+  prepareDiagnosisEgress,
+  readLayaToolDiagnosisConfig,
+  readLayaToolDiagnosisTimeoutMs,
+  toValidDiagnosis,
+} from './layaToolDiagnosis';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -1583,6 +1589,17 @@ type ActiveTurn = {
    */
   steeredToolFailureSignature?: string;
   /**
+   * 形态 B（2026-11-12）：本 turn 已发起的 Laya 工具失败诊断次数。
+   *
+   * **只用于观测与上界**（设计文档 §6.3 决策 3）：上限 3 先只记录分布，
+   * 不据此改变判词内容——超限那次仍回退到 `buildRepeatedToolFailureFeedback`，
+   * 行为正确，只是少了 playbook 与替代工具。
+   *
+   * 为什么需要上界：不同失败签名可以快速堆积（`read` → `exec` → `web_search`
+   * 各自连续 5 次），每个都触发一次 Laya 就是三次网关往返。3 是保守值。
+   */
+  toolDiagnosisCallCount: number;
+  /**
    * Reason text of a critical tool-loop intervention seen in this turn. The
    * runtime can later end such runs with its generic incomplete-turn copy, so
    * this context is needed to surface an honest error message instead.
@@ -2278,6 +2295,23 @@ export const resolveMaxIdenticalToolFailures = (): number => {
   const raw = Number(process.env.COWORK_MAX_IDENTICAL_TOOL_FAILURES);
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 5;
 };
+
+/**
+ * 形态 B：每 turn 最多几次 Laya 工具失败诊断（设计文档 §6.3 决策 3）。
+ *
+ * 3 是保守上界，**先只观测**——超限那次回退模板，行为正确，只是少了
+ * playbook 与替代工具。灰度 1～2 周后按真实分布重定。
+ */
+export const MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN = 3;
+
+/**
+ * `tools.effective` 的请求超时。
+ *
+ * 2s 而不是诊断本身的 1500ms：清单查询与 Laya 调用是**串行**的（先判定
+ * capability 才能解析工具名），但不能让清单查询把 Laya 的预算挤掉。两者
+ * 都有独立上界，总延迟最坏 3.5s——仍在「steer 送达」可接受范围内。
+ */
+const TOOL_EFFECTIVE_REQUEST_TIMEOUT_MS = 2_000;
 
 /**
  * How many times in a row the SAME CALL may be issued — same tool, byte-identical
@@ -11027,6 +11061,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       lastToolFailureCount: 0,
       lastToolArgsFailureCount: 0,
       lastToolArgsRepeatCount: 0,
+      toolDiagnosisCallCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
@@ -17950,27 +17985,230 @@ this.logAssistantModelLabel(
     // Fire-and-forget: this runs inside the tool-result handler, and the steer
     // request awaits the gateway. Blocking here would stall the very event
     // stream the run is waiting on.
-    void this.submitSteer(
+    //
+    // 形态 B（2026-11-12）：判词由 `resolveToolFailureFeedback` 产出——Laya
+    // 可用且判定合法时带 playbook 与替代工具，否则**逐字节**回退到
+    // `buildRepeatedToolFailureFeedback`。回退在方法内部完成，这里不需要分支。
+    void this.resolveToolFailureFeedback({
       sessionId,
-      buildRepeatedToolFailureFeedback(
-        toolNameRaw,
-        turn.lastToolFailureCount,
-        turn.lastToolArgsFailureCount,
-        resultText,
-      ),
-      `tool-failure-${toolCallId}`,
-    ).then(steerResult => {
-      if (!steerResult.success) {
+      turn,
+      toolName: toolNameRaw,
+      repeats: turn.lastToolFailureCount,
+      identicalCallRepeats: turn.lastToolArgsFailureCount,
+      failureText: resultText,
+    })
+      .then((feedback) => this.submitSteer(sessionId, feedback, `tool-failure-${toolCallId}`))
+      .then(steerResult => {
+        if (!steerResult.success) {
+          console.warn(
+            `[OpenClawRuntime] repeated tool failure: steer not accepted for session ${sessionId} tool ${toolNameRaw} (${steerResult.reason ?? 'unknown'}).`,
+          );
+        }
+      }).catch(error => {
         console.warn(
-          `[OpenClawRuntime] repeated tool failure: steer not accepted for session ${sessionId} tool ${toolNameRaw} (${steerResult.reason ?? 'unknown'}).`,
+          `[OpenClawRuntime] repeated tool failure: steer failed for session ${sessionId} tool ${toolNameRaw}.`,
+          error,
         );
+      });
+  }
+
+  /**
+   * 形态 B 判词合成（设计文档 §4.2 改动 2 / 2b）。
+   *
+   * **never throws**：任何异常都收敛成模板判词。这一点由三层保证——
+   *   - Laya 传输层本身 never throws（`callLayaToolDiagnosis`）；
+   *   - 严格解析把非法响应收成 `invalid`（`parseLayaToolDiagnosis`）；
+   *   - 本方法外层再包一层 try/catch，覆盖「解析通过但合成抛错」这类未知路径。
+   *
+   * **回退路径逐字节一致**：所有非 happy path 都返回
+   * `buildRepeatedToolFailureFeedback(...)` 的原始输出，参数顺序与改动前相同。
+   * 这是集成测试锁住的契约——Laya 关掉时行为必须与改动前完全一致。
+   */
+  private async resolveToolFailureFeedback(input: {
+    sessionId: string;
+    turn: ActiveTurn;
+    toolName: string;
+    repeats: number;
+    identicalCallRepeats: number;
+    failureText: string;
+  }): Promise<string> {
+    const fallback = (): string => buildRepeatedToolFailureFeedback(
+      input.toolName,
+      input.repeats,
+      input.identicalCallRepeats,
+      input.failureText,
+    );
+
+    // 开关关闭：零 Laya 调用、零 trace 写入（保持改动前行为）。
+    if (!isLayaToolDiagnosisEnabled()) return fallback();
+
+    // F09 纪律（与 `layaActiveRouter` 同口径）：Plan Mode 轮不请求 Laya。
+    //
+    // 为什么工具失败诊断也要守这条闸：Plan Mode 下被拦的恰恰是「会改动世界」
+    // 的工具，它们的失败摘要里常带目标路径与参数——外发给 Laya 判定，等于绕过
+    // F09 已经确立的「未批准落盘/执行就不外发」边界。而且 Plan Mode 轮本就该
+    // 保持原生策略、少一条外部依赖。
+    //
+    // 注意放在计数器**之前**：Plan Mode 轮不消耗每 turn 配额，避免诊断被
+    // 计划模式的几次失败额度挤掉（回到执行模式后仍需完整诊断能力）。
+    if (input.turn.planMode) return fallback();
+
+    // 每 turn 上限（§6.3 决策 3）：超限只观测，判词回退模板。
+    input.turn.toolDiagnosisCallCount += 1;
+    const turnCallIndex = input.turn.toolDiagnosisCallCount;
+    if (turnCallIndex > MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN) {
+      this.recordToolDiagnosisTraceSafely({
+        runId: input.turn.runId,
+        sessionId: input.sessionId,
+        toolName: input.toolName,
+        turnCallIndex,
+        repeats: input.repeats,
+        status: 'skipped',
+        skippedReason: 'turn_call_cap',
+        failureClass: null,
+        alternativeCapability: null,
+        alternativeToolResolved: null,
+        latencyMs: 0,
+        egressBytes: 0,
+        egressPreviewDigest: '',
+      });
+      return fallback();
+    }
+
+    // 外发前脱敏：trace 只落 digest 与字节数，明文仅进 Laya 请求体。
+    const egress = prepareDiagnosisEgress(input.failureText);
+
+    try {
+      const diagnosis = await callLayaToolDiagnosis({
+        toolName: input.toolName,
+        repeats: input.repeats,
+        failureSummary: egress.text,
+        config: readLayaToolDiagnosisConfig(),
+        timeoutMs: readLayaToolDiagnosisTimeoutMs(),
+      });
+
+      // 第二道校验：status 必须是 valid 且两个字段都在封闭集合内。
+      const valid = toValidDiagnosis(diagnosis);
+      if (!valid) {
+        this.recordToolDiagnosisTraceSafely({
+          runId: input.turn.runId,
+          sessionId: input.sessionId,
+          toolName: input.toolName,
+          turnCallIndex,
+          repeats: input.repeats,
+          status: diagnosis.status,
+          skippedReason: 'none',
+          failureClass: null,
+          alternativeCapability: null,
+          alternativeToolResolved: null,
+          latencyMs: diagnosis.latencyMs,
+          egressBytes: egress.bytes,
+          egressPreviewDigest: egress.digest,
+        });
+        return fallback();
       }
-    }).catch(error => {
-      console.warn(
-        `[OpenClawRuntime] repeated tool failure: steer failed for session ${sessionId} tool ${toolNameRaw}.`,
-        error,
+
+      // 能力 → 工具名（失败的应用层降级只影响「替代工具」这一行）。
+      //
+      // `none` 必须在**查清单之前**短路：Laya 说「没有更合适的下一步」时，
+      // `resolveCapabilityTool` 虽然也会返回 null，但那时 `tools.effective`
+      // 的 2s 往返已经白花了。`none` 是常见判定（任务本身走不下去），
+      // 每次省一跳是可观的。
+      let alternativeTool: string | null = null;
+      if (valid.alternativeCapability !== 'none') {
+        try {
+          const inventory = await this.fetchEffectiveToolInventory(input.turn);
+          alternativeTool = resolveCapabilityTool(inventory, valid.alternativeCapability, {
+            excludedToolName: input.toolName,
+          }).toolName;
+        } catch (error) {
+          // tools.effective 失败不影响 playbook —— 这是设计文档 §3.2.3 的 L2 降级。
+          console.warn('[LayaToolDiagnosis] tools.effective unavailable; omitting alternative.', error);
+          alternativeTool = null;
+        }
+      }
+
+      this.recordToolDiagnosisTraceSafely({
+        runId: input.turn.runId,
+        sessionId: input.sessionId,
+        toolName: input.toolName,
+        turnCallIndex,
+        repeats: input.repeats,
+        status: 'valid',
+        skippedReason: 'none',
+        failureClass: valid.failureClass,
+        alternativeCapability: valid.alternativeCapability,
+        alternativeToolResolved: alternativeTool,
+        latencyMs: diagnosis.latencyMs,
+        egressBytes: egress.bytes,
+        egressPreviewDigest: egress.digest,
+      });
+
+      return buildLayaToolFailureFeedback(
+        {
+          toolName: input.toolName,
+          repeats: input.repeats,
+          identicalCallRepeats: input.identicalCallRepeats,
+          failureText: input.failureText,
+        },
+        valid,
+        alternativeTool,
       );
-    });
+    } catch (error) {
+      console.warn('[LayaToolDiagnosis] diagnosis failed; keeping template.', error);
+      return fallback();
+    }
+  }
+
+  /** 拉取本会话的运行时工具清单（只读，不创建 MCP runtime）。 */
+  private async fetchEffectiveToolInventory(turn: ActiveTurn): Promise<EffectiveToolInventory | null> {
+    const client = this.requireGatewayClient();
+    const inventory = await client.request<EffectiveToolInventory>(
+      'tools.effective',
+      { sessionKey: turn.sessionKey },
+      { timeoutMs: TOOL_EFFECTIVE_REQUEST_TIMEOUT_MS },
+    );
+    // 形态校验：网关返回可能是 null / 缺 groups，调用方按「无候选」处理。
+    if (!inventory || typeof inventory !== 'object') return null;
+    return inventory;
+  }
+
+  /** trace 写盘：失败只告警，绝不影响判词生成。 */
+  private recordToolDiagnosisTraceSafely(input: {
+    runId: string;
+    sessionId: string;
+    toolName: string;
+    turnCallIndex: number;
+    repeats: number;
+    status: 'valid' | 'invalid' | 'timeout' | 'http_error' | 'not_ready' | 'skipped';
+    skippedReason: 'none' | 'turn_call_cap' | 'signature_steered' | 'gate_off';
+    failureClass: string | null;
+    alternativeCapability: string | null;
+    alternativeToolResolved: string | null;
+    latencyMs: number;
+    egressBytes: number;
+    egressPreviewDigest: string;
+  }): void {
+    try {
+      appendToolDiagnosisTraceLine({
+        run_id: input.runId,
+        ts: new Date().toISOString(),
+        session_id: input.sessionId,
+        tool_name: input.toolName,
+        turn_call_index: input.turnCallIndex,
+        repeats: input.repeats,
+        status: input.status,
+        skipped_reason: input.skippedReason,
+        failure_class: input.failureClass,
+        alternative_capability: input.alternativeCapability,
+        alternative_tool_resolved: input.alternativeToolResolved,
+        latency_ms: input.latencyMs,
+        egress_bytes: input.egressBytes,
+        egress_preview_digest: input.egressPreviewDigest,
+      });
+    } catch (error) {
+      console.warn('[LayaToolDiagnosis] trace write failed; continuing.', error);
+    }
   }
 
   /**
@@ -23085,6 +23323,7 @@ this.logAssistantModelLabel(
       lastToolFailureCount: 0,
       lastToolArgsFailureCount: 0,
       lastToolArgsRepeatCount: 0,
+      toolDiagnosisCallCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
