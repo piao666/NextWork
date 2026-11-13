@@ -168,7 +168,12 @@ if (isTestProfile) {
   }
   config.extraResources = [
     ...asArray(config.extraResources),
-    { from: layaTestKeySource, to: 'laya-test' },
+    // `to` must be the full relative DESTINATION PATH, not a directory name —
+    // a bare directory name makes electron-builder write a single stray file
+    // at resources/laya-test (51 bytes of key text), and main's reader at
+    // Resources/laya-test/New_api_key.txt finds nothing. Verified the hard
+    // way on the 20261113155949 build.
+    { from: layaTestKeySource, to: 'laya-test/New_api_key.txt' },
   ];
   console.log(`[LayaTestKey] bundled Laya test key into extraResources -> laya-test/New_api_key.txt (from ${layaTestKeySource})`);
 }
