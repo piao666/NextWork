@@ -5211,6 +5211,21 @@ const getCoworkEngineRouter = () => {
           scheduleDeferredRestart: scheduleDeferredGatewayRestart,
         });
       });
+      // 2026-11-12 cron 空产出补跑注入：无人值守 run 静默完成（模型交白卷、引擎报
+      // 成功）时 adapter 调这里把 job 原样再跑一轮。与超时重试（BUG-004）同一个
+      // runJob 入口、同一语义：同模型补跑，不换模型（换模型链路已于 11-12 整体删除）。
+      openClawRuntimeAdapter.setCronEmptyRunRetryDelegate(async jobId => {
+        try {
+          await getCronJobService().runJob(jobId);
+          console.log(
+            `[CronRunStatus] re-ran job ${jobId} after a silent empty run (same model).`,
+          );
+          return true;
+        } catch (error) {
+          console.warn(`[CronRunStatus] empty-run re-run failed for job ${jobId}:`, error);
+          return false;
+        }
+      });
     }
     coworkEngineRouter = new CoworkEngineRouter({
       getCurrentEngine: resolveCoworkAgentEngine,

@@ -7361,6 +7361,141 @@ test('chat final: a silent unattended cron run leaves one notice and stays compl
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-12 用户拍板「没出结果，补跑」：内容型任务的空产出（模型交白卷、引擎报
+// 成功）先同模型补跑一轮，补跑仍空 / 预算耗尽才落静默提示。委托走 runJob 通道
+// （与超时重试 BUG-004 同入口）；预算 1 次，真有产出的轮清零。
+// ─────────────────────────────────────────────────────────────────────────────
+const SILENT_JOB_ID = '11cdc30b-55e0-49e4-9d9d-23cd813ff70c';
+
+const driveSilentCronFinal = async (
+  adapter: OpenClawRuntimeAdapter,
+  sessionId: string,
+  runId: string,
+): Promise<void> => {
+  const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:${runId}`;
+  const turn = createActiveTurn(sessionId, sessionKey, runId);
+  adapter.sessionIdByRunId.set(runId, sessionId);
+  adapter.activeTurns.set(sessionId, turn);
+  adapter.latestTurnTokenBySession.set(sessionId, turn.turnToken);
+  adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+  await vi.advanceTimersByTimeAsync(1_000);
+};
+
+test('chat final: a silent cron run re-runs the job once before surfacing the notice', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 第一轮静默：补跑被唤起（同模型 runJob），不落静默提示，会话回 running。
+    await driveSilentCronFinal(adapter, session.id, 'run-a1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(false);
+    expect(session.status).toBe('running');
+
+    // 第二轮仍静默（补跑那轮又交白卷）：预算已花，不再补，回落静默提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-a2');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a rejected empty-run re-run falls back to the notice without spending the budget', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => false);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 受理失败（引擎没起等）：回落静默提示，预算不扣。
+    await driveSilentCronFinal(adapter, session.id, 'run-b1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+    expect(session.status).toBe('completed');
+
+    // 下一轮静默仍能补跑（预算上一轮没花出去）。
+    const reRunAccepted = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRunAccepted);
+    await driveSilentCronFinal(adapter, session.id, 'run-b2');
+    expect(reRunAccepted).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a cron run with visible output clears the empty-run retry budget', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 第一轮静默：花掉预算，补跑。
+    await driveSilentCronFinal(adapter, session.id, 'run-c1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+
+    // 第二轮真有产出：history 里有 assistant 正文，预算清零。
+    const outputRunId = 'run-c2';
+    const outputSessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:${outputRunId}`;
+    const turn = createActiveTurn(session.id, outputSessionKey, outputRunId);
+    adapter.sessionIdByRunId.set(outputRunId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: outputRunId,
+      sessionKey: outputSessionKey,
+      // chat.final 自带正文：走「有产出」的完成路径。
+      message: { role: 'assistant', content: '今天的英语口语练习来啦！' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reRun).toHaveBeenCalledTimes(1);
+
+    // 第三轮又静默：预算已清零，重新补跑而不是直接落提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-c3');
+    expect(reRun).toHaveBeenCalledTimes(2);
+    expect(reRun).toHaveBeenLastCalledWith(SILENT_JOB_ID);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 同一件事的**反面**：不是无人值守 run 的会话，零可见仍要落「空回复故障」，不能被
 // 上面那条静默出口连坐 —— 判据是会话键（`:cron:<jobId>:run:`），不是「空」本身。
 test('chat final: an empty final outside a cron run is not treated as a silent completion', async () => {
@@ -15604,6 +15739,28 @@ test('fetchSessionByKey 优先按 scheduled_task_id 归属，落空才用 attrib
   expect(session?.id).toBe('cron-session-9');
   expect(store.getSessionIdByScheduledTaskId).toHaveBeenCalledWith('job-a', 'main');
   expect(store.getSessionIdByAttributedTaskId).not.toHaveBeenCalled();
+});
+
+// 2026-11-12 渠道来回切换修复的配套口径：announce 型 job 的本地 "[定时]" 会话改为
+// 休眠保留后，「按 job 归属」不再天然只命中 attributed —— 必须显式判投递形态，
+// announce 期 attributed（用户盯着的 IM 会话，近几轮都在里面）优先，休眠壳兜底。
+// 否则运行历史弹窗会指去旧历史的休眠壳，和列表侧（findCronSessionIdByJobId）
+// 的归属分叉。
+test('fetchSessionByKey 对 announce 型 job 优先 attributed 会话，休眠的本地壳只做兜底', async () => {
+  const { persisted, store } = createCronFetchStore({
+    byScheduledTaskId: 'cron-session-9',
+    byAttributedTaskId: 'im-session-1',
+  });
+  const adapter = new OpenClawRuntimeAdapter(store as never, {});
+  adapter.channelSessionSync = {
+    resolveSession: () => null,
+    isCronJobAnnouncingToIm: () => true,
+  } as never;
+
+  const session = await adapter.fetchSessionByKey('agent:main:cron:job-a:run:run-1');
+
+  expect(session?.id).toBe(persisted.id);
+  expect(store.getSessionIdByAttributedTaskId).toHaveBeenCalledWith('job-a');
 });
 
 test('fetchSessionByKey 本地查不到归属时仍回落引擎历史', async () => {

@@ -1078,14 +1078,23 @@ export class OpenClawChannelSessionSync {
       // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
       // 所以这里不摘，这条路径就永远有这个漏。
       //
-      // 摘绑定，并回收历史上已经建出来的旧 "[定时]" 会话 —— 缓存冷时先建、
+      // 摘绑定，并回收这个 job 名下**多余的**旧 "[定时]" 会话 —— 缓存冷时先建、
       // 之后确认是 IM 播报的那些，就靠这里收尾。见 reclaimLocalCronSessions。
+      //
+      // ⚠️ 2026-11-12 起回收必须带 keep：任务在「不通知」时期攒下的正主会话**保留
+      // 休眠**，不再跟着删。删了的话，用户把通知从微信/钉钉切回「不通知」（每切换
+      // 一次都会走一遍这里），下一轮 run 的持久会话查询（resolveOrCreateCronSession
+      // 复用路径）查不到，只能新建 —— 左侧对话列表每切一次渠道就多一条记录，旧的那
+      // 条在 DB 里已死、点开 not found（1.1.1 灰度包实机：生活妙招分享来回切，旧壳
+      // 全部点不开）。休眠期间事件照旧只归 IM 会话（本分支的返回值不变），切回
+      // 「不通知」后复用路径把这条会话接回来继续写 —— 一个 job 始终只有一条对话。
+      const announceAgentId = cronKey.agentId || DEFAULT_MANAGED_AGENT_ID;
+      const newestLocalSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(cronKey.scheduledTaskId, announceAgentId)
+        : null;
       this.syncedSessionKeys.delete(cronKey.cacheKey);
       this.syncedSessionKeys.delete(sessionKey);
-      this.reclaimLocalCronSessions(
-        cronKey.scheduledTaskId,
-        cronKey.agentId || DEFAULT_MANAGED_AGENT_ID,
-      );
+      this.reclaimLocalCronSessions(cronKey.scheduledTaskId, announceAgentId, newestLocalSessionId ?? undefined);
       return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
 
@@ -1296,30 +1305,61 @@ export class OpenClawChannelSessionSync {
    * 注意与 resolveOrCreateCronSession / findExistingCronSessionId 的区别：那两条是
    * **给 run 找落点**（会新建、要服从投递路由），announce 型必须让位给 IM 会话；
    * 本条只**读**已存在的归属，两类都要认。
+   *
+   * 2026-11-12 起顺序投递感知：announce 型 job 的本地 "[定时]" 会话改为**休眠保留**
+   * （不再删除，见 resolveOrCreateCronSession 的 announce 分支），于是第 1 步
+   * （scheduled_task_id）不再天然为空 —— 不加处理的话，错误/打断对账会落进那条
+   * 休眠会话，而用户在 IM 渠道里盯着的 attributed 会话反而拿不到红叉，等于把
+   * 1111 的修复翻回去。announce 型一律 attributed 优先、休眠会话兜底；
+   * 「不通知」型维持 scheduled 优先（此时 attributed 若有也是上一段播报期的
+   * 残留，不该抢正主的归属）。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return null;
 
-    const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
-      ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
-      : null;
-    if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
-      return persistedSessionId;
-    }
+    const resolveScheduled = (): string | null => {
+      const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
+        : null;
+      if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
+        return persistedSessionId;
+      }
+      return null;
+    };
 
     // IM 播报型任务：结果落在 attributed 会话里，那条就是用户盯着的行。
-    const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
-      ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
-      : null;
-    if (!attributedSessionId) return null;
-    if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
-    return attributedSessionId;
+    const resolveAttributed = (): string | null => {
+      const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
+        ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
+        : null;
+      if (!attributedSessionId) return null;
+      if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
+      return attributedSessionId;
+    };
+
+    if (this.cronJobAnnouncesToIm(normalizedJobId)) {
+      return resolveAttributed() ?? resolveScheduled();
+    }
+    return resolveScheduled() ?? resolveAttributed();
   }
 
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();
+  }
+
+  /**
+   * job 当前是否把结果播报进 IM 会话（只读投递配置，不碰任何绑定）。
+   *
+   * 给 ChannelSessionSync 之外的归属查询用（如 adapter 的
+   * resolveLocalSessionIdForCronJob）：本地 "[定时]" 会话休眠保留后，「这个 job
+   * 的会话在哪」的答案取决于投递形态 —— announce 型看 attributed_task_id，
+   * 不通知型看 scheduled_task_id —— 两个查询口必须同一个判据，否则弹窗和列表
+   * 各指各的。缓存冷时判不出返回 false，调用方回落既有的兜底顺序。
+   */
+  isCronJobAnnouncingToIm(jobId: string): boolean {
+    return this.cronJobAnnouncesToIm(jobId.trim());
   }
 
   /**

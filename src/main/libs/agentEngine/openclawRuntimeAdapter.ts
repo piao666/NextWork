@@ -4568,6 +4568,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
   /**
+   * cron 空产出补跑预算（maybeAutoRetrySilentCronRun）：同一 job 连续静默完成时
+   * 只补跑这么多次。1 = 「补一次，还空就认」——补跑那轮模型多半会照旧判「无需
+   * 回复」，连补只烧 token 不产出；真静默任务（「有新消息才发」型）也只多挨一轮，
+   * 下个调度周期照旧。
+   */
+  private static readonly CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS = 1;
+  /**
    * 2026-11-11 定时任务诊断（会话 d53675a8）：sessions_yield 挂起等待子代理期间，
    * 引擎以「空的 chat.final」正常结束本轮是 yield 的预期产物——settle-wake 的
    * announce 轮会在全部子任务结束后唤醒本会话交付真实答案。但 empty-final 分支
@@ -4684,6 +4691,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * tryRecoverChatSendAfterAgentMissing 的注释（2026-11-10 agent-missing 恢复）。
    */
   private configRedeliveryDelegate: (() => Promise<OpenClawConfigDeliveryResult | null>) | null = null;
+
+  /**
+   * cron 空产出补跑委托（main.ts 注入，见 setCronEmptyRunRetryDelegate）。
+   * 无人值守 run 判成静默完成时先补跑一轮（同模型），预算见
+   * cronEmptyRunRetryAttempts。
+   */
+  private cronEmptyRunRetryDelegate: ((jobId: string) => Promise<boolean>) | null = null;
+
+  /**
+   * cron 空产出补跑账本：jobId → 连续空产出的**已补跑**次数。语义与超时重试的
+   * timeoutRetryAttempts 对齐——同 job 连续空产出只补 CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS
+   * 次，之后每轮空都直接落静默提示；某轮真有产出的那一刻清零（handleChatFinal 的
+   * 正常完成出口）。内存账本，跨重启丢一次预算可接受（多补跑一轮无副作用，引擎
+   * 侧幂等收 run entry）。
+   */
+  private readonly cronEmptyRunRetryAttempts = new Map<string, number>();
   /** agent-missing 恢复重投的在飞去重：并发撞同一句判词的 turn 共享一次投递。 */
   private agentConfigRedeliveryInFlight: Promise<OpenClawConfigDeliveryResult | null> | null = null;
   private readonly knownChannelSessionIds = new Set<string>();
@@ -6792,6 +6815,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.configRedeliveryDelegate = delegate;
   }
 
+  /**
+   * main.ts 注入「cron 空产出补跑」委托：无人值守 run 静默完成（模型交白卷、
+   * 引擎却报成功）时，先原样再跑一轮（同模型，`cron.run` 通道），补跑仍空才落
+   * 静默提示。与超时重试（BUG-004）走同一个 runJob 入口，语义同为「同模型补跑」
+   * ——2026-11-12 用户拍板「没出结果就补跑」。
+   *
+   * 委托返回 true = 补跑已受理（这一轮不落静默提示，新一轮马上会写内容进来）；
+   * false = 受理失败（引擎没起等），这一轮回落原有静默提示，不算补跑次数。
+   */
+  setCronEmptyRunRetryDelegate(delegate: (jobId: string) => Promise<boolean>): void {
+    this.cronEmptyRunRetryDelegate = delegate;
+  }
+
   clearChannelSessionCache(): void {
     this.configRestartImWorkloads.reset();
     if (!this.channelSessionSync) {
@@ -6998,10 +7034,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /**
    * 定时任务 job → 本地落库会话 id（就是「该 job 的结果写在哪条会话里」）。
    *
-   * 两种归属都吃，顺序有讲究：
+   * 两种归属都吃，顺序**投递感知**：
    *   1. `scheduled_task_id` —— 本地 "[定时]" 型任务，有明确 agentId 归属，最准；
    *   2. `attributed_task_id` —— IM 播报型任务，只在写侧记「最近一次播报进了哪条 IM
    *      会话」，所以只在第 1 步落空时才用，且取 updated_at 最近的那条。
+   *
+   * 2026-11-12 起第 1 步不再对 announce 型 job 天然落空（本地会话休眠保留、不再
+   * 删除），必须显式判投递形态：announce 型**先**查 attributed —— 这段时期的
+   * run 落的是 IM 会话，弹窗指去休眠的本地壳就是旧历史，口径也和列表侧
+   * （ChannelSessionSync.findCronSessionIdByJobId）分叉。channelSessionSync 没接线
+   * 或缓存冷时判不出，保持原顺序（判不出的兜底行为不变）。
    *
    * 两个方法都做了存在性检查：轻量测试替身只实现 store 的一部分，缺方法就跳过
    * 这一级（与 reclaimLocalCronSessions 同一套防御写法）。
@@ -7013,20 +7055,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const store = this.store as Partial<CoworkStore> | undefined;
     if (!store) return null;
 
-    if (typeof store.getSessionIdByScheduledTaskId === 'function') {
+    const resolveByTask = (): string | null => {
+      if (typeof store.getSessionIdByScheduledTaskId !== 'function') return null;
       // 空串交给 store 内部归一成 AgentId.Main，与它自己的 normalize 口径一致。
-      const byTask = store.getSessionIdByScheduledTaskId(
-        scheduledTaskId,
-        agentId?.trim() || '',
-      );
-      if (byTask) return byTask;
-    }
-
-    if (typeof store.getSessionIdByAttributedTaskId === 'function') {
+      return store.getSessionIdByScheduledTaskId(scheduledTaskId, agentId?.trim() || '');
+    };
+    const resolveByAttribution = (): string | null => {
+      if (typeof store.getSessionIdByAttributedTaskId !== 'function') return null;
       return store.getSessionIdByAttributedTaskId(scheduledTaskId);
-    }
+    };
 
-    return null;
+    const announcing = (
+      this.channelSessionSync as { isCronJobAnnouncingToIm?: (jobId: string) => boolean } | null
+    )?.isCronJobAnnouncingToIm?.(scheduledTaskId) ?? false;
+    if (announcing) {
+      return resolveByAttribution() ?? resolveByTask();
+    }
+    return resolveByTask() ?? resolveByAttribution();
   }
 
   /**
@@ -14960,6 +15005,79 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * cron 无人值守 run 判成静默完成（模型交白卷、引擎报成功）→ 同模型原样补跑一轮。
+   *
+   * 2026-11-12 用户拍板（灰度包「英语学习」报障，大白话原话「没出结果，补跑啊？」）：
+   * 内容型任务每轮都该有产出，空产出大概率是模型当轮把「没有新内容」误套到了内容
+   * 任务上——静默提示只做事后解说，补跑一轮才是对症处置。补跑走的是
+   * cronEmptyRunRetryDelegate → main.ts 的 runJob（与超时重试 BUG-004 同一入口、
+   * 同语义：**不换模型**，2026-11-12 换模型链路已整体删除）。
+   *
+   * 预算（CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS = 1）：连续空产出只补 1 次。补跑那轮
+   * 还空（模型铁了心不干活）就别无限刷——落静默提示、等下个调度周期。某轮真有产出
+   * 时账本清零（handleChatFinal 尾部，与 timeoutRetryAttempts 的成功清零同构）。
+   *
+   * 返回 true = 已受理补跑（调用方不落静默提示；新一轮 started/final 会自己写内容
+   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败），
+   * 调用方回落原有静默提示。受理失败不扣预算——引擎没起时 runJob 抛错，这一轮空
+   * 产出还没被「补跑过」，下次该照样有机会。
+   */
+  private maybeAutoRetrySilentCronRun(sessionId: string, sessionKey: string, runId?: string): boolean {
+    const delegate = this.cronEmptyRunRetryDelegate;
+    if (!delegate) return false;
+    const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
+    if (!jobId) return false;
+
+    const attempts = this.cronEmptyRunRetryAttempts.get(jobId) ?? 0;
+    if (attempts >= OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS) {
+      console.debug(
+        '[OpenClawRuntime] silent cron run retry budget already spent; surfacing the notice as before.',
+        `jobId=${jobId}`,
+        `runId=${runId ?? 'unknown'}`,
+        `attempts=${attempts}`,
+      );
+      return false;
+    }
+
+    const attempt = attempts + 1;
+    this.cronEmptyRunRetryAttempts.set(jobId, attempt);
+    // 会话置回 running：补跑轮的 started 事件未必到得了（归属解析/事件竞态都有
+    // 先例），别让侧边栏在「已完成→running」之间闪一个错误中间态。补跑失败时
+    // surfaceSilentCronCompletion 那条出口自己会把状态收回 completed。
+    this.store.updateSession(sessionId, { status: 'running' });
+    console.log(
+      '[OpenClawRuntime] a silent unattended cron run produced nothing; re-running the job on the same model.',
+      `sessionId=${sessionId}`,
+      `jobId=${jobId}`,
+      `runId=${runId ?? 'unknown'}`,
+      `attempt=${attempt}/${OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS}`,
+    );
+    void delegate(jobId).then(accepted => {
+      if (!accepted) {
+        console.warn(
+          '[OpenClawRuntime] silent cron run re-run was not accepted by the job service; falling back to the silent-completion notice.',
+          `sessionId=${sessionId}`,
+          `jobId=${jobId}`,
+        );
+        // 受理失败：不扣预算（这笔没花出去），这一轮回落静默提示。
+        this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+        if (this.store.getSession(sessionId)) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
+        }
+      }
+    }).catch(error => {
+      console.warn('[OpenClawRuntime] silent cron run re-run delegate threw:', jobId, error);
+      this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+      if (this.store.getSession(sessionId)) {
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
+      }
+    });
+    return true;
+  }
+
+  /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY）→ 往会话里补一句说明。
    *
    * 为什么要有这条（2026-10-16 客户机诊断包
@@ -18563,11 +18681,21 @@ this.logAssistantModelLabel(
         if (!this.isPrewarmTurnActive(turn)) {
           this.store.updateSession(sessionId, { status: 'completed' });
           this.emit('complete', sessionId, payload.runId ?? turn.runId);
-          // 2026-10-19 用户拍板「现在修，界面留痕」：静默仍然静默（状态照旧是
-          // completed、不进错误链路），但别再让绿色「已完成」孤零零地对着空白正文。
-          // 落点写在结算之后，与另外两条 cron 补录出口（settleCronRunWithoutOutput /
-          // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
-          this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
+          // 2026-11-12 用户拍板「没出结果，补跑」：内容型任务（每轮都该有产出）的
+          // 空产出大概率是模型当轮误判「无需回复」——静默提示对它是事后解说，补跑
+          // 一轮（同模型，复用超时重试的 runJob 通道）才是对症处置。预算语义与超时
+          // 重试对齐：连续空产出只补 1 次，补跑仍空 / 预算已耗尽才走 10-19 那条
+          // 「界面留痕」的静默提示；某轮真有产出时账本清零（见 handleChatFinal 尾部）。
+          // 委托未接线（测试替身）/ jobId 解析不出时保持原行为，不补也不挡提示。
+          // 注意不在这里 return：后面的 cleanupSessionTurn/resolveTurn 对补跑轮同样
+          // 必需——旧 turn 不清，新一轮的事件会被 stale turn 的 token 闸挡掉。
+          if (!this.maybeAutoRetrySilentCronRun(sessionId, turn.sessionKey, payload.runId ?? turn.runId)) {
+            // 2026-10-19 用户拍板「现在修，界面留痕」：静默仍然静默（状态照旧是
+            // completed、不进错误链路），但别再让绿色「已完成」孤零零地对着空白正文。
+            // 落点写在结算之后，与另外两条 cron 补录出口（settleCronRunWithoutOutput /
+            // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
+            this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
+          }
         }
         this.cleanupSessionTurn(sessionId);
         this.resolveTurn(sessionId);
@@ -18697,6 +18825,22 @@ this.logAssistantModelLabel(
     // Managed sessions keep local tool messages as the source of truth, but the
     // final assistant text should still be corrected from chat.history because
     // streaming merge heuristics can lose repeated boundary characters.
+    // 走到这里 = 非错误、非工具续跑、final 带可见文本 —— 无人值守 cron run 真有产出的
+    // 那一刻。空产出补跑账本在此清零（语义同超时重试的成功清零）：下一次空产出
+    // 重新从满预算开始，连续静默的「补一次就认」只约束同一串空轮。
+    if (
+      isUnattendedCronRunSessionKey(turn.sessionKey)
+      && (finalText.trim() || turn.currentText.trim() || turn.currentAssistantSegmentText.trim())
+    ) {
+      const succeededJobId = parseUnattendedCronRunSessionKey(turn.sessionKey)?.jobId;
+      if (succeededJobId && this.cronEmptyRunRetryAttempts.delete(succeededJobId)) {
+        console.debug(
+          '[OpenClawRuntime] cron run produced output; cleared the empty-run retry budget.',
+          `jobId=${succeededJobId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+      }
+    }
     if (isManagedSessionKey(turn.sessionKey)) {
       await this.syncFinalAssistantWithHistory(sessionId, turn);
     } else {
