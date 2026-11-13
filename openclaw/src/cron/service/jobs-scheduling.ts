@@ -68,6 +68,49 @@ export function resolveJobLastRunStatus(job: Pick<CronJob, "state">) {
   return job.state.lastRunStatus ?? job.state.lastStatus;
 }
 
+/** Resolves when the last recorded run ended (start + duration), if computable. */
+export function resolveJobLastRunEndedAtMs(
+  job: Pick<CronJob, "state">,
+): number | undefined {
+  const lastRunAtMs = job.state.lastRunAtMs;
+  if (!isFiniteTimestamp(lastRunAtMs)) {
+    return undefined;
+  }
+  const lastDurationMs = job.state.lastDurationMs;
+  if (!isFiniteTimestamp(lastDurationMs)) {
+    return undefined;
+  }
+  return lastRunAtMs + Math.max(0, lastDurationMs);
+}
+
+/**
+ * Whether the last recorded run's execution window covered the given slot.
+ * A run that started before a slot and ended after it was executing while
+ * that occurrence was due, so the occurrence was already served by that run:
+ * re-firing the slot would deliver the same occurrence twice (2026-11-13,
+ * job cdfeca07: a startup catch-up started the Friday 17:30 run at 17:28,
+ * the 29.4-minute ok run spanned the 17:30 slot, and the slot-consumed check
+ * — keyed on the run *start* timestamp only — judged the slot unconsumed and
+ * re-fired the job three seconds after the run ended).
+ *
+ * Callers gate this on the run being "ok"/"skipped"; a failed run never
+ * consumes its slot, so its window must not suppress a re-fire.
+ */
+export function lastRunCoveredSlotAtMs(
+  job: Pick<CronJob, "state">,
+  slotAtMs: number,
+): boolean {
+  const lastRunAtMs = job.state.lastRunAtMs;
+  if (!isFiniteTimestamp(lastRunAtMs)) {
+    return false;
+  }
+  if (lastRunAtMs >= slotAtMs) {
+    return true;
+  }
+  const lastRunEndedAtMs = resolveJobLastRunEndedAtMs(job);
+  return lastRunEndedAtMs !== undefined && lastRunEndedAtMs >= slotAtMs;
+}
+
 /** Resolves the retry backoff delay for a one-based consecutive error count. */
 export function errorBackoffMs(
   consecutiveErrors: number,
@@ -629,6 +672,7 @@ export type CronMaintenanceOptions = {
 function isExpiredCronScheduleRepairCandidate(job: CronJob, nowMs: number): boolean {
   const nextRunAtMs = job.state.nextRunAtMs;
   const backoffUntilMs = resolveJobErrorBackoffUntilMs(job, DEFAULT_ERROR_BACKOFF_SCHEDULE_MS);
+  const lastRunStatus = resolveJobLastRunStatus(job);
   return (
     hasScheduledNextRunAtMs(nextRunAtMs) &&
     nowMs >= nextRunAtMs &&
@@ -636,6 +680,10 @@ function isExpiredCronScheduleRepairCandidate(job: CronJob, nowMs: number): bool
     job.state.startupCatchupAtMs !== nextRunAtMs &&
     job.state.forcePreservedNextRunAtMs !== nextRunAtMs &&
     ((isFiniteTimestamp(job.state.lastRunAtMs) && job.state.lastRunAtMs >= nextRunAtMs) ||
+      // An ok/skipped run whose execution window covered the expired slot also
+      // consumed it; the slot is safely repairable rather than replayable.
+      ((lastRunStatus === "ok" || lastRunStatus === "skipped") &&
+        lastRunCoveredSlotAtMs(job, nextRunAtMs)) ||
       (backoffUntilMs !== undefined && nowMs < backoffUntilMs && nextRunAtMs < backoffUntilMs))
   );
 }

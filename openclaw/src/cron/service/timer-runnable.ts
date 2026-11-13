@@ -5,6 +5,8 @@ import {
   hasActiveCronRun,
   hasScheduledNextRunAtMs,
   isJobEnabled,
+  lastRunCoveredSlotAtMs,
+  resolveJobLastRunEndedAtMs,
   resolveJobLastRunStatus,
 } from "./jobs-scheduling.js";
 import type { CronServiceState } from "./state.js";
@@ -31,6 +33,16 @@ export function hasMissedCronSlotSinceLastRun(job: CronJob, nowMs: number): bool
     typeof previousRunAtMs !== "number" ||
     !Number.isFinite(previousRunAtMs) ||
     previousRunAtMs <= lastRunAtMs
+  ) {
+    return false;
+  }
+  // A slot that fell inside the last ok/skipped run's execution window was
+  // served by that run (it was executing while the occurrence was due), so it
+  // is not a missed occurrence worth replaying after a restart.
+  const lastRunStatus = resolveJobLastRunStatus(job);
+  if (
+    (lastRunStatus === "ok" || lastRunStatus === "skipped") &&
+    lastRunCoveredSlotAtMs(job, previousRunAtMs)
   ) {
     return false;
   }
@@ -108,7 +120,6 @@ export function isRunnableJob(params: {
   // the whole 41-minute retry chain). The retry side needs no gate either: its
   // timestamp is always run-end plus backoff, so it can never fire early.
   if (hasScheduledNextRunAtMs(next) && nowMs >= next) {
-    const lastRunAtMs = job.state.lastRunAtMs;
     // A slot at or before the last run start was already consumed by that run.
     // Re-firing it would deliver the same occurrence twice (live duplicate
     // delivery 2026-09-27); the retry for a failed run is expressed by a newer
@@ -117,11 +128,16 @@ export function isRunnableJob(params: {
     // *newer* slot that came due by restart time. A failed run never consumes
     // its slot: if the retry timestamp is lost, the natural slot must still be
     // able to fire rather than leaving the job parked forever.
+    // A run that *started before* the slot but was still executing when the
+    // slot came due covered that occurrence too (startup catch-up runs start
+    // early; a long ok run then spans its own natural slot — 2026-11-13 job
+    // cdfeca07 re-fired 3s after a 29.4-minute run ended). Keying consumption
+    // on the run start alone re-fires the covered slot, so the execution
+    // window (start + lastDurationMs) counts as consumed for ok/skipped runs.
+    const lastRunAtMs = job.state.lastRunAtMs;
     const alreadyCompletedDueSlot =
       (lastRunStatus === "ok" || lastRunStatus === "skipped") &&
-      typeof lastRunAtMs === "number" &&
-      Number.isFinite(lastRunAtMs) &&
-      lastRunAtMs >= next;
+      lastRunCoveredSlotAtMs(job, next);
     if (!alreadyCompletedDueSlot) {
       return true;
     }
@@ -134,7 +150,24 @@ export function isRunnableJob(params: {
     } catch {
       return false;
     }
-    return typeof latestRunAtMs === "number" && latestRunAtMs > lastRunAtMs;
+    if (
+      typeof latestRunAtMs !== "number" ||
+      typeof lastRunAtMs !== "number" ||
+      latestRunAtMs <= lastRunAtMs
+    ) {
+      return false;
+    }
+    // The previous slot may sit inside the last ok/skipped run's execution
+    // window; it was served by that run and is not a missed occurrence.
+    const lastRunEndedAtMs = resolveJobLastRunEndedAtMs(job);
+    if (
+      (lastRunStatus === "ok" || lastRunStatus === "skipped") &&
+      lastRunEndedAtMs !== undefined &&
+      latestRunAtMs <= lastRunEndedAtMs
+    ) {
+      return false;
+    }
+    return true;
   }
   if (!params.allowCronMissedRunByLastRun || job.schedule.kind !== "cron") {
     return false;
