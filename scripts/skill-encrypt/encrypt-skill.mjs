@@ -119,7 +119,7 @@ function cmdEncrypt(args) {
   if (!fs.existsSync(skillFile)) fail(`SKILL.md not found under ${dir}`);
   const plain = fs.readFileSync(skillFile);
   if (plain.length === 0) fail("SKILL.md is empty");
-  if (isSeal(plain)) fail(`${skillFile} is already an OCENC1 seal");
+  if (isSeal(plain)) fail(`${skillFile} is already an OCENC1 seal`);
   const sealed = seal(plain, dirName, key, kid);
   copyTreeExceptSkillMd(dir, out);
   fs.writeFileSync(path.join(out, "SKILL.md"), sealed);
