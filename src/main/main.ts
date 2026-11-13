@@ -11602,6 +11602,10 @@ if (!gotTheLock) {
   registerSkillHandlers({
     getSkillManager,
     getSkillStoreUrl,
+    // 11-12 技能加密列表过滤:登录态带 token 调技能市场列表,服务端据此过滤加密
+    // 技能(未授权用户看不到);未登录返回空串(不带 Authorization,服务端静默
+    // 返回仅明文技能,不报错——服务端对接文档 2026-11-13 上线口径)。
+    getAuthorizationToken: () => getAuthTokens()?.accessToken?.trim() ?? '',
     getOpenClawRuntimeRoot: () => getOpenClawEngineManager().getRuntimeRoot(),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
   });

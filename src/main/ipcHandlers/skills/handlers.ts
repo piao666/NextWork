@@ -7,6 +7,8 @@ import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillM
 export interface SkillHandlerDeps {
   getSkillManager: () => SkillManager;
   getSkillStoreUrl: () => string;
+  /** 11-12 技能加密列表过滤:登录态 token(getAuthTokens().accessToken),未登录返回空串。 */
+  getAuthorizationToken: () => string;
   /** 11-12 §4.5:重置密钥后立即重物化 openclaw 运行时内置技能所需的 runtimeRoot 来源。 */
   getOpenClawRuntimeRoot: () => string | null;
   getOpenClawRuntimeAdapter: () => {
@@ -23,7 +25,7 @@ export interface SkillHandlerDeps {
 }
 
 export function registerSkillHandlers(deps: SkillHandlerDeps): void {
-  const { getSkillManager, getSkillStoreUrl, getOpenClawRuntimeRoot, getOpenClawRuntimeAdapter } = deps;
+  const { getSkillManager, getSkillStoreUrl, getAuthorizationToken, getOpenClawRuntimeRoot, getOpenClawRuntimeAdapter } = deps;
 
   ipcMain.handle('skills:list', () => {
     try {
@@ -210,7 +212,15 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     try {
       const https = await import('https');
       const data = await new Promise<string>((resolve, reject) => {
-        const req = https.get(url, { timeout: 10000 }, (res) => {
+        // 11-12 技能加密列表过滤:登录态带 Authorization 头,服务端据此判定
+        // 用户授权(平台级∪企业∪个人)并过滤加密技能;未登录不带(服务端
+        // 静默返回仅明文技能,不报错)。
+        const headers: Record<string, string> = {};
+        const authToken = getAuthorizationToken();
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        const req = https.get(url, { timeout: 10000, headers }, (res) => {
           if (res.statusCode !== 200) {
             reject(new Error(`HTTP ${res.statusCode}`));
             res.resume();
