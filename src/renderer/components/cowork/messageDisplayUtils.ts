@@ -272,6 +272,26 @@ const getCommandSemanticActivityText = (
   return getSemanticStepText('task', target ?? safeExecutable, state);
 };
 
+const SHELL_COMMAND_DESCRIPTION_MAX_CHARS = 80;
+
+/**
+ * 模型调 shell 类工具时自己附带的白话说明（exec 工具的 description 参数，
+ * 如「检查 Node.js 版本」）。步骤行直接展示它而不是裸命令——裸命令对办公
+ * 用户是噪音；命令本体仍留在点开后的步骤详情里，一步之遥。抄自上游
+ * LobsterAI e782e174（getShellCommandDescription）。非 shell 工具的
+ * description 参数另有含义，不读。
+ */
+export const getShellCommandDescription = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | null => {
+  if (!isBashLikeToolName(rawToolName) || !toolInput) return null;
+  const description = toTrimmedString(toolInput.description);
+  return description
+    ? truncatePreview(description.replace(/\s+/g, ' '), SHELL_COMMAND_DESCRIPTION_MAX_CHARS)
+    : null;
+};
+
 export const getToolActivityText = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
@@ -303,6 +323,20 @@ export const getToolActivityText = (
   } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
     return getSemanticStepText('edit', target, state);
   } else if (isBashLikeToolName(rawToolName)) {
+    // 模型自己写的白话说明优先于命令正则猜语义：它是模型写的完整句子，最贴近
+    // 「这步在干什么」。上游对三种状态都直接显示说明（状态信号靠行上的红点与
+    // shimmer），本地红点已撤、失败语义靠行文案表达，所以 running/failed 各补
+    // 一层状态前缀，completed 与上游一致裸显说明。
+    const commandDescription = getShellCommandDescription(rawToolName, toolInput);
+    if (commandDescription) {
+      if (state === 'running') {
+        return i18nService.t('coworkActivityStepDescriptionRunning').replace('{target}', commandDescription);
+      }
+      if (state === 'failed') {
+        return i18nService.t('coworkActivityStepDescriptionFailed').replace('{target}', commandDescription);
+      }
+      return commandDescription;
+    }
     const command = toolInput
       ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
       : '';
@@ -2577,11 +2611,19 @@ export const getActivityGroupStatusIcon = (items: ConsolidatedItem[]): string | 
 
 export type ActivityStepDisplay = { name: string; summary: string | null };
 
-/** Compact one-line row label for a tool step; file tools show just the basename. */
+/**
+ * Compact one-line row label for a tool step; file tools show just the
+ * basename, and a described shell call reads as its summary alone（抄自上游
+ * LobsterAI：模型给了 description 就只显说明，不带工具名）.
+ */
 export const getToolStepDisplay = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): ActivityStepDisplay => {
+  const commandDescription = getShellCommandDescription(rawToolName, toolInput);
+  if (commandDescription) {
+    return { name: commandDescription, summary: null };
+  }
   const name = getToolDisplayName(rawToolName);
   let summary = getToolInputSummary(rawToolName, toolInput);
   if (summary) {
@@ -2638,15 +2680,18 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
     if (normalized === 'sessionsspawn') {
       return i18nService.t('coworkActivityLiveSpawnSubagent');
     }
-    const { summary } = getToolStepDisplay(toolName, item.group.toolUse.metadata?.toolInput);
+    const toolInput = item.group.toolUse.metadata?.toolInput;
+    // shell 步骤永远不在这里点名裸命令；命令本体在详情里（抄自上游 LobsterAI）。
+    if (isBashLikeToolName(toolName)) {
+      return getShellCommandDescription(toolName, toolInput)
+        ?? i18nService.t('coworkActivityLiveCommandGeneric');
+    }
+    const { summary } = getToolStepDisplay(toolName, toolInput);
     const verb = (templateKey: string, genericKey: string): string => (
       summary
         ? i18nService.t(templateKey).replace('{target}', summary)
         : i18nService.t(genericKey)
     );
-    if (isBashLikeToolName(toolName)) {
-      return verb('coworkActivityLiveCommand', 'coworkActivityLiveCommandGeneric');
-    }
     if (READ_TOOL_NAMES.has(normalized)) {
       return verb('coworkActivityLiveRead', 'coworkActivityLiveReadGeneric');
     }

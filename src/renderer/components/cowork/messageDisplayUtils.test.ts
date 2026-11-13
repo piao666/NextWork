@@ -15,6 +15,8 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityRepeatKey,
+  getActivityStepDisplay,
+  getShellCommandDescription,
   getStreamingActivityStatusText,
   getToolActivityDetail,
   getToolActivityText,
@@ -742,9 +744,59 @@ test('runId anchor with a normal drift still anchors by key', () => {
   expect(sliced.map(m => m.id)).toEqual([messages[3].id, messages[4].id, messages[5].id]);
 });
 
+// ── 2026-11-13 上游 e782e174 移植：shell 命令白话说明（exec 的 description 参数）──
+
+// 说明被去首尾空白、换行折叠为单空格、80 字符截断；非字符串/空串/非 shell 工具
+// 一律不读（其他工具的 description 另有含义）。
+test('shell command description is trimmed, single-line, and only read for shell tools', () => {
+  expect(getShellCommandDescription('exec', { command: 'ls', description: '  列出\n 工作目录   文件 ' }))
+    .toBe('列出 工作目录 文件');
+  expect(getShellCommandDescription('bash', { command: 'ls', description: 'x'.repeat(200) }))
+    .toHaveLength(80);
+  expect(getShellCommandDescription('exec', { command: 'ls', description: '   ' })).toBeNull();
+  expect(getShellCommandDescription('exec', { command: 'ls', description: 42 })).toBeNull();
+  expect(getShellCommandDescription('exec', { command: 'ls' })).toBeNull();
+  expect(getShellCommandDescription('exec', undefined)).toBeNull();
+  expect(getShellCommandDescription('task', { description: 'Explore the repo' })).toBeNull();
+});
+
+// 行文案优先用模型自己写的说明：completed 裸显（与上游一致），running/failed 补
+// 状态前缀/后缀（本地红点与 shimmer 已撤，状态信号靠行文案表达）。没给说明的
+// 步骤照旧走命令正则猜语义。
+test('described shell activity rows show the model summary with state signals', () => {
+  expect(getToolActivityText('exec', { command: 'node -v', description: '检查 Node.js 版本' }, 'completed'))
+    .toBe('检查 Node.js 版本');
+  expect(getToolActivityText('exec', { command: 'node -v', description: '检查 Node.js 版本' }, 'running'))
+    .toBe('正在执行：检查 Node.js 版本');
+  expect(getToolActivityText('Bash', { command: 'node -v', description: '检查 Node.js 版本' }, 'failed'))
+    .toBe('检查 Node.js 版本（执行失败）');
+  expect(getToolActivityText('exec', { command: 'npm run build' }, 'completed'))
+    .toBe('已完成构建');
+});
+
+// 带 description 的 shell 步骤行标签只显说明本身，不带工具名、不带命令摘要。
+test('activity step display reads a described shell step as its summary alone', () => {
+  expect(getActivityStepDisplay(execToolGroup('tool-3', 'node -v', { description: '检查 Node.js 版本' })))
+    .toEqual({ name: '检查 Node.js 版本', summary: null });
+});
+
+// live 组头（getCurrentActionText 的 bash 分支）只显说明或泛化文案，不显裸命令。
+test('activity current action text shows the described summary for shell steps', () => {
+  expect(getActivityCurrentActionText(execToolGroup('tool-2', 'npm run build', { description: '构建项目' })))
+    .toBe('构建项目');
+  expect(getActivityCurrentActionText(execToolGroup('tool-2', 'npm run build')))
+    .toBe('正在执行命令…');
+});
+
+// 单命令组的折叠组头走行文案（completed 态），带说明时同样只显说明。
+test('described single-command groups show the model summary as the header label', () => {
+  expect(getActivityGroupHeaderLabel([execToolGroup('exec-1', 'node -v', { description: '检查 Node.js 版本' })]))
+    .toBe('检查 Node.js 版本');
+});
+
 // ── 2026-11-06 渲染层修复回归（测试公司内部模型会话 10c9cb10 定案）──────────────
 
-const execToolGroup = (id: string, command: string) => ({
+const execToolGroup = (id: string, command: string, toolInputExtra?: Record<string, unknown>) => ({
   type: 'tool_group' as const,
   group: {
     type: 'tool_group' as const,
@@ -753,7 +805,7 @@ const execToolGroup = (id: string, command: string) => ({
       type: 'tool_use' as const,
       content: '',
       timestamp: 1,
-      metadata: { toolName: 'exec', toolUseId: id, toolInput: { command } },
+      metadata: { toolName: 'exec', toolUseId: id, toolInput: { command, ...toolInputExtra } },
     },
     toolResult: {
       id: `${id}-result`,
