@@ -3795,13 +3795,13 @@ const reconcileChannelAccountsWithConfig = async (options: {
     return { satisfied: true, detail: 'rpc client unavailable' };
   }
 
-  let runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
-  try {
+  const readRuntimeAccounts = async (): Promise<Map<string, Array<Record<string, unknown>>>> => {
     const status = await client.request<{ channelAccounts?: Record<string, unknown> }>(
       'channels.status',
       // Mirror the imGatewayManager probe shape (params carry probe:false).
       { probe: false, timeoutMs: 2000 },
     );
+    const runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
     const channelAccounts = asChannelPlainRecord(status?.channelAccounts);
     if (channelAccounts) {
       for (const [channel, accountsValue] of Object.entries(channelAccounts)) {
@@ -3811,6 +3811,12 @@ const reconcileChannelAccountsWithConfig = async (options: {
         runtimeAccounts.set(channel, snapshots);
       }
     }
+    return runtimeAccounts;
+  };
+
+  let runtimeAccounts: Map<string, Array<Record<string, unknown>>>;
+  try {
+    runtimeAccounts = await readRuntimeAccounts();
   } catch (error) {
     console.warn('[ChannelReconcile] channels.status probe failed — keeping no-restart behavior:', error);
     return { satisfied: true, detail: 'channels.status unavailable' };
@@ -3827,12 +3833,28 @@ const reconcileChannelAccountsWithConfig = async (options: {
   }
 
   const failed: string[] = [];
+  // 2026-11-12 补丁（A 腿）：channels.start 不抛错 ≠ 账号起来了。引擎侧
+  // startChannel 在 linkState 探测不过（not-linked/unknown）或启动任务被静默跳过
+  // 时，RPC 照常 ack，只是 payload.started=false；此前只按「不抛错」判 satisfied，
+  // 把本该落地的硬重启掐掉了（1112 事故：16:11 对账 acked，钉钉账号实际从未
+  // startAccount，17:30 cron 投递全灭）。现在两级校验：
+  //   ① channels.start 响应必须 started===true；
+  //   ② 全部 start 后回读 channels.status，复核每个账号 running===true。
+  // 任何一级不过 → satisfied=false → 放行硬重启（fail-closed）。
+  const notRunning: string[] = [];
   for (const demand of down) {
     try {
-      await client.request('channels.start', {
-        channel: demand.channel,
-        accountId: demand.accountId,
-      });
+      const result = await client.request<{ started?: unknown }>(
+        'channels.start',
+        { channel: demand.channel, accountId: demand.accountId },
+      );
+      if (result?.started !== true) {
+        notRunning.push(`${demand.channel}/${demand.accountId}: started=${String(result?.started)}`);
+        console.warn(
+          `[ChannelReconcile] channels.start acked but started=${String(result?.started)} for ${demand.channel}/${demand.accountId}`,
+        );
+        continue;
+      }
       console.log(`[ChannelReconcile] channels.start acked: ${demand.channel}/${demand.accountId}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -3840,8 +3862,28 @@ const reconcileChannelAccountsWithConfig = async (options: {
       console.warn(`[ChannelReconcile] channels.start failed for ${demand.channel}/${demand.accountId}:`, error);
     }
   }
-  if (failed.length > 0) {
-    return { satisfied: false, detail: `channels.start failed — ${failed.join('; ')}` };
+  // ② 回读复核：start acked 只代表「启动请求被受理」；running 标志由引擎在账号
+  // 真实接管后写入，linkState unknown / 启动异常都会在此现形。
+  if (failed.length === 0 && notRunning.length === 0) {
+    try {
+      const recheckAccounts = await readRuntimeAccounts();
+      for (const demand of down) {
+        const snapshots = recheckAccounts.get(demand.channel) ?? [];
+        const snapshot = snapshots.find((entry) => entry.accountId === demand.accountId);
+        if (!snapshot || snapshot.running !== true) {
+          notRunning.push(`${demand.channel}/${demand.accountId}: running !== true after channels.start`);
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notRunning.push(`channels.status recheck failed: ${message}`);
+    }
+  }
+  if (failed.length > 0 || notRunning.length > 0) {
+    const parts: string[] = [];
+    if (failed.length > 0) parts.push(`channels.start failed — ${failed.join('; ')}`);
+    if (notRunning.length > 0) parts.push(`account not running — ${notRunning.join('; ')}`);
+    return { satisfied: false, detail: parts.join(' | ') };
   }
   return {
     satisfied: true,
@@ -3939,8 +3981,15 @@ let pendingSelfRestartReevaluation: PendingSelfRestartReevaluation | null = null
 const selfRestartSatisfiesSync = (
   options: SyncOpenClawConfigOptions,
   secretEnvVarsChanged: boolean,
+  // 2026-11-12 补丁（B 腿）：SKIP env 脱节只能靠换进程解决，进程内自重启
+  // （SIGUSR1，OPENCLAW_NO_RESPAWN）继承原 env、洗不掉 SKIP 标志——它满足不了
+  // 这类诉求，必须 requiresRespawn。
+  channelSkipEnvStale = false,
 ): boolean => {
   if (secretEnvVarsChanged) {
+    return false;
+  }
+  if (channelSkipEnvStale) {
     return false;
   }
   if (options.restartGatewayIfRunning === true) {
@@ -4090,15 +4139,23 @@ const _syncOpenClawConfigImpl = async (
     && options.expectedImpact === OpenClawConfigImpact.Restart;
   const syncRestartImpact =
     syncResult.restartImpact === OpenClawConfigImpact.Restart;
+  // 2026-11-12 补丁（B 腿）：登出态 spawn 的网关进程带着 OPENCLAW_SKIP_CHANNELS=1
+  // （enabledChannels=none）。重登后配置恢复了非 lazy 渠道账号，但 SKIP 标志烧在
+  // 进程 env 里：config.set 热送达 / SIGUSR1 进程内重启（OPENCLAW_NO_RESPAWN）都
+  // 洗不掉它，渠道账号永远起不来，cron 投递静默全灭（1112 事故：钉钉 17:30 轮
+  // run 成功、投递死在 clientId 缺失，运行历史仍显示成功）。SKIP env 脱节时唯一
+  // 可靠的恢复手段就是换进程重新 spawn（重建 env）。
+  const channelSkipEnvStale = getOpenClawEngineManager().gatewayChannelEnvStale();
   const needsHardRestart =
     secretEnvVarsChanged ||
     syncResult.bindingsChanged === true ||
     syncRestartImpact ||
     expectedRestartImpact ||
+    channelSkipEnvStale ||
     options.restartGatewayIfRunning === true;
 
   console.log(
-    `${D()} needsHardRestart=${needsHardRestart} (envChanged=${secretEnvVarsChanged} bindingsChanged=${!!syncResult.bindingsChanged} configChanged=${syncResult.changed} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} expectedRestart=${expectedRestartImpact} restartFlag=${!!options.restartGatewayIfRunning})`,
+    `${D()} needsHardRestart=${needsHardRestart} (envChanged=${secretEnvVarsChanged} bindingsChanged=${!!syncResult.bindingsChanged} configChanged=${syncResult.changed} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} expectedRestart=${expectedRestartImpact} channelSkipEnvStale=${channelSkipEnvStale} restartFlag=${!!options.restartGatewayIfRunning})`,
   );
 
   if (!needsHardRestart) {
@@ -4171,6 +4228,9 @@ const _syncOpenClawConfigImpl = async (
     if (syncResult.bindingsChanged === true) return false;
     if (syncRestartImpact) return false;
     if (expectedRestartImpact) return false;
+    // 2026-11-12 补丁（B 腿）：SKIP env 脱节属进程级过期，「进程启动读的就是这份
+    // 文件」不成立——文件内容它读了，但 env 决定的渠道启动行为是登出态的。
+    if (channelSkipEnvStale) return false;
     if (syncResult.changed) return false; // 本轮确有写入 → 交 F5 锚定门/F4 轮询正常处理
     if (!options.restartGatewayIfRunning) return false;
     const spawnedAt = manager.getGatewaySpawnedAt();
@@ -4206,10 +4266,14 @@ const _syncOpenClawConfigImpl = async (
   // reload applied），5 分钟硬超时仍穿透活跃守卫强杀了 2 条在跑的轮次（ab55d160）。
   // 注意 env 变化不进这里：secretEnvVarsChanged 是真实重启项（无法热应用），触发
   // needsHardRestart 的来源不是兜底意志；本探测只处理「重启需求全部来自兜底意志」。
+  // 2026-11-12 补丁（B 腿）：channelSkipEnvStale 同属真实重启项（进程 env 无法热
+  // 应用、热拉起也只救当下这一口气，后续 reload 仍会被 SKIP env 跳过渠道重启），
+  // 不进本探测。
   if (
     options.forceRestart
     && !syncResult.changed
     && !secretEnvVarsChanged
+    && !channelSkipEnvStale
     && syncResult.bindingsChanged !== true
     && !syncRestartImpact
     && !expectedRestartImpact
@@ -4278,7 +4342,7 @@ const _syncOpenClawConfigImpl = async (
     // Killing the gateway mid self-restart poisons its single-instance lock
     // (empty lock file → 30s of "gateway already running; lock timeout").
     // Park the demand; the gateway-ready callback re-evaluates it.
-    const requiresRespawn = !selfRestartSatisfiesSync(options, secretEnvVarsChanged);
+    const requiresRespawn = !selfRestartSatisfiesSync(options, secretEnvVarsChanged, channelSkipEnvStale);
     pendingSelfRestartReevaluation = {
       reasons: [...(pendingSelfRestartReevaluation?.reasons ?? []), options.reason],
       requiresRespawn: (pendingSelfRestartReevaluation?.requiresRespawn ?? false) || requiresRespawn,
