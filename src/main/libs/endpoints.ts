@@ -1,6 +1,6 @@
 import { app } from 'electron';
 
-import { buildEnterpriseRefreshTokenUrl } from '../../shared/auth/enterpriseAuth';
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { HtmlSharePublicRoute } from '../../shared/htmlShare/constants';
 import { normalizeNextworkApiEnv } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE } from '../appConstants';
@@ -136,15 +136,11 @@ export const getNextclawAdminBaseUrl = (): string => (
     : 'https://zs-admin.maas.com.cn'
 );
 
-/**
- * 企业登录态的刷新令牌 URL（必须与登录/登出同环境同域）。
- *
- * 真实契约是 `POST /admin-api/system/auth/refresh-token?refreshToken=<token>`
- * —— 不是 `/auth/refresh`（该路径不存在），且 refreshToken 只能走 query。
- * 详见 `shared/auth/enterpriseAuth.ts` 的 `EnterpriseRefreshTokenError` 注释。
- */
-export const getEnterpriseRefreshTokenUrl = (refreshToken: string): string =>
-  buildEnterpriseRefreshTokenUrl(getNextclawAdminBaseUrl(), refreshToken);
+export const getEnterpriseRefreshTokenUrl = (refreshToken: string): string => {
+  const url = new URL(EnterpriseAuthEndpoint.RefreshToken, getNextclawAdminBaseUrl());
+  url.searchParams.set('refreshToken', refreshToken);
+  return url.toString();
+};
 
 /**
  * 分享服务(自研 nextclaw-server)——必须独立函数,禁止复用 getServerApiBaseUrl()

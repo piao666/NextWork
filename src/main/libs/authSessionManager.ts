@@ -10,7 +10,6 @@ import {
   AuthSessionStatus,
   type AuthSessionStatus as AuthSessionStatusValue,
 } from '../../shared/auth/constants';
-import { EnterpriseRefreshTokenError } from '../../shared/auth/enterpriseAuth';
 import { EnterpriseApiErrorCode } from '../../shared/enterpriseAccount/constants';
 
 export type AuthTokens = {
@@ -62,10 +61,10 @@ const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
 // 41602（企业成员已被移出/本地企业上下文失效）必须走终态失败：继续重试只会
 // 拿着已失效的企业上下文反复打刷新接口，客户端该做的是登出并让用户重新登录。
 //
-// 401 仍要留在这里：zs-admin 是**信封体**，把业务错误包在 HTTP 200 里，刷新的
-// 真实端点对「刷新令牌已过期」回 `{"code":401,"msg":"刷新令牌已过期"}`，而下面
-// `response.status === 401` 那道 HTTP 判断根本命不中。漏掉它的话，刷新令牌真过期
-// 时会被判成瞬态失败，用户卡在「暂时不可用」的循环里，永远等不到去重新登录
+// 401 是 zs-admin 刷新端点的「账号未登录」业务码，**必须列在这里**：zs-admin 把
+// 业务错误包在 HTTP 200 里（`{"code":401,"msg":"账号未登录"}`），所以下面
+// `response.status === 401` 那道 HTTP 判断根本命不中。漏掉它的话，refreshToken
+// 真作废时会被判成瞬态失败，用户卡在「暂时不可用」的循环里，永远等不到去重新登录
 //（这正是 main.ts 接线处注释警告的那个坑）。
 // 400（2026-11-04）：refresh-token 端点对无效/过期刷新令牌返回
 // `{"code":400,"msg":"无效的刷新令牌"}`，是终态语义。但**裸 400 不进这个集合**
@@ -297,7 +296,6 @@ export class AuthSessionManager {
       });
       const body = await readRefreshResponseBody(response);
       const errorCode = readNumber(body?.code);
-      const errorMessage = typeof body?.msg === 'string' ? body.msg : undefined;
       const data = body?.data;
       const accessToken = readAccessToken(data);
       const currentTokens = this.options.getTokens();
@@ -343,12 +341,7 @@ export class AuthSessionManager {
 
       // 401 与已知业务码立即判定终态；403 语义上同为「凭证被拒」，但可能来自网关层
       // 的偶发抖动，故累计到阈值才升级（阈值理由见常量声明处）。
-      //
-      // 正确的刷新端点（/auth/refresh-token）用业务码 400 + 「无效的刷新令牌」
-      // 表示刷新令牌本身已失效/被删除：这是终态（该去重登），但必须精确匹配 ——
-      // 400 也可能来自「请求参数缺失」等客户端契约错误，不能一律当凭据作废。
-      const invalidRefreshToken = errorCode === EnterpriseRefreshTokenError.InvalidCode
-        && errorMessage === EnterpriseRefreshTokenError.InvalidMessage;
+      const invalidRefreshToken = errorCode === 400 && body?.msg === '无效的刷新令牌';
       const rejectedByServer = invalidRefreshToken || response.status === 401
         || response.status === 403
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode));
