@@ -386,19 +386,28 @@ export async function callL2LayaTierClassification(input: {
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }): Promise<L2LayaDecision> {
-  const fail = (status: L2LayaDecisionStatus, detail: string): L2LayaDecision => ({
-    status,
-    complexity: null,
-    category: null,
-    confidence: null,
-    noneProbability: null,
-    margin: null,
-    probabilities: null,
-    modelLatencyMs: null,
-    latencyMs: 0,
-    inputTokens: null,
-    errorDetail: detail,
-  });
+  const fail = (status: L2LayaDecisionStatus, detail: string): L2LayaDecision => {
+    // 2026-11-13 L2 静默兜底盲区诊断：判档 laya 失败本来只进台账
+    // （fallbackApplied），台账一旦写不出整个链路就完全失明（13 号每轮
+    // 走 ic 兜底却查不到 laya 失败原因的教训）。契约不变：不 throw、不阻断
+    // 兜底，只加一行 warn 让 main log 看得见。
+    try {
+      console.warn(`[LayaTierChain][L2] classify fell back: status=${status} detail=${detail}`);
+    } catch { /* diagnostics must never throw */ }
+    return {
+      status,
+      complexity: null,
+      category: null,
+      confidence: null,
+      noneProbability: null,
+      margin: null,
+      probabilities: null,
+      modelLatencyMs: null,
+      latencyMs: 0,
+      inputTokens: null,
+      errorDetail: detail,
+    };
+  };
   if (!input.config.endpoint || !input.config.model || !input.config.apiKey) {
     return fail('not_ready', 'endpoint/model/apiKey missing (all required; no default)');
   }
@@ -419,6 +428,9 @@ export async function callL2LayaTierClassification(input: {
     const parsed = parseL2LayaTierDecision(await res.json());
     const base = { ...parsed, latencyMs: Date.now() - started };
     if (!res.ok) {
+      try {
+        console.warn(`[LayaTierChain][L2] classify fell back: status=http_error detail=http ${res.status}`);
+      } catch { /* diagnostics must never throw */ }
       return { ...base, status: 'http_error', complexity: null, errorDetail: `http ${res.status}` };
     }
     return { ...base, errorDetail: null };
@@ -426,6 +438,12 @@ export async function callL2LayaTierClassification(input: {
     const elapsed = Date.now() - started;
     const aborted =
       error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    try {
+      console.warn(
+        `[LayaTierChain][L2] classify fell back: status=${aborted ? 'timeout' : 'invalid'}`
+        + ` detail=${error instanceof Error ? error.message : String(error)}`,
+      );
+    } catch { /* diagnostics must never throw */ }
     return {
       status: aborted ? 'timeout' : 'invalid',
       complexity: null,
