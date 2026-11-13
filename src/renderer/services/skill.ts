@@ -545,6 +545,30 @@ class SkillService {
   }
 
   /**
+   * 11-12 §4.5:重置技能解密密钥(锁定态入口)。新主钥生成后——bundled 技能立即
+   * 重物化(rematerialized),marketplace/导入技能留锁定态(locked,重装自愈)。
+   */
+  async resetEncryptedKey(): Promise<{
+    success: boolean;
+    rematerialized?: string[];
+    locked?: string[];
+    error?: string;
+  }> {
+    try {
+      const result = await window.electron.skills.resetEncryptedKey();
+      if (result.success) {
+        // 重物化/锁定态变化 → 刷新列表(锁定态技能带 lockedReason)。
+        await this.fetchSkills().catch(() => undefined);
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to reset the skill decryption key';
+      console.error('Failed to reset the skill decryption key:', error);
+      return { success: false, error: message };
+    }
+  }
+
+  /**
    * 用市场包升级已装技能。
    * `marketplaceId`：市场条目 id，升级成功后主进程会把它（连同下载 url）写进
    * `skills_state`。老技能第一次走这条升级路径就是绑定被补上的时机。

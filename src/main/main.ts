@@ -11602,6 +11602,7 @@ if (!gotTheLock) {
   registerSkillHandlers({
     getSkillManager,
     getSkillStoreUrl,
+    getOpenClawRuntimeRoot: () => getOpenClawEngineManager().getRuntimeRoot(),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
   });
 
@@ -20137,6 +20138,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       await manager.syncBundledSkillsToUserData();
       await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
       manager.syncSkillCatalogFromLocalSkills();
+      // 11-12 技能静态加密 W2(终检 §13.4/§4.5):标记加密但磁盘仍是明文的技能
+      // 原地加密兜底——覆盖存量首次标记迁移与模型 write 破坏密文后的自愈
+      //(bundled 环指纹失配已自愈,这里兜 marketplace/导入技能);加密前主钥必在。
+      const migration = manager.migrateMarkedEncryptedSkills();
+      if (migration.sealed.length > 0 || migration.failed.length > 0) {
+        console.log('[Main] initApp: encrypted skill migration done: sealed=%j failed=%j',
+          migration.sealed, migration.failed);
+      }
       console.log('[Main] initApp: canonical skill materialization done');
     } catch (error) {
       console.error('[Main] initApp: canonical skill materialization failed:', error);

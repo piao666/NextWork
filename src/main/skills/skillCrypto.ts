@@ -128,6 +128,27 @@ export function resetSkillMasterKeyCacheForTests(): void {
   cachedMode = null;
 }
 
+/**
+ * 11-12 §4.5 重置密钥:生成全新主钥并覆盖封存(旧钥作废)。返回新钥或 null。
+ * 调用方随后的编排(逐技能恢复)由 SkillManager.resetEncryptedSkillsWithNewMasterKey 承担。
+ */
+export function resetSkillMasterKey(): SkillMasterKey | null {
+  const mode: MasterKeyMode = isSkillKeySealingAvailable() ? 'safe-storage' : 'plaintext-fallback';
+  const created = generateSkillSealKey();
+  try {
+    persistMasterKey(created, mode);
+  } catch (error) {
+    console.error('[skillCrypto] failed to persist the reset master key:', error);
+    return null;
+  }
+  cachedMasterKey = created;
+  cachedMode = mode;
+  // 旧密文全部不可解 → 旧内存注册表同步作废(引擎侧 keyfile 会在下次 spawn 前被
+  // 新钥 keyfile 覆盖;加密技能恢复由 migrate/reset 编排逐个重装/重物化)。
+  console.log('[skillCrypto] master key reset: new kid=' + created.kid + ' (old seals are now unreadable)');
+  return created;
+}
+
 /** Keyring view of the master key for seal/unseal helpers. */
 export function masterKeyAsKeyring(): Map<string, Buffer> {
   const masterKey = ensureSkillMasterKey();

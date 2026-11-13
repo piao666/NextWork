@@ -602,7 +602,11 @@ interface IElectronAPI {
       enabled: boolean;
     }) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
-    download: (source: string, marketplaceId?: string) => Promise<{
+    download: (
+      source: string,
+      marketplaceId?: string,
+      marketMeta?: { encrypted?: boolean; keyId?: string; installDir?: string },
+    ) => Promise<{
       success: boolean;
       skills?: Skill[];
       error?: string;
@@ -624,6 +628,13 @@ interface IElectronAPI {
       pendingId: string,
       action: string,
     ) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
+    /** 11-12 §4.5:重置技能解密密钥(锁定态入口;锁定态技能重装自愈)。 */
+    resetEncryptedKey: () => Promise<{
+      success: boolean;
+      rematerialized?: string[];
+      locked?: string[];
+      error?: string;
+    }>;
     getRoot: () => Promise<{ success: boolean; path?: string; error?: string }>;
     getBundledSource: (skillId: string) => Promise<{ success: boolean; path?: string; error?: string }>;
     autoRoutingPrompt: () => Promise<{ success: boolean; prompt?: string | null; error?: string }>;

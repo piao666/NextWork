@@ -41,7 +41,7 @@ import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
-import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp } from './skillCrypto';
+import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
 import {
   encryptSkillDirInPlace,
@@ -3272,6 +3272,79 @@ export class SkillManager {
       this.notifySkillsChanged();
     }
     return { sealed, failed };
+  }
+
+  /**
+   * 11-12 §4.5 重置密钥编排(锁定态入口):
+   * ① resetSkillMasterKey 生成并封存全新主钥(旧密文全部不可解);
+   * ② 按恢复矩阵逐技能处理——bundled/仓库内置 → 删除目录(可选传 runtimeRoot
+   *    时立即重跑两物化环重拷重加密;不传则下次启动自愈);marketplace/导入 →
+   *    保留锁定态(磁盘密文+新钥解不开 → parseSkillDir 落 lockedReason,UI 提示重装);
+   * ③ 返回逐技能处置清单供 UI 展示。
+   */
+  async resetEncryptedSkillsWithNewMasterKey(runtimeRoot?: string | null): Promise<{
+    reset: boolean;
+    rematerialized: string[];
+    locked: string[];
+    error?: string;
+  }> {
+    const masterKey = resetSkillMasterKey();
+    if (!masterKey) {
+      return { reset: false, rematerialized: [], locked: [], error: '生成新主钥失败(封存写入失败)' };
+    }
+    const root = this.ensureSkillsRoot();
+    const defaults = this.loadSkillsDefaults([root]);
+    const bundledIds = this.listBuiltInSkillIds();
+    const repositorySkillIds = new Set<string>();
+    // 仓库内置技能:物化环状态键即目录名(决策环 nextState 键 = canonicalKey)。
+    try {
+      const state = JSON.parse(
+        fs.readFileSync(this.repositoryBundledStatePath, 'utf8'),
+      ) as Record<string, unknown>;
+      for (const key of Object.keys(state)) repositorySkillIds.add(key);
+    } catch {
+      // 状态文件缺失 = 首次/损坏,退回 bundledIds 判据。
+    }
+    const rematerialized: string[] = [];
+    const locked: string[] = [];
+    for (const dir of listSkillDirs(root)) {
+      const identity = readSkillDirIdentity(dir);
+      const canonicalKey = canonicalSkillKey(identity.skillKey, identity.id);
+      if (!this.isSkillMarkedEncrypted(identity.skillKey, identity.id, defaults)) continue;
+      const skillFile = path.join(dir, SKILL_FILE_NAME);
+      if (!isEncryptedSkillFileSync(skillFile)) continue; // 明文标记技能走迁移环,不属重置。
+      const isRepairable = bundledIds.has(path.basename(dir)) || repositorySkillIds.has(canonicalKey);
+      if (isRepairable) {
+        // bundled/仓库内置:删除目录 → 立即重跑物化环(重拷明文源+新钥重加密)。
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+          rematerialized.push(canonicalKey);
+        } catch (error) {
+          console.error('[skills] reset: failed to remove bundled dir', dir, error);
+          locked.push(canonicalKey);
+        }
+      } else {
+        // marketplace/导入:无云端重装环之外的明文源——保留密文,锁定态等用户重装
+        //(parseSkillDir 下次扫描落 lockedReason = 本机密钥不可解)。
+        locked.push(canonicalKey);
+      }
+    }
+    if (rematerialized.length > 0) {
+      // 可选立即重物化(runtimeRoot 由调用方提供——主进程 main.ts 持有引擎管理器);
+      // 不传时下次启动的物化环自愈(密文指纹失配 → 强制重拷)。
+      try {
+        await this.syncBundledSkillsToUserData();
+        if (runtimeRoot !== undefined) {
+          await this.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+        } else {
+          await this.syncBundledSkillsToUserData();
+        }
+      } catch (error) {
+        console.error('[skills] reset: bundled rematerialization failed:', error);
+      }
+    }
+    this.notifySkillsChanged();
+    return { reset: true, rematerialized, locked };
   }
 
   async deleteSkill(id: string): Promise<SkillRecord[]> {

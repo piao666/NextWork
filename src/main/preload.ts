@@ -182,6 +182,14 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('skills:upgrade', skillId, downloadUrl, marketplaceId),
     confirmInstall: (pendingId: string, action: string) =>
       ipcRenderer.invoke('skills:confirmInstall', pendingId, action),
+    // 11-12 §4.5:重置技能解密密钥——新主钥;bundled 技能立即重物化,marketplace 技能
+    // 留锁定态引导重装(锁定态 UI 消费 rematerialized/locked 清单)。
+    resetEncryptedKey: (): Promise<{
+      success: boolean;
+      rematerialized?: string[];
+      locked?: string[];
+      error?: string;
+    }> => ipcRenderer.invoke('skills:resetEncryptedKey'),
     getRoot: () => ipcRenderer.invoke('skills:getRoot'),
     getBundledSource: (skillId: string) => ipcRenderer.invoke('skills:getBundledSource', skillId),
     autoRoutingPrompt: () => ipcRenderer.invoke('skills:autoRoutingPrompt'),

@@ -7,6 +7,8 @@ import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillM
 export interface SkillHandlerDeps {
   getSkillManager: () => SkillManager;
   getSkillStoreUrl: () => string;
+  /** 11-12 §4.5:重置密钥后立即重物化 openclaw 运行时内置技能所需的 runtimeRoot 来源。 */
+  getOpenClawRuntimeRoot: () => string | null;
   getOpenClawRuntimeAdapter: () => {
     connectGatewayIfNeeded: () => Promise<void>;
     getEngineStatusSnapshot: () => { phase: string };
@@ -21,7 +23,7 @@ export interface SkillHandlerDeps {
 }
 
 export function registerSkillHandlers(deps: SkillHandlerDeps): void {
-  const { getSkillManager, getSkillStoreUrl, getOpenClawRuntimeAdapter } = deps;
+  const { getSkillManager, getSkillStoreUrl, getOpenClawRuntimeRoot, getOpenClawRuntimeAdapter } = deps;
 
   ipcMain.handle('skills:list', () => {
     try {
@@ -114,6 +116,29 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       pendingId,
       action as 'install' | 'installDisabled' | 'cancel'
     );
+  });
+
+  // 11-12 §4.5:重置技能解密密钥(锁定态入口)——生成新主钥,bundled 技能删除
+  // 目录并立即重物化(runtimeRoot 由本层提供),marketplace 技能留锁定态引导重装。
+  ipcMain.handle('skills:resetEncryptedKey', async () => {
+    try {
+      const result = await getSkillManager().resetEncryptedSkillsWithNewMasterKey(
+        getOpenClawRuntimeRoot(),
+      );
+      return {
+        success: result.reset,
+        rematerialized: result.rematerialized,
+        locked: result.locked,
+        ...(result.error ? { error: result.error } : {}),
+      };
+    } catch (error) {
+      return {
+        success: false,
+        rematerialized: [],
+        locked: [],
+        error: error instanceof Error ? error.message : 'Failed to reset the skill decryption key',
+      };
+    }
   });
 
   ipcMain.handle('skills:getRoot', () => {
