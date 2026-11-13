@@ -330,6 +330,67 @@ export const mergePendingScheduledTaskRunEntries = (
 };
 
 /**
+ * 「本地 = 权威 + 唤醒条 + 本地独有尾部」是否已经同步（2026-11-12 方案 A）。
+ *
+ * IM 播报型（announce）cron 镜像会话里，本地与网关权威之间存在**结构性**差异，
+ * 且这个差异永远不会收敛：
+ *
+ *   1. **唤醒条**：每轮 run 开始 app 把任务提示词 surface 成 user 消息
+ *      （pendingScheduledTaskRun 标记）。任务指令不是在 IM 里发的，引擎的
+ *      IM transcript 里永远没有对应项（delivery mirror 只带结果）——本地恒多。
+ *   2. **本地独有尾部**：半截的 streaming/thinking 条（run 死后 isFinal 永远
+ *      false）、或刚从别的通道写进来的消息，权威里同样没有对应项。
+ *
+ * 旧判据（长度相等 + 逐条严格比对）对这种形态永远判「不同步」→ 每次对账都走
+ * full replace 整窗重写（DELETE 全部 user/assistant 再重插）→ notifySessionsChanged
+ * → renderer reloadActive。2026-11-12 钉钉私聊现场（诊断包 b697a64e）：唤醒条
+ * 让 user 锚匹配全灭、对齐点 -1，17:36 一次 full replace 把本地 100 条洗成权威的
+ * 43 条 —— 10:14 之后所有 user 消息（含唤醒条）全没了，assistant/system 失去
+ * user 分轮，buildConversationTurns 把它们归并进同一个 orphan turn 堆成一块；
+ * 剩下的一条本地独有 thinking 尾巴再让此后每 10 秒一次 full replace
+ * （local 44 → auth 43, alignIdx 0, preservedLocalTail 1）刮一整晚的风暴。
+ *
+ * 判稳口径（三步）：
+ *   1. 滤掉唤醒条，得到可比视图 —— 唤醒条是 app 自己写的结构性差异，不算分歧；
+ *   2. 从可比视图尾部剥掉「权威里找不到对应项」的连续独有条 —— full replace
+ *      的 collectLocalOnlyTailEntries 分支本来就把这类尾巴原样保留
+ *      （preservedLocalTail），既然替换后的内容与替换前一模一样，这次替换
+ *      就是纯重写：唯一的效果是 renderer 重载抖动。容忍它 = 判稳跳过；
+ *   3. 剥完之后剩余部分必须与权威**逐条**（含 cron 包装等价、媒体附件键）全等
+ *      —— 权威的全部内容都在本地，且本地多出来的只有上面两类被认可的差异。
+ *
+ * 不满足时的形态（本地比权威多老前缀、权威有本地缺的新条等）交回原有
+ * tail replace / full replace 路径，语义不变。唤醒条的插回/合并仍由
+ * mergePendingScheduledTaskRunEntries 按原有口径（isRunActive 闸）负责。
+ */
+export const isInSyncToleratingCronWakeAndLocalTail = (
+  localEntries: ReadonlyArray<ReconciledConversationEntry>,
+  authEntries: ReadonlyArray<ReconciledConversationEntry>,
+): boolean => {
+  if (authEntries.length === 0) return false;
+
+  // 1. 滤掉唤醒条（app 自己 surface 的结构性差异）。
+  const comparable = localEntries.filter(
+    (entry) => !isPendingScheduledTaskRunEntry(entry),
+  );
+  if (comparable.length < authEntries.length) return false;
+
+  // 2. 从尾部剥掉连续的本地独有条（与 collectLocalOnlyTailEntries 同口径：
+  //    role+text 在权威全集里找不到对应项就继续剥）。
+  const authKeys = new Set(authEntries.map((entry) => historyEntryKey(entry)));
+  let end = comparable.length;
+  while (end > 0 && !authKeys.has(historyEntryKey(comparable[end - 1]))) {
+    end -= 1;
+  }
+
+  // 3. 剥掉独有尾巴后，剩余部分必须与权威逐条全等（含 cron 包装等价）。
+  if (end !== authEntries.length) return false;
+  return authEntries.every((entry, idx) =>
+    isSameReconciledEntryWithCronWrapper(comparable[idx], entry),
+  );
+};
+
+/**
  * 本地独有的**尾部**条目 —— 从本地末尾往前连续收集「gateway 窗口里没有对应项」
  * 的消息，遇到第一个能对上的就停。
  *

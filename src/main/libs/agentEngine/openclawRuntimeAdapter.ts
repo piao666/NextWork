@@ -277,6 +277,7 @@ import {
   isCronPromptCoveredBy,
   isPendingScheduledTaskRunEntry,
   isSameReconciledEntryWithCronWrapper,
+  isInSyncToleratingCronWakeAndLocalTail,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -21537,8 +21538,26 @@ this.logAssistantModelLabel(
           isSameReconciledEntryWithCronWrapper(entry, authoritativeEntries[idx]),
         );
 
-      if (isInSync) {
-        console.log('[Reconcile] already in sync — sessionId:', sessionId, 'entries:', localEntries.length);
+      // 方案 A（2026-11-12）：IM 播报型 cron 镜像会话里，本地恒比权威多出
+      // 唤醒条（app 自己 surface 的任务提示词，引擎 IM transcript 里永远没有
+      // 对应项）与本地独有尾部（半截 thinking/streaming 条等）。旧判据对这种
+      // **结构性**差异永远判不同步，每次对账都 full replace 整窗重写：唤醒条
+      // 被洗掉后 assistant/system 失去 user 分轮、堆成一块（钉钉私聊 b697a64e
+      // 现场 local 100 → auth 43），独有尾巴再让此后每 10 秒刮一次重写风暴。
+      // 「滤掉唤醒条 + 剥掉独有尾部后与权威逐条全等」= 权威内容已全部在本地，
+      // 本地多出来的只是被认可的差异 —— 判稳跳过，库原样不动。
+      // 判据细节见 isInSyncToleratingCronWakeAndLocalTail 的注释。
+      const isInSyncToleratingDifferences = isInSyncToleratingCronWakeAndLocalTail(
+        localEntries,
+        authoritativeEntries,
+      );
+
+      if (isInSync || isInSyncToleratingDifferences) {
+        console.log(
+          '[Reconcile] already in sync — sessionId:', sessionId,
+          'entries:', localEntries.length,
+          isInSyncToleratingDifferences && !isInSync ? '(tolerating wake/local-only tail)' : '',
+        );
         this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
         return;
       }
@@ -21561,6 +21580,17 @@ this.logAssistantModelLabel(
           localEntries = buildLocalReconciledEntries(localMessages, platformFlags);
           alignment = findTailAlignment(localEntries, authoritativeEntries);
           tailState = getReconciliationTailState(localEntries, authoritativeEntries, alignment);
+          // 展开成全量本地视图后重判一次稳态：bounded 视图可能恰好把唤醒条 /
+          // 本地独有尾巴截在窗口外，看起来「多余」，展开后才能看到它们都是
+          // 被认可的结构性差异（见 isInSyncToleratingCronWakeAndLocalTail）。
+          if (isInSyncToleratingCronWakeAndLocalTail(localEntries, authoritativeEntries)) {
+            console.log(
+              '[Reconcile] already in sync (expanded view, tolerating wake/local-only tail) — sessionId:',
+              sessionId, 'entries:', localEntries.length,
+            );
+            this.channelSyncCursor.set(sessionId, authoritativeEntries.length);
+            return;
+          }
         }
       }
 

@@ -111,6 +111,39 @@ test('IM 播报 turn 内跨轮成功投递不吞历史报错卡', () => {
   expect(superseded.size).toBe(0);
 });
 
+// 2026-11-12 钉钉私聊现场（诊断包 b697a64e，job 3e2624f6「英语学习」每 15 分钟一轮）：
+// 17:30:08 CronRunDisabledByOperator 暂停卡落库（1112 拍板移出
+// CONVERSATION_ONLY_ERROR_KEYS 后落进了 superseded 射程）→ 17:36:28 上一轮
+// 延迟投递的成功正文落库，间隔 6 分 18 秒 < 15 分钟窗 → 暂停卡被整组判
+// superseded 吞掉（用户原话「这块还有一次任务暂停的错误提示没有了」）。
+// 暂停是 run 的终局（操作者亲手停用，引擎不会再续跑），后续成功必属另一轮
+// —— 与 CronRunInterruptedByRestart 同族，补进 TERMINAL_RUN_ERROR_KEYS。
+test('暂停卡不被窗内后续成功投递吞掉（CronRunDisabledByOperator 终局化）', () => {
+  const base = 17 * 3_600_000;
+  const items = [
+    message({ id: 'u1', type: 'user', content: '你好', timestamp: 10 * 3_600_000 }),
+    // 17:00/17:15/17:30 三轮静默完成的告知卡（非错误，不参与判定）。
+    message({ id: 's1', type: 'system', content: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。', timestamp: base + 15 * 60_000 }),
+    // 17:30:08 暂停卡。
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '任务已暂停，正在执行的本次运行已取消。',
+      timestamp: base + 30 * 60_000 + 8_000,
+      metadata: {
+        isError: true,
+        error: '任务已暂停，正在执行的本次运行已取消。',
+        errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+      },
+    }),
+    // 17:36:28 上一轮（17:35）延迟投递的成功正文 —— 落在 15 分钟同轮窗内。
+    message({ id: 'a1', type: 'assistant', content: '## 英语学习 · 第四十三期', timestamp: base + 36 * 60_000 + 28_000 }),
+  ];
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(false); // 暂停卡必须照常渲染
+  expect(superseded.size).toBe(0);
+});
+
 // 反向钉住：同轮内「充值后跑成了」的原语义不能被这次修复破坏 —— 错误后 1 分钟内
 // 紧跟成功回复（run 内重试成功形态），照旧判覆盖。
 test('同轮内错误后紧跟成功回复仍判覆盖（充值后跑成形态保留）', () => {

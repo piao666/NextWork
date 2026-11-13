@@ -1221,6 +1221,15 @@ const isSupersedableCoworkError = (message: CoworkMessage): boolean => (
 const TERMINAL_RUN_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.CronRunNoResult,
   CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  // 2026-11-12 拍板移出 CONVERSATION_ONLY_ERROR_KEYS 后补进这里：暂停
+  // （操作者亲手停用任务）是 run 的**终局** —— run 被取消后引擎不会再续跑它，
+  // 之后 15 分钟窗内出现的任何成功投递必然属于**另一个 run**（下一次调度
+  // 恢复后的产出）。不放进终局排除的实锤（钉钉私聊 b697a64e，job 3e2624f6
+  // */15 任务）：17:30:08 暂停卡落库 → 17:35 那轮的产出 17:36:28 投递成功
+  // （上一轮延迟投递）→ 相差 6 分 18 秒，落在 SUPERSEDED_SAME_RUN_WINDOW_MS
+  // 窗内 → 暂停卡被整组吞掉，用户「还有一次任务暂停的错误提示没有了」。
+  // 语义与 CronRunInterruptedByRestart 同族：run 死了，后续成功必属另一轮。
+  CoworkErrorI18nKey.CronRunDisabledByOperator,
 ]);
 
 const isTerminalRunError = (message: CoworkMessage): boolean => {
