@@ -68,8 +68,14 @@ describe('tokenizeToolText', () => {
 // ─────────────────────────────────────────────────────────────────────────
 
 describe('scoreCapabilityMatch · 字段权重', () => {
-  it('id 命中得 3 分', () => {
-    expect(scoreCapabilityMatch(entry({ id: 'read' }), ['read'])).toBe(3);
+  it('id 整名命中最强 → 6 分', () => {
+    // `read` 整个名字就是「读」，这是最强信号（idExact 档）。
+    expect(scoreCapabilityMatch(entry({ id: 'read' }), ['read'])).toBe(6);
+  });
+
+  it('id 包含命中（非整名）→ 3 分', () => {
+    // `agents_list` 只是后缀碰巧是 `list`，语义强度远低于整名命中。
+    expect(scoreCapabilityMatch(entry({ id: 'agents_list' }), ['list'])).toBe(3);
   });
 
   it('label 命中得 2 分（id 不命中时）', () => {
@@ -89,16 +95,22 @@ describe('scoreCapabilityMatch · 字段权重', () => {
   });
 
   it('同词只取最高字段权重，不累加', () => {
-    // id / label / description 都含 read，只算 id 的 3 分。
+    // id / label / description 都含 read，只算 id 整名的 6 分。
     expect(
       scoreCapabilityMatch(
         entry({ id: 'read', label: 'read', description: 'read a file' }),
         ['read'],
       ),
-    ).toBe(3);
+    ).toBe(6);
   });
 
   it('多个关键词累加', () => {
+    expect(scoreCapabilityMatch(entry({ id: 'read_file' }), ['read', 'file'])).toBe(6);
+  });
+
+  it('整名 + 包含混合：整名 6 分 + 包含 3 分', () => {
+    // `read_file` 里 `read` 是词元（3 分），`file` 也是词元（3 分），
+    // 但整名是 `read_file`（不等于任一关键词），所以没有 idExact。
     expect(scoreCapabilityMatch(entry({ id: 'read_file' }), ['read', 'file'])).toBe(6);
   });
 
@@ -113,7 +125,11 @@ describe('scoreCapabilityMatch · 字段权重', () => {
   it('描述为空不炸', () => {
     expect(
       scoreCapabilityMatch({ id: 'read', label: 'Read', description: '', source: 'core' }, ['read']),
-    ).toBe(3);
+    ).toBe(6);
+  });
+
+  it('大小写不敏感（整名命中）', () => {
+    expect(scoreCapabilityMatch(entry({ id: 'READ' }), ['read'])).toBe(6);
   });
 });
 
@@ -128,7 +144,7 @@ describe('resolveCapabilityTool · 基本解析', () => {
       'write_file',
     );
     expect(result.toolName).toBe('write');
-    expect(result.score).toBe(3);
+    expect(result.score).toBe(6); // 整名命中 write
     expect(result.rejectedBelowThreshold).toBe(false);
   });
 
@@ -265,7 +281,7 @@ describe('resolveCapabilityTool · 阈值（R9：匹配不到优于错配）', (
     expect(result.score).toBe(1);
   });
 
-  it('label 命中（2 分）仍低于阈值 3', () => {
+  it('label 命中（2 分）仍低于阈值', () => {
     const result = resolveCapabilityTool(
       inventory([entry({ id: 'unrelated', label: 'Read', description: '' })]),
       'read_file',
@@ -275,31 +291,64 @@ describe('resolveCapabilityTool · 阈值（R9：匹配不到优于错配）', (
     expect(result.score).toBe(2);
   });
 
-  it('id 命中（3 分）恰好达到阈值 → 接受', () => {
+  it('id 包含命中（3 分）低于阈值 → 拒绝', () => {
+    // 2026-11-13 灰度回归：通用后缀只拿 3 分，必须落选。
+    // `sessions_search` 含 `search` → 3 分；`search_web` 阈值 4 → 拒绝。
+    const result = resolveCapabilityTool(
+      inventory([entry({ id: 'sessions_search' })]),
+      'search_web',
+    );
+    expect(result.toolName).toBeNull();
+    expect(result.rejectedBelowThreshold).toBe(true);
+    expect(result.score).toBe(3);
+  });
+
+  it('id 整名命中（6 分）→ 接受', () => {
     const result = resolveCapabilityTool(inventory([entry({ id: 'read' })]), 'read_file');
     expect(result.toolName).toBe('read');
-    expect(result.score).toBe(3);
+    expect(result.score).toBe(6);
     expect(result.rejectedBelowThreshold).toBe(false);
   });
 
-  it('三个描述词命中（3 分）也达到阈值', () => {
+  it('两个不同词都在 id 里（3+3=6 分）→ 接受', () => {
+    const result = resolveCapabilityTool(
+      inventory([entry({ id: 'web_fetch' })]),
+      'search_web',
+    );
+    // web(3) + fetch(3) = 6
+    expect(result.toolName).toBe('web_fetch');
+    expect(result.score).toBe(6);
+  });
+
+  it('单个 id 包含 + 单个 description 命中（3+1=4 分）→ 恰好达到阈值', () => {
+    // `sessions_search` 含 search(3)，description 含 web(1) → 4 分，恰好通过。
+    const result = resolveCapabilityTool(
+      inventory([entry({ id: 'sessions_search', description: 'search the web' })]),
+      'search_web',
+    );
+    // search(3) + web(1) = 4
+    expect(result.score).toBe(4);
+    expect(result.rejectedBelowThreshold).toBe(false);
+    expect(result.toolName).toBe('sessions_search');
+  });
+
+  it('回归：read_file 不再把 *_list 工具选为替代（2026-11-13 灰度缺陷）', () => {
+    // 缺陷现场：`list` 在词表里时，`agents_list` 以 id 命中 3 分通过阈值，
+    // 且因 `read` 被 excludedToolName 排除而胜出。修复后 `list` 已从词表删除，
+    // `agents_list` 只剩 description 里的偶然词，远低于阈值。
     const result = resolveCapabilityTool(
       inventory([
-        entry({
-          id: 'x',
-          label: 'y',
-          description: 'read file contents',
-        }),
+        entry({ id: 'agents_list', description: 'List configured agents' }),
+        entry({ id: 'sessions_list', description: 'List sessions' }),
+        entry({ id: 'ls', description: 'List directory contents' }),
       ]),
       'read_file',
     );
-    // read(1) + file(1) + contents(1) = 3
-    expect(result.score).toBe(3);
-    expect(result.toolName).toBe('x');
+    expect(result.toolName).toBe('ls');
   });
 
-  it('阈值是常量 3（改动需同步更新本用例）', () => {
-    expect(CAPABILITY_MATCH_THRESHOLD).toBe(3);
+  it('阈值是常量 4（改动需同步更新本用例）', () => {
+    expect(CAPABILITY_MATCH_THRESHOLD).toBe(4);
   });
 
   it('无候选时 rejectedBelowThreshold 为 false（与「低于阈值」区分）', () => {

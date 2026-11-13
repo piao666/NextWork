@@ -67,6 +67,7 @@ import {
 } from '../quotaExhaustionEvidence';
 import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
+import { buildLayaToolFailureFeedback } from './layaToolDiagnosis';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
@@ -15768,5 +15769,132 @@ test('步骤6 · 上限触发时 trace 记 skipped_reason=turn_call_cap', async 
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// 步骤 6b：steer 送达验证（2026-11-13 阶段 0 灰度的未验证项）
+//
+// 阶段 0 只证明了「trace 落盘 + 判定正确」，但**没有证明判词真的送到了模型
+// 面前**。当时的页面回答里没有出现 `A prerequisite is probably missing` 这类
+// playbook 措辞，模型用的是自己的表述——无法区分「steer 送达但模型转述」还是
+// 「steer 根本没到」。
+//
+// 这批用例把「送达」拆成三个可判定的点：
+//   1. `submitSteer` 确实被调用，且 `message` 就是 `buildLayaToolFailureFeedback`
+//      的**逐字节**输出（不是模板，也不是空）；
+//   2. `queueMode === 'steer'` 且 `idempotencyKey` 正确（否则引擎不会同轮注入）；
+//   3. Laya 回退到模板时，送达的也是模板原文（证明回退链没断）。
+//
+// 为什么不是「页面里找 playbook 文案」：那是 e2e，受模型转述影响，不能作为
+// 确定性判据。这里验的是「适配器把正确的话交给了网关」——模型听不听是阶段 2
+// 的事（§5.4 行为收益）。
+// ─────────────────────────────────────────────────────────────────────────
+
+test('步骤6b · steer 送达：Laya 判词逐字节进入 chat.send，且 queueMode=steer', async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('missing_prerequisite', 'write_file')), {
+      status: 200,
+    }));
+  stubLayaEnv();
+
+  const { emitFailure, steerCalls } = createDiagnosisHarness('run-step6b-delivered', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+    requestImpl: async () => ({
+      groups: [
+        {
+          id: 'core',
+          tools: [
+            { id: 'write', label: 'Write', description: 'Write content to a file', source: 'core' },
+          ],
+        },
+      ],
+    }),
+  });
+
+  try {
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    // 1. 恰好一次 steer（第 5 次跨阈值）。
+    //
+    // 用 `vi.waitFor` 而不是 `emitFailure` 里的固定微任务数：这条用例多了
+    // `tools.effective` 一跳（fetch → Laya → tools.effective → chat.send），
+    // 固定次数的 `await Promise.resolve()` 会先耗尽。
+    await vi.waitFor(() => expect(steerCalls).toHaveLength(1));
+    const [steer] = steerCalls;
+    expect(steer.method).toBe('chat.send');
+
+    // 2. 判词内容 = Laya 版本（playbook + 替代工具 + 事实陈述）。
+    const message = String(steer.params.message);
+    expect(message).toContain('A prerequisite is probably missing');
+    expect(message).toContain('A likely alternative is `write`.');
+    expect(message).toContain('the same failure 5 times in a row');
+    expect(message).toContain('Decide explicitly how to proceed');
+    expect(message).toContain('Do not issue that same call again');
+
+    // 3. 引擎注入语义：queueMode 必须是 steer（否则是新一轮而不是同轮注入）。
+    expect(steer.params.queueMode).toBe('steer');
+    expect(steer.params.deliver).toBe(false);
+    expect(String(steer.params.idempotencyKey)).toMatch(/^tool-failure-call-/);
+
+    // 4. 逐字节比对：send 出去的必须等于 buildLayaToolFailureFeedback 的输出。
+    const expected = buildLayaToolFailureFeedback(
+      {
+        toolName: 'read',
+        repeats: 5,
+        identicalCallRepeats: 5,
+        failureText: 'ENOENT: no such file or directory',
+      },
+      { status: 'valid', failureClass: 'missing_prerequisite', alternativeCapability: 'write_file' },
+      'write',
+    );
+    expect(message).toBe(expected);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6b · steer 送达：Laya 不可用时送达的是模板原文（回退链不断）', async () => {
+  const fetchSpy = vi.fn(async () => new Response('', { status: 503 }));
+  stubLayaEnv();
+
+  const { emitFailure, steerCalls } = createDiagnosisHarness('run-step6b-fallback', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    expect(steerCalls).toHaveLength(1);
+    const message = String(steerCalls[0].params.message);
+    // 模板判词的特征句（与 layaToolDiagnosis 无关的那部分）。
+    expect(message).toContain('the same failure 5 times in a row');
+    // Laya 特有的 playbook 不得出现（证明是回退，不是部分采信）。
+    expect(message).not.toContain('A prerequisite is probably missing');
+    expect(message).not.toContain('A likely alternative is');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6b · steer 送达：开关关闭时零 Laya 调用，但 steer 照常发出', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  vi.stubEnv('COWORK_TOOL_DIAGNOSIS', '');
+
+  const { emitFailure, steerCalls } = createDiagnosisHarness('run-step6b-off');
+
+  try {
+    for (let index = 1; index <= 5; index += 1) await emitFailure(index);
+
+    // 开关关闭 ≠ 不提示：既有模板判词必须照常送达（改动前行为）。
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(steerCalls).toHaveLength(1);
+    expect(String(steerCalls[0].params.message)).toContain('the same failure 5 times in a row');
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   }
 });

@@ -75,31 +75,54 @@ export type EffectiveToolInventory = {
  *     设计文档 §3.2.1 明确否决的「静态白名单」，工具改名就失效；
  *   - 每个能力至少 2 个词，避免单一词造成的偶然命中；
  *   - 词必须能在真实工具描述里出现——`run_command` 的 `process` 对应引擎的
- *     `process` 工具，`search_web` 的 `browse` 对应 browser 系列。
+ *     `process` 工具，`search_web` 的 `browse` 对应 browser 系列；
+ *   - **禁止通用后缀/前缀词**（`list` / `create` / `get` / `set` 这类）。它们
+ *     会无差别命中 `agents_list` / `sessions_list` / `create_goal`，而真正的
+ *     `ls` 工具分词是 `[ls]`——一个字都匹配不上。2026-11-13 灰度实测踩过：
+ *     `read_file` 的 `list` 把 `agents_list` 选成了替代工具（R9 灾难）。
  */
 export const CAPABILITY_KEYWORDS: Readonly<Record<Exclude<AlternativeCapability, 'none'>, readonly string[]>> = {
-  read_file: ['read', 'file', 'files', 'contents', 'list', 'grep', 'glob'],
-  write_file: ['write', 'create', 'edit', 'patch', 'file', 'files'],
-  run_command: ['exec', 'command', 'commands', 'shell', 'process', 'run'],
+  // 删除 `list`（通用后缀，误配 *_list），补 `ls` / `find`（真实工具名）。
+  read_file: ['read', 'file', 'files', 'contents', 'ls', 'grep', 'find'],
+  // 删除 `create`（只命中 create_goal），write/edit/patch 已覆盖写语义。
+  write_file: ['write', 'edit', 'patch', 'file', 'files'],
+  // 补 `bash`（与 exec 并列的真实命令执行工具）。
+  run_command: ['exec', 'command', 'commands', 'shell', 'process', 'run', 'bash'],
   search_web: ['web', 'search', 'fetch', 'browse', 'url', 'http'],
   search_tools: ['tool', 'tools', 'search', 'describe', 'catalog', 'schema'],
 };
 
-/** 字段权重：工具名最可信，描述最噪声。 */
+/**
+ * 字段权重。
+ *
+ * `idExact`（整名相等）与 `id`（名字包含）必须分开：`read` 这个工具名**就是**
+ * 「读」，而 `agents_list` 只是**后缀**碰巧是 `list`。两者语义强度差一个量级，
+ * 同分会让「阈值」形同虚设——只要有一个词出现在 id 里就必然通过。
+ */
 const FIELD_WEIGHT = {
+  /** 整个工具名等于关键词（`read` === `read`）—— 最强信号。 */
+  idExact: 6,
+  /** 工具名包含关键词（`agents_list` 含 `list`）—— 弱信号。 */
   id: 3,
   label: 2,
   description: 1,
 } as const;
 
 /**
- * 接受阈值（满分归一化前）。
+ * 接受阈值。
  *
- * 推导：一个关键词在 `id` 里命中得 3 分，在 `description` 里命中得 1 分。
- * 阈值 3 的含义是「至少有一个关键词出现在工具名里」或「三个词都只在描述里
- * 命中」。再低就会出现「描述里偶然提到 file」这类误配（正是 R9 要防的）。
+ * **4 的含义是「分数必须达到两次 id 包含，或一次整名命中」**：
+ *   - 整名命中 `read` → 6 分 ✅
+ *   - 两个词都在 id 里（如 `web_fetch` 同时含 `web` + `fetch`）→ 6 分 ✅
+ *   - 单个后缀命中（`agents_list` 含 `list`）→ 3 分 ❌ 落选
+ *
+ * 阈值 3 时后两种无法区分，正是 2026-11-13 灰度误配的直接原因。
+ *
+ * 注意：修复后**仍会并列**（`ls` / `grep` / `find` 都是 6 分）。这不是缺陷——
+ * 三者都是「读失败」的合理替代，随机选一个都能推进任务。R9 防的是「不相关」，
+ * 不是「不唯一」。
  */
-export const CAPABILITY_MATCH_THRESHOLD = 3;
+export const CAPABILITY_MATCH_THRESHOLD = 4;
 
 // ─────────────────────────────────────────────────────────────────────────
 // 分词
@@ -139,17 +162,23 @@ export function tokenizeToolText(input: string): string[] {
  * 单个工具对某个能力关键词组的得分。纯函数，可单独测试。
  *
  * 计分规则（同词只取最高字段权重，不累加）：
- *   - 词出现在 `id` 中 → 3 分
- *   - 否则出现在 `label` 中 → 2 分
- *   - 否则出现在 `description`（或 `tags`）中 → 1 分
+ *   - 工具名**整名等于**关键词 → 6 分（`read` === `read`）
+ *   - 否则工具名**包含**关键词 → 3 分（`agents_list` 含 `list`）
+ *   - 否则 `label` 包含 → 2 分
+ *   - 否则 `description`（或 `tags`）包含 → 1 分
  *
  * 为什么同词只算一次：`read_file` 的 id 和 label 常常都是同一个词，累加会
  * 让「名字里就写着」的工具把分数堆到无法区分真假命中。
+ *
+ * 为什么整名与包含要分档：`read` 整个名字就是「读」，`agents_list` 只是后缀
+ * 碰巧是 `list`。同分时阈值无法区分强弱，任何 `*_list` 都会通过（2026-11-13
+ * 灰度实测：`read_file` 解析出了 `agents_list`）。
  */
 export function scoreCapabilityMatch(
   entry: EffectiveToolEntry,
   keywords: readonly string[],
 ): number {
+  const idWhole = entry.id.trim().toLowerCase();
   const idTokens = new Set(tokenizeToolText(entry.id));
   const labelTokens = new Set(tokenizeToolText(entry.label ?? ''));
   const descriptionTokens = new Set([
@@ -159,7 +188,9 @@ export function scoreCapabilityMatch(
 
   let score = 0;
   for (const keyword of keywords) {
-    if (idTokens.has(keyword)) {
+    if (idWhole === keyword) {
+      score += FIELD_WEIGHT.idExact;
+    } else if (idTokens.has(keyword)) {
       score += FIELD_WEIGHT.id;
     } else if (labelTokens.has(keyword)) {
       score += FIELD_WEIGHT.label;
