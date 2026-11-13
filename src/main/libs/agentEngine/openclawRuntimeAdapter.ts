@@ -10204,6 +10204,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 一致：null = 分类器没给判定（超时 / 非 auto 轮没起分类），'general' =
     // 判定到了但 category 无对应维度（链序不变），其余 = 已按该维度重排链序。
     let classifyDimension: IntentDimension | null = null;
+    // P1-05（2026-11-13 审计）：tier 台账从「构造即提交」改为「构造 / 提交分离」——
+    // 构造在 tier 块内完成（块内变量就地快照），提交挪到 vision 与 failover
+    // 重选**之后**：视觉路由换到 visionRouteModel、auto-failover 换到 nextModel
+    // 时同步补记 effectiveModel，台账从此记录真实执行模型，而不是 tier 块出口
+    // 的中间值。仅补记模型名；tierEffective 仍记文本判档档位（视觉抢占不改判档语义）。
+    let engineTierLedgerEntry: Parameters<typeof appendRoutingLedgerEntry>[0] | null = null;
 
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
@@ -10220,6 +10226,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             complexity: race.classification.complexity,
             ...('pluginIssue' in race.classification
               ? { pluginIssue: race.classification.pluginIssue }
+              : {}),
+            // P0-01（2026-11-13 审计）：pluginIds 必须同样透传——此前重组只带
+            // category/complexity/pluginIssue，分类器直选的插件 id 在这里被丢弃，
+            // :11157 的 pluginFilter 读 `classifyPluginIds` 恒 undefined，
+            // Phase 4「按判档收窄插件工具面」从未真正下发过。修复：可选 spread
+            // 逐字转发（laya 臂无此键 → 维持 undefined，不下发，语义不变）。
+            ...('pluginIds' in race.classification
+              ? { pluginIds: race.classification.pluginIds }
               : {}),
           }
         : null;
@@ -10322,7 +10336,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         ? legacyTierDecision.tier === 'strong'
         : tierDecision.tier === 'strong';
       const strongTierVia = (
-        legacyTierDecision
+        // P1-04（2026-11-13 审计）：via 的归因必须与生效方同判——`wantsStrongTierForTurn`
+        // 用 `LEGACY_LIVE_MODES.has(mode) && legacyTierDecision` 决定谁生效，
+        // via 也要用同一把尺：swap 形态下 legacyTierDecision 只是影子记账（照算
+        // 非 null），此前只判 `legacyTierDecision` 非空会把影子方的 via 写进台账，
+        // 「升档归因」在 swap 行上指向错误来源。
+        LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
           ? legacyTierDecision.via
           : tierSourceToLedgerVia(tierDecision.source)
       ) as 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited';
@@ -10496,7 +10515,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // exclude them from the model-latency quantiles.
       // C3-radical：trace 落盘已在影子 promise settle 回调里完成（layaTierChain），
       // 这里零等待零串行——另见 main.ts 同 shape 说明。
-      appendRoutingLedgerEntry({
+      // P1-05：这里只构造不提交，提交点挪到 vision / failover 重选之后（见块外
+      // engineTierLedgerEntry 的说明）。
+      engineTierLedgerEntry = {
         ts: new Date().toISOString(),
         sessionId,
         channel: 'engine',
@@ -10627,7 +10648,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 : strongTierVia,
             }]
           : undefined,
-      });
+      };
       // Phase 3 可观测性：一眼看出「这轮按什么维度选了谁、依据哪张表的哪个分、
       // 有没有被方向闸拦下」。vision 覆盖时 target 显示的是视觉模型，与文本维度
       // 无关，就不展开 target 段，免得误导排查。target 只在**真的升档**时才展开：
@@ -10669,13 +10690,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           'but the catalog resolved no image-capable model; keeping the turn model unchanged.',
         );
       } else if (normalizeModelIdForFailover(effectiveModel) !== normalizeModelIdForFailover(visionRouteModel)) {
-        console.log(
+          console.log(
           `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
           `model "${effectiveModel || 'none'}"` +
           `${currentModelCanSeeImages ? ' (image-capable but not the top vision model)' : ' cannot read them'}` +
           ` → "${visionRouteModel}".`,
         );
         effectiveModel = visionRouteModel;
+        // P1-05：视觉重选同步补记台账快照（构造/提交分离的意义所在）。
+        if (engineTierLedgerEntry) {
+          engineTierLedgerEntry.effectiveModel = visionRouteModel;
+        }
       } else {
         // Already on the vision target via the tier upgrade above — log it so
         // the turn is traceable without depending on the ledger.
@@ -10740,6 +10765,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             `"${effectiveModel}" with "${nextModel}" (tried: ${triedIds.join(', ')}).`,
           );
           effectiveModel = nextModel;
+          // P1-05：failover 换模同步补记台账快照。
+          if (engineTierLedgerEntry) {
+            engineTierLedgerEntry.effectiveModel = nextModel;
+          }
         } else {
           console.warn(
             `[CoworkAutoFailover] session=${sessionId} retry turn found no untried candidate ` +
@@ -10809,7 +10838,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         );
         startupSyncTriedModels.push(effectiveModel);
         effectiveModel = nextModel;
+        // P1-05：startupSync failover 同步补记台账快照。
+        if (engineTierLedgerEntry) {
+          engineTierLedgerEntry.effectiveModel = nextModel;
+        }
       }
+    }
+
+    // P1-05（2026-11-13 审计）：tier 台账的提交点——构造在 tier 块内、补记在
+    // vision / retry-failover / startupSync-failover 三处换模点、提交在此（全部
+    // 执行前重选完成之后）。tier 块没跑（非 auto / 分类门关）时 entry 为 null，
+    // 保持「无判档轮不写 tier 行」的原语义。fire-and-forget 契约不变。
+    if (engineTierLedgerEntry) {
+      appendRoutingLedgerEntry(engineTierLedgerEntry);
+      engineTierLedgerEntry = null;
     }
 
     // The model sync may wait up to SESSION_PATCH_SEND_TIMEOUT_MS on a slow

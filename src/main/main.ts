@@ -13961,7 +13961,14 @@ if (sessionAgentId !== 'main') {
             // 不改判档语义。实验轴标签由 l2Chain='laya' 独担，避免 B 臂行被现行
             // l1-l3-v3 统计管道漏统计（Step 3 #3 拍板）。
           } : {}),
-          ...(legacyTierDecision && directTierDecision && directL3Decision
+          // P1-03（2026-11-13 审计）：曾经的三条件把 `legacyTierDecision` 也算进
+          // 启动门——next 形态（routingChainMode='next'，legacy 判定恒 null）下
+          // 明明跑了合并层（directTierDecision / directL3Decision 有值、升档
+          // 结果有效），三元却整组落进 false 分支被记成 'disabled-route'，direct
+          // 通道的 tier 台账在 next 全量形态下系统性失真。修：启动门只看「合并层
+          // 是否真的跑了」的这两个产物；compare/legacy 形态下两者照算非 null，
+          // 原 tier 组（含 legacy 对比字段段）照写——行为对既有形态零变化。
+          ...(directTierDecision && directL3Decision
             ? {
                 ...buildTierLedgerFields({
                   decision: directTierDecision,
