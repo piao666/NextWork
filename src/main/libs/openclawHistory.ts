@@ -18,6 +18,18 @@ export interface GatewayHistoryEntry {
   timestamp?: number;
   usage?: { input?: number; output?: number; cacheRead?: number; totalTokens?: number };
   model?: string;
+  /**
+   * 这条 assistant 行的 `model` 字段是引擎的**记账标记**（`delivery-mirror` /
+   * `gateway-injected`），不是模型名 —— 入口已经把它拦成空（`model` 缺席）。
+   *
+   * 下游需要这个事实才能安全兜底：IM 投递镜像行（`message` 工具把结果发到钉钉）
+   * 在引擎侧就是这种形状，而它确实带 usage。若只看到「有 usage 无 model」，
+   * 无法区分「引擎没给模型」与「模型被我们拦掉了」—— 前者该保持空白，
+   * 后者该去同 run 邻居那里借模型（详见 openclawRuntimeAdapter 的
+   * `lastAssistantModel` 兜底）。判据必须具名，见
+   * src/common/openclawModelMarkers.ts 的文件头。
+   */
+  modelIsBookkeeping?: true;
   mediaAttachments?: GatewayHistoryMediaAttachment[];
 }
 
@@ -415,6 +427,7 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
   // Extract usage and model for assistant messages
   let usage: { input?: number; output?: number; cacheRead?: number; totalTokens?: number } | undefined;
   let model: string | undefined;
+  let modelIsBookkeeping: true | undefined;
   if (role === 'assistant') {
     if (isRecord(message.usage)) {
       const u = message.usage as Record<string, unknown>;
@@ -440,8 +453,15 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
     // 字面量「delivery-mirror」）。这里是所有历史回灌的公共入口，拦这里最彻底。
     // 定义、为什么展示层也要拦一道、为什么判据必须具名而不能按形状猜：
     // 见 src/common/openclawModelMarkers.ts 的文件头。
-    if (typeof message.model === 'string' && !isOpenClawBookkeepingModel(message.model)) {
-      model = message.model;
+    if (typeof message.model === 'string' && message.model.trim()) {
+      if (isOpenClawBookkeepingModel(message.model)) {
+        // 记账行：模型名是标记不是名字。拦掉伪名，同时**留下这个事实**
+        //（见 modelIsBookkeeping 的注释：下游要靠它区分「引擎没给」和
+        //「被我们拦掉了」）。
+        modelIsBookkeeping = true;
+      } else {
+        model = message.model;
+      }
     }
   }
 
@@ -451,6 +471,7 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
     ...(timestamp != null && { timestamp }),
     ...(usage && { usage }),
     ...(model && { model }),
+    ...(modelIsBookkeeping && { modelIsBookkeeping }),
     ...(mediaAttachments && { mediaAttachments }),
   };
 };

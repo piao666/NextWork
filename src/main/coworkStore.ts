@@ -2871,13 +2871,14 @@ this.writeSessionProjections([id], () => {
       const existingRows = this.db
         .prepare(
           `
-          SELECT type, content, created_at, metadata
+          SELECT id, type, content, created_at, metadata
           FROM cowork_messages
           WHERE session_id = ? AND type IN ('user', 'assistant')
           ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
         `,
         )
         .all(sessionId) as Array<{
+          id: string;
           type: 'user' | 'assistant';
           content: string;
           created_at: number;
@@ -2891,6 +2892,28 @@ this.writeSessionProjections([id], () => {
         const timestamps = existingTimestamps.get(key) ?? [];
         timestamps.push(timestamp);
         existingTimestamps.set(key, timestamps);
+      }
+
+      // 与 existingTimestamps / existingModels 完全同构的第三条索引：本地原有的 **id**。
+      // 重插时优先复用它，而不是无脑 uuidv4()。
+      //
+      // 为什么必须保住 id（2026-11-13 钉钉私聊 0007ba52 实证）：产物的 id 是
+      // `artifact-local-service-${messageId}-${index}` —— **messageId 一漂移，artifact
+      // id 就变**，而渲染层的归属闸门是 `turnMessageIds.has(a.messageId)`。full replace
+      // 把每条 user/assistant 全换新 uuid（本地 25 条被削到 20 条那一次），旧消息身上
+      // 的产物就再也挂不到任何 turn 上，卡片整片消失（用户报的「之前产出的本地文件
+      // 结果不显示了」）。同一条内容重插后沿用旧 id，这条链自然稳定。
+      //
+      // 队列语义与 existingTimestamps 一致（同一个 SQL、同一个顺序、shift() 消费），
+      // 所以重复内容的多条消息逐条对位、不会串号；preservedRows（tool_use/tool_result/
+      // system）的 id 不在这个索引里，天然不会撞。
+      const existingIds = new Map<string, string[]>();
+      for (const row of existingRows) {
+        if (!row.id) continue;
+        const key = `${row.type}\x1f${row.content}`;
+        const ids = existingIds.get(key) ?? [];
+        ids.push(row.id);
+        existingIds.set(key, ids);
       }
 
       // 与 existingTimestamps 完全对称的第二条索引：本地原有的**真 model**。
@@ -2971,12 +2994,14 @@ this.writeSessionProjections([id], () => {
       const nowFallbackSamples: string[] = [];
 
       for (const entry of authoritative) {
-        const id = uuidv4();
+        const existingKey = `${entry.role}\x1f${entry.text}`;
+        // 同一条消息（role + 正文全等）沿用本地原 id：产物 id 由 messageId 派生，
+        // id 一漂移卡片就掉（见 existingIds 的注释）。
+        const id = existingIds.get(existingKey)?.shift() ?? uuidv4();
         const baseMetadata = { isStreaming: false, isFinal: true };
         const mergedMetadata: Record<string, unknown> = entry.metadata
           ? { ...baseMetadata, ...entry.metadata }
           : baseMetadata;
-        const existingKey = `${entry.role}\x1f${entry.text}`;
         const matchingExistingTimestamps = existingTimestamps.get(existingKey);
         const existingTimestamp = matchingExistingTimestamps?.shift();
         // 回填本地原有的真 model。权威侧这次若是**空**的就必须回填 —— 引擎 chat.history

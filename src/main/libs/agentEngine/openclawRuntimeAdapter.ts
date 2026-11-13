@@ -275,9 +275,9 @@ import {
   findTailAlignment,
   getLocalMediaAttachmentsKey,
   isCronPromptCoveredBy,
+  isInSyncToleratingCronWakeAndLocalTail,
   isPendingScheduledTaskRunEntry,
   isSameReconciledEntryWithCronWrapper,
-  isInSyncToleratingCronWakeAndLocalTail,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -21711,17 +21711,39 @@ this.logAssistantModelLabel(
 
       // Extract authoritative user/assistant entries from gateway history
       const authoritativeEntries: ReconciledConversationEntry[] = [];
+      // **同一轮**里最近一条带真模型名的 assistant。
+      //
+      // 为什么要它：引擎的记账行（`model` 字段是 `delivery-mirror` /
+      // `gateway-injected` 这类标记，不是模型名）在入口就被拦成 `model` 缺席，
+      // 只留 `modelIsBookkeeping`（见 openclawHistory.ts 的 GatewayHistoryEntry）。
+      // 若就此放过，这条 assistant 落库时 metadata 只有 usage 没有 model ——
+      // 界面上的模型名整块不渲染（getMessageModelLabel 返回 null）。
+      // 2026-11-13 钉钉私聊 0007ba52 现场：定时任务用 `message` 工具把结果投到
+      // 钉钉，引擎侧落的正是记账行；同窗 13 条权威 assistant 里只有 entry=2 带
+      // 真名，其余靠 applyReusableLocalModel 按**正文精确匹配**回填，那一条正文
+      // 对不上（重插后正文也变过）就永久空白。
+      //
+      // 记账行与它前一条 assistant 属于同一个 run，模型必然相同 —— 借最近的真名
+      // 是这一轮唯一可靠的来源。**遇到 user 条即重置**：跨轮借会把上一轮的模型名
+      // 安到这一轮头上，显示错的比不显示更糟。
+      let lastAssistantModel: string | undefined;
       for (const entry of extractGatewayHistoryEntries(history.messages)) {
         const role = entry.role;
         if (role !== 'user' && role !== 'assistant') continue;
         const text = normalizeEntryText(role, entry.text, platformFlags);
         const mediaMetadata = role === 'user' ? buildGatewayMediaMetadata(entry) : undefined;
         if ((!text && !mediaMetadata) || shouldSuppressHeartbeatText(role, text)) continue;
+        if (role === 'user') {
+          lastAssistantModel = undefined;
+        }
         // Carry usage/model metadata for assistant messages and local media refs for user messages.
         let metadata: Record<string, unknown> | undefined;
         if (role === 'user') {
           metadata = mediaMetadata;
-        } else if (role === 'assistant' && (entry.usage || entry.model)) {
+        } else if (
+          role === 'assistant'
+          && (entry.usage || entry.model || entry.modelIsBookkeeping)
+        ) {
           metadata = {};
           if (entry.usage) {
             metadata.usage = {
@@ -21731,6 +21753,7 @@ this.logAssistantModelLabel(
           }
           if (entry.model) {
             metadata.model = entry.model;
+            lastAssistantModel = entry.model;
             this.logAssistantModelLabel(
               'history-reconcile',
               sessionId,
@@ -21738,6 +21761,19 @@ this.logAssistantModelLabel(
               undefined,
               entry.model,
               `entry=${authoritativeEntries.length + 1} gatewayHistory=${history.messages.length}`,
+            );
+          } else if (entry.modelIsBookkeeping && lastAssistantModel) {
+            // 记账行：模型名被入口拦掉了，借同轮最近的真名。
+            // 判据只认 `modelIsBookkeeping` —— 「引擎压根没给 model」是另一回事
+            //（可能压根不是模型产出的行），不能凭空造一个名字出来。
+            metadata.model = lastAssistantModel;
+            this.logAssistantModelLabel(
+              'history-reconcile',
+              sessionId,
+              null,
+              undefined,
+              lastAssistantModel,
+              `entry=${authoritativeEntries.length + 1} gatewayHistory=${history.messages.length} reason=neighbor-assistant-model`,
             );
           }
         }

@@ -6100,6 +6100,104 @@ test('reconcileWithHistory: assistant text and message model metadata do not ove
   expect(session.messages.some((message) => message.metadata?.model === 'kimi-k2.6-YoudaoInner')).toBe(true);
 });
 
+// 引擎的记账行（`model` 是 `delivery-mirror` / `gateway-injected` 标记，不是模型名）
+// 在 openclawHistory 入口就被拦成「model 缺席 + modelIsBookkeeping」。若不再兜底，
+// 这条 assistant 落库后 metadata 只有 usage 没有 model，界面上的模型名整块不渲染。
+// 2026-11-13 钉钉私聊 0007ba52 现场：定时任务用 `message` 工具把结果投到钉钉，
+// 引擎侧落的正是记账行 —— 用户看到的就是「私聊发送的，末尾没有模型名称」。
+test('reconcileWithHistory: bookkeeping rows borrow the neighboring assistant model', async () => {
+  const { session, store, getLastReplaceArgs } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '发一下周报', timestamp: 1, metadata: {} },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '发一下周报' },
+        { role: 'assistant', content: '整理好了，正在发送', model: 'glm-5.3' },
+        {
+          role: 'assistant',
+          content: '周报已发送到钉钉',
+          model: 'delivery-mirror',
+          usage: { input: 0, output: 0, totalTokens: 0 },
+        },
+      ],
+    }),
+  };
+
+  await adapter.reconcileWithHistory(session.id, 'managed:session-1');
+
+  const authoritative = getLastReplaceArgs()?.authoritative as Array<Record<string, unknown>>;
+  expect(authoritative).toHaveLength(3);
+  expect(authoritative[1].metadata).toMatchObject({ model: 'glm-5.3' });
+  // 记账行拿到的是同窗邻居的真名，不是字面量「delivery-mirror」。
+  expect(authoritative[2].metadata).toMatchObject({
+    model: 'glm-5.3',
+    usage: { inputTokens: 0, outputTokens: 0 },
+  });
+});
+
+test('reconcileWithHistory: bookkeeping rows do not borrow across user turns', async () => {
+  const { session, store, getLastReplaceArgs } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '第一轮', timestamp: 1, metadata: {} },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '第一轮' },
+        { role: 'assistant', content: '第一轮回复', model: 'glm-5.3' },
+        { role: 'user', content: '第二轮' },
+        // 这一轮的 assistant 只有记账行 —— 借上一轮的模型名等于显示错的模型，
+        // 比不显示更糟。
+        {
+          role: 'assistant',
+          content: '第二轮已投递',
+          model: 'delivery-mirror',
+          usage: { input: 0, output: 0, totalTokens: 0 },
+        },
+      ],
+    }),
+  };
+
+  await adapter.reconcileWithHistory(session.id, 'managed:session-1');
+
+  const authoritative = getLastReplaceArgs()?.authoritative as Array<Record<string, unknown>>;
+  expect(authoritative[1].metadata).toMatchObject({ model: 'glm-5.3' });
+  expect((authoritative[3].metadata as Record<string, unknown> | undefined)?.model).toBeUndefined();
+});
+
+test('reconcileWithHistory: a real model name is never replaced by the neighbor fallback', async () => {
+  const { session, store, getLastReplaceArgs } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '两个模型各说一句', timestamp: 1, metadata: {} },
+  ]);
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '两个模型各说一句' },
+        { role: 'assistant', content: '我是 glm', model: 'glm-5.3' },
+        { role: 'assistant', content: '我是 kimi', model: 'kimi-k2.6-YoudaoInner' },
+      ],
+    }),
+  };
+
+  await adapter.reconcileWithHistory(session.id, 'managed:session-1');
+
+  const authoritative = getLastReplaceArgs()?.authoritative as Array<Record<string, unknown>>;
+  expect(authoritative[1].metadata).toMatchObject({ model: 'glm-5.3' });
+  expect(authoritative[2].metadata).toMatchObject({ model: 'kimi-k2.6-YoudaoInner' });
+});
+
 test('reconcileWithHistory: carries gateway timestamps into replacement entries', async () => {
   const { session, store, getLastReplaceArgs } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
