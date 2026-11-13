@@ -4892,6 +4892,12 @@ const bindCoworkRuntimeForwarder = (): void => {
   );
 
   runtime.on('sessionStatus', (sessionId: string, status: string, inputLocked?: boolean) => {
+    // completed → running 回摆（2026-11-13 cron 空产出补跑实测）：那条会话先前
+    // 挂着的「已完成」桌面通知已不成立，按会话撤销（用户手动在同一会话续跑
+    // 也走这里，语义同样成立——旧完成事实被新运行取代）。
+    if (status === 'running') {
+      getDesktopNotificationManager().handleSessionResumed(sessionId);
+    }
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;

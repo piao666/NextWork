@@ -15077,7 +15077,15 @@ this.logAssistantModelLabel(
     // 会话置回 running：补跑轮的 started 事件未必到得了（归属解析/事件竞态都有
     // 先例），别让侧边栏在「已完成→running」之间闪一个错误中间态。补跑失败时
     // surfaceSilentCronCompletion 那条出口自己会把状态收回 completed。
+    // 2026-11-13 18:30 实测补的广播：updateSession 只改主进程 store，renderer
+    // 的会话状态全靠 sessionStatus 事件驱动。原先这里置了 running 却不广播，
+    // 而随后补跑轮 started 事件到 markCronSessionRunning 时又因「本地已 running」
+    // 早退（不重复广播）——renderer 在整个补跑窗口（本次 16s）都停在第一轮的
+    // 「已完成 · 5s 啥都没有」上，直到补跑产出落库才被动刷出来。置回 running 必须
+    // 连带把状态推出去，和 markCronSessionRunning 的三件套对齐。
     this.store.updateSession(sessionId, { status: 'running' });
+    this.emitSessionStatus(sessionId, 'running');
+    this.notifySessionsChanged(sessionId);
     console.log(
       '[OpenClawRuntime] a silent unattended cron run produced nothing; re-running the job on the same model.',
       `sessionId=${sessionId}`,
@@ -15096,6 +15104,9 @@ this.logAssistantModelLabel(
         this.cronEmptyRunRetryAttempts.set(jobId, attempts);
         if (this.store.getSession(sessionId)) {
           this.store.updateSession(sessionId, { status: 'completed' });
+          // 回摆同样要广播（与上面置 running 的修复同因）：不推 sessionStatus，
+          // renderer 会永远停在 running。
+          this.emitSessionStatus(sessionId, 'completed');
           this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
         }
       }
@@ -15104,6 +15115,8 @@ this.logAssistantModelLabel(
       this.cronEmptyRunRetryAttempts.set(jobId, attempts);
       if (this.store.getSession(sessionId)) {
         this.store.updateSession(sessionId, { status: 'completed' });
+        // 同上：回摆 completed 必须广播，renderer 才能跟上。
+        this.emitSessionStatus(sessionId, 'completed');
         this.surfaceSilentCronCompletion(sessionId, sessionKey, runId);
       }
     });
