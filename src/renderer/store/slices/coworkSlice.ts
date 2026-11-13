@@ -47,6 +47,7 @@ import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteS
 import { normalizePersistedSkillKeys } from './skillSlice';
 
 export interface DraftAttachment {
+  imageEdit?: import('../../../shared/imageEditing/types').ImageEditRequest;
   path: string;
   name: string;
   isImage?: boolean;
@@ -64,6 +65,8 @@ export interface DraftAttachment {
    * getCoworkAttachmentImageDataUrls() 取数组，不要各自判断。
    */
   dataUrls?: string[];
+  /** Full text of a large paste shown as a card; path is `pasted:<id>`. */
+  pastedText?: string;
 }
 
 export const PlanConfirmationState = {

@@ -394,7 +394,15 @@ const isRemoteOrInlineImageSrc = (src: string): boolean => {
   return /^(?:https?|data|blob):/i.test(src);
 };
 
-const resolveMarkdownImageSrc = (
+export const normalizeMarkdownLocalFilePath = (value: string): string => {
+  const cleaned = stripHashAndQuery(value.trim());
+  if (/^file:/i.test(cleaned)) return stripFileProtocol(cleaned);
+  let normalized = cleaned.replace(/^localfile:\/\//i, '');
+  if (/^\/[A-Za-z]:/.test(normalized)) normalized = normalized.slice(1);
+  return safeDecodeURIComponent(normalized);
+};
+
+export const resolveMarkdownImageSrc = (
   src: unknown,
   alt: unknown,
   resolveLocalFilePath?: (href: string, text: string) => string | null

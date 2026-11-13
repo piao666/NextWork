@@ -681,6 +681,7 @@ export interface CoworkMessageMetadata {
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
+  imageEdits?: import('../shared/imageEditing/types').ImageEditMessageSnapshot[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;

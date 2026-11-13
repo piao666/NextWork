@@ -35,6 +35,11 @@ import {
   getCoworkAttachmentImageDataUrls,
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
+import {
+  createPastedTextAttachment,
+  isPastedTextAttachment,
+  shouldPasteAsTextCard,
+} from '../../../shared/cowork/pastedText';
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
@@ -129,6 +134,8 @@ import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/opencla
 import { getCompactFolderName } from '../../utils/path';
 import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import type { BrowserAnnotationPayload } from '../artifacts';
+import { ImageEditDraftCard } from '../artifacts/imageEditor/ImageEditDraftCard';
+import { useImageEditSubmission } from '../artifacts/imageEditor/useImageEditSubmission';
 import {
   ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
   ACTIVE_CONTEXT_BADGE_ICON_CLASS,
@@ -182,6 +189,7 @@ import {
   resolveMediaMentionTrigger,
 } from './mediaMentionUtils';
 import MediaModelPicker from './MediaModelPicker';
+import { PastedTextAttachmentCard } from './PastedTextCards';
 import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PromptAttachmentStrip from './PromptAttachmentStrip';
@@ -935,6 +943,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // 「模型解析不到」这个判据只在同一个账号内才等价于「上游下架了」。跨账号时
     // 必须靠这个代际把自愈挡开，否则换账号会把上一个账号的基线判成失效模型。
     const authAccountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+    const authOwnerAccountKey = useSelector((state: RootState) => state.auth.ownerAccountKey);
     const currentSession = useSelector((state: RootState) => state.cowork.currentSession);
     const sessionInputLocked = useSelector((state: RootState) => (
       sessionId ? state.cowork.inputLockedSessionIds.includes(sessionId) : false
@@ -3247,6 +3256,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     resetGoalInput(false);
 }, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
   handleSubmitRef.current = handleSubmit;
+  useImageEditSubmission({
+    sessionId,
+    onSubmit,
+    isStreaming,
+    modelSupportsImage,
+    blocked: disabled || isPatchingModel || remoteManaged || isVoiceRecording
+      || modelSelectionRefreshPending || !effectiveModelIsAvailable || !isLoggedIn,
+    ownerAccountKey: authOwnerAccountKey,
+    accountGeneration: authAccountGeneration,
+    mediaSelection: queuedMediaSelection,
+    queueLimit: COWORK_STEER_QUEUE_LIMIT,
+  });
 
   const handleSelectSkill = useCallback((skill: Skill) => {
     console.log('[SkillSync] handleSelectSkill 触发', {
@@ -4128,10 +4149,47 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const handlePaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
     if (disabled || voiceInputLocksEditing) return;
     const files = getClipboardAttachmentFiles(event.clipboardData);
-    if (files.length === 0) return;
+    if (files.length > 0) {
+      event.preventDefault();
+      void handleIncomingFiles(files, 'paste');
+      return;
+    }
+    if (steerInputActive || goalInputActive) return;
+    const pastedText = event.clipboardData.getData('text/plain');
+    if (!shouldPasteAsTextCard(pastedText)) return;
     event.preventDefault();
-    void handleIncomingFiles(files, 'paste');
-  }, [disabled, handleIncomingFiles, voiceInputLocksEditing]);
+    const attachment = createPastedTextAttachment(pastedText);
+    dispatch(addDraftAttachment({ draftKey, attachment }));
+  }, [
+    disabled,
+    dispatch,
+    draftKey,
+    goalInputActive,
+    handleIncomingFiles,
+    steerInputActive,
+    voiceInputLocksEditing,
+  ]);
+
+  const handleInsertPastedTextAsText = useCallback((path: string) => {
+    const attachment = attachments.find(item => item.path === path);
+    if (!attachment || !isPastedTextAttachment(attachment)) return;
+    const textarea = textareaRef.current;
+    const selectionStart = textarea?.selectionStart ?? value.length;
+    const selectionEnd = textarea?.selectionEnd ?? value.length;
+    const nextValue = `${value.slice(0, selectionStart)}${attachment.pastedText}${value.slice(selectionEnd)}`;
+    const caret = selectionStart + attachment.pastedText.length;
+    setValue(nextValue);
+    dispatch(setDraftAttachments({
+      draftKey,
+      attachments: attachments.filter(item => item.path !== path),
+    }));
+    requestAnimationFrame(() => {
+      const nextTextarea = textareaRef.current;
+      if (!nextTextarea) return;
+      nextTextarea.focus();
+      nextTextarea.setSelectionRange(caret, caret);
+    });
+  }, [attachments, dispatch, draftKey, value]);
 
   // canSubmit 已下移到「定时任务模型是否可用」的判定之后 —— 它现在要读那个判据，
   // 而判据依赖 scheduledTask，定义在下面。
@@ -5326,6 +5384,26 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const attachmentPreviewContent = hasAttachments ? (
     <PromptAttachmentStrip onMouseDown={handleAttachmentPreviewMouseDown}>
       {attachments.map((attachment) => {
+        if (attachment.imageEdit) {
+          return (
+            <ImageEditDraftCard
+              key={attachment.path}
+              request={attachment.imageEdit}
+              onRemove={() => handleRemoveAttachment(attachment.path)}
+            />
+          );
+        }
+        if (isPastedTextAttachment(attachment)) {
+          return (
+            <PastedTextAttachmentCard
+              key={attachment.path}
+              path={attachment.path}
+              text={attachment.pastedText}
+              onRemove={handleRemoveAttachment}
+              onInsertAsText={handleInsertPastedTextAsText}
+            />
+          );
+        }
         const ml = mediaLabels.find(m => m.attachment.path === attachment.path);
         return (
           <AttachmentCard

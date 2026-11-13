@@ -26,7 +26,7 @@ function normalizeLocalPath(filePath: string): string {
   return normalized.replace(/\\/g, '/');
 }
 
-function buildLocalFileSrc(filePath: string, cacheKey: number): string {
+export function buildLocalFileSrc(filePath: string, cacheKey: number): string {
   const normalized = normalizeLocalPath(filePath);
   const pathForUrl = /^[A-Za-z]:/.test(normalized) || normalized.startsWith('/')
     ? normalized

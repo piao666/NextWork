@@ -5,9 +5,11 @@ import type { Artifact } from '@/types/artifact';
 import { openLocalPathWithToast } from '@/utils/localFileActions';
 import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '@/utils/pdfjsAssets';
 
+import type { ArtifactSelectedTextContext } from '../artifactSelectedText';
 import { fixPptxData } from '../share/pptxFix';
 import { getDocxExpectedPageCount, repaginateDocx, supplementDocxPageNumbers, waitForDocxLayout } from './docxPagination';
 import { localizeArtifactErrorText } from './errorText';
+import { officeDocumentView } from './office/officeEditors';
 import {
   type OfficePreviewZoomControlsConfig,
   useRegisterOfficePreviewZoomControls,
@@ -933,6 +935,7 @@ const FileInfoFallback: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
 
 interface DocumentRendererProps {
   artifact: Artifact;
+  selectedTextContext?: ArtifactSelectedTextContext;
 }
 
 type DocumentBranch = 'docx' | 'sheet' | 'pdf' | 'pptx' | 'file-info-fallback';
@@ -959,7 +962,9 @@ function resolveDocumentBranch(extension: string): DocumentBranch {
   }
 }
 
-const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact }) => {
+const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact, selectedTextContext }) => {
+  const officeView = officeDocumentView(artifact, selectedTextContext);
+  if (officeView) return officeView;
   const branch = resolveDocumentBranch(getExtension(artifact.fileName || artifact.filePath || ''));
 
   switch (branch) {

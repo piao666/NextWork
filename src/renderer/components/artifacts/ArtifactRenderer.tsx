@@ -3,10 +3,10 @@ import React from 'react';
 import type { Artifact } from '@/types/artifact';
 
 import type { ArtifactSelectedTextContext } from './artifactSelectedText';
+import ImageEditor from './imageEditor/ImageEditor';
 import CodeRenderer from './renderers/CodeRenderer';
 import DocumentRenderer from './renderers/DocumentRenderer';
 import HtmlRenderer from './renderers/HtmlRenderer';
-import ImageRenderer from './renderers/ImageRenderer';
 import MarkdownRenderer from './renderers/MarkdownRenderer';
 import MermaidRenderer from './renderers/MermaidRenderer';
 import SvgRenderer from './renderers/SvgRenderer';
@@ -26,7 +26,7 @@ const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedT
     case 'svg':
       return <SvgRenderer artifact={artifact} />;
     case 'image':
-      return <ImageRenderer artifact={artifact} />;
+      return <ImageEditor artifact={artifact} />;
     case 'video':
       return <VideoRenderer artifact={artifact} />;
     case 'mermaid':
@@ -36,7 +36,7 @@ const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedT
     case 'text':
       return <TextRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
     case 'document':
-      return <DocumentRenderer artifact={artifact} />;
+      return <DocumentRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
     case 'code':
       return <CodeRenderer artifact={artifact} />;
     case 'local-service':
