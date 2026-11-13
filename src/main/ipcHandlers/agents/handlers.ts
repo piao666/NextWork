@@ -13,6 +13,10 @@ import { bindCreatedAgent } from '../../im/agentCreationBindings';
 import type { CoworkEngineRouter } from '../../libs/agentEngine';
 import { recordGatewayConnectionEvent } from '../../libs/agentEngine/gatewayConnectionDiagnostics';
 import { cleanupLegacyAgentsMdIdentityBlockInWorkspace } from '../../libs/openclawAgentsMdIdentityMigration';
+import {
+  isInsideInstallDirectory,
+  WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE,
+} from '../../libs/workingDirectoryGuard';
 import { createAgentWithProfile, type CreateAgentWithProfileRequest } from './createWithProfile';
 
 type SyncOpenClawConfig = (options: {
@@ -109,6 +113,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Create,
     async (_event, request: CreateAgentWithProfileRequest) => {
       try {
+        // 护栏(2026-11-13 杜英含事故):创建时带的工作目录同样禁止落在安装目录内。
+        if (request?.workingDirectory !== undefined && isInsideInstallDirectory(request.workingDirectory)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const agent = createAgentWithProfile(request, getAgentManager(), deps.resolveAgentWorkspacePath,
           (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings));
         syncOpenClawConfig({ reason: 'agent-created' }).catch(err => {
@@ -129,6 +137,12 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Update,
     async (_event, id: string, updates: UpdateAgentRequest) => {
       try {
+        // 护栏(2026-11-13 杜英含事故):工作目录禁止落在程序安装目录内,
+        // 否则版本更新时安装器整树替换会把嵌套的产物一并卷走。渲染侧选目录时
+        // 有交互级拦截,这里是主进程闸门,双保险。
+        if (updates.workingDirectory !== undefined && isInsideInstallDirectory(updates.workingDirectory)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const previousAgent = getAgentManager().getAgent(id);
         const previousWorkingDirectory = previousAgent?.workingDirectory?.trim() || '';
         const nextWorkingDirectory = updates.workingDirectory?.trim() || '';

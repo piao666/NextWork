@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
-import { getCompactFolderName } from '../../utils/path';
+import { getCompactFolderName, isInsideInstallDirectory } from '../../utils/path';
 import ChevronRightIcon from '../icons/ChevronRightIcon';
 import ClockIcon from '../icons/ClockIcon';
 import FolderIcon from '../icons/FolderIcon';
@@ -259,19 +259,43 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
     return /^[a-zA-Z]:[/\\]?$/.test(dirPath.trim());
   };
 
+  const showFolderRejectedToast = (messageKey: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:showToast', {
+        detail: i18nService.t(messageKey),
+      }),
+    );
+  };
+
+  /**
+   * 选目录护栏(2026-11-13 杜英含事故):磁盘根目录 与 程序安装目录内部
+   * 都不允许作为工作目录。返回 true 表示已拦下(调用方直接 return)。
+   * 主进程各写入入口另有同口径闸门,这里只是让用户当场看到原因。
+   */
+  const rejectInvalidFolder = async (dirPath: string): Promise<boolean> => {
+    if (isWindowsDriveRoot(dirPath)) {
+      showFolderRejectedToast('folderDriveRootNotAllowed');
+      return true;
+    }
+    try {
+      const installDirectory = await window.electron.appInfo.getInstallDirectory();
+      if (installDirectory && isInsideInstallDirectory(dirPath, installDirectory)) {
+        showFolderRejectedToast('folderInsideInstallDirNotAllowed');
+        return true;
+      }
+    } catch (error) {
+      // 取不到安装目录时不阻断选择,保存链路的主进程闸门仍会兜底。
+      console.error('Failed to resolve install directory:', error);
+    }
+    return false;
+  };
+
   const handleAddFolder = async () => {
     onClose();
     try {
       const result = await window.electron.dialog.selectDirectory();
       if (result.success && result.path) {
-        if (isWindowsDriveRoot(result.path)) {
-          window.dispatchEvent(
-            new CustomEvent('app:showToast', {
-              detail: i18nService.t('folderDriveRootNotAllowed'),
-            }),
-          );
-          return;
-        }
+        if (await rejectInvalidFolder(result.path)) return;
         rememberRecentFolder(result.path);
         onSelectFolder(result.path);
       }
@@ -280,15 +304,8 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
     }
   };
 
-  const handleSelectRecentFolder = (path: string) => {
-    if (isWindowsDriveRoot(path)) {
-      window.dispatchEvent(
-        new CustomEvent('app:showToast', {
-          detail: i18nService.t('folderDriveRootNotAllowed'),
-        }),
-      );
-      return;
-    }
+  const handleSelectRecentFolder = async (path: string) => {
+    if (await rejectInvalidFolder(path)) return;
     rememberRecentFolder(path);
     onSelectFolder(path);
     onClose();
@@ -397,7 +414,7 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
             recentFolders.map((folder, index) => (
               <button
                 key={index}
-                onClick={() => handleSelectRecentFolder(folder)}
+                onClick={() => void handleSelectRecentFolder(folder)}
                 onMouseEnter={event => handleFolderMouseEnter(folder, event)}
                 onMouseLeave={handleFolderMouseLeave}
                 className="w-full px-3 py-2 text-left text-sm text-foreground transition-colors first:rounded-t-lg last:rounded-b-lg hover:bg-surface-raised"

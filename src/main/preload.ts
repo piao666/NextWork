@@ -1344,6 +1344,8 @@ contextBridge.exposeInMainWorld('electron', {
   appInfo: {
     getVersion: () => ipcRenderer.invoke('app:getVersion'),
     getSystemLocale: () => ipcRenderer.invoke('app:getSystemLocale'),
+    /** 程序安装目录(2026-11-13 工作目录护栏:渲染侧选目录时即时拦截用)。 */
+    getInstallDirectory: () => ipcRenderer.invoke('app:getInstallDirectory'),
     getKeyfromAttribution: () => ipcRenderer.invoke(AppIpcChannel.GetKeyfromAttribution),
     relaunch: () => ipcRenderer.invoke('app:relaunch'),
     openSystemNotificationSettings: () =>

@@ -592,6 +592,11 @@ import {
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
+import {
+  getInstallDirectory,
+  isInsideInstallDirectory,
+  WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE,
+} from './libs/workingDirectoryGuard';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
 import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
@@ -7421,6 +7426,9 @@ if (!gotTheLock) {
 
   ipcMain.handle('app:getVersion', () => app.getVersion());
   ipcMain.handle('app:getSystemLocale', () => app.getLocale());
+  // 工作目录护栏(2026-11-13 杜英含事故):渲染侧选目录后立即比对安装目录,
+  // 命中就地 toast 拦下,不依赖保存时的 IPC 报错。
+  ipcMain.handle('app:getInstallDirectory', () => getInstallDirectory());
   ipcMain.handle(AppIpcChannel.GetKeyfromAttribution, () => getKeyfromAttribution(getStore()));
 
   // Document reading IPC handler（登录相关文案/协议文档，供 DocumentModal 使用）
@@ -12167,6 +12175,11 @@ if (!gotTheLock) {
             error: 'Please select a task folder before submitting.',
           };
         }
+        // 护栏(2026-11-13 杜英含事故):只拦用户显式传入的目录,默认目录来自
+        // agent/config 的写入口(已各自设闸),这里再拦会把存量用户卡死。
+        if (options.cwd?.trim() && isInsideInstallDirectory(options.cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const imageAttachmentValidation = validateCoworkImageAttachmentsForRuntime(options.imageAttachments);
         if (imageAttachmentValidation.ok === false) {
           return {
@@ -13487,6 +13500,10 @@ if (sessionAgentId !== 'main') {
         if (!selectedTaskDirectory) {
           return { success: false, error: 'Please select a task folder before submitting.' };
         }
+        // 护栏(2026-11-13 杜英含事故):只拦用户显式传入的目录。
+        if (options.cwd?.trim() && isInsideInstallDirectory(options.cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const title = options.title?.trim()
           || buildSessionTitleFromInput(prompt, t('coworkDefaultSessionTitle'));
         const session = store.createSession(
@@ -14084,6 +14101,10 @@ if (sessionAgentId !== 'main') {
         const cwd = options?.cwd?.trim();
         if (!sessionId || !cwd) {
           return { success: false, error: 'Session id and cwd are required' };
+        }
+        // 护栏(2026-11-13 杜英含事故):会话 cwd 同样禁止落在程序安装目录内。
+        if (isInsideInstallDirectory(cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
         }
         const coworkStoreInstance = getCoworkStore();
         const existing = coworkStoreInstance.getSession(sessionId);
@@ -15375,6 +15396,11 @@ if (sessionAgentId !== 'main') {
     embeddingRemoteApiKey?: string;
   }) => {
     try {
+      // 护栏(2026-11-13 杜英含事故):全局工作目录禁止落在程序安装目录内,
+      // 否则版本更新时安装器整树替换会把嵌套的工作目录一并卷走。
+      if (config.workingDirectory !== undefined && isInsideInstallDirectory(config.workingDirectory)) {
+        return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+      }
       const normalizedExecutionMode =
         config.executionMode && String(config.executionMode) === 'container'
           ? 'local'

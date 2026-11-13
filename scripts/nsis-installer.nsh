@@ -113,6 +113,13 @@ Var lobsterHiddenExecLaunchError
   Var lobsterOldUninstallLaunchStatus
   Var lobsterNewInstallValidationStatus
   Var lobsterNewInstallValidationReason
+  ; User data living inside the install directory (2026-11-13 incident).
+  ; Top-level entries in the backup tree that the freshly extracted tree does
+  ; not own are user files; they must be moved back before the backup is
+  ; deleted. Status values: not-applicable / preserved / helper-launch-failed
+  ; / helper-not-found / unexpected-exit-<code>.
+  Var lobsterUserDataPreserveStatus
+  Var lobsterUserDataPreserveOutcome
   !ifndef APP_PACKAGE_URL
     Var lobsterPackageMaterializeStartTick
   !else
@@ -3546,6 +3553,93 @@ IfFileExists "$INSTDIR\resources\cfmind\gateway-bundle.mjs" NewInstallPrevalidat
   ; unlike NSIS Exec, creates no console window), so this phase is
   ; "scheduled", not complete.
   ${If} $lobsterOldInstallRenameStatus == "committed"
+    ; -- Salvage user data that lived inside the install directory --
+    ;
+    ; 2026-11-13 incident: a user had pointed their working directory at
+    ; <install dir>\project1. An update renamed the old tree aside and then
+    ; recursively force-deleted it, taking the user's work with it (and
+    ; Remove-Item -Force bypasses the recycle bin). The installer assumed the
+    ; install directory only ever contains program files; that assumption is
+    ; wrong for existing users, and this step is what makes it safe.
+    ;
+    ; Program files are recognised by name collision with the freshly
+    ; extracted tree: whatever electron-builder just wrote is, by definition,
+    ; a program file. Anything in the old tree with no counterpart in the new
+    ; one was never written by the installer and must be moved back before
+    ; the backup may be deleted. This tracks Electron's top-level file list
+    ; automatically instead of hardcoding a manifest that would drift.
+    ;
+    ; The move is a same-volume rename (the backup directory sits next to the
+    ; install directory), so it is instant. A name collision on the
+    ; destination means the user has a file where the new tree expects no
+    ; program file; we never overwrite and never delete in that case, and
+    ; fall through to the fail-closed branch below.
+    ;
+    ; Known limit: only top-level entries are considered. A working directory
+    ; nested inside a program directory (e.g. <install dir>\resources\work)
+    ; is still inside a name the new tree owns, so it is not salvaged here.
+    ; The application-side guard (workingDirectoryGuard) is what stops new
+    ; users from creating such a layout.
+    StrCpy $lobsterUserDataPreserveStatus "not-applicable"
+    StrCpy $lobsterUserDataPreserveOutcome "none"
+    StrCpy $0 ""
+    StrCpy $1 ""
+    ClearErrors
+    StrCmp $lobsterTrustedPowerShellPath "" UserDataPreserveHelperMissing
+      System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_PRESERVE_BACKUP", t "$lobsterOldInstallBackupPath")i'
+      System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_PRESERVE_INSTALL", t "$INSTDIR")i'
+      Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
+        $$backup = $$env:LOBSTERAI_PRESERVE_BACKUP;\
+        $$install = $$env:LOBSTERAI_PRESERVE_INSTALL;\
+        if (-not $$backup -or -not $$install) { Write-Output \"preserve-missing-env\"; exit 23 };\
+        if (-not (Test-Path -LiteralPath $$backup -PathType Container)) { Write-Output \"preserve-missing-backup\"; exit 20 };\
+        if (-not (Test-Path -LiteralPath $$install -PathType Container)) { Write-Output \"preserve-missing-install\"; exit 21 };\
+        if ($$backup.TrimEnd(\"\\\") -eq $$install.TrimEnd(\"\\\")) { Write-Output \"preserve-same-path\"; exit 25 };\
+        try { $$entries = @(Get-ChildItem -LiteralPath $$backup -Force -ErrorAction Stop) } catch { Write-Output (\"preserve-enumerate-failed error=\" + $$_.Exception.Message); exit 24 };\
+        $$moved = 0;\
+        $$conflicts = @();\
+        $$failures = @();\
+        foreach ($$e in $$entries) {\
+          $$dest = Join-Path -Path $$install -ChildPath $$e.Name;\
+          if (Test-Path -LiteralPath $$dest) { continue };\
+          try { Move-Item -LiteralPath $$e.FullName -Destination $$dest -ErrorAction Stop; $$moved++ }\
+          catch { $$failures += ($$e.Name + \":\" + $$_.Exception.Message) }\
+        };\
+        Write-Output (\"preserved=\" + $$moved + \" failed=\" + $$failures.Count + \" total=\" + $$entries.Count);\
+        if ($$failures.Count -gt 0) { Write-Output (\"preserve-failures=\" + ($$failures -join \" | \")); exit 22 };\
+        exit 0"'
+      !insertmacro LobsterExecHiddenToStack
+      Pop $0
+      Pop $1
+      System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_PRESERVE_BACKUP", t "")i'
+      System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_PRESERVE_INSTALL", t "")i'
+      ; The exit code is the only control-flow signal: helper stdout carries a
+      ; trailing CRLF, so matching on output text is a silent-failure trap
+      ; (same lesson as LOBSTER_SKILL_BACKUP_EXIT_* at the top of this file).
+      ; The helper emits one line per outcome, so the captured output stays
+      ; log-safe.
+      StrCpy $lobsterUserDataPreserveOutcome "$1" 200
+      StrCmp $0 "error" 0 UserDataPreserveCheckSuccess
+        StrCpy $lobsterUserDataPreserveStatus "helper-launch-failed"
+        Goto UserDataPreserveLog
+      UserDataPreserveCheckSuccess:
+      StrCpy $lobsterUserDataPreserveStatus "unexpected-exit-$0"
+      StrCmp $0 "0" 0 UserDataPreserveLog
+        StrCpy $lobsterUserDataPreserveStatus "preserved"
+      Goto UserDataPreserveLog
+    UserDataPreserveHelperMissing:
+      StrCpy $lobsterUserDataPreserveStatus "helper-not-found"
+    UserDataPreserveLog:
+    FileOpen $2 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $2 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $2 "$8 phase=user-data-preserve-complete attempt_id=$lobsterInstallerAttemptId status=$lobsterUserDataPreserveStatus exit_code=$0 outcome=$lobsterUserDataPreserveOutcome backup_path=$lobsterOldInstallBackupPath install_path=$INSTDIR$\r$\n"
+    FileClose $2
+
+    ; Only "preserved" may proceed to delete the backup tree. Anything else
+    ; means the move did not verifiably complete and the backup tree is the
+    ; last copy of the user's files, so it stays.
+    StrCmp $lobsterUserDataPreserveStatus "preserved" 0 UserDataPreserveNotClean
     StrCpy $0 "success"
     System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_OLD_CLEANUP_PATH", t "$lobsterOldInstallBackupPath")i'
     ClearErrors
@@ -3564,6 +3658,25 @@ IfFileExists "$INSTDIR\resources\cfmind\gateway-bundle.mjs" NewInstallPrevalidat
     !insertmacro GetTimestamp $8
     FileWrite $2 "$8 phase=old-install-cleanup-scheduled attempt_id=$lobsterInstallerAttemptId dispatch=$0 backup_path=$lobsterOldInstallBackupPath target=exact-current-backup cleanup_mode=async-exec-after-commit$\r$\n"
     FileClose $2
+    Goto InstallFinalizeComplete
+
+  UserDataPreserveNotClean:
+    ; The new tree is installed and registered, but the old tree still holds
+    ; entries the new tree does not own, so it cannot be deleted. Never
+    ; continue into the cleanup phase: a partial move plus a recursive delete
+    ; is exactly how the 2026-11-13 loss happened. Exit non-zero so the
+    ; installer reports failure, and tell the user where their files are.
+    FileOpen $2 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $2 0 END
+    !insertmacro GetTimestamp $8
+    FileWrite $2 "$8 phase=user-data-preserve-abort attempt_id=$lobsterInstallerAttemptId outcome=recovery-required status=$lobsterUserDataPreserveStatus exit_code=$0 backup=$lobsterOldInstallBackupPath install=$INSTDIR$\r$\n"
+    FileClose $2
+MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+5B8C}${U+6210}${U+FF0C}${U+4F46}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+91CC}${U+6709}${U+90E8}${U+5206}${U+7528}${U+6237}${U+6587}${U+4EF6}${U+6CA1}${U+80FD}${U+81EA}${U+52A8}${U+8FC1}${U+79FB}${U+56DE}${U+65B0}${U+7684}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+3002}$\r$\n${U+8FD9}${U+4E9B}${U+6587}${U+4EF6}${U+5DF2}${U+539F}${U+6837}${U+4FDD}${U+7559}${U+5728}${U+5907}${U+4EFD}${U+76EE}${U+5F55}${U+4E2D}${U+FF0C}${U+4E0D}${U+4F1A}${U+4E22}${U+5931}${U+FF1A}$\r$\n$\r$\n$lobsterOldInstallBackupPath$\r$\n$\r$\n${U+8BF7}${U+624B}${U+52A8}${U+628A}${U+9700}${U+8981}${U+7684}${U+6587}${U+4EF6}${U+4ECE}${U+5907}${U+4EFD}${U+76EE}${U+5F55}${U+79FB}${U+51FA}${U+FF0C}${U+518D}${U+5220}${U+9664}${U+8BE5}${U+5907}${U+4EFD}${U+76EE}${U+5F55}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+    ${If} ${Silent}
+      Banner::destroy
+    ${EndIf}
+    SetErrorLevel 4
+    Quit
   ${EndIf}
   Goto InstallFinalizeComplete
 

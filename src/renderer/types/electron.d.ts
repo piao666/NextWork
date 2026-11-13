@@ -1775,6 +1775,8 @@ interface IElectronAPI {
   appInfo: {
     getVersion: () => Promise<string>;
     getSystemLocale: () => Promise<string>;
+    /** 程序安装目录(工作目录护栏用)。 */
+    getInstallDirectory: () => Promise<string>;
     getKeyfromAttribution: () => Promise<{ firstKeyfrom: string; latestKeyfrom: string }>;
     relaunch: () => Promise<void>;
     openSystemNotificationSettings: () => Promise<{ success: boolean; error?: string }>;
