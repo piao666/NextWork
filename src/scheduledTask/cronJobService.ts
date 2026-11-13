@@ -1536,7 +1536,17 @@ export class CronJobService {
     const snapshot = this.taskSnapshot;
     if (!snapshot) return [];
     try {
-      return snapshot.load() ?? [];
+      const tasks = snapshot.load() ?? [];
+      // `runningAtMs` 是「这一轮正在飞」的瞬时标记，只对写下它的那个进程成立。
+      // 这份快照是引擎冷启动窗口里回给渲染层的**静态残影**（handlers 的 ready:false
+      // 分支）：原样带上它，详情页会拿它当计时起点现算「已运行 {duration}」，从快照
+      // 落库那一刻一路往上滚（2026-11-13 报障：引擎启动后显示「已运行 5m7s」，而那
+      // 一轮 22 秒前就跑完了）。只剥出参、不动存储：快照其余字段（上次运行时刻、
+      // 结论、下次运行）是如实的静态记录，保留给「引擎没起来也别让数据凭空消失」。
+      return tasks.map((task): ScheduledTask => ({
+        ...task,
+        state: { ...task.state, runningAtMs: null },
+      }));
     } catch (error) {
       console.warn('[CronJobService] failed to read the task list snapshot:', error);
       return [];

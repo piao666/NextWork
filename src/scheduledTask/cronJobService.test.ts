@@ -1639,6 +1639,53 @@ describe('buildGatewayJobRepairPatch', () => {
   });
 });
 
+describe('listJobsSnapshot', () => {
+  // 2026-11-13 报障：引擎冷启动窗口里（handlers 的 ready:false 分支）渲染层拿到
+  // 快照残影，其中 runningAtMs 是「上一进程看到的那一轮正在飞」的瞬时标记。详情页
+  // 拿它当计时起点现算「已运行 {duration}」，从快照落库那一刻一路往上滚（现场
+  // 「已运行 5m7s」，那一轮其实 22 秒前就跑完了）。listJobsSnapshot 在出口剥掉它，
+  // 其余静态字段（上次运行时刻/结论/下次运行）如实保留。
+  test('strips the transient runningAtMs marker from the cold-start snapshot', () => {
+    // 快照存的是 mapGatewayJob 的产物（listJobs 保存时映射），保存那一刻
+    // runningAtMs 有值 ⇒ lastStatus 也被映射成了 running —— 一并原样保留，
+    // 由渲染层 getTaskDisplayStatus 的 15 分钟闸收口。
+    const runningAtMs = 1_700_000_000_000;
+    const storedTask = mapGatewayJob(makeGatewayJob({
+      state: {
+        runningAtMs,
+        lastRunAtMs: runningAtMs + 100,
+        lastRunStatus: GatewayStatus.Ok,
+        nextRunAtMs: runningAtMs + 3_600_000,
+      },
+    }));
+    const service = new CronJobService({
+      getGatewayClient: () => null,
+      ensureGatewayReady: async () => {},
+      taskSnapshot: {
+        load: () => [storedTask],
+        save: () => {},
+      },
+    });
+
+    const tasks = service.listJobsSnapshot();
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].state.runningAtMs).toBeNull();
+    // 静态残影的其余字段不被这次剥离波及。
+    expect(tasks[0].state.lastRunAtMs).toBe(runningAtMs + 100);
+    expect(tasks[0].state.nextRunAtMs).toBe(runningAtMs + 3_600_000);
+  });
+
+  test('keeps returning [] when no snapshot was ever saved', () => {
+    const service = new CronJobService({
+      getGatewayClient: () => null,
+      ensureGatewayReady: async () => {},
+      taskSnapshot: { load: () => null, save: () => {} },
+    });
+    expect(service.listJobsSnapshot()).toEqual([]);
+  });
+});
+
 describe('mapGatewayTaskState', () => {
   test('maps ok status to success', () => {
     const state = mapGatewayTaskState({

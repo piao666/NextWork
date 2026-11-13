@@ -12,7 +12,11 @@ import {
   isLocalProviderSkippedError,
   resolveScheduledTaskOnlyErrorKey,
 } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
-import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
+import {
+  DEFAULT_AGENT_TURN_TIMEOUT_SECONDS,
+  TIMEOUT_DURATION_TOLERANCE_MS,
+  isScheduledTaskTimeoutFailure,
+} from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
   ScheduleCron,
@@ -999,9 +1003,8 @@ export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDispla
  * 这个标记由引擎在 run 开始时写进 job state，正常情况下结束时的写回会覆盖它。
  * 但写回会被丢：2026-09-27 当天日志里 116 次 `started` 对 115 次 `finished`，
  * 17:41:15 那一轮永远没有结局事件（引擎侧 receipt 却是 ok），标记就留在了 job
- * state 里，直到下一轮成功才被覆盖。而**引擎从不写 `runningAtMs`**（state_json
- * 里根本没这个字段），这个标记是界面判「运行中」的唯一依据 —— 于是任务早跑完了，
- * 卡片和详情页还在转，用户看到的就是「上个任务没停止」。
+ * state 里，直到下一轮成功才被覆盖。这个标记是界面判「运行中」的依据之一 —— 于是
+ * 任务早跑完了，卡片和详情页还在转，用户看到的就是「上个任务没停止」。
  *
  * 判据用 `lastRunAtMs`：它是**本轮开始时刻**，真在跑的任务也不会刷新它，所以
  * `now - lastRunAtMs` 就是这一轮已经过去的时间。取 15 分钟是为了留足余量 ——
@@ -1013,9 +1016,50 @@ export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDispla
  */
 const RUNNING_STALE_MS = 15 * 60 * 1000;
 
+/**
+ * `runningAtMs` 分支的时效上限：一轮 agentTurn 的墙钟超时 + 容差。
+ *
+ * 引擎在 run 起飞时写 `runningAtMs`（run-admission.ts），收尾时清空（timer-outcomes
+ * 的 applyJobResult）。但清空那一次状态推送会被丢：轮询早退（getGatewayClient 为
+ * null）、ws 断连、快照回读（ready:false）都拿不到清空后的值 —— 残留的起点被
+ * 「已运行 {duration}」拿去现算，数字每秒膨胀。所以这支判据必须自带时效闸。
+ *
+ * 上限取任务自己的 `timeoutSeconds`（缺省对齐引擎 AGENT_TURN_SAFETY_TIMEOUT_MS
+ * = 60 分钟）：真在跑的轮次最长就活到墙钟上限，越过上限（+容差吸收 abort/finalize
+ * 时序差，与 isScheduledTaskTimeoutFailure 同一对常量）还挂着的起点一定不是这一轮。
+ * 不能复用上面的 15 分钟：那是对「引擎没写 runningAtMs 时代」实测时长的经验值，
+ * 套到这里会把配了长超时的真在跑任务误判成没在跑。
+ */
+function resolveRunningAtStaleLimitMs(payload: ScheduledTaskPayload): number {
+  const timeoutSeconds =
+    payload.kind === 'agentTurn' ? payload.timeoutSeconds : undefined;
+  // 与 isScheduledTaskTimeoutFailure 同一约定：配了 ≤0（引擎按「无上限」处理）或
+  // 没配时按缺省安全上限兜底，渲染层不重复引擎的分支逻辑。
+  const effectiveTimeoutSeconds =
+    typeof timeoutSeconds === 'number' && timeoutSeconds > 0
+      ? timeoutSeconds
+      : DEFAULT_AGENT_TURN_TIMEOUT_SECONDS;
+  return effectiveTimeoutSeconds * 1000 + TIMEOUT_DURATION_TOLERANCE_MS;
+}
+
 export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
-  if (state.runningAtMs) return TaskDisplayStatus.Running;
+  if (state.runningAtMs) {
+    // 引擎收尾写 `lastRunAtMs = result.startedAt`，与起飞时写的 runningAtMs 同一
+    // 毫秒值；顺序执行的前一轮起点又必然更早。所以 `lastRunAtMs >= runningAtMs`
+    // 是零误报的「这一轮早已收尾」信号 —— 起点还在只是清空它的那次推送没送到。
+    // （settlePendingRun 的派发锁判据用的就是同款比较，两边口径一致。）
+    const concluded =
+      state.lastRunAtMs !== null && state.lastRunAtMs >= state.runningAtMs;
+    if (!concluded && Date.now() - state.runningAtMs <= resolveRunningAtStaleLimitMs(task.payload)) {
+      return TaskDisplayStatus.Running;
+    }
+    // 残留：concluded 或越过墙钟上限。**直接**按「上一次运行」的如实结论判 —— 不能
+    // 掉进下面 lastStatus === 'running' 那支：映射层（mapGatewayTaskState）见
+    // runningAtMs 有值就把 lastStatus 翻成了 running，那是同一个标记污染出来的
+    // 同源证据，不是独立判据，经 15 分钟闸会把 Running 续回来。
+    return classifySettledTaskStatus(task);
+  }
   if (state.lastStatus === 'running') {
     const startedAtMs = state.lastRunAtMs;
     if (startedAtMs === null || Date.now() - startedAtMs <= RUNNING_STALE_MS) {
@@ -1024,6 +1068,12 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
     // 残留：本轮早就过了任何可能的运行时长，引擎却没留下结局。按「上一次运行」
     // 的如实结论往下判 —— running 不是结论，不该被当成结论展示。
   }
+  return classifySettledTaskStatus(task);
+}
+
+/** 「不再运行中」之后的终局分类：按启用态与上一次运行结论如实判。 */
+function classifySettledTaskStatus(task: ScheduledTask): TaskDisplayStatus {
+  const { state } = task;
   if (!task.enabled) return TaskDisplayStatus.Paused;
   if (state.lastStatus === 'success') return TaskDisplayStatus.Success;
   if (state.lastStatus === 'error') return TaskDisplayStatus.Error;
