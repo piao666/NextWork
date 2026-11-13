@@ -164,6 +164,7 @@ import {
   getAutoPreviewOpenTarget,
   selectAutoPreviewArtifact,
 } from '../artifacts/autoPreviewPolicy';
+import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { localizeArtifactErrorText } from '../artifacts/renderers/errorText';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
@@ -6329,6 +6330,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 message={turn.userMessage}
                 skills={skills}
                 marketplaceKits={marketplaceKits}
+                sessionId={currentSession.id}
                 onReEdit={remoteManaged ? undefined : handleReEdit}
                 onResend={remoteManaged || isSessionBusy ? undefined : handleResendMessage}
                 onLocateSelectedText={handleLocateSelectedText}
@@ -7529,6 +7531,7 @@ if (isAgentBrowserPreviewTabOpen) {
     )}
       </div>
     </div>
+    <ImageStudioHost sessionId={currentSession.id} />
     </LocalFileRescueProvider>
     </ArtifactFileShareProvider>
   );

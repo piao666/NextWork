@@ -25,6 +25,7 @@ import {
 } from '../../shared/browserWebAccess/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
+import { OFFICE_EDITORS } from '../../shared/office/editors';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyLimit } from '../../shared/openclawTranscript/constants';
 import type {
@@ -56,6 +57,7 @@ import type { Agent, CoworkConfig, CoworkExecutionMode } from '../coworkStore';
 import { cpRecursiveSync } from '../fsCompat';
 import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '../im/types';
 import type { DingTalkInstanceConfig, EmailMultiInstanceConfig, FeishuInstanceConfig, NeteaseBeeChanConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, WecomInstanceConfig, WeixinOpenClawConfig } from '../im/types';
+import type { OfficeMcpStdioLaunch } from '../office/core/officeMcpServer';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from '../skills/mediaSkillVisibility';
@@ -2788,6 +2790,7 @@ type OpenClawConfigSyncDeps = {
   getBrowserCallbackUrl?: () => string | null;
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
+  getOfficeMcpServers?: () => Record<string, OfficeMcpStdioLaunch>;
   getMcpBridgeSecret?: () => string;
   /** 云平台 Agent-CLI(nextclaw)的登录态 token;未登录返回 null。 */
   getNextclawAccessToken?: () => string | null;
@@ -2822,6 +2825,7 @@ export class OpenClawConfigSync {
   private readonly getBrowserCallbackUrl?: () => string | null;
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
+  private readonly getOfficeMcpServers?: () => Record<string, OfficeMcpStdioLaunch>;
   private readonly getMcpBridgeSecret?: () => string;
   private readonly getNextclawAccessToken?: () => string | null;
   private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
@@ -2856,6 +2860,7 @@ export class OpenClawConfigSync {
     this.getBrowserCallbackUrl = deps.getBrowserCallbackUrl;
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
+    this.getOfficeMcpServers = deps.getOfficeMcpServers;
     this.getMcpBridgeSecret = deps.getMcpBridgeSecret;
     this.getNextclawAccessToken = deps.getNextclawAccessToken;
     this.getSkillsList = deps.getSkillsList;
@@ -3155,7 +3160,6 @@ export class OpenClawConfigSync {
         return result;
       }
     }
-
     let allProvidersMap: Record<string, OpenClawProviderSelection['providerConfig']> = {};
     const perModelCustomDefaults: Record<string, OpenClawAgentModelDefault> = {};
     const candidateModelProfiles: Record<string, ModelRuntimeProfileType> = {};
@@ -3950,6 +3954,13 @@ export class OpenClawConfigSync {
           },
         };
       }
+    }
+    for (const [serverName, launch] of Object.entries(this.getOfficeMcpServers?.() ?? {})) {
+      nativeMcpServers[serverName] = {
+        command: launch.command,
+        args: launch.args,
+        ...(Object.keys(launch.env).length > 0 ? { env: launch.env } : {}),
+      };
     }
     const nativeMcpServerCount = Object.keys(nativeMcpServers).length;
     if (nativeMcpServerCount > 0) {
@@ -5119,6 +5130,9 @@ export class OpenClawConfigSync {
       // continuation of "after writing the plan".
       sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
+      for (const editor of OFFICE_EDITORS) {
+        if (editor.agent.prompt) sections.push(editor.agent.prompt);
+      }
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
         sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);

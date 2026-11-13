@@ -87,6 +87,10 @@ export type BrowserToolResponse = {
   isError?: boolean;
 };
 
+export type EditorToolRequest = BrowserToolRequest;
+export type EditorToolResponse = BrowserToolResponse;
+export type EditorToolHandler = (request: EditorToolRequest) => Promise<EditorToolResponse>;
+
 export type DingtalkTokenResponse = {
   accessToken: string;
   expiresAt: number;
@@ -117,6 +121,7 @@ export class McpBridgeServer {
   private onAskUserDismissCallback: ((requestId: string) => void) | null = null;
   private onMediaGenerationCallback: ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>) | null = null;
   private onBrowserToolCallback: ((request: BrowserToolRequest) => Promise<BrowserToolResponse>) | null = null;
+  private readonly editorTools = new Map<string, { editorName: string; handler: EditorToolHandler }>();
   private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
   private onWebSearchCallback: ((request: WebSearchRequest) => Promise<WebSearchResponse>) | null = null;
 
@@ -139,6 +144,10 @@ export class McpBridgeServer {
 
   get browserCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/browser/tool` : null;
+  }
+
+  editorCallbackUrl(route: string): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/${route}/tool` : null;
   }
 
   get dingtalkTokenCallbackUrl(): string | null {
@@ -175,6 +184,10 @@ export class McpBridgeServer {
 
   onBrowserTool(callback: (request: BrowserToolRequest) => Promise<BrowserToolResponse>): void {
     this.onBrowserToolCallback = callback;
+  }
+
+  onEditorTool(route: string, editorName: string, handler: EditorToolHandler): void {
+    this.editorTools.set(route, { editorName, handler });
   }
 
   onWebSearch(callback: (request: WebSearchRequest) => Promise<WebSearchResponse>): void {
@@ -334,6 +347,13 @@ export class McpBridgeServer {
 
     if (req.url?.startsWith('/browser/tool')) {
       await this.handleBrowserTool(req, res);
+      return;
+    }
+
+    const editorRoute = /^\/([a-z][a-z0-9-]*)\/tool(?:[/?]|$)/.exec(req.url ?? '')?.[1];
+    const editorTool = editorRoute ? this.editorTools.get(editorRoute) : undefined;
+    if (editorTool) {
+      await this.handleEditorTool(req, res, editorTool.handler, editorTool.editorName);
       return;
     }
 
@@ -500,6 +520,42 @@ export class McpBridgeServer {
           isError: true,
         }));
       }
+    }
+  }
+
+  private async handleEditorTool(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    callback: EditorToolHandler,
+    editorName: string,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const reply = (status: number, payload: BrowserToolResponse): void => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      const request = JSON.parse(await this.readBody(req)) as EditorToolRequest;
+      if (typeof request.tool !== 'string' || !request.tool.trim()) {
+        reply(400, { content: [{ type: 'text', text: `Missing ${editorName} tool name.` }], isError: true });
+        return;
+      }
+      const result = await callback({
+        tool: request.tool,
+        args: request.args && typeof request.args === 'object' && !Array.isArray(request.args)
+          ? request.args
+          : {},
+      });
+      log('INFO', `${editorName} tool ${request.tool} completed in ${Date.now() - startedAt}ms with isError=${result.isError ?? false}`);
+      reply(200, result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('ERROR', `${editorName} tool request failed after ${Date.now() - startedAt}ms: ${message}`);
+      reply(500, {
+        content: [{ type: 'text', text: `LobsterAI ${editorName} editor error: ${message}` }],
+        isError: true,
+      });
     }
   }
 

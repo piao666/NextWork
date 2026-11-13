@@ -120,6 +120,7 @@ export interface CoworkMessageMetadata {
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
   imageAttachmentPreviews?: CoworkImageAttachmentPreview[];
+  imageEdits?: import('../../shared/imageEditing/types').ImageEditMessageSnapshot[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;

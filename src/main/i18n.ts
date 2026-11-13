@@ -12,10 +12,15 @@
  *   const msg = t('imMissingCredentials', { fields: 'appId, appSecret' });
  */
 
+import { imageEditingTranslations } from '../shared/imageEditing/copy';
+import { mediaTranslations } from '../shared/media/copy';
+
 export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    ...imageEditingTranslations.zh,
+    ...mediaTranslations.zh,
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -759,6 +764,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    ...imageEditingTranslations.en,
+    ...mediaTranslations.en,
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',

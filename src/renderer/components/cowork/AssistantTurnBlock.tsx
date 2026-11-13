@@ -37,6 +37,7 @@ import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { needsChineseTranslation } from '../../utils/textLanguage';
 import { ArtifactPreviewCard } from '../artifacts';
+import InlineImageGallery from '../artifacts/imageEditor/InlineImageGallery';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExecutionIcon from '../icons/ExecutionIcon';
 import { ExecutionIconName } from '../icons/executionIconPaths';
@@ -55,7 +56,6 @@ import {
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
-import { useStreamStall } from './useStreamStall';
 import {
   chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
@@ -66,10 +66,10 @@ import {
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
   formatElapsedDuration,
+  getActivityLiveStatusText,
   getContextCompactionMessageLabel,
   getMediaCompletionDisplayText,
   getRetainedMediaPollCount,
-  getActivityLiveStatusText,
   getStreamingTextSignature,
   getToolResultDisplay,
   getToolResultLineCount,
@@ -89,6 +89,7 @@ import {
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 import ThinkingBlock from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
+import { useStreamStall } from './useStreamStall';
 
 /** 这一段是不是「思考」项（逐条成块在原位渲染，不参与活动分组）。 */
 const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
@@ -97,31 +98,6 @@ const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
 
 /** 尾部流式文本静默多久算「模型已走去调工具」。抄自上游 LobsterAI 同名常量。 */
 const STREAM_STALL_MS = 3000;
-
-const encodeLocalPathForUrl = (filePath: string): string => {
-  return filePath
-    .replace(/\\/g, '/')
-    .split('/')
-    .map((segment, index) => {
-      if (index === 0 && segment === '') return '';
-      if (/^[A-Za-z]:$/.test(segment)) return segment;
-      return encodeURIComponent(segment);
-    })
-    .join('/');
-};
-
-const toLocalFileSrc = (filePath: string): string => {
-  const normalized = filePath.trim().replace(/^file:\/\//i, '').replace(/^localfile:\/\//i, '');
-  const withoutLeadingDriveSlash = /^\/[A-Za-z]:/.test(normalized) ? normalized.slice(1) : normalized;
-  const encoded = encodeLocalPathForUrl(withoutLeadingDriveSlash);
-  if (/^[A-Za-z]:/.test(withoutLeadingDriveSlash)) {
-    return `localfile:///${encoded}`;
-  }
-  if (encoded.startsWith('/')) {
-    return `localfile://${encoded}`;
-  }
-  return `localfile:///${encoded}`;
-};
 
 // ── ContextCompressionIcon ───────────────────────────────────────────────────
 
@@ -420,24 +396,7 @@ const VideoArtifactPathList: React.FC<{ artifacts: Artifact[] }> = ({ artifacts 
 
 const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) => {
   if (artifacts.length === 0) return null;
-  return (
-    <div className="flex flex-wrap gap-2">
-      {artifacts.map(artifact => {
-        const src = artifact.filePath
-          ? toLocalFileSrc(artifact.filePath)
-          : artifact.content;
-        if (!src) return null;
-        return (
-          <img
-            key={artifact.id}
-            src={src}
-            alt={artifact.title || ''}
-            className="max-w-[320px] max-h-[240px] rounded-lg border border-border object-contain"
-          />
-        );
-      })}
-    </div>
-  );
+  return <InlineImageGallery artifacts={artifacts} />;
 };
 
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────

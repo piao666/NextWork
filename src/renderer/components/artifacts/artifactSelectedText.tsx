@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   type CoworkSelectedTextSnippet,
@@ -188,4 +188,100 @@ export function useArtifactSelectedTextAction(options: {
     containerRef,
     handleMouseUp,
   };
+}
+
+export function artifactSnippet(
+  artifact: Artifact,
+  sourceType: CoworkSelectedTextSource,
+  text: string,
+  title?: string,
+): CoworkSelectedTextSnippet {
+  const fileTitle = artifact.fileName || artifact.title;
+  return {
+    id: `selected-text-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    text,
+    sourceId: artifact.id,
+    sourceType,
+    artifactId: artifact.id,
+    sourceTitle: title ? `${fileTitle} · ${title}` : fileTitle,
+    ...(artifact.filePath ? { sourcePath: artifact.filePath } : {}),
+    createdAt: Date.now(),
+  };
+}
+
+export function useEditorSelectionChat(options: {
+  frame: RefObject<HTMLElement>;
+  content: RefObject<HTMLElement>;
+  selectedText?: () => string | undefined;
+  onAdd?: (text: string) => void;
+}) {
+  const { frame, content, selectedText, onAdd } = options;
+  const [action, setAction] = useState<{ text: string; left: number; top: number } | null>(null);
+
+  const handlePointerUp = useCallback((event: React.PointerEvent) => {
+    if (event.target instanceof Element && event.target.closest('[data-cowork-selected-text-action]')) return;
+    const box = frame.current;
+    const selection = window.getSelection();
+    if (!onAdd || !box || !selection || selection.isCollapsed || selection.rangeCount === 0) {
+      setAction(null);
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!content.current?.contains(range.commonAncestorContainer)) {
+      setAction(null);
+      return;
+    }
+    const text = (selectedText?.() ?? selection.toString()).trim();
+    if (!text) {
+      setAction(null);
+      return;
+    }
+    const rect = getSelectionAnchorRect(range);
+    const frameRect = box.getBoundingClientRect();
+    setAction({
+      text,
+      left: Math.min(box.clientWidth - SELECTED_TEXT_ACTION_HALF_WIDTH, Math.max(SELECTED_TEXT_ACTION_HALF_WIDTH, rect.left - frameRect.left + rect.width / 2)),
+      top: Math.max(8, rect.top - frameRect.top - 42),
+    });
+  }, [content, frame, onAdd, selectedText]);
+
+  useEffect(() => {
+    if (!action) return undefined;
+    const close = () => setAction(null);
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-cowork-selected-text-action]')) return;
+      close();
+    };
+    const scroller = content.current;
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', close);
+    scroller?.addEventListener('scroll', close, { passive: true });
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', close);
+      scroller?.removeEventListener('scroll', close);
+    };
+  }, [action, content]);
+
+  useEffect(() => {
+    if (!onAdd) setAction(null);
+  }, [onAdd]);
+
+  const button = action && onAdd ? (
+    <button
+      type="button"
+      data-cowork-selected-text-action
+      onMouseDown={event => event.preventDefault()}
+      onClick={() => {
+        onAdd(action.text);
+        setAction(null);
+      }}
+      className="absolute z-40 -translate-x-1/2 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-medium text-foreground shadow-popover hover:bg-surface-raised"
+      style={{ left: action.left, top: action.top }}
+    >
+      {i18nService.t('coworkSelectedTextAddToChat')}
+    </button>
+  ) : null;
+
+  return { handlePointerUp, button };
 }

@@ -143,6 +143,8 @@ import {
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
 import { IMPairingIpc } from '../shared/im/pairing';
+import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
+import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -212,7 +214,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
-import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkMessageMetadata, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { bindCreatedAgent } from './im/agentCreationBindings';
@@ -240,7 +242,9 @@ import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredenti
 import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
+import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
+import { registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
@@ -463,6 +467,7 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
+import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
@@ -624,6 +629,8 @@ import {
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
 import { isMediaGenerationTurn } from './mediaTurnModelRouting';
+import { MAIN_OFFICE_FORMATS } from './office/formats';
+import { OfficeEditing } from './office/officeEditing';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 import {
@@ -3494,6 +3501,17 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
           },
         );
       },
+      getOfficeMcpServers: () => {
+        const mcpRuntime = getMcpRuntime();
+        return officeEditing.mcpServers(
+          path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
+          {
+            electronNodeRuntimePath: getElectronNodeRuntimePath(),
+            bridgeSecret: mcpRuntime.getBridgeSecret(),
+            callbackUrl: id => mcpRuntime.getEditorCallbackUrl(id),
+          },
+        );
+      },
       getMcpBridgeSecret: () => getMcpRuntime().getBridgeSecret(),
       getAgents: () => getCoworkStore().listAgents(),
       getUserPlugins: () =>
@@ -5370,6 +5388,13 @@ const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
   runtime.setBrowserToolHandler(request => getAgentBrowserHost().handleToolRequest(request));
+  for (const editor of officeEditing.editors) {
+    runtime.setEditorToolHandler(
+      editor.id,
+      editor.editorName,
+      request => officeEditing.callTool(editor.id, request.tool, request.args),
+    );
+  }
 };
 
 /**
@@ -5705,6 +5730,51 @@ const getNotificationIconPath = (): string | null => {
 
 // 保存对主窗口的引用
 let mainWindow: BrowserWindow | null = null;
+const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
+const imageEditing = new ImageEditingService({
+  directory: path.join(app.getPath('userData'), 'image-editing'),
+  getMessage: (sessionId, messageId) => {
+    const metadata = getCoworkStore().getMessageMetadata(sessionId, messageId);
+    return metadata ? { type: 'user', metadata: metadata as Record<string, unknown> } : null;
+  },
+  saveMessageMetadata: (sessionId, messageId, metadata) => {
+    getCoworkStore().updateMessage(sessionId, messageId, { metadata: metadata as CoworkMessageMetadata });
+  },
+  getCwd: sessionId => getCoworkStore().getSession(sessionId)?.cwd,
+  get: key => getStore().get(key),
+  set: (key, value) => getStore().set(key, value),
+  changed: version => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(ImageEditingIpc.Changed, version);
+    }
+  },
+  publish: version => {
+    const content = `[${version.title}](${pathToFileURL(version.filePath).toString()})`;
+    let message: CoworkMessage = {
+      id: `image-edit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      type: 'system',
+      content,
+      timestamp: Date.now(),
+      metadata: {
+        toolResultDetails: {
+          assets: [{ type: 'image', filePath: version.filePath, localPath: version.filePath, filename: version.title }],
+        },
+      },
+    };
+    try {
+      message = getCoworkStore().addMessage(version.sessionId, {
+        type: 'system',
+        content,
+        metadata: message.metadata,
+      });
+    } catch {
+      // The source session may have been deleted while the editor was open.
+    }
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (!win.isDestroyed()) win.webContents.send('cowork:stream:message', { sessionId: version.sessionId, message });
+    });
+  },
+});
 let dataMigrationRestoreWindow: BrowserWindow | null = null;
 let desktopNotificationManager: DesktopNotificationManager | null = null;
 let ensureMainWindowForReason: ((reason: string) => BrowserWindow | null) | null = null;
@@ -5819,6 +5889,7 @@ interface MediaTaskTracker {
   sessionId: string;
   mediaType: 'image' | 'video';
   model: string;
+  imageEdit?: ImageEditRequest;
   backendKind?: 'lobster' | 'newapi-video';
   startedAt: number;
   pollCount: number;
@@ -8431,7 +8502,12 @@ if (!gotTheLock) {
         let resultLines: string[];
         let detailsAssets: unknown[] = assets;
         if (status === 'succeeded' && statusMediaType === 'image' && sessionId) {
-          const persistResult = await persistGeneratedImages(sessionId, assets);
+          const persistResult = await persistGeneratedImages(
+            sessionId,
+            assets,
+            trackedTask?.imageEdit,
+            taskId,
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -8551,6 +8627,12 @@ if (!gotTheLock) {
       // 真正需要用户拍板的事（例如一个可用模型都没有）不再在这里拦，交给
       // mediaGenerationPolicy 的 gate 文案 + ask_user，文案里按"零个/唯一/多个"
       // 三种情形分别处理。
+      const refs = sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
+      const imageEditId = mediaType === MediaGenerationRequestType.Image
+        ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id
+        : undefined;
+      const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
+      let generationPrompt = prompt;
       let params: Record<string, unknown> = {};
       if (args.image) {
         const existing = (args.images as string[]) || [];
@@ -8600,7 +8682,6 @@ if (!gotTheLock) {
         }
       }
 
-      const refs = sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       params = applyMediaReferencesToGenerationParams({
         mediaType: mediaType === MediaGenerationRequestType.Video
           ? MediaGenerationRequestType.Video
@@ -8608,6 +8689,27 @@ if (!gotTheLock) {
         params,
         refs,
       });
+      if (imageEdit) {
+        const imageModels = await fetchPlatformMediaModels(MediaGenerationRequestType.Image) as Array<{
+          modelId?: string;
+          capabilities?: string;
+          parameterSpec?: Record<string, unknown>;
+          pricing?: Record<string, unknown>;
+        }>;
+        const modelCapability = imageModels.find(model => (
+          canonicalizeMediaModelId(model.modelId) === canonicalizeMediaModelId(selectedModel)
+        ));
+        if (!modelCapability) {
+          return {
+            content: [{ type: 'text', text: t('imageEditModelUnsupported') }],
+            isError: true,
+            details: { status: 'failed', warnings: ['IMAGE_EDIT_MODEL_UNSUPPORTED'] },
+          };
+        }
+        const editGeneration = imageEditing.generation(imageEdit, modelCapability, prompt);
+        generationPrompt = editGeneration.prompt;
+        params = editGeneration.params;
+      }
 
       // Convert local file paths to data URLs
       const MEDIA_MIME: Record<string, string> = {
@@ -8688,7 +8790,7 @@ if (!gotTheLock) {
             : 1;
         const directPayload: Record<string, unknown> = {
           model: selectedModel,
-          prompt,
+          prompt: generationPrompt,
           size: explicitSize,
           n: count,
         };
@@ -8703,8 +8805,8 @@ if (!gotTheLock) {
           requestUrl,
           mediaType,
           selectedModel,
-          promptLength: prompt.length,
-          promptPreview: prompt.slice(0, 120),
+          promptLength: generationPrompt.length,
+          promptPreview: generationPrompt.slice(0, 120),
           imageCount: images.length,
           size: explicitSize,
           n: count,
@@ -8757,7 +8859,12 @@ if (!gotTheLock) {
         let detailsAssets: unknown[] = assets;
         let resultLines = resultUrls.map((url, index) => `  - ![Generated image ${index + 1}](${url})`);
         if (sessionId) {
-          const persistResult = await persistGeneratedImages(sessionId, assets);
+          const persistResult = await persistGeneratedImages(
+            sessionId,
+            assets,
+            imageEdit,
+            request.context.toolCallId,
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -8943,7 +9050,7 @@ if (!gotTheLock) {
         type: mediaType === 'video'
           ? (happyHorse11Selection?.type ?? inferVideoGenerationType())
           : inferImageGenerationType(),
-        prompt,
+        prompt: generationPrompt,
         params,
       };
 
@@ -8957,8 +9064,8 @@ if (!gotTheLock) {
           modelSelectionReason: happyHorse11Selection.reason,
           inputImageCount: happyHorse11Selection.imageCount,
         } : {}),
-        promptLength: prompt.length,
-        promptPreview: prompt.slice(0, 120),
+        promptLength: generationPrompt.length,
+        promptPreview: generationPrompt.slice(0, 120),
         params: summarizeMediaGenerationParamsForLog(params),
       }));
       const resp = await fetchWithAuth(`${serverBaseUrl}${endpoint}`, {
@@ -9043,7 +9150,12 @@ if (!gotTheLock) {
       ];
 
       if (status === 'succeeded' && mediaType === 'image' && sessionId) {
-        const persistResult = await persistGeneratedImages(sessionId, assets);
+        const persistResult = await persistGeneratedImages(
+          sessionId,
+          assets,
+          imageEdit,
+          String(task.taskId),
+        );
         if (persistResult && persistResult.saved.length > 0) {
           detailsAssets = persistResult.saved;
           const fileLines = persistResult.saved.map(asset =>
@@ -9084,6 +9196,7 @@ if (!gotTheLock) {
             sessionId,
             mediaType,
             model: upstreamModel || outputModel,
+            ...(imageEdit ? { imageEdit } : {}),
             startedAt: Date.now(),
             pollCount: 0,
             timeoutMs,
@@ -9298,7 +9411,12 @@ if (!gotTheLock) {
             mimeType: resolveGeneratedMediaAssetMimeType(tracker.mediaType, url),
           }));
           if (status === 'succeeded' && tracker.mediaType === 'image') {
-            const persistResult = await persistGeneratedImages(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedImages(
+              tracker.sessionId,
+              assets,
+              tracker.imageEdit,
+              taskId,
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -9428,7 +9546,18 @@ if (!gotTheLock) {
   const persistGeneratedImages = async (
     sessionId: string,
     assets: RemoteGeneratedMediaAsset[],
+    edit?: ImageEditRequest,
+    taskId = '',
   ): Promise<PersistGeneratedImageAssetsResult | null> => {
+    const finalizeResult = async (
+      result: PersistGeneratedImageAssetsResult | null,
+    ): Promise<PersistGeneratedImageAssetsResult | null> => {
+      if (!result || !edit || result.saved.length === 0) return result;
+      return {
+        ...result,
+        saved: await imageEditing.finalize(edit, taskId, result.saved),
+      };
+    };
     const imageAssets = assets.filter(asset => asset.type === 'image' && asset.url.trim());
     if (imageAssets.length === 0) return null;
 
@@ -9450,12 +9579,14 @@ if (!gotTheLock) {
       return true;
     });
     if (pendingAssets.length === 0) {
-      return cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null;
+      return finalizeResult(cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null);
     }
 
     try {
       const result = await persistGeneratedImageAssets({
-        cwd,
+        cwd: edit && composesImageEditLocally(edit.operation)
+          ? await imageEditing.downloadDirectory(edit)
+          : cwd,
         assets: pendingAssets,
         fetchAsset: url => session.defaultSession.fetch(url),
       });
@@ -9465,13 +9596,13 @@ if (!gotTheLock) {
       for (const failed of result.failed) {
         console.warn('[MediaGeneration] failed to persist generated image:', serializeForLog({ sessionId, error: failed.error }));
       }
-      return {
+      return finalizeResult({
         saved: [...cachedAssets, ...result.saved],
         failed: result.failed,
-      };
+      });
     } catch (error) {
       console.warn('[MediaGeneration] failed to persist generated image assets:', error);
-      return cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null;
+      return finalizeResult(cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null);
     }
   };
 
@@ -12293,7 +12424,7 @@ if (!gotTheLock) {
         coworkStoreInstance.addMessage(session.id, {
           type: 'user',
           content: prompt,
-          metadata: messageMetadata,
+          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences) },
         });
 
         // ⚠️ 服务端模型 gate 原位置在 createSession **之前**（2026-10-09 挪到这里）。
@@ -17673,6 +17804,9 @@ if (sessionAgentId !== 'main') {
     getAuthTokens,
     fetchWithAuth,
   });
+  registerMarkdownEditingHandlers(() => mainWindow);
+  officeEditing.register(() => mainWindow);
+  registerImageEditingHandlers(() => mainWindow, imageEditing);
 
   // 2026-09-14 恢复实时（用户要求「一边说一边转」）：火山 sauc 直连实时会话
   // （免费），渲染端 useCoworkVoiceInput 实时优先、起不来降级 upload 分段转写。
@@ -18283,11 +18417,23 @@ if (sessionAgentId !== 'main') {
       }
 
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5180';
+      const appDocumentUrl = new URL(isDev ? DEV_SERVER_URL
+        : pathToFileURL(path.join(__dirname, '../dist/index.html')).href);
+      const requestedDocumentUrl = new URL(details.url);
+      const isMainAppDocument = details.resourceType === 'mainFrame'
+        && details.webContentsId === mainWindow?.webContents.id
+        && requestedDocumentUrl.protocol === appDocumentUrl.protocol
+        && requestedDocumentUrl.host === appDocumentUrl.host
+        && requestedDocumentUrl.pathname === appDocumentUrl.pathname;
+      // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
+      // application document instead of enabling JavaScript eval for every renderer response.
+      // The initial theme is carried in the document query string, which must not affect matching.
+      const wordWasmSource = isMainAppDocument ? " 'wasm-unsafe-eval'" : '';
       const cspDirectives = [
         "default-src 'self'",
         isDev
-          ? `script-src 'self' 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
-          : "script-src 'self'",
+          ? `script-src 'self'${wordWasmSource} 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
+          : `script-src 'self'${wordWasmSource}`,
         "style-src 'self' 'unsafe-inline' https:",
         `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
         // 允许连接到所有域名，不做限制

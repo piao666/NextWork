@@ -3,7 +3,10 @@ import { stripNullChars } from './text';
 export const CoworkSelectedTextSource = {
   AssistantMessage: 'assistant',
   ArtifactMarkdown: 'artifact_markdown',
+  ArtifactSheet: 'artifact_sheet',
   ArtifactText: 'artifact_text',
+  ArtifactWord: 'artifact_word',
+  ArtifactSlides: 'artifact_slides',
 } as const;
 
 export type CoworkSelectedTextSource =

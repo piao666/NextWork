@@ -6,6 +6,8 @@ import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localF
 
 import { buildVideoSources } from './videoSources';
 
+export { buildLocalFileSrc } from './videoSources';
+
 interface VideoRendererProps {
   artifact: Artifact;
 }

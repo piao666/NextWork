@@ -4,14 +4,20 @@ import {
   getCoworkAttachmentImageDataUrls,
   validateCoworkImageAttachmentSize,
 } from '../../shared/cowork/imageAttachments';
+import {
+  formatPastedTextAttachmentBlocks,
+  isPastedTextAttachment,
+} from '../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import {
   computeMediaLabels,
   extractMediaReferencesFromPrompt,
 } from '../components/cowork/mediaMentionUtils';
 import type { MediaAttachmentRef } from '../types/mediaGeneration';
+import { imageEditUserPrompt } from './imageEditingPrompt';
 
 export interface CoworkPromptAttachment {
+  imageEdit?: import('../../shared/imageEditing/types').ImageEditRequest;
   path: string;
   name: string;
   isImage?: boolean;
@@ -19,6 +25,7 @@ export interface CoworkPromptAttachment {
   dataUrl?: string;
   /** 多页附件的逐页图片（PDF 专用）。语义与 DraftAttachment.dataUrls 一致。 */
   dataUrls?: string[];
+  pastedText?: string;
 }
 
 export interface PreparedCoworkPromptPayload {
@@ -184,14 +191,23 @@ export async function prepareCoworkPromptPayload(
   const attachmentLines = options.attachments
     .filter(attachment => (
       !attachment.path.startsWith('inline:')
+      && !attachment.imageEdit
+      && !isPastedTextAttachment(attachment)
       && !(attachment.isImage && imageAttachmentPathsWithPayload.has(attachment.path))
     ))
     .map(attachment => `${attachment.isDirectory ? options.folderLabel : options.fileLabel}: ${attachment.path}`)
     .join('\n');
-  const finalPrompt = options.basePrompt
-    ? (attachmentLines ? `${options.basePrompt}\n\n${attachmentLines}` : options.basePrompt)
+  const basePrompt = [options.basePrompt, ...formatPastedTextAttachmentBlocks(options.attachments)]
+    .filter(Boolean)
+    .join('\n\n');
+  let finalPrompt = basePrompt
+    ? (attachmentLines ? `${basePrompt}\n\n${attachmentLines}` : basePrompt)
     : attachmentLines;
   const mediaLabels = computeMediaLabels(options.attachments);
+  const editLines = mediaLabels
+    .filter(item => item.attachment.imageEdit)
+    .map(item => `@${item.label} ${imageEditUserPrompt(item.attachment.imageEdit!)}`);
+  if (editLines.length) finalPrompt = [finalPrompt, ...editLines].filter(Boolean).join('\n\n');
   const mediaReferences = extractMediaReferencesFromPrompt(finalPrompt, mediaLabels);
 
   return {
