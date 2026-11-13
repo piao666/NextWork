@@ -476,9 +476,21 @@ export function appendRoutingLedgerEntry(entry: RoutingLedgerEntry): boolean {
   }
 
   try {
-    fs.writeSync(currentSlice.handle, `${JSON.stringify(entry)}\n`);
+    const line = `${JSON.stringify(entry)}\n`;
+    fs.writeSync(currentSlice.handle, line);
     return true;
-  } catch {
+  } catch (error) {
+    // 2026-11-13 追查「整天台账无声消失」：write 失败在契约上仍不抛（routing
+    // 不受打扰），但必须打一行 warn 让 main log 看得见——fire-and-forget 的
+    // 盲区代价是整个观测层失明（13 号 dev/install 双 0 字节台账追查的教训）。
+    // 序列化失败（循环引用等）与 fd 错误在此汇成一物，均取 message。
+    try {
+      console.warn(
+        '[RoutingLedger] append failed (silent by contract, diagnosing):',
+        error instanceof Error ? error.message : String(error),
+        '| entry.channel:', (entry as { channel?: unknown }).channel,
+      );
+    } catch { /* diagnostics must never throw */ }
     return false;
   }
 }
