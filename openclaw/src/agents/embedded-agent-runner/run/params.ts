@@ -57,6 +57,7 @@ import type { ModelFallbackAttemptProvenance } from "../../model-fallback.types.
 import type { AgentRunSessionTarget } from "../../run-session-target.js";
 import type { AgentMessage } from "../../runtime/index.js";
 import type { ScheduledToolPolicyContext } from "../../scheduled-tool-policy.js";
+import type { DeferredEmbeddedRunLifecycleOwner } from "./deferred-lifecycle-owner.js";
 import type { SessionManager } from "../../sessions/index.js";
 import type { TrustedSubagentCompletionHandoff } from "../../subagents/announce/subagent-announce-handoff.js";
 import type { SilentReplyPromptMode, PromptMode } from "../../system-prompt.types.js";
@@ -405,6 +406,15 @@ export type RunEmbeddedAgentParams = {
   deferTerminalLifecycle?: boolean;
   /** @deprecated Use deferTerminalLifecycle. */
   deferTerminalLifecycleEnd?: boolean;
+  /**
+   * Receives the deferred terminal lifecycle owner when deferTerminalLifecycle is set.
+   * The caller must complete() it after emitting its own final "end"/"error" event;
+   * public surface for direct hosts (cron isolated executor) that cannot go through
+   * the command lifecycle layer.
+   */
+  onDeferredLifecycleOwner?: (owner: DeferredEmbeddedRunLifecycleOwner) => void;
+  /** Aborts the logical turn when its retained embedded handle is cancelled. */
+  onDeferredLifecycleAbort?: (reason?: "user_abort" | "restart" | "superseded") => void;
   lane?: string;
   enqueue?: CommandQueueEnqueueFn;
   extraSystemPrompt?: string;

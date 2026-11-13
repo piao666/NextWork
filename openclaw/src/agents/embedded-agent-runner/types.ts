@@ -231,6 +231,8 @@ export type EmbeddedAgentRunMeta = {
    * finished task and must not be reported to the user as ordinary completion.
    */
   settledTurnFinalizationAfterFailure?: boolean;
+  /** Sanitized failure text when settledTurnFinalizationOutcome === "failed". */
+  settledTurnFinalizationErrorMessage?: string;
   /** Stop reason for the agent run (e.g., "completed", "tool_calls"). */
   stopReason?: string;
   /** Pending tool calls when stopReason is "tool_calls". */

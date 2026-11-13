@@ -354,6 +354,17 @@ export async function finalizeCronRun(params: {
     hasFatalErrorPayload,
     embeddedRunError,
   } = cronPayloadOutcome;
+  // 2026-11-13 治本（灰度包 0007ba52）：settled-turn finalization（补答轮）失败闭
+  // 合时，结果 meta 里的 settledTurnFinalizationOutcome="failed" 此前没有任何
+  // 消费者——cron 结果照判 ok，台账/失败通知全走「成功」，用户只看到应用侧被
+  // attempt 级假终态洗出来的「模型判断无需回复」。补答失败必须在 cron 收尾处
+  // 判 fatal，让 run 状态、失败告警与投递降级全部走诚实失败路径。
+  if (finalRunResult.meta?.settledTurnFinalizationOutcome === "failed" && !hasFatalErrorPayload) {
+    hasFatalErrorPayload = true;
+    embeddedRunError =
+      finalRunResult.meta.settledTurnFinalizationErrorMessage ??
+      "cron isolated run finalization failed without a visible answer";
+  }
   const terminalToolFailure = finalRunResult.meta?.terminalToolFailure;
   const hasTerminalToolFailure = isEmbeddedRunTerminalToolFailure(terminalToolFailure);
   if (hasFatalErrorPayload && hasTerminalToolFailure) {
