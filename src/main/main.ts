@@ -332,7 +332,13 @@ import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
-import { buildTierLedgerFields, decideTurnTier, tierSourceToLedgerVia } from './libs/agentEngine/directCoworkTierDecision';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -7824,9 +7830,18 @@ if (!gotTheLock) {
       // B4：Cron 只消费 L2 ∥ L3 两臂（没有普通会话的 L1 继承），共用同一个合并层；
       // undecided 映射回原来的 null，由 planCronModelFallback 沿用既有调度策略。
       const l3 = decideL3(trimmed, { legacy: isLongTaskShaped });
+      // 2026-11-15（海总追加）单事实降档：Cron 天气/快讯类计划任务同样会被判档
+      // 模型误升 complex——止血规则与 Engine/Direct 通道共用。
+      const singleFactDemote = demoteSingleFactComplexity({
+        prompt: trimmed,
+        complexity: complexity ?? null,
+        category: race.classification?.category ?? null,
+        l1TierFloor: null,
+        l3Strong: l3.strong,
+      });
       const decision = decideTurnTier({
         prompt: trimmed,
-        l2Complexity: complexity ?? null,
+        l2Complexity: singleFactDemote.complexity,
         l1RuleHit: false,
         l1TierFloor: null,
         l3Strong: l3.strong,
@@ -13473,6 +13488,11 @@ if (sessionAgentId !== 'main') {
       // 在 classifyEnabled 判定块外声明（块外升档块/台账写入也要读它）。
       let l2ChainMode: 'race' | 'laya' = 'race';
       let l2EffectiveComplexity: ValidComplexity | null = null;
+      // 2026-11-15（海总追加）单事实降档：laya/race 共用的「生效 category」——
+      // 降档白名单以 L2 category 为门槛，与 l2EffectiveComplexity 同生命周期。
+      let l2EffectiveCategory: string | null = null;
+      // 升档块内计算（demote 需 L3 结论）、块外台账消费——directTierDecision 同模式。
+      let directSingleFactDemote: { complexity: ValidComplexity | null; demoted: boolean } | null = null;
       let l2LayaComplexity: 'simple' | 'medium' | 'complex' | null = null;
       let l2LayaLatencyMs: number | null = null;
       let l2LayaFallbackApplied = false;
@@ -13622,6 +13642,9 @@ if (sessionAgentId !== 'main') {
             // 临时 local。CALLOUT：第二步仍把 race leg count/BytesOut 的 race
             // 形状视作 0（Laya 路径不是 race，legs 字段不适用）。
             l2EffectiveComplexity = l2.complexity;
+            // 单事实降档：laya 臂的 category 同样提到块外（D1 修订后 laya valid
+            // 时 classification 携带真 category——降档白名单的门槛输入）。
+            l2EffectiveCategory = l2.classification?.category ?? null;
             // L2-chain 的 layaComplexity 只允许三档（simple/medium/complex，
             // 不含 reasoning——裁决⑫主判把 reasoning 与 complex 合臂处理，
             // criteria 也只下发作三档）。laya 返回 reasoning 会被
@@ -13744,9 +13767,21 @@ if (sessionAgentId !== 'main') {
         // 「今天星期几」+ 分类器超时 → 继承 strong → 强档答一句话）。B1 审计补齐：
         // 设计 §4.1 要求两侧同改，此前 Direct 侧漏了这一位。
         // B4：与引擎侧共用同一个合并层（含继承臂的轻交互否决 + 新鲜度门）。
+        // 2026-11-15（海总追加）：单事实降档——判档模型把「查一个值」误判 complex
+        // 的客户端止血，详见 demoteSingleFactComplexity 头注释。L1 strong 下限/
+        // L3 高置信在此让位；台账一律消费降档后的值。
+        directSingleFactDemote = demoteSingleFactComplexity({
+          prompt,
+          complexity: effectiveComplexity,
+          category: l2ChainMode === 'laya'
+            ? l2EffectiveCategory
+            : (classification?.category ?? null),
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
+        });
         const tierDecision = decideTurnTier({
           prompt,
-          l2Complexity: effectiveComplexity,
+          l2Complexity: directSingleFactDemote.complexity,
           l1RuleHit: !!classifyRuleHit,
           l1TierFloor: classifyRuleHit?.tierFloor ?? null,
           l3Strong: longTaskShapeHit,
@@ -13901,6 +13936,11 @@ if (sessionAgentId !== 'main') {
         // C3-radical：不再做 bounded-await——shadow race 数据由独立 trace 文件
         // （getNativeTraceDir()/l2-shadow-race.jsonl）承载；本分 append 即刻完成，
         // turn 路径零影子开销。
+        // 2026-11-15 单事实降档：台账 result 一律反映降档后的生效 complexity
+        //（race 臂同 laya 臂——demote 动作在升档块内，块未跑时回落原值）。
+        const complexityForLedger = directSingleFactDemote
+          ? directSingleFactDemote.complexity
+          : effectiveComplexity;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),
           sessionId,
@@ -13912,14 +13952,17 @@ if (sessionAgentId !== 'main') {
               : [prompt],
           },
           result: classification
-            ? { category: classification.category, complexity: classification.complexity }
-            : effectiveComplexity
+            ? {
+                category: classification.category,
+                complexity: complexityForLedger,
+              }
+            : complexityForLedger
               // L2-chain（L2-chain·/ D1）：B 臂 classification 恒 null，但 effectiveComplexity
               // 有效——台账 result 必须反映本轮生效 complexity，否则与现行
               // 「分类失败 = result=null」语义混同，统计会把 B 臂大量轮当失败轮
               // 误记。category 用 'laya-tier-chain' 哨兵串（与现行十类不在同一
               // 命名空间，避免下游把它当 chitchat/'general' 误归）。
-              ? { category: 'laya-tier-chain', complexity: effectiveComplexity }
+              ? { category: 'laya-tier-chain', complexity: complexityForLedger }
               : null,
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
@@ -13927,7 +13970,7 @@ if (sessionAgentId !== 'main') {
           // L2-chain：按生效 complexity（effectiveComplexity）判本行
           // result 是否 null——race 臂等价于 classification；链路 B 臂
           // classification 恒 null，必须用 effectiveComplexity。
-          nullReason: classifyRuleHit || effectiveComplexity !== null
+          nullReason: classifyRuleHit || complexityForLedger !== null
             ? null
             : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
@@ -13937,7 +13980,9 @@ if (sessionAgentId !== 'main') {
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,
-          ruleId: classifyRuleHit?.ruleId,
+          ruleId: classifyRuleHit?.ruleId
+            // 2026-11-15 单事实降档：L1 未命中的降档轮在此露出可排查标记。
+            ?? (directSingleFactDemote?.demoted ? SINGLE_FACT_DEMOTE_RULE_ID : undefined),
           l3RuleId: directL3Decision?.ruleId ?? undefined,
           l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
           l3Mode: directL3Decision?.mode,

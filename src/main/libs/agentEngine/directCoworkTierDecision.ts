@@ -19,6 +19,7 @@
  * 轻交互」两道新鲜度门，2026-11-11 海总拍板**不保留**（继承的 strong 下限不按
  * 时间失效，口径与 L1 的 tierFloor 保持一致）。
  */
+import type { ValidComplexity } from './directCoworkClassifyContract';
 import {
   isLightInteractionShaped,
 } from './directCoworkClassifyRules';
@@ -61,8 +62,7 @@ export function decideTurnTier(input: TierDecisionInput): TierDecision {
 
   if (l2Complexity === 'complex' || l2Complexity === 'reasoning') {
     return { tier: 'strong', source: 'l2_decision' };
-  }
-  if (input.l1TierFloor === 'strong') {
+  }  if (input.l1TierFloor === 'strong') {
     return { tier: 'strong', source: 'l1_inherited_tier' };
   }
   if (input.l3Strong) {
@@ -172,4 +172,109 @@ export function buildTierLedgerFields(input: {
     upgradeApplied: input.upgradeApplied,
     upgradeBlockedReason: blocked,
   };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 单事实内联查询降档（2026-11-15 海总追加）
+// ═════════════════════════════════════════════════════════════════════════════
+
+export const SINGLE_FACT_DEMOTE_POLICY_VERSION = 'single-fact-demote-v1' as const;
+
+/**
+ * 台账 ruleId 槽位值：L1 未命中但降档发生时，用它与「纯 L2 判 simple」轮区分开
+ * ——复用 RoutingLedgerEntry.ruleId 现有字段位，零 schema 变更。
+ */
+export const SINGLE_FACT_DEMOTE_RULE_ID = 'single-fact-demote' as const;
+
+/**
+ * 单值查询词表（NFKC 归一 + 小写后做子串匹配）。核心六词（海总：天气/汇率/
+ * 时间/几点/股价/快递）+ 气象/时间/行情/政务四族的保守扩展。
+ */
+const SINGLE_FACT_QUERY_TERMS: ReadonlyArray<string> = [
+  // 气象单值
+  '天气',
+  '气温',
+  '下雨',
+  '下雪',
+  '台风',
+  // 时间单值
+  '几点',
+  '时间',
+  '日期',
+  // 行情单值
+  '汇率',
+  '股价',
+  '大盘',
+  '油价',
+  // 生活/政务单值
+  '快递',
+  '限行',
+  '空气质量',
+];
+
+export type SingleFactDemotionInput = {
+  prompt: string;
+  /** L2 判档的 complexity；null（分类失败轮）不参与降档。 */
+  complexity: ValidComplexity | null;
+  /** L2 判档的 category；null 或非白名单直接不降。 */
+  category: string | null;
+  /** L1 strong 下限命中时让位（真实继承任务不降）。 */
+  l1TierFloor: 'strong' | null;
+  /** L3 高置信命中时让位（真实重交付不降）。 */
+  l3Strong: boolean;
+};
+
+export type SingleFactDemotion = {
+  complexity: ValidComplexity | null;
+  demoted: boolean;
+};
+
+/**
+ * 确定性降档（2026-11-15 海总追加；后端判档模型整改生效后可回调移除）。
+ *
+ * 背景——判档模型 xjyh-jev-1.1 把「查一个值」类短句稳定误判 complex：
+ *  - 安装包实测（11-13 / 11-15）「北京今天天气如何」两轮均 qa:knowledge/complex
+ *    → strong → kimi-k3.1-pro（价格指数 1.56 vs flash 0.07）；
+ *  - 外测直证：criteria 明写反例（天气/汇率/时间/股价 → simple/medium）模型
+ *    违令仍判 complex（confidence 0.55，两轮逐位一致）——排除措辞层；
+ *  - temperature 显式注入被 systemone TypeSafe 网关 400 拒收——采样无从干预。
+ * 后端整改单另提；本规则是客户端确定性止血。
+ *
+ * 契约（只降不升）：
+ *  - 仅当 L2 判 complex/reasoning 且以下三条件全交集时才降为 simple：
+ *    ① category ∈ { qa:knowledge, chitchat }（以 L2 输出为门槛）；
+ *    ② 输入 NFKC 归一后 ≤ 20 字符（对齐 L1 greeting 的短句口径）；
+ *    ③ 命中单值词表。
+ *  - L1 strong 下限 / L3 高置信命中时让位（真实重交付仍升 strong）。
+ *  - 纯函数、无 IO、0ms；不改写 category。
+ *  - 调用方务必消费返回的 complexity 写台账与方向闸——否则被降档的 complex
+ *    会在「那上海呢」这类短指代继承臂里复活。
+ */
+export function demoteSingleFactComplexity(input: SingleFactDemotionInput): SingleFactDemotion {
+  const demotable = input.complexity === 'complex' || input.complexity === 'reasoning';
+  if (
+    !demotable ||
+    input.l1TierFloor === 'strong' ||
+    input.l3Strong ||
+    !matchesSingleFactInlineQuery(input.prompt, input.category)
+  ) {
+    return { complexity: input.complexity, demoted: false };
+  }
+  return { complexity: 'simple', demoted: true };
+}
+
+/** 词表 + 长度 + category 白名单的匹配细节；独立导出供单测直测。 */
+export function matchesSingleFactInlineQuery(prompt: string, l2Category: string | null): boolean {
+  if (l2Category !== 'qa:knowledge' && l2Category !== 'chitchat') {
+    return false;
+  }
+  const normalized = (prompt ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized || normalized.length > 20) {
+    return false;
+  }
+  return SINGLE_FACT_QUERY_TERMS.some(term => normalized.includes(term));
 }

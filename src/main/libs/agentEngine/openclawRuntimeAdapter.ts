@@ -283,7 +283,13 @@ import {
   LEGACY_LIVE_MODES,
   resolveRoutingChainMode,
 } from './directCoworkLegacyTier';
-import { buildTierLedgerFields, decideTurnTier, tierSourceToLedgerVia } from './directCoworkTierDecision';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './directCoworkTierDecision';
 import {
   buildBlindedArbitrationPrompt,
   buildDualPathTrace,
@@ -10270,11 +10276,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
       // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
       // B4：上述否决位与继承臂的新鲜度门一起，已迁入 decideTurnTier（三通道共用）。
+      // 2026-11-15（海总追加）：单事实降档——判档模型把「查一个值」类短句误判
+      // complex 的客户端确定性止血，详见 demoteSingleFactComplexity 头注释。
+      // L1 strong 下限 / L3 高置信在此让位；台账、方向闸一律消费降档后的值。
+      const singleFactDemote = demoteSingleFactComplexity({
+        prompt,
+        complexity: effectiveComplexity,
+        category: race.classification?.category ?? null,
+        l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+        l3Strong: longTaskShapeHit,
+      });
       const tierDecision = decideTurnTier({
         prompt,
         // L2-chain：effectiveComplexity（不是 classification？.complexity）——
         // laya 臂 classification 恒 null，不应让合并层当「分类失败」处理。
-        l2Complexity: effectiveComplexity,
+        l2Complexity: singleFactDemote.complexity,
         l1RuleHit: !!tierClassifyRuleHit,
         l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
         l3Strong: longTaskShapeHit,
@@ -10413,7 +10429,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         !wantsStrongTierForTurn
         && !visionOverride
         && isMediumRouteEnabled()
-        && effectiveComplexity === 'medium'
+        && singleFactDemote.complexity === 'medium'
         && !this.isSessionModelUserPicked(session)
         && !options.manualModelSelection
         && !mediaNeutralized
@@ -10458,7 +10474,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         !wantsStrongTierForTurn
         && !visionOverride
         && isSimpleRouteEnabled()
-        && effectiveComplexity === 'simple'
+        && singleFactDemote.complexity === 'simple'
         && !this.isSessionModelUserPicked(session)
         && !options.manualModelSelection
         && !mediaNeutralized
@@ -10503,9 +10519,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // effectiveComplexity；双挂/未分类轮 null。result 必须反映本轮
         // 生效 complexity，否则统计侧会把 B 臂大量轮记成「分类失败」。
         result: classification
-          ? { category: classification.category, complexity: classification.complexity }
-          : effectiveComplexity
-            ? { category: 'laya-tier-chain', complexity: effectiveComplexity }
+          ? {
+              category: classification.category,
+              // 2026-11-15 单事实降档：台账 result 一律反映本轮生效 complexity
+              // （降档轮记 simple），否则统计侧与短指代继承臂会消费到误判 complex。
+              complexity: singleFactDemote.complexity,
+            }
+          : singleFactDemote.complexity
+            ? { category: 'laya-tier-chain', complexity: singleFactDemote.complexity }
             : null,
         // Phase 3: 这轮升档目标按哪个维度排出（缺省 = 维度未参与；'general' = 参与
         // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
@@ -10542,7 +10563,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tookMs: classifyTookMs,
         tier: wantsStrongTierForTurn ? 'strong' : 'default',
         pinned: false,
-        ruleId: tierClassifyRuleHit?.ruleId,
+        ruleId: tierClassifyRuleHit?.ruleId
+          // 2026-11-15 单事实降档：L1 未命中的降档轮在此露出可排查的标记。
+          ?? (singleFactDemote.demoted ? SINGLE_FACT_DEMOTE_RULE_ID : undefined),
         l3RuleId: l3Decision.ruleId ?? undefined,
         l3PolicyVersion: L3_POLICY_VERSION,
         l3Mode: l3Decision.mode,
