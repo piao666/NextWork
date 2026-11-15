@@ -167,7 +167,7 @@ export const L2_LAYA_CRITERIA = {
   medium:
     '需要一定知识组织、常规专业分析、局部代码编写或调试、有限材料处理、少量简单操作、单张示意图或流程图的图形生成（如 SVG）。任务有一定工作量，但不构成复杂的执行依赖链或大型交付。',
   complex:
-    '必须实际完成多个相互依赖的工具或操作步骤，或者交付完整、结构化、多模块、大规模成果。例如：真实浏览器访问→读取→提取并核验信息；制作完整多页 PPT；跨多份材料分析并形成正式报告；实现多模块可运行系统并测试。复杂度取决于实际执行负载，而非文字长度。真实工具操作类的 complex 不以步骤数量为必要条件——但仅查询单一事实、读取单个值的不算。核心难点是复杂数学推导、非平凡算法证明、严密逻辑论证或多约束深度权衡的也归本档（L2 不单设 reasoning 档）；仅涉及技术、代码或多个工具步骤不等于本档。',
+    '必须实际完成多个相互依赖的工具或操作步骤，或者交付完整、结构化、多模块、大规模成果。例如：真实浏览器访问→读取→提取并核验信息；制作完整多页 PPT；跨多份材料分析并形成正式报告；实现多模块可运行系统并测试。复杂度取决于实际执行负载，而非文字长度。真实工具操作类的 complex 不以步骤数量为必要条件——但仅查询单一事实、读取单个值的不算：查询天气、汇率、时间、股价等单一事实值，即使需要调用工具完成，也归 simple/medium，不归 complex。核心难点是复杂数学推导、非平凡算法证明、严密逻辑论证或多约束深度权衡的也归本档（L2 不单设 reasoning 档）；仅涉及技术、代码或多个工具步骤不等于本档。',
 } as const;
 
 /**
@@ -194,13 +194,53 @@ export const L2_LAYA_CATEGORY_CRITERIA = {
 // Payload / Parser / Transport（复制自 layaActiveRouter.ts 骨架，零 import）
 // ─────────────────────────────────────────────────────────────────────────
 
+/**
+ * 2026-11-15（P1-3 升级：代码级历史门控）：label 措辞降级被外测证明不足以阻挡历史
+ * 污染——「北京今天天气如何」附带「你好」历史时 category 仍判 chitchat（margin 0.01，
+ * systemone 网关两轮输出逐位一致，排除采样方差）。历史对判档的唯一正当用途是消解
+ * 指代与任务延续，因此改为确定性预判：最新输入出现指代/延续信号词才附带历史。
+ */
+export const L2_COREF_SIGNALS: ReadonlyArray<string> = [
+  '刚才',
+  '刚刚',
+  '上面',
+  '上述',
+  '前面',
+  '之前',
+  '这个',
+  '那个',
+  '继续',
+  '接着',
+  '再来',
+  '下一步',
+  '在此基础上',
+  '它',
+  '他',
+  '她',
+] as const;
+
+export function shouldAttachHistoryForCoref(latestPrompt: string): boolean {
+  for (const marker of L2_COREF_SIGNALS) {
+    if (latestPrompt.includes(marker)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildL2LayaPayload(input: {
   model: string;
   taskText: string;
 }): { model: string; state: string; questions: Record<string, unknown> } {
   return {
     model: input.model,
-    state: `任务：${input.taskText}`,
+    // 2026-11-15（P0，审计 §5.3）：「任务：」前缀由调用方 taskText 拼装时自带——这里
+    // 再拼一次会让 systemone 收到「任务：任务：…」双重前缀，纯属输入噪声。
+    state: input.taskText,
+    // 2026-11-15（P2 实测否决，保留调查记录）：同一输入两次判定跨档暴露了采样随机性，
+    // 曾尝试显式 temperature=0.1 收敛判类方差——systemone 是 TypeSafe 白名单网关，
+    // 直接 400「TypeSafe System One does not accept the request field temperature」。
+    // 分类确定性只能由网关/模型侧配置（已列入后端整改单），payload 保持无温度字段。
     // 2026-11-11（D1 修订）：一次调用同时要 category 与 complexity——category 是
     // 动态路由链的第一环（→ dimension → 维度重排），缺了它 B 臂就退化成固定 head。
     // systemone 的 `questions` 本就是按 key 组织的多问题映射，实测零额外延迟。

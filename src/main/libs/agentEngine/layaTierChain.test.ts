@@ -23,6 +23,7 @@ import {
   readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  shouldAttachHistoryForCoref,
 } from './layaTierChain';
 
 const FULL_CONFIG_ENV = {
@@ -132,10 +133,14 @@ describe('isL2ShadowRaceEnabled', () => {
 });
 
 describe('buildL2LayaPayload', () => {
-  it('顶层 model + state 任务串 + 三档 criteria', () => {
+  it('state 透传 taskText（P0 前缀由调用方拼）+ 低温 + 三档 criteria', () => {
     const payload = buildL2LayaPayload({ model: 'xjyh-jev-1.1', taskText: '做一个表格' });
     expect(payload.model).toBe('xjyh-jev-1.1');
-    expect(payload.state).toBe('任务：做一个表格');
+    // 2026-11-15（P0）：调用方 taskText 已带「任务：」前缀——build 不再重复拼，杜绝
+    // 「任务：任务：…」双重前缀（审计 §5.3）。
+    expect(payload.state).toBe('做一个表格');
+    // 2026-11-15（P2 实测否决）：TypeSafe systemone 网关 400 拒收 temperature 字段，
+    // 分类确定性转由网关/模型侧配置承担——payload 不带温度字段（回归断言）。
     const q = payload.questions.complexity_choice as {
       type: string;
       instructions: string;
@@ -145,6 +150,22 @@ describe('buildL2LayaPayload', () => {
     expect(q.instructions).toBe(L2_LAYA_CRITERIA_INSTRUCTIONS);
     expect(Object.keys(q.criteria).sort()).toEqual(['complex', 'medium', 'simple']);
     expect(q.criteria).toEqual(L2_LAYA_CRITERIA);
+  });
+});
+
+describe('shouldAttachHistoryForCoref · 指代/延续信号词门控（P1-3 升级）', () => {
+  it('独立新问题不附带历史（判档腿只看本句，杜绝历史污染）', () => {
+    expect(shouldAttachHistoryForCoref('北京今天天气如何')).toBe(false);
+    expect(shouldAttachHistoryForCoref('你好')).toBe(false);
+    expect(shouldAttachHistoryForCoref('帮我写一个 word 转 pdf 的脚本')).toBe(false);
+  });
+
+  it('指代/延续信号词命中时附带历史（唯一正当用途：消解指代与任务延续）', () => {
+    expect(shouldAttachHistoryForCoref('帮我改一下刚才那段代码')).toBe(true);
+    expect(shouldAttachHistoryForCoref('继续上面的任务')).toBe(true);
+    expect(shouldAttachHistoryForCoref('它是什么意思')).toBe(true);
+    expect(shouldAttachHistoryForCoref('那个价格怎么样')).toBe(true);
+    expect(shouldAttachHistoryForCoref('接着再来一个')).toBe(true);
   });
 });
 

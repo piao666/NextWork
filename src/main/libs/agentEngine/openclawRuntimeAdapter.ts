@@ -329,6 +329,7 @@ import {
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
   settleShadowRaceTrace,
+  shouldAttachHistoryForCoref,
 } from './layaTierChain';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
@@ -9953,9 +9954,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             tierClassifyPromise = classifyDirectByLayaChain({
               taskText: [
                 `任务：${prompt.trim().slice(0, 2000)}`,
-                // D8 信息面公平，与 race 同源。
-                ...(tierClassifyHistoryUserMessages.length > 0
-                  ? [`[历史用户消息] ${tierClassifyHistoryUserMessages.join(' | ').slice(0, 500)}`]
+                // D8 信息面公平，与 race 同源。2026-11-15（P1-3）：label 从「[历史用户消息]」
+                // 降级为「[指代上下文…]」——旧 label 会让分类模型把历史当判档依据（同一句
+                // 「北京今天天气如何」带不带「你好」历史分别判 chitchat/simple 与
+                // qa:knowledge/complex，跨两档）。外测证明 label 措辞仍不足以阻挡污染，
+                // 升级为代码级门控：仅当最新输入出现指代/延续信号词时才附带历史
+                // （shouldAttachHistoryForCoref），其余轮次判档腿只看本句输入。
+                ...(tierClassifyHistoryUserMessages.length > 0 &&
+                shouldAttachHistoryForCoref(prompt)
+                  ? [`[指代上下文，仅供理解指代与任务延续，不参与本轮判类判档] ${tierClassifyHistoryUserMessages.join(' | ').slice(0, 500)}`]
                   : []),
                 ...(skillContextHint
                   ? [`[会话环境 hint] ${skillContextHint.slice(0, 200)}`]
