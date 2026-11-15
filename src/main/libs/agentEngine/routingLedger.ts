@@ -136,9 +136,14 @@ export type RoutingLedgerEntry = {
    * 'skill-forced' = retired 2026-09-17 (leader decision: skills/digital
    * employees are judged by the classifier via the session-environment
    * hint, no longer hard-forced to strong) — kept in the union so
-   * historical rows keep deserializing. */
+   * historical rows keep deserializing.
+   * 'single-fact-demote' = 2026-11-15 single-fact demotion rule (leader
+   * addition): L2 said complex/reasoning but the prompt is a short
+   * single-value query (weather/rate/time/...) — L1 did not hit, demotion
+   * supplied the effective tier/complexity. */
   ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier'
-    | 'explicit-continuation' | 'explicit-continuation-tier' | 'skill-forced';
+    | 'explicit-continuation' | 'explicit-continuation-tier' | 'skill-forced'
+    | 'single-fact-demote';
   /** B3：L3 严格四规则的主因（l3-strict-four-v1）。可选，只追加不重定义旧字段；
    *  shadow 模式下即使档位由旧词表决定也会记新规则的命中，便于对照。 */
   l3RuleId?: 'heavy_ppt_deliverable' | 'multi_source_report' | 'multi_module_implementation' | 'critical_multi_step_operation';

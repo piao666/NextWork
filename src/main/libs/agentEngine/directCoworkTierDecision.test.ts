@@ -3,7 +3,10 @@ import { describe, expect, test } from 'vitest';
 import {
   buildTierLedgerFields,
   decideTurnTier,
+  demoteSingleFactComplexity,
+  matchesSingleFactInlineQuery,
   resolveL2Status,
+  SINGLE_FACT_DEMOTE_POLICY_VERSION,
   TIER_DECISION_SOURCES,
   type TierDecisionInput,
   tierSourceToLedgerVia,
@@ -237,5 +240,90 @@ describe('buildTierLedgerFields · B5 台账分层', () => {
       l3: { strong: false, ruleId: null, mode: 'off' },
     });
     expect(off.l3PolicyVersion).toBeUndefined();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2026-11-15（海总追加）：单事实内联查询降档——L2 判 complex 但「查一个值」的
+// 短句按 simple 落地（xjyh-jev-1.1 误判 complex 的客户端止血，只降不升）。
+// ═════════════════════════════════════════════════════════════════════════════
+describe('demoteSingleFactComplexity · 单事实降档（只降不升）', () => {
+  const BASE = {
+    prompt: '北京今天天气如何',
+    complexity: 'complex' as const,
+    category: 'qa:knowledge' as string | null,
+    l1TierFloor: null as 'strong' | null,
+    l3Strong: false,
+  };
+
+  test('policy 版本固定：后端整改回调时按此版本移除', () => {
+    expect(SINGLE_FACT_DEMOTE_POLICY_VERSION).toBe('single-fact-demote-v1');
+  });
+
+  test.each([
+    ['北京今天天气如何', 'qa:knowledge', 'complex'],
+    ['现在几点了', 'chitchat', 'complex'],
+    ['美元汇率多少', 'qa:knowledge', 'reasoning'],
+  ])('「%s」(%s/%s) → simple 降档', (prompt, category, complexity) => {
+    expect(
+      demoteSingleFactComplexity({ ...BASE, prompt, category, complexity: complexity as never }),
+    ).toEqual({ complexity: 'simple', demoted: true });
+  });
+
+  test.each([
+    ['simple', 'simple'],
+    ['medium', 'medium'],
+    [null, null],
+  ])('L2=%s 不在降档输入域 → 原样返回', (complexity, expected) => {
+    expect(
+      demoteSingleFactComplexity({ ...BASE, complexity: complexity as never }),
+    ).toEqual({ complexity: expected, demoted: false });
+  });
+
+  test('category 白名单排他：代码类短句即使命中词表也不降（词表误伤防线）', () => {
+    expect(
+      demoteSingleFactComplexity({
+        prompt: '写个天气查询脚本',
+        complexity: 'complex',
+        category: 'code:generation',
+        l1TierFloor: null,
+        l3Strong: false,
+      }),
+    ).toEqual({ complexity: 'complex', demoted: false });
+  });
+
+  test('长度门槛：>20 字符的天气长句不降（交给 L2 原判）', () => {
+    const long = '帮我详细分析一下北京今天的天气情况，包括未来三天的预报和出行建议'; // 29 字
+    expect(
+      demoteSingleFactComplexity({ ...BASE, prompt: long }),
+    ).toEqual({ complexity: 'complex', demoted: false });
+  });
+
+  test('L3 高置信让位：真实重交付词命中时词表不拦 strong', () => {
+    expect(
+      demoteSingleFactComplexity({ ...BASE, l3Strong: true }),
+    ).toEqual({ complexity: 'complex', demoted: false });
+  });
+
+  test('L1 strong 下限让位：短指代继承 strong 不被降档', () => {
+    expect(
+      demoteSingleFactComplexity({ ...BASE, l1TierFloor: 'strong' }),
+    ).toEqual({ complexity: 'complex', demoted: false });
+  });
+});
+
+describe('matchesSingleFactInlineQuery · 词表/长度/白名单细节', () => {
+  test('NFKC 归一：全角问号不逃过匹配', () => {
+    expect(matchesSingleFactInlineQuery('北京今天天气如何？', 'qa:knowledge')).toBe(true);
+  });
+
+  test('category 白名单：qa:knowledge / chitchat 之外一律 false', () => {
+    expect(matchesSingleFactInlineQuery('北京今天天气如何', 'translation')).toBe(false);
+    expect(matchesSingleFactInlineQuery('北京今天天气如何', null)).toBe(false);
+  });
+
+  test('空输入不匹配（防御）', () => {
+    expect(matchesSingleFactInlineQuery('', 'chitchat')).toBe(false);
+    expect(matchesSingleFactInlineQuery('   ', 'chitchat')).toBe(false);
   });
 });

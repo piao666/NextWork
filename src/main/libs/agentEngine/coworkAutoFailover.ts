@@ -241,9 +241,9 @@ export type AutoFailoverTier = 'strong' | 'default';
  * explicit 2026-09-21 product call (Zhipu preferred in real use), overriding
  * the leaderboard's score order for these two slots only. `glm-5.3` carries
  * no leaderboard score; the rest of the chain keeps the descending-score
- * order. `qwen3.7-max` ranks 67.6 here but measured ttft 8.99s in the 0911
- * probe; it stays because the handbook ranks it, and the latency dimension
- * that would demote it is not implemented.
+ * order. `qwen3.7-max` ranks 67.6 here; the 0911 token-proxy read it at
+ * ttft 8.99s, but the 2026-11-15 direct measurement landed at 1200ms (see
+ * intentModelRouting MODEL_TTFT_MS), which passes the 3000ms latency gate.
  */
 export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly string[]> = {
   strong: [
@@ -253,7 +253,7 @@ export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly s
     'kimi-k2.6',                  // 70.9（2026-11-10 目录 enabled=0）
     'kimi-k3.1-pro',              // 11-10 入链：kimi pro 系继任 k2.6 位；est 借 kimi-k2.6
     'glm-5.2',                    // 68.1（目录已下架）
-    'qwen3.7-max',                // 67.6 (ttft 8.99s measured)
+    'qwen3.7-max',                // 67.6（0911 proxy 8.99s 作废；2026-11-15 直连实测 1200ms 过闸）
     'kimi-k2.5',                  // 65.2（目录已下架）
     'kimi-k3',                    // 11-10 入链：kimi 标准系继任 k2.5 位；est 借 kimi-k2.5
     'doubao-seed-2-0-pro-260215', // 63.5
@@ -510,7 +510,9 @@ export function resolveNextAutoFailoverModel(input: {
  * token proxy, max_tokens=256): deepseek-v4-pro-0813 ttft 2.71s / total
  * 3.05s (+1.1s first-token over the flash baseline); rejected picks
  * qwen3.7-max ttft 8.99s, glm-5 14.83s. Overseas models are excluded by the
- * 0914 red line, so the chain is domestic-only.
+ * 0914 red line, so the chain is domestic-only. 2026-11-15: the qwen3.7-max
+ * 8.99s was a token-proxy artifact — direct measurement is 1200ms; the
+ * 0911 readings survive only as a probe-methodology record.
  */
 export function resolveStrongTierModel(
   availableModelIds?: ReadonlySet<string> | null,

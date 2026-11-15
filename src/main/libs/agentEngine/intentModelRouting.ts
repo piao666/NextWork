@@ -188,19 +188,23 @@ function findCatalogEntry(modelRef: string): ModelRoutingCatalogEntry | undefine
 }
 
 /**
- * 首 token 延迟（ms）。数据出处两处：
- * - `qwen3.7-max` 8990 / `qwen3.6-plus` 4460：0911 token proxy 实测（见
- *   coworkAutoFailover.ts 链注释）与榜单 lat 4.46s。
+ * 首 token 延迟（ms）。数据出处三处：
+ * - `qwen3.7-max` 1200 / `qwen3.6-plus` 698：2026-11-15 直连实测刷新。旧值
+ *   8990/4460 来自 0911 token proxy（见 coworkAutoFailover.ts 链注释）与榜单
+ *   lat 4.46s——代理探针与直连实测差近一个数量级，旧值废止。
  * - 其余取自 llm-leaderboard.html 的 `lat`（秒）×1000。
  * 表里没有的模型 = 无延迟数据 → **不闸**：不该因为缺数据就惩罚它。
  *
  * 2026-11-09 评分动态化时**刻意保留本地数据**：服务端 9 个评分字段里没有延迟
  * 维度，这道闸是唯一拿真实 ttft 拦慢模型的防线（见下面 MODEL_LATENCY_CEILING_MS
  * 注释）。新模型缺数据不闸，无害；老模型名次变了闸照常生效。
+ *
+ * 导出理由（2026-11-15）：诊断/台账可直接引用这份数据；测试用它注入临时被闸样板
+ * ——直连实测刷新后表内暂无超闸模型，「闸住排到队尾」的行为断言需要可注样板。
  */
-const MODEL_TTFT_MS: Readonly<Record<string, number>> = {
-  'qwen3.7-max': 8990,
-  'qwen3.6-plus': 4460,
+export const MODEL_TTFT_MS: Readonly<Record<string, number>> = {
+  'qwen3.7-max': 1200,
+  'qwen3.6-plus': 698,
   'deepseek-v4-flash-0731': 1420,
   'deepseek-v4-pro-0813': 1200,
   'qwen3.6-flash': 950,
@@ -211,9 +215,11 @@ const MODEL_TTFT_MS: Readonly<Record<string, number>> = {
 /**
  * 维度 head 的延迟闸：ttft 超过此值的模型不得占据任何维度的第一名。
  *
- * 为什么需要：维度排序只读能力分，会把慢模型（qwen3.7-max 实测 ttft 8.99s）
- * 系统性推上「翻译/指令遵循」类任务的 head —— 链注释里它仍留在链上的理由恰恰是
- * 「延迟维度未实现」。这道闸是拿数据把延迟维度补上一小块。
+ * 为什么需要：维度排序只读能力分，会把慢模型（历史样板：qwen3.7-max 曾以
+ * token proxy 实测 ttft 8.99s——2026-11-15 直连实测刷新为 1200ms，代理口径
+ * 与直连实测差近一个数量级）系统性推上「翻译/指令遵循」类任务的 head —— 链
+ * 注释里它仍留在链上的理由恰恰是「延迟维度未实现」。这道闸是拿数据把延迟维
+ * 度补上一小块。
  */
 export const MODEL_LATENCY_CEILING_MS = 3000;
 
