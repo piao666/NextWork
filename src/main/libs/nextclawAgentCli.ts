@@ -27,8 +27,11 @@ export type NextclawAgentCliEnvInput = {
  * - `stripUnconsentedProviderEnvKeys()` 不会剥掉这个前缀(见 openclawEngineManager)。
  *
  * 这 4 个变量刻意**不**写进 openclaw.json 的 `${VAR}` 占位符:它们只被引擎内的
- * CLI 现读,不被引擎自身消费。好处是 token 轮换不会触发引擎重启;代价是引擎
- * 进程 env 是 fork 时的快照,轮换后要重启客户端才能刷新(规格 §6 的设计)。
+ * CLI 现读,不被引擎自身消费。因此必须由 openclawSecretEnv 的
+ * ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 把它们并入「是否硬重启」的比较集合
+ * (2026-11-16 修复:此前 referenced 过滤看不见这 4 个键,「登出空 token →
+ * 重登有值」的翻转被抹掉,引擎不换进程,CLI 读到空 token 报 exit 3);
+ * 两边键集合的一致性由 nextclawAgentCli.test.ts 锁死。
  */
 export const buildNextclawAgentCliEnvVars = (
   input: NextclawAgentCliEnvInput,

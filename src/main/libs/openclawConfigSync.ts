@@ -4810,8 +4810,11 @@ export class OpenClawConfigSync {
     }
 
     // 云平台 Agent-CLI(nextclaw)—— 只被引擎内的 CLI 现读,引擎自身不消费,
-    // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符:代价是 token 轮换不会
-    // 触发引擎重启(规格 §6 的设计,重启客户端即刷新)。
+    // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符。正因如此,它们被
+    // openclawSecretEnv 的 ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 强制并入
+    // 「是否硬重启」的比较集合(2026-11-16 修复,详见该文件注释):token 从
+    // 空(登出态 fork)翻转到有值(重登)必须触发换进程,否则引擎 env 里的
+    // 空 token 要等冷启动才能洗掉。
     Object.assign(env, buildNextclawAgentCliEnvVars({
       accessToken: this.getNextclawAccessToken?.() ?? null,
     }));

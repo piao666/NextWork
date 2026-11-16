@@ -551,7 +551,11 @@ import {
   writeBootstrapFile,
   writeMemoryFileRaw,
 } from './libs/openclawMemoryFile';
-import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './libs/openclawSecretEnv';
+import {
+  collectReferencedEnvVarNames,
+  expandReferencedSecretEnvVarNames,
+  pickReferencedSecretEnvVars,
+} from './libs/openclawSecretEnv';
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
@@ -4120,11 +4124,18 @@ const _syncOpenClawConfigImpl = async (
   } catch (error) {
     console.warn('[OpenClawConfigSync] failed to inspect referenced secret env vars, comparing all secrets:', error);
   }
-  const effectiveNextSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(nextSecretEnvVars, referencedSecretEnvVarNames)
+  // nextclaw CLI 的 4 个变量不进占位符（设计取舍见 nextclawAgentCli.ts），单靠
+  // referenced 过滤会漏掉「空 token(登出态 fork) → 有值(重登)」的翻转，引擎不换
+  // 进程、CLI 读到空 token 报 exit 3（2026-11-16 现场）。并进强制比较集合后，
+  // 所有登录路径（OAuth exchange / 短信 auth_tokens 落库）的 sync 都能感知。
+  const expandedSecretEnvVarNames = referencedSecretEnvVarNames
+    ? expandReferencedSecretEnvVarNames(referencedSecretEnvVarNames)
+    : null;
+  const effectiveNextSecretEnvVars = expandedSecretEnvVarNames
+    ? pickReferencedSecretEnvVars(nextSecretEnvVars, expandedSecretEnvVarNames)
     : nextSecretEnvVars;
-  const effectivePrevSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(prevSecretEnvVars, referencedSecretEnvVarNames)
+  const effectivePrevSecretEnvVars = expandedSecretEnvVarNames
+    ? pickReferencedSecretEnvVars(prevSecretEnvVars, expandedSecretEnvVarNames)
     : prevSecretEnvVars;
   const secretEnvVarsChanged = JSON.stringify(effectiveNextSecretEnvVars) !== JSON.stringify(effectivePrevSecretEnvVars);
   getOpenClawEngineManager().setSecretEnvVars(nextSecretEnvVars);
@@ -4152,7 +4163,7 @@ const _syncOpenClawConfigImpl = async (
     if (removed.length) console.log(`${D()}   removed: ${removed.join(', ')}`);
     if (modified.length) console.log(`${D()}   modified: ${modified.join(', ')}`);
   } else {
-    console.log(`${D()} secretEnvVars unchanged (${Object.keys(effectiveNextSecretEnvVars).length}/${Object.keys(nextSecretEnvVars).length} referenced keys)`);
+    console.log(`${D()} secretEnvVars unchanged (${Object.keys(effectiveNextSecretEnvVars).length}/${Object.keys(nextSecretEnvVars).length} compared keys)`);
   }
 
   // Force a hard restart when env/bindings changed, or when the caller explicitly
@@ -9826,18 +9837,17 @@ if (!gotTheLock) {
    * 引擎每次 resolve 时现取，清掉即生效、不必重启。nextclaw CLI 的 4 个变量
    * （accessToken / baseUrl / 两个 AES key）只被引擎内的脚本现读、不写进
    * openclaw.json 的 ${VAR} 占位符（见 nextclawAgentCli.ts 的设计说明），于是
-   * 它们只活在引擎进程 fork 那一刻的 env 快照里；而重启判据只比对「被占位符
-   * 引用到的」secret 变量（见 syncOpenClawConfig 的 needsHardRestart，日志原文
-   * 是 referenced keys），这 4 个不在其中 —— 换账号后没有任何机制会把它们刷进
-   * 已经在跑的引擎。
+   * 它们只活在引擎进程 fork 那一刻的 env 快照里。
    *
-   * 症状（客户机 2026-10-22）：换账号后 CLI 拿旧 token 打服务端 → exit 3 →
-   * 模型答「登录状态可能已过期，请重新登录」。但重登同样不重启引擎，照做还是
-   * 失败，只有重启客户端才生效 —— 界面上明明已登录，用户却陷在死循环里。更重的
-   * 一种是旧 token 尚未失效时，用上一个账号的身份与权限返回数据。
+   * 2026-11-16 治本之后这条钩子成了**第二道保险**：syncOpenClawConfig 的
+   * secretEnvVarsChanged 比较已通过 openclawSecretEnv 的
+   * ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 覆盖这 4 个变量，任何登录路径触发的
+   * sync（含短信登录的 auth-tokens-login）都能感知 token 翻转并硬重启。本钩子
+   * 的剩余价值是「不等 sync 排队、换账号立刻换进程」的即时性 —— 尤其覆盖
+   * auth:exchange（OAuth 门户通道）这条原本连 sync 都不一定立刻走的路。
    *
-   * 只在账号真的变了（含首次登录）时动手：同一账号的 token 轮换不该重启引擎
-   * —— 那正是规格 §6 用 env、不写占位符换来的好处，别在这里抵掉。
+   * 只在账号真的变了（含首次登录）时动手：同账号的登录有 env 比较那道闸
+   * 兜着（值没变就不重启），这里不做多余动作。
    *
    * 刻意走硬重启（restartGateway）而**不是** syncOpenClawConfig 那套「有活跃任务就
    * 推迟」：换账号那一刻旧凭证已经失效，还在跑的 turn 本来就是在用错身份；而延迟重
