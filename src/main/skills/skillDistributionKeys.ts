@@ -118,7 +118,7 @@ export async function fetchDistributionKeysOnce(): Promise<boolean> {
   try {
     const response = await fetchWithAuthProvider(url);
     if (!response.ok) {
-      console.warn(`[skillDistributionKeys] server responded ${response.status}; keeping local keyring.`);
+      console.warn(`[skillDistributionKeys] server responded ${response.status} (url=${url}); keeping local keyring.`);
       return false;
     }
     const envelope = await response.json().catch((): null => null) as

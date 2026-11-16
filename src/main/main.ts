@@ -7638,9 +7638,36 @@ if (!gotTheLock) {
     authSessionManager.fetchWithAuth(url, options);
 
   // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
-  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys(与 /api/library
-  // 同一套 TokenAuthenticator)。失败静默退化,永不阻塞明文技能。
-  setDistributionKeysAuthProvider(fetchWithAuth);
+  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys。失败静默退化,
+  // 永不阻塞明文技能。
+  // ⚠️ 不走 authSessionManager.fetchWithAuth(Electron net.fetch)——实测该通道
+  // 对本接口返回 404(Node https / curl 均正常返回 200+code,原因待查,疑与
+  // Electron net 栈的代理/路由行为有关);改用 Node https 模块 + 登录 token,
+  // 与技能市场列表的 fetchMarketplace 同姿势(已知能通)。
+  setDistributionKeysAuthProvider((url: string) => new Promise<Response>((resolve, reject) => {
+    import('https').then(https => {
+      const headers: Record<string, string> = {};
+      const token = getAuthTokens()?.accessToken?.trim();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const req = https.get(url, { timeout: 10000, headers }, (res) => {
+        // Response 转 Web Response 供 skillDistributionKeys 统一消费。
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks);
+          resolve(new Response(body, {
+            status: res.statusCode ?? 500,
+            headers: { 'Content-Type': res.headers['content-type'] ?? 'application/json' },
+          }));
+        });
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+    }).catch(reject);
+  }));
 
   getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
     fetchWithAuth,
