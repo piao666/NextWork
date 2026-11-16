@@ -3506,6 +3506,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         dataUrls: options?.dataUrls,
       },
     }));
+    // 天问知识库自动入库 hook（能力二）：文件添加时提交入云前本地审计，
+    // 不再直接上传天问（开发方案 §16.2）。失败静默。
+    if (!options?.isImage && !options?.isDirectory) {
+      const electronAPI = window.electron;
+      electronAPI?.knowledgeAudit?.submit?.(filePath).catch(() => {
+        // 静默失败：用户未绑定或网络错误不影响正常使用
+        });
+    }
   }, [dispatch, draftKey]);
 
   const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {

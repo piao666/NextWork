@@ -45,6 +45,7 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'stock-announcements': { zh: '上市公司公告', en: 'Stock Announcements' },
   'stock-explorer': { zh: '行情浏览', en: 'Stock Explorer' },
   'technology-search': { zh: '科技行业搜索', en: 'Technology Search' },
+  'tianwen-kb': { zh: '知识库检索', en: 'Knowledge Base Search' },
   'weather': { zh: '天气查询', en: 'Weather' },
   'web-search': { zh: '联网搜索', en: 'Web Search' },
   'xlsx': { zh: '表格处理', en: 'Excel Spreadsheets' },

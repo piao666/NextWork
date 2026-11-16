@@ -9,6 +9,8 @@ import { AgentId, DefaultAgentAvatarIcon, DefaultAgentProfile, LegacyAgentName, 
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
+import { initializeLocalKbTables } from './libs/docClassify/localKbStore';
+import { initializeKnowledgeAuditTables } from './libs/knowledgeAudit/localKnowledgeStore';
 import {
   openSqliteDatabaseWithRecovery,
   SqliteBackupManager,
@@ -160,6 +162,8 @@ export class SqliteStore {
     `);
 
     initializeLibraryTables(this.db);
+    initializeKnowledgeAuditTables(this.db);
+    initializeLocalKbTables(this.db);
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS user_memories (

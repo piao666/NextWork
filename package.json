@@ -6,7 +6,7 @@
     "email": "support@nextwork.com"
   },
   "license": "MIT",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "openclaw": {
     "version": "v2026.8.1",
     "repo": "https://github.com/openclaw/openclaw.git",
@@ -200,6 +200,7 @@
     "bufferutil": "^4.1.0",
     "cheerio": "^1.2.0",
     "cronstrue": "^3.14.0",
+    "docx": "^9.14.0",
     "docx-preview": "^0.3.7",
     "dompurify": "^3.3.1",
     "electron-log": "^5.4.3",
