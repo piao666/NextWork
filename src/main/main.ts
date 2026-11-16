@@ -7646,7 +7646,12 @@ if (!gotTheLock) {
   // 与技能市场列表的 fetchMarketplace 同姿势(已知能通)。
   setDistributionKeysAuthProvider((url: string) => new Promise<Response>((resolve, reject) => {
     import('https').then(https => {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = {
+        // 某些网关/WAF 会拒绝无 User-Agent 的请求(返回 404/403);curl/浏览器自带 UA,
+        // Node https.get 不带——加上以对齐 curl 行为。
+        'User-Agent': 'NextWork-Client/1.1.1',
+        'Accept': 'application/json',
+      };
       const token = getAuthTokens()?.accessToken?.trim();
       if (token) {
         headers.Authorization = `Bearer ${token}`;
