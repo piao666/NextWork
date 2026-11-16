@@ -10,6 +10,14 @@ type CronAutoDisableReason = NonNullable<CronJobState["autoDisabled"]>["reason"]
 /**
  * Run failures get more room than schedule errors (10 vs. 3) because provider
  * and network errors are often transient, and restart-interrupted runs count too.
+ *
+ * [2026-11-16 NextWork] 与 App 侧 Auto 兜底（CronJobService.maybeEngageAutoFallback）
+ * 的关系：那是 3 败切自动换模型、6 败关开关的客户端机制，计数也读
+ * job.state.consecutiveErrors —— **6 先于本阈值 10 到达**，App 在场时本机制
+ * 实际轮不到（降级为 App 钩子缺席/失效时的兜底）。两套并存是刻意的：引擎
+ * 必须独立于客户端存活（gateway 独跑、客户端离线时由这里兜住失控任务）。
+ * 高频任务的完整推演与「单模型故障循环 vs 系统性故障关闭」的分界见
+ * maybeEngageAutoFallback 的注释（NextWork 侧 src/scheduledTask/）。
  */
 const MAX_CONSECUTIVE_RUN_FAILURES = 10;
 
