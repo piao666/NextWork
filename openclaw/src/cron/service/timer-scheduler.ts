@@ -225,7 +225,7 @@ async function onAdmittedTimer(state: CronServiceState) {
       // capacity wake once the occupying run for its target finishes.
       const admissionSlots = tryAcquireCronRunSlots(
         state,
-        due.map((job) => resolveCronDeliveryTargetKey(job)),
+        due.map((job) => ({ id: job.id, targetKey: resolveCronDeliveryTargetKey(job) })),
       );
       const admittedDue = due.filter((_, index) => admissionSlots[index] != null);
       const admissionReleases = admissionSlots.filter(

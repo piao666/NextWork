@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const { registeredHandlers } = vi.hoisted(() => ({
   registeredHandlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -23,8 +24,8 @@ import {
   WakeMode,
 } from '../../../scheduledTask/constants';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
-import { t } from '../../i18n';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { t } from '../../i18n';
 import {
   downgradeJobsWithMissingDeliveryChannels,
   migrateScheduledTaskAnnounceJobs,

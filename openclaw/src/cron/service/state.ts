@@ -325,17 +325,17 @@ type CronRunAdmission = {
    * Active runs per IM delivery target key (see resolveCronDeliveryTargetKey).
    * Runs announcing into the same IM conversation serialize on one slot so
    * their concurrent reconciliations cannot delete each other's session rows.
+   * Values are the occupying job ids in acquisition order — the queue position
+   * shown to users is the length of this list.
    */
-  activeByTarget: Map<string, number>;
-  waiters: Array<CronAdmissionWaiter>;
+  activeByTarget: Map<string, string[]>;
+  waiters: Array<{
+    jobId: string;
+    targetKey: string | null;
+    resolve: (release: (() => void) | null) => void;
+  }>;
   /** One bounded wake-up for scheduled work left without a free slot. */
   capacityListener: (() => void) | null;
-};
-
-/** A queued admission request: the delivery target it serializes on (null = global slot only). */
-type CronAdmissionWaiter = {
-  targetKey: string | null;
-  resolve: (release: (() => void) | null) => void;
 };
 
 type QueuedCronRunReservation = {

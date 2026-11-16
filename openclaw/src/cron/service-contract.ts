@@ -44,6 +44,11 @@ export interface CronServiceContract {
   status(): Promise<CronStatusSummary>;
   list(opts?: { includeDisabled?: boolean }): Promise<CronListResult>;
   listPage(opts?: CronListPageOptions): Promise<CronListPageResult>;
+  /**
+   * 每个任务在它所属 IM 投递目标队列里前面还有几个 run（键 = jobId）。
+   * 只含「已到点、启用中、目标被占」的任务。展示层视图，不进 job 契约。
+   */
+  deliveryQueueAheadByJobId(): Map<string, number>;
   add(input: CronAddInput, opts?: CronAddOptions): Promise<CronAddResult>;
   update(id: string, patch: CronUpdateInput, opts?: CronUpdateOptions): Promise<CronUpdateResult>;
   updateWithPrecondition(

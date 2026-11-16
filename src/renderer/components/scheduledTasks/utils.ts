@@ -3,9 +3,9 @@ import cronstrue from 'cronstrue/i18n';
 import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
 import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentConversation';
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
-import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { stripCronWeekdayAnchorBlock } from '../../../common/cronWeekdayAnchor';
+import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
@@ -14,8 +14,8 @@ import {
 } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
 import {
   DEFAULT_AGENT_TURN_TIMEOUT_SECONDS,
-  TIMEOUT_DURATION_TOLERANCE_MS,
   isScheduledTaskTimeoutFailure,
+  TIMEOUT_DURATION_TOLERANCE_MS,
 } from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
@@ -989,6 +989,7 @@ export function getTaskPromptText(task: ScheduledTask): string {
  */
 export const TaskDisplayStatus = {
   Running: 'running',
+  Queued: 'queued',
   Paused: 'paused',
   Success: 'success',
   Error: 'error',
@@ -996,6 +997,23 @@ export const TaskDisplayStatus = {
   Never: 'never',
 } as const;
 export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDisplayStatus];
+
+/**
+ * 该任务此刻是否「在同一个 IM 投递会话的队列里排队」。
+ *
+ * 判据完全委托给引擎侧现算的 `deliveryQueueAhead`（App 不重复推导——队列在引擎
+ * 准入层的进程内存里，本地无法从 job state 复原）。字段缺席/null = 没在排队。
+ */
+export function isTaskQueuedForDelivery(task: ScheduledTask): boolean {
+  return typeof task.state.deliveryQueueAhead === 'number';
+}
+
+/** 排队位置（前方还有几个 run）。没在排队时返回 null。 */
+export function getTaskQueueAheadCount(task: ScheduledTask): number | null {
+  return typeof task.state.deliveryQueueAhead === 'number'
+    ? task.state.deliveryQueueAhead
+    : null;
+}
 
 /**
  * 引擎报 `lastStatus: 'running'` 但早就没收尾时，多久之后不再当「运行中」。
@@ -1044,6 +1062,13 @@ function resolveRunningAtStaleLimitMs(payload: ScheduledTaskPayload): number {
 
 export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
+  // 排队优先于其它所有判定（2026-11-16）：排队 = 已到点、启用中、目标被别的 run
+  // 占着。任务没坏、也没闲着，只是在等 —— 这是介于「运行中」与「等待下次运行」
+  // 之间被引擎串行化出来的第四态，不先判它就会落回「上次运行 成功」，用户读成
+  // 「任务没执行」（这正是排队可见性要治的问题）。
+  if (isTaskQueuedForDelivery(task)) {
+    return TaskDisplayStatus.Queued;
+  }
   if (state.runningAtMs) {
     // 引擎收尾写 `lastRunAtMs = result.startedAt`，与起飞时写的 runningAtMs 同一
     // 毫秒值；顺序执行的前一轮起点又必然更早。所以 `lastRunAtMs >= runningAtMs`
@@ -1083,6 +1108,7 @@ function classifySettledTaskStatus(task: ScheduledTask): TaskDisplayStatus {
 
 export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'scheduledTasksStatusRunning',
+  [TaskDisplayStatus.Queued]: 'scheduledTasksStatusQueued',
   [TaskDisplayStatus.Paused]: 'scheduledTasksStatusPaused',
   [TaskDisplayStatus.Success]: 'scheduledTasksStatusSuccess',
   [TaskDisplayStatus.Error]: 'scheduledTasksStatusError',

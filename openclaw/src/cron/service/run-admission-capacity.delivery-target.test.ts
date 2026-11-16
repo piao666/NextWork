@@ -9,6 +9,7 @@ import type { CronJob } from "../types.js";
 import { createMockCronStateForJobs } from "../service.test-harness.js";
 import {
   cancelCronRunAdmissionWaiters,
+  describeCronDeliveryQueueAhead,
   resolveCronDeliveryTargetKey,
   runWithCronAdmission,
   setCronRunCapacityListener,
@@ -68,12 +69,15 @@ describe("delivery-target slot admission", () => {
   it("denies a slot to a second job announcing into the same conversation", () => {
     const state = createMockCronStateForJobs({ jobs: [] });
     const key = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1")));
-    const [first, second] = tryAcquireCronRunSlots(state, [key, key]);
+    const [first, second] = tryAcquireCronRunSlots(state, [
+      { id: "job-a", targetKey: key },
+      { id: "job-b", targetKey: key },
+    ]);
     expect(first).not.toBe(null);
     expect(second).toBe(null);
     first!();
     // The slot release frees the target for a retry.
-    const [retry] = tryAcquireCronRunSlots(state, [key]);
+    const [retry] = tryAcquireCronRunSlots(state, [{ id: "job-b", targetKey: key }]);
     expect(retry).not.toBe(null);
     retry!();
   });
@@ -82,7 +86,11 @@ describe("delivery-target slot admission", () => {
     const state = createMockCronStateForJobs({ jobs: [] });
     const keyA = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1")));
     const keyB = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u2")));
-    const [a, b, none] = tryAcquireCronRunSlots(state, [keyA, keyB, null]);
+    const [a, b, none] = tryAcquireCronRunSlots(state, [
+      { id: "job-a", targetKey: keyA },
+      { id: "job-b", targetKey: keyB },
+      { id: "job-none", targetKey: null },
+    ]);
     expect(a).not.toBe(null);
     expect(b).not.toBe(null);
     expect(none).not.toBe(null);
@@ -94,9 +102,12 @@ describe("delivery-target slot admission", () => {
   it("a busy target does not block the null (non-IM) lane", () => {
     const state = createMockCronStateForJobs({ jobs: [] });
     const key = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1")));
-    const [occupier] = tryAcquireCronRunSlots(state, [key]);
+    const [occupier] = tryAcquireCronRunSlots(state, [{ id: "job-a", targetKey: key }]);
     expect(occupier).not.toBe(null);
-    const [blocked, unblocked] = tryAcquireCronRunSlots(state, [key, null]);
+    const [blocked, unblocked] = tryAcquireCronRunSlots(state, [
+      { id: "job-b", targetKey: key },
+      { id: "job-none", targetKey: null },
+    ]);
     expect(blocked).toBe(null);
     expect(unblocked).not.toBe(null);
     unblocked!();
@@ -122,6 +133,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "first";
       },
       undefined,
+      "job-a",
       key,
     );
     // Same target: must wait behind the occupying run.
@@ -132,6 +144,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "second";
       },
       undefined,
+      "job-b",
       key,
     );
     await Promise.resolve();
@@ -162,6 +175,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "a";
       },
       undefined,
+      "job-a",
       keyA,
     );
     const b = runWithCronAdmission(
@@ -171,6 +185,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "b";
       },
       undefined,
+      "job-b",
       keyB,
     );
     await Promise.resolve();
@@ -183,8 +198,6 @@ describe("runWithCronAdmission delivery-target serialization", () => {
 
   it("fires the capacity wake when only target-blocked waiters remain", async () => {
     const state = createMockCronStateForJobs({ jobs: [] });
-    const keyA = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1")));
-    const keyB = resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u2")));
 
     let releaseA!: () => void;
     const gateA = new Promise<void>((resolve) => {
@@ -197,7 +210,8 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "a";
       },
       undefined,
-      keyA,
+      "job-a",
+      resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1"))),
     );
     // B waits behind A's target; the listener lets timer-owned unadmitted work
     // retry instead of waiting for the minute safety recheck.
@@ -208,7 +222,8 @@ describe("runWithCronAdmission delivery-target serialization", () => {
       state,
       async () => "b",
       undefined,
-      keyA,
+      "job-b",
+      resolveCronDeliveryTargetKey(createJob(announce("dingtalk", "u1"))),
     );
     await Promise.resolve();
     await Promise.resolve();
@@ -216,8 +231,6 @@ describe("runWithCronAdmission delivery-target serialization", () => {
     await wake;
     expect(await a).toEqual({ kind: "admitted", value: "a" });
     expect(await b).toEqual({ kind: "admitted", value: "b" });
-    // keyB was never used; sanity only.
-    expect(keyB).not.toBe(keyA);
   });
 
   it("stop cancels queued waiters without executing them", async () => {
@@ -234,6 +247,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "a";
       },
       undefined,
+      "job-a",
       keyA,
     );
     let queuedExecuted = false;
@@ -244,6 +258,7 @@ describe("runWithCronAdmission delivery-target serialization", () => {
         return "b";
       },
       undefined,
+      "job-b",
       keyA,
     );
     await Promise.resolve();
@@ -254,5 +269,59 @@ describe("runWithCronAdmission delivery-target serialization", () => {
     expect(queuedExecuted).toBe(false);
     releaseA();
     expect(await a).toEqual({ kind: "admitted", value: "a" });
+  });
+});
+
+describe("describeCronDeliveryQueueAhead", () => {
+  const queuedJob = {
+    id: "job-b",
+    enabled: true,
+    delivery: announce("dingtalk", "u1"),
+    state: { nextRunAtMs: Date.now() - 1_000 },
+  } as unknown as CronJob;
+
+  it("reports the queued position for a due job whose target is occupied", () => {
+    const state = createMockCronStateForJobs({ jobs: [] });
+    const key = resolveCronDeliveryTargetKey(queuedJob);
+    const [slot] = tryAcquireCronRunSlots(state, [{ id: "job-a", targetKey: key }]);
+    expect(slot).not.toBe(null);
+    // job-b is due and its target is occupied by job-a: one run ahead.
+    expect(describeCronDeliveryQueueAhead(state, queuedJob)).toBe(1);
+    slot!();
+    // Released: nobody occupies the target, so no queue position.
+    expect(describeCronDeliveryQueueAhead(state, queuedJob)).toBe(null);
+  });
+
+  it("returns null when the job itself occupies the target", () => {
+    const state = createMockCronStateForJobs({ jobs: [] });
+    const key = resolveCronDeliveryTargetKey(queuedJob);
+    const [slot] = tryAcquireCronRunSlots(state, [{ id: "job-b", targetKey: key }]);
+    expect(slot).not.toBe(null);
+    expect(describeCronDeliveryQueueAhead(state, queuedJob)).toBe(null);
+    slot!();
+  });
+
+  it("returns null for a job whose slot is still in the future", () => {
+    const state = createMockCronStateForJobs({ jobs: [] });
+    const key = resolveCronDeliveryTargetKey(queuedJob);
+    const [slot] = tryAcquireCronRunSlots(state, [{ id: "job-a", targetKey: key }]);
+    expect(slot).not.toBe(null);
+    const futureJob = {
+      ...queuedJob,
+      state: { nextRunAtMs: Date.now() + 60_000 },
+    } as unknown as CronJob;
+    expect(describeCronDeliveryQueueAhead(state, futureJob)).toBe(null);
+    slot!();
+  });
+
+  it("returns null for disabled or non-IM jobs", () => {
+    const state = createMockCronStateForJobs({ jobs: [] });
+    expect(describeCronDeliveryQueueAhead(state, { ...queuedJob, enabled: false })).toBe(null);
+    expect(
+      describeCronDeliveryQueueAhead(state, {
+        ...queuedJob,
+        delivery: { mode: "none" },
+      }),
+    ).toBe(null);
   });
 });

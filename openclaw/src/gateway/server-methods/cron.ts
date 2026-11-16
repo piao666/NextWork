@@ -201,7 +201,7 @@ function publicCronScratch(
   };
 }
 
-function cronJobReadView(job: CronJob) {
+function cronJobReadView(job: CronJob, deliveryQueueAhead?: number) {
   const publicJob = toPublicCronJob(job);
   return {
     ...publicJob,
@@ -217,6 +217,9 @@ function cronJobReadView(job: CronJob) {
     lastFailureNotificationDelivered: job.state.lastFailureNotificationDelivered,
     lastFailureNotificationDeliveryStatus: job.state.lastFailureNotificationDeliveryStatus,
     lastFailureNotificationDeliveryError: job.state.lastFailureNotificationDeliveryError,
+    // 同一 IM 会话上的排队位置（2026-11-16）：目标被占、已到点但还没轮到它时
+    // 带上「前面还有几个 run」。缺省不出现在契约里，避免正常任务多一个 null。
+    ...(deliveryQueueAhead !== undefined ? { deliveryQueueAhead } : {}),
   };
 }
 
@@ -654,7 +657,12 @@ export const cronHandlers: GatewayRequestHandlers = {
       respond(true, { ...page, jobs: page.jobs.map(compactCronListJob) }, undefined);
       return;
     }
-    const jobs = page.jobs.map(cronJobReadView);
+    // 同一 IM 会话上的排队位置（2026-11-16）。纯内存读，与列表同一份 state，
+    // 必须在裁剪/分页**之前**取全量 —— 分页后的 jobs 只是当前页。
+    const deliveryQueueAhead = context.cron.deliveryQueueAheadByJobId();
+    const jobs = page.jobs.map((job) =>
+      cronJobReadView(job, deliveryQueueAhead.get(job.id)),
+    );
     if (p.includeDeliveryPreviews === false) {
       // Full job rows are the default because editors need their payloads. Delivery
       // previews are independently suppressible so list-only callers avoid per-job I/O

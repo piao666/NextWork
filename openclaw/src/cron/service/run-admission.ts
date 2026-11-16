@@ -44,6 +44,7 @@ import { isRunnableJob } from "./timer-runnable.js";
 
 export {
   cancelCronRunAdmissionWaiters,
+  describeCronDeliveryQueueAhead,
   resolveCronDeliveryTargetKey,
   resolveRunConcurrency,
   runWithCronAdmission,

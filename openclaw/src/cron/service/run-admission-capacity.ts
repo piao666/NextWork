@@ -39,11 +39,18 @@ export function resolveCronDeliveryTargetKey(
   )}`;
 }
 
-function acquireCronRunSlot(state: CronServiceState, targetKey: string | null): () => void {
+function acquireCronRunSlot(
+  state: CronServiceState,
+  targetKey: string | null,
+  jobId: string,
+): () => void {
   state.runAdmission.active += 1;
   if (targetKey !== null) {
-    const count = state.runAdmission.activeByTarget.get(targetKey) ?? 0;
-    state.runAdmission.activeByTarget.set(targetKey, count + 1);
+    // 按**取得顺序**记 job id，而不是只记个数：界面要回答「我前面还有几个」，
+    // 光有计数只能告诉用户「有人在跑」，说不出排队位置（2026-11-16 产品要求）。
+    const active = state.runAdmission.activeByTarget.get(targetKey) ?? [];
+    active.push(jobId);
+    state.runAdmission.activeByTarget.set(targetKey, active);
   }
   let released = false;
   return () => {
@@ -53,13 +60,17 @@ function acquireCronRunSlot(state: CronServiceState, targetKey: string | null): 
     released = true;
     state.runAdmission.active -= 1;
     if (targetKey !== null) {
-      const count = state.runAdmission.activeByTarget.get(targetKey);
-      if (count === undefined) {
+      const active = state.runAdmission.activeByTarget.get(targetKey);
+      if (active === undefined) {
         // Defensive: a misbalanced release must not wedge the queue forever.
-      } else if (count <= 1) {
-        state.runAdmission.activeByTarget.delete(targetKey);
       } else {
-        state.runAdmission.activeByTarget.set(targetKey, count - 1);
+        const index = active.indexOf(jobId);
+        if (index >= 0) {
+          active.splice(index, 1);
+        }
+        if (active.length === 0) {
+          state.runAdmission.activeByTarget.delete(targetKey);
+        }
       }
     }
     dispatchWaiters(state);
@@ -70,8 +81,53 @@ function isCronAdmissionTargetBusy(state: CronServiceState, targetKey: string | 
   if (targetKey === null) {
     return false;
   }
-  return (state.runAdmission.activeByTarget.get(targetKey) ?? 0) > 0;
+  return (state.runAdmission.activeByTarget.get(targetKey)?.length ?? 0) > 0;
 }
+
+/**
+ * 这个任务在它所属 IM 投递目标的队列里**前面还有几个**正在跑的 run（0 = 下一个
+ * 就轮到它）。不排队时返回 null。
+ *
+ * 判据（四条全满足才算「在排队」）：
+ *   1. 投递目标是 IM 会话（`resolveCronDeliveryTargetKey` 非 null）；
+ *   2. 任务启用中；
+ *   3. **已经到点**（`nextRunAtMs <= now`）—— 未来的任务不是「排队」，是「还没
+ *      到点」，把它算进队列会让用户以为任务卡住了；
+ *   4. 自己没在跑/没已预约，且目标上确实有别的 run 占着。
+ *
+ * 为什么不用持久化的 `queuedAtMs`：那个标记只覆盖「已拿到准入槽、正在写预约」的
+ * 极短窗口。目标被占的任务**根本拿不到槽**，`queuedAtMs` 全程为空 —— 拿它判排队
+ * 会让整个队列对用户不可见（2026-11-16 产品要求「用户自己能看到发了多少」）。
+ */
+export function describeCronDeliveryQueueAhead(
+  state: CronServiceState,
+  job: CronJob,
+): number | null {
+  const targetKey = resolveCronDeliveryTargetKey(job);
+  if (targetKey === null) {
+    return null;
+  }
+  if (!job.enabled) {
+    return null;
+  }
+  const nextRunAtMs = job.state?.nextRunAtMs;
+  if (typeof nextRunAtMs !== "number" || !Number.isFinite(nextRunAtMs)) {
+    return null;
+  }
+  if (state.deps.nowMs() < nextRunAtMs) {
+    return null;
+  }
+  const active = state.runAdmission.activeByTarget.get(targetKey);
+  if (!active || active.length === 0) {
+    return null;
+  }
+  // 自己已经在跑/已预约时不显示排队（调用方会先滤掉，这里再兜一道）。
+  if (active.includes(job.id)) {
+    return null;
+  }
+  return active.length;
+}
+
 
 function dispatchWaiters(state: CronServiceState): void {
   const admission = state.runAdmission;
@@ -121,18 +177,18 @@ function dispatchWaiters(state: CronServiceState): void {
  */
 export function tryAcquireCronRunSlots(
   state: CronServiceState,
-  targetKeys: ReadonlyArray<string | null>,
+  jobKeys: ReadonlyArray<{ id: string; targetKey: string | null }>,
 ): Array<(() => void) | null> {
-  if (state.stopped || targetKeys.length <= 0 || state.runAdmission.waiters.length > 0) {
-    return targetKeys.map(() => null);
+  if (state.stopped || jobKeys.length <= 0 || state.runAdmission.waiters.length > 0) {
+    return jobKeys.map(() => null);
   }
   let available = Math.max(0, resolveRunConcurrency() - state.runAdmission.active);
-  return targetKeys.map((targetKey) => {
+  return jobKeys.map(({ id, targetKey }) => {
     if (available <= 0 || isCronAdmissionTargetBusy(state, targetKey)) {
       return null;
     }
     available -= 1;
-    return acquireCronRunSlot(state, targetKey);
+    return acquireCronRunSlot(state, targetKey, id);
   });
 }
 
@@ -143,6 +199,7 @@ export function setCronRunCapacityListener(state: CronServiceState, listener: ()
 
 async function acquireCronRunAdmission(
   state: CronServiceState,
+  jobId: string,
   targetKey: string | null,
 ): Promise<(() => void) | null> {
   const admission = state.runAdmission;
@@ -154,10 +211,10 @@ async function acquireCronRunAdmission(
     admission.active < resolveRunConcurrency() &&
     !isCronAdmissionTargetBusy(state, targetKey)
   ) {
-    return acquireCronRunSlot(state, targetKey);
+    return acquireCronRunSlot(state, targetKey, jobId);
   }
   return await new Promise<(() => void) | null>((resolve) => {
-    admission.waiters.push({ targetKey, resolve });
+    admission.waiters.push({ jobId, targetKey, resolve });
   });
 }
 
@@ -180,9 +237,11 @@ export async function runWithCronAdmission<T>(
   state: CronServiceState,
   execute: () => Promise<T>,
   acquiredRelease?: () => void,
+  jobId?: string,
   targetKey?: string | null,
 ): Promise<{ kind: "admitted"; value: T } | { kind: "stopped" }> {
-  const release = acquiredRelease ?? (await acquireCronRunAdmission(state, targetKey ?? null));
+  const release =
+    acquiredRelease ?? (await acquireCronRunAdmission(state, jobId ?? "", targetKey ?? null));
   if (!release) {
     return { kind: "stopped" };
   }
