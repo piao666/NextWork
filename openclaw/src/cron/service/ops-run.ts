@@ -25,6 +25,7 @@ import {
 import { clearManualCronJobActive, maybeNotifyManualIsolatedSetupTimeout } from "./ops-shared.js";
 import {
   releaseQueuedCronRun,
+  resolveCronDeliveryTargetKey,
   runWithCronAdmission,
   supersedeActivatedCronRun,
 } from "./run-admission.js";
@@ -474,31 +475,50 @@ export async function run(
   if (!prepared.ok || !prepared.ran) {
     return prepared;
   }
-  const admission = await runWithCronAdmission(state, async () => {
-    let activeRun: Awaited<ReturnType<typeof activatePreparedManualRun>>;
-    try {
-      activeRun = await activatePreparedManualRun(state, prepared, mode);
-    } catch (error) {
-      // Activation failures still own the original durable reservation. Once
-      // activation succeeds, finishPreparedManualRun releases it after execution.
+  // Delivery-target serialization (2026-11-13): when another run announcing
+  // into the same IM conversation is still active, this run waits in the
+  // admission queue instead of executing concurrently — concurrent
+  // reconciliations of one mirror session delete each other's rows (the
+  // "earlier outputs vanish" incident). The wait keeps the reserved run alive;
+  // the occupying run's release wakes it. No extra queue timeout: the engine's
+  // per-run execution timeout already bounds a wedged occupier.
+  // The key is resolved from the current store row (the prepared reservation
+  // does not carry the job snapshot). A concurrent delivery edit races here
+  // benignly: a stale key only re-introduces the pre-fix concurrent behavior.
+  const deliveryTargetJob = state.store?.jobs.find((entry) => entry.id === id);
+  const deliveryTargetKey = deliveryTargetJob
+    ? resolveCronDeliveryTargetKey(deliveryTargetJob)
+    : null;
+  const admission = await runWithCronAdmission(
+    state,
+    async () => {
+      let activeRun: Awaited<ReturnType<typeof activatePreparedManualRun>>;
       try {
-        await locked(state, async () => {
-          await releasePreparedManualReservationWithRetry(state, prepared);
-        });
-      } catch (cleanupError) {
-        state.deps.log.warn(
-          { jobId: prepared.jobId, err: String(cleanupError) },
-          "cron: failed to release manual run reservation after activation error",
-        );
+        activeRun = await activatePreparedManualRun(state, prepared, mode);
+      } catch (error) {
+        // Activation failures still own the original durable reservation. Once
+        // activation succeeds, finishPreparedManualRun releases it after execution.
+        try {
+          await locked(state, async () => {
+            await releasePreparedManualReservationWithRetry(state, prepared);
+          });
+        } catch (cleanupError) {
+          state.deps.log.warn(
+            { jobId: prepared.jobId, err: String(cleanupError) },
+            "cron: failed to release manual run reservation after activation error",
+          );
+        }
+        throw error;
       }
-      throw error;
-    }
-    if (!activeRun.ran) {
-      return activeRun;
-    }
-    await finishPreparedManualRun(state, activeRun, mode);
-    return { ok: true, ran: true } as const;
-  });
+      if (!activeRun.ran) {
+        return activeRun;
+      }
+      await finishPreparedManualRun(state, activeRun, mode);
+      return { ok: true, ran: true } as const;
+    },
+    undefined,
+    deliveryTargetKey,
+  );
   if (admission.kind === "stopped") {
     await releasePreparedManualReservationAfterReloadWithRetry(state, prepared);
     return { ok: true, ran: false, reason: "stopped" } as const;

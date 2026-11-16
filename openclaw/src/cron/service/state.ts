@@ -321,9 +321,21 @@ type CronServiceDepsInternal = Omit<CronServiceDeps, "nowMs"> & {
 /** Process-local admission state shared by every execution entry point of one cron service. */
 type CronRunAdmission = {
   active: number;
-  waiters: Array<(release: (() => void) | null) => void>;
+  /**
+   * Active runs per IM delivery target key (see resolveCronDeliveryTargetKey).
+   * Runs announcing into the same IM conversation serialize on one slot so
+   * their concurrent reconciliations cannot delete each other's session rows.
+   */
+  activeByTarget: Map<string, number>;
+  waiters: Array<CronAdmissionWaiter>;
   /** One bounded wake-up for scheduled work left without a free slot. */
   capacityListener: (() => void) | null;
+};
+
+/** A queued admission request: the delivery target it serializes on (null = global slot only). */
+type CronAdmissionWaiter = {
+  targetKey: string | null;
+  resolve: (release: (() => void) | null) => void;
 };
 
 type QueuedCronRunReservation = {
@@ -393,7 +405,7 @@ export function createCronServiceState(deps: CronServiceDeps): CronServiceState 
     schedulerStarted: false,
     activeManualRunJobIds: new Set<string>(),
     manualSetupTimeoutNotified: false,
-    runAdmission: { active: 0, waiters: [], capacityListener: null },
+    runAdmission: { active: 0, activeByTarget: new Map(), waiters: [], capacityListener: null },
     queuedRunReservationsByJobId: new Map<string, QueuedCronRunReservation>(),
     op: Promise.resolve(),
     warnedDisabled: false,

@@ -271,7 +271,7 @@ export function createMockCronStateForJobs(params: {
     schedulerStarted: false,
     activeManualRunJobIds: new Set<string>(),
     manualSetupTimeoutNotified: false,
-    runAdmission: { active: 0, waiters: [], capacityListener: null },
+    runAdmission: { active: 0, activeByTarget: new Map(), waiters: [], capacityListener: null },
     queuedRunReservationsByJobId: new Map(),
     timer: null,
     storeLoadedAtMs: nowMs,
