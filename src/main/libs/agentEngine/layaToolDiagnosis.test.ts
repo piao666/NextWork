@@ -10,18 +10,21 @@ import {
   ALTERNATIVE_CAPABILITY_INSTRUCTIONS,
   appendToolDiagnosisTraceLine,
   buildLayaToolDiagnosisPayload,
+  buildLayaToolDiagnosisStatePrefix,
   buildLayaToolFailureFeedback,
   callLayaToolDiagnosis,
   DEFAULT_TOOL_DIAGNOSIS_TIMEOUT_MS,
+  DIGEST_ONLY_PLACEHOLDER,
   FAILURE_CLASS_PLAYBOOK,
   isLayaToolDiagnosisEnabled,
   type LayaToolDiagnosis,
-  MAX_DIAGNOSIS_SUMMARY_CHARS,
+  MAX_DIAGNOSIS_EGRESS_BYTES,
   normalizeAlternativeToolName,
   parseLayaToolDiagnosis,
   prepareDiagnosisEgress,
   readLayaToolDiagnosisConfig,
   readLayaToolDiagnosisTimeoutMs,
+  resolveLayaToolDiagnosisEgressMode,
   resolveToolDiagnosisTraceFile,
   TOOL_DIAGNOSIS_TRACE_FILE_ENV,
   TOOL_DIAGNOSIS_TRACE_FILE_NAME,
@@ -29,6 +32,7 @@ import {
   TOOL_FAILURE_CLASS_INSTRUCTIONS,
   TOOL_FAILURE_CLASSES,
   toValidDiagnosis,
+  truncateUtf8Bytes,
   type ValidLayaToolDiagnosis,
 } from './layaToolDiagnosis';
 
@@ -227,10 +231,38 @@ describe('prepareDiagnosisEgress · 外发前脱敏', () => {
     expect(out.text).not.toContain('13800138000');
   });
 
-  it('截断到 500 字符上限', () => {
+  it('按字节截断到 500 上限，且不切断多字节字符（2026-11-16 审计 D3）', () => {
     const out = prepareDiagnosisEgress('x'.repeat(2000));
-    expect(out.text.length).toBe(MAX_DIAGNOSIS_SUMMARY_CHARS);
-    expect(MAX_DIAGNOSIS_SUMMARY_CHARS).toBe(500);
+    expect(out.text.length).toBe(MAX_DIAGNOSIS_EGRESS_BYTES);
+    expect(out.bytes).toBe(MAX_DIAGNOSIS_EGRESS_BYTES);
+
+    // 中文：500 字节 ≈ 166 个字符，且末尾不能出现 U+FFFD 替换符。
+    const zh = prepareDiagnosisEgress('文'.repeat(2000));
+    expect(Buffer.byteLength(zh.text, 'utf8')).toBeLessThanOrEqual(MAX_DIAGNOSIS_EGRESS_BYTES);
+    expect(zh.text).not.toContain(String.fromCharCode(0xfffd));
+    expect(zh.text.length).toBe(166); // 500 / 3 向下取整
+  });
+
+  it('保留 reservedBytes 预算：state 总字节（前缀 + 摘要）不超上限', () => {
+    const prefix = buildLayaToolDiagnosisStatePrefix({ toolName: 'read', repeats: 5 });
+    const reservedBytes = Buffer.byteLength(prefix, 'utf8');
+    const out = prepareDiagnosisEgress('文'.repeat(2000), { reservedBytes });
+
+    expect(out.bytes).toBeLessThanOrEqual(MAX_DIAGNOSIS_EGRESS_BYTES);
+    // trace 的 egress_bytes 必须等于真实 state 的字节数，否则统计判据失真。
+    const state = `${prefix}${out.text}`;
+    expect(Buffer.byteLength(state, 'utf8')).toBe(out.bytes);
+    // 预算被用满（只剩不足一个汉字的余量）。
+    expect(out.bytes).toBeGreaterThan(MAX_DIAGNOSIS_EGRESS_BYTES - 3);
+  });
+
+  it('摘要为空时按「（空）」占位计字节（与 payload 拼接一致）', () => {
+    const prefix = buildLayaToolDiagnosisStatePrefix({ toolName: 'read', repeats: 5 });
+    const out = prepareDiagnosisEgress('', { reservedBytes: Buffer.byteLength(prefix, 'utf8') });
+    const state = buildLayaToolDiagnosisPayload({
+      model: 'm', toolName: 'read', repeats: 5, failureSummary: out.text,
+    }).state;
+    expect(Buffer.byteLength(state, 'utf8')).toBe(out.bytes);
   });
 
   it('空白折叠成单行（Laya 的 state 是单行拼接）', () => {
@@ -258,8 +290,87 @@ describe('prepareDiagnosisEgress · 外发前脱敏', () => {
   it('空输入不炸，返回空串与稳定 digest', () => {
     const out = prepareDiagnosisEgress('');
     expect(out.text).toBe('');
-    expect(out.bytes).toBe(0);
+    // 无前缀时摘要为空，state 会用「（空）」占位——按占位计字节，不报 0。
+    expect(out.bytes).toBe(Buffer.byteLength('（空）', 'utf8'));
     expect(out.digest).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('truncateUtf8Bytes：边界落在多字节字符中间时回退，不产生 U+FFFD', () => {
+    expect(truncateUtf8Bytes('文', 1)).toBe('');
+    expect(truncateUtf8Bytes('文', 2)).toBe('');
+    expect(truncateUtf8Bytes('文', 3)).toBe('文');
+    expect(truncateUtf8Bytes('a文', 2)).toBe('a');
+    expect(truncateUtf8Bytes('abc', 0)).toBe('');
+    expect(truncateUtf8Bytes('abc', 99)).toBe('abc');
+  });
+});
+
+describe('resolveLayaToolDiagnosisEgressMode · 外发策略（D12）', () => {
+  it('默认 sanitized_authorized（产品决策：允许外发脱敏文本）', () => {
+    expect(resolveLayaToolDiagnosisEgressMode({})).toBe('sanitized_authorized');
+    expect(resolveLayaToolDiagnosisEgressMode({ COWORK_TOOL_DIAGNOSIS_EGRESS: '' }))
+      .toBe('sanitized_authorized');
+  });
+
+  it('COWORK_TOOL_DIAGNOSIS_EGRESS=digest_only → 降级', () => {
+    expect(resolveLayaToolDiagnosisEgressMode({ COWORK_TOOL_DIAGNOSIS_EGRESS: 'digest_only' }))
+      .toBe('digest_only');
+  });
+
+  it('继承 shadow 的 LAYA_SHADOW_EGRESS_POLICY（D12 的核心修复）', () => {
+    expect(resolveLayaToolDiagnosisEgressMode({ LAYA_SHADOW_EGRESS_POLICY: 'digest_only' }))
+      .toBe('digest_only');
+    // synthetic_only 的语义是「只有合成输入才发原文」；工具失败文本永远不是
+    // 合成输入，所以等价于 digest_only。
+    expect(resolveLayaToolDiagnosisEgressMode({ LAYA_SHADOW_EGRESS_POLICY: 'synthetic_only' }))
+      .toBe('digest_only');
+  });
+
+  it('shadow 显式放开时仍发脱敏摘要（不因继承而误降级）', () => {
+    expect(resolveLayaToolDiagnosisEgressMode({
+      LAYA_SHADOW_EGRESS_POLICY: 'sanitized_authorized',
+    })).toBe('sanitized_authorized');
+  });
+
+  it('自己的开关优先于 shadow（可单独收紧）', () => {
+    expect(resolveLayaToolDiagnosisEgressMode({
+      COWORK_TOOL_DIAGNOSIS_EGRESS: 'digest_only',
+      LAYA_SHADOW_EGRESS_POLICY: 'sanitized_authorized',
+    })).toBe('digest_only');
+  });
+});
+
+describe('prepareDiagnosisEgress · digest_only 模式（D12）', () => {
+  it('不发原文，只发占位符；digest 仍可回溯', () => {
+    const secret = 'ENOENT: 客户订单 202611160001234567 丢失';
+    const out = prepareDiagnosisEgress(secret, { mode: 'digest_only' });
+
+    expect(out.text).toBe(DIGEST_ONLY_PLACEHOLDER);
+    expect(out.text).not.toContain('202611160001234567');
+    expect(out.text).not.toContain('客户订单');
+    // digest 是原文指纹，与默认模式对同一输入的摘要不同（摘要被截断过，但
+    // 短文本下两者相同——这里只断言它是稳定十六进制）。
+    expect(out.digest).toMatch(/^[0-9a-f]{16}$/);
+    // 同一输入稳定。
+    expect(prepareDiagnosisEgress(secret, { mode: 'digest_only' }).digest).toBe(out.digest);
+  });
+
+  it('bytes 记占位符字节数（含前缀），与真实 state 一致', () => {
+    const prefix = buildLayaToolDiagnosisStatePrefix({ toolName: 'read', repeats: 5 });
+    const out = prepareDiagnosisEgress('x'.repeat(2000), {
+      mode: 'digest_only',
+      reservedBytes: Buffer.byteLength(prefix, 'utf8'),
+    });
+    const state = buildLayaToolDiagnosisPayload({
+      model: 'm', toolName: 'read', repeats: 5, failureSummary: out.text,
+    }).state;
+    expect(Buffer.byteLength(state, 'utf8')).toBe(out.bytes);
+  });
+
+  it('默认模式不受影响（回归）', () => {
+    const out = prepareDiagnosisEgress('ENOENT: no such file');
+    expect(out.text).toBe('ENOENT: no such file');
+    expect(out.text).not.toBe(DIGEST_ONLY_PLACEHOLDER);
   });
 });
 

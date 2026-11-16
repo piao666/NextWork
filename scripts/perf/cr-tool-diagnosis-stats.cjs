@@ -40,7 +40,13 @@ const THRESHOLDS = Object.freeze({
   maxLatencyP95Ms: 1500,
   /** §5.3 每 turn 诊断上限触发率上限。 */
   maxTurnCallCapRate: 0.2,
-  /** §5.5 外发字节 P95 上限（= 截断上限）。 */
+  /**
+   * §5.5 外发字节 P95 上限（= 截断上限）。
+   *
+   * 必须与 `layaToolDiagnosis.ts` 的 `MAX_DIAGNOSIS_EGRESS_BYTES` 相等。
+   * 那边从 2026-11-16 起按**整条 state 的字节数**截断（含 `工具：/连续失败次数：`
+   * 前缀），所以这里的 500 与 trace 的 `egress_bytes` 是同一口径。
+   */
   maxEgressBytesP95: 500,
 });
 
@@ -201,6 +207,25 @@ function aggregate(rows) {
   );
   const resolvedRows = capabilityNotNoneRows.filter((r) => r.alternative_tool_resolved);
 
+  // ── 未命中的两种根因（D8，2026-11-16 审计）──
+  //
+  // `alternative_tool_resolved: null` 有两种完全相反的处置：
+  //   - `score = 0`：清单里根本没有像的工具 → 该补 `CAPABILITY_KEYWORDS`
+  //   - `score > 0` 且 `rejected_below_threshold`：有候选但分数不够 → 该调阈值
+  // 之前 trace 里没这两个字段，报告只能写「命中率低」，无法定位。
+  //
+  // 兼容旧 trace：字段缺失时按 `undefined` 处理，归入「其他」而不是「无候选」——
+  // 旧记录无法区分两种根因，硬算进任何一桶都会误导。
+  const unresolvedRows = capabilityNotNoneRows.filter((r) => !r.alternative_tool_resolved);
+  const unresolvedBelowThreshold = unresolvedRows.filter(
+    (r) => r.alternative_tool_rejected_below_threshold === true,
+  ).length;
+  const unresolvedNoCandidate = unresolvedRows.filter(
+    (r) => r.alternative_tool_rejected_below_threshold === false
+      && r.alternative_tool_score === 0,
+  ).length;
+  const unresolvedOther = unresolvedRows.length - unresolvedNoCandidate - unresolvedBelowThreshold;
+
   // ── 跳过原因分布 ──
   const skippedReasonDistribution = countBy(skippedRows, (r) => r.skipped_reason);
   const turnCallCapCount = skippedRows.filter((r) => r.skipped_reason === 'turn_call_cap').length;
@@ -241,6 +266,9 @@ function aggregate(rows) {
     runCount: runIds.size,
 
     capabilityResolveRate: ratio(resolvedRows.length, capabilityNotNoneRows.length),
+    capabilityUnresolvedNoCandidate: unresolvedNoCandidate,
+    capabilityUnresolvedBelowThreshold: unresolvedBelowThreshold,
+    capabilityUnresolvedOther: unresolvedOther,
     alternativeToolPresentRate: ratio(
       validRows.filter((r) => r.alternative_tool_resolved).length,
       validRows.length,
@@ -317,14 +345,33 @@ function evaluate(metrics, total) {
  *
  * 命中不等于泄漏——`egress_preview_digest` 是十六进制，可能偶然撞上
  * `[0-9a-f]{32}` 这类模式；因此只报「命中行号」，由人工复核。
+ *
+ * ── 2026-11-16 审计修正 ──────────────────────────────────────────────
+ * 修正前实测：POSIX 路径、GitHub token、AWS AccessKey、内网 IP、内网域名、
+ * 连接串凭据**全部漏报**——安全判据给出的是假通过。两处根因：
+ *   1. POSIX 正则 `[^A-Za-z0-9_.] \/` 误多了一个空格，语义变成「非字母数字
+ *      字符 + 空格 + `/`」，行首 `/etc/passwd` 与句中 `cat /etc` 都抓不到；
+ *   2. 模式集本身不含 GitHub / AWS / 内网 IP / 内网域名 / 连接串。
+ * 每条模式都有 `trace-probe/` 下的回归样本，改之前先跑一遍。
  */
 const SENSITIVE_PATTERNS = [
-  { name: 'Windows 绝对路径', re: /[A-Za-z]:\\\\[A-Za-z0-9_.\\-]+/ },
-  { name: 'POSIX 绝对路径', re: /(?:^|[^A-Za-z0-9_.]) \/(?:Users|home|var|etc|opt)\// },
+  // 文件路径（两种分隔符都要，且不能要求前面有空格）
+  // 盘符前加 `(?<![A-Za-z])`：否则 `http://` 里的 `p:/` 会被当成盘符路径。
+  { name: 'Windows 绝对路径', re: /(?<![A-Za-z])[A-Za-z]:[\\/][^\s"']+/ },
+  { name: 'POSIX 绝对路径', re: /(?:^|[^A-Za-z0-9_.])\/(?:Users|home|root|var|etc|opt|tmp)\// },
+  { name: 'UNC 路径', re: /\\\\\\\\[A-Za-z0-9_.-]+\\/ },
+  // 凭据
   { name: 'Bearer 令牌', re: /Bearer\s+[A-Za-z0-9._\-]{20,}/ },
   { name: 'sk- 风格密钥', re: /\bsk-[A-Za-z0-9]{16,}/ },
-  { name: '邮箱地址', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
+  { name: 'GitHub 令牌', re: /\bgh[pousr]_[A-Za-z0-9]{16,}/ },
+  { name: 'AWS AccessKey', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { name: '连接串凭据', re: /:\/\/[^/\s:]+:[^@\s]+@/ },
+  // 内网标识
+  { name: '内网 IP', re: /\b(?:10|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/ },
+  { name: '内网域名', re: /\b[a-z0-9-]+\.(?:internal|corp|local|lan|intranet)\b/ },
+  // 个人 / 业务标识
+  { name: '邮箱地址', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
   { name: '疑似订单号/长数字串', re: /\b\d{15,}\b/ },
 ];
 
@@ -470,6 +517,35 @@ function buildMarkdown({ file, rowsCount, malformed, aggregated, evaluation, sen
   );
   lines.push('');
 
+  // ── 未命中根因（D8）──
+  //
+  // 这是「命中率低时该改什么」的直接答案。三桶互斥：
+  //   - 无候选（score=0）→ 补词表
+  //   - 低于阈值（rejected）→ 调阈值
+  //   - 其他（旧 trace 无字段 / tools.effective 失败）→ 先查链路
+  const unresolvedTotal = metrics.capabilityUnresolvedNoCandidate
+    + metrics.capabilityUnresolvedBelowThreshold
+    + metrics.capabilityUnresolvedOther;
+  if (unresolvedTotal > 0) {
+    lines.push('### 未命中根因（命中率低时先看这里）');
+    lines.push('');
+    lines.push('| 根因 | 条数 | 该改什么 |');
+    lines.push('| --- | --- | --- |');
+    lines.push(
+      `| 清单里没有像的工具（score=0） | ${metrics.capabilityUnresolvedNoCandidate} `
+      + '| 补 `CAPABILITY_KEYWORDS` 的词 |',
+    );
+    lines.push(
+      `| 有候选但低于阈值 | ${metrics.capabilityUnresolvedBelowThreshold} `
+      + '| 调 `CAPABILITY_MATCH_THRESHOLD` |',
+    );
+    lines.push(
+      `| 其他（旧 trace 无字段 / 清单拉取失败） | ${metrics.capabilityUnresolvedOther} `
+      + '| 先查 `tools.effective` 链路 |',
+    );
+    lines.push('');
+  }
+
   // ── 外发合规 ──
   lines.push('## 四、外发合规（§5.5）');
   lines.push('');
@@ -530,9 +606,14 @@ function buildMarkdown({ file, rowsCount, malformed, aggregated, evaluation, sen
   lines.push('| `validRate` | `status=valid` 行数 / 总行数（**含** skipped 行） |');
   lines.push('| `timeoutRate` 等 | 各 status 行数 / 总行数 |');
   lines.push('| `latencyP*` | **排除** `status=skipped`（其 `latency_ms` 恒 0，混入会拉低分位数） |');
-  lines.push('| `egressBytesP*` | 同上 |');
+  lines.push('| `egressBytesP*` | 同上。口径是**整条 state 的字节数**（含 `工具：/连续失败次数：/失败摘要：` 前缀），与 `layaToolDiagnosis.ts` 的 `MAX_DIAGNOSIS_EGRESS_BYTES` 同值 |');
   lines.push('| `capabilityResolveRate` | 解析出工具名 / 全部 `capability != none` 的 valid 行 |');
+  lines.push('| `capabilityUnresolved*` | 未命中的三桶根因，互斥。旧 trace 缺 `alternative_tool_score` 时归入「其他」 |');
   lines.push('| `turnCallCapRate` | `skipped_reason=turn_call_cap` / 总行数 |');
+  lines.push('');
+  lines.push('> **`skipped_reason` 只有两个值**：`none` / `turn_call_cap`。开关关闭与一次性闸都在写 trace 之前返回，**设计上不产生 trace 行**——分布里缺这两项不是数据缺失。');
+  lines.push('');
+  lines.push('> **准确率不在本报告里**。灰度方案 §5.1 要求人工标注 20 条，模板见 `.work/tool-diag/labeling-template.md`（仓库根同级的交付目录）。');
   lines.push('');
 
   return lines.join('\n');

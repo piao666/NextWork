@@ -15554,7 +15554,12 @@ function createDiagnosisHarness(runId: string, options: {
       },
     }, ++eventSeq);
     // recordToolFailure 里的 fire-and-forget 需要若干微任务才 settle。
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    //
+    // 2026-11-16：只数微任务不够稳——诊断链路里每多一层 `await`（例如
+    // `tools.effective` 的桩从同步对象改成 async 函数）就会多一个 tick，
+    // 测试会以「trace 文件不存在」这种与代码无关的方式失败。让出一个宏任务，
+    // 把当前微任务队列一次性排空。
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
   };
 
   return { adapter, session, store, sessionKey, turn, steerCalls, emitFailure };
@@ -15711,6 +15716,13 @@ test('步骤6 · trace 落盘：只含 digest 与字节数，不含明文失败�
 
   const { emitFailure } = createDiagnosisHarness('run-step6-trace', {
     fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+    // D8：给一个能解析出 `write` 的清单，才能验证 score / rejected 落盘。
+    requestImpl: async () => ({
+      groups: [{
+        id: 'core',
+        tools: [{ id: 'write', label: 'Write', description: 'Write content to a file', source: 'core' }],
+      }],
+    }),
   });
 
   try {
@@ -15728,6 +15740,10 @@ test('步骤6 · trace 落盘：只含 digest 与字节数，不含明文失败�
     expect(typeof entry.egress_bytes).toBe('number');
     expect(entry.egress_bytes).toBeGreaterThan(0);
     expect(String(entry.egress_preview_digest)).toMatch(/^[0-9a-f]{16}$/);
+    // D8：匹配器的观测字段必须落盘，否则「命中率低」无法定位根因。
+    expect(typeof entry.alternative_tool_score).toBe('number');
+    expect(entry.alternative_tool_score).toBeGreaterThanOrEqual(4);
+    expect(entry.alternative_tool_rejected_below_threshold).toBe(false);
 
     // 明文不得进 trace 文件。
     const raw = fs.readFileSync(traceFile, 'utf8');

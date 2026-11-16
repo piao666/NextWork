@@ -120,6 +120,7 @@ const ENV_MODEL = 'COWORK_TOOL_DIAGNOSIS_MODEL';
 const ENV_API_KEY = 'COWORK_TOOL_DIAGNOSIS_API_KEY';
 const ENV_TIMEOUT = 'COWORK_TOOL_DIAGNOSIS_TIMEOUT_MS';
 const ENV_ENABLED = 'COWORK_TOOL_DIAGNOSIS';
+const ENV_EGRESS = 'COWORK_TOOL_DIAGNOSIS_EGRESS';
 
 /** Stage2 的同一网关（缺省回退），与 `layaTierChain` 的 D6 三层读取同口径。 */
 const STAGE2_ENDPOINT_ENV = 'NEXTWORK_LAYA_ACTIVE_ENDPOINT';
@@ -135,8 +136,36 @@ const STAGE2_API_KEY_ENV = 'NEXTWORK_LAYA_ACTIVE_API_KEY';
  */
 export const DEFAULT_TOOL_DIAGNOSIS_TIMEOUT_MS = 1500;
 
-/** 外发摘要上限（字符，非字节）。见设计文档 §5.4 的残留风险说明。 */
-export const MAX_DIAGNOSIS_SUMMARY_CHARS = 500;
+/**
+ * 单次外发的**整个 state** 字节上限（UTF-8）。
+ *
+ * 2026-11-16 审计修正：原实现按**字符**截断（`slice(0, 500)`）却按**字节**
+ * 记 trace，而统计脚本的 `maxEgressBytesP95` 也是 500 字节。中文摘要下
+ * 「500 字符」= 1500 字节，判据必然失败——是口径错误，不是真实风险。
+ *
+ * 现在统一按字节：state 总字节数 ≤ 本值。摘要的可用预算 = 本值 − 前缀字节数，
+ * 由 `buildLayaToolDiagnosisState` 计算。
+ *
+ * ⚠️ 与 `scripts/perf/cr-tool-diagnosis-stats.cjs` 的 `maxEgressBytesP95`
+ * 必须保持相等，否则报告与实现会各说各话。
+ */
+export const MAX_DIAGNOSIS_EGRESS_BYTES = 500;
+
+/**
+ * 按 UTF-8 字节截断，**不切断多字节字符**。
+ *
+ * 直接 `Buffer.subarray(0, n).toString()` 会在边界留下 U+FFFD 替换符；外发内容
+ * 里出现一个莫名的 `�` 会让 Laya 的判定输入失真。
+ */
+export function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= maxBytes) return text;
+  let end = maxBytes;
+  // UTF-8 续字节形如 10xxxxxx；落在边界上说明该字符被切断，回退到它的首字节。
+  while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end -= 1;
+  return buffer.subarray(0, end).toString('utf8');
+}
 
 export type LayaToolDiagnosisConfig = {
   endpoint: string | null;
@@ -194,7 +223,7 @@ const VOLATILE_PATTERNS: readonly RegExp[] = [
 ];
 
 export type DiagnosisEgress = {
-  /** 实际外发的 state 字节数（UTF-8）。 */
+  /** 实际外发的 **state 总**字节数（UTF-8），含 `工具：/连续失败次数：/失败摘要：` 前缀。 */
   bytes: number;
   /** 外发内容的 sha256 前 16 位；**不是明文**，用于事后回溯同一份输入。 */
   digest: string;
@@ -202,25 +231,124 @@ export type DiagnosisEgress = {
 };
 
 /**
- * 生成外发摘要：易变 token 清空 → 敏感信息脱敏 → 截断。
+ * 外发策略（2026-11-16 审计 D12 补）。
+ *
+ * 与 `layaShadow` 的 `ShadowEgressPolicy` **同形但独立**——本模块不 import 引擎
+ * （纪律见文件头），所以这里重新声明一份，由适配器负责把 shadow 的策略传进来。
+ * 两个值的语义：
+ *   - `sanitized_authorized`（默认）：发脱敏后的摘要；
+ *   - `digest_only`：**只发 sha256 摘要，不发任何原文**。
+ *
+ * 为什么需要它：诊断外发的是**工具结果文本**，属于 shadow 头部红线里的
+ * 「工具结果」——那份红线要求「绝不发送工具结果」。灰度期允许外发是产品决策
+ * （`sanitized_authorized`），但**必须留一个运行时可切回只发摘要的降级阀**，
+ * 否则出问题时唯一手段是整体关闭诊断。
+ */
+export type LayaToolDiagnosisEgressMode = 'sanitized_authorized' | 'digest_only';
+
+/**
+ * 读取诊断自己的外发策略。
+ *
+ * 优先级（2026-11-16 审计 D12）：
+ *   1. `COWORK_TOOL_DIAGNOSIS_EGRESS` 显式设置 → 用它；
+ *   2. 否则继承 shadow 的 `LAYA_SHADOW_EGRESS_POLICY`——运维把 shadow 切到
+ *      `digest_only` 时，诊断**必须一起降级**，不能让「已经降级了」变成错觉；
+ *   3. 都没设 → `sanitized_authorized`（产品决策，见 HANDOFF §十 决策 1）。
+ *
+ * 注意 `synthetic_only` 的语义是「只有合成输入才发原文」，而工具失败文本
+ * 永远不是合成输入，所以它**等价于 `digest_only`**。这不是偷懒：按字面执行
+ * 会让诊断在所有真实流量上只剩摘要，与直接降级无差别。
+ */
+export function resolveLayaToolDiagnosisEgressMode(
+  env: Record<string, string | undefined> = process.env,
+): LayaToolDiagnosisEgressMode {
+  const own = (env[ENV_EGRESS] ?? '').trim();
+  const shadow = (env.LAYA_SHADOW_EGRESS_POLICY ?? '').trim();
+  const effective = own || shadow;
+  if (effective === 'digest_only' || effective === 'synthetic_only') return 'digest_only';
+  return 'sanitized_authorized';
+}
+
+/**
+ * state 的固定前缀（摘要之前的部分）。
+ *
+ * 单独抽出来是为了让「摘要可用预算」可算：`MAX_DIAGNOSIS_EGRESS_BYTES − 前缀字节`
+ * 才是摘要能占的字节数。前缀与载荷拼接必须共用同一个函数，否则两处一旦漂移，
+ * 截断预算就会算错。
+ */
+export function buildLayaToolDiagnosisStatePrefix(input: {
+  toolName: string;
+  repeats: number;
+}): string {
+  return [
+    `工具：${input.toolName}`,
+    `连续失败次数：${input.repeats}`,
+    '失败摘要：',
+  ].join('\n');
+}
+
+/**
+ * 生成外发摘要：易变 token 清空 → 敏感信息脱敏 → 按字节截断。
+ *
+ * 截断预算（2026-11-16 审计修正）：`maxBytes` 是**整条 state** 的上限，
+ * `reservedBytes` 是前缀已占用的字节数，摘要实际可用 `maxBytes − reservedBytes`。
+ * 这样 trace 里的 `egress_bytes` 与统计脚本的 `maxEgressBytesP95` 才是同一口径。
  *
  * 残留风险（设计文档 §5.4 已记录）：`sanitizeTaskText` 是「最小必要」脱敏，
  * **不承诺**识别业务主键（订单号）、自定义错误码、内部接口 JSON 片段。
  * 因此 trace 只落 `digest` 与 `bytes`，不落明文。
+ *
+ * `mode = 'digest_only'` 时**不发任何原文**：`text` 是占位符而不是空串
+ * （空摘要会让 Laya 当成格式错误），`digest` 仍按真实摘要算（供事后回溯），
+ * `bytes` 记实际外发的占位符字节数。
  */
-export function prepareDiagnosisEgress(rawFailureText: string): DiagnosisEgress {
+export function prepareDiagnosisEgress(
+  rawFailureText: string,
+  options?: {
+    reservedBytes?: number;
+    maxBytes?: number;
+    mode?: LayaToolDiagnosisEgressMode;
+  },
+): DiagnosisEgress {
   let shaped = rawFailureText.replace(/\s+/g, ' ').trim();
   for (const pattern of VOLATILE_PATTERNS) {
     shaped = shaped.replace(pattern, '#');
   }
   const sanitized = sanitizeTaskText(shaped).replace(/\s+/g, ' ').trim();
-  const text = sanitized.slice(0, MAX_DIAGNOSIS_SUMMARY_CHARS);
+
+  const maxBytes = options?.maxBytes ?? MAX_DIAGNOSIS_EGRESS_BYTES;
+  const reservedBytes = options?.reservedBytes ?? 0;
+  const mode = options?.mode ?? 'sanitized_authorized';
+
+  if (mode === 'digest_only') {
+    // 摘要本身仍是「原文的指纹」，所以先算它再丢弃明文——这样 trace 的
+    // `egress_preview_digest` 仍可回溯，而 Laya 只收到占位符。
+    const digest = createHash('sha256').update(sanitized).digest('hex').slice(0, 16);
+    return {
+      text: DIGEST_ONLY_PLACEHOLDER,
+      bytes: reservedBytes + Buffer.byteLength(DIGEST_ONLY_PLACEHOLDER, 'utf8'),
+      digest,
+    };
+  }
+
+  const summary = truncateUtf8Bytes(sanitized, maxBytes - reservedBytes);
+  // state 总字节 = 前缀 + 摘要；摘要为空时载荷用「（空）」占位，这里按它计。
+  const bytes = reservedBytes + Buffer.byteLength(summary || '（空）', 'utf8');
   return {
-    text,
-    bytes: Buffer.byteLength(text, 'utf8'),
-    digest: createHash('sha256').update(text).digest('hex').slice(0, 16),
+    text: summary,
+    bytes,
+    digest: createHash('sha256').update(summary).digest('hex').slice(0, 16),
   };
 }
+
+/**
+ * `digest_only` 模式下发进 state 的占位符。
+ *
+ * 为什么不是空串：`state` 里「失败摘要：」后面空着，Laya 会把这次调用当成
+ * 格式错误（`invalid`），而我们要的是「按契约降级、仍给出一个判定」。占位符
+ * 明确告诉模型「摘要被策略隐去」，`unknown` 才是预期答案。
+ */
+export const DIGEST_ONLY_PLACEHOLDER = '（摘要按外发策略隐去）';
 
 // ─────────────────────────────────────────────────────────────────────────
 // Payload / Parser / Transport
@@ -233,13 +361,15 @@ export function buildLayaToolDiagnosisPayload(input: {
   repeats: number;
   failureSummary: string;
 }): { model: string; state: string; questions: Record<string, unknown> } {
+  const prefix = buildLayaToolDiagnosisStatePrefix({
+    toolName: input.toolName,
+    repeats: input.repeats,
+  });
   return {
     model: input.model,
-    state: [
-      `工具：${input.toolName}`,
-      `连续失败次数：${input.repeats}`,
-      input.failureSummary ? `失败摘要：${input.failureSummary}` : '失败摘要：（空）',
-    ].join('\n'),
+    // 前缀拼接必须共用 `buildLayaToolDiagnosisStatePrefix`：截断预算按它算，
+    // 两处一旦漂移，`egress_bytes` 就会与真实 state 不符。
+    state: `${prefix}${input.failureSummary || '（空）'}`,
     questions: {
       failure_class: {
         type: 'choice',
@@ -582,11 +712,19 @@ export const TOOL_DIAGNOSIS_TRACE_FILE_NAME = 'laya-tool-diagnosis.jsonl';
 
 export const TOOL_DIAGNOSIS_TRACE_FILE_ENV = 'COWORK_TOOL_DIAGNOSIS_TRACE_FILE' as const;
 
-export type ToolDiagnosisSkippedReason =
-  | 'none'
-  | 'turn_call_cap'
-  | 'signature_steered'
-  | 'gate_off';
+/**
+ * 为什么被跳过（只观测，不据此拦截）。
+ *
+ * 2026-11-16 审计 D6：原枚举还有 `signature_steered` 与 `gate_off`，但两者
+ * **从未被写入 trace**——
+ *   - `gate_off`：开关关闭时 `resolveToolFailureFeedback` 在写 trace 之前
+ *     就 `return fallback()`，设计上就是「零 trace 写入」；
+ *   - `signature_steered`：一次性闸在 `recordToolFailure` 里更早返回，
+ *     根本走不到诊断方法。
+ * 留着它们会让「跳过原因」分布永远只有一类，读报告的人以为实现漏了一半。
+ * 真要观测这两条，应该用计数器而不是 trace 行（每 turn 会刷几十条）。
+ */
+export type ToolDiagnosisSkippedReason = 'none' | 'turn_call_cap';
 
 export type ToolDiagnosisTrace = {
   /** 与 routing ledger / native-trace 同源的关联键。 */
@@ -604,6 +742,16 @@ export type ToolDiagnosisTrace = {
   alternative_capability: string | null;
   /** 应用层由 capability 解析出的真实工具名；null = 未命中。 */
   alternative_tool_resolved: string | null;
+  /**
+   * 解析出的工具的得分（2026-11-16 审计 D8）。
+   *
+   * 之前只落 `alternative_tool_resolved`，于是「命中率低」无法区分两种根因：
+   * **清单里没有像的工具**（`score = 0`，该补词表）还是**有候选但分数不够**
+   * （`score > 0` 且 `rejectedBelowThreshold`，该调阈值）。两者处置完全相反。
+   */
+  alternative_tool_score: number | null;
+  /** 是否因「有候选但低于阈值」而未命中（与「无候选」区分开）。 */
+  alternative_tool_rejected_below_threshold: boolean | null;
   latency_ms: number;
   /** 外发 state 的字节数（不含明文）。 */
   egress_bytes: number;

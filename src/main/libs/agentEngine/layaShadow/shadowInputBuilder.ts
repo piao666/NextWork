@@ -36,11 +36,100 @@ function digestText(text: string): string {
 /**
  * 脱敏：路径、邮箱、手机号、身份证、常见密钥前缀。仅用于 `sanitized_authorized`。
  * 说明：这是**最小必要**脱敏，不承诺识别所有敏感类型；真实数据仍不应外发。
+ *
+ * ── 2026-11-16 审计 D1：含空格的路径漏脱敏 ──────────────────────────
+ * 原实现用 `[A-Za-z]:\\[^\s...]+`，遇到空格就停。于是
+ * `E:\Program Files\NextWork\config.ini` 只脱掉 `E:\`，剩下
+ * `[路径已脱敏] Files\NextWork\config.ini`——**目录名与文件名原样外发**，
+ * 且因为盘符已被吃掉，统计脚本的敏感模式扫描也抓不到。
+ *
+ * 修复方式：不用单个大正则，改用「找路径起点 → 逐字符推进判断路径终点」。
+ * 路径里的空格**只在能证明仍在路径内时**才吞掉，判据三条（任一成立即继续）：
+ *   1. 空格后紧跟 `(`（`Program Files (x86)\App` 的括号组）；
+ *   2. 空格后的 token 含分隔符（`a b\c`）或含 `.`（`a b.txt`）；
+ *   3. 空格后的 token 以分隔符结尾（`Program Files\`）。
+ * 都不成立就认为路径在空格处结束，保留后面的正常文本。
+ *
+ * **为什么不用「往后看几个 token 有分隔符」这种宽松判据**：`E:\a.txt error in
+ * C:\b.txt` 会因此被当成一条路径，把中间的 `error in` 一起吞掉。宁可少吞，
+ * 不可多吞——多吞会吃掉 `failed` / `error` 这类对判定有价值的词。
  */
+const PATH_STOP_CHARS = /[\s，。；、）)"']/;
+
+/** 从 `start` 起找出一条绝对路径的结束下标（不含）。 */
+function findPathEnd(text: string, start: number): number {
+  let index = start;
+  let parenDepth = 0;
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (ch === '\\' || ch === '/') {
+      index += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ')') {
+      // 括号配平后，`)` 才是真正的终止符（`(x86)` 里那个不是）。
+      if (parenDepth > 0) {
+        parenDepth -= 1;
+        index += 1;
+        continue;
+      }
+      return index;
+    }
+    if (!PATH_STOP_CHARS.test(ch)) {
+      index += 1;
+      continue;
+    }
+    // 只有 ASCII 空格可能出现在路径里；中文标点/引号/换行一律终止。
+    if (ch !== ' ') return index;
+
+    const rest = text.slice(index + 1);
+    // 括号组（`Program Files (x86)`）里的空格属于路径。
+    if (rest.startsWith('(')) {
+      index += 1;
+      continue;
+    }
+    const token = /^[^\s，。；、）)"']*/.exec(rest)![0];
+    if (!token) return index;
+    const after = rest[token.length];
+    const tokenLooksLikePath = token.includes('.') || token.includes('\\') || token.includes('/');
+    const tokenEndsAtSeparator = after === '\\' || after === '/';
+    // `Program Files (x86)`：token 之后紧跟一个括号组，说明括号组仍是路径的一部分。
+    const tokenPrecedesParenGroup = after === ' ' && rest[token.length + 1] === '(';
+    if (!tokenLooksLikePath && !tokenEndsAtSeparator && !tokenPrecedesParenGroup) return index;
+
+    index += 1;
+  }
+  return index;
+}
+
+/** 把 `startPattern` 命中的绝对路径整段替换为占位符。 */
+function redactPaths(text: string, startPattern: RegExp, placeholder: string): string {
+  const scanner = new RegExp(startPattern.source, 'g');
+  let out = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = scanner.exec(text)) !== null) {
+    const start = match.index;
+    const end = Math.max(findPathEnd(text, start + match[0].length), start + match[0].length);
+    out += text.slice(cursor, start) + placeholder;
+    cursor = end;
+    scanner.lastIndex = end;
+  }
+  return out + text.slice(cursor);
+}
+
 export function sanitizeTaskText(text: string): string {
-  return text
-    .replace(/[A-Za-z]:\\[^\s，。；、）)"']+/g, '[路径已脱敏]')
-    .replace(/\/(?:Users|home|root)\/[^\s，。；、）)"']+/g, '[路径已脱敏]')
+  return redactPaths(
+    // `(?<![A-Za-z])`：防止把 `https://` 里的 `p:/` 当成盘符路径。
+    redactPaths(text, /(?<![A-Za-z])[A-Za-z]:[\\/]/, '[路径已脱敏]'),
+    /\/(?:Users|home|root)\//,
+    '[路径已脱敏]',
+  )
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[邮箱已脱敏]')
     .replace(/\b1[3-9]\d{9}\b/g, '[手机号已脱敏]')
     .replace(/\b\d{17}[\dXx]\b/g, '[证件号已脱敏]')

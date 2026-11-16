@@ -122,6 +122,63 @@ describe('② 外发策略（shadowInputBuilder）', () => {
     expect(out).toContain('[证件号已脱敏]');
   });
 
+  /**
+   * 2026-11-16 审计 D1：`[A-Za-z]:\\[^\s]+` 遇到空格就停，含空格的路径只脱敏
+   * 前一段，剩下的目录名与文件名原样外发。这批用例锁住「路径里的空格要吞掉」，
+   * 同时锁住「不能吞掉路径之后的正常文本」——后者会让 Laya 判定失真。
+   */
+  describe('D1 · 含空格的路径必须整段脱敏', () => {
+    test('Windows 路径含空格', () => {
+      const out = sanitizeTaskText('ENOENT: open E:\\Program Files\\NextWork\\config.ini');
+      expect(out).toBe('ENOENT: open [路径已脱敏]');
+    });
+
+    test('路径含括号（Program Files (x86)）', () => {
+      const out = sanitizeTaskText('open E:\\Program Files (x86)\\App\\data.db failed');
+      expect(out).toBe('open [路径已脱敏] failed');
+    });
+
+    test('正斜杠路径含空格', () => {
+      expect(sanitizeTaskText('open C:/Program Files/app.ini'))
+        .toBe('open [路径已脱敏]');
+    });
+
+    test('POSIX 路径含空格', () => {
+      expect(sanitizeTaskText('open /Users/zhang san/Documents/x.pdf'))
+        .toBe('open [路径已脱敏]');
+    });
+
+    test('不吞掉路径之后的正常文本（判定依赖它）', () => {
+      const out = sanitizeTaskText('failed to read E:\\data\\a.txt permission denied');
+      expect(out).toBe('failed to read [路径已脱敏] permission denied');
+    });
+
+    test('同行多条路径都脱敏', () => {
+      expect(sanitizeTaskText('copy E:\\a b.txt to E:\\c d.txt failed'))
+        .toBe('copy [路径已脱敏] to [路径已脱敏] failed');
+    });
+
+    test('两条路径之间的普通词不被并进路径（D1 回归）', () => {
+      // 宽松的「往后看几个 token 有分隔符」判据会把 `error in` 一起吞掉。
+      expect(sanitizeTaskText('E:\\a.txt error in C:\\b.txt'))
+        .toBe('[路径已脱敏] error in [路径已脱敏]');
+    });
+
+    test('中文标点终止路径（不吞「，失败」）', () => {
+      expect(sanitizeTaskText('打开 E:\\目录\\文件.txt，失败'))
+        .toBe('打开 [路径已脱敏]，失败');
+    });
+
+    test('URL 不被当成盘符路径', () => {
+      expect(sanitizeTaskText('fetch https://example.com/a/b failed'))
+        .toBe('fetch https://example.com/a/b failed');
+    });
+
+    test('非路径的盘符样式不误伤', () => {
+      expect(sanitizeTaskText('error code C:1')).toBe('error code C:1');
+    });
+  });
+
   test('必要性题目始终存在（即使 shortlist 为空）', () => {
     vi.stubEnv('LAYA_SHADOW_INPUT_CLASS', 'synthetic');
     const inputs = buildShadowStateAndQuestions(makeSnapshot({

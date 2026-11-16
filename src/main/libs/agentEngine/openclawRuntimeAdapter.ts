@@ -335,12 +335,15 @@ import {
 } from './layaTierChain';
 import {
   appendToolDiagnosisTraceLine,
+  buildLayaToolDiagnosisStatePrefix,
   buildLayaToolFailureFeedback,
   callLayaToolDiagnosis,
   isLayaToolDiagnosisEnabled,
   prepareDiagnosisEgress,
   readLayaToolDiagnosisConfig,
   readLayaToolDiagnosisTimeoutMs,
+  resolveLayaToolDiagnosisEgressMode,
+  type ToolDiagnosisSkippedReason,
   toValidDiagnosis,
 } from './layaToolDiagnosis';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
@@ -18140,6 +18143,8 @@ this.logAssistantModelLabel(
         failureClass: null,
         alternativeCapability: null,
         alternativeToolResolved: null,
+        alternativeToolScore: null,
+        alternativeToolRejectedBelowThreshold: null,
         latencyMs: 0,
         egressBytes: 0,
         egressPreviewDigest: '',
@@ -18148,7 +18153,23 @@ this.logAssistantModelLabel(
     }
 
     // 外发前脱敏：trace 只落 digest 与字节数，明文仅进 Laya 请求体。
-    const egress = prepareDiagnosisEgress(input.failureText);
+    //
+    // 2026-11-16 审计修正：预算按**整条 state 的字节数**算——前缀（工具名 +
+    // 连续失败次数）先占掉一部分，摘要只能用剩下的。此前按「摘要 500 字符」
+    // 截断却按字节记 trace，中文摘要下 egress_bytes 会到 1500，与统计脚本的
+    // 500 字节阈值冲突，把口径错误报成外发超标。
+    const egress = prepareDiagnosisEgress(input.failureText, {
+      reservedBytes: Buffer.byteLength(
+        buildLayaToolDiagnosisStatePrefix({
+          toolName: input.toolName,
+          repeats: input.repeats,
+        }),
+        'utf8',
+      ),
+      // D12：运维把 shadow 切到 digest_only 时，诊断必须一起降级——否则
+      // 「已经降级了」只是错觉，出事时唯一手段是整体关诊断。
+      mode: resolveLayaToolDiagnosisEgressMode(),
+    });
 
     try {
       const diagnosis = await callLayaToolDiagnosis({
@@ -18173,6 +18194,8 @@ this.logAssistantModelLabel(
           failureClass: null,
           alternativeCapability: null,
           alternativeToolResolved: null,
+          alternativeToolScore: null,
+          alternativeToolRejectedBelowThreshold: null,
           latencyMs: diagnosis.latencyMs,
           egressBytes: egress.bytes,
           egressPreviewDigest: egress.digest,
@@ -18187,12 +18210,19 @@ this.logAssistantModelLabel(
       // 的 2s 往返已经白花了。`none` 是常见判定（任务本身走不下去），
       // 每次省一跳是可观的。
       let alternativeTool: string | null = null;
+      // D8：把匹配器的观测字段一起落进 trace——否则「命中率低」无法区分
+      // 「清单里没有像的工具」与「有候选但分数不够」，两者处置相反。
+      let alternativeToolScore: number | null = null;
+      let alternativeToolRejectedBelowThreshold: boolean | null = null;
       if (valid.alternativeCapability !== 'none') {
         try {
           const inventory = await this.fetchEffectiveToolInventory(input.turn);
-          alternativeTool = resolveCapabilityTool(inventory, valid.alternativeCapability, {
+          const resolution = resolveCapabilityTool(inventory, valid.alternativeCapability, {
             excludedToolName: input.toolName,
-          }).toolName;
+          });
+          alternativeTool = resolution.toolName;
+          alternativeToolScore = resolution.score;
+          alternativeToolRejectedBelowThreshold = resolution.rejectedBelowThreshold;
         } catch (error) {
           // tools.effective 失败不影响 playbook —— 这是设计文档 §3.2.3 的 L2 降级。
           console.warn('[LayaToolDiagnosis] tools.effective unavailable; omitting alternative.', error);
@@ -18211,6 +18241,8 @@ this.logAssistantModelLabel(
         failureClass: valid.failureClass,
         alternativeCapability: valid.alternativeCapability,
         alternativeToolResolved: alternativeTool,
+        alternativeToolScore,
+        alternativeToolRejectedBelowThreshold,
         latencyMs: diagnosis.latencyMs,
         egressBytes: egress.bytes,
         egressPreviewDigest: egress.digest,
@@ -18253,10 +18285,12 @@ this.logAssistantModelLabel(
     turnCallIndex: number;
     repeats: number;
     status: 'valid' | 'invalid' | 'timeout' | 'http_error' | 'not_ready' | 'skipped';
-    skippedReason: 'none' | 'turn_call_cap' | 'signature_steered' | 'gate_off';
+    skippedReason: ToolDiagnosisSkippedReason;
     failureClass: string | null;
     alternativeCapability: string | null;
     alternativeToolResolved: string | null;
+    alternativeToolScore: number | null;
+    alternativeToolRejectedBelowThreshold: boolean | null;
     latencyMs: number;
     egressBytes: number;
     egressPreviewDigest: string;
@@ -18274,6 +18308,8 @@ this.logAssistantModelLabel(
         failure_class: input.failureClass,
         alternative_capability: input.alternativeCapability,
         alternative_tool_resolved: input.alternativeToolResolved,
+        alternative_tool_score: input.alternativeToolScore,
+        alternative_tool_rejected_below_threshold: input.alternativeToolRejectedBelowThreshold,
         latency_ms: input.latencyMs,
         egress_bytes: input.egressBytes,
         egress_preview_digest: input.egressPreviewDigest,
