@@ -596,6 +596,7 @@ import {
   setSystemProxyEnabled,
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
+import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
@@ -19249,6 +19250,29 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     currentAppCleanupStep = 'store';
     sqliteBackupManager?.stopPeriodicBackupLoop();
+
+    // 收割安装目录内的遗留子进程(2026-11-16 杜机更新卡死事故的补刀)。
+    // 网关/引擎等正常清理在前——这步只兜漏网之鱼:引擎跑任务的 exec/bash
+    // 子进程不在任何已知进程名单上,exe 却在安装树内(自带 runtime)。它们
+    // 存活一天,旧目录就删不动,stock 卸载器 6×105s 盲等就重演。判据只认
+    // 「exe 在安装树内」,绝不按命令行引用杀用户自己的程序(资源管理器/
+    // 编辑器);外部占用者由安装器侧前置目录锁闸门弹窗提示。
+    // fail-open:任何异常都不允许中断退出清理链。
+    currentAppCleanupStep = 'stray-session-processes';
+    try {
+      const reaped = reapStrayInstallDirectoryProcesses(getInstallDirectory());
+      if (reaped.reaped.length > 0) {
+        console.log(
+          `[Main] Reaped ${reaped.reaped.length} stray install-tree process(es) on quit:`,
+          reaped.reaped.map(r => `pid=${r.pid} exe=${r.executablePath ?? 'unknown'}`).join('; '),
+        );
+      } else {
+        console.log('[Main] No stray install-tree processes found on quit');
+      }
+    } catch (error) {
+      console.warn('[Main] Stray process reap failed (non-fatal):', error);
+    }
+
     unsubscribeLibrarySessionChanges?.();
     unsubscribeLibrarySessionChanges = null;
     libraryIndexService?.stop();

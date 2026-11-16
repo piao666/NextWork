@@ -2390,6 +2390,52 @@ MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B6
     FileWrite $9 "$8 phase=old-install-rename-complete attempt_id=$lobsterInstallerAttemptId status=$lobsterOldInstallRenameStatus reason=$lobsterOldInstallRenameReason attempts=$lobsterOldInstallRenameAttempts win32_error=$lobsterOldInstallRenameError elapsed_ms=$5 source_exists=$2 backup_exists=$3 backup_path=$lobsterOldInstallBackupPath cleanup_mode=deferred$\r$\n"
     FileClose $9
 
+    ; -- Pre-uninstaller directory lock gate (2026-11-16 field case) --
+    ; When the fast-path rename failed and the source tree is still standing,
+    ; stock uninstallOldVersion is about to run the 1.1.x legacy uninstaller up
+    ; to six times with ExecWait. A locked tree makes every attempt crawl for
+    ; ~105s and die, so the wizard shows "installing" for 11+ minutes with no
+    ; feedback at all (field 2026-11-16 13:57-14:04: five attempts, the user
+    ; killed the wizard before the sixth; the customOldUninstallerBlocked probe
+    ; that would finally explain things only fires after attempt #6). Ask the
+    ; directory NOW, before the first legacy uninstaller is ever spawned:
+    ;   holder   -> the tree is verifiably held: explain in Chinese and stop
+    ;               (old install untouched, error level 2, updater retries)
+    ;   stranded -> same, plus the parked folder location
+    ;   absent / no-holder / not-run -> fall through to the stock fallback
+    ;               unchanged (the old tree is gone or free, so the legacy
+    ;               uninstaller is not expected to crawl)
+    ${If} $lobsterOldInstallRenameStatus == "failed"
+    ${AndIf} $2 == "true"
+      !insertmacro LobsterProbeDirectoryLock "$lobsterOldInstallOriginalPath"
+
+      FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
+      FileSeek $9 0 END
+      !insertmacro GetTimestamp $8
+      FileWrite $9 "$8 phase=pre-uninstaller-lock-gate attempt_id=$lobsterInstallerAttemptId status=$lobsterProbeLockStatus win32_error=$lobsterProbeLockError restore_attempts=$lobsterProbeLockRestoreAttempts probe_path=$lobsterProbeLockPath source=$lobsterOldInstallOriginalPath$\r$\n"
+      FileClose $9
+
+      StrCmp $lobsterProbeLockStatus "holder" PreUninstallerGateHolder
+      StrCmp $lobsterProbeLockStatus "stranded" PreUninstallerGateStranded
+      Goto CustomCheckInstallerDone
+
+      PreUninstallerGateHolder:
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+6B63}${U+88AB}${U+5176}${U+4ED6}${U+7A0B}${U+5E8F}${U+5360}${U+7528}${U+FF0C}${U+76F4}${U+63A5}${U+7EE7}${U+7EED}${U+4F1A}${U+957F}${U+65F6}${U+95F4}${U+65E0}${U+54CD}${U+5E94}${U+3002}${U+8BF7}${U+5173}${U+95ED}${U+6B63}${U+5728}${U+4F7F}${U+7528}${U+8BE5}${U+76EE}${U+5F55}${U+4E0B}${U+6587}${U+4EF6}${U+7684}${U+7A0B}${U+5E8F}${U+FF08}${U+4F8B}${U+5982}${U+5728}${U+6B64}${U+76EE}${U+5F55}${U+4E2D}${U+6253}${U+5F00}${U+7684}${U+6587}${U+4EF6}${U+3001}${U+7EC8}${U+7AEF}${U+6216}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF09}${U+FF0C}${U+6216}${U+5148}${U+91CD}${U+542F}${U+7535}${U+8111}${U+FF0C}${U+518D}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+66F4}${U+65B0}${U+3002}${U+73B0}${U+6709}${U+7248}${U+672C}${U+672A}${U+88AB}${U+4FEE}${U+6539}${U+FF0C}${U+66F4}${U+65B0}${U+53EF}${U+968F}${U+65F6}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+      ${If} ${Silent}
+        Banner::destroy
+      ${EndIf}
+      SetErrorLevel 2
+      Quit
+
+      PreUninstallerGateStranded:
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+6B63}${U+88AB}${U+5360}${U+7528}${U+4E14}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+3002}${U+8BF7}${U+5148}${U+91CD}${U+542F}${U+7535}${U+8111}${U+FF0C}${U+518D}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+66F4}${U+65B0}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$lobsterProbeLockPath" /SD IDOK
+      ${If} ${Silent}
+        Banner::destroy
+      ${EndIf}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+
     ; The install-scope Defender exclusion is intentionally added by
     ; customAfterUninstallOldVersions, after every legacy uninstaller has
     ; returned. Older uninstallers remove these exclusions during --updated;

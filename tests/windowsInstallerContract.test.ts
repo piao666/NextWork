@@ -1590,4 +1590,48 @@ describe('Windows installer hardening contracts', () => {
     expect(appBuilderPatch).toContain('Computed URLs point at a directory');
     expect(appBuilderPatch).toContain('defines.APP_PACKAGE_URL_IS_INCOMPLETE = null;');
   });
+
+  test('probes a rename-failed locked install dir before any legacy uninstaller attempt', () => {
+    // Field 2026-11-16: the fast-path rename failed on a held tree, the stock
+    // uninstallOldVersion loop then ran the legacy uninstaller five times
+    // (~105s each, 11+ minutes total) with zero wizard feedback before the
+    // user killed it. The gate must ask the directory first.
+    const gateStart = installerInclude.indexOf(
+      '; -- Pre-uninstaller directory lock gate (2026-11-16 field case) --',
+    );
+    expect(gateStart).toBeGreaterThan(-1);
+
+    const renameComplete = installerInclude.indexOf('OldInstallRenameComplete:');
+    const macroEnd = installerInclude.indexOf('!macroend', gateStart);
+    expect(gateStart).toBeGreaterThan(renameComplete);
+    expect(gateStart).toBeLessThan(macroEnd);
+
+    // Only a rename failure with the source tree still standing arms the gate.
+    // gateBody spans the whole gate including both stop branches, bounded by
+    // the next top-level statement (the Defender-exclusion comment).
+    const gateBody = installerInclude.slice(
+      gateStart,
+      installerInclude.indexOf('    ; The install-scope Defender exclusion', gateStart),
+    );
+    expect(gateBody).toContain(`\${If} $lobsterOldInstallRenameStatus == "failed"`);
+    expect(gateBody).toContain(`\${AndIf} $2 == "true"`);
+    expect(gateBody).toContain(`!insertmacro LobsterProbeDirectoryLock "$lobsterOldInstallOriginalPath"`);
+
+    // Every gate decision is observable in install-timing.log.
+    expect(gateBody).toContain('phase=pre-uninstaller-lock-gate');
+
+    // holder / stranded stop the install with a Chinese explanation before
+    // the first legacy uninstaller spawn; absent / no-holder fall through to
+    // the stock fallback untouched.
+    expect(gateBody.indexOf('PreUninstallerGateHolder:')).toBeGreaterThan(-1);
+    expect(gateBody.indexOf('PreUninstallerGateStranded:')).toBeGreaterThan(-1);
+    expect(gateBody).toContain('Goto CustomCheckInstallerDone');
+    expect(gateBody.match(/SetErrorLevel 2/g)).toHaveLength(2);
+    expect(gateBody.match(/Quit/g)).toHaveLength(2);
+
+    // The stock six-attempt fallback itself stays intact: the gate only
+    // short-circuits verifiably-held trees.
+    expect(installUtilTemplate).toContain('UninstallLoop:');
+    expect(installUtilTemplate).toContain(String.raw`StrCpy $R5 0`);
+  });
 });
