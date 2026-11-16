@@ -300,6 +300,8 @@ import {
   settleShadowRaceTrace,
   shouldAttachHistoryForCoref,
 } from './layaTierChain';
+import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
+import { setNativeTraceDir } from './layaNativeTrace';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -1041,6 +1043,11 @@ type OpenClawRuntimeAdapterOptions = {
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
   getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
+  /** 主力模型池（平台 group='2'|'1'，2026-11-11 海总拍板；2026-11-16 自
+   *  model_router 移植）：medium 轮按 category 维度在这个池内重排选 head。
+   *  与 getAutoFailoverAvailableModelIds 同一次 `getAllServerModelMetadata`
+   *  快照，两个视图永不打架；空数组 = 平台没配 group，medium 不换模型。 */
+  getMediumPoolModelIds?: () => readonly string[];
   /** Live catalog of server models that can READ images (short ids, generation
    * models and the text-only reverse whitelist already excluded); null when no
    * snapshot is loaded. An auto turn carrying images is routed onto one of
@@ -6333,6 +6340,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store = store;
     this.engineManager = engineManager;
     this.options = options;
+    // Native 只读 Trace（P1/G3，默认 OFF）：L2-chain 影子 trace 的落盘目录，
+    // userData/native-trace（自 model_router 移植；写失败只计数不抛）。
+    try {
+      setNativeTraceDir(path.join(app.getPath('userData'), 'native-trace'));
+    } catch { /* dev tests without electron */ }
     this.thinkingController = new OpenClawThinkingController({
       store: this.store,
       emitMessage: (sessionId, message, beforeMessageId) => {
@@ -9211,7 +9223,48 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
             });
           }
-          if (candidates.length > 0 && proxyPort) {
+          if (
+            candidates.length > 0
+            && proxyPort
+            && isLayaActiveArm({
+              sessionId: sessionKey,
+              candidateIds: candidates.map((candidate) => candidate.id),
+              taskText: effectivePrompt,
+              // F09：Plan Mode 轮不请求 Laya（未批准落盘/执行），保持原生策略。
+              planMode: containsPlanModePrompt(systemPromptText),
+            })
+          ) {
+            // T5 Laya Active（2026-11-16 自 model_router 移植；env 三件套默认全关，
+            // 开启后按会话分组进入 laya 臂）：Active 臂由 Laya systemone 终选
+            // （Stage1 短表 → 3 选 1，margin 门 0.10 为主门控）；成功轮 Native
+            // Stage2 不启动（省一跳）；低 margin / 超时 / HTTP 错误 / 解析非法
+            // 四型兜底回退并**采用 Native Stage2 的真实结果**（含其真实 null，
+            // 不允许用 Laya 空结果伪装）。gate 未过的轮落到下方原路径，行为不变。
+            const layaActiveOutcome = await selectActiveSkillAfterShortlist({
+              // runId 延迟求值（skillRoutePromise 在 runId 铸造之后 await）。
+              resolveRunId: () => runId,
+              sessionId: sessionKey,
+              planMode: containsPlanModePrompt(systemPromptText),
+              taskText: effectivePrompt,
+              candidates: candidates.map((candidate) => ({
+                id: candidate.id,
+                description: candidate.description,
+              })),
+              runNativeStage2: () => (this.options.routeTurnSkill ?? routeTurnSkill)({
+                prompt: effectivePrompt,
+                candidates,
+                port: proxyPort,
+                model: resolveClassifyModel(),
+                extraBody: resolveClassifyExtraBody(),
+                // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
+                timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
+              }),
+            });
+            if (layaActiveOutcome.handled) {
+              selectedSkillId = layaActiveOutcome.selectedSkillId;
+            }
+          }
+          if (selectedSkillId === null && candidates.length > 0 && proxyPort) {
             selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
               prompt: effectivePrompt,
               candidates,
@@ -9264,7 +9317,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // remembered default, not a user decision. Only a modelOverride that
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
-    let tierClassifyPromise: Promise<ClassifyDirectRaceResult> | null = null;
+    let tierClassifyPromise: Promise<ClassifyDirectRaceResult | L2ChainResult> | null = null;
+    // 本轮 turn 的 run id —— **2026-11-11 前置铸造**（原先在 gateway-ready 之后
+    // 才 `randomUUID()`）：L2-chain 影子 race 在分类器块内即刻起跑，其 trace 必须
+    // 写**同一个** runId，日报才能按 run_id 精确 join。
+    //   修复前的实证缺陷：trace 取号发生在铸造之前，`l2ShadowRunId` 恒为空 →
+    //   键退化成 `engine:<sessionId>:<ms>` 复合串，与台账裸 UUID 永不相等，
+    //   精确 join 命中率 0%（38/38 全走 sessionId+近邻兜底），多轮会话下会
+    //   错配 / 重复计数。
+    //   铸造本身无副作用（纯 UUID），故前置安全；下方 routeUsage 的登记位不变。
+    const runId = randomUUID();
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
@@ -9278,11 +9340,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 使用点之前、块外，否则块内赋值撞 TDZ。
     let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
     let tierClassifyHistoryUserMessages: string[] = [];
-    let tierClassifyRuleHit: L1Decision | null = null;
-    // 2026-11-05 B1：L1 明确承接带入的档位下限。规则层命中才有值（tierFloor
-    // ='strong'），否则 null —— 分类失败侧不再无条件读台账继承（旧 nullInheritedTier
-    // 臂已拆，见下方消费块的 decideTurnTier 注释）。
-    let tierClassifyL1Floor: 'strong' | null = null;
+    let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    // T3 形态 A：anaphora 台账判决在分类器块内读、合并层块外的 legacy 判定还要用
+    // —— 块外先声明（null = 非指代轮，与块内语义一致），块内改赋值，免二次读盘。
+    let anaphoraLedgerVerdict: ReturnType<typeof readLastRoutingVerdictBySession> | null = null;
     // 【媒体生成轮 · 2026-10-10】本轮由 main.ts 判定为生图/生视频（判据见
     // src/main/mediaTurnModelRouting.ts）。这类轮次把手选的对话模型中立化：
     // 驱动模型改用 agent 默认，且**全程不写库**——手选态一个字都不动（不
@@ -9407,20 +9468,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // **tierFloor** off the latest effective tier (2026-09-16: a「继续」on a
         // nullFallback→strong long task stays strong instead of falling back
         // to flash). The ledger read only runs for continuation-shaped prompts.
-        const continuationLedgerVerdict = isExplicitContinuationShaped(prompt)
+        const anaphoraVerdict = isShortAnaphoraShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
+        anaphoraLedgerVerdict = anaphoraVerdict;
         tierClassifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: continuationLedgerVerdict?.classification ?? null,
-          inheritedTier: continuationLedgerVerdict?.tier ?? null,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
+          inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
         if (tierClassifyRuleHit) {
           // Rule hit never called a model — empty model keeps the ledger's
           // model field on the primary leg (the id set above). B1 起 tier-only
           // 继承的 classification 为 null（不再伪造 'inherited:strong'），档位
-          // 语义由 tierClassifyL1Floor 承载。
-          tierClassifyL1Floor = tierClassifyRuleHit.tierFloor;
+          // 语义由 tierClassifyRuleHit.tierFloor 承载。
           tierClassifyPromise = Promise.resolve({
             classification: tierClassifyRuleHit.classification
               ? {
@@ -9432,32 +9495,117 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           });
         } else {
           tierClassifyStartedAtMs = Date.now();
-          // Dual-model race (0914 领导评审#2): the fixed classifier must not
-          // be a single point of failure — a 429/slow tail on one leg is
-          // covered by the other. extraBody lets thinking-disable
-          // experiments run without code changes (§十#3).
-          tierClassifyPromise = classifyDirectComplexityRace({
-            prompt,
-            historyUserMessages: tierClassifyHistoryUserMessages,
-            skillContextHint,
-            port: classifyProxyPort,
-            model: tierClassifyModel,
-            extraBody: resolveClassifyExtraBody(),
-            timeoutMs: tierClassifyTimeoutMs,
-            // （2026-11-04 修复③：`skillIndex` 传参已删除 —— 技能索引不再下发，
-            // 见上面分类器块的摘除注释。）
-            // Phase 4：插件索引照常下发（插件链路是修复说明 §3.1 红线，逐字保留）。
-            // 窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面的放宽条件
-            // 已经把「只带插件索引」也算进去了。
-            pluginIndex: classifyPluginIndex,
-            // Catalog snapshot (2026-09-17): classifier legs retired
-            // server-side are chain-replaced instead of erroring every
-            // turn — same source the auto-failover candidate filter uses.
-            availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
-          });
+          // L2-chain（2026-11-16 自 model_router 移植，engine 通道）：race（旧实现）
+          // vs laya（新实现：Laya 推理 + 单腿兜底）。两条路径在 `tierClassifyPromise`
+          // 这一层并轨（`Promise<ClassifyDirectRaceResult | L2ChainResult>`），
+          // 由下游消费位按 effectiveComplexity 判生效。回退 = 一行 env
+          // `COWORK_L2_CHAIN=race`（不影响 Stage2）。
+          const l2ChainMode = resolveL2ChainMode();
+          if (l2ChainMode === 'laya') {
+            // ─ 链路 B：Laya 推理 + 单腿兜底；不走 race 竞速 ──
+            // C3 影子 race：与 Laya 主路径**同一 tick** 火 off，settle 回调写独立
+            // trace（零 bounded-await，零 turn 路径开销）。engine 侧直接写本轮
+            // runId —— 与台账 run_id 同值，日报可精确 join（runId 已前置铸造）。
+            if (isL2ShadowRaceEnabled()) {
+              const shadowStartedAtMs = Date.now();
+              settleShadowRaceTrace({
+                promise: classifyDirectComplexityRace({
+                  prompt,
+                  historyUserMessages: tierClassifyHistoryUserMessages,
+                  skillContextHint,
+                  port: classifyProxyPort,
+                  model: tierClassifyModel,
+                  extraBody: resolveClassifyExtraBody(),
+                  timeoutMs: tierClassifyTimeoutMs,
+                  // 与 race 调用同参——保持 race/laya 信息面对称（D8）。
+                  pluginIndex: classifyPluginIndex,
+                  availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+                }).catch((): ClassifyDirectRaceResult | null => null),
+                runId,
+                sessionId,
+                channel: 'engine',
+                startedAtMs: shadowStartedAtMs,
+              });
+            }
+            tierClassifyPromise = classifyDirectByLayaChain({
+              taskText: [
+                `任务：${prompt.trim().slice(0, 2000)}`,
+                // D8 信息面公平，与 race 同源。2026-11-15（P1-3）：label 从「[历史用户消息]」
+                // 降级为「[指代上下文…]」——旧 label 会让分类模型把历史当判档依据（同一句
+                // 「北京今天天气如何」带不带「你好」历史分别判 chitchat/simple 与
+                // qa:knowledge/complex，跨两档）。外测证明 label 措辞仍不足以阻挡污染，
+                // 升级为代码级门控：仅当最新输入出现指代/延续信号词时才附带历史
+                // （shouldAttachHistoryForCoref），其余轮次判档腿只看本句输入。
+                ...(tierClassifyHistoryUserMessages.length > 0 &&
+                shouldAttachHistoryForCoref(prompt)
+                  ? [`[指代上下文，仅供理解指代与任务延续，不参与本轮判类判档] ${tierClassifyHistoryUserMessages.join(' | ').slice(0, 500)}`]
+                  : []),
+                ...(skillContextHint
+                  ? [`[会话环境 hint] ${skillContextHint.slice(0, 200)}`]
+                  : []),
+              ].join('\n'),
+              timeoutMs: readL2LayaTimeoutMs(),
+              deps: {
+                runLlmFallback: async () => {
+                  const fallbackStarted = Date.now();
+                  // 单腿兜底（与 direct 通道 Step 3 同形态——不调用 race）。
+                  const outcome = await classifyDirectComplexityOutcome({
+                    prompt,
+                    historyUserMessages: tierClassifyHistoryUserMessages,
+                    skillContextHint,
+                    port: classifyProxyPort,
+                    model: readL2LayaFallbackModel(),
+                    extraBody: resolveClassifyExtraBody(),
+                    timeoutMs: tierClassifyTimeoutMs,
+                    pluginIndex: classifyPluginIndex,
+                  });
+                  return {
+                    classification: outcome.classification
+                      ? {
+                          category: outcome.classification.category,
+                          complexity: outcome.classification.complexity,
+                        }
+                      : null,
+                    failure: outcome.failure ?? null,
+                    model: readL2LayaFallbackModel(),
+                    latencyMs: Date.now() - fallbackStarted,
+                  };
+                },
+              },
+            });
+            tierClassifyModel = 'laya';
+          } else {
+            // Dual-model race (0914 领导评审#2): the fixed classifier must not
+            // be a single point of failure — a 429/slow tail on one leg is
+            // covered by the other. extraBody lets thinking-disable
+            // experiments run without code changes (§十#3).
+            tierClassifyPromise = classifyDirectComplexityRace({
+              prompt,
+              historyUserMessages: tierClassifyHistoryUserMessages,
+              skillContextHint,
+              port: classifyProxyPort,
+              model: tierClassifyModel,
+              extraBody: resolveClassifyExtraBody(),
+              timeoutMs: tierClassifyTimeoutMs,
+              // （2026-11-04 修复③：`skillIndex` 传参已删除 —— 技能索引不再下发，
+              // 见上面分类器块的摘除注释。）
+              // Phase 4：插件索引照常下发（插件链路是修复说明 §3.1 红线，逐字保留）。
+              // 窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面的放宽条件
+              // 已经把「只带插件索引」也算进去了。
+              pluginIndex: classifyPluginIndex,
+              // Catalog snapshot (2026-09-17): classifier legs retired
+              // server-side are chain-replaced instead of erroring every
+              // turn — same source the auto-failover candidate filter uses.
+              availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+            });
+          }
         }
       }
     }
+    // （合并层没跑的轮 —— 手选 / 非 auto 门 / 媒体轮 / 开关关闭 —— 引擎通道
+    // 自始不产生台账行：没有分类调用就没有行，B4/F5 的新字段只出现在真实
+    // 分类过的行上。「手选跳过」的可观测性由 direct 通道的行承担，那里
+    // classifyEnabled 时手选轮也照常写行。）
 
     firstResponseTiming.gatewayReadyStartedAtMs = Date.now();
     await this.ensureGatewayClientReady();
@@ -9473,7 +9621,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
     this.startChannelPolling();
 
-    const runId = randomUUID();
+    // （runId 已在本函数开头前置铸造，见那里的说明——影子 trace 与台账共用
+    //   同一个值，精确 join 依赖这一点。）
     const turnToken = this.nextTurnToken(sessionId);
 
     // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
@@ -9534,6 +9683,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // flip tiers per message). classifyDirectComplexity never rejects, so
     // this await cannot throw.
     let effectiveModel = currentModel;
+    // medium 路由（2026-11-11）：medium 轮在 group=2 主力池内换模型。台账的
+    // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
+    // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
+    let mediumRouteApplied = false;
 
     // Vision route (2026-09-22 user request: "auto 模式贴图要自动切到能读图
     // 的模型，不该提示模型看不懂图"). The tier chains are ranked on TEXT
@@ -9589,10 +9742,44 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 一致：null = 分类器没给判定（超时 / 非 auto 轮没起分类），'general' =
     // 判定到了但 category 无对应维度（链序不变），其余 = 已按该维度重排链序。
     let classifyDimension: IntentDimension | null = null;
+    // P1-05（2026-11-13 审计）：tier 台账从「构造即提交」改为「构造 / 提交分离」——
+    // 构造在 tier 块内完成（块内变量就地快照），提交挪到 vision 与 failover
+    // 重选**之后**：视觉路由换到 visionRouteModel、auto-failover 换到 nextModel
+    // 时同步补记 effectiveModel，台账从此记录真实执行模型，而不是 tier 块出口
+    // 的中间值。仅补记模型名；tierEffective 仍记文本判档档位（视觉抢占不改判档语义）。
+    let engineTierLedgerEntry: Parameters<typeof appendRoutingLedgerEntry>[0] | null = null;
 
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
-      const classification = race.classification;
+      // L2-chain（2026-11-11 D1 修订）：**两臂现在都产出真实 classification**——
+      // Laya 臂经 systemone 的 category_choice 拿到十类，与 race 臂同形状。
+      // category 是动态路由链的第一环（→ classifyDimension → 维度重排 → 该维度
+      // head 模型）；此前 B 臂恒 null 使这条链整条失效（实测 43/43 强档轮
+      // dimension 为 null、所有 complex 挤固定 head）。
+      // 注意 L2 侧没有 pluginIssue 字段（B 臂不下发插件索引，C1 口径），
+      // 故用可选读取而不是直接访问。
+      const classification: DirectClassification | null = race.classification
+        ? {
+            category: race.classification.category,
+            complexity: race.classification.complexity,
+            ...('pluginIssue' in race.classification
+              ? { pluginIssue: race.classification.pluginIssue }
+              : {}),
+            // P0-01（2026-11-13 审计）：pluginIds 必须同样透传——此前重组只带
+            // category/complexity/pluginIssue，分类器直选的插件 id 在这里被丢弃，
+            // pluginFilter 读 `classifyPluginIds` 恒 undefined，Phase 4「按判档收窄
+            // 插件工具面」从未真正下发过。修复：可选 spread 逐字转发。
+            ...('pluginIds' in race.classification
+              ? { pluginIds: race.classification.pluginIds }
+              : {}),
+          }
+        : null;
+      const effectiveComplexity: ValidComplexity | null = classification
+        ? classification.complexity
+        : ('complexity' in race ? race.complexity : null);
+      const isL2LayaResult = (r: ClassifyDirectRaceResult | L2ChainResult): r is L2ChainResult =>
+        typeof (r as L2ChainResult).source !== 'undefined';
+      const l2Chain: 'race' | 'laya' = isL2LayaResult(race) ? 'laya' : 'race';
       // Ledger records the model that actually produced the verdict (the
       // WINNING leg of the race); an all-null race keeps the primary leg's
       // id — that is the leg whose timeout the row's tookMs measures.
@@ -9603,12 +9790,26 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const classifyTookMs = tierClassifyRuleHit
         ? 0
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
-      // ── 2026-11-04 霍佳彤裁决记录（B4 落地后的现状说明，判定本体未动）──────
-      // 「词表与分类判决取并集」的方向定案为**收回**：判据将来改为提示词并入
-      // 意图识别（分类器 prompt），不再由本地规则推翻模型判决 —— 保底命中 41%
-      // 已是并行第二判官。改法由高静、梦飞出方案。2026-11-05 B4 合并层落地
-      // **不等于该裁决已执行**：isLongTaskShaped 仍作为 decideTurnTier 的 L3
-      // 输入（过渡口径，B3 方向待拍板，见 turnTierDecision.ts 文件头）。
+      // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
+      // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
+      // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
+      // 白名单挡在读台账之前——「按刚才的方式再来一张」三条正则全不命中，
+      // 上一行台账白纸黑字写着 tier=strong 却从没被读过，同一 session 的生图
+      // 第一轮 strong、第二轮 flash，相邻两轮档位跳变。
+      //
+      // 去掉句式白名单，改为「只在分类器失败时读一次台账」：分类器正常时它
+      // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
+      // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
+      // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
+      // L2-chain：null 兜底同样按 effectiveComplexity 判空——链路 B 臂
+      // classification 恒 null，但 effectiveComplexity 可能有效（拿 Laya 或
+      // 兜底腿的真实结论），不应误当「分类失败」去读台账继承。
+      const nullInheritedVerdict = !effectiveComplexity && !tierClassifyRuleHit
+        ? readLastRoutingVerdictBySession(sessionId)
+        : null;
+      // ── 2026-11-04 霍佳彤裁决（已被终裁⑤=B 取代）──────────────────────
+      // 旧方向「收回并集、判据并入分类器 prompt」已被用户终裁取代：L3 定为 B ——
+      // L2 主判 + 四条严格高置信保护规则，不再由模型 prompt 单独承担。
       // ──────────────────────────────────────────────────────────────────
       // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
       //
@@ -9625,35 +9826,75 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // （生图技能）各踩一次的坑，只会把误判从一种句式搬到另一种。代价照实说：
       // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
       // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
-      const longTaskShapeHit = isLongTaskShaped(prompt);
-      // ── B4 合并层（2026-11-05，v3 §7.2）──────────────────────────────────
-      // 本轮最终档位收敛到 decideTurnTier 一张表：L2 判决 / L1 明确承接下限 /
-      // L3 形态兜底，按固定优先级合并。取代旧的手写并集表达式
-      // （wantsStrongTier ∪ nullTierFallback ∪ longTaskShapeHit）。
+      // B3（2026-11-16 自 model_router 移植）：宽词表退役为 legacy 影子，
+      // strict 四规则（l3-strict-four-v1）接任——decideL3 按模式分派。
+      const l3Decision = decideL3(prompt, { legacy: isLongTaskShaped });
+      const longTaskShapeHit = l3Decision.strong;
+      // 2026-10-03：继承那一臂加轻交互否决位（isLightInteractionShaped）。用户报障
+      // 形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器超时 →
+      // nullInheritedTier='strong' → 强档模型答一句话」。上面那段注释只堵了
+      // 「话题真切换时分类器成功即覆盖」，漏的正是「话题切换 × 分类器失败」这个交叉。
       //
-      // 与旧表达式的一处**刻意行为差**（B1 拆臂）：旧 nullTierFallback 的
-      // 继承臂「分类器失败 × 无条件读最新 strong（轻交互否决除外）」不再存在 ——
-      // 非明确承接的句子即使前轮 strong、分类器也失败了，也只得到 undecided
-      // （按基线跑）。它的两个事故锚已由 turnTierDecision.test.ts 锁定：
-      //   0916「继续」（nullFallback→strong 后）→ 宽承接白名单命中 → tierFloor；
-      //   0923「按刚才的方式再来一张」→ 同上（旧句式白名单漏掉的那句）；
-      //   1003 反向锚「今天礼拜几」→ 非承接 → 不继承（旧 isLightInteractionShaped
-      //   否决位结构性失效，函数保留在 rules.ts 备 B3 裁决）。
-      const tierDecision = decideTurnTier({
-        classification,
-        l1TierFloor: tierClassifyL1Floor,
-        l3Hit: longTaskShapeHit,
-        status: classification ? 'valid' : 'failed',
-        emptyInput: !prompt?.trim(),
+      // 只否决继承臂，**不碰 longTaskShapeHit**（两臂独立，改动面最小）。
+      // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
+      // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
+      // B4：上述否决位与继承臂的新鲜度门一起，已迁入 decideTurnTier（三通道共用）。
+      // 2026-11-15（海总追加）：单事实降档——判档模型把「查一个值」类短句误判
+      // complex 的客户端确定性止血，详见 demoteSingleFactComplexity 头注释。
+      // L1 strong 下限 / L3 高置信在此让位；台账、方向闸一律消费降档后的值。
+      const singleFactDemote = demoteSingleFactComplexity({
+        prompt,
+        complexity: effectiveComplexity,
+        category: race.classification?.category ?? null,
+        l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+        l3Strong: longTaskShapeHit,
       });
-      /** 本轮最终请求的档位（undecided 按基线跑，见 decideTurnTier 注释）。 */
-      const wantsStrongTierForTurn = tierDecision.tier === 'strong';
-      /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
-      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited'
-        = tierDecision.source === 'l2_decision' ? 'engine-route'
-        : tierDecision.source === 'l1_inherited_tier' ? 'l1-inherited'
-        : tierDecision.source === 'l3_null_protection' ? 'null-fallback'
-        : 'long-task-shape';
+      const tierDecision = decideTurnTier({
+        prompt,
+        // L2-chain：effectiveComplexity（不是 classification？.complexity）——
+        // laya 臂 classification 恒 null，不应让合并层当「分类失败」处理。
+        l2Complexity: singleFactDemote.complexity,
+        l1RuleHit: !!tierClassifyRuleHit,
+        l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+        l3Strong: longTaskShapeHit,
+        inherited: nullInheritedVerdict,
+      });
+      // ── T3 旁路对比（形态 A，裁决⑥：compare 常开）──────────────────────
+      // legacy 判定与 next 判定共用同一次分类结果与同一次台账读取（0 次额外模型
+      // 调用）。era 语义里 null 轮的台账读取与现行同源（readLastRoutingVerdictBySession），
+      // anaphora 轮已经在上面读过了（anaphoraLedgerVerdict），不重复读。词表/
+      // 句式预门在 B1/B4 前后未变（era 快照可对拍）；legacyIsLongTaskShaped 是 era
+      // 宽词表的独立重抄，不走 decideL3（那是 B3 的东西）。
+      const routingChainMode = resolveRoutingChainMode();
+      const legacyInheritedVerdict = !effectiveComplexity && !tierClassifyRuleHit
+        ? (anaphoraLedgerVerdict ?? readLastRoutingVerdictBySession(sessionId))
+        : null;
+      const legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
+        ? decideLegacyTurnTier({
+            prompt,
+            // L2-chain：与合并层对齐——legacy 判定轴读的也是 effectiveComplexity。
+            // B 臂分类 null 不应该让 legacy 认为分类失败。
+            l2Complexity: effectiveComplexity,
+            inheritedClassification: legacyInheritedVerdict?.classification ?? null,
+            inheritedTier: legacyInheritedVerdict?.tier ?? null,
+            channel: 'engine',
+          })
+        : null;
+      // 形态 A 的生效位：legacy/compare 轮以 legacyTierDecision 为准（生效方），
+      // next 轮照旧用 decideTurnTier（开关引入前的默认行为）。tierDecision 的
+      // B5 字段（tierRequested/tierDecisionSource 等）继续全量落台账——在
+      // compare 行上它就是新链路的"影子判定"，l1TierFloor/l2Status 不受影响。
+      const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
+        ? legacyTierDecision.tier === 'strong'
+        : tierDecision.tier === 'strong';
+      const strongTierVia = (
+        // P1-04（2026-11-13 审计）：via 的归因必须与生效方同判——swap 形态下
+        // legacyTierDecision 只是影子记账（照算非 null），此前只判 `legacyTierDecision`
+        // 非空会把影子方的 via 写进台账，「升档归因」在 swap 行上指向错误来源。
+        LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
+          ? legacyTierDecision.via
+          : tierSourceToLedgerVia(tierDecision.source)
+      ) as 'engine-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited';
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -9678,6 +9919,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 所以没有 `[SkillRoute][readonly] ... match=` 那种一致率可算，只能看分布
       // （分类器拿到插件目录后到底会选谁、会不会滥选）。这条日志就是那个观测面。
       classifyPluginIds = classification?.pluginIds;
+      if (classification?.pluginIssue) {
+        console.warn(
+          `[PluginRoute][degraded] session=${sessionId.slice(0, 8)}`
+          + ` enabled=${classifyPluginIndexCount}`
+          + ` issue=${classification.pluginIssue} (pluginFilter not applied)`,
+        );
+      }
       if (classifyPluginIds !== undefined) {
         console.log(
           `[PluginRoute][readonly] session=${sessionId.slice(0, 8)}`
@@ -9717,8 +9965,90 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         && (visionOverride
           || isStrongTierUpgradeAllowed(
             currentModel, strongTierModel, classifyDimension, routeAvailableModelIds));
+      // B4/F5：申请 strong 但没升成的六枚原因（设计 §8.2：区别「未发生升级」
+      // 和「发生错误」）。升档成功 → null；没申请 strong → null。合并层没跑的
+      // 轮本来就没有台账行，manual-selection/disabled-route 只出现在 direct 行。
+      let upgradeBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+      if (wantsStrongTierForTurn && !upgradedToStrongTier) {
+        if (visionOverride) upgradeBlockedReason = 'vision-override';
+        else if (!strongTierModel) upgradeBlockedReason = 'no-target';
+        else if (currentModel === upgradeTarget) upgradeBlockedReason = 'no-model-change';
+        else if (directionGateBlocked) upgradeBlockedReason = 'direction-gate';
+        else if (
+          !routeAvailableModelIds
+          || !routeAvailableModelIds.has(normalizeModelIdForFailover(upgradeTarget))
+        ) upgradeBlockedReason = 'unavailable-model';
+      }
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
+      } else if (
+        // ── Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）──
+        // 与 direct 通道同构：修复前 medium 轮 effectiveModel 保持 currentModel
+        //（agent 默认模型），「按类别动态选模型」在 medium 档缺失。这里在平台
+        // group=2 主力池内按维度重排选 head；方向闸保证不降级（当前已是强档模型
+        // 时 isMediumRouteAllowed 直接 false）。
+        !wantsStrongTierForTurn
+        && !visionOverride
+        && isMediumRouteEnabled()
+        && singleFactDemote.complexity === 'medium'
+        && !this.isSessionModelUserPicked(session)
+        && !options.manualModelSelection
+        && !mediaNeutralized
+      ) {
+        const mediumPool = this.options.getMediumPoolModelIds?.() ?? [];
+        if (mediumPool.length > 0) {
+          const mediumTarget = resolveMediumTierModel(
+            mediumPool,
+            routeAvailableModelIds,
+            classifyDimension,
+          );
+          if (
+            mediumTarget
+            && mediumTarget !== effectiveModel
+            && isMediumRouteAllowed(
+              effectiveModel,
+              mediumTarget,
+              mediumPool,
+              classifyDimension,
+              routeAvailableModelIds,
+            )
+          ) {
+            console.log(
+              `[OpenClawRuntime] medium-route session=${sessionId} `
+              + `${effectiveModel || '(default)'} → ${mediumTarget}`
+              + ` dim=${classifyDimension ?? 'none'}`,
+            );
+            effectiveModel = mediumTarget;
+            mediumRouteApplied = true;
+          }
+        }
+      } else if (
+        // ── Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）──
+        // 修复前 simple 轮（含打招呼 rule=greeting 腿）effectiveModel 保持
+        // currentModel —— 而后端目录 isDefaultText=1 落在 qwen3.7-max（group3
+        // 旗舰）时，最轻的寒暄跑最贵的档（2026-11-12 测试机与 dev 双复现；后端
+        // 已确认默认模型不会改）。与 medium 路由同结构、同一组门：strong 轮决不
+        // 让位（wantsStrongTierForTurn 前置）、手选模型 / 媒体生成轮 / vision 覆盖
+        // 一律豁免；COWORK_SIMPLE_ROUTE=0 可整体回退。目标恒取 group=1 综合分
+        // head（resolveSimpleBaselineModel 内含目录过滤与 honest-error 空串），
+        // 目标与当前相同则不换 —— 停在极速 head 的会话零开销。
+        !wantsStrongTierForTurn
+        && !visionOverride
+        && isSimpleRouteEnabled()
+        && singleFactDemote.complexity === 'simple'
+        && !this.isSessionModelUserPicked(session)
+        && !options.manualModelSelection
+        && !mediaNeutralized
+      ) {
+        const simpleTarget = resolveSimpleBaselineModel(routeAvailableModelIds);
+        if (simpleTarget && simpleTarget !== effectiveModel) {
+          console.log(
+            `[OpenClawRuntime] simple-route session=${sessionId} `
+            + `${effectiveModel || '(default)'} → ${simpleTarget}`
+            + ` rule=${tierClassifyRuleHit?.ruleId ?? 'classify'}`,
+          );
+          effectiveModel = simpleTarget;
+        }
       }
       turnRouteSummary =
         `tier=${wantsStrongTierForTurn ? 'strong' : 'default'} `
@@ -9733,7 +10063,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // fallback row is strong). Fire-and-forget, write failures silent by
       // contract. Rule hits carry ruleId (Step 4) and zero latency — stats
       // exclude them from the model-latency quantiles.
-      appendRoutingLedgerEntry({
+      // C3-radical：trace 落盘已在影子 promise settle 回调里完成（layaTierChain），
+      // 这里零等待零串行——另见 main.ts 同 shape 说明。
+      // P1-05：这里只构造不提交，提交点挪到 vision / failover 重选之后（见块外
+      // engineTierLedgerEntry 的声明处说明）。
+      engineTierLedgerEntry = {
         ts: new Date().toISOString(),
         sessionId,
         channel: 'engine',
@@ -9742,8 +10076,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           recentUserMessages: [...tierClassifyHistoryUserMessages, prompt].slice(-3),
         },
         result: classification
-          ? { category: classification.category, complexity: classification.complexity }
-          : null,
+          ? {
+              category: classification.category,
+              // 2026-11-15 单事实降档：台账 result 一律反映本轮生效 complexity
+              // （降档轮记 simple），否则统计侧与短指代继承臂会消费到误判 complex。
+              complexity: singleFactDemote.complexity,
+            }
+          : singleFactDemote.complexity
+            ? { category: 'laya-tier-chain', complexity: singleFactDemote.complexity }
+            : null,
         // Phase 3: 这轮升档目标按哪个维度排出（缺省 = 维度未参与；'general' = 参与
         // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
         // 同步，否则两通道口径漂移。
@@ -9758,20 +10099,99 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // B1 起规则命中轮 classification 可为 null（tier-only 继承），但那不是
         // 分类器失败 —— 没发模型请求，没有 nullReason 可归因。规则行照旧
         // nullReason=null（stats 靠 ruleId 识别规则行，同层不重复记原因）。
-        nullReason: tierClassifyRuleHit
+        // L2-chain：按 effectiveComplexity（不是 classification）判 null ——
+        // race 臂等价于 classification；链路 B 的「分类失败」形态就是
+        // effectiveComplexity === null（双挂），与旧 classifyNullReason 的
+        // 窗口内/外二分口径兼容。
+        nullReason: tierClassifyRuleHit || effectiveComplexity !== null
           ? null
           : classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         // 2026-11-04 费用最小记账：本轮竞速实际发出的腿数（含全灭补跑腿）与单腿
         // 请求 body 字节数。三腿都计费、败腿 token 照付，但金额原本只能查服务商
         // 账单 —— 这两个字段把「每轮付几条腿的钱」变成台账可观测（分析文档 §2.4
         // 成本盲区）。缺省 = 规则层 0ms 路径（没发请求）。
-        raceLegs: race.legCount,
-        raceBodyBytes: race.bodyBytes,
+        // L2-chain：layaChain 没有 race legs / bodyBytes 的概念——其调用是
+        // systemone 单点 + 单腿兜底，不沿用 race 计费字段；这两个 race 费用
+        // 字段只在 race 臂行出现，laya 臂由 layaLatencyMs / fallbackApplied /
+        // layaFallbackComplexity 等字段表达真实代价。
+        ...(l2Chain === 'race' && 'legCount' in race ? {
+          raceLegs: (race as ClassifyDirectRaceResult).legCount,
+          raceBodyBytes: (race as ClassifyDirectRaceResult).bodyBytes,
+        } : {}),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
         tier: wantsStrongTierForTurn ? 'strong' : 'default',
         pinned: false,
-        ruleId: tierClassifyRuleHit?.ruleId,
+        ruleId: tierClassifyRuleHit?.ruleId
+          // 2026-11-15 单事实降档：L1 未命中的降档轮在此露出可排查的标记。
+          ?? (singleFactDemote.demoted ? SINGLE_FACT_DEMOTE_RULE_ID : undefined),
+        l3RuleId: l3Decision.ruleId ?? undefined,
+        l3PolicyVersion: L3_POLICY_VERSION,
+        l3Mode: l3Decision.mode,
+        // L2-chain 9 字段：laya 臂全字段；race 臂/规则命中轮不写。
+        ...(l2Chain === 'laya' && !tierClassifyRuleHit ? {
+          l2Chain: 'laya' as const,
+          layaComplexity: isL2LayaResult(race) && race.source === 'laya' && race.complexity !== 'reasoning'
+            ? race.complexity
+            : null,
+          layaLatencyMs: isL2LayaResult(race) ? race.latencyMs : null,
+          layaFallbackApplied: isL2LayaResult(race) ? race.fallbackApplied : false,
+          layaFallbackComplexity: isL2LayaResult(race) ? race.fallbackComplexity : null,
+          // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
+          // shadowRace*/l2ChainDivergent/Divergence 五项不写——避免与 trace 文件
+          // 双源歧义；日报 join run_id 取回（engine 侧 runId 与台账 run_id 同值）。
+          // P0 修正：routingPolicyVersion 不再覆写「l1-l3-v3」——B 臂行语义版本仍是
+          // l1-l3-v3（判档合并层未变）；实验轴标签由 l2Chain='laya' 独担。
+        } : {}),
+        ...buildTierLedgerFields({
+          decision: tierDecision,
+          l1RuleHit: !!tierClassifyRuleHit,
+          l1TierFloor: tierClassifyRuleHit?.tierFloor ?? null,
+          // L2-chain：hasClassification 用 effectiveComplexity 判「拿到了有效
+          // complexity」，不是「classification 对象不为 null」——laya 臂
+          // classification 恒 null 但 effectiveComplexity 可能有效。
+          hasClassification: effectiveComplexity !== null,
+          l2Failure: race.failure ?? null,
+          pluginIssue: classification?.pluginIssue ?? null,
+          l3: l3Decision,
+          l3Evidence: l3Decision,
+          upgradeApplied: upgradedToStrongTier,
+          directionGateBlocked,
+          hasUpgradeTarget: !!upgradeTarget,
+        }),
+        // B4/F5：六枚被拦原因 + 实际执行档位，覆盖 buildTierLedgerFields 里的
+        // 旧两枚兜底（direction-gate/no-target）—— 两侧走同一合并表，展开后的
+        // 值不会落回旧口径。
+        upgradeBlockedReason,
+        // medium 路由换到的模型可能恰好在 strong 链上（glm-5.1），显式写
+        // 'medium'，避免按名字反查把 default 轮误记成 strong。
+        tierEffective: resolveTierEffective(effectiveModel, mediumRouteApplied),
+        // B5 补口（台账三字段方案缺陷 1）：无显式选模的轮 currentModel 为空，
+        // effectiveModel 拿不到 → tierEffective 恒 unknown；而这类轮的真实执行
+        // 模型来自引擎配置的 agents.defaults.model（本 build 的 agent 默认）。
+        // 台账写 effectiveModel = 换到的模型，空时兜底 agent 默认 —— 原始名可重算。
+        effectiveModel: effectiveModel || this.resolveAgentDefaultModelRef(session),
+        // B5 补口（缺陷 2）：L1 规则 id 独立成字段——历史 ruleId 曾被其它规则共用
+        //（'skill-forced'），统计需要明确属于 L1 的一格。与旧 ruleId 并存不改语义。
+        l1RuleId: tierClassifyRuleHit?.ruleId,
+        // B5 补口（缺陷 3）：继承来源——本轮继承的分类来自最近一轮还是更早的轮。
+        l1HistorySource: tierClassifyRuleHit?.historySource ?? undefined,
+        // T6 补口：台账与 trace 共用同一个 run id，意图判档 × 执行结果从此可
+        // 精确 join（不再靠 ts 邻近匹配）。
+        run_id: runId,
+        // T3（compare 双判记账）：legacy/compare 轮才有 legacyTierDecision；
+        // next 轮缺省（台账字段全部可选追加，旧行照常反序列化）。tier 字段
+        // 记录的是**生效方**结论（compare 下即 legacyTier），nextTier/其来源
+        // 是影子判定的完整留痕——分歧行靠三个字段拼出全貌。
+        ...(legacyTierDecision ? {
+          legacyTier: legacyTierDecision.tier,
+          nextTier: tierDecision.tier,
+          nextTierSource: tierDecision.source,
+          chainDivergent: legacyTierDecision.tier !== tierDecision.tier,
+          chainDivergence: legacyTierDecision.tier === tierDecision.tier
+            ? null
+            : (legacyTierDecision.tier === 'strong' ? 'legacy-only-strong' : 'next-only-strong'),
+        } : {}),
         upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
@@ -9782,7 +10202,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
                 : strongTierVia,
             }]
           : undefined,
-      });
+      };
       // Phase 3 可观测性：一眼看出「这轮按什么维度选了谁、依据哪张表的哪个分、
       // 有没有被方向闸拦下」。vision 覆盖时 target 显示的是视觉模型，与文本维度
       // 无关，就不展开 target 段，免得误导排查。target 只在**真的升档**时才展开：
@@ -9831,6 +10251,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           ` → "${visionRouteModel}".`,
         );
         effectiveModel = visionRouteModel;
+        // P1-05：视觉重选同步补记台账快照（构造/提交分离的意义所在）。
+        if (engineTierLedgerEntry) {
+          engineTierLedgerEntry.effectiveModel = visionRouteModel;
+        }
       } else {
         // Already on the vision target via the tier upgrade above — log it so
         // the turn is traceable without depending on the ledger.
@@ -9895,6 +10319,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             `"${effectiveModel}" with "${nextModel}" (tried: ${triedIds.join(', ')}).`,
           );
           effectiveModel = nextModel;
+          // P1-05：failover 换模同步补记台账快照。
+          if (engineTierLedgerEntry) {
+            engineTierLedgerEntry.effectiveModel = nextModel;
+          }
         } else {
           console.warn(
             `[CoworkAutoFailover] session=${sessionId} retry turn found no untried candidate ` +
@@ -9964,7 +10392,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         );
         startupSyncTriedModels.push(effectiveModel);
         effectiveModel = nextModel;
+        // P1-05：startupSync failover 同步补记台账快照。
+        if (engineTierLedgerEntry) {
+          engineTierLedgerEntry.effectiveModel = nextModel;
+        }
       }
+    }
+
+    // P1-05（2026-11-13 审计）：tier 台账的提交点——构造在 tier 块内、补记在
+    // vision / retry-failover / startupSync-failover 三处换模点、提交在此（全部
+    // 执行前重选完成之后）。tier 块没跑（非 auto / 分类门关）时 entry 为 null，
+    // 保持「无判档轮不写 tier 行」的原语义。fire-and-forget 契约不变。
+    if (engineTierLedgerEntry) {
+      appendRoutingLedgerEntry(engineTierLedgerEntry);
+      engineTierLedgerEntry = null;
     }
 
     // The model sync may wait up to SESSION_PATCH_SEND_TIMEOUT_MS on a slow

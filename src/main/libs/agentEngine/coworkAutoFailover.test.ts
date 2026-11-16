@@ -6,10 +6,16 @@ import {
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
   isAutoFailoverManualOnlyModel,
+  isMediumPoolGroup,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
   resolveVisionCapableModel,
@@ -44,6 +50,33 @@ const DIMENSION_FIXTURE: readonly ModelRoutingCatalogEntry[] = [
   { modelId: 'deepseek-v4-flash-0731', group: '2', score: 61.6, scoreRe: 79.7 },
 ];
 const injectDimensionFixture = (): void => setModelRoutingCatalogProvider(() => DIMENSION_FIXTURE);
+
+/**
+ * 2026-11-10 链名单跟进（服务端目录换代：glm→g 系、kimi-k2→k3 系、ds flash 升
+ * 4.1）的**行为级效果**夹具。2026-11-09 评分动态化（合并 feat/11-30-merge）后
+ * 分数改由 /modellist 下发，这套用例从本地估计表断言迁移为注入这份「服务端
+ * 打好分」的目录——数值与服务端 model_type_mapping 的换代分同口径（继任模型
+ * 按同族继任给分，尚无实测词条时暂用继任分），锁的还是同一件事：换代后各维度
+ * head 不再被 deepseek-v4-pro 垄断、也不被 g-5.5 一家通吃。
+ *
+ * 设计的链序事实（断言依赖）：
+ *   knowledge 链：kimi-k3.1-pro(61.6) > g-5.5(60.7) > ds-pro(60.1)
+ *   code 链：     g-5.5(61.0) > glm-5.1(56.5) > ds-pro(52.0)
+ *   reasoning 链：flash-0731(79.7) > flash-1017(79.7，链序在后) > ds-pro(60.3)
+ */
+const MODERN_CATALOG: readonly ModelRoutingCatalogEntry[] = [
+  { modelId: 'g-5.5', group: '3', score: 68.1, scoreAg: 59.1, scoreCo: 61.0, scoreRe: 74.8, scoreKn: 60.7, scoreMa: 80.7 },
+  { modelId: 'kimi-k3.1-pro', group: '2', score: 70.9, scoreAg: 46.7, scoreCo: 50.9, scoreMm: 64.0, scoreKn: 61.6, scoreMa: 71.3 },
+  { modelId: 'deepseek-v4-pro-0813', group: '2', score: 69.1, scoreAg: 56.5, scoreCo: 52.0, scoreRe: 60.3, scoreKn: 60.1, scoreMa: 80.4 },
+  { modelId: 'qwen3.7-max', group: '2', score: 67.6, scoreIf: 91.1, scoreMa: 82.1 },
+  { modelId: 'kimi-k3', group: '2', score: 65.2, scoreAg: 46.4, scoreCo: 50.6, scoreRe: 54.1, scoreMm: 65.7, scoreKn: 52.2, scoreMl: 38.2, scoreIf: 85.8, scoreMa: 62.4 },
+  { modelId: 'deepseek-v4-flash-0731', group: '2', score: 61.6, scoreAg: 47.5, scoreCo: 50.0, scoreRe: 79.7, scoreKn: 61.2, scoreMa: 80.0 },
+  { modelId: 'deepseek-v4.1-flash-1017', group: '2', score: 61.6, scoreAg: 47.5, scoreCo: 50.0, scoreRe: 79.7, scoreKn: 61.2, scoreMa: 80.0 },
+  { modelId: 'qwen3.6-plus', group: '1', score: 60.9, scoreAg: 36.0, scoreCo: 47.0 },
+  { modelId: 'qwen3.5-plus', group: '1', score: 42.3, scoreAg: 48.6, scoreMa: 39.5 },
+  { modelId: 'glm-5.1', group: '1', score: 62.9, scoreAg: 54.5, scoreCo: 56.5, scoreKn: 55.0, scoreMa: 64.1 },
+  { modelId: 'g-5.4-mini', group: '1', score: 45.0 },
+];
 
 /**
  * Auto-mode failover rules (2026-09-17 leader decision ①: "auto 模式不能
@@ -140,18 +173,52 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
       'no matching models.providers["x"].models[] entry',
     )).toBe(false);
   });
+
+  // 2026-11-12 文本兜底之三（nextclaw-electron 76e8fdcb 同案）：dev 实例 strong
+  // 轮升级到 glm-5.1（目录 enabled、上游渠道已下线），每轮 400
+  // `The model glm-5.1 has been offline`。引擎将其判成 failoverReason:"format"
+  // / providerRuntimeFailureKind:"schema"，结构化判据全不中；归类层旧判词不认，
+  // auto 会话把报错原样甩给用户。三种窄判词（ClosedEndpoint/endpoint closed/
+  // model offline）都走 isUpstreamEndpointClosedError —— 换模型必然解决。
+  test('上游「模型下线/endpoint 关闭」判词 → 可切换（文本兜底之三）', () => {
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      '400 The model glm-5.1 has been offline',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      {},
+      '{"error":{"message":"The model glm-5.1 has been offline","type":"Bad Request"}}',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      'The request targeted an endpoint that is currently closed or temporarily unavailable.',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      'InvalidEndpoint.ClosedEndpoint',
+    )).toBe(true);
+    // 窄判纪律：邻近的容量/维护提示不认。
+    expect(isAutoFailoverEligibleError(undefined, 'The channel is offline')).toBe(false);
+    expect(isAutoFailoverEligibleError(undefined, 'model offline temporarily')).toBe(false);
+  });
 });
 
 describe('resolveNextAutoFailoverModel 候选解析', () => {
   test('strong 链按序取下一候选，跳过已试', () => {
+    // 11-10 换代插链后链序：glm-5.3(0) > g-5.5(1) > deepseek-v4-pro-0813(2) > kimi-k2.6(3) > kimi-k3.1-pro(4) > …
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
       triedModels: ['glm-5.3'],
-    })).toBe('deepseek-v4-pro-0813');
+    })).toBe('g-5.5');
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['glm-5.3', 'deepseek-v4-pro-0813'],
+      triedModels: ['glm-5.3', 'g-5.5', 'deepseek-v4-pro-0813'],
     })).toBe('kimi-k2.6');
+    // 全新链序下的兜底走查：旧链前三都试完 → kimi-k3.1-pro 顶上（kimi pro 系继任位在 k2.6 后）
+    expect(resolveNextAutoFailoverModel({
+      tier: 'strong',
+      triedModels: ['glm-5.3', 'g-5.5', 'deepseek-v4-pro-0813', 'kimi-k2.6'],
+    })).toBe('kimi-k3.1-pro');
   });
 
   test('default 链独立解析', () => {
@@ -181,9 +248,10 @@ describe('resolveNextAutoFailoverModel 候选解析', () => {
   });
 
   test('ref 归一化：lobsterai-server/ 前缀的 tried 同样命中', () => {
+    // 11-10 插链序：glm-5.3 > g-5.5 > deepseek-v4-pro-0813 > kimi-k2.6 > kimi-k3.1-pro
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['lobsterai-server/glm-5.3', 'lobsterai-server/deepseek-v4-pro-0813'],
+      triedModels: ['lobsterai-server/glm-5.3', 'lobsterai-server/g-5.5', 'lobsterai-server/deepseek-v4-pro-0813'],
     })).toBe('kimi-k2.6');
   });
 
@@ -258,6 +326,40 @@ describe('resolveStrongTierModel 升档目标', () => {
 
   test('目录为空集 → 回落链首', () => {
     expect(resolveStrongTierModel(new Set())).toBe('glm-5.3');
+  });
+
+  // ── 2026-11-10 链名单跟进（服务端目录换代）的行为级效果断言 ──────────────
+  // 实测场景（127 例批次台账）：glm-5.3/glm-5.2/kimi-k2.5 下架、kimi-k2.6 与
+  // doubao-pro 禁用后，各维度 head 全部顺延到 deepseek-v4-pro-0813（96/131 轮）。
+  // 新模型以同族继任估计分入链后：
+  //   knowledge 维度：kimi-k3.1-pro（est 61.6 借 kimi-k2.6）> g-5.5（est 60.7）> ds-pro（60.1）
+  //   code 维度：    g-5.5（est 61.0 借 glm-5.2）> glm-5.1（56.5）> ds-pro（52.0）
+  // —— head 不再被 deepseek-v4-pro 垄断；这条断言失败 = 换代失效、垄断回归。
+  test('换代目录 + knowledge 维度 → head 是 kimi-k3.1-pro 而非 deepseek-v4-pro', () => {
+    setModelRoutingCatalogProvider(() => MODERN_CATALOG);
+    const modernAvailable = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernAvailable, 'knowledge')).toBe('kimi-k3.1-pro');
+  });
+
+  test('换代目录 + code 维度 → head 是 g-5.5 而非 deepseek-v4-pro', () => {
+    setModelRoutingCatalogProvider(() => MODERN_CATALOG);
+    const modernAvailable = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernAvailable, 'code')).toBe('g-5.5');
+  });
+
+  test('换代目录 + reasoning 维度 → head 仍是实测 79.7 的 flash 系（0813 | 1017 顺延）', () => {
+    setModelRoutingCatalogProvider(() => MODERN_CATALOG);
+    const modernAvailable = new Set([
+      'deepseek-v4-pro-0813', 'kimi-k3.1-pro', 'kimi-k3', 'qwen3.7-max',
+      'glm-5.1', 'deepseek-v4-flash-0731', 'deepseek-v4.1-flash-1017', 'qwen3.5-flash', 'g-5.5',
+    ]);
+    expect(resolveStrongTierModel(modernAvailable, 'reasoning')).toBe('deepseek-v4-flash-0731');
   });
 });
 
@@ -564,5 +666,171 @@ describe('isAutoFailoverManualOnlyModel 手选专用判定', () => {
     expect(isAutoFailoverManualOnlyModel('')).toBe(false);
     expect(isAutoFailoverManualOnlyModel(null)).toBe(false);
     expect(isAutoFailoverManualOnlyModel(undefined)).toBe(false);
+  });
+});
+
+/**
+ * Medium 轮按 category 维度路由到主力模型池（2026-11-11 海总拍板）。
+ *
+ * 修复前 medium 轮 `effectiveModel = currentModel`（agent 默认模型），完全不参与
+ * 模型选择——实测 5 个真实任务里 4 个 medium 全跑默认 qwen3.7-max，「按类别动态
+ * 选模型」在 medium 档缺失。这组用例锁定：池内按维度重排、方向闸不降级、开关默认开。
+ */
+describe('medium 轮主力池路由', () => {
+  // 模拟平台 group='2' 的主力池（顺序即池内原始序，维度重排会覆盖它）
+  const MEDIUM_POOL = ['qwen3.6-plus', 'qwen3.5-plus', 'glm-5.1', 'g-5.4-mini'];
+
+  test('开关默认开；COWORK_MEDIUM_ROUTE=0/false 才关', () => {
+    expect(isMediumRouteEnabled({} as NodeJS.ProcessEnv)).toBe(true);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: '1' } as NodeJS.ProcessEnv)).toBe(true);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: '0' } as NodeJS.ProcessEnv)).toBe(false);
+    expect(isMediumRouteEnabled({ COWORK_MEDIUM_ROUTE: 'FALSE' } as NodeJS.ProcessEnv)).toBe(false);
+  });
+
+  test('池为空 → 返回空串（medium 不换模型，回退修复前行为）', () => {
+    expect(resolveMediumTierModel([], null, 'code')).toBe('');
+    expect(isMediumRouteAllowed('qwen3.7-max', '', MEDIUM_POOL)).toBe(false);
+  });
+
+  test('池内按维度重排：不同 category 落到不同 head', () => {
+    const noCatalog = null;
+    const code = resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'code');
+    const instruction = resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'instruction');
+    // 池内没有该维度分数的模型 → 走链序（evidence 级 2），head 是池首
+    expect(code).toBeTruthy();
+    expect(instruction).toBeTruthy();
+    // general / null → 恒等返回池序，head 是池首
+    expect(resolveMediumTierModel(MEDIUM_POOL, noCatalog, 'general')).toBe(MEDIUM_POOL[0]);
+    expect(resolveMediumTierModel(MEDIUM_POOL, noCatalog, null)).toBe(MEDIUM_POOL[0]);
+  });
+
+  test('目录过滤：池首下架 → 顺延到池内最靠前的 live 候选', () => {
+    const live = new Set(['qwen3.5-plus', 'glm-5.1']);
+    expect(resolveMediumTierModel(MEDIUM_POOL, live, null)).toBe('qwen3.5-plus');
+  });
+
+  test('方向闸：当前不在主体池（默认模型 / 强档模型）→ 允许切到池 head', () => {
+    // agent 默认 qwen3.7-max 虽在 strong 链里，但 medium 轮本就该收敛到主力档
+    // （按强链判断会把所有 medium 轮拦死——这里是该规则的回归锚点）。
+    expect(isMediumRouteAllowed('qwen3.7-max', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+    // 上轮强档升档模型（g-5.5）→ medium 轮同样收敛到主力池
+    expect(isMediumRouteAllowed('g-5.5', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+  });
+
+  test('方向闸：池内位次只能更靠前，不能更靠后', () => {
+    // 池序 qwen3.6-plus(0) > qwen3.5-plus(1) > glm-5.1(2) > g-5.4-mini(3)
+    expect(isMediumRouteAllowed('glm-5.1', 'qwen3.6-plus', MEDIUM_POOL)).toBe(true);
+    expect(isMediumRouteAllowed('qwen3.6-plus', 'glm-5.1', MEDIUM_POOL)).toBe(false);
+    // 同一模型 → 不换
+    expect(isMediumRouteAllowed('qwen3.6-plus', 'qwen3.6-plus', MEDIUM_POOL)).toBe(false);
+  });
+
+  test('方向闸：当前模型已下架 → 必须换掉', () => {
+    const live = new Set(['qwen3.6-plus']);
+    expect(isMediumRouteAllowed('retired-model', 'qwen3.6-plus', MEDIUM_POOL, null, live)).toBe(true);
+  });
+
+  test('池分组：主力(group=2) ∪ 极速(group=1) 入池，顶级(group=3) 排除', () => {
+    // 2026-11-11 扩充：group=2 只有 4 个模型，glm-5.1 在 8/9 维度通吃，
+    // 「按类别」退化成恒定。极速档并入后 reasoning/knowledge/math 才能分化。
+    expect(isMediumPoolGroup('2')).toBe(true);
+    expect(isMediumPoolGroup('1')).toBe(true);
+    // 平台字段可能是数字（group 未强类型化）→ 归一化后同判
+    expect(isMediumPoolGroup(2)).toBe(true);
+    expect(isMediumPoolGroup(1)).toBe(true);
+    expect(isMediumPoolGroup(' 2 ')).toBe(true);
+    // 顶级留给 complex 轮的 strong 链；未分组/非法值一律排除
+    expect(isMediumPoolGroup('3')).toBe(false);
+    expect(isMediumPoolGroup(3)).toBe(false);
+    expect(isMediumPoolGroup('0')).toBe(false);
+    expect(isMediumPoolGroup('')).toBe(false);
+    expect(isMediumPoolGroup(null)).toBe(false);
+    expect(isMediumPoolGroup(undefined)).toBe(false);
+  });
+
+  test('扩充效果：极速档模型在 reasoning/knowledge/math 顶掉 glm-5.1', () => {
+    setModelRoutingCatalogProvider(() => MODERN_CATALOG);
+    // deepseek 系 reasoning 79.7 / knowledge 61.2 / math 80.0 均高于
+    // glm-5.1（62.9 / 55.0 / 64.1）——这三个维度不再恒选 glm-5.1。
+    const expanded = [...MEDIUM_POOL, 'deepseek-v4.1-flash-1017', 'deepseek-v4-flash-0731'];
+    expect(resolveMediumTierModel(expanded, null, 'reasoning')).toMatch(/^deepseek-/);
+    expect(resolveMediumTierModel(expanded, null, 'knowledge')).toMatch(/^deepseek-/);
+    expect(resolveMediumTierModel(expanded, null, 'math')).toMatch(/^deepseek-/);
+    // 反向护栏：code/agent 维度仍是 glm-5.1（极速档在该维度没有更高分），
+    // 扩充不能变成「所有维度都换模型」。
+    expect(resolveMediumTierModel(expanded, null, 'code')).toBe('glm-5.1');
+    expect(resolveMediumTierModel(expanded, null, 'agent')).toBe('glm-5.1');
+  });
+});
+
+/**
+ * Simple 轮收敛到极速池 head（2026-11-12 海总拍板）。
+ *
+ * 修复前 simple 轮（含打招呼 `rule=greeting` 腿）`effectiveModel = currentModel`
+ * —— 而 agent 默认模型是后端目录 isDefaultText=1 的 qwen3.7-max（group3 旗舰）
+ * 时，最轻的寒暄请求跑最贵的档（2026-11-12 测试机与 dev 双复现）。这组用例
+ * 锁定：group=1 池内按综合分取 head、目录过滤顺延、排除口径、开关默认开。
+ */
+describe('simple 轮极速池收敛', () => {
+  // 以 2026-11-12 test 目录为原型的合成夹具：group=1 三家 L120，
+  // group=2/3 各有代表——断言只依赖「谁在极速组、综合分谁高」这个结构。
+  const SIMPLE_CATALOG: readonly ModelRoutingCatalogEntry[] = [
+    { modelId: 'deepseek-v4.1-flash-1017', group: '1', score: 65 },
+    { modelId: 'deepseek-v4-flash-0731', group: '1', score: 55 },
+    { modelId: 'qwen3.6-plus', group: '2', score: 60.9 },
+    { modelId: 'qwen3.7-max', group: '3', score: 67.6 },
+  ];
+
+  test('开关默认开；COWORK_SIMPLE_ROUTE=0/false 才关', () => {
+    expect(isSimpleRouteEnabled({} as NodeJS.ProcessEnv)).toBe(true);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: '1' } as NodeJS.ProcessEnv)).toBe(true);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: '0' } as NodeJS.ProcessEnv)).toBe(false);
+    expect(isSimpleRouteEnabled({ COWORK_SIMPLE_ROUTE: 'FALSE' } as NodeJS.ProcessEnv)).toBe(false);
+  });
+
+  test('目录缺场 → 返回空串（simple 不换模型，honest-error 契约）', () => {
+    expect(resolveSimpleBaselineModel(null)).toBe('');
+    expect(resolveSimpleBaselineModel(new Set(['x']))).toBe('');
+  });
+
+  test('极速组内按综合分取 head：group=2/3 分更高也不越组', () => {
+    setModelRoutingCatalogProvider(() => SIMPLE_CATALOG);
+    // qwen3.7-max(67.6) / qwen3.6-plus(60.9) 分数都不低，但 simple 只认极速组：
+    // head 必须是 group=1 里综合分最高的 deepseek-v4.1-flash-1017(65)。
+    expect(resolveSimpleBaselineModel(null)).toBe('deepseek-v4.1-flash-1017');
+    // 目录顺序也不能救低分者：把 0731 挪到目录首位仍按分排。
+    setModelRoutingCatalogProvider(() => [SIMPLE_CATALOG[1], ...SIMPLE_CATALOG.filter((_, i) => i !== 1)]);
+    expect(resolveSimpleBaselineModel(null)).toBe('deepseek-v4.1-flash-1017');
+  });
+
+  test('head 被下架 → 顺延极速组内下一个 live 候选，组内全灭 → 空串', () => {
+    setModelRoutingCatalogProvider(() => SIMPLE_CATALOG);
+    expect(resolveSimpleBaselineModel(new Set(['deepseek-v4-flash-0731'])))
+      .toBe('deepseek-v4-flash-0731');
+    // 极速组两个 live 候选都下架 → 宁可空串也不无中生有（不留 currentModel
+    // 的调用方语义，也不把 group=2 抬进来）。
+    expect(resolveSimpleBaselineModel(new Set(['qwen3.6-plus', 'qwen3.7-max']))).toBe('');
+  });
+
+  test('排除口径与动态构链同款：生图模型与手选专用模型不进池', () => {
+    setModelRoutingCatalogProvider(() => ([
+      { modelId: 'image-model', group: '1', modelType: 2, score: 99 },
+      { modelId: 'xjyh-ds-flash', group: '1', score: 98 },
+      { modelId: 'plain-flash', group: '1', score: 70 },
+      { modelId: 'scoreless-flash', group: '1' },
+    ]));
+    // 生图 + 手选专用（AUTO_FAILOVER_MANUAL_ONLY_MODELS，产品决定它只服务
+    // 手选）都被排除，head 落到 plain-flash；无分模型殿后但不被淘汰。
+    expect(resolveSimpleBaselineModel(null)).toBe('plain-flash');
+    // plain-flash 下架 → 顺延到无分候选（保持目录序，-1 分不判死刑）。
+    expect(resolveSimpleBaselineModel(new Set(['scoreless-flash']))).toBe('scoreless-flash');
+  });
+
+  test('极速组整个没配（平台未下 group=1）→ 空串，保持现状不换', () => {
+    setModelRoutingCatalogProvider(() => [
+      { modelId: 'qwen3.7-max', group: '3', score: 67.6 },
+      { modelId: 'qwen3.6-plus', group: '2', score: 60.9 },
+    ]);
+    expect(resolveSimpleBaselineModel(null)).toBe('');
   });
 });

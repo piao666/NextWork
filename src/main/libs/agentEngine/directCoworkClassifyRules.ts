@@ -31,49 +31,32 @@
  * real incident data from the ledger first, none invented.
  *
  * Pure module: no fs, no ledger access. Callers gate the ledger read on
- * isExplicitContinuationShaped() (cheap regex, 2026-11-05 B1 起是比旧
- * isShortAnaphoraShaped 更宽的承接白名单) so the file read only happens
- * for continuation-shaped prompts, never on the generic hot path.
+ * isShortAnaphoraShaped() (cheap regex) so the file read only happens for
+ * anaphora-shaped prompts, never on the generic hot path.
  */
 import type { DirectComplexity } from './directCoworkClassify';
+import { VALID_COMPLEXITIES } from './directCoworkClassifyContract';
 
-export type L1RuleId =
-  | 'greeting'
-  | 'short-anaphora'
-  | 'short-anaphora-tier'
-  | 'explicit-continuation'
-  | 'explicit-continuation-tier'
-  // 历史值（2026-09-17 退役）：只为旧台账行反序列化保留，不再产生新行。
-  | 'skill-forced';
+export type ClassificationRuleId = 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
 
-/**
- * B1 决策结构（v3 §4.2，2026-11-05 P0-B）：L1 层输出「分类 + 档位下限」两件事，
- * 不再像旧 ClassificationRuleHit 那样只有一个伪造的分类。
- *
- * 关键语义（v3 §4.2 规则优先级）：
- *  - greeting：chitchat/simple，tierFloor=null，绝不因之前 strong 升档；
- *  - 明确承接：继承**可核验的档位下限**（台账最新行的有效档位，含 null-fallback
- *    与长任务硬规则升档 —— 0916 的修复载体），同时保留合法的继承分类作维度
- *    上下文（若有）；
- *  - 分类与下限**分离**：前轮 L2 判 simple 但实际档位 strong 的，「继续」拿到
- *    {classification: simple, tierFloor: 'strong'} —— 旧实现只回 simple，
- *    继续轮掉回 flash（B1 §4.1 点名的逻辑漏洞）；
- *  - tier-only 继承（无可继承分类但最新行 strong）：{classification: null,
- *    tierFloor: 'strong'}。旧实现伪造 category='inherited:strong'/complex
- *    —— 那不是十类之一，污染维度统计（它落到 CATEGORY_DIMENSION 的 general
- *    兜底），B2 白名单定案后与「键外 category 判 null」的口径也直接矛盾。
- */
-export type L1Decision = {
-  ruleId: L1RuleId;
-  /** 继承来的合法分类（维度上下文）；tier-only 继承时为 null。 */
+export type ClassificationRuleHit = {
+  ruleId: ClassificationRuleId;
+  /** 合法的 category/complexity；null = 规则只带档位下限、没有可继承的合法分类
+   * （B1：不再伪造 'inherited:strong' 这种不在十类里的 category）。 */
   classification: { category: string; complexity: DirectComplexity } | null;
-  /** 继承的档位下限：'strong' = 本轮至少强档；null = 无下限。 */
+  /** B1：继承的是强档下限，不改写 L2 的 complexity。消费端与分类结论取并集。 */
   tierFloor: 'strong' | null;
-  /** true = 值来自台账记录（承接族），false = 自明（greeting）。 */
+  /** true when the values came from the ledger record (anaphora), false
+   * when self-evident (greeting). */
   inherited: boolean;
+  /** B5 补口（台账三字段方案缺陷 3）：继承的分类来自最近一轮（latest-turn）还是
+   *  更早的某轮（previous-valid-classification）——值由调用方从台账判定结果透传。
+   *  非 anaphora 命中（greeting / 无继承的 short-anaphora-tier）恒 null。
+   *  台账字段 l1HistorySource 从这里带出。 */
+  historySource: 'latest-turn' | 'previous-valid-classification' | null;
 };
 
-const COMPLEXITIES: readonly DirectComplexity[] = ['simple', 'medium', 'complex', 'reasoning'];
+const COMPLEXITIES: readonly DirectComplexity[] = VALID_COMPLEXITIES;
 
 const MAX_ANAPHORA_CHARS = 16;
 const MAX_GREETING_CHARS = 12;
@@ -113,20 +96,14 @@ const ANAPHORA_CHANGE_RE = new RegExp(
   '^(改成|换成|换|改|修|删)这?个?(呢|吧|试试|看)?' + TAIL + '$',
 );
 
-// ── 2026-11-04 霍佳彤裁决（先记录，不动码）────────────────────────────────
-// 「41% 被 L3 词表推翻」的处理方向定案为：把这套 long-task 判据**改为提示词
-// 并入意图识别（分类器 prompt）**，而不是留在本地兜底——保底命中 41% 已经不是
-// 保底，是并行第二判官（意见原文：「保底命中 41% 不正常，这都不是保底了，成了
-// 另一个路径」）。具体改法由高静、梦飞再出方案，方案落地前本规则**一字不动**。
-// ── 2026-11-05 P0-B 状态更新（B1/B4 落地，B3 仍未裁决）────────────────────
-// 上面的「一字不动」针对 isLongTaskShaped 判定本体 —— 它至今未动，仍作为
-// decideTurnTier 的 L3 输入（过渡口径，见 turnTierDecision.ts 文件头）。
-// B1（L1 继承改 tierFloor）/B4（三通道合并表）已按 v3 §四/§七落地，但那不
-// 等于 B3 终裁：「四条本地高置信规则 vs 判据全并入 prompt」仍待霍佳彤拍板
-// （冲突清单 C1），拍板前别把本段注释当成已执行的裁决。
-// 现状语义（改动前口径，读台账时别误判）：本地词表与分类判决**取并集**（0928
+// ── 2026-11-04 霍佳彤裁决（已被终裁⑤=B 取代）──────────────────────────
+// 旧方向「把 long-task 判据并入分类器 prompt、删除本地硬规则」已被用户终裁取代：
+// L3 方向定为 B —— L2 分类器主判 + 四条严格高置信保护规则，不再整体移入 prompt。
+// 原注释「方案落地前本规则一字不动」随之作废；改法见《意图路由修复说明》B3。
+// 仍然成立的事实（读台账时别误判）：现行本地词表与分类判决**取并集**（0928
 // 补丁，见 openclawRuntimeAdapter longTaskShapeHit 处注释），LLM 判 simple/
-// medium 时词表命中即推翻 —— 113 个强档轮里 46 轮（41%）由此产生。
+// medium 时词表命中即推翻 —— 113 个强档轮里 46 轮（41%）由此产生，这正是
+// B3 要收窄词表的依据。
 // ────────────────────────────────────────────────────────────────────
 // Long-task shape gate for the null fallback (0913 §九): when the classifier
 // returns null (timeout — an absence, not a verdict), a message that LOOKS
@@ -184,79 +161,6 @@ export function isShortAnaphoraShaped(prompt: string): boolean {
   return ANAPHORA_CONTINUE_RE.test(text) || ANAPHORA_POINTING_RE.test(text) || ANAPHORA_CHANGE_RE.test(text);
 }
 
-// ── B1 明确承接白名单（v3 §4.2，2026-11-05 P0-B）─────────────────────────
-// 为什么比 isShortAnaphoraShaped 宽：B1 拆掉「分类器失败 × 无条件继承最新
-// strong」那条臂（0923 修复的旧形态）之后，自然延续说法必须由白名单接住，
-// 否则 0923 事故（生图会话第一轮 strong、第二轮「按刚才的方式再来一张」
-// 掉 flash，相邻两轮档位跳变）复发。事故原句不在旧指代族里 —— 这族就是为
-// 接住它和 v3 §4.2 的示例句（「照刚才的方法再来一份」「接着上面的任务」
-// 「继续完成上一份报告」「把上一份再补齐引用」）而存在。
-// 契约同旧族：锚定全匹配 + 长度门（≤20 字）。带实质新要求的句子必须不命中
-// ——「继续之前先说明你的思路」（继续后接的不是任务动词）、「请继续按照
-// 刚才的架构推导，并给出反例」（锚定 + 复句不闭合）、「帮我继续重构这段
-// 代码」（请求框架开头，内容自带实质）都要交分类器判，不是免检继承。
-const MAX_EXPLICIT_CONTINUATION_CHARS = 20;
-
-// 裸承接：旧短指代族的超集（「再来一张/一份」这类无量词延续 + 「继续完成」
-// 短动词组合）。
-const CONTINUATION_BARE_RE = new RegExp(
-  '^(继续(完成|做完|写完|跑完|接着)?'
-  + '|接着(说|来|讲|写|做|跑|干)?'
-  + '|再来(一次|一遍|一张|一份|一个|一轮|几[张份个轮])?'
-  + '|再(问|说|跑|试|发|看|写|做|生成|出)一(次|遍|张|份|个)'
-  + '|go on|go ahead)'
-  + TAIL
-  + '$',
-  'i',
-);
-
-// 回指承接：「照刚才的方法再来一份」「按刚才的方式再来一张」（0923 原句族）。
-const CONTINUATION_REFERENCE_RE = new RegExp(
-  '^[按照]?刚才(的)?(方式|方法|做法|思路|模板|格式|样式)?'
-  + '再来?(一|几)?(次|遍|张|份|个|轮)?'
-  + TAIL
-  + '$',
-);
-
-// 接续上文任务：「继续完成上一份报告」（继续 + ≤4 字动词 + 回指对象）。
-const CONTINUATION_CARRYON_RE = new RegExp(
-  '^继续.{0,4}(上一份|上一版|上一张|上一条|刚才(的|那)?|上面(的|这)?|剩下的?|剩余的)',
-);
-
-// 接续上文任务（动词框架）：「接着上面的任务」。
-const CONTINUATION_CARRYON_TASK_RE = new RegExp(
-  '^接着(上面|刚才|上一个|之前)?的?(任务|报告|文档|内容|进度|活儿?|工作|事)'
-  + TAIL
-  + '$',
-);
-
-// 补齐指令：「把上一份再补齐引用」（v3 §4.2 示例）。
-const CONTINUATION_AMEND_RE = new RegExp(
-  '^把(上一份|上一版|上一张|上一条|刚才(那)?份|上面这份)(再)?'
-  + '(补齐|补全|完善|修改|改好|检查|核对|过一遍)',
-);
-
-/**
- * B1 明确承接形态（v3 §4.2）：比 isShortAnaphoraShaped 更宽的承接白名单。
- * 只用于一件事 —— 判定「这句话是否在承接上一轮任务」，从而允许 L1 从台账
- * 带入档位下限（tierFloor）。非承接句（新话题、带新要求的复句）一律 false，
- * 交 L2/L3 独立判断 —— 「非明确承接」即使前轮 strong 也不继承（v3 §4.2）。
- *
- * 精度优先：误命中 = 免检继承了上一轮 strong（重活变贵、轻问变贵）；漏命中 =
- * 分类器正常时自己会判对，只有「分类器也失败」那一轮才掉基线（与旧实现
- * 豁免句式白名单前的风险同构，不是新风险）。
- */
-export function isExplicitContinuationShaped(prompt: string): boolean {
-  const text = prompt?.trim() ?? '';
-  if (!text || text.length > MAX_EXPLICIT_CONTINUATION_CHARS) return false;
-  return isShortAnaphoraShaped(text)
-    || CONTINUATION_BARE_RE.test(text)
-    || CONTINUATION_REFERENCE_RE.test(text)
-    || CONTINUATION_CARRYON_RE.test(text)
-    || CONTINUATION_CARRYON_TASK_RE.test(text)
-    || CONTINUATION_AMEND_RE.test(text);
-}
-
 const MAX_LIGHT_INTERACTION_CHARS = 20;
 
 // 疑问形态：问号，或常见疑问词。刻意不含「呢」以外的语气词之外的东西 —— 判据
@@ -266,13 +170,8 @@ const LIGHT_QUESTION_RE = /[?？]|吗|呢|多少|几|什么|怎么|如何|为什
 /**
  * 轻量交互形态（2026-10-03）：一句短问，既无任务动词也无交付物名词。
  *
- * 原用途 —— **否决「分类器失败时继承上一轮 strong 档位」那一臂**（见
- * openclawRuntimeAdapter 旧 nullTierFallback 表达式）。
- *
- * 2026-11-05 B1 起该臂已整体拆除（分类器失败 × 非明确承接 → 不继承，结构性
- * 解决同一报障），本函数在 Engine/Direct 的调用点随之消失 —— 但**函数与测试
- * 保留**：v3 §6.4#6 明令「独立保留轻交互保护，不可误删其依赖」，B3 裁决若
- * 恢复任何继承/L3 设计，它仍是交叉防护的现成判据。
+ * 用途只有一个 —— **否决「分类器失败时继承上一轮 strong 档位」那一臂**
+ * （见 openclawRuntimeAdapter 的 nullTierFallback 表达式）。
  *
  * 用户 2026-10-03 报障形态：同一会话跑完复杂任务后顺手问「今天礼拜几？」，
  * 分类器超时 → `nullInheritedTier = 'strong'` → 用强档模型答一句话。
@@ -312,31 +211,27 @@ function isGreeting(prompt: string): boolean {
 
 /**
  * Evaluate the rule layer. Returns null on any miss — the caller then runs
- * the model classifier as before. Continuation hits (旧 short-anaphora 族 +
- * B1 宽承接族) produce an L1Decision: the ledger's latest **valid
- * classification** (when one exists) rides along as dimension context, and
- * the session's latest **effective tier** (null-fallback / hard-rule
- * upgrades included, 2026-09-16 的 0916 修复语义) becomes the tierFloor.
- * Without either there is nothing to inherit, so the model keeps the case.
- *
- * B1（v3 §4.2，2026-11-05）与旧口径的三处行为差（测试已锁）：
- *  1. 分类为 null 的 tier-only 继承不再伪造 'inherited:strong'/complex ——
- *     输出 {classification: null, tierFloor: 'strong'}，档位由 tierFloor 表达；
- *  2. 继承到 simple/medium 分类但最新行实际 strong 时（前轮被 L3/兜底升档），
- *     tierFloor='strong' 跟上 —— 旧实现只回 simple，「继续」掉回 flash；
- *  3. 台账 tier 非 strong（default/null）时，宽承接族也只继承分类不带下限。
+ * the model classifier as before. Anaphora hits require a valid
+ * inheritedClassification (from the session's latest ledger record); without
+ * one the tier fallback applies (inheritedTier === 'strong', 2026-09-16),
+ * and without either there is nothing to inherit, so the model keeps the
+ * case.
  */
 export function matchClassificationRules(input: {
   prompt: string;
   inheritedClassification: { category: string; complexity: string } | null;
   /** Latest ledger row's effective tier, null-fallback upgrades included
-   * (2026-09-16): an explicit continuation on a session whose last turn ran
-   * strong continues strong — the previous classify timing out must not
-   * demote the long task the user is explicitly continuing (0916 live
-   * incident: nullFallback→strong, then「继续」inherited nothing and reran
-   * flash). B1 起该语义由 tierFloor 承载，且只对**明确承接形态**生效。 */
+   * (2026-09-16): an anaphora turn on a session whose last turn ran strong
+   * continues strong — the previous classify timing out must not demote the
+   * long task the user is explicitly continuing (0916 live incident:
+   * nullFallback→strong, then「继续」inherited nothing and reran flash).
+   * 2026-11-11 海总拍板：不按时间失效（新鲜度门已删除）。 */
   inheritedTier?: 'strong' | 'default' | null;
-}): L1Decision | null {
+  /** B5 补口（台账三字段方案缺陷 3）：inheritedClassification 的台账来源
+   *  （latest-turn / previous-valid-classification），anaphora 命中时透传进
+   *  ClassificationRuleHit.historySource → 台账 l1HistorySource。缺省透传 null。 */
+  inheritedClassificationSource?: 'latest-turn' | 'previous-valid-classification' | null;
+}): ClassificationRuleHit | null {
   const text = input.prompt?.trim() ?? '';
   if (!text) return null;
 
@@ -346,36 +241,34 @@ export function matchClassificationRules(input: {
       classification: { category: 'chitchat', complexity: 'simple' },
       tierFloor: null,
       inherited: false,
+      historySource: null,
     };
   }
 
-  const narrow = isShortAnaphoraShaped(text);
-  if (!narrow && !isExplicitContinuationShaped(text)) return null;
-
-  const inherited = input.inheritedClassification;
-  if (inherited) {
-    const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
-    if (complexity && typeof inherited.category === 'string' && inherited.category) {
-      return {
-        ruleId: narrow ? 'short-anaphora' : 'explicit-continuation',
-        classification: { category: inherited.category, complexity },
-        // 档位下限独立于继承分类：上一行台账的**有效档位**是 strong 就带下限
-        //（哪怕继承到的分类是 simple —— 那正是前轮被硬规则升档的痕迹）。
-        tierFloor: input.inheritedTier === 'strong' ? 'strong' : null,
-        inherited: true,
-      };
+  if (isShortAnaphoraShaped(text)) {
+    // B1：档位下限与分类分开带。上一轮 L2 判 simple 却被 L3 强升时，「继续」
+    // 要保住 strong（tierFloor），同时保留真实的 category/simple 给维度统计，
+    // 不能把 complexity 改写成 complex。
+    const tierFloor = input.inheritedTier === 'strong' ? 'strong' : null;
+    const inherited = input.inheritedClassification;
+    if (inherited) {
+      const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
+      if (complexity && typeof inherited.category === 'string' && inherited.category) {
+        return {
+          ruleId: 'short-anaphora',
+          classification: { category: inherited.category, complexity },
+          tierFloor,
+          inherited: true,
+          historySource: input.inheritedClassificationSource ?? null,
+        };
+      }
     }
-  }
-  // Tier-only inheritance: no non-null classification to carry, but the
-  // session's latest turn ran strong. B1 起分类留 null（不再伪造假 category），
-  // 档位由 tierFloor 表达；ruleId 保留历史命名以便台账统计连续。
-  if (input.inheritedTier === 'strong') {
-    return {
-      ruleId: narrow ? 'short-anaphora-tier' : 'explicit-continuation-tier',
-      classification: null,
-      tierFloor: 'strong',
-      inherited: true,
-    };
+    // Tier-only inheritance: no valid classification to carry, but the
+    // session's latest turn ran strong. 只带档位下限，classification 为 null
+    // （不是 L2 失败，消费端不得记 nullReason）；ruleId 保留来源。
+    if (tierFloor) {
+      return { ruleId: 'short-anaphora-tier', classification: null, tierFloor, inherited: true, historySource: null };
+    }
   }
 
   return null;

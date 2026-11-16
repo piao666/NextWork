@@ -291,29 +291,47 @@ import {
 import {
   isAutoFailoverEnabled,
   isAutoFailoverManualOnlyModel,
+  isMediumPoolGroup,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isRetiredServerModelRef,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
 } from './libs/agentEngine/coworkAutoFailover';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
+  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
+  type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
+import type { L2FailureReason, ValidComplexity } from './libs/agentEngine/directCoworkClassifyContract';
 import {
-  isExplicitContinuationShaped,
+  type ClassificationRuleHit,
   isLongTaskShaped,
-  type L1Decision,
+  isShortAnaphoraShaped,
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
+import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
+import {
+  decideLegacyTurnTier,
+  LEGACY_COMPUTE_MODES,
+  LEGACY_LIVE_MODES,
+  type LegacyTierDecision,
+  legacyViaForChannel,
+  resolveRoutingChainMode,
+} from './libs/agentEngine/directCoworkLegacyTier';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
@@ -332,9 +350,25 @@ import {
   classifyNullReason,
   initRoutingLedger,
   readLastRoutingVerdictBySession,
+  resolveTierEffective,
+  type RoutingLedgerEntry,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
-import { decideTurnTier } from './libs/agentEngine/turnTierDecision';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './libs/agentEngine/directCoworkTierDecision';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './libs/agentEngine/layaTierChain';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -5119,6 +5153,30 @@ const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
   return models.length ? new Set(models.map(model => model.modelId)) : null;
 };
 
+// ─────────────────────────────────────────────────────────────────────────
+// Medium 轮主力池（2026-11-16 自 model_router 移植）：group=2 主力 ∪ group=1
+// 极速。为什么并上 group=1：平台 group=2 只有 4 个模型，glm-5.1 在 8/9 维度
+// 池内最高——「按类别」退化成恒选；极速档里的 deepseek-v4-flash-0731
+// （reasoning 79.7 / knowledge 61.2 / math 80.0）纳入后三维度才分化。
+// 为什么排除 group=3：顶级留给 complex 轮的 strong 链（升档语义）。
+// 实时数据源：与 getAutoFailoverAvailableModelIds 同一次快照，两个视图永不
+// 打架。池空（平台没配 group）→ 空数组，medium 不换模型。
+// ─────────────────────────────────────────────────────────────────────────
+let mediumPoolLogged = false;
+
+const getMediumPoolModelIds = (): readonly string[] => {
+  const pool = getAllServerModelMetadata()
+    .filter(model => isMediumPoolGroup(model.group))
+    .map(model => model.modelId);
+  // 诊断：medium 池是「平台 group 数据」与「medium 路由」之间的唯一接点，
+  // 池为空 = 平台没配 group（medium 不换模型，安全回退）。首次解析时打一行。
+  if (!mediumPoolLogged) {
+    mediumPoolLogged = true;
+    console.log(`[CoworkDirect] medium-pool resolved: ${pool.length} models (group=2|1)${pool.length ? ` → ${pool.join(', ')}` : ' — medium route disabled (empty pool)'}`);
+  }
+  return pool;
+};
+
 // Live image-capable catalog for the auto vision route (2026-09-22: an auto
 // turn carrying images must run on a model that can actually see them, see
 // resolveVisionCapableModel). Derived from the SAME metadata call as the
@@ -5154,6 +5212,9 @@ const getCoworkEngineRouter = () => {
         {
           normalizeModelRef: normalizeOpenClawModelRef,
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
+          // Medium 轮主力池（2026-11-16 自 model_router 移植）：与
+          // getAutoFailoverAvailableModelIds 同一次 getAllServerModelMetadata 快照。
+          getMediumPoolModelIds: () => getMediumPoolModelIds(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
           // 【1112】cron 轮的消息模型标签取任务钉住的模型（payload.model），
           // 不取会话/agent 默认 —— 两者是两条不相干的取值链，混用会让同一轮先
@@ -13367,9 +13428,25 @@ if (sessionAgentId !== 'main') {
       /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
        * the ledger's model field records the classifier actually used. */
       let classifyRaceModel = '';
-      let classifyRuleHit: L1Decision | null = null;
-      /** B1：L1 层带入的档位下限（明确承接轮从台账最新行的有效档位继承）。 */
-      let classifyL1Floor: 'strong' | null = null;
+      let classifyRaceFailure: L2FailureReason | null = null;
+      let classifyRuleHit: ClassificationRuleHit | null = null;
+      // L2-chain（2026-11-16 自 model_router 移植）：laya/race 两臂共用的「生效
+      // complexity」消费口径。在 classifyEnabled 判定块外声明（块外升档块/台账
+      // 写入也要读它）。
+      let l2ChainMode: 'race' | 'laya' = 'race';
+      let l2EffectiveComplexity: ValidComplexity | null = null;
+      // 2026-11-15（海总追加）单事实降档：laya/race 共用的「生效 category」——
+      // 降档白名单以 L2 category 为门槛，与 l2EffectiveComplexity 同生命周期。
+      let l2EffectiveCategory: string | null = null;
+      // 升档块内计算（demote 需 L3 结论）、块外台账消费——directTierDecision 同模式。
+      let directSingleFactDemote: { complexity: ValidComplexity | null; demoted: boolean } | null = null;
+      let l2LayaComplexity: 'simple' | 'medium' | 'complex' | null = null;
+      let l2LayaLatencyMs: number | null = null;
+      let l2LayaFallbackApplied = false;
+      let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
+      // L2-chain 影子 race（C3-radical）：laya 主路径起跑同一 tick 火 off，race
+      // promise settle 后 fire-and-forget 写独立 trace（layaTierChain.
+      // settleShadowRaceTrace），turn 路径零等待、零串行。
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. B1（2026-11-05，与引擎侧同构）：旧短指代族 + 宽承接族
@@ -13377,17 +13454,18 @@ if (sessionAgentId !== 'main') {
         // （维度上下文）与**有效档位下限**（0916：nullFallback→strong 的长任务
         // 「继续」保持 strong）。台账读只对接承形态的 prompt 收费。
         // tier-only 继承轮 classification 留 null（不再伪造 'inherited:strong'），
-        // 档位语义由 classifyL1Floor 承载。
-        const continuationLedgerVerdict = isExplicitContinuationShaped(prompt)
+        // 档位语义由 classifyRuleHit.tierFloor 承载。
+        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
         classifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: continuationLedgerVerdict?.classification ?? null,
-          inheritedTier: continuationLedgerVerdict?.tier ?? null,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
+          inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
         if (classifyRuleHit) {
-          classifyL1Floor = classifyRuleHit.tierFloor;
           classification = classifyRuleHit.classification
             ? {
                 category: classifyRuleHit.classification.category,
@@ -13397,19 +13475,23 @@ if (sessionAgentId !== 'main') {
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
             `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `rule=${classifyRuleHit.ruleId} tierFloor=${classifyRuleHit.tierFloor ?? 'none'} took=0ms`,
+            `rule=${classifyRuleHit.ruleId}` +
+            (classifyRuleHit.tierFloor ? ` tierFloor=${classifyRuleHit.tierFloor}` : '') +
+            ' took=0ms',
           );
         } else {
           const classifyStartedAt = Date.now();
-          // Dual-model race (0914 领导评审#2): the fixed classifier must not
-          // be a single point of failure — a 429/slow tail on one leg is
-          // covered by the other. extraBody lets thinking-disable experiments
-          // run without code changes (§十#3).
-          const race = await classifyDirectComplexityRace({
+          // L2-chain（2026-11-16 自 model_router 移植，拍板 P1–P5）：本轮走 race
+          // （旧实现）还是 laya（新实现：Laya 推理 + 单腿兜底）。两条路径共享
+          // race 调用形状，下游消费位根据 D1（B 臂 laya valid 时产出真实
+          // classification）逐位适配。回退 = 一行 env `COWORK_L2_CHAIN=race`。
+          l2ChainMode = resolveL2ChainMode();
+          const historyUserMessages = Array.isArray(request?.historyUserMessages)
+            ? request.historyUserMessages
+            : [];
+          const sharedRaceOptions = {
             prompt,
-            historyUserMessages: Array.isArray(request?.historyUserMessages)
-              ? request.historyUserMessages
-              : [],
+            historyUserMessages,
             port: proxyPort,
             // FIXED classifier model — the direct turn's modelId may follow
             // the user's model pick, but the classifier must not (drift fix
@@ -13428,16 +13510,103 @@ if (sessionAgentId !== 'main') {
             // server-side are chain-replaced instead of erroring every
             // turn — same source the auto-failover candidate filter uses.
             availableModelIds: getAutoFailoverAvailableModelIds(),
-          });
-          classification = race.classification;
-          classifyRaceModel = race.model;
-          classifyTookMs = Date.now() - classifyStartedAt;
-          console.log(
-            `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `took=${classifyTookMs}ms` +
-            (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
-          );
+          };
+          if (l2ChainMode === 'laya') {
+            // ─ L2-chain B 主路径：Laya 推理 + 单腿兜底（不走 race 竞速）──
+            // C3 影子 race：与 Laya 主路径**同一 tick** 火 off，settle 后由
+            // fire-and-forget 回调写独立 trace（零 bounded-await，零 turn
+            // 路径开销）。direct 通道无 runId 概念——退化 sessionId+ts 派生键。
+            if (isL2ShadowRaceEnabled()) {
+              const shadowStartedAtMs = Date.now();
+              settleShadowRaceTrace({
+                promise: classifyDirectComplexityRace(sharedRaceOptions)
+                  .catch((): ClassifyDirectRaceResult | null => null),
+                runId: `direct:${sessionId}:${shadowStartedAtMs}`,
+                sessionId,
+                channel: 'direct',
+                startedAtMs: shadowStartedAtMs,
+              });
+            }
+            const l2 = await classifyDirectByLayaChain({
+              taskText: [
+                `任务：${prompt.trim().slice(0, 2000)}`,
+                // D8 信息面公平——与 race 的 historyUserMessages 同源。
+                ...(historyUserMessages.length > 0
+                  ? [`[历史用户消息] ${historyUserMessages.join(' | ').slice(0, 500)}`]
+                  : []),
+              ].join('\n'),
+              timeoutMs: readL2LayaTimeoutMs(),
+              deps: {
+                runLlmFallback: async () => {
+                  const fallbackStarted = Date.now();
+                  // 单腿兜底：调 classifyDirectComplexityOutcome（race 的单腿版），
+                  // model 由 env 可读（D2 决策，缺省 'ic-model'）。**不走 race**——
+                  // 这是「Laya 失败时回单腿」的最小路径。
+                  const fallbackOutcome = await classifyDirectComplexityOutcome({
+                    ...sharedRaceOptions,
+                    model: readL2LayaFallbackModel(),
+                  });
+                  return {
+                    classification: fallbackOutcome.classification
+                      ? {
+                          category: fallbackOutcome.classification.category,
+                          complexity: fallbackOutcome.classification.complexity,
+                        }
+                      : null,
+                    failure: fallbackOutcome.failure ?? null,
+                    model: readL2LayaFallbackModel(),
+                    latencyMs: Date.now() - fallbackStarted,
+                  };
+                },
+              },
+            });
+            // 2026-11-11（D1 修订）：B 臂**产出真实 classification**——category 是
+            // 动态路由链的第一环（→ directDimension → 维度重排 → 该维度 head 模型）。
+            classification = l2.classification
+              ? {
+                  category: l2.classification.category,
+                  complexity: l2.classification.complexity as DirectClassification['complexity'],
+                }
+              : null;
+            classifyRaceModel = l2.model;
+            classifyRaceFailure = l2.failure;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            l2EffectiveComplexity = l2.complexity;
+            // 单事实降档：laya 臂的 category 同样提到块外（D1 修订后 laya valid
+            // 时 classification 携带真 category——降档白名单的门槛输入）。
+            l2EffectiveCategory = l2.classification?.category ?? null;
+            // L2-chain 的 layaComplexity 只允许三档（simple/medium/complex，
+            // 不含 reasoning——裁决⑫主判把 reasoning 与 complex 合臂处理，
+            // criteria 也只下发作三档）。laya 返回 reasoning 会被
+            // parseLayaTierDecision 容错映到 complex；这里再做一道窄化防御。
+            l2LayaComplexity = l2.source === 'laya' && l2.complexity !== 'reasoning'
+              ? l2.complexity
+              : null;
+            l2LayaLatencyMs = l2.latencyMs;
+            l2LayaFallbackApplied = l2.fallbackApplied;
+            l2LayaFallbackComplexity = l2.fallbackComplexity;
+            console.log(
+              `[CoworkDirect] l2-chain=laya #${requestId} session=${sessionId} ` +
+              `complexity=${l2.complexity ?? 'null'} source=${l2.source} fallback=${l2.fallbackApplied} ` +
+              `took=${classifyTookMs}ms layaLatency=${l2.latencyMs}ms`,
+            );
+          } else {
+            // Dual-model race (0914 领导评审#2): the fixed classifier must not
+            // be a single point of failure — a 429/slow tail on one leg is
+            // covered by the other. extraBody lets thinking-disable experiments
+            // run without code changes (§十#3).
+            const race = await classifyDirectComplexityRace(sharedRaceOptions);
+            classification = race.classification;
+            classifyRaceModel = race.model;
+            classifyRaceFailure = race.failure ?? null;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            console.log(
+              `[CoworkDirect] l2-chain=race #${requestId} session=${sessionId} ` +
+              `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+              `took=${classifyTookMs}ms` +
+              (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
+            );
+          }
         }
       }
       // Step 2: route the direct turn to the strong tier for complex /
@@ -13474,31 +13643,106 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
+      // medium 路由（2026-11-11）：medium 轮在 group=2 主力池内换模型。台账的
+      // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
+      // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
+      let directMediumRouteApplied = false;
       let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited' = 'direct-route';
+      // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
+      // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
+      let directL3Decision: ReturnType<typeof decideL3> | null = null;
+      // B5：合并层结论与方向闸结果同样要进块外的台账写入。
+      let directTierDecision: ReturnType<typeof decideTurnTier> | null = null;
+      let directGateBlocked = false;
+      // B4/F5：申请 strong 但没升成的原因（六枚口径：让统计脚本能区分
+      // 「手选/路由关闭（未参与）」「方向闸/无目标/目标不可用（申请被拦）」）。
+      // 没申请 strong、或升档成功 → null。tierRequested 缺省 = 合并层没跑。
+      let directBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+      // T3 形态 A：legacy 判定在升档块内算、块外台账写入要引用——块外先声明
+      //（null = next 轮 / 升档块没跑，两种语义在台账上都表现为「无 T3 字段」）。
+      let legacyTierDecision: LegacyTierDecision | null = null;
+      // L2-chain：链路 B（laya 主路径）的 effectiveComplexity 来自
+      // classifyDirectByLayaChain 返回的 l2.complexity；race 臂 classification 直接
+      // 提供。本变量统一两臂的「生效 complexity」消费口径，下游所有原本读
+      // `classification?.complexity` 的位置（wantsStrongTier / nullInheritedVerdict /
+      // decideTurnTier）都改用该 effectiveComplexity——避免出现 classification
+      // 恒 null 的 B 臂把所有下游当「null 轮」误记。
+      const effectiveComplexity = l2ChainMode === 'laya' ? l2EffectiveComplexity : (classification?.complexity ?? null);
       if (routeTierEnabled && !userPickedModel) {
-        // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档 ——
+        // Null fallback (0913 §九, same contract as the engine side): a null
+        // verdict is an absence, not a verdict — a long-task-shaped prompt
+        // that timed out takes the conservative strong tier for THIS turn.
+        // Direct is per-turn routing (no pin map), and one-shot long tasks
+        // never reach a retry turn: the conservative upgrade is the only
+        // safety net for the null + long deliverable combination.
+        // 2026-09-23 并集扩展（与 engine 侧同构）：上一轮实际跑的档位同样是
+        // 独立信号 —— 上一轮 strong 的会话在分类器失败时保守继承。
+        // L2-chain：null 触发条件按 effectiveComplexity 判空，B 臂 classification
+        // 恒 null 不会误当 null 轮。
+        const nullInheritedVerdict = !effectiveComplexity && !classifyRuleHit
+          ? readLastRoutingVerdictBySession(sessionId)
+          : null;
+        // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
-        const longTaskShapeHit = isLongTaskShaped(prompt);
-        // ── B4 合并层（2026-11-05，v3 §7.2，与引擎侧同构）────────────────────
-        // 本轮最终档位收敛到 decideTurnTier 一张表（L2 判决 / L1 明确承接下限 /
-        // L3 形态兜底），取代下面的手写并集（原 2026-09-23 继承臂 +
-        // isLightInteractionShaped 否决位已整体拆除 —— 非明确承接的句子即使
-        // 前轮 strong、分类器也失败了，也只得到 undecided 按基线跑；轻问跨话题
-        // 报障（「今天礼拜几」）结构性解决，事故锚见 turnTierDecision.test.ts）。
-        const tierDecision = decideTurnTier({
-          classification,
-          l1TierFloor: classifyL1Floor,
-          l3Hit: longTaskShapeHit,
-          status: classification ? 'valid' : 'failed',
-          emptyInput: !prompt?.trim(),
+        // B3（2026-11-16 自 model_router 移植）：宽词表退役为 legacy 影子，
+        // strict 四规则（l3-strict-four-v1）接任——decideL3 按模式分派。
+        const l3Decision = decideL3(prompt, { legacy: isLongTaskShaped });
+        directL3Decision = l3Decision;
+        const longTaskShapeHit = l3Decision.strong;
+        // 2026-11-15（海总追加）：单事实降档——判档模型把「查一个值」误判 complex
+        // 的客户端止血，详见 demoteSingleFactComplexity 头注释。L1 strong 下限/
+        // L3 高置信在此让位；台账一律消费降档后的值。
+        directSingleFactDemote = demoteSingleFactComplexity({
+          prompt,
+          complexity: effectiveComplexity,
+          category: l2ChainMode === 'laya'
+            ? l2EffectiveCategory
+            : (classification?.category ?? null),
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
         });
-        const wantsStrongTierForTurn = tierDecision.tier === 'strong';
+        const tierDecision = decideTurnTier({
+          prompt,
+          l2Complexity: directSingleFactDemote.complexity,
+          l1RuleHit: !!classifyRuleHit,
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
+          inherited: nullInheritedVerdict,
+        });
+        // ── T3 旁路对比（形态 A，裁决⑥）：direct 通道同构接线 ─────────────
+        // 与引擎侧同一套纪律：legacy 判定只在 legacy/compare 轮计算，输入共用
+        // 本轮分类结果与 null 轮台账读取；era 的 direct 继承臂没有轻交互否决
+        //（era 快照的一字之差锚，见 decideLegacyTurnTier 的 channel 分支）。
+        const routingChainMode = resolveRoutingChainMode();
+        legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
+          ? decideLegacyTurnTier({
+              prompt,
+              // L2-chain：legacy 判定同样消费 effectiveComplexity（与合并层对齐），
+              // B 臂 classification 恒 null 不应让 legacy 把本轮当「分类失败」。
+              l2Complexity: effectiveComplexity,
+              inheritedClassification: nullInheritedVerdict?.classification ?? null,
+              inheritedTier: nullInheritedVerdict?.tier ?? null,
+              channel: 'direct',
+            })
+          : null;
+        // 生效位（裁决⑪）：compare/legacy 轮由 legacy 结论定档；swap 轮由新链
+        //（tierDecision）定档——legacyTierDecision 在 swap 下照算但只作影子记账。
+        const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
+          ? legacyTierDecision.tier === 'strong'
+          : tierDecision.tier === 'strong';
+        directTierDecision = tierDecision;
+        directGateBlocked = wantsStrongTierForTurn
+          && !!strongTierModel
+          && modelId !== strongTierModel
+          && !isStrongTierUpgradeAllowed(modelId, strongTierModel, directDimension, directAvailableModelIds);
+        // B4/F5：申请了 strong 才谈被拦；没申请（L2=medium 等）保持 null。
+        // direct 的目标恒从强链解析（resolveStrongTierModel 已做目录过滤），
+        // 所以没有 unavailable-model 分支；vision-override 也只有引擎侧有。
         if (wantsStrongTierForTurn) {
-          directRouteVia = tierDecision.source === 'l2_decision' ? 'direct-route'
-            : tierDecision.source === 'l1_inherited_tier' ? 'l1-inherited'
-            : tierDecision.source === 'l3_null_protection' ? 'null-fallback'
-            : 'long-task-shape';
+          if (!strongTierModel) directBlockedReason = 'no-target';
+          else if (modelId === strongTierModel) directBlockedReason = 'no-model-change';
+          else if (directGateBlocked) directBlockedReason = 'direction-gate';
         }
         if (
           wantsStrongTierForTurn
@@ -13513,6 +13757,13 @@ if (sessionAgentId !== 'main') {
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
+          // via 取生效方（legacy 轮）的结论；era direct 通道的折算口径不变。
+          const activeVia = legacyTierDecision
+            ? legacyViaForChannel(legacyTierDecision.via, 'direct')
+            : tierSourceToLedgerVia(tierDecision.source);
+          directRouteVia = activeVia === 'engine-route'
+            ? 'direct-route'
+            : activeVia as typeof directRouteVia;
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
               + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`
@@ -13525,6 +13776,72 @@ if (sessionAgentId !== 'main') {
             ` → strong tier ${strongTierModel}` +
             directDimensionTrace,
           );
+        } else if (
+          // ── Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）──
+          // 修复前 medium 轮 `turnModelId` 保持 agent 默认模型、根本不参与选择，
+          // 「按类别动态选模型」在 medium 档缺失（实测 5 个任务 4 个 medium 全跑
+          // 默认 qwen3.7-max）。这里在 group=2 主力池内按维度重排选 head。
+          // 方向闸 `isMediumRouteAllowed` 保证：当前已是强档模型时不降级、
+          // 目标必须在池内、位次只能更靠前。
+          !wantsStrongTierForTurn
+          && isMediumRouteEnabled()
+          && effectiveComplexity === 'medium'
+          && !userPickedModel
+        ) {
+          const mediumPool = getMediumPoolModelIds();
+          if (mediumPool.length > 0) {
+            const mediumTarget = resolveMediumTierModel(
+              mediumPool,
+              directAvailableModelIds,
+              directDimension,
+            );
+            if (
+              mediumTarget
+              && mediumTarget !== turnModelId
+              && isMediumRouteAllowed(
+                turnModelId,
+                mediumTarget,
+                mediumPool,
+                directDimension,
+                directAvailableModelIds,
+              )
+            ) {
+              const mediumFrom = turnModelId;
+              turnModelId = mediumTarget;
+              directMediumRouteApplied = true;
+              console.log(
+                `[CoworkDirect] medium-route #${requestId} session=${sessionId} ` +
+                `${mediumFrom || '(default)'} → ${mediumTarget}` +
+                (directDimension && directDimension !== 'general'
+                  ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
+                    + ` target=${describeModelDimensionScore(mediumTarget, directDimension)}`
+                  : ' dim=general(链序)'),
+              );
+            }
+          }
+        } else if (
+          // ── Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）──
+          // 修复前 simple 轮（含打招呼 rule=greeting 腿）turnModelId 保持 agent
+          // 默认模型 —— 而后端目录 isDefaultText=1 落在 qwen3.7-max（group3 旗舰）
+          // 时，最轻的寒暄跑最贵的档（2026-11-12 测试机与 dev 双复现；后端已确认
+          // 默认模型不会改）。与 medium 路由同结构、同一个门：strong 决不让位、
+          // 手选模型（userPickedModel）一律豁免；COWORK_SIMPLE_ROUTE=0 可整体
+          // 回退。目标恒取 group=1 综合分 head（resolveSimpleBaselineModel 已做
+          // 目录过滤与 honest-error 空串），目标与当前相同则不换。
+          !wantsStrongTierForTurn
+          && isSimpleRouteEnabled()
+          && effectiveComplexity === 'simple'
+          && !userPickedModel
+        ) {
+          const simpleTarget = resolveSimpleBaselineModel(directAvailableModelIds);
+          if (simpleTarget && simpleTarget !== turnModelId) {
+            console.log(
+              `[CoworkDirect] simple-route #${requestId} session=${sessionId} ` +
+              `${turnModelId || '(default)'} → ${simpleTarget}` +
+              (classifyRuleHit ? ` rule=${classifyRuleHit.ruleId}` : ''),
+            );
+            turnModelId = simpleTarget;
+          }
         }
       }
       // Routing ledger W1 (direct channel, 0913 decision A): success and null
@@ -13537,6 +13854,14 @@ if (sessionAgentId !== 'main') {
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
           ? [{ ts: new Date().toISOString(), from: modelId, to: strongTierModel, via: directRouteVia }]
           : undefined;
+        // C3-radical：不再做 bounded-await——shadow race 数据由独立 trace 文件
+        // （getNativeTraceDir()/l2-shadow-race.jsonl）承载；本分 append 即刻完成，
+        // turn 路径零影子开销。
+        // 2026-11-15 单事实降档：台账 result 一律反映降档后的生效 complexity
+        //（race 臂同 laya 臂——demote 动作在升档块内，块未跑时回落原值）。
+        const complexityForLedger = directSingleFactDemote
+          ? directSingleFactDemote.complexity
+          : effectiveComplexity;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),
           sessionId,
@@ -13548,14 +13873,24 @@ if (sessionAgentId !== 'main') {
               : [prompt],
           },
           result: classification
-            ? { category: classification.category, complexity: classification.complexity }
-            : null,
+            ? {
+                category: classification.category,
+                complexity: complexityForLedger ?? classification.complexity,
+              }
+            : complexityForLedger
+              // L2-chain（D1 修订）：laya 臂 valid 时产出真实 classification；
+              // 仅当 classification 为 null 而 effectiveComplexity 有效（兜底腿
+              // 判出但未透传为 classification 的形态）时用哨兵 category 记账，
+              // 与「分类失败 = result=null」语义分开。
+              ? { category: 'laya-tier-chain', complexity: complexityForLedger }
+              : null,
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
           dimension: directDimension ?? undefined,
-          // B1：规则命中轮 tier-only 继承时 result 为 null，但没发模型请求、
-          // 没有 nullReason 可归因（stats 靠 ruleId 识别规则行），照旧记 null。
-          nullReason: classifyRuleHit
+          // L2-chain：按生效 complexity（effectiveComplexity）判本行
+          // result 是否 null——race 臂等价于 classification；laya 臂
+          // classification 恒 null，必须用 effectiveComplexity。
+          nullReason: classifyRuleHit || complexityForLedger !== null
             ? null
             : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
@@ -13565,7 +13900,82 @@ if (sessionAgentId !== 'main') {
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,
-          ruleId: classifyRuleHit?.ruleId,
+          ruleId: classifyRuleHit?.ruleId
+            // 2026-11-15 单事实降档：L1 未命中的降档轮在此露出可排查标记。
+            ?? (directSingleFactDemote?.demoted ? SINGLE_FACT_DEMOTE_RULE_ID : undefined),
+          l3RuleId: directL3Decision?.ruleId ?? undefined,
+          l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
+          l3Mode: directL3Decision?.mode,
+          // L2-chain 台账字段：链路 B 一轮写全；race 臂 / rule 命中轮均缺省
+          //（不写 l2Chain='race'——保留旧行形态，让「链路 B 启用前」与
+          // 「race arm」仍可在统计端区分）。
+          ...(l2ChainMode === 'laya' && !classifyRuleHit ? {
+            l2Chain: 'laya' as const,
+            layaComplexity: l2LayaComplexity,
+            layaLatencyMs: l2LayaLatencyMs,
+            layaFallbackApplied: l2LayaFallbackApplied,
+            layaFallbackComplexity: l2LayaFallbackComplexity,
+            // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
+            // 台账不写 shadowRace* 字段，避免与 trace 文件双源歧义。
+            // P0 修正：routingPolicyVersion 不覆写——B 臂行语义版本仍是
+            // l1-l3-v3（判档合并层未变），实验轴标签由 l2Chain='laya' 独担。
+          } : {}),
+          // P1-03（2026-11-13 审计）：启动门只看「合并层是否真的跑了」的
+          // 两个产物（directTierDecision / directL3Decision）；compare/legacy
+          // 形态下两者照算非 null，原 tier 组照写——行为对既有形态零变化。
+          ...(directTierDecision && directL3Decision
+            ? {
+                ...buildTierLedgerFields({
+                  decision: directTierDecision,
+                  l1RuleHit: !!classifyRuleHit,
+                  l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+                  // L2-chain：hasClassification 用的是「本行是否拿到了有效
+                  // complexity」，不是 classification 对象本身。
+                  hasClassification: effectiveComplexity !== null,
+                  l2Failure: classifyRaceFailure,
+                  pluginIssue: classification?.pluginIssue ?? null,
+                  l3: directL3Decision,
+                  l3Evidence: directL3Decision,
+                  upgradeApplied: directRouteUpgraded,
+                  directionGateBlocked: directGateBlocked,
+                  hasUpgradeTarget: !!strongTierModel,
+                }),
+                // B4/F5：被拦原因按本通道的六枚口径展开。direct 没有 vision
+                // 抢占（枚举在引擎侧才有），升档成功 → null。
+                upgradeBlockedReason: directRouteUpgraded ? null : directBlockedReason,
+                // B4/F5：实际执行模型的档位 —— 与 tier（申请侧旧字段）分开。
+                // medium 路由换到的模型可能恰好在 strong 链上（glm-5.1），
+                // 显式写 'medium'，避免按名字反查把 default 轮误记成 strong。
+                tierEffective: resolveTierEffective(turnModelId, directMediumRouteApplied),
+                // B5 补口（缺陷 1）：direct 轮的模型恒经 resolveDirectModel 解析
+                //（手选/会话 override → agent 默认），升档时 turnModelId 已是目标、
+                // 未升时即基线——它就是实际执行模型，直接落 effectiveModel。
+                effectiveModel: turnModelId || null,
+                // B5 补口（缺陷 2）：L1 规则 id 独立成字段（与引擎侧同口径）。
+                l1RuleId: classifyRuleHit?.ruleId,
+                // B5 补口（缺陷 3）：继承来源，ruleHit 未命中时缺省。
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
+                // T3（compare 双判记账）：与引擎写入点同构。
+                ...(legacyTierDecision && directTierDecision ? {
+                  legacyTier: legacyTierDecision.tier,
+                  nextTier: directTierDecision.tier,
+                  nextTierSource: directTierDecision.source,
+                  chainDivergent: legacyTierDecision.tier !== directTierDecision.tier,
+                  chainDivergence: legacyTierDecision.tier === directTierDecision.tier
+                    ? null
+                    : (legacyTierDecision.tier === 'strong' ? 'legacy-only-strong' : 'next-only-strong'),
+                } : {}),
+              }
+            : {
+                // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。
+                // 分类器轮仍要记账，tierRequested 保持缺省（=「合并层未参与」），
+                // 不伪造申请值。
+                upgradeBlockedReason: userPickedModel ? 'manual-selection' as const : 'disabled-route' as const,
+                tierEffective: resolveTierEffective(turnModelId),
+                effectiveModel: turnModelId || null,
+                l1RuleId: classifyRuleHit?.ruleId,
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
+              }),
           upgradeTrail: ledgerUpgrade,
         });
       }
@@ -19462,6 +19872,64 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log(`[Migration] User data migration result: ${result.status}`);
   };
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Test 包 laya 全量 bootstrap（2026-11-16 自 model_router 16c2eaf5 移植）：
+  // test profile 双击即用——env 全套注入 + 包内烘焙 key，零启动器、零外部密钥。
+  //   · key：包内 Resources/laya-test/New_api_key.txt（extraResources 随
+  //     test 构建烤入，prod 构建不烤）。缺 key / 非 test profile 时本函数不注入
+  //     任何键值——不开半条链（honest-error）。
+  //   · dev（profile=dev）与其它环境零影响，实验台环境变量优先级不变
+  //     （setDefault 只补缺省，不覆盖显式注入）。
+  // ─────────────────────────────────────────────────────────────────────────
+  const LAYA_TEST_ENDPOINT = 'https://model-api-test.maas.com.cn/v1/systemone';
+  const LAYA_TEST_MODEL = 'xjyh-jev-1.1';
+  const LAYA_TEST_KEY_FILE = path.join(process.resourcesPath ?? '', 'laya-test', 'New_api_key.txt');
+
+  const readBundledLayaTestApiKey = (): string => {
+    if (!app.isPackaged || !process.resourcesPath) return '';
+    try {
+      return fs.readFileSync(LAYA_TEST_KEY_FILE, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const applyTestLayaDefaults = (): void => {
+    if (APP_PROFILE !== 'test') return;
+    const setDefault = (key: string, value: string): void => {
+      if (!process.env[key]) process.env[key] = value;
+    };
+    const bundledKey = readBundledLayaTestApiKey();
+    if (bundledKey) {
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', bundledKey);
+      setDefault('COWORK_L2_LAYA_API_KEY', bundledKey);
+    }
+    setDefault('COWORK_ROUTING_CHAIN', 'next');
+    setDefault('COWORK_L3_MODE', 'strict');
+    setDefault('COWORK_L2_CHAIN', 'laya');
+    setDefault('COWORK_L2_SHADOW_RACE', '0');
+    setDefault('COWORK_L2_LAYA_TIMEOUT_MS', '2000');
+    setDefault('COWORK_L2_LAYA_FALLBACK_MODEL', 'ic-model');
+    setDefault('COWORK_L2_LAYA_ENDPOINT', LAYA_TEST_ENDPOINT);
+    setDefault('COWORK_L2_LAYA_MODEL', LAYA_TEST_MODEL);
+    setDefault('NEXTWORK_LAYA_ACTIVE_ENABLED', '1');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODE', 'active');
+    setDefault('NEXTWORK_LAYA_ACTIVE_SCOPE', 'all');
+    setDefault('NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_MARGIN', '0.10');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS', '900');
+    setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', LAYA_TEST_ENDPOINT);
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODEL', LAYA_TEST_MODEL);
+    // 双击图标也写 trace（观测与启动器一致）；缺 key 时 Stage2 gate 仍会后端证伪，
+    // 但判档/路由链已可用。
+    setDefault('LAYA_NATIVE_TRACE_ENABLED', '1');
+    console.log(
+      `[LayaTestDefaults] test-profile env applied (bundled key=${bundledKey ? 'ok' : 'MISSING — laya calls disabled until key present'},`
+      + ' chain=laya no-shadow-race, stage2=full-active, routing=next/strict)',
+    );
+  };
+
   const initApp = async () => {
     const profiler = new StartupProfiler();
 
@@ -19470,6 +19938,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     await app.whenReady();
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
+    // 2026-11-13：test 包的 laya 全量默认要赶在任何一轮对话 / cron / 判档读
+    // 环境变量之前注入——放 whenReady 后第一拍。
+    applyTestLayaDefaults();
 
     // 注入意图路由的评分目录（2026-11-09 评分/队列动态化）：intentModelRouting
     // 的维度分/综合分与 coworkAutoFailover 的动态候选链都从这里惰性读取
