@@ -6772,6 +6772,129 @@ test('terminal chat event from a synthetic steer runId does not settle the activ
   }
 });
 
+// 2026-11-12 会话 4e068519 现场（Windows，qwen3.6-plus，考勤月度查询）：引擎
+// tool 事件只在 phase=start 携带 args，result 恒为 undefined —— 同参数重发闸
+// （handleIdenticalToolCallRepeat）在 result 上拿 undefined 算签名，同名的每个
+// 结果签名全相同。10 个不同 workDate 的并行考勤查询被数成「byte-identical
+// 重发 8 次」误触 steer（tool_call 包装层 + dingtalk_call 内层两路各一条），
+// 注入的 steer 又让引擎把后续两批调用全部按「Skipped due to queued user
+// message.」跳过，跳过结果继续喂计数涨破 20 的停闸，自愈重试把上下文滚到
+// 233KB 后死在上游 403（预扣费超余额）。修复三件套都要守住：
+//   ① result 事件拿不到真实 args（无 start、无缓存）→ 重发闸不计数（旧 bug
+//      的直接形态，修复前第 8 条就误触 steer）；
+//   ② start 缓存 + result 回填后，一批不同参数的同名调用永不聚成同一签名；
+//   ③ 真·同参数重发（每次全新 toolCallId、参数逐字节相同）照常在 8 次触发
+//      steer —— 闸门本身不能被修废。
+test('identical tool call repeat gate needs real args: result events without them never count, distinct args never collide, true repeats still steer', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '查询下我10月份考勤打卡超过20点的，有几天', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  // steer 走 requireGatewayClient().request('chat.send', ...)：拦截它即可断言
+  // 重发闸有没有开火（idempotencyKey 前缀 tool-repeat- 是该闸的专属形态）。
+  const requestSpy = vi.fn(async () => ({ runId: 'steer-injected' }));
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request: requestSpy };
+
+  session.status = 'running';
+  const turn = createActiveTurn(session.id, sessionKey, 'run-kaoqin-4e068519');
+  // createActiveTurn 不带重发闸计数字段（undefined+1=NaN 会绕开阈值比较），
+  // 显式补零让 ①②③ 的计数行为确定。
+  Object.assign(turn, {
+    lastToolFailureCount: 0,
+    lastToolArgsFailureCount: 0,
+    lastToolArgsRepeatCount: 0,
+  });
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set('run-kaoqin-4e068519', session.id);
+
+  const attendanceCall = (workDate: number) => ({
+    args: {
+      server: '72c8e63fa17cae0ea5bf507e2594d56c7b286122a747a9a28d4c30ac430cc774',
+      tool: 'get_user_attendance_record',
+      args: { userId: '060600286821508330', workDate },
+    },
+    id: 'dingtalk-mcp-gateway__dingtalk_call',
+  });
+
+  // 事件 seq 必须对同一 runId 全局单调（handleAgentEvent 的去重闸按
+  // lastSeq 比较），这里用一个递增计数器统一发号。
+  let eventSeq = 0;
+  const nextSeq = () => ++eventSeq;
+
+  // ① 旧 bug 直接复现：12 条只有 result 的事件（引擎跳过场景 / 迟到回放的
+  //    形态），事件上没有 args、也没有 start 缓存可回填。
+  for (let i = 0; i < 12; i++) {
+    adapter.handleAgentEvent({
+      runId: 'run-kaoqin-4e068519',
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId: `result-only-${i}`,
+        phase: 'result',
+        name: 'tool_call',
+        result: 'Skipped due to queued user message.',
+      },
+    }, nextSeq());
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(requestSpy.mock.calls.filter(call => String(call[1]?.idempotencyKey ?? '').startsWith('tool-repeat-'))).toHaveLength(0);
+
+  // ② 现场形态：10 组 start+result，同名 tool_call、参数各不相同（workDate
+  //    逐日递增）。start 已缓存真实 args，result 回填后签名互不相同。
+  for (let i = 0; i < 10; i++) {
+    const workDate = 1790784000000 + i * 86400000;
+    adapter.handleAgentEvent({
+      runId: 'run-kaoqin-4e068519',
+      sessionKey,
+      stream: 'tool',
+      data: { toolCallId: `batch-distinct-${i}`, phase: 'start', name: 'tool_call', args: attendanceCall(workDate) },
+    }, nextSeq());
+    adapter.handleAgentEvent({
+      runId: 'run-kaoqin-4e068519',
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId: `batch-distinct-${i}`,
+        phase: 'result',
+        name: 'tool_call',
+        result: `{"result":{"recordList":[],"isRest":${i % 2 === 0}}}`,
+      },
+    }, nextSeq());
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(requestSpy.mock.calls.filter(call => String(call[1]?.idempotencyKey ?? '').startsWith('tool-repeat-'))).toHaveLength(0);
+
+  // ③ 正向对照：9 组 start+result，参数逐字节相同、toolCallId 全新 —— 这是
+  //    闸门本要抓的真重发，第 8 条必须照常开火（修的是判据来源，不是拆闸）。
+  for (let i = 0; i < 9; i++) {
+    adapter.handleAgentEvent({
+      runId: 'run-kaoqin-4e068519',
+      sessionKey,
+      stream: 'tool',
+      data: { toolCallId: `replay-same-${i}`, phase: 'start', name: 'tool_call', args: attendanceCall(1791648000000) },
+    }, nextSeq());
+    adapter.handleAgentEvent({
+      runId: 'run-kaoqin-4e068519',
+      sessionKey,
+      stream: 'tool',
+      data: {
+        toolCallId: `replay-same-${i}`,
+        phase: 'result',
+        name: 'tool_call',
+        result: '{"result":{"recordList":[]}}',
+      },
+    }, nextSeq());
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  const steerCalls = requestSpy.mock.calls.filter(call => String(call[1]?.idempotencyKey ?? '').startsWith('tool-repeat-'));
+  expect(steerCalls).toHaveLength(1);
+  expect(steerCalls[0][1]?.queueMode).toBe('steer');
+});
+
 test('chat error replaces generic LLM failure using safe OpenClaw metadata', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },

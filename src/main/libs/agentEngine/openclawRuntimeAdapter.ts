@@ -206,13 +206,18 @@ import {
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
   isAutoFailoverEnabled,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
   isRetiredServerModelText,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
   resolveVisionCapableModel,
@@ -248,19 +253,36 @@ import {
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
+  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
+  type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './directCoworkClassify';
+import type { ValidComplexity } from './directCoworkClassifyContract';
 import {
-  isExplicitContinuationShaped,
+  type ClassificationRuleHit,
   isLongTaskShaped,
-  type L1Decision,
+  isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
+import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
+import {
+  decideLegacyTurnTier,
+  LEGACY_COMPUTE_MODES,
+  LEGACY_LIVE_MODES,
+  resolveRoutingChainMode,
+} from './directCoworkLegacyTier';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -268,6 +290,16 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  type L2ChainResult,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+  shouldAttachHistoryForCoref,
+} from './layaTierChain';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -303,6 +335,8 @@ import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   readLastRoutingVerdictBySession,
+  resolveTierEffective,
+  type RoutingLedgerEntry,
 } from './routingLedger';
 import {
   buildSubagentChildHistorySyncPlan,
@@ -341,7 +375,8 @@ import {
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
-import { decideTurnTier } from './turnTierDecision';
+// （2026-11-16 自 model_router 移植）旧 turnTierDecision 的 decideTurnTier 已由
+// directCoworkTierDecision 进化版接任（B4 合并层 + 单事实降档），此 import 移除。
 import {
   buildTurnToolSurfaceDiagnostic,
   isChatSendToolsAllowForwardingEnabled,
@@ -1448,6 +1483,18 @@ type ActiveTurn = {
   sawNonTextContentBlocks: boolean;
   textStreamMode: TextStreamMode;
   toolUseMessageIdByToolCallId: Map<string, string>;
+  /**
+   * 每个 toolCallId 的真实 args，phase=start 时缓存。引擎 tool 事件只在
+   * start 相位携带 args（result/update 恒为 undefined；gateway bundle 构造
+   * 处：`args:o==="start"?r.args:void 0`），而同参数重发闸
+   * （handleIdenticalToolCallRepeat）恰恰在 result 上取 args —— 不缓存的话
+   * 它拿 undefined 算签名，同名的每个结果签名全相同，一批不同参数的并行调用
+   * 会被误判成「byte-identical 重发」（2026-11-12 会话 4e068519 现场：10 个
+   * 不同 workDate 的考勤查询被数成 8 连重发误触 steer，注入的 steer 又让引擎
+   * 把后续两批调用全部按 steering 跳过）。result 时经 resolveToolEventArgs
+   * 回填；回填不到时重发闸不计数（宁可漏报，见该闸内的守卫注释）。
+   */
+  toolArgsByToolCallId?: Map<string, unknown>;
   /**
    * 参数还在流式生成中（phase: input_delta）的工具调用 id。这些 id 已有
    * 占位 tool_use 消息在屏幕上（带实时 +N/-N），真正的 start 事件到来时
@@ -10143,6 +10190,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       sawNonTextContentBlocks: false,
       textStreamMode: 'unknown',
       toolUseMessageIdByToolCallId: new Map(),
+      toolArgsByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
@@ -12631,7 +12679,13 @@ this.logAssistantModelLabel(
     if (!sessionKey) throw new Error(`turn missing sessionKey for session ${sessionId}`);
     const history = await client.request<{ messages?: Array<{ runId?: string }> }>(
       OpenClawGatewayMethod.ChatHistory,
-      { key: sessionKey, limit: 50 },
+      // 2026-11-16 修复：这里此前误发 `{ key: sessionKey }`，网关 schema 只认
+      // `sessionKey`（必须属性）——每次对账都被 INVALID_REQUEST 拒回，被
+      // replayHeldChatSends 当成「run 状态未知」按保守策略放弃重发。而 chat.send
+      // 被断线吞掉的那轮消息其实从未送达引擎，防重复闸就此变成吞消息闸，
+      // 轮次挂到 1 小时 agent 超时（客户现场 18m57s 截图即此形态）。
+      // 同文件其余 11 处 chat.history 调用全部用 `sessionKey`，唯独此处笔误。
+      { sessionKey, limit: 50 },
       { timeoutMs: 30_000 },
     );
     const found = (history?.messages ?? []).some((m) => m?.runId === runId);
@@ -17158,6 +17212,13 @@ this.logAssistantModelLabel(
     }
     if (phase !== 'start' && phase !== 'update' && phase !== 'result') return;
 
+    // start 是唯一携带 args 的相位；缓存下来供 result 时的同参数重发闸回填
+    // （见 ActiveTurn.toolArgsByToolCallId 注释）。result 拿不到也不在此造数
+    // —— 重发闸对 undefined 的处理是「无判据、不计数」。
+    if (phase === 'start' && data.args !== undefined && data.args !== null) {
+      (turn.toolArgsByToolCallId ??= new Map()).set(toolCallId, data.args);
+    }
+
     if (phase === 'start' && isGeneratedSkillCatalogRead(toolNameRaw, data.args)) {
       turn.generatedSkillCatalogReadToolCallIds.add(toolCallId);
       return;
@@ -17381,7 +17442,7 @@ this.logAssistantModelLabel(
         turn,
         toolCallId,
         toolNameRaw,
-        data.args,
+        this.resolveToolEventArgs(turn, toolCallId, data.args),
         data.result,
         finalContent,
         isError,
@@ -17608,6 +17669,18 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * result 相位取真实 args：事件自带优先（未来引擎若改为 result 也携带，
+   * 此处自动跟随），缺了回 start 时缓存的值（`toolArgsByToolCallId`）。
+   * 两条都没有时返回 undefined —— 调用方（同参数重发闸）以 undefined 为
+   * 「无判据、不计数」的信号：undefined 的签名是常量，把它当判据必然把
+   * 一批同名不同参的调用误判成重发。
+   */
+  private resolveToolEventArgs(turn: ActiveTurn, toolCallId: string, eventArgs: unknown): unknown {
+    if (eventArgs !== undefined && eventArgs !== null) return eventArgs;
+    return turn.toolArgsByToolCallId?.get(toolCallId);
+  }
+
+  /**
    * 处置「同一个调用被原样重发」—— 与 `recordToolFailure` 的根本区别是**成功也算**
    *（判据与来由见 `ActiveTurn.lastToolArgsRepeatSignature` 那段注释）。
    * 返回值 = 这一轮是不是已经因为原样重发被停掉了，调用方据此决定还落不落这条结果。
@@ -17635,6 +17708,17 @@ this.logAssistantModelLabel(
     args: unknown,
     resultText: string,
   ): boolean {
+    // 2026-11-12 会话 4e068519 定案：引擎 tool 事件只在 phase=start 携带 args，
+    // result 恒不带 —— 修复前这里在 result 上拿 undefined 算签名，同名的每个
+    // 结果签名全相同：10 个不同 workDate 的并行考勤查询被数成「byte-identical
+    // 重发 8 次」误触 steer，注入的 steer 又让引擎把后续两批调用全部按
+    // 「Skipped due to queued user message.」跳过，跳过结果继续喂计数涨破 20
+    // 的停闸。拿不到真实参数就没有同参数判据：一律不计数。宁可漏报 —— 真
+    // 重发还有引擎 no-progress（30 次同结果）与上游重复检测两道兜底；误报的
+    // 代价是整轮被搅死，本单即现场。
+    if (args === undefined || args === null) {
+      return false;
+    }
     const argsSignature = buildToolArgsSignature(toolNameRaw, args);
     turn.lastToolArgsRepeatCount =
       turn.lastToolArgsRepeatSignature === argsSignature ? turn.lastToolArgsRepeatCount + 1 : 1;
@@ -23131,6 +23215,7 @@ this.logAssistantModelLabel(
       sawNonTextContentBlocks: false,
       textStreamMode: 'unknown',
       toolUseMessageIdByToolCallId: new Map(),
+      toolArgsByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
       toolResultFinalizedToolCallIds: new Set(),
