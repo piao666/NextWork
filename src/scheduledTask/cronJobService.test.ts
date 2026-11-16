@@ -1,6 +1,10 @@
 import BetterSqlite3 from 'better-sqlite3';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
+import {
+  readAutoFallbackLedger,
+  writeAutoFallbackLedger,
+} from './cronAutoFallbackLedger';
 import { listDroppedRuns, writeDroppedRun } from './droppedRunLedger';
 
 vi.mock('electron', () => ({
@@ -2114,6 +2118,277 @@ describe('CronJobService BUG-004 timeout auto retry', () => {
 
     expect(hook).not.toHaveBeenCalled();
     service.stopPolling();
+  });
+});
+
+// ── Auto 兜底（2026-11-16，用户拍板口径）────────────────────────────────────
+// 连续失败 1-2-3 次原模型照跑；第 3 次失败后切 Auto（引擎 payload.model 清空、
+// 原模型记 kv 台账）；成功恢复原模型并清台账；6 连败把开关拨到关闭。
+// 计数器 = 引擎 job.state.consecutiveErrors（这里 mock 直供）。
+describe('CronJobService auto model fallback (2026-11-16)', () => {
+  function makeFallbackDb() {
+    const db = new BetterSqlite3(':memory:');
+    db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)');
+    return db;
+  }
+
+  /**
+   * 可变 job + 引擎侧语义 mock：cron.update 应用 patch（payload 字段级 merge：
+   * model=null = 删除），返回更新后的 job。这样 engage（发 model:''）之后下一轮
+   * cron.list 读到的 job 自然「没钉模型」，与引擎行为一致。
+   */
+  function makeFallbackHarness(options: {
+    job: ReturnType<typeof makeGatewayJob>;
+    onAutoFallbackEngaged?: (info: { jobId: string; errorCount: number }) => void;
+    onAutoFallbackExhausted?: (info: { jobId: string; errorCount: number }) => void;
+  }) {
+    let job = options.job;
+    const db = makeFallbackDb();
+    const cronUpdatePatches: Array<Record<string, unknown>> = [];
+    const request = vi.fn(async <T>(method: string, params?: unknown) => {
+      if (method === 'cron.list') {
+        return { jobs: [job] } as T;
+      }
+      if (method === 'cron.update') {
+        const { patch } = (params ?? {}) as { patch?: Record<string, unknown> };
+        cronUpdatePatches.push(patch ?? {});
+        if (patch) {
+          if (patch.enabled !== undefined) job = { ...job, enabled: patch.enabled as boolean };
+          const payloadPatch = patch.payload as
+            | { model?: string | null; message?: string }
+            | undefined;
+          if (payloadPatch) {
+            const nextPayload: Record<string, unknown> = { ...(job.payload as Record<string, unknown>) };
+            if ('model' in payloadPatch) {
+              if (payloadPatch.model === null || payloadPatch.model === undefined) {
+                delete nextPayload.model;
+              } else {
+                nextPayload.model = payloadPatch.model;
+              }
+            }
+            if (typeof payloadPatch.message === 'string' && payloadPatch.message) {
+              nextPayload.message = payloadPatch.message;
+            }
+            job = { ...job, payload: nextPayload };
+          }
+        }
+        return { ...job } as T;
+      }
+      if (method === 'cron.runs') {
+        return { entries: [], total: 0 } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      getLedgerDb: () => db,
+      onAutoFallbackEngaged: options.onAutoFallbackEngaged,
+      onAutoFallbackExhausted: options.onAutoFallbackExhausted,
+    });
+    const setJob = (next: ReturnType<typeof makeGatewayJob>) => {
+      job = next;
+    };
+    const currentState = () => job.state as Record<string, unknown>;
+    return { service, db, request, cronUpdatePatches, setJob, currentState };
+  }
+
+  const failureState = (consecutiveErrors: number, runAtMs: number) => ({
+    lastRunAtMs: runAtMs,
+    lastRunStatus: GatewayStatus.Error,
+    lastError: 'LLM request failed: provider rejected the request schema or tool payload.',
+    lastDurationMs: 30_000,
+    consecutiveErrors,
+  });
+
+  const successState = (runAtMs: number) => ({
+    lastRunAtMs: runAtMs,
+    lastRunStatus: GatewayStatus.Ok,
+    lastDurationMs: 30_000,
+    consecutiveErrors: 0,
+  });
+
+  function makeFallbackJob(): ReturnType<typeof makeGatewayJob> {
+    return makeGatewayJob({
+      id: 'job-af1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report', model: 'lobsterai-server/qwen3.6-plus' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok, consecutiveErrors: 0 },
+    });
+  }
+
+  test('第 1-2 次失败不切 Auto（原模型照跑，无任何 cron.update）', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, request, setJob } = makeFallbackHarness({ job, onAutoFallbackEngaged: engaged });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    for (const [round, errors] of [[2, 1], [3, 2]] as const) {
+      setJob({ ...job, state: failureState(errors, round) } as typeof job);
+      service.notifyGatewayReady();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+
+    expect(request).not.toHaveBeenCalledWith('cron.update', expect.anything());
+    expect(engaged).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('第 3 次失败 → 切 Auto：payload.model 置空、台账记录原模型、钩子响一次', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() => expect(engaged).toHaveBeenCalledTimes(1));
+    expect(engaged).toHaveBeenCalledWith({ jobId: 'job-af1', errorCount: 3 });
+    // 切 Auto 的 patch：model 走 `'' → null`（引擎语义：删除 = 不钉模型）。
+    expect(cronUpdatePatches.length).toBeGreaterThanOrEqual(1);
+    const payloadPatch = cronUpdatePatches[0].payload as { model?: string | null };
+    expect(payloadPatch.model).toBeNull();
+    // 台账记下原模型（成功恢复 + 显示回填的依据）。
+    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+    });
+    service.stopPolling();
+  });
+
+  test('Auto 阶段成功一跳 → 恢复原模型并清台账（下次失败从 1-2-3 重新数）', async () => {
+    const job = makeFallbackJob();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({ job });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 第 3 次失败 → 切 Auto。
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
+    );
+    // Auto 轮跑成（引擎已清 consecutiveErrors）→ 恢复原模型。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: successState(3),
+    } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch =>
+        (patch.payload as { model?: string | null } | undefined)?.model
+        === 'lobsterai-server/qwen3.6-plus',
+      )).toBe(true),
+    );
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    service.stopPolling();
+  });
+
+  test('6 连败 → 任务开关拨到关闭 + 恢复原模型 + 清台账 + 钩子响一次', async () => {
+    const job = makeFallbackJob();
+    const exhausted = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackExhausted: exhausted,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 先走完第 3 次失败（切 Auto，mock 引擎已把 model 删掉）。
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
+    );
+    // Auto 阶段连败到 6（payload.model 已空 = Auto 中）。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: failureState(6, 3),
+    } as typeof job);
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() => expect(exhausted).toHaveBeenCalledTimes(1));
+    expect(exhausted).toHaveBeenCalledWith({ jobId: 'job-af1', errorCount: 6 });
+    // 关闭 patch：enabled=false + 恢复原模型。
+    const disablePatch = cronUpdatePatches.find(patch => patch.enabled === false);
+    expect(disablePatch).toBeDefined();
+    expect((disablePatch!.payload as { model?: string | null }).model)
+      .toBe('lobsterai-server/qwen3.6-plus');
+    // 台账清干净：关闭后列表/表单显示的模型就是恢复回去的原模型本身。
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    service.stopPolling();
+  });
+
+  test('读侧回填：Auto 阶段 getJob/listJobs 的 task 带原模型（「原来叫什么还是什么」）', async () => {
+    const job = makeFallbackJob();
+    const { service, db, setJob } = makeFallbackHarness({ job });
+
+    // 预置台账（Auto 阶段）+ job 的 payload.model 已空。
+    writeAutoFallbackLedger(db, {
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      engagedAtMs: Date.now(),
+    });
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+    } as typeof job);
+
+    const task = await service.getJob('job-af1');
+    expect(task?.autoFallbackOriginalModel).toBe('lobsterai-server/qwen3.6-plus');
+    // payload.model 本体仍为空（引擎状态如实，Auto 只是切换机制）。
+    expect(task?.payload.kind === 'agentTurn' && (task.payload.model ?? '')).toBe('');
+
+    const tasks = await service.listJobs();
+    expect(tasks.find(t => t.id === 'job-af1')?.autoFallbackOriginalModel)
+      .toBe('lobsterai-server/qwen3.6-plus');
+  });
+
+  test('不在 Auto 阶段的任务不回填（正常钉模型 = 原样）', async () => {
+    const job = makeFallbackJob();
+    const { service, db } = makeFallbackHarness({ job });
+
+    // 不写台账，job 钉着模型。
+    const task = await service.getJob('job-af1');
+    expect(task?.autoFallbackOriginalModel).toBeUndefined();
+    expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+  });
+
+  test('用户显式改模型（updateJob 非空 model）→ 清台账（用户接管）', async () => {
+    const job = makeFallbackJob();
+    const { service, db } = makeFallbackHarness({ job });
+
+    writeAutoFallbackLedger(db, {
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      engagedAtMs: Date.now(),
+    });
+    await service.updateJob('job-af1', {
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report', model: 'deepseek-v4-pro-0813' },
+    });
+
+    expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+  });
+
+  test('首轮 poll 看到的历史 6 连败不追溯（启动前已失败，禁用动作不发起）', async () => {
+    const jobSix = {
+      ...makeFallbackJob(),
+      state: failureState(6, 2),
+    } as ReturnType<typeof makeGatewayJob>;
+    const exhausted = vi.fn();
+    const harness = makeFallbackHarness({ job: jobSix, onAutoFallbackExhausted: exhausted });
+    harness.service.startPolling();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(exhausted).not.toHaveBeenCalled();
+    harness.service.stopPolling();
   });
 });
 

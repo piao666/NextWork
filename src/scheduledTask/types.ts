@@ -59,6 +59,16 @@ export interface TaskState {
    * 「引擎自动停用」与「用户手动暂停」。
    */
   autoDisabled?: boolean;
+  /**
+   * 同一 IM 投递会话上的排队位置：**前面还有几个 run 正在跑**（0 = 下一个就轮到
+   * 它）。null/缺席 = 没在排队。
+   *
+   * 为什么需要它：多个定时任务投到同一个 IM 机器人时，引擎按投递目标串行（2026-11-13
+   * 修复），后到的任务要等前面的跑完。这段等待对用户是**完全不可见**的——任务开着、
+   * 已到点、却没在跑，界面只会显示「上次运行 成功」，用户读成「任务没执行」。
+   * 值来自引擎准入层的进程内队列，不落库（`cron.list` 的读视图现算）。
+   */
+  deliveryQueueAhead?: number | null;
 }
 
 export interface ScheduledTask {
@@ -82,6 +92,18 @@ export interface ScheduledTask {
   state: TaskState;
   createdAt: string;
   updatedAt: string;
+  /**
+   * [2026-11-16] Auto 兜底期间该任务钉的**原模型**（含 provider 前缀）。
+   *
+   * 机制：连续失败 3 次后任务进入 Auto 兜底（引擎侧 payload.model 被清空，
+   * 引擎自动选模型），成功即恢复。这期间「Auto 只是切换机制，不是显示形态」——
+   * 任务详情/编辑表单的模型名要显示原模型而非空白，靠这个字段回填。
+   *
+   * 只在「payload.model 为空且 kv 台账有记录」时由 CronJobService 附加；
+   * 其余场景（正常钉模型 / 用户显式选 Auto）恒 undefined。运行历史与会话里
+   * 显示的**实际**跑的模型走 run.model，与本字段无关。
+   */
+  autoFallbackOriginalModel?: string;
 }
 
 export interface ScheduledTaskRun {

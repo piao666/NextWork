@@ -35,6 +35,7 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   getTaskPromptText,
+  getTaskQueueAheadCount,
   isScheduledTaskModelUnavailable,
   TaskDisplayStatus,
 } from './utils';
@@ -144,6 +145,12 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
     (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
   );
   const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
+  // 排队信息（2026-11-16）：同一 IM 机器人被别的任务占着、本任务已到点在等。
+  // null = 没在排队。isRunning 优先：真跑起来后排队徽标就该让位给运行态。
+  const queueAhead = isRunning ? null : getTaskQueueAheadCount(task);
+  const queuedTooltip = queueAhead
+    ? i18nService.t('scheduledTasksQueuedDetail').replace('{count}', String(queueAhead))
+    : i18nService.t('scheduledTasksQueuedDetailNext');
   const promptText = getTaskPromptText(task);
   const nextRunLabel = task.enabled ? formatNextRunRelative(task.state.nextRunAtMs) : null;
   // Saved model no longer resolves: flag it on the card so the problem is
@@ -300,6 +307,51 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
             >
               <ExclamationTriangleIcon className="h-3 w-3" />
               {i18nService.t('scheduledTasksModelUnavailableChip')}
+            </span>
+          )}
+          {/* 排队徽标（2026-11-16）：同一 IM 机器人被占、任务已到点在等待。
+              与状态芯片分开摆 —— 芯片回答「上次运行结果」，它回答「为什么还没跑」。 */}
+          {queueAhead !== null && (
+            <span
+              title={queuedTooltip}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-400"
+            >
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M4 6h16M4 12h10M4 18h10"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {i18nService.t('scheduledTasksQueuedAheadChip').replace(
+                '{count}',
+                String(queueAhead + 1),
+              )}
+            </span>
+          )}
+          {/* [2026-11-16] Auto 兜底徽标：连续失败 ≥3（进入自动换模型阶段）才显示
+              计数，1-2 次不显示（用户口径：报错大于等于 3 的时候才开始显示这个
+              计数）。文案 {count}/{max}，达到 6 后任务被自动关闭（enabled=false），
+              徽标随之消失。 */}
+          {task.state.consecutiveErrors >= 3 && task.enabled && (
+            <span
+              title={i18nService.t('scheduledTasksAutoFallbackBadgeTitle')}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary"
+            >
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              {i18nService
+                .t('scheduledTasksAutoFallbackBadge')
+                .replace('{count}', String(task.state.consecutiveErrors))
+                .replace('{max}', String(6))}
             </span>
           )}
           <TaskStatusChip

@@ -30,6 +30,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduleLabel,
   getTaskDisplayStatus,
+  getTaskQueueAheadCount,
   isEngineInternalSessionKey,
   isLocalProviderSkippedError,
   isScheduledTaskModelUnavailable,
@@ -71,6 +72,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // 见 src/scheduledTask/displayName.ts）。与列表卡片保持同一套取值。
   const taskTitle = resolveTaskDisplayName(task);
   const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
+  // 排队信息（2026-11-16）：同一 IM 机器人被别的任务占着、本任务已到点在等。
+  // null = 没在排队；isRunning 优先（真跑起来后排队让位给运行横幅）。
+  const queueAhead = isRunning ? null : getTaskQueueAheadCount(task);
   // 计时从派发时刻起算：引擎的 runningAtMs 要等下一轮状态回来才写进来。
   const runningAtMs = task.state.runningAtMs ?? pendingRunAtMs;
   const runActionLabel = i18nService.t(
@@ -170,7 +174,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     conversations: deliveryConversations,
     channels: deliveryChannels,
   });
-  const taskModelRef = task.payload.kind === 'agentTurn' ? task.payload.model : undefined;
+  // [2026-11-16] Auto 兜底期间 payload.model 被清空，但「原来叫什么还是什么」——
+  // 模型名显示台账里的原模型（autoFallbackOriginalModel），Auto 只是切换机制。
+  const taskModelRef = task.payload.kind === 'agentTurn'
+    ? (task.payload.model?.trim() || task.autoFallbackOriginalModel || '')
+    : '';
   const taskModelLabel = taskModelRef
     ? (() => {
         const bareId = taskModelRef.includes('/') ? taskModelRef.slice(taskModelRef.indexOf('/') + 1) : taskModelRef;
@@ -287,6 +295,26 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
           {i18nService
             .t('scheduledTasksRunningFor')
             .replace('{duration}', formatElapsedDuration(nowMs - runningAtMs))}
+        </div>
+      )}
+
+      {/* Queue banner (2026-11-16): the IM bot this task delivers to is busy with
+          other runs; this task is due and waiting. Blue is running, indigo is
+          waiting-in-line — the two banners never show together (queued means
+          not running). */}
+      {queueAhead !== null && (
+        <div className="flex items-center gap-2 rounded-lg border border-indigo-500/20 bg-indigo-500/[0.07] px-3 py-2 text-sm text-indigo-600 dark:text-indigo-400">
+          <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M4 6h16M4 12h10M4 18h10"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          </svg>
+          {queueAhead > 0
+            ? i18nService.t('scheduledTasksQueuedDetail').replace('{count}', String(queueAhead))
+            : i18nService.t('scheduledTasksQueuedDetailNext')}
         </div>
       )}
 
@@ -427,9 +455,16 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         )}
         {showConsecutiveWarning && (
           <div className="mt-2 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
-            {i18nService
-              .t('scheduledTasksConsecutiveErrorsHint')
-              .replace('{count}', String(task.state.consecutiveErrors))}
+            {/* [2026-11-16] ≥3 = 已进入 Auto 兜底（自动换模型重试中，6 次后自动关闭），
+                换成该机制的文案并带 N/6 计数；1-2 次仍是原来的「查看失败原因」。 */}
+            {task.state.consecutiveErrors >= 3
+              ? i18nService
+                .t('scheduledTasksAutoFallbackHint')
+                .replace('{count}', String(task.state.consecutiveErrors))
+                .replace('{max}', String(6))
+              : i18nService
+                .t('scheduledTasksConsecutiveErrorsHint')
+                .replace('{count}', String(task.state.consecutiveErrors))}
           </div>
         )}
       </div>

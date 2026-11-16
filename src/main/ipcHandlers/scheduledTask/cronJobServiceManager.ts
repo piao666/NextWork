@@ -34,6 +34,16 @@ export interface CronJobServiceDeps {
     jobId: string;
     attempts: number;
   }) => void;
+  /** [2026-11-16] Auto 兜底介入提示（同上纯透传；见 CronJobServiceDeps 同名字段）。 */
+  onAutoFallbackEngaged?: (info: {
+    jobId: string;
+    errorCount: number;
+  }) => void;
+  /** [2026-11-16] 六连败自动关闭结论（同上纯透传）。 */
+  onAutoFallbackExhausted?: (info: {
+    jobId: string;
+    errorCount: number;
+  }) => void;
   /**
    * kv 台账存储的 SQLite 句柄（透传 CronJobServiceDeps.getLedgerDb）。
    * 2026-11-12 随「自动换模型重试」链路删除后仅剩 dropped-run 台账在用。
@@ -84,6 +94,8 @@ export function getCronJobService(): CronJobService {
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
       onRunTimeoutFailure: deps.onRunTimeoutFailure,
       onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
+      onAutoFallbackEngaged: deps.onAutoFallbackEngaged,
+      onAutoFallbackExhausted: deps.onAutoFallbackExhausted,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
       onInterruptedRunUnsurfaced: deps.onInterruptedRunUnsurfaced,

@@ -14968,6 +14968,96 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [2026-11-16] Auto 兜底介入 → 往该任务的会话里补一条中性提示。与
+   * surfaceCronTimeoutRetriesExhausted 完全同构（形态、理由、取舍全抄那条，见其
+   * 注释）：CronJobService 的失败跳变观察是唯一知道「连续失败真的到了 3 次」的
+   * 地方，它经 deps.onAutoFallbackEngaged 唤起本方法；会话按 jobId 找，播报
+   * IM 的任务 / 本地会话已回收的任务静默跳过。
+   *
+   * 这条是**说一个转变**（从下一轮起自动换模型跑、成功换回），不是报错：三次
+   * 失败各有出口，任务状态 / 错误条 / 运行历史 / 失败计数都在那条路上。会话
+   * status 与 IM 刻意不动，理由与超时那条一字不差。
+   */
+  surfaceCronAutoFallbackEngaged(jobId: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeAutoFallbackEngagedNotice(sessionId, normalizedJobId);
+  }
+
+  /** Auto 兜底介入那条的落库（形态抄 writeTimeoutExhaustedNotice，理由同源）。 */
+  private writeAutoFallbackEngagedNotice(
+    sessionId: string,
+    cronJobId: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackEngaged);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] auto model fallback engaged, surfacing the notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已由 CronJobService 拨到
+   * 关闭）→ 往会话补一条结论。与 surfaceCronTimeoutRetriesExhausted 同构：只补
+   * 结论、不动状态（六轮失败各有出口），会话按 jobId 找，找不到静默跳过。
+   */
+  surfaceCronAutoFallbackExhausted(jobId: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeAutoFallbackExhaustedNotice(sessionId, normalizedJobId);
+  }
+
+  /** Auto 兜底用尽那条的落库（形态同上，理由同源）。 */
+  private writeAutoFallbackExhaustedNotice(
+    sessionId: string,
+    cronJobId: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackExhausted);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackExhausted,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] auto model fallback exhausted (task disabled), surfacing the final notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
    * BUG-007（2026-11-03）：按时间窗查某次 cron run 实际用的模型（本地会话消息侧）。
    *
    * 背景：引擎 run entry 的 `model` 只在正路 finalize 写入，重试轮 / 恢复轮可以缺；

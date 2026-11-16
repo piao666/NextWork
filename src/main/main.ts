@@ -15687,6 +15687,21 @@ if (sessionAgentId !== 'main') {
       openClawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted(jobId);
     },
     /**
+     * [2026-11-16] Auto 兜底介入（连续失败 3 次 → 从下一轮起自动换模型跑）→
+     * 往该任务的会话里补一条中性提示。同步、不许抛（轮询尾段调用；adapter 侧
+     * 找不到会话时静默跳过，取舍与超时那条相同）。
+     */
+    onAutoFallbackEngaged: ({ jobId }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId);
+    },
+    /**
+     * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
+     * 补一条结论。同步、不许抛（同上）。
+     */
+    onAutoFallbackExhausted: ({ jobId }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackExhausted(jobId);
+    },
+    /**
      * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
      * 由引擎 startup repair 在 bootstrap 阶段 emit —— 早于 ws 握手，跨重启必丢。
      * job.state 拉得到（详情页/运行历史有失败行），会话转录推不到。这里把

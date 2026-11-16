@@ -178,8 +178,11 @@ export function createScheduledTaskFormState(
   const parsedBuilder = rawCronExpr
     ? (exprToCronBuilder(rawCronExpr) ?? { ...DEFAULT_CRON_BUILDER })
     : { ...DEFAULT_CRON_BUILDER };
+  // [2026-11-16] Auto 兜底期间 payload.model 为空——表单 seed 也用台账里的原模型
+  // （「原来叫什么还是什么」）：用户打开表单看到的是原模型而非空/Auto，保存后
+  // 即恢复原模型（updateJob 用户接管清台账）。仅在 payload.model 真为空时生效。
   const taskModelRef = task.payload.kind === PayloadKind.AgentTurn
-    ? (task.payload.model?.trim() || fallbackModelRef)
+    ? (task.payload.model?.trim() || task.autoFallbackOriginalModel || fallbackModelRef)
     : '';
 
   return {

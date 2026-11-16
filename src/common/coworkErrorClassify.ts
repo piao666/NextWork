@@ -448,6 +448,28 @@ export const CoworkErrorI18nKey = {
    */
   CronTimeoutRetriesExhausted: 'coworkErrorCronTimeoutRetriesExhausted',
   /**
+   * [2026-11-16] 定时任务连续失败 3 次，App 侧切入 Auto 兜底（引擎侧
+   * payload.model 清空、自动选模型；原模型记 kv 台账，成功即恢复）。
+   *
+   * 中性提示而非错误：各轮失败早由各自出口落过（状态/错误条/运行历史），
+   * 这条只说「客户端接下来换自动选模型跑」——与 CronRateLimitExhausted 那
+   * 条「说清状况」同构，但语义是「换了个办法在试」而不是「这条路走完了」。
+   * 刻意不带插值（与 main 侧文案纪律同源）。落点
+   * openclawRuntimeAdapter.surfaceCronAutoFallbackEngaged，由 CronJobService
+   * 的介入分支经 deps.onAutoFallbackEngaged 唤起。
+   */
+  CronAutoFallbackEngaged: 'coworkErrorCronAutoFallbackEngaged',
+  /**
+   * [2026-11-16] Auto 兜底也没救回来：连续失败 6 次（3 次原模型 + 3 次
+   * Auto），任务开关已被拨到关闭（enabled=false，本体/配置/历史保留，可手动
+   * 重开；重开 = 原模型从 1 重新数）。
+   *
+   * 落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted，由
+   * CronJobService 的六连败分支经 deps.onAutoFallbackExhausted 唤起。只补
+   * 结论、不动状态（同 onTimeoutRetriesExhausted 纪律）。
+   */
+  CronAutoFallbackExhausted: 'coworkErrorCronAutoFallbackExhausted',
+  /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
    *
    * ⚠️ 这**不是错误**，是成功的一种形态 —— 与上面 CronRunNoOutput 那条的分界正在这里：

@@ -439,6 +439,15 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差，也刻意不带插值（同上）。开头先说「这次运行超时」：
     // 超时被引擎洗成「没有生成回复」的误导（见 timeoutFailure.ts）正靠这条纠正。
     coworkErrorCronTimeoutRetriesExhausted: '这次运行超时了，自动重试 3 次也没成功，本轮已停止。可以稍后手动重跑，或给这个任务换个模型。',
+    // [2026-11-16] Auto 兜底介入：连续失败 3 次，从下一轮起自动换模型跑。
+    // 中性提示（不是错误条——各轮失败已有各自出口），刻意不带插值（同上纪律）。
+    // 不说「重试」：这是切换运行方式，不是把同一轮再跑一遍。落点见
+    // CoworkErrorI18nKey.CronAutoFallbackEngaged。
+    coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
+    // [2026-11-16] Auto 兜底用尽：连 6 次失败（3 次原模型 + 3 次自动换模型），
+    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。落点见
+    // CoworkErrorI18nKey.CronAutoFallbackExhausted。
+    coworkErrorCronAutoFallbackExhausted: '这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，或检查任务配置和模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
     // 那条的落点 —— 那条是「该有产出却没有」，重跑有意义；这条重跑还是同一个结果）。
@@ -1088,6 +1097,14 @@ browserCredentialApprovalHeader: 'Saved login',
       'The task model is unavailable. Please select another',
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     coworkErrorCronTimeoutRetriesExhausted: 'This run timed out, and 3 automatic retries did not get through either, so this run was stopped. Run the task again later, or give it a different model.',
+    // Auto fallback engaged after 3 consecutive failures: from the next cycle the engine picks
+    // a model on its own. Neutral notice (each failure already has its own exit), no placeholder
+    // interpolation (same discipline). See CoworkErrorI18nKey.CronAutoFallbackEngaged.
+    coworkErrorCronAutoFallbackEngaged: 'This task failed 3 times in a row, so from the next run it will automatically use other models. Once a run succeeds, it switches back to the original model.',
+    // Auto fallback exhausted: 6 consecutive failures (3 on the pinned model + 3 on auto), and
+    // the task switch has been turned off (config and history kept; it can be re-enabled).
+    // See CoworkErrorI18nKey.CronAutoFallbackExhausted.
+    coworkErrorCronAutoFallbackExhausted: 'This task kept failing even after switching models automatically — 6 failures in total — so it has been turned off automatically. You can re-enable it, or check the task setup and its model.',
     // An unattended cron run ended silently on purpose (the model replied NO_REPLY), so the
     // conversation gets one line explaining the blank. Deliberately does NOT suggest running
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See
