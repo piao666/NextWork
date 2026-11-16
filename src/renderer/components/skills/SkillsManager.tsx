@@ -1028,6 +1028,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                           <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-[#E5E7EB] dark:border-[#242731] font-medium text-[11px] text-[#6B6B6B] dark:text-[#8B8FA4] flex-shrink-0">
                             v{skill.version || '1.0.0'}
                           </span>
+                          {/* 11-12 技能加密分发:已安装加密技能标识(占位样式,待 UI 设计替换)。 */}
+                          {skill.encrypted && (
+                            <span className="px-1.5 h-[18px] inline-flex items-center justify-center gap-0.5 leading-[18px] rounded font-medium text-[11px] flex-shrink-0 bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-400/10 dark:text-amber-300 dark:border-amber-400/30">
+                              🔒 已加密
+                            </span>
+                          )}
                         </div>
                       </div>
                     );
@@ -1175,6 +1181,13 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                             <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-[#E5E7EB] dark:border-[#242731] font-medium text-[11px] text-[#6B6B6B] dark:text-[#8B8FA4] flex-shrink-0">
                               v{skill.version || '1.0.0'}
                             </span>
+                            {/* 11-12 技能加密分发:市场加密技能标识(占位样式,待 UI 设计替换;
+                                服务端 §3 契约仅对加密技能输出 encrypted 字段)。 */}
+                            {skill.encrypted && (
+                              <span className="px-1.5 h-[18px] inline-flex items-center justify-center gap-0.5 leading-[18px] rounded font-medium text-[11px] flex-shrink-0 bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-400/10 dark:text-amber-300 dark:border-amber-400/30">
+                                🔒 已加密
+                              </span>
+                            )}
                           </div>
                         </div>
                       );
