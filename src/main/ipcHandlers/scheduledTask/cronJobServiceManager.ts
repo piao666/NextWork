@@ -61,6 +61,10 @@ export interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /** [2026-11-16] 空产出补跑已接管的主轮 runId（实现 adapter 同名方法；纯透传）。
+   *  listRuns/listAllRuns 用它把「已完成但零产出」的主轮从历史里滤掉（补跑轮是
+   *  这轮任务的交付行）。缺省 = 不过滤。 */
+  getCronEmptyRunSupersededRunIds?: () => ReadonlySet<string> | null;
   /** [2026-11-09] 重启后丢播报对账钩子：轮询观察到 CronRunInterruptedByRestart
    *  失败时通知宿主对账会话（实现 openclawRuntimeAdapter.reconcileUnsurfaced-
    *  InterruptedCronRun）。与 CronJobServiceDeps 同名字段同语义；纯透传。 */
@@ -98,6 +102,7 @@ export function getCronJobService(): CronJobService {
       onAutoFallbackExhausted: deps.onAutoFallbackExhausted,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
+      getCronEmptyRunSupersededRunIds: deps.getCronEmptyRunSupersededRunIds,
       onInterruptedRunUnsurfaced: deps.onInterruptedRunUnsurfaced,
     });
   }

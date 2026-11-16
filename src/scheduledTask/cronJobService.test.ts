@@ -2531,6 +2531,77 @@ describe('CronJobService 1109 重启后丢播报对账', () => {
   });
 });
 
+// ── 空产出补跑主轮合并（2026-11-16）────────────────────────────────────────
+// 「没返回结果→自动重试」的主轮不单独成历史行：补跑轮才是这轮任务的交付行
+// （用户拍板「没返回结果，重试那么也应该合并」）。adapter 的接管集合经
+// getCronEmptyRunSupersededRunIds 注入，listRuns / listAllRuns 过滤。
+describe('empty-run superseded filter (2026-11-16)', () => {
+  const ENTRIES = [
+    { ts: 30, jobId: 'job-1', status: GatewayStatus.Ok, runId: 'run-silent', runAtMs: 30 },
+    { ts: 20, jobId: 'job-1', status: GatewayStatus.Ok, runId: 'run-rerun', runAtMs: 20 },
+    { ts: 10, jobId: 'job-1', status: GatewayStatus.Ok, runId: 'run-normal', runAtMs: 10 },
+  ];
+
+  function makeSupersededService(supersededRunIds: ReadonlySet<string> | null) {
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { entries: ENTRIES } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      ...(supersededRunIds !== null ? { getCronEmptyRunSupersededRunIds: () => supersededRunIds } : {}),
+    });
+    return service;
+  }
+
+  test('被接管的主轮（run-silent）不进 listRuns，补跑轮与正常轮保留', async () => {
+    const service = makeSupersededService(new Set(['run-silent']));
+    const runs = await service.listRuns('job-1', 10, 0);
+    expect(runs.map(run => run.runId)).toEqual(['run-rerun', 'run-normal']);
+  });
+
+  test('probe 缺席（旧装配）= 不过滤，全部成行', async () => {
+    const service = makeSupersededService(null);
+    const runs = await service.listRuns('job-1', 10, 0);
+    expect(runs.map(run => run.runId)).toEqual(['run-silent', 'run-rerun', 'run-normal']);
+  });
+
+  test('listAllRuns 同口径过滤', async () => {
+    const service = makeSupersededService(new Set(['run-silent']));
+    const runs = await service.listAllRuns(10, 0);
+    expect(runs.map(run => run.runId)).toEqual(['run-rerun', 'run-normal']);
+  });
+
+  test('probe 抛错不炸列表（按不过滤处理）', async () => {
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string) => {
+          if (method === 'cron.list') {
+            return { jobs: [makeGatewayJob({ id: 'job-1' })] } as T;
+          }
+          if (method === 'cron.runs') {
+            return { entries: ENTRIES } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+      getCronEmptyRunSupersededRunIds: () => {
+        throw new Error('probe exploded');
+      },
+    });
+    const runs = await service.listRuns('job-1', 10, 0);
+    expect(runs.map(run => run.runId)).toEqual(['run-silent', 'run-rerun', 'run-normal']);
+  });
+});
+
 // ──「照杀但补记录」（2026-11-07，1106 报障 17:15 那轮 8ae855e6）──────────────
 // 被网关重启硬杀的 run 在引擎 cron.runs 永远缺行，本地 kv 台账（droppedRunLedger）
 // 是运行历史的唯一痕迹来源：listRuns / listAllRuns 合成 error 行并入，引擎后来

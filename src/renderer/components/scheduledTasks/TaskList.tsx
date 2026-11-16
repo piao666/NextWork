@@ -11,7 +11,7 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { ScheduledTaskDataStatus } from '../../../scheduledTask/constants';
+import { AUTO_FALLBACK_ERROR_THRESHOLD, AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS, ScheduledTaskDataStatus } from '../../../scheduledTask/constants';
 import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import type { ScheduledTask } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
@@ -332,9 +332,8 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
           )}
           {/* [2026-11-16] Auto 兜底徽标：连续失败 ≥3（进入自动换模型阶段）才显示
               计数，1-2 次不显示（用户口径：报错大于等于 3 的时候才开始显示这个
-              计数）。文案 {count}/{max}，达到 6 后任务被自动关闭（enabled=false），
-              徽标随之消失。 */}
-          {task.state.consecutiveErrors >= 3 && task.enabled && (
+              计数）。达到 6 后任务被自动关闭（enabled=false），徽标随之消失。 */}
+          {task.state.consecutiveErrors >= AUTO_FALLBACK_ERROR_THRESHOLD && task.enabled && (
             <span
               title={i18nService.t('scheduledTasksAutoFallbackBadgeTitle')}
               className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary"
@@ -350,8 +349,10 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
               </svg>
               {i18nService
                 .t('scheduledTasksAutoFallbackBadge')
-                .replace('{count}', String(task.state.consecutiveErrors))
-                .replace('{max}', String(6))}
+                // replaceAll 不是装饰：占位符在文案里可出现多次（首个 replace 只换
+                // 第一处，2026-11-16 实测徽标漏过 {count}）。用 split/join 全替换。
+                .split('{count}').join(String(task.state.consecutiveErrors))
+                .split('{max}').join(String(AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS))}
             </span>
           )}
           <TaskStatusChip

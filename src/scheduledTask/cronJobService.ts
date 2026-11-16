@@ -383,6 +383,15 @@ interface CronJobServiceDeps {
     finishedAtMs: number;
   }) => string | null;
   /**
+   * [2026-11-16] 空产出补跑已接管的 cron run runId 集合（实现
+   * OpenClawRuntimeAdapter.getCronEmptyRunSupersededRunIds）。listRuns /
+   * listAllRuns 把这些主轮从历史列表里滤掉——补跑轮才是这轮任务的交付行，
+   * 主轮那条「已完成但零产出」的空行点开只有「已完成·啥都没有」（1113 同款
+   * 体验问题，2026-11-16 用户拍板「没返回结果重试的应该合并」）。缺省 =
+   * 不过滤（旧装配/测试替身）。内存集合，跨重启丢一次过滤可接受。
+   */
+  getCronEmptyRunSupersededRunIds?: () => ReadonlySet<string> | null;
+  /**
    * [2026-11-09] 重启后丢播报对账钩子：轮询观察到 job.state 是
    * `CronRunInterruptedByRestart`（应用退出/重启打断的那轮）的 error 时调用。
    *
@@ -1204,6 +1213,8 @@ export class CronJobService {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /** 见 CronJobServiceDeps.getCronEmptyRunSupersededRunIds（空产出补跑主轮过滤）。 */
+  private readonly getCronEmptyRunSupersededRunIds?: () => ReadonlySet<string> | null;
   /** 见 CronJobServiceDeps.onRunTimeoutFailure（BUG-004 超时重跑）。 */
   private readonly onRunTimeoutFailure?: (info: {
     jobId: string;
@@ -1301,6 +1312,7 @@ export class CronJobService {
     this.onAutoFallbackEngaged = deps.onAutoFallbackEngaged;
     this.onAutoFallbackExhausted = deps.onAutoFallbackExhausted;
     this.getSessionModelForRun = deps.getSessionModelForRun;
+    this.getCronEmptyRunSupersededRunIds = deps.getCronEmptyRunSupersededRunIds;
     this.taskSnapshot = deps.taskSnapshot;
   }
 
@@ -1561,6 +1573,20 @@ export class CronJobService {
     if (input.agentId !== undefined) patch.agentId = input.agentId?.trim() || null;
     if (input.sessionKey !== undefined) patch.sessionKey = input.sessionKey?.trim() || null;
 
+    // [2026-11-16] 引擎 state patch 通道（cron.update 的 patch.state）：只服务
+    // Auto 兜底的内部动作（恢复原模型时把 nextRunAtMs 钉在引擎成功结算的自然
+    // 槽上，防过期退避槽被 armTimer 立即消费，见 restoreAutoFallbackModel 的
+    // 注释）。引擎侧只剥 scheduleActivatedAtMs/autoDisabled/streamSourceIdentity
+    // 三个调度器专属字段，nextRunAtMs 可写（schema 要求非负整数，调用方负责）。
+    // 有意不进 ScheduledTaskInput 的公开类型：这不是用户可配的东西。
+    const statePatch = (input as { state?: { nextRunAtMs?: number } }).state;
+    if (statePatch !== undefined) {
+      const nextRunAtMs = statePatch.nextRunAtMs;
+      if (typeof nextRunAtMs === 'number' && Number.isFinite(nextRunAtMs) && nextRunAtMs >= 0) {
+        patch.state = { nextRunAtMs: Math.floor(nextRunAtMs) };
+      }
+    }
+
     // [2026-11-16] 用户在 Auto 兜底期间显式改了模型（表单里选了非空模型）=
     // 用户接管：清台账，显示/恢复都以新选的模型为准。内部动作（切 Auto 发
     // model:''、恢复发原模型）不进这条——它们要么 model 为空（不清，见判据），
@@ -1793,6 +1819,19 @@ export class CronJobService {
     }
   }
 
+  /**
+   * [2026-11-16] 该 runId 是否是「空产出补跑已接管的主轮」（adapter 的
+   * cronEmptyRunSupersededRunIds）。probe 缺席/抛错 = 不过滤。
+   */
+  private isSupersededEmptyRun(runId: string): boolean {
+    try {
+      const probe = this.getCronEmptyRunSupersededRunIds?.();
+      return probe ? probe.has(runId) : false;
+    } catch {
+      return false;
+    }
+  }
+
   async listRuns(
     jobId: string,
     limit = 20,
@@ -1850,6 +1889,9 @@ export class CronJobService {
           gatewayRunStartKey(entry.jobId, safeFiniteNumber(entry.runAtMs ?? entry.ts, -1)),
         );
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, job?.delivery));
+        // [2026-11-16] 空产出补跑已接管的主轮不进列表：补跑轮才是这轮任务的交付
+        // 行，主轮那条「已完成但零产出」点开只有「已完成·啥都没有」。
+        if (entry.runId && this.isSupersededEmptyRun(entry.runId)) continue;
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
         if (visibleRuns.length >= targetCount) break;
@@ -2053,6 +2095,8 @@ export class CronJobService {
         // isOrphanedInternalRunEntry 的注释。
         if (isOrphanedInternalRunEntry(entry)) continue;
         const run = this.backfillRunModelFromSession(mapGatewayRun(entry, deliveryMap.get(entry.jobId)));
+        // [2026-11-16] 空产出补跑已接管的主轮不进列表（语义同 listRuns 的同名过滤）。
+        if (entry.runId && this.isSupersededEmptyRun(entry.runId)) continue;
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({
           ...run,
@@ -2648,12 +2692,25 @@ export class CronJobService {
         const message = current?.payload.kind === PayloadKind.AgentTurn
           ? current.payload.message
           : '';
+        // [2026-11-16 现场修复] 恢复 patch 必须显式带上 state.nextRunAtMs = 引擎
+        // 成功结算后算的自然槽（current.state.nextRunAtMs）。不带的话：连败期间
+        // 写的退避槽可能还留在引擎内存 store —— 成功结算的 state 写库是异步
+        // drain，恢复 update 触发的 armTimer 抢在 drain 前醒来，会把过期退避槽
+        // 当「已到点」立即又跑一轮（现场 13:52：Auto 轮成功后 2 秒，同一 job 又
+        // 拿原模型跑了一轮）。引擎 state patch 只剥 3 个调度器专属字段
+        //（scheduleActivatedAtMs/autoDisabled/streamSourceIdentity），nextRunAtMs
+        // 可写；schema 要求数字，读到 null/缺失就不带（此时引擎侧也没有可消费
+        // 的过期槽，维持原行为）。
+        const naturalNextRunAtMs = current?.state.nextRunAtMs ?? null;
         await this.updateJob(jobId, {
           payload: {
             kind: PayloadKind.AgentTurn,
             message,
             model: entry.originalModel,
           },
+          ...(naturalNextRunAtMs !== null
+            ? { state: { nextRunAtMs: naturalNextRunAtMs } }
+            : {}),
         });
         clearAutoFallbackLedger(db, jobId);
         this.emitFullRefresh();

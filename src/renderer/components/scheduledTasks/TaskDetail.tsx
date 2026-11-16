@@ -2,7 +2,7 @@ import { ExclamationTriangleIcon, PlayIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { DeliveryMode, TaskStatus } from '../../../scheduledTask/constants';
+import { AUTO_FALLBACK_ERROR_THRESHOLD, AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS, DeliveryMode, TaskStatus } from '../../../scheduledTask/constants';
 import { resolveTaskDisplayName } from '../../../scheduledTask/displayName';
 import type {
   ScheduledTask,
@@ -457,11 +457,15 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
           <div className="mt-2 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
             {/* [2026-11-16] ≥3 = 已进入 Auto 兜底（自动换模型重试中，6 次后自动关闭），
                 换成该机制的文案并带 N/6 计数；1-2 次仍是原来的「查看失败原因」。 */}
-            {task.state.consecutiveErrors >= 3
+            {task.state.consecutiveErrors >= AUTO_FALLBACK_ERROR_THRESHOLD
               ? i18nService
                 .t('scheduledTasksAutoFallbackHint')
-                .replace('{count}', String(task.state.consecutiveErrors))
-                .replace('{max}', String(6))
+                // split/join 全替换：hint 文案里 {count}/{max} 各出现多次，单个
+                // replace 只换第一处（2026-11-16 现场截图：黄条里漏 {count}/{max}）。
+                .split('{count}').join(String(task.state.consecutiveErrors))
+                .split('{max}').join(String(AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS))
+                .split('{remaining}')
+                .join(String(Math.max(0, AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS - task.state.consecutiveErrors)))
               : i18nService
                 .t('scheduledTasksConsecutiveErrorsHint')
                 .replace('{count}', String(task.state.consecutiveErrors))}

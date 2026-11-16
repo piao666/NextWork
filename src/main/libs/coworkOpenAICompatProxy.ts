@@ -144,6 +144,116 @@ let proxyAuthToken: string | null = null;
 let upstreamConfig: OpenAICompatUpstreamConfig | null = null;
 let lastProxyError: string | null = null;
 
+// ── [2026-11-16] 自测故障注入：按模型 mock 500 ─────────────────────────────────
+// 用途：验证定时任务 Auto 兜底（1-2-3 原模型失败 → 切 Auto → 恢复）需要真实
+// 的「模型报错」现场，不能每次都等上游真坏。开关是本地一个 JSON 文件，proxy
+// 每次请求时读它（存在才生效，删除即停），不用重启应用即可切换节奏：
+//
+//   文件 = os.tmpdir() 或 OPENCLAW_MOCK_FAULT_FILE 指定的 mock-fault.json
+//   { "models": ["glm-5.3"], "status": 500 }
+//
+// 只在 /v1/messages（Anthropic 主链路）按请求 body 里的 model 匹配；匹配即
+// 短路返回 500，不透传上游。文件不存在/损坏/字段不合法 = 完全放行（fail-open
+// —— 自测工具坏掉不能殃及正常请求）。永不进生产路径判定：无文件时开销为一次
+// existsSync。models 匹配用「短 id 相等或互为后缀」，兼容 lobsterai-server/
+// 前缀形态。
+let mockFaultConfig: { file: string } | null = null;
+
+function getMockFaultFilePath(): string | null {
+  if (!mockFaultConfig) {
+    const fromEnv = process.env.OPENCLAW_MOCK_FAULT_FILE;
+    mockFaultConfig = {
+      file: fromEnv?.trim() || joinPath(osTmpDir(), 'mock-fault.json'),
+    };
+  }
+  return mockFaultConfig.file || null;
+}
+
+/** 读故障注入配置；文件不存在或损坏返回 null（= 放行）。带 2s 缓存防高频 stat。 */
+let mockFaultCache: { at: number; spec: MockFaultSpec | null } | null = null;
+interface MockFaultSpec {
+  models: string[];
+  status: number;
+}
+function readMockFaultSpec(): MockFaultSpec | null {
+  const file = getMockFaultFilePath();
+  if (!file) return null;
+  const now = Date.now();
+  if (mockFaultCache && now - mockFaultCache.at < 2_000) {
+    return mockFaultCache.spec;
+  }
+  let spec: MockFaultSpec | null = null;
+  try {
+    const fs = require('fs') as typeof import('fs');
+    if (fs.existsSync(file)) {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+        models?: unknown;
+        status?: unknown;
+      };
+      const models = Array.isArray(raw.models)
+        ? raw.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : [];
+      const status = typeof raw.status === 'number' && raw.status >= 400 && raw.status <= 599
+        ? Math.floor(raw.status)
+        : 500;
+      if (models.length > 0) spec = { models, status };
+    }
+  } catch {
+    spec = null;
+  }
+  mockFaultCache = { at: now, spec };
+  return spec;
+}
+
+/** 请求模型是否命中故障注入名单（短 id 相等，或剥 provider 前缀后相等）。 */
+function matchesMockFaultModel(requestModel: string, faultModel: string): boolean {
+  const a = requestModel.trim();
+  const b = faultModel.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shortOf = (id: string): string => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id);
+  return shortOf(a) === shortOf(b);
+}
+
+// os / path 的懒加载 require（本文件其余处也走 require 拿 electron，保持一致）
+function joinPath(dir: string, file: string): string {
+  const path = require('path') as typeof import('path');
+  return dir ? path.join(dir, file) : file;
+}
+function osTmpDir(): string {
+  const os = require('os') as typeof import('os');
+  return os.tmpdir();
+}
+// 让 getMockFaultFilePath 里的 os.tmpdir 引用走上面的包装（避免顶层 import
+// 顺序问题）。
+
+/** [2026-11-16] 故障注入检查入口：命中名单 → 短路返回 mock 错误。放行返回 null。 */
+function tryMockFaultInjection(
+  requestModel: unknown,
+  res: http.ServerResponse,
+): boolean {
+  const spec = readMockFaultSpec();
+  if (!spec) return false;
+  const model = typeof requestModel === 'string' ? requestModel : '';
+  if (!model) return false;
+  const hit = spec.models.some(faultModel => matchesMockFaultModel(model, faultModel));
+  if (!hit) return false;
+  console.warn(
+    `[CoworkProxy] MOCK FAULT INJECTED: model=${model} → ${spec.status} `
+    + `(mock-fault.json, remove the file to stop injecting)`,
+  );
+  writeJSON(
+    res,
+    spec.status,
+    createAnthropicErrorBody(
+      `[mock-fault] Upstream request for model "${model}" failed with status ${spec.status} (injected by local mock-fault.json for scheduled-task auto-fallback testing).`,
+      'api_error',
+    ),
+  );
+  return true;
+}
+
+
 // ── DNS Rebinding protection: Host header validation ──
 
 const ALLOWED_PROXY_HOSTS = new Set([
@@ -2710,6 +2820,16 @@ async function handleRequest(
     parsedRequestBody = JSON.parse(requestBodyRaw);
   } catch {
     writeJSON(res, 400, createAnthropicErrorBody('Request body must be valid JSON', 'invalid_request_error'));
+    return;
+  }
+
+  // [2026-11-16] 自测故障注入：mock-fault.json 名单里的模型直接短路返回 mock 错误
+  //（定时任务 Auto 兜底联调用）。文件不存在 = 零开销放行。判 model 用 Anthropic
+  // 原始请求的 model 字段（引擎发的就是短 id，如 glm-5.3）。
+  if (tryMockFaultInjection(
+    (parsedRequestBody as { model?: unknown } | null)?.model,
+    res,
+  )) {
     return;
   }
 

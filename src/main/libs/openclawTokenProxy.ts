@@ -1,6 +1,7 @@
 import { net } from 'electron';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 
 import {
@@ -27,6 +28,110 @@ import {
 } from './loopbackFixedPort';
 
 const PROXY_BIND_HOST = '127.0.0.1';
+
+// ── [2026-11-16] 自测故障注入：按模型 mock 500（定时任务 Auto 兜底联调）────────
+// 引擎的模型请求全部经本代理（openclaw.json 里 provider baseUrl 指向这里），这是
+// 「让指定模型报错」的唯一必经之路。开关 = 本地一个 JSON 文件，代理每次请求时读
+//（2s 缓存，文件一放就生效、一删就放行，不重启应用）：
+//
+//   { "models": ["glm-5.3"], "status": 500 }
+//
+// 路径：os.tmpdir()/mock-fault.json，或环境变量 OPENCLAW_MOCK_FAULT_FILE 指定。
+// 文件不存在/损坏/字段不合法 = 完全放行（fail-open：自测工具坏掉不能殃及正常
+// 请求）。models 匹配「短 id 相等或剥 provider 前缀后相等」，兼容
+// lobsterai-server/glm-5.3 与 glm-5.3 两种形态。命中即本地构造错误响应，不转发。
+const MOCK_FAULT_FILE_NAME = 'mock-fault.json';
+let mockFaultFileCache: string | null | undefined;
+let mockFaultSpecCache: { at: number; spec: MockFaultSpec | null } | null = null;
+
+interface MockFaultSpec {
+  models: string[];
+  status: number;
+}
+
+function getMockFaultFilePath(): string {
+  if (mockFaultFileCache === undefined) {
+    const fromEnv = process.env.OPENCLAW_MOCK_FAULT_FILE?.trim();
+    mockFaultFileCache = fromEnv || path.join(os.tmpdir(), MOCK_FAULT_FILE_NAME);
+  }
+  return mockFaultFileCache;
+}
+
+/** 读故障注入配置；不存在/损坏/字段不合法返回 null（= 放行）。2s 缓存防高频读盘。 */
+function readMockFaultSpec(): MockFaultSpec | null {
+  const file = getMockFaultFilePath();
+  const now = Date.now();
+  if (mockFaultSpecCache && now - mockFaultSpecCache.at < 2_000) {
+    return mockFaultSpecCache.spec;
+  }
+  let spec: MockFaultSpec | null = null;
+  try {
+    if (fs.existsSync(file)) {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+        models?: unknown;
+        status?: unknown;
+      };
+      const models = Array.isArray(raw.models)
+        ? raw.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : [];
+      const status = typeof raw.status === 'number' && raw.status >= 400 && raw.status <= 599
+        ? Math.floor(raw.status)
+        : 500;
+      if (models.length > 0) spec = { models, status };
+    }
+  } catch {
+    spec = null;
+  }
+  mockFaultSpecCache = { at: now, spec };
+  return spec;
+}
+
+/** 请求模型是否命中故障注入名单（短 id 相等，或剥 provider 前缀后相等）。 */
+function matchesMockFaultModel(requestModel: string, faultModel: string): boolean {
+  const a = requestModel.trim();
+  const b = faultModel.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shortOf = (id: string): string => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id);
+  return shortOf(a) === shortOf(b);
+}
+
+/** 从已收集的请求 body 解析 model 字段（chat/completions 与 /v1/messages 两种形态）。 */
+function parseRequestBodyModel(body: unknown): string | null {
+  if (!Buffer.isBuffer(body)) return null;
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as { model?: unknown };
+    return typeof parsed.model === 'string' ? parsed.model : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 故障注入检查入口：命中名单 → 本地构造错误响应并写回，返回 true（调用方短路，
+ * 不转发上游）。没命中/没配置返回 false。
+ */
+function tryMockFaultInjection(body: unknown, res: http.ServerResponse): boolean {
+  const spec = readMockFaultSpec();
+  if (!spec) return false;
+  const model = parseRequestBodyModel(body);
+  if (!model) return false;
+  const hit = spec.models.some(faultModel => matchesMockFaultModel(model, faultModel));
+  if (!hit) return false;
+  console.warn(
+    `[OpenClawTokenProxy] MOCK FAULT INJECTED: model=${model} → ${spec.status} `
+    + `(mock-fault.json, remove the file to stop injecting)`,
+  );
+  res.writeHead(spec.status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({
+    error: {
+      message: `[mock-fault] Upstream request for model "${model}" failed with status ${spec.status} (injected by local mock-fault.json for scheduled-task auto-fallback testing).`,
+      type: 'server_error',
+      code: spec.status,
+    },
+  }));
+  return true;
+}
 /**
  * 欠费证据的保鲜窗口。
  *
@@ -674,6 +779,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     const body = await collectRequestBody(req);
+    // [2026-11-16] 自测故障注入：mock-fault.json 名单里的模型本地构造错误响应，
+    // 不转发上游（定时任务 Auto 兜底联调）。文件不存在 = 零开销放行。
+    // 放在 preflight 探针之后、token 检查之前：mock 不需要真凭证，且能覆盖
+    // 「凭证还没就绪」的窗口。模型名从请求 body 解析（chat/completions 的
+    // model 字段）。
+    if (tryMockFaultInjection(body, res)) {
+      return;
+    }
     const upstreamBody = shouldHydrateGeminiChatCompletionsBody(req.url)
       ? hydrateGeminiChatCompletionsBody(body)
       : body;

@@ -4739,6 +4739,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 侧幂等收 run entry）。
    */
   private readonly cronEmptyRunRetryAttempts = new Map<string, number>();
+  /**
+   * [2026-11-16] 空产出补跑已接管的主轮 runId 集合。补跑受理时记入主轮 runId，
+   * 补跑轮出产出（或补跑失败回落静默提示）时清除。运行历史读侧
+   * （CronJobService.listRuns 经 getCronEmptyRunSupersededRunIds）用它过滤：
+   * 被同任务补跑接管的主轮不单独成行——「一轮任务的交付」以补跑轮为准，
+   * 主轮那条「已完成但零产出」的空行只会让用户点开看到「已完成·啥都没有」
+   * （1113 同款体验问题）。内存集合，跨重启丢一次过滤可接受（历史里多回一条
+   * 空行，无功能影响）。
+   */
+  private readonly cronEmptyRunSupersededRunIds = new Set<string>();
   /** agent-missing 恢复重投的在飞去重：并发撞同一句判词的 turn 共享一次投递。 */
   private agentConfigRedeliveryInFlight: Promise<OpenClawConfigDeliveryResult | null> | null = null;
   private readonly knownChannelSessionIds = new Set<string>();
@@ -15097,6 +15107,15 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [2026-11-16] 空产出补跑已接管的 cron run runId（读侧过滤用，语义见
+   * cronEmptyRunSupersededRunIds 字段注释）。注入给 CronJobService 的
+   * listRuns/listAllRuns：这些主轮不进历史列表——补跑轮才是这轮任务的交付行。
+   */
+  getCronEmptyRunSupersededRunIds(): ReadonlySet<string> {
+    return this.cronEmptyRunSupersededRunIds;
+  }
+
+  /**
    * 往指定会话写「额度用尽」那条。
    *
    * 2026-10-19 返回值收成 void：唯一读它的是开发构建那个调试面板，面板已随那一轮调试
@@ -15172,6 +15191,11 @@ this.logAssistantModelLabel(
 
     const attempt = attempts + 1;
     this.cronEmptyRunRetryAttempts.set(jobId, attempt);
+    // [2026-11-16] 记下被接管的主轮 runId：运行历史把这一行隐掉，补跑轮作为
+    // 这轮任务的唯一交付行（见 cronEmptyRunSupersededRunIds 的注释）。
+    if (runId) {
+      this.cronEmptyRunSupersededRunIds.add(runId);
+    }
     // 会话置回 running：补跑轮的 started 事件未必到得了（归属解析/事件竞态都有
     // 先例），别让侧边栏在「已完成→running」之间闪一个错误中间态。补跑失败时
     // surfaceSilentCronCompletion 那条出口自己会把状态收回 completed。
@@ -15198,7 +15222,9 @@ this.logAssistantModelLabel(
           `sessionId=${sessionId}`,
           `jobId=${jobId}`,
         );
-        // 受理失败：不扣预算（这笔没花出去），这一轮回落静默提示。
+        // 受理失败：不扣预算（这笔没花出去），这一轮回落静默提示。主轮也从
+        // 「被接管」集合里摘出来——它要重新作为历史里的一行（带静默提示）。
+        this.cronEmptyRunSupersededRunIds.delete(runId ?? '');
         this.cronEmptyRunRetryAttempts.set(jobId, attempts);
         if (this.store.getSession(sessionId)) {
           this.store.updateSession(sessionId, { status: 'completed' });
@@ -15210,6 +15236,8 @@ this.logAssistantModelLabel(
       }
     }).catch(error => {
       console.warn('[OpenClawRuntime] silent cron run re-run delegate threw:', jobId, error);
+      // 同 then 分支的受理失败：主轮不被接管，回静默提示、历史恢复成行。
+      this.cronEmptyRunSupersededRunIds.delete(runId ?? '');
       this.cronEmptyRunRetryAttempts.set(jobId, attempts);
       if (this.store.getSession(sessionId)) {
         this.store.updateSession(sessionId, { status: 'completed' });

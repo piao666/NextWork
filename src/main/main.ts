@@ -15724,6 +15724,10 @@ if (sessionAgentId !== 'main') {
     // 会话消息按时间窗回填，纯显示层补齐。窗口容差在 CronJobService 侧定。
     getSessionModelForRun: ({ sessionId, startedAtMs, finishedAtMs }) =>
       openClawRuntimeAdapter.getCronRunModelFromSessionWindow(sessionId, startedAtMs, finishedAtMs),
+    // [2026-11-16] 空产出补跑已接管的主轮 runId：运行历史把「已完成但零产出」
+    // 的主轮滤掉，补跑轮是这轮任务的交付行（用户拍板「没返回结果重试的应合并」）。
+    getCronEmptyRunSupersededRunIds: () =>
+      openClawRuntimeAdapter.getCronEmptyRunSupersededRunIds(),
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({
