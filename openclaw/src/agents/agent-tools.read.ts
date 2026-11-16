@@ -2,7 +2,7 @@
 // Adds workspace-root guards, adaptive read paging, image validation, memory
 // append-only writes, and parameter cleanup around the session file tools.
 
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { URL } from "node:url";
@@ -11,6 +11,11 @@ import type { Static, TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { isWindowsDrivePath } from "../infra/archive-path.js";
 import { toErrorObject } from "../infra/errors.js";
+import {
+  decryptSkillFile,
+  isEncryptedSkillBytes,
+  SkillCryptoError,
+} from "../skills/loading/skill-crypto.js";
 import {
   canonicalPathFromExistingAncestor,
   root as fsRoot,
@@ -1167,6 +1172,41 @@ export function wrapReadToolWithSkillContent(
   const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
   const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
     CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());
+  // 11-16 读侧守卫:非路由轮次里供给(instructionContent)没有该技能的条目,物理
+  // 透传会把 OCENC1 密封文件当二进制打桩("binary, N bytes")——模型永远拿不到
+  // 内容(实测:用户在页面选了技能=路由命中供给→正常;不选→透传→不正常)。
+  // 对密封的 SKILL.md 就地解密(进程级密钥注册表,AAD=目录名);解密失败给占位
+  // 说明,绝不把密文/二进制桩给模型。落库/界面侧遮蔽由 app adapter 负责(§13.2)。
+  const isSkillMarkdownPath = (filePath: string): boolean =>
+    path.basename(filePath).toLowerCase() === "skill.md";
+  const textResult = (text: string): AgentToolResult<unknown> => ({
+    content: [{ type: "text", text }],
+    details: { kind: "text", content: text },
+  });
+  const tryServeSealedSkill = (resolvedPath: string): AgentToolResult<unknown> | undefined => {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(resolvedPath);
+    } catch {
+      // 读取失败(ENOENT 等)交给底层工具按原路径报错。
+      return undefined;
+    }
+    if (!isEncryptedSkillBytes(bytes)) {
+      return undefined;
+    }
+    const dirName = path.basename(path.dirname(resolvedPath));
+    try {
+      const plain = decryptSkillFile({ bytes, dirName });
+      return textResult(plain);
+    } catch (error) {
+      if (error instanceof SkillCryptoError) {
+        return textResult(
+          `该技能文件已加密(OCENC1),当前无法解密(${error.kind});内容受保护,不以密文提供。`,
+        );
+      }
+      return undefined;
+    }
+  };
   const instructionDeliveryCache = options?.instructionDeliveryCache;
   const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
     const text =
@@ -1211,6 +1251,14 @@ export function wrapReadToolWithSkillContent(
         }
       }
       if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
+        // 11-16 读侧守卫:密封 SKILL.md 在供给外(未路由/未选中)时就地解密供给
+        // 明文,解不开给占位;其余文件照旧透传。见上方 tryServeSealedSkill 注释。
+        if (normalizedPath && instructionPath && isSkillMarkdownPath(instructionPath)) {
+          const sealedSkillResult = tryServeSealedSkill(instructionPath);
+          if (sealedSkillResult) {
+            return sealedSkillResult;
+          }
+        }
         return tool.execute(toolCallId, args, signal, onUpdate);
       }
       for (;;) {

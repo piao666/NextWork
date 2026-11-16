@@ -1,16 +1,28 @@
 diff --git a/src/agents/agent-tools.read.ts b/src/agents/agent-tools.read.ts
-index 5f07fdc..bce3802 100644
+index 5f07fdc..8f8fc1d 100644
 --- a/src/agents/agent-tools.read.ts
 +++ b/src/agents/agent-tools.read.ts
 @@ -2,6 +2,7 @@
  // Adds workspace-root guards, adaptive read paging, image validation, memory
  // append-only writes, and parameter cleanup around the session file tools.
  
-+import { realpathSync } from "node:fs";
++import { readFileSync, realpathSync } from "node:fs";
  import fs from "node:fs/promises";
  import path from "node:path";
  import { URL } from "node:url";
-@@ -52,7 +53,7 @@ import {
+@@ -10,6 +11,11 @@ import type { Static, TSchema } from "typebox";
+ import { Value } from "typebox/value";
+ import { isWindowsDrivePath } from "../infra/archive-path.js";
+ import { toErrorObject } from "../infra/errors.js";
++import {
++  decryptSkillFile,
++  isEncryptedSkillBytes,
++  SkillCryptoError,
++} from "../skills/loading/skill-crypto.js";
+ import {
+   canonicalPathFromExistingAncestor,
+   root as fsRoot,
+@@ -52,7 +58,7 @@ import {
    type ReadToolDetails,
    type ReadToolTruncationDetails,
  } from "./sessions/tools/index.js";
@@ -19,7 +31,7 @@ index 5f07fdc..bce3802 100644
  import {
    createBoundedReadTextPage,
    formatReadContinuationNotice,
-@@ -959,7 +960,6 @@ export function wrapToolWorkspaceRootGuardWithOptions(
+@@ -959,7 +965,6 @@ export function wrapToolWorkspaceRootGuardWithOptions(
  }
  
  type SandboxToolParams = {
@@ -27,7 +39,7 @@ index 5f07fdc..bce3802 100644
    root: string;
    bridge: SandboxFsBridge;
    memoryWriteProvenance?: MemoryWriteProvenanceObserver;
-@@ -969,9 +969,11 @@ type SandboxToolParams = {
+@@ -969,9 +974,11 @@ type SandboxToolParams = {
  };
  
  /** Create a sandbox-backed read tool with OpenClaw result normalization. */
@@ -41,7 +53,7 @@ index 5f07fdc..bce3802 100644
        operations: createSandboxReadOperations(params),
        maxBytes: resolveAdaptiveReadMaxBytes(params),
        modelBudget: resolveToolResultBudget(params.modelContextWindowTokens),
-@@ -987,9 +989,11 @@ export function createSandboxedReadTool(params: SandboxToolParams) {
+@@ -987,9 +994,11 @@ export function createSandboxedReadTool(params: SandboxToolParams) {
  }
  
  /** Create a sandbox-backed write tool with required-parameter validation. */
@@ -55,7 +67,7 @@ index 5f07fdc..bce3802 100644
        operations: createSandboxWriteOperations(params),
      }),
    );
-@@ -997,9 +1001,11 @@ export function createSandboxedWriteTool(params: SandboxToolParams) {
+@@ -997,9 +1006,11 @@ export function createSandboxedWriteTool(params: SandboxToolParams) {
  }
  
  /** Create a sandbox-backed edit tool with required-parameter validation. */
@@ -69,7 +81,7 @@ index 5f07fdc..bce3802 100644
        operations: createSandboxEditOperations(params),
      }),
    );
-@@ -1012,12 +1018,12 @@ export function createHostWorkspaceWriteTool(
+@@ -1012,12 +1023,12 @@ export function createHostWorkspaceWriteTool(
    options?: {
      containmentRoot?: string;
      workspaceOnly?: boolean;
@@ -84,7 +96,7 @@ index 5f07fdc..bce3802 100644
        operations: createHostWriteOperations(options?.containmentRoot ?? root, options),
      }),
    );
-@@ -1030,12 +1036,12 @@ export function createHostWorkspaceEditTool(
+@@ -1030,12 +1041,12 @@ export function createHostWorkspaceEditTool(
    options?: {
      containmentRoot?: string;
      workspaceOnly?: boolean;
@@ -99,7 +111,7 @@ index 5f07fdc..bce3802 100644
        operations: createHostEditOperations(options?.containmentRoot ?? root, options),
      }),
    );
-@@ -1112,21 +1118,55 @@ export function wrapReadToolWithSkillContent(
+@@ -1112,21 +1123,90 @@ export function wrapReadToolWithSkillContent(
      });
      return resolveToCwd(mapped, cwd);
    };
@@ -156,10 +168,45 @@ index 5f07fdc..bce3802 100644
 +  const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
 +  const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
 +    CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());
++  // 11-16 读侧守卫:非路由轮次里供给(instructionContent)没有该技能的条目,物理
++  // 透传会把 OCENC1 密封文件当二进制打桩("binary, N bytes")——模型永远拿不到
++  // 内容(实测:用户在页面选了技能=路由命中供给→正常;不选→透传→不正常)。
++  // 对密封的 SKILL.md 就地解密(进程级密钥注册表,AAD=目录名);解密失败给占位
++  // 说明,绝不把密文/二进制桩给模型。落库/界面侧遮蔽由 app adapter 负责(§13.2)。
++  const isSkillMarkdownPath = (filePath: string): boolean =>
++    path.basename(filePath).toLowerCase() === "skill.md";
++  const textResult = (text: string): AgentToolResult<unknown> => ({
++    content: [{ type: "text", text }],
++    details: { kind: "text", content: text },
++  });
++  const tryServeSealedSkill = (resolvedPath: string): AgentToolResult<unknown> | undefined => {
++    let bytes: Buffer;
++    try {
++      bytes = readFileSync(resolvedPath);
++    } catch {
++      // 读取失败(ENOENT 等)交给底层工具按原路径报错。
++      return undefined;
++    }
++    if (!isEncryptedSkillBytes(bytes)) {
++      return undefined;
++    }
++    const dirName = path.basename(path.dirname(resolvedPath));
++    try {
++      const plain = decryptSkillFile({ bytes, dirName });
++      return textResult(plain);
++    } catch (error) {
++      if (error instanceof SkillCryptoError) {
++        return textResult(
++          `该技能文件已加密(OCENC1),当前无法解密(${error.kind});内容受保护,不以密文提供。`,
++        );
++      }
++      return undefined;
++    }
++  };
    const instructionDeliveryCache = options?.instructionDeliveryCache;
    const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
      const text =
-@@ -1153,7 +1193,23 @@ export function wrapReadToolWithSkillContent(
+@@ -1153,8 +1233,32 @@ export function wrapReadToolWithSkillContent(
        const rawPath = record?.path;
        const normalizedPath =
          typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
@@ -182,9 +229,18 @@ index 5f07fdc..bce3802 100644
 +        }
 +      }
        if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
++        // 11-16 读侧守卫:密封 SKILL.md 在供给外(未路由/未选中)时就地解密供给
++        // 明文,解不开给占位;其余文件照旧透传。见上方 tryServeSealedSkill 注释。
++        if (normalizedPath && instructionPath && isSkillMarkdownPath(instructionPath)) {
++          const sealedSkillResult = tryServeSealedSkill(instructionPath);
++          if (sealedSkillResult) {
++            return sealedSkillResult;
++          }
++        }
          return tool.execute(toolCallId, args, signal, onUpdate);
        }
-@@ -1205,8 +1261,10 @@ export function wrapReadToolWithSkillContent(
+       for (;;) {
+@@ -1205,8 +1309,10 @@ export function wrapReadToolWithSkillContent(
              ))
            : tool;
        // Skill instructions are served whole. Some models still send paging arguments,
@@ -197,7 +253,7 @@ index 5f07fdc..bce3802 100644
        for (const key of ["offset", "limit", "cursor"]) {
          delete instructionArgs[key];
        }
-@@ -1274,15 +1332,10 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
+@@ -1274,15 +1380,10 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
        resolveQueueKey: (absolutePath: string, signal?: AbortSignal) =>
          resolveSandboxFileQueueKey(params, absolutePath, signal),
        mkdir: async (dir: string) => {
@@ -215,7 +271,7 @@ index 5f07fdc..bce3802 100644
        },
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-@@ -1301,12 +1354,7 @@ function createSandboxEditOperations(params: SandboxToolParams) {
+@@ -1301,12 +1402,7 @@ function createSandboxEditOperations(params: SandboxToolParams) {
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
        writeFile: (absolutePath: string, content: string) =>
@@ -229,7 +285,7 @@ index 5f07fdc..bce3802 100644
        statFile: (absolutePath: string) =>
          params.bridge.stat({ filePath: absolutePath, cwd: params.root }),
        access: (absolutePath: string) => assertSandboxFileExists(params, absolutePath),
-@@ -1369,7 +1417,6 @@ async function writeWorkspaceFile(
+@@ -1369,7 +1465,6 @@ async function writeWorkspaceFile(
    getRoot: () => ReturnType<typeof fsRoot>,
    absolutePath: string,
    content: string,
@@ -237,7 +293,7 @@ index 5f07fdc..bce3802 100644
  ) {
    // Validate the path before starting the fs-safe root: call getRoot() (which opens the
    // root dir, rejecting if the workspace is missing) only after toCanonicalRelativeWorkspacePath
-@@ -1383,16 +1430,13 @@ async function writeWorkspaceFile(
+@@ -1383,16 +1478,13 @@ async function writeWorkspaceFile(
    if (targetStat?.isSymbolicLink()) {
      throw new FsSafeError("symlink", `refusing to write to symlink: ${absolutePath}`);
    }
@@ -255,7 +311,7 @@ index 5f07fdc..bce3802 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1404,11 +1448,9 @@ function createHostWriteOperations(
+@@ -1404,11 +1496,9 @@ function createHostWriteOperations(
        {
          mkdir: async (dir: string) => {
            const resolved = resolveHostPath(dir);
@@ -268,7 +324,7 @@ index 5f07fdc..bce3802 100644
          readFile: async (absolutePath: string) =>
            fs.readFile(path.resolve(expandOsHomePrefix(absolutePath))),
          statFile: (absolutePath: string) =>
-@@ -1430,11 +1472,10 @@ function createHostWriteOperations(
+@@ -1430,11 +1520,10 @@ function createHostWriteOperations(
          const relative = toRelativeWorkspacePath(root, dir, { allowRoot: true });
          const resolved = relative ? path.resolve(root, relative) : path.resolve(root);
          await assertSandboxPath({ filePath: resolved, cwd: root, root });
@@ -281,7 +337,7 @@ index 5f07fdc..bce3802 100644
        readFile: async (absolutePath: string) => {
          // Canonicalize symlink parents like the write path: fs-safe 0.5.2
          // rejects intermediate symlinks by default, but in-workspace symlink
-@@ -1455,7 +1496,6 @@ function createHostEditOperations(
+@@ -1455,7 +1544,6 @@ function createHostEditOperations(
    root: string,
    options?: {
      workspaceOnly?: boolean;
@@ -289,7 +345,7 @@ index 5f07fdc..bce3802 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1468,8 +1508,7 @@ function createHostEditOperations(
+@@ -1468,8 +1556,7 @@ function createHostEditOperations(
          readFile: async (absolutePath: string) => {
            return await fs.readFile(resolveHostPath(absolutePath));
          },
@@ -299,7 +355,7 @@ index 5f07fdc..bce3802 100644
          statFile: (absolutePath: string) => statHostFile(resolveHostPath(absolutePath)),
          access: async (absolutePath: string) => {
            await fs.access(resolveHostPath(absolutePath));
-@@ -1496,7 +1535,7 @@ function createHostEditOperations(
+@@ -1496,7 +1583,7 @@ function createHostEditOperations(
          return safeRead.buffer;
        },
        writeFile: (absolutePath: string, content: string) =>
