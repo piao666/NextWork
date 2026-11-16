@@ -108,6 +108,40 @@ function copyTreeExceptSkillMd(srcDir, outDir) {
   }
 }
 
+// Frontmatter gate (source-side, dependency-free): the runtime loads skills with
+// a STRICT YAML parser and drops the whole skill on frontmatter errors — while
+// some marketplace authors (and the app's lenient installer parser) get away with
+// them. Fail here, at the producer, with the exact offending line.
+// 2026-11-16 incident: `version:1.0.0` (no space after the colon) installed fine
+// and was then dropped by the runtime ("Skipping invalid skill").
+function validateFrontmatter(text) {
+  const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fm) {
+    console.warn("[skill-encrypt] NOTE: no frontmatter block found; the runtime will load the skill by directory name only");
+    return;
+  }
+  const freeform = new Set(["description", "read_when", "summary"]);
+  const lines = fm[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const noSpace = lines[i].match(/^([A-Za-z_][\w.-]*):(\S.*)$/);
+    if (noSpace) {
+      fail(
+        `frontmatter line ${i + 1} "${lines[i]}" — the colon must be followed by a space: ` +
+        `"${noSpace[1]}: ${noSpace[2]}". The runtime YAML parser treats the whole line as a plain ` +
+        `scalar and silently drops the skill at load time (2026-11-16 incident: version:1.0.0)`,
+      );
+    }
+    const rich = lines[i].match(/^([A-Za-z_][\w.-]*):\s*(.*)$/);
+    const value = rich?.[2]?.trim();
+    if (rich && freeform.has(rich[1]) && value && value.includes(": ") && !/^(['"]).*\1$/.test(value)) {
+      console.warn(
+        `[skill-encrypt] NOTE: line ${i + 1} field "${rich[1]}" has an unquoted ": " — ` +
+        `quote the value to be safe (the runtime recovers it, other parsers may not)`,
+      );
+    }
+  }
+}
+
 function cmdEncrypt(args) {
   const dir = args.dir;
   const out = args.out;
@@ -120,6 +154,7 @@ function cmdEncrypt(args) {
   const plain = fs.readFileSync(skillFile);
   if (plain.length === 0) fail("SKILL.md is empty");
   if (isSeal(plain)) fail(`${skillFile} is already an OCENC1 seal`);
+  validateFrontmatter(plain.toString("utf8"));
   const sealed = seal(plain, dirName, key, kid);
   copyTreeExceptSkillMd(dir, out);
   fs.writeFileSync(path.join(out, "SKILL.md"), sealed);

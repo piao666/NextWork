@@ -52,6 +52,7 @@ import {
   skillSealKeyId,
   unsealSkillMarkdown,
 } from './skillSeal';
+import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
 import { scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
@@ -4163,9 +4164,23 @@ export class SkillManager {
     if (!unsealed.ok) {
       return { ok: false, reason: `encrypted package failed to decrypt (kid=${kid}): ${unsealed.message}` };
     }
-    const { frontmatter } = parseFrontmatter(unsealed.plain);
+    // 11-16:frontmatter 兼容层——规范化 runtime 严格解析器必炸的写法(如
+    // `version:1.0.0` 冒号后无空格),仍不可解析则拒装。事故背景见模块头注
+    //(product-survey:装机成功但 runtime "Skipping invalid skill" 丢弃,模型
+    // 拿不到内容)。注意必须在这里做,不能等到 materialize:装机身份(name)也
+    // 依赖 frontmatter,且两处 unseal 调用方(直装/pending 扫描)共用本漏斗。
+    const compat = normalizeFrontmatterForRuntime(unsealed.plain);
+    if (compat.ok !== true) {
+      // electron-tsconfig 下的既有模式(同上方 view 处理):联合收窄不可靠,显式取值。
+      const compatReason = (compat as { reason: string }).reason;
+      return {
+        ok: false,
+        reason: `密文包 frontmatter 无法用于装机:${compatReason}(请修复技能包后重新上架)`,
+      };
+    }
+    const { frontmatter } = parseFrontmatter(compat.plain);
     const frontmatterName = (String(frontmatter.name || '') || installDir).trim() || installDir;
-    return { ok: true, plain: unsealed.plain, kid, installDir, frontmatterName };
+    return { ok: true, plain: compat.plain, kid, installDir, frontmatterName };
   }
 
   /**

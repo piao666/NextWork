@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { unsealSkillMarkdown, isEncryptedSkillFileSync, sealSkillMarkdown, skillSealKeyId } from './skillSeal';
+import { masterKeyAsKeyring } from './skillCrypto';
 import {
   EMBEDDED_DISTRIBUTION_KEYRING,
   fetchDistributionKeysOnce,
@@ -228,8 +229,76 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       fs.rmSync(stagingRoot, { recursive: true, force: true });
     }
   });
+
+  it('normalizes broken frontmatter (version:1.0.0) so the runtime strict parser accepts it (2026-11-16 incident)', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      // 事故现场同款:冒号后无空格 —— app 宽容解析装得上,runtime 严格解析整技能丢弃。
+      const brokenPlain = [
+        '---',
+        'name: "pro-workflow"',
+        'description: "产品调查与评分。"',
+        'version:1.0.0',
+        '---',
+        '',
+        '# 产品调查',
+        'Confidential body marker 8642.',
+      ].join('\n');
+      const dir = path.join(stagingRoot, INSTALL_DIR);
+      fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'scripts', 'helper.py'), 'print("support")', 'utf8');
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), sealWithDist(brokenPlain, INSTALL_DIR));
+
+      const result = await manager.downloadSkill(dir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(true);
+      expect(result.error).toBeUndefined();
+
+      // 落盘密封文件解密后必须是规范化 frontmatter —— runtime 严格解析器可接受。
+      const landed = path.join(manager.getSkillsRoot(), INSTALL_DIR);
+      const landedBytes = fs.readFileSync(path.join(landed, 'SKILL.md'));
+      expect(isEncryptedSkillFileSync(path.join(landed, 'SKILL.md'))).toBe(true);
+      const unsealed = unsealSkillMarkdown({
+        bytes: landedBytes,
+        dirName: INSTALL_DIR,
+        keys: masterKeyAsKeyring(),
+      });
+      expect(unsealed.ok).toBe(true);
+      if (unsealed.ok) {
+        expect(unsealed.plain).toContain('version: 1.0.0');
+        expect(unsealed.plain).not.toContain('version:1.0.0');
+        expect(unsealed.plain).toContain('Confidential body marker 8642.');
+      }
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects install when the decrypted frontmatter cannot be repaired (fail-loud)', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      const brokenPlain = '---\nname: "unterminated\ndescription: ok\n---\nbody';
+      const dir = path.join(stagingRoot, INSTALL_DIR);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), sealWithDist(brokenPlain, INSTALL_DIR));
+      const result = await manager.downloadSkill(dir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('frontmatter');
+      expect(result.error).toContain('unterminated');
+      // 拒装后不留半装目录。
+      expect(fs.existsSync(path.join(manager.getSkillsRoot(), INSTALL_DIR))).toBe(false);
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
 });
 
-void unsealSkillMarkdown;
 void skillSealKeyId;
 void createCipheriv;
