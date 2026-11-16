@@ -766,8 +766,20 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (isNewAPI && result.status === 400 && !result.isStream && Buffer.isBuffer(result.body)) {
       const firstErrorMessage = extractErrorMessageFromBody(result.body);
       const thinkingBudgetFixResult = fixThinkingBudgetConstraintInBuffer(requestBody, firstErrorMessage);
-      if (thinkingBudgetFixResult.changed) {
-        requestBody = thinkingBudgetFixResult.body;
+      // 2026-11-16 现场（报障包 56b96c77）：glm-5.3 上游硬性要求
+      // max_completion_tokens ≤ 131072，引擎按 1M 上下文动态推的输出预算
+      // 88 万+被 400 拒收，3 轮模型重试全是同一枪。与 kimi thinking_budget
+      // 同一条 400 补救轨道：认出上游声明的合法区间 → 钳到上限 → 原样重发。
+      // 两条修复按错误文案互斥（thinking_budget 那句必含 thinking_budget 字样，
+      // 这句必含 Range 字样），先到先得，最多各重试一次。
+      const maxCompletionTokensRangeFixResult = thinkingBudgetFixResult.changed
+        ? { changed: false as const, body: requestBody, clampedTo: undefined }
+        : fixMaxCompletionTokensRangeInBuffer(requestBody, firstErrorMessage);
+      const appliedFix = thinkingBudgetFixResult.changed
+        ? thinkingBudgetFixResult
+        : maxCompletionTokensRangeFixResult;
+      if (appliedFix.changed) {
+        requestBody = appliedFix.body;
         result = await forwardRequestWithTransientRetry(
           upstreamUrl,
           req.method || 'POST',
@@ -776,11 +788,18 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           req.headers,
           clientVersion,
         );
-        console.info(
-          '[OpenClawTokenProxy] Retried request after fixing thinking budget constraint'
-          + ` (thinking_budget=${thinkingBudgetFixResult.adjustedThinkingBudget ?? 'unchanged'}`
-          + `, max_completion_tokens=${thinkingBudgetFixResult.adjustedMaxCompletionTokens ?? 'unchanged'})`,
-        );
+        if (thinkingBudgetFixResult.changed) {
+          console.info(
+            '[OpenClawTokenProxy] Retried request after fixing thinking budget constraint'
+            + ` (thinking_budget=${thinkingBudgetFixResult.adjustedThinkingBudget ?? 'unchanged'}`
+            + `, max_completion_tokens=${thinkingBudgetFixResult.adjustedMaxCompletionTokens ?? 'unchanged'})`,
+          );
+        } else {
+          console.info(
+            '[OpenClawTokenProxy] Retried request after clamping max_completion_tokens'
+            + ` from upstream range error (clampedTo=${maxCompletionTokensRangeFixResult.clampedTo ?? 'unknown'})`,
+          );
+        }
       }
     }
 
@@ -1141,6 +1160,99 @@ function fixThinkingBudgetConstraintInBuffer(
       changed: true,
       body: Buffer.from(JSON.stringify(parsed)),
       adjustedMaxCompletionTokens: nextMaxCompletionTokens,
+    };
+  } catch {
+    return { changed: false, body };
+  }
+}
+
+/**
+ * 2026-11-16 现场（报障包 56b96c77，会话 56b96c77-e13a-4787-b213-ec9744e2153f，
+ * 「查询我上周的考勤时长」）：glm-5.3 走测试 NewAPI 网关
+ * （model-api-test.maas.com.cn）时，引擎对本地 proxy-like 端点会把输出上限
+ * 动态钳到「上下文窗口 − 估算输入」（openai-completions-params.ts 的
+ * remainingBudget 分支）——glm-5.3 声明 1M 窗口，长会话一轮推出
+ * max_completion_tokens=888554；上游硬性要求该参数 ≤ 131072，回
+ *   400 InternalError.Algo.InvalidParameter:
+ *   Range of max_completion_tokens should be [1, 131072]
+ * 引擎的 3 轮模型重试每次重算每次都超（值随错误消息入史递减：888554 → 882736
+ * → 877485 → 872146），全是确定性 400，界面落成「请求内容异常」。
+ *
+ * 修法与 kimi thinking_budget（1112，e533d1f0）同一条补救轨道：认出上游报错里
+ * 声明的合法区间（[min, max] 或 between A and B），把请求体的
+ * max_completion_tokens（兼容 max_tokens 字段）钳到 max，原样重试一次。
+ * - 上游将来放开上限 → 错误不再出现，本分支不触发，零影响；
+ * - 钳后 thinking_budget 若反超新上限，一并压到 max − 1，避免下一枪
+ *   「must be greater than thinking_budget」；
+ * - 区间解析失败 / body 缺字段 / 当前值本就合规 → 原样透传，交给上层换模型兜底。
+ */
+function fixMaxCompletionTokensRangeInBuffer(
+  body: Buffer,
+  errorMessage: string,
+): { changed: boolean; body: Buffer; clampedTo?: number } {
+  const normalized = errorMessage.toLowerCase();
+  if (!normalized.includes('max_completion_tokens')) {
+    return { changed: false, body };
+  }
+  const bracketMatch = /max_completion_tokens[^\]]*\[\s*(\d+)\s*,\s*(\d+)\s*\]/i
+    .exec(errorMessage);
+  const betweenMatch = /max_completion_tokens.*between\s+(\d+)\s*(?:and|-)\s+(\d+)/i
+    .exec(errorMessage);
+  const match = bracketMatch ?? betweenMatch;
+  if (!match) {
+    return { changed: false, body };
+  }
+  const rangeMin = Math.max(1, Number(match[1]));
+  const rangeMax = Math.max(rangeMin, Number(match[2]));
+
+  if (body.length === 0) {
+    return { changed: false, body };
+  }
+
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as unknown;
+    if (!isRecord(parsed)) {
+      return { changed: false, body };
+    }
+
+    const maxCompletionTokensRaw = parsed.max_completion_tokens;
+    const maxTokensRaw = parsed.max_tokens;
+    const currentMaxCompletionTokens = typeof maxCompletionTokensRaw === 'number'
+      ? maxCompletionTokensRaw
+      : typeof maxTokensRaw === 'number'
+        ? maxTokensRaw
+        : null;
+    if (
+      currentMaxCompletionTokens === null
+      || !Number.isFinite(currentMaxCompletionTokens)
+    ) {
+      return { changed: false, body };
+    }
+
+    const normalizedCurrent = Math.max(1, Math.floor(currentMaxCompletionTokens));
+    if (normalizedCurrent <= rangeMax) {
+      return { changed: false, body };
+    }
+
+    const nextMaxCompletionTokens = Math.min(normalizedCurrent, rangeMax);
+    parsed.max_completion_tokens = nextMaxCompletionTokens;
+    if ('max_tokens' in parsed) {
+      delete parsed.max_tokens;
+    }
+    // thinking_budget 反超钳后上限会在下一枪报「must be greater than
+    // thinking_budget」；直接压到 max − 1，省一次 400 往返。
+    const thinkingBudgetRaw = parsed.thinking_budget;
+    if (
+      typeof thinkingBudgetRaw === 'number'
+      && Number.isFinite(thinkingBudgetRaw)
+      && thinkingBudgetRaw >= nextMaxCompletionTokens
+    ) {
+      parsed.thinking_budget = Math.max(0, nextMaxCompletionTokens - 1);
+    }
+    return {
+      changed: true,
+      body: Buffer.from(JSON.stringify(parsed)),
+      clampedTo: nextMaxCompletionTokens,
     };
   } catch {
     return { changed: false, body };
@@ -1942,6 +2054,7 @@ export const __openClawTokenProxyTestUtils = {
   extractQuotaErrorFromProxyErrorPayload,
   extractQuotaErrorFromProxySSEPacket,
   fixThinkingBudgetConstraintInBuffer,
+  fixMaxCompletionTokensRangeInBuffer,
   hydrateGeminiChatCompletionsBody,
   hydrateGeminiToolCallThoughtSignatures,
   buildUpstreamRequestHeaders,
