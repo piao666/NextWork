@@ -111,6 +111,7 @@ import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscri
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
+import { getOpenClawEngineHomeDir } from '../../../shared/openclawEngineHome';
 import { SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -769,9 +770,12 @@ function normalizeSkillFilterKeys(
   return normalized;
 }
 
-const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
-  app.getPath('userData'),
-  'openclaw',
+// 11-16 修复:catalog 目录必须取 live 引擎家(openclaw-8.1)。legacy 树
+// (<userData>/openclaw)的读会被 runtime 重定向到 live 家——catalog 写/通告
+// legacy 路径等于让模型读一个必 404 的地址(模型随后 shell 兜底裸读密封
+// SKILL.md)。详见 shared/openclawEngineHome.ts 头注。
+const getGeneratedSkillCatalogDirectory = (): string => path.join(
+  getOpenClawEngineHomeDir(app.getPath('userData')),
   'generated',
   SkillCatalog.Id,
 );
@@ -815,6 +819,7 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 import {
   ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
   isEncryptedSkillRead,
+  looksLikeEncryptedSkillSealDump,
 } from './encryptedSkillMasking';
 
 const collectEncryptedSkillReadIds = (
@@ -9953,10 +9958,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
       skillCatalogIndexPath: path.join(
-        app.getPath('userData'),
-        'openclaw',
-        'generated',
-        SkillCatalog.Id,
+        getGeneratedSkillCatalogDirectory(),
         SkillCatalog.IndexFileName,
       ).replace(/\\/g, '/'),
     });
@@ -11838,9 +11840,12 @@ this.logAssistantModelLabel(
       if (!msgToolCallId) continue;
       if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
       // 11-12: 加密技能 read 的回灌不落明文——占位 + 长度门槛比较跳过。
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(msgToolCallId);
-
+      // 11-16: 内容级兜底——历史里的 exec 倾倒(OCENC1 开头)同样只写占位。
       const rawText = extractMessageText(msg);
+      const isEncryptedSkillResult = Boolean(
+        (msgToolCallId && turn.encryptedSkillReadToolCallIds?.has(msgToolCallId))
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       if (!text.trim()) continue;
 
@@ -12124,8 +12129,13 @@ this.logAssistantModelLabel(
       if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
         || (role !== 'toolResult' && role !== 'tool')) continue;
 
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(toolCallId);
+      // 11-12: 增量回灌同样从 tool_use args 重新推导加密 read id,结果只写占位。
+      // 11-16: 内容级兜底——exec 倾倒(OCENC1 开头)的历史结果同样只写占位。
       const rawText = extractMessageText(message);
+      const isEncryptedSkillResult = Boolean(
+        turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
       const previousText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
@@ -16891,6 +16901,18 @@ this.logAssistantModelLabel(
     // 防御式访问:测试直接构造 ActiveTurn 字面量,不带该字段时语义=不遮蔽。
     if (phase === 'start' && isEncryptedSkillRead(toolNameRaw, data.args, this.encryptedSkillDirNames)) {
       (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+    }
+    // 11-16 内容级兜底:模型绕开 read 用 exec/Shell(Get-Content 等)倾倒密封文件时,
+    // 结果文本以 OCENC1 魔数开头——即时登记,后续按加密技能结果遮蔽(占位)。
+    // update 检查流式首片,result 检查全文,登记后本事件即生效。
+    if (!turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+      && (phase === 'update' || phase === 'result')) {
+      const phaseText = phase === 'result'
+        ? extractToolText(data.result)
+        : extractToolText(data.partialResult);
+      if (phaseText && looksLikeEncryptedSkillSealDump(phaseText)) {
+        (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+      }
     }
     const encryptedSkillRead = Boolean(toolCallId && turn.encryptedSkillReadToolCallIds?.has(toolCallId));
     logThinkingDiagnostic(

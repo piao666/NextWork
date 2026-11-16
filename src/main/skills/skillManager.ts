@@ -10,6 +10,7 @@ import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
+import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
@@ -2411,13 +2412,34 @@ export class SkillManager {
   }
 
   private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
-    const generatedRoot = path.resolve(app.getPath('userData'), 'openclaw', 'generated');
+    // 11-16 修复:catalog 必须落在**live 引擎家**(openclaw-8.1)。此前写在 legacy
+    // 树(<userData>/openclaw),而 runtime 的读工具会把 legacy 路径重定向到 live
+    // 家(zz-openclaw-legacy-home-path-redirect)——模型按提示词里的 legacy 路径读
+    // INDEX.md 必 404,随后掉进 shell 兜底裸读密封 SKILL.md(密文乱码进上下文)。
+    // 见 shared/openclawEngineHome.ts 头注。
+    const generatedRoot = path.join(getOpenClawEngineHomeDir(app.getPath('userData')), 'generated');
     const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
     this.skillCatalogIndexEntries = result.indexEntries;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
+    }
+    // 一次性清理 legacy 树的旧 catalog 副本:它只会误导 shell 兜底读(read 工具的
+    // 读已重定向到 live 家),留着还等于每次都在"复活死树"。
+    try {
+      const legacyCatalogDir = path.join(
+        app.getPath('userData'),
+        LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME,
+        'generated',
+        SkillCatalog.Id,
+      );
+      if (fs.existsSync(legacyCatalogDir)) {
+        fs.rmSync(legacyCatalogDir, { recursive: true, force: true });
+        console.log('[SkillCatalog] Removed the legacy-tree catalog copy:', legacyCatalogDir);
+      }
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to remove the legacy-tree catalog copy:', error);
     }
   }
   syncSkillCatalogFromLocalSkills(): void {
