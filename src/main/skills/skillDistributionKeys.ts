@@ -2,7 +2,7 @@
  * 11-12 技能静态加密 §14.4/§14.6:分发密钥族(市场密文包的解钥匙)。
  *
  * 合并 keyring = 内嵌基线(构建时注入) ∪ 本地缓存(userData JSON,含 version 供
- * since 增量) ∪ 服务端 `GET /api/v1/skill-dist-keys` 懒刷新(装机 kid miss 时拉一次,
+ * since 增量) ∪ 服务端 `GET /api/skill-dist-keys` 懒刷新(装机 kid miss 时拉一次,
  * 无常态轮询)。接口未上线/未配置/失败 → 静默退化只用前两源,**永不抛错阻塞明文技能**。
  *
  * 密钥混淆级(可从二进制提取),服务端下发提升的是控制力(轮换免发版/吊销/按用户
@@ -12,7 +12,7 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
-import { getNextclawAdminBaseUrl } from '../libs/endpoints';
+import { getAppBackendBaseUrl } from '../libs/endpoints';
 
 /**
  * 内嵌基线 keyring:kid → base64(32B)。构建脚本在发版前注入首批 kid(P2 与构建期
@@ -106,6 +106,9 @@ export function peekDistributionKeyringVersion(): number | undefined {
  * false(静默退化),调用方随后用 miss 报"缺少分发密钥 kid=xxx"。
  *
  * 实际契约(服务端对接文档 2026-11-13,与设计稿的偏离):路径无 /api/v1 前缀;
+ * **host = getAppBackendBaseUrl()(nextclaw-server,与 /api/skills/list 同一服务)**,
+ * 不是 zs-admin——2026-11-16 实测 zs-admin 上该路径 404(此前误判为 Electron
+ * net 栈怪癖,换 Node https/加 UA 都没治到病根;见 main.ts provider 处头注);
  * StandardResponse 信封,成功 = HTTP 200 且 code === 200(勿沿用技能列表的
  * code=0);无授权 = 200 + 空 keys(静默);未登录 = 401(静默)。retired 为
  * 全集(不限本人授权),收到即从缓存剔除。
@@ -113,7 +116,7 @@ export function peekDistributionKeyringVersion(): number | undefined {
 export async function fetchDistributionKeysOnce(): Promise<boolean> {
   if (!fetchWithAuthProvider) return false;
   const cache = readCachedKeyring();
-  const url = `${getNextclawAdminBaseUrl()}/api/skill-dist-keys`
+  const url = `${getAppBackendBaseUrl()}/api/skill-dist-keys`
     + (cache.version !== undefined ? `?since=${cache.version}` : '');
   try {
     const response = await fetchWithAuthProvider(url);

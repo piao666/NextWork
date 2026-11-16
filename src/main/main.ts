@@ -7640,10 +7640,12 @@ if (!gotTheLock) {
   // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
   // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys。失败静默退化,
   // 永不阻塞明文技能。
-  // ⚠️ 不走 authSessionManager.fetchWithAuth(Electron net.fetch)——实测该通道
-  // 对本接口返回 404(Node https / curl 均正常返回 200+code,原因待查,疑与
-  // Electron net 栈的代理/路由行为有关);改用 Node https 模块 + 登录 token,
-  // 与技能市场列表的 fetchMarketplace 同姿势(已知能通)。
+  // ⚠️ 2026-11-16 根因勘误:此前这里把 404 归咎于 Electron net.fetch 的代理/路由
+  // 怪癖——错。404 是**真 404**:skillDistributionKeys 当时用 getNextclawAdminBaseUrl
+  // (zs-admin)拼 URL,而接口部署在 nextclaw-server(getAppBackendBaseUrl,与
+  // /api/skills/list 同服务;curl 实测 zs-admin 404 / nextclaw-server 200+keys)。
+  // URL 已在 skillDistributionKeys.ts 修正;Node https 传输保留——与技能市场
+  // fetchCustomMarketplace 同姿势,实测可用。
   setDistributionKeysAuthProvider((url: string) => new Promise<Response>((resolve, reject) => {
     import('https').then(https => {
       const headers: Record<string, string> = {
