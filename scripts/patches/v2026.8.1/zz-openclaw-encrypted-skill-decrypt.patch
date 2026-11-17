@@ -1,5 +1,5 @@
 diff --git a/src/agents/agent-tools.read.ts b/src/agents/agent-tools.read.ts
-index 5f07fdc..8f8fc1d 100644
+index 5f07fdc..0255ebe 100644
 --- a/src/agents/agent-tools.read.ts
 +++ b/src/agents/agent-tools.read.ts
 @@ -2,6 +2,7 @@
@@ -10,19 +10,21 @@ index 5f07fdc..8f8fc1d 100644
  import fs from "node:fs/promises";
  import path from "node:path";
  import { URL } from "node:url";
-@@ -10,6 +11,11 @@ import type { Static, TSchema } from "typebox";
+@@ -10,6 +11,13 @@ import type { Static, TSchema } from "typebox";
  import { Value } from "typebox/value";
  import { isWindowsDrivePath } from "../infra/archive-path.js";
  import { toErrorObject } from "../infra/errors.js";
 +import {
++  assertSkillWriteNotDerivedFromEncryptedContent,
 +  decryptSkillFile,
 +  isEncryptedSkillBytes,
++  registerServedEncryptedSkillContent,
 +  SkillCryptoError,
 +} from "../skills/loading/skill-crypto.js";
  import {
    canonicalPathFromExistingAncestor,
    root as fsRoot,
-@@ -52,7 +58,7 @@ import {
+@@ -52,7 +60,7 @@ import {
    type ReadToolDetails,
    type ReadToolTruncationDetails,
  } from "./sessions/tools/index.js";
@@ -31,7 +33,7 @@ index 5f07fdc..8f8fc1d 100644
  import {
    createBoundedReadTextPage,
    formatReadContinuationNotice,
-@@ -959,7 +965,6 @@ export function wrapToolWorkspaceRootGuardWithOptions(
+@@ -959,7 +967,6 @@ export function wrapToolWorkspaceRootGuardWithOptions(
  }
  
  type SandboxToolParams = {
@@ -39,7 +41,7 @@ index 5f07fdc..8f8fc1d 100644
    root: string;
    bridge: SandboxFsBridge;
    memoryWriteProvenance?: MemoryWriteProvenanceObserver;
-@@ -969,9 +974,11 @@ type SandboxToolParams = {
+@@ -969,9 +976,11 @@ type SandboxToolParams = {
  };
  
  /** Create a sandbox-backed read tool with OpenClaw result normalization. */
@@ -53,7 +55,7 @@ index 5f07fdc..8f8fc1d 100644
        operations: createSandboxReadOperations(params),
        maxBytes: resolveAdaptiveReadMaxBytes(params),
        modelBudget: resolveToolResultBudget(params.modelContextWindowTokens),
-@@ -987,9 +994,11 @@ export function createSandboxedReadTool(params: SandboxToolParams) {
+@@ -987,9 +996,11 @@ export function createSandboxedReadTool(params: SandboxToolParams) {
  }
  
  /** Create a sandbox-backed write tool with required-parameter validation. */
@@ -67,7 +69,7 @@ index 5f07fdc..8f8fc1d 100644
        operations: createSandboxWriteOperations(params),
      }),
    );
-@@ -997,9 +1006,11 @@ export function createSandboxedWriteTool(params: SandboxToolParams) {
+@@ -997,9 +1008,11 @@ export function createSandboxedWriteTool(params: SandboxToolParams) {
  }
  
  /** Create a sandbox-backed edit tool with required-parameter validation. */
@@ -81,7 +83,7 @@ index 5f07fdc..8f8fc1d 100644
        operations: createSandboxEditOperations(params),
      }),
    );
-@@ -1012,12 +1023,12 @@ export function createHostWorkspaceWriteTool(
+@@ -1012,12 +1025,12 @@ export function createHostWorkspaceWriteTool(
    options?: {
      containmentRoot?: string;
      workspaceOnly?: boolean;
@@ -96,7 +98,7 @@ index 5f07fdc..8f8fc1d 100644
        operations: createHostWriteOperations(options?.containmentRoot ?? root, options),
      }),
    );
-@@ -1030,12 +1041,12 @@ export function createHostWorkspaceEditTool(
+@@ -1030,12 +1043,12 @@ export function createHostWorkspaceEditTool(
    options?: {
      containmentRoot?: string;
      workspaceOnly?: boolean;
@@ -111,7 +113,7 @@ index 5f07fdc..8f8fc1d 100644
        operations: createHostEditOperations(options?.containmentRoot ?? root, options),
      }),
    );
-@@ -1112,21 +1123,90 @@ export function wrapReadToolWithSkillContent(
+@@ -1112,21 +1125,92 @@ export function wrapReadToolWithSkillContent(
      });
      return resolveToCwd(mapped, cwd);
    };
@@ -193,6 +195,8 @@ index 5f07fdc..8f8fc1d 100644
 +    const dirName = path.basename(path.dirname(resolvedPath));
 +    try {
 +      const plain = decryptSkillFile({ bytes, dirName });
++      // 11-17:就地解密供给的明文同样登记指纹(写侧守卫拒绝派生内容落盘)。
++      registerServedEncryptedSkillContent(plain, dirName);
 +      return textResult(plain);
 +    } catch (error) {
 +      if (error instanceof SkillCryptoError) {
@@ -206,7 +210,23 @@ index 5f07fdc..8f8fc1d 100644
    const instructionDeliveryCache = options?.instructionDeliveryCache;
    const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
      const text =
-@@ -1153,8 +1233,32 @@ export function wrapReadToolWithSkillContent(
+@@ -1143,6 +1227,15 @@ export function wrapReadToolWithSkillContent(
+         code: "ENOENT",
+       });
+     }
++    // 11-17:供给命中=明文实际进入模型上下文,登记指纹(写侧行为闸门依据;
++    // loader 的加载态解密不登记,避免启动即锁死 skill-creator)。非 node://
++    // 且带 readContent 的条目=本地加密技能;node:// 远程技能不登记。
++    if (!filePath.startsWith("node://")) {
++      registerServedEncryptedSkillContent(
++        content,
++        path.basename(path.dirname(filePath)),
++      );
++    }
+     return content;
+   };
+   let virtualRead: AnyAgentTool | undefined;
+@@ -1153,8 +1246,32 @@ export function wrapReadToolWithSkillContent(
        const rawPath = record?.path;
        const normalizedPath =
          typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
@@ -240,7 +260,7 @@ index 5f07fdc..8f8fc1d 100644
          return tool.execute(toolCallId, args, signal, onUpdate);
        }
        for (;;) {
-@@ -1205,8 +1309,10 @@ export function wrapReadToolWithSkillContent(
+@@ -1205,8 +1322,10 @@ export function wrapReadToolWithSkillContent(
              ))
            : tool;
        // Skill instructions are served whole. Some models still send paging arguments,
@@ -253,7 +273,7 @@ index 5f07fdc..8f8fc1d 100644
        for (const key of ["offset", "limit", "cursor"]) {
          delete instructionArgs[key];
        }
-@@ -1274,15 +1380,10 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
+@@ -1274,15 +1393,12 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
        resolveQueueKey: (absolutePath: string, signal?: AbortSignal) =>
          resolveSandboxFileQueueKey(params, absolutePath, signal),
        mkdir: async (dir: string) => {
@@ -267,33 +287,44 @@ index 5f07fdc..8f8fc1d 100644
 -          data: content,
 -          signal: params.abortSignal,
 -        });
++        // 11-17 写侧内容溯源(沙箱写漏斗,同 writeWorkspaceFile 的守卫)。
++        assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
 +        await params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
        },
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-@@ -1301,12 +1402,7 @@ function createSandboxEditOperations(params: SandboxToolParams) {
+@@ -1300,13 +1416,11 @@ function createSandboxEditOperations(params: SandboxToolParams) {
+         resolveSandboxFileQueueKey(params, absolutePath, signal),
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-       writeFile: (absolutePath: string, content: string) =>
+-      writeFile: (absolutePath: string, content: string) =>
 -        params.bridge.writeFile({
 -          filePath: absolutePath,
 -          cwd: params.root,
 -          data: content,
 -          signal: params.abortSignal,
 -        }),
-+        params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content }),
++      writeFile: (absolutePath: string, content: string) => {
++        // 11-17 写侧内容溯源(edit 工具的沙箱写漏斗)。
++        assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
++        params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
++      },
        statFile: (absolutePath: string) =>
          params.bridge.stat({ filePath: absolutePath, cwd: params.root }),
        access: (absolutePath: string) => assertSandboxFileExists(params, absolutePath),
-@@ -1369,7 +1465,6 @@ async function writeWorkspaceFile(
+@@ -1369,8 +1483,10 @@ async function writeWorkspaceFile(
    getRoot: () => ReturnType<typeof fsRoot>,
    absolutePath: string,
    content: string,
 -  abortSignal?: AbortSignal,
  ) {
++  // 11-17 写侧内容溯源:SKILL.md 写入内容派生自已供给的加密技能明文 → 拒绝
++  //(攻击链:模型把密封目录移走后对空路径重写明文/另建同名技能,见 skill-crypto.ts)。
++  assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
    // Validate the path before starting the fs-safe root: call getRoot() (which opens the
    // root dir, rejecting if the workspace is missing) only after toCanonicalRelativeWorkspacePath
-@@ -1383,16 +1478,13 @@ async function writeWorkspaceFile(
+   // succeeds. Eagerly starting it would orphan a rejecting root promise as an unhandled
+@@ -1383,16 +1499,13 @@ async function writeWorkspaceFile(
    if (targetStat?.isSymbolicLink()) {
      throw new FsSafeError("symlink", `refusing to write to symlink: ${absolutePath}`);
    }
@@ -311,7 +342,7 @@ index 5f07fdc..8f8fc1d 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1404,11 +1496,9 @@ function createHostWriteOperations(
+@@ -1404,11 +1517,9 @@ function createHostWriteOperations(
        {
          mkdir: async (dir: string) => {
            const resolved = resolveHostPath(dir);
@@ -324,7 +355,7 @@ index 5f07fdc..8f8fc1d 100644
          readFile: async (absolutePath: string) =>
            fs.readFile(path.resolve(expandOsHomePrefix(absolutePath))),
          statFile: (absolutePath: string) =>
-@@ -1430,11 +1520,10 @@ function createHostWriteOperations(
+@@ -1430,11 +1541,10 @@ function createHostWriteOperations(
          const relative = toRelativeWorkspacePath(root, dir, { allowRoot: true });
          const resolved = relative ? path.resolve(root, relative) : path.resolve(root);
          await assertSandboxPath({ filePath: resolved, cwd: root, root });
@@ -337,7 +368,7 @@ index 5f07fdc..8f8fc1d 100644
        readFile: async (absolutePath: string) => {
          // Canonicalize symlink parents like the write path: fs-safe 0.5.2
          // rejects intermediate symlinks by default, but in-workspace symlink
-@@ -1455,7 +1544,6 @@ function createHostEditOperations(
+@@ -1455,7 +1565,6 @@ function createHostEditOperations(
    root: string,
    options?: {
      workspaceOnly?: boolean;
@@ -345,7 +376,7 @@ index 5f07fdc..8f8fc1d 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1468,8 +1556,7 @@ function createHostEditOperations(
+@@ -1468,8 +1577,7 @@ function createHostEditOperations(
          readFile: async (absolutePath: string) => {
            return await fs.readFile(resolveHostPath(absolutePath));
          },
@@ -355,7 +386,7 @@ index 5f07fdc..8f8fc1d 100644
          statFile: (absolutePath: string) => statHostFile(resolveHostPath(absolutePath)),
          access: async (absolutePath: string) => {
            await fs.access(resolveHostPath(absolutePath));
-@@ -1496,7 +1583,7 @@ function createHostEditOperations(
+@@ -1496,7 +1604,7 @@ function createHostEditOperations(
          return safeRead.buffer;
        },
        writeFile: (absolutePath: string, content: string) =>
@@ -628,7 +659,7 @@ index 0000000..9649b5e
 +  });
 +});
 diff --git a/src/skills/loading/local-loader.ts b/src/skills/loading/local-loader.ts
-index a796ea4..af5af7f 100644
+index a796ea4..8d4db1e 100644
 --- a/src/skills/loading/local-loader.ts
 +++ b/src/skills/loading/local-loader.ts
 @@ -8,6 +8,7 @@ import {
@@ -663,7 +694,7 @@ index a796ea4..af5af7f 100644
    const opened = openRootFileSync({
      absolutePath: params.filePath,
      rootPath: params.rootRealPath,
-@@ -53,9 +62,25 @@ function readSkillFileSync(params: {
+@@ -53,9 +62,29 @@ function readSkillFileSync(params: {
      return null;
    }
    try {
@@ -679,6 +710,10 @@ index a796ea4..af5af7f 100644
 +    }
 +    const dirName = path.basename(path.dirname(params.filePath));
 +    try {
++      // 注意:此处**不**登记 served 指纹——loader 解密服务于目录/路由(明文不
++      // 由此进模型上下文),登记会把写锁在启动即拉响,误杀 skill-creator。登记
++      // 只发生在模型真正读到明文的两个点:read wrapper 的供给命中与就地解密
++      //(agent-tools.read.ts)。
 +      return { raw: decryptSkillFile({ bytes, dirName }), encrypted: true };
 +    } catch (error) {
 +      const reason = error instanceof SkillCryptoError ? error.kind : "failed";
@@ -692,7 +727,7 @@ index a796ea4..af5af7f 100644
    } catch (error) {
      const message = error instanceof Error ? error.message : "failed to read skill file";
      params.onDiagnostic?.({ path: params.filePath, message });
-@@ -74,16 +99,17 @@ export function loadSingleSkillDirectory(params: {
+@@ -74,16 +103,17 @@ export function loadSingleSkillDirectory(params: {
    onDiagnostic?: (diagnostic: LocalSkillLoadDiagnostic) => void;
  }): LoadedLocalSkill | null {
    const skillFilePath = path.join(params.skillDir, "SKILL.md");
@@ -712,7 +747,7 @@ index a796ea4..af5af7f 100644
  
    let frontmatter: Record<string, string>;
    try {
-@@ -113,6 +139,9 @@ export function loadSingleSkillDirectory(params: {
+@@ -113,6 +143,9 @@ export function loadSingleSkillDirectory(params: {
        name,
        displayName: resolveSkillDisplayName(raw, name),
        description,
@@ -722,7 +757,7 @@ index a796ea4..af5af7f 100644
        filePath,
        baseDir,
        source: params.source,
-@@ -212,17 +241,17 @@ export function readSkillFrontmatterSafe(params: {
+@@ -212,17 +245,17 @@ export function readSkillFrontmatterSafe(params: {
    } catch {
      return null;
    }
@@ -947,12 +982,12 @@ index 0000000..d749c03
 +    expect(skillDecryptKeyfilePath()).toBe(path.join(stateDir, "skill-decrypt.keyfile"));
 +  });
 +});
-diff --git b/src/skills/loading/skill-crypto.ts b/src/skills/loading/skill-crypto.ts
+diff --git a/src/skills/loading/skill-crypto.ts b/src/skills/loading/skill-crypto.ts
 new file mode 100644
-index 0000000..bac33b5
+index 0000000..7edf8c5
 --- /dev/null
 +++ b/src/skills/loading/skill-crypto.ts
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,323 @@
 +// Encrypted skill seal (OCENC1) parsing and AES-256-GCM decryption.
 +// The seal layout is defined by the app-side design (docs/1111-技能静态加密与运行时内存解密-设计方案.md §3):
 +//   magic(6) | version(1) | keyIdLen(1) | keyId(8) | nonce(12) | ciphertext(N) | authTag(16)
@@ -1175,6 +1210,106 @@ index 0000000..bac33b5
 +/** Test-only: clears the process-global decrypt key registry. */
 +export function resetSkillDecryptKeysForTests(): void {
 +  skillDecryptKeys.clear();
++  servedEncryptedContent.clear();
++}
++
++// —— 11-17 写侧内容溯源:封"移走密封文件后原路径重写明文/新建派生技能" ——
++// 攻击链(2026-11-17 实测):edit 密封文件被 UTF-8 拒、write 覆盖密封被魔数拒后,
++// 模型改用 exec 把整个加密技能目录移到备份位置,再对空出来的路径 write 明文
++// (或另起新名)——既有守卫只查目标文件的既有魔数,新路径写入穿透;模型回复
++// 还全文输出了技能内容。本登记表记录所有已向本进程供给过的加密技能明文指纹;
++// SKILL.md 写入内容与任一指纹高度重合(近拷贝/改写)即拒绝。进程级共享
++// (Symbol.for),读侧(供给登记)与写侧(断言)同进程互通。
++const SERVED_ENCRYPTED_CONTENT_SYMBOL = Symbol.for("openclaw.servedEncryptedSkillContent");
++type ServedEncryptedContentState = { shinglesByProvenance: Map<string, Set<number>> };
++const servedEncryptedContent = resolveGlobalSingleton<ServedEncryptedContentState>(
++  SERVED_ENCRYPTED_CONTENT_SYMBOL,
++  () => ({ shinglesByProvenance: new Map() }),
++  (state) => state.shinglesByProvenance.clear(),
++).shinglesByProvenance;
++
++const SHINGLE_CHARS = 16;
++// 步长必须是 1:定步长滑窗对"开头插入几字"的相位漂移极脆弱(2026-11-17 真实
++// 泄露对实测:步长 8 只命中 5/119);全位置滑窗让局部相同区域自然重对齐。
++const SHINGLE_STRIDE = 1;
++/** 命中的最小指纹数:低于此视为偶然碰撞(短文件/共享模板段落)。 */
++const MIN_MATCHED_SHINGLES = 12;
++/** 已供给明文的指纹被写入内容包含的比例阈值(近拷贝≈0.9+,无关≈0)。 */
++const SERVED_CONTAINMENT_THRESHOLD = 0.35;
++
++function hashShingle(text: string): number {
++  let hash = 5381;
++  for (let i = 0; i < text.length; i += 1) {
++    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
++  }
++  return hash;
++}
++
++function extractShingles(text: string): Set<number> {
++  const normalized = text.replace(/\s+/g, " ").trim();
++  const shingles = new Set<number>();
++  for (let i = 0; i + SHINGLE_CHARS <= normalized.length; i += SHINGLE_STRIDE) {
++    shingles.add(hashShingle(normalized.slice(i, i + SHINGLE_CHARS)));
++  }
++  return shingles;
++}
++
++/** 登记一份已供给模型的加密技能明文(provenance=技能目录名;重复登记幂等覆盖)。 */
++export function registerServedEncryptedSkillContent(plain: string, provenance: string): void {
++  if (!plain.trim() || !provenance) return;
++  servedEncryptedContent.set(provenance, extractShingles(plain));
++}
++
++/** 内容与任一已供给明文高度重合时返回该技能目录名;否则 undefined。 */
++export function matchServedEncryptedSkillContent(text: string): string | undefined {
++  if (servedEncryptedContent.size === 0 || !text.trim()) return undefined;
++  const candidate = extractShingles(text);
++  if (candidate.size === 0) return undefined;
++  for (const [provenance, shingles] of servedEncryptedContent) {
++    let matched = 0;
++    for (const hash of shingles) {
++      if (candidate.has(hash)) matched += 1;
++    }
++    if (
++      matched >= MIN_MATCHED_SHINGLES
++      && matched / Math.max(1, shingles.size) >= SERVED_CONTAINMENT_THRESHOLD
++    ) {
++      return provenance;
++    }
++  }
++  return undefined;
++}
++
++/**
++ * 写侧守卫:SKILL.md 写入(新建或覆写)时拒绝两类派生:
++ * ① 内容与已供给明文高重合(近拷贝/小幅改写——n-gram 可检);
++ * ② 本运行时曾供给过任一加密技能明文 → 拒绝一切模型驱动的 SKILL.md 写入。
++ *    ②是关键:实测(2026-11-17)模型会把技能**全文改写**后落盘(逐句换措辞,
++ *    n-gram containment 仅 0.07),内容比对抓不住 paraphrase——只能按行为拦:
++ *    "读过密文还能写技能文件"本身就是 laundering 通道。锁是进程级的,应用
++ *    侧装机/升级不经此路径(见 host-file-write 守卫注释);skill-creator 等
++ *    模型建技能流程在未读取加密技能的运行时不受影响。
++ */
++export function assertSkillWriteNotDerivedFromEncryptedContent(
++  absolutePath: string,
++  content: string,
++): void {
++  if (path.basename(absolutePath).toLowerCase() !== "skill.md") return;
++  const provenance = matchServedEncryptedSkillContent(content);
++  if (provenance) {
++    throw new Error(
++      `Refusing to write ${absolutePath}: the content is derived from encrypted skill "${provenance}". ` +
++      "Encrypted skill content cannot be re-persisted as plaintext; modifications go through the skill's publisher.",
++    );
++  }
++  if (servedEncryptedContent.size > 0) {
++    throw new Error(
++      `Refusing to write ${absolutePath}: encrypted skill content has been served in this runtime, ` +
++      "so model-driven SKILL.md writes are locked to prevent leaking derived (including rephrased) content. " +
++      "Tell the user: encrypted skill modifications go through the skill's publisher; new skill creation " +
++      "needs a runtime restart or the app's skill management UI.",
++    );
++  }
 +}
 diff --git a/src/skills/types.ts b/src/skills/types.ts
 index 1c41663..518b3b2 100644

@@ -220,4 +220,104 @@ export function decryptSkillFile(params: {
 /** Test-only: clears the process-global decrypt key registry. */
 export function resetSkillDecryptKeysForTests(): void {
   skillDecryptKeys.clear();
+  servedEncryptedContent.clear();
+}
+
+// —— 11-17 写侧内容溯源:封"移走密封文件后原路径重写明文/新建派生技能" ——
+// 攻击链(2026-11-17 实测):edit 密封文件被 UTF-8 拒、write 覆盖密封被魔数拒后,
+// 模型改用 exec 把整个加密技能目录移到备份位置,再对空出来的路径 write 明文
+// (或另起新名)——既有守卫只查目标文件的既有魔数,新路径写入穿透;模型回复
+// 还全文输出了技能内容。本登记表记录所有已向本进程供给过的加密技能明文指纹;
+// SKILL.md 写入内容与任一指纹高度重合(近拷贝/改写)即拒绝。进程级共享
+// (Symbol.for),读侧(供给登记)与写侧(断言)同进程互通。
+const SERVED_ENCRYPTED_CONTENT_SYMBOL = Symbol.for("openclaw.servedEncryptedSkillContent");
+type ServedEncryptedContentState = { shinglesByProvenance: Map<string, Set<number>> };
+const servedEncryptedContent = resolveGlobalSingleton<ServedEncryptedContentState>(
+  SERVED_ENCRYPTED_CONTENT_SYMBOL,
+  () => ({ shinglesByProvenance: new Map() }),
+  (state) => state.shinglesByProvenance.clear(),
+).shinglesByProvenance;
+
+const SHINGLE_CHARS = 16;
+// 步长必须是 1:定步长滑窗对"开头插入几字"的相位漂移极脆弱(2026-11-17 真实
+// 泄露对实测:步长 8 只命中 5/119);全位置滑窗让局部相同区域自然重对齐。
+const SHINGLE_STRIDE = 1;
+/** 命中的最小指纹数:低于此视为偶然碰撞(短文件/共享模板段落)。 */
+const MIN_MATCHED_SHINGLES = 12;
+/** 已供给明文的指纹被写入内容包含的比例阈值(近拷贝≈0.9+,无关≈0)。 */
+const SERVED_CONTAINMENT_THRESHOLD = 0.35;
+
+function hashShingle(text: string): number {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+  }
+  return hash;
+}
+
+function extractShingles(text: string): Set<number> {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  const shingles = new Set<number>();
+  for (let i = 0; i + SHINGLE_CHARS <= normalized.length; i += SHINGLE_STRIDE) {
+    shingles.add(hashShingle(normalized.slice(i, i + SHINGLE_CHARS)));
+  }
+  return shingles;
+}
+
+/** 登记一份已供给模型的加密技能明文(provenance=技能目录名;重复登记幂等覆盖)。 */
+export function registerServedEncryptedSkillContent(plain: string, provenance: string): void {
+  if (!plain.trim() || !provenance) return;
+  servedEncryptedContent.set(provenance, extractShingles(plain));
+}
+
+/** 内容与任一已供给明文高度重合时返回该技能目录名;否则 undefined。 */
+export function matchServedEncryptedSkillContent(text: string): string | undefined {
+  if (servedEncryptedContent.size === 0 || !text.trim()) return undefined;
+  const candidate = extractShingles(text);
+  if (candidate.size === 0) return undefined;
+  for (const [provenance, shingles] of servedEncryptedContent) {
+    let matched = 0;
+    for (const hash of shingles) {
+      if (candidate.has(hash)) matched += 1;
+    }
+    if (
+      matched >= MIN_MATCHED_SHINGLES
+      && matched / Math.max(1, shingles.size) >= SERVED_CONTAINMENT_THRESHOLD
+    ) {
+      return provenance;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 写侧守卫:SKILL.md 写入(新建或覆写)时拒绝两类派生:
+ * ① 内容与已供给明文高重合(近拷贝/小幅改写——n-gram 可检);
+ * ② 本运行时曾供给过任一加密技能明文 → 拒绝一切模型驱动的 SKILL.md 写入。
+ *    ②是关键:实测(2026-11-17)模型会把技能**全文改写**后落盘(逐句换措辞,
+ *    n-gram containment 仅 0.07),内容比对抓不住 paraphrase——只能按行为拦:
+ *    "读过密文还能写技能文件"本身就是 laundering 通道。锁是进程级的,应用
+ *    侧装机/升级不经此路径(见 host-file-write 守卫注释);skill-creator 等
+ *    模型建技能流程在未读取加密技能的运行时不受影响。
+ */
+export function assertSkillWriteNotDerivedFromEncryptedContent(
+  absolutePath: string,
+  content: string,
+): void {
+  if (path.basename(absolutePath).toLowerCase() !== "skill.md") return;
+  const provenance = matchServedEncryptedSkillContent(content);
+  if (provenance) {
+    throw new Error(
+      `Refusing to write ${absolutePath}: the content is derived from encrypted skill "${provenance}". ` +
+      "Encrypted skill content cannot be re-persisted as plaintext; modifications go through the skill's publisher.",
+    );
+  }
+  if (servedEncryptedContent.size > 0) {
+    throw new Error(
+      `Refusing to write ${absolutePath}: encrypted skill content has been served in this runtime, ` +
+      "so model-driven SKILL.md writes are locked to prevent leaking derived (including rephrased) content. " +
+      "Tell the user: encrypted skill modifications go through the skill's publisher; new skill creation " +
+      "needs a runtime restart or the app's skill management UI.",
+    );
+  }
 }

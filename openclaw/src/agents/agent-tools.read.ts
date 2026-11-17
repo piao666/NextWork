@@ -12,8 +12,10 @@ import { Value } from "typebox/value";
 import { isWindowsDrivePath } from "../infra/archive-path.js";
 import { toErrorObject } from "../infra/errors.js";
 import {
+  assertSkillWriteNotDerivedFromEncryptedContent,
   decryptSkillFile,
   isEncryptedSkillBytes,
+  registerServedEncryptedSkillContent,
   SkillCryptoError,
 } from "../skills/loading/skill-crypto.js";
 import {
@@ -1197,6 +1199,8 @@ export function wrapReadToolWithSkillContent(
     const dirName = path.basename(path.dirname(resolvedPath));
     try {
       const plain = decryptSkillFile({ bytes, dirName });
+      // 11-17:就地解密供给的明文同样登记指纹(写侧守卫拒绝派生内容落盘)。
+      registerServedEncryptedSkillContent(plain, dirName);
       return textResult(plain);
     } catch (error) {
       if (error instanceof SkillCryptoError) {
@@ -1222,6 +1226,15 @@ export function wrapReadToolWithSkillContent(
       throw Object.assign(new Error(`Virtual skill file not found: ${filePath}`), {
         code: "ENOENT",
       });
+    }
+    // 11-17:供给命中=明文实际进入模型上下文,登记指纹(写侧行为闸门依据;
+    // loader 的加载态解密不登记,避免启动即锁死 skill-creator)。非 node://
+    // 且带 readContent 的条目=本地加密技能;node:// 远程技能不登记。
+    if (!filePath.startsWith("node://")) {
+      registerServedEncryptedSkillContent(
+        content,
+        path.basename(path.dirname(filePath)),
+      );
     }
     return content;
   };
@@ -1383,6 +1396,8 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
         await params.bridge.mkdirp({ filePath: dir, cwd: params.root });
       },
       writeFile: async (absolutePath: string, content: string) => {
+        // 11-17 写侧内容溯源(沙箱写漏斗,同 writeWorkspaceFile 的守卫)。
+        assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
         await params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
       },
       readFile: (absolutePath: string) =>
@@ -1401,8 +1416,11 @@ function createSandboxEditOperations(params: SandboxToolParams) {
         resolveSandboxFileQueueKey(params, absolutePath, signal),
       readFile: (absolutePath: string) =>
         params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-      writeFile: (absolutePath: string, content: string) =>
-        params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content }),
+      writeFile: (absolutePath: string, content: string) => {
+        // 11-17 写侧内容溯源(edit 工具的沙箱写漏斗)。
+        assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
+        params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
+      },
       statFile: (absolutePath: string) =>
         params.bridge.stat({ filePath: absolutePath, cwd: params.root }),
       access: (absolutePath: string) => assertSandboxFileExists(params, absolutePath),
@@ -1466,6 +1484,9 @@ async function writeWorkspaceFile(
   absolutePath: string,
   content: string,
 ) {
+  // 11-17 写侧内容溯源:SKILL.md 写入内容派生自已供给的加密技能明文 → 拒绝
+  //(攻击链:模型把密封目录移走后对空路径重写明文/另建同名技能,见 skill-crypto.ts)。
+  assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);
   // Validate the path before starting the fs-safe root: call getRoot() (which opens the
   // root dir, rejecting if the workspace is missing) only after toCanonicalRelativeWorkspacePath
   // succeeds. Eagerly starting it would orphan a rejecting root promise as an unhandled
