@@ -4206,7 +4206,8 @@ export class SkillManager {
     }
     const key = keyring.get(kid);
     if (!key) {
-      return { ok: false, reason: `缺少分发密钥 kid=${kid}(请升级应用或联网后重试)`, kid };
+      console.warn('[skills] distribution key missing for kid=%s (upgrade or retry online)', kid);
+      return { ok: false, reason: '缺少分发密钥，请联网后重试或联系管理员。', kid };
     }
     const unsealed = unsealSkillMarkdown({ bytes, dirName: installDir, keys: new Map([[kid, key]]) });
     if (!unsealed.ok) {
