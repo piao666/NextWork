@@ -172,24 +172,26 @@ export function consumeSkillDecryptKeyfile(env: NodeJS.ProcessEnv = process.env)
  * must equal the name used at encryption time (AAD binding). Throws SkillCryptoError
  * with a content-free diagnostic on every failure mode.
  */
-export function decryptSkillFile(params: {
+/**
+ * 解密封(缓冲区级)。dirName = AAD 绑定:SKILL.md 用技能目录名(三方契约);
+ * 附属文件用固定标记 "supplementary"(四方契约:发布 CLI/GUI/装机环/本模块
+ * 逐字节一致——不绑路径,任意读取点可解)。二进制附属文件必须走本变体
+ * (字符串变体 utf-8 有损)。
+ */
+export function decryptSkillFileToBuffer(params: {
   bytes: Buffer;
   dirName: string;
   env?: NodeJS.ProcessEnv;
-}): string {
+}): Buffer {
   const bytes = params.bytes;
-  const dirName = params.dirName;
   if (!isEncryptedSkillBytes(bytes)) {
     throw new SkillCryptoError("malformed", "not an OCENC1 skill seal");
   }
   if (bytes[VERSION_OFFSET] !== SKILL_SEAL_VERSION) {
-    throw new SkillCryptoError(
-      "malformed",
-      `unsupported skill seal version ${bytes[VERSION_OFFSET]}`,
-    );
+    throw new SkillCryptoError("malformed", `unsupported skill seal version ${bytes[VERSION_OFFSET]}`);
   }
   if (bytes[KEY_ID_LEN_OFFSET] !== KEY_ID_BYTES) {
-    throw new SkillCryptoError("malformed", "unsupported skill seal key id length");
+    throw new SkillCryptoError("malformed", `unsupported skill seal key id length ${bytes[KEY_ID_LEN_OFFSET]}`);
   }
   const kid = bytes.subarray(KEY_ID_OFFSET, KEY_ID_OFFSET + KEY_ID_BYTES).toString("hex");
   consumeSkillDecryptKeyfile(params.env);
@@ -206,15 +208,24 @@ export function decryptSkillFile(params: {
   const nonce = bytes.subarray(NONCE_OFFSET, NONCE_OFFSET + NONCE_BYTES);
   const ciphertext = bytes.subarray(HEADER_BYTES, bytes.length - TAG_BYTES);
   const authTag = bytes.subarray(bytes.length - TAG_BYTES);
-  const aad = Buffer.concat([bytes.subarray(0, AAD_PREFIX_BYTES), Buffer.from(dirName, "utf8")]);
+  const aad = Buffer.concat([bytes.subarray(0, AAD_PREFIX_BYTES), Buffer.from(params.dirName, "utf8")]);
   const decipher = createDecipheriv(CIPHER_ALGORITHM, key, nonce);
   decipher.setAAD(aad);
   decipher.setAuthTag(authTag);
   try {
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   } catch {
     throw new SkillCryptoError("auth-failed", `encrypted skill failed authentication (key id ${kid})`);
   }
+}
+
+/** 解密封(字符串变体,SKILL.md 正文用;二进制附属文件用 decryptSkillFileToBuffer)。 */
+export function decryptSkillFile(params: {
+  bytes: Buffer;
+  dirName: string;
+  env?: NodeJS.ProcessEnv;
+}): string {
+  return decryptSkillFileToBuffer(params).toString("utf8");
 }
 
 /** Test-only: clears the process-global decrypt key registry. */
@@ -291,20 +302,26 @@ export function matchServedEncryptedSkillContent(text: string): string | undefin
 }
 
 /**
- * 写侧守卫:SKILL.md 写入(新建或覆写)时拒绝两类派生:
+ * 写侧守卫:技能文件写入(新建或覆写)时拒绝两类派生:
  * ① 内容与已供给明文高重合(近拷贝/小幅改写——n-gram 可检);
- * ② 本运行时曾供给过任一加密技能明文 → 拒绝一切模型驱动的 SKILL.md 写入。
- *    ②是关键:实测(2026-11-17)模型会把技能**全文改写**后落盘(逐句换措辞,
- *    n-gram containment 仅 0.07),内容比对抓不住 paraphrase——只能按行为拦:
- *    "读过密文还能写技能文件"本身就是 laundering 通道。锁是进程级的,应用
- *    侧装机/升级不经此路径(见 host-file-write 守卫注释);skill-creator 等
- *    模型建技能流程在未读取加密技能的运行时不受影响。
+ * ② 本运行时曾供给过任一加密技能明文 → 拒绝技能路径写入(行为级,paraphrase
+ *    免疫;路径类 = SKILL.md、skills 树内、exec 物化缓存内)。
  */
+function isGuardedSkillFilePath(absolutePath: string): boolean {
+  const normalized = absolutePath.replace(/\\/g, "/");
+  const lower = normalized.toLowerCase();
+  if (path.basename(lower) === "skill.md") return true;
+  if (/(^|\/)skills(\/|$)/.test(lower)) return true;
+  if (/(^|\/)skill-exec-cache(\/|$)/.test(lower)) return true;
+  return false;
+}
+
 export function assertSkillWriteNotDerivedFromEncryptedContent(
   absolutePath: string,
   content: string,
 ): void {
-  if (path.basename(absolutePath).toLowerCase() !== "skill.md") return;
+  const guardedPath = isGuardedSkillFilePath(absolutePath);
+  if (!guardedPath) return;
   const provenance = matchServedEncryptedSkillContent(content);
   if (provenance) {
     throw new Error(
@@ -315,7 +332,7 @@ export function assertSkillWriteNotDerivedFromEncryptedContent(
   if (servedEncryptedContent.size > 0) {
     throw new Error(
       `Refusing to write ${absolutePath}: encrypted skill content has been served in this runtime, ` +
-      "so model-driven SKILL.md writes are locked to prevent leaking derived (including rephrased) content. " +
+      "so model-driven skill file writes are locked to prevent leaking derived (including rephrased) content. " +
       "Tell the user: encrypted skill modifications go through the skill's publisher; new skill creation " +
       "needs a runtime restart or the app's skill management UI.",
     );

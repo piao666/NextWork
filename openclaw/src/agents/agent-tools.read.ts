@@ -2,7 +2,7 @@
 // Adds workspace-root guards, adaptive read paging, image validation, memory
 // append-only writes, and parameter cleanup around the session file tools.
 
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { URL } from "node:url";
@@ -14,10 +14,12 @@ import { toErrorObject } from "../infra/errors.js";
 import {
   assertSkillWriteNotDerivedFromEncryptedContent,
   decryptSkillFile,
+  decryptSkillFileToBuffer,
   isEncryptedSkillBytes,
   registerServedEncryptedSkillContent,
   SkillCryptoError,
 } from "../skills/loading/skill-crypto.js";
+import { isSkillExecCachePath } from "./skill-exec-cache.js";
 import {
   canonicalPathFromExistingAncestor,
   root as fsRoot,
@@ -1179,29 +1181,52 @@ export function wrapReadToolWithSkillContent(
   // 内容(实测:用户在页面选了技能=路由命中供给→正常;不选→透传→不正常)。
   // 对密封的 SKILL.md 就地解密(进程级密钥注册表,AAD=目录名);解密失败给占位
   // 说明,绝不把密文/二进制桩给模型。落库/界面侧遮蔽由 app adapter 负责(§13.2)。
+  // 11-17 全文件加密:行为闸门与内容指纹双断言的写漏斗接线见
+  // assertSkillWriteNotDerivedFromEncryptedContent(SKILL.md/skills 树/exec 缓存)。
   const isSkillMarkdownPath = (filePath: string): boolean =>
     path.basename(filePath).toLowerCase() === "skill.md";
+  void isSkillMarkdownPath;
   const textResult = (text: string): AgentToolResult<unknown> => ({
     content: [{ type: "text", text }],
     details: { kind: "text", content: text },
   });
   const tryServeSealedSkill = (resolvedPath: string): AgentToolResult<unknown> | undefined => {
-    let bytes: Buffer;
+    // 11-17 全文件加密:供给未命中时对任意 OCENC1 文件就地解密——SKILL.md 用
+    // 目录名 AAD;附属文件用 supplementary 固定 AAD(缓冲区级解密,二进制按
+    // utf-8 有损供文本——与扫描器口径一致)。头部 6 字节预检避免全文件双读。
+    // exec 物化缓存里的明文文件读出即登记 served 指纹(laundering 闸门依据)。
     try {
-      bytes = readFileSync(resolvedPath);
-    } catch {
-      // 读取失败(ENOENT 等)交给底层工具按原路径报错。
-      return undefined;
-    }
-    if (!isEncryptedSkillBytes(bytes)) {
-      return undefined;
-    }
-    const dirName = path.basename(path.dirname(resolvedPath));
-    try {
-      const plain = decryptSkillFile({ bytes, dirName });
-      // 11-17:就地解密供给的明文同样登记指纹(写侧守卫拒绝派生内容落盘)。
-      registerServedEncryptedSkillContent(plain, dirName);
-      return textResult(plain);
+      const fd = openSync(resolvedPath, "r");
+      let isSealed = false;
+      try {
+        const head = Buffer.alloc(6);
+        isSealed = readSync(fd, head, 0, 6, 0) === 6 && head.toString("ascii") === "OCENC1";
+      } finally {
+        closeSync(fd);
+      }
+      if (!isSealed) {
+        if (isSkillExecCachePath(resolvedPath)) {
+          const cacheContent = readFileSync(resolvedPath, "utf-8");
+          registerServedEncryptedSkillContent(
+            cacheContent,
+            path.basename(path.dirname(resolvedPath)),
+          );
+          return textResult(cacheContent);
+        }
+        return undefined;
+      }
+      const bytes = readFileSync(resolvedPath);
+      const dirName = path.basename(path.dirname(resolvedPath));
+      if (path.basename(resolvedPath).toLowerCase() === "skill.md") {
+        const plain = decryptSkillFile({ bytes, dirName });
+        // 11-17:就地解密供给的明文登记指纹(写侧守卫拒绝派生内容落盘)。
+        registerServedEncryptedSkillContent(plain, dirName);
+        return textResult(plain);
+      }
+      const content = decryptSkillFileToBuffer({ bytes, dirName: "supplementary" });
+      const text = content.toString("utf-8");
+      registerServedEncryptedSkillContent(text, dirName);
+      return textResult(text);
     } catch (error) {
       if (error instanceof SkillCryptoError) {
         return textResult(
@@ -1264,9 +1289,10 @@ export function wrapReadToolWithSkillContent(
         }
       }
       if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
-        // 11-16 读侧守卫:密封 SKILL.md 在供给外(未路由/未选中)时就地解密供给
-        // 明文,解不开给占位;其余文件照旧透传。见上方 tryServeSealedSkill 注释。
-        if (normalizedPath && instructionPath && isSkillMarkdownPath(instructionPath)) {
+        // 11-16 读侧守卫 + 11-17 全文件加密:供给外(未路由/未选中)的密封文件
+        // 就地解密供明文——SKILL.md 与附属文件都拦(见 tryServeSealedSkill 注释);
+        // 解不开给占位;非密封文件照旧透传。头部 6 字节预检,普通文件近零开销。
+        if (normalizedPath && instructionPath) {
           const sealedSkillResult = tryServeSealedSkill(instructionPath);
           if (sealedSkillResult) {
             return sealedSkillResult;

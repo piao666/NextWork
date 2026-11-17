@@ -75,6 +75,7 @@ import type {
   ExecToolDetails,
 } from "./bash-tools.exec-types.js";
 import { formatUnavailableWorkdirFailure, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
+import { prepareSealedSkillExecRedirect } from "./skill-exec-cache.js";
 import { clampWithDefault, readEnvInt, truncateMiddle } from "./bash-tools.shared.js";
 import { createModelExecAutoReviewer } from "./exec-auto-reviewer.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
@@ -212,6 +213,15 @@ export function createExecTool(
           signal,
         });
       let params = requestPreparation.normalizeParams(args);
+      // 11-17 全文件加密:密封技能路径重定向到执行缓存(整树解密物化+命令
+      // 改写;无引用零开销)。见 skill-exec-cache.ts 模块头注。
+      const sealedSkillRedirect = await prepareSealedSkillExecRedirect(
+        params.command,
+        params.cwd,
+      );
+      if (sealedSkillRedirect) {
+        params = { ...params, command: sealedSkillRedirect.command };
+      }
       const resolveExecEnvPrepared = requestPreparation.isResolveExecEnvPrepared(
         args as ExecToolArgs,
       );

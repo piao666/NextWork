@@ -2466,11 +2466,14 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
       'Symbol.for("openclaw.skillDecryptKeys")',
       // 11-17:写侧内容溯源(指纹登记/匹配/断言)+ 行为闸门(供给过即锁)。
       'Symbol.for("openclaw.servedEncryptedSkillContent")',
-      'model-driven SKILL.md writes are locked',
+      'model-driven skill file writes are locked',
+      // 11-17 全文件加密:缓冲区级解密(附属文件二进制)。
+      'export function decryptSkillFileToBuffer(',
     ],
     orderedSnippets: [
       'export const SKILL_SEAL_MAGIC = "OCENC1";',
       'export function isEncryptedSkillFileSync(filePath: string): boolean {',
+      'export function decryptSkillFileToBuffer(params: {',
       'export function decryptSkillFile(params: {',
       'export function registerServedEncryptedSkillContent(plain: string, provenance: string): void {',
       'export function assertSkillWriteNotDerivedFromEncryptedContent(',
@@ -2492,14 +2495,30 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
     file: 'src/agents/agent-tools.read.ts',
     snippets: [
       'Refusing to read confidential skill key material',
-      // 11-17:写侧内容溯源(工作区写漏斗 + 供给命中登记)。
+      // 11-17:写侧内容溯源(工作区写漏斗 + 供给命中登记)+ 全文件解密读。
       'assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);',
       'registerServedEncryptedSkillContent(',
+      'decryptSkillFileToBuffer({ bytes, dirName: "supplementary" })',
     ],
     orderedSnippets: [
       'const aliasToCanonicalKey = new Map<string, string>();',
       'instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);',
       'aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);',
+    ],
+  },
+  {
+    // 11-17 全文件加密:exec 物化钩子(密封技能路径 → 执行缓存)。
+    file: 'src/agents/bash-tools.exec-run.ts',
+    snippets: ['prepareSealedSkillExecRedirect'],
+  },
+  {
+    // 11-17 全文件加密:执行缓存模块(平台根/命令改写/物化/回写合并/懒清扫)。
+    file: 'src/agents/skill-exec-cache.ts',
+    snippets: [
+      'export function resolveSkillExecCacheRoot(): string {',
+      'export function rewriteSealedSkillCommandPaths(',
+      'export async function prepareSealedSkillExecRedirect(',
+      'function mergeBackCacheEntry(entry: CacheEntry): void {',
     ],
   },
   {
