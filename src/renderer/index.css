@@ -2605,3 +2605,19 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-me
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   letter-spacing: normal;
 }
+@font-face {
+  font-family: 'nextwork-encrypted-skill-icon';
+  src: url('https://at.alicdn.com/t/c/font_5158110_j42vcwngq2.woff2?t=1794897902781') format('woff2');
+  font-display: block;
+}
+
+.encrypted-skill-icon {
+  font-family: 'nextwork-encrypted-skill-icon' !important;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.icon-NW_icon_jiami::before {
+  content: '\e6fd';
+}
