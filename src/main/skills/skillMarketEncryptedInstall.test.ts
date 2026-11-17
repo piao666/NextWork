@@ -208,7 +208,8 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
       const missing = await manager.downloadSkill(stagingDir, 'market-pro', undefined);
       expect(missing.success).toBe(false);
-      expect(missing.error).toContain('install');
+      expect(missing.error).toContain('无法上传加密技能');
+      expect(missing.error).toContain('请联系管理员');
 
       // AAD 失配(目录名与记录不一致)→ 解密失败 fail-loud。
       const mismatch = await manager.downloadSkill(stagingDir, 'market-pro', {

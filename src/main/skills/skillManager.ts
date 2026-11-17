@@ -3658,12 +3658,12 @@ export class SkillManager {
           cleanupPathSafely(cleanupPath);
           return {
             success: false,
-            error: 'Encrypted skill package requires the marketplace record install directory name (AAD contract); none was provided.',
+            error: '无法上传加密技能：加密技能需通过技能市场上架分发，请联系管理员添加。',
           };
         }
         if (skillDirs.filter(dir => isEncryptedSkillFileSync(path.join(dir, SKILL_FILE_NAME))).length > 1) {
           cleanupPathSafely(cleanupPath);
-          return { success: false, error: 'Encrypted packages with multiple skill directories are not supported yet.' };
+          return { success: false, error: '加密技能包暂不支持包含多个技能目录。' };
         }
         const view = await this.unsealEncryptedStagingDir(skillDir, marketMeta.installDir.trim());
         if (view.ok !== true) {
