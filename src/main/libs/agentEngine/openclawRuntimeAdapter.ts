@@ -206,18 +206,13 @@ import {
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
   isAutoFailoverEnabled,
-  isMediumRouteAllowed,
-  isMediumRouteEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
   isRetiredServerModelText,
-  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
-  resolveMediumTierModel,
   resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
-  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
   resolveVisionCapableModel,
@@ -253,36 +248,19 @@ import {
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
-  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
-  type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './directCoworkClassify';
-import type { ValidComplexity } from './directCoworkClassifyContract';
 import {
-  type ClassificationRuleHit,
+  isExplicitContinuationShaped,
   isLongTaskShaped,
-  isShortAnaphoraShaped,
+  type L1Decision,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
-import { decideL3, L3_POLICY_VERSION } from './directCoworkL3Rules';
-import {
-  decideLegacyTurnTier,
-  LEGACY_COMPUTE_MODES,
-  LEGACY_LIVE_MODES,
-  resolveRoutingChainMode,
-} from './directCoworkLegacyTier';
-import {
-  buildTierLedgerFields,
-  decideTurnTier,
-  demoteSingleFactComplexity,
-  SINGLE_FACT_DEMOTE_RULE_ID,
-  tierSourceToLedgerVia,
-} from './directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -290,16 +268,6 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
-import {
-  classifyDirectByLayaChain,
-  isL2ShadowRaceEnabled,
-  type L2ChainResult,
-  readL2LayaFallbackModel,
-  readL2LayaTimeoutMs,
-  resolveL2ChainMode,
-  settleShadowRaceTrace,
-  shouldAttachHistoryForCoref,
-} from './layaTierChain';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -335,8 +303,6 @@ import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   readLastRoutingVerdictBySession,
-  resolveTierEffective,
-  type RoutingLedgerEntry,
 } from './routingLedger';
 import {
   buildSubagentChildHistorySyncPlan,
@@ -375,8 +341,7 @@ import {
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
-// （2026-11-16 自 model_router 移植）旧 turnTierDecision 的 decideTurnTier 已由
-// directCoworkTierDecision 进化版接任（B4 合并层 + 单事实降档），此 import 移除。
+import { decideTurnTier } from './turnTierDecision';
 import {
   buildTurnToolSurfaceDiagnostic,
   isChatSendToolsAllowForwardingEnabled,
