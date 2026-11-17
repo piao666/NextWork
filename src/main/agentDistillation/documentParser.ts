@@ -175,7 +175,7 @@ export async function parseDocument(filePath: string, onPhase?: (phase: ParserPh
         const operators = await page.getOperatorList();
         const hasPageImage = operators.fnArray.some(operator => imageOperators.has(operator));
         if (hasPageImage) {
-          if (pageImages.length >= DistillationLimits.PdfVisionPages) throw new DistillationError(DistillationErrorCode.TooLarge);
+          if (pageImages.length >= DistillationLimits.PdfVisionPages) throw new DistillationError(DistillationErrorCode.VisionPagesExceeded);
           const data = await renderPdfPage(page);
           pageImageBytes += data.byteLength;
           if (pageImageBytes > DistillationLimits.DistillationVisionPages * DistillationLimits.PdfVisionPageBytes) {

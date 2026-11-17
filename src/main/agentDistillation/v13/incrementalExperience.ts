@@ -7,15 +7,19 @@ import { checkCancelled, DistillationError, TruncatedModelOutputError } from '..
 import type { GenerateText } from '../generation';
 import type { DistillationPrompts } from '../prompts';
 import { type BusinessRiskReview, changedBusinessBoundaries, reviewBusinessRisk } from '../v131/businessRisk';
+import { hasTemporaryContentProvenance } from '../v133/contentProvenance';
 import { locatePath } from './decisions';
 import { compactEvidenceReferences, type EvidenceInput, evidenceSources, validateExtractionEvidence, validateExtractionReferences } from './evidence';
 import { supplementExperience, validateSupplementIdentity } from './experienceSupplement';
 import { assertFactLedger, type FactLedger, factLedgerPolicy, registerFacts } from './factLedger';
 import { reviewFactLedger } from './factReview';
+import { collectIncrementalIssues, IncrementalIssueKind, IncrementalReviewError, type IncrementalReviewIssue, IncrementalReviewLimits, IncrementalReviewRecovery } from './incrementalReview';
+import type { LongBatchPlan } from './longBatchPlan';
 import { type LongExperienceCheckpoint, LongExperienceLimits, type LongLearning, prepareLongExperience } from './longExperience';
 import { type LongCoverageCheckpoint, LongCoverageStatus, reviewLongExperience } from './longExperienceReview';
 import type { ValidationFeedback } from './model';
 import { packAdjacentNotes, skillCapacity } from './noteOrganization';
+import { referenceEligible } from './referenceFacts';
 import { assertRenderable } from './rendering';
 import { sourceReferences } from './sourceReferences';
 
@@ -33,9 +37,11 @@ interface PendingUpdate {
   coverage: Record<string, CoverageState>; risks: BusinessRiskReview[];
   repairSources?: string[];
   needsRepair?: boolean;
+  referenceChecked?: boolean;
   facts?: FactLedger;
 }
 export interface IncrementalExperienceCheckpoint {
+  groupSize?: number;
   policy: string; fingerprint: string; result: ExtractionV13; groups: LearningGroup[];
   catalog: Record<string, EvidenceInput>; requests: number; splits: Record<string, boolean>;
   pending?: PendingUpdate; complete?: boolean;
@@ -68,6 +74,8 @@ export async function incrementLongExperience(options: {
   validateCoverage?: (candidate: ExtractionV13, ledger: FactLedger, sources: EvidenceInput[]) => void;
   availableFiles?: Array<{ id: string; name: string }>;
   useFactLedger?: boolean;
+  referenceArchive?: EvidenceInput[];
+  batchPlan?: LongBatchPlan;
 }): Promise<{ result: ExtractionV13; sources: EvidenceInput[]; batches: number; ignored: number }> {
   checkCancelled(options.signal);
   const fingerprint = digest([incrementalExperiencePolicy, options.identity, options.base, options.sources]);
@@ -76,7 +84,22 @@ export async function incrementLongExperience(options: {
     groups: [], catalog: {}, requests: 0, splits: {},
     ...(options.useFactLedger ? { facts: { policy: factLedgerPolicy, facts: {} } } : {}) };
   if (state.fingerprint !== fingerprint || state.policy !== incrementalExperiencePolicy) throw new DistillationError(DistillationErrorCode.SourceMismatch);
+  if (hasTemporaryContentProvenance(state.result)) {
+    console.info('[Distillation] Replaying incremental updates with stale request-local provenance; extracted material and request budget are retained');
+    state.result = structuredClone(options.base);
+    state.groups = [];
+    state.catalog = {};
+    state.splits = {};
+    if (state.facts) state.facts = { policy: factLedgerPolicy, facts: {} };
+    delete state.complete;
+    delete state.pending;
+  } else if (hasTemporaryContentProvenance(state.pending?.candidate)) {
+    console.info('[Distillation] Rebuilding the pending update with stale request-local provenance from the committed draft');
+    delete state.pending;
+  }
   const save = () => { checkCancelled(options.signal); options.save(structuredClone(state)); };
+  state.groupSize ??= options.checkpoint ? 8 : options.referenceArchive ? 24 : 8;
+  if (!Number.isInteger(state.groupSize) || state.groupSize < 1 || state.groupSize > 24) throw new DistillationError(DistillationErrorCode.SourceMismatch, 'Invalid persisted learning group size');
   const allSources = (additional: EvidenceInput[] = []) => uniqueSources([...context, ...Object.values(state.catalog), ...additional]);
   const validate = (candidate: ExtractionV13, sources: EvidenceInput[]) => {
     validateSupplementIdentity(options.base, candidate);
@@ -87,7 +110,7 @@ export async function incrementLongExperience(options: {
   };
   const generate: GenerateText = async request => {
     checkCancelled(options.signal);
-    if (state.requests >= LongExperienceLimits.Calls) throw new DistillationError(DistillationErrorCode.MaterialTooLarge, 'Incremental experience exhausted its persisted request budget');
+    if (state.requests >= LongExperienceLimits.Calls) throw new DistillationError(DistillationErrorCode.ProcessingBudget, 'Incremental experience exhausted its persisted request budget; committed results retained');
     state.requests += 1;
     save();
     return options.generate(request);
@@ -119,8 +142,19 @@ export async function incrementLongExperience(options: {
     }
     save();
     let updatingFacts = false;
+    const recovery = new IncrementalReviewRecovery();
     try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (options.referenceArchive && pending.facts && !pending.candidate && !pending.referenceChecked
+        && Object.values(pending.facts.facts).some(fact => !fact.binding && !fact.reference && referenceEligible(fact, options.referenceArchive!))) {
+        await reviewFactLedger({ ledger: pending.facts, candidate: state.result, context, sources,
+          referenceArchive: options.referenceArchive, preflight: true, generate, signal: options.signal, save,
+          progress: () => options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1),
+          onValidationError: options.onValidationError });
+        pending.referenceChecked = true;
+        if (Object.values(pending.facts.facts).every(fact => fact.binding || fact.reference)) pending.candidate = structuredClone(state.result);
+        save();
+      }
+      for (let attempt = 0; attempt < IncrementalReviewLimits.Rounds; attempt += 1) {
         checkCancelled(options.signal);
         if (!pending.candidate || pending.needsRepair) {
           options.progress(DistillationStage.Reconcile, state.groups.length, state.groups.length + 1);
@@ -161,8 +195,8 @@ export async function incrementLongExperience(options: {
             repairCandidate: pending.candidate,
             availableFiles: options.availableFiles,
             modelSources: uniqueSources([...context, ...currentSources, ...repairSources]),
-            learnings: pending.facts ? [...new Set([...registerFacts(pending.facts, items),
-              ...(pending.feedback?.match(/fact_[a-f0-9]{24}/g) ?? [])])].flatMap(id => {
+            learnings: pending.facts ? [...new Set([...(pending.candidate ? [] : registerFacts(pending.facts, items)),
+              ...(pending.feedback?.match(/fact_[a-f0-9]{24}/g) ?? [])])].filter(id => { const fact = pending.facts!.facts[id]; return fact && !fact.reference && (!pending.referenceChecked || pending.feedback || !fact.binding); }).flatMap(id => {
                 const fact = pending.facts!.facts[id];
                 return fact ? [{ factId: fact.id, text: fact.text, evidence: fact.evidence }] : [];
               }) : group.learnings,
@@ -174,56 +208,70 @@ export async function incrementLongExperience(options: {
           save();
         }
         const candidate = pending.candidate;
-        let detail: string | undefined;
-        try {
-          const affected = changedBusinessBoundaries(state.result, candidate);
-          pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...referencedSources(affected, sources).map(digest)])];
-          await reviewBusinessRisk({ original: state.result, candidate, sources: uniqueSources([...context, ...referencedSources(affected, sources)]),
+        const repeatedIssues = recovery.previousIssues(candidate);
+        if (repeatedIssues) {
+          pending.feedback = repeatedIssues.map(issue => issue.detail).join('\n').slice(0, 6000);
+          pending.needsRepair = true;
+          save();
+          throw new IncrementalReviewError(repeatedIssues, 'Repair made no progress; reusing the exact candidate review instead of calling the reviewers again');
+        }
+        const affected = changedBusinessBoundaries(state.result, candidate);
+        pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...referencedSources(affected, sources).map(digest)])];
+        const issues = await collectIncrementalIssues({ signal: options.signal,
+          boundary: () => reviewBusinessRisk({ original: state.result, candidate, sources: uniqueSources([...context, ...referencedSources(affected, sources)]),
             generate, signal: options.signal, history: pending.risks, save, compactSources: true,
             allowDerivations: Boolean(options.prompts.v13?.extractionContract),
             deferProfileCompletion: options.prompts.v13?.extractionContract === ExtractionContract.V140,
-            onStage: stage => options.progress(stage, state.groups.length, state.groups.length + 1), onValidationError: options.onValidationError });
-          const omissions: string[] = [];
-          if (pending.facts) {
-            const missing = await reviewFactLedger({ ledger: pending.facts, candidate, context, sources,
-              generate, signal: options.signal, save,
-              progress: () => options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1),
-              onValidationError: options.onValidationError });
-            for (const issue of missing) {
-              const fact = pending.facts.facts[issue.factId];
-              pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...fact.sources.map(digest)])];
-              omissions.push(`[${issue.factId}] ${issue.reason}`);
+            onStage: stage => options.progress(stage, state.groups.length, state.groups.length + 1), onValidationError: options.onValidationError }),
+          coverage: async () => {
+            const omissions: IncrementalReviewIssue[] = [];
+            if (pending.facts) {
+              const missing = await reviewFactLedger({ ledger: pending.facts, candidate, context, sources,
+                referenceArchive: options.referenceArchive,
+                generate, signal: options.signal, save,
+                progress: () => options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1),
+                onValidationError: options.onValidationError });
+              for (const issue of missing) {
+                const fact = pending.facts.facts[issue.factId];
+                pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...fact.sources.map(digest)])];
+                omissions.push({ kind: IncrementalIssueKind.Coverage, key: issue.factId, detail: `[${issue.factId}] ${issue.reason}` });
+              }
             }
-          }
-          for (const previous of pending.facts ? [] : [...state.groups, group]) {
-            const cached = pending.coverage[previous.key] ?? previous.coverage;
-            if (cached && coveragePathHash(candidate, cached.review) === cached.pathHash) continue;
-            const reviewSources = previous === group ? currentSources : previous.sources.map(id => state.catalog[id]);
-            options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1);
-            const missing = await reviewLongExperience({ candidate, learnings: previous.learnings,
-              sources: uniqueSources([...context, ...reviewSources, ...referencedSources(changedBusinessBoundaries(state.result, candidate), sources)]),
-              generate, signal: options.signal, compactSources: true, onValidationError: options.onValidationError,
-              checkpoint: cached?.review, save: review => {
-                const pathHash = coveragePathHash(candidate, review);
-                if (pathHash) pending.coverage[previous.key] = { review, pathHash };
-                save();
-              } });
-            if (missing.length) {
-              pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...previous.sources])];
-              omissions.push(`Batch ${previous.key}: ${missing.join('\n')}`);
+            for (const previous of pending.facts ? [] : [...state.groups, group]) {
+              const cached = pending.coverage[previous.key] ?? previous.coverage;
+              if (cached && coveragePathHash(candidate, cached.review) === cached.pathHash) continue;
+              const reviewSources = previous === group ? currentSources : previous.sources.map(id => state.catalog[id]);
+              options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1);
+              const missing = await reviewLongExperience({ candidate, learnings: previous.learnings,
+                sources: uniqueSources([...context, ...reviewSources, ...referencedSources(changedBusinessBoundaries(state.result, candidate), sources)]),
+                generate, signal: options.signal, compactSources: true, onValidationError: options.onValidationError,
+                checkpoint: cached?.review, save: review => {
+                  const pathHash = coveragePathHash(candidate, review);
+                  if (pathHash) pending.coverage[previous.key] = { review, pathHash };
+                  save();
+                } });
+              if (missing.length) {
+                pending.repairSources = [...new Set([...(pending.repairSources ?? []), ...previous.sources])];
+                omissions.push({ kind: IncrementalIssueKind.Coverage, key: previous.key, detail: `Batch ${previous.key}: ${missing.join('\n')}` });
+              }
             }
-          }
-          if (omissions.length) throw new Error(omissions.join('\n'));
-          if (pending.facts) options.validateCoverage?.(candidate, pending.facts, sources);
-        } catch (error) {
-          if (error instanceof DistillationError) throw error;
-          detail = error instanceof Error ? error.message : String(error);
-        }
-        if (detail) {
-          pending.feedback = detail.slice(0, 6000);
+            if (!omissions.length && pending.facts) {
+              try { options.validateCoverage?.(candidate, pending.facts, sources); }
+              catch (error) {
+                if (error instanceof DistillationError) throw error;
+                omissions.push({ kind: IncrementalIssueKind.Coverage, key: 'coverage-contract', detail: error instanceof Error ? error.message : String(error) });
+              }
+            }
+            return omissions;
+          },
+        });
+        if (issues.length) {
+          pending.feedback = issues.map(issue => issue.detail).join('\n').slice(0, 6000);
           pending.needsRepair = true;
           save();
           options.onValidationError?.({ attempt: attempt + 1, detail: `[Incremental review] ${pending.feedback}` });
+          const decision = recovery.record(candidate, issues);
+          if (!decision.retry) throw new IncrementalReviewError(issues, decision.reason);
           continue;
         }
         validate(candidate, sources);
@@ -240,7 +288,10 @@ export async function incrementLongExperience(options: {
       throw new DistillationError(DistillationErrorCode.InvalidOutput, state.pending?.feedback ?? 'Incremental coverage did not pass');
     } catch (error) {
       const invalidUpdate = updatingFacts && error instanceof DistillationError && error.code === DistillationErrorCode.InvalidOutput;
-      if (!smallerBatchRequired(error) && !invalidUpdate) throw error;
+      const invalidReview = error instanceof IncrementalReviewError;
+      if (!smallerBatchRequired(error) && !invalidUpdate && !invalidReview) throw error;
+      if (invalidReview && items.length < 2) throw error;
+      if (invalidReview) console.warn(`[Distillation] Review repair did not converge; splitting ${items.length} learnings while retaining committed knowledge`);
       if (invalidUpdate && items.length < 2) throw error;
       if (items.length < 2) throw new DistillationError(DistillationErrorCode.MaterialTooDense, 'One incremental update still exceeds its budget after bounded repair; committed results are preserved');
       delete state.pending;
@@ -250,12 +301,15 @@ export async function incrementLongExperience(options: {
     }
   };
   const prepared = await prepareLongExperience({ sources: options.sources, identity: options.identity, generate,
+    batchPlan: options.batchPlan,
+    referenceSummaries: Boolean(options.referenceArchive?.length),
     signal: options.signal, checkpoint: options.extractionCheckpoint, save: options.saveExtraction,
     progress: options.progress, onValidationError: options.onValidationError,
     consumeBatch: async batch => {
       options.progress(DistillationStage.Reconcile, batch.index, batch.total);
-      if (state.facts && batch.items.length > 8) {
-        for (let start = 0; start < batch.items.length; start += 8) await update(`${batch.key}:facts:${start}`, batch.items.slice(start, start + 8));
+      const groupSize = state.groupSize!;
+      if (state.facts && batch.items.length > groupSize) {
+        for (let start = 0; start < batch.items.length; start += groupSize) await update(`${batch.key}:facts:${start}`, batch.items.slice(start, start + groupSize));
       } else await update(batch.key, batch.items);
     } });
   validate(state.result, allSources());

@@ -16,6 +16,7 @@ export function factArtifactIssues(ledger: FactLedger, candidate: ExtractionV13,
   const published = candidate.skills.filter(isExecutableSkill);
   const issues: Array<{ factId: string; path: string; profile?: ProfileFile; skillIndex?: number }> = [];
   for (const fact of Object.values(ledger.facts)) {
+    if (fact.reference) continue;
     for (const field of fact.binding!.fields) {
       const skillMatch = /^skills\[(\d+)\]/.exec(field.path);
       const skill = skillMatch ? candidate.skills[Number(skillMatch[1])] : undefined;

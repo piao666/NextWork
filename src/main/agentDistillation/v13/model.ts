@@ -4,6 +4,7 @@ import { DistillationErrorCode, DistillationLimits } from '../../../shared/agent
 import { type ExtractionKey, V13Limits } from '../../../shared/agentDistillation/v13';
 import { checkCancelled, DistillationError, InvalidModelJsonError, TruncatedModelOutputError } from '../errors';
 import type { GenerateText } from '../generation';
+import { normalizeContentProvenance } from '../v133/contentProvenance';
 import { derivationReferenceInstructions } from '../v133/derivation';
 import { effectiveV133Instructions } from '../v133/effectiveInstructions';
 import { v140DerivationInstructions } from '../v140/compatibility';
@@ -75,6 +76,7 @@ export async function runPrompt<Result>(options: {
         output = JSON.stringify(restoreUnchangedEvidenceLeaves((options.applyRepair ?? applyStructuredRepair)(candidate, parseModelJson(output)), candidate));
         repairBase = undefined;
       }
+      if (options.allowDerivations && !markdown) output = JSON.stringify(normalizeContentProvenance(parseModelJson(output)));
       const result = await options.validate(output.trim().replace(/^```(?:json|markdown|md)?\s*\n/i, '').replace(/\n```$/, '').replace(/\r\n/g, '\n'));
       checkCancelled(options.signal);
       return result;

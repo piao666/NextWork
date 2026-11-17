@@ -11,6 +11,7 @@ import { type GeneratedSkill, validateArtifacts } from '../artifacts';
 import { logDistillationValidation } from '../diagnostics';
 import { DistillationError, TruncatedModelOutputError } from '../errors';
 import type { GenerateText } from '../generation';
+import { verifiedReferenceArchive } from '../knowledgeReferences';
 import { nonEmptyDocument, readUpload } from '../readUpload';
 import type { DistillationDependencies } from '../service';
 import type { StoredJob } from '../store';
@@ -33,7 +34,8 @@ import { type ExperienceCheckpoint, supplementExperience, validateSupplementIden
 import { compactEvidenceCatalog, extractionEvidenceInstructions, extractionRequestPolicy, extractionSchemaForRequest, reconciliationRequestPolicy, reconciliationSchemaForRequest } from './extractionRequest';
 import { assertFactArtifacts, preserveFactArtifacts } from './factArtifacts';
 import { type IncrementalExperienceCheckpoint, incrementLongExperience } from './incrementalExperience';
-import { type LongExperienceCheckpoint, planLongExperience, sourceCharacters } from './longExperience';
+import { createLongBatchPlan } from './longBatchPlan';
+import { type LongExperienceCheckpoint, LongExperienceLimits, materialCharacters, planLongExperience, sourceCharacters } from './longExperience';
 import { type LongCoverageCheckpoint } from './longExperienceReview';
 import { runInPairs, runPrompt, type ValidationFeedback } from './model';
 import { skillCapacity } from './noteOrganization';
@@ -155,7 +157,7 @@ export async function runV13Pipeline(options: {
       if (cached?.some(source => source.text.trim())) { sources.push(...cached); continue; }
       try {
         const filePath = path.join(directory, file.id);
-        const upload = await readUpload(() => deps.parse(filePath, signal), signal);
+        const upload = await readUpload(() => deps.parse(filePath, signal, stored.input.model || stored.runtimeModel), signal);
         assertActive();
         if (upload.errorCode) {
           file.errorCode = upload.errorCode;
@@ -214,7 +216,7 @@ export async function runV13Pipeline(options: {
   let sources = state.sources;
   const runIncremental = async () => {
     if (!experienceBase) throw new DistillationError(DistillationErrorCode.InvalidOutput, 'Incremental experience requires a validated base');
-    const originalCharacters = sourceCharacters(sources);
+    const originalCharacters = materialCharacters(sources);
     state.incrementalRequired = true;
     if (!state.incrementalExperience?.complete) {
       state.extraction = undefined;
@@ -228,6 +230,8 @@ export async function runV13Pipeline(options: {
     stored.job.longMaterial ??= { sourceCharacters: originalCharacters, batches: 0, ignored: 0 };
     const prepared = await incrementLongExperience({ base: experienceBase, sources, prompts: stored.prompts, generate, signal, onValidationError,
       useFactLedger: true,
+      batchPlan: createLongBatchPlan(deps.modelLimits?.(stored.input.model || stored.runtimeModel)),
+      referenceArchive: verifiedReferenceArchive(stored),
       validateCoverage: (candidate, ledger, evidence) => assertFactArtifacts(ledger, candidate,
         renderV132Fallback(candidate, stored.job.agentId, evidence, stored.job.files)),
       availableFiles: stored.job.files.filter(file => !file.errorCode && !file.excluded).map(file => ({ id: file.id, name: file.name })),
@@ -247,6 +251,8 @@ export async function runV13Pipeline(options: {
           completedBatches: currentStage === DistillationStage.Extract ? Math.max(previous?.completedBatches ?? 0, completed) : previous?.completedBatches,
           totalBatches: currentStage === DistillationStage.Extract ? total : previous?.totalBatches,
           batches: Object.keys(state.longExperience?.batches ?? {}).length,
+          requests: state.incrementalExperience?.requests ?? 0, requestLimit: LongExperienceLimits.Calls,
+          referenceFacts: Object.values(state.incrementalExperience?.facts?.facts ?? {}).filter(fact => fact.reference).length,
           ignored: Object.values(state.longExperience?.batches ?? {}).reduce((count, batch) => count + batch.ignored.length, 0) };
         stage(currentStage, completed, total);
       } });

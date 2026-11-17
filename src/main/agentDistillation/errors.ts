@@ -21,7 +21,7 @@ export class InvalidModelJsonError extends DistillationError {
 }
 
 export class ModelHttpError extends DistillationError {
-  constructor(public readonly status: number) {
+  constructor(public readonly status: number, public readonly retryAfterMs?: number) {
     super(DistillationErrorCode.ModelFailed, `HTTP ${status}`);
     this.name = 'ModelHttpError';
   }

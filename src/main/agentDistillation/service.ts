@@ -17,7 +17,7 @@ import {
   applyExperienceDecision, chunkBlocks, type GenerateText, generateValidated, materializeExperience,
 MergeDecision,   mergeDecisionSchema, planModelInput, reconciliationInput, validateEvidence, validateMergeDecision,
 } from './generation';
-import { prepareKnowledgeReferences } from './knowledgeReferences';
+import { assertReferenceKnowledge, prepareKnowledgeReferences } from './knowledgeReferences';
 import { retryModelRequest } from './modelRetry';
 import { type DistillationPrompts, promptFingerprint } from './prompts';
 import { modelRequestTimeoutMs } from './requestPolicy';
@@ -33,10 +33,11 @@ export interface DistillationDependencies {
   account?: () => Record<string, unknown> | null;
   prompts: () => DistillationPrompts;
   generate: GenerateText;
-  parse: (filePath: string, signal: AbortSignal) => Promise<ParsedDocument>;
+  parse: (filePath: string, signal: AbortSignal, selectedModel?: string) => Promise<ParsedDocument>;
   imageText: (filePath: string, prompts: DistillationPrompts, signal: AbortSignal, expectedModel?: string, selectedModel?: string, imageData?: Uint8Array, locator?: string) => Promise<string>;
   model?: () => string;
   runtimeModel?: () => string;
+  modelLimits?: (model?: string) => { contextWindow?: number; maxTokens?: number } | undefined;
   publish: (stored: StoredJob, signal: AbortSignal) => Promise<void>;
 }
 
@@ -207,6 +208,7 @@ export class DistillationService {
         const ready = await pipeline({ stored, deps: this.deps, directory, generate, signal, stage, assertActive, save: () => this.store.save(stored) });
         if (!ready) return;
         prepareKnowledgeReferences(stored);
+        assertReferenceKnowledge(stored);
         this.store.save(stored);
         stage(DistillationStage.Publish);
         await this.deps.publish(stored, signal);
@@ -232,7 +234,7 @@ export class DistillationService {
           const filePath = path.join(directory, file.id);
           const hash = crypto.createHash('sha256').update(await fs.readFile(filePath)).digest('hex');
           if (hash !== file.hash) throw new DistillationError(DistillationErrorCode.SourceMismatch);
-          const source = await this.deps.parse(filePath, signal);
+          const source = await this.deps.parse(filePath, signal, stored.input.model || stored.runtimeModel);
           const vision = await recognizeDocumentImages({ filePath, parsed: source,
             prompts: stored.prompts, signal, expectedModel: stored.job.model,
             selectedModel: stored.input.model || stored.runtimeModel,
@@ -331,7 +333,9 @@ export class DistillationService {
       stored.job.status = DistillationStatus.Succeeded;
       stage(DistillationStage.Complete, 1, 1);
     } catch (error) {
-      if (error instanceof DistillationError && (error.code === DistillationErrorCode.InvalidOutput || error.code === DistillationErrorCode.MissingFacts || error.code === DistillationErrorCode.TooLarge || error.code === DistillationErrorCode.UnresolvedConflict)) stored.job.diagnostic = error.message.slice(0, 1200);
+      if (error instanceof DistillationError && (error.code === DistillationErrorCode.InvalidOutput || error.code === DistillationErrorCode.MissingFacts || error.code === DistillationErrorCode.TooLarge || error.code === DistillationErrorCode.UnresolvedConflict
+        || error.code === DistillationErrorCode.KnowledgeIncomplete || error.code === DistillationErrorCode.BusinessBoundaryInvalid
+        || error.code === DistillationErrorCode.ReviewInvalid || error.code === DistillationErrorCode.ProcessingBudget)) stored.job.diagnostic = error.message.slice(0, 1200);
       stored.job.errorCode = stored.job.stage === DistillationStage.Publish && !(error instanceof DistillationError)
         ? DistillationErrorCode.PublishFailed : errorCode(error);
       stored.job.status = signal.aborted ? DistillationStatus.Cancelled : DistillationStatus.Failed;

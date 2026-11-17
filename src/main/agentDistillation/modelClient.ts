@@ -7,6 +7,7 @@ import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
 import { checkCancelled, DistillationError, ModelHttpError } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
+import { retryAfterMilliseconds } from './modelRetry';
 import { resolveDistillationModel } from './modelSelection';
 import { modelRequestMaximumOutputTokens, modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
@@ -69,7 +70,7 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new ModelHttpError(response.status);
+        throw new ModelHttpError(response.status, retryAfterMilliseconds(response.headers.get('retry-after')));
       }
       if (!response.body) throw new DistillationError(DistillationErrorCode.ModelFailed, 'Model response has no body');
       const reader = response.body.getReader();

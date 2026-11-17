@@ -10,14 +10,6 @@ import flaskStill from '../../assets/distillation/flask-still.png';
 import { DISTILLATION_BACKGROUND_DELAY_MS, DISTILLATION_COPY_INTERVAL_MS, DistillationWaitingCopy, distillationWaitingCopy } from '../../services/distillationPresentation';
 import { i18nService } from '../../services/i18n';
 
-const formatLongMaterialCharacters = (characters: number, language: string): string => {
-  const normalizedCharacters = Math.max(0, Math.round(characters));
-  if (language === 'zh' && normalizedCharacters >= 10_000) {
-    return `${Number((normalizedCharacters / 10_000).toFixed(1))}万`;
-  }
-  return normalizedCharacters.toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US');
-};
-
 const getLongMaterialCurrentBatch = (longMaterial: NonNullable<DistillationJob['longMaterial']>): number => {
   const completedBatches = Math.max(0, longMaterial.completedBatches ?? longMaterial.batches);
   const currentBatch = completedBatches + 1;
@@ -81,7 +73,7 @@ export default function DistillationProgressDialog({ job, onBackground, inline =
   const longMaterial = job?.longMaterial;
   const longMaterialTitle = longMaterial
     ? i18nService.t('distillation.longMaterialProgress')
-      .replace('{characters}', formatLongMaterialCharacters(longMaterial.sourceCharacters, language))
+      .replace('{total}', String(longMaterial.totalBatches ?? '—'))
       .replace('{batch}', String(getLongMaterialCurrentBatch(longMaterial)))
     : null;
   useEffect(() => i18nService.subscribe(() => setLanguage(i18nService.getLanguage())), []);

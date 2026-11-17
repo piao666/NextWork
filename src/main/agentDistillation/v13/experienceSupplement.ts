@@ -9,10 +9,11 @@ import type { DistillationPrompts } from '../prompts';
 import { partialExperiencePolicy } from '../v131/partialSkills';
 import { buildProgramAudit, type ProgramAudit } from '../v131/programAudit';
 import { extractionAdapter } from '../v133/compatibility';
+import { hasTemporaryContentProvenance, normalizeContentProvenance } from '../v133/contentProvenance';
 import { restoreDerivationProvenance } from '../v133/provenance';
 import { type EvidenceInput, evidenceSources, normalizeExtractionEvidence, validateExtractionEvidence, validateExtractionReferences } from './evidence';
 import { scopedIncrementalContext, scopedUpdateInstructions } from './incrementalContext';
-import { applyIncrementalRepair, incrementalPatchInstructions } from './incrementalModelProtocol';
+import { additiveLearningInstructions, applyIncrementalRepair, incrementalPatchInstructions, targetedFactRepairInstructions } from './incrementalModelProtocol';
 import { longExperienceGroundingInstructions } from './longExperienceGrounding';
 import { runPrompt, type ValidationFeedback } from './model';
 import { noteOrganizationInstructions, skillCapacity } from './noteOrganization';
@@ -99,7 +100,13 @@ export async function supplementExperience(options: {
     }
     return candidate;
   };
-  if (checkpoint.result) return validate(checkpoint.result);
+  if (checkpoint.result && !hasTemporaryContentProvenance(checkpoint.result)) {
+    return validate(allowDerivations ? normalizeContentProvenance(checkpoint.result) : checkpoint.result);
+  }
+  delete checkpoint.result;
+  delete checkpoint.audit;
+  delete checkpoint.noChangeReason;
+  noChangeReason = undefined;
   options.save(checkpoint);
   const result = !hasDocuments ? structuredClone(options.base) : await runPrompt({
     generate: async request => {
@@ -109,7 +116,7 @@ export async function supplementExperience(options: {
           input.inputs.capacity = skillCapacity(input.candidate);
           if (options.scopedUpdates) {
             input.candidate = scopedIncrementalContext(input.candidate, input.inputs.learnedExperience ?? [], input.errors);
-            request = { ...request, system: `${request.system}\n${scopedUpdateInstructions}` };
+            request = { ...request, system: `${request.system}\n${scopedUpdateInstructions}\n${options.repairCandidate ? targetedFactRepairInstructions : additiveLearningInstructions}` };
           } else {
             input.inputs.noteIndexes = (input.candidate as ExtractionV13).skills.map(skill => ({ skillId: skill.id,
               notes: skill.notes.map((note, index) => ({ index, ...(note && typeof note === 'object' && typeof note.value === 'string'
@@ -130,9 +137,10 @@ export async function supplementExperience(options: {
     },
     signal: options.signal, structuredRepair: true, initialCandidate: options.repairCandidate ?? options.base, allowDerivations, deferProfileCompletion,
     retryTruncatedOutput: options.retryTruncatedOutput,
-    applyRepair: options.modelSources ? (candidate, response) => applyIncrementalRepair(candidate, response, options.scopedUpdates) : undefined,
+    applyRepair: options.modelSources ? (candidate, response) => applyIncrementalRepair(candidate, response, options.scopedUpdates,
+      options.scopedUpdates && !options.repairCandidate && !options.capacityOnly) : undefined,
     repairInstructions: options.modelSources ? repairInstructions : undefined,
-    candidateInstructions: `${options.repairCandidate ? repairInstructions : patchInstructions}\n${scopePreservationInstructions}${options.modelSources && !options.scopedUpdates ? `\n${incrementalPatchInstructions}\n${noteOrganizationInstructions}` : ''}`,
+    candidateInstructions: `${options.repairCandidate ? `${repairInstructions}\n${targetedFactRepairInstructions}` : `${patchInstructions}${options.scopedUpdates ? `\n${additiveLearningInstructions}` : ''}`}\n${scopePreservationInstructions}${options.modelSources && !options.scopedUpdates ? `\n${incrementalPatchInstructions}\n${noteOrganizationInstructions}` : ''}`,
     initialFeedback: options.repairCandidate ? options.reviewFeedback
       : `请逐项阅读新资料，将基础草稿缺少的业务事实和规则补入对应技能或设定。已有通用流程不等于已有执行所需的具体资料。${options.reviewFeedback ? `\n上次覆盖复核发现以下问题，请依据原文修正：\n${options.reviewFeedback}` : ''}`,
     onValidationError: options.onValidationError,

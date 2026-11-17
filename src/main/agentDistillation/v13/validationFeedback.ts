@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { leafSchema } from '../../../shared/agentDistillation/v13';
+import { leafSchema, skillSchema } from '../../../shared/agentDistillation/v13';
 
 const leafArrays = new Set(['notes', 'inputs', 'outputs', 'done_criteria', 'core_truths', 'boundaries', 'good_examples', 'bad_examples',
   'must', 'should', 'must_not', 'tools', 'escalate', 'basic', 'comm', 'context', 'avoid']);
@@ -26,6 +26,8 @@ export function restoreUnchangedEvidenceLeaves(value: unknown, previous: unknown
   if (typeof value === 'string') {
     const leaf = leafSchema.safeParse(previous);
     if (leaf.success && leaf.data.value === value) return structuredClone(leaf.data);
+    const step = skillSchema.shape.steps.element.safeParse(previous);
+    if (step.success && step.data.action === value) return structuredClone(step.data);
     return value;
   }
   if (Array.isArray(value)) return value.map((item, index) => restoreUnchangedEvidenceLeaves(item, Array.isArray(previous) ? previous[index] : undefined));

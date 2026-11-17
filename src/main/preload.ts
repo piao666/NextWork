@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
 import { type DistillationInput, DistillationIpc, type InitialProfile, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
+import type { MaterialInspectionInput } from '../shared/agentDistillation/materialPreflight';
 import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
@@ -639,6 +640,8 @@ contextBridge.exposeInMainWorld('electron', {
   },
   agents: {
     distillation: {
+      inspectFiles: (input: MaterialInspectionInput) => ipcRenderer.invoke(DistillationIpc.InspectFiles, input),
+      cancelInspection: (requestId: string) => ipcRenderer.invoke(DistillationIpc.CancelInspection, requestId),
       start: (input: DistillationInput) => ipcRenderer.invoke(DistillationIpc.Start, input),
       list: () => ipcRenderer.invoke(DistillationIpc.List),
       retry: (id: string) => ipcRenderer.invoke(DistillationIpc.Retry, id),

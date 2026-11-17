@@ -7,14 +7,18 @@ import {
   DistillationErrorCode,   type DistillationInput, DistillationIpc, type DistillationResult,
 type ProfileSaveInput,
 } from '../../shared/agentDistillation/contracts';
+import type { MaterialInspectionInput } from '../../shared/agentDistillation/materialPreflight';
 import type { AgentManager } from '../agentManager';
 import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { scanSkillSecurity } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SkillManager } from '../skills/skillManager';
 import { validateArtifacts } from './artifacts';
 import { checkCancelled, DistillationError, errorCode } from './errors';
+import type { GenerateText } from './generation';
 import { validateKnowledgeSources, writeKnowledgeFiles } from './knowledgeReferences';
+import { MaterialPreflight } from './materialPreflight';
 import { createDistillationModelClient } from './modelClient';
+import { resolveDistillationModel } from './modelSelection';
 import { parseInWorker } from './parser';
 import { AgentProfileService } from './profileService';
 import { loadDistillationPrompts } from './prompts';
@@ -24,6 +28,7 @@ import { DistillationService } from './service';
 import { DistillationStore } from './store';
 import { copySkillAssets } from './v13/assets';
 import { scanDistilledProfile } from './v13/security';
+import type { ImageText } from './vision';
 
 interface IntegrationDependencies {
   db: Database.Database;
@@ -52,19 +57,24 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
   }
   let model = '';
   const generate = createDistillationModelClient(value => { model = value; });
+  const prompts = () => loadDistillationPrompts(path.join(app.getPath('userData'), 'distillation-prompts.json'));
+  const imageText = (client: GenerateText): ImageText => async (filePath, configuration, signal, expectedModel, selectedModel, imageData, locator) => {
+    const image = imageData ? nativeImage.createFromBuffer(Buffer.from(imageData)) : nativeImage.createFromPath(filePath);
+    const size = image.getSize();
+    if (image.isEmpty() || size.width * size.height > 40_000_000) throw new DistillationError(DistillationErrorCode.TooLarge);
+    const scaled = Math.max(size.width, size.height) > 2048 ? image.resize(size.width >= size.height ? { width: 2048 } : { height: 2048 }) : image;
+    const data = scaled.toJPEG(85);
+    if (data.byteLength > 5 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
+    return client({ system: configuration.vision, input: `${path.basename(filePath)}${locator ? ` — ${locator}` : ''}`, image: `data:image/jpeg;base64,${data.toString('base64')}`, signal, expectedModel, selectedModel });
+  };
+  const preflight = new MaterialPreflight({ owner: deps.owner, model: deps.defaultModel, prompts, parse: parseInWorker,
+    imageText: imageText(createDistillationModelClient(() => {})) });
   const service = new DistillationService(store, {
     root, owner: deps.owner, account: deps.account,
-    prompts: () => loadDistillationPrompts(path.join(app.getPath('userData'), 'distillation-prompts.json')),
-    generate, model: () => model, runtimeModel: deps.defaultModel, parse: parseInWorker,
-    imageText: async (filePath, prompts, signal, expectedModel, selectedModel, imageData, locator) => {
-      const image = imageData ? nativeImage.createFromBuffer(Buffer.from(imageData)) : nativeImage.createFromPath(filePath);
-      const size = image.getSize();
-      if (image.isEmpty() || size.width * size.height > 40_000_000) throw new DistillationError(DistillationErrorCode.TooLarge);
-      const scaled = Math.max(size.width, size.height) > 2048 ? image.resize(size.width >= size.height ? { width: 2048 } : { height: 2048 }) : image;
-      const data = scaled.toJPEG(85);
-      if (data.byteLength > 5 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.TooLarge);
-      return generate({ system: prompts.vision, input: `${path.basename(filePath)}${locator ? ` — ${locator}` : ''}`, image: `data:image/jpeg;base64,${data.toString('base64')}`, signal, expectedModel, selectedModel });
-    },
+    prompts, generate, model: () => model, runtimeModel: deps.defaultModel,
+    modelLimits: selected => resolveDistillationModel(selected).providerMetadata,
+    parse: (filePath, signal, selectedModel) => preflight.parse(filePath, signal, selectedModel),
+    imageText: imageText(generate),
     publish: async (stored, signal) => {
       checkCancelled(signal);
       if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
@@ -103,7 +113,9 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
       return { success: false, errorCode: errorCode(error), detail: error instanceof DistillationError && error.code === DistillationErrorCode.InvalidInput ? error.message.slice(0, 1200) : undefined };
     }
   };
-  ipcMain.handle(DistillationIpc.Start, (_event, input: DistillationInput) => respond(() => service.start(input)));
+  ipcMain.handle(DistillationIpc.InspectFiles, (_event, input: MaterialInspectionInput) => respond(() => preflight.inspect(input)));
+  ipcMain.handle(DistillationIpc.CancelInspection, (_event, requestId: string) => respond(() => preflight.cancel(requestId)));
+  ipcMain.handle(DistillationIpc.Start, (_event, input: DistillationInput) => respond(async () => service.start(await preflight.validate(input))));
   ipcMain.handle(DistillationIpc.List, () => respond(() => service.list()));
   ipcMain.handle(DistillationIpc.Retry, (_event, id: string) => respond(() => service.retry(id)));
   ipcMain.handle(DistillationIpc.Cancel, (_event, id: string) => respond(() => service.cancel(id)));

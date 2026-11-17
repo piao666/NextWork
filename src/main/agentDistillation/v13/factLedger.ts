@@ -7,6 +7,7 @@ import { locatePath } from './decisions';
 import type { EvidenceInput } from './evidence';
 import type { LongLearning } from './longExperience';
 import type { LongCoverageCheckpoint } from './longExperienceReview';
+import { bindReferenceFact, type ReferenceFactBinding, validReferenceBinding } from './referenceFacts';
 import { referenceIds, sourceReferences } from './sourceReferences';
 
 export const factLedgerPolicy = 'source-bound-facts-v1';
@@ -18,6 +19,7 @@ type EvidenceField = Record<string, unknown> & { evidence: string };
 export interface FactFieldBinding { path: string; bucket: string; scope: string; value: EvidenceField }
 export interface GroundedFact {
   id: string; text: string; evidence: string[]; sources: EvidenceInput[]; summaries?: string[];
+  reference?: ReferenceFactBinding;
   binding?: { status: 'covered' | 'superseded'; reason: string; fields: FactFieldBinding[];
     evidence?: Array<{ id: string; quote: string }> };
 }
@@ -37,6 +39,7 @@ export function registerFacts(ledger: FactLedger, learnings: LongLearning[]): st
         existing.summaries.push(learning.text);
         existing.text = existing.summaries.join('\n');
         delete existing.binding;
+        delete existing.reference;
       }
     }
     ids.add(id);
@@ -85,6 +88,8 @@ export function rebaseFactBindings(ledger: FactLedger, candidate: ExtractionV13)
   const fields = factFields(candidate);
   const unresolved: string[] = [];
   for (const fact of Object.values(ledger.facts)) {
+    if (validReferenceBinding(fact, candidate)) continue;
+    delete fact.reference;
     if (!fact.binding?.fields.length) { unresolved.push(fact.id); continue; }
     const mapped = fact.binding.fields.map(binding => {
       const matching = fields.find(field => preservesField(binding, field));
@@ -96,12 +101,18 @@ export function rebaseFactBindings(ledger: FactLedger, candidate: ExtractionV13)
   return unresolved;
 }
 
-export function bindFactReview(ledger: FactLedger, ids: string[], candidate: ExtractionV13, review: LongCoverageCheckpoint): void {
+export function bindFactReview(ledger: FactLedger, ids: string[], candidate: ExtractionV13, review: LongCoverageCheckpoint, archive: EvidenceInput[] = []): void {
   const fields = new Map(factFields(candidate).map(field => [field.path, field]));
   for (const entry of review.result.coverage) {
     const fact = ledger.facts[ids[entry.index]];
     if (!fact) throw new Error('Review refers to an unknown source-bound fact');
     if (entry.factId && entry.factId !== fact.id) throw new Error('Review fact ID does not match its source-bound index');
+    if (entry.status === 'reference') {
+      fact.reference = bindReferenceFact(fact, entry.skillId!, candidate, archive);
+      delete fact.binding;
+      continue;
+    }
+    delete fact.reference;
     if (entry.status !== 'covered' && entry.status !== 'superseded') { delete fact.binding; continue; }
     const locations = entry.paths.map(path => fields.get(path));
     if (!locations.length || locations.some(field => !field)) throw new Error('Fact coverage must bind actual evidence-bearing clauses, not a whole array');
@@ -144,6 +155,7 @@ export function assertFactLedger(ledger: FactLedger, candidate: ExtractionV13): 
   const missing = rebaseFactBindings(ledger, candidate);
   if (missing.length) throw new Error(`Unbound source facts: ${missing.join(', ')}`);
   for (const fact of Object.values(ledger.facts)) {
+    if (validReferenceBinding(fact, candidate)) continue;
     for (const field of fact.binding!.fields) locatePath(candidate, field.path);
   }
 }

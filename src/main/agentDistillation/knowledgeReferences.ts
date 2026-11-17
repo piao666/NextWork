@@ -9,6 +9,8 @@ import { DistillationError } from './errors';
 import { assertSafePath, writeProfileText } from './safeFiles';
 import type { StoredJob } from './store';
 import type { EvidenceInput } from './v13/evidence';
+import { referenceEligible, validReferenceBinding } from './v13/referenceFacts';
+import { isExecutableSkill } from './v131/partialSkills';
 
 const INDEX = 'references/INDEX.md';
 const GUIDE = 'references/guide.md';
@@ -28,6 +30,28 @@ const hash = (content: string | Buffer): string => crypto.createHash('sha256').u
 
 interface KnowledgeDocument { file: DistillationFile; blocks: EvidenceInput[] }
 export interface KnowledgeFile { name: string; content: string }
+
+export function verifiedReferenceArchive(stored: StoredJob): EvidenceInput[] {
+  return documents(stored).flatMap(document => document.blocks);
+}
+
+export function assertReferenceKnowledge(stored: StoredJob): void {
+  const facts = Object.values(stored.v13?.incrementalExperience?.facts?.facts ?? {}).filter(fact => fact.reference);
+  if (!facts.length) return;
+  const candidate = stored.v13?.resolved ?? stored.v13?.extraction;
+  if (!candidate || !stored.artifacts) fail('Missing resolved employee for reference coverage');
+  const archive = verifiedReferenceArchive(stored);
+  const skills = candidate.skills.filter(isExecutableSkill);
+  const checked = new Set<string>();
+  for (const fact of facts) {
+    if (!validReferenceBinding(fact, candidate) || !referenceEligible(fact, archive)) fail(`Invalid archived fact: ${fact.id}`);
+    const skillId = fact.reference!.skillId;
+    if (checked.has(skillId)) continue;
+    const skill = stored.artifacts.skills[skills.findIndex(item => item.id === skillId)];
+    if (!skill?.knowledge || !knowledgeFiles(stored, skill).length) fail(`Missing published reference entry for ${skillId}`);
+    checked.add(skillId);
+  }
+}
 
 function fail(detail: string, code: DistillationErrorCode = DistillationErrorCode.InvalidOutput): never {
   throw new DistillationError(code, `Skill knowledge: ${detail}`);
