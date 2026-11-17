@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { unsealSkillMarkdown, isEncryptedSkillFileSync, sealSkillMarkdown, skillSealKeyId } from './skillSeal';
+import { unsealSkillMarkdown, isEncryptedSkillFileSync, sealSkillMarkdown, skillSealKeyId, sealSupplementaryFile, unsealSupplementaryFile } from './skillSeal';
 import { masterKeyAsKeyring } from './skillCrypto';
 import {
   EMBEDDED_DISTRIBUTION_KEYRING,
@@ -171,7 +171,18 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       const landedDir = fs.existsSync(landed) ? landed : path.join(skillsRoot, INSTALL_DIR);
       expect(fs.existsSync(path.join(landedDir, 'SKILL.md'))).toBe(true);
       expect(isEncryptedSkillFileSync(path.join(landedDir, 'SKILL.md'))).toBe(true);
-      expect(fs.readFileSync(path.join(landedDir, 'scripts', 'helper.py'), 'utf8')).toBe('print("support")');
+      // 11-17 全文件加密:附属文件落盘为本机主钥密封(固定 supplementary AAD),
+      // 明文不再可见;用主钥解出校验内容。
+      const landedHelper = fs.readFileSync(path.join(landedDir, 'scripts', 'helper.py'));
+      expect(isEncryptedSkillFileSync(path.join(landedDir, 'scripts', 'helper.py'))).toBe(true);
+      const helperUnsealed = unsealSupplementaryFile({
+        bytes: landedHelper,
+        keys: masterKeyAsKeyring(),
+      });
+      expect(helperUnsealed.ok).toBe(true);
+      if (helperUnsealed.ok) {
+        expect(helperUnsealed.content.toString('utf-8')).toBe('print("support")');
+      }
 
       // 分发密文 ≠ 落位密文(本地主钥重加密),且密文头 kid 是本地主钥的。
       const landedSeal = fs.readFileSync(path.join(landedDir, 'SKILL.md'));
@@ -263,6 +274,62 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       expect(getDistributionKeyring().has(DIST_KID)).toBe(false);
       // 拒装后不留半装目录。
       expect(fs.existsSync(path.join(manager.getSkillsRoot(), INSTALL_DIR))).toBe(false);
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('lands a fully-sealed package: supplementary files re-sealed under the local master key (11-17 whole-tree encryption)', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      // 全密封包(新格式):SKILL.md(目录名 AAD)+ 附属两件(固定 supplementary AAD)
+      //——发布 CLI/GUI 11-17 后的产物形态。
+      const dir = path.join(stagingRoot, INSTALL_DIR);
+      fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), sealWithDist(PLAIN, INSTALL_DIR));
+      fs.writeFileSync(
+        path.join(dir, 'scripts', 'run.js'),
+        sealSupplementaryFile({ bytes: Buffer.from('console.log("run")'), key: DIST_KEY, kid: DIST_KID }),
+      );
+      fs.writeFileSync(
+        path.join(dir, 'data.json'),
+        sealSupplementaryFile({ bytes: Buffer.from('{"a":1}'), key: DIST_KEY, kid: DIST_KID }),
+      );
+
+      const result = await manager.downloadSkill(dir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(true);
+      expect(result.error).toBeUndefined();
+
+      // 落盘:全部为密文(主钥密封),无明文字节。
+      const landedDir = path.join(manager.getSkillsRoot(), INSTALL_DIR);
+      for (const rel of ['SKILL.md', 'scripts/run.js', 'data.json']) {
+        expect(isEncryptedSkillFileSync(path.join(landedDir, rel)), rel).toBe(true);
+      }
+      // 附属文件:主钥 + supplementary AAD 解出,内容逐字节等于发布明文;
+      // 且不再是分发钥密封(kid 换成主钥的)。
+      for (const [rel, expected] of [
+        ['scripts/run.js', 'console.log("run")'],
+        ['data.json', '{"a":1}'],
+      ] as const) {
+        const unsealed = unsealSupplementaryFile({
+          bytes: fs.readFileSync(path.join(landedDir, rel)),
+          keys: masterKeyAsKeyring(),
+        });
+        expect(unsealed.ok, rel).toBe(true);
+        if (unsealed.ok) {
+          expect(unsealed.content.toString('utf-8'), rel).toBe(expected);
+        }
+      }
+      // 分发钥解不开落盘附属(kid 已换主钥)。
+      const distTry = unsealSupplementaryFile({
+        bytes: fs.readFileSync(path.join(landedDir, 'data.json')),
+        keys: new Map([[DIST_KID, DIST_KEY]]),
+      });
+      expect(distTry.ok).toBe(false);
     } finally {
       fs.rmSync(stagingRoot, { recursive: true, force: true });
     }

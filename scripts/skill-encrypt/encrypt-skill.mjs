@@ -11,6 +11,13 @@
 // AAD contract (three-way, hard): --aad-name == marketplace DB install dir name
 // == app materialized directory name. Any mismatch fails GCM at install time.
 // Key file accepts 32 raw bytes, 64 hex chars, or base64 of 32 bytes.
+//
+// 11-17 全文件加密:附属文件(scripts/references/数据)也逐文件 OCENC1 密封,
+// AAD 用固定标记 SUPPLEMENTARY_AAD(四方契约:本工具/GUI 版/装机环/runtime
+// 补丁逐字节一致;SKILL.md 维持目录名 AAD 契约不变)。产物 zip 内除用户自有
+// 运行时文件外无明文。
+
+const SUPPLEMENTARY_AAD = "supplementary";
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -94,18 +101,45 @@ function openSeal(sealed, dirName, key) {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
 }
 
-function copyTreeExceptSkillMd(srcDir, outDir) {
+function sealSupplementary(bytes, dirNameIgnored, key, kid) {
+  // dirNameIgnored: 统一走 seal() 的 AAD 拼装,但附属文件用固定标记。
+  const keyId = Buffer.from(kid, "hex");
+  const header = Buffer.concat([MAGIC, Buffer.from([VERSION, keyId.length]), keyId]);
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(Buffer.concat([header, Buffer.from(SUPPLEMENTARY_AAD, "utf8")]));
+  const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
+  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
+}
+
+// 密封除 SKILL.md 外的所有文件(保持目录结构)。已是密封体的文件报错
+//(防双重加密);返回 {files, bytes} 统计。
+function sealTreeExceptSkillMd(srcDir, outDir, key, kid) {
   fs.mkdirSync(outDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.isFile() && entry.name === "SKILL.md") continue;
-    const src = path.join(srcDir, entry.name);
-    const dest = path.join(outDir, entry.name);
-    if (entry.isDirectory()) {
-      fs.cpSync(src, dest, { recursive: true });
-    } else {
-      fs.copyFileSync(src, dest);
+  let sealedCount = 0;
+  let sealedBytes = 0;
+  const walk = (dir, rel) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const src = path.join(dir, entry.name);
+      const dest = path.join(outDir, rel, entry.name);
+      if (entry.isDirectory()) {
+        walk(src, path.join(rel, entry.name));
+        continue;
+      }
+      if (entry.isFile() && entry.name === "SKILL.md") continue;
+      const bytes = fs.readFileSync(src);
+      if (isSeal(bytes)) {
+        fail(`${src} is already an OCENC1 seal (double-encrypt guard)`);
+      }
+      const sealed = sealSupplementary(bytes, null, key, kid);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, sealed);
+      sealedCount += 1;
+      sealedBytes += bytes.length;
     }
-  }
+  };
+  walk(srcDir, "");
+  return { files: sealedCount, bytes: sealedBytes };
 }
 
 // Frontmatter gate (source-side, dependency-free): the runtime loads skills with
@@ -156,7 +190,7 @@ function cmdEncrypt(args) {
   if (isSeal(plain)) fail(`${skillFile} is already an OCENC1 seal`);
   validateFrontmatter(plain.toString("utf8"));
   const sealed = seal(plain, dirName, key, kid);
-  copyTreeExceptSkillMd(dir, out);
+  const supplementary = sealTreeExceptSkillMd(dir, out, key, kid);
   fs.writeFileSync(path.join(out, "SKILL.md"), sealed);
   const aadNote = dirName === path.basename(path.resolve(dir))
     ? `derived from --dir basename`
@@ -166,8 +200,10 @@ function cmdEncrypt(args) {
   console.log(`  aad name:   ${dirName} (${aadNote})`);
   console.log(`  plain:      ${plain.length} bytes`);
   console.log(`  sealed:     ${sealed.length} bytes (+${sealed.length - plain.length} overhead)`);
+  console.log(`  sealed supplementary files: ${supplementary.files} (${supplementary.bytes} bytes plaintext)`);
   console.log(`  output:     ${out}`);
   console.log(`[skill-encrypt] three-way contract: this aad name == DB install dir name == app materialized dir name`);
+  console.log(`[skill-encrypt] supplementary files use the fixed AAD "${SUPPLEMENTARY_AAD}" (four-way contract: CLI/GUI/installer/runtime)`);
 }
 
 function cmdVerify(args) {
@@ -183,9 +219,34 @@ function cmdVerify(args) {
   const ciphertextBytes = sealed.length - (28 + TAG_BYTES);
   if (version !== VERSION) fail(`unsupported seal version ${version}`);
   if (keyIdLen !== KEY_ID_BYTES) fail(`unsupported key id length ${keyIdLen}`);
+  // 附属文件:全部应为密封体且 kid 一致(明文残留 = 打包失误)。
+  let supplementary = 0;
+  let plaintextFiles = [];
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, entry.name);
+      if (entry.isDirectory()) { walk(p); continue; }
+      if (entry.isFile() && entry.name === "SKILL.md") continue;
+      const bytes = fs.readFileSync(p);
+      if (isSeal(bytes)) {
+        supplementary += 1;
+        const fileKid = bytes.subarray(8, 8 + KEY_ID_BYTES).toString("hex");
+        if (fileKid !== kid) fail(`${p} kid ${fileKid} != SKILL.md kid ${kid}`);
+      } else {
+        plaintextFiles.push(path.relative(dir, p));
+      }
+    }
+  };
+  walk(dir);
   console.log(`[skill-encrypt] OK: OCENC1 v1 seal`);
-  console.log(`  kid:        ${kid}`);
-  console.log(`  ciphertext: ${ciphertextBytes} bytes (plain was ${ciphertextBytes})`);
+  console.log(`  kid:                    ${kid}`);
+  console.log(`  ciphertext:             ${ciphertextBytes} bytes (plain was ${ciphertextBytes})`);
+  console.log(`  sealed supplementary:   ${supplementary} file(s)`);
+  if (plaintextFiles.length > 0) {
+    console.warn(`  ⚠️ PLAINTEXT files remain (not sealed):`);
+    for (const f of plaintextFiles) console.warn(`     - ${f}`);
+    fail(`${plaintextFiles.length} plaintext file(s) in the package — the whole-tree seal is incomplete`);
+  }
   console.log(`  reminder:   DB record needs encrypted=true, key_id=${kid}, install dir name = AAD name`);
 }
 
@@ -205,7 +266,24 @@ function cmdSelftest() {
     wrongAadRejected = true;
   }
   if (!wrongAadRejected) fail("selftest: wrong AAD was accepted");
-  console.log("[skill-encrypt] selftest OK: seal roundtrip + AAD binding + format recognition");
+  // 11-17:附属文件密封 roundtrip(二进制 + 固定 AAD)。
+  const bin = Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x89, 0x50, 0x4e, 0x47]);
+  const binSealed = sealSupplementary(bin, null, key, kid);
+  if (!isSeal(binSealed)) fail("selftest: supplementary seal not recognized");
+  const binBack = openSealSupplementary(binSealed, key);
+  if (!binBack.equals(bin)) fail("selftest: supplementary roundtrip mismatch");
+  console.log("[skill-encrypt] selftest OK: seal roundtrip + AAD binding + supplementary binary roundtrip + format recognition");
+}
+
+function openSealSupplementary(sealed, key) {
+  const header = sealed.subarray(0, 16);
+  const nonce = sealed.subarray(16, 16 + NONCE_BYTES);
+  const authTag = sealed.subarray(sealed.length - TAG_BYTES);
+  const ciphertext = sealed.subarray(16 + NONCE_BYTES, sealed.length - TAG_BYTES);
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+  decipher.setAAD(Buffer.concat([header, Buffer.from(SUPPLEMENTARY_AAD, "utf8")]));
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
 const [command, ...rest] = process.argv.slice(2);

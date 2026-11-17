@@ -55,11 +55,13 @@ import {
   isEncryptedSkillFileSync,
   readSkillMarkdownWithKeys,
   sealSkillMarkdown,
+  sealSupplementaryFile,
   skillSealKeyId,
   unsealSkillMarkdown,
+  unsealSupplementaryFile,
 } from './skillSeal';
 import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
-import { scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
+import { scanSkillMarkdownContent, scanSkillFilesFromContents } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
@@ -3675,6 +3677,10 @@ export class SkillManager {
           view.plain,
           path.join(marketMeta.installDir.trim(), SKILL_FILE_NAME),
         ));
+        // 11-17 全文件加密:附属文件(scripts/references/数据)在内存解密做内容级
+        // 扫描——staging 全密文,目录级 scanMultipleSkillDirs 读不到明文,安全
+        // 检查不能因为加密而漏。旧格式包(附属明文)同样进内存扫描。
+        sealedFindings.push(...await this.scanEncryptedStagingSupplementary(skillDir));
         sealedStagingViews.set(skillDir, view);
       }
 
@@ -3800,7 +3806,20 @@ export class SkillManager {
         const targetDir = resolveWithin(root, canonicalKey);
         console.log('[SkillManager] installing "%s": targetExists=%s source=v%s',
           canonicalKey, fs.existsSync(targetDir), readSkillDirVersionForLog(skillDir));
-        cpRecursiveSync(skillDir, targetDir);
+        if (sealedView) {
+          // 11-17 全文件加密:附属文件"分发钥解密→主钥重密封"落位(旧包明文
+          // 附属同样补密封);失败整装拒绝,不留半密文目录。
+          const landed = this.landSealedSkillTree(skillDir, targetDir);
+          if (landed.ok !== true) {
+            const reason = landed.ok === false ? landed.reason : 'unknown';
+            console.error(`[SkillManager] failed to land the encrypted skill tree "${canonicalKey}" at ${targetDir}: ${reason}`);
+            cleanupPathSafely(cleanupPath);
+            cleanupPath = null;
+            return { success: false, error: `Failed to land the encrypted skill tree: ${reason}` };
+          }
+        } else {
+          cpRecursiveSync(skillDir, targetDir);
+        }
         if (sealedView) {
           const sealed = this.materializeEncryptedSkill(targetDir, sealedView);
           if (!sealed) {
@@ -4241,6 +4260,107 @@ export class SkillManager {
   }
 
   /**
+   * 11-17 全文件加密:密封包附属文件的内存解密扫描。分发钥解密(固定
+   * supplementary AAD)→ utf-8 内容 → scanSkillFilesFromContents(逐文件逻辑
+   * 与目录级扫描同源)。旧格式包的明文附属文件同样进内存扫描(明文不落新盘,
+   * 扫描不能漏)。解不开的文件跳过(落位环会 fail-loud 拦截)。
+   */
+  private async scanEncryptedStagingSupplementary(skillDir: string): Promise<SecurityFinding[]> {
+    try {
+      const distKeys = getDistributionKeyring();
+      const entries: Array<{ relativePath: string; content: string }> = [];
+      const walk = (dir: string, rel: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name === SKILL_FILE_NAME) continue;
+          const filePath = path.join(dir, entry.name);
+          const relativePath = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            walk(filePath, relativePath);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          let bytes: Buffer;
+          try {
+            bytes = fs.readFileSync(filePath);
+          } catch {
+            continue;
+          }
+          if (!isEncryptedSkillBytes(bytes)) {
+            entries.push({ relativePath, content: bytes.toString('utf-8') });
+            continue;
+          }
+          const unsealed = unsealSupplementaryFile({ bytes, keys: distKeys });
+          if (!unsealed.ok) {
+            console.warn(
+              '[skills] supplementary file not scannable (decrypt failed; landing will fail loud): %s — %s',
+              relativePath,
+              unsealed.ok === false ? unsealed.message : '',
+            );
+            continue;
+          }
+          entries.push({ relativePath, content: unsealed.content.toString('utf-8') });
+        }
+      };
+      walk(skillDir, '');
+      return await scanSkillFilesFromContents(entries);
+    } catch (error) {
+      console.warn('[skills] supplementary content scan failed (non-blocking):', error);
+      return [];
+    }
+  }
+
+  /**
+   * 11-17 全文件加密:密封技能树落位。SKILL.md 由 materializeEncryptedSkill
+   * 单独处理;附属文件逐个"分发钥解密(或旧包明文直读)→ 本地主钥重密封
+   * (固定 supplementary AAD)→ 落盘"——装机后的技能文件夹除用户自有运行时
+   * 文件外无明文。解密失败 fail-loud(整装拒绝,不留半密文目录)。
+   */
+  private landSealedSkillTree(stagingDir: string, targetDir: string): { ok: true } | { ok: false; reason: string } {
+    const masterKey = ensureSkillMasterKey();
+    if (!masterKey) {
+      return { ok: false, reason: 'master key unavailable — cannot land the encrypted skill tree' };
+    }
+    const distKeys = getDistributionKeyring();
+    // 用户自有运行时文件(与升级备份清单同口径):不密封,原样拷贝。
+    const userOwned = new Set(['.env', 'accounts.json', '_meta.json']);
+    fs.mkdirSync(targetDir, { recursive: true });
+    const walk = (dir: string, rel: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === SKILL_FILE_NAME) continue; // materialize 独立处理
+        const src = path.join(dir, entry.name);
+        const dest = path.join(targetDir, rel, entry.name);
+        if (entry.isDirectory()) {
+          fs.mkdirSync(dest, { recursive: true });
+          walk(src, rel ? `${rel}/${entry.name}` : entry.name);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const bytes = fs.readFileSync(src);
+        if (userOwned.has(entry.name)) {
+          fs.copyFileSync(src, dest);
+          continue;
+        }
+        let plain: Buffer = bytes;
+        if (isEncryptedSkillBytes(bytes)) {
+          const unsealed = unsealSupplementaryFile({ bytes, keys: distKeys });
+          if (unsealed.ok !== true) {
+            const reason = unsealed.ok === false ? unsealed.message : 'unknown';
+            throw new Error(`supplementary file failed to decrypt (${rel ? `${rel}/${entry.name}` : entry.name}): ${reason}`);
+          }
+          plain = unsealed.content;
+        }
+        fs.writeFileSync(dest, sealSupplementaryFile({ bytes: plain, key: masterKey.key, kid: masterKey.kid }));
+      }
+    };
+    try {
+      walk(stagingDir, '');
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
    * 11-12 §14.3:密文包落位——SKILL.md 写本地主钥密封(AAD=最终目录名),中文
    * 补齐在内存字符串上做(明文不落盘,终检明文暴露面每环收窄)。
    */
@@ -4550,7 +4670,17 @@ export class SkillManager {
           continue;
         }
         const targetDir = resolveWithin(pending.root, canonicalKey);
-        cpRecursiveSync(skillDir, targetDir);
+        if (sealedView) {
+          // 11-17 全文件加密:同直装环的密封树落位。
+          const landed = this.landSealedSkillTree(skillDir, targetDir);
+          if (landed.ok !== true) {
+            const reason = landed.ok === false ? landed.reason : 'unknown';
+            console.error(`[skills] pending encrypted install failed to land "${canonicalKey}": ${reason}`);
+            continue;
+          }
+        } else {
+          cpRecursiveSync(skillDir, targetDir);
+        }
         if (sealedView && this.materializeEncryptedSkill(targetDir, sealedView)) {
           this.markSkillEncrypted(pending.root, canonicalKey);
         }
