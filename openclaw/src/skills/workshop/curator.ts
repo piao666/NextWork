@@ -408,8 +408,100 @@ export function readSkillConfirmedSessionCount(
   return Number(row?.session_count ?? 0);
 }
 
+/**
+ * 列出本机追踪过的所有技能文件（去重）。
+ *
+ * 用途：定向回溯 cron tick 要枚举「哪些技能可能已达标」。
+ *
+ * **两表并集**（不是只看明细表）：
+ * - `skill_usage_sessions` —— 有会话明细的技能，才有 confirmed 行；
+ * - `skill_usage` —— 老数据可能只有聚合行、没有明细（明细表 10-30 才加）。
+ *   冷启动兜底（算法 B2）恰恰就是给这种「confirmed 还没积累」的情形用的，
+ *   只看明细表会让这类技能永远进不了候选。
+ */
+export function listTrackedSkillFiles(options: OpenClawStateDatabaseOptions = {}): string[] {
+  const { database, kysely } = curatorDb(options);
+  const files = new Set<string>();
+  if (tableExists(database.db, "skill_usage_sessions")) {
+    for (const row of executeSqliteQuerySync(
+      database.db,
+      kysely.selectFrom("skill_usage_sessions").select("skill_file").distinct(),
+    ).rows) {
+      files.add(row.skill_file);
+    }
+  }
+  if (tableExists(database.db, "skill_usage")) {
+    for (const row of executeSqliteQuerySync(
+      database.db,
+      kysely.selectFrom("skill_usage").select("skill_file").distinct(),
+    ).rows) {
+      files.add(row.skill_file);
+    }
+  }
+  return [...files];
+}
+
 /** 定向回溯的触发门槛（算法 §4.1）：>= 3 个不同 confirmed 会话。 */
 export const SKILL_CONFIRMED_SESSION_THRESHOLD = 3;
+
+/**
+ * 2026-11-17 技能自进化 S3（算法 §4.2 / C4）：按技能反查 confirmed 会话明细。
+ *
+ * ⚠️ 这是**独立反查**，刻意不走 `isSkillHistoryScanSessionEligible`：
+ * - 历史扫描的 depth-1 放行是**池预算控制**（单批 60 席，子会话量大且新会挤占主会话）；
+ * - 定向回溯的样本已按 skill 收窄（只可能几十条），**放行全部层级** —— 嵌套子会话
+ *   的应用同样是真实应用证据（算法 §2「层级口径差异，有意为之」）。
+ *
+ * 返回按 `last_used_at_ms` **倒序**（最近的样本优先），最多 `limit` 条。
+ * 主/子判定用 `session_key`（算法 C2）；老行该列为 NULL ⇒ 回退到 `session_id`。
+ */
+export type SkillConfirmedSession = {
+  sessionId: string;
+  /** 带层级结构的会话 key；老行为 NULL，调用方应回退用 sessionId。 */
+  sessionKey: string | null;
+  lastUsedAtMs: number;
+  useCount: number | null;
+  rootSessionId: string | null;
+  evidence: string | null;
+};
+
+export function listSkillConfirmedSessions(
+  params: { skillFile: string; limit?: number; sinceMs?: number },
+  options: OpenClawStateDatabaseOptions = {},
+): SkillConfirmedSession[] {
+  const skillFile = canonicalizePath(path.resolve(params.skillFile));
+  const { database, kysely } = curatorDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return [];
+  }
+  const limit = Math.max(1, Math.min(params.limit ?? 15, 50));
+  const query = kysely
+    .selectFrom("skill_usage_sessions")
+    .select([
+      "session_id",
+      "session_key",
+      "last_used_at_ms",
+      "use_count",
+      "root_session_id",
+      "evidence",
+    ])
+    .where("skill_file", "=", skillFile)
+    .where("applied_status", "=", "confirmed");
+  const scoped =
+    params.sinceMs === undefined ? query : query.where("last_used_at_ms", ">=", params.sinceMs);
+  const rows = executeSqliteQuerySync(
+    database.db,
+    scoped.orderBy("last_used_at_ms", "desc").limit(limit),
+  ).rows;
+  return rows.map((row) => ({
+    sessionId: row.session_id,
+    sessionKey: row.session_key ?? null,
+    lastUsedAtMs: row.last_used_at_ms,
+    useCount: row.use_count ?? null,
+    rootSessionId: row.root_session_id ?? null,
+    evidence: row.evidence ?? null,
+  }));
+}
 
 /**
  * 冷启动兜底门槛（算法 B2，2026-11-17 用户拍板取现有默认值 5）。
