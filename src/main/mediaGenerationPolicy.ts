@@ -170,34 +170,42 @@ export const prefersPlatformMediaTools = (input: {
 export type MediaModelResolutionSource = 'tool' | 'selection' | 'none';
 
 /**
- * 这一轮最终用哪个媒体模型：**调用方显式点名的优先，selection 只做兜底**。
+ * 这一轮最终用哪个媒体模型：**selection（用户手选的媒体模型）优先，调用方点名的
+ * 模型名只做兜底**。
  *
- * 2026-10-21 之前是反过来的 —— selection 无条件覆盖显式模型（那时代码里有个
- * `selectedModelSource='selection-override'`）。现场（客户机包 d3131d3d，1.0.4 测试档）：
- * nextppt 技能的设计是让生图模型**逐字画出整页中文**，技能为此点名
- * `qwen-image-2.0-pro`（中文长文本能逐字写对），被覆盖成
- * `doubao-seedream-5-0-260128` 之后 8 页幻灯片中文全糊 ——「内部领导」→「内部各表」、
- * 「10分钟」→「100分钟」、印章里是自造字，客户报「字符展示错乱、可读性差」。
+ * 2026-11-17 用户拍板（产品口径，原文）：
+ *   「意图分类只是针对于对话模型，我们这块图片模型是单独的，选择了什么走什么。」
+ *   「包括视频模型也是一样的。」
  *
- * 那一轮的 `selectionMode` 是 `auto`，按本文件 `prefersPlatformMediaTools` 的注释，
- * auto 下的模型是 MediaModelPicker「没有手选记忆时兜底填的平台默认图模型」
- * （服务端 isDefaultImage），**不是用户选的**。拿一个没人选过的默认值去否决技能里
- * 写死的模型，就是这轮乱码的直接原因。
+ * 现场：用户手选 `g-image-2` 后说「再生成一个机器风格的」（省略了"图片"二字）。
+ * `hasMediaGenerationIntent` 要求同句内动作词与媒体名词共现（2026-11-03 收紧的
+ * 判据），这句没有媒体名词 → `buildMediaGenerationTurnInstruction` 早退、没注入
+ * 「必须用 g-image-2」→ 模型从上一轮 tool_call 里抄了 `model:"qwen-image-2.0-pro"`。
+ * 在原来的「显式优先」规则下，这个**抄来的**模型名顶掉了用户手选，界面标签显示
+ * qwen，g-image-2 全程没生效。
  *
- * 同提示词 A/B 实测（2026-10-21，唯一变量是模型）：`qwen-image-2.0` 与
- * `qwen-image-2.0-pro` 全部逐字正确，`doubao-seedream-5-0-260128` 整页错字。
+ * 判据：**selection 就是用户的媒体模型选择**。MediaModelPicker 的勾选状态、
+ * localStore 的 `media_selection` 手选记忆、下发给主进程的 selection，三者同源；
+ * 用户看到界面上勾的是哪个，生成就该用哪个。模型自己从历史里抄出来的模型名不是
+ * 用户的选择，无权覆盖它。图片与视频走同一套规则。
  *
- * 别再让 selection 覆盖显式模型：被顶掉的那个往往是技能为某项能力（这里是中文文本
- * 准确性）特意选的。用户手选模型仍然生效 —— 只是不在"调用方已经点名了另一个模型"时。
+ * ⚠️ 与 2026-10-21 那次翻转的关系：那一版是「selection 无条件覆盖显式」，把 nextppt
+ * 技能点名的 `qwen-image-2.0-pro` 顶成 `doubao-seedream-5-0-260128`，8 页幻灯片
+ * 中文全糊（「内部领导」→「内部各表」、「10分钟」→「100分钟」，客户报「字符展示
+ * 错乱」）。这次的差别在于 selection 现在是**用户手选**的模型，而不是当初没人选过、
+ * 由 MediaModelPicker 兜底填的服务端默认值。
+ *
+ * 已知代价（2026-11-17 用户接受）：技能侧写死的模型名不再能强制覆盖用户手选 ——
+ * 需要特定模型时（如 nextppt 依赖 qwen 的中文逐字能力），应由用户手选该模型。
  */
 export const resolveEffectiveMediaModel = (input: {
   explicitModel?: string;
   selectionModel?: string;
 }): { model: string; source: MediaModelResolutionSource } => {
-  const explicit = input.explicitModel?.trim() ?? '';
-  if (explicit) return { model: explicit, source: 'tool' };
   const fromSelection = input.selectionModel?.trim() ?? '';
   if (fromSelection) return { model: fromSelection, source: 'selection' };
+  const explicit = input.explicitModel?.trim() ?? '';
+  if (explicit) return { model: explicit, source: 'tool' };
   return { model: '', source: 'none' };
 };
 

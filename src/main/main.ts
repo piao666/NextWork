@@ -8312,13 +8312,18 @@ if (!gotTheLock) {
       if (skinPreflight) return skinPreflight;
     }
 
-    // 2026-10-21：优先级现在是"调用方显式点名优先、selection 兜底"，规则本体与完整取证
-    // 见 mediaGenerationPolicy 的 `resolveEffectiveMediaModel`。此处原先是用 selection
-    // 无条件覆盖显式模型（`selectedModelSource='selection-override'`），把技能为中文文本
-    // 准确性特意选的 qwen-image-2.0-pro 顶成 seedream，8 页幻灯片中文全糊
-    // （客户机包 d3131d3d；同提示词 A/B 实测 qwen 逐字正确、seedream 整页错字）。
-    if (action === 'generate' && resolvedModelFromSelection && explicitModel && explicitModel !== resolvedModelFromSelection) {
-      console.log(`[MediaGeneration] honoring explicit model "${explicitModel}" over session selection "${resolvedModelFromSelection}" (selectionMode=${selection?.mode ?? 'none'}).`);
+    // 2026-11-17 用户拍板：**图片/视频模型只看用户手选，选了哪个走哪个。**
+    // 规则本体与完整取证见 mediaGenerationPolicy 的 `resolveEffectiveMediaModel`。
+    // 现场：手选 g-image-2 后说「再生成一个机器风格的」（省略"图片"二字）→
+    // 意图判据未命中 → 没注入「必须用 g-image-2」→ 模型从上一轮 tool_call 里
+    // 抄了 qwen-image-2.0-pro。旧规则「显式优先」让这个抄来的名字顶掉了手选，
+    // 界面标签显示 qwen，g-image-2 全程没生效。
+    // 现在的口径：selection 是用户的媒体模型选择，**优先于**调用方点名的模型名；
+    // 只有本会话没有任何媒体 selection 时，才回落到 args.model。
+    // （2026-10-21 那版翻转的背景是 nextppt 点名 qwen 保中文逐字准确，那份技能
+    //   需要特定模型时应由用户手选，详见 mediaGenerationPolicy 的注释。）
+    if (action === 'generate' && explicitModel && resolvedModelFromSelection && explicitModel !== resolvedModelFromSelection) {
+      console.log(`[MediaGeneration] using session selection "${resolvedModelFromSelection}" over caller-named model "${explicitModel}" (selectionMode=${selection?.mode ?? 'none'}).`);
     }
     console.log('[MediaGeneration] received tool request:', serializeForLog({
       tool,
