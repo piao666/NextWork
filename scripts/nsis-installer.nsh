@@ -88,6 +88,7 @@ Var lobsterHiddenExecLaunchError
   Var lobsterGhostProbePath
   Var lobsterGhostProbeError
   Var lobsterGhostProbeRestoreAttempts
+  Var lobsterGhostProbeRenameAttempts
   Var lobsterGhostProbeStartTick
   Var lobsterGhostProbeOriginalCwd
   ; Directory-lock probe state (shared by the old-uninstaller budget triage in
@@ -589,15 +590,27 @@ FunctionEnd
 ;    run the old uninstaller in place from $INSTDIR, and a drive-root
 ;    install (root length <= 3) skips the sweep entirely.
 ;
-; Stop-Process -Force is equivalent to taskkill /F -- the processes have no
-; chance to run before-quit cleanup. The kill is re-issued on every poll
-; round instead of once up front: a single kill loses against a long-running
-; instance whose kernel teardown outlives a fixed observation window (field
-; report 2026-07-29: a loaded old app survived the previous
-; kill-once-then-poll 7.5s gate, while a freshly started instance died in one
-; round) and against anything respawned between the kill and a later poll.
+; A kill is re-issued on every poll round instead of once up front: a single
+; kill loses against a long-running instance whose kernel teardown outlives a
+; fixed observation window (field report 2026-07-29: a loaded old app
+; survived the previous kill-once-then-poll 7.5s gate, while a freshly
+; started instance died in one round) and against anything respawned between
+; the kill and a later poll.
+;
+; "Still listed by Get-Process" is NOT "still running". After TerminateProcess
+; is accepted the process object stays enumerable until the kernel finishes
+; tearing down its address space, thread list and image section; during that
+; window the executable is still an open image and the install directory stays
+; un-renamable. Field report 2026-11-17: all 30 rounds counted that zombie as
+; a survivor, the gate failed closed, and a machine whose blocker had already
+; died was told to reboot. Liveness is therefore decided per process with
+; HasExited (GetExitCodeProcess), never by enumeration alone.
 ; 30 rounds x 500ms keeps the worst-case gate under ~20s wall time; the
 ; healthy path still converges on the first or second round.
+;
+; Kill failures are logged (phase=process-kill-error) instead of being
+; dropped by -ErrorAction SilentlyContinue: an Access-denied verdict is the
+; only way to tell "privilege mismatch" from "slow teardown" after the fact.
 ;
 ; Shared between the installer and the uninstaller via customCheckAppRunning.
 !macro stopNextWorkProcesses
@@ -625,21 +638,50 @@ FunctionEnd
   ; install underway -- a failure the user cannot recover from in place.
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "$INSTDIR")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "$lobsterInstallerPid")i'
+  ; The kill loop now writes its own diagnostic lines (a failed kill must not
+  ; vanish into -ErrorAction SilentlyContinue), so the log path is published
+  ; before the loop instead of between the two helpers.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_LOG_PATH", t "$nextworkAppDataDir\install-timing.log")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_ATTEMPT_ID", t "$lobsterInstallerAttemptId")i'
   Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
     $$names = @(\"${PRODUCT_FILENAME}\");\
     $$patterns = @(\"*${PRODUCT_FILENAME}*\");\
     $$root = $$env:LOBSTERAI_INSTALL_ROOT;\
+    $$logPath = $$env:LOBSTERAI_STOP_LOG_PATH;\
+    $$attemptId = $$env:LOBSTERAI_STOP_ATTEMPT_ID;\
     $$installerPid = -1;\
     if ($$env:LOBSTERAI_INSTALLER_PID) { try { $$installerPid = [int]$$env:LOBSTERAI_INSTALLER_PID } catch { $$installerPid = -1 } };\
     if (\"${PRODUCT_FILENAME}\" -ne \"NextWork Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
+    function Get-Targets {\
+      $$found = @();\
+      foreach ($$name in $$names) { $$found += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
+      $$found += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
+      if ($$root) { $$found += Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $$exe = $$_.Path } catch { $$exe = $$null }; $$exe -and $$exe.StartsWith($$root, \"OrdinalIgnoreCase\") -and $$_.Id -ne $$installerPid } };\
+      return @($$found | Sort-Object -Property Id -Unique);\
+    };\
+    $$logged = @{};\
     for ($$i = 0; $$i -lt 30; $$i++) {\
-      $$procs = @();\
-      foreach ($$name in $$names) { $$procs += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
-      $$procs += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
-      if ($$root) { $$procs += Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $$exe = $$_.Path } catch { $$exe = $$null }; $$exe -and $$exe.StartsWith($$root, \"OrdinalIgnoreCase\") -and $$_.Id -ne $$installerPid } };\
-      $$procs = @($$procs | Sort-Object -Property Id -Unique);\
+      $$procs = @(Get-Targets);\
       if ($$procs.Count -eq 0) { exit 0 };\
-      $$procs | Stop-Process -Force -ErrorAction SilentlyContinue;\
+      $$alive = 0;\
+      foreach ($$p in $$procs) {\
+        $$targetPid = $$p.Id;\
+        $$exited = $$false;\
+        try { $$exited = $$p.HasExited } catch { $$exited = -not (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue) };\
+        if (-not $$exited) {\
+          $$alive++;\
+          $$killError = $$null;\
+          try { $$p.Kill() } catch { $$killError = $$_.Exception.Message };\
+          if ($$killError -and $$logPath -and -not $$logged.ContainsKey(\"$$targetPid\")) {\
+            $$logged[\"$$targetPid\"] = $$true;\
+            $$msg = $$killError.Replace([char]13, \" \").Replace([char]10, \" \");\
+            $$ts = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\";\
+            Add-Content -LiteralPath $$logPath -Value \"$$ts phase=process-kill-error attempt_id=$$attemptId pid=$$targetPid error=$$msg\" -ErrorAction SilentlyContinue;\
+          };\
+        };\
+        $$p.Dispose();\
+      };\
+      if ($$alive -eq 0) { exit 0 };\
       Start-Sleep -Milliseconds 500;\
     };\
     exit 3"'
@@ -1849,6 +1891,7 @@ FunctionEnd
     !insertmacro stopNextWorkProcesses
     StrCpy $lobsterGhostProbeStatus "not-eligible"
     StrCpy $lobsterGhostProbeError "0"
+    StrCpy $lobsterGhostProbeRenameAttempts 0
     StrCpy $lobsterGhostProbeRestoreAttempts 0
     StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped
 
@@ -1877,12 +1920,28 @@ FunctionEnd
     System::Call 'kernel32::GetTickCount()i .r4'
     StrCpy $lobsterGhostProbeStartTick $4
     StrCpy $lobsterGhostProbePath "$INSTDIR.ghostprobe.$lobsterCurrentProcessPid.$4"
+    LobsterGhostProbeRenameAttempt:
+    IntOp $lobsterGhostProbeRenameAttempts $lobsterGhostProbeRenameAttempts + 1
     System::Call 'kernel32::MoveFileW(w "$INSTDIR", w "$lobsterGhostProbePath") i .r4 ?e'
     Pop $lobsterGhostProbeError
     ; MoveFileW returns nonzero on success (the same convention as the
     ; rollback/rename probes above). A zero return means something still
-    ; holds the tree, which is the fail-closed verdict.
-    IntCmp $4 0 LobsterGhostProbeHeld LobsterGhostProbeRestoreAttempt LobsterGhostProbeRestoreAttempt
+    ; holds the tree -- but "still" is the operative word: a process in
+    ; kernel termination has already accepted the kill and releases its
+    ; image section a few hundred milliseconds later (field report
+    ; 2026-11-17: the probe fired once, 1ms after a 15s kill budget ran
+    ; out, hit ERROR_ACCESS_DENIED and told the user to reboot a machine
+    ; where the blocker was already dying). Retry on the same 20 x 500ms
+    ; budget as the restore below; only a lock that outlives that is a
+    ; real holder.
+    IntCmp $4 0 LobsterGhostProbeRenameFailed LobsterGhostProbeRestoreAttempt LobsterGhostProbeRestoreAttempt
+
+    LobsterGhostProbeRenameFailed:
+    IntCmp $lobsterGhostProbeRenameAttempts 20 LobsterGhostProbeHeld LobsterGhostProbeRenameRetry LobsterGhostProbeHeld
+
+    LobsterGhostProbeRenameRetry:
+    Sleep 500
+    Goto LobsterGhostProbeRenameAttempt
 
     LobsterGhostProbeHeld:
     StrCpy $lobsterGhostProbeStatus "failed"
@@ -1929,7 +1988,7 @@ FunctionEnd
     FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
     FileSeek $9 0 END
     !insertmacro GetTimestamp $8
-    FileWrite $9 "$8 phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus win32_error=$lobsterGhostProbeError path=$lobsterGhostProbePath restore_attempts=$lobsterGhostProbeRestoreAttempts elapsed_ms=$5$\r$\n"
+    FileWrite $9 "$8 phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus win32_error=$lobsterGhostProbeError path=$lobsterGhostProbePath rename_attempts=$lobsterGhostProbeRenameAttempts restore_attempts=$lobsterGhostProbeRestoreAttempts elapsed_ms=$5$\r$\n"
     FileClose $9
     StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped
 

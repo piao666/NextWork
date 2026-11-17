@@ -640,13 +640,33 @@ describe('Windows installer hardening contracts', () => {
     // loses against slow teardown and respawned processes.
     const loop = stopMacro.indexOf('for ($$i = 0; $$i -lt 30; $$i++)');
     const emptyCheck = stopMacro.indexOf('if ($$procs.Count -eq 0) { exit 0 }');
-    const rekill = stopMacro.indexOf('$$procs | Stop-Process -Force -ErrorAction SilentlyContinue');
+    const liveness = stopMacro.indexOf('$$exited = $$p.HasExited');
+    const kill = stopMacro.indexOf('$$p.Kill()');
+    const aliveCheck = stopMacro.indexOf('if ($$alive -eq 0) { exit 0 }');
     const sleep = stopMacro.indexOf('Start-Sleep -Milliseconds 500');
     expect(loop).toBeGreaterThan(-1);
     expect(emptyCheck).toBeGreaterThan(loop);
-    expect(rekill).toBeGreaterThan(emptyCheck);
-    expect(sleep).toBeGreaterThan(rekill);
+    expect(liveness).toBeGreaterThan(emptyCheck);
+    expect(kill).toBeGreaterThan(liveness);
+    expect(aliveCheck).toBeGreaterThan(kill);
+    expect(sleep).toBeGreaterThan(aliveCheck);
     expect(stopMacro).toContain('exit 3');
+
+    // Liveness must be decided per process by HasExited (GetExitCodeProcess),
+    // never by the enumeration that produced the list: a process in kernel
+    // termination stays enumerable while it is already dead, and counting it
+    // as a survivor is what failed the gate closed on 2026-11-17.
+    expect(stopMacro).not.toContain('Stop-Process -Force -ErrorAction SilentlyContinue');
+    expect(stopMacro).toContain(
+      'try { $$exited = $$p.HasExited } catch { $$exited = -not (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue) }',
+    );
+
+    // A rejected kill (Access denied) is written to the log instead of being
+    // swallowed: that verdict is the only way to distinguish a privilege
+    // mismatch from slow teardown after the fact.
+    expect(stopMacro).toContain('try { $$p.Kill() } catch { $$killError = $$_.Exception.Message }');
+    expect(stopMacro).toContain('phase=process-kill-error attempt_id=$$attemptId');
+    expect(stopMacro).toContain('error=$$msg');
 
     // Survivor dump runs only on the exit-3 verdict, receives its inputs via
     // the child environment, and always clears them afterwards.
@@ -720,6 +740,22 @@ describe('Windows installer hardening contracts', () => {
     // directory within the 20 x 500ms budget before reporting success, and a
     // restore that never lands is its own "stranded" status with a named
     // recovery path in the log.
+    //
+    // The probe rename itself is retried on the same budget: the first
+    // attempt fires milliseconds after the kill budget runs out, while the
+    // blocker's image section is still being released -- treating that single
+    // ERROR_ACCESS_DENIED as a live holder is what produced the 2026-11-17
+    // "please reboot" dialog on a machine whose blocker was already dead.
+    expect(gate).toContain('LobsterGhostProbeRenameAttempt:');
+    expect(gate).toContain(
+      'IntOp $lobsterGhostProbeRenameAttempts $lobsterGhostProbeRenameAttempts + 1',
+    );
+    expect(gate).toContain(
+      'IntCmp $lobsterGhostProbeRenameAttempts 20 LobsterGhostProbeHeld LobsterGhostProbeRenameRetry LobsterGhostProbeHeld',
+    );
+    expect(gate).toContain('LobsterGhostProbeRenameRetry:');
+    expect(gate).toContain('StrCpy $lobsterGhostProbeRenameAttempts 0');
+    expect(gate).toContain('rename_attempts=$lobsterGhostProbeRenameAttempts');
     expect(gate).toContain(
       'IntCmp $lobsterGhostProbeRestoreAttempts 20 LobsterGhostProbeRestoreStranded',
     );
