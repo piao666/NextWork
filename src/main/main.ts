@@ -19899,10 +19899,30 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     const setDefault = (key: string, value: string): void => {
       if (!process.env[key]) process.env[key] = value;
     };
+    // 2026-11-17（key认证改动说明.txt）：laya 判档不再依赖包内烤 key，改走本地
+    // token proxy + 登录凭证（proxy 收到请求后无条件用自己的登录凭证覆盖
+    // Authorization，客户端 key 字段不会外发）。换账号/换环境自动生效，包内
+    // 不再有明文 key。
+    //   apiKey 必须是「非空占位符」：layaTierChain 在 apiKey 为空时直接返回
+    //   not_ready 不发请求——占位符让链路起跑，真实凭证由 proxy 注入。
+    //   后端前提：NewAPI 管理后台须给 nextclaw 分组开通 xjyh-jev-1.1 渠道授权，
+    //   未开通时上游 503（No available channel）→ laya 腿走既有兜底（ic-model），
+    //   不炸判档主链。
     const bundledKey = readBundledLayaTestApiKey();
-    if (bundledKey) {
-      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', bundledKey);
+    const proxyPort = getOpenClawTokenProxyPort();
+    if (proxyPort) {
+      const proxySystemoneUrl = `http://127.0.0.1:${proxyPort}/v1/systemone`;
+      setDefault('COWORK_L2_LAYA_ENDPOINT', proxySystemoneUrl);
+      setDefault('COWORK_L2_LAYA_API_KEY', 'proxy-session-token');
+      setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', proxySystemoneUrl);
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', 'proxy-session-token');
+    } else if (bundledKey) {
+      // 兜底：proxy 未就绪时回退直连（仅当包内仍烤了 key——新包不再烤，
+      // 此分支自然失效，见 electron-builder-config 的 extraResources 说明）。
+      setDefault('COWORK_L2_LAYA_ENDPOINT', LAYA_TEST_ENDPOINT);
       setDefault('COWORK_L2_LAYA_API_KEY', bundledKey);
+      setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', LAYA_TEST_ENDPOINT);
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', bundledKey);
     }
     setDefault('COWORK_ROUTING_CHAIN', 'next');
     setDefault('COWORK_L3_MODE', 'strict');
@@ -19910,7 +19930,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     setDefault('COWORK_L2_SHADOW_RACE', '0');
     setDefault('COWORK_L2_LAYA_TIMEOUT_MS', '2000');
     setDefault('COWORK_L2_LAYA_FALLBACK_MODEL', 'ic-model');
-    setDefault('COWORK_L2_LAYA_ENDPOINT', LAYA_TEST_ENDPOINT);
     setDefault('COWORK_L2_LAYA_MODEL', LAYA_TEST_MODEL);
     setDefault('NEXTWORK_LAYA_ACTIVE_ENABLED', '1');
     setDefault('NEXTWORK_LAYA_ACTIVE_MODE', 'active');
@@ -19919,13 +19938,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     setDefault('NEXTWORK_LAYA_ACTIVE_MIN_MARGIN', '0.10');
     setDefault('NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE', '0');
     setDefault('NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS', '900');
-    setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', LAYA_TEST_ENDPOINT);
     setDefault('NEXTWORK_LAYA_ACTIVE_MODEL', LAYA_TEST_MODEL);
     // 双击图标也写 trace（观测与启动器一致）；缺 key 时 Stage2 gate 仍会后端证伪，
     // 但判档/路由链已可用。
     setDefault('LAYA_NATIVE_TRACE_ENABLED', '1');
     console.log(
-      `[LayaTestDefaults] test-profile env applied (bundled key=${bundledKey ? 'ok' : 'MISSING — laya calls disabled until key present'},`
+      `[LayaTestDefaults] test-profile env applied (auth=${proxyPort ? 'token-proxy' : bundledKey ? 'bundled-key(fallback)' : 'MISSING'},`
       + ' chain=laya no-shadow-race, stage2=full-active, routing=next/strict)',
     );
   };
@@ -20155,14 +20173,27 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 别抢答」）这才放行。第一趟没落条的那批在这里补上 —— 整条仍是「引擎冷启动
     // 之前」，比等 gateway ready 后的 15s 轮询早几十秒。两趟幂等（闸④⑤），
     // 第一趟已落条的会被 hasErrorNotice 拦下。
+    // [2026-11-17 补兜底] 第一趟 IIFE 自带 try/catch（reconcile 失败返回 []），
+    // 这趟当年漏了同款——reconcile 内部任何异常（现场：router 无监听者时
+    // ERR_UNHANDLED_ERROR）会一路穿出 initApp，createWindow 永不执行、进程
+    // code 0 退出。对齐第一趟的承诺：单条失败记 warn，其余条目继续，绝不
+    // 中断启动。（router 层已治本 emitErrorSafe，这里是纵深防御。）
     if (startupInterruptedSnapshots.length > 0) {
       const runtimeAdapter = openClawRuntimeAdapter;
       for (const snapshot of startupInterruptedSnapshots) {
         if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
-        runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
-          snapshot.jobId,
-          snapshot.lastRunAtMs,
-        );
+        try {
+          runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
+            snapshot.jobId,
+            snapshot.lastRunAtMs,
+          );
+        } catch (error) {
+          console.warn(
+            '[CronRunStatus] startup second-pass reconcile failed for one snapshot (others continue):',
+            `Job ${snapshot.jobId}.`,
+            error,
+          );
+        }
       }
     }
     // Inject store getter into claudeSettings
