@@ -264,6 +264,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。',
+    // 2026-11-17（诊断包 870cb238）：turn 起跑段网关 ws 客户端连接超时（网关慢启动
+    // 窗口）。主进程落库时带 errorKey=GatewayConnectTimeout，渲染侧错误条据此弹出
+    // warning。文案刻意说明「已自动重试仍未成功」—— 主进程 retryPreEngineFailureOnce
+    // 先就地重试过一轮，落到这条时重试已用尽（用户口径「要么成功，要么失败；失败
+    // 显示 warning 组件」）。⚠️ 必须与 renderer/services/i18n.ts 逐字相同。
+    coworkErrorGatewayConnectTimeout: 'AI 引擎正在启动，自动重试后仍未连接成功。请再次点击重试，或稍等片刻后重新发送。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
     // 2026-10-22 补「或更换模型」。改因：上游 504 现场（诊断包 ac62432f）里引擎把
@@ -349,13 +355,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 兜底那句「模型请求失败」正是用户被支错方向的原因。
     coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
-    // `Cron job disabled by operator.`）。这条的形态翻过三轮（详见
-    // openclawRuntimeAdapter 的 markCronSessionFinished 失败分支注释）：静默 →
-    // 错误条（2026-10-12 拍板）→ 2026-11-07 第三态 —— 落进会话但**不**点亮
-    // 错误条：一条不带 error metadata 的中性通知（灰提示卡）+ 会话按正常收尾
-    // 置 completed。用户主动暂停是正常收尾，不是故障。文案与定时任务详情页 /
-    // 运行历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key
-    // 的兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
+    // `Cron job disabled by operator.`）。这条的形态翻过多轮（详见
+    // openclawRuntimeAdapter 的 settleCronRunDisabledByOperator 注释）：静默 →
+    // 错误条（2026-10-12 拍板）→ 第三态中性通知（2026-11-07）→ 走 warning
+    // 组件（2026-11-12）→ **2026-11-17 起按报错处理**：会话状态直接置 error，
+    // 左侧任务列表那一行亮红色告警。文案本身不变，仍与定时任务详情页 / 运行
+    // 历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key 的
+    // 兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
     // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job removed by operator.` 或 `Cancelled by operator.`，见
@@ -986,6 +992,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorGatewayHeapOutOfMemory: 'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     coworkErrorGatewayDisconnected: 'AI engine connection lost. Please retry.',
+    // 2026-11-17 (bundle 870cb238): pre-engine gateway client connect timeout during
+    // slow gateway startup. Must stay identical to renderer/services/i18n.ts.
+    coworkErrorGatewayConnectTimeout: 'The AI engine was starting up and could not be reached even after an automatic retry. Please retry, or resend in a moment.',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
     // 2026-10-22: added "or switch to a different model" alongside the Chinese copy

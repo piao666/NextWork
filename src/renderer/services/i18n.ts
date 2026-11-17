@@ -2525,6 +2525,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorTranscriptProjectionRebuilding: 'AI 引擎正在整理这段对话的记录，稍等几秒后重新发送即可，本轮内容不会丢失。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+    // 2026-11-17（诊断包 870cb238）：起跑段网关连接超时，主进程已自动重试一轮仍未
+    // 成功才落这条。与 main/i18n.ts 逐字相同。
+    coworkErrorGatewayConnectTimeout: 'AI 引擎正在启动，自动重试后仍未连接成功。请再次点击重试，或稍等片刻后重新发送。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
     // 2026-10-22 补「或更换模型」，与 main/i18n.ts 逐字相同。改因见
@@ -7146,6 +7149,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorGatewayDisconnected:
       'AI engine connection lost. Please retry. If the issue persists, try restarting the app.',
+    // 2026-11-17 (bundle 870cb238): pre-engine gateway connect timeout after automatic
+    // retry. Identical to main/i18n.ts.
+    coworkErrorGatewayConnectTimeout:
+      'The AI engine was starting up and could not be reached even after an automatic retry. Please retry, or resend in a moment.',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
     coworkErrorModelResponseTimeout: 'The model response timed out. Please try again, or switch to a different model.',

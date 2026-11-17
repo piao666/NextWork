@@ -22,6 +22,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
+import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
 import type { OpenClawSessionPatch } from '../common/openclawSession';
@@ -3270,6 +3271,58 @@ const sendCoworkStreamErrorEvent = (sessionId: string, errorMessage: string): vo
 };
 
 /**
+ * 起跑段（pre-engine）失败的就地自动重试 —— 2026-11-17 用户拍板（诊断包
+ * 870cb238，会话「生成一份关于保护环境的md」报障定案）。
+ *
+ * 现场形态：网关进程慢启动（测试机实测 5.5 分钟才 ready），turn 起跑段的 ws
+ * 客户端 90s 连接超时（`OpenClaw gateway client connect timeout after
+ * 90000ms.`）——请求**从未到达引擎**，runId 未生成，adapter 的 error 出口、
+ * maybeAutoRetryTurn 自愈预算（那只覆盖 chat.error / chat.final 之后的失败）
+ * 全都够不着。原链路直接 settleCoworkTurnFailure 判死会话：用户看到「发了
+ * 消息、没有任何返回」的空跑（错误条还被 hasNamedCause 吞掉，详见
+ * settleCoworkTurnFailure 里 2026-11-17 的注释）。
+ *
+ * 用户口径原话：「不能有空跑……空跑实在不行，当前重试，失败显示warning组件」
+ * —— 本函数就是「当前重试」那一半（失败弹 warning 由 settleCoworkTurnFailure
+ * 落 errorKey 那半接管）。判据刻意**只收 GatewayConnectTimeout 这一个 key**：
+ * 这是唯一实证「网关稍后必然 ready、重试必解」的形态（网关 17:30:01 running，
+ * 超时判死于 17:30:08——差 7 秒）；其余 pre-engine 失败（配置错、会话锁死）
+ * 原样重发大概率同败，白烧一轮。将来有新形态要收，先拿诊断包实证再加。
+ *
+ * 每会话一次的闸（preEngineRetryUsedSessionIds）防循环：重试轮又超时 → 不再
+ * 二次重试 → 走 settle。redrive 成功后把名额还回去（起跑成功即证明网关活了，
+ * 这条会话下次撞窗口仍值得救）。runtime Set，不落库 —— 与
+ * coworkTurnRecovery 的 totalSteps 同一取舍（进程重启清零，重启后不盲目续跑）。
+ */
+const preEngineRetryUsedSessionIds = new Set<string>();
+/** 重试前的退避 —— 给慢启动的网关留一点恢复余量；重发本身又有 90s 连接窗口兜。 */
+const PRE_ENGINE_RETRY_BACKOFF_MS = 5_000;
+
+const retryPreEngineFailureOnce = async (
+  sessionId: string,
+  rawError: unknown,
+  redrive: () => Promise<unknown>,
+): Promise<boolean> => {
+  const errorMessage = rawError instanceof Error ? rawError.message : String(rawError);
+  if (classifyErrorKey(errorMessage) !== CoworkErrorI18nKey.GatewayConnectTimeout) return false;
+  if (preEngineRetryUsedSessionIds.has(sessionId)) return false;
+  preEngineRetryUsedSessionIds.add(sessionId);
+  console.warn(
+    `[CoworkTurnRetry] pre-engine gateway connect timeout; redriving turn once. session=${sessionId}`,
+  );
+  await sleep(PRE_ENGINE_RETRY_BACKOFF_MS);
+  try {
+    await redrive();
+    // 起跑成功：名额还回（本轮成功不代表网关永远健康，下一轮撞窗口仍该救）。
+    preEngineRetryUsedSessionIds.delete(sessionId);
+    return true;
+  } catch (retryError) {
+    console.error('[CoworkTurnRetry] pre-engine redrive failed:', retryError);
+    return false;
+  }
+};
+
+/**
  * IPC 链路 runtime 调用（startSession / continueSession）reject 后的统一收尾
  * （2026-11-30 根治「标准报价不得低于8折」定案：三处 catch 原本是三份漂移实现，
  * startSession 与天气合成轮是贫瘠版 —— 只广播 `cowork:stream:error`，**不写库**。
@@ -3311,14 +3364,33 @@ const settleCoworkTurnFailure = (sessionId: string, rawError: unknown): void => 
       const duplicateError = coworkStore
         .getRecentSessionMessages(sessionId, 5)
         .some(message => message.type === 'system'
-          && message.content.trim() === errorMessage.trim());
+          // 比对 metadata.error（引擎/主进程原文）而不是 content —— 2026-11-17 起
+          // content 落的是中文译文（见下方 errorKey 分支），拿译文比对去重会失配，
+          // 同一次失败落两条。历史消息只有 content 时回落到它，判据兼容。
+          && (typeof message.metadata?.error === 'string'
+            ? message.metadata.error
+            : message.content
+          ).trim() === errorMessage.trim());
       if (duplicateError) return;
     }
+    // 2026-11-17（诊断包 870cb238，起跑段网关连接超时报障）：落库时归类出
+    // errorKey、正文落中文译文。此前这句原文（`OpenClaw gateway client connect
+    // timeout after 90000ms.`）谁都不认 → 渲染侧 hasNamedCause 全假 → 错误条
+    // （warning 组件）一次都不弹，用户看到「发了消息、没有任何返回」的空跑。
+    // 用户拍板口径：「要么成功，要么失败；失败显示 warning 组件」—— errorKey
+    // 落库后渲染侧第一步判据（key 压过文案）即命中。原始错误文本保留在
+    // metadata.error，供技术详情与日志回收。
+    const settledErrorKey = classifyErrorKey(errorMessage);
+    const settledDisplayMessage = settledErrorKey ? t(settledErrorKey) : errorMessage;
     coworkStore.updateSession(sessionId, { status: 'error' });
     const errorMsg = coworkStore.addMessage(sessionId, {
       type: 'system',
-      content: errorMessage,
-      metadata: { error: errorMessage, isError: true },
+      content: settledDisplayMessage,
+      metadata: {
+        error: errorMessage,
+        isError: true,
+        ...(settledErrorKey ? { errorKey: settledErrorKey } : {}),
+      },
     });
     BrowserWindow.getAllWindows().forEach(win => {
       if (win.isDestroyed()) return;
@@ -6104,6 +6176,96 @@ const resolveDirectNewapiVideoSize = (params: Record<string, unknown>): string |
   return `${toEven(ratioWidth * scale)}x${toEven(ratioHeight * scale)}`;
 };
 
+/**
+ * 直连 NewAPI 的视频任务，产物 URL 该从哪儿取。
+ *
+ * 2026-11-12 现场（客户机包 b320488b，17 个 taskId **全部** `succeeded` / `100%`）：
+ * 磁盘上一支视频都没有，日志里连一条下载失败都没有 —— 因为这里的 `resultUrls` 是空的。
+ *
+ * 根因：网关 model-api-test 走的是 **OpenAI Sora 风格契约**（同 `docs/2026-10-26-视频时长
+ * 比例失效-根因与修法.md` 记的那套）。Sora 风格的 `GET /v1/videos/{id}` 响应里
+ * **没有 URL 字段**，产物要另外从 `GET /v1/videos/{id}/content` 拉二进制。客户端只认
+ * `metadata.url` / `output.url` / `url` 三个名字，全落空 → `assets = []` →
+ * `persistGeneratedVideos` 第一行 `videoAssets.length === 0` 直接返回空 →
+ * 成功了、界面显示成功、磁盘什么都没有、**一句告警都不打**。
+ *
+ * 实测（2026-11-17，本机 newapi 凭证直连）：
+ * - `GET /v1/videos/{真实id}` → `{"code":"task_not_exist",...}`（任务早已过期）
+ * - `GET /v1/videos/task_fake123/content` → `{"error":{"message":"Task not found",...}}`
+ *   —— 401（不带鉴权时）/ 404 `Task not found` 说明**路由存在**，只是任务没了。
+ *   乱写的 `/v1/zzzznonexistent` 回的是 `Invalid URL (GET ...)`，形状不同。
+ *
+ * 所以取产物的顺序是：**先认网关直接给的 URL，一个都没有才回落到 content 端点**。
+ * content 端点要 `Authorization: Bearer`，凭据走 asset 的 `requestHeaders` 带下去
+ * （图片那条链是带签名的公网 OSS 地址，不需要也不该带）。
+ *
+ * 只在 `status === 'succeeded'` 时回落到 content 端点：任务还没跑完时那个地址必然
+ * 404，把它当结果行展示给用户只是噪音（旧逻辑在 processing 时也确实什么都不显示）。
+ */
+const resolveDirectNewapiVideoResultAssets = (params: {
+  baseUrl: string;
+  apiKey: string;
+  taskId: string;
+  task: Record<string, unknown>;
+  status: string;
+}): RemoteGeneratedMediaAsset[] => {
+  const { baseUrl, apiKey, taskId, task, status } = params;
+  const providedUrls = [
+    ...(Array.isArray(task.resultUrls) ? task.resultUrls : []),
+  ].filter((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+
+  const singleUrl = pickFirstString(
+    (task.metadata as Record<string, unknown> | undefined)?.url,
+    (task.output as Record<string, unknown> | undefined)?.url,
+    task.url,
+  );
+  if (singleUrl) providedUrls.push(singleUrl);
+
+  if (providedUrls.length > 0) {
+    return providedUrls.map((url, outputIndex) => ({
+      type: 'video',
+      url,
+      outputIndex,
+      mimeType: resolveGeneratedMediaAssetMimeType('video', url),
+    }));
+  }
+
+  // `task.id` 在部分网关实现里是数字主键（不是任务 ID），所以调用方传进来的
+  // `taskId`（本来就是从任务响应里解出来的那个）优先。
+  const taskIdForContent = pickFirstString(taskId, task.id, task.taskId, task.upstreamTaskId);
+  if (status !== 'succeeded') {
+    return [];
+  }
+  if (!baseUrl || !apiKey || !taskIdForContent) {
+    console.warn('[MediaGeneration] direct NewAPI video succeeded but no result URL and the content endpoint cannot be built:', serializeForLog({
+      hasBaseUrl: Boolean(baseUrl),
+      hasApiKey: Boolean(apiKey),
+      hasTaskId: Boolean(taskIdForContent),
+      taskKeys: Object.keys(task),
+    }));
+    return [];
+  }
+
+  // 回落端点：Sora 风格契约下产物就在这上面。鉴权头随 asset 一起带下去。
+  return [{
+    type: 'video',
+    url: `${baseUrl}/videos/${encodeURIComponent(taskIdForContent)}/content`,
+    outputIndex: 0,
+    mimeType: 'video/mp4',
+    requestHeaders: { Authorization: `Bearer ${apiKey}` },
+  }];
+};
+
+/**
+ * 把资产里的 `requestHeaders` 抹掉再往外发。
+ *
+ * `details` / `toolResultDetails` 会原样进渲染进程、落进会话转录、还可能被打进
+ * 用户报障的诊断包。直连 NewAPI 的视频资产在这里面装的是 `Authorization: Bearer
+ * <newapi apiKey>` —— **必须**先脱敏，别让 key 顺着工具结果流出去。
+ */
+const redactMediaAssetHeaders = (assets: RemoteGeneratedMediaAsset[]): RemoteGeneratedMediaAsset[] =>
+  assets.map(({ requestHeaders: _requestHeaders, ...rest }) => rest);
+
 const pickFirstString = (...values: unknown[]): string | undefined => {
   for (const value of values) {
     if (typeof value === 'string' && value.trim()) return value.trim();
@@ -8427,21 +8589,15 @@ if (!gotTheLock) {
             : typeof task.progress === 'string' && task.progress.trim()
               ? Number(task.progress)
               : undefined;
-          const resultUrl = pickFirstString(
-            (task.metadata as Record<string, unknown> | undefined)?.url,
-            (task.output as Record<string, unknown> | undefined)?.url,
-            task.url,
-          );
-          const resultUrls = resultUrl ? [resultUrl] : [];
+          const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
+          const resultUrls = assets.map(asset => asset.url);
           if (sessionId && TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
             pendingMediaTasks.delete(taskId);
           }
-          const assets = resultUrls.map(url => ({
-            type: 'video' as const,
-            url,
-            mimeType: resolveGeneratedMediaAssetMimeType('video', url),
-          }));
-          let detailsAssets: unknown[] = assets;
+          // `details` 会原样进渲染进程（emitMediaStatusPollUpdate / 工具结果），
+          // 而直连资产的 `requestHeaders` 里是 NewAPI 的 Bearer key —— 落盘失败
+          // 时 detailsAssets 会退回到这一份原始 assets，**必须**先抹掉再往外发。
+          let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
           if (status === 'succeeded' && sessionId) {
             const persistResult = await persistGeneratedVideos(sessionId, assets);
@@ -9339,17 +9495,8 @@ if (!gotTheLock) {
           }
           if (TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
             tasksToRemove.push(taskId);
-            const resultUrl = pickFirstString(
-              (task.metadata as Record<string, unknown> | undefined)?.url,
-              (task.output as Record<string, unknown> | undefined)?.url,
-              task.url,
-            );
-            const resultUrls = resultUrl ? [resultUrl] : [];
-            const assets = resultUrls.map(url => ({
-              type: 'video' as const,
-              url,
-              mimeType: resolveGeneratedMediaAssetMimeType('video', url),
-            }));
+            const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
+            const resultUrls = assets.map(asset => asset.url);
             const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
@@ -9376,7 +9523,8 @@ if (!gotTheLock) {
               ].join('\n'), {
                 toolResultDetails: {
                   status: 'succeeded',
-                  assets,
+                  // 同上：`requestHeaders` 里是 NewAPI 的 Bearer key，别外发。
+                  assets: redactMediaAssetHeaders(assets),
                   taskId,
                   model: mediaModelIdForOutput(tracker.model),
                   mediaType: 'video',
@@ -9628,7 +9776,19 @@ if (!gotTheLock) {
     assets: RemoteGeneratedMediaAsset[],
   ): Promise<PersistGeneratedImageAssetsResult | null> => {
     const videoAssets = assets.filter(asset => asset.type === 'video' && asset.url.trim());
-    if (videoAssets.length === 0) return null;
+    if (videoAssets.length === 0) {
+      // 2026-11-12 现场：这条早退是**完全静默**的——网关回了 `succeeded`，
+      // 客户端一个 URL 都没解出来，于是「成功、界面显示成功、磁盘上什么都没有、
+      // 日志里零告警」。根因是直连 NewAPI 的产物挂在 `/videos/{id}/content` 上，
+      // 见 `resolveDirectNewapiVideoResultAssets`；这里补一句告警，让同类回归
+      // 下次能直接从日志认出来，而不是靠翻 messages.jsonl 数 `Results:` 行。
+      console.warn('[MediaGeneration] video persistence skipped because no video asset URL was resolved from the task result:', serializeForLog({
+        sessionId,
+        assetCount: assets.length,
+        assetTypes: assets.map(asset => asset.type),
+      }));
+      return null;
+    }
 
     const sessionForAssets = getCoworkStore().getSession(sessionId);
     const cwd = sessionForAssets?.cwd?.trim();
@@ -9677,7 +9837,10 @@ if (!gotTheLock) {
             const result = await persistGeneratedVideoAssets({
               cwd,
               assets: [asset],
-              fetchAsset: url => session.defaultSession.fetch(url),
+              // `requestHeaders` 是直连 NewAPI 的 `/videos/{id}/content` 端点要的
+              // `Authorization: Bearer`（见 `resolveDirectNewapiVideoResultAssets`）。
+              // 图片/平台分支的资产没有这个字段，传 undefined，行为不变。
+              fetchAsset: (url, init) => session.defaultSession.fetch(url, init),
             });
             const saved = result.saved[0] ?? null;
             if (saved) {
@@ -11491,12 +11654,7 @@ if (!gotTheLock) {
           : typeof task.progress === 'string' && task.progress.trim()
             ? Number(task.progress)
             : undefined;
-        const resultUrl = pickFirstString(
-          (task.metadata as Record<string, unknown> | undefined)?.url,
-          (task.output as Record<string, unknown> | undefined)?.url,
-          task.url,
-        );
-        const resultUrls = resultUrl ? [resultUrl] : [];
+        const resultUrls = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId: normalizedTaskId, task, status }).map(asset => asset.url);
         const resolvedModel = mediaModelIdForOutput(task.model, trackedTask?.model);
         const normalizedTask = {
           ...task,
@@ -12595,32 +12753,42 @@ if (!gotTheLock) {
           `Session ${session.id}.`,
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
+        // 提成变量供 catch 里的 pre-engine 重试复用（2026-11-17：网关慢启动窗口
+        // 的起跑超时要原载荷重发一次，见 retryPreEngineFailureOnce）。
+        const startSessionOptions = {
+          skipInitialUserMessage: true,
+          clarifyGate: true,
+          systemPrompt,
+          skillIds: runtimeSkillIds,
+          allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+          messageSkillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
+          kitIds: options.kitIds,
+          kitReferences: options.kitReferences,
+          resolvedKitCapabilities: options.resolvedKitCapabilities,
+          workspaceRoot: taskWorkingDirectory,
+          confirmationMode: 'modal' as const,
+          imageAttachments: options.imageAttachments,
+          agentId: options.agentId,
+          mediaSelection: normalizedMediaSelection,
+          workflowKind,
+          mediaReferences: options.mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
+        };
         runtime
-          .startSession(session.id, prompt, {
-            skipInitialUserMessage: true,
-            clarifyGate: true,
-            systemPrompt,
-            skillIds: runtimeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
-            messageSkillIds: options.activeSkillIds,
-            skillPlacements: options.skillPlacements,
-            kitIds: options.kitIds,
-            kitReferences: options.kitReferences,
-            resolvedKitCapabilities: options.resolvedKitCapabilities,
-            workspaceRoot: taskWorkingDirectory,
-            confirmationMode: 'modal',
-            imageAttachments: options.imageAttachments,
-            agentId: options.agentId,
-            mediaSelection: normalizedMediaSelection,
-            workflowKind,
-            mediaReferences: options.mediaReferences,
-            selectedTextSnippets,
-            browserAnnotations,
-            manualModelSelection: options.manualModelSelection === true,
-            mediaGenerationTurn,
-          })
-          .catch(error => {
+          .startSession(session.id, prompt, startSessionOptions)
+          .catch(async error => {
             console.error('[Cowork] session error:', error);
+            // 起跑段网关连接超时（2026-11-17 用户拍板「当前重试」）：原载荷就地
+            // 重发一次，redrive 成功则本轮被接住、不落任何错误。判定与每会话
+            // 闸见 retryPreEngineFailureOnce。
+            if (await retryPreEngineFailureOnce(session.id, error, () =>
+              runtime.startSession(session.id, prompt, startSessionOptions))) {
+              return;
+            }
             // 统一收尾（2026-11-30 根治）：pre-engine 阶段失败（网关客户端连接
             // 超时等）原本只广播不落库，会话在 DB 里永远 running。判据、去重与
             // 广播顺序的完整理由见 settleCoworkTurnFailure 的注释块。
@@ -12930,17 +13098,24 @@ if (sessionAgentId !== 'main') {
             });
           });
           coworkStoreInstance.updateSession(options.sessionId, { status: 'running' });
+          // 提成变量供 catch 里的 pre-engine 重试复用（同 startSession 那处）。
+          const composedContinueOptions = {
+            systemPrompt: continuationSystemPrompt,
+            skipInitialUserMessage: true,
+            clarifyGate: true,
+            manualModelSelection: options.manualModelSelection === true,
+            // 与原轮同一判定：合成天气轮是这一轮的续传，模型口径不能跳变。
+            mediaGenerationTurn,
+          };
           runtime
-            .continueSession(options.sessionId, composedPrompt, {
-              systemPrompt: continuationSystemPrompt,
-              skipInitialUserMessage: true,
-              clarifyGate: true,
-              manualModelSelection: options.manualModelSelection === true,
-              // 与原轮同一判定：合成天气轮是这一轮的续传，模型口径不能跳变。
-              mediaGenerationTurn,
-            })
-            .catch(error => {
+            .continueSession(options.sessionId, composedPrompt, composedContinueOptions)
+            .catch(async error => {
               console.error('[Cowork] continue error:', error);
+              // 起跑段网关连接超时就地重试（2026-11-17，见 retryPreEngineFailureOnce）。
+              if (await retryPreEngineFailureOnce(options.sessionId, error, () =>
+                runtime.continueSession(options.sessionId, composedPrompt, composedContinueOptions))) {
+                return;
+              }
               // 统一收尾（2026-11-30 根治）：与 startSession 同一条缺口——此前
               // 只广播不落库。理由见 settleCoworkTurnFailure 的注释块。
               settleCoworkTurnFailure(options.sessionId, error);
@@ -13077,28 +13252,35 @@ if (sessionAgentId !== 'main') {
         if (pendingWeatherPrompt !== undefined) {
           pendingCityClarifications.delete(options.sessionId);
         }
+        // 提成变量供 catch 里的 pre-engine 重试复用（同 startSession 那处）。
+        const continueSessionOptions = {
+          systemPrompt: continuationSystemPrompt,
+          clarifyGate: true,
+          skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
+          allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+          messageSkillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
+          kitIds: options.kitIds,
+          kitReferences: options.kitReferences,
+          resolvedKitCapabilities: options.resolvedKitCapabilities,
+          imageAttachments: options.imageAttachments,
+          mediaSelection: normalizedMediaSelection,
+          workflowKind,
+          mediaReferences: options.mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
+        };
         runtime
-          .continueSession(options.sessionId, options.prompt, {
-            systemPrompt: continuationSystemPrompt,
-            clarifyGate: true,
-            skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
-            messageSkillIds: options.activeSkillIds,
-            skillPlacements: options.skillPlacements,
-            kitIds: options.kitIds,
-            kitReferences: options.kitReferences,
-            resolvedKitCapabilities: options.resolvedKitCapabilities,
-            imageAttachments: options.imageAttachments,
-            mediaSelection: normalizedMediaSelection,
-            workflowKind,
-            mediaReferences: options.mediaReferences,
-            selectedTextSnippets,
-            browserAnnotations,
-            manualModelSelection: options.manualModelSelection === true,
-            mediaGenerationTurn,
-          })
-          .catch(error => {
+          .continueSession(options.sessionId, options.prompt, continueSessionOptions)
+          .catch(async error => {
             console.error('[Cowork] continue error:', error);
+            // 起跑段网关连接超时就地重试（2026-11-17，见 retryPreEngineFailureOnce）。
+            if (await retryPreEngineFailureOnce(options.sessionId, error, () =>
+              runtime.continueSession(options.sessionId, options.prompt, continueSessionOptions))) {
+              return;
+            }
             // 本函数是这段收尾逻辑的原始出处（2026-09-27 / 2026-10-10 / 2026-10-13
             // 三次实证的全部判据与去重口径）。2026-11-30 根治「标准报价」时把它
             // 抽成 settleCoworkTurnFailure 统一三处 IPC catch —— 完整理由见该函数

@@ -475,6 +475,23 @@ test('gateway: WS client rejects in-flight requests when it is stopped mid-resta
     .toBe('coworkErrorGatewayDisconnected');
 });
 
+test('gateway: pre-engine connect timeout during slow gateway startup', () => {
+  // 2026-11-17 报障定案（诊断包 870cb238，会话「生成一份关于保护环境的md」）：
+  // turn 起跑段 ws 客户端 90s 握手超时 —— 网关慢启动窗口（该机实测 5.5 分钟才
+  // ready），请求从未到达引擎。这句原文此前谁都不认（disconnect/stopped/
+  // not connected 各差一两个词）→ 漏到兜底 ModelRequestFailed → UNNAMED_CAUSE
+  // → 渲染侧错误条不弹，用户看到「发了消息、没有任何返回」的空跑。归到专属
+  // key（GatewayConnectTimeout）后：主进程据此就地重试一轮，仍失败才落库带
+  // errorKey 弹 warning。
+  expect(classifyError('OpenClaw gateway client connect timeout after 90000ms.'))
+    .toBe('coworkErrorGatewayConnectTimeout');
+  expect(classifyError('OpenClaw gateway client connect timeout after 60000ms.'))
+    .toBe('coworkErrorGatewayConnectTimeout');
+  // 与 disconnect 族互不抢答：这句话里没有 disconnect/stopped/not connected。
+  expect(classifyError('gateway client connect timeout'))
+    .toBe('coworkErrorGatewayConnectTimeout');
+});
+
 test('gateway: oversized active transcript has a dedicated recovery message', () => {
   expect(classifyError(
     'OPENCLAW_ACTIVE_TRANSCRIPT_OVERSIZED: active OpenClaw transcript is 70000000 bytes',
