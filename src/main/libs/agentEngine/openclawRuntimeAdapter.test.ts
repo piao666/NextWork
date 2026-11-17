@@ -73,11 +73,13 @@ import {
   buildOpenClawRuntimeErrorDetail,
   buildRepeatedToolFailureFeedback,
   buildRuntimeErrorMetadata,
+  buildToolFailureSignature,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
   extractCronRunIdFromSessionKey,
   isGeneratedSkillCatalogRead,
   isIncompleteStopReason,
+  isNonZeroExitCompletion,
   isOpenClawToolLoopBlockedResultText,
   isOpenClawToolLoopRecoveryTerminatedText,
   isOutputLimitNoSpaceTurn,
@@ -86,6 +88,7 @@ import {
   isPlanModeSafeExecCommand,
   isSignificantAssistantStreamReset,
   isStructuredToolFailure,
+  isToolDirectoryProxyName,
   MAX_TOOL_DIAGNOSIS_CALLS_PER_TURN,
   normalizeOpenClawRuntimeErrorMessage,
   OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
@@ -15529,7 +15532,7 @@ function createDiagnosisHarness(runId: string, options: {
   /** 发一次「工具失败」事件（start + result），返回 result 事件之后的微任务。 */
   const emitFailure = async (
     index: number,
-    overrides: { name?: string; result?: string } = {},
+    overrides: { name?: string; result?: string; resultRaw?: unknown; isError?: boolean } = {},
   ) => {
     // toolCallId 必须全局唯一：`recordToolFailure` 按 id 幂等，
     // 复用 id 会让第二次事件在幂等闸直接返回（踩过一次）。
@@ -15549,8 +15552,8 @@ function createDiagnosisHarness(runId: string, options: {
         phase: 'result',
         name: overrides.name ?? 'read',
         args: { path: 'x' },
-        result: overrides.result ?? 'ENOENT: no such file or directory',
-        isError: true,
+        result: overrides.resultRaw ?? overrides.result ?? 'ENOENT: no such file or directory',
+        isError: overrides.isError ?? true,
       },
     }, ++eventSeq);
     // recordToolFailure 里的 fire-and-forget 需要若干微任务才 settle。
@@ -15622,8 +15625,193 @@ test('步骤6 · 幂等：同一失败签名只调一次 Laya（后续失败不�
   }
 });
 
-test('步骤6 · 每 turn 上限：第 4 个不同签名的失败不再调 Laya', async () => {
+/**
+ * 2026-11-16 A4 实测回归：外部内容的信封 id 必须被归一化，否则同一失败永不重复。
+ *
+ * 现场：对同一个坏域名连发 5 次 `web_fetch`，5 次都失败，宽轨一次都没到 5 ——
+ * `<<<EXTERNAL_UNTRUSTED_CONTENT id="…">>>` 里的 id 是 `randomBytes(8).toString('hex')`，
+ * 16 位**不带连字符**，`UUID_PATTERN`（8-4-4-4-12）和其余易变规则全都匹配不到，
+ * 于是每条失败都是新签名。诊断因此从不触发，用户只看到 12 次硬停。
+ *
+ * 这个测试锁住「同一条失败文本，只换信封 id，签名必须相同」，同时锁住反例：
+ * marker 之外的 16 位十六进制（短 commit hash、校验和）**不能**被吃掉 ——
+ * 否则两条不同的失败会被折成一条。
+ */
+test('步骤6 · 外部内容信封 id 归一化：同一失败的不同 id 收敛为同一签名', () => {
+  const raw = (id: string) =>
+    `<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>\nSource: API\n---\ngetaddrinfo ENOTFOUND x.invalid`;
+  // tool_call 包装层把引号与换行转义成字面反斜杠，这是它落到 recordToolFailure 时的真实形态。
+  const escaped = (id: string) => raw(id).replace(/"/g, '\\"').replace(/\n/g, '\\n');
+
+  const first = buildToolFailureSignature('web_fetch', 'error', raw('18da3b19fd844e6f'));
+  const second = buildToolFailureSignature('web_fetch', 'error', raw('deadbeef12345678'));
+  expect(first).toBe(second);
+
+  const escapedFirst = buildToolFailureSignature('web_fetch', 'error', escaped('18da3b19fd844e6f'));
+  const escapedSecond = buildToolFailureSignature('web_fetch', 'error', escaped('deadbeef12345678'));
+  expect(escapedFirst).toBe(escapedSecond);
+
+  // 反例：marker 之外的同形状十六进制是失败内容的一部分，必须保留。
+  const outsideIdA = buildToolFailureSignature('exec', 'error', 'checkout 18da3b19fd844e6f failed');
+  const outsideIdB = buildToolFailureSignature('exec', 'error', 'checkout deadbeef12345678 failed');
+  expect(outsideIdA).not.toBe(outsideIdB);
+
+  // 不同源（Source 不同）仍是不同失败。
+  const otherSource = buildToolFailureSignature(
+    'web_fetch',
+    'error',
+    raw('18da3b19fd844e6f').replace('Source: API', 'Source: Web Fetch'),
+  );
+  expect(otherSource).not.toBe(first);
+});
+
+/**
+ * 2026-11-16 A4 实测回归（B-2）：目录代理层不能把一次失败记成两次。
+ *
+ * 现场：对同一个坏域名连发 5 次 `web_fetch`，日志里每次失败产生**两个** tool 事件 ——
+ * 内层 `tool=web_fetch`、外层 `tool=tool_call`，两个都报同一个错。宽轨按「工具名 +
+ * 失败文本」算签名，于是得到两个交替的签名，计数永远卡在 1，诊断一次都不触发，
+ * 用户只看到 12 次硬停。
+ *
+ * 锁住两件事：
+ *  1. 代理层事件不推进诊断轨（否则交替出现就等于「每次都是新失败」）；
+ *  2. 代理层**照旧**进硬停计数（它是模型卡死在「调一个不存在的工具」时的兜底）。
+ */
+test('步骤6 · 目录代理层不推进诊断轨：web_fetch 与 tool_call 交替仍能触发', async () => {
   const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('service_unavailable', 'search_web')), {
+      status: 200,
+    }));
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-proxy', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    // 现场的事件顺序：内层 web_fetch 失败一次，外层 tool_call 也失败一次，如此往复。
+    for (let round = 1; round <= 5; round += 1) {
+      await emitFailure(round * 2 - 1, { name: 'web_fetch', result: 'getaddrinfo ENOTFOUND x.invalid' });
+      await emitFailure(round * 2, { name: 'tool_call', result: 'getaddrinfo ENOTFOUND x.invalid' });
+    }
+
+    // 修复前这里是 0（交替签名永不连续）；修复后第 5 次 web_fetch 跨过阈值。
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(turn.toolDiagnosisCallCount).toBe(1);
+    // 硬停计数把 10 次失败全算上（5 次 web_fetch + 5 次 tool_call）。
+    expect(turn.consecutiveToolErrorCount).toBe(10);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · 目录代理层自身失败不触发诊断（没有可用的工具名）', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-proxy-only', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    // 只有代理层失败、内层工具根本没跑起来（例如模型给了不存在的工具名）。
+    for (let index = 1; index <= 6; index += 1) {
+      await emitFailure(index, { name: 'tool_call', result: 'Tool "nonexistent" not found' });
+    }
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(turn.toolDiagnosisCallCount).toBe(0);
+    // 硬停照旧计数：这是安全兜底，不能被诊断轨的过滤顺手关掉。
+    expect(turn.consecutiveToolErrorCount).toBe(6);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+/**
+ * 2026-11-16 A4 实测回归（C）：`status: 'completed'` 只说明进程跑完了，不说明成功。
+ *
+ * 现场：对一个坏域名连跑 5 次 `curl`，每次都是 `{status: 'completed', exitCode: 1}`。
+ * `isStructuredToolFailure` 在 `status === 'completed'` 处提前 `return false`，
+ * 这 5 次真实失败一次都没进诊断链，用户看到的是「什么都没发生」。
+ *
+ * 同时锁住边界：不是所有非 0 退出码都算失败 —— `grep` 没匹配到退 1 是正常的否定
+ * 结果，算成失败会让「查一下有没有 X」这类正常任务反复触发诊断。
+ */
+test('步骤6 · 非零退出码：completed + exitCode=1 进诊断轨，但仍按「成功」清硬停计数', async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify(diagnosisResponse('service_unavailable', 'search_web')), {
+      status: 200,
+    }));
+  stubLayaEnv();
+
+  const { emitFailure, turn } = createDiagnosisHarness('run-step6-exitcode', {
+    fetchImpl: fetchSpy as unknown as (url: string, init: RequestInit) => Promise<Response>,
+  });
+
+  try {
+    const curlResult = {
+      content: [{ type: 'text', text: 'curl: (6) Could not resolve host: x.invalid' }],
+      details: { status: 'completed', exitCode: 1, exitReason: 'exit' },
+    };
+    for (let index = 1; index <= 5; index += 1) {
+      await emitFailure(index, {
+        name: 'exec',
+        resultRaw: curlResult,
+        result: 'curl: (6) Could not resolve host: x.invalid',
+        // 引擎给的 isError 是 false —— 正是现场那个形态。
+        isError: false,
+      });
+    }
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(turn.toolDiagnosisCallCount).toBe(1);
+    // 硬停轨不看退出码（跟引擎 isToolResultError 对齐），所以计数仍是 0。
+    expect(turn.consecutiveToolErrorCount).toBe(0);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});
+
+test('步骤6 · 非零退出码：grep 无匹配（退 1）不应被当成失败', () => {
+  // 现场形态：grep 没匹配到内容，退出码 1，但这次调用完全成功。
+  const grepNoMatch = {
+    content: [{ type: 'text', text: '' }],
+    details: { status: 'completed', exitCode: 1, exitReason: 'exit' },
+  };
+  // 这里只锁「引擎判定不变」——`isStructuredToolFailure` 必须仍返回 false，
+  // 否则硬停计数会被正常的否定结果推爆。
+  expect(isStructuredToolFailure(grepNoMatch)).toBe(false);
+  // 而诊断轨会看见它（这是刻意的取舍，见 `isNonZeroExitCompletion` 的注释）。
+  expect(isNonZeroExitCompletion(grepNoMatch)).toBe(true);
+
+  // 退出码 0 的 completed 两条轨都是成功。
+  const ok = { details: { status: 'completed', exitCode: 0 } };
+  expect(isStructuredToolFailure(ok)).toBe(false);
+  expect(isNonZeroExitCompletion(ok)).toBe(false);
+
+  // 显式 ok/success=true 的工具（不看退出码）仍算成功。
+  const explicitOk = { details: { status: 'completed', exitCode: 1, success: true } };
+  expect(isNonZeroExitCompletion(explicitOk)).toBe(false);
+});
+
+test('步骤6 · 代理层判定只看工具名，大小写与空白不敏感', () => {
+  expect(isToolDirectoryProxyName('tool_call')).toBe(true);
+  expect(isToolDirectoryProxyName('tool_search')).toBe(true);
+  expect(isToolDirectoryProxyName('tool_describe')).toBe(true);
+  expect(isToolDirectoryProxyName('  Tool_Call  ')).toBe(true);
+  // 内层真实工具不是代理层。
+  expect(isToolDirectoryProxyName('web_fetch')).toBe(false);
+  expect(isToolDirectoryProxyName('exec')).toBe(false);
+  // 名字里带 tool 但不是这一族。
+  expect(isToolDirectoryProxyName('tool_workshop')).toBe(false);
+});
+
+test('步骤6 · 每 turn 上限：第 4 个不同签名的失败不再调 Laya', async () => {  const fetchSpy = vi.fn(async () =>
     new Response(JSON.stringify(diagnosisResponse('transient', 'none')), { status: 200 }));
   stubLayaEnv();
 

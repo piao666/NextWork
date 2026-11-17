@@ -2363,6 +2363,71 @@ export const resolveMaxIdenticalToolRepeatStop = (): number => {
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 20;
 };
 
+/**
+ * 工具目录代理层：`tool_call` / `tool_search` / `tool_describe` 这一族不是真正的
+ * 工具，而是「compact directory surface」对模型暴露的一层门——模型先 `tool_describe`
+ * 查参数，再用 `tool_call` 转调真实工具。
+ *
+ * 为什么必须把它们从失败计数里摘出去（2026-11-16 A4 实测）：一次 `web_fetch` 失败
+ * 会产出**两个** tool 事件——内层 `tool=web_fetch`，外层 `tool=tool_call` 也报同一
+ * 个错误。宽轨按「工具名 + 失败文本」算签名，于是得到两个交替的签名：
+ *
+ * ```
+ * web_fetch(1) → tool_call(1) → web_fetch(1) → tool_call(1) → …
+ * ```
+ *
+ * 计数永远卡在 1，诊断一次都不触发；用户只看到 12 次硬停。受影响的不只 `web_fetch`，
+ * 所有走 `tool_call` 转调的工具（`web_search` / 浏览器 / MCP）全被这条盖住。
+ *
+ * 摘掉代理层而不是「把外层归到内层」：内层事件已经带着同一个失败（`toolCallId` 里
+ * 能看出内层是谁），外层不带来任何新信息，只会把一次失败记成两次。反过来，如果
+ * 只保留外层，就得从 id 字符串里反解工具名——那是依赖引擎内部 id 格式，改一次就断。
+ *
+ * 代价：代理层**自身**的失败（例如模型给了一个不存在的工具名，内层根本没跑起来）
+ * 不再计入宽轨。这类失败确实存在，但它靠不住宽轨——它每次的工具名都不同，本来就
+ * 组不出连续签名。要看它得单独加计数器，不该混进「同一失败重复 N 次」这条轨。
+ */
+const TOOL_DIRECTORY_PROXY_NAMES = new Set([
+  'tool_call',
+  'tool_search',
+  'tool_describe',
+]);
+
+export const isToolDirectoryProxyName = (toolName: string): boolean =>
+  TOOL_DIRECTORY_PROXY_NAMES.has(toolName.trim().toLowerCase());
+
+/**
+ * 「进程跑完了，但退出码非 0」——**只给诊断链用**，不参与硬停计数。
+ *
+ * 为什么必须单独一个判定，而不是塞进 `isStructuredToolFailure`：那个函数是引擎
+ * `isToolResultError` 的镜像，而引擎在 `status === 'completed'` 处直接返回
+ * `false`（openclaw tool-result-error.ts:71）。改它会让我们的硬停跟引擎的熔断器
+ * 判断不一致。但**诊断链的目的不同**——它要回答的是「这个工具是不是反复失败」，
+ * 而不是「这一轮是不是在空转」，`curl` 连挂 5 次正是它该说话的场景。
+ *
+ * 现场（2026-11-16 A4）：对坏域名连跑 5 次 `curl`，5 次都是
+ * `status=completed, exitCode=1`，诊断一次没触发，用户看到的是「什么都没发生」。
+ *
+ * **已知代价，必须写清楚**：非 0 退出码里有一部分是**正常的否定结果** ——
+ * `grep` 没匹配到退 1、`diff` 有差异退 1、`git diff --exit-code` 有改动退 1。
+ * 把它们算作失败，会让「查一下有没有 X」这类正常任务也进诊断链。
+ *
+ * 之所以接受这个代价：诊断产出的是 **steer（建议）**，不是停轮。模型最多被多提
+ * 醒一次「这个调用重复失败了」；而硬停（`consecutiveToolErrorCount` → 12 次）
+ * 仍然只看引擎认可的结构化失败，不受这里影响。灰度期若发现 steer 噪声偏高，
+ * 再收紧成退出码白名单。
+ */
+export const isNonZeroExitCompletion = (result: unknown): boolean => {
+  if (!isRecord(result)) return false;
+  const details = isRecord(result.details) ? result.details : null;
+  if (!details) return false;
+  if (details.ok === true || details.success === true) return false;
+  const status = typeof details.status === 'string' ? details.status.trim().toLowerCase() : '';
+  if (status !== 'completed') return false;
+  const exitCode = details.exitCode;
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode !== 0;
+};
+
 /** Failure statuses the engine itself reports through tool result details. */
 const TOOL_RESULT_FAILURE_STATUSES = new Set([
   'error',
@@ -2404,13 +2469,51 @@ const TOOL_RESULT_FAILURE_STATUSES = new Set([
  *
  * Windows separators fold to `/` and Windows-drive paths fold case, because that
  * file system does not distinguish it; POSIX and URL paths keep their case.
+ *
+ * The external-content envelope id is the one generated id this policy handles
+ * itself rather than through `UUID_PATTERN`:
+ *
+ * `<<<EXTERNAL_UNTRUSTED_CONTENT id="…">>>` is built by
+ * `createExternalContentMarkerId` (openclaw external-content.ts) from
+ * `randomBytes(8).toString('hex')` — 16 hex chars, **no dashes** — so neither
+ * `UUID_PATTERN` nor any other rule in the volatile list can see it.
+ *
+ * Why it has to be canonicalised (2026-11-16 A4 run, measured): five attempts at
+ * one broken URL through `web_fetch` produced five distinct signatures, the wide
+ * track never reached 5, and the diagnosis never ran. Any tool whose failures
+ * return behind the envelope (web_fetch, web_search, browser, MCP) is affected,
+ * so this is not a corner case.
+ *
+ * Scoped to the marker rather than blanking every 16-hex run: outside the marker
+ * a run like that is usually a real identifier the failure is about (short commit
+ * hash, checksum), and blanking those would merge two different failures into one.
+ * `\*` in the pattern covers both forms — the raw marker (`id="…"`) and the one
+ * that has been JSON-escaped inside a `tool_call` wrapper (`id=\"…\"`).
+ *
+ * The engine canonicalises to all zeros in `digestToolOutcome` (openclaw
+ * tool-loop-detection.ts); we use the same sentinel so both sides agree.
  */
+const EXTERNAL_CONTENT_MARKER_ID_PATTERN =
+  /(EXTERNAL_UNTRUSTED_CONTENT id=\\*")[0-9a-f]{16}(?=\\*">>>)/g;
+
+const CANONICAL_MARKER_ID = '0000000000000000';
+
 const normalizeSignatureString = (text: string): string => {
-  // Generated ids go first and everywhere, not only inside path-shaped runs. An id
+  // The envelope id goes first: it has no dashes, so the UUID rule below — and
+  // every other entry in the volatile list — walks straight past it, and it is
+  // re-generated for every wrapped result. `$1` keeps the `id="` prefix so the
+  // marker stays recognisable in the signature.
+  const withoutMarkerIds = text.replace(
+    EXTERNAL_CONTENT_MARKER_ID_PATTERN,
+    `$1${CANONICAL_MARKER_ID}`,
+  );
+  // Generated ids next, and everywhere, not only inside path-shaped runs. An id
   // handed to a tool as a plain argument changes on every call for reasons that
   // have nothing to do with the failure, and one that survives normalization makes
   // every replay look like a fresh attempt.
-  const withoutIds = text.includes('-') ? text.replace(UUID_PATTERN, '#id#') : text;
+  const withoutIds = withoutMarkerIds.includes('-')
+    ? withoutMarkerIds.replace(UUID_PATTERN, '#id#')
+    : withoutMarkerIds;
   if (!withoutIds.includes('/') && !withoutIds.includes('\\')) return withoutIds;
   return withoutIds.replace(PATH_LIKE_TOKEN, token => {
     const isWindowsDrivePath = /^[A-Za-z]:[\\/]/.test(token) || token.startsWith('\\\\');
@@ -18003,24 +18106,51 @@ this.logAssistantModelLabel(
     }
     turn.toolResultFinalizedToolCallIds.add(toolCallId);
 
+    // 目录代理层（`tool_call` / `tool_search` / `tool_describe`）不是真工具：
+    // 一次 `web_fetch` 失败会产出**两个** tool 事件，内层 `web_fetch`、外层
+    // `tool_call` 报的是同一个错。宽轨与严轨都按「工具名 + …」算签名，两者交替
+    // 出现时计数永远卡在 1（2026-11-16 A4 实测：5 次真实失败，0 次诊断）。
+    //
+    // 处置：代理层**只参与硬停计数**，不参与任何按工具名算签名的轨。硬停留着是
+    // 因为它是不看身份的安全兜底（模型卡死在「调一个不存在的工具」20 次也该停）；
+    // 诊断轨要的是「同一个失败重复了几次」，代理层在这里只会把一次失败记成两次。
+    const isDirectoryProxy = isToolDirectoryProxyName(toolNameRaw);
+
     // 同参数重复这一路**成功失败都算**，所以必须先于下面那个成功早退处理 ——
     // 现场那 27 次全是成功的，一旦从早退那儿出去，就再没有机会记它了。
     // 返回 true = 这一轮已经因为原样重发被停掉：stopSession 之后 turn 的后续状态
     // 不值得再依赖，就地退出比接着往下写更安全。
-    if (this.handleIdenticalToolCallRepeat(sessionId, turn, toolCallId, toolNameRaw, args, resultText)) {
+    if (!isDirectoryProxy
+      && this.handleIdenticalToolCallRepeat(sessionId, turn, toolCallId, toolNameRaw, args, resultText)) {
       return;
     }
 
-    if (!isError && !isStructuredToolFailure(result)) {
+    // 两条轨看的失败范围**刻意不同**，见 `isNonZeroExitCompletion` 的注释：
+    //  - 硬停轨跟引擎 `isToolResultError` 对齐，`completed` 一律算成功；
+    //  - 诊断轨额外认「跑完了但退出码非 0」，因为 `curl` 连挂 5 次正是它该说话
+    //    的场景，而引擎那条轨在 `completed` 处提前返回，永远看不见。
+    const hardFailure = isError || isStructuredToolFailure(result);
+    const diagnosisFailure = hardFailure || isNonZeroExitCompletion(result);
+
+    if (!hardFailure) {
+      // 硬停视角：成功。任何成功都清空连败计数（引擎的熔断器也是这么算的）。
       turn.consecutiveToolErrorCount = 0;
-      turn.lastToolFailureSignature = undefined;
-      turn.lastToolFailureCount = 0;
-      turn.lastToolArgsSignature = undefined;
-      turn.lastToolArgsFailureCount = 0;
-      return;
+      if (!diagnosisFailure) {
+        // 诊断视角也是成功：清空两条诊断轨。
+        turn.lastToolFailureSignature = undefined;
+        turn.lastToolFailureCount = 0;
+        turn.lastToolArgsSignature = undefined;
+        turn.lastToolArgsFailureCount = 0;
+        return;
+      }
+      // 否则落到下面：硬停不记，诊断照记。
+    } else {
+      turn.consecutiveToolErrorCount += 1;
     }
 
-    turn.consecutiveToolErrorCount += 1;
+    if (isDirectoryProxy) {
+      return;
+    }
 
     // Wide track first, strict track second. Both are always counted: the wide one
     // decides whether to speak up, the strict one decides what to say. Dropping
