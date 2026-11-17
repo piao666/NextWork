@@ -185,6 +185,7 @@ import MediaModelPicker from './MediaModelPicker';
 import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PromptAttachmentStrip from './PromptAttachmentStrip';
+import { resolveVisiblePromptSkillIds } from './promptSkillVisibility';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -965,6 +966,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [showAddMenu, setShowAddMenu] = useState(false);
     const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
+    const [explicitlySelectedSkillIds, setExplicitlySelectedSkillIds] = useState<string[]>([]);
     const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
     // 模型选择器的开合在这里收口（受控）。
     const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
@@ -1303,7 +1305,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
-  const hasActiveSkills = activeSkillIds.some(skillKey => skills.some(skill => skill.skillKey === skillKey));
+  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
+  const visibleActiveSkillIds = resolveVisiblePromptSkillIds({
+    activeSkillIds,
+    agentSkillIds: currentAgent?.skillIds ?? [],
+    explicitlySelectedSkillIds,
+  });
+  const hasActiveSkills = visibleActiveSkillIds.some(
+    skillKey => skills.some(skill => skill.skillKey === skillKey),
+  );
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
@@ -1335,7 +1345,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     (state: RootState) => state.cowork.planConfirmations[draftKey]
   );
   const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan;
-  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
   /**
    * 当前 agent 是不是主 agent（`main` / `isDefault`）。
@@ -2114,6 +2123,21 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     modelPatchRequestIdRef.current += 1;
     setIsPatchingModel(false);
   }, [sessionId]);
+
+  const previousSkillVisibilityContextRef = useRef({ sessionId, currentAgentId });
+  useEffect(() => {
+    const previousContext = previousSkillVisibilityContextRef.current;
+    const promotedNewSession = !previousContext.sessionId
+      && Boolean(sessionId)
+      && previousContext.currentAgentId === currentAgentId;
+    if (
+      previousContext.currentAgentId !== currentAgentId
+      || (previousContext.sessionId !== sessionId && !promotedNewSession)
+    ) {
+      setExplicitlySelectedSkillIds([]);
+    }
+    previousSkillVisibilityContextRef.current = { sessionId, currentAgentId };
+  }, [currentAgentId, sessionId]);
 
   // Sync value from draft when sessionId changes
   useEffect(() => {
@@ -3258,6 +3282,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       willSelect: !activeSkillIds.includes(skill.skillKey),
     });
     const willSelect = !activeSkillIds.includes(skill.skillKey);
+    setExplicitlySelectedSkillIds(currentIds => (
+      willSelect
+        ? [...new Set([...currentIds, skill.skillKey])]
+        : currentIds.filter(skillId => skillId !== skill.skillKey)
+    ));
     dispatch(toggleActiveSkill(skill.skillKey));
     // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
     // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
@@ -3277,6 +3306,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
     }
   }, [activeSkillIds, agents, currentAgentId, dispatch, draftIsScheduledTaskSession]);
+
+  const handleRemoveVisibleSkill = useCallback((skillId: string) => {
+    setExplicitlySelectedSkillIds(currentIds => currentIds.filter(id => id !== skillId));
+    dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)));
+  }, [activeSkillIds, dispatch]);
 
   const handleManageSkills = useCallback(() => {
     setShowAddMenu(false);
@@ -3321,9 +3355,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
       const cursorPos = textarea.selectionStart;
-      if (cursorPos === 0 && textarea.selectionEnd === 0 && activeSkillIds.length > 0) {
+      if (cursorPos === 0 && textarea.selectionEnd === 0 && visibleActiveSkillIds.length > 0) {
         event.preventDefault();
-        dispatch(toggleActiveSkill(activeSkillIds[activeSkillIds.length - 1]));
+        const skillId = visibleActiveSkillIds[visibleActiveSkillIds.length - 1];
+        setExplicitlySelectedSkillIds(currentIds => currentIds.filter(id => id !== skillId));
+        dispatch(toggleActiveSkill(skillId));
         return;
       }
       if (cursorPos === textarea.selectionEnd && cursorPos > 0) {
@@ -5694,7 +5730,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         style?: React.CSSProperties;
         wrapperClassName?: string;
       }) => {
-        const inlineSkills = activeSkillIds
+        const inlineSkills = visibleActiveSkillIds
           .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
           .filter((skill): skill is Skill => skill !== undefined)
           .map(skill => ({ skillKey: skill.skillKey, name: resolveInstalledSkillNameSync(skill) }));
@@ -5730,7 +5766,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               }}
               onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
               onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
-              onRemoveSkill={(skillId) => dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)))}
+              onRemoveSkill={handleRemoveVisibleSkill}
               onRemoveKit={(kitId) => dispatch(setActiveKitIds(activeKitIds.filter(id => id !== kitId)))}
             />
           );
