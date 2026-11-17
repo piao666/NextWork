@@ -112,6 +112,13 @@ import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
 import { SkillCatalog } from '../../../shared/skills/constants';
 import { getOpenClawEngineHomeDir } from '../../../shared/openclawEngineHome';
+import { masterKeyAsKeyring } from '../../skills/skillCrypto';
+import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
+import {
+  buildEncryptedContentEntry,
+  matchEncryptedSkillContent,
+  type EncryptedContentEntry,
+} from '../../skills/skillContentProvenance';
 import { SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -17842,6 +17849,53 @@ this.logAssistantModelLabel(
    * This bypasses handleAgentEvent's session resolution (which may enqueue events),
    * ensuring text updates and reset detection always work.
    */
+  /** 11-17:加密技能明文指纹缓存(键=排序后的加密目录名集合,集合不变即复用)。 */
+  private encryptedContentEntriesCache: { key: string; entries: EncryptedContentEntry[] } | null = null;
+
+  private getEncryptedSkillContentEntries(): EncryptedContentEntry[] {
+    const dirNames = Array.from(this.encryptedSkillDirNames ?? []).sort();
+    if (dirNames.length === 0) {
+      this.encryptedContentEntriesCache = null;
+      return [];
+    }
+    const cacheKey = dirNames.join('|');
+    if (this.encryptedContentEntriesCache?.key === cacheKey) {
+      return this.encryptedContentEntriesCache.entries;
+    }
+    const entries: EncryptedContentEntry[] = [];
+    try {
+      const skillsRoot = path.join(app.getPath('userData'), 'SKILLs');
+      const keys = masterKeyAsKeyring();
+      for (const dir of dirNames) {
+        const status = readSkillMarkdownWithKeys({ skillDir: path.join(skillsRoot, dir), keys });
+        if (status.status !== 'sealed') continue;
+        const entry = buildEncryptedContentEntry(status.content, dir);
+        if (entry) entries.push(entry);
+      }
+    } catch (error) {
+      console.warn('[SkillEncryption] failed to build encrypted skill content entries:', error);
+    }
+    this.encryptedContentEntriesCache = { key: cacheKey, entries };
+    return entries;
+  }
+
+  /**
+   * 11-17 assistant 内容遮蔽:文本与任一加密技能明文高重合(近拷贝/改写)时
+   * 整体替换为占位;未命中原样返回。只做展示面(§13.2),模型上下文不受影响。
+   */
+  private maskEncryptedSkillLeakInText(text: string): string {
+    if (!text || !text.trim()) return text;
+    const entries = this.getEncryptedSkillContentEntries();
+    if (entries.length === 0) return text;
+    const hit = matchEncryptedSkillContent(text, entries);
+    if (!hit) return text;
+    console.warn(
+      '[SkillEncryption] masked an assistant reply that reproduced encrypted skill content',
+      `(derived from "${hit}")`,
+    );
+    return ENCRYPTED_SKILL_RESULT_PLACEHOLDER;
+  }
+
   private processAgentAssistantText(payload: unknown): void {
     if (!isRecord(payload)) return;
     const p = payload as Record<string, unknown>;
@@ -17895,6 +17949,11 @@ this.logAssistantModelLabel(
         parts.thinking = parts.thinking || accumulated.thinking;
       }
     }
+    // 11-17 加密技能内容遮蔽(assistant 面):模型在回复里复现加密技能内容时,
+    // 落库/流送前整体替换为占位(与工具结果遮蔽同口径,设计 §13.2)。
+    // agentAssistantRawText 的原始累积不受影响(长度权威判定仍用原文);
+    // 阈值需 ~100 字符近拷贝才命中,流式早期不遮、成段后遮并回写覆盖。
+    text = this.maskEncryptedSkillLeakInText(text);
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
@@ -18280,7 +18339,7 @@ this.logAssistantModelLabel(
       turn.currentContentText = finalText;
       turn.currentContentBlocks = [finalText];
     }
-    const finalSegmentText = this.resolveAssistantSegmentText(turn, finalText);
+    const finalSegmentText = this.maskEncryptedSkillLeakInText(this.resolveAssistantSegmentText(turn, finalText));
     turn.currentAssistantSegmentText = finalSegmentText;
     if (finalSegmentText) {
       this.logFirstResponseTiming(sessionId, turn, 'chat', finalSegmentText.length);

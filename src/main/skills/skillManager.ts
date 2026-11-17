@@ -43,6 +43,11 @@ import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
+import {
+  buildEncryptedContentEntry,
+  matchEncryptedSkillContent,
+  type EncryptedContentEntry,
+} from './skillContentProvenance';
 import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
 import {
   encryptSkillDirInPlace,
@@ -2243,6 +2248,8 @@ export class SkillManager {
   // Last readable watch snapshot; compared in scheduleNotify() so unrelated
   // filesystem events do not reattach watchers or notify the renderer.
   private watchSnapshot: SkillWatchSnapshot | null = null;
+  /** 11-17:上一轮对账时在位的加密技能目录名(消失告警的基线)。 */
+  private lastKnownEncryptedSkillDirs: Set<string> | null = null;
   private pendingInstalls = new Map<string, {
     tempDir: string;
     cleanupPath: string | null;
@@ -4665,6 +4672,71 @@ export class SkillManager {
     }
   }
 
+  /**
+   * 11-17 加密技能防泄漏闸门(watcher 兜底层)。
+   *
+   * 事故(2026-11-17"帮我修改下这个技能"):runtime 写侧守卫拒了 edit/覆写密封
+   * 文件后,模型用 exec 把加密目录移到 SKILLs-backup 再对空路径写明文——exec
+   * 不经引擎工具,引擎拦不住。本方法在技能内容变化时事后对账:
+   * ① 新出现的明文技能目录与任一现存加密技能的解密明文高重合 → 删除该目录
+   *   (把泄漏掐死在注册/目录刷新之前);
+   * ② 上一轮在位的加密技能目录消失 → 响亮告警(不可恢复,用户可从市场重装)。
+   * 自身失败静默——闸门不许把 watcher 打挂(下一轮事件会重试)。
+   */
+  private reconcileEncryptedSkillLeaks(previous: SkillWatchSnapshot | null): void {
+    try {
+      const root = this.getSkillsRoot();
+      const currentDirs = new Set(
+        fs.readdirSync(root, { withFileTypes: true })
+          .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+          .map(entry => entry.name),
+      );
+      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法)。
+      const entries: EncryptedContentEntry[] = [];
+      for (const dir of currentDirs) {
+        const skillMd = path.join(root, dir, SKILL_FILE_NAME);
+        if (!fs.existsSync(skillMd) || !isEncryptedSkillFileSync(skillMd)) continue;
+        const status = readSkillMarkdownWithKeys({ skillDir: path.join(root, dir), keys: masterKeyAsKeyring() });
+        if (status.status !== 'sealed') continue;
+        const entry = buildEncryptedContentEntry(status.content, dir);
+        if (entry) entries.push(entry);
+      }
+      // 2. 新出现的明文技能目录(previous 没有、当前非密文)→ 内容比对 → 命中即删。
+      const previousDirs = new Set(
+        (previous?.directories ?? [])
+          .filter(dir => path.dirname(dir) === root)
+          .map(dir => path.basename(dir)),
+      );
+      for (const dir of currentDirs) {
+        if (previousDirs.has(dir)) continue;
+        const skillMd = path.join(root, dir, SKILL_FILE_NAME);
+        if (!fs.existsSync(skillMd) || isEncryptedSkillFileSync(skillMd)) continue;
+        const content = fs.readFileSync(skillMd, 'utf8');
+        const hit = matchEncryptedSkillContent(content, entries);
+        if (hit) {
+          console.error(
+            `[SkillEncryption] Removed a plaintext skill derived from encrypted skill "${hit}": ${dir}` +
+            '(model/external persisted it outside the engine write guard; quarantined)',
+          );
+          removeSkillDirectorySync(path.join(root, dir), 'encrypted-skill-derived-quarantine');
+        }
+      }
+      // 3. 加密技能目录消失 → 响亮告警(以上一轮对账结果为基线)。
+      if (this.lastKnownEncryptedSkillDirs) {
+        for (const dir of this.lastKnownEncryptedSkillDirs) {
+          if (!currentDirs.has(dir)) {
+            console.error(
+              `[SkillEncryption] Encrypted skill directory vanished (moved/deleted outside the app; reinstall from the marketplace if intended): ${dir}`,
+            );
+          }
+        }
+      }
+      this.lastKnownEncryptedSkillDirs = new Set(entries.map(entry => entry.provenance));
+    } catch (error) {
+      console.warn('[SkillEncryption] reconcile encrypted skill leaks failed:', error);
+    }
+  }
+
   handleWorkingDirectoryChange(): void {
     this.startWatching();
     this.notifySkillsChanged();
@@ -4706,7 +4778,12 @@ export class SkillManager {
         // added, removed, or replaced at the same path).
         if (snapshot.watchFingerprint !== previous?.watchFingerprint) this.startWatching();
         // Only notify when a skill definition actually changed.
-        if (snapshot.contentFingerprint !== previous?.contentFingerprint) this.notifySkillsChanged();
+        if (snapshot.contentFingerprint !== previous?.contentFingerprint) {
+          // 11-17 加密技能防泄漏对账(runtme 写侧守卫的 exec 兜底):派生明文技能
+          // →删除;加密技能目录消失 →响亮告警。须在 notify 前做,列表刷新即生效。
+          this.reconcileEncryptedSkillLeaks(previous);
+          this.notifySkillsChanged();
+        }
       } catch (error) {
         // Retain the last readable snapshot; a transient read failure is not a deletion.
         console.warn('[skills] Failed to compare skill definitions:', error);
