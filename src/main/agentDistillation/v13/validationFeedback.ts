@@ -10,6 +10,9 @@ export function validationErrorDetail(error: unknown): string {
   return error.issues.map(issue => {
     const pointer = `/${issue.path.map(part => String(part).replace(/~/g, '~0').replace(/\//g, '~1')).join('/')}`;
     let hint = '';
+    if (issue.code === 'invalid_type' && issue.expected !== 'object') {
+      hint = ` Expected ${issue.expected} at this exact field; do not copy an adjacent field's object structure. Preserve its supported content and source evidence.`;
+    }
     if (issue.code === 'invalid_type' && issue.expected === 'object') {
       const parent = issue.path.at(-2);
       if (typeof parent === 'string' && leafArrays.has(parent)) {

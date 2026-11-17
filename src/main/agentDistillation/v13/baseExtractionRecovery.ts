@@ -5,8 +5,10 @@ import { z } from 'zod';
 import { ExtractionKey, skillSchema, sliceSchemas, V13Limits } from '../../../shared/agentDistillation/v13';
 import { checkCancelled, InvalidModelJsonError, TruncatedModelOutputError } from '../errors';
 import { type EvidenceInput, normalizeExtractionEvidence, validateExtractionEvidence } from './evidence';
+import { extractionOutputContract } from './extractionOutput';
 import { extractionFragmentRules } from './extractionRequest';
 import { runPrompt } from './model';
+import { OutputStructureError } from './outputContract';
 import { prepareReferenceFields } from './sourceReferences';
 import { parseModelJson } from './structuredRepair';
 
@@ -24,7 +26,7 @@ const skillPlanInstructions = '只列出原始输入有依据的技能清单，�
 const fragmentInstructions = '本次是基础提取的分段恢复，不是重新定义员工。保留原始输入、字段语义、全部业务条件和来源约束。只提取 extractionPart 指定的栏目或单个技能，不输出其他栏目；不要复制整份 schema 或推理过程。分段输出必须是完整 JSON，不能用空值、空数组或删掉限制来绕过长度上限。原始输入没有依据的内容仍保持原有空值规则，不编造技能。';
 
 function canSplit(error: unknown): boolean {
-  return error instanceof TruncatedModelOutputError || error instanceof InvalidModelJsonError;
+  return error instanceof TruncatedModelOutputError || error instanceof InvalidModelJsonError || error instanceof OutputStructureError;
 }
 
 export async function extractBaseWithRecovery<Result>(options: {
@@ -68,6 +70,7 @@ export async function extractBaseWithRecovery<Result>(options: {
     if (Object.hasOwn(checkpoint.parts, location)) return parse(schema, checkpoint.parts[location], root);
     const envelope = z.object({ value: schema }).strict();
     const result = await runPrompt({ ...request, initialCandidate: undefined, initialFeedback: undefined,
+      outputContract: extractionOutputContract(envelope, sources, request.allowDerivations),
       structuredRepair: false, stopAtOutputLimit: true,
       prompt: `${request.prompt}\n\n${fragmentInstructions}`,
       schema: `${extractionFragmentRules(request.schema ?? '', key)}\n\n本次只返回下列分段 schema，覆盖原完整切片的输出形状；原证据与业务约束继续有效：\n${JSON.stringify(z.toJSONSchema(envelope, { unrepresentable: 'any' }))}`,

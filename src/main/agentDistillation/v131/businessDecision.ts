@@ -9,9 +9,11 @@ import { checkCancelled, DistillationError } from '../errors';
 import type { GenerateText } from '../generation';
 import type { DistillationPrompts } from '../prompts';
 import { compactEvidenceReferences, type EvidenceInput, normalizeExtractionEvidence, validateExtractionEvidence, validateExtractionReferences } from '../v13/evidence';
+import { extractionOutputContract } from '../v13/extractionOutput';
 import { runPrompt, type ValidationFeedback } from '../v13/model';
+import { parseContractOutput } from '../v13/outputContract';
 import { assertRenderable } from '../v13/rendering';
-import { prepareReferenceFields, sourceCatalog, sourceReferenceInstructions } from '../v13/sourceReferences';
+import { sourceCatalog, sourceReferenceInstructions } from '../v13/sourceReferences';
 import { extractionAdapter } from '../v133/compatibility';
 import { restoreDerivationProvenance } from '../v133/provenance';
 import { type BusinessRiskReview, reviewBusinessRisk } from './businessRisk';
@@ -39,8 +41,7 @@ function restoreFormMission(candidate: ExtractionV13, sources: EvidenceInput[]):
 }
 
 function normalizeCandidate(value: unknown, original: ExtractionV13, sources: EvidenceInput[], allowDerivations: boolean): ExtractionV13 {
-  const raw = value && typeof value === 'object' && 'resolved_extraction' in value ? value.resolved_extraction : value;
-  let candidate = extractionSchemaV13.parse(prepareReferenceFields(raw, sources));
+  let candidate = parseContractOutput(extractionOutputContract(extractionSchemaV13, sources, allowDerivations), value) as ExtractionV13;
   candidate.identity.name = original.identity.name;
   candidate.user.observed = original.user.observed;
   candidate.agents.mission.responsible ??= original.agents.mission.responsible;
@@ -114,6 +115,7 @@ export async function decideBusiness(options: {
       return options.generate({ ...request, stage: DistillationStage.Resolve, maxOutputTokens: request.maxOutputTokens ?? DistillationLimits.ResolvedOutputTokens });
     }, signal: options.signal, structuredRepair: true, allowDerivations, deferProfileCompletion, onValidationError: options.onValidationError,
     initialCandidate: checkpoint.rejected?.candidate, initialFeedback: checkpoint.rejected?.detail,
+    outputContract: extractionOutputContract(extractionSchemaV13, options.sources, allowDerivations),
     prompt: `${options.prompts.v13!.resolve}\n\n# 平台单一结果协议（覆盖旧输出格式）\n你负责根据岗位目标、任务安排与资料决定最终业务口径。识别真实矛盾并自动判断版本、适用范围、条件和优先级；不要求人工裁决。没有依据时保留限制、说明条件或保留待补充任务，不编造事实或权限。普通重复、分类和表述差异无需作为失败或冲突。\n只返回最终 extraction 对象的 identity、soul、user、agents、skills 五个字段；不要返回 decisions、changes、notices、conflicts、路径审计或 Markdown。程序从结果生成审计、编号和文档，你不需要维护两份一致结果。保留已有结构与 Skill id。所有原文业务数字、条件和必要的职责必须能从结果及引用资料中执行；不能只写空泛步骤。cross_task_candidates 可以归入规则或保留，由程序在最终文档中完整呈现。${sourceReferenceInstructions}`,
     schema: `${options.prompts.v13!.schema.split('## 4. 输入变量')[0]}\n平台输出格式覆盖：只返回包含 identity、soul、user、agents、skills 的最终对象，不返回审计或 Markdown。${sourceReferenceInstructions}\n${partialExperiencePolicy}${`\n${extractionAdapter(options.prompts.v13!)}`}`,
     variables: { 'extraction.json': original, 'conflicts.json': { conflicts: [] }, sources: sourceCatalog(options.sources),

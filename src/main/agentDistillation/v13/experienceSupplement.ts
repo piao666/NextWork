@@ -12,6 +12,7 @@ import { extractionAdapter } from '../v133/compatibility';
 import { hasTemporaryContentProvenance, normalizeContentProvenance } from '../v133/contentProvenance';
 import { restoreDerivationProvenance } from '../v133/provenance';
 import { type EvidenceInput, evidenceSources, normalizeExtractionEvidence, validateExtractionEvidence, validateExtractionReferences } from './evidence';
+import { extractionOutputContract } from './extractionOutput';
 import { scopedIncrementalContext, scopedUpdateInstructions } from './incrementalContext';
 import { additiveLearningInstructions, applyIncrementalRepair, incrementalPatchInstructions, targetedFactRepairInstructions } from './incrementalModelProtocol';
 import { longExperienceGroundingInstructions } from './longExperienceGrounding';
@@ -109,6 +110,7 @@ export async function supplementExperience(options: {
   noChangeReason = undefined;
   options.save(checkpoint);
   const result = !hasDocuments ? structuredClone(options.base) : await runPrompt({
+    outputContract: extractionOutputContract(extractionSchemaV13, options.sources, allowDerivations),
     generate: async request => {
       if (options.modelSources) {
         const input = JSON.parse(request.input);

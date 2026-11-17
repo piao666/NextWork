@@ -11,7 +11,7 @@ import { nonEmptyDocument } from './readUpload';
 import { assertSafePath } from './safeFiles';
 import type { EvidenceInput } from './v13/evidence';
 import { LongExperienceLimits, planLongExperience } from './v13/longExperience';
-import { sourceReferences } from './v13/sourceReferences';
+import { materialReferences } from './v13/materialReferences';
 import { type ImageText, recognizeDocumentImages } from './vision';
 
 interface Dependencies {
@@ -144,7 +144,7 @@ export class MaterialPreflight {
           label: `${file.name}§${block.locator}`, fileId: `file-${index + 1}${path.extname(file.path).toLowerCase()}` }));
         sources.push(...documentSources);
         result.characters = documentCharacters(document);
-        result.references = sourceReferences(documentSources).length;
+        result.references = materialReferences(documentSources).length;
         result.visionPages = document.recognizedPages ?? result.visionPages;
       } catch (error) {
         this.assertActive(owner, signal);
