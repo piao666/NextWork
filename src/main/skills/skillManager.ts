@@ -4245,7 +4245,9 @@ export class SkillManager {
     //(内存+磁盘,重启也在)里的已退役钥会一直"可用",装出来的技能等于拿作废
     // 钥匙解的密。装机前强制拉一次;失败静默退化(离线装机沿用缓存,与"接口
     // 失败不阻塞"硬条款一致)。预拉后仍 miss 就是真的缺钥,无需再重试。
-    const { retiredKids } = await fetchDistributionKeysOnce();
+    // forceFull:不带 since → 服务端必返回全量(含完整 retired 集)。如果带
+    // since=当前 version,服务端返回空增量 retired:[],退役判定丢失(实测 bug)。
+    const { retiredKids } = await fetchDistributionKeysOnce({ forceFull: true });
     const first = this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
     if (!('ok' in first && first.ok === false)) return first;
     // 本轮拉取明确把该 kid 列入退役 → 专用报错(区别于"缺钥":密钥被服务端

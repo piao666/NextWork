@@ -125,11 +125,26 @@ export type DistributionKeysFetchResult = {
 
 const EMPTY_FETCH_RESULT: DistributionKeysFetchResult = { fetched: false, retiredKids: new Set<string>() };
 
-export async function fetchDistributionKeysOnce(): Promise<DistributionKeysFetchResult> {
+/**
+ * 2026-11-17 bug 修复:装前校验必须 **全量拉取**(不带 since 参数)。
+ *
+ * 根因:增量拉取(?since=<version>)在版本持平时,服务端按契约返回空增量
+ * {keys:[], retired:[]}——retired 列表为空。如果退役后已有任何一次拉取
+ * (另一技能装机/缓存预热)把 version 拉到服务端当前值,后续装机的预拉
+ * 就拿不到 retired 列表,退役判定丢失,用户看到通用"缺少分发密钥"而非
+ * "已退役"专用指引。
+ *
+ * forceFull 跳过 since 参数 → 服务端总是返回全量(含完整 retired 列表)。
+ */
+export async function fetchDistributionKeysOnce(
+  options?: { forceFull?: boolean },
+): Promise<DistributionKeysFetchResult> {
   if (!fetchWithAuthProvider) return EMPTY_FETCH_RESULT;
   const cache = readCachedKeyring();
+  // 装前校验传 forceFull → 不带 since → 服务端必返回全量(含完整 retired 集)。
+  const since = options?.forceFull ? undefined : cache.version;
   const url = `${getAppBackendBaseUrl()}/api/skill-dist-keys`
-    + (cache.version !== undefined ? `?since=${cache.version}` : '');
+    + (since !== undefined ? `?since=${since}` : '');
   try {
     const response = await fetchWithAuthProvider(url);
     if (!response.ok) {
