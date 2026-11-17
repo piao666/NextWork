@@ -269,7 +269,7 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       });
       expect(result.success).toBe(false);
       expect(result.error).toContain('已退役');
-      expect(result.error).toContain(DIST_KID);
+      expect(result.error).toContain('请联系管理员');
       expect(result.error).not.toContain('Confidential body marker');
       // 退役即时落地:缓存被剔除,再装也拒绝。
       expect(getDistributionKeyring().has(DIST_KID)).toBe(false);

@@ -4255,7 +4255,7 @@ export class SkillManager {
     if (first.kid && retiredKids.has(first.kid.toLowerCase())) {
       return {
         ok: false,
-        reason: `分发密钥已退役(kid=${first.kid}):该技能的分发密钥已被服务端作废,无法安装;请联系技能提供方获取新版本。`,
+        reason: `分发密钥已退役，请联系管理员。`,
         kid: first.kid,
       };
     }
