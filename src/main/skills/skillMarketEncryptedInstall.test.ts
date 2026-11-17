@@ -99,7 +99,9 @@ describe('skillDistributionKeys', () => {
       }), { status: 200 }),
     ];
     setDistributionKeysAuthProvider(async () => responses[0]!);
-    expect(await fetchDistributionKeysOnce()).toBe(true);
+    const fetchResult = await fetchDistributionKeysOnce();
+    expect(fetchResult.fetched).toBe(true);
+    expect(fetchResult.retiredKids.has(embeddedKid)).toBe(true);
     const ring = getDistributionKeyring();
     expect(ring.get(DIST_KID)?.equals(DIST_KEY)).toBe(true);
     expect(ring.get(embeddedKid)).toBeUndefined();
@@ -107,9 +109,9 @@ describe('skillDistributionKeys', () => {
 
   it('degrades silently on 401 envelopes and provider absence', async () => {
     setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({ code: 401, message: 'x' }), { status: 401 }));
-    expect(await fetchDistributionKeysOnce()).toBe(false);
+    expect((await fetchDistributionKeysOnce()).fetched).toBe(false);
     setDistributionKeysAuthProvider(null);
-    expect(await fetchDistributionKeysOnce()).toBe(false);
+    expect((await fetchDistributionKeysOnce()).fetched).toBe(false);
   });
 });
 
@@ -225,6 +227,42 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('缺少分发密钥');
       expect(result.error).not.toContain('Confidential body marker');
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects install when the distribution key was retired server-side (cached-key staleness, 2026-11-17)', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      // 场景:磁盘+内存缓存里已有该 kid 的钥(昨天的成功安装留下的),服务端
+      // 已把它退役——懒刷新只在 miss 时触发,没有装前强制校验的话缓存里的
+      // 作废钥匙会一直"可用"。装前校验必须发现并拒装,报"已退役"。
+      resetDistributionKeysStateForTests();
+      fs.writeFileSync(
+        path.join(userData, 'skill-dist-keys-cache.json'),
+        JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+      );
+      setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+        code: 200,
+        message: '操作成功',
+        data: { version: 2, keys: [], retired: [DIST_KID] },
+      }), { status: 200 }));
+
+      const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
+      const result = await manager.downloadSkill(stagingDir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('已退役');
+      expect(result.error).toContain(DIST_KID);
+      expect(result.error).not.toContain('Confidential body marker');
+      // 退役即时落地:缓存被剔除,再装也拒绝。
+      expect(getDistributionKeyring().has(DIST_KID)).toBe(false);
+      // 拒装后不留半装目录。
+      expect(fs.existsSync(path.join(manager.getSkillsRoot(), INSTALL_DIR))).toBe(false);
     } finally {
       fs.rmSync(stagingRoot, { recursive: true, force: true });
     }

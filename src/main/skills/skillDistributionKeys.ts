@@ -103,7 +103,7 @@ export function peekDistributionKeyringVersion(): number | undefined {
 
 /**
  * 懒刷新(§14.4):装机 kid miss 时调用一次。best-effort——任何失败都只返回
- * false(静默退化),调用方随后用 miss 报"缺少分发密钥 kid=xxx"。
+ * fetched:false(静默退化),调用方随后用 miss 报"缺少分发密钥 kid=xxx"。
  *
  * 实际契约(服务端对接文档 2026-11-13,与设计稿的偏离):路径无 /api/v1 前缀;
  * **host = getAppBackendBaseUrl()(nextclaw-server,与 /api/skills/list 同一服务)**,
@@ -112,9 +112,21 @@ export function peekDistributionKeyringVersion(): number | undefined {
  * StandardResponse 信封,成功 = HTTP 200 且 code === 200(勿沿用技能列表的
  * code=0);无授权 = 200 + 空 keys(静默);未登录 = 401(静默)。retired 为
  * 全集(不限本人授权),收到即从缓存剔除。
+ *
+ * 2026-11-17 增补:返回本次拉取看到的**已退役 kid 集**——懒刷新只在 kid miss
+ * 时触发,缓存(内存+磁盘,重启也在)里的已退役钥会一直"可用";装机方据返回值
+ * 做"装前强制校验",kid 被退役剔除时报"已退役,无法安装"。
  */
-export async function fetchDistributionKeysOnce(): Promise<boolean> {
-  if (!fetchWithAuthProvider) return false;
+export type DistributionKeysFetchResult = {
+  fetched: boolean;
+  /** 本次拉取服务端下发的已退役 kid(小写);拉取失败/无退役为空集。 */
+  retiredKids: ReadonlySet<string>;
+};
+
+const EMPTY_FETCH_RESULT: DistributionKeysFetchResult = { fetched: false, retiredKids: new Set<string>() };
+
+export async function fetchDistributionKeysOnce(): Promise<DistributionKeysFetchResult> {
+  if (!fetchWithAuthProvider) return EMPTY_FETCH_RESULT;
   const cache = readCachedKeyring();
   const url = `${getAppBackendBaseUrl()}/api/skill-dist-keys`
     + (cache.version !== undefined ? `?since=${cache.version}` : '');
@@ -122,7 +134,7 @@ export async function fetchDistributionKeysOnce(): Promise<boolean> {
     const response = await fetchWithAuthProvider(url);
     if (!response.ok) {
       console.warn(`[skillDistributionKeys] server responded ${response.status} (url=${url}); keeping local keyring.`);
-      return false;
+      return EMPTY_FETCH_RESULT;
     }
     const envelope = await response.json().catch((): null => null) as
       | { code?: unknown; message?: string; data?: DistributionKeysPayload }
@@ -130,7 +142,7 @@ export async function fetchDistributionKeysOnce(): Promise<boolean> {
     if (!envelope || envelope.code !== 200 || !envelope.data) {
       // 401 信封也走这里(code:401)——静默退化,不报错。
       console.warn(`[skillDistributionKeys] envelope rejected (code=${String(envelope?.code)}); keeping local keyring.`);
-      return false;
+      return EMPTY_FETCH_RESULT;
     }
     const payload = envelope.data;
     const nextKeys = { ...cache.keys };
@@ -138,21 +150,24 @@ export async function fetchDistributionKeysOnce(): Promise<boolean> {
       const entry = parseServerKeyEntry(rawEntry);
       if (entry) nextKeys[entry.kid] = entry.key;
     }
+    const retiredSeen = new Set<string>();
     for (const retiredKid of payload.retired ?? []) {
       if (typeof retiredKid === 'string') {
-        delete nextKeys[retiredKid.toLowerCase()];
+        const normalized = retiredKid.toLowerCase();
+        retiredSeen.add(normalized);
+        delete nextKeys[normalized];
         // 内嵌常量不可变:retired 对内嵌钥记运行时退役标记(getDistributionKeyring 剔除)。
-        retiredEmbeddedKids.add(retiredKid.toLowerCase());
+        retiredEmbeddedKids.add(normalized);
       }
     }
     writeCachedKeyring({
       version: typeof payload.version === 'number' ? payload.version : cache.version,
       keys: nextKeys,
     });
-    return true;
+    return { fetched: true, retiredKids: retiredSeen };
   } catch (error) {
     console.warn('[skillDistributionKeys] lazy fetch failed; keeping local keyring:', error);
-    return false;
+    return EMPTY_FETCH_RESULT;
   }
 }
 
@@ -164,7 +179,7 @@ export async function getDistributionKeyWithLazyFetch(kid: string): Promise<Buff
   const normalized = kid.toLowerCase();
   const current = getDistributionKeyring().get(normalized);
   if (current) return current;
-  if (await fetchDistributionKeysOnce()) {
+  if ((await fetchDistributionKeysOnce()).fetched) {
     return getDistributionKeyring().get(normalized) ?? null;
   }
   return null;

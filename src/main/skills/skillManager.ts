@@ -4173,7 +4173,7 @@ export class SkillManager {
     installDir: string,
     keyring: ReadonlyMap<string, Buffer>,
     expectedKeyId?: string,
-  ): EncryptedStagingView | { ok: false; reason: string } {
+  ): EncryptedStagingView | { ok: false; reason: string; kid?: string } {
     const bytes = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME));
     const kid = skillSealKeyId(bytes);
     if (!kid) {
@@ -4187,7 +4187,7 @@ export class SkillManager {
     }
     const key = keyring.get(kid);
     if (!key) {
-      return { ok: false, reason: `缺少分发密钥 kid=${kid}(请升级应用或联网后重试)` };
+      return { ok: false, reason: `缺少分发密钥 kid=${kid}(请升级应用或联网后重试)`, kid };
     }
     const unsealed = unsealSkillMarkdown({ bytes, dirName: installDir, keys: new Map([[kid, key]]) });
     if (!unsealed.ok) {
@@ -4220,14 +4220,24 @@ export class SkillManager {
     skillDir: string,
     installDir: string,
     expectedKeyId?: string,
-  ): Promise<EncryptedStagingView | { ok: false; reason: string }> {
+  ): Promise<EncryptedStagingView | { ok: false; reason: string; kid?: string }> {
+    // 11-17 退役/撤销即时生效(装前强制校验):懒刷新只在 kid miss 时触发——缓存
+    //(内存+磁盘,重启也在)里的已退役钥会一直"可用",装出来的技能等于拿作废
+    // 钥匙解的密。装机前强制拉一次;失败静默退化(离线装机沿用缓存,与"接口
+    // 失败不阻塞"硬条款一致)。预拉后仍 miss 就是真的缺钥,无需再重试。
+    const { retiredKids } = await fetchDistributionKeysOnce();
     const first = this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
     if (!('ok' in first && first.ok === false)) return first;
-    // miss 且原因是缺钥 → 懒刷新一次再试(其余错误重试无意义)。
-    if (!first.reason.includes('缺少分发密钥')) return first;
-    const fetched = await fetchDistributionKeysOnce();
-    if (!fetched) return first;
-    return this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
+    // 本轮拉取明确把该 kid 列入退役 → 专用报错(区别于"缺钥":密钥被服务端
+    // 作废,升级/联网都没用,只有发布方重新发版)。
+    if (first.kid && retiredKids.has(first.kid.toLowerCase())) {
+      return {
+        ok: false,
+        reason: `分发密钥已退役(kid=${first.kid}):该技能的分发密钥已被服务端作废,无法安装;请联系技能提供方获取新版本。`,
+        kid: first.kid,
+      };
+    }
+    return first;
   }
 
   /**
