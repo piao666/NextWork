@@ -5,12 +5,20 @@ import {
   onTrustedInternalDiagnosticEvent,
   type DiagnosticSkillUsedEvent,
 } from "../../infra/diagnostic-events.js";
-import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
+import {
+  executeSqliteQuerySync,
+  executeSqliteQueryTakeFirstSync,
+  getNodeSqliteKysely,
+} from "../../infra/kysely-sync.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { readConfigMachineState } from "../../state/config-machine-state.js";
-import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
 import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
-import { ensureColumn, tableExists, tableHasColumn } from "../../state/openclaw-state-db-schema-helpers.js";
+import {
+  ensureColumn,
+  tableExists,
+  tableHasColumn,
+} from "../../state/openclaw-state-db-schema-helpers.js";
+import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
 import {
   openOpenClawStateDatabase,
   runOpenClawStateWriteTransaction,
@@ -315,6 +323,154 @@ export function readSkillUsageSessionWindow(
   return { sessionIds, eligibleSkillKeys, sessionCountsByKey, hasDetail };
 }
 
+/**
+ * 某技能最近一次 **applied** 的时刻（毫秒）；没有 applied 提案时 `undefined`。
+ *
+ * ⚠️ 2026-11-17 落地纪律（用户拍板「字段和现有不兼容就按现有代码来」）：
+ * 算法 B1 写的是 `WHERE target_skill_file = ?`，但 `skill_workshop_proposals` 表
+ * **没有这一列** —— 技能文件路径在 `record_json` 的 `target.skillFile` 里
+ * （`openclaw-state-db.generated.d.ts` 的 `SkillWorkshopProposals` 字段清单可证）。
+ * 现有代码（`getSkillCuratorStatus`）的做法是整表读出来在 JS 里解析，这里照办：
+ * 提案受 `maxPending`（默认 50）约束，量级可控。
+ *
+ * reject 的行 `applied_at IS NULL`，本查询天然不返回它们 —— 与「reject 不清计数」
+ * （2026-11-17 用户拍板）一致。
+ */
+function readLastAppliedAtMs(
+  database: { db: Parameters<typeof executeSqliteQuerySync>[0] },
+  kysely: ReturnType<typeof curatorDb>["kysely"],
+  skillFile: string,
+): number | undefined {
+  // 整行取：`parseSkillProposalRow` 会拿 record_json 与各列做一致性校验
+  // （id/kind/status/created_at/draft_hash…），只给 record_json 会校验不过。
+  const rows = executeSqliteQuerySync(
+    database.db,
+    kysely
+      .selectFrom("skill_workshop_proposals")
+      .selectAll()
+      .where("status", "=", "applied")
+      .where("applied_at", "is not", null),
+  ).rows;
+  let latest: number | undefined;
+  for (const row of rows) {
+    const record = parseSkillProposalRow(row);
+    if (!record) {
+      continue;
+    }
+    if (canonicalizePath(record.target.skillFile) !== skillFile) {
+      continue;
+    }
+    const appliedAtMs = row.applied_at ? Date.parse(row.applied_at) : Number.NaN;
+    if (!Number.isFinite(appliedAtMs)) {
+      continue;
+    }
+    if (latest === undefined || appliedAtMs > latest) {
+      latest = appliedAtMs;
+    }
+  }
+  return latest;
+}
+
+/**
+ * 2026-11-17 技能自进化 S2（算法 §4.1 计数 SQL）：某个技能在窗口内的 **confirmed 会话数**。
+ *
+ * 口径：
+ * - `COUNT(DISTINCT session_id) WHERE applied_status = 'confirmed'` —— 会话去重，
+ *   同一会话内主/子多次应用只算 1 次（算法 §3.1）；
+ * - 窗口 = `last_applied_at` 之后（算法 §4.1 原文 `last_used_at_ms > COALESCE(last_applied_at, 0)`）；
+ * - `last_applied_at` 取该技能最近一次 applied 提案的 `applied_at`（算法 B1）。
+ *
+ * **reject 不清计数**（2026-11-17 用户拍板「按现有逻辑」）：rejected 行 `applied_at`
+ * 为 NULL，本来就不在结果集里，无需额外处理。
+ *
+ * 缺表（老库懒建还没发生）⇒ 返回 0，调用方按「未达标」处理。
+ */
+export function readSkillConfirmedSessionCount(
+  params: { skillFile: string },
+  options: OpenClawStateDatabaseOptions = {},
+): number {
+  const skillFile = canonicalizePath(path.resolve(params.skillFile));
+  const { database, kysely } = curatorDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return 0;
+  }
+  const lastAppliedAtMs = readLastAppliedAtMs(database, kysely, skillFile);
+  const windowed = kysely
+    .selectFrom("skill_usage_sessions")
+    .select((eb) => eb.fn<number>("count", [eb.fn("distinct", ["session_id"])]).as("session_count"))
+    .where("skill_file", "=", skillFile)
+    .where("applied_status", "=", "confirmed");
+  const scoped =
+    lastAppliedAtMs === undefined
+      ? windowed
+      : windowed.where("last_used_at_ms", ">", lastAppliedAtMs);
+  const row = executeSqliteQueryTakeFirstSync(database.db, scoped);
+  return Number(row?.session_count ?? 0);
+}
+
+/** 定向回溯的触发门槛（算法 §4.1）：>= 3 个不同 confirmed 会话。 */
+export const SKILL_CONFIRMED_SESSION_THRESHOLD = 3;
+
+/**
+ * 冷启动兜底门槛（算法 B2，2026-11-17 用户拍板取现有默认值 5）。
+ *
+ * 含义：confirmed 还没积累起来时（升级后第一枪），回退到 read 口径的 `use_count`
+ * 高阈值。这里直接复用现有 `HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5` 的数值 ——
+ * 与历史扫描的准入门槛**同一个数**，不再分两套（算法 B2 的 20 未采用）。
+ */
+export const SKILL_COLD_START_USE_COUNT_THRESHOLD = 5;
+
+/**
+ * 该技能是否达到定向回溯的触发条件（算法 §4.1 + B2 冷启动兜底）。
+ *
+ * 判定顺序（算法 B2「confirmed 首次达标后永久切换」）：
+ * 1. 明细表里**有任何 confirmed 行** ⇒ 只认 confirmed 会话数（≥3）；
+ * 2. 一行 confirmed 都没有（冷启动）⇒ 回退到 `skill_usage.use_count ≥ 5`。
+ *
+ * 为什么第 1 条要「有任何 confirmed 行」而不是「达标的技能」：一旦判定链路开始
+ * 工作（哪怕只确认了 1 个会话），就应该按新口径数，不能因为没凑够 3 个又滑回
+ * read 口径 —— 那会让「判定质量」和「门槛」互相打架。
+ */
+export function isSkillEvolutionTriggered(
+  params: { skillFile: string },
+  options: OpenClawStateDatabaseOptions = {},
+): { triggered: boolean; basis: "confirmed" | "cold-start"; value: number } {
+  const skillFile = canonicalizePath(path.resolve(params.skillFile));
+  const { database, kysely } = curatorDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return { triggered: false, basis: "cold-start", value: 0 };
+  }
+  // 1. 该技能是否已有任何 confirmed 行（不论窗口）。
+  const confirmedRow = executeSqliteQueryTakeFirstSync(
+    database.db,
+    kysely
+      .selectFrom("skill_usage_sessions")
+      .select((eb) => eb.fn<number>("count", ["session_id"]).as("confirmed_rows"))
+      .where("skill_file", "=", skillFile)
+      .where("applied_status", "=", "confirmed"),
+  );
+  const confirmedRows = Number(confirmedRow?.confirmed_rows ?? 0);
+  if (confirmedRows > 0) {
+    const sessionCount = readSkillConfirmedSessionCount({ skillFile }, options);
+    return {
+      triggered: sessionCount >= SKILL_CONFIRMED_SESSION_THRESHOLD,
+      basis: "confirmed",
+      value: sessionCount,
+    };
+  }
+  // 2. 冷启动：退回 read 口径的累计次数。
+  const usageRow = executeSqliteQueryTakeFirstSync(
+    database.db,
+    kysely.selectFrom("skill_usage").select("use_count").where("skill_file", "=", skillFile),
+  );
+  const useCount = Number(usageRow?.use_count ?? 0);
+  return {
+    triggered: useCount >= SKILL_COLD_START_USE_COUNT_THRESHOLD,
+    basis: "cold-start",
+    value: useCount,
+  };
+}
+
 export function getSkillCuratorStatus(
   options: OpenClawStateDatabaseOptions = {},
 ): SkillCuratorStatus {
@@ -415,7 +571,14 @@ function recordSkillUsage(
   const skillKey = canonicalSkillKey(event.skillName);
   // 2026-10-27 需求方口径：门槛数的是「多少个会话真的读过它」。优先用会话实例 id；
   // 只有 sessionKey 时退而用它 —— 至少能把同一段对话里的重复读折叠掉。
+  //
+  // 2026-11-17 技能自进化 S1：`session_id` 的兜底**保持原样**（已存在的字段复用，
+  // 不改语义 —— 改它会丢掉只有 sessionId 的路径，现有 usage 追踪直接退化）。
+  // 主子会话判定需要**带层级结构的 sessionKey**（`agent:main:subagent:...`），
+  // 所以另存一列 `session_key`（算法 C2），只在有 sessionKey 时写入；老行为 NULL，
+  // 读侧回退用 `session_id`。
   const sessionId = event.sessionId?.trim() || event.sessionKey?.trim() || undefined;
+  const sessionKey = event.sessionKey?.trim() || null;
   runOpenClawStateWriteTransaction(({ db }) => {
     // 明细表是 lazy additive：老库上第一次写入才建，读侧缺表要能降级。
     ensureSkillUsageSessionsSchema(db);
@@ -491,6 +654,8 @@ function recordSkillUsage(
             last_used_at_ms: event.ts,
             agent_id: event.agentId ?? null,
             use_count: 1,
+            // 2026-11-17 S1：主子会话判定用的层级 key（算法 C2）。老行为 NULL。
+            session_key: sessionKey,
           })
           .onConflict((conflict) =>
             conflict.columns(["skill_file", "session_id"]).doUpdateSet((eb) => ({
@@ -498,10 +663,7 @@ function recordSkillUsage(
                 eb.ref("first_used_at_ms"),
                 eb.val(event.ts),
               ]),
-              last_used_at_ms: eb.fn<number>("max", [
-                eb.ref("last_used_at_ms"),
-                eb.val(event.ts),
-              ]),
+              last_used_at_ms: eb.fn<number>("max", [eb.ref("last_used_at_ms"), eb.val(event.ts)]),
               use_count: eb
                 .case()
                 .when("use_count", "is", null)
@@ -513,6 +675,13 @@ function recordSkillUsage(
                 .when("last_used_at_ms", "<=", event.ts)
                 .then(event.agentId ?? null)
                 .else(eb.ref("agent_id"))
+                .end(),
+              // 首次写入时可能拿不到 sessionKey（NULL），后续拿到就补上；已有值不覆盖。
+              session_key: eb
+                .case()
+                .when("session_key", "is", null)
+                .then(sessionKey)
+                .else(eb.ref("session_key"))
                 .end(),
             })),
           ),
@@ -533,6 +702,70 @@ export function registerSkillUsageTracking(options: OpenClawStateDatabaseOptions
       log.warn(`failed to record skill usage: ${String(error)}`);
     }
   });
+}
+
+/**
+ * 2026-11-17 技能自进化 S1（算法 §3.2 回写 SQL）：applied 判定结论落库。
+ *
+ * 语义：
+ * - `applied_status IS NULL` 守卫 = **单向翻转**，幂等 —— 同一条 (skill, session) 只
+ *   能从未判定翻到 confirmed / read-only 一次，重复判定不会覆盖。
+ * - 判定失败（模型超时 / 输出不可解析）时**不调用本函数**，行保持 pending，下次
+ *   run 再判 —— 不做「猜一个 read-only」的乐观假设。
+ *
+ * 失败只 warn，不抛 —— 判定是观测性副作用，绝不能改变一个已经完成的 run 的结果。
+ */
+export function writeSkillUsageAppliedVerdicts(
+  params: {
+    verdicts: ReadonlyArray<{
+      skillFile: string;
+      sessionId: string;
+      status: "confirmed" | "read-only";
+      evidence: string;
+      rootSessionId?: string | null;
+    }>;
+  },
+  options: OpenClawStateDatabaseOptions = {},
+): number {
+  if (params.verdicts.length === 0) {
+    return 0;
+  }
+  let written = 0;
+  try {
+    runOpenClawStateWriteTransaction(({ db }) => {
+      // 老库上表可能还没建（懒建）；缺表就没有可回写的行。
+      if (!tableExists(db, "skill_usage_sessions")) {
+        return;
+      }
+      const kysely = getNodeSqliteKysely<CuratorDatabase>(db);
+      for (const verdict of params.verdicts) {
+        const skillFile = canonicalizePath(path.resolve(verdict.skillFile));
+        const sessionId = verdict.sessionId.trim();
+        if (!sessionId) {
+          continue;
+        }
+        const result = executeSqliteQuerySync(
+          db,
+          kysely
+            .updateTable("skill_usage_sessions")
+            .set({
+              applied_status: verdict.status,
+              evidence: verdict.evidence,
+              root_session_id: verdict.rootSessionId ?? null,
+            })
+            .where("skill_file", "=", skillFile)
+            .where("session_id", "=", sessionId)
+            // 单向翻转：只允许从「未判定」写一次。
+            .where("applied_status", "is", null),
+        );
+        written += Number(result.numAffectedRows ?? 0);
+      }
+    }, options);
+  } catch (error) {
+    log.warn(`failed to write applied verdicts: ${String(error)}`);
+    return 0;
+  }
+  return written;
 }
 
 export function clearSkillUsageForRemovedSkills(
@@ -557,9 +790,7 @@ export function clearSkillUsageForRemovedSkills(
     // `skill_usage`，表现为「窗口内永远零达标技能」—— 扫描会静默空转。
     executeSqliteQuerySync(
       db,
-      kysely
-        .deleteFrom("skill_usage_sessions")
-        .where("skill_file", "in", canonicalFiles),
+      kysely.deleteFrom("skill_usage_sessions").where("skill_file", "in", canonicalFiles),
     );
   }, options);
 }

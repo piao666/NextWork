@@ -1156,9 +1156,13 @@ export interface SkillUsage {
 
 export interface SkillUsageSessions {
   agent_id: string | null;
+  applied_status: string | null;
+  evidence: string | null;
   first_used_at_ms: number;
   last_used_at_ms: number;
+  root_session_id: string | null;
   session_id: string;
+  session_key: string | null;
   skill_file: string;
   use_count: number | null;
 }
@@ -1216,6 +1220,16 @@ export interface SkillWorkshopProposals {
   status_reason: string | null;
   updated_at: string;
   workspace_dir: string;
+}
+
+export interface SkillWorkshopRollbackChain {
+  applied_at: string | null;
+  previous_content: string | null;
+  proposal_id: string;
+  rolled_back_at: string | null;
+  sequence: number;
+  target_skill_file: string;
+  written_at: string;
 }
 
 export interface StateLeases {
@@ -1623,6 +1637,7 @@ export interface DB {
   skill_workshop_proposal_events: SkillWorkshopProposalEvents;
   skill_workshop_proposal_rollbacks: SkillWorkshopProposalRollbacks;
   skill_workshop_proposals: SkillWorkshopProposals;
+  skill_workshop_rollback_chain: SkillWorkshopRollbackChain;
   state_leases: StateLeases;
   subagent_runs: SubagentRuns;
   task_delivery_state: TaskDeliveryState;
