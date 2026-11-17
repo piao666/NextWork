@@ -659,7 +659,15 @@ export const cronHandlers: GatewayRequestHandlers = {
     }
     // 同一 IM 会话上的排队位置（2026-11-16）。纯内存读，与列表同一份 state，
     // 必须在裁剪/分页**之前**取全量 —— 分页后的 jobs 只是当前页。
-    const deliveryQueueAhead = context.cron.deliveryQueueAheadByJobId();
+    // 2026-11-17 容错：排队视图是展示层增强（deliveryQueueAhead 只是列表上多一个
+    // 可选字段），跨版本部署里 runtime 的 cron service 可能还没有这个方法（客户机
+    // 1117 半新半旧 runtime：gateway 新代码调旧 service，2162 次 cron.list 全 500，
+    // 任务面板只剩陈旧快照）。缺方法时退化空 Map 走「无人排队」视图——列表本体、
+    // nextRun、运行历史一条都不许被这个增强拖死。宁可不显示排队数，不许炸整条腿。
+    const deliveryQueueAheadFn = context.cron.deliveryQueueAheadByJobId;
+    const deliveryQueueAhead = typeof deliveryQueueAheadFn === "function"
+      ? deliveryQueueAheadFn.call(context.cron)
+      : new Map<string, number>();
     const jobs = page.jobs.map((job) =>
       cronJobReadView(job, deliveryQueueAhead.get(job.id)),
     );

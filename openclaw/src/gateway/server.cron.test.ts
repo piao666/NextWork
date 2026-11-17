@@ -761,6 +761,55 @@ describe("gateway server cron", () => {
     }
   });
 
+  // 2026-11-17 客户机（诊断包 53da2b8b）：跨版本 runtime 半新半旧 —— gateway 侧
+  // cron.list 已调 deliveryQueueAheadByJobId，service 侧还没这个方法，TypeError
+  // 让 cron.list 连续 500（当天 2162 次），任务面板只剩陈旧快照。排队视图是
+  // 展示层增强：service 缺方法时必须退化「无人排队」视图，而不是炸掉整条列表腿。
+  test("cron.list degrades to no-queue view when the service lacks deliveryQueueAheadByJobId", async () => {
+    const { prevSkipCron } = await setupCronTestRun({
+      tempPrefix: "openclaw-gw-cron-legacy-",
+      sessionConfig: { mainKey: "primary" },
+      cronEnabled: false,
+    });
+
+    const cronState = await createDirectCronState();
+
+    try {
+      const addRes = await directCronReq(cronState, "cron.add", {
+        name: "legacy service",
+        enabled: true,
+        schedule: { kind: "every", everyMs: 60_000 },
+        sessionTarget: "main",
+        wakeMode: "next-heartbeat",
+        payload: { kind: "systemEvent", text: "hello" },
+      });
+      expect(addRes.ok, JSON.stringify(addRes.error ?? null)).toBe(true);
+      const jobId = expectCronJobIdFromResponse(addRes);
+
+      // 模拟旧 runtime：从真实 service 上摘掉排队视图方法，其余能力原样保留。
+      const cronService = cronState.cron as unknown as Record<string, unknown>;
+      const original = cronService["deliveryQueueAheadByJobId"];
+      expect(typeof original).toBe("function");
+      delete cronService["deliveryQueueAheadByJobId"];
+
+      try {
+        const listRes = await directCronReq(cronState, "cron.list", {
+          includeDisabled: true,
+        });
+        expect(listRes.ok, JSON.stringify(listRes.error ?? null)).toBe(true);
+        const jobs = (listRes.payload as { jobs?: Array<Record<string, unknown>> } | null)?.jobs;
+        expect(jobs).toHaveLength(1);
+        expect(jobs?.[0]).toMatchObject({ id: jobId, name: "legacy service" });
+        // 退化视图：没有排队位置的 job 不携带该字段（契约向后兼容），而不是炸 500。
+        expect(jobs?.[0]).not.toHaveProperty("deliveryQueueAhead");
+      } finally {
+        cronService["deliveryQueueAheadByJobId"] = original;
+      }
+    } finally {
+      await cleanupCronTestRun({ cronState, prevSkipCron });
+    }
+  });
+
   test("routes forced cron runs to the configured session", async () => {
     const { prevSkipCron } = await setupCronTestRun({
       tempPrefix: "openclaw-gw-cron-route-",
