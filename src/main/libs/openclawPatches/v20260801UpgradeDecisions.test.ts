@@ -48,6 +48,11 @@ const RETAINED_PATCHES = [
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
   'openclaw-cron-announce-delivery-notice.patch',
+  // 2026-11-17（用户拍板）：停用开关只管「之后还跑不跑」，不再 abort 在飞 run——
+  // 「执行中点关闭 → 当轮跑完正常结算 → 之后不再调度」。上游 disable 会取消
+  // 在飞轮并落 "Cron job disabled by operator." 终态，用户读成暂停/报错。
+  // 引擎侧回归用例（ops.regression.test.ts）随语义同步改。
+  'openclaw-cron-disable-keeps-inflight-run.patch',
   'openclaw-cron-failure-copy-zh.patch',
   'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-notification-best-effort.patch',
