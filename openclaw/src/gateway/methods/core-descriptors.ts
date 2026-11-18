@@ -257,6 +257,8 @@ const CORE_GATEWAY_METHOD_SPECS = [
   ["skills.proposals.reject", "skills", "operator.admin", "<=2026.7"],
   // 1118 (skill self-evolution S4): multi-level version rollback entry.
   ["skills.proposals.rollback", "skills", "operator.admin", "<=2026.7"],
+  // 1118 (skill self-evolution S5): marketplace update merge entry.
+  ["skills.proposals.mergeMarket", "skills", "operator.admin", "<=2026.7"],
   ["skills.proposals.quarantine", "skills", "operator.admin", "<=2026.7"],
   ["update.status", "update", "operator.admin", "<=2026.7"],
   ["update.run", "update", "operator.admin", "<=2026.7", { controlPlaneWrite: true }],

@@ -5488,7 +5488,38 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
 
 const getSkillManager = () => {
   if (!skillManager) {
-    skillManager = new SkillManager(getStore);
+    // 1118（自进化 S5）：市场更新融合回调——SkillManager 融合段（mergeMarketWithMarketPackage）
+    // 经这里调引擎网关 skills.proposals.mergeMarket。SkillManager 保持零引擎依赖可单测。
+    // 返回 null = 引擎/网关不可达（连不上/未就绪），SkillManager 侧按「引擎未就绪，无法融合」
+    // 报给用户（失败语义不含静默跳过）。
+    skillManager = new SkillManager(getStore, async (skillKey, marketContent) => {
+      try {
+        const adapter = openClawRuntimeAdapter;
+        if (!adapter) return null;
+        await adapter.connectGatewayIfNeeded();
+        const client = adapter.getGatewayClient();
+        if (!client) return null;
+        const result = await client.request<{
+          status: 'ok' | 'error';
+          mergedContent?: string;
+          error?: string;
+        }>(
+          'skills.proposals.mergeMarket',
+          { agentId: AgentId.Main, skillKey, marketContent },
+          { timeoutMs: 6 * 60_000 },
+        );
+        if (result.status === 'error') {
+          return { error: result.error ?? '技能融合失败' };
+        }
+        if (!result.mergedContent) {
+          return { error: '技能融合失败：引擎未返回融合结果' };
+        }
+        return { mergedContent: result.mergedContent };
+      } catch (error) {
+        console.warn('[SkillUpgrade][S5] mergeMarket gateway call failed:', error);
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+    });
   }
   return skillManager;
 };

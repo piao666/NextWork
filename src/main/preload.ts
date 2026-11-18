@@ -219,6 +219,11 @@ contextBridge.exposeInMainWorld('electron', {
       proposalId: string;
       expectedRevisionHash: string;
     }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.Rollback, options),
+    mergeMarket: (options: {
+      agentId?: string;
+      skillKey: string;
+      marketContent: string;
+    }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.MergeMarket, options),
     evaluate: (options: { agentId?: string; proposalId: string; expectedRevisionHash?: string }) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.Evaluate, options),
     requestRevision: (options: {

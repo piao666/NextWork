@@ -91,6 +91,9 @@ const RETAINED_PATCHES = [
   // 2026-11-18（自进化 S4 收口）：apply 追加回退链 + skills.proposals.rollback
   // 网关方法（协议 schema/handler/descriptor 三处同步）。客户端配套在 WorkshopView。
   'openclaw-skill-evolution-s4-rollback-gateway.patch',
+  // 2026-11-18（自进化 S5 收口）：skills.proposals.mergeMarket 网关方法
+  // （市场更新融合，协议 schema + handler + descriptor）。客户端配套在 SkillManager。
+  'openclaw-skill-evolution-s5-market-merge-gateway.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

@@ -2362,3 +2362,38 @@ IPC handler 转发；preload/electron.d.ts 暴露；WorkshopView「回退上一�
 
 **生效条件**：需重建 runtime 并重启应用。C2（市场安装时写 seq=1 首快照）仍
 待算法给口径，见《2026-11-18-技能自进化-各模块问题与待确认清单-给算法》§四。
+
+## 技能自进化 S5 收口：市场更新融合网关方法（1118）
+
+**patch 名**：`openclaw-skill-evolution-s5-market-merge-gateway.patch`（171 行 / 5 文件）。
+
+**背景**：S5 引擎侧（market-merge.ts：三方 prompt / 剥围栏 / detached 融合 run /
+融合后 revise pending 提案）1118 上午已落地，但**零生产调用方**——市场更新仍是
+整目录覆盖，本地自进化改进会被市场包冲掉（正是 S5 要消灭的行为）。
+
+**修法**（引擎侧 5 文件）：
+- `gateway-protocol`（schema ×2 + validator）：`SkillsProposalMergeMarketParams/Result`
+  （params = skillKey + 市场 SKILL.md 全文；result = ok+mergedContent 或 error）；
+- `server-methods/skills.ts`：`skills.proposals.mergeMarket` handler —— 本地版本
+  由网关**自己从 workspace 磁盘读**（权威源；客户端传的话可能是 skills 根目录
+  那份而非生效那份），模型融合后返回全文，并顺手把该技能的 pending 提案 revise
+  到融合后基线（失败不影响主结果）；
+- `core-descriptors.ts`：方法注册（operator.admin）。
+
+**客户端配套**（不在本 patch，仓库 src/）：
+- `SkillManager` 构造注入 `mergeMarketSkillContent` 回调（保持零引擎依赖可单测）；
+  `mergeMarketWithMarketPackage` 在**安全扫描与原子交换之前**把融合结果写回暂存包
+  的 SKILL.md —— 下游全部走原升级路径，无需特判；
+- 融合失败：**不兜底覆盖**、升级中止、错误原文透传给用户（用户拍板「提示融合
+  失败，让用户再次操作」）；
+- `main.ts` 接线：经网关 `skills.proposals.mergeMarket` 调引擎，超时 6 分钟；
+- `SkillsManager.tsx`：点「更新」先弹确认弹窗（说明「更新的内容会和现有磁盘的
+  进行融合」），确认后才执行；`i18n` 新增 4 条中英文文案。
+
+**测试**：`skillManager.marketplaceOrigin.test.ts` 新增 S5 三用例（融合成功写回
+暂存包 / 融合失败不覆盖磁盘 / 未注入回调保持原行为），13 passed；引擎
+`market-merge.test.ts` + `rollback-chain.apply-hook.test.ts` 10 passed；客户端
+相关测试面 234 passed；客户端与引擎 tsc 均 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。算法 §4.7b 全链路（弹窗→融合→写回→
+revise 提案）至此闭环。

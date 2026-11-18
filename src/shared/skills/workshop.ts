@@ -27,6 +27,13 @@ export const SkillWorkshopIpcChannel = {
    * （如超窗口、无快照），渲染层直接展示。
    */
   Rollback: 'skillWorkshop:rollback',
+  /**
+   * 【2026-11-18 自进化 S5】市场更新融合。调用方传市场包里的 SKILL.md 全文，
+   * 引擎读本地磁盘版本做模型融合，返回融合后的全文（含 frontmatter）。
+   * 失败语义（用户拍板）：不写盘、不兜底、返回 error 由客户端弹「融合失败」，
+   * 用户可再次操作。
+   */
+  MergeMarket: 'skillWorkshop:mergeMarket',
   Evaluate: 'skillWorkshop:evaluate',
   RequestRevision: 'skillWorkshop:requestRevision',
   HistoryStatus: 'skillWorkshop:historyStatus',
@@ -207,6 +214,17 @@ export interface SkillProposalRollbackResult {
   reason?: string;
   restoredSequence?: number;
   targetSkillFile: string;
+}
+
+/**
+ * 【2026-11-18 自进化 S5】市场融合结果。ok = mergedContent（融合后 SKILL.md 全文，
+ * 引擎已剥围栏、frontmatter 三道闸过）；error = 融合失败原文（客户端直接弹）。
+ */
+export interface SkillProposalMergeMarketResult {
+  status: 'ok' | 'error';
+  mergedContent?: string;
+  error?: string;
+  revisedProposalId?: string;
 }
 
 export interface SkillProposalEvaluateResult {

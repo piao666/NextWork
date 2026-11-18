@@ -2197,7 +2197,31 @@ export class SkillManager {
   private skillCatalogSkillKeys: string[] = [];
   private skillCatalogIndexEntries: TurnSkillIndexEntry[] = [];
 
-  constructor(private getStore: () => SqliteStore) {
+  /**
+   * 【1118 自进化 S5】市场更新融合回调（main.ts 注入，经引擎网关
+   * skills.proposals.mergeMarket 跑模型融合）。
+   *
+   * 为什么注入而不直连 runtime adapter：SkillManager 要可单测（构造只收 store，
+   * market Origin 测试等全是零依赖起的）；融合属引擎能力，靠回调反转依赖。
+   * 返回 null = 融合不可用/失败——失败语义（用户拍板）：**不兜底覆盖**，调用方
+   * 直接向用户报「融合失败」，升级中止。
+   */
+  private mergeMarketSkillContent?: (
+    skillKey: string,
+    marketContent: string,
+  ) => Promise<{ mergedContent: string } | { error: string } | null>;
+
+  /** 融合失败原文（回调返回 error 时缓存，升级出口转给用户）。 */
+  private lastMergeMarketError: string | null = null;
+
+  constructor(
+    private getStore: () => SqliteStore,
+    mergeMarketSkillContent?: (
+      skillKey: string,
+      marketContent: string,
+    ) => Promise<{ mergedContent: string } | { error: string } | null>,
+  ) {
+    this.mergeMarketSkillContent = mergeMarketSkillContent;
     try {
       this.writeSkillCatalogEntries([]);
     } catch (error) {
@@ -3515,6 +3539,68 @@ export class SkillManager {
     }
   }
 
+  /**
+   * 【1118 自进化 S5】融合市场包与本地磁盘版本，成功则把融合结果写回**临时包内**
+   * 的 SKILL.md——下游（安全扫描、原子交换、用户配置恢复）全部走原升级路径，
+   * 无需任何特判。返回 'engine-not-merged' = 融合失败（error 已缓存），调用方中止升级。
+   *
+   * 融合语义（算法 §4.7b + 用户口述）：本地独有段（自进化改进）保留、市场新增段
+   * 并入、冲突段语义合并；引擎侧三道闸（非空/剥围栏/frontmatter 合法）不过即 error。
+   * 引擎还会顺手把该技能的 pending 提案 revise 到融合后基线（不影响这里的主流程）。
+   */
+  private async mergeMarketWithMarketPackage(
+    skillKey: string,
+    matchingSkillDir: string,
+  ): Promise<'engine-merged' | 'engine-not-merged' | 'merge-unavailable'> {
+    this.lastMergeMarketError = null;
+    const callback = this.mergeMarketSkillContent;
+    if (!callback) return 'merge-unavailable';
+    const marketSkillPath = path.join(matchingSkillDir, SKILL_FILE_NAME);
+    let marketContent: string;
+    try {
+      marketContent = fs.readFileSync(marketSkillPath, 'utf8');
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] cannot read market SKILL.md:', error);
+      // 市场包自身没 SKILL.md 属上游包坏——按融合失败处理（不静默覆盖）。
+      this.lastMergeMarketError = '市场包缺少 SKILL.md，无法融合';
+      return 'engine-not-merged';
+    }
+    let outcome: Awaited<ReturnType<typeof callback>>;
+    try {
+      outcome = await callback(skillKey, marketContent);
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] merge call threw:', error);
+      this.lastMergeMarketError = error instanceof Error ? error.message : String(error);
+      return 'engine-not-merged';
+    }
+    if (!outcome) {
+      // 回调侧网关不可用（引擎未起等）——用户拍板失败语义不含「静默跳过融合」，
+      // 但引擎没起来时升级本来也到不了运行态；按失败处理并带上可读原因。
+      this.lastMergeMarketError = '技能引擎未就绪，无法融合';
+      return 'engine-not-merged';
+    }
+    if ('error' in outcome) {
+      this.lastMergeMarketError = outcome.error;
+      console.warn('[SkillUpgrade][S5] merge failed:', outcome.error);
+      return 'engine-not-merged';
+    }
+    // 融合成功 → 替换临时包内 SKILL.md。写的是 mkdtemp 临时目录（本轮升级私有），
+    // 失败只可能是磁盘级问题，按融合失败出口处理，不碰用户磁盘上的现有技能。
+    try {
+      fs.writeFileSync(marketSkillPath, outcome.mergedContent, 'utf8');
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] cannot write merged SKILL.md into staged package:', error);
+      this.lastMergeMarketError = '融合结果写入临时包失败';
+      return 'engine-not-merged';
+    }
+    console.log(
+      '[SkillUpgrade][S5] market merge ok: skill=%s mergedBytes=%d',
+      skillKey,
+      Buffer.byteLength(outcome.mergedContent, 'utf8'),
+    );
+    return 'engine-merged';
+  }
+
   private async performUpgradeDownload(
     skillId: string,
     downloadUrl: string,
@@ -3620,6 +3706,25 @@ export class SkillManager {
       }
       console.log('[SkillUpgrade] staged package dir: %s v=%s {%s}',
         matchingSkillDir, readSkillDirVersionForLog(matchingSkillDir), describeSkillDirForLog(matchingSkillDir));
+
+      // 1118（自进化 S5）：市场更新融合——本地自进化改进不丢。
+      // 拦在安全扫描与落盘之前：融合失败按用户拍板「提示用户、可再次操作」，
+      // 不兜底覆盖（覆盖=丢自进化成果，正是 S5 要消灭的行为）。
+      // 注入未接线（老测试零依赖构造）时跳过融合走原路径，兼容存量行为。
+      if (this.mergeMarketSkillContent) {
+        const mergeOutcome = await this.mergeMarketWithMarketPackage(skillId, matchingSkillDir);
+        if (mergeOutcome === 'engine-not-merged') {
+          // 融合失败已在回调侧返回错误原文——这里转成升级失败出口。
+          cleanupPathSafely(cleanupPath);
+          cleanupPath = null;
+          return {
+            success: false,
+            // 兜底文案在英文表也缺这个 key（t() 落 key 原文），直接给中文兜底句——
+            // 与用户拍板的失败语义一致：「提示用户融合失败，让用户再次操作」。
+            error: this.lastMergeMarketError ?? '技能融合失败，请稍后重试',
+          };
+        }
+      }
 
       // Security scan
       let auditReport: SkillSecurityReport | null = null;

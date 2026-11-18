@@ -924,6 +924,28 @@ export const SkillsProposalRollbackResultSchema = closedObject({
   targetSkillFile: NonEmptyString,
 });
 
+/**
+ * 1118 (skill self-evolution S5): marketplace update merge. The client has
+ * downloaded the new market package and passes the market SKILL.md body; the
+ * gateway reads the local disk body itself (authoritative source) and runs a
+ * model merge. Pending proposals are revised to the merged baseline by the
+ * engine; the client only needs the merged body to continue its install path.
+ */
+export const SkillsProposalMergeMarketParamsSchema = closedObject({
+  agentId: Type.Optional(NonEmptyString),
+  skillKey: NonEmptyString,
+  marketContent: Type.String({ minLength: 1 }),
+});
+
+export const SkillsProposalMergeMarketResultSchema = closedObject({
+  status: Type.Union([Type.Literal("ok"), Type.Literal("error")]),
+  /** Merged SKILL.md body (ok only). Frontmatter-preserving, fence-stripped. */
+  mergedContent: Type.Optional(Type.String({ minLength: 1 })),
+  error: Type.Optional(Type.String()),
+  /** Set when a pending proposal was revised onto the merged baseline. */
+  revisedProposalId: Type.Optional(NonEmptyString),
+});
+
 /** Quarantine payload with optional optimistic-concurrency evidence. */
 export const SkillsProposalActionParamsSchema = closedObject({
   agentId: Type.Optional(NonEmptyString),
@@ -1509,6 +1531,8 @@ export type SkillsProposalDecisionParams = Static<typeof SkillsProposalDecisionP
 export type SkillsProposalActionParams = Static<typeof SkillsProposalActionParamsSchema>;
 export type SkillsProposalRollbackParams = Static<typeof SkillsProposalRollbackParamsSchema>;
 export type SkillsProposalRollbackResult = Static<typeof SkillsProposalRollbackResultSchema>;
+export type SkillsProposalMergeMarketParams = Static<typeof SkillsProposalMergeMarketParamsSchema>;
+export type SkillsProposalMergeMarketResult = Static<typeof SkillsProposalMergeMarketResultSchema>;
 export type SkillProposalEvaluation = Static<typeof SkillProposalEvaluationSchema>;
 export type SkillsProposalEvaluateParams = Static<typeof SkillsProposalEvaluateParamsSchema>;
 export type SkillsProposalEvaluateResult = Static<typeof SkillsProposalEvaluateResultSchema>;

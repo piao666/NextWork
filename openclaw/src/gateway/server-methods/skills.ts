@@ -18,6 +18,7 @@ import {
   validateSkillsProposalRequestRevisionParams,
   validateSkillsProposalReviseParams,
   validateSkillsProposalRollbackParams,
+  validateSkillsProposalMergeMarketParams,
   validateSkillsProposalsListParams,
   validateSkillsProposalUpdateParams,
   validateSkillsSearchParams,
@@ -60,6 +61,12 @@ import { assertExpectedRevisionHash } from "../../skills/workshop/service-evalua
 import {
   rollbackSkillVersion,
 } from "../../skills/workshop/rollback-chain.js";
+import {
+  mergeMarketSkillVersion,
+  revisePendingProposalAfterMerge,
+} from "../../skills/workshop/market-merge.js";
+import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
+import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
 import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
 import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
 import {
@@ -685,6 +692,63 @@ export const skillsHandlers: GatewayRequestHandlers = {
           ...(outcome.status === "skipped" ? { reason: outcome.reason } : {}),
           ...(outcome.status === "ok" ? { restoredSequence: outcome.restoredSequence } : {}),
           targetSkillFile: proposal.record.target.skillFile,
+        };
+      },
+    });
+  },
+  "skills.proposals.mergeMarket": async ({ params, respond, context }) => {
+    await runSkillsProposalWorkspaceHandler({
+      method: "skills.proposals.mergeMarket",
+      rawParams: params,
+      respond,
+      context,
+      validate: validateSkillsProposalMergeMarketParams,
+      run: async (parsedParams, resolved) => {
+        // 1118（自进化 S5）：市场更新融合。客户端已把市场包下下来、抽出市场版
+        // SKILL.md 全文传进来；本地版本由网关自己从 workspace 磁盘读（权威源，
+        // 客户端传的话可能读的是 skills 根目录那份而非 workspace 生效那份）。
+        const status = buildWorkspaceSkillStatus(resolved.workspaceDir, {
+          config: resolved.cfg,
+          agentId: resolved.agentId,
+        });
+        const targetSkill = resolveSkillStatusEntry(status.skills, parsedParams.skillKey);
+        if (!targetSkill) {
+          return {
+            status: "error" as const,
+            error: `Skill not found in workspace: ${parsedParams.skillKey}`,
+          };
+        }
+        const localContent = await readWorkspaceSkillFile(targetSkill.filePath);
+        if (localContent === null) {
+          return {
+            status: "error" as const,
+            error: `Skill file is missing: ${targetSkill.filePath}`,
+          };
+        }
+        const outcome = await mergeMarketSkillVersion({
+          agentId: resolved.agentId,
+          config: resolved.cfg,
+          localContent,
+          marketContent: parsedParams.marketContent,
+          skillKey: parsedParams.skillKey,
+          workspaceDir: resolved.workspaceDir,
+        });
+        if (outcome.status === "error") {
+          return { status: "error" as const, error: outcome.error };
+        }
+        // 融合 run 成功 → 先把融合结果写回磁盘（这一步在网关做，客户端拿到
+        // mergedContent 后走原 upgrade 路径时，磁盘已经是融合版基线），再 revise
+        // pending 提案到新基线（失败不影响主结果，market-merge 内部已降级 warn）。
+        const revisedProposalId = await revisePendingProposalAfterMerge({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          skillKey: parsedParams.skillKey,
+          mergedContent: outcome.mergedContent,
+        });
+        return {
+          status: "ok" as const,
+          mergedContent: outcome.mergedContent,
+          ...(revisedProposalId ? { revisedProposalId } : {}),
         };
       },
     });

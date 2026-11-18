@@ -109,6 +109,8 @@ export const AgentSkillProtocolSchemas = {
   SkillsProposalActionParams: agentsModelsSkills.SkillsProposalActionParamsSchema,
   SkillsProposalRollbackParams: agentsModelsSkills.SkillsProposalRollbackParamsSchema,
   SkillsProposalRollbackResult: agentsModelsSkills.SkillsProposalRollbackResultSchema,
+  SkillsProposalMergeMarketParams: agentsModelsSkills.SkillsProposalMergeMarketParamsSchema,
+  SkillsProposalMergeMarketResult: agentsModelsSkills.SkillsProposalMergeMarketResultSchema,
   SkillsProposalApplyResult: agentsModelsSkills.SkillsProposalApplyResultSchema,
   SkillsProposalRecordResult: agentsModelsSkills.SkillsProposalRecordResultSchema,
   SkillsSecurityVerdictsParams: agentsModelsSkills.SkillsSecurityVerdictsParamsSchema,
