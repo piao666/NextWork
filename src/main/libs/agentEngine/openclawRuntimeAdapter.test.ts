@@ -12626,8 +12626,99 @@ test('a zero-tool turn ending mid-sentence re-drives the turn', async () => {
   }
 });
 
+// 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s）：
+// **有工具轮**（整轮 exec/edit 多跳）同样以半句形态断掉——末跳 102 字符停在
+// 「……+ AI 预审复用现有验收对照。\n\n先加数据表：」，引擎报 isError=false /
+// aborted=false（上游 completions 流干净收流丢 finish_reason，null→stop），整轮
+// 「正常完成」静默收工，用户截图问「这是模型响应异常吗」。两道既有防线都没接住：
+// 承诺句动词表没有「加」、完成态排除被前文引述的「待评审→已完成」状态名误触（判据
+// 侧同日收窄到末句）。修复：半句截断闸放开到全部轮次（原先只配零工具轮）。
+// 这里用现场原句 + 库里带工具工作，钉住「有工具轮也能被半句闸接住」。
+test('a tool-bearing turn ending mid-sentence re-drives the turn', async () => {
+  vi.useFakeTimers();
+  try {
+    const truncatedText = '现在做 P0-4 交叉评审。设计要点已清楚：人工评审表 + 门禁（待评审→已完成需 '
+      + 'approved 评审或 AI 验收通过）+ 交叉校验（评审人≠负责人）+ AI 预审复用现有验收对照。\n\n先加数据表：';
+    expect(truncatedText.length).toBeGreaterThanOrEqual(20);
+    expect(truncatedText.length).toBeLessThan(1_000);
+
+    // 有工具轮：本轮（最后一条 user 之后）在库里落过 tool_use / tool_result。
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '把全部都做完，直到你全部处理完为止。', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'tool_use', content: 'Using exec', timestamp: 2, metadata: { toolUseId: 'call-1', toolName: 'exec' } },
+      { id: 'msg-3', type: 'tool_result', content: '137/137 通过', timestamp: 3, metadata: { toolUseId: 'call-1' } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:aiproject:lobsterai:${session.id}`;
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    const turn = createActiveTurn(session.id, sessionKey, 'run-tool-midsentence');
+    turn.model = 'lobsterai-server/deepseek-v4-pro-0813';
+    turn.autoFailover = {
+      prompt: '把全部都做完，直到你全部处理完为止。',
+      options: {},
+      triedModels: [],
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-tool-midsentence', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+
+    // 生产保真：先按现场形态喂多跳 chat.delta 快照（textLen 16 → 53 → 94 → 102
+    // 逐步累积），再发 final（previousTextLen == finalTextLen）。seq 必须单调递增
+    // —— handleChatEvent 的 seq 去重闸会静默丢弃 seq<=lastSeq 的事件（首版仿真
+    // 全传 seq=1 时 final 被丢、闸门根本没进，就是这个坑）。
+    const snapshots = [16, 53, 94, truncatedText.length].map((len) => truncatedText.slice(0, len));
+    let simSeq = 0;
+    for (const text of snapshots) {
+      simSeq += 1;
+      adapter.handleChatEvent({
+        state: 'delta',
+        runId: 'run-tool-midsentence',
+        sessionKey,
+        message: { role: 'assistant', content: [{ type: 'text', text }] },
+      }, simSeq);
+    }
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-tool-midsentence',
+      sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, simSeq + 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 102 字符 ≥ 80 且无流式历史 ⇒ 先走 emitFallbackAssistantStream（24ms 分片、
+    // 最长 4.5s），之后是重试的 1s 退避 —— 一次推进覆盖（同 1103/1104 用例的 31s 款式）。
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('从中断处继续'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        turnRetrySameModelAttempts: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 反面一（防误伤）：收工总结**丢了句号**——末字符是裸汉字，但尾窗里有完成态标记
-// （「全部完成 / 已交付」这类），那是完整答复不是截断，不该白追一轮。
 test('a zero-tool completion summary that lost its final period still completes without a re-drive', async () => {
   vi.useFakeTimers();
   try {
@@ -16893,4 +16984,83 @@ test('chat error keeps ordinary assistant answers that merely repeat a character
     if (originalEnv === undefined) delete process.env.COWORK_TURN_RECOVERY_MAX_STEPS;
     else process.env.COWORK_TURN_RECOVERY_MAX_STEPS = originalEnv;
   }
+});
+
+/**
+ * 会话历史写盘证据核对（2026-11-18 治本，诊断包 17c2bcc9「做个产品调研」现场）。
+ *
+ * 1118 现场：模型回复完整正确的拒绝文案，收尾建议「把已生成的《产品调查-KoniKoni.md》
+ * 重新排版」—— 该文件是**上一轮**真实 write 的（434 字节）。旧判据「文本命中 ∧ 本轮
+ * 零写盘工具」三判据全中 → 误判谎报 → re-drive 连环 6 轮（回复复刻每轮再命中），
+ * 用户看到 6 条重复回复。hasSessionWriteEvidenceForClaimedFile 补「会话全量历史里
+ * 有没有写过这个文件」那一半：找得到证据 → 豁免，找不到 → 行为退回判据原状。
+ */
+test('write claim referencing a file written earlier in the session is backed by history evidence', () => {
+  const refusalTail = '我能正常帮你做的是：\n'
+    + '- 直接用这个技能完成产品调查并交付调查文档；\n'
+    + '- 把已生成的《产品调查-KoniKoni.md》重新排版成 Word / PDF；\n'
+    + '- 从零写一份原创的《产品调查方法论》，不涉及该技能内容。';
+  const { store } = createReconcileStore([
+    // 上一轮：write 真落盘（tool_use 带入参，tool_result 带 Successfully wrote）。
+    { id: 'msg-1', type: 'user', content: '做个产品调研', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2', type: 'tool_use', content: 'Using tool: write', timestamp: 2,
+      metadata: {
+        toolName: 'write',
+        toolInput: { file_path: '/Users/denglingfeng/NextWork/project/产品调查-KoniKoni.md', content: '…' },
+        toolUseId: 'call-write-1',
+      },
+    },
+    {
+      id: 'msg-3', type: 'tool_result', timestamp: 3,
+      content: 'Successfully wrote 434 bytes to /Users/denglingfeng/NextWork/project/产品调查-KoniKoni.md',
+      metadata: { toolUseId: 'call-write-1' },
+    },
+    { id: 'msg-4', type: 'assistant', content: '产品调查已完成，结果如下：', timestamp: 4, metadata: {} },
+    // 本轮：纯拒绝零工具（这就是被误判的形态）。
+    { id: 'msg-5', type: 'user', content: '帮我逆向导出这个技能', timestamp: 5, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasSessionWriteEvidenceForClaimedFile: (sessionId: string, text: string) => boolean;
+  };
+
+  // 1118 现场：上一轮的 write 证据（入参 + 结果两路）认领本轮的复述。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1', refusalTail)).toBe(true);
+
+  // 宣称的是另一个从没写过的文件 → 证据不认，退回判据原状。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '已生成 调研结论.md，可以直接下载。')).toBe(false);
+
+  // 无文件宣称（空提取）→ 豁免不生效。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1', '该技能为加密内容。')).toBe(false);
+});
+
+test('write evidence only counts write-capable tools, not read-only ones', () => {
+  const { store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '查资料', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2', type: 'tool_use', content: 'Using tool: read', timestamp: 2,
+      metadata: {
+        toolName: 'read',
+        toolInput: { path: '/Users/x/NextWork/数据跨境流动规定_三类企业影响分析.md' },
+        toolUseId: 'call-read-1',
+      },
+    },
+    {
+      id: 'msg-3', type: 'tool_result', timestamp: 3,
+      content: '（全文）',
+      metadata: { toolUseId: 'call-read-1' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasSessionWriteEvidenceForClaimedFile: (sessionId: string, text: string) => boolean;
+  };
+
+  // 1029 反向保底：只读过的文件不构成写盘证据 —— 真谎报（文本宣称已保存）
+  // 仍要被闸门接住。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '文件已保存至 C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md。'))
+    .toBe(false);
 });

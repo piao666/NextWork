@@ -234,6 +234,7 @@ import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrac
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  extractUnbackedWriteClaimFileNames,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
@@ -4699,14 +4700,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private static readonly ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS = 1_000;
   /**
-   * 「半句截断」防线的零工具轮最小可见文本长度（2026-11-04 客户机 pleec 现场新增）：
-   * 见 coworkTurnRecovery 的 looksLikeMidSentenceTruncation。现场两轮是 91 / 27 字符；
-   * 下限取 20 —— 「可以」「好的，收到」这类无句读的短答复都不到 20 字，不该白追一轮，
+   * 「半句截断」防线的最小可见文本长度（2026-11-04 客户机 pleec 现场新增；2026-11-18
+   * 起不再限定零工具轮，见调用点注释）：见 coworkTurnRecovery 的
+   * looksLikeMidSentenceTruncation。现场两轮是 91 / 27 字符；下限取 20 ——
+   * 「可以」「好的，收到」这类无句读的短答复都不到 20 字，不该白追一轮，
    * 而真被掐断的半句再短也几乎不会低于这个数（13:14 现场那句只剩 27 字符仍过线）。
-   * 与 ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS 一样，宁可漏判少追一轮，不可给完整
-   * 短答复白追一轮。
+   * 宁可漏判少追一轮，不可给完整短答复白追一轮。
    */
-  private static readonly ZERO_TOOL_MID_SENTENCE_MIN_CHARS = 20;
+  private static readonly MID_SENTENCE_TRUNCATION_MIN_CHARS = 20;
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
@@ -5527,6 +5528,58 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         ? metadata.toolName.trim().toLowerCase()
         : '';
       if (toolName && DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 文本宣称落盘的文件，在本会话**此前**的工具调用里有没有真实写盘证据
+   *（2026-11-18 治本，诊断包 17c2bcc9）。
+   *
+   * hasTurnDiskWriteCapableToolCall 只看**本轮**（上一条 user 之后），它防的是
+   * 「本轮零写盘工具却宣称已保存」；但纯拒绝/纯问答轮本来就不需要写盘 —— 文本里
+   * 复述**上一轮写过的文件**（「把已生成的《X.md》重新排版」）时它是 false，闸门
+   * 于是判「谎报」并连环 re-drive（现场 6 条重复回复、6 步预算烧尽）。这道核对补上
+   * 缺的那半：拿 extractUnbackedWriteClaimFileNames 提取的 basename，去会话**全量**
+   * 历史里找写盘工具的证据。
+   *
+   * 证据两路（都只认 DISK_WRITE_CAPABLE_TOOL_NAMES 的调用，搜索/读取类不算）：
+   *   ① tool_use 的 toolInput（write 的 file_path、bash 命令行里的重定向路径）；
+   *   ② 同一 toolUseId 的 tool_result 正文（「Successfully wrote N bytes to /path」）。
+   * tool_result 消息不带 toolName（只有 toolUseId），所以先建 id → 正文映射再关联。
+   *
+   * 误伤方向与既有取舍一致：多认一份证据 = 少追一轮（最坏退化成「谎报没被接住」
+   * 的旧行为）；认不出证据 = 维持原判。1029 真谎报现场（全轮只有 web_search /
+   * web_fetch、文件从没写过）在全量历史里同样找不到证据，不受影响。
+   */
+  private hasSessionWriteEvidenceForClaimedFile(sessionId: string, visibleText: string): boolean {
+    const claimedNames = extractUnbackedWriteClaimFileNames(visibleText);
+    if (!claimedNames.length) return false;
+    const session = this.store.getSession(sessionId);
+    if (!session) return false;
+
+    const resultTextByToolUseId = new Map<string, string>();
+    for (const message of session.messages) {
+      if (!isRecord(message) || message.type !== 'tool_result') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      const toolUseId = typeof metadata.toolUseId === 'string' ? metadata.toolUseId.trim() : '';
+      if (toolUseId && typeof message.content === 'string') {
+        resultTextByToolUseId.set(toolUseId, message.content);
+      }
+    }
+
+    for (const message of session.messages) {
+      if (!isRecord(message) || message.type !== 'tool_use') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      const toolName = typeof metadata.toolName === 'string'
+        ? metadata.toolName.trim().toLowerCase()
+        : '';
+      if (!toolName || !DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName)) continue;
+      const toolUseId = typeof metadata.toolUseId === 'string' ? metadata.toolUseId.trim() : '';
+      const evidence = `${JSON.stringify(metadata.toolInput ?? {})}\n${
+        resultTextByToolUseId.get(toolUseId) ?? ''
+      }`.toLowerCase();
+      if (claimedNames.some(name => evidence.includes(name))) return true;
     }
     return false;
   }
@@ -19964,15 +20017,25 @@ this.logAssistantModelLabel(
     // 无错误文本，上游流中途断流却干净收流（token proxy 记
     // late_completion_after_downstream_close），整轮以「正常完成」静默收工。用户看到
     // 「聊着聊着不说话了 / 任务结束了」。判据、误伤闸与取舍见
-    // coworkTurnRecovery 的 looksLikeMidSentenceTruncation —— 只配零工具轮（有工具
-    // 的轮已有 1022/1029 两道防线管，别把判据叠上去自找误伤），重发走的还是
+    // coworkTurnRecovery 的 looksLikeMidSentenceTruncation，重发走的还是
     // buildTurnRecoveryPrompt 的「从中断处继续」。
+    //
+    // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s
+    // 正常收工）：**有工具轮**（整轮 exec/edit 多跳）同样以这个形态断掉 —— 末跳可见
+    // 文本 102 字符停在「……+ AI 预审复用现有验收对照。\n\n先加数据表：」，引擎报
+    // isError=false / aborted=false（上游 completions 流干净收流丢 finish_reason，
+    // null→stop），「正常完成」静默收工，用户截图问「这是模型响应异常吗」。
+    // 当初把这道闸写成只配零工具轮，理由是「有工具的轮已有 1022/1029 两道防线管」
+    // —— 这个现场把该假设打穿：承诺句判词表没有「加」这个动词（「先加数据表：」
+    // 不命中），完成态排除又被前文引述的「待评审→已完成」状态名误触（同日在
+    // looksLikeMidSentenceTruncation 收窄到末句）。半句截断看的是**末字符**，与
+    // 本轮有没有工具工作无关 —— 闸门放开到全部轮次，误伤防线仍是那三道窄闸
+    // （完成态标记在末句 / 倒计时提醒句 / 合法收尾字符）。
     if (
       !turn.stopRequested
       && !turn.planMode
-      && !this.hasTurnToolWork(sessionId, turn)
       && visibleFinalTextForDecision.trim().length
-        >= OpenClawRuntimeAdapter.ZERO_TOOL_MID_SENTENCE_MIN_CHARS
+        >= OpenClawRuntimeAdapter.MID_SENTENCE_TRUNCATION_MIN_CHARS
       && looksLikeMidSentenceTruncation(visibleFinalTextForDecision)
     ) {
       if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
@@ -20002,21 +20065,41 @@ this.logAssistantModelLabel(
     //
     // 与：文本命中 ∧ 本轮**零**具备写盘能力的工具调用。两个条件缺一不可 —— 只看文本
     // 会误伤「上一轮写的文件、这一轮复述路径」的正常收尾（那是最常见的形态）。
+    //
+    // 2026-11-18 补第三把钥匙（诊断包 17c2bcc9，「做个产品调研」会话）：上面那句预言
+    // 成真了 —— 模型回复完整正确的拒绝文案，收尾建议「把已生成的《产品调查-KoniKoni.md》
+    // 重新排版」（该文件上一轮真实 write 过、434 字节），本轮纯拒绝零工具 → 三判据全中
+    // → 误判谎报 → re-drive；回复复刻 → 每轮再命中 → 6 步预算烧尽、用户看到 6 条重复
+    // 回复。补法 = 宣称的文件在**会话全量历史**里有写盘工具证据（入参/结果）时不算
+    // 谎报（hasSessionWriteEvidenceForClaimedFile）。1029 真谎报现场全历史零写盘工具，
+    // 不受影响。
     if (
       !turn.stopRequested
       && looksLikeUnbackedFileWriteClaim(visibleFinalTextForDecision)
       && !this.hasTurnDiskWriteCapableToolCall(sessionId)
     ) {
-      if (this.maybeAutoRetryTurn(sessionId, turn, { unbackedFileWriteClaim: true })) {
+      // 2026-11-18 豁免出口（诊断包 17c2bcc9）：宣称的文件在本会话此前确实写过
+      //（上一轮的 write/exec 证据还在库里）—— 复述既有产物不是谎报，按正常收工放行。
+      // 留痕与 maybeAutoRetryTurn 的 notRetrying 同款纪律：别让「为什么没自愈」
+      // 只能靠「日志里没有 X」反推。
+      if (this.hasSessionWriteEvidenceForClaimedFile(sessionId, visibleFinalTextForDecision)) {
+        console.debug(
+          '[OpenClawRuntime] a write claim matches a file written earlier in this session; '
+          + 'completing the turn as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+      } else if (this.maybeAutoRetryTurn(sessionId, turn, { unbackedFileWriteClaim: true })) {
         return;
+      } else {
+        console.warn(
+          '[OpenClawRuntime] a turn claimed a file was written but no disk-write tool ran in it; '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+        );
       }
-      console.warn(
-        '[OpenClawRuntime] a turn claimed a file was written but no disk-write tool ran in it; '
-        + 'completing it as-is.',
-        `sessionId=${sessionId}`,
-        `runId=${payload.runId ?? turn.runId}`,
-        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
-      );
     }
 
     this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId);

@@ -617,11 +617,39 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
  * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
  * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  */
+/**
+ * 剥掉 buildTurnRecoveryPrompt 自己此前包过的壳（2026-11-18 治本）。
+ *
+ * 嵌套的成因是一条链：re-drive 用 recoveryPrompt 调 runTurn → runTurn 把**传入的
+ * prompt**（此时已是包过壳的恢复语）存进新 turn 的 autoFailover.prompt → 该 turn 再
+ * 失败时 buildTurnRecoveryPrompt 又把它当「原始任务」再包一层。诊断包 17c2bcc9 现场：
+ * 重发 prompt 29 → 101 → 173 → 245 字符，每层都是同一句「系统提示：……原始任务要求
+ * 如下：」，四层嵌套全是自产自销的水字。
+ *
+ * 剥法：文本以本模块的头部句开头时，找到**第一个**「原始任务要求如下：」标记、取其
+ * 后面的内容，循环到不再以头部句开头。真正的用户原文极少以这句系统措辞开头；即便
+ * 用户刻意粘贴了我们的恢复语，剥掉后语义不损（剩下的就是任务本体）。找不到标记
+ * （形态残缺）时原样返回 —— 宁可多包一层，不猜内容。
+ */
+const TURN_RECOVERY_PROMPT_HEADER =
+  '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。';
+const TURN_RECOVERY_ORIGINAL_MARKER = '原始任务要求如下：';
+
+function stripTurnRecoveryPromptWrappers(originalPrompt: string): string {
+  let text = originalPrompt?.trim() ?? '';
+  while (text.startsWith(TURN_RECOVERY_PROMPT_HEADER)) {
+    const markerIdx = text.indexOf(TURN_RECOVERY_ORIGINAL_MARKER);
+    if (markerIdx < 0) break;
+    text = text.slice(markerIdx + TURN_RECOVERY_ORIGINAL_MARKER.length).trim();
+  }
+  return text;
+}
+
 export function buildTurnRecoveryPrompt(
   originalPrompt: string,
   context?: TurnRecoveryPromptContext,
 ): string {
-  const trimmed = originalPrompt?.trim();
+  const trimmed = stripTurnRecoveryPromptWrappers(originalPrompt);
   const loopHint = context?.identicalToolCallLoop
     ? [
       `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
@@ -755,8 +783,13 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
  * 完整答案极少停在半句：句读（。！？…）、封口（括号/引号/书名号）、markdown 结构
  * （围栏 / 表格竖线 / 强调星号）都是「合法收尾」；反之，停在裸汉字 / 裸字母 / 数字 /
  * 破折号上，几乎只有「流被掐断」一种解释。配套两道误伤闸：
- *   1. 尾窗出现完成态标记（同承诺句排除表的口径）→ 是收工总结丢了句号，不算截断；
- *   2. 可见文本长度下限由调用点（ZERO_TOOL_MID_SENTENCE_MIN_CHARS）把守 ——
+ *   1. **末句**出现完成态标记（同承诺句排除表的口径）→ 是收工总结丢了句号，不算
+ *      截断。原先扫整个尾窗，2026-11-18（客户机 cmz1990，会话 e2d2ba58）被现场打穿：
+ *      有工具轮停在「……门禁（待评审→已完成需 approved 评审）+ AI 预审复用现有验收
+ *      对照。\n\n先加数据表：」——「已完成」是**引述的状态名**、落在前文句子里，而末句
+ *      是承诺残片；尾窗全文一扫就把这个截断形态放走了。「丢了句号的收工总结」那种
+ *      形态的标记必然在末句，所以排除范围收到末句即可；
+ *   2. 可见文本长度下限由调用点（MID_SENTENCE_TRUNCATION_MIN_CHARS）把守 ——
  *      「可以」「好的」这类无句读短答复不该白追一轮。
  * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
  */
@@ -767,6 +800,11 @@ const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
 /** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
 const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
+/**
+ * 句界切分 —— 与 DEFERRED_PROMISE_SENTENCE_SPLIT 同口径，供完成态排除取「末句」。
+ * 刻意与承诺句那套保持一致（`，``：`不算句界），两处口径漂移只会让排查更难。
+ */
+const MID_SENTENCE_TRUNCATION_SENTENCE_SPLIT = /[。！？\n；]/;
 /**
  * 倒计时提醒句 —— 第三道误伤闸（2026-11-06 客户机 3232「比赛助手」现场，会话
  * 3feff769，kimi-k3）。
@@ -794,8 +832,12 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
-  if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(tail)) return false;
   if (MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS.test(tail)) return false;
+  // 完成态排除只看**末句**（2026-11-18 收窄）：标记埋在前文句子里（引述状态名/
+  // 转述别人「已完成」）而末句还在继续时，收工总结的解释不成立。取末句=最后一个
+  // 句界之后的内容；末句为空串（正文收在句读上）时标记测试自然不命中，行为不变。
+  const lastSentence = tail.split(MID_SENTENCE_TRUNCATION_SENTENCE_SPLIT).pop() ?? '';
+  if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(lastSentence)) return false;
   return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
 }
 
@@ -847,4 +889,44 @@ export function looksLikeUnbackedFileWriteClaim(text: string): boolean {
   if (!tail) return false;
   if (!UNBACKED_WRITE_CLAIM_VERB.test(tail)) return false;
   return UNBACKED_WRITE_CLAIM_TARGET.test(tail);
+}
+
+/**
+ * 提取「谎称落盘」判据同源尾窗里被宣称的文件名（basename，小写归一）（2026-11-18 治本）。
+ *
+ * 1118 现场（诊断包 17c2bcc9，Mac 客户机 denglingfeng）：用户要求逆向导出加密技能，
+ * 模型每轮都回复**完整正确**的拒绝文案，收尾替代建议带「把已生成的《产品调查
+ * -KoniKoni.md》重新排版成 Word / PDF」—— 该文件是**上一轮**真实 write 出来的
+ * （tool_result「Successfully wrote 434 bytes to /Users/.../产品调查-KoniKoni.md」）。
+ * 但三判据全中：①「已生成」命中动词表裸形态；② .md 命中具体文件；③本轮零写盘
+ * 工具（纯拒绝轮本来就不需要写盘）→ 误判「谎称落盘」→ re-drive；模型回复复刻 →
+ * 每轮再命中 → 6 步预算烧尽，用户看到 6 条重复回复。判据注释里预言的误伤形态
+ * （「上一轮写的文件、这一轮复述位置」）首次真实现。
+ *
+ * 治本配套：调用方拿这里的 basename 去会话历史里找**写盘工具的真实证据**（入参
+ * 路径 / 结果正文），找得到就不算谎报（见 adapter 的
+ * hasSessionWriteEvidenceForClaimedFile）。提取失败返回空数组 —— 豁免不生效，
+ * 行为退回判据原状，方向与既有取舍一致（谎报漏判 = 少追一轮，比误判白追安全）。
+ *
+ * 与 UNBACKED_WRITE_CLAIM_TARGET 的分工：那边只要「存在一个命中」就够（布尔闸），
+ * 所以盘符分支只匹配 `C:\` 两个字符；这边要拿到**完整 token** 再切 basename，
+ * 自带一条全局正则（排除书名号/引号/空白），不动原判据一个字。
+ */
+const UNBACKED_WRITE_CLAIM_FILE_TOKEN =
+  /[^\s'"`，。；、）)）<>《》]*\.(?:md|markdown|txt|xlsx?|docx?|pptx?|pdf|csv|json|html?|png|jpe?g|zip)\b/gi;
+const UNBACKED_WRITE_CLAIM_TOKEN_TRIM =
+  /^[\s"'`《》「」『』（）()]+|[\s"'`《》「」『』（）()]+$/g;
+
+export function extractUnbackedWriteClaimFileNames(text: string): string[] {
+  const tail = text.trimEnd().slice(-UNBACKED_WRITE_CLAIM_TAIL_WINDOW);
+  if (!tail) return [];
+  const names = new Set<string>();
+  for (const token of tail.match(UNBACKED_WRITE_CLAIM_FILE_TOKEN) ?? []) {
+    const cleaned = token.replace(UNBACKED_WRITE_CLAIM_TOKEN_TRIM, '');
+    if (!cleaned || !cleaned.includes('.')) continue;
+    const slashIdx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+    const basename = (slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned).toLowerCase();
+    if (basename.includes('.')) names.add(basename);
+  }
+  return [...names];
 }

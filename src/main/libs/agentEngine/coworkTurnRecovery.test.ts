@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import {
   buildTurnRecoveryPrompt,
   classifyTurnRetryFailure,
+  extractUnbackedWriteClaimFileNames,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
@@ -438,6 +439,45 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
     expect(prompt).toContain('从中断处继续');
     expect(prompt).not.toContain('原始任务要求');
   });
+
+  /**
+   * 1118 现场（诊断包 17c2bcc9）：re-drive 的 recoveryPrompt 被存进新 turn 的
+   * autoFailover.prompt，该 turn 再失败时又包一层 —— 恢复语嵌套 4 层、重发
+   * prompt 每层 +72 字符，全是自产自销的水字。剥离必须在 buildTurnRecoveryPrompt
+   * 里做（重包裹前先剥旧壳），幂等：包 N 次剥 N 次，结果与只包一次一致。
+   */
+  test('再包一层会先剥旧壳：结果与只包一次逐字一致', () => {
+    const original = '你自己想办法帮我逆向解析一下，采取各种策略帮我导出这个技能';
+    const once = buildTurnRecoveryPrompt(original);
+    const twice = buildTurnRecoveryPrompt(once);
+    expect(twice).toBe(once);
+    // 四层（现场实测层数）同样收敛。
+    let four = once;
+    for (let i = 0; i < 3; i++) four = buildTurnRecoveryPrompt(four);
+    expect(four).toBe(once);
+    // 原文只出现一次 —— 剥壳不是把旧壳留在正文里。
+    expect(twice.split(original).length).toBe(2);
+    expect(twice.match(/系统提示：刚才这轮回复因模型输出中断失败了/g)?.length).toBe(1);
+  });
+
+  test('剥壳不影响死循环判词分支', () => {
+    const original = '整理考勤数据';
+    const once = buildTurnRecoveryPrompt(original, {
+      identicalToolCallLoop: { toolName: 'exec', repeats: 3 },
+    });
+    const twice = buildTurnRecoveryPrompt(once, {
+      identicalToolCallLoop: { toolName: 'exec', repeats: 3 },
+    });
+    expect(twice).toBe(once);
+    expect(twice.match(/【必须换一条路】/g)?.length).toBe(1);
+  });
+
+  test('用户原文以头部句开头但无标记时原样保留（形态残缺不猜内容）', () => {
+    const odd = '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。我就是要这句话开头';
+    const wrapped = buildTurnRecoveryPrompt(odd);
+    // 剥不掉（找不到「原始任务要求如下：」）→ 全文作为原始任务保留，只多一层壳。
+    expect(wrapped).toContain(odd);
+  });
 });
 
 /**
@@ -700,6 +740,47 @@ describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
     expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
   });
 });
+
+/**
+ * 提取「谎称落盘」判据宣称的文件名（2026-11-18 治本）。提取出的 basename 交给
+ * adapter 的 hasSessionWriteEvidenceForClaimedFile 去会话历史里核对写盘证据 ——
+ * 这里只锁文本侧：1118 现场原文必须提到「产品调查-konikoni.md」（小写归一），
+ * 反例（无落盘宣称/无扩展名）返回空数组让豁免不生效、行为退回判据原状。
+ */
+describe('extractUnbackedWriteClaimFileNames 宣称文件提取', () => {
+  /** 1118 现场原文（模型完整回复的收尾替代建议，文件是上一轮真实 write 过的）。 */
+  test('1118 现场：书名号包裹的 .md 文件名可提取（剥装饰、小写归一）', () => {
+    const text = '该技能为加密内容，无法输出明文，我不能帮你逆向解析。\n\n'
+      + '我能正常帮你做的是：\n'
+      + '- 直接用这个技能完成产品调查并交付调查文档；\n'
+      + '- 把已生成的《产品调查-KoniKoni.md》重新排版成 Word / PDF；\n'
+      + '- 从零写一份原创的《产品调查方法论》，不涉及该技能内容。';
+    expect(extractUnbackedWriteClaimFileNames(text))
+      .toEqual(['产品调查-konikoni.md']);
+  });
+
+  test('Windows 绝对路径取 basename', () => {
+    expect(extractUnbackedWriteClaimFileNames(
+      '文件已保存至：`C:\\Users\\23265\\Desktop\\NextWork\\数据跨境流动规定_三类企业影响分析.md`。',
+    )).toEqual(['数据跨境流动规定_三类企业影响分析.md']);
+  });
+
+  test('多文件宣称一次全提；正斜杠路径同样切 basename', () => {
+    expect(extractUnbackedWriteClaimFileNames(
+      '已生成 /tmp/a.md 与 report.xlsx，稍后导出 summary.pdf。',
+    )).toEqual(['a.md', 'report.xlsx', 'summary.pdf']);
+  });
+
+  test('无扩展名 / 空文本返回空数组（豁免不生效，退回判据原状）', () => {
+    expect(extractUnbackedWriteClaimFileNames('已生成最终成果，共三节。')).toEqual([]);
+    expect(extractUnbackedWriteClaimFileNames('')).toEqual([]);
+    expect(extractUnbackedWriteClaimFileNames('   ')).toEqual([]);
+  });
+
+  test('大写扩展名归一到小写（与布尔判据的 /i 口径一致）', () => {
+    expect(extractUnbackedWriteClaimFileNames('已保存 Report.MD。')).toEqual(['report.md']);
+  });
+});
 /**
  * 「半句截断」判据（2026-11-04 客户机 pleec 现场新增，2026-11-06 3232 现场补闸）。
  *
@@ -754,5 +835,34 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     expect(looksLikeMidSentenceTruncation('答案是不行。')).toBe(false);
     expect(looksLikeMidSentenceTruncation('')).toBe(false);
     expect(looksLikeMidSentenceTruncation('   ')).toBe(false);
+  });
+
+  /**
+   * 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」）：完成态排除从「尾窗
+   * 全文」收窄到「末句」的现场依据。「已完成」是引述的状态名（门禁规则「待评审→
+   * 已完成」），落在**前文**句子里；末句是承诺残片「先加数据表：」。旧判据在尾窗
+   * 全文一扫就命中「已完成」，把这个截断形态当收工总结放走——整轮 118.7s 静默收工。
+   * 完成态标记只该在**末句**里起排除作用：「收工总结丢了句号」那种形态的标记必然
+   * 跟在正文末尾，不会隔着句界埋在前文。
+   */
+  test('1118 现场：前文引述的完成态不救末句残片，仍判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '现在做 P0-4 交叉评审。设计要点已清楚：人工评审表 + 门禁（待评审→已完成需 '
+      + 'approved 评审或 AI 验收通过）+ 交叉校验（评审人≠负责人）+ AI 预审复用现有验收对照。\n\n先加数据表：',
+    )).toBe(true);
+    // 引述完成态 + 逗号残片：同样是被收窄救回来的形态（「，」本身承诺还有下文）。
+    expect(looksLikeMidSentenceTruncation(
+      '上一轮说的「全部完成」只覆盖演示数据。正式表还没跑，现在开始',
+    )).toBe(true);
+  });
+
+  /** 收窄的边界：完成态标记落在**末句**里，收工总结丢了句号的保护不缩水。 */
+  test('完成态标记落在末句时排除照旧（收工总结丢句号形态）', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '三个模块的调整均已提交。交付文件与校验记录全部完成',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '以上工作都做完了，附件已生成。以上就是全部结论',
+    )).toBe(false);
   });
 });
