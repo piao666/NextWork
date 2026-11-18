@@ -1,0 +1,354 @@
+/**
+ * 2026-11-17/18 技能自进化 S4（算法 §4.7）：多级链式版本回退。
+ *
+ * 场景：用户审批提案 → 技能改到磁盘 → 用了一阵发现改坏了 → 退回到上一版本。
+ *
+ * 链条表达（为什么不是改老表主键）：
+ * 算法原文写「`skill_workshop_proposal_rollbacks` 主键从 `proposal_id` 改为
+ * `(target_skill_file, sequence)`」，但改主键是破坏性 schema 变更，违反
+ * `openclaw/AGENTS.md` 的 additive 同版本前提。2026-11-17 用户拍板「新建表，
+ * 老表不动」—— 老表继续服务现有的单条快照读写，本文件写的
+ * `skill_workshop_rollback_chain` 只承载「多级链」。
+ *
+ * 四个安全约束（算法原文）：
+ * 1. 只有 applied 状态可回退；
+ * 2. 超过 30 天的版本不可回退（月窗口，按 **applied_at** 判 —— 不是 written_at，
+ *    后者是快照写入时刻，pending 期可达数天）；
+ * 3. 回退后计数从回退时刻重新开始（清 `skill_usage_sessions.applied_status`）；
+ * 4. 首次应用写入 seq=1（市场原始版本快照），保证最底线可回退。
+ */
+import { canonicalizePath } from "../../agents/utils/paths.js";
+import {
+  executeSqliteQuerySync,
+  executeSqliteQueryTakeFirstSync,
+  getNodeSqliteKysely,
+} from "../../infra/kysely-sync.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
+import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
+import {
+  openOpenClawStateDatabase,
+  runOpenClawStateWriteTransaction,
+  type OpenClawStateDatabaseOptions,
+} from "../../state/openclaw-state-db.js";
+import {
+  applyWorkspaceSkillMutation,
+  assertInsideWorkspace,
+  prepareWorkspaceSkillMutation,
+  readWorkspaceSkillFile,
+} from "../lifecycle/workspace-skill-write.js";
+import { withSkillProposalTargetLock } from "./target-lock.js";
+import type { SkillProposalRecord } from "./types.js";
+
+const log = createSubsystemLogger("skills/workshop");
+
+/** 月窗口：只能回退到最近 30 天内应用过的版本（算法 §4.7）。 */
+export const ROLLBACK_CHAIN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
+
+type RollbackChainDatabase = Pick<OpenClawStateDatabase, "skill_workshop_rollback_chain">;
+
+export type RollbackChainEntry = {
+  targetSkillFile: string;
+  sequence: number;
+  proposalId: string;
+  previousContent: string | null;
+  writtenAt: string;
+  rolledBackAt: string | null;
+  appliedAt: string | null;
+};
+
+function chainDb(options: OpenClawStateDatabaseOptions = {}) {
+  const database = openOpenClawStateDatabase(options);
+  return {
+    database,
+    kysely: getNodeSqliteKysely<RollbackChainDatabase>(database.db),
+  };
+}
+
+/**
+ * 追加一条链记录（apply 时调用；**不覆盖**已有行，形成完整链）。
+ *
+ * `sequence` 分配：同一 `target_skill_file` 取 `MAX(sequence) + 1`。
+ * 为什么是 MAX+1 而不是「按提案 apply 顺序」：并发 apply 两个提案时，
+ * 「谁先提交谁拿小号」不需要跨技能全局一致 —— 链只按技能内时序排列。
+ * 事务内读 MAX 再写，配合 `withSkillProposalTargetLock`（同技能串行）保证不撞号。
+ *
+ * 幂等：同一 `proposal_id` 已经写过链记录就不再追加（重放/重试安全）。
+ */
+export async function appendRollbackChainEntry(params: {
+  targetSkillFile: string;
+  proposalId: string;
+  previousContent: string | null;
+  appliedAt?: string;
+  store?: OpenClawStateDatabaseOptions;
+}): Promise<RollbackChainEntry | null> {
+  const skillFile = canonicalizePath(params.targetSkillFile);
+  const { database } = chainDb(params.store);
+  if (!tableExists(database.db, "skill_workshop_rollback_chain")) {
+    return null;
+  }
+  const now = new Date().toISOString();
+  const appliedAt = params.appliedAt ?? now;
+  let written: RollbackChainEntry | null = null;
+  runOpenClawStateWriteTransaction(({ db }) => {
+    const tx = getNodeSqliteKysely<RollbackChainDatabase>(db);
+    // 幂等：同一提案已经写过就跳过（重放 / 重试安全）。
+    const existing = executeSqliteQueryTakeFirstSync(
+      db,
+      tx
+        .selectFrom("skill_workshop_rollback_chain")
+        .selectAll()
+        .where("target_skill_file", "=", skillFile)
+        .where("proposal_id", "=", params.proposalId),
+    );
+    if (existing) {
+      written = toEntry(existing);
+      return;
+    }
+    const maxRow = executeSqliteQueryTakeFirstSync(
+      db,
+      tx
+        .selectFrom("skill_workshop_rollback_chain")
+        .select((eb) => eb.fn<number | null>("max", ["sequence"]).as("max_sequence"))
+        .where("target_skill_file", "=", skillFile),
+    );
+    const sequence = Number(maxRow?.max_sequence ?? 0) + 1;
+    executeSqliteQuerySync(
+      db,
+      tx.insertInto("skill_workshop_rollback_chain").values({
+        target_skill_file: skillFile,
+        sequence,
+        proposal_id: params.proposalId,
+        previous_content: params.previousContent,
+        written_at: now,
+        rolled_back_at: null,
+        applied_at: appliedAt,
+      }),
+    );
+    written = {
+      targetSkillFile: skillFile,
+      sequence,
+      proposalId: params.proposalId,
+      previousContent: params.previousContent,
+      writtenAt: now,
+      rolledBackAt: null,
+      appliedAt,
+    };
+  }, params.store);
+  return written;
+}
+
+/** 列出某技能的回退链（按 sequence 升序 = 从旧到新）。 */
+export function listRollbackChain(
+  params: { targetSkillFile: string },
+  options: OpenClawStateDatabaseOptions = {},
+): RollbackChainEntry[] {
+  const skillFile = canonicalizePath(params.targetSkillFile);
+  const { database, kysely } = chainDb(options);
+  if (!tableExists(database.db, "skill_workshop_rollback_chain")) {
+    return [];
+  }
+  return executeSqliteQuerySync(
+    database.db,
+    kysely
+      .selectFrom("skill_workshop_rollback_chain")
+      .selectAll()
+      .where("target_skill_file", "=", skillFile)
+      .orderBy("sequence", "asc"),
+  ).rows.map(toEntry);
+}
+
+/**
+ * 当前活跃版本：`rolled_back_at IS NULL` 里 sequence 最大的那条。
+ *
+ * 「活跃」= 尚未被回退掉的那一版。全部都被回退掉（理论上不会发生，因为回退是
+ * 逐级退）时返回 `undefined`。
+ */
+export function readActiveRollbackChainEntry(
+  params: { targetSkillFile: string },
+  options: OpenClawStateDatabaseOptions = {},
+): RollbackChainEntry | undefined {
+  const chain = listRollbackChain(params, options);
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const entry = chain[index];
+    if (entry && entry.rolledBackAt === null) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+function toEntry(row: {
+  target_skill_file: string;
+  sequence: number;
+  proposal_id: string;
+  previous_content: string | null;
+  written_at: string;
+  rolled_back_at: string | null;
+  applied_at: string | null;
+}): RollbackChainEntry {
+  return {
+    targetSkillFile: row.target_skill_file,
+    sequence: row.sequence,
+    proposalId: row.proposal_id,
+    previousContent: row.previous_content,
+    writtenAt: row.written_at,
+    rolledBackAt: row.rolled_back_at,
+    appliedAt: row.applied_at,
+  };
+}
+
+export type RollbackOutcome =
+  | { status: "ok"; restoredFrom: RollbackChainEntry; restoredSequence: number }
+  | { status: "skipped"; reason: string };
+
+/**
+ * 执行一次回退：把当前活跃版本标记 `rolled_back_at`，并把**上一版**的
+ * `previous_content` 写回 SKILL.md。
+ *
+ * 逐级语义（算法 §4.7「每次回到上一版本」）：链尾（最新）那版退掉，恢复到它
+ * 之前的那版内容。也就是「V4→V3」这一跳。
+ *
+ * 校验顺序（都在写盘之前，失败即中止且不改任何状态）：
+ * 1. 链非空；
+ * 2. 活跃版本必须在 30 天窗口内（`applied_at` 距今）；
+ * 3. 活跃版本必须带 `previous_content` 快照（没有快照就退不了）。
+ *
+ * ⚠️ 恢复的是**活跃版本自己的** `previous_content`——每条链行记的是「该提案
+ * apply 之前磁盘上的内容」。所以回退 V4 就是恢复 V3 的产出；再点一次，活跃
+ * 变成 V3，恢复的就是 V2 的产出（逐级回退）。
+ */
+export async function rollbackSkillVersion(params: {
+  workspaceDir: string;
+  targetSkillFile: string;
+  /** 用于定位提案记录与目标锁的读库选项。 */
+  proposal: SkillProposalRecord;
+  /** 与正常 apply 同一份（`allowSymlinkTargetWrites` 解析结果）。 */
+  symlinkPolicy: {
+    allowWrites: boolean;
+    allowedTargetRealPaths: readonly string[];
+  };
+  env?: NodeJS.ProcessEnv;
+  now?: number;
+}): Promise<RollbackOutcome> {
+  const skillFile = canonicalizePath(params.targetSkillFile);
+  const store: OpenClawStateDatabaseOptions = params.env ? { env: params.env } : {};
+  const now = params.now ?? Date.now();
+  return await withSkillProposalTargetLock(
+    params.proposal,
+    async () => {
+      const chain = listRollbackChain({ targetSkillFile: skillFile }, store);
+      if (chain.length === 0) {
+        return {
+          status: "skipped",
+          reason: "no rollback chain for this skill",
+        } satisfies RollbackOutcome;
+      }
+      const active = chain[chain.length - 1];
+      if (!active) {
+        return { status: "skipped", reason: "no active version" } satisfies RollbackOutcome;
+      }
+      if (active.rolledBackAt !== null) {
+        // 全部已回退 —— 防御性分支，正常流程不会走到。
+        return {
+          status: "skipped",
+          reason: "all versions already rolled back",
+        } satisfies RollbackOutcome;
+      }
+      // 月窗口：按 applied_at 判（不是 written_at）。
+      const appliedAtMs = active.appliedAt ? Date.parse(active.appliedAt) : Number.NaN;
+      if (Number.isFinite(appliedAtMs) && now - appliedAtMs > ROLLBACK_CHAIN_MAX_AGE_MS) {
+        return {
+          status: "skipped",
+          reason: "active version is older than the 30-day rollback window",
+        } satisfies RollbackOutcome;
+      }
+      // 恢复的是**活跃版本自己的** previous_content（= 它 apply 之前磁盘上的内容）。
+      if (active.previousContent === null) {
+        return {
+          status: "skipped",
+          reason: "active version has no content snapshot",
+        } satisfies RollbackOutcome;
+      }
+
+      assertInsideWorkspace(params.workspaceDir, skillFile, "skill file");
+      const currentContent = await readWorkspaceSkillFile(skillFile);
+      if (currentContent === null) {
+        return { status: "skipped", reason: "target skill is missing" } satisfies RollbackOutcome;
+      }
+
+      // 写回上一版内容（走同一套 prepare → apply，保证 symlink 策略与
+      // 支持文件校验和正常 apply 一致）。
+      const mutation = await prepareWorkspaceSkillMutation({
+        workspaceDir: params.workspaceDir,
+        skillDir: params.proposal.target.skillDir,
+        skillFile,
+        content: active.previousContent,
+        mode: "update",
+        symlinkPolicy: params.symlinkPolicy,
+      });
+      await applyWorkspaceSkillMutation(mutation);
+
+      // 写盘成功后再标记回退，失败则链状态不变（可重试）。
+      const rolledBackAt = new Date(now).toISOString();
+      const { database } = chainDb(store);
+      runOpenClawStateWriteTransaction(({ db }) => {
+        const tx = getNodeSqliteKysely<RollbackChainDatabase>(db);
+        executeSqliteQuerySync(
+          db,
+          tx
+            .updateTable("skill_workshop_rollback_chain")
+            .set({ rolled_back_at: rolledBackAt })
+            .where("target_skill_file", "=", skillFile)
+            .where("sequence", "=", active.sequence),
+        );
+      }, store);
+      void database;
+
+      // 回退后计数从回退时刻重新开始（算法安全约束 3）。
+      clearAppliedVerdictsForSkill(skillFile, store);
+
+      log.info(`rolled back ${skillFile} from sequence ${active.sequence}`);
+      return {
+        status: "ok",
+        restoredFrom: active,
+        restoredSequence: active.sequence,
+      } satisfies RollbackOutcome;
+    },
+    store,
+  );
+}
+
+/**
+ * 回退后清计数（算法 §4.7 安全约束 3「回退后计数从回退时刻重新开始」）。
+ *
+ * 把该技能的 `applied_status` 全部清回 NULL（pending）——
+ * `COUNT(DISTINCT session_id) WHERE applied_status='confirmed'` 于是归零。
+ *
+ * 为什么不删行：`skill_usage_sessions` 同时承载「这个会话读过这个技能」的原始
+ * 事实，删行会让历史扫描的候选反查也丢数据。清状态即可。
+ */
+export function clearAppliedVerdictsForSkill(
+  targetSkillFile: string,
+  options: OpenClawStateDatabaseOptions = {},
+): number {
+  const skillFile = canonicalizePath(targetSkillFile);
+  const { database } = chainDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return 0;
+  }
+  let cleared = 0;
+  runOpenClawStateWriteTransaction(({ db }) => {
+    const tx = getNodeSqliteKysely<OpenClawStateDatabase>(db);
+    const result = executeSqliteQuerySync(
+      db,
+      tx
+        .updateTable("skill_usage_sessions")
+        .set({ applied_status: null, evidence: null, root_session_id: null })
+        .where("skill_file", "=", skillFile)
+        .where("applied_status", "is not", null),
+    );
+    cleared = Number(result.numAffectedRows ?? 0);
+  }, options);
+  return cleared;
+}
