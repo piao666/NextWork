@@ -48,8 +48,13 @@ export interface IncrementalExperienceCheckpoint {
   facts?: FactLedger;
 }
 
-export function coveragePathHash(candidate: ExtractionV13, review: LongCoverageCheckpoint): string | undefined {
+export function coveragePathHash(candidate: ExtractionV13, review: LongCoverageCheckpoint, expectedCount?: number): string | undefined {
   try {
+    expectedCount ??= review.result.coverage.length;
+    if (review.partial || !expectedCount || review.result.coverage.length !== expectedCount) return;
+    const indexes = new Set(review.result.coverage.map(entry => entry.index));
+    if (indexes.size !== expectedCount || [...indexes].some(index => !Number.isInteger(index) || index < 0 || index >= expectedCount)) return;
+    if (review.result.coverage.some(entry => !entry.paths.length)) return;
     if (review.result.coverage.some(entry => entry.status === LongCoverageStatus.Superseded && !entry.evidence?.length)) return;
     if (review.result.coverage.some(entry => ![LongCoverageStatus.Covered, LongCoverageStatus.Superseded].some(status => status === entry.status))) return;
     return digest(review.result.coverage.map(entry => entry.paths.map(location => [location, locatePath(candidate, location).value])));
@@ -211,15 +216,15 @@ export async function incrementLongExperience(options: {
             }
             for (const previous of pending.facts ? [] : [...state.groups, group]) {
               const cached = pending.coverage[previous.key] ?? previous.coverage;
-              if (cached && coveragePathHash(candidate, cached.review) === cached.pathHash) continue;
+              if (cached && coveragePathHash(candidate, cached.review, previous.learnings.length) === cached.pathHash) continue;
               const reviewSources = previous === group ? currentSources : previous.sources.map(id => state.catalog[id]);
               options.progress(DistillationStage.Verify, state.groups.length, state.groups.length + 1);
               const missing = await reviewLongExperience({ candidate, learnings: previous.learnings,
                 sources: uniqueSources([...context, ...reviewSources, ...referencedSources(changedBusinessBoundaries(state.result, candidate), sources)]),
                 generate, signal: options.signal, compactSources: true, onValidationError: options.onValidationError,
                 checkpoint: cached?.review, save: review => {
-                  const pathHash = coveragePathHash(candidate, review);
-                  if (pathHash) pending.coverage[previous.key] = { review, pathHash };
+                  const pathHash = coveragePathHash(candidate, review, previous.learnings.length);
+                  pending.coverage[previous.key] = { review, pathHash: pathHash ?? '' };
                   save();
                 } });
               if (missing.length) {
@@ -288,7 +293,7 @@ export async function incrementLongExperience(options: {
   validate(state.result, allSources());
   if (state.facts) assertFactLedger(state.facts, state.result);
   if (state.pending || !state.facts && state.groups.some(group => group.learnings.length && (!group.coverage
-    || coveragePathHash(state.result, group.coverage.review) !== group.coverage.pathHash))) {
+    || coveragePathHash(state.result, group.coverage.review, group.learnings.length) !== group.coverage.pathHash))) {
     throw new DistillationError(DistillationErrorCode.InvalidOutput, 'Incremental coverage checkpoints are incomplete');
   }
   state.complete = true;

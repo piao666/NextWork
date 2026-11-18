@@ -127,8 +127,11 @@ export async function runV13Pipeline(options: {
   const deferProfileCompletion = prompts.extractionContract === ExtractionContract.V140;
   const state = stored.v13 ??= { slices: {}, profiles: {}, skills: {} };
   const onValidationError = (feedback: ValidationFeedback): void => {
-    const issue = { ...feedback, stage: stored.job.stage, at: Date.now() };
+    const issue = { ...feedback, stage: stored.job.stage, phase: stored.job.phase, modelCall: stored.job.modelCalls, at: Date.now() };
     stored.job.validationIssues = [...(stored.job.validationIssues ?? []), issue].slice(-10);
+    const category = `${stored.job.stage}:${feedback.extractionKey ?? 'report'}`;
+    const counts = stored.job.validationCounts ??= {};
+    counts[category] = (counts[category] ?? 0) + 1;
     save();
     logDistillationValidation(stored.job, issue);
     console.warn(`[Distillation] Output validation failed job=${stored.job.id} stage=${stored.job.stage} task=${feedback.extractionKey ?? stored.job.stage} attempt=${feedback.attempt}`);

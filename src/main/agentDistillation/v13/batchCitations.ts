@@ -19,8 +19,8 @@ export function normalizeBatchCitations(value: unknown, references: SourceRefere
       return [{ ...citation, quote: source.text }];
     }
     if (!Array.isArray(citation.id)) return [entry];
-    const ids = citation.id;
-    if (!ids.length || ids.some(id => typeof id !== 'string' || !catalog.has(id)) || new Set(ids).size !== ids.length) {
+    const ids = [...new Set(citation.id)];
+    if (!ids.length || ids.some(id => typeof id !== 'string' || !catalog.has(id))) {
       throw new Error('Grouped source IDs must be nonempty, unique and selected from this request catalog');
     }
     if (!quoted) return ids.map(id => ({ ...citation, id }));

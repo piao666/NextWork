@@ -40,6 +40,7 @@ export async function runTwoPhasePipeline(options: Parameters<typeof runV13Pipel
     const saveBase = () => {
       checkpoint.base = draft.v13!;
       stored.job.validationIssues = draft.job.validationIssues;
+      stored.job.validationCounts = draft.job.validationCounts;
       save();
     };
     save();

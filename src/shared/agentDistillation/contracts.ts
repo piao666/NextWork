@@ -153,7 +153,9 @@ export interface DistillationJob {
   icon?: string;
   activeModelRequests?: Array<{ id: number; extractionKey?: ExtractionKey; stage?: DistillationStage; startedAt: number; timeoutMs: number }>;
   failedModelRequest?: { extractionKey?: ExtractionKey; stage?: DistillationStage; timeoutMs: number };
-  validationIssues?: Array<{ stage: DistillationStage; extractionKey?: ExtractionKey; attempt: number; detail: string; at: number }>;
+  validationIssues?: Array<{ stage: DistillationStage; phase?: DistillationPhase; modelCall?: number;
+    extractionKey?: ExtractionKey; attempt: number; detail: string; at: number }>;
+  validationCounts?: Record<string, number>;
   pendingCapabilities?: string[];
   modelAttempt?: number;
   reviewCount?: number; diagnostic?: string;
