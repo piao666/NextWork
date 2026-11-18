@@ -2,7 +2,7 @@ import 'katex/dist/katex.min.css';
 import 'katex/contrib/mhchem';
 
 import { FolderIcon } from '@heroicons/react/24/outline';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
 import rehypeKatex from 'rehype-katex';
@@ -16,6 +16,7 @@ import type { LocalFileRescueResolver } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
+import { splitMarkdownIntoChunks } from './artifacts/markdownChunking';
 import { preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './artifacts/share/markdownPreprocess';
 import CodeBlock from './CodeBlock';
 import { getMarkdownFileLinkAppearance } from './markdownFileLinkAppearance';
@@ -35,6 +36,18 @@ const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
 const SAFE_DATA_IMAGE_RE = /^data:image\/[a-z0-9.+-]+[;,]/i;
 const LINK_CLASS_NAME = 'text-primary hover:text-primary-hover underline decoration-primary/50 hover:decoration-primary transition-colors break-words [overflow-wrap:anywhere]';
 const LARGE_MARKDOWN_RENDER_THRESHOLD = 8 * 1024;
+// 全量渲染硬闸：超过它的 markdown 一律截断后再渲染。这是「parse 本身都会死」
+// 的极端值兜底（32MB），正常文件永远碰不到——虚拟化分块渲染（markdownChunking）
+// 把 10MB 级文档的 parse+commit 摊到视口附近，硬闸只拦病态输入。
+export const MARKDOWN_FULL_RENDER_LIMIT = 32 * 1024 * 1024;
+const MARKDOWN_TRUNCATED_HEAD = 128 * 1024;
+const MARKDOWN_TRUNCATED_TAIL = 32 * 1024;
+// 超过它就启用分块虚拟化渲染：视口外的块渲染成高度占位，滚到哪渲染到哪
+// （LazyRenderTurn 同款模式 + 上游 file-preview-modal 的 .code-chunk 思路）。
+// 低于它的文档全量渲染没有感知成本，不值得挂观察器。
+const MARKDOWN_VIRTUALIZE_THRESHOLD = 96 * 1024;
+// 视口外块的高度估算：正文行高 32px（leading-[32px]），再摊入标题/列表的富余。
+const MARKDOWN_CHUNK_ESTIMATED_LINE_HEIGHT = 34;
 // 收起态的高度上限。旧值是 420px，配的是纯文本截断预览，用户看到的就是「一条窄窗、
 // 底部还没看完就没了」。现在收起态渲染的是完整 markdown，上限放宽到 560px，
 // 块内自己滚到底就能看完，既不截内容也不把整段会话撑长。
@@ -855,6 +868,92 @@ interface MarkdownContentProps {
   onImageClick?: (image: { src: string; alt?: string | null }) => void;
 }
 
+// ── 分块虚拟化渲染 ────────────────────────────────────────────────
+// 超大 markdown（>96KB）的正文按安全边界切块（见 markdownChunking.ts），
+// 视口外的块只渲染高度占位，进入视口（含 rootMargin 预渲染带）才真正过
+// ReactMarkdown。这是 LazyRenderTurn 在长会话上验证过的同一套模式；
+// 上游 file-preview-modal 的 .code-chunk 也是同思路（但那边放弃了 md 语义）。
+// SSR / 无 IntersectionObserver 环境（renderToStaticMarkup 测试）直接全渲染。
+
+// 块高度缓存：串到下一次打开同一份文档时省掉一次 layout。上限防长会话里
+// 打开大量不同文档时无界增长（每份文档按块数存，不是按字符）。
+const CHUNK_HEIGHT_CACHE_LIMIT = 2000;
+const chunkHeightCache = new Map<string, number>();
+
+const rememberChunkHeight = (chunkId: string, height: number): void => {
+  if (chunkHeightCache.size >= CHUNK_HEIGHT_CACHE_LIMIT) {
+    const oldest = chunkHeightCache.keys().next().value;
+    if (oldest !== undefined) chunkHeightCache.delete(oldest);
+  }
+  chunkHeightCache.set(chunkId, height);
+};
+
+interface LazyMarkdownChunkProps {
+  chunkId: string;
+  chunk: string;
+  estimatedLineCount: number;
+  components: ReturnType<typeof createMarkdownComponents>;
+  /** 首屏块（第一块）初始就渲染，避免挂载后闪一帧空白。 */
+  initiallyVisible: boolean;
+}
+
+const LazyMarkdownChunk: React.FC<LazyMarkdownChunkProps> = ({
+  chunkId,
+  chunk,
+  estimatedLineCount,
+  components,
+  initiallyVisible,
+}) => {
+  // SSR / jsdom（无 IntersectionObserver）初始即全渲染：renderToStaticMarkup
+  // 不跑 effect，占位降级会让静态输出变成一堆空 div。
+  const [visible, setVisible] = useState(
+    () => initiallyVisible || typeof IntersectionObserver === 'undefined',
+  );
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (visible) return undefined;
+    const element = ref.current;
+    if (!element) return undefined;
+    if (typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setVisible(true);
+      }
+    }, { rootMargin: '800px 0px' });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible || !ref.current) return undefined;
+    const element = ref.current;
+    rememberChunkHeight(chunkId, element.offsetHeight);
+    return undefined;
+  }, [chunkId, visible, chunk]);
+
+  const estimatedHeight = chunkHeightCache.get(chunkId)
+    ?? Math.max(estimatedLineCount * MARKDOWN_CHUNK_ESTIMATED_LINE_HEIGHT, 24);
+
+  return (
+    <div ref={ref} data-md-chunk={chunkId} style={visible ? undefined : { height: estimatedHeight }}>
+      {visible
+        ? <ReactMarkdown
+            remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
+            rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
+            urlTransform={safeUrlTransform}
+            components={components}
+          >
+            {chunk}
+          </ReactMarkdown>
+        : null}
+    </div>
+  );
+};
+
 const MarkdownContent: React.FC<MarkdownContentProps> = ({
   content,
   className = '',
@@ -894,13 +993,39 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   );
   // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
   const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';
+  // 32MB 硬闸（病态输入兜底）：超限保留头尾两段，中段替换为省略标记。
+  const overRenderLimit = content.length > MARKDOWN_FULL_RENDER_LIMIT;
+  const renderableContent = useMemo(() => {
+    if (!overRenderLimit) return content;
+    const head = content.slice(0, MARKDOWN_TRUNCATED_HEAD);
+    const tail = content.slice(-MARKDOWN_TRUNCATED_TAIL);
+    return `${head}\n\n> ⋯ ${i18nService.t('markdownOversizedTruncated')} ⋯\n\n${tail}`;
+  }, [content, overRenderLimit]);
   const normalizedContent = useMemo(
-    () => preprocessMarkdown(normalizeDisplayMath(encodeFileUrlsInMarkdown(content))),
-    [content]
+    () => preprocessMarkdown(normalizeDisplayMath(encodeFileUrlsInMarkdown(renderableContent))),
+    [renderableContent]
   );
+  // 96KB 以上启用分块虚拟化：切块在安全边界上，视口外占位、滚到才渲染。
+  // 流式场景（content 持续变化）下切块随 useMemo 重算，已渲染块靠 IntersectionObserver
+  // 保持，成本可控；SSR（无 IntersectionObserver）自动退化为全渲染。
+  // 实测 3.1MB / 11 万行：preprocess + 切块 111ms（一次），切成 644 块，
+  // 首屏只 parse 第一块 2.8KB——这就是从「永久卡死」到「秒开」的全部原因。
+  const virtualizedChunks = useMemo(() => {
+    if (renderableContent.length <= MARKDOWN_VIRTUALIZE_THRESHOLD) return null;
+    return splitMarkdownIntoChunks(normalizedContent);
+  }, [normalizedContent, renderableContent.length]);
+  // 只有一块时虚拟化没有收益（照旧走全量渲染分支）。
+  const useVirtualized = virtualizedChunks !== null && virtualizedChunks.length > 1;
 
   return (
     <div className={`markdown-content min-w-0 max-w-full text-[15px] ${leadingClassName} ${className}`} style={style}>
+      {overRenderLimit && (
+        <div className="mb-2 flex flex-wrap items-center justify-end gap-2 text-xs text-muted">
+          <span>
+            {i18nService.t('markdownOversizedNotice')} ({formatContentSize(content.length)})
+          </span>
+        </div>
+      )}
       {collapseAvailable && (
         <div className="mb-2 flex flex-wrap items-center justify-end gap-2 text-xs text-muted">
           {collapsed && (
@@ -927,14 +1052,27 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
           ? `${LARGE_MARKDOWN_COLLAPSED_MAX_HEIGHT_CLASS} overflow-y-auto cowork-scrollbar`
           : undefined}
       >
-        <ReactMarkdown
-          remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
-          rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
-          urlTransform={safeUrlTransform}
-          components={components}
-        >
-          {normalizedContent}
-        </ReactMarkdown>
+        {useVirtualized && virtualizedChunks
+          ? virtualizedChunks.map((chunk, index) => (
+              <LazyMarkdownChunk
+                key={`${index}:${chunk.length}:${chunk.slice(0, 24)}`}
+                chunkId={`${index}:${chunk.length}:${chunk.slice(0, 24)}`}
+                chunk={chunk}
+                estimatedLineCount={chunk.split('\n').length}
+                components={components}
+                initiallyVisible={index === 0}
+              />
+            ))
+          : (
+            <ReactMarkdown
+              remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
+              rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
+              urlTransform={safeUrlTransform}
+              components={components}
+            >
+              {normalizedContent}
+            </ReactMarkdown>
+          )}
       </div>
     </div>
   );
