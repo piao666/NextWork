@@ -473,3 +473,200 @@ test('forbidden spawn result is recorded as error', () => {
     endedAt: expect.any(Number),
   });
 });
+
+// ── 引擎任务账本桥接（2026-11-18 会话 e5ad5292 翻案） ──────────────────────
+// 病根复现口径：引擎把 subagent 任务判成 timed_out 只广播 task 事件 / 写引擎
+// 账本，客户端不消费 → subagent_runs 永远 running，app 重启后被 stale 兜底
+// 误标 error 且 endedAt=Date.now()。下面锁的是三条治法：
+// ① onTaskEvent 按 childSessionKey 收口（含内存清空的 app 重启后 DB 反查）；
+// ② reconcileRunningRunsWithEngine 拉引擎账本对账（含 error→done 翻案）；
+// ③ stale 兜底 endedAt 用最后消息时间而不是触发时刻。
+
+const insertEngineBridgeRun = (
+  id: string,
+  sessionKey: string,
+  status: 'running' | 'error' | 'done' = 'running',
+): void => {
+  runStore.insertSubagentRun({
+    id,
+    parentSessionId: 'parent-1',
+    sessionKey,
+    agentId: 'worker',
+    task: 'research',
+    label: 'Worker',
+    status,
+    createdAt: 1000,
+    ...(status !== 'running' ? { endedAt: 2000 } : {}),
+  });
+};
+
+test('onTaskEvent settles a running run to error with the engine endedAt (e5ad5292 timed_out)', () => {
+  // 内存清空的 app 重启后形态：tracker 无任何 spawn 记忆，只有 DB 行。
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  insertEngineBridgeRun('run-timedout', 'agent:main:dashboard:168b4881');
+
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: {
+      status: 'timed_out',
+      childSessionKey: 'agent:main:dashboard:168b4881',
+      endedAt: 1794898809000,
+    },
+  });
+
+  const run = runStore.getSubagentRun('run-timedout');
+  expect(run?.status).toBe('error');
+  expect(run?.endedAt).toBe(1794898809000);
+});
+
+test('onTaskEvent completed upgrades a stale-marked error run to done; done is never downgraded', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  // stale 兜底误标 error（引擎其实跑完了）→ 引擎 completed 翻案成 done。
+  insertEngineBridgeRun('run-upgrade', 'agent:main:dashboard:aaa', 'error');
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: { status: 'completed', childSessionKey: 'agent:main:dashboard:aaa', endedAt: 5000 },
+  });
+  expect(runStore.getSubagentRun('run-upgrade')?.status).toBe('done');
+
+  // done 不回退：引擎事后说 timed_out（kill-then-retry 旧终态）→ 保持 done。
+  insertEngineBridgeRun('run-done', 'agent:main:dashboard:bbb', 'done');
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: { status: 'timed_out', childSessionKey: 'agent:main:dashboard:bbb', endedAt: 6000 },
+  });
+  expect(runStore.getSubagentRun('run-done')?.status).toBe('done');
+});
+
+test('onTaskEvent ignores queued/running tasks, non-subagent tasks, and duplicate settles', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  insertEngineBridgeRun('run-live', 'agent:main:dashboard:ccc');
+
+  tracker.onTaskEvent({ action: 'upserted', task: { status: 'running', childSessionKey: 'agent:main:dashboard:ccc' } });
+  tracker.onTaskEvent({ action: 'upserted', task: { status: 'queued', childSessionKey: 'agent:main:dashboard:ccc' } });
+  // 无 childSessionKey 的普通任务（cron 等）不碰 run 行。
+  tracker.onTaskEvent({ action: 'upserted', task: { status: 'completed' } });
+  tracker.onTaskEvent({ action: 'deleted', taskId: 'whatever' });
+
+  expect(runStore.getSubagentRun('run-live')?.status).toBe('running');
+
+  // 同终态重复 upsert 不刷新已有 endedAt（引擎侧 summary 去重丢帧时的第二道闸）。
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: { status: 'failed', childSessionKey: 'agent:main:dashboard:ccc', endedAt: 7000 },
+  });
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: { status: 'failed', childSessionKey: 'agent:main:dashboard:ccc', endedAt: 8000 },
+  });
+  expect(runStore.getSubagentRun('run-live')?.status).toBe('error');
+  expect(runStore.getSubagentRun('run-live')?.endedAt).toBe(7000);
+});
+
+test('onTaskEvent accepts string timestamps from the wire and fires the finalize callback', () => {
+  const finalized: Array<{ sessionKey: string; status: string }> = [];
+  const tracker = new SubagentTracker(
+    runStore,
+    messageStore,
+    () => null,
+    undefined,
+    undefined,
+    (sessionKey, status) => finalized.push({ sessionKey, status }),
+  );
+  insertEngineBridgeRun('run-str', 'agent:main:dashboard:ddd');
+
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: { status: 'completed', childSessionKey: 'agent:main:dashboard:ddd', endedAt: '1794898809000' },
+  });
+
+  expect(runStore.getSubagentRun('run-str')?.status).toBe('done');
+  expect(runStore.getSubagentRun('run-str')?.endedAt).toBe(1794898809000);
+  expect(finalized).toEqual([{ sessionKey: 'agent:main:dashboard:ddd', status: 'done' }]);
+});
+
+test('reconcileRunningRunsWithEngine settles runs from the engine ledger (incl. error→done upgrade)', async () => {
+  const gatewayClient: GatewayClientLike = {
+    request: vi.fn().mockResolvedValue({
+      tasks: [
+        { status: 'timed_out', childSessionKey: 'agent:main:dashboard:run-a', endedAt: 15_000 },
+        { status: 'completed', childSessionKey: 'agent:main:dashboard:run-b', endedAt: 16_000 },
+        { status: 'running', childSessionKey: 'agent:main:dashboard:run-c' },
+        // 引擎账本里查无 run-d → 不动（绝不凭空判死）。
+      ],
+    }),
+  };
+  const tracker = new SubagentTracker(runStore, messageStore, () => gatewayClient);
+  insertEngineBridgeRun('run-a', 'agent:main:dashboard:run-a');
+  insertEngineBridgeRun('run-b', 'agent:main:dashboard:run-b', 'error');
+  insertEngineBridgeRun('run-c', 'agent:main:dashboard:run-c');
+  insertEngineBridgeRun('run-d', 'agent:main:dashboard:run-d');
+
+  await tracker.reconcileRunningRunsWithEngine();
+
+  expect(gatewayClient.request).toHaveBeenCalledWith(
+    'tasks.list',
+    { limit: 500 },
+    { timeoutMs: 30_000 },
+  );
+  expect(runStore.getSubagentRun('run-a')?.status).toBe('error');
+  expect(runStore.getSubagentRun('run-a')?.endedAt).toBe(15_000);
+  expect(runStore.getSubagentRun('run-b')?.status).toBe('done');
+  expect(runStore.getSubagentRun('run-c')?.status).toBe('running');
+  expect(runStore.getSubagentRun('run-d')?.status).toBe('running');
+
+  // 冷却：紧接着的第二次对账不应再打网关。
+  await tracker.reconcileRunningRunsWithEngine();
+  expect(gatewayClient.request).toHaveBeenCalledTimes(1);
+});
+
+test('reconcile follows tasks.list pagination via nextCursor', async () => {
+  const gatewayClient: GatewayClientLike = {
+    request: vi.fn()
+      .mockResolvedValueOnce({
+        tasks: [{ status: 'failed', childSessionKey: 'agent:main:dashboard:run-page1', endedAt: 21_000 }],
+        nextCursor: '1',
+      })
+      .mockResolvedValueOnce({
+        tasks: [{ status: 'completed', childSessionKey: 'agent:main:dashboard:run-page2', endedAt: 22_000 }],
+      }),
+  };
+  const tracker = new SubagentTracker(runStore, messageStore, () => gatewayClient);
+  insertEngineBridgeRun('run-page1', 'agent:main:dashboard:run-page1');
+  insertEngineBridgeRun('run-page2', 'agent:main:dashboard:run-page2');
+
+  await tracker.reconcileRunningRunsWithEngine();
+
+  expect(gatewayClient.request).toHaveBeenNthCalledWith(2, 'tasks.list', { limit: 500, cursor: '1' }, { timeoutMs: 30_000 });
+  expect(runStore.getSubagentRun('run-page1')?.status).toBe('error');
+  expect(runStore.getSubagentRun('run-page2')?.status).toBe('done');
+});
+
+test('reconcile is a no-op when the gateway client is unavailable', async () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  insertEngineBridgeRun('run-noengine', 'agent:main:dashboard:run-noengine');
+
+  await expect(tracker.reconcileRunningRunsWithEngine()).resolves.toBeUndefined();
+
+  expect(runStore.getSubagentRun('run-noengine')?.status).toBe('running');
+});
+
+test('stale fallback ends a running run at the last persisted message time, not Date.now()', async () => {
+  // e5ad5292 现场：app 17:24 重启清空内存，18:08 打开列表才兜底——旧代码
+  // endedAt=Date.now() 虚高近 3 小时。锁「最后消息时间」口径。
+  const gatewayClient: GatewayClientLike = { request: vi.fn().mockResolvedValue({ tasks: [] }) };
+  const tracker = new SubagentTracker(runStore, messageStore, () => gatewayClient);
+  insertEngineBridgeRun('run-stale', 'agent:main:dashboard:run-stale');
+  messageStore.insertMessages('run-stale', [
+    { id: 'm1', type: 'assistant', content: 'first', timestamp: 3000, sequence: 1 },
+    { id: 'm2', type: 'tool_result', content: 'last', timestamp: 4000, sequence: 2 },
+  ]);
+
+  const runs = tracker.listSubagentRuns('parent-1');
+  const settled = runs.find((run) => run.id === 'run-stale');
+
+  expect(settled?.status).toBe('error');
+  expect(settled?.endedAt).toBe(4000);
+  expect(runStore.getSubagentRun('run-stale')?.endedAt).toBe(4000);
+});
