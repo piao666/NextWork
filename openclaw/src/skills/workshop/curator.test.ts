@@ -490,17 +490,22 @@ describe("skill usage session window", () => {
 describe("confirmed count window advances on reject (1118 算法口径)", () => {
   const DAY = 24 * 60 * 60_000;
 
-  function seedConfirmed(skillFile: string, sessionId: string, ts: number) {
+  function seedConfirmed(
+    skillFile: string,
+    sessionId: string,
+    ts: number,
+    rootSessionId?: string,
+  ) {
     const database = openOpenClawStateDatabase({ env: testState.env });
     ensureSkillUsageSessionsSchema(database.db);
     database.db
       .prepare(
         `INSERT INTO skill_usage_sessions (
           skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
-          applied_status
-        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed')`,
+          applied_status, root_session_id
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
       )
-      .run(skillFile, sessionId, ts, ts);
+      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
   }
 
   function seedTerminalProposal(
@@ -584,6 +589,58 @@ describe("confirmed count window advances on reject (1118 算法口径)", () => 
     seedConfirmed(file, "s1", 10 * DAY);
     seedConfirmed(file, "s2", 10 * DAY);
     seedConfirmed(file, "s3", 10 * DAY);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// 1118（算法口径答复）：按族去重——同一逻辑对话（主 + 子 agent）只计 1 次。
+// 族键 = COALESCE(root_session_id, session_id)；root 缺失的行自成族。
+// ---------------------------------------------------------------------------
+describe("confirmed count dedupes by session family (1118 算法口径)", () => {
+  const DAY = 24 * 60 * 60_000;
+
+  function seed(skillFile: string, sessionId: string, ts: number, rootSessionId?: string) {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    ensureSkillUsageSessionsSchema(database.db);
+    database.db
+      .prepare(
+        `INSERT INTO skill_usage_sessions (
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
+          applied_status, root_session_id
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
+      )
+      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
+  }
+
+  it("主会话 + 其子 agent 用同一技能 → 只计 1 次", () => {
+    const file = testState.path("skills", "familydemo", "SKILL.md");
+    // 主会话 s-main（root 列 NULL，自成根）+ 两个子（root=s-main）→ 一个族。
+    seed(file, "s-main", 10 * DAY);
+    seed(file, "s-child-1", 10 * DAY, "s-main");
+    seed(file, "s-child-2", 10 * DAY + 1, "s-main");
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(1);
+  });
+
+  it("三个不同族的会话 → 计 3 次（可触发）", () => {
+    const file = testState.path("skills", "familydemo2", "SKILL.md");
+    seed(file, "f1-main", 10 * DAY);
+    seed(file, "f1-child", 10 * DAY, "f1-main");
+    seed(file, "f2-main", 10 * DAY + 1);
+    seed(file, "f3-main", 10 * DAY + 2);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+
+  it("无 lineage 的独立会话各自成族（cron 孤儿 run 语义）", () => {
+    const file = testState.path("skills", "familydemo3", "SKILL.md");
+    // 三个 run 各自没有 root（root 列 NULL）→ COALESCE 回退自身 id → 3 个族。
+    seed(file, "cron-run-1", 10 * DAY);
+    seed(file, "cron-run-2", 10 * DAY + 1);
+    seed(file, "cron-run-3", 10 * DAY + 2);
 
     expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
   });

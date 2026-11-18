@@ -97,6 +97,9 @@ const RETAINED_PATCHES = [
   // 2026-11-18（算法口径答复落地）：回退后 pending 提案置 stale（基线过期）+
   // reject 推进计数窗口（防 rejected 状态下每 tick 重触发烧模型 run）。
   'openclaw-skill-evolution-rollback-stale-and-reject-window.patch',
+  // 2026-11-18（算法口径第 2 轮）：计数按族去重（COALESCE(root_session_id,
+  // session_id)）+ 市场融合基线走 propose+apply（产生 seq=1 回退快照）。
+  'openclaw-skill-evolution-family-dedupe-and-merge-baseline.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

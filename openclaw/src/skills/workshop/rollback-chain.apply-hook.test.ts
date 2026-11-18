@@ -128,3 +128,42 @@ describe("apply → rollback chain integration", () => {
     ).toBe(2);
   });
 });
+
+describe("market merge baseline (1118 算法口径 Q1)", () => {
+  it("融合基线走 propose+apply → 产生 seq=1 快照（previousContent = 融合前磁盘内容）", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-merge-baseline-");
+    const skillDir = path.join(workspaceDir, "skills", "market-skill");
+    await writeSkill({
+      dir: skillDir,
+      name: "market-skill",
+      description: "test skill",
+      body: "本地自进化改进 v1\n",
+    });
+    const skillFile = path.join(skillDir, "SKILL.md");
+
+    // 模拟网关 mergeMarket handler 的基线落地：proposeUpdateSkill(融合后内容)
+    // + applySkillProposal —— apply 内部自动追加回退链。
+    const { proposeUpdateSkill, applySkillProposal } = await import("./service.js");
+    const baseline = await proposeUpdateSkill({
+      workspaceDir,
+      env: testEnv,
+      skillName: "market-skill",
+      content: "---\nname: market-skill\ndescription: test skill\n---\n\n市场版 + 本地改进融合结果\n",
+      description: "marketplace-merge: 市场版本与本地改进的融合基线",
+    });
+    await applySkillProposal({
+      workspaceDir,
+      env: testEnv,
+      proposalId: baseline.record.id,
+      expectedRevisionHash: baseline.revisionHash,
+      eventActor: { type: "gateway" },
+    });
+
+    const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testEnv });
+    expect(chain).toHaveLength(1);
+    // 快照 = 融合前的磁盘内容（含本地自进化改进）——「最底线可回退」。
+    expect(chain[0]?.previousContent).toContain("本地自进化改进 v1");
+    // 磁盘已是融合基线。
+    expect(await fs.readFile(skillFile, "utf8")).toContain("融合结果");
+  });
+});

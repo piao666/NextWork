@@ -82,6 +82,7 @@ import {
   reviseSkillProposal,
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
+import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
 import type { SkillProposalReadResult, SkillProposalRecord } from "../../skills/workshop/types.js";
 import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
 import { skillsUploadHandlers } from "./skills-upload.js";
@@ -736,9 +737,41 @@ export const skillsHandlers: GatewayRequestHandlers = {
         if (outcome.status === "error") {
           return { status: "error" as const, error: outcome.error };
         }
-        // 融合 run 成功 → 先把融合结果写回磁盘（这一步在网关做，客户端拿到
-        // mergedContent 后走原 upgrade 路径时，磁盘已经是融合版基线），再 revise
-        // pending 提案到新基线（失败不影响主结果，market-merge 内部已降级 warn）。
+        // 1118（算法口径答复 Q1）：融合结果作为**基线**落盘——走标准提案链路
+        // （proposeUpdateSkill → applySkillProposal），而不是直接写文件：
+        //  - apply 内部自动追加回退链 seq 记录（previousContent = 融合前磁盘内容，
+        //    即算法说的「市场原始版本快照」最底线可回退）；
+        //  - applied 右移计数窗口 ⇒ 后续进化从融合基线起重新数（「把这个作为
+        //    基线」的语义）；
+        //  - 状态机/事件/安全扫描全套复用，客户端随后走原 upgrade 路径装的
+        //    也是同一份融合内容（prepare 前磁盘已是融合版，提案 target 哈希一致）。
+        // 注意顺序：先 propose+apply（写盘），再 revise pending 提案——revise 的
+        // 基线是「融合后磁盘」，先写盘才对得上。
+        // expectedCurrentContentHash 绑定的是 propose 时磁盘现状（= localContent，
+        // 融合前内容），防「融合 run 期间磁盘被别的路径改了」的竞态。
+        const baselineProposal = await proposeUpdateSkill({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          skillName: parsedParams.skillKey,
+          content: outcome.mergedContent,
+          description: "marketplace-merge: 市场版本与本地改进的融合基线",
+          createdBy: "skill-workshop",
+          ...(localContent
+            ? { expectedCurrentContentHash: hashSkillProposalContent(localContent) }
+            : {}),
+          config: resolved.cfg,
+        });
+        await applySkillProposal({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          config: resolved.cfg,
+          proposalId: baselineProposal.record.id,
+          expectedRevisionHash: baselineProposal.revisionHash,
+          eventActor: { type: "gateway" },
+          reason: "marketplace merge baseline",
+        });
+        // 融合基线已落盘 → revise pending 提案到新基线（失败不影响主结果，
+        // market-merge 内部已降级 warn）。
         const revisedProposalId = await revisePendingProposalAfterMerge({
           agentId: resolved.agentId,
           workspaceDir: resolved.workspaceDir,

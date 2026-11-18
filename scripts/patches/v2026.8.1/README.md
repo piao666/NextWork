@@ -2426,3 +2426,33 @@ revise 提案）至此闭环。
 本轮不实现。
 
 **生效条件**：需重建 runtime 并重启应用。
+
+## 自进化算法口径第 2 轮：族去重 + 融合基线（1118）
+
+**patch 名**：`openclaw-skill-evolution-family-dedupe-and-merge-baseline.patch`（97 行 / 2 文件）。
+
+**算法口径来源**（2026-11-18 第 2 轮答复）：
+1. 「按照族去重，同一个对话不管是主 agent 还是子 agent 调用，都记作一次」；
+2. 「第一个快照按照和市场的融合时写入，把这个作为基线」。
+
+**修法**：
+- `curator.ts`：计数去重键从 `COUNT(DISTINCT session_id)` 改为
+  `COUNT(DISTINCT COALESCE(root_session_id, session_id))` ——主会话 + 其 spawn 的
+  子 agent（root 指向同一根）折叠为 1 次；root 缺失的行（主会话自己 / 老数据 /
+  cron 孤儿 run）COALESCE 回退自身 id 各自成族，与「每轮对话」语义一致。
+  样本列表（`listSkillConfirmedSessions`）**不折叠**——S3 定向回溯按算法口径
+  放行全部层级，族内重叠去重发生在 prompt 层（算法 §4.4 原文）。
+- `server-methods/skills.ts`（mergeMarket handler）：融合结果不再由客户端直接
+  写盘，改为网关侧走标准提案链路 `proposeUpdateSkill(融合后内容) →
+  applySkillProposal`——apply 内部自动追加回退链 seq 记录（previousContent =
+  融合前磁盘内容 = 最底线可回退快照）、右移计数窗口（后续进化从融合基线起
+  重新积累）、复用状态机/事件/安全扫描全套。`expectedCurrentContentHash` 绑定
+  propose 时磁盘现状防融合 run 期间的竞态。
+
+**测试**：curator.test 新增族去重 3 用例（主+子折叠为 1 / 三族计 3 / 无 lineage
+各成族）19 passed；rollback-chain.apply-hook 新增融合基线 1 用例（propose+apply
+→ seq=1 快照 = 融合前内容）3 passed；S4/S5 回归 19 passed；引擎 tsc（core）我的
+文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。追问清单第 2 轮的 §一（族去重）与
+Q1（首快照时机）就此闭环；prompt 判词审定与连续 reject 冷却期仍待算法。

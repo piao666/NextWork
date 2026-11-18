@@ -384,8 +384,9 @@ function readLastAppliedAtMs(
  * 2026-11-17 技能自进化 S2（算法 §4.1 计数 SQL）：某个技能在窗口内的 **confirmed 会话数**。
  *
  * 口径：
- * - `COUNT(DISTINCT session_id) WHERE applied_status = 'confirmed'` —— 会话去重，
- *   同一会话内主/子多次应用只算 1 次（算法 §3.1）；
+ * - `COUNT(DISTINCT COALESCE(root_session_id, session_id)) WHERE confirmed` ——
+ *   **族**去重（1118 算法口径答复）：同一逻辑对话（主 agent + 其子 agent）只算
+ *   1 次；root 缺失的行回退自身 session_id（主会话/老行/cron 孤儿各自成族）；
  * - 窗口 = `last_applied_at` 之后（算法 §4.1 原文 `last_used_at_ms > COALESCE(last_applied_at, 0)`）；
  * - `last_applied_at` 取该技能最近一次 applied 提案的 `applied_at`（算法 B1）。
  *
@@ -404,9 +405,22 @@ export function readSkillConfirmedSessionCount(
     return 0;
   }
   const lastAppliedAtMs = readLastAppliedAtMs(database, kysely, skillFile);
+  // 1118（算法口径答复）：按**族**去重——同一逻辑对话（主 agent + 它 spawn 的
+  // 子 agent）只计 1 次。族键 = root_session_id（S1 判定时沿 spawnedBy 上溯写入；
+  // 拿不到 lineage 的行该列为 NULL）回退 session_id（自己就是根或老行）。
+  // COALESCE 在 SQLite 里对 NULL 取后者，NULL 行自然落回自身 id ——
+  // 「主会话（无 lineage → root 列 NULL）+ 子会话（root = 主）」折叠成 1 个键。
+  // cron 孤儿 run：每轮一个新 runKey、无 lineage → 各自成族（不同对话），
+  // 仍各计 1 次 —— 与「按对话去重」语义一致（每轮就是独立一次对话）。
   const windowed = kysely
     .selectFrom("skill_usage_sessions")
-    .select((eb) => eb.fn<number>("count", [eb.fn("distinct", ["session_id"])]).as("session_count"))
+    .select((eb) =>
+      eb.fn<number>("count", [
+        eb.fn("distinct", [
+          eb.fn("coalesce", ["root_session_id", "session_id"]),
+        ]),
+      ]).as("session_count"),
+    )
     .where("skill_file", "=", skillFile)
     .where("applied_status", "=", "confirmed");
   const scoped =
