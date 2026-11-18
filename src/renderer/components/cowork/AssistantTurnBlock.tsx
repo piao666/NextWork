@@ -47,9 +47,10 @@ import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvat
 import AssistantMessageItem from './AssistantMessageItem';
 import AssistantMessageMeta from './AssistantMessageMeta';
 import {
+  type CoworkErrorGroupDisplay,
   isConversationOnlyError,
   isCoworkErrorBearingMessage,
-  resolveCoworkErrorGroupDisplay,
+  resolveCoworkErrorGroupDisplaysByRun,
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
@@ -677,25 +678,27 @@ const AssistantTurnBlock: React.FC<{
   // 对话流里原本两条各渲染一张卡片、文案还各不相同：2026-09-26 用户要求整组只在第一条的
   // 位置渲染一张卡片，组内其余消息不再重复（判词与详情都取整组收敛的结果）。
   //
-  // `turnStart` 必须显式传：下面是**筛过的错误消息**，不含 user 消息，函数里倒找
-  // 不到轮次起点 —— 而定时任务专属文案（跟详情页对齐的那批）要先认出这是定时任务
-  // 轮次才套得上（2026-10-10）。
-  const turnErrorDisplay = useMemo(() => {
-    const errorMessages: CoworkMessage[] = [];
-    for (const item of turn.assistantItems) {
-      // 「只在对话流里讲」的那条（限流重试额度用尽）不进这一组：它不是「这一轮失败了」
-      // 的判词，跟引擎那条错误不是同一条信息，并进来只会被当成组内重复而丢掉
-      //（2026-10-19，见 isConversationOnlyError 的注释）。
-      if (
-        'message' in item
-        && isCoworkErrorBearingMessage(item.message)
-        && !isConversationOnlyError(item.message)
-      ) {
-        errorMessages.push(item.message);
-      }
+  // 2026-11-18 改成**按 run 分组**（resolveCoworkErrorGroupDisplaysByRun）：「整组
+  // 并卡」只对**同一次 run** 成立；IM 播报型镜像会话没有 user 唤醒条分轮，一个 turn
+  // 会塞进多个调度周期的产出与报错，旧判据把它们并成一张卡 —— 第一条之后的所有报错
+  // （跨好几轮的真实失败）零渲染，用户原话「有的失败了，结果没显示报错信息」
+  // （微信镜像 931e5b01 现场：一个 turn 14 条报错只渲染 1 张）。错误之间隔着一条
+  // 成功回复 = 上一轮 run 已交付，切段；同 run 内的并卡语义不变。
+  //
+  // `turnStart` 必须显式传：分组判据要看**整轮消息**（成功正文是切段信号），而定时
+  // 任务专属文案（跟详情页对齐的那批）要先认出这是定时任务轮次才套得上（2026-10-10）。
+  const turnErrorGroups = useMemo(() => resolveCoworkErrorGroupDisplaysByRun(
+    turn.assistantItems.flatMap(item => ('message' in item ? [item.message] : [])),
+    { turnStart: turn.userMessage, isPostpaid },
+  ), [isPostpaid, turn.assistantItems, turn.userMessage]);
+  // 错误消息 id → 它所在的那组（renderSystemMessage / renderConversationItem 查表用）。
+  const turnErrorGroupByMessageId = useMemo(() => {
+    const map = new Map<string, CoworkErrorGroupDisplay>();
+    for (const group of turnErrorGroups) {
+      for (const id of group.messageIds) map.set(id, group);
     }
-    return resolveCoworkErrorGroupDisplay(errorMessages, { turnStart: turn.userMessage, isPostpaid });
-  }, [isPostpaid, turn.assistantItems, turn.userMessage]);
+    return map;
+  }, [turnErrorGroups]);
   // 「这一轮后来又跑成了」时，错误整组连普通系统气泡都不再渲染 —— 否则同一轮里
   // 先欠费失败、账号充值后继续跑出最终回复的定时任务，会同时显示错误卡片和成功
   // 回复，用户看到一轮「既失败又成功」并问「执行过程中为啥还有之前的报错信息？
@@ -808,16 +811,15 @@ const AssistantTurnBlock: React.FC<{
    * 本轮是不是「失败轮」—— turn 头的完成态文案据此改写（2026-11-12 用户拍板：
    * 运行历史里外都要说「余额不足」，详情里不能写「已完成」）。
    *
-   * 判据直接复用 `turnErrorDisplay`（整组错误收敛，与 warning 条同源），只多一道
+   * 判据直接复用 `turnErrorGroups`（整组错误收敛，与 warning 条同源），只多一道
    * superseded 闸：错误被同轮后续成功回复覆盖的轮次（先欠费失败、充值后同一轮
    * 里跑出最终回复），结局是**跑成了**，写「执行失败」同样是两句话打架。
    * conversation-only（限流重试额度用尽、投递未送达这类「告知」）本就不进
-   * turnErrorDisplay，天然不算失败轮。
+   * turnErrorGroups，天然不算失败轮。
    */
-  const isFailedTurn = useMemo(() => {
-    if (!turnErrorDisplay) return false;
-    return turnErrorDisplay.messageIds.some(id => !supersededErrorIds.has(id));
-  }, [supersededErrorIds, turnErrorDisplay]);
+  const isFailedTurn = useMemo(() => (
+    turnErrorGroups.some(group => group.messageIds.some(id => !supersededErrorIds.has(id)))
+  ), [supersededErrorIds, turnErrorGroups]);
   // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showTranslation, setShowTranslation] = useState(false);
@@ -1061,9 +1063,10 @@ const AssistantTurnBlock: React.FC<{
     // 系统级报错（引擎启动 / 网关 / 基础设施，isSystemLevelCoworkError）无论新旧都
     // 不上抬 warning，一律在这里渲染卡片。
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
-    //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
-    const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)
-      ? turnErrorDisplay
+    //（`turnErrorGroups` 与 `resolveActiveCoworkError` 共用一套判据）。按消息 id
+    // 查它所在的那组（同 run 并卡、跨 run 分卡，2026-11-18）。
+    const groupError = isCoworkErrorBearingMessage(message)
+      ? (turnErrorGroupByMessageId.get(message.id) ?? null)
       : null;
     const isError = !hasText(message.content) && typeof message.metadata?.error === 'string';
     const rawContent = hasText(message.content)
@@ -1232,22 +1235,26 @@ const AssistantTurnBlock: React.FC<{
     if (itemMessageId && suppressedMessageIds?.has(itemMessageId)) return null;
 
     // 本轮的报错：组内只在第一条错误消息的位置渲染一张卡片，判词与技术详情取整组收敛的
-    // 结果（`turnErrorDisplay`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
-    // 消息即使落在 assistant 分支，也并到这张卡片里讲。
+    // 结果（`turnErrorGroups`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
+    // 消息即使落在 assistant 分支，也并到这张卡片里讲。同 run 的错误并成一组（2026-09-26
+    // 拍板）；跨 run（中间隔着成功回复）各归各的组、各出各的卡（2026-11-18，见
+    // resolveCoworkErrorGroupDisplaysByRun 的注释）。
     //
     // 「只在对话流里讲」的那条不并组、单独成卡（`!isConversationOnlyError`）：限流重试
     // 额度用尽时，引擎那轮早落过一条 429 错误，两条若并成一组就只剩第一条渲染 —— 这条
     // 提示会连影子都没有（2026-10-19）。它落到下面 `item.type === 'system'` 的分支。
     if (
       itemMessageId
-      && turnErrorDisplay
       && 'message' in item
       && isCoworkErrorBearingMessage(item.message)
       && !isConversationOnlyError(item.message)
     ) {
-      if (itemMessageId !== turnErrorDisplay.messageIds[0]) return null;
-      const errorCard = renderSystemMessage(item.message);
-      return errorCard ? <div key={itemMessageId}>{errorCard}</div> : null;
+      const group = turnErrorGroupByMessageId.get(itemMessageId) ?? null;
+      if (group) {
+        if (itemMessageId !== group.messageIds[0]) return null;
+        const errorCard = renderSystemMessage(item.message);
+        return errorCard ? <div key={itemMessageId}>{errorCard}</div> : null;
+      }
     }
 
     if (item.type === 'media_polling_group') {

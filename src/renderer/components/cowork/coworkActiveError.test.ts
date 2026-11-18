@@ -7,6 +7,7 @@ import {
   hasSuccessfulReplyAfter,
   resolveActiveCoworkError,
   resolveCoworkErrorGroupDisplay,
+  resolveCoworkErrorGroupDisplaysByRun,
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
@@ -1545,5 +1546,69 @@ describe('hasSuccessfulReplyAfter —— 重试跑成后放回报错卡片', () 
     expect(hasSuccessfulReplyAfter(null, 'paused')).toBe(false);
     const items = [message({ id: 'reply', type: 'assistant', content: '好的' })];
     expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// resolveCoworkErrorGroupDisplaysByRun —— 按 run 边界切错误组（2026-11-18）。
+// 现场：微信镜像 931e5b01 一次 user「你好」起的 turn 塞了 14 条跨调度日的报错，
+// 旧「整组并卡」只渲染第一张，其余全部零渲染（用户原话「有的失败了，结果没
+// 显示报错信息」）。修法：错误之间隔着成功回复（= 上一轮已交付）就切段。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('resolveCoworkErrorGroupDisplaysByRun', () => {
+  const balanceError = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '当前余额不足',
+    metadata: { error: '当前余额不足', errorKey: 'coworkErrorInsufficientBalance' },
+  });
+  const reply = (id: string): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '今日成语分享：画蛇添足',
+  });
+  const thinking = (id: string): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '让我核对一下典源',
+    metadata: { isThinking: true },
+  });
+
+  test('同 run 的两条错误仍并成一组（并卡语义不变）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), balanceError('e2')],
+      { turnStart: message({ id: 'u', type: 'user', content: '每日成语' }) },
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1', 'e2']);
+  });
+
+  test('错误隔着成功回复 → 切成两组、各归各的卡（2026-11-18 现场）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), reply('r1'), balanceError('e2'), reply('r2'), balanceError('e3')],
+      { turnStart: message({ id: 'u', type: 'user', content: '你好' }) },
+    );
+    expect(groups).toHaveLength(3);
+    expect(groups.map(group => group.messageIds)).toEqual([['e1'], ['e2'], ['e3']]);
+  });
+
+  test('思考流不是 run 边界（中间的思考不切组）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), thinking('t1'), balanceError('e2')],
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1', 'e2']);
+  });
+
+  test('conversation-only 告知照旧不进组', () => {
+    const notice = message({
+      id: 'conv-only',
+      type: 'system',
+      content: '结果未能发送',
+      metadata: { error: '结果未能发送', errorKey: 'coworkErrorCronDeliveryTargetUnavailable' },
+    });
+    const groups = resolveCoworkErrorGroupDisplaysByRun([notice, balanceError('e1')]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1']);
   });
 });

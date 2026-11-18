@@ -7615,6 +7615,13 @@ test('chat final: a silent cron run re-runs the job once before surfacing the no
       stop: () => {},
       request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
     };
+    // 2026-11-18 预算按 run 重置后，补跑轮靠 started 事件认（classify 钩子在
+    // markCronSessionRunning 里，需要 channelSessionSync 在场）。
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
     const reRun = vi.fn(async () => true);
     adapter.setCronEmptyRunRetryDelegate(reRun);
 
@@ -7627,12 +7634,82 @@ test('chat final: a silent cron run re-runs the job once before surfacing the no
     )).toBe(false);
     expect(session.status).toBe('running');
 
-    // 第二轮仍静默（补跑那轮又交白卷）：预算已花，不再补，回落静默提示。
+    // 补跑轮起飞（started 事件把它认作 child —— 它的空跑不重置预算，防无限链）。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: SILENT_JOB_ID,
+        job: {
+          id: SILENT_JOB_ID,
+          name: '每日成语',
+          payload: { kind: 'agentTurn', message: '你好' },
+        },
+        sessionKey: `agent:main:cron:${SILENT_JOB_ID}:run:run-a2`,
+        runId: 'run-a2',
+      },
+    });
+
+    // 补跑轮仍静默（交白卷）：它是 child，预算不重置，回落静默提示。
     await driveSilentCronFinal(adapter, session.id, 'run-a2');
     expect(reRun).toHaveBeenCalledTimes(1);
     expect(session.messages.some(
       (message) => message.content === t('coworkErrorCronSilentCompletion'),
     )).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 2026-11-18 预算死锁定案（job d0eb3a45 现场：预算被一条 run 花掉后，08:00–08:35
+// 连续 8 个整点槽位零补跑零投递）：预算按 run 重置 —— 下一个**调度槽位**的 run
+// 空跑时重新满额，每轮「要么投递、要么补跑一次」；补跑轮自己空跑不重置（上一条
+// 测试）。
+test('chat final: a new scheduled empty run resets the empty-run retry budget', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+    );
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+      isChannelSessionKey: vi.fn(() => false),
+    } as never;
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 第一轮静默：花掉预算，补跑；补跑轮起飞并被认作 child。
+    await driveSilentCronFinal(adapter, session.id, 'run-d1');
+    expect(reRun).toHaveBeenCalledTimes(1);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: SILENT_JOB_ID,
+        job: {
+          id: SILENT_JOB_ID,
+          name: '每日成语',
+          payload: { kind: 'agentTurn', message: '你好' },
+        },
+        sessionKey: `agent:main:cron:${SILENT_JOB_ID}:run:run-d2`,
+        runId: 'run-d2',
+      },
+    });
+    // 补跑轮也空跑：child 不重置，静默提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-d2');
+    expect(reRun).toHaveBeenCalledTimes(1);
+
+    // 下一个调度槽位（新 runId、不是 child）：预算重置 → 再补跑一次。
+    await driveSilentCronFinal(adapter, session.id, 'run-d3');
+    expect(reRun).toHaveBeenCalledTimes(2);
+    expect(reRun).toHaveBeenLastCalledWith(SILENT_JOB_ID);
   } finally {
     vi.useRealTimers();
   }

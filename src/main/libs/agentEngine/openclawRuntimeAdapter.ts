@@ -4794,6 +4794,36 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly cronEmptyRunRetryAttempts = new Map<string, number>();
   /**
+   * [2026-11-18] 空跑补跑预算的「每轮重置」判据三件套（配合下面的
+   * CRON_EMPTY_RUN_RETRY_CHILD_WINDOW_MS）：
+   *
+   * ① spentRunIds（jobId → 花掉预算的那条 run 的 runId）：预算只对**这一条 run**
+   *   生效。下一次**调度槽位**的 run（不同 runId）再空跑时预算重置 —— 每一轮
+   *   「要么投递、要么补跑一次」，不再出现「第一条 run 花掉预算后、后续所有槽位
+   *   全部静默绿勾」的死锁（2026-11-18 现场：job d0eb3a45 的预算在早上被一次
+   *   空跑+补跑用光，08:00–08:35 连续 8 个整点槽位零补跑零投递，用户原话
+   *   「这块被吃了好多，没执行」。旧语义里预算只在「有产出」时清零，而预算耗尽
+   *   恰恰导致永远没有补跑去产出 —— 死锁闭环）。
+   *
+   * ② childRunIds（补跑轮 runId → 识别时刻）：我们自己 spawn 的补跑轮。它的
+   *   空跑**不重置**预算（否则补跑空 → 再补 → 无限链）。识别方式见 ③。
+   *
+   * ③ awaitingChild（jobId + 时刻）：补跑受理时置位，下一个**同 job 的 started
+   *   事件**在窗内到达即认作补跑轮（受理到起飞通常只有秒级），把它的 runId 记入
+   *   ②。started 事件丢失时认不出 child —— 该轮空跑会多重置一次预算、多补一轮，
+   *   有界（事件不丢就恢复正常），可接受。
+   */
+  private readonly cronEmptyRunRetrySpentRunIds = new Map<string, string>();
+  private readonly cronEmptyRunRetryChildRunIds = new Map<string, number>();
+  private cronEmptyRunRetryAwaitingChild: { jobId: string; atMs: number } | null = null;
+  /**
+   * [2026-11-18] 补跑受理 → 补跑轮 started 事件的最大间隔。正常只有秒级（投递
+   * 目标刚被父轮释放，队列无积压）；留 2 分钟给引擎启动慢/事件乱序的余量。超窗的
+   * started 事件按普通调度轮处理（宁可认错一次「把槽位轮当补跑轮、少补一轮」，
+   * 也不把补跑轮当槽位轮造成无限链 —— 方向性取舍见 cronEmptyRunRetryAwaitingChild）。
+   */
+  private static readonly CRON_EMPTY_RUN_RETRY_CHILD_WINDOW_MS = 120_000;
+  /**
    * [2026-11-16] 空产出补跑已接管的主轮 runId 集合。补跑受理时记入主轮 runId，
    * 补跑轮出产出（或补跑失败回落静默提示）时清除。运行历史读侧
    * （CronJobService.listRuns 经 getCronEmptyRunSupersededRunIds）用它过滤：
@@ -14265,6 +14295,17 @@ this.logAssistantModelLabel(
     // run 起飞：登记 pending 条的生死锚（见 activeCronRunsByRunKey 的注释）。
     // 放在所有早退之后 —— 系统任务不 surface pending，不该占活跃位。
     this.rememberActiveCronRun(sessionKey, payload);
+    // [2026-11-18] 空跑补跑预算的「每轮重置」判据③：补跑受理之后第一条同 job 的
+    // started 事件就是本轮 spawn 的补跑轮，先分类再落唤醒条（判据见
+    // cronEmptyRunRetryAwaitingChild 字段注释）。刻意放在会话解析之前 —— 分类是
+    // job 级的，会话解析失败（缓存冷建不出会话）不该连带丢掉 child 识别。
+    this.classifyCronEmptyRunRetryChild(
+      isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : null,
+      resolveOpenClawCronRunHistoryKey(
+        sessionKey,
+        isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
+      ),
+    );
 
     // A local session that already exists in the sidebar keeps reporting its run
     // status. Delivery routing no longer enters into it: every scheduled task
@@ -15731,6 +15772,36 @@ this.logAssistantModelLabel(
     if (!delegate) return false;
     const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
     if (!jobId) return false;
+    // [2026-11-18] runId 以参数为准、sessionKey 的 `:run:` 后缀兜底（chat.final 的
+    // turn.runId 与 run key 同源；两者都缺席时按「同一轮」保守处理，不重置）。
+    // 后缀提取两形态通吃（agent:…:cron:…:run:x / cron:…:run:x）。
+    const sessionKeyRunSuffix = sessionKey.includes(':run:')
+      ? (sessionKey.split(':run:').pop()?.trim() || null)
+      : null;
+    const effectiveRunId = runId ?? sessionKeyRunSuffix ?? null;
+
+    // [2026-11-18] 预算按 run 重置（判据三件套见字段注释）：预算已花、但这次空跑的
+    // 是**另一条** run（下一个调度槽位，不是花掉预算的那条、也不是我们 spawn 的
+    // 补跑轮）→ 重置。死锁现场：job d0eb3a45 早上花掉预算后，08:00–08:35 连续 8 个
+    // 整点槽位零补跑零投递（「被吃了」）；旧语义预算只在「有产出」时清零，而预算
+    // 耗尽恰恰导致永远没有补跑去产出。每轮只补 1 次的语义不变（补跑轮自己空跑
+    // 不重置，防无限链）。
+    const spentRunId = this.cronEmptyRunRetrySpentRunIds.get(jobId) ?? null;
+    const isOwnRetryChild = effectiveRunId != null
+      && this.cronEmptyRunRetryChildRunIds.has(effectiveRunId);
+    if (
+      (this.cronEmptyRunRetryAttempts.get(jobId) ?? 0) > 0
+      && !isOwnRetryChild
+      && effectiveRunId !== spentRunId
+    ) {
+      this.cronEmptyRunRetryAttempts.delete(jobId);
+      console.debug(
+        '[OpenClawRuntime] a new scheduled cron run came up empty; resetting the empty-run retry budget for this run.',
+        `jobId=${jobId}`,
+        `runId=${effectiveRunId ?? 'unknown'}`,
+        `previousSpentRun=${spentRunId ?? 'unknown'}`,
+      );
+    }
 
     const attempts = this.cronEmptyRunRetryAttempts.get(jobId) ?? 0;
     if (attempts >= OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_MAX_ATTEMPTS) {
@@ -15745,6 +15816,13 @@ this.logAssistantModelLabel(
 
     const attempt = attempts + 1;
     this.cronEmptyRunRetryAttempts.set(jobId, attempt);
+    // [2026-11-18] 记下花掉预算的 run（重置判据①）与补跑轮识别标记（判据③）：
+    // 下一个同 job 的 started 事件在窗内到达即被认作本轮的补跑轮（见
+    // classifyCronEmptyRunRetryChild）。
+    if (effectiveRunId) {
+      this.cronEmptyRunRetrySpentRunIds.set(jobId, effectiveRunId);
+    }
+    this.cronEmptyRunRetryAwaitingChild = { jobId, atMs: Date.now() };
     // [2026-11-16] 记下被接管的主轮 runId：运行历史把这一行隐掉，补跑轮作为
     // 这轮任务的唯一交付行（见 cronEmptyRunSupersededRunIds 的注释）。
     if (runId) {
@@ -15780,6 +15858,12 @@ this.logAssistantModelLabel(
         // 「被接管」集合里摘出来——它要重新作为历史里的一行（带静默提示）。
         this.cronEmptyRunSupersededRunIds.delete(runId ?? '');
         this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+        // [2026-11-18] 花费记录与补跑轮识别标记一并回滚（没 spawn 出去就没有
+        // child 可认；spent 记录留着会让下一轮的「新 run」判据失真）。
+        this.cronEmptyRunRetrySpentRunIds.delete(jobId);
+        if (this.cronEmptyRunRetryAwaitingChild?.jobId === jobId) {
+          this.cronEmptyRunRetryAwaitingChild = null;
+        }
         if (this.store.getSession(sessionId)) {
           this.store.updateSession(sessionId, { status: 'completed' });
           // 回摆同样要广播（与上面置 running 的修复同因）：不推 sessionStatus，
@@ -15793,6 +15877,10 @@ this.logAssistantModelLabel(
       // 同 then 分支的受理失败：主轮不被接管，回静默提示、历史恢复成行。
       this.cronEmptyRunSupersededRunIds.delete(runId ?? '');
       this.cronEmptyRunRetryAttempts.set(jobId, attempts);
+      this.cronEmptyRunRetrySpentRunIds.delete(jobId);
+      if (this.cronEmptyRunRetryAwaitingChild?.jobId === jobId) {
+        this.cronEmptyRunRetryAwaitingChild = null;
+      }
       if (this.store.getSession(sessionId)) {
         this.store.updateSession(sessionId, { status: 'completed' });
         // 同上：回摆 completed 必须广播，renderer 才能跟上。
@@ -15801,6 +15889,39 @@ this.logAssistantModelLabel(
       }
     });
     return true;
+  }
+
+  /**
+   * [2026-11-18] 把「补跑受理之后第一条同 job 的 started 事件」认作本轮 spawn 的
+   * 补跑轮，记下它的 runId（判据③，见 cronEmptyRunRetryAwaitingChild 字段注释）。
+   * 补跑轮自己的空跑不重置预算（防「补跑空→再补」的无限链）。调用点是
+   * markCronSessionRunning —— started 事件一到这里、surface 唤醒条之后立刻分类。
+   *
+   * 惰性清理：childRunIds 只保留最近 1 小时的记录（每个补跑轮一条，量级极小）。
+   */
+  private classifyCronEmptyRunRetryChild(jobId: string | null, runKey: string | null): void {
+    const awaiting = this.cronEmptyRunRetryAwaitingChild;
+    if (!awaiting || awaiting.jobId !== jobId) return;
+    this.cronEmptyRunRetryAwaitingChild = null;
+    if (Date.now() - awaiting.atMs > OpenClawRuntimeAdapter.CRON_EMPTY_RUN_RETRY_CHILD_WINDOW_MS) {
+      return;
+    }
+    // runId 提取不能走 extractOpenClawCronRunIdFromSessionKey —— 它只认
+    // `agent:<agent>:cron:<job>:run:<id>` 形态，而 resolveOpenClawCronRunHistoryKey
+    // 产出的 run 级 key 是规范 cacheKey 形态（`cron:<job>:run:<id>`，agent 段被
+    // 归一掉了）。直接取 `:run:` 后缀，两形态通吃。
+    const childRunId = runKey ? (runKey.split(':run:').pop()?.trim() || null) : null;
+    if (!childRunId || childRunId === runKey) return;
+    const now = Date.now();
+    for (const [id, atMs] of this.cronEmptyRunRetryChildRunIds) {
+      if (now - atMs > 60 * 60_000) this.cronEmptyRunRetryChildRunIds.delete(id);
+    }
+    this.cronEmptyRunRetryChildRunIds.set(childRunId, now);
+    console.debug(
+      '[OpenClawRuntime] classified the freshly started cron run as an empty-run retry child.',
+      `jobId=${jobId}`,
+      `runId=${childRunId}`,
+    );
   }
 
   /**
@@ -19664,6 +19785,8 @@ this.logAssistantModelLabel(
     ) {
       const succeededJobId = parseUnattendedCronRunSessionKey(turn.sessionKey)?.jobId;
       if (succeededJobId && this.cronEmptyRunRetryAttempts.delete(succeededJobId)) {
+        // [2026-11-18] 花费记录一并清（预算已回满，重置判据不再需要它）。
+        this.cronEmptyRunRetrySpentRunIds.delete(succeededJobId);
         console.debug(
           '[OpenClawRuntime] cron run produced output; cleared the empty-run retry budget.',
           `jobId=${succeededJobId}`,

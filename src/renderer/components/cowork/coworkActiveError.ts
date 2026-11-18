@@ -1189,6 +1189,62 @@ export const resolveCoworkErrorGroupDisplay = (
   };
 };
 
+/**
+ * 「成功回复」= 一轮 run 的交付边界：非思考、非错误、有正文的 assistant 消息。
+ * 判据与 isHistoricizingMessage 的 assistant 半边同源（error fallback 那条被
+ * isCoworkErrorBearingMessage 划到错误那边，不会到这里）。
+ */
+const isSuccessfulRunReplyBoundary = (message: CoworkMessage): boolean => (
+  message.type === 'assistant'
+  && message.metadata?.isThinking !== true
+  && !isCoworkErrorBearingMessage(message)
+  && hasText(message.content)
+);
+
+/**
+ * 把一个 turn 里的错误按 **run 边界**切成多组呈现（每组一张卡片）。
+ *
+ * 为什么需要它（2026-11-18 用户报障「有的失败了，结果没显示报错信息」，微信镜像
+ * 会话 931e5b01 现场实证）：IM 播报型（announce）镜像会话没有 user 唤醒条分轮 ——
+ * 一次 user「你好」起的 turn 会把后续**所有**调度周期的产出装在一起。旧判据把
+ * 整个 turn 的错误**并成一张卡**（只在第一条错误的位置渲染）：11-11 那个 turn 塞了
+ * 14 条报错（跨 11-11 20:18 到 11-13 10:12 三个调度日），渲染出来的只有 20:18 那张，
+ * 11-12 的「服务端出现错误」、11-13 的「任务已暂停」全部零渲染 —— 数据在库里、
+ * 界面上一张卡都看不到。
+ *
+ * 「整组并卡」的原意是**同一次 run** 里主进程错误条 + 引擎兜底条不重复（2026-09-26
+ * 拍板）；跨 run 并组是误伤。修法：错误之间隔着一条成功回复（= 上一轮 run 已交付，
+ * 后面的错误属于**另一个 run**）就切段 —— 语义与 TERMINAL_RUN_ERROR_KEYS 同源
+ * （run 死了/交付了，后续错误必属另一轮）。conversation-only 告知照旧不进组
+ * （各自单独成卡，2026-10-19 拍板不变）。
+ *
+ * 输入是 turn 的**全量消息**（按顺序，含成功正文 —— 切段判据要看它们）；每段交给
+ * resolveCoworkErrorGroupDisplay 收敛（判词/详情源/去重语义逐段不变）。
+ */
+export const resolveCoworkErrorGroupDisplaysByRun = (
+  messages: readonly CoworkMessage[],
+  context?: { turnStart?: CoworkMessage | null; isPostpaid?: boolean },
+): CoworkErrorGroupDisplay[] => {
+  const groups: CoworkErrorGroupDisplay[] = [];
+  let segment: CoworkMessage[] = [];
+  const flush = (): void => {
+    if (segment.length === 0) return;
+    const display = resolveCoworkErrorGroupDisplay(segment, context);
+    segment = [];
+    if (display) groups.push(display);
+  };
+  for (const message of messages) {
+    if (isConversationOnlyError(message)) continue;
+    if (isCoworkErrorBearingMessage(message)) {
+      segment.push(message);
+      continue;
+    }
+    if (isSuccessfulRunReplyBoundary(message)) flush();
+  }
+  flush();
+  return groups;
+};
+
 /** 没有覆盖时的共享空集合（只读，调用方只做 `has` 查询）。 */
 const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
 
