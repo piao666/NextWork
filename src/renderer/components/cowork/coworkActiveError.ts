@@ -1483,6 +1483,36 @@ export const hasSuccessfulReplyAfter = (
   return false;
 };
 
+/**
+ * 这条错误之后，新一轮的 user 消息是否已经落库 —— **重试真正发出去**的判据。
+ *
+ * 2026-11-18 用户拍板（会话 f24ab248 现场）：报错条上点「重试」，重试轮一跑
+ * 1m19s，期间对话流里上一轮的报错**零显示**（warning 已被 dismiss 收掉、卡片被
+ * dismissedErrorGroupIds 压着等成功回复），跑完才冒出来 —— 用户原话「第二个任务
+ * 都开始执行了，执行过程中第一个后面异常没有任何返回」「非要第二个任务执行完了，
+ * 才显示第一个对话的报错信息」。修法：dismiss 收卡的窗口收缩到「点击重试 →
+ * 重发消息落库」那一两秒的交接真空期；重试的 user 消息一落（= 新一轮已在执行），
+ * 上一轮报错立即回到对话流卡片 —— 与 2026-11-11 拍板「历史报错（后有 user 消息）
+ * 回到消息流原卡片」是同一条规则；2026-09-28「重试过程要干净」不再覆盖整个执行期。
+ *
+ * 与 hasSuccessfulReplyAfter 的分工：那个认「跑成了」（成功回复），本函数认
+ * 「新一轮已开跑」（user 唤醒）。本函数触发更早；那个留着兜 IM 镜像这类没有
+ * user 唤醒条的会话（cron 重跑的产出直接以 assistant 形态落库，见 1117 现场）。
+ */
+export const hasUserMessageAfter = (
+  messages: readonly CoworkMessage[] | null | undefined,
+  messageId: string,
+): boolean => {
+  if (!messages?.length) return false;
+  const index = messages.findIndex(candidate => candidate.id === messageId);
+  if (index < 0) return false;
+  for (let next = index + 1; next < messages.length; next += 1) {
+    const candidate = messages[next];
+    if (candidate.type === 'user' && hasText(candidate.content)) return true;
+  }
+  return false;
+};
+
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (!detail) return null;

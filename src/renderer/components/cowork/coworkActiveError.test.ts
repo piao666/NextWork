@@ -5,6 +5,7 @@ import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   hasSuccessfulReplyAfter,
+  hasUserMessageAfter,
   resolveActiveCoworkError,
   resolveCoworkErrorGroupDisplay,
   resolveCoworkErrorGroupDisplaysByRun,
@@ -1546,6 +1547,58 @@ describe('hasSuccessfulReplyAfter —— 重试跑成后放回报错卡片', () 
     expect(hasSuccessfulReplyAfter(null, 'paused')).toBe(false);
     const items = [message({ id: 'reply', type: 'assistant', content: '好的' })];
     expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+});
+
+// 2026-11-18 用户拍板（会话 f24ab248 余额现场）：报错条上点「重试」，重试轮执行
+// 1m19s 期间对话流里上一轮报错零显示（warning 被 dismiss 收掉、卡片压着等成功
+// 回复），跑完才冒出来 —— 「第二个任务都开始执行了，执行过程中第一个后面异常
+// 没有任何返回」。hasUserMessageAfter 认「新一轮 user 已落库（重试已发出去）」，
+// 比成功回复判据更早触发：重试一开跑，报错就回到对话流。
+describe('hasUserMessageAfter —— 重试开跑即放回报错卡片', () => {
+  const balanceError = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '当前余额不足，请企业管理员充值后继续使用',
+    metadata: {
+      error: '当前余额不足，请企业管理员充值后继续使用',
+      errorKey: CoworkErrorI18nKey.InsufficientBalance,
+    },
+  });
+
+  test('重试的 user 消息已落库、尚无任何回复 → true（执行期间立即放回）', () => {
+    const items = [
+      message({ id: 'ask', type: 'user', content: '你直接根据手机号查好了' }),
+      balanceError('quota'),
+      message({ id: 'resent', type: 'user', content: '你直接根据手机号查好了' }),
+      message({ id: 'think', type: 'assistant', content: '思考中', metadata: { isThinking: true } }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(true);
+  });
+
+  test('重试刚点下去、重发还没落库（错误后只有 thinking/tool）→ false（继续收着）', () => {
+    const items = [
+      message({ id: 'ask', type: 'user', content: '你直接根据手机号查好了' }),
+      balanceError('quota'),
+      message({ id: 'think', type: 'assistant', content: '思考中', metadata: { isThinking: true } }),
+      message({ id: 'tool', type: 'tool_result', content: '(no output)' }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
+  });
+
+  test('错误后跟的是空 user 消息（无正文）→ false', () => {
+    const items = [
+      balanceError('quota'),
+      message({ id: 'empty', type: 'user', content: '' }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
+  });
+
+  test('消息 id 不在窗口里 / 空列表 → false（保守收起）', () => {
+    expect(hasUserMessageAfter([], 'quota')).toBe(false);
+    expect(hasUserMessageAfter(null, 'quota')).toBe(false);
+    const items = [message({ id: 'ask', type: 'user', content: '好的' })];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
   });
 });
 

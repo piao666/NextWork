@@ -182,7 +182,7 @@ import {
   shouldLoadNewerConversationMessages,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,hasSuccessfulReplyAfter,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -5035,19 +5035,20 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [activeError, currentSession?.id]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
-  // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。
+  // dismissedErrorGroupIds）。
   const suppressedErrorIds = useMemo(() => {
     const ids = new Set(activeError?.suppressedMessageIds ?? []);
-    // 重试**已经跑成**（这条报错之后落了成功的 assistant 回复）→ 释放，
-    // 报错回到消息流里的历史卡片。
-    //
-    // 2026-11-17 用户报障（诊断包 定时 减肥食谱推荐-533ca878）：定时任务暂停报错
-    // 「任务已暂停，正在执行的本次运行已取消。」后点「重试」重跑成功，对话记录里
-    // 那条报错彻底消失 —— 用户原话「应该显示：任务已暂停，正在执行的本次运行已
-    // 取消」。dismissedErrorGroupIds 是「重试中先收起来」的记账，只在重试进行期间
-    // 成立；跑完之后这条报错就是纯历史，按 2026-11-11 拍板（历史报错回到消息流
-    // 原卡片）必须放回来。判据见 hasSuccessfulReplyAfter。
+    // 2026-11-18 拍板（会话 f24ab248 余额现场）：重试**执行期间**上一轮报错必须
+    // 立即回到对话流 —— 用户原话「第二个任务都开始执行了，执行过程中第一个后面
+    // 异常没有任何返回」「非要第二个任务执行完了，才显示第一个对话的报错信息」。
+    // 旧判据只认 hasSuccessfulReplyAfter（跑成才放回），重试轮执行 1m19s 期间
+    // 报错零显示。dismiss 收卡的窗口收缩为「点击重试 → 重发 user 消息落库」那
+    // 一两秒交接真空期（09-28「重试过程要干净」的本意也只是这个瞬间，warning
+    // 收走、loading 点亮之间不闪旧卡）；重发的 user 消息一落（= 新一轮已在执行，
+    // 报错已是历史），卡片立即放回，与 2026-11-11 拍板「历史报错回到消息流原
+    // 卡片」同一条规则。IM 镜像等没有 user 唤醒条的会话由成功回复判据兜底（1117）。
     for (const id of dismissedErrorGroupIds) {
+      if (hasUserMessageAfter(messages, id)) continue;
       if (hasSuccessfulReplyAfter(messages, id)) continue;
       ids.add(id);
     }
