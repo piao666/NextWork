@@ -238,8 +238,35 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     this.stopAllSessions();
 
     activeSessionIds.forEach((sessionId) => {
-      this.emit('error', sessionId, ENGINE_SWITCHED_CODE);
+      this.emitErrorSafe(sessionId, ENGINE_SWITCHED_CODE);
     });
+  }
+
+  /**
+   * 2026-11-17 治本：router 是事件**转发层**（管道），但 `'error'` 是 EventEmitter
+   * 的特殊事件——无监听者时 emit 直接抛 ERR_UNHANDLED_ERROR。启动第二趟
+   * interrupted-run reconcile（main.ts initApp，早于 bindCoworkRuntimeForwarder
+   * 200 多行）现场：adapter surfaceCronRunInterruptedNotice → runtime emit
+   * 'error' → 本类转发 this.emit('error') → 无监听者 → 异常穿出 initApp，
+   * createWindow 永不执行，进程 code 0 退出（复现两次：11:40 会话 e6cc2599）。
+   *
+   * 契约：转发层的职责是把事件搬到上层，「上层暂时没接」不该让管道炸——
+   * 尤其 router 的监听者注册时机（main.ts bindCoworkRuntimeForwarder）天然晚于
+   * 启动预读。无监听者时降级为 warn 日志（事件内容不丢，可事后排查），有
+   * 监听者时行为不变。**不要**用 removeListener 探测后硬 emit——那会在并发
+   * 注册窗口期产生竞态；try/catch 是唯一无竞态的形态。
+   */
+  private emitErrorSafe(sessionId: string, error: unknown): void {
+    try {
+      this.emit('error', sessionId, error);
+    } catch (err) {
+      console.warn(
+        '[CoworkEngineRouter] error event dropped (no listener yet — startup preload or forwarder not bound):',
+        `session=${sessionId}`,
+        err instanceof Error ? err.message : err,
+        `original=${String(error).slice(0, 200)}`,
+      );
+    }
   }
 
   private bindRuntimeEvents(engine: CoworkAgentEngine, runtime: CoworkRuntime): void {
@@ -302,7 +329,8 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     runtime.on('error', (sessionId, error) => {
       this.sessionEngine.delete(sessionId);
       this.clearRequestEngineBySession(sessionId);
-      this.emit('error', sessionId, error);
+      // emitErrorSafe：见该方法注释——无监听者时降级 warn，不让转发层炸启动链。
+      this.emitErrorSafe(sessionId, error);
     });
 
     runtime.on('sessionStopped', (sessionId) => {

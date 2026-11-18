@@ -1,14 +1,20 @@
-import { describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   net: { fetch: vi.fn() },
 }));
 
+import { SkillRouteStatus } from './skillRouteDiagnostics';
 import {
+  isStage2EmptyFallbackEnabled,
   resolveSkillRouteLegs,
   routeTurnSkill,
+  routeTurnSkillDecision,
+  selectStage2EmptyFallbackCandidate,
   shortlistTurnSkills,
+  STAGE2_EMPTY_FALLBACK_ENV,
   type TurnSkillIndexEntry,
+  TurnSkillRouteFallback,
 } from './turnSkillRouter';
 
 const index: TurnSkillIndexEntry[] = [
@@ -39,11 +45,12 @@ describe('routeTurnSkill', () => {
     expect(requestBody.messages[0].content).toContain('you MUST select it');
   });
 
+  // 注意：`{"skillId":null}`（合法空判决）不在本组 —— 2026-11-03 起它由
+  // 「Stage2 空终选兜底」接管，见下面 `Stage2 空终选兜底` 一组。
   test.each([
     '{"skillId":"not-a-candidate"}',
     'not json',
-    '{"skillId":null}',
-  ])('rejects invalid or empty model selection: %s', async (content) => {
+  ])('rejects invalid or malformed model selection: %s', async (content) => {
     const fetchFn = vi.fn(async () => new Response(JSON.stringify({
       choices: [{ message: { content } }],
     }), { status: 200 }));
@@ -362,5 +369,485 @@ describe('shortlistTurnSkills', () => {
     const requestBody = JSON.parse(fetchFn.mock.calls[0]?.[1]?.body as string);
     const routerInput = JSON.parse(requestBody.messages[1].content);
     expect(routerInput.skills).toHaveLength(101);
+  });
+});
+
+/**
+ * 2026-11-03 新增：Stage2「空终选」兜底。
+ *
+ * 背景：P3 全量跑里 O08/T1（shortlist=`["docx","pdf"]`，Stage2 合法回
+ * `{"skillId":null}`）落成空终选，adapter 下发 `skillFilter: []`，Gateway 把它
+ * 读成「本轮不要技能」，模型反而看到全量技能目录。兜底只接管「Stage1 有候选 +
+ * Stage2 合法回空」这一格：请求失败 / 超时 / 越界 id 一律不兜底（上游坏了要让
+ * 它继续报错，不能把静默错误洗成错误路由）。
+ */
+describe('Stage2 空终选兜底（开关打开时）', () => {
+  // 2026-11-06 裁决：兜底默认关。本组验证「打开后」的行为，所以统一置 env；
+  // 默认关的行为见下面「Stage2 空终选兜底默认关」一组。
+  let savedEnv: string | undefined;
+  beforeEach(() => {
+    savedEnv = process.env[STAGE2_EMPTY_FALLBACK_ENV];
+    process.env[STAGE2_EMPTY_FALLBACK_ENV] = '1';
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env[STAGE2_EMPTY_FALLBACK_ENV];
+    else process.env[STAGE2_EMPTY_FALLBACK_ENV] = savedEnv;
+  });
+
+  const officeIndex: TurnSkillIndexEntry[] = [
+    { id: 'docx', name: 'docx', description: 'Word 文档生成与编辑' },
+    { id: 'pdf', name: 'pdf', description: 'PDF 生成与读取' },
+    { id: 'pptx', name: 'pptx', description: 'PowerPoint 演示文稿生成' },
+    { id: 'xlsx', name: 'xlsx', description: 'Excel 工作簿与公式' },
+  ];
+  const nullReply = () => new Response(JSON.stringify({
+    choices: [{ message: { content: '{"skillId":null}' } }],
+  }), { status: 200 });
+  const replyWith = (skillId: string) => new Response(JSON.stringify({
+    choices: [{ message: { content: JSON.stringify({ skillId }) } }],
+  }), { status: 200 });
+
+  test('(a) shortlist=[docx,pdf] + 合法空判决 → 兜底 docx（题目主格式顺序）', async () => {
+    const fetchFn = vi.fn(async () => nullReply());
+
+    const decision = await routeTurnSkillDecision({
+      prompt: '用下面三条须知同时产出 Word 和 PDF 两个文件：P3-O08-note.docx 与 P3-O08-note.pdf',
+      candidates: [officeIndex[0], officeIndex[1]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+
+    expect(decision).toEqual({
+      skillId: 'docx',
+      fallback: TurnSkillRouteFallback.Stage2Empty,
+      stage2Empty: true,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // 兼容入口：调用方（adapter）不改也能拿到兜底后的 id
+    await expect(routeTurnSkill({
+      prompt: '用下面三条须知同时产出 Word 和 PDF 两个文件',
+      candidates: [officeIndex[0], officeIndex[1]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    })).resolves.toBe('docx');
+  });
+
+  test('(a2) 题目先点名 PDF → 兜底 pdf（顺序跟着题目走，不是固定 docx 优先）', async () => {
+    const fetchFn = vi.fn(async () => nullReply());
+    await expect(routeTurnSkill({
+      prompt: '先出一份 PDF，再把同一份内容整理成 Word 文档',
+      candidates: [officeIndex[0], officeIndex[1]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    })).resolves.toBe('pdf');
+  });
+
+  test('(b) shortlist=[pptx] + 合法空判决 → 兜底 pptx', async () => {
+    const fetchFn = vi.fn(async () => nullReply());
+    const decision = await routeTurnSkillDecision({
+      prompt: '把上一轮的 Excel 结果做成 3 页 PPTX 演示文稿',
+      candidates: [officeIndex[2]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(decision.skillId).toBe('pptx');
+    expect(decision.fallback).toBe(TurnSkillRouteFallback.Stage2Empty);
+    expect(decision.stage2Empty).toBe(true);
+  });
+
+  test('(c) shortlist=[] + null → 仍是 null（Stage1 空不触发兜底，也不发请求）', async () => {
+    const fetchFn = vi.fn(async () => nullReply());
+    const decision = await routeTurnSkillDecision({
+      prompt: '写一篇文章',
+      candidates: [],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(decision).toEqual({ skillId: null });
+    expect(decision.fallback).toBeUndefined();
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  test('(d) Stage2 抛错 → null 且不抛（fail-open）', async () => {
+    const fetchFn = vi.fn(async () => { throw new Error('offline'); });
+    const decision = await routeTurnSkillDecision({
+      prompt: '把内容整理成 Word',
+      candidates: [officeIndex[0]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(decision).toEqual({ skillId: null });
+    expect(decision.stage2Empty).toBeUndefined();
+  });
+
+  test('Stage2 超时 → 不兜底（上游坏了，兜底会把静默错误变成错误路由）', async () => {
+    const attempts: Array<{ status: string; selectedId?: string | null; errorClass: string | null }> = [];
+    const hangingFetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => (
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      })
+    ));
+    const decision = await routeTurnSkillDecision({
+      prompt: '把内容做成 PPT',
+      candidates: [officeIndex[2]],
+      port: 1234,
+      model: 'router-model',
+      timeoutMs: 5,
+      fetchFn: hangingFetch as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push(attempt),
+    });
+    expect(decision).toEqual({ skillId: null });
+    expect(hangingFetch).toHaveBeenCalledTimes(1);
+    expect(attempts[0]).toMatchObject({ status: 'timeout', selectedId: null, errorClass: 'timeout' });
+  });
+
+  test('越界 id（invalid_choice）→ 不兜底，仍是 null 且可诊断', async () => {
+    const attempts: Array<{ status: string; errorClass: string | null }> = [];
+    const fetchFn = vi.fn(async () => replyWith('xlsx'));
+    const decision = await routeTurnSkillDecision({
+      prompt: '做成 Word',
+      candidates: [officeIndex[0], officeIndex[2]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push(attempt),
+    });
+    expect(decision).toEqual({ skillId: null });
+    expect(attempts[0]).toMatchObject({ status: 'invalid_choice', errorClass: 'id_outside_candidates' });
+  });
+
+  test('模型正常命中时返回字段与兜底前完全一致（不新增标记）', async () => {
+    const attempts: Array<{ status: string; selectedId?: string | null; errorClass: string | null }> = [];
+    const decision = await routeTurnSkillDecision({
+      prompt: '做一份 PDF',
+      candidates: [officeIndex[0], officeIndex[1]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: vi.fn(async () => replyWith('pdf')) as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push(attempt),
+    });
+    expect(decision).toEqual({ skillId: 'pdf' });
+    expect(attempts[0]).toMatchObject({ status: 'ok', selectedId: 'pdf', errorClass: null });
+  });
+
+  test('兜底在 trace 里留痕：status 仍是 no_match，errorClass 标 stage2_empty_fallback', async () => {
+    const attempts: Array<{ status: string; selectedId?: string | null; errorClass: string | null }> = [];
+    await routeTurnSkillDecision({
+      prompt: '同时产出 Word 与 PDF',
+      candidates: [officeIndex[0], officeIndex[1]],
+      port: 1234,
+      model: 'router-model',
+      fetchFn: vi.fn(async () => nullReply()) as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push(attempt),
+    });
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({
+      status: 'no_match',
+      selectedId: 'docx',
+      errorClass: 'stage2_empty_fallback',
+    });
+  });
+});
+
+/**
+ * 2026-11-06 裁决：Stage2 空终选兜底默认关。
+ *
+ * 灰度对照要求 native 臂恒为「原生 Stage2」：Laya 替 Stage2 终选，native 只在
+ * Laya 超时/报错时兜底。native 若默认带「空终选 → shortlist 第一名」的改写，
+ * 它的 none 率会被人为压低，对照失真。
+ */
+describe('Stage2 空终选兜底默认关', () => {
+  const docxPdf: TurnSkillIndexEntry[] = [
+    { id: 'docx', name: 'docx', description: 'Word' },
+    { id: 'pdf', name: 'pdf', description: 'PDF' },
+  ];
+  const nullReply = () => new Response(JSON.stringify({
+    choices: [{ message: { content: '{"skillId":null}' } }],
+  }), { status: 200 });
+
+  let savedEnv: string | undefined;
+  beforeEach(() => {
+    savedEnv = process.env[STAGE2_EMPTY_FALLBACK_ENV];
+    delete process.env[STAGE2_EMPTY_FALLBACK_ENV];
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env[STAGE2_EMPTY_FALLBACK_ENV];
+    else process.env[STAGE2_EMPTY_FALLBACK_ENV] = savedEnv;
+  });
+
+  test('isStage2EmptyFallbackEnabled：默认关，显式值优先，env 只认精确的 1', () => {
+    expect(isStage2EmptyFallbackEnabled(undefined, {})).toBe(false);
+    expect(isStage2EmptyFallbackEnabled(undefined, { [STAGE2_EMPTY_FALLBACK_ENV]: '1' })).toBe(true);
+    expect(isStage2EmptyFallbackEnabled(undefined, { [STAGE2_EMPTY_FALLBACK_ENV]: 'true' })).toBe(false);
+    expect(isStage2EmptyFallbackEnabled(undefined, { [STAGE2_EMPTY_FALLBACK_ENV]: '0' })).toBe(false);
+    expect(isStage2EmptyFallbackEnabled(true, {})).toBe(true);
+    expect(isStage2EmptyFallbackEnabled(false, { [STAGE2_EMPTY_FALLBACK_ENV]: '1' })).toBe(false);
+  });
+
+  test('默认：合法空判决保持 null，不被改写成 shortlist 第一名', async () => {
+    const attempts: Array<{ status: string; selectedId?: string | null; errorClass: string | null }> = [];
+    const decision = await routeTurnSkillDecision({
+      prompt: '同时产出 Word 和 PDF',
+      candidates: docxPdf,
+      port: 1234,
+      model: 'router-model',
+      fetchFn: vi.fn(async () => nullReply()) as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push(attempt),
+    });
+    expect(decision).toEqual({ skillId: null });
+    expect(attempts[0]).toMatchObject({ status: 'no_match', selectedId: null, errorClass: null });
+  });
+
+  test('routeTurnSkill 兼容入口默认同样返回 null', async () => {
+    await expect(routeTurnSkill({
+      prompt: '同时产出 Word 和 PDF',
+      candidates: docxPdf,
+      port: 1234,
+      model: 'router-model',
+      fetchFn: vi.fn(async () => nullReply()) as unknown as typeof fetch,
+    })).resolves.toBeNull();
+  });
+
+  test('显式 stage2EmptyFallback:true 才启用兜底（不依赖 env）', async () => {
+    const decision = await routeTurnSkillDecision({
+      prompt: '同时产出 Word 和 PDF',
+      candidates: docxPdf,
+      port: 1234,
+      model: 'router-model',
+      stage2EmptyFallback: true,
+      fetchFn: vi.fn(async () => nullReply()) as unknown as typeof fetch,
+    });
+    expect(decision.skillId).toBe('docx');
+    expect(decision.fallback).toBe(TurnSkillRouteFallback.Stage2Empty);
+  });
+});
+
+describe('selectStage2EmptyFallbackCandidate', () => {
+  const officeEntries: TurnSkillIndexEntry[] = [
+    { id: 'docx', name: 'docx', description: 'Word' },
+    { id: 'pdf', name: 'pdf', description: 'PDF' },
+    { id: 'pptx', name: 'pptx', description: 'PPT' },
+    { id: 'xlsx', name: 'xlsx', description: 'Excel' },
+  ];
+
+  test('非 Office 候选：取 shortlist 第一项（Stage1 已按相关性排序）', () => {
+    const candidates = [
+      { id: 'article-writer', name: '公众号文章写作', description: '撰写文章' },
+      { id: 'stock-analyzer', name: '股票分析', description: '分析股票' },
+    ];
+    expect(selectStage2EmptyFallbackCandidate(candidates, '帮我写点东西')?.id).toBe('article-writer');
+  });
+
+  test('多格式但题面没点名格式：仍取第一项', () => {
+    expect(selectStage2EmptyFallbackCandidate(
+      [officeEntries[3], officeEntries[0]],
+      '把这些内容整理交付一下',
+    )?.id).toBe('xlsx');
+  });
+
+  test('题面点名的格式不在候选里：退回第一项', () => {
+    expect(selectStage2EmptyFallbackCandidate(
+      [officeEntries[1], officeEntries[0]],
+      '做成一份 Excel 表格',
+    )?.id).toBe('pdf');
+  });
+
+  test('「表格」「文档」这类泛称不算点名格式：输入介质不该把兜底引向 xlsx', () => {
+    // 「表格」指输入介质，真正的输出格式是 PDF —— 泛称若算点名，这里会错选 xlsx。
+    expect(selectStage2EmptyFallbackCandidate(
+      [officeEntries[1], officeEntries[3]],
+      '把表格里的数据做成 PDF',
+    )?.id).toBe('pdf');
+    // 「文档」同样不收：没人点名格式时按 Stage1 相关性取第一项（此处 pdf）。
+    expect(selectStage2EmptyFallbackCandidate(
+      [officeEntries[1], officeEntries[0]],
+      '把这些内容整理成一份文档',
+    )?.id).toBe('pdf');
+  });
+
+  test('单候选 / 空候选 / 形状异常条目都不抛', () => {
+    expect(selectStage2EmptyFallbackCandidate([officeEntries[2]], '随便')?.id).toBe('pptx');
+    expect(selectStage2EmptyFallbackCandidate([], '随便')).toBeNull();
+    expect(selectStage2EmptyFallbackCandidate(
+      [{ id: '   ', name: 'broken', description: '' }],
+      '随便',
+    )).toBeNull();
+  });
+});
+
+/**
+ * F1（2026-11-06）：阶段 Schema 校验必须发生在**换腿循环内部**（requestRouterJson
+ * 的每一腿），而不是拿到 JSON 之后只在校验后置层挂牌。
+ *
+ * 锁四件事：
+ *   1. 能解析出 JSON ≠ 阶段应答合法（{"foo":1} / 缺 skillId 键）→ 该腿作废并换备腿；
+ *   2. 越界 id（invalid_choice）同样换腿；
+ *   3. 有效 none（candidateIds:[] / skillId:null）**不**换腿 —— 重问只会得到同一答案；
+ *   4. 换腿受 fallbackModels 腿列表约束，不无限重试（主+1 备共 2 次后 fail-open）。
+ */
+describe('F1: stage schema validation inside the retry loop', () => {
+  const f1Index: TurnSkillIndexEntry[] = [
+    { id: 'docx', name: 'docx', description: 'Word 文档生成与编辑' },
+    { id: 'pdf', name: 'pdf', description: 'PDF 生成与读取' },
+  ];
+  const reply = (content: string) => new Response(JSON.stringify({
+    choices: [{ message: { content } }],
+  }), { status: 200 });
+  /** 主腿 router-model + 备腿 router-backup：resolveSkillRouteLegs 去重后两条。 */
+  const twoLegs = { fallbackModels: ['router-backup'] };
+
+  test('Stage1 replies with an unrelated JSON object → first leg dies as invalid_json/shape, backup leg rescues', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply('{"foo":1}'))
+      .mockResolvedValueOnce(reply('{"candidateIds":["docx"]}'));
+    const result = await shortlistTurnSkills({
+      prompt: '做一个 Word 文档',
+      index: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(result.map(entry => entry.id)).toEqual(['docx']);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  test('Stage2 missing skillId key / object value → invalid_json/shape, backup leg rescues; valid ids pass', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply('{"chosen":"maybe"}'))
+      .mockResolvedValueOnce(reply('{"skillId":{"id":"docx"}}'))
+      .mockResolvedValueOnce(reply('{"skillId":"docx"}'));
+    const first = await routeTurnSkillDecision({
+      prompt: '做一个 Word 文档',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(first.skillId).toBeNull();
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    const second = await routeTurnSkillDecision({
+      prompt: '做一个 Word 文档',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+    expect(second).toEqual({ skillId: 'docx' });
+    expect(second.fallback).toBeUndefined();
+  });
+
+  test('Stage2 id outside the shortlist → invalid_choice/id_outside_candidates, backup leg rescues; single-leg case surfaces the final status', async () => {
+    // 备腿可用：主腿越界失败、备腿救回。失败腿不走 onAttempt（既有 trace 契约只在
+    // 结算时发一次，逐腿诊断在 console.warn），最终 emit 的是成功口径。
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply('{"skillId":"not-in-candidates"}'))
+      .mockResolvedValueOnce(reply('{"skillId":"pdf"}'));
+    const attempts: Array<{ status: string; errorClass: string | null; selectedId: string | null }> = [];
+    const decision = await routeTurnSkillDecision({
+      prompt: '做一个 Word 文档',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      onAttempt: attempt => attempts.push({
+        status: attempt.status,
+        errorClass: attempt.errorClass,
+        selectedId: attempt.selectedId,
+      }),
+    });
+    expect(decision.skillId).toBe('pdf');
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(attempts[0]).toMatchObject({ status: SkillRouteStatus.Ok, selectedId: 'pdf' });
+
+    // 双腿都越界（resolveSkillRouteLegs 默认会补 classify 兜底腿，opts 不传 fallbackModels
+    // 也无单腿形态）：invalid_choice 进入最终口径，选择落到 null（fail-open，Native 回
+    // 退不变），且不无限重试。
+    const allBadFetch = vi.fn()
+      .mockImplementation(async () => reply('{"skillId":"not-in-candidates"}'));
+    const allBadAttempts: Array<{ status: string; errorClass: string | null; selectedId: string | null }> = [];
+    const allBad = await routeTurnSkillDecision({
+      prompt: '做一个 Word 文档',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: allBadFetch as unknown as typeof fetch,
+      onAttempt: attempt => allBadAttempts.push({
+        status: attempt.status,
+        errorClass: attempt.errorClass,
+        selectedId: attempt.selectedId,
+      }),
+    });
+    expect(allBad).toEqual({ skillId: null });
+    expect(allBadFetch).toHaveBeenCalledTimes(2);
+    expect(allBadAttempts[0]).toMatchObject({
+      status: SkillRouteStatus.InvalidChoice,
+      errorClass: 'id_outside_candidates',
+      selectedId: null,
+    });
+  });
+
+  test('valid none never retries: Stage1 empty candidateIds and Stage2 explicit null each issue exactly one request', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(reply('{"candidateIds":[]}'));
+    await expect(shortlistTurnSkills({
+      prompt: '纯文本闲聊',
+      index: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: fetchFn as unknown as typeof fetch,
+    })).resolves.toEqual([]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    const selectionFetch = vi.fn()
+      .mockResolvedValueOnce(reply('{"skillId":null}'));
+    await expect(routeTurnSkillDecision({
+      prompt: '纯文本闲聊',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: selectionFetch as unknown as typeof fetch,
+    })).resolves.toEqual({ skillId: null });
+    expect(selectionFetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('no infinite retries: both legs failing schema → exactly 2 requests, then fail-open (no candidates / null selection)', async () => {
+    // 注：Response 是一次性流 —— 双腿场景必须每次新建（mockImplementation），
+    // 复用同一 Response 第二次 json() 会抛 already-read，被误记成 network 错误。
+    const shortlistFetch = vi.fn()
+      .mockImplementation(async () => reply('{"foo":"forever-bad"}'));
+    await expect(shortlistTurnSkills({
+      prompt: '做一个 Word 文档',
+      index: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: shortlistFetch as unknown as typeof fetch,
+    })).resolves.toEqual([]);
+    expect(shortlistFetch).toHaveBeenCalledTimes(2);
+
+    const routeFetch = vi.fn()
+      .mockImplementation(async () => reply('{"skillId":123}'));
+    await expect(routeTurnSkillDecision({
+      prompt: '做一个 Word 文档',
+      candidates: f1Index,
+      port: 1234,
+      model: 'router-model',
+      ...twoLegs,
+      fetchFn: routeFetch as unknown as typeof fetch,
+    })).resolves.toEqual({ skillId: null });
+    expect(routeFetch).toHaveBeenCalledTimes(2);
   });
 });

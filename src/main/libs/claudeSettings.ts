@@ -32,6 +32,12 @@ import {
 } from './coworkOpenAICompatProxy';
 import { readOpenAICodexAuthFile } from './openaiCodexAuth';
 import { hasXaiOAuthCredential } from './xaiAuth';
+// 手选专用（自部署）模型：不在服务端目录，主进程静态供给元数据（2026-11-16，
+// 详见 coworkAutoFailover.ts 该常量的注释；循环引用不存在——那边只 import 类型）。
+import {
+  AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA,
+  isAutoFailoverManualOnlyModel,
+} from './agentEngine/coworkAutoFailover';
 
 type LocalProviderConfig = Omit<SharedProviderConfig, 'apiFormat'> & {
   apiFormat?: ApiFormat | 'native';
@@ -448,6 +454,21 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
 
 export function evaluateServerModelRunGate(modelId: string): ServerModelRunGateResult {
   const normalizedModelId = modelId.trim();
+  // 手选专用（自部署）模型不在服务端目录，缓存里自然没有 —— 静态元数据放行
+  // （2026-11-16）。字段口径按「无 runtimeProfile 的服务端模型」那条既有回退：
+  // Kimi-K3 候选走内置档案，其余按 metadata 原样放行（下面的强校验只对「服务端
+  // 明确声明过 runtimeProfile」的模型生效，注释见 MoonshotKimiK3 那段）。静态
+  // 元数据已含 apiFormat=openai / supportsToolCalling / agenticReady，即按无
+  // runtimeProfile 形态放行后链路仍能对齐 direct 通道的最低要求。
+  if (!normalizedModelId || !serverModelMetadataCache.has(normalizedModelId)) {
+    const manualOnlyMetadata = normalizedModelId
+      ? AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[normalizedModelId]
+      : undefined;
+    if (manualOnlyMetadata) {
+      const { modelId: _ignored, ...metadata } = manualOnlyMetadata;
+      return { allowed: true, metadata: { modelId: normalizedModelId, ...metadata } };
+    }
+  }
   const cachedMetadata = normalizedModelId
     ? serverModelMetadataCache.get(normalizedModelId)
     : undefined;
@@ -535,7 +556,12 @@ function buildServerFallbackModels(effectiveModelId: string): NonNullable<LocalP
 
   // 只在清单里确实有这个模型（有元数据）时才补一条。模型已被服务端下架时
   // 补进去等于把一个服务端不认的模型报给引擎，调用必然失败。
-  const cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  // 手选专用（自部署）模型例外（2026-11-16）：服务端目录不下发它是常态，
+  // 用户手选要求跑它就得注册——静态元数据供给，真跑不通由引擎如实报错。
+  let cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  if (!cachedMeta && isAutoFailoverManualOnlyModel(effectiveModelId)) {
+    cachedMeta = AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[effectiveModelId];
+  }
   if (cachedMeta && !models.some(model => model.id === effectiveModelId)) {
     models.unshift({
       id: effectiveModelId,
@@ -729,7 +755,16 @@ function tryLobsteraiServerFallback(modelId?: string): MatchedProvider | null {
   // models.providers[...].models[] entry」并拒绝整个 turn，用户看到的是
   // 模型不可用。回退到清单里的默认文本模型，让 primary 与 allowlist 都落在
   // 可用模型上。
-  let cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  //
+  // 2026-11-16 例外：手选专用（自部署）模型不在服务端目录里是常态而非下架
+  // ——用户手选它就是明确要求跑它（用户口径「非要选择，那是他自己的要求」），
+  // 判成「已下架」无声换成目录默认等于无视手选。这里注入静态元数据放行；
+  // 真跑不通时由引擎/运行时如实报错，用户看得见、可重试。auto 侧不受影响：
+  // 一切 auto 自动选择仍被 isAutoFailoverManualOnlyModel 挡在这批模型之外。
+  let cachedMeta = serverModelMetadataCache.get(effectiveModelId)
+    ?? (isAutoFailoverManualOnlyModel(effectiveModelId)
+      ? AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[effectiveModelId]
+      : undefined);
   if (!cachedMeta && serverModelMetadataCache.size > 0) {
     const fallbackModelId = resolveCatalogFallbackModelId();
     if (fallbackModelId) {

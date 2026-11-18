@@ -1437,7 +1437,11 @@ describe('OpenClawConfigSync runtime config output', () => {
         input: ['text'],
       }),
     ]));
-    expect(provider.models).toHaveLength(7);
+    // 2026-11-17：第 8 个是 xjyh-ds-flash（手选专用静态注册，见
+    // AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA 的七道闸提交）；服务端清单 7 个
+    // 之外多出的 manual-only 不影响下方逐项断言——each 只核对已知形态。
+    expect(provider.models).toHaveLength(8);
+    expect(JSON.stringify(provider.models)).toContain('xjyh-ds-flash');
     expect(JSON.stringify(provider.models)).toContain('cacheControlFormat');
     expect(JSON.stringify(provider.models)).not.toContain('supportsLongCacheRetention');
     expect(config.agents.defaults.models).toEqual(expect.objectContaining({

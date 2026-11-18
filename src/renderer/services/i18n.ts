@@ -1215,6 +1215,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkModelSettingsAction: '前往模型设置',
     modelGroupServer: '套餐模型',
     modelGroupUser: '自定义模型',
+    // 2026-11-16：手选专用（自部署）模型小节标题——auto 关闭时才显示的那批。
+    modelGroupManualOnly: '自部署模型',
     modelSelectorCurrentModel: '当前使用',
     modelSelectorMoreModels: '更多模型',
     // 2026-10-26：modelSelectorLockedOverlay / modelSelectorLockedModelHint /
@@ -5800,6 +5802,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkModelSettingsAction: 'Go to Model Settings',
     modelGroupServer: 'Plan Models',
     modelGroupUser: 'Custom Models',
+    // 2026-11-16: manual-only (self-hosted) model section — visible only when auto is off.
+    modelGroupManualOnly: 'Self-hosted Models',
     modelSelectorCurrentModel: 'In use',
     modelSelectorMoreModels: 'More models',
     // 2026-10-26: removed modelSelectorLockedOverlay / modelSelectorLockedModelHint /

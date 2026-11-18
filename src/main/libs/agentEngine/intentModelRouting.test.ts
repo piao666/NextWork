@@ -3,16 +3,17 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { AUTO_FAILOVER_CANDIDATE_CHAINS } from './coworkAutoFailover';
 import {
   CATEGORY_DIMENSION,
-  DIMENSION_LABEL,
-  MODEL_LATENCY_CEILING_MS,
-  SCORED_DIMENSIONS,
-  type ModelRoutingCatalogEntry,
   describeModelDimensionScore,
+  DIMENSION_LABEL,
   getModelRoutingCatalog,
   isLatencyGated,
+  MODEL_LATENCY_CEILING_MS,
+  MODEL_TTFT_MS,
+  type ModelRoutingCatalogEntry,
   resolveDimensionForCategory,
   resolveDimensionOrderedChain,
   resolveModelDimensionScore,
+  SCORED_DIMENSIONS,
   setModelRoutingCatalogProvider,
 } from './intentModelRouting';
 
@@ -31,7 +32,8 @@ const DEFAULT_CHAIN = AUTO_FAILOVER_CANDIDATE_CHAINS.default;
  * - composite（deepseek-v4-pro-0813 无 scoreMa → 落 score；composite-only-model
  *   **只有** score，专门给「综合分不得越级压过实测分」的断言用）；
  * - 无任何分（doubao-seed-2-0-lite-260215）；
- * - 延迟闸（qwen3.7-max 在本地 MODEL_TTFT_MS 表里 ttft 8990ms）；
+ * - 延迟闸数据在表但已被实测刷新放行（qwen3.7-max 1200 / qwen3.6-plus 698，
+ *   2026-11-15 直连实测，均低于 3000 闸线——闸语义由 isLatencyGated 断言承保）；
  * - 目录外模型（断言里现造 id）。
  */
 const CATALOG: readonly ModelRoutingCatalogEntry[] = [
@@ -39,6 +41,8 @@ const CATALOG: readonly ModelRoutingCatalogEntry[] = [
   { modelId: 'deepseek-v4-pro-0813', group: '2', score: 69.1, scoreCo: 62.0, scoreRe: 71.2 },
   { modelId: 'kimi-k2.6', group: '2', score: 70.9, scoreMa: 76.8 },
   { modelId: 'qwen3.7-max', group: '2', score: 67.6, scoreMa: 82.1 },
+  // 排序闸行为断言的注入样板：scoreMa 88 最高，测试内注入 ttft 9999 被闸。
+  { modelId: 'test-gated-model', group: '2', score: 67.0, scoreMa: 88.8 },
   { modelId: 'composite-only-model', group: '2', score: 99.9 },
   { modelId: 'qwen3.6-flash', group: '1', score: 54.3, scoreAg: 48.6 },
   { modelId: 'doubao-seed-2-0-lite-260215', group: '1' },
@@ -51,6 +55,10 @@ const resetCatalog = (): void => setModelRoutingCatalogProvider(() => null);
 
 beforeEach(resetCatalog);
 afterEach(resetCatalog);
+// 清理被闸样板的运行时注入（Readonly 是类型防军用，对象本体可写；测试契约：注入必清）。
+afterEach(() => {
+  delete (MODEL_TTFT_MS as Record<string, number>)['test-gated-model'];
+});
 
 describe('resolveDimensionForCategory · category → 榜单维度', () => {
   test.each([
@@ -140,10 +148,11 @@ describe('resolveModelDimensionScore · 服务端维度分 → 综合分 两级�
 });
 
 describe('isLatencyGated · 维度 head 的延迟闸（本地 TTFT 数据，动态化后刻意保留）', () => {
-  test('实测慢模型被闸住', () => {
+  test('延期闸判定核：2026-11-15 直连实测刷新后两个 qwen 均过闸', () => {
     expect(MODEL_LATENCY_CEILING_MS).toBe(3000);
-    expect(isLatencyGated('qwen3.7-max')).toBe(true);      // 实测 ttft 8.99s
-    expect(isLatencyGated('qwen3.6-plus')).toBe(true);     // 4.46s
+    // 旧值 8990/4460（0911 token proxy）已废止——直连实测 1200/698 低于闸线。
+    expect(isLatencyGated('qwen3.7-max')).toBe(false);      // 直连实测 1200ms
+    expect(isLatencyGated('qwen3.6-plus')).toBe(false);     // 直连实测 698ms
   });
 
   test('快模型与无延迟数据的模型都不闸（缺数据不该被惩罚）', () => {
@@ -178,12 +187,14 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
 
   test('数学维度：维度分降序、同分保链序、慢模型被闸到队尾、无数据殿后', () => {
     injectCatalog();
+    // 直连实测刷新后表内无真实被闸模型——注入临时样板复现「最高分被闸」形态。
+    (MODEL_TTFT_MS as Record<string, number>)['test-gated-model'] = 9999;
     const chain = [
       'kimi-k2.6',                       // scoreMa 76.8（measured，链内位次 0）
       'glm-5.3',                         // scoreMa 76.8（measured，同分保序在 kimi 后）
       'doubao-seed-2-0-lite-260215',     // 无任何分（evidence 2）
       'deepseek-v4-pro-0813',            // 无 scoreMa → composite 69.1（evidence 1）
-      'qwen3.7-max',                     // scoreMa 82.1 最高，但 ttft 8.99s 被闸
+      'test-gated-model',                // scoreMa 88.8 最高，注入 ttft 9999 被闸
     ];
     const ordered = resolveDimensionOrderedChain(chain, 'math');
     // 同分 76.8：kimi（原链位 0）在 glm-5.3（位 1）前 —— 稳定排序保链内原序。
@@ -193,7 +204,7 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
     expect(ordered[3]).toBe('doubao-seed-2-0-lite-260215');
     // ⚠️ 闸的语义是「不能当 head、整体排到未闸者之后」，**不是**「绝对末位」：
     // 被闸者彼此之间仍按证据级/能力分排。这里只有一个被闸者 → 末位。
-    expect(ordered[ordered.length - 1]).toBe('qwen3.7-max');
+    expect(ordered[ordered.length - 1]).toBe('test-gated-model');
     // 链成员不丢失。
     expect(new Set(ordered)).toEqual(new Set(chain));
   });
@@ -231,8 +242,9 @@ describe('describeModelDimensionScore · 日志可读性', () => {
     expect(describeModelDimensionScore('glm-5.3', 'code')).toBe('glm-5.3 编程=60.5(实测)');
     expect(describeModelDimensionScore('deepseek-v4-pro-0813', 'math'))
       .toBe('deepseek-v4-pro-0813 数学=69.1(综合)');
+    // 2026-11-15 直连实测刷新（8990→1200）：qwen3.7-max 过闸，不再附带延迟闸标注。
     expect(describeModelDimensionScore('qwen3.7-max', 'math'))
-      .toBe('qwen3.7-max 数学=82.1(实测,延迟闸(8990ms))');
+      .toBe('qwen3.7-max 数学=82.1(实测)');
     expect(describeModelDimensionScore('nobody', 'math')).toBe('nobody 数学=无数据');
     // 目录里有条目但无分 → 无数据（不是 0 分）。
     expect(describeModelDimensionScore('doubao-seed-2-0-lite-260215', 'code'))
@@ -255,11 +267,12 @@ describe('防腐化断言 · 动态化之后的口径（2026-11-09）', () => {
    * 3. 本地 MODEL_TTFT_MS 仍然被引用（延迟闸数据刻意保留，删表会静默放行慢
    *    模型当 head）。
    */
-  test('MODEL_TTFT_MS 仍覆盖全部被闸模型的 id（延迟闸数据没被误删）', () => {
-    const gated = ['qwen3.7-max', 'qwen3.6-plus'];
-    for (const model of gated) {
-      expect(isLatencyGated(model)).toBe(true);
-    }
+  test('延迟闸数据没被误删：缺表项 ≠ 慢（缺数据不闸）', () => {
+    // 2026-11-15 直连实测刷新后表内无被闸样板；qwen 两个的过闸断言归
+    // isLatencyGated 组单一来源（上一组），此处只剩「删表放行」护栏：
+    // 有人误删某模型表项 → 该模型静默过闸——此断言钉住「缺数据 ≠ 被闸」语义。
+    expect(isLatencyGated('nobody-model')).toBe(false);
+    expect(MODEL_LATENCY_CEILING_MS).toBe(3000);
   });
 
   test('SCORED_DIMENSIONS 仍是 8 个真实维度（category 映射表的完整性依赖它）', () => {

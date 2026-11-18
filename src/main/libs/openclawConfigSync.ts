@@ -62,6 +62,9 @@ import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from '../skills/mediaSkillVisibility';
 import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
+// 手选专用（自部署）模型：服务端目录不下发，网关白名单由此静态供给（2026-11-16，
+// 详见 coworkAutoFailover.ts 该常量注释；循环引用不存在——那边只 import 类型）。
+import { AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA } from './agentEngine/coworkAutoFailover';
 import {
   getAllServerModelMetadata,
   listProviderSourceEntries,
@@ -3329,7 +3332,12 @@ export class OpenClawConfigSync {
           if (serverModels.length === 0) {
             upsertProviderModel(lobsteraiProviderConfig, firstServerSel.providerConfig.models[0]);
           } else {
-            for (const sm of serverModels) {
+            // 手选专用（自部署）模型并进网关白名单（2026-11-16）：用户手选它时
+            // sessions.patch 会把它钉到会话上，网关只认 models.providers[...].models[]
+            // 清单——不在清单里就是 `model not allowed: lobsterai-server/xjyh-ds-flash`
+            // （18:45 实测），请求根本发不到模型层。静态元数据注册；auto 侧的选择
+            // 闸（isAutoFailoverManualOnlyModel）不受影响，这里只解决「手选可见可用」。
+            for (const sm of [...serverModels, ...Object.values(AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA)]) {
               const serverApiType = normalizeServerApiType(sm.apiFormat);
               const serverSel = buildProviderSelection({
                 apiKey: 'proxy-managed',
