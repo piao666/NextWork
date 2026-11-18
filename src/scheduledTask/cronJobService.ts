@@ -175,6 +175,14 @@ interface GatewayJob {
    * 只有「已到点、启用中、目标被别的任务占着」时才有值（2026-11-16）。
    */
   deliveryQueueAhead?: number;
+  /**
+   * [2026-11-18] 引擎 job 的触发条件脚本（`job.trigger.script`，对话里模型
+   * 创建/更新任务时可挂）。带 trigger 的 job 每槽先评估脚本，fire:false 整轮
+   * 跳过（不执行 agentTurn、run 记 skipped）。App 此前对这个字段全盲：
+   * 列表/详情看不见、表单改不动（现场案例 PMO 任务被门死六天）。
+   * 引擎 schema 见 cron.ts:716——patch `trigger: null` 可清除。
+   */
+  trigger?: { script?: unknown } | null;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -226,6 +234,13 @@ interface GatewayRunLogEntry {
  */
 const CRON_RUNS_MIN_PAGE_SIZE = 50;
 const CRON_RUNS_MAX_PAGE_SIZE = 200;
+
+/**
+ * 引擎 displayName 的硬上限（openclaw/src/cron/service/jobs.ts:52
+ * `CRON_DECLARATIVE_LABEL_MAX_LENGTH = 200`）。超长会整条 cron.update 被拒，
+ * 而 name 没有长度限制——改名的 patch 必须先过这道闸。
+ */
+const CRON_DISPLAY_NAME_MAX_LENGTH = 200;
 
 /**
  * listAllRuns 单次加载最多向引擎翻的页数（每页 ≤200 行，即最多看 2000 行原始
@@ -1039,6 +1054,10 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
     state: mapGatewayTaskState(job.state, delivery, job.deliveryQueueAhead),
     createdAt: new Date(safeFiniteNumber(job.createdAtMs, Date.now())).toISOString(),
     updatedAt: new Date(safeFiniteNumber(job.updatedAtMs, Date.now())).toISOString(),
+    // [2026-11-18] 触发条件脚本存在性：不透脚本原文（对用户无意义且可能很长），
+    // 只立标志。UI 靠它提示「条件不满足时轮次会被跳过」并给出移除动作。
+    // 判据用 job.trigger 非空——引擎 normalize 保证挂了 trigger 就有 script。
+    ...(job.trigger ? { hasTriggerScript: true } : {}),
   };
 }
 
@@ -1559,7 +1578,26 @@ export class CronJobService {
     const client = await this.client();
     const patch: Record<string, unknown> = {};
 
-    if (input.name !== undefined) patch.name = input.name;
+    if (input.name !== undefined) {
+      patch.name = input.name;
+      // [2026-11-18] 展示名同步：展示侧一律 displayName 优先（resolveTaskDisplayName），
+      // 而表单「标题」只写 name——用户改多少次标题，列表/详情/左侧会话标题都钉死
+      // 旧 displayName（现场：标题改了，卡片仍显「PMO 归档（工作日 17:30）」）。
+      // 引擎 cron.update 支持 patch displayName（jobs.ts:320 normalize 可设可清），
+      // 这里跟着 name 一起写新标题。name 身份语义不变（路由前缀照旧跟 name 走）。
+      //
+      // 长度闸：引擎对 displayName 有 200 字符硬上限（jobs.ts:52
+      // CRON_DECLARATIVE_LABEL_MAX_LENGTH，超了直接抛错），而 name 没有任何
+      // 长度限制。标题超长时跳过同步（保持旧展示名）而不是让整次保存失败——
+      // 改名本身不该因为展示层约束被拒。
+      if (input.name.trim().length <= CRON_DISPLAY_NAME_MAX_LENGTH) {
+        patch.displayName = input.name;
+      }
+    }
+    // [2026-11-18] 显式移除触发条件脚本：详情页「移除触发条件」按钮的唯一来路。
+    // 引擎 patch 语义「trigger in patch + null = 删除」（jobs.ts:350-352）。
+    // 不挂在表单保存上：表单不拥有的字段沿用原值（1112 原则）。
+    if (input.clearTriggerScript) patch.trigger = null;
     if (input.description !== undefined) {
       patch.description = input.description || undefined;
     }

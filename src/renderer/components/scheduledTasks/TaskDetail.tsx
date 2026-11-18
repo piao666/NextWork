@@ -169,6 +169,28 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     }
   }, [task.enabled, task.id]);
 
+  // [2026-11-18] 移除触发条件脚本：显式动作（表单保存不带它——表单不拥有的
+  // 字段沿用原值）。成功后返回的 task 已无 hasTriggerScript，本条横幅随之消失；
+  // 成败都 toast —— 横幅消失是唯一视觉反馈，失败时不能静默。
+  const [removingTriggerScript, setRemovingTriggerScript] = useState(false);
+  const handleRemoveTriggerScript = React.useCallback(async () => {
+    if (removingTriggerScript) return;
+    setRemovingTriggerScript(true);
+    try {
+      await scheduledTaskService.updateTaskById(task.id, { clearTriggerScript: true });
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('scheduledTasksTriggerScriptRemoved'),
+      }));
+    } catch {
+      // updateTaskById 已把错误 dispatch 进列表状态；再补一条 toast 让人看见。
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('scheduledTasksTriggerScriptRemoveFailed'),
+      }));
+    } finally {
+      setRemovingTriggerScript(false);
+    }
+  }, [task.id, removingTriggerScript]);
+
   const promptText = task.payload.kind === 'systemEvent' ? task.payload.text : task.payload.message;
   const deliveryLabel = formatDeliveryLabel(task.delivery, {
     conversations: deliveryConversations,
@@ -451,6 +473,29 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         {skippedNotice && (
           <div className="mt-3 break-words rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
             {skippedNotice}
+          </div>
+        )}
+        {/* [2026-11-18] 触发条件脚本横幅：引擎 job.trigger 存在即显示。带 trigger
+            的任务条件不满足时整轮跳过（不执行/不产出/run 记 skipped），而任务状态
+            芯片仍显「成功」——用户只看到「任务成功但啥都没发生」。横幅给出成因
+            与自救动作（移除），黄色系与「跳过」提示同族、不是报错红。 */}
+        {task.hasTriggerScript && (
+          <div className="mt-3 flex items-start justify-between gap-3 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
+            <span className="min-w-0 break-words">
+              {i18nService.t('scheduledTasksTriggerScriptNotice')}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleRemoveTriggerScript()}
+              disabled={removingTriggerScript}
+              className="shrink-0 rounded-md border border-yellow-500/30 px-2 py-1 text-xs font-medium text-yellow-700 transition-colors hover:bg-yellow-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-yellow-400"
+            >
+              {removingTriggerScript ? (
+                <LoadingIcon className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                i18nService.t('scheduledTasksTriggerScriptRemove')
+              )}
+            </button>
           </div>
         )}
         {showConsecutiveWarning && (

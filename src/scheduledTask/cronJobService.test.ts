@@ -934,6 +934,105 @@ describe('CronJobService job model cache', () => {
   });
 });
 
+// [2026-11-18] 展示名与触发条件脚本的两个 patch 出口（PMO 现场 job d275dc89）：
+//  ① 表单「标题」只写 name，展示侧却 displayName 优先 —— 改多少次标题，列表/
+//    详情/左侧会话标题都钉死旧 displayName；
+//  ② 模型在对话里给 job 挂了 trigger.script，条件不满足时整轮跳过（不执行、
+//    不产出），而 App 没有任何入口能移除它。
+describe('CronJobService name/displayName sync and trigger-script removal', () => {
+  const makeService = (jobOverrides: Record<string, unknown>, updated: Record<string, unknown>) => {
+    const existing = makeGatewayJob(jobOverrides);
+    const after = makeGatewayJob(updated);
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') return { jobs: [existing] } as T;
+      if (method === 'cron.update') return after as T;
+      return {} as T;
+    });
+    return {
+      request,
+      service: new CronJobService({
+        getGatewayClient: () => ({ request }),
+        ensureGatewayReady: async () => {},
+      }),
+    };
+  };
+
+  test('renaming a task patches displayName alongside name', async () => {
+    // 现状：name 是英文 slug，displayName 是创建时抄下的旧中文名。
+    const { request, service } = makeService(
+      { name: 'pmo-archive', displayName: 'PMO 归档（工作日 17:30）' },
+      { name: 'PMO 归档巡检', displayName: 'PMO 归档巡检' },
+    );
+
+    const task = await service.updateJob('job-1', { name: 'PMO 归档巡检' });
+
+    expect(request).toHaveBeenCalledWith('cron.update', {
+      id: 'job-1',
+      patch: { name: 'PMO 归档巡检', displayName: 'PMO 归档巡检' },
+    });
+    // 列表/详情读的是 displayName 优先 —— 返回值也必须是新名，否则 UI 要等下一轮轮询。
+    expect(task.displayName).toBe('PMO 归档巡检');
+  });
+
+  test('edits that do not touch the name leave displayName alone', async () => {
+    // 表单不拥有的字段沿用原值（1112 原则）：改调度/投递不能顺手把展示名抹成 slug。
+    const { request, service } = makeService(
+      { name: 'pmo-archive', displayName: 'PMO 归档（工作日 17:30）' },
+      { name: 'pmo-archive', displayName: 'PMO 归档（工作日 17:30）' },
+    );
+
+    await service.updateJob('job-1', { enabled: false });
+
+    const [, args] = request.mock.calls.find(([method]) => method === 'cron.update')!;
+    expect(args.patch).toEqual({ enabled: false });
+  });
+
+  test('skips the displayName patch for titles over the engine 200-char cap', async () => {
+    // 引擎对 displayName 有 200 字符硬上限（超了整条 cron.update 被拒），而 name
+    // 没有长度限制。超长标题必须只改 name，不能让改名本身保存失败。
+    const longName = 'x'.repeat(201);
+    const { request, service } = makeService(
+      { name: 'pmo-archive', displayName: '旧名' },
+      { name: longName, displayName: '旧名' },
+    );
+
+    await service.updateJob('job-1', { name: longName });
+
+    const [, args] = request.mock.calls.find(([method]) => method === 'cron.update')!;
+    expect(args.patch).toEqual({ name: longName });
+  });
+
+  test('clearTriggerScript patches trigger:null (engine delete semantics)', async () => {
+    const { request, service } = makeService(
+      { trigger: { script: 'return { fire: false }' } },
+      {},
+    );
+
+    await service.updateJob('job-1', { clearTriggerScript: true });
+
+    // 引擎 patch 语义：trigger in patch + null = 删除（jobs.ts:350-352）。
+    expect(request).toHaveBeenCalledWith('cron.update', {
+      id: 'job-1',
+      patch: { trigger: null },
+    });
+  });
+
+  test('plain form saves never clear the trigger script', async () => {
+    const { request, service } = makeService(
+      { trigger: { script: 'return { fire: false }' } },
+      {},
+    );
+
+    await service.updateJob('job-1', {
+      description: 'updated',
+      payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
+    });
+
+    const [, args] = request.mock.calls.find(([method]) => method === 'cron.update')!;
+    expect('trigger' in (args.patch as Record<string, unknown>)).toBe(false);
+  });
+});
+
 // [1110 需求] announce 投递默认下发 bestEffort=true：引擎的 bestEffort 分支让
 // 「通知没送出去（如钉钉连接器被关）」只降级为未投递，任务主体不再整轮 error。
 // none/webhook 不盖；显式 boolean 照传（将来做开关时直接用）。
@@ -1442,6 +1541,20 @@ describe('mapGatewayJob', () => {
     expect(mapGatewayJob(makeGatewayJob({ displayName: '   ' })).displayName).toBeUndefined();
     // 老 job 没有这个字段
     expect(mapGatewayJob(makeGatewayJob()).displayName).toBeUndefined();
+  });
+
+  // [2026-11-18] 触发条件脚本存在性：带 trigger 的 job 每槽先评估脚本，
+  // fire:false 整轮跳过（不执行/不产出）。App 此前对这个字段全盲 ——
+  // PMO 任务被门死六天后，列表/详情都看不出任务上挂着条件。
+  test('flags jobs that carry a trigger-condition script', () => {
+    const withTrigger = mapGatewayJob(
+      makeGatewayJob({ trigger: { script: 'return { fire: false }' } }),
+    );
+    expect(withTrigger.hasTriggerScript).toBe(true);
+
+    // 没有 trigger 的 job 不落这个字段（undefined，不是 false —— 与「老 job 缺席」同形）。
+    expect(mapGatewayJob(makeGatewayJob()).hasTriggerScript).toBeUndefined();
+    expect(mapGatewayJob(makeGatewayJob({ trigger: null })).hasTriggerScript).toBeUndefined();
   });
 
   test('keeps native cron fields without legacy wrappers', () => {    const job = mapGatewayJob({

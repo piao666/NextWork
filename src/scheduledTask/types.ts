@@ -104,6 +104,17 @@ export interface ScheduledTask {
    * 显示的**实际**跑的模型走 run.model，与本字段无关。
    */
   autoFallbackOriginalModel?: string;
+  /**
+   * [2026-11-18] 引擎 job 上挂着触发条件脚本（`job.trigger.script`）。
+   *
+   * 对话里模型创建/更新任务时可能顺手挂上（现场案例：PMO 任务被分身挂了
+   * 触发脚本，从挂上起一次都没 fire）。引擎语义：带 trigger 的 job 每槽先
+   * 评估脚本，`fire:false` 整轮跳过——不执行 agentTurn、不产出、不投递，
+   * run 记 skipped。App 表单不展示也改不动这个字段，用户「更新任务」救不
+   * 回来——所以至少要**看得见**（详情页提示 + 运行行「触发条件未满足」），
+   * 并提供显式移除动作（ScheduledTaskInput.clearTriggerScript）。
+   */
+  hasTriggerScript?: boolean;
 }
 
 export interface ScheduledTaskRun {
@@ -176,6 +187,13 @@ export interface ScheduledTaskInput {
    * 引擎不新建同名 job——修 P-16 迁移非幂等。
    */
   declarationKey?: string;
+  /**
+   * [2026-11-18] 显式清除引擎 job 上的触发条件脚本（cron.update patch
+   * `trigger: null`）。只由详情页的「移除触发条件」按钮置 true——表单保存
+   * 不带它：表单不拥有的字段沿用原值（1112 原则），不能顺手抹掉模型挂的
+   * 条件逻辑；移除必须是用户的显式动作。
+   */
+  clearTriggerScript?: boolean;
 }
 
 export interface ScheduledTaskStatusEvent {
