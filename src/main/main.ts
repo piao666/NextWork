@@ -5288,6 +5288,23 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
+            // 微信重扫码换绑后插件会删掉旧 bot 账号：新账号与同一 peer 的会话
+            // 接管旧会话，避免左侧同一个人多出一条「[微信] 私聊」。数据源与
+            // scheduledTask 的换绑对账同口径（引擎 state 目录 accounts.json）。
+            isWeixinAccountLive: (accountId: string) => {
+              try {
+                const stateDir = getOpenClawEngineManager().getStateDir();
+                const indexPath = path.join(stateDir, 'openclaw-weixin', 'accounts.json');
+                const parsedIndex: unknown = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+                if (!Array.isArray(parsedIndex)) return null;
+                const wanted = accountId.trim().toLowerCase();
+                return parsedIndex.some(
+                  id => typeof id === 'string' && id.trim().toLowerCase() === wanted,
+                );
+              } catch {
+                return null;
+              }
+            },
             // 切换 cron 投递渠道时旧会话被 reclaim 删除 —— 主进程发起的写入要
             // 自己推 `cowork:sessions:changed`（渲染侧列表唯一的刷新入口），
             // 否则侧边栏留着死条目、点进去 not found（2026-11-09 现场）。

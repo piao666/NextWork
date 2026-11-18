@@ -1608,3 +1608,193 @@ test('findCronSessionIdByJobId 在本地会话休眠保留后按投递形态排�
   deliveryPhase = 'none';
   expect(sync.findCronSessionIdByJobId('tips-job')).toBe(localSession.id);
 });
+
+// --- 引擎占位账号（default）会话键 ---
+
+/**
+ * 2026-11-17 现场（任务 21e110af「歌曲分享」，用户 zskjyxgs）：定时任务的
+ * delivery 不带 accountId，引擎造投递镜像路由键时把空账号兜底成
+ * DEFAULT_ACCOUNT_ID（`default`），gateway 里就多出
+ * `agent:main:openclaw-weixin:default:direct:<peer>` 这条会话。应用侧若照常
+ * 建壳，左侧同一个人会冒出「[微信] 私聊」第 2、第 3 条，且后续每轮投递都往
+ * 最新那条里写。这里钉住：占位账号键只能归并到 peer 的已有会话。
+ */
+test('channel sync maps engine placeholder-account weixin keys onto the peer conversation', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const mappings = [
+    {
+      imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}`,
+      platform: 'weixin' as const,
+      coworkSessionId: 'cowork-weixin',
+      agentId: 'main',
+      openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+      createdAt: 1,
+      lastActiveAt: 2,
+    },
+  ];
+  const createSession = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (id === 'cowork-weixin'
+        ? {
+          id,
+          title: '[微信] 私聊',
+          claudeSessionId: null,
+          status: 'idle' as const,
+          pinned: false,
+          cwd: '/tmp',
+          systemPrompt: '',
+          modelOverride: '',
+          executionMode: 'local',
+          activeSkillIds: [],
+          agentId: 'main',
+          messages: [],
+          createdAt: 1,
+          updatedAt: 1,
+        }
+        : null),
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => mappings,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const placeholderKey = `agent:main:openclaw-weixin:default:direct:${peer}`;
+  expect(sync.isChannelSessionKey(placeholderKey)).toBe(true);
+  expect(sync.resolveOrCreateSession(placeholderKey)).toBe('cowork-weixin');
+  expect(sync.resolveSession(placeholderKey)).toBe('cowork-weixin');
+  expect(createSession).not.toHaveBeenCalled();
+});
+
+test('channel sync skips engine placeholder-account weixin keys without a real conversation', () => {
+  const createSession = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => [],
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const placeholderKey = 'agent:main:openclaw-weixin:default:direct:o9cq80@im.wechat';
+  expect(sync.resolveOrCreateSession(placeholderKey)).toBe(null);
+  expect(createSession).not.toHaveBeenCalled();
+});
+
+/**
+ * 微信重扫码换绑（2026-11-17 现场）：插件按同一 userId 删掉旧 bot 账号，旧
+ * 账号名下的会话再也收不到消息。新账号与同一 peer 的会话若照常新建，左侧就会
+ * 多出一条「[微信] 私聊」，用户看到「旧对话不再继续」。这里钉住接管逻辑。
+ */
+function makeWeixinRebindSync(options: {
+  mappings: Array<Record<string, unknown>>;
+  liveAccountIds: string[];
+}) {
+  const createSession = vi.fn();
+  const createSessionMapping = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (id === 'cowork-old'
+        ? {
+          id,
+          title: '[微信] 私聊',
+          claudeSessionId: null,
+          status: 'idle' as const,
+          pinned: false,
+          cwd: '/tmp',
+          systemPrompt: '',
+          modelOverride: '',
+          executionMode: 'local',
+          activeSkillIds: [],
+          agentId: 'main',
+          messages: [],
+          createdAt: 1,
+          updatedAt: 1,
+        }
+        : null),
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => options.mappings,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping,
+    },
+    getDefaultCwd: () => '/tmp',
+    isWeixinAccountLive: accountId => options.liveAccountIds.includes(accountId),
+  });
+  return { sync, createSession, createSessionMapping };
+}
+
+test('channel sync rebinds a dead weixin account conversation onto the new account', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const { sync, createSession, createSessionMapping } = makeWeixinRebindSync({
+    mappings: [
+      {
+        imConversationId: `373f6ccf35e6-im-bot:direct:${peer}`,
+        platform: 'weixin',
+        coworkSessionId: 'cowork-old',
+        agentId: 'main',
+        openClawSessionKey: `agent:main:openclaw-weixin:373f6ccf35e6-im-bot:direct:${peer}`,
+        createdAt: 1,
+        lastActiveAt: 1,
+      },
+    ],
+    liveAccountIds: ['108e2f3d7b4b-im-bot'],
+  });
+
+  const sessionKey = `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`;
+  expect(sync.resolveOrCreateSession(sessionKey)).toBe('cowork-old');
+  expect(createSession).not.toHaveBeenCalled();
+  expect(createSessionMapping).toHaveBeenCalledWith(
+    `108e2f3d7b4b-im-bot:direct:${peer}`,
+    'weixin',
+    'cowork-old',
+    'main',
+    sessionKey,
+  );
+});
+
+test('channel sync keeps separate conversations when both weixin accounts are live', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const { sync, createSession, createSessionMapping } = makeWeixinRebindSync({
+    mappings: [
+      {
+        imConversationId: `373f6ccf35e6-im-bot:direct:${peer}`,
+        platform: 'weixin',
+        coworkSessionId: 'cowork-old',
+        agentId: 'main',
+        openClawSessionKey: `agent:main:openclaw-weixin:373f6ccf35e6-im-bot:direct:${peer}`,
+        createdAt: 1,
+        lastActiveAt: 1,
+      },
+    ],
+    liveAccountIds: ['373f6ccf35e6-im-bot', '108e2f3d7b4b-im-bot'],
+  });
+  // createSession 会抛错，说明走到了新建分支（本用例只关心不该接管）。
+  createSession.mockImplementation(() => {
+    throw new Error('createSession called');
+  });
+
+  expect(() => sync.resolveOrCreateSession(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toThrow('createSession called');
+  expect(createSessionMapping).not.toHaveBeenCalled();
+});
