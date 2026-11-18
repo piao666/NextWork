@@ -1620,6 +1620,52 @@ const isLobsteraiKimiReasoningModel = (providerName: string, modelId: string): b
   return KIMI_REASONING_MODEL_PATTERN.test(normalized);
 };
 
+/**
+ * GLM 系（glm-5.x）无服务端 thinkingConfig / runtime profile 时的 thinking 参数
+ * 兜底（1118）。与 0918 deepseek / 1106 kimi 兜底是**同一根因**：LobsterAI baseUrl
+ * 被改写为本地 token proxy 端点后，引擎 openai-completions-compat 的
+ * supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint（endpointClass=local）
+ * 默认 false，thinking 档位意图被静默丢弃，请求体不带任何 thinking 参数。
+ * 后果（2026-11-18 线上现场，run 12646d87 / job d0eb3a45「每日发送3个成语」）：
+ * glm-5.3 用自家默认强度思考，160 秒里 130 秒是思考链（首思 44s + 收尾 86s），
+ * 简单任务被模型「过度认真」对待。
+ *
+ * 网关真机实测（本地 proxy 47976 直发，2026-11-18）：
+ * - `reasoning_effort` 值域为 **low / high / max**（minimal/medium 400，
+ *   错误体明示 `'reasoning_effort' must be one of: 'low', 'high', 'max'`）；
+ * - zai 双参数形态（`thinking:{type:enabled,clear_thinking:false}` +
+ *   `reasoning_effort:low`）HTTP 200，推理正确分离进 reasoning_content；
+ * - 纯 `thinking:{type:enabled}` 也 200（值域闸只管 reasoning_effort）。
+ *
+ * 实现：与 kimi 兜底不同，glm 网关值域不含引擎语义档 minimal/medium，靠引擎
+ * 降级链（openai-reasoning-effort.ts minimal→low、值域外取首个可用档）会把
+ * medium 意图静默落到 low。所以这里直接下发 `thinkingLevelMap` 显式映射语义档
+ * → glm 值域（medium→high 保「中等偏强」意图、minimal→low、off 走 thinking
+ * disabled 分支），并声明 zai thinkingFormat 打开引擎的 thinking 双参数形态。
+ * 服务端 thinkingConfig / runtime profile 在场时不覆盖（它们优先级更高）。
+ */
+const GLM_REASONING_MODEL_PATTERN = /^glm-\d+(?:\.\d+)?$/;
+const isLobsteraiGlmReasoningModel = (providerName: string, modelId: string): boolean => {
+  if (providerName !== ProviderName.LobsteraiServer) return false;
+  const normalized = modelId.trim().toLowerCase();
+  return GLM_REASONING_MODEL_PATTERN.test(normalized);
+};
+
+/** glm 系网关实测值域（见上注释）；引擎换算链据此过滤 wire 值。 */
+const OPENCLAW_GLM_FALLBACK_REASONING_EFFORTS: readonly string[] = [
+  'low', 'high', 'max',
+];
+
+/** 语义档 → glm 值域的显式映射（不经降级链，意图保真）。 */
+const OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP: OpenClawThinkingLevelMap = {
+  minimal: 'low',
+  low: 'low',
+  medium: 'high',
+  high: 'high',
+  xhigh: 'max',
+  max: 'max',
+};
+
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -2046,6 +2092,23 @@ export const buildProviderSelection = (options: {
       ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
     ];
   }
+  // GLM 系兜底（1118，现场与值域实测见 isLobsteraiGlmReasoningModel 注释）：
+  // 值域 low/high/max 与引擎语义档不重合，除 effort 总闸外还要下发
+  // thinkingLevelMap 显式映射 + zai thinkingFormat（thinking 双参数形态）。
+  // 服务端 thinkingConfig / runtime profile 在场时不覆盖（优先级更高）。
+  let glmFallbackThinkingLevelMap: OpenClawThinkingLevelMap | undefined;
+  if (
+    isLobsteraiGlmReasoningModel(providerName, sessionModelId)
+    && !thinkingRuntimeConfig
+    && !runtimeProfileDefinition
+  ) {
+    modelCompatFields.thinkingFormat = 'zai';
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...OPENCLAW_GLM_FALLBACK_REASONING_EFFORTS,
+    ];
+    glmFallbackThinkingLevelMap = { ...OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP };
+  }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
   // maxTokens 的合法上界也按它校验——输出上限与「压缩触发窗口」是两件事，
@@ -2103,9 +2166,11 @@ export const buildProviderSelection = (options: {
           api,
           input: modelInput,
           ...(reasoning !== undefined ? { reasoning } : {}),
-          ...(runtimeProfileDefinition || thinkingRuntimeConfig
+          ...(runtimeProfileDefinition || thinkingRuntimeConfig || glmFallbackThinkingLevelMap
             ? {
+                // glm 兜底 map 优先级最低（服务端/runtime profile 在场时它们覆盖同键）。
                 thinkingLevelMap: {
+                  ...(glmFallbackThinkingLevelMap ?? {}),
                   ...(runtimeProfileDefinition?.thinkingLevelMap ?? {}),
                   ...(thinkingRuntimeConfig?.thinkingLevelMap ?? {}),
                 },

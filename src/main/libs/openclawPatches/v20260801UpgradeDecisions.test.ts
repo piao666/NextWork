@@ -84,6 +84,10 @@ const RETAINED_PATCHES = [
   'openclaw-image-optimize-failure-keeps-original.patch',
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
+  // 2026-11-18（glm 思考过长案）：zai thinkingFormat 分支补发 reasoning_effort
+  // ——GLM 思考强度只受 effort 控制（实测 1759 vs 100 字符），不发等于放任模型
+  // 默认强度。客户端配套在 openclawConfigSync 下发 zai compat + 值域 + levelMap。
+  'openclaw-zai-glm-reasoning-effort.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

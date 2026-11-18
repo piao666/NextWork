@@ -2300,3 +2300,36 @@ renderer）。方案、溯源与影响评估全文见
 
 **退役条件**：引擎升级到 ≥2026.11.x（上游 #172068 系已含彻底版）时整体删掉本 patch；
 仅 `subagent-followup` 拼接帽若上游加了同等兜底也一并退役。
+
+## zai thinkingFormat 分支补发 reasoning_effort（1118 现场案）
+
+**patch 名**：`openclaw-zai-glm-reasoning-effort.patch`（11 行 / 1 文件，
+`packages/ai/src/providers/openai-completions.ts`）。
+
+**现象**：glm-5.3 经本地 token proxy 的请求思考时长失控——「每日发送 3 个成语」
+（job d0eb3a45 / run 12646d87）单轮 160 秒，其中 130 秒是思考链。根因有两层：
+（1）引擎 openai-completions-compat 的 `supportsReasoningEffort` 因
+`usesExplicitProxyLikeEndpoint`（endpointClass=local）默认 false，thinking 档位意图
+被静默丢弃，请求体不带任何 thinking 参数；（2）客户端 glm 系无兜底（deepseek
+0918 / kimi 1106 都有，glm 被漏掉）。
+
+**修法**：zai thinkingFormat 分支在发 `thinking:{type,clear_thinking}` 的同时，
+按与其他 format 分支相同的 `compat.supportsReasoningEffort` 闸补发
+`reasoning_effort`。effort 值在到达该分支前已完成模型感知换算
+（thinkingLevelMap / reasoningEffortMap / resolveOpenAIReasoningEffortForModel），
+所以这里只是补发送，不做换算。GLM 思考强度只受 effort 控制——本地 proxy 真机
+实测同一 prompt：只发 thinking 思考 1759 字符，thinking+effort=low 思考 100 字符
+（17 倍差）。值域实测 low/high/max（minimal/medium 400，
+错误体明示 `'reasoning_effort' must be one of: 'low','high','max'`）。
+
+**客户端配套**（不在本 patch 内，`openclawConfigSync.ts`）：`isLobsteraiGlmReasoningModel`
+兜底下发 `thinkingFormat:'zai'` + `supportedReasoningEfforts:['low','high','max']` +
+`thinkingLevelMap`（语义档显式映射 minimal→low / medium→high / xhigh→max，
+不经引擎降级链保意图）；服务端 thinkingConfig / runtime profile 在场时不覆盖。
+
+**测试**：`openclaw-completions.compat.test.ts` 83 passed（含
+openai-completions.test / openai-completions-params / openai-reasoning-effort）；
+客户端 `openclawConfigSync.test.ts` 35 passed（含新增 GLM 兜底 3 用例）。
+
+**生效条件**：需重建 runtime（OPENCLAW_FORCE_BUILD=1 或 patchHash 变化触发）并
+重启应用。算法归因文档《2026-11-18-glm53问题归因与修复方向.md》中的 P1 项即此。

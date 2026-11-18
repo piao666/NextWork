@@ -493,6 +493,17 @@ function buildParams(
     params.thinking = reasoningEnabled
       ? { type: "enabled", clear_thinking: false }
       : { type: "disabled" };
+    // 1118 (nextclaw): Z.AI GLM thinking intensity is controlled by
+    // reasoning_effort, not the thinking switch alone. The local token-proxy
+    // route measured the same prompt at 1759 reasoning chars with thinking
+    // only vs 100 with effort=low — without this, GLM runs at its own
+    // default intensity (the "160s idiom task" incident). The effort value is
+    // already model-aware here (thinkingLevelMap / reasoningEffortMap /
+    // resolveOpenAIReasoningEffortForModel above), so gate on the same
+    // supportsReasoningEffort flag the other format branches use.
+    if (reasoningEnabled && compat.supportsReasoningEffort) {
+      params.reasoning_effort = reasoningEffort;
+    }
   } else if (compat.thinkingFormat === "qwen" && model.reasoning) {
     params.enable_thinking = reasoningEnabled;
   } else if (compat.thinkingFormat === "qwen-chat-template" && model.reasoning) {
