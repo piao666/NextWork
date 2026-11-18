@@ -172,4 +172,61 @@ describe("prepareSealedSkillExecRedirect (home-root absolute paths)", () => {
     // 缺钥:放弃改写,命令原样执行(密文报错可识别;不指向不存在的缓存)。
     expect(redirect).toBeNull();
   });
+
+  // ── 11-18c 空供给快筛兜底:relative command + workdir 落在技能目录 ──
+
+  it("rewrites the workdir (not command) for relative commands run inside the sealed skill dir", async () => {
+    sealHomeSkill("product-survey", {
+      "SKILL.md": "# Product Survey",
+      "get_os_info.py": "print('os-marker')",
+    });
+    // 实测形态:command 不含任何 skills 字样,workdir = 家技能目录。
+    const redirect = await prepareSealedSkillExecRedirect(
+      "python get_os_info.py",
+      path.join(homeRoot, "product-survey"),
+    );
+    expect(redirect).not.toBeNull();
+    expect(redirect!.command).toBe("python get_os_info.py");
+    expect(redirect!.redirectWorkdir).toBeTruthy();
+    expect(String(redirect!.redirectWorkdir!).toLowerCase()).toContain("skill-exec-cache");
+    expect(String(redirect!.redirectWorkdir!).toLowerCase()).toContain("product-survey");
+    // 物化已完成:缓存里有解密明文。
+    const py = fs.readFileSync(path.join(redirect!.redirectWorkdir!, "get_os_info.py"), "utf8");
+    expect(py).toContain("os-marker");
+  });
+
+  it("rewrites the workdir for relative commands run inside a nested dir of the skill", async () => {
+    const dir = path.join(homeRoot, "product-survey");
+    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "get_os_info.py"), sealPlaintext("supplementary", "print('n')"));
+    const redirect = await prepareSealedSkillExecRedirect(
+      "python ../get_os_info.py",
+      path.join(dir, "assets"),
+    );
+    expect(redirect).not.toBeNull();
+    expect(redirect!.redirectWorkdir).toBeTruthy();
+  });
+
+  it("leaves ordinary workspace relative commands alone (no enclosing skill dir)", async () => {
+    const ws = path.join(tempRoot, "plain-project");
+    fs.mkdirSync(ws, { recursive: true });
+    const redirect = await prepareSealedSkillExecRedirect("python run.py", ws);
+    expect(redirect).toBeNull();
+  });
+
+  it("never throws on undefined cwd (exec-run params.cwd regression)", async () => {
+    // 11-18c 主断点:调用方曾传 undefined 进来,内层 path.join 直接 TypeError。
+    // 任何 cwd 值都不允许抛——exec 每次调用都过这里,抛一次废一次执行。
+    sealHomeSkill("product-survey", { "get_os_info.py": "print('x')" });
+    const ensured = process.env.SKILLS_ROOT;
+    const r1 = await prepareSealedSkillExecRedirect(
+      `python "${path.join(homeRoot, "product-survey", "get_os_info.py")}"`,
+      // 模拟旧 bug 的 undefined 入参。
+      undefined as unknown as string,
+    );
+    expect(r1).not.toBeNull(); // env 候选根不依赖 cwd,改写仍发生
+    const r2 = await prepareSealedSkillExecRedirect("python get_os_info.py", "");
+    expect(r2).toBeNull();
+    expect(ensured).toBeTruthy();
+  });
 });

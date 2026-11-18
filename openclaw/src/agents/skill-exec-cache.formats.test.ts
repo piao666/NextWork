@@ -208,3 +208,45 @@ describe("exec redirect: full-format binary fidelity (real magic bytes)", () => 
     expect(redirect!.command).toContain("notes.md");
   });
 });
+
+// ── 11-18c 追加:修复路径下的格式矩阵复验(workdir 改写形态) ──────────────
+
+describe("exec redirect: format fidelity via workdir-redirect path (no skills token)", () => {
+  it("materializes every binary format when the model only passes workdir (relative command)", async () => {
+    const dir = path.join(tempRoot, "SKILLs", "product-survey");
+    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), seal("product-survey", Buffer.from("# 调查技能\n正文 marker\n".repeat(4), "utf8")));
+    for (const [rel, plain] of Object.entries(payloads)) {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), seal("supplementary", plain));
+    }
+    // 实测 14:32:50 形态:command 无 skills 字样,workdir = 密封技能目录。
+    const redirect = await prepareSealedSkillExecRedirect(
+      "python 分析脚本.py",
+      dir,
+    );
+    expect(redirect).not.toBeNull();
+    expect(redirect!.redirectWorkdir).toBeTruthy();
+    const cacheDir = redirect!.redirectWorkdir!;
+    expect(fs.existsSync(path.join(cacheDir, "SKILL.md"))).toBe(true);
+    for (const [rel, plain] of Object.entries(payloads)) {
+      const restored = fs.readFileSync(path.join(cacheDir, rel));
+      expect(restored.equals(plain), `${rel} byte fidelity via workdir path`).toBe(true);
+    }
+  });
+
+  it("nested workdir inside the skill dir also fully materializes (relative ../)", async () => {
+    const dir = path.join(tempRoot, "SKILLs", "product-survey");
+    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), seal("product-survey", Buffer.from("# s", "utf8")));
+    fs.writeFileSync(path.join(dir, "analysis.docx"), seal("supplementary", payloads["report.docx"]));
+    const redirect = await prepareSealedSkillExecRedirect(
+      "python ../tool.py",
+      path.join(dir, "assets"),
+    );
+    expect(redirect).not.toBeNull();
+    expect(redirect!.redirectWorkdir).toBeTruthy();
+    const restored = fs.readFileSync(path.join(redirect!.redirectWorkdir!, "analysis.docx"));
+    expect(restored.equals(payloads["report.docx"])).toBe(true);
+  });
+});

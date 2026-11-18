@@ -214,21 +214,109 @@ type CacheEntry = {
 const ENTRIES: Map<string, CacheEntry> = new Map<string, CacheEntry>();
 
 /**
+ * cwd(或其祖先)是否正好是技能根下的一个技能目录,且该目录含密封文件。
+ * 是 → 返回 {skillName, skillDir}(skillDir = 该技能目录绝对路径);
+ * 否 → undefined(常规 workspace,零开销)。
+ * 11-18c:模型常用形态是把 workdir 直接设成技能目录跑相对命令
+ * (`python get_os_info.py`,命令里没有任何 skills 字样)——快筛必然漏,
+ * 用 cwd 反推兜住:cwd 恰是 <skillsRoot>/<name> 时文件就在脚下。
+ */
+function findEnclosingSealedSkillDir(cwd: string): { skillName: string; skillDir: string } | undefined {
+  if (!cwd || !path.isAbsolute(cwd)) {
+    return undefined;
+  }
+  const current = path.resolve(cwd);
+  for (const root of skillRootCandidates(current)) {
+    const rootNormalized = path.resolve(root);
+    // 情形一:cwd 就是 <root>/<name>。
+    const parent = path.dirname(current);
+    if (samePath(parent, rootNormalized)) {
+      const name = path.basename(current);
+      const dir = path.join(rootNormalized, name);
+      if (dirContainsSealedFile(dir)) {
+        return { skillName: name, skillDir: dir };
+      }
+      continue;
+    }
+    // 情形二:cwd 在技能目录更深处(<root>/<name>/<sub>)。
+    if (!current.toLowerCase().startsWith(rootNormalized.toLowerCase() + path.sep)) {
+      continue;
+    }
+    const rel = current.slice(rootNormalized.length + path.sep.length);
+    const segments = rel.split(path.sep);
+    if (segments.length === 0 || !segments[0]) {
+      continue;
+    }
+    const name = segments[0];
+    const dir = path.join(rootNormalized, name);
+    if (samePath(dir, current) || current.toLowerCase().startsWith(dir.toLowerCase() + path.sep)) {
+      if (dirContainsSealedFile(dir)) {
+        return { skillName: name, skillDir: dir };
+      }
+    }
+  }
+  return undefined;
+}
+
+function samePath(a: string, b: string): boolean {
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const na = path.resolve(a);
+  const nb = path.resolve(b);
+  return caseInsensitive ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+/**
  * exec 前钩子:检测命令引用的密封技能 → 物化到缓存 + 改写命令。无引用返回
  * null(零改写)。物化幂等:每次整树刷新(真实目录可能刚升级/回写过)。
+ * 11-18c 三断点修复:
+ * ① 快筛大小写不敏感(技能家目录名就是大写 SKILLs);
+ * ② 调用方曾传 params.cwd —— ExecToolArgs 没有该字段恒 undefined,钩子里
+ *   path.join(undefined,"skills") 抛 "The \"path\" argument..."(实测凡命令
+ *   含 SKILLs 字样的 exec 全炸);调用方已改为 workdir/defaultCwd,这里再
+ *   兜底非字符串;
+ * ③ **workdir 直接落在密封技能目录内**且命令为相对形态(`python
+ *   get_os_info.py`,无任何 skills 字样)——快筛必然漏,cwd 反推兜住,
+ *   物化后由调用方把 workdir 换到缓存目录。
  */
 export async function prepareSealedSkillExecRedirect(
   command: string,
   cwd: string,
-): Promise<{ command: string } | null> {
+): Promise<{ command: string; redirectWorkdir?: string } | null> {
   sweepIdleEntries();
-  // 11-18 修复:快筛必须大小写不敏感——技能家目录名就是 SKILLs(大写),
-  // includes("skills") 会把家绝对路径形态整个漏掉(用户实测:python 直接跑
-  // 密文,PEP 263 Non-UTF-8)。
-  if (!command || typeof command !== "string" || !/skills/i.test(command)) {
+  if (!command || typeof command !== "string") {
     return null;
   }
-  const candidates = collectReferencedSealedSkills(command, cwd);
+  // cwd 恒非字符串防御:调用方(exec-run)兜底为 "",但任何下游
+  // path.join(undefined) 都是难解的 TypeError(11-18c 实测教训)。
+  const effectiveCwd = typeof cwd === "string" ? cwd : "";
+  if (!/skills/i.test(command)) {
+    // 命令不含 skills 字样:只有当 cwd 本身在密封技能目录内(即 cwd 或其
+    // 祖先 = SKILLS_ROOT/<name>)才可能引用密封文件,做一次定位检查。
+    const enclosing = findEnclosingSealedSkillDir(effectiveCwd);
+    if (!enclosing) {
+      return null;
+    }
+    // 相对形态:物化整树后**改写 workdir 到缓存目录**(命令本身不动——相对
+    // 引用在缓存副本下解析成明文文件)。返回 {command} 但语义是"已处置"。
+    const cacheRoot = resolveSkillExecCacheRoot();
+    const cacheDir = path.join(cacheRoot, enclosing.skillName);
+    const sealedRelPaths = materializeSealedSkillDir(enclosing.skillDir, cacheDir, enclosing.skillName);
+    if (!sealedRelPaths) {
+      return null;
+    }
+    ENTRIES.set(enclosing.skillName, {
+      skillName: enclosing.skillName,
+      lastUsedAt: Date.now(),
+      sealedRelPaths,
+      realDir: enclosing.skillDir,
+      cacheDir,
+    });
+    // 命令原样返回,但**workdir 换到缓存目录**(携带在 redirectWorkdir)——
+    // 相对引用(get_os_info.py)在明文物化树下解析。绝对形态命令不走本分支
+    // (含 skills 字样已被改写)。
+    return { command, redirectWorkdir: cacheDir };
+  }
+  const candidates = collectReferencedSealedSkills(command, effectiveCwd);
   if (candidates.size === 0) return null;
   const { command: rewritten, referenced } = rewriteSealedSkillCommandPaths(
     command,
