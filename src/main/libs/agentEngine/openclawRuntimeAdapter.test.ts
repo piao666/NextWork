@@ -8657,6 +8657,110 @@ test('started cron event surfaces the prompt again after a silent-completion tai
 // （cronRunOwnerByJobId / cronRunOwnerByRunKey）：run 在哪个会话起飞，这一轮的
 // 事件流与 finished 收口就落在哪个会话，不跟随 job 当前的投递目标。
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-17 成语现场（会话 e6cc2599 / job d0eb3a45「成语」*/5）：空跑被补跑接管后，
+// 空跑轮与补跑轮各落一条一模一样的唤醒条 → 用户读到「新建了个对话重跑」。合流口径：
+// 尾部唤醒条属于被接管（superseded）的空跑轮时，删旧落新——一条唤醒条 + 补跑产出，
+// 观感即「这一轮直接重新执行」。判据收窄到 superseded 集合：手动连点、正常相邻两轮
+// 的尾部同样是刚落下的同文案条，宽判会删掉第一轮的 run 锚点（1109 runkey-drift 前科）。
+// ─────────────────────────────────────────────────────────────────────────────
+test('started cron event merges the wake message of a superseded empty run', () => {
+  const prompt = '每日发送3个成语给我';
+  const { session, store } = createReconcileStore([
+    // 空跑轮落下的唤醒条：带它自己的 runKey（run-empty-1）。
+    {
+      id: 'msg-1',
+      type: 'user',
+      content: prompt,
+      timestamp: 1,
+      metadata: {
+        pendingScheduledTaskRun: true,
+        openclawCronRunSessionKey: 'agent:main:cron:job-77:run:run-empty-1',
+      },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = 'agent:main:cron:job-77:run:run-rerun-1';
+
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+  // 空跑轮已被补跑接管：它的 runId 进了 superseded 集合（运行历史同步按它隐行）。
+  const pins = adapter as unknown as { cronEmptyRunSupersededRunIds: Set<string> };
+  pins.cronEmptyRunSupersededRunIds.add('run-empty-1');
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      runId: 'run-rerun-1',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        name: '成语',
+        payload: { kind: 'agentTurn', message: prompt },
+      },
+      sessionKey,
+    },
+  });
+
+  const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+  const surfaced = messages.filter(m => m.type === 'user' && m.content === prompt);
+  // 一条唤醒条：空跑那条被删，补跑的带自己的 runKey 顶上（收口/mergePending 按它定位）。
+  expect(surfaced).toHaveLength(1);
+  expect(surfaced[0].metadata).toMatchObject({
+    pendingScheduledTaskRun: true,
+    openclawCronRunSessionKey: expect.stringContaining(':run:run-rerun-1'),
+  });
+  // 空跑那条（msg-1）必须不在了。
+  expect(messages.find(m => m.id === 'msg-1')).toBeUndefined();
+});
+
+test('started cron event keeps both wake messages when the prior run is NOT superseded', () => {
+  const prompt = '每日发送3个成语给我';
+  // 手动连点「立即运行」：第一轮还没收口（不在 superseded 集合），第二轮 started 到达。
+  const { session, store } = createReconcileStore([
+    {
+      id: 'msg-1',
+      type: 'user',
+      content: prompt,
+      timestamp: 1,
+      metadata: {
+        pendingScheduledTaskRun: true,
+        openclawCronRunSessionKey: 'agent:main:cron:job-77:run:run-manual-1',
+      },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = 'agent:main:cron:job-77:run:run-manual-2';
+
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      runId: 'run-manual-2',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        name: '成语',
+        payload: { kind: 'agentTurn', message: prompt },
+      },
+      sessionKey,
+    },
+  });
+
+  // 两轮各自的锚点条都在 —— 第一轮的运行历史切片不能丢（runkey-drift 前科）。
+  const messages = (store.getSession(session.id) as unknown as { messages: Array<Record<string, unknown>> }).messages;
+  expect(messages.find(m => m.id === 'msg-1')).toBeDefined();
+  expect(messages.filter(m => m.type === 'user' && m.content === prompt)).toHaveLength(2);
+});
+
 test('cron run keeps its takeoff session after the delivery target changes mid-run', async () => {
   vi.useFakeTimers();
   try {
@@ -9097,6 +9201,11 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
 //     也走输入框上方的 warning 组件，落库改带 metadata.error（内容同 content，
 //     不带 isError，与 writeRateLimitExhaustedNotice 的参考形态一致）。轮头
 //     「已暂停 · Xs」与文案不变。
+//   - **2026-11-17 用户拍板（第五轮）**：「定时任务暂停的时候，按照报错处理，任务
+//     列表左侧展示这个（红叉）」—— 会话状态直接置 **error**。左侧任务列表的红色
+//     告警只认 `status === 'error'`（AgentTaskRow 的 showErrorStatus），置 completed
+//     时那一行什么标记都不长。error 事件仍不发（会另落一条错误消息），轮头文案仍由
+//     isCronPausedTurn 说「已暂停」—— 改的只是列表那一行的状态。
 //
 // payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
 // jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
@@ -9144,11 +9253,13 @@ test('cron finished: a job the operator disabled settles with the pause notice',
   expect(systemMessages[0].metadata?.isError).toBeUndefined();
   expect(systemMessages[0].metadata?.errorKey).toBe('coworkErrorCronRunDisabledByOperator');
   expect(systemMessages[0].metadata?.cronJobId).toBe('job-1');
-  // 正常收尾，不是报错。
-  expect(session.status).toBe('completed');
+  // 2026-11-17：按报错处理 —— 左侧任务列表的红叉只认 status==='error'。
+  expect(session.status).toBe('error');
   // 2026-11-10：活动时间线的终态必须照发（诊断包 e3f78708 实锤：漏了这条，
   // 渲染侧 RuntimeActivityTimeline 的末条停在 Thinking，暂停后「正在思考…」
   // 永转、秒数递增 —— 与正常收尾分支 / 手动停止的收尾同一纪律）。
+  // 终态仍是 Completed：这轮正常结束了（操作者主动停），状态行「已暂停 · Xs」
+  // 由轮头的 isCronPausedTurn 负责，与左侧列表的红叉是两回事。
   expect(activityEvents.at(-1)?.stage).toBe('completed');
   // 不发 'error' 事件：main.ts 的 runtime.on('error') 会再置 error + 补落错误消息。
   expect(errorHandler).not.toHaveBeenCalled();
@@ -9186,7 +9297,8 @@ test('chat error on a cron turn cancelled by the operator settles with the pause
     errorMessage: 'Cron job disabled by operator.',
   }, 1);
 
-  expect(session.status).toBe('completed');
+  // 2026-11-17：按报错处理 —— 左侧列表红叉只认 status==='error'。
+  expect(session.status).toBe('error');
   expect(errorHandler).not.toHaveBeenCalled();
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
@@ -9240,18 +9352,25 @@ test('both cron-finished and chat-error report the same paused run as one notice
 
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   expect(systemMessages).toHaveLength(1);
-  expect(session.status).toBe('completed');
+  // 2026-11-17：按报错处理 —— 左侧列表红叉只认 status==='error'。
+  expect(session.status).toBe('error');
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
 // 暂停轮的空历史收尾（settleCronRunWithoutOutput）不按「跑完了没产出」翻状态：
-// 取消的 run 在引擎转录里拉不回条目是**取消的副作用**，不是故障。completed 是
-// settleCronRunDisabledByOperator 写下的正常收尾，这里再翻 error + 错误条等于把
-// 同一轮的暂停说成「没产出」。排除判据 = 尾部有暂停通知（结构化 errorKey）。
+// 取消的 run 在引擎转录里拉不回条目是**取消的副作用**，不是故障。再落一条
+// 「没产出」等于把同一轮的暂停说成「没产出」。排除判据 = 尾部有暂停通知
+//（结构化 errorKey）。
+//
+// ⚠️ 2026-11-17 起暂停出口写的是 **error**（左侧列表红叉），新数据在
+// `session.status !== 'completed'` 那一行就早退了 —— 这条排除现在服务的是
+// **存量**：1117 之前写下的「completed + 暂停通知」会话（应用升级后重进，历史
+// 同步仍会跑一遍）。别因为「新数据走不到」就把排除删掉。
 test('an empty-history settle after a paused run keeps the pause notice', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: '帮我整理周报', timestamp: 1, metadata: {} },
   ], { sessionId: 'cron-session-empty-hist' });
+  // 存量形态：1117 之前的暂停出口写 completed。
   session.status = 'completed';
   const adapter = new OpenClawRuntimeAdapter(store, {});
   // 直接落那条暂停通知（正常路径由 settleCronRunDisabledByOperator 写下，这里
@@ -9273,6 +9392,7 @@ test('an empty-history settle after a paused run keeps the pause notice', () => 
   (adapter as unknown as { settleCronRunWithoutOutput: (a: string, b: string, c: 'no-run-entries') => void })
     .settleCronRunWithoutOutput(session.id, 'agent:main:cron:job-4', 'no-run-entries');
 
+  // 存量会话的状态维持原样（不能再翻成「没产出」的错误判词）。
   expect(session.status).toBe('completed');
   const systemMessages = session.messages.filter((message) => message.type === 'system');
   // 只有那条暂停通知，没有「本轮没有产出」的错误条。

@@ -13922,6 +13922,50 @@ this.logAssistantModelLabel(
       if (sameRunKey || (lastRunKey === null && tailJustNow)) return;
     }
 
+    // [2026-11-17 成语现场 e6cc2599 / job d0eb3a45] 空跑补跑合流：尾部那条同文案
+    // 唤醒条属于**被空跑接管隐掉的上一轮**（runId 在 cronEmptyRunSupersededRunIds
+    // 里）时，删旧条、落本轮的新条 —— 补跑不另起一条一模一样的任务指令。
+    //
+    // 为什么改：空跑+补跑是两个引擎 run，各自 started 都写一条唤醒条 → 用户在
+    // 对话里看到两条一模一样的「每日发送3个成语给我」中间夹着零产出，读成
+    // 「新建了个对话重跑」（用户原话）。合流后一条唤醒条 + 补跑产出，观感就是
+    // 「这一轮直接重新执行」——也正是空跑补跑的本意。
+    //
+    // 为什么敢删旧条：空跑轮已被 superseded 集合从运行历史里隐掉（无交付行），
+    // 它的唤醒条留在会话里只会当孤儿锚点——历史同步按 runKey 找锚，删掉反而
+    // 一致。删旧落新（而不是原地改写 metadata）：store 没有 updateMessage，
+    // 而新条自带本轮 runKey，收口（finished）/mergePending 都按它定位 pending，
+    // 走的是与正常调度完全相同的路径。
+    //
+    // 判据刻意向 superseded 集合收窄（不按「尾部同文案+刚落下」宽判）：手动
+    // 连点「立即运行」的两轮、正常调度的相邻两轮，尾部同样是刚落下的同文案
+    // 唤醒条，宽判会把第一轮的 run 锚点删掉、历史切片串轮（1109 runkey-drift
+    // 前科）。superseded 集合只有空跑接管这一条写入路径，零误伤。
+    if (
+      last
+      && last.type === 'user'
+      && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
+    ) {
+      const supersededLastMetadata = isRecord(last.metadata) ? last.metadata : {};
+      const supersededLastRunKey = supersededLastMetadata[OpenClawCronRunMetadataKey.SessionKey];
+      const supersededLastRunId = typeof supersededLastRunKey === 'string'
+        ? extractOpenClawCronRunIdFromSessionKey(supersededLastRunKey)
+        : null;
+      if (
+        supersededLastRunId
+        && supersededLastRunId !== (runKey ? extractOpenClawCronRunIdFromSessionKey(runKey) : null)
+        && this.cronEmptyRunSupersededRunIds.has(supersededLastRunId)
+      ) {
+        this.store.deleteMessage(sessionId, last.id);
+        this.notifySessionsChanged(sessionId);
+        console.log(
+          '[CronRunStatus] merged the wake message of a superseded empty run into the re-run.',
+          `Session ${sessionId}.`,
+          `Superseded run ${supersededLastRunId}.`,
+        );
+      }
+    }
+
     this.store.addMessage(sessionId, {
       type: 'user',
       content: message,
@@ -14115,6 +14159,13 @@ this.logAssistantModelLabel(
    *     warning」—— 1107 / 1111 两次「中性通知不上抬」的定案就此作废。落库改成
    *     带 `metadata.error`（内容同 content）的 error-bearing 形态，渲染侧
    *     `CONVERSATION_ONLY_ERROR_KEYS` 同步把暂停 key 移出。
+   *   - **2026-11-17 用户拍板（第五轮）**：暂停那一轮**按报错处理**，会话状态
+   *     直接置 `error` —— 左侧任务列表的红色告警图标只认 `status === 'error'`
+   *     （见 AgentTaskRow 的 showErrorStatus），置 completed 时那一行什么都看不见，
+   *     用户原话「定时任务暂停的时候，按照报错处理，任务列表左侧展示这个（红叉）」。
+   *     ⚠️ 只改**状态**：`emit('error')` 仍然不发（那是错误条事件，会另落一条
+   *     错误消息、同一轮说两遍），轮头文案仍由 `isCronPausedTurn` 优先说「已暂停」，
+   *     活动时间线终态仍是 Completed（这轮确实结束了，不是没跑完）。
    *
    * 两条调用点：
    *   - markCronSessionFinished 的暂停分叉（cron 终态出口，先到）；
@@ -14175,20 +14226,25 @@ this.logAssistantModelLabel(
       this.emit('message', sessionId, noticeMessage);
     }
 
-    // 状态：仅在 running 时结算成 completed —— 「任务已暂停，本轮取消」是用户主动
-    // 的正常收尾。已完成 / 已错误属于更早轮次的结论，不该被这条盖掉（与上方
-    // 正常收尾分支的护栏同一纪律）。
+    // 状态：**按报错处理**（2026-11-17 用户拍板）—— 左侧任务列表的红色告警图标
+    // 只认 `status === 'error'`（AgentTaskRow 的 showErrorStatus），置 completed
+    // 时那一行什么都看不见，用户读成「这个任务没出过事」。
+    // 仍然只在 running 时写：已完成 / 已错误属于更早轮次的结论，不该被这条盖掉
+    //（与上方正常收尾分支的护栏同一纪律）。
+    // ⚠️ 刻意不 emit('error')：那条事件的消费者（main.ts 的 runtime.on('error')）
+    // 会再置一次 error 并补落一条错误消息 —— 同一轮说两遍。红叉只认 sessionStatus
+    // 事件，所以下面那条广播必须发。
     if (session.status === 'running') {
-      this.store.updateSession(sessionId, { status: 'completed' });
-      this.emitSessionStatus(sessionId, 'completed');
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emitSessionStatus(sessionId, 'error');
       this.notifySessionsChanged(sessionId);
       // 2026-11-10 修复（诊断包 e3f78708「娱乐新闻」15:21 暂停实锤）：活动时间线的
       // 终态必须照发。正常收尾分支（上方 markCronSessionFinished 尾）与渲染侧手动
       // 停止（stopSessionRuntime）都补了同款 Completed，唯独这条暂停出口漏了 ——
       // 渲染侧时间线末条停在 Thinking/Generating，RuntimeActivityTimeline 就一直
       // 转着「正在思考…」秒数递增（与会话已 completed、详情页已暂停同屏矛盾）。
-      // Completed 在状态行上等价于「不渲染」（见上方 Retrying 收口的注释），发了
-      // 也无害；会话不 running 时下面这行不该补 —— 更早轮次的终态轮不到暂停来盖。
+      // 终态发 Completed 而不是 Failed：这轮是**正常结束**的（操作者主动停），
+      // 状态行「已暂停 · Xs」由轮头的 isCronPausedTurn 负责，与 status 是两回事。
       this.emitActivity(sessionId, CoworkActivityStage.Completed);
     }
 
@@ -14875,9 +14931,12 @@ this.logAssistantModelLabel(
 
     // 暂停收的轮不按「没产出」报（2026-11-07，与 settleCronRunDisabledByOperator
     // 配套）：操作者停用任务 → run 被取消 → 引擎转录里这轮常常拉不回条目 ——
-    // 空历史是**取消的副作用**，不是故障。completed 是暂停分叉写下的正常收尾，
-    // 这里再翻成 error + 错误条，等于把刚摘掉的故障表达原样装回去。
+    // 空历史是**取消的副作用**，不是故障。再翻成 error + 落一条「没有产出」，
+    // 等于给同一轮装两个失败判词。
     // 判据见 sessionTailHasCronDisabledNotice（结构化 errorKey，非文案比对）。
+    // ⚠️ 2026-11-17 起暂停出口写 error（左侧列表红叉），新数据在上面
+    // `status !== 'completed'` 就早退了；这条排除继续服务**存量**会话（1117 之前
+    // 落成 completed + 暂停通知的历史数据）。别因为「新数据走不到」就删。
     if (this.sessionTailHasCronDisabledNotice(sessionId)) return;
 
     const content = t(CoworkErrorI18nKey.CronRunNoOutput);
