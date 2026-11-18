@@ -5175,6 +5175,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   agentTimeoutSeconds = OPENCLAW_AGENT_TIMEOUT_SECONDS;
   private static readonly CLIENT_TIMEOUT_GRACE_MS = 30_000;
 
+  /**
+   * 2026-11-18 修复：chat.send 网关请求超时不再当场判死（详见
+   * reconcileChatSendTimeout 的方法注释）。窗口与轮询间隔做成实例字段而非
+   * static readonly，测试里可以缩到毫秒级（与 agentTimeoutSeconds 同款手法）。
+   */
+  chatSendTimeoutReconcileWindowMs = 90_000;
+  chatSendTimeoutReconcilePollIntervalMs = 15_000;
+
   private contextWindowCache: Map<string, number> = new Map();
   private contextWindowCacheLoaded = false;
 
@@ -6521,6 +6529,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         () => this.gatewayClient,
         (params) => this.subagentSessionMaterializer.materialize(params),
         (params) => this.subagentSessionMaterializer.shouldMaterialize(params),
+        // 引擎 task 终态收口 → 物化子会话 finalize（与 tryMarkTerminalFromSessionKey
+        // 成功后的 finalizePassive 同一条收尾链，见 SubagentTracker.onTaskEvent 注释）。
+        (sessionKey, status) => this.subagentSessionMaterializer.finalizePassive(sessionKey, status),
       );
     } else {
       // Fallback: create a no-op tracker (should not happen in production)
@@ -10876,6 +10887,18 @@ this.logAssistantModelLabel(
         if (!recovered) {
           this.failChatSendTurn(sessionId, error);
         }
+      } else if (this.isGatewayRequestTimeout(error, OpenClawGatewayMethod.ChatSend)
+        && this.activeTurns.has(sessionId)) {
+        // 2026-11-18 修复（诊断包 31c6df02 / 1ad5ebc0，2026-11-18 19:05 那轮）：
+        // chat.send 超时 ≠ 引擎拒收。引擎慢启动（杀软/索引/重启预热）时请求会
+        // 在 ws 队列里躺近 100 秒才被受理 —— 那次客户端 90s 判死，8 秒后引擎收单、
+        // 67 秒后跑完，回复全被「closed run」闸丢弃。超时先对账：窗口内 run 出现
+        // → turn 保活续流；窗口耗尽 → 按原错误走旧失败路径。绝不重发（原请求
+        // 可能还活着，重发才有重复 run 风险）。
+        await this.reconcileChatSendTimeout(sessionId, runId, error);
+        // reconcile 返回 = turn 已被别处收摊（stop/新轮/final），或 run 已对上账
+        // 保活续流 —— 两种都落到 completionPromise 等终局；判死路径在 reconcile
+        // 内部 throw（failChatSendTurn），不会走到这里。
       } else {
         this.failChatSendTurn(sessionId, error);
       }
@@ -11367,6 +11390,10 @@ this.logAssistantModelLabel(
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
         this.subscribeToGatewaySessionEvents(client);
+        // 引擎重启 / ws 重连意味着 task 事件断档（引擎侧任务终态只推一次），
+        // 握手成功即对账一次 running/误标 error 的 subagent run（tracker 内
+        // 30s 冷却 + 单飞，重复握手不打爆网关）。
+        void this.subagentTracker.reconcileRunningRunsWithEngine();
         void this.syncPendingNativeQuestions(client);
         settleResolve();
         try {
@@ -13220,6 +13247,81 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 2026-11-18 修复：chat.send 网关请求超时的对账腿（诊断包 31c6df02）。
+   *
+   * 病根：引擎慢启动窗口（自重启预热、杀软/索引拖慢 import，实测 spawn 后
+   * 185s 才 ready）里 ws 已可连但事件循环忙，chat.send 会在网关队列里躺近
+   * 100 秒才被受理。客户端 90s 超时当场 failChatSendTurn 判死 → 8 秒后引擎
+   * 收单、67 秒后跑完 → 回复被 recentlyClosedRunIds 闸整轮丢弃，用户看到
+   * 「执行失败·1m37s 模型请求失败」，实际任务成功了。
+   *
+   * 治法：超时后不判死，进入有界对账窗口（默认 90s、15s 一拍）轮询
+   * chat.history：run 出现 → turn 保活，事件续流（事件按 sessionKey/runId
+   * 路由到还在 activeTurns 里的这轮，chat.final 正常结算）；窗口耗尽仍无
+   * run → failChatSendTurn 按原超时错误判死（行为与旧版一致，只是晚到）。
+   *
+   * 三条红线：
+   * 1. **绝不重发** —— 与 TolerantDisconnect 的 replay 不同：那边断连已把
+   *    原请求冲死、history 证明缺席才敢重发；这边原请求可能还躺在引擎队列
+   *    里，重发就是重复 run。对账腿只看不动。
+   * 2. **不动 stop/新轮** —— 每拍先验 turnToken，turn 被收摊就静默退出，
+   *    收尾交给已经发生的路径（stopSession / 顶轮 / final）。
+   * 3. **对账失败 ≠ run 缺席** —— chat.history 自己超时/断连时只重试不判死
+   *    （chatHistoryContainsRun 的 throws-on-failure 契约），窗口耗尽统一
+   *    走原错误，不引入新的误判面。
+   */
+  private async reconcileChatSendTimeout(
+    sessionId: string,
+    runId: string,
+    originalError: unknown,
+  ): Promise<void> {
+    const turn = this.activeTurns.get(sessionId);
+    const turnToken = turn?.turnToken;
+    const windowMs = this.chatSendTimeoutReconcileWindowMs;
+    if (!turnToken || windowMs <= 0) {
+      this.failChatSendTurn(sessionId, originalError);
+    }
+    const startedAtMs = Date.now();
+    recordGatewayConnectionEvent('chat-send-timeout-reconcile-held', { sessionId, runId });
+    console.warn(
+      `[ChatSendTimeoutReconcile] chat.send timed out for session ${sessionId} (run ${runId}) `
+      + `— gateway may still be initializing; polling chat.history for up to ${windowMs}ms before declaring failure`,
+    );
+    while (Date.now() - startedAtMs < windowMs) {
+      await sleep(this.chatSendTimeoutReconcilePollIntervalMs);
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken) {
+        console.log(
+          `[ChatSendTimeoutReconcile] turn for session ${sessionId} closed during reconciliation — abandoning watch (its own path settled it).`,
+        );
+        return;
+      }
+      let runKnown = false;
+      try {
+        runKnown = await this.chatHistoryContainsRun(sessionId, runId);
+      } catch (error) {
+        console.warn(
+          `[ChatSendTimeoutReconcile] chat.history check failed for session ${sessionId} (run ${runId}) — retrying within the window:`,
+          error,
+        );
+        continue;
+      }
+      if (runKnown) {
+        recordGatewayConnectionEvent('chat-send-timeout-reconcile-found', { sessionId, runId });
+        console.log(
+          `[ChatSendTimeoutReconcile] run ${runId} appears in chat.history — engine accepted the timed-out chat.send; keeping the turn alive for its event stream.`,
+        );
+        return;
+      }
+    }
+    recordGatewayConnectionEvent('chat-send-timeout-reconcile-expired', { sessionId, runId });
+    console.warn(
+      `[ChatSendTimeoutReconcile] window expired without run ${runId} in chat.history — settling with the original timeout error (session ${sessionId}).`,
+    );
+    this.failChatSendTurn(sessionId, originalError);
+  }
+
+  /**
    * Called when the system resumes from sleep/suspend.
    * Resets the reconnect counter and triggers an immediate reconnect or health check.
    */
@@ -13906,6 +14008,15 @@ this.logAssistantModelLabel(
 
     if (event.event === 'plugin.approval.resolved') {
       this.approvalController.handlePluginApprovalResolved(event.payload);
+    }
+
+    if (event.event === 'task') {
+      // 【2026-11-18 会话 e5ad5292】引擎任务账本事件（upserted/ deleted/
+      // restored）。subagent 任务终态——尤其 timed_out——此前在这里没有分支
+      // 被整帧丢弃，subagent_runs 永远 running 直到 stale 兜底误标。tracker
+      // 内部按 childSessionKey 对回收口（action/状态闸都在那边）。
+      this.subagentTracker.onTaskEvent(event.payload);
+      return;
     }
 
     if (event.event === 'cron') {

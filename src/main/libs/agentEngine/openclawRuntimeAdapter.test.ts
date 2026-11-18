@@ -3568,6 +3568,10 @@ function createRunTurnAdapter(options: {
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
   skillCatalogEntryCount?: number;
   skillCatalogSkillKeys?: string[];
+  /** chat.history 返回的 messages（默认空数组 = run 不在历史里）。 */
+  chatHistoryMessages?: Array<Record<string, unknown>>;
+  /** true = chat.history 回显最近一次 chat.send 的 idempotencyKey（模拟引擎迟到收单）。 */
+  chatHistoryEchoRun?: boolean;
 } = {}) {
   const session = {
     id: 'session-1',
@@ -3675,7 +3679,14 @@ function createRunTurnAdapter(options: {
         return {};
       }
       if (method === 'chat.history') {
-        return { messages: [] };
+        if (options.chatHistoryEchoRun) {
+          const lastChatSend = [...requests].reverse().find((request) => request.method === 'chat.send');
+          const echoedRunId = typeof lastChatSend?.params.idempotencyKey === 'string'
+            ? lastChatSend.params.idempotencyKey
+            : undefined;
+          return { messages: echoedRunId ? [{ runId: echoedRunId }] : [] };
+        }
+        return { messages: options.chatHistoryMessages ?? [] };
       }
       if (method === 'chat.send') {
         const sequencedError = options.chatSendErrorSequence?.shift();
@@ -5719,6 +5730,9 @@ test('continueSession broadcasts the error session status when chat.send fails',
   const { adapter, session } = createRunTurnAdapter({
     chatSendError: new Error('gateway request timeout for chat.send'),
   });
+  // 2026-11-18 起 chat.send 网关超时先进对账窗口再判死；本用例测的是判死后的
+  // 广播三件套，把窗口归零直取旧路径。
+  adapter.chatSendTimeoutReconcileWindowMs = 0;
   adapter.on('error', () => undefined);
   const statusListener = vi.fn();
   adapter.on('sessionStatus', statusListener);
@@ -5829,6 +5843,8 @@ test('agent-missing: 非该判词不触发重投（普通 chat.send 失败照旧
   const { adapter, requests } = createRunTurnAdapter({
     chatSendError: new Error('gateway request timeout for chat.send'),
   });
+  // 同上：对账窗口归零，直取旧失败路径。
+  adapter.chatSendTimeoutReconcileWindowMs = 0;
   const deliver = mockConfigDelivery(OpenClawConfigDeliveryMode.Rpc);
   adapter.setConfigRedeliveryDelegate(deliver);
   adapter.on('error', () => undefined);
@@ -5836,6 +5852,106 @@ test('agent-missing: 非该判词不触发重投（普通 chat.send 失败照旧
     .rejects.toThrow('gateway request timeout for chat.send');
   expect(deliver).not.toHaveBeenCalled();
   expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+});
+
+// 2026-11-18 修复（诊断包 31c6df02）：引擎慢启动窗口里 chat.send 会在网关队列里
+// 躺近 100 秒才被受理。客户端 90s 超时当场判死 → 8 秒后引擎收单跑完 → 回复被丢。
+// 修法：超时先进有界对账窗口轮询 chat.history，run 出现 → turn 保活续流；
+// 窗口耗尽 → 按原错误判死。对账腿只看不动 —— 绝不重发（原请求可能还活着）。
+test('chat.send 超时对账：run 迟到出现在 history → turn 保活，final 回复照常送达', async () => {
+  const { adapter, requests, session } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+    chatHistoryEchoRun: true,
+    autoFinalizeChatSend: false,
+  });
+  adapter.chatSendTimeoutReconcilePollIntervalMs = 10;
+  adapter.chatSendTimeoutReconcileWindowMs = 5_000;
+  adapter.on('error', () => undefined);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const turnPromise = adapter.continueSession('session-1', 'hello');
+    // 引擎迟到收单并跑完：等 chat.send 落账后补发一条迟到 final（真实时序里
+    // 事件流晚于客户端超时窗口到达，turn 仍存活所以能正常结算）。
+    await vi.waitFor(() => {
+      expect(requests.some((request) => request.method === 'chat.send')).toBe(true);
+    });
+    const chatSend = requests.find((request) => request.method === 'chat.send')!;
+    const runId = chatSend.params.idempotencyKey as string;
+    // 给对账腿留一拍：先让 history 轮询把 run 对上账，再放 final。
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    (adapter as unknown as {
+      handleChatEvent: (payload: unknown, seq?: number) => void;
+    }).handleChatEvent({
+      state: 'final',
+      runId,
+      sessionKey: 'agent:main:lobsterai:session-1',
+      message: { role: 'assistant', content: '迟到但完整的回复' },
+    }, 1);
+
+    await turnPromise;
+    // 不判死：会话不是 error 态（正常收尾），也没有重复 chat.send。
+    expect(session.status).not.toBe('error');
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('chat.send 超时对账：窗口耗尽仍无 run → 按原超时错误判死（只看不动，不重发）', async () => {
+  const { adapter, requests, session } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  adapter.chatSendTimeoutReconcilePollIntervalMs = 5;
+  adapter.chatSendTimeoutReconcileWindowMs = 30;
+  adapter.on('error', () => undefined);
+  const statusListener = vi.fn();
+  adapter.on('sessionStatus', statusListener);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(adapter.continueSession('session-1', 'hello'))
+      .rejects.toThrow('gateway request timeout for chat.send');
+    // 对账期间轮询过 chat.history，但绝不重发 chat.send（防重复 run）。
+    expect(requests.some((request) => request.method === 'chat.history')).toBe(true);
+    expect(requests.filter((request) => request.method === 'chat.send')).toHaveLength(1);
+    // 判死三件套照旧：写库 + 广播 error。
+    expect(session.status).toBe('error');
+    expect(statusListener).toHaveBeenCalledWith('session-1', 'error');
+  } finally {
+    consoleWarn.mockRestore();
+  }
+});
+
+test('chat.send 超时对账：turn 被收摊后静默退出，不追加判死', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    chatSendError: new Error('gateway request timeout for chat.send'),
+  });
+  adapter.chatSendTimeoutReconcilePollIntervalMs = 10;
+  adapter.chatSendTimeoutReconcileWindowMs = 5_000;
+  const errorListener = vi.fn();
+  adapter.on('error', errorListener);
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const turnPromise = adapter.continueSession('session-1', 'hello');
+    await vi.waitFor(() => {
+      expect(requests.some((request) => request.method === 'chat.send')).toBe(true);
+    });
+    // 对账窗口内 turn 被别处收摊（这里用引擎侧 abort 终局事件模拟）：
+    const chatSend = requests.find((request) => request.method === 'chat.send')!;
+    const runId = chatSend.params.idempotencyKey as string;
+    (adapter as unknown as {
+      handleChatEvent: (payload: unknown, seq?: number) => void;
+    }).handleChatEvent({
+      state: 'aborted',
+      runId,
+      sessionKey: 'agent:main:lobsterai:session-1',
+    }, 1);
+
+    await turnPromise;
+    // 收摊路径自己结算；对账腿不得再 emit error / 判死。
+    expect(errorListener).not.toHaveBeenCalledWith('session-1', 'gateway request timeout for chat.send');
+  } finally {
+    consoleWarn.mockRestore();
+  }
 });
 
 test('reconcileWithHistory: already in sync — skips replace', async () => {
