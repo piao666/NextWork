@@ -94,6 +94,9 @@ const RETAINED_PATCHES = [
   // 2026-11-18（自进化 S5 收口）：skills.proposals.mergeMarket 网关方法
   // （市场更新融合，协议 schema + handler + descriptor）。客户端配套在 SkillManager。
   'openclaw-skill-evolution-s5-market-merge-gateway.patch',
+  // 2026-11-18（算法口径答复落地）：回退后 pending 提案置 stale（基线过期）+
+  // reject 推进计数窗口（防 rejected 状态下每 tick 重触发烧模型 run）。
+  'openclaw-skill-evolution-rollback-stale-and-reject-window.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

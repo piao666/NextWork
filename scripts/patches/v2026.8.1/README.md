@@ -2397,3 +2397,32 @@ IPC handler 转发；preload/electron.d.ts 暴露；WorkshopView「回退上一�
 
 **生效条件**：需重建 runtime 并重启应用。算法 §4.7b 全链路（弹窗→融合→写回→
 revise 提案）至此闭环。
+
+## 自进化算法口径落地：回退置 stale + reject 推进计数窗口（1118）
+
+**patch 名**：`openclaw-skill-evolution-rollback-stale-and-reject-window.patch`（168 行 / 2 文件）。
+
+**算法口径来源**（2026-11-18 答复）：
+1. 「如果用户进行了回退，那么提案里面如果有该 skill，这个归为已过时，之后再进化，
+   就按照用户回退的那个版本来」；
+2. 「reject 后从该时刻重新计数」（连续 reject 是否暂停自进化，后续再议）。
+
+**修法**：
+- `rollback-chain.ts`：`rollbackSkillVersion` 成功后把该技能**全部 pending 提案**置
+  stale（复用 `transitionPendingSkillProposalToStale`，与 revise 撞 target 变更同套
+  转移）。为什么是全部：pending 的基线都是回退前版本，apply 任何一条都会撤销用户
+  的回退；新链从回退后基线重新积累（S1 判定在清零后的新 confirmed 会话上重判）。
+  stale 是保护性动作，单条失败降级 warn 不阻塞磁盘恢复。
+- `curator.ts`：`readLastAppliedAtMs` 窗口从「只认 applied」扩为「applied 与
+  rejected 两类终态的最近时刻」——reject 也右移计数窗口，防「rejected 不动窗口
+  ⇒ 计数仍 ≥3 ⇒ 每 tick 重触发 ⇒ 再出提案 ⇒ 再 reject」的无限循环（每 tick
+  烧一次完整模型 run）。
+
+**测试**：curator.test 新增 3 用例（reject 后旧会话不计入 / reject 后新会话照常
+计数 / 无终态保持全量）16 passed；rollback-chain / apply-hook / market-merge 回归
+19 passed；引擎 tsc（core）我的文件 0 错误。
+
+**待算法后续**：连续 reject N 次是否暂停自进化（冷却期）——已登记待确认清单，
+本轮不实现。
+
+**生效条件**：需重建 runtime 并重启应用。

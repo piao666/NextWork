@@ -1,0 +1,168 @@
+diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
+index abf1b1e08..cc5f8338b 100644
+--- a/src/skills/workshop/curator.ts
++++ b/src/skills/workshop/curator.ts
+@@ -343,13 +343,16 @@ function readLastAppliedAtMs(
+ ): number | undefined {
+   // 整行取：`parseSkillProposalRow` 会拿 record_json 与各列做一致性校验
+   // （id/kind/status/created_at/draft_hash…），只给 record_json 会校验不过。
++  // 1118（算法口径答复）：**reject 也推进窗口**——窗口取 applied 与 rejected 两类
++  // 终态的最近时刻（applied_at / rejectedAt 各自的时间列）。语义：「这批证据
++  // 已经看过并给出了结论（采纳或拒绝）」，之后的进化从该时刻起重新计数。
++  // 连续 reject 是否要暂停自进化（冷却期）算法侧后续再议，当前不实现。
+   const rows = executeSqliteQuerySync(
+     database.db,
+     kysely
+       .selectFrom("skill_workshop_proposals")
+       .selectAll()
+-      .where("status", "=", "applied")
+-      .where("applied_at", "is not", null),
++      .where("status", "in", ["applied", "rejected"]),
+   ).rows;
+   let latest: number | undefined;
+   for (const row of rows) {
+@@ -360,12 +363,18 @@ function readLastAppliedAtMs(
+     if (canonicalizePath(record.target.skillFile) !== skillFile) {
+       continue;
+     }
+-    const appliedAtMs = row.applied_at ? Date.parse(row.applied_at) : Number.NaN;
+-    if (!Number.isFinite(appliedAtMs)) {
++    // applied 取 applied_at 列；rejected 取 record 里的 rejectedAt（行级无该列，
++    // status=rejected 的行 rejected_at 列为 NULL，时间戳在 record_json 里）。
++    const terminalAtMs = row.status === "rejected"
++      ? Date.parse(record.rejectedAt ?? "")
++      : row.applied_at
++        ? Date.parse(row.applied_at)
++        : Number.NaN;
++    if (!Number.isFinite(terminalAtMs)) {
+       continue;
+     }
+-    if (latest === undefined || appliedAtMs > latest) {
+-      latest = appliedAtMs;
++    if (latest === undefined || terminalAtMs > latest) {
++      latest = terminalAtMs;
+     }
+   }
+   return latest;
+diff --git a/src/skills/workshop/rollback-chain.ts b/src/skills/workshop/rollback-chain.ts
+index e492a1eee..e14b86d7f 100644
+--- a/src/skills/workshop/rollback-chain.ts
++++ b/src/skills/workshop/rollback-chain.ts
+@@ -38,6 +38,7 @@ import {
+   readWorkspaceSkillFile,
+ } from "../lifecycle/workspace-skill-write.js";
+ import { withSkillProposalTargetLock } from "./target-lock.js";
++import { transitionPendingSkillProposalToStale } from "./apply-transition.js";
+ import type { SkillProposalRecord } from "./types.js";
+ 
+ const log = createSubsystemLogger("skills/workshop");
+@@ -221,6 +222,8 @@ export type RollbackOutcome =
+ export async function rollbackSkillVersion(params: {
+   workspaceDir: string;
+   targetSkillFile: string;
++  /** 提案作用域的 agent（供回退后的 pending→stale 转移用，与 reject/apply 输入同源）。 */
++  agentId?: string;
+   /** 用于定位提案记录与目标锁的读库选项。 */
+   proposal: SkillProposalRecord;
+   /** 与正常 apply 同一份（`allowSymlinkTargetWrites` 解析结果）。 */
+@@ -308,6 +311,21 @@ export async function rollbackSkillVersion(params: {
+       // 回退后计数从回退时刻重新开始（算法安全约束 3）。
+       clearAppliedVerdictsForSkill(skillFile, store);
+ 
++      // 1118（算法口径答复）：回退后该技能的 pending 提案一律置「已过时」——
++      // 它们的基线是回退前的版本，apply 会把磁盘又写回新版，等于撤销用户的回退。
++      // 之后的进化从回退后的版本重新积累（S1 判定在下一批 confirmed 会话上重判）。
++      // stale 转移失败不回滚磁盘恢复（那是用户已看到的主结果），只降级 warn。
++      await markPendingProposalsStaleAfterRollback(
++        {
++          workspaceDir: params.workspaceDir,
++          targetSkillFile: params.targetSkillFile,
++          proposal: params.proposal,
++          ...(params.agentId ? { agentId: params.agentId } : {}),
++          ...(params.env ? { env: params.env } : {}),
++        },
++        store,
++      );
++
+       log.info(`rolled back ${skillFile} from sequence ${active.sequence}`);
+       return {
+         status: "ok",
+@@ -319,6 +337,78 @@ export async function rollbackSkillVersion(params: {
+   );
+ }
+ 
++/**
++ * 1118（算法口径答复）：回退成功后把该技能的**全部 pending 提案**置 stale。
++ *
++ * 为什么是全部而不是某一条：pending 提案的基线都是回退前的磁盘版本（不管它
++ * 由哪条进化链产生），apply 任何一条都会把磁盘写回「比用户回退点更新」的内容。
++ * 算法口径：「之后再进化，就按照用户回退的那个版本来」——新链从回退后基线
++ * 重新积累（S1 判定在清零后的新 confirmed 会话上重新数），所以旧 pending 一律
++ * 过时，不保留。
++ *
++ * 实现直接复用 `transitionPendingSkillProposalToStale`（与 revise 撞 target 变更
++ * 时同一套转移：status=stale、staleAt、statusReason 落盘 + 事件）。逐条转移，
++ * 单条失败（并发改状态等）跳过继续——stale 是保护性动作，不阻塞主结果。
++ */
++async function markPendingProposalsStaleAfterRollback(
++  params: {
++    workspaceDir: string;
++    targetSkillFile: string;
++    proposal: SkillProposalRecord;
++    /** 提案作用域的 agent（与 reject/apply 输入同源）。record 上没有这个字段。 */
++    agentId?: string;
++    env?: NodeJS.ProcessEnv;
++  },
++  store: OpenClawStateDatabaseOptions,
++): Promise<void> {
++  const skillFile = canonicalizePath(params.targetSkillFile);
++  try {
++    const { listSkillProposals } = await import("./service-query.js");
++    const manifest = await listSkillProposals({
++      ...(params.agentId ? { agentId: params.agentId } : {}),
++      workspaceDir: params.workspaceDir,
++      ...(store.env ? { env: store.env } : {}),
++    });
++    // manifest 条目不带 target.skillFile（只有 skillKey/skillName），与 revise 路径
++    // （market-merge 的 findPendingProposalName）同口径按 skillKey 匹配。
++    const skillKey = params.proposal.target.skillKey;
++    const pending = manifest.proposals.filter(
++      (proposal) =>
++        proposal.status === "pending" &&
++        (proposal.skillKey === skillKey || proposal.skillName === params.proposal.target.skillName),
++    );
++    const { inspectSkillProposal } = await import("./service-query.js");
++    for (const entry of pending) {
++      try {
++        const inspected = await inspectSkillProposal(entry.id, {
++          ...(params.agentId ? { agentId: params.agentId } : {}),
++          workspaceDir: params.workspaceDir,
++          ...(store.env ? { env: store.env } : {}),
++        });
++        if (!inspected) continue;
++        transitionPendingSkillProposalToStale({
++          record: inspected.record,
++          reason: "Skill rolled back to a previous version; proposal baseline is outdated.",
++          input: {
++            workspaceDir: params.workspaceDir,
++            ...(params.agentId ? { agentId: params.agentId } : {}),
++            ...(store.env ? { env: store.env } : {}),
++          },
++        });
++      } catch (error) {
++        log.warn(
++          `mark stale after rollback failed for proposal ${entry.id}: ${String(error)}`,
++        );
++      }
++    }
++    if (pending.length > 0) {
++      log.info(`marked ${pending.length} pending proposal(s) stale after rollback of ${skillFile}`);
++    }
++  } catch (error) {
++    log.warn(`enumerate pending proposals after rollback failed for ${skillFile}: ${String(error)}`);
++  }
++}
++
+ /**
+  * 回退后清计数（算法 §4.7 安全约束 3「回退后计数从回退时刻重新开始」）。
+  *

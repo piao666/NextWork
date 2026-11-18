@@ -343,13 +343,16 @@ function readLastAppliedAtMs(
 ): number | undefined {
   // 整行取：`parseSkillProposalRow` 会拿 record_json 与各列做一致性校验
   // （id/kind/status/created_at/draft_hash…），只给 record_json 会校验不过。
+  // 1118（算法口径答复）：**reject 也推进窗口**——窗口取 applied 与 rejected 两类
+  // 终态的最近时刻（applied_at / rejectedAt 各自的时间列）。语义：「这批证据
+  // 已经看过并给出了结论（采纳或拒绝）」，之后的进化从该时刻起重新计数。
+  // 连续 reject 是否要暂停自进化（冷却期）算法侧后续再议，当前不实现。
   const rows = executeSqliteQuerySync(
     database.db,
     kysely
       .selectFrom("skill_workshop_proposals")
       .selectAll()
-      .where("status", "=", "applied")
-      .where("applied_at", "is not", null),
+      .where("status", "in", ["applied", "rejected"]),
   ).rows;
   let latest: number | undefined;
   for (const row of rows) {
@@ -360,12 +363,18 @@ function readLastAppliedAtMs(
     if (canonicalizePath(record.target.skillFile) !== skillFile) {
       continue;
     }
-    const appliedAtMs = row.applied_at ? Date.parse(row.applied_at) : Number.NaN;
-    if (!Number.isFinite(appliedAtMs)) {
+    // applied 取 applied_at 列；rejected 取 record 里的 rejectedAt（行级无该列，
+    // status=rejected 的行 rejected_at 列为 NULL，时间戳在 record_json 里）。
+    const terminalAtMs = row.status === "rejected"
+      ? Date.parse(record.rejectedAt ?? "")
+      : row.applied_at
+        ? Date.parse(row.applied_at)
+        : Number.NaN;
+    if (!Number.isFinite(terminalAtMs)) {
       continue;
     }
-    if (latest === undefined || appliedAtMs > latest) {
-      latest = appliedAtMs;
+    if (latest === undefined || terminalAtMs > latest) {
+      latest = terminalAtMs;
     }
   }
   return latest;

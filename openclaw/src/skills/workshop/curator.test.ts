@@ -17,6 +17,7 @@ import {
 } from "../../test-utils/openclaw-test-state.js";
 import {
   getSkillCuratorStatus,
+  readSkillConfirmedSessionCount,
   readSkillUsageByKey,
   readSkillUsageSessionWindow,
   registerSkillUsageTracking,
@@ -477,5 +478,113 @@ describe("skill usage session window", () => {
     expect(
       readSkillUsageByKey({ env: testState.env }, { sinceMs: 10 * DAY }).get("pdf"),
     ).toMatchObject({ sessionCount: 5 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1118（算法口径答复）：reject 也推进计数窗口。
+// 语义：这批证据已经看过并给出了结论（采纳或拒绝），之后的进化从该时刻起
+// 重新计数。防「rejected 不动窗口 ⇒ 计数仍 ≥3 ⇒ 下个 tick 再触发 ⇒ 再出提案
+// ⇒ 再 reject」的无限循环（每 tick 烧一次完整模型 run）。
+// ---------------------------------------------------------------------------
+describe("confirmed count window advances on reject (1118 算法口径)", () => {
+  const DAY = 24 * 60 * 60_000;
+
+  function seedConfirmed(skillFile: string, sessionId: string, ts: number) {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    ensureSkillUsageSessionsSchema(database.db);
+    database.db
+      .prepare(
+        `INSERT INTO skill_usage_sessions (
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
+          applied_status
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed')`,
+      )
+      .run(skillFile, sessionId, ts, ts);
+  }
+
+  function seedTerminalProposal(
+    skillFile: string,
+    proposalId: string,
+    status: "applied" | "rejected",
+    terminalAt: string,
+  ) {
+    const skillDir = skillFile.replace(/[\/]SKILL\.md$/, "");
+    const now = new Date(terminalAt).toISOString();
+    const record = {
+      schema: "openclaw.skill-workshop.proposal.v1",
+      id: proposalId,
+      kind: "update",
+      status,
+      title: "demo",
+      description: "demo",
+      createdAt: now,
+      updatedAt: now,
+      draftHash: "hash",
+      draftFile: "PROPOSAL.md",
+      target: { skillName: "demo", skillKey: "demo", skillDir, skillFile },
+      scan: {},
+      ...(status === "rejected" ? { rejectedAt: terminalAt } : {}),
+    };
+    openOpenClawStateDatabase({ env: testState.env }).db
+      .prepare(
+        `INSERT INTO skill_workshop_proposals (
+          proposal_id, record_json, workspace_dir, kind, status,
+          created_at, updated_at, draft_hash${status === "applied" ? ", applied_at" : ""}
+        ) VALUES (?, ?, ?, 'update', ?, ?, ?, 'hash'${status === "applied" ? ", ?" : ""})`,
+      )
+      .run(
+        proposalId,
+        JSON.stringify(record),
+        skillDir,
+        status,
+        now,
+        now,
+        ...(status === "applied" ? [terminalAt] : []),
+      );
+  }
+
+  it("reject 后旧会话不计入窗口，需重新积累 confirmed", () => {
+    const file = testState.path("skills", "rejectdemo", "SKILL.md");
+    const rejectAt = new Date("2026-11-18T10:00:00Z").getTime();
+    // 3 个 confirmed 会话都在 reject 之前 —— 窗口推进后一个都不数。
+    seedConfirmed(file, "s1", rejectAt - 3 * DAY);
+    seedConfirmed(file, "s2", rejectAt - 2 * DAY);
+    seedConfirmed(file, "s3", rejectAt - DAY);
+    seedTerminalProposal(
+      file,
+      "demo-rejected-1",
+      "rejected",
+      new Date(rejectAt).toISOString(),
+    );
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(0);
+  });
+
+  it("reject 之后新增的 confirmed 会话照常计数", () => {
+    const file = testState.path("skills", "rejectdemo2", "SKILL.md");
+    const rejectAt = new Date("2026-11-18T10:00:00Z").getTime();
+    seedConfirmed(file, "old1", rejectAt - DAY);
+    seedTerminalProposal(
+      file,
+      "demo-rejected-2",
+      "rejected",
+      new Date(rejectAt).toISOString(),
+    );
+    // reject 之后攒了 3 个新 confirmed 会话 → 计数 = 3（可再触发）。
+    seedConfirmed(file, "new1", rejectAt + DAY);
+    seedConfirmed(file, "new2", rejectAt + 2 * DAY);
+    seedConfirmed(file, "new3", rejectAt + 3 * DAY);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+
+  it("无提案终态时保持全量计数（旧行为）", () => {
+    const file = testState.path("skills", "rejectdemo3", "SKILL.md");
+    seedConfirmed(file, "s1", 10 * DAY);
+    seedConfirmed(file, "s2", 10 * DAY);
+    seedConfirmed(file, "s3", 10 * DAY);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
   });
 });
