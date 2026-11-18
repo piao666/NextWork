@@ -18,7 +18,11 @@
  * 技能的输出/账号);对密封文件本身的修改拒绝回写(加密技能不可变)。
  *
  * 命令改写:路径 token 里的 `<prefix>skills/<name>`(绝对/相对/SKILLs junction
- * 形态,大小写不敏感,边界防误配)→ `<cacheRoot>/<name>`。
+ * 形态,大小写不敏感,边界防误配)→ `<cacheRoot>/<name>`。候选根两处:引擎
+ * 技能家(SKILLS_ROOT/LOBSTERAI_SKILLS_ROOT env——INDEX/能力通告给模型的
+ * 绝对路径指向这里,目录名就是大写 SKILLs)与 workspace `<cwd>/skills`
+ * (相对/链接形态);同名时家优先(装机产物形态)。名字先做字符串预筛,只对
+ * 命中目录做密封扫描,避免每次 exec 全树走家。
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -73,24 +77,56 @@ export function isSkillExecCachePath(absolutePath: string): boolean {
 
 // ── 命令改写 ──────────────────────────────────────────────────────────────────
 
+/** 候选根:引擎技能家(SKILLS_ROOT env,优先)与 workspace `<cwd>/skills`。 */
+function skillRootCandidates(cwd: string): string[] {
+  const roots: string[] = [];
+  const envRoot = process.env.SKILLS_ROOT ?? process.env.LOBSTERAI_SKILLS_ROOT;
+  if (envRoot && path.isAbsolute(envRoot)) {
+    roots.push(path.resolve(envRoot));
+  }
+  roots.push(path.join(cwd, "skills"));
+  return roots;
+}
+
 /**
- * 列出 exec cwd 下 skills/ 里含密封文件的技能目录名(只扫命令引用到的候选,
- * 不做全量索引)。cwd 无 skills 目录或读失败 → 空表(静默,非技能场景零开销)。
+ * 命令是否以任一 `skills/<name>` 形态引用该技能(大小写不敏感——技能家目录
+ * 名就是 SKILLs)。仅字符串预筛:宁可宽筛(误筛只多一次目录密封检查)。
  */
-function listSealedSkillNames(cwd: string): Set<string> {
-  const names = new Set<string>();
-  try {
-    const skillsRoot = path.join(cwd, "skills");
-    for (const entry of fs.readdirSync(skillsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      if (dirContainsSealedFile(path.join(skillsRoot, entry.name))) {
-        names.add(entry.name);
+function commandReferencesSkillName(command: string, name: string): boolean {
+  const escaped = escapeRegExp(name);
+  return new RegExp(
+    `(?:^|[\\s"'=(;&|]|[\\\\/])skills[\\\\/]${escaped}(?![\\w.\\-])`,
+    "i",
+  ).test(command);
+}
+
+/**
+ * 列出命令引用到的密封技能目录(name → 真实目录)。只扫命令里出现的名字
+ * (不做全量索引);cwd 无 skills 目录或读失败 → 跳过该根(静默)。
+ * 11-18 修复:原实现只扫 `<cwd>/skills`,漏掉技能家绝对路径形态——INDEX/
+ * 能力通告给模型的是家路径(SKILLs 大写),模型照用即漏(python 直接把
+ * OCENC1 密文当源码跑,报 PEP 263 Non-UTF-8)。
+ */
+function collectReferencedSealedSkills(command: string, cwd: string): Map<string, string> {
+  const candidates = new Map<string, string>();
+  for (const root of skillRootCandidates(cwd)) {
+    let entries: Array<fs.Dirent>;
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      // 根不存在(workspace 无 skills 目录或家 env 未设)。
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || candidates.has(entry.name)) continue;
+      if (!commandReferencesSkillName(command, entry.name)) continue;
+      const dir = path.join(root, entry.name);
+      if (dirContainsSealedFile(dir)) {
+        candidates.set(entry.name, dir);
       }
     }
-  } catch {
-    // cwd 不是 workspace 或无 skills 目录。
   }
-  return names;
+  return candidates;
 }
 
 function dirContainsSealedFile(dir: string): boolean {
@@ -186,16 +222,24 @@ export async function prepareSealedSkillExecRedirect(
   cwd: string,
 ): Promise<{ command: string } | null> {
   sweepIdleEntries();
-  if (!command || typeof command !== "string" || !command.includes("skills")) {
+  // 11-18 修复:快筛必须大小写不敏感——技能家目录名就是 SKILLs(大写),
+  // includes("skills") 会把家绝对路径形态整个漏掉(用户实测:python 直接跑
+  // 密文,PEP 263 Non-UTF-8)。
+  if (!command || typeof command !== "string" || !/skills/i.test(command)) {
     return null;
   }
-  const sealedNames = listSealedSkillNames(cwd);
-  if (sealedNames.size === 0) return null;
-  const { command: rewritten, referenced } = rewriteSealedSkillCommandPaths(command, sealedNames);
+  const candidates = collectReferencedSealedSkills(command, cwd);
+  if (candidates.size === 0) return null;
+  const { command: rewritten, referenced } = rewriteSealedSkillCommandPaths(
+    command,
+    new Set(candidates.keys()),
+  );
   if (referenced.length === 0) return null;
   const cacheRoot = resolveSkillExecCacheRoot();
+  let materializationFailed = false;
   for (const name of referenced) {
-    const realDir = path.join(cwd, "skills", name);
+    const realDir = candidates.get(name);
+    if (!realDir) continue;
     const cacheDir = path.join(cacheRoot, name);
     const sealedRelPaths = materializeSealedSkillDir(realDir, cacheDir, name);
     if (sealedRelPaths) {
@@ -206,8 +250,14 @@ export async function prepareSealedSkillExecRedirect(
         realDir,
         cacheDir,
       });
+    } else {
+      // 解密失败(缺钥/退役钥):放弃改写,命令按原样执行并自然报错——
+      // fail-loud 落在 exec 侧(见 materializeSealedSkillDir 注释)。改写到
+      // 不存在的缓存路径只会更误导("No such file"而非可识别的密文报错)。
+      materializationFailed = true;
     }
   }
+  if (materializationFailed) return null;
   return { command: rewritten };
 }
 
