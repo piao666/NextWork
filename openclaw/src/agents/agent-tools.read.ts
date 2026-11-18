@@ -1170,9 +1170,13 @@ export function wrapReadToolWithSkillContent(
       }
     }
   }
-  if (instructionContent.size === 0) {
-    return tool;
-  }
+  // 11-18 修复:不能在 instructionContent 为空时跳过包装——tryServeSealedSkill
+  // 的就地解密不依赖供给(密钥注册表独立于技能列表);空供给时同样需要拦截
+  // 密封文件读取,否则模型拿到"binary file not inlined"后自由发挥(实测:
+  // 技能未被路由/选中时 SKILL.md 透传为二进制密文,模型按 INDEX 描述即兴
+  // 执行而非按技能正文)。
+  // (原逻辑:if (instructionContent.size === 0) return tool; ← 这行导致
+  //  无技能会话的读侧守卫完全缺失。)
   const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
   const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
     CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());

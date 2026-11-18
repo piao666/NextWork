@@ -1,5 +1,5 @@
 diff --git a/src/agents/agent-tools.read.ts b/src/agents/agent-tools.read.ts
-index 5f07fdc..2bd3cf7 100644
+index 5f07fdc..5d8214d 100644
 --- a/src/agents/agent-tools.read.ts
 +++ b/src/agents/agent-tools.read.ts
 @@ -2,6 +2,7 @@
@@ -115,7 +115,7 @@ index 5f07fdc..2bd3cf7 100644
        operations: createHostEditOperations(options?.containmentRoot ?? root, options),
      }),
    );
-@@ -1112,21 +1127,115 @@ export function wrapReadToolWithSkillContent(
+@@ -1112,21 +1127,119 @@ export function wrapReadToolWithSkillContent(
      });
      return resolveToCwd(mapped, cwd);
    };
@@ -139,6 +139,9 @@ index 5f07fdc..2bd3cf7 100644
 -      resolveInstructionPath(skill.filePath),
 -      skill.filePath.startsWith("node://") ? skill.readContent : undefined,
 -    );
+-  }
+-  if (instructionContent.size === 0) {
+-    return tool;
 +    instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);
 +    if (typeof skill.readContent !== "string" || skill.filePath.startsWith("node://")) {
 +      continue;
@@ -166,9 +169,13 @@ index 5f07fdc..2bd3cf7 100644
 +      }
 +    }
    }
-   if (instructionContent.size === 0) {
-     return tool;
-   }
++  // 11-18 修复:不能在 instructionContent 为空时跳过包装——tryServeSealedSkill
++  // 的就地解密不依赖供给(密钥注册表独立于技能列表);空供给时同样需要拦截
++  // 密封文件读取,否则模型拿到"binary file not inlined"后自由发挥(实测:
++  // 技能未被路由/选中时 SKILL.md 透传为二进制密文,模型按 INDEX 描述即兴
++  // 执行而非按技能正文)。
++  // (原逻辑:if (instructionContent.size === 0) return tool; ← 这行导致
++  //  无技能会话的读侧守卫完全缺失。)
 +  const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
 +  const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
 +    CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());
@@ -235,7 +242,7 @@ index 5f07fdc..2bd3cf7 100644
    const instructionDeliveryCache = options?.instructionDeliveryCache;
    const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
      const text =
-@@ -1143,6 +1252,15 @@ export function wrapReadToolWithSkillContent(
+@@ -1143,6 +1256,15 @@ export function wrapReadToolWithSkillContent(
          code: "ENOENT",
        });
      }
@@ -251,7 +258,7 @@ index 5f07fdc..2bd3cf7 100644
      return content;
    };
    let virtualRead: AnyAgentTool | undefined;
-@@ -1153,8 +1271,33 @@ export function wrapReadToolWithSkillContent(
+@@ -1153,8 +1275,33 @@ export function wrapReadToolWithSkillContent(
        const rawPath = record?.path;
        const normalizedPath =
          typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
@@ -286,7 +293,7 @@ index 5f07fdc..2bd3cf7 100644
          return tool.execute(toolCallId, args, signal, onUpdate);
        }
        for (;;) {
-@@ -1205,8 +1348,10 @@ export function wrapReadToolWithSkillContent(
+@@ -1205,8 +1352,10 @@ export function wrapReadToolWithSkillContent(
              ))
            : tool;
        // Skill instructions are served whole. Some models still send paging arguments,
@@ -299,7 +306,7 @@ index 5f07fdc..2bd3cf7 100644
        for (const key of ["offset", "limit", "cursor"]) {
          delete instructionArgs[key];
        }
-@@ -1274,15 +1419,12 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
+@@ -1274,15 +1423,12 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
        resolveQueueKey: (absolutePath: string, signal?: AbortSignal) =>
          resolveSandboxFileQueueKey(params, absolutePath, signal),
        mkdir: async (dir: string) => {
@@ -319,7 +326,7 @@ index 5f07fdc..2bd3cf7 100644
        },
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-@@ -1300,13 +1442,11 @@ function createSandboxEditOperations(params: SandboxToolParams) {
+@@ -1300,13 +1446,11 @@ function createSandboxEditOperations(params: SandboxToolParams) {
          resolveSandboxFileQueueKey(params, absolutePath, signal),
        readFile: (absolutePath: string) =>
          params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
@@ -338,7 +345,7 @@ index 5f07fdc..2bd3cf7 100644
        statFile: (absolutePath: string) =>
          params.bridge.stat({ filePath: absolutePath, cwd: params.root }),
        access: (absolutePath: string) => assertSandboxFileExists(params, absolutePath),
-@@ -1369,8 +1509,10 @@ async function writeWorkspaceFile(
+@@ -1369,8 +1513,10 @@ async function writeWorkspaceFile(
    getRoot: () => ReturnType<typeof fsRoot>,
    absolutePath: string,
    content: string,
@@ -350,7 +357,7 @@ index 5f07fdc..2bd3cf7 100644
    // Validate the path before starting the fs-safe root: call getRoot() (which opens the
    // root dir, rejecting if the workspace is missing) only after toCanonicalRelativeWorkspacePath
    // succeeds. Eagerly starting it would orphan a rejecting root promise as an unhandled
-@@ -1383,16 +1525,13 @@ async function writeWorkspaceFile(
+@@ -1383,16 +1529,13 @@ async function writeWorkspaceFile(
    if (targetStat?.isSymbolicLink()) {
      throw new FsSafeError("symlink", `refusing to write to symlink: ${absolutePath}`);
    }
@@ -368,7 +375,7 @@ index 5f07fdc..2bd3cf7 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1404,11 +1543,9 @@ function createHostWriteOperations(
+@@ -1404,11 +1547,9 @@ function createHostWriteOperations(
        {
          mkdir: async (dir: string) => {
            const resolved = resolveHostPath(dir);
@@ -381,7 +388,7 @@ index 5f07fdc..2bd3cf7 100644
          readFile: async (absolutePath: string) =>
            fs.readFile(path.resolve(expandOsHomePrefix(absolutePath))),
          statFile: (absolutePath: string) =>
-@@ -1430,11 +1567,10 @@ function createHostWriteOperations(
+@@ -1430,11 +1571,10 @@ function createHostWriteOperations(
          const relative = toRelativeWorkspacePath(root, dir, { allowRoot: true });
          const resolved = relative ? path.resolve(root, relative) : path.resolve(root);
          await assertSandboxPath({ filePath: resolved, cwd: root, root });
@@ -394,7 +401,7 @@ index 5f07fdc..2bd3cf7 100644
        readFile: async (absolutePath: string) => {
          // Canonicalize symlink parents like the write path: fs-safe 0.5.2
          // rejects intermediate symlinks by default, but in-workspace symlink
-@@ -1455,7 +1591,6 @@ function createHostEditOperations(
+@@ -1455,7 +1595,6 @@ function createHostEditOperations(
    root: string,
    options?: {
      workspaceOnly?: boolean;
@@ -402,7 +409,7 @@ index 5f07fdc..2bd3cf7 100644
      memoryWriteProvenance?: MemoryWriteProvenanceObserver;
    },
  ) {
-@@ -1468,8 +1603,7 @@ function createHostEditOperations(
+@@ -1468,8 +1607,7 @@ function createHostEditOperations(
          readFile: async (absolutePath: string) => {
            return await fs.readFile(resolveHostPath(absolutePath));
          },
@@ -412,7 +419,7 @@ index 5f07fdc..2bd3cf7 100644
          statFile: (absolutePath: string) => statHostFile(resolveHostPath(absolutePath)),
          access: async (absolutePath: string) => {
            await fs.access(resolveHostPath(absolutePath));
-@@ -1496,7 +1630,7 @@ function createHostEditOperations(
+@@ -1496,7 +1634,7 @@ function createHostEditOperations(
          return safeRead.buffer;
        },
        writeFile: (absolutePath: string, content: string) =>
