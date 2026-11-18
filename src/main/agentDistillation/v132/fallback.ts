@@ -1,6 +1,7 @@
 import { type DistillationFile, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { type DistillationArtifacts, markdownText, validateArtifacts } from '../artifacts';
+import { paginateSkillInstructions, resolvedSkillContent } from '../skillInstructions';
 import type { EvidenceInput } from '../v13/evidence';
 import { renderDecisionArtifacts } from '../v131/deterministicRendering';
 import { isExecutableSkill } from '../v131/partialSkills';
@@ -32,6 +33,8 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
     ...soul.vibe.good_examples.map(leaf => `- 应该说：${markdownText(leaf.value)}`),
     ...soul.vibe.bad_examples.map(leaf => `- 不应该说：${markdownText(leaf.value)}`), '', '## Continuity', '', continuity].join('\n');
   for (const skill of artifacts.skills) {
+    skill.content = resolvedSkillContent(skill);
+    delete skill.instructionGuide;
     const description = /^description: (.+)$/m.exec(skill.content)![1];
     const fullDescription = JSON.parse(description) as string;
     const descriptionBody = markdownText(fullDescription);
@@ -43,6 +46,7 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
     skill.content = skill.content.split(/(?=^## )/m).filter(section => !/^## [^\n]+\n- \(暂无\)\s*$/.test(section)).join('');
     for (const asset of skill.assets ?? []) skill.content = skill.content.replaceAll(`\`assets/${asset.name}\``, `\`{baseDir}/assets/${asset.name}\``);
     skill.content = skill.content.trim();
+    Object.assign(skill, paginateSkillInstructions(skill));
   }
   validateArtifacts(artifacts);
   return artifacts;

@@ -1,8 +1,8 @@
 import { DistillationErrorCode } from '../../shared/agentDistillation/contracts';
 
 export class DistillationError extends Error {
-  constructor(public readonly code: DistillationErrorCode, detail?: string) {
-    super(detail ?? code);
+  constructor(public readonly code: DistillationErrorCode, detail?: string, cause?: unknown) {
+    super(detail ?? code, cause === undefined ? undefined : { cause });
     this.name = 'DistillationError';
   }
 }

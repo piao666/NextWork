@@ -9,7 +9,7 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
-import { agentService } from '../../services/agent';
+import { agentService, getMarketEmployeeId } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { getProfileValidationError } from '../../services/agentProfileValidation';
@@ -1828,9 +1828,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
     setSaving(true);
     try {
+      const marketEmployeeId = getMarketEmployeeId(agent.presetId);
       const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
         agentId: agent.id,
         revision: profileSnapshot.revision,
+        ...(marketEmployeeId === null ? {} : { marketEmployeeId }),
         files,
         updates: {
           name: trimmedName,

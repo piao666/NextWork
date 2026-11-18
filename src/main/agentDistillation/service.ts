@@ -335,7 +335,9 @@ export class DistillationService {
     } catch (error) {
       if (error instanceof DistillationError && (error.code === DistillationErrorCode.InvalidOutput || error.code === DistillationErrorCode.MissingFacts || error.code === DistillationErrorCode.TooLarge || error.code === DistillationErrorCode.UnresolvedConflict
         || error.code === DistillationErrorCode.KnowledgeIncomplete || error.code === DistillationErrorCode.BusinessBoundaryInvalid
-        || error.code === DistillationErrorCode.ReviewInvalid || error.code === DistillationErrorCode.ProcessingBudget)) stored.job.diagnostic = error.message.slice(0, 1200);
+        || error.code === DistillationErrorCode.ReviewInvalid || error.code === DistillationErrorCode.ProcessingBudget
+        || error.code === DistillationErrorCode.SkillCapacity || error.code === DistillationErrorCode.DraftCapacity
+        || error.code === DistillationErrorCode.MaterialTooDense)) stored.job.diagnostic = error.message.slice(0, 1200);
       stored.job.errorCode = stored.job.stage === DistillationStage.Publish && !(error instanceof DistillationError)
         ? DistillationErrorCode.PublishFailed : errorCode(error);
       stored.job.status = signal.aborted ? DistillationStatus.Cancelled : DistillationStatus.Failed;

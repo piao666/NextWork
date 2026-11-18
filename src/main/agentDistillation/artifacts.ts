@@ -1,9 +1,11 @@
+import { DistillationCapacity } from '../../shared/agentDistillation/capacity';
 import {
   AGENTS_MANAGED_MARKER,   DistillationErrorCode, type DistillationInput, type DistillationPlan, DISTILLED_SKILL_PREFIX,
 ExperienceTarget, type ExperienceUnit, PROFILE_FILES, ProfileFile,
 } from '../../shared/agentDistillation/contracts';
 import { DistillationError } from './errors';
 import{ scopedExperience } from './generation';
+import { resolvedSkillContent } from './skillInstructions';
 
 export interface SkillKnowledge {
   version: 1;
@@ -11,7 +13,7 @@ export interface SkillKnowledge {
   files: Array<{ name: string; hash: string }>;
   guide?: string;
 }
-export interface GeneratedSkill { id: string; name: string; nameEn?: string; content: string; knowledge?: SkillKnowledge; assets?: Array<{ name: string; sourceName?: string; fileId: string; hash: string }> }
+export interface GeneratedSkill { id: string; name: string; nameEn?: string; content: string; instructionGuide?: { version: 1; content: string; hash: string }; knowledge?: SkillKnowledge; assets?: Array<{ name: string; sourceName?: string; fileId: string; hash: string }> }
 export interface DistillationArtifacts {
   files: Record<ProfileFile, string>;
   skills: GeneratedSkill[];
@@ -111,7 +113,8 @@ export function validateArtifacts(artifacts: DistillationArtifacts): void {
   }
   const ids = new Set<string>();
   for (const skill of artifacts.skills) {
-    if (!/^distilled-[a-z0-9-]+$/.test(skill.id) || ids.has(skill.id) || skill.content.length > 16000
+    resolvedSkillContent(skill);
+    if (!/^distilled-[a-z0-9-]+$/.test(skill.id) || ids.has(skill.id) || skill.content.length > DistillationCapacity.SkillCharacters
       || !skill.content.startsWith('---\nname: ') || /<!--\s*file:|\{\{[^}]+\}\}/.test(skill.content)) {
       throw new DistillationError(DistillationErrorCode.InvalidOutput, 'Invalid skill');
     }

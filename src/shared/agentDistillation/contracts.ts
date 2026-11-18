@@ -43,6 +43,7 @@ export const DistillationErrorCode = {
   KnowledgeIncomplete: 'knowledge_incomplete', BusinessBoundaryInvalid: 'business_boundary_invalid',
   ReviewInvalid: 'review_invalid', ProcessingBudget: 'processing_budget',
   TooLarge: 'too_large', MaterialTooLarge: 'material_too_large', MaterialTooDense: 'material_too_dense',
+  SkillCapacity: 'skill_capacity', DraftCapacity: 'draft_capacity',
   VisionPagesExceeded: 'vision_pages_exceeded',
   Empty: 'empty', ParseFailed: 'parse_failed', OcrRequired: 'ocr_required',
   ConversionUnavailable: 'conversion_unavailable', ModelUnavailable: 'model_unavailable',
@@ -184,8 +185,10 @@ export const profileSaveSchema = z.object({
 export const marketProfileSaveSchema = profileSaveSchema.extend({
   marketEmployeeId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   files: profileSaveSchema.shape.files.extend({
+    [ProfileFile.Agents]: z.string().max(30000),
     [ProfileFile.Identity]: z.string().max(30000),
     [ProfileFile.Soul]: z.string().max(30000),
+    [ProfileFile.User]: z.string().max(30000),
   }).refine(files => [files[ProfileFile.Agents], files[ProfileFile.User]]
     .every(content => !content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))),
 }).strict();

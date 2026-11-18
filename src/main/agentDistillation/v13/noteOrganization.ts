@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { z } from 'zod';
 
+import { DistillationCapacity } from '../../../shared/agentDistillation/capacity';
 import { type ExtractionV13, leafSchema, skillSchema, V13Limits } from '../../../shared/agentDistillation/v13';
 import { missingSkillFields } from '../v131/partialSkills';
 import { splitDerivation, withDerivation } from '../v133/derivation';
@@ -97,7 +98,7 @@ export function skillCapacity(candidate: ExtractionV13) {
       + (['value', 'action', 'text'].includes(key) && typeof item === 'string' ? item.length : characters(item)), 0);
   };
   return candidate.skills.map(skill => ({ id: skill.id, notes: skill.notes.length, characters: characters(skill), missingFields: missingSkillFields(skill),
-    needsOrganization: skill.notes.length >= 80 || characters(skill) >= 12000 }));
+    requiresPagination: characters(skill) >= DistillationCapacity.InlineSkillCharacters, noteLimit: DistillationCapacity.SkillNotes }));
 }
 
 export function preservedNoteClauses(original: ExtractionV13, candidate: ExtractionV13) {

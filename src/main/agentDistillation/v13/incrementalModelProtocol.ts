@@ -1,11 +1,12 @@
 import { z } from 'zod';
 
+import { DistillationCapacity } from '../../../shared/agentDistillation/capacity';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { resolveEditPath, stripEditMetadata } from './incrementalContext';
 import { noteOrganizationSchema, organizeNotes } from './noteOrganization';
 import { applyStructuredRepair } from './structuredRepair';
 
-export const incrementalPatchInstructions = '本次增量补丁协议优先：在已有数组末尾新增条目时使用 {"op":"append","path":"/skills/0/notes","value":完整条目}，由程序计算数组下标，不要猜测新增位置。新增 Skill 使用 append 到 /skills；保持已有 ID。set 仅用于替换明确存在的字段，remove 用于明确删除；修改旧规则仍需保留条件与证据。新增互补事实优先append独立条款，不要重写整组notes或steps；确需修改旧条款时，逐项保留其中未冲突的事实、范围和例外，不能以更笼统的总结替换具体事实。最多16条补丁。';
+export const incrementalPatchInstructions = `本次增量补丁协议优先：在已有数组末尾新增条目时使用 {"op":"append","path":"/skills/0/notes","value":完整条目}，由程序计算数组下标，不要猜测新增位置。新增 Skill 使用 append 到 /skills；保持已有 ID。set 仅用于替换明确存在的字段，remove 用于明确删除；修改旧规则仍需保留条件与证据。新增互补事实优先append独立条款，不要重写整组notes或steps；确需修改旧条款时，逐项保留其中未冲突的事实、范围和例外，不能以更笼统的总结替换具体事实。最多${DistillationCapacity.PatchesPerResponse}条补丁。`;
 export const additiveLearningInstructions = '本轮为首次学习当前批资料：已有Skill的notes只允许append完整有来源条款，不set/remove已有notes及其子字段，不改写旧知识以替换章节措辞或合并相似总结。新Skill仍须提供完整结构与真实依据。已有知识与新资料存在冲突时，先保留各自来源和适用条件；后续业务及覆盖复核会集中反馈，再由专门修复轮依据原文调整旧条款。';
 export const targetedFactRepairInstructions = '本轮只处理errors列出的边界和遗漏，learnedExperience仅列出涉及的固定事实。知识性遗漏优先从sources选择保留完整上下文的原文片段，append到适用Skill的notes并保留真实来源，不要再概括掉被指出的案例、数字或背景事实。notes中的有据知识无需为凑步骤重复到steps。真正冲突需按版本、范围修复，不能并列互斥规则；不得为修复一项重写无关旧知识，也不得删除已知事实来使报告通过。';
 const appendSchema = z.object({ op: z.literal('append'), path: z.string(), value: z.unknown().refine(value => value !== undefined) }).strict();
@@ -16,7 +17,7 @@ const repairStructureSchema = z.object({
 }).passthrough();
 
 export function applyIncrementalRepair(candidate: unknown, response: unknown, scoped = false, additiveNotes = false): unknown {
-  const envelope = noteOrganizationSchema.extend({ patches: z.array(z.unknown()).max(16) }).strict().parse(stripEditMetadata(response));
+  const envelope = noteOrganizationSchema.extend({ patches: z.array(z.unknown()).max(DistillationCapacity.PatchesPerResponse) }).strict().parse(stripEditMetadata(response));
   if (scoped && (envelope.noteMerges?.length || envelope.noteTransfers?.length)) throw new Error('Capacity organization belongs in its separate full-view maintenance transaction, not this partial update');
   envelope.patches = envelope.patches.map(raw => {
     if (!raw || typeof raw !== 'object' || !('path' in raw) || typeof raw.path !== 'string') return raw;

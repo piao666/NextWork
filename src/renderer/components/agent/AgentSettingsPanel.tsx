@@ -8,7 +8,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { ProfileFile } from '../../../shared/agentDistillation/contracts';
-import { agentService } from '../../services/agent';
+import { agentService, getMarketEmployeeId } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { getProfileValidationError } from '../../services/agentProfileValidation';
@@ -53,7 +53,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const agents = useSelector((state: RootState) => state.agent.agents);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
-  const [, setAgent] = useState<Agent | null>(null);
+  const [agent, setAgent] = useState<Agent | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [role, setRole] = useState('');
@@ -276,8 +276,10 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     const changedFields = getChangedFields();
     setSaving(true);
     try {
+      const marketEmployeeId = getMarketEmployeeId(agent?.presetId);
       const saved = await unwrapDistillation(window.electron.agents.distillation.saveProfile({
         agentId, revision: profileRevision,
+        ...(marketEmployeeId === null ? {} : { marketEmployeeId }),
         files,
         updates: {
           name: name.trim(), description: description.trim(), model: model ? toOpenClawModelRef(model) : '',

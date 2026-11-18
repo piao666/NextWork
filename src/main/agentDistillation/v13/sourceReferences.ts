@@ -11,6 +11,24 @@ export const sourceReferenceChunkSize = 1400;
 
 export interface SourceReference { id: string; label: string; src: EvidenceInput['src']; text: string; source: EvidenceInput; start: number; end: number }
 
+const referenceCatalogs = new WeakMap<EvidenceInput[], {
+  sources: Array<{ source: EvidenceInput; label: string; text: string; src: string; fileId?: string }>;
+  catalog: Map<string, SourceReference>;
+}>();
+
+function referenceCatalog(sources: EvidenceInput[]): Map<string, SourceReference> {
+  const cached = referenceCatalogs.get(sources);
+  if (cached && cached.sources.length === sources.length && cached.sources.every((previous, index) => {
+    const current = sources[index];
+    return previous.source === current && previous.label === current.label && previous.text === current.text
+      && previous.src === current.src && previous.fileId === current.fileId;
+  })) return cached.catalog;
+  const catalog = new Map(sourceReferences(sources).map(reference => [reference.id, reference]));
+  referenceCatalogs.set(sources, { catalog, sources: sources.map(source => ({ source, label: source.label, text: source.text, src: source.src, fileId: source.fileId })) });
+  return catalog;
+}
+
+
 export function sourceReferences(sources: EvidenceInput[]): SourceReference[] {
   return sources.flatMap(source => {
     const text = source.text.replace(/\r\n/g, '\n');
@@ -47,11 +65,11 @@ export function resolveSourceReferences(evidence: string, sources: EvidenceInput
     }
     return;
   }
-  const catalog = new Map(sourceReferences(sources).map(reference => [reference.id, reference]));
+  const catalog = referenceCatalog(sources);
   return ids.map(id => {
     const reference = catalog.get(id);
     if (!reference) throw new Error(`Unknown evidence ID: ${id}; select an ID from the supplied evidence catalog`);
-    return reference;
+    return { ...reference };
   });
 }
 

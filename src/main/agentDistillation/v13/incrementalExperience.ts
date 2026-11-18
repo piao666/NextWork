@@ -18,7 +18,7 @@ import type { LongBatchPlan } from './longBatchPlan';
 import { type LongExperienceCheckpoint, LongExperienceLimits, type LongLearning, prepareLongExperience } from './longExperience';
 import { type LongCoverageCheckpoint, LongCoverageStatus, reviewLongExperience } from './longExperienceReview';
 import type { ValidationFeedback } from './model';
-import { packAdjacentNotes, skillCapacity } from './noteOrganization';
+import { packAdjacentNotes } from './noteOrganization';
 import { referenceEligible } from './referenceFacts';
 import { assertRenderable } from './rendering';
 import { sourceReferences } from './sourceReferences';
@@ -159,35 +159,7 @@ export async function incrementLongExperience(options: {
         if (!pending.candidate || pending.needsRepair) {
           options.progress(DistillationStage.Reconcile, state.groups.length, state.groups.length + 1);
           const repairSources = sources.filter(source => pending.repairSources?.includes(digest(source)));
-          let base = pending.facts ? packAdjacentNotes(state.result) : state.result;
-          if (!pending.candidate && skillCapacity(base).some(skill => skill.needsOrganization)) {
-            try {
-              base = await supplementExperience({ base, sources, prompts: options.prompts, generate, signal: options.signal,
-                save: () => {}, onValidationError: options.onValidationError, retryTruncatedOutput: false,
-                repairCandidate: base, modelSources: sources, capacityOnly: true, availableFiles: options.availableFiles,
-                reviewFeedback: `Capacity maintenance only: ${JSON.stringify(skillCapacity(base))}. Reorganize existing content before learning more. ${skillCapacity(base).some(skill => skill.characters >= 12000)
-                  ? 'Text volume is full: noteMerges cannot solve this. This round create a grounded independent subtask Skill with complete required fields and notes=[], add its mission task and routing, then use noteTransfers to move related original notes into it. Leave each source skill below 12000 content characters and <=70 notes. Do not spend this round on noteMerges.'
-                  : 'Note count is full: use noteMerges on compatible same-topic entries; leave <=70 notes.'} Never reprint or summarize long notes arrays. Preserve all facts, permissions, prerequisites and evidence; no new workflow without source support.`,
-                validateCandidate: candidate => {
-                  validate(candidate, sources);
-                  if (pending.facts) return;
-                  const before = skillCapacity(state.result).filter(skill => skill.needsOrganization);
-                  const after = skillCapacity(candidate);
-                  if (before.some(skill => { const next = after.find(item => item.id === skill.id)!;
-                    return skill.notes >= 80 && next.notes > 70 && next.notes > skill.notes - 10
-                      || skill.characters >= 12000 && next.characters >= 12000 && next.characters > skill.characters - 1000; })) {
-                    throw new Error(`Current capacity: ${JSON.stringify(after)}. Capacity maintenance must make meaningful room: aim for <=70 notes and <12000 content characters; otherwise free at least 10 notes or 1000 characters respectively in each full dimension. Merging notes does not reduce text volume. If text is full, create a grounded independent subtask Skill with all required fields and routing, then noteTransfers the relevant original entries; no summary/deletion of facts. Read indexes from the CURRENT candidate and noteIndexes, never reuse previous-turn indexes.`);
-                  }
-                } });
-            } catch (error) {
-              if (pending.facts && error instanceof DistillationError && error.code === DistillationErrorCode.InvalidOutput) {
-                console.warn('[Distillation] Proactive capacity organization did not validate; keeping the committed candidate and enforcing all hard limits on the actual update');
-              } else {
-                if (smallerBatchRequired(error)) throw new DistillationError(DistillationErrorCode.MaterialTooDense, 'Existing Skill capacity maintenance could not fit its response budget; splitting new input cannot make room in an existing Skill');
-                throw error;
-              }
-            }
-          }
+          const base = pending.facts ? packAdjacentNotes(state.result) : state.result;
           updatingFacts = Boolean(pending.facts);
           pending.candidate = await supplementExperience({ base, sources, prompts: options.prompts, generate,
             scopedUpdates: Boolean(pending.facts),
@@ -293,7 +265,8 @@ export async function incrementLongExperience(options: {
       if (invalidReview && items.length < 2) throw error;
       if (invalidReview) console.warn(`[Distillation] Review repair did not converge; splitting ${items.length} learnings while retaining committed knowledge`);
       if (invalidUpdate && items.length < 2) throw error;
-      if (items.length < 2) throw new DistillationError(DistillationErrorCode.MaterialTooDense, 'One incremental update still exceeds its budget after bounded repair; committed results are preserved');
+      if (items.length < 2) throw new DistillationError(DistillationErrorCode.MaterialTooDense,
+        'One incremental update still exceeds its budget after bounded repair; committed results are preserved. Cause: ' + (error instanceof Error ? error.message : String(error)), error);
       delete state.pending;
       state.splits[key] = true;
       save();

@@ -25,7 +25,7 @@ const reviewSchema = z.object({ coverage: z.array(z.object({
   index: z.number().int().nonnegative(), status: z.enum(Object.values(LongCoverageStatus)),
   factId: z.string().optional(),
   skillId: z.string().optional(),
-  paths: z.array(z.string().min(1)).max(30), reason: z.string().min(1).max(1000),
+  paths: z.array(z.string().min(1)), reason: z.string().min(1).max(1000),
   evidence: z.array(z.object({ id: z.string().min(1), quote: z.string().min(1).max(1400) }).strict()).max(12).optional(),
 }).strict()) }).strict();
 export interface LongCoverageCheckpoint { fingerprint: string; result: z.infer<typeof reviewSchema> }
@@ -56,7 +56,7 @@ export async function reviewLongExperience(options: {
   const validate = (value: unknown) => {
     const result = reviewSchema.parse(value);
     for (const entry of result.coverage) {
-      entry.paths = entry.paths.map(location => targets.resolve(location));
+      entry.paths = [...new Set(entry.paths.map(location => targets.resolve(location)))];
       entry.reason = entry.reason.replace(/\bfield_[a-f0-9]+\b/g, id => fields?.paths.get(id) ?? id);
     }
     const indexes = new Set<number>();

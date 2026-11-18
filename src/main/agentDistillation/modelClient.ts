@@ -29,7 +29,8 @@ export function createDistillationModelClient(onModel: (model: string) => void):
     const modelMaximumOutputTokens = modelRequestMaximumOutputTokens(resolution.providerMetadata?.providerName, config.model,
       config.apiType, resolution.providerMetadata?.maxTokens);
     const maximumOutputTokens = Math.min(modelMaximumOutputTokens, contextLimit - system.length - input.length - 1024);
-    if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge);
+    if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge,
+      'Model context budget exhausted: contextWindow=' + contextLimit + ', systemCharacters=' + system.length + ', inputCharacters=' + input.length);
     const requestedOutputTokens = Number.isFinite(maxOutputTokens) && maxOutputTokens >= 1 ? Math.floor(maxOutputTokens) : DistillationLimits.ModelOutputTokens;
     const maxTokens = Math.min(requestedOutputTokens, maximumOutputTokens);
     const anthropic = config.apiType === ApiFormat.Anthropic;
@@ -81,7 +82,8 @@ export function createDistillationModelClient(onModel: (model: string) => void):
           const chunk = await reader.read();
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > DistillationLimits.ModelResponseBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
+          if (bytes > DistillationLimits.ModelResponseBytes) throw new DistillationError(DistillationErrorCode.TooLarge,
+            'Model response byte budget exceeded: receivedBytes=' + bytes + ', limit=' + DistillationLimits.ModelResponseBytes);
           chunks.push(chunk.value);
         }
       } finally { await reader.cancel(); }

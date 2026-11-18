@@ -1,5 +1,7 @@
 export const distillationMessages = {
   zh: {
+    'distillation.error.skill_capacity': '独立技能数量超出当前支持范围，已保留蒸馏进度，未发布。请缩小岗位职责范围；无需为了资料长度拆分技能。',
+    'distillation.error.draft_capacity': '蒸馏草稿或完整操作指南达到处理容量上限，已保留进度，未截断内容或发布。请按岗位主题拆分资料。',
     'distillation.error.review_invalid': '复核报告格式或问题定位校验失败，并非已确认资料内容有误。发布已停止，进度已保存，可重试恢复；重复失败请导出日志。',
     'distillation.error.processing_budget': '已达到本任务的安全处理预算，已停止继续调用模型，完成的结果已保存。直接重试不会增加预算，请导出日志排查，避免重复上传从头处理。',
     'distillation.error.knowledge_incomplete': '部分资料知识尚未完整保留，自动补充后仍未通过覆盖检查，已停止发布。已完成的进度已保存，可重试；重复失败请导出日志定位具体漏项。',
@@ -109,6 +111,8 @@ export const distillationMessages = {
     'distillation.warning.unresolved_conflict': '资料规则存在未决冲突，相关规则未启用，请在设定页确认后补充。',
   },
   en: {
+    'distillation.error.skill_capacity': 'The number of independent skills exceeds supported capacity. Progress was retained and nothing was published. Narrow the role scope; document length does not require splitting skills.',
+    'distillation.error.draft_capacity': 'The draft or complete instruction guide exceeded processing capacity. Progress was retained without truncating or publishing content. Split materials by role or topic.',
     'distillation.error.review_invalid': 'The review report has an invalid format or issue location; this does not establish an error in your material. Publishing stopped and progress is saved. Retry to resume, or export logs if it repeats.',
     'distillation.error.processing_budget': 'This job reached its safe processing budget. Model calls stopped and completed work is saved. Retrying does not increase the budget; export logs instead of uploading the same material again.',
     'distillation.error.knowledge_incomplete': 'Some source knowledge remains uncovered after automatic repair. Publishing stopped; completed progress is saved. Retry, or export logs if the issue persists.',

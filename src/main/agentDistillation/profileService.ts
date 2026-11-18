@@ -5,8 +5,8 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import {
-  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
-  type ProfileSaveInput, profileSaveRequestSchema, profileSaveSchema, type ProfileSnapshot,
+  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
+  PROFILE_FILES, ProfileFile, type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
 import { readableDistilledSkillReferences } from '../../shared/skills/distilledNames';
@@ -73,8 +73,27 @@ export class AgentProfileService {
   }
 
   async save(raw: ProfileSaveInput): Promise<ProfileSnapshot> {
-    const parsed = profileSaveRequestSchema.safeParse(raw);
-    if (!parsed.success) throw new DistillationError(DistillationErrorCode.InvalidInput);
+    const marketProfile = typeof raw === 'object' && raw !== null && 'marketEmployeeId' in raw;
+    const parsed = (marketProfile ? marketProfileSaveSchema : profileSaveSchema).safeParse(raw);
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map(issue => {
+        let value: unknown = raw;
+        for (const segment of issue.path) {
+          value = value !== null && typeof value === 'object'
+            ? (value as Record<PropertyKey, unknown>)[segment]
+            : undefined;
+        }
+        return {
+          path: issue.path.map(String).join('.') || '<request>',
+          code: issue.code,
+          ...(typeof value === 'string' || Array.isArray(value) ? { length: value.length } : {}),
+          ...('maximum' in issue ? { maximum: String(issue.maximum) } : {}),
+          ...('minimum' in issue ? { minimum: String(issue.minimum) } : {}),
+        };
+      });
+      console.warn('[Distillation] Profile save validation failed', { marketProfile, issues });
+      throw new DistillationError(DistillationErrorCode.InvalidInput, JSON.stringify(issues));
+    }
     const input = parsed.data;
     this.deps.assertOwner(input.agentId);
     if (!('marketEmployeeId' in input) && getEmptyProfileFile(input.files)) {

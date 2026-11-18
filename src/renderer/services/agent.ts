@@ -70,7 +70,7 @@ const toAgentSummary = (agent: Agent) => {
 
 type AgentSummary = ReturnType<typeof toAgentSummary>;
 
-const getMarketEmployeeId = (presetId?: string): number | null => {
+export const getMarketEmployeeId = (presetId?: string): number | null => {
   const match = /^market-(\d+)$/.exec(presetId?.trim() ?? '');
   if (!match) return null;
   return Number(match[1]);
