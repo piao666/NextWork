@@ -182,7 +182,7 @@ import {
   shouldLoadNewerConversationMessages,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -5038,7 +5038,19 @@ if (isAgentBrowserPreviewTabOpen) {
   // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。
   const suppressedErrorIds = useMemo(() => {
     const ids = new Set(activeError?.suppressedMessageIds ?? []);
-    for (const id of dismissedErrorGroupIds) ids.add(id);
+    // 重试**已经跑成**（这条报错之后落了成功的 assistant 回复）→ 释放，
+    // 报错回到消息流里的历史卡片。
+    //
+    // 2026-11-17 用户报障（诊断包 定时 减肥食谱推荐-533ca878）：定时任务暂停报错
+    // 「任务已暂停，正在执行的本次运行已取消。」后点「重试」重跑成功，对话记录里
+    // 那条报错彻底消失 —— 用户原话「应该显示：任务已暂停，正在执行的本次运行已
+    // 取消」。dismissedErrorGroupIds 是「重试中先收起来」的记账，只在重试进行期间
+    // 成立；跑完之后这条报错就是纯历史，按 2026-11-11 拍板（历史报错回到消息流
+    // 原卡片）必须放回来。判据见 hasSuccessfulReplyAfter。
+    for (const id of dismissedErrorGroupIds) {
+      if (hasSuccessfulReplyAfter(messages, id)) continue;
+      ids.add(id);
+    }
     // 已处理的超限错误：它被 resolvedOutputLimitMessageIds 压掉之后，activeError 就
     // 不再是这组 id 的来源了，不在这里补回来的话，转录里那组报错卡片会冒回来
     //（错误条没了、对话里却挂着报错，比不处理还乱）。
@@ -5046,7 +5058,7 @@ if (isAgentBrowserPreviewTabOpen) {
       for (const id of resolution.suppressedMessageIds) ids.add(id);
     }
     return ids;
-  }, [activeError, dismissedErrorGroupIds, outputLimitResolutions]);
+  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
 
   /**
    * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句

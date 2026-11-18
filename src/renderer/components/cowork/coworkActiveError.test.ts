@@ -3,7 +3,13 @@ import { describe, expect, test } from 'vitest';
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds, resolveSupersededCoworkErrorIds } from './coworkActiveError';
+import {
+  hasSuccessfulReplyAfter,
+  resolveActiveCoworkError,
+  resolveCoworkErrorGroupDisplay,
+  resolveStaleConversationOnlyErrorIds,
+  resolveSupersededCoworkErrorIds,
+} from './coworkActiveError';
 
 const message = (
   overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
@@ -1472,5 +1478,72 @@ describe('resolveStaleConversationOnlyErrorIds', () => {
     expect([...resolveStaleConversationOnlyErrorIds([])]).toEqual([]);
     const normal = message({ id: 'n', type: 'assistant', content: 'ok' });
     expect([...resolveStaleConversationOnlyErrorIds([normal])]).toEqual([]);
+  });
+});
+
+// 2026-11-17 用户报障（诊断包 定时 减肥食谱推荐-533ca878，会话 533ca878）：定时任务
+// 暂停报错「任务已暂停，正在执行的本次运行已取消。」后点「重试」重跑成功，对话记录里
+// 那条报错**彻底消失**（用户原话「应该显示：任务已暂停，正在执行的本次运行已取消」）。
+// 根因：dismissedErrorGroupIds 是「重试中先收起来」的记账，只增不减，重试跑成了也没人
+// 把卡片放回来。hasSuccessfulReplyAfter 就是「重试已经跑成、卡片该放回来」的判据。
+describe('hasSuccessfulReplyAfter —— 重试跑成后放回报错卡片', () => {
+  const pausedNotice = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '任务已暂停，正在执行的本次运行已取消。',
+    metadata: {
+      error: '任务已暂停，正在执行的本次运行已取消。',
+      errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+    },
+  });
+
+  test('重试跑成（后面落了成功回复）→ 放回', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      message({ id: 'think', type: 'assistant', content: '思考', metadata: { isThinking: true } }),
+      message({ id: 'reply', type: 'assistant', content: '今天的减肥食谱推荐来啦' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(true);
+  });
+
+  test('重试刚点下去、新一轮 user 刚唤醒 → 卡片继续收着', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('重试又失败（尾部是新的报错）→ 旧卡片让位给新报错，不算跑成', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      message({
+        id: 'new-error',
+        type: 'system',
+        content: 'LLM idle timeout',
+        metadata: { error: 'LLM idle timeout', isError: true },
+      }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('引擎兜底文案不算成功回复', () => {
+    const items = [
+      pausedNotice('paused'),
+      message({ id: 'fallback', type: 'assistant', content: 'The agent run failed before producing a reply.' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('消息 id 不在窗口里 / 空列表 → false（保守收起）', () => {
+    expect(hasSuccessfulReplyAfter([], 'paused')).toBe(false);
+    expect(hasSuccessfulReplyAfter(null, 'paused')).toBe(false);
+    const items = [message({ id: 'reply', type: 'assistant', content: '好的' })];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
   });
 });

@@ -1387,6 +1387,46 @@ export const resolveStaleConversationOnlyErrorIds = (
   return staleIds;
 };
 
+/**
+ * 这条错误之后，对话是否已经**跑出过成功回复** —— 「点重试时暂时收起的报错卡片」
+ * 该不该放回来，全看这一条。
+ *
+ * 2026-11-17 用户报障（诊断包 定时 减肥食谱推荐-533ca878，会话 533ca878）：定时任务
+ * 暂停报错（「任务已暂停，正在执行的本次运行已取消。」16:14:17 落库）后点「重试」，
+ * 16:17:52 重跑、16:18:13 成功产出正文 —— 对话记录里那条报错**彻底消失了**。
+ *
+ * **Why:** 重试点下去时把这条报错的 id 记进 `dismissedErrorGroupIds`
+ *（CoworkSessionDetail.handleRerunScheduledTask / beginErrorBarResend），为的是
+ * 2026-09-28 那条要求「重试过程不属于对话状态，要干净」—— 重试中挂着上一轮报错卡
+ * 和刚点亮的加载行互相打架。可这个集合**只增不减**，重试跑完之后没人把卡片放出来，
+ * 历史记录就缺了一块。2026-11-11 拍板「历史报错回到消息流原卡片」在这里同样适用：
+ * 重试一旦跑成，那条报错就是纯历史，该留在对话流里给用户回翻。
+ *
+ * **判据**：只看**成功的 assistant 回复**（与 isHistoricizingMessage 的 assistant
+ * 分支同源）。
+ *   - 重试刚点下去、新一轮 user 消息刚落库时**不算**跑完 —— 卡片继续收着；
+ *   - 重试**又失败**时也不算 —— 那时尾部是新的一条报错，旧的让位给新的
+ *     （2026-11-07 拍板「展示最新的报错」）。
+ *
+ * 消息 id 找不到（分页窗口里没这条）时保守返回 false：宁可多收一张，也不让
+ * 「重试中」的画面闪回报错卡。
+ */
+export const hasSuccessfulReplyAfter = (
+  messages: readonly CoworkMessage[] | null | undefined,
+  messageId: string,
+): boolean => {
+  if (!messages?.length) return false;
+  const index = messages.findIndex(candidate => candidate.id === messageId);
+  if (index < 0) return false;
+  for (let next = index + 1; next < messages.length; next += 1) {
+    const candidate = messages[next];
+    if (candidate.type !== 'assistant' || candidate.metadata?.isThinking === true) continue;
+    if (isEngineFailureFallbackMessage(candidate) || !hasText(candidate.content)) continue;
+    return true;
+  }
+  return false;
+};
+
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (!detail) return null;
