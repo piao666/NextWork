@@ -88,6 +88,9 @@ const RETAINED_PATCHES = [
   // ——GLM 思考强度只受 effort 控制（实测 1759 vs 100 字符），不发等于放任模型
   // 默认强度。客户端配套在 openclawConfigSync 下发 zai compat + 值域 + levelMap。
   'openclaw-zai-glm-reasoning-effort.patch',
+  // 2026-11-18（自进化 S4 收口）：apply 追加回退链 + skills.proposals.rollback
+  // 网关方法（协议 schema/handler/descriptor 三处同步）。客户端配套在 WorkshopView。
+  'openclaw-skill-evolution-s4-rollback-gateway.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

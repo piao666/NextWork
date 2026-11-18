@@ -412,6 +412,7 @@ export const validateSkillsProposalRequestRevisionParams = compile(
 );
 export const validateSkillsProposalDecisionParams = compile(S.SkillsProposalDecisionParamsSchema);
 export const validateSkillsProposalActionParams = compile(S.SkillsProposalActionParamsSchema);
+export const validateSkillsProposalRollbackParams = compile(S.SkillsProposalRollbackParamsSchema);
 export const validateSkillsProposalEvaluateParams = compile(S.SkillsProposalEvaluateParamsSchema);
 export const validateSkillsProposalEventsListParams = compile(
   S.SkillsProposalEventsListParamsSchema,

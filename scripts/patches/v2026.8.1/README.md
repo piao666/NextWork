@@ -2333,3 +2333,32 @@ openai-completions.test / openai-completions-params / openai-reasoning-effort）
 
 **生效条件**：需重建 runtime（OPENCLAW_FORCE_BUILD=1 或 patchHash 变化触发）并
 重启应用。算法归因文档《2026-11-18-glm53问题归因与修复方向.md》中的 P1 项即此。
+
+## 技能自进化 S4 收口：apply 接回退链 + skills.proposals.rollback 网关方法（1118）
+
+**patch 名**：`openclaw-skill-evolution-s4-rollback-gateway.patch`（213 行 / 6 文件）。
+
+**背景**：S4 引擎侧（rollback-chain.ts 多级链式回退）1117 已落地但有硬缺口——
+`appendRollbackChainEntry` 零生产调用方，apply 仍只写老表单条快照，回退链永远
+不会产生数据，多级回退实际不可用；且无网关方法，客户端无法触达。
+
+**修法**（引擎侧 6 文件）：
+- `apply-transition.ts`：apply 成功提交后追加链记录（previousContent =
+  mutation 快照，同提案幂等；失败只 warn 不回滚成功的 apply——链是恢复设施，
+  `rollbackSkillVersion` 会按「无链/无快照」安全跳过）；
+- `gateway-protocol`（schema ×2 + validator）：`SkillsProposalRollbackParams/Result`
+  （params = proposalId + expectedRevisionHash 乐观锁，与 decision 同款）；
+- `server-methods/skills.ts`：`skills.proposals.rollback` handler（proposal 定位
+  目标技能，链表决定退到哪版，skipped+reason 原样透出）；
+- `core-descriptors.ts`：方法注册（operator.admin）。
+
+**客户端配套**（不在本 patch，仓库 src/）：shared 契约 Rollback 通道 + 类型；
+IPC handler 转发；preload/electron.d.ts 暴露；WorkshopView「回退上一版」按钮
+（仅 applied 态，skipped reason 映射用户话）。
+
+**测试**：`rollback-chain.apply-hook.test.ts`（新增，apply→链集成 2 用例）；
+`service.test.ts`（清库顺序补链表 DELETE，40 过 / 2 既存红基线）；引擎 tsc、
+网关相关测试、客户端 tsc + 工坊测试全绿。
+
+**生效条件**：需重建 runtime 并重启应用。C2（市场安装时写 seq=1 首快照）仍
+待算法给口径，见《2026-11-18-技能自进化-各模块问题与待确认清单-给算法》§四。

@@ -901,6 +901,29 @@ export const SkillsProposalDecisionParamsSchema = closedObject({
   reason: Type.Optional(Type.String()),
 });
 
+/**
+ * 1118 (skill self-evolution S4): multi-level version rollback. The proposal
+ * locates the target skill; the active rollback-chain entry decides which
+ * version is restored. `expectedRevisionHash` pins the operator's view of the
+ * proposal record (optimistic lock), same contract as decision params.
+ */
+export const SkillsProposalRollbackParamsSchema = closedObject({
+  agentId: Type.Optional(NonEmptyString),
+  proposalId: NonEmptyString,
+  expectedRevisionHash: Sha256String,
+  correlationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  reason: Type.Optional(Type.String()),
+});
+
+/** Rollback outcome: ok = disk restored to the previous version, skipped = guarded. */
+export const SkillsProposalRollbackResultSchema = closedObject({
+  status: Type.Union([Type.Literal("ok"), Type.Literal("skipped")]),
+  reason: Type.Optional(Type.String()),
+  /** The chain sequence of the version that was retired by this rollback. */
+  restoredSequence: Type.Optional(Type.Integer({ minimum: 1 })),
+  targetSkillFile: NonEmptyString,
+});
+
 /** Quarantine payload with optional optimistic-concurrency evidence. */
 export const SkillsProposalActionParamsSchema = closedObject({
   agentId: Type.Optional(NonEmptyString),
@@ -1484,6 +1507,8 @@ export type SkillsProposalRequestRevisionResult = Static<
 >;
 export type SkillsProposalDecisionParams = Static<typeof SkillsProposalDecisionParamsSchema>;
 export type SkillsProposalActionParams = Static<typeof SkillsProposalActionParamsSchema>;
+export type SkillsProposalRollbackParams = Static<typeof SkillsProposalRollbackParamsSchema>;
+export type SkillsProposalRollbackResult = Static<typeof SkillsProposalRollbackResultSchema>;
 export type SkillProposalEvaluation = Static<typeof SkillProposalEvaluationSchema>;
 export type SkillsProposalEvaluateParams = Static<typeof SkillsProposalEvaluateParamsSchema>;
 export type SkillsProposalEvaluateResult = Static<typeof SkillsProposalEvaluateResultSchema>;

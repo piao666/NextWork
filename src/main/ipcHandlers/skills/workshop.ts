@@ -21,6 +21,7 @@ import {
   type SkillProposalListResult,
   type SkillProposalRecord,
   type SkillProposalRequestRevisionResult,
+  type SkillProposalRollbackResult,
   SkillWorkshopIpcChannel,
   type SkillWorkshopIpcResponse,
   type SkillWorkshopSettings,
@@ -234,8 +235,7 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
   );
 
   ipcMain.handle(
-    SkillWorkshopIpcChannel.Evaluate,
-    async (
+    SkillWorkshopIpcChannel.Evaluate,    async (
       _event,
       options: { agentId?: string; proposalId: string; expectedRevisionHash?: string },
     ): Promise<SkillWorkshopIpcResponse<SkillProposalEvaluateResult>> =>
@@ -246,6 +246,24 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
           ...(options?.expectedRevisionHash
             ? { expectedRevisionHash: options.expectedRevisionHash }
             : {}),
+        }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Rollback,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string; expectedRevisionHash: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>> =>
+      // 1118（自进化 S4）：引擎网关 skills.proposals.rollback。回退到哪一版由引擎侧
+      // 回退链决定；skipped（含 reason）原样透传给渲染层展示。乐观锁与 apply 同款
+      // （expectedRevisionHash 必填），代码靠 SKILL_PROPOSAL_REVISION_CHANGED 判。
+      respond<SkillProposalRollbackResult>(
+        'skills.proposals.rollback',
+        withAgent(options?.agentId, {
+          proposalId: options?.proposalId,
+          expectedRevisionHash: options?.expectedRevisionHash,
         }),
       ),
   );

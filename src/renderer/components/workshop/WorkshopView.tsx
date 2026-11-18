@@ -795,9 +795,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setActiveTab('pending');
     setBoardIndex(0);
     void loadList().then((next) => {
-      // 待处理默认落在第一条待处理上，没有待处理就停在第一条。
-      const firstPending = next.findIndex((p) => p.status === 'pending');
-      setBoardIndex(firstPending >= 0 ? firstPending : 0);
+      // 归位到**第一条待处理**：`boardIndex` 的消费端（boardCurrent / ProposalBoard 的
+      // currentIndex）全部按 `pendingProposals`（**过滤后**）取值，0 就是第一条待处理。
+      // ⚠️ 【2026-11-18 修「重进工坊自动跳到第二个技能」】旧写法在全量列表 `next` 上
+      //    `findIndex(p => p.status === 'pending')`，算出来的是**全量索引**：列表头部
+      //    排着刚被采纳/拒绝的提案（updatedAt 最新、非 pending）时它会偏移，挂载归位
+      //    就落到 `pendingProposals[1]`（第二个待处理）—— 头上有几条非 pending 偏几格。
+      //    没有待处理时 boardCurrent 本来就是 null（boardIndex 是几都不影响显示），
+      //    所以直接归零即可，不需要在全量列表上找位置。
+      setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
     void loadHistory();
@@ -1358,6 +1364,63 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       advance,
       'info',
     );
+
+  /**
+   * 【2026-11-18 自进化 S4】回退上一版：磁盘恢复到活跃链版本 apply 之前的内容。
+   *
+   * 提示策略沿用 `runWriteAction` 的两条硬规矩做一处**有依据的偏离**：
+   * - 成功 →「已回退到上一版！」（点下去就弹那一套这里没有——回退是已应用态的
+   *   低频操作，直接报结果比预弹更诚实）；
+   * - skipped → **要弹**（info）。这不是引擎故障，是算法定下的安全闸（超 30 天
+   *   月窗口 / 无快照 / 无链），用户点下去没有效果时必须知道为什么——与「失败
+   *   一条都不弹」的规矩不冲突：那条针对引擎报错（自有 main-*.log 留痕），这条
+   *   是产品语义的正常分支。reason 原文是英文机器串（如 "active version is older
+   *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
+   *   一句兜底（真因留日志）。
+   */
+  const handleRollback = (entry: SkillProposalManifestEntry) => {
+    if (busy) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        const detail = await ensureDetail(entry.id);
+        const revisionHash = detail?.revisionHash;
+        if (!revisionHash) {
+          logProposalFailure('rollback:missing-revision-hash', {
+            error: `no revisionHash for ${entry.id}`,
+          });
+          return;
+        }
+        const response = await window.electron.skillWorkshop.rollback({
+          proposalId: entry.id,
+          expectedRevisionHash: revisionHash,
+        });
+        if (!response?.success) {
+          logProposalFailure('rollback', response);
+          return;
+        }
+        const outcome = response.data;
+        if (outcome?.status === 'ok') {
+          notify('已回退到上一版！', 'success');
+        } else {
+          const reason = outcome?.reason ?? '';
+          const copy = reason.includes('30-day')
+            ? '距上次应用已超过 30 天，无法回退'
+            : reason.includes('no rollback chain')
+              ? '该技能还没有可回退的历史版本'
+              : reason.includes('no content snapshot')
+                ? '上一版本没有保存快照，无法回退'
+                : reason.includes('missing')
+                  ? '技能文件不存在，无法回退'
+                  : '当前版本无法回退';
+          notify(copy, 'info', 3000);
+        }
+        await refreshAfterMutation(entry.id);
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
 
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
@@ -2366,6 +2429,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
                   onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
                 />
               )
             ) : activeTab === 'pending' ? (
@@ -2400,6 +2464,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
               />
             )}
           </div>

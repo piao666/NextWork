@@ -17,6 +17,7 @@ import {
   validateSkillsProposalInspectParams,
   validateSkillsProposalRequestRevisionParams,
   validateSkillsProposalReviseParams,
+  validateSkillsProposalRollbackParams,
   validateSkillsProposalsListParams,
   validateSkillsProposalUpdateParams,
   validateSkillsSearchParams,
@@ -56,6 +57,11 @@ import {
   SKILL_LIFECYCLE_CURATION_RETIRED_MESSAGE,
 } from "../../skills/workshop/curator.js";
 import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
+import {
+  rollbackSkillVersion,
+} from "../../skills/workshop/rollback-chain.js";
+import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
+import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
 import {
   applySkillProposal,
   evaluateSkillProposal,
@@ -633,6 +639,54 @@ export const skillsHandlers: GatewayRequestHandlers = {
           correlationId: parsedParams.correlationId,
           reason: parsedParams.reason,
         }).then(projectGatewaySkillProposalRecord),
+    });
+  },
+  "skills.proposals.rollback": async ({ params, respond, context }) => {
+    await runSkillsProposalWorkspaceHandler({
+      method: "skills.proposals.rollback",
+      rawParams: params,
+      respond,
+      context,
+      validate: validateSkillsProposalRollbackParams,
+      run: async (parsedParams, resolved) => {
+        // 1118（自进化 S4）：多级版本回退的网关入口。proposal 只用来定位目标
+        // 技能（target.skillFile/skillDir）+ 校验操作者的乐观锁视图；真正回退
+        // 到哪一版由 rollback 链的活跃条目决定（rollbackSkillVersion 内部）。
+        const proposal = await inspectSkillProposal(parsedParams.proposalId, {
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+        });
+        if (!proposal) {
+          respond(
+            false,
+            undefined,
+            errorShape(
+              ErrorCodes.INVALID_REQUEST,
+              `Skill proposal not found: ${parsedParams.proposalId}`,
+            ),
+          );
+          return SKILL_PROPOSAL_RESPONSE_HANDLED;
+        }
+        assertExpectedRevisionHash(proposal.revisionHash, parsedParams.expectedRevisionHash);
+        const workshopConfig = resolveSkillWorkshopConfig(resolved.cfg);
+        const outcome = await rollbackSkillVersion({
+          workspaceDir: resolved.workspaceDir,
+          targetSkillFile: proposal.record.target.skillFile,
+          proposal: proposal.record,
+          symlinkPolicy: {
+            allowWrites: workshopConfig.allowSymlinkTargetWrites,
+            allowedTargetRealPaths: workshopConfig.allowSymlinkTargetWrites
+              ? resolveAllowedSkillSymlinkTargetRealPaths(resolved.cfg)
+              : [],
+          },
+        });
+        return {
+          status: outcome.status,
+          ...(outcome.status === "skipped" ? { reason: outcome.reason } : {}),
+          ...(outcome.status === "ok" ? { restoredSequence: outcome.restoredSequence } : {}),
+          targetSkillFile: proposal.record.target.skillFile,
+        };
+      },
     });
   },
   "skills.proposals.quarantine": async ({ params, respond, context }) => {

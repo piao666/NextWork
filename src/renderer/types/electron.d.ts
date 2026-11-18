@@ -172,6 +172,7 @@ import type {
   SkillProposalListResult,
   SkillProposalRecord,
   SkillProposalRequestRevisionResult,
+  SkillProposalRollbackResult,
   SkillWorkshopIpcResponse,
   SkillWorkshopSettings,
 } from '../../shared/skills/workshop';
@@ -675,6 +676,11 @@ interface IElectronAPI {
       expectedRevisionHash: string;
       reason?: string;
     }) => Promise<SkillWorkshopIpcResponse<SkillProposalRecord>>;
+    rollback: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>>;
     evaluate: (options: {
       agentId?: string;
       proposalId: string;

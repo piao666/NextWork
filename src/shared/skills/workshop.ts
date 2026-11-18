@@ -21,6 +21,12 @@ export const SkillWorkshopIpcChannel = {
   Inspect: 'skillWorkshop:inspect',
   Apply: 'skillWorkshop:apply',
   Reject: 'skillWorkshop:reject',
+  /**
+   * 【2026-11-18 自进化 S4】多级版本回退。把磁盘上的技能退回上一版本（V4→V3→…逐级），
+   * 由 apply 期间追加的回退链决定可退到哪一版（30 天月窗口）。skipped 结果带 reason
+   * （如超窗口、无快照），渲染层直接展示。
+   */
+  Rollback: 'skillWorkshop:rollback',
   Evaluate: 'skillWorkshop:evaluate',
   RequestRevision: 'skillWorkshop:requestRevision',
   HistoryStatus: 'skillWorkshop:historyStatus',
@@ -189,6 +195,17 @@ export interface SkillProposalInspectResult {
 
 export interface SkillProposalApplyResult {
   record: SkillProposalRecord;
+  targetSkillFile: string;
+}
+
+/**
+ * 【2026-11-18 自进化 S4】回退结果。ok = 磁盘已恢复上一版（restoredSequence =
+ * 被退掉的链序号）；skipped = 闸拦下（reason：无链/超 30 天窗口/无快照等），磁盘未动。
+ */
+export interface SkillProposalRollbackResult {
+  status: 'ok' | 'skipped';
+  reason?: string;
+  restoredSequence?: number;
   targetSkillFile: string;
 }
 

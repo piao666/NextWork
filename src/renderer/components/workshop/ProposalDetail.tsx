@@ -64,6 +64,12 @@ interface ProposalDetailProps {
    */
   onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
+  /**
+   * 【2026-11-18 自进化 S4】「回退」：已应用提案退回上一版本（V4→V3→…逐级，
+   * 30 天月窗口，超窗/无快照由引擎 skipped+reason）。只在 applied 状态的详情
+   * 按钮行显示；乐观锁哈希与采纳同源（inspect 的 revisionHash）。
+   */
+  onRollback?: (entry: SkillProposalManifestEntry) => void;
 }
 
 const ProposalDetail: React.FC<ProposalDetailProps> = ({
@@ -78,12 +84,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   onAdjust,
   onAdjustBlocked,
   onReject,
+  onRollback,
 }) => {
   const record = detail?.record ?? null;
   const isPending = entry.status === 'pending';
+  const isApplied = entry.status === 'applied';
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
+  // 1118（S4）：回退只在已应用态可点，闸与写动作同款（引擎网关要求哈希必填）。
+  const canRollback = isApplied && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   const supportFileCount = record?.supportFiles?.length ?? 0;
   // 修订依据（2026-10-28）：`goal` / `evidence` 是 record 上的**独立字段**，
   // 引擎的 `renderProposalMarkdown` 早期只渲染 name/description/content/version/date，
@@ -413,6 +423,31 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           </>
         )}
       </div>}
+
+      {/* 1118（自进化 S4）：已应用提案的操作行——「回退」。
+          与 pending 态的操作行分开渲染：语义不同（这不是审批，是事后反悔），
+          且引擎侧回退链有 30 天月窗口/快照闸，skipped 的 reason 由调用方
+          （WorkshopView.handleRollback）转成用户可读的提示，这里只管按钮。 */}
+      {isApplied && onRollback && (
+        <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
+          {engineStarting ? (
+            <span className="flex items-center gap-2 text-[13px] text-muted">
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+              扫描中…
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onRollback(entry)}
+              disabled={!canRollback}
+              title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法回退'}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+            >
+              回退上一版
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };
