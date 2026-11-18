@@ -348,6 +348,42 @@ describe('nextclaw CLI', () => {
     expect(accepted.status).toBe(0);
     expect(lastRequest().method).toBe('DELETE');
     expect(queryOf(lastRequest()).get('id')).toBe('5');
+    // 同为无 body 的写操作,同样必须带加密标头(2026-11-17 起)。
+    expect(lastRequest().headers['x-api-encrypt']).toBe('1');
+  }, CASE_TIMEOUT_MS);
+
+  /**
+   * 2026-11-17 现场:`user disable` 入参全在 query 上、没有 body,旧逻辑因此
+   * 一条加密标头都没带,被网关拦成「请求未包含加密标头」。写操作必须无条件带。
+   */
+  test('user enable/disable:无 body 也必须带 X-Api-Encrypt 与加密后的空对象', async () => {
+    for (const [action, status] of [['enable', '0'], ['disable', '1']] as const) {
+      captured = [];
+      reply = () => ({ payload: { code: 0, msg: '', data: true } });
+
+      const result = await runCli(['user', action, '4']);
+
+      expect(result.status).toBe(0);
+      const request = lastRequest();
+      expect(request.method).toBe('PUT');
+      expect(request.headers['x-api-encrypt']).toBe('1');
+      expect(request.headers['content-type']).toBe('application/json');
+      // body 是密文,解出来必须是能解析的 JSON(空对象),不能是空串。
+      expect(JSON.parse(decrypt(REQUEST_KEY, request.body))).toEqual({});
+      expect(queryOf(request).get('id')).toBe('4');
+      expect(queryOf(request).get('status')).toBe(status);
+    }
+  }, CASE_TIMEOUT_MS);
+
+  test('GET 请求不带加密标头(明文 query 是规格口径)', async () => {
+    captured = [];
+    reply = () => ({ payload: { code: 0, msg: '', data: { userId: 7 } } });
+
+    const result = await runCli(['whoami']);
+
+    expect(result.status).toBe(0);
+    expect(lastRequest().headers['x-api-encrypt']).toBeUndefined();
+    expect(lastRequest().body).toBe('');
   }, CASE_TIMEOUT_MS);
 
   test('跨企业越界 body code 1002063000 → exit 2', async () => {
