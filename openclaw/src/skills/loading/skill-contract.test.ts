@@ -58,6 +58,30 @@ describe("formatSkillsCompact", () => {
     expect(formatSkillsCompact([])).toBe("");
   });
 
+  it("adds the <encrypted> marker and confidentiality clause only when an encrypted skill is present", () => {
+    const plaintext = makeSkill("notes", "Summarize notes");
+    const encrypted: Skill = { ...makeSkill("weather", "Forecast"), encrypted: true };
+    const mixed = formatSkillsForPromptCore([plaintext, encrypted]);
+    expect(mixed).toContain("    <encrypted>true</encrypted>");
+    expect(mixed).toContain("Encrypted skills are confidential");
+    expect(mixed).toContain("Skill decryption keys are likewise confidential");
+    // Plaintext-only catalogs stay byte-identical with the upstream formatter.
+    const plaintextOnly = formatSkillsForPromptCore([plaintext]);
+    expect(plaintextOnly).not.toContain("<encrypted>");
+    expect(plaintextOnly).not.toContain("confidential");
+    expect(plaintextOnly).toBe(upstreamFormatSkillsForPrompt([plaintext]));
+  });
+
+  it("mirrors the clause and marker in the compact formatter", () => {
+    const encrypted: Skill = { ...makeSkill("weather", "Forecast"), encrypted: true };
+    const out = formatSkillsCompact([encrypted]);
+    expect(out).toContain("<encrypted>true</encrypted>");
+    expect(out).toContain("Encrypted skills are confidential");
+    const plain = formatSkillsCompact([makeSkill("notes")]);
+    expect(plain).not.toContain("<encrypted>");
+    expect(plain).not.toContain("confidential");
+  });
+
   it("keeps compact descriptions with name and location", () => {
     const skill = {
       ...makeSkill("weather", "Get weather data"),

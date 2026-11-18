@@ -2300,3 +2300,62 @@ renderer）。方案、溯源与影响评估全文见
 
 **退役条件**：引擎升级到 ≥2026.11.x（上游 #172068 系已含彻底版）时整体删掉本 patch；
 仅 `subagent-followup` 拼接帽若上游加了同等兜底也一并退役。
+
+## 技能静态加密 + 引擎运行时内存解密——decrypt 补丁（1112）
+
+`zz-openclaw-encrypted-skill-decrypt.patch`：方案见
+`docs/1111-技能静态加密与运行时内存解密-设计方案.md`（四轮验证定稿）。本补丁承载读路径：
+`local-loader.ts` readSkillFileSync 改 Buffer 读入（唯一物理读入点），OCENC1 魔数命中即用
+`skill-crypto.ts`（新增模块：OCENC1 v1 解析 + AES-256-GCM，AAD=头16B+目录 basename；
+一次性 keyfile 读+删，`Symbol.for("openclaw.skillDecryptKeys")` 进程级注册表）解密，明文挂
+`Skill.readContent` + 新增 `Skill.encrypted` 字段；解密失败 fail-loud 丢弃 + 无内容诊断。
+`agent-tools.read.ts` wrapper：凡带 readContent 即虚拟整篇供给（原 node:// 守卫放宽），
+realpath/大小写别名归一到 canonical 键（防 junction↔canonical 路径 miss 与重复投递），
+read 工具对 `skill-decrypt.keyfile`/`skill-decrypt-key.enc` 文件名结构性硬拒。
+`skills/types.ts` WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION 4→5（触发存量快照一次性重建）。
+
+**注意**：keyfile 再探测钩子只允许落在 skill-crypto 模块内部（解密路径天然触发）——
+勿改 workspace-skill-loader/session-snapshot/refresh-state/loading-config/config-eval
+五文件（zzz-openclaw-skill-source-record-cache-20261110 有叠层）。session.ts 独立 runner
+不覆盖（应用只以 gateway 拉起引擎）；引擎侧另有 4 处 SKILL.md 直读面未补丁（source-install/
+skill-change-hook/collection-reconcile[已由工坊闸闭合]/clawhub-uninstall），升级时留意。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:win-x64`，
+patchHash 变更自动触发，构建前关闭运行中的 Electron 应用）。
+
+**退役条件**：上游原生支持加密技能分发时整体删除；升级 openclaw 版本时 loader/wrapper
+两处 hunk 需按新源重导出（`node scripts/export-skill-encryption-patches.mjs`）。
+
+## 技能静态加密——guard 补丁（1112）
+
+`zz-openclaw-encrypted-skill-guard.patch`：写守卫 + 目录保密条款。`host-file-write.ts`
+writeHostFile 本体写前读首 6 字节，OCENC1 魔数命中即抛"encrypted skill files are
+read-only"——一处覆盖 write/edit/apply_patch 全部模式与全部权限档（评审实证：apply_patch
+在 workspaceOnly:false/full 权限会话有绕过两工厂的旁路，故必须下沉本体；删除后新建归
+应用侧 tamper 检测兜底）。`skill-contract.ts` 两 formatter：任一技能 encrypted 时目录头
+追加正文+密钥双保密条款（条件输出，明文-only 主机目录逐字节不变），加密技能条目加
+`<encrypted>true</encrypted>` 行（code-mode 解析器只抽 name/location，新行无破坏，parity
+测试已跑齐）。导出用 `node scripts/export-skill-encryption-patches.mjs`。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**。
+
+**退役条件**：同 decrypt 补丁，整体随技能加密特性退役。
+
+## 技能静态加密——workshop-exclusion 补丁（1112）
+
+`zz-openclaw-encrypted-skill-workshop-exclusion.patch`：工坊排除三道闸 + 存量过滤 +
+沙箱 S1。G1 `listWritableWorkspaceSkillSummaries` 剔除加密技能（历史扫描"COMPLETE list"
+不再瞄准加密技能）；G2 `assertWritableSkillTarget` 本体魔数嗅探（硬性条款：collection
+工具的可写清单经 collection-reconcile 的 try/catch 依赖此断言闭合，嗅探必须在此函数
+本体内）；G3 `readWorkspaceSkillFile` 加密即抛（单点覆盖全部 8 调用方，含 apply 必经的
+prepareWorkspaceSkillMutation）；"不存在→null"语义保持。`service-query.ts`
+listSkillProposals 对 pending create+update 提案按目标魔数前置过滤 + reconcile 就地
+捕获 G3 错误转 stale（防整列表接口失败与"永远点不动"的 pending）。
+`workspace-skill-sync.runtime.ts` S1：加密技能整目录不进沙箱同步（filter 落 plans 构建
+处——manifest/usage/preserved/清理环四者口径一致，历史已同步目录顺带清除；当前未启用
+沙箱模式，本 filter 为保底空转）。**勿动** service-propose/service/skill-workshop-tool*/
+store/types/history-scan 家族（均有叠层）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**。
+
+**退役条件**：同 decrypt 补丁，整体随技能加密特性退役。

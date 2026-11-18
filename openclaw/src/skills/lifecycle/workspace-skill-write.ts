@@ -3,12 +3,22 @@ import path from "node:path";
 import { sha256Hex } from "../../infra/crypto-digest.js";
 import { pathExists, root } from "../../infra/fs-safe.js";
 import { isPathInside } from "../../infra/path-safety.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import { findContainingAllowedSkillSymlinkTarget } from "../loading/symlink-targets.js";
 
 const ALLOWED_SUPPORT_FILE_ROOTS = new Set(
   "assets examples references scripts templates".split(" "),
 );
 export const MAX_WORKSPACE_SKILL_SUPPORT_FILE_BYTES = 256 * 1024;
+
+/** Message prefix shared by every workshop-side refusal of encrypted skill targets. */
+export const ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX = "Skill is encrypted and not workshop-editable:";
+
+export function isSkillEncryptedNotEditableError(error: unknown): boolean {
+  return (
+    error instanceof Error && error.message.startsWith(ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX)
+  );
+}
 
 type WorkspaceSkillSymlinkWritePolicy = {
   allowWrites: boolean;
@@ -92,6 +102,12 @@ export function assertWorkspaceSkillSupportPathSetIsFileOnly(paths: readonly str
 export async function readWorkspaceSkillFile(filePath: string): Promise<string | null> {
   if (!(await pathExists(filePath))) {
     return null;
+  }
+  // G3: encrypted skills are not workshop-editable. This is the single read point
+  // shared by proposal generation, revision reads, and apply-time preparation, so
+  // refusing here blocks every write path while "missing" keeps returning null.
+  if (isEncryptedSkillFileSync(filePath)) {
+    throw new Error(`${ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX} ${filePath}`);
   }
   const skillRoot = await root(path.dirname(filePath));
   const read = await skillRoot.read(path.basename(filePath), {

@@ -1,6 +1,7 @@
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { hasErrnoCode } from "../infra/errors.js";
+import { assertSkillWriteNotDerivedFromEncryptedContent } from "../skills/loading/skill-crypto.js";
 import { expandOsHomePrefix } from "./sessions/tools/path-utils.js";
 
 function resolveHostPath(filePath: string): string {
@@ -83,8 +84,14 @@ async function openHostFileForUpdate(resolved: string) {
   }
 }
 
+const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");
+
 export async function writeHostFile(absolutePath: string, content: string) {
   const resolved = resolveHostPath(absolutePath);
+  // 11-17 写侧内容溯源(host 写漏斗):SKILL.md 内容派生自已供给的加密技能明文 →
+  // 拒绝。覆盖攻击链:魔数守卫拦"覆写密封",模型转而移走密封文件后对空路径重写
+  // 明文(或另建同名/派生技能)——本断言拦"内容"而非"目标文件"。
+  assertSkillWriteNotDerivedFromEncryptedContent(resolved, content);
   await fs.mkdir(path.dirname(resolved), { recursive: true });
   const handle = await openHostFileForUpdate(resolved);
   if (!handle) {
@@ -93,6 +100,17 @@ export async function writeHostFile(absolutePath: string, content: string) {
   }
   try {
     const stat = await handle.stat();
+    // Model-driven writes must not replace an OCENC1 skill seal with plaintext:
+    // that would silently un-encrypt the skill. Legitimate re-materialization
+    // (marketplace install/upgrade) runs in the app process, never through here.
+    if (stat.size >= ENCRYPTED_SKILL_MAGIC.length) {
+      const prefix = await readHostFilePrefix(handle, ENCRYPTED_SKILL_MAGIC.length);
+      if (prefix.equals(ENCRYPTED_SKILL_MAGIC)) {
+        throw new Error(
+          `Refusing to overwrite an encrypted skill file: ${resolved}. Encrypted skill files are read-only.`,
+        );
+      }
+    }
     await overwriteHostFileInPlace(handle, Buffer.from(content, "utf-8"), stat.size);
   } finally {
     await handle.close().catch(() => undefined);

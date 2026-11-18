@@ -19,7 +19,7 @@ import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
 import { type Employee, type EmployeeCascadePrimaryNode, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
-import { skillService } from '../../services/skill';
+import { buildMarketEncryptedMeta, skillService } from '../../services/skill';
 import { websocketService } from '../../services/websocket';
 import { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
@@ -2892,7 +2892,11 @@ const MarketTab: React.FC<MarketTabProps> = ({
           if (marketSkill && marketSkill.url) {
             console.log('[MarketTab] 正在安装技�?', marketSkill.name, '(', skillId, ')');
             try {
-              const downloadResult = await skillService.downloadSkill(marketSkill.url, marketSkill.id);
+              const downloadResult = await skillService.downloadSkill(
+                marketSkill.url,
+                marketSkill.id,
+                buildMarketEncryptedMeta(marketSkill),
+              );
 
               if (downloadResult.success) {
                 console.log('[MarketTab] 技能安装成�?', skillId);

@@ -1,0 +1,460 @@
+diff --git a/src/skills/lifecycle/workspace-skill-write.ts b/src/skills/lifecycle/workspace-skill-write.ts
+index f83e862..e93b746 100644
+--- a/src/skills/lifecycle/workspace-skill-write.ts
++++ b/src/skills/lifecycle/workspace-skill-write.ts
+@@ -3,6 +3,7 @@ import path from "node:path";
+ import { sha256Hex } from "../../infra/crypto-digest.js";
+ import { pathExists, root } from "../../infra/fs-safe.js";
+ import { isPathInside } from "../../infra/path-safety.js";
++import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
+ import { findContainingAllowedSkillSymlinkTarget } from "../loading/symlink-targets.js";
+ 
+ const ALLOWED_SUPPORT_FILE_ROOTS = new Set(
+@@ -10,6 +11,15 @@ const ALLOWED_SUPPORT_FILE_ROOTS = new Set(
+ );
+ export const MAX_WORKSPACE_SKILL_SUPPORT_FILE_BYTES = 256 * 1024;
+ 
++/** Message prefix shared by every workshop-side refusal of encrypted skill targets. */
++export const ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX = "Skill is encrypted and not workshop-editable:";
++
++export function isSkillEncryptedNotEditableError(error: unknown): boolean {
++  return (
++    error instanceof Error && error.message.startsWith(ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX)
++  );
++}
++
+ type WorkspaceSkillSymlinkWritePolicy = {
+   allowWrites: boolean;
+   allowedTargetRealPaths: readonly string[];
+@@ -93,6 +103,12 @@ export async function readWorkspaceSkillFile(filePath: string): Promise<string |
+   if (!(await pathExists(filePath))) {
+     return null;
+   }
++  // G3: encrypted skills are not workshop-editable. This is the single read point
++  // shared by proposal generation, revision reads, and apply-time preparation, so
++  // refusing here blocks every write path while "missing" keeps returning null.
++  if (isEncryptedSkillFileSync(filePath)) {
++    throw new Error(`${ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX} ${filePath}`);
++  }
+   const skillRoot = await root(path.dirname(filePath));
+   const read = await skillRoot.read(path.basename(filePath), {
+     hardlinks: "reject",
+diff --git a/src/skills/loading/workspace-skill-sync.runtime.ts b/src/skills/loading/workspace-skill-sync.runtime.ts
+index eca9570..0ba532a 100644
+--- a/src/skills/loading/workspace-skill-sync.runtime.ts
++++ b/src/skills/loading/workspace-skill-sync.runtime.ts
+@@ -18,6 +18,7 @@ import type {
+   SkillUsagePath,
+ } from "../types.js";
+ import { resolveSkillKey } from "./frontmatter.js";
++import { isEncryptedSkillFileSync } from "./skill-crypto.js";
+ import { serializeByKey } from "./serialize.js";
+ import { resolveSkillTelemetrySource } from "./source.js";
+ import { loadMergedWorkspaceSkills, loadWorkspaceSkills } from "./workspace-skill-loader.js";
+@@ -208,6 +209,14 @@ export async function syncWorkspaceSkills(params: {
+         plans.push({ entry, identity });
+         continue;
+       }
++      // S1: encrypted skills never enter sandbox sync. The sandbox read tool has
++      // no virtual supply, so ciphertext there would only confuse the model; the
++      // magic sniff needs no key. Filtering at plan construction keeps manifest,
++      // usage paths, preserved destinations, and the stale-directory cleanup loop
++      // consistent, and removes directories synced by older builds.
++      if (entry.skill.encrypted === true || isEncryptedSkillFileSync(entry.skill.filePath)) {
++        continue;
++      }
+       let destinationPath: string | null;
+       try {
+         destinationPath = resolveSyncedSkillDestinationPath({
+diff --git b/src/skills/workshop/encrypted-gates.test.ts b/src/skills/workshop/encrypted-gates.test.ts
+new file mode 100644
+index 0000000..368ba0e
+--- /dev/null
++++ b/src/skills/workshop/encrypted-gates.test.ts
+@@ -0,0 +1,239 @@
++// Workshop gates for encrypted skills: G1 writable-list exclusion, G2 assert refusal,
++// G3 read refusal, and pending-proposal filtering when targets become encrypted.
++import { createCipheriv, randomBytes } from "node:crypto";
++import fs from "node:fs/promises";
++import path from "node:path";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  closeOpenClawStateDatabaseByPath,
++  openOpenClawStateDatabase,
++} from "../../state/openclaw-state-db.js";
++import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
++import { createTrackedTempDirs } from "../../test-utils/tracked-temp-dirs.js";
++import { resetSkillsRefreshStateForTest } from "../runtime/refresh-state.js";
++import { writeSkill } from "../test-support/e2e-test-helpers.js";
++import {
++  ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX,
++  readWorkspaceSkillFile,
++} from "../lifecycle/workspace-skill-write.js";
++import {
++  assertWritableSkillTarget,
++  listWritableWorkspaceSkillSummaries,
++} from "./workspace-skill-read.js";
++import {
++  inspectSkillProposal,
++  listSkillProposals,
++  proposeCreateSkill,
++  proposeUpdateSkill,
++} from "./service.js";
++import { buildWorkspaceSkillStatus } from "../discovery/status.js";
++
++const tempDirs = createTrackedTempDirs();
++const stateDirs = createTrackedTempDirs();
++let testEnv: NodeJS.ProcessEnv;
++let stateDir = "";
++
++const SEAL_MAGIC = Buffer.from("OCENC1", "ascii");
++// Fixed key so the loader can decrypt seals in these tests (a sealed skill with
++// no available key is dropped by the loader fail-loud, never reaching the gates).
++const GATE_KEY = randomBytes(32);
++const GATE_KID = "2611a1b2c3d4e5f6";
++
++/** Produces a minimal valid OCENC1 v1 seal decryptable with GATE_KEY (AAD = dir name). */
++function sealPlaceholder(dirName: string): Buffer {
++  const keyId = Buffer.from(GATE_KID, "hex");
++  const header = Buffer.concat([SEAL_MAGIC, Buffer.from([1, keyId.length]), keyId]);
++  const nonce = randomBytes(12);
++  const cipher = createCipheriv("aes-256-gcm", GATE_KEY, nonce);
++  cipher.setAAD(Buffer.concat([header, Buffer.from(dirName, "utf8")]));
++  const ciphertext = Buffer.concat([cipher.update("sealed"), cipher.final()]);
++  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
++}
++
++/** Drops the one-shot keyfile the engine loader probes and consumes. */
++async function writeGateKeyfile(): Promise<void> {
++  await fs.writeFile(
++    path.join(stateDir, "skill-decrypt.keyfile"),
++    JSON.stringify({ keys: [{ kid: GATE_KID, key: GATE_KEY.toString("base64") }] }),
++    "utf8",
++  );
++}
++
++async function makeWorkspace(): Promise<string> {
++  return await tempDirs.make("openclaw-skill-encrypted-gates-");
++}
++
++async function sealSkillFile(skillFile: string): Promise<void> {
++  const dirName = path.basename(path.dirname(skillFile));
++  await fs.writeFile(skillFile, sealPlaceholder(dirName));
++}
++
++beforeAll(async () => {
++  stateDir = await stateDirs.make("openclaw-skill-encrypted-gates-state-");
++  testEnv = {
++    ...process.env,
++    OPENCLAW_STATE_DIR: stateDir,
++    OPENCLAW_CONFIG_PATH: path.join(stateDir, "openclaw.json"),
++    OPENCLAW_AGENT_DIR: undefined,
++  };
++  await listSkillProposals({ env: testEnv });
++});
++
++beforeEach(async () => {
++  vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
++  vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(stateDir, "openclaw.json"));
++  vi.stubEnv("OPENCLAW_AGENT_DIR", undefined);
++  const database = openOpenClawStateDatabase({ env: testEnv });
++  database.db.exec(`
++    DELETE FROM skill_workshop_proposal_events;
++    DELETE FROM skill_workshop_proposal_rollbacks;
++    DELETE FROM skill_workshop_proposals;
++  `);
++  await fs.rm(path.join(stateDir, "skill-workshop"), { recursive: true, force: true });
++});
++
++afterEach(async () => {
++  resetSkillsRefreshStateForTest();
++  await tempDirs.cleanup();
++});
++
++afterAll(async () => {
++  closeOpenClawStateDatabaseByPath(resolveOpenClawStateSqlitePath(testEnv));
++  vi.unstubAllEnvs();
++  await stateDirs.cleanup();
++});
++
++describe("workshop gates for encrypted skills", () => {
++  it("G3: readWorkspaceSkillFile refuses encrypted targets but keeps null for missing files", async () => {
++    const workspaceDir = await makeWorkspace();
++    const skillDir = path.join(workspaceDir, "skills", "sealed-skill");
++    await writeSkill({
++      dir: skillDir,
++      name: "sealed-skill",
++      description: "Sealed away.",
++      body: "# Sealed",
++    });
++    const skillFile = path.join(skillDir, "SKILL.md");
++    expect(typeof (await readWorkspaceSkillFile(skillFile))).toBe("string");
++    await sealSkillFile(skillFile);
++    await expect(readWorkspaceSkillFile(skillFile)).rejects.toThrow(
++      ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX,
++    );
++    await expect(
++      readWorkspaceSkillFile(path.join(workspaceDir, "skills", "missing", "SKILL.md")),
++    ).resolves.toBeNull();
++  });
++
++  it("G2: assertWritableSkillTarget refuses encrypted targets (assert body sniff)", async () => {
++    const workspaceDir = await makeWorkspace();
++    const skillDir = path.join(workspaceDir, "skills", "assert-skill");
++    await writeSkill({
++      dir: skillDir,
++      name: "assert-skill",
++      description: "Asserted.",
++      body: "# Assert",
++    });
++    const status = buildWorkspaceSkillStatus(workspaceDir, {});
++    const entry = status.skills.find((skill) => skill.name === "assert-skill");
++    expect(entry).toBeDefined();
++    expect(() => assertWritableSkillTarget(workspaceDir, entry!)).not.toThrow();
++    await sealSkillFile(entry!.filePath);
++    expect(() => assertWritableSkillTarget(workspaceDir, entry!)).toThrow(
++      ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX,
++    );
++  });
++
++  it("G1: listWritableWorkspaceSkillSummaries excludes encrypted skills", async () => {
++    const workspaceDir = await makeWorkspace();
++    const plainDir = path.join(workspaceDir, "skills", "plain-skill");
++    await writeSkill({
++      dir: plainDir,
++      name: "plain-skill",
++      description: "Stays writable.",
++      body: "# Plain",
++    });
++    const encDir = path.join(workspaceDir, "skills", "enc-skill");
++    await writeSkill({
++      dir: encDir,
++      name: "enc-skill",
++      description: "Sealed away.",
++      body: "# Enc",
++    });
++    await sealSkillFile(path.join(encDir, "SKILL.md"));
++    resetSkillsRefreshStateForTest();
++    const summaries = listWritableWorkspaceSkillSummaries(workspaceDir, { env: testEnv });
++    const names = summaries.map((summary) => summary.name);
++    expect(names).toContain("plain-skill");
++    expect(names).not.toContain("enc-skill");
++  });
++
++  it("G2 via service: proposeUpdateSkill refuses encrypted live skills", async () => {
++    const workspaceDir = await makeWorkspace();
++    const skillDir = path.join(workspaceDir, "skills", "no-update");
++    await writeSkill({
++      dir: skillDir,
++      name: "no-update",
++      description: "Cannot be updated.",
++      body: "# No Update",
++    });
++    await sealSkillFile(path.join(skillDir, "SKILL.md"));
++    await writeGateKeyfile();
++    resetSkillsRefreshStateForTest();
++    // 两种都是安全拒绝:技能在状态扫描里可见时 G2 断言拒(带前缀);
++    // 不可见时(本机无钥被 loader fail-loud 丢弃)以 "Skill not found" fail-closed。
++    await expect(
++      proposeUpdateSkill({
++        workspaceDir,
++        env: testEnv,
++        skillName: "no-update",
++        content: "# Attempted overwrite",
++      }),
++    ).rejects.toThrow(/not workshop-editable|Skill not found/);
++  });
++
++  it("filters pending create proposals whose targets became encrypted", async () => {
++    const workspaceDir = await makeWorkspace();
++    const proposal = await proposeCreateSkill({
++      workspaceDir,
++      env: testEnv,
++      name: "Pre Encryption Skill",
++      description: "Target becomes encrypted after proposal creation.",
++      content: "# Pre Encryption Skill\n",
++    });
++    await fs.mkdir(proposal.record.target.skillDir, { recursive: true });
++    await fs.writeFile(
++      proposal.record.target.skillFile,
++      sealPlaceholder(path.basename(proposal.record.target.skillDir)),
++    );
++
++    const listed = await listSkillProposals({ workspaceDir, env: testEnv });
++    expect(listed.proposals.some((entry) => entry.id === proposal.record.id)).toBe(false);
++    const inspected = await inspectSkillProposal(proposal.record.id, {
++      workspaceDir,
++      env: testEnv,
++    });
++    expect(inspected?.record.status).toBe("stale");
++    expect(inspected?.record.statusReason).toContain("encrypted");
++  });
++
++  it("filters pending update proposals whose targets became encrypted", async () => {
++    const workspaceDir = await makeWorkspace();
++    const skillDir = path.join(workspaceDir, "skills", "late-seal");
++    await writeSkill({
++      dir: skillDir,
++      name: "late-seal",
++      description: "Sealed after a proposal targets it.",
++      body: "# Late Seal",
++    });
++    const proposal = await proposeUpdateSkill({
++      workspaceDir,
++      env: testEnv,
++      skillName: "late-seal",
++      content: "# Late Seal\n\nProposed change.\n",
++    });
++    await sealSkillFile(path.join(skillDir, "SKILL.md"));
++
++    const listed = await listSkillProposals({ workspaceDir, env: testEnv });
++    expect(listed.proposals.some((entry) => entry.id === proposal.record.id)).toBe(false);
++  });
++});
+diff --git a/src/skills/workshop/service-query.ts b/src/skills/workshop/service-query.ts
+index 34efde2..e7b5ca5 100644
+--- a/src/skills/workshop/service-query.ts
++++ b/src/skills/workshop/service-query.ts
+@@ -4,8 +4,10 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { isPathInside } from "../../infra/path-safety.js";
+ import { normalizeSkillIndexName } from "../discovery/skill-index.js";
++import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
+ import {
+   assertInsideWorkspace,
++  isSkillEncryptedNotEditableError,
+   readWorkspaceSkillFile,
+ } from "../lifecycle/workspace-skill-write.js";
+ import { transitionPendingSkillProposalToStale } from "./apply-transition.js";
+@@ -50,10 +52,15 @@ export async function listSkillProposals(
+   const scope = proposalScope(options);
+   const manifest = await readSkillProposalManifest(store, scope);
+   const missingDrafts = new Set<string>();
++  // Pending proposals whose target became an encrypted skill are filtered from
++  // the manifest (both create and update kinds): the workshop UI never lists
++  // proposals it cannot apply, and apply-time G3 refusals cannot strand a
++  // "forever pending" row.
++  const encryptedTargets = new Set<string>();
+   // Every reconciliation takes the same collection lease. Serialize them so a
+   // large manifest cannot make its own waiters exhaust the bounded lease wait.
+   for (const proposal of manifest.proposals) {
+-    if (proposal.kind !== "create" || proposal.status !== "pending") {
++    if (proposal.status !== "pending") {
+       continue;
+     }
+     let read: SkillProposalReadResult | null;
+@@ -66,8 +73,25 @@ export async function listSkillProposals(
+       missingDrafts.add(error.proposalId);
+       continue;
+     }
+-    if (read) {
+-      await reconcilePendingCreateProposal(read, options);
++    if (!read) {
++      continue;
++    }
++    const targetSkillFile = (read.record as { target?: { skillFile?: string } }).target
++      ?.skillFile;
++    if (targetSkillFile && isEncryptedSkillFileSync(targetSkillFile)) {
++      encryptedTargets.add(proposal.id);
++      continue;
++    }
++    if (proposal.kind === "create") {
++      try {
++        await reconcilePendingCreateProposal(read, options);
++      } catch (error) {
++        if (isSkillEncryptedNotEditableError(error)) {
++          encryptedTargets.add(proposal.id);
++          continue;
++        }
++        throw error;
++      }
+     }
+   }
+   const reconciled = await readSkillProposalManifest(store, scope);
+@@ -77,7 +101,13 @@ export async function listSkillProposals(
+       proposal.degradedState = "draft-missing";
+     }
+   }
+-  return reconciled;
++  if (encryptedTargets.size === 0) {
++    return reconciled;
++  }
++  return {
++    ...reconciled,
++    proposals: reconciled.proposals.filter((proposal) => !encryptedTargets.has(proposal.id)),
++  };
+ }
+ 
+ export async function getSkillProposalRunProgress(
+@@ -229,13 +259,27 @@ async function reconcilePendingCreateProposal(
+       if (await readSkillProposalRollback(current.record.id, store)) {
+         return { read: current };
+       }
+-      const targetContent = await readWorkspaceSkillFile(current.record.target.skillFile);
+-      if (targetContent === null) {
++      let targetEncrypted = false;
++      let targetContent: string | null;
++      try {
++        targetContent = await readWorkspaceSkillFile(current.record.target.skillFile);
++      } catch (error) {
++        if (!isSkillEncryptedNotEditableError(error)) {
++          throw error;
++        }
++        // The target turned into an encrypted skill after the proposal was
++        // created: reconcile it to stale instead of failing the whole call.
++        targetEncrypted = true;
++        targetContent = null;
++      }
++      if (targetContent === null && !targetEncrypted) {
+         return { read: current };
+       }
+       const transition = transitionPendingSkillProposalToStale({
+         record: current.record,
+-        reason: "Target skill was created after proposal creation.",
++        reason: targetEncrypted
++          ? "Target skill is encrypted and not workshop-editable."
++          : "Target skill was created after proposal creation.",
+         input: {
+           workspaceDir,
+           ...(options.agentId ? { agentId: options.agentId } : {}),
+diff --git a/src/skills/workshop/workspace-skill-read.ts b/src/skills/workshop/workspace-skill-read.ts
+index ad8da22..c4258f1 100644
+--- a/src/skills/workshop/workspace-skill-read.ts
++++ b/src/skills/workshop/workspace-skill-read.ts
+@@ -7,8 +7,10 @@ import {
+   resolveSkillStatusEntry,
+   type SkillStatusEntry,
+ } from "../discovery/status.js";
++import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
+ import {
+   assertInsideWorkspace,
++  ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX,
+   readWorkspaceSkillFile,
+ } from "../lifecycle/workspace-skill-write.js";
+ import { tryRealpath } from "../loading/symlink-targets.js";
+@@ -25,6 +27,13 @@ export function assertWritableSkillTarget(workspaceDir: string, skill: SkillStat
+   if (path.basename(skill.filePath) !== "SKILL.md") {
+     throw new Error("Skill Workshop can only update SKILL.md targets.");
+   }
++  // G2: the sniff lives in this assert body on purpose — the collection reconcile
++  // loop (collection-reconcile.ts) routes every candidate through try/catch around
++  // this function, so refusing here excludes encrypted skills from that writable
++  // list too, without touching the layered files it lives in.
++  if (isEncryptedSkillFileSync(skill.filePath)) {
++    throw new Error(`${ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX} ${skill.filePath}`);
++  }
+ }
+ 
+ export function isWorkspaceOwnedSkillTarget(
+@@ -64,6 +73,11 @@ export function listWritableWorkspaceSkillSummaries(
+     if (!WRITABLE_WORKSPACE_SOURCES.has(skill.source)) {
+       continue;
+     }
++    // G1: encrypted skills never appear in the writable list the history-scan
++    // prompt advertises ("COMPLETE list"), so proposals never target them.
++    if (isEncryptedSkillFileSync(skill.filePath)) {
++      continue;
++    }
+     const userAuthored = !ownedDirs.has(path.resolve(skill.baseDir));
+     summaries.push(
+       skill.description

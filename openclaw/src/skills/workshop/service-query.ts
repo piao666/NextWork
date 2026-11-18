@@ -4,8 +4,10 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { isPathInside } from "../../infra/path-safety.js";
 import { normalizeSkillIndexName } from "../discovery/skill-index.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import {
   assertInsideWorkspace,
+  isSkillEncryptedNotEditableError,
   readWorkspaceSkillFile,
 } from "../lifecycle/workspace-skill-write.js";
 import { transitionPendingSkillProposalToStale } from "./apply-transition.js";
@@ -50,10 +52,15 @@ export async function listSkillProposals(
   const scope = proposalScope(options);
   const manifest = await readSkillProposalManifest(store, scope);
   const missingDrafts = new Set<string>();
+  // Pending proposals whose target became an encrypted skill are filtered from
+  // the manifest (both create and update kinds): the workshop UI never lists
+  // proposals it cannot apply, and apply-time G3 refusals cannot strand a
+  // "forever pending" row.
+  const encryptedTargets = new Set<string>();
   // Every reconciliation takes the same collection lease. Serialize them so a
   // large manifest cannot make its own waiters exhaust the bounded lease wait.
   for (const proposal of manifest.proposals) {
-    if (proposal.kind !== "create" || proposal.status !== "pending") {
+    if (proposal.status !== "pending") {
       continue;
     }
     let read: SkillProposalReadResult | null;
@@ -66,8 +73,25 @@ export async function listSkillProposals(
       missingDrafts.add(error.proposalId);
       continue;
     }
-    if (read) {
-      await reconcilePendingCreateProposal(read, options);
+    if (!read) {
+      continue;
+    }
+    const targetSkillFile = (read.record as { target?: { skillFile?: string } }).target
+      ?.skillFile;
+    if (targetSkillFile && isEncryptedSkillFileSync(targetSkillFile)) {
+      encryptedTargets.add(proposal.id);
+      continue;
+    }
+    if (proposal.kind === "create") {
+      try {
+        await reconcilePendingCreateProposal(read, options);
+      } catch (error) {
+        if (isSkillEncryptedNotEditableError(error)) {
+          encryptedTargets.add(proposal.id);
+          continue;
+        }
+        throw error;
+      }
     }
   }
   const reconciled = await readSkillProposalManifest(store, scope);
@@ -77,7 +101,13 @@ export async function listSkillProposals(
       proposal.degradedState = "draft-missing";
     }
   }
-  return reconciled;
+  if (encryptedTargets.size === 0) {
+    return reconciled;
+  }
+  return {
+    ...reconciled,
+    proposals: reconciled.proposals.filter((proposal) => !encryptedTargets.has(proposal.id)),
+  };
 }
 
 export async function getSkillProposalRunProgress(
@@ -229,13 +259,27 @@ async function reconcilePendingCreateProposal(
       if (await readSkillProposalRollback(current.record.id, store)) {
         return { read: current };
       }
-      const targetContent = await readWorkspaceSkillFile(current.record.target.skillFile);
-      if (targetContent === null) {
+      let targetEncrypted = false;
+      let targetContent: string | null;
+      try {
+        targetContent = await readWorkspaceSkillFile(current.record.target.skillFile);
+      } catch (error) {
+        if (!isSkillEncryptedNotEditableError(error)) {
+          throw error;
+        }
+        // The target turned into an encrypted skill after the proposal was
+        // created: reconcile it to stale instead of failing the whole call.
+        targetEncrypted = true;
+        targetContent = null;
+      }
+      if (targetContent === null && !targetEncrypted) {
         return { read: current };
       }
       const transition = transitionPendingSkillProposalToStale({
         record: current.record,
-        reason: "Target skill was created after proposal creation.",
+        reason: targetEncrypted
+          ? "Target skill is encrypted and not workshop-editable."
+          : "Target skill was created after proposal creation.",
         input: {
           workspaceDir,
           ...(options.agentId ? { agentId: options.agentId } : {}),

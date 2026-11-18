@@ -19,6 +19,21 @@ import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 
 import { LocalizedText, MarketplaceSkill, MarketTag, Skill } from '../types/skill';
 import { authService } from './auth';
+
+/**
+ * 11-12 技能加密分发:从市场技能记录构造装机元数据(installDir 是 AAD 三方契约
+ * 输入)。明文技能(无 encrypted 字段)返回 undefined → 走既有明文分支零变化。
+ */
+export const buildMarketEncryptedMeta = (
+  skill: Pick<MarketplaceSkill, 'encrypted' | 'keyId' | 'installDir'>,
+): { encrypted: boolean; keyId?: string; installDir?: string } | undefined => {
+  if (skill.encrypted !== true) return undefined;
+  return {
+    encrypted: true,
+    ...(skill.keyId ? { keyId: skill.keyId } : {}),
+    ...(skill.installDir ? { installDir: skill.installDir } : {}),
+  };
+};
 import { getGeneralTranslateUrl, getSkillDictTranslateUrl } from './endpoints';
 import { i18nService } from './i18n';
 const FORBIDDEN_USER_FACING_BRAND_RE = /lobster(?:[\s-]*ai)?/ig;
@@ -484,8 +499,15 @@ class SkillService {
    * `marketplaceId`：从技能市场安装时传市场条目的 `id`，主进程会把它 persist 进
    * `skills_state`，作为「市场条目 ↔ 已装技能」的绑定。缺了它，包内 SKILL.md 的 name
    * 与市场 id 不一致的技能（2026-10-28 的 openpods）在界面会一直显示「安装」。
+   * `marketMeta`：11-12 市场密文包元数据——服务端记录带 `encrypted: true` 时传
+   * `{ encrypted, keyId, installDir }`（installDir 是解密 AAD 契约输入）；
+   * 旧记录不带加密字段 → 不传，明文包流程零变化。
    */
-  async downloadSkill(source: string, marketplaceId?: string): Promise<{
+  async downloadSkill(
+    source: string,
+    marketplaceId?: string,
+    marketMeta?: { encrypted?: boolean; keyId?: string; installDir?: string },
+  ): Promise<{
     success: boolean;
     skills?: Skill[];
     error?: string;
@@ -493,7 +515,7 @@ class SkillService {
     pendingInstallId?: string;
   }> {
     try {
-      const result = await window.electron.skills.download(source, marketplaceId);
+      const result = await window.electron.skills.download(source, marketplaceId, marketMeta);
       if (result.success && result.skills) {
         this.skills = result.skills;
       }
@@ -518,6 +540,31 @@ class SkillService {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to confirm install';
       console.error('Failed to confirm install:', error);
+      return { success: false, error: message };
+    }
+  }
+
+  /**
+   * 11-12 §4.5:重置技能解密密钥(锁定态入口)。新主钥生成后——bundled 技能立即
+   * 重物化(rematerialized),marketplace/导入技能留锁定态(locked,重装自愈)。
+   */
+  async resetEncryptedKey(): Promise<{
+    success: boolean;
+    rematerialized?: string[];
+    locked?: string[];
+    error?: string;
+  }> {
+    try {
+      const result = await window.electron.skills.resetEncryptedKey();
+      if (result.success) {
+        // 重物化/锁定态变化 → 刷新列表(锁定态技能带 lockedReason)。
+        const generation = ++this.skillsGeneration;
+        await this.fetchSkills(generation).catch(() => undefined);
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to reset the skill decryption key';
+      console.error('Failed to reset the skill decryption key:', error);
       return { success: false, error: message };
     }
   }

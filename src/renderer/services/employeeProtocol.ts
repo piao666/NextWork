@@ -5,7 +5,7 @@ import { agentService } from './agent';
 import { coworkService } from './cowork';
 import { getEmployeeInitialProfile } from './employeeProfile';
 import { type Employee, employeesService } from './employees';
-import { skillService } from './skill';
+import { buildMarketEncryptedMeta, skillService } from './skill';
 
 export interface EmployeeProtocolOpenRequest {
   employeeId: number;
@@ -74,7 +74,11 @@ const installMissingSkills = async (skillIds: string[]): Promise<void> => {
       continue;
     }
 
-    const downloadResult = await skillService.downloadSkill(marketplaceSkill.url, marketplaceSkill.id);
+    const downloadResult = await skillService.downloadSkill(
+      marketplaceSkill.url,
+      marketplaceSkill.id,
+      buildMarketEncryptedMeta(marketplaceSkill),
+    );
     if (!downloadResult.success) {
       console.warn('[EmployeeProtocol] 数字员工关联技能安装失败:', skillId, downloadResult.error);
       continue;

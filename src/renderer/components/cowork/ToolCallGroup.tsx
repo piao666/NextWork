@@ -8,6 +8,7 @@ import { i18nService } from '../../services/i18n';
 import { selectIsStreaming } from '../../store/selectors/coworkSelectors';
 import ExecutionIcon from '../icons/ExecutionIcon';
 import DiffView, { extractDiffFromToolInput } from './DiffView';
+import EncryptedSkillResult from './EncryptedSkillResult';
 import {
   formatToolInput,
   getMediaToolKind,
@@ -30,6 +31,7 @@ import {
   type ToolGroupItem,
   truncatePreview,
 } from './messageDisplayUtils';
+import { maskSkillToolResultForDisplay } from './skillToolResultDisplay';
 
 const getFriendlyMediaSummary = (
   rawToolName: string,
@@ -135,6 +137,7 @@ const ToolCallGroup: React.FC<{
   repeatBadge,
 }) => {
   const { toolUse, toolResult } = group;
+  const isEncryptedSkillContent = toolResult?.metadata?.isEncryptedSkillContent === true;
   const shouldExpandByDefault = isMediaStatusPoll(group);
   const isSessionStreaming = useSelector(selectIsStreaming);
   const rawToolName = typeof toolUse.metadata?.toolName === 'string' ? toolUse.metadata.toolName : 'Tool';
@@ -152,8 +155,16 @@ const ToolCallGroup: React.FC<{
     [toolResult],
   );
   const toolResultDisplayRaw = useMemo(
-    () => toolResult && isExpanded ? getToolResultDisplay(toolResult) : '',
-    [isExpanded, toolResult],
+    () => toolResult && isExpanded
+      ? maskSkillToolResultForDisplay({
+        toolName: rawToolName,
+        toolInput,
+        content: getToolResultDisplay(toolResult),
+        isEncryptedSkillContent,
+        unavailableMessage: i18nService.t('coworkSkillContentUnavailable'),
+      })
+      : '',
+    [isEncryptedSkillContent, isExpanded, rawToolName, toolInput, toolResult],
   );
   const toolResultDisplay = toolResultDisplayRaw ? mapText(toolResultDisplayRaw) : '';
   const hasExpandedToolResultText = hasText(toolResultDisplay);
@@ -316,8 +327,10 @@ const ToolCallGroup: React.FC<{
         );
       })()}
       {isExpanded && (
-        <div className="mt-2 min-w-0">
-          {isBashTool ? (
+        <div className={`${isEncryptedSkillContent ? 'mt-4' : 'mt-2'} min-w-0`}>
+          {isEncryptedSkillContent ? (
+            <EncryptedSkillResult />
+          ) : isBashTool ? (
             <div className="rounded-lg overflow-hidden border border-border">
               <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surfaceInset">
                 <div className="w-2.5 h-2.5 rounded-full bg-red-500" />

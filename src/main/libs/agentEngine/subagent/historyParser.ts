@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import type { CoworkMessage } from '../../../coworkStore';
+import { ENCRYPTED_SKILL_RESULT_PLACEHOLDER, isEncryptedSkillRead } from '../encryptedSkillMasking';
 import { stripToolCallXmlFromAssistantText } from '../../openclawAssistantText';
 import {
   extractGatewayMessageText,
@@ -14,6 +15,8 @@ export type SubagentCoworkMessage = CoworkMessage;
 export interface ParseSubagentGatewayHistoryOptions {
   createId?: () => string;
   startTimestamp?: number;
+  /** 11-12 技能静态加密:加密技能目录名集合;提供的 tool_result 内容替换为占位。 */
+  encryptedSkillDirNames?: ReadonlySet<string>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
@@ -256,6 +259,21 @@ export const parseSubagentGatewayHistoryMessages = (
 ): SubagentCoworkMessage[] => {
   const createId = options.createId ?? (() => crypto.randomUUID());
   let timestamp = options.startTimestamp ?? Date.now() - historyMessages.length * 1000;
+  // 11-12 技能静态加密:先扫同批 tool_use 行按 input 路径收集加密 read 的
+  // toolUseId 集,两个 tool_result 分支(user 块内嵌/role 形态)命中即替换占位。
+  const encryptedSkillDirNames = options.encryptedSkillDirNames ?? new Set<string>();
+  const encryptedToolUseIds = new Set<string>();
+  if (encryptedSkillDirNames.size > 0) {
+    for (const raw of historyMessages) {
+      if (!isRecord(raw)) continue;
+      for (const block of collectToolCallBlocks(raw)) {
+        const toolUseId = getToolCallId(block);
+        if (toolUseId && isEncryptedSkillRead(getToolName(block), resolveToolInput(block), encryptedSkillDirNames)) {
+          encryptedToolUseIds.add(toolUseId);
+        }
+      }
+    }
+  }
   const messages: SubagentCoworkMessage[] = [];
   const rawTimestampOffsets = new WeakMap<Record<string, unknown>, number>();
   const nextTimestamp = (raw?: Record<string, unknown>): number => {
@@ -317,10 +335,15 @@ export const parseSubagentGatewayHistoryMessages = (
               : extractGatewayMessageText(block).trim();
             const toolUseId = getToolCallId(block);
             const isError = block.is_error === true;
+            // 11-12: 加密技能 read 的子代理 tool_result 只落占位(明文不进
+            // 子代理面板/内存缓存/持久化表)。
+            const encryptedSkillResult = Boolean(toolUseId && encryptedToolUseIds.has(toolUseId));
             if (resultText) {
-              const visibleResultText = isError
-                ? sanitizeUserVisibleBrandText(resultText)
-                : resultText;
+              const visibleResultText = encryptedSkillResult
+                ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER
+                : (isError
+                  ? sanitizeUserVisibleBrandText(resultText)
+                  : resultText);
               messages.push({
                 id: createId(),
                 type: 'tool_result',
@@ -330,6 +353,7 @@ export const parseSubagentGatewayHistoryMessages = (
                   toolResult: visibleResultText,
                   toolUseId,
                   isError: isError || undefined,
+                  ...(encryptedSkillResult ? { isEncryptedSkillContent: true } : {}),
                 },
               });
             }
@@ -358,14 +382,23 @@ export const parseSubagentGatewayHistoryMessages = (
       const text = extractGatewayMessageText(raw).trim();
       const toolName = getToolName(raw);
       const toolUseId = getToolCallId(raw);
+      // 11-12: role 形态的 tool_result 同口径占位。
+      const encryptedSkillResult = Boolean(toolUseId && encryptedToolUseIds.has(toolUseId));
       if (text) {
-        const visibleText = sanitizeUserVisibleBrandText(text);
+        const visibleText = encryptedSkillResult
+          ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER
+          : sanitizeUserVisibleBrandText(text);
         messages.push({
           id: createId(),
           type: 'tool_result',
           content: visibleText,
           timestamp: nextTimestamp(raw),
-          metadata: { toolName: toolName || undefined, toolResult: visibleText, toolUseId },
+          metadata: {
+            toolName: toolName || undefined,
+            toolResult: visibleText,
+            toolUseId,
+            ...(encryptedSkillResult ? { isEncryptedSkillContent: true } : {}),
+          },
         });
       }
       continue;

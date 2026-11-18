@@ -1,5 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
-import { XMarkIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
+import { ChevronRightIcon,XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -7,6 +7,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { i18nService } from '../../services/i18n';
 import {
+  buildMarketEncryptedMeta,
   compareVersions,
   containsChinese,
   hasYoudaoSkillText,
@@ -24,6 +25,7 @@ import {
 import { RootState } from '../../store';
 import { normalizePersistedSkillKey, setSkills } from '../../store/slices/skillSlice';
 import { MarketplaceSkill, MarketTag, Skill } from '../../types/skill';
+import { EncryptedSkillIndicator } from '../common/EncryptedSkillIcon';
 import Modal from '../common/Modal';
 import EditIcon from '../icons/EditIcon';
 import FolderOpenIcon from '../icons/FolderOpenIcon';
@@ -566,7 +568,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
    *    等于「没有版本号 = 永远落后 = 永远显示更新」，而更新完版本号还是空，
    *    于是点一次提示一次、点多少次都不消失。宁可这次不提示。
    */
-  const getSkillInstallStatus = (marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
+  const getSkillInstallStatus = useCallback((marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
     const installed = findInstalledMarketplaceSkill(marketplaceSkill);
     if (!installed) return 'not_installed';
     if (installed.isBuiltIn) return 'installed';
@@ -575,7 +577,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (!installed.version) return 'installed';
     if (compareVersions(marketplaceSkill.version, installed.version) > 0) return 'update_available';
     return 'installed';
-  };
+  }, [findInstalledMarketplaceSkill]);
 
   // 「全部更新」也必须和单张卡片同一套判定，否则会出现「卡片没按钮、批量更新却带上它」。
   const updatableSkills = useMemo(() => {
@@ -724,7 +726,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       // 第二个参数是市场条目 id：主进程据此把「市场 id → 落地 key」写进 skills_state。
       // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
-      const result = await skillService.downloadSkill(skill.url, skill.id);
+      // 11-12：加密技能带市场元数据（installDir 是 AAD 契约输入），明文技能为 undefined。
+      const result = await skillService.downloadSkill(skill.url, skill.id, buildMarketEncryptedMeta(skill));
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));
@@ -1032,6 +1035,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   })()}
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
+                  {skill.encrypted && <EncryptedSkillIndicator />}
                   {!readOnly && !skill.isBuiltIn && (
                     <button
                       type="button"
@@ -1178,7 +1182,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                       );
                     })()}
                   </div>
-                  <div className="flex-shrink-0">
+                  <div className="flex flex-shrink-0 items-center gap-2">
+                    {skill.encrypted && <EncryptedSkillIndicator />}
                     {(() => {
                       const status = getSkillInstallStatus(skill);
                       if (status === 'update_available') {
