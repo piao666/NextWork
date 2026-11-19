@@ -241,6 +241,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     defaultDirectory: string;
   } | null>(null);
   const workdirRestoreRef = useRef(false);
+  // 「已解决」台账（session → 已确认存在/已恢复的 cwd）：修复落库后 reducer 里的
+  // cwd 更新有延迟，激活 effect 与发送口的 fire-and-forget 会在窗口期内拿旧死路径
+  // 再查一遍 → 用户刚选完目录，下一条消息又弹一次（2026-11-19 实测 bug）。
+  // 以「当时确认过的 cwd」为准：cwd 没变就不再弹；目录再次丢失（cwd 又对不上磁盘）
+  // 时 verify 会重新返回 exists=false，新 cwd 不在台账里，弹窗照常恢复。
+  const resolvedWorkdirsRef = useRef<Map<string, string>>(new Map());
   const showWorkdirToast = useCallback((messageKey: string) => {
     window.dispatchEvent(
       new CustomEvent('app:showToast', { detail: i18nService.t(messageKey) }),
@@ -250,6 +256,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const verifySessionWorkingDirectory = useCallback(async (
     sessionId: string,
     sessionAgentId?: string,
+    sessionCwd?: string,
   ) => {
     const verify = window.electron?.cowork?.verifyWorkingDirectory;
     if (!verify) {
@@ -259,11 +266,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
     try {
       const result = await verify(sessionId);
-      if (!result?.success || result.exists !== false) return;
+      if (!result?.success) return;
+      const currentCwd = sessionCwd?.trim() || result.cwd || '';
+      if (result.exists !== false) {
+        // 目录在：把当前 cwd 记为已解决，这条腿后续不再反复弹。
+        resolvedWorkdirsRef.current.set(sessionId, currentCwd);
+        return;
+      }
+      // 已按这个死路径恢复过（等 reducer 跟上的窗口期）：别再弹。
+      if (resolvedWorkdirsRef.current.get(sessionId) === currentCwd) return;
       setWorkdirRestore({
         sessionId,
         agentId: sessionAgentId?.trim() || 'main',
-        missingCwd: result.cwd || '',
+        missingCwd: result.cwd || currentCwd,
         defaultDirectory: result.defaultDirectory || '',
       });
     } catch (error) {
@@ -278,7 +293,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const cwd = currentSession?.cwd?.trim() || '';
     if (!sessionId || !cwd) return;
     if (currentSession?.status === 'running') return;
-    void verifySessionWorkingDirectory(sessionId, currentSession?.agentId);
+    void verifySessionWorkingDirectory(sessionId, currentSession?.agentId, cwd);
   }, [currentSession?.id, currentSession?.cwd, currentSession?.status, currentSession?.agentId, verifySessionWorkingDirectory]);
 
   /**
@@ -302,6 +317,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         if (restore.agentId !== 'main') {
           void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
         }
+        // 记入已解决台账：reducer 里 cwd 跟上来之前的窗口期，两条触发腿
+        // 拿到的还是旧死路径，别再弹第二次。
+        resolvedWorkdirsRef.current.set(restore.sessionId, normalizedDir);
         console.log(
           `[CoworkView] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
         );
@@ -1380,6 +1398,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       void verifySessionWorkingDirectory(
         targetSession.id,
         targetSession.agentId,
+        targetSession.cwd?.trim() || '',
       ).finally(() => {
         workdirRestoreRef.current = false;
       });
