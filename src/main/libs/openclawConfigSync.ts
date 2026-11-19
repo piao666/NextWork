@@ -52,6 +52,7 @@ import {
   SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
   SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE,
 } from '../../shared/skills/workshop';
+import { skillReuseWorkspacePrompt } from '../agentDistillation/skillReuse/workspace';
 import type { Agent, CoworkConfig, CoworkExecutionMode } from '../coworkStore';
 import { cpRecursiveSync } from '../fsCompat';
 import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '../im/types';
@@ -5097,6 +5098,7 @@ export class OpenClawConfigSync {
     workspaceDir: string,
     coworkConfig: CoworkConfig,
     includeDingTalkPolicies = false,
+    boundSkillIds: readonly string[] = [],
   ): string | undefined {
     const MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
 
@@ -5106,6 +5108,8 @@ export class OpenClawConfigSync {
 
       // Build the managed section
       const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
+      const reusePrompt = skillReuseWorkspacePrompt(workspaceDir, boundSkillIds);
+      if (reusePrompt) sections.push(reusePrompt);
       // 紧接身份策略声明功能名例外，避免模型把套件名按品牌一起改写
       sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
@@ -5503,7 +5507,7 @@ export class OpenClawConfigSync {
         this.syncAgentsMd(agentWorkspace, {
           ...coworkConfig,
           systemPrompt: coworkConfig.systemPrompt,
-        }, includeDingTalkPolicies);
+        }, includeDingTalkPolicies, agent.skillIds ?? []);
 
         // Ensure memory directory exists
         const memoryDir = path.join(agentWorkspace, 'memory');

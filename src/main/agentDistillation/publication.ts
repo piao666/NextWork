@@ -8,6 +8,8 @@ import { checkCancelled, DistillationError } from './errors';
 import { knowledgeFiles, validateKnowledgeSources, verifyKnowledgeFiles } from './knowledgeReferences';
 import { type AgentProfileService,composeAgentsContent, editableAgentsContent } from './profileService';
 import { assertSafePath, writeProfileText } from './safeFiles';
+import { publicationSkillIds, publicationSkills } from './skillReuse/service';
+import { skillReuseWorkspaceFiles } from './skillReuse/workspace';
 import type { DistillationStore, StoredJob } from './store';
 import { copySkillAssets } from './v13/assets';
 
@@ -23,6 +25,7 @@ interface PublicationDependencies {
   profiles: Pick<AgentProfileService, 'read'>;
   store: Pick<DistillationStore, 'save' | 'saveProfile'>;
   bindIM?: BindCreatedAgent;
+  verifyReuse?: () => Promise<void>;
 }
 
 export async function publishDistillation(stored: StoredJob, signal: AbortSignal, deps: PublicationDependencies): Promise<void> {
@@ -32,7 +35,11 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   };
   assertActive();
   if (stored.published) return;
+  await deps.verifyReuse?.();
+  assertActive();
   const artifacts = stored.artifacts!;
+  const skills = publicationSkills(stored);
+  const skillIds = publicationSkillIds(stored);
   validateKnowledgeSources(stored, deps.sourceRoot);
   const files = { ...artifacts.files };
   const initialProfile = initialProfileSchema.parse(stored.input.initialProfile ?? {});
@@ -46,8 +53,9 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   const workspace = deps.workspace(stored.job.agentId);
   const entries = [
     ...PROFILE_FILES.map(file => ({ filePath: path.join(workspace, file), content: files[file], agents: file === ProfileFile.Agents, exact: false })),
-    ...artifacts.skills.map(skill => ({ filePath: path.join(deps.skillRoot, skill.id, 'SKILL.md'), content: skill.content, agents: false, exact: false })),
-    ...artifacts.skills.flatMap(skill => knowledgeFiles(stored, skill).map(file => ({ filePath: path.join(deps.skillRoot, skill.id, file.name), content: file.content, agents: false, exact: true }))),
+    ...skills.map(skill => ({ filePath: path.join(deps.skillRoot, skill.id, 'SKILL.md'), content: skill.content, agents: false, exact: false })),
+    ...skills.flatMap(skill => knowledgeFiles(stored, skill).map(file => ({ filePath: path.join(deps.skillRoot, skill.id, file.name), content: file.content, agents: false, exact: true }))),
+    ...skillReuseWorkspaceFiles(stored).map(file => ({ filePath: path.join(workspace, file.name), content: file.content, agents: false, exact: true })),
   ];
   for (const entry of entries) {
     assertSafePath(entry.filePath);
@@ -61,7 +69,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   if (existing && (existing.name !== stored.input.name || existing.description !== stored.input.goal
     || existing.systemPrompt !== files[ProfileFile.Soul].trim()
     || existing.identity !== files[ProfileFile.Identity].trim()
-    || JSON.stringify([...(existing.skillIds ?? [])].sort()) !== JSON.stringify([...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])].sort())
+    || JSON.stringify([...(existing.skillIds ?? [])].sort()) !== JSON.stringify([...skillIds].sort())
     || JSON.stringify([...(existing.subagentAllowAgentIds ?? [])].sort()) !== JSON.stringify([...new Set(stored.input.collaboratorAgentIds)].sort()))) {
     throw new DistillationError(DistillationErrorCode.Conflict);
   }
@@ -71,7 +79,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     id: stored.job.agentId, name: stored.input.name, description: stored.input.goal,
     systemPrompt: files[ProfileFile.Soul].trim(), identity: files[ProfileFile.Identity].trim(),
     model: stored.input.model, icon: stored.input.icon,
-    skillIds: [...new Set([...stored.input.skillIds, ...artifacts.skills.map(skill => skill.id)])],
+    skillIds,
     subagentAllowAgentIds: stored.input.collaboratorAgentIds,
     dialogMainTitle: stored.input.name, dialogSubTitle: stored.input.goal,
   };
@@ -82,7 +90,7 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
   let rollbackBindings: (() => void) | undefined;
   try {
     for (const entry of entries) writeProfileText(entry.filePath, entry.content);
-    for (const skill of artifacts.skills) {
+    for (const skill of skills) {
       if (skill.assets?.length && !deps.sourceRoot) throw new DistillationError(DistillationErrorCode.PublishFailed);
       if (deps.sourceRoot) copySkillAssets(skill, stored.job.files, deps.sourceRoot, path.join(deps.skillRoot, skill.id));
       verifyKnowledgeFiles(stored, skill, path.join(deps.skillRoot, skill.id));
@@ -91,14 +99,15 @@ export async function publishDistillation(stored: StoredJob, signal: AbortSignal
     deps.agents.updateAgent(stored.job.agentId, { enabled: true });
     if (stored.input.imBindings?.length) rollbackBindings = deps.bindIM!(stored.job.agentId, stored.input.imBindings);
     if (!(await deps.sync()).success) throw new DistillationError(DistillationErrorCode.PublishFailed);
+    await deps.verifyReuse?.();
     assertActive();
-    for (const skill of artifacts.skills) verifyKnowledgeFiles(stored, skill, path.join(deps.skillRoot, skill.id));
+    for (const skill of skills) verifyKnowledgeFiles(stored, skill, path.join(deps.skillRoot, skill.id));
     const profile = deps.profiles.read(stored.job.agentId);
     if (PROFILE_FILES.some(file => profile.files[file].trim() !== files[file].trim())) throw new DistillationError(DistillationErrorCode.PublishFailed);
     deps.transaction(() => {
       deps.store.saveProfile(profile.agentId, profile.revision, {
         profile, input: stored.input, candidates: stored.candidates, accepted: stored.accepted,
-        quarantined: stored.quarantined, promptVersion: stored.job.promptVersion, model: stored.job.model, v13: stored.v13,
+        quarantined: stored.quarantined, promptVersion: stored.job.promptVersion, model: stored.job.model, v13: stored.v13, skillReuse: stored.skillReuse,
       });
       stored.published = true;
       stored.publicationPending = false;

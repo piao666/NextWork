@@ -39,6 +39,7 @@ export interface DistillationDependencies {
   runtimeModel?: () => string;
   modelLimits?: (model?: string) => { contextWindow?: number; maxTokens?: number } | undefined;
   publish: (stored: StoredJob, signal: AbortSignal) => Promise<void>;
+  prepareSkills?: (stored: StoredJob, signal: AbortSignal, generate: GenerateText) => Promise<void>;
 }
 
 export class DistillationService {
@@ -210,6 +211,8 @@ export class DistillationService {
         prepareKnowledgeReferences(stored);
         assertReferenceKnowledge(stored);
         this.store.save(stored);
+        await this.deps.prepareSkills?.(stored, signal, generateOnce);
+        assertActive();
         stage(DistillationStage.Publish);
         await this.deps.publish(stored, signal);
         assertActive();
@@ -327,6 +330,8 @@ export class DistillationService {
       if (!stored.publicationPending && !stored.published) {
         upgradeDefaultUserProfile(stored.artifacts);
       }
+      await this.deps.prepareSkills?.(stored, signal, generateOnce);
+      assertActive();
       stage(DistillationStage.Publish);
       await this.deps.publish(stored, signal);
       assertActive();

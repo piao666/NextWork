@@ -11,6 +11,9 @@ const LANGUAGE_HINT_STORAGE_KEY = 'lobster-language';
 // 语言文本映射
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    employeeMarketLoadFailed: '员工市场加载失败或请求超时，请重试',
+    employeeMarketChanged: '员工市场或登录状态已变化，请重试',
+    employeeMarketUnavailable: '该数字员工已停用，暂时无法添加或更新',
     workshopModifySkill: '修改SKILL',
     workshopDisabled: '未开启',
     workshopScanning: '扫描中',
@@ -4810,6 +4813,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     emailDeleting: '删除中...',
   },
   en: {
+    employeeMarketLoadFailed: 'Employee market request failed or timed out. Please retry.',
+    employeeMarketChanged: 'The market or sign-in state changed. Please retry.',
+    employeeMarketUnavailable: 'This employee is disabled and cannot be installed or updated.',
     workshopModifySkill: 'Modify SKILL',
     workshopDisabled: 'Not enabled',
     workshopScanning: 'Scanning',

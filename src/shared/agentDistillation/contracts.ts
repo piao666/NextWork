@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import type { MaterialInspection, MaterialInspectionInput } from './materialPreflight';
+import type { SkillReuseReport } from './skillReuse';
 import type { ExtractionKey } from './v13';
 
 export const DistillationIpc = {
@@ -32,6 +33,7 @@ export const DistillationPhase = { Base: 'base', Experience: 'experience', Publi
 export type DistillationPhase = typeof DistillationPhase[keyof typeof DistillationPhase];
 
 export const DistillationWarning = {
+  SkillReuseDeferred: 'skill_reuse_deferred', SkillReuseReview: 'skill_reuse_review',
   PendingCapabilities: 'pending_capabilities',
   FutureRule: 'future_rule', RejectedRule: 'rejected_rule', SupersededRule: 'superseded_rule',
   UnresolvedConflict: 'unresolved_conflict', CapacityReview: 'capacity_review', OcrReview: 'ocr_review',
@@ -89,7 +91,7 @@ export const distillationInputSchema = z.object({
   requestId: z.string().uuid(),
   name: z.string().trim().min(1).refine(value => Array.from(value).length <= DistillationLimits.Name),
   model: z.string().trim().max(300).default(''),
-  goal: z.string().trim().min(1).max(DistillationLimits.Goal),
+  goal: z.string().trim().min(1),
   taskPlan: z.string().max(DistillationLimits.TaskPlan).default(''),
   icon: z.string().max(2_000_000).default(''),
   files: z.array(z.object({
@@ -147,6 +149,7 @@ export interface DistillationFile {
   errorCode?: DistillationErrorCode; blockCount?: number; unitCount?: number; acceptedCount?: number; ocrUsed?: boolean;
 }
 export interface DistillationJob {
+  skillReuse?: SkillReuseReport;
   longMaterial?: { sourceCharacters: number; batches: number; ignored: number; completedBatches?: number; totalBatches?: number;
     requests?: number; requestLimit?: number; referenceFacts?: number };
   progressPercent?: number;
@@ -169,13 +172,15 @@ export interface DistillationJob {
 export interface ProfileSnapshot {
   agentId: string; revision: string; files: Record<ProfileFile, string>;
 }
+export const AgentProfileMetadataLimits = { Name: 100 } as const;
+
 export const profileSaveSchema = z.object({
   agentId: z.string().min(1).max(160), revision: z.string().min(1).max(100),
   updates: z.object({
-    name: z.string().trim().min(1).max(100), description: z.string().max(12000),
+    name: z.string().trim().min(1).max(AgentProfileMetadataLimits.Name), description: z.string(),
     model: z.string().max(300), workingDirectory: z.string().max(4096), icon: z.string().max(2_000_000),
     skillIds: z.array(z.string()).max(100), subagentAllowAgentIds: z.array(z.string()).max(100),
-    dialogMainTitle: z.string().max(300).optional(), dialogSubTitle: z.string().max(12000).optional(),
+    dialogMainTitle: z.string().max(300).optional(), dialogSubTitle: z.string().optional(),
     usageExample: z.string().max(30000).optional(),
     quickCommands: z.array(z.object({ title: z.string(), prompt: z.string(), isDefault: z.boolean().optional() }).strict()).max(100).optional(),
     marketUpdateTime: z.string().max(100).optional(), marketContentUpdateTime: z.string().max(100).optional(),

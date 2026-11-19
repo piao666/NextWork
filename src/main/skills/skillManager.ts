@@ -8,9 +8,9 @@ import path from 'path';
 
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
-import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
@@ -20,7 +20,7 @@ import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { sanitizeUrlForLog } from '../libs/sanitizeForLog';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
-import type { SecurityReportAction, SecurityFinding, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
+import type { SecurityFinding, SecurityReportAction, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 
 /**
  * 11-12:按 findings 最高严重度推导 riskLevel(danger→high / critical→critical /
@@ -38,17 +38,19 @@ const maxRiskLevelFromFindings = (findings: SecurityFinding[]): 'safe' | 'low' |
   if (rank >= 1) return 'low';
   return 'safe';
 };
+import { scanSkillFilesFromContents,scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
-import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import {
   buildEncryptedContentEntry,
-  matchEncryptedSkillContent,
   type EncryptedContentEntry,
+  matchEncryptedSkillContent,
 } from './skillContentProvenance';
+import { ensureSkillMasterKey, masterKeyAsKeyring, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
+import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
 import {
   encryptSkillDirInPlace,
   isEncryptedSkillBytes,
@@ -60,8 +62,6 @@ import {
   unsealSkillMarkdown,
   unsealSupplementaryFile,
 } from './skillSeal';
-import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
-import { scanSkillMarkdownContent, scanSkillFilesFromContents } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
@@ -2291,6 +2291,7 @@ export class SkillManager {
   private skillCatalogEntryCount = 0;
   private skillCatalogSkillKeys: string[] = [];
   private skillCatalogIndexEntries: TurnSkillIndexEntry[] = [];
+  private skillCatalogDefinitions: SkillCatalogEntry[] = [];
 
   constructor(private getStore: () => SqliteStore) {
     try {
@@ -2431,6 +2432,7 @@ export class SkillManager {
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
     this.skillCatalogIndexEntries = result.indexEntries;
+    this.skillCatalogDefinitions = result.entries;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
     }
@@ -2511,6 +2513,10 @@ export class SkillManager {
    */
   getSkillCatalogIndexEntries(): TurnSkillIndexEntry[] {
     return this.skillCatalogIndexEntries.map(entry => ({ ...entry }));
+  }
+
+  getSkillCatalogDefinitions(): SkillCatalogEntry[] {
+    return this.skillCatalogDefinitions.map(entry => ({ ...entry }));
   }
 
   resolveSkillKeys(ids: readonly string[]): string[] {

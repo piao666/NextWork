@@ -188,18 +188,20 @@ class AgentService {
 
     this.isRepairingMarketAvatars = true;
     try {
-      const { employeesService } = await import('./employees');
-      const cascadeNodes = await employeesService.fetchEmployeeCascade();
-      const employeesById = new Map(
-        employeesService.flattenCascadeEmployees(cascadeNodes).map(employee => [employee.id, employee]),
-      );
+      const { employeeMarketService } = await import('./employeeMarket');
+      const accountGeneration = store.getState().auth.accountGeneration;
 
       let repairedCount = 0;
       for (const agent of agentsToRepair) {
         const employeeId = getMarketEmployeeId(agent.presetId);
         if (employeeId === null) continue;
 
-        const avatar = employeesById.get(employeeId)?.avatar?.trim();
+        const employee = await employeeMarketService.fetchDetail(employeeId).catch(error => {
+          console.warn('[AgentService] Avatar detail unavailable:', employeeId, error);
+          return null;
+        });
+        if (store.getState().auth.accountGeneration !== accountGeneration) return;
+        const avatar = employee?.avatar?.trim();
         if (!avatar) continue;
 
         const updated = await window.electron?.agents?.update(agent.id, { icon: avatar });
@@ -235,13 +237,10 @@ class AgentService {
 
     this.refreshingMarketAvatarAgentIds.add(agentId);
     try {
-      const { employeesService } = await import('./employees');
-      const cascadeNodes = await employeesService.fetchEmployeeCascade();
-      const avatar = employeesService
-        .flattenCascadeEmployees(cascadeNodes)
-        .find(employee => employee.id === employeeId)
-        ?.avatar
-        ?.trim();
+      const { employeeMarketService } = await import('./employeeMarket');
+      const accountGeneration = store.getState().auth.accountGeneration;
+      const avatar = (await employeeMarketService.fetchDetail(employeeId, true)).avatar?.trim();
+      if (store.getState().auth.accountGeneration !== accountGeneration) return false;
       if (!avatar) return false;
 
       const updated = await window.electron?.agents?.update(agentId, { icon: avatar });

@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom';
 import { type DistillationJob, DistillationStatus, isDistillationActive } from '../../../shared/agentDistillation/contracts';
 import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
 import { dismissDistillationJob, readDistillationDismissals } from '../../services/distillationDismissals';
-import { distillationProgress, hasSkippedDistillationFiles } from '../../services/distillationPresentation';
+import { distillationJobStatusKey, distillationProgress, hasSkippedDistillationFiles, shouldShowDistillationJob } from '../../services/distillationPresentation';
 import { i18nService } from '../../services/i18n';
 import EmployeeIcon from '../icons/EmployeeIcon';
 import { EmployeeIconName } from '../icons/employeeIconData';
@@ -39,8 +39,7 @@ export function DistillationJobList({ jobs, onSelect, onRetry, onDismiss, busyId
               </span>
               <span className="distillation-job-percent">{progress}%</span>
             </span> : <span className="distillation-job-status" data-success={success}>
-              {i18nService.t(hasSkippedDistillationFiles(job) ? 'distillation.completedWithSkippedFiles'
-                : success ? 'distillation.resultNotes' : job.errorCode ? `distillation.error.${job.errorCode}` : `distillation.status.${job.status}`)}
+              {i18nService.t(distillationJobStatusKey(job))}
             </span>}
           </span>
         </button>
@@ -95,8 +94,7 @@ export default function AgentDistillationJobs({ visible, onSucceeded, recentJob 
   const recentObserved = useRef('');
   const allJobs = recentJob && !jobs.some(job => job.id === recentJob.id) && recentObserved.current !== recentJob.id
     ? [recentJob, ...jobs] : jobs;
-  const shownJobs = allJobs.filter(job => !dismissed.has(job.id) && (isDistillationActive(job.status)
-    || job.status === DistillationStatus.Failed || job.status === DistillationStatus.Interrupted || hasSkippedDistillationFiles(job)));
+  const shownJobs = allJobs.filter(job => !dismissed.has(job.id) && shouldShowDistillationJob(job));
   const activeCount = shownJobs.filter(job => isDistillationActive(job.status)).length;
   const hasPartialSuccess = shownJobs.some(hasSkippedDistillationFiles);
   const selected = allJobs.find(job => job.id === selectedId);
