@@ -2096,8 +2096,14 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     file: 'src/skills/workshop/history-scan-review.ts',
+    // 2026-11-19 同步：openclaw-skill-evolution-rubric-eval-loop.patch 把原本的
+    // `const writableSkills = listWritableWorkspaceSkillSummaries(...).map(...)`
+    // 单行链式拆成 writableSkillSummaries + map 两行（map 后的清单给提示词、
+    // 原始 summaries 给 shortboards 评分）。哨兵跟着钉新形态，语义不变：
+    // 可写技能清单被真实读出并注入提示词。
     snippets: [
-      'const writableSkills = listWritableWorkspaceSkillSummaries(',
+      'const writableSkillSummaries = listWritableWorkspaceSkillSummaries(',
+      'const writableSkills = writableSkillSummaries.map(',
       'writableSkills,',
     ],
   },
