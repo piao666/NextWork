@@ -39,6 +39,9 @@ import {
 } from "../lifecycle/workspace-skill-write.js";
 import { withSkillProposalTargetLock } from "./target-lock.js";
 import { transitionPendingSkillProposalToStale } from "./apply-transition.js";
+// service-query.js 已被 service.ts 等静态导入，动态导入无法懒加载（只会触发
+// tsdown 构建闸的 INEFFECTIVE_DYNAMIC_IMPORT 判词），这里统一改静态。
+import { inspectSkillProposal, listSkillProposals } from "./service-query.js";
 import type { SkillProposalRecord } from "./types.js";
 
 const log = createSubsystemLogger("skills/workshop");
@@ -363,7 +366,6 @@ async function markPendingProposalsStaleAfterRollback(
 ): Promise<void> {
   const skillFile = canonicalizePath(params.targetSkillFile);
   try {
-    const { listSkillProposals } = await import("./service-query.js");
     const manifest = await listSkillProposals({
       ...(params.agentId ? { agentId: params.agentId } : {}),
       workspaceDir: params.workspaceDir,
@@ -377,7 +379,6 @@ async function markPendingProposalsStaleAfterRollback(
         proposal.status === "pending" &&
         (proposal.skillKey === skillKey || proposal.skillName === params.proposal.target.skillName),
     );
-    const { inspectSkillProposal } = await import("./service-query.js");
     for (const entry of pending) {
       try {
         const inspected = await inspectSkillProposal(entry.id, {

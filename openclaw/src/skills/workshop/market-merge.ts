@@ -22,6 +22,9 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
  */
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { CommandLane } from "../../process/lanes.js";
+// service-query.js 已在 service.ts 静态图内，动态导入无法真正懒加载，只会在
+// tsdown 构建闸留下 INEFFECTIVE_DYNAMIC_IMPORT 判词，这里改成静态导入。
+import { listSkillProposals } from "./service-query.js";
 
 const log = createSubsystemLogger("skills/workshop");
 
@@ -189,7 +192,6 @@ export async function revisePendingProposalAfterMerge(params: {
   env?: NodeJS.ProcessEnv;
 }): Promise<string | undefined> {
   try {
-    const { listSkillProposals } = await import("./service-query.js");
     const manifest = await listSkillProposals({
       agentId: params.agentId,
       workspaceDir: params.workspaceDir,

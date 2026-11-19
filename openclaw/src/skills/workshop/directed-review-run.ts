@@ -28,6 +28,10 @@ import {
   type SkillDirectedSample,
 } from "./directed-review-prompt.js";
 import { formatSkillHistoryScanTranscript } from "./history-scan-transcript-content.js";
+// 同文件还按 skillKey 复用读路径的提案查询（见 runSkillDirectedReview 内），
+// 这里静态导入（模块已在 service.ts 静态图内，动态导入只是 rolldown 的
+// INEFFECTIVE_DYNAMIC_IMPORT 警告源，并不能真正懒加载）。
+import { listSkillProposals } from "./service-query.js";
 import {
   HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
   assertSkillReviewRunSucceeded,
@@ -193,7 +197,6 @@ async function findPendingProposalName(params: {
 }): Promise<string | undefined> {
   try {
     // 提案查询在 service-query.ts，不在 service.ts（那个是写路径）。
-    const { listSkillProposals } = await import("./service-query.js");
     const manifest = await listSkillProposals({
       agentId: params.agentId,
       workspaceDir: params.workspaceDir,
