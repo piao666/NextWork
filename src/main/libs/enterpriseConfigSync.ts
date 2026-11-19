@@ -4,6 +4,7 @@ import path from 'path';
 
 import type { IMStore } from '../im/imStore';
 import type { PopoInstanceConfig } from '../im/types';
+import { isEncryptedSkillFileSync } from '../skills/skillSeal';
 import type { SqliteStore } from '../sqliteStore';
 import { nodeLaunchMissingScript } from './nodeScriptGuard';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
@@ -881,6 +882,11 @@ function syncSkills(configPath: string, store: SqliteStore, mode: 'merge' | 'ove
     for (const entry of existingEntries) {
       if (!entry.isDirectory()) continue;
       const dirPath = path.join(userDataSkillsDir, entry.name);
+      // 11-12(§5.7 真冲突):overwrite 清场跳过加密目录——删了再拷企业明文即静默降级。
+      if (isEncryptedSkillFileSync(path.join(dirPath, 'SKILL.md'))) {
+        console.warn(`[Enterprise] overwrite mode keeps encrypted local skill "${entry.name}"`);
+        continue;
+      }
       try {
         fs.rmSync(dirPath, { recursive: true, force: true });
       } catch (error) {
@@ -897,6 +903,14 @@ function syncSkills(configPath: string, store: SqliteStore, mode: 'merge' | 'ove
     const src = path.join(skillsDir, entry.name);
     const dest = path.join(userDataSkillsDir, entry.name);
     try {
+      // 11-12(§5.7 真冲突):merge 模式的 copyDirRecursive 无条件覆盖同名目录——
+      // 同名加密副本会被企业明文静默替换(密钥轮换/版本 bump 每次复发)。写前魔数
+      // 嗅探,命中即跳过覆盖,保留本地加密副本;技能仍按已装登记。
+      if (fs.existsSync(dest) && isEncryptedSkillFileSync(path.join(dest, 'SKILL.md'))) {
+        console.warn(`[Enterprise] keeping encrypted local copy of "${entry.name}"; enterprise sync would overwrite it with plaintext`);
+        skillNames.push(entry.name);
+        continue;
+      }
       copyDirRecursive(src, dest);
       skillNames.push(entry.name);
     } catch (error) {

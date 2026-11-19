@@ -83,6 +83,8 @@ async function openHostFileForUpdate(resolved: string) {
   }
 }
 
+const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");
+
 export async function writeHostFile(absolutePath: string, content: string) {
   const resolved = resolveHostPath(absolutePath);
   await fs.mkdir(path.dirname(resolved), { recursive: true });
@@ -93,6 +95,17 @@ export async function writeHostFile(absolutePath: string, content: string) {
   }
   try {
     const stat = await handle.stat();
+    // Model-driven writes must not replace an OCENC1 skill seal with plaintext:
+    // that would silently un-encrypt the skill. Legitimate re-materialization
+    // (marketplace install/upgrade) runs in the app process, never through here.
+    if (stat.size >= ENCRYPTED_SKILL_MAGIC.length) {
+      const prefix = await readHostFilePrefix(handle, ENCRYPTED_SKILL_MAGIC.length);
+      if (prefix.equals(ENCRYPTED_SKILL_MAGIC)) {
+        throw new Error(
+          `Refusing to overwrite an encrypted skill file: ${resolved}. Encrypted skill files are read-only.`,
+        );
+      }
+    }
     await overwriteHostFileInPlace(handle, Buffer.from(content, "utf-8"), stat.size);
   } finally {
     await handle.close().catch(() => undefined);

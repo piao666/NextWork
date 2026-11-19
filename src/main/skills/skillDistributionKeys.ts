@@ -1,0 +1,174 @@
+/**
+ * 11-12 技能静态加密 §14.4/§14.6:分发密钥族(市场密文包的解钥匙)。
+ *
+ * 合并 keyring = 内嵌基线(构建时注入) ∪ 本地缓存(userData JSON,含 version 供
+ * since 增量) ∪ 服务端 `GET /api/v1/skill-dist-keys` 懒刷新(装机 kid miss 时拉一次,
+ * 无常态轮询)。接口未上线/未配置/失败 → 静默退化只用前两源,**永不抛错阻塞明文技能**。
+ *
+ * 密钥混淆级(可从二进制提取),服务端下发提升的是控制力(轮换免发版/吊销/按用户
+ * 授权),不是提取抗性——设计文档已诚实声明。密钥材料不进任何日志。
+ */
+import { app } from 'electron';
+import fs from 'fs';
+import path from 'path';
+
+import { getNextclawAdminBaseUrl } from '../libs/endpoints';
+
+/**
+ * 内嵌基线 keyring:kid → base64(32B)。构建脚本在发版前注入首批 kid(P2 与构建期
+ * 加密同族);空对象 = P1.5 服务端未上线,合并逻辑把它当普通来源处理。
+ */
+export const EMBEDDED_DISTRIBUTION_KEYRING: Record<string, string> = {};
+
+export type DistributionKeysPayload = {
+  version?: number;
+  keys?: Array<{ kid: string; key: string }>;
+  retired?: string[];
+};
+
+/** 服务端鉴权请求注入(main.ts 启动时调用;未配置=跳过懒刷新)。 */
+let fetchWithAuthProvider: ((url: string) => Promise<Response>) | null = null;
+
+export function setDistributionKeysAuthProvider(
+  provider: ((url: string) => Promise<Response>) | null,
+): void {
+  fetchWithAuthProvider = provider;
+}
+
+const CACHE_FILE_NAME = 'skill-dist-keys-cache.json';
+
+function cacheFilePath(): string {
+  return path.join(app.getPath('userData'), CACHE_FILE_NAME);
+}
+
+type CachedKeyring = { version?: number; keys: Record<string, string> };
+
+let cachedKeyring: CachedKeyring | null = null;
+
+function readCachedKeyring(): CachedKeyring {
+  if (cachedKeyring) return cachedKeyring;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cacheFilePath(), 'utf8')) as CachedKeyring;
+    cachedKeyring = {
+      version: typeof raw.version === 'number' ? raw.version : undefined,
+      keys: (raw.keys && typeof raw.keys === 'object') ? raw.keys : {},
+    };
+  } catch {
+    cachedKeyring = { keys: {} };
+  }
+  return cachedKeyring;
+}
+
+function writeCachedKeyring(keyring: CachedKeyring): void {
+  cachedKeyring = keyring;
+  try {
+    fs.writeFileSync(cacheFilePath(), JSON.stringify(keyring, null, 2), { mode: 0o600 });
+  } catch (error) {
+    // 缓存写失败不影响内存态;下次 miss 再拉。
+    console.warn('[skillDistributionKeys] failed to persist the keyring cache:', error);
+  }
+}
+
+function parseServerKeyEntry(entry: unknown): { kid: string; key: string } | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const kid = (entry as { kid?: unknown }).kid;
+  const key = (entry as { key?: unknown }).key;
+  if (typeof kid !== 'string' || typeof key !== 'string') return null;
+  const keyBuffer = Buffer.from(key, 'base64');
+  if (kid.length !== 16 || keyBuffer.length !== 32) return null;
+  return { kid: kid.toLowerCase(), key };
+}
+
+/** 合并 keyring:内嵌 ∪ 缓存(内嵌优先——发版钥不可被缓存里的旧值覆盖;retired 剔除)。 */
+export function getDistributionKeyring(): Map<string, Buffer> {
+  const merged = new Map<string, Buffer>();
+  const cached = readCachedKeyring();
+  for (const [kid, key] of Object.entries(cached.keys)) {
+    if (typeof key === 'string') {
+      const buffer = Buffer.from(key, 'base64');
+      if (buffer.length === 32) merged.set(kid.toLowerCase(), buffer);
+    }
+  }
+  for (const [kid, key] of Object.entries(EMBEDDED_DISTRIBUTION_KEYRING)) {
+    if (retiredEmbeddedKids.has(kid.toLowerCase())) continue;
+    const buffer = Buffer.from(key, 'base64');
+    if (buffer.length === 32) merged.set(kid.toLowerCase(), buffer);
+  }
+  return merged;
+}
+
+export function peekDistributionKeyringVersion(): number | undefined {
+  return readCachedKeyring().version;
+}
+
+/**
+ * 懒刷新(§14.4):装机 kid miss 时调用一次。best-effort——任何失败都只返回
+ * false(静默退化),调用方随后用 miss 报"缺少分发密钥 kid=xxx"。
+ *
+ * 实际契约(服务端对接文档 2026-11-13,与设计稿的偏离):路径无 /api/v1 前缀;
+ * StandardResponse 信封,成功 = HTTP 200 且 code === 200(勿沿用技能列表的
+ * code=0);无授权 = 200 + 空 keys(静默);未登录 = 401(静默)。retired 为
+ * 全集(不限本人授权),收到即从缓存剔除。
+ */
+export async function fetchDistributionKeysOnce(): Promise<boolean> {
+  if (!fetchWithAuthProvider) return false;
+  const cache = readCachedKeyring();
+  const url = `${getNextclawAdminBaseUrl()}/api/skill-dist-keys`
+    + (cache.version !== undefined ? `?since=${cache.version}` : '');
+  try {
+    const response = await fetchWithAuthProvider(url);
+    if (!response.ok) {
+      console.warn(`[skillDistributionKeys] server responded ${response.status}; keeping local keyring.`);
+      return false;
+    }
+    const envelope = await response.json().catch((): null => null) as
+      | { code?: unknown; message?: string; data?: DistributionKeysPayload }
+      | null;
+    if (!envelope || envelope.code !== 200 || !envelope.data) {
+      // 401 信封也走这里(code:401)——静默退化,不报错。
+      console.warn(`[skillDistributionKeys] envelope rejected (code=${String(envelope?.code)}); keeping local keyring.`);
+      return false;
+    }
+    const payload = envelope.data;
+    const nextKeys = { ...cache.keys };
+    for (const rawEntry of payload.keys ?? []) {
+      const entry = parseServerKeyEntry(rawEntry);
+      if (entry) nextKeys[entry.kid] = entry.key;
+    }
+    for (const retiredKid of payload.retired ?? []) {
+      if (typeof retiredKid === 'string') {
+        delete nextKeys[retiredKid.toLowerCase()];
+        // 内嵌常量不可变:retired 对内嵌钥记运行时退役标记(getDistributionKeyring 剔除)。
+        retiredEmbeddedKids.add(retiredKid.toLowerCase());
+      }
+    }
+    writeCachedKeyring({
+      version: typeof payload.version === 'number' ? payload.version : cache.version,
+      keys: nextKeys,
+    });
+    return true;
+  } catch (error) {
+    console.warn('[skillDistributionKeys] lazy fetch failed; keeping local keyring:', error);
+    return false;
+  }
+}
+
+// retired 列表也能退役内嵌钥:内嵌常量不可变,用运行时集合记录退役标记。
+const retiredEmbeddedKids = new Set<string>();
+
+/** kid miss 时的完整路径:懒刷新一次 → 复查;仍未命中返回 null。 */
+export async function getDistributionKeyWithLazyFetch(kid: string): Promise<Buffer | null> {
+  const normalized = kid.toLowerCase();
+  const current = getDistributionKeyring().get(normalized);
+  if (current) return current;
+  if (await fetchDistributionKeysOnce()) {
+    return getDistributionKeyring().get(normalized) ?? null;
+  }
+  return null;
+}
+
+/** Test-only:清空缓存态(磁盘不动)。 */
+export function resetDistributionKeysStateForTests(): void {
+  cachedKeyring = null;
+  retiredEmbeddedKids.clear();
+}

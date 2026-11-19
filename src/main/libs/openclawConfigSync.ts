@@ -61,6 +61,8 @@ import type { OfficeMcpStdioLaunch } from '../office/core/officeMcpServer';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from '../skills/mediaSkillVisibility';
+import { readSkillMarkdownForApp } from '../skills/skillCrypto';
+import { isEncryptedSkillFileSync } from '../skills/skillSeal';
 import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
 // 手选专用（自部署）模型：服务端目录不下发，网关白名单由此静态供给（2026-11-16，
 // 详见 coworkAutoFailover.ts 该常量注释；循环引用不存在——那边只 import 类型）。
@@ -481,7 +483,10 @@ const readWorkspaceSkillKey = (skillDir: string): string | null => {
   const skillFile = path.join(skillDir, 'SKILL.md');
   if (!stat.isDirectory() || stat.isSymbolicLink() || !fs.existsSync(skillFile)) return null;
   try {
-    const raw = fs.readFileSync(skillFile, 'utf8').replace(/^\uFEFF/, '');
+    // 11-12(\u7EC8\u68C0-4):\u7EDF\u4E00\u89E3\u5BC6\u8BFB\u2014\u2014\u52A0\u5BC6\u76EE\u5F55\u7684 declaredName \u4FDD\u6301 name \u5F62\u952E\u7A33\u5B9A
+    // (\u9000\u76EE\u5F55\u540D\u4F1A\u8BA9 name\u2260basename \u6280\u80FD\u7684\u65E2\u6709 skills.entries \u952E\u5F62\u6F02\u79FB);
+    // \u89E3\u5BC6\u5931\u8D25\u65F6\u4E0E\u89E3\u6790\u5931\u8D25\u540C\u53E3\u5F84\u9000\u56DE\u76EE\u5F55\u540D\u3002
+    const raw = (readSkillMarkdownForApp(skillDir) ?? '').replace(/^\uFEFF/, '');
     const frontmatterMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
     let declaredName = '';
     if (frontmatterMatch) {
@@ -5336,6 +5341,13 @@ export class OpenClawConfigSync {
   ): string | undefined {
     const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
     try {
+      // 11-12(§5.7 真冲突防御):加密技能不接受管理段注入——本函数整读整写已部署
+      // SKILL.md,密文被当 utf8 乱码解析后重写会摧毁 GCM 封装。写前魔数嗅探,
+      // 命中即跳过 + 告警(fail-loud;灰度口径本就排除 weather 类技能,这是纵深防御)。
+      if (isEncryptedSkillFileSync(skillMdPath)) {
+        console.warn('[OpenClawConfigSync] weather skill is encrypted; skipping managed-section sync:', skillMdPath);
+        return;
+      }
       let existingContent: string;
       try {
         existingContent = fs.readFileSync(skillMdPath, 'utf8');

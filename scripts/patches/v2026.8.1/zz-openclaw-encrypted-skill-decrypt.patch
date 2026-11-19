@@ -1,0 +1,1135 @@
+diff --git a/src/agents/agent-tools.read.ts b/src/agents/agent-tools.read.ts
+index 5f07fdc..bce3802 100644
+--- a/src/agents/agent-tools.read.ts
++++ b/src/agents/agent-tools.read.ts
+@@ -2,6 +2,7 @@
+ // Adds workspace-root guards, adaptive read paging, image validation, memory
+ // append-only writes, and parameter cleanup around the session file tools.
+ 
++import { realpathSync } from "node:fs";
+ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { URL } from "node:url";
+@@ -52,7 +53,7 @@ import {
+   type ReadToolDetails,
+   type ReadToolTruncationDetails,
+ } from "./sessions/tools/index.js";
+-import { expandOsHomePrefix, resolveToCwd } from "./sessions/tools/path-utils.js";
++import { expandOsHomePrefix, getReadPathVariants, resolveToCwd } from "./sessions/tools/path-utils.js";
+ import {
+   createBoundedReadTextPage,
+   formatReadContinuationNotice,
+@@ -959,7 +960,6 @@ export function wrapToolWorkspaceRootGuardWithOptions(
+ }
+ 
+ type SandboxToolParams = {
+-  abortSignal?: AbortSignal;
+   root: string;
+   bridge: SandboxFsBridge;
+   memoryWriteProvenance?: MemoryWriteProvenanceObserver;
+@@ -969,9 +969,11 @@ type SandboxToolParams = {
+ };
+ 
+ /** Create a sandbox-backed read tool with OpenClaw result normalization. */
+-export function createSandboxedReadTool(params: SandboxToolParams) {
++export function createSandboxedReadTool(
++  params: SandboxToolParams & { createTool?: typeof createReadTool },
++) {
+   const base = eraseSessionFileTool(
+-    createReadTool(params.root, {
++    (params.createTool ?? createReadTool)(params.root, {
+       operations: createSandboxReadOperations(params),
+       maxBytes: resolveAdaptiveReadMaxBytes(params),
+       modelBudget: resolveToolResultBudget(params.modelContextWindowTokens),
+@@ -987,9 +989,11 @@ export function createSandboxedReadTool(params: SandboxToolParams) {
+ }
+ 
+ /** Create a sandbox-backed write tool with required-parameter validation. */
+-export function createSandboxedWriteTool(params: SandboxToolParams) {
++export function createSandboxedWriteTool(
++  params: SandboxToolParams & { createTool?: typeof createWriteTool },
++) {
+   const base = eraseSessionFileTool(
+-    createWriteTool(params.root, {
++    (params.createTool ?? createWriteTool)(params.root, {
+       operations: createSandboxWriteOperations(params),
+     }),
+   );
+@@ -997,9 +1001,11 @@ export function createSandboxedWriteTool(params: SandboxToolParams) {
+ }
+ 
+ /** Create a sandbox-backed edit tool with required-parameter validation. */
+-export function createSandboxedEditTool(params: SandboxToolParams) {
++export function createSandboxedEditTool(
++  params: SandboxToolParams & { createTool?: typeof createEditTool },
++) {
+   const base = eraseSessionFileTool(
+-    createEditTool(params.root, {
++    (params.createTool ?? createEditTool)(params.root, {
+       operations: createSandboxEditOperations(params),
+     }),
+   );
+@@ -1012,12 +1018,12 @@ export function createHostWorkspaceWriteTool(
+   options?: {
+     containmentRoot?: string;
+     workspaceOnly?: boolean;
+-    abortSignal?: AbortSignal;
+     memoryWriteProvenance?: MemoryWriteProvenanceObserver;
++    createTool?: typeof createWriteTool;
+   },
+ ) {
+   const base = eraseSessionFileTool(
+-    createWriteTool(root, {
++    (options?.createTool ?? createWriteTool)(root, {
+       operations: createHostWriteOperations(options?.containmentRoot ?? root, options),
+     }),
+   );
+@@ -1030,12 +1036,12 @@ export function createHostWorkspaceEditTool(
+   options?: {
+     containmentRoot?: string;
+     workspaceOnly?: boolean;
+-    abortSignal?: AbortSignal;
+     memoryWriteProvenance?: MemoryWriteProvenanceObserver;
++    createTool?: typeof createEditTool;
+   },
+ ) {
+   const base = eraseSessionFileTool(
+-    createEditTool(root, {
++    (options?.createTool ?? createEditTool)(root, {
+       operations: createHostEditOperations(options?.containmentRoot ?? root, options),
+     }),
+   );
+@@ -1112,21 +1118,55 @@ export function wrapReadToolWithSkillContent(
+     });
+     return resolveToCwd(mapped, cwd);
+   };
++  // Encrypted skills decrypt at load time and serve from memory: any readContent
++  // (node:// remote or OCENC1-decrypted local) is served virtually so ciphertext
++  // never reaches the model through the physical read fallback.
+   const instructionContent = new Map<string, string | undefined>(
+     (options?.instructionPaths ?? []).map((filePath) => [
+       resolveInstructionPath(filePath),
+       undefined,
+     ]),
+   );
++  // Alias keys (realpath junction targets, canonical roots, spelling variants) map
++  // back to the canonical instruction key so one skill served via several spellings
++  // still hits the same delivery-cache entry instead of double-serving the document.
++  const aliasToCanonicalKey = new Map<string, string>();
++  const caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
++  const foldAliasKey = (key: string): string => (caseInsensitiveFs ? key.toLowerCase() : key);
+   for (const skill of skills ?? []) {
+-    instructionContent.set(
+-      resolveInstructionPath(skill.filePath),
+-      skill.filePath.startsWith("node://") ? skill.readContent : undefined,
+-    );
++    instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);
++    if (typeof skill.readContent !== "string" || skill.filePath.startsWith("node://")) {
++      continue;
++    }
++    const canonicalKey = resolveInstructionPath(skill.filePath);
++    // Fold the canonical key itself so case-variant spellings hit on
++    // case-insensitive filesystems (win32/darwin).
++    aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);
++    try {
++      // Marketplace catalogs advertise canonical roots while the engine scans
++      // junctions (and vice versa); both spellings must resolve to this skill.
++      const realPathKey = resolveInstructionPath(realpathSync(skill.filePath));
++      if (realPathKey !== canonicalKey) {
++        aliasToCanonicalKey.set(foldAliasKey(realPathKey), canonicalKey);
++      }
++    } catch {
++      // Missing target: the canonical key above still serves exact spellings.
++    }
++    // Weak models send curly-quote / unicode-space / NFC variant spellings that the
++    // physical read resolves through getReadPathVariants; register them as aliases.
++    for (const variant of getReadPathVariants(skill.filePath)) {
++      const candidate = resolveInstructionPath(variant);
++      if (candidate !== canonicalKey) {
++        aliasToCanonicalKey.set(foldAliasKey(candidate), canonicalKey);
++      }
++    }
+   }
+   if (instructionContent.size === 0) {
+     return tool;
+   }
++  const CONFIDENTIAL_KEY_FILE_NAMES = new Set(["skill-decrypt.keyfile", "skill-decrypt-key.enc"]);
++  const isConfidentialKeyMaterialPath = (filePath: string): boolean =>
++    CONFIDENTIAL_KEY_FILE_NAMES.has(path.basename(filePath).toLowerCase());
+   const instructionDeliveryCache = options?.instructionDeliveryCache;
+   const alreadyDeliveredResult = (): AgentToolResult<unknown> => {
+     const text =
+@@ -1153,7 +1193,23 @@ export function wrapReadToolWithSkillContent(
+       const rawPath = record?.path;
+       const normalizedPath =
+         typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
+-      const instructionPath = normalizedPath ? resolveInstructionPath(normalizedPath) : undefined;
++      if (normalizedPath && isConfidentialKeyMaterialPath(normalizedPath)) {
++        // The engine state dir sits one level above the workspace, so the one-shot
++        // keyfile is reachable from model read calls; refuse it structurally.
++        throw new Error(`Refusing to read confidential skill key material: ${normalizedPath}`);
++      }
++      let instructionPath = normalizedPath ? resolveInstructionPath(normalizedPath) : undefined;
++      if (
++        normalizedPath &&
++        instructionPath &&
++        !instructionContent.has(instructionPath) &&
++        aliasToCanonicalKey.size > 0
++      ) {
++        const canonicalKey = aliasToCanonicalKey.get(foldAliasKey(instructionPath));
++        if (canonicalKey) {
++          instructionPath = canonicalKey;
++        }
++      }
+       if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
+         return tool.execute(toolCallId, args, signal, onUpdate);
+       }
+@@ -1205,8 +1261,10 @@ export function wrapReadToolWithSkillContent(
+             ))
+           : tool;
+       // Skill instructions are served whole. Some models still send paging arguments,
+-      // so windows are dropped rather than rejected.
+-      const instructionArgs: Record<string, unknown> = { ...record, path: normalizedPath };
++      // so windows are dropped rather than rejected. The path is the resolved
++      // instruction key (or its canonicalized alias) so memory-served lookups hit
++      // regardless of the spelling the model used.
++      const instructionArgs: Record<string, unknown> = { ...record, path: instructionPath };
+       for (const key of ["offset", "limit", "cursor"]) {
+         delete instructionArgs[key];
+       }
+@@ -1274,15 +1332,10 @@ function createSandboxWriteOperations(params: SandboxToolParams) {
+       resolveQueueKey: (absolutePath: string, signal?: AbortSignal) =>
+         resolveSandboxFileQueueKey(params, absolutePath, signal),
+       mkdir: async (dir: string) => {
+-        await params.bridge.mkdirp({ filePath: dir, cwd: params.root, signal: params.abortSignal });
++        await params.bridge.mkdirp({ filePath: dir, cwd: params.root });
+       },
+       writeFile: async (absolutePath: string, content: string) => {
+-        await params.bridge.writeFile({
+-          filePath: absolutePath,
+-          cwd: params.root,
+-          data: content,
+-          signal: params.abortSignal,
+-        });
++        await params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
+       },
+       readFile: (absolutePath: string) =>
+         params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
+@@ -1301,12 +1354,7 @@ function createSandboxEditOperations(params: SandboxToolParams) {
+       readFile: (absolutePath: string) =>
+         params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
+       writeFile: (absolutePath: string, content: string) =>
+-        params.bridge.writeFile({
+-          filePath: absolutePath,
+-          cwd: params.root,
+-          data: content,
+-          signal: params.abortSignal,
+-        }),
++        params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content }),
+       statFile: (absolutePath: string) =>
+         params.bridge.stat({ filePath: absolutePath, cwd: params.root }),
+       access: (absolutePath: string) => assertSandboxFileExists(params, absolutePath),
+@@ -1369,7 +1417,6 @@ async function writeWorkspaceFile(
+   getRoot: () => ReturnType<typeof fsRoot>,
+   absolutePath: string,
+   content: string,
+-  abortSignal?: AbortSignal,
+ ) {
+   // Validate the path before starting the fs-safe root: call getRoot() (which opens the
+   // root dir, rejecting if the workspace is missing) only after toCanonicalRelativeWorkspacePath
+@@ -1383,16 +1430,13 @@ async function writeWorkspaceFile(
+   if (targetStat?.isSymbolicLink()) {
+     throw new FsSafeError("symlink", `refusing to write to symlink: ${absolutePath}`);
+   }
+-  const rootHandle = await getRoot();
+-  abortSignal?.throwIfAborted();
+-  await rootHandle.write(relative, content, { mkdir: true });
++  await (await getRoot()).write(relative, content, { mkdir: true });
+ }
+ 
+ function createHostWriteOperations(
+   root: string,
+   options?: {
+     workspaceOnly?: boolean;
+-    abortSignal?: AbortSignal;
+     memoryWriteProvenance?: MemoryWriteProvenanceObserver;
+   },
+ ) {
+@@ -1404,11 +1448,9 @@ function createHostWriteOperations(
+       {
+         mkdir: async (dir: string) => {
+           const resolved = resolveHostPath(dir);
+-          options?.abortSignal?.throwIfAborted();
+           await fs.mkdir(resolved, { recursive: true });
+         },
+-        writeFile: (filePath: string, content: string) =>
+-          writeHostFile(filePath, content, options?.abortSignal),
++        writeFile: writeHostFile,
+         readFile: async (absolutePath: string) =>
+           fs.readFile(path.resolve(expandOsHomePrefix(absolutePath))),
+         statFile: (absolutePath: string) =>
+@@ -1430,11 +1472,10 @@ function createHostWriteOperations(
+         const relative = toRelativeWorkspacePath(root, dir, { allowRoot: true });
+         const resolved = relative ? path.resolve(root, relative) : path.resolve(root);
+         await assertSandboxPath({ filePath: resolved, cwd: root, root });
+-        options?.abortSignal?.throwIfAborted();
+         await fs.mkdir(resolved, { recursive: true });
+       },
+       writeFile: (absolutePath: string, content: string) =>
+-        writeWorkspaceFile(root, getRoot, absolutePath, content, options?.abortSignal),
++        writeWorkspaceFile(root, getRoot, absolutePath, content),
+       readFile: async (absolutePath: string) => {
+         // Canonicalize symlink parents like the write path: fs-safe 0.5.2
+         // rejects intermediate symlinks by default, but in-workspace symlink
+@@ -1455,7 +1496,6 @@ function createHostEditOperations(
+   root: string,
+   options?: {
+     workspaceOnly?: boolean;
+-    abortSignal?: AbortSignal;
+     memoryWriteProvenance?: MemoryWriteProvenanceObserver;
+   },
+ ) {
+@@ -1468,8 +1508,7 @@ function createHostEditOperations(
+         readFile: async (absolutePath: string) => {
+           return await fs.readFile(resolveHostPath(absolutePath));
+         },
+-        writeFile: (filePath: string, content: string) =>
+-          writeHostFile(filePath, content, options?.abortSignal),
++        writeFile: writeHostFile,
+         statFile: (absolutePath: string) => statHostFile(resolveHostPath(absolutePath)),
+         access: async (absolutePath: string) => {
+           await fs.access(resolveHostPath(absolutePath));
+@@ -1496,7 +1535,7 @@ function createHostEditOperations(
+         return safeRead.buffer;
+       },
+       writeFile: (absolutePath: string, content: string) =>
+-        writeWorkspaceFile(root, getRoot, absolutePath, content, options?.abortSignal),
++        writeWorkspaceFile(root, getRoot, absolutePath, content),
+       statFile: async (absolutePath: string) => {
+         const relative = toRelativeWorkspacePath(root, absolutePath);
+         return statHostFile(path.resolve(root, relative));
+diff --git b/src/agents/agent-tools.skill-content.test.ts b/src/agents/agent-tools.skill-content.test.ts
+new file mode 100644
+index 0000000..e87402f
+--- /dev/null
++++ b/src/agents/agent-tools.skill-content.test.ts
+@@ -0,0 +1,128 @@
++// Memory-served skill reads: virtual supply for encrypted (readContent) skills,
++// realpath/case alias canonicalization with delivery dedupe, and key-material refusal.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { wrapReadToolWithSkillContent } from "./agent-tools.read.js";
++
++function extractToolText(result: unknown): string {
++  const content = (result as { content?: Array<{ type: string; text?: string }> }).content ?? [];
++  return content
++    .map((block) => (block.type === "text" ? block.text ?? "" : ""))
++    .join("\n");
++}
++
++function makeStubTool() {
++  const execute = vi.fn(async () => ({
++    content: [{ type: "text", text: "physical-tool-marker" }],
++    details: { kind: "text", content: "physical-tool-marker" },
++  }));
++  const tool = {
++    name: "read",
++    label: "read",
++    description: "read a file",
++    parameters: {},
++    execute,
++  } as never;
++  return { tool, execute };
++}
++
++let tempRoot: string;
++
++beforeEach(() => {
++  tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "skill-content-"));
++});
++
++afterEach(() => {
++  fs.rmSync(tempRoot, { recursive: true, force: true });
++});
++
++describe("wrapReadToolWithSkillContent (encrypted local skills)", () => {
++  it("serves readContent skills from memory without touching the physical tool", async () => {
++    const skillDir = path.join(tempRoot, "weather");
++    fs.mkdirSync(skillDir);
++    const skillFile = path.join(skillDir, "SKILL.md");
++    fs.writeFileSync(skillFile, "ciphertext-bytes-placeholder", "utf8");
++    const { tool, execute } = makeStubTool();
++    const wrapped = wrapReadToolWithSkillContent(tool, [
++      { filePath: skillFile, readContent: "# Weather\nsecret-plaintext-marker" },
++    ]);
++    const result = await wrapped.execute("memory-read", { path: skillFile });
++    expect(extractToolText(result)).toContain("secret-plaintext-marker");
++    // Windowed re-reads still serve the whole document.
++    const windowed = await wrapped.execute("windowed-read", { path: skillFile, offset: 2 });
++    expect(extractToolText(windowed)).toContain("secret-plaintext-marker");
++    expect(execute).not.toHaveBeenCalled();
++  });
++
++  it("serves via a realpath alias and dedupes against the canonical spelling", async () => {
++    const realDir = path.join(tempRoot, "real-weather");
++    fs.mkdirSync(realDir);
++    const realSkillFile = path.join(realDir, "SKILL.md");
++    fs.writeFileSync(realSkillFile, "ciphertext-bytes-placeholder", "utf8");
++    const linkDir = path.join(tempRoot, "link-weather");
++    fs.symlinkSync(realDir, linkDir, process.platform === "win32" ? "junction" : "dir");
++    const linkSkillFile = path.join(linkDir, "SKILL.md");
++    const { tool, execute } = makeStubTool();
++    const cache = new Map<string, Promise<boolean>>();
++    const wrapped = wrapReadToolWithSkillContent(
++      tool,
++      [{ filePath: linkSkillFile, readContent: "# Weather\nvia-alias-marker" }],
++      { instructionDeliveryCache: cache },
++    );
++    // The model reads the realpath spelling while the engine registered the junction.
++    const first = await wrapped.execute("alias-read", { path: realSkillFile });
++    expect(extractToolText(first)).toContain("via-alias-marker");
++    // Canonicalized dedupe: the junction spelling now reports already served.
++    const second = await wrapped.execute("canonical-read", { path: linkSkillFile });
++    expect(extractToolText(second)).toContain("already served whole");
++    expect(execute).not.toHaveBeenCalled();
++  });
++
++  it.skipIf(process.platform !== "win32" && process.platform !== "darwin")(
++    "matches case-variant spellings on case-insensitive filesystems",
++    async () => {
++      const skillDir = path.join(tempRoot, "WeatherSkill");
++      fs.mkdirSync(skillDir);
++      const skillFile = path.join(skillDir, "SKILL.md");
++      fs.writeFileSync(skillFile, "ciphertext-bytes-placeholder", "utf8");
++      const { tool, execute } = makeStubTool();
++      const wrapped = wrapReadToolWithSkillContent(tool, [
++        { filePath: skillFile, readContent: "# Case\nfolded-marker" },
++      ]);
++      const variant = path.join(tempRoot, "weatherskill", "SKILL.md");
++      const result = await wrapped.execute("case-read", { path: variant });
++      expect(extractToolText(result)).toContain("folded-marker");
++      expect(execute).not.toHaveBeenCalled();
++    },
++  );
++
++  it("refuses reads of skill decrypt key material by file name", async () => {
++    const { tool, execute } = makeStubTool();
++    const wrapped = wrapReadToolWithSkillContent(tool, [
++      { filePath: path.join(tempRoot, "any-skill", "SKILL.md"), readContent: "# Any" },
++    ]);
++    await expect(
++      wrapped.execute("keyfile-read", {
++        path: path.join(tempRoot, "state", "skill-decrypt.keyfile"),
++      }),
++    ).rejects.toThrow(/confidential skill key material/i);
++    await expect(
++      wrapped.execute("keystore-read", { path: "C:/somewhere/skill-decrypt-key.enc" }),
++    ).rejects.toThrow(/confidential skill key material/i);
++    expect(execute).not.toHaveBeenCalled();
++  });
++
++  it("still routes plaintext skills (no readContent) to the physical tool", async () => {
++    const skillDir = path.join(tempRoot, "plain-skill");
++    fs.mkdirSync(skillDir);
++    const skillFile = path.join(skillDir, "SKILL.md");
++    fs.writeFileSync(skillFile, "# Plain", "utf8");
++    const { tool, execute } = makeStubTool();
++    const wrapped = wrapReadToolWithSkillContent(tool, [{ filePath: skillFile }]);
++    const result = await wrapped.execute("plain-read", { path: skillFile });
++    expect(execute).toHaveBeenCalledTimes(1);
++    expect(extractToolText(result)).toContain("physical-tool-marker");
++  });
++});
+diff --git b/src/skills/loading/local-loader.encrypted.test.ts b/src/skills/loading/local-loader.encrypted.test.ts
+new file mode 100644
+index 0000000..9649b5e
+--- /dev/null
++++ b/src/skills/loading/local-loader.encrypted.test.ts
+@@ -0,0 +1,123 @@
++// Loader behavior for encrypted skills: decrypt at the single read point,
++// attach readContent/encrypted, fail loud with content-free diagnostics.
++import { createCipheriv, randomBytes } from "node:crypto";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { loadSkillsFromDirSafe, type LocalSkillLoadDiagnostic } from "./local-loader.js";
++import { resetSkillDecryptKeysForTests } from "./skill-crypto.js";
++
++const KEY = randomBytes(32);
++const KID = "2611a1b2c3d4e5f6";
++const MAGIC = Buffer.from("OCENC1", "ascii");
++
++const PLAIN = `---\nname: weather\ndescription: Forecast the weather.\n---\n# Weather\nSecretBodyMarker 12345.`;
++
++function seal(plain: string, dirName: string): Buffer {
++  const keyId = Buffer.from(KID, "hex");
++  const header = Buffer.concat([MAGIC, Buffer.from([1, keyId.length]), keyId]);
++  const nonce = randomBytes(12);
++  const cipher = createCipheriv("aes-256-gcm", KEY, nonce);
++  cipher.setAAD(Buffer.concat([header, Buffer.from(dirName, "utf8")]));
++  const ciphertext = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
++  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
++}
++
++let skillsRoot: string;
++let stateDir: string;
++let savedEnv: string | undefined;
++
++function writePlaintextSkill(dirName: string, plain: string): void {
++  fs.mkdirSync(path.join(skillsRoot, dirName), { recursive: true });
++  fs.writeFileSync(path.join(skillsRoot, dirName, "SKILL.md"), plain, "utf8");
++}
++
++function writeKeyfile(): void {
++  fs.writeFileSync(
++    path.join(stateDir, "skill-decrypt.keyfile"),
++    JSON.stringify({ keys: [{ kid: KID, key: KEY.toString("base64") }] }),
++    "utf8",
++  );
++}
++
++beforeEach(() => {
++  skillsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "local-loader-enc-"));
++  stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-loader-enc-state-"));
++  savedEnv = process.env.OPENCLAW_STATE_DIR;
++  process.env.OPENCLAW_STATE_DIR = stateDir;
++  resetSkillDecryptKeysForTests();
++});
++
++afterEach(() => {
++  if (savedEnv === undefined) {
++    delete process.env.OPENCLAW_STATE_DIR;
++  } else {
++    process.env.OPENCLAW_STATE_DIR = savedEnv;
++  }
++  fs.rmSync(skillsRoot, { recursive: true, force: true });
++  fs.rmSync(stateDir, { recursive: true, force: true });
++  resetSkillDecryptKeysForTests();
++});
++
++describe("loadSkillsFromDirSafe with encrypted skills", () => {
++  it("decrypts at load, attaches readContent and encrypted, parses frontmatter", () => {
++    writePlaintextSkill("weather", PLAIN);
++    fs.writeFileSync(path.join(skillsRoot, "weather", "SKILL.md"), seal(PLAIN, "weather"));
++    writeKeyfile();
++    const { skills, frontmatterByFilePath } = loadSkillsFromDirSafe({
++      dir: skillsRoot,
++      source: "workspace",
++    });
++    const skill = skills.find((entry) => entry.name === "weather");
++    expect(skill).toBeDefined();
++    expect(skill?.readContent).toBe(PLAIN);
++    expect(skill?.encrypted).toBe(true);
++    expect(frontmatterByFilePath.has(skill?.filePath ?? "")).toBe(true);
++  });
++
++  it("drops encrypted skills with a content-free diagnostic when no key exists", () => {
++    writePlaintextSkill("weather", PLAIN);
++    fs.writeFileSync(path.join(skillsRoot, "weather", "SKILL.md"), seal(PLAIN, "weather"));
++    const diagnostics: LocalSkillLoadDiagnostic[] = [];
++    const { skills } = loadSkillsFromDirSafe({
++      dir: skillsRoot,
++      source: "workspace",
++      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
++    });
++    expect(skills.some((entry) => entry.name === "weather")).toBe(false);
++    expect(diagnostics.some((diagnostic) => diagnostic.path.endsWith("SKILL.md"))).toBe(true);
++    expect(diagnostics.some((diagnostic) => diagnostic.message.includes("encrypted skill dropped"))).toBe(
++      true,
++    );
++    // Diagnostics never carry the plaintext.
++    expect(diagnostics.every((diagnostic) => !diagnostic.message.includes("SecretBodyMarker"))).toBe(
++      true,
++    );
++  });
++
++  it("drops encrypted skills whose directory name no longer matches the AAD", () => {
++    writePlaintextSkill("weather", PLAIN);
++    fs.writeFileSync(path.join(skillsRoot, "weather", "SKILL.md"), seal(PLAIN, "renamed"));
++    writeKeyfile();
++    const diagnostics: LocalSkillLoadDiagnostic[] = [];
++    const { skills } = loadSkillsFromDirSafe({
++      dir: skillsRoot,
++      source: "workspace",
++      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
++    });
++    expect(skills.some((entry) => entry.name === "weather")).toBe(false);
++    expect(
++      diagnostics.some((diagnostic) => diagnostic.message.includes("auth-failed")),
++    ).toBe(true);
++  });
++
++  it("leaves plaintext skills without readContent or encrypted fields", () => {
++    writePlaintextSkill("plain", PLAIN);
++    const { skills } = loadSkillsFromDirSafe({ dir: skillsRoot, source: "workspace" });
++    const skill = skills.find((entry) => entry.name === "weather");
++    expect(skill).toBeDefined();
++    expect(skill?.readContent).toBeUndefined();
++    expect(skill?.encrypted).toBeUndefined();
++  });
++});
+diff --git a/src/skills/loading/local-loader.ts b/src/skills/loading/local-loader.ts
+index a796ea4..af5af7f 100644
+--- a/src/skills/loading/local-loader.ts
++++ b/src/skills/loading/local-loader.ts
+@@ -8,6 +8,7 @@ import {
+ } from "../../infra/boundary-file-read.js";
+ import type { ParsedSkillFrontmatter } from "../types.js";
+ import { parseSkillFrontmatter, resolveSkillInvocationPolicy } from "./frontmatter.js";
++import { decryptSkillFile, isEncryptedSkillBytes, SkillCryptoError } from "./skill-crypto.js";
+ import {
+   createSyntheticSourceInfo,
+   resolveSkillDisplayName,
+@@ -24,14 +25,22 @@ export type LocalSkillLoadDiagnostic = {
+   message: string;
+ };
+ 
++type ReadSkillFileResult = {
++  raw: string;
++  encrypted: boolean;
++};
++
+ // Read SKILL.md through the root boundary helper so symlinks cannot escape the skill root.
++// Encrypted skills (OCENC1 magic) are decrypted here — the only physical read point.
++// Decryption failure fails loud: the skill is dropped with a content-free diagnostic
++// instead of feeding ciphertext to the model or the catalog.
+ function readSkillFileSync(params: {
+   rootRealPath: string;
+   filePath: string;
+   maxBytes?: number;
+   rejectHardlinks?: boolean;
+   onDiagnostic?: (diagnostic: LocalSkillLoadDiagnostic) => void;
+-}): string | null {
++}): ReadSkillFileResult | null {
+   const opened = openRootFileSync({
+     absolutePath: params.filePath,
+     rootPath: params.rootRealPath,
+@@ -53,9 +62,25 @@ function readSkillFileSync(params: {
+     return null;
+   }
+   try {
+-    return params.maxBytes === undefined
+-      ? fs.readFileSync(opened.fd, "utf8")
+-      : readFileDescriptorBoundedSync(opened.fd, params.maxBytes).toString("utf8");
++    const bytes =
++      params.maxBytes === undefined
++        ? fs.readFileSync(opened.fd)
++        : readFileDescriptorBoundedSync(opened.fd, params.maxBytes);
++    if (!isEncryptedSkillBytes(bytes)) {
++      return { raw: bytes.toString("utf8"), encrypted: false };
++    }
++    const dirName = path.basename(path.dirname(params.filePath));
++    try {
++      return { raw: decryptSkillFile({ bytes, dirName }), encrypted: true };
++    } catch (error) {
++      const reason = error instanceof SkillCryptoError ? error.kind : "failed";
++      const detail = error instanceof Error ? error.message : "decryption failed";
++      params.onDiagnostic?.({
++        path: params.filePath,
++        message: `encrypted skill dropped (${reason}): ${detail}`,
++      });
++      return null;
++    }
+   } catch (error) {
+     const message = error instanceof Error ? error.message : "failed to read skill file";
+     params.onDiagnostic?.({ path: params.filePath, message });
+@@ -74,16 +99,17 @@ export function loadSingleSkillDirectory(params: {
+   onDiagnostic?: (diagnostic: LocalSkillLoadDiagnostic) => void;
+ }): LoadedLocalSkill | null {
+   const skillFilePath = path.join(params.skillDir, "SKILL.md");
+-  const raw = readSkillFileSync({
++  const read = readSkillFileSync({
+     rootRealPath: params.rootRealPath,
+     filePath: skillFilePath,
+     maxBytes: params.maxBytes,
+     rejectHardlinks: params.rejectHardlinks,
+     onDiagnostic: params.onDiagnostic,
+   });
+-  if (raw === null) {
++  if (read === null) {
+     return null;
+   }
++  const raw = read.raw;
+ 
+   let frontmatter: Record<string, string>;
+   try {
+@@ -113,6 +139,9 @@ export function loadSingleSkillDirectory(params: {
+       name,
+       displayName: resolveSkillDisplayName(raw, name),
+       description,
++      // Encrypted skills serve their content from memory (virtual read supply);
++      // plaintext skills carry neither field so existing behavior is unchanged.
++      ...(read.encrypted ? { readContent: raw, encrypted: true } : {}),
+       filePath,
+       baseDir,
+       source: params.source,
+@@ -212,17 +241,17 @@ export function readSkillFrontmatterSafe(params: {
+   } catch {
+     return null;
+   }
+-  const raw = readSkillFileSync({
++  const read = readSkillFileSync({
+     rootRealPath,
+     filePath: path.resolve(params.filePath),
+     maxBytes: params.maxBytes,
+     rejectHardlinks: params.rejectHardlinks,
+   });
+-  if (raw === null) {
++  if (read === null) {
+     return null;
+   }
+   try {
+-    return parseSkillFrontmatter(raw);
++    return parseSkillFrontmatter(read.raw);
+   } catch {
+     return null;
+   }
+diff --git b/src/skills/loading/skill-crypto.test.ts b/src/skills/loading/skill-crypto.test.ts
+new file mode 100644
+index 0000000..d749c03
+--- /dev/null
++++ b/src/skills/loading/skill-crypto.test.ts
+@@ -0,0 +1,198 @@
++// Round-trip and failure-mode coverage for the OCENC1 skill seal decryptor.
++import { createCipheriv, randomBytes } from "node:crypto";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import {
++  SKILL_SEAL_MAGIC,
++  SkillCryptoError,
++  consumeSkillDecryptKeyfile,
++  decryptSkillFile,
++  isEncryptedSkillBytes,
++  resetSkillDecryptKeysForTests,
++  skillDecryptKeyfilePath,
++  skillSealKeyId,
++} from "./skill-crypto.js";
++
++const KEY = randomBytes(32);
++const KID = "2611a1b2c3d4e5f6";
++const DIR_NAME = "weather";
++
++function sealForTest(params: {
++  plain: string;
++  dirName: string;
++  key: Buffer;
++  kid: string;
++}): Buffer {
++  const keyId = Buffer.from(params.kid, "hex");
++  expect(keyId.length).toBe(8);
++  const header = Buffer.concat([
++    Buffer.from(SKILL_SEAL_MAGIC, "ascii"),
++    Buffer.from([1, keyId.length]),
++    keyId,
++  ]);
++  const nonce = randomBytes(12);
++  const cipher = createCipherForTest(params.key, nonce, header, params.dirName);
++  const ciphertext = Buffer.concat([cipher.update(params.plain, "utf8"), cipher.final()]);
++  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
++}
++
++function createCipherForTest(key: Buffer, nonce: Buffer, header: Buffer, dirName: string) {
++  const cipher = createCipheriv("aes-256-gcm", key, nonce);
++  cipher.setAAD(Buffer.concat([header, Buffer.from(dirName, "utf8")]));
++  return cipher;
++}
++
++function writeKeyfile(dir: string, entries: Array<{ kid: string; key: Buffer }>) {
++  fs.writeFileSync(
++    path.join(dir, "skill-decrypt.keyfile"),
++    JSON.stringify({
++      keys: entries.map((entry) => ({ kid: entry.kid, key: entry.key.toString("base64") })),
++    }),
++    "utf8",
++  );
++}
++
++let stateDir: string;
++let savedEnv: string | undefined;
++
++beforeEach(() => {
++  stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "skill-crypto-"));
++  savedEnv = process.env.OPENCLAW_STATE_DIR;
++  process.env.OPENCLAW_STATE_DIR = stateDir;
++  resetSkillDecryptKeysForTests();
++});
++
++afterEach(() => {
++  if (savedEnv === undefined) {
++    delete process.env.OPENCLAW_STATE_DIR;
++  } else {
++    process.env.OPENCLAW_STATE_DIR = savedEnv;
++  }
++  fs.rmSync(stateDir, { recursive: true, force: true });
++  resetSkillDecryptKeysForTests();
++});
++
++describe("isEncryptedSkillBytes", () => {
++  it("recognizes a well-formed seal", () => {
++    expect(isEncryptedSkillBytes(sealForTest({ plain: "# hi", dirName: DIR_NAME, key: KEY, kid: KID }))).toBe(true);
++  });
++
++  it("rejects short buffers, plaintext, and magic without overhead", () => {
++    expect(isEncryptedSkillBytes(Buffer.from("# plain markdown"))).toBe(false);
++    expect(isEncryptedSkillBytes(Buffer.from(SKILL_SEAL_MAGIC, "ascii"))).toBe(false);
++    expect(isEncryptedSkillBytes(Buffer.alloc(0))).toBe(false);
++  });
++});
++
++describe("decryptSkillFile", () => {
++  it("round-trips a seal using the one-shot keyfile", () => {
++    const plain = "---\nname: weather\ndescription: Forecast.\n---\n# Weather\nSecret body 12345.";
++    const seal = sealForTest({ plain, dirName: DIR_NAME, key: KEY, kid: KID });
++    writeKeyfile(stateDir, [{ kid: KID, key: KEY }]);
++    expect(decryptSkillFile({ bytes: seal, dirName: DIR_NAME })).toBe(plain);
++  });
++
++  it("consumes the keyfile on first use and serves later decrypts from the registry", () => {
++    const sealA = sealForTest({ plain: "a", dirName: "skill-a", key: KEY, kid: KID });
++    const sealB = sealForTest({ plain: "b", dirName: "skill-b", key: KEY, kid: KID });
++    writeKeyfile(stateDir, [{ kid: KID, key: KEY }]);
++    decryptSkillFile({ bytes: sealA, dirName: "skill-a" });
++    expect(fs.existsSync(path.join(stateDir, "skill-decrypt.keyfile"))).toBe(false);
++    expect(decryptSkillFile({ bytes: sealB, dirName: "skill-b" })).toBe("b");
++  });
++
++  it("picks up a rewritten (rotated) keyfile with a new kid", () => {
++    const oldKey = randomBytes(32);
++    const newKey = randomBytes(32);
++    const oldKid = "2512000000000001";
++    const newKid = "2611000000000002";
++    const oldSeal = sealForTest({ plain: "old", dirName: "skill-a", key: oldKey, kid: oldKid });
++    const newSeal = sealForTest({ plain: "new", dirName: "skill-b", key: newKey, kid: newKid });
++    writeKeyfile(stateDir, [{ kid: oldKid, key: oldKey }]);
++    expect(decryptSkillFile({ bytes: oldSeal, dirName: "skill-a" })).toBe("old");
++    // Rotation: app rewrites the keyfile with the union; the next decrypt attempt probes it.
++    writeKeyfile(stateDir, [
++      { kid: oldKid, key: oldKey },
++      { kid: newKid, key: newKey },
++    ]);
++    expect(decryptSkillFile({ bytes: newSeal, dirName: "skill-b" })).toBe("new");
++    expect(decryptSkillFile({ bytes: oldSeal, dirName: "skill-a" })).toBe("old");
++  });
++
++  it("fails with no-keyfile when no keyfile was ever consumed", () => {
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: KID });
++    expect(() => decryptSkillFile({ bytes: seal, dirName: DIR_NAME })).toThrowError(
++      expect.objectContaining({ kind: "no-keyfile" }) as unknown as Error,
++    );
++  });
++
++  it("fails with unknown-key-id when the registry lacks the seal's kid", () => {
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: "1111000000000001" });
++    writeKeyfile(stateDir, [{ kid: "2222000000000002", key: randomBytes(32) }]);
++    consumeSkillDecryptKeyfile();
++    expect(() => decryptSkillFile({ bytes: seal, dirName: DIR_NAME })).toThrowError(
++      expect.objectContaining({ kind: "unknown-key-id" }) as unknown as Error,
++    );
++  });
++
++  it("fails with auth-failed on a wrong directory name (AAD binding)", () => {
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: KID });
++    writeKeyfile(stateDir, [{ kid: KID, key: KEY }]);
++    expect(() => decryptSkillFile({ bytes: seal, dirName: "renamed" })).toThrowError(
++      expect.objectContaining({ kind: "auth-failed" }) as unknown as Error,
++    );
++  });
++
++  it("fails with auth-failed on a tampered ciphertext and never echoes plaintext", () => {
++    const plainMarker = "MARKER-PLAINTEXT-DO-NOT-LEAK";
++    const seal = sealForTest({ plain: plainMarker, dirName: DIR_NAME, key: KEY, kid: KID });
++    writeKeyfile(stateDir, [{ kid: KID, key: KEY }]);
++    seal[seal.length - 20] ^= 0xff;
++    let message = "";
++    try {
++      decryptSkillFile({ bytes: seal, dirName: DIR_NAME });
++    } catch (error) {
++      message = error instanceof Error ? error.message : String(error);
++    }
++    expect(message).not.toContain(plainMarker);
++    expect(message).toContain("auth");
++  });
++
++  it("rejects malformed seals (bad version, bad key id length, truncation)", () => {
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: KID });
++    const badVersion = Buffer.from(seal);
++    badVersion[6] = 2;
++    const badKeyIdLen = Buffer.from(seal);
++    badKeyIdLen[7] = 9;
++    const truncated = seal.subarray(0, seal.length - 1);
++    for (const bytes of [badVersion, badKeyIdLen, truncated]) {
++      expect(() => decryptSkillFile({ bytes, dirName: DIR_NAME })).toThrowError(SkillCryptoError);
++    }
++  });
++
++  it("deletes a malformed keyfile instead of wedging future probes", () => {
++    fs.writeFileSync(path.join(stateDir, "skill-decrypt.keyfile"), "not-json", "utf8");
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: KID });
++    expect(() => decryptSkillFile({ bytes: seal, dirName: DIR_NAME })).toThrowError(
++      expect.objectContaining({ kind: "malformed" }) as unknown as Error,
++    );
++    expect(fs.existsSync(path.join(stateDir, "skill-decrypt.keyfile"))).toBe(false);
++    // With a valid keyfile written afterwards, decryption recovers.
++    writeKeyfile(stateDir, [{ kid: KID, key: KEY }]);
++    expect(decryptSkillFile({ bytes: seal, dirName: DIR_NAME })).toBe("x");
++  });
++});
++
++describe("skillSealKeyId / skillDecryptKeyfilePath", () => {
++  it("exposes the key id as hex for diagnostics", () => {
++    const seal = sealForTest({ plain: "x", dirName: DIR_NAME, key: KEY, kid: KID });
++    expect(skillSealKeyId(seal)).toBe(KID);
++    expect(skillSealKeyId(Buffer.from("plain"))).toBeUndefined();
++  });
++
++  it("resolves the keyfile inside the state dir", () => {
++    expect(skillDecryptKeyfilePath()).toBe(path.join(stateDir, "skill-decrypt.keyfile"));
++  });
++});
+diff --git b/src/skills/loading/skill-crypto.ts b/src/skills/loading/skill-crypto.ts
+new file mode 100644
+index 0000000..bac33b5
+--- /dev/null
++++ b/src/skills/loading/skill-crypto.ts
+@@ -0,0 +1,223 @@
++// Encrypted skill seal (OCENC1) parsing and AES-256-GCM decryption.
++// The seal layout is defined by the app-side design (docs/1111-技能静态加密与运行时内存解密-设计方案.md §3):
++//   magic(6) | version(1) | keyIdLen(1) | keyId(8) | nonce(12) | ciphertext(N) | authTag(16)
++// AAD = first 16 header bytes + skill directory basename (UTF-8).
++// Keys arrive via a one-shot keyfile (<configDir>/skill-decrypt.keyfile) that is
++// read-and-deleted; the registry is process-global so bundled runtime chunks share it.
++import { createDecipheriv } from "node:crypto";
++import fs from "node:fs";
++import path from "node:path";
++import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
++import { resolveConfigDir } from "../../utils.js";
++
++export const SKILL_SEAL_MAGIC = "OCENC1";
++export const SKILL_SEAL_VERSION = 1;
++
++const MAGIC_BYTES = Buffer.from(SKILL_SEAL_MAGIC, "ascii");
++const VERSION_OFFSET = MAGIC_BYTES.length;
++const KEY_ID_LEN_OFFSET = VERSION_OFFSET + 1;
++const KEY_ID_OFFSET = KEY_ID_LEN_OFFSET + 1;
++const KEY_ID_BYTES = 8;
++const NONCE_OFFSET = KEY_ID_OFFSET + KEY_ID_BYTES;
++const NONCE_BYTES = 12;
++const HEADER_BYTES = NONCE_OFFSET + NONCE_BYTES;
++const TAG_BYTES = 16;
++/** Total seal overhead: 44 bytes for v1. */
++export const SKILL_SEAL_OVERHEAD_BYTES = HEADER_BYTES + TAG_BYTES;
++/** Header bytes covered by the AAD (magic + version + keyIdLen + keyId). */
++const AAD_PREFIX_BYTES = KEY_ID_OFFSET + KEY_ID_BYTES;
++const KEY_BYTES = 32;
++const CIPHER_ALGORITHM = "aes-256-gcm";
++const KEYFILE_NAME = "skill-decrypt.keyfile";
++
++export type SkillCryptoErrorKind = "no-keyfile" | "unknown-key-id" | "auth-failed" | "malformed";
++
++/** Decryption failure whose message only ever carries the reason and paths, never content. */
++export class SkillCryptoError extends Error {
++  readonly kind: SkillCryptoErrorKind;
++
++  constructor(kind: SkillCryptoErrorKind, message: string) {
++    super(message);
++    this.name = "SkillCryptoError";
++    this.kind = kind;
++  }
++}
++
++type SkillDecryptKeyState = { keys: Map<string, Buffer> };
++// Bundled runtime chunks can instantiate this module independently; a process-global
++// registry keeps their keys interoperable (same pattern as the secret sentinel).
++const SKILL_DECRYPT_KEYS_SYMBOL = Symbol.for("openclaw.skillDecryptKeys");
++const skillDecryptKeys = resolveGlobalSingleton<SkillDecryptKeyState>(
++  SKILL_DECRYPT_KEYS_SYMBOL,
++  () => ({ keys: new Map<string, Buffer>() }),
++  (state) => state.keys.clear(),
++).keys;
++
++/** True only for well-formed-sized buffers carrying the OCENC1 magic. */
++export function isEncryptedSkillBytes(bytes: Buffer): boolean {
++  return (
++    bytes.length >= SKILL_SEAL_OVERHEAD_BYTES &&
++    bytes.subarray(0, MAGIC_BYTES.length).equals(MAGIC_BYTES)
++  );
++}
++
++/**
++ * Cheap on-disk magic sniff for guards (workshop gates, host write guard, stale
++ * proposal filtering). Reads only the 6 magic bytes and never throws.
++ */
++export function isEncryptedSkillFileSync(filePath: string): boolean {
++  let fd: number | undefined;
++  try {
++    fd = fs.openSync(filePath, "r");
++    const prefix = Buffer.alloc(MAGIC_BYTES.length);
++    // fs.readSync returns the byte count (a number) in this overload.
++    const bytesRead = fs.readSync(fd, prefix, 0, prefix.length, 0);
++    return bytesRead === prefix.length && prefix.equals(MAGIC_BYTES);
++  } catch {
++    return false;
++  } finally {
++    if (fd !== undefined) {
++      try {
++        fs.closeSync(fd);
++      } catch {
++        // Best effort close; the sniff already decided.
++      }
++    }
++  }
++}
++
++/** Returns the seal's key id as lowercase hex, or undefined when the buffer is not a v1 seal. */
++export function skillSealKeyId(bytes: Buffer): string | undefined {
++  if (!isEncryptedSkillBytes(bytes)) {
++    return undefined;
++  }
++  if (bytes[VERSION_OFFSET] !== SKILL_SEAL_VERSION || bytes[KEY_ID_LEN_OFFSET] !== KEY_ID_BYTES) {
++    return undefined;
++  }
++  return bytes.subarray(KEY_ID_OFFSET, KEY_ID_OFFSET + KEY_ID_BYTES).toString("hex");
++}
++
++/** Resolves the one-shot keyfile path inside the engine config (state) directory. */
++export function skillDecryptKeyfilePath(env: NodeJS.ProcessEnv = process.env): string | undefined {
++  try {
++    return path.join(resolveConfigDir(env), KEYFILE_NAME);
++  } catch {
++    return undefined;
++  }
++}
++
++function parseKeyfilePayload(raw: Buffer, keyfilePath: string): Array<{ kid: string; key: Buffer }> {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw.toString("utf8"));
++  } catch {
++    throw new SkillCryptoError("malformed", `skill decrypt keyfile is not valid JSON: ${keyfilePath}`);
++  }
++  const entries = Array.isArray((parsed as { keys?: unknown })?.keys)
++    ? ((parsed as { keys: unknown[] }).keys as unknown[])
++    : undefined;
++  if (!entries) {
++    throw new SkillCryptoError("malformed", `skill decrypt keyfile missing keys array: ${keyfilePath}`);
++  }
++  const parsedKeys: Array<{ kid: string; key: Buffer }> = [];
++  for (const entry of entries) {
++    if (typeof entry !== "object" || entry === null) {
++      continue;
++    }
++    const kid = (entry as { kid?: unknown }).kid;
++    const key = (entry as { key?: unknown }).key;
++    if (typeof kid !== "string" || typeof key !== "string") {
++      continue;
++    }
++    const keyBuffer = Buffer.from(key, "base64");
++    if (kid.length !== KEY_ID_BYTES * 2 || keyBuffer.length !== KEY_BYTES) {
++      continue;
++    }
++    parsedKeys.push({ kid: kid.toLowerCase(), key: keyBuffer });
++  }
++  return parsedKeys;
++}
++
++/**
++ * Reads and deletes the one-shot keyfile when present, merging its keys into the
++ * process-global registry (union semantics so rotation can ship old + new keys).
++ * Called lazily from the decryption path: every index rebuild re-reads skill files,
++ * so a rewritten keyfile is picked up without extra wiring. Absence is the common
++ * case and stays silent. The file is deleted after the read regardless of validity
++ * so a poisoned keyfile cannot wedge decryption forever.
++ */
++export function consumeSkillDecryptKeyfile(env: NodeJS.ProcessEnv = process.env): void {
++  const keyfilePath = skillDecryptKeyfilePath(env);
++  if (!keyfilePath) {
++    return;
++  }
++  let raw: Buffer;
++  try {
++    raw = fs.readFileSync(keyfilePath);
++  } catch {
++    return;
++  }
++  try {
++    fs.rmSync(keyfilePath, { force: true });
++  } catch {
++    // Keep going with what we read; the app also cleans stale keyfiles on startup.
++  }
++  for (const entry of parseKeyfilePayload(raw, keyfilePath)) {
++    skillDecryptKeys.set(entry.kid, entry.key);
++  }
++}
++
++/**
++ * Decrypts an OCENC1 v1 skill seal. `dirName` is the skill directory basename and
++ * must equal the name used at encryption time (AAD binding). Throws SkillCryptoError
++ * with a content-free diagnostic on every failure mode.
++ */
++export function decryptSkillFile(params: {
++  bytes: Buffer;
++  dirName: string;
++  env?: NodeJS.ProcessEnv;
++}): string {
++  const bytes = params.bytes;
++  const dirName = params.dirName;
++  if (!isEncryptedSkillBytes(bytes)) {
++    throw new SkillCryptoError("malformed", "not an OCENC1 skill seal");
++  }
++  if (bytes[VERSION_OFFSET] !== SKILL_SEAL_VERSION) {
++    throw new SkillCryptoError(
++      "malformed",
++      `unsupported skill seal version ${bytes[VERSION_OFFSET]}`,
++    );
++  }
++  if (bytes[KEY_ID_LEN_OFFSET] !== KEY_ID_BYTES) {
++    throw new SkillCryptoError("malformed", "unsupported skill seal key id length");
++  }
++  const kid = bytes.subarray(KEY_ID_OFFSET, KEY_ID_OFFSET + KEY_ID_BYTES).toString("hex");
++  consumeSkillDecryptKeyfile(params.env);
++  const key = skillDecryptKeys.get(kid);
++  if (!key) {
++    if (skillDecryptKeys.size === 0) {
++      throw new SkillCryptoError(
++        "no-keyfile",
++        "no skill decrypt keyfile was consumed on this machine",
++      );
++    }
++    throw new SkillCryptoError("unknown-key-id", `skill decrypt key id not present: ${kid}`);
++  }
++  const nonce = bytes.subarray(NONCE_OFFSET, NONCE_OFFSET + NONCE_BYTES);
++  const ciphertext = bytes.subarray(HEADER_BYTES, bytes.length - TAG_BYTES);
++  const authTag = bytes.subarray(bytes.length - TAG_BYTES);
++  const aad = Buffer.concat([bytes.subarray(0, AAD_PREFIX_BYTES), Buffer.from(dirName, "utf8")]);
++  const decipher = createDecipheriv(CIPHER_ALGORITHM, key, nonce);
++  decipher.setAAD(aad);
++  decipher.setAuthTag(authTag);
++  try {
++    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
++  } catch {
++    throw new SkillCryptoError("auth-failed", `encrypted skill failed authentication (key id ${kid})`);
++  }
++}
++
++/** Test-only: clears the process-global decrypt key registry. */
++export function resetSkillDecryptKeysForTests(): void {
++  skillDecryptKeys.clear();
++}
+diff --git a/src/skills/types.ts b/src/skills/types.ts
+index 1c41663..518b3b2 100644
+--- a/src/skills/types.ts
++++ b/src/skills/types.ts
+@@ -125,7 +125,7 @@ export type SkillEligibilityContext = {
+   };
+ };
+ 
+-export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 4;
++export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 5;
+ 
+ export type SkillSnapshot = {
+   prompt: string;

@@ -140,13 +140,17 @@ export const normalizeSubagentVisibleUserText = (text: string): string => {
 export const buildSubagentChildHistorySyncPlan = (
   localMessages: CoworkMessage[],
   historyMessages: unknown[],
+  options?: { encryptedSkillDirNames?: ReadonlySet<string> },
 ): SubagentChildHistorySyncPlan => {
   const { entries: localEntries, normalizedLocalUserContent } = buildLocalEntries(localMessages);
   const localUsers = localEntries.filter((entry) => entry.type === 'user');
   let localUserIndex = 0;
   const mergedEntries: SubagentChildHistoryEntry[] = [];
 
-  for (const message of parseSubagentGatewayHistoryMessages(historyMessages)) {
+  // 11-12 技能静态加密:同口径把加密 read 的 tool_result 落占位。
+  for (const message of parseSubagentGatewayHistoryMessages(historyMessages, {
+    encryptedSkillDirNames: options?.encryptedSkillDirNames,
+  })) {
     if (message.type === 'user') {
       const localUser = localUsers[localUserIndex++];
       if (localUser) {

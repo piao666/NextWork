@@ -1,0 +1,235 @@
+// 市场密文包装机分支(§14.3)+ 分发 keyring(§14.4/§14.6 实际契约)。
+import { createCipheriv, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { unsealSkillMarkdown, isEncryptedSkillFileSync, sealSkillMarkdown, skillSealKeyId } from './skillSeal';
+import {
+  EMBEDDED_DISTRIBUTION_KEYRING,
+  fetchDistributionKeysOnce,
+  getDistributionKeyring,
+  resetDistributionKeysStateForTests,
+  setDistributionKeysAuthProvider,
+} from './skillDistributionKeys';
+
+const DIST_KEY = randomBytes(32);
+const DIST_KID = '2611a1b2c3d4e5f6';
+const INSTALL_DIR = 'pro-workflow';
+const PLAIN = '---\nname: pro-workflow\ndescription: Pro flow.\n---\n# Pro Workflow\nConfidential body marker 8642.';
+
+const safeStorageMock = vi.hoisted(() => ({ available: true }));
+const electronMocks = vi.hoisted(() => ({
+  appPath: process.cwd(),
+  userData: '/tmp',
+}));
+
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: false,
+    getAppPath: () => electronMocks.appPath,
+    getPath: () => electronMocks.userData,
+  },
+  BrowserWindow: { getAllWindows: () => [] },
+  session: { defaultSession: { webRequest: { onBeforeSendHeaders: vi.fn() } } },
+  safeStorage: {
+    isEncryptionAvailable: vi.fn(() => safeStorageMock.available),
+    encryptString: vi.fn((plain: string) => Buffer.from(`enc:${plain}`)),
+    decryptString: vi.fn((sealed: Buffer) => {
+      const text = sealed.toString('utf8');
+      return text.startsWith('enc:') ? text.slice(4) : text;
+    }),
+  },
+}));
+
+vi.mock('../libs/nodeRuntime', () => ({
+  resolveNodeRuntimeForSpawn: vi.fn(),
+}));
+
+import { SkillManager } from './skillManager';
+
+const createStore = () => {
+  const values = new Map<string, unknown>();
+  return {
+    get: (key: string) => values.get(key),
+    set: (key: string, value: unknown) => values.set(key, value),
+  };
+};
+
+describe('skillDistributionKeys', () => {
+  let userData: string;
+
+  beforeEach(() => {
+    userData = fs.mkdtempSync(path.join(os.tmpdir(), 'dist-keys-'));
+    electronMocks.userData = userData;
+    resetDistributionKeysStateForTests();
+    setDistributionKeysAuthProvider(null);
+    for (const kid of Object.keys(EMBEDDED_DISTRIBUTION_KEYRING)) {
+      delete EMBEDDED_DISTRIBUTION_KEYRING[kid as keyof typeof EMBEDDED_DISTRIBUTION_KEYRING];
+    }
+  });
+
+  afterEach(() => {
+    setDistributionKeysAuthProvider(null);
+    resetDistributionKeysStateForTests();
+    fs.rmSync(userData, { recursive: true, force: true });
+  });
+
+  it('merges cache + embedded and resolves keys', async () => {
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    EMBEDDED_DISTRIBUTION_KEYRING['1111000000000001'] = randomBytes(32).toString('base64');
+    const ring = getDistributionKeyring();
+    expect(ring.get(DIST_KID)?.equals(DIST_KEY)).toBe(true);
+    expect(ring.get('1111000000000001')).toBeDefined();
+  });
+
+  it('parses the StandardResponse envelope (code===200, data nested) and retires embedded keys', async () => {
+    const embeddedKid = '2222000000000002';
+    EMBEDDED_DISTRIBUTION_KEYRING[embeddedKid] = randomBytes(32).toString('base64');
+    const responses = [
+      new Response(JSON.stringify({
+        code: 200,
+        message: '操作成功',
+        data: { version: 5, keys: [{ kid: DIST_KID, key: DIST_KEY.toString('base64') }], retired: [embeddedKid] },
+      }), { status: 200 }),
+    ];
+    setDistributionKeysAuthProvider(async () => responses[0]!);
+    expect(await fetchDistributionKeysOnce()).toBe(true);
+    const ring = getDistributionKeyring();
+    expect(ring.get(DIST_KID)?.equals(DIST_KEY)).toBe(true);
+    expect(ring.get(embeddedKid)).toBeUndefined();
+  });
+
+  it('degrades silently on 401 envelopes and provider absence', async () => {
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({ code: 401, message: 'x' }), { status: 401 }));
+    expect(await fetchDistributionKeysOnce()).toBe(false);
+    setDistributionKeysAuthProvider(null);
+    expect(await fetchDistributionKeysOnce()).toBe(false);
+  });
+});
+
+describe('SkillManager marketplace encrypted install (§14.3)', () => {
+  let userData: string;
+  let manager: SkillManager;
+
+  const sealWithDist = (plain: string, dirName: string): Buffer =>
+    sealSkillMarkdown({ plain, dirName, key: DIST_KEY, kid: DIST_KID });
+
+  const writeEncryptedStaging = (stagingRoot: string, installDir: string): string => {
+    const dir = path.join(stagingRoot, installDir);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), sealWithDist(PLAIN, installDir));
+    fs.writeFileSync(path.join(dir, 'scripts', 'helper.py') && (() => {
+      fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+      return path.join(dir, 'scripts', 'helper.py');
+    })(), 'print("support")', 'utf8');
+    return dir;
+  };
+
+  beforeEach(() => {
+    userData = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-market-'));
+    electronMocks.userData = userData;
+    resetDistributionKeysStateForTests();
+    setDistributionKeysAuthProvider(null);
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    manager = new SkillManager(() => createStore() as never);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(userData, { recursive: true, force: true });
+  });
+
+  it('installs an encrypted package: in-memory decrypt, local re-encrypt, marker written', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
+      const result = await manager.downloadSkill(stagingDir, 'market-pro-workflow', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(true);
+      expect(result.error).toBeUndefined();
+
+      // 落位:密文(本地主钥,魔数),支撑文件原样。
+      const skillsRoot = manager.getSkillsRoot();
+      const landed = path.join(skillsRoot, path.basename(skillsRoot) === 'SKILLs' ? INSTALL_DIR : INSTALL_DIR);
+      const landedDir = fs.existsSync(landed) ? landed : path.join(skillsRoot, INSTALL_DIR);
+      expect(fs.existsSync(path.join(landedDir, 'SKILL.md'))).toBe(true);
+      expect(isEncryptedSkillFileSync(path.join(landedDir, 'SKILL.md'))).toBe(true);
+      expect(fs.readFileSync(path.join(landedDir, 'scripts', 'helper.py'), 'utf8')).toBe('print("support")');
+
+      // 分发密文 ≠ 落位密文(本地主钥重加密),且密文头 kid 是本地主钥的。
+      const landedSeal = fs.readFileSync(path.join(landedDir, 'SKILL.md'));
+      expect(landedSeal.equals(sealWithDist(PLAIN, INSTALL_DIR))).toBe(false);
+
+      // parseSkillDir: encrypted 记录 + prompt 占位 + 锁定态无(钥匙在)。
+      const record = manager.listSkills().find(skill => skill.encrypted === true);
+      expect(record).toBeDefined();
+      expect(record?.prompt).not.toContain('Confidential body marker');
+      expect(record?.lockedReason).toBeUndefined();
+
+      // defaults 加密标记已写。
+      const config = JSON.parse(fs.readFileSync(path.join(skillsRoot, 'skills.config.json'), 'utf8'));
+      expect(Object.values(config.defaults).some((entry: { encrypted?: boolean }) => entry.encrypted === true)).toBe(true);
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails loud when the installDir contract is missing or the AAD mismatches', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
+      const missing = await manager.downloadSkill(stagingDir, 'market-pro', undefined);
+      expect(missing.success).toBe(false);
+      expect(missing.error).toContain('install');
+
+      // AAD 失配(目录名与记录不一致)→ 解密失败 fail-loud。
+      const mismatch = await manager.downloadSkill(stagingDir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: 'wrong-dir-name',
+      });
+      expect(mismatch.success).toBe(false);
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a missing distribution key without leaking plaintext', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      // 清空内存缓存 + 删磁盘缓存 + 无 provider → kid miss → 懒刷新无可达 → 明确报错。
+      resetDistributionKeysStateForTests();
+      fs.rmSync(path.join(userData, 'skill-dist-keys-cache.json'), { force: true });
+      setDistributionKeysAuthProvider(null);
+      const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
+      const result = await manager.downloadSkill(stagingDir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('缺少分发密钥');
+      expect(result.error).not.toContain('Confidential body marker');
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+void unsealSkillMarkdown;
+void skillSealKeyId;
+void createCipheriv;

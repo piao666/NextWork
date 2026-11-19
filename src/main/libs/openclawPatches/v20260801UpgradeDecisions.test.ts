@@ -248,6 +248,15 @@ const RETAINED_PATCHES = [
   // workspace-skill-loader.ts 的 pre-image 已含 zz-openclaw-skill-sidecar-metadata
   // 的改动，须排其后 —— `zzz-` 前缀落位。
   'zzz-openclaw-skill-source-record-cache-20261110.patch',
+  // 2026-11-12（技能静态加密+运行时内存解密，方案 docs/1111）：三个互无文件交集的
+  // 补丁族——decrypt（loader 唯一读入点解密挂 readContent/encrypted + read wrapper
+  // 虚拟供给与 realpath/大小写别名归一 + keyfile 路径硬拒 + 目录格式版本 5）、
+  // guard（writeHostFile 写守卫防模型写坏密文 + 目录保密条款与 <encrypted> 行）、
+  // workshop-exclusion（工坊三道闸 G1/G2/G3 + 存量提案过滤 + 沙箱 S1 剔除）。
+  // 全部落零叠层文件（11 个目标文件 126 补丁 diff 头复核）。
+  'zz-openclaw-encrypted-skill-decrypt.patch',
+  'zz-openclaw-encrypted-skill-guard.patch',
+  'zz-openclaw-encrypted-skill-workshop-exclusion.patch',
   // 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，用户拍板「治本」）：补跑轮
   // 模型 exec 探测本地 web-search Bridge Server，把回环 URL 与 404 文案填进
   // 模板字段投给外部 IM 收件人——收件人永远打不开发送方本机。投递归一化层

@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+// Skill marketplace encryption tool — OCENC1 v1 sealer (producer side).
+// Spec: docs/1111-技能静态加密与运行时内存解密-设计方案.md §3/§14.
+//
+//   node scripts/skill-encrypt/encrypt-skill.mjs encrypt \
+//     --dir ./my-skill/ --aad-name my-skill --kid 2611a1b2 \
+//     --key-file ~/.skill-dist-keys/2611a1b2.key --out ./my-skill-encrypted/
+//   node scripts/skill-encrypt/encrypt-skill.mjs verify  --dir ./my-skill-encrypted/
+//   node scripts/skill-encrypt/encrypt-skill.mjs selftest
+//
+// AAD contract (three-way, hard): --aad-name == marketplace DB install dir name
+// == app materialized directory name. Any mismatch fails GCM at install time.
+// Key file accepts 32 raw bytes, 64 hex chars, or base64 of 32 bytes.
+
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const MAGIC = Buffer.from("OCENC1", "ascii");
+const VERSION = 1;
+const KEY_ID_BYTES = 8;
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+const KEY_BYTES = 32;
+
+function fail(message) {
+  console.error(`[skill-encrypt] ${message}`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith("--")) continue;
+    const key = token.slice(2);
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith("--")) {
+      args[key] = "true";
+    } else {
+      args[key] = value;
+      i += 1;
+    }
+  }
+  return args;
+}
+
+function isSeal(bytes) {
+  return bytes.length >= MAGIC.length + 1 + 1 + KEY_ID_BYTES + NONCE_BYTES + TAG_BYTES &&
+    bytes.subarray(0, MAGIC.length).equals(MAGIC);
+}
+
+function loadKey(keyFile) {
+  let raw;
+  try {
+    raw = fs.readFileSync(keyFile);
+  } catch (error) {
+    fail(`cannot read key file ${keyFile}: ${error.message}`);
+  }
+  if (raw.length === KEY_BYTES) return raw;
+  const asText = raw.toString("utf8").trim();
+  if (/^[0-9a-fA-F]{64}$/.test(asText)) return Buffer.from(asText, "hex");
+  const decoded = Buffer.from(asText, "base64");
+  if (decoded.length === KEY_BYTES) return decoded;
+  fail(`key file must hold 32 raw bytes, 64 hex chars, or base64 of 32 bytes (got ${raw.length} bytes)`);
+}
+
+function validateKid(kid) {
+  if (!/^[0-9a-fA-F]{16}$/.test(kid)) {
+    fail(`--kid must be 16 hex characters (8 bytes); got "${kid}"`);
+  }
+  return kid.toLowerCase();
+}
+
+function seal(plain, dirName, key, kid) {
+  const keyId = Buffer.from(kid, "hex");
+  const header = Buffer.concat([MAGIC, Buffer.from([VERSION, keyId.length]), keyId]);
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(Buffer.concat([header, Buffer.from(dirName, "utf8")]));
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
+}
+
+function openSeal(sealed, dirName, key) {
+  const keyId = sealed.subarray(MAGIC.length + 2, MAGIC.length + 2 + KEY_ID_BYTES);
+  const header = sealed.subarray(0, MAGIC.length + 2 + KEY_ID_BYTES);
+  const nonce = sealed.subarray(header.length, header.length + NONCE_BYTES);
+  const authTag = sealed.subarray(sealed.length - TAG_BYTES);
+  const ciphertext = sealed.subarray(header.length + NONCE_BYTES, sealed.length - TAG_BYTES);
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+  decipher.setAAD(Buffer.concat([header, Buffer.from(dirName, "utf8")]));
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+}
+
+function copyTreeExceptSkillMd(srcDir, outDir) {
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name === "SKILL.md") continue;
+    const src = path.join(srcDir, entry.name);
+    const dest = path.join(outDir, entry.name);
+    if (entry.isDirectory()) {
+      fs.cpSync(src, dest, { recursive: true });
+    } else {
+      fs.copyFileSync(src, dest);
+    }
+  }
+}
+
+function cmdEncrypt(args) {
+  const dir = args.dir;
+  const out = args.out;
+  if (!dir || !out) fail("encrypt requires --dir and --out");
+  const kid = validateKid(args.kid || "");
+  const key = loadKey(args.keyfile || args["key-file"] || "");
+  const dirName = args["aad-name"] || path.basename(path.resolve(dir));
+  const skillFile = path.join(dir, "SKILL.md");
+  if (!fs.existsSync(skillFile)) fail(`SKILL.md not found under ${dir}`);
+  const plain = fs.readFileSync(skillFile);
+  if (plain.length === 0) fail("SKILL.md is empty");
+  if (isSeal(plain)) fail(`${skillFile} is already an OCENC1 seal`);
+  const sealed = seal(plain, dirName, key, kid);
+  copyTreeExceptSkillMd(dir, out);
+  fs.writeFileSync(path.join(out, "SKILL.md"), sealed);
+  const aadNote = dirName === path.basename(path.resolve(dir))
+    ? `derived from --dir basename`
+    : `from --aad-name (differs from dir basename — confirm the marketplace record!)`;
+  console.log(`[skill-encrypt] sealed SKILL.md`);
+  console.log(`  kid:        ${kid}`);
+  console.log(`  aad name:   ${dirName} (${aadNote})`);
+  console.log(`  plain:      ${plain.length} bytes`);
+  console.log(`  sealed:     ${sealed.length} bytes (+${sealed.length - plain.length} overhead)`);
+  console.log(`  output:     ${out}`);
+  console.log(`[skill-encrypt] three-way contract: this aad name == DB install dir name == app materialized dir name`);
+}
+
+function cmdVerify(args) {
+  const dir = args.dir;
+  if (!dir) fail("verify requires --dir");
+  const skillFile = path.join(dir, "SKILL.md");
+  if (!fs.existsSync(skillFile)) fail(`SKILL.md not found under ${dir}`);
+  const sealed = fs.readFileSync(skillFile);
+  if (!isSeal(sealed)) fail(`${skillFile} is not an OCENC1 v1 seal (or is truncated)`);
+  const version = sealed[6];
+  const keyIdLen = sealed[7];
+  const kid = sealed.subarray(8, 8 + KEY_ID_BYTES).toString("hex");
+  const ciphertextBytes = sealed.length - (28 + TAG_BYTES);
+  if (version !== VERSION) fail(`unsupported seal version ${version}`);
+  if (keyIdLen !== KEY_ID_BYTES) fail(`unsupported key id length ${keyIdLen}`);
+  console.log(`[skill-encrypt] OK: OCENC1 v1 seal`);
+  console.log(`  kid:        ${kid}`);
+  console.log(`  ciphertext: ${ciphertextBytes} bytes (plain was ${ciphertextBytes})`);
+  console.log(`  reminder:   DB record needs encrypted=true, key_id=${kid}, install dir name = AAD name`);
+}
+
+function cmdSelftest() {
+  const key = randomBytes(KEY_BYTES);
+  const kid = "2611a1b2c3d4e5f6";
+  const dirName = "selftest-skill";
+  const plain = "---\nname: selftest\ndescription: Roundtrip.\n---\n# Selftest\nbody";
+  const sealed = seal(Buffer.from(plain, "utf8"), dirName, key, kid);
+  if (!isSeal(sealed)) fail("selftest: seal not recognized");
+  const roundtrip = openSeal(sealed, dirName, key);
+  if (roundtrip !== plain) fail("selftest: roundtrip mismatch");
+  let wrongAadRejected = false;
+  try {
+    openSeal(sealed, "renamed", key);
+  } catch {
+    wrongAadRejected = true;
+  }
+  if (!wrongAadRejected) fail("selftest: wrong AAD was accepted");
+  console.log("[skill-encrypt] selftest OK: seal roundtrip + AAD binding + format recognition");
+}
+
+const [command, ...rest] = process.argv.slice(2);
+const args = parseArgs(rest);
+switch (command) {
+  case "encrypt":
+    cmdEncrypt(args);
+    break;
+  case "verify":
+    cmdVerify(args);
+    break;
+  case "selftest":
+    cmdSelftest();
+    break;
+  default:
+    fail(`unknown or missing command "${command ?? ""}" — use encrypt | verify | selftest`);
+}

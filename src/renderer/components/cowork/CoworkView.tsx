@@ -34,7 +34,7 @@ import {
   writeSessionModelMode,
 } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
-import { skillService } from '../../services/skill';
+import { buildMarketEncryptedMeta, skillService } from '../../services/skill';
 import { RootState, store } from '../../store';
 import {
   selectCoworkConfig,
@@ -350,7 +350,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         setBrandSkillsDownloading(prev => new Set(prev).add(skillConfig.id));
         // 第二个参数是市场条目 id：主进程据此写「市场 id → 落地 key」绑定，
         // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
-        skillService.downloadSkill(marketSkill.url, marketSkill.id)
+        // 11-12：加密技能带市场元数据（installDir 是 AAD 契约输入）。
+        skillService.downloadSkill(marketSkill.url, marketSkill.id, buildMarketEncryptedMeta(marketSkill))
           .then(async (downloadResult) => {
             if (downloadResult.success) {
               if (downloadResult.pendingInstallId) {
@@ -1575,7 +1576,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       throw new Error('Skill install source not found: ' + skillId);
     }
 
-    const downloadResult = await skillService.downloadSkill(installSource, marketplaceId);
+    const downloadResult = await skillService.downloadSkill(
+      installSource,
+      marketplaceId,
+      marketplaceSkill ? buildMarketEncryptedMeta(marketplaceSkill) : undefined,
+    );
     if (!downloadResult.success) {
       throw new Error(downloadResult.error || ('Failed to download skill: ' + skillId));
     }

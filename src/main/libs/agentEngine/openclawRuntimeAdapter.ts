@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'crypto';
 import { app, BrowserWindow, net } from 'electron';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 import {
@@ -849,6 +850,37 @@ export function isGeneratedSkillCatalogRead(toolName: string, args: unknown): bo
 
 const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 
+// —— 11-12 技能静态加密:运行步骤的加密技能 read 结果遮蔽(设计 §13.2) ——
+// 引擎把明文整篇供给模型(功能不受影响);应用侧在 adapter 落库前把结果替换为
+// 占位,渲染层/导出/诊断包(app 消息)自动跟随。判据与占位文案见共享模块
+// encryptedSkillMasking.ts(子代理解析器同用)。
+import {
+  ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
+  isEncryptedSkillRead,
+} from './encryptedSkillMasking';
+
+const collectEncryptedSkillReadIds = (
+  messages: unknown[],
+  encryptedDirNames: ReadonlySet<string>,
+): Set<string> => {
+  const ids = new Set<string>();
+  if (encryptedDirNames.size === 0) return ids;
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    const candidates = Array.isArray(message.content) ? message.content : [message];
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      const toolCallId = getHistoryToolCallId(candidate);
+      if (toolCallId && isEncryptedSkillRead(
+        getHistoryToolName(candidate),
+        getHistoryToolArguments(candidate),
+        encryptedDirNames,
+      )) ids.add(toolCallId);
+    }
+  }
+  return ids;
+};
+
 /**
  * 改造 1a（2026-10-02）· 技能路由给意图分类器让路。
  *
@@ -1029,6 +1061,8 @@ type OpenClawRuntimeAdapterOptions = {
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
   getSkillCatalogEntryCount?: () => number;
   getSkillCatalogSkillKeys?: () => string[];
+  /** 11-12 技能静态加密:加密技能的目录名集合(步骤遮蔽判据,注入自 main.ts)。 */
+  getEncryptedSkillDirNames?: () => string[];
   getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
   /** Phase 4 只读期（2026-10-03）：本轮 enabled 的插件索引，喂给意图分类器。
    *  与 getEnabledSkillIndex 同为**同步**取数（每轮 runTurn 里没有 await 的机会），
@@ -1593,6 +1627,8 @@ type ActiveTurn = {
   contextMaintenanceToolCallIds: Set<string>;
   /** Generated catalog reads remain model-visible but never enter the user transcript. */
   generatedSkillCatalogReadToolCallIds: Set<string>;
+  /** 11-12 技能静态加密:已登记的加密技能 read 调用(结果内容落库前替换为占位)。 */
+  encryptedSkillReadToolCallIds: Set<string>;
   planModeSuppressedToolCallIds: Set<string>;
   stopRequested: boolean;
   /** Thinking message state — separate from main assistant message. */
@@ -4559,6 +4595,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly store: CoworkStore;
   private readonly engineManager: OpenClawEngineManager;
   private readonly options: OpenClawRuntimeAdapterOptions;
+  /** 11-12 技能静态加密:加密技能目录名(轮内刷新,工具事件期的遮蔽判据)。 */
+  private encryptedSkillDirNames: ReadonlySet<string> = new Set();
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly pendingGoalContinuations = new Map<string, PendingGoalContinuation>();
   private readonly sessionIdBySessionKey = new Map<string, string>();
@@ -6532,10 +6570,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // 引擎 task 终态收口 → 物化子会话 finalize（与 tryMarkTerminalFromSessionKey
         // 成功后的 finalizePassive 同一条收尾链，见 SubagentTracker.onTaskEvent 注释）。
         (sessionKey, status) => this.subagentSessionMaterializer.finalizePassive(sessionKey, status),
+        // 11-12 技能静态加密：加密技能目录名（子代理历史 tool_result 遮蔽判据）。
+        () => this.encryptedSkillDirNames,
       );
     } else {
       // Fallback: create a no-op tracker (should not happen in production)
-      this.subagentTracker = new SubagentTracker(null as unknown as SubagentRunStore, null, () => this.gatewayClient);
+      this.subagentTracker = new SubagentTracker(
+        null as unknown as SubagentRunStore,
+        null,
+        () => this.gatewayClient,
+        undefined,
+        undefined,
+        () => this.encryptedSkillDirNames,
+      );
     }
   }
 
@@ -10564,6 +10611,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         console.warn('[SkillCatalog] Failed to read catalog skill keys.', error);
       }
     }
+    // 11-12 技能静态加密:轮内缓存加密技能目录名(步骤遮蔽判据,skills:changed 由
+    // 注入方失效——这里每轮取一次,工具事件期零额外 IO)。同源的键名集合喂给
+    // 轮级能力提示(§13.3 层 2 的正文+密钥双保密规则,条件注入)。
+    let encryptedSkillKeys: string[] = [];
+    if (this.options.getEncryptedSkillDirNames) {
+      try {
+        const dirNames = this.options.getEncryptedSkillDirNames();
+        this.encryptedSkillDirNames = new Set(dirNames);
+        encryptedSkillKeys = dirNames;
+      } catch (error) {
+        console.warn('[SkillEncryption] Failed to read encrypted skill dir names.', error);
+      }
+    }
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
       && sessionHasProposedPlan(session.messages);
@@ -10580,6 +10640,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillIds: turnSkillIds,
       routedPlugins,
       skillCatalogSkillKeys,
+      encryptedSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
       skillCatalogIndexPath: path.join(
@@ -10739,6 +10800,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       contextMaintenanceToolCallIds: new Set(),
       planModeSuppressedToolCallIds: new Set(),
       generatedSkillCatalogReadToolCallIds: new Set(),
+      encryptedSkillReadToolCallIds: new Set(),
       startedAtMs: Date.now(),
       firstResponseTiming,
       stopRequested: false,
@@ -12462,6 +12524,12 @@ this.logAssistantModelLabel(
     collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
       turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
     ));
+    // 11-12: 历史里的加密技能 read 从 tool_use args 重新推导(不依赖 phase-start 的
+    // 内存登记——重连丢 start 也能判),回灌结果按占位写入。
+    const encryptedSkillReadIds = collectEncryptedSkillReadIds(historyMessages, this.encryptedSkillDirNames);
+    encryptedSkillReadIds.forEach(toolCallId => (
+      (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId)
+    ));
     this.syncVisibleToolUsesFromHistory(sessionId, turn, historyMessages);
     this.syncBackfillableToolsFromHistory(sessionId, turn, historyMessages);
 
@@ -12476,8 +12544,11 @@ this.logAssistantModelLabel(
       const msgToolCallId = getHistoryToolCallId(msg);
       if (!msgToolCallId) continue;
       if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
+      // 11-12: 加密技能 read 的回灌不落明文——占位 + 长度门槛比较跳过。
+      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(msgToolCallId);
 
-      const text = extractMessageText(msg);
+      const rawText = extractMessageText(msg);
+      const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       if (!text.trim()) continue;
 
       const existingResultMsgId = turn.toolResultMessageIdByToolCallId.get(msgToolCallId);
@@ -12504,6 +12575,7 @@ this.logAssistantModelLabel(
         isError,
         isStreaming: false,
         isFinal: true,
+        ...(isEncryptedSkillResult ? { isEncryptedSkillContent: true } : {}),
       };
 
       if (existingResultMsgId) {
@@ -12738,6 +12810,11 @@ this.logAssistantModelLabel(
     collectGeneratedSkillCatalogReadIds(messages).forEach(toolCallId => (
       turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
     ));
+    // 11-12: 增量回灌同样从 tool_use args 重新推导加密 read id,结果只写占位。
+    const encryptedSkillReadIds = collectEncryptedSkillReadIds(messages, this.encryptedSkillDirNames);
+    encryptedSkillReadIds.forEach(toolCallId => (
+      (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId)
+    ));
     this.thinkingController.reconcile(
       sessionId,
       turn,
@@ -12754,7 +12831,9 @@ this.logAssistantModelLabel(
       if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
         || (role !== 'toolResult' && role !== 'tool')) continue;
 
-      const text = extractMessageText(message);
+      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(toolCallId);
+      const rawText = extractMessageText(message);
+      const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
       const previousText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
       if (!text.trim() || text.length <= previousText.length || !resultMessageId) continue;
@@ -12767,6 +12846,7 @@ this.logAssistantModelLabel(
           isError: Boolean(message.isError),
           isStreaming: false,
           isFinal: true,
+          ...(isEncryptedSkillResult ? { isEncryptedSkillContent: true } : {}),
         },
       });
       turn.toolResultTextByToolCallId.set(toolCallId, text);
@@ -18009,6 +18089,13 @@ this.logAssistantModelLabel(
       return;
     }
     if (turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)) return;
+    // 11-12 技能静态加密:登记加密技能 read(与 catalog 整吞不同——tool_use 行照常
+    // 展示,只有结果内容在落库前替换为占位;模型上下文不受影响,引擎双流)。
+    // 防御式访问:测试直接构造 ActiveTurn 字面量,不带该字段时语义=不遮蔽。
+    if (phase === 'start' && isEncryptedSkillRead(toolNameRaw, data.args, this.encryptedSkillDirNames)) {
+      (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+    }
+    const encryptedSkillRead = Boolean(toolCallId && turn.encryptedSkillReadToolCallIds?.has(toolCallId));
     logThinkingDiagnostic(
       'tool-event',
       `sessionId=${sessionId}`,
@@ -18153,6 +18240,36 @@ this.logAssistantModelLabel(
     }
 
     if (phase === 'update') {
+      if (encryptedSkillRead) {
+        // 11-12: 加密技能 read 的流式分片一次性落占位,明文分片不进 store/IPC。
+        const updateMetadata = {
+          toolResult: ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
+          toolUseId: toolCallId,
+          isError: false,
+          isStreaming: false,
+          isFinal: false,
+          isEncryptedSkillContent: true,
+        };
+        const existingResultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
+        if (!existingResultMessageId) {
+          const resultMessage = this.store.addMessage(sessionId, {
+            type: 'tool_result',
+            content: ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
+            metadata: updateMetadata,
+          });
+          turn.toolResultMessageIdByToolCallId.set(toolCallId, resultMessage.id);
+          turn.toolResultTextByToolCallId.set(toolCallId, ENCRYPTED_SKILL_RESULT_PLACEHOLDER);
+          this.emit('message', sessionId, resultMessage);
+        } else {
+          this.store.updateMessage(sessionId, existingResultMessageId, {
+            content: ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
+            metadata: updateMetadata,
+          });
+          turn.toolResultTextByToolCallId.set(toolCallId, ENCRYPTED_SKILL_RESULT_PLACEHOLDER);
+          this.emit('messageUpdate', sessionId, existingResultMessageId, ENCRYPTED_SKILL_RESULT_PLACEHOLDER, updateMetadata);
+        }
+        return;
+      }
       const incoming = extractToolText(data.partialResult);
       const updateDetails = resolveMediaStatusToolDetails(
         turn,
@@ -18206,7 +18323,7 @@ this.logAssistantModelLabel(
     }
 
     if (phase === 'result') {
-      const incoming = extractToolText(data.result);
+      const incoming = encryptedSkillRead ? '' : extractToolText(data.result);
       const toolDetails = resolveMediaStatusToolDetails(
         turn,
         toolCallId,
@@ -18218,7 +18335,11 @@ this.logAssistantModelLabel(
       );
       const previous = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
       const isError = resolveToolEventIsError(data);
-      const finalContent = incoming.trim() ? incoming : previous;
+      // 11-12: 加密技能 read 的终态内容 = 占位(引擎照常把明文供给模型;
+      // app 库/IPC/导出/诊断只留占位)。recordToolFailure 同口径防明文入失败统计。
+      const finalContent = encryptedSkillRead
+        ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER
+        : (incoming.trim() ? incoming : previous);
       if (isOpenClawToolLoopBlockedResultText(finalContent)) {
         turn.toolLoopBlockReason = finalContent.trim().slice(0, 400);
       }
@@ -18242,6 +18363,7 @@ this.logAssistantModelLabel(
         isError,
         isStreaming: false,
         isFinal: true,
+        ...(encryptedSkillRead ? { isEncryptedSkillContent: true } : {}),
         ...(toolDetails ? { toolResultDetails: toolDetails } : {}),
       };
 
@@ -22421,7 +22543,9 @@ this.logAssistantModelLabel(
       const session = this.store.getSession(sessionId);
       if (!session) return;
 
-      const plan = buildSubagentChildHistorySyncPlan(session.messages, history.messages);
+      const plan = buildSubagentChildHistorySyncPlan(session.messages, history.messages, {
+        encryptedSkillDirNames: this.encryptedSkillDirNames,
+      });
       if (plan.entriesToStore.length === 0) {
         this.channelSyncCursor.set(sessionId, 0);
         return;
@@ -24020,6 +24144,7 @@ this.logAssistantModelLabel(
       turnToken,
       planMode: false,
       knownRunIds: new Set(runId ? [runId] : [turnRunId]),
+      encryptedSkillReadToolCallIds: new Set(),
       assistantMessageId: null,
       committedAssistantText: '',
       currentAssistantSegmentText: '',

@@ -684,6 +684,7 @@ import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
 import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
+import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -5333,6 +5334,12 @@ const getCoworkEngineRouter = () => {
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
+          // 11-12 技能静态加密:加密技能目录名(运行步骤 read 结果遮蔽判据;
+          // listSkills 走技能目录扫描+解密读,加密记录的 skillPath 目录名即判据)。
+          getEncryptedSkillDirNames: () => getSkillManager()
+            .listSkills()
+            .filter(skill => skill.encrypted === true)
+            .map(skill => path.basename(path.dirname(skill.skillPath))),
         },
         new SubagentRunStore(getStore().getDatabase()),
         new SubagentMessageStore(getStore().getDatabase()),
@@ -8072,6 +8079,11 @@ if (!gotTheLock) {
 
   const fetchWithAuth = (url: string, options?: RequestInit): Promise<Response> =>
     authSessionManager.fetchWithAuth(url, options);
+
+  // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
+  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys(与 /api/library
+  // 同一套 TokenAuthenticator)。失败静默退化,永不阻塞明文技能。
+  setDistributionKeysAuthProvider(fetchWithAuth);
 
   getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
     fetchWithAuth,
@@ -11802,6 +11814,11 @@ if (!gotTheLock) {
   registerSkillHandlers({
     getSkillManager,
     getSkillStoreUrl,
+    // 11-12 技能加密列表过滤:登录态带 token 调技能市场列表,服务端据此过滤加密
+    // 技能(未授权用户看不到);未登录返回空串(不带 Authorization,服务端静默
+    // 返回仅明文技能,不报错——服务端对接文档 2026-11-13 上线口径)。
+    getAuthorizationToken: () => getAuthTokens()?.accessToken?.trim() ?? '',
+    getOpenClawRuntimeRoot: () => getOpenClawEngineManager().getRuntimeRoot(),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
   });
 
@@ -20872,6 +20889,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       await manager.syncBundledSkillsToUserData();
       await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
       manager.syncSkillCatalogFromLocalSkills();
+      // 11-12 技能静态加密 W2(终检 §13.4/§4.5):标记加密但磁盘仍是明文的技能
+      // 原地加密兜底——覆盖存量首次标记迁移与模型 write 破坏密文后的自愈
+      //(bundled 环指纹失配已自愈,这里兜 marketplace/导入技能);加密前主钥必在。
+      const migration = manager.migrateMarkedEncryptedSkills();
+      if (migration.sealed.length > 0 || migration.failed.length > 0) {
+        console.log('[Main] initApp: encrypted skill migration done: sealed=%j failed=%j',
+          migration.sealed, migration.failed);
+      }
       console.log('[Main] initApp: canonical skill materialization done');
     } catch (error) {
       console.error('[Main] initApp: canonical skill materialization failed:', error);

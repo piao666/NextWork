@@ -111,6 +111,8 @@ export class SubagentTracker {
      * 成功后的 finalizePassive 同一条收尾链。可选：测试桩 / 无 store 降级可不传。
      */
     private readonly onChildSessionFinalized?: (sessionKey: string, status: 'done' | 'error') => void,
+    /** 11-12 技能静态加密:加密技能目录名(子代理历史 tool_result 遮蔽判据)。 */
+    private readonly getEncryptedSkillDirNames?: () => ReadonlySet<string>,
   ) {}
 
   // ── Event hooks (called by adapter at key points) ──────────────────────
@@ -984,6 +986,15 @@ export class SubagentTracker {
     }
   }
 
+  private resolveEncryptedSkillDirNames(): ReadonlySet<string> {
+    if (!this.getEncryptedSkillDirNames) return new Set<string>();
+    try {
+      return this.getEncryptedSkillDirNames();
+    } catch {
+      return new Set<string>();
+    }
+  }
+
   private async fetchSubagentHistory(
     sessionKey: string,
     runId: string,
@@ -1004,7 +1015,9 @@ export class SubagentTracker {
 
       console.log('[SubagentTracker] fetchSubagentHistory: got', history.messages.length, 'raw messages for key:', sessionKey);
 
-      const messages = parseSubagentGatewayHistoryMessages(history.messages);
+      const messages = parseSubagentGatewayHistoryMessages(history.messages, {
+        encryptedSkillDirNames: this.resolveEncryptedSkillDirNames(),
+      });
 
       // Cache locally
       this.subagentMessages.set(runId, messages);

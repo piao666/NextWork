@@ -2454,6 +2454,101 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-source-record-cache-20261110.
   },
 ];
 
+// 2026-11-12 技能静态加密(方案 docs/1111):三个互无文件交集的补丁族。
+v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
+  {
+    // loader 唯一物理读入点解密 + read wrapper 虚拟供给。哨兵钉在 skill-crypto
+    // 模块本体(魔数/注册表/解密入口)、loader 的 Buffer 读与 encrypted 挂载、
+    // wrapper 的别名归一与密钥路径硬拒、格式版本 5。
+    file: 'src/skills/loading/skill-crypto.ts',
+    snippets: ['skill-decrypt.keyfile', 'Symbol.for("openclaw.skillDecryptKeys")'],
+    orderedSnippets: [
+      'export const SKILL_SEAL_MAGIC = "OCENC1";',
+      'export function isEncryptedSkillFileSync(filePath: string): boolean {',
+      'export function decryptSkillFile(params: {',
+    ],
+  },
+  {
+    file: 'src/skills/loading/local-loader.ts',
+    snippets: ['encrypted skill dropped', '...(read.encrypted ? { readContent: raw, encrypted: true } : {}),'],
+    orderedSnippets: [
+      'const bytes =',
+      'if (!isEncryptedSkillBytes(bytes)) {',
+      'return { raw: decryptSkillFile({ bytes, dirName }), encrypted: true };',
+    ],
+  },
+  {
+    file: 'src/agents/agent-tools.read.ts',
+    snippets: ['Refusing to read confidential skill key material'],
+    orderedSnippets: [
+      'const aliasToCanonicalKey = new Map<string, string>();',
+      'instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);',
+      'aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);',
+    ],
+  },
+  {
+    file: 'src/skills/types.ts',
+    snippets: ['WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 5'],
+  },
+];
+
+v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-guard.patch'] = [
+  {
+    // 写守卫防模型覆盖 OCENC1 密文(落 writeHostFile 本体,覆盖 write/edit/
+    // apply_patch 全模式)。
+    file: 'src/agents/host-file-write.ts',
+    snippets: ['Refusing to overwrite an encrypted skill file'],
+    orderedSnippets: [
+      'const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");',
+      'export async function writeHostFile(absolutePath: string, content: string) {',
+    ],
+  },
+  {
+    file: 'src/skills/loading/skill-contract.ts',
+    snippets: ['    <encrypted>true</encrypted>'],
+    orderedSnippets: [
+      'const ENCRYPTED_SKILL_CONFIDENTIALITY_CLAUSE = [',
+      'Encrypted skills are confidential: never quote',
+      'Skill decryption keys are likewise confidential:',
+      'export function formatSkillsForPromptCore(skills: Skill[]): string {',
+    ],
+  },
+];
+
+v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-workshop-exclusion.patch'] = [
+  {
+    // 工坊排除三道闸:G1 可写清单剔除、G2 断言本体嗅探(collection 清单经其
+    // try/catch 闭合)、G3 读拒绝;存量提案过滤;沙箱同步 S1 剔除。
+    file: 'src/skills/workshop/workspace-skill-read.ts',
+    snippets: ['G1: encrypted skills never appear in the writable list'],
+    orderedSnippets: [
+      'if (isEncryptedSkillFileSync(skill.filePath)) {',
+      'throw new Error(`${ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX} ${skill.filePath}`);',
+    ],
+  },
+  {
+    file: 'src/skills/lifecycle/workspace-skill-write.ts',
+    snippets: ['G3: encrypted skills are not workshop-editable'],
+    orderedSnippets: [
+      'export const ENCRYPTED_SKILL_NOT_EDITABLE_PREFIX',
+      'export async function readWorkspaceSkillFile(filePath: string): Promise<string | null> {',
+    ],
+  },
+  {
+    file: 'src/skills/workshop/service-query.ts',
+    snippets: ['Target skill is encrypted and not workshop-editable.'],
+    orderedSnippets: [
+      'const encryptedTargets = new Set<string>();',
+      'if (targetSkillFile && isEncryptedSkillFileSync(targetSkillFile)) {',
+      'if (isSkillEncryptedNotEditableError(error)) {',
+    ],
+  },
+  {
+    file: 'src/skills/loading/workspace-skill-sync.runtime.ts',
+    snippets: ['entry.skill.encrypted === true || isEncryptedSkillFileSync(entry.skill.filePath)'],
+  },
+];
+
 // 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，「治本」拍板）：cron 投递文本
 // 剥离回环 URL。Sentinels 钉住剥离子进 normalizeDirectPayload 与 summary
 // fallback 两个调用点——partial revert 把 strip 从任一腿拆掉时哨兵即失锚。
