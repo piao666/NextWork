@@ -56,6 +56,13 @@ export function buildSkillHistoryScanPrompt(params: {
   sessions: readonly SkillHistoryScanPromptSession[];
   /** 本机可写的 workspace 技能（唯一合法的 action=update 目标）。 */
   writableSkills?: readonly SkillHistoryScanWritableSkill[];
+  /**
+   * 1119（评测闭环 §4 软注入）：前置 8 维静态评分产出的短板提示（renderShortboardsSection
+   * 的输出）。空串/未传 = 整段省略，行为与改动前一致。位置：Skill attribution 段
+   * 之后、操作约束段之前（算法文档指定「Thinking chain analysis 之后」——
+   * 对应本 prompt 的 attribution 段，段名差异已映射）。
+   */
+  shortboardsSection?: string;
 }): string {
   const evidence = params.sessions
     .map((session, index) =>
@@ -111,6 +118,7 @@ export function buildSkillHistoryScanPrompt(params: {
 - Reading a skill and then abandoning it is not defect evidence, unless the trajectory shows the agent got stuck while following it.
 - Proposal evidence must name the skill that governed the work.`,
     "",
+    ...(params.shortboardsSection?.trim() ? [params.shortboardsSection, ""] : []),
     `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal.
 
     Choose exactly one action per skill, in this order of preference:

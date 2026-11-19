@@ -9,6 +9,14 @@ import {
   buildSkillHistoryScanPrompt,
   type SkillHistoryScanPromptSession,
 } from "./history-scan-prompt.js";
+import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  extractShortboards,
+  renderShortboardsSection,
+  scoreSkillMarkdown,
+  type RubricShortboard,
+} from "./rubric-static-scorer.js";
 import {
   HISTORY_SCAN_MAX_PROPOSAL_MUTATIONS,
   resolveSkillHistoryScanReviewOutcome,
@@ -55,13 +63,19 @@ export async function runSkillHistoryScanReview(params: {
   // 之前审阅官看不到清单，只能凭对话里的字样猜技能名，猜出来的
   // 「nextwork-feature-inventory」「macos-window-capture」在用户机器上根本不存在。
   const { listWritableWorkspaceSkillSummaries } = await import("./workspace-skill-read.js");
-  const writableSkills = listWritableWorkspaceSkillSummaries(params.workspaceDir, {
+  const writableSkillSummaries = listWritableWorkspaceSkillSummaries(params.workspaceDir, {
     config: params.config,
     agentId: params.agentId,
     ...(params.env ? { env: params.env } : {}),
-  }).map((skill) =>
+  });
+  const writableSkills = writableSkillSummaries.map((skill) =>
     skill.description ? { name: skill.name, description: skill.description } : { name: skill.name },
   );
+  // 1119（评测闭环 §3 前置评分 + §4 软注入）：对可写技能跑 8 维静态评分，
+  // 提取短板（加权缺口 top-2）渲染软提示段。评分纯代码零 LLM；读取失败
+  // 单技能跳过（评分器内部降级全满分，不产生短板）。无短板 → 空串 →
+  // prompt 整段省略（行为与改动前一致）。
+  const shortboardsSection = buildShortboardsForWritableSkills(writableSkillSummaries);
   const proposalReviewCompletion = params.onComplete
     ? {
         completed: false,
@@ -106,6 +120,7 @@ export async function runSkillHistoryScanReview(params: {
         sessions: params.sessions,
         requireCompletion: proposalReviewCompletion !== undefined,
         writableSkills,
+        shortboardsSection,
       }),
       provider: modelRef.provider,
       model: modelRef.model,
@@ -173,4 +188,42 @@ export async function runSkillHistoryScanReview(params: {
     failedMutations: proposalMutationBudget.failedMutations,
     ...(runError === undefined ? {} : { runError }),
   });
+}
+
+/**
+ * 1119（评测闭环 §3/§4）：对可写技能跑前置 8 维评分，产出软提示段。
+ * 单技能读取失败静默跳过；renderShortboardsSection 空串=无短板。
+ */
+function buildShortboardsForWritableSkills(
+  skills: ReadonlyArray<{ name: string; filePath: string }>,
+): string {
+  const shortboards: RubricShortboard[] = [];
+  for (const skill of skills) {
+    let content: string | null = null;
+    try {
+      content = readFileSync(skill.filePath, "utf8");
+    } catch {
+      continue;
+    }
+    if (!content?.trim()) {
+      continue;
+    }
+    const result = scoreSkillMarkdown(content, {
+      skillDir: dirname(skill.filePath) || null,
+    });
+    const weakest = extractShortboards(result);
+    if (weakest.length === 0) {
+      continue;
+    }
+    shortboards.push({
+      skillName: skill.name,
+      total: result.total,
+      weakest: weakest.map((entry) => ({
+        dimension: entry.dimension,
+        label: entry.label,
+        guidance: entry.guidance,
+      })),
+    });
+  }
+  return renderShortboardsSection(shortboards);
 }

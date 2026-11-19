@@ -107,6 +107,9 @@ const RETAINED_PATCHES = [
   // 2026-11-19（加密分支合并对齐）：自进化 S1/S3/S4/S5 对加密技能的显式排除
   // （与工坊三道闸同判据 isEncryptedSkillFileSync）。
   'openclaw-skill-evolution-encrypted-exclusion.patch',
+  // 2026-11-19（算法《skill评测闭环方案》v2.0）：8 维静态评分 + 软提示注入 +
+  // 后置门控（Δ<-8 block）。
+  'openclaw-skill-evolution-rubric-eval-loop.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

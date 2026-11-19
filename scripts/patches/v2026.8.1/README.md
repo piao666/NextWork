@@ -2539,3 +2539,34 @@ throw）天然兜底，但错误形态差（warn 噪音 / 500 / 库存异常）�
 
 **生效条件**：需重建 runtime 并重启应用。
 
+
+## 自进化评测闭环：8 维静态评分 + 软提示 + 后置门控（1119）
+
+**patch 名**：`openclaw-skill-evolution-rubric-eval-loop.patch`（7 文件，
+新增 4 + 修改 3）。
+
+**算法文档**：《skill评测闭环方案.md》v2.0（附录 A 扣分细则 / 附录 B 正则——
+原型代码未随文档交接，按附录规格从零移植）。
+
+**三步闭环**：
+- **前置评分 + 软注入**（§3/§4）：`rubric-static-scorer.ts` 纯代码 8 维评分
+  （正则/计数/文件存在性，零 LLM、幂等）；`history-scan-review` 构建审阅
+  prompt 前对可写技能跑分，`extractShortboards` 取加权缺口 ≥3.0 且分 ≤6 的
+  top-2 维度，`renderShortboardsSection` 渲染软提示段（措辞三铁律 + 算法口径
+  「增益不收窄」：短板只是附加关注点，无证据则忽略，其他进化证据照常受理）。
+  无短板 → 整段省略，行为与改动前一致。
+- **后置门控**（§5）：`rubric-compare-evaluator.ts` 对 candidate/baseline 各跑
+  一次评分，Δ < -8 → `decision:"block"`（apply 侧 apply-transition 既有 block
+  消费直接拒绝 apply，decisionReason 含维度明细）。作为内置 evaluator 在
+  `service-evaluation` 内联追加（不走插件 registry），与插件 outcome 同构。
+- **算法口径落地**：candidate 的 dim6 直接复用 baseline 值（共享资源目录，
+  避免虚假提升）；门控降级（无 baseline/内容缺失/评分异常）一律不 block。
+
+**测试**：rubric-static-scorer.test 11 passed（幂等/满分 77/短板提取/措辞三
+铁律/24 条截断）；rubric-compare-evaluator.test 7 passed（Δ<−8 block / 边界
+通过 / dim6 复用 / 降级）；history-scan 回归 9 passed；service-evaluation
+20 passed + 1 既存红基线（overlays update candidates，1118 在案）；
+tsc 我的 7 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。
+
