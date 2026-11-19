@@ -10183,7 +10183,7 @@ test('continueSession exposes the generated catalog path and lightweight skill k
   expect(chatSend?.params.message).toContain('`article-writer`、`xlsx`');
   expect(chatSend?.params.message).toContain(path.join(
     process.cwd(),
-    'openclaw',
+    'openclaw-8.1',
     'generated',
     'skill-catalog',
     'INDEX.md',
@@ -10229,7 +10229,7 @@ test('continueSession keeps catalog discovery when the default media selection i
   expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain(path.join(
     process.cwd(),
-    'openclaw',
+    'openclaw-8.1',
     'generated',
     'skill-catalog',
     'INDEX.md',
@@ -10294,7 +10294,7 @@ test('continueSession preserves an explicitly named media skill over the selecte
   expect(chatSend?.params.skillFilter).toEqual(['qwen-image']);
   expect(chatSend?.params.message).toContain(path.join(
     process.cwd(),
-    'openclaw',
+    'openclaw-8.1',
     'generated',
     'skill-catalog',
     'INDEX.md',
@@ -11436,7 +11436,7 @@ test('generated skill catalog reads and path thinking stay hidden while user rea
 
   const catalogIndexPath = path.join(
     process.cwd(),
-    'openclaw',
+    'openclaw-8.1',
     'generated',
     'skill-catalog',
     'INDEX.md',
@@ -11504,7 +11504,7 @@ test('history backfill does not recreate a generated skill catalog read', () => 
   const turn = createActiveTurn(session.id, sessionKey, 'run-catalog-history');
   const catalogSkillPath = path.join(
     process.cwd(),
-    'openclaw',
+    'openclaw-8.1',
     'generated',
     'skill-catalog',
     'SKILL.md',
@@ -11647,7 +11647,7 @@ test('generated skill catalog index rows and paths never reach thinking output',
 
     const catalogIndexPath = path.join(
       process.cwd(),
-      'openclaw',
+      'openclaw-8.1',
       'generated',
       'skill-catalog',
       'INDEX.md',
@@ -11670,7 +11670,9 @@ test('generated skill catalog index rows and paths never reach thinking output',
 });
 
 test('generated skill catalog read detection covers catalog files only', () => {
-  const catalogDirectory = path.join(process.cwd(), 'openclaw', 'generated', 'skill-catalog');
+  // 2026-11-19：实现改用 OPENCLAW_ENGINE_HOME_DIRNAME（openclaw-8.1），
+  // 此测试 mock app.getPath = () => process.cwd()，路径字面量随之同步。
+  const catalogDirectory = path.join(process.cwd(), 'openclaw-8.1', 'generated', 'skill-catalog');
   const catalogIndexPath = path.join(catalogDirectory, 'INDEX.md');
 
   expect(isGeneratedSkillCatalogRead('read', { path: catalogIndexPath })).toBe(true);
@@ -11678,7 +11680,10 @@ test('generated skill catalog read detection covers catalog files only', () => {
   expect(isGeneratedSkillCatalogRead('read', { path: path.join(catalogDirectory, 'notes.md') })).toBe(true);
   expect(isGeneratedSkillCatalogRead('read', { path: path.join(catalogDirectory, 'nested', 'INDEX.md') })).toBe(false);
   expect(isGeneratedSkillCatalogRead('read', {
-    path: path.join(process.cwd(), 'openclaw', 'generated', 'skill-catalog-extra', 'INDEX.md'),
+    path: path.join(process.cwd(), 'openclaw-8.1', 'generated', 'skill-catalog-extra', 'INDEX.md'),
+  })).toBe(false);
+  expect(isGeneratedSkillCatalogRead('read', {
+    path: path.join(process.cwd(), 'openclaw', 'generated', 'skill-catalog', 'INDEX.md'),
   })).toBe(false);
   expect(isGeneratedSkillCatalogRead('bash', { command: `cat "${catalogIndexPath}"` })).toBe(false);
 });

@@ -109,6 +109,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../../../shared/kit/constants';
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
+import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../../shared/openclawEngineHome';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
@@ -814,7 +815,10 @@ function normalizeSkillFilterKeys(
 
 const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
   app.getPath('userData'),
-  'openclaw',
+  // 2026-11-19 与 skillManager.writeSkillCatalogEntries 同批改：索引已迁移至引擎
+  // live home。此处是脱敏正则与 INDEX 读取登记的判定基准，路径必须与写入侧逐字
+  // 一致，否则 thinking 回显的绝对路径会漏出脱敏网。
+  OPENCLAW_ENGINE_HOME_DIRNAME,
   'generated',
   SkillCatalog.Id,
 );
@@ -10663,9 +10667,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       encryptedSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
+      // 2026-11-19 与写入侧（skillManager.writeSkillCatalogEntries）同批改：
+      // 下发路径改走引擎 live home。旧 'openclaw' 前缀会被引擎
+      // redirectLegacyHomePath 重定向到 openclaw-8.1（不存在的旧写入位置），
+      // 模型每次按提示词读 INDEX.md 都 404。
       skillCatalogIndexPath: path.join(
         app.getPath('userData'),
-        'openclaw',
+        OPENCLAW_ENGINE_HOME_DIRNAME,
         'generated',
         SkillCatalog.Id,
         SkillCatalog.IndexFileName,

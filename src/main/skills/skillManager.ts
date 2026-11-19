@@ -8,6 +8,7 @@ import path from 'path';
 
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
 import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
@@ -2434,7 +2435,23 @@ export class SkillManager {
   }
 
   private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
-    const generatedRoot = path.resolve(app.getPath('userData'), 'openclaw', 'generated');
+    // 2026-11-19 修复：索引必须落在引擎 live home（`openclaw-8.1`）下。
+    // 此前硬编码 'openclaw'，而引擎侧 `redirectLegacyHomePath`
+    // （openclaw/src/agents/sessions/tools/path-utils.ts）把 `openclaw/` 前缀
+    // 当 6.1 旧 home 重定向到 `openclaw-8.1/` —— 写入 `openclaw/generated` +
+    // 下发同路径 = 引擎每次读都命中重定向，落到不存在的 `openclaw-8.1/generated`
+    // （11-13 起线上日志 daily 出现 `read failed: File not found: …skill-catalog\INDEX.md`，
+    // 11-18 诊断包 01cd0c23 一轮内命中 5 次）。写入侧、下发侧
+    // （openclawRuntimeAdapter 的 skillCatalogIndexPath）与脱敏正则
+    // （getGeneratedSkillCatalogDirectory）三处必须同批改，否则 thinking 回显的
+    // 绝对路径会漏出脱敏网。索引为每次启动重建的派生文件，旧目录残留无害，不做迁移。
+    // 注意：上方 openClawBundledStatePath / repositoryBundledStatePath 仍留 'openclaw'——
+    // 那两处由客户端自身读写、不经引擎重定向，不属于本 bug，改动需另行评估。
+    const generatedRoot = path.resolve(
+      app.getPath('userData'),
+      OPENCLAW_ENGINE_HOME_DIRNAME,
+      'generated',
+    );
     const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
