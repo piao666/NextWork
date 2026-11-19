@@ -13,7 +13,11 @@ export const MarkdownFileError = {
 } as const;
 export type MarkdownFileError = typeof MarkdownFileError[keyof typeof MarkdownFileError];
 
-export const MAX_EDITABLE_MARKDOWN_BYTES = 2 * 1024 * 1024;
+// 10 MB 以下完整可编辑是产品底线（用户原话：财务一个表好几 M）。编辑器侧的
+// 全量重解析成本已经消除（markdownPreviewReferences 行级增量扫描 +
+// CodeMirror 自带视口懒解析），这个闸现在只兜「文本本身撑爆内存」的病态输入，
+// 不再承担性能保护。
+export const MAX_EDITABLE_MARKDOWN_BYTES = 10 * 1024 * 1024;
 
 export interface MarkdownFileSnapshot {
   filePath: string;

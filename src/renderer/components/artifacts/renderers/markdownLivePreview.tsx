@@ -47,6 +47,7 @@ import {
 import {
   type MarkdownPreviewReferences,
   markdownPreviewReferences,
+  resolvePreviewLinkTarget,
   withMarkdownReferenceDefinitions,
 } from './markdownPreviewReferences';
 
@@ -454,8 +455,8 @@ function linkTitle(title: string | null | undefined, href: string): string {
 }
 
 function decorateLink(context: DecorationContext, node: SyntaxNode): void {
-  const link = context.references.links.get(node.from);
-  if (!link || link.to !== node.to) return;
+  const link = resolvePreviewLinkTarget(context.state.doc, node, context.references);
+  if (!link) return;
   const marks = node.getChildren(Syntax.LinkMark);
   const open = marks[0];
   const textEnd = marks[1];
@@ -476,8 +477,8 @@ function decorateImage(context: DecorationContext, node: SyntaxNode): void {
     addMark(context, node.from, node.to, 'md-syntax');
     return;
   }
-  const target = context.references.links.get(node.from);
-  const url = target?.to === node.to ? safeUrlTransform(target.url) : '';
+  const target = resolvePreviewLinkTarget(context.state.doc, node, context.references);
+  const url = target ? safeUrlTransform(target.url) : '';
   const marks = node.getChildren(Syntax.LinkMark);
   const alt = marks.length > 1 ? context.state.doc.sliceString(marks[0].to, marks[1].from) : '';
   const src = url ? resolveMarkdownImageSrc(url, alt, context.options.resolveLocalFilePath) : undefined;
