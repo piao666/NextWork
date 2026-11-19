@@ -2383,6 +2383,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       '不支持使用磁盘根目录作为工作目录，请选择一个子文件夹（例如 D:\\Projects）。',
     folderInsideInstallDirNotAllowed:
       '工作目录不能设置在程序安装目录内——版本更新时安装目录会被整体替换，里面的文件会被删除。请选择安装目录以外的位置。',
+    coworkWorkdirRestoreTitle: '工作目录不可用',
+    coworkWorkdirRestoreBody:
+      '原工作目录「{path}」已不存在（可能被移动、重命名或删除）。是否选择新的文件夹作为工作目录？',
+    coworkWorkdirRestoreHint: '对话记录和模型数据不受影响，切换后即可继续对话。',
+    coworkWorkdirRestoreUseDefault: '使用默认目录',
+    coworkWorkdirRestoreChooseFolder: '选择文件夹',
+    coworkWorkdirRestoreApplied: '工作目录已更新，可以继续对话了',
     coworkOpenFolder: '打开文件夹',
     coworkSessionStillRunning: '当前任务仍在运行，请等待完成后继续。',
     coworkSendRejectedStillRunning: '上一次请求仍在运行中，本次消息没有发出去。等待它结束，或停止后再试。',
@@ -7026,6 +7033,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Drive root directories are not supported as working directories. Please select a subfolder (e.g. D:\\Projects).',
     folderInsideInstallDirNotAllowed:
       'The working directory cannot be inside the application install directory — version updates replace that directory wholesale and delete everything inside it. Please choose a location outside the install directory.',
+    coworkWorkdirRestoreTitle: 'Working directory unavailable',
+    coworkWorkdirRestoreBody:
+      'The original working directory "{path}" no longer exists (it may have been moved, renamed, or deleted). Choose another folder as the working directory?',
+    coworkWorkdirRestoreHint:
+      'Your conversation history and model data are unaffected. Continue the conversation after switching.',
+    coworkWorkdirRestoreUseDefault: 'Use default',
+    coworkWorkdirRestoreChooseFolder: 'Choose folder',
+    coworkWorkdirRestoreApplied: 'Working directory updated. You can continue the conversation now.',
     coworkOpenFolder: 'Open folder',
     coworkSessionStillRunning: 'The current task is still running. Please wait for it to finish.',
     coworkSendRejectedStillRunning: 'The previous request is still running, so this message was not sent. Wait for it to finish, or stop it and try again.',

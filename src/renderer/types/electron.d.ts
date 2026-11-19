@@ -1120,6 +1120,16 @@ interface IElectronAPI {
       sessionId: string;
       cwd: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    /** 会话工作目录只读校验：exists=false 时 renderer 弹恢复弹窗（选新目录/落默认目录）。 */
+    verifyWorkingDirectory: (
+      sessionId: string,
+    ) => Promise<{
+      success: boolean;
+      exists?: boolean;
+      cwd?: string;
+      defaultDirectory?: string;
+      error?: string;
+    }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;

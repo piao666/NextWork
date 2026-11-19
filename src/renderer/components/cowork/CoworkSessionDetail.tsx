@@ -147,6 +147,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { isInsideInstallDirectory } from '../../utils/path';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
@@ -214,6 +215,7 @@ import {
   resetScrollJitterThrottle,
 } from './scrollJitterProbe';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
+import WorkdirRestoreModal from './WorkdirRestoreModal';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextActionToolbar from './SelectedTextActionToolbar';
 import {
@@ -1478,6 +1480,128 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     },
     [currentSession?.agentId, currentSession?.id],
   );
+
+  // ===== 工作目录丢失恢复（2026-11-19）=====
+  // 本地文件夹被改名/移动/删除后，历史会话 cwd 变成死路径：继续对话时命令执行、
+  // 产物落盘全部指向不存在的目录。打开会话（准备继续对话）时校验一次，目录没了
+  // 就弹恢复弹窗（选新目录 / 直接落默认目录）——不是「对话进行中允许切换工作目录」。
+  const [workdirRestore, setWorkdirRestore] = useState<{
+    sessionId: string;
+    agentId: string;
+    missingCwd: string;
+    defaultDirectory: string;
+  } | null>(null);
+  // 每个 (session, cwd) 组合只校验一次：无关 rerender 不反复打 IPC；
+  // 修复落库后 sessionCwd 变化自然形成新的组合，新目录存在则不再弹。
+  const workdirVerifyKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sessionId = currentSession?.id;
+    const cwd = currentSession?.cwd?.trim() || '';
+    // 没绑目录的会话（新会话/从未发过消息）没有可校验的东西。
+    if (!sessionId || !cwd) return;
+    // 在飞轮不弹（不打断进行中的任务）；跑完 status 回落时本 effect 会再触发兜底。
+    if (currentSession?.status === 'running') return;
+    const verifyKey = `${sessionId}::${cwd}`;
+    if (workdirVerifyKeyRef.current === verifyKey) return;
+    workdirVerifyKeyRef.current = verifyKey;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await window.electron?.cowork?.verifyWorkingDirectory?.(sessionId);
+        // 校验期间用户切走了会话（依赖变化触发 cleanup）：只为当时的会话弹。
+        if (cancelled || !result?.success || result.exists !== false) return;
+        setWorkdirRestore({
+          sessionId,
+          agentId: currentSession?.agentId?.trim() || AgentId.Main,
+          missingCwd: cwd,
+          defaultDirectory: result.defaultDirectory || '',
+        });
+      } catch (error) {
+        // 校验腿失败不阻断对话（发送链路主进程仍有静默回退兜底）。
+        console.warn('[CoworkSessionDetail] working directory verify failed:', error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSession?.id, currentSession?.cwd, currentSession?.status]);
+
+  const showWorkdirToast = useCallback((messageKey: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:showToast', { detail: i18nService.t(messageKey) }),
+    );
+  }, []);
+
+  /**
+   * 把恢复后的目录落到库里并收尾。
+   * - 所有会话都先修 session.cwd：死路径必须就地治好，否则切走再切回还会再弹。
+   * - 数字员工会话再同步写 agent 的 working_directory：continue 时主进程会把
+   *   agent 目录盖进会话 cwd（见 cowork:session:continue 的同步段），只修会话
+   *   会被旧 agent 目录改回去；两头一起修才闭环。
+   */
+  const applyRestoredWorkdir = useCallback(
+    (dir: string) => {
+      const restore = workdirRestore;
+      if (!restore) return;
+      // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
+      if (!dir.trim()) {
+        console.warn('[CoworkSessionDetail] restore resolved without a directory; dismissing.');
+        setWorkdirRestore(null);
+        return;
+      }
+      const normalizedDir = dir.trim();
+      void coworkService.updateSessionCwd(restore.sessionId, normalizedDir);
+      if (restore.agentId !== AgentId.Main) {
+        void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
+      }
+      setWorkdirRestore(null);
+      showWorkdirToast('coworkWorkdirRestoreApplied');
+      console.log(
+        `[CoworkSessionDetail] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
+      );
+    },
+    [workdirRestore, showWorkdirToast],
+  );
+
+  const handleRestoreChooseFolder = useCallback(async () => {
+    const restore = workdirRestore;
+    if (!restore) return;
+    // 先关弹窗再开系统选择器，避免双层弹窗。
+    setWorkdirRestore(null);
+    let pickedPath: string | null = null;
+    try {
+      const result = await window.electron?.dialog?.selectDirectory?.();
+      if (result?.success && result.path) pickedPath = result.path;
+    } catch (error) {
+      console.error('[CoworkSessionDetail] failed to select a restore folder:', error);
+    }
+    if (pickedPath) {
+      // 选目录护栏（口径同 FolderSelectorPopover）：磁盘根目录 / 安装目录内不接受。
+      const isDriveRoot = window.electron?.platform === 'win32'
+        && /^[a-zA-Z]:[/\\]?$/.test(pickedPath.trim());
+      if (isDriveRoot) {
+        showWorkdirToast('folderDriveRootNotAllowed');
+        setWorkdirRestore(restore);
+        return;
+      }
+      try {
+        const installDirectory = await window.electron?.appInfo?.getInstallDirectory?.();
+        if (installDirectory && isInsideInstallDirectory(pickedPath, installDirectory)) {
+          showWorkdirToast('folderInsideInstallDirNotAllowed');
+          setWorkdirRestore(restore);
+          return;
+        }
+      } catch (error) {
+        // 取不到安装目录时不阻断，保存链路的主进程闸门仍会兜底。
+        console.error('[CoworkSessionDetail] failed to resolve install directory:', error);
+      }
+      applyRestoredWorkdir(pickedPath);
+      return;
+    }
+    // 选择器取消/失败 = 「否」：直接落默认目录（与需求口径一致，不挂起等用户）。
+    applyRestoredWorkdir(restore.defaultDirectory);
+  }, [workdirRestore, applyRestoredWorkdir, showWorkdirToast]);
+
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -6770,6 +6894,19 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
         </div>
       </div>
+
+      {workdirRestore && (
+        <WorkdirRestoreModal
+          missingCwd={workdirRestore.missingCwd}
+          defaultDirectory={workdirRestore.defaultDirectory}
+          onChooseNewFolder={() => {
+            void handleRestoreChooseFolder();
+          }}
+          onUseDefault={() => {
+            applyRestoredWorkdir(workdirRestore.defaultDirectory);
+          }}
+        />
+      )}
 
       {showArtifactAddMenu && artifactAddMenuPosition && createPortal(
         <div

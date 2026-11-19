@@ -14932,6 +14932,66 @@ if (sessionAgentId !== 'main') {
     },
   );
 
+  /**
+   * 会话工作目录**只读**校验（2026-11-19 工作目录改名/丢失恢复弹窗的数据腿）。
+   *
+   * 绝不能用 isUsableWorkingDirectory / resolveTaskWorkingDirectory 来查：那两个
+   * 会顺手 mkdirSync 把目录建出来，这里要的恰恰是「目录真没了」这个事实，建了
+   * 目录用户就永远看不到恢复弹窗了。只用 existsSync + statSync 判断。
+   *
+   * renderer 在打开历史会话准备继续对话时调一次；cwd 没了会弹恢复弹窗
+   * （选新目录 / 落默认目录），见 CoworkSessionDetail 的 WorkdirRestoreModal。
+   * 返回 defaultDirectory 是为了让「否」分支和 resolveTaskWorkingDirectory 的
+   * 静默回退落同一个目录（resolveDefaultProjectDirectory，~/NextWork/project），
+   * 别在 renderer 里再写一份路径字面量。
+   */
+  ipcMain.handle(
+    CoworkIpcChannel.VerifySessionWorkingDirectory,
+    async (_event, sessionId: string) => {
+      try {
+        const normalizedSessionId = sessionId?.trim();
+        if (!normalizedSessionId) {
+          return { success: false, error: 'Session id is required' };
+        }
+        if (!isSessionAccessibleForCurrentAccount(normalizedSessionId)) {
+          return { success: false, error: 'Session not found' };
+        }
+        const session = getCoworkStore().getSession(normalizedSessionId);
+        if (!session) {
+          return { success: false, error: 'Session not found' };
+        }
+        const cwd = session.cwd?.trim() ?? '';
+        // 没绑目录的会话（新会话/从未发过消息）没有可校验的东西，不算缺失。
+        if (!cwd) {
+          return { success: true, exists: true, cwd: '', defaultDirectory: '' };
+        }
+        let exists = false;
+        try {
+          exists = fs.existsSync(cwd) && fs.statSync(cwd).isDirectory();
+        } catch {
+          // statSync 抛错（如盘符被拔掉后的 EPERM/ENOENT）一律按不存在处理。
+          exists = false;
+        }
+        if (!exists) {
+          console.warn(
+            `[Cowork] session ${normalizedSessionId} working directory is missing on disk: ${cwd}`,
+          );
+        }
+        return {
+          success: true,
+          exists,
+          cwd,
+          defaultDirectory: resolveDefaultProjectDirectory(),
+        };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to verify working directory',
+        };
+      }
+    },
+  );
+
   ipcMain.handle(
     CoworkIpcChannel.ForkSession,
     async (

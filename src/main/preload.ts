@@ -737,6 +737,9 @@ contextBridge.exposeInMainWorld('electron', {
     // 界面无任何提示，只有 caller 拿到一个 false。
     updateSessionCwd: (options: { sessionId: string; cwd: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.UpdateSessionCwd, options),
+    // 会话工作目录只读校验（恢复弹窗数据腿，详见 main.ts 该 handler 的注释）。
+    verifyWorkingDirectory: (sessionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.VerifySessionWorkingDirectory, sessionId),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
