@@ -435,12 +435,30 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   // 这里只读探测（statFile 桥），目录没了回显切到全局默认目录（cowork_config.workingDirectory
   // 或空串=渲染层不再展示死路径），agent 库里的旧值不动——用户下次在首页正常选目录
   // 时自然覆盖。异步加载、不弹窗、不打扰任何流程（用户拍板方案 1）。
+  // ⚠️ 只探测「库里带的旧默认目录」：homePickedFolder 有值（用户本轮刚选）时跳过——
+  // 刚选中的是用户意图，探测判死会把用户的选择当场弹回默认目录（2026-11-19 实测：
+  // 选了磁盘上还没有的 D:\test，updateAgent 写回后 effect 探测不存在 → 回显被吞）。
+  // 发送链路另有 resolveTaskWorkingDirectory 静默回退，不会发死路径。
   const [agentDefaultDirUsable, setAgentDefaultDirUsable] = useState(true);
+  // 判死过的目录记账：updateAgent 落库后 redux 会立即带上新目录，effect 会对它
+  // 再探测一次——若选择器刚建的目录 mkdir 有竞态（或 statFile 短暂失败），刚选的
+  // 目录会被误判失活。一旦某个目录被判「死」，就不再对同一目录反复改判。
+  const probedDeadDirsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let cancelled = false;
+    // 用户本轮刚手选的目录不探测：它优先于库值，探测它等于否定用户的选择。
+    if (homePickedFolder) {
+      setAgentDefaultDirUsable(true);
+      return;
+    }
     const dirToProbe = currentAgentWorkingDirectory;
     if (!dirToProbe) {
       setAgentDefaultDirUsable(true);
+      return;
+    }
+    if (probedDeadDirsRef.current.has(dirToProbe)) {
+      // 已判死：保持失活态（回退全局默认目录），不再探测/改判。
+      setAgentDefaultDirUsable(false);
       return;
     }
     void (async () => {
@@ -450,8 +468,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         setAgentDefaultDirUsable(Boolean(stat?.success && stat.isDirectory));
         if (stat?.success && !stat.isDirectory) {
           console.warn(`[CoworkView] agent default working directory is not a directory: ${dirToProbe}`);
+          probedDeadDirsRef.current.add(dirToProbe);
         } else if (!stat?.success) {
           console.warn(`[CoworkView] agent default working directory is unreachable: ${dirToProbe}`);
+          probedDeadDirsRef.current.add(dirToProbe);
         }
       } catch {
         if (!cancelled) setAgentDefaultDirUsable(true);
@@ -460,7 +480,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentAgentWorkingDirectory]);
+  }, [currentAgentWorkingDirectory, homePickedFolder]);
   const homeWorkingDirectoryForDisplay = agentDefaultDirUsable
     ? effectiveHomeWorkingDirectory
     // 死路径不展示：回退全局默认目录（可能为空串=显示「未选择文件夹」，
