@@ -420,21 +420,27 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
-  // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
-  // 空时统一用全局默认目录(cowork_config.workingDirectory)兜底（数字员工同样兜底到默认 projects 目录）。
-  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空；而首页选中的目录会同时写回
-  // agent 的 workingDirectory（见 onWorkingDirectoryChange），所以"本次选中"被清掉后
-  // 回显的仍是用户上次选过的那一个，不会退回到更早的旧目录。
-  const currentAgentWorkingDirectory = currentAgent?.workingDirectory?.trim() || config.workingDirectory || '';
+  // 首页工作目录（2026-11-19 用户拍板方案 1 第二条：主 agent 新建对话永远用
+  // 全局默认目录）：
+  //  - 主 agent：一律 cowork_config.workingDirectory（~/NextWork/project），
+  //    **不再**带出库里 agents.working_directory 记住的上次选择（2026-10-09 的
+  //    「记住上次选择」设计在主 agent 上废止——用户实测「删了 test 之后新建对话
+  //    还是 test」观感混乱；数字员工保留该行为）。
+  //  - 数字员工：agent 配的默认文件夹，空时同样兜底全局默认目录。
+  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空。
+  const currentAgentWorkingDirectory = (
+    currentAgentId === 'main'
+      ? ''
+      : currentAgent?.workingDirectory?.trim()
+  ) || config.workingDirectory || '';
   const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
 
   // ===== agent 默认目录失活兜底（2026-11-19）=====
-  // agent 的 working_directory 指向已删除/改名目录时（用户在首页选过 D:\test，
-  // 之后删了目录），新建对话仍回显并使用死路径 —— 主进程 resolveTaskWorkingDirectory
-  // 只在发送时静默回退，首页回显照旧，用户看到的是「删都删了还杵在那」。
-  // 这里只读探测（statFile 桥），目录没了回显切到全局默认目录（cowork_config.workingDirectory
-  // 或空串=渲染层不再展示死路径），agent 库里的旧值不动——用户下次在首页正常选目录
-  // 时自然覆盖。异步加载、不弹窗、不打扰任何流程（用户拍板方案 1）。
+  // 数字员工的 working_directory 指向已删除/改名目录时，首页回显不再展示死路径。
+  // 主 agent 已不读库值（上面方案 1 第二条），此兜底天然只覆盖数字员工。
+  // 只读探测（statFile 桥），目录没了回显切到全局默认目录（cowork_config.workingDirectory
+  // 或空串=渲染层不再展示死路径），agent 库里的旧值不动——用户下次正常选目录时
+  // 自然覆盖。异步加载、不弹窗、不打扰任何流程。
   // ⚠️ 只探测「库里带的旧默认目录」：homePickedFolder 有值（用户本轮刚选）时跳过——
   // 刚选中的是用户意图，探测判死会把用户的选择当场弹回默认目录（2026-11-19 实测：
   // 选了磁盘上还没有的 D:\test，updateAgent 写回后 effect 探测不存在 → 回显被吞）。
@@ -2188,13 +2194,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   onWorkingDirectoryChange={async (dir: string) => {
                     console.warn('[CoworkView] onWorkingDirectoryChange', { dir, currentAgentId });
                     setHomePickedFolder(dir);
-                    // 首页选中的目录一律写回当前 agent 的 working_directory —— 主 agent
-                    // 与数字员工同一条路。只留在 homePickedFolder 里是不够的：发送消息时
-                    // handleStartSession 会清掉这个"本次选中"态（那里的注释写着"该文件夹已
-                    // 通过 onWorkingDirectoryChange 写回 agent"），于是下一个新对话回显库里
-                    // 的旧目录。而主 agent 的旧目录除此之外**没有任何 UI 能改**（设置面板里
-                    // 没有"默认工作目录"控件，见 AgentWorkingDirectoryField 只服务数字员工），
-                    // 用户就会看到"不管怎么选，新建对话还是原来那个文件夹"（2026-10-09 实测）。
+                    if (currentAgentId === 'main') {
+                      // 主 agent（2026-11-19 拍板）：选目录只对本次生效——首页回显
+                      // 永远从全局默认目录出发，不再把选择写回 agents.working_directory
+                      // 当默认（旧设计会造成「删了 test 新建对话还是 test」的困惑）。
+                      // 发送时本轮 cwd 由 homeWorkingDirectoryForDisplay 带上。
+                      return;
+                    }
+                    // 数字员工：首页选中的目录写回该 agent 的 working_directory——
+                    // 发送消息时 handleStartSession 会清掉"本次选中"态，写回后
+                    // 该员工的下一个新对话仍带出这个目录。
                     await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
                   }}
                   showFolderSelector={true}
