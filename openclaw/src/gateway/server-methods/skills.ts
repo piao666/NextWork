@@ -67,6 +67,7 @@ import {
 } from "../../skills/workshop/market-merge.js";
 import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
 import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
+import { isEncryptedSkillFileSync } from "../../skills/loading/skill-crypto.js";
 import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
 import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
 import {
@@ -717,6 +718,16 @@ export const skillsHandlers: GatewayRequestHandlers = {
           return {
             status: "error" as const,
             error: `Skill not found in workspace: ${parsedParams.skillKey}`,
+          };
+        }
+        // 1119（加密分支合并对齐）：加密技能不做市场融合——磁盘是 OCENC1 密文，
+        // readWorkspaceSkillFile 读出的密文喂给融合模型等于废 run；且融合后走
+        // propose+apply 写盘会撞加密写守卫（host-file-write encrypted guard）。
+        // 与工坊三道闸（加密分支 98de72b23）同一口径，返回 error 由客户端弹提示。
+        if (isEncryptedSkillFileSync(targetSkill.filePath)) {
+          return {
+            status: "error" as const,
+            error: `Skill is encrypted and cannot participate in market merge: ${parsedParams.skillKey}`,
           };
         }
         const localContent = await readWorkspaceSkillFile(targetSkill.filePath);

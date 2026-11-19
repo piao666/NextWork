@@ -20,6 +20,7 @@ import { SessionManager } from "../../agents/sessions/index.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { CommandLane } from "../../process/lanes.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import type { RunSkillUsage } from "../runtime/run-usage.js";
 import {
   appliedVerdictToStatus,
@@ -106,6 +107,14 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     }
   > = [];
   for (const candidate of candidates) {
+    // 1119（加密分支合并对齐）：加密技能不参与 applied 判定——与工坊三道闸
+    // （G1/G2/G3，加密分支 98de72b23）同一口径。磁盘是 OCENC1 密文，读进判定
+    // prompt 只会把密文喂给模型（判定必然失败或泄漏密文形态）；加密技能的
+    // read 由引擎 read wrapper 虚拟供给解密内容，判定链路拿不到那份。
+    if (isEncryptedSkillFileSync(candidate.skillFile)) {
+      log.info(`applied judge: skip encrypted skill ${candidate.skillFile}`);
+      continue;
+    }
     let content: string | null = null;
     try {
       content = await readWorkspaceSkillFile(candidate.skillFile);

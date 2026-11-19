@@ -39,6 +39,7 @@ import {
 } from "../lifecycle/workspace-skill-write.js";
 import { withSkillProposalTargetLock } from "./target-lock.js";
 import { transitionPendingSkillProposalToStale } from "./apply-transition.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 // service-query.js 已被 service.ts 等静态导入，动态导入无法懒加载（只会触发
 // tsdown 构建闸的 INEFFECTIVE_DYNAMIC_IMPORT 判词），这里统一改静态。
 import { inspectSkillProposal, listSkillProposals } from "./service-query.js";
@@ -238,6 +239,15 @@ export async function rollbackSkillVersion(params: {
   now?: number;
 }): Promise<RollbackOutcome> {
   const skillFile = canonicalizePath(params.targetSkillFile);
+  // 1119（加密分支合并对齐）：加密技能不可回退——磁盘是 OCENC1 密文，没有
+  // 可写的明文版本可恢复；不拦的话读盘会撞 G3（readWorkspaceSkillFile 的
+  // ENCRYPTED_SKILL_NOT_EDITABLE throw），这里提前给出 rollback 语义的 skipped。
+  if (isEncryptedSkillFileSync(skillFile)) {
+    return {
+      status: "skipped",
+      reason: "encrypted skill is not rollbackable",
+    } satisfies RollbackOutcome;
+  }
   const store: OpenClawStateDatabaseOptions = params.env ? { env: params.env } : {};
   const now = params.now ?? Date.now();
   return await withSkillProposalTargetLock(

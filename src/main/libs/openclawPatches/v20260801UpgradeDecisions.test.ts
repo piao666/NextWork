@@ -84,6 +84,10 @@ const RETAINED_PATCHES = [
   'openclaw-image-optimize-failure-keeps-original.patch',
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
+  // 2026-11-18（客户 PPT 被关事故）：exec 执行前拦「Office COM 创建 + Application.Quit()」。
+  // Windows 上 PowerPoint/Word/Excel/Outlook 是单实例 COM 服务器，Quit() 关的是用户正在
+  // 使用的应用窗口。只拦两者同时命中；只探测、只 Close 自己文档的命令照常放行。
+  'openclaw-office-com-quit-hard-gate.patch',
   // 2026-11-18（glm 思考过长案）：zai thinkingFormat 分支补发 reasoning_effort
   // ——GLM 思考强度只受 effort 控制（实测 1759 vs 100 字符），不发等于放任模型
   // 默认强度。客户端配套在 openclawConfigSync 下发 zai compat + 值域 + levelMap。
@@ -100,6 +104,9 @@ const RETAINED_PATCHES = [
   // 2026-11-18（算法口径第 2 轮）：计数按族去重（COALESCE(root_session_id,
   // session_id)）+ 市场融合基线走 propose+apply（产生 seq=1 回退快照）。
   'openclaw-skill-evolution-family-dedupe-and-merge-baseline.patch',
+  // 2026-11-19（加密分支合并对齐）：自进化 S1/S3/S4/S5 对加密技能的显式排除
+  // （与工坊三道闸同判据 isEncryptedSkillFileSync）。
+  'openclaw-skill-evolution-encrypted-exclusion.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

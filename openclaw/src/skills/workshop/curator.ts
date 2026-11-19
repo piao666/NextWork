@@ -11,6 +11,7 @@ import {
   getNodeSqliteKysely,
 } from "../../infra/kysely-sync.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import { readConfigMachineState } from "../../state/config-machine-state.js";
 import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
 import {
@@ -461,7 +462,11 @@ export function listTrackedSkillFiles(options: OpenClawStateDatabaseOptions = {}
       files.add(row.skill_file);
     }
   }
-  return [...files];
+  // 1119（加密分支合并对齐）：加密技能不进自进化候选——它的磁盘是 OCENC1
+  // 密文，定向回溯读不到可分析正文（read wrapper 的虚拟供给只在主对话 read
+  // 路径）。与工坊三道闸（加密分支 98de72b23）同一口径：usage 落库本身照常
+  // （不算错误），只是进化链路枚举候选时跳过。
+  return [...files].filter((skillFile) => !isEncryptedSkillFileSync(skillFile));
 }
 
 /** 定向回溯的触发门槛（算法 §4.1）：>= 3 个不同 confirmed 会话。 */

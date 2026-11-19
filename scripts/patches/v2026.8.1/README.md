@@ -2514,3 +2514,28 @@ store/types/history-scan 家族（均有叠层）。
 **生效条件**：改的是引擎源码 → **必须重建 runtime**。
 
 **退役条件**：同 decrypt 补丁，整体随技能加密特性退役。
+
+## 自进化 × 加密技能合并对齐：四处显式排除闸（1119）
+
+**patch 名**：`openclaw-skill-evolution-encrypted-exclusion.patch`（153 行 / 5 文件）。
+
+**背景**：加密分支（feat/11-12-skill-encryption，合并 commit 416b76040）的工坊
+三道闸（G1/G2/G3）在分叉点 fddbc9223 之前，不知道 1118 的自进化新链路。合并后
+S1-S5 对加密技能的行为靠 G3（readWorkspaceSkillFile 的 ENCRYPTED_SKILL_NOT_EDITABLE
+throw）天然兜底，但错误形态差（warn 噪音 / 500 / 库存异常）。本 patch 显式化。
+
+**四处排除**（全部与三道闸同判据 `isEncryptedSkillFileSync`，6 字节 magic 嗅探）：
+- S1 `applied-judge-runner`：判定候选循环跳过加密技能（不参与 applied 计数）；
+- S3 `curator.listTrackedSkillFiles`：进化候选枚举剔除（usage 落库照常，只是
+  不进定向回溯）；
+- S4 `rollback-chain.rollbackSkillVersion`：入口返回 skipped（"encrypted skill
+  is not rollbackable"）；
+- S5 网关 mergeMarket handler：返回 error（加密技能不参与市场融合；不拦的话
+  密文喂融合模型 + 写盘撞加密写守卫）。
+
+**测试**：encrypted-gates.test 新增 1 用例（S3 枚举剔除加密技能）7 passed；
+自进化回归面（applied-model-judge/curator/rollback-chain×2/market-merge）
+71 passed；tsc 我的 4 文件 0 新错误。
+
+**生效条件**：需重建 runtime 并重启应用。
+
