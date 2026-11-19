@@ -1,0 +1,28 @@
+{
+  "id": "memory-write",
+  "name": "NextWork Memory Write",
+  "description": "Controlled MEMORY.md writes for the desktop agent, gated by the main-process dedupe pipeline.",
+  "contracts": {
+    "tools": [
+      "memory_write"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "callbackUrl": {
+        "type": "string",
+        "description": "Loopback callback URL owned by the NextWork main process"
+      },
+      "secret": {
+        "type": "string",
+        "description": "Per-process bridge secret"
+      },
+      "requestTimeoutMs": {
+        "type": "number",
+        "minimum": 1000
+      }
+    }
+  }
+}
