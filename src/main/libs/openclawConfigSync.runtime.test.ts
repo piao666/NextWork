@@ -765,7 +765,9 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.installs).toBeUndefined();
     expect(config.plugins.entries['runtime-injected-plugin']).toEqual({ enabled: true });
     expect(config.plugins.allow).toContain('runtime-injected-plugin');
-    expect(config.plugins.slots.memory).toBe('memory-core');
+    // createSync 默认 memoryEnabled=false：记忆总开关关闭时槽位写 'none'（见
+    // 「turns memory search and the memory slot off」用例）。
+    expect(config.plugins.slots.memory).toBe('none');
     expect(config.gateway.port).toBe(18789);
   });
 
@@ -807,6 +809,69 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
     expect(config.memory.search.remote).toBeUndefined();
     expect(config.agents.defaults.memorySearch).toBeUndefined();
+  });
+
+  test('turns memory search and the memory slot off when memoryEnabled is false', async () => {
+    const sync = await createSync({
+      getCoworkConfig: () => ({
+        workingDirectory: tmpDir,
+        systemPrompt: '',
+        executionMode: 'local',
+        agentEngine: 'openclaw',
+        memoryEnabled: false,
+        memoryImplicitUpdateEnabled: false,
+        memoryLlmJudgeEnabled: false,
+        memoryGuardLevel: 'balanced',
+        memoryUserMemoriesMaxItems: 100,
+        skipMissedJobs: false,
+        embeddingEnabled: false,
+        embeddingProvider: 'openai',
+        embeddingModel: '',
+        embeddingLocalModelPath: '',
+        embeddingVectorWeight: 0.7,
+        embeddingRemoteBaseUrl: '',
+        embeddingRemoteApiKey: '',
+      }),
+    });
+
+    const result = sync.sync('memory-search-disabled');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.memory.search.enabled).toBe(false);
+    // 'none' 是引擎官方的关闭槽位语义（openclaw/src/plugins/slots.ts）。
+    expect(config.plugins.slots.memory).toBe('none');
+  });
+
+  test('keeps memory search and the memory slot on when memoryEnabled is true', async () => {
+    const sync = await createSync({
+      getCoworkConfig: () => ({
+        workingDirectory: tmpDir,
+        systemPrompt: '',
+        executionMode: 'local',
+        agentEngine: 'openclaw',
+        memoryEnabled: true,
+        memoryImplicitUpdateEnabled: false,
+        memoryLlmJudgeEnabled: false,
+        memoryGuardLevel: 'balanced',
+        memoryUserMemoriesMaxItems: 100,
+        skipMissedJobs: false,
+        embeddingEnabled: false,
+        embeddingProvider: 'openai',
+        embeddingModel: '',
+        embeddingLocalModelPath: '',
+        embeddingVectorWeight: 0.7,
+        embeddingRemoteBaseUrl: '',
+        embeddingRemoteApiKey: '',
+      }),
+    });
+
+    const result = sync.sync('memory-search-enabled');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.memory.search.enabled).toBe(true);
+    expect(config.plugins.slots.memory).toBe('memory-core');
   });
 
   test('configures OpenClaw chat image attachment limit to 30MB', async () => {
@@ -2478,8 +2543,10 @@ describe('OpenClawConfigSync runtime config output', () => {
     const result = sync.sync('dreaming-disabled-cleanup');
     expect(result.ok).toBe(true);
 
+    // 记忆总开关关闭：槽位写 'none'，但 memory-core 条目本身（dreaming 配置）
+    // 仍保留，重新打开开关时无需再等一次 dreaming 写入。
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.plugins.slots.memory).toBe('memory-core');
+    expect(config.plugins.slots.memory).toBe('none');
     expect(config.plugins.allow).toContain('memory-core');
     expect(config.plugins.entries['memory-core']).toEqual({
       enabled: true,
@@ -2516,7 +2583,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(result.ok).toBe(true);
 
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.plugins.slots.memory).toBe('memory-core');
+    expect(config.plugins.slots.memory).toBe('none');
     expect(config.plugins.allow).toContain('memory-core');
     expect(config.plugins.entries['memory-core']).toEqual({
       enabled: true,

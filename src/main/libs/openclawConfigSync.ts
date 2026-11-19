@@ -1141,42 +1141,6 @@ const _MANAGED_MATH_FORMAT_PROMPT = [
   '  render TeX — use readable plain-text notation there.',
 ].join('\n');
 
-const _MANAGED_MEMORY_POLICY_PROMPT = [
-  '## Memory Policy',
-  '',
-  '**Write before you confirm.** When the user expresses any intent to persist information',
-  '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
-  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
-  'memory file BEFORE replying that you have remembered it.',
-  '',
-  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
-  '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
-  '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
-  '- "Mental notes" do not survive session restarts. Files do.',
-  '',
-  '**Daily log intent is the same rule.** When the user asks you to record work progress',
-  '— "记录今天的进展", "记一下今天的工作", "每天记录日报", "today\'s progress", "daily log/report",',
-  '"工作日志", "日报", or similar — the content MUST be written to `memory/YYYY-MM-DD.md`',
-  '(the date of the work, today by default) before you confirm. Append to the existing',
-  'file for that date; never overwrite it, and never let a "记好了" reply stand in for',
-  'the write. Each progress item is one top-level bullet (`- `) with its date/time context',
-  'so later aggregation can quote it directly.',
-  '',
-  '**Read before you summarize.** When asked to summarize or review a period of work',
-  '— 周报 / weekly report / 月报 / monthly report / "本周进展" / "review this week" — you MUST',
-  'first read the `memory/YYYY-MM-DD.md` files covering that date range (cron sessions',
-  'share this same workspace, so daily logs written from any conversation are readable',
-  'here) and base the summary on what those files actually contain. If the files for the',
-  'period are missing or empty, say so plainly instead of inventing content.',
-  '',
-  '**MEMORY.md format.** Keep each memory readable as one self-contained block:',
-  '',
-  '- One memory = one top-level bullet. Put related details on indented child',
-  '  bullets inside the same block, never as separate top-level bullets.',
-  '- Group related memories under `## <topic>` headings.',
-  '- Do not split a single fact across multiple top-level bullets.',
-].join('\n');
-
 const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '# AGENTS.md - Your Workspace',
   '',
@@ -3575,7 +3539,9 @@ export class OpenClawConfigSync {
       },
       memory: {
         search: {
-          enabled: true,
+          // 记忆总开关（设置「记忆」页）：关闭时同时把 plugins.slots.memory
+          // 置为 'none'（见下方 plugins.slots），引擎据此不加载 memory-core。
+          enabled: coworkConfig.memoryEnabled !== false,
           provider: coworkConfig.embeddingEnabled
             ? (['openai', 'gemini', 'voyage', 'mistral', 'ollama'].includes(coworkConfig.embeddingProvider)
               ? coworkConfig.embeddingProvider
@@ -3927,7 +3893,11 @@ export class OpenClawConfigSync {
                 deny: [],
                 slots: {
                   ...((existingPlugins as Record<string, unknown>).slots as Record<string, unknown> | undefined),
-                  memory: OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+                  // 'none' 是引擎官方的「关闭槽位」语义（openclaw/src/plugins/slots.ts），
+                  // 记忆总开关关闭时用它卸载 memory-core，而不是继续选中。
+                  memory: coworkConfig.memoryEnabled !== false
+                    ? OPENCLAW_MEMORY_CORE_PLUGIN_ID
+                    : 'none',
                 },
                 entries: pluginEntries,
               },

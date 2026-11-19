@@ -21,7 +21,102 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { normalizeSemanticKey, scoreSimilarity } from './memoryDedup';
+import {
+  hashMemoryFileContent,
+  withMemoryFileLockSync,
+  writeMemoryFileAtomicSync,
+} from './memoryFileAtomic';
+
 const TAG = '[OpenClaw Memory]';
+
+/**
+ * MEMORY.md 语义去重的判定阈值。
+ *
+ * **不是** `memoryDedup.NEAR_DUPLICATE_MIN_SCORE`（0.82）。那个值是给
+ * SQLite 路径定的，本文件实测后不能用，原因见下。
+ *
+ * 2026-11-19 用 15 组「最小对比对」（同句式只换一个关键成分：人名、编号、
+ * 日期、IP、否定词）量了两类文本的分数分布：
+ *
+ * | 类别 | 分数区间 |
+ * |---|---|
+ * | **不同事实**（必须不判重） | 0.7222 – **0.8947** |
+ * | **同一事实**（希望判重） | **0.8333** – 1.0000 |
+ *
+ * 两者**重叠**（0.8333–0.8947）。也就是说：**没有任何阈值能同时做到
+ * 「不漏判」和「不误杀」**。0.82 落在不同事实的区间里，必然误杀——
+ * 实测会被吞掉的有：
+ *
+ * ```
+ * 0.8947  我喜欢深色模式…调试代码  ≠  我喜欢浅色模式…调试代码
+ * 0.8889  项目 A 的负责人是张三  ≠  项目 B 的负责人是张三
+ * 0.8750  第 0 条记忆：…编号 0   ≠  第 7 条记忆：…编号 7
+ * 0.8696  这是个阻塞上线的严重问题  ≠  这不是个阻塞上线的严重问题
+ * 0.8462  用户偏好中文回复  ≠  用户偏好英文回复
+ * ```
+ *
+ * 取 **0.94**：在实测样本上与不同事实（上限 0.8947）留出 0.045 的余量，
+ * 同时仍能拦住「归一化后相同」（1.0）与人称前缀改写（0.9492–0.9714）。
+ *
+ * **代价必须说清楚**：0.94 只能拦住**近乎逐字**的重复。换词改写
+ *（"我偏好深色模式" vs "我更喜欢暗色主题"）本来就是 0 分，任何阈值都拦不住。
+ * 这不是 bug，是字符 bigram + 词频算法的能力上限；要真正做语义去重必须
+ * 换算法（同义词表 / embedding），调阈值救不了。
+ *
+ * 方向上的取舍：**阈值偏高 = 宁可留两条，也不吞掉一条不同的事实。**
+ * 漏判的代价是冗余（用户能看见、能手动删），误杀的代价是静默丢数据。
+ */
+const MEMORY_SEMANTIC_DUPLICATE_THRESHOLD = 0.94;
+
+/**
+ * 参与语义去重的最短归一化长度（去掉空白后计字符）。
+ *
+ * 兜底用：极短文本上一个字符的差异就能把分数推得很高，而短文本里
+ * 「只差一个字」通常恰恰是**不同的事实**（编号、人名、项目名）。
+ * 低于这个长度只走精确指纹去重（归一化后完全相同才跳过）。
+ */
+const SEMANTIC_DEDUP_MIN_LENGTH = 16;
+
+/**
+ * 这条文本是否该参与语义判重。
+ *
+ * 调用方必须传**已归一化**的 key（见 `memoryDedup.scoreSimilarity` 的约定）。
+ */
+function shouldRunSemanticDedup(normalizedKey: string): boolean {
+  return normalizedKey.replace(/\s+/g, '').length >= SEMANTIC_DEDUP_MIN_LENGTH;
+}
+
+/**
+ * 两条文本是否**只差数字**（编号、日期、端口、版本号、IP 段…）。
+ *
+ * 为什么这条规则必要：字符 bigram 会被**共享的模板文字**淹没。实测
+ * `第 0 条记忆：…编号 0…` vs `第 11 条记忆：…编号 11…` 得 0.9688，
+ * 越过任何合理阈值——但这两条说的是**不同的东西**，数字就是内容本身。
+ *
+ * 判据：把数字全部抹掉后如果两串**完全相同**，说明唯一的差异是数字，
+ * 那它们必然是不同的事实（同一个事实不会既写「编号 0」又写「编号 11」）。
+ *
+ * 这条规则只往「不判重」方向生效，不会增加误杀风险。
+ */
+function differsOnlyByDigits(left: string, right: string): boolean {
+  const stripDigits = (value: string) => value.replace(/\p{N}+/gu, '');
+  const leftStripped = stripDigits(left);
+  return leftStripped === stripDigits(right) && leftStripped !== left;
+}
+
+/**
+ * 该候选是否构成近重复。
+ *
+ * 分数达标**且**不是「只差数字」——后者是不同的事实。
+ */
+function isMemoryNearDuplicate(currentText: string, incomingText: string, score: number): boolean {
+  if (score < MEMORY_SEMANTIC_DUPLICATE_THRESHOLD) return false;
+  return !differsOnlyByDigits(
+    normalizeSemanticKey(currentText),
+    normalizeSemanticKey(incomingText),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,6 +129,25 @@ export interface OpenClawMemoryEntry {
   text: string;
   /** Nearest preceding `##` (or deeper) heading, when present. */
   section?: string;
+}
+
+/**
+ * 写入入口的返回值：在条目本身之外附带「这次到底写没写」。
+ *
+ * 用可选字段而不是 `{ ok, entry }` 联合类型，是为了让所有既有调用方
+ *（`entry.id` / `entry.text`）一行不改；新增的判定只看 `duplicate`。
+ *
+ * 为什么必须能分辨：`addMemoryEntry` 命中近重复时会返回**已存在的那条**，
+ * 如果 UI 只看到「一个 entry」就报「已保存」，用户会以为自己的新说法被
+ * 接受了，实际落盘的是旧文本——这是静默的数据丢失。
+ */
+export interface OpenClawMemoryWriteResult extends OpenClawMemoryEntry {
+  /** 本次被判定为近重复而**没有落盘**（返回的是已存在的那条）。 */
+  duplicate?: boolean;
+  /** `duplicate` 为真时，命中的相似度分数（0–1）。 */
+  matchScore?: number;
+  /** `duplicate` 为真时，命中的已有条目的 id。 */
+  matchedId?: string;
 }
 
 export interface OpenClawMemoryStats {
@@ -306,17 +420,39 @@ function readFileOrEmpty(filePath: string): string {
 }
 
 /**
- * One-time safety net: before the first block-aware write touches an existing
- * file, keep a snapshot next to it. Never overwritten afterwards.
+ * 轮转备份：每次写入前把当前文件内容（即本次写入的 preimage）落盘到
+ * `${filePath}.bak`，同时把上一代 `.bak` 轮转为 `${filePath}.bak.1`。
+ *
+ * 轮转语义（只保留 2 个世代）：
+ * - 回滚到上一版 = 读 `.bak`
+ * - 回滚到上上版 = 读 `.bak.1`
+ *
+ * 轮转采用「先 unlink 旧的 `.bak.1` 再 rename」：Windows 上 `fs.renameSync`
+ * 在目标已存在时会抛 EEXIST/EPERM，必须先删除；相比 `fs.copyFileSync`，
+ * rename 是原子移动，不会留下「复制到一半」的中间态。
+ *
+ * 内容为空（全新文件）时跳过备份；备份失败只告警，绝不阻断主写入。
+ *
+ * 这里是本文件**唯一**保留的裸 `fs.writeFileSync`，且是有意为之：`.bak`
+ * 只是回滚快照，不是数据源——写坏它不会丢任何记忆，而走
+ * `writeMemoryFileAtomicSync` 反而会让「快照」也参与哈希复核，把回滚路径
+ * 变成又一个失败点。所有调用方都已在 `withMemoryFileLockSync` 内，因此
+ * 并发写 `.bak` 本身也是串行的。
  */
 function ensureBackup(filePath: string, originalContent: string): void {
   if (!originalContent.trim()) return;
   const backupPath = `${filePath}.bak`;
+  const previousBackupPath = `${backupPath}.1`;
   try {
-    if (!fs.existsSync(backupPath)) {
-      fs.writeFileSync(backupPath, originalContent, 'utf8');
-      console.log(`${TAG} ensureBackup: snapshot saved to ${backupPath}`);
+    if (fs.existsSync(backupPath)) {
+      // 丢弃最老一代：目标存在时 rename 会失败，先删再 rename。
+      if (fs.existsSync(previousBackupPath)) {
+        fs.unlinkSync(previousBackupPath);
+      }
+      fs.renameSync(backupPath, previousBackupPath);
     }
+    fs.writeFileSync(backupPath, originalContent, 'utf8');
+    console.log(`${TAG} ensureBackup: snapshot rotated — ${backupPath} (previous → ${previousBackupPath})`);
   } catch (error) {
     console.warn(`${TAG} ensureBackup: failed —`, error instanceof Error ? error.message : error);
   }
@@ -339,101 +475,184 @@ export function readMemoryEntries(filePath: string): OpenClawMemoryEntry[] {
   return parseMemoryMd(readFileOrEmpty(filePath));
 }
 
-export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryEntry {
+/**
+ * 追加一条记忆。
+ *
+ * 两级去重（`memory_fix.md` §4.2.2）：
+ * 1. **精确匹配** — 归一化文本的 SHA-1 指纹与现有条目相同 → 直接返回已有条目。
+ * 2. **语义匹配** — `scoreSimilarity` ≥ `MEMORY_SEMANTIC_DUPLICATE_THRESHOLD` → 视为重复，
+ *    并用 `choosePreferredText` 决定保留哪条文本（不新增块）。
+ *
+ * 整个「读 → 判重 → 写」在 `withMemoryFileLockSync` 内完成：并发调用必须
+ * 串行，否则两次调用都会看到「不存在」而各写一遍。
+ *
+ * 抛 `MemoryWriteConflictError` 表示文件在窗口期内被改动，调用方应提示重试。
+ */
+export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWriteResult {
   const blockLines = serializeEntryLines(text);
   const displayText = blockDisplayText(blockLines);
   const id = fingerprint(displayText);
 
-  const original = readFileOrEmpty(filePath);
-  const { segments, trailingSection } = parseMemorySegments(original);
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readFileOrEmpty(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments, trailingSection } = parseMemorySegments(original);
 
-  const existing = segments.find((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (existing?.entry) {
-    console.log(`${TAG} addMemoryEntry: duplicate skipped (id=${id.slice(0, 8)}…)`);
-    return existing.entry;
-  }
+    // ---- ① 精确匹配 ----
+    const existing = segments.find((segment) => segment.kind === 'entry' && segment.entry?.id === id);
+    if (existing?.entry) {
+      console.log(`${TAG} addMemoryEntry: duplicate skipped (id=${id.slice(0, 8)}…)`);
+      return { ...existing.entry, duplicate: true, matchScore: 1, matchedId: existing.entry.id };
+    }
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, appendBlocksToContent(original, [blockLines.join('\n')]), 'utf8');
+    // ---- ② 语义匹配（仅对足够长的文本，见 SEMANTIC_DEDUP_MIN_LENGTH）----
+    const incomingKey = normalizeSemanticKey(displayText);
+    if (shouldRunSemanticDedup(incomingKey)) {
+      let best: { segment: MemorySegment; score: number } | undefined;
+      for (const segment of segments) {
+        if (segment.kind !== 'entry' || !segment.entry) continue;
+        const score = scoreSimilarity(normalizeSemanticKey(segment.entry.text), incomingKey);
+        if (isMemoryNearDuplicate(segment.entry.text, displayText, score)
+          && (!best || score > best.score)) {
+          best = { segment, score };
+        }
+      }
+      if (best?.segment.entry) {
+        console.log(
+          `${TAG} addMemoryEntry: near-duplicate skipped (score=${best.score.toFixed(4)}) `
+          + `"${displayText.slice(0, 30)}…" ≈ "${best.segment.entry.text.slice(0, 30)}…"`,
+        );
+        return {
+          ...best.segment.entry,
+          duplicate: true,
+          matchScore: best.score,
+          matchedId: best.segment.entry.id,
+        };
+      }
+    }
 
-  const entry: OpenClawMemoryEntry = {
-    id,
-    text: displayText,
-    ...(trailingSection ? { section: trailingSection } : {}),
-  };
-  console.log(`${TAG} addMemoryEntry: added "${displayText.slice(0, 40)}…" (id=${id.slice(0, 8)}…)`);
-  return entry;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(
+      filePath,
+      appendBlocksToContent(original, [blockLines.join('\n')]),
+      { expectedHash },
+    );
+
+    const entry: OpenClawMemoryEntry = {
+      id,
+      text: displayText,
+      ...(trailingSection ? { section: trailingSection } : {}),
+    };
+    console.log(`${TAG} addMemoryEntry: added "${displayText.slice(0, 40)}…" (id=${id.slice(0, 8)}…)`);
+    return entry;
+  });
 }
 
+/**
+ * 更新一条记忆。
+ *
+ * 更新同样要过去重门槛：否则「先写 A → 改成 B → 再改回 A」这条路径能
+ * 绕过 `addMemoryEntry` 的语义判重，最终留下两条等价内容。
+ */
 export function updateMemoryEntry(
   filePath: string,
   id: string,
   newText: string,
-): OpenClawMemoryEntry | null {
+): OpenClawMemoryWriteResult | null {
   const blockLines = serializeEntryLines(newText);
   const displayText = blockDisplayText(blockLines);
 
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (index === -1) {
-    console.warn(`${TAG} updateMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
-    return null;
-  }
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readFileOrEmpty(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments } = parseMemorySegments(original);
+    const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
+    if (index === -1) {
+      console.warn(`${TAG} updateMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
+      return null;
+    }
 
-  const target = segments[index];
-  const section = target.entry?.section;
-  // Note: ID changes because it's content-based (fingerprint of text)
-  const updated: OpenClawMemoryEntry = {
-    id: fingerprint(displayText),
-    text: displayText,
-    ...(section ? { section } : {}),
-  };
+    const target = segments[index];
+    const section = target.entry?.section;
+    // Note: ID changes because it's content-based (fingerprint of text)
+    const updated: OpenClawMemoryEntry = {
+      id: fingerprint(displayText),
+      text: displayText,
+      ...(section ? { section } : {}),
+    };
 
-  if (target.entry?.text === displayText) {
+    if (target.entry?.text === displayText) {
+      return updated;
+    }
+
+    // 语义判重：改后的文本与**另一条**已有条目等价 → 拒绝这次更新，
+    // 返回那条已有条目（调用方据此提示「已存在相似记忆」）。
+    const updatedKey = normalizeSemanticKey(displayText);
+    if (shouldRunSemanticDedup(updatedKey)) {
+      for (let i = 0; i < segments.length; i += 1) {
+        if (i === index) continue;
+        const other = segments[i];
+        if (other.kind !== 'entry' || !other.entry) continue;
+        const score = scoreSimilarity(normalizeSemanticKey(other.entry.text), updatedKey);
+        if (isMemoryNearDuplicate(other.entry.text, displayText, score)) {
+          console.log(
+            `${TAG} updateMemoryEntry: near-duplicate rejected (score=${score.toFixed(4)}, `
+            + `id=${id.slice(0, 8)}… ≈ ${other.entry.id.slice(0, 8)}…)`,
+          );
+          return {
+            ...other.entry,
+            duplicate: true,
+            matchScore: score,
+            matchedId: other.entry.id,
+          };
+        }
+      }
+    }
+
+    const oldText = target.entry?.text ?? '';
+    segments[index] = { kind: 'entry', lines: blockLines, entry: updated };
+
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
+    console.log(`${TAG} updateMemoryEntry: "${oldText.slice(0, 30)}…" → "${displayText.slice(0, 30)}…"`);
     return updated;
-  }
-
-  const oldText = target.entry?.text ?? '';
-  segments[index] = { kind: 'entry', lines: blockLines, entry: updated };
-
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, segmentsToContent(segments), 'utf8');
-  console.log(`${TAG} updateMemoryEntry: "${oldText.slice(0, 30)}…" → "${displayText.slice(0, 30)}…"`);
-  return updated;
+  });
 }
 
 export function deleteMemoryEntry(filePath: string, id: string): boolean {
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (index === -1) {
-    console.warn(`${TAG} deleteMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
-    return false;
-  }
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readFileOrEmpty(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments } = parseMemorySegments(original);
+    const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
+    if (index === -1) {
+      console.warn(`${TAG} deleteMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
+      return false;
+    }
 
-  const removedText = segments[index].entry?.text;
-  segments.splice(index, 1);
+    const removedText = segments[index].entry?.text;
+    segments.splice(index, 1);
 
-  // Collapse the now-doubled blank separator around the removed block.
-  const prev = index > 0 ? segments[index - 1] : undefined;
-  const next = index < segments.length ? segments[index] : undefined;
-  if (
-    prev?.kind === 'verbatim' &&
-    next?.kind === 'verbatim' &&
-    prev.lines[prev.lines.length - 1]?.trim() === '' &&
-    next.lines[0]?.trim() === ''
-  ) {
-    prev.lines.pop();
-  }
+    // Collapse the now-doubled blank separator around the removed block.
+    const prev = index > 0 ? segments[index - 1] : undefined;
+    const next = index < segments.length ? segments[index] : undefined;
+    if (
+      prev?.kind === 'verbatim' &&
+      next?.kind === 'verbatim' &&
+      prev.lines[prev.lines.length - 1]?.trim() === '' &&
+      next.lines[0]?.trim() === ''
+    ) {
+      prev.lines.pop();
+    }
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, segmentsToContent(segments), 'utf8');
-  console.log(`${TAG} deleteMemoryEntry: removed "${removedText?.slice(0, 40)}…"`);
-  return true;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
+    console.log(`${TAG} deleteMemoryEntry: removed "${removedText?.slice(0, 40)}…"`);
+    return true;
+  });
 }
 
 export function searchMemoryEntries(
@@ -459,12 +678,15 @@ export function readMemoryFileRaw(filePath: string): string {
 }
 
 export function writeMemoryFileRaw(filePath: string, content: string): void {
-  ensureDir(filePath);
-  const original = readFileOrEmpty(filePath);
-  ensureBackup(filePath, original);
-  const next = content === '' || content.endsWith('\n') ? content : `${content}\n`;
-  fs.writeFileSync(filePath, next, 'utf8');
-  console.log(`${TAG} writeMemoryFileRaw: wrote ${next.length} chars to ${filePath}`);
+  withMemoryFileLockSync(filePath, () => {
+    ensureDir(filePath);
+    const original = readFileOrEmpty(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    ensureBackup(filePath, original);
+    const next = content === '' || content.endsWith('\n') ? content : `${content}\n`;
+    writeMemoryFileAtomicSync(filePath, next, { expectedHash });
+    console.log(`${TAG} writeMemoryFileRaw: wrote ${next.length} chars to ${filePath}`);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -492,29 +714,32 @@ function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
 
 /** Append the given texts as blocks, skipping ones that already exist. */
 function appendMemoryTexts(filePath: string, texts: string[]): number {
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const existing = collectExistingFingerprints(segments);
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readFileOrEmpty(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments } = parseMemorySegments(original);
+    const existing = collectExistingFingerprints(segments);
 
-  const blocks: string[] = [];
-  for (const raw of texts) {
-    let blockLines: string[];
-    try {
-      blockLines = serializeEntryLines(raw);
-    } catch {
-      continue;
+    const blocks: string[] = [];
+    for (const raw of texts) {
+      let blockLines: string[];
+      try {
+        blockLines = serializeEntryLines(raw);
+      } catch {
+        continue;
+      }
+      const id = fingerprint(blockDisplayText(blockLines));
+      if (existing.has(id)) continue;
+      existing.add(id);
+      blocks.push(blockLines.join('\n'));
     }
-    const id = fingerprint(blockDisplayText(blockLines));
-    if (existing.has(id)) continue;
-    existing.add(id);
-    blocks.push(blockLines.join('\n'));
-  }
-  if (blocks.length === 0) return 0;
+    if (blocks.length === 0) return 0;
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, appendBlocksToContent(original, blocks), 'utf8');
-  return blocks.length;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, appendBlocksToContent(original, blocks), { expectedHash });
+    return blocks.length;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -636,11 +861,17 @@ export function readBootstrapFile(workingDirectory: string | undefined, filename
 
 /**
  * Write content to a bootstrap file, creating the directory if needed.
+ *
+ * 走同一套加锁 + 原子写：USER.md 同时被设置页（用户手改）和引擎的
+ * workspace scaffold 逻辑写，裸写会让后写者静默覆盖先写者。
  */
 export function writeBootstrapFile(workingDirectory: string | undefined, filename: string, content: string): void {
   const filePath = resolveBootstrapFilePath(workingDirectory, filename);
-  ensureDir(filePath);
-  fs.writeFileSync(filePath, content, 'utf8');
+  withMemoryFileLockSync(filePath, () => {
+    ensureDir(filePath);
+    const expectedHash = hashMemoryFileContent(readFileOrEmpty(filePath));
+    writeMemoryFileAtomicSync(filePath, content, { expectedHash });
+  });
   console.log(`${TAG} writeBootstrapFile: wrote ${filename} (${content.length} chars) to ${filePath}`);
 }
 
@@ -708,7 +939,11 @@ function migrateOpenClawWorkspaceScaffold(
   const normalizedContent = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   const normalizedTemplate = bundledTemplate?.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (normalizedTemplate && normalizedContent === normalizedTemplate) {
-    fs.writeFileSync(filePath, `${minimalContent}\n`, 'utf8');
+    withMemoryFileLockSync(filePath, () => {
+      writeMemoryFileAtomicSync(filePath, `${minimalContent}\n`, {
+        expectedHash: hashMemoryFileContent(readFileOrEmpty(filePath)),
+      });
+    });
     console.log(`${TAG} ensureDefaultIdentity: minimized default ${filename} at ${filePath}`);
   }
 }
@@ -724,7 +959,11 @@ export function ensureDefaultIdentity(workingDirectory: string | undefined): voi
   if (!existing.trim() || isOpenClawIdentityScaffold(existing) || isLegacyDefaultIdentity(existing)) {
     const defaultContent = getDefaultIdentity();
     ensureDir(filePath);
-    fs.writeFileSync(filePath, defaultContent, 'utf8');
+    withMemoryFileLockSync(filePath, () => {
+      writeMemoryFileAtomicSync(filePath, defaultContent, {
+        expectedHash: hashMemoryFileContent(readFileOrEmpty(filePath)),
+      });
+    });
     console.log(`${TAG} ensureDefaultIdentity: wrote default IDENTITY.md to ${filePath}`);
   }
 

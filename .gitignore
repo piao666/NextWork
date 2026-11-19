@@ -123,5 +123,9 @@ release-lockfree/
 _tmp_*
 delpaths.txt
 electron-smoke.log
+# Laya/B2 路由观测落盘目录（native-trace.jsonl、route-usage.jsonl、*-trace.jsonl）。
+# 运行时写在 userData 下；这条只防测试/本地脚本把它落到仓库根后被 git add -A 带走。
+/native-trace/
+/laya-shadow-logs/
 # Volcengine ASR 本地凭证（dev/userData 手工放置，绝不入库）
 volcAsrCredentials.local.json

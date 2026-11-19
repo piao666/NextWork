@@ -54,6 +54,15 @@ import {
   type CoworkContinuityCapsule,
 } from './libs/agentEngine/coworkContinuityCapsule';
 import {
+  choosePreferredText,
+  NEAR_DUPLICATE_MIN_SCORE,
+  normalizeMatchKey,
+  normalizeMemoryText,
+  normalizeSemanticKey,
+  scoreSimilarity,
+  truncate,
+} from './libs/memoryDedup';
+import {
   type SessionProjection,
   type SessionProjectionChanges,
   SessionProjectionNotifications,
@@ -125,7 +134,6 @@ const DEFAULT_MEMORY_GUARD_LEVEL: CoworkMemoryGuardLevel = 'strict';
 const DEFAULT_MEMORY_USER_MEMORIES_MAX_ITEMS = 12;
 const MIN_MEMORY_USER_MEMORIES_MAX_ITEMS = 1;
 const MAX_MEMORY_USER_MEMORIES_MAX_ITEMS = 60;
-const MEMORY_NEAR_DUPLICATE_MIN_SCORE = 0.82;
 const MEMORY_PROCEDURAL_TEXT_RE =
   /(执行以下命令|run\s+(?:the\s+)?following\s+command|\b(?:cd|npm|pnpm|yarn|node|python|bash|sh|git|curl|wget)\b|\$[A-Z_][A-Z0-9_]*|&&|--[a-z0-9-]+|\/tmp\/|\.sh\b|\.bat\b|\.ps1\b)/i;
 const MEMORY_ASSISTANT_STYLE_TEXT_RE = /^(?:使用|use)\s+[A-Za-z0-9._-]+\s*(?:技能|skill)/i;
@@ -246,10 +254,6 @@ function parseIsoTimestampConfig(value: string | undefined): string {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : '';
 }
 
-function normalizeMemoryText(value: string): string {
-  return value.replace(/\s+/g, ' ').trim();
-}
-
 function normalizeStringIdList(values: string[] | undefined): string[] {
   if (!Array.isArray(values)) return [];
   const seen = new Set<string>();
@@ -302,158 +306,9 @@ function extractConversationSearchTerms(value: string): string[] {
   return terms.slice(0, 8);
 }
 
-function normalizeMemoryMatchKey(value: string): string {
-  return normalizeMemoryText(value)
-    .toLowerCase()
-    .replace(/[\u0000-\u001f]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function normalizeMemorySemanticKey(value: string): string {
-  const key = normalizeMemoryMatchKey(value);
-  if (!key) return '';
-  return key
-    .replace(/^(?:the user|user|i am|i m|i|my|me)\s+/i, '')
-    .replace(/^(?:该用户|这个用户|用户|本人|我的|我们|咱们|咱|我|你的|你)\s*/u, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function buildTokenFrequencyMap(value: string): Map<string, number> {
-  const tokens = value
-    .split(/\s+/g)
-    .map(token => token.trim())
-    .filter(Boolean);
-  const map = new Map<string, number>();
-  for (const token of tokens) {
-    map.set(token, (map.get(token) || 0) + 1);
-  }
-  return map;
-}
-
-function scoreTokenOverlap(left: string, right: string): number {
-  const leftMap = buildTokenFrequencyMap(left);
-  const rightMap = buildTokenFrequencyMap(right);
-  if (leftMap.size === 0 || rightMap.size === 0) return 0;
-
-  let leftCount = 0;
-  let rightCount = 0;
-  let intersection = 0;
-  for (const count of leftMap.values()) leftCount += count;
-  for (const count of rightMap.values()) rightCount += count;
-  for (const [token, leftValue] of leftMap.entries()) {
-    intersection += Math.min(leftValue, rightMap.get(token) || 0);
-  }
-
-  const denominator = Math.min(leftCount, rightCount);
-  if (denominator <= 0) return 0;
-  return intersection / denominator;
-}
-
-function buildCharacterBigramMap(value: string): Map<string, number> {
-  const compact = value.replace(/\s+/g, '').trim();
-  if (!compact) return new Map<string, number>();
-  if (compact.length <= 1) return new Map<string, number>([[compact, 1]]);
-
-  const map = new Map<string, number>();
-  for (let index = 0; index < compact.length - 1; index += 1) {
-    const gram = compact.slice(index, index + 2);
-    map.set(gram, (map.get(gram) || 0) + 1);
-  }
-  return map;
-}
-
-function scoreCharacterBigramDice(left: string, right: string): number {
-  const leftMap = buildCharacterBigramMap(left);
-  const rightMap = buildCharacterBigramMap(right);
-  if (leftMap.size === 0 || rightMap.size === 0) return 0;
-
-  let leftCount = 0;
-  let rightCount = 0;
-  let intersection = 0;
-  for (const count of leftMap.values()) leftCount += count;
-  for (const count of rightMap.values()) rightCount += count;
-  for (const [gram, leftValue] of leftMap.entries()) {
-    intersection += Math.min(leftValue, rightMap.get(gram) || 0);
-  }
-
-  const denominator = leftCount + rightCount;
-  if (denominator <= 0) return 0;
-  return (2 * intersection) / denominator;
-}
-
-function scoreMemorySimilarity(left: string, right: string): number {
-  if (!left || !right) return 0;
-  if (left === right) return 1;
-
-  const compactLeft = left.replace(/\s+/g, '');
-  const compactRight = right.replace(/\s+/g, '');
-  if (compactLeft && compactLeft === compactRight) {
-    return 1;
-  }
-
-  let phraseScore = 0;
-  if (
-    compactLeft &&
-    compactRight &&
-    (compactLeft.includes(compactRight) || compactRight.includes(compactLeft))
-  ) {
-    phraseScore =
-      Math.min(compactLeft.length, compactRight.length) /
-      Math.max(compactLeft.length, compactRight.length);
-  }
-
-  return Math.max(
-    phraseScore,
-    scoreTokenOverlap(left, right),
-    scoreCharacterBigramDice(left, right),
-  );
-}
-
-function scoreMemoryTextQuality(value: string): number {
-  const normalized = normalizeMemoryText(value);
-  if (!normalized) return 0;
-  let score = normalized.length;
-  if (/^(?:该用户|这个用户|用户)\s*/u.test(normalized)) {
-    score -= 12;
-  }
-  if (/^(?:the user|user)\b/i.test(normalized)) {
-    score -= 12;
-  }
-  if (/^(?:我|我的|我是|我有|我会|我喜欢|我偏好)/u.test(normalized)) {
-    score += 4;
-  }
-  if (/^(?:i|i am|i'm|my)\b/i.test(normalized)) {
-    score += 4;
-  }
-  return score;
-}
-
-function choosePreferredMemoryText(currentText: string, incomingText: string): string {
-  const normalizedCurrent = truncate(normalizeMemoryText(currentText), 360);
-  const normalizedIncoming = truncate(normalizeMemoryText(incomingText), 360);
-  if (!normalizedCurrent) return normalizedIncoming;
-  if (!normalizedIncoming) return normalizedCurrent;
-
-  const currentScore = scoreMemoryTextQuality(normalizedCurrent);
-  const incomingScore = scoreMemoryTextQuality(normalizedIncoming);
-  if (incomingScore > currentScore + 1) return normalizedIncoming;
-  if (currentScore > incomingScore + 1) return normalizedCurrent;
-  return normalizedIncoming.length >= normalizedCurrent.length
-    ? normalizedIncoming
-    : normalizedCurrent;
-}
-
 function buildMemoryFingerprint(text: string): string {
-  const key = normalizeMemoryMatchKey(text);
+  const key = normalizeMatchKey(text);
   return crypto.createHash('sha1').update(key).digest('hex');
-}
-
-function truncate(value: string, maxChars: number): string {
-  if (value.length <= maxChars) return value;
-  return `${value.slice(0, maxChars - 1)}…`;
 }
 
 function parseTimeToMs(input?: string | null): number | null {
@@ -809,15 +664,6 @@ export interface CoworkUserMemorySourceInput {
   sessionId?: string;
   messageId?: string;
   role?: 'user' | 'assistant' | 'tool' | 'system';
-}
-
-export interface CoworkUserMemoryStats {
-  total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 export interface CoworkConversationSearchRecord {
@@ -3551,7 +3397,7 @@ this.writeSessionProjections([id], () => {
     );
 
     if (!existing) {
-      const incomingSemanticKey = normalizeMemorySemanticKey(normalizedText);
+      const incomingSemanticKey = normalizeSemanticKey(normalizedText);
       if (incomingSemanticKey) {
         const candidates = this.getAll<CoworkUserMemoryRow>(`
           SELECT id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
@@ -3563,21 +3409,21 @@ this.writeSessionProjections([id], () => {
         let bestCandidate: CoworkUserMemoryRow | null = null;
         let bestScore = 0;
         for (const candidate of candidates) {
-          const candidateSemanticKey = normalizeMemorySemanticKey(candidate.text);
+          const candidateSemanticKey = normalizeSemanticKey(candidate.text);
           if (!candidateSemanticKey) continue;
-          const score = scoreMemorySimilarity(candidateSemanticKey, incomingSemanticKey);
+          const score = scoreSimilarity(candidateSemanticKey, incomingSemanticKey);
           if (score <= bestScore) continue;
           bestScore = score;
           bestCandidate = candidate;
         }
-        if (bestCandidate && bestScore >= MEMORY_NEAR_DUPLICATE_MIN_SCORE) {
+        if (bestCandidate && bestScore >= NEAR_DUPLICATE_MIN_SCORE) {
           existing = bestCandidate;
         }
       }
     }
 
     if (existing) {
-      const mergedText = choosePreferredMemoryText(existing.text, normalizedText);
+      const mergedText = choosePreferredText(existing.text, normalizedText);
       const mergedExplicit = existing.is_explicit ? 1 : explicitFlag;
       const mergedConfidence = Math.max(Number(existing.confidence) || 0, confidence);
       this.db
@@ -3789,39 +3635,6 @@ this.writeSessionProjections([id], () => {
       )
       .run(id);
     return memResult.changes > 0;
-  }
-
-  getUserMemoryStats(): CoworkUserMemoryStats {
-    const rows = this.getAll<{
-      status: string;
-      is_explicit: number;
-      count: number;
-    }>(`
-      SELECT status, is_explicit, COUNT(*) AS count
-      FROM user_memories
-      GROUP BY status, is_explicit
-    `, []);
-
-    const stats: CoworkUserMemoryStats = {
-      total: 0,
-      created: 0,
-      stale: 0,
-      deleted: 0,
-      explicit: 0,
-      implicit: 0,
-    };
-
-    for (const row of rows) {
-      const count = Number(row.count) || 0;
-      stats.total += count;
-      if (row.status === 'created') stats.created += count;
-      if (row.status === 'stale') stats.stale += count;
-      if (row.status === 'deleted') stats.deleted += count;
-      if (row.is_explicit) stats.explicit += count;
-      else stats.implicit += count;
-    }
-
-    return stats;
   }
 
   autoDeleteNonPersonalMemories(): number {

@@ -218,6 +218,219 @@ test('addMemoryEntry: throws for empty text', () => {
   }
 });
 
+// ==================== 语义去重 gate ====================
+
+test('addMemoryEntry: 精确重复 → 返回已有条目并标记 duplicate', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const first = addMemoryEntry(filePath, 'I prefer dark mode');
+
+    const second = addMemoryEntry(filePath, 'I prefer dark mode');
+
+    expect(second.duplicate).toBe(true);
+    expect(second.matchScore).toBe(1);
+    expect(second.matchedId).toBe(first.id);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 大小写/标点不同 → 精确指纹命中，不新增', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer Dark Mode.');
+
+    const second = addMemoryEntry(filePath, 'i prefer dark mode');
+
+    expect(second.duplicate).toBe(true);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 英文人称前缀改写 → 语义命中（实测 0.9492）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    // 归一化后 30 字符（≥ SEMANTIC_DEDUP_MIN_LENGTH），语义判重生效。
+    addMemoryEntry(filePath, 'I prefer dark mode for the code editor');
+
+    const second = addMemoryEntry(filePath, 'the user prefers dark mode for the code editor');
+
+    expect(second.duplicate).toBe(true);
+    expect(second.matchScore).toBeGreaterThanOrEqual(0.94);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 只差数字 → 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '第 0 条记忆：这是一条足够长的独立事实，编号 0');
+
+    // 抹掉数字后两串完全相同 → 唯一的差异是数字本身。
+    // 原始 bigram 分数会到 0.875（越过 0.82），但数字就是内容。
+    addMemoryEntry(filePath, '第 7 条记忆：这是一条足够长的独立事实，编号 7');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 长句只换一个词（浅色/深色）→ 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我喜欢深色模式，因为我经常在夜间工作调试代码');
+
+    // 原始 bigram 分数 0.8947——共享的模板文字把分数撑得很高。
+    addMemoryEntry(filePath, '我喜欢浅色模式，因为我经常在夜间工作调试代码');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 否定句 vs 肯定句 → 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '这是个阻塞上线的严重问题');
+
+    addMemoryEntry(filePath, '这不是个阻塞上线的严重问题');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 中文反义（喜欢 vs 讨厌）→ 低于阈值，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我喜欢深色模式并且经常在夜间工作');
+
+    addMemoryEntry(filePath, '我讨厌深色模式并且经常在夜间工作');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 中文同义改写 → 实测 0 分，两条都留（算法能力边界）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我偏爱深色模式并且经常在夜间工作');
+
+    // 字符 bigram 与词频都没有交集：这套算法判不出同义改写。
+    // 这里按实测钉死行为——真要支持必须换算法（同义词表 / embedding），
+    // 而不是调阈值。
+    addMemoryEntry(filePath, '我更喜欢使用暗色主题并且经常在夜间工作');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 完全无关的两条 → 正常追加', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    const second = addMemoryEntry(filePath, 'schedule the meeting for Friday');
+
+    expect(second.duplicate).toBeUndefined();
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 短文本只走精确去重，不做语义判重', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    // 归一化后仅 14 字符，低于 SEMANTIC_DEDUP_MIN_LENGTH。
+    // 若不设下限，`the user prefers dark mode` 的 bigram Dice 是 0.8889
+    //（越过 0.94 阈值？不，低于——但同样短的对会越过）。短文本里
+    //「只差一个字」通常就是不同的事实，所以整段跳过语义判重。
+    const second = addMemoryEntry(filePath, 'the user prefers dark mode');
+
+    expect(second.duplicate).toBeUndefined();
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 重复命中时不改写文件（内容与 mtime 都不变）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+    const before = fs.readFileSync(filePath, 'utf-8');
+    const beforeMtime = fs.statSync(filePath).mtimeMs;
+
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(before);
+    expect(fs.statSync(filePath).mtimeMs).toBe(beforeMtime);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 写入后不残留 .lock 侧车文件', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+    expect(fs.existsSync(`${filePath}.lock`)).toBe(false);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('updateMemoryEntry: 改成与另一条等价的文本 → 拒绝更新并返回已有条目', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode for the code editor');
+    const second = addMemoryEntry(filePath, 'I work in Beijing on the payment service');
+
+    const result = updateMemoryEntry(
+      filePath,
+      second.id,
+      'the user prefers dark mode for the code editor',
+    );
+
+    expect(result?.duplicate).toBe(true);
+    // 文件里仍是原来两条，second 的旧文本没有被改写。
+    const entries = parseMemoryMd(fs.readFileSync(filePath, 'utf-8'));
+    expect(entries.length).toBe(2);
+    expect(entries.some((e) => e.text === 'I work in Beijing on the payment service')).toBe(true);
+    expect(entries.some((e) => e.text === 'the user prefers dark mode for the code editor')).toBe(false);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
 // ==================== updateMemoryEntry ====================
 
 test('updateMemoryEntry: updates text of an existing entry', () => {
@@ -645,19 +858,35 @@ test('addMemoryEntry: multi-line input becomes one bullet block', () => {
   }
 });
 
-test('mutations create MEMORY.md.bak once and never overwrite it', () => {
+test('mutations rotate MEMORY.md.bak: .bak = previous version, .bak.1 = the one before', () => {
   const dir = makeTmpDir();
   try {
     const filePath = memFilePath(dir);
     addMemoryEntry(filePath, 'entry A');
+    // 首次写入前内容为空：不备份。
     expect(fs.existsSync(`${filePath}.bak`)).toBe(false);
 
-    const beforeB = fs.readFileSync(filePath, 'utf-8');
+    const afterA = fs.readFileSync(filePath, 'utf-8');
     addMemoryEntry(filePath, 'entry B');
-    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(beforeB);
+    // 第二次写入：.bak = 写入前内容（第一次写入后的内容）。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterA);
+    expect(fs.existsSync(`${filePath}.bak.1`)).toBe(false);
 
+    const afterB = fs.readFileSync(filePath, 'utf-8');
     addMemoryEntry(filePath, 'entry C');
-    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(beforeB);
+    // 第三次写入：.bak = 第三次写入前内容（第二次写入后的内容），
+    // .bak.1 = 上一代 .bak 的内容（第一次写入后的内容）。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterB);
+    expect(fs.readFileSync(`${filePath}.bak.1`, 'utf-8')).toBe(afterA);
+    // 只保留 2 个世代，不存在更老的 .bak.2。
+    expect(fs.existsSync(`${filePath}.bak.2`)).toBe(false);
+
+    const afterC = fs.readFileSync(filePath, 'utf-8');
+    addMemoryEntry(filePath, 'entry D');
+    // 第四次写入：最早的一代（afterA）被丢弃。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterC);
+    expect(fs.readFileSync(`${filePath}.bak.1`, 'utf-8')).toBe(afterB);
+    expect(fs.existsSync(`${filePath}.bak.2`)).toBe(false);
   } finally {
     cleanupDir(dir);
   }

@@ -3054,6 +3054,12 @@ class CoworkService {
     const api = window.electron?.cowork?.createMemoryEntry;
     if (!api) return null;
     const result = await api(input);
+    // 冲突（文件在读写窗口内被并发改动）必须**抛出**，不能返回 null。
+    // 返回 null 会被调用方当成「没拿到 entry 但也没报错」，最终落到
+    // 「保存成功」分支——写入其实失败了，用户看到的是静默丢失。
+    if (result?.conflict) {
+      throw new Error(result.error || 'Memory file changed while saving; please retry.');
+    }
     if (!result?.success || !result.entry) return null;
     return result.entry;
   }
@@ -3065,6 +3071,9 @@ class CoworkService {
     const api = window.electron?.cowork?.updateMemoryEntry;
     if (!api) return null;
     const result = await api(input);
+    if (result?.conflict) {
+      throw new Error(result.error || 'Memory file changed while saving; please retry.');
+    }
     if (!result?.success || !result.entry) return null;
     return result.entry;
   }
@@ -3073,6 +3082,9 @@ class CoworkService {
     const api = window.electron?.cowork?.deleteMemoryEntry;
     if (!api) return false;
     const result = await api(input);
+    if (result?.conflict) {
+      throw new Error(result.error || 'Memory file changed while deleting; please retry.');
+    }
     return Boolean(result?.success);
   }
 

@@ -363,15 +363,14 @@ interface CoworkUserMemoryEntry {
   id: string;
   text: string;
   section?: string;
+  /** 本次写入被去重判定为重复、未落盘（见 types/cowork.ts 的同名字段）。 */
+  duplicate?: boolean;
+  matchScore?: number;
+  matchedId?: string;
 }
 
 interface CoworkMemoryStats {
   total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 interface CoworkPermissionRequest {
@@ -1533,17 +1532,19 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; entries?: CoworkUserMemoryEntry[]; error?: string }>;
     createMemoryEntry: (input: {
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string; conflict?: boolean }>;
     updateMemoryEntry: (input: {
       id: string;
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
-    deleteMemoryEntry: (input: { id: string }) => Promise<{ success: boolean; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string; conflict?: boolean }>;
+    deleteMemoryEntry: (input: {
+      id: string;
+    }) => Promise<{ success: boolean; error?: string; conflict?: boolean }>;
     getMemoryStats: () => Promise<{ success: boolean; stats?: CoworkMemoryStats; error?: string }>;
     readMemoryFileRaw: () => Promise<{ success: boolean; content?: string; error?: string }>;
     writeMemoryFileRaw: (input: {
       content: string;
-    }) => Promise<{ success: boolean; error?: string }>;
+    }) => Promise<{ success: boolean; error?: string; conflict?: boolean }>;
     readBootstrapFile: (
       filename: string,
       options?: { agentId?: string },

@@ -502,6 +502,7 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { MemoryWriteConflictError } from './libs/memoryFileAtomic';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -648,8 +649,8 @@ import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
 import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
-import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
+import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -15480,6 +15481,12 @@ if (sessionAgentId !== 'main') {
         const entry = addMemoryEntry(filePath, input.text);
         return { success: true, entry };
       } catch (error) {
+        if (error instanceof MemoryWriteConflictError) {
+          // 文件在读写窗口内被别的写入方（引擎 dreaming / 另一个窗口）改动。
+          // 这不是数据损坏，是「请重试」——单独标出来，别让渲染层把它
+          // 当成普通失败提示。
+          return { success: false, conflict: true, error: error.message };
+        }
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to create memory entry',
@@ -15512,6 +15519,9 @@ if (sessionAgentId !== 'main') {
         }
         return { success: true, entry };
       } catch (error) {
+        if (error instanceof MemoryWriteConflictError) {
+          return { success: false, conflict: true, error: error.message };
+        }
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to update memory entry',
@@ -15534,6 +15544,9 @@ if (sessionAgentId !== 'main') {
         const success = deleteMemoryEntry(filePath, input.id);
         return success ? { success: true } : { success: false, error: 'Memory entry not found' };
       } catch (error) {
+        if (error instanceof MemoryWriteConflictError) {
+          return { success: false, conflict: true, error: error.message };
+        }
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to delete memory entry',
@@ -15565,6 +15578,9 @@ if (sessionAgentId !== 'main') {
       writeMemoryFileRaw(filePath, input.content);
       return { success: true };
     } catch (error) {
+      if (error instanceof MemoryWriteConflictError) {
+        return { success: false, conflict: true, error: error.message };
+      }
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to write memory file',
@@ -15577,15 +15593,13 @@ if (sessionAgentId !== 'main') {
         getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
       );
       const entries = readMemoryEntries(filePath);
+      // MEMORY.md is a plain-text file: the only truthful statistic is the
+      // number of parsed entry blocks. There is no created/stale/deleted
+      // state, nor explicit/implicit origin marking, so none is reported.
       return {
         success: true,
         stats: {
           total: entries.length,
-          created: entries.length,
-          stale: 0,
-          deleted: 0,
-          explicit: entries.length,
-          implicit: 0,
         },
       };
     } catch (error) {

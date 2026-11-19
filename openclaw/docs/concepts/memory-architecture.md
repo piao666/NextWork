@@ -224,8 +224,13 @@ Three mechanisms run on eligible turns with no model involvement:
 - **Trigger injection.** Writers can attach short trigger phrases to
   entries describing when they are relevant. Each inbound message runs a
   fast lexical and vector prefilter against those triggers; entries that
-  match strongly (score at or above 0.72) are injected as a compact hidden
-  context block, at most three per turn.
+  match strongly (score at or above 0.65) are injected as a compact hidden
+  context block, at most three per turn. The 0.65 floor was measured on a
+  20-trigger / 50-unrelated synthetic corpus: zero false positives down to
+  0.60, while 0.72 rejected legitimate paraphrases and the 0.68 ceiling of
+  single-word concept triggers (0.85 × 0.8 phrase weight) that the
+  promotion writer emits. Raising it silently disables trigger recall for
+  promoted entries; lowering it below ~0.60 starts admitting topic drift.
 
 Writers store both signals as trailing comments on the same `MEMORY.md` or
 `USER.md` entry line:

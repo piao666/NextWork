@@ -309,15 +309,20 @@ export interface CoworkUserMemoryEntry {
   id: string;
   text: string;
   section?: string;
+  /**
+   * 本次写入被语义/精确去重判定为重复，**没有落盘**（`id`/`text` 是已存在
+   * 的那一条）。UI 必须据此提示「已存在相似记忆」，否则用户会以为自己的
+   * 新说法被保存了。
+   */
+  duplicate?: boolean;
+  /** `duplicate` 为真时命中的相似度分数（0–1）。 */
+  matchScore?: number;
+  /** `duplicate` 为真时命中的已有条目 id。 */
+  matchedId?: string;
 }
 
 export interface CoworkMemoryStats {
   total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 // Cowork pending permission request
