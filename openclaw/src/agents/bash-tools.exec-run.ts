@@ -31,6 +31,7 @@ import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
 import { resolveDingTalkSendViaDwsDenial } from "./bash-tools.exec-dingtalk-send-guard.js";
+import { resolveOfficeComQuitDenial } from "./bash-tools.exec-office-com-guard.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
 import {
@@ -468,6 +469,17 @@ export function createExecTool(
         });
         if (dingTalkSendViaDwsDenial) {
           throw new ExecProcessPreflightError(dingTalkSendViaDwsDenial);
+        }
+
+        // 硬闸门（bash-tools.exec-office-com-guard.ts）：禁止对 Office 单实例 COM 服务器
+        // 调用 Quit()——会关掉用户正在使用的 PowerPoint/Word/Excel/Outlook。
+        // 同样必须排在 host 分支之前，命中即拒绝并把改道指引回给模型。
+        const officeComQuitDenial = resolveOfficeComQuitDenial({
+          command: params.command,
+          cwd: workdir ?? "",
+        });
+        if (officeComQuitDenial) {
+          throw new ExecProcessPreflightError(officeComQuitDenial);
         }
 
         if (host === "node") {
