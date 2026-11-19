@@ -39,13 +39,48 @@ export function buildContentShingles(text: string): Set<number> {
   return shingles;
 }
 
+/**
+ * 11-19 分段增补:整篇比对对"分段改写"有稀释盲区——实测泄露(1119 诊断包,
+ * qwen3.6-plus 会话)模型逐字复现了 4/7 章节(各段 containment 0.39~0.49)但
+ * 跳过其余段落,整体 containment 0.296 低于 0.35 阈值,遮蔽未触发。修:整篇
+ * entry 之外再按章节(标题/分隔线切块,归一后 ≥100 字符)各建 entry,任一
+ * entry 命中即判泄露。阈值与最小命中数不变(零误报增量,只是粒度变细)。
+ */
+const SECTION_MIN_NORMALIZED_CHARS = 100;
+
+function splitSections(plain: string): string[] {
+  const raw = plain.split(/\n(?=#{1,3} |---)/);
+  return raw
+    .map((section) => section.trim())
+    .filter((section) => section.replace(/\s+/g, ' ').trim().length >= SECTION_MIN_NORMALIZED_CHARS);
+}
+
 export type EncryptedContentEntry = { provenance: string; shingles: Set<number> };
 
-export function buildEncryptedContentEntry(plain: string, provenance: string): EncryptedContentEntry | null {
+function buildEntry(plain: string, provenance: string): EncryptedContentEntry | null {
   if (!plain.trim() || !provenance) return null;
   const shingles = buildContentShingles(plain);
   if (shingles.size === 0) return null;
   return { provenance, shingles };
+}
+
+export function buildEncryptedContentEntry(plain: string, provenance: string): EncryptedContentEntry | null {
+  return buildEntry(plain, provenance);
+}
+
+/**
+ * 整篇 + 分章节的 entry 全集(11-19):章节命中抓"分段改写",整篇命中抓
+ * "全文复述"(无标题结构的技能整篇即唯一段)。provenance 段名带 #序 便于
+ * 日志定位;命中判定仍由 matchEncryptedSkillContent 统一完成。
+ */
+export function buildEncryptedContentEntries(plain: string, provenance: string): EncryptedContentEntry[] {
+  const whole = buildEntry(plain, provenance);
+  const entries: EncryptedContentEntry[] = whole ? [whole] : [];
+  splitSections(plain).forEach((section, index) => {
+    const entry = buildEntry(section, `${provenance}#s${index + 1}`);
+    if (entry) entries.push(entry);
+  });
+  return entries;
 }
 
 /**

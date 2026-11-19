@@ -415,6 +415,10 @@ function sweepIdleEntries(): void {
 /**
  * 回写合并:缓存里新增/修改的非密封映射文件 → 回写真实目录(有状态技能的
  * 输出/账号);密封集内的修改拒绝回写并告警(加密技能不可变)。
+ * 11-19 增补:Python 解释器产物(`__pycache__/`、`*.pyc`/`*.pyo`)永不回写
+ * ——多子文件夹 python 技能本地 import 必产 __pycache__,字节码可反编译,
+ * 回写等于把派生明文塞进"任何时候无明文"的密封技能目录;且可再生,丢弃
+ * 无损。回写仅限真正的技能状态(输出/账号/配置)。
  */
 function mergeBackCacheEntry(entry: CacheEntry): void {
   try {
@@ -423,10 +427,16 @@ function mergeBackCacheEntry(entry: CacheEntry): void {
         const src = path.join(dir, fsEntry.name);
         const relPath = rel ? `${rel}/${fsEntry.name}` : fsEntry.name;
         if (fsEntry.isDirectory()) {
+          if (fsEntry.name === "__pycache__") {
+            continue;
+          }
           walk(src, relPath);
           continue;
         }
         if (!fsEntry.isFile()) continue;
+        if (fsEntry.name.endsWith(".pyc") || fsEntry.name.endsWith(".pyo")) {
+          continue;
+        }
         const dest = path.join(entry.realDir, relPath);
         if (entry.sealedRelPaths.has(relPath)) {
           const changed = !fs.existsSync(dest) || !fileEquals(src, dest);

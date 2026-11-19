@@ -115,7 +115,7 @@ import { getOpenClawEngineHomeDir } from '../../../shared/openclawEngineHome';
 import { masterKeyAsKeyring } from '../../skills/skillCrypto';
 import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import {
-  buildEncryptedContentEntry,
+  buildEncryptedContentEntries,
   matchEncryptedSkillContent,
   type EncryptedContentEntry,
 } from '../../skills/skillContentProvenance';
@@ -17869,8 +17869,8 @@ this.logAssistantModelLabel(
       for (const dir of dirNames) {
         const status = readSkillMarkdownWithKeys({ skillDir: path.join(skillsRoot, dir), keys });
         if (status.status !== 'sealed') continue;
-        const entry = buildEncryptedContentEntry(status.content, dir);
-        if (entry) entries.push(entry);
+        // 11-19 分段 entry:整篇+章节(阈值/最小命中不变,粒度变细抓"分段改写")。
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
       }
     } catch (error) {
       console.warn('[SkillEncryption] failed to build encrypted skill content entries:', error);
