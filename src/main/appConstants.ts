@@ -1,6 +1,7 @@
+import { ProductProfileNames } from '../shared/branding/product';
 import {
-  normalizeNextworkAppProfile,
   type NextworkAppProfile,
+  normalizeNextworkAppProfile,
 } from '../shared/runtimeEnvironment';
 
 export const LEGACY_APP_NAME = 'LobsterAI';
@@ -20,7 +21,9 @@ const inferPackagedAppProfile = (): NextworkAppProfile | null => {
     .toLowerCase();
 
   if (
-    runtimeIdentity.includes('nextwork test')
+    runtimeIdentity.includes('konikoni test')
+    || runtimeIdentity.includes('konikoni-test')
+    || runtimeIdentity.includes('nextwork test')
     || runtimeIdentity.includes('nextwork-test')
     || runtimeIdentity.includes('com.nextwork.test')
   ) {
@@ -39,19 +42,9 @@ export const APP_PROFILE = normalizeNextworkAppProfile(process.env.NEXTWORK_APP_
  * and migration compatibility. Keep this stable unless we intentionally
  * migrate storage again.
  */
-export const APP_NAME = ({
-  dev: 'NextWorkDev',
-  'dev-prod': 'NextWorkDevProd',
-  test: 'NextWorkTest',
-  prod: 'NextWork',
-} as const)[APP_PROFILE];
-/** Display name for tray tooltip, window title, taskbar (use NextWork for user-facing UI) */
-export const PRODUCT_NAME = ({
-  dev: 'NextWork Dev',
-  'dev-prod': 'NextWork Dev Prod',
-  test: 'NextWork Test',
-  prod: 'NextWork',
-} as const)[APP_PROFILE];
+export const APP_NAME = ProductProfileNames[APP_PROFILE].data;
+/** Display name for tray tooltip, window title, taskbar (use KoniKoni for user-facing UI) */
+export const PRODUCT_NAME = ProductProfileNames[APP_PROFILE].display;
 export const APP_ID = ({
   dev: 'nextwork-dev',
   'dev-prod': 'nextwork-dev-prod',

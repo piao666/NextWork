@@ -1,3 +1,5 @@
+import './brandBootstrap';
+
 import crypto from 'crypto';
 import {
   app,
@@ -210,7 +212,7 @@ import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOC
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
-import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
+import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, migrateAutoLaunchBranding, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
@@ -354,6 +356,7 @@ import {
   AuthSessionManager,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
+import { resolveMigratedBrandPath } from './libs/brandDataMigration';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
 import {
@@ -608,7 +611,6 @@ import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
 import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
-import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
 import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
@@ -2240,7 +2242,7 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
 // resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
 // 各写一份路径迟早会漂。
-const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
+const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'KoniKoni', 'project');
 
 /**
  * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
@@ -2407,7 +2409,7 @@ function cleanupStaleDisplayNameUserDataPath(): void {
 const ensureDevAgentAuthProfiles = (): void => {
   if (
     process.env.NODE_ENV !== 'development'
-    || (APP_NAME !== 'NextWorkDev' && APP_NAME !== 'NextWorkDevProd')
+    || (APP_NAME !== 'KoniKoniDev' && APP_NAME !== 'KoniKoniDevProd')
   ) {
     return;
   }
@@ -17764,7 +17766,7 @@ if (sessionAgentId !== 'main') {
   };
 
   const resolveExistingShellPath = async (filePath: string): Promise<string> => {
-    const normalizedPath = normalizeWindowsShellPath(filePath);
+    const normalizedPath = resolveMigratedBrandPath(normalizeWindowsShellPath(filePath), app.getPath('userData'));
     try {
       await fs.promises.stat(normalizedPath);
       return normalizedPath;
@@ -19544,27 +19546,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'));
 
   // 初始化应用
-  const migrateUserDataIfNeeded = async () => {
-    const result = await migrateLegacyUserDataToCurrentApp({
-      appName: APP_NAME,
-      appDataRoot: app.getPath('appData'),
-      targetPath: app.getPath('userData'),
-      dbFilename: DB_FILENAME,
-    });
-
-    if (result.status === 'migrated') {
-      console.log(
-        `[Migration] Successfully migrated user data from ${result.sourceAppName} to ${APP_NAME}; copied=${result.copiedItems.length}, databaseCopied=${result.databaseCopied}`,
-      );
-      return;
-    }
-    if (result.status === 'failed') {
-      console.error(`[Migration] Failed to migrate user data from ${result.sourceAppName} to ${APP_NAME}:`, result.error);
-      return;
-    }
-    console.log(`[Migration] User data migration result: ${result.status}`);
-  };
-
   const initApp = async () => {
     const profiler = new StartupProfiler();
 
@@ -19599,15 +19580,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: default project dir ensured');
 
     // 注册 localfile:// 自定义协议，用于安全加载本地媒体文件。
-    protocol.handle(ArtifactPreviewProtocol.LocalFile, createLocalFileProtocolResponse);
+    protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     // 首帧主题注入优先皮肤外观：在 createWindow 前预读激活皮肤（renderer 皮肤同步
     // 要等初始化后 ~3s 才发生，若首帧只按 config.theme 钉浅色，深色皮肤用户会白→深切换）。
     await preloadActiveSkinAppearance();
-
-    // 执行用户数据迁移（如果需要，从 NextClaw/LobsterAI 迁移到 NextWork）
-    await migrateUserDataIfNeeded();
 
     // macOS：新版本启动时补清 Dock 图标缓存。原先的修法写在 appUpdateInstaller 的
     // post-quit helper 里，而 helper 是「即将被替换掉的旧版本」拼接出来的 —— 修复
@@ -20445,6 +20423,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         console.log('[Main] OS logout/shutdown announced, skipping quit confirmation');
         appQuitConfirmationGate.armBypass();
       });
+    }
+
+    if (!getStore().get('konikoni_auto_launch_migrated')) {
+      try {
+        migrateAutoLaunchBranding();
+        getStore().set('konikoni_auto_launch_migrated', true);
+      } catch (error) {
+        console.warn('[AutoLaunch] Brand migration will retry on next startup', error);
+      }
     }
 
     // 首次启动时默认开启开机自启动，并以系统登录项的实际状态回写本地标记。

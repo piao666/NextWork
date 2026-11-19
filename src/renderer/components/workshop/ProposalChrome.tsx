@@ -16,6 +16,7 @@
  */
 import React from 'react';
 
+import { ProductBrand } from '../../../shared/branding/product';
 import type { SkillProposalKind, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
 import {
   boardStatusDotClass,
@@ -36,7 +37,7 @@ export const PROPOSAL_ACTION_BUTTON_CLASS =
   'h-8 rounded-lg px-4 text-sm font-normal leading-[22px] disabled:opacity-50';
 
 /** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。 */
-export const PROPOSAL_AUTHOR = 'Nextwork';
+export const PROPOSAL_AUTHOR = ProductBrand.Name;
 
 /**
  * 起草者头像 = **一张 webp，仅此而已**（`public/skill/logo.webp`，36×36 的两倍图

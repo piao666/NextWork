@@ -21,13 +21,13 @@ const PREPACKAGED_APP_DIR = path.join(RELEASE_DIR, 'win-unpacked');
 const PLACEHOLDER_BASE_URL = 'https://placeholder.invalid/web-package';
 
 function webPackageFileName(version) {
-  return `nextwork-${version}-x64.nsis.7z`;
+  return `konikoni-${version}-x64.nsis.7z`;
 }
 
 function webSetupFileName(version, keyfrom, silentOnDoubleClick) {
   // Must match electron-builder-config.cjs nsisWeb.artifactName segment order
   // (${version}-x64-${keyfrom}) so the throwaway-stub lookup in the base-url pass lands.
-  return `NextWork-WebSetup-${version}-x64-${keyfrom}${silentOnDoubleClick ? '-silent' : ''}.exe`;
+  return `KoniKoni-WebSetup-${version}-x64-${keyfrom}${silentOnDoubleClick ? '-silent' : ''}.exe`;
 }
 
 function sha256File(filePath) {
@@ -53,7 +53,7 @@ const USAGE = `Usage:
 
 Modes:
   --silent        make direct launches enter NSIS silent mode without requiring /S
-  --pkg-base-url  one-pass build; the installer downloads <dir>/<keyfrom>/nextwork-<version>-x64.nsis.7z
+  --pkg-base-url  one-pass build; the installer downloads <dir>/<keyfrom>/konikoni-<version>-x64.nsis.7z
   --pkg-url       stub-only rebuild with the exact package URL (upload-first flow, e.g. NOS)
   (no URL flag)   full build with a placeholder URL, to produce the .nsis.7z for upload;
                   the unusable WebSetup exe from this pass is deleted afterwards

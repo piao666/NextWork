@@ -336,7 +336,7 @@ export function mapPricingCatalogTextModelsToServerModels(
     const modelName = readString(model.modelName) || modelId;
     const provider = readString(model.providerLabel)
       || readString(model.provider)
-      || 'NextWork';
+      || 'KoniKoni';
     const contextWindow = readPositiveNumber(model.contextWindow);
     const costMultiplier = readPositiveNumber(model.costMultiplier);
     const thinkingConfig = model.supportsThinking === true
@@ -1309,7 +1309,7 @@ class AuthService {
           await this.forceLogout('登录信息不完整，请重新登录');
           return false;
         } else if (modelsResult.error === 'OPENCLAW_CONFIG_SYNC_FAILED') {
-          writeAuthRendererLog('warn', 'NextWork 模型配置同步失败，暂不进入主界面');
+          writeAuthRendererLog('warn', 'KoniKoni 模型配置同步失败，暂不进入主界面');
           return false;
         }
         // 服务端模型列表接口偶发超时/失败（如 test 环境 modellist 15s 无响应）。

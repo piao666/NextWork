@@ -240,7 +240,7 @@ function validateMacBundleMetadata(metadata: { bundleId: string; executable: str
 
 const PROD_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.app', 'com.nextclaw.app']);
 const TEST_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.test']);
-const LEGACY_MAC_APP_BUNDLE_NAMES = APP_PROFILE === 'test' ? [] : ['NextClaw.app'];
+const LEGACY_MAC_APP_BUNDLE_NAMES = APP_PROFILE === 'test' ? [] : ['NextWork.app', 'NextClaw.app'];
 
 function getOwnedMacBundleIds(): Set<string> {
   return APP_PROFILE === 'test' ? TEST_MAC_OWNED_BUNDLE_IDS : PROD_MAC_OWNED_BUNDLE_IDS;
@@ -388,8 +388,8 @@ async function scheduleMacPostQuitInstall(options: {
   dmgPath: string;
 }): Promise<void> {
   const helperId = Date.now();
-  const helperScriptPath = path.join(app.getPath('temp'), `nextwork-mac-update-${helperId}.sh`);
-  const helperLogPath = path.join(app.getPath('temp'), `nextwork-mac-update-${helperId}.log`);
+  const helperScriptPath = path.join(app.getPath('temp'), `konikoni-mac-update-${helperId}.sh`);
+  const helperLogPath = path.join(app.getPath('temp'), `konikoni-mac-update-${helperId}.log`);
   const replaceCommand = buildMacReplaceCommand(options.sourceApp, options.targetApp, options.cleanupApps);
   const appleScript = `do shell script ${JSON.stringify(replaceCommand)} with administrator privileges`;
 
@@ -536,8 +536,8 @@ export async function downloadUpdate(
   const ext = path.extname(parsedUrl.pathname) || (process.platform === 'darwin' ? '.dmg' : '.exe');
   const updateDir = path.join(app.getPath('userData'), 'updates');
   const ts = Date.now();
-  const downloadPath = path.join(updateDir, `nextwork-update-${source}-${ts}${ext}.download`);
-  const finalPath = path.join(updateDir, `nextwork-update-${source}-${ts}${ext}`);
+  const downloadPath = path.join(updateDir, `konikoni-update-${source}-${ts}${ext}.download`);
+  const finalPath = path.join(updateDir, `konikoni-update-${source}-${ts}${ext}`);
 
   console.log(`[AppUpdate] Temp path: ${downloadPath}`);
   console.log(`[AppUpdate] Final path: ${finalPath}`);

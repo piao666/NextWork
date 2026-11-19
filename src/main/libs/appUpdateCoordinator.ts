@@ -97,7 +97,7 @@ const APP_UPDATE_TEST_CURRENT_VERSION_ENVS = [
   'LOBSTERAI_UPDATE_CURRENT_VERSION',
 ];
 export const APP_UPDATE_READY_FILE_KEY_PREFIX = 'app_update_ready_file';
-const APP_UPDATE_FILE_PREFIXES = ['nextwork-update-', 'lobsterai-update-'];
+const APP_UPDATE_FILE_PREFIXES = ['konikoni-update-', 'nextwork-update-', 'lobsterai-update-'];
 
 type StoredReadyFile = {
   version: string;

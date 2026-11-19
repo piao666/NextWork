@@ -1,13 +1,13 @@
 ---
 name: skin-creator
-description: 'Build and apply a two-asset visual skin only when the Customize NextWork kit supplies the skin_pack marker. Not for ordinary theme, color, or image requests.'
+description: 'Build and apply a two-asset visual skin only when the Customize KoniKoni kit supplies the skin_pack marker. Not for ordinary theme, color, or image requests.'
 official: true
 version: 0.3.0
 ---
 
-# NextWork Skin Creator
+# KoniKoni Skin Creator
 
-Create one complete NextWork MVP skin from the user's visual direction. The workflow is deliberately narrow: generate one workspace backdrop and one home emblem, register both through the trusted skin tool, then apply the completed skin.
+Create one complete KoniKoni MVP skin from the user's visual direction. The workflow is deliberately narrow: generate one workspace backdrop and one home emblem, register both through the trusted skin tool, then apply the completed skin.
 
 Read [references/asset-contract.md](references/asset-contract.md) before the first image generation call.
 
@@ -24,9 +24,9 @@ Read [references/asset-contract.md](references/asset-contract.md) before the fir
 - Register each successful asset immediately. Do not start the next generation until the trusted skin tool confirms registration.
 - Additional serial attempts are allowed when generation fails, returns no usable local output, or the current candidate cannot satisfy a required slot. Never run image generations in parallel or switch backend silently.
 - Never write skin files, application configuration, CSS, or databases directly. Only the trusted skin tool may register or apply a skin.
-- Do not choose or name a NextWork color theme. NextWork deterministically infers the presentation's preferred light or dark appearance from its validated palette and reuses the existing theme system when the completed skin is applied.
+- Do not choose or name a KoniKoni color theme. KoniKoni deterministically infers the presentation's preferred light or dark appearance from its validated palette and reuses the existing theme system when the completed skin is applied.
 - Do not create icons, sprite sheets, wallpapers for other views, custom fonts, arbitrary CSS, or layout changes in this MVP.
-- Do not add title-bar assets, title-bar content, home-layout changes, or component-position changes. NextWork may apply the validated palette to allow-listed application and conversation title-bar surfaces.
+- Do not add title-bar assets, title-bar content, home-layout changes, or component-position changes. KoniKoni may apply the validated palette to allow-listed application and conversation title-bar surfaces.
 
 ## Workflow
 
@@ -86,7 +86,7 @@ Preserve the returned `skinId` for all subsequent calls.
 
 Follow the structured system instruction for this turn:
 
-- Selected media route: call the NextWork image generation tool with `action="list"` only when no image model is already fixed, choose one available image model, then keep that model.
+- Selected media route: call the KoniKoni image generation tool with `action="list"` only when no image model is already fixed, choose one available image model, then keep that model.
 - Never call `image_generate`, `seedream`, `seedance`, or any other image backend for this workflow.
 - Unavailable route: stop and explain that a selected or available image generation model is required.
 
@@ -117,7 +117,7 @@ Proceed only after registration succeeds.
 
 Generate exactly one square emblem using the same style bible, backend, and model. When the selected model supports reference images, use the registered backdrop source as a style reference; otherwise repeat the same style bible in the prompt. Use a stable filename hint such as `nextwork-skin-emblem.png`.
 
-The emblem must not contain words or letters. Do not rely on transparency. Generate a full-bleed square tile whose background reaches all four canvas edges; NextWork owns the displayed corner radius. Do not bake an inset rounded card, white outer canvas, border, frame, or padding into the image.
+The emblem must not contain words or letters. Do not rely on transparency. Generate a full-bleed square tile whose background reaches all four canvas edges; KoniKoni owns the displayed corner radius. Do not bake an inset rounded card, white outer canvas, border, frame, or padding into the image.
 
 After terminal success, register it:
 
@@ -144,7 +144,7 @@ Then call:
 ```
 
 Tell the user that the skin was applied and can be removed from Appearance settings. Avoid extra generation once both required slots are ready.
-NextWork may automatically select a compatible light or dark color theme when applying the skin. Disabling or deleting the skin does not restore the previously selected color theme.
+KoniKoni may automatically select a compatible light or dark color theme when applying the skin. Disabling or deleting the skin does not restore the previously selected color theme.
 
 ## Failure handling
 

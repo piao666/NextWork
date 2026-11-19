@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import http from 'http';
 
+import { APP_PROFILE } from '../appConstants';
 import { loadAuthUrlWithPlaceholder } from '../libs/authWindowPlaceholder';
 import {
   attachDingtalkAuthCloseButton,
@@ -16,10 +17,9 @@ import {
   loadDingtalkToken,
   saveDingtalkToken,
 } from './dingtalkTokenStore';
-import { APP_PROFILE } from '../appConstants';
 
 /**
- * DingTalk OAuth (scan-to-authorize) for NextWork.
+ * DingTalk OAuth (scan-to-authorize) for KoniKoni.
  *
  * Mirrors qichachaMcpAuth.ts but uses DingTalk's MCP-proxy OAuth flow as
  * reverse-engineered from the dws CLI source (internal/auth/endpoints.go,
@@ -223,9 +223,9 @@ function startCallbackServer(): Promise<{ redirectUri: string; close: () => void
       const code = trimNonEmpty(parsed.searchParams.get('code'));
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(
-        '<!doctype html><html><head><meta charset="utf-8"><title>NextWork</title></head>' +
+        '<!doctype html><html><head><meta charset="utf-8"><title>KoniKoni</title></head>' +
         '<body style="font-family:system-ui;display:flex;height:100vh;align-items:center;justify-content:center;margin:0;color:#0f172a">' +
-        '<div style="text-align:center"><h2>钉钉授权完成</h2><p>已返回 NextWork，可关闭此窗口。</p></div>' +
+        '<div style="text-align:center"><h2>钉钉授权完成</h2><p>已返回 KoniKoni，可关闭此窗口。</p></div>' +
         '</body></html>',
       );
       if (code && codeResolve) {

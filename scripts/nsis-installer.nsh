@@ -1,3 +1,4 @@
+!include "${__FILEDIR__}\nsis-branding.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 
@@ -146,10 +147,10 @@ Var lobsterHiddenExecLaunchError
 !define LOBSTER_SKILL_BACKUP_EXIT_NO_USER_SKILLS "13"
 
 !macro ResolveNextWorkAppDataDir
-  ${If} "${PRODUCT_FILENAME}" == "NextWork Test"
-    StrCpy $nextworkAppDataDir "$APPDATA\NextWorkTest"
+  ${If} "${PRODUCT_FILENAME}" == "KoniKoni Test"
+    StrCpy $nextworkAppDataDir "$APPDATA\KoniKoniTest"
   ${Else}
-    StrCpy $nextworkAppDataDir "$APPDATA\NextWork"
+    StrCpy $nextworkAppDataDir "$APPDATA\KoniKoni"
   ${EndIf}
 !macroend
 
@@ -595,7 +596,7 @@ FunctionEnd
 ; Shared between the installer and the uninstaller via customCheckAppRunning.
 !macro stopNextWorkProcesses
   !insertmacro ResolveNextWorkAppDataDir
-  DetailPrint "[Installer] Stopping running NextWork processes"
+  DetailPrint "[Installer] Stopping running KoniKoni processes"
   StrCpy $lobsterTargetProcessesStopStatus "helper-not-found"
   StrCpy $lobsterTargetProcessesStopGhostEligible "0"
   System::Call 'kernel32::GetCurrentProcessId()i .r4'
@@ -619,12 +620,12 @@ FunctionEnd
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "$INSTDIR")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "$lobsterInstallerPid")i'
   Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
-    $$names = @(\"${PRODUCT_FILENAME}\");\
-    $$patterns = @(\"*${PRODUCT_FILENAME}*\");\
+    $$names = @(\"${PRODUCT_FILENAME}\", \"${KONIKONI_LEGACY_PRODUCT}\");\
+    $$patterns = @(\"*${PRODUCT_FILENAME}*\", \"*${KONIKONI_LEGACY_PRODUCT}*\");\
     $$root = $$env:LOBSTERAI_INSTALL_ROOT;\
     $$installerPid = -1;\
     if ($$env:LOBSTERAI_INSTALLER_PID) { try { $$installerPid = [int]$$env:LOBSTERAI_INSTALLER_PID } catch { $$installerPid = -1 } };\
-    if (\"${PRODUCT_FILENAME}\" -ne \"NextWork Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
+    if (\"${PRODUCT_FILENAME}\" -ne \"KoniKoni Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
     for ($$i = 0; $$i -lt 30; $$i++) {\
       $$procs = @();\
       foreach ($$name in $$names) { $$procs += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
@@ -667,12 +668,12 @@ FunctionEnd
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "$lobsterInstallerPid")i'
   Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
     $$ts = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\";\
-    $$names = @(\"${PRODUCT_FILENAME}\");\
-    $$patterns = @(\"*${PRODUCT_FILENAME}*\");\
+    $$names = @(\"${PRODUCT_FILENAME}\", \"${KONIKONI_LEGACY_PRODUCT}\");\
+    $$patterns = @(\"*${PRODUCT_FILENAME}*\", \"*${KONIKONI_LEGACY_PRODUCT}*\");\
     $$root = $$env:LOBSTERAI_INSTALL_ROOT;\
     $$installerPid = -1;\
     if ($$env:LOBSTERAI_INSTALLER_PID) { try { $$installerPid = [int]$$env:LOBSTERAI_INSTALLER_PID } catch { $$installerPid = -1 } };\
-    if (\"${PRODUCT_FILENAME}\" -ne \"NextWork Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
+    if (\"${PRODUCT_FILENAME}\" -ne \"KoniKoni Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
     $$procs = @();\
     foreach ($$name in $$names) { $$procs += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
     $$procs += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
@@ -1449,7 +1450,7 @@ FunctionEnd
 
     LobsterOldUninstallerBlockHolder:
     StrCpy $lobsterOldUninstallerBlockProbe "blocked"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}NextWork ${U+4ECD}${U+5728}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+80FD}${U+5B8C}${U+6210}${U+5378}${U+8F7D}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}KoniKoni ${U+4ECD}${U+5728}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+80FD}${U+5B8C}${U+6210}${U+5378}${U+8F7D}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
     Goto LobsterOldUninstallerBlockDone
 
     LobsterOldUninstallerBlockStranded:
@@ -1601,9 +1602,9 @@ FunctionEnd
     ; Remove an empty target directory first. If the new payload already wrote
     ; files, move the partial tree aside so the complete backup can return to
     ; the exact registered path without destructive deletion.
-    RMDir "$lobsterOldInstallOriginalPath"
+    RMDir "$INSTDIR"
     StrCpy $2 "false"
-    System::Call 'kernel32::MoveFileW(w "$lobsterOldInstallOriginalPath", w "$lobsterOldInstallFailedPath") i .r0 ?e'
+    System::Call 'kernel32::MoveFileW(w "$INSTDIR", w "$lobsterOldInstallFailedPath") i .r0 ?e'
     Pop $1
     IntCmp $0 0 LobsterRollbackTargetMoveFailed LobsterRollbackTargetMoved LobsterRollbackTargetMoved
 
@@ -1662,7 +1663,7 @@ FunctionEnd
       ; restored, put the partial tree back. Never delete either tree when the
       ; recovery state is ambiguous.
       StrCmp $2 "true" 0 LobsterRollbackLog
-      System::Call 'kernel32::MoveFileW(w "$lobsterOldInstallFailedPath", w "$lobsterOldInstallOriginalPath") i .r0 ?e'
+    System::Call 'kernel32::MoveFileW(w "$lobsterOldInstallFailedPath", w "$INSTDIR") i .r0 ?e'
       Pop $3
       IntCmp $0 0 0 LobsterRollbackLog LobsterRollbackLog
       StrCpy $lobsterOldInstallRollbackError "$lobsterOldInstallRollbackError;partial-restore:$3"
@@ -1747,6 +1748,9 @@ FunctionEnd
 ;    before uninstallOldVersion and file extraction
 ;  - uninstaller: un.install section (assisted) or un.onInit (silent /S)
 !macro customCheckAppRunning
+  !ifndef BUILD_UNINSTALLER
+    !insertmacro PlanKoniKoniInstallPath
+  !endif
   !insertmacro ResolveNextWorkAppDataDir
   !ifndef BUILD_UNINSTALLER
     ; Silent installs (/S -- e.g. enterprise IT deployments; in-app updates
@@ -1763,7 +1767,7 @@ FunctionEnd
     ; patch ships them in production already).
 !ifndef LOBSTERAI_HIDE_SILENT_BANNER
       ${If} ${Silent}
-        Banner::show /NOUNLOAD "${U+6B63}${U+5728}${U+66F4}${U+65B0} NextWork${U+FF0C}${U+8BF7}${U+7A0D}${U+5019}${U+2026}"
+        Banner::show /NOUNLOAD "${U+6B63}${U+5728}${U+66F4}${U+65B0} KoniKoni${U+FF0C}${U+8BF7}${U+7A0D}${U+5019}${U+2026}"
       ${EndIf}
     !endif
   !endif
@@ -1774,6 +1778,10 @@ FunctionEnd
     GetFullPathName $lobsterOldInstallOriginalPathNormalized "$INSTDIR"
     StrCpy $lobsterOldAppExecutablePath "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
     StrCpy $lobsterOldUninstallerPath "$INSTDIR\${UNINSTALL_FILENAME}"
+    ${IfNot} ${FileExists} "$lobsterOldAppExecutablePath"
+      StrCpy $lobsterOldAppExecutablePath "$INSTDIR\${KONIKONI_LEGACY_PRODUCT}.exe"
+      StrCpy $lobsterOldUninstallerPath "$INSTDIR\Uninstall ${KONIKONI_LEGACY_PRODUCT}.exe"
+    ${EndIf}
     StrCpy $lobsterOldAppAsarPath "$INSTDIR\resources\app.asar"
     StrCpy $lobsterOldInstallRegisteredPath ""
     StrCpy $lobsterOldInstallRegisteredPathNormalized ""
@@ -1946,12 +1954,12 @@ ${If} ${Silent}
       ; what happened and whether the old version was replaced; the recovery
       ; instructions come next; raw paths and exit codes stay in the log.
       StrCmp $lobsterGhostProbeStatus "failed" 0 +3
-        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} KoniKoni ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
         Goto TargetProcessesStopQuit
       StrCmp $lobsterGhostProbeStatus "stranded" 0 +3
-        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} NextWork ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+4E14}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$lobsterGhostProbePath$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+6709}${U+65E0}${U+6CD5}${U+7ED3}${U+675F}${U+7684} KoniKoni ${U+8FDB}${U+7A0B}${U+4ECD}${U+5360}${U+7528}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+FF0C}${U+4E14}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+672A}${U+80FD}${U+81EA}${U+52A8}${U+8FD8}${U+539F}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+91CD}${U+542F} Windows${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+6062}${U+590D}${U+76EE}${U+5F55}${U+FF1A}$lobsterGhostProbePath$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5728}${U+91CD}${U+542F}${U+540E}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
         Goto TargetProcessesStopQuit
-      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}NextWork ${U+4ECD}${U+5728}${U+8FD0}${U+884C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+624B}${U+52A8}${U+9000}${U+51FA} NextWork${U+FF08}${U+542B}${U+6258}${U+76D8}${U+56FE}${U+6807}${U+FF09}${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}KoniKoni ${U+4ECD}${U+5728}${U+8FD0}${U+884C}${U+FF0C}${U+65E7}${U+7248}${U+672C}${U+672A}${U+88AB}${U+66FF}${U+6362}${U+3002}$\r$\n${U+8BF7}${U+5148}${U+624B}${U+52A8}${U+9000}${U+51FA} KoniKoni${U+FF08}${U+542B}${U+6258}${U+76D8}${U+56FE}${U+6807}${U+FF09}${U+FF0C}${U+518D}${U+8FD0}${U+884C}${U+5B89}${U+88C5}${U+7A0B}${U+5E8F}${U+3002}$\r$\n${U+5982}${U+88C5}${U+6709} 360 ${U+7B49}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF0C}${U+8BF7}${U+5148}${U+9000}${U+51FA}${U+5176}${U+8FDB}${U+7A0B}${U+9632}${U+62A4}${U+518D}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK
     TargetProcessesStopQuit:
       SetErrorLevel 2
       Quit
@@ -2276,6 +2284,7 @@ ${If} ${Silent}
 
     StrCpy $lobsterOldInstallRenameReason "install-files-missing"
     IfFileExists "$lobsterOldInstallOriginalPath\${APP_EXECUTABLE_FILENAME}" OldInstallRenameEligible
+    IfFileExists "$lobsterOldInstallOriginalPath\${KONIKONI_LEGACY_PRODUCT}.exe" OldInstallRenameEligible
     IfFileExists "$lobsterOldInstallOriginalPath\${UNINSTALL_FILENAME}" OldInstallRenameEligible
     Goto OldInstallRenameComplete
 
@@ -2492,6 +2501,7 @@ MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B6
   ; important for transition upgrades: already-installed legacy uninstallers
   ; remove NextWork exclusions at the end of their --updated flow.
   !macro customAfterUninstallOldVersions
+    !insertmacro ApplyKoniKoniInstallPath
     DetailPrint "[Installer] Applying Windows Defender install-scope exclusion"
     !insertmacro ResolveTrustedPowerShell
     FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
@@ -3129,7 +3139,7 @@ System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_EXTRACTOR_LOG", t "$
   ; in /S installs unless a silent default is declared, and the in-app update
   ; must never block on an orphan dialog.
   StrCmp $R3 "system-tar" TarExtractElectron
-  MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because resource extraction completed without the required AI runtime entry. The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+  MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because resource extraction completed without the required AI runtime entry. The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
   Goto TarExtractFailed
 
   TarExtractProcessFailed:
@@ -3138,7 +3148,7 @@ System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_EXTRACTOR_LOG", t "$
     !insertmacro GetTimestamp $8
     FileWrite $2 "$8 phase=tar-extract-error attempt_id=$lobsterInstallerAttemptId extractor=$R3 exit=$R2 raw_marker=$R4 elapsed_ms=$5 reason=process-start-failed$\r$\n"
     FileClose $2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because the resource extractor could not be started (exit=$R2). The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because the resource extractor could not be started (exit=$R2). The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     Goto TarExtractFailed
 
   TarExtractTimeout:
@@ -3147,7 +3157,7 @@ System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_EXTRACTOR_LOG", t "$
     !insertmacro GetTimestamp $8
     FileWrite $2 "$8 phase=tar-extract-error attempt_id=$lobsterInstallerAttemptId extractor=$R3 exit=$R2 raw_marker=$R4 elapsed_ms=$5 reason=timeout$\r$\n"
     FileClose $2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because resource extraction timed out after 10 minutes. The blocked extractor was terminated and the installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because resource extraction timed out after 10 minutes. The blocked extractor was terminated and the installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     Goto TarExtractFailed
 
   TarExtractTerminationFailed:
@@ -3160,7 +3170,7 @@ System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_EXTRACTOR_LOG", t "$
 ${If} ${Silent}
       Banner::destroy
     ${EndIf}
-    MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because the extractor process could not be confirmed terminated. No automatic rollback or cleanup was attempted while that process may still be writing files. Restart Windows before retrying. Recovery files (if any): $lobsterOldInstallBackupPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because the extractor process could not be confirmed terminated. No automatic rollback or cleanup was attempted while that process may still be writing files. Restart Windows before retrying. Recovery files (if any): $lobsterOldInstallBackupPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     SetErrorLevel 3
     Quit
 
@@ -3170,7 +3180,7 @@ ${If} ${Silent}
     !insertmacro GetTimestamp $8
     FileWrite $2 "$8 phase=tar-extract-error attempt_id=$lobsterInstallerAttemptId extractor=$R3 exit=$R2 raw_marker=$R4 elapsed_ms=$5 reason=watchdog-output-validation-failed$\r$\n"
     FileClose $2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because the resource extractor watchdog returned an invalid result. The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because the resource extractor watchdog returned an invalid result. The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     Goto TarExtractFailed
 
   TarExtractNonZero:
@@ -3179,7 +3189,7 @@ ${If} ${Silent}
     !insertmacro GetTimestamp $8
     FileWrite $2 "$8 phase=tar-extract-error attempt_id=$lobsterInstallerAttemptId extractor=$R3 exit=$R2 raw_marker=$R4 elapsed_ms=$5 reason=numeric-child-exit$\r$\n"
     FileClose $2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because resource extraction failed (child exit code $R2). The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because resource extraction failed (child exit code $R2). The installer will not commit a partial application. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     Goto TarExtractFailed
 
   TarExtractSucceeded:
@@ -3352,10 +3362,10 @@ ${If} ${Silent}
       System::Call 'Kernel32::SetEnvironmentVariable(t "ELECTRON_RUN_AS_NODE", t "")i'
       !insertmacro customRollbackOldInstall "skill-restore-failed"
       StrCmp $lobsterOldInstallRollbackStatus "success" SkillRestoreRollbackSucceeded
-        MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update could not restore user skills, and automatic rollback did not complete. No recovery copy was deleted. Previous files: $lobsterOldInstallBackupPath. Partial update: $lobsterOldInstallFailedPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni update could not restore user skills, and automatic rollback did not complete. No recovery copy was deleted. Previous files: $lobsterOldInstallBackupPath. Partial update: $lobsterOldInstallFailedPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
         Goto SkillRestoreAbort
       SkillRestoreRollbackSucceeded:
-        MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update could not restore user skills, so the previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+        MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni update could not restore user skills, so the previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
       SkillRestoreAbort:
       SetErrorLevel 2
       Quit
@@ -3372,7 +3382,7 @@ ${If} ${Silent}
       !insertmacro GetTimestamp $8
       FileWrite $2 "$8 phase=skill-restore-degraded attempt_id=$lobsterInstallerAttemptId status=$lobsterLegacySkillsRestoreStatus action=continue-with-attempt-backup-preserved backup=$nextworkAppDataDir\skills-backup\$lobsterInstallerAttemptId$\r$\n"
       FileClose $2
-      MessageBox MB_OK|MB_ICONEXCLAMATION "NextWork will finish installing, but legacy user skills could not be restored automatically ($lobsterLegacySkillsRestoreStatus). The recovery backup was preserved at $nextworkAppDataDir\skills-backup\$lobsterInstallerAttemptId. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "KoniKoni will finish installing, but legacy user skills could not be restored automatically ($lobsterLegacySkillsRestoreStatus). The recovery backup was preserved at $nextworkAppDataDir\skills-backup\$lobsterInstallerAttemptId. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
       Goto SkillRestoreValidated
 
     SkillRestoreDegradedBackupMissing:
@@ -3383,7 +3393,7 @@ ${If} ${Silent}
       !insertmacro GetTimestamp $8
       FileWrite $2 "$8 phase=skill-restore-degraded attempt_id=$lobsterInstallerAttemptId status=$lobsterLegacySkillsRestoreStatus action=continue-no-backup-found backup=$nextworkAppDataDir\skills-backup\$lobsterInstallerAttemptId$\r$\n"
       FileClose $2
-      MessageBox MB_OK|MB_ICONEXCLAMATION "NextWork will finish installing, but the recovery backup for legacy user skills was not found, so no skills were restored ($lobsterLegacySkillsRestoreStatus). Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "KoniKoni will finish installing, but the recovery backup for legacy user skills was not found, so no skills were restored ($lobsterLegacySkillsRestoreStatus). Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
       Goto SkillRestoreValidated
 
     SkillRestoreConflictPreserved:
@@ -3507,13 +3517,13 @@ IfFileExists "$INSTDIR\resources\cfmind\gateway-bundle.mjs" NewInstallPrevalidat
     StrCmp $lobsterOldInstallRenameStatus "success" 0 NewInstallPrevalidateAbort
     !insertmacro customRollbackOldInstall "new-install-validation-failed"
     StrCmp $lobsterOldInstallRollbackStatus "success" NewInstallPrevalidateRollbackSucceeded
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update could not be validated, and automatic rollback did not complete. No recovery copy was deleted. Previous files: $lobsterOldInstallBackupPath. Partial update: $lobsterOldInstallFailedPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni update could not be validated, and automatic rollback did not complete. No recovery copy was deleted. Previous files: $lobsterOldInstallBackupPath. Partial update: $lobsterOldInstallFailedPath. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
       Goto NewInstallPrevalidateAbortAfterMessage
     NewInstallPrevalidateRollbackSucceeded:
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork update could not be validated, so the previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni update could not be validated, so the previous version was restored. Please retry the update. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
       Goto NewInstallPrevalidateAbortAfterMessage
     NewInstallPrevalidateAbort:
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The NextWork installation stopped because the new application could not be validated ($lobsterNewInstallValidationReason). New registration and shortcuts were not written. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
+      MessageBox MB_OK|MB_ICONEXCLAMATION "The KoniKoni installation stopped because the new application could not be validated ($lobsterNewInstallValidationReason). New registration and shortcuts were not written. Details: $nextworkAppDataDir\install-timing.log" /SD IDOK
     NewInstallPrevalidateAbortAfterMessage:
     SetErrorLevel 2
     Quit

@@ -13,7 +13,7 @@ import { isRefreshTokenValid, loadDingtalkToken } from './dingtalkTokenStore';
  * Layer B of the DingTalk integration — B2-local (customer-ready) route,
  * replacing B2-dws. Unlike B2-dws (which shelled the `dws` CLI and relied on
  * the customer running `dws auth login` on their own machine), B2-local uses
- * NextWork's OWN Layer-A scan token to call `mcp-gw.dingtalk.com` directly:
+ * KoniKoni's OWN Layer-A scan token to call `mcp-gw.dingtalk.com` directly:
  *   - customer machine needs NO dws install, NO per-customer DingTalk app,
  *   - reuses the public AppKey `dingmbw5n9ktkkbbjv3g` (same as dws),
  *   - a fresh access token is fetched from the main process on every tools/call
@@ -364,7 +364,7 @@ async function fetchFreshToken() {
     body: '{}',
   });
   if (!r.ok) {
-    throw new Error('DingTalk token unavailable (HTTP ' + r.status + '). 请在 NextWork「MCP 市场」重新扫码连接钉钉。');
+    throw new Error('DingTalk token unavailable (HTTP ' + r.status + '). 请在 KoniKoni「MCP 市场」重新扫码连接钉钉。');
   }
   const j = await r.json();
   if (!j.accessToken) {
@@ -1237,7 +1237,7 @@ server.registerTool('dingtalk_call', {
           if (argHint) return textResult('钉钉返回失败：' + errText + '\n\n' + argHint, true);
         }
         const remedy = /会话|session|登录|登录态|过期|失效|token/i.test(String(errText))
-          ? '（发送者可能是已过期的旧账号——回 NextWork「MCP 市场」断开钉钉并用本人生成二维码重新扫码后重试）'
+          ? '（发送者可能是已过期的旧账号——回 KoniKoni「MCP 市场」断开钉钉并用本人生成二维码重新扫码后重试）'
           : '';
         // Paired with the 'verdict' entry above: together they show exactly what
         // the model was told, which is what its next move reacts to.

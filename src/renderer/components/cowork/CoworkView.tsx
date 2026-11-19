@@ -1888,7 +1888,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   {shouldUseHomeEmblem ? (
                     <img
                       src={homeEmblemUrl ?? ''}
-                      alt="NextWork"
+                      alt="KoniKoni"
                       draggable={false}
                       onError={() => {
                         if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
