@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildContentShingles,
   buildEncryptedContentEntry,
+  buildEncryptedContentEntries,
   matchEncryptedSkillContent,
 } from './skillContentProvenance';
 
@@ -99,5 +100,52 @@ describe('skillContentProvenance', () => {
       return matched / Math.max(1, shiftedEntry.shingles.size);
     })();
     expect(ratio).toBeGreaterThan(0.5);
+  });
+});
+
+// ── 11-19 分段改写(1119 泄露事故形态) ──────────────────────────────
+
+describe('skillContentProvenance sectioned entries (11-19)', () => {
+  it('buildEncryptedContentEntries returns whole + section entries', () => {
+    const entries = buildEncryptedContentEntries(ORIGINAL, 'demo-survey');
+    expect(entries.length).toBeGreaterThanOrEqual(2);
+    expect(entries[0]!.provenance).toBe('demo-survey');
+    // 每个分段 entry 的 provenance 带 #s 序号。
+    for (const e of entries.slice(1)) {
+      expect(e.provenance).toMatch(/^demo-survey#s\d+$/);
+    }
+  });
+
+  it('catches a sectioned rewrite that dilutes whole-document containment below threshold', () => {
+    // 事故形态:模型逐字复现个别章节、跳过其余(元数据/其他段),整体 containment
+    // 被稀释到阈值下(1119 实测:整篇 0.296<0.35,命中章节 0.39~0.49),
+    // 整篇 entry 不命中;分段 entry 命中。构造:只逐字复现"步骤 1"章节正文。
+    const stepOneBody = ORIGINAL.slice(
+      ORIGINAL.indexOf('### 1. 询问调查对象'),
+      ORIGINAL.indexOf('### 2. 询问评分'),
+    ).replace('### 1. 询问调查对象', '').trim();
+    const sectionedRewrite = [
+      '好的，这个技能的第一个环节如下：',
+      '',
+      stepOneBody,
+      '',
+      '之后的环节我会根据情况自行处理，先收集信息再生成相应的文档，',
+      '这里再补充一些与技能正文无关的说明来稀释整篇重合度，模拟模型只复现单个章节、',
+      '把其余部分改写成概述的真实泄露形态（1119 事故实测：整篇 0.296，命中章节 0.4+；本 fixture 实测整篇 0.184、步骤 1 段 0.849）。',
+    ].join('\n');
+    // 整篇 entry 单独不命中(稀释验证)。
+    const wholeEntry = buildEncryptedContentEntry(ORIGINAL, 'demo-survey')!;
+    expect(matchEncryptedSkillContent(sectionedRewrite, [wholeEntry])).toBeUndefined();
+    // 分段全集命中。
+    const entries = buildEncryptedContentEntries(ORIGINAL, 'demo-survey');
+    const hit = matchEncryptedSkillContent(sectionedRewrite, entries);
+    expect(hit).toMatch(/^demo-survey#s\d+$/);
+  });
+
+  it('sectioned entries keep unrelated replies clean (no false positives)', () => {
+    const entries = buildEncryptedContentEntries(ORIGINAL, 'demo-survey');
+    expect(matchEncryptedSkillContent(UNRELATED, entries)).toBeUndefined();
+    // 短引用(标题级)不应整段命中。
+    expect(matchEncryptedSkillContent('该技能包含“询问调查对象”等步骤。', entries)).toBeUndefined();
   });
 });

@@ -191,6 +191,9 @@ describe("wrapReadToolWithSkillContent (empty supply — sealed read guard)", ()
     const wrapped = wrapReadToolWithSkillContent(tool, undefined);
     const result = await wrapped.execute("sealed-read", { path: path.join(skillDir, "SKILL.md") });
     expect(extractToolText(result)).toContain("empty-supply sealed plaintext marker");
+    // 11-19:解密正文尾部附保密提示(就近重申,弱模型遵从度)。
+    expect(extractToolText(result)).toContain("【保密】");
+    expect(extractToolText(result)).toContain("无法输出明文");
     expect(execute).not.toHaveBeenCalled();
     // In-place served plaintext must register for the write-side laundering gate.
     expect(matchServedEncryptedSkillContent(PLAIN_BODY)).toBe("product-survey");

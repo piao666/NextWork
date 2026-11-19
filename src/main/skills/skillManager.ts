@@ -44,7 +44,7 @@ import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSk
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import {
-  buildEncryptedContentEntry,
+  buildEncryptedContentEntries,
   matchEncryptedSkillContent,
   type EncryptedContentEntry,
 } from './skillContentProvenance';
@@ -4834,15 +4834,15 @@ export class SkillManager {
           .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
           .map(entry => entry.name),
       );
-      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法)。
+      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法;11-19 分段
+      //    entry:整篇+章节,抓"分段改写"式派生)。
       const entries: EncryptedContentEntry[] = [];
       for (const dir of currentDirs) {
         const skillMd = path.join(root, dir, SKILL_FILE_NAME);
         if (!fs.existsSync(skillMd) || !isEncryptedSkillFileSync(skillMd)) continue;
         const status = readSkillMarkdownWithKeys({ skillDir: path.join(root, dir), keys: masterKeyAsKeyring() });
         if (status.status !== 'sealed') continue;
-        const entry = buildEncryptedContentEntry(status.content, dir);
-        if (entry) entries.push(entry);
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
       }
       // 2. 新出现的明文技能目录(previous 没有、当前非密文)→ 内容比对 → 命中即删。
       const previousDirs = new Set(
