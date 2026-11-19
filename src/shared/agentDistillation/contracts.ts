@@ -49,6 +49,7 @@ export const DistillationErrorCode = {
   ConversionUnavailable: 'conversion_unavailable', ModelUnavailable: 'model_unavailable',
   ModelFailed: 'model_failed', Timeout: 'timeout', Cancelled: 'cancelled',
   SourceMismatch: 'source_mismatch', Conflict: 'conflict', Security: 'security',
+  Publishing: 'publishing',
   PublishFailed: 'publish_failed', AccountChanged: 'account_changed', NotFound: 'not_found',
   MissingFacts: 'missing_facts', UnresolvedConflict: 'unresolved_conflict',
 } as const;

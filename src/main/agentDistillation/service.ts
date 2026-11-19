@@ -85,7 +85,7 @@ export class DistillationService {
   cancel(id: string): DistillationJob {
     const stored = this.get(id);
     if (stored.job.status === DistillationStatus.Succeeded) return stored.job;
-    if (stored.job.stage === DistillationStage.Publish && this.running.has(id)) throw new DistillationError(DistillationErrorCode.Conflict);
+    if (stored.job.stage === DistillationStage.Publish && this.running.has(id)) throw new DistillationError(DistillationErrorCode.Publishing);
     this.running.get(id)?.abort();
     stored.job.status = DistillationStatus.Cancelled;
     this.store.save(stored);
