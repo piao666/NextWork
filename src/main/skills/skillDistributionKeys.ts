@@ -206,6 +206,41 @@ export async function fetchDistributionKeysOnce(
 // retired 列表也能退役内嵌钥:内嵌常量不可变,用运行时集合记录退役标记。
 const retiredEmbeddedKids = new Set<string>();
 
+/**
+ * 11-19 企业授权可见性(第二道门):市场列表的加密技能按当前登录授权集过滤。
+ * 服务端列表过滤是第一道门(findAuthorizedSkillIds,按 grants 表撤销标记);
+ * 这里兜住一切上游缺口——行数据滞后(encrypted 标志手工维护,见下)、缓存、
+ * 授权撤销未同步等:加密条目(encrypted===true)的 keyId 不在授权 keyring →
+ * 隐藏。明文条目零过滤(兼容硬条款);加密条目缺 keyId → 保守隐藏(无 keyId
+ * 的密文条目本来就装不了)。
+ * 调用方约定:仅在钥匙全量拉取成功(fetched:true,缓存已 REPLACE 为当前
+ * 登录授权集)后调用;拉取失败(离线降级)时不过滤——离线装机沿用缓存是
+ * 既定降级语义,可见性跟随同一口径。
+ */
+export function filterEncryptedMarketplaceByEntitlement(
+  entries: ReadonlyArray<unknown>,
+  keyring: ReadonlyMap<string, Buffer>,
+): Array<unknown> {
+  const result: Array<unknown> = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      result.push(entry);
+      continue;
+    }
+    const record = entry as { encrypted?: unknown; keyId?: unknown };
+    if (record.encrypted !== true) {
+      result.push(entry);
+      continue;
+    }
+    const kid = typeof record.keyId === 'string' ? record.keyId.trim().toLowerCase() : '';
+    if (kid !== '' && keyring.has(kid)) {
+      result.push(entry);
+    }
+    // 未授权(或无 keyId)的加密条目:不进结果。
+  }
+  return result;
+}
+
 /** kid miss 时的完整路径:懒刷新一次 → 复查;仍未命中返回 null。 */
 export async function getDistributionKeyWithLazyFetch(kid: string): Promise<Buffer | null> {
   const normalized = kid.toLowerCase();

@@ -10,6 +10,7 @@ import { masterKeyAsKeyring } from './skillCrypto';
 import {
   EMBEDDED_DISTRIBUTION_KEYRING,
   fetchDistributionKeysOnce,
+  filterEncryptedMarketplaceByEntitlement,
   getDistributionKeyring,
   resetDistributionKeysStateForTests,
   setDistributionKeysAuthProvider,
@@ -189,6 +190,46 @@ describe('skillDistributionKeys', () => {
     const ring = getDistributionKeyring();
     expect(ring.has(DIST_KID)).toBe(false);
     expect(ring.get(newKid)?.equals(newKey)).toBe(true);
+  });
+
+  // ── 11-19b 企业授权可见性(列表第二道门) ──────────────────────────────
+
+  it('hides unauthorized encrypted marketplace entries and passes plaintext ones', () => {
+    const entries = [
+      { id: 'plain-a', name: 'A' },                                    // 明文:零过滤
+      { id: 'plain-b', name: 'B', encrypted: false },                   // 明文(显式 false)
+      { id: 'enc-ok', name: 'C', encrypted: true, keyId: DIST_KID },    // 授权加密:保留
+      { id: 'enc-no', name: 'D', encrypted: true, keyId: '9999aabbccddeeff' }, // 未授权:隐藏
+      { id: 'enc-nokid', name: 'E', encrypted: true },                  // 加密无 keyId:保守隐藏
+    ];
+    const ring = new Map([[DIST_KID, DIST_KEY]]);
+    const filtered = filterEncryptedMarketplaceByEntitlement(entries, ring);
+    expect(filtered.map((e) => (e as { id: string }).id)).toEqual(['plain-a', 'plain-b', 'enc-ok']);
+  });
+
+  it('compose: full fetch replaces the keyring, then the marketplace filter reflects the new login', async () => {
+    // 企业 A 登录期拉的钥在缓存里;切到企业 B 后全量拉取 keys:[](replace 清空),
+    // 同一份市场列表经第二道门过滤后加密技能消失——端到端"换租户不可见"。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    const entries = [
+      { id: 'plain', name: 'P' },
+      { id: 'enc', name: 'X', encrypted: true, keyId: DIST_KID },
+    ];
+    // A 登录态:授权内,可见。
+    expect(filterEncryptedMarketplaceByEntitlement(entries, getDistributionKeyring()).length).toBe(2);
+    // 切到 B:全量拉取 keys:[] → replace → 过滤后加密条目消失。
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 14, keys: [], retired: [] },
+    }), { status: 200 }));
+    const fetchResult = await fetchDistributionKeysOnce({ forceFull: true });
+    expect(fetchResult.fetched).toBe(true);
+    const filtered = filterEncryptedMarketplaceByEntitlement(entries, getDistributionKeyring());
+    expect(filtered.map((e) => (e as { id: string }).id)).toEqual(['plain']);
   });
 });
 
