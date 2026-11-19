@@ -5103,6 +5103,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 精确性；5 分钟硬超时兜底仍然穿透一切保鲜期。
    */
   private static readonly RESTART_GATE_TURN_STARTUP_GRACE_MS = 60_000;
+  /**
+   * 硬超时兜底杀轮前的「年轻轮」阈值：turn 登记未满此时长且零可见输出
+   * （committedAssistantText 空、未见 agent assistant 流）即视为年轻，供
+   * getConfigRestartWorkloadSnapshot 的 youngActiveTurns 计数，消费方是
+   * main.ts deferred hard-cap 的单次顺延判定（openclawConfigObservation
+   * .shouldDeferHardCapForYoungTurns）。
+   *
+   * 取 90s：盖过正常轮的首响应（本机实测 31s/80s 两档）加一档余量；2026-11-19
+   * 现场（8b2fcae9 交叉）被误杀的轮 20s 龄，稳稳落在窗口内。年龄超过它的轮
+   * 已按原 hard-cap 语义处理（hang 兜底优先，见那条注释）。
+   */
+  private static readonly RESTART_GATE_YOUNG_TURN_MS = 90_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
@@ -7621,10 +7633,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    *
    * 只挂在这里、不挂 stopGatewayClient：reconnectGateway（换连接、引擎进程还活着）
    * 走的是 stopGatewayClient，不该被误杀 turn。
+   *
+   * turnErrorReason：config-sync 硬重启这类「计划内停机」调用方传入，落进被杀轮
+   * 的错误文案。默认值沿用断连原文——但 2026-11-19 定案（诊断包 8b2fcae9 交叉）：
+   * 计划内重启沿默认文案会把「我们自己杀的轮」谎报成「连接中断」；传入的文案
+   * 必须能被 coworkErrorClassify 归到 coworkErrorServiceRestart（含
+   * "service restart" 字样），用户看到的是「AI 引擎正在重启，请稍后重试。」
+   * ——如实、且重试确实是正确动作。
    */
-  disconnectGatewayClient(): void {
+  disconnectGatewayClient(options: { turnErrorReason?: string } = {}): void {
     console.log('[ChannelSync] disconnectGatewayClient: explicitly tearing down gateway client');
-    this.settleActiveTurnsForGatewayStop('OpenClaw gateway client disconnected');
+    this.settleActiveTurnsForGatewayStop(
+      options.turnErrorReason ?? 'OpenClaw gateway client disconnected',
+    );
     this.gatewayReconnectSuppressed = true;
     this.stopGatewayClient();
   }
@@ -8813,18 +8834,36 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const activeTurns = this.activeTurns.size;
     const connected = this.gatewayClient !== null;
     const pendingTurnStartups = this.countFreshPendingTurnStartups();
+    const youngActiveTurns = this.countYoungActiveTurns();
     const state = activeTurns > 0 || im.activeSessions > 0 || pendingTurnStartups > 0
       ? ConfigWorkloadState.Busy
       : !connected ? ConfigWorkloadState.Unknown : im.state;
     return {
       state,
       activeTurns,
+      youngActiveTurns,
       im,
       connected,
       pendingTurnStartups,
       connectionGeneration: this.gatewayClientGeneration,
       tickAgeMs: this.lastTickTimestamp > 0 ? Math.max(0, Date.now() - this.lastTickTimestamp) : null,
     };
+  }
+
+  /**
+   * 登记未满 RESTART_GATE_YOUNG_TURN_MS 且零可见输出的在飞轮数。只供硬超时
+   * 顺延判定消费（shouldDeferHardCapForYoungTurns），不参与 Busy/Idle 判定——
+   * 年轻轮和普通轮对「是否活跃」的答案一样，只在「硬超时该不该立刻杀」上不同。
+   */
+  private countYoungActiveTurns(): number {
+    let young = 0;
+    const now = Date.now();
+    for (const turn of this.activeTurns.values()) {
+      if (now - turn.startedAtMs > OpenClawRuntimeAdapter.RESTART_GATE_YOUNG_TURN_MS) continue;
+      if (turn.committedAssistantText || turn.hasSeenAgentAssistantStream) continue;
+      young += 1;
+    }
+    return young;
   }
 
   /**

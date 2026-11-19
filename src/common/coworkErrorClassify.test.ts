@@ -532,6 +532,13 @@ test('gateway: service restart', () => {
   expect(classifyError('service restart in progress')).toBe('coworkErrorServiceRestart');
 });
 
+test('gateway: planned hard-restart turn settlement copy classifies as service restart', () => {
+  // 2026-11-19 修复（诊断包 8b2fcae9）：config-sync 硬重启杀轮的落卡文案
+  // 必须归 ServiceRestart（「AI 引擎正在重启，请稍后重试。」），不再谎报连接中断。
+  expect(classifyError('OpenClaw gateway service restart (config update)'))
+    .toBe('coworkErrorServiceRestart');
+});
+
 test('gateway: draining', () => {
   expect(classifyError('gateway draining for restart')).toBe('coworkErrorGatewayDraining');
 });

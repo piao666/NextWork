@@ -2590,6 +2590,74 @@ test('gateway close reports a recent process heap OOM instead of a generic disco
   adapter.disconnectGatewayClient();
 });
 
+test('disconnectGatewayClient settles in-flight turns with the planned-restart copy when given', async () => {
+  // 2026-11-19 定案（诊断包 8b2fcae9 交叉，会话 c30b8502）：config-sync 硬重启
+  // 杀掉在飞轮时，默认文案谎报「连接中断」。计划内调用方传入 turnErrorReason，
+  // 落卡文案必须如实（且能被 coworkErrorClassify 归到 coworkErrorServiceRestart）。
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {} as never);
+  const errors: Array<{ sessionId: string; message: string }> = [];
+  adapter.on('error', (sessionId: string, message: string) => {
+    errors.push({ sessionId, message });
+  });
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-planned-restart'));
+
+  adapter.disconnectGatewayClient({
+    turnErrorReason: 'OpenClaw gateway service restart (config update)',
+  });
+
+  expect(errors).toEqual([
+    { sessionId: session.id, message: 'OpenClaw gateway service restart (config update)' },
+  ]);
+  expect(session.status).toBe('error');
+  expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
+test('disconnectGatewayClient keeps the disconnect copy when no planned reason is given', async () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {} as never);
+  const errors: Array<{ sessionId: string; message: string }> = [];
+  adapter.on('error', (sessionId: string, message: string) => {
+    errors.push({ sessionId, message });
+  });
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-unplanned'));
+
+  adapter.disconnectGatewayClient();
+
+  expect(errors).toEqual([
+    { sessionId: session.id, message: 'OpenClaw gateway client disconnected' },
+  ]);
+});
+
+test('config restart workload snapshot counts only young, output-free turns as young', () => {
+  // youngActiveTurns 只服务 deferred hard-cap 的顺延判定（2026-11-19 修复）：
+  // 起步窗口内（RESTART_GATE_YOUNG_TURN_MS=90s）且零可见输出的轮才算。
+  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+  const now = Date.now();
+
+  const young = createActiveTurn('s-young', 'agent:main:lobsterai:s-young', 'run-young');
+  young.startedAtMs = now - 20_000; // 20s 龄、零输出 —— 2026-11-19 现场形态
+  adapter.activeTurns.set('s-young', young);
+
+  const old = createActiveTurn('s-old', 'agent:main:lobsterai:s-old', 'run-old');
+  old.startedAtMs = now - 10 * 60_000; // 10 分钟 —— hang 兜底该管的老轮
+  adapter.activeTurns.set('s-old', old);
+
+  const streaming = createActiveTurn('s-stream', 'agent:main:lobsterai:s-stream', 'run-stream');
+  streaming.startedAtMs = now - 30_000; // 年龄达标，但已见流式输出
+  streaming.hasSeenAgentAssistantStream = true;
+  adapter.activeTurns.set('s-stream', streaming);
+
+  const snapshot = adapter.getConfigRestartWorkloadSnapshot();
+  expect(snapshot.activeTurns).toBe(3);
+  expect(snapshot.youngActiveTurns).toBe(1);
+  expect(snapshot.state).toBe('busy');
+});
+
 test('patchSession uses the persisted IM channel session key after runtime cache is empty', async () => {
   const { adapter, requests } = createPatchAdapter({
     isChannelSession: true,

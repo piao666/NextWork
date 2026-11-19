@@ -555,7 +555,10 @@ import {
   OpenClawConfigImpactReason,
   removeImpactDecisionReasons,
 } from './libs/openclawConfigImpact';
-import { ConfigWorkloadState } from './libs/openclawConfigObservation';
+import {
+  ConfigWorkloadState,
+  shouldDeferHardCapForYoungTurns,
+} from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -3645,6 +3648,14 @@ let deferredRestartTimer: ReturnType<typeof setInterval> | null = null;
 let deferredRestartTimeout: ReturnType<typeof setTimeout> | null = null;
 const DEFERRED_RESTART_POLL_MS = 3_000;
 const DEFERRED_RESTART_MAX_WAIT_MS = 5 * 60_000; // 5 minutes hard cap
+/**
+ * 硬超时为年轻轮顺延一次的窗口（2026-11-19 修复，见
+ * shouldDeferHardCapForYoungTurns 的注释）。5 分钟 hard cap + 2 分钟顺延 = 7 分钟
+ * 上限，仍远小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
+ */
+const DEFERRED_HARD_CAP_YOUNG_DEFER_MS = 2 * 60_000;
+/** 本轮 deferred 调度周期内硬超时顺延额度是否已用（一次）。 */
+let deferredHardCapDeferralUsed = false;
 
 const hasActiveGatewayWorkloads = (): boolean => {
   if (openClawRuntimeAdapter?.hasActiveSessions()) return true;
@@ -4148,6 +4159,9 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   console.log(
     `${gwDiagTs()} scheduleDeferredGatewayRestart: scheduling deferred restart, polling every ${DEFERRED_RESTART_POLL_MS}ms, max wait ${DEFERRED_RESTART_MAX_WAIT_MS}ms (reason: ${reason})`,
   );
+  // 新调度周期：硬超时的年轻轮顺延额度重新可用（一次）。同一周期内顺延后的
+  // 第二次到点不再顺延，不会退化成死循环。
+  deferredHardCapDeferralUsed = false;
   deferredRestartReason = reason;
   deferredRestartTimer = setInterval(() => {
     if (!hasActiveConfigRestartWorkloads()) {
@@ -4156,12 +4170,52 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   }, DEFERRED_RESTART_POLL_MS);
 
   // Hard timeout: restart anyway after max wait to avoid config drift.
+  // 2026-11-19 修复（诊断包 8b2fcae9 交叉，会话 c30b8502）：到点时若全部活跃
+  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延一次（额度一次）——那年
+  // 16:12:01 被杀的轮刚起跑 20 秒、第一个模型请求还没发出。老轮 / IM / cron
+  // 在飞时保持原语义立刻杀（hang 兜底优先）。
   deferredRestartTimeout = setTimeout(() => {
-    console.warn(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
-    );
-    void executeDeferredGatewayRestart(reason);
+    void maybeExecuteOrDeferHardCap(reason);
   }, DEFERRED_RESTART_MAX_WAIT_MS);
+};
+
+const maybeExecuteOrDeferHardCap = (reason: string) => {
+  if (!deferredHardCapDeferralUsed) {
+    const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+    let cronBusy: boolean | null = null;
+    try {
+      cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+    } catch {
+      // CronJobService may not be initialized yet.
+    }
+    if (
+      snapshot
+      && shouldDeferHardCapForYoungTurns({
+        activeTurns: snapshot.activeTurns,
+        youngActiveTurns: snapshot.youngActiveTurns,
+        pendingTurnStartups: snapshot.pendingTurnStartups,
+        imActiveSessions: snapshot.im.activeSessions,
+        cronBusy,
+      })
+    ) {
+      deferredHardCapDeferralUsed = true;
+      console.log(
+        `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred once (${DEFERRED_HARD_CAP_YOUNG_DEFER_MS}ms) — all active turns are young`
+        + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+      );
+      deferredRestartTimeout = setTimeout(() => {
+        console.warn(
+          `${gwDiagTs()} scheduleDeferredGatewayRestart: young-turn deferral exhausted, forcing restart (reason: ${reason})`,
+        );
+        void executeDeferredGatewayRestart(reason);
+      }, DEFERRED_HARD_CAP_YOUNG_DEFER_MS);
+      return;
+    }
+  }
+  console.warn(
+    `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+  );
+  void executeDeferredGatewayRestart(reason);
 };
 
 // F4(重启死循环修复)：restart 后等待 last-good 落盘的时间窗。OpenClaw 网关完整启动
@@ -4529,7 +4583,12 @@ const _syncOpenClawConfigImpl = async (
       `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
     );
     if (openClawRuntimeAdapter) {
-      openClawRuntimeAdapter.disconnectGatewayClient();
+      // turnErrorReason 必须含 "service restart" 字样（coworkErrorClassify:1108）
+      // 才能归到 coworkErrorServiceRestart。被杀轮的用户看到「AI 引擎正在重启，
+      // 请稍后重试。」而不是谎报的「连接中断」（2026-11-19 诊断包 8b2fcae9 定案）。
+      openClawRuntimeAdapter.disconnectGatewayClient({
+        turnErrorReason: 'OpenClaw gateway service restart (config update)',
+      });
     }
 
     recordGatewayConnectionEvent('intentional-stop', {
