@@ -12,6 +12,7 @@ import {
   getBashShellConfig,
   getBashShellEnv,
   getShellConfig,
+  getShellEncodingPrelude,
   sanitizeBinaryOutput,
 } from "./shell-utils.js";
 
@@ -547,5 +548,47 @@ describe("getShellConfig on Windows", () => {
     delete process.env.WINDIR;
 
     expect(getShellConfig().shell).toBe(ps51Path);
+  });
+});
+
+describe("getShellEncodingPrelude", () => {
+  it("returns undefined outside Windows", () => {
+    const original = process.platform;
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    try {
+      expect(getShellEncodingPrelude("powershell.exe")).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, "platform", { value: original, configurable: true });
+    }
+  });
+
+  it("returns undefined for non-PowerShell shells", () => {
+    const original = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      expect(getShellEncodingPrelude("cmd.exe")).toBeUndefined();
+      expect(getShellEncodingPrelude("/bin/bash")).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, "platform", { value: original, configurable: true });
+    }
+  });
+
+  // 诊断包 ce6ed735 首轮：模型写 `curl -s -w … -X POST -H … -d …`，Windows PowerShell
+  // 把 curl 当 Invoke-WebRequest 别名，参数全不认（`缺少参数"SessionVariable"`），请求
+  // 根本没发出去，模型据此判定「接口不通」。删别名后 curl 落到真正的 curl.exe。
+  it("drops the PowerShell curl/wget aliases so curl.exe wins", () => {
+    const original = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      const prelude = getShellEncodingPrelude("powershell.exe");
+      expect(prelude).toContain("Remove-Item Alias:curl");
+      expect(prelude).toContain("Remove-Item Alias:wget");
+      // 必须先确认 curl.exe 存在再删，否则命令退化成「找不到命令」。
+      expect(prelude).toContain("Get-Command curl.exe");
+      expect(prelude).toContain("Get-Command wget.exe");
+      expect(getShellEncodingPrelude("pwsh.exe")).toContain("Remove-Item Alias:curl");
+    } finally {
+      Object.defineProperty(process, "platform", { value: original, configurable: true });
+    }
   });
 });
