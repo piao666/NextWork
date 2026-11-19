@@ -960,6 +960,55 @@ const AssistantTurnBlock: React.FC<{
     ),
     [renderItems],
   );
+  /**
+   * 工具调用前模型吐的过渡正文（preamble）并入紧邻的「深度思考」折叠块
+   * （2026-11-19 用户拍板）。
+   *
+   * 这些段落不是答复，是模型「先摆出标题/导语、再决定调工具」的过程文本。引擎把它
+   * 和 thinking、toolCall 放在同一条 assistant 消息里（诊断包 cedc98da 的
+   * `engine/transcript-events` seq=11：thinking + text + toolCall），客户端拆开后
+   * preamble 落成一条普通 assistant 消息，前端原先按「中间汇报」常显 —— 用户折叠
+   * 「深度思考」后这两句仍留在屏上，看起来就像思考内容漏出来了（截图现象）。
+   *
+   * 口径：能找到紧邻的前一段思考就并进去（折叠时一起收起、展开时一起显示）；
+   * 找不到前置思考（模型没吐 thinking 就直接写导语再调工具）就把它自己渲染成一个
+   * 同款的「深度思考」折叠块，仍然可折叠，不再常显。
+   */
+  const preambleThinkingMerge = useMemo(() => {
+    const appendedByThinkingId = new Map<string, string[]>();
+    const mergedAwayMessageIds = new Set<string>();
+    let lastThinking: CoworkMessage | null = null;
+    renderItems.forEach((item, index) => {
+      if (item.type === 'assistant' && item.message.metadata?.isThinking) {
+        lastThinking = item.message;
+        return;
+      }
+      if (item.type !== 'assistant') {
+        // 工具组 / 正文工具结果 / 系统消息都打断「紧邻思考」的判定。
+        lastThinking = null;
+        return;
+      }
+      const hasToolWorkAfter = renderItems
+        .slice(index + 1)
+        .some(laterItem => (
+          laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group'
+        ));
+      if (!hasToolWorkAfter) {
+        lastThinking = null;
+        return;
+      }
+      const text = item.message.content.trim();
+      if (!text) return;
+      if (lastThinking) {
+        mergedAwayMessageIds.add(item.message.id);
+        const bucket = appendedByThinkingId.get(lastThinking.id) ?? [];
+        bucket.push(text);
+        appendedByThinkingId.set(lastThinking.id, bucket);
+      }
+      lastThinking = null;
+    });
+    return { appendedByThinkingId, mergedAwayMessageIds };
+  }, [renderItems]);
   const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
   const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
     item.type === 'tool_group'
@@ -1310,6 +1359,7 @@ const AssistantTurnBlock: React.FC<{
             mapDisplayText={mapDisplayText}
             externalTranslation={resolveMessageTranslation(item.message.id)}
             externalShowTranslation={showTranslation}
+            appendedText={(preambleThinkingMerge.appendedByThinkingId.get(item.message.id) ?? []).join('\n\n')}
           />
         );
       }
@@ -1339,13 +1389,31 @@ const AssistantTurnBlock: React.FC<{
 
       return (
         item.message.metadata?.isCommentary || hasToolGroupAfter ? (
-          <CommentaryBlock
-            key={item.message.id}
-            message={item.message}
-            mapDisplayText={mapDisplayText}
-            displayOverride={resolveMessageTranslation(item.message.id)}
-            resolveLocalFilePath={resolveLocalFilePath}
-          />
+          hasToolGroupAfter ? (
+            // 工具调用前的过渡正文：已并入紧邻思考块的那条不再单独渲染；没有前置
+            // 思考的，自己也收成一个同款「深度思考」折叠块（2026-11-19 用户拍板，
+            // 口径与判据见 preambleThinkingMerge 的注释）。
+            preambleThinkingMerge.mergedAwayMessageIds.has(item.message.id) ? null : (
+              <ThinkingBlock
+                key={item.message.id}
+                message={{
+                  ...item.message,
+                  metadata: { ...item.message.metadata, isThinking: true },
+                }}
+                mapDisplayText={mapDisplayText}
+                externalTranslation={resolveMessageTranslation(item.message.id)}
+                externalShowTranslation={showTranslation}
+              />
+            )
+          ) : (
+            <CommentaryBlock
+              key={item.message.id}
+              message={item.message}
+              mapDisplayText={mapDisplayText}
+              displayOverride={resolveMessageTranslation(item.message.id)}
+              resolveLocalFilePath={resolveLocalFilePath}
+            />
+          )
         ) : (
           <AssistantMessageItem
             key={item.message.id}

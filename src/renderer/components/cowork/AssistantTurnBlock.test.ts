@@ -756,3 +756,120 @@ test('the engine fallback assistant row still renders when no settled error card
   // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
 });
+
+// 2026-11-19 用户拍板：工具调用前的过渡正文（preamble）并入紧邻的「深度思考」折叠块。
+// 诊断包 cedc98da 实例：引擎一条 assistant 消息里是 thinking + text + toolCall，拆开后
+// preamble 落成普通正文，原先按「中间汇报」常显 —— 用户折叠「深度思考」后这两句还在，
+// 读起来就像思考内容漏出来了。
+test('merges a pre-tool preamble into the neighbouring deep-thinking block', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-preamble-merge',
+    userMessage: { id: 'user-1', type: 'user', content: '画项目时间线', timestamp: 1 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'thinking-1',
+          type: 'assistant',
+          content: '用户要时间线。垂直阶梯加左侧竖线。',
+          timestamp: 2,
+          metadata: { isThinking: true },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'preamble-1',
+          type: 'assistant',
+          content: '## 项目时间线\n\n下面按月把五个关键节点依次排开。',
+          timestamp: 3,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+      {
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: {
+            id: 'tool-use-1',
+            type: 'tool_use',
+            content: 'Using tool: show_widget',
+            timestamp: 4,
+            metadata: { toolName: 'show_widget', toolUseId: 'call-1' },
+          },
+          toolResult: {
+            id: 'tool-result-1',
+            type: 'tool_result',
+            content: 'ok',
+            timestamp: 5,
+            metadata: { toolUseId: 'call-1' },
+          },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'final-1',
+          type: 'assistant',
+          content: '## 项目时间线\n\n按月份排列的五个里程碑如下。',
+          timestamp: 6,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 过渡正文默认收起后不再外露（原先作为「中间汇报」常显在页面上）。
+  expect(html).not.toContain('下面按月把五个关键节点依次排开');
+  // 并入后只有 thinking-1 这一行「深度思考」，不再为 preamble 单开一行。
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
+  // 正式答复照常常显。
+  expect(html).toContain('按月份排列的五个里程碑如下');
+});
+
+test('renders a pre-tool preamble without preceding thinking as its own collapsed thinking block', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-preamble-standalone',
+    userMessage: { id: 'user-1', type: 'user', content: '画图', timestamp: 1 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'preamble-1',
+          type: 'assistant',
+          content: '## 预算分配结构\n\n下面按四类支出展示全年预算分配。',
+          timestamp: 2,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+      {
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: {
+            id: 'tool-use-1',
+            type: 'tool_use',
+            content: 'Using tool: show_widget',
+            timestamp: 3,
+            metadata: { toolName: 'show_widget', toolUseId: 'call-1' },
+          },
+          toolResult: {
+            id: 'tool-result-1',
+            type: 'tool_result',
+            content: 'ok',
+            timestamp: 4,
+            metadata: { toolUseId: 'call-1' },
+          },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 没有前置思考时，自己收成一个可折叠的「深度思考」块，默认收起、内容不外露。
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
+  expect(html).not.toContain('下面按四类支出展示全年预算分配');
+});
