@@ -2570,3 +2570,32 @@ tsc 我的 7 文件 0 错误。
 
 **生效条件**：需重建 runtime 并重启应用。
 
+
+## 自进化边界：未安装的技能不属于自进化（1119 product-research 现场）
+
+**patch 名**：`openclaw-skill-evolution-uninstalled-target-gate.patch`（165 行 / 5 文件）。
+
+**现场**（诊断包 05798dca / DESKTOP-DT6DSQE）：用户让 AI 创建了 product-research
+技能（提案 pending、从未 apply 安装），历史扫描把**创建会话的转录**当成了使用
+证据（转录里 `skill_workshop create` 的 toolCall 参数含完整 SKILL.md 草稿，
+[tool call] JSON 原样摊开），叠加「有 pending 提案就优先 revise」，从未用过的
+技能收到两轮进化反馈（24 次 mutation 调用）。
+
+**根因**：usage 门槛（S1-S3 链）只对已装技能发射 `skill.used`，未安装技能
+零 usage——但**历史扫描审阅不看 usage 门槛**（审的是窗口内会话内容），而
+revise 优先级不校验目标是否安装。用户拍板边界：**未安装的技能不属于自进化**。
+
+**修法**（四处）：
+- 工具层硬闸（主闸）：review run（proposalOnly，历史扫描/定向回溯形态）里
+  revise 的提案若为 create 型（目标从未落盘）→ ToolInputError 拒绝，提案保持
+  pending 等用户工坊处理；**手动 revise 不受影响**（非 review run）；
+- prompt 边界（历史扫描优先级第 1 条）：revise 仅限「目标在 writable 清单」的
+  提案；创作会话是 authoring 证据不是 usage 证据；
+- S3 定向回溯 findPendingProposalName：候选过滤 kind==="update"；
+- S5 market-merge revise 定位：同款过滤。
+
+**测试**：skill-workshop-tool.review.test 新增 2 用例（review run 拒 create 型
+revise 且提案保持 pending / 手动 revise 不受影响）28 passed；S3/S5/历史扫描
+回归 15 passed；service.test 2 失败 = 1118 既存红基线；tsc 我的 5 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。

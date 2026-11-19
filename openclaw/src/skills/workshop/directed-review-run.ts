@@ -202,8 +202,15 @@ async function findPendingProposalName(params: {
       workspaceDir: params.workspaceDir,
       ...(params.env ? { env: params.env } : {}),
     });
+    // 1119（未安装技能不属于自进化）：只把「目标已安装」的 pending 提案列为
+    // revise 候选。S3 的调用方按已装 usage 反查进来，skillKey 本身已装——但同
+    // key 的 create 型提案（技能从未落盘）不能被顺手选中。引擎 revise 入口
+    // 另有硬闸兜底，这里前置过滤避免把 run 烧在被拒的 mutation 上。
     const pending = manifest.proposals.find(
-      (proposal) => proposal.status === "pending" && proposal.skillKey === params.skillKey,
+      (proposal) =>
+        proposal.status === "pending" &&
+        proposal.skillKey === params.skillKey &&
+        proposal.kind === "update",
     );
     return pending?.id;
   } catch (error) {

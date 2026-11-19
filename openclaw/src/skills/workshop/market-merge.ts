@@ -197,9 +197,12 @@ export async function revisePendingProposalAfterMerge(params: {
       workspaceDir: params.workspaceDir,
       ...(params.env ? { env: params.env } : {}),
     });
+    // 1119（未安装技能不属于自进化）：同款过滤——融合 revise 只作用于 update 型
+    // （目标已装）提案；create 型提案（目标未落盘）交用户工坊处理。
     const pending = manifest.proposals.find(
       (proposal) =>
         proposal.status === "pending" &&
+        proposal.kind === "update" &&
         (proposal.skillKey === params.skillKey || proposal.skillName === params.skillKey),
     );
     if (!pending) {

@@ -110,6 +110,9 @@ const RETAINED_PATCHES = [
   // 2026-11-19（算法《skill评测闭环方案》v2.0）：8 维静态评分 + 软提示注入 +
   // 后置门控（Δ<-8 block）。
   'openclaw-skill-evolution-rubric-eval-loop.patch',
+  // 2026-11-19（用户拍板：未安装的技能不属于自进化）：进化链路对 create 型
+  // 提案（目标从未落盘）不 revise——工具层硬闸 + prompt 边界 + S3/S5 候选过滤。
+  'openclaw-skill-evolution-uninstalled-target-gate.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

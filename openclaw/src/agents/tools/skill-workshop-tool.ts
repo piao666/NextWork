@@ -19,6 +19,7 @@ import {
   applySkillProposal,
   composeSkillBodyPatch,
   evaluateSkillProposal,
+  inspectSkillProposal,
   listSkillProposals,
   proposeCreateSkill,
   proposeUpdateSkill,
@@ -707,6 +708,32 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
             proposalId = pendingProposal.record.id;
             expectedRevisionHash =
               readToolStringParam(params, "expected_revision_hash") ?? pendingProposal.revisionHash;
+          }
+          // 1119（用户拍板边界：未安装的技能不属于自进化）：进化审阅 run（历史扫描 /
+          // 定向回溯，proposalOnly=true）里的 revise 只作用于「目标已安装」的提案。
+          // create 型提案的目标技能从未落盘——它不是进化对象（1119 现场：product-research
+          // 被创建会话的转录当使用证据、落了 revise 反馈）。这里按 kind 拒绝；
+          // 提案保留 pending 等用户在工坊自己处理。手动 revise（用户改自己的
+          // create 提案）不走 review run，不受影响。
+          if (options.proposalOnly === true) {
+            // inspect 是纯读（不 reconcile、不改状态），这里只取 kind。
+            const resolved = await inspectSkillProposal(proposalId, {
+              workspaceDir: options.workspaceDir,
+              agentId: options.agentId,
+              env: options.env,
+            });
+            if (!resolved) {
+              throw new ToolInputError(
+                `skill proposal not found: ${proposalId}`,
+              );
+            }
+            if (resolved.record.kind === "create") {
+              throw new ToolInputError(
+                `this Skill Workshop review cannot revise proposal for "${resolved.record.target.skillKey}": ` +
+                  "that skill is not installed yet (create proposal). Self-evolution only mutates " +
+                  "proposals for installed skills; leave uninstalled proposals to the user's review.",
+              );
+            }
           }
           proposal = await reviseSkillProposal({
             workspaceDir: options.workspaceDir,
