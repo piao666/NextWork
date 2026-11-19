@@ -1575,6 +1575,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const prevScrollHeightRef = useRef<number | null>(null);
   const scrollToBottomIntentRef = useRef(false);
   const scrollToBottomSettleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  /**
+   * 贴底 effect 的空转闸签名（`${sessionId}:${scrollHeight}`）：
+   * 上一次贴底写入时的会话与内容高度。已贴底且签名未变时跳过重复写
+   * scrollTop 与探针落盘（2026-11-19 线上流式收尾卡住时空转 60-80ms/次的修复）。
+   */
+  const lastForceBottomSignatureRef = useRef<string | null>(null);
   const suppressSelectedTextActionUntilRef = useRef(0);
   const clearScrollToBottomSettleTimers = useCallback(() => {
     scrollToBottomSettleTimersRef.current.forEach(timer => clearTimeout(timer));
@@ -6134,10 +6140,27 @@ if (isAgentBrowserPreviewTabOpen) {
     if (container) {
       const beforeTop = container.scrollTop;
       const beforeHeight = container.scrollHeight;
+      // 空转闸（2026-11-19 线上报障）：流式收尾状态卡住时本 effect 以 60-80ms
+      // 重跑，但内容高度与滚动位置都没变（top/height/delta 连续多次采样完全一致），
+      // 每次仍执行「读 scrollHeight → 写 scrollTop → 无条件落盘探针」的强制同步
+      // 布局 + 磁盘 I/O，把渲染/GPU 进程 CPU 打满。已贴底且本会话内容高度没变
+      // 时直接跳过写与日志；真实增量（高度变化）走原逻辑。
+      // 签名带 sessionId：切会话后 scrollHeight 碰巧相同也不许跳过。
+      const atBottom = beforeTop >= beforeHeight - container.clientHeight - 1;
+      if (
+        atBottom
+        && lastForceBottomSignatureRef.current === `${currentSession?.id}:${beforeHeight}`
+      ) {
+        return;
+      }
+      lastForceBottomSignatureRef.current = `${currentSession?.id}:${beforeHeight}`;
       container.scrollTop = container.scrollHeight;
       // 探针只读 DOM 与 ref，不引入新的 deps（否则每个增量都会重建 effect）。
-      probeScrollJitter(
-        `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+      // 2026-11-19 起走节流版：线上峰值 64 条/秒的写盘本身也是卡顿放大器。
+      probeScrollJitterThrottled(
+        'force-bottom-effect',
+        () => `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+        200,
       );
       setIsScrollable(container.scrollHeight > container.clientHeight);
     }
@@ -6149,7 +6172,7 @@ if (isAgentBrowserPreviewTabOpen) {
       currentRailIndexRef.current = lastRail;
       setCurrentRailIndex(lastRail);
     }
-  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length]);
+  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length, currentSession?.id]);
 
 
   useLayoutEffect(() => {
