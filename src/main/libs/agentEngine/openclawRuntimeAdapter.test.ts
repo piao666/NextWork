@@ -8305,6 +8305,130 @@ test('deferred thinking-only hint still inserts when extra runs were bound befor
   }
 });
 
+// 2026-11-19（诊断包 9ebe5e6d「明天的天气」，1.1.2 客户机）：chat error 已记录
+// （handleChatError 入口记账）但被中途吞掉 —— 不落错误条、不重发、不清理 turn。
+// 那次现场 60s 兜底把这轮误判成 thinking-only 中性提示 + completed，真因
+// （LLM idle timeout）被整个吃掉。拍板口径：最新一轮的任何报错走 warning
+//（带 metadata.error），兜底必须如实结算成错误终态。以下两例分别钉住
+// completeDeferredChatFinalNow 与 completeChannelTurnFallback 两个兜底出口。
+test('deferred completion surfaces the recorded chat error instead of the thinking-only hint', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '明天的天气', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: read',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-read-1', toolName: 'read' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '明天的天气' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-read-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    // 模拟被吞的 handleChatError：入口已记账，之后无声退出（不落条、不清理）。
+    turn.chatErrorTerminal = {
+      errorMessage: 'OpenClaw run failed',
+      errorMetadata: {},
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    vi.spyOn(adapter.subagentTracker, 'listSubagentRuns').mockReturnValue([]);
+    // emit('error') 必须有监听者，否则 Node 直接抛「Unhandled 'error' event」。
+    const errorEventSpy = vi.fn();
+    adapter.on('error', errorEventSpy);
+
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 不落中性提示；落带 metadata.error 的错误条（渲染侧据此上抬 warning）。
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    const surfacedError = session.messages.find(
+      (message) => message.type === 'system'
+        && typeof (message.metadata as Record<string, unknown> | undefined)?.error === 'string'
+        && ((message.metadata as Record<string, unknown>).error as string).length > 0,
+    );
+    expect(surfacedError).toBeTruthy();
+    // 会话按 error 结算（不再是 completed），turn 已清理。
+    expect(session.status).toBe('error');
+    expect(adapter.activeTurns.get(session.id)).toBeUndefined();
+    // 'error' 事件已发（renderer 清流式标记靠它，见 2026-09-28 教训）。
+    expect(errorEventSpy).toHaveBeenCalledWith(session.id, expect.any(String));
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+test('lifecycle end fallback surfaces the recorded chat error before arming any wait', async () => {
+  // 真实定时器：本用例只等 gateway mock 的微任务，不推进时间；fake timers 下
+  // completeChannelTurnFallback 内部的 history 同步会挂在重试定时器上。
+  const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '明天的天气', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: read',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-read-1', toolName: 'read' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '明天的天气' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-read-1', 'msg-2');
+    turn.chatErrorTerminal = {
+      errorMessage: 'OpenClaw run failed',
+      errorMetadata: {},
+    };
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    // emit('error') 必须有监听者，否则 Node 直接抛「Unhandled 'error' event」。
+    const errorEventSpy = vi.fn();
+    adapter.on('error', errorEventSpy);
+
+    // 诊断包时序：lifecycle phase=end 兜底在 chat error 之后 ~1s 触发 ——
+    // 不等 60s、不武装 thinking-only，就地结算错误终态。
+    await adapter.completeChannelTurnFallback(session.id, turn);
+    await Promise.resolve();
+
+    expect(session.messages.some(
+      (message) => message.content === t('taskThinkingOnly'),
+    )).toBe(false);
+    const surfacedError = session.messages.find(
+      (message) => message.type === 'system'
+        && typeof (message.metadata as Record<string, unknown> | undefined)?.error === 'string'
+        && ((message.metadata as Record<string, unknown>).error as string).length > 0,
+    );
+    expect(surfacedError).toBeTruthy();
+    expect(session.status).toBe('error');
+    expect(adapter.activeTurns.get(session.id)).toBeUndefined();
+    // 不武装 thinking-only 等待（那正是被吞现场的误判形态）。
+    expect(turn.pendingThinkingOnlyHint).toBeFalsy();
+    expect(turn.finalCompletionTimer).toBeUndefined();
+});
+
 test('chat final repairs last segment with corrupted committed text from tool calls', async () => {
   vi.useFakeTimers();
   try {

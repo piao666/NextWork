@@ -1675,6 +1675,25 @@ type ActiveTurn = {
   /** True when a delayed empty-output fallback should be shown if no follow-up arrives. */
   pendingThinkingOnlyHint?: boolean;
   /**
+   * 2026-11-19（诊断包 9ebe5e6d「明天的天气」，1.1.2 客户机）：chat.error 终态
+   * 到达时记下的原文 —— handleChatError 的**第一条语句之后、任何早退之前**记账。
+   *
+   * 引擎把 idle-timeout 这类失败经「lifecycle phase=end（isError=false）→ 晚到的
+   * chat error」送达（见 completeDeferredFinalOnStaleChatError 的注释）。那次现场
+   * handleChatError 收单后中途无声退出（全天日志零条 CoworkTurnRetry /
+   * CoworkAutoFailover：不落错误条、不重发、不清理 turn），60s 后兜底把这轮误判成
+   * 「模型只出思考」的 thinking-only 中性提示、按 completed 结算，真因被整个吃掉。
+   *
+   * 兜底出口（completeChannelTurnFallback / completeDeferredChatFinalNow）据此在
+   * 「错误已记录但从未结算」时如实落错误条（见 surfaceDeferredChatErrorTerminal）。
+   * 正常路径走完后 turn 即被 cleanup，这笔账随 turn 一起销毁，不会二次结算；
+   * 自愈重发在飞（turnRecoveryInFlight）时兜底也让位 —— 重发链有自己的终态出口。
+   */
+  chatErrorTerminal?: {
+    errorMessage: string;
+    errorMetadata: OpenClawSafeRuntimeErrorMetadata | null;
+  } | null;
+  /**
    * Delayed completion after chat.final. OpenClaw can emit chat.final before
    * an overflow auto-compaction/retry path continues the same run.
    */
@@ -17949,6 +17968,20 @@ this.logAssistantModelLabel(
     if (!this.activeTurns.has(sessionId)) return;
     if (this.isWaitingForRecoverableFollowup(turn) || turn.finalCompletionTimer) return;
 
+    // 2026-11-19（诊断包 9ebe5e6d）：chat error 已记录但从未结算 —— handleChatError
+    // 收单后被中途吞掉，turn 因此还活着。这轮不能按「漏收 chat.final 的正常完成」
+    // 结算，也不能武装 thinking-only 等待：用记录的原文如实落错误条
+    // （surfaceDeferredChatErrorTerminal）。自愈在飞时让位；预热轮零可见。
+    // 判据与现场见 turn.chatErrorTerminal 字段注释。
+    if (
+      turn.chatErrorTerminal
+      && !turn.turnRecoveryInFlight
+      && !this.isPrewarmTurnActive(turn)
+    ) {
+      this.surfaceDeferredChatErrorTerminal(sessionId, turn);
+      return;
+    }
+
     const fallbackContinuation = this.shouldWaitForLifecycleFallbackContinuation(sessionId, turn);
     if (fallbackContinuation.wait) {
       this.waitForRecoverableOpenClawRetry(sessionId, turn, turn.runId, {
@@ -20509,10 +20542,94 @@ this.logAssistantModelLabel(
     console.debug('[OpenClawRuntime] deferred chat.final completion to allow retry or compaction follow-up.');
   }
 
+  /**
+   * 兜底出口：把 handleChatError 没能结算掉的 chat error 终态如实落地。
+   *
+   * 现场（2026-11-19 诊断包 9ebe5e6d「明天的天气」，1.1.2 客户机）：deepseek
+   * 二次模型调用挂死 600s，引擎 idle watchdog 判 `LLM idle timeout (600s)`，经
+   * surface_error 链路发 lifecycle phase=end（isError=false）+ 晚到的 chat
+   * state=error（errorKind=timeout）。handleChatError 收单后中途无声退出（全天
+   * 日志零条 CoworkTurnRetry / CoworkAutoFailover：不落错误条、不重发、不清理），
+   * 60s 后 completeDeferredChatFinalNow 把这轮误判成「模型只出思考」的
+   * thinking-only 中性提示、按 completed 结算 —— 真因被整个吃掉，界面上只剩
+   * 「模型已完成思考但未生成可见回复」的灰卡。
+   *
+   * 分类链与 handleChatError 逐字同源（tool-loop 否决 → 通用归类 →
+   * buildTurnErrorDetail）：兜底落下的判词、errorKey、技术详情与正常错误条是
+   * 同一句话，渲染侧按「最新报错 → warning、历史报错 → 灰卡」的既有规则接管
+   *（2026-11-19 用户拍板）。会话按 error 结算（与 handleChatError 终态一致）。
+   *
+   * 刻意**不再走 maybeAutoRetryTurn**：错误到达时那条路已经有过一次机会（被吞
+   * 是异常，不是预算用尽），这里再排重发等于给同一轮开第二个自愈入口；错误条上
+   * 的「重试」按钮就是用户的出口。
+   */
+  private surfaceDeferredChatErrorTerminal(sessionId: string, turn: ActiveTurn): void {
+    const record = turn.chatErrorTerminal;
+    if (!record) return;
+    // 立即清账：两个兜底出口（lifecycle fallback / 60s deferred）理论上可能先后
+    // 各触发一次，先清再落，保证这条终态只结算一遍。
+    turn.chatErrorTerminal = null;
+    const resolved = this.resolveTurnErrorMessageWithToolLoopContext(
+      turn,
+      record.errorMessage,
+      record.errorMetadata ?? undefined,
+    );
+    const resolvedError = resolved.resolvedError;
+    const errorMessage = resolvedError.message;
+    const errorDetail = this.buildTurnErrorDetail(
+      sessionId,
+      turn,
+      resolved.detailRawErrorMessage,
+      errorMessage,
+      record.errorMetadata ?? undefined,
+    );
+    this.clearContextMaintenanceState(sessionId, turn, 'deferred chat error terminal');
+    this.store.updateSession(sessionId, { status: 'error' });
+    // ⚠️ 置 error 必须同步推 renderer（2026-09-28 教训，判据见 handleChatError 里
+    // emitSessionStatus 那段注释）：少了它界面 isStreaming 永远停 true、发送恒
+    // 「正在准备请求中」。
+    this.emitSessionStatus(sessionId, 'error');
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: errorMessage,
+      metadata: buildRuntimeErrorMetadata({
+        ...resolvedError,
+        message: errorMessage,
+        ...(errorDetail ? { errorDetail } : {}),
+      }),
+    });
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, errorMessage);
+    console.warn(
+      '[OpenClawRuntime] surfaced a chat error that was recorded but never settled '
+      + '(handleChatError exited early); settling the turn as an error now.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `raw="${record.errorMessage.replace(/\s+/g, ' ').slice(0, 200)}"`,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.rejectTurn(sessionId, new Error(errorMessage));
+    void this.syncSessionHistoryFromGateway(sessionId, turn.sessionKey);
+  }
+
   private async completeDeferredChatFinalNow(sessionId: string, turn: ActiveTurn, runId: string): Promise<void> {
     if (turn.finalCompletionTimer) {
       clearTimeout(turn.finalCompletionTimer);
       turn.finalCompletionTimer = undefined;
+    }
+    // 2026-11-19（诊断包 9ebe5e6d）：这一轮的终态其实是 chat error，只是
+    // handleChatError 被中途吞掉、错误条一次没落。这里绝不能落 thinking-only
+    // 中性提示、更不能按 completed 结算 —— 用记录的原文走同一条分类链如实落
+    // 错误（带 metadata.error → 渲染侧按「最新报错上抬 warning」的既有规则接管）。
+    // 自愈重发在飞时让位（重发链有自己的终态出口）；预热轮零可见（契约见
+    // isPrewarmTurnActive）。判据见 turn.chatErrorTerminal 字段注释。
+    if (
+      turn.chatErrorTerminal
+      && !turn.turnRecoveryInFlight
+      && !this.isPrewarmTurnActive(turn)
+    ) {
+      this.surfaceDeferredChatErrorTerminal(sessionId, turn);
+      return;
     }
     const currentPlanText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
     if (turn.planMode && !isPlanModeResponseComplete(currentPlanText)) {
@@ -22123,6 +22240,11 @@ this.logAssistantModelLabel(
     console.log('[OpenClawRuntime] handleChatError payload:', JSON.stringify(payload).slice(0, 1000));
     const rawErrorMessage = payload.errorMessage?.trim() || 'OpenClaw run failed';
     const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+    // 2026-11-19（诊断包 9ebe5e6d）：先记账，再走任何分支 —— 下面的早退
+    //（暂停收编 / maybeAutoRetryTurn 接管）与潜在异常都不许把这条终态无声吃掉。
+    // 兜底出口据此在「已记录但从未结算」时如实落错误条（surfaceDeferredChatErrorTerminal）。
+    // 正常走完（终态落条 / 重发接管后 cleanup）时 turn 即销毁，不会二次结算。
+    turn.chatErrorTerminal = { errorMessage: rawErrorMessage, errorMetadata };
     const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
     let resolvedError = resolved.resolvedError;
     // 2026-11-06 兜底分叉统一（与 surfaceCronRunFailureMessage 同款改写）：
