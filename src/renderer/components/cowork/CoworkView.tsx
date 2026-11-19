@@ -16,6 +16,7 @@ import { SkinAssetSlot } from '../../../shared/skin/constants';
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
+import { isInsideInstallDirectory } from '../../utils/path';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
@@ -82,6 +83,7 @@ import { createDirectTypewriter } from './directTypewriter';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useHomePromptLayout } from './useHomePromptLayout';
+import WorkdirRestoreModal from './WorkdirRestoreModal';
 
 /**
  * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
@@ -226,6 +228,129 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isStreaming = useSelector(selectIsStreaming);
   const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
   const config = useSelector(selectCoworkConfig);
+
+  // ===== 工作目录丢失恢复（2026-11-19）=====
+  // 本地文件夹被改名/移动/删除后，历史会话 cwd 变成死路径。校验**纯异步、不碰发送
+  // 链路**：会话激活/状态回落时后台查一次，用户发消息时也顺手 fire-and-forget 查
+  // （不 await、不拦截，这轮消息照发——主进程 resolveTaskWorkingDirectory 仍有静默
+  // 回退兜底）。查到目录没了才弹恢复窗（选新目录 / 直接落默认目录）。
+  const [workdirRestore, setWorkdirRestore] = useState<{
+    sessionId: string;
+    agentId: string;
+    missingCwd: string;
+    defaultDirectory: string;
+  } | null>(null);
+  const workdirRestoreRef = useRef(false);
+  const showWorkdirToast = useCallback((messageKey: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:showToast', { detail: i18nService.t(messageKey) }),
+    );
+  }, []);
+
+  const verifySessionWorkingDirectory = useCallback(async (
+    sessionId: string,
+    sessionAgentId?: string,
+  ) => {
+    const verify = window.electron?.cowork?.verifyWorkingDirectory;
+    if (!verify) {
+      // 旧 main 进程没有这个 IPC（Electron 主进程不热更）：明说，别静默吞。
+      console.warn('[CoworkView] verifyWorkingDirectory bridge is unavailable (old main process?).');
+      return;
+    }
+    try {
+      const result = await verify(sessionId);
+      if (!result?.success || result.exists !== false) return;
+      setWorkdirRestore({
+        sessionId,
+        agentId: sessionAgentId?.trim() || 'main',
+        missingCwd: result.cwd || '',
+        defaultDirectory: result.defaultDirectory || '',
+      });
+    } catch (error) {
+      // 校验腿失败不阻断任何东西。
+      console.warn('[CoworkView] working directory verify failed:', error);
+    }
+  }, []);
+
+  // 会话激活 / cwd 变化 / 在飞轮跑完回落时后台查一次（异步，与对话无关）。
+  useEffect(() => {
+    const sessionId = currentSession?.id;
+    const cwd = currentSession?.cwd?.trim() || '';
+    if (!sessionId || !cwd) return;
+    if (currentSession?.status === 'running') return;
+    void verifySessionWorkingDirectory(sessionId, currentSession?.agentId);
+  }, [currentSession?.id, currentSession?.cwd, currentSession?.status, currentSession?.agentId, verifySessionWorkingDirectory]);
+
+  /**
+   * 把恢复后的目录落到库里并收尾（用户在弹窗里二选一之后）。
+   * - 所有会话都先修 session.cwd：死路径必须就地治好，否则下次还会再弹。
+   * - 数字员工会话再同步写 agent 的 working_directory：continue 时主进程会把
+   *   agent 目录盖进会话 cwd（见 cowork:session:continue 的同步段），只修会话
+   *   会被旧 agent 目录改回去；两头一起修才闭环。
+   */
+  const applyRestoredWorkdir = useCallback(
+    (dir: string) => {
+      setWorkdirRestore((restore) => {
+        if (!restore) return null;
+        // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
+        if (!dir.trim()) {
+          console.warn('[CoworkView] restore resolved without a directory; dismissing.');
+          return null;
+        }
+        const normalizedDir = dir.trim();
+        void coworkService.updateSessionCwd(restore.sessionId, normalizedDir);
+        if (restore.agentId !== 'main') {
+          void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
+        }
+        console.log(
+          `[CoworkView] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
+        );
+        return null;
+      });
+      showWorkdirToast('coworkWorkdirRestoreApplied');
+    },
+    [showWorkdirToast],
+  );
+
+  const handleRestoreChooseFolder = useCallback(async () => {
+    const restore = workdirRestore;
+    if (!restore) return;
+    // 先关弹窗再开系统选择器，避免双层弹窗。
+    setWorkdirRestore(null);
+    let pickedPath: string | null = null;
+    try {
+      const result = await window.electron?.dialog?.selectDirectory?.();
+      if (result?.success && result.path) pickedPath = result.path;
+    } catch (error) {
+      console.error('[CoworkView] failed to select a restore folder:', error);
+    }
+    if (pickedPath) {
+      // 选目录护栏（口径同 FolderSelectorPopover）：磁盘根目录 / 安装目录内不接受。
+      const isDriveRoot = window.electron?.platform === 'win32'
+        && /^[a-zA-Z]:[/\\]?$/.test(pickedPath.trim());
+      if (isDriveRoot) {
+        showWorkdirToast('folderDriveRootNotAllowed');
+        setWorkdirRestore(restore);
+        return;
+      }
+      try {
+        const installDirectory = await window.electron?.appInfo?.getInstallDirectory?.();
+        if (installDirectory && isInsideInstallDirectory(pickedPath, installDirectory)) {
+          showWorkdirToast('folderInsideInstallDirNotAllowed');
+          setWorkdirRestore(restore);
+          return;
+        }
+      } catch (error) {
+        // 取不到安装目录时不阻断，保存链路的主进程闸门仍会兜底。
+        console.error('[CoworkView] failed to resolve install directory:', error);
+      }
+      applyRestoredWorkdir(pickedPath);
+      return;
+    }
+    // 选择器取消/失败 = 「否」：直接落默认目录（与需求口径一致，不挂起等用户）。
+    applyRestoredWorkdir(restore.defaultDirectory);
+  }, [workdirRestore, applyRestoredWorkdir, showWorkdirToast]);
+
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
@@ -1248,6 +1373,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const targetSession = targetSessionId && targetSessionId !== currentSession.id
       ? { ...currentSession, id: targetSessionId }
       : currentSession;
+    // 工作目录丢失校验：fire-and-forget，不 await、不拦截 —— 这轮消息照发，
+    // 校验结果回来（目录没了）才弹恢复窗，修的是下一轮及以后的落盘路径。
+    if (!workdirRestoreRef.current) {
+      workdirRestoreRef.current = true;
+      void verifySessionWorkingDirectory(
+        targetSession.id,
+        targetSession.agentId,
+      ).finally(() => {
+        workdirRestoreRef.current = false;
+      });
+    }
     // Prevent duplicate submissions
     if (isContinuingRef.current) return false;
     if (openClawStatus?.phase === 'error') {
@@ -1865,6 +2001,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       ) : currentSession ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
+          {workdirRestore && (
+            <WorkdirRestoreModal
+              missingCwd={workdirRestore.missingCwd}
+              defaultDirectory={workdirRestore.defaultDirectory}
+              onChooseNewFolder={() => {
+                void handleRestoreChooseFolder();
+              }}
+              onUseDefault={() => {
+                applyRestoredWorkdir(workdirRestore.defaultDirectory);
+              }}
+            />
+          )}
           <CoworkSessionDetail
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
