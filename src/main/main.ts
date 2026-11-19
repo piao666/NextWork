@@ -494,6 +494,7 @@ import {
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
+import type { MemoryWriteRequest, MemoryWriteResponse } from './libs/mcpBridgeServer';
 import {
   markMcpUpgradeResetComplete,
   planMcpUpgradeReset,
@@ -3484,6 +3485,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
       getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
       getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
+      getMemoryWriteCallbackUrl: () => getMcpRuntime().getMemoryWriteCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
         const bridgeUrl = mcpRuntime.getBrowserCallbackUrl();
@@ -5304,10 +5306,52 @@ const getMcpRuntime = (): McpRuntime => {
   return mcpRuntime;
 };
 
+/**
+ * MEMORY.md 受控写入：agent 侧唯一允许的记忆写入通道。
+ *
+ * 为什么必须在主进程执行而不是插件侧：去重判据（阈值 0.94 + 「只差数字」
+ * 否决 + 长度下限 16）只有这一份实现（`addMemoryEntry`）。插件收到
+ * `memory_write` 后经 loopback 回调转到 `McpRuntime.setMemoryWriteHandler`，
+ * 最终落到这里 —— 设置页、dreaming、agent 三条写入链路共用同一套语义门槛。
+ *
+ * `MemoryWriteConflictError` 单独标 `conflict`：文件在读写窗口内被别的写入方
+ * 改动不是数据损坏，是「请重试」，模型据此重试而不是报一个看不懂的失败。
+ */
+const handleMemoryWriteCallback = async (request: MemoryWriteRequest): Promise<MemoryWriteResponse> => {
+  try {
+    const filePath = resolveMemoryFilePath(
+      getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
+    );
+    const entry = addMemoryEntry(filePath, request.text);
+    return {
+      success: true,
+      written: entry.duplicate !== true,
+      duplicate: entry.duplicate === true,
+      entry: {
+        id: entry.id,
+        text: entry.text,
+        ...(entry.section ? { section: entry.section } : {}),
+      },
+      ...(typeof entry.matchScore === 'number' ? { matchScore: entry.matchScore } : {}),
+    };
+  } catch (error) {
+    if (error instanceof MemoryWriteConflictError) {
+      return { success: false, conflict: true, error: error.message };
+    }
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Failed to write memory entry',
+    };
+  }
+};
+
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
   runtime.setBrowserToolHandler(request => getAgentBrowserHost().handleToolRequest(request));
+  // 必须在 bridge 启动后挂：setter 既写字段也立即挂到已存在的 server 上，
+  // 与 bootstrap 里「startAskUserServer 早于 setter」的顺序兼容（见 setter 注释）。
+  runtime.setMemoryWriteHandler(handleMemoryWriteCallback);
 };
 
 /**

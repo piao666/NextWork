@@ -108,6 +108,40 @@ export type WebSearchResponse = Record<string, unknown> & {
   success: boolean;
 };
 
+/**
+ * MEMORY.md 受控写入请求。
+ *
+ * `text` 是模型给出的「一条事实」，主进程调用 `addMemoryEntry` 走完整的语义
+ * 去重 gate（阈值 / 只差数字否决 / 长度下限都在那边）。这里刻意不接受
+ * 「整份文件内容」或条目 id——agent 只有追加一条记忆这一种写入能力，改、删
+ * 仍由用户通过设置页操作。
+ *
+ * **不接受 `section`**：`addMemoryEntry` 按文件尾部现存 heading 分组，没有
+ * 「指定分组」这个参数。曾经透传过一个 `section` 字段，但它在这里被丢弃、
+ * 永不生效——留着一个骗模型的参数比没有更糟。
+ */
+export type MemoryWriteRequest = {
+  text: string;
+};
+
+export type MemoryWriteResponse = {
+  success: boolean;
+  /** 本次是否真的新增了一条（false 且 success=true 表示命中判重）。 */
+  written?: boolean;
+  /** 命中判重时已有的那条（`OpenClawMemoryEntry` 形状）。 */
+  entry?: {
+    id: string;
+    text: string;
+    section?: string;
+  } | null;
+  /** 命中判重时的相似度（0–1）。 */
+  matchScore?: number;
+  duplicate?: boolean;
+  /** 文件在读写窗口内被别的写入方改动，调用方应重试。 */
+  conflict?: boolean;
+  error?: string;
+};
+
 export class McpBridgeServer {
   private server: http.Server | null = null;
   private _port: number | null = null;
@@ -119,6 +153,7 @@ export class McpBridgeServer {
   private onBrowserToolCallback: ((request: BrowserToolRequest) => Promise<BrowserToolResponse>) | null = null;
   private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
   private onWebSearchCallback: ((request: WebSearchRequest) => Promise<WebSearchResponse>) | null = null;
+  private onMemoryWriteCallback: ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>) | null = null;
 
   constructor(secret: string) {
     this.secret = secret;
@@ -147,6 +182,10 @@ export class McpBridgeServer {
 
   get webSearchCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/web-search` : null;
+  }
+
+  get memoryWriteCallbackUrl(): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/memory/write` : null;
   }
 
   /**
@@ -179,6 +218,16 @@ export class McpBridgeServer {
 
   onWebSearch(callback: (request: WebSearchRequest) => Promise<WebSearchResponse>): void {
     this.onWebSearchCallback = callback;
+  }
+
+  /**
+   * MEMORY.md 受控接入口。
+   *
+   * 回调由主进程注入（`addMemoryEntry`），插件侧只负责转发——判重逻辑必须
+   * 只有一份实现，不能复制到网关进程。
+   */
+  onMemoryWrite(callback: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>): void {
+    this.onMemoryWriteCallback = callback;
   }
 
   /**
@@ -344,6 +393,11 @@ export class McpBridgeServer {
 
     if (req.url?.startsWith('/web-search')) {
       await this.handleWebSearch(req, res);
+      return;
+    }
+
+    if (req.url?.startsWith('/memory/write')) {
+      await this.handleMemoryWrite(req, res);
       return;
     }
 
@@ -563,6 +617,43 @@ export class McpBridgeServer {
           success: false,
           error: { code: 'INTERNAL_ERROR', message: 'Web search request failed', retryable: true },
         }));
+      }
+    }
+  }
+
+  private async handleMemoryWrite(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const body = await this.readBody(req);
+      const input = JSON.parse(body) as Partial<MemoryWriteRequest>;
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!text) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'memory text is required' }));
+        return;
+      }
+      if (!this.onMemoryWriteCallback) {
+        // 503 而不是 200+error：工具侧据此走 isError 分支，模型会看到「记忆服务
+        // 未就绪」而不是把一次未落盘的写入当成成功。
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'memory write service is not ready' }));
+        return;
+      }
+
+      const result = await this.onMemoryWriteCallback({ text });
+      log(
+        'INFO',
+        `Memory write ${result.success ? (result.duplicate ? 'duplicate' : 'saved') : 'failed'} `
+        + `in ${Date.now() - startedAt}ms, written=${result.written === true}`,
+      );
+      res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('ERROR', `Memory write failed after ${Date.now() - startedAt}ms: ${message}`);
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: message }));
       }
     }
   }

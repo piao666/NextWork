@@ -1,5 +1,5 @@
-import { isMediaGenerationSkillId } from '../../mediaGenerationPolicy';
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
+import { isMediaGenerationSkillId } from '../../mediaGenerationPolicy';
 
 export const TurnCapability = {
   Office: 'office',
@@ -294,7 +294,7 @@ const SCHEDULED_TASK_PROMPT = [
 const MEMORY_PROMPT = [
   '## 记忆',
   '',
-  '只有用户明确表达跨会话持久记忆意图时才保存，不要自动保存普通事实陈述。先将阶段记录写入 `memory/YYYY-MM-DD.md`，或将长期事实、偏好和决定写入 `MEMORY.md`，写入成功后才能确认已经记住。',
+  '只有用户明确表达跨会话持久记忆意图时才保存，不要自动保存普通事实陈述。当日原始记录写入 `memory/YYYY-MM-DD.md`；长期事实、偏好和决定必须用 `memory_write` 工具写入 `MEMORY.md`——该工具会做语义判重，返回 `duplicate` 时说明这条已经存在，直接复述已有条目即可，不要换个说法再写一遍，也不要用 `write`/`edit` 直接改 `MEMORY.md`。写入成功后才能确认已经记住。',
   '在 `MEMORY.md` 中，一项记忆使用一个顶层条目，相关细节放入其子项，并使用 `## <topic>` 对相关记忆分组。',
 ].join('\n');
 

@@ -122,13 +122,50 @@ function isMemoryNearDuplicate(currentText: string, incomingText: string, score:
 // Types
 // ---------------------------------------------------------------------------
 
+/**
+ * 条目的机器注解：从可见正文里剥出来、**原样保留**、不参与 `id` 指纹、
+ * 不参与语义去重、不暴露给编辑框。
+ *
+ * 为什么必须分离（`memory_fix.md` §4.7）：引擎 dreaming 会往条目行尾追加
+ * 元数据，`entry.text` 若把它当正文，会同时污染三处——
+ *
+ * 1. `id = sha1(text)` 随 recall 计数漂移 → `updateMemoryEntry` 按 id 定位
+ *    找不到 → 用户编辑静默丢失（§2.8.1）
+ * 2. `scoreSimilarity` 把逐字相同的元数据模板算成「内容相同」，把 6 条不同
+ *    事实的分数抬到 0.95 以上，误杀 5/6（§2.8.2）
+ * 3. 编辑框把整行机器字段当正文展示，用户删掉就断链（§2.8.3）
+ *
+ * **只覆盖行内后缀**。前导的 `<!-- openclaw-memory-promotion:… -->` /
+ * `<!-- openclaw-memory-lineage:… -->` 是独立成行的标记，解析时已经归入
+ * `verbatim` 段（`HTML_COMMENT_OPEN_RE` 分支），从不进入 `entry.text`，
+ * 因此不需要在这里再剥——剥了反而要负责把它写回去，增加出错面。
+ */
+export interface OpenClawMemoryAnnotations {
+  /**
+   * 原样后缀（含前导空白）。写回时直接接在可见正文后面，
+   * 保证 `text + raw` 与磁盘上的行逐字节相同。
+   *
+   * 单独存一份而不是从下面三个字段重组：重组会丢失原格式（多余空格、
+   * 字段顺序、被截断的 source），而记忆文件是要给引擎再解析的。
+   */
+  raw: string;
+  /** 行尾召回元数据：`[score=… signals=… recalls=… avg=… source=…]`。 */
+  recall?: string;
+  /** 行尾溯源引用：`Source: memory/…md#L74-L74`（consolidation 分支产出）。 */
+  source?: string;
+  /** 行尾 carrier 注解：`<!-- trigger: … -->` / `<!-- importance: … -->` / `<!-- project: … -->`。 */
+  carriers?: string;
+}
+
 export interface OpenClawMemoryEntry {
-  /** SHA-1 of the normalised block text – stable across reads. */
+  /** SHA-1 of the normalised **visible** text – stable across reads. */
   id: string;
-  /** Display/edit text: leading bullet marker stripped, other lines verbatim. */
+  /** Display/edit text: leading bullet marker stripped, engine metadata removed. */
   text: string;
   /** Nearest preceding `##` (or deeper) heading, when present. */
   section?: string;
+  /** 从行尾剥出来的机器注解，写回时原样拼回。 */
+  annotations?: OpenClawMemoryAnnotations;
 }
 
 /**
@@ -233,12 +270,127 @@ function blockDisplayText(lines: string[]): string {
   return [match ? match[1] : first, ...rest].join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// 机器注解剥离（元数据与可见正文分离）
+// ---------------------------------------------------------------------------
+
+/**
+ * 行尾 carrier：`<!-- trigger: … -->` / `<!-- importance: … -->` / `<!-- project: … -->`。
+ *
+ * 与引擎 `stripMemoryAnnotationCarriers`（`memory-host-sdk/src/host/curated-annotations.ts`）
+ * 覆盖同一组标记，但**不能 import 它**——跨进程、跨构建产物。这里只剥行尾，
+ * 中间的 carrier 视为正文（`curated-annotations.ts` 是全局剥，两者刻意不同：
+ * 全局剥会改写用户正文里恰好出现的注释，行尾剥不会）。
+ */
+const TRAILING_CARRIER_RE = /[ \t]*<!--[ \t]*(?:trigger|importance|project)[ \t]*:[^\r\n]*?-->[ \t]*$/iu;
+
+/** 行尾溯源引用：`Source: memory/2026-06-23.md#L74-L74`（consolidation 分支产出）。 */
+const TRAILING_SOURCE_RE = /(?:^|[ \t]+)Source:[ \t]+[^\r\n]*#L\d+-L\d+[ \t]*$/iu;
+
+/**
+ * 行尾召回元数据：`[score=0.800 signals=3 recalls=4 avg=0.750 source=MEMORY.md:5-5]`。
+ *
+ * 字段顺序与引擎 `dreaming-consolidation.ts:179` 的剥离正则一致；`signals`
+ * 做可选，因为 `short-term-promotion-utils.ts:32` 的检测正则允许省略。
+ *
+ * 前导空白用 `(?:^|[ \t]+)`：从右往左剥到最后，recall 正好在行首，此时
+ * 没有前导空格可吃；若强制要求空格，整行元数据的块会只剥掉 carrier，
+ * 留下半截。
+ */
+const TRAILING_RECALL_RE = /(?:^|[ \t]+)\[[ \t]*score=\d+(?:\.\d+)?[ \t]+(?:signals=\d+[ \t]+)?recalls=\d+[ \t]+avg=\d+(?:\.\d+)?[ \t]+source=[^\]\r\n]*\][ \t]*$/iu;
+
+/**
+ * 把块文本拆成「可见正文 + 机器注解」。
+ *
+ * **只从最后一行剥离**，绝不跨行——carrier 语法是行级的（与引擎
+ * `MEMORY_ANNOTATION_CARRIER_RE` 的 `[^\r\n]*?` 一致），跨行剥会把下一条
+ * 条目的合法注解误吞。
+ *
+ * 返回的 `visible` 去掉行尾空白；`annotations.raw` 保留**含前导空白**的
+ * 原始后缀，因此 `visible + raw` 与输入逐字节相同（往返测试依赖这一点）。
+ *
+ * 整行都是元数据时**不剥离**：那说明这条「记忆」本身只有机器字段，剥完是
+ * 空串，`serializeEntryLines` 会抛 `Memory text is required`。保留原文至少
+ * 能在 UI 里看到并手动删除。
+ */
+export function splitEntryAnnotations(
+  text: string,
+): { visible: string; annotations?: OpenClawMemoryAnnotations } {
+  const lastNewline = text.lastIndexOf('\n');
+  const head = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : '';
+  let tail = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+  if (!tail) return { visible: text };
+
+  const rawParts: string[] = [];
+  const recallParts: string[] = [];
+  const sourceParts: string[] = [];
+  const carrierParts: string[] = [];
+
+  // 从右往左反复剥离：文件里的顺序是 Source → recall → carriers，
+  // 所以每一轮都先试 carrier（最右），再 source（最左）。用 unshift 还原正序。
+  for (;;) {
+    const carrier = tail.match(TRAILING_CARRIER_RE);
+    if (carrier?.index !== undefined) {
+      rawParts.unshift(carrier[0]);
+      carrierParts.unshift(carrier[0].trim());
+      tail = tail.slice(0, carrier.index);
+      continue;
+    }
+    const source = tail.match(TRAILING_SOURCE_RE);
+    if (source?.index !== undefined) {
+      rawParts.unshift(source[0]);
+      sourceParts.unshift(source[0].trim());
+      tail = tail.slice(0, source.index);
+      continue;
+    }
+    const recall = tail.match(TRAILING_RECALL_RE);
+    if (recall?.index !== undefined) {
+      rawParts.unshift(recall[0]);
+      recallParts.unshift(recall[0].trim());
+      tail = tail.slice(0, recall.index);
+      continue;
+    }
+    break;
+  }
+
+  if (rawParts.length === 0 || !tail.trim()) return { visible: text };
+
+  return {
+    visible: `${head}${tail.replace(/[ \t]+$/u, '')}`,
+    annotations: {
+      raw: rawParts.join(''),
+      ...(recallParts.length > 0 ? { recall: recallParts.join(' ') } : {}),
+      ...(sourceParts.length > 0 ? { source: sourceParts.join(' ') } : {}),
+      ...(carrierParts.length > 0 ? { carriers: carrierParts.join(' ') } : {}),
+    },
+  };
+}
+
+/** 把注解后缀拼回块行的最后一行。 */
+function withAnnotations(lines: string[], annotations?: OpenClawMemoryAnnotations): string[] {
+  const raw = annotations?.raw;
+  if (!raw || lines.length === 0) return lines;
+  const next = [...lines];
+  next[next.length - 1] = `${next[next.length - 1]}${raw}`;
+  return next;
+}
+
+/** 条目还原成可再次写入的文本（可见正文 + 原始注解后缀）。 */
+export function formatMemoryEntryText(entry: OpenClawMemoryEntry): string {
+  return entry.annotations?.raw ? `${entry.text}${entry.annotations.raw}` : entry.text;
+}
+
 function makeEntrySegment(lines: string[], section: string | undefined): MemorySegment {
-  const text = blockDisplayText(lines);
+  const { visible, annotations } = splitEntryAnnotations(blockDisplayText(lines));
   return {
     kind: 'entry',
     lines,
-    entry: { id: fingerprint(text), text, ...(section ? { section } : {}) },
+    entry: {
+      id: fingerprint(visible),
+      text: visible,
+      ...(section ? { section } : {}),
+      ...(annotations ? { annotations } : {}),
+    },
   };
 }
 
@@ -396,7 +548,10 @@ function serializeEntryLines(text: string): string[] {
  */
 export function serializeMemoryMd(entries: OpenClawMemoryEntry[]): string {
   if (entries.length === 0) return `${HEADER}\n`;
-  const blocks = entries.map((entry) => serializeEntryLines(entry.text).join('\n'));
+  const blocks = entries.map((entry) => withAnnotations(
+    serializeEntryLines(entry.text),
+    entry.annotations,
+  ).join('\n'));
   return `${HEADER}\n\n${blocks.join('\n')}\n`;
 }
 
@@ -490,8 +645,11 @@ export function readMemoryEntries(filePath: string): OpenClawMemoryEntry[] {
  */
 export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWriteResult {
   const blockLines = serializeEntryLines(text);
-  const displayText = blockDisplayText(blockLines);
-  const id = fingerprint(displayText);
+  // 指纹与去重**只看可见正文**：入参若带引擎元数据（dreaming 直接调、或
+  // 迁移时把整行原样回灌），元数据模板逐字相同会把不同事实的分数抬过阈值。
+  // 元数据本身随 blockLines 原样落盘，不丢。
+  const { visible, annotations } = splitEntryAnnotations(blockDisplayText(blockLines));
+  const id = fingerprint(visible);
 
   return withMemoryFileLockSync(filePath, () => {
     const original = readFileOrEmpty(filePath);
@@ -506,13 +664,13 @@ export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWr
     }
 
     // ---- ② 语义匹配（仅对足够长的文本，见 SEMANTIC_DEDUP_MIN_LENGTH）----
-    const incomingKey = normalizeSemanticKey(displayText);
+    const incomingKey = normalizeSemanticKey(visible);
     if (shouldRunSemanticDedup(incomingKey)) {
       let best: { segment: MemorySegment; score: number } | undefined;
       for (const segment of segments) {
         if (segment.kind !== 'entry' || !segment.entry) continue;
         const score = scoreSimilarity(normalizeSemanticKey(segment.entry.text), incomingKey);
-        if (isMemoryNearDuplicate(segment.entry.text, displayText, score)
+        if (isMemoryNearDuplicate(segment.entry.text, visible, score)
           && (!best || score > best.score)) {
           best = { segment, score };
         }
@@ -520,7 +678,7 @@ export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWr
       if (best?.segment.entry) {
         console.log(
           `${TAG} addMemoryEntry: near-duplicate skipped (score=${best.score.toFixed(4)}) `
-          + `"${displayText.slice(0, 30)}…" ≈ "${best.segment.entry.text.slice(0, 30)}…"`,
+          + `"${visible.slice(0, 30)}…" ≈ "${best.segment.entry.text.slice(0, 30)}…"`,
         );
         return {
           ...best.segment.entry,
@@ -541,10 +699,11 @@ export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWr
 
     const entry: OpenClawMemoryEntry = {
       id,
-      text: displayText,
+      text: visible,
       ...(trailingSection ? { section: trailingSection } : {}),
+      ...(annotations ? { annotations } : {}),
     };
-    console.log(`${TAG} addMemoryEntry: added "${displayText.slice(0, 40)}…" (id=${id.slice(0, 8)}…)`);
+    console.log(`${TAG} addMemoryEntry: added "${visible.slice(0, 40)}…" (id=${id.slice(0, 8)}…)`);
     return entry;
   });
 }
@@ -554,14 +713,21 @@ export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWr
  *
  * 更新同样要过去重门槛：否则「先写 A → 改成 B → 再改回 A」这条路径能
  * 绕过 `addMemoryEntry` 的语义判重，最终留下两条等价内容。
+ *
+ * **元数据保留**：`newText` 来自编辑框，只有可见正文；条目的机器注解必须
+ * 原样接回行尾。否则用户改一个字，`Source:` 溯源、trigger 召回、importance
+ * 排序就全断了（`memory_fix.md` §2.8.3）。若调用方自己带了注解
+ *（如 `memory_write` 的 `oldText` 语义），以调用方的为准。
  */
 export function updateMemoryEntry(
   filePath: string,
   id: string,
   newText: string,
 ): OpenClawMemoryWriteResult | null {
-  const blockLines = serializeEntryLines(newText);
-  const displayText = blockDisplayText(blockLines);
+  const incomingLines = serializeEntryLines(newText);
+  const { visible, annotations: incomingAnnotations } = splitEntryAnnotations(
+    blockDisplayText(incomingLines),
+  );
 
   return withMemoryFileLockSync(filePath, () => {
     const original = readFileOrEmpty(filePath);
@@ -575,27 +741,31 @@ export function updateMemoryEntry(
 
     const target = segments[index];
     const section = target.entry?.section;
-    // Note: ID changes because it's content-based (fingerprint of text)
+    // 调用方没带注解时沿用条目原有的：编辑正文不该丢掉机器字段。
+    const annotations = incomingAnnotations ?? target.entry?.annotations;
+    // Note: ID changes because it's content-based (fingerprint of visible text)
     const updated: OpenClawMemoryEntry = {
-      id: fingerprint(displayText),
-      text: displayText,
+      id: fingerprint(visible),
+      text: visible,
       ...(section ? { section } : {}),
+      ...(annotations ? { annotations } : {}),
     };
 
-    if (target.entry?.text === displayText) {
+    if (target.entry?.text === visible
+      && target.entry?.annotations?.raw === annotations?.raw) {
       return updated;
     }
 
     // 语义判重：改后的文本与**另一条**已有条目等价 → 拒绝这次更新，
     // 返回那条已有条目（调用方据此提示「已存在相似记忆」）。
-    const updatedKey = normalizeSemanticKey(displayText);
+    const updatedKey = normalizeSemanticKey(visible);
     if (shouldRunSemanticDedup(updatedKey)) {
       for (let i = 0; i < segments.length; i += 1) {
         if (i === index) continue;
         const other = segments[i];
         if (other.kind !== 'entry' || !other.entry) continue;
         const score = scoreSimilarity(normalizeSemanticKey(other.entry.text), updatedKey);
-        if (isMemoryNearDuplicate(other.entry.text, displayText, score)) {
+        if (isMemoryNearDuplicate(other.entry.text, visible, score)) {
           console.log(
             `${TAG} updateMemoryEntry: near-duplicate rejected (score=${score.toFixed(4)}, `
             + `id=${id.slice(0, 8)}… ≈ ${other.entry.id.slice(0, 8)}…)`,
@@ -611,12 +781,16 @@ export function updateMemoryEntry(
     }
 
     const oldText = target.entry?.text ?? '';
-    segments[index] = { kind: 'entry', lines: blockLines, entry: updated };
+    segments[index] = {
+      kind: 'entry',
+      lines: withAnnotations(serializeEntryLines(visible), annotations),
+      entry: updated,
+    };
 
     ensureDir(filePath);
     ensureBackup(filePath, original);
     writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
-    console.log(`${TAG} updateMemoryEntry: "${oldText.slice(0, 30)}…" → "${displayText.slice(0, 30)}…"`);
+    console.log(`${TAG} updateMemoryEntry: "${oldText.slice(0, 30)}…" → "${visible.slice(0, 30)}…"`);
     return updated;
   });
 }
@@ -697,6 +871,9 @@ export function writeMemoryFileRaw(filePath: string, content: string): void {
  * Fingerprints already present in the file: block ids plus per-line
  * fingerprints of entry-block lines, so a single-line text that now lives
  * inside a larger block is not appended again.
+ *
+ * 每行的指纹同样只算**可见正文**——否则「同一行带不同 recall 计数」会被
+ * 当成两条不同的记忆重复追加，正是 §2.8.1 的 id 漂移在批量路径上的复现。
  */
 function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
   const fps = new Set<string>();
@@ -706,7 +883,11 @@ function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
     for (const line of segment.lines) {
       const match = line.match(ANY_BULLET_RE);
       const lineText = (match ? match[1] : line).trim();
-      if (lineText) fps.add(fingerprint(lineText));
+      if (!lineText) continue;
+      const { visible } = splitEntryAnnotations(lineText);
+      // 整行都是元数据时 visible 为空——不能把空串的指纹塞进去，否则
+      // 下一条同为空串的元数据行会被误判成重复。
+      if (visible.trim()) fps.add(fingerprint(visible));
     }
   }
   return fps;
@@ -728,7 +909,9 @@ function appendMemoryTexts(filePath: string, texts: string[]): number {
       } catch {
         continue;
       }
-      const id = fingerprint(blockDisplayText(blockLines));
+      // 判重只看可见正文，但落盘保留完整行（含元数据）。
+      const { visible } = splitEntryAnnotations(blockDisplayText(blockLines));
+      const id = fingerprint(visible);
       if (existing.has(id)) continue;
       existing.add(id);
       blocks.push(blockLines.join('\n'));
@@ -1023,7 +1206,9 @@ export function syncMemoryFileOnWorkspaceChange(
       return { synced: false };
     }
 
-    const added = appendMemoryTexts(newPath, oldEntries.map((entry) => entry.text));
+    // 迁移要带上机器注解：只搬可见正文会丢掉 source/trigger/importance，
+    // 而 `appendMemoryTexts` 落盘的是完整行，所以这里必须用 formatMemoryEntryText。
+    const added = appendMemoryTexts(newPath, oldEntries.map((entry) => formatMemoryEntryText(entry)));
 
     // Ensure memory/ directory exists for OpenClaw daily logs
     const memoryDir = path.join(

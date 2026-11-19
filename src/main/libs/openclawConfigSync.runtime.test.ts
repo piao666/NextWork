@@ -3950,6 +3950,40 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.entries['nextwork-web-search']).toBeUndefined();
   });
 
+  test('declares the memory_write bridge plugin once its callback URL is ready', async () => {
+    const callbackUrl = 'http://127.0.0.1:3210/memory/write';
+    const sync = await createSync({
+      getMemoryWriteCallbackUrl: () => callbackUrl,
+    });
+
+    expect(sync.sync('memory-write-bridge-ready').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    // plugins.allow 是严格白名单：不列进去插件根本不会加载。
+    expect(config.plugins.allow).toContain('memory-write');
+    expect(config.plugins.entries['memory-write']).toEqual({
+      enabled: true,
+      config: {
+        callbackUrl,
+        secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+        requestTimeoutMs: 30_000,
+      },
+    });
+  });
+
+  test('keeps memory-write disabled instead of pointing at a dead callback URL', async () => {
+    const sync = await createSync({
+      getMemoryWriteCallbackUrl: () => null,
+    });
+
+    expect(sync.sync('memory-write-bridge-not-ready').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    // 条目仍然存在但显式 enabled=false：留一个 enabled=true 却没有 URL 的
+    // 空配置会让插件在启动时静默不注册工具，用户只会看到「工具莫名其妙
+    // 不出现」。显式 false 让状态可解释。
+    expect(config.plugins.entries['memory-write']).toEqual({ enabled: false });
+    expect(config.plugins.allow).toContain('memory-write');
+  });
+
   test('enables DuckDuckGo only when it is explicitly selected', async () => {
     const sync = await createSync({
       getBrowserWebAccessConfig: () => ({

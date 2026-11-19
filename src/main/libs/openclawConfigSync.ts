@@ -982,7 +982,7 @@ const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
   '## Memory',
   '',
   '- `memory/YYYY-MM-DD.md`：当日原始记录。',
-  '- `MEMORY.md`：需要跨会话保留的事实、偏好和决定。',
+  '- `MEMORY.md`：需要跨会话保留的事实、偏好和决定。写入必须用 `memory_write` 工具（受控入口，自动判重）；不要用 `write`/`edit` 直接改这个文件。',
   '- 需要跨会话保留的内容必须写入文件；只放在对话里不会保留。',
   '',
   '## Workspace Files',
@@ -1164,7 +1164,7 @@ const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '## Memory',
   '',
   '- `memory/YYYY-MM-DD.md` stores raw daily notes.',
-  '- `MEMORY.md` stores durable facts, preferences, and decisions.',
+  '- `MEMORY.md` stores durable facts, preferences, and decisions. Write it only through the `memory_write` tool (the gated entrypoint); never edit it directly with `write`/`edit`.',
   '- If something should survive a restart, write it to a file.',
   '',
   '## Safety',
@@ -2757,6 +2757,8 @@ type OpenClawConfigSyncDeps = {
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   getMcpBridgeSecret?: () => string;
+  /** MEMORY.md 受控写入工具的 loopback 回调（`/memory/write`）。 */
+  getMemoryWriteCallbackUrl?: () => string | null;
   /** 云平台 Agent-CLI(nextclaw)的登录态 token;未登录返回 null。 */
   getNextclawAccessToken?: () => string | null;
   getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
@@ -2791,6 +2793,7 @@ export class OpenClawConfigSync {
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   private readonly getMcpBridgeSecret?: () => string;
+  private readonly getMemoryWriteCallbackUrl?: () => string | null;
   private readonly getNextclawAccessToken?: () => string | null;
   private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
   private readonly getAgents?: () => Agent[];
@@ -2825,6 +2828,7 @@ export class OpenClawConfigSync {
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
     this.getMcpBridgeSecret = deps.getMcpBridgeSecret;
+    this.getMemoryWriteCallbackUrl = deps.getMemoryWriteCallbackUrl;
     this.getNextclawAccessToken = deps.getNextclawAccessToken;
     this.getSkillsList = deps.getSkillsList;
     this.getAgents = deps.getAgents;
@@ -3427,6 +3431,10 @@ export class OpenClawConfigSync {
 
     const hasAskUserPlugin = isBundledPluginAvailable('ask-user-question');
     const hasMediaGenPlugin = isBundledPluginAvailable('lobster-media-generation');
+    // MEMORY.md 受控写入工具（本地扩展 openclaw-extensions/memory-write）。
+    // 与 ask-user-question 同一条可用性判据：运行时目录里真有可加载的入口才
+    // 下发插件条目；否则不写，避免配置引用一个不存在的插件导致启动预检失败。
+    const hasMemoryWritePlugin = isBundledPluginAvailable('memory-write');
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
     // model compat hooks (e.g. only grok-4.3 accepts reasoningEffort) plus the
     // OAuth refresh hook for credentials in the auth-profiles store. Declare
@@ -3801,6 +3809,7 @@ export class OpenClawConfigSync {
             : {}),
           ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
+          ...(hasMemoryWritePlugin ? { 'memory-write': pluginEntryWithDefault('memory-write', true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -3848,6 +3857,7 @@ export class OpenClawConfigSync {
           OPENCLAW_MEMORY_CORE_PLUGIN_ID,
           ...(hasAskUserPlugin ? ['ask-user-question'] : []),
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
+          ...(hasMemoryWritePlugin ? ['memory-write'] : []),
           ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled
@@ -3945,6 +3955,28 @@ export class OpenClawConfigSync {
           secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
         },
       };
+    }
+
+    // memory_write 的 loopback 回调注入。
+    //
+    // 没有 callbackUrl 时**必须**禁用条目：插件本身会因为没有 URL 而跳过注册，
+    // 但 plugins.entries 里留一个 enabled=true 的空配置会让引擎在插件加载阶段
+    // 报配置校验错误（configSchema 没有 required 字段，但空 URL 的用户体验是
+    // 「工具莫名其妙不出现」）——这里显式写 enabled=false 让状态可解释。
+    if (hasMemoryWritePlugin && managedConfig.plugins) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      const memoryWriteCallbackUrl = this.getMemoryWriteCallbackUrl?.();
+      entries['memory-write'] = memoryWriteCallbackUrl
+        ? {
+            enabled: true,
+            config: {
+              callbackUrl: memoryWriteCallbackUrl,
+              secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+              requestTimeoutMs: 30_000,
+            },
+          }
+        : { ...(entries['memory-write'] ?? {}), enabled: false };
     }
 
     if (
