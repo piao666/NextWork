@@ -13722,7 +13722,152 @@ test('usage metadata sync keeps the persisted model label when the engine report
   });
 });
 
-// 2026-11-09 客户机 TWT 会话 9d7b7f9e（孪生 agent，底部模型名缺失）定案：
+// 2026-11-19 无线耳机调研诊断包 33468839（1.1.2 客户机）定案：模型用 write
+// 写完产物 md 后，网关在轮末注入镜像 assistant 行（provider=openclaw、
+// model='gateway-injected'、usage 全 0、正文=最终回复），chat.history 保留它。
+// syncUsageMetadata 倒扫「最后一条 assistant」命中的就是它，把 chat.final 已
+// 写好的真模型名连同真实 usage 一起覆盖（in=0/out=0 + 记账字面量落库），
+// 展示层再把记账标记滤成 null → 底部模型名「消失」。修法：跳过记账行，
+// 继续往前找本轮真实 assistant 行。
+test('usage metadata sync skips the gateway-injected mirror row and lands the real model', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '帮我调研一下无线耳机的市场情况', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: '已生成调研报告',
+      timestamp: 2,
+      // chat.final-persist 已先写好的正确标签 —— 镜像行不得覆盖它
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/deepseek-v4.1-flash-1017' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '帮我调研一下无线耳机的市场情况' },
+        {
+          role: 'assistant',
+          content: '已生成调研报告',
+          model: 'deepseek-v4.1-flash-1017',
+          provider: 'lobsterai-server',
+          usage: { input: 31_268, output: 4_190 },
+        },
+        {
+          // 网关轮末注入的镜像行：正文与最终回复相同，model 是记账标记
+          role: 'assistant',
+          content: '已生成调研报告',
+          model: 'gateway-injected',
+          provider: 'openclaw',
+          usage: { input: 0, output: 0, cacheRead: 0 },
+        },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'deepseek-v4.1-flash-1017',
+    usage: { inputTokens: 31_268, outputTokens: 4_190 },
+  });
+});
+
+// 跳过记账行往前找时的轮边界：镜像行与真实 assistant 行之间隔着 user 行
+// 意味着跨轮，借上一轮的 model/usage 会安到错误的轮头上。此时放弃本次
+// 同步（chat.final 已写过模型名，放弃只是少补 usage），metadata 保持原样。
+test('usage metadata sync gives up at the user boundary instead of borrowing last turn data', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/deepseek-v4.1-flash-1017' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: '上一轮的问题' },
+        {
+          role: 'assistant',
+          content: '上一轮的回答',
+          model: 'lobsterai-server/qwen3.7-max',
+          usage: { input: 999, output: 99 },
+        },
+        { role: 'user', content: 'Hello' },
+        {
+          role: 'assistant',
+          content: 'Visible answer',
+          model: 'gateway-injected',
+          provider: 'openclaw',
+          usage: { input: 0, output: 0 },
+        },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  // 不写任何新 metadata —— 已有的 chat.final 标签原样保留
+  expect(session.messages[1].metadata).toEqual({
+    isStreaming: false,
+    isFinal: true,
+    model: 'lobsterai-server/deepseek-v4.1-flash-1017',
+  });
+});
+
+// 同一修复的 chat.final 腿（applyUsageMetadataFromFinal）：payload 的 message
+// 若来自注入镜像行，model 是记账标记 —— 当作「没报」回落已有标签。
+test('usage metadata from final treats bookkeeping model markers as unreported', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/deepseek-v4.1-flash-1017' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+
+  await (adapter as unknown as {
+    applyUsageMetadataFromFinal: (
+      sessionId: string,
+      sessionKey: string,
+      assistantMessageId: string,
+      inputTokens: number | undefined,
+      outputTokens: number | undefined,
+      model: string | undefined,
+      totalTokens?: number | undefined,
+      cacheReadTokens?: number | undefined,
+    ) => Promise<void>;
+  }).applyUsageMetadataFromFinal(
+    session.id,
+    `agent:main:lobsterai:${session.id}`,
+    'msg-2',
+    0,
+    0,
+    'gateway-injected',
+  );
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/deepseek-v4.1-flash-1017',
+  });
+  expect(session.messages[1].metadata?.model).not.toBe('gateway-injected');
+});
 // chat.history 单次 8s 超时（gateway 高负载降级窗）曾让 syncUsageMetadata 直接
 // 放弃，本轮唯一的模型名来源就此断流。现在失败后按 10s/30s/60s 退避重试。
 test('usage metadata sync retries after a gateway timeout and lands the model label', async () => {

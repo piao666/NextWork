@@ -173,6 +173,7 @@ import {
   stripTrailingSilentReplyTail,
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
+import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
 import {
   resolveOpenClawThinkingLevelForModel,
@@ -20923,10 +20924,24 @@ this.logAssistantModelLabel(
       // Find the LAST assistant message (must be the most recent one).
       // Only use its usage if present — never fall back to an earlier message's usage,
       // which would cause metadata to appear on the wrong message.
+      //
+      // 2026-11-19 无线耳机调研诊断包 33468839 实锤：模型用 write 写完产物后，
+      // 网关在轮末注入镜像 assistant 行（provider=openclaw、model=记账标记、
+      // usage 全 0、正文=最终回复），引擎 chat.history 保留这类行。倒扫最后一条
+      // 命中的就是它，把 chat.final 已写好的真模型名连同真实 usage 一起覆盖掉
+      // （model='gateway-injected'、in=0/out=0 落库，展示层拦点再把标记滤成
+      // null → 底部模型名「消失」）。这里跳过记账行继续往前找**本轮**真实的
+      // assistant 行 —— 记账行与其前一条 assistant 属于同一个 run，模型必然相同。
+      let skippedBookkeepingRow = false;
       let usageMsg: Record<string, unknown> | null = null;
       for (let i = history.messages.length - 1; i >= 0; i--) {
         const msg = history.messages[i];
-        if (isRecord(msg) && msg.role === 'assistant') {
+        if (!isRecord(msg)) continue;
+        if (msg.role === 'assistant') {
+          if (isOpenClawBookkeepingModel(msg.model)) {
+            skippedBookkeepingRow = true;
+            continue;
+          }
           const text = extractGatewayMessageText(msg).trim();
           if (!text || shouldSuppressHeartbeatText('assistant', text)) {
             return;
@@ -20934,6 +20949,14 @@ this.logAssistantModelLabel(
           if (isRecord(msg.usage)) {
             usageMsg = msg as Record<string, unknown>;
           }
+          break;
+        }
+        // 跳过记账行往前找时，user 行是轮边界：跨轮借上一轮的 model/usage
+        // 会安到错误的轮头上（显示错的比不显示更糟），宁可放弃本次同步
+        //（chat.final-persist 已写过模型名，放弃只是少补 usage）。
+        // 注意只在跳过记账行之后才认这个边界 —— 没有记账行时保持
+        // 「取最后一条 assistant」的原语义不变。
+        if (skippedBookkeepingRow && msg.role === 'user') {
           break;
         }
       }
@@ -21243,6 +21266,13 @@ this.logAssistantModelLabel(
     totalTokens?: number | undefined,
     cacheReadTokens?: number | undefined,
   ): Promise<void> {
+    // 2026-11-19（同 syncUsageMetadata 的记账行修复）：chat.final 的 message
+    // 若来自网关注入的镜像行，model 会是记账标记（'gateway-injected' /
+    // 'delivery-mirror'）、usage 全 0 —— 不是模型名。当作「没报」处理，
+    // 回落消息上已有的标签，绝不把记账字面量当模型名落库覆盖真名。
+    if (isOpenClawBookkeepingModel(model)) {
+      model = undefined;
+    }
     let contextPercent: number | undefined;
     if (typeof inputTokens === 'number' && inputTokens > 0) {
       let contextTokens = this.sessionContextTokensCache.get(sessionKey);
