@@ -293,6 +293,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         console.log(`[WorkdirVerify] suppressed (already resolved for this cwd): ${currentCwd}`);
         return;
       }
+      // 切回会话的竞态（2026-11-19 实测第六只 bug：切走再切回又弹一次，明明恢复
+      // 已落库）：activate effect 抢在 loadSession 完成前用 redux 里残留的旧
+      // currentSession 触发校验——触发时快照的 sessionCwd 是死路径，但库里
+      // （verify 的 dbCwd，即触发那一刻主进程读到的最新值）可能已是恢复后的新目录。
+      // 触发快照过时 ≠ 目录真丢：以库值为准复核——dbCwd 与「已恢复台账」一致
+      // （用户恢复完成落过库）就不弹。
+      if (result.cwd && resolvedWorkdirsRef.current.get(sessionId) === result.cwd) {
+        console.log(`[WorkdirVerify] suppressed (dbCwd already restored): ${result.cwd}`);
+        return;
+      }
       // 弹窗已在展示（2026-11-19 实测第三只 bug：打开会话的 activate 查与发消息的
       // send 查并发，两个 exists=false 几乎同时回来各弹一次）。两个并发查只有
       // 先到的那次能落弹窗；恢复完成关掉弹窗后，后续真实丢失仍会正常再弹。
@@ -325,34 +335,31 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   /**
    * 把恢复后的目录落到库里并收尾（用户在弹窗里二选一之后）。
-   * - 所有会话都先修 session.cwd：死路径必须就地治好，否则下次还会再弹。
-   * - 数字员工会话再同步写 agent 的 working_directory：continue 时主进程会把
-   *   agent 目录盖进会话 cwd（见 cowork:session:continue 的同步段），只修会话
-   *   会被旧 agent 目录改回去；两头一起修才闭环。
+   * ⚠️ restore 目标由调用方显式传入，不能从 state 读：handleRestoreChooseFolder
+   * 开系统选择器前会把 workdirRestore 清成 null（避免双层弹窗），选择器返回后
+   * state 里已经没有恢复目标——2026-11-19 实测第七只 bug：函数式 setState 读到
+   * null 直接 return，「选择文件夹」选完目录根本没落库，切回来又弹。
    */
   const applyRestoredWorkdir = useCallback(
-    (dir: string) => {
+    (restore: { sessionId: string; agentId: string }, dir: string) => {
       workdirRestoreModalOpenRef.current = false;
-      setWorkdirRestore((restore) => {
-        if (!restore) return null;
-        // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
-        if (!dir.trim()) {
-          console.warn('[CoworkView] restore resolved without a directory; dismissing.');
-          return null;
-        }
-        const normalizedDir = dir.trim();
-        void coworkService.updateSessionCwd(restore.sessionId, normalizedDir);
-        if (restore.agentId !== 'main') {
-          void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
-        }
-        // 记入已解决台账：reducer 里 cwd 跟上来之前的窗口期，两条触发腿
-        // 拿到的还是旧死路径，别再弹第二次。
-        resolvedWorkdirsRef.current.set(restore.sessionId, normalizedDir);
-        console.log(
-          `[CoworkView] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
-        );
-        return null;
-      });
+      setWorkdirRestore(null);
+      // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
+      if (!dir.trim()) {
+        console.warn('[CoworkView] restore resolved without a directory; dismissing.');
+        return;
+      }
+      const normalizedDir = dir.trim();
+      void coworkService.updateSessionCwd(restore.sessionId, normalizedDir);
+      if (restore.agentId !== 'main') {
+        void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
+      }
+      // 记入已解决台账：reducer 里 cwd 跟上来之前的窗口期，两条触发腿
+      // 拿到的还是旧死路径，别再弹第二次。
+      resolvedWorkdirsRef.current.set(restore.sessionId, normalizedDir);
+      console.log(
+        `[CoworkView] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
+      );
       showWorkdirToast('coworkWorkdirRestoreApplied');
     },
     [showWorkdirToast],
@@ -361,7 +368,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const handleRestoreChooseFolder = useCallback(async () => {
     const restore = workdirRestore;
     if (!restore) return;
-    // 先关弹窗再开系统选择器，避免双层弹窗。
+    // 先关弹窗再开系统选择器，避免双层弹窗。restore 目标已捕获到局部变量，
+    // 后续落库不依赖 state。
     workdirRestoreModalOpenRef.current = false;
     setWorkdirRestore(null);
     let pickedPath: string | null = null;
@@ -393,11 +401,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         // 取不到安装目录时不阻断，保存链路的主进程闸门仍会兜底。
         console.error('[CoworkView] failed to resolve install directory:', error);
       }
-      applyRestoredWorkdir(pickedPath);
+      applyRestoredWorkdir(restore, pickedPath);
       return;
     }
     // 选择器取消/失败 = 「否」：直接落默认目录（与需求口径一致，不挂起等用户）。
-    applyRestoredWorkdir(restore.defaultDirectory);
+    applyRestoredWorkdir(restore, restore.defaultDirectory);
   }, [workdirRestore, applyRestoredWorkdir, showWorkdirToast]);
 
 
@@ -2125,7 +2133,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                 void handleRestoreChooseFolder();
               }}
               onUseDefault={() => {
-                applyRestoredWorkdir(workdirRestore.defaultDirectory);
+                applyRestoredWorkdir(workdirRestore, workdirRestore.defaultDirectory);
               }}
             />
           )}
