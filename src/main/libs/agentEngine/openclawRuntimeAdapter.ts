@@ -7129,6 +7129,41 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }
 
   /**
+   * [2026-11-19] agent 工作目录热更新专用（main.ts 的
+   * refreshImSessionWorkingDirectoriesForAgent）。与 clearChannelSessionCache 的
+   * 语义区别：那个是「网关会话世界作废重来」——缓存重建、动态归属重新解析，
+   * 在飞追踪（cronRunsInFlight / 归属钉 / IM lifecycle）一并作废，适用于引擎
+   * 连接重建的场景。而 cwd 热更新不动网关进程、不动引擎会话身份，只改了本地
+   * store 里 IM 会话的 cwd 字段 —— 在飞的 cron run 与「谁在跑」毫无关系，不该
+   * 被连带作废。
+   *
+   * 2026-11-19 线上实证（Mac 1.1.2，会话 e4cc8226 / job 14f956be）：
+   *   15:05:25 用户在 agent 设置里改工作目录 → refreshImSessionWorkingDirectoriesForAgent
+   *            → clearChannelSessionCache **无条件**清空 cronRunsInFlight（当天日志
+   *            0 条「refreshed N IM session working directories」，updatedCount=0，
+   *            纯属误清）
+   *   15:05:32 10s 轮询 sweep：run e0905086 还在流式输出（15:05:50 引擎心跳
+   *            age=596s stream_progress 仍活着），却因在飞标记丢失被
+   *            syncChannelSessionRunStatus 判成「stale running left by a previous
+   *            process」→ 落假错条「这一轮没有跑完…应用退出或被重启」、会话置 error，
+   *            而应用全程没有退出、也没有重启。
+   *
+   * 这里只重建 IM 会话缓存（key→id 映射可无损重建）；在飞追踪、归属钉与挂起中的
+   * 自愈失败一律保留。
+   */
+  refreshImChannelSessionDirectoryCache(): void {
+    if (!this.channelSessionSync) {
+      return;
+    }
+    this.channelSessionSync.clearCache();
+    for (const [sessionKey] of this.sessionIdBySessionKey.entries()) {
+      if (this.channelSessionSync.isChannelSessionKey(sessionKey)) {
+        this.sessionIdBySessionKey.delete(sessionKey);
+      }
+    }
+  }
+
+  /**
    * Fetch session history from OpenClaw by sessionKey and return a transient
    * CoworkSession object (not persisted to local database).
    * First checks if a local session already exists via channel sync.

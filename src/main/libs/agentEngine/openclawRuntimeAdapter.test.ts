@@ -16446,6 +16446,50 @@ test('a user turn start older than the grace window stops shielding the session'
   expect(session.status).toBe('error');
 });
 
+// 2026-11-19 线上事故（Mac 1.1.2，会话 e4cc8226 / job 14f956be）的正身：
+// 15:05:25 用户改 agent 工作目录 → refreshImSessionWorkingDirectoriesForAgent
+// → clearChannelSessionCache 无条件清空 cronRunsInFlight（updatedCount=0 纯误清）
+// → 15:05:32 轮询把还在流式输出的 run e0905086 判成「stale running left by a
+// previous process」落假错条。cwd 热更新改用窄方法 refreshImChannelSessionDirectoryCache
+// 后，在飞追踪不再作废。两条对照钉住：窄方法保留追踪（不落错条）；全清照旧收掉
+//（既有语义不动）。生产路径里 channelSessionSync 必然已装配（clearChannelSessionCache
+// 的清空动作在它缺席时会提前 return），两条用例都注入 stub 走完整链路。
+const attachChannelSyncStub = (adapter: OpenClawRuntimeAdapter): void => {
+  adapter.setChannelSessionSync({
+    clearCache: () => {},
+    isChannelSessionKey: () => false,
+  } as unknown as Parameters<OpenClawRuntimeAdapter['setChannelSessionSync']>[0]);
+};
+
+test('an IM working-directory refresh does not drop in-flight cron run tracking', () => {
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  attachChannelSyncStub(adapter);
+  setCronRunInFlight(adapter, session.id);
+
+  adapter.refreshImChannelSessionDirectoryCache();
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(false);
+  expect(session.status).toBe('running');
+  expect(getUpdateSessionCalls()).toHaveLength(0);
+});
+
+test('a full channel cache clear still drops in-flight tracking (contrast with the cwd refresh)', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  attachChannelSyncStub(adapter);
+  setCronRunInFlight(adapter, session.id);
+
+  adapter.clearChannelSessionCache();
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(true);
+  expect(session.status).toBe('error');
+});
+
 // 输出额度被夹到 1 个 token 时，模型只来得及吐几个字就撞 length（诊断包 7edb406b
 // 实测三轮「这是一个」「用户」「用户」）。这几个字符以下算「几乎没有吐字」。
 test('isOutputLimitNoSpaceTurn 认「几乎没有可见输出」', () => {

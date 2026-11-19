@@ -5785,9 +5785,14 @@ const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => 
       console.debug(
         `[ChannelSessionSync] refreshed ${updatedCount} IM session working directories for agent ${normalizedAgentId} to ${resolvedCwd}`,
       );
+      // [2026-11-19] 两处收口：
+      // ① 收进 updatedCount>0 —— cwd 没影响任何 IM 会话时不再碰任何缓存（当天
+      //   线上事故：updatedCount=0 仍无条件全清，把在飞 cron run 误杀成
+      //   「应用退出或被重启」假错条，详见 adapter 侧窄方法注释）；
+      // ② 全清换成窄方法 —— 只重建 IM 会话缓存，在飞 run 追踪（cronRunsInFlight
+      //   / 归属钉）无论何时都不因 cwd 热更新作废。
+      openClawRuntimeAdapter?.refreshImChannelSessionDirectoryCache();
     }
-
-    openClawRuntimeAdapter?.clearChannelSessionCache();
     return updatedCount;
   } catch (error) {
     console.warn('[ChannelSessionSync] failed to refresh IM session working directories:', error);
