@@ -135,7 +135,8 @@ export class LocalKbStore {
       .prepare('SELECT value FROM local_kb_meta WHERE key = ?')
       .get(ORGANIZED_AT_KEY) as { value: string } | undefined;
 
-    const organizedAt = organizedRow ? Number(organizedRow.value) : Number.NaN;
+    // 「没整理过」以前存成空字符串，Number('') 是 0，重启后会被当成整理过；只认正数时间。
+    const organizedAt = organizedRow?.value ? Number(organizedRow.value) : Number.NaN;
 
     return {
       documents: documentRows.map((row) => this.toDocument(row)),
@@ -150,7 +151,7 @@ export class LocalKbStore {
         categoryId: asString(row.category_id),
         direct: row.direct === 1,
       })),
-      organizedAt: Number.isFinite(organizedAt) ? organizedAt : null,
+      organizedAt: Number.isFinite(organizedAt) && organizedAt > 0 ? organizedAt : null,
     };
   }
 
@@ -200,10 +201,14 @@ export class LocalKbStore {
         insertEvent.run(event.id, event.name, event.desc, event.categoryId, event.direct ? 1 : 0, index);
       });
 
-      this.db.prepare(`
-        INSERT INTO local_kb_meta (key, value) VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-      `).run(ORGANIZED_AT_KEY, String(snapshot.organizedAt ?? ''));
+      if (snapshot.organizedAt === null) {
+        this.db.prepare('DELETE FROM local_kb_meta WHERE key = ?').run(ORGANIZED_AT_KEY);
+      } else {
+        this.db.prepare(`
+          INSERT INTO local_kb_meta (key, value) VALUES (?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        `).run(ORGANIZED_AT_KEY, String(snapshot.organizedAt));
+      }
     })();
   }
 

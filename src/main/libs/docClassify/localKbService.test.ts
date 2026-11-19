@@ -367,6 +367,48 @@ describe('persistence', () => {
     expect(after.organizedAt).toBe(before.organizedAt);
   });
 
+  test('a library never organized stays unorganized after a restart, so new documents wait instead of going to 其他', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const src = tmpDir('localkb-src-');
+    const h = makeService();
+    h.service.addFiles(writeSources(src, { 'a.md': '一' }));
+    h.service.removeDocument(docByName(h, 'a.md').id);
+
+    const reopened = makeService({ db: h.db });
+    expect(reopened.service.getState().organizedAt).toBeNull();
+    reopened.service.addFiles(writeSources(src, { 'b.md': '二', 'c.md': '三' }));
+    vi.advanceTimersByTime(10_000);
+    expect(reopened.service.getState().job).toBeNull();
+    expect(reopened.service.getState().categories).toEqual([]);
+    expect(reopened.service.getState().documents.map((d) => d.status)).toEqual([LocalKbDocStatus.New, LocalKbDocStatus.New]);
+  });
+
+  test('an unorganized time saved as an empty string by older builds reads back as never organized', () => {
+    const h = makeService();
+    h.db.prepare('INSERT INTO local_kb_meta (key, value) VALUES (?, ?)').run('organizedAt', '');
+    expect(makeService({ db: h.db }).service.getState().organizedAt).toBeNull();
+  });
+
+  test('removing every document of an organized library returns it to never organized', async () => {
+    const src = tmpDir('localkb-src-');
+    const h = makeService();
+    h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
+    await organizeAll(h);
+    expect(h.service.getState().organizedAt).not.toBeNull();
+
+    h.service.removeDocument(docByName(h, 'a.md').id);
+    expect(h.service.getState().organizedAt).not.toBeNull();
+    h.service.removeDocument(docByName(h, 'b.md').id);
+    expect(h.service.getState().organizedAt).toBeNull();
+    expect(makeService({ db: h.db }).service.getState().organizedAt).toBeNull();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    h.service.addFiles(writeSources(src, { 'c.md': '三' }));
+    vi.advanceTimersByTime(10_000);
+    expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Organize);
+    expect(docByName(h, 'c.md').status).toBe(LocalKbDocStatus.New);
+  });
+
   test('a fresh database starts empty and stays empty until something is added', () => {
     const h = makeService();
     expect(h.service.getState()).toEqual({

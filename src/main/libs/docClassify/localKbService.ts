@@ -302,6 +302,9 @@ export class LocalKbService {
       this.vectorsDirty = true;
     }
     this.dropEmptyEvents();
+    // 移走后一个类目都不剩，就回到没整理过：之后加的文档留在待整理、等再点一键整理，
+    // 不然自动归位没有可比的类目，会全挂进「其他」。
+    if (this.realCategories().length === 0) this.state.organizedAt = null;
     this.persist();
     this.emit();
     this.deps.onDocumentRemoved?.({ ...doc });
