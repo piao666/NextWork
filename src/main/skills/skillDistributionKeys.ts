@@ -160,7 +160,24 @@ export async function fetchDistributionKeysOnce(
       return EMPTY_FETCH_RESULT;
     }
     const payload = envelope.data;
-    const nextKeys = { ...cache.keys };
+    // 11-19 修复(企业授权隔离失效):全量响应 = 请求者**当前完整授权集**,
+    // 必须 REPLACE 缓存而不是只 merge。此前 merge-only + 仅按 retired 剔除,
+    // 存在两类永不过期的缓存钥:① 撤销授权——服务端语义是"下次请求 keys
+    // 中对应 kid 消失"(SkillDistKeyService.revokeGrant 注释),该 kid 并不进
+    // retired(钥仍全局在役,只是本人没了授权),客户端缓存里却一直"可用";
+    // ② 同机换企业登录——缓存文件按 userData 存在,不分租户,A 登录期拉的
+    // 钥切到 B 账号后照样可用。两者都让未授权企业继续装机(实测 2026-11-19)。
+    // 服务端契约(SkillDistKeyService.getDistKeys):no-since 或版本前进时
+    // 返回全量授权集;since>=version 时返回空增量(version 持平)。
+    // 故 replace 判定 = 本次没带 since,或版本前进;增量持平响应保持 merge
+    // 不动缓存(离线/无变化语义不变)。内嵌基线钥不参与 replace(getDistribution
+    // Keyring 合并层仍内嵌优先,发版钥不受服务端授权变化影响)。
+    const previousVersion = cache.version;
+    const payloadVersion = typeof payload.version === 'number' ? payload.version : undefined;
+    const replaceCache = since === undefined
+      || (payloadVersion !== undefined
+        && (previousVersion === undefined || payloadVersion > previousVersion));
+    const nextKeys: Record<string, string> = replaceCache ? {} : { ...cache.keys };
     for (const rawEntry of payload.keys ?? []) {
       const entry = parseServerKeyEntry(rawEntry);
       if (entry) nextKeys[entry.kid] = entry.key;
@@ -176,7 +193,7 @@ export async function fetchDistributionKeysOnce(
       }
     }
     writeCachedKeyring({
-      version: typeof payload.version === 'number' ? payload.version : cache.version,
+      version: payloadVersion ?? previousVersion,
       keys: nextKeys,
     });
     return { fetched: true, retiredKids: retiredSeen };
