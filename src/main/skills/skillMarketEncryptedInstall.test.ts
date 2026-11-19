@@ -10,6 +10,7 @@ import { masterKeyAsKeyring } from './skillCrypto';
 import {
   EMBEDDED_DISTRIBUTION_KEYRING,
   fetchDistributionKeysOnce,
+  filterEncryptedMarketplaceByEntitlement,
   getDistributionKeyring,
   resetDistributionKeysStateForTests,
   setDistributionKeysAuthProvider,
@@ -112,6 +113,123 @@ describe('skillDistributionKeys', () => {
     expect((await fetchDistributionKeysOnce()).fetched).toBe(false);
     setDistributionKeysAuthProvider(null);
     expect((await fetchDistributionKeysOnce()).fetched).toBe(false);
+  });
+
+  // ── 11-19 企业授权隔离(用户实测:给一个企业授权后其他企业仍可装机) ──────
+
+  it('evicts the cached key when a full fetch returns no keys (revoked grant / no authorization)', async () => {
+    // 场景:缓存里已有钥(授权期内/另一企业的会话拉的),授权被撤销后服务端
+    // 对本人返回 keys:[]——此前 merge-only 语义下这把钥永不过期,装前强制
+    // 校验也拦不住(它不在 retired 里,钥仍全局在役)。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 14, keys: [], retired: [] },
+    }), { status: 200 }));
+    const result = await fetchDistributionKeysOnce({ forceFull: true });
+    expect(result.fetched).toBe(true);
+    expect(getDistributionKeyring().has(DIST_KID)).toBe(false);
+  });
+
+  it('replaces the cached keyring on a full fetch after switching tenants (same userData)', async () => {
+    // 场景:缓存文件按 userData 存在(不分租户)——A 企业会话拉的钥,切到 B
+    // 账号后全量拉取返回 B 的授权集,缓存必须整体换成 B 的(旧租户的钥出局)。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    const newKid = '3333aabbccddeeff';
+    const newKey = randomBytes(32);
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 15, keys: [{ kid: newKid, key: newKey.toString('base64') }], retired: [] },
+    }), { status: 200 }));
+    await fetchDistributionKeysOnce({ forceFull: true });
+    const ring = getDistributionKeyring();
+    expect(ring.has(DIST_KID)).toBe(false);
+    expect(ring.get(newKid)?.equals(newKey)).toBe(true);
+  });
+
+  it('keeps the cache when the incremental response is unchanged (version equal, empty keys)', async () => {
+    // 服务端 since>=version 契约:返回空增量。此时 keys:[] 不是"授权被收回"
+    // 而是"没有变化"——缓存必须保留(离线降级/懒刷新语义)。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 14, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 14, keys: [], retired: [] },
+    }), { status: 200 }));
+    const result = await fetchDistributionKeysOnce();
+    expect(result.fetched).toBe(true);
+    expect(getDistributionKeyring().get(DIST_KID)?.equals(DIST_KEY)).toBe(true);
+  });
+
+  it('treats a version-advancing incremental response as authoritative (replace, not merge)', async () => {
+    // 带版本前进的增量响应服务端也返回全量(getDistKeys:有任何变化返回全量)
+    // ——同样按授权集 REPLACE 处理。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 13, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    const newKid = '4444aabbccddeeff';
+    const newKey = randomBytes(32);
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 14, keys: [{ kid: newKid, key: newKey.toString('base64') }], retired: [] },
+    }), { status: 200 }));
+    await fetchDistributionKeysOnce();
+    const ring = getDistributionKeyring();
+    expect(ring.has(DIST_KID)).toBe(false);
+    expect(ring.get(newKid)?.equals(newKey)).toBe(true);
+  });
+
+  // ── 11-19b 企业授权可见性(列表第二道门) ──────────────────────────────
+
+  it('hides unauthorized encrypted marketplace entries and passes plaintext ones', () => {
+    const entries = [
+      { id: 'plain-a', name: 'A' },                                    // 明文:零过滤
+      { id: 'plain-b', name: 'B', encrypted: false },                   // 明文(显式 false)
+      { id: 'enc-ok', name: 'C', encrypted: true, keyId: DIST_KID },    // 授权加密:保留
+      { id: 'enc-no', name: 'D', encrypted: true, keyId: '9999aabbccddeeff' }, // 未授权:隐藏
+      { id: 'enc-nokid', name: 'E', encrypted: true },                  // 加密无 keyId:保守隐藏
+    ];
+    const ring = new Map([[DIST_KID, DIST_KEY]]);
+    const filtered = filterEncryptedMarketplaceByEntitlement(entries, ring);
+    expect(filtered.map((e) => (e as { id: string }).id)).toEqual(['plain-a', 'plain-b', 'enc-ok']);
+  });
+
+  it('compose: full fetch replaces the keyring, then the marketplace filter reflects the new login', async () => {
+    // 企业 A 登录期拉的钥在缓存里;切到企业 B 后全量拉取 keys:[](replace 清空),
+    // 同一份市场列表经第二道门过滤后加密技能消失——端到端"换租户不可见"。
+    fs.writeFileSync(
+      path.join(userData, 'skill-dist-keys-cache.json'),
+      JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+    );
+    const entries = [
+      { id: 'plain', name: 'P' },
+      { id: 'enc', name: 'X', encrypted: true, keyId: DIST_KID },
+    ];
+    // A 登录态:授权内,可见。
+    expect(filterEncryptedMarketplaceByEntitlement(entries, getDistributionKeyring()).length).toBe(2);
+    // 切到 B:全量拉取 keys:[] → replace → 过滤后加密条目消失。
+    setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+      code: 200,
+      message: '操作成功',
+      data: { version: 14, keys: [], retired: [] },
+    }), { status: 200 }));
+    const fetchResult = await fetchDistributionKeysOnce({ forceFull: true });
+    expect(fetchResult.fetched).toBe(true);
+    const filtered = filterEncryptedMarketplaceByEntitlement(entries, getDistributionKeyring());
+    expect(filtered.map((e) => (e as { id: string }).id)).toEqual(['plain']);
   });
 });
 
@@ -274,6 +392,42 @@ describe('SkillManager marketplace encrypted install (§14.3)', () => {
       // 退役即时落地:缓存被剔除,再装也拒绝。
       expect(getDistributionKeyring().has(DIST_KID)).toBe(false);
       // 拒装后不留半装目录。
+      expect(fs.existsSync(path.join(manager.getSkillsRoot(), INSTALL_DIR))).toBe(false);
+    } finally {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects install for a revoked-enterprise cache after a full pre-install fetch (2026-11-19)', async () => {
+    const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'enc-stage-'));
+    try {
+      // 场景(用户实测:给一个企业授权后,其他企业仍可正常安装):缓存里有
+      // 该 kid 的钥(授权期内/同机另一企业的会话拉的——缓存文件不分租户),
+      // 服务端对当前登录返回 keys:[](授权已撤/无授权,kid 不在 retired——
+      // 钥仍全局在役)。装前全量拉取必须把缓存 REPLACE 成空,闸门以"缺少
+      // 分发密钥"拒装,而不是用缓存钥继续装。
+      resetDistributionKeysStateForTests();
+      fs.writeFileSync(
+        path.join(userData, 'skill-dist-keys-cache.json'),
+        JSON.stringify({ version: 1, keys: { [DIST_KID]: DIST_KEY.toString('base64') } }),
+      );
+      setDistributionKeysAuthProvider(async () => new Response(JSON.stringify({
+        code: 200,
+        message: '操作成功',
+        data: { version: 14, keys: [], retired: [] },
+      }), { status: 200 }));
+
+      const stagingDir = writeEncryptedStaging(stagingRoot, INSTALL_DIR);
+      const result = await manager.downloadSkill(stagingDir, 'market-pro', {
+        encrypted: true,
+        keyId: DIST_KID,
+        installDir: INSTALL_DIR,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('缺少分发密钥');
+      expect(result.error).not.toContain('Confidential body marker');
+      // 缓存被全量响应 REPLACE 成空——再装同样拒。
+      expect(getDistributionKeyring().has(DIST_KID)).toBe(false);
       expect(fs.existsSync(path.join(manager.getSkillsRoot(), INSTALL_DIR))).toBe(false);
     } finally {
       fs.rmSync(stagingRoot, { recursive: true, force: true });

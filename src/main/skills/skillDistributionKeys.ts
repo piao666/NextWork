@@ -160,7 +160,24 @@ export async function fetchDistributionKeysOnce(
       return EMPTY_FETCH_RESULT;
     }
     const payload = envelope.data;
-    const nextKeys = { ...cache.keys };
+    // 11-19 修复(企业授权隔离失效):全量响应 = 请求者**当前完整授权集**,
+    // 必须 REPLACE 缓存而不是只 merge。此前 merge-only + 仅按 retired 剔除,
+    // 存在两类永不过期的缓存钥:① 撤销授权——服务端语义是"下次请求 keys
+    // 中对应 kid 消失"(SkillDistKeyService.revokeGrant 注释),该 kid 并不进
+    // retired(钥仍全局在役,只是本人没了授权),客户端缓存里却一直"可用";
+    // ② 同机换企业登录——缓存文件按 userData 存在,不分租户,A 登录期拉的
+    // 钥切到 B 账号后照样可用。两者都让未授权企业继续装机(实测 2026-11-19)。
+    // 服务端契约(SkillDistKeyService.getDistKeys):no-since 或版本前进时
+    // 返回全量授权集;since>=version 时返回空增量(version 持平)。
+    // 故 replace 判定 = 本次没带 since,或版本前进;增量持平响应保持 merge
+    // 不动缓存(离线/无变化语义不变)。内嵌基线钥不参与 replace(getDistribution
+    // Keyring 合并层仍内嵌优先,发版钥不受服务端授权变化影响)。
+    const previousVersion = cache.version;
+    const payloadVersion = typeof payload.version === 'number' ? payload.version : undefined;
+    const replaceCache = since === undefined
+      || (payloadVersion !== undefined
+        && (previousVersion === undefined || payloadVersion > previousVersion));
+    const nextKeys: Record<string, string> = replaceCache ? {} : { ...cache.keys };
     for (const rawEntry of payload.keys ?? []) {
       const entry = parseServerKeyEntry(rawEntry);
       if (entry) nextKeys[entry.kid] = entry.key;
@@ -176,7 +193,7 @@ export async function fetchDistributionKeysOnce(
       }
     }
     writeCachedKeyring({
-      version: typeof payload.version === 'number' ? payload.version : cache.version,
+      version: payloadVersion ?? previousVersion,
       keys: nextKeys,
     });
     return { fetched: true, retiredKids: retiredSeen };
@@ -188,6 +205,41 @@ export async function fetchDistributionKeysOnce(
 
 // retired 列表也能退役内嵌钥:内嵌常量不可变,用运行时集合记录退役标记。
 const retiredEmbeddedKids = new Set<string>();
+
+/**
+ * 11-19 企业授权可见性(第二道门):市场列表的加密技能按当前登录授权集过滤。
+ * 服务端列表过滤是第一道门(findAuthorizedSkillIds,按 grants 表撤销标记);
+ * 这里兜住一切上游缺口——行数据滞后(encrypted 标志手工维护,见下)、缓存、
+ * 授权撤销未同步等:加密条目(encrypted===true)的 keyId 不在授权 keyring →
+ * 隐藏。明文条目零过滤(兼容硬条款);加密条目缺 keyId → 保守隐藏(无 keyId
+ * 的密文条目本来就装不了)。
+ * 调用方约定:仅在钥匙全量拉取成功(fetched:true,缓存已 REPLACE 为当前
+ * 登录授权集)后调用;拉取失败(离线降级)时不过滤——离线装机沿用缓存是
+ * 既定降级语义,可见性跟随同一口径。
+ */
+export function filterEncryptedMarketplaceByEntitlement(
+  entries: ReadonlyArray<unknown>,
+  keyring: ReadonlyMap<string, Buffer>,
+): Array<unknown> {
+  const result: Array<unknown> = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      result.push(entry);
+      continue;
+    }
+    const record = entry as { encrypted?: unknown; keyId?: unknown };
+    if (record.encrypted !== true) {
+      result.push(entry);
+      continue;
+    }
+    const kid = typeof record.keyId === 'string' ? record.keyId.trim().toLowerCase() : '';
+    if (kid !== '' && keyring.has(kid)) {
+      result.push(entry);
+    }
+    // 未授权(或无 keyId)的加密条目:不进结果。
+  }
+  return result;
+}
 
 /** kid miss 时的完整路径:懒刷新一次 → 复查;仍未命中返回 null。 */
 export async function getDistributionKeyWithLazyFetch(kid: string): Promise<Buffer | null> {
