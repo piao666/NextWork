@@ -241,11 +241,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     defaultDirectory: string;
   } | null>(null);
   const workdirRestoreRef = useRef(false);
-  // 「已解决」台账（session → 已确认存在/已恢复的 cwd）：修复落库后 reducer 里的
-  // cwd 更新有延迟，激活 effect 与发送口的 fire-and-forget 会在窗口期内拿旧死路径
-  // 再查一遍 → 用户刚选完目录，下一条消息又弹一次（2026-11-19 实测 bug）。
-  // 以「当时确认过的 cwd」为准：cwd 没变就不再弹；目录再次丢失（cwd 又对不上磁盘）
-  // 时 verify 会重新返回 exists=false，新 cwd 不在台账里，弹窗照常恢复。
+  // 「已恢复」台账（session → 用户恢复完成时落库的 cwd）：只防「恢复落库后
+  // reducer 里 cwd 未跟上的窗口期」——那段窗口里 activate/send 两条触发腿拿到的
+  // 还是旧死路径，会再弹一次。⚠️ 只在 applyRestoredWorkdir 写入；「目录存在」
+  // 不记（2026-11-19 第五只 bug：存在也记账 → 之后才删的目录被当成已恢复吞掉，
+  // 弹窗永远不出现）。目录再次真实丢失时 cwd 对不上台账，弹窗照常恢复。
   const resolvedWorkdirsRef = useRef<Map<string, string>>(new Map());
   // 弹窗互斥：并发 verify 的 MISSING 只落一次弹窗（与上面的台账互补——台账管
   // 「恢复后 redux 未跟上的窗口期」，这个管「两个查同时在飞」）。
@@ -282,8 +282,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         `[WorkdirVerify] result session=${sessionId} exists=${result.exists} dbCwd=${result.cwd} currentCwd=${currentCwd}`,
       );
       if (result.exists !== false) {
-        // 目录在：把当前 cwd 记为已解决，这条腿后续不再反复弹。
-        resolvedWorkdirsRef.current.set(sessionId, currentCwd);
+        // 目录在：什么都不用记。⚠️ 不能把「存在」写进 resolvedWorkdirsRef 台账
+        // （2026-11-19 实测第五只 bug）：台账本是防「恢复落库后 redux 未跟上」的
+        // 窗口期，但「存在也记账」会让**之后才删除**的目录被当成「已恢复过」吞掉
+        // ——用户删了 D:\test 再发消息，弹窗永远不出现。台账只在用户完成恢复时写。
         return;
       }
       // 已按这个死路径恢复过（等 reducer 跟上的窗口期）：别再弹。
