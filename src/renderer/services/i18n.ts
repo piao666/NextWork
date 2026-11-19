@@ -4146,6 +4146,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
+    // 2026-11-19 产品第 2 条：自动 slot 与手动执行时间相近，本轮自动执行被
+    // 抑制（引擎判词 CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR 归类到这条）。
+    // ⚠️ 与 main/i18n 一字不差（isNamedCauseCopy 整句比对），不带插值。
+    scheduledTasksRunSlotOverlappedByManualRun: '这次计划执行与手动执行时间相近，已暂停本次执行，任务将在下个计划时间正常运行。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksModelUnavailableBanner: '当前任务使用的模型已不在可用模型列表中，建议更换模型。',
     scheduledTasksModelUnavailableChip: '模型不可用',
@@ -4355,6 +4359,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksAutoDisabledErrors: '连续错误过多，任务已自动禁用',
     scheduledTasksRunStartedToast: '已开始运行「{name}」',
     scheduledTasksRunStartedToastGeneric: '任务已开始运行',
+    // 2026-11-19 产品第 3 条：同任务在飞时排队受理的 toast。
+    scheduledTasksRunQueuedBehindActiveRunToast: '「{name}」正在执行中，本次运行将在当前这轮结束后自动开始',
+    scheduledTasksRunQueuedBehindActiveRun: '任务正在执行中，本次执行将在当前运行结束后自动开始。',
     scheduledTasksRunAutoSwitchedModel: '原模型已不可用，已自动切换到 {model} 运行',
     scheduledTasksCreateFailed: '创建任务失败',
     scheduledTasksUpdateFailed: '更新任务失败',
@@ -8840,6 +8847,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',
+    scheduledTasksRunSlotOverlappedByManualRun:
+      'This scheduled run was too close to a manual run, so it was skipped; the task resumes at its next scheduled time.',
     scheduledTasksModelTemporarilyUnavailable:
       'The task model is temporarily unavailable. Please try again later or select another model.',
     scheduledTasksModelUnavailableBanner:
@@ -9046,6 +9055,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksAutoDisabledErrors: 'Task auto-disabled due to too many consecutive errors',
     scheduledTasksRunStartedToast: 'Started "{name}"',
     scheduledTasksRunStartedToastGeneric: 'Task run started',
+    scheduledTasksRunQueuedBehindActiveRunToast: '"{name}" is currently running; this run will start automatically once the active run finishes.',
+    scheduledTasksRunQueuedBehindActiveRun: 'The task is currently running; this execution will start automatically once the active run finishes.',
     scheduledTasksRunAutoSwitchedModel:
       'The task model is unavailable; switched to {model} and started the run',
     scheduledTasksCreateFailed: 'Failed to create task',

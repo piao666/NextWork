@@ -1,7 +1,7 @@
 import { enqueueCommandInLane } from "../../process/command-queue.js";
 import { runWithGatewayIndependentRootWorkContinuation } from "../../process/gateway-work-admission.js";
 import { CommandLane } from "../../process/lanes.js";
-import { isCronActiveJobMarkerCurrent } from "../active-jobs.js";
+import { isCronActiveJobMarkerCurrent, waitForCronJobInactive } from "../active-jobs.js";
 import {
   CronRunReceiptRevisionError,
   finishCronRunReceipt,
@@ -46,6 +46,7 @@ import { emit, isImmediateCronRunMode } from "./state.js";
 import { ensureLoaded, publishCronRuntimeRows, runPostPersistCronNotifications } from "./store.js";
 import {
   createCronOwnerExecutionIdentityAdmission,
+  tryFinishCronTaskRun,
   tryFinishCronTaskRunWithoutHistory,
 } from "./task-runs.js";
 import { recordCronOutcomeForJob } from "./timer-outcome-events.js";
@@ -66,7 +67,83 @@ import { wake } from "./wake.js";
 
 let nextManualRunId = 1;
 
+/**
+ * 同一 job 的在飞轮盖住了已到期的自动 slot 时，运行历史里补一条说明记录的
+ * 判词（英文，与既有 run.error 判词风格一致）。客户端按这句原文归类成本地
+ * 文案（src/scheduledTask/scheduledTaskOnlyErrorKeys.ts 的
+ * CRON_SLOT_OVERLAPPED_MANUAL_RUN_RE —— 两侧必须同步收录，判词改一个字符
+ * 客户端就归不了类）。
+ */
+const CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR =
+  "cron scheduled slot skipped: overlapped by an active manual run";
+
+/**
+ * 排队等待「同一 job 在飞轮结束」的预算上限。在飞轮自身有墙钟超时
+ * （executeJobCoreWithTimeout 的 per-run 上限，缺省 60 分钟），正常路径必然
+ * 先于这个预算唤醒；超时只是兜底（在飞轮卡死/事件丢失时把排队方收口成
+ * skipped 终态，而不是永远挂着）。
+ */
+const MANUAL_RUN_QUEUE_WAIT_MAX_MS = 65 * 60_000;
+
 type ManualRunCoreResult = Awaited<ReturnType<typeof executeJobCoreWithTimeout>>;
+
+/**
+ * 手动 run 的执行窗口覆盖了同一 job 已到期的自动 slot（slotAtMs ∈
+ * (runStart, runEnd]）：该次自动执行按 1113 的 slot 消费语义不再触发，但此前
+ * 运行历史里这条 slot 是无声消失的。2026-11-19 产品要求补一条说明记录——
+ * 「运行历史里，未执行的这个给一个文字说明；对话里不要出现任务发起」。
+ *
+ * 只写 task ledger（tryFinishCronTaskRun），不 emit 任何 cron 事件：事件是
+ * 对话流/镜像的驱动源（started/finished 会被客户端翻译成会话条目），不发
+ * 事件就没有任务发起痕迹。判词 CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR 由
+ * 客户端归类成本地文案（scheduledTaskOnlyErrorKeys）。
+ *
+ * slot 早于等于 runStart 的不算（那时 slot 已到、手动触发本身就是对该 slot
+ * 的响应——手动轮就是它的执行）；slot 晚于 runEnd 的也不算（手动轮结束后
+ * slot 到点会正常自动执行，产品第 1 条「各自独立执行」）。
+ */
+function recordSlotOverlappedByActiveManualRun(params: {
+  state: CronServiceState;
+  job: CronJob;
+  slotAtMs: number | undefined;
+  runStartedAt: number;
+  runEndedAt: number;
+}): void {
+  const { state, job, slotAtMs, runStartedAt, runEndedAt } = params;
+  if (
+    typeof slotAtMs !== "number" ||
+    !Number.isFinite(slotAtMs) ||
+    slotAtMs <= runStartedAt ||
+    slotAtMs > runEndedAt
+  ) {
+    return;
+  }
+  try {
+    tryFinishCronTaskRun(state, {
+      job,
+      event: {
+        jobId: job.id,
+        action: "finished",
+        job,
+        status: "skipped",
+        completionStatus: "failed",
+        error: CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR,
+        runAtMs: slotAtMs,
+        durationMs: 0,
+        nextRunAtMs: job.state.nextRunAtMs,
+      },
+    });
+    state.deps.log.info(
+      { jobId: job.id, jobName: job.name, slotAtMs, runStartedAt, runEndedAt },
+      "cron: recorded slot skipped as overlapped by active manual run",
+    );
+  } catch (error) {
+    state.deps.log.warn(
+      { jobId: job.id, error, slotAtMs },
+      "cron: failed to record slot-overlap skip entry",
+    );
+  }
+}
 
 function applyManualRunOutcome(params: {
   state: CronServiceState;
@@ -409,6 +486,18 @@ async function finishPreparedManualRun(
             },
           );
         }
+        // 手动轮执行窗口覆盖了同一 job 的到期自动 slot（产品 2026-11-19 第 2
+        // 条）：补一条「时间相近已暂停执行」的运行历史说明。commit 事务已结束
+        //（tryFinishCronTaskRun 走独立台账事务，与 emitCronRunFinished 同模式）。
+        // slot 取 executionJob 快照的 nextRunAtMs（run 开始时的值，applyJobResult
+        // 推进前的那个 slot）。
+        recordSlotOverlappedByActiveManualRun({
+          state,
+          job: committed.job,
+          slotAtMs: executionJob.state.nextRunAtMs,
+          runStartedAt: startedAt,
+          runEndedAt: endedAt,
+        });
         publishCronRuntimeRows(state);
         const maintenance = recomputeUnownedCronSchedules(state, {
           recomputeExpired: true,
@@ -536,6 +625,20 @@ export async function enqueueRun(
 ) {
   const disposition = await inspectManualRunDisposition(state, id, mode);
   if (!disposition.ok || !("runnable" in disposition && disposition.runnable)) {
+    // 同一 job 的另一轮正在飞（2026-11-19 产品需求第 3 条）：用户触发的执行
+    // 不再直接拒绝（旧口径返回 already-running，enqueueRun 侧落一条 skipped
+    // 终态「排队前被拒」——对话里改完任务点执行，看到的却是「没执行」）。
+    // 改为排队：等在飞轮结束后重走完整资格判定再执行。仅 userInvoked 路径
+    //（cron.run RPC / 模型 cron run 工具都打这个标）；调度侧 fireOnExit 等
+    // force 直调不走这里，维持拒绝语义不扩散。
+    if (
+      disposition.ok &&
+      "reason" in disposition &&
+      disposition.reason === "already-running" &&
+      opts?.userInvoked === true
+    ) {
+      return enqueueManualRunBehindActiveRun(state, id, mode, opts);
+    }
     return disposition;
   }
 
@@ -592,7 +695,6 @@ export async function enqueueRun(
           },
         },
       ),
-    "cron:manual-run",
   ).catch((err: unknown) => {
     if (terminalTracker.emitted) {
       state.deps.log.error(
@@ -624,6 +726,160 @@ export async function enqueueRun(
     );
   });
   return { ok: true, enqueued: true, runId } as const;
+}
+
+/**
+ * 用户触发的手动 run 遇到同一 job 的在飞轮：排队等它结束后执行（产品需求
+ * 2026-11-19 第 3 条）。结构复用 enqueueRun 的 lane 化形态——等待在
+ * CommandLane.Cron 的任务里进行（占一个 cron 并发槽，RPC 已先行返回）。
+ *
+ * 唤醒依赖 active-jobs 的精确 inactive 通知（进程内存），等待循环容忍
+ * 「结束后立刻有第三者抢跑」：run() 仍回 already-running 且预算未尽则继续等。
+ * 超时收口成 skipped 终态——排队方自己有一条运行历史，不会无声消失。
+ *
+ * 第 4 条（排队可见性）：入队期间 state.manualRunQueuedBehindActiveRunJobIds
+ * 持有 jobId，cron.list read view 带出 queuedBehindActiveRun，页面显示排队态。
+ */
+async function enqueueManualRunBehindActiveRun(
+  state: CronServiceState,
+  id: string,
+  mode: CronRunMode | undefined,
+  opts: { commitGuard?: () => void; userInvoked?: boolean },
+) {
+  const scheduleOwnershipAtMs = state.deps.nowMs();
+  const runId = `manual:${id}:${scheduleOwnershipAtMs}:${nextManualRunId++}`;
+  const terminalTracker: ManualRunTerminalTracker = { emitted: false };
+  state.manualRunQueuedBehindActiveRunJobIds.add(id);
+  void runWithGatewayIndependentRootWorkContinuation(
+    () =>
+      enqueueCommandInLane(
+        CommandLane.Cron,
+        async (owningCronLaneTaskMarker) => {
+          try {
+            const deadline = state.deps.nowMs() + MANUAL_RUN_QUEUE_WAIT_MAX_MS;
+            let result: Awaited<ReturnType<typeof run>> | undefined;
+            while (result === undefined) {
+              const remaining = deadline - state.deps.nowMs();
+              if (remaining <= 0 || !(await waitForCronJobInactive(id, remaining))) {
+                break;
+              }
+              result = await run(state, id, mode, {
+                runId,
+                scheduleOwnershipAtMs,
+                terminalTracker,
+                owningCronLaneTaskMarker,
+                ...(opts.commitGuard ? { commitGuard: opts.commitGuard } : {}),
+                userInvoked: true,
+              });
+              if (
+                result.ok &&
+                "ran" in result &&
+                !result.ran &&
+                result.reason === "already-running" &&
+                state.deps.nowMs() < deadline
+              ) {
+                // 在飞轮结束后有第三者抢先起了新一轮：继续排队等新一轮。
+                result = undefined;
+              }
+            }
+            if (result === undefined) {
+              const finishedAt = state.deps.nowMs();
+              const job = state.store?.jobs.find((entry) => entry.id === id);
+              emitCronRunFinished(
+                state,
+                {
+                  jobId: id,
+                  action: "finished",
+                  job,
+                  status: "skipped",
+                  error:
+                    "queued manual run skipped: timed out waiting for the active run to finish",
+                  runId,
+                  runAtMs: scheduleOwnershipAtMs,
+                  durationMs: finishedAt - scheduleOwnershipAtMs,
+                  nextRunAtMs: job?.state.nextRunAtMs,
+                },
+                terminalTracker,
+              );
+              state.deps.log.warn(
+                { jobId: id, runId, waitedMs: finishedAt - scheduleOwnershipAtMs },
+                "cron: queued manual run timed out waiting for the active run",
+              );
+              return { ok: true, ran: false, reason: "queue-timeout" } as const;
+            }
+            if (result.ok && "ran" in result && !result.ran) {
+              // 与 enqueueRun 同款：ran:false 的终态事件在这里发（run() 内部
+              // 对 preflight 拒绝不发事件，只有 invalid-spec 已自行落过）。
+              if (result.reason !== "invalid-spec") {
+                const finishedAt = state.deps.nowMs();
+                const job = state.store?.jobs.find((entry) => entry.id === id);
+                emitCronRunFinished(
+                  state,
+                  {
+                    jobId: id,
+                    action: "finished",
+                    job,
+                    status: "skipped",
+                    error: `queued manual run skipped before execution: ${result.reason}`,
+                    runId,
+                    runAtMs: finishedAt,
+                    durationMs: 0,
+                    nextRunAtMs: job?.state.nextRunAtMs,
+                  },
+                  terminalTracker,
+                );
+              }
+              state.deps.log.info(
+                { jobId: id, runId, reason: result.reason },
+                "cron: queued manual run skipped before execution",
+              );
+            }
+            return result;
+          } finally {
+            state.manualRunQueuedBehindActiveRunJobIds.delete(id);
+          }
+        },
+        {
+          warnAfterMs: 5_000,
+          onWait: (waitMs, queuedAhead) => {
+            state.deps.log.warn(
+              { jobId: id, runId, waitMs, queuedAhead },
+              "cron: queued manual run waiting for an execution slot",
+            );
+          },
+        },
+      ),
+  ).catch((err: unknown) => {
+    if (terminalTracker.emitted) {
+      state.deps.log.error(
+        { jobId: id, runId, err: String(err) },
+        "cron: queued manual run failed after emitting its terminal event",
+      );
+      return;
+    }
+    const finishedAt = state.deps.nowMs();
+    const job = state.store?.jobs.find((entry) => entry.id === id);
+    emitCronRunFinished(
+      state,
+      {
+        jobId: id,
+        action: "finished",
+        job,
+        status: "error",
+        error: normalizeCronRunErrorText(err),
+        runId,
+        runAtMs: finishedAt,
+        durationMs: 0,
+        nextRunAtMs: job?.state.nextRunAtMs,
+      },
+      terminalTracker,
+    );
+    state.deps.log.error(
+      { jobId: id, runId, err: String(err) },
+      "cron: queued manual run background execution failed",
+    );
+  });
+  return { ok: true, enqueued: true, runId, queuedBehindActiveRun: true } as const;
 }
 
 /** Enqueues manual wake text through the cron wake API. */

@@ -34,6 +34,7 @@ import {
   isEngineInternalSessionKey,
   isLocalProviderSkippedError,
   isScheduledTaskModelUnavailable,
+  isSlotOverlappedByManualRunError,
   resolveScheduledTaskErrorDetail,
   type ScheduledTaskErrorEvidence,
 } from './utils';
@@ -232,10 +233,13 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // lastError 并把 run 记成 skipped —— 那是「本地服务没响应上，下个计划时间
   // 自动重试」，不是任务坏了。命中这条判据才显示提示（黄色，不是错误红），
   // 其余跳过原因（disabled / not-due 等）引擎不落 lastError，保持原样。
+  // 2026-11-19 产品第 2 条加入第二类：自动 slot 被同任务在飞手动轮盖住
+  //（时间相近已暂停执行），同待遇黄字。
   const skippedNotice =
     lastStatus === TaskStatus.Skipped
       && task.state.lastError
-      && isLocalProviderSkippedError(task.state.lastError)
+      && (isLocalProviderSkippedError(task.state.lastError)
+        || isSlotOverlappedByManualRunError(task.state.lastError))
       ? sanitizeUserVisibleBrandText(
         formatScheduledTaskLastError(task.state.lastError, taskErrorEvidence),
       )

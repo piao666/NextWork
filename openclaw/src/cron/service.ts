@@ -123,6 +123,14 @@ export class CronService implements CronServiceContract {
     return result;
   }
 
+  /**
+   * 正在排队等待同一 job 在飞轮结束的 jobId（手动执行排队，2026-11-19 产品
+   * 需求第 3 条）。与 deliveryQueueAheadByJobId 同为内存展示视图。
+   */
+  queuedBehindActiveRunJobIds(): ReadonlySet<string> {
+    return this.state.manualRunQueuedBehindActiveRunJobIds;
+  }
+
   async add(input: CronJobCreate, opts?: CronAddOptions) {
     return await mutationOps.add(this.state, input, opts);
   }

@@ -69,6 +69,12 @@ export interface TaskState {
    * 值来自引擎准入层的进程内队列，不落库（`cron.list` 的读视图现算）。
    */
   deliveryQueueAhead?: number | null;
+  /**
+   * 用户触发的执行正在排队等**同一任务**的在飞轮结束（2026-11-19 产品第 3/4 条）：
+   * 手动/对话触发执行时该任务正在跑，引擎不再直接拒绝，改为排队并在在飞轮结束后
+   * 自动执行。true 只在排队期间出现；缺席 = 没在排队。同为引擎内存视图。
+   */
+  queuedBehindActiveRun?: boolean | null;
 }
 
 export interface ScheduledTask {

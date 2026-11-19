@@ -68,6 +68,16 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
  */
 
 /**
+ * [2026-11-19 产品第 2 条] skipped run 的 error 值得向用户解释的判面之二：
+ * 自动 slot 被同一任务在飞的手动轮盖住（引擎判词 CRON_SLOT_OVERLAPPED_MANUAL_RUN
+ * _ERROR，归类成 scheduledTasksRunSlotOverlappedByManualRun）。与本地 provider
+ * 探活失败同待遇：运行历史行黄字说明 + 详情/弹窗头部黄字，不读成报错。
+ */
+export function isSlotOverlappedByManualRunError(raw: string): boolean {
+  return /cron scheduled slot skipped: overlapped by an active manual run/i.test(raw);
+}
+
+/**
  * BUG-004（2026-11-03）：超时判定证据。引擎跑满墙钟上限的失败有两个出口两种
  * 形态：job 级 error 保留原文（`LLM request timed out.`，classify 本来就是
  * ModelResponseTimeout，文案正确）；chat 出口（message processed）被引擎洗成
@@ -1016,6 +1026,15 @@ export function getTaskQueueAheadCount(task: ScheduledTask): number | null {
 }
 
 /**
+ * [2026-11-19 产品第 3/4 条] 用户触发的执行在排队等**同一任务**在飞轮结束
+ *（手动/对话触发执行时该任务正在跑，引擎排队而非拒绝）。判据同样委托引擎
+ * 内存视图（`queuedBehindActiveRun`），App 不自行推导。
+ */
+export function isTaskQueuedBehindActiveRun(task: ScheduledTask): boolean {
+  return task.state.queuedBehindActiveRun === true;
+}
+
+/**
  * 引擎报 `lastStatus: 'running'` 但早就没收尾时，多久之后不再当「运行中」。
  *
  * 这个标记由引擎在 run 开始时写进 job state，正常情况下结束时的写回会覆盖它。
@@ -1067,6 +1086,12 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   // 之间被引擎串行化出来的第四态，不先判它就会落回「上次运行 成功」，用户读成
   // 「任务没执行」（这正是排队可见性要治的问题）。
   if (isTaskQueuedForDelivery(task)) {
+    return TaskDisplayStatus.Queued;
+  }
+  // 同任务执行排队（2026-11-19）：与投递排队同优先级 —— 任务没坏，只是在等
+  // 当前这轮跑完，排在 running 判定之前才不会显示成「正在运行」（在飞的
+  // 是上一轮触发，不是这次点击的那次）。
+  if (isTaskQueuedBehindActiveRun(task)) {
     return TaskDisplayStatus.Queued;
   }
   if (state.runningAtMs) {

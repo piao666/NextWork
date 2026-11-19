@@ -650,11 +650,23 @@ export class ScheduledTaskService {
         throw new Error(result?.error || 'Failed to run task');
       }
       const name = task?.name?.trim();
-      showToast(
-        name
-          ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
-          : i18nService.t('scheduledTasksRunStartedToastGeneric'),
-      );
+      // 2026-11-19 产品第 3 条：同一任务在飞轮未结束时，这次执行排队等它结束
+      //（引擎不再拒绝）。toast 换成排队说明，别再说「已开始运行」误导。
+      if (result.queuedBehindActiveRun) {
+        showToast(
+          name
+            ? i18nService
+              .t('scheduledTasksRunQueuedBehindActiveRunToast')
+              .replace('{name}', name)
+            : i18nService.t('scheduledTasksRunQueuedBehindActiveRun'),
+        );
+      } else {
+        showToast(
+          name
+            ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
+            : i18nService.t('scheduledTasksRunStartedToastGeneric'),
+        );
+      }
       this.refreshAfterRun(id);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

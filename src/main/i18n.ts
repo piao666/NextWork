@@ -438,6 +438,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
+    // 2026-11-19 产品第 2 条：与 renderer/i18n 一字不差（isNamedCauseCopy 整句
+    // 比对），不带插值。判词来源见 scheduledTaskOnlyErrorKeys.ts。
+    scheduledTasksRunSlotOverlappedByManualRun: '这次计划执行与手动执行时间相近，已暂停本次执行，任务将在下个计划时间正常运行。',
+    // 2026-11-19 产品第 4 条（main 侧落库对话流提示条用）。与 renderer 一字不差。
+    scheduledTasksRunQueuedBehindActiveRun: '任务正在执行中，本次执行将在当前运行结束后自动开始。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksFormValidationModelUnavailable: '当前任务模型已不可用，请重新选择',
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
@@ -1100,6 +1105,10 @@ browserCredentialApprovalHeader: 'Saved login',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',
+    scheduledTasksRunSlotOverlappedByManualRun:
+      'This scheduled run was too close to a manual run, so it was skipped; the task resumes at its next scheduled time.',
+    scheduledTasksRunQueuedBehindActiveRun:
+      'The task is currently running; this execution will start automatically once the active run finishes.',
     scheduledTasksModelTemporarilyUnavailable:
       'The task model is temporarily unavailable. Please try again later or select another model.',
     scheduledTasksFormValidationModelUnavailable:

@@ -1494,8 +1494,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       // 2026-11-12 用户拍板删除「自动换模型」链路：手动运行不再先换模型（任务里钉
       // 的是用户自己选的模型，报错就按报错展示）。switchedTo 恒 null —— 渲染层
       // runManually 对 null 不弹「已切换」toast。
-      await cronJobService.runJob(id);
-      return { success: true, switchedTo: null };
+      // 2026-11-19 产品第 3 条：同一任务在飞轮未结束时改为排队（引擎侧不再拒
+      // 绝），queuedBehindActiveRun 透传给渲染层显示排队提示。
+      const queuedBehindActiveRun = await cronJobService.runJob(id);
+      return { success: true, switchedTo: null, queuedBehindActiveRun };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`[IPC] Manual run failed for ${id}:`, msg);

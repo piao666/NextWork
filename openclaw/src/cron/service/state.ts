@@ -367,6 +367,12 @@ export type CronServiceState = {
   startupCatchup?: object;
   activeManualRunJobIds: Set<string>;
   manualSetupTimeoutNotified: boolean;
+  /**
+   * 已排队等待「同一 job 在飞轮结束」的用户触发手动 run（2026-11-19 产品
+   * 需求第 3/4 条）。纯内存展示视图：入队时加入、lane 任务收尾（执行完/
+   * 超时/资格失效）时移除；cron.list 的 read view 据此带出排队标记。
+   */
+  manualRunQueuedBehindActiveRunJobIds: Set<string>;
   /** Bounds scheduled, manual, and on-exit work with one shared cron limit. */
   runAdmission: CronRunAdmission;
   /** Durable markers for cron runs that are waiting for the shared admission limit. */
@@ -405,6 +411,7 @@ export function createCronServiceState(deps: CronServiceDeps): CronServiceState 
     schedulerStarted: false,
     activeManualRunJobIds: new Set<string>(),
     manualSetupTimeoutNotified: false,
+    manualRunQueuedBehindActiveRunJobIds: new Set<string>(),
     runAdmission: { active: 0, activeByTarget: new Map(), waiters: [], capacityListener: null },
     queuedRunReservationsByJobId: new Map<string, QueuedCronRunReservation>(),
     op: Promise.resolve(),

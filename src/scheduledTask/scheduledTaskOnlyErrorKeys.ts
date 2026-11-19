@@ -84,6 +84,14 @@ const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migrati
 const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
 const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
 
+// 引擎在手动 run 收尾时落进运行历史的「slot 被在飞手动轮盖住」判词（
+// openclaw/src/cron/service/ops-run.ts 的 CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR）。
+// 2026-11-19 产品第 2 条：自动 slot 与手动执行时间相近被抑制时，历史里要给
+// 文字说明。原文是英文黑话，用户读不懂 —— 归类成一句中文。判词与引擎侧
+// 常量一字不差，改任何一侧都要同步另一侧。
+const CRON_SLOT_OVERLAPPED_MANUAL_RUN_RE =
+  /cron scheduled slot skipped: overlapped by an active manual run/i;
+
 // 本机登录凭证缺失的判词（2026-11-06 现场，诊断包 定时 每日分享一首古诗 2e712cff）：
 // 测试者退出登录后定时任务照常触发，引擎向本机 token proxy 要凭证，proxy 守卫
 // （openclawTokenProxy.ts：tokenGetter 无 accessToken 时）直接回
@@ -122,6 +130,9 @@ export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   }
   if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(raw)) {
     return 'scheduledTasksRunCancelled';
+  }
+  if (CRON_SLOT_OVERLAPPED_MANUAL_RUN_RE.test(raw)) {
+    return 'scheduledTasksRunSlotOverlappedByManualRun';
   }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
     return 'scheduledTasksLocalProviderRetrying';

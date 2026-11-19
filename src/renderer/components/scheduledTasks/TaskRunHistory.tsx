@@ -18,7 +18,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, type ScheduledTaskErrorEvidence } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, isSlotOverlappedByManualRunError, type ScheduledTaskErrorEvidence } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -366,8 +366,11 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 {/* 跳过的 run 行也带原因（2026-11-06 用户现场）：本地 provider
                     探活失败被引擎记成 skipped + run.error，行里只剩黄色「跳过」
                     徽标看不懂。同判据（isLocalProviderSkippedError）收窄，黄色
-                    文本与徽标同色系，不会被读成报错。 */}
-                {run.status === 'skipped' && run.error && isLocalProviderSkippedError(run.error) && (
+                    文本与徽标同色系，不会被读成报错。
+                    2026-11-19 产品第 2 条加入第二类：自动 slot 被同任务在飞手动
+                    轮盖住（时间相近已暂停执行），同样黄字说明。 */}
+                {run.status === 'skipped' && run.error
+                  && (isLocalProviderSkippedError(run.error) || isSlotOverlappedByManualRunError(run.error)) && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-yellow-600 dark:text-yellow-400"
                     title={formatScheduledTaskRunError(run.error, {

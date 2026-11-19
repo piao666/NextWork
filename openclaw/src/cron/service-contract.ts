@@ -49,6 +49,12 @@ export interface CronServiceContract {
    * 只含「已到点、启用中、目标被占」的任务。展示层视图，不进 job 契约。
    */
   deliveryQueueAheadByJobId(): Map<string, number>;
+  /**
+   * 正在排队等待「同一 job 在飞轮结束」的 jobId 集合（2026-11-19 产品需求第
+   * 3/4 条：用户触发的执行遇在飞轮改为排队，页面要能看到排队态）。纯内存
+   * 展示视图，不进 job 契约。
+   */
+  queuedBehindActiveRunJobIds(): ReadonlySet<string>;
   add(input: CronAddInput, opts?: CronAddOptions): Promise<CronAddResult>;
   update(id: string, patch: CronUpdateInput, opts?: CronUpdateOptions): Promise<CronUpdateResult>;
   updateWithPrecondition(

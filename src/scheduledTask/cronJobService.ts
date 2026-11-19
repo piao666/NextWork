@@ -176,6 +176,12 @@ interface GatewayJob {
    */
   deliveryQueueAhead?: number;
   /**
+   * [2026-11-19 产品第 3/4 条] 用户触发的执行在排队等**同一任务**在飞轮结束。
+   * 引擎在 `cron.run`（userInvoked）遇 already-running 时不再拒绝而是排队，
+   * 此字段标出排队态。缺席 = 没在排队。
+   */
+  queuedBehindActiveRun?: boolean;
+  /**
    * [2026-11-18] 引擎 job 的触发条件脚本（`job.trigger.script`，对话里模型
    * 创建/更新任务时可挂）。带 trigger 的 job 每槽先评估脚本，fire:false 整轮
    * 跳过（不执行 agentTurn、run 记 skipped）。App 此前对这个字段全盲：
@@ -916,6 +922,7 @@ export function mapGatewayTaskState(
   state: GatewayJobState,
   delivery?: DeliveryModeType | GatewayDelivery,
   deliveryQueueAhead?: number,
+  queuedBehindActiveRun?: boolean,
 ): TaskState {
   let lastStatus = state.runningAtMs
     ? TaskStatus.Running
@@ -956,6 +963,8 @@ export function mapGatewayTaskState(
     ...(state.autoDisabled === true ? { autoDisabled: true } : {}),
     // 同一 IM 会话上的排队位置（2026-11-16）。null 与缺席同义：没在排队。
     ...(typeof deliveryQueueAhead === 'number' ? { deliveryQueueAhead } : {}),
+    // 手动执行排队（2026-11-19 第 3/4 条）：在等同一任务在飞轮结束。
+    ...(queuedBehindActiveRun === true ? { queuedBehindActiveRun: true } : {}),
   };
 }
 
@@ -1051,7 +1060,7 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
     delivery: mappedDelivery,
     agentId: job.agentId ?? null,
     sessionKey: job.sessionKey ?? null,
-    state: mapGatewayTaskState(job.state, delivery, job.deliveryQueueAhead),
+    state: mapGatewayTaskState(job.state, delivery, job.deliveryQueueAhead, job.queuedBehindActiveRun),
     createdAt: new Date(safeFiniteNumber(job.createdAtMs, Date.now())).toISOString(),
     updatedAt: new Date(safeFiniteNumber(job.updatedAtMs, Date.now())).toISOString(),
     // [2026-11-18] 触发条件脚本存在性：不透脚本原文（对用户无意义且可能很长），
@@ -1809,14 +1818,21 @@ export class CronJobService {
     };
   }
 
-  async runJob(id: string): Promise<void> {
+  async runJob(id: string): Promise<boolean> {
     const client = await this.client();
-    await client.request('cron.run', { id });
+    const result = await client.request<{
+      ok?: boolean;
+      enqueued?: boolean;
+      queuedBehindActiveRun?: boolean;
+    }>('cron.run', { id });
     // The gateway enqueues the run and returns immediately. Poll right away
     // and keep a fast cadence briefly so renderers see the running state and
     // the finished run without waiting for the regular poll interval.
     this.fastPollUntilMs = Date.now() + CronJobService.MANUAL_RUN_BOOST_MS;
     void this.pollOnce().finally(() => this.scheduleNextPoll());
+    // 2026-11-19 产品第 3 条：同一任务在飞轮未结束时，这次执行排队等它结束
+    //（引擎不再直接拒绝）。把标记带回渲染层，对话/列表据此显示排队提示。
+    return result?.queuedBehindActiveRun === true;
   }
 
   /**

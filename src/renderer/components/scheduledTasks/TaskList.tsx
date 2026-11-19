@@ -37,6 +37,7 @@ import {
   getTaskPromptText,
   getTaskQueueAheadCount,
   isScheduledTaskModelUnavailable,
+  isTaskQueuedBehindActiveRun,
   TaskDisplayStatus,
 } from './utils';
 
@@ -328,6 +329,25 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
                 '{count}',
                 String(queueAhead + 1),
               )}
+            </span>
+          )}
+          {/* 同任务执行排队（2026-11-19 产品第 3/4 条）：用户刚触发的执行还在等
+              当前这轮跑完。挂在 isRunning 之外 —— 在飞轮没结束时 isRunning 已为
+              true，徽标只在状态芯片让位（执行结束、排队未消化）时兜底可见。 */}
+          {queueAhead === null && !isRunning && isTaskQueuedBehindActiveRun(task) && (
+            <span
+              title={i18nService.t('scheduledTasksRunQueuedBehindActiveRun')}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-400"
+            >
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M4 6h16M4 12h10M4 18h10"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {i18nService.t('scheduledTasksRunQueuedBehindActiveRun')}
             </span>
           )}
           {/* [2026-11-17] Auto 兜底徽标「自动重试 {count}/{max}」按用户要求隐藏不再显示。

@@ -201,7 +201,11 @@ function publicCronScratch(
   };
 }
 
-function cronJobReadView(job: CronJob, deliveryQueueAhead?: number) {
+function cronJobReadView(
+  job: CronJob,
+  deliveryQueueAhead?: number,
+  queuedBehindActiveRun?: boolean,
+) {
   const publicJob = toPublicCronJob(job);
   return {
     ...publicJob,
@@ -220,6 +224,9 @@ function cronJobReadView(job: CronJob, deliveryQueueAhead?: number) {
     // 同一 IM 会话上的排队位置（2026-11-16）：目标被占、已到点但还没轮到它时
     // 带上「前面还有几个 run」。缺省不出现在契约里，避免正常任务多一个 null。
     ...(deliveryQueueAhead !== undefined ? { deliveryQueueAhead } : {}),
+    // 手动执行排队（2026-11-19 第 3/4 条）：用户触发的执行在等同一 job 的
+    // 在飞轮结束。缺省不出现，避免语义混淆成 IM 投递排队。
+    ...(queuedBehindActiveRun === true ? { queuedBehindActiveRun: true } : {}),
   };
 }
 
@@ -668,8 +675,15 @@ export const cronHandlers: GatewayRequestHandlers = {
     const deliveryQueueAhead = typeof deliveryQueueAheadFn === "function"
       ? deliveryQueueAheadFn.call(context.cron)
       : new Map<string, number>();
+    // 手动执行排队（2026-11-19 第 3/4 条）：同一 job 在飞轮未结束时用户再次触
+    // 发的执行会排队。同样按「缺方法退化」容错（半新半旧 runtime 不许被拖死）。
+    const queuedBehindActiveRunFn = context.cron.queuedBehindActiveRunJobIds;
+    const queuedBehindActiveRunJobIds =
+      typeof queuedBehindActiveRunFn === "function"
+        ? queuedBehindActiveRunFn.call(context.cron)
+        : new Set<string>();
     const jobs = page.jobs.map((job) =>
-      cronJobReadView(job, deliveryQueueAhead.get(job.id)),
+      cronJobReadView(job, deliveryQueueAhead.get(job.id), queuedBehindActiveRunJobIds.has(job.id)),
     );
     if (p.includeDeliveryPreviews === false) {
       // Full job rows are the default because editors need their payloads. Delivery

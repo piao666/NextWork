@@ -2137,6 +2137,11 @@ interface IElectronAPI {
       error?: string;
       /** 任务模型不可用被 main 侧兜底换掉时，换成的模型 ref；没换为 null。 */
       switchedTo?: string | null;
+      /**
+       * [2026-11-19 产品第 3 条] 同一任务在飞轮未结束时，这次执行排队等它
+       * 结束（引擎不再拒绝）；true = 已受理排队，渲染层显示排队提示。
+       */
+      queuedBehindActiveRun?: boolean;
     }>;
     stop: (id: string) => Promise<{ success: boolean; error?: string }>;
     listRuns: (

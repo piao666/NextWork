@@ -37,6 +37,7 @@ import {
   formatDateTime,
   formatScheduledTaskRunError,
   isLocalProviderSkippedError,
+  isSlotOverlappedByManualRunError,
   shouldLoadRunSessionContent,
   stripCronMetadataPrefix,
 } from './utils';
@@ -149,8 +150,13 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         timeoutSeconds: runTimeoutSeconds,
       }), tone: 'error' as const };
     }
-    // 与列表行同判据：跳过的 run 只有本地 provider 探活失败那类才带说明（黄字）。
-    if (runStatus === 'skipped' && isLocalProviderSkippedError(runError)) {
+    // 与列表行同判据：跳过的 run 只有值得解释的原因才带说明（黄字）。两类：
+    // 本地 provider 探活失败（原有）；自动 slot 被同任务在飞手动轮盖住
+    //（2026-11-19 产品第 2 条「时间相近已暂停执行」）。
+    if (
+      runStatus === 'skipped'
+      && (isLocalProviderSkippedError(runError) || isSlotOverlappedByManualRunError(runError))
+    ) {
       return { text: formatScheduledTaskRunError(runError, {
         durationMs: runDurationMs,
         timeoutSeconds: runTimeoutSeconds,
