@@ -20106,6 +20106,18 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   // quit finish.
   const APP_CLEANUP_WATCHDOG_MS = 20_000;
 
+  // 2026-11-20 更新卡死专项（Windows「仍在占用安装目录」连环报障的根因补齐）：
+  // in-app 更新先拉安装器（Start-Process 不等返回）再走 quitAppWithoutConfirmation。
+  // 安装器的 customCheckAppRunning → stopNextWorkProcesses 以 30×500ms kill 循环
+  // 清场，但应用侧 if 这边在通用 20s 预算里排队清理（cowork 会话停服、IM 断连、
+  // 网关 SIGTERM 6s+reap 2s……），两个进程互相对峙：应用「还没退完」在安装器
+  // 眼里就是「仍在占用安装目录」。更新场景的清理完整性本来就不重要——安装器
+  // 会把整棵树强杀重来，应用侧唯一要保的是「绝不僵尸化」。所以更新触发的退出
+  // 走独立短预算：10s 内清不完直接 force exit，漏网的交给安装器补刀。
+  // 判别串出现在 trigger 前缀即可命中（runAppCleanupAndExit 的 trigger 直传）。
+  const APP_UPDATE_QUIT_TRIGGER_PREFIX = 'update install';
+  const APP_UPDATE_CLEANUP_WATCHDOG_MS = 10_000;
+
   // While the quit confirmation is open on macOS, the parentless alert runs a
   // nested native loop: app.exit() only stops that modal session and the main
   // loop never quits, leaving a process that ignores every later exit call
@@ -20129,12 +20141,22 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // renderer 还活着，清理流程该走的消息照走。
     hideAppWindowsForQuit();
 
+    // 更新触发的退出走短预算（见 APP_UPDATE_CLEANUP_WATCHDOG_MS 注释）：
+    // 应用侧清不完就退，安装器侧的 kill 循环 + 目录锁探测会兜底。
+    // trigger 形态：'Windows update install' / 'macOS update install' /
+    // 'Windows update installer wizard'（直接调用）或
+    // 'before-quit:bypass:Windows update install'（经 gate 透传）——都含
+    // 'update install' 串，前缀用 indexOf 覆盖两种形态。
+    const isUpdateQuit = trigger.includes(APP_UPDATE_QUIT_TRIGGER_PREFIX);
+    const watchdogBudgetMs = isUpdateQuit
+      ? APP_UPDATE_CLEANUP_WATCHDOG_MS
+      : APP_CLEANUP_WATCHDOG_MS;
     const watchdog = setTimeout(() => {
       console.error(
-        `[Main] App cleanup did not finish within ${APP_CLEANUP_WATCHDOG_MS}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`,
+        `[Main] App cleanup did not finish within ${watchdogBudgetMs}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`,
       );
       exitAppProcess(1);
-    }, APP_CLEANUP_WATCHDOG_MS);
+    }, watchdogBudgetMs);
 
     // 把 trigger 传进去：runAppCleanup 的 reason 默认值是 'quit'，之前所有退出
     // 路径（用户确认/bypass/信号/force-exit）在 happy path 上都只打 'quit'，
@@ -20168,8 +20190,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // bypass = 程序化退出（更新安装/relaunch/OS 关机）先 armBypass 再 app.quit()，
       // quitAppWithoutConfirmation 已经打过它的 reason，这里补 verdict 一行，
       // 让 cleanup 日志（trigger=before-quit:bypass）可直接归因。
+      // reason 优先拼进 trigger：更新安装的退出需要被看门狗识别（短预算），
+      // 也让 cleanup 日志直接回答「谁触发的退出」而不是统一的 bypass。
+      const bypassReason = appQuitConfirmationGate.takeArmedBypassReason();
       console.log('[Main] before-quit: quitting without confirmation (verdict=bypass)');
-      runAppCleanupAndExit('before-quit:bypass');
+      runAppCleanupAndExit(bypassReason ? `before-quit:bypass:${bypassReason}` : 'before-quit:bypass');
       return;
     }
 

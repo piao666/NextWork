@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { app, BrowserWindow, session } from 'electron';
+import { app, BrowserWindow, session, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
@@ -998,6 +998,30 @@ export class AppUpdateCoordinator {
     }
   }
 
+  /**
+   * Hand an ineffective-update installer to Finder as the user's manual exit.
+   *
+   * 2026-11-20 macOS field case: two failed automatic attempts left the user
+   * with nothing — no error surfacing, a 613MB re-download, and another
+   * failure. The resolution was a colleague copying the app bundle by hand.
+   * When the retry budget is spent the cached installer is still intact
+   * (hash/fingerprint verified), so open it in Finder: on macOS the DMG
+   * mounts and the user drags the app into /Applications; on Windows the
+   * NSIS wizard runs interactively. Best effort — a failure here only logs,
+   * the Error state (update-install-no-effect) is already informing the user.
+   */
+  private async openIneffectiveUpdateForManualInstall(filePath: string): Promise<void> {
+    try {
+      const openError = await shell.openPath(filePath);
+      if (openError) {
+        console.warn(`[AppUpdate] failed to open ineffective-update installer: ${openError}`);
+        shell.showItemInFolder(filePath);
+      }
+    } catch (error) {
+      console.warn('[AppUpdate] failed to reveal ineffective-update installer:', error);
+    }
+  }
+
   private getUpdateCacheDir(): string {
     return path.join(app.getPath('userData'), 'updates');
   }
@@ -1348,8 +1372,13 @@ export class AppUpdateCoordinator {
             `[AppUpdate] install attempts never changed the running version, declaring the cached update ineffective: source=${source}, storedVersion=${storedReadyFile.version}, currentVersion=${currentVersion}, attempts=${attemptCount}`,
           );
           this.clearStoredReadyFile(source);
-          void this.cleanupReadyFile(storedReadyFile.filePath);
-          void this.pruneCachedInstallerFiles(source);
+          // 2026-11-20 mac 更新事故的补课：判定「更新无效」时不再删掉已下载的
+          // 安装包（613MB 重下只是浪费——文件本身是完好的，hash/指纹校验都过）。
+          // 只清状态记录；包留在缓存里。无效判定的 Error 状态会引导用户走手动
+          // 安装（openIneffectiveUpdateForManualInstall 已把它交给 Finder），
+          // 下一次 resolveMatchingReadyFile 发现版本匹配且文件完好时可复用。
+          // 缓存目录仍有 pruneCachedInstallerFiles 兜底清旧文件，不会无限堆积。
+          const manualInstallAvailable = this.isExpectedReadyInstallerPath(storedReadyFile.filePath);
           this.setState({
             status: AppUpdateStatus.Error,
             source,
@@ -1359,6 +1388,15 @@ export class AppUpdateCoordinator {
             readyFileHash: null,
             errorMessage: APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
           });
+          if (manualInstallAvailable) {
+            // 自动安装连败两次说明这条链路在这台机器上不可用（mac：孤儿 helper
+            // 被 SIGKILL；win：UAC/占用/杀软拦截）。用户此时唯一的出路是手动
+            // 安装——直接把已下载的包交给 Finder，拖一下就完成。这次事故现场
+            // 最终是同事手工换包解决的，产品应该自己做这件事。
+            void this.openIneffectiveUpdateForManualInstall(storedReadyFile.filePath);
+          } else {
+            void this.cleanupReadyFile(storedReadyFile.filePath);
+          }
           continue;
         }
         console.log(

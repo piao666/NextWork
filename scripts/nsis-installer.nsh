@@ -2458,25 +2458,44 @@ MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B6
     ; killed the wizard before the sixth; the customOldUninstallerBlocked probe
     ; that would finally explain things only fires after attempt #6). Ask the
     ; directory NOW, before the first legacy uninstaller is ever spawned:
-    ;   holder   -> the tree is verifiably held: explain in Chinese and stop
-    ;               (old install untouched, error level 2, updater retries)
+    ;   holder   -> the tree is held, but the holder is usually TRANSIENT
+    ;               (2026-11-20 field case 杜机: an external handle holder --
+    ;               not a process, not 360 -- holds resources\ with
+    ;               win32_error=5 for seconds-to-minutes, then lets go; the
+    ;               same machine passed a retry in 12s on 11-16 and ground
+    ;               through in 404s on 11-20). So holder now means: wait and
+    ;               re-probe with backoff (10 rounds x 3s = 30s, DetailPrint
+    ;               keeps the progress line honest) and only stop when the
+    ;               hold outlives that budget. The old stop-immediately
+    ;               design traded the user's only working path (the legacy
+    ;               uninstaller grinding to success) for a prompt loop.
     ;   stranded -> same, plus the parked folder location
     ;   absent / no-holder / not-run -> fall through to the stock fallback
     ;               unchanged (the old tree is gone or free, so the legacy
     ;               uninstaller is not expected to crawl)
     ${If} $lobsterOldInstallRenameStatus == "failed"
     ${AndIf} $2 == "true"
+      StrCpy $R8 0
+      PreUninstallerGateProbeLoop:
       !insertmacro LobsterProbeDirectoryLock "$lobsterOldInstallOriginalPath"
 
       FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
       FileSeek $9 0 END
       !insertmacro GetTimestamp $8
-      FileWrite $9 "$8 phase=pre-uninstaller-lock-gate attempt_id=$lobsterInstallerAttemptId status=$lobsterProbeLockStatus win32_error=$lobsterProbeLockError restore_attempts=$lobsterProbeLockRestoreAttempts probe_path=$lobsterProbeLockPath source=$lobsterOldInstallOriginalPath$\r$\n"
+      FileWrite $9 "$8 phase=pre-uninstaller-lock-gate attempt_id=$lobsterInstallerAttemptId probe_round=$R8 status=$lobsterProbeLockStatus win32_error=$lobsterProbeLockError restore_attempts=$lobsterProbeLockRestoreAttempts probe_path=$lobsterProbeLockPath source=$lobsterOldInstallOriginalPath$\r$\n"
       FileClose $9
 
-      StrCmp $lobsterProbeLockStatus "holder" PreUninstallerGateHolder
+      StrCmp $lobsterProbeLockStatus "holder" PreUninstallerGateHolderWait
       StrCmp $lobsterProbeLockStatus "stranded" PreUninstallerGateStranded
       Goto CustomCheckInstallerDone
+
+      PreUninstallerGateHolderWait:
+      IntOp $R8 $R8 + 1
+      IntCmp $R8 10 PreUninstallerGateHolder PreUninstallerGateHolderSleep PreUninstallerGateHolder
+      PreUninstallerGateHolderSleep:
+      DetailPrint "[Installer] install directory is held by another program, waiting for it to release ($R8/10)..."
+      Sleep 3000
+      Goto PreUninstallerGateProbeLoop
 
       PreUninstallerGateHolder:
       MessageBox MB_OK|MB_ICONEXCLAMATION "${U+66F4}${U+65B0}${U+5DF2}${U+505C}${U+6B62}${U+FF1A}${U+5B89}${U+88C5}${U+76EE}${U+5F55}${U+6B63}${U+88AB}${U+5176}${U+4ED6}${U+7A0B}${U+5E8F}${U+5360}${U+7528}${U+FF0C}${U+76F4}${U+63A5}${U+7EE7}${U+7EED}${U+4F1A}${U+957F}${U+65F6}${U+95F4}${U+65E0}${U+54CD}${U+5E94}${U+3002}${U+8BF7}${U+5173}${U+95ED}${U+6B63}${U+5728}${U+4F7F}${U+7528}${U+8BE5}${U+76EE}${U+5F55}${U+4E0B}${U+6587}${U+4EF6}${U+7684}${U+7A0B}${U+5E8F}${U+FF08}${U+4F8B}${U+5982}${U+5728}${U+6B64}${U+76EE}${U+5F55}${U+4E2D}${U+6253}${U+5F00}${U+7684}${U+6587}${U+4EF6}${U+3001}${U+7EC8}${U+7AEF}${U+6216}${U+5B89}${U+5168}${U+8F6F}${U+4EF6}${U+FF09}${U+FF0C}${U+6216}${U+5148}${U+91CD}${U+542F}${U+7535}${U+8111}${U+FF0C}${U+518D}${U+91CD}${U+65B0}${U+8FD0}${U+884C}${U+66F4}${U+65B0}${U+3002}${U+73B0}${U+6709}${U+7248}${U+672C}${U+672A}${U+88AB}${U+4FEE}${U+6539}${U+FF0C}${U+66F4}${U+65B0}${U+53EF}${U+968F}${U+65F6}${U+91CD}${U+8BD5}${U+3002}$\r$\n$\r$\n${U+8BE6}${U+60C5}${U+65E5}${U+5FD7}${U+FF1A}$nextworkAppDataDir\install-timing.log" /SD IDOK

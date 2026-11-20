@@ -1659,9 +1659,19 @@ describe('Windows installer hardening contracts', () => {
     // holder / stranded stop the install with a Chinese explanation before
     // the first legacy uninstaller spawn; absent / no-holder fall through to
     // the stock fallback untouched.
+    // 2026-11-20: holder no longer stops on first sight -- the field case
+    // (杜机) proved the holder is usually a transient external handle, and
+    // the immediate stop traded the only working path (the legacy uninstaller
+    // grinding through) for a prompt loop. The gate now re-probes with
+    // backoff: 10 rounds x 3s (probe_round logged per round), only the hold
+    // outliving that budget reaches the Chinese dialog + error level 2.
     expect(gateBody.indexOf('PreUninstallerGateHolder:')).toBeGreaterThan(-1);
     expect(gateBody.indexOf('PreUninstallerGateStranded:')).toBeGreaterThan(-1);
     expect(gateBody).toContain('Goto CustomCheckInstallerDone');
+    expect(gateBody).toContain('PreUninstallerGateProbeLoop:');
+    expect(gateBody).toContain('PreUninstallerGateHolderWait:');
+    expect(gateBody).toContain('Sleep 3000');
+    expect(gateBody).toContain('probe_round=$R8');
     expect(gateBody.match(/SetErrorLevel 2/g)).toHaveLength(2);
     expect(gateBody.match(/Quit/g)).toHaveLength(2);
 
