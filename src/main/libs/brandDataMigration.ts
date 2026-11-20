@@ -10,6 +10,7 @@ export const BrandMigrationStatus = {
   Fresh: 'fresh',
   Existing: 'existing',
   Migrated: 'migrated',
+  Repaired: 'repaired',
 } as const;
 
 export const BRAND_MIGRATION_MARKER = '.konikoni-migration.json';
@@ -20,6 +21,11 @@ const TRANSIENT_ITEMS = new Set([
   'Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
   'Crashpad', 'SingletonCookie', 'SingletonLock', 'SingletonSocket', 'lockfile', 'updates', 'logs', 'install-timing.log',
 ]);
+const WORKING_DIRECTORY_COLUMNS = [
+  { table: 'agents', column: 'working_directory' },
+  { table: 'cowork_sessions', column: 'cwd' },
+  { table: 'cowork_config', column: 'value' },
+] as const;
 
 export interface BrandMigrationInput {
   appName: string;
@@ -34,6 +40,7 @@ interface MigrationRecord {
   target: string;
   complete: boolean;
   mappings: BrandPathMapping[];
+  publication?: { id: string; items: string[]; retiredItems: string[] };
 }
 
 function isSqlite(filePath: string): boolean {
@@ -144,6 +151,79 @@ function estimateBytes(source: string): number {
   return fs.readdirSync(source).reduce((total, item) => total + estimateBytes(path.join(source, item)), 0);
 }
 
+function recoverProfilePublication(target: string): void {
+  const stage = `${target}${STAGING_SUFFIX}`;
+  if (!fs.existsSync(stage)) return;
+  if (fs.lstatSync(stage).isSymbolicLink()) throw new Error(`Migration staging directory is a symbolic link: ${stage}`);
+  const record = readRecord(stage);
+  const publication = record?.publication;
+  if (!record || !publication) return;
+  if (record.version !== MIGRATION_VERSION || record.source !== target || record.target !== target
+    || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(publication.id)
+    || !Array.isArray(publication.items) || !Array.isArray(publication.retiredItems)
+    || [...publication.items, ...publication.retiredItems].some(item => typeof item !== 'string'
+      || !item || item === '.' || item === '..' || path.basename(item) !== item
+      || item === BRAND_MIGRATION_MARKER || TRANSIENT_ITEMS.has(item))) {
+    throw new Error('Unrecognized application migration publication; no data was changed');
+  }
+  const previous = `${target}.before-migration-${publication.id}`;
+  if ((fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink())
+    || (fs.existsSync(previous) && fs.lstatSync(previous).isSymbolicLink())) {
+    throw new Error('Application migration recovery roots must not be symbolic links');
+  }
+  const currentRecord = readRecord(target);
+  if (currentRecord?.complete && currentRecord.publication?.id === publication.id) {
+    fs.rmSync(stage, { recursive: true });
+    return;
+  }
+  for (const item of [...publication.items].reverse()) {
+    const stagedItem = path.join(stage, item);
+    const targetItem = path.join(target, item);
+    const previousItem = path.join(previous, item);
+    if (!fs.existsSync(stagedItem)) fs.renameSync(targetItem, stagedItem);
+    if (fs.existsSync(previousItem)) {
+      if (fs.existsSync(targetItem)) throw new Error(`Migration rollback conflict: ${targetItem}`);
+      fs.renameSync(previousItem, targetItem);
+    }
+  }
+  for (const item of publication.retiredItems) {
+    const previousItem = path.join(previous, item);
+    const targetItem = path.join(target, item);
+    if (fs.existsSync(previousItem)) {
+      if (fs.existsSync(targetItem)) throw new Error(`Migration rollback conflict: ${targetItem}`);
+      fs.renameSync(previousItem, targetItem);
+    }
+  }
+  fs.writeFileSync(path.join(stage, BRAND_MIGRATION_MARKER), JSON.stringify({ ...record, publication: undefined }));
+}
+
+function publishProfileDirectory(target: string, stage: string, record: MigrationRecord): void {
+  const items = fs.readdirSync(stage).filter(item => item !== BRAND_MIGRATION_MARKER);
+  const retiredItems = fs.readdirSync(target).filter(item => !items.includes(item) && /(?:-wal|-shm)$/.test(item)
+    && isSqlite(path.join(target, item.replace(/-(?:wal|shm)$/, ''))));
+  const publication = { id: crypto.randomUUID(), items, retiredItems };
+  const previous = `${target}.before-migration-${publication.id}`;
+  fs.mkdirSync(previous);
+  fs.writeFileSync(path.join(stage, BRAND_MIGRATION_MARKER), JSON.stringify({ ...record, publication }));
+  try {
+    const marker = path.join(target, BRAND_MIGRATION_MARKER);
+    if (fs.existsSync(marker)) fs.copyFileSync(marker, path.join(previous, BRAND_MIGRATION_MARKER), fs.constants.COPYFILE_EXCL);
+    for (const item of retiredItems) fs.renameSync(path.join(target, item), path.join(previous, item));
+    for (const item of publication.items) {
+      const targetItem = path.join(target, item);
+      if (fs.existsSync(targetItem)) fs.renameSync(targetItem, path.join(previous, item));
+      fs.renameSync(path.join(stage, item), targetItem);
+    }
+    const completedMarker = path.join(stage, `${BRAND_MIGRATION_MARKER}.${publication.id}.complete`);
+    fs.writeFileSync(completedMarker, JSON.stringify({ ...record, complete: true, publication }), { flag: 'wx' });
+    fs.renameSync(completedMarker, marker);
+  } catch (error) {
+    recoverProfilePublication(target);
+    throw error;
+  }
+  recoverProfilePublication(target);
+}
+
 function migrateDirectory(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, validate?: (stage: string) => void): void {
   if (fs.lstatSync(source).isSymbolicLink() || (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink())) {
     throw new Error('Migration roots must be ordinary directories, not symbolic links');
@@ -173,14 +253,18 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
     if (managed && /(?:-wal|-shm)$/.test(item) && isSqlite(sourceItem.replace(/-(?:wal|shm)$/, ''))) continue;
     copyEntry(sourceItem, path.join(stage, item), mappings, managed);
   }
-  if (fs.existsSync(target)) {
+  if (source !== target && fs.existsSync(target)) {
     for (const item of fs.readdirSync(target)) {
-      if (TRANSIENT_ITEMS.has(item) || item === BRAND_MIGRATION_MARKER) continue;
+      if ((managed && TRANSIENT_ITEMS.has(item)) || item === BRAND_MIGRATION_MARKER) continue;
       const destination = path.join(stage, item);
       mergeEntry(path.join(target, item), destination, mappings, managed);
     }
   }
   validate?.(stage);
+  if (source === target) {
+    publishProfileDirectory(target, stage, record);
+    return;
+  }
   fs.writeFileSync(marker, JSON.stringify({ ...record, complete: true }));
   const previous = `${target}.before-migration-${crypto.randomUUID()}`;
   const hadTarget = fs.existsSync(target);
@@ -191,6 +275,55 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
     if (hadTarget && !fs.existsSync(target)) fs.renameSync(previous, target);
     throw error;
   }
+}
+
+function getDefaultProjectMapping(input: BrandMigrationInput): BrandPathMapping | null {
+  if (!input.homePath || !Object.values(ProductProfileNames).some(profile => profile.data === input.appName)) return null;
+  return {
+    source: path.resolve(input.homePath, 'NextWork', 'project'),
+    target: path.resolve(input.homePath, 'KoniKoni', 'project'),
+  };
+}
+
+function migrateDefaultProject(mapping: BrandPathMapping, mappings: BrandPathMapping[]): void {
+  const record = readRecord(mapping.target);
+  if (record && (record.version !== MIGRATION_VERSION || !record.complete || record.source !== mapping.source || record.target !== mapping.target)) {
+    throw new Error('Unrecognized default project migration record; neither project directory was changed');
+  }
+  migrateDirectory(mapping.source, mapping.target, mappings, false);
+}
+
+function hasLegacyWorkingDirectory(filePath: string, mapping: BrandPathMapping): boolean {
+  const database = new Database(filePath, { readonly: true, fileMustExist: true });
+  try {
+    for (const { table, column } of WORKING_DIRECTORY_COLUMNS) {
+      const columns = database.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as { name: string }[];
+      if (!columns.some(candidate => candidate.name === column)) continue;
+      const identifier = quoteIdentifier(column);
+      const values = database.prepare(`SELECT DISTINCT ${identifier} AS value FROM ${quoteIdentifier(table)} WHERE typeof(${identifier}) = 'text'`).all() as { value: string }[];
+      if (values.some(({ value }) => remapStoredBrandValue(value, [mapping]) !== value)) return true;
+    }
+    return false;
+  } finally {
+    database.close();
+  }
+}
+
+function repairDefaultProjectMigration(input: BrandMigrationInput, target: string): boolean {
+  const mapping = getDefaultProjectMapping(input);
+  if (!mapping) return false;
+  const record = readRecord(target);
+  if (record && (record.version !== MIGRATION_VERSION || !record.complete || record.target !== target || !Array.isArray(record.mappings))) {
+    throw new Error('Unrecognized application migration record; the current profile was not changed');
+  }
+  if (record?.mappings.some(previous => previous.source === mapping.source && previous.target === mapping.target)) return false;
+  if (!fs.existsSync(mapping.source) || !hasLegacyWorkingDirectory(path.join(target, input.dbFilename), mapping)) return false;
+  const mappings = [...(record?.mappings ?? []), mapping];
+  migrateDefaultProject(mapping, mappings);
+  migrateDirectory(target, target, mappings, true, stage => {
+    if (!isSqlite(path.join(stage, input.dbFilename))) throw new Error('Repaired application database is missing');
+  });
+  return true;
 }
 
 export function findBrandMigrationSource(input: BrandMigrationInput): string | null {
@@ -213,26 +346,19 @@ export function resolveMigratedBrandPath(filePath: string, userDataPath: string)
 
 export function migrateBrandUserData(input: BrandMigrationInput): typeof BrandMigrationStatus[keyof typeof BrandMigrationStatus] {
   const target = path.resolve(input.appDataRoot, input.appName);
+  recoverProfilePublication(target);
   if (fs.existsSync(path.join(target, input.dbFilename))) {
     if (!isSqlite(path.join(target, input.dbFilename))) throw new Error('The existing KoniKoni database is invalid; neither data directory was changed');
-    return BrandMigrationStatus.Existing;
+    return repairDefaultProjectMigration(input, target) ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
   }
   const source = findBrandMigrationSource(input);
   if (!source) return BrandMigrationStatus.Fresh;
   if (!isSqlite(path.join(source, input.dbFilename))) throw new Error('Legacy application database is not a valid SQLite file');
   const mappings: BrandPathMapping[] = [{ source, target }];
-  if (input.homePath && input.appName === ProductProfileNames.prod.data) {
-    const oldProject = path.resolve(input.homePath, 'NextWork', 'project');
-    const newProject = path.resolve(input.homePath, 'KoniKoni', 'project');
-    if (fs.existsSync(oldProject)) {
-      const completed = readRecord(newProject);
-      const migrated = completed?.complete && completed.source === oldProject && completed.target === newProject;
-      if (fs.existsSync(newProject) && !migrated && fs.readdirSync(newProject).length > 0) {
-        throw new Error('Both old and new default project directories contain data; neither was overwritten');
-      }
-      mappings.push({ source: oldProject, target: newProject });
-      migrateDirectory(oldProject, newProject, mappings, false);
-    }
+  const projectMapping = getDefaultProjectMapping(input);
+  if (projectMapping && fs.existsSync(projectMapping.source)) {
+    mappings.push(projectMapping);
+    migrateDefaultProject(projectMapping, mappings);
   }
   migrateDirectory(source, target, mappings, true, stage => {
     if (!isSqlite(path.join(stage, input.dbFilename))) throw new Error('Migrated application database is missing');
