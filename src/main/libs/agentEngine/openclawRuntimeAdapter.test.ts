@@ -10917,6 +10917,52 @@ test('pure empty chat final fails visibly when the retry budget is spent', async
   }
 });
 
+// 2026-11-19 微信 26ec8f9e 现场回归：心跳唤醒轮（引擎在渠道键尾部拼 `:heartbeat`
+// 跑内部自检，模型被要求回 NO_REPLY、final 无正文）走到 failPureEmptyResponse，
+// 落了「未收到有效回复」假错误卡 + status=error 左侧红叉。豁免：静默收尾。
+// 正常链路在 resolveOrCreateSession / resolveOrCreateChannelSession 已掐断
+// （心跳键不建会话、turn 不存在），这里钉的是纵深防御。
+test('a heartbeat wake turn with no final text settles silently instead of failing as an empty response', async () => {
+  vi.useFakeTimers();
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, COWORK_TURN_RECOVERY_MAX_STEPS: '0' };
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'heartbeat poll', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = 'agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat:heartbeat';
+    const turn = createActiveTurn(session.id, sessionKey, 'run-b76a896d');
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    // 不落错误卡、不置 error、不报 error 事件 —— 心跳轮空正文是正常终态。
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(session.status).toBe('completed');
+    expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
+    // turn 已收口：不会留 watchdog 假超时。
+    expect(adapter.activeTurns.has(session.id)).toBe(false);
+  } finally {
+    process.env = originalEnv;
+    vi.useRealTimers();
+  }
+});
+
 // 2026-10-20 用户改判（**推翻** 2026-10-14 的「非 auto 模式不要重试」）：手选模型的
 // 两把刀（渲染层 manualModelSelection / 数据层 isSessionModelUserPicked）此后**只关掉
 // 「换模型」那一半** —— 同模型重试照走满默认 3 次，用尽才把引擎原始报错如实交出去。

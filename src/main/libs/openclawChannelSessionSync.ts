@@ -16,7 +16,7 @@ import { parseImConversationId, PlatformRegistry } from '../../shared/platform';
 import type { CoworkSession, CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
-import type { Platform } from '../im/types';
+import type { IMSessionMapping, Platform } from '../im/types';
 import {
   extractCronAnnounceImTarget,
   extractCronJobName,
@@ -170,6 +170,50 @@ function channelSessionKeyResult(
   if (!conversationId) return null;
   if (isChannelNameAsPeerId(platform, conversationId)) return null;
   return { platform, conversationId };
+}
+
+/**
+ * 引擎心跳唤醒会话判定（2026-11-19 微信 26ec8f9e 现场新增）。
+ *
+ * 引擎的 wake 触发会在**渠道会话键尾部**拼 `:heartbeat` 隔离兄弟
+ * （openclaw/src/infra/heartbeat-runner-session.ts：`isolatedSessionKey =
+ * ${sessionKey}:heartbeat`），让内部轮询（exec 异步完成事件的自检）不污染
+ * 用户会话。引擎自己把这族键当合成会话处理（config/sessions/store-maintenance.ts
+ * 的 isSyntheticSessionMaintenanceKey：rest === "heartbeat" / endsWith(":heartbeat")）。
+ *
+ * 客户端此前不认识这个后缀：parseChannelSessionKey 把整个尾串并进
+ * conversationId（`...@im.wechat:heartbeat`），映射查不到 → resolveOrCreateSession
+ * 建了一条用户可见的「[微信] 私聊」，心跳轮 final 无正文（模型回 NO_REPLY 被
+ * 引擎剥掉，正常）→ failPureEmptyResponse 落「未收到有效回复」假错误卡 →
+ * 会话 status=error 左侧挂红叉。用户判词「没干嘛却多了个微信报错」。
+ *
+ * 判据：剥掉尾部 `/(:heartbeat)+$/` 后能解析成渠道键 = 心跳派生键。真实渠道
+ * conversationId（@im.wechat / ou_ / 数字）不可能以 `:heartbeat` 结尾，与引擎
+ * store-maintenance 的 endsWith 口径同款。剥不掉、或剥完不是渠道键的（含引擎
+ * types.ts 警告的「用户配置键本身以 :heartbeat 结尾」）一律不是。
+ */
+export function isHeartbeatWakeChannelKey(sessionKey: string): boolean {
+  const key = sessionKey.trim();
+  if (!key) return false;
+  const stripped = key.replace(/(:heartbeat)+$/, '');
+  if (stripped === key || !stripped) return false;
+  return parseChannelSessionKey(stripped) !== null;
+}
+
+/**
+ * 同口径的 mapping 侧判定：im_conversation_id 是 sessionKey 剥掉
+ * `agent:{agentId}:{platform}:` 前缀后的尾串（如
+ * `108e2f3d7b4b-im-bot:direct:o9cq…@im.wechat:heartbeat`），剥掉
+ * `(:heartbeat)+$` 后只要还剩东西（账号:类型:peer 三段式）就算心跳假会话。
+ * 真实 conversationId 不以 `:heartbeat` 结尾（见上）。
+ */
+function isHeartbeatWakeSessionMappingId(imConversationId: string): boolean {
+  const id = imConversationId.trim();
+  if (!id) return false;
+  const stripped = id.replace(/(:heartbeat)+$/, '');
+  // 剩余须仍是多段结构（accountId:peerKind:peerId），单段尾串不算 ——
+  // 宁可漏删一条可疑映射（下次事件还会走会话闸），不可误删真实会话。
+  return stripped !== id && stripped.includes(':');
 }
 
 /** Parse a channel sessionKey into platform + conversationId.
@@ -497,6 +541,58 @@ export class OpenClawChannelSessionSync {
     this.isWeixinAccountLive = deps.isWeixinAccountLive ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
     this.notifySessionsRemoved = deps.notifySessionsRemoved ?? null;
+    this.removeLegacyHeartbeatSessions();
+  }
+
+  /**
+   * 清理修复上线**之前**已经落库的心跳假会话（2026-11-19 微信 26ec8f9e 现场形态：
+   * im_conversation_id 以 `:heartbeat` 结尾、会话 status=error、左侧挂红叉）。
+   *
+   * 判据与 isHeartbeatWakeChannelKey 同口径（mapping 的 conversationId 是
+   * sessionKey 剥掉 `agent:{agentId}:{platform}:` 前缀后的尾串，剥掉
+   * `(:heartbeat)+$` 后剩下的应是对话 ID 本身）。删除必须**双腿**：
+   * coworkStore.deleteSession 不清 im_session_mappings（2026-11-09 定案，
+   * deleteSessionRows 只删 cowork_* 三张表），mapping 得走
+   * deleteSessionMappingByCoworkSessionId，最后 notifySessionsRemoved 广播
+   * —— 否则侧边栏死条目一直挂着（18:59 删的 19:12 还能看见的前科）。
+   *
+   * 测试替身的 imStore/coworkStore 可能缺这些方法（可选链跳过），幂等：
+   * 没有脏数据时是 no-op。
+   */
+  private removeLegacyHeartbeatSessions(): void {
+    try {
+      const listMappings = (this.imStore as {
+        listSessionMappings?: (platform?: Platform) => IMSessionMapping[];
+      }).listSessionMappings;
+      if (typeof listMappings !== 'function') return;
+      const mappings = listMappings.call(this.imStore);
+      const stale = mappings.filter((mapping) => isHeartbeatWakeSessionMappingId(mapping.imConversationId));
+      if (stale.length === 0) return;
+
+      const deleteSession = (this.coworkStore as { deleteSession?: (id: string) => unknown }).deleteSession;
+      const deleteMappingByCowork = (this.imStore as {
+        deleteSessionMappingByCoworkSessionId?: (id: string) => void;
+      }).deleteSessionMappingByCoworkSessionId;
+      const removedIds: string[] = [];
+      for (const mapping of stale) {
+        if (typeof deleteSession === 'function') {
+          deleteSession.call(this.coworkStore, mapping.coworkSessionId);
+        }
+        if (typeof deleteMappingByCowork === 'function') {
+          deleteMappingByCowork.call(this.imStore, mapping.coworkSessionId);
+        }
+        removedIds.push(mapping.coworkSessionId);
+        this.syncedSessionKeys.delete(mapping.openClawSessionKey ?? '');
+      }
+      console.log(
+        '[ChannelSessionSync] removed legacy heartbeat wake sessions:',
+        removedIds.length,
+        'sessions',
+      );
+      this.notifySessionsRemoved?.(removedIds);
+    } catch (error) {
+      console.warn('[ChannelSessionSync] failed to clean up legacy heartbeat sessions:', error);
+    }
   }
 
   private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
@@ -595,6 +691,15 @@ export class OpenClawChannelSessionSync {
     // 1. Skip LobsterAI-originated sessions
     if (isManagedSessionKey(sessionKey)) {
       console.log('[ChannelSessionSync] skipped: LobsterAI-originated session');
+      return null;
+    }
+
+    // 1b. 引擎心跳唤醒的隔离兄弟键（渠道键 + `:heartbeat` 尾串）不建会话：
+    // 内部轮询轮（模型被要求回 NO_REPLY）不该出现在用户的会话列表里。
+    // 2026-11-19 微信 26ec8f9e 现场就是这条路建出的假「[微信] 私聊」+ 假错误卡。
+    if (isHeartbeatWakeChannelKey(sessionKey)) {
+      console.log('[ChannelSessionSync] skipped: engine heartbeat wake session:', sessionKey);
+      this.rejectedKeys.add(sessionKey);
       return null;
     }
 

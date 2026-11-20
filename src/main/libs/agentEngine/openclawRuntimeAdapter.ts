@@ -140,6 +140,7 @@ import {
   buildManagedSessionKey,
   extractAgentIdFromKey,
   isCronSessionKey,
+  isHeartbeatWakeChannelKey,
   isManagedSessionKey,
   type OpenClawChannelSessionSync,
   parseChannelSessionKey,
@@ -7877,6 +7878,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             this.heartbeatSessionKeys.add(key);
             continue;
           }
+        }
+        // 心跳唤醒键（渠道键 + `:heartbeat` 尾串）：sessions.list 的 origin.label
+        // 不总标 heartbeat（wake 触发产生的隔离兄弟键不带），不能只靠上面那条。
+        // 不挡的话 7903-7915 的 main-agent 兜底会从轮询路径把假会话建回来。
+        if (isHeartbeatWakeChannelKey(key)) {
+          this.heartbeatSessionKeys.add(key);
+          continue;
         }
         const isChannel = this.channelSessionSync.isChannelSessionKey(key);
         if (!isChannel) continue;
@@ -17356,6 +17364,14 @@ this.logAssistantModelLabel(
       if (this.isSystemOwnedCronSessionKey(sessionKey)) return null;
       return this.channelSessionSync.resolveOrCreateCronSession(sessionKey) ?? null;
     }
+    // 心跳唤醒键（渠道键 + `:heartbeat` 尾串）：channelSessionSync.resolveOrCreateSession
+    // 已拒绝建会话，但下面的 main-agent 兜底还会接着试 —— 在这里一并挡死并登记进
+    // heartbeatSessionKeys（17360 那道既有闸就不再依赖轮询先发现）。内部轮询轮
+    // 不进会话列表，事件自然丢弃。2026-11-19 微信 26ec8f9e 现场回归。
+    if (isHeartbeatWakeChannelKey(sessionKey)) {
+      this.heartbeatSessionKeys.add(sessionKey);
+      return null;
+    }
     return this.channelSessionSync.resolveOrCreateSession(sessionKey)
       ?? (!this.heartbeatSessionKeys.has(sessionKey)
         ? this.channelSessionSync.resolveOrCreateMainAgentSession(sessionKey)
@@ -20950,6 +20966,24 @@ this.logAssistantModelLabel(
    * 预算耗尽再落这条终态。**落 error 是唯一一次让用户看见**。
    */
   private failPureEmptyResponse(sessionId: string, turn: ActiveTurn): void {
+    // 心跳唤醒轮的空正文是**正常终态**（模型被要求回 NO_REPLY、引擎从 transcript
+    // 剥掉），不是「AI 服务未返回可展示内容」。2026-11-19 微信 26ec8f9e 现场：
+    // 心跳轮 final 无文本走到这里，落了假错误卡 + status=error，左侧多出一条
+    // 红叉会话。正常链路已在 resolveOrCreateSession / resolveOrCreateChannelSession
+    // 掐断（心跳键不建会话、turn 不存在），这里是纵深防御 —— 任何新路径把心跳
+    // 轮复活成 turn 时，静默收尾、不落卡不置 error。
+    if (isHeartbeatWakeChannelKey(turn.sessionKey)) {
+      console.log(
+        '[OpenClawRuntime] heartbeat wake turn produced no text — settling silently.',
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+        `sessionKey=${turn.sessionKey}`,
+      );
+      this.store.updateSession(sessionId, { status: 'completed' });
+      this.cleanupSessionTurn(sessionId);
+      this.resolveTurn(sessionId);
+      return;
+    }
     const emptyResponseMessage = t('taskEmptyModelResponse');
     console.warn(
       '[OpenClawRuntime] terminal model response remained empty and cannot be retried.',

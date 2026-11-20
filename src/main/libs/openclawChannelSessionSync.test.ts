@@ -6,6 +6,7 @@ import {
   buildManagedSessionKey,
   DEFAULT_MANAGED_AGENT_ID,
   isCronSessionKey,
+  isHeartbeatWakeChannelKey,
   isManagedSessionKey,
   OpenClawChannelSessionSync,
   parseChannelSessionKey,
@@ -1797,4 +1798,120 @@ test('channel sync keeps separate conversations when both weixin accounts are li
     `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
   )).toThrow('createSession called');
   expect(createSessionMapping).not.toHaveBeenCalled();
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-19 微信 26ec8f9e 现场回归：引擎心跳唤醒键（渠道键 + `:heartbeat` 尾串）。
+// 引擎 wake 触发在渠道会话键尾部拼 `:heartbeat` 跑内部轮询（heartbeat-runner-session.ts），
+// 模型被要求回 NO_REPLY、final 无正文。客户端此前不认识这个后缀：整个尾串被并进
+// conversationId → 建了一条用户可见的「[微信] 私聊」→ 空正文落「未收到有效回复」
+// 假错误卡 → status=error 左侧红叉。三条闸 + 一条存量清理在此钉住。
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('isHeartbeatWakeChannelKey matches engine heartbeat wake keys and nothing else', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  // 现场 16:32:07 的原样键。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+  )).toBe(true);
+  // 引擎的 wake 嵌套重入会产生重复后缀（heartbeat-runner-session.ts 520 行）。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat:heartbeat`,
+  )).toBe(true);
+  // 普通用户会话键不是心跳键 —— 这是消息还能正常落进正主会话的底线。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toBe(false);
+  // 其他渠道同款。
+  expect(isHeartbeatWakeChannelKey('agent:main:dingtalk-connector:befa:direct:0606002:heartbeat')).toBe(true);
+  expect(isHeartbeatWakeChannelKey('agent:main:dingtalk-connector:befa:direct:0606002')).toBe(false);
+  // 剥掉后缀不是渠道键的（managed / cron / 杂串）不判心跳 —— 交给各自的路径。
+  expect(isHeartbeatWakeChannelKey('agent:main:lobsterai:abc-123:heartbeat')).toBe(false);
+  expect(isHeartbeatWakeChannelKey('agent:main:cron:job-1:heartbeat')).toBe(false);
+  // 用户真配置了以 :heartbeat 结尾的键（引擎 types.ts 警告的形态）：剥完仍是
+  // 渠道键的按引擎口径属于新 base —— 但 conversationId 不可能长这样，负例钉住。
+  expect(isHeartbeatWakeChannelKey('agent:main:main:heartbeat')).toBe(false);
+  expect(isHeartbeatWakeChannelKey('')).toBe(false);
+});
+
+test('channel sync never creates a session for a heartbeat wake key', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const createSession = vi.fn(() => {
+    throw new Error('createSession must not be called for heartbeat wake keys');
+  });
+  const createSessionMapping = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping,
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const heartbeatKey = `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`;
+  expect(sync.resolveOrCreateSession(heartbeatKey)).toBe(null);
+  // 二次调用（缓存路径）同样拒绝。
+  expect(sync.resolveOrCreateSession(heartbeatKey)).toBe(null);
+  expect(createSessionMapping).not.toHaveBeenCalled();
+  // 同会话的**正主键**不受影响：仍走原路径（这里解析不到映射 → createSession 抛错
+  // 证明走到了新建分支，即没有被误伤）。
+  expect(() => sync.resolveOrCreateSession(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toThrow('createSession must not be called for heartbeat wake keys');
+});
+
+test('channel sync removes legacy heartbeat sessions and broadcasts on construction', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const deleteSession = vi.fn();
+  const deleteMappingByCowork = vi.fn();
+  const notifySessionsRemoved = vi.fn();
+  const realMapping = {
+    imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}`,
+    platform: 'weixin',
+    coworkSessionId: 'cowork-real',
+    agentId: 'main',
+    openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+  const heartbeatMapping = {
+    // 2026-11-19 现场落库原样：conversationId 尾部带 :heartbeat。
+    imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+    platform: 'weixin',
+    coworkSessionId: 'cowork-heartbeat-junk',
+    agentId: 'main',
+    openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+    createdAt: 1,
+    lastActiveAt: 2,
+  };
+  new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession: () => {
+        throw new Error('createSession should not be called');
+      },
+      deleteSession,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      listSessionMappings: () => [heartbeatMapping, realMapping],
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      deleteSessionMappingByCoworkSessionId: deleteMappingByCowork,
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    notifySessionsRemoved,
+  });
+
+  // 假会话双腿删除 + 广播；真实会话一根汗毛不动。
+  expect(deleteSession).toHaveBeenCalledWith('cowork-heartbeat-junk');
+  expect(deleteMappingByCowork).toHaveBeenCalledWith('cowork-heartbeat-junk');
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['cowork-heartbeat-junk']);
 });
