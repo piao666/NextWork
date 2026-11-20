@@ -24,6 +24,7 @@ import {
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
+  getToolStepDisplay,
   isActivityConsolidatedItem,
   isCronThinkingRestatementSegment,
   isScheduledTaskTurn,
@@ -1107,4 +1108,29 @@ test('isScheduledTaskTurn: only cron wake messages open the gate, plain turns do
   };
   expect(isScheduledTaskTurn(plainTurn)).toBe(false);
   expect(isScheduledTaskTurn({ id: 't3', userMessage: null, assistantItems: [] })).toBe(false);
+});
+
+// 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，
+// 文件名整段丢了。两个入口（文件工具取 basename、shell 命令抽路径）都要挡住残片，
+// 挡住之后退回泛化文案，而不是把半个符号当文件名显示。
+test('tool activity text never shows a punctuation-only target fragment', () => {
+  // 文件工具：basename 剥完只剩开括号 → 退回「相关内容」。
+  expect(getToolActivityText('read', { path: '/Users/x/project/（' }, 'completed'))
+    .toBe('查看 相关内容');
+  // shell：引号里是中文括号开头的残片 → 不当目标。
+  expect(getToolActivityText('exec', { command: 'cat "（"' }, 'completed'))
+    .toBe('查看 相关内容');
+  // 展开态步骤行摘要同样不留残片。
+  expect(getToolStepDisplay('read', { file_path: '/Users/x/project/（' }).summary).toBeNull();
+});
+
+test('bracket stripping never rewrites a real filename', () => {
+  // 成对括号是文件名本身的一部分，必须原样保留——改写文件名比显示半个括号更糟。
+  expect(getToolActivityText('read', { path: '/(2026) 年度报告.pdf' }, 'completed'))
+    .toBe('查看 (2026) 年度报告.pdf');
+  expect(getToolActivityText('read', { path: '/(扫描件) 合同.pdf' }, 'completed'))
+    .toBe('查看 (扫描件) 合同.pdf');
+  // 包裹用的引号才是噪声。
+  expect(getToolActivityText('exec', { command: 'cat "报告.pdf"' }, 'completed'))
+    .toBe('查看 报告.pdf');
 });

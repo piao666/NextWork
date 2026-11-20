@@ -134,7 +134,7 @@ const getToolTargetBasename = (input?: Record<string, unknown>): string | null =
     'target_file',
     'targetFile',
   ]);
-  return path ? getFileBasename(path) : null;
+  return path ? normalizeTargetName(getFileBasename(path)) : null;
 };
 
 const getCommandActivityKey = (command: string): string => {
@@ -155,17 +155,63 @@ const getCommandActivityKey = (command: string): string => {
 
 type SemanticStepKind = 'analyze' | 'create' | 'fetch' | 'view' | 'edit' | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
 
+/**
+ * 目标名里至少得有一个「像名字」的字符（字母 / 数字 / 汉字）。命令里抠出来的
+ * 候选常常是 `（`、`）`、`--flag`、纯标点这类残片——照原样塞进「查看 {target}」
+ * 就变成用户看到的「查看（」那种半截括号（2026-11-20 测试包实锤）。宁可退回
+ * 泛化文案，也不显示一段看不懂的符号。
+ */
+const hasMeaningfulTargetChar = (value: string): boolean => /[\p{L}\p{N}]/u.test(value);
+
+/**
+ * 剥掉挂在文件名两端、其实不属于文件名的括号 / 引号噪声（`"report.md"`、
+ * `【附件】x.pdf` 这类）。但**成对**的开闭括号不算噪声：「(2026) 年度报告.pdf」
+ * 里那对括号是名字本身，削掉就把文件名改写了。
+ */
+const TARGET_BRACKET_PAIRS: Record<string, string> = {
+  '（': '）',
+  '(': ')',
+  '【': '】',
+  '[': ']',
+  '「': '」',
+  '『': '』',
+  '《': '》',
+  '〈': '〉',
+};
+
+const stripTargetWrapping = (value: string): string => {
+  const trimmed = value.replace(/^[\s"'`]+/u, '').replace(/[\s"'`]+$/u, '');
+  const opener = trimmed[0];
+  const closer = opener ? TARGET_BRACKET_PAIRS[opener] : undefined;
+  // 首字符是开括号、且后面还有配对的闭括号 —— 括号是名字的一部分，整串原样保留。
+  if (closer && trimmed.indexOf(closer, 1) > 0) return trimmed;
+  return trimmed
+    .replace(/^[\s"'`（(【\[「『《〈<]+/u, '')
+    .replace(/[\s"'`）)】\]」』》〉>]+$/u, '');
+};
+
+/** 目标名统一出口：先剥包裹噪声，再判定「是否还像个名字」。 */
+const normalizeTargetName = (value: string | null | undefined): string | null => {
+  if (!value) return null;
+  const stripped = stripTargetWrapping(value);
+  return hasMeaningfulTargetChar(stripped) ? stripped : null;
+};
+
 const getSemanticStepText = (
   kind: SemanticStepKind,
   target: string | null,
   state: 'running' | 'completed' | 'failed',
 ): string => {
   const suffix = state === 'running' ? 'Running' : state === 'failed' ? 'Failed' : 'Completed';
-  if (kind === 'task' && !target) {
+  // 上游 target 抽取可能给出「（」这种残片，这里再兜一道：不像名字就当没有 target。
+  const safeTarget = normalizeTargetName(target);
+  if (kind === 'task' && !safeTarget) {
     return i18nService.t(`coworkActivityStepTaskGeneric${suffix}`);
   }
+  // 用函数形态替换：字符串形态会把 target 里的 `$&`/`$'` 当成替换模式展开，
+  // 模型给出的文件名里真出现过 `$` 组合。
   return i18nService.t(`coworkActivityStep${kind.charAt(0).toUpperCase()}${kind.slice(1)}${suffix}`)
-    .replace('{target}', target ?? i18nService.t('coworkActivityStepTarget'));
+    .replace('{target}', () => safeTarget ?? i18nService.t('coworkActivityStepTarget'));
 };
 
 const getSafeCommandTarget = (command: string): string | null => {
@@ -191,7 +237,11 @@ const getSafeCommandTargets = (command: string): string[] => {
     .filter(token => !/[*?]/.test(token) && !token.includes('>') && !token.includes('<'))
     .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
     .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
-    .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
+    // 去掉路径分隔符之后必须还像个人名/文件名：``（`、`）`、`--` 这类残片一律丢
+    //（2026-11-20 测试包：「查看（」那种只剩半截括号的行就是这么来的）。
+    .map(token => normalizeTargetName(getFileBasename(token.replace(/[;,)]$/, ''))))
+    .filter((token): token is string => Boolean(token))
+    .map(token => truncatePreview(token, 64));
   return [...new Set(candidates)];
 };
 
@@ -2632,6 +2682,9 @@ export const getToolStepDisplay = (
       summary = getFileBasename(summary);
     }
     summary = truncatePreview(summary.split('\n')[0].trim(), 96);
+    // 展开态步骤行同一条口径：抠出来的如果不剩名字（只剩「（」这类残片），
+    // 干脆不挂摘要，别把半截符号当文件名显示。
+    summary = normalizeTargetName(summary);
   }
   return { name, summary: summary ?? null };
 };
