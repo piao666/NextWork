@@ -505,19 +505,28 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         {showConsecutiveWarning && (
           <div className="mt-2 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
             {/* [2026-11-16] ≥3 = 已进入 Auto 兜底（自动换模型重试中，6 次后自动关闭），
-                换成该机制的文案并带 N/6 计数；1-2 次仍是原来的「查看失败原因」。 */}
-            {task.state.consecutiveErrors >= AUTO_FALLBACK_ERROR_THRESHOLD
-              ? i18nService
-                .t('scheduledTasksAutoFallbackHint')
+                换成该机制的文案并带 N/6 计数；1-2 次仍是原来的「查看失败原因」。
+                [2026-11-20 用户反馈] 剩余次数为 0（已到 6 次）时「再失败 0 次将自动
+                关闭任务」读不通，换不带计数的那句。 */}
+            {(() => {
+              const consecutiveErrors = task.state.consecutiveErrors;
+              if (consecutiveErrors < AUTO_FALLBACK_ERROR_THRESHOLD) {
+                return i18nService
+                  .t('scheduledTasksConsecutiveErrorsHint')
+                  .replace('{count}', String(consecutiveErrors));
+              }
+              const remaining = Math.max(
+                0,
+                AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS - consecutiveErrors,
+              );
+              return i18nService
+                .t(remaining > 0 ? 'scheduledTasksAutoFallbackHint' : 'scheduledTasksAutoFallbackHintLast')
                 // split/join 全替换：hint 文案里 {count}/{max} 各出现多次，单个
                 // replace 只换第一处（2026-11-16 现场截图：黄条里漏 {count}/{max}）。
-                .split('{count}').join(String(task.state.consecutiveErrors))
+                .split('{count}').join(String(consecutiveErrors))
                 .split('{max}').join(String(AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS))
-                .split('{remaining}')
-                .join(String(Math.max(0, AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS - task.state.consecutiveErrors)))
-              : i18nService
-                .t('scheduledTasksConsecutiveErrorsHint')
-                .replace('{count}', String(task.state.consecutiveErrors))}
+                .split('{remaining}').join(String(remaining));
+            })()}
           </div>
         )}
       </div>

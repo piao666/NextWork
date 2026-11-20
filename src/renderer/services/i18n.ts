@@ -4316,6 +4316,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksAutoFallbackBadge: '自动重试 {count}/{max}',
     scheduledTasksAutoFallbackBadgeTitle: '连续失败 3 次后已自动换模型重试，成功后自动换回原模型；达到 6 次将自动关闭任务。',
     scheduledTasksAutoFallbackHint: '已连续失败 {count} 次，任务正在自动更换模型重试（{count}/{max}）。运行成功后会自动换回原模型；再失败 {remaining} 次将自动关闭任务。',
+    // [2026-11-20 用户反馈] 剩余次数为 0 时「再失败 0 次将自动关闭任务」读不通，
+    // 换成不带计数的说法（此时本轮失败即触发自动关闭）。
+    scheduledTasksAutoFallbackHintLast: '已连续失败 {count} 次，任务正在自动更换模型重试（{count}/{max}）。运行成功后会自动换回原模型；失败将自动关闭任务。',
     scheduledTasksRunAtTime: '运行于 {time}',
     // [2026-11-18] 触发条件脚本（模型在对话里挂到 job 上的 job.trigger.script）：
     // 条件不满足时整轮跳过、不执行不产出。现场案例：PMO 任务被门死六天显示成功。
@@ -9014,6 +9017,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksAutoFallbackBadge: 'Auto {count}/{max}',
     scheduledTasksAutoFallbackBadgeTitle: 'After 3 consecutive failures this task is retrying with automatically picked models; it switches back once a run succeeds, and turns itself off at 6.',
     scheduledTasksAutoFallbackHint: 'Failed {count} times in a row — the task is now retrying with automatically picked models ({count}/{max}). It switches back to the original model once a run succeeds, and turns itself off after {remaining} more failures.',
+    scheduledTasksAutoFallbackHintLast: 'Failed {count} times in a row — the task is now retrying with automatically picked models ({count}/{max}). It switches back to the original model once a run succeeds, and turns itself off if it fails again.',
     scheduledTasksRunAtTime: 'Ran at {time}',
     scheduledTasksTriggerScriptNotice:
       'This task has a trigger-condition script (created in a chat). When the condition is not met, a due run is skipped: no execution, no output. If the task has not produced anything for a while, remove the trigger condition.',
