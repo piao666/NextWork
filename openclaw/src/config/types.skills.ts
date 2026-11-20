@@ -77,6 +77,8 @@ export type SkillsWorkshopConfig = {
   };
   /** Allow Skill Workshop apply to write through trusted skill symlink targets. */
   allowSymlinkTargetWrites?: boolean;
+  /** 1120：客户端下发的 C 端隐藏技能 key——自进化链路（候选/评分/可写清单）跳过。 */
+  hiddenSkillKeys?: string[];
   /** Whether proposal lifecycle actions need explicit approval. */
   approvalPolicy?: "pending" | "auto";
   /** Maximum pending/quarantined proposals retained per workspace. */

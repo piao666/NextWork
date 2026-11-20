@@ -3786,6 +3786,16 @@ export class OpenClawConfigSync {
               ? coworkConfig.skillWorkshopScanIntervalDays
               : 0,
           },
+          // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进自进化链路——客户端展示层
+          // （市场/已安装/弹层/工坊）早已用 isHiddenCSkill 隐藏，这里把同一份名单
+          // 下发引擎：候选门槛（listConfirmedSessionIdsForScope）与软提示评分
+          // （buildShortboardsForWritableSkills）都会跳过它们。名单来源是渲染层
+          // 常量，为免双处漂移，此处硬编码同一集合（改名单两边同步改）。
+          hiddenSkillKeys: [
+            'youdaonote',
+            'youdaonote-llm-wiki',
+            'youdaonote-okf-wiki',
+          ],
         },
       },
       cron: {
