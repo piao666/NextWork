@@ -930,6 +930,21 @@ const AssistantTurnBlock: React.FC<{
   // 另外丢掉「与真因错误卡并存的引擎兜底 assistant 条」：错误一轮只说一次，以
   // settle 落库的真因为准（上面那段注释的修法）。没有真因卡的轮子照旧渲染兜底条
   // ——那种轮里它是唯一的错误信息，不能把话说没。
+  // 被上面那条「让位给真因卡」规则真正剔掉的消息 id —— 错误组的渲染锚点要避开它们
+  //（原因见 turnErrorGroupAnchorId 的注释）。
+  const hiddenEngineFallbackIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!turnHasErrorBearingSystemMessage) return ids;
+    for (const item of consolidatedItems) {
+      if (
+        item.type === 'assistant'
+        && isEngineFailureFallbackText(item.message.content)
+      ) {
+        ids.add(item.message.id);
+      }
+    }
+    return ids;
+  }, [consolidatedItems, turnHasErrorBearingSystemMessage]);
   const renderItems = useMemo(
     () => consolidatedItems.filter((item) => {
       if (
@@ -940,16 +955,36 @@ const AssistantTurnBlock: React.FC<{
         return false;
       }
       if (
-        turnHasErrorBearingSystemMessage
-        && item.type === 'assistant'
-        && isEngineFailureFallbackText(item.message.content)
+        item.type === 'assistant'
+        && hiddenEngineFallbackIds.has(item.message.id)
       ) {
         return false;
       }
       return true;
     }),
-    [consolidatedItems, turnHasErrorBearingSystemMessage],
+    [consolidatedItems, hiddenEngineFallbackIds],
   );
+  // 每一组错误卡片的**渲染锚点**：组内第一条真的会被渲染的消息 id。
+  //
+  // 组内第一条不一定是能渲染的那条：引擎兜底 assistant 条（"The agent run failed
+  // before producing a reply."）与客户端 settle 落库的真因 system 条同属一组，而前者
+  // 在本轮已有真因卡时被整条剔掉（见上面的 hiddenEngineFallbackIds）。两者落库的先后
+  // 顺序**不固定**（2026-11-19 微信镜像 2bd592a8 实证：seq 72 / 87 是 system 在前，
+  // seq 102 / 108 / 112… 是兜底条在前）。旧判据 `itemMessageId !== group.messageIds[0]`
+  // 撞上「兜底条在前」的轮次时，锚点被剔掉 → 整组一张卡都不渲染，用户看到本轮只剩
+  // turn 头「执行失败 · 1s」、报错原因一个字都没有。
+  //
+  // 组内全部被剔掉时回落 messageIds[0]（那种轮里它本来就该照常渲染）。
+  const turnErrorGroupAnchorId = useMemo(() => {
+    const map = new Map<CoworkErrorGroupDisplay, string>();
+    for (const group of turnErrorGroups) {
+      map.set(
+        group,
+        group.messageIds.find(id => !hiddenEngineFallbackIds.has(id)) ?? group.messageIds[0],
+      );
+    }
+    return map;
+  }, [hiddenEngineFallbackIds, turnErrorGroups]);
   // 思考项不参与活动分组：并进组里会被组头收起来，得展开两层才看得到那一段思考，
   // 「每段思考跟在它对应的步骤附近」就没了。它自己成一个 chunk，穿插在组之间。
   // 其余项（工具调用 / 评论 / 正文 / 系统消息）照旧按活动阶段分组、照旧按原顺序渲染。
@@ -1283,11 +1318,15 @@ const AssistantTurnBlock: React.FC<{
     const itemMessageId = 'message' in item && item.message ? item.message.id : null;
     if (itemMessageId && suppressedMessageIds?.has(itemMessageId)) return null;
 
-    // 本轮的报错：组内只在第一条错误消息的位置渲染一张卡片，判词与技术详情取整组收敛的
+    // 本轮的报错：组内只在**锚点**那条的位置渲染一张卡片，判词与技术详情取整组收敛的
     // 结果（`turnErrorGroups`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
     // 消息即使落在 assistant 分支，也并到这张卡片里讲。同 run 的错误并成一组（2026-09-26
     // 拍板）；跨 run（中间隔着成功回复）各归各的组、各出各的卡（2026-11-18，见
     // resolveCoworkErrorGroupDisplaysByRun 的注释）。
+    //
+    // ⚠️ 锚点不能取 messageIds[0]：组首可能是引擎兜底条，而它在「本轮已有真因 system
+    // 条」时被整条剔掉（hiddenEngineFallbackIds），取组首就成了「锚点永远渲染不到」→
+    // 整组零渲染（2026-11-19 微信镜像 2bd592a8 现场）。锚点定义见 turnErrorGroupAnchorId。
     //
     // 「只在对话流里讲」的那条不并组、单独成卡（`!isConversationOnlyError`）：限流重试
     // 额度用尽时，引擎那轮早落过一条 429 错误，两条若并成一组就只剩第一条渲染 —— 这条
@@ -1300,7 +1339,7 @@ const AssistantTurnBlock: React.FC<{
     ) {
       const group = turnErrorGroupByMessageId.get(itemMessageId) ?? null;
       if (group) {
-        if (itemMessageId !== group.messageIds[0]) return null;
+        if (itemMessageId !== turnErrorGroupAnchorId.get(group)) return null;
         const errorCard = renderSystemMessage(item.message);
         return errorCard ? <div key={itemMessageId}>{errorCard}</div> : null;
       }

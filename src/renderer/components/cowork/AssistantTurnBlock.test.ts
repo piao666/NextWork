@@ -733,8 +733,7 @@ test('an engine fallback assistant row yields to the settled system error card i
   expect(html).not.toContain('The agent run failed before producing a reply');
 });
 
-test('the engine fallback assistant row still renders when no settled error card exists', () => {
-  const turn: ConversationTurn = {
+test('the engine fallback assistant row still renders when no settled error card exists', () => {  const turn: ConversationTurn = {
     id: 'turn-fallback-only',
     userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
     assistantItems: [
@@ -755,6 +754,60 @@ test('the engine fallback assistant row still renders when no settled error card
 
   // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+});
+
+// 2026-11-19 微信镜像 2bd592a8 现场（用户原话「这块有时候报错，有时候没报错」）：
+// 同一失败落了两条 —— 引擎兜底 assistant 条 + settle 真因 system 条，但**这次兜底条
+// 排在前面**（诊断包 seq 102/103、105/106、112/113…；而 seq 72/87 那两轮是 system
+// 在前）。旧判据「组内只在 messageIds[0] 位置出卡」把锚点钉在兜底条上，而兜底条在
+// 本轮已有真因卡时被整条剔掉 → 整组零渲染：turn 头写「执行失败 · 1s」，报错原因
+// 一个字都看不到。锚点改成「组内第一条真的会渲染的消息」后两种落库顺序都能出卡。
+test.each([
+  ['fallback first (engine row landed before the settled error)', true],
+  ['system first (settled error landed before the engine row)', false],
+])('%s — the settled balance card renders whichever order the two rows were stored in', (_label, fallbackFirst) => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const fallbackItem = {
+    type: 'assistant' as const,
+    message: {
+      id: 'assistant-fallback',
+      type: 'assistant' as const,
+      content: 'The agent run failed before producing a reply.',
+      timestamp: fallbackFirst ? 1100 : 3000,
+      metadata: { isStreaming: false, isFinal: true },
+    },
+  };
+  const systemItem = {
+    type: 'system' as const,
+    message: {
+      id: 'system-balance',
+      type: 'system' as const,
+      content: balanceCopy,
+      timestamp: fallbackFirst ? 3000 : 2000,
+      metadata: {
+        error: balanceCopy,
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+        cronJobId: 'job-1',
+      },
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-dual-error-order',
+    userMessage: { id: 'user-1', type: 'user', content: '每次分享一首流行歌曲给我', timestamp: 1000 },
+    assistantItems: fallbackFirst ? [fallbackItem, systemItem] : [systemItem, fallbackItem],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  // 真因卡必须在：余额横幅 + 充值指引。
+  expect(html).toContain(balanceCopy);
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+  // 兜底条不抢话（同一失败不两说）。
+  expect(html).not.toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+  expect(html).not.toContain('The agent run failed before producing a reply');
 });
 
 // 2026-11-19 用户拍板：工具调用前的过渡正文（preamble）并入紧邻的「深度思考」折叠块。
