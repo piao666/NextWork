@@ -207,7 +207,7 @@ import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from 
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
-import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
+import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
@@ -505,6 +505,7 @@ import {
 import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
+import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -20394,6 +20395,33 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+
+    // [PrefCarry] 1120：跨 profile 更新的外观偏好携带。现场：dev（深色）→
+    // 安装 2.0.0 test 渠道包 → APP_PROFILE 随安装器签名切成 test → userData
+    // 换成 NextWorkTest 旧目录 → 主题「被重置」。深色值在旧库里完好，这里
+    // 从 handoff 标记指向的旧 profile 库携带 theme/themeId/language/字号到
+    // 当前库（只带≠出厂默认的值，防止默认值反向覆盖）。必须早于窗口创建：
+    // getInitialTheme 的 ?theme= 首帧注入与窗口底色都读 app_config。
+    try {
+      const carryoverResult = applyUpdateProfilePrefCarryover({
+        currentProfile: APP_PROFILE,
+        userDataPath: app.getPath('userData'),
+        appDataRoot: path.dirname(app.getPath('userData')),
+        siblingAppNames: ALL_APP_NAMES,
+        dbFilename: DB_FILENAME,
+        readAppConfig: () => store?.get<Record<string, unknown>>('app_config'),
+        writeAppConfig: next => { store?.set('app_config', next); },
+      });
+      if (carryoverResult && carryoverResult.carriedKeys.length > 0) {
+        console.log(
+          `[Main] initApp: pref carryover applied from profile ${carryoverResult.sourceProfile}: `
+          + carryoverResult.carriedKeys.join(', '),
+        );
+      }
+    } catch (prefCarryError) {
+      // 携带是纯增益：失败绝不能挡启动。
+      console.warn('[Main] initApp: update profile pref carryover failed:', prefCarryError);
+    }
 
     // [2026-11-11] 重进后的「重启打断」报错提速：引擎冷启动前直读 state 库预判。
     // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库

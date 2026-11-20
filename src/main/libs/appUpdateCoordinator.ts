@@ -48,6 +48,7 @@ import {
   getUpdateCheckUrl,
 } from './endpoints';
 import { getKeyfromAttribution } from './keyfromAttribution';
+import { writeProfileHandoffMarker } from './updateProfilePrefCarryover';
 
 type ChangeLogLang = {
   title?: string;
@@ -513,6 +514,12 @@ export class AppUpdateCoordinator {
           ?? this.resolveCurrentVersion(),
       });
     }
+
+    // [PrefCarry] 1120：跨 profile 更新的外观偏好携带。安装器启动前在当前
+    // userData 落 handoff 标记（记录来源 profile）。新版本若换了 profile
+    // （如 dev → test 渠道包），启动时凭它从旧库携带 theme/language/字号；
+    // 同 profile 更新则启动时直接清掉。best-effort，失败不阻塞安装。
+    writeProfileHandoffMarker(app.getPath('userData'), APP_PROFILE);
 
     try {
       await installUpdate(filePath, {

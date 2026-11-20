@@ -23,6 +23,53 @@ type ChangePayload<T = unknown> = {
 const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
 
+/**
+ * 主题重置取证（2026-11-20，用户报障「更新后深色主题被重置」）：
+ * 所有 app_config 写入（渲染端 store:set IPC、企业配置同步、端点 testMode
+ * 重置等）最终都汇到 SqliteStore.set。theme / themeId 字段一旦发生值迁移
+ * 就落一条带主进程侧调用栈的日志。主进程写入方（enterpriseConfigSync 等）
+ * 的来源直接可读；渲染端写入方配合 renderer/services/store.ts 的
+ * app_config write 日志按时间戳对账即可还原完整链路。
+ * 只在字段真正变化时打，稳态零噪音。
+ */
+const logAppConfigThemeTransition = (key: string, oldValue: unknown, value: unknown): void => {
+  if (key !== 'app_config' || !value || typeof value !== 'object') return;
+  const previous = (oldValue && typeof oldValue === 'object' ? oldValue : {}) as {
+    theme?: unknown;
+    themeId?: unknown;
+  };
+  const next = value as { theme?: unknown; themeId?: unknown };
+  if (previous.theme === next.theme && previous.themeId === next.themeId) return;
+  const caller = (new Error().stack ?? '')
+    .split('\n')
+    .slice(2, 6)
+    .map(line => line.trim())
+    .join(' <- ');
+  console.log(
+    `[ThemeDiag] app_config theme transition: theme ${String(previous.theme ?? '(absent)')} -> ${String(next.theme ?? '(absent)')}, `
+    + `themeId ${String(previous.themeId ?? '(absent)')} -> ${String(next.themeId ?? '(absent)')}, `
+    + `caller=${caller}`,
+  );
+};
+
+/**
+ * 主题重置取证（2026-11-20）：启动时 kv 表里 app_config 是否在场。
+ * 若「更新后主题重置」的现场日志里 appConfigPresent=false，即坐实嫌疑①
+ * （sqlite 损坏 → 恢复失败 → 重建 → kv 清零 → 配置回默认），而不是被某次
+ * 写入洗掉（那种情况会被上面的 transition 日志抓住）。
+ */
+const logKvStartupDiagnostics = (db: Database.Database, dbPath: string): void => {
+  try {
+    const rowCount = (db.prepare('SELECT COUNT(*) AS count FROM kv').get() as { count: number }).count;
+    const hasAppConfig = db.prepare("SELECT 1 FROM kv WHERE key = 'app_config'").get() !== undefined;
+    console.log(
+      `[ThemeDiag] sqlite kv startup: rows=${rowCount}, appConfigPresent=${hasAppConfig}, db=${dbPath}`,
+    );
+  } catch (error) {
+    console.warn('[ThemeDiag] failed to inspect kv table at startup:', error);
+  }
+};
+
 export class SqliteStore {
   private db: Database.Database;
   private dbPath: string;
@@ -76,6 +123,7 @@ export class SqliteStore {
 
     const store = new SqliteStore(db, dbPath);
     store.initializeTables(basePath);
+    logKvStartupDiagnostics(db, dbPath);
     return store;
   }
 
@@ -940,6 +988,7 @@ export class SqliteStore {
 
   set<T = unknown>(key: string, value: T): void {
     const oldValue = this.get<T>(key);
+    logAppConfigThemeTransition(key, oldValue, value);
     const now = Date.now();
     this.db
       .prepare(
