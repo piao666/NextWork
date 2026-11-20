@@ -75,6 +75,41 @@ test.each([
   expect(html).not.toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
 });
 
+// 2026-11-20 三次拍板收口（用户原话「根据这块的文案给我找这个组件调用不要新造」）：
+// 定时任务落库的余额报错（主进程 cron 失败出口带 metadata.cronJobId）在历史轮
+// **直接用既有的 CreditQuotaExhaustedBanner**——与普通对话完全一致，不做特殊
+// 分支。当天首版闸（cron 落库不渲染）、二版灰字行均已撤掉；最新轮由输入框上方
+// 的 warning 接管（标题同为原文）。此用例钉住「cron 与普通对话一视同仁」，
+// 防止特殊分支再被加回来。
+test.each([
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+  CoworkErrorI18nKey.InsufficientBalance,
+])('cron-origin %s renders the existing balance banner, same as ordinary conversations', errorKey => {
+  const systemMessage: CoworkMessage = {
+    id: 'cron-payment-error',
+    type: 'system',
+    content: errorKey,
+    timestamp: 1,
+    metadata: {
+      isError: true,
+      errorKey,
+      error: '当前余额不足，请企业管理员充值后继续使用',
+      cronJobId: 'job-1120',
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'cron-payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 横幅卡的标题 + 副标题都在（组件原样，无 cron 特殊形态）。
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerTitle'));
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+});
+
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
 // 思考内容直接输出出来了」），箭头常驻可见 —— 所以这里断言正文不外露、箭头在。
 test.each(['', '正在分析问题'])('keeps a single collapsed deep thinking header when streaming content exists (%j)', (content) => {

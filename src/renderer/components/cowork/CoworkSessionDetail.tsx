@@ -5027,6 +5027,12 @@ if (isAgentBrowserPreviewTabOpen) {
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
+  // 2026-11-20 二次拍板（用户原话「如果定时任务报错是最新的发出，那么走 warning 组件
+  // 展示；如果不是最新的，文本形式展示」）→ 三次拍板收口：最新轮照旧走 warning
+  // （标题就是 activeError.title，那句「当前余额不足，请企业管理员充值后继续使用」，
+  // 不换中性话、不新造文案）；历史轮在消息流里直接渲染**既有的
+  // CreditQuotaExhaustedBanner**（见 AssistantTurnBlock 余额横幅分支的注释）。首版闸
+  // （cron 落库整块隐藏）已撤掉。运行历史弹窗 / 任务列表照旧。
   // 只要当前这条活动错误是超限形状，就把这次超限记下来 —— 后面同一轮的失败顶上来的
   // 时候，靠这份快照把形态钉回去（判据与理由见 stickyOutputLimit 的说明）。
   // 用**压制后**的 activeError 而不是原始 resolved：用户处置过的超限本来就不该再粘。
@@ -7334,6 +7340,12 @@ if (isAgentBrowserPreviewTabOpen) {
             />
           ) : activeError && !outputLimitPromptMode ? (
             <CoworkModelErrorNotice
+              // 2026-11-20 三次拍板（用户原话「我们不是有余额不足请联系管理员的报错
+              // 信息么？为啥不显示那个你要新发明？」）：定时任务会话里的余额族报错照常
+              // 出 warning，标题**直接用 activeError.title** —— 它本来就是那句「当前
+              // 余额不足，请企业管理员充值后继续使用」，不换中性话、不新造文案。
+              // 之前 hideCronQuotaErrorBar 首版闸（整块隐藏）已按二次拍板撤掉。
+              // 这条 warning 的「最新轮」形态对普通对话与 cron 会话一视同仁。
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}

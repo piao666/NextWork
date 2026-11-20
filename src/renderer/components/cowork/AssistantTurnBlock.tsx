@@ -1190,6 +1190,12 @@ const AssistantTurnBlock: React.FC<{
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
     if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
+      // 2026-11-20 三次拍板收口：定时任务会话里余额族报错**直接用既有的
+      // CreditQuotaExhaustedBanner 组件**（用户原话「根据这块的文案给我找这个组件
+      // 调用不要新造」——标题 + 「如需继续使用，请联系企业管理员充值。」副标题 +
+      // 异常图标那张卡），cron 与普通对话一视同仁，不做任何特殊分支。首版闸
+      // （cron 落库不渲染）与中间版的灰字行都已撤掉。最新轮由输入框上方的
+      // warning 接管（标题同为原文）；运行历史弹窗 / 任务列表照旧显示真因。
       return <CreditQuotaExhaustedBanner isPostpaid={isPostpaid} />;
     }
     const displayContent = groupError
