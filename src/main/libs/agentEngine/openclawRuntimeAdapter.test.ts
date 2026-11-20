@@ -9235,6 +9235,97 @@ test('cron run keeps its takeoff session after the delivery target changes mid-r
   }
 });
 
+// 2026-11-19 微信 2bd592a8 现场回归（16:29:20 误结算）：模型在用户 IM 轮（「你干
+// 嘛呢」，run e23acd35，16:26:59 起跑到 16:31:35）里用 exec 手动触发了一次同 job
+// 的 cron 试跑（run 36d5c362，归属到同一 IM 会话）。试跑 finished 把整个会话置成
+// completed —— 界面当场盖「已完成 · 1m59s」，而用户轮还要再跑两分半、回复 16:31:35
+// 才生成。判据 = active turn 的身份（cacheKey 同款比法），不是 runId 排除 —— 嵌套
+// run 的 runId 会被 bindRunIdToTurn 并进用户轮的 knownRunIds，排不掉。
+test('a finished cron run must not settle a session whose active turn is a user IM turn', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+    isChannelSessionKey: vi.fn(() => false),
+  } as never;
+  adapter.syncSessionHistoryFromGateway = vi.fn(async () => {});
+
+  // 用户 IM 轮在飞 —— 与现场 e23acd35 同形态（openclaw-weixin 会话键）。
+  adapter.activeTurns.set(
+    session.id,
+    createActiveTurn(
+      session.id,
+      'agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+      'run-e23acd35',
+    ),
+  );
+
+  // 嵌套试跑 finished（status ok）—— 旧口径这条会把会话盖成 completed。
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'ok',
+      jobId: 'job-share',
+      job: { id: 'job-share', sessionTarget: 'isolated', agentId: 'main' },
+      sessionKey: 'agent:main:cron:job-share',
+    },
+  });
+
+  expect(store.getSession(session.id)?.status).toBe('running');
+
+  // 用户轮自己的终态把 turn 收掉之后，同 job 的 finished 才照旧结算。
+  adapter.activeTurns.delete(session.id);
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'ok',
+      jobId: 'job-share',
+      job: { id: 'job-share', sessionTarget: 'isolated', agentId: 'main' },
+      sessionKey: 'agent:main:cron:job-share',
+    },
+  });
+  expect(store.getSession(session.id)?.status).toBe('completed');
+});
+
+// 反向闸：active turn 就是本 job 自己的 cron 轮（带 run 长键 vs finished 的 job 级
+// 短键，cacheKey 必须对得上）—— 照旧结算，不许把「run finished 但 turn 还挂着」
+// 的老行为改丢。
+test('a finished cron run still settles when the active turn is its own cron turn', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+    isChannelSessionKey: vi.fn(() => false),
+  } as never;
+  adapter.syncSessionHistoryFromGateway = vi.fn(async () => {});
+
+  adapter.activeTurns.set(
+    session.id,
+    createActiveTurn(session.id, 'agent:main:cron:job-share:run:run-36d5c362', 'run-36d5c362'),
+  );
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'ok',
+      jobId: 'job-share',
+      job: { id: 'job-share', sessionTarget: 'isolated', agentId: 'main' },
+      sessionKey: 'agent:main:cron:job-share',
+    },
+  });
+
+  expect(store.getSession(session.id)?.status).toBe('completed');
+});
+
 // 51a2fb47 现场的另一半：投递改向后，旧会话不再是任何轮询行的解析目标，sweep 的
 // 丢终态路径永远走不到它 —— finished 事件一旦丢失，它就永挂「执行中」。兜底 =
 // job 级钉过期（cronRunInFlightMaxAgeMs 同口径）时 freshCronRunOwnerForJob 替钉

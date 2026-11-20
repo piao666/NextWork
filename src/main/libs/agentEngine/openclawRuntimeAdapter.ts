@@ -14875,7 +14875,10 @@ this.logAssistantModelLabel(
    *   - 其它失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条
    *     渲染），然后 return（不再走下面的 completed 分支）；
    *   - 其它 → 仅当会话当前是 `running` 才置 `completed`，否则原样不动
-   *     （避免把后来者的状态结算掉）。
+   *     （避免把后来者的状态结算掉）。2026-11-20 再加一道闸：会话上挂着
+   *     **别的来源**的 active turn（用户 IM 轮、别的会话键的轮）时同样不动 ——
+   *     嵌套 cron run（模型 exec 手动试跑）曾把还在飞的用户轮盖成「已完成」
+   *     （2026-11-19 微信 2bd592a8，判据见函数内注释）。
    */
   private markCronSessionFinished(payload: unknown): void {
     if (!this.channelSessionSync) return;
@@ -14990,6 +14993,40 @@ this.logAssistantModelLabel(
         + `Status ${session.status}.`,
       );
       return;
+    }
+
+    // 2026-11-19 微信 2bd592a8 实机（16:29:20 误结算）：用户 IM 轮还在飞
+    //（「你干嘛呢」run e23acd35，16:26:59 起跑到 16:31:35），模型在回答过程中用
+    // exec 手动触发了一次「歌曲分享」试跑（run 36d5c362，同样归属到这个 IM 会话）。
+    // 试跑 90 秒后 finished，这条路径把整个会话置成 completed —— 界面当场盖上
+    //「已完成 · 1m59s」，用户轮还要再跑两分半、回复 16:31:35 才生成。用户判词
+    //「显示已完成，一大堆思考过程，结果没有输出结果」。
+    //
+    // 判据：会话当前 active turn 的**身份**，不是在飞 run 计数 —— 嵌套 cron run 的
+    // runId 会被 bindRunIdToTurn 并进用户轮的 knownRunIds（引擎把它的 agent 事件
+    // 报给同一个 IM 会话），按 runId 排除排不掉。也不能比 sessionKey 相等：本函数
+    // 手上的 key 常是 job 级短键（cron:<jobId>），turn 的 key 是带 run 的长键，两种
+    // 写法对不上 —— 与 settleCronTurnForRun 同一套 cacheKey 比法（那里 2026-10-10
+    // 第一版就是比 sessionKey 相等写错的，前科见其注释）。
+    //
+    // 用户轮 / 别的来源的轮在飞 → 不结算，维持 running，等那一轮自己的终态收口。
+    // 本 job 的 cron 轮在飞 → 照旧结算（「run finished 但 turn 还挂着」的老口径）。
+    const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn) {
+      const turnCronKey = parseOpenClawCronSessionKey(activeTurn.sessionKey);
+      const runCronKey = parseOpenClawCronSessionKey(sessionKey);
+      const turnBelongsToThisJob = Boolean(
+        turnCronKey && runCronKey && turnCronKey.cacheKey === runCronKey.cacheKey,
+      );
+      if (!turnBelongsToThisJob) {
+        console.warn(
+          '[CronRunStatus] cron run finished but an another-origin turn is still in flight '
+          + '— leaving the session running for that turn to settle it. '
+          + `Session ${sessionId}. SessionKey ${sessionKey}. `
+          + `Active turn runId ${activeTurn.runId}, sessionKey ${activeTurn.sessionKey}.`,
+        );
+        return;
+      }
     }
 
     this.store.updateSession(sessionId, { status: 'completed' });
