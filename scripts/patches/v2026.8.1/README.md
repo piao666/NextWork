@@ -2631,3 +2631,11 @@ cron tick 到点 → 候选收集（A 原有：时间窗口/批次/翻页/游标
 tsc 我的 4 文件 0 错误。
 
 **生效条件**：需重建 runtime 并重启。
+
+### 追加（1120 冷启动删除）
+
+单一链路 patch 追加一段：删除冷启动兜底（isSkillEvolutionTriggered 收成纯
+confirmed ≥3 判定，SKILL_COLD_START_USE_COUNT_THRESHOLD 常量与 use_count
+回退分支一并删除）。依据：1120 算法拍板单一链路时未确认保留该兜底，且 read
+口径与「真正应用」判定冲突。测试 directed-review-cron 用例同步适配
+（use_count 高但零 confirmed 不再触发）30 passed。

@@ -162,7 +162,7 @@ describe("listSkillConfirmedSessions", () => {
 });
 
 describe("listSkillEvolutionCandidates", () => {
-  it("只返回达标的技能，confirmed 口径排在冷启动前", () => {
+  it("只返回 confirmed 达标的技能（1120 单一链路：冷启动兜底已删）", () => {
     const confirmedSkill = testState.path("skills", "confirmed-one", "SKILL.md");
     const coldSkill = testState.path("skills", "cold-one", "SKILL.md");
     const belowThreshold = testState.path("skills", "below", "SKILL.md");
@@ -170,6 +170,7 @@ describe("listSkillEvolutionCandidates", () => {
     for (const sessionId of ["s1", "s2", "s3"]) {
       seedSession({ skillFile: confirmedSkill, sessionId, appliedStatus: "confirmed" });
     }
+    // use_count 高但零 confirmed（读过未应用）——单一链路口径下不触发。
     seedUsageCount(coldSkill, 6);
     seedSession({ skillFile: belowThreshold, sessionId: "s1", appliedStatus: "read-only" });
     seedUsageCount(belowThreshold, 1);
@@ -179,9 +180,8 @@ describe("listSkillEvolutionCandidates", () => {
       config: { agents: { defaults: {} } } as never,
       env: testState.env,
     });
-    expect(candidates.map((candidate) => candidate.skillFile)).toEqual([confirmedSkill, coldSkill]);
+    expect(candidates.map((candidate) => candidate.skillFile)).toEqual([confirmedSkill]);
     expect(candidates[0]?.basis).toBe("confirmed");
-    expect(candidates[1]?.basis).toBe("cold-start");
   });
 
   it("没有任何明细时返回空", () => {
