@@ -11,6 +11,7 @@ import {
   getNodeSqliteKysely,
 } from "../../infra/kysely-sync.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import { readConfigMachineState } from "../../state/config-machine-state.js";
 import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
@@ -467,6 +468,54 @@ export function listTrackedSkillFiles(options: OpenClawStateDatabaseOptions = {}
   // 路径）。与工坊三道闸（加密分支 98de72b23）同一口径：usage 落库本身照常
   // （不算错误），只是进化链路枚举候选时跳过。
   return [...files].filter((skillFile) => !isEncryptedSkillFileSync(skillFile));
+}
+
+/**
+ * 2026-11-20（单一链路）：历史扫描候选的 confirmed 门槛（算法口径「把上月的
+ * 暴力计数换成新判定条件」）。反查哪些技能的 confirmed 会话数（族去重）达标，
+ * 返回这些**过杆技能的 confirmed 会话标识集**（sessionId ∪ session_key 两种形态，
+ * 候选侧两种键都比对）——只有过杆技能的证据会话才进审阅池。
+ * 返回 null = 明细表缺失（老库），调用方按「无候选」处理。
+ */
+export function listConfirmedSessionIdsForScope(
+  params: { config?: OpenClawConfig; agentId: string; env?: NodeJS.ProcessEnv },
+): ReadonlySet<string> | null {
+  const options = params.env ? { env: params.env } : {};
+  const { database, kysely } = curatorDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return null;
+  }
+  // 第一步：找过杆技能（confirmed 会话数按族去重 ≥ 阈值）。
+  const triggered = new Set<string>();
+  const tracked = listTrackedSkillFiles(options);
+  for (const skillFile of tracked) {
+    const verdict = isSkillEvolutionTriggered({ skillFile }, options);
+    if (verdict.triggered && verdict.basis === "confirmed") {
+      triggered.add(canonicalizePath(path.resolve(skillFile)));
+    }
+  }
+  if (triggered.size === 0) {
+    return new Set();
+  }
+  // 第二步：过杆技能的 confirmed 会话 → 两种键形态的集合。
+  const rows = executeSqliteQuerySync(
+    database.db,
+    kysely
+      .selectFrom("skill_usage_sessions")
+      .select(["skill_file", "session_id", "session_key"])
+      .where("applied_status", "=", "confirmed"),
+  ).rows;
+  const sessionIds = new Set<string>();
+  for (const row of rows) {
+    if (!triggered.has(canonicalizePath(path.resolve(row.skill_file)))) {
+      continue;
+    }
+    const sessionId = row.session_id?.trim();
+    if (sessionId) sessionIds.add(sessionId);
+    const sessionKey = row.session_key?.trim();
+    if (sessionKey) sessionIds.add(sessionKey);
+  }
+  return sessionIds;
 }
 
 /** 定向回溯的触发门槛（算法 §4.1）：>= 3 个不同 confirmed 会话。 */

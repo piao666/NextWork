@@ -113,6 +113,9 @@ const RETAINED_PATCHES = [
   // 2026-11-19（用户拍板：未安装的技能不属于自进化）：进化链路对 create 型
   // 提案（目标从未落盘）不 revise——工具层硬闸 + prompt 边界 + S3/S5 候选过滤。
   'openclaw-skill-evolution-uninstalled-target-gate.patch',
+  // 2026-11-20（算法拍板：单一链路）：上月 A 的窗口/批次/翻页/游标/审阅全保留，
+  // 候选门槛从 read 暴力计数换成 confirmed ≥3；撤掉管线 B 的独立触发。
+  'openclaw-skill-evolution-single-pipeline-gate.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',

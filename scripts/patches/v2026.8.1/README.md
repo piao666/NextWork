@@ -2599,3 +2599,35 @@ revise 且提案保持 pending / 手动 revise 不受影响）28 passed；S3/S5/
 回归 15 passed；service.test 2 失败 = 1118 既存红基线；tsc 我的 5 文件 0 错误。
 
 **生效条件**：需重建 runtime 并重启应用。
+
+## 自进化单一链路：A 框架全保留 + confirmed 门槛换暴力计数（1120 算法拍板）
+
+**patch 名**：`openclaw-skill-evolution-single-pipeline-gate.patch`（244 行 / 4 文件）。
+
+**算法口径**（1120）：「上个月的那些时间窗口机制都得保留，批次处理之类也是；
+本月的更新只是把上月的暴力计数 5 次改为新的判定条件，定时和时间窗口没变」+
+此前拍板「不要管线 A 和 B，只要一个链路」。
+
+**链路定稿**：
+```
+cron tick 到点 → 候选收集（A 原有：时间窗口/批次/翻页/游标全保留）
+  → 技能门槛：confirmed 会话数（族去重）≥3（新判定，替换 10-31 撤掉的 read 暴力计数）
+  → LLM 审阅官出提案（A 原有）→ 8 维评分门控 Δ<-8（评测闭环，已有）
+```
+
+**修法**：
+- `history-scan-candidates.listHistoryScanCandidates`：候选收集后按
+  `listConfirmedSessionIdsForScope` 过滤——只有过杆技能的 confirmed 会话
+  （sessionId ∪ session_key 双键形态）进审阅池。上月的时间窗口（sinceMs）、
+  older/newer 翻页、游标、批次机制全部原样不动。
+- `curator.listConfirmedSessionIdsForScope`（新）：先找过杆技能
+  （isSkillEvolutionTriggered confirmed 口径），再反查其 confirmed 会话集。
+  明细表缺失返回 null（按无候选处理，不炸扫描）。
+- `history-scan-cron`：撤掉管线 B 的独立触发（`runDirectedReviewsAfterScan`
+  整函数删除）——达标技能的深挖由 A 的审阅官在同一个 run 里看样本完成。
+
+**测试**：curator.test 新增 3 用例（过杆收录双键 / 未达标不收 / 缺表 null）
+22 passed；history-scan-cron/prompt、directed-review-prompt 回归 14 passed；
+tsc 我的 4 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启。

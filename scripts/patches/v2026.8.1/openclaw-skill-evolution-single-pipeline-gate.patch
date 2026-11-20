@@ -1,0 +1,244 @@
+diff --git a/src/skills/workshop/curator.test.ts b/src/skills/workshop/curator.test.ts
+index 857daac8c..59276f682 100644
+--- a/src/skills/workshop/curator.test.ts
++++ b/src/skills/workshop/curator.test.ts
+@@ -17,6 +17,7 @@ import {
+ } from "../../test-utils/openclaw-test-state.js";
+ import {
+   getSkillCuratorStatus,
++  listConfirmedSessionIdsForScope,
+   readSkillConfirmedSessionCount,
+   readSkillUsageByKey,
+   readSkillUsageSessionWindow,
+@@ -645,3 +646,53 @@ describe("confirmed count dedupes by session family (1118 算法口径)", () =>
+     expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+   });
+ });
++
++// ---------------------------------------------------------------------------
++// 2026-11-20（单一链路）：历史扫描候选的 confirmed 门槛——过杆技能的
++// confirmed 会话（两种键形态）才进审阅池；明细表缺失返回 null。
++// ---------------------------------------------------------------------------
++describe("listConfirmedSessionIdsForScope (单一链路候选门槛)", () => {
++  const DAY = 24 * 60 * 60_000;
++
++  function seedConfirmed(skillFile: string, sessionId: string, ts: number, rootSessionId?: string) {
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    ensureSkillUsageSessionsSchema(database.db);
++    database.db
++      .prepare(
++        `INSERT INTO skill_usage_sessions (
++          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
++          applied_status, root_session_id
++        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
++      )
++      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
++  }
++
++  it("过杆技能（confirmed≥3）的会话进集合，两种键形态都收录", () => {
++    const file = testState.path("skills", "gated-skill", "SKILL.md");
++    // 三个 confirmed 会话（族去重后=3 → 达标）。root 各自成族。
++    for (const [i, sid] of ["g1", "g2", "g3"].entries()) {
++      seedConfirmed(file, sid, (10 + i) * DAY, `root-${sid}`);
++    }
++    const ids = listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env });
++    expect(ids).not.toBeNull();
++    expect(ids!.has("g1")).toBe(true);
++    expect(ids!.has("g2")).toBe(true);
++    expect(ids!.has("g3")).toBe(true);
++  });
++
++  it("未达标技能（confirmed<3）的会话不进集合", () => {
++    const file = testState.path("skills", "cold-skill", "SKILL.md");
++    seedConfirmed(file, "c1", 10 * DAY);
++    seedConfirmed(file, "c2", 10 * DAY);
++    const ids = listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env });
++    expect(ids).not.toBeNull();
++    expect(ids!.has("c1")).toBe(false);
++    expect(ids!.has("c2")).toBe(false);
++  });
++
++  it("明细表缺失返回 null（调用方按无候选处理）", () => {
++    const database = openOpenClawStateDatabase({ env: testState.env });
++    database.db.exec("DROP TABLE IF EXISTS skill_usage_sessions");
++    expect(listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env })).toBeNull();
++  });
++});
+diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
+index 8fc5df471..99435b09f 100644
+--- a/src/skills/workshop/curator.ts
++++ b/src/skills/workshop/curator.ts
+@@ -11,6 +11,7 @@ import {
+   getNodeSqliteKysely,
+ } from "../../infra/kysely-sync.js";
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
+ import { readConfigMachineState } from "../../state/config-machine-state.js";
+ import { ensureSkillUsageSessionsSchema } from "../../state/openclaw-state-db-schema-additive.js";
+@@ -469,6 +470,54 @@ export function listTrackedSkillFiles(options: OpenClawStateDatabaseOptions = {}
+   return [...files].filter((skillFile) => !isEncryptedSkillFileSync(skillFile));
+ }
+ 
++/**
++ * 2026-11-20（单一链路）：历史扫描候选的 confirmed 门槛（算法口径「把上月的
++ * 暴力计数换成新判定条件」）。反查哪些技能的 confirmed 会话数（族去重）达标，
++ * 返回这些**过杆技能的 confirmed 会话标识集**（sessionId ∪ session_key 两种形态，
++ * 候选侧两种键都比对）——只有过杆技能的证据会话才进审阅池。
++ * 返回 null = 明细表缺失（老库），调用方按「无候选」处理。
++ */
++export function listConfirmedSessionIdsForScope(
++  params: { config?: OpenClawConfig; agentId: string; env?: NodeJS.ProcessEnv },
++): ReadonlySet<string> | null {
++  const options = params.env ? { env: params.env } : {};
++  const { database, kysely } = curatorDb(options);
++  if (!tableExists(database.db, "skill_usage_sessions")) {
++    return null;
++  }
++  // 第一步：找过杆技能（confirmed 会话数按族去重 ≥ 阈值）。
++  const triggered = new Set<string>();
++  const tracked = listTrackedSkillFiles(options);
++  for (const skillFile of tracked) {
++    const verdict = isSkillEvolutionTriggered({ skillFile }, options);
++    if (verdict.triggered && verdict.basis === "confirmed") {
++      triggered.add(canonicalizePath(path.resolve(skillFile)));
++    }
++  }
++  if (triggered.size === 0) {
++    return new Set();
++  }
++  // 第二步：过杆技能的 confirmed 会话 → 两种键形态的集合。
++  const rows = executeSqliteQuerySync(
++    database.db,
++    kysely
++      .selectFrom("skill_usage_sessions")
++      .select(["skill_file", "session_id", "session_key"])
++      .where("applied_status", "=", "confirmed"),
++  ).rows;
++  const sessionIds = new Set<string>();
++  for (const row of rows) {
++    if (!triggered.has(canonicalizePath(path.resolve(row.skill_file)))) {
++      continue;
++    }
++    const sessionId = row.session_id?.trim();
++    if (sessionId) sessionIds.add(sessionId);
++    const sessionKey = row.session_key?.trim();
++    if (sessionKey) sessionIds.add(sessionKey);
++  }
++  return sessionIds;
++}
++
+ /** 定向回溯的触发门槛（算法 §4.1）：>= 3 个不同 confirmed 会话。 */
+ export const SKILL_CONFIRMED_SESSION_THRESHOLD = 3;
+ 
+diff --git a/src/skills/workshop/history-scan-candidates.ts b/src/skills/workshop/history-scan-candidates.ts
+index ccd5f0ed0..53363ec97 100644
+--- a/src/skills/workshop/history-scan-candidates.ts
++++ b/src/skills/workshop/history-scan-candidates.ts
+@@ -10,6 +10,7 @@ import {
+   compareSkillHistoryScanCandidates,
+   isSkillHistoryScanSessionEligible,
+ } from "./history-scan-candidate-rules.js";
++import { listConfirmedSessionIdsForScope } from "./curator.js";
+ import type {
+   SkillHistoryScanCursor,
+   SkillHistoryScanDirection,
+@@ -214,5 +215,20 @@ export function listHistoryScanCandidates(
+   // 窗口过滤：`sinceMs === undefined` 是首次扫描（全量），否则只看窗口内的会话。
+   const scoped =
+     sinceMs === undefined ? all : all.filter((candidate) => candidate.updatedAtMs >= sinceMs);
+-  return scoped.toSorted(compareSkillHistoryScanCandidates);
++  // 2026-11-20（算法口径：单一链路，本月的更新只是把上月的暴力计数换成新判定
++  // 条件）：候选门槛回到「技能维度过杆」——只有 `skill_usage_sessions` 里
++  // confirmed 会话数（族去重口径）达标的技能，其涉及会话才进审阅池。
++  // 这正是 2026-10-31 被撤掉的「按技能反查会话」的进化版：旧版按 read 口径
++  // 的 use_count 暴力计数，现在按 S1 模型判定的 confirmed。时间窗口、批次、
++  // 翻页、游标全部原样保留（上月的机制不动）。
++  const confirmedSessionIds = listConfirmedSessionIdsForScope(params);
++  if (confirmedSessionIds === null) {
++    // 明细表缺失（老库懒建未发生）= 无人达标 = 本轮无候选可审。
++    return [];
++  }
++  const gated = scoped.filter((candidate) =>
++    confirmedSessionIds.has(candidate.instanceId) ||
++    confirmedSessionIds.has(candidate.sessionKey ?? ""),
++  );
++  return gated.toSorted(compareSkillHistoryScanCandidates);
+ }
+diff --git a/src/skills/workshop/history-scan-cron.ts b/src/skills/workshop/history-scan-cron.ts
+index 6068a2b24..1c80bc525 100644
+--- a/src/skills/workshop/history-scan-cron.ts
++++ b/src/skills/workshop/history-scan-cron.ts
+@@ -6,7 +6,6 @@ import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+ import { canonicalizePath } from "../../agents/utils/paths.js";
+ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+-import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { resolveSkillWorkshopConfig } from "./config.js";
+ import {
+   historyScanStateKey,
+@@ -16,7 +15,6 @@ import {
+ } from "./history-scan-state.js";
+ import { runSkillHistoryScan } from "./history-scan.js";
+ 
+-const log = createSubsystemLogger("skills/workshop");
+ 
+ export async function runSkillHistoryScanForAgent(params: {
+   config: OpenClawConfig;
+@@ -58,50 +56,18 @@ export async function runSkillHistoryScanForAgent(params: {
+       direction,
+       ...(params.env ? { env: params.env } : {}),
+     });
+-    // 2026-11-17 技能自进化 S2→S3：同一次 cron tick 里接着做定向回溯。
+-    // 产品流程图口径是「扫描频率只负责多长时间扫一次」—— 一次 tick 同时驱动
+-    // 「历史扫描找新提案」和「定向回溯改进已确认技能」，共用一个开关与周期。
+-    // 定向回溯失败不改变历史扫描的成功结论（它自己的 error 只进日志/汇总）。
+-    const directed = await runDirectedReviewsAfterScan(params);
+-    const directedSummary =
+-      directed.status === "ok" && directed.reviewed > 0
+-        ? `; directed reviews: ${directed.reviewed}`
+-        : "";
+-    return { status: "ok", summary: `skill history scan completed${directedSummary}` };
++    // 2026-11-20（算法口径：单一链路）：撤掉独立的定向回溯触发（原管线 B）。
++    // 新链路 = 上月 A 的全套机制原样保留（时间窗口/批次/翻页/游标/LLM 审阅
++    // 出提案）+ 候选门槛从旧的 read 暴力计数换成 S1 判定的 confirmed ≥3
++    // （listHistoryScanCandidates 内过滤）。达标技能的深度分析由审阅官在
++    // 同一个审阅 run 里看样本完成，不再另起一条触发链。
++    return { status: "ok", summary: "skill history scan completed" };
+   } catch (error) {
+     const summary = `Skill history scan failed for ${workspaceDir}: ${String(error)}`;
+     return { status: "error", summary, error: summary };
+   }
+ }
+ 
+-/**
+- * 历史扫描之后跑一轮定向回溯。
+- *
+- * 刻意吞掉所有异常：定向回溯是**增量优化**，它失败不该把整轮 cron 判成 error
+- * （那会让用户看到「历史扫描失败」的假报障）。
+- */
+-async function runDirectedReviewsAfterScan(params: {
+-  config: OpenClawConfig;
+-  agentId: string;
+-  env?: NodeJS.ProcessEnv;
+-  abortSignal?: AbortSignal;
+-}): Promise<{ status: "ok" | "skipped"; reviewed: number }> {
+-  try {
+-    const { runSkillDirectedReviewsForAgent } = await import("./directed-review-cron.js");
+-    const result = await runSkillDirectedReviewsForAgent({
+-      config: params.config,
+-      agentId: params.agentId,
+-      ...(params.env ? { env: params.env } : {}),
+-      ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+-    });
+-    return result.status === "ok"
+-      ? { status: "ok", reviewed: result.reviewed }
+-      : { status: "skipped", reviewed: 0 };
+-  } catch (error) {
+-    log.warn(`directed reviews after history scan failed: ${String(error)}`);
+-    return { status: "skipped", reviewed: 0 };
+-  }
+-}
+ 
+ function resolveHistoryScanDirection(params: {
+   config: OpenClawConfig;
