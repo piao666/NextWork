@@ -1,3 +1,4 @@
+import { renderSlidesChartSvg } from './slidesChart';
 import { geometryPath, isLineGeometry } from './slidesGeometry';
 import {
   type Box, type Fill, type Line, type ParagraphView, type RunStyle, type ShapeView, ShapeViewKind, type SlideView, type TableView, type TextView,
@@ -235,6 +236,21 @@ function graphicPlaceholder(label: string): HTMLDivElement {
   return element;
 }
 
+function chartGraphic(shape: ShapeView, options: SlideRenderOptions): HTMLDivElement {
+  if (!shape.chart) return graphicPlaceholder(options.labels.chart);
+  try {
+    const svg = renderSlidesChartSvg(shape.chart, shape.box.w, shape.box.h, options.labels);
+    if (!svg) return graphicPlaceholder(options.labels.chart);
+    const element = document.createElement('div');
+    element.className = 'lobster-slide-chart';
+    element.innerHTML = svg;
+    return element;
+  } catch (error) {
+    console.warn('[SlidesEditor] Could not draw a chart:', error);
+    return graphicPlaceholder(options.labels.chart);
+  }
+}
+
 function pictureLayer(shape: ShapeView, options: SlideRenderOptions): HTMLElement {
   const url = shape.image ? options.image(shape.image.part) : undefined;
   if (!url) return graphicPlaceholder(options.labels.picture);
@@ -331,7 +347,9 @@ function renderShape(shape: ShapeView, options: SlideRenderOptions): HTMLElement
       if (shape.table) element.appendChild(tableElement(shape.table, options.image));
       break;
     case ShapeViewKind.Graphic:
-      element.appendChild(graphicPlaceholder(shape.label === 'chart' ? options.labels.chart : shape.label === 'diagram' ? options.labels.diagram : options.labels.object));
+      element.appendChild(shape.label === 'chart'
+        ? chartGraphic(shape, options)
+        : graphicPlaceholder(shape.label === 'diagram' ? options.labels.diagram : options.labels.object));
       break;
     default: {
       const geometry = geometryLayer(shape, options.image);

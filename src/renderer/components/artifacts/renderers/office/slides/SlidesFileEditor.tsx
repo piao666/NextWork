@@ -43,7 +43,9 @@ const REFUSAL_NOTICE_MS = 6000;
 
 type AddToChat = (reference: SlidesChatReference) => void;
 
-function ActiveSlidesEditor({ session, onAddToChat }: { session: SlidesEditorSession; onAddToChat?: AddToChat }): React.ReactElement {
+function ActiveSlidesEditor({ session, onAddToChat, onFileRelocated }: {
+  session: SlidesEditorSession; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
+}): React.ReactElement {
   const { document } = session;
   const state = useOfficeDocumentState(document);
   useSyncExternalStore(session.subscribe, session.getVersion);
@@ -87,6 +89,7 @@ function ActiveSlidesEditor({ session, onAddToChat }: { session: SlidesEditorSes
 
   return (
     <OfficeEditorShell document={document} state={state} labels={SLIDES_LABELS} className="lobster-slides-editor"
+      onFileRelocated={onFileRelocated}
       notices={!readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS && (
         <div className="lobster-office-notice" role="status">
           <p>{t(REFUSAL_LABEL[session.lastRefusalCode] ?? 'slidesRefused')}</p>
@@ -115,12 +118,12 @@ function ActiveSlidesEditor({ session, onAddToChat }: { session: SlidesEditorSes
   );
 }
 
-export default function SlidesFileEditor({ filePath, preview, onAddToChat }: {
-  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat;
+export default function SlidesFileEditor({ filePath, preview, onAddToChat, onFileRelocated }: {
+  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
 }): React.ReactElement {
   return (
     <OfficeEditorLoader filePath={filePath} acquire={acquireSlidesEditor} labels={SLIDES_LABELS} preview={preview}>
-      {session => <ActiveSlidesEditor session={session} onAddToChat={onAddToChat} />}
+      {session => <ActiveSlidesEditor session={session} onAddToChat={onAddToChat} onFileRelocated={onFileRelocated} />}
     </OfficeEditorLoader>
   );
 }

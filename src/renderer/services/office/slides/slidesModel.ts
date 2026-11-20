@@ -1,3 +1,4 @@
+import { type ChartSpec, parseChart } from '../sheet/xlsxCharts';
 import { layoutOf, masterOf, presentationPart, slideSize, themeOf } from './slidesDeck';
 import { isLineGeometry } from './slidesGeometry';
 import type { SlidesPackage } from './slidesPackage';
@@ -123,6 +124,7 @@ export interface ShapeView {
   text?: TextView;
   image?: { part: string; crop?: { l: number; t: number; r: number; b: number } };
   table?: TableView;
+  chart?: ChartSpec;
   children?: ShapeView[];
   placeholder?: { type: string; idx?: string };
   /** A shape of the slide itself (not of its layout or master): it can be selected and edited. */
@@ -728,6 +730,18 @@ function readShape(shape: Element, context: Context, own: boolean, skipPlacehold
       if (uri.endsWith('/table')) {
         const table = readTable(shape, context);
         if (table) return { ...base, kind: ShapeViewKind.Table, box: mapped, table };
+      }
+      if (uri.endsWith('/chart')) {
+        const chartElement = data ? Array.from(data.getElementsByTagNameNS(NS.c, 'chart'))[0] : undefined;
+        const chartPart = context.pkg.target(context.part, relationshipId(chartElement, 'id'));
+        const chartBytes = chartPart ? context.pkg.bytes(chartPart) : undefined;
+        if (chartBytes) {
+          const aliases: Record<string, string> = { tx1: 'dk1', bg1: 'lt1', tx2: 'dk2', bg2: 'lt2' };
+          const chart = parseChart(new TextDecoder().decode(chartBytes), {
+            themeColor: name => context.theme.colors[context.colors.map[name] ?? aliases[name] ?? name],
+          });
+          if (!chart.unsupported && chart.plots.length) return { ...base, kind: ShapeViewKind.Graphic, box: mapped, label: 'chart', chart };
+        }
       }
       // Embedded objects carry a picture of themselves; use it.
       const fallbackPicture = data ? Array.from(data.getElementsByTagNameNS(NS.p, 'pic'))[0] : undefined;

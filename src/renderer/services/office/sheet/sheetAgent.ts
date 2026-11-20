@@ -16,6 +16,7 @@ const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.TooLarge]: 'The workbook exceeds the editor limits (20 MB file, 500,000 stored cells).',
   [OfficeFileError.Unsupported]: 'The editor cannot open this workbook (encrypted, Strict Open XML, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The Excel editor refused this request.',
+  [OfficeFileError.Missing]: 'The workbook was moved or deleted. Ask the user to locate it again in the editor.',
   [OfficeFileError.InUse]: `The workbook is open in another program (such as ${LOCKING_APPS}) that locks it. Ask the user to close it there, then try again.`,
   [OfficeFileError.Io]: 'The file could not be read. Check that it exists and is accessible.',
 };

@@ -8,11 +8,13 @@ import {
   type MarkdownFileResult,
   type MarkdownFileSnapshot,
   MAX_EDITABLE_MARKDOWN_BYTES,
+  type RelocateMarkdownFileRequest,
   type SaveMarkdownFileRequest,
 } from '../../shared/artifactPreview/markdownEditing';
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown']);
 const saveQueues = new Map<string, Promise<MarkdownFileResult>>();
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 
 class MarkdownReadError extends Error {
   constructor(readonly code: MarkdownFileError, message: string) {
@@ -22,15 +24,19 @@ class MarkdownReadError extends Error {
 
 const failure = (error: unknown): MarkdownFileResult => ({
   success: false,
-  code: error instanceof MarkdownReadError ? error.code : MarkdownFileError.Io,
+  code: error instanceof MarkdownReadError ? error.code : isMissing(error) ? MarkdownFileError.Missing : MarkdownFileError.Io,
   error: error instanceof Error ? error.message : 'Could not access Markdown file',
 });
 
-async function resolveMarkdownPath(filePath: string): Promise<string> {
+function validateMarkdownPath(filePath: string): void {
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath)
     || !MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
     throw new MarkdownReadError(MarkdownFileError.InvalidFile, 'Expected an absolute Markdown file path');
   }
+}
+
+async function resolveMarkdownPath(filePath: string): Promise<string> {
+  validateMarkdownPath(filePath);
   const resolved = await fs.realpath(filePath);
   if (!MARKDOWN_EXTENSIONS.has(path.extname(resolved).toLowerCase())) {
     throw new MarkdownReadError(MarkdownFileError.InvalidFile, 'Target is not a Markdown file');
@@ -143,6 +149,29 @@ export async function saveMarkdownFile(request: SaveMarkdownFileRequest): Promis
     } finally {
       if (saveQueues.get(filePath) === save) saveQueues.delete(filePath);
     }
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function relocateMarkdownFile(request: RelocateMarkdownFileRequest): Promise<MarkdownFileResult> {
+  try {
+    if (!request || typeof request.expectedVersion !== 'string'
+      || !/^[a-f0-9]{64}$/.test(request.expectedVersion)) {
+      throw new MarkdownReadError(MarkdownFileError.InvalidFile, 'Invalid Markdown relocation request');
+    }
+    validateMarkdownPath(request.filePath);
+    try {
+      await fs.realpath(request.filePath);
+      throw new MarkdownReadError(MarkdownFileError.Conflict, 'Original Markdown file still exists');
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+    const moved = await readSnapshot(await resolveMarkdownPath(request.newFilePath));
+    if (moved.version !== request.expectedVersion) {
+      throw new MarkdownReadError(MarkdownFileError.Conflict, 'Selected file is not the moved Markdown file');
+    }
+    return { success: true, file: moved };
   } catch (error) {
     return failure(error);
   }

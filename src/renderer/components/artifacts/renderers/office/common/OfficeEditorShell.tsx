@@ -114,7 +114,7 @@ export function OfficeEditorLoader<TSession extends OfficeEditorSession<OfficePa
  * read-only notice around the format's toolbar and content.
  */
 export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
-  document, state, labels, className, issueLabel, onKeyDown, toolbar, notices, footerStart, footerEnd, children,
+  document, state, labels, className, issueLabel, onKeyDown, onFileRelocated, toolbar, notices, footerStart, footerEnd, children,
 }: {
   document: OfficeDocument<TInfo>;
   state: OfficeDocumentState<TInfo['readOnly'][number]>;
@@ -125,6 +125,7 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
   issueLabel?: (issue: string) => string;
   /** Format shortcuts; Cmd/Ctrl+S saves in every editor. */
   onKeyDown?: (event: React.KeyboardEvent) => void;
+  onFileRelocated?: (filePath: string) => void;
   /** Shown only while the file can be edited. */
   toolbar?: React.ReactNode;
   notices?: React.ReactNode;
@@ -134,6 +135,8 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
 }): React.ReactElement {
   const [choice, setChoice] = useState<ConflictChoice | null>(null);
   const [resolving, setResolving] = useState(false);
+  const [relocating, setRelocating] = useState(false);
+  const [relocateFailed, setRelocateFailed] = useState(false);
   const readOnly = state.readOnlyReasons.length > 0;
   const resolve = async (next: ConflictChoice) => {
     if (choice !== next) { setChoice(next); return; }
@@ -141,6 +144,23 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
     try { await document.resolveConflict(next === ConflictChoice.Mine); } finally { setResolving(false); setChoice(null); }
   };
   const saveLabel = state.status === OfficeSaveState.Loading ? labels.loading : SAVE_LABEL[state.status];
+  const relocate = async () => {
+    const extension = document.file.filePath.split('.').pop()?.toLowerCase();
+    setRelocateFailed(false);
+    const selected = await window.electron.dialog.selectFile({
+      title: t('officeLocateTitle'),
+      ...(extension ? { filters: [{ name: t(labels.editor), extensions: [extension] }] } : {}),
+    });
+    if (!selected.success || !selected.path) return;
+    setRelocating(true);
+    try {
+      const relocated = await document.relocate(selected.path);
+      if (relocated) onFileRelocated?.(document.file.filePath);
+      else setRelocateFailed(true);
+    } finally {
+      setRelocating(false);
+    }
+  };
 
   return (
     <section className={`lobster-office-editor ${className}`} aria-label={t(labels.editor)}
@@ -180,10 +200,19 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
       {state.status === OfficeSaveState.Error && (
         <div className="lobster-office-notice" role="alert">
           <p>
-            {state.issue && issueLabel ? issueLabel(state.issue) : officeErrorLabel(labels, state.errorCode)}
-            {' '}{t(state.draftSafe ? 'officeDraftRetained' : 'officeDraftUnsafe')}
+            {state.errorCode === OfficeFileError.Missing
+              ? t('officeFileMoved')
+              : state.issue && issueLabel ? issueLabel(state.issue) : officeErrorLabel(labels, state.errorCode)}
+            {state.errorCode !== OfficeFileError.Missing && (
+              <React.Fragment>{' '}{t(state.draftSafe ? 'officeDraftRetained' : 'officeDraftUnsafe')}</React.Fragment>
+            )}
           </p>
-          <button type="button" onClick={() => { void (document.dirty ? document.flush() : document.refresh()); }}>{t('retry')}</button>
+          {relocateFailed && <p className="mt-1">{t('officeRelocateFailed')}</p>}
+          {state.errorCode === OfficeFileError.Missing ? (
+            <button type="button" disabled={relocating} onClick={() => { void relocate(); }}>{t('officeLocateFile')}</button>
+          ) : (
+            <button type="button" onClick={() => { void (document.dirty ? document.flush() : document.refresh()); }}>{t('retry')}</button>
+          )}
         </div>
       )}
       {state.inUse && !readOnly && (

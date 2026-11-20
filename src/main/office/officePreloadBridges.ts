@@ -19,6 +19,7 @@ export function createOfficeFileBridge<TInfo extends OfficePackageInfo>(ipc: Ipc
     read: sessionId => ipc.invoke(channels.Read, sessionId),
     checkpoint: request => ipc.invoke(channels.Checkpoint, request),
     save: request => ipc.invoke(channels.Save, request),
+    relocate: request => ipc.invoke(channels.Relocate, request),
     discardDraft: sessionId => ipc.invoke(channels.DiscardDraft, sessionId),
     release: sessionId => ipc.invoke(channels.Release, sessionId),
     setHasUnsafeEdits: unsafe => ipc.send(channels.SetUnsafeEdits, unsafe),

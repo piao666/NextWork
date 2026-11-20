@@ -1,3 +1,5 @@
+import { expandPastedTextBlocks } from '../shared/cowork/pastedText';
+
 export const SESSION_TITLE_MAX_CHARS = 50;
 
 const GOAL_START_COMMAND_PREFIX_RE = /^\/goal\s+(?:start|set|create)\s+/i;
@@ -11,7 +13,7 @@ export function buildSessionTitleFromInput(
   defaultTitle: string
 ): string {
   const normalizedInput = typeof input === 'string'
-    ? stripGoalCommandPrefixForDisplay(input).replace(/\s+/g, ' ').trim()
+    ? stripGoalCommandPrefixForDisplay(expandPastedTextBlocks(input)).replace(/\s+/g, ' ').trim()
     : '';
 
   if (!normalizedInput) {

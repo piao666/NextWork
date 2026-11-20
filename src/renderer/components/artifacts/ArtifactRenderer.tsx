@@ -17,9 +17,10 @@ interface ArtifactRendererProps {
   artifact: Artifact;
   sessionArtifacts?: Artifact[];
   selectedTextContext?: ArtifactSelectedTextContext;
+  onFileRelocated?: (filePath: string) => void;
 }
 
-const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedTextContext }) => {
+const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedTextContext, onFileRelocated }) => {
   switch (artifact.type) {
     case 'html':
       return <HtmlRenderer artifact={artifact} />;
@@ -32,11 +33,11 @@ const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedT
     case 'mermaid':
       return <MermaidRenderer artifact={artifact} />;
     case 'markdown':
-      return <MarkdownRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
+      return <MarkdownRenderer artifact={artifact} selectedTextContext={selectedTextContext} onFileRelocated={onFileRelocated} />;
     case 'text':
       return <TextRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
     case 'document':
-      return <DocumentRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
+      return <DocumentRenderer artifact={artifact} selectedTextContext={selectedTextContext} onFileRelocated={onFileRelocated} />;
     case 'code':
       return <CodeRenderer artifact={artifact} />;
     case 'local-service':

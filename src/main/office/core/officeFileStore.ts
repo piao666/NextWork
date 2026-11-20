@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import {
   type OfficeCheckpoint, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo,
-  type OfficeResult, type OfficeSaveReceipt, type OfficeWriteRequest,
+  type OfficeRelocateReceipt, type OfficeResult, type OfficeSaveReceipt, type OfficeWriteRequest,
 } from '../../../shared/office/core/officeFile';
 import { OfficePackageException } from './officeZip';
 
@@ -21,6 +21,7 @@ const MAX_DRAFT_HEADER_BYTES = 16384;
 const DRAFT_FORMAT_VERSION = 1;
 /** Pauses before retrying a replacement Windows refused; scanners and indexers let go within moments. */
 const REPLACE_RETRY_DELAYS_MS = [100, 200, 400, 800];
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 
 /**
  * Windows refuses to open, write or replace a file another program holds open without sharing it:
@@ -72,6 +73,7 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
       return { success: true, value: await operation() };
     } catch (error) {
       if (error instanceof OfficePackageException) return { success: false, code: error.code };
+      if (isMissing(error)) return { success: false, code: OfficeFileError.Missing };
       if (isHeldByAnotherProgram(error)) {
         console.warn(`${this.format.logTag} File is held open by another program:`, error);
         return { success: false, code: OfficeFileError.InUse };
@@ -285,6 +287,42 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
         });
         return { version, originalCopyPath: session.originalCopyPath };
       });
+    });
+  }
+
+  relocate(owner: number, sessionId: string, requestedPath: string, baseVersion: string): Promise<OfficeResult<OfficeRelocateReceipt>> {
+    return this.result(async () => {
+      if (!isVersion(baseVersion)) throw new OfficePackageException(OfficeFileError.InvalidFile, 'Invalid base version');
+      const session = this.session(owner, sessionId);
+      const previousPath = session.filePath;
+      const filePath = await this.resolvePath(requestedPath);
+      return this.serial(previousPath, () => this.serial(filePath, async () => {
+        try {
+          await this.readSnapshot(previousPath);
+          throw new OfficePackageException(OfficeFileError.Conflict, 'Original file still exists');
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+        }
+        if ([...this.sessions].some(([id, current]) => id !== sessionId && current.owner === owner && current.filePath === filePath)) {
+          throw new OfficePackageException(OfficeFileError.Conflict, 'Selected file is already open');
+        }
+        const snapshot = await this.readForEditor(filePath);
+        if (snapshot.version !== baseVersion) {
+          throw new OfficePackageException(OfficeFileError.Conflict, 'Selected file is not the moved original');
+        }
+        const recovery = await this.readDraft(previousPath);
+        const relocated = { ...session, requestedPath, filePath, editable: snapshot.readOnly.length === 0 };
+        if (recovery) await this.writeDraft(relocated, recovery);
+        session.requestedPath = requestedPath;
+        session.filePath = filePath;
+        session.editable = relocated.editable;
+        if (recovery) {
+          await fs.unlink(this.draftPath(previousPath)).catch(error => {
+            if (!isMissing(error)) console.warn(`${this.format.logTag} Relocated file but could not remove old recovery checkpoint:`, error);
+          });
+        }
+        return { filePath, version: snapshot.version };
+      }));
     });
   }
 

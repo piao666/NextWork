@@ -28,6 +28,7 @@ export const RelType = {
 const PRESENTATIONML = 'application/vnd.openxmlformats-officedocument.presentationml';
 export const ContentType = {
   Slide: `${PRESENTATIONML}.slide+xml`,
+  NotesMaster: `${PRESENTATIONML}.notesMaster+xml`,
   NotesSlide: `${PRESENTATIONML}.notesSlide+xml`,
 } as const;
 

@@ -30,6 +30,7 @@ interface EditorProps {
   /** The read-only preview, offered when the file cannot be edited. */
   preview: React.ReactNode;
   selectedTextContext?: ArtifactSelectedTextContext;
+  onFileRelocated?: (filePath: string) => void;
 }
 
 /** How the artifact panel shows one editor's files. */
@@ -46,8 +47,9 @@ const OFFICE_EDITOR_VIEWS: Record<OfficeEditorId, OfficeEditorView> = {
   [OfficeEditorId.Word]: {
     loading: 'wordLoading',
     preview: artifact => <DocxPreview artifact={artifact} />,
-    editor: ({ artifact, filePath, preview, selectedTextContext }) => (
+    editor: ({ artifact, filePath, preview, selectedTextContext, onFileRelocated }) => (
       <WordFileEditor key={filePath} filePath={filePath} preview={preview}
+        onFileRelocated={onFileRelocated}
         onAddToChat={selectedTextContext?.enabled
           ? text => selectedTextContext.onAddSelectedText(artifactSnippet(artifact, CoworkSelectedTextSource.ArtifactWord, text))
           : undefined} />
@@ -56,8 +58,9 @@ const OFFICE_EDITOR_VIEWS: Record<OfficeEditorId, OfficeEditorView> = {
   [OfficeEditorId.Sheet]: {
     loading: 'sheetLoading',
     preview: artifact => <SheetRenderer artifact={artifact} />,
-    editor: ({ artifact, filePath, preview, selectedTextContext }) => (
+    editor: ({ artifact, filePath, preview, selectedTextContext, onFileRelocated }) => (
       <SheetFileEditor key={filePath} filePath={filePath} preview={preview}
+        onFileRelocated={onFileRelocated}
         onAddToChat={selectedTextContext?.enabled
           ? reference => selectedTextContext.onAddSelectedText(artifactSnippet(artifact, CoworkSelectedTextSource.ArtifactSheet, reference.text, reference.address))
           : undefined} />
@@ -66,8 +69,9 @@ const OFFICE_EDITOR_VIEWS: Record<OfficeEditorId, OfficeEditorView> = {
   [OfficeEditorId.Slides]: {
     loading: 'slidesLoading',
     preview: artifact => <PptxPreview artifact={artifact} />,
-    editor: ({ artifact, filePath, preview, selectedTextContext }) => (
+    editor: ({ artifact, filePath, preview, selectedTextContext, onFileRelocated }) => (
       <SlidesFileEditor key={filePath} filePath={filePath} preview={preview}
+        onFileRelocated={onFileRelocated}
         onAddToChat={selectedTextContext?.enabled
           ? reference => selectedTextContext.onAddSelectedText(artifactSnippet(artifact, CoworkSelectedTextSource.ArtifactSlides, reference.text, slidesReferenceTitle(reference)))
           : undefined} />
@@ -79,7 +83,11 @@ const OFFICE_EDITOR_VIEWS: Record<OfficeEditorId, OfficeEditorView> = {
  * An Office file in the artifact panel: its live editor where this window has one, otherwise the
  * read-only preview. Null for files no Office editor opens.
  */
-export function officeDocumentView(artifact: Artifact, selectedTextContext?: ArtifactSelectedTextContext): React.ReactElement | null {
+export function officeDocumentView(
+  artifact: Artifact,
+  selectedTextContext?: ArtifactSelectedTextContext,
+  onFileRelocated?: (filePath: string) => void,
+): React.ReactElement | null {
   const editor = officeEditorForPath(artifact.fileName || artifact.filePath || '');
   if (!editor) return null;
   const view = OFFICE_EDITOR_VIEWS[editor.id];
@@ -91,6 +99,7 @@ export function officeDocumentView(artifact: Artifact, selectedTextContext?: Art
         filePath: normalizeLocalFilePath(artifact.filePath),
         preview: view.preview({ ...artifact, content: '' }),
         selectedTextContext,
+        onFileRelocated,
       })}
     </Suspense>
   );

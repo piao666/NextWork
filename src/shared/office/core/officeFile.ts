@@ -9,6 +9,8 @@ export const OfficeFileError = {
   Unsupported: 'unsupported',
   Conflict: 'conflict',
   Forbidden: 'forbidden',
+  /** The file opened by the editor no longer exists at its original path. */
+  Missing: 'missing',
   /** Another program holds the file open and Windows refuses to write it, as with Excel or WPS. */
   InUse: 'in-use',
   Io: 'io',
@@ -51,12 +53,25 @@ export interface OfficeSaveReceipt {
   originalCopyPath?: string;
 }
 
+export interface OfficeRelocateRequest {
+  sessionId: string;
+  filePath: string;
+  /** The selected file must still be the disk version this editing session started from. */
+  baseVersion: string;
+}
+
+export interface OfficeRelocateReceipt {
+  filePath: string;
+  version: string;
+}
+
 /** File access is scoped to an opaque handle owned by the main window's renderer. */
 export interface OfficeFileApi<TInfo extends OfficePackageInfo> {
   open: (filePath: string) => Promise<OfficeResult<OfficeOpenResult<TInfo>>>;
   read: (sessionId: string) => Promise<OfficeResult<OfficeFileSnapshot<TInfo>>>;
   checkpoint: (request: OfficeWriteRequest) => Promise<OfficeResult<null>>;
   save: (request: OfficeWriteRequest) => Promise<OfficeResult<OfficeSaveReceipt>>;
+  relocate: (request: OfficeRelocateRequest) => Promise<OfficeResult<OfficeRelocateReceipt>>;
   discardDraft: (sessionId: string) => Promise<OfficeResult<null>>;
   release: (sessionId: string) => Promise<void>;
 }
@@ -91,6 +106,7 @@ export interface OfficeFileChannels {
   Read: string;
   Checkpoint: string;
   Save: string;
+  Relocate: string;
   DiscardDraft: string;
   Release: string;
   Changed: string;
@@ -109,6 +125,7 @@ export function officeFileChannels<TId extends string>(id: TId) {
     Read: `artifact:${id}:read`,
     Checkpoint: `artifact:${id}:checkpoint`,
     Save: `artifact:${id}:save`,
+    Relocate: `artifact:${id}:relocate`,
     DiscardDraft: `artifact:${id}:discard-draft`,
     Release: `artifact:${id}:release`,
     Changed: `artifact:${id}:changed`,

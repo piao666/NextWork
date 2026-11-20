@@ -76,6 +76,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   private refreshing?: Promise<void>;
   private loading = false;
   private resolving = false;
+  private relocating = false;
   private disposed = false;
   readonly file: OfficeDocumentFile;
   /** What was opened, until the editor has shown it. */
@@ -104,7 +105,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   get locked(): boolean { return this.packageInfo.readOnly.length > 0; }
   get dirty(): boolean { return this.revision !== this.savedRevision; }
   get unsafe(): boolean { return this.revision > this.durableRevision; }
-  get busy(): boolean { return this.loading || this.resolving || Boolean(this.saving || this.refreshing); }
+  get busy(): boolean { return this.loading || this.resolving || this.relocating || Boolean(this.saving || this.refreshing); }
   /** Monotonic counter of edits; agents use it to detect intervening user edits. */
   get currentRevision(): number { return this.revision; }
 
@@ -316,6 +317,33 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       this.editor.setReadOnly(this.locked);
     }
     if (keepMine) await this.flush();
+  }
+
+  async relocate(filePath: string): Promise<boolean> {
+    if (this.relocating || this.loading || this.resolving || !this.state.ready || this.state.errorCode !== OfficeFileError.Missing) return false;
+    this.relocating = true;
+    clearTimeout(this.timer);
+    try {
+      await this.saving;
+      await this.refreshing;
+      const result = await this.api.relocate({ sessionId: this.file.sessionId, filePath, baseVersion: this.baseVersion });
+      if (!result.success) {
+        this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Missing });
+        return false;
+      }
+      this.file.filePath = result.value.filePath;
+      this.baseVersion = result.value.version;
+      this.publish({ status: this.dirty ? OfficeSaveState.Pending : OfficeSaveState.Saved,
+        errorCode: undefined, issue: undefined, inUse: false });
+    } catch (error) {
+      console.error(`${this.options.logTag} Could not relocate document:`, error);
+      this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Io });
+      return false;
+    } finally {
+      this.relocating = false;
+    }
+    if (this.dirty) await this.flush();
+    return this.state.status === OfficeSaveState.Saved;
   }
 
   dispose(): void {

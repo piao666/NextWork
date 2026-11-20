@@ -14,6 +14,7 @@ const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.TooLarge]: 'The document exceeds the editor limits (25 MB file, 100 MB expanded).',
   [OfficeFileError.Unsupported]: 'The editor cannot open this document (encrypted, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The Word editor refused this request.',
+  [OfficeFileError.Missing]: 'The document was moved or deleted. Ask the user to locate it again in the editor.',
   [OfficeFileError.InUse]: `The document is open in another program (such as ${LOCKING_APPS}) that locks it. Ask the user to close it there, then try again.`,
   [OfficeFileError.Io]: 'The file could not be read. Check that it exists and is accessible.',
 };

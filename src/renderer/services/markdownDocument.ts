@@ -48,11 +48,15 @@ export class MarkdownDocument {
   private reading?: Promise<void>;
 
   constructor(
-    readonly filePath: string,
+    filePath: string,
     private api: MarkdownFileApi,
     private storage: () => DraftStorage,
     private onStateChange?: () => void,
-  ) {}
+  ) {
+    this.filePath = filePath;
+  }
+
+  filePath: string;
 
   getSnapshot = (): MarkdownDocumentState => this.state;
 
@@ -76,7 +80,7 @@ export class MarkdownDocument {
     this.onStateChange?.();
   }
 
-  private persistDraft(): void {
+  private persistDraft(previousFilePath?: string): void {
     try {
       const key = DRAFT_KEY_PREFIX + this.filePath;
       if (this.dirty) {
@@ -86,6 +90,9 @@ export class MarkdownDocument {
         } satisfies MarkdownDraft));
       } else {
         this.storage().removeItem(key);
+      }
+      if (previousFilePath && previousFilePath !== this.filePath) {
+        this.storage().removeItem(DRAFT_KEY_PREFIX + previousFilePath);
       }
       if (!this.state.draftSafe) this.publish({ draftSafe: true });
     } catch {
@@ -230,6 +237,38 @@ export class MarkdownDocument {
       this.publish({ errorCode: MarkdownFileError.Io });
     }
   };
+
+  relocate = async (newFilePath: string): Promise<boolean> => {
+    if (!this.state.ready || this.state.errorCode !== MarkdownFileError.Missing) return false;
+    if (this.saving) await this.saving;
+    if (this.reading) await this.reading;
+    const previousFilePath = this.filePath;
+    try {
+      const result = await this.api.relocate({
+        filePath: previousFilePath,
+        newFilePath,
+        expectedVersion: this.expectedVersion,
+      });
+      if (!result.success) {
+        this.publish({ status: MarkdownSaveState.Error, errorCode: MarkdownFileError.Missing });
+        return false;
+      }
+      this.filePath = result.file.filePath;
+      this.base = result.file;
+      this.writingContent = undefined;
+      this.expectedVersion = result.file.version;
+      this.publish({
+        status: this.dirty ? MarkdownSaveState.Pending : MarkdownSaveState.Saved,
+        errorCode: undefined,
+      });
+      this.persistDraft(previousFilePath);
+      if (this.dirty) await this.flush();
+      return true;
+    } catch {
+      this.publish({ status: MarkdownSaveState.Error, errorCode: MarkdownFileError.Io });
+      return false;
+    }
+  };
 }
 
 export class MarkdownDocumentRegistry {
@@ -286,6 +325,7 @@ const documents = new MarkdownDocumentRegistry(
   (filePath, onStateChange) => new MarkdownDocument(filePath, {
     read: path => window.electron.artifact.markdown.read(path),
     save: request => window.electron.artifact.markdown.save(request),
+    relocate: request => window.electron.artifact.markdown.relocate(request),
   }, () => window.localStorage, onStateChange),
   unsafe => window.electron?.artifact?.markdown?.setHasUnsafeEdits?.(unsafe),
 );

@@ -15,6 +15,7 @@ interface MarkdownRendererProps {
   artifact: Artifact;
   sourceView?: boolean;
   selectedTextContext?: ArtifactSelectedTextContext;
+  onFileRelocated?: (filePath: string) => void;
 }
 
 const stripHashAndQuery = (value: string): string => value.split('#')[0].split('?')[0];
@@ -118,7 +119,7 @@ const createMarkdownFileResolver = (
   };
 };
 
-const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ artifact, sourceView, selectedTextContext }) => {
+const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ artifact, sourceView, selectedTextContext, onFileRelocated }) => {
   const resolveLocalFilePath = useMemo(
     () => createMarkdownFileResolver(artifact.filePath),
     [artifact.filePath]
@@ -147,7 +148,8 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ artifact, sourceVie
     >
       {actionButton}
       {artifact.filePath && window.electron?.artifact?.markdown
-        ? <EditableMarkdownFile key={artifact.filePath} artifact={artifact} sourceView={sourceView} renderPreview={renderPreview} resolveLocalFilePath={resolveLocalFilePath} />
+        ? <EditableMarkdownFile key={artifact.filePath} artifact={artifact} sourceView={sourceView} renderPreview={renderPreview}
+          resolveLocalFilePath={resolveLocalFilePath} onFileRelocated={onFileRelocated} />
         : renderPreview(artifact.content)}
     </div>
   );

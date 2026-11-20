@@ -8,7 +8,9 @@ import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
 import { AppUpdateIpc } from '../shared/appUpdate/constants';
 import { ArtifactPreviewIpc } from '../shared/artifactPreview/constants';
-import { MarkdownFileIpc, type SaveMarkdownFileRequest } from '../shared/artifactPreview/markdownEditing';
+import {
+  MarkdownFileIpc, type RelocateMarkdownFileRequest, type SaveMarkdownFileRequest,
+} from '../shared/artifactPreview/markdownEditing';
 import {
   AsrIpcChannel,
   type AsrTranscribeAudioRequest,
@@ -1326,6 +1328,7 @@ contextBridge.exposeInMainWorld('electron', {
     markdown: {
       read: (filePath: string) => ipcRenderer.invoke(MarkdownFileIpc.Read, filePath),
       save: (request: SaveMarkdownFileRequest) => ipcRenderer.invoke(MarkdownFileIpc.Save, request),
+      relocate: (request: RelocateMarkdownFileRequest) => ipcRenderer.invoke(MarkdownFileIpc.Relocate, request),
       setHasUnsafeEdits: (hasUnsafeEdits: boolean) => ipcRenderer.send(MarkdownFileIpc.SetUnsafeEdits, hasUnsafeEdits),
     },
     imageEditing: createImageEditingBridge(ipcRenderer),

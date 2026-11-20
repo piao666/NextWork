@@ -12,6 +12,7 @@ const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.TooLarge]: 'The presentation exceeds the editor limits (80 MB file, 400 MB expanded).',
   [OfficeFileError.Unsupported]: 'The editor cannot open this presentation (encrypted, Strict Open XML, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The PowerPoint editor refused this request.',
+  [OfficeFileError.Missing]: 'The presentation was moved or deleted. Ask the user to locate it again in the editor.',
   [OfficeFileError.InUse]: `The presentation is open in another program (such as ${LOCKING_APPS}) that locks it. Ask the user to close it there, then try again.`,
   [OfficeFileError.Io]: 'The file could not be read. Check that it exists and is accessible.',
 };

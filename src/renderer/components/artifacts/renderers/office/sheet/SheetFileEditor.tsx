@@ -65,7 +65,9 @@ const REFUSAL_NOTICE_MS = 8000;
 
 type AddToChat = (reference: SheetSelectionReference) => void;
 
-function ActiveSheetEditor({ session, onAddToChat }: { session: SheetEditorSession; onAddToChat?: AddToChat }): React.ReactElement {
+function ActiveSheetEditor({ session, onAddToChat, onFileRelocated }: {
+  session: SheetEditorSession; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
+}): React.ReactElement {
   const { document } = session;
   const state = useOfficeDocumentState(document);
   useSyncExternalStore(session.subscribe, session.getVersion);
@@ -108,6 +110,7 @@ function ActiveSheetEditor({ session, onAddToChat }: { session: SheetEditorSessi
 
   return (
     <OfficeEditorShell document={document} state={state} labels={SHEET_LABELS} className="lobster-sheet-editor"
+      onFileRelocated={onFileRelocated}
       issueLabel={issue => t(ISSUE_LABEL[issue] ?? 'sheetIssueStructure')}
       notices={!readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS && (
         <div className="lobster-office-notice" role="status">
@@ -121,12 +124,12 @@ function ActiveSheetEditor({ session, onAddToChat }: { session: SheetEditorSessi
   );
 }
 
-export default function SheetFileEditor({ filePath, preview, onAddToChat }: {
-  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat;
+export default function SheetFileEditor({ filePath, preview, onAddToChat, onFileRelocated }: {
+  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
 }): React.ReactElement {
   return (
     <OfficeEditorLoader filePath={filePath} acquire={acquireSheetEditor} labels={SHEET_LABELS} preview={preview}>
-      {session => <ActiveSheetEditor session={session} onAddToChat={onAddToChat} />}
+      {session => <ActiveSheetEditor session={session} onAddToChat={onAddToChat} onFileRelocated={onFileRelocated} />}
     </OfficeEditorLoader>
   );
 }

@@ -20,20 +20,31 @@ const SAVED_NOTICE_MS = 1600;
 const SaveNotice = { None: 'none', Hint: 'hint', Saving: 'saving', Saved: 'saved' } as const;
 type SaveNotice = typeof SaveNotice[keyof typeof SaveNotice];
 
+const withDocumentPath = (artifact: Artifact, filePath: string): Artifact => ({
+  ...artifact,
+  filePath,
+  fileName: filePath.split(/[\\/]/).pop() ?? artifact.fileName,
+});
+
 interface EditableMarkdownFileProps {
   artifact: Artifact;
   sourceView?: boolean;
   renderPreview: (content: string) => React.ReactNode;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
+  onFileRelocated?: (filePath: string) => void;
 }
 
-const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, sourceView = false, renderPreview, resolveLocalFilePath }) => {
+const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({
+  artifact, sourceView = false, renderPreview, resolveLocalFilePath, onFileRelocated,
+}) => {
   const dispatch = useDispatch();
   const document = useMemo(() => getMarkdownDocument(normalizeShellFilePath(artifact.filePath!)), [artifact.filePath]);
   const state = useSyncExternalStore(document.subscribe, document.getSnapshot);
   const [conflictChoice, setConflictChoice] = useState<boolean | null>(null);
   const [engaged, setEngaged] = useState(false);
   const [notice, setNotice] = useState<SaveNotice>(SaveNotice.None);
+  const [relocating, setRelocating] = useState(false);
+  const [relocateFailed, setRelocateFailed] = useState(false);
   const artifactRef = useRef(artifact);
   artifactRef.current = artifact;
 
@@ -55,7 +66,11 @@ const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, s
         if (finalState.ready && finalState.status === MarkdownSaveState.Saved) {
           dispatch(addArtifact({
             sessionId: closingArtifact.sessionId,
-            artifact: { ...closingArtifact, content: finalState.content, contentVersion: Date.now() },
+            artifact: {
+              ...withDocumentPath(closingArtifact, document.filePath),
+              content: finalState.content,
+              contentVersion: Date.now(),
+            },
           }));
         }
       });
@@ -68,10 +83,14 @@ const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, s
     if (state.ready && state.status === MarkdownSaveState.Saved && artifact.content !== state.content) {
       dispatch(addArtifact({
         sessionId: artifact.sessionId,
-        artifact: { ...artifact, content: state.content, contentVersion: Date.now() },
+        artifact: {
+          ...withDocumentPath(artifact, document.filePath),
+          content: state.content,
+          contentVersion: Date.now(),
+        },
       }));
     }
-  }, [artifact, dispatch, state.content, state.ready, state.status]);
+  }, [artifact, dispatch, document.filePath, state.content, state.ready, state.status]);
 
   // Autosave stays quiet: a hint until the reader first clicks into the text,
   // a notice only for a slow save, and a brief confirmation after an edit lands.
@@ -108,9 +127,26 @@ const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, s
   const conflict = state.status === MarkdownSaveState.Conflict;
   const failed = state.status === MarkdownSaveState.Error;
   const loadFailed = failed && !state.ready;
+  const missing = state.errorCode === MarkdownFileError.Missing;
   const errorLabel = state.errorCode === MarkdownFileError.TooLarge ? 'markdownFileTooLarge'
     : state.errorCode === MarkdownFileError.InvalidEncoding ? 'markdownFileEncoding'
     : state.ready ? 'markdownFileSaveFailed' : 'markdownFileLoadFailed';
+  const relocate = async () => {
+    setRelocateFailed(false);
+    const selected = await window.electron.dialog.selectFile({
+      title: t('markdownLocateTitle'),
+      filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }],
+    });
+    if (!selected.success || !selected.path) return;
+    setRelocating(true);
+    try {
+      const relocated = await document.relocate(selected.path);
+      if (relocated) onFileRelocated?.(document.filePath);
+      else setRelocateFailed(true);
+    } finally {
+      setRelocating(false);
+    }
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -121,10 +157,15 @@ const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, s
           {failed && (
             <div className="flex items-center justify-between gap-2">
               <span>
-                <span className="font-medium text-amber-600 dark:text-amber-400">{t(errorLabel)}</span>
-                {state.ready && state.draftSafe && <span className="ml-1.5">{t('markdownFileDraftRetained')}</span>}
+                <span className="font-medium text-amber-600 dark:text-amber-400">{t(missing ? 'markdownFileMoved' : errorLabel)}</span>
+                {!missing && state.ready && state.draftSafe && <span className="ml-1.5">{t('markdownFileDraftRetained')}</span>}
+                {relocateFailed && <span className="ml-1.5">{t('markdownRelocateFailed')}</span>}
               </span>
-              <button type="button" className="shrink-0 text-primary" onClick={() => { void (state.ready ? document.flush() : document.refresh()); }}>{t('retry')}</button>
+              {missing ? (
+                <button type="button" disabled={relocating} className="shrink-0 text-primary" onClick={() => { void relocate(); }}>{t('markdownLocateFile')}</button>
+              ) : (
+                <button type="button" className="shrink-0 text-primary" onClick={() => { void (state.ready ? document.flush() : document.refresh()); }}>{t('retry')}</button>
+              )}
             </div>
           )}
           {conflict && (

@@ -253,7 +253,12 @@ export function chartOption(spec: ChartSpec, context: ChartOptionContext): EChar
       for (const item of plot.series) {
         const color = item.marker?.color ?? item.color ?? seriesColor(palette, seriesIndex);
         const ys = read(item.values).values.map(numberOf);
-        const xs = item.x ? read(item.x).values.map(numberOf) : ys.map((_value, index) => index + 1);
+        const sourceXs = item.x ? read(item.x).values.map(numberOf) : [];
+        // WPS/Excel fall back to point ordinals when a scatter chart's selected X range is text.
+        // Keeping those entries as null drops every point and leaves only the title and legend.
+        const xs = sourceXs.some(value => value !== null)
+          ? sourceXs
+          : ys.map((_value, index) => index + 1);
         const sizes = item.sizes ? read(item.sizes).values.map(numberOf) : [];
         const largest = Math.max(1, ...sizes.filter((value): value is number => value !== null));
         const data = ys.map((y, index) => (y === null || xs[index] === null ? null : plot.type === ChartPlotType.Bubble ? [xs[index]!, y, sizes[index] ?? 0] : [xs[index]!, y]))
@@ -266,6 +271,7 @@ export function chartOption(spec: ChartSpec, context: ChartOptionContext): EChar
           itemStyle: { color },
           ...(plot.type === ChartPlotType.Bubble ? { symbolSize: (value: number[]) => 8 + 40 * Math.sqrt(Math.max(0, value[2] ?? 0) / largest) } : { symbolSize: item.marker?.size ? item.marker.size * 1.4 : 7 }),
           ...(showLine ? { lineStyle: { color: item.lineColor ?? color, width: item.lineWidth ?? 2 }, smooth: Boolean(item.smooth) } : {}),
+          clip: false,
           label: labelOption(item, read(item.values).formatCode, plot) ?? { show: false },
         } as SeriesOption);
         seriesIndex++;

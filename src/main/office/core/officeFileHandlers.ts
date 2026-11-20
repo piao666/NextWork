@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import { type BrowserWindow, ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron';
 
-import { type OfficeFileChannels, OfficeFileError, type OfficePackageInfo, type OfficeWriteRequest } from '../../../shared/office/core/officeFile';
+import {
+  type OfficeFileChannels, OfficeFileError, type OfficePackageInfo, type OfficeRelocateRequest, type OfficeWriteRequest,
+} from '../../../shared/office/core/officeFile';
 import type { OfficeAgentBridge } from './officeAgentBridge';
 import type { OfficeFileStore } from './officeFileStore';
 
@@ -55,8 +57,11 @@ export function registerOfficeFileHandlers<TInfo extends OfficePackageInfo>(opti
       watches.delete(id);
     }
   };
-  const watchDocument = (owner: WebContents, sessionId: string, filePath: string) => {
-    if (watches.has(sessionId)) return;
+  const watchDocument = (owner: WebContents, sessionId: string, filePath: string, replace = false) => {
+    if (replace) {
+      watches.get(sessionId)?.close();
+      watches.delete(sessionId);
+    } else if (watches.has(sessionId)) return;
     try {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const base = path.basename(filePath).toLowerCase();
@@ -112,6 +117,16 @@ export function registerOfficeFileHandlers<TInfo extends OfficePackageInfo>(opti
     allowed(event) ? store.checkpoint(event.sender.id, request) : forbidden);
   ipcMain.handle(channels.Save, (event, request: OfficeWriteRequest) =>
     allowed(event) ? store.save(event.sender.id, request) : forbidden);
+  ipcMain.handle(channels.Relocate, async (event, request: OfficeRelocateRequest) => {
+    if (!allowed(event)) return forbidden;
+    if (!request || typeof request.sessionId !== 'string' || typeof request.filePath !== 'string'
+      || typeof request.baseVersion !== 'string') {
+      return { success: false, code: OfficeFileError.InvalidFile } as const;
+    }
+    const result = await store.relocate(event.sender.id, request.sessionId, request.filePath, request.baseVersion);
+    if (result.success && allowed(event)) watchDocument(event.sender, request.sessionId, result.value.filePath, true);
+    return allowed(event) ? result : forbidden;
+  });
   ipcMain.handle(channels.DiscardDraft, (event, sessionId: string) =>
     allowed(event) ? store.discardDraft(event.sender.id, sessionId) : forbidden);
   ipcMain.handle(channels.Release, (event, sessionId: string) => {

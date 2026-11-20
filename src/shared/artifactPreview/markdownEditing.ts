@@ -1,6 +1,7 @@
 export const MarkdownFileIpc = {
   Read: 'artifact:markdown:read',
   Save: 'artifact:markdown:save',
+  Relocate: 'artifact:markdown:relocate',
   SetUnsafeEdits: 'artifact:markdown:setUnsafeEdits',
 } as const;
 
@@ -9,6 +10,7 @@ export const MarkdownFileError = {
   TooLarge: 'too_large',
   InvalidEncoding: 'invalid_encoding',
   Conflict: 'conflict',
+  Missing: 'missing',
   Io: 'io',
 } as const;
 export type MarkdownFileError = typeof MarkdownFileError[keyof typeof MarkdownFileError];
@@ -35,9 +37,16 @@ export interface SaveMarkdownFileRequest {
   expectedVersion: string;
 }
 
+export interface RelocateMarkdownFileRequest {
+  filePath: string;
+  newFilePath: string;
+  expectedVersion: string;
+}
+
 export interface MarkdownFileApi {
   read: (filePath: string) => Promise<MarkdownFileResult>;
   save: (request: SaveMarkdownFileRequest) => Promise<MarkdownFileResult>;
+  relocate: (request: RelocateMarkdownFileRequest) => Promise<MarkdownFileResult>;
 }
 
 export interface MarkdownFileBridge extends MarkdownFileApi {

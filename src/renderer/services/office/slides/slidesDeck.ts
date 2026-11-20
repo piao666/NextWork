@@ -1,6 +1,6 @@
 import { ContentType, RelType, type SlidesPackage } from './slidesPackage';
 import { bodyText, formatLines, linesOf, setBodyText } from './slidesText';
-import { create, descendants, el, elements, elementsNamed, flag, named, NS, num, relationshipId, remove } from './slidesXml';
+import { create, descendants, el, elements, elementsNamed, ensure, flag, named, NS, num, relationshipId, remove } from './slidesXml';
 
 /**
  * The presentation's structure: slide order, layouts, masters, notes and sections, and the
@@ -35,6 +35,15 @@ export interface SlideRef {
 
 const SLIDE_NS = `xmlns:a="${NS.a}" xmlns:r="${NS.r}" xmlns:p="${NS.p}"`;
 const EMPTY_GROUP = '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>';
+const notesMasterPlaceholder = (id: number, name: string, type: string, index: number, x: number, y: number, cx: number, cy: number): string => '<p:sp><p:nvSpPr>'
+  + `<p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="${type}" idx="${index}"/></p:nvPr></p:nvSpPr>`
+  + `<p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm></p:spPr>`
+  + '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="zh-CN"/></a:p></p:txBody></p:sp>';
+const NOTES_MASTER_XML = `<p:notesMaster ${SLIDE_NS}><p:cSld><p:spTree>${EMPTY_GROUP}`
+  + notesMasterPlaceholder(2, 'Slide Image Placeholder 1', 'sldImg', 2, 685800, 1143000, 5486400, 3086100)
+  + notesMasterPlaceholder(3, 'Notes Placeholder 2', 'body', 3, 685800, 4400550, 5486400, 3600450)
+  + '</p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+  + '<p:notesStyle><a:lvl1pPr marL="0" algn="l" defTabSz="914400"><a:defRPr sz="1200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>';
 /** Placeholders a new slide does not copy from its layout. */
 const LAYOUT_ONLY_PLACEHOLDERS = new Set(['dt', 'ftr', 'sldNum', 'hdr']);
 /** Relationships a duplicated slide can share with its original. */
@@ -293,12 +302,51 @@ export function notesText(pkg: SlidesPackage, slide: string): string {
   return formatLines(bodyText(named(notesBody(pkg.xml(notes)), 'txBody')));
 }
 
+function notesMasterTheme(pkg: SlidesPackage, presentation: string): string | undefined {
+  const direct = pkg.relationships(presentation).find(item => item.type === RelType.Theme && !item.external && pkg.has(item.target))?.target;
+  if (direct) return direct;
+  return slideRefs(pkg).map(ref => layoutOf(pkg, ref.part)).filter((part): part is string => Boolean(part))
+    .map(layout => masterOf(pkg, layout)).filter((part): part is string => Boolean(part))
+    .map(master => themeOf(pkg, master)).find((part): part is string => Boolean(part && pkg.has(part)));
+}
+
+function ensureNotesMaster(pkg: SlidesPackage, presentation: string): string {
+  const root = pkg.xml(presentation).documentElement;
+  const listed = pkg.target(presentation, relationshipId(el(root, 'p:notesMasterIdLst', 'p:notesMasterId'), 'id'));
+  if (listed && pkg.has(listed)) return listed;
+
+  const relationships = pkg.relationships(presentation).filter(item => item.type === RelType.NotesMaster && !item.external);
+  let relation = relationships.find(item => pkg.has(item.target));
+  if (!relation) {
+    const theme = notesMasterTheme(pkg, presentation);
+    if (!theme) throw new SlidesEditError('This presentation has no usable theme for a notes master.', SlidesRefusal.NoNotesMaster);
+    for (const stale of relationships) pkg.unrelate(presentation, stale.id);
+    const master = pkg.freePart('ppt/notesMasters/notesMaster', '.xml');
+    pkg.put(master, NOTES_MASTER_XML, ContentType.NotesMaster);
+    pkg.relate(master, RelType.Theme, theme);
+    relation = { id: pkg.relate(presentation, RelType.NotesMaster, master), type: RelType.NotesMaster, target: master, external: false };
+  }
+
+  const doc = pkg.edit(presentation);
+  const list = ensure(doc.documentElement, 'p:notesMasterIdLst', [
+    'p:handoutMasterIdLst', 'p:sldIdLst', 'p:sldSz', 'p:notesSz', 'p:smartTags', 'p:embeddedFontLst',
+    'p:custShowLst', 'p:photoAlbum', 'p:custDataLst', 'p:kinsoku', 'p:defaultTextStyle', 'p:modifyVerifier', 'p:extLst',
+  ]);
+  let entry = elements(list, 'p:notesMasterId')[0];
+  if (!entry) {
+    entry = create(doc, 'p:notesMasterId');
+    list.appendChild(entry);
+  }
+  entry.setAttributeNS(NS.r, 'r:id', relation.id);
+  for (const extra of elements(list, 'p:notesMasterId').slice(1)) remove(extra);
+  return relation.target;
+}
+
 export function setNotes(pkg: SlidesPackage, slide: string, text: string): void {
   let notes = notesOf(pkg, slide);
   if (!notes) {
     const presentation = presentationPart(pkg);
-    const master = pkg.target(presentation, relationshipId(el(pkg.xml(presentation).documentElement, 'p:notesMasterIdLst', 'p:notesMasterId'), 'id'));
-    if (!master) throw new SlidesEditError('This presentation has no notes master, so speaker notes cannot be added here.', SlidesRefusal.NoNotesMaster);
+    const master = ensureNotesMaster(pkg, presentation);
     notes = pkg.freePart('ppt/notesSlides/notesSlide', '.xml');
     pkg.put(notes, `<p:notes ${SLIDE_NS}><p:cSld><p:spTree>${EMPTY_GROUP}`
       + '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>'

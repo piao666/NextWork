@@ -1,7 +1,9 @@
 import { type BrowserWindow, ipcMain, type WebContents } from 'electron';
 
-import { MarkdownFileIpc, type SaveMarkdownFileRequest } from '../../shared/artifactPreview/markdownEditing';
-import { readMarkdownFile, saveMarkdownFile } from '../libs/markdownFileEditing';
+import {
+  MarkdownFileIpc, type RelocateMarkdownFileRequest, type SaveMarkdownFileRequest,
+} from '../../shared/artifactPreview/markdownEditing';
+import { readMarkdownFile, relocateMarkdownFile, saveMarkdownFile } from '../libs/markdownFileEditing';
 
 const unsafeEditors = new Set<WebContents>();
 const observedEditors = new WeakSet<WebContents>();
@@ -11,6 +13,7 @@ export const hasUnsafeMarkdownEdits = (): boolean => unsafeEditors.size > 0;
 export function registerMarkdownEditingHandlers(getMainWindow: () => BrowserWindow | null): void {
   ipcMain.handle(MarkdownFileIpc.Read, (_event, filePath: string) => readMarkdownFile(filePath));
   ipcMain.handle(MarkdownFileIpc.Save, (_event, request: SaveMarkdownFileRequest) => saveMarkdownFile(request));
+  ipcMain.handle(MarkdownFileIpc.Relocate, (_event, request: RelocateMarkdownFileRequest) => relocateMarkdownFile(request));
   ipcMain.on(MarkdownFileIpc.SetUnsafeEdits, (event, unsafe: unknown) => {
     const owner = getMainWindow()?.webContents;
     if (!owner || owner.isDestroyed() || event.sender !== owner

@@ -39,7 +39,9 @@ const WORD_LABELS: OfficeEditorLabels<WordReadOnlyReason> = {
 
 type AddToChat = (text: string) => void;
 
-function ActiveWordEditor({ session, onAddToChat }: { session: WordEditorSession; onAddToChat?: AddToChat }): React.ReactElement {
+function ActiveWordEditor({ session, onAddToChat, onFileRelocated }: {
+  session: WordEditorSession; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
+}): React.ReactElement {
   const { document } = session;
   const state = useOfficeDocumentState(document);
   const editorState = useSyncExternalStore(session.subscribeEditor, session.getEditorSnapshot);
@@ -75,6 +77,7 @@ function ActiveWordEditor({ session, onAddToChat }: { session: WordEditorSession
 
   return (
     <OfficeEditorShell document={document} state={state} labels={WORD_LABELS} className="lobster-word-editor"
+      onFileRelocated={onFileRelocated}
       onKeyDown={undoAgentEdits}
       toolbar={<WordToolbar session={session} />}
       footerStart={<span>{t('wordPage')} {editorState?.page.current ?? 1} / {editorState?.page.total ?? 1}</span>}
@@ -92,12 +95,12 @@ function ActiveWordEditor({ session, onAddToChat }: { session: WordEditorSession
   );
 }
 
-export default function WordFileEditor({ filePath, preview, onAddToChat }: {
-  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat;
+export default function WordFileEditor({ filePath, preview, onAddToChat, onFileRelocated }: {
+  filePath: string; preview: React.ReactNode; onAddToChat?: AddToChat; onFileRelocated?: (filePath: string) => void;
 }): React.ReactElement {
   return (
     <OfficeEditorLoader filePath={filePath} acquire={acquireWordEditor} labels={WORD_LABELS} preview={preview}>
-      {session => <ActiveWordEditor session={session} onAddToChat={onAddToChat} />}
+      {session => <ActiveWordEditor session={session} onAddToChat={onAddToChat} onFileRelocated={onFileRelocated} />}
     </OfficeEditorLoader>
   );
 }

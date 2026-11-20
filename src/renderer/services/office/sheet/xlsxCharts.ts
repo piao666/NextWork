@@ -1,4 +1,3 @@
-import type { XlsxStyles } from './xlsxStyles';
 import { decodeXml, firstXmlElement, xmlAttribute, type XmlElement, xmlElements } from './xlsxXml';
 
 /**
@@ -84,6 +83,10 @@ export interface ChartSpec {
   unsupported?: string;
 }
 
+export interface ChartStyles {
+  themeColor: (name: string) => string | undefined;
+}
+
 const PLOT_TYPES: Record<string, ChartPlotType> = {
   barChart: ChartPlotType.Bar, bar3DChart: ChartPlotType.Bar, lineChart: ChartPlotType.Line, line3DChart: ChartPlotType.Line,
   areaChart: ChartPlotType.Area, area3DChart: ChartPlotType.Area, pieChart: ChartPlotType.Pie, pie3DChart: ChartPlotType.Pie,
@@ -164,7 +167,7 @@ function applyTransforms(hex: string, element: XmlElement): string {
 }
 
 /** The color of a DrawingML fill or line (`solidFill`, `srgbClr`, `schemeClr` …), as #RRGGBB. */
-export function drawingColor(element: XmlElement | undefined, styles: XlsxStyles): string | undefined {
+export function drawingColor(element: XmlElement | undefined, styles: ChartStyles): string | undefined {
   if (element?.inner === undefined) return undefined;
   for (const local of ['srgbClr', 'schemeClr', 'sysClr', 'prstClr']) {
     const color = firstXmlElement(element.inner, local);
@@ -179,7 +182,7 @@ export function drawingColor(element: XmlElement | undefined, styles: XlsxStyles
   return undefined;
 }
 
-function shapeColors(shape: XmlElement | undefined, styles: XlsxStyles): { fill?: string; noFill?: boolean; line?: string; noLine?: boolean; lineWidth?: number } {
+function shapeColors(shape: XmlElement | undefined, styles: ChartStyles): { fill?: string; noFill?: boolean; line?: string; noLine?: boolean; lineWidth?: number } {
   if (!shape) return {};
   const fill = child(shape, 'solidFill') ?? child(shape, 'gradFill');
   const line = child(shape, 'ln');
@@ -296,7 +299,7 @@ function axisOf(axis: XmlElement | undefined): ChartAxis | undefined {
   };
 }
 
-function seriesOf(element: XmlElement, type: ChartPlotType, styles: XlsxStyles): ChartSeries {
+function seriesOf(element: XmlElement, type: ChartPlotType, styles: ChartStyles): ChartSeries {
   const shape = shapeColors(child(element, 'spPr'), styles);
   const markerElement = child(element, 'marker');
   const markerShape = shapeColors(child(markerElement, 'spPr'), styles);
@@ -333,11 +336,11 @@ function seriesOf(element: XmlElement, type: ChartPlotType, styles: XlsxStyles):
 
 /** Parse a chart part. Charts that cannot be drawn come back marked `unsupported`. */
 /** The workbook theme's accent colors: Excel's default series colors. */
-export function chartPalette(styles: XlsxStyles): string[] {
+export function chartPalette(styles: ChartStyles): string[] {
   return ['accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6'].map(name => `#${styles.themeColor(name) ?? '4472C4'}`);
 }
 
-export function parseChart(xml: string, styles: XlsxStyles): ChartSpec {
+export function parseChart(xml: string, styles: ChartStyles): ChartSpec {
   const chart = firstXmlElement(xml, 'chart');
   const plotArea = child(chart, 'plotArea');
   if (!chart || !plotArea?.inner) return { plots: [], unsupported: 'empty' };

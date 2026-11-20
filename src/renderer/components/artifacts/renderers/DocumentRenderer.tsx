@@ -936,6 +936,7 @@ const FileInfoFallback: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
 interface DocumentRendererProps {
   artifact: Artifact;
   selectedTextContext?: ArtifactSelectedTextContext;
+  onFileRelocated?: (filePath: string) => void;
 }
 
 type DocumentBranch = 'docx' | 'sheet' | 'pdf' | 'pptx' | 'file-info-fallback';
@@ -962,8 +963,8 @@ function resolveDocumentBranch(extension: string): DocumentBranch {
   }
 }
 
-const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact, selectedTextContext }) => {
-  const officeView = officeDocumentView(artifact, selectedTextContext);
+const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact, selectedTextContext, onFileRelocated }) => {
+  const officeView = officeDocumentView(artifact, selectedTextContext, onFileRelocated);
   if (officeView) return officeView;
   const branch = resolveDocumentBranch(getExtension(artifact.fileName || artifact.filePath || ''));
 
