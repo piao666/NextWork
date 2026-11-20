@@ -6,9 +6,9 @@
     "email": "support@nextwork.com"
   },
   "license": "MIT",
-  "version": "1.1.4-2",
-  "shortVersion": "1.1.4.2",
-  "shortVersionWindows": "1.1.4.2",
+  "version": "1.1.43",
+  "shortVersion": "1.1.43",
+  "shortVersionWindows": "1.1.43",
   "openclaw": {
     "version": "v2026.8.1",
     "repo": "https://github.com/openclaw/openclaw.git",
@@ -84,7 +84,7 @@
   "scripts": {
     "dev": "vite",
     "prebuild": "node scripts/generate-keyfrom-build-info.cjs",
-    "build": "tsc && vite build",
+    "build": "tsc && cross-env NODE_OPTIONS=--max-old-space-size=8192 vite build",
     "lint": "eslint src/",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
