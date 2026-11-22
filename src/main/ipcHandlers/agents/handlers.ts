@@ -33,7 +33,6 @@ export interface AgentHandlerDeps {
   getCoworkStore: () => CoworkStore;
   getCoworkEngineRouter: () => CoworkEngineRouter;
   getIMGatewayManager: () => IMGatewayManager | null;
-  refreshImSessionWorkingDirectoriesForAgent: (agentId: string) => number;
   resolveAgentWorkspacePath: (agentId: string) => string;
   syncOpenClawConfig: SyncOpenClawConfig;
 }
@@ -81,7 +80,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     getCoworkStore,
     getCoworkEngineRouter,
     getIMGatewayManager,
-    refreshImSessionWorkingDirectoriesForAgent,
     syncOpenClawConfig,
   } = deps;
 
@@ -151,9 +149,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           && previousAgent !== null
           && previousWorkingDirectory !== nextWorkingDirectory;
         const agent = getAgentManager().updateAgent(id, updates);
-        if (workingDirectoryChanged && agent) {
-          refreshImSessionWorkingDirectoriesForAgent(agent.id);
-        }
+        // [2026-11-20] 单向泵拆除：改 agent 工作目录不再批量改写其 IM 会话 cwd
+        //（refreshImSessionWorkingDirectoriesForAgent 已删，方案 A）。已有会话目录
+        // 自己维护；主进程 config 同步照旧 —— 引擎任务 cwd（非 831 schema 的
+        // agents.defaults.cwd）仍取 main agent 目录，这个不能停。
         const shouldSyncOpenClawConfig = Object.keys(updates).some(
           key => key !== 'pinned' && key !== 'sortOrder',
         );
@@ -165,9 +164,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           });
           syncOpenClawConfig({
             reason: workingDirectoryChanged ? 'agent-working-directory-updated' : 'agent-updated',
-            // 方案A: 选文件夹只做 config hot-update,不再整进程 hard-restart。
-            // cwd 变更已由 refreshImSessionWorkingDirectoriesForAgent 热更新;下一条消息
-            // main.ts 会重新读 agent.workingDirectory 并同步到 session.cwd,无需重启 gateway。
+            // cwd 变更走 config hot-update，不再整进程 hard-restart。
             restartGatewayIfRunning: false,
           }).catch(err => {
             console.error('[OpenClaw] config sync after agent update failed:', err);

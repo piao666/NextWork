@@ -35,7 +35,6 @@ interface IntegrationDependencies {
   defaultModel: () => string;
   sync: () => Promise<{ success: boolean }>;
   transaction: (operation: () => void) => void;
-  refreshWorkingDirectory?: (agentId: string) => void;
   bindIM?: BindCreatedAgent;
 }
 

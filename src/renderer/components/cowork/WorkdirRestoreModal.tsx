@@ -1,6 +1,5 @@
 import { FolderIcon } from '@heroicons/react/24/outline';
 import React from 'react';
-import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
 
@@ -24,6 +23,8 @@ interface WorkdirRestoreModalProps {
  *   - 「使用默认目录」→ cwd 直接落库为默认目录，继续对话。
  * 会话与模型数据不动（引擎转录在 engine home，cwd 只影响后续轮的落盘/执行），
  * 切完目录直接继续对话即可。
+ *
+ * 布局：absolute 覆盖右侧对话区并在其内居中（非整客户端居中），不锁侧边栏。
  */
 const WorkdirRestoreModal: React.FC<WorkdirRestoreModalProps> = ({
   missingCwd,
@@ -31,9 +32,14 @@ const WorkdirRestoreModal: React.FC<WorkdirRestoreModalProps> = ({
   onChooseNewFolder,
   onUseDefault,
 }) => {
+  // 2026-11-20 修正：不再 portal 到 document.body + fixed inset-0（那会盖住整个客户端、
+  // 居中于窗口，把侧边栏也锁死无法切会话）。改为 absolute inset-0 —— 挂载点是
+  // CoworkView 会话分支的 relative 容器，弹窗只覆盖右侧对话区并在其内居中，
+  // 会话列表照常可点；切走会话时父组件会关掉弹窗（见 CoworkView 的 dismiss effect）。
   const modal = (
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center">
-      {/* Backdrop：点外面不算选择，保持弹窗（用户必须二选一，避免误触后静默发错目录）。 */}
+    <div className="absolute inset-0 z-40 flex items-center justify-center">
+      {/* Backdrop：点外面不算选择，保持弹窗（用户必须二选一，避免误触后静默发错目录）。
+          只盖对话区，不盖侧边栏 —— 切会话由父组件 dismiss，不靠点 backdrop。 */}
       <div className="absolute inset-0 bg-black/40 dark:bg-black/60" />
 
       <div className="relative w-96 rounded-xl shadow-2xl bg-surface border border-border p-5">
@@ -74,11 +80,7 @@ const WorkdirRestoreModal: React.FC<WorkdirRestoreModalProps> = ({
     </div>
   );
 
-  if (typeof document === 'undefined') {
-    return modal;
-  }
-
-  return createPortal(modal, document.body);
+  return modal;
 };
 
 export default WorkdirRestoreModal;

@@ -333,6 +333,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     void verifySessionWorkingDirectory(sessionId, currentSession?.agentId, cwd, 'session-activate');
   }, [currentSession?.id, currentSession?.cwd, currentSession?.status, currentSession?.agentId, verifySessionWorkingDirectory]);
 
+  // 2026-11-20：切换会话时旧会话的恢复弹窗立即收掉。弹窗（2026-11-20 起只覆盖右侧
+  // 对话区、不锁侧边栏）指向的是它弹出的那个会话；用户切走说明先去干别的了，旧会话
+  // 的恢复诉求不该挡住新会话 —— 新会话激活腿会自己再校验，真丢了会对新会话再弹。
+  // 旧会话切回来时 redux cwd 仍是死路径，activate 腿照常再弹一次（d548f15eb 的台账
+  // 只吸收「已恢复落库」的窗口期，不吞未处理的丢失）。
+  useEffect(() => {
+    if (!workdirRestore) return;
+    if (currentSession?.id && workdirRestore.sessionId !== currentSession.id) {
+      console.log(
+        `[WorkdirVerify] session switched (${workdirRestore.sessionId} → ${currentSession.id}); dismissing restore modal.`,
+      );
+      workdirRestoreModalOpenRef.current = false;
+      setWorkdirRestore(null);
+    }
+  }, [currentSession?.id, workdirRestore]);
+
   /**
    * 把恢复后的目录落到库里并收尾（用户在弹窗里二选一之后）。
    * ⚠️ restore 目标由调用方显式传入，不能从 state 读：handleRestoreChooseFolder

@@ -565,7 +565,7 @@ export class OpenClawChannelSessionSync {
         listSessionMappings?: (platform?: Platform) => IMSessionMapping[];
       }).listSessionMappings;
       if (typeof listMappings !== 'function') return;
-      const mappings = listMappings.call(this.imStore);
+      const mappings: IMSessionMapping[] = listMappings.call(this.imStore);
       const stale = mappings.filter((mapping) => isHeartbeatWakeSessionMappingId(mapping.imConversationId));
       if (stale.length === 0) return;
 
@@ -593,23 +593,6 @@ export class OpenClawChannelSessionSync {
     } catch (error) {
       console.warn('[ChannelSessionSync] failed to clean up legacy heartbeat sessions:', error);
     }
-  }
-
-  private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
-    const resolvedCwd = this.getDefaultCwd(agentId).trim();
-    if (!resolvedCwd || session.cwd === resolvedCwd) {
-      return;
-    }
-
-    const updateSession = (this.coworkStore as { updateSession?: CoworkStore['updateSession'] }).updateSession;
-    if (!updateSession) {
-      return;
-    }
-
-    updateSession.call(this.coworkStore, session.id, { cwd: resolvedCwd }, { touchUpdatedAt: false });
-    console.debug(
-      `[ChannelSessionSync] corrected local session ${session.id} cwd for agent ${agentId} to ${resolvedCwd}`,
-    );
   }
 
   private resolveAgentIdForSessionKey(sessionKey: string, platform: Platform): string {
@@ -809,7 +792,9 @@ export class OpenClawChannelSessionSync {
           this.agentChangedSessionIds.add(newSession.id);
           return newSession.id;
         }
-        this.updateLocalSessionCwdIfNeeded(session, currentAgentId);
+        // [2026-11-20] 不再把已有 IM 会话的 cwd 纠正成当前 agent 默认目录（单向泵拆除，
+        // 用户拍板方案 A）：已有会话目录自己维护，丢了由恢复弹窗/主进程静默回退兜底；
+        // agent 默认目录只作为新建会话的初值（createChannelSession 一带）。
         console.log(
           '[ChannelSessionSync] existing cowork session found, reusing:',
           existingMapping.coworkSessionId,
@@ -929,9 +914,8 @@ export class OpenClawChannelSessionSync {
       }
     }
     if (existingMapping) {
-      const session = this.coworkStore.getSession(existingMapping.coworkSessionId);
-      if (session) {
-        this.updateLocalSessionCwdIfNeeded(session, existingMapping.agentId);
+      // [2026-11-20] 单向泵拆除：复用已有会话时不再把 cwd 纠正成 agent 默认目录。
+      if (this.coworkStore.getSession(existingMapping.coworkSessionId)) {
         this.syncedSessionKeys.set(sessionKey, existingMapping.coworkSessionId);
         if (
           existingMapping.imConversationId === parsed.conversationId &&
@@ -1389,7 +1373,7 @@ export class OpenClawChannelSessionSync {
     if (persistedSessionId) {
       const persistedSession = this.coworkStore.getSession(persistedSessionId, 0);
       if (persistedSession) {
-        this.updateLocalSessionCwdIfNeeded(persistedSession, agentId);
+        // [2026-11-20] 单向泵拆除：复用持久化 cron 会话时不再纠正 cwd。
         this.syncedSessionKeys.set(cronKey.cacheKey, persistedSessionId);
         // 同一个任务名下留下过多条本地会话时，只有最近这条会被复用，其余的是死壳
         // —— getSessionIdByScheduledTaskId 的 ORDER BY created_at DESC LIMIT 1。

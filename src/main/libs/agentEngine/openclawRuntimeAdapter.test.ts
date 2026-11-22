@@ -16651,14 +16651,11 @@ test('a user turn start older than the grace window stops shielding the session'
   expect(session.status).toBe('error');
 });
 
-// 2026-11-19 线上事故（Mac 1.1.2，会话 e4cc8226 / job 14f956be）的正身：
-// 15:05:25 用户改 agent 工作目录 → refreshImSessionWorkingDirectoriesForAgent
-// → clearChannelSessionCache 无条件清空 cronRunsInFlight（updatedCount=0 纯误清）
-// → 15:05:32 轮询把还在流式输出的 run e0905086 判成「stale running left by a
-// previous process」落假错条。cwd 热更新改用窄方法 refreshImChannelSessionDirectoryCache
-// 后，在飞追踪不再作废。两条对照钉住：窄方法保留追踪（不落错条）；全清照旧收掉
-//（既有语义不动）。生产路径里 channelSessionSync 必然已装配（clearChannelSessionCache
-// 的清空动作在它缺席时会提前 return），两条用例都注入 stub 走完整链路。
+// 2026-11-19 线上事故（Mac 1.1.2，会话 e4cc8226 / job 14f956be）曾用
+// clearChannelSessionCache 的窄方法（refreshImChannelSessionDirectoryCache）区分
+// 「cwd 热更新」与「全清」两条路；2026-11-20 方案 A 拆除单向泵后 agent 目录热更新
+// 不再改任何 IM 会话 cwd，窄方法连同其触发链一并移除，本用例钉住的全清语义
+//（在飞追踪作废、stale run 判假错条那条链）仍然成立。
 const attachChannelSyncStub = (adapter: OpenClawRuntimeAdapter): void => {
   adapter.setChannelSessionSync({
     clearCache: () => {},
@@ -16666,22 +16663,7 @@ const attachChannelSyncStub = (adapter: OpenClawRuntimeAdapter): void => {
   } as unknown as Parameters<OpenClawRuntimeAdapter['setChannelSessionSync']>[0]);
 };
 
-test('an IM working-directory refresh does not drop in-flight cron run tracking', () => {
-  const { session, store, getUpdateSessionCalls } = createReconcileStore([]);
-  session.status = 'running';
-  const adapter = new OpenClawRuntimeAdapter(store, {});
-  adapter.on('error', vi.fn());
-  attachChannelSyncStub(adapter);
-  setCronRunInFlight(adapter, session.id);
-
-  adapter.refreshImChannelSessionDirectoryCache();
-
-  expect(syncCronRunStatus(adapter, session.id)).toBe(false);
-  expect(session.status).toBe('running');
-  expect(getUpdateSessionCalls()).toHaveLength(0);
-});
-
-test('a full channel cache clear still drops in-flight tracking (contrast with the cwd refresh)', () => {
+test('a full channel cache clear still drops in-flight tracking', () => {
   const { session, store } = createReconcileStore([]);
   session.status = 'running';
   const adapter = new OpenClawRuntimeAdapter(store, {});

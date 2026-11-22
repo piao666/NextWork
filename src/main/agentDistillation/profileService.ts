@@ -21,7 +21,6 @@ interface ProfileDependencies {
   workspace: (agentId: string) => string;
   sync: () => Promise<{ success: boolean }>;
   assertOwner: (agentId: string) => void;
-  refreshWorkingDirectory?: (agentId: string) => void;
   skillNames?: () => Array<{ skillKey: string; nameZh?: string }>;
 }
 
@@ -108,10 +107,7 @@ export class AgentProfileService {
       if (PROFILE_FILES.some(file => snapshot.files[file].trim() !== input.files[file].trim())) throw new DistillationError(DistillationErrorCode.Conflict);
       this.store.saveProfile(input.agentId, snapshot.revision, snapshot);
       fs.unlinkSync(journalPath);
-      if (updates.workingDirectory !== nextUpdates.workingDirectory) {
-        try { this.deps.refreshWorkingDirectory?.(input.agentId); }
-        catch (error) { console.error('[Distillation] Session directory refresh failed', error); }
-      }
+      // [2026-11-20] agent 目录热更新不再刷 IM 会话 cwd（单向泵拆除，方案 A）。
       return snapshot;
     } catch (error) {
       if (journalWritten) {

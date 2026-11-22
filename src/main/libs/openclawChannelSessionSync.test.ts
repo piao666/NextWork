@@ -336,11 +336,8 @@ test('channel sync reuses a persisted scheduled task session after restart', () 
   expect(getSessionIdByScheduledTaskId).toHaveBeenCalledTimes(1);
   expect(getSessionIdByScheduledTaskId).toHaveBeenCalledWith('daily-monitor', 'ops');
   expect(getSession).toHaveBeenCalledWith('persisted-cron-session', 0);
-  expect(updateSession).toHaveBeenCalledWith(
-    'persisted-cron-session',
-    { cwd: '/repo/ops' },
-    { touchUpdatedAt: false },
-  );
+  // [2026-11-20 方案 A] 复用不再纠正 cwd（单向泵拆除）：/repo/old 原样保留。
+  expect(updateSession).not.toHaveBeenCalled();
   expect(createSession).not.toHaveBeenCalled();
 });
 
@@ -1091,7 +1088,11 @@ test('channel sync backfills the real OpenClaw session key for existing mappings
   expect(updateSessionOpenClawSessionKey).toHaveBeenCalledWith('dm:ou_123', 'feishu', sessionKey, 'main');
 });
 
-test('channel sync corrects existing mapping cwd from the current bound agent', () => {
+// [2026-11-20 方案 A·单向泵拆除] 改 agent 默认目录不再改写已有 IM 会话的 cwd：
+// 11-19 现场（微信会话 931e5b01 被 refresh 批量刷成 D:\test，清空后无人回刷，
+// 死路径留库弹恢复窗）。现在复用已有会话必须原样保留其 cwd —— 目录真丢了由
+// 恢复弹窗（渲染层）/ resolveTaskWorkingDirectory 静默回退（主进程）兜底。
+test('channel sync reuses an existing mapping without touching its cwd', () => {
   const updateSession = vi.fn();
   const sync = new OpenClawChannelSessionSync({
     coworkStore: {
@@ -1142,11 +1143,7 @@ test('channel sync corrects existing mapping cwd from the current bound agent', 
   const sessionKey = 'agent:writer:feishu:dm:ou_123';
 
   expect(sync.resolveOrCreateSession(sessionKey)).toBe('cowork-1');
-  expect(updateSession).toHaveBeenCalledWith(
-    'cowork-1',
-    { cwd: '/repo/writer' },
-    { touchUpdatedAt: false },
-  );
+  expect(updateSession).not.toHaveBeenCalled();
 });
 
 test('channel sync creates separate local sessions for the same group under different agents', () => {

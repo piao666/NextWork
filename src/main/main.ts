@@ -5815,50 +5815,6 @@ const getIMGatewayManager = () => {
   return imGatewayManager;
 };
 
-const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => {
-  const normalizedAgentId = agentId.trim() || AgentId.Main;
-  const resolvedCwd = resolveAgentDefaultWorkingDirectory(normalizedAgentId);
-  if (!resolvedCwd) {
-    return 0;
-  }
-
-  try {
-    const imStore = getIMGatewayManager().getIMStore();
-    const coworkStore = getCoworkStore();
-    let updatedCount = 0;
-
-    for (const mapping of imStore.listSessionMappings()) {
-      if ((mapping.agentId || AgentId.Main) !== normalizedAgentId) {
-        continue;
-      }
-
-      const session = coworkStore.getSession(mapping.coworkSessionId);
-      if (!session || session.cwd === resolvedCwd) {
-        continue;
-      }
-
-      coworkStore.updateSession(session.id, { cwd: resolvedCwd }, { touchUpdatedAt: false });
-      updatedCount += 1;
-    }
-
-    if (updatedCount > 0) {
-      console.debug(
-        `[ChannelSessionSync] refreshed ${updatedCount} IM session working directories for agent ${normalizedAgentId} to ${resolvedCwd}`,
-      );
-      // [2026-11-19] 两处收口：
-      // ① 收进 updatedCount>0 —— cwd 没影响任何 IM 会话时不再碰任何缓存（当天
-      //   线上事故：updatedCount=0 仍无条件全清，把在飞 cron run 误杀成
-      //   「应用退出或被重启」假错条，详见 adapter 侧窄方法注释）；
-      // ② 全清换成窄方法 —— 只重建 IM 会话缓存，在飞 run 追踪（cronRunsInFlight
-      //   / 归属钉）无论何时都不因 cwd 热更新作废。
-      openClawRuntimeAdapter?.refreshImChannelSessionDirectoryCache();
-    }
-    return updatedCount;
-  } catch (error) {
-    console.warn('[ChannelSessionSync] failed to refresh IM session working directories:', error);
-    return 0;
-  }
-};
 
 type CoworkImageAttachmentMain = {
   name: string;
@@ -15517,7 +15473,6 @@ if (sessionAgentId !== 'main') {
     getCoworkStore,
     getCoworkEngineRouter,
     getIMGatewayManager,
-    refreshImSessionWorkingDirectoriesForAgent,
     resolveAgentWorkspacePath,
     syncOpenClawConfig,
   });
@@ -20494,7 +20449,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     })();
 
     registerDistillationHandlers({
-      refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
+      // [2026-11-20] refreshWorkingDirectory（agent 目录热更新刷 IM 会话）已随单向泵
+      // 拆除移除：已有 IM 会话 cwd 不再被 agent 默认目录改写（方案 A，见
+      // openclawChannelSessionSync 复用路径注释）。
       bindIM: (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings),
       db: store.getDatabase(),
       transaction: operation => getCoworkStore().runSessionTransaction(operation),
