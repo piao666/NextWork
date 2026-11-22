@@ -34,6 +34,22 @@ import {
 import { writeSkillUsageAppliedVerdicts } from "./curator.js";
 
 const APPLIED_JUDGE_TIMEOUT_MS = 120_000;
+/**
+ * 1122：判定失败的重试预算（10s / 30s，最多两次）。
+ *
+ * 现场（1122 用户自测）：网关在重启窗口处于 draining 时，run 结束触发的判定
+ * run 被 `GatewayDrainingError` 直接拒绝——判定失败只 warn 就把这次证据永久
+ * 丢在 NULL（无补判入口）。用户重建 runtime / 升级应用时会反复碰到。
+ * draining 通常持续几秒到几十秒，延迟重试即可覆盖；判定输入（prompt/正文/
+ * 工具序列）全部在内存，重试无需重新读盘。
+ */
+const APPLIED_JUDGE_RETRY_DELAYS_MS: readonly number[] = [10_000, 30_000];
+
+/** 只重试瞬时性错误（网关 draining / 连接抖动）；认证、参数等永久错误不重试。 */
+function isRetryableJudgeError(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return /draining|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|timed? ?out/i.test(text);
+}
 const APPLIED_JUDGE_SESSION_SEGMENT = "skill-workshop-applied-judge";
 const log = createSubsystemLogger("skills/workshop");
 
@@ -45,8 +61,15 @@ export type AppliedJudgeParams = {
   messages: readonly unknown[];
   /** 本 run 触发了 skill.used 的全部技能（`consumeRunSkillUsage` 的产物）。 */
   usedSkills: readonly RunSkillUsage[];
-  /** run 的 sessionKey（回写 `skill_usage_sessions.session_id` 用）。 */
+  /** run 的 sessionKey（回写 `skill_usage_sessions.session_id` 的兜底）。 */
   sessionKey: string;
+  /**
+   * 会话实例 id（裸 UUID）。1122 第二层根因：明细插入侧（curator.recordSkillUsage）
+   * 的 `session_id` 优先存 UUID、仅缺 sessionId 时才退 sessionKey；判定回写此前
+   * 固定用 sessionKey，两串不相等 → UPDATE WHERE 永远 0 行命中，verdict 落不了库。
+   * 回写必须镜像插入侧的兜底链：`sessionId || sessionKey`。
+   */
+  sessionId?: string;
   workspaceDir: string;
   /** 根会话归因（沿 spawnedBy 回溯；拿不到时 undefined）。 */
   rootSessionId?: string;
@@ -137,89 +160,114 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
   const prompt = buildAppliedJudgePrompt({ skills: judgeInputs });
   const modelRef =
     params.modelRef ?? resolveDefaultModelForAgent({ cfg: params.config, agentId: params.agentId });
-  const runId = `${APPLIED_JUDGE_SESSION_SEGMENT}:${randomUUID()}`;
-  const preparedRunAdmission = prepareSystemAgentRunAdmission(
-    params.config,
-    runId,
-    params.agentId,
-    "skill-workshop.applied-judge",
-  );
-  let rawOutput = "";
-  try {
-    const sessionId = randomUUID();
-    const sessionKey = `agent:${params.agentId}:${APPLIED_JUDGE_SESSION_SEGMENT}:incognito-${sessionId}`;
-    const { runEmbeddedAgent } = await import("../../agents/embedded-agent.js");
-    const result = await runEmbeddedAgent({
-      preparedRunAdmission,
-      sessionId,
-      sessionKey,
-      sandboxSessionKey: sessionKey,
-      sessionManager: SessionManager.inMemory(params.workspaceDir),
-      sessionPersistence: "detached",
-      agentId: params.agentId,
-      trigger: "manual",
-      lane: CommandLane.SkillWorkshopReview,
-      agentHarnessId: "openclaw",
-      agentHarnessRuntimeOverride: "openclaw",
-      workspaceDir: params.workspaceDir,
-      config: params.config,
-      prompt,
-      provider: modelRef.provider,
-      model: modelRef.model,
-      modelSelectionLocked: true,
-      modelFallbacksOverride: [],
-      timeoutMs: APPLIED_JUDGE_TIMEOUT_MS,
-      runId,
-      // 判定 run 不需要任何工具：模型只读 prompt 里的序列，直接回答。
-      toolsAllow: [],
-      disableTrajectory: true,
-      bootstrapContextMode: "lightweight",
-      skillsSnapshot: { prompt: "", skills: [] },
-      verboseLevel: "off",
-      reasoningLevel: "off",
-      suppressToolErrorWarnings: true,
-    });
-    rawOutput = (result.payloads ?? [])
-      .filter((payload) => !payload.isError && typeof payload.text === "string")
-      .map((payload) => payload.text as string)
-      .join("\n");
-  } catch (error) {
-    // 判定失败：行保持 pending（applied_status 仍为 NULL），下次 run 再判。
-    log.warn(`applied judge run failed: ${String(error)}`);
-    return;
-  } finally {
-    preparedRunAdmission.close();
-  }
 
-  const verdicts = parseAppliedVerdicts(
-    rawOutput,
-    judgeInputs.map((input) => input.skillKey),
-  );
-  if (verdicts.size === 0) {
-    // 输出里一个可识别的结论都没有 —— 保持 pending，不做乐观假设。
-    log.debug("applied judge produced no parseable verdicts");
-    return;
-  }
-  const writes = judgeInputs.flatMap((input) => {
-    const verdict = verdicts.get(input.skillKey);
-    if (!verdict) {
-      return [];
+  /**
+   * 1122：单次判定尝试。失败且属于瞬时性错误（draining / 连接抖动）时，
+   * 按 APPLIED_JUDGE_RETRY_DELAYS_MS 延迟重试（fire-and-forget，不阻塞调用方）。
+   * runId / session / admission 每次尝试都重新生成，避免复用已失败的凭据。
+   */
+  const attemptJudgeRun = async (attempt: number): Promise<void> => {
+    const runId = `${APPLIED_JUDGE_SESSION_SEGMENT}:${randomUUID()}`;
+    const preparedRunAdmission = prepareSystemAgentRunAdmission(
+      params.config,
+      runId,
+      params.agentId,
+      "skill-workshop.applied-judge",
+    );
+    let rawOutput = "";
+    try {
+      const sessionId = randomUUID();
+      const sessionKey = `agent:${params.agentId}:${APPLIED_JUDGE_SESSION_SEGMENT}:incognito-${sessionId}`;
+      const { runEmbeddedAgent } = await import("../../agents/embedded-agent.js");
+      const result = await runEmbeddedAgent({
+        preparedRunAdmission,
+        sessionId,
+        sessionKey,
+        sandboxSessionKey: sessionKey,
+        sessionManager: SessionManager.inMemory(params.workspaceDir),
+        sessionPersistence: "detached",
+        agentId: params.agentId,
+        trigger: "manual",
+        lane: CommandLane.SkillWorkshopReview,
+        agentHarnessId: "openclaw",
+        agentHarnessRuntimeOverride: "openclaw",
+        workspaceDir: params.workspaceDir,
+        config: params.config,
+        prompt,
+        provider: modelRef.provider,
+        model: modelRef.model,
+        modelSelectionLocked: true,
+        modelFallbacksOverride: [],
+        timeoutMs: APPLIED_JUDGE_TIMEOUT_MS,
+        runId,
+        // 判定 run 不需要任何工具：模型只读 prompt 里的序列，直接回答。
+        toolsAllow: [],
+        disableTrajectory: true,
+        bootstrapContextMode: "lightweight",
+        skillsSnapshot: { prompt: "", skills: [] },
+        verboseLevel: "off",
+        reasoningLevel: "off",
+        suppressToolErrorWarnings: true,
+      });
+      rawOutput = (result.payloads ?? [])
+        .filter((payload) => !payload.isError && typeof payload.text === "string")
+        .map((payload) => payload.text as string)
+        .join("\n");
+    } catch (error) {
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      const retryDelayMs = APPLIED_JUDGE_RETRY_DELAYS_MS[attempt];
+      if (retryDelayMs !== undefined && isRetryableJudgeError(error)) {
+        // 1122：draining / 抖动属于瞬时性失败——证据行保持在 pending，延迟重试
+        // 补判；判定输入全在内存闭包里，重试无需重新读盘。
+        log.warn(
+          `applied judge run failed (attempt ${attempt + 1}/${APPLIED_JUDGE_RETRY_DELAYS_MS.length + 1}), retrying in ${retryDelayMs / 1000}s: ${detail}`,
+        );
+        setTimeout(() => {
+          void attemptJudgeRun(attempt + 1).catch((retryError: unknown) => {
+            log.warn(`applied judge retry threw: ${String(retryError)}`);
+          });
+        }, retryDelayMs);
+        return;
+      }
+      // 判定失败：行保持 pending（applied_status 仍为 NULL），下次 run 再判。
+      log.warn(`applied judge run failed: ${detail}`);
+      return;
+    } finally {
+      preparedRunAdmission.close();
     }
-    return [
-      {
-        skillFile: input.skillFile,
-        sessionId: params.sessionKey,
-        status: appliedVerdictToStatus(verdict),
-        evidence: JSON.stringify({
-          judge: "applied-model-judge",
-          verdict,
-          anchorOrdinal: input.readAnchorOrdinal,
-          stepCount: input.toolSteps.length,
-        }),
-        rootSessionId: params.rootSessionId ?? null,
-      },
-    ];
-  });
-  const written = writeSkillUsageAppliedVerdicts({ verdicts: writes });
-  log.debug(`applied judge wrote ${written} verdict(s)`);
+
+    const verdicts = parseAppliedVerdicts(
+      rawOutput,
+      judgeInputs.map((input) => input.skillKey),
+    );
+    if (verdicts.size === 0) {
+      // 输出里一个可识别的结论都没有 —— 保持 pending，不做乐观假设。
+      log.debug("applied judge produced no parseable verdicts");
+      return;
+    }
+    const writes = judgeInputs.flatMap((input) => {
+      const verdict = verdicts.get(input.skillKey);
+      if (!verdict) {
+        return [];
+      }
+      return [
+        {
+          skillFile: input.skillFile,
+          sessionId: params.sessionId?.trim() || params.sessionKey,
+          status: appliedVerdictToStatus(verdict),
+          evidence: JSON.stringify({
+            judge: "applied-model-judge",
+            verdict,
+            anchorOrdinal: input.readAnchorOrdinal,
+            stepCount: input.toolSteps.length,
+          }),
+          rootSessionId: params.rootSessionId ?? null,
+        },
+      ];
+    });
+    const written = writeSkillUsageAppliedVerdicts({ verdicts: writes });
+    log.debug(`applied judge wrote ${written} verdict(s)`);
+  };
+
+  await attemptJudgeRun(0);
 }
