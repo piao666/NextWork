@@ -329,6 +329,7 @@ import {
   isInSyncToleratingCronWakeAndLocalTail,
   isPendingScheduledTaskRunEntry,
   isSameReconciledEntryWithCronWrapper,
+  mergeLocalOnlyCronRunEntries,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
@@ -23737,6 +23738,20 @@ this.logAssistantModelLabel(
       entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries, {
         isRunActive: (runKey, timestamp) => this.isCronRunActive(runKey, sessionId, timestamp),
       });
+
+      // 投递失败的 cron 轮产出只存在于本地（引擎 IM transcript 里没有这一轮，
+      // delivery mirror 只带成功投递的结果）。上面两条替换分支的保护都只覆盖
+      // 「连续尾部」，夹在中间的失败轮正文会被整窗覆盖抹掉 —— 2026-11-19
+      // 歌曲分享 2bd592a8 现场（full replace local 7 → auth 4 丢掉两轮正文）。
+      // 这里按 cron run 标记把它们插回原位。
+      const entriesBeforeCronRunMerge = entriesToStore.length;
+      entriesToStore = mergeLocalOnlyCronRunEntries(entriesToStore, localEntries, authoritativeEntries);
+      if (entriesToStore.length > entriesBeforeCronRunMerge) {
+        console.log(
+          '[Reconcile] preserved local-only cron run entries — sessionId:', sessionId,
+          'count:', entriesToStore.length - entriesBeforeCronRunMerge,
+        );
+      }
 
       this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));
       this.channelSyncCursor.set(sessionId, authoritativeEntries.length);

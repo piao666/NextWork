@@ -1,5 +1,6 @@
+import { containsAgentsManagedMarker } from '../../shared/agent/agentsMd';
 import {
-  AGENTS_MANAGED_MARKER,   DistillationErrorCode, type DistillationInput, type DistillationPlan, DISTILLED_SKILL_PREFIX,
+  DistillationErrorCode, type DistillationInput, type DistillationPlan, DISTILLED_SKILL_PREFIX,
 ExperienceTarget, type ExperienceUnit, PROFILE_FILES, ProfileFile,
 } from '../../shared/agentDistillation/contracts';
 import { DistillationError } from './errors';
@@ -104,7 +105,7 @@ export function validateArtifacts(artifacts: DistillationArtifacts): void {
   const limits = { [ProfileFile.Agents]: 8000, [ProfileFile.Identity]: 600, [ProfileFile.Soul]: 3000, [ProfileFile.User]: 4000 };
   for (const file of PROFILE_FILES) {
     const content = artifacts.files[file];
-    if (!content?.trim() || content.length > limits[file] || content.includes(AGENTS_MANAGED_MARKER)
+    if (!content?.trim() || content.length > limits[file] || containsAgentsManagedMarker(content)
       || /\{\{[^}]+\}\}|\bTODO\b/.test(content)) {
       throw new DistillationError(DistillationErrorCode.InvalidOutput, `Invalid ${file}`);
     }

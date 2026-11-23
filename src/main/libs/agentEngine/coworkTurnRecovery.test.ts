@@ -918,6 +918,28 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     )).toBe(true);
   });
 
+  /**
+   * 2026-11-23（客户机 wutata，诊断包 4f69e645，会话 4f69e645「办理韩国5年签证」）：
+   * 咨询类答案的惯例收尾是「来源：URL」，末字符落在 `/` 或数字上，四条完整答案
+   * 因此被判半句截断、同模型重驱 3 次烧尽预算（答案刷 4 遍 + 中性提示）。
+   * 正例必须放过；下面那条边界守住「URL 不是最后一段」的截断形态仍要命中。
+   */
+  test('1123 现场：以来源 URL 收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '可以代取。代取人带齐四样：委托书、代取人身份证、申请人身份证、回执单原件。'
+      + '领取时间工作日 09:00–18:00。\n\n'
+      + '来源：北京签证申请中心公告及附件 https://www.visaforkorea-bj.com/customercenter/faq/list/',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '是。官方通知原文要求照片为「申请日之前的 6 个月以内拍摄」。\n\n'
+      + '来源：https://overseas.mofa.go.kr/cn-zh/brd/m_1210/view.do?seq=761586',
+    )).toBe(false);
+    // 边界：URL 后面还有正文 ⇒ 不是链接收尾，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      '详见 https://www.visaforkorea-bj.com/customercenter/faq/list/ 然后继续',
+    )).toBe(true);
+  });
+
   /** 收窄的边界：完成态标记落在**末句**里，收工总结丢了句号的保护不缩水。 */
   test('完成态标记落在末句时排除照旧（收工总结丢句号形态）', () => {
     expect(looksLikeMidSentenceTruncation(

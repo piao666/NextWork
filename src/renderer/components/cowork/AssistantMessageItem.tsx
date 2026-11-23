@@ -4,6 +4,7 @@ import { type CoworkGoal } from '../../../shared/cowork/goal';
 import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { stripTrailingDecorativeRules } from '../../utils/decorativeDivider';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import MarkdownContent from '../MarkdownContent';
 import AssistantMessageMeta from './AssistantMessageMeta';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
@@ -62,7 +63,10 @@ const AssistantMessageItem: React.FC<{
   // 引擎把「跑失败」的兜底文案写成一条普通 assistant 消息，错误文案链覆盖不到，
   // 这里补一次中文化（只认引擎那两条模板，普通英文回复不受影响）。
   const rawContent = localizeEngineFallbackAssistantText(mappedContent);
-  const proposedPlan = parseProposedPlanBlock(rawContent);
+  // 旧版引擎回放时把展示用图片引用块转成内部英文占位（`[session:history] omitted
+  // image payload: …`），已经落进存量消息。展示侧逐行剥掉，不回写 DB。
+  const contentWithoutInternalOmits = stripInternalMediaOmissionLines(rawContent);
+  const proposedPlan = parseProposedPlanBlock(contentWithoutInternalOmits);
   // 模型爱在结尾手打一条装饰横线(全角框线 / `---`),任务正文压根没要求 —— 展示侧统一剥掉。
   // 只动结尾的纯线条行,含汉字/字母/数字的行一律保留,详见 decorativeDivider.ts。
   const displayContent = stripTrailingDecorativeRules(

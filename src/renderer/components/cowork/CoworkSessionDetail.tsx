@@ -147,6 +147,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
@@ -180,6 +181,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
   shouldLoadNewerConversationMessages,
+  shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
 import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
@@ -330,8 +332,7 @@ const getLocalServiceProjectMetadataKey = (
 const NAV_SCROLL_LOCK_DURATION = 800;
 const NAV_BOTTOM_SNAP_THRESHOLD = 20;
 const WHEEL_DELTA_LINE_HEIGHT = 16;
-const SCROLL_TO_BOTTOM_SETTLE_THRESHOLD = 24;
-const SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS = [600, 1200, 1800] as const;
+const SCROLL_TO_BOTTOM_FALLBACK_DELAY_MS = 800;
 const AutoScrollDetachSource = {
   ConversationWheel: 'conversation_wheel',
   ScrollToBottomControlWheel: 'scroll_to_bottom_control_wheel',
@@ -1233,10 +1234,8 @@ const ArtifactTabPlusIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => 
   </svg>
 );
 
-// relative z-[15]：溢出时标签栏两端的滚动渐隐遮罩是 z-10，关闭按钮必须浮在它上面，
-// 又不能高过固定「+」的 z-20，所以取中间值。
 const artifactTabCloseButtonClassName =
-  'relative z-[15] mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
+  'mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
 
 const ArtifactBrowserTabIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -4292,20 +4291,27 @@ if (isAgentBrowserPreviewTabOpen) {
     syncRailThumb(container);
     syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const scrollToBottomSettled = scrollToBottomIntentRef.current
+      && shouldSettleScrollToBottomIntent(distanceToBottom);
+    if (scrollToBottomSettled) {
+      scrollToBottomIntentRef.current = false;
+      clearScrollToBottomSettleTimers();
+      userDetachedFromBottomRef.current = false;
+      updateShouldAutoScroll(true);
+    }
     const nextShouldAutoScroll = shouldAutoScrollForPosition(
       distanceToBottom,
       userDetachedFromBottomRef.current,
+      scrollToBottomIntentRef.current,
     );
-    if (userDetachedFromBottomRef.current && nextShouldAutoScroll) {
+    if (!scrollToBottomSettled && userDetachedFromBottomRef.current && nextShouldAutoScroll) {
       userDetachedFromBottomRef.current = false;
       logAutoScrollDiagnostic(
         `Auto-scroll reattached at conversation bottom; session=${currentSession?.id ?? 'unknown'}; distanceToBottom=${Math.max(0, Math.round(distanceToBottom))}.`,
       );
     }
-    updateShouldAutoScroll(nextShouldAutoScroll);
-    if (scrollToBottomIntentRef.current && distanceToBottom <= SCROLL_TO_BOTTOM_SETTLE_THRESHOLD) {
-      scrollToBottomIntentRef.current = false;
-      clearScrollToBottomSettleTimers();
+    if (!scrollToBottomSettled) {
+      updateShouldAutoScroll(nextShouldAutoScroll);
     }
 
     // Check if content overflows the container (use functional updater to avoid redundant re-renders)
@@ -4453,9 +4459,7 @@ if (isAgentBrowserPreviewTabOpen) {
     clearScrollToBottomSettleTimers();
     userDetachedFromBottomRef.current = false;
     scrollToBottomIntentRef.current = true;
-    if (prefersReducedMotion) {
-      updateShouldAutoScroll(true);
-    }
+    updateShouldAutoScroll(false);
     container.scrollTo({
       top: container.scrollHeight,
       behavior: prefersReducedMotion ? 'auto' : 'smooth',
@@ -4463,27 +4467,20 @@ if (isAgentBrowserPreviewTabOpen) {
     const lastRail = railItemCountRef.current > 0 ? railItemCountRef.current - 1 : -1;
     currentRailIndexRef.current = lastRail;
     setCurrentRailIndex(lastRail);
-    SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS.forEach((delayMs, index) => {
-      const timer = setTimeout(() => {
-        if (!scrollToBottomIntentRef.current) return;
-        const latestContainer = scrollContainerRef.current;
-        if (!latestContainer) return;
-        const latestDistance = latestContainer.scrollHeight - latestContainer.scrollTop - latestContainer.clientHeight;
-        if (latestDistance <= SCROLL_TO_BOTTOM_SETTLE_THRESHOLD) {
-          scrollToBottomIntentRef.current = false;
-          clearScrollToBottomSettleTimers();
-          updateShouldAutoScroll(true);
-          return;
-        }
-        latestContainer.scrollTo({
-          top: latestContainer.scrollHeight,
-          behavior: prefersReducedMotion || index === SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS.length - 1
-            ? 'auto'
-            : 'smooth',
-        });
-      }, delayMs);
-      scrollToBottomSettleTimersRef.current.push(timer);
-    });
+    const timer = setTimeout(() => {
+      if (!scrollToBottomIntentRef.current) return;
+      const latestContainer = scrollContainerRef.current;
+      if (!latestContainer) return;
+      latestContainer.scrollTo({
+        top: latestContainer.scrollHeight,
+        behavior: 'auto',
+      });
+      scrollToBottomIntentRef.current = false;
+      clearScrollToBottomSettleTimers();
+      userDetachedFromBottomRef.current = false;
+      updateShouldAutoScroll(true);
+    }, SCROLL_TO_BOTTOM_FALLBACK_DELAY_MS);
+    scrollToBottomSettleTimersRef.current.push(timer);
   }, [clearScrollToBottomSettleTimers, currentSession?.id, updateShouldAutoScroll]);
 
   const handleScrollToBottomWheel = useCallback((event: React.WheelEvent<HTMLButtonElement>) => {
@@ -6514,7 +6511,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.FileList
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6552,7 +6549,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab
                           || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
                           || tab.id !== activeBrowserPreviewTabId
@@ -6589,7 +6586,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.AgentBrowser
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6630,7 +6627,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.Subagents
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6665,7 +6662,7 @@ if (isAgentBrowserPreviewTabOpen) {
                       <div
                         key={tab.id}
                         data-artifact-preview-active={isActive ? 'true' : undefined}
-                        className={`non-draggable group flex h-7 max-w-[190px] shrink-0 items-center rounded-lg text-xs transition-colors ${
+                        className={`non-draggable group relative flex h-7 max-w-[190px] shrink-0 items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                           isActive
                             ? 'bg-surface-raised text-foreground shadow-sm'
                             : 'text-secondary hover:bg-surface hover:text-foreground'
@@ -6738,13 +6735,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 )}
                 {(artifactTabsCanScrollLeft || artifactTabsCanScrollRight) && (
                   <>
-                    {/*
-                      2026-11-07：多标签溢出时贴边的标签（含 × 关闭按钮）整块被这两块遮罩糊住，
-                      表现成「多文件时关闭按钮没有了」。
-                      - × 已抬到 z-[15]（见 artifactTabCloseButtonClassName），保证浮在 z-10 遮罩之上；
-                      - 这里再去掉 backdrop-blur-sm（它模糊的是遮罩下方的标签本体，只会让边缘更脏），
-                        并把实心段收短，滚动提示仍然保留。
-                    */}
+                    {/* 激活标签整体高于渐隐遮罩，避免关闭按钮脱离标签背景单独悬浮。 */}
                     {artifactTabsCanScrollLeft && (
                       <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10 bg-gradient-to-r from-background from-[25%] to-transparent [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
                     )}
@@ -7256,7 +7247,7 @@ if (isAgentBrowserPreviewTabOpen) {
                             />
                           ) : (
                             <MarkdownContent
-                              content={item.content}
+                              content={stripInternalMediaOmissionLines(item.content)}
                               className="prose dark:prose-invert max-w-none text-xs leading-5"
                               resolveLocalFilePath={resolveLocalFilePath}
                               showRevealInFolderAction

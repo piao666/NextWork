@@ -166,6 +166,27 @@ describe("tool image sanitizing", () => {
     expect((out[0] as { type: "text"; text: string }).text).toContain("missing data or mimeType");
   });
 
+  it("keeps display-only managed media reference blocks intact", async () => {
+    // Gateway-added media blocks reference on-disk bytes (`url`/`openUrl`/
+    // `artifactId`) and intentionally have no inline `data`. Treating them as
+    // corrupt images wrote `[session:history] omitted image payload: ...` into
+    // persisted assistant replies (diagnostics 65654105).
+    const referenceBlock = {
+      type: "image" as const,
+      artifactId: "artifact_managed_image_123",
+      url: "/api/chat/media/outgoing/session/123/full",
+      openUrl: "/api/chat/media/outgoing/session/123/full",
+      alt: "第1关效果图.png",
+      mimeType: "image/png",
+      width: 750,
+      height: 1334,
+      sizeBytes: 512_000,
+    };
+    const out = await sanitizeContentBlocksImages([referenceBlock], "session:history");
+    expect(out).toEqual([referenceBlock]);
+    expect(JSON.stringify(out)).not.toContain("omitted image payload");
+  });
+
   it("screenshot-shaped tool result round-trips with valid image block", async () => {
     const png = createSolidPngBuffer(100, 100, { r: 0, g: 128, b: 0 });
     const base64 = png.toString("base64");
