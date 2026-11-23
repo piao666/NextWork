@@ -19,6 +19,17 @@ export type OfficeFileError = typeof OfficeFileError[keyof typeof OfficeFileErro
 
 export type OfficeResult<T> = { success: true; value: T } | { success: false; code: OfficeFileError };
 
+/**
+ * 渲染进程内联渲染（预览与编辑器）的软上限（2026-11-23）。
+ *
+ * docx-preview 与 @docx-editor.dev 都在渲染主线程上同步解析/排版整个包：
+ * word/document.xml 10MB（实测 29,805 段）会把渲染进程冻结到会话都切不动
+ * （诊断包 2eb16678）。主进程的编辑准入（WORD_PACKAGE_LIMITS 25MB/100MB）
+ * 挡不住这种体量。超过此值的文件：编辑器链直接拒开（TooLarge 提示卡，
+ * 可转预览或系统应用）；预览链先出确认闸再渲染。
+ */
+export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
+
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {
   readOnly: TReason[];

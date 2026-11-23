@@ -1,5 +1,5 @@
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, OFFICE_DOC_RENDER_SAFE_MAX_BYTES, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -125,15 +125,31 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     const opened = this.opened;
     if (!opened) return;
     this.loading = true;
+    // 2026-11-23 埋点：定位大 docx 在编辑器链的冻结点（诊断包 2eb16678）。
+    const bytes = opened.recovery?.bytes ?? opened.bytes;
+    const initT0 = performance.now();
+    console.error(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
+    // 大文档闸：编辑器在渲染主线程同步解析整个包（实测 10MB/29,805 段把
+    // isOpening 卡死在 poll#0），主进程 25MB 准入挡不住这种体量。拒开编辑器，
+    // 走 TooLarge 提示卡（可转预览/系统打开）。
+    if (bytes.byteLength > OFFICE_DOC_RENDER_SAFE_MAX_BYTES) {
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${OFFICE_DOC_RENDER_SAFE_MAX_BYTES}`);
+      this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
+      this.opened = undefined;
+      this.loading = false;
+      return;
+    }
     try {
-      await this.editor.load(opened.recovery?.bytes ?? opened.bytes);
+      await this.editor.load(bytes);
       this.editor.setReadOnly(this.locked);
       const restored = Boolean(opened.recovery);
       // Recovery is shown for an explicit choice. Opening a file must never overwrite it.
       this.publish({ ready: true, restored, status: restored ? OfficeSaveState.Conflict : OfficeSaveState.Saved,
         readOnlyReasons: this.packageInfo.readOnly });
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize end elapsedMs=${Math.round(performance.now() - initT0)}`);
     } catch (error) {
       console.warn(`${this.options.logTag} Could not initialize editor:`, error);
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize failed elapsedMs=${Math.round(performance.now() - initT0)}`);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Unsupported });
     } finally {
       this.opened = undefined;
