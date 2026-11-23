@@ -6,6 +6,7 @@ import path from 'path';
 import { isDeepStrictEqual } from 'util';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
+import { AGENTS_MANAGED_MARKER, AGENTS_MANAGED_MARKERS, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
@@ -5197,7 +5198,7 @@ export class OpenClawConfigSync {
     coworkConfig: CoworkConfig,
     includeDingTalkPolicies = false,
   ): string | undefined {
-    const MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
+    const marker = AGENTS_MANAGED_MARKER;
 
     try {
       ensureDir(workspaceDir);
@@ -5209,7 +5210,10 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
-      const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
+      const systemPrompt = AGENTS_MANAGED_MARKERS.reduce(
+        (content, managedMarker) => content.replaceAll(managedMarker, ''),
+        (coworkConfig.systemPrompt || '').trim(),
+      );
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
@@ -5239,7 +5243,7 @@ export class OpenClawConfigSync {
       }
 
       // Extract user content (everything before the marker)
-      const markerIdx = existingContent.indexOf(MARKER);
+      const markerIdx = findAgentsManagedMarkerIndex(existingContent);
       const userContent =
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
       // Older workspaces may already contain the proactive section seeded by
@@ -5267,7 +5271,7 @@ export class OpenClawConfigSync {
         return;
       }
 
-      const managedContent = `${MARKER}\n\n${sections.join('\n\n')}`;
+      const managedContent = `${marker}\n\n${sections.join('\n\n')}`;
       const nextContent = preservedUserContent
         ? `${preservedUserContent}\n\n${managedContent}\n`
         : `${managedContent}\n`;
@@ -5349,7 +5353,7 @@ export class OpenClawConfigSync {
     skillMdPath: string,
     bundledContent?: string,
   ): string | undefined {
-    const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
+    const marker = '<!-- LobsterAI managed skill section: do not edit below this line -->';
     try {
       // 11-12(§5.7 真冲突防御):加密技能不接受管理段注入——本函数整读整写已部署
       // SKILL.md,密文被当 utf8 乱码解析后重写会摧毁 GCM 封装。写前魔数嗅探,
@@ -5365,7 +5369,7 @@ export class OpenClawConfigSync {
         // Weather skill not installed at this location — nothing to annotate.
         return;
       }
-      const markerIdx = existingContent.indexOf(MARKER);
+      const markerIdx = existingContent.indexOf(marker);
       const storeContent = bundledContent ?? (
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd()
       );
@@ -5382,7 +5386,7 @@ export class OpenClawConfigSync {
         console.log('[OpenClawConfigSync] weather skill managed section removed:', skillMdPath);
         return;
       }
-      const nextContent = `${storeContent}\n\n${MARKER}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
+      const nextContent = `${storeContent}\n\n${marker}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
       if (existingContent === nextContent) return;
       this.atomicWriteFile(skillMdPath, nextContent);
       console.log('[OpenClawConfigSync] weather skill managed section updated:', skillMdPath);

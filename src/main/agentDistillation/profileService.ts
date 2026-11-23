@@ -4,8 +4,9 @@ import path from 'node:path';
 
 import { z } from 'zod';
 
+import { containsAgentsManagedMarker, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import {
-  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
+  DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
   type ProfileSaveInput, profileSaveRequestSchema, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
@@ -44,12 +45,13 @@ export function profileRevision(files: Record<ProfileFile, string>, metadata?: U
 }
 
 export function editableAgentsContent(content: string): string {
-  return content.split(AGENTS_MANAGED_MARKER)[0].trimEnd();
+  const marker = findAgentsManagedMarkerIndex(content);
+  return (marker >= 0 ? content.slice(0, marker) : content).trimEnd();
 }
 
 export function composeAgentsContent(editable: string, previous: string): string {
-  if (editable.includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
-  const marker = previous.indexOf(AGENTS_MANAGED_MARKER);
+  if (containsAgentsManagedMarker(editable)) throw new DistillationError(DistillationErrorCode.Security);
+  const marker = findAgentsManagedMarkerIndex(previous);
   return `${editable.trimEnd()}${marker >= 0 ? `\n\n${previous.slice(marker).trimEnd()}` : ''}\n`;
 }
 
@@ -81,7 +83,7 @@ export class AgentProfileService {
     }
     if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
     if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
-    if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
+    if (containsAgentsManagedMarker(input.files[ProfileFile.Agents])) throw new DistillationError(DistillationErrorCode.Security);
     const agent = this.deps.agents.getAgent(input.agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
     if ('marketEmployeeId' in input && agent.presetId !== `market-${input.marketEmployeeId}`) {

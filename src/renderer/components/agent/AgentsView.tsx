@@ -2440,6 +2440,12 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             ))}
           </div>
 
+          {settingsSubTab === 'role' && (
+            <p className="text-xs text-secondary/60">
+              {i18nService.t('employeeDistillRoleShareHint')}
+            </p>
+          )}
+
           <div className="employee-settings-editor relative">
             {(() => {
               const config = settingsSubTab === 'role'

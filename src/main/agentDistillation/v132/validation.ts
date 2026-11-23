@@ -1,6 +1,7 @@
 import { FAILSAFE_SCHEMA, load } from 'js-yaml';
 
-import { AGENTS_MANAGED_MARKER, ProfileFile } from '../../../shared/agentDistillation/contracts';
+import { containsAgentsManagedMarker } from '../../../shared/agent/agentsMd';
+import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { semanticSkillName } from '../../../shared/skills/distilledNames';
 import { type GeneratedSkill, markdownText } from '../artifacts';
@@ -27,7 +28,7 @@ export function normalizeV132Routing(text: string, skills: Array<{ id: string; e
 }
 
 function validMarkdown(text: string, limit: number): void {
-  if (!text.trim() || text.length > limit || text.includes(AGENTS_MANAGED_MARKER)
+  if (!text.trim() || text.length > limit || containsAgentsManagedMarker(text)
     || /\{\{[^}]+\}\}|\bTODO\b|\0|<!--\s*(?:缺少|字段格式无效|输入结构无效|输入条目无效|预算|超出|冲突|无法|错误)/.test(text)) {
     throw new Error('Renderer returned an error marker, placeholder, or oversized document');
   }

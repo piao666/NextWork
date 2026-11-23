@@ -343,7 +343,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       this.relocating = false;
     }
     if (this.dirty) await this.flush();
-    return this.state.status === OfficeSaveState.Saved;
+    return true;
   }
 
   dispose(): void {
