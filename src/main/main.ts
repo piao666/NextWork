@@ -12377,6 +12377,8 @@ if (!gotTheLock) {
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
 
   // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  // 启动恢复（schedule('startup-session-restore')）不在这里调度：它要读 kv 里的
+  // auth_tokens / auth_user，必须等 initApp 里的 initStore() 完成，见那里的调用点。
   registerTianwenHandlers({
     getStore: () => getStore(),
     getAccountOwnerKey: getCurrentOwnerAccountKey,
@@ -12384,7 +12386,6 @@ if (!gotTheLock) {
     getDownloadsPath: () => app.getPath('downloads'),
     syncOpenClawConfig,
   });
-  tianwenAutoConnector.schedule('startup-session-restore');
 
   // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
   const docClassifyService = registerDocClassifyHandlers({
@@ -19683,6 +19684,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+
+    // 天问知识库「登录态恢复」：必须在 store 赋值之后调度。schedule() 会起一个
+    // 250ms 的 settle 定时器，回调第一句就读 kv（auth_tokens / auth_user）；若像
+    // 以前那样在模块求值期调用，慢机上定时器会抢在 initStore() 之前触发，抛
+    // "Store not initialized" 并落到全局 uncaughtException（2026-11-20 日志 10 次，
+    // 全部满足 app.whenReady() 耗时 > 250ms）。
+    tianwenAutoConnector.schedule('startup-session-restore');
 
     // [2026-11-11] 重进后的「重启打断」报错提速：引擎冷启动前直读 state 库预判。
     // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库

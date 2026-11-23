@@ -29,19 +29,53 @@ const connection = {
 
 describe('tianwenAutoConnect', () => {
   test('waits until both the login token and account identity are ready', async () => {
-    const store = createStore();
-    const connectAccount = vi.fn();
-    const connector = createTianwenAutoConnector({
-      getStore: () => store,
-      getAccountOwnerKey: () => 'local',
-      syncOpenClawConfig: vi.fn(),
-      connectAccount,
-    });
+    vi.useFakeTimers();
+    try {
+      const store = createStore();
+      const connectAccount = vi.fn();
+      const connector = createTianwenAutoConnector({
+        getStore: () => store,
+        getAccountOwnerKey: () => 'local',
+        syncOpenClawConfig: vi.fn(),
+        connectAccount,
+      });
 
-    connector.schedule('test');
-    await Promise.resolve();
+      connector.schedule('test');
+      await vi.runAllTimersAsync();
 
-    expect(connectAccount).not.toHaveBeenCalled();
+      expect(connectAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('defers without throwing or rejecting when the local store is not ready', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const connectAccount = vi.fn();
+      const connector = createTianwenAutoConnector({
+        getStore: () => {
+          throw new Error('Store not initialized. Call initStore() first.');
+        },
+        getAccountOwnerKey: () => 'account:13100000000',
+        syncOpenClawConfig: vi.fn(),
+        connectAccount,
+      });
+
+      connector.schedule('startup-session-restore');
+      // 定时器回调里的异常若逃逸，runAllTimersAsync 会把它们重新抛出。
+      await vi.runAllTimersAsync();
+
+      expect(connectAccount).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('local store is not ready'),
+        expect.any(Error),
+      );
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   test('coalesces login writes and uses the settled account identity', async () => {

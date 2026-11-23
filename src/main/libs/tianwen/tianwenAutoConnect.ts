@@ -190,49 +190,74 @@ export function createTianwenAutoConnector(
     }
     scheduledTimer = setTimeout(() => {
       scheduledTimer = undefined;
-      const store = deps.getStore();
-      const tokens = store.get<{ accessToken?: string }>('auth_tokens');
-      if (!tokens?.accessToken?.trim() || deps.getAccountOwnerKey() === LOCAL_ACCOUNT_OWNER_KEY) {
-        return;
-      }
-      if (!hasCurrentAccountIdentity(store)) return;
+      // 登录态只有在 store 就绪后才读得到。本回调按 settle 延迟触发，调用方
+      // （启动恢复 / 登录写入）不保证此刻 initStore() 已完成；读不到就放弃这一轮，
+      // 由后续登录写入重新调度。异常绝不能逃出定时器 —— 那会落到主进程的全局
+      // uncaughtException（只打日志、不中断启动），把真实故障藏成噪声。
+      try {
+        const store = deps.getStore();
+        const tokens = store.get<{ accessToken?: string }>('auth_tokens');
+        if (!tokens?.accessToken?.trim() || deps.getAccountOwnerKey() === LOCAL_ACCOUNT_OWNER_KEY) {
+          console.debug(
+            `[Tianwen] Automatic knowledge-base connection skipped: login state is not ready (${reason})`,
+          );
+          return;
+        }
+        if (!hasCurrentAccountIdentity(store)) {
+          console.debug(
+            `[Tianwen] Automatic knowledge-base connection skipped: account identity is not ready (${reason})`,
+          );
+          return;
+        }
 
-      void (async () => {
-        for (let attempt = 0; attempt <= AUTO_CONNECT_RETRY_DELAYS_MS.length; attempt += 1) {
-          if (generation !== scheduleGeneration) return;
+        void (async () => {
+          for (let attempt = 0; attempt <= AUTO_CONNECT_RETRY_DELAYS_MS.length; attempt += 1) {
+            if (generation !== scheduleGeneration) return;
 
-          try {
-            await connectCurrentUser();
-            return;
-          } catch (error) {
-            const retryDelay = AUTO_CONNECT_RETRY_DELAYS_MS[attempt];
-            if (retryDelay === undefined) {
+            try {
+              await connectCurrentUser();
+              return;
+            } catch (error) {
+              const retryDelay = AUTO_CONNECT_RETRY_DELAYS_MS[attempt];
+              if (retryDelay === undefined) {
+                console.warn(
+                  `[Tianwen] Automatic knowledge-base connection failed (${reason})`,
+                  error,
+                );
+                return;
+              }
+
               console.warn(
-                `[Tianwen] Automatic knowledge-base connection failed (${reason})`,
+                `[Tianwen] Automatic knowledge-base connection attempt ${attempt + 1} failed; retrying in ${retryDelay}ms (${reason})`,
                 error,
               );
-              return;
-            }
+              await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
 
-            console.warn(
-              `[Tianwen] Automatic knowledge-base connection attempt ${attempt + 1} failed; retrying in ${retryDelay}ms (${reason})`,
-              error,
-            );
-            await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
-
-            const currentStore = deps.getStore();
-            const currentTokens = currentStore.get<{ accessToken?: string }>('auth_tokens');
-            if (
-              generation !== scheduleGeneration
-              || !currentTokens?.accessToken?.trim()
-              || deps.getAccountOwnerKey() === LOCAL_ACCOUNT_OWNER_KEY
-              || !hasCurrentAccountIdentity(currentStore)
-            ) {
-              return;
+              const currentStore = deps.getStore();
+              const currentTokens = currentStore.get<{ accessToken?: string }>('auth_tokens');
+              if (
+                generation !== scheduleGeneration
+                || !currentTokens?.accessToken?.trim()
+                || deps.getAccountOwnerKey() === LOCAL_ACCOUNT_OWNER_KEY
+                || !hasCurrentAccountIdentity(currentStore)
+              ) {
+                return;
+              }
             }
           }
-        }
-      })();
+        })().catch((error: unknown) => {
+          // 重试分支里的 store 读取等异步段若再失败，也只告警，不产生未处理拒绝。
+          console.warn(
+            `[Tianwen] Automatic knowledge-base connection task failed (${reason})`,
+            error,
+          );
+        });
+      } catch (error) {
+        console.warn(
+          `[Tianwen] Automatic knowledge-base connection deferred: local store is not ready (${reason})`,
+          error,
+        );
+      }
     }, LOGIN_STATE_SETTLE_DELAY_MS);
   };
 
