@@ -19,7 +19,6 @@ import {
 } from '../../../shared/docClassify/constants';
 import type { SqliteStore } from '../../sqliteStore';
 import type { ChatClient, ChatRequest, EmbedClient, EmbedOptions } from './core/llm';
-import { SPLIT_MODEL_TAG } from './core/split';
 import { LocalKbService, type LocalKbTiming, normalizeSourcePath } from './localKbService';
 import { initializeLocalKbTables, LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
@@ -42,8 +41,6 @@ function fakeReply(req: ChatRequest): unknown {
   switch (req.tag) {
     case 'm1_refine':
       return { 目录: [{ 名称: '事一', 说明: '同一件事', 文档: docIds(req.prompt), 调整: '保持' }] };
-    case SPLIT_MODEL_TAG:
-      return { 决定: '不拆' };
     case 'm1_sub':
       return { 目录: [{ 名称: '子事', 文档: docIds(req.prompt) }] };
     case 'm1_top':
@@ -418,7 +415,7 @@ describe('persistence', () => {
   test('a fresh database starts empty and stays empty until something is added', () => {
     const h = makeService();
     expect(h.service.getState()).toEqual({
-      documents: [], categories: [], events: [], organizedAt: null, job: null, canUndoOrganize: false, splitSuggestions: [],
+      documents: [], categories: [], events: [], organizedAt: null, job: null, canUndoOrganize: false,
     });
     expect(h.changes()).toBe(0);
   });
@@ -769,7 +766,7 @@ describe('incremental organizing', () => {
     h.chat.calls.length = 0;
     h.chat.reply = fakeReply;
     const job = await organizeLibrary(h);
-    expect(job.organizeSummary).toEqual({ placed: 3, created: 0, suggestions: 0 });
+    expect(job.organizeSummary).toEqual({ placed: 3, created: 0 });
     expect(h.chat.calls.filter((call) => call.tag === 'm1_refine')).toHaveLength(0);
     const asked = h.chat.calls.filter((call) => call.tag === 'place_b')
       .map((call) => /^文件名：(.+)$/m.exec(call.prompt)?.[1]).sort();
@@ -795,7 +792,7 @@ describe('incremental organizing', () => {
     const job = await organizeLibrary(h);
     const { events, categories } = h.service.getState();
     const created = events.find((e) => e.id === docByName(h, 'new.md').eventId);
-    expect(job.organizeSummary).toEqual({ placed: 0, created: 1, suggestions: 0 });
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 1 });
     expect(created).toMatchObject({ name: '独立项目', direct: false, desc: '单篇项目' });
     expect(categories.find((c) => c.id === created?.categoryId)?.name).toBe('新类目');
     expect(h.chat.calls.filter((call) => call.tag === 'm1_refine')).toHaveLength(0);
@@ -814,7 +811,7 @@ describe('incremental organizing', () => {
       if (req.tag === 'place_category') throw new Error('model unavailable');
     };
     const job = await organizeLibrary(h);
-    expect(job.organizeSummary).toEqual({ placed: 0, created: 1, suggestions: 0 });
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 1 });
     const refine = h.chat.calls.filter((call) => call.tag === 'm1_refine');
     expect(refine).toHaveLength(1);
     expect(docIds(refine[0].prompt)).toEqual([0, 1]);
@@ -833,7 +830,7 @@ describe('incremental organizing', () => {
     const calls = h.chat.calls.length;
     const embeds = h.embed.calls;
     const job = await organizeLibrary(h);
-    expect(job.organizeSummary).toEqual({ placed: 0, created: 0, suggestions: 0 });
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 0 });
     expect(directory(h)).toEqual(before);
     expect(h.chat.calls).toHaveLength(calls);
     expect(h.embed.calls).toBe(embeds);
@@ -893,187 +890,16 @@ describe('rebuilding everything', () => {
     expect(events.map((e) => e.name)).not.toContain('手动文件夹');
   });
 
-});
-
-const splitReply = (req: ChatRequest) => {
-  const ids = docIds(req.prompt);
-  return { 决定: '拆', 新事: [{ 名称: '第一期', 说明: '第一期的材料', 文档: ids.slice(0, 2) }], 保留: ids.slice(2) };
-};
-
-/** Library whose first organize makes `count` folders of `size` documents; `firstRun` is the split review answer. */
-function largeFolders(firstRun: 'keep' | 'split' | 'fail' = 'keep', count = 1, size = 26): { h: Harness; src: string } {
-  const src = tmpDir('localkb-large-');
-  const h = makeService({ autoPlace: false });
-  const files = Object.fromEntries(Array.from({ length: count * size }, (_, i) => [`doc-${i}.md`, `文档 ${i}`]));
-  h.service.addFiles(writeSources(src, files));
-  if (firstRun === 'fail') vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  h.chat.reply = (req) => {
-    if (req.tag === SPLIT_MODEL_TAG && firstRun === 'split') return splitReply(req);
-    if (req.tag === SPLIT_MODEL_TAG && firstRun === 'fail') throw new Error('model unavailable');
-    if (req.tag !== 'm1_refine') return fakeReply(req);
-    const ids = docIds(req.prompt);
-    return { 目录: Array.from({ length: count }, (_, i) => eventReply(`项目 ${i}`, ids.slice(i * size, (i + 1) * size))) };
-  };
-  return { h, src };
-}
-
-/** The first review fails, so the next organize on the same folders produces one suggestion per folder. */
-async function withSplitSuggestions(count = 1): Promise<{ h: Harness; src: string }> {
-  const { h, src } = largeFolders('fail', count);
-  await organizeLibrary(h);
-  h.chat.reply = (req) => req.tag === SPLIT_MODEL_TAG ? splitReply(req) : fakeReply(req);
-  const job = await organizeLibrary(h);
-  expect(job.organizeSummary).toEqual({ placed: 0, created: 0, suggestions: count });
-  expect(h.service.getState().splitSuggestions).toHaveLength(count);
-  return { h, src };
-}
-
-const splitCalls = (h: Harness) => h.chat.calls.filter((req) => req.tag === SPLIT_MODEL_TAG).length;
-
-describe('large folder split suggestions', () => {
-  test('the first organize applies the split; a 25-document folder is never sent for review', async () => {
-    const eligible = largeFolders('split');
-    const job = await organizeLibrary(eligible.h);
-    const { documents, events, categories, splitSuggestions } = eligible.h.service.getState();
-    expect(job.organizeSummary).toBeUndefined();
-    expect(splitSuggestions).toEqual([]);
-    expect(events.map((e) => e.name)).toEqual(['第一期', '项目 0']);
-    expect(events.every((event) => event.categoryId === categories[0].id)).toBe(true);
-    expect(events.map((event) => documents.filter((doc) => doc.eventId === event.id).length)).toEqual([2, 24]);
-
-    const threshold = largeFolders('split', 1, 25);
-    await organizeLibrary(threshold.h);
-    expect(splitCalls(threshold.h)).toBe(0);
-  });
-
-  test('explicit rebuild replaces manual placements and applies splits without a suggestion', async () => {
-    const { h } = largeFolders();
+  test('a large folder stays as one folder: no split review runs in this version', async () => {
+    const src = tmpDir('localkb-large-');
+    const h = makeService({ autoPlace: false });
+    const files = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`doc-${i}.md`, `文档 ${i}`]));
+    h.service.addFiles(writeSources(src, files));
     await organizeLibrary(h);
-    h.service.moveDocument(docByName(h, 'doc-0.md').id, null, '手动文件夹');
-    h.chat.reply = (req) => req.tag === SPLIT_MODEL_TAG ? splitReply(req) : fakeReply(req);
     h.service.startOrganizeAll();
-    expect(await h.waitJobEnd()).toMatchObject({ kind: LocalKbJobKind.Rebuild, status: LocalKbJobStatus.Done });
-    expect(docByName(h, 'doc-0.md').status).toBe(LocalKbDocStatus.Placed);
-    expect(h.service.getState().events.map((e) => e.name)).toEqual(['第一期', '事一']);
-    expect(h.service.getState().splitSuggestions).toEqual([]);
-  });
-
-  test('a folder the model keeps is not asked again until its documents change', async () => {
-    const { h, src } = largeFolders();
-    await organizeLibrary(h);
-    expect(splitCalls(h)).toBe(1);
-    await organizeLibrary(h);
-    expect(splitCalls(h)).toBe(1);
-    h.service.dispose();
-    const restarted = makeService({ db: h.db, autoPlace: false });
-    await organizeLibrary(restarted);
-    expect(splitCalls(restarted)).toBe(0);
-    restarted.service.addFiles(writeSources(src, { 'joins.md': '项目 0' }));
-    await organizeLibrary(restarted);
-    expect(docByName(restarted, 'joins.md').eventId).toBe(docByName(restarted, 'doc-0.md').eventId);
-    expect(splitCalls(restarted)).toBe(1);
-  });
-
-  test('manual members protect a large folder from automatic split review', async () => {
-    const { h } = largeFolders('fail');
-    await organizeLibrary(h);
-    const doc = docByName(h, 'doc-0.md');
-    h.service.moveDocument(doc.id, doc.eventId);
-    const before = directory(h);
-    h.chat.calls.length = 0;
-    h.chat.reply = (req) => req.tag === SPLIT_MODEL_TAG ? splitReply(req) : fakeReply(req);
-    await organizeLibrary(h);
-    expect(splitCalls(h)).toBe(0);
-    expect(directory(h)).toEqual(before);
-  });
-
-  test('suggestions survive restart; accepting one keeps its category and can be undone', async () => {
-    const { h } = await withSplitSuggestions(2);
-    const before = directory(h);
-    const { splitSuggestions } = h.service.getState();
-    h.service.dispose();
-    const restarted = makeService({ db: h.db, autoPlace: false });
-    expect(restarted.service.getState().splitSuggestions).toEqual(splitSuggestions);
-    const [suggestion, other] = splitSuggestions;
-    const moved = suggestion.parts[0].documentIds;
-    expect(restarted.service.acceptSplitSuggestions(suggestion.eventId)).toBe(true);
-    const after = restarted.service.getState();
-    const created = after.events.find((e) => e.name === '第一期');
-    expect(created?.categoryId).toBe(before.events.find((e) => e.id === suggestion.eventId)?.categoryId);
-    expect(after.documents.filter((d) => d.eventId === created?.id).map((d) => d.id).sort()).toEqual([...moved].sort());
-    expect(after.splitSuggestions).toEqual([other]);
-    expect(after.canUndoOrganize).toBe(true);
-    expect(restarted.service.undoOrganize()).toBe(true);
-    expect(directory(restarted)).toEqual(before);
-    expect(restarted.service.getState().splitSuggestions).toEqual(splitSuggestions);
-    expect(restarted.service.undoOrganize()).toBe(false);
-  });
-
-  test('accepts all suggestions in one undoable update', async () => {
-    const { h } = await withSplitSuggestions(2);
-    const before = directory(h);
-    expect(h.service.acceptSplitSuggestions()).toBe(true);
-    expect(h.service.getState().events).toHaveLength(4);
-    expect(h.service.getState().splitSuggestions).toEqual([]);
-    expect(h.service.undoOrganize()).toBe(true);
-    expect(directory(h)).toEqual(before);
-    expect(h.service.getState().splitSuggestions).toHaveLength(2);
-  });
-
-  test('ignoring a suggestion persists, keeps the folder unchanged and keeps the undo', async () => {
-    const { h } = await withSplitSuggestions();
-    const before = directory(h);
-    const [suggestion] = h.service.getState().splitSuggestions;
-    expect(h.service.ignoreSplitSuggestion(suggestion.eventId)).toBe(true);
-    expect(h.service.ignoreSplitSuggestion(suggestion.eventId)).toBe(false);
-    h.service.dispose();
-    const restarted = makeService({ db: h.db, autoPlace: false });
-    expect(restarted.service.getState().canUndoOrganize).toBe(true);
-    await organizeLibrary(restarted);
-    expect(restarted.chat.calls).toHaveLength(0);
-    expect(directory(restarted)).toEqual(before);
-    expect(restarted.service.acceptSplitSuggestions()).toBe(false);
-    expect(restarted.service.getState().splitSuggestions).toEqual([]);
-  });
-
-  test('renaming the folder renames the part that stays in it', async () => {
-    const { h } = await withSplitSuggestions();
-    const [suggestion] = h.service.getState().splitSuggestions;
-    h.service.renameEvent(suggestion.eventId, '改过的名字');
-    const [renamed] = h.service.getState().splitSuggestions;
-    expect(renamed.parts.find((part) => part.keepOriginal)?.name).toBe('改过的名字');
-    expect(renamed.parts.find((part) => !part.keepOriginal)?.name).toBe('第一期');
-  });
-
-  test.each(['remove', 'manual move', 'automatic placement'])('membership change (%s) invalidates that suggestion', async (change) => {
-    const { h, src } = await withSplitSuggestions(2);
-    const [affected, unaffected] = h.service.getState().splitSuggestions;
-    const docId = affected.parts[0].documentIds[0];
-    if (change === 'remove') h.service.removeDocument(docId);
-    if (change === 'manual move') h.service.moveDocument(docId, null, '另一个文件夹');
-    if (change === 'automatic placement') {
-      h.service.addFiles(writeSources(src, { 'newly-placed.md': '项目 0' }));
-      h.service.startPlacePending();
-      expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
-      expect(docByName(h, 'newly-placed.md').eventId).toBe(affected.eventId);
-    }
-    expect(h.service.getState().splitSuggestions).toEqual([unaffected]);
-    expect(h.service.acceptSplitSuggestions(affected.eventId)).toBe(false);
-    expect(h.service.getState().canUndoOrganize).toBe(false);
-  });
-
-  test('an invalid split is retried and can never drop or duplicate documents', async () => {
-    const { h } = largeFolders('fail');
-    await organizeLibrary(h);
-    const before = directory(h);
-    h.chat.calls.length = 0;
-    h.chat.reply = (req) => req.tag === SPLIT_MODEL_TAG
-      ? { 决定: '拆', 新事: [{ 名称: '重复', 说明: '重复编号', 文档: [0, 0] }], 保留: [1] }
-      : fakeReply(req);
-    await organizeLibrary(h);
-    expect(splitCalls(h)).toBe(2);
-    expect(h.service.getState().splitSuggestions).toEqual([]);
-    expect(directory(h)).toEqual(before);
+    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
+    // fakeReply throws on any unexpected tag, so a split prompt would fail the job above.
+    expect(h.service.getState().events).toHaveLength(1);
   });
 });
 
@@ -1113,7 +939,7 @@ describe('undoing an organize', () => {
     const { h, before } = await withInbox();
     await organizeLibrary(h);
     const job = await organizeLibrary(h);
-    expect(job.organizeSummary).toEqual({ placed: 0, created: 0, suggestions: 0 });
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 0 });
     expect(h.service.undoOrganize()).toBe(true);
     expect(directory(h)).toEqual(before);
   });

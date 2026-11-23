@@ -14,9 +14,6 @@
  *     剩下的还是「新加入」。
  *   - 撤回：在现有目录上一键整理之后，只要目录没再被改过，就能整份退回整理前；
  *     加、删、挪文档，改名，自动归位都会让撤回作废。第一次整理和全部重新整理不留撤回。
- *   - 大文件夹：超过 25 篇的文件夹问模型能不能按期次、地区、年份等拆成几件事。第一次整理和
- *     全部重新整理时按回答直接拆；在现有目录上一键整理时只给建议，等用户接受或忽略。
- *     问过的文件夹记下来，里面的文档变了才再问。
  *   - 源文件缺失：不主动扫描；整理/归位读正文前检查存在性，缺失的跳过并计入任务结果，
  *     删记录或删天问解析由用户自己动手。
  */
@@ -44,30 +41,18 @@ import { type ChatClient, type EmbedClient, OpenAICompatChatClient, OpenAICompat
 import { DEFAULT_MAX_TOKENS, embedDocs, organize, prepareDocs, tagTypes } from './core/organize';
 import { placeOne } from './core/place';
 import { DEFAULT_TYPE_VOCAB } from './core/prompts';
-import { type Doc, type DocInput, type PlaceAction, PlaceOutcome } from './core/types';
+import { type DocInput, type PlaceAction, PlaceOutcome } from './core/types';
 import {
-  applySplits,
   buildFullOrganization,
   buildPlaceDirs,
   CATEGORY_SELECTION_STEP,
   INCREMENTAL_PLACE_STEP,
   incrementalCandidates,
-  matchesSplit,
   organizeIncrementally,
-  proposeSplits,
   realCategories,
-  type SplitCandidate,
-  splitCandidates,
   type VectorStore,
 } from './localKbOrganize';
-import {
-  EMPTY_LOCAL_KB_REVIEW,
-  type LocalKbReview,
-  type LocalKbSnapshot,
-  type LocalKbSplitReview,
-  LocalKbStore,
-  type LocalKbUndo,
-} from './localKbStore';
+import { EMPTY_LOCAL_KB_REVIEW, type LocalKbReview, type LocalKbSnapshot, LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
 import { nearestCategory, OTHER_CATEGORY_NAME, tryChooseCategories } from './newEventCategory';
 import { extractText, fileExt, isTextExtractable, readDocumentDateSync } from './textExtract';
@@ -206,10 +191,7 @@ export class LocalKbService {
   getState(): LocalKbState {
     this.ensureLoaded();
     const { documents, categories, events, organizedAt } = this.state;
-    return {
-      documents, categories, events, organizedAt, job: this.job,
-      canUndoOrganize: this.review.undo !== null, splitSuggestions: this.review.suggestions,
-    };
+    return { documents, categories, events, organizedAt, job: this.job, canUndoOrganize: this.review.undo !== null };
   }
 
   isBusy(): boolean {
@@ -323,7 +305,7 @@ export class LocalKbService {
     doc.mtimeMs = st.mtimeMs;
     doc.sizeBytes = st.size;
     doc.dateMs = documentDateMs(sourcePath, st.mtimeMs);
-    this.markDirectoryChanged(doc.eventId);
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     return { ...doc };
@@ -342,7 +324,7 @@ export class LocalKbService {
     // 移走后一个类目都不剩，就回到没整理过：之后加的文档留在待整理、等再点一键整理，
     // 不然自动归位没有可比的类目，会全挂进「其他」。
     if (realCategories(this.state).length === 0) this.state.organizedAt = null;
-    this.markDirectoryChanged(doc.eventId);
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     this.deps.onDocumentRemoved?.({ ...doc });
@@ -361,12 +343,11 @@ export class LocalKbService {
     } else if (!this.state.events.some((e) => e.id === target)) {
       return false;
     }
-    const sourceEventId = doc.eventId;
     doc.eventId = target;
     doc.status = LocalKbDocStatus.Manual;
     doc.suggestion = null;
     this.dropEmptyEvents();
-    this.markDirectoryChanged(sourceEventId, target);
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     return true;
@@ -382,13 +363,6 @@ export class LocalKbService {
     if (ev.name === next) return;
     ev.name = next;
     this.markDirectoryChanged();
-    // 拆分建议里留在原文件夹的那份用的是原名，跟着改
-    this.review = {
-      ...this.review,
-      suggestions: this.review.suggestions.map((s) => s.eventId === eventId
-        ? { ...s, parts: s.parts.map((part) => part.keepOriginal ? { ...part, name: next } : part) }
-        : s),
-    };
     // 待整理文档的建议里记着目录名，跟着改
     for (const d of this.state.documents) {
       if (d.suggestion?.eventId === eventId) d.suggestion = { ...d.suggestion, eventName: next };
@@ -440,20 +414,8 @@ export class LocalKbService {
 
       // 结果要么整份应用，要么不动；取消之后到这里也不应用。整理期间加的、移除的文档按现在的状态合进来。
       signal.throwIfAborted();
-      const readDocs = inputs.map((x) => x.doc);
-      const revision = this.directoryRevision;
-      let next = buildFullOrganization(this.state, readDocs, result, this.vectors);
-      const split = await this.reviewLargeFolders(
-        splitCandidates(next.snapshot, false), new Map(result.docs.map((doc) => [doc.name, doc])), clients.chat, signal,
-      );
-      signal.throwIfAborted();
-      // 复核期间加了、删了文档就按现在的状态重新合一遍；成员对不上的建议 applySplits 会跳过。
-      const unchanged = revision === this.directoryRevision;
-      if (!unchanged) next = buildFullOrganization(this.state, readDocs, result, this.vectors);
-      const splitEventIds = applySplits(next.snapshot, split.suggestions);
-      this.commitOrganization(next.snapshot, {
-        ...EMPTY_LOCAL_KB_REVIEW, reviewedEventIds: [...(unchanged ? split.keptEventIds : []), ...splitEventIds],
-      }, next.vectors);
+      const next = buildFullOrganization(this.state, inputs.map((x) => x.doc), result, this.vectors);
+      this.commitOrganization(next.snapshot, EMPTY_LOCAL_KB_REVIEW, next.vectors);
     });
   }
 
@@ -462,7 +424,6 @@ export class LocalKbService {
     this.runJob(LocalKbJobKind.Organize, async (signal) => {
       const revision = this.directoryRevision;
       const next = structuredClone(this.state);
-      const previousEvents = new Map(next.documents.map((doc) => [doc.id, doc.eventId]));
       const vectors = { ...this.vectors };
       const candidates = incrementalCandidates(next);
       const { inputs, missingCount } = await this.readInputs(candidates, signal);
@@ -471,70 +432,17 @@ export class LocalKbService {
       const counts = await organizeIncrementally(next, vectors, new Set(candidates.map((doc) => doc.id)), docInputs, {
         ...clients, ...this.organizeOptions(inputs.length), signal,
       });
-
-      // 这次进出过文档的文件夹，原来的建议和复核记录都不算数，重新看。
-      const changedEvents = new Set<string>();
-      for (const doc of next.documents) {
-        const previous = previousEvents.get(doc.id) ?? null;
-        if (doc.eventId === previous) continue;
-        if (previous) changedEvents.add(previous);
-        if (doc.eventId) changedEvents.add(doc.eventId);
-      }
-      const kept = this.reviewWithoutEvents(changedEvents);
-      const asked = new Set([...kept.suggestions.map((s) => s.eventId), ...kept.reviewedEventIds]);
-      const targets = splitCandidates(next, true).filter(({ event }) => !asked.has(event.id));
-      const split = await this.reviewLargeFolders(
-        targets, await this.readSplitDocs(targets, candidates, docInputs, signal), clients.chat, signal,
-      );
       signal.throwIfAborted();
       // 跑模型期间用户挪了、加了或删了文档：这次结果作废，不覆盖用户的改动。
       if (revision !== this.directoryRevision) throw new Error(t('localKbDirectoryChanged'));
-      const placed = counts.placed > 0 || counts.created > 0;
-      const liveEvents = new Set(next.events.map((e) => e.id));
-      const review: LocalKbSplitReview = {
-        suggestions: [...kept.suggestions, ...split.suggestions],
-        reviewedEventIds: [...kept.reviewedEventIds, ...split.keptEventIds].filter((id) => liveEvents.has(id)),
-      };
-      if (placed || split.suggestions.length) {
-        if (placed) next.organizedAt = Date.now();
+      if (counts.placed > 0 || counts.created > 0) {
+        next.organizedAt = Date.now();
         // 只有这次读过的文档换了向量，撤回时把它们原来的向量放回去。
         const previousVectors = Object.fromEntries(inputs.map(({ doc }) => [doc.id, this.vectors[doc.id] ?? null]));
-        this.commitOrganization(next, { ...review, undo: this.captureUndo(previousVectors) }, placed ? vectors : undefined);
-      } else if (split.keptEventIds.length) {
-        // 目录没变，只记下不用再问的文件夹；上一次整理的撤回还留着。
-        this.commitOrganization(this.state, { ...review, undo: this.review.undo });
+        this.commitOrganization(next, { undo: this.captureUndo(previousVectors) }, vectors);
       }
-      this.job = { ...this.job!, organizeSummary: { ...counts, suggestions: review.suggestions.length } };
+      this.job = { ...this.job!, organizeSummary: counts };
     });
-  }
-
-  /** 接受拆分建议（不传事 id 就接受全部）。建议和现在的文件夹对不上时什么都不改，返回 false。 */
-  acceptSplitSuggestions(eventId?: string): boolean {
-    this.requireDirectoryIdle();
-    const selected = this.review.suggestions.filter((s) => eventId === undefined || s.eventId === eventId);
-    if (!selected.length) return false;
-    const eligible = new Map(splitCandidates(this.state, true).map((c) => [c.event.id, c.documents]));
-    if (!selected.every((s) => matchesSplit(eligible.get(s.eventId) ?? [], s))) return false;
-    const next = structuredClone(this.state);
-    const splitEventIds = applySplits(next, selected);
-    const rest = this.reviewWithoutEvents(new Set(selected.map((s) => s.eventId)));
-    this.commitOrganization(next, {
-      suggestions: rest.suggestions, reviewedEventIds: [...rest.reviewedEventIds, ...splitEventIds], undo: this.captureUndo(),
-    });
-    this.emit();
-    return true;
-  }
-
-  /** 忽略一条拆分建议：文件夹保持原样，里面的文档不变就不再提示。整理的撤回还留着。 */
-  ignoreSplitSuggestion(eventId: string): boolean {
-    this.requireDirectoryIdle();
-    if (!this.review.suggestions.some((s) => s.eventId === eventId)) return false;
-    const rest = this.reviewWithoutEvents(new Set([eventId]));
-    this.commitOrganization(this.state, {
-      suggestions: rest.suggestions, reviewedEventIds: [...rest.reviewedEventIds, eventId], undo: this.review.undo,
-    });
-    this.emit();
-    return true;
   }
 
   /** 撤回最近一次整理：目录、文档状态、时间和向量都回到整理前。没有可撤回的返回 false。 */
@@ -547,9 +455,7 @@ export class LocalKbService {
       if (vector) vectors[docId] = vector;
       else delete vectors[docId];
     }
-    this.commitOrganization(undo.snapshot, {
-      suggestions: undo.suggestions, reviewedEventIds: undo.reviewedEventIds, undo: null,
-    }, Object.keys(undo.previousVectors).length ? vectors : undefined);
+    this.commitOrganization(undo.snapshot, EMPTY_LOCAL_KB_REVIEW, Object.keys(undo.previousVectors).length ? vectors : undefined);
     // 撤回不排自动归位：退回来的「新加入」文档等用户自己再整理。
     this.clearAutoPlaceTimer();
     this.emit();
@@ -566,47 +472,14 @@ export class LocalKbService {
     };
   }
 
-  /**
-   * 目录被整理以外的操作改了：撤回快照作废，跑着的整理也不再写回。
-   * 传了事 id 的，那几个文件夹的拆分建议和复核记录也作废。
-   */
-  private markDirectoryChanged(...eventIds: Array<string | null>): void {
-    const affected = new Set(eventIds.filter((id): id is string => id !== null));
-    this.review = { ...this.reviewWithoutEvents(affected), undo: null };
+  /** 目录被整理以外的操作改了：撤回快照作废，跑着的整理也不再写回。 */
+  private markDirectoryChanged(): void {
+    if (this.review.undo) this.review = { ...this.review, undo: null };
     this.directoryRevision += 1;
   }
 
-  private captureUndo(previousVectors: Record<string, number[] | null> = {}): LocalKbUndo {
-    const { suggestions, reviewedEventIds } = this.review;
-    return { snapshot: structuredClone(this.state), suggestions, reviewedEventIds, previousVectors };
-  }
-
-  private reviewWithoutEvents(eventIds: Set<string>): LocalKbSplitReview {
-    return {
-      suggestions: this.review.suggestions.filter((s) => !eventIds.has(s.eventId)),
-      reviewedEventIds: this.review.reviewedEventIds.filter((id) => !eventIds.has(id)),
-    };
-  }
-
-  private reviewLargeFolders(targets: SplitCandidate[], docsByName: Map<string, Doc>, chat: ChatClient, signal: AbortSignal) {
-    return proposeSplits(targets, docsByName, chat, signal,
-      (done, total) => this.setStep(LocalKbJobStep.Split, `${done}/${total}`, { done, total }));
-  }
-
-  /** 复核要看文件夹里每篇的正文：这次整理读过的直接用，其余的现读。 */
-  private async readSplitDocs(
-    targets: SplitCandidate[], alreadyRead: LocalKbDocument[], readInputs: DocInput[], signal: AbortSignal,
-  ): Promise<Map<string, Doc>> {
-    if (!targets.length) return new Map();
-    const docs = new Map(prepareDocs(readInputs).map((doc) => [doc.name, doc]));
-    const readIds = new Set(alreadyRead.map((doc) => doc.id));
-    const unread = targets.flatMap(({ documents }) => documents.filter((doc) => !readIds.has(doc.id)));
-    if (unread.length) {
-      const extra = await this.readInputs(unread, signal);
-      this.recordMissingSources(extra.missingCount);
-      for (const doc of prepareDocs(extra.inputs.map((x) => x.input))) docs.set(doc.name, doc);
-    }
-    return docs;
+  private captureUndo(previousVectors: Record<string, number[] | null> = {}) {
+    return { snapshot: structuredClone(this.state), previousVectors };
   }
 
   private commitOrganization(snapshot: LocalKbSnapshot, review: LocalKbReview, vectors?: VectorStore): void {
@@ -689,7 +562,7 @@ export class LocalKbService {
           };
         }
         doc.reason = dec.reason;
-        this.markDirectoryChanged(doc.eventId);
+        this.markDirectoryChanged();
         this.setProgress(LocalKbJobStep.Place, i + 1, n, false);
         this.persist();
         this.emit();

@@ -10,7 +10,7 @@
  *   local_kb_vectors    每篇文档的归一化向量，逐篇归位算目录相似度用
  *   local_kb_categories 一级类目
  *   local_kb_events     事（二级目录，挂在类目下）
- *   local_kb_meta       零散键值（organizedAt、撤回快照、拆分建议）
+ *   local_kb_meta       零散键值（organizedAt、撤回快照）
  *
  * 目录树固定两层（类目 → 事），没有递归层级。`sort_order` 不是层级，是**复刻数组顺序**：
  * 渲染层的树按后端顺序渲染（localKbModel 的 buildLocalKbModel），行本身没有顺序概念。
@@ -24,7 +24,6 @@ import {
   type LocalKbDocument,
   type LocalKbEvent,
   type LocalKbPlaceSuggestion,
-  type LocalKbSplitSuggestion,
 } from '../../../shared/docClassify/constants';
 
 /** 除 job 之外的整份知识库状态。 */
@@ -36,33 +35,21 @@ export interface LocalKbSnapshot {
   organizedAt: number | null;
 }
 
-/** 大文件夹复核：待确认的拆分建议，和不用再问的文件夹（忽略过、模型判定不拆、已经拆过）。 */
-export interface LocalKbSplitReview {
-  suggestions: LocalKbSplitSuggestion[];
-  reviewedEventIds: string[];
-}
-
 /** 撤回快照：整理前的整份目录，加上这次整理改过向量的文档原来的向量（原来没有记 null）。 */
-export interface LocalKbUndo extends LocalKbSplitReview {
+export interface LocalKbUndo {
   snapshot: LocalKbSnapshot;
   previousVectors: Record<string, number[] | null>;
 }
 
 /** 整理之后留着等用户处理的东西。目录一被改动，撤回快照就作废。 */
-export interface LocalKbReview extends LocalKbSplitReview {
+export interface LocalKbReview {
   undo: LocalKbUndo | null;
 }
 
-export const EMPTY_LOCAL_KB_REVIEW: LocalKbReview = { suggestions: [], reviewedEventIds: [], undo: null };
+export const EMPTY_LOCAL_KB_REVIEW: LocalKbReview = { undo: null };
 
 const ORGANIZED_AT_KEY = 'organizedAt';
 const REVIEW_KEY = 'organizeReview';
-
-/** 只存了撤回快照的旧记录没有这两项，按空的读。 */
-const readSplitReview = (raw: Partial<LocalKbSplitReview> | null | undefined): LocalKbSplitReview => ({
-  suggestions: Array.isArray(raw?.suggestions) ? raw.suggestions : [],
-  reviewedEventIds: Array.isArray(raw?.reviewedEventIds) ? raw.reviewedEventIds : [],
-});
 
 const DOC_STATUSES = new Set<string>(Object.values(LocalKbDocStatus));
 const DOC_ORIGINS = new Set<string>(Object.values(LocalKbDocOrigin));
@@ -187,11 +174,7 @@ export class LocalKbStore {
     if (!row) return EMPTY_LOCAL_KB_REVIEW;
     try {
       const review = JSON.parse(row.value) as Partial<LocalKbReview> | null;
-      const undo = review?.undo ?? null;
-      return {
-        ...readSplitReview(review),
-        undo: undo ? { ...undo, ...readSplitReview(undo) } : null,
-      };
+      return { undo: review?.undo ?? null };
     } catch {
       return EMPTY_LOCAL_KB_REVIEW;
     }
@@ -252,7 +235,7 @@ export class LocalKbStore {
         `).run(ORGANIZED_AT_KEY, String(snapshot.organizedAt));
       }
 
-      if (review.suggestions.length || review.reviewedEventIds.length || review.undo) {
+      if (review.undo) {
         this.db.prepare(`
           INSERT INTO local_kb_meta (key, value) VALUES (?, ?)
           ON CONFLICT(key) DO UPDATE SET value = excluded.value

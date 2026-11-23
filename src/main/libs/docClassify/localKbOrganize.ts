@@ -6,14 +6,11 @@ import {
   type LocalKbDocument,
   type LocalKbEvent,
   type LocalKbOrganizeSummary,
-  type LocalKbSplitSuggestion,
 } from '../../../shared/docClassify/constants';
 import type { ChatClient, EmbedClient } from './core/llm';
 import { DEFAULT_CLUSTER_DISTANCE, DEFAULT_MAX_TOKENS, embedDocs, prepareDocs, refineEvents, type RefineOptions, tagTypes } from './core/organize';
 import { placeOne } from './core/place';
 import { DEFAULT_TYPE_VOCAB } from './core/prompts';
-import { cpCompare } from './core/pyCompat';
-import { reviewSplit, SPLIT_DOCUMENT_THRESHOLD } from './core/split';
 import { type Doc, type DocInput, type OrganizeResult, type PlaceDir, PlaceOutcome } from './core/types';
 import type { LocalKbSnapshot } from './localKbStore';
 import { nearestCategory, OTHER_CATEGORY_NAME, tryChooseCategories } from './newEventCategory';
@@ -69,7 +66,7 @@ export const CATEGORY_SELECTION_STEP = 'place_category';
 /** M2 first places into existing folders, then groups all remaining candidates together. */
 export async function organizeIncrementally(
   snapshot: LocalKbSnapshot, vectors: VectorStore, candidateIds: Set<string>, inputs: DocInput[], o: IncrementalOptions,
-): Promise<Pick<LocalKbOrganizeSummary, 'placed' | 'created'>> {
+): Promise<LocalKbOrganizeSummary> {
   if (!inputs.length) return { placed: 0, created: 0 };
   const { chat, embed, signal, onStep, onProgress } = o;
   const prepared = prepareDocs(inputs);
@@ -181,86 +178,6 @@ export async function organizeIncrementally(
     }
   }
   return { placed: placedIds.size, created: newEvents.length };
-}
-
-export interface SplitCandidate {
-  event: LocalKbEvent;
-  category: string;
-  documents: LocalKbDocument[];
-}
-
-/** 超过 25 篇的文件夹；protectManual 时跳过有手动挪进来的文档的文件夹。 */
-export function splitCandidates(snapshot: LocalKbSnapshot, protectManual: boolean): SplitCandidate[] {
-  const byEvent = documentsByEvent(snapshot.documents);
-  const categories = new Map(snapshot.categories.map((c) => [c.id, c.name]));
-  return snapshot.events.flatMap((event) => {
-    const documents = byEvent.get(event.id) ?? [];
-    if (documents.length <= SPLIT_DOCUMENT_THRESHOLD
-      || (protectManual && documents.some((d) => d.status === LocalKbDocStatus.Manual))) return [];
-    return [{ event, category: categories.get(event.categoryId) ?? '', documents }];
-  });
-}
-
-/** 建议还对得上：文件夹里的文档正好是建议里分出去的这些，一篇不多一篇不少。 */
-export function matchesSplit(documents: LocalKbDocument[], suggestion: LocalKbSplitSuggestion): boolean {
-  const memberIds = new Set(documents.map((d) => d.id));
-  return suggestion.parts.length > 1 && suggestion.parts.every((part) =>
-    part.documentIds.length > 0 && part.documentIds.every((id) => memberIds.delete(id))) && memberIds.size === 0;
-}
-
-/**
- * 按建议拆开，新的事都放在原文件夹所在的类目下；留在原文件夹的那份沿用原来的事。
- * 对不上的建议跳过。返回拆出来的全部事的 id（含原来的）。
- */
-export function applySplits(snapshot: LocalKbSnapshot, suggestions: LocalKbSplitSuggestion[]): string[] {
-  const byEvent = new Map(suggestions.map((s) => [s.eventId, s]));
-  const groups = documentsByEvent(snapshot.documents);
-  const splitEventIds: string[] = [];
-  snapshot.events = snapshot.events.flatMap((event) => {
-    const suggestion = byEvent.get(event.id);
-    const docs = groups.get(event.id) ?? [];
-    if (!suggestion || !matchesSplit(docs, suggestion)) return [event];
-    const byId = new Map(docs.map((d) => [d.id, d]));
-    return suggestion.parts.map((part) => {
-      const id = part.keepOriginal ? event.id : randomUUID();
-      for (const docId of part.documentIds) byId.get(docId)!.eventId = id;
-      splitEventIds.push(id);
-      return { ...event, id, name: part.keepOriginal ? event.name : part.name, desc: part.keepOriginal ? event.desc : part.desc };
-    });
-  });
-  return splitEventIds;
-}
-
-export interface SplitReviewResult {
-  suggestions: LocalKbSplitSuggestion[];
-  /** 模型看过、判定不拆的文件夹。复核失败的两边都不进，下次再问。 */
-  keptEventIds: string[];
-}
-
-/** 逐个文件夹问模型拆不拆。一个文件夹复核失败只记日志，不影响别的。 */
-export async function proposeSplits(
-  candidates: SplitCandidate[], docsByName: Map<string, Doc>, chat: ChatClient, signal: AbortSignal,
-  onProgress: (done: number, total: number) => void,
-): Promise<SplitReviewResult> {
-  const result: SplitReviewResult = { suggestions: [], keptEventIds: [] };
-  if (candidates.length) onProgress(0, candidates.length);
-  for (const [i, { event, category, documents }] of candidates.entries()) {
-    signal.throwIfAborted();
-    const members = documents.map((d) => ({ id: d.id, doc: docsByName.get(d.name) }));
-    if (members.every((entry): entry is { id: string; doc: Doc } => entry.doc !== undefined)) {
-      const ordered = members.sort((a, b) => a.doc.mtime.getTime() - b.doc.mtime.getTime() || cpCompare(a.doc.name, b.doc.name));
-      try {
-        const suggestion = await reviewSplit(event, category, ordered.map((d) => d.doc), ordered.map((d) => d.id), chat, signal);
-        if (suggestion) result.suggestions.push(suggestion);
-        else result.keptEventIds.push(event.id);
-      } catch (error) {
-        signal.throwIfAborted();
-        console.warn('[DocClassify] folder split review failed:', error);
-      }
-    }
-    onProgress(i + 1, candidates.length);
-  }
-  return result;
 }
 
 export function buildFullOrganization(

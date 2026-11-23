@@ -18,7 +18,6 @@ const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
     localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
     localKbUndoUnavailable: '目录在整理后又有改动，或者已经撤回过，不能再撤回。',
-    localKbSplitUnavailable: '这个文件夹里的文档变了，这条拆分建议已失效。',
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -764,7 +763,6 @@ browserCredentialApprovalHeader: '保存的登录信息',
   en: {
     localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
     localKbUndoUnavailable: 'The folders changed after organizing or were already restored, so this can no longer be undone.',
-    localKbSplitUnavailable: 'The documents in this folder have changed, so this split suggestion no longer applies.',
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',

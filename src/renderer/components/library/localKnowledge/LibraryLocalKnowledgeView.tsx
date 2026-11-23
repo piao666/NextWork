@@ -297,12 +297,10 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       return;
     }
     const duration = job.finishedAt !== null && job.startedAt > 0 ? job.finishedAt - job.startedAt : 0;
-    const splits = job.organizeSummary?.suggestions
-      ? tf('localKbSplitWaiting', { count: job.organizeSummary.suggestions }) : '';
     const summary = job.organizeSummary
-      ? [job.organizeSummary.placed + job.organizeSummary.created > 0
+      ? (job.organizeSummary.placed + job.organizeSummary.created > 0
         ? tf('localKbIncrementalDone', { ...job.organizeSummary })
-        : t('localKbIncrementalNothing'), splits].filter(Boolean).join(' ')
+        : t('localKbIncrementalNothing'))
       : tf('localKbOrganizeDone', {
         categories: model.counts.categories, events: model.counts.events, duration: formatDuration(duration),
       });
@@ -366,18 +364,6 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (report(result)) showNotice(NoticeTone.Success, t('localKbUndoOrganizeDone'));
     });
   }, [api, report, showNotice]);
-
-  const acceptSplits = useCallback((eventId?: string) => {
-    if (!api) return;
-    void callDocClassify(() => api.acceptSplits(eventId)).then((result) => {
-      if (report(result)) showNotice(NoticeTone.Success, t('localKbSplitAccepted'));
-    });
-  }, [api, report, showNotice]);
-
-  const ignoreSplit = useCallback((eventId: string) => {
-    if (!api) return;
-    void callDocClassify(() => api.ignoreSplit(eventId)).then(report);
-  }, [api, report]);
 
   const retryPlace = useCallback(() => {
     if (!api) return;
@@ -961,13 +947,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         onRebuild={organized ? () => setConfirmRebuild(true) : undefined}
       />
 
-      <LocalKbOrganizeReview
-        state={state}
-        busy={busy}
-        onUndo={undoOrganize}
-        onAccept={acceptSplits}
-        onIgnore={ignoreSplit}
-      />
+      <LocalKbOrganizeReview state={state} busy={busy} onUndo={undoOrganize} />
 
       {confirmRebuild && (
         <LibraryShareConfirmDialog
