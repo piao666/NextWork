@@ -827,12 +827,33 @@ const MID_SENTENCE_TRUNCATION_SENTENCE_SPLIT = /[。！？\n；]/;
  */
 const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
   /[⏰⏳⏱]\s*(?:约|大概|大约)?\s*\d+\s*(?:分钟|小时|天|seconds?|mins?|hours?|days?)\s*(?:后)?\s*(?:开赛|截止|开始|结束|直播|发车|出发|上课|开会|发售|停止|休市)?/;
+/**
+ * 来源链接收尾 —— 第四道误伤闸（2026-11-23 客户机 wutata，诊断包 4f69e645，
+ * 会话 4f69e645「办理韩国5年签证」）。
+ *
+ * 现场用户问「取护照可以让别人代取么」，模型答得**完整正确**，但收尾惯例是
+ *   「来源：北京签证申请中心公告及附件 https://www.visaforkorea-bj.com/…/faq/list/」
+ *   「来源：https://overseas.mofa.go.kr/cn-zh/brd/m_1210/view.do?seq=761586」
+ * 末字符是 `/` 或数字，不在 ACCEPTABLE_ENDINGS 里 ⇒ 判半句截断 ⇒ 重驱；重驱后
+ * 模型复刻同款来源行 ⇒ 每轮再命中 ⇒ 手选态 3 次同模型重试烧尽 ⇒ 用户看到同一
+ * 答案刷 4 遍 + 「这一轮自动续写几次仍未推进」（转录 seq 277/279/281/283、
+ * 299/301/303 全部命中，末字符依次 / / / 3 6 6 6；seq 283 那条 288 字符的完整
+ * 答案就是这样被追了三轮）。
+ *
+ * 判据取窄到「URL 本身是整段可见文本的最后一个非空白片段」：`\S+$` 保证 URL 后面
+ * 没有任何残留正文。据此放过的唯一形态是「写到一个 URL 中间就断流」—— 极罕见，
+ * 且 URL 本身已是一段可读的完整收尾；比给每个带出处的答案白追一轮便宜得多。
+ */
+const MID_SENTENCE_TRUNCATION_URL_ENDING = /https?:\/\/\S+$/i;
 
 export function looksLikeMidSentenceTruncation(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   const tail = trimmed.slice(-MID_SENTENCE_TRUNCATION_TAIL_WINDOW);
   if (MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS.test(tail)) return false;
+  // 来源链接收尾（2026-11-23，见常量注释）：用整段文本而不是 tail —— URL 可能比
+  // 尾窗更长，只要它真的收在结尾，`https?://` 必在 trimmed 内。
+  if (MID_SENTENCE_TRUNCATION_URL_ENDING.test(trimmed)) return false;
   // 完成态排除只看**末句**（2026-11-18 收窄）：标记埋在前文句子里（引述状态名/
   // 转述别人「已完成」）而末句还在继续时，收工总结的解释不成立。取末句=最后一个
   // 句界之后的内容；末句为空串（正文收在句读上）时标记测试自然不命中，行为不变。
