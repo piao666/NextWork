@@ -142,6 +142,12 @@ const normalizeJob = (raw: Partial<LocalKbJob>): LocalKbJob | null => {
     finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
     error: typeof raw.error === 'string' && raw.error ? raw.error : null,
     missingSourceCount: finiteOr(raw.missingSourceCount, 0),
+    organizeSummary: raw.organizeSummary && typeof raw.organizeSummary === 'object'
+      ? {
+        placed: finiteOr(raw.organizeSummary.placed, 0),
+        created: finiteOr(raw.organizeSummary.created, 0),
+      }
+      : undefined,
   };
 };
 

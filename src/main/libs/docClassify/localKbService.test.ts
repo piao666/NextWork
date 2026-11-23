@@ -14,13 +14,15 @@ import {
   LocalKbJobStatus,
   LocalKbJobStep,
   LocalKbModelSource,
+  LocalKbPlaceAction,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
 import type { SqliteStore } from '../../sqliteStore';
 import type { ChatClient, ChatRequest, EmbedClient, EmbedOptions } from './core/llm';
-import { LocalKbService, type LocalKbTiming,normalizeSourcePath } from './localKbService';
-import { initializeLocalKbTables } from './localKbStore';
+import { LocalKbService, type LocalKbTiming, normalizeSourcePath } from './localKbService';
+import { initializeLocalKbTables, LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
+import { OTHER_CATEGORY_NAME } from './newEventCategory';
 
 // ---------------------------------------------------------------- fakes
 
@@ -59,6 +61,7 @@ function fakeReply(req: ChatRequest): unknown {
 
 class FakeChat implements ChatClient {
   readonly calls: ChatRequest[] = [];
+  reply = fakeReply;
   /** Runs before replying; tests use it to block a call or make it fail. */
   hold: ((req: ChatRequest, nth: number) => Promise<void>) | null = null;
 
@@ -67,7 +70,7 @@ class FakeChat implements ChatClient {
     const nth = this.calls.filter((c) => c.tag === req.tag).length;
     if (this.hold) await this.hold(req, nth);
     req.signal?.throwIfAborted();
-    return JSON.stringify(fakeReply(req));
+    return JSON.stringify(this.reply(req));
   }
 }
 
@@ -198,8 +201,8 @@ function writeSources(dir: string, files: Record<string, string>, baseMs = Date.
   });
 }
 
-async function organizeAll(h: Harness): Promise<LocalKbJob> {
-  h.service.startOrganizeAll();
+async function organizeLibrary(h: Harness): Promise<LocalKbJob> {
+  h.service.startOrganize();
   const job = await h.waitJobEnd();
   expect(job.status).toBe(LocalKbJobStatus.Done);
   return job;
@@ -314,7 +317,7 @@ describe('removing documents', () => {
     const paths = writeSources(src, { 'a.md': '一', 'b.md': '二' });
     const h = makeService();
     h.service.addFiles(paths);
-    await organizeAll(h);
+    await organizeLibrary(h);
     const a = docByName(h, 'a.md');
     expect(h.service.getState().events).toHaveLength(1);
 
@@ -355,7 +358,7 @@ describe('persistence', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService();
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     const before = h.service.getState();
 
     const reopened = makeService({ db: h.db });
@@ -393,7 +396,7 @@ describe('persistence', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService();
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     expect(h.service.getState().organizedAt).not.toBeNull();
 
     h.service.removeDocument(docByName(h, 'a.md').id);
@@ -435,7 +438,7 @@ describe('renaming', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService();
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     const ev = h.service.getState().events[0];
     const cat = h.service.getState().categories[0];
     const before = h.changes();
@@ -465,7 +468,7 @@ describe('organize and place', () => {
     for (let i = 0; i < 12; i += 1) files[`d${i}.md`] = `第 ${i} 篇`;
     const h = makeService();
     h.service.addFiles(writeSources(src, files));
-    const job = await organizeAll(h);
+    const job = await organizeLibrary(h);
     expect(job.progress).toBeNull();
     expect(job.step).toBeNull();
 
@@ -489,7 +492,7 @@ describe('organize and place', () => {
       'a.md': '> 钉钉原文：https://x  最后更新：2021-02-03\n一',
       'b.md': '> 钉钉原文：https://x  最后更新：2021-04-05\n二',
     }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     expect(h.chat.calls.find((c) => c.tag === 'types')!.prompt).toContain('修改时间：2021-02-03');
     h.service.addFiles(writeSources(src, { 'c.md': '三' }));
     h.service.startPlacePending();
@@ -521,7 +524,7 @@ describe('folders created after organize', () => {
   async function placeLora(h: Harness): Promise<void> {
     const src = tmpDir('localkb-src-');
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     h.service.addFiles(writeSources(src, { 'lora.md': 'LoRA 微调笔记' }, Date.UTC(2024, 5, 1)));
     h.service.startPlacePending();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
@@ -557,7 +560,7 @@ describe('folders created after organize', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     const a = docByName(h, 'a.md');
     const from = h.service.getState().events.find((e) => e.id === a.eventId)!;
     expect(h.service.moveDocument(a.id, null, '新的事')).toBe(true);
@@ -573,7 +576,7 @@ describe('cancelling', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二', 'c.md': '三' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     const c = docByName(h, 'c.md');
     h.service.moveDocument(c.id, null, '手动建的');
     const before = JSON.stringify(h.service.getState().documents) + JSON.stringify(h.service.getState().events)
@@ -605,7 +608,7 @@ describe('cancelling', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService({ autoPlace: false });
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     h.service.addFiles(writeSources(src, { 'n1.md': '新一', 'n2.md': '新二', 'n3.md': '新三' }, Date.UTC(2025, 0, 1)));
 
     let entered!: () => void;
@@ -638,7 +641,7 @@ describe('auto placement', () => {
     const src = tmpDir('localkb-src-');
     const h = makeService(opts);
     h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
-    await organizeAll(h);
+    await organizeLibrary(h);
     return { h, src };
   }
 
@@ -663,7 +666,7 @@ describe('auto placement', () => {
     vi.advanceTimersByTime(10_000);
     expect(h.service.getState().job).toBeNull();
 
-    await organizeAll(h);
+    await organizeLibrary(h);
     cfg = null;
     h.service.addFiles(writeSources(src, { 'b.md': '二' }));
     vi.advanceTimersByTime(10_000);
@@ -687,7 +690,7 @@ describe('auto placement', () => {
     h.service.startOrganizeAll();
     h.service.addFiles(writeSources(src, { 'late.md': '晚到的' }, Date.UTC(2025, 0, 1)));
     vi.advanceTimersByTime(3000);
-    expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Organize);
+    expect(h.service.getState().job?.kind).toBe(LocalKbJobKind.Rebuild);
     release();
     await h.waitJobEnd();
     expect(docByName(h, 'late.md').status).toBe(LocalKbDocStatus.New);
@@ -717,5 +720,184 @@ describe('auto placement', () => {
     h.service.startPlacePending();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
     expect(docByName(h, 'd.md').status).toBe(LocalKbDocStatus.Placed);
+  });
+});
+
+const directory = (h: Harness) => structuredClone(new LocalKbStore(h.db).load());
+
+const eventReply = (name: string, ids: number[]) => ({ 名称: name, 说明: name, 文档: ids, 调整: '保持' });
+
+async function withInbox(): Promise<{ h: Harness; src: string; before: ReturnType<typeof directory> }> {
+  const src = tmpDir('localkb-inbox-');
+  const h = makeService({ autoPlace: false });
+  h.service.addFiles(writeSources(src, { 'a.md': '项目', 'b.md': '项目' }));
+  await organizeLibrary(h);
+  h.service.addFiles(writeSources(src, { 'new.md': '项目' }));
+  return { h, src, before: directory(h) };
+}
+
+describe('incremental organizing', () => {
+  test('routes only New, rejected and Other documents through placement and preserves existing and Manual entries', async () => {
+    const src = tmpDir('localkb-m2-');
+    const h = makeService({ autoPlace: false });
+    h.service.addFiles(writeSources(src, {
+      'kept-a.md': '保留', 'kept-b.md': '保留', 'other.md': '归错类目', 'manual.md': '手动',
+    }));
+    h.chat.reply = (req) => {
+      if (req.tag === 'm1_refine') {
+        return { 目录: [eventReply('项目', [0, 1]), eventReply('原事', [2, 3])] };
+      }
+      if (req.tag === 'm1_top') return { 类目: [{ 名称: '工作', 事: [0] }, { 名称: OTHER_CATEGORY_NAME, 事: [1] }] };
+      return fakeReply(req);
+    };
+    await organizeLibrary(h);
+    const manual = docByName(h, 'manual.md');
+    h.service.moveDocument(manual.id, manual.eventId);
+    h.service.addFiles(writeSources(src, { 'rejected.md': '未给出选择' }));
+    h.chat.reply = (req) => req.tag === 'place_b' ? '无法判断' : fakeReply(req);
+    h.service.startPlacePending();
+    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
+    expect(docByName(h, 'rejected.md')).toMatchObject({
+      status: LocalKbDocStatus.Pending, suggestion: { action: LocalKbPlaceAction.AutoCreate },
+    });
+    h.service.addFiles(writeSources(src, { 'new.md': '项目' }));
+
+    const before = directory(h);
+    h.chat.calls.length = 0;
+    h.chat.reply = fakeReply;
+    const job = await organizeLibrary(h);
+    expect(job.organizeSummary).toEqual({ placed: 3, created: 0 });
+    expect(h.chat.calls.filter((call) => call.tag === 'm1_refine')).toHaveLength(0);
+    const asked = h.chat.calls.filter((call) => call.tag === 'place_b')
+      .map((call) => /^文件名：(.+)$/m.exec(call.prompt)?.[1]).sort();
+    expect(asked).toEqual(['new.md', 'other.md', 'rejected.md']);
+    expect(directory(h).categories).toEqual(before.categories);
+    expect(directory(h).events).toEqual(before.events);
+    for (const doc of before.documents.filter((d) => ['kept-a.md', 'kept-b.md', 'manual.md'].includes(d.name))) {
+      expect(docByName(h, doc.name)).toEqual(doc);
+    }
+    for (const name of asked) {
+      expect(docByName(h, name!)).toMatchObject({ eventId: docByName(h, 'kept-a.md').eventId, status: LocalKbDocStatus.Placed });
+    }
+  });
+
+  test('one leftover becomes its own named folder in a model-selected new category', async () => {
+    const { h } = await withInbox();
+    h.chat.calls.length = 0;
+    h.chat.reply = (req) => {
+      if (req.tag === 'place_b') return { 选择: 0, 新目录名: '独立项目', 理由: '另一件事' };
+      if (req.tag === 'place_category') return [{ id: 0, 类目: -1, 新类目名: '新类目', 说明: '单篇项目' }];
+      return fakeReply(req);
+    };
+    const job = await organizeLibrary(h);
+    const { events, categories } = h.service.getState();
+    const created = events.find((e) => e.id === docByName(h, 'new.md').eventId);
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 1 });
+    expect(created).toMatchObject({ name: '独立项目', direct: false, desc: '单篇项目' });
+    expect(categories.find((c) => c.id === created?.categoryId)?.name).toBe('新类目');
+    expect(h.chat.calls.filter((call) => call.tag === 'm1_refine')).toHaveLength(0);
+  });
+
+  test('groups two leftovers together, including a refusal, and falls back to vector categories', async () => {
+    const { h, src, before } = await withInbox();
+    h.service.addFiles(writeSources(src, { 'refuse.md': 'LoRA' }));
+    h.chat.calls.length = 0;
+    h.chat.reply = (req) => {
+      if (req.tag !== 'place_b') return fakeReply(req);
+      return req.prompt.includes('文件名：refuse.md')
+        ? '无法判断' : { 选择: 0, 新目录名: '组前的名称', 理由: '另一件事' };
+    };
+    h.chat.hold = async (req) => {
+      if (req.tag === 'place_category') throw new Error('model unavailable');
+    };
+    const job = await organizeLibrary(h);
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 1 });
+    const refine = h.chat.calls.filter((call) => call.tag === 'm1_refine');
+    expect(refine).toHaveLength(1);
+    expect(docIds(refine[0].prompt)).toEqual([0, 1]);
+    expect(refine[0].prompt).not.toContain('文件名：a.md');
+    const a = docByName(h, 'new.md');
+    expect(a.eventId).toBe(docByName(h, 'refuse.md').eventId);
+    expect(h.service.getState().events.find((e) => e.id === a.eventId)).toMatchObject({
+      name: '事一', categoryId: before.categories[0].id,
+    });
+  });
+
+  test('with no candidates, leaves the tree, documents, timestamp and vectors untouched', async () => {
+    const { h } = await withInbox();
+    await organizeLibrary(h);
+    const before = directory(h);
+    const calls = h.chat.calls.length;
+    const embeds = h.embed.calls;
+    const job = await organizeLibrary(h);
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 0 });
+    expect(directory(h)).toEqual(before);
+    expect(h.chat.calls).toHaveLength(calls);
+    expect(h.embed.calls).toBe(embeds);
+  });
+
+  test('uses full organizing if a previous timestamp exists but no real category exists', async () => {
+    const h = makeService({ autoPlace: false });
+    const src = tmpDir('localkb-no-category-');
+    h.service.addFiles(writeSources(src, { 'a.md': '新文档' }));
+    const store = new LocalKbStore(h.db);
+    const state = store.load();
+    store.save({ ...state, organizedAt: Date.now(), categories: [{ id: LOCAL_KB_NEW_CATEGORY_ID, name: '' }] });
+    h.service.dispose();
+    const restarted = makeService({ db: h.db, autoPlace: false });
+    expect((await organizeLibrary(restarted)).organizeSummary).toBeUndefined();
+    expect(restarted.service.getState().categories.map((c) => c.name)).toEqual(['类目一']);
+    expect(restarted.chat.calls.some((call) => call.tag === 'm1_refine')).toBe(true);
+  });
+
+  test('keeps concurrent manual edits and applies no partial incremental result', async () => {
+    const { h } = await withInbox();
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    h.chat.hold = (req) => {
+      if (req.tag !== 'place_b') return Promise.resolve();
+      entered();
+      return gate;
+    };
+    h.service.startOrganize();
+    await started;
+    h.service.renameEvent(docByName(h, 'a.md').eventId!, '手动改名');
+    const afterEdit = directory(h);
+    release();
+    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Failed);
+    expect(directory(h)).toEqual(afterEdit);
+  });
+});
+
+describe('rebuilding everything', () => {
+  test('rebuild reorganizes every document, including manual placements, as its own job kind', async () => {
+    const { h } = await withInbox();
+    await organizeLibrary(h);
+    const manual = docByName(h, 'a.md');
+    h.service.moveDocument(manual.id, null, '手动文件夹');
+    expect(docByName(h, 'a.md').status).toBe(LocalKbDocStatus.Manual);
+    h.chat.calls.length = 0;
+    h.service.startOrganizeAll();
+    const job = await h.waitJobEnd();
+    expect(job).toMatchObject({ kind: LocalKbJobKind.Rebuild, status: LocalKbJobStatus.Done });
+    expect(job.organizeSummary).toBeUndefined();
+    expect(h.chat.calls.some((call) => call.tag === 'm1_refine')).toBe(true);
+    const { documents, events } = h.service.getState();
+    expect(documents.every((doc) => doc.status === LocalKbDocStatus.Placed)).toBe(true);
+    expect(events.map((e) => e.name)).not.toContain('手动文件夹');
+  });
+
+  test('a large folder stays as one folder: no split review runs in this version', async () => {
+    const src = tmpDir('localkb-large-');
+    const h = makeService({ autoPlace: false });
+    const files = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`doc-${i}.md`, `文档 ${i}`]));
+    h.service.addFiles(writeSources(src, files));
+    await organizeLibrary(h);
+    h.service.startOrganizeAll();
+    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
+    // fakeReply throws on any unexpected tag, so a split prompt would fail the job above.
+    expect(h.service.getState().events).toHaveLength(1);
   });
 });

@@ -155,8 +155,8 @@ export class LocalKbStore {
     };
   }
 
-  /** 整份覆盖写；调用方始终持有完整集合。 */
-  save(snapshot: LocalKbSnapshot): void {
+  /** 整份覆盖写；调用方始终持有完整集合。传了向量就和目录在同一个事务里一起写。 */
+  save(snapshot: LocalKbSnapshot, vectors?: Record<string, number[]>): void {
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM local_kb_documents').run();
       const insertDocument = this.db.prepare(`
@@ -209,6 +209,8 @@ export class LocalKbStore {
           ON CONFLICT(key) DO UPDATE SET value = excluded.value
         `).run(ORGANIZED_AT_KEY, String(snapshot.organizedAt));
       }
+
+      if (vectors) this.saveVectors(vectors);
     })();
   }
 
@@ -229,14 +231,12 @@ export class LocalKbStore {
     return vectors;
   }
 
-  saveVectors(vectors: Record<string, number[]>): void {
-    this.db.transaction(() => {
-      this.db.prepare('DELETE FROM local_kb_vectors').run();
-      const insert = this.db.prepare('INSERT INTO local_kb_vectors (document_id, vector) VALUES (?, ?)');
-      for (const [documentId, vector] of Object.entries(vectors)) {
-        insert.run(documentId, JSON.stringify(vector));
-      }
-    })();
+  private saveVectors(vectors: Record<string, number[]>): void {
+    this.db.prepare('DELETE FROM local_kb_vectors').run();
+    const insert = this.db.prepare('INSERT INTO local_kb_vectors (document_id, vector) VALUES (?, ?)');
+    for (const [documentId, vector] of Object.entries(vectors)) {
+      insert.run(documentId, JSON.stringify(vector));
+    }
   }
 
   private toDocument(row: Record<string, unknown>): LocalKbDocument {

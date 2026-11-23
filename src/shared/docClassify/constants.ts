@@ -17,6 +17,8 @@ export const DocClassifyIpc = {
   GetState: 'docClassify:getState',
   /** 弹系统选择框，把选中的文件记录进本地知识库（不复制文件）。 */
   AddFiles: 'docClassify:addFiles',
+  /** 首次建立目录，之后在现有目录上整理。 */
+  Organize: 'docClassify:organize',
   /** 对本地知识库里的全部文档重新整理目录。 */
   OrganizeAll: 'docClassify:organizeAll',
   /** 把还没归位的新文档逐篇归到已有目录或新建。 */
@@ -61,6 +63,7 @@ export type LocalKbDocStatus = typeof LocalKbDocStatus[keyof typeof LocalKbDocSt
 
 export const LocalKbJobKind = {
   Organize: 'organize',
+  Rebuild: 'rebuild',
   Place: 'place',
 } as const;
 export type LocalKbJobKind = typeof LocalKbJobKind[keyof typeof LocalKbJobKind];
@@ -162,6 +165,11 @@ export interface LocalKbCategory {
   name: string;
 }
 
+export interface LocalKbOrganizeSummary {
+  placed: number;
+  created: number;
+}
+
 export interface LocalKbJob {
   kind: LocalKbJobKind;
   status: LocalKbJobStatus;
@@ -178,6 +186,7 @@ export interface LocalKbJob {
    * 源文件生命周期由用户掌握，知识库不主动扫描，只在任务读取时发现并如实上报。
    */
   missingSourceCount: number;
+  organizeSummary?: LocalKbOrganizeSummary;
 }
 
 export interface LocalKbState {

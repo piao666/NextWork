@@ -87,9 +87,10 @@ describe('local knowledge views render', () => {
       documentCount: 4,
       onAdd: noop,
       onOrganize: noop,
+      onRebuild: noop,
     }));
     expect(html).toContain(t('localKbAddFiles'));
-    // 常驻按钮：随时可全量重新整理；busy 时置灰而不是消失。
+    expect(html).toContain(t('localKbRebuild'));
     expect(html).toContain(t('localKbOrganize'));
     expect(html).toContain('disabled=""');
     expect(html).not.toContain('aria-haspopup');
@@ -102,9 +103,22 @@ describe('local knowledge views render', () => {
       documentCount: 4,
       onAdd: noop,
       onOrganize: noop,
+      onRebuild: noop,
     }));
     expect(html).toContain(t('localKbOrganize'));
     expect(html).toMatch(/disabled=""[^>]*title="[^"]*"/);
+  });
+
+  test('hides rebuild before the first organize', () => {
+    const html = renderToStaticMarkup(React.createElement(LocalKbToolbar, {
+      busy: false,
+      modelReady: true,
+      documentCount: 4,
+      onAdd: noop,
+      onOrganize: noop,
+    }));
+    expect(html).toContain(t('localKbOrganize'));
+    expect(html).not.toContain(t('localKbRebuild'));
   });
 
   test('tree shows fixed nodes, categories and events with counts', () => {

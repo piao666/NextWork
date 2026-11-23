@@ -82,6 +82,15 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     }
   });
 
+  ipcMain.handle(DocClassifyIpc.Organize, (): DocClassifyResult => {
+    try {
+      service.startOrganize();
+      return { success: true };
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
   ipcMain.handle(DocClassifyIpc.OrganizeAll, (): DocClassifyResult => {
     try {
       service.startOrganizeAll();

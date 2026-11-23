@@ -189,10 +189,12 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const noticeIdRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastJobRef = useRef<LocalKbJob | null>(null);
+  const runningJobKeyRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
 
   const model = useMemo(() => buildLocalKbModel(state), [state]);
@@ -240,6 +242,11 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     try {
       off = api.onChanged((next) => {
         pushed = true;
+        if (next.job?.status === LocalKbJobStatus.Running) {
+          const key = getJobKey(next.job);
+          runningJobKeyRef.current = key;
+          observedRunningJobKeys.add(key);
+        }
         setState(normalizeLocalKbState(next));
         setLoaded(true);
       });
@@ -272,30 +279,31 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
 
   useEffect(() => {
     const job = state.job;
-    const prev = lastJobRef.current;
     lastJobRef.current = job;
     if (!job) return;
     const key = getJobKey(job);
     if (job.status === LocalKbJobStatus.Running) {
+      runningJobKeyRef.current = key;
       observedRunningJobKeys.add(key);
       return;
     }
     setCancelling(false);
-    const finishedNow = prev !== null && prev.status === LocalKbJobStatus.Running && getJobKey(prev) === key;
-    if (!finishedNow) return;
-    // Source files that went missing (deleted, moved, drive unmounted) are the user's to resolve:
-    // the job still finishes, but it must say so instead of quietly producing a wrong tree.
-    if ((job.missingSourceCount ?? 0) > 0) {
-      showNotice(NoticeTone.Error, tf('localKbMissingSources', { count: job.missingSourceCount }));
+    if (runningJobKeyRef.current !== key) return;
+    runningJobKeyRef.current = null;
+    const missing = job.missingSourceCount > 0 ? tf('localKbMissingSources', { count: job.missingSourceCount }) : '';
+    if (job.status !== LocalKbJobStatus.Done || job.kind === LocalKbJobKind.Place) {
+      if (missing) showNotice(NoticeTone.Error, missing);
+      return;
     }
-    // Placement runs by itself after every new document, so only the first organize is announced.
-    if (job.status !== LocalKbJobStatus.Done || job.kind !== LocalKbJobKind.Organize) return;
     const duration = job.finishedAt !== null && job.startedAt > 0 ? job.finishedAt - job.startedAt : 0;
-    showNotice(NoticeTone.Success, tf('localKbOrganizeDone', {
-      categories: model.counts.categories,
-      events: model.counts.events,
-      duration: formatDuration(duration),
-    }));
+    const summary = job.organizeSummary
+      ? (job.organizeSummary.placed + job.organizeSummary.created > 0
+        ? tf('localKbIncrementalDone', { ...job.organizeSummary })
+        : t('localKbIncrementalNothing'))
+      : tf('localKbOrganizeDone', {
+        categories: model.counts.categories, events: model.counts.events, duration: formatDuration(duration),
+      });
+    showNotice(missing ? NoticeTone.Error : NoticeTone.Success, [summary, missing].filter(Boolean).join(' '));
   }, [model.counts.categories, model.counts.events, showNotice, state.job]);
 
   useEffect(() => {
@@ -336,9 +344,15 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     })();
   }, [showNotice]);
 
-  /** 全量整理：任何时刻都可重新执行（主进程整份应用结果或不动，任务互斥）。 */
   const startOrganize = useCallback(() => {
     if (!api) return;
+    setNotice(null);
+    void callDocClassify(() => api.organize()).then(report);
+  }, [api, report]);
+
+  const startRebuild = useCallback(() => {
+    if (!api) return;
+    setConfirmRebuild(false);
     setNotice(null);
     void callDocClassify(() => api.organizeAll()).then(report);
   }, [api, report]);
@@ -376,6 +390,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     if (!job) return;
     dismissJob();
     if (job.kind === LocalKbJobKind.Place) retryPlace();
+    else if (job.kind === LocalKbJobKind.Rebuild) setConfirmRebuild(true);
     else startOrganize();
   }, [dismissJob, job, retryPlace, startOrganize]);
 
@@ -921,7 +936,19 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         documentCount={model.counts.documents}
         onAdd={handleAdd}
         onOrganize={startOrganize}
+        onRebuild={organized ? () => setConfirmRebuild(true) : undefined}
       />
+
+      {confirmRebuild && (
+        <LibraryShareConfirmDialog
+          title={t('localKbRebuild')}
+          message={t('localKbRebuildConfirm')}
+          confirmLabel={t('localKbRebuild')}
+          destructive
+          onCancel={() => setConfirmRebuild(false)}
+          onConfirm={startRebuild}
+        />
+      )}
 
       {(!modelReady || showJobCard || notice || (embedded && cloud.cloudError)) && (
         <div className="mt-3 flex shrink-0 flex-col gap-2">

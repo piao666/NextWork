@@ -16,6 +16,7 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -759,6 +760,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',
