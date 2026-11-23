@@ -10,7 +10,7 @@
  *   local_kb_vectors    每篇文档的归一化向量，逐篇归位算目录相似度用
  *   local_kb_categories 一级类目
  *   local_kb_events     事（二级目录，挂在类目下）
- *   local_kb_meta       零散键值（organizedAt）
+ *   local_kb_meta       零散键值（organizedAt、撤回快照）
  *
  * 目录树固定两层（类目 → 事），没有递归层级。`sort_order` 不是层级，是**复刻数组顺序**：
  * 渲染层的树按后端顺序渲染（localKbModel 的 buildLocalKbModel），行本身没有顺序概念。
@@ -35,7 +35,21 @@ export interface LocalKbSnapshot {
   organizedAt: number | null;
 }
 
+/** 撤回快照：整理前的整份目录，加上这次整理改过向量的文档原来的向量（原来没有记 null）。 */
+export interface LocalKbUndo {
+  snapshot: LocalKbSnapshot;
+  previousVectors: Record<string, number[] | null>;
+}
+
+/** 整理之后留着等用户处理的东西。目录一被改动，撤回快照就作废。 */
+export interface LocalKbReview {
+  undo: LocalKbUndo | null;
+}
+
+export const EMPTY_LOCAL_KB_REVIEW: LocalKbReview = { undo: null };
+
 const ORGANIZED_AT_KEY = 'organizedAt';
+const REVIEW_KEY = 'organizeReview';
 
 const DOC_STATUSES = new Set<string>(Object.values(LocalKbDocStatus));
 const DOC_ORIGINS = new Set<string>(Object.values(LocalKbDocOrigin));
@@ -155,8 +169,19 @@ export class LocalKbStore {
     };
   }
 
-  /** 整份覆盖写；调用方始终持有完整集合。传了向量就和目录在同一个事务里一起写。 */
-  save(snapshot: LocalKbSnapshot, vectors?: Record<string, number[]>): void {
+  loadReview(): LocalKbReview {
+    const row = this.db.prepare('SELECT value FROM local_kb_meta WHERE key = ?').get(REVIEW_KEY) as { value: string } | undefined;
+    if (!row) return EMPTY_LOCAL_KB_REVIEW;
+    try {
+      const review = JSON.parse(row.value) as Partial<LocalKbReview> | null;
+      return { undo: review?.undo ?? null };
+    } catch {
+      return EMPTY_LOCAL_KB_REVIEW;
+    }
+  }
+
+  /** 整份覆盖写；调用方始终持有完整集合。目录、撤回快照和传了的向量在同一个事务里一起写。 */
+  save(snapshot: LocalKbSnapshot, review: LocalKbReview, vectors?: Record<string, number[]>): void {
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM local_kb_documents').run();
       const insertDocument = this.db.prepare(`
@@ -210,6 +235,14 @@ export class LocalKbStore {
         `).run(ORGANIZED_AT_KEY, String(snapshot.organizedAt));
       }
 
+      if (review.undo) {
+        this.db.prepare(`
+          INSERT INTO local_kb_meta (key, value) VALUES (?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        `).run(REVIEW_KEY, JSON.stringify(review));
+      } else {
+        this.db.prepare('DELETE FROM local_kb_meta WHERE key = ?').run(REVIEW_KEY);
+      }
       if (vectors) this.saveVectors(vectors);
     })();
   }

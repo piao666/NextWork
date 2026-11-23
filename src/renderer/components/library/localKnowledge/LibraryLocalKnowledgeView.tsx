@@ -101,6 +101,7 @@ import {
   searchDocuments,
 } from './localKbModel';
 import LocalKbMoveDialog from './LocalKbMoveDialog';
+import LocalKbOrganizeReview from './LocalKbOrganizeReview';
 import LocalKbToolbar from './LocalKbToolbar';
 import LocalKbTree, { type LocalKbTreeExtraNode } from './LocalKbTree';
 import {
@@ -356,6 +357,13 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     setNotice(null);
     void callDocClassify(() => api.organizeAll()).then(report);
   }, [api, report]);
+
+  const undoOrganize = useCallback(() => {
+    if (!api) return;
+    void callDocClassify(() => api.undoOrganize()).then((result) => {
+      if (report(result)) showNotice(NoticeTone.Success, t('localKbUndoOrganizeDone'));
+    });
+  }, [api, report, showNotice]);
 
   const retryPlace = useCallback(() => {
     if (!api) return;
@@ -938,6 +946,8 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         onOrganize={startOrganize}
         onRebuild={organized ? () => setConfirmRebuild(true) : undefined}
       />
+
+      <LocalKbOrganizeReview state={state} busy={busy} onUndo={undoOrganize} />
 
       {confirmRebuild && (
         <LibraryShareConfirmDialog

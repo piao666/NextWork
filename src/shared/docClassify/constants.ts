@@ -21,6 +21,8 @@ export const DocClassifyIpc = {
   Organize: 'docClassify:organize',
   /** 对本地知识库里的全部文档重新整理目录。 */
   OrganizeAll: 'docClassify:organizeAll',
+  /** 撤回最近一次在现有目录上的整理，目录回到整理前。 */
+  UndoOrganize: 'docClassify:undoOrganize',
   /** 把还没归位的新文档逐篇归到已有目录或新建。 */
   PlacePending: 'docClassify:placePending',
   /** 把一篇文档挪到指定的事目录（采纳建议或手动调整）。 */
@@ -196,6 +198,8 @@ export interface LocalKbState {
   /** 最近一次一键整理的时间；没整理过为 null。 */
   organizedAt: number | null;
   job: LocalKbJob | null;
+  /** 最近一次整理之后目录还没被改过，可以撤回。 */
+  canUndoOrganize: boolean;
 }
 
 /** 模型配置来源：开发环境变量、kv 里的手动配置、本机 token 代理、登录时下发的网关直连。 */

@@ -415,7 +415,7 @@ describe('persistence', () => {
   test('a fresh database starts empty and stays empty until something is added', () => {
     const h = makeService();
     expect(h.service.getState()).toEqual({
-      documents: [], categories: [], events: [], organizedAt: null, job: null,
+      documents: [], categories: [], events: [], organizedAt: null, job: null, canUndoOrganize: false,
     });
     expect(h.changes()).toBe(0);
   });
@@ -842,7 +842,7 @@ describe('incremental organizing', () => {
     h.service.addFiles(writeSources(src, { 'a.md': '新文档' }));
     const store = new LocalKbStore(h.db);
     const state = store.load();
-    store.save({ ...state, organizedAt: Date.now(), categories: [{ id: LOCAL_KB_NEW_CATEGORY_ID, name: '' }] });
+    store.save({ ...state, organizedAt: Date.now(), categories: [{ id: LOCAL_KB_NEW_CATEGORY_ID, name: '' }] }, store.loadReview());
     h.service.dispose();
     const restarted = makeService({ db: h.db, autoPlace: false });
     expect((await organizeLibrary(restarted)).organizeSummary).toBeUndefined();
@@ -868,6 +868,7 @@ describe('incremental organizing', () => {
     release();
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Failed);
     expect(directory(h)).toEqual(afterEdit);
+    expect(h.service.getState().canUndoOrganize).toBe(false);
   });
 });
 
@@ -900,4 +901,80 @@ describe('rebuilding everything', () => {
     // fakeReply throws on any unexpected tag, so a split prompt would fail the job above.
     expect(h.service.getState().events).toHaveLength(1);
   });
+});
+
+describe('undoing an organize', () => {
+  test('restores the directory, document states and vectors from before the organize, also after restart', async () => {
+    const { h, before } = await withInbox();
+    const beforeVectors = new LocalKbStore(h.db).loadVectors();
+    await organizeLibrary(h);
+    expect(docByName(h, 'new.md').status).toBe(LocalKbDocStatus.Placed);
+    expect(new LocalKbStore(h.db).loadVectors()).not.toEqual(beforeVectors);
+    h.service.dispose();
+    const restarted = makeService({ db: h.db, autoPlace: false });
+    expect(restarted.service.getState().canUndoOrganize).toBe(true);
+    expect(restarted.service.undoOrganize()).toBe(true);
+    expect(directory(restarted)).toEqual(before);
+    expect(new LocalKbStore(h.db).loadVectors()).toEqual(beforeVectors);
+    expect(restarted.service.getState().canUndoOrganize).toBe(false);
+    expect(restarted.service.undoOrganize()).toBe(false);
+  });
+
+  test('the first organize and a rebuild leave nothing to undo, and a rebuild drops an earlier undo', async () => {
+    const src = tmpDir('localkb-undo-');
+    const h = makeService({ autoPlace: false });
+    h.service.addFiles(writeSources(src, { 'a.md': '项目', 'b.md': '项目' }));
+    await organizeLibrary(h);
+    expect(h.service.getState().canUndoOrganize).toBe(false);
+    h.service.addFiles(writeSources(src, { 'new.md': '项目' }));
+    await organizeLibrary(h);
+    expect(h.service.getState().canUndoOrganize).toBe(true);
+    h.service.startOrganizeAll();
+    expect(() => h.service.undoOrganize()).toThrow();
+    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
+    expect(h.service.getState().canUndoOrganize).toBe(false);
+  });
+
+  test('organizing again with nothing new keeps the undo for the organize that changed the folders', async () => {
+    const { h, before } = await withInbox();
+    await organizeLibrary(h);
+    const job = await organizeLibrary(h);
+    expect(job.organizeSummary).toEqual({ placed: 0, created: 0 });
+    expect(h.service.undoOrganize()).toBe(true);
+    expect(directory(h)).toEqual(before);
+  });
+
+  test('a later organize that changes the folders replaces the undo', async () => {
+    const { h, src } = await withInbox();
+    await organizeLibrary(h);
+    h.service.addFiles(writeSources(src, { 'more.md': '项目' }));
+    const beforeSecond = directory(h);
+    await organizeLibrary(h);
+    expect(h.service.undoOrganize()).toBe(true);
+    expect(directory(h)).toEqual(beforeSecond);
+    expect(docByName(h, 'new.md').status).toBe(LocalKbDocStatus.Placed);
+    expect(docByName(h, 'more.md').status).toBe(LocalKbDocStatus.New);
+  });
+
+  test.each(['add', 'remove', 'move', 'rename folder', 'rename category', 'source updated'])(
+    '%s after organizing makes the undo unavailable, also after restart', async (change) => {
+      const { h, src } = await withInbox();
+      await organizeLibrary(h);
+      expect(h.service.getState().canUndoOrganize).toBe(true);
+      const doc = docByName(h, 'new.md');
+      if (change === 'add') h.service.addFiles(writeSources(src, { 'more.md': '更多' }));
+      if (change === 'remove') h.service.removeDocument(doc.id);
+      if (change === 'move') h.service.moveDocument(doc.id, null, '挪走');
+      if (change === 'rename folder') h.service.renameEvent(doc.eventId!, '新事名');
+      if (change === 'rename category') h.service.renameCategory(h.service.getState().categories[0].id, '新类目名');
+      if (change === 'source updated') {
+        fs.writeFileSync(doc.filePath, '改过的内容');
+        expect(h.service.refreshDocumentFromSource(doc.id, doc.filePath)).not.toBeNull();
+      }
+      expect(h.service.getState().canUndoOrganize).toBe(false);
+      expect(h.service.undoOrganize()).toBe(false);
+      h.service.dispose();
+      expect(makeService({ db: h.db, autoPlace: false }).service.getState().canUndoOrganize).toBe(false);
+    },
+  );
 });

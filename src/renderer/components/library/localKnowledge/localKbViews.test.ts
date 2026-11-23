@@ -18,6 +18,7 @@ import LocalKbDocList, { type LocalKbRowActions } from './LocalKbDocList';
 import LocalKbJobCard from './LocalKbJobCard';
 import { buildLocalKbModel, LocalKbNodeKind, normalizeLocalKbState } from './localKbModel';
 import LocalKbMoveDialog from './LocalKbMoveDialog';
+import LocalKbOrganizeReview from './LocalKbOrganizeReview';
 import LocalKbToolbar from './LocalKbToolbar';
 import LocalKbTree from './LocalKbTree';
 
@@ -119,6 +120,16 @@ describe('local knowledge views render', () => {
     }));
     expect(html).toContain(t('localKbOrganize'));
     expect(html).not.toContain(t('localKbRebuild'));
+  });
+
+  test('shows undo only when the last organize can be undone, disabled while a job runs', () => {
+    const hidden = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, { state, busy: false, onUndo: noop }));
+    expect(hidden).toBe('');
+    const visible = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, {
+      state: normalizeLocalKbState({ ...state, canUndoOrganize: true }), busy: true, onUndo: noop,
+    }));
+    expect(visible).toContain(t('localKbUndoOrganize'));
+    expect(visible).toMatch(/disabled=""/);
   });
 
   test('tree shows fixed nodes, categories and events with counts', () => {

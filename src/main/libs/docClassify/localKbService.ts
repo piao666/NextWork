@@ -12,6 +12,8 @@
  *     归位失败后 5 分钟内不再自动开始。
  *   - 取消：整理被取消时不应用结果，原来的目录不动；归位被取消时已经归好的保留，
  *     剩下的还是「新加入」。
+ *   - 撤回：在现有目录上一键整理之后，只要目录没再被改过，就能整份退回整理前；
+ *     加、删、挪文档，改名，自动归位都会让撤回作废。第一次整理和全部重新整理不留撤回。
  *   - 源文件缺失：不主动扫描；整理/归位读正文前检查存在性，缺失的跳过并计入任务结果，
  *     删记录或删天问解析由用户自己动手。
  */
@@ -50,7 +52,7 @@ import {
   realCategories,
   type VectorStore,
 } from './localKbOrganize';
-import { type LocalKbSnapshot, LocalKbStore } from './localKbStore';
+import { EMPTY_LOCAL_KB_REVIEW, type LocalKbReview, type LocalKbSnapshot, LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
 import { nearestCategory, OTHER_CATEGORY_NAME, tryChooseCategories } from './newEventCategory';
 import { extractText, fileExt, isTextExtractable, readDocumentDateSync } from './textExtract';
@@ -167,6 +169,7 @@ export class LocalKbService {
   private readonly createClients: (cfg: DocClassifyModelConfig) => DocClassifyClients;
   private state: LocalKbSnapshot = { ...EMPTY_SNAPSHOT };
   private vectors: VectorStore = {};
+  private review: LocalKbReview = EMPTY_LOCAL_KB_REVIEW;
   /** 目录每变一次加一；整理跑模型期间目录被改过，就不写回这次的结果。 */
   private directoryRevision = 0;
   private vectorsDirty = false;
@@ -188,7 +191,7 @@ export class LocalKbService {
   getState(): LocalKbState {
     this.ensureLoaded();
     const { documents, categories, events, organizedAt } = this.state;
-    return { documents, categories, events, organizedAt, job: this.job };
+    return { documents, categories, events, organizedAt, job: this.job, canUndoOrganize: this.review.undo !== null };
   }
 
   isBusy(): boolean {
@@ -412,7 +415,7 @@ export class LocalKbService {
       // 结果要么整份应用，要么不动；取消之后到这里也不应用。整理期间加的、移除的文档按现在的状态合进来。
       signal.throwIfAborted();
       const next = buildFullOrganization(this.state, inputs.map((x) => x.doc), result, this.vectors);
-      this.commitOrganization(next.snapshot, next.vectors);
+      this.commitOrganization(next.snapshot, EMPTY_LOCAL_KB_REVIEW, next.vectors);
     });
   }
 
@@ -434,10 +437,29 @@ export class LocalKbService {
       if (revision !== this.directoryRevision) throw new Error(t('localKbDirectoryChanged'));
       if (counts.placed > 0 || counts.created > 0) {
         next.organizedAt = Date.now();
-        this.commitOrganization(next, vectors);
+        // 只有这次读过的文档换了向量，撤回时把它们原来的向量放回去。
+        const previousVectors = Object.fromEntries(inputs.map(({ doc }) => [doc.id, this.vectors[doc.id] ?? null]));
+        this.commitOrganization(next, { undo: this.captureUndo(previousVectors) }, vectors);
       }
       this.job = { ...this.job!, organizeSummary: counts };
     });
+  }
+
+  /** 撤回最近一次整理：目录、文档状态、时间和向量都回到整理前。没有可撤回的返回 false。 */
+  undoOrganize(): boolean {
+    this.requireDirectoryIdle();
+    const { undo } = this.review;
+    if (!undo) return false;
+    const vectors = { ...this.vectors };
+    for (const [docId, vector] of Object.entries(undo.previousVectors)) {
+      if (vector) vectors[docId] = vector;
+      else delete vectors[docId];
+    }
+    this.commitOrganization(undo.snapshot, EMPTY_LOCAL_KB_REVIEW, Object.keys(undo.previousVectors).length ? vectors : undefined);
+    // 撤回不排自动归位：退回来的「新加入」文档等用户自己再整理。
+    this.clearAutoPlaceTimer();
+    this.emit();
+    return true;
   }
 
   private organizeOptions(count: number) {
@@ -450,16 +472,23 @@ export class LocalKbService {
     };
   }
 
+  /** 目录被整理以外的操作改了：撤回快照作废，跑着的整理也不再写回。 */
   private markDirectoryChanged(): void {
+    if (this.review.undo) this.review = { ...this.review, undo: null };
     this.directoryRevision += 1;
   }
 
-  private commitOrganization(snapshot: LocalKbSnapshot, vectors?: VectorStore): void {
-    // 目录和向量在同一个事务里写完，再换内存里的状态。
-    this.store!.save(snapshot, vectors);
+  private captureUndo(previousVectors: Record<string, number[] | null> = {}) {
+    return { snapshot: structuredClone(this.state), previousVectors };
+  }
+
+  private commitOrganization(snapshot: LocalKbSnapshot, review: LocalKbReview, vectors?: VectorStore): void {
+    // 目录、撤回快照和向量在同一个事务里写完，再换内存里的状态。
+    this.store!.save(snapshot, review, vectors);
     this.state = snapshot;
+    this.review = review;
     if (vectors) this.vectors = vectors;
-    this.markDirectoryChanged();
+    this.directoryRevision += 1;
   }
 
   // ------------------------------------------------------------ 逐篇归位
@@ -627,6 +656,7 @@ export class LocalKbService {
     if (!store) return false;
     this.store = new LocalKbStore(store.getDatabase());
     this.state = this.store.load();
+    this.review = this.store.loadReview();
     this.vectors = this.store.loadVectors();
     this.loaded = true;
     return true;
@@ -636,9 +666,13 @@ export class LocalKbService {
     if (!this.ensureLoaded()) throw new Error('本地知识库存储尚未就绪');
   }
 
-  private requireIdle(): DocClassifyModelConfig {
+  private requireDirectoryIdle(): void {
     if (this.isBusy()) throw new Error('上一项整理还没完成');
     this.requireStore();
+  }
+
+  private requireIdle(): DocClassifyModelConfig {
+    this.requireDirectoryIdle();
     const cfg = this.deps.getModelConfig();
     if (!cfg) throw new Error('没有可用的模型配置，请先登录');
     return cfg;
@@ -880,7 +914,7 @@ export class LocalKbService {
 
   private persist(): void {
     if (!this.ensureLoaded() || !this.store) return;
-    this.store.save(this.state, this.vectorsDirty ? this.vectors : undefined);
+    this.store.save(this.state, this.review, this.vectorsDirty ? this.vectors : undefined);
     this.vectorsDirty = false;
   }
 }
