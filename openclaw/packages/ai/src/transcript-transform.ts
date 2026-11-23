@@ -103,6 +103,13 @@ function transformAssistant<TApi extends Api>(
     if (block.type === "text") {
       return sameModel ? block : { type: "text" as const, text: block.text };
     }
+    // Display-only media references (managed outgoing media: `url`/`openUrl`/
+    // `artifactId`, no inline bytes) cannot be replayed to a provider. Drop them
+    // instead of forwarding an image block with no payload.
+    const blockType = (block as { type?: unknown }).type;
+    if (blockType === "image" && !isImageWithMediaPayload(block)) {
+      return [];
+    }
     if (block.type !== "toolCall") {
       return block;
     }

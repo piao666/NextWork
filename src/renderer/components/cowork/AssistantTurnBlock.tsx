@@ -34,6 +34,7 @@ import type {
   SubagentSessionSummary,
 } from '../../types/cowork';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { needsChineseTranslation } from '../../utils/textLanguage';
 import { ArtifactPreviewCard } from '../artifacts';
@@ -181,7 +182,7 @@ const CommentaryBlock: React.FC<{
   const mappedContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
-  const content = localizeEngineFallbackAssistantText(mappedContent);
+  const content = stripInternalMediaOmissionLines(localizeEngineFallbackAssistantText(mappedContent));
   if (!content.trim()) return null;
   return (
     <div

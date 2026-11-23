@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 /** URL 尾部常见的句读符号不算链接本身，剥出来当普通文本。 */
@@ -90,9 +91,9 @@ const ThinkingBlock: React.FC<{
 
   // 翻不翻整块由回复块那颗按钮说了算，这里只负责照它给的显示。
   const isTranslated = externalTranslation !== null && externalShowTranslation;
-  const renderedContent = (isTranslated && externalTranslation
-    ? externalTranslation
-    : displayContent).trim().replace(/\n(?:[\t ]*\n){2,}/g, '\n\n');
+  const renderedContent = stripInternalMediaOmissionLines(
+    isTranslated && externalTranslation ? externalTranslation : displayContent,
+  ).trim().replace(/\n(?:[\t ]*\n){2,}/g, '\n\n');
   // 并入的过程正文跟在思考正文后面（译文模式下同样附在译文之后，避免整段丢失）。
   const appendedContent = appendedText?.trim() ?? '';
   const content = appendedContent

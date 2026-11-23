@@ -147,6 +147,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
@@ -7256,7 +7257,7 @@ if (isAgentBrowserPreviewTabOpen) {
                             />
                           ) : (
                             <MarkdownContent
-                              content={item.content}
+                              content={stripInternalMediaOmissionLines(item.content)}
                               className="prose dark:prose-invert max-w-none text-xs leading-5"
                               resolveLocalFilePath={resolveLocalFilePath}
                               showRevealInFolderAction

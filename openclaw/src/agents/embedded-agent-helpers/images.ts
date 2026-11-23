@@ -11,6 +11,45 @@ import { stripThoughtSignatures } from "./bootstrap.js";
 
 type ContentBlock = AgentToolResult<unknown>["content"][number];
 const EMPTY_CONTENT_PLACEHOLDER = "[empty content omitted]";
+/**
+ * Internal "image dropped" markers written by older builds into assistant
+ * replies (diagnostics 65654105: `[session:history] omitted image payload:
+ * missing data or mimeType`). They are never model prose — the model copied
+ * them from its own history — so replay strips them before the next request.
+ * Only whole lines with the exact internal shape are removed.
+ */
+const INTERNAL_MEDIA_OMISSION_LINE_RE =
+  /^[ \t]*\[[^\]\n]+\][ \t]+omitted[ \t]+(?:empty[ \t]+)?image payload\b[^\n]*(?:\n|$)/gimu;
+
+function stripInternalMediaOmissionLines(text: string): string {
+  if (!text.includes("omitted")) {
+    return text;
+  }
+  const stripped = text.replace(INTERNAL_MEDIA_OMISSION_LINE_RE, "");
+  return stripped === text ? text : stripped.trimEnd();
+}
+
+function stripInternalMediaOmissionsFromAssistantContent(
+  content: ContentBlock[],
+): ContentBlock[] {
+  return content.map((block) => {
+    if (!block || typeof block !== "object") {
+      return block;
+    }
+    const rec = block as { type?: unknown; text?: unknown; thinking?: unknown };
+    if (rec.type === "text" && typeof rec.text === "string") {
+      const text = stripInternalMediaOmissionLines(rec.text);
+      return text === rec.text ? block : ({ ...block, text } as ContentBlock);
+    }
+    if (rec.type === "thinking" && typeof rec.thinking === "string") {
+      const thinking = stripInternalMediaOmissionLines(rec.thinking);
+      return thinking === rec.thinking
+        ? block
+        : ({ ...(block as unknown as Record<string, unknown>), thinking } as unknown as ContentBlock);
+    }
+    return block;
+  });
+}
 
 function dropEmptyTextBlocks<T>(content: T[]): T[] {
   return content.filter((block) => {
@@ -106,8 +145,11 @@ export async function sanitizeSessionMessagesImages(
           label,
           imageSanitization,
         )) as unknown as typeof assistantMsg.content;
-        if (finalContent.length > 0 || assistantMsg.providerReplay) {
-          out.push(replaceCompactionReplayOwnerContent(assistantMsg, finalContent));
+        const cleanedContent = dropEmptyTextBlocks(
+          stripInternalMediaOmissionsFromAssistantContent(finalContent as ContentBlock[]),
+        ) as unknown as typeof assistantMsg.content;
+        if (cleanedContent.length > 0 || assistantMsg.providerReplay) {
+          out.push(replaceCompactionReplayOwnerContent(assistantMsg, cleanedContent));
         }
         continue;
       }
