@@ -44,7 +44,7 @@
  * 「手选态连重试也一并退出」（而 1014 那次本身又是对 0918~1013「手选轮仍会
  * 静默同模型重驱 2 步」的推翻 —— 这块口径已经翻过两回，动之前先读 adapter 的
  * maybeAutoRetryTurn 护栏注释，那里记着这次放开的依据：引擎 replaySafe 闸门本就
- * 拦着重放，且重发的是 buildTurnRecoveryPrompt 包出的「从中断处继续」）。
+ * 拦着重放，且重发的是 buildTurnRecoveryDirective 包出的「从中断处继续」）。
  * 连带影响：手选态下调用方还要把 `emptyResponse` 那一刀收起 —— D5「空响应直接
  * 换模型」的前提是**换得动**，换不动时它退化成「零重试直接放弃」。
  *
@@ -298,7 +298,7 @@ export type TurnRetryEligibilityInput = {
    *
    * 引擎侧对 length 只贴一句提示就 complete（terminal-resolution），没有续跑；
    * 主进程 handleChatFinal 的 stoppedByIncomplete 分支原先也直接落终态。这里接进
-   * 统一自愈预算：重发 buildTurnRecoveryPrompt 的「已完成的部分不要重复，从中断处
+   * 统一自愈预算：重发 buildTurnRecoveryDirective 的「已完成的部分不要重复，从中断处
    * 继续」—— 模型看到自己断在哪，接着写或改分块策略（线上会话 e4e6a3d1 用户手动
    * 发「重新生成」后模型正是改分块写盘交付的；Anthropic 官方对 stop_reason=length
    * 的 recipe 也是「部分输出回填 + continue」，同一模式）。
@@ -349,13 +349,13 @@ export type TurnRetryEligibilityInput = {
    *（模型不知道该换一条路），也可能在**上下文**（第 8 次那记 steer 被已经排队的
    * 同批调用吞掉了，见 adapter 的 `buildIdenticalToolCallRepeatFeedback` 注释）。
    * 这两种都是「给一次带判词的重发就能改」，不是「这个模型拿不到」。重发时
-   * `buildTurnRecoveryPrompt` 会把「你已经用完全相同的参数调用了 N 次」这条
+   * `buildTurnRecoveryDirective` 会把「你已经用完全相同的参数调用了 N 次」这条
    * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
    */
   identicalToolCallLoop?: boolean;
 };
 
-/** `buildTurnRecoveryPrompt` 的取证上下文（目前只有同参数死循环一位）。 */
+/** `buildTurnRecoveryDirective` 的取证上下文（目前只有同参数死循环一位）。 */
 export type TurnRecoveryPromptContext = {
   /**
    * 同参数死循环的取证：工具名 + 连续重复次数。见
@@ -684,41 +684,21 @@ export type GeometryRecoveryScope = {
  * 全部重调 show_widget」，一轮多图时会把没问题的那几张也重画一遍（2026-11-21
  * 电商链路一轮三次 134s/161s 出图，其中两张本来没问题）。传入范围后改为只重画
  * 问题图，其余图复用原 embed ref。
- */
-/**
- * 剥掉 buildTurnRecoveryPrompt 自己此前包过的壳（2026-11-18 治本）。
  *
- * 嵌套的成因是一条链：re-drive 用 recoveryPrompt 调 runTurn → runTurn 把**传入的
- * prompt**（此时已是包过壳的恢复语）存进新 turn 的 autoFailover.prompt → 该 turn 再
- * 失败时 buildTurnRecoveryPrompt 又把它当「原始任务」再包一层。诊断包 17c2bcc9 现场：
- * 重发 prompt 29 → 101 → 173 → 245 字符，每层都是同一句「系统提示：……原始任务要求
- * 如下：」，四层嵌套全是自产自销的水字。
- *
- * 剥法：文本以本模块的头部句开头时，找到**第一个**「原始任务要求如下：」标记、取其
- * 后面的内容，循环到不再以头部句开头。真正的用户原文极少以这句系统措辞开头；即便
- * 用户刻意粘贴了我们的恢复语，剥掉后语义不损（剩下的就是任务本体）。找不到标记
- * （形态残缺）时原样返回 —— 宁可多包一层，不猜内容。
+ * 2026-11-23（会话 8d5b8fb1「微服务架构示意图」）：本函数原名 buildTurnRecoveryPrompt，
+ * 产出「重驱判词 + 原始任务要求」整段，被当作本轮 prompt 塞进 `[Current user request]`，
+ * 引擎以 role=user 落历史 —— 模型把几何自检的「需要重画」读成了「用户要求重画」，
+ * 思考里写出「用户要求重画微服务架构示意图」，下一轮用户真说「画的很乱」时历史里
+ * 还多一条假的用户诉求。现在只产出判词本身：重驱时 prompt 保持用户原话，判词经
+ * `RunTurnOptions.recoveryDirective` 进独立的 `[Client recovery directive]` 段。
+ * 几何重驱的开头也不再沿用「因模型输出中断失败」—— 那一轮其实正常完成了，
+ * 是客户端自检打回，必须明说「不是用户反馈」。
  */
-const TURN_RECOVERY_PROMPT_HEADER =
-  '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。';
-const TURN_RECOVERY_ORIGINAL_MARKER = '原始任务要求如下：';
-
-function stripTurnRecoveryPromptWrappers(originalPrompt: string): string {
-  let text = originalPrompt?.trim() ?? '';
-  while (text.startsWith(TURN_RECOVERY_PROMPT_HEADER)) {
-    const markerIdx = text.indexOf(TURN_RECOVERY_ORIGINAL_MARKER);
-    if (markerIdx < 0) break;
-    text = text.slice(markerIdx + TURN_RECOVERY_ORIGINAL_MARKER.length).trim();
-  }
-  return text;
-}
-
-export function buildTurnRecoveryPrompt(
-  originalPrompt: string,
+export function buildTurnRecoveryDirective(
   context?: TurnRecoveryPromptContext,
   geometryScope?: GeometryRecoveryScope,
+  geometryFeedback?: string,
 ): string {
-  const trimmed = stripTurnRecoveryPromptWrappers(originalPrompt);
   const loopHint = context?.identicalToolCallLoop
     ? [
       `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
@@ -743,13 +723,23 @@ export function buildTurnRecoveryPrompt(
       // view.id，不能凭记忆编。同时禁掉「汇报修正过程」：用户要的是最终结果，
       // 不是「已修正 X 处问题」的流水账（现场三跳正文全是这种汇报）。
       '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
+  const opener = geometryScope
+    ? [
+        '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
+        + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
+        '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+      ]
+    : [
+        '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
+        ...loopHint,
+        '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
+      ];
   return [
-    '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。',
-    ...loopHint,
-    '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
+    ...opener,
     canvasRule,
     '正文直接给出最终结果，**不要汇报修正过程**（不要写「已修正 X 处问题」「重新生成」「本次修正说明」这类过程性描述）—— 用户只需要最终的图和结论。',
-    ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
+    ...(geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
   ].join('\n');
 }
 

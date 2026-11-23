@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
-  buildTurnRecoveryPrompt,
+  buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
   extractUnbackedWriteClaimFileNames,
   isOfflineNetworkFailure,
@@ -459,70 +459,55 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
   });
 });
 
-describe('buildTurnRecoveryPrompt 恢复提示', () => {
-  test('带"从中断处继续"语义与原始任务要求', () => {
-    const prompt = buildTurnRecoveryPrompt('统计今年销量比较好的月饼品牌，以pdf的形式给我');
-    expect(prompt).toContain('从中断处继续');
-    expect(prompt).toContain('不要重复');
-    expect(prompt).toContain('统计今年销量比较好的月饼品牌');
+describe('buildTurnRecoveryDirective 恢复判词', () => {
+  test('普通重驱：带"从中断处继续"语义，并声明不是用户发言', () => {
+    const directive = buildTurnRecoveryDirective();
+    expect(directive).toContain('从中断处继续');
+    expect(directive).toContain('不要重复');
+    expect(directive).toContain('不是用户发言');
   });
 
-  test('空原始 prompt 也能生成有效恢复提示', () => {
-    const prompt = buildTurnRecoveryPrompt('');
-    expect(prompt).toContain('从中断处继续');
-    expect(prompt).not.toContain('原始任务要求');
+  test('判词不再内嵌原始任务（原话由 [Current user request] 段承载）', () => {
+    const directive = buildTurnRecoveryDirective();
+    expect(directive).not.toContain('原始任务要求');
+  });
+
+  test('同参数死循环判词点名工具与次数', () => {
+    const directive = buildTurnRecoveryDirective({
+      identicalToolCallLoop: { toolName: 'exec', repeats: 20 },
+    });
+    expect(directive).toContain('exec');
+    expect(directive).toContain('20');
+    expect(directive).toContain('必须换一条路');
   });
 
   test('几何重驱带范围时只重画问题图，其余图复用原 embed', () => {
-    const prompt = buildTurnRecoveryPrompt('画三张图', undefined, {
+    const directive = buildTurnRecoveryDirective(undefined, {
       redrawCards: ['订单状态机（cv_bad）'],
       preservedCards: ['整体架构（cv_good1）', '订单趋势（cv_good2）'],
     });
-    expect(prompt).toContain('只有下列可视化卡片存在几何问题');
-    expect(prompt).toContain('订单状态机（cv_bad）');
-    expect(prompt).toContain('不要重新调用 `show_widget`');
-    expect(prompt).toContain('cv_good1');
-    expect(prompt).toContain('cv_good2');
-    expect(prompt).not.toContain('上一轮生成的可视化卡片已作废');
+    expect(directive).toContain('只有下列可视化卡片存在几何问题');
+    expect(directive).toContain('订单状态机（cv_bad）');
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    expect(directive).toContain('cv_good1');
+    expect(directive).toContain('cv_good2');
+    expect(directive).not.toContain('上一轮生成的可视化卡片已作废');
   });
 
-  /**
-   * 1118 现场（诊断包 17c2bcc9）：re-drive 的 recoveryPrompt 被存进新 turn 的
-   * autoFailover.prompt，该 turn 再失败时又包一层 —— 恢复语嵌套 4 层、重发
-   * prompt 每层 +72 字符，全是自产自销的水字。剥离必须在 buildTurnRecoveryPrompt
-   * 里做（重包裹前先剥旧壳），幂等：包 N 次剥 N 次，结果与只包一次一致。
-   */
-  test('再包一层会先剥旧壳：结果与只包一次逐字一致', () => {
-    const original = '你自己想办法帮我逆向解析一下，采取各种策略帮我导出这个技能';
-    const once = buildTurnRecoveryPrompt(original);
-    const twice = buildTurnRecoveryPrompt(once);
-    expect(twice).toBe(once);
-    // 四层（现场实测层数）同样收敛。
-    let four = once;
-    for (let i = 0; i < 3; i++) four = buildTurnRecoveryPrompt(four);
-    expect(four).toBe(once);
-    // 原文只出现一次 —— 剥壳不是把旧壳留在正文里。
-    expect(twice.split(original).length).toBe(2);
-    expect(twice.match(/系统提示：刚才这轮回复因模型输出中断失败了/g)?.length).toBe(1);
-  });
-
-  test('剥壳不影响死循环判词分支', () => {
-    const original = '整理考勤数据';
-    const once = buildTurnRecoveryPrompt(original, {
-      identicalToolCallLoop: { toolName: 'exec', repeats: 3 },
-    });
-    const twice = buildTurnRecoveryPrompt(once, {
-      identicalToolCallLoop: { toolName: 'exec', repeats: 3 },
-    });
-    expect(twice).toBe(once);
-    expect(twice.match(/【必须换一条路】/g)?.length).toBe(1);
-  });
-
-  test('用户原文以头部句开头但无标记时原样保留（形态残缺不猜内容）', () => {
-    const odd = '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。我就是要这句话开头';
-    const wrapped = buildTurnRecoveryPrompt(odd);
-    // 剥不掉（找不到「原始任务要求如下：」）→ 全文作为原始任务保留，只多一层壳。
-    expect(wrapped).toContain(odd);
+  // 2026-11-23 会话 8d5b8fb1：几何重驱的判词被当成用户消息，模型思考里写出
+  // 「用户要求重画微服务架构示意图」。锁死：几何重驱必须明说「不是用户反馈」，
+  // 且不能沿用「因模型输出中断失败」的开头（那一轮其实正常完成了）。
+  test('几何重驱明示是客户端自检而非用户反馈，且不谎称模型中断', () => {
+    const directive = buildTurnRecoveryDirective(
+      undefined,
+      { redrawCards: ['微服务架构示意图（cv_x）'], preservedCards: [] },
+      '1. 文字「发布事件」距线段不足 12px。',
+    );
+    expect(directive).toContain('客户端自检');
+    expect(directive).toContain('不是用户反馈');
+    expect(directive).not.toContain('模型输出中断');
+    expect(directive).not.toContain('没有正常完成');
+    expect(directive).toContain('文字「发布事件」距线段不足 12px');
   });
 });
 

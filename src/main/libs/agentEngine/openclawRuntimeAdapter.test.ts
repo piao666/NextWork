@@ -1539,6 +1539,53 @@ test('outbound prompt includes selected assistant text as quoted reference data'
   );
 });
 
+test('outbound prompt puts the recovery directive in its own section, not in the user request', async () => {
+  const adapter = new OpenClawRuntimeAdapter({
+    getSession: () => null,
+    getAgent: () => null,
+  } as never, {} as never);
+  const internal = adapter as unknown as {
+    bridgedSessions: Set<string>;
+    buildOutboundPrompt: (
+      sessionId: string,
+      prompt: string,
+      systemPrompt?: string,
+      agentId?: string,
+      mediaReferences?: unknown[],
+      selectedTextSnippets?: unknown[],
+      browserAnnotations?: unknown[],
+      firstResponseTiming?: unknown,
+      turnCapabilityPrompt?: string,
+      recoveryDirective?: string,
+    ) => Promise<string>;
+  };
+  internal.bridgedSessions.add('session-1');
+
+  const prompt = await internal.buildOutboundPrompt(
+    'session-1',
+    '画一张微服务架构示意图',
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    '客户端自检提示：卡片几何问题，需要重画。',
+  );
+
+  // 2026-11-23 会话 8d5b8fb1：判词曾被塞进 [Current user request]，模型据此写出
+  // 「用户要求重画」。现在判词独立成段，[Current user request] 只含用户原话。
+  const directiveIndex = prompt.indexOf('[Client recovery directive]');
+  const requestIndex = prompt.indexOf('[Current user request]');
+  expect(directiveIndex).toBeGreaterThanOrEqual(0);
+  expect(directiveIndex).toBeLessThan(requestIndex);
+  expect(prompt).toContain('NOT a message from the user');
+  expect(prompt.slice(directiveIndex, requestIndex)).toContain('客户端自检提示');
+  expect(prompt.slice(requestIndex)).toContain('画一张微服务架构示意图');
+  expect(prompt.slice(requestIndex)).not.toContain('客户端自检提示');
+});
+
 test('outbound prompt injects continuity capsule bridge before the current request', async () => {
   const adapter = new OpenClawRuntimeAdapter({
     getSession: () => null,
@@ -11015,8 +11062,9 @@ test('user-picked sessions still auto-retry an empty response on the same model'
     const [sessionIdArg, promptArg, optionsArg] = runTurnSpy.mock.calls[0];
     expect(sessionIdArg).toBe(session.id);
     // 同模型重试包一层恢复提示（带原始任务）——语义是「从中断处继续」，不是重放。
-    expect(promptArg).toContain('summarize the dashboard method');
-    expect(promptArg).not.toBe('summarize the dashboard method');
+    // 2026-11-23：prompt 保持用户原话，恢复判词走 options.recoveryDirective（独立段）。
+    expect(promptArg).toBe('summarize the dashboard method');
+    expect(optionsArg).toMatchObject({ recoveryDirective: expect.stringContaining('从中断处继续') });
     expect(optionsArg).toMatchObject({
       skipInitialUserMessage: true,
       // 手选态也走满了这条链路：这是本模型的第 1 次重试。
@@ -11156,8 +11204,9 @@ test('chat final error re-drives the same model first and writes the count back 
     });
     expect(optionsArg).not.toHaveProperty('autoFailoverTriedModels');
     // 同模型重试包一层恢复提示（带原始任务），换模型那条用的是原始 prompt。
-    expect(promptArg).toContain('summarize the dashboard method');
-    expect(promptArg).not.toBe('summarize the dashboard method');
+    // 2026-11-23：prompt 保持用户原话，恢复判词走 options.recoveryDirective（独立段）。
+    expect(promptArg).toBe('summarize the dashboard method');
+    expect(optionsArg).toMatchObject({ recoveryDirective: expect.stringContaining('从中断处继续') });
     // 用户无感：不落 error、不置 error 态。
     expect(h.errorSpy).not.toHaveBeenCalled();
     expect(h.session.status).toBe('running');
@@ -12728,7 +12777,7 @@ test('visible short tool final uses short confirmation when only large tool resu
 // 1785 字符直接放行；自愈链又在 classifyTurnRetryFailure 那一步判它「形态未知」
 // （既没有错误文本、stopReason 也不是 error）而返回 null。于是整轮静默收工，
 // 用户只能自己猜着发「继续」—— 而现场两次「继续」都真的推动了任务。
-// 现在它接进既有预算：同模型重发一次，重发的是 buildTurnRecoveryPrompt 包出的
+// 现在它接进既有预算：同模型重发一次，重发的是 buildTurnRecoveryDirective 包出的
 // 「从中断处继续」，不是重放。
 test('a long visible tool final that only promises more work re-drives the turn', async () => {
   vi.useFakeTimers();
@@ -12795,10 +12844,11 @@ test('a long visible tool final that only promises more work re-drives the turn'
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
-      expect.stringContaining('从中断处继续'),
+      expect.not.stringContaining('从中断处继续'),
       expect.objectContaining({
         skipInitialUserMessage: true,
         turnRetrySameModelAttempts: 1,
+        recoveryDirective: expect.stringContaining('从中断处继续'),
       }),
     );
     expect(session.status).toBe('running');
@@ -12936,10 +12986,11 @@ test('a zero-tool turn ending mid-analysis on a long promise re-drives the turn'
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
-      expect.stringContaining('从中断处继续'),
+      expect.not.stringContaining('从中断处继续'),
       expect.objectContaining({
         skipInitialUserMessage: true,
         turnRetrySameModelAttempts: 1,
+        recoveryDirective: expect.stringContaining('从中断处继续'),
       }),
     );
     expect(session.status).toBe('running');
@@ -13062,10 +13113,11 @@ test('a zero-tool turn ending mid-sentence re-drives the turn', async () => {
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
-      expect.stringContaining('从中断处继续'),
+      expect.not.stringContaining('从中断处继续'),
       expect.objectContaining({
         skipInitialUserMessage: true,
         turnRetrySameModelAttempts: 1,
+        recoveryDirective: expect.stringContaining('从中断处继续'),
       }),
     );
     expect(session.status).toBe('running');
@@ -13335,10 +13387,11 @@ test('an output-length truncation with substantive partial output re-drives the 
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
-      expect.stringContaining('从中断处继续'),
+      expect.not.stringContaining('从中断处继续'),
       expect.objectContaining({
         skipInitialUserMessage: true,
         turnRetrySameModelAttempts: 1,
+        recoveryDirective: expect.stringContaining('从中断处继续'),
       }),
     );
     expect(session.status).toBe('running');

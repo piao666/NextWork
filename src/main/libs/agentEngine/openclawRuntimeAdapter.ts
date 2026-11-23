@@ -244,7 +244,7 @@ import {
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
 import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import {
-  buildTurnRecoveryPrompt,
+  buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
   extractUnbackedWriteClaimFileNames,
   type GeometryRecoveryScope,
@@ -1373,6 +1373,15 @@ type RunTurnOptions = {
    * 否则 cleanupSessionTurn 后新 turn 归零、计数永远不涨。
    */
   turnGeometryRetryAttempts?: number;
+  /**
+   * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
+   * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
+   * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
+   * （否则模型把几何自检的「需要重画」读成「用户要求重画」）。
+   * 带它的轮次一律跳过 goal bootstrap / 城市澄清闸 —— 那些只属于用户首发。
+   * 不进 autoFailover 载荷（见 runTurn 装配处），换模型重发不会带上过期判词。
+   */
+  recoveryDirective?: string;
   /** 标记这是隐藏的预热 ping 轮（app 侧预热已停用，守卫契约见 isPrewarmTurnActive）。 */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
@@ -9250,7 +9259,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // Shanghai on exactly this shape today. Gated only when the caller opts
     // in (options.clarifyGate): IM/native-channel turns have no clarify-reply
     // → city-answer composition loop, so they keep the engine path.
-    if (options.clarifyGate && isCityClarifyGateEnabled()) {
+    // 自愈重驱轮（recoveryDirective）不过闸：prompt 是用户原话，首发时已经过过一次。
+    if (options.clarifyGate && !options.recoveryDirective && isCityClarifyGateEnabled()) {
       const gateText = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
         ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
         : prompt;
@@ -9340,7 +9350,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 失败且重试必复现）。形态判定与重建逻辑见 resolveEngineSessionKey。
     const sessionKey = resolveEngineSessionKey(sessionId, agentId, session.claudeSessionId);
     this.rememberSessionKey(sessionId, sessionKey);
-    const parsedGoalBootstrapCommand = parseOpenClawGoalCommand(prompt);
+    // 自愈重驱轮（recoveryDirective）的 prompt 是用户原话：首发若是 `/goal …`，
+    // 目标已在首发时 bootstrap 过，重驱不能再建一次。
+    const parsedGoalBootstrapCommand = options.recoveryDirective
+      ? null
+      : parseOpenClawGoalCommand(prompt);
     const goalBootstrapCommand = shouldBootstrapGoalFromPrompt(parsedGoalBootstrapCommand)
       ? parsedGoalBootstrapCommand
       : null;
@@ -10888,6 +10902,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       options.browserAnnotations,
       firstResponseTiming,
       turnCapabilityPrompt,
+      options.recoveryDirective,
     ));
     if (this.cancelTurnStartupIfStopped(sessionId, 'outbound prompt built')) {
       return;
@@ -10968,11 +10983,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
       // overridden there (the user message is already persisted).
+      // 载荷里剥掉 recoveryDirective：判词只属于发出它的那一跳，换模型重发 /
+      // 下一次同模型重驱各自重新生成，不能带着过期判词（如旧的几何问题清单）走。
       autoFailover: options.isPrewarmTurn === true
         ? undefined
         : {
           prompt,
-          options,
+          options: { ...options, recoveryDirective: undefined },
           triedModels: options.autoFailoverTriedModels ?? [],
         },
       // Phase ① 只读观测（2026-10-03）：把本轮维度带进来，供
@@ -11310,6 +11327,7 @@ this.logAssistantModelLabel(
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     firstResponseTiming?: FirstResponseTiming,
     turnCapabilityPrompt?: string,
+    recoveryDirective?: string,
   ): Promise<string> {
     const normalizedSystemPrompt = (systemPrompt ?? '').trim();
     const planMode = isPlanModeSystemPrompt(normalizedSystemPrompt);
@@ -11360,6 +11378,16 @@ this.logAssistantModelLabel(
     const selectedTextSection = buildSelectedTextPromptSection(selectedTextSnippets);
     const browserAnnotationSection = buildBrowserAnnotationPromptSection(browserAnnotations);
     const normalizedTurnCapabilityPrompt = turnCapabilityPrompt?.trim();
+    const normalizedRecoveryDirective = recoveryDirective?.trim();
+    // 自愈重驱判词（2026-11-23 会话 8d5b8fb1）：独立成段、放在用户请求之前，并明示
+    // 「不是用户发言」。引擎仍把整条 outbound 存成 role=user，段标签是模型区分
+    // 「用户说的」与「客户端说的」的唯一依据 —— 别把它并回 [Current user request]。
+    const recoveryDirectiveSection = normalizedRecoveryDirective
+      ? '[Client recovery directive]\n'
+        + 'Generated automatically by the client for this re-run. It is NOT a message from the user; '
+        + 'the user\'s actual request is in the final section below.\n\n'
+        + normalizedRecoveryDirective
+      : '';
     if (selectedTextSnippets?.length && selectedTextSection) {
       console.log(
         `[OpenClawRuntime] appended ${selectedTextSnippets.length} selected text excerpts with `
@@ -11389,6 +11417,9 @@ this.logAssistantModelLabel(
       }
       if (normalizedTurnCapabilityPrompt) {
         sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+      }
+      if (recoveryDirectiveSection) {
+        sections.push(recoveryDirectiveSection);
       }
       if (prompt.trim()) {
         sections.push(`[Current user request]\n${prompt}`);
@@ -11456,6 +11487,9 @@ this.logAssistantModelLabel(
     }
     if (normalizedTurnCapabilityPrompt) {
       sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+    }
+    if (recoveryDirectiveSection) {
+      sections.push(recoveryDirectiveSection);
     }
     if (prompt.trim()) {
       sections.push(`[Current user request]\n${prompt}`);
@@ -18913,7 +18947,7 @@ this.logAssistantModelLabel(
       //
       // 为什么不直接停：停轮那句话只写给用户看，模型那一侧什么都没得到 —— 它看不见
       // 「我刚刚已经用一模一样的参数发过一次」，下一轮照样重来。自愈链重发的是
-      // buildTurnRecoveryPrompt 包出来的「继续 + 你已经用相同参数调用了 N 次」，
+      // buildTurnRecoveryDirective 包出来的「继续 + 你已经用相同参数调用了 N 次」，
       // 模型才第一次拿到这条判据，也才有机会换一条路（或确认这步已经做完了）。
       //
       // 调用位置**必须**在 stopSession 之前：stopSession 会写
@@ -20491,7 +20525,7 @@ this.logAssistantModelLabel(
     // 所以自愈链原先在 classifyTurnRetryFailure 那一步就判它「形态未知」（返回 null），
     // 一个字都不做，整轮静默收工；现场用户两次都是自己猜着发「继续」才推动的，
     // 而「继续」恰恰是有效的。这里把它接进既有预算 —— 重发的是
-    // buildTurnRecoveryPrompt 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
+    // buildTurnRecoveryDirective 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
     //
     // 2026-11-03（客户机 95223，会话 3b8380f3）：整轮**零工具**也会以同一形态死掉 ——
     // 新 turn 第一跳即死，8018 字符分析中途戛然而止，stopReason=stop（上游收流丢了
@@ -20527,7 +20561,7 @@ this.logAssistantModelLabel(
     // late_completion_after_downstream_close），整轮以「正常完成」静默收工。用户看到
     // 「聊着聊着不说话了 / 任务结束了」。判据、误伤闸与取舍见
     // coworkTurnRecovery 的 looksLikeMidSentenceTruncation，重发走的还是
-    // buildTurnRecoveryPrompt 的「从中断处继续」。
+    // buildTurnRecoveryDirective 的「从中断处继续」。
     //
     // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s
     // 正常收工）：**有工具轮**（整轮 exec/edit 多跳）同样以这个形态断掉 —— 末跳可见
@@ -20569,7 +20603,7 @@ this.logAssistantModelLabel(
     // 这条是「说做完了其实没做」（完成态谎报）。所以判据另立
     // （coworkTurnRecovery 的 looksLikeUnbackedFileWriteClaim —— 不能复用承诺句判据，
     // 它的完成态排除表刻意含 `已保存`），但**复用同一条重驱链路与同一套预算**：
-    // 重发的是 buildTurnRecoveryPrompt 包出来的「从中断处继续」，模型看到自己上一跳
+    // 重发的是 buildTurnRecoveryDirective 包出来的「从中断处继续」，模型看到自己上一跳
     // 宣告过已保存、工具记录里却没有 write，会去补那次写盘（现场自愈正是这么发生的）。
     //
     // 与：文本命中 ∧ 本轮**零**具备写盘能力的工具调用。两个条件缺一不可 —— 只看文本
@@ -20622,7 +20656,7 @@ this.logAssistantModelLabel(
     // 条件缺一不可 —— 只看文本会误伤「用户明确要 SVG 文件、模型展示代码」的正常轮
     // （那种轮 show_widget 本来就不该调，且往往伴随写盘工具）。
     //
-    // 重发走 maybeAutoRetryTurn 同一条链路与预算；重驱提示由 buildTurnRecoveryPrompt
+    // 重发走 maybeAutoRetryTurn 同一条链路与预算；重驱提示由 buildTurnRecoveryDirective
     // 包「从中断处继续」，模型看到自己上一跳的裸 SVG 与零工具记录，会改调 show_widget。
     if (
       !turn.stopRequested
@@ -22031,7 +22065,7 @@ this.logAssistantModelLabel(
        * 为什么必须走重发而不是直接停（用户原话「这块调用 20 次停了，重试然后
        * 使用大模型进行判断，加个条件呗」）：模型**看不见**自己刚刚用一模一样的
        * 参数发过一次（它每轮都以为自己是在第一次做这件事）。停轮只是把这件事写给
-       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryPrompt` 会把
+       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryDirective` 会把
        * 「工具 X 被相同参数调用了 N 次」这条可验证的事实带进上下文，那是模型唯一
        * 的信息来源，也是它换一条路的唯一机会。
        *
@@ -22140,7 +22174,7 @@ this.logAssistantModelLabel(
      *
      * 可以放开的依据有两条，缺一不可：
      *   1) 引擎侧 replaySafe=no 那道闸门本就拦着「重放已执行过工具的轮次」；
-     *   2) 这条链路重发的不是原始 prompt，而是 buildTurnRecoveryPrompt 包出来的
+     *   2) 这条链路重发的不是原始 prompt，而是 buildTurnRecoveryDirective 包出来的
      *      「已完成的部分不要重复，从中断处继续」—— 语义是**继续**，不是重放。
      * 两条合起来，「重试会重复执行工具」的顾虑不成立。
      *
@@ -22514,7 +22548,7 @@ this.logAssistantModelLabel(
   /**
    * 同模型重发（原 maybeTurnRecovery 的下半段）。
    *
-   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」—— 引擎 session
+   * 恢复 prompt 用 buildTurnRecoveryDirective 包一层「从中断处继续」—— 引擎 session
    * 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。重发形态与换模型
    * 那条一致：cleanup → resolve → status running → runTurn skipInitialUserMessage
    * （用户消息已持久化）。
@@ -22553,14 +22587,13 @@ this.logAssistantModelLabel(
     // 几何校验闭环（2026-11-16）：canvas 几何重叠的重驱带结构化反馈 —— 模型收到
     // 「哪个标签、和哪条线/框、怎么修」的具体坐标差距，修正一次就过；普通重驱
     // 仍是「从中断处继续」。
-    const baseRecoveryPrompt = buildTurnRecoveryPrompt(
-      resendPayload.prompt,
+    // 2026-11-23：判词与用户原话分开传 —— prompt 保持 resendPayload.prompt（用户原话），
+    // 判词走 RunTurnOptions.recoveryDirective 进 [Client recovery directive] 段。
+    const recoveryDirective = buildTurnRecoveryDirective(
       { identicalToolCallLoop: input.identicalToolCallLoop },
       input.geometryScope,
+      input.geometryFeedback,
     );
-    const recoveryPrompt = input.geometryFeedback
-      ? `${baseRecoveryPrompt}\n\n${input.geometryFeedback}`
-      : baseRecoveryPrompt;
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
@@ -22575,12 +22608,13 @@ this.logAssistantModelLabel(
         : 'auto re-driving the turn '
           + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`),
     );
+    const reDriveOptions: RunTurnOptions = { ...resendPayload.options, recoveryDirective };
     if (plan.delayMs > 0) {
       this.scheduleTurnRecoveryReDrive(
         sessionId,
         turn,
-        recoveryPrompt,
-        resendPayload.options,
+        resendPayload.prompt,
+        reDriveOptions,
         plan.delayMs,
         plan.attempt,
       );
@@ -22588,8 +22622,8 @@ this.logAssistantModelLabel(
       this.performTurnRecoveryReDrive(
         sessionId,
         turn,
-        recoveryPrompt,
-        resendPayload.options,
+        resendPayload.prompt,
+        reDriveOptions,
         plan.attempt,
       );
     }
