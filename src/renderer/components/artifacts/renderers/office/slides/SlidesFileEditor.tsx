@@ -95,7 +95,7 @@ function ActiveSlidesEditor({ session, onAddToChat, onFileRelocated }: {
           <p>{t(REFUSAL_LABEL[session.lastRefusalCode] ?? 'slidesRefused')}</p>
         </div>
       )}
-      toolbar={<SlidesToolbar session={session} disabled={state.needsResolution || !state.ready} />}
+      toolbar={<SlidesToolbar session={session} disabled={!state.ready} />}
       footerStart={index >= 0 ? (
         <div className="lobster-slides-nav">
           <OfficeToolbarButton label="slidesPrevious" disabled={index === 0} onClick={() => session.selectSlide(index - 1)}>
