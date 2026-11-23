@@ -101,6 +101,22 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     }
   });
 
+  ipcMain.handle(DocClassifyIpc.AcceptSplits, (_event, eventId?: string): DocClassifyResult => {
+    try {
+      return service.acceptSplitSuggestions(eventId) ? { success: true } : fail(t('localKbSplitUnavailable'));
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  ipcMain.handle(DocClassifyIpc.IgnoreSplit, (_event, eventId: string): DocClassifyResult => {
+    try {
+      return service.ignoreSplitSuggestion(eventId) ? { success: true } : fail(t('localKbSplitUnavailable'));
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
   ipcMain.handle(DocClassifyIpc.UndoOrganize, (): DocClassifyResult => {
     try {
       return service.undoOrganize() ? { success: true } : fail(t('localKbUndoUnavailable'));

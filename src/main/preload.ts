@@ -341,6 +341,8 @@ contextBridge.exposeInMainWorld('electron', {
     organize: () => ipcRenderer.invoke(DocClassifyIpc.Organize),
     organizeAll: () => ipcRenderer.invoke(DocClassifyIpc.OrganizeAll),
     undoOrganize: () => ipcRenderer.invoke(DocClassifyIpc.UndoOrganize),
+    acceptSplits: (eventId?: string) => ipcRenderer.invoke(DocClassifyIpc.AcceptSplits, eventId),
+    ignoreSplit: (eventId: string) => ipcRenderer.invoke(DocClassifyIpc.IgnoreSplit, eventId),
     placePending: () => ipcRenderer.invoke(DocClassifyIpc.PlacePending),
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) =>
       ipcRenderer.invoke(DocClassifyIpc.MoveDocument, docId, eventId, newEventName),

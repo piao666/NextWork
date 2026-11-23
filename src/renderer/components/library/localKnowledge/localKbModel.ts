@@ -15,6 +15,7 @@ import {
   LocalKbJobKind,
   LocalKbJobStatus,
   type LocalKbPlaceSuggestion,
+  type LocalKbSplitSuggestion,
   type LocalKbState,
 } from '../../../../shared/docClassify/constants';
 
@@ -64,6 +65,7 @@ export const EMPTY_LOCAL_KB_STATE: LocalKbState = {
   organizedAt: null,
   job: null,
   canUndoOrganize: false,
+  splitSuggestions: [],
 };
 
 const DOC_STATUSES = new Set<string>(Object.values(LocalKbDocStatus));
@@ -147,9 +149,25 @@ const normalizeJob = (raw: Partial<LocalKbJob>): LocalKbJob | null => {
       ? {
         placed: finiteOr(raw.organizeSummary.placed, 0),
         created: finiteOr(raw.organizeSummary.created, 0),
+        suggestions: finiteOr(raw.organizeSummary.suggestions, 0),
       }
       : undefined,
   };
+};
+
+const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string');
+
+/** A suggestion is only shown when every part names its documents. */
+const normalizeSplitSuggestion = (raw: Partial<LocalKbSplitSuggestion>): LocalKbSplitSuggestion | null => {
+  if (typeof raw.eventId !== 'string' || !raw.eventId || !Array.isArray(raw.parts)) return null;
+  const parts = raw.parts.filter((part) => part && typeof part === 'object' && isStringArray(part.documentIds)
+    && part.documentIds.length > 0).map((part) => ({
+    name: stringOr(part.name, ''),
+    desc: stringOr(part.desc, ''),
+    documentIds: part.documentIds,
+    keepOriginal: part.keepOriginal === true,
+  }));
+  return parts.length > 1 && parts.length === raw.parts.length ? { eventId: raw.eventId, parts } : null;
 };
 
 /** Fill every field the page reads so missing backend fields never throw. */
@@ -166,6 +184,9 @@ export function normalizeLocalKbState(raw: Partial<LocalKbState> | null | undefi
     organizedAt: typeof raw.organizedAt === 'number' && Number.isFinite(raw.organizedAt) ? raw.organizedAt : null,
     job: raw.job && typeof raw.job === 'object' ? normalizeJob(raw.job) : null,
     canUndoOrganize: raw.canUndoOrganize === true,
+    splitSuggestions: Array.isArray(raw.splitSuggestions)
+      ? raw.splitSuggestions.map(normalizeSplitSuggestion).filter((s): s is LocalKbSplitSuggestion => s !== null)
+      : [],
   };
 }
 

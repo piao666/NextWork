@@ -123,13 +123,35 @@ describe('local knowledge views render', () => {
   });
 
   test('shows undo only when the last organize can be undone, disabled while a job runs', () => {
-    const hidden = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, { state, busy: false, onUndo: noop }));
+    const handlers = { onUndo: noop, onAccept: noop, onIgnore: noop };
+    const hidden = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, { state, busy: false, ...handlers }));
     expect(hidden).toBe('');
     const visible = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, {
-      state: normalizeLocalKbState({ ...state, canUndoOrganize: true }), busy: true, onUndo: noop,
+      state: normalizeLocalKbState({ ...state, canUndoOrganize: true }), busy: true, ...handlers,
     }));
     expect(visible).toContain(t('localKbUndoOrganize'));
     expect(visible).toMatch(/disabled=""/);
+    expect(visible).not.toContain(t('localKbSplitSuggestions').replace('{count}', '0'));
+  });
+
+  test('shows the split suggestion entry and drops malformed suggestions', () => {
+    const reviewState = normalizeLocalKbState({
+      ...state,
+      splitSuggestions: [
+        { eventId: 'E1', parts: [
+          { name: '第一期', desc: '', documentIds: ['a'], keepOriginal: false },
+          { name: '天问上线', desc: '', documentIds: ['b'], keepOriginal: true },
+        ] },
+        { eventId: 'E2', parts: [{ name: '只有一份', desc: '', documentIds: ['c'], keepOriginal: false }] },
+      ],
+    });
+    expect(reviewState.splitSuggestions.map((s) => s.eventId)).toEqual(['E1']);
+    const html = renderToStaticMarkup(React.createElement(LocalKbOrganizeReview, {
+      state: reviewState, busy: false, onUndo: noop, onAccept: noop, onIgnore: noop,
+    }));
+    expect(html).toContain(t('localKbSplitSuggestions').replace('{count}', '1'));
+    expect(html).toContain('aria-haspopup="dialog"');
+    expect(html).not.toContain(t('localKbUndoOrganize'));
   });
 
   test('tree shows fixed nodes, categories and events with counts', () => {

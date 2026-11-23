@@ -23,6 +23,10 @@ export const DocClassifyIpc = {
   OrganizeAll: 'docClassify:organizeAll',
   /** 撤回最近一次在现有目录上的整理，目录回到整理前。 */
   UndoOrganize: 'docClassify:undoOrganize',
+  /** 接受拆分建议；不传事 id 就接受全部。 */
+  AcceptSplits: 'docClassify:acceptSplits',
+  /** 忽略一条拆分建议，这个文件夹之后不再提示，直到里面的文档变了。 */
+  IgnoreSplit: 'docClassify:ignoreSplit',
   /** 把还没归位的新文档逐篇归到已有目录或新建。 */
   PlacePending: 'docClassify:placePending',
   /** 把一篇文档挪到指定的事目录（采纳建议或手动调整）。 */
@@ -84,6 +88,7 @@ export const LocalKbJobStep = {
   Embed: 'embed',
   Refine: 'refine',
   Subdivide: 'subdivide',
+  Split: 'split',
   TopLevel: 'topLevel',
   Types: 'types',
   Place: 'place',
@@ -167,9 +172,25 @@ export interface LocalKbCategory {
   name: string;
 }
 
+/** 拆分建议里的一件事；keepOriginal 的那份留在原文件夹，沿用原来的名称和说明。 */
+export interface LocalKbSplitPart {
+  name: string;
+  desc: string;
+  documentIds: string[];
+  keepOriginal: boolean;
+}
+
+/** 一个超过 25 篇的文件夹怎么拆：每篇文档恰好落在一份里。 */
+export interface LocalKbSplitSuggestion {
+  eventId: string;
+  parts: LocalKbSplitPart[];
+}
+
 export interface LocalKbOrganizeSummary {
   placed: number;
   created: number;
+  /** 跑完后待用户确认的拆分建议条数（含之前留下的）。 */
+  suggestions: number;
 }
 
 export interface LocalKbJob {
@@ -200,6 +221,8 @@ export interface LocalKbState {
   job: LocalKbJob | null;
   /** 最近一次整理之后目录还没被改过，可以撤回。 */
   canUndoOrganize: boolean;
+  /** 等用户接受或忽略的拆分建议。 */
+  splitSuggestions: LocalKbSplitSuggestion[];
 }
 
 /** 模型配置来源：开发环境变量、kv 里的手动配置、本机 token 代理、登录时下发的网关直连。 */

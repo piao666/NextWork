@@ -815,6 +815,8 @@ interface IElectronAPI {
     organize: () => Promise<DocClassifyResult>;
     organizeAll: () => Promise<DocClassifyResult>;
     undoOrganize: () => Promise<DocClassifyResult>;
+    acceptSplits: (eventId?: string) => Promise<DocClassifyResult>;
+    ignoreSplit: (eventId: string) => Promise<DocClassifyResult>;
     placePending: () => Promise<DocClassifyResult>;
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) => Promise<DocClassifyResult>;
     removeDocument: (docId: string) => Promise<DocClassifyResult>;
