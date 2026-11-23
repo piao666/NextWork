@@ -13206,8 +13206,9 @@ test('a tool-bearing turn ending mid-sentence re-drives the turn', async () => {
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
-      expect.stringContaining('从中断处继续'),
+      '把全部都做完，直到你全部处理完为止。',
       expect.objectContaining({
+        recoveryDirective: expect.stringContaining('从中断处继续'),
         skipInitialUserMessage: true,
         turnRetrySameModelAttempts: 1,
       }),
