@@ -76,6 +76,7 @@ import {
   type BrowserWebAccessConfig,
   normalizeBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
+import { CanvasIpc } from '../shared/canvas/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import { CommandPlatform } from '../shared/commandDispatcher/constants';
 import {
@@ -394,6 +395,7 @@ import {
   isBusinessApiOnCooldown,
   noteBusinessApiMeltdown,
 } from './libs/businessApiMeltdown';
+import { fetchCanvasDocumentHtml, readCanvasDocumentHtmlFromDisk } from './libs/canvasDocumentFetcher';
 import {
   clearServerModelMetadata,
   evaluateServerModelRunGate,
@@ -468,6 +470,7 @@ import {
   syncEnterpriseConfig,
 } from './libs/enterpriseConfigSync';
 import {
+  createInlineHtmlPreviewSession,
   createOfficePreviewSession,
   createPreviewSession,
   destroyPreviewSession,
@@ -571,6 +574,7 @@ import {
   backupOpenClawConfig,
   getOpenClawGatewayRepairBusyError,
 } from './libs/openclawGatewayRepair';
+import { hasBundledOpenClawExtension } from './libs/openclawLocalExtensions';
 import {
   getCoworkParentSessionId,
   resolveCoworkSessionIdByOpenClawSessionKey,
@@ -687,8 +691,8 @@ import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
 import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
-import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
+import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -701,6 +705,7 @@ import { StartupProfiler } from './startupProfiler';
 import { SubagentMessageStore } from './subagentMessageStore';
 import { SubagentRunStore } from './subagentRunStore';
 import { createTray, destroyTray, updateTrayMenu, updateTrayReminder } from './trayManager';
+import { createWidgetRenderRuntime } from './widgetRenderRuntime';
 import {
   AppWindowStoreKey,
   MIN_APP_WINDOW_HEIGHT,
@@ -3590,6 +3595,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getAskUserCallbackUrl: () => getMcpRuntime().getAskUserCallbackUrl(),
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
       getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
+      getWidgetRenderCallbackUrl: () => getMcpRuntime().getWidgetRenderCallbackUrl(),
       getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
@@ -5354,6 +5360,10 @@ const getCoworkEngineRouter = () => {
           // 显示 agent 默认、再被 cron-history-reconcile 改成引擎真值。见
           // OpenClawRuntimeAdapterOptions.getCronJobModelRef。
           getCronJobModelRef: (jobId: string) => getCronJobService().getJobModelSync(jobId),
+          isWidgetRenderDelegated: () => (
+            Boolean(getMcpRuntime().getWidgetRenderCallbackUrl())
+            && hasBundledOpenClawExtension('nextwork-widget-renderer')
+          ),
           onGatewayClientReady: () => {
             const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
               const manager = getOpenClawEngineManager();
@@ -8110,6 +8120,24 @@ if (!gotTheLock) {
     fetchWithAuth,
     getBaseUrl: getAppBackendBaseUrl,
   }));
+
+  // show_widget 出图委派：讲解文字仍由用户选的模型写，图交给固定出图模型
+  // （deepseek-v4.1-flash-1017，同一张图连续两次明确不满改 deepseek-v4-pro-0813，
+  // 失败回落本轮原模型）。规则见 libs/agentEngine/widgetRenderRouting.ts。
+  const widgetRenderService = createWidgetRenderRuntime({
+    getDatabase: () => getStore().getDatabase(),
+    getFallbackModel: (sessionId) => (
+      openClawRuntimeAdapter?.getActiveTurnModel(sessionId)
+      || resolveCoworkRunModelRef({ sessionId })
+      || null
+    ),
+    getSkillsRoots: () => [
+      getSkillManager().getSkillsRoot(),
+      path.join(app.getAppPath(), 'SKILLs'),
+      path.join(process.resourcesPath ?? '', 'SKILLs'),
+    ],
+  });
+  getMcpRuntime().setWidgetRenderHandler((request, signal) => widgetRenderService.handle(request, signal));
 
   const loadAvailableServerModels = async (options: {
     reason: string;
@@ -11946,6 +11974,56 @@ if (!gotTheLock) {
         error: error instanceof Error ? error.message : 'Failed to get OpenClaw engine status',
       };
     }
+  });
+
+  // Canvas documents are protected by gateway capability auth. Browser iframes
+  // cannot attach an Authorization header, so the main process fetches the HTML
+  // with its gateway token and hands it to the renderer as a string.
+  ipcMain.handle(CanvasIpc.FetchDocumentHtml, async (_event, rawPath: unknown) => {
+    try {
+      const manager = getOpenClawEngineManager();
+      // 先读盘：引擎未就绪时 gateway 不可达，历史卡片也要能看。
+      const diskHtml = await readCanvasDocumentHtmlFromDisk(manager.getStateDir(), rawPath as string);
+      if (diskHtml != null) {
+        return { success: true, html: diskHtml };
+      }
+      const connection = manager.getGatewayConnectionInfo();
+      const token = manager.getGatewayToken();
+      if (!connection.port || !token) {
+        return { success: false, error: 'Gateway connection unavailable' };
+      }
+      return await fetchCanvasDocumentHtml(connection.port, token, rawPath as string);
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to fetch canvas document',
+      };
+    }
+  });
+
+  // srcdoc / blob: iframe 继承父页面 CSP（打包版无 unsafe-inline），widget 内联脚本全被拦。
+  // 交给本地预览服务以 http 文档托管：不继承父 CSP，也被 frame-src 放行。
+  // 会话按 sessionId 只读一次性托管，卡片卸载时释放。
+  ipcMain.handle(CanvasIpc.HostDocument, async (_event, html: unknown) => {
+    try {
+      if (typeof html !== 'string' || !html) {
+        return { success: false, error: 'Invalid canvas document html' };
+      }
+      const { sessionId, url } = await createInlineHtmlPreviewSession(html);
+      return { success: true, sessionId, url };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to host canvas document',
+      };
+    }
+  });
+
+  ipcMain.handle(CanvasIpc.ReleaseDocument, (_event, sessionId: unknown) => {
+    if (typeof sessionId === 'string' && /^[0-9a-f]{32}$/.test(sessionId)) {
+      destroyPreviewSession(sessionId);
+    }
+    return { success: true };
   });
 
   ipcMain.handle(OpenClawEngineIpc.Install, async () => {

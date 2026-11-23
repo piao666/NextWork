@@ -669,6 +669,12 @@ export interface CoworkMessageMetadata {
   liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
+  /**
+   * 本轮被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验/裸 SVG 等
+   * 「引擎报正常、客户端判不合格」的重驱会在同一轮追加新的思考 + 正文 + 卡片，
+   * 旧正文与它 embed 的卡片由此标记退出正文区，只在可折叠过程区里留痕。
+   */
+  supersededByRecovery?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;

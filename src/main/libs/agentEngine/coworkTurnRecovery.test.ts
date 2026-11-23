@@ -8,6 +8,7 @@ import {
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
+  looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
@@ -349,6 +350,38 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
     })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 120_000 });
   });
 
+  // 2026-11-17（会话 263a0f10 / 4a1be10b 现场）：几何校验重驱独立预算 —— 每轮最多
+  // 1 次（快速止损），不与普通错误的 3 次共享。第一次几何失败照常重试；重驱后的
+  // 新 turn 带着计数 1，第二次几何失败直接 give-up(geometry-budget) 放行。
+  test('几何校验重驱：第一次照常重试，第二次直接止损（独立预算 1 次）', () => {
+    // 第一次几何失败（geometryRetryAttempts=0）→ 照常同模型重试。
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      canvasGeometryIssues: true,
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+      geometryRetryAttempts: 0,
+    })).toEqual({ action: 'retry-same-model', attempt: 1, maxAttempts: 3, delayMs: 1_000 });
+    // 重驱后仍不过（geometryRetryAttempts=1）→ give-up(geometry-budget)，不再烧预算。
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      canvasGeometryIssues: true,
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+      geometryRetryAttempts: 1,
+    })).toEqual({ action: 'give-up', reason: 'geometry-budget' });
+  });
+
+  test('几何预算不影响普通错误：不带 canvasGeometryIssues 时照旧 3 次', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+      geometryRetryAttempts: 1,
+    })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 2_000 });
+  });
+
   test('账号类 → give-up(account)；不知形态 → give-up(not-eligible)', () => {
     expect(resolveTurnRetryPlan({
       failure: 'account',
@@ -438,6 +471,19 @@ describe('buildTurnRecoveryPrompt 恢复提示', () => {
     const prompt = buildTurnRecoveryPrompt('');
     expect(prompt).toContain('从中断处继续');
     expect(prompt).not.toContain('原始任务要求');
+  });
+
+  test('几何重驱带范围时只重画问题图，其余图复用原 embed', () => {
+    const prompt = buildTurnRecoveryPrompt('画三张图', undefined, {
+      redrawCards: ['订单状态机（cv_bad）'],
+      preservedCards: ['整体架构（cv_good1）', '订单趋势（cv_good2）'],
+    });
+    expect(prompt).toContain('只有下列可视化卡片存在几何问题');
+    expect(prompt).toContain('订单状态机（cv_bad）');
+    expect(prompt).toContain('不要重新调用 `show_widget`');
+    expect(prompt).toContain('cv_good1');
+    expect(prompt).toContain('cv_good2');
+    expect(prompt).not.toContain('上一轮生成的可视化卡片已作废');
   });
 
   /**
@@ -738,6 +784,37 @@ describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
       + '以上就是全部内容，你可以继续追问细节。';
     expect(long.length).toBeGreaterThan(240);
     expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
+  });
+});
+
+describe('looksLikeRawSvgInFinalText 裸 SVG 进正文（2026-11-16 现场新增）', () => {
+  test('现场原文判为裸 SVG 形态（<svg 开标签直接出现在正文）', () => {
+    expect(looksLikeRawSvgInFinalText(
+      '我来画订单状态机的流程图。\n\n## 订单状态流转\n\n订单从待支付开始。\n\n<svg width="100%" viewBox="0 0 340 410">',
+    )).toBe(true);
+  });
+
+  test('代码块围栏里的 SVG 同样命中（无论哪种形态都说明没走 show_widget）', () => {
+    expect(looksLikeRawSvgInFinalText(
+      '流程图如下：\n```svg\n<svg viewBox="0 0 500 300">\n</svg>\n```',
+    )).toBe(true);
+  });
+
+  /** 反例一：纯讨论 SVG 格式的文本 —— 单词 svg 不带开标签不算。 */
+  test('纯讨论 SVG 格式（无开标签）不算', () => {
+    expect(looksLikeRawSvgInFinalText('这张图用 SVG 格式输出，包含 5 个节点。')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('SVG 是一种矢量图形格式。')).toBe(false);
+  });
+
+  /** 反例二：闭合标签或属性引用不算（可能来自合法引用）。 */
+  test('只有闭合标签或属性名引用不算', () => {
+    expect(looksLikeRawSvgInFinalText('详见上文 </svg> 的结构。')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('viewBox 属性决定坐标系。')).toBe(false);
+  });
+
+  test('空文本不算', () => {
+    expect(looksLikeRawSvgInFinalText('')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('   ')).toBe(false);
   });
 });
 

@@ -270,3 +270,51 @@ describe('McpBridgeServer web search bridge', () => {
     }
   });
 });
+
+describe('McpBridgeServer widget render bridge', () => {
+  const post = (url: string, secret: string | null, body: unknown) => fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(secret ? { 'x-mcp-bridge-secret': secret } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  testIfLoopback('authenticates and forwards render requests to the handler', async () => {
+    const secret = 'widget-render-secret';
+    const server = new McpBridgeServer(secret);
+    try {
+      await server.start();
+      server.onWidgetRender(async request => ({
+        action: 'replace',
+        widgetCode: `<svg><title>${request.title}</title></svg>`,
+        model: 'm',
+      }));
+      const payload = { sessionKey: 'agent:main:lobsterai:s1', title: 'T', widgetCode: '说明书' };
+      expect((await post(server.widgetRenderCallbackUrl!, null, payload)).status).toBe(401);
+      const response = await post(server.widgetRenderCallbackUrl!, secret, payload);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        action: 'replace',
+        widgetCode: '<svg><title>T</title></svg>',
+        model: 'm',
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  testIfLoopback('passes through when no handler is registered, rejects malformed bodies', async () => {
+    const secret = 'widget-render-secret';
+    const server = new McpBridgeServer(secret);
+    try {
+      await server.start();
+      const passthrough = await post(server.widgetRenderCallbackUrl!, secret, { sessionKey: 'k', widgetCode: 'x' });
+      await expect(passthrough.json()).resolves.toEqual({ action: 'passthrough' });
+      expect((await post(server.widgetRenderCallbackUrl!, secret, { sessionKey: 'k' })).status).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+});

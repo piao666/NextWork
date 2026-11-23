@@ -1396,6 +1396,13 @@ interface IElectronAPI {
     onStreamMessage: (
       callback: (data: { sessionId: string; message: CoworkMessage; beforeMessageId?: string }) => void,
     ) => () => void;
+    fetchCanvasDocumentHtml: (
+      url: string,
+    ) => Promise<{ success: boolean; html?: string; error?: string }>;
+    hostCanvasDocument?: (
+      html: string,
+    ) => Promise<{ success: boolean; sessionId?: string; url?: string; error?: string }>;
+    releaseCanvasDocument?: (sessionId: string) => Promise<{ success: boolean }>;
     onStreamMessageUpdate: (
       callback: (data: {
         sessionId: string;

@@ -15,6 +15,7 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityRepeatKey,
+  getCanvasWidgetAliases,
   getActivityStepDisplay,
   getShellCommandDescription,
   getStreamingActivityStatusText,
@@ -24,11 +25,18 @@ import {
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
+  getTurnAnswerStartIndex,
   getToolStepDisplay,
   isActivityConsolidatedItem,
   isCronThinkingRestatementSegment,
+  isHiddenTurnItem,
   isScheduledTaskTurn,
+  isSupersededAssistantMessage,
+  parseCanvasWidgetPayload,
+  resolveCanvasEmbedPayload,
   sliceMessagesForCronRun,
+  splitAssistantContentByCanvasEmbeds,
+  stripCanvasEmbedMarkers,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
 } from './messageDisplayUtils';
@@ -113,6 +121,62 @@ test('commentary messages participate in the execution trace', () => {
       timestamp: 1,
       metadata: { isCommentary: true, isFinal: true },
     },
+  })).toBe(true);
+});
+
+// 2026-11-17（会话 9d8bbe22）：几何校验重驱前那份总结被标 supersededByRecovery。
+// 曾把它收进过程区，展开后旧总结夹在「深度思考」之间、与最终总结几乎同文，用户
+// 读成「思考里出现了总结」—— 现在整条不渲染：既不在答案里，也不在过程区。
+test('answers superseded by a recovery re-drive are hidden from both answer and process', () => {
+  const superseded: CoworkMessage = {
+    id: 'answer-v1',
+    type: 'assistant',
+    content: '[embed ref="cv_old" title="订单状态机" /]\n\n**状态说明：**',
+    timestamp: 1,
+    metadata: { isFinal: true, supersededByRecovery: true },
+  };
+  const finalAnswer: CoworkMessage = {
+    id: 'answer-v2',
+    type: 'assistant',
+    content: '[embed ref="cv_new" title="订单状态机" /]\n\n**状态说明：**',
+    timestamp: 3,
+    metadata: { isFinal: true },
+  };
+  const thinking: CoworkMessage = {
+    ...createThinkingMessage(),
+    id: 'thinking-2',
+    metadata: { isThinking: true },
+  };
+  expect(isSupersededAssistantMessage(superseded)).toBe(true);
+  expect(isSupersededAssistantMessage(finalAnswer)).toBe(false);
+
+  const items = [
+    { type: 'assistant' as const, message: superseded },
+    { type: 'assistant' as const, message: thinking },
+    { type: 'assistant' as const, message: finalAnswer },
+  ];
+  const visible = items.filter(item => !isHiddenTurnItem(item));
+  expect(visible.map(item => item.message.id)).toEqual(['thinking-2', 'answer-v2']);
+  // 作废总结不算过程项：万一漏过滤，也不会被塞进可折叠过程区。
+  expect(isActivityConsolidatedItem(items[0])).toBe(false);
+
+  const chunks = chunkConsolidatedItemsForDisplay(visible);
+  const allIds = chunks.flatMap(chunk => (
+    chunk.kind === 'item'
+      ? [chunk.item.type === 'assistant' ? chunk.item.message.id : '']
+      : chunk.entries.map(entry => (entry.item.type === 'assistant' ? entry.item.message.id : ''))
+  ));
+  expect(allIds).not.toContain('answer-v1');
+  const answerIds = chunks.slice(getTurnAnswerStartIndex(chunks)).flatMap(chunk => (
+    chunk.kind === 'item' && chunk.item.type === 'assistant' ? [chunk.item.message.id] : []
+  ));
+  expect(answerIds).toEqual(['answer-v2']);
+});
+
+test('empty thinking items stay hidden', () => {
+  expect(isHiddenTurnItem({
+    type: 'assistant',
+    message: { ...createThinkingMessage(), id: 'empty-thinking', content: '  ', metadata: { isThinking: true } },
   })).toBe(true);
 });
 
@@ -1108,6 +1172,254 @@ test('isScheduledTaskTurn: only cron wake messages open the gate, plain turns do
   };
   expect(isScheduledTaskTurn(plainTurn)).toBe(false);
   expect(isScheduledTaskTurn({ id: 't3', userMessage: null, assistantItems: [] })).toBe(false);
+});
+
+const canvasResult = (content: string, metadata: Record<string, unknown> = {}): CoworkMessage => ({
+  id: 'widget-result',
+  type: 'tool_result',
+  content,
+  timestamp: 1,
+  metadata: { toolUseId: 'call-widget', ...metadata },
+});
+
+const CANVAS_URL = '/__openclaw__/canvas/documents/cv_abc/index.html';
+
+// The raw show_widget tool result uses `kind` + `view`, while the Gateway's
+// assistant-history projection uses `type` + `preview`. Both must be recognized.
+test('parseCanvasWidgetPayload: accepts the raw show_widget canvas tool result', () => {
+  const payload = parseCanvasWidgetPayload(canvasResult(JSON.stringify({
+    kind: 'canvas',
+    view: { id: 'cv_abc', url: CANVAS_URL },
+    presentation: { target: 'assistant_message', title: '流程图', sandbox: 'scripts', preferredHeight: 420 },
+    text: `Widget hosted at ${CANVAS_URL}`,
+  })));
+  expect(payload).toEqual({
+    url: CANVAS_URL,
+    viewId: 'cv_abc',
+    title: '流程图',
+    preferredHeight: 420,
+  });
+});
+
+test('parseCanvasWidgetPayload: accepts the Gateway canvas history projection', () => {
+  const payload = parseCanvasWidgetPayload(canvasResult(JSON.stringify({
+    type: 'canvas',
+    preview: { kind: 'canvas', url: CANVAS_URL, viewId: 'cv_abc', title: 'Chart', preferredHeight: 320 },
+  })));
+  expect(payload).toEqual({
+    url: CANVAS_URL,
+    viewId: 'cv_abc',
+    title: 'Chart',
+    preferredHeight: 320,
+  });
+});
+
+test('parseCanvasWidgetPayload: unwraps receipt text and falls back to metadata.toolResult', () => {
+  const json = JSON.stringify({ kind: 'canvas', view: { id: 'cv_abc', url: CANVAS_URL } });
+  expect(parseCanvasWidgetPayload(canvasResult(`Tool result:\n${json}\n-- end --`))?.url).toBe(CANVAS_URL);
+  expect(parseCanvasWidgetPayload(canvasResult('', { toolResult: json }))?.url).toBe(CANVAS_URL);
+});
+
+test('parseCanvasWidgetPayload: unwraps a tool_call proxy result for show_widget', () => {
+  const inner = {
+    kind: 'canvas',
+    view: { id: 'cv_proxy', url: CANVAS_URL },
+    presentation: { title: '代理流程图', sandbox: 'scripts' },
+    text: `Widget hosted at ${CANVAS_URL}`,
+  };
+  const wrapped = JSON.stringify({
+    tool: {
+      id: 'openclaw:core:show_widget',
+      name: 'show_widget',
+      description: 'Visual helps? Make widget. Do not wait for ask.',
+    },
+    result: {
+      content: [{ type: 'text', text: JSON.stringify(inner) }],
+      details: inner,
+    },
+  });
+  const payload = parseCanvasWidgetPayload(canvasResult(wrapped));
+  expect(payload?.url).toBe(CANVAS_URL);
+  expect(payload?.viewId).toBe('cv_proxy');
+  expect(payload?.title).toBe('代理流程图');
+});
+
+test('parseCanvasWidgetPayload: unwraps nested JSON text when details are absent', () => {
+  const inner = { kind: 'canvas', view: { id: 'cv_text', url: CANVAS_URL } };
+  const wrapped = JSON.stringify({
+    result: { content: [{ type: 'text', text: JSON.stringify(inner) }] },
+  });
+  expect(parseCanvasWidgetPayload(canvasResult(wrapped))?.url).toBe(CANVAS_URL);
+});
+
+test('parseCanvasWidgetPayload: ignores tool_describe output that only names show_widget', () => {
+  const described = JSON.stringify({
+    id: 'openclaw:core:show_widget',
+    name: 'show_widget',
+    description: 'Visual helps? Make widget. Do not wait for ask.',
+    input: '{ title: string; widget_code: string }',
+  });
+  expect(parseCanvasWidgetPayload(canvasResult(described))).toBeNull();
+});
+
+test('parseCanvasWidgetPayload: rejects non-canvas results and unsafe document URLs', () => {
+  expect(parseCanvasWidgetPayload(canvasResult('plain tool output'))).toBeNull();
+  expect(parseCanvasWidgetPayload(canvasResult(JSON.stringify({ kind: 'widget' })))).toBeNull();
+  expect(parseCanvasWidgetPayload(canvasResult(JSON.stringify({
+    kind: 'canvas', view: { id: 'x', url: 'https://example.com/index.html' },
+  })))).toBeNull();
+  expect(parseCanvasWidgetPayload(canvasResult(JSON.stringify({
+    kind: 'canvas', view: { id: 'x', url: '/__openclaw__/canvas/documents/../secrets/index.html' },
+  })))).toBeNull();
+  expect(parseCanvasWidgetPayload(canvasResult(JSON.stringify({
+    type: 'canvas', preview: { kind: 'chart', url: CANVAS_URL },
+  })))).toBeNull();
+});
+
+// ── [embed ...] 短代码：引擎的卡片锚点（2026-11-11）────────────────────────────
+
+test('splitAssistantContentByCanvasEmbeds: anchors the card where the model put the marker', () => {
+  const content = [
+    '用户登录流程图已生成，包含以下完整流程：',
+    '',
+    '[embed ref="cv_1a432dd8" title="用户登录流程图" height="520" /]',
+    '',
+    '流程图涵盖了从「开始」到「登录完成」的完整链路：',
+  ].join('\n');
+
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text']);
+  const canvas = segments[1];
+  if (canvas.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(canvas.payload.url).toBe('/__openclaw__/canvas/documents/cv_1a432dd8/index.html');
+  expect(canvas.payload.viewId).toBe('cv_1a432dd8');
+  expect(canvas.payload.title).toBe('用户登录流程图');
+  expect(canvas.payload.preferredHeight).toBe(520);
+  expect(segments[0]).toEqual({ kind: 'text', text: '用户登录流程图已生成，包含以下完整流程：' });
+  expect(segments[2]).toEqual({ kind: 'text', text: '流程图涵盖了从「开始」到「登录完成」的完整链路：' });
+});
+
+test('splitAssistantContentByCanvasEmbeds: accepts url form and the paired block form', () => {
+  const urlForm = splitAssistantContentByCanvasEmbeds(
+    'before\n[embed url="/__openclaw__/canvas/documents/cv_url/index.html" /]\nafter',
+  );
+  expect(urlForm.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text']);
+
+  const blockForm = splitAssistantContentByCanvasEmbeds(
+    'before\n[embed ref="cv_block" title="块"]ignored body[/embed]\nafter',
+  );
+  expect(blockForm.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text']);
+});
+
+// 2026-11-18（会话 ee1131d2）：模型写成 HTML 风格的 `/>` 结尾（漏 `]`），原文露出、卡片堆到上方。
+test('splitAssistantContentByCanvasEmbeds: tolerates HTML-style `/>` and `/>]` endings', () => {
+  const content = [
+    '先看整体架构。',
+    '',
+    '[embed ref="cv_786e71e7" title="电商系统整体架构" height="548" />',
+    '',
+    '**接入层**是四类客户端。',
+    '',
+    '[embed ref="cv_e03cf81f" title="订单状态流转" height="520" />]',
+    '',
+    '待支付是唯一中间态。',
+  ].join('\n');
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text', 'canvas', 'text']);
+  const [, first, middle, second] = segments;
+  if (first.kind !== 'canvas' || second.kind !== 'canvas' || middle.kind !== 'text') {
+    throw new Error('unexpected segment kinds');
+  }
+  expect(first.payload.viewId).toBe('cv_786e71e7');
+  expect(first.payload.title).toBe('电商系统整体架构');
+  expect(first.payload.preferredHeight).toBe(548);
+  expect(second.payload.viewId).toBe('cv_e03cf81f');
+  expect(middle.text).toBe('**接入层**是四类客户端。');
+  expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('[embed'))).toBe(false);
+});
+
+// 2026-11-19 实测：模型写出中文弯引号 `ref=“cv_…”`，旧解析器只认 ASCII 引号，标记原文露出。
+test('splitAssistantContentByCanvasEmbeds: accepts curly and full-width quotes in attributes', () => {
+  const content = [
+    '先看走势。',
+    '',
+    '[embed ref=“cv_1fdd715af6c74c92a2d6ae6c7c16e3f2” title=“各月营收折线图” height=“340” /]',
+    '',
+    '从 1 月的 320 万到 11 月的 1240 万。',
+    '',
+    "[embed ref=＂cv_6c260336＂ title=‘季度营收’ /]",
+  ].join('\n');
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text', 'canvas']);
+  const [, first, , second] = segments;
+  if (first.kind !== 'canvas' || second.kind !== 'canvas') throw new Error('unexpected segment kinds');
+  expect(first.payload.viewId).toBe('cv_1fdd715af6c74c92a2d6ae6c7c16e3f2');
+  expect(first.payload.title).toBe('各月营收折线图');
+  expect(first.payload.preferredHeight).toBe(340);
+  expect(second.payload.viewId).toBe('cv_6c260336');
+  expect(second.payload.title).toBe('季度营收');
+  expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('[embed'))).toBe(false);
+});
+
+test('splitAssistantContentByCanvasEmbeds: keeps examples inside code fences as literal text', () => {
+  const content = [
+    '示例：',
+    '```',
+    '[embed ref="cv_demo" title="demo" /]',
+    '```',
+  ].join('\n');
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments).toHaveLength(1);
+  expect(segments[0].kind).toBe('text');
+  expect(segments[0].kind === 'text' && segments[0].text).toContain('[embed ref="cv_demo"');
+});
+
+test('splitAssistantContentByCanvasEmbeds: ignores unsafe urls and non-assistant targets', () => {
+  expect(splitAssistantContentByCanvasEmbeds('[embed url="https://evil.example/a.html" /]'))
+    .toEqual([{ kind: 'text', text: '[embed url="https://evil.example/a.html" /]' }]);
+  expect(splitAssistantContentByCanvasEmbeds('[embed ref="cv_x" target="control_ui" /]'))
+    .toEqual([{ kind: 'text', text: '[embed ref="cv_x" target="control_ui" /]' }]);
+  expect(splitAssistantContentByCanvasEmbeds(
+    '[embed url="/__openclaw__/canvas/documents/../x/index.html" /]',
+  )).toHaveLength(1);
+});
+
+test('stripCanvasEmbedMarkers: removes the shortcode and collapses leftover blank lines', () => {
+  const content = '第一段\n\n[embed ref="cv_1" /]\n\n第二段';
+  expect(stripCanvasEmbedMarkers(content)).toBe('第一段\n\n第二段');
+  expect(stripCanvasEmbedMarkers('没有标记的正文')).toBe('没有标记的正文');
+});
+
+test('resolveCanvasEmbedPayload: maps a name-based ref to the real show_widget card', () => {
+  const real = {
+    url: '/__openclaw__/canvas/documents/cv_f59bc25069bc4c96a4e92956fdadb9a6/index.html',
+    viewId: 'cv_f59bc25069bc4c96a4e92956fdadb9a6',
+    title: '用户登录流程图',
+  };
+  const sources = [{
+    payload: real,
+    aliases: getCanvasWidgetAliases({ tool: 'show_widget', args: { name: 'login_flow', title: '用户登录流程图' } }),
+  }];
+  const [byName] = splitAssistantContentByCanvasEmbeds('[embed ref="login_flow" title="用户登录流程图" height="780" /]');
+  const [byId] = splitAssistantContentByCanvasEmbeds('[embed ref="cv_f59bc25069bc4c96a4e92956fdadb9a6" height="780" /]');
+  if (byName.kind !== 'canvas' || byId.kind !== 'canvas') throw new Error('expected canvas segments');
+
+  const fromName = resolveCanvasEmbedPayload(byName.payload, sources);
+  const fromId = resolveCanvasEmbedPayload(byId.payload, sources);
+  expect(fromName?.url).toBe(real.url);
+  expect(fromName?.viewId).toBe(real.viewId);
+  expect(fromName?.preferredHeight).toBe(780);
+  expect(fromId?.viewId).toBe(real.viewId);
+});
+
+test('resolveCanvasEmbedPayload: drops unknown non-id refs instead of rendering a 404 card', () => {
+  const [segment] = splitAssistantContentByCanvasEmbeds('[embed ref="login_flow_main" title="别的图" /]');
+  if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
+  // 真实文档 id 即使本轮没有对应工具结果（例如引用历史图）也照常渲染。
+  const [idSegment] = splitAssistantContentByCanvasEmbeds('[embed ref="cv_abc123" /]');
+  if (idSegment.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe('cv_abc123');
 });
 
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，

@@ -33,6 +33,56 @@ describe('tool-free model transport', () => {
     }
   });
 
+  test('widget 出图：enableThinking 让平台 deepseek-v4 发 thinking=enabled，并按上限放宽输出与超时', async () => {
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.config!.model = 'deepseek-v4.1-flash-1017';
+    config.providerMetadata!.providerName = ProviderName.LobsteraiServer;
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal);
+    try {
+      const generate = createDistillationModelClient(() => {});
+      const request = {
+        system: 'instructions', input: 'data', signal: new AbortController().signal,
+        selectedModel: `${ProviderName.LobsteraiServer}/deepseek-v4.1-flash-1017`,
+        maxOutputTokens: DistillationLimits.ResolvedOutputTokens, timeoutMs: 70_000,
+      };
+      await generate(request);
+      let body = JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body);
+      expect(body.thinking).toEqual({ type: 'disabled' });
+      expect(timeout).toHaveBeenLastCalledWith(70_000);
+
+      mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+      await generate({ ...request, enableThinking: true });
+      body = JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body);
+      expect(body.thinking).toEqual({ type: 'enabled' });
+      expect(body.max_tokens).toBe(DistillationLimits.ResolvedOutputTokens);
+    } finally { timeout.mockRestore(); }
+  });
+
+  test('outputTokenCeiling 只抬高客户端上限，模型自己声明的 maxTokens 仍然优先', async () => {
+    const config = mocks.resolve() as ApiConfigResolution;
+    config.config!.model = 'deepseek-v4.1-flash-1017';
+    config.providerMetadata!.providerName = ProviderName.LobsteraiServer;
+    // 与平台真实声明一致（flash 系 contextWindow=1000000）；缺省 32000 装不下 32768 输出。
+    config.providerMetadata!.contextWindow = 1_000_000;
+    const generate = createDistillationModelClient(() => {});
+    const request = {
+      system: 'instructions', input: 'data', signal: new AbortController().signal,
+      selectedModel: `${ProviderName.LobsteraiServer}/deepseek-v4.1-flash-1017`,
+      maxOutputTokens: 32768, enableThinking: true,
+    };
+    await generate(request);
+    expect(JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body).max_tokens).toBe(DistillationLimits.ResolvedOutputTokens);
+
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+    await generate({ ...request, outputTokenCeiling: 32768 });
+    expect(JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body).max_tokens).toBe(32768);
+
+    config.providerMetadata!.maxTokens = 20000;
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })));
+    await generate({ ...request, outputTokenCeiling: 32768 });
+    expect(JSON.parse(mocks.fetch.mock.calls.at(-1)![1].body).max_tokens).toBe(20000);
+  });
+
   test('uses a bounded complex-stage budget for reconciliation, resolution, verification and rendering', async () => {
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal);
     try {

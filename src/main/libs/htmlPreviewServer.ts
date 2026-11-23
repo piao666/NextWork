@@ -43,16 +43,41 @@ const MIME_TYPES: Record<string, string> = {
   '.jsx': 'text/javascript; charset=utf-8',
 };
 
-interface PreviewSession {
+interface FilePreviewSession {
   rootDir: string;
   token: string;
   filePath: string;
   kind: 'html' | 'pptx';
 }
 
+/**
+ * 内存里的单文档会话：Canvas widget 用。
+ *
+ * 2026-11-19（测试包现场）：widget 用 srcdoc 加载时继承父页面的 header CSP
+ * （打包版 `script-src 'self'`，无 unsafe-inline），引擎注入的 sizeReporter /
+ * themeBridge 和 widget 自己的内联脚本全被拦——计数器点不了、高度不自适应。
+ * blob: URL 同样继承创建者 CSP，且打包版 `frame-src` 不放行 blob:，也走不通。
+ * 改由本服务以真实 http 文档提供：http 文档不继承父 CSP，主进程
+ * `onHeadersReceived` 对本服务跳过 CSP 注入（isPreviewServerUrl），`frame-src`
+ * 本就放行 `http://127.0.0.1:*`。文档自带的 meta CSP（default-src 'none'、
+ * connect-src 'none'）照常生效；iframe 仍是 sandbox="allow-scripts"（opaque origin）。
+ */
+interface InlineHtmlSession {
+  token: string;
+  kind: 'inline';
+  html: string;
+}
+
+type PreviewSession = FilePreviewSession | InlineHtmlSession;
+
 let server: http.Server | null = null;
 let serverPort: number | null = null;
 const sessions = new Map<string, PreviewSession>();
+
+/** 内联文档会话上限：卡片卸载会主动释放，这里只防渲染进程崩溃等场景下的泄漏。 */
+const MAX_INLINE_SESSIONS = 200;
+const MAX_INLINE_HTML_CHARS = 4_000_000;
+const inlineSessionOrder: string[] = [];
 
 function getMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -201,7 +226,7 @@ function buildPptxPreviewPage(sessionId: string, token: string, fileName: string
 function handlePptxPreviewRequest(
   relativePath: string,
   sessionId: string,
-  session: PreviewSession,
+  session: FilePreviewSession,
   res: http.ServerResponse,
 ): void {
   if (relativePath === '__office_preview__/index.html') {
@@ -272,6 +297,24 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
     return;
   }
 
+  if (session.kind === 'inline') {
+    // 只有文档本身；widget 的 meta CSP 禁止一切子资源加载，不需要再提供别的路径。
+    if (parts.length > 2 || (parts[1] && parts[1] !== 'index.html')) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+    writePreviewHeaders(res, 200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(session.html),
+      // 与 gateway 提供 Canvas 文档时一致：即便被直接打开也强制沙箱化。
+      'Content-Security-Policy': 'sandbox allow-scripts',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(session.html);
+    return;
+  }
+
   const relativePath = parts.slice(1).join('/') || path.basename(session.filePath);
 
   if (session.kind === 'pptx' && relativePath.startsWith('__office_preview__/')) {
@@ -335,6 +378,7 @@ export async function stopHtmlPreviewServer(): Promise<void> {
   server = null;
   serverPort = null;
   sessions.clear();
+  inlineSessionOrder.length = 0;
 
   // Bounded shutdown: server.close() waits for open preview connections
   // (e.g. a renderer webview keeping keep-alive sockets), so force-close
@@ -389,8 +433,31 @@ export async function createOfficePreviewSession(filePath: string): Promise<{ se
   return { sessionId, url };
 }
 
+/** 以内存文档开一个预览会话（Canvas widget 用），返回可直接给 iframe 的 URL。 */
+export async function createInlineHtmlPreviewSession(html: string): Promise<{ sessionId: string; url: string }> {
+  if (typeof html !== 'string' || !html) {
+    throw new Error('Inline preview html is empty');
+  }
+  if (html.length > MAX_INLINE_HTML_CHARS) {
+    throw new Error('Inline preview html exceeds size limit');
+  }
+  const port = await startHtmlPreviewServer();
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  const token = crypto.randomBytes(24).toString('hex');
+  sessions.set(sessionId, { token, kind: 'inline', html });
+  inlineSessionOrder.push(sessionId);
+  while (inlineSessionOrder.length > MAX_INLINE_SESSIONS) {
+    const evicted = inlineSessionOrder.shift();
+    if (evicted) sessions.delete(evicted);
+  }
+  const url = `http://127.0.0.1:${port}/${sessionId}/index.html?token=${token}`;
+  return { sessionId, url };
+}
+
 export function destroyPreviewSession(sessionId: string): void {
   sessions.delete(sessionId);
+  const index = inlineSessionOrder.indexOf(sessionId);
+  if (index !== -1) inlineSessionOrder.splice(index, 1);
 }
 
 export function isPreviewServerUrl(url: string): boolean {
