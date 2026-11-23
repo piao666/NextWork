@@ -39,3 +39,21 @@ export const CanvasLabelGeometry = {
   /** 横线标签相对线 y 的上移量（配 dominant-baseline="central"）。 */
   HorizontalLineLabelOffsetPx: 20,
 } as const;
+
+/**
+ * 折线数据点标签位置公式的唯一数值来源（2026-11-23 柱线组合图「78元」「1.8万单」
+ * 叠字现场）。常驻提示词、visualization-guide 技能、几何校验给模型的修正坐标三处同源：
+ *   - 右侧线段上升（下一点更高）：左上方 x = 点x − SideGap、text-anchor="end"、y = 点y − SideRise；
+ *   - 右侧线段下降：右上方 x = 点x + SideGap、text-anchor="start"、y = 点y − SideRise；
+ *   - 峰值 / 末点：正上方 x = 点x、text-anchor="middle"、y = 点y − Above；
+ *   - 谷值：正下方 x = 点x、text-anchor="middle"、y = 点y + Below。
+ * y 都是默认基线（不写 dominant-baseline）。
+ */
+export const CanvasDataLabelGeometry = {
+  SideGapPx: 6,
+  SideRisePx: 8,
+  AbovePx: 10,
+  BelowPx: 18,
+  /** 两段文字之间的最小间距（文字互相重叠检查的修正坐标用）。 */
+  TextClearancePx: 4,
+} as const;

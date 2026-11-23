@@ -1338,6 +1338,27 @@ test('splitAssistantContentByCanvasEmbeds: tolerates HTML-style `/>` and `/>]` e
   expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('[embed'))).toBe(false);
 });
 
+// 2026-11-23 实测：模型把结尾写成 `height="520" /"]`（多一个引号），标记原文露出、图不显示。
+test('splitAssistantContentByCanvasEmbeds: tolerates stray characters before the closing bracket', () => {
+  const content = [
+    '结构如下。',
+    '',
+    '[embed ref="cv_62c15c156cbb46d7a1c48612075501e9" title="Multi-Head Attention 结构" height="520" /"]',
+    '',
+    '每个 Head 并行计算。',
+    '',
+    '[embed ref="cv_abc123" title="缩放点积" ]',
+  ].join('\n');
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text', 'canvas']);
+  const [, first, , second] = segments;
+  if (first.kind !== 'canvas' || second.kind !== 'canvas') throw new Error('unexpected segment kinds');
+  expect(first.payload.viewId).toBe('cv_62c15c156cbb46d7a1c48612075501e9');
+  expect(first.payload.title).toBe('Multi-Head Attention 结构');
+  expect(first.payload.preferredHeight).toBe(520);
+  expect(second.payload.viewId).toBe('cv_abc123');
+  expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('[embed'))).toBe(false);
+});
 // 2026-11-19 实测：模型写出中文弯引号 `ref=“cv_…”`，旧解析器只认 ASCII 引号，标记原文露出。
 test('splitAssistantContentByCanvasEmbeds: accepts curly and full-width quotes in attributes', () => {
   const content = [

@@ -123,6 +123,8 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
  *   - 饼图中心：`<text data-pie-center="label|value|pct">`，悬浮时换成当前段，移开恢复
  * 未标 `data-chart` 的图不受影响，`<title>` 仍是兜底。
+ * 标了 `data-chart` 的图在接管时会移除其内全部 `<title>`（根标题先转存到 aria-label），
+ * 否则浏览器原生提示会和宿主提示框叠成两层回显。
  *
  * 纯函数（就近列、分组、提示框定位）单独放在 HELPERS 里，便于单测。
  */
@@ -191,7 +193,9 @@ const swap={label:target.getAttribute('data-x'),value:target.getAttribute('data-
 for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttribute('data-pie-center')];if(!v)continue;remember(t,'text',t.textContent);t.textContent=v;}
 showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
 const setup=svg=>{if(svg.__nwChart)return;const kind=(svg.getAttribute('data-chart')||'').toLowerCase();if(kind!=='bar'&&kind!=='line'&&kind!=='pie')return;
-svg.__nwChart={key:null};const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
+svg.__nwChart={key:null};
+for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
+const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
 svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
 const run=()=>{for(const svg of document.querySelectorAll('svg[data-chart]'))setup(svg);};
 const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};

@@ -1,4 +1,4 @@
-import { CanvasLabelGeometry } from '../../../shared/canvas/constants';
+import { CanvasDataLabelGeometry, CanvasLabelGeometry } from '../../../shared/canvas/constants';
 import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
 
 /**
@@ -19,6 +19,8 @@ import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
  *   2. 文字 bbox 与节点框相交（标签贴框/文字溢出框）
  *   3. 文字 bbox 超出 viewBox（越界）
  *   4. 带 marker-end 的连线终点没落在任何节点边上（箭头悬空 / 扎进框里，2026-11-20）
+ *   5. 文字与文字互相重叠（2026-11-23 柱线组合图「78元」「1.8万单」叠字）
+ *   6. 数据折线穿过文字（2026-11-23 同一现场；只认串起 data-x 数据点的折线）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -59,6 +61,8 @@ export interface CanvasGeometryIssue {
     | 'text-rect-overlap'
     | 'text-outside-viewbox'
     | 'text-tight-gap'
+    | 'text-text-overlap'
+    | 'data-line-through-text'
     | 'connector-endpoint-off-node'
     | 'connector-through-node'
     | 'node-overlap'
@@ -849,6 +853,181 @@ export const extractSvg = (html: string): string | null => {
  * 校验一份 SVG 的几何（导出给测试直接用）。
  * 返回 issues 数组；空数组 = 通过。
  */
+type Bbox = { x: number; y: number; w: number; h: number };
+
+/**
+ * 文字与文字互相重叠（2026-11-23 柱线组合图现场）。
+ *
+ * 4 月柱顶「78元」和折线点旁「1.8万单」挤在同一处，原有四项检查都只看文字和线 / 框，
+ * 文字对文字是盲区，叠字图照样判通过。判据：两段文字估算 bbox 各内缩 1px 后仍相交
+ *（内缩吃掉宽度估算误差，贴边不报）；同内容同位置的重复文字（描边衬底写法）不算。
+ * 字压字一眼可见，按严重问题处理。
+ */
+const TEXT_OVERLAP_SHRINK_PX = 1;
+const findTextTextOverlaps = (texts: SvgTextElement[]): CanvasGeometryIssue[] => {
+  const issues: CanvasGeometryIssue[] = [];
+  const shrink = (b: Bbox): Bbox => ({
+    x: b.x + TEXT_OVERLAP_SHRINK_PX,
+    y: b.y + TEXT_OVERLAP_SHRINK_PX,
+    w: Math.max(b.w - 2 * TEXT_OVERLAP_SHRINK_PX, 0),
+    h: Math.max(b.h - 2 * TEXT_OVERLAP_SHRINK_PX, 0),
+  });
+  for (let i = 0; i < texts.length; i += 1) {
+    for (let j = i + 1; j < texts.length; j += 1) {
+      const a = texts[i];
+      const b = texts[j];
+      if (a.content === b.content && a.x === b.x && a.y === b.y) continue;
+      if (!rectsIntersect(shrink(a.bbox), shrink(b.bbox))) continue;
+      // 修正坐标：把后写的那段（组合图里通常是后画的折线标签）整体上移到前一段上方。
+      const shiftUp = Math.ceil(b.bbox.y + b.bbox.h - a.bbox.y + CanvasDataLabelGeometry.TextClearancePx);
+      issues.push({
+        kind: 'text-text-overlap',
+        severe: true,
+        description: `文字「${a.content}」(bbox x=${a.bbox.x.toFixed(0)} y=${a.bbox.y.toFixed(0)} w=${a.bbox.w.toFixed(0)}) 与文字「${b.content}」(bbox x=${b.bbox.x.toFixed(0)} y=${b.bbox.y.toFixed(0)} w=${b.bbox.w.toFixed(0)}) 互相重叠。可把「${b.content}」改到 y=${Math.round(b.y - shiftUp)}（上移 ${shiftUp}px），或按「组合图标签避让」规则：只给折线系列写常驻标签（按数据点标签公式），柱顶标签省掉（仅最大值 / 末根且距同列折线点 ≥28px 时可保留），柱值交给悬浮提示。`,
+      });
+    }
+  }
+  return issues;
+};
+
+/** 线段与矩形是否真正相交（Liang–Barsky 裁剪；斜线不能用外接框近似）。 */
+const segmentIntersectsRect = (
+  ax: number, ay: number, bx: number, by: number, rect: Bbox,
+): boolean => {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const clips: Array<[number, number]> = [
+    [-dx, ax - rect.x],
+    [dx, rect.x + rect.w - ax],
+    [-dy, ay - rect.y],
+    [dy, rect.y + rect.h - ay],
+  ];
+  for (const [p, q] of clips) {
+    if (p === 0) {
+      if (q < 0) return false;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+  }
+  return t0 < t1;
+};
+
+/**
+ * 数据点标签的建议坐标（公式见 shared/canvas/constants 的 CanvasDataLabelGeometry，
+ * 常驻提示词与技能同源）。
+ */
+const suggestDataPointLabel = (
+  points: Array<[number, number]>,
+  index: number,
+): string => {
+  const [px, py] = points[index];
+  const prev = points[index - 1];
+  const next = points[index + 1];
+  const g = CanvasDataLabelGeometry;
+  const isPeak = (!prev || prev[1] >= py) && (!next || next[1] >= py);
+  const isValley = prev != null && next != null && prev[1] < py && next[1] < py;
+  if (isValley) return `x=${px} y=${py + g.BelowPx}、text-anchor="middle"（谷值点，标签写在点正下方）`;
+  if (!next || isPeak) return `x=${px} y=${py - g.AbovePx}、text-anchor="middle"（峰值 / 末点，标签写在点正上方）`;
+  // SVG y 向下：下一点 y 更小 = 线段向右上升，右上方被线占住，标签放左上。
+  if (next[1] < py) return `x=${px - g.SideGapPx} y=${py - g.SideRisePx}、text-anchor="end"（右侧线段上升，标签放点左上方）`;
+  return `x=${px + g.SideGapPx} y=${py - g.SideRisePx}、text-anchor="start"（右侧线段下降，标签放点右上方）`;
+};
+
+/**
+ * 数据折线穿过文字（2026-11-23 同一现场：折线从「78元」字身上划过）。
+ *
+ * 11-17 起压线检查只查带箭头的连线，为的是放过坐标轴 / 网格线 / 图例线；数据折线也
+ * 不带箭头，于是一起被放过了。这里不放开那条限制，只额外认「数据折线」：不带箭头、
+ * 至少 2 个折点正好落在 `data-x` 数据点 `<circle>` 圆心上（±1px）的 path / polyline。
+ * 坐标轴、网格线、图例短线都串不起数据点，不会进来。只报真正穿过字身（无容差）的情况。
+ */
+const findDataLineThroughText = (svg: string, texts: SvgTextElement[]): CanvasGeometryIssue[] => {
+  const body = stripDefinitions(svg);
+  const dataPoints: Array<[number, number]> = [];
+  for (const match of body.matchAll(/<circle\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] ?? '';
+    if (!/\bdata-x\s*=/.test(attrs)) continue;
+    const cx = num(attrs, 'cx');
+    const cy = num(attrs, 'cy');
+    if (cx != null && cy != null) dataPoints.push([cx, cy]);
+  }
+  if (dataPoints.length < 2) return [];
+  const isDataPoint = ([x, y]: [number, number]) =>
+    dataPoints.some(([cx, cy]) => Math.abs(cx - x) <= 1 && Math.abs(cy - y) <= 1);
+
+  const inheritsArrow = buildInheritedMarkerLookup(body);
+  const issues: CanvasGeometryIssue[] = [];
+  for (const match of body.matchAll(/<(path|polyline)\b([^>]*)\/?>/gi)) {
+    const attrs = match[2] ?? '';
+    if ((readOwnMarker(attrs) ?? inheritsArrow(match.index ?? 0))) continue;
+    if (/\btransform\s*=/.test(attrs)) continue;
+    let points: Array<[number, number]> | null = null;
+    if (match[1].toLowerCase() === 'path') {
+      const d = /\bd="([^"]*)"/.exec(attrs)?.[1];
+      if (d) points = tracePathPoints(d);
+    } else {
+      const raw = /\bpoints="([^"]*)"/.exec(attrs)?.[1];
+      if (raw) points = parsePointList(raw);
+    }
+    if (!points || points.filter(isDataPoint).length < 2) continue;
+    for (const text of texts) {
+      for (let k = 0; k + 1 < points.length; k += 1) {
+        const [ax, ay] = points[k];
+        const [bx, by] = points[k + 1];
+        if (!segmentIntersectsRect(ax, ay, bx, by, text.bbox)) continue;
+        // 最近的折点：是数据点就给它的标签公式坐标（多半是这段字本来就是它的标签）。
+        const textCx = text.bbox.x + text.bbox.w / 2;
+        const textCy = text.bbox.y + text.bbox.h / 2;
+        let nearest = 0;
+        points.forEach(([x, y], idx) => {
+          const [nx, ny] = points![nearest];
+          if (Math.hypot(x - textCx, y - textCy) < Math.hypot(nx - textCx, ny - textCy)) nearest = idx;
+        });
+        const hint = isDataPoint(points[nearest])
+          ? `若它是数据点 (${points[nearest][0]},${points[nearest][1]}) 的标签，请改为 ${suggestDataPointLabel(points, nearest)}；若是柱顶标签，请省掉它（数值交给悬浮提示）或移到折线另一侧。`
+          : '请把文字移到折线外侧。';
+        issues.push({
+          kind: 'data-line-through-text',
+          severe: true,
+          description: `数据折线线段 (${ax},${ay})→(${bx},${by}) 从文字「${text.content}」(bbox x=${text.bbox.x.toFixed(0)} y=${text.bbox.y.toFixed(0)} w=${text.bbox.w.toFixed(0)}) 上穿过。${hint}`,
+        });
+        break;
+      }
+    }
+  }
+  return issues;
+};
+
+const rectKey = (r: { x: number; y: number; w: number; h: number }): string => `${r.x},${r.y},${r.w},${r.h}`;
+
+/** 数据柱：带 `data-x` 标注的 `<rect>`（见常驻提示词「悬浮交互标注」）。 */
+const findDataBarKeys = (svg: string): Set<string> => {
+  const keys = new Set<string>();
+  for (const match of stripDefinitions(svg).matchAll(/<rect\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] ?? '';
+    if (!/\bdata-x\s*=/.test(attrs)) continue;
+    const x = num(attrs, 'x');
+    const y = num(attrs, 'y');
+    const w = num(attrs, 'width');
+    const h = num(attrs, 'height');
+    if (x != null && y != null && w != null && h != null) keys.add(rectKey({ x, y, w, h }));
+  }
+  return keys;
+};
+
+/**
+ * 校验一份 SVG 的几何（导出给测试直接用）。
+ * 返回 issues 数组；空数组 = 通过。
+ */
 export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const issues: CanvasGeometryIssue[] = [];
   const viewBoxMatch = VIEWBOX_RE.exec(svg);
@@ -864,6 +1043,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   // 流程图连线都带 marker-end（常驻规范要求），压线检查不受影响。
   const connectorLines = lines.filter(line => line.hasArrow);
   const containerRects = findContainerRects(rects);
+  const dataBarKeys = findDataBarKeys(svg);
 
   for (const text of texts) {
     // 节点框内的正常标签（文字中心在框内且框明显大于文字）：线连的就是这个框，
@@ -892,8 +1072,10 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
       }
     }
     // 2. 文字与节点框相交（框内文字除外；容器框不查，见 findContainerRects）
+    //    数据柱（带 data-x 的 rect）不是节点框：组合图里折线点落在柱内是常态，
+    //    压在柱上的字由文字互叠 / 数据折线穿字两项检查负责，不再按「压节点框」打回。
     for (const rect of rects) {
-      if (containerRects.has(rect)) continue;
+      if (containerRects.has(rect) || dataBarKeys.has(rectKey(rect))) continue;
       if (!rectsIntersect(text.bbox, rect)) continue;
       if (isNodeLabel) continue;
       issues.push({
@@ -919,7 +1101,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
     //    垂直方向相邻两框的间隙里，且间隙高度 < 文字高 + 8px（视觉安全余量）。
     //    只查与文字水平范围重叠的框，避免误报不相干的远处框对；框内标签跳过。
     if (!isNodeLabel) {
-      const overlappingXRects = rects.filter(rect => !containerRects.has(rect)
+      const overlappingXRects = rects.filter(rect => !containerRects.has(rect) && !dataBarKeys.has(rectKey(rect))
         && text.bbox.x < rect.x + rect.w && text.bbox.x + text.bbox.w > rect.x);
       const sortedByY = [...overlappingXRects].sort((a, b) => a.y - b.y);
       for (let i = 0; i < sortedByY.length - 1; i++) {
@@ -942,6 +1124,8 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
       }
     }
   }
+  issues.push(...findTextTextOverlaps(texts));
+  issues.push(...findDataLineThroughText(svg, texts));
   issues.push(...findConnectorEndpointIssues(svg));
   issues.push(...findLayoutIssues(svg));
   return issues;

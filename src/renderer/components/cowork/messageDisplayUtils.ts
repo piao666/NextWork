@@ -1156,6 +1156,11 @@ const CANVAS_EMBED_BLOCK_RE = /\[embed\s+([^\]]*?[^\]/]|)\]([\s\S]*?)\[\/embed\]
 // （漏了 `]`），旧正则只认 `/]`，标记原文露在正文里，卡片也全部退回 tool_result 路径、
 // 堆在正文上方。结尾 `/]`、`/>]`、`/>` 都按自闭合识别。
 const CANVAS_EMBED_SELF_CLOSING_RE = /\[embed\s+([^\]]*?)\/(?:>?\]|>)/gi;
+// 2026-11-23 实测：模型把结尾写成 `height="520" /"]`（`/` 后多一个引号），上面的正则
+// 要求 `/` 紧跟 `]`，匹配不上，标记原文露在正文里。属性本来就由 parseCanvasEmbedAttributes
+// 单独按 key="value" 抽取，结尾的杂字符不影响，所以兜底：同一行内 `[embed` 到第一个 `]`
+// 都当自闭合标记。与成对写法的开标签同起点时，排序稳定、成对写法先入列表会胜出。
+const CANVAS_EMBED_LENIENT_RE = /\[embed\s+([^\]\n]*)\]/gi;
 
 // 2026-11-19 实测：模型把 embed 写成 `[embed ref=“cv_…” title=“…” height=“340” /]`
 // （中文输入习惯带出的弯引号），旧正则只认 ASCII `"`/`'`，ref 解析不出 → 标记原文露在
@@ -1232,7 +1237,7 @@ export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantC
   const isFenced = (index: number) => fences.some(([start, end]) => index >= start && index < end);
 
   const matches: Array<{ start: number; end: number; payload: CanvasWidgetPayload }> = [];
-  for (const re of [CANVAS_EMBED_BLOCK_RE, CANVAS_EMBED_SELF_CLOSING_RE]) {
+  for (const re of [CANVAS_EMBED_BLOCK_RE, CANVAS_EMBED_SELF_CLOSING_RE, CANVAS_EMBED_LENIENT_RE]) {
     re.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = re.exec(raw))) {

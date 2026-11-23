@@ -423,8 +423,8 @@ describe('可视化设计规范 P0/P1 补丁', () => {
     expect(built).toContain('`C = 2πr`');
     expect(built).toContain('stroke-dasharray="(Lᵢ−2) C"');
     expect(built).toContain('`stroke-linecap="butt"`');
-    expect(built).toContain('<title>');
-    expect(built).toContain('Q1 1.2亿 14.1%');
+    expect(built).toContain('**段内不要再写 `<title>`**');
+    expect(built).not.toContain('Q1 1.2亿 14.1%');
     // 核对清单补饼图一条、状态机半句。
     expect(built).toContain('⑨ 饼图 / 环形图');
     expect(built).toContain('同一对状态只留一条转移线');

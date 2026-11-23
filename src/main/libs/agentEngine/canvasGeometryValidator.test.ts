@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { CanvasLabelGeometry } from '../../../shared/canvas/constants';
+import { CanvasDataLabelGeometry, CanvasLabelGeometry } from '../../../shared/canvas/constants';
 import { formatGeometryIssuesForModel, validateSvgGeometry } from './canvasGeometryValidator';
 
 /**
@@ -468,5 +468,95 @@ describe('validateSvgGeometry 结构图布局', () => {
       + node(40, 120, 'B') + node(40, 220, 'C')
       + arrow('100,64 100,220') + arrow('100,164 100,220'),
     ).filter(issue => issue.kind === 'connector-through-node')).toHaveLength(1);
+  });
+});
+
+/**
+ * 2026-11-23 柱线组合图现场（订单量折线 + 客单价柱状，双轴）：4 月柱顶「78元」与
+ * 折线点旁「1.8万单」叠在一起，折线还从「78元」上划过；原有检查全部放过。
+ */
+describe('validateSvgGeometry 组合图标签重叠（2026-11-23）', () => {
+  const comboSvg = (labels: string, withBars = true) => makeSvg(`
+    <line x1="60" y1="40" x2="60" y2="300" stroke="var(--muted)"/>
+    <line x1="60" y1="300" x2="640" y2="300" stroke="var(--muted)"/>
+    <line x1="60" y1="200" x2="640" y2="200" stroke="var(--border)" stroke-dasharray="4"/>
+    ${withBars ? `<rect x="100" y="150" width="24" height="150" rx="4" data-x="1月" data-y="85元"/>
+    <rect x="280" y="180" width="24" height="120" rx="4" data-x="4月" data-y="78元"/>` : ''}
+    <path d="M112,240 L292,196 L472,170" fill="none" stroke="var(--accent-fill)"/>
+    <circle cx="112" cy="240" r="3" data-x="1月" data-y="1.2万单"/>
+    <circle cx="292" cy="196" r="3" data-x="4月" data-y="1.8万单"/>
+    <circle cx="472" cy="170" r="3" data-x="7月" data-y="2.1万单"/>
+    <text x="52" y="204" text-anchor="end">2.0</text>
+    <text x="292" y="316" text-anchor="middle">4月</text>
+    ${labels}
+  `, 680, 340);
+
+  test('柱顶标签与折线标签叠字 → text-text-overlap（severe）', () => {
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="292" y="190" text-anchor="middle" font-size="12">78元</text>
+      <text x="298" y="190" text-anchor="start" font-size="12">1.8万单</text>
+    `));
+    const overlaps = issues.filter(issue => issue.kind === 'text-text-overlap');
+    expect(overlaps).toHaveLength(1);
+    expect(overlaps[0].severe).toBe(true);
+    expect(overlaps[0].description).toContain('1.8万单');
+  });
+
+  test('数据折线穿过文字 → data-line-through-text，并按数据点公式给坐标', () => {
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="292" y="200" text-anchor="middle" font-size="12">1.8万单</text>
+    `)).filter(issue => issue.kind === 'data-line-through-text');
+    expect(issues.length).toBeGreaterThanOrEqual(1);
+    expect(issues[0].severe).toBe(true);
+    // 4 月点右侧线段上升（170 < 196），公式给左上方 text-anchor="end"
+    expect(issues[0].description).toContain(`x=${292 - CanvasDataLabelGeometry.SideGapPx} y=${196 - CanvasDataLabelGeometry.SideRisePx}`);
+  });
+
+  test('照数据点标签公式写标签 ⇒ 纯折线图零 issue（公式与校验同源）', () => {
+    const g = CanvasDataLabelGeometry;
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="${112 - g.SideGapPx}" y="${240 - g.SideRisePx}" text-anchor="end" font-size="12">1.2万单</text>
+      <text x="${292 - g.SideGapPx}" y="${196 - g.SideRisePx}" text-anchor="end" font-size="12">1.8万单</text>
+      <text x="472" y="${170 - g.AbovePx}" text-anchor="middle" font-size="12">2.1万单</text>
+    `, false));
+    expect(issues).toHaveLength(0);
+  });
+
+  test('折线点落在柱内、标签压在柱上不按「压节点框」打回（数据柱不是节点框）', () => {
+    const g = CanvasDataLabelGeometry;
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="${292 - g.SideGapPx}" y="${196 - g.SideRisePx}" text-anchor="end" font-size="12">1.8万单</text>
+    `));
+    expect(issues.filter(issue => issue.kind === 'text-rect-overlap')).toHaveLength(0);
+  });
+
+  test('组合图只给折线写常驻标签（柱值交给悬浮）⇒ 标签放柱外侧零 issue', () => {
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="${112 - 14}" y="${240 - 8}" text-anchor="end" font-size="12">1.2万单</text>
+    `));
+    expect(issues.filter(issue => issue.kind === 'text-text-overlap' || issue.kind === 'data-line-through-text')).toHaveLength(0);
+  });
+
+  test('坐标轴 / 网格线不是数据折线，贴着写字不报', () => {
+    const issues = validateSvgGeometry(comboSvg(`
+      <text x="400" y="204" text-anchor="middle" font-size="12">参考</text>
+    `)).filter(issue => issue.kind === 'data-line-through-text');
+    expect(issues).toHaveLength(0);
+  });
+
+  test('同内容同位置的重复文字（衬底写法）不算叠字', () => {
+    const issues = validateSvgGeometry(makeSvg(`
+      <text x="100" y="100" stroke="var(--card)" stroke-width="3">峰值</text>
+      <text x="100" y="100">峰值</text>
+    `)).filter(issue => issue.kind === 'text-text-overlap');
+    expect(issues).toHaveLength(0);
+  });
+
+  test('多行文字上下相邻不算叠字', () => {
+    const issues = validateSvgGeometry(makeSvg(`
+      <text x="100" y="100" font-size="12">第一行</text>
+      <text x="100" y="114" font-size="12">第二行</text>
+    `)).filter(issue => issue.kind === 'text-text-overlap');
+    expect(issues).toHaveLength(0);
   });
 });
