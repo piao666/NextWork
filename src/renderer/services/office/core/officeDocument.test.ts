@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo, type OfficeResult,
+  type OfficeFileApi, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo,
+  type OfficeRelocateReceipt, type OfficeResult,
 } from '../../../../shared/office/core/officeFile';
 import { SheetHiddenContent, SheetReadOnlyReason } from '../../../../shared/office/sheet/sheetFile';
 import { WordReadOnlyReason } from '../../../../shared/office/word/wordFile';
@@ -35,6 +36,7 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
       read: vi.fn(async (): Promise<OfficeResult<OfficeOpenResult<Info>>> => success(file)),
       checkpoint: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
       save: vi.fn(async (): Promise<OfficeResult<{ version: string; originalCopyPath?: string }>> => success({ version: 'disk-v2' })),
+      relocate: vi.fn(async (): Promise<OfficeResult<OfficeRelocateReceipt>> => success({ filePath: format.path, version: 'disk-v2' })),
       discardDraft: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
       release: vi.fn(async () => undefined),
     } satisfies OfficeFileApi<Info>;
