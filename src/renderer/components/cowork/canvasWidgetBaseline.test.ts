@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { injectWidgetBaseline, readSvgWidgetAspect } from './canvasWidgetBaseline';
+import { CHART_HOVER_HELPERS_SOURCE, injectWidgetBaseline, readSvgWidgetAspect } from './canvasWidgetBaseline';
 
 const extractScript = (html: string): string => {
   const match = html.match(/<script data-nextwork-widget-svg-cap>([\s\S]*?)<\/script>/);
@@ -163,6 +163,56 @@ describe('injectWidgetBaseline connector safety net', () => {
     styled.computed.stroke = 'rgb(1, 2, 3)';
     runScript([makeSvg('0 0 520 400', bbox, '', [styled])]);
     expect(styled.style.stroke).toBe('');
+  });
+});
+
+describe('chart hover script', () => {
+  type Helpers = {
+    nwNearestIndex: (centers: number[], x: number) => number;
+    nwParseBox: (raw: string | null) => { x0: number; y0: number; x1: number; y1: number } | null;
+    nwGroupByX: <T extends { x: string }>(items: T[]) => Array<{ x: string; items: T[] }>;
+    nwTooltipPos: (px: number, py: number, w: number, h: number, vw: number, vh: number, gap: number) => { left: number; top: number };
+  };
+  const helpers = new Function(
+    `${CHART_HOVER_HELPERS_SOURCE};return {nwNearestIndex,nwParseBox,nwGroupByX,nwTooltipPos};`,
+  )() as Helpers;
+
+  test('is injected after the svg cap script', () => {
+    const html = injectWidgetBaseline('<html><head></head><body></body></html>');
+    expect(html.indexOf('data-nextwork-widget-chart-hover')).toBeGreaterThan(html.indexOf('data-nextwork-widget-svg-cap'));
+  });
+
+  test('script body parses', () => {
+    const html = injectWidgetBaseline('<html><head></head><body></body></html>');
+    const body = /<script data-nextwork-widget-chart-hover>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+    expect(() => new Function(body)).not.toThrow();
+  });
+
+  test('nearest column picks the closest center', () => {
+    expect(helpers.nwNearestIndex([100, 200, 300], 140)).toBe(0);
+    expect(helpers.nwNearestIndex([100, 200, 300], 260)).toBe(2);
+    expect(helpers.nwNearestIndex([], 10)).toBe(-1);
+  });
+
+  test('plot box parsing rejects malformed values', () => {
+    expect(helpers.nwParseBox('60 40 480 300')).toEqual({ x0: 60, y0: 40, x1: 480, y1: 300 });
+    expect(helpers.nwParseBox('60,40,480,300')).toEqual({ x0: 60, y0: 40, x1: 480, y1: 300 });
+    expect(helpers.nwParseBox('480 40 60 300')).toBeNull();
+    expect(helpers.nwParseBox(null)).toBeNull();
+  });
+
+  test('groups dual-axis points by category in first-seen order', () => {
+    const groups = helpers.nwGroupByX([
+      { x: '上海', v: 'a' }, { x: '北京', v: 'b' }, { x: '上海', v: 'c' },
+    ]);
+    expect(groups.map((g) => g.x)).toEqual(['上海', '北京']);
+    expect(groups[0].items.map((it) => it.v)).toEqual(['a', 'c']);
+  });
+
+  test('tooltip flips near the right / bottom edges and stays in view', () => {
+    expect(helpers.nwTooltipPos(100, 100, 120, 50, 800, 600, 12)).toEqual({ left: 112, top: 112 });
+    expect(helpers.nwTooltipPos(750, 580, 120, 50, 800, 600, 12)).toEqual({ left: 618, top: 518 });
+    expect(helpers.nwTooltipPos(20, 20, 400, 50, 300, 600, 12)).toEqual({ left: 4, top: 32 });
   });
 });
 

@@ -58,6 +58,12 @@ const BASELINE_EXTRA_STYLES = `
 html,body{background:transparent}
 body>svg,body>div>svg{display:block;margin-left:auto;margin-right:auto;max-width:min(100%,760px);height:auto}
 html:has(>body.svg-widget),body.svg-widget{overflow:hidden}
+[data-nw-chart-tip]{position:fixed;z-index:2147483647;pointer-events:none;display:none;max-width:280px;padding:6px 10px;border-radius:6px;background:rgba(24,24,27,.92);color:#fff;font:12px/1.5 var(--font-body,sans-serif);box-shadow:0 4px 12px rgba(0,0,0,.18)}
+[data-nw-chart-tip] .nw-tip-title{font-weight:500;margin-bottom:2px}
+[data-nw-chart-tip] .nw-tip-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+[data-nw-chart-tip] .nw-tip-swatch{width:10px;height:10px;border-radius:2px;flex:none;border:1px solid rgba(255,255,255,.7)}
+svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
+@media (prefers-reduced-motion:reduce){svg[data-chart] [data-y]{transition:none}}
 `;
 
 /**
@@ -104,6 +110,98 @@ run();addEventListener('DOMContentLoaded',run);addEventListener('load',run);
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
 })();</script>`;
 
+/*
+ * 2026-11-23：数据图悬浮交互。原先饼图只有 `<title>`（浏览器原生延迟小黄框），
+ * 柱状 / 折线完全没有悬浮；模型自写的交互 JS 质量不稳，实测提示框把「亿元」换算
+ * 成「万亿」时错了 10 倍（北京 5.21万亿 显示成 52.1万亿）。
+ *
+ * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线、轴上回显与
+ * 提示框。**数值原样显示 `data-y` 文本，不做任何单位换算**。约定：
+ *   - 根：`<svg data-chart="bar|line|pie" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
+ *     缺省时取数据元素的并集包围盒）
+ *   - 数据元素：`data-x`（类目）`data-y`（带单位的显示值）`data-series`（系列名，可选）
+ *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
+ *   - 饼图中心：`<text data-pie-center="label|value|pct">`，悬浮时换成当前段，移开恢复
+ * 未标 `data-chart` 的图不受影响，`<title>` 仍是兜底。
+ *
+ * 纯函数（就近列、分组、提示框定位）单独放在 HELPERS 里，便于单测。
+ */
+const CHART_HOVER_HELPERS = `
+function nwNearestIndex(centers,x){let best=-1,dist=Infinity;for(let i=0;i<centers.length;i++){const d=Math.abs(centers[i]-x);if(d<dist){dist=d;best=i;}}return best;}
+function nwParseBox(raw){const v=String(raw||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?{x0:v[0],y0:v[1],x1:v[2],y1:v[3]}:null;}
+function nwGroupByX(items){const order=[];const map=new Map();for(const it of items){if(!map.has(it.x)){map.set(it.x,[]);order.push(it.x);}map.get(it.x).push(it);}return order.map(k=>({x:k,items:map.get(k)}));}
+function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
+`;
+
+const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
+${CHART_HOVER_HELPERS}
+const NS='http://www.w3.org/2000/svg';
+let tip=null;const active=new Set();
+const tipEl=()=>{if(tip&&tip.isConnected)return tip;tip=document.createElement('div');tip.setAttribute('data-nw-chart-tip','');document.body.appendChild(tip);return tip;};
+const hideTip=()=>{if(tip)tip.style.display='none';};
+const placeTip=(cx,cy)=>{if(!tip||tip.style.display==='none')return;const p=nwTooltipPos(cx,cy,tip.offsetWidth,tip.offsetHeight,innerWidth,innerHeight,12);tip.style.left=p.left+'px';tip.style.top=p.top+'px';};
+const showTip=(title,rows,cx,cy)=>{const t=tipEl();t.replaceChildren();const h=document.createElement('div');h.className='nw-tip-title';h.textContent=title;t.appendChild(h);
+for(const r of rows){const row=document.createElement('div');row.className='nw-tip-row';const sw=document.createElement('span');sw.className='nw-tip-swatch';sw.style.background=r.color;row.appendChild(sw);
+const label=document.createElement('span');label.textContent=(r.series?r.series+': ':'')+r.value+(r.pct?' ('+r.pct+')':'');row.appendChild(label);t.appendChild(row);}
+t.style.display='block';placeTip(cx,cy);};
+const isPaint=v=>v&&v!=='none'&&v!=='transparent'&&v!=='rgba(0, 0, 0, 0)'&&!v.startsWith('url');
+const colorOf=el=>{const cs=getComputedStyle(el);if(isPaint(cs.fill))return cs.fill;if(isPaint(cs.stroke))return cs.stroke;return 'currentColor';};
+const toSvg=(svg,x,y)=>{const m=svg.getScreenCTM();if(!m)return null;return new DOMPoint(x,y).matrixTransform(m.inverse());};
+const boxOf=(svg,el)=>{const r=el.getBoundingClientRect();const a=toSvg(svg,r.left,r.top),b=toSvg(svg,r.right,r.bottom);if(!a||!b)return null;
+return{x0:Math.min(a.x,b.x),y0:Math.min(a.y,b.y),x1:Math.max(a.x,b.x),y1:Math.max(a.y,b.y),cx:(a.x+b.x)/2,cy:(a.y+b.y)/2};};
+const items=svg=>[...svg.querySelectorAll('[data-x][data-y]')].filter(el=>!el.closest('[data-nw-overlay]'));
+const rowOf=el=>({color:colorOf(el),series:el.getAttribute('data-series')||'',value:el.getAttribute('data-y')||'',pct:el.getAttribute('data-pct')||''});
+const mk=(tag,attrs)=>{const n=document.createElementNS(NS,tag);for(const k in attrs)n.setAttribute(k,String(attrs[k]));return n;};
+const badge=(parent,text,x,y,anchor,bg,fg)=>{const g=mk('g',{});parent.appendChild(g);const rect=mk('rect',{rx:3,fill:bg});g.appendChild(rect);
+const t=mk('text',{x:x,y:y,'text-anchor':anchor,'dominant-baseline':'central'});t.style.cssText='font-size:11px;font-weight:500;fill:'+fg;t.textContent=text;g.appendChild(t);
+let b;try{b=t.getBBox();}catch(e){return;}rect.setAttribute('x',String(b.x-4));rect.setAttribute('y',String(b.y-2));rect.setAttribute('width',String(b.width+8));rect.setAttribute('height',String(b.height+4));};
+const dash=(parent,x1,y1,x2,y2,color)=>{const l=mk('line',{x1:x1,y1:y1,x2:x2,y2:y2,'stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'});l.style.cssText='fill:none;stroke-width:1;stroke:'+color;parent.appendChild(l);};
+const remember=(el,key,value)=>{const k='data-nw-orig-'+key;if(!el.hasAttribute(k))el.setAttribute(k,value==null?'':value);};
+const restore=el=>{for(const name of el.getAttributeNames()){if(!name.startsWith('data-nw-orig-'))continue;const key=name.slice(13),v=el.getAttribute(name);
+if(key==='opacity')el.style.opacity=v;else if(key==='stroke-width')el.style.strokeWidth=v;else if(key==='text')el.textContent=v;else if(v)el.setAttribute(key,v);else el.removeAttribute(key);el.removeAttribute(name);}};
+const clear=svg=>{const st=svg.__nwChart;if(!st)return;st.key=null;for(const n of svg.querySelectorAll('[data-nw-overlay]'))n.remove();
+for(const el of svg.querySelectorAll('*'))if(el.getAttributeNames().some(n=>n.startsWith('data-nw-orig-')))restore(el);active.delete(svg);if(!active.size)hideTip();};
+const plotOf=(svg,boxes)=>{const p=nwParseBox(svg.getAttribute('data-plot'));if(p)return p;let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+for(const b of boxes){if(!b)continue;x0=Math.min(x0,b.x0);y0=Math.min(y0,b.y0);x1=Math.max(x1,b.x1);y1=Math.max(y1,b.y1);}return{x0:x0,y0:y0,x1:x1,y1:y1};};
+const topChild=(svg,el)=>{let n=el;while(n&&n.parentNode!==svg)n=n.parentNode;return n;};
+const axisMove=(svg,kind,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
+const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
+if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
+const groups=nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),b:boxes[i]})).filter(it=>it.b));if(!groups.length)return;
+const centers=groups.map(g=>g.items.reduce((s,it)=>s+it.b.cx,0)/g.items.length);const idx=nwNearestIndex(centers,p.x);const g=groups[idx];
+const st=svg.__nwChart;if(st.key===g.x){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=g.x;active.add(svg);
+const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});
+if(kind==='bar'){const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
+const band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
+const first=topChild(svg,g.items[0].el);if(first)svg.insertBefore(band,first);else svg.appendChild(band);
+for(const el of list)if(!g.items.some(it=>it.el===el)){remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}}
+else{dash(ov,cx,plot.y0,cx,plot.y1,'var(--muted,#6e6960)');
+for(const it of g.items)if(it.el.tagName.toLowerCase()==='circle'){const r=Number(it.el.getAttribute('r'));if(r>0){remember(it.el,'r',it.el.getAttribute('r'));it.el.setAttribute('r',String(Math.round(r*1.5*10)/10));}}}
+for(const it of g.items){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
+const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:plot.x0;
+dash(ov,axisX,ay,ax,ay,color);if(kind==='bar')dash(ov,ax,ay,ax,plot.y1,color);
+badge(ov,it.el.getAttribute('data-y')||'',right?axisX+6:axisX-6,ay,right?'start':'end',color,'#fff');}
+badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');
+svg.appendChild(ov);showTip(g.x,g.items.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
+const pieMove=(svg,e)=>{const target=e.target&&e.target.closest?e.target.closest('[data-x][data-y]'):null;if(!target||!svg.contains(target)){clear(svg);return;}
+const st=svg.__nwChart;if(st.key===target){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=target;active.add(svg);
+for(const el of items(svg)){if(el===target)continue;remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}
+const cs=getComputedStyle(target);const sw=parseFloat(cs.strokeWidth);if(isPaint(cs.stroke)&&sw>2){remember(target,'stroke-width',target.style.strokeWidth);target.style.strokeWidth=String(Math.round(sw*1.2));}
+const swap={label:target.getAttribute('data-x'),value:target.getAttribute('data-y'),pct:target.getAttribute('data-pct')};
+for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttribute('data-pie-center')];if(!v)continue;remember(t,'text',t.textContent);t.textContent=v;}
+showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
+const setup=svg=>{if(svg.__nwChart)return;const kind=(svg.getAttribute('data-chart')||'').toLowerCase();if(kind!=='bar'&&kind!=='line'&&kind!=='pie')return;
+svg.__nwChart={key:null};const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
+svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
+const run=()=>{for(const svg of document.querySelectorAll('svg[data-chart]'))setup(svg);};
+const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};
+addEventListener('DOMContentLoaded',run);addEventListener('load',run);addEventListener('blur',clearAll);
+addEventListener('message',e=>{if(e.data&&e.data.type==='openclaw:widget-snapshot-request')clearAll();});
+})();</script>`;
+
+/** 单测入口：返回悬浮脚本里的纯函数源码。 */
+export const CHART_HOVER_HELPERS_SOURCE = CHART_HOVER_HELPERS;
+
 /**
  * 纯 SVG widget（引擎给 body 加 `svg-widget`）的显示尺寸：根 SVG viewBox 的宽高比，
  * 以及显示宽度上限（内联 `max-width:Npx` 优先，否则 viewBox 宽 —— 与上面的 cap 一致）。
@@ -140,7 +238,7 @@ export const buildWidgetBaselineStyle = (): string => {
  */
 export const injectWidgetBaseline = (html: string): string => {
   if (!html) return html;
-  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${SVG_NO_UPSCALE_SCRIPT}`;
+  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
   const headClose = html.lastIndexOf('</head>');
   if (headClose === -1) {
     return `${styleTag}${html}`;
