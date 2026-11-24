@@ -244,7 +244,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         formatScheduledTaskLastError(task.state.lastError, taskErrorEvidence),
       )
       : null;
-  const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
+  // [2026-11-24 用户反馈] 失败 1 次时也要显示「已连续失败 1 次」，原先 >=2 的门槛
+  // 导致第 1 次失败整个黄条不出现，用户无从得知失败已开始计数。
+  const showConsecutiveWarning = task.state.consecutiveErrors >= 1;
   // Saved model no longer resolves against the current catalog: the next
   // trigger fails at the engine allowlist, so surface it here (not only in
   // the edit form) — otherwise the detail page looks healthy while the task
@@ -505,15 +507,18 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         {showConsecutiveWarning && (
           <div className="mt-2 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-xs leading-5 text-yellow-700 dark:text-yellow-400">
             {/* [2026-11-16] ≥3 = 已进入 Auto 兜底（自动换模型重试中，6 次后自动关闭），
-                换成该机制的文案并带 N/6 计数；1-2 次仍是原来的「查看失败原因」。
+                换成该机制的文案并带 N/6 计数。
                 [2026-11-20 用户反馈] 剩余次数为 0（已到 6 次）时「再失败 0 次将自动
-                关闭任务」读不通，换不带计数的那句。 */}
+                关闭任务」读不通，换不带计数的那句（任务已自动关闭）。
+                [2026-11-24 用户反馈] 1-2 次档文案与 ≥3 档句式统一：同样以
+                「再失败 X 次将…」预告后续机制（X = 距 Auto 兜底阈值 3 的差值）。 */}
             {(() => {
               const consecutiveErrors = task.state.consecutiveErrors;
               if (consecutiveErrors < AUTO_FALLBACK_ERROR_THRESHOLD) {
                 return i18nService
                   .t('scheduledTasksConsecutiveErrorsHint')
-                  .replace('{count}', String(consecutiveErrors));
+                  .split('{count}').join(String(consecutiveErrors))
+                  .split('{remaining}').join(String(AUTO_FALLBACK_ERROR_THRESHOLD - consecutiveErrors));
               }
               const remaining = Math.max(
                 0,

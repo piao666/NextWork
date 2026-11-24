@@ -4316,7 +4316,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFilterClear: '清除筛选',
     scheduledTasksFilterNoResults: '当前筛选条件下暂无记录',
     scheduledTasksRunningFor: '正在运行 · 已运行 {duration}',
-    scheduledTasksConsecutiveErrorsHint: '已连续失败 {count} 次，请查看最近一次运行的失败原因。',
+    // [2026-11-24 用户反馈] 1-2 档与 ≥3 档句式统一：都以「已连续失败 N 次，<现状>；
+    // 再失败 X 次将<后续动作>」收尾，短句不再缺机制预告。
+    scheduledTasksConsecutiveErrorsHint: '已连续失败 {count} 次，请查看最近一次运行的失败原因；再失败 {remaining} 次将自动更换模型重试。',
     // [2026-11-16] Auto 兜底（连续失败 3 次起自动换模型，6 次自动关闭任务）。
     // 徽标只在 ≥3 时出现（用户口径：报错大于等于 3 的时候才开始显示这个计数）。
     scheduledTasksAutoFallbackBadge: '自动重试 {count}/{max}',
@@ -9027,7 +9029,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksFilterNoResults: 'No records match the current filters',
     scheduledTasksRunningFor: 'Running · {duration} elapsed',
     scheduledTasksConsecutiveErrorsHint:
-      'Failed {count} times in a row. Check the latest run to see why it failed.',
+      'Failed {count} times in a row. Check the latest run to see why it failed; after {remaining} more failures it will start retrying with automatically picked models.',
     scheduledTasksAutoFallbackBadge: 'Auto {count}/{max}',
     scheduledTasksAutoFallbackBadgeTitle: 'After 3 consecutive failures this task is retrying with automatically picked models; it switches back once a run succeeds, and turns itself off at 6.',
     scheduledTasksAutoFallbackHint: 'Failed {count} times in a row — the task is now retrying with automatically picked models ({count}/{max}). It switches back to the original model once a run succeeds, and turns itself off after {remaining} more failures.',

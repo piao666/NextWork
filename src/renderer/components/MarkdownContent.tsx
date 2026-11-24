@@ -2,6 +2,7 @@ import 'katex/dist/katex.min.css';
 import 'katex/contrib/mhchem';
 
 import { FolderIcon } from '@heroicons/react/24/outline';
+import { ArtifactLocalFileHost, ArtifactPreviewProtocol } from '@shared/artifactPreview/constants';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
@@ -334,7 +335,13 @@ const safeDecodeURIComponent = (value: string): string => {
 const stripHashAndQuery = (value: string): string => value.split('#')[0].split('?')[0];
 
 const stripFileProtocol = (value: string): string => {
-  let cleaned = value.replace(/^(?:file|localfile):\/\//i, '');
+  const protocolMatch = value.match(/^(?:file|localfile):\/\//i);
+  let cleaned = protocolMatch ? value.slice(protocolMatch[0].length) : value;
+  // `localfile://local/C:/x` 的占位 host 要一起剥掉（见 ArtifactLocalFileHost）。
+  if (protocolMatch && /^localfile:/i.test(value)) {
+    cleaned = cleaned.replace(/^(?:local|localhost)\//i, '');
+  }
+  cleaned = safeDecodeURIComponent(cleaned);
   if (/^\/[A-Za-z]:/.test(cleaned)) {
     cleaned = cleaned.slice(1);
   }
@@ -394,13 +401,12 @@ const encodeLocalPathForUrl = (filePath: string): string => {
 const toLocalFileSrc = (filePath: string): string => {
   const normalized = stripFileProtocol(stripHashAndQuery(filePath.trim()));
   const encoded = encodeLocalPathForUrl(normalized);
-  if (/^[A-Za-z]:/.test(normalized)) {
-    return `localfile:///${encoded}`;
-  }
+  // 必须带 host，空 host 的 localfile:/// 在渲染进程里是 Invalid URL（见 ArtifactLocalFileHost）。
+  const host = ArtifactLocalFileHost.Placeholder;
   if (encoded.startsWith('/')) {
-    return `localfile://${encoded}`;
+    return `${ArtifactPreviewProtocol.LocalFile}://${host}${encoded}`;
   }
-  return `localfile:///${encoded}`;
+  return `${ArtifactPreviewProtocol.LocalFile}://${host}/${encoded}`;
 };
 
 const isRemoteOrInlineImageSrc = (src: string): boolean => {

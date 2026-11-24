@@ -419,8 +419,27 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.TranscriptOversized,
   /** 引擎 transcript 投影重建中（可自愈的瞬时态）。 */
   CoworkErrorI18nKey.TranscriptProjectionRebuilding,
-  /** 引擎插件世代更换导致这一轮被拒（配置同步 / 引擎重载触发）。 */
-  CoworkErrorI18nKey.RuntimeReloaded,
+  /**
+   * ⚠️ **不在这个集合里**：RuntimeReloaded「引擎重启把这一轮打断」。2026-11-24
+   * 用户拍板（诊断包 减肥食谱推荐 533ca878）：任务执行中退出应用 → 重开 → 点错误条
+   * 的「重试」→ 引擎还在重建 model runtime plugin（"prepared model runtime plugin
+   * generation was superseded"），重试轮 15s 后被打死、落 RuntimeReloaded。它留在
+   * 系统级集合里制造了与 CronRunInterruptedByRestart 移出前**一模一样**的连环问题：
+   * ① warning 不弹（用户拍板「应该调用 warning 组件」——它就是刚点重试那一轮的
+   * 当前执行报错，与 CronRunInterruptedByRestart 同族）；② activeError 为空 →
+   * suppressFailureActivity 为假 → 底部「任务执行失败」行照渲染，与消息流里的
+   * 系统卡片并排两条（用户原话「为啥展示俩文本报错的提示」）。移出后两条收敛与
+   * CronRunInterruptedByRestart 当年同款：最新 → 上抬 warning（suppressedMessageIds
+   * 收卡片 + suppressFailureActivity 收失败行），历史 → 消息流卡片。
+   *
+   * 注意与 EngineNotReady 等真·基础设施 key 的分工：那些是「引擎没起来」的系统
+   * 事件；RuntimeReloaded 是**已经把用户的一轮打死了的终局判词**，run 死了引擎
+   * 不会续跑它（CronRunStatus 结算为 terminal、CronJobService 判定无人接手自动
+   * 重试 —— main 日志原话「the run stays error until the user re-runs it or the
+   * next schedule cycle fires」，连「稍后会自动重试」那句文案在这条路上都不成立），
+   * 语义上属于终局型执行失败，不是引擎侧可自愈的瞬态。
+   */
+
   /**
    * ⚠️ **不在**这个集合里：CronRunInterruptedByRestart（应用重启打断了正在跑的
    * 任务轮）。2026-11-11 用户拍板（对着实录纠正）：任务**执行**被中断是当前执行

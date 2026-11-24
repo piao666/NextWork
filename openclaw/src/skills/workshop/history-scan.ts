@@ -37,7 +37,6 @@ import {
 import {
   collectSkillHistoryScanBatch,
   HISTORY_SCAN_MAX_SESSION_CHARS,
-  HISTORY_SCAN_MIN_MODEL_ITERATIONS,
   HISTORY_SCAN_SESSION_OVERHEAD_CHARS,
   readHistoryScanSession,
   type SkillHistoryScanBatchSession,
@@ -126,9 +125,9 @@ function toStoredState(params: {
   return {
     schema: "openclaw.skill-workshop.history-scan.v1",
     hasScanned: true,
-    // 写状态时生效的准入门槛值：启动时对不上（门槛改过 / 老状态没有）⇒ 丢游标
-    // 全量重扫一次。见 runSkillHistoryScanCore 头部与 history-scan-state.ts 注释。
-    admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
+    // 2026-11-24 深度门槛删除后 admissionGate 不再写入（机制随门槛一并移除，
+    // 见 history-scan-transcript.ts 头注释）。老状态里残留的字段在公开投影
+    // 解构处继续静默剥离，不触发重扫。
     reviewedSessions: (previous?.reviewedSessions ?? 0) + params.sessions.length,
     ideasFound: (previous?.ideasFound ?? 0) + params.ideasFound,
     hasMore,
@@ -163,30 +162,10 @@ async function runSkillHistoryScanCore(
   });
   const stateKey = historyScanStateKey(params.agentId, params.workspaceDir, storePath);
   let stored = store.lookup(stateKey);
-  // 2026-11-02（游标越过缺陷 B 的补偿面）：准入门槛变更后，被旧门槛刷掉的历史
-  // 会话已经死区化（`collectSkillHistoryScanBatch` 里被刷掉的候选照样推进游标、
-  // 永不回看），唯一安全的捞回方式是丢游标全量重扫。状态里的 `admissionGate`
-  // 与当前代码不一致 ⇒ 丢弃旧状态按首扫处理。老状态没有该字段（undefined）同样
-  // 触发——存量安装升级后自动补一次全量重扫。不改 `collectSkillHistoryScanBatch`
-  // 本体（挪 `considered.push` 会在「整批零过关」时游标永不推进，换一种死循环）。
-  // `hasScanned` 守卫：还没完成过任何扫描的空状态本来就无游标可丢，别误报。
-  // 用 register 强制覆写：registerIfAbsent 对已存在的旧状态是 no-op，重置不落盘。
-  if (
-    isStoredHistoryScanState(stored) &&
-    stored.hasScanned &&
-    stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS
-  ) {
-    log.info(
-      "skill history scan admission gate changed "
-        + `(${stored.admissionGate ?? "unset"} -> ${HISTORY_SCAN_MIN_MODEL_ITERATIONS}); `
-        + "resetting scan state for a full rescan",
-    );
-    stored = {
-      ...emptyHistoryScanResult(),
-      admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,
-    };
-    store.register(stateKey, stored);
-  }
+  // 2026-11-24 深度门槛删除（用户拍板，见 history-scan-transcript.ts 头注释）：
+  // 原「admissionGate 对不上就丢游标全量重扫」的补偿机制随之整段移除——门槛
+  // 常量已不存在，无值可比。老状态里残留的 admissionGate 字段成为死数据，
+  // 历史游标照常沿用，不触发任何重扫。
   if (stored === undefined) {
     store.registerIfAbsent(stateKey, emptyHistoryScanResult());
     stored = store.lookup(stateKey);

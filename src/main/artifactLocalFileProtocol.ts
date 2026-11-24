@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 
+import { ArtifactLocalFileHost } from '../shared/artifactPreview/constants';
+
 const LOCAL_FILE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -49,10 +51,14 @@ export function getLocalFileProtocolPath(requestUrl: string): string {
   const url = new URL(requestUrl);
   let filePath = safeDecodeURIComponent(url.pathname);
   filePath = stripMediaTokenPrefix(filePath);
-  if (process.platform === 'win32' && /^[A-Za-z]$/.test(url.host) && filePath.startsWith('/')) {
-    return `${url.host}:${filePath}`;
+  const host = url.host.toLowerCase();
+  // 渲染进程只能解析带 host 的 standard-scheme URL（见 ArtifactLocalFileHost），
+  // 这层把占位 host 剥掉再按平台还原真实路径。
+  const isPlaceholderHost = (ArtifactLocalFileHost.Aliases as readonly string[]).includes(host);
+  if (process.platform === 'win32' && /^[A-Za-z]$/.test(host) && filePath.startsWith('/')) {
+    return `${host}:${filePath}`;
   }
-  if (url.host && process.platform !== 'win32') {
+  if (host && !isPlaceholderHost && process.platform !== 'win32') {
     filePath = stripMediaTokenPrefix(`/${safeDecodeURIComponent(url.host)}${filePath}`);
   }
   if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(filePath)) {
