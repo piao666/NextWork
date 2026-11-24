@@ -976,9 +976,24 @@ export class KnowledgeAuditCoordinator {
         return 'version';
       }
       // 同主题、不同生效日期：后生效的一份替代前一份（如 A口径 / B口径）。
+      // 但不能只凭标题主题撞名 + 日期不同就判版本演进——两个无关项目
+      // （如都叫「项目计划」、都有「上线时间」但内容毫不相干）会因此被误报成
+      // 假版本演进。必须同时满足「同一份东西」的内容证据：
+      // 共享事实键（同主体+同属性）>= 2，或正文摘要相似度达到文档级阈值。
       const leftFrom = documentEffectiveDate(left.knowledge.claims);
       const rightFrom = documentEffectiveDate(right.knowledge.claims);
-      if (leftFrom && rightFrom && leftFrom !== rightFrom) return 'version';
+      if (leftFrom && rightFrom && leftFrom !== rightFrom) {
+        const sharedKeys = sharedClaimCount(left.knowledge.claims, right.knowledge.claims);
+        const contentSimilarity = documentSimilarity(
+          { summary: left.knowledge.summary, keywords: left.knowledge.keywords, claims: left.knowledge.claims },
+          { summary: right.knowledge.summary, keywords: right.knowledge.keywords, claims: right.knowledge.claims },
+        );
+        if (sharedKeys >= 2 || contentSimilarity >= DOCUMENT_SIMILARITY_THRESHOLD) return 'version';
+        // 同主题 + 日期不同，但内容不相似、也没有共享事实：这是两个无关项目
+        // 恰好撞了标题（如都叫「项目计划」、都写「上线时间」），不是同一份文档。
+        // 当作不同侧面跳过事实比较，避免误报成假版本演进或日期冲突。
+        return 'variant';
+      }
     }
 
     // 标题/事实覆盖已经能确认的详略关系。
