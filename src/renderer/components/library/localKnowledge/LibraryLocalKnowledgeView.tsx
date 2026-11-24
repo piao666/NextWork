@@ -185,7 +185,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const deferredQuery = useDeferredValue(query);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [removingIds, setRemovingIds] = useState<string[] | null>(null);
   const [deletingParseRow, setDeletingParseRow] = useState<KnowledgeDocRow | null>(null);
   const [movingIds, setMovingIds] = useState<string[] | null>(null);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
@@ -617,7 +617,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (api) void callDocClassify(() => api.revealDocument(docId)).then(report);
     },
     onMove: (docId) => setMovingIds([docId]),
-    onRemove: (docId) => setRemovingId(docId),
+    onRemove: (docId) => setRemovingIds([docId]),
     onAccept: (docId) => {
       const current = modelRef.current;
       const request = resolveSuggestionTarget(current, current.docById.get(docId)?.suggestion ?? null);
@@ -640,14 +640,18 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     onDeleteParse: (row) => setDeletingParseRow(row),
   }), [onOpenCloudDoc, rowActions, submitParse]);
 
-  // Removes the document from the knowledge base only: the copy and its folder entry go, the user's
-  // original file stays. The Tianwen copy is untouched here — deleting it is the explicit「删除解析」flow.
-  const confirmRemove = (): void => {
-    const docId = removingId;
-    setRemovingId(null);
-    if (!api || !docId) return;
-    void callDocClassify(() => api.removeDocument(docId)).then(report);
-  };
+  // Removes the documents from the knowledge base only: the copies and their folder entries go, the
+  // user's original files stay. The Tianwen copies are untouched here — deleting them is the
+  // explicit「删除解析」flow.
+  const confirmRemove = useCallback(async () => {
+    const docIds = removingIds;
+    setRemovingIds(null);
+    if (!api || !docIds || docIds.length === 0) return;
+    for (const docId of docIds) {
+      if (!report(await callDocClassify(() => api.removeDocument(docId)))) return;
+    }
+    setCheckedKeys(new Set());
+  }, [api, removingIds, report]);
 
   // 删除解析（已解析条目的自救口）：只删天问端文档与解析结果，本地记录与冲突检查记录保留。
   // 云端删除结果不做成败分支：删除成功、云端 404（早已删）或超时（清理可能已实际完成）
@@ -891,7 +895,8 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const movingDocs = (movingIds ?? [])
     .map((id) => model.docById.get(id))
     .filter((doc): doc is LocalKbDocument => doc !== undefined);
-  const removingDoc = removingId ? model.docById.get(removingId) : undefined;
+  // 单篇走文件名确认弹窗，多篇走数量确认弹窗（见下方 removingIds 的两个弹窗）。
+  const removingDoc = removingIds?.length === 1 ? model.docById.get(removingIds[0]) : undefined;
   const hasDocs = model.counts.documents > 0 || (embedded && cloud.cloudDocs.length > 0);
   const inUnparsed = docView.kind === KnowledgeDocViewKind.Unparsed;
 
@@ -907,6 +912,14 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
             className={BUTTON}
           >
             {t('localKbMoveTo')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRemovingIds(checkedRows.map((row) => row.local!.id))}
+            disabled={busy}
+            className={BUTTON}
+          >
+            {t('localKbRemoveMany')}
           </button>
           <button type="button" onClick={() => setCheckedKeys(new Set())} className={BUTTON}>
             {t('knowledgeDocClearSelection')}
@@ -1130,7 +1143,18 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
           message={tf('localKbRemoveConfirm', { name: removingDoc.name })}
           confirmLabel={t('localKbRemove')}
           destructive
-          onCancel={() => setRemovingId(null)}
+          onCancel={() => setRemovingIds(null)}
+          onConfirm={confirmRemove}
+        />
+      )}
+
+      {removingIds && removingIds.length > 1 && (
+        <LibraryShareConfirmDialog
+          title={t('localKbRemoveTitle')}
+          message={tf('localKbRemoveManyConfirm', { count: removingIds.length })}
+          confirmLabel={t('localKbRemove')}
+          destructive
+          onCancel={() => setRemovingIds(null)}
           onConfirm={confirmRemove}
         />
       )}
