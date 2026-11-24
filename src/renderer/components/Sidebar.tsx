@@ -292,7 +292,9 @@ const Sidebar: React.FC<SidebarProps> = ({
         await coworkService.loadSessions(agentId);
       }
       onShowCowork();
-      await coworkService.loadSession(session.id);
+      // 防抖入口：侧边栏连点时合并成最后一次切换，避免全量 getSession IPC
+      // 风暴把主进程冻死（2026-11-24 案）。
+      await coworkService.loadSessionDebounced(session.id);
     } finally {
       coworkService.finishSessionNavigation(session.id);
     }

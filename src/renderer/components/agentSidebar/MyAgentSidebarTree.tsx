@@ -147,7 +147,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       onShowCowork();
       // Clear subagent detail view so the main session detail is shown
       window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-      const session = await coworkService.loadSession(task.id);
+      // 防抖入口：连点任务树时合并成最后一次切换，避免全量 getSession IPC
+      // 风暴把主进程冻死（2026-11-24 案）。
+      const session = await coworkService.loadSessionDebounced(task.id);
       return session;
     } finally {
       coworkService.finishSessionNavigation(task.id);
@@ -211,7 +213,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           }
           onShowCowork();
           window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-          await coworkService.loadSession(session.id);
+          await coworkService.loadSessionDebounced(session.id);
         } finally {
           coworkService.finishSessionNavigation(session.id);
         }

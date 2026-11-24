@@ -258,6 +258,18 @@ class CoworkService {
   private openClawEngineListenerAttached = false;
   private latestLoadSessionsRequestId = 0;
   private latestLoadSessionRequestId = 0;
+  // —— 会话切换防抖（2026-11-24 卡死案）：侧边栏连点时每一下都会实打实发一次
+  // 全量 getSession IPC，90 秒连切 ~17 个会话后主进程被同步重活冻死 107~240s
+  // （TickWatchdog 日志可证）。leading+trailing 防抖：首击立即执行（不加迟滞），
+  // 窗口内的后续点击合并、只执行最后一次；中间调用方拿同一个最终结果结算。
+  private sessionNavigationDebounceMs = 250;
+  private sessionNavigationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private sessionNavigationLastFireAt = 0;
+  private sessionNavigationPending: {
+    sessionId: string;
+    options: { preserveLoadedRange?: boolean };
+  } | null = null;
+  private sessionNavigationWaiters: Array<(session: CoworkSession | null) => void> = [];
   private contextUsageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private contextUsageInFlightBySessionId = new Map<string, Promise<CoworkContextUsage | null>>();
   private contextUsageAutoSuppressedUntilBySessionId = new Map<string, number>();
@@ -2749,6 +2761,82 @@ class CoworkService {
     }
   }
 
+  /**
+   * 会话切换的防抖入口（给侧边栏点击/快捷键槽位用）。
+   *
+   * - leading：距上次执行超过窗口时，本次点击立即执行，不增加任何迟滞。
+   * - trailing：窗口内的后续点击被合并，窗口到期只执行**最后一次**请求；
+   *   被合并的调用方拿到与最终那次相同的结果（调用方只关心「导航完成」，
+   *   例如 handleShareTask 仅做非空判断，语义不受影响）。
+   * - 与 loadSession 自带的过期结果丢弃（latestLoadSessionRequestId）叠加：
+   *   trailing 那次 id 更大必然胜出，不会出现旧结果覆盖新会话。
+   */
+  loadSessionDebounced(
+    sessionId: string,
+    options: { preserveLoadedRange?: boolean } = {},
+  ): Promise<CoworkSession | null> {
+    const sinceLastFire = Date.now() - this.sessionNavigationLastFireAt;
+    if (!this.sessionNavigationDebounceTimer && sinceLastFire >= this.sessionNavigationDebounceMs) {
+      this.sessionNavigationLastFireAt = Date.now();
+      this.scheduleSessionNavigationTrailing();
+      this.logDiagnostic(
+        'debug',
+        `[SessionNavDebounce] leading fire for session ${sessionId}.`,
+      );
+      return this.loadSession(sessionId, options);
+    }
+
+    this.sessionNavigationPending = { sessionId, options };
+    this.scheduleSessionNavigationTrailing();
+    this.logDiagnostic(
+      'debug',
+      `[SessionNavDebounce] coalesced a rapid click on session ${sessionId}; deferring to trailing.`,
+    );
+    return new Promise<CoworkSession | null>((resolve) => {
+      this.sessionNavigationWaiters.push(resolve);
+    });
+  }
+
+  private scheduleSessionNavigationTrailing(): void {
+    if (this.sessionNavigationDebounceTimer) return;
+    const wait = Math.max(
+      0,
+      this.sessionNavigationDebounceMs - (Date.now() - this.sessionNavigationLastFireAt),
+    );
+    this.sessionNavigationDebounceTimer = setTimeout(() => {
+      this.sessionNavigationDebounceTimer = null;
+      const pending = this.sessionNavigationPending;
+      this.sessionNavigationPending = null;
+      const waiters = this.sessionNavigationWaiters;
+      this.sessionNavigationWaiters = [];
+      if (!pending) return;
+      // 只有 trailing 真正执行了请求才刷新冷却起点；空转（窗口内没有连点）
+      // 不刷，否则 leading 冷却会被拉长到「leading→空转trailing」两段窗口。
+      this.sessionNavigationLastFireAt = Date.now();
+      void this.loadSession(pending.sessionId, pending.options).then(
+        (session) => {
+          waiters.forEach((resolve) => resolve(session));
+        },
+        () => {
+          // loadSession 内部已捕获异常返回 null，这里只是兜底；结算 null 保证
+          // 被合并的调用方（如 handleShareTask 的非空判断）不会永远挂起。
+          waiters.forEach((resolve) => resolve(null));
+        },
+      );
+    }, wait);
+  }
+
+  private clearSessionNavigationDebounce(): void {
+    if (this.sessionNavigationDebounceTimer) {
+      clearTimeout(this.sessionNavigationDebounceTimer);
+      this.sessionNavigationDebounceTimer = null;
+    }
+    this.sessionNavigationPending = null;
+    const waiters = this.sessionNavigationWaiters;
+    this.sessionNavigationWaiters = [];
+    waiters.forEach((resolve) => resolve(null));
+  }
+
   async loadSessionMessageRailIndex(sessionId: string): Promise<CoworkMessageRailIndexItem[]> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSessionMessageRailIndex) return [];
@@ -3253,6 +3341,7 @@ class CoworkService {
   destroy(): void {
     this.clearNewUserWelcomeAnimation();
     this.cleanupListeners();
+    this.clearSessionNavigationDebounce();
     this.openClawStatusListeners.clear();
     this.initialized = false;
   }

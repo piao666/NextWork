@@ -185,6 +185,20 @@ export default defineConfig(({ command }) => ({
         },
         onstart() {},
       },
+      {
+        // 知识审计解析 worker（2026-11-24 冻死案）：把同步 XLSX/DOCX/HTML/CSV
+        // 解析搬离主进程 event loop。自包含入口：解析依赖全部内联进本产物，
+        // 运行时路径由 parseWorkerPool 按 dist-electron 布局探测。
+        entry: 'src/main/libs/knowledgeAudit/parseWorker.ts',
+        vite: {
+          build: {
+            sourcemap: true,
+            outDir: 'dist-electron',
+            minify: false,
+          },
+        },
+        onstart() {},
+      },
     ]),
     renderer(),
   ],

@@ -183,3 +183,93 @@ describe('coworkService.loadSession', () => {
     expect(store.getState().cowork.currentSession?.messages).toHaveLength(40);
   });
 });
+
+describe('coworkService.loadSessionDebounced', () => {
+  const withId = (session: CoworkSession, id: string): CoworkSession => ({ ...session, id });
+
+  // 单例服务会残留上一次的 leading 触发时间；每个用例把假时钟拨到更靠后的
+  // 单调时间点，保证「距上次触发 > 窗口」的 leading 前置条件成立。
+  let fakeEpoch = 1_000_000;
+  const startFakeClock = () => {
+    fakeEpoch += 100_000;
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeEpoch);
+  };
+
+  const stubSessionBridge = (sessionsByCall: CoworkSession[]) => {
+    let callIndex = 0;
+    const getSession = vi.fn(async (_sessionId: string) => {
+      const session = sessionsByCall[Math.min(callIndex, sessionsByCall.length - 1)];
+      callIndex += 1;
+      return { success: true, session };
+    });
+    vi.stubGlobal('window', {
+      electron: {
+        cowork: {
+          getSession,
+          remoteManaged: vi.fn(async () => ({ remoteManaged: false })),
+        },
+      },
+    });
+    return getSession;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test('first click fires immediately (leading edge, no added latency)', async () => {
+    startFakeClock();
+    const session = makeSession(makeMessages(2), 0, 2);
+    const getSession = stubSessionBridge([session]);
+
+    const pending = coworkService.loadSessionDebounced('session-1');
+    // leading：同步立即发出 IPC，不等窗口。
+    expect(getSession).toHaveBeenCalledTimes(1);
+
+    const result = await pending;
+    expect(result).toBe(session);
+    // 窗口内没有后续点击：空转 trailing 不应再发请求。
+    await vi.runAllTimersAsync();
+    expect(getSession).toHaveBeenCalledTimes(1);
+  });
+
+  test('rapid clicks within the window coalesce into the last session', async () => {
+    startFakeClock();
+    const base = makeSession(makeMessages(2), 0, 2);
+    const sessionA = withId(base, 'session-A');
+    const sessionC = withId(base, 'session-C');
+    const getSession = stubSessionBridge([sessionA, sessionC]);
+
+    const pA = coworkService.loadSessionDebounced('session-A'); // leading → A
+    const pB = coworkService.loadSessionDebounced('session-B'); // 合并
+    const pC = coworkService.loadSessionDebounced('session-C'); // 合并，只剩最后一次
+
+    await vi.advanceTimersByTimeAsync(300); // trailing 窗口到期，执行 C
+
+    expect(getSession).toHaveBeenCalledTimes(2); // A（leading）+ C（trailing），B 永不发出
+    expect(getSession.mock.calls.map((call) => call[0])).toEqual(['session-A', 'session-C']);
+    expect(await pA).toBe(sessionA); // leading 调用拿自己的真实结果（A 确实加载过）
+    expect(await pB).toBe(sessionC); // 被合并的调用方拿到最终结果
+    expect(await pC).toBe(sessionC);
+    expect(store.getState().cowork.currentSession?.id).toBe('session-C');
+  });
+
+  test('a click after the window fires immediately again (leading edge repeats)', async () => {
+    startFakeClock();
+    const base = makeSession(makeMessages(2), 0, 2);
+    const sessionA = withId(base, 'session-A');
+    const sessionB = withId(base, 'session-B');
+    const getSession = stubSessionBridge([sessionA, sessionB]);
+
+    const pA = coworkService.loadSessionDebounced('session-A');
+    await pA;
+    await vi.advanceTimersByTimeAsync(300); // 空转 trailing 到期，不刷新冷却
+
+    const pB = coworkService.loadSessionDebounced('session-B');
+    expect(getSession).toHaveBeenCalledTimes(2); // 立即 leading，不被并入 trailing
+    expect(await pB).toBe(sessionB);
+    await vi.runAllTimersAsync();
+    expect(getSession).toHaveBeenCalledTimes(2);
+  });
+});
