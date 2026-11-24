@@ -132,6 +132,27 @@ export class ModelKnowledgeExtractor implements KnowledgeExtractor {
       extractedAt: Date.now(),
     };
 
+    // 模型偶发返回合法 JSON 但 0 条事实（慢响应/空结果），不能把一篇有内容
+    // 的文档当成「无可比事实」。规则提取能补出事实时按 hybrid 合并，如实标注。
+    if (base.claims.length === 0) {
+      const ruleKnowledge = await this.fallback.extract({
+        document: request.document,
+        mode: Mode.Rules,
+      });
+      if (ruleKnowledge.claims.length > 0) {
+        console.warn(`${LOG_TAG} model returned no claims, using rule claims instead (mode "${mode}")`);
+        return {
+          ...base,
+          summary: base.summary || ruleKnowledge.summary,
+          keywords: base.keywords.length > 0 ? base.keywords : ruleKnowledge.keywords,
+          entities: base.entities.length > 0 ? base.entities : ruleKnowledge.entities,
+          claims: ruleKnowledge.claims,
+          extractionMode: Mode.Hybrid,
+          extractionConfidence: Math.max(base.extractionConfidence, ruleKnowledge.extractionConfidence),
+        };
+      }
+    }
+
     if (mode !== Mode.Hybrid) return base;
 
     // hybrid：规则与模型事实合并去重（规则在前，模型补召回），摘要/关键词/实体

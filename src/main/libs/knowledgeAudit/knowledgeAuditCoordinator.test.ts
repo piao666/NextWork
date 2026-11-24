@@ -108,6 +108,34 @@ describe('knowledgeAuditCoordinator', () => {
     expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(1);
   });
 
+  test('same-topic detail variants (精简版/详细版) do not surface conflicts', async () => {
+    const slim = writeFile(
+      'WorkBuddy上下文压缩机制 精简版.md',
+      '# WorkBuddy 上下文压缩机制 精简版\n\n压缩阈值：80%。\n\n单次压缩超时：60 秒。',
+    );
+    const detail = writeFile(
+      'WorkBuddy上下文压缩机制 详细版.md',
+      '# WorkBuddy 上下文压缩机制 详细版\n\n压缩阈值：75%。\n\n单次压缩超时：90 秒。',
+    );
+    const { batchId, jobIds } = await submitAndRun([slim, detail]);
+
+    expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(0);
+    for (const jobId of jobIds) {
+      expect(store.getJob(jobId)?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    }
+  });
+
+  test('detail variants are recognized by title even when file names are unrelated', async () => {
+    const slim = writeFile('a.md', '# WorkBuddy 上下文压缩机制 精简版\n\n压缩阈值：80%。');
+    const detail = writeFile('b.md', '# WorkBuddy 上下文压缩机制 详细版\n\n压缩阈值：75%。');
+    const { batchId, jobIds } = await submitAndRun([slim, detail]);
+
+    expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(0);
+    for (const jobId of jobIds) {
+      expect(store.getJob(jobId)?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    }
+  });
+
   test('resubmitting an unchanged path is silently skipped without a new job', async () => {
     const filePath = writeFile('stable.md', '# 规范\n\n接口超时时间为60秒。');
     const first = await submitAndRun([filePath]);
@@ -625,7 +653,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
           claims: [
             {
               claimId: 'claim',
-              subject: '接口',
+              subject: '订单查询接口',
               predicate: '超时时间',
               value: Number(request.document.fileName.match(/\d+/)?.[0] ?? 0),
               unit: '秒',

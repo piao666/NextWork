@@ -24,6 +24,7 @@ import {
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
   type KnowledgeAuditSubmitBatchResponse,
+  KnowledgeClaimStatusSignal,
   type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
   type KnowledgeResetCloudBindingRequest,
@@ -53,7 +54,15 @@ import {
   type TianwenUploadResult,
 } from '../../../shared/tianwen/constants';
 import { type LocalKbService,normalizeSourcePath } from '../docClassify/localKbService';
+import {
+  documentEffectiveDate,
+  hasVersionSignal,
+  isClaimDetailVariant,
+  sharedClaimCount,
+  sharedClaimKeyRatio,
+} from './claimSemantics';
 import { mapLimit } from './concurrency';
+import { DOCUMENT_SIMILARITY_THRESHOLD, documentSimilarity } from './documentSimilarity';
 import type { KnowledgeAuditModelClient, ModelJudgeInput, ModelJudgeVerdict } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
@@ -65,7 +74,18 @@ import {
 import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
 import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
-import { type CandidateClaimPair, type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
+import {
+  type CandidateClaimPair,
+  type DocumentFamilyKind,
+  documentFamilyKind,
+  documentTitleFamilyKind,
+  type KnowledgeDocRef,
+  matchCandidateClaimPairs,
+  normalizeDocumentTopic,
+  normalizeFileNameForRelation,
+  titleQualifierMatchesScope,
+  titleQualifierVariant,
+} from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 // ---------------------------------------------------------------------------
@@ -226,6 +246,19 @@ const toEvidenceViews = (claim: LocalKnowledgeClaim): KnowledgeEvidenceView[] =>
     tableName: ev.tableName,
     cellRange: ev.cellRange,
   }));
+
+/** 版本演进卡片优先展示「替代/更新」声明所在的原文，其次退回第一条事实。 */
+const preferredEvidenceClaim = (claims: LocalKnowledgeClaim[]): LocalKnowledgeClaim | undefined =>
+  claims.find((claim) => claim.status === KnowledgeClaimStatusSignal.VersionSignal) ?? claims[0];
+
+/** 解析结果里的标题（解析失败时 undefined）。 */
+const parsedTitleOf = (
+  parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+  jobId: string,
+): string | undefined => {
+  const result = parsed.get(jobId);
+  return result && result.ok ? result.document.title : undefined;
+};
 
 /** 组装模型裁决输入（§10.4：只发候选事实和证据片段，不发整篇文档）。 */
 const toModelJudgeSide = (side: {
@@ -878,7 +911,7 @@ export class KnowledgeAuditCoordinator {
       // 阶段 2：批次全部解析完成后再比较（§6.1）。比较/入库的任何异常都不允许
       // 让整批中断或让任务永久卡在「检测中」：出错按「无冲突」放开（fail-open）。
       try {
-        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
+        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId, parsed);
       } catch (error) {
         console.error(`[KnowledgeAudit] comparison phase aborted; releasing batch as no-conflict: ${batchId}`, error);
       }
@@ -917,6 +950,71 @@ export class KnowledgeAuditCoordinator {
     return this.isJobInvalidated(jobId) || (pair.right.isHistory
       ? !this.deps.store.hasHistoryDocument(pair.right.fileId, ownerScope)
       : this.isJobInvalidated(pair.right.fileId));
+  }
+
+  /**
+   * 文档级版本族判断（与事实是否配对无关）：
+   * 1. 文件名/标题带版本号（v1/v2、第 N 版）→ version；
+   * 2. 标题主题相同，且任一侧正文有明确版本信号（替代/更新/延期）或不同生效日期 → version；
+   * 3. 标题只差一个短限定词（精简/详细、北京/上海、摘要/全文）→ variant；
+   * 4. 一篇的事实集合是另一篇的真子集（详略不同，且没有同属性矛盾）→ variant。
+   *
+   * 第 3/4 条不枚举具体词：短限定词用公共前后缀比例判断，详略关系用事实覆盖判断。
+   */
+  private documentFamilyForPair(left: KnowledgeDocRef, right: KnowledgeDocRef): DocumentFamilyKind | null {
+    const fileFamily = documentFamilyKind(
+      normalizeFileNameForRelation(left.fileName),
+      normalizeFileNameForRelation(right.fileName),
+    );
+    if (fileFamily) return fileFamily;
+    const titleFamily = documentTitleFamilyKind(left.title, right.title);
+    if (titleFamily) return titleFamily;
+    const leftTopic = normalizeDocumentTopic(left.title);
+    const rightTopic = normalizeDocumentTopic(right.title);
+    if (leftTopic && leftTopic === rightTopic) {
+      if (hasVersionSignal(left.knowledge.claims) || hasVersionSignal(right.knowledge.claims)) {
+        return 'version';
+      }
+      // 同主题、不同生效日期：后生效的一份替代前一份（如 A口径 / B口径）。
+      const leftFrom = documentEffectiveDate(left.knowledge.claims);
+      const rightFrom = documentEffectiveDate(right.knowledge.claims);
+      if (leftFrom && rightFrom && leftFrom !== rightFrom) return 'version';
+    }
+
+    // 标题/事实覆盖已经能确认的详略关系。
+    if (isClaimDetailVariant(left.knowledge.claims, right.knowledge.claims)) return 'variant';
+
+    // 文档级相似度：用摘要 + 关键词 + 事实做本地表示，判断两篇是不是在讲同一份东西。
+    const similarity = documentSimilarity(
+      {
+        summary: left.knowledge.summary,
+        keywords: left.knowledge.keywords,
+        claims: left.knowledge.claims,
+      },
+      {
+        summary: right.knowledge.summary,
+        keywords: right.knowledge.keywords,
+        claims: right.knowledge.claims,
+      },
+    );
+    const sameDocument = similarity >= DOCUMENT_SIMILARITY_THRESHOLD
+      || titleQualifierVariant(left.title, right.title);
+    if (!sameDocument) return null;
+
+    // 标题差异对应适用范围（生产版/北京版）时，仍按事实比较，不能当详略跳过。
+    if (titleQualifierMatchesScope(left.title, right.title, left.knowledge.claims, right.knowledge.claims)) {
+      return null;
+    }
+
+    // 共享事实键比例低 = 两篇在讲同一主题的不同侧面/不同详细程度；
+    // 比例高 = 同一份文档的不同取值，交给事实级裁决（真实冲突或 same_fact）。
+    // 事实太少（<4 条共享）时比率没有统计意义，只信标题/事实覆盖这类明确信号。
+    const sharedCount = sharedClaimCount(left.knowledge.claims, right.knowledge.claims);
+    if (sharedCount < 4) {
+      return titleQualifierVariant(left.title, right.title) ? 'variant' : null;
+    }
+    if (sharedClaimKeyRatio(left.knowledge.claims, right.knowledge.claims) < 0.6) return 'variant';
+    return null;
   }
 
   private async runParsingPhases(
@@ -1028,6 +1126,7 @@ export class KnowledgeAuditCoordinator {
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
     fileHashByJobId: Map<string, string>,
+    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
   ): Promise<void> {
     const store = this.deps.store;
     const ownerScope = this.deps.getOwnerScope();
@@ -1048,6 +1147,7 @@ export class KnowledgeAuditCoordinator {
           fileId: other.jobId,
           fileName: other.fileName,
           filePath: other.filePath,
+          title: parsedTitleOf(parsed, other.jobId),
           keywords: knowledgeByJob.get(other.jobId)?.keywords ?? [],
           knowledge: knowledgeByJob.get(other.jobId)!,
           isHistory: false,
@@ -1071,6 +1171,7 @@ export class KnowledgeAuditCoordinator {
             fileId: doc.fileId,
             fileName: doc.fileName,
             filePath: doc.filePath,
+            title: doc.title,
             keywords: doc.knowledge.keywords,
             knowledge: doc.knowledge,
             isHistory: true,
@@ -1142,19 +1243,59 @@ export class KnowledgeAuditCoordinator {
         });
       }
 
-      const matchResult = matchCandidateClaimPairs(
-        {
-          fileId: job.jobId,
-          fileName: job.fileName,
-          filePath: job.filePath,
-          keywords: knowledge.keywords,
-          knowledge,
-          isHistory: false,
+      const leftDoc: KnowledgeDocRef = {
+        fileId: job.jobId,
+        fileName: job.fileName,
+        filePath: job.filePath,
+        title: parsedTitleOf(parsed, job.jobId),
+        keywords: knowledge.keywords,
+        knowledge,
+        isHistory: false,
+        jobId: job.jobId,
+        fileHash: leftFileHash,
+      };
+
+      // —— 文档级版本族收口（先于事实级比较）——
+      // 同一份逻辑文档的「版本号」或「详细程度变体」不按事实逐条报冲突：
+      // - version：整对只出一条 supersedes，不展开每条事实差异；
+      // - variant：同一主题的不同详细程度（精简版/详细版），不构成冲突。
+      const comparableDocs: KnowledgeDocRef[] = [];
+      for (const other of representatives) {
+        const family = this.documentFamilyForPair(leftDoc, other);
+        if (!family) {
+          comparableDocs.push(other);
+          continue;
+        }
+        if (family !== 'version') continue;
+        const sameContent = Boolean(leftFileHash && other.fileHash && leftFileHash === other.fileHash);
+        if (sameContent) continue; // 内容相同的一对交给 duplicate 关系。
+        const leftClaim = preferredEvidenceClaim(knowledge.claims);
+        const rightClaim = preferredEvidenceClaim(other.knowledge.claims);
+        store.saveRelation({
+          relationId: `rel-ver-${[job.jobId, other.fileId].sort().join('::')}`,
+          ownerScope,
+          tenantId: job.tenantId,
+          knowledgeBaseId: job.knowledgeBaseId,
+          batchId,
           jobId: job.jobId,
-          fileHash: leftFileHash,
-        },
-        representatives,
-      );
+          leftFileId: job.jobId,
+          rightFileId: other.fileId,
+          rightIsHistory: other.isHistory,
+          rightFileName: other.fileName,
+          relationType: KnowledgeRelationType.Supersedes,
+          confidence: 0.85,
+          subject: '文档版本',
+          predicate: '文档版本',
+          scopeOverlap: true,
+          timeOverlap: 'yes',
+          reason: '同一文档的不同版本，按版本演进处理（每个文档对只提示一次）',
+          recommendation: 'suggest_supersedes',
+          leftEvidence: leftClaim ? toEvidenceViews(leftClaim) : [],
+          rightEvidence: rightClaim ? toEvidenceViews(rightClaim) : [],
+        });
+      }
+
+      const matchResult = matchCandidateClaimPairs(leftDoc, comparableDocs);
       const candidates = matchResult.pairs;
       if (matchResult.truncated) {
         store.updateJob(job.jobId, { detectionTruncated: true });
@@ -1191,10 +1332,15 @@ export class KnowledgeAuditCoordinator {
           this.deps.modelClient !== null
           && this.deps.modelClient !== undefined
           && modelJudged < KNOWLEDGE_AUDIT_CANDIDATE_BUDGETS.maxModelJudgmentsPerBatch
-          && (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+          && (
+            // 「仅记录、不判定冲突」的 uncertain（版本号差异等）不咨询模型，
+            // 避免模型把它升级成阻断冲突。
+            (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+              && ruleVerdict.recommendation !== 'none')
             || (ruleVerdict.confidence
               >= KNOWLEDGE_AUDIT_CONFIDENCE.possibleThreshold
-              && ruleVerdict.confidence < KNOWLEDGE_AUDIT_CONFIDENCE.highThreshold));
+              && ruleVerdict.confidence < KNOWLEDGE_AUDIT_CONFIDENCE.highThreshold)
+          );
         if (needsModel) modelJudged += 1;
         planned.push({
           pair,
@@ -1230,21 +1376,25 @@ export class KnowledgeAuditCoordinator {
         let verdict = ruleVerdict;
         if (modelInput && modelVerdict) {
           // §8.3 兜底不可绕过：缺双边证据时模型结论不得为 contradicts/supersedes。
+          // 同理，规则已判定「范围不重叠 / 取值不可比」时，不允许模型把差异升级成冲突。
           const lacksEvidence = !ruleVerdict.evidenceBothSides;
           const modelAssertsBlocking =
             modelVerdict.relationType === KnowledgeRelationType.Contradicts
             || modelVerdict.relationType === KnowledgeRelationType.Supersedes;
-          verdict = {
-            ...ruleVerdict,
-            relationType: lacksEvidence && modelAssertsBlocking
-              ? KnowledgeRelationType.Uncertain
-              : modelVerdict.relationType,
-            confidence: modelVerdict.confidence,
-            scopeOverlap: modelVerdict.scopeOverlap,
-            timeOverlap: modelVerdict.timeOverlap,
-            reason: modelVerdict.reason,
-            recommendation: modelVerdict.recommendation,
-          };
+          const ruleAllowsBlocking = ruleVerdict.scopeOverlap
+            && (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+              || ruleVerdict.relationType === KnowledgeRelationType.Contradicts);
+          verdict = modelAssertsBlocking && (lacksEvidence || !ruleAllowsBlocking)
+            ? ruleVerdict
+            : {
+              ...ruleVerdict,
+              relationType: modelVerdict.relationType,
+              confidence: modelVerdict.confidence,
+              scopeOverlap: modelVerdict.scopeOverlap,
+              timeOverlap: modelVerdict.timeOverlap,
+              reason: modelVerdict.reason,
+              recommendation: modelVerdict.recommendation,
+            };
         }
         // 模型 null（不可用/超时/非 JSON）→ 保留规则结果（§18 降级）。
 

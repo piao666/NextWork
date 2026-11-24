@@ -235,7 +235,7 @@ describe('knowledgeAuditE2E — 手测语料固化', () => {
     expect(relations[0].confidence).toBeGreaterThanOrEqual(0.9);
   });
 
-  test('G8 日期冲突：15 vs 16 → contradicts', async () => {
+  test('G8 计划更新：15 vs 16 → supersedes（更新稿取代旧稿，不再按日期冲突报错）', async () => {
     const { batchId } = await submit(harness, [
       corpus('15-launch-dec1.md'),
       corpus('16-launch-dec15.md'),
@@ -243,7 +243,7 @@ describe('knowledgeAuditE2E — 手测语料固化', () => {
 
     const relations = harness.store.listRelations({ ownerScope: 'user-e2e', batchId });
     expect(relations).toHaveLength(1);
-    expect(relations[0].relationType).toBe(KnowledgeRelationType.Contradicts);
+    expect(relations[0].relationType).toBe(KnowledgeRelationType.Supersedes);
   });
 
   test('G2+G7 跨组：04 与 13 主体归一化缺口实录（subject 精确匹配失配）', async () => {
