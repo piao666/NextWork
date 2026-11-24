@@ -365,6 +365,9 @@ interface CoworkTempStorageCleanResult {
 }
 
 interface CoworkUserMemoryEntry {
+  revision?: string;
+  entryRef?: number;
+  duplicate?: boolean;
   id: string;
   text: string;
   section?: string;
@@ -372,11 +375,6 @@ interface CoworkUserMemoryEntry {
 
 interface CoworkMemoryStats {
   total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 interface CoworkPermissionRequest {
@@ -1555,20 +1553,23 @@ interface IElectronAPI {
       query?: string;
       limit?: number;
       offset?: number;
-    }) => Promise<{ success: boolean; entries?: CoworkUserMemoryEntry[]; error?: string }>;
+    }) => Promise<{ success: boolean; entries?: CoworkUserMemoryEntry[]; code?: string; error?: string }>;
     createMemoryEntry: (input: {
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; code?: string; error?: string }>;
     updateMemoryEntry: (input: {
+      revision?: string;
+      entryRef?: number;
       id: string;
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
-    deleteMemoryEntry: (input: { id: string }) => Promise<{ success: boolean; error?: string }>;
-    getMemoryStats: () => Promise<{ success: boolean; stats?: CoworkMemoryStats; error?: string }>;
-    readMemoryFileRaw: () => Promise<{ success: boolean; content?: string; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; code?: string; error?: string }>;
+    deleteMemoryEntry: (input: { id: string; revision?: string; entryRef?: number }) => Promise<{ success: boolean; code?: string; error?: string }>;
+    getMemoryStats: () => Promise<{ success: boolean; stats?: CoworkMemoryStats; code?: string; error?: string }>;
+    readMemoryFileRaw: () => Promise<{ success: boolean; content?: string; revision?: string; code?: string; error?: string }>;
     writeMemoryFileRaw: (input: {
+      revision: string;
       content: string;
-    }) => Promise<{ success: boolean; error?: string }>;
+    }) => Promise<{ success: boolean; code?: string; error?: string }>;
     readBootstrapFile: (
       filename: string,
       options?: { agentId?: string },

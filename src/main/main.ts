@@ -544,6 +544,8 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
+import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -590,19 +592,12 @@ import {
   resolveCoworkSessionIdByOpenClawSessionKey,
 } from './libs/openclawLocalSessionResolver';
 import {
-  addMemoryEntry,
-  deleteMemoryEntry,
   ensureDefaultIdentity,
   getMainAgentWorkspacePath,
   migrateSqliteToMemoryMd,
   readBootstrapFile,
-  readMemoryEntries,
-  readMemoryFileRaw,
   resolveMemoryFilePath,
-  searchMemoryEntries,
-  updateMemoryEntry,
   writeBootstrapFile,
-  writeMemoryFileRaw,
 } from './libs/openclawMemoryFile';
 import {
   collectReferencedEnvVarNames,
@@ -2785,7 +2780,11 @@ let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let openClawStatusForwarderBound = false;
 let coworkRuntimeForwarderBound = false;
-let memoryMigrationDone = false;
+const memoryService = createMemoryService({
+  getStateDir: () => getOpenClawEngineManager().getStateDir(),
+  isEnabled: () => getCoworkStore().getConfig().memoryEnabled !== false,
+  authorize: request => authorizeDesktopMemoryWrite(getStore().getDatabase(), getCurrentOwnerAccountKey(), request),
+});
 let preventSleepBlockerId: number | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 
@@ -3658,6 +3657,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
       getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
       getWidgetRenderCallbackUrl: () => getMcpRuntime().getWidgetRenderCallbackUrl(),
+      getMemoryWriteCallbackUrl: () => getMcpRuntime().getMemoryWriteCallbackUrl(),
       getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
@@ -5753,6 +5753,7 @@ const startAskUserServer = async (): Promise<void> => {
       request => officeEditing.callTool(editor.id, request.tool, request.args),
     );
   }
+  runtime.setMemoryWriteHandler(async request => memoryService.writeFromAgent(request));
 };
 
 /**
@@ -16244,184 +16245,21 @@ if (sessionAgentId !== 'main') {
     }
   });
 
-  ipcMain.handle(
-    'cowork:memory:listEntries',
-    async (
-      _event,
-      input: {
-        query?: string;
-        status?: 'created' | 'stale' | 'deleted' | 'all';
-        includeDeleted?: boolean;
-        limit?: number;
-        offset?: number;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-
-        // Lazy migration: SQLite → MEMORY.md (one-time, cached in memory)
-        if (!memoryMigrationDone) {
-          migrateSqliteToMemoryMd(filePath, {
-            isMigrationDone: () =>
-              getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
-            markMigrationDone: () => {
-              getStore().set('openclawMemory.migration.v1.completed', '1');
-              memoryMigrationDone = true;
-            },
-            getActiveMemoryTexts: () => {
-              return getCoworkStore()
-                .listUserMemories({ status: 'all', includeDeleted: false, limit: 200 })
-                .map(m => m.text);
-            },
-          });
-          // Even if migration found nothing, skip future checks this session
-          memoryMigrationDone = true;
+  registerMemoryIpcHandlers(ipcMain, memoryService, () => {
+    const filePath = resolveMemoryFilePath(getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()));
+    migrateSqliteToMemoryMd(filePath, {
+      isMigrationDone: () => getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
+      markMigrationDone: () => getStore().set('openclawMemory.migration.v1.completed', '1'),
+      getActiveMemoryTexts: () => {
+        const texts: string[] = [];
+        for (let offset = 0; ; offset += 200) {
+          const entries = getCoworkStore().listUserMemories({ status: 'all', includeDeleted: false, limit: 200, offset });
+          texts.push(...entries.map(entry => entry.text));
+          if (entries.length < 200) break;
         }
-
-        const query = input?.query?.trim() || '';
-        const entries = query ? searchMemoryEntries(filePath, query) : readMemoryEntries(filePath);
-        return { success: true, entries };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to list memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:createEntry',
-    async (
-      _event,
-      input: {
-        text: string;
-        confidence?: number;
-        isExplicit?: boolean;
+        return texts;
       },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const entry = addMemoryEntry(filePath, input.text);
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to create memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:updateEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-        text?: string;
-        confidence?: number;
-        status?: 'created' | 'stale' | 'deleted';
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        if (!input.text) {
-          return { success: false, error: 'Memory text is required' };
-        }
-        const entry = updateMemoryEntry(filePath, input.id, input.text);
-        if (!entry) {
-          return { success: false, error: 'Memory entry not found' };
-        }
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to update memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:deleteEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const success = deleteMemoryEntry(filePath, input.id);
-        return success ? { success: true } : { success: false, error: 'Memory entry not found' };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(CoworkIpcChannel.MemoryReadRaw, async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      return { success: true, content: readMemoryFileRaw(filePath) };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to read memory file',
-      };
-    }
-  });
-  ipcMain.handle(CoworkIpcChannel.MemoryWriteRaw, async (_event, input: { content: string }) => {
-    try {
-      if (typeof input?.content !== 'string') {
-        return { success: false, error: 'Memory content is required' };
-      }
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      writeMemoryFileRaw(filePath, input.content);
-      return { success: true };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to write memory file',
-      };
-    }
-  });
-  ipcMain.handle('cowork:memory:getStats', async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      const entries = readMemoryEntries(filePath);
-      return {
-        success: true,
-        stats: {
-          total: entries.length,
-          created: entries.length,
-          stale: 0,
-          deleted: 0,
-          explicit: entries.length,
-          implicit: 0,
-        },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get memory stats',
-      };
-    }
+    });
   });
   // ── Dreaming content display ──────────────────────────────────────────
   ipcMain.handle('cowork:dreaming:status', async () => {

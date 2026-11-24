@@ -17,6 +17,7 @@ export const OpenClawConfigImpactReason = {
   CoworkRuntimeConfig: 'cowork.runtime',
   CoworkOpenClawConfig: 'cowork.openclaw',
   CoworkDreamingConfig: 'cowork.dreaming',
+  CoworkMemoryConfig: 'cowork.memory',
   ImConfig: 'im.config',
   /**
    * IM 配置里只有「渠道显示名」变了（例如给钉钉机器人改名）。这类变更要写进
@@ -210,6 +211,7 @@ export const removeImpactDecisionReasons = (
     if (
       reason === OpenClawConfigImpactReason.AppUseSystemProxy
       || reason === OpenClawConfigImpactReason.AppProviderSecret
+      || reason === OpenClawConfigImpactReason.CoworkMemoryConfig
       || reason === OpenClawConfigImpactReason.CoworkDreamingConfig
       || reason === OpenClawConfigImpactReason.ImConfig
       || reason === OpenClawConfigImpactReason.ImForceRestart
@@ -329,6 +331,9 @@ export const classifyCoworkConfigChange = (
     }
   }
 
+  if (changed(previous.memoryEnabled !== false, next.memoryEnabled !== false)) {
+    decisions.push(decision(OpenClawConfigImpact.Restart, OpenClawConfigImpactReason.CoworkMemoryConfig));
+  }
   for (const field of COWORK_RESTART_FIELDS) {
     if (changed(previous[field], next[field])) {
       decisions.push(decision(OpenClawConfigImpact.Restart, OpenClawConfigImpactReason.CoworkDreamingConfig));

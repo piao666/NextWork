@@ -7,6 +7,10 @@
 import crypto from 'crypto';
 import http from 'http';
 
+import { MemoryErrorCode, MemoryWrite, type MemoryWriteRequest, type MemoryWriteResponse } from '../../shared/memory/constants';
+import { MemoryFileError } from './memoryFileAtomic';
+export type { MemoryWriteRequest, MemoryWriteResponse } from '../../shared/memory/constants';
+
 import {
   listenWithLoopbackPortCandidates,
   LOOPBACK_FIXED_PORT_BASES,
@@ -142,6 +146,8 @@ export class McpBridgeServer {
     | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
     | null = null;
 
+  private onMemoryWriteCallback: ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>) | null = null;
+
   constructor(secret: string) {
     this.secret = secret;
     log('INFO', `McpBridgeServer created, secret prefix="${secret.slice(0, 8)}…"`);
@@ -149,6 +155,14 @@ export class McpBridgeServer {
 
   get port(): number | null {
     return this._port;
+  }
+
+  get memoryWriteCallbackUrl(): string | null {
+    return this._port ? 'http://127.0.0.1:' + this._port + MemoryWrite.BridgePath : null;
+  }
+
+  onMemoryWrite(callback: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>): void {
+    this.onMemoryWriteCallback = callback;
   }
 
   get askUserCallbackUrl(): string | null {
@@ -359,6 +373,11 @@ export class McpBridgeServer {
       log('WARN', `Auth rejected for ${req.url}: header=${authHeader ? 'present-but-mismatch' : 'missing'}`);
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+
+    if (req.url === MemoryWrite.BridgePath) {
+      await this.handleMemoryWrite(req, res);
       return;
     }
 
@@ -695,12 +714,60 @@ export class McpBridgeServer {
     }
   }
 
-  private readBody(req: http.IncomingMessage): Promise<string> {
+  private async handleMemoryWrite(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let dispatching = false;
+    try {
+      const body = await this.readBody(req, MemoryWrite.MaxTextBytes * 8, 10_000);
+      const input = JSON.parse(body) as Partial<MemoryWriteRequest> | null;
+      if (!input || typeof input.text !== 'string' || !input.text.trim()
+        || typeof input.agentId !== 'string' || !input.agentId.trim()
+        || typeof input.sessionKey !== 'string' || !input.sessionKey.trim()) {
+        throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Text and trusted session identity are required.');
+      }
+      if (!this.onMemoryWriteCallback) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, code: MemoryErrorCode.Unavailable, error: 'Memory service is unavailable.' }));
+        return;
+      }
+      dispatching = true;
+      const result = await this.onMemoryWriteCallback({ text: input.text, agentId: input.agentId, sessionKey: input.sessionKey });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (error) {
+      const code = error instanceof MemoryFileError ? error.code : dispatching ? MemoryErrorCode.Io : MemoryErrorCode.InvalidInput;
+      if (dispatching) console.error('[MemoryBridge] Write handler failed.', error);
+      res.writeHead(dispatching ? 500 : code === MemoryErrorCode.TooLarge ? 413 : 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code, error: dispatching ? 'Memory write failed.' : 'Invalid memory write request.' }));
+    }
+  }
+
+  private readBody(req: http.IncomingMessage, maxBytes = Infinity, timeoutMs?: number): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', reject);
+      let bytes = 0;
+      let failed = false;
+      const fail = (error: Error) => {
+        failed = true;
+        chunks.length = 0;
+        if (timer) clearTimeout(timer);
+        reject(error);
+      };
+      const timer = timeoutMs ? setTimeout(() => fail(new Error('Request body timeout.')), timeoutMs) : undefined;
+      req.on('data', (chunk: Buffer) => {
+        if (failed) return;
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          fail(new MemoryFileError(MemoryErrorCode.TooLarge, 'Request body is too large.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (timer) clearTimeout(timer);
+        if (!failed) resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+      req.on('error', fail);
+      req.on('aborted', () => fail(new Error('Request aborted.')));
     });
   }
 }

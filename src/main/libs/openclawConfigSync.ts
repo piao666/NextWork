@@ -26,6 +26,7 @@ import {
 } from '../../shared/browserWebAccess/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
+import { MemoryWrite } from '../../shared/memory/constants';
 import { OFFICE_EDITORS } from '../../shared/office/editors';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyLimit } from '../../shared/openclawTranscript/constants';
@@ -176,6 +177,7 @@ export const OPENCLAW_HEARTBEAT_EVERY_ENABLED = '1h';
 export const OPENCLAW_HEARTBEAT_EVERY_DISABLED = '0m';
 const DINGTALK_OPENCLAW_CHANNEL = 'dingtalk-connector';
 const OPENCLAW_MEMORY_CORE_PLUGIN_ID = 'memory-core';
+const OPENCLAW_MEMORY_DISABLED_SLOT = 'none';
 const OPENCLAW_MODEL_COMPAT_PLUGIN_ID = 'lobsterai-model-compat';
 
 const asConfigRecord = (value: unknown): Record<string, unknown> | undefined => (
@@ -1155,10 +1157,11 @@ const _MANAGED_MEMORY_POLICY_PROMPT = [
   '',
   '**Write before you confirm.** When the user expresses any intent to persist information',
   '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
-  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
-  'memory file BEFORE replying that you have remembered it.',
+  '"from now on", or similar — use `memory_write` for durable facts, or `write` for a daily',
+  'note BEFORE confirming it was saved. Never edit root MEMORY.md with file tools or shell.',
   '',
-  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
+  '- Use `memory_write` for durable facts. If unavailable, disabled or denied, do not bypass it; explain that nothing was saved.',
+  '- Use ordinary file tools only for `memory/YYYY-MM-DD.md` daily notes, not root `MEMORY.md`.',
   '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
   '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
   '- "Mental notes" do not survive session restarts. Files do.',
@@ -1182,7 +1185,7 @@ const _MANAGED_MEMORY_POLICY_PROMPT = [
   '',
   '- One memory = one top-level bullet. Put related details on indented child',
   '  bullets inside the same block, never as separate top-level bullets.',
-  '- Group related memories under `## <topic>` headings.',
+  '- Root MEMORY.md updates, deletion and organization belong in the manual Settings editor.',
   '- Do not split a single fact across multiple top-level bullets.',
 ].join('\n');
 
@@ -2873,6 +2876,7 @@ type OpenClawConfigSyncDeps = {
   getMediaCallbackUrl?: () => string | null;
   getWebSearchCallbackUrl?: () => string | null;
   getWidgetRenderCallbackUrl?: () => string | null;
+  getMemoryWriteCallbackUrl?: () => string | null;
   getBrowserCallbackUrl?: () => string | null;
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2909,6 +2913,7 @@ export class OpenClawConfigSync {
   private readonly getMediaCallbackUrl?: () => string | null;
   private readonly getWebSearchCallbackUrl?: () => string | null;
   private readonly getWidgetRenderCallbackUrl?: () => string | null;
+  private readonly getMemoryWriteCallbackUrl?: () => string | null;
   private readonly getBrowserCallbackUrl?: () => string | null;
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2945,6 +2950,7 @@ export class OpenClawConfigSync {
     this.getMediaCallbackUrl = deps.getMediaCallbackUrl;
     this.getWebSearchCallbackUrl = deps.getWebSearchCallbackUrl;
     this.getWidgetRenderCallbackUrl = deps.getWidgetRenderCallbackUrl;
+    this.getMemoryWriteCallbackUrl = deps.getMemoryWriteCallbackUrl;
     this.getBrowserCallbackUrl = deps.getBrowserCallbackUrl;
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
@@ -3554,6 +3560,7 @@ export class OpenClawConfigSync {
     const taskWorkingDirectory = mainAgentWorkingDirectory || (coworkConfig.workingDirectory || '').trim();
     ensureDir(mainWorkspacePath);
 
+    const hasMemoryWritePlugin = isBundledPluginAvailable(MemoryWrite.PluginId);
     const hasAskUserPlugin = isBundledPluginAvailable('ask-user-question');
     const hasMediaGenPlugin = isBundledPluginAvailable('lobster-media-generation');
     const widgetRenderCallbackUrl = this.getWidgetRenderCallbackUrl?.() ?? null;
@@ -3671,7 +3678,7 @@ export class OpenClawConfigSync {
       },
       memory: {
         search: {
-          enabled: true,
+          enabled: coworkConfig.memoryEnabled !== false,
           provider: coworkConfig.embeddingEnabled
             ? (['openai', 'gemini', 'voyage', 'mistral', 'ollama'].includes(coworkConfig.embeddingProvider)
               ? coworkConfig.embeddingProvider
@@ -3939,6 +3946,7 @@ export class OpenClawConfigSync {
           ...(hasPreinstalledPlugin('feishu-openclaw-plugin')
             ? { feishu: { enabled: false } }
             : {}),
+          ...(hasMemoryWritePlugin ? { [MemoryWrite.PluginId]: { enabled: true } } : {}),
           ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
           ...(hasWidgetRenderPlugin ? { [WIDGET_RENDERER_PLUGIN_ID]: pluginEntryWithDefault(WIDGET_RENDERER_PLUGIN_ID, true) } : {}),
@@ -3987,6 +3995,7 @@ export class OpenClawConfigSync {
           ...existingAllow,
           BUNDLED_BROWSER_PLUGIN_ID,
           OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+          ...(hasMemoryWritePlugin ? [MemoryWrite.PluginId] : []),
           ...(hasAskUserPlugin ? ['ask-user-question'] : []),
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
           ...(hasWidgetRenderPlugin ? [WIDGET_RENDERER_PLUGIN_ID] : []),
@@ -4035,7 +4044,7 @@ export class OpenClawConfigSync {
                 deny: [],
                 slots: {
                   ...((existingPlugins as Record<string, unknown>).slots as Record<string, unknown> | undefined),
-                  memory: OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+                  memory: coworkConfig.memoryEnabled !== false ? OPENCLAW_MEMORY_CORE_PLUGIN_ID : OPENCLAW_MEMORY_DISABLED_SLOT,
                 },
                 entries: pluginEntries,
               },
@@ -4079,6 +4088,19 @@ export class OpenClawConfigSync {
     console.log(`[OpenClawConfigSync] mcp.servers: ${nativeMcpServerCount} server(s)`);
 
     // Sync AskUserQuestion plugin config
+    if (hasMemoryWritePlugin && managedConfig.plugins) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      const callbackUrl = this.getMemoryWriteCallbackUrl?.();
+      entries[MemoryWrite.PluginId] = {
+        enabled: true,
+        config: {
+          allowWrite: coworkConfig.memoryEnabled !== false && Boolean(callbackUrl),
+          ...(callbackUrl ? { callbackUrl, secret: '${LOBSTER_MCP_BRIDGE_SECRET}' } : {}),
+          requestTimeoutMs: 15_000,
+        },
+      };
+    }
     const askUserCallbackUrl = this.getAskUserCallbackUrl?.();
     if (hasAskUserPlugin && askUserCallbackUrl && managedConfig.plugins) {
       const plugins = managedConfig.plugins as Record<string, unknown>;

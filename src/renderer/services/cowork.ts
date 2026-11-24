@@ -93,14 +93,12 @@ import type {
   CoworkContextUsage,
   CoworkContinueOptions,
   CoworkForkSessionOptions,
-  CoworkMemoryStats,
   CoworkPermissionResult,
   CoworkSandboxProgress,
   CoworkSandboxStatus,
   CoworkSession,
   CoworkSessionListResult,
   CoworkStartOptions,
-  CoworkUserMemoryEntry,
   OpenClawEngineStatus,
   OpenClawGatewayRepairResult,
   OpenClawSessionPolicyConfig,
@@ -115,6 +113,7 @@ import {
   shouldReloadCurrentSessionForChange,
 } from './coworkSessionRefreshPolicy';
 import { i18nService } from './i18n';
+import { memoryManagement } from './memoryManagement';
 import {
   forgetSessionModelMode,
   HOME_CONTEXT_KEY,
@@ -3197,68 +3196,13 @@ class CoworkService {
     return window.electron.saveApiConfig(config);
   }
 
-  async listMemoryEntries(input: {
-    query?: string;
-    limit?: number;
-    offset?: number;
-  }): Promise<CoworkUserMemoryEntry[]> {
-    const api = window.electron?.cowork?.listMemoryEntries;
-    if (!api) return [];
-    const result = await api(input);
-    if (!result?.success || !result.entries) return [];
-    return result.entries;
-  }
-
-  async createMemoryEntry(input: {
-    text: string;
-  }): Promise<CoworkUserMemoryEntry | null> {
-    const api = window.electron?.cowork?.createMemoryEntry;
-    if (!api) return null;
-    const result = await api(input);
-    if (!result?.success || !result.entry) return null;
-    return result.entry;
-  }
-
-  async updateMemoryEntry(input: {
-    id: string;
-    text: string;
-  }): Promise<CoworkUserMemoryEntry | null> {
-    const api = window.electron?.cowork?.updateMemoryEntry;
-    if (!api) return null;
-    const result = await api(input);
-    if (!result?.success || !result.entry) return null;
-    return result.entry;
-  }
-
-  async deleteMemoryEntry(input: { id: string }): Promise<boolean> {
-    const api = window.electron?.cowork?.deleteMemoryEntry;
-    if (!api) return false;
-    const result = await api(input);
-    return Boolean(result?.success);
-  }
-
-  async getMemoryStats(): Promise<CoworkMemoryStats | null> {
-    const api = window.electron?.cowork?.getMemoryStats;
-    if (!api) return null;
-    const result = await api();
-    if (!result?.success || !result.stats) return null;
-    return result.stats;
-  }
-
-  async readMemoryFileRaw(): Promise<string | null> {
-    const api = window.electron?.cowork?.readMemoryFileRaw;
-    if (!api) return null;
-    const result = await api();
-    if (!result?.success) return null;
-    return result.content ?? '';
-  }
-
-  async writeMemoryFileRaw(content: string): Promise<{ success: boolean; error?: string }> {
-    const api = window.electron?.cowork?.writeMemoryFileRaw;
-    if (!api) return { success: false, error: 'Memory raw API unavailable' };
-    const result = await api({ content });
-    return result ?? { success: false };
-  }
+  listMemoryEntries = memoryManagement.list;
+  createMemoryEntry = memoryManagement.create;
+  updateMemoryEntry = memoryManagement.update;
+  deleteMemoryEntry = memoryManagement.remove;
+  getMemoryStats = memoryManagement.stats;
+  readMemoryFileRaw = memoryManagement.readRaw;
+  writeMemoryFileRaw = memoryManagement.writeRaw;
 
   async readBootstrapFile(filename: string, options?: { agentId?: string }): Promise<string> {
     const api = window.electron?.cowork?.readBootstrapFile;

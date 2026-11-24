@@ -13,6 +13,7 @@ import {
   BrowserWebSearchProvider,
   defaultBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { MemoryWrite } from '../../shared/memory/constants';
 import { ProviderName } from '../../shared/providers';
 import { DEFAULT_QQ_CONFIG } from '../im/types';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
@@ -765,7 +766,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.installs).toBeUndefined();
     expect(config.plugins.entries['runtime-injected-plugin']).toEqual({ enabled: true });
     expect(config.plugins.allow).toContain('runtime-injected-plugin');
-    expect(config.plugins.slots.memory).toBe('memory-core');
+    expect(config.plugins.slots.memory).toBe('none');
     expect(config.gateway.port).toBe(18789);
   });
 
@@ -2442,6 +2443,32 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.allow).toContain('xai');
   });
 
+  test.each([true, false])('syncs memory switch %s without unloading the write protection plugin', async memoryEnabled => {
+    const sync = await createSync({
+      getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled, embeddingEnabled: false }),
+      getMemoryWriteCallbackUrl: () => 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+    });
+    expect(sync.sync('memory-toggle').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.memory.search.enabled).toBe(memoryEnabled);
+    expect(config.plugins.slots.memory).toBe(memoryEnabled ? 'memory-core' : 'none');
+    expect(config.plugins.entries[MemoryWrite.PluginId]).toEqual({ enabled: true, config: {
+      allowWrite: memoryEnabled,
+      callbackUrl: 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+      secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+      requestTimeoutMs: 15_000,
+    } });
+    expect(config.plugins.allow).toContain(MemoryWrite.PluginId);
+  });
+
+  test('does not enable writes before the bridge is ready', async () => {
+    const sync = await createSync({ getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled: true }) });
+    expect(sync.sync('memory-no-bridge').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.plugins.entries[MemoryWrite.PluginId].config.allowWrite).toBe(false);
+    expect(config.plugins.entries[MemoryWrite.PluginId].enabled).toBe(true);
+  });
+
   test('keeps memory-core selected and explicitly disables dreaming when dreaming is off', async () => {
     fs.writeFileSync(configPath, JSON.stringify({
       plugins: {
@@ -2468,7 +2495,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
@@ -2505,7 +2532,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
