@@ -1371,6 +1371,15 @@ const AssistantTurnBlock: React.FC<{
     }
     const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
     const errorKey = getSystemMessageErrorKey(message, normalizedContent);
+    // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
+    // 「已连续失败 N 次，接下来会自动换其他模型运行…」是状态转变的播报，它的
+    // 展示位在定时任务详情面板的黄色横幅（「已连续失败 3 次，任务正在自动更换模型
+    // 重试（3/6）…」—— 只在详情里，不是对话的报错信息）；对话里再落一张卡只会
+    // 与输入框上方的 warning 并排两条报错。当前失败由 warning 承接
+    //（resolveActiveCoworkError 对这个 key 让位倒扫，见 coworkActiveError 那段注释）。
+    // 恢复受阻 / 六连败关闭两条不动：它们是「该去做什么」的待办（去改配置 / 任务
+    // 已自动停用），详情面板之外对话流是唯一出口。
+    if (errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged) return null;
     // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
     // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是
     // 警示形状），2026-11-06 用户报障「执行正常为啥展示 warning 的状态」。换成用户

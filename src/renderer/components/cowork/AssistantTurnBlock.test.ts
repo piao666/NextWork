@@ -688,6 +688,37 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).toContain('任务执行失败');
 });
 
+// [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
+// 「这个任务已连续失败 3 次，接下来会自动换其他模型运行…」文案由主进程落库
+//（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在
+// 定时任务详情面板的黄色横幅（只在详情里，不是对话的报错信息）。对话里的当前
+// 失败由输入框上方的 warning 承接（resolveActiveCoworkError 对该 key 让位倒扫，
+// 见 coworkActiveError.test.ts 那组用例）。恢复受阻 / 六连败关闭两条不在闸内。
+test('Auto 兜底介入提示在对话流整卡不渲染，真实失败照常', () => {
+  const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
+  const FAILURE_COPY = '服务端出现错误，请稍后重试。';
+  const html = renderWithEntry([
+    {
+      id: 'cron-server-error',
+      type: 'system',
+      content: FAILURE_COPY,
+      timestamp: 2000,
+      metadata: { error: FAILURE_COPY, errorKey: CoworkErrorI18nKey.ServerError, cronJobId: 'job-1' },
+    },
+    {
+      id: 'cron-auto-fallback-engaged',
+      type: 'system',
+      content: NOTICE_COPY,
+      timestamp: 3000,
+      metadata: { error: NOTICE_COPY, errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged, cronJobId: 'job-1' },
+    },
+  ]);
+
+  // 介入提示一个字都不落；真实失败照常（warning 未接管的形态 = 流内卡片）。
+  expect(html).not.toContain('已连续失败 3 次');
+  expect(html).toContain(FAILURE_COPY);
+});
+
 // ---------------------------------------------------------------------------
 // 2026-11-12 测试反馈「历史详情显示余额不足，点击进入里面显示已完成」：失败轮同样
 // 是「跑完了」，旧的完成态文案照写「已完成 · Xs」，和同屏的余额不足红卡打架。

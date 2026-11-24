@@ -1747,7 +1747,28 @@ export const resolveActiveCoworkError = (
     //
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。
-    if (isConversationOnlyError(message)) return null;
+    //
+    // [2026-11-24] Auto 兜底介入提示是这一族里唯一**让位**的：它落在失败判词
+    // **之后**（CronJobService 观察到三连败才落，必在尾部）、说的是「接下来换
+    // 模型再试」—— 尾扫命中它时继续往前，把真实的失败原文上抬 warning（用户
+    // 拍板「warning 组件显示第一个的 error 内容」）。此前无差别 return null 把
+    // 倒扫断在了它身上：真实失败既不上抬、卡片照留流内，与介入提示并排两条报错、
+    // warning 一次不弹（2026-11-24 用户现场「每日推荐一个减肥食谱给我」三连败，
+    // 与 RuntimeReloaded 移出系统级前的双文案同构；86f91449a 把介入提示移出
+    // warning 位时写明「warning 位留给真实的失败原文」，这行 return null 让那个
+    // 意图没送达）。介入提示本身也不再进对话流（用户同日拍板「对话里面不要显示
+    // 这个」）：整卡隐藏在 AssistantTurnBlock renderSystemMessage，它的展示位是
+    // 定时任务详情面板的黄色横幅。恢复受阻 / 六连败关闭两条**不让位**：前者告知
+    // 「去改配置」、后者任务已拨关，顶上挂「重试」的语义都不成立，照旧交回对话流。
+    if (isConversationOnlyError(message)) {
+      if (
+        typeof message.metadata?.errorKey === 'string'
+        && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronAutoFallbackEngaged
+      ) {
+        continue;
+      }
+      return null;
+    }
 
     // 暂停通知是本轮的**收尾判词**（run 终局，TERMINAL_RUN_ERROR_KEYS 同族语义），
     // 只在「本轮没有别的判词」时才当当前错误出面（2026-11-13 报障现场：纯暂停收尾
