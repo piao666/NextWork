@@ -97,6 +97,19 @@ const MAX_FILES_PER_ADD = 2000;
 /** 读正文时每读几篇推一次进度（每篇都推会把整份状态发几百次）。 */
 const READ_PROGRESS_EMIT_EVERY = 10;
 
+/**
+ * 状态推送节流窗口（ms）：窗口内的连续变化合并成一次尾随推送。
+ *
+ * 归位时每篇文档都会改状态并推送一次（`setStep`/进度/`categorizeNewEvents` 也在推），
+ * 100 篇就会把**整份** `getState()` 推给渲染层几百次，触发同样多次 React 全量重渲染。
+ * 整份状态是**全量替换**（每份都是完整的，见 emit 的注释），中间态可以安全跳过，
+ * 所以用 leading + trailing 合并：窗口外立刻推，窗口内只挂一次尾随推送补上最新状态。
+ *
+ * 范围：只减少**渲染层/IPC** 的整份状态推送次数。真正的开销大头是每篇文档都会
+ * `persist()` → `LocalKbStore.save()` 整表重写（见 localKbStore.ts），不在本次改动范围内。
+ */
+const EMIT_THROTTLE_MS = 50;
+
 export interface LocalKbTiming {
   /** 加了新文档后等多久自动归位。 */
   autoPlaceDelayMs: number;
@@ -183,6 +196,10 @@ export class LocalKbService {
 
   private autoPlaceTimer: ReturnType<typeof setTimeout> | null = null;
   private autoPlaceBlockedUntil = 0;
+  /** 上一次把状态推给渲染层的时间；节流窗口的起点。 */
+  private lastEmitAt = 0;
+  /** 节流窗口内挂起的尾随推送；只保留最新一次。 */
+  private emitTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: LocalKbServiceDeps) {
     this.timing = { ...DEFAULT_LOCAL_KB_TIMING, ...(deps.timing ?? {}) };
@@ -204,6 +221,7 @@ export class LocalKbService {
     if (this.disposed) return;
     this.disposed = true;
     this.clearAutoPlaceTimer();
+    this.clearEmitTimer();
     this.jobAbort?.abort();
   }
 
@@ -459,7 +477,8 @@ export class LocalKbService {
     this.commitOrganization(undo.snapshot, EMPTY_LOCAL_KB_REVIEW, Object.keys(undo.previousVectors).length ? vectors : undefined);
     // 撤回不排自动归位：退回来的「新加入」文档等用户自己再整理。
     this.clearAutoPlaceTimer();
-    this.emit();
+    // 撤回是离散操作，同步推送，避免和后续操作合并后迟迟不更新界面。
+    this.flushEmit();
     return true;
   }
 
@@ -705,7 +724,7 @@ export class LocalKbService {
       kind, status: LocalKbJobStatus.Running, step: LocalKbJobStep.ReadText, detail: '', progress: null,
       startedAt: Date.now(), finishedAt: null, error: null, missingSourceCount: 0,
     };
-    this.emit();
+    this.flushEmit();
     let status: LocalKbJobStatus = LocalKbJobStatus.Done;
     void work(controller.signal).then(() => {
       this.job = {
@@ -729,7 +748,8 @@ export class LocalKbService {
     }).finally(() => {
       if (this.jobAbort === controller) this.jobAbort = null;
       if (kind === LocalKbJobKind.Place) this.persist();
-      this.emit();
+      // 终态必须同步推送：渲染层的进度/结果和测试的 waitJobEnd 都依赖这一次。
+      this.flushEmit();
       this.afterJob(kind, status);
     });
   }
@@ -752,8 +772,38 @@ export class LocalKbService {
     if (emit) this.emit();
   }
 
+  /**
+   * 推送状态给渲染层。leading + trailing 节流：距上次推送超过 `EMIT_THROTTLE_MS` 就立刻推，
+   * 否则只挂一次尾随推送，把窗口内的多次变化合并成一次。
+   *
+   * 推送的始终是完整 `getState()`（全量替换），渲染层直接整体覆盖，跳过中间态不会缺数据。
+   */
   private emit(): void {
+    const elapsed = Date.now() - this.lastEmitAt;
+    if (elapsed >= EMIT_THROTTLE_MS) {
+      this.flushEmit();
+      return;
+    }
+    this.clearEmitTimer();
+    this.emitTimer = setTimeout(() => this.flushEmit(), EMIT_THROTTLE_MS - elapsed);
+    this.emitTimer.unref?.();
+  }
+
+  /**
+   * 立刻把最新状态推给渲染层。任务终态等必须同步到达的推送走这里，不被节流吞掉；
+   * 同时在推送前清掉已挂起的尾随推送，避免同一次变化推两遍。
+   */
+  private flushEmit(): void {
+    this.clearEmitTimer();
+    this.lastEmitAt = Date.now();
     this.deps.onChanged(this.getState());
+  }
+
+  private clearEmitTimer(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
   }
 
   /**

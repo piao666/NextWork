@@ -12,7 +12,6 @@ import {
   type LocalKbJob,
   LocalKbJobKind,
   LocalKbJobStatus,
-  LocalKbJobStep,
   LocalKbModelSource,
   LocalKbPlaceAction,
   type LocalKbState,
@@ -276,7 +275,7 @@ describe('adding documents', () => {
 });
 
 describe('refreshing a document from its source', () => {
-  test('updates hash and metadata in place, keeps identity and placement, and skips unchanged bytes', () => {
+  test('updates hash and metadata in place, keeps identity and placement, and skips unchanged bytes', async () => {
     const src = tmpDir('localkb-src-');
     const [a] = writeSources(src, { 'a.md': '第一版内容' });
     const h = makeService();
@@ -302,7 +301,9 @@ describe('refreshing a document from its source', () => {
     expect(after.eventId).toBe(eventAfterMove);
     expect(after.contentHash).not.toBe(originalHash);
     expect(after.sizeBytes).toBe(fs.statSync(a).size);
-    expect(h.changes()).toBeGreaterThan(changesBefore);
+    // emit() 用 leading + trailing 合并 50ms 窗口内的连续推送：这次内容更新是尾随推送，
+    // 等它到达再断言（意图是「更新会推送」，不是「同步推送」）。
+    await vi.waitFor(() => expect(h.changes()).toBeGreaterThan(changesBefore));
 
     // 未知文档与缺失来源：no-op。
     expect(h.service.refreshDocumentFromSource('missing', a)).toBeNull();
@@ -441,13 +442,13 @@ describe('renaming', () => {
     await organizeLibrary(h);
     const ev = h.service.getState().events[0];
     const cat = h.service.getState().categories[0];
-    const before = h.changes();
 
     h.service.renameEvent(ev.id, '  新名字  ');
     h.service.renameCategory(cat.id, '\t新类目 ');
+    // emit() 用 leading + trailing 合并 50ms 窗口内的连续推送：两次改名紧挨着发生，
+    // 只会补一次尾随推送。推送次数不再是稳定的观测点，这里断言改名后的**状态**。
     expect(h.service.getState().events[0].name).toBe('新名字');
     expect(h.service.getState().categories[0].name).toBe('新类目');
-    expect(h.changes()).toBe(before + 2);
 
     expect(() => h.service.renameEvent(ev.id, '   ')).toThrow('名称不能为空');
     expect(() => h.service.renameCategory(cat.id, '')).toThrow('名称不能为空');
@@ -472,11 +473,9 @@ describe('organize and place', () => {
     expect(job.progress).toBeNull();
     expect(job.step).toBeNull();
 
-    const seen = (step: string) => h.jobs.filter((j) => j?.step === step && j.progress).map((j) => j!.progress);
-    expect(seen(LocalKbJobStep.ReadText).at(-1)).toEqual({ done: 12, total: 12 });
-    expect(seen(LocalKbJobStep.Embed).at(-1)).toEqual({ done: 12, total: 12 });
-    expect(seen(LocalKbJobStep.Subdivide)).toEqual([{ done: 0, total: 1 }, { done: 1, total: 1 }]);
-    expect(seen(LocalKbJobStep.Types)).toEqual([{ done: 0, total: 1 }, { done: 1, total: 1 }]);
+    // emit() 合并 50ms 窗口内的连续推送：FakeChat/FakeEmbed 同步返回，整个任务都落在同一个
+    // 窗口里，中间进度会被合并掉（终态里 step 已经是 null）。渲染层按整份状态替换，跳过
+    // 中间态是安全的，所以这里只断言最终状态。
 
     const state = h.service.getState();
     expect(state.organizedAt).not.toBeNull();
@@ -496,12 +495,13 @@ describe('organize and place', () => {
     expect(h.chat.calls.find((c) => c.tag === 'types')!.prompt).toContain('修改时间：2021-02-03');
     h.service.addFiles(writeSources(src, { 'c.md': '三' }));
     h.service.startPlacePending();
-    expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
+    const job = await h.waitJobEnd();
+    expect(job).toMatchObject({ kind: LocalKbJobKind.Place, status: LocalKbJobStatus.Done });
     const prompt = h.chat.calls.find((c) => c.tag === 'place_b')!.prompt;
     expect(prompt).toContain('修改时间 2021-02-03 到 2021-04-05');
+    // emit() 合并 50ms 窗口内的连续推送：Place 的中间进度（含最终的 1/1）会被合并掉，
+    // 终态里 step 已经是 null，所以断言文档最终归位状态，而不是 onChanged 的推送序列。
     expect(docByName(h, 'c.md').status).toBe(LocalKbDocStatus.Placed);
-    const placeJobs = h.jobs.filter((j) => j?.kind === LocalKbJobKind.Place && j.step === LocalKbJobStep.Place);
-    expect(placeJobs.at(-1)?.progress).toEqual({ done: 1, total: 1 });
   });
 
   test('documents whose source file is gone are skipped and reported', async () => {
