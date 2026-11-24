@@ -7365,6 +7365,8 @@ if (!gotTheLock) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
     }
+    // 主界面已画出：此时再恢复知识审计的待跑批次，避免大文档同步解析抢占启动绘制。
+    startKnowledgeAuditResume();
   });
 
   ipcMain.on('window-minimize', () => {
@@ -12417,6 +12419,41 @@ if (!gotTheLock) {
     getOwnerScope: getCurrentOwnerAccountKey,
     getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
   });
+  // 重启恢复的墙钟预算：超预算即停，剩余批次保持可恢复状态，留给下次启动继续。
+  const KNOWLEDGE_AUDIT_RESUME_BUDGET_MS = 10_000;
+  // 重启恢复（§12.2）的一次性触发：解析大文档是同步 CPU，若在 initApp 里与
+  // createWindow() 并发，会把主进程事件循环占满、窗口还没画完就黑屏。因此推迟到
+  // 窗口首帧（window:renderer-first-paint）之后，并由兜底定时器保证 renderer 永不
+  // 首帧时也能恢复。一次性守卫保证候选触发点幂等。
+  //
+  // 已知限制（有意为之，不打算在本机制里解决）：
+  // 1. setImmediate 只在批次之间让出事件循环；单个超大批次仍会在首帧之后阻塞主线程。
+  //    一个病态电子表格的真正缓解是 officeFormatParsers.ts 的两遍探测（同工作树的
+  //    Plan A），不在本机制。
+  // 2. 恢复完成前，知识库面板可能短暂显示上一轮遗留的进行中状态（首帧优先于状态新鲜度）。
+  //
+  // 注意：resumePendingJobs 因预算被截断时，下面的 reconcileExternalCloudBindings()
+  // 仍会无条件运行（与未截断时一致）——启动对账可能在部分批次的本地事实尚未同步时进行。
+  let knowledgeAuditResumeStarted = false;
+  const startKnowledgeAuditResume = (): void => {
+    if (knowledgeAuditResumeStarted) return;
+    const coordinator = knowledgeAuditCoordinator;
+    if (!coordinator) return;
+    knowledgeAuditResumeStarted = true;
+    void coordinator
+      .resumePendingJobs({ budgetMs: KNOWLEDGE_AUDIT_RESUME_BUDGET_MS })
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
+  };
 
   registerDshHandlers({
     getStore: () => getStore(),
@@ -18860,6 +18897,15 @@ if (sessionAgentId !== 'main') {
       mainWindow.show();
     }, SHOW_FALLBACK_DELAY_MS);
 
+    // 兜底：renderer 始终不首帧（卡死/未挂载）时，知识审计的待跑批次也不能无限期
+    // 饿着。一次性守卫保证与 window:renderer-first-paint 触发幂等。
+    // 该定时器在窗口 closed 时清除（见下方 clearTimeout）：若窗口在首帧前就关闭且不足
+    // 10s，恢复会推迟到下一个窗口或下次启动。
+    const KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS = 10_000;
+    const knowledgeAuditResumeFallbackTimer = setTimeout(() => {
+      startKnowledgeAuditResume();
+    }, KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS);
+
     let hasOpenedDevelopmentTools = false;
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
@@ -19079,6 +19125,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       developmentLoadRecovery?.dispose();
       clearLoadWatchdog();
       clearTimeout(showFallbackTimer);
+      clearTimeout(knowledgeAuditResumeFallbackTimer);
       windowStatePersist.cleanup();
       authCallbackRouter.markRendererUnavailable();
       isOpenSessionFromNotificationReady = false;
@@ -19860,19 +19907,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
       }),
     });
-    void knowledgeAuditCoordinator
-      .resumePendingJobs()
-      .then((batchCount) => {
-        if (batchCount > 0) {
-          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
-        }
-        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
-        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
-        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
-      })
-      .catch((error: unknown) => {
-        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
-      });
+    // 审计重启恢复改由窗口首帧（或兜底定时器）触发：见 startKnowledgeAuditResume。
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);

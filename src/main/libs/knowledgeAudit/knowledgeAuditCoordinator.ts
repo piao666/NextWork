@@ -1762,7 +1762,7 @@ export class KnowledgeAuditCoordinator {
 
   // —— 重启恢复（§12.2）——
 
-  async resumePendingJobs(): Promise<number> {
+  async resumePendingJobs(options?: { budgetMs?: number }): Promise<number> {
     this.pruneMissingJobs();
     const jobs = this.deps.store.listResumableJobs(this.deps.getOwnerScope());
 
@@ -1776,11 +1776,25 @@ export class KnowledgeAuditCoordinator {
 
     const rerunnable = jobs.filter((job) => job.status !== Status.Uploading);
     const batches = new Set(rerunnable.map((job) => job.batchId));
+    // 墙钟预算：解析大文档是同步 CPU，启动恢复不能让批次循环无限期占住主进程事件
+    // 循环。超预算即停，剩余批次保持可恢复状态，留给下次启动继续。未传预算时不设限。
+    const deadline = options?.budgetMs != null ? Date.now() + options.budgetMs : Number.POSITIVE_INFINITY;
+    let resumedBatches = 0;
     for (const batchId of batches) {
+      if (Date.now() >= deadline) {
+        console.warn(
+          `[KnowledgeAudit] resume budget exhausted; ${batches.size - resumedBatches} batch(es) deferred to next start`,
+        );
+        break;
+      }
       await this.runBatch(batchId);
+      resumedBatches += 1;
+      // 让出一个宏任务：批次之间给事件循环喘口气（窗口绘制、IPC、定时器才能插进来），
+      // 否则连续批次会把主进程饿死。
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     this.admission.admitCleanJobs();
-    return batches.size;
+    return resumedBatches;
   }
 
   // —— 推送 ——

@@ -836,6 +836,52 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
   });
 
+  test('resumePendingJobs stops after the wall-clock budget and leaves the truncated batches resumable', async () => {
+    const a = path.join(tempDir, 'budget-a.md');
+    const b = path.join(tempDir, 'budget-b.md');
+    fs.writeFileSync(a, '# 规范\n\n接口超时时间为60秒。');
+    fs.writeFileSync(b, '# 规范\n\n接口超时时间为90秒。');
+    const coordinator = makeCoordinator();
+    const first = await submitAndRun(coordinator, [a]);
+    const second = await submitAndRun(coordinator, [b]);
+    // 两个批次都造回可恢复的中间态（非 uploading）。
+    store.updateJob(first.jobIds[0], { status: KnowledgeAuditStatus.Comparing });
+    store.updateJob(second.jobIds[0], { status: KnowledgeAuditStatus.Comparing });
+
+    // 受控时钟 + 打桩 runBatch：跑完一个批次就推进 1000ms。预算 500ms 时，第二个
+    // 批次应被墙钟预算截断（不执行）。
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const ranBatchIds: string[] = [];
+    const runBatchSpy = vi.spyOn(coordinator, 'runBatch').mockImplementation(async (batchId: string) => {
+      ranBatchIds.push(batchId);
+      // 模拟真实 runBatch：把该批次推出可恢复状态（走到 ready_for_selection）。
+      for (const job of store.listJobs({ ownerScope: 'user-a', batchId })) {
+        store.updateJob(job.jobId, { status: KnowledgeAuditStatus.ReadyForSelection });
+      }
+      now += 1_000;
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const resumed = await coordinator.resumePendingJobs({ budgetMs: 500 });
+
+      // 只跑了一个批次就超预算停下，返回值是「实际跑过的批次数」。
+      expect(resumed).toBe(1);
+      expect(ranBatchIds).toHaveLength(1);
+      // 预算告警如实报告被推迟的批次数量。
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('resume budget exhausted'));
+      // 被截断的批次保持可恢复状态，留给下次启动继续。
+      const deferred = [first.batchId, second.batchId].filter((id) => !ranBatchIds.includes(id));
+      expect(deferred).toHaveLength(1);
+      expect(store.listResumableJobs('user-a').map((job) => job.batchId)).toEqual(deferred);
+    } finally {
+      warnSpy.mockRestore();
+      runBatchSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
+
   test('identical files in one batch produce a single blocking duplicate relation', async () => {
     const a = path.join(tempDir, 'dup1.md');
     const b = path.join(tempDir, 'dup2.md');
