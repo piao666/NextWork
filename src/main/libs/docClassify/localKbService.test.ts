@@ -721,6 +721,52 @@ describe('auto placement', () => {
     expect((await h.waitJobEnd()).status).toBe(LocalKbJobStatus.Done);
     expect(docByName(h, 'd.md').status).toBe(LocalKbDocStatus.Placed);
   });
+
+  test('a document whose source is gone does not keep placement looping', async () => {
+    fakeTimers();
+    const { h, src } = await organizedHarness();
+    const [gone] = writeSources(src, { 'gone.md': '三' });
+    h.service.addFiles([gone]);
+    // 自动归位触发前源文件被删掉：记录保留，但不再算「可归位」。
+    fs.rmSync(gone);
+
+    h.service.startPlacePending();
+    const job = await h.waitJobEnd();
+    expect(job.status).toBe(LocalKbJobStatus.Done);
+    expect(job.missingSourceCount).toBe(1);
+    // 记录仍然留着：删不删由用户决定。
+    expect(h.service.getState().documents.some((d) => d.name === 'gone.md')).toBe(true);
+
+    // 没有可归位的文档了：不再自动循环重跑（修复前每 3 秒起一次、界面一直闪）。
+    const changes = h.changes();
+    vi.advanceTimersByTime(60_000);
+    expect(h.changes()).toBe(changes);
+    expect(h.service.getState().job).toMatchObject({
+      kind: LocalKbJobKind.Place,
+      startedAt: job.startedAt,
+    });
+  });
+
+  test('a missing source does not block placement of a valid document', async () => {
+    fakeTimers();
+    const { h, src } = await organizedHarness();
+    const [ok, gone] = writeSources(src, { 'ok.md': '三', 'gone.md': '四' });
+    h.service.addFiles([ok, gone]);
+    fs.rmSync(gone);
+
+    // 加了文档 3 秒后自动归位：可读的那篇归位，缺失的那篇跳过并计数。
+    vi.advanceTimersByTime(3000);
+    const job = await h.waitJobEnd();
+    expect(job.status).toBe(LocalKbJobStatus.Done);
+    expect(job.missingSourceCount).toBe(1);
+    expect(docByName(h, 'ok.md').status).toBe(LocalKbDocStatus.Placed);
+    expect(docByName(h, 'gone.md').status).toBe(LocalKbDocStatus.New);
+
+    // 可读的那篇归位后不再循环（缺失的那篇不阻塞自动归位的终止）。
+    const changes = h.changes();
+    vi.advanceTimersByTime(60_000);
+    expect(h.changes()).toBe(changes);
+  });
 });
 
 const directory = (h: Harness) => structuredClone(new LocalKbStore(h.db).load());

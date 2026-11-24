@@ -9,7 +9,8 @@
  *
  * 后台行为：
  *   - 自动归位：整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
- *     归位失败后 5 分钟内不再自动开始。
+ *     归位失败后 5 分钟内不再自动开始。只有**源文件读得到**的「新加入」文档才算
+ *     可归位——源文件缺失的文档不会被反复重跑（否则会自循环、界面一直闪）。
  *   - 取消：整理被取消时不应用结果，原来的目录不动；归位被取消时已经归好的保留，
  *     剩下的还是「新加入」。
  *   - 撤回：在现有目录上一键整理之后，只要目录没再被改过，就能整份退回整理前；
@@ -610,7 +611,20 @@ export class LocalKbService {
     return !this.disposed
       && this.state.organizedAt !== null
       && Date.now() >= this.autoPlaceBlockedUntil
-      && this.state.documents.some((d) => d.status === LocalKbDocStatus.New);
+      && this.hasPlaceableNewDocument();
+  }
+
+  /**
+   * 是否有「可归位的新文档」：源文件读得到才算。
+   *
+   * 源文件缺失的文档会一直停在「新加入」（记录保留，删不删由用户决定，见文件头注释）。
+   * 若只按状态判断，自动归位会因为它反复重跑——每 3 秒起一次、每次都报「源文件不可用」，
+   * 界面上表现为提示条关不掉、页面一直闪（2026-11-24 修复）。
+   */
+  private hasPlaceableNewDocument(): boolean {
+    return this.state.documents.some(
+      (d) => d.status === LocalKbDocStatus.New && fs.existsSync(d.filePath),
+    );
   }
 
   private scheduleAutoPlace(): void {
