@@ -8052,6 +8052,115 @@ test('chat final: a cron run with visible output clears the empty-run retry budg
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-24 频率闸静默不补跑（诊断包 e5049c7e / job e76de74b 实锤）：任务 cron 每
+// 5 分钟一跑 + 正文「每天发送一次即可」，首轮投递后每个槽位都重演「调度轮正确
+// NO_REPLY → 补跑轮借 userInvoked 前言强制再发一份」。修法：会话里今天已有非空
+// assistant 交付时，空产出按频率闸静默处理——不补跑、回落静默提示（见
+// hasSameDayDeliverableInSession 的注释）。
+// ─────────────────────────────────────────────────────────────────────────────
+test('chat final: a silent cron run following a same-day deliverable is not re-run', async () => {
+  vi.useFakeTimers();
+  try {
+    const nowMs = Date.now();
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} },
+      // 14:05 那轮的交付：今天、非空、非 thinking。
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: '今日成语：画蛇添足',
+        timestamp: nowMs - 5 * 60_000,
+        metadata: {},
+      },
+      // 本轮的 thinking：只表达推理，不算交付。
+      {
+        id: 'msg-3',
+        type: 'assistant',
+        content: 'The task says once per day… Therefore NO_REPLY.',
+        timestamp: nowMs - 1_000,
+        metadata: { isThinking: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 14:10 槽位静默：今天已有交付 → 频率闸静默，不补跑、直接落提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-e1');
+    expect(reRun).not.toHaveBeenCalled();
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+    expect(session.status).toBe('completed');
+
+    // 14:15 槽位同样静默：每个槽位各自落提示，不触发补跑链。
+    await driveSilentCronFinal(adapter, session.id, 'run-e2');
+    expect(reRun).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: the same-day deliverable guard only counts real deliverables', async () => {
+  vi.useFakeTimers();
+  try {
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60_000;
+    const cases: Array<{ label: string; extra: Record<string, unknown> }> = [
+      {
+        // 只有 thinking：不算交付 → 照常补跑。
+        label: 'thinking-only',
+        extra: {
+          id: 'msg-t', type: 'assistant', content: 'thinking… NO_REPLY',
+          timestamp: nowMs - 1_000, metadata: { isThinking: true },
+        },
+      },
+      {
+        // 字面 NO_REPLY：被引擎 cleanup 抹剩的字面量不是交付 → 照常补跑。
+        label: 'literal silent token',
+        extra: {
+          id: 'msg-n', type: 'assistant', content: 'NO_REPLY',
+          timestamp: nowMs - 1_000, metadata: {},
+        },
+      },
+      {
+        // 昨天的交付：频率闸按自然日判 → 照常补跑。
+        label: 'yesterday deliverable',
+        extra: {
+          id: 'msg-y', type: 'assistant', content: '昨天的成语',
+          timestamp: nowMs - dayMs, metadata: {},
+        },
+      },
+    ];
+    for (const { label, extra } of cases) {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} },
+        extra,
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+      };
+      const reRun = vi.fn(async () => true);
+      adapter.setCronEmptyRunRetryDelegate(reRun);
+      await driveSilentCronFinal(adapter, session.id, `run-g-${label}`);
+      expect(reRun, `case "${label}" should still re-run`).toHaveBeenCalledTimes(1);
+      expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+
 // 同一件事的**反面**：不是无人值守 run 的会话，零可见仍要落「空回复故障」，不能被
 // 上面那条静默出口连坐 —— 判据是会话键（`:cron:<jobId>:run:`），不是「空」本身。
 test('chat final: an empty final outside a cron run is not treated as a silent completion', async () => {

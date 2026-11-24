@@ -16345,6 +16345,58 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [2026-11-24] 本会话**今天**（本地时区自然日）是否已有本任务的非空 assistant 交付。
+   *
+   * 空产出补跑（上面的 maybeAutoRetrySilentCronRun）救的是「模型当轮误判无需回复、
+   * 交了白卷」；但近史频率闸（任务正文写了「每天/每周发送一次」且历史里已有今天的
+   * 产出）会让模型**正确地**只回 NO_REPLY——引擎的 silent-reply cleanup 把 NO_REPLY
+   * 从 transcript 抹掉后，这条合法静默与真白卷在客户端长得一模一样，补跑一律触发。
+   * 而补跑委托走 cron.run RPC，引擎对它必打 userInvoked 标、prompt 前言换成「本轮是
+   * 用户手动触发的立即执行（测试运行）……发送频率的限制不适用于本轮……必须交付结果」
+   * ——等于替用户解除他自己写的发送频率。实锤（诊断包 e5049c7e / job e76de74b，
+   * 2026-11-24）：任务 cron 表达式每 5 分钟一跑 + 正文「每天发送一次即可」，14:05
+   * 首轮正常投递后，14:10、14:15 两个槽位各自重演「调度轮正确 NO_REPLY → 补跑轮
+   * 强制再发一份日报」，每天一次被击穿；且补跑受理会吞掉静默提示，「已完成」旁边
+   * 什么解说都没有。
+   *
+   * 判据取「会话里今天已有非空交付」而不是解析任务正文的频率措辞：频率闸触发的
+   * 前提（历史里已有今天的产出）恰好就是这个形态，不引第二套正则去猜措辞。取舍
+   * 是宁可漏补、不可多发：哪怕模型在没写频率的任务上误判静默，漏过这一次补跑也
+   * 只是下一调度槽位自然再试；误补跑的代价是重复投递直接违反用户钉的频率。已知
+   * 缺口：投递走 IM、产出不落本地会话的任务此闸漏判，回落既有补跑行为（引擎侧
+   * terminalReply disposition「silent/empty」才能全覆盖，本方案的代价约束下先不碰）。
+   *
+   * 细节口径：走 getAllConversationMessages 全量读，不受 30 条内存页窗口影响（同
+   * getCronRunModelFromSessionWindow）；thinking 消息只表达推理、不是交付；字面
+   * NO_REPLY / 心跳 ack 不是交付（与 handleChatEvent 里 isHeartbeatAckText /
+   * isSilentReplyText 的过滤同口径）；跨天旧交付不算——频率闸按自然日判定，本地
+   * 时区与引擎 prompt 的日期口径对齐。
+   */
+  private hasSameDayDeliverableInSession(sessionId: string): boolean {
+    let messages;
+    try {
+      messages = this.store.getAllConversationMessages(sessionId);
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(messages) || messages.length === 0) return false;
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message || message.type !== 'assistant') continue;
+      if (typeof message.timestamp !== 'number' || message.timestamp < dayStartMs) continue;
+      const text = typeof message.content === 'string' ? message.content.trim() : '';
+      if (!text) continue;
+      if (message.metadata?.isThinking === true) continue;
+      if (isSilentReplyText(text) || isHeartbeatAckText(text)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * cron 无人值守 run 判成静默完成（模型交白卷、引擎报成功）→ 同模型原样补跑一轮。
    *
    * 2026-11-12 用户拍板（灰度包「英语学习」报障，大白话原话「没出结果，补跑啊？」）：
@@ -16358,15 +16410,29 @@ this.logAssistantModelLabel(
    * 时账本清零（handleChatFinal 尾部，与 timeoutRetryAttempts 的成功清零同构）。
    *
    * 返回 true = 已受理补跑（调用方不落静默提示；新一轮 started/final 会自己写内容
-   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败），
-   * 调用方回落原有静默提示。受理失败不扣预算——引擎没起时 runJob 抛错，这一轮空
-   * 产出还没被「补跑过」，下次该照样有机会。
+   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败 /
+   * [2026-11-24] 今天已有交付的频率闸静默），调用方回落原有静默提示。受理失败不扣
+   * 预算——引擎没起时 runJob 抛错，这一轮空产出还没被「补跑过」，下次该照样有机会。
    */
   private maybeAutoRetrySilentCronRun(sessionId: string, sessionKey: string, runId?: string): boolean {
     const delegate = this.cronEmptyRunRetryDelegate;
     if (!delegate) return false;
     const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
     if (!jobId) return false;
+    // [2026-11-24] 频率闸静默不补跑（判据与取舍见 hasSameDayDeliverableInSession 的
+    // 注释）：今天已有交付时，空产出大概率是模型按任务正文写的「每天一次」**正确地**
+    // 回了 NO_REPLY——补跑只会借 cron.run 的 userInvoked 前言把用户自己钉的发送频率
+    // 击穿（实锤见该方法注释）。回落静默提示，让「已完成」旁边重新挂上那句解说。
+    // 放在预算/花费簿记之前：合法静默不该花任何补跑预算，也不触发「新 run 重置」。
+    if (this.hasSameDayDeliverableInSession(sessionId)) {
+      console.debug(
+        '[OpenClawRuntime] silent cron run follows a same-day deliverable; treating it as frequency-gated silence instead of re-running.',
+        `sessionId=${sessionId}`,
+        `jobId=${jobId}`,
+        `runId=${runId ?? 'unknown'}`,
+      );
+      return false;
+    }
     // [2026-11-18] runId 以参数为准、sessionKey 的 `:run:` 后缀兜底（chat.final 的
     // turn.runId 与 run key 同源；两者都缺席时按「同一轮」保守处理，不重置）。
     // 后缀提取两形态通吃（agent:…:cron:…:run:x / cron:…:run:x）。
