@@ -251,7 +251,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // trigger fails at the engine allowlist, so surface it here (not only in
   // the edit form) — otherwise the detail page looks healthy while the task
   // is effectively dead.
-  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
+  // [2026-11-24] Auto 兜底恢复受阻（模型下架，任务留在 Auto 跑）也亮同一条：
+  // isScheduledTaskModelUnavailable 读 payload.model，Auto 期间为空判不出，
+  // autoFallbackRestoreBlocked 是 CronJobService 附加的显式标记。
+  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels)
+    || task.autoFallbackRestoreBlocked === true;
 
   const sectionClass = 'rounded-xl border border-border bg-surface p-4';
   const sectionTitleClass = 'text-sm font-semibold text-foreground mb-3';

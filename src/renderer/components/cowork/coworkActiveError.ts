@@ -330,6 +330,33 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
+  /**
+   * [2026-11-24] Auto 兜底「告知族」三条 —— 与上面 CronRateLimitExhausted
+   * 同构：都是**状态转变的播报**，不是待办。
+   *
+   * 现场（job 5ae2d03a「查询北京天气」，用户报障问题一）：模型被移出
+   * allowlist 后，介入提示「这个任务已连续失败 3 次…」占据了输入框上方的
+   * warning 位、带着「重试」按钮 —— 用户点重试，cron.run 又拿必败的原模型
+   * 起跑（67ms 秒拒），三件事互相矛盾：
+   *   1. 提示说「会自动换模型」，按钮跑的却还是原模型（问题二，主进程
+   *      maybeEngageAutoFallbackBeforeManualRun 已治）；
+   *   2. 文案写死 3 次，任务面板说 4/6（{count} 插值已治）；
+   *   3. 一条「换了个办法在试」的中性告知占了「待办」的位置 —— 本条治这个。
+   * 移进集合后：介入提示照常落对话流卡片；warning 位留给真实的失败原文
+   *（那颗重试按钮从 1124 起点了真的会先切 Auto，语义成立）。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackEngaged,
+  /**
+   * [2026-11-24] 恢复受阻：原模型已下架，任务留在 Auto 继续跑。告知「去
+   * 改配置」而不是「点重试」—— 重试解决不了模型下架。同族同处置。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+  /**
+   * [2026-11-24] 六连败自动关闭：任务开关已拨关，顶上挂「重试」重跑的是
+   * 已停用的任务，语义不成立。结论留对话流（与 1117 拍板的暂停第三态不同：
+   * 这条是收场播报，没有「重新启用」的按钮位诉求）。同族同处置。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackExhausted,
 ]);
 
 /**

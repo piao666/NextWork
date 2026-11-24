@@ -385,6 +385,13 @@ import {
   summarizeCurrentTurnThinkingHistoryForDiagnostics,
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
+import {
+  arbitrateNamedVsRoutedSkill,
+  type NamedSkillCandidate,
+  matchNamedSkillFromPrompt,
+  type NamedSkillMatch,
+  type SkillOverrideNotice,
+} from './namedSkillArbiter';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
 import {
   routeTurnSkill,
@@ -1085,6 +1092,13 @@ type OpenClawRuntimeAdapterOptions = {
   /** 11-12 技能静态加密:加密技能的目录名集合(步骤遮蔽判据,注入自 main.ts)。 */
   getEncryptedSkillDirNames?: () => string[];
   getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
+  /**
+   * 2026-11-24 文字点名技能仲裁：本机技能的 {skillKey, name, nameZh} 候选集，
+   * 用来从 prompt 里识别用户点名的技能（见 namedSkillArbiter）。注入自 main.ts
+   * （skillManager.listSkills 的投影）。缺省 = 本轮不做文字点名识别，行为与
+   * 改动前逐字相同。
+   */
+  getNamedSkillCandidates?: () => readonly NamedSkillCandidate[];
   /** Phase 4 只读期（2026-10-03）：本轮 enabled 的插件索引，喂给意图分类器。
    *  与 getEnabledSkillIndex 同为**同步**取数（每轮 runTurn 里没有 await 的机会），
    *  实现见 pluginManager.listPluginIndexSync。
@@ -9561,6 +9575,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.warn('[SkillCatalog] Failed to resolve skill filter keys; using requested keys.', error);
       turnSkillIds = normalizeSkillFilterKeys(turnSkillIds);
     }
+    // 2026-11-24 文字点名技能仲裁（用户拍板，见 namedSkillArbiter 头注释）：用户在
+    // prompt 里点名技能（键名或 nameZh）时，与自动路由终选做仲裁——路由选中且与
+    // 点名不同 → 路由赢，答复开头说明已自动匹配；路由空/一致 → 回落点名技能。
+    // UI 勾选（turnSkillIds 非空）不参与，仍直接短路路由；媒体技能不参与（点名
+    // 媒体技能已有专门链路）。仲裁只发生在 automaticSkillRoutingAllowed 的轮次
+    // （plan mode / prewarm / workflow / 媒体轮保持原行为）。
+    let namedSkillMatch: NamedSkillMatch | null = null;
+    if ((turnSkillIds?.length ?? 0) === 0 && this.options.getNamedSkillCandidates) {
+      try {
+        const namedSkillCandidates = this.options.getNamedSkillCandidates() ?? [];
+        namedSkillMatch = matchNamedSkillFromPrompt(effectivePrompt, namedSkillCandidates);
+      } catch (error) {
+        console.warn('[SkillRouter] failed to match named skill from prompt; continuing without named-skill arbitration.', error);
+        namedSkillMatch = null;
+      }
+    }
     // Read unconditionally, even when automatic routing is off: the [ToolSurface]
     // diagnostic below always reports skillIndexCount.
     let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
@@ -10858,9 +10888,30 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // the model sync and the gateway warm-up. Awaiting at the original site
     // keeps the ordering the rest of the turn depends on: `turnSkillIds` is
     // final before buildTurnCapabilityPrompt below.
+    // 2026-11-24 文字点名技能仲裁：路由终选不再无条件覆写——先与 namedSkillMatch
+    // 过 arbitrateNamedVsRoutedSkill（路由赢+说明 / 回落点名 / 无点名照旧）。
+    let skillOverrideNotice: SkillOverrideNotice | null = null;
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
-      turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      const routedSkillId = skillRouteOutcome.selectedSkillId;
+      const routedDisplayName = routedSkillId
+        ? enabledSkillIndex.find(entry => entry.id === routedSkillId)?.name
+        : undefined;
+      const arbitration = arbitrateNamedVsRoutedSkill({
+        namedMatch: namedSkillMatch,
+        routedSkillId,
+        routedDisplayName,
+      });
+      turnSkillIds = arbitration.finalSkillIds;
+      skillOverrideNotice = arbitration.notice;
+      // 与 routing completed 同款观测口径：复测时用四件套（named/routed/final/notice）。
+      console.log(
+        '[SkillRouter] named skill arbitration.',
+        `named=${namedSkillMatch?.skillKey ?? 'none'}.`,
+        `routed=${routedSkillId ?? 'none'}.`,
+        `final=${arbitration.finalSkillIds.join(',') || 'none'}.`,
+        `notice=${skillOverrideNotice ? 'yes' : 'no'}.`,
+      );
       // （2026-11-04 修复③：Phase 2 的 `[SkillRoute][readonly]` 一致率对照日志已
       // 删除 —— 一致率 81.6% < 90%，结论已出、Phase 2 观测终止，two-stage 是
       // 唯一技能选择链路。摘除清单见上面分类器块的注释。）
@@ -10911,6 +10962,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       routedPlugins,
       skillCatalogSkillKeys,
       encryptedSkillKeys,
+      skillOverrideNotice,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
       widgetRenderDelegated: this.options.isWidgetRenderDelegated?.() === true,
@@ -16167,23 +16219,30 @@ this.logAssistantModelLabel(
    * 这条是**说一个转变**（从下一轮起自动换模型跑、成功换回），不是报错：三次
    * 失败各有出口，任务状态 / 错误条 / 运行历史 / 失败计数都在那条路上。会话
    * status 与 IM 刻意不动，理由与超时那条一字不差。
+   *
+   * [2026-11-24] errorCount 透传（问题一）：介入提示的文案带 {count} 插值 ——
+   * 此前写死「已连续失败 3 次」，而实际介入常发生在第 4/5 次失败上（15s 轮询
+   * 观察 + 手动重试把计数顶过 3），任务面板显示 4/6、对话框说 3，两处口径
+   * 分裂。errorCount 缺席时回落 3（旧文案语义）。
    */
-  surfaceCronAutoFallbackEngaged(jobId: string): void {
+  surfaceCronAutoFallbackEngaged(jobId: string, errorCount?: number): void {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return;
 
     const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
     if (!sessionId) return;
 
-    this.writeAutoFallbackEngagedNotice(sessionId, normalizedJobId);
+    this.writeAutoFallbackEngagedNotice(sessionId, normalizedJobId, errorCount);
   }
 
   /** Auto 兜底介入那条的落库（形态抄 writeTimeoutExhaustedNotice，理由同源）。 */
   private writeAutoFallbackEngagedNotice(
     sessionId: string,
     cronJobId: string,
+    errorCount?: number,
   ): void {
-    const content = t(CoworkErrorI18nKey.CronAutoFallbackEngaged);
+    const count = Math.max(1, Math.floor(errorCount ?? 3));
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackEngaged, { count });
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
     const noticeMsg = this.store.addMessage(sessionId, {
@@ -16199,6 +16258,57 @@ this.logAssistantModelLabel(
       '[CronRunStatus] auto model fallback engaged, surfacing the notice.',
       `Session ${sessionId}.`,
       `Job ${cronJobId}.`,
+      `Consecutive errors ${count}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-24] Auto 兜底**恢复受阻** → 往该任务的会话里补一条「请重新选模型」
+   * 提示。触发条件（CronJobService.restoreAutoFallbackModel 的预检）：任务在
+   * Auto 阶段跑成了一轮，但原模型已确定不在引擎 allowlist（模型下架/渠道清退）
+   * —— 恢复只会复活「切 Auto → 成功 → 恢复 → 秒拒」死循环，所以不恢复、任务
+   * 留在 Auto 继续跑。与介入/用尽那两条同构：中性告知（说清「现在靠谁在跑 +
+   * 用户该做什么」），不动会话 status；台账标记保证只响一次。会话按 jobId 找，
+   * 找不到静默跳过。
+   */
+  surfaceCronAutoFallbackModelUnavailable(jobId: string, originalModel: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeAutoFallbackModelUnavailableNotice(sessionId, normalizedJobId, originalModel);
+  }
+
+  /** 恢复受阻那条的落库（形态同上，理由同源）。 */
+  private writeAutoFallbackModelUnavailableNotice(
+    sessionId: string,
+    cronJobId: string,
+    originalModel: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackModelUnavailable, {
+      model: originalModel.trim(),
+    });
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] auto model fallback restore blocked (model unavailable), surfacing the notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+      `Model ${originalModel}.`,
     );
     this.emit('message', sessionId, noticeMsg);
     this.emit('error', sessionId, content);

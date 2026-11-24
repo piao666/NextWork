@@ -37,6 +37,7 @@ import {
 } from './constants';
 import {
   clearAutoFallbackLedger,
+  markAutoFallbackRestoreBlocked,
   readAutoFallbackLedger,
   writeAutoFallbackLedger,
 } from './cronAutoFallbackLedger';
@@ -371,6 +372,34 @@ interface CronJobServiceDeps {
     /** 介入时的连续失败次数（恒 3）。 */
     errorCount: number;
   }) => void;
+  /**
+   * [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，成功后**不**
+   * 恢复、任务留在 Auto）→ 调用方往该任务的会话里补一条「请重新选模型」提示
+   *（落点 openclawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable）。
+   * 只在「每次成功撞预检且台账还没打过标记」的那一刻唤起一次（模型回到
+   * allowlist 再成功、或用户改模型，都走正常恢复/清台账路径）。同步、无返回
+   * 值、不许抛（轮询尾段调用；调用方自己兜异常）。
+   */
+  onAutoFallbackRestoreBlocked?: (info: {
+    jobId: string;
+    /** 受阻的原模型（payload.model 原值，含 provider 前缀）。 */
+    originalModel: string;
+  }) => void;
+  /**
+   * [2026-11-24] 模型可用性预检：给定模型 ref，它是否仍在引擎的
+   * `agents.defaults.modelPolicy.allow` 白名单里（正是拒绝 cron run 的那道闸，
+   * 现场判词 `automation model override '...' rejected by
+   * agents.defaults.modelPolicy.allow`）。
+   *
+   * 返回语义：true = 确定在；false = **确定不在**（恢复会复活死循环，改为
+   * 不恢复+一次性提示）；null / 钩子缺席 = 判不了（配置读不到、含通配符、
+   * job 挂了自定义 agent 等保守场景）→ 维持旧行为照恢复。**宁可判不了也别
+   * 误判 false**：误判 true 只是把预检退化成无预检（旧循环），误判 false 会把
+   * 好模型永久留在 Auto。
+   *
+   * 只读、同步、不许抛（预检侧自己兜异常）。
+   */
+  isModelAllowedByEngine?: (modelRef: string) => boolean | null;
   /**
    * [2026-11-16] Auto 兜底也没救回来（6 连败）→ 任务已自动关闭，往会话里补
    * 一条结论（落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted）。
@@ -1268,6 +1297,13 @@ export class CronJobService {
     jobId: string;
     errorCount: number;
   }) => void;
+  /** 见 CronJobServiceDeps.onAutoFallbackRestoreBlocked（1124 恢复受阻提示）。 */
+  private readonly onAutoFallbackRestoreBlocked?: (info: {
+    jobId: string;
+    originalModel: string;
+  }) => void;
+  /** 见 CronJobServiceDeps.isModelAllowedByEngine（1124 恢复前预检）。 */
+  private readonly isModelAllowedByEngine?: (modelRef: string) => boolean | null;
   /** [2026-11-16] Auto 兜底动作（切 Auto / 恢复 / 六连败关闭）在途的 jobId 集合：
    *  动作本身是异步 cron.update，落库前下一轮 poll 可能又观察到同一个失败跳变 ——
    *  没有这道闸会重复发起（engaged 通知也会重复落）。动作结束（成功或失败）移除。 */
@@ -1339,6 +1375,8 @@ export class CronJobService {
     this.onInterruptedRunUnsurfaced = deps.onInterruptedRunUnsurfaced;
     this.onAutoFallbackEngaged = deps.onAutoFallbackEngaged;
     this.onAutoFallbackExhausted = deps.onAutoFallbackExhausted;
+    this.onAutoFallbackRestoreBlocked = deps.onAutoFallbackRestoreBlocked;
+    this.isModelAllowedByEngine = deps.isModelAllowedByEngine;
     this.getSessionModelForRun = deps.getSessionModelForRun;
     this.getCronEmptyRunSupersededRunIds = deps.getCronEmptyRunSupersededRunIds;
     this.taskSnapshot = deps.taskSnapshot;
@@ -1819,6 +1857,14 @@ export class CronJobService {
   }
 
   async runJob(id: string): Promise<boolean> {
+    // [2026-11-24] 手动执行/重试入口的 Auto 兜底前置（问题二治标半）：poll 侧的
+    // maybeEngageAutoFallback 挂在 15s 轮询的「状态跳变」观察上，用户在第 3 次
+    // 失败后十几秒内点重试（对话错误条/立即运行），cron.run 抢在切换落地前发出
+    // —— 第 4 轮仍钉着必败的原模型（现场 job 5ae2d03a：13:48:38 重试 67ms 秒拒，
+    // 切换 13:48:55 才发生）。这里在发 cron.run 之前先按引擎当前 consecutiveErrors
+    // 判一次：已达阈值且仍钉着模型 → 先把 payload.model 清空再跑。失败不拦跑
+    //（预检异常/在途冲突时行为退回旧行为，兜底交给 poll）。
+    await this.maybeEngageAutoFallbackBeforeManualRun(id);
     const client = await this.client();
     const result = await client.request<{
       ok?: boolean;
@@ -2615,7 +2661,8 @@ export class CronJobService {
   }
 
   /**
-   * [2026-11-16] Auto 兜底主钩子（只在 pollOnce 观察到状态跳变时被调）。
+   * [2026-11-16] Auto 兜底主钩子（只在 pollOnce 观察到状态跳变时被调；手动
+   * 执行/重试入口的前置判定在 maybeEngageAutoFallbackBeforeManualRun，判据同源）。
    *
    * 用户拍板口径（原话语义）：连续报错 1-2-3 次用任务原模型跑；第 3 次失败后从
    * 第 4 轮起切 Auto（引擎自动选模型，可每轮不同）；成功一轮就归零——恢复原模型、
@@ -2647,7 +2694,11 @@ export class CronJobService {
    *     Auto 轮成功 → 恢复 glm → 又三连败 → 再 Auto …… **循环但任务永远
    *     活着、产出不断**（Auto 轮扛着）。用户会话里会周期性出现报错条——
    *     这是设计使然（「成功就换回原模型」：原模型是用户选的，不能永久换掉），
-   *     不是 bug；将来若噪音成问题，可加「恢复前预检原模型是否痊愈」的优化。
+   *     不是 bug。**2026-11-24 已加恢复前预检（restoreAutoFallbackModel →
+   *     isModelAllowedByEngine）**：原模型**确定已被移出引擎 allowlist**（模型
+   *     下架/渠道清退，现场 qwen3.5-plus）时不再恢复——留在 Auto + 一次性
+   *     「请重新选模型」提示，这条循环的确定性形态已封死；判不了的（瞬态坏、
+   *     配置读不到）维持本条原行为。
    *   - 系统性故障（欠费/断网/引擎挂，所有模型都报错）：Auto 轮也失败 →
    *     6 连败关开关。**仍会关**，但这是刻意的：6 次全失败说明问题不在模型，
    *     继续刷只浪费配额+刷屏；关的是开关（配置/历史保留，一键重开），
@@ -2698,47 +2749,97 @@ export class CronJobService {
       `[CronJobService] job ${job.id} hit ${errorCount} consecutive failures `
       + `→ engaging Auto model fallback (original model "${pinnedModel}" recorded in the ledger).`,
     );
-    void (async () => {
-      try {
-        // payload.model 置空走 toGatewayPayload 的 `'' → null` 分支（引擎按
-        // null = 删除处理，见其注释——那正是「切 Auto」的既定语义）。message
-        // 等字段一并带上，引擎侧字段级 merge 会保留其余不变。
-        await this.updateJob(job.id, {
-          payload: {
-            kind: PayloadKind.AgentTurn,
-            message: job.payload?.kind === PayloadKind.AgentTurn ? job.payload.message : '',
-            model: '',
-          },
+    void this.performAutoFallbackEngage(job, pinnedModel, errorCount)
+      .finally(() => this.autoFallbackActionsInFlight.delete(job.id));
+  }
+
+  /**
+   * [2026-11-24] 手动执行入口（runJob：错误条重试 / 详情页立即运行 / 超时空跑
+   * 补跑）的 Auto 兜底前置。判据与 poll 侧 maybeEngageAutoFallback 完全同源
+   *（引擎 job.state.consecutiveErrors >= 阈值 且 payload.model 非空），只是
+   * **await 到切换落地**再放行 cron.run —— 手动重试赶不上 15s 轮询的那扇窗就
+   * 补在这里。动作失败/判不了一律放行（预检是优化不是闸），在途冲突（poll 的
+   * engage 正在飞）也放行：那次更新 1-2s 内落地，最坏情形 = 本次重试仍用原
+   * 模型（与旧行为一致），下一轮必然已切。
+   */
+  private async maybeEngageAutoFallbackBeforeManualRun(id: string): Promise<void> {
+    let acquired = false;
+    try {
+      if (this.autoFallbackActionsInFlight.has(id)) return;
+      const job = await this.getJobRaw(id);
+      if (!job || !job.enabled) return;
+      if (job.payload?.kind !== PayloadKind.AgentTurn) return;
+      const pinnedModel = (job.payload.model ?? '').trim();
+      if (!pinnedModel) return;
+      const consecutiveErrors = safeFiniteNumber(job.state.consecutiveErrors ?? 0, 0);
+      if (consecutiveErrors < CronJobService.AUTO_FALLBACK_ERROR_THRESHOLD) return;
+
+      this.autoFallbackActionsInFlight.add(id);
+      acquired = true;
+      console.log(
+        `[CronJobService] job ${id} manually re-run at ${consecutiveErrors} consecutive `
+        + `failures → engaging Auto fallback before the run (poll-side engage may lag).`,
+      );
+      await this.performAutoFallbackEngage(job, pinnedModel, consecutiveErrors);
+    } catch (error) {
+      console.warn(
+        `[CronJobService] failed to engage auto fallback before manual run of job ${id}; falling back to poll-side engage.`,
+        error,
+      );
+    } finally {
+      if (acquired) this.autoFallbackActionsInFlight.delete(id);
+    }
+  }
+
+  /**
+   * engage 的实际动作（cron.update 清 payload.model + 写台账 + 推刷新 + 钩子）。
+   * 调用方自管 autoFallbackActionsInFlight 闸（poll 侧 fire-and-forget、手动入口
+   * await），这里只做纯动作 —— 抛错由调用方各自的 catch/finally 收尾。
+   */
+  private async performAutoFallbackEngage(
+    job: GatewayJob,
+    pinnedModel: string,
+    errorCount: number,
+  ): Promise<void> {
+    try {
+      // payload.model 置空走 toGatewayPayload 的 `'' → null` 分支（引擎按
+      // null = 删除处理，见其注释——那正是「切 Auto」的既定语义）。message
+      // 等字段一并带上，引擎侧字段级 merge 会保留其余不变。
+      await this.updateJob(job.id, {
+        payload: {
+          kind: PayloadKind.AgentTurn,
+          message: job.payload?.kind === PayloadKind.AgentTurn ? job.payload.message : '',
+          model: '',
+        },
+      });
+      // 写台账在 patch 落库之后：万一 cron.update 失败，任务还钉着原模型，
+      // 显示回填也不该发生（台账与引擎状态必须一致，宁可都没切）。
+      const db = this.ledgerDbOrNull();
+      if (db) {
+        writeAutoFallbackLedger(db, {
+          jobId: job.id,
+          originalModel: pinnedModel,
+          engagedAtMs: Date.now(),
         });
-        // 写台账在 patch 落库之后：万一 cron.update 失败，任务还钉着原模型，
-        // 显示回填也不该发生（台账与引擎状态必须一致，宁可都没切）。
-        const db = this.ledgerDbOrNull();
-        if (db) {
-          writeAutoFallbackLedger(db, {
-            jobId: job.id,
-            originalModel: pinnedModel,
-            engagedAtMs: Date.now(),
-          });
-        } else {
-          console.warn(
-            `[CronJobService] auto-fallback ledger unavailable; the original model `
-            + `"${pinnedModel}" cannot be restored/displayed for job ${job.id}.`,
-          );
-        }
-        // 任务已切 Auto 但列表 store 里的还是旧 task —— 主动推全量刷新，
-        // 否则详情页/表单看到的还是「钉着原模型」的残影。
-        this.emitFullRefresh();
-        try {
-          this.onAutoFallbackEngaged?.({ jobId: job.id, errorCount });
-        } catch (error) {
-          console.warn(`[CronJobService] auto-fallback engaged hook failed:`, job.id, error);
-        }
-      } catch (error) {
-        console.warn(`[CronJobService] failed to engage auto fallback for job ${job.id}:`, error);
-      } finally {
-        this.autoFallbackActionsInFlight.delete(job.id);
+      } else {
+        console.warn(
+          `[CronJobService] auto-fallback ledger unavailable; the original model `
+          + `"${pinnedModel}" cannot be restored/displayed for job ${job.id}.`,
+        );
       }
-    })();
+      // 任务已切 Auto 但列表 store 里的还是旧 task —— 主动推全量刷新，
+      // 否则详情页/表单看到的还是「钉着原模型」的残影。
+      this.emitFullRefresh();
+      try {
+        this.onAutoFallbackEngaged?.({ jobId: job.id, errorCount });
+      } catch (error) {
+        console.warn(`[CronJobService] auto-fallback engaged hook failed:`, job.id, error);
+      }
+    } catch (error) {
+      // 自己吞（log 而非抛）：poll 侧 fire-and-forget 不能变成未处理拒绝；
+      // 手动入口的 await 也不该把「兜底没切成」升级成「重试失败」。
+      console.warn(`[CronJobService] failed to engage auto fallback for job ${job.id}:`, error);
+    }
   }
 
   /** 成功一跳：在 Auto 阶段（台账有记录）恢复原模型并清台账。没记录 = 不在 Auto，直接跳过。 */
@@ -2748,6 +2849,18 @@ export class CronJobService {
     if (!db) return;
     const entry = readAutoFallbackLedger(db, jobId);
     if (!entry) return;
+
+    // [2026-11-24] 恢复前预检（治本）：原模型已被移出引擎 allowlist（模型下架/
+    // 渠道清退）时恢复 = 复活死循环——「切 Auto → 成功 → 恢复 → 起跑秒拒 ×N →
+    // 再切 Auto」每 15 分钟转一圈（现场 job 5ae2d03a「查询北京天气」：模型
+    // lobsterai-server/qwen3.5-plus 被清退，13:41-13:53 转了 4 圈）。这种「成功
+    // 也治不好原模型」的确定性失败，出路是提示用户重选模型，而不是反复回装。
+    // 只信「确定不在」（=== false）；判不了（null / 钩子缺席）维持旧行为照恢复
+    //——预检是优化不是闸，别把「读不到配置」误当成「模型没了」。
+    if (this.isModelAllowedByEngine?.(entry.originalModel) === false) {
+      this.blockAutoFallbackRestore(db, jobId, entry);
+      return;
+    }
 
     this.autoFallbackActionsInFlight.add(jobId);
     console.log(
@@ -2790,6 +2903,45 @@ export class CronJobService {
         this.autoFallbackActionsInFlight.delete(jobId);
       }
     })();
+  }
+
+  /**
+   * [2026-11-24] 恢复受阻（预检判原模型确定不在引擎 allowlist）：不恢复、任务
+   * 留在 Auto 继续跑（产出不断），台账打 restoreBlockedNotifiedAtMs 标记并往
+   * 会话补**一次**「请重新选模型」提示。之后每轮成功都会再撞预检，靠标记去重。
+   *
+   * 出口收敛：用户在表单里重选模型（updateJob 非空 model 清台账，1124 判据）/
+   * 原模型回到 allowlist（下一轮成功走正常恢复，恢复时清台账）——两种都会把
+   * 标记连同台账一起消亡，不存在「永久卡死在提示态」。标记写不进（db 抖动）
+   * 就整条跳过：宁可漏提示也别重复刷屏（下一轮成功会再试一次）。
+   *
+   * 同步（在 poll 尾段被调）、不许抛。
+   */
+  private blockAutoFallbackRestore(
+    db: import('better-sqlite3').Database,
+    jobId: string,
+    entry: { originalModel: string; restoreBlockedNotifiedAtMs?: number },
+  ): void {
+    if (entry.restoreBlockedNotifiedAtMs) return; // 已提示过：保持 Auto 静默跑。
+    console.warn(
+      `[CronJobService] job ${jobId} succeeded on Auto fallback but the pinned model `
+      + `"${entry.originalModel}" is no longer allowed by the engine → keeping Auto and `
+      + `asking the user to re-pick the model (no restore loop).`,
+    );
+    try {
+      markAutoFallbackRestoreBlocked(db, jobId);
+    } catch (error) {
+      console.warn(
+        `[CronJobService] failed to mark restore-blocked for job ${jobId}; skipping the notice this round.`,
+        error,
+      );
+      return;
+    }
+    try {
+      this.onAutoFallbackRestoreBlocked?.({ jobId, originalModel: entry.originalModel });
+    } catch (error) {
+      console.warn(`[CronJobService] auto-fallback restore-blocked hook failed:`, jobId, error);
+    }
   }
 
   /**
@@ -2863,6 +3015,12 @@ export class CronJobService {
     if (!db) return task;
     const entry = readAutoFallbackLedger(db, task.id);
     if (!entry) return task;
-    return { ...task, autoFallbackOriginalModel: entry.originalModel };
+    return {
+      ...task,
+      autoFallbackOriginalModel: entry.originalModel,
+      // [2026-11-24] 恢复受阻（模型下架）：面板「请重新选模型」黄条的显式判据
+      //（payload.model 在 Auto 期间为空，isScheduledTaskModelUnavailable 判不出）。
+      ...(entry.restoreBlockedNotifiedAtMs ? { autoFallbackRestoreBlocked: true } : {}),
+    };
   }
 }

@@ -333,6 +333,39 @@ test('应用重启打断任务轮的报错照常上抬 warning', () => {
   expect(result?.cronJobId).toBe('job-1');
 });
 
+// 2026-11-24 用户拍板（诊断包 减肥食谱推荐 533ca878）：任务执行中退出应用 →
+// 重开 → 点错误条的「重试」→ 引擎还在重建 model runtime plugin（"prepared model
+// runtime plugin generation was superseded"），重试轮 15s 后被打死、落
+// RuntimeReloaded。它此前误归系统级（SYSTEM_LEVEL_ERROR_KEYS），warning 不弹 →
+// activeError 为空 → suppressFailureActivity 为假，turn 底部「任务执行失败」行
+// 与消息流里的系统卡片并排两条（用户原话「为啥展示俩文本报错的提示」）。与
+// CronRunInterruptedByRestart 当年移出同款：它就是刚点重试那一轮的当前执行报错，
+// 最新时照常上抬 warning —— 两处重复一起收敛。
+test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded 非系统级）', () => {
+  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+  const runtimeReloaded = message({
+    id: 'e-runtime-reloaded',
+    type: 'system',
+    content: runtimeReloadedCopy,
+    metadata: {
+      isError: true,
+      error: 'prepared model runtime plugin generation was superseded',
+      errorKey: CoworkErrorI18nKey.RuntimeReloaded,
+      cronJobId: 'job-1',
+    },
+  });
+
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+    runtimeReloaded,
+  ]);
+
+  // 上抬 warning：连带 suppressFailureActivity=true（收底部「任务执行失败」行）
+  // 与 suppressedMessageIds（收流内系统卡片）—— 双文案从判定链根上消解。
+  expect(result?.messageId).toBe('e-runtime-reloaded');
+  expect(result?.cronJobId).toBe('job-1');
+});
+
 test('工具执行失败不会点亮模型错误条', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '写个文件' }),

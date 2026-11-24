@@ -44,6 +44,17 @@ export interface CronJobServiceDeps {
     jobId: string;
     errorCount: number;
   }) => void;
+  /** [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，任务留在
+   *  Auto）→ 往会话补「请重新选模型」提示（同上纯透传；见
+   *  CronJobServiceDeps.onAutoFallbackRestoreBlocked）。 */
+  onAutoFallbackRestoreBlocked?: (info: {
+    jobId: string;
+    originalModel: string;
+  }) => void;
+  /** [2026-11-24] 恢复前预检：模型 ref 是否仍在引擎 agents.defaults.
+   *  modelPolicy.allow 白名单（同上纯透传；见
+   *  CronJobServiceDeps.isModelAllowedByEngine——保守三值语义在那边）。 */
+  isModelAllowedByEngine?: (modelRef: string) => boolean | null;
   /**
    * kv 台账存储的 SQLite 句柄（透传 CronJobServiceDeps.getLedgerDb）。
    * 2026-11-12 随「自动换模型重试」链路删除后仅剩 dropped-run 台账在用。
@@ -100,6 +111,8 @@ export function getCronJobService(): CronJobService {
       onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
       onAutoFallbackEngaged: deps.onAutoFallbackEngaged,
       onAutoFallbackExhausted: deps.onAutoFallbackExhausted,
+      onAutoFallbackRestoreBlocked: deps.onAutoFallbackRestoreBlocked,
+      isModelAllowedByEngine: deps.isModelAllowedByEngine,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
       getCronEmptyRunSupersededRunIds: deps.getCronEmptyRunSupersededRunIds,

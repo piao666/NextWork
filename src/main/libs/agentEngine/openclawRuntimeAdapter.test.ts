@@ -3709,6 +3709,12 @@ function createRunTurnAdapter(options: {
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
   skillCatalogEntryCount?: number;
   skillCatalogSkillKeys?: string[];
+  /** 2026-11-24 文字点名技能仲裁：注入后自动路由两段才会在测试里真跑。 */
+  enabledSkillIndex?: Array<{ id: string; name: string; description: string }>;
+  skillRouterPort?: number;
+  shortlistTurnSkills?: (options: unknown) => Promise<Array<{ id: string; name: string; description: string }>>;
+  routeTurnSkill?: (options: unknown) => Promise<string | null>;
+  namedSkillCandidates?: Array<{ skillKey: string; name?: string; nameZh?: string }>;
   /** chat.history 返回的 messages（默认空数组 = run 不在历史里）。 */
   chatHistoryMessages?: Array<Record<string, unknown>>;
   /** true = chat.history 回显最近一次 chat.send 的 idempotencyKey（模拟引擎迟到收单）。 */
@@ -3800,6 +3806,21 @@ function createRunTurnAdapter(options: {
       : {}),
     ...(options.skillCatalogSkillKeys
       ? { getSkillCatalogSkillKeys: () => options.skillCatalogSkillKeys ?? [] }
+      : {}),
+    ...(options.enabledSkillIndex
+      ? { getEnabledSkillIndex: () => options.enabledSkillIndex ?? [] }
+      : {}),
+    ...(options.skillRouterPort !== undefined
+      ? { getSkillRouterPort: () => options.skillRouterPort ?? null }
+      : {}),
+    ...(options.shortlistTurnSkills
+      ? { shortlistTurnSkills: options.shortlistTurnSkills as never }
+      : {}),
+    ...(options.routeTurnSkill
+      ? { routeTurnSkill: options.routeTurnSkill as never }
+      : {}),
+    ...(options.namedSkillCandidates
+      ? { getNamedSkillCandidates: () => options.namedSkillCandidates ?? [] }
       : {}),
   });
   adapter.gatewayClient = {
@@ -10602,6 +10623,138 @@ test('continueSession normalizes an explicit directory id to the OpenClaw skill 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices']);
+});
+
+// ── 2026-11-24 文字点名技能仲裁（用户拍板：仅文字点名走「路由赢+答复说明」）──
+
+test('named skill loses to a different routed skill and injects the override notice', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const { adapter, requests } = createRunTurnAdapter({
+      skillCatalogSkillKeys: ['product-survey', 'consulting-analysis'],
+      enabledSkillIndex: [
+        { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+        { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+      ],
+      skillRouterPort: 8923,
+      shortlistTurnSkills: async () => [
+        { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+      ],
+      routeTurnSkill: async () => 'consulting-analysis',
+      namedSkillCandidates: [
+        { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+      ],
+    });
+
+    await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+      skillIds: [],
+      allowAutomaticSkillRouting: true,
+    });
+
+    const chatSend = requests.find(request => request.method === 'chat.send');
+    expect(chatSend?.params.skillFilter).toEqual(['consulting-analysis']);
+    expect(chatSend?.params.message).toContain('技能仲裁说明');
+    expect(chatSend?.params.message).toContain('产品调查');
+    expect(chatSend?.params.message).toContain('咨询分析');
+    expect(log).toHaveBeenCalledWith('[SkillRouter] named skill arbitration.',
+      'named=product-survey.',
+      'routed=consulting-analysis.',
+      'final=consulting-analysis.',
+      'notice=yes.');
+  } finally {
+    log.mockRestore();
+  }
+});
+
+test('named skill wins with no notice when routing selects the same skill', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    enabledSkillIndex: [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    routeTurnSkill: async () => 'product-survey',
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['product-survey']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('named skill is the fallback when routing returns no selection', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    enabledSkillIndex: [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [],
+    routeTurnSkill: async () => null,
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['product-survey']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('an explicit UI skill selection bypasses named-skill arbitration entirely', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: ['docx'],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('routing without a named skill keeps the pre-arbitration behavior', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    skillCatalogSkillKeys: ['consulting-analysis'],
+    enabledSkillIndex: [
+      { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [
+      { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+    ],
+    routeTurnSkill: async () => 'consulting-analysis',
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '帮我做个竞品分析', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['consulting-analysis']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
 });
 
 test('continueSession does not add the catalog to a dedicated media generation turn', async () => {

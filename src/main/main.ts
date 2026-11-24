@@ -1885,6 +1885,51 @@ const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean =>
 };
 
 /**
+ * [2026-11-24] 模型可用性预检（CronJobService.isModelAllowedByEngine 的实现）：
+ * 给定模型 ref（`provider/model`），它是否仍在引擎 `agents.defaults.modelPolicy.allow`
+ * 白名单里 —— 那正是秒拒 cron run 的那道闸（判词 `automation model override '…'
+ * rejected by agents.defaults.modelPolicy.allow`，现场 job 5ae2d03a）。
+ *
+ * 保守口径（**宁可判不了，绝不误判 false**——误判 false 会把好模型永久留在 Auto）：
+ *   - true：白名单是显式非空的精确 ref 数组，且 ref 在其中（忽略首尾空白；
+ *     两侧都剥 `#profile` 后缀再比，与引擎 normalizeModelSelection 的宽容一致）；
+ *   - null：配置读不到 / manager 未起 / 白名单缺席或为空（引擎走 legacy
+ *     `agents.defaults.models` 派生路径，判不了）/ 数组里有任何含 `*` 的通配条目
+ *     （本函数不实现通配求值，交给引擎）；
+ *   - false：白名单可判且 ref 确定不在。
+ *
+ * 只读、同步、每次调用现读文件（成功恢复一跳才撞一次，频率 = 任务的调度周期，
+ * 不值得缓存）。注意本判据不含 `agents.entries.<agentId>` 的 per-agent 覆盖 ——
+ * job 挂自定义 agent 时调用方（restoreAutoFallbackModel）拿不到 agentId，此处
+ * 只看 defaults；引擎侧 resolveConfiguredModelPolicyAllow 是 agent 优先，但本
+ * App 创建的 cron job 均跑默认 agent（sessionKey `agent:main:cron:…`），口径一致。
+ */
+const openClawModelAllowedByEnginePolicy = (modelRef: string): boolean | null => {
+  const normalizedRef = modelRef.trim().split('#')[0]?.trim() ?? '';
+  if (!normalizedRef) return null;
+  try {
+    const configPath = getOpenClawEngineManager().getConfigPath();
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      agents?: {
+        defaults?: { modelPolicy?: { allow?: unknown } };
+      };
+    };
+    const allow = parsed.agents?.defaults?.modelPolicy?.allow;
+    if (!Array.isArray(allow) || allow.length === 0) return null; // 无显式白名单 = 判不了
+    const entries = allow.filter((entry): entry is string => typeof entry === 'string');
+    if (entries.length !== allow.length) return null; // 混入非字符串结构 = 判不了
+    if (entries.some(entry => entry.includes('*'))) return null; // 通配条目 = 判不了
+    const normalizedAllow = new Set(
+      entries.map(entry => entry.trim().split('#')[0]?.trim() ?? '').filter(Boolean),
+    );
+    return normalizedAllow.has(normalizedRef);
+  } catch (error) {
+    console.debug('[CronJobService] engine modelPolicy precheck failed; treating as undecidable.', error);
+    return null;
+  }
+};
+
+/**
  * 「配置最后一次**同步成功**」的时刻 —— 只服务于下面 openClawGatewayStartedBeforeConfigWrite。
  *
  * 为什么需要这个锚点（2026-09-28 实测。用户报「改完了感觉中间思考时间、正在准备请求要等
@@ -5434,6 +5479,14 @@ const getCoworkEngineRouter = () => {
             return () => (manager ??= new PluginManager(getCoworkStore())).listPluginIndexSync();
           })(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
+          // 2026-11-24 文字点名技能仲裁：prompt 里点名技能（键名/nameZh）的识别候选
+          // 集（见 namedSkillArbiter）。listSkills 含加密技能（元数据已解密读取，
+          // skillKey/nameZh 可用），点名匹配只碰名字不碰正文。
+          getNamedSkillCandidates: () => getSkillManager().listSkills().map(skill => ({
+            skillKey: skill.skillKey,
+            name: skill.name,
+            nameZh: skill.nameZh,
+          })),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
           // 11-12 技能静态加密:加密技能目录名(运行步骤 read 结果遮蔽判据;
@@ -16676,9 +16729,22 @@ if (sessionAgentId !== 'main') {
      * 往该任务的会话里补一条中性提示。同步、不许抛（轮询尾段调用；adapter 侧
      * 找不到会话时静默跳过，取舍与超时那条相同）。
      */
-    onAutoFallbackEngaged: ({ jobId }) => {
-      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId);
+    onAutoFallbackEngaged: ({ jobId, errorCount }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId, errorCount);
     },
+    /**
+     * [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，任务留在 Auto
+     * 继续跑）→ 往该任务的会话里补一条「请重新选模型」提示。同步、不许抛（同上）。
+     */
+    onAutoFallbackRestoreBlocked: ({ jobId, originalModel }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable(jobId, originalModel);
+    },
+    /**
+     * [2026-11-24] 恢复前预检：读引擎 openclaw.json 的
+     * agents.defaults.modelPolicy.allow（正是秒拒 cron run 的那道闸），判断
+     * 原模型是否仍在白名单。保守口径见 openClawModelAllowedByEnginePolicy。
+     */
+    isModelAllowedByEngine: modelRef => openClawModelAllowedByEnginePolicy(modelRef),
     /**
      * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
      * 补一条结论。同步、不许抛（同上）。
