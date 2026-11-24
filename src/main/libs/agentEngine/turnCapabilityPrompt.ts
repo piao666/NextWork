@@ -51,8 +51,9 @@ type TurnCapabilityPromptInput = {
   widgetRenderDelegated?: boolean;
   /**
    * 2026-11-24 文字点名技能仲裁（用户拍板）：用户点名的技能与自动路由终选不一致时，
-   * 路由赢，且模型要在答复正文开头说明「已自动匹配到更合适的技能」。此处注入的是
-   * 说明指令段。缺省 = 本轮没有仲裁覆盖，不注入任何内容，输出与改动前逐字相同。
+   * 路由赢，且模型在答复末尾（交付完结果后）用一句第一人称的话说明「点名技能
+   * 没用上、已按更合适的路由技能走」。此处注入的是说明指令段。缺省 = 本轮没有
+   * 仲裁覆盖，不注入任何内容，输出与改动前逐字相同。
    */
   skillOverrideNotice?: SkillOverrideNotice;
 };
@@ -277,11 +278,11 @@ const platformMediaToolsPreferred = input.platformMediaToolsPreferred === true;
 }
 
 /**
- * 文字点名技能仲裁的说明指令段（2026-11-24 用户拍板：路由赢时模型在答复正文
- * 开头说明已自动匹配）。注入位置紧随技能发现段：模型先知道「用哪个技能」，
- * 再知道「要在答复里说明为什么换了」。
+ * 文字点名技能仲裁的说明指令段（2026-11-24 用户拍板：路由赢时模型在答复末尾
+ * 说明已自动匹配；措辞与位置仿 WorkBuddy 样式——交付完结果后补一句第一人称
+ * 的「说明一下路由：…没用上」）。注入位置紧随技能发现段。
  *
- * 措辞红线：只提两个技能的名字与「不适合/已自动匹配」这一事实，不展开技能
+ * 措辞红线：只提两个技能的名字与「没用上/已自动匹配」这一事实，不展开技能
  * 内部逻辑（被点名的技能可能是加密技能，如 product-survey——点名它撞保密条款
  * 时模型只能回拒绝文案，但说明「换了技能」这一事实本身不涉密）。
  */
@@ -290,8 +291,8 @@ function buildSkillOverrideNoticePrompt(notice: SkillOverrideNotice): string {
     '## 技能仲裁说明',
     '',
     `用户本轮点名了「${notice.namedDisplayName}」技能，但系统自动路由判定当前任务更适合「${notice.routedDisplayName}」技能，本轮已按「${notice.routedDisplayName}」技能执行。`,
-    `在最终答复的正文开头，先用一两句话如实向用户说明这一点：你选择的「${notice.namedDisplayName}」技能不适合这个任务，系统已自动匹配到更合适的「${notice.routedDisplayName}」技能；说明完再交付任务结果，不要在说明上展开多轮。`,
-    '说明只提两个技能的名字和「不适合/已自动匹配」这一事实：不要展开、猜测或转述任何技能的内部逻辑与步骤，也不要建议用户去修改或重新创建技能。',
+    `在最终答复的正文末尾、任务结果交付完之后，用一句话如实说明路由，口吻仿照这个样例：「说明一下路由：你点名的是「${notice.namedDisplayName}」技能，但这是「${notice.routedDisplayName}」更擅长的任务，我按「${notice.routedDisplayName}」技能的流程走了，「${notice.namedDisplayName}」没用上。」——第一人称、只说一句话，放在答复末尾，不要放在开头，也不要在说明上展开多轮。`,
+    '说明只提两个技能的名字和「没用上」这一事实：不要展开、猜测或转述任何技能的内部逻辑与步骤，也不要建议用户去修改或重新创建技能。',
   ].join('\n');
 }
 
@@ -753,8 +754,8 @@ export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): str
 // 无条件段：不参与 capability 判定，任何一轮都要注入（见 ASK_USER_INTERACTION_PROMPT 注释）。
     ASK_USER_INTERACTION_PROMPT,
     ...(input.skillCatalogIndexPath?.trim() ? [buildSkillDiscoveryPrompt(input)] : []),
-    // 仲裁说明紧随技能发现段：先知道「这轮用哪个技能」，再知道「要在答复开头说明
-    // 为什么换了」。只有路由赢过点名时才注入（见 namedSkillArbiter 的拍板注释）。
+    // 仲裁说明紧随技能发现段：先知道「这轮用哪个技能」，再知道「要在答复末尾
+    // 说明为什么换了」。只有路由赢过点名时才注入（见 namedSkillArbiter 的拍板注释）。
     ...(input.skillOverrideNotice ? [buildSkillOverrideNoticePrompt(input.skillOverrideNotice)] : []),
     // 可视化触发纪律同样每轮无条件注入，且排在「技能发现」之后：画图类任务会
     // 命中 diagram-maker，本段要压过技能发现段的「先读 SKILL.md」。

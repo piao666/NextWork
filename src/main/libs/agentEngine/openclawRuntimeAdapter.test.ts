@@ -10654,6 +10654,9 @@ test('named skill loses to a different routed skill and injects the override not
     const chatSend = requests.find(request => request.method === 'chat.send');
     expect(chatSend?.params.skillFilter).toEqual(['consulting-analysis']);
     expect(chatSend?.params.message).toContain('技能仲裁说明');
+    expect(chatSend?.params.message).toContain('说明一下路由');
+    expect(chatSend?.params.message).toContain('没用上');
+    expect(chatSend?.params.message).toContain('正文末尾');
     expect(chatSend?.params.message).toContain('产品调查');
     expect(chatSend?.params.message).toContain('咨询分析');
     expect(log).toHaveBeenCalledWith('[SkillRouter] named skill arbitration.',
