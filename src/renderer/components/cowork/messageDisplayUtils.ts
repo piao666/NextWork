@@ -964,6 +964,399 @@ export const getToolResultRawText = (message: CoworkMessage): string => {
   return '';
 };
 
+export interface CanvasWidgetPayload {
+  url: string;
+  viewId?: string;
+  title?: string;
+  preferredHeight?: number;
+}
+
+const CANVAS_DOCUMENT_PATH_PREFIX = '/__openclaw__/canvas/documents/';
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+
+const readString = (record: Record<string, unknown> | null, ...keys: string[]): string | undefined => {
+  for (const key of keys) {
+    const value = record?.[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+};
+
+const readNumber = (record: Record<string, unknown> | null, ...keys: string[]): number | undefined => {
+  for (const key of keys) {
+    const value = record?.[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+};
+
+const parseCanvasJson = (raw: string): Record<string, unknown> | null => {
+  const candidates = [raw.trim()];
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(raw.slice(firstBrace, lastBrace + 1));
+  }
+  for (const candidate of candidates) {
+    if (!candidate.startsWith('{') && !candidate.startsWith('[')) continue;
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (Array.isArray(parsed)) {
+        // Some projections serialize a content block array rather than one object.
+        return parsed.find((entry) => {
+          const record = asRecord(entry);
+          return record?.kind === 'canvas' || record?.type === 'canvas';
+        }) as Record<string, unknown> | undefined ?? null;
+      }
+      if (parsed && typeof parsed === 'object') {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // The tool result may wrap JSON in receipt text; try the next candidate.
+    }
+  }
+  return null;
+};
+
+const normalizeCanvasDocumentUrl = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const url = value.trim();
+  if (!url.startsWith(CANVAS_DOCUMENT_PATH_PREFIX)) return null;
+  if (url.includes('..') || url.includes('://') || url.includes('\\')) return null;
+  if (/[\u0000-\u001f\u007f]/.test(url) || url.length > 2048) return null;
+  return url;
+};
+
+const MAX_CANVAS_SCAN_DEPTH = 8;
+const MAX_CANVAS_SCAN_NODES = 400;
+
+const canvasFromRecord = (record: Record<string, unknown>): CanvasWidgetPayload | null => {
+  if (record.kind === 'canvas') {
+    const view = asRecord(record.view);
+    const presentation = asRecord(record.presentation);
+    const url = normalizeCanvasDocumentUrl(view?.url ?? view?.entryUrl);
+    if (!url) return null;
+    return {
+      url,
+      viewId: readString(view, 'id', 'docId'),
+      title: readString(presentation, 'title') ?? readString(view, 'title'),
+      preferredHeight: readNumber(presentation, 'preferredHeight', 'preferred_height')
+        ?? readNumber(view, 'preferredHeight', 'preferred_height'),
+    };
+  }
+  if (record.type === 'canvas') {
+    const preview = asRecord(record.preview);
+    if (!preview || preview.kind !== 'canvas') return null;
+    const url = normalizeCanvasDocumentUrl(preview.url);
+    if (!url) return null;
+    return {
+      url,
+      viewId: readString(preview, 'viewId'),
+      title: readString(preview, 'title'),
+      preferredHeight: readNumber(preview, 'preferredHeight'),
+    };
+  }
+  return null;
+};
+
+/**
+ * Walks a tool result tree looking for a Canvas document reference. The result
+ * may be nested arbitrarily deep because `tool_search` proxies `show_widget`
+ * through `tool_call`, whose result wraps both a `details` object and a
+ * `content[].text` JSON string. Strings that look like JSON are parsed again.
+ */
+const findCanvasPayload = (
+  value: unknown,
+  depth: number,
+  budget: { remaining: number },
+): CanvasWidgetPayload | null => {
+  if (depth > MAX_CANVAS_SCAN_DEPTH || budget.remaining <= 0) return null;
+  budget.remaining -= 1;
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+    try {
+      return findCanvasPayload(JSON.parse(trimmed) as unknown, depth + 1, budget);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const hit = findCanvasPayload(entry, depth + 1, budget);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const record = asRecord(value);
+  if (!record) return null;
+  const direct = canvasFromRecord(record);
+  if (direct) return direct;
+
+  const visited = new Set<string>();
+  const preferredKeys = ['result', 'details', 'output', 'data', 'content', 'preview', 'toolResult'];
+  for (const key of preferredKeys) {
+    if (!(key in record)) continue;
+    visited.add(key);
+    const hit = findCanvasPayload(record[key], depth + 1, budget);
+    if (hit) return hit;
+  }
+  for (const [key, child] of Object.entries(record)) {
+    if (visited.has(key) || !child) continue;
+    if (typeof child !== 'object' && typeof child !== 'string') continue;
+    const hit = findCanvasPayload(child, depth + 1, budget);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+/**
+ * Detects a `show_widget` Canvas preview in a tool_result message.
+ *
+ * Shapes reaching this renderer:
+ *  A. Raw show_widget result: { kind: "canvas", view: { id, url }, presentation: {...} }
+ *  B. Gateway history projection: { type: "canvas", preview: { kind: "canvas", url, ... } }
+ *  C. tool_call proxy result: { tool: {...}, result: { details: A, content: [{ text: "A as JSON" }] } }
+ */
+export const parseCanvasWidgetPayload = (message: CoworkMessage): CanvasWidgetPayload | null => {
+  const raw = getToolResultRawText(message);
+  if (!raw.trim()) return null;
+  const parsed = parseCanvasJson(raw);
+  if (parsed) {
+    const hit = findCanvasPayload(parsed, 0, { remaining: MAX_CANVAS_SCAN_NODES });
+    if (hit) return hit;
+  }
+  return findCanvasPayload(raw, 0, { remaining: MAX_CANVAS_SCAN_NODES });
+};
+
+/**
+ * 引擎的 `[embed ...]` 短代码：官方 Control UI 在渲染助手正文前会把它抽出来，
+ * 换成内联 Canvas 卡片（`openclaw/src/chat/canvas-render.ts` 的 extractCanvasShortcodes）。
+ *
+ * 2026-11-11 实测：模型按引擎 system prompt 在正文里写了
+ * `[embed ref="cv_1a43…" title="用户登录流程图" height="520" /]`，而客户端没实现这套
+ * 解析，于是原始标记直接以文本露出来，卡片还从 tool_result 那条路径又渲染了一张、
+ * 位置落在整轮最上面 —— 既重复又和文字脱节。
+ *
+ * 这里按引擎同一套语义处理：识别自闭合与成对两种写法、跳过代码围栏里的示例、
+ * `ref` 折算成文档 URL、`height` 折算成卡片高度、`target` 不是 assistant_message 的忽略。
+ * 解析结果按位置切段，卡片就渲染在标记那一行的位置上。
+ */
+export type AssistantContentSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'canvas'; payload: CanvasWidgetPayload };
+
+const CANVAS_EMBED_BLOCK_RE = /\[embed\s+([^\]]*?[^\]/]|)\]([\s\S]*?)\[\/embed\]/gi;
+// 2026-11-18（会话 ee1131d2）：模型把三处 embed 都写成 HTML 风格的 `[embed ref="…" />`
+// （漏了 `]`），旧正则只认 `/]`，标记原文露在正文里，卡片也全部退回 tool_result 路径、
+// 堆在正文上方。结尾 `/]`、`/>]`、`/>` 都按自闭合识别。
+const CANVAS_EMBED_SELF_CLOSING_RE = /\[embed\s+([^\]]*?)\/(?:>?\]|>)/gi;
+// 2026-11-23 实测：模型把结尾写成 `height="520" /"]`（`/` 后多一个引号），上面的正则
+// 要求 `/` 紧跟 `]`，匹配不上，标记原文露在正文里。属性本来就由 parseCanvasEmbedAttributes
+// 单独按 key="value" 抽取，结尾的杂字符不影响，所以兜底：同一行内 `[embed` 到第一个 `]`
+// 都当自闭合标记。与成对写法的开标签同起点时，排序稳定、成对写法先入列表会胜出。
+const CANVAS_EMBED_LENIENT_RE = /\[embed\s+([^\]\n]*)\]/gi;
+
+// 2026-11-19 实测：模型把 embed 写成 `[embed ref=“cv_…” title=“…” height=“340” /]`
+// （中文输入习惯带出的弯引号），旧正则只认 ASCII `"`/`'`，ref 解析不出 → 标记原文露在
+// 正文里、卡片退回 tool_result 路径堆到正文上方。弯引号 / 全角引号统一按 ASCII 处理。
+const normalizeEmbedQuotes = (raw: string): string => raw
+  .replace(/[“”„‟″＂]/g, '"')
+  .replace(/[‘’‚‛′＇]/g, "'");
+
+const parseCanvasEmbedAttributes = (input: string): Record<string, string> => {
+  const attributes: Record<string, string> = {};
+  const raw = normalizeEmbedQuotes(input);
+  const re = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw))) {
+    const key = match[1]?.trim().toLowerCase();
+    const value = (match[2] ?? match[3] ?? '').trim();
+    if (key && value) {
+      attributes[key] = value;
+    }
+  }
+  return attributes;
+};
+
+const canvasPayloadFromEmbedAttributes = (
+  attributes: Record<string, string>,
+): CanvasWidgetPayload | null => {
+  const target = attributes.target?.trim().toLowerCase();
+  if (target && target !== 'assistant_message') return null;
+  const ref = attributes.ref?.trim();
+  const directUrl = attributes.url ? normalizeCanvasDocumentUrl(attributes.url) : null;
+  const url = directUrl
+    ?? (ref
+      ? normalizeCanvasDocumentUrl(`${CANVAS_DOCUMENT_PATH_PREFIX}${encodeURIComponent(ref)}/index.html`)
+      : null);
+  if (!url) return null;
+  const height = attributes.height && Number.isFinite(Number(attributes.height))
+    ? Number(attributes.height)
+    : undefined;
+  return {
+    url,
+    ...(ref ? { viewId: ref } : {}),
+    ...(attributes.title?.trim() ? { title: attributes.title.trim() } : {}),
+    ...(height ? { preferredHeight: height } : {}),
+  };
+};
+
+/** 代码围栏区间：围栏里的 `[embed ...]` 是示例，必须原样保留成文字。 */
+const fencedCodeSpans = (text: string): Array<[number, number]> => {
+  const spans: Array<[number, number]> = [];
+  const re = /^[ \t]*(`{3,}|~{3,})[^\n]*$/gm;
+  let open: { start: number; marker: string } | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    const marker = match[1][0];
+    if (!open) {
+      open = { start: match.index, marker };
+      continue;
+    }
+    if (marker !== open.marker) continue;
+    spans.push([open.start, match.index + match[0].length]);
+    open = null;
+  }
+  if (open) spans.push([open.start, text.length]);
+  return spans;
+};
+
+/**
+ * 把助手正文按 `[embed ...]` 切成「文字 / 卡片」序列。没有可识别标记时原样返回一段文字。
+ */
+export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantContentSegment[] => {
+  const raw = content ?? '';
+  if (!raw.toLowerCase().includes('[embed')) return [{ kind: 'text', text: raw }];
+  const fences = fencedCodeSpans(raw);
+  const isFenced = (index: number) => fences.some(([start, end]) => index >= start && index < end);
+
+  const matches: Array<{ start: number; end: number; payload: CanvasWidgetPayload }> = [];
+  for (const re of [CANVAS_EMBED_BLOCK_RE, CANVAS_EMBED_SELF_CLOSING_RE, CANVAS_EMBED_LENIENT_RE]) {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw))) {
+      const matched = match[0];
+      if (!matched) {
+        re.lastIndex += 1;
+        continue;
+      }
+      const start = match.index ?? 0;
+      if (isFenced(start)) continue;
+      const payload = canvasPayloadFromEmbedAttributes(parseCanvasEmbedAttributes(match[1] ?? ''));
+      if (!payload) continue;
+      matches.push({ start, end: start + matched.length, payload });
+    }
+  }
+  if (matches.length === 0) return [{ kind: 'text', text: raw }];
+
+  matches.sort((left, right) => left.start - right.start);
+  const segments: AssistantContentSegment[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    if (match.start < cursor) continue;
+    const before = raw.slice(cursor, match.start).replace(/^\s+|\s+$/g, '');
+    if (before) segments.push({ kind: 'text', text: before });
+    segments.push({ kind: 'canvas', payload: match.payload });
+    cursor = match.end;
+  }
+  const rest = raw.slice(cursor).replace(/^\s+|\s+$/g, '');
+  if (rest) segments.push({ kind: 'text', text: rest });
+  return segments;
+};
+
+/** 卡片去重键：同一 Canvas 文档的 viewId 稳定，url 兜底。 */
+export const canvasPayloadKey = (payload: CanvasWidgetPayload): string => payload.viewId || payload.url;
+
+/** 本轮一次 show_widget 产出的卡片，以及模型可能拿来当 ref 的别名（调用参数里的 name/title）。 */
+export interface CanvasWidgetSource {
+  payload: CanvasWidgetPayload;
+  aliases: string[];
+}
+
+const CANVAS_ALIAS_KEYS = ['name', 'title', 'widget_name', 'widgetName'];
+const CANVAS_ARG_CONTAINER_KEYS = ['args', 'arguments', 'params', 'input'];
+
+/**
+ * 读出 show_widget 调用参数里的 name/title。工具可能经 `tool_call` 代理调用，
+ * 真实参数包在 `args` 里，所以内外两层都看。
+ */
+export const getCanvasWidgetAliases = (toolInput: unknown): string[] => {
+  const aliases = new Set<string>();
+  const collect = (record: Record<string, unknown> | null) => {
+    for (const key of CANVAS_ALIAS_KEYS) {
+      const value = readString(record, key);
+      if (value) aliases.add(value);
+    }
+  };
+  const root = asRecord(toolInput);
+  collect(root);
+  for (const key of CANVAS_ARG_CONTAINER_KEYS) {
+    const nested = root?.[key];
+    collect(asRecord(typeof nested === 'string' ? parseCanvasJson(nested) : nested));
+  }
+  return [...aliases];
+};
+
+const CANVAS_DOC_ID_RE = /^cv_[0-9a-z]+$/i;
+
+/**
+ * 把正文 `[embed ...]` 解析成真正可加载的卡片。
+ *
+ * 2026-11-12 实测：模型在 show_widget 还没返回时就写了 `[embed ref="login_flow" /]`，
+ * ref 用的是它自己传的 `name`，不是工具返回的 `view.id`；拿到结果后又写了一次
+ * `[embed ref="cv_f59b…" /]`。客户端按 ref 直接拼 URL，第一张 404，第二张正常 ——
+ * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title / 卡片标题」把 ref
+ * 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
+ * 避免露出 404 卡片。
+ */
+export const resolveCanvasEmbedPayload = (
+  embed: CanvasWidgetPayload,
+  sources: CanvasWidgetSource[],
+): CanvasWidgetPayload | null => {
+  const merge = (source: CanvasWidgetSource): CanvasWidgetPayload => ({
+    ...source.payload,
+    ...(embed.title ? { title: embed.title } : {}),
+    ...(embed.preferredHeight ? { preferredHeight: embed.preferredHeight } : {}),
+  });
+  const byUrl = sources.find((source) => source.payload.url === embed.url);
+  if (byUrl) return merge(byUrl);
+  const ref = embed.viewId;
+  if (!ref) return embed;
+  const byId = sources.find((source) => source.payload.viewId === ref);
+  if (byId) return merge(byId);
+  // 同名重画时取最近一次。
+  const byAlias = [...sources].reverse().find((source) => (
+    source.aliases.includes(ref) || source.payload.title === ref
+  ));
+  if (byAlias) return merge(byAlias);
+  if (CANVAS_DOC_ID_RE.test(ref)) return embed;
+  if (embed.title) {
+    const byTitle = [...sources].reverse().find((source) => (
+      source.payload.title === embed.title || source.aliases.includes(embed.title!)
+    ));
+    if (byTitle) return merge(byTitle);
+  }
+  return null;
+};
+
+/** 只保留文字：用于搜索、复制、列表摘要这类不需要卡片的位置。 */
+export const stripCanvasEmbedMarkers = (content: string): string => {
+  const raw = content ?? '';
+  if (!raw.toLowerCase().includes('[embed')) return raw;
+  return splitAssistantContentByCanvasEmbeds(raw)
+    .filter((segment): segment is { kind: 'text'; text: string } => segment.kind === 'text')
+    .map((segment) => segment.text)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
+
 export const getToolResultDisplay = (message: CoworkMessage): string => {
   const rawText = getToolResultRawText(message);
   return hasText(rawText)
@@ -1780,7 +2173,7 @@ const stripMediaFileLinksForDisplay = (value: string): string =>
     .trimEnd();
 
 export const getAssistantMessageDisplayText = (content: string): string =>
-  stripMediaDisplayTokens(stripMediaFileLinksForDisplay(content));
+  stripCanvasEmbedMarkers(stripMediaDisplayTokens(stripMediaFileLinksForDisplay(content)));
 
 const extractLocalVideoPathsFromText = (content: string): string[] => {
   const paths: string[] = [];
@@ -2196,6 +2589,31 @@ export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
     || item.message.metadata?.isCommentary === true
   );
 };
+
+/**
+ * 被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验不过时同一轮会重画，
+ * 旧正文 + 旧卡片原先留在正文区，界面成了「思考→卡片和结果→思考→卡片和结果」。
+ *
+ * 2026-11-17（会话 9d8bbe22）：曾把它收进可折叠过程区，结果展开后旧总结夹在
+ * 「深度思考」之间、且与最终总结几乎同文，用户读成「思考过程里出现了总结」。
+ * 作废总结对用户零价值 —— 渲染层直接不显示（库里保留，排查可查），它 embed 的
+ * 旧卡片同样不渲染。
+ */
+export const isSupersededAssistantMessage = (message: CoworkMessage): boolean => (
+  message.type === 'assistant' && message.metadata?.supersededByRecovery === true
+);
+
+/**
+ * 对话流里整条不渲染的项：空思考块（只剩一行没正文的「深度思考」，还会把前后
+ * 两段工具调用切成两组）与被自愈重驱作废的旧总结（见 isSupersededAssistantMessage）。
+ */
+export const isHiddenTurnItem = (item: ConsolidatedItem): boolean => (
+  item.type === 'assistant'
+  && (
+    (item.message.metadata?.isThinking === true && !hasText(item.message.content))
+    || isSupersededAssistantMessage(item.message)
+  )
+);
 
 type ActivityPhaseKind = 'analysis' | 'creation' | 'validation' | 'delivery' | 'subtask' | 'other';
 

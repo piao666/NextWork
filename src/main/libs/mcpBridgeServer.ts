@@ -112,6 +112,20 @@ export type WebSearchResponse = Record<string, unknown> & {
   success: boolean;
 };
 
+/** nextwork-widget-renderer 插件的出图回调（见 widgetRenderService.ts）。 */
+export type WidgetRenderBridgeRequest = {
+  sessionKey: string;
+  runId?: string;
+  toolCallId?: string;
+  title?: string;
+  widgetCode: string;
+};
+
+export type WidgetRenderBridgeResponse =
+  | { action: 'replace'; widgetCode: string; model: string }
+  | { action: 'passthrough' }
+  | { action: 'block'; reason: string };
+
 export class McpBridgeServer {
   private server: http.Server | null = null;
   private _port: number | null = null;
@@ -124,6 +138,9 @@ export class McpBridgeServer {
   private readonly editorTools = new Map<string, { editorName: string; handler: EditorToolHandler }>();
   private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
   private onWebSearchCallback: ((request: WebSearchRequest) => Promise<WebSearchResponse>) | null = null;
+  private onWidgetRenderCallback:
+    | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
+    | null = null;
 
   constructor(secret: string) {
     this.secret = secret;
@@ -156,6 +173,10 @@ export class McpBridgeServer {
 
   get webSearchCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/web-search` : null;
+  }
+
+  get widgetRenderCallbackUrl(): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/widget-render` : null;
   }
 
   /**
@@ -192,6 +213,12 @@ export class McpBridgeServer {
 
   onWebSearch(callback: (request: WebSearchRequest) => Promise<WebSearchResponse>): void {
     this.onWebSearchCallback = callback;
+  }
+
+  onWidgetRender(
+    callback: (request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>,
+  ): void {
+    this.onWidgetRenderCallback = callback;
   }
 
   /**
@@ -364,6 +391,11 @@ export class McpBridgeServer {
 
     if (req.url?.startsWith('/web-search')) {
       await this.handleWebSearch(req, res);
+      return;
+    }
+
+    if (req.url?.startsWith('/widget-render')) {
+      await this.handleWidgetRender(req, res);
       return;
     }
 
@@ -619,6 +651,46 @@ export class McpBridgeServer {
           success: false,
           error: { code: 'INTERNAL_ERROR', message: 'Web search request failed', retryable: true },
         }));
+      }
+    }
+  }
+
+  /**
+   * 出图回调。处理器未注册时回 passthrough（插件放行原参数，主模型写的若是说明书
+   * 会被 show_widget 当文本渲染 —— 只在启动窗口内可能发生，比整轮拦死好）。
+   * 插件断开连接（工具调用被取消）时中止生成。
+   */
+  private async handleWidgetRender(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    try {
+      const body = await this.readBody(req);
+      const input = JSON.parse(body) as Partial<WidgetRenderBridgeRequest>;
+      if (typeof input.sessionKey !== 'string' || typeof input.widgetCode !== 'string') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'sessionKey and widgetCode are required' }));
+        return;
+      }
+      if (!this.onWidgetRenderCallback) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ action: 'passthrough' }));
+        return;
+      }
+      const result = await this.onWidgetRenderCallback(input as WidgetRenderBridgeRequest, controller.signal);
+      log('INFO', `Widget render ${result.action} in ${Date.now() - startedAt}ms`);
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('ERROR', `Widget render failed after ${Date.now() - startedAt}ms: ${message}`);
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Widget render failed' }));
       }
     }
   }

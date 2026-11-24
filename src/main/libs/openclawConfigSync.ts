@@ -2695,6 +2695,15 @@ const pluginMatches = (
   ...ids: string[]
 ): boolean => ids.includes(plugin.packageId) || ids.includes(plugin.pluginId);
 
+/** show_widget 出图委派插件（openclaw-extensions/nextwork-widget-renderer）。 */
+const WIDGET_RENDERER_PLUGIN_ID = 'nextwork-widget-renderer';
+/**
+ * 出图回调总超时：要容得下「固定模型 + 回落模型」两次尝试，每次最多 300 秒
+ * （src/main/widgetRenderRuntime.ts 的 WIDGET_RENDER_ATTEMPT_TIMEOUT_MS），再留
+ * 60 秒余量给会话解析、提示词组装与网络往返。
+ */
+const WIDGET_RENDER_BRIDGE_TIMEOUT_MS = 660_000;
+
 const isBundledPluginAvailable = (pluginId: string): boolean => {
   return hasBundledOpenClawExtension(pluginId);
 };
@@ -2862,6 +2871,7 @@ type OpenClawConfigSyncDeps = {
   getAskUserCallbackUrl?: () => string | null;
   getMediaCallbackUrl?: () => string | null;
   getWebSearchCallbackUrl?: () => string | null;
+  getWidgetRenderCallbackUrl?: () => string | null;
   getBrowserCallbackUrl?: () => string | null;
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2897,6 +2907,7 @@ export class OpenClawConfigSync {
   private readonly getAskUserCallbackUrl?: () => string | null;
   private readonly getMediaCallbackUrl?: () => string | null;
   private readonly getWebSearchCallbackUrl?: () => string | null;
+  private readonly getWidgetRenderCallbackUrl?: () => string | null;
   private readonly getBrowserCallbackUrl?: () => string | null;
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2932,6 +2943,7 @@ export class OpenClawConfigSync {
     this.getAskUserCallbackUrl = deps.getAskUserCallbackUrl;
     this.getMediaCallbackUrl = deps.getMediaCallbackUrl;
     this.getWebSearchCallbackUrl = deps.getWebSearchCallbackUrl;
+    this.getWidgetRenderCallbackUrl = deps.getWidgetRenderCallbackUrl;
     this.getBrowserCallbackUrl = deps.getBrowserCallbackUrl;
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
@@ -3543,6 +3555,9 @@ export class OpenClawConfigSync {
 
     const hasAskUserPlugin = isBundledPluginAvailable('ask-user-question');
     const hasMediaGenPlugin = isBundledPluginAvailable('lobster-media-generation');
+    const widgetRenderCallbackUrl = this.getWidgetRenderCallbackUrl?.() ?? null;
+    const hasWidgetRenderPlugin = Boolean(widgetRenderCallbackUrl)
+      && isBundledPluginAvailable(WIDGET_RENDERER_PLUGIN_ID);
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
     // model compat hooks (e.g. only grok-4.3 accepts reasoningEffort) plus the
     // OAuth refresh hook for credentials in the auth-profiles store. Declare
@@ -3925,6 +3940,7 @@ export class OpenClawConfigSync {
             : {}),
           ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
+          ...(hasWidgetRenderPlugin ? { [WIDGET_RENDERER_PLUGIN_ID]: pluginEntryWithDefault(WIDGET_RENDERER_PLUGIN_ID, true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -3972,6 +3988,7 @@ export class OpenClawConfigSync {
           OPENCLAW_MEMORY_CORE_PLUGIN_ID,
           ...(hasAskUserPlugin ? ['ask-user-question'] : []),
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
+          ...(hasWidgetRenderPlugin ? [WIDGET_RENDERER_PLUGIN_ID] : []),
           ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled
@@ -4102,6 +4119,21 @@ export class OpenClawConfigSync {
           callbackUrl: mediaCallbackUrl,
           secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
           requestTimeoutMs: 150000,
+        },
+      };
+    }
+
+    // Sync widget renderer plugin config — show_widget drawing is delegated to the
+    // main process (see src/main/libs/agentEngine/widgetRenderService.ts).
+    if (hasWidgetRenderPlugin && widgetRenderCallbackUrl && managedConfig.plugins) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      entries[WIDGET_RENDERER_PLUGIN_ID] = {
+        enabled: true,
+        config: {
+          callbackUrl: widgetRenderCallbackUrl,
+          secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+          requestTimeoutMs: WIDGET_RENDER_BRIDGE_TIMEOUT_MS,
         },
       };
     }

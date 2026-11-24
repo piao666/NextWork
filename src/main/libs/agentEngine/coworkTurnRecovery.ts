@@ -44,7 +44,7 @@
  * 「手选态连重试也一并退出」（而 1014 那次本身又是对 0918~1013「手选轮仍会
  * 静默同模型重驱 2 步」的推翻 —— 这块口径已经翻过两回，动之前先读 adapter 的
  * maybeAutoRetryTurn 护栏注释，那里记着这次放开的依据：引擎 replaySafe 闸门本就
- * 拦着重放，且重发的是 buildTurnRecoveryPrompt 包出的「从中断处继续」）。
+ * 拦着重放，且重发的是 buildTurnRecoveryDirective 包出的「从中断处继续」）。
  * 连带影响：手选态下调用方还要把 `emptyResponse` 那一刀收起 —— D5「空响应直接
  * 换模型」的前提是**换得动**，换不动时它退化成「零重试直接放弃」。
  *
@@ -274,13 +274,31 @@ export type TurnRetryEligibilityInput = {
    */
   unbackedFileWriteClaim?: boolean;
   /**
+   * 正文里直接输出裸 `<svg>`（2026-11-16 现场新增，会话 318ae3ee）：模型对「画订单
+   * 状态机：A→B→C」这类请求，94 秒全程零工具调用，直接把 `<svg width=…>` 写进正文
+   * —— React 渲染报 `The tag <svg> is unrecognized` + `Invalid DOM property
+   * text-anchor`。与上面两条同族：引擎报 isError=false，只能由客户端自己判定。
+   *
+   * 判据（adapter 调用点配成与）：正文含 `<svg` 开标签（looksLikeRawSvgInFinalText）
+   * ∧ 本轮零 `show_widget` 调用（hasTurnShowWidgetToolCall）。只看文本会误伤
+   * 「用户明确要 SVG 文件、模型展示代码」的正常轮次。
+   */
+  rawSvgInFinalText?: boolean;
+  /**
+   * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
+   * 卡片存在文字与线段/框重叠、文字越界等几何问题（判据见
+   * canvasGeometryValidator）。与上面几条同族：引擎报 isError=false，只能由
+   * 客户端自己判定；重发时带结构化反馈（geometryFeedback），模型修正坐标即可。
+   */
+  canvasGeometryIssues?: boolean;
+  /**
    * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
    * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
    * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
    *
    * 引擎侧对 length 只贴一句提示就 complete（terminal-resolution），没有续跑；
    * 主进程 handleChatFinal 的 stoppedByIncomplete 分支原先也直接落终态。这里接进
-   * 统一自愈预算：重发 buildTurnRecoveryPrompt 的「已完成的部分不要重复，从中断处
+   * 统一自愈预算：重发 buildTurnRecoveryDirective 的「已完成的部分不要重复，从中断处
    * 继续」—— 模型看到自己断在哪，接着写或改分块策略（线上会话 e4e6a3d1 用户手动
    * 发「重新生成」后模型正是改分块写盘交付的；Anthropic 官方对 stop_reason=length
    * 的 recipe 也是「部分输出回填 + continue」，同一模式）。
@@ -331,13 +349,13 @@ export type TurnRetryEligibilityInput = {
    *（模型不知道该换一条路），也可能在**上下文**（第 8 次那记 steer 被已经排队的
    * 同批调用吞掉了，见 adapter 的 `buildIdenticalToolCallRepeatFeedback` 注释）。
    * 这两种都是「给一次带判词的重发就能改」，不是「这个模型拿不到」。重发时
-   * `buildTurnRecoveryPrompt` 会把「你已经用完全相同的参数调用了 N 次」这条
+   * `buildTurnRecoveryDirective` 会把「你已经用完全相同的参数调用了 N 次」这条
    * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
    */
   identicalToolCallLoop?: boolean;
 };
 
-/** `buildTurnRecoveryPrompt` 的取证上下文（目前只有同参数死循环一位）。 */
+/** `buildTurnRecoveryDirective` 的取证上下文（目前只有同参数死循环一位）。 */
 export type TurnRecoveryPromptContext = {
   /**
    * 同参数死循环的取证：工具名 + 连续重复次数。见
@@ -430,6 +448,13 @@ export function classifyTurnRetryFailure(
   //（现场用户追问后模型正是这么自愈的：「I didn't actually write the file to disk …
   // let me write it now」）。
   if (input.unbackedFileWriteClaim) return 'retryable';
+  // 裸 SVG 进正文（2026-11-16）：与上面两条同族 —— 引擎报「一切正常」，但这一轮
+  // **明确没拿到结果**（图没走 show_widget，裸 SVG 在 React 里渲染报错）。重发
+  // 「从中断处继续」，模型看到自己上一跳的裸 SVG 与零工具记录，会改调 show_widget。
+  if (input.rawSvgInFinalText) return 'retryable';
+  // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
+  // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
+  if (input.canvasGeometryIssues) return 'retryable';
   // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
   // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
   // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
@@ -513,6 +538,11 @@ export type TurnRetryGiveUpReason =
   | 'total-budget'
   | 'switch-not-allowed'
   /**
+   * 2026-11-17：几何校验重驱的独立预算（1 次）用尽 —— 快速止损，放行带瑕疵的图。
+   * 见 TurnRetryPlanInput.geometryRetryAttempts 的注释。
+   */
+  | 'geometry-budget'
+  /**
    * 这条路根本不通（见 isOfflineNetworkFailure）—— 断网 / DNS 挂了 / 路由不可达。
    * **刻意不走 `resolveTurnRetryPlan`**：那个函数只回答「按预算该怎么走」，而这一位
    * 是「路根本不通」，与预算无关 —— 判据要读 `net.isOnline()` 这个 electron 依赖，
@@ -533,6 +563,18 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
   sameModelAttempts: number;
   /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
   totalStepsUsed: number;
+  /**
+   * 2026-11-17（会话 263a0f10 / 4a1be10b 现场）：几何校验重驱的**独立计数**。
+   *
+   * 现场问题：几何重驱与普通错误共享「每模型 3 次 + 会话 6 步」预算，两个会话
+   * 12 次重驱全部来自几何校验，预算烧光后 as-is 收场（issues=21/23 的图直接放行）。
+   * 用户拍板「重试次数 3→1」：简单图几乎无感（首版就够好），复杂图快速止损
+   *（1 次修不好就放行，不烧预算）。
+   *
+   * 只对 `canvasGeometryIssues` 形态生效：几何重驱最多 1 次（改不好就放行），
+   * 普通错误重试照旧 3 次。计数挂在 turn 上（与 sameModelAttempts 同生命周期）。
+   */
+  geometryRetryAttempts?: number;
   /**
    * 该形态允不允许换模型。缺省 true。2026-11-10 用户改判起，**timeout 一类在
    * auto 态下不再传 false**（原话「auto 模式，只要是报错：重试 3 次，+ 自动换
@@ -572,6 +614,16 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
     return { action: 'give-up', reason: 'total-budget' };
   }
 
+  // 2026-11-17：几何校验重驱独立预算 —— 最多 1 次（快速止损，不烧会话预算）。
+  // 修不好就放行：一张略有瑕疵的图比烧光预算后 as-is 的 21 处 issue 图更可接受，
+  // 且模型在工具入口层还有自发重画的机会（引擎侧 widget-geometry 拦截）。
+  if (input.canvasGeometryIssues === true) {
+    const geometryAttempts = Math.max(0, Math.trunc(input.geometryRetryAttempts) || 0);
+    if (geometryAttempts >= 1) {
+      return { action: 'give-up', reason: 'geometry-budget' };
+    }
+  }
+
   const maxAttempts = resolveTurnRetryMaxAttemptsPerModel();
   const sameModelAttempts = Math.max(0, Math.trunc(input.sameModelAttempts) || 0);
 
@@ -603,6 +655,17 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
 }
 
 /**
+ * 几何校验重驱的范围（2026-11-22）。一轮多图时只有部分卡片有问题，重驱必须只重画
+ * 这些卡片；其余图保留上一轮的真实 view.id，在最终正文复用原来的 embed 标记。
+ */
+export type GeometryRecoveryScope = {
+  /** 有几何问题、需要重画的卡片：`标题（cv_xxx）`。 */
+  redrawCards: string[];
+  /** 校验通过、不要重画的卡片：`标题（cv_xxx）`。 */
+  preservedCards: string[];
+};
+
+/**
  * Recovery prompt appended to the re-driven turn: tells the model the last
  * attempt failed mid-flight and it must continue (not restart) the task.
  * The re-drive reuses the turn's original prompt/options (autoFailover
@@ -616,40 +679,26 @@ export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
  * 它自己无法观测到的事实。判词只陈述**可验证的事实**（工具名 + 次数），
  * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
  * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
- */
-/**
- * 剥掉 buildTurnRecoveryPrompt 自己此前包过的壳（2026-11-18 治本）。
  *
- * 嵌套的成因是一条链：re-drive 用 recoveryPrompt 调 runTurn → runTurn 把**传入的
- * prompt**（此时已是包过壳的恢复语）存进新 turn 的 autoFailover.prompt → 该 turn 再
- * 失败时 buildTurnRecoveryPrompt 又把它当「原始任务」再包一层。诊断包 17c2bcc9 现场：
- * 重发 prompt 29 → 101 → 173 → 245 字符，每层都是同一句「系统提示：……原始任务要求
- * 如下：」，四层嵌套全是自产自销的水字。
+ * `geometryScope` 只在几何校验重驱时传入：默认口径是「上一轮卡片全部作废、必须
+ * 全部重调 show_widget」，一轮多图时会把没问题的那几张也重画一遍（2026-11-21
+ * 电商链路一轮三次 134s/161s 出图，其中两张本来没问题）。传入范围后改为只重画
+ * 问题图，其余图复用原 embed ref。
  *
- * 剥法：文本以本模块的头部句开头时，找到**第一个**「原始任务要求如下：」标记、取其
- * 后面的内容，循环到不再以头部句开头。真正的用户原文极少以这句系统措辞开头；即便
- * 用户刻意粘贴了我们的恢复语，剥掉后语义不损（剩下的就是任务本体）。找不到标记
- * （形态残缺）时原样返回 —— 宁可多包一层，不猜内容。
+ * 2026-11-23（会话 8d5b8fb1「微服务架构示意图」）：本函数原名 buildTurnRecoveryPrompt，
+ * 产出「重驱判词 + 原始任务要求」整段，被当作本轮 prompt 塞进 `[Current user request]`，
+ * 引擎以 role=user 落历史 —— 模型把几何自检的「需要重画」读成了「用户要求重画」，
+ * 思考里写出「用户要求重画微服务架构示意图」，下一轮用户真说「画的很乱」时历史里
+ * 还多一条假的用户诉求。现在只产出判词本身：重驱时 prompt 保持用户原话，判词经
+ * `RunTurnOptions.recoveryDirective` 进独立的 `[Client recovery directive]` 段。
+ * 几何重驱的开头也不再沿用「因模型输出中断失败」—— 那一轮其实正常完成了，
+ * 是客户端自检打回，必须明说「不是用户反馈」。
  */
-const TURN_RECOVERY_PROMPT_HEADER =
-  '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。';
-const TURN_RECOVERY_ORIGINAL_MARKER = '原始任务要求如下：';
-
-function stripTurnRecoveryPromptWrappers(originalPrompt: string): string {
-  let text = originalPrompt?.trim() ?? '';
-  while (text.startsWith(TURN_RECOVERY_PROMPT_HEADER)) {
-    const markerIdx = text.indexOf(TURN_RECOVERY_ORIGINAL_MARKER);
-    if (markerIdx < 0) break;
-    text = text.slice(markerIdx + TURN_RECOVERY_ORIGINAL_MARKER.length).trim();
-  }
-  return text;
-}
-
-export function buildTurnRecoveryPrompt(
-  originalPrompt: string,
+export function buildTurnRecoveryDirective(
   context?: TurnRecoveryPromptContext,
+  geometryScope?: GeometryRecoveryScope,
+  geometryFeedback?: string,
 ): string {
-  const trimmed = stripTurnRecoveryPromptWrappers(originalPrompt);
   const loopHint = context?.identicalToolCallLoop
     ? [
       `【必须换一条路】刚才这一轮里，工具「${context.identicalToolCallLoop.toolName}」`
@@ -658,11 +707,39 @@ export function buildTurnRecoveryPrompt(
       + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
     ]
     : [];
+  const canvasRule = geometryScope
+    ? [
+        geometryScope.redrawCards.length
+          ? `本轮只有下列可视化卡片存在几何问题，需要重新调用 \`show_widget\` 重画：${geometryScope.redrawCards.join('、')}。正文只 embed 这些图新返回的 \`view.id\`。`
+          : '本轮没有需要重画的可视化卡片，不要再调用 `show_widget`。',
+        geometryScope.preservedCards.length
+          ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
+          : '',
+        '所有 `view.id` 必须来自真实工具返回或上一轮正文，禁止编造。',
+      ].filter(Boolean).join('\n')
+    : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
+      //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。
+      // 重驱意味着上一跳的卡片引用全部作废 —— 必须重新调 show_widget 拿真实
+      // view.id，不能凭记忆编。同时禁掉「汇报修正过程」：用户要的是最终结果，
+      // 不是「已修正 X 处问题」的流水账（现场三跳正文全是这种汇报）。
+      '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
+  const opener = geometryScope
+    ? [
+        '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
+        + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
+        '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+      ]
+    : [
+        '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
+        ...loopHint,
+        '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
+      ];
   return [
-    '系统提示：刚才这轮回复因模型输出中断失败了（会话已自动恢复）。',
-    ...loopHint,
-    '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
-    ...(trimmed ? ['原始任务要求如下：', trimmed] : []),
+    ...opener,
+    canvasRule,
+    '正文直接给出最终结果，**不要汇报修正过程**（不要写「已修正 X 处问题」「重新生成」「本次修正说明」这类过程性描述）—— 用户只需要最终的图和结论。',
+    ...(geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
   ].join('\n');
 }
 
@@ -950,4 +1027,30 @@ export function extractUnbackedWriteClaimFileNames(text: string): string[] {
     if (basename.includes('.')) names.add(basename);
   }
   return [...names];
+}
+
+/**
+ * 「正文里直接输出裸 SVG/HTML 图形标签」判据（2026-11-16 现场新增）。
+ *
+ * 现场（会话 318ae3ee，qwen3.6-plus，thinking=medium，新会话冷启动）：用户请求
+ * 「画订单状态机：待支付→已支付→已发货→已完成；超时未支付则取消；取消后可退款」，
+ * 模型 94 秒全程**零工具调用**，直接在正文里输出 `<svg width=...>`——React 渲染
+ * 正文时把裸 SVG 当组件，报 `The tag <svg> is unrecognized` + `Invalid DOM
+ * property text-anchor`。提示词里「禁止 SVG/HTML 代码块代替 Widget」的禁令没压住。
+ *
+ * 判据刻意**取窄**，两道同时成立才算（与 UNBACKED_WRITE_CLAIM 同一取舍）：
+ *   1. 正文里出现 `<svg`（带左尖括号的 SVG 开标签）—— 代码块围栏里的也算，因为
+ *      无论裸标签还是代码块形态，都说明模型没走 show_widget；
+ *   2. 由调用点配成与：文本命中 ∧ 本轮零 show_widget 调用（见 adapter 的
+ *      hasTurnShowWidgetToolCall）。单用文本会误伤「用户明确要 SVG 文件、模型
+ *      展示代码」的正常轮次 —— 那种轮 show_widget 本来就不该调。
+ *
+ * ⚠️ 只看 `<svg`，不看 `</svg>` 或 `svg` 单词：前者闭合标签可能来自合法引用，
+ * 后者会命中「SVG 格式」这类纯讨论文本。
+ */
+const RAW_SVG_OPEN_TAG = /<svg[\s>]/i;
+
+export function looksLikeRawSvgInFinalText(text: string): boolean {
+  if (!text) return false;
+  return RAW_SVG_OPEN_TAG.test(text);
 }

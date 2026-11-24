@@ -791,6 +791,87 @@ test('the engine fallback assistant row still renders when no settled error card
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
 });
 
+// ── Canvas 卡片 title 去重（2026-11-17 会话 9d8bbe22 泳道图现场）──────────────
+//
+// 现场：模型同轮连画三张同 title 泳道图（viewId 各异），最新一张被正文 embed 引用。
+// 旧逻辑收集 title 表时把被 embed 的最新版 continue 跳过，表里只剩前两张，
+// 「放行最后一张」放行的是第二版 —— 第二版走 tool_result 路径、第三版走 embed 路径，
+// 两张同屏。修法：被 embed 引用的卡片也进表占位；放行时若最后一张已被 embed 引用，
+// 整组一张都不放行（embed 路径已负责渲染最新版）。
+//
+// CanvasWidgetCard 在测试环境没有 electron API，文档拉取走 error 分支，但卡片
+// 容器与头部标签（headerLabel = title）照常渲染 —— 用「退货流程泳道图」在输出里
+// 出现的次数计数放行了几张卡片（headerLabel 每张卡恰好出现一次；正文里的
+// [embed ...] 标记已被剥掉不进 DOM，不干扰计数）。
+
+const canvasToolResult = (viewId: string, title: string): CoworkMessage => ({
+  id: `result-${viewId}`,
+  type: 'tool_result',
+  content: JSON.stringify({
+    kind: 'canvas',
+    presentation: { target: 'assistant_message', title },
+    view: { id: viewId, url: `/__openclaw__/canvas/documents/${viewId}/index.html` },
+    text: `Widget hosted at /__openclaw__/canvas/documents/${viewId}/index.html`,
+  }),
+  timestamp: 1,
+});
+
+const canvasToolUse = (viewId: string): CoworkMessage => ({
+  id: `use-${viewId}`,
+  type: 'tool_use',
+  content: 'Using tool: show_widget',
+  timestamp: 1,
+  metadata: { toolName: 'show_widget', toolUseId: `call_${viewId}` },
+});
+
+const countCardHeaders = (html: string, label: string): number =>
+  (html.match(new RegExp(`>${label}<`, 'g')) ?? []).length;
+
+test('same-title canvas widgets: the embedded latest version suppresses the whole tool_result group', () => {
+  // 三张同 title：v1、v2 不被 embed；v3 被正文 embed 引用（最新版）。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-dedup',
+    userMessage: { id: 'user-1', type: 'user', content: '画泳道图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v1'), toolResult: canvasToolResult('cv_v1', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v2'), toolResult: canvasToolResult('cv_v2', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v3'), toolResult: canvasToolResult('cv_v3', '退货流程泳道图') } },
+      {
+        type: 'assistant',
+        message: {
+          id: 'answer-1',
+          type: 'assistant',
+          content: '[embed ref="cv_v3" title="退货流程泳道图" height="400" /]\n\n**流程说明**：客户发起退货。',
+          timestamp: 2000,
+          metadata: { isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // embed 路径渲染最新版（cv_v3）一张；tool_result 路径整组不放行
+  // （旧逻辑会放行 v2，出现第二张卡）。
+  expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
+});
+
+test('same-title canvas widgets without an embed still render only the latest one', () => {
+  // 对照：没有任何 embed 时，同 title 三张只放行最后一张（v3）—— 旧行为保持。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-dedup-no-embed',
+    userMessage: { id: 'user-1', type: 'user', content: '画泳道图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v1'), toolResult: canvasToolResult('cv_v1', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v2'), toolResult: canvasToolResult('cv_v2', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v3'), toolResult: canvasToolResult('cv_v3', '退货流程泳道图') } },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
+});
+
 // 2026-11-19 微信镜像 2bd592a8 现场（用户原话「这块有时候报错，有时候没报错」）：
 // 同一失败落了两条 —— 引擎兜底 assistant 条 + settle 真因 system 条，但**这次兜底条
 // 排在前面**（诊断包 seq 102/103、105/106、112/113…；而 seq 72/87 那两轮是 system

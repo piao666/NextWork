@@ -1,0 +1,30 @@
+{
+  "id": "nextwork-widget-renderer",
+  "name": "NextWork Widget Renderer",
+  "description": "Delegates show_widget drawing to a dedicated widget model through the NextWork desktop bridge.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "callbackUrl",
+      "secret"
+    ],
+    "properties": {
+      "callbackUrl": {
+        "type": "string",
+        "description": "Authenticated loopback callback URL owned by NextWork"
+      },
+      "secret": {
+        "type": "string",
+        "description": "Per-process bridge secret"
+      },
+      "requestTimeoutMs": {
+        "type": "number",
+        "minimum": 1000
+      }
+    }
+  }
+}

@@ -125,6 +125,13 @@ import {
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
 import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
+import {
+  buildEncryptedContentEntries,
+  type EncryptedContentEntry,
+  matchEncryptedSkillContent,
+} from '../../skills/skillContentProvenance';
+import { masterKeyAsKeyring } from '../../skills/skillCrypto';
+import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
@@ -196,6 +203,7 @@ import {
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
+import { formatGeometryIssuesForModel, validateCanvasDocumentGeometry } from './canvasGeometryValidator';
 import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
@@ -236,13 +244,15 @@ import {
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
 import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import {
-  buildTurnRecoveryPrompt,
+  buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
   extractUnbackedWriteClaimFileNames,
+  type GeometryRecoveryScope,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
+  looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
@@ -405,6 +415,7 @@ import type {
 } from './types';
 
 const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
+const OPENCLAW_GATEWAY_INLINE_WIDGETS_CAP = 'inline-widgets';
 const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
 
 /**
@@ -1110,6 +1121,10 @@ type OpenClawRuntimeAdapterOptions = {
    *  任务模型的唯一改写入口是用户自己在表单里改（2026-11-12 起自动换挡已删），
    *  改的正是 `payload.model`，所以从这里取即可。 */
   getCronJobModelRef?: (jobId: string) => string | null;
+  /** show_widget 出图委派是否就绪（`nextwork-widget-renderer` 插件已装且桥接地址可用）。
+   * true 时主模型的 `widget_code` 写绘图说明书、设计规范改由出图模型承载；
+   * 缺省 / false = 主模型自己画（与引入委派之前完全一致）。 */
+  isWidgetRenderDelegated?: () => boolean;
 };
 
 const SessionModelPatchSource = {
@@ -1353,6 +1368,21 @@ type RunTurnOptions = {
    * D7），startSession / continueSession 从不设置。
    */
   turnRetrySameModelAttempts?: number;
+  /**
+   * 2026-11-17：几何校验重驱的独立计数（每轮最多 1 次，快速止损）。
+   * 经 RunTurnOptions 传递到重驱后的新 turn（与 turnRetrySameModelAttempts 同机制），
+   * 否则 cleanupSessionTurn 后新 turn 归零、计数永远不涨。
+   */
+  turnGeometryRetryAttempts?: number;
+  /**
+   * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
+   * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
+   * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
+   * （否则模型把几何自检的「需要重画」读成「用户要求重画」）。
+   * 带它的轮次一律跳过 goal bootstrap / 城市澄清闸 —— 那些只属于用户首发。
+   * 不进 autoFailover 载荷（见 runTurn 装配处），换模型重发不会带上过期判词。
+   */
+  recoveryDirective?: string;
   /** 标记这是隐藏的预热 ping 轮（app 侧预热已停用，守卫契约见 isPrewarmTurnActive）。 */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
@@ -1506,6 +1536,11 @@ type ActiveTurn = {
    * 先 clearTimeout 再设新的），等待时间也跟着被拉长。
    */
   turnRecoveryInFlight?: boolean;
+  /**
+   * 2026-11-17：几何校验重驱的独立计数（每轮最多 1 次，快速止损）。
+   * 见 coworkTurnRecovery.resolveTurnRetryPlan 的 geometry-budget 分支。
+   */
+  turnGeometryRetryAttempts?: number;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
   firstResponseTiming: FirstResponseTiming;
@@ -4103,6 +4138,29 @@ const extractCurrentTurnAssistantText = (messages: unknown[]): string => {
  * this returns only the final segment — suitable for replacing the last assistant message
  * in managed sessions without relying on committedAssistantText for prefix slicing.
  */
+/**
+ * 工具往返之间的碎念算不算「过程旁白」。
+ *
+ * 2026-11-11 实测：`show_widget` 首调漏 `title` 被参数校验打回，模型接着在正文写了
+ * 「我需要先查看 `show_widget` 工具的完整参数结构」「现在我知道了，需要添加 title
+ * 参数。让我重新调用：」三段碎句。它们和引擎 `splitAssistantSegmentBeforeTool` 里
+ * 标的 commentary 是同一类东西，落进可折叠过程区才对；但补回逻辑当时没带这个标记，
+ * 结果三段旁白连成一段占了正文位置，卡片上方顶着一坨工具对话。
+ *
+ * 判据走结构不走去记措辞：多段、每段都短、且提到工具或重试 → 旁白。章节式正文
+ *（例如先讲「一、二、三」再出图那种长段落）仍照原样回正文，不误伤图文穿插。
+ */
+const isPreToolProcessNarration = (text: string): boolean => {
+  const paragraphs = text
+    .split(/\n{2,}/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (paragraphs.length < 2) return false;
+  const averageChars = text.length / paragraphs.length;
+  if (averageChars >= 120) return false;
+  return /tool_describe|tool_call|show_widget|参数结构|重新调用|再次调用|调用失败/.test(text);
+};
+
 const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -5666,6 +5724,85 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (claimedNames.some(name => evidence.includes(name))) return true;
     }
     return false;
+  }
+
+  /**
+   * 本轮（最后一条 user 消息之后）是否调用过 `show_widget`。
+   *
+   * 2026-11-16 现场新增：模型对「画订单状态机：A→B→C」这类请求直接在正文输出裸
+   * `<svg>`（94 秒零工具调用），React 渲染报 text-anchor 错误。handleChatFinal 里
+   * 用「正文含 `<svg` ∧ 本轮零 show_widget 调用」配成与判据，命中则走
+   * maybeAutoRetryTurn 重驱（与承诺句 / 谎报写盘同一条链路、同一套预算）。
+   *
+   * 工具名匹配取宽：`show_widget` 可能经 `tool_call` 代理调用（tool_search 目录
+   * 代理），metadata.toolName 记的是最终工具名；`tool_describe` 不算（只是读参数
+   * 结构，没出图）。
+   */
+  private hasTurnShowWidgetToolCall(sessionId: string): boolean {
+    const session = this.store.getSession(sessionId);
+    if (!session) return false;
+
+    let lastUserIdx = -1;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].type === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+
+    const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+    for (let i = startIdx; i < session.messages.length; i++) {
+      const message = session.messages[i];
+      if (message.type !== 'tool_use') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      const toolName = typeof metadata.toolName === 'string'
+        ? metadata.toolName.trim().toLowerCase()
+        : '';
+      if (toolName === 'show_widget') return true;
+    }
+    return false;
+  }
+
+  /**
+   * 把本轮已落库的正文标成「被自愈重驱作废」（2026-11-16 会话 ca7155df）。
+   *
+   * 几何校验 / 裸 SVG 这类「引擎报正常、客户端判不合格」的重驱，发生在模型已经写完
+   * 正文（含 `[embed]` 卡片）之后；重驱会在同一轮追加新的思考 + 正文 + 卡片，旧正文
+   * 不撤回，界面就成了「思考→卡片和结果→思考→卡片和结果」。这里只打标记、不删：
+   * renderer 把带标记的正文收进可折叠过程区，它 embed 的卡片不再渲染。
+   *
+   * 只在重驱**确实接手**后调用（maybeAutoRetryTurn 返回 true）—— 没接手时这份正文
+   * 就是最终答案，不能藏。
+   */
+  private markTurnAnswersSupersededByRecovery(sessionId: string): void {
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+    let lastUserIdx = -1;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].type === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    let marked = 0;
+    for (let i = lastUserIdx + 1; i < session.messages.length; i++) {
+      const message = session.messages[i];
+      if (message.type !== 'assistant') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      if (metadata.isThinking === true || metadata.supersededByRecovery === true) continue;
+      if (!message.content.trim()) continue;
+      const nextMetadata = { ...metadata, supersededByRecovery: true } as CoworkMessageMetadata;
+      this.store.updateMessage(sessionId, message.id, { metadata: nextMetadata });
+      this.emit('messageUpdate', sessionId, message.id, message.content, { supersededByRecovery: true });
+      marked += 1;
+    }
+    if (marked > 0) {
+      console.debug(
+        '[OpenClawRuntime] marked superseded turn answers before recovery re-drive',
+        `sessionId=${sessionId}`,
+        `count=${marked}`,
+      );
+    }
   }
 
   private hasTurnToolWork(sessionId: string, turn: ActiveTurn): boolean {
@@ -9123,7 +9260,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // Shanghai on exactly this shape today. Gated only when the caller opts
     // in (options.clarifyGate): IM/native-channel turns have no clarify-reply
     // → city-answer composition loop, so they keep the engine path.
-    if (options.clarifyGate && isCityClarifyGateEnabled()) {
+    // 自愈重驱轮（recoveryDirective）不过闸：prompt 是用户原话，首发时已经过过一次。
+    if (options.clarifyGate && !options.recoveryDirective && isCityClarifyGateEnabled()) {
       const gateText = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
         ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
         : prompt;
@@ -9213,7 +9351,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 失败且重试必复现）。形态判定与重建逻辑见 resolveEngineSessionKey。
     const sessionKey = resolveEngineSessionKey(sessionId, agentId, session.claudeSessionId);
     this.rememberSessionKey(sessionId, sessionKey);
-    const parsedGoalBootstrapCommand = parseOpenClawGoalCommand(prompt);
+    // 自愈重驱轮（recoveryDirective）的 prompt 是用户原话：首发若是 `/goal …`，
+    // 目标已在首发时 bootstrap 过，重驱不能再建一次。
+    const parsedGoalBootstrapCommand = options.recoveryDirective
+      ? null
+      : parseOpenClawGoalCommand(prompt);
     const goalBootstrapCommand = shouldBootstrapGoalFromPrompt(parsedGoalBootstrapCommand)
       ? parsedGoalBootstrapCommand
       : null;
@@ -10715,6 +10857,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       encryptedSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
+      widgetRenderDelegated: this.options.isWidgetRenderDelegated?.() === true,
       // 2026-11-19 与写入侧（skillManager.writeSkillCatalogEntries）同批改：
       // 下发路径改走引擎 live home。旧 'openclaw' 前缀会被引擎
       // redirectLegacyHomePath 重定向到 openclaw-8.1（不存在的旧写入位置），
@@ -10760,6 +10903,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       options.browserAnnotations,
       firstResponseTiming,
       turnCapabilityPrompt,
+      options.recoveryDirective,
     ));
     if (this.cancelTurnStartupIfStopped(sessionId, 'outbound prompt built')) {
       return;
@@ -10833,15 +10977,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // （媒体轮不换模型）。见 RunTurnOptions.mediaGenerationTurn。
       mediaGenerationTurn: options.mediaGenerationTurn === true,
       turnRetrySameModelAttempts: options.turnRetrySameModelAttempts ?? 0,
+      // 2026-11-17：几何重驱独立计数，经 RunTurnOptions 从重驱轮带过来
+      //（cleanupSessionTurn 后新 turn 归零，不传递就永远数不到 1）。
+      turnGeometryRetryAttempts: options.turnGeometryRetryAttempts ?? 0,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
       // overridden there (the user message is already persisted).
+      // 载荷里剥掉 recoveryDirective：判词只属于发出它的那一跳，换模型重发 /
+      // 下一次同模型重驱各自重新生成，不能带着过期判词（如旧的几何问题清单）走。
       autoFailover: options.isPrewarmTurn === true
         ? undefined
         : {
           prompt,
-          options,
+          options: { ...options, recoveryDirective: undefined },
           triedModels: options.autoFailoverTriedModels ?? [],
         },
       // Phase ① 只读观测（2026-10-03）：把本轮维度带进来，供
@@ -11179,6 +11328,7 @@ this.logAssistantModelLabel(
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     firstResponseTiming?: FirstResponseTiming,
     turnCapabilityPrompt?: string,
+    recoveryDirective?: string,
   ): Promise<string> {
     const normalizedSystemPrompt = (systemPrompt ?? '').trim();
     const planMode = isPlanModeSystemPrompt(normalizedSystemPrompt);
@@ -11229,6 +11379,16 @@ this.logAssistantModelLabel(
     const selectedTextSection = buildSelectedTextPromptSection(selectedTextSnippets);
     const browserAnnotationSection = buildBrowserAnnotationPromptSection(browserAnnotations);
     const normalizedTurnCapabilityPrompt = turnCapabilityPrompt?.trim();
+    const normalizedRecoveryDirective = recoveryDirective?.trim();
+    // 自愈重驱判词（2026-11-23 会话 8d5b8fb1）：独立成段、放在用户请求之前，并明示
+    // 「不是用户发言」。引擎仍把整条 outbound 存成 role=user，段标签是模型区分
+    // 「用户说的」与「客户端说的」的唯一依据 —— 别把它并回 [Current user request]。
+    const recoveryDirectiveSection = normalizedRecoveryDirective
+      ? '[Client recovery directive]\n'
+        + 'Generated automatically by the client for this re-run. It is NOT a message from the user; '
+        + 'the user\'s actual request is in the final section below.\n\n'
+        + normalizedRecoveryDirective
+      : '';
     if (selectedTextSnippets?.length && selectedTextSection) {
       console.log(
         `[OpenClawRuntime] appended ${selectedTextSnippets.length} selected text excerpts with `
@@ -11258,6 +11418,9 @@ this.logAssistantModelLabel(
       }
       if (normalizedTurnCapabilityPrompt) {
         sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+      }
+      if (recoveryDirectiveSection) {
+        sections.push(recoveryDirectiveSection);
       }
       if (prompt.trim()) {
         sections.push(`[Current user request]\n${prompt}`);
@@ -11325,6 +11488,9 @@ this.logAssistantModelLabel(
     }
     if (normalizedTurnCapabilityPrompt) {
       sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
+    }
+    if (recoveryDirectiveSection) {
+      sections.push(recoveryDirectiveSection);
     }
     if (prompt.trim()) {
       sections.push(`[Current user request]\n${prompt}`);
@@ -11504,7 +11670,7 @@ this.logAssistantModelLabel(
       clientDisplayName: 'LobsterAI',
       clientVersion: app.getVersion(),
       mode: 'backend',
-      caps: [OPENCLAW_GATEWAY_TOOL_EVENTS_CAP],
+      caps: [OPENCLAW_GATEWAY_TOOL_EVENTS_CAP, OPENCLAW_GATEWAY_INLINE_WIDGETS_CAP],
       role: 'operator',
       scopes: ['operator.admin'],
       // LobsterAI connects to its own loopback gateway with an explicit shared
@@ -16020,6 +16186,16 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 当前 active turn 实际驱动的模型（effectiveModel：含档位路由 / vision 路由 /
+   * failover 之后的结果）。show_widget 出图委派在固定出图模型失败时回落到它
+   * （见 widgetRenderService）；该会话没有进行中的 turn 返回 null。
+   */
+  getActiveTurnModel(sessionId: string): string | null {
+    const model = this.activeTurns.get(sessionId)?.model?.trim();
+    return model || null;
+  }
+
+  /**
    * BUG-007（2026-11-03）：按时间窗查某次 cron run 实际用的模型（本地会话消息侧）。
    *
    * 背景：引擎 run entry 的 `model` 只在正路 finalize 写入，重试轮 / 恢复轮可以缺；
@@ -18772,7 +18948,7 @@ this.logAssistantModelLabel(
       //
       // 为什么不直接停：停轮那句话只写给用户看，模型那一侧什么都没得到 —— 它看不见
       // 「我刚刚已经用一模一样的参数发过一次」，下一轮照样重来。自愈链重发的是
-      // buildTurnRecoveryPrompt 包出来的「继续 + 你已经用相同参数调用了 N 次」，
+      // buildTurnRecoveryDirective 包出来的「继续 + 你已经用相同参数调用了 N 次」，
       // 模型才第一次拿到这条判据，也才有机会换一条路（或确认这步已经做完了）。
       //
       // 调用位置**必须**在 stopSession 之前：stopSession 会写
@@ -20350,7 +20526,7 @@ this.logAssistantModelLabel(
     // 所以自愈链原先在 classifyTurnRetryFailure 那一步就判它「形态未知」（返回 null），
     // 一个字都不做，整轮静默收工；现场用户两次都是自己猜着发「继续」才推动的，
     // 而「继续」恰恰是有效的。这里把它接进既有预算 —— 重发的是
-    // buildTurnRecoveryPrompt 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
+    // buildTurnRecoveryDirective 包出来的「从中断处继续」，不是重放（依据同 10-20 那条注释）。
     //
     // 2026-11-03（客户机 95223，会话 3b8380f3）：整轮**零工具**也会以同一形态死掉 ——
     // 新 turn 第一跳即死，8018 字符分析中途戛然而止，stopReason=stop（上游收流丢了
@@ -20386,7 +20562,7 @@ this.logAssistantModelLabel(
     // late_completion_after_downstream_close），整轮以「正常完成」静默收工。用户看到
     // 「聊着聊着不说话了 / 任务结束了」。判据、误伤闸与取舍见
     // coworkTurnRecovery 的 looksLikeMidSentenceTruncation，重发走的还是
-    // buildTurnRecoveryPrompt 的「从中断处继续」。
+    // buildTurnRecoveryDirective 的「从中断处继续」。
     //
     // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s
     // 正常收工）：**有工具轮**（整轮 exec/edit 多跳）同样以这个形态断掉 —— 末跳可见
@@ -20428,7 +20604,7 @@ this.logAssistantModelLabel(
     // 这条是「说做完了其实没做」（完成态谎报）。所以判据另立
     // （coworkTurnRecovery 的 looksLikeUnbackedFileWriteClaim —— 不能复用承诺句判据，
     // 它的完成态排除表刻意含 `已保存`），但**复用同一条重驱链路与同一套预算**：
-    // 重发的是 buildTurnRecoveryPrompt 包出来的「从中断处继续」，模型看到自己上一跳
+    // 重发的是 buildTurnRecoveryDirective 包出来的「从中断处继续」，模型看到自己上一跳
     // 宣告过已保存、工具记录里却没有 write，会去补那次写盘（现场自愈正是这么发生的）。
     //
     // 与：文本命中 ∧ 本轮**零**具备写盘能力的工具调用。两个条件缺一不可 —— 只看文本
@@ -20470,7 +20646,149 @@ this.logAssistantModelLabel(
       }
     }
 
+    // 2026-11-16（现场会话 318ae3ee，qwen3.6-plus）：模型对「画订单状态机：A→B→C」
+    // 这类带箭头链的请求，94 秒全程零工具调用，直接在正文输出裸 `<svg width=…>` ——
+    // React 渲染正文时把 SVG 当组件，报 `The tag <svg> is unrecognized` + `Invalid
+    // DOM property text-anchor`。提示词禁令（「禁止 SVG/HTML 代码块代替 Widget」）
+    // 没压住，这里加代码兜底。
+    //
+    // 判据与「谎报写盘」同一模式：文本命中（looksLikeRawSvgInFinalText，正文含
+    // `<svg` 开标签）∧ 本轮零 show_widget 调用（hasTurnShowWidgetToolCall）。两个
+    // 条件缺一不可 —— 只看文本会误伤「用户明确要 SVG 文件、模型展示代码」的正常轮
+    // （那种轮 show_widget 本来就不该调，且往往伴随写盘工具）。
+    //
+    // 重发走 maybeAutoRetryTurn 同一条链路与预算；重驱提示由 buildTurnRecoveryDirective
+    // 包「从中断处继续」，模型看到自己上一跳的裸 SVG 与零工具记录，会改调 show_widget。
+    if (
+      !turn.stopRequested
+      && looksLikeRawSvgInFinalText(visibleFinalTextForDecision)
+      && !this.hasTurnShowWidgetToolCall(sessionId)
+    ) {
+      if (this.maybeAutoRetryTurn(sessionId, turn, { rawSvgInFinalText: true })) {
+        this.markTurnAnswersSupersededByRecovery(sessionId);
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] a turn emitted a raw <svg> in its final text but show_widget never ran; '
+        + 'completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+      );
+    }
+
+    // 2026-11-16（几何校验闭环）：本轮有 show_widget 调用时，读 canvas 文档做几何
+    // 校验（文字 bbox 与线段/框求交、越界）。发现重叠则走 maybeAutoRetryTurn 重驱，
+    // 重发提示带结构化错误（哪个标签、和哪条线/框、怎么修）—— 模型收到具体坐标
+    // 差距，修正一次就过。提示词的「标签位置公式」是前置减负（大概率画对），
+    // 这里兜剩下的漏（确定性 100%）。
+    //
+    // 2026-11-16 晚（会话 ca7155df）：重驱一旦接手，本轮旧正文会被标
+    // supersededByRecovery 收进过程区（markTurnAnswersSupersededByRecovery），界面
+    // 只留最后一份正文和卡片。不在引擎 show_widget 入口拦截 —— 不改引擎源码。
+    if (!turn.stopRequested && this.hasTurnShowWidgetToolCall(sessionId)) {
+      const geometryFeedback = await this.collectCanvasGeometryFeedback(sessionId, turn);
+      if (geometryFeedback) {
+        if (this.maybeAutoRetryTurn(sessionId, turn, {
+          canvasGeometryIssues: true,
+          geometryFeedback: geometryFeedback.feedback,
+          geometryScope: geometryFeedback.scope,
+        })) {
+          // 2026-11-17：几何重驱独立计数（每轮最多 1 次）—— 只在重驱**确实接手**后
+          // 计数（maybeAutoRetryTurn 返回 true），与 turnRetrySameModelAttempts 同
+          // 生命周期（挂在 turn 上，新 turn 归零）。下一次几何失败时
+          // resolveTurnRetryPlan 读到 1 → give-up(geometry-budget) 快速止损。
+          turn.turnGeometryRetryAttempts = (turn.turnGeometryRetryAttempts ?? 0) + 1;
+          this.markTurnAnswersSupersededByRecovery(sessionId);
+          return;
+        }
+        console.warn(
+          '[OpenClawRuntime] canvas geometry issues found but no auto-retry took over; '
+          + 'completing the turn as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `issues=${geometryFeedback.feedback.split('\n').length}`,
+          `redraw=${geometryFeedback.scope.redrawCards.length}`,
+          `preserved=${geometryFeedback.scope.preservedCards.length}`,
+        );
+      }
+    }
+
     this.deferChatFinalCompletion(sessionId, turn, payload.runId ?? turn.runId);
+  }
+
+  /**
+   * 收集本轮 canvas 文档的几何校验反馈（2026-11-16 几何校验闭环）。
+   *
+   * 从 turn.toolResultTextByToolCallId 里提取 show_widget 的 tool_result 文本，
+   * 解析出 canvas 文档路径（`/__openclaw__/canvas/documents/cv_xxx/index.html`），
+   * 读盘校验。全部通过返回 null（不触发重试）；有 issue 返回给模型的结构化反馈。
+   *
+   * 尽力而为：读不到文档 / 无 SVG / 校验异常都返回 null，不阻塞正常收尾。
+   */
+  private async collectCanvasGeometryFeedback(
+    sessionId: string,
+    turn: ActiveTurn,
+  ): Promise<{ feedback: string; scope: GeometryRecoveryScope } | null> {
+    if (turn.toolResultTextByToolCallId.size === 0) return null;
+    // 一轮可能有多张图：先按 view.id 去重建卡索引，校验后只把有问题的卡放进重画清单。
+    // 其余卡保留真实 view.id，重驱正文直接复用原 embed，不再花一次出图模型调用重画。
+    const cards: Array<{ viewId: string; label: string }> = [];
+    const seen = new Set<string>();
+    for (const text of turn.toolResultTextByToolCallId.values()) {
+      const match = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/.exec(text);
+      if (!match || seen.has(match[1])) continue;
+      seen.add(match[1]);
+      const titleMatch = /"title"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
+      const title = titleMatch ? titleMatch[1].replace(/\\"/g, '"') : match[1];
+      cards.push({ viewId: match[1], label: `${title}（${match[1]}）` });
+    }
+    if (cards.length === 0) return null;
+
+    let stateDir = '';
+    try {
+      stateDir = this.engineManager.getStateDir();
+    } catch {
+      return null;
+    }
+    if (!stateDir) return null;
+
+    const redrawCards: string[] = [];
+    const preservedCards = cards.map(card => card.label);
+    const allIssues: string[] = [];
+    // 出图委派模式（2026-11-22 测试包会话 8e32bbf7）：一次重画 40–130 秒，「标签离线
+    // 不足 12px」「窄间隙」「端点差几像素」这类不严重问题不值得重画（端点已由
+    // widgetConnectorSnap 程序吸附），只有严重问题（字出画布、字压节点框、线穿过字）
+    // 才打回。非委派模式主模型自己写代码、重画便宜，保持原来全量反馈。
+    const severeOnly = this.options.isWidgetRenderDelegated?.() === true;
+    for (const card of cards.slice(0, 4)) {
+      const documentPath = `/__openclaw__/canvas/documents/${card.viewId}/index.html`;
+      try {
+        const rawReport = await validateCanvasDocumentGeometry(stateDir, documentPath);
+        const report = rawReport && severeOnly
+          ? { ...rawReport, issues: rawReport.issues.filter(issue => issue.severe) }
+          : rawReport;
+        if (!report || report.issues.length === 0) continue;
+        const formatted = formatGeometryIssuesForModel(report, card.label);
+        if (!formatted) continue;
+        allIssues.push(formatted);
+        redrawCards.push(card.label);
+        const index = preservedCards.indexOf(card.label);
+        if (index >= 0) preservedCards.splice(index, 1);
+      } catch (error) {
+        console.warn(
+          '[OpenClawRuntime] canvas geometry validation failed for document; skipping.',
+          `sessionId=${sessionId}`,
+          `documentPath=${documentPath}`,
+          error,
+        );
+      }
+    }
+    if (allIssues.length === 0) return null;
+    return {
+      feedback: allIssues.join('\n\n'),
+      scope: { redrawCards, preservedCards },
+    };
   }
 
   private async retryIncompletePlanModeResponse(
@@ -21244,7 +21562,8 @@ this.logAssistantModelLabel(
       // the user picked in the composer. Both writers therefore converge on
       // "actual model first, selected model as fallback" regardless of which
       // event lands first.
-      const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+      const existingMetadataForUsage = this.store.getMessageMetadata?.(sessionId, targetMessageId);
+      const existingModel = existingMetadataForUsage?.model;
       const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
 
       const usageMetadata: Record<string, unknown> = {
@@ -21260,6 +21579,9 @@ this.logAssistantModelLabel(
         ...(contextPercent != null && { contextPercent }),
         ...(resolvedModel && { model: resolvedModel }),
         ...(agentName && { agentName }),
+        // updateMessage 整体覆盖 metadata：重驱作废标记（2026-11-16）必须随用量一起
+        // 带上，否则 2s 后补写的用量会把它抹掉，旧正文重新冒回正文区。
+        ...(existingMetadataForUsage?.supersededByRecovery === true && { supersededByRecovery: true }),
       };
 
       this.logAssistantModelLabel(
@@ -21530,7 +21852,8 @@ this.logAssistantModelLabel(
 
     // The reported model wins, but a payload that omits it must not erase the
     // label already on the message: this write replaces metadata wholesale.
-    const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+    const existingMetadataForUsage = this.store.getMessageMetadata?.(sessionId, targetMessageId);
+    const existingModel = existingMetadataForUsage?.model;
     const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
 
     const usageMetadata: Record<string, unknown> = {
@@ -21546,6 +21869,8 @@ this.logAssistantModelLabel(
       ...(contextPercent != null && { contextPercent }),
       ...(resolvedModel && { model: resolvedModel }),
       ...(agentName && { agentName }),
+      // 同 syncUsageMetadata：整体覆盖 metadata 时带上重驱作废标记（2026-11-16）。
+      ...(existingMetadataForUsage?.supersededByRecovery === true && { supersededByRecovery: true }),
     };
 
     this.logAssistantModelLabel(
@@ -21709,6 +22034,23 @@ this.logAssistantModelLabel(
        * noSpace 排除的理由见 coworkTurnRecovery 的 TurnRetryEligibilityInput 同名字段。
        */
       outputLengthTruncated?: boolean;
+      /**
+       * 正文里直接输出裸 `<svg>`（2026-11-16 现场会话 318ae3ee）：模型对「画订单
+       * 状态机：A→B→C」这类请求，94 秒零工具调用，直接把 `<svg width=…>` 写进正文
+       * —— React 渲染报 text-anchor 错误。与上面两条同族：引擎报 isError=false，
+       * 只能由客户端自己判定（判据见 coworkTurnRecovery 的
+       * looksLikeRawSvgInFinalText，与调用点的 hasTurnShowWidgetToolCall 配成与）。
+       */
+      rawSvgInFinalText?: boolean;
+      /**
+       * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
+       * 卡片存在文字与线段/框重叠、文字越界等几何问题。geometryFeedback 携带结构化
+       * 错误描述（哪个标签、和哪条线/框、怎么修），重发时带给模型。
+       */
+      canvasGeometryIssues?: boolean;
+      geometryFeedback?: string;
+      /** 几何校验重驱范围：只重画问题图，其余图复用原 embed ref（2026-11-22）。 */
+      geometryScope?: GeometryRecoveryScope;
       /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
        *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
        *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
@@ -21724,7 +22066,7 @@ this.logAssistantModelLabel(
        * 为什么必须走重发而不是直接停（用户原话「这块调用 20 次停了，重试然后
        * 使用大模型进行判断，加个条件呗」）：模型**看不见**自己刚刚用一模一样的
        * 参数发过一次（它每轮都以为自己是在第一次做这件事）。停轮只是把这件事写给
-       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryPrompt` 会把
+       * 用户看，模型那一侧什么都没得到；重发时 `buildTurnRecoveryDirective` 会把
        * 「工具 X 被相同参数调用了 N 次」这条可验证的事实带进上下文，那是模型唯一
        * 的信息来源，也是它换一条路的唯一机会。
        *
@@ -21833,7 +22175,7 @@ this.logAssistantModelLabel(
      *
      * 可以放开的依据有两条，缺一不可：
      *   1) 引擎侧 replaySafe=no 那道闸门本就拦着「重放已执行过工具的轮次」；
-     *   2) 这条链路重发的不是原始 prompt，而是 buildTurnRecoveryPrompt 包出来的
+     *   2) 这条链路重发的不是原始 prompt，而是 buildTurnRecoveryDirective 包出来的
      *      「已完成的部分不要重复，从中断处继续」—— 语义是**继续**，不是重放。
      * 两条合起来，「重试会重复执行工具」的顾虑不成立。
      *
@@ -21945,6 +22287,8 @@ this.logAssistantModelLabel(
         // 同参数死循环（2026-11-11）：同样「引擎报成功」，判据由调用方从工具事件
         // 流的重复计数给出。
         identicalToolCallLoop: input.identicalToolCallLoop !== undefined,
+        rawSvgInFinalText: input.rawSvgInFinalText === true,
+        canvasGeometryIssues: input.canvasGeometryIssues === true,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
         endpointClosed: endpointClosedEvidence !== null,
       });
@@ -21954,6 +22298,9 @@ this.logAssistantModelLabel(
       failure,
       sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
       totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
+      // 2026-11-17：几何校验重驱独立计数（每轮最多 1 次，快速止损不烧会话预算）。
+      canvasGeometryIssues: input.canvasGeometryIssues === true,
+      geometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
       // 2026-11-10 用户改判（推翻「timeout 一类不换模型」的旧纪律，原话「auto
       // 模式，只要是报错：重试 3 次，+ 自动换其他下发的模型」）：auto 态下任何
       // 报错形态——含 timeout——同模型重试用尽后一律换下一个候选。旧判据把
@@ -22202,7 +22549,7 @@ this.logAssistantModelLabel(
   /**
    * 同模型重发（原 maybeTurnRecovery 的下半段）。
    *
-   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」—— 引擎 session
+   * 恢复 prompt 用 buildTurnRecoveryDirective 包一层「从中断处继续」—— 引擎 session
    * 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。重发形态与换模型
    * 那条一致：cleanup → resolve → status running → runTurn skipInitialUserMessage
    * （用户消息已持久化）。
@@ -22217,6 +22564,10 @@ this.logAssistantModelLabel(
       stopReason?: string | null;
       /** 同参数死循环的取证（见 maybeAutoRetryTurn 同名字段）—— 重发判词要用它点名。 */
       identicalToolCallLoop?: { toolName: string; repeats: number };
+      /** 几何校验闭环（2026-11-16）：canvas 卡片几何重叠的结构化反馈，重发时带给模型。 */
+      geometryFeedback?: string;
+      /** 几何重驱只重画问题图（2026-11-22）；非几何重驱不传。 */
+      geometryScope?: GeometryRecoveryScope;
     },
   ): boolean {
     // 预算在这一步**只读不写**：真正扣费落在 performTurnRecoveryReDrive。写在这里会有
@@ -22232,11 +22583,18 @@ this.logAssistantModelLabel(
     // 不动」或（提前翻转未拦下时）error↔running 闪烁。runTurn 真正起跑后
     // PreparingSession（新 runId）会把时间线重置回常规阶段，无需手动清除。
     this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
-    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt, {
-      // 同参数死循环：把「工具 X 被相同参数调用了 N 次」这条**模型自己观测不到**
-      // 的事实写进重发判词。没有它，重发就只是在同一个循环上再烧一次预算。
-      identicalToolCallLoop: input.identicalToolCallLoop,
-    });
+    // 同参数死循环：把「工具 X 被相同参数调用了 N 次」这条**模型自己观测不到**
+    // 的事实写进重发判词。没有它，重发就只是在同一个循环上再烧一次预算。
+    // 几何校验闭环（2026-11-16）：canvas 几何重叠的重驱带结构化反馈 —— 模型收到
+    // 「哪个标签、和哪条线/框、怎么修」的具体坐标差距，修正一次就过；普通重驱
+    // 仍是「从中断处继续」。
+    // 2026-11-23：判词与用户原话分开传 —— prompt 保持 resendPayload.prompt（用户原话），
+    // 判词走 RunTurnOptions.recoveryDirective 进 [Client recovery directive] 段。
+    const recoveryDirective = buildTurnRecoveryDirective(
+      { identicalToolCallLoop: input.identicalToolCallLoop },
+      input.geometryScope,
+      input.geometryFeedback,
+    );
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
@@ -22251,12 +22609,13 @@ this.logAssistantModelLabel(
         : 'auto re-driving the turn '
           + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`),
     );
+    const reDriveOptions: RunTurnOptions = { ...resendPayload.options, recoveryDirective };
     if (plan.delayMs > 0) {
       this.scheduleTurnRecoveryReDrive(
         sessionId,
         turn,
-        recoveryPrompt,
-        resendPayload.options,
+        resendPayload.prompt,
+        reDriveOptions,
         plan.delayMs,
         plan.attempt,
       );
@@ -22264,8 +22623,8 @@ this.logAssistantModelLabel(
       this.performTurnRecoveryReDrive(
         sessionId,
         turn,
-        recoveryPrompt,
-        resendPayload.options,
+        resendPayload.prompt,
+        reDriveOptions,
         plan.attempt,
       );
     }
@@ -22303,6 +22662,9 @@ this.logAssistantModelLabel(
       skipInitialUserMessage: true,
       // 计数跟着 turn 走：下一轮再失败时才知道这是本模型的第几次重试。
       turnRetrySameModelAttempts: sameModelAttempt,
+      // 2026-11-17：几何重驱计数同样传递 —— 重驱后的新 turn 要记得「本用户轮已经
+      // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
+      turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -23430,6 +23792,81 @@ this.logAssistantModelLabel(
     );
   }
 
+  /**
+   * 2026-11-11：模型在工具调用前后各写一段正文时（例如先讲「一、二、三」，再调
+   * show_widget 出图，最后补「四、五」），引擎 chat.history 里两段都在，但 managed
+   * session 收尾只取 extractLastAssistantSegmentInTurn；流式阶段又没触发
+   * splitAssistantSegmentBeforeTool（committedAssistantText 为空），结果界面只剩
+   * 后半段，标题序号直接从「四」开始，配图也孤零零顶在最前面。
+   *
+   * 这里把丢失的前段补成一条独立 assistant 消息，插在本轮最后一个 tool_use 之前，
+   * 让 Widget 卡片按原时序落在两段文字之间。仅在确实缺失时触发，并以消息内容做幂等。
+   */
+  private restoreLostPreToolAssistantSegment(
+    sessionId: string,
+    turn: ActiveTurn,
+    canonicalText: string,
+    finalSegmentText: string,
+  ): void {
+    if (!isManagedSessionKey(turn.sessionKey)) return;
+    const full = canonicalText.trim();
+    const tail = finalSegmentText.trim();
+    if (!full || !tail || full.length <= tail.length + 20 || !full.endsWith(tail)) return;
+
+    const missing = full.slice(0, full.length - tail.length).trim();
+    if (missing.length < 20) return;
+
+    const messages = this.store.getSession(sessionId)?.messages ?? [];
+    let lastUserIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].type === 'user') {
+        lastUserIndex = i;
+        break;
+      }
+    }
+    const turnMessages = messages.slice(lastUserIndex + 1);
+    const missingPrefix = missing.slice(0, 80);
+    const alreadyPersisted = turnMessages.some((message) => (
+      message.type === 'assistant'
+      && message.metadata?.isThinking !== true
+      && message.content.includes(missingPrefix)
+    ));
+    if (alreadyPersisted) return;
+
+    let anchorId: string | undefined;
+    for (let i = turnMessages.length - 1; i >= 0; i -= 1) {
+      if (turnMessages[i].type === 'tool_use') {
+        anchorId = turnMessages[i].id;
+        break;
+      }
+    }
+    if (!anchorId) return;
+
+    const inserted = this.store.insertMessageBeforeId(sessionId, anchorId, {
+      type: 'assistant',
+      content: missing,
+      metadata: {
+        ...this.buildFinalAssistantMetadata(
+          sessionId,
+          null,
+          turn.model || this.resolveCurrentModelForSession(sessionId),
+        ),
+        // 工具往返之间的碎念（「我需要先查看参数结构」「让我重新调用：」）和引擎
+        // 自己的 splitAssistantSegmentBeforeTool 一样标成 commentary，落进可折叠
+        // 过程区；只有章节式正文才占正文位置（2026-11-11）。
+        ...(isPreToolProcessNarration(missing) ? { isCommentary: true } : {}),
+      },
+    });
+    this.emit('message', sessionId, inserted, anchorId);
+    console.debug(
+      '[OpenClawRuntime] restored pre-tool assistant segment',
+      `sessionId=${sessionId}`,
+      `chars=${missing.length}`,
+      `commentary=${isPreToolProcessNarration(missing)}`,
+      `before=${anchorId}`,
+    );
+  }
+
   private async syncFinalAssistantWithHistory(
     sessionId: string,
     turn: ActiveTurn,
@@ -23610,6 +24047,7 @@ this.logAssistantModelLabel(
       let canonicalSegmentText = isManagedSessionKey(turn.sessionKey)
         ? extractLastAssistantSegmentInTurn(historyMessages!)
         : this.resolveAssistantSegmentText(turn, canonicalText);
+      this.restoreLostPreToolAssistantSegment(sessionId, turn, canonicalText, canonicalSegmentText);
       if (turn.planMode && !options.suppressPlanModeWrapping) {
         canonicalSegmentText = ensurePlanModeProposedPlanBlock(canonicalSegmentText);
       }

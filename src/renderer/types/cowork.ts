@@ -113,6 +113,8 @@ export interface CoworkMessageMetadata {
    */
   liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
+  /** 本轮被自愈重驱作废的正文（同 main 端 CoworkMessageMetadata 同名字段）。 */
+  supersededByRecovery?: boolean;
   skillIds?: string[];
   skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];

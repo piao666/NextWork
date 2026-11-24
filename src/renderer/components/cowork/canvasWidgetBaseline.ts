@@ -1,0 +1,324 @@
+/**
+ * Canvas Widget 的宿主基线。
+ *
+ * 引擎侧的 `buildWidgetDocument()`（`openclaw/src/canvas/wrap.ts`）只注入一套
+ * 通用基础样式，令牌名是 `--surface` / `--card` / `--text` 这一套；而设计规范
+ * 文档（WorkBuddy 的《可视化指南》与我们的适配版）通篇用 `--color-background-primary`
+ * 这类命名。两边对不上时 `var(--color-*)` 全部未定义，模型写出来的配色整体失效。
+ *
+ * 另外还有两个缺口：
+ *  - 引擎的 `themeBridge` 只应用父页面推来的 `openclaw:widget-theme` 令牌，而
+ *    NextWork 客户端从不推；iframe 是 opaque origin，`prefers-color-scheme`
+ *    只能读到操作系统配色，读不到应用内 12 套主题。
+ *  - 引擎基础样式里没有 `.sr-only`，设计规范要求 HTML 组件放一句话摘要。
+ *
+ * 这里统一补齐，全部不改动 vendored 引擎：别名走 CSS 变量，主题令牌复用引擎
+ * 已有的桥接消息。
+ */
+
+/**
+ * 设计规范使用的 `--color-*` 变量 → 引擎令牌（`--surface` / `--text` 等）。
+ *
+ * 映射到引擎令牌而不是应用变量：引擎令牌由 `openclaw:widget-theme` 消息注入，
+ * 主题切换时值会自动更新，别名无需重算。
+ */
+const COLOR_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['--color-background-primary', '--card'],
+  ['--color-background-secondary', '--surface'],
+  ['--color-background-tertiary', '--surface'],
+  ['--color-background-info', '--info-subtle'],
+  ['--color-background-success', '--ok-subtle'],
+  ['--color-background-warning', '--warn-subtle'],
+  ['--color-background-danger', '--danger-subtle'],
+  ['--color-text-primary', '--text-strong'],
+  ['--color-text-secondary', '--muted'],
+  ['--color-text-tertiary', '--muted'],
+  ['--color-text-info', '--info'],
+  ['--color-text-success', '--ok'],
+  ['--color-text-warning', '--warn'],
+  ['--color-text-danger', '--danger'],
+  ['--color-border-tertiary', '--border'],
+  ['--color-border-secondary', '--border-strong'],
+  ['--color-border-primary', '--border-strong'],
+  ['--color-border-info', '--info'],
+  ['--color-border-success', '--ok'],
+  ['--color-border-warning', '--warn'],
+  ['--color-border-danger', '--danger'],
+  ['--border-radius-md', '--radius'],
+  ['--border-radius-lg', '--radius'],
+  ['--border-radius-xl', '--radius'],
+  ['--font-sans', '--font-body'],
+  ['--font-serif', '--font-body'],
+  ['--font-mono', '--font-mono'],
+];
+
+/** 引擎基础样式里没有、但设计规范依赖的类。 */
+const BASELINE_EXTRA_STYLES = `
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}
+html,body{background:transparent}
+body>svg,body>div>svg{display:block;margin-left:auto;margin-right:auto;max-width:min(100%,760px);height:auto}
+html:has(>body.svg-widget),body.svg-widget{overflow:hidden}
+[data-nw-chart-tip]{position:fixed;z-index:2147483647;pointer-events:none;display:none;max-width:280px;padding:6px 10px;border-radius:6px;background:rgba(24,24,27,.92);color:#fff;font:12px/1.5 var(--font-body,sans-serif);box-shadow:0 4px 12px rgba(0,0,0,.18)}
+[data-nw-chart-tip] .nw-tip-title{font-weight:500;margin-bottom:2px}
+[data-nw-chart-tip] .nw-tip-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+[data-nw-chart-tip] .nw-tip-swatch{width:10px;height:10px;border-radius:2px;flex:none;border:1px solid rgba(255,255,255,.7)}
+svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
+@media (prefers-reduced-motion:reduce){svg[data-chart] [data-y]{transition:none}}
+`;
+
+/**
+ * 2026-11-12：模型按设计规范写 `<svg width="100%" viewBox="0 0 520 H">`，
+ * 卡片约 1100px 宽，图会被放大约 2 倍（14px 字显示成约 28px，节点和高度也翻倍）。
+ * 这里把每个顶层 SVG 的 `max-width` 设为它 viewBox 的宽度，最多按 1:1 显示、
+ * 不放大，并居中。上面 CSS 里的 760px 上限是脚本执行前和无 viewBox 时的兜底。
+ * 模型自己写了 `max-width` 的不覆盖。
+ */
+/*
+ * 2026-11-13：模型算错坐标时元素会越出 viewBox，例如 4 列 Head 的最右边界 770，
+ * 而 viewBox 宽 760，Head 4 被裁掉一截。`fit` 用 `getBBox()` 量出实际内容范围，
+ * 只要有越界，就把 viewBox 扩到包住全部内容并留 10px 边距；同时把 max-width
+ * 里等于旧宽度的值同步改成新宽度，保持 1:1。内容没越界时不动。字体加载后
+ * 文字宽度会变，所以在 load 和 fonts.ready 时各再跑一次。
+ *
+ * 2026-11-13：模型有时把连线组写成 `<g style="stroke-width:1">`，漏了 fill / stroke。
+ * SVG 默认填充黑色、默认不描边：直线完全不可见，L / U 形折线被闭合填成黑块。
+ * `lines` 兜底：开口的 path / line / polyline 若自身和祖先都没声明 fill（也没有
+ * class，可能由样式表控制），补 `fill:none`；算出来不描边的线补默认描边色。
+ * 闭合 path（形状、箭头）和 marker / defs 内的元素不动。
+ */
+const SVG_NO_UPSCALE_SCRIPT = `<script data-nextwork-widget-svg-cap>(()=>{
+const roots=()=>[...document.querySelectorAll('svg[viewBox]')].filter(el=>!(el.parentElement&&el.parentElement.closest('svg')));
+const vbOf=el=>{const v=(el.getAttribute('viewBox')||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>0&&v[3]>0?v:null;};
+const fit=el=>{const vb=vbOf(el);if(!vb)return;let b;try{b=el.getBBox();}catch(e){return;}if(!b||!(b.width>0)||!(b.height>0))return;
+const r=vb[0]+vb[2],btm=vb[1]+vb[3],T=0.5,P=10;
+if(b.x>=vb[0]-T&&b.y>=vb[1]-T&&b.x+b.width<=r+T&&b.y+b.height<=btm+T)return;
+const x0=b.x<vb[0]-T?b.x-P:vb[0],y0=b.y<vb[1]-T?b.y-P:vb[1],x1=b.x+b.width>r+T?b.x+b.width+P:r,y1=b.y+b.height>btm+T?b.y+b.height+P:btm;
+const nw=Math.ceil(x1-x0),nh=Math.ceil(y1-y0);
+el.setAttribute('viewBox',[Math.floor(x0),Math.floor(y0),nw,nh].join(' '));
+const ow=Math.round(vb[2])+'px';if(el.style.maxWidth&&el.style.maxWidth.includes(ow))el.style.maxWidth=el.style.maxWidth.replace(ow,nw+'px');};
+const cap=el=>{if(el.style.maxWidth)return;const vb=vbOf(el);if(!vb)return;el.style.maxWidth='min(100%,'+Math.round(vb[2])+'px)';el.style.marginLeft='auto';el.style.marginRight='auto';if(getComputedStyle(el).display==='inline')el.style.display='block';};
+const hasFill=(p,root)=>{for(let n=p;n;n=n.parentElement){if((n.getAttribute&&(n.getAttribute('fill')!==null||n.getAttribute('class')))||(n.style&&n.style.fill))return true;if(n===root)break;}return false;};
+const lines=root=>{for(const p of root.querySelectorAll('path,line,polyline')){
+if(p.closest&&p.closest('marker,defs,symbol,clipPath,mask,pattern'))continue;
+const tag=(p.tagName||'').toLowerCase();
+const open=tag==='path'?!/[zZ]/.test(p.getAttribute('d')||''):true;
+if(open&&!hasFill(p,root))p.style.fill='none';
+const cs=getComputedStyle(p);
+if(cs.stroke==='none'&&(tag==='line'||cs.fill==='none'))p.style.stroke='var(--border-strong, #94a3b8)';}};
+const run=()=>{for(const el of roots()){lines(el);fit(el);cap(el);}};
+run();addEventListener('DOMContentLoaded',run);addEventListener('load',run);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
+})();</script>`;
+
+/*
+ * 2026-11-23：数据图悬浮交互。原先饼图只有 `<title>`（浏览器原生延迟小黄框），
+ * 柱状 / 折线完全没有悬浮；模型自写的交互 JS 质量不稳，实测提示框把「亿元」换算
+ * 成「万亿」时错了 10 倍（北京 5.21万亿 显示成 52.1万亿）。
+ *
+ * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线、轴上回显与
+ * 提示框。**数值原样显示 `data-y` 文本，不做任何单位换算**。约定：
+ *   - 根：`<svg data-chart="bar|line|pie" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
+ *     缺省时取数据元素的并集包围盒）
+ *   - 数据元素：`data-x`（类目）`data-y`（带单位的显示值）`data-series`（系列名，可选）
+ *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
+ *   - 饼图中心：`<text data-pie-center="label|value|pct">`，悬浮时换成当前段，移开恢复
+ * 未标 `data-chart` 的图不受影响，`<title>` 仍是兜底。
+ * 标了 `data-chart` 的图在接管时会移除其内全部 `<title>`（根标题先转存到 aria-label），
+ * 否则浏览器原生提示会和宿主提示框叠成两层回显。
+ *
+ * 纯函数（就近列、分组、提示框定位）单独放在 HELPERS 里，便于单测。
+ */
+const CHART_HOVER_HELPERS = `
+function nwNearestIndex(centers,x){let best=-1,dist=Infinity;for(let i=0;i<centers.length;i++){const d=Math.abs(centers[i]-x);if(d<dist){dist=d;best=i;}}return best;}
+function nwParseBox(raw){const v=String(raw||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?{x0:v[0],y0:v[1],x1:v[2],y1:v[3]}:null;}
+function nwGroupByX(items){const order=[];const map=new Map();for(const it of items){if(!map.has(it.x)){map.set(it.x,[]);order.push(it.x);}map.get(it.x).push(it);}return order.map(k=>({x:k,items:map.get(k)}));}
+function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
+`;
+
+const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
+${CHART_HOVER_HELPERS}
+const NS='http://www.w3.org/2000/svg';
+let tip=null;const active=new Set();
+const tipEl=()=>{if(tip&&tip.isConnected)return tip;tip=document.createElement('div');tip.setAttribute('data-nw-chart-tip','');document.body.appendChild(tip);return tip;};
+const hideTip=()=>{if(tip)tip.style.display='none';};
+const placeTip=(cx,cy)=>{if(!tip||tip.style.display==='none')return;const p=nwTooltipPos(cx,cy,tip.offsetWidth,tip.offsetHeight,innerWidth,innerHeight,12);tip.style.left=p.left+'px';tip.style.top=p.top+'px';};
+const showTip=(title,rows,cx,cy)=>{const t=tipEl();t.replaceChildren();const h=document.createElement('div');h.className='nw-tip-title';h.textContent=title;t.appendChild(h);
+for(const r of rows){const row=document.createElement('div');row.className='nw-tip-row';const sw=document.createElement('span');sw.className='nw-tip-swatch';sw.style.background=r.color;row.appendChild(sw);
+const label=document.createElement('span');label.textContent=(r.series?r.series+': ':'')+r.value+(r.pct?' ('+r.pct+')':'');row.appendChild(label);t.appendChild(row);}
+t.style.display='block';placeTip(cx,cy);};
+const isPaint=v=>v&&v!=='none'&&v!=='transparent'&&v!=='rgba(0, 0, 0, 0)'&&!v.startsWith('url');
+const colorOf=el=>{const cs=getComputedStyle(el);if(isPaint(cs.fill))return cs.fill;if(isPaint(cs.stroke))return cs.stroke;return 'currentColor';};
+const toSvg=(svg,x,y)=>{const m=svg.getScreenCTM();if(!m)return null;return new DOMPoint(x,y).matrixTransform(m.inverse());};
+const boxOf=(svg,el)=>{const r=el.getBoundingClientRect();const a=toSvg(svg,r.left,r.top),b=toSvg(svg,r.right,r.bottom);if(!a||!b)return null;
+return{x0:Math.min(a.x,b.x),y0:Math.min(a.y,b.y),x1:Math.max(a.x,b.x),y1:Math.max(a.y,b.y),cx:(a.x+b.x)/2,cy:(a.y+b.y)/2};};
+const items=svg=>[...svg.querySelectorAll('[data-x][data-y]')].filter(el=>!el.closest('[data-nw-overlay]'));
+const rowOf=el=>({color:colorOf(el),series:el.getAttribute('data-series')||'',value:el.getAttribute('data-y')||'',pct:el.getAttribute('data-pct')||''});
+const mk=(tag,attrs)=>{const n=document.createElementNS(NS,tag);for(const k in attrs)n.setAttribute(k,String(attrs[k]));return n;};
+const badge=(parent,text,x,y,anchor,bg,fg)=>{const g=mk('g',{});parent.appendChild(g);const rect=mk('rect',{rx:3,fill:bg});g.appendChild(rect);
+const t=mk('text',{x:x,y:y,'text-anchor':anchor,'dominant-baseline':'central'});t.style.cssText='font-size:11px;font-weight:500;fill:'+fg;t.textContent=text;g.appendChild(t);
+let b;try{b=t.getBBox();}catch(e){return;}rect.setAttribute('x',String(b.x-4));rect.setAttribute('y',String(b.y-2));rect.setAttribute('width',String(b.width+8));rect.setAttribute('height',String(b.height+4));};
+const dash=(parent,x1,y1,x2,y2,color)=>{const l=mk('line',{x1:x1,y1:y1,x2:x2,y2:y2,'stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'});l.style.cssText='fill:none;stroke-width:1;stroke:'+color;parent.appendChild(l);};
+const remember=(el,key,value)=>{const k='data-nw-orig-'+key;if(!el.hasAttribute(k))el.setAttribute(k,value==null?'':value);};
+const restore=el=>{for(const name of el.getAttributeNames()){if(!name.startsWith('data-nw-orig-'))continue;const key=name.slice(13),v=el.getAttribute(name);
+if(key==='opacity')el.style.opacity=v;else if(key==='stroke-width')el.style.strokeWidth=v;else if(key==='text')el.textContent=v;else if(v)el.setAttribute(key,v);else el.removeAttribute(key);el.removeAttribute(name);}};
+const clear=svg=>{const st=svg.__nwChart;if(!st)return;st.key=null;for(const n of svg.querySelectorAll('[data-nw-overlay]'))n.remove();
+for(const el of svg.querySelectorAll('*'))if(el.getAttributeNames().some(n=>n.startsWith('data-nw-orig-')))restore(el);active.delete(svg);if(!active.size)hideTip();};
+const plotOf=(svg,boxes)=>{const p=nwParseBox(svg.getAttribute('data-plot'));if(p)return p;let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+for(const b of boxes){if(!b)continue;x0=Math.min(x0,b.x0);y0=Math.min(y0,b.y0);x1=Math.max(x1,b.x1);y1=Math.max(y1,b.y1);}return{x0:x0,y0:y0,x1:x1,y1:y1};};
+const topChild=(svg,el)=>{let n=el;while(n&&n.parentNode!==svg)n=n.parentNode;return n;};
+const axisMove=(svg,kind,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
+const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
+if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
+const groups=nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),b:boxes[i]})).filter(it=>it.b));if(!groups.length)return;
+const centers=groups.map(g=>g.items.reduce((s,it)=>s+it.b.cx,0)/g.items.length);const idx=nwNearestIndex(centers,p.x);const g=groups[idx];
+const st=svg.__nwChart;if(st.key===g.x){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=g.x;active.add(svg);
+const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});
+if(kind==='bar'){const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
+const band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
+const first=topChild(svg,g.items[0].el);if(first)svg.insertBefore(band,first);else svg.appendChild(band);
+for(const el of list)if(!g.items.some(it=>it.el===el)){remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}}
+else{dash(ov,cx,plot.y0,cx,plot.y1,'var(--muted,#6e6960)');
+for(const it of g.items)if(it.el.tagName.toLowerCase()==='circle'){const r=Number(it.el.getAttribute('r'));if(r>0){remember(it.el,'r',it.el.getAttribute('r'));it.el.setAttribute('r',String(Math.round(r*1.5*10)/10));}}}
+for(const it of g.items){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
+const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:plot.x0;
+dash(ov,axisX,ay,ax,ay,color);if(kind==='bar')dash(ov,ax,ay,ax,plot.y1,color);
+badge(ov,it.el.getAttribute('data-y')||'',right?axisX+6:axisX-6,ay,right?'start':'end',color,'#fff');}
+badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');
+svg.appendChild(ov);showTip(g.x,g.items.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
+const pieMove=(svg,e)=>{const target=e.target&&e.target.closest?e.target.closest('[data-x][data-y]'):null;if(!target||!svg.contains(target)){clear(svg);return;}
+const st=svg.__nwChart;if(st.key===target){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=target;active.add(svg);
+for(const el of items(svg)){if(el===target)continue;remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}
+const cs=getComputedStyle(target);const sw=parseFloat(cs.strokeWidth);if(isPaint(cs.stroke)&&sw>2){remember(target,'stroke-width',target.style.strokeWidth);target.style.strokeWidth=String(Math.round(sw*1.2));}
+const swap={label:target.getAttribute('data-x'),value:target.getAttribute('data-y'),pct:target.getAttribute('data-pct')};
+for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttribute('data-pie-center')];if(!v)continue;remember(t,'text',t.textContent);t.textContent=v;}
+showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
+const setup=svg=>{if(svg.__nwChart)return;const kind=(svg.getAttribute('data-chart')||'').toLowerCase();if(kind!=='bar'&&kind!=='line'&&kind!=='pie')return;
+svg.__nwChart={key:null};
+for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
+const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
+svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
+const run=()=>{for(const svg of document.querySelectorAll('svg[data-chart]'))setup(svg);};
+const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};
+addEventListener('DOMContentLoaded',run);addEventListener('load',run);addEventListener('blur',clearAll);
+addEventListener('message',e=>{if(e.data&&e.data.type==='openclaw:widget-snapshot-request')clearAll();});
+})();</script>`;
+
+/** 单测入口：返回悬浮脚本里的纯函数源码。 */
+export const CHART_HOVER_HELPERS_SOURCE = CHART_HOVER_HELPERS;
+
+/**
+ * 纯 SVG widget（引擎给 body 加 `svg-widget`）的显示尺寸：根 SVG viewBox 的宽高比，
+ * 以及显示宽度上限（内联 `max-width:Npx` 优先，否则 viewBox 宽 —— 与上面的 cap 一致）。
+ * 卡片据此在脚本上报高度前（或脚本被拦时）算出不留白的高度。不是纯 SVG 返回 null。
+ */
+export const readSvgWidgetAspect = (html: string): { width: number; height: number } | null => {
+  if (!html || !/<body[^>]*\bclass="[^"]*\bsvg-widget\b/i.test(html)) return null;
+  const svgTag = /<svg\b[^>]*>/i.exec(html.slice(html.search(/<body\b/i)))?.[0];
+  if (!svgTag) return null;
+  const viewBox = /\bviewBox\s*=\s*["']([^"']+)["']/i.exec(svgTag)?.[1];
+  const parts = viewBox?.trim().split(/[\s,]+/).map(Number);
+  if (!parts || parts.length !== 4 || !parts.every(Number.isFinite) || parts[2] <= 0 || parts[3] <= 0) {
+    return null;
+  }
+  const [, , vbWidth, vbHeight] = parts;
+  const maxWidth = Number(/max-width\s*:\s*([\d.]+)px/i.exec(svgTag)?.[1]);
+  const width = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : vbWidth;
+  return { width, height: width * (vbHeight / vbWidth) };
+};
+
+/** 拼接别名声明，交给容器以 `<style>` 注入文档 `<head>`。 */
+export const buildWidgetBaselineStyle = (): string => {
+  const aliasBlock = COLOR_ALIASES
+    .map(([alias, source]) => `${alias}:var(${source})`)
+    .join(';');
+  return `:root{${aliasBlock}}${BASELINE_EXTRA_STYLES}`;
+};
+
+/**
+ * 把基线样式注入引擎产出的文档。
+ *
+ * 必须插在 `</head>` 之前：`WIDGET_BASE_STYLES` 在同一位置定义基础样式，
+ * 放在其后才能覆盖变量默认值。文档结构异常时原样返回，不制造更坏的结果。
+ */
+export const injectWidgetBaseline = (html: string): string => {
+  if (!html) return html;
+  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
+  const headClose = html.lastIndexOf('</head>');
+  if (headClose === -1) {
+    return `${styleTag}${html}`;
+  }
+  return `${html.slice(0, headClose)}${styleTag}${html.slice(headClose)}`;
+};
+
+/**
+ * 引擎 `WIDGET_THEME_TOKENS` 的完整清单（`wrap.ts` 的 themeBridge 只认这些键）。
+ * 少一个键该令牌就不会被应用。
+ */
+export type WidgetThemeTokens = Record<string, string>;
+
+const readVar = (styles: CSSStyleDeclaration, name: string): string => (
+  styles.getPropertyValue(name).trim()
+);
+
+/**
+ * 从应用当前主题推导 Widget 令牌。
+ *
+ * 在渲染容器（应用文档内）里读 `--lobster-*`，所以拿到的就是应用主题的真实值，
+ * 再由引擎的 themeBridge 写进 iframe 的 `:root`。
+ */
+export const readWidgetThemeTokens = (): WidgetThemeTokens => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {};
+  }
+  const styles = getComputedStyle(document.documentElement);
+  const pick = (...names: string[]): string => {
+    for (const name of names) {
+      const value = readVar(styles, name);
+      if (value) return value;
+    }
+    return '';
+  };
+
+  const tokens: WidgetThemeTokens = {
+    surface: pick('--lobster-background'),
+    card: pick('--lobster-surface'),
+    elevated: pick('--lobster-surface', '--lobster-surface-raised'),
+    text: pick('--lobster-text-primary'),
+    'text-strong': pick('--lobster-text-primary', '--lobster-foreground'),
+    muted: pick('--lobster-text-secondary', '--lobster-text-muted'),
+    border: pick('--lobster-border'),
+    'border-strong': pick('--lobster-border', '--lobster-border-subtle'),
+    accent: pick('--lobster-primary', '--lobster-accent'),
+    'accent-fill': pick('--lobster-primary', '--lobster-accent'),
+    'accent-fg': pick('--lobster-primary-foreground', '--lobster-accent-foreground'),
+    ok: pick('--lobster-success'),
+    warn: pick('--lobster-warning'),
+    danger: pick('--lobster-destructive'),
+    info: pick('--lobster-primary'),
+    radius: pick('--lobster-radius'),
+    'radius-full': '9999px',
+    'scrollbar-size': '12px',
+    'scrollbar-thumb-inset': '3px',
+    'scrollbar-thumb': 'color-mix(in srgb, var(--muted) 32%, transparent)',
+    'scrollbar-thumb-hover': 'color-mix(in srgb, var(--muted) 64%, transparent)',
+    'font-body': pick('--font-body') || '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+    'font-mono': pick('--font-mono') || 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  };
+  // 空值不推：themeBridge 会把空串当成「移除该令牌」并回退到引擎内置调色板，
+  // 那比保留上一次的主题更难看。
+  return Object.fromEntries(
+    Object.entries(tokens).filter(([, value]) => Boolean(value)),
+  );
+};
+
+/** 应用主题当前是浅色还是深色（用于 iframe 的 `color-scheme`）。 */
+export const resolveWidgetColorScheme = (): 'light' | 'dark' => {
+  if (typeof document === 'undefined') return 'light';
+  const root = document.documentElement;
+  if (root.classList.contains('dark')) return 'dark';
+  const themed = root.dataset.theme ?? '';
+  return /dark/i.test(themed) ? 'dark' : 'light';
+};
+
+/** 应用切换默认主题时派发的事件名（`services/theme.ts` 的 `ThemeServiceEvent.DefaultChanged`）。 */
+export const WIDGET_THEME_EVENT = 'lobster-default-theme-changed';

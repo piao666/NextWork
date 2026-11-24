@@ -48,6 +48,7 @@ import {
   BrowserIpc,
   type BrowserRuntimeProfile,
 } from '../shared/browserWebAccess/constants';
+import { CanvasIpc } from '../shared/canvas/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import {
   CommandDispatcherIpcChannel,
@@ -915,6 +916,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('cowork:stream:message', handler);
       return () => ipcRenderer.removeListener('cowork:stream:message', handler);
     },
+    fetchCanvasDocumentHtml: (url: string) =>
+      ipcRenderer.invoke(CanvasIpc.FetchDocumentHtml, url),
+    hostCanvasDocument: (html: string) =>
+      ipcRenderer.invoke(CanvasIpc.HostDocument, html),
+    releaseCanvasDocument: (sessionId: string) =>
+      ipcRenderer.invoke(CanvasIpc.ReleaseDocument, sessionId),
     onStreamMessageUpdate: (
       callback: (data: {
         sessionId: string;
