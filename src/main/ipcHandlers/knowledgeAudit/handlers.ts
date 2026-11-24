@@ -25,6 +25,7 @@ import {
   type KnowledgeStaleReuploadResultItem,
   KnowledgeStaleReuploadState,
 } from '../../../shared/knowledgeAudit/constants';
+import type { TianwenConfig } from '../../../shared/tianwen/constants';
 import type { KnowledgeAuditCoordinator } from '../../libs/knowledgeAudit/knowledgeAuditCoordinator';
 import type { KnowledgeAuditStore } from '../../libs/knowledgeAudit/localKnowledgeStore';
 
@@ -34,6 +35,8 @@ export interface KnowledgeAuditHandlerDeps {
   /** 惰性获取审计存储。 */
   getAuditStore: () => KnowledgeAuditStore | null;
   getOwnerScope: () => string;
+  /** 读取当前账号的天问配置（「聊天文档自动加入知识库」开关）。 */
+  getTianwenConfig: () => TianwenConfig | undefined;
 }
 
 function notifyChanged(payload: KnowledgeAuditChangedEvent): void {
@@ -71,11 +74,17 @@ function getStaleTianwenDocumentId(
 }
 
 export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps): void {
-  const { getCoordinator, getAuditStore, getOwnerScope } = deps;
+  const { getCoordinator, getAuditStore, getOwnerScope, getTianwenConfig } = deps;
+
+  /** 「聊天文档自动加入知识库」开关：关闭后不再自动收集聊天附件与 AI 产出文件。 */
+  const autoCollectEnabled = (): boolean => getTianwenConfig()?.autoUpload !== false;
 
   ipcMain.handle(KnowledgeAuditIpc.Submit, async (_event, filePath: string) => {
     const coordinator = getCoordinator();
     if (!coordinator) return { batchId: '', jobIds: [] };
+    // 聊天附件（含 agent 落盘文件状态条）的自动收集入口：开关关闭时静默跳过。
+    // 手动「添加文档」走 SubmitBatch(Manual)，不受此开关影响。
+    if (!autoCollectEnabled()) return { batchId: '', jobIds: [] };
     const result = await coordinator.submitBatch({
       filePaths: [filePath],
       sourceType: KnowledgeAuditSourceType.Manual,
@@ -87,6 +96,10 @@ export function registerKnowledgeAuditHandlers(deps: KnowledgeAuditHandlerDeps):
   ipcMain.handle(KnowledgeAuditIpc.SubmitBatch, async (_event, request: KnowledgeAuditSubmitBatchRequest) => {
     const coordinator = getCoordinator();
     if (!coordinator) return { batchId: '', jobIds: [] };
+    // agent 生成/修改文件的自动收集入口；手动添加（Manual）不受此开关影响。
+    if (request.sourceType !== KnowledgeAuditSourceType.Manual && !autoCollectEnabled()) {
+      return { batchId: '', jobIds: [] };
+    }
     const result = await coordinator.submitBatch(request, { force: request.force });
     void coordinator.runBatch(result.batchId);
     return result;

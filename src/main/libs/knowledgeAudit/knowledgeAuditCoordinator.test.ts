@@ -26,7 +26,7 @@ describe('knowledgeAuditCoordinator', () => {
   let uploadCalls: string[];
   let coordinator: KnowledgeAuditCoordinator;
 
-  const tianwenConfig: TianwenConfig = { apiKey: 'sk-test', kbId: 'kb-1' };
+  const tianwenConfig: TianwenConfig = { apiKey: 'sk-test', kbId: 'kb-1', autoConflictCheck: true };
 
   const writeFile = (name: string, content: string): string => {
     const filePath = path.join(tempDir, name);
@@ -74,6 +74,53 @@ describe('knowledgeAuditCoordinator', () => {
     expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
     expect(store.listRelations({ ownerScope: 'user-a', batchId })).toHaveLength(0);
     expect(job?.parseCoverage).toBe(1);
+  });
+
+  test('conflict detection off: conflicting files are released to ready_for_selection with no relations', async () => {
+    const noConflictCheck = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => ({ ...tianwenConfig, autoConflictCheck: false }),
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: vi.fn(async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc' })),
+      notifyChanged: (event) => changedEvents.push(event),
+    });
+    const a = writeFile('gate-a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const b = writeFile('gate-b.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+    const result = await noConflictCheck.submitBatch({ filePaths: [a, b], sourceType: KnowledgeAuditSourceType.Manual });
+    await noConflictCheck.runBatch(result.batchId);
+
+    expect(result.jobIds).toHaveLength(2);
+    for (const jobId of result.jobIds) {
+      expect(store.getJob(jobId)?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    }
+    // 跳过比较阶段：不写任何冲突关系（等价于“无冲突”），直接放行入库。
+    expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(0);
+  });
+
+  test('turning conflict detection off mid-flight releases the in-flight batch without losing documents', async () => {
+    let autoConflictCheck = true;
+    const gated = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => ({ ...tianwenConfig, autoConflictCheck }),
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: vi.fn(async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc' })),
+      notifyChanged: (event) => changedEvents.push(event),
+    });
+    const a = writeFile('inflight-a.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+    const b = writeFile('inflight-b.md', '# 规范\n\n生产环境接口超时时间为60秒。');
+
+    // 提交时开关还是开的；批次跑到比较阶段前，用户关掉了「自动冲突检查」。
+    const result = await gated.submitBatch({ filePaths: [a, b], sourceType: KnowledgeAuditSourceType.Manual });
+    autoConflictCheck = false;
+    await gated.runBatch(result.batchId);
+
+    // 在途批次被放行（不比较、不写关系），且文档记录（审计任务 + 事实行）都还在。
+    expect(result.jobIds).toHaveLength(2);
+    for (const jobId of result.jobIds) {
+      expect(store.getJob(jobId)?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+    }
+    expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(0);
+    expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(2);
   });
 
   test('JSON cannot bypass the format policy through an uploaded same-content history document', async () => {
@@ -526,7 +573,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
   } = {}) =>
     new KnowledgeAuditCoordinator({
       store,
-      getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1' }),
+      getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1', autoConflictCheck: true }),
       getOwnerScope: () => 'user-a',
       uploadFileToKb: vi.fn(async (_config: TianwenConfig, filePath: string): Promise<TianwenUploadResult> => {
         uploadCalls.push(filePath);
@@ -640,7 +687,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     // 无证据的事实 → 规则判 uncertain（§8.3）→ 每对都咨询模型。
     const coordinator = new KnowledgeAuditCoordinator({
       store,
-      getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1' }),
+      getTianwenConfig: () => ({ apiKey: 'sk-test', kbId: 'kb-1', autoConflictCheck: true }),
       getOwnerScope: () => 'user-a',
       uploadFileToKb: async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc-1' }),
       notifyChanged: () => undefined,

@@ -1145,8 +1145,11 @@ export class KnowledgeAuditCoordinator {
   ): Promise<void> {
     const store = this.deps.store;
     const ownerScope = this.deps.getOwnerScope();
+    // 「自动冲突检查」关闭时不比较：不写任何冲突关系（等价于“无冲突”），只走下面的终态
+    // 循环把任务放开为 ready_for_selection。事实行已在解析阶段写好，入库不受影响。
+    const conflictDetectionEnabled = this.deps.getTianwenConfig()?.autoConflictCheck === true;
 
-    for (const job of jobs) {
+    for (const job of conflictDetectionEnabled ? jobs : []) {
       const knowledge = knowledgeByJob.get(job.jobId);
       if (!knowledge) continue; // 解析失败的 job 不参与比较。
       if (this.isJobInvalidated(job.jobId)) continue; // 已被同路径重提交失效。

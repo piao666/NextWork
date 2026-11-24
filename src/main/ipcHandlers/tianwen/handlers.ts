@@ -107,10 +107,13 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
   ipcMain.handle(TianwenIpc.GetConfig, () => getConfig(getStore()) ?? null);
 
   ipcMain.handle(TianwenIpc.Configure, (_event, config: TianwenConfig) => {
+    const previous = getConfig(getStore());
     setConfig(getStore(), config);
-    // 只在 apiKey + kbId 就绪时才 sync（注入 search_knowledge 工具）；
-    // 保存 baseUrl / 半成品配置不触发网关重启
-    syncTianwenConfigIfNeeded(deps, config);
+    // 只有 apiKey + kbId 决定「是否注入 search_knowledge 工具」；改其他偏好
+    //（自动入库、自动冲突检查）不影响 OpenClaw 配置，不应触发同步/网关重启。
+    if (previous?.apiKey !== config.apiKey || previous?.kbId !== config.kbId) {
+      syncTianwenConfigIfNeeded(deps, config);
+    }
     return { success: true };
   });
 

@@ -1,4 +1,4 @@
-import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, BookOpenIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -70,6 +70,7 @@ import PluginsSettings, { type PluginsSettingsHandle } from './plugins/PluginsSe
 import AboutVersionRow from './settings/AboutVersionRow';
 import AccountSecuritySettings from './settings/AccountSecuritySettings';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
+import KnowledgeBaseSettings from './settings/KnowledgeBaseSettings';
 import {
   buildOpenAICompatibleChatCompletionsUrl,
   buildOpenAIConnectionTestRequestBody,
@@ -107,7 +108,7 @@ const SettingsTab = {
   AccountSecurity: 'accountSecurity',
 } as const;
 
-type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'about' | typeof SettingsTab.AccountSecurity;
+type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'knowledgeBase' | 'about' | typeof SettingsTab.AccountSecurity;
 
 const CUSTOM_MODEL_SETTINGS_ENABLED = false;
 
@@ -237,6 +238,7 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Partial<Record<ShortcutAction, TabType>> = 
   [ShortcutAction.OpenSettingsMemory]: 'coworkMemory',
   [ShortcutAction.OpenSettingsDreaming]: 'coworkDreaming',
   [ShortcutAction.OpenSettingsPlugins]: 'plugins',
+  [ShortcutAction.OpenSettingsKnowledgeBase]: 'knowledgeBase',
   [ShortcutAction.OpenSettingsShortcuts]: 'shortcuts',
   [ShortcutAction.OpenSettingsAbout]: 'about',
 };
@@ -269,6 +271,7 @@ const SETTINGS_TAB_SHORTCUT_COMMANDS: ShortcutCommandDefinition[] = [
   { key: ShortcutAction.OpenSettingsMemory, tabLabelKey: 'coworkMemoryTitle' },
   { key: ShortcutAction.OpenSettingsDreaming, tabLabelKey: 'coworkMemoryTabDreaming' },
   { key: ShortcutAction.OpenSettingsPlugins, tabLabelKey: 'pluginsTab' },
+  { key: ShortcutAction.OpenSettingsKnowledgeBase, tabLabelKey: 'knowledgeBaseGroupTitle' },
   { key: ShortcutAction.OpenSettingsShortcuts, tabLabelKey: 'shortcuts' },
   { key: ShortcutAction.OpenSettingsAbout, tabLabelKey: 'about' },
 ].map(command => ({
@@ -3566,6 +3569,7 @@ const Settings: React.FC<SettingsProps> = ({
       { key: 'coworkMemory' as TabType,   label: i18nService.t('coworkMemoryTitle'), icon: <BrainIcon className="h-5 w-5" /> },
       { key: 'coworkDreaming' as TabType, label: i18nService.t('coworkMemoryTabDreaming'), icon: <DreamingTabIcon className="h-5 w-5" /> },
       { key: 'plugins' as TabType,        label: i18nService.t('pluginsTab'),     icon: <PlugIcon className="h-5 w-5" /> },
+      { key: 'knowledgeBase' as TabType,  label: i18nService.t('knowledgeBaseGroupTitle'), icon: <BookOpenIcon className="h-5 w-5" /> },
       { key: 'shortcuts' as TabType,      label: i18nService.t('shortcuts'),      icon: <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="h-5 w-5"><rect x="2" y="4" width="20" height="14" rx="2" /><line x1="6" y1="8" x2="8" y2="8" /><line x1="10" y1="8" x2="12" y2="8" /><line x1="14" y1="8" x2="16" y2="8" /><line x1="6" y1="12" x2="8" y2="12" /><line x1="10" y1="12" x2="14" y2="12" /><line x1="16" y1="12" x2="18" y2="12" /><line x1="8" y1="15.5" x2="16" y2="15.5" /></svg> },
       ...(accountSecurityUserKey ? [{ key: SettingsTab.AccountSecurity, label: i18nService.t('enterpriseAuthAccountSecurity'), icon: <span aria-hidden="true" className="block h-5 w-5 bg-current" style={{ mask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat`, WebkitMask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat` }} /> }] : []),
       { key: 'about' as TabType,          label: i18nService.t('about'),          icon: <InformationCircleIcon className="h-5 w-5" /> },
@@ -4714,6 +4718,9 @@ const Settings: React.FC<SettingsProps> = ({
             handleRef={pluginsSettingsRef}
           />
         );
+
+      case 'knowledgeBase':
+        return <KnowledgeBaseSettings />;
 
       case 'about':
         return (

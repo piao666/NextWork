@@ -648,8 +648,8 @@ import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
 import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
-import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
+import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -12415,6 +12415,7 @@ if (!gotTheLock) {
     getCoordinator: () => knowledgeAuditCoordinator,
     getAuditStore: () => knowledgeAuditStore,
     getOwnerScope: getCurrentOwnerAccountKey,
+    getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
   });
 
   registerDshHandlers({

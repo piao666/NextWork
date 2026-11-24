@@ -244,7 +244,45 @@ describe('tianwenAutoConnect', () => {
     expect(result.config).toMatchObject({
       apiKey: 'sk-existing',
       kbId: 'kb-existing',
-      autoUpload: true,
+      // 用户关掉「自动入库」后，重启重连不得被强制打开。
+      autoUpload: false,
+    });
+  });
+
+  test('reconnecting preserves the account knowledge-base preferences', async () => {
+    const store = createStore({
+      auth_tokens: { accessToken: 'nextwork-token' },
+      'tianwen_config:account:user-1': {
+        apiKey: 'sk-stale',
+        kbId: 'kb-stale',
+        baseUrl: 'https://old.example/api/v1',
+        autoUpload: false,
+        autoConflictCheck: true,
+      },
+    });
+    const connectAccount = vi.fn().mockResolvedValue(connection);
+    const connector = createTianwenAutoConnector({
+      getStore: () => store,
+      getAccountOwnerKey: () => 'account:user-1',
+      syncOpenClawConfig: vi.fn().mockResolvedValue({ success: true, changed: true }),
+      connectAccount,
+      ensureKnowledgeBase: vi.fn().mockResolvedValue('kb-reconnected'),
+      getEnvironment: () => ({ NEXTWORK_TIANWEN_BASE_URL: 'https://kb.example/api/v1' }),
+    });
+
+    const result = await connector.connectCurrentUser();
+
+    // baseUrl 与当前环境不一致 → 重新连接，但账号偏好照旧。
+    expect(connectAccount).toHaveBeenCalledTimes(1);
+    expect(result.config).toMatchObject({
+      apiKey: 'sk-created',
+      kbId: 'kb-reconnected',
+      autoUpload: false,
+      autoConflictCheck: true,
+    });
+    expect(getTianwenConfig(store, 'account:user-1')).toMatchObject({
+      autoUpload: false,
+      autoConflictCheck: true,
     });
   });
 

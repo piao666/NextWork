@@ -82,7 +82,7 @@ const buildHarness = (options: {
 
   const coordinator = new KnowledgeAuditCoordinator({
     store,
-    getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-e2e', kbId: 'kb-e2e' }),
+    getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-e2e', kbId: 'kb-e2e', autoConflictCheck: true }),
     getOwnerScope: () => 'user-e2e',
     uploadFileToKb: vi.fn(async (_config: TianwenConfig, filePath: string): Promise<TianwenUploadResult> => {
       uploadCalls.push(filePath);
@@ -306,7 +306,7 @@ describe('knowledgeAuditE2E — 手测语料固化', () => {
     // 模拟重启：新协调器（同 store）恢复。
     const revived = new KnowledgeAuditCoordinator({
       store: harness.store,
-      getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-e2e', kbId: 'kb-e2e' }),
+      getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-e2e', kbId: 'kb-e2e', autoConflictCheck: true }),
       getOwnerScope: () => 'user-e2e',
       uploadFileToKb: async (): Promise<TianwenUploadResult> => ({ success: true }),
       notifyChanged: () => undefined,

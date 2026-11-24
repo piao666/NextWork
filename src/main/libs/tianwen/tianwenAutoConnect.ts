@@ -127,11 +127,11 @@ export function createTianwenAutoConnector(
       if (existingMatchesEnvironment) {
         try {
           const kbId = await ensureKnowledgeBase({ ...existing, baseUrl: resolvedBaseUrl });
+          // 只刷新绑定信息，保留用户的知识库偏好（自动入库、自动冲突检查）。
           completedConfig = {
             ...existing,
             baseUrl: resolvedBaseUrl,
             kbId,
-            autoUpload: true,
           };
         } catch (error) {
           console.warn('[Tianwen] Existing login connection is unavailable; reconnecting', error);
@@ -143,7 +143,9 @@ export function createTianwenAutoConnector(
         const pendingConfig: TianwenConfig = {
           apiKey: connection.apiKey,
           baseUrl: resolvedBaseUrl,
-          autoUpload: true,
+          // 重连/换环境只重建绑定，保留用户的知识库偏好（默认：自动入库开、自动冲突检查关）。
+          autoUpload: existing?.autoUpload !== false,
+          autoConflictCheck: existing?.autoConflictCheck === true,
           tianwenUserId: connection.userId,
           tianwenTenantId: connection.tenantId,
           tianwenTenantName: connection.tenantName,

@@ -65,7 +65,7 @@ describe('knowledge audit handlers', () => {
       { isDestroyed: () => false, webContents: { send: secondSend } },
     ]);
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
   });
 
@@ -73,6 +73,47 @@ describe('knowledge audit handlers', () => {
     db.close();
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  function registerWithAutoUpload(autoUpload: boolean): { submitBatch: ReturnType<typeof vi.fn>; runBatch: ReturnType<typeof vi.fn> } {
+    const submitBatch = vi.fn().mockResolvedValue({ batchId: 'batch', jobIds: [] });
+    const runBatch = vi.fn().mockResolvedValue(undefined);
+    handle.mockClear();
+    registerKnowledgeAuditHandlers({
+      getCoordinator: () => ({ submitBatch, runBatch } as unknown as KnowledgeAuditCoordinator),
+      getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoUpload }),
+    });
+    return { submitBatch, runBatch };
+  }
+
+  test('auto-collect off: chat attachments and agent files are not submitted, manual adds still are', async () => {
+    const { submitBatch } = registerWithAutoUpload(false);
+
+    // 聊天附件（Submit）与 agent 产出（AgentGenerated）的自动收集入口被关闭。
+    expect(await getHandler(KnowledgeAuditIpc.Submit)({}, '/chat.md')).toEqual({ batchId: '', jobIds: [] });
+    expect(await getHandler(KnowledgeAuditIpc.SubmitBatch)({}, {
+      filePaths: ['/agent.md'], sourceType: KnowledgeAuditSourceType.AgentGenerated,
+    })).toEqual({ batchId: '', jobIds: [] });
+    expect(submitBatch).not.toHaveBeenCalled();
+
+    // 手动「添加文档」不受开关影响。
+    await getHandler(KnowledgeAuditIpc.SubmitBatch)({}, {
+      filePaths: ['/manual.md'], sourceType: KnowledgeAuditSourceType.Manual,
+    });
+    expect(submitBatch).toHaveBeenCalledWith(
+      { filePaths: ['/manual.md'], sourceType: KnowledgeAuditSourceType.Manual },
+      { force: undefined },
+    );
+  });
+
+  test('auto-collect on (default): chat attachments are submitted to the audit', async () => {
+    const { submitBatch } = registerWithAutoUpload(true);
+
+    await getHandler(KnowledgeAuditIpc.Submit)({}, '/chat.md');
+    expect(submitBatch).toHaveBeenCalledWith({
+      filePaths: ['/chat.md'], sourceType: KnowledgeAuditSourceType.Manual,
+    });
   });
 
   test('listing prunes missing sources before reading jobs and their blocking relations', () => {
@@ -87,7 +128,7 @@ describe('knowledge audit handlers', () => {
     handle.mockClear();
     registerKnowledgeAuditHandlers({
       getCoordinator: () => ({ pruneMissingJobs } as unknown as KnowledgeAuditCoordinator),
-      getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
 
     const jobs = getHandler(KnowledgeAuditIpc.List)({}, { batchId: 'batch' });
@@ -129,7 +170,7 @@ describe('knowledge audit handlers', () => {
   test.each([KnowledgeAuditIpc.DeleteJob, KnowledgeAuditIpc.Cancel])('%s does not notify when the store is unavailable', (channel) => {
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => null, getAuditStore: () => null, getOwnerScope: () => 'owner',
+      getCoordinator: () => null, getAuditStore: () => null, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     expect(getHandler(channel)({}, 'missing-job')).toMatchObject({ success: false });
     expect(send).not.toHaveBeenCalled();
@@ -154,7 +195,7 @@ describe('knowledge audit handlers', () => {
     const coordinator = { reconcileAfterDeletion } as unknown as KnowledgeAuditCoordinator;
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     const deleteJob = getHandler(KnowledgeAuditIpc.DeleteJob);
     expect(deleteJob({}, foreign.jobId)).toEqual({ success: false });
@@ -177,7 +218,7 @@ describe('knowledge audit handlers', () => {
     const coordinator = { resolveConflictChoice, resolveRelation } as unknown as KnowledgeAuditCoordinator;
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     const result = await getHandler(KnowledgeAuditIpc.Resolve)({}, {
       relationId: 'relation', action: KnowledgeDecisionAction.KeepBoth, choice: KnowledgeConflictKeepChoice.Both,
@@ -202,7 +243,7 @@ describe('knowledge audit handlers', () => {
     const coordinator = { submitBatch, runBatch, reconcileAfterDeletion } as unknown as KnowledgeAuditCoordinator;
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     expect(await getHandler(KnowledgeAuditIpc.Retry)({}, left.jobId)).toEqual({ success: true });
     expect(submitBatch).toHaveBeenCalledWith({ filePaths: [left.filePath], sourceType: left.sourceType });
@@ -313,7 +354,7 @@ describe('knowledge audit handlers', () => {
     const coordinator = { addToLocal, uploadSelected } as unknown as KnowledgeAuditCoordinator;
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => coordinator, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     await expect(getHandler(KnowledgeAuditIpc.AddToLocal)({}, request)).resolves.toEqual(result);
     expect(addToLocal).toHaveBeenCalledExactlyOnceWith(request);
@@ -374,14 +415,14 @@ describe('knowledge audit handlers', () => {
     handle.mockClear();
     registerKnowledgeAuditHandlers({
       getCoordinator: () => ({ reuploadStaleDocuments } as unknown as KnowledgeAuditCoordinator),
-      getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     await expect(getHandler(KnowledgeAuditIpc.ReuploadStale)({}, request)).resolves.toEqual(response);
     expect(reuploadStaleDocuments).toHaveBeenCalledExactlyOnceWith(request);
 
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     await expect(getHandler(KnowledgeAuditIpc.ReuploadStale)({}, request)).resolves.toEqual({
       results: request.filePaths.map((filePath) => ({
@@ -397,14 +438,14 @@ describe('knowledge audit handlers', () => {
     handle.mockClear();
     registerKnowledgeAuditHandlers({
       getCoordinator: () => ({ resetCloudBinding } as unknown as KnowledgeAuditCoordinator),
-      getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     expect(getHandler(KnowledgeAuditIpc.ResetCloudBinding)({}, request)).toEqual(response);
     expect(resetCloudBinding).toHaveBeenCalledExactlyOnceWith(request);
 
     handle.mockClear();
     registerKnowledgeAuditHandlers({
-      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner',
+      getCoordinator: () => null, getAuditStore: () => store, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
     });
     expect(getHandler(KnowledgeAuditIpc.ResetCloudBinding)({}, request)).toEqual({ affectedJobs: [] });
   });
