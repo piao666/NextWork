@@ -19,9 +19,9 @@ import {
   KnowledgeRelationType,
   type KnowledgeRelationView,
 } from '../../../../shared/knowledgeAudit/constants';
-import type { TianwenConfig } from '../../../../shared/tianwen/constants';
 import { i18nService } from '../../../services/i18n';
 import { resolveKnowledgeAuditProgress } from '../../../services/knowledgeAuditProgress';
+import { useTianwenAutoConflictCheck } from './useTianwenAutoConflictCheck';
 
 const t = (key: string): string => i18nService.t(key);
 
@@ -113,7 +113,7 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
   const [jobs, setJobs] = useState<KnowledgeAuditJobDetail[]>([]);
   // 「设置 → 知识库」的自动冲突检查开关。关闭时主进程跳过整条解析/提取流水线，
   // 这里也不再渲染「分析中 · 提取事实」进度卡（异常与冲突卡片仍需保留）。
-  const [autoConflictCheck, setAutoConflictCheck] = useState<boolean | undefined>(undefined);
+  const autoConflictCheck = useTianwenAutoConflictCheck();
   const [mutating, setMutating] = useState(false);
   // Ref guards cover rapid clicks before React commits disabled buttons, including other cards.
   const mutationRef = useRef(false);
@@ -150,27 +150,6 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
     if (!audit) return;
     return audit.onChanged(() => { void refresh(); });
   }, [audit, refresh]);
-
-  // 开关可能在其他设置页被改动：挂载时读一次，窗口重新获得焦点时再读一次。
-  useEffect(() => {
-    let alive = true;
-    const readSwitch = (): void => {
-      void (async () => {
-        try {
-          const config = await window.electron?.tianwen?.getConfig() as Partial<TianwenConfig> | null | undefined;
-          if (alive) setAutoConflictCheck(config?.autoConflictCheck);
-        } catch {
-          // 读取失败保持上一次已知值，不因一次 IPC 失败误判开关状态。
-        }
-      })();
-    };
-    readSwitch();
-    window.addEventListener('focus', readSwitch);
-    return () => {
-      alive = false;
-      window.removeEventListener('focus', readSwitch);
-    };
-  }, []);
 
   const relations = useMemo(() => {
     const map = new Map<string, KnowledgeRelationView>();

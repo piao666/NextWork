@@ -49,6 +49,23 @@ describe('knowledgeAuditSubmitMessage', () => {
     },
   );
 
+  test.each<LanguageType>(['zh', 'en'])('auto conflict check off reports a direct add without the check wording in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], skippedCount: 3 };
+    const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', false);
+    expect(message).toBe(t('knowledgeAuditAddedDirect').replace('{count}', '2'));
+    expect(message).not.toContain('{count}');
+    // 关闭时不再出现「做冲突检查」或「已跳过已入库且内容未变」这类检测口径的计数。
+    expect(message).not.toBe(t('localKbAddSubmitted').replace('{count}', '2'));
+    expect(message).not.toContain(t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'));
+  });
+
+  test('auto conflict check off stays silent when nothing was queued', () => {
+    expect(
+      knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 4 }, t, 'knowledgeAuditSubmitted', false),
+    ).toBe('');
+  });
+
   test('unsupported-only submissions are successful but silent', () => {
     expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], ignoredCount: 3 }, t)).toBe('');
   });

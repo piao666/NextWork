@@ -54,6 +54,7 @@ import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
 import { knowledgeAuditSubmitMessage } from '../knowledge/knowledgeAuditSubmitMessage';
+import { useTianwenAutoConflictCheck } from '../knowledge/useTianwenAutoConflictCheck';
 import LibraryShareConfirmDialog from '../LibraryShareConfirmDialog';
 import {
   canDeepProcess,
@@ -170,6 +171,8 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const api = window.electron?.docClassify;
   const embedded = Boolean(knowledgeBaseId);
   const cloud = useKnowledgeCloud(knowledgeBaseId);
+  // 「自动冲突检查」关闭时文档直接入库：提交提示不再描述检测流程。
+  const autoConflictCheck = useTianwenAutoConflictCheck();
   /** Top entry in the 知识库 tab; null while a tree node is selected. */
   const [filter, setFilter] = useState<KnowledgeDocFilter | null>(KnowledgeDocFilter.All);
   const [viewMode, setViewMode] = useState<KnowledgeDocViewMode>(KnowledgeDocViewMode.List);
@@ -331,7 +334,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (!picked?.success || picked.paths.length === 0) return;
       try {
         const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
-        const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted');
+        const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', autoConflictCheck);
         if (message === null) {
           showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
           return;
@@ -343,7 +346,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
       }
     })();
-  }, [showNotice]);
+  }, [autoConflictCheck, showNotice]);
 
   const startOrganize = useCallback(() => {
     if (!api) return;
