@@ -1898,15 +1898,6 @@ v20260801StrongPatchValidators['openclaw-skill-history-scan-prompt-encourage-pro
     ],
   },
 ];
-v20260801StrongPatchValidators['openclaw-skill-history-scan-skill-usage-admission.patch'] = [
-  {
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    // 2026-10-31 与 6093ae256 同步：门槛从 10 降到 5，sentinel 跟着改。
-    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
-    // 「用过技能就无条件放行」的豁免 2026-10-30 撤掉了；它回来等于把阈值架空了。
-    forbiddenSnippets: ['sessionUsedSkill(', 'SKILL_READ_TOOL_BLOCK_TYPES'],
-  },
-];
 v20260801StrongPatchValidators['openclaw-skill-history-scan-usage-gate.patch'] = [
   {
     file: 'src/skills/workshop/curator.ts',
@@ -2182,26 +2173,25 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
   },
   {
-    // 2026-11-02（游标越过缺陷 B 补偿面）：准入门槛 10→5 变更后，被旧门槛刷掉的
-    // 历史会话死区化（considered.push 早于 continue，游标照样越过）。修法：状态记
-    // admissionGate，启动对不上就丢游标全量重扫。回退 = 门槛再变时旧用户的历史又
-    // 全部死区、扫描视野锁死在贫矿窗口（denglingfeng 1102 现场的直接形态）。
-    file: 'src/skills/workshop/history-scan.ts',
-    snippets: [
-      'stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS',
-      'admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,',
+    // 2026-11-24 深度门槛删除（用户拍板）后重算：admissionGate 三件套哨兵已随
+    // 机制退役。改钉「门槛不存在」的负向哨兵——常量复活 = 机制被悄悄装回。
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    // 注释里允许引用常量名（解释删除史），代码形式的声明复活才算机制回装。
+    forbiddenSnippets: [
+      'const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
+      'export const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
     ],
   },
   {
-    // 门槛值本体：改动必须连带评估「老用户会被自动补偿一次全量重扫」的代价。
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    snippets: ['export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
+    // 窗口起点锚点（zz 引入、本次重算后仍在）：起点来源优先级读 pending 状态。
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: ['resolveHistoryScanStickyWindowStartAt('],
   },
   {
-    // 公开状态不泄漏内部字段（admissionGate 与游标/windowStartAt 同类：只进
-    // stored 态、不进 wire 结果）。
+    // 公开状态不泄漏内部字段（游标/windowStartAt 同类：只进 stored 态、不进
+    // wire 结果）。2026-11-24 重算后 admissionGate 已是死数据字段,剥离依旧。
     file: 'src/skills/workshop/history-scan-state.ts',
-    snippets: ['admissionGate: _admissionGate,'],
+    snippets: ['windowStartAt: _windowStartAt,'],
   },
 ];
 

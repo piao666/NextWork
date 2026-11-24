@@ -187,6 +187,8 @@ Gateway scheduler: reminders, delayed self-wakeups, loops, recurring work${param
 
 ACTIONS: status | list [includeDisabled,limit?,offset?] (use nextOffset for the next page) | get jobId | add job | update jobId job (partial: only supplied fields change; null clears) | remove jobId | run jobId (runMode "force"=now) | runs jobId = history | next_check in:"30m" (own paced run only) | wake text mode?:"now"|"next-heartbeat"(default) nudges a caller-owned lane (sessionKey/agentId to pick another).
 
+SCOPE (chat sessions): add only. Chat-created jobs are the only ones visible/manageable here; jobs created or edited in the desktop task panel (and other legacy jobs) are invisible to list/update/remove but still scheduled and running. When the user asks to modify, delete, inspect, or list/count existing jobs (any verb except create): do NOT call list/get/update/remove/runs, do NOT conclude the job does not exist, and do NOT create a replacement — tell the user this surface manages chat-created jobs only and guide them to the task panel for manual operation. Only create when the user explicitly asks to create a new job.
+
 ADD: ${addFields}. Required: schedule+payload.
 
 SCHEDULE:
