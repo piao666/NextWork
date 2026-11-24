@@ -48,6 +48,7 @@ import {
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { reconcileAgentUsage } from './agentUsage';
+import { stringifyCoworkMetadataForStorage } from './coworkMetadataPayload';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -2749,7 +2750,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           sequence,
         );
@@ -2818,7 +2819,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           targetSequence,
         );
@@ -3175,7 +3176,7 @@ this.writeSessionProjections([id], () => {
           id: uuidv4(),
           type: message.type,
           content: message.content,
-          metadata: message.metadata ? JSON.stringify(message.metadata) : null,
+          metadata: message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           timestamp: messageTimestamp,
         });
       }
@@ -3256,7 +3257,7 @@ this.writeSessionProjections([id], () => {
     }
     if (updates.metadata !== undefined) {
       setClauses.push('metadata = ?');
-      values.push(updates.metadata ? JSON.stringify(updates.metadata) : null);
+      values.push(updates.metadata ? stringifyCoworkMetadataForStorage(updates.metadata) : null);
     }
 
     if (setClauses.length === 0) return;

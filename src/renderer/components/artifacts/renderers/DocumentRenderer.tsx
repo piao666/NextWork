@@ -8,6 +8,8 @@ import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '@/utils/pdfjsAssets'
 import type { ArtifactSelectedTextContext } from '../artifactSelectedText';
 import { fixPptxData } from '../share/pptxFix';
 import { getDocxExpectedPageCount, repaginateDocx, supplementDocxPageNumbers, waitForDocxLayout } from './docxPagination';
+import { dataUrlToArrayBuffer, OFFICE_DOC_AUTO_RENDER_MAX_BYTES } from './documentFileContent';
+import { docDiagEvent, docDiagStart } from './office/docDiag';
 import { localizeArtifactErrorText } from './errorText';
 import { officeDocumentView } from './office/officeEditors';
 import {
@@ -22,16 +24,6 @@ const t = (key: string) => i18nService.t(key);
 function getExtension(name: string): string {
   const lastDot = name.lastIndexOf('.');
   return lastDot === -1 ? '' : name.slice(lastDot).toLowerCase();
-}
-
-function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
-  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
 }
 
 function normalizeLocalFilePath(filePath: string): string {
@@ -67,7 +59,7 @@ function useFileContent(
     const load = async () => {
       if (artifact.content) {
         try {
-          const buf = dataUrlToArrayBuffer(artifact.content);
+          const buf = await dataUrlToArrayBuffer(artifact.content);
           if (!cancelled) { setData(buf); setLoading(false); }
         } catch (e) {
           if (!cancelled) { setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e))); setLoading(false); }
@@ -81,7 +73,7 @@ function useFileContent(
           const result = await window.electron.dialog.readFileAsDataUrl(filePath);
           if (cancelled) return;
           if (result?.success && result.dataUrl) {
-            setData(dataUrlToArrayBuffer(result.dataUrl));
+            setData(await dataUrlToArrayBuffer(result.dataUrl));
           } else {
             setError(localizeArtifactErrorText(result?.error) || '读取文件失败');
           }
@@ -106,6 +98,7 @@ function useFileContent(
 // --- Docx Sub-Renderer (docx-preview, high-fidelity rendering) ---
 
 const DOCX_BASE_WIDTH = 794; // A4 width in px at 96dpi
+// 大文档闸见 documentFileContent.OFFICE_DOC_AUTO_RENDER_MAX_BYTES（2026-11-23）。
 
 const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   const { data, loading, error: loadError } = useFileContent(artifact);
@@ -134,15 +127,16 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
     let cancelled = false;
 
     const render = async () => {
+      const diag = docDiagStart('docx-subrender render', data.byteLength);
+      const container = containerRef.current;
+      if (!container) return;
       try {
-        const { renderAsync } = await import('docx-preview');
-        if (cancelled || !containerRef.current) return;
-
         setError(null);
         setRendered(false);
         setPageCount(0);
-        containerRef.current.innerHTML = '';
-        const wordDocument = await renderAsync(data, containerRef.current, undefined, {
+        container.innerHTML = '';
+
+        const renderOptions = {
           className: 'docx-preview',
           inWrapper: true,
           breakPages: true,
@@ -153,20 +147,49 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           renderFooters: true,
           renderFootnotes: true,
           renderEndnotes: true,
-        });
+        };
 
-        await waitForDocxLayout(containerRef.current);
-        if (cancelled || !containerRef.current) return;
+        // 大文档（>8MB）直接走懒加载（2026-11-23 拍板：预览模块不弹确认卡）；
+        // 普通文档仍走一次性 renderAsync。
+        let wordDocument: unknown;
+        if (data.byteLength > OFFICE_DOC_AUTO_RENDER_MAX_BYTES) {
+          docDiagEvent('docx-subrender lazy-render chosen', { bytes: data.byteLength });
+          const { renderDocxLazy } = await import('./office/word/docxLazyRender');
+          if (cancelled) return;
+          const result = await renderDocxLazy(data, container, renderOptions);
+          wordDocument = result.wordDocument;
+          const completeStage = docDiagStart('docx-subrender lazy-render-all');
+          await result.controller.renderAll();
+          completeStage.end();
+        } else {
+          const importStage = docDiagStart('docx-subrender import-lib');
+          const { renderAsync } = await import('docx-preview');
+          importStage.end();
+          if (cancelled) return;
+          const renderStage = docDiagStart('docx-subrender renderAsync', data.byteLength);
+          wordDocument = await renderAsync(data, container, undefined, renderOptions);
+          renderStage.end();
+        }
+        if (cancelled) return;
 
-        const paginationResult = repaginateDocx(containerRef.current, {
+        const layoutStage = docDiagStart('docx-subrender layout-wait');
+        await waitForDocxLayout(container);
+        layoutStage.end();
+        if (cancelled) return;
+
+        const pagStage = docDiagStart('docx-subrender repaginate');
+        const paginationResult = repaginateDocx(container, {
           expectedPageCount: getDocxExpectedPageCount(wordDocument),
         });
-        const renderedPageCount = supplementDocxPageNumbers(containerRef.current) || paginationResult.pageCount;
+        pagStage.end({ expected: paginationResult.expectedPageCount, actual: paginationResult.pageCount });
+        const renderedPageCount = supplementDocxPageNumbers(container) || paginationResult.pageCount;
         if (!cancelled) {
           setPageCount(renderedPageCount);
           setRendered(true);
         }
+        diag.end({ pages: renderedPageCount });
       } catch (e) {
+        diag.end({ error: e instanceof Error ? e.message : String(e) });
         if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
@@ -210,6 +233,8 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
       </div>
     );
   }
+
+  // 大文档不再弹确认卡（2026-11-23 拍板）：预览模块直接懒加载渲染。
 
   return (
     <div className="relative h-full flex flex-col overflow-hidden bg-surface-raised">

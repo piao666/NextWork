@@ -1,5 +1,5 @@
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, OFFICE_DOC_RENDER_SAFE_MAX_BYTES, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -129,11 +129,12 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     const bytes = opened.recovery?.bytes ?? opened.bytes;
     const initT0 = performance.now();
     console.error(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
-    // 大文档闸：编辑器在渲染主线程同步解析整个包（实测 10MB/29,805 段把
-    // isOpening 卡死在 poll#0），主进程 25MB 准入挡不住这种体量。拒开编辑器，
-    // 走 TooLarge 提示卡（可转预览/系统打开）。
-    if (bytes.byteLength > OFFICE_DOC_RENDER_SAFE_MAX_BYTES) {
-      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${OFFICE_DOC_RENDER_SAFE_MAX_BYTES}`);
+    // 编辑器大文档闸（方案 A，2026-11-23）：编辑器在渲染主线程同步解析整个
+    // 包，没有懒加载路径。>2MB 拒开编辑（TooLarge 提示卡：可预览，预览分块
+    // 加载不卡顿），要编辑走系统 Word/WPS。预览链自己的 8MB 懒加载阈值在
+    // OFFICE_DOC_RENDER_SAFE_MAX_BYTES，两条阈值有意不同。
+    if (bytes.byteLength > OFFICE_DOC_EDIT_SAFE_MAX_BYTES) {
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${OFFICE_DOC_EDIT_SAFE_MAX_BYTES}`);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
       this.opened = undefined;
       this.loading = false;

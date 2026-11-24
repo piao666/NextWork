@@ -67,6 +67,7 @@ import {
   prepareCoworkPromptPayload,
   type PreparedCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
+import { toWebpDataUrl } from '../../services/imageConversion';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { isLoginRequiredModel } from '../../services/loginRequiredModel';
@@ -302,8 +303,11 @@ const matchesScheduledTaskSession = (
   ? isScheduledTaskSession(session.scheduledTaskId, session.title ?? '', session.parentSessionId)
   : false);
 
-const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 512;
-const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.78;
+// 落进会话 metadata 的缩略图。列表里只按 32px 展示、点开时按 localPath 读原图，
+// 所以这里不需要大图：2026-11-20 诊断包里 54 张图累计 5.3MB，就是「≤512KB 原图
+// 直接原样存」造成的。256px/0.72 的单张通常 10~25KB。
+const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 256;
+const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.72;
 const IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION = 2048;
 const IMAGE_ATTACHMENT_RUNTIME_MIN_DIMENSION = 768;
 const IMAGE_ATTACHMENT_RUNTIME_QUALITY_STEPS = [0.86, 0.8, 0.74, 0.68, 0.6, 0.52, 0.46];
@@ -382,30 +386,9 @@ const formatVoiceInputQuotaLimit = (seconds: number): string => {
   return i18nService.t('voiceInputQuotaMinutes').replace('{count}', `${minutes}`);
 };
 
-const createImagePreviewDataUrl = async (dataUrl: string): Promise<string> => {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Failed to load image preview'));
-    image.src = dataUrl;
-  });
-
-  const scale = Math.min(
-    1,
-    IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1),
-  );
-  const width = Math.max(1, Math.round((img.naturalWidth || img.width || 1) * scale));
-  const height = Math.max(1, Math.round((img.naturalHeight || img.height || 1) * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Failed to create image preview canvas');
-  }
-  ctx.drawImage(img, 0, 0, width, height);
-  return canvas.toDataURL('image/jpeg', IMAGE_ATTACHMENT_PREVIEW_QUALITY);
-};
+const createImagePreviewDataUrl = (dataUrl: string): Promise<string> => (
+  toWebpDataUrl(dataUrl, IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION, IMAGE_ATTACHMENT_PREVIEW_QUALITY)
+);
 
 const loadImageElement = async (dataUrl: string): Promise<HTMLImageElement> => (
   new Promise<HTMLImageElement>((resolve, reject) => {

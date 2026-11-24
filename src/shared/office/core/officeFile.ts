@@ -20,15 +20,22 @@ export type OfficeFileError = typeof OfficeFileError[keyof typeof OfficeFileErro
 export type OfficeResult<T> = { success: true; value: T } | { success: false; code: OfficeFileError };
 
 /**
- * 渲染进程内联渲染（预览与编辑器）的软上限（2026-11-23）。
+ * 预览链（docx-preview）的懒加载阈值（2026-11-23，方案 A 拍板）。
  *
- * docx-preview 与 @docx-editor.dev 都在渲染主线程上同步解析/排版整个包：
- * word/document.xml 10MB（实测 29,805 段）会把渲染进程冻结到会话都切不动
- * （诊断包 2eb16678）。主进程的编辑准入（WORD_PACKAGE_LIMITS 25MB/100MB）
- * 挡不住这种体量。超过此值的文件：编辑器链直接拒开（TooLarge 提示卡，
- * 可转预览或系统应用）；预览链先出确认闸再渲染。
+ * 预览有懒加载路径（docxLazyRender：分块渲染 + 滚动防抖），超阈值只是
+ * 换渲染方式、不冻结，所以阈值取宽：8MB 以内整渲，以上走懒加载。
  */
 export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 编辑器链（@docx-editor.dev）的拒开阈值（2026-11-23，方案 A 拍板）。
+ *
+ * 编辑器是「解析整个包 → 全量排版」的同步架构，没有懒加载路径；实测
+ * 10MB/29,805 段把渲染进程冻结到会话都切不动（诊断包 2eb16678），2MB
+ * 档也会卡数秒。超过此值拒开编辑（TooLarge 提示卡：可预览，预览分块
+ * 加载不卡顿），要编辑走系统 Word/WPS。
+ */
+export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES = 2 * 1024 * 1024;
 
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {

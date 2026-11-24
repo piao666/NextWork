@@ -18,6 +18,7 @@
 import DOMPurify from 'dompurify';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { dataUrlToArrayBuffer } from '../renderers/documentFileContent';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
 import rehypeKatex from 'rehype-katex';
@@ -556,7 +557,7 @@ async function resolveDocumentBuffer(
       return decoded ? encodeToArrayBuffer(decoded) : null;
     }
     // Binary document data URL.
-    return dataUrlToArrayBuffer(trimmed);
+    return await dataUrlToArrayBuffer(trimmed);
   }
   if (trimmed) {
     return encodeToArrayBuffer(trimmed);
@@ -566,7 +567,7 @@ async function resolveDocumentBuffer(
       .replace(/^file:\/\//i, '')
       .replace(/^\/[A-Za-z]:/, p => p.slice(1));
     const result = await window.electron.dialog.readFileAsDataUrl(normalized);
-    if (result?.success && result.dataUrl) return dataUrlToArrayBuffer(result.dataUrl);
+    if (result?.success && result.dataUrl) return await dataUrlToArrayBuffer(result.dataUrl);
   }
   return null;
 }
@@ -585,15 +586,6 @@ function decodeHtmlDataUrl(dataUrl: string): string | null {
   }
 }
 
-function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
-  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
 
 // --- DOCX ------------------------------------------------------------------
 
