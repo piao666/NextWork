@@ -7,6 +7,29 @@ import * as XLSX from 'xlsx';
 
 import { parseLocalDocument } from './localDocumentParser';
 
+/**
+ * 手工构造最小 XLSX：固定部件 + 调用方提供的 sheet XML。
+ * 用 JSZip 而非 XLSX.write 是因为写 dimension 会遍历整个 !ref 范围（O(area)），
+ * 稀疏超大包围盒的表用 XLSX.write 写文件本身就会卡住。
+ */
+function buildXlsxZip(sheetXml: string): JSZip {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+  );
+  zip.file(
+    'xl/workbook.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+  );
+  zip.file(
+    'xl/_rels/workbook.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+  );
+  zip.file('xl/worksheets/sheet1.xml', sheetXml);
+  return zip;
+}
+
 describe('localDocumentParser — office / binary formats', () => {
   let tempDir: string;
 
@@ -60,6 +83,52 @@ describe('localDocumentParser — office / binary formats', () => {
       XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
       const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
       const filePath = writeTempFile('big.xlsx', buffer);
+
+      const result = await parseLocalDocument({
+        fileId: 'file-bin',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxSpreadsheetCells: 100 },
+      });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe('parse_failed');
+      expect(result.message).toContain('表格');
+    });
+
+    test('rejects sparse sheets whose !ref spans a huge range before materializing', async () => {
+      // 稀疏表：只有 A1 与远端单元有值，但 <dimension> 声明了巨大的包围盒。
+      const sheetXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:ZZ10000"/><sheetData><row r="1"><c r="A1" t="str"><v>a</v></c></row><row r="10000"><c r="ZZ10000" t="str"><v>b</v></c></row></sheetData></worksheet>';
+      const buffer = await buildXlsxZip(sheetXml).generateAsync({ type: 'nodebuffer' });
+      // 文件本身很小（仅两个单元），证明这次失败不可能来自物化整张 7M 单元的包围盒。
+      expect(buffer.length).toBeLessThan(10_000);
+      const filePath = writeTempFile('sparse.xlsx', buffer);
+
+      const result = await parseLocalDocument({
+        fileId: 'file-bin',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxSpreadsheetCells: 100 },
+      });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe('parse_failed');
+      expect(result.message).toContain('表格');
+    });
+
+    test('falls back to the post-materialization guard for dimension-less workbooks', async () => {
+      // 不含 <dimension> 的 300 行 × 4 列表：探测时 !ref 只覆盖第 1 行（面积 4），
+      // 快速失败不触发，只能由物化后校验兜住——记录该兜底是「尽力而为」之外的保证。
+      const sheetData = Array.from({ length: 300 }, (_value, index) => {
+        const r = index + 1;
+        return `<row r="${r}"><c r="A${r}" t="str"><v>a</v></c><c r="D${r}" t="str"><v>d</v></c></row>`;
+      }).join('');
+      const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetData}</sheetData></worksheet>`;
+      const buffer = await buildXlsxZip(sheetXml).generateAsync({ type: 'nodebuffer' });
+      const filePath = writeTempFile('no-dimension.xlsx', buffer);
 
       const result = await parseLocalDocument({
         fileId: 'file-bin',

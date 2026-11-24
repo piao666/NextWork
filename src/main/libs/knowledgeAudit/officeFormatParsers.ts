@@ -236,6 +236,38 @@ export interface XlsxParseResult {
 
 export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promise<XlsxParseResult> {
   const XLSX = await import('xlsx');
+
+  // 两遍读取：第一遍只解析 1 行做「探测」，用包围盒面积估算单元格上界，超限时在物化前
+  // 快速失败——否则 sheet_to_json 会先展开整张表（可能数百万单元格），在主进程上同步执行，
+  // 导致界面卡死数分钟。
+  //
+  // 这是「尽力而为」的快速失败，不是保证：
+  // - 包围盒取 `!fullref ?? !ref`。xlsx 只在「探测截断 + 截断前 !ref 已跨多行」时才写入
+  //   !fullref（保存真实的完整范围），否则退回 !ref。
+  // - 不含 <dimension> 的工作表，parse_ws_xml_data 在探测时会跳过第 1 行之后的行且不更新
+  //   refguess，于是 !ref 坍缩成第 1 行（如 A1:D1），面积偏小、快速失败不触发；这类文件
+  //   只能由下面的「物化后校验」兜住。
+  // - 不能用 sheetRows 的行数上限间接限制单元格——它只约束行、不约束列。
+  // 代价：探测仍会完整解压并扫描一遍工作簿（未超限路径约多 5–10%），并非纯降本。
+  const probe = XLSX.read(buffer, { type: 'buffer', sheetRows: 1 });
+  for (const sheetName of probe.SheetNames) {
+    const sheet = probe.Sheets[sheetName];
+    if (!sheet) continue;
+    const ref = sheet['!fullref'] ?? sheet['!ref'];
+    if (!ref) continue; // 空表 / 缺失 !ref
+    const range = XLSX.utils.decode_range(ref);
+    const area = (range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1);
+    if (area > cellLimit) {
+      throw new Error(`表格单元格数超过限制 ${cellLimit}`);
+    }
+  }
+
+  // 已知范围缺口（留作后续项，本次不改）：maxFileBytes 限制的是压缩后体积，探测仍会完整解压
+  // zip；knowledgeAudit 层缺少解压/条目预算（可对齐 src/main/agentDistillation/documentParser.ts
+  // 的 validateZipBudget）。同类 xlsx 解析路径也有此缺口：
+  // src/main/agentDistillation/documentParser.ts（!ref 面积校验在 XLSX.read 之后）、
+  // src/main/libs/docClassify/textExtract.ts（SHEET_MAX_ROWS = 200）。
+
   const workbook = XLSX.read(buffer, { type: 'buffer' });
   const tables: LocalDocumentTable[] = [];
   const textParts: string[] = [];
@@ -245,6 +277,10 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
     if (!sheet) continue;
     const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false, defval: '' });
     const stringRows = rows.map((row) => (row as unknown[]).map((cell) => String(cell ?? '')));
+    // 物化后校验：对不含 <dimension> 的工作表它是**主守卫**（探测的 !ref 会坍缩到第 1 行），
+    // 对普通工作簿是探测之后的兜底。两种口径都等于 !ref 包围盒面积——因为 sheet_to_json 用
+    // header: 1、defval: ''（blankrows 默认 true）会对 !ref 内每一行产出等长数组，
+    // 故 numRows * numCols === area；若这些选项变化，两个口径会分叉。
     const cellCount = stringRows.length * Math.max(1, ...stringRows.map((r) => r.length), 1);
     if (cellCount > cellLimit) {
       throw new Error(`表格单元格数超过限制 ${cellLimit}`);
