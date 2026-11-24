@@ -45,6 +45,12 @@ function probeParserRuntime(appRoot) {
     if (!fs.statSync(path.join(parserRoot, 'parserWorker.js')).isFile()) {
       throw new Error('Missing compiled parserWorker.js');
     }
+    const knowledgeAuditParserWorker = path.join(
+      root, 'dist-electron', 'main', 'libs', 'knowledgeAudit', 'localDocumentParserWorker.js',
+    );
+    if (!fs.statSync(knowledgeAuditParserWorker).isFile()) {
+      throw new Error('Missing compiled localDocumentParserWorker.js');
+    }
     appRequire(path.join(parserRoot, 'documentParser.js'));
     appRequire('@napi-rs/canvas');
     appRequire(path.join(parserRoot, 'legacyWordParser.js'));

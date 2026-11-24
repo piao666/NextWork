@@ -19394,6 +19394,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
     docClassifyService.dispose();
+    knowledgeAuditCoordinator?.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();

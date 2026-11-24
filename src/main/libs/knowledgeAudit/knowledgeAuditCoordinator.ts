@@ -73,7 +73,11 @@ import {
   ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
-import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
+import { isSupportedKnowledgeAuditFile } from './localDocumentParser';
+import {
+  disposeLocalDocumentParserWorker,
+  parseLocalDocumentInWorker,
+} from './localDocumentParserClient';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
 import {
   type CandidateClaimPair,
@@ -254,7 +258,7 @@ const preferredEvidenceClaim = (claims: LocalKnowledgeClaim[]): LocalKnowledgeCl
 
 /** 解析结果里的标题（解析失败时 undefined）。 */
 const parsedTitleOf = (
-  parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+  parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
   jobId: string,
 ): string | undefined => {
   const result = parsed.get(jobId);
@@ -329,6 +333,14 @@ export class KnowledgeAuditCoordinator {
 
   resolveConflictChoice(relationId: string, choice: KnowledgeConflictKeepChoice, comment?: string): { success: true } {
     return this.conflictDecision.resolve(relationId, choice, comment);
+  }
+
+  /**
+   * 应用退出时调：关掉常驻的文档解析 worker 子进程，拒绝在途与排队请求。
+   * 解析已搬到子进程（P0-4-1），不 dispose 会留下孤儿进程。
+   */
+  dispose(): void {
+    disposeLocalDocumentParserWorker();
   }
 
   async addToLocal(request: { batchId: string; fileIds: string[] }): Promise<KnowledgeUploadBatchResult> {
@@ -740,7 +752,7 @@ export class KnowledgeAuditCoordinator {
       }
     }
     const newFileId = newId('kref');
-    const result = await parseLocalDocument({
+    const result = await parseLocalDocumentInWorker({
       fileId: newFileId,
       filePath: doc.filePath,
       fileHash,
@@ -896,7 +908,7 @@ export class KnowledgeAuditCoordinator {
       const jobs = this.deps.store
         .listJobs({ ownerScope: this.deps.getOwnerScope(), batchId })
         .filter((job) => !terminalStatuses.has(job.status));
-      const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>();
+      const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>();
       const knowledgeByJob = new Map<string, LocalDocumentKnowledge>();
 
       // 阶段 1：hashing + parsing + extracting（受限并发，上限 4）。
@@ -1040,7 +1052,7 @@ export class KnowledgeAuditCoordinator {
 
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
-    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
   ): Promise<void> {
     const store = this.deps.store;
@@ -1076,7 +1088,7 @@ export class KnowledgeAuditCoordinator {
       store.updateJob(job.jobId, { status: Status.Parsing });
       this.emit(job.jobId, job.batchId, Status.Parsing);
 
-      const result = await parseLocalDocument({
+      const result = await parseLocalDocumentInWorker({
         fileId: job.jobId,
         filePath: job.filePath,
         fileHash,
@@ -1210,7 +1222,7 @@ export class KnowledgeAuditCoordinator {
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
     fileHashByJobId: Map<string, string>,
-    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
     conflictDetectionEnabled: boolean,
   ): Promise<void> {
     const store = this.deps.store;
