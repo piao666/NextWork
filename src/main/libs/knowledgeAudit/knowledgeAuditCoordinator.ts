@@ -27,6 +27,7 @@ import {
   KnowledgeClaimStatusSignal,
   type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
+  KnowledgeExtractionMode,
   type KnowledgeResetCloudBindingRequest,
   type KnowledgeResetCloudBindingResponse,
   type KnowledgeStaleReuploadResponse,
@@ -876,6 +877,9 @@ export class KnowledgeAuditCoordinator {
   private async doRunBatch(batchId: string): Promise<void> {
     if (this.runningBatches.has(batchId)) return;
     this.runningBatches.add(batchId);
+    // 关闭「自动冲突检查」时整条准入流水线（解析 + 提取 + 比较）都不跑，
+    // 直接入库；但仍需算哈希并写最小事实行，admit 才拿得到 fileHash。
+    const conflictDetectionEnabled = this.deps.getTianwenConfig()?.autoConflictCheck === true;
     try {
       this.pruneMissingJobs();
       // 重启恢复（§12.2）：awaiting_review / ready_for_selection / 上传中
@@ -899,7 +903,9 @@ export class KnowledgeAuditCoordinator {
       // 解析是同步 CPU、提取是网络等待：并发主要让提取请求相互重叠；总并发由
       // mapLimit 封顶，且全局执行队列保证同一时刻只有一个批次在跑。
       await mapLimit(jobs, KNOWLEDGE_AUDIT_MODEL_CONCURRENCY, (job) =>
-        this.runParsingPhases(job, parsed, knowledgeByJob));
+        conflictDetectionEnabled
+          ? this.runParsingPhases(job, parsed, knowledgeByJob)
+          : this.runMinimalAuditPhases(job));
 
       // 阶段 2 前置：收集解析阶段回写的文件哈希（整文件级同内容判定用）。
       const fileHashByJobId = new Map<string, string>();
@@ -911,7 +917,7 @@ export class KnowledgeAuditCoordinator {
       // 阶段 2：批次全部解析完成后再比较（§6.1）。比较/入库的任何异常都不允许
       // 让整批中断或让任务永久卡在「检测中」：出错按「无冲突」放开（fail-open）。
       try {
-        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId, parsed);
+        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId, parsed, conflictDetectionEnabled);
       } catch (error) {
         console.error(`[KnowledgeAudit] comparison phase aborted; releasing batch as no-conflict: ${batchId}`, error);
       }
@@ -1136,19 +1142,81 @@ export class KnowledgeAuditCoordinator {
     }
   }
 
+  /**
+   * 关闭「自动冲突检查」时的最小准入：不解析、不提取事实，但仍要算文件哈希并写一条
+   * 最小事实行。原因有两条：
+   * 1) admit() 会重算文件哈希并要求与 job.fileHash 相等；submitBatch 建任务时 fileHash
+   *    为空串，不落哈希则准入永远因 HashChanged 失败；
+   * 2) 「未同步」徽标（handlers.getStaleTianwenDocumentId）与覆盖重传的云端句柄结转
+   *    （读 previousRow）都依赖这条事实行。
+   * 直接进 ready_for_selection，比较阶段不再产生任何冲突关系。
+   */
+  private async runMinimalAuditPhases(job: KnowledgeAuditJobRow): Promise<void> {
+    const store = this.deps.store;
+    try {
+      if (this.isJobInvalidated(job.jobId)) return;
+      store.updateJob(job.jobId, { status: Status.Hashing });
+      this.emit(job.jobId, job.batchId, Status.Hashing);
+
+      const fileHash = await sha256OfFile(job.filePath);
+      if (this.isJobInvalidated(job.jobId)) return;
+      const fileMtimeMs = fs.existsSync(job.filePath) ? Math.round(fs.statSync(job.filePath).mtimeMs) : undefined;
+      store.updateJob(job.jobId, { fileHash, fileMtimeMs });
+
+      // 同路径先前行的上传状态结转：与解析阶段一致，不能丢弃云端句柄
+      // （uploadedFileHash 仍描述云端那份内容，构成“不同步”语义）。
+      const previousRow = store.findHistoryDocumentByPath(job.ownerScope, job.filePath);
+      store.saveLocalDocument({
+        fileId: job.jobId,
+        ownerScope: job.ownerScope,
+        tenantId: job.tenantId,
+        knowledgeBaseId: job.knowledgeBaseId,
+        filePath: job.filePath,
+        fileName: job.fileName,
+        fileHash,
+        fileMtimeMs,
+        title: job.fileName,
+        knowledge: {
+          fileId: job.jobId,
+          summary: '',
+          keywords: [],
+          entities: [],
+          claims: [],
+          extractionMode: KnowledgeExtractionMode.Rules,
+          extractionConfidence: 0,
+          extractedAt: Date.now(),
+        },
+        uploaded: previousRow?.uploaded,
+        tianwenDocumentId: previousRow?.tianwenDocumentId,
+        uploadedFileHash: previousRow?.uploadedFileHash,
+      });
+
+      store.updateJob(job.jobId, { status: Status.ReadyForSelection });
+      this.emit(job.jobId, job.batchId, Status.ReadyForSelection);
+    } catch (error) {
+      if (this.isJobInvalidated(job.jobId)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      store.updateJob(job.jobId, {
+        status: Status.Failed,
+        errorCode: KnowledgeAuditErrorCode.Internal,
+        errorMessage: message,
+      });
+      this.emit(job.jobId, job.batchId, Status.Failed);
+    }
+  }
+
   private async runComparisonPhases(
     batchId: string,
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
     fileHashByJobId: Map<string, string>,
     parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+    conflictDetectionEnabled: boolean,
   ): Promise<void> {
     const store = this.deps.store;
     const ownerScope = this.deps.getOwnerScope();
     // 「自动冲突检查」关闭时不比较：不写任何冲突关系（等价于“无冲突”），只走下面的终态
-    // 循环把任务放开为 ready_for_selection。事实行已在解析阶段写好，入库不受影响。
-    const conflictDetectionEnabled = this.deps.getTianwenConfig()?.autoConflictCheck === true;
-
+    // 循环把任务放开为 ready_for_selection。事实行已在准入阶段写好（最小或完整），入库不受影响。
     for (const job of conflictDetectionEnabled ? jobs : []) {
       const knowledge = knowledgeByJob.get(job.jobId);
       if (!knowledge) continue; // 解析失败的 job 不参与比较。

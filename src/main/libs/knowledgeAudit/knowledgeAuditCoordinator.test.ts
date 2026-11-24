@@ -12,6 +12,9 @@ import {
   KnowledgeRelationType,
 } from '../../../shared/knowledgeAudit/constants';
 import { type TianwenConfig, type TianwenUploadResult } from '../../../shared/tianwen/constants';
+import type { SqliteStore } from '../../sqliteStore';
+import { LocalKbService } from '../docClassify/localKbService';
+import { initializeLocalKbTables } from '../docClassify/localKbStore';
 import { KnowledgeAuditCoordinator } from './knowledgeAuditCoordinator';
 import type { ModelJudgeInput } from './knowledgeAuditModelClient';
 import type { KnowledgeExtractionModelClient } from './knowledgeExtractionModelClient';
@@ -121,6 +124,45 @@ describe('knowledgeAuditCoordinator', () => {
     }
     expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(0);
     expect(store.listHistoryDocuments({ ownerScope: 'user-a' })).toHaveLength(2);
+  });
+
+  test('conflict detection off skips parsing/extraction but still admits with a minimal fact row', async () => {
+    initializeLocalKbTables(db);
+    const library = new LocalKbService({
+      getStore: () => ({ getDatabase: () => db }) as unknown as SqliteStore,
+      getModelConfig: () => null,
+      onChanged: () => undefined,
+    });
+    const extract = vi.fn();
+    try {
+      const minimal = new KnowledgeAuditCoordinator({
+        store,
+        localKnowledge: library,
+        getTianwenConfig: () => ({ ...tianwenConfig, autoConflictCheck: false }),
+        getOwnerScope: () => 'user-a',
+        uploadFileToKb: vi.fn(async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc' })),
+        notifyChanged: (event) => changedEvents.push(event),
+        // 注入探针：关闭冲突检查时解析/提取流水线一步都不应跑。
+        extractor: { extract },
+      });
+      const filePath = writeFile('minimal.md', '# 规范\n\n生产环境接口超时时间为30秒。');
+      const result = await minimal.submitBatch({ filePaths: [filePath], sourceType: KnowledgeAuditSourceType.Manual });
+      await minimal.runBatch(result.batchId);
+
+      expect(extract).not.toHaveBeenCalled();
+      const job = store.getJob(result.jobIds[0]);
+      expect(job?.status).toBe(KnowledgeAuditStatus.ReadyForSelection);
+      // 最小事实行仍写入并被自动准入：admit 依赖 fileHash，事实行承接「未同步」与覆盖重传。
+      expect(job?.localDocumentId).toBe(library.getState().documents[0].id);
+      expect(store.listRelations({ ownerScope: 'user-a', batchId: result.batchId })).toHaveLength(0);
+      const history = store
+        .listHistoryDocuments({ ownerScope: 'user-a' })
+        .find((row) => row.fileId === result.jobIds[0]);
+      expect(history?.knowledge.claims).toHaveLength(0);
+      expect(history?.knowledge.extractionMode).toBe('rules');
+    } finally {
+      library.dispose();
+    }
   });
 
   test('JSON cannot bypass the format policy through an uploaded same-content history document', async () => {
