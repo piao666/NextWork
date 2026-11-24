@@ -104,7 +104,20 @@ export function gatewayPortSegmentStartForProfile(profile: NextworkAppProfile): 
 }
 
 const DEFAULT_GATEWAY_PORT = gatewayPortSegmentStartForProfile(APP_PROFILE);
+// 2026-11-24（线上 9 连超时案）：300s 一刀切与引擎 plugins.bootstrap 的实测
+// 耗时（线上慢盘/filter 驱动机型 ~270s）擦线，缓存稍冷即被误杀，且每次重启
+// 都重跑同样的注册表构建，形成「超时→杀→再超时」循环。改为双层判定：
+// - GATEWAY_BOOT_STALL_MS：网关连续无 stdout/stderr 输出超过该窗口才判死
+//   （进程活着且还在吐 startup trace = 在正常推进，不该杀）；
+// - GATEWAY_BOOT_TIMEOUT_MS：保留为总时长硬顶，防真死循环无限等待。
+// 两层都命中才超时：正常慢启动（持续有输出）最多等到硬顶，静默卡死在
+// stall 窗口内就会被杀掉重试。
 const GATEWAY_BOOT_TIMEOUT_MS = 300 * 1000;
+const GATEWAY_BOOT_STALL_MS = 90 * 1000;
+// 无进展窗口的上限放大倍数：慢机型允许最多 5 个「满 stall 窗口仍在推进」的
+// 周期（300s 基线 + 450s 缓冲 = 750s 硬顶）。取值依据：线上 9 连败机器的
+// 正常日启动也在 270s 量级；给足 2.5 倍余量而不无限等。
+const GATEWAY_BOOT_MAX_TIMEOUT_MS = GATEWAY_BOOT_TIMEOUT_MS + 450 * 1000;
 /**
  * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
  * 约 15 秒），让上报值跟上真实节奏；只影响 UI 进度展示，不参与任何超时判定。
@@ -586,6 +599,10 @@ export class OpenClawEngineManager extends EventEmitter {
   /** post-ready 自愿退出软重启的软上限计数（每窗口最多 3 次，超出回退 crash 路径）。 */
   private postReadyExitSoftRestarts: number[] = [];
   private gatewaySelfRestartNotedAt: number | null = null;
+  // 2026-11-24：网关子进程最近一次产生 stdout/stderr 输出的时间（WeakMap 按
+  // 进程跟踪，进程退出/更换自动失效）。waitForGatewayReady 用它区分「慢但在
+  // 推进」与「静默卡死」——前者不该被 300s 一刀切误杀（见常量区注释）。
+  private readonly gatewayLastOutputAt = new WeakMap<GatewayProcess, number>();
 
   constructor() {
     super();
@@ -717,7 +734,12 @@ export class OpenClawEngineManager extends EventEmitter {
     return this.gatewaySpawnedAt;
   }
 
-  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_MAX_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+    // 2026-11-24：默认窗口从 GATEWAY_BOOT_TIMEOUT_MS 抬到硬顶。waitForGatewayReady
+    // 已改为双层判定（stall + 硬顶，见常量区注释）：内层对「仍在推进」的慢启动
+    // 最多等到 GATEWAY_BOOT_MAX_TIMEOUT_MS，外层如果还停在旧 300s，会先于内层
+    // 到期返回 phase:'starting' → 修复/config sync 误报失败（线上 11-24 一键修复
+    // 恒报错的形态之一）。两层必须同口径。
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const status = this.getStatus();
@@ -2645,9 +2667,32 @@ export class OpenClawEngineManager extends EventEmitter {
         }
 
         if (elapsedMs >= timeoutMs) {
-          console.log(`[OpenClaw] waitForGatewayReady: timed out after ${timeoutMs}ms (${pollCount} polls)`);
-          resolve(false);
-          return;
+          // 2026-11-24：双层超时（见常量区注释）。elapsed 超过基线后，只要网关
+          // 仍在 GATEWAY_BOOT_STALL_MS 窗口内产生过输出就继续等，最多到
+          // GATEWAY_BOOT_MAX_TIMEOUT_MS 硬顶。慢盘机型的 plugins.bootstrap
+          // ~270s 基线 + 持续 startup trace 输出 = 「慢但在推进」，不该被杀；
+          // 静默卡死（无输出超 stall 窗口）才判超时走重启。
+          const lastOutputAt = this.gatewayLastOutputAt.get(child);
+          const msSinceLastOutput = lastOutputAt === undefined
+            ? elapsedMs
+            : Date.now() - lastOutputAt;
+          const stillProgressing = msSinceLastOutput < GATEWAY_BOOT_STALL_MS;
+          const hitHardCap = elapsedMs >= GATEWAY_BOOT_MAX_TIMEOUT_MS;
+          if (!stillProgressing || hitHardCap) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: timed out after ${elapsedMs}ms (${pollCount} polls)`
+              + `, msSinceLastOutput=${msSinceLastOutput}${hitHardCap ? ' (hard cap)' : ''}`,
+            );
+            resolve(false);
+            return;
+          }
+          if (pollCount % 5 === 0) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: past baseline timeout but gateway is still emitting output`
+              + ` (elapsed=${elapsedMs}ms, msSinceLastOutput=${msSinceLastOutput}); waiting up to`
+              + ` ${GATEWAY_BOOT_MAX_TIMEOUT_MS}ms hard cap`,
+            );
+          }
         }
 
         // Update progress from 10% → 90% during the wait, so the UI shows meaningful feedback.
@@ -2831,6 +2876,9 @@ export class OpenClawEngineManager extends EventEmitter {
       const rawText = typeof chunk === 'string' ? chunk : chunk.toString();
       const text = sanitizeTextForLog(rawText);
       appendRecentOutput(text, stream);
+      // 2026-11-24：任何真实输出都是「网关仍在推进」的证据，供
+      // waitForGatewayReady 的 stall 判定使用（见常量区注释）。
+      this.gatewayLastOutputAt.set(child, Date.now());
       this.pruneGatewayLogsIfNeeded();
       const line = `[${new Date().toISOString()}] [${stream}] ${text}`;
       fs.appendFile(this.getGatewayLogPath(), line, () => {
