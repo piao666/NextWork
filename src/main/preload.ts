@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
 import { AgentIpcChannel, AgentLegacyIdentityCleanupStatus } from '../shared/agent/constants';
 import { type DistillationInput, DistillationIpc, type InitialProfile, type ProfileSaveInput } from '../shared/agentDistillation/contracts';
+import type { MaterialInspectionInput } from '../shared/agentDistillation/materialPreflight';
 import { ApiIpcChannel } from '../shared/api/constants';
 import { AppIpcChannel } from '../shared/app/constants';
 import { AppSettingsIpc } from '../shared/appSettings/constants';
@@ -73,6 +74,7 @@ import type { CoworkSkillPlacement } from '../shared/cowork/skillPlacement';
 import { DataMigrationIpc } from '../shared/dataMigration/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { DialogIpc } from '../shared/dialog/constants';
+import { DocClassifyIpc, type LocalKbState } from '../shared/docClassify/constants';
 import { DshIpcChannel } from '../shared/dshEngine/constants';
 import {
   EnterpriseAccountIpcChannel,
@@ -92,6 +94,7 @@ import type {
   KitSkillMetadata,
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
+import { type KnowledgeAuditChangedEvent, KnowledgeAuditIpc, type KnowledgeAuditResolveRequest } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import type {
   LibraryArtifactCandidate,
@@ -143,6 +146,7 @@ import type {
   SkinGetActiveResponse,
   SkinListResponse,
 } from '../shared/skin/types';
+import { TianwenIpc } from '../shared/tianwen/constants';
 import { createImageEditingBridge } from './imageEditingPreload';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
 import { createOfficeBridges } from './office/officePreloadBridges';
@@ -293,6 +297,110 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = () => callback();
       ipcRenderer.on(McpIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(McpIpcChannel.Changed, handler);
+    },
+  },
+  // —— 天问知识库 ——
+  tianwen: {
+    getConfig: () => ipcRenderer.invoke(TianwenIpc.GetConfig),
+    connect: (baseUrl?: string) => ipcRenderer.invoke(TianwenIpc.Connect, baseUrl),
+    configure: (config: any) => ipcRenderer.invoke(TianwenIpc.Configure, config),
+    completeBinding: (config: any) => ipcRenderer.invoke(TianwenIpc.CompleteBinding, config),
+    clearConfig: () => ipcRenderer.invoke(TianwenIpc.ClearConfig),
+    checkAuthConfig: (baseUrl?: string) => ipcRenderer.invoke(TianwenIpc.CheckAuthConfig, baseUrl),
+    sendSmsCode: (phone: string) => ipcRenderer.invoke(TianwenIpc.SendSmsCode, phone),
+    phoneLogin: (phone: string, code: string) => ipcRenderer.invoke(TianwenIpc.PhoneLogin, phone, code),
+    phoneLoginConfirm: (preLoginToken: string, deptId: number, phone: string) =>
+      ipcRenderer.invoke(TianwenIpc.PhoneLoginConfirm, preLoginToken, deptId, phone),
+    getTenants: (jwt: string) => ipcRenderer.invoke(TianwenIpc.GetTenants, jwt),
+    switchTenant: (jwt: string, tenantId: number | string) =>
+      ipcRenderer.invoke(TianwenIpc.SwitchTenant, jwt, tenantId),
+    resetApiKey: (jwt: string, tenantId: string | number) =>
+      ipcRenderer.invoke(TianwenIpc.ResetApiKey, jwt, tenantId),
+    getBindStatus: () => ipcRenderer.invoke(TianwenIpc.GetBindStatus),
+    listKnowledgeBases: () => ipcRenderer.invoke(TianwenIpc.ListKnowledgeBases),
+    createKnowledgeBase: (name: string) => ipcRenderer.invoke(TianwenIpc.CreateKnowledgeBase, name),
+    // uploadFile 已移除：天问上传改由 knowledgeAudit.uploadSelected 统一接管
+    // （入云前本地审计，开发方案 §16.1）。
+    selectKbUploadFiles: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFiles),
+    selectKbUploadFolder: () => ipcRenderer.invoke(TianwenIpc.SelectKbUploadFolder),
+    search: (request: any) => ipcRenderer.invoke(TianwenIpc.Search, request),
+    buildDocumentLink: (documentId: string) => ipcRenderer.invoke(TianwenIpc.BuildDocumentLink, documentId),
+    // —— 知识库浏览（能力四）——
+    getKbDetail: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbDetail, kbId),
+    listKbDocuments: (request: any) => ipcRenderer.invoke(TianwenIpc.ListKbDocuments, request),
+    getKbDocument: (documentId: string) => ipcRenderer.invoke(TianwenIpc.GetKbDocument, documentId),
+    listKbDocumentChunks: (documentId: string, page?: number, pageSize?: number) =>
+      ipcRenderer.invoke(TianwenIpc.ListKbDocumentChunks, documentId, page, pageSize),
+    listKbTags: (kbId: string) => ipcRenderer.invoke(TianwenIpc.ListKbTags, kbId),
+    downloadKbDocument: (documentId: string, fileName?: string) =>
+      ipcRenderer.invoke(TianwenIpc.DownloadKbDocument, documentId, fileName),
+    previewKbDocument: (documentId: string) =>
+      ipcRenderer.invoke(TianwenIpc.PreviewKbDocument, documentId),
+    deleteKbDocument: (documentId: string) =>
+      ipcRenderer.invoke(TianwenIpc.DeleteKbDocument, documentId),
+    getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) =>
+      ipcRenderer.invoke(TianwenIpc.GetKbWikiIndex, kbId, options),
+    listKbWikiPages: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiPageList, request),
+    getKbWikiPage: (kbId: string, slug: string) =>
+      ipcRenderer.invoke(TianwenIpc.GetKbWikiPage, kbId, slug),
+    searchKbWiki: (kbId: string, query: string) =>
+      ipcRenderer.invoke(TianwenIpc.SearchKbWiki, kbId, query),
+    getKbWikiStats: (kbId: string) => ipcRenderer.invoke(TianwenIpc.GetKbWikiStats, kbId),
+    getKbWikiLog: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiLog, request),
+    getKbWikiGraph: (request: any) => ipcRenderer.invoke(TianwenIpc.GetKbWikiGraph, request),
+  },
+  // 本地知识库文档分类
+  docClassify: {
+    getState: () => ipcRenderer.invoke(DocClassifyIpc.GetState),
+    getModelConfigStatus: () => ipcRenderer.invoke(DocClassifyIpc.GetModelConfigStatus),
+    addFiles: () => ipcRenderer.invoke(DocClassifyIpc.AddFiles),
+    organizeAll: () => ipcRenderer.invoke(DocClassifyIpc.OrganizeAll),
+    placePending: () => ipcRenderer.invoke(DocClassifyIpc.PlacePending),
+    moveDocument: (docId: string, eventId: string | null, newEventName?: string) =>
+      ipcRenderer.invoke(DocClassifyIpc.MoveDocument, docId, eventId, newEventName),
+    removeDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.RemoveDocument, docId),
+    openDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.OpenDocument, docId),
+    revealDocument: (docId: string) => ipcRenderer.invoke(DocClassifyIpc.RevealDocument, docId),
+    renameEvent: (eventId: string, name: string) => ipcRenderer.invoke(DocClassifyIpc.RenameEvent, eventId, name),
+    renameCategory: (categoryId: string, name: string) =>
+      ipcRenderer.invoke(DocClassifyIpc.RenameCategory, categoryId, name),
+    cancelJob: () => ipcRenderer.invoke(DocClassifyIpc.CancelJob),
+    onChanged: (callback: (state: LocalKbState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: LocalKbState) => {
+        callback(state);
+      };
+      ipcRenderer.on(DocClassifyIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(DocClassifyIpc.Changed, handler);
+    },
+  },
+  // —— 入云前本地知识审计 ——
+  knowledgeAudit: {
+    submit: (filePath: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Submit, filePath),
+    submitBatch: (request: { filePaths: string[]; sourceType: string }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.SubmitBatch, request),
+    list: (filter: { batchId?: string }) => ipcRenderer.invoke(KnowledgeAuditIpc.List, filter),
+    get: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Get, jobId),
+    resolve: (request: KnowledgeAuditResolveRequest) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.Resolve, request),
+    selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.SelectUploads, request),
+    uploadSelected: (request: { batchId: string; fileIds: string[] }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.UploadSelected, request),
+    reuploadStale: (request: { filePaths: string[] }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.ReuploadStale, request),
+    resetCloudBinding: (request: { tianwenDocumentId: string }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.ResetCloudBinding, request),
+    addToLocal: (request: { batchId: string; fileIds: string[] }) =>
+      ipcRenderer.invoke(KnowledgeAuditIpc.AddToLocal, request),
+    retry: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Retry, jobId),
+    cancel: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.Cancel, jobId),
+    deleteJob: (jobId: string) => ipcRenderer.invoke(KnowledgeAuditIpc.DeleteJob, jobId),
+    onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: KnowledgeAuditChangedEvent) => {
+        callback(payload);
+      };
+      ipcRenderer.on(KnowledgeAuditIpc.Changed, handler);
+      return () => ipcRenderer.removeListener(KnowledgeAuditIpc.Changed, handler);
     },
   },
   kits: {
@@ -562,6 +670,8 @@ contextBridge.exposeInMainWorld('electron', {
   },
   agents: {
     distillation: {
+      inspectFiles: (input: MaterialInspectionInput) => ipcRenderer.invoke(DistillationIpc.InspectFiles, input),
+      cancelInspection: (requestId: string) => ipcRenderer.invoke(DistillationIpc.CancelInspection, requestId),
       start: (input: DistillationInput) => ipcRenderer.invoke(DistillationIpc.Start, input),
       list: () => ipcRenderer.invoke(DistillationIpc.List),
       retry: (id: string) => ipcRenderer.invoke(DistillationIpc.Retry, id),

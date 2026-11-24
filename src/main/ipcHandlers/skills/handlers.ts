@@ -3,6 +3,11 @@ import { ipcMain } from 'electron';
 import { SkillCatalog } from '../../../shared/skills/constants';
 import { updatePluginSkillIdsFromReport } from '../../skills';
 import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillManager';
+import {
+  fetchDistributionKeysOnce,
+  filterEncryptedMarketplaceByEntitlement,
+  getDistributionKeyring,
+} from '../../skills/skillDistributionKeys';
 
 export interface SkillHandlerDeps {
   getSkillManager: () => SkillManager;
@@ -235,9 +240,34 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
         req.on('error', reject);
         req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
       });
+      // 11-19 企业授权可见性(第二道门):服务端列表过滤是第一道门;这里按
+      // 当前登录的分发钥授权集再滤一次——加密条目(encrypted===true)的
+      // keyId 不在 keyring → 隐藏。兜住行数据滞后(encrypted/key_id/install_dir
+      // 是手工维护的列,重传上架时可能缺失)、服务端过滤延迟等一切上游缺口。
+      // 钥匙全量拉取 best-effort:成功(fetched:true,缓存已 REPLACE 为当前
+      // 登录授权集)才过滤;失败(离线降级)原样返回——离线装机沿用缓存是
+      // 既定语义,可见性跟随同一口径。仅当列表含加密条目时才拉(明文列表
+      // 零额外请求)。
+      let payload = data;
       try {
-        const parsed = JSON.parse(data);
-        const skills = parsed?.data?.value?.marketplace;
+        const parsed = JSON.parse(data) as { data?: { marketplace?: unknown[] } };
+        const marketplace = parsed?.data?.marketplace;
+        if (
+          Array.isArray(marketplace)
+          && marketplace.some((entry) =>
+            !!entry && typeof entry === 'object' && (entry as { encrypted?: unknown }).encrypted === true)
+        ) {
+          const keyFetch = await fetchDistributionKeysOnce({ forceFull: true });
+          if (keyFetch.fetched) {
+            const filtered = filterEncryptedMarketplaceByEntitlement(marketplace, getDistributionKeyring());
+            if (filtered.length !== marketplace.length) {
+              console.log(`[SkillMarketplace] 加密技能授权过滤: 隐藏 ${marketplace.length - filtered.length} 条未授权加密技能`);
+            }
+            parsed.data!.marketplace = filtered;
+            payload = JSON.stringify(parsed);
+          }
+        }
+        const skills = parsed?.data?.marketplace;
         if (Array.isArray(skills)) {
           console.log(`[SkillMarketplace] received ${skills.length} skills, sample:`,
             skills.slice(0, 3).map((s: any) => ({
@@ -248,7 +278,7 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
             })));
         }
       } catch { /* not json or unexpected shape */ }
-      return { success: true, data };
+      return { success: true, data: payload };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to fetch skill marketplace' };
     }

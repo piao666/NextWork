@@ -8,6 +8,7 @@ import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { DISTILLATION_EXTENSIONS, type DistillationJob, DistillationLimits, DistillationStatus, type InitialProfile, isDistillationActive, ProfileFile } from '../../../shared/agentDistillation/contracts';
+import { MaterialIssue } from '../../../shared/agentDistillation/materialPreflight';
 import { unwrapDistillation, useDistillationJobs } from '../../services/agentDistillation';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
@@ -29,6 +30,7 @@ import DistillationProgressDialog from './DistillationProgressDialog';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
 import EmployeeHintIcon from './EmployeeHintIcon';
+import { useMaterialInspection } from './useMaterialInspection';
 
 const DistillTab = {
   Basic: 'basic',
@@ -62,8 +64,6 @@ const FileUploadStatus = {
   Error: 'error',
 } as const;
 
-type FileUploadStatus = typeof FileUploadStatus[keyof typeof FileUploadStatus];
-
 interface AgentDistillCreateModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -75,15 +75,13 @@ interface AgentDistillCreateModalProps {
 interface ExperienceFile {
   id: string;
   file: File;
-  status: FileUploadStatus;
-  progress: number;
-  errorMessage?: string;
 }
 
 interface TooltipPosition {
   left: number;
   top: number;
   arrowLeft: number;
+  below: boolean;
 }
 
 const MAX_NAME_LENGTH = DistillationLimits.Name;
@@ -115,7 +113,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const submitting = useRef(false);
   const [jobId, setJobId] = useState('');
   const [starting, setStarting] = useState(false);
-  const { jobs, refresh } = useDistillationJobs();
+  const { jobs, refresh } = useDistillationJobs(isOpen);
   const job = jobs.find(item => item.id === jobId);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const { availableModels } = useSelector((state: RootState) => state.model);
@@ -137,6 +135,8 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const [collaboratorAgentIds, setCollaboratorAgentIds] = useState<string[]>([]);
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
   const [boundPlatforms, setBoundPlatforms] = useState<Set<string>>(new Set());
+  const modelRef = selectedModel ? toOpenClawModelRef(selectedModel) : '';
+  const inspection = useMaterialInspection(experienceFiles, modelRef, isOpen && !starting && !jobId);
 
   const resetForm = useCallback(() => {
     requestId.current = crypto.randomUUID();
@@ -234,17 +234,22 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
         setErrorToast(errorMessage);
         continue;
       }
-      queuedFiles.push({ id, file, status: FileUploadStatus.Success, progress: 100 });
+      queuedFiles.push({ id, file });
     }
     if (files.length > availableSlots) setErrorToast(i18nService.t('employeeDistillFileCountError'));
     if (queuedFiles.length > 0) {
-      setExperienceFiles(current => [...current, ...queuedFiles]);
+      setExperienceFiles(current => [...current, ...queuedFiles].slice(0, MAX_FILE_COUNT));
     }
   };
 
   const handleSubmit = async () => {
     if (submitting.current || starting || jobId) return;
     const submittedRequestId = requestId.current;
+    if (!inspection.ready) {
+      setActiveTab(DistillTab.Basic);
+      setErrorToast(inspection.error || i18nService.t('employeeDistillFilesChecking'));
+      return;
+    }
     if (!name.trim()) {
       setActiveTab(DistillTab.Basic);
       setErrorToast(i18nService.t('employeeDistillNameRequired'));
@@ -279,7 +284,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     } finally { submitting.current = false; if (requestId.current === submittedRequestId) setStarting(false); }
   };
 
-  const isSubmitDisabled = starting || Boolean(jobId) || !name.trim() || !goal.trim();
+  const isSubmitDisabled = starting || Boolean(jobId) || !name.trim() || !goal.trim() || !inspection.ready;
   const currentSettings = settingsSections.find((section) => section.key === activeSettingsSection) || settingsSections[0];
   const currentSettingsValue = settingsValues[activeSettingsSection];
   const uploadTitle = experienceFiles.length > 0
@@ -290,10 +295,12 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     const rect = element.getBoundingClientRect();
     const anchorCenter = rect.left + rect.width / 2;
     const left = Math.max(8, Math.min(anchorCenter - 265 / 2, window.innerWidth - 273));
+    const below = rect.top < 160;
     setFileRequirementsTooltip({
       left,
-      top: Math.max(8, rect.top - 70),
+      top: below ? rect.bottom + 10 : rect.top - 10,
       arrowLeft: Math.max(10, Math.min(anchorCenter - left, 255)),
+      below,
     });
   };
 
@@ -372,7 +379,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
               <div className="employee-distill-form-section">
                 <label htmlFor="employee-distill-goal">{i18nService.t('employeeDistillGoal')}<span>*</span></label>
-                <textarea id="employee-distill-goal" maxLength={DistillationLimits.Goal} value={goal} placeholder={i18nService.t('employeeDistillGoalPlaceholder')} onChange={(event) => setGoal(event.target.value)} />
+                <textarea id="employee-distill-goal" value={goal} placeholder={i18nService.t('employeeDistillGoalPlaceholder')} onChange={(event) => setGoal(event.target.value)} />
               </div>
 
               <div className="employee-distill-form-section">
@@ -413,26 +420,29 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
                 {experienceFiles.length > 0 && (
                   <div className="employee-distill-file-list">
-                    {experienceFiles.map((item) => {
-                      const isUploading = item.status === FileUploadStatus.Uploading;
-                      const isError = item.status === FileUploadStatus.Error;
+                    {experienceFiles.map((item, index) => {
+                      const checked = inspection.report?.files[index];
+                      const isUploading = inspection.pending;
+                      const isError = Boolean(checked?.errorCode) || Boolean(!inspection.report && inspection.error);
+                      const fileError = checked?.errorCode ? i18nService.t(`distillation.error.${checked.errorCode}`) : inspection.error;
+                      const status = isUploading ? FileUploadStatus.Uploading : isError ? FileUploadStatus.Error : FileUploadStatus.Success;
                       return (
-                        <div key={item.id} className="employee-distill-file-row" data-status={item.status}>
+                        <div key={item.id} className="employee-distill-file-row" data-status={status}>
                           <span className="employee-distill-file-type" aria-hidden="true">
                             <GeneratedFileTypeIcon fileName={item.file.name} className="employee-distill-file-icon" />
                           </span>
                           <span className="employee-distill-file-name" title={item.file.name}>{item.file.name}</span>
                           {isUploading && (
                             <span className="employee-distill-file-progress" aria-hidden="true">
-                              <span style={{ width: `${item.progress}%` }} />
+                              <span />
                             </span>
                           )}
-                          <small title={item.errorMessage}>
+                          <small title={isError ? fileError : undefined}>
                             {isUploading
-                              ? `${item.progress}%`
+                              ? i18nService.t('employeeDistillFileChecking')
                               : isError
-                                ? i18nService.t('employeeDistillUploadFailed')
-                                : formatFileSize(item.file.size)}
+                                ? i18nService.t('employeeDistillFileCheckFailed')
+                                : `${formatFileSize(item.file.size)} · ${i18nService.t('employeeDistillFileCharacters').replace('{count}', (checked?.characters ?? 0).toLocaleString())}`}
                           </small>
                           <button
                             type="button"
@@ -444,6 +454,13 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {experienceFiles.length > 0 && inspection.error && (
+                  <div className="employee-distill-material-validation" data-error={true} role="status" aria-live="polite">
+                    <span>{inspection.error}</span>
+                    {inspection.report?.issue !== MaterialIssue.Characters && <button type="button" onClick={inspection.retry}>{i18nService.t('employeeDistillCheckAgain')}</button>}
                   </div>
                 )}
 
@@ -571,6 +588,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
       {fileRequirementsTooltip && (
         <div
           className="employee-distill-requirements-tooltip"
+          data-below={fileRequirementsTooltip.below}
           role="tooltip"
           style={{
             left: fileRequirementsTooltip.left,

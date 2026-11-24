@@ -21,6 +21,7 @@ import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import { writeSkillDecryptKeyfile } from '../skills/skillCrypto';
+import { sweepSkillExecCache } from '../skills/skillExecCache';
 import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
@@ -1483,6 +1484,10 @@ export class OpenClawEngineManager extends EventEmitter {
     // 新进程首次技能加载也有钥；引擎读完即删，陈旧文件被本次写入直接覆盖）。
     // 密钥永不进 env（§4.3 卫生条款），不进子进程继承、不进 env 摘要日志。
     writeSkillDecryptKeyfile(this.stateDir);
+    // 11-17 全文件加密:spawn 前清扫执行缓存(runtime 物化的明文技能树——
+    // 派生数据,此时无进程占用必能删净;运行期懒清扫与 Windows 占用顺延由
+    // runtime 侧 skill-exec-cache 自理)。
+    sweepSkillExecCache(app.getPath('userData'));
 
     this.setStatus({
       phase: 'starting',

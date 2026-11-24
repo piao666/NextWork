@@ -56,6 +56,7 @@ import {
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
+import EncryptedSkillResult from './EncryptedSkillResult';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
@@ -1419,6 +1420,13 @@ const AssistantTurnBlock: React.FC<{
   };
 
   const renderOrphanToolResult = (message: CoworkMessage) => {
+    if (message.metadata?.isEncryptedSkillContent === true) {
+      return (
+        <div className="py-1">
+          <EncryptedSkillResult />
+        </div>
+      );
+    }
     const toolResultDisplayRaw = getToolResultDisplay(message);
     const toolResultDisplay = mapDisplayText ? mapDisplayText(toolResultDisplayRaw) : toolResultDisplayRaw;
     const isToolError = Boolean(message.metadata?.isError || message.metadata?.error);

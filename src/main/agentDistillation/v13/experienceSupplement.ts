@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 
+import { DistillationCapacity } from '../../../shared/agentDistillation/capacity';
 import { DistillationErrorCode, DistillationLimits, DistillationStage } from '../../../shared/agentDistillation/contracts';
 import { EvidenceSource, extractionSchemaV13, type ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { ExtractionContract } from '../../../shared/agentDistillation/v133';
@@ -9,10 +10,12 @@ import type { DistillationPrompts } from '../prompts';
 import { partialExperiencePolicy } from '../v131/partialSkills';
 import { buildProgramAudit, type ProgramAudit } from '../v131/programAudit';
 import { extractionAdapter } from '../v133/compatibility';
+import { hasTemporaryContentProvenance, normalizeContentProvenance } from '../v133/contentProvenance';
 import { restoreDerivationProvenance } from '../v133/provenance';
 import { type EvidenceInput, evidenceSources, normalizeExtractionEvidence, validateExtractionEvidence, validateExtractionReferences } from './evidence';
+import { extractionOutputContract } from './extractionOutput';
 import { scopedIncrementalContext, scopedUpdateInstructions } from './incrementalContext';
-import { applyIncrementalRepair, incrementalPatchInstructions } from './incrementalModelProtocol';
+import { additiveLearningInstructions, applyIncrementalRepair, incrementalPatchInstructions, targetedFactRepairInstructions } from './incrementalModelProtocol';
 import { longExperienceGroundingInstructions } from './longExperienceGrounding';
 import { runPrompt, type ValidationFeedback } from './model';
 import { noteOrganizationInstructions, skillCapacity } from './noteOrganization';
@@ -22,7 +25,7 @@ import { parseModelJson, structuredRepairInstructions } from './structuredRepair
 
 export const experienceSupplementPolicy = 'grounded-incremental-skills-v3';
 const scopePreservationInstructions = '业务适用范围不能从个体推广到类别：资料说对象A属于类别B，且人群C使用对象A有豁免，只能保留人群C对对象A的豁免，不能推导全部类别B或其他人群也获豁免。设备/商品的具体名称与分类对应关系必须明确写入技能，并将豁免、培训、审批等规则的人员和对象条件写完整，不能只留下类别名让运行时猜测具体对象所属类别。';
-export const experiencePatchInstructions = '当前任务是主动学习上传资料并补充 candidate，不是只修复错误。candidate 是已有基础结果，sources 是新资料。即使 candidate 本身合法，也要加入与岗位相关的新事实、参数、规则和边界。只返回 {"patches":[{"op":"set","path":"/skills/0/notes/0","value":完整字段值}]}。op 只允许 set 或 remove，不允许 add/replace；path 使用 JSON Pointer，数组追加用末尾数字下标，不用 -。最多16个补丁；更新较多时可一次 set 完整的 notes、steps 或单个 skill，保留未受影响内容。不得替换根对象。确实全部无关或完全重复时才允许空 patches，并同时返回 noChangeReason，具体说明为何没有需补充的资料。';
+export const experiencePatchInstructions = `当前任务是主动学习上传资料并补充 candidate，不是只修复错误。candidate 是已有基础结果，sources 是新资料。即使 candidate 本身合法，也要加入与岗位相关的新事实、参数、规则和边界。只返回 {"patches":[{"op":"set","path":"/skills/0/notes/0","value":完整字段值}]}。op 只允许 set 或 remove，不允许 add/replace；path 使用 JSON Pointer，数组追加用末尾数字下标，不用 -。最多${DistillationCapacity.PatchesPerResponse}个补丁；更新较多时可一次 set 完整的 notes、steps 或单个 skill，保留未受影响内容。不得替换根对象。确实全部无关或完全重复时才允许空 patches，并同时返回 noChangeReason，具体说明为何没有需补充的资料。`;
 export interface ExperienceCheckpoint {
   policy?: string;
   fingerprint: string;
@@ -99,9 +102,16 @@ export async function supplementExperience(options: {
     }
     return candidate;
   };
-  if (checkpoint.result) return validate(checkpoint.result);
+  if (checkpoint.result && !hasTemporaryContentProvenance(checkpoint.result)) {
+    return validate(allowDerivations ? normalizeContentProvenance(checkpoint.result) : checkpoint.result);
+  }
+  delete checkpoint.result;
+  delete checkpoint.audit;
+  delete checkpoint.noChangeReason;
+  noChangeReason = undefined;
   options.save(checkpoint);
   const result = !hasDocuments ? structuredClone(options.base) : await runPrompt({
+    outputContract: extractionOutputContract(extractionSchemaV13, options.sources, allowDerivations),
     generate: async request => {
       if (options.modelSources) {
         const input = JSON.parse(request.input);
@@ -109,7 +119,7 @@ export async function supplementExperience(options: {
           input.inputs.capacity = skillCapacity(input.candidate);
           if (options.scopedUpdates) {
             input.candidate = scopedIncrementalContext(input.candidate, input.inputs.learnedExperience ?? [], input.errors);
-            request = { ...request, system: `${request.system}\n${scopedUpdateInstructions}` };
+            request = { ...request, system: `${request.system}\n${scopedUpdateInstructions}\n${options.repairCandidate ? targetedFactRepairInstructions : additiveLearningInstructions}` };
           } else {
             input.inputs.noteIndexes = (input.candidate as ExtractionV13).skills.map(skill => ({ skillId: skill.id,
               notes: skill.notes.map((note, index) => ({ index, ...(note && typeof note === 'object' && typeof note.value === 'string'
@@ -130,9 +140,10 @@ export async function supplementExperience(options: {
     },
     signal: options.signal, structuredRepair: true, initialCandidate: options.repairCandidate ?? options.base, allowDerivations, deferProfileCompletion,
     retryTruncatedOutput: options.retryTruncatedOutput,
-    applyRepair: options.modelSources ? (candidate, response) => applyIncrementalRepair(candidate, response, options.scopedUpdates) : undefined,
+    applyRepair: options.modelSources ? (candidate, response) => applyIncrementalRepair(candidate, response, options.scopedUpdates,
+      options.scopedUpdates && !options.repairCandidate && !options.capacityOnly) : undefined,
     repairInstructions: options.modelSources ? repairInstructions : undefined,
-    candidateInstructions: `${options.repairCandidate ? repairInstructions : patchInstructions}\n${scopePreservationInstructions}${options.modelSources && !options.scopedUpdates ? `\n${incrementalPatchInstructions}\n${noteOrganizationInstructions}` : ''}`,
+    candidateInstructions: `${options.repairCandidate ? `${repairInstructions}\n${targetedFactRepairInstructions}` : `${patchInstructions}${options.scopedUpdates ? `\n${additiveLearningInstructions}` : ''}`}\n${scopePreservationInstructions}${options.modelSources && !options.scopedUpdates ? `\n${incrementalPatchInstructions}\n${noteOrganizationInstructions}` : ''}`,
     initialFeedback: options.repairCandidate ? options.reviewFeedback
       : `请逐项阅读新资料，将基础草稿缺少的业务事实和规则补入对应技能或设定。已有通用流程不等于已有执行所需的具体资料。${options.reviewFeedback ? `\n上次覆盖复核发现以下问题，请依据原文修正：\n${options.reviewFeedback}` : ''}`,
     onValidationError: options.onValidationError,
@@ -142,7 +153,7 @@ export async function supplementExperience(options: {
       label: source.label.length > 420 ? `${source.label.slice(0, 100)}…${source.label.slice(-300)}` : source.label }))
       : options.modelSources ? compactSourceCatalog(options.modelSources) : sourceCatalog(options.sources), policy: experienceSupplementPolicy,
       ...(options.modelSources ? { capacity: skillCapacity(options.repairCandidate ?? options.base), capacityOnly: Boolean(options.capacityOnly),
-        capacityPolicy: '单个Skill最多100条notes、最终16000字符，总共最多8个Skill。接近上限时优先用noteMerges按同主题原文分段归并；总文字也接近上限时，按真实子任务建立有独立适用范围/路由的Skill并用noteTransfers搬移相关条款。不能继续向满数组append，也不能仅按字数拆任务或删事实。capacityOnly=true时本轮只整理已有内容，不学习新经验，不返回完整notes/steps数组，尽量为后续留出空间。',
+        capacityPolicy: `最多${DistillationCapacity.Skills}个有独立适用范围的Skill，每个最多${DistillationCapacity.SkillNotes}条notes。正文超过${DistillationCapacity.InlineSkillCharacters}字符时，由程序原样分页并挂载完整操作指南，不要求模型压缩全文或为字数新建Skill。保留所有事实、执行条件、例外及证据；同一业务流程优先追加已有Skill，只有真正独立的业务任务才新建Skill。不得为满足容量丢弃、概括条款或改写权限。当前只返回本轮需要的局部补丁，不重印完整历史notes。`,
         readinessPolicy: 'capacity.missingFields非空的Skill不会生成独立Skill文件，其notes会连同证据回流AGENTS.md（上限8000字符）。不能只给空steps的Skill持续追加大量知识。先评估岗位目标与已知事实是否支持可复用的知识问答或规则判断任务；知识型资料不必包含逐字SOP，可按本次规则推导协议组织匹配问题范围、依据已提炼的具体事实答复、指出资料未覆盖部分的必要步骤，使用规则推导前缀、真实依据编号和medium置信度，不伪装成原文动作。不引入新工具/业务参数/权限/审批/实际执行承诺，不把回答已知知识误判为执行真实业务。确实没有有据任务时保留待补充含义，不为凑可执行Skill编造流程。' } : {}),
       ...(options.availableFiles ? { availableFiles: options.availableFiles } : {}),
       ...(options.learnings ? { learnedExperience: options.learnings, sourceScopePolicy: longExperienceGroundingInstructions,

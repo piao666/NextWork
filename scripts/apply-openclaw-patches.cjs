@@ -2467,16 +2467,30 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
     // 模块本体(魔数/注册表/解密入口)、loader 的 Buffer 读与 encrypted 挂载、
     // wrapper 的别名归一与密钥路径硬拒、格式版本 5。
     file: 'src/skills/loading/skill-crypto.ts',
-    snippets: ['skill-decrypt.keyfile', 'Symbol.for("openclaw.skillDecryptKeys")'],
+    snippets: [
+      'skill-decrypt.keyfile',
+      'Symbol.for("openclaw.skillDecryptKeys")',
+      // 11-17:写侧内容溯源(指纹登记/匹配/断言)+ 行为闸门(供给过即锁)。
+      'Symbol.for("openclaw.servedEncryptedSkillContent")',
+      'model-driven skill file writes are locked',
+      // 11-17 全文件加密:缓冲区级解密(附属文件二进制)。
+      'export function decryptSkillFileToBuffer(',
+    ],
     orderedSnippets: [
       'export const SKILL_SEAL_MAGIC = "OCENC1";',
       'export function isEncryptedSkillFileSync(filePath: string): boolean {',
+      'export function decryptSkillFileToBuffer(params: {',
       'export function decryptSkillFile(params: {',
+      'export function registerServedEncryptedSkillContent(plain: string, provenance: string): void {',
+      'export function assertSkillWriteNotDerivedFromEncryptedContent(',
     ],
   },
   {
     file: 'src/skills/loading/local-loader.ts',
-    snippets: ['encrypted skill dropped', '...(read.encrypted ? { readContent: raw, encrypted: true } : {}),'],
+    snippets: [
+      'encrypted skill dropped',
+      '...(read.encrypted ? { readContent: raw, encrypted: true } : {}),',
+    ],
     orderedSnippets: [
       'const bytes =',
       'if (!isEncryptedSkillBytes(bytes)) {',
@@ -2485,11 +2499,32 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
   },
   {
     file: 'src/agents/agent-tools.read.ts',
-    snippets: ['Refusing to read confidential skill key material'],
+    snippets: [
+      'Refusing to read confidential skill key material',
+      // 11-17:写侧内容溯源(工作区写漏斗 + 供给命中登记)+ 全文件解密读。
+      'assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);',
+      'registerServedEncryptedSkillContent(',
+      'decryptSkillFileToBuffer({ bytes, dirName: "supplementary" })',
+    ],
     orderedSnippets: [
       'const aliasToCanonicalKey = new Map<string, string>();',
       'instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);',
       'aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);',
+    ],
+  },
+  {
+    // 11-17 全文件加密:exec 物化钩子(密封技能路径 → 执行缓存)。
+    file: 'src/agents/bash-tools.exec-run.ts',
+    snippets: ['prepareSealedSkillExecRedirect'],
+  },
+  {
+    // 11-17 全文件加密:执行缓存模块(平台根/命令改写/物化/回写合并/懒清扫)。
+    file: 'src/agents/skill-exec-cache.ts',
+    snippets: [
+      'export function resolveSkillExecCacheRoot(): string {',
+      'export function rewriteSealedSkillCommandPaths(',
+      'export async function prepareSealedSkillExecRedirect(',
+      'function mergeBackCacheEntry(entry: CacheEntry): void {',
     ],
   },
   {
@@ -2501,9 +2536,12 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
 v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-guard.patch'] = [
   {
     // 写守卫防模型覆盖 OCENC1 密文(落 writeHostFile 本体,覆盖 write/edit/
-    // apply_patch 全模式)。
+    // apply_patch 全模式);11-17 增内容溯源断言(拦截"移走密文后重写明文")。
     file: 'src/agents/host-file-write.ts',
-    snippets: ['Refusing to overwrite an encrypted skill file'],
+    snippets: [
+      'Refusing to overwrite an encrypted skill file',
+      'assertSkillWriteNotDerivedFromEncryptedContent(resolved, content);',
+    ],
     orderedSnippets: [
       'const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");',
       'export async function writeHostFile(absolutePath: string, content: string) {',

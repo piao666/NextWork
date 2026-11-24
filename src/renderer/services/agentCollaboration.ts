@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { DistillationErrorCode, type ProfileSnapshot } from '../../shared/agentDistillation/contracts';
-import { agentService } from './agent';
+import { agentService, getMarketEmployeeId } from './agent';
 import { unwrapDistillation } from './agentDistillation';
 import { i18nService } from './i18n';
 
@@ -31,8 +31,10 @@ async function persistAgentCollaboration(agentId: string, revision: string, agen
   if (!agent) throw new Error(i18nService.t(`distillation.error.${DistillationErrorCode.NotFound}`));
   const profile = await unwrapDistillation(window.electron.agents.distillation.readProfile(agentId));
   if (profile.revision !== revision) throw new Error(i18nService.t(`distillation.error.${DistillationErrorCode.Conflict}`));
+  const marketEmployeeId = getMarketEmployeeId(agent.presetId);
   return unwrapDistillation(window.electron.agents.distillation.saveProfile({
     ...profile,
+    ...(marketEmployeeId === null ? {} : { marketEmployeeId }),
     updates: {
       name: agent.name, description: agent.description, model: agent.model,
       workingDirectory: agent.workingDirectory ?? '', icon: agent.icon,

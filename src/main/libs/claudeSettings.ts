@@ -543,6 +543,59 @@ function resolveCatalogFallbackModelId(): string | null {
     ?? null;
 }
 
+/**
+ * 服务端模型清单里的向量（embedding）模型。用于文档归类等需要向量的链路：
+ * 向量模型不能用对话模型顶替，清单里没有时返回 null，由调用方回退默认字面量。
+ */
+export function resolveEmbeddingModelIdFromCatalog(): string | null {
+  const models = getAllServerModelMetadata();
+  return models.find(model => /embedding/i.test(model.modelId))?.modelId ?? null;
+}
+
+/**
+ * 在服务端模型清单里挑选入云前审计（模型裁决 / 模型提取）使用的模型 id。
+ *
+ * 清单里的 id 是服务端实际下发的名字（例如 `deepseek-v4.1-flash-1017`），
+ * 早期硬编码的 `deepseek-v4.1-flash` 往往不在清单中；此处按优先级兜底，
+ * 避免整条模型链路因一个过时的字面量而静默降级：
+ *   1. 精确命中首选 id；
+ *   2. 首选 id 的同族（前缀命中，如 `deepseek-v4.1-flash` → `…-1017`）；
+ *   3. 调用方给的候选顺序（聊天 auto 模式的实时候选链：fast/default 档在前，
+ *      已由调用方按实时清单过滤）；
+ *   4. 服务端标记的默认文本模型；
+ *   5. 首个名字含 flash 的文本模型（便宜、稳定、出干净 JSON）；
+ *   6. 清单首个文本模型。
+ * 清单为空返回 null（调用方降级规则）。
+ */
+export function resolveKnowledgeAuditModelId(
+  preferred: string,
+  candidateIds: readonly string[] = [],
+): string | null {
+  const models = getAllServerModelMetadata();
+  if (models.length === 0) return null;
+
+  const textModels = models.filter(model => model.modelType !== 2 && model.isDefaultImage !== 1);
+  const pool = textModels.length > 0 ? textModels : models;
+  const has = (modelId: string): boolean => pool.some(model => model.modelId === modelId);
+
+  const trimmed = preferred.trim();
+  if (trimmed) {
+    const exact = pool.find(model => model.modelId === trimmed);
+    if (exact) return exact.modelId;
+    const family = pool.find(model => model.modelId.startsWith(trimmed));
+    if (family) return family.modelId;
+  }
+
+  for (const candidateId of candidateIds) {
+    if (candidateId && has(candidateId)) return candidateId;
+  }
+
+  return pool.find(model => model.isDefaultText === 1)?.modelId
+    ?? pool.find(model => /flash/i.test(model.modelId))?.modelId
+    ?? pool[0]?.modelId
+    ?? null;
+}
+
 function buildServerFallbackModels(effectiveModelId: string): NonNullable<LocalProviderConfig['models']> {
   const models = getAllServerModelMetadata().map((model) => ({
     id: model.modelId,

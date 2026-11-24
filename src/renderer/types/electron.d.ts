@@ -72,6 +72,12 @@ import type {
   DataMigrationRestoreScheduleResult,
 } from '../../shared/dataMigration/constants';
 import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
+import type {
+  DocClassifyResult,
+  LocalKbAddResult,
+  LocalKbModelConfigStatus,
+  LocalKbState,
+} from '../../shared/docClassify/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
 import type {
   EnterpriseAccountContextResult,
@@ -97,6 +103,16 @@ import type {
   KitSkillMetadata,
   ResolvedKitCapabilities,
 } from '../../shared/kit/constants';
+import type {
+  KnowledgeAuditChangedEvent,
+  KnowledgeAuditJobDetail,
+  KnowledgeAuditJobView,
+  KnowledgeAuditResolveRequest,
+  KnowledgeAuditSubmitBatchRequest,
+  KnowledgeAuditSubmitBatchResponse,
+  KnowledgeStaleReuploadResponse,
+  KnowledgeUploadBatchResult,
+} from '../../shared/knowledgeAudit/constants';
 import type {
   LibraryAddLocalFilesData,
   LibraryArtifactCandidate,
@@ -805,6 +821,176 @@ interface IElectronAPI {
       error?: string;
     }>;
     onChanged: (callback: () => void) => () => void;
+  };
+  // 本地知识库文档分类
+  docClassify: {
+    getState: () => Promise<DocClassifyResult<LocalKbState>>;
+    getModelConfigStatus: () => Promise<DocClassifyResult<LocalKbModelConfigStatus>>;
+    addFiles: () => Promise<DocClassifyResult<LocalKbAddResult>>;
+    organizeAll: () => Promise<DocClassifyResult>;
+    placePending: () => Promise<DocClassifyResult>;
+    moveDocument: (docId: string, eventId: string | null, newEventName?: string) => Promise<DocClassifyResult>;
+    removeDocument: (docId: string) => Promise<DocClassifyResult>;
+    openDocument: (docId: string) => Promise<DocClassifyResult>;
+    revealDocument: (docId: string) => Promise<DocClassifyResult>;
+    renameEvent: (eventId: string, name: string) => Promise<DocClassifyResult>;
+    renameCategory: (categoryId: string, name: string) => Promise<DocClassifyResult>;
+    cancelJob: () => Promise<DocClassifyResult>;
+    onChanged: (callback: (state: LocalKbState) => void) => () => void;
+  };
+  // 天问知识库
+  tianwen: {
+    getConfig: () => Promise<any>;
+    connect: (baseUrl?: string) => Promise<{
+      config: any;
+      createdUser: boolean;
+      createdTenant: boolean;
+    }>;
+    configure: (config: any) => Promise<{ success: boolean }>;
+    completeBinding: (config: any) => Promise<any>;
+    clearConfig: () => Promise<{ success: boolean }>;
+    checkAuthConfig: (baseUrl?: string) => Promise<{ privateDeploy: boolean }>;
+    sendSmsCode: (phone: string) => Promise<{ success: boolean; message: string }>;
+    phoneLogin: (phone: string, code: string) => Promise<any>;
+    phoneLoginConfirm: (preLoginToken: string, deptId: number, phone: string) => Promise<any>;
+    getTenants: (jwt: string) => Promise<any[]>;
+    switchTenant: (jwt: string, tenantId: number | string) => Promise<{ jwt: string; refreshToken: string }>;
+    resetApiKey: (jwt: string, tenantId: string | number) => Promise<string>;
+    getBindStatus: () => Promise<{
+      configured: boolean;
+      hasKbId: boolean;
+      privateDeploy: boolean;
+      tenantName?: string;
+      boundAt?: string;
+    }>;
+    listKnowledgeBases: () => Promise<{ id: string; name: string; type?: string }[]>;
+    createKnowledgeBase: (name: string) => Promise<{ id: string; name: string }>;
+    // uploadFile 已移除：天问上传改由 knowledgeAudit.uploadSelected 统一接管
+    // （入云前本地审计，开发方案 §16.1）。
+    selectKbUploadFiles: () => Promise<string[]>;
+    selectKbUploadFolder: () => Promise<string[]>;
+    search: (request: { query: string; top_k?: number }) => Promise<any>;
+    buildDocumentLink: (documentId: string) => Promise<string>;
+    // —— 知识库浏览（能力四）——
+    getKbDetail: (kbId: string) => Promise<{
+      id: string;
+      name: string;
+      description?: string;
+      indexing_strategy?: { wiki_enabled?: boolean };
+      document_count?: number;
+    } | null>;
+    listKbDocuments: (request: {
+      knowledgeBaseId: string;
+      page?: number;
+      pageSize?: number;
+      keyword?: string;
+      fileType?: string;
+      parseStatus?: string;
+      source?: string;
+      tagId?: string;
+      startDate?: string;
+      endDate?: string;
+    }) => Promise<{
+      success: boolean;
+      message?: string;
+      data?: Array<{
+        id: string;
+        title: string;
+        description?: string;
+        type?: string;
+        file_name?: string;
+        file_type?: string;
+        file_size?: number;
+        parse_status?: string;
+        summary_status?: string;
+        channel?: string;
+        tag_id?: string;
+        error_message?: string;
+        created_at?: string;
+        updated_at?: string;
+      }>;
+      total?: number;
+      page?: number;
+      page_size?: number;
+    }>;
+    getKbDocument: (documentId: string) => Promise<any>;
+    listKbDocumentChunks: (
+      documentId: string,
+      page?: number,
+      pageSize?: number,
+    ) => Promise<{
+      success: boolean;
+      message?: string;
+      data?: Array<{
+        id: string;
+        content: string;
+        chunk_index?: number;
+        start_at?: number;
+        end_at?: number;
+        metadata?: Record<string, unknown>;
+        created_at?: string;
+      }>;
+      total?: number;
+      page?: number;
+      page_size?: number;
+    }>;
+    listKbTags: (kbId: string) => Promise<Array<{ id: string; name: string; description?: string }>>;
+    downloadKbDocument: (documentId: string, fileName?: string) => Promise<{
+      success: boolean;
+      message?: string;
+      filePath?: string;
+    }>;
+    previewKbDocument: (documentId: string) => Promise<{
+      success: boolean;
+      message?: string;
+      fileName?: string;
+      mimeType?: string;
+      text?: string;
+      filePath?: string;
+    }>;
+    deleteKbDocument: (documentId: string) => Promise<{
+      success: boolean;
+      message?: string;
+    }>;
+    getKbWikiIndex: (kbId: string, options?: { types?: string[]; limit?: number; cursor?: string }) => Promise<any>;
+    listKbWikiPages: (request: {
+      knowledgeBaseId: string;
+      pageType?: string;
+      page?: number;
+      pageSize?: number;
+      query?: string;
+    }) => Promise<any>;
+    getKbWikiPage: (kbId: string, slug: string) => Promise<any>;
+    searchKbWiki: (kbId: string, query: string) => Promise<any[]>;
+    getKbWikiStats: (kbId: string) => Promise<any>;
+    getKbWikiLog: (request: { knowledgeBaseId: string; cursor?: string; limit?: number }) => Promise<any>;
+    getKbWikiGraph: (request: {
+      knowledgeBaseId: string;
+      mode?: 'overview' | 'ego';
+      center?: string;
+      depth?: number;
+      limit?: number;
+    }) => Promise<{
+      nodes: Array<{ slug: string; title: string; page_type?: string; link_count?: number }>;
+      edges: Array<{ source: string; target: string }>;
+      meta?: { mode?: string; total?: number; returned?: number; truncated?: boolean; center?: string };
+    }>;
+  };
+  knowledgeAudit: {
+    submit: (filePath: string) => Promise<KnowledgeAuditSubmitBatchResponse>;
+    submitBatch: (request: KnowledgeAuditSubmitBatchRequest) => Promise<KnowledgeAuditSubmitBatchResponse>;
+    list: (filter: { batchId?: string }) => Promise<KnowledgeAuditJobView[]>;
+    get: (jobId: string) => Promise<KnowledgeAuditJobDetail | null>;
+    resolve: (request: KnowledgeAuditResolveRequest) => Promise<{ success: boolean; message?: string }>;
+    selectUploads: (request: { batchId: string; selections: Array<{ jobId: string; selected: boolean }> }) => Promise<{ success: boolean }>;
+    uploadSelected: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
+    reuploadStale: (request: { filePaths: string[] }) => Promise<KnowledgeStaleReuploadResponse>;
+    resetCloudBinding: (request: { tianwenDocumentId: string }) => Promise<{ affectedJobs: string[] }>;
+    addToLocal: (request: { batchId: string; fileIds: string[] }) => Promise<KnowledgeUploadBatchResult>;
+    retry: (jobId: string) => Promise<{ success: boolean; message?: string }>;
+    cancel: (jobId: string) => Promise<{ success: boolean; message?: string }>;
+    deleteJob: (jobId: string) => Promise<{ success: boolean }>;
+    onChanged: (callback: (payload: KnowledgeAuditChangedEvent) => void) => () => void;
   };
   kits: {
     fetchStore: () => Promise<{ success: boolean; data?: string; error?: string }>;

@@ -11951,8 +11951,8 @@ test('generated skill catalog index rows and paths never reach thinking output',
 });
 
 test('generated skill catalog read detection covers catalog files only', () => {
-  // 2026-11-19：实现改用 OPENCLAW_ENGINE_HOME_DIRNAME（openclaw-8.1），
-  // 此测试 mock app.getPath = () => process.cwd()，路径字面量随之同步。
+  // 2026-11-19：实现改用 live 引擎家（openclaw-8.1，经 getOpenClawEngineHomeDir
+  // 解析），此测试 mock app.getPath = () => process.cwd()，路径字面量随之同步。
   const catalogDirectory = path.join(process.cwd(), 'openclaw-8.1', 'generated', 'skill-catalog');
   const catalogIndexPath = path.join(catalogDirectory, 'INDEX.md');
 

@@ -140,9 +140,6 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
       showRequiredFieldToast(i18nService.t('agentDescription') || '描述');
       return;
     }
-    if (trimmedDescription.length > 100) {
-      return;
-    }
 
     setCreating(true);
     try {
@@ -225,7 +222,7 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
     { key: CreateTab.IM, label: i18nService.t('employeeIMBots') },
   ];
 
-  const isSaveInvalid = !name.trim() || !description.trim() || name.trim().length > 20 || description.trim().length > 100;
+  const isSaveInvalid = !name.trim() || !description.trim() || name.trim().length > 20;
 
   const modalContent = (
     <div
@@ -325,24 +322,12 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
                   <textarea
                     id="employee-create-description"
                     value={description}
-                    onChange={(e) => {
-                      const value = e.target.value;
-                      if (value.length <= 100) {
-                        setDescription(value);
-                      }
-                    }}
+                    onChange={(event) => setDescription(event.target.value)}
                     placeholder={i18nService.t('agentDescriptionPlaceholder') || 'Brief description'}
                     rows={5}
-                    maxLength={100}
                     className="w-full px-4 py-3 pb-8 pr-16 rounded-lg text-foreground text-sm resize-none border-0 focus:outline-none bg-surface-raised placeholder-muted"
                   />
-                  <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
-                    {description.length}/100
-                  </div>
                 </div>
-                {description.length > 100 && (
-                  <p className="text-xs text-red-500 mt-1">{i18nService.t('employeeDescriptionTooLong')}</p>
-                )}
               </div>
 
               <div>

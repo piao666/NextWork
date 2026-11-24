@@ -238,6 +238,7 @@
     "bufferutil": "^4.1.0",
     "cheerio": "^1.2.0",
     "cronstrue": "^3.14.0",
+    "docx": "^9.14.0",
     "docx-preview": "^0.3.7",
     "dompurify": "^3.3.1",
     "echarts": "5.6.0",

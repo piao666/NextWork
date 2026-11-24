@@ -4,6 +4,7 @@ import path from 'path';
 
 import { ASK_USER_QUESTION_TOOL_NAME, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../shared/cowork/constants';
 import { DINGTALK_REGISTRY_ID, McpIpcChannel } from '../../shared/mcp/constants';
+import { type TianwenConfig } from '../../shared/tianwen/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer';
 import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
@@ -27,6 +28,7 @@ import { OpenClawConfigImpact } from '../libs/openclawConfigImpact';
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
 import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/openclawLocalSessionResolver';
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
+import { getTianwenConfig } from '../libs/tianwen/tianwenConfigStore';
 import type { SqliteStore } from '../sqliteStore';
 
 /**
@@ -50,6 +52,7 @@ import { clearDingtalkToken, loadDingtalkToken } from './dingtalkTokenStore';
 import { createMcpLaunchSourceFingerprint, McpLaunchResolutionStatus } from './mcpLaunchResolution';
 import { McpLaunchResolverManager } from './mcpLaunchResolverManager';
 import { McpStore } from './mcpStore';
+import { resolveTianwenKbMcpServer } from './tianwenKbMcpServer';
 
 export type { AskUserResponse, MediaGenerationRequest, MediaGenerationResponse };
 
@@ -82,6 +85,7 @@ export interface DingtalkInjectState {
 
 export interface McpRuntimeDeps {
   getStore: () => SqliteStore;
+  getAccountOwnerKey: () => string;
   syncOpenClawConfig: (options: {
     reason: string;
     restartGatewayIfRunning?: boolean;
@@ -621,6 +625,28 @@ export class McpRuntime {
       }
     } catch (error) {
       console.warn('[MCP] failed to resolve DingTalk mcp-gateway server:', error);
+    }
+
+    // ===== 天问知识库内置 MCP Server =====
+    // 条件：tianwen_config 中 apiKey + kbId 均就绪时注入 search_knowledge 工具。
+    // 仿 dingtalk 模式：ensureScript → resolve（条件判断）→ push。
+    try {
+      const tianwenConfig: TianwenConfig | undefined = getTianwenConfig(
+        this.deps.getStore(),
+        this.deps.getAccountOwnerKey(),
+      );
+      if (tianwenConfig?.apiKey && tianwenConfig?.kbId) {
+        const tianwenServer = resolveTianwenKbMcpServer({
+          electronNodePath: electronPath,
+          config: tianwenConfig,
+        });
+        if (tianwenServer) {
+          resolved.push(tianwenServer);
+          builtInCount++;
+        }
+      }
+    } catch (error) {
+      console.warn('[MCP] failed to resolve Tianwen KB server:', error);
     }
 
     console.log(

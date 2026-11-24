@@ -6,6 +6,7 @@
 import { authService } from './auth';
 
 export interface ApiRequestOptions {
+  timeoutMs?: number;
   url: string;
   method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
   headers?: Record<string, string>;
@@ -113,8 +114,9 @@ export function createAuthHeaders(additionalHeaders?: Record<string, string>): R
 /**
  * GET 请求的便捷方法
  */
-export async function apiGet<T = any>(url: string, additionalHeaders?: Record<string, string>): Promise<ApiResponse<T>> {
+export async function apiGet<T = any>(url: string, additionalHeaders?: Record<string, string>, options?: Pick<ApiRequestOptions, 'timeoutMs'>): Promise<ApiResponse<T>> {
   return apiRequest<T>({
+    ...options,
     url,
     method: 'GET',
     headers: createAuthHeaders(additionalHeaders),

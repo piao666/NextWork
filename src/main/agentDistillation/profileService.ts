@@ -6,8 +6,8 @@ import { z } from 'zod';
 
 import { containsAgentsManagedMarker, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import {
-  DistillationErrorCode, DISTILLED_SKILL_PREFIX, PROFILE_FILES, ProfileFile,
-  type ProfileSaveInput, profileSaveRequestSchema, profileSaveSchema, type ProfileSnapshot,
+  DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
+  PROFILE_FILES, ProfileFile, type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
 import { readableDistilledSkillReferences } from '../../shared/skills/distilledNames';
@@ -74,8 +74,27 @@ export class AgentProfileService {
   }
 
   async save(raw: ProfileSaveInput): Promise<ProfileSnapshot> {
-    const parsed = profileSaveRequestSchema.safeParse(raw);
-    if (!parsed.success) throw new DistillationError(DistillationErrorCode.InvalidInput);
+    const marketProfile = typeof raw === 'object' && raw !== null && 'marketEmployeeId' in raw;
+    const parsed = (marketProfile ? marketProfileSaveSchema : profileSaveSchema).safeParse(raw);
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map(issue => {
+        let value: unknown = raw;
+        for (const segment of issue.path) {
+          value = value !== null && typeof value === 'object'
+            ? (value as Record<PropertyKey, unknown>)[segment]
+            : undefined;
+        }
+        return {
+          path: issue.path.map(String).join('.') || '<request>',
+          code: issue.code,
+          ...(typeof value === 'string' || Array.isArray(value) ? { length: value.length } : {}),
+          ...('maximum' in issue ? { maximum: String(issue.maximum) } : {}),
+          ...('minimum' in issue ? { minimum: String(issue.minimum) } : {}),
+        };
+      });
+      console.warn('[Distillation] Profile save validation failed', { marketProfile, issues });
+      throw new DistillationError(DistillationErrorCode.InvalidInput, JSON.stringify(issues));
+    }
     const input = parsed.data;
     this.deps.assertOwner(input.agentId);
     if (!('marketEmployeeId' in input) && getEmptyProfileFile(input.files)) {
@@ -113,39 +132,51 @@ export class AgentProfileService {
       return snapshot;
     } catch (error) {
       if (journalWritten) {
-        this.recover(input.agentId);
+        const recovery = this.recover(input.agentId);
+        if (recovery === 'preserved') throw new DistillationError(DistillationErrorCode.Conflict, undefined, error);
         await this.deps.sync().catch(() => ({ success: false }));
       }
       throw error;
     } finally { this.locks.delete(input.agentId); }
   }
 
-  recover(agentId: string): void {
+  recover(agentId: string): 'none' | 'rolled-back' | 'preserved' {
     this.deps.assertOwner(agentId);
     const directory = this.deps.workspace(agentId);
     const journalPath = path.join(directory, JOURNAL_NAME);
     assertSafePath(journalPath);
-    if (!fs.existsSync(journalPath)) return;
+    if (!fs.existsSync(journalPath)) return 'none';
     if (fs.statSync(journalPath).size > 20 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.Security);
     const journal = journalSchema.parse(JSON.parse(fs.readFileSync(journalPath, 'utf8')));
     if (journal.agentId !== agentId) throw new DistillationError(DistillationErrorCode.Security);
     const current = this.readRaw(agentId);
+    const conflicts: string[] = [];
     for (const file of PROFILE_FILES) {
       const normalize = file === ProfileFile.Agents ? editableAgentsContent
         : file === ProfileFile.Soul || file === ProfileFile.Identity ? (content: string) => content.trim() : (content: string) => content;
       const text = normalize(current[file]);
-      if (text !== normalize(journal.before[file]) && text !== normalize(journal.next[file])) throw new DistillationError(DistillationErrorCode.Conflict);
+      if (text !== normalize(journal.before[file]) && text !== normalize(journal.next[file])) conflicts.push(file);
     }
     const agent = this.deps.agents.getAgent(agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
     const metadata = profileMetadata(agent);
     for (const key of Object.keys(metadata) as Array<keyof typeof journal.updates>) {
       const value = JSON.stringify(metadata[key]);
-      if (value !== JSON.stringify(journal.updates[key]) && value !== JSON.stringify(journal.nextUpdates[key])) throw new DistillationError(DistillationErrorCode.Conflict);
+      if (value !== JSON.stringify(journal.updates[key]) && value !== JSON.stringify(journal.nextUpdates[key])) conflicts.push(`metadata.${key}`);
     }
-    for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), journal.before[file]);
+    if (conflicts.length) {
+      const backup = `.nextwork-profile-recovery-${crypto.randomUUID()}.json`;
+      writeProfileText(path.join(directory, backup), JSON.stringify({ version: 1, recoveredAt: Date.now(),
+        conflicts, journal, current: { files: current, updates: metadata } }));
+      fs.unlinkSync(journalPath);
+      console.warn('[Distillation] Preserved newer profile and archived stale recovery journal', { agentId, conflicts, backup });
+      return 'preserved';
+    }
+    for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), file === ProfileFile.Agents
+      ? composeAgentsContent(editableAgentsContent(journal.before[file]), current[file]) : journal.before[file]);
     this.deps.agents.updateAgent(agentId, journal.updates);
     fs.unlinkSync(journalPath);
+    return 'rolled-back';
   }
 
   private readRaw(agentId: string): Record<ProfileFile, string> {

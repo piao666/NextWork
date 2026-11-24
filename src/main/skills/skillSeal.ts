@@ -95,6 +95,78 @@ export type UnsealResult =
   | { ok: true; plain: string; kind?: undefined; message?: undefined }
   | { ok: false; kind: SkillSealErrorKind; message: string; plain?: undefined };
 
+// ── 11-17 附属文件密封(全文件加密契约)──────────────────────────────────────
+// SKILL.md 之外的包内文件(scripts/references/数据)同走 OCENC1,但 AAD 用**固定
+// 标记**而非目录名:模型/脚本读文件的路径形态千变万化(workspace 形态/SKILLs
+// junction 形态/相对路径),路径派生 AAD 会炸;固定 AAD 只牺牲"防目录内挪动"
+// 这个无关紧要属性,换来任意读取点可解。本常量是四方契约:发布 CLI
+//(scripts/skill-encrypt/encrypt-skill.mjs)、发布 GUI(batch_dept/skill_encrypt_gui.py)、
+// 装机环(这里)、runtime(skill-crypto 补丁)必须逐字节一致。
+export const SUPPLEMENTARY_AAD_NAME = 'supplementary';
+
+/** 密封一个附属文件(字节级,固定 AAD)。 */
+export function sealSupplementaryFile(params: {
+  bytes: Buffer;
+  key: Buffer;
+  kid: string;
+}): Buffer {
+  if (params.key.length !== KEY_BYTES) {
+    throw new SkillSealError('malformed', `seal key must be ${KEY_BYTES} bytes`);
+  }
+  const keyId = Buffer.from(params.kid, 'hex');
+  if (keyId.length !== KEY_ID_BYTES) {
+    throw new SkillSealError('malformed', 'seal kid must be 16 hex characters');
+  }
+  const header = Buffer.concat([MAGIC_BYTES, Buffer.from([SKILL_SEAL_VERSION, keyId.length]), keyId]);
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv(CIPHER_ALGORITHM, params.key, nonce);
+  cipher.setAAD(Buffer.concat([header, Buffer.from(SUPPLEMENTARY_AAD_NAME, 'utf8')]));
+  const ciphertext = Buffer.concat([cipher.update(params.bytes), cipher.final()]);
+  return Buffer.concat([header, nonce, ciphertext, cipher.getAuthTag()]);
+}
+
+export type SupplementaryUnsealResult =
+  | { ok: true; content: Buffer; kind?: undefined; message?: undefined }
+  | { ok: false; kind: SkillSealErrorKind; message: string; content?: undefined };
+
+/** 解封附属文件(字节级,固定 AAD);非密封输入返回 malformed。 */
+export function unsealSupplementaryFile(params: {
+  bytes: Buffer;
+  keys: ReadonlyMap<string, Buffer>;
+}): SupplementaryUnsealResult {
+  const bytes = params.bytes;
+  if (!isEncryptedSkillBytes(bytes)) {
+    return { ok: false, kind: 'malformed', message: 'not an OCENC1 skill seal' };
+  }
+  if (bytes[VERSION_OFFSET] !== SKILL_SEAL_VERSION) {
+    return { ok: false, kind: 'malformed', message: `unsupported skill seal version ${bytes[VERSION_OFFSET]}` };
+  }
+  if (bytes[KEY_ID_LEN_OFFSET] !== KEY_ID_BYTES) {
+    return { ok: false, kind: 'malformed', message: 'unsupported skill seal key id length' };
+  }
+  const kid = bytes.subarray(KEY_ID_OFFSET, KEY_ID_OFFSET + KEY_ID_BYTES).toString('hex');
+  const key = params.keys.get(kid);
+  if (!key) {
+    if (params.keys.size === 0) {
+      return { ok: false, kind: 'no-key', message: 'no skill decrypt key is available on this machine' };
+    }
+    return { ok: false, kind: 'unknown-key-id', message: `skill decrypt key id not present: ${kid}` };
+  }
+  const nonce = bytes.subarray(NONCE_OFFSET, NONCE_OFFSET + NONCE_BYTES);
+  const ciphertext = bytes.subarray(HEADER_BYTES, bytes.length - TAG_BYTES);
+  const authTag = bytes.subarray(bytes.length - TAG_BYTES);
+  const aad = Buffer.concat([bytes.subarray(0, AAD_PREFIX_BYTES), Buffer.from(SUPPLEMENTARY_AAD_NAME, 'utf8')]);
+  const decipher = createDecipheriv(CIPHER_ALGORITHM, key, nonce);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(authTag);
+  try {
+    const content = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return { ok: true, content };
+  } catch {
+    return { ok: false, kind: 'auth-failed', message: `encrypted skill file failed authentication (key id ${kid})` };
+  }
+}
+
 /** Non-throwing unseal for call sites that surface lock states instead of exceptions. */
 export function unsealSkillMarkdown(params: {
   bytes: Buffer;

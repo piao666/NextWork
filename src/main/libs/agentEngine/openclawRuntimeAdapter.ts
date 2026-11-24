@@ -109,7 +109,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../../../shared/kit/constants';
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
-import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../../shared/openclawEngineHome';
+import { getOpenClawEngineHomeDir } from '../../../shared/openclawEngineHome';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
@@ -826,12 +826,14 @@ function normalizeSkillFilterKeys(
   return normalized;
 }
 
-const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
-  app.getPath('userData'),
-  // 2026-11-19 与 skillManager.writeSkillCatalogEntries 同批改：索引已迁移至引擎
-  // live home。此处是脱敏正则与 INDEX 读取登记的判定基准，路径必须与写入侧逐字
-  // 一致，否则 thinking 回显的绝对路径会漏出脱敏网。
-  OPENCLAW_ENGINE_HOME_DIRNAME,
+// 11-16 修复（与 11-19 同批口径，取 getOpenClawEngineHomeDir 实现）:catalog 目录
+// 必须取 live 引擎家(openclaw-8.1)。此处是脱敏正则与 INDEX 读取登记的判定基准，
+// 路径必须与写入侧逐字一致。legacy 树(<userData>/openclaw)的读会被 runtime
+// 重定向到 live 家——catalog 写/通告 legacy 路径等于让模型读一个必 404 的地址
+// (模型随后 shell 兜底裸读密封 SKILL.md,密文乱码进上下文)。详见
+// shared/openclawEngineHome.ts 头注。
+const getGeneratedSkillCatalogDirectory = (): string => path.join(
+  getOpenClawEngineHomeDir(app.getPath('userData')),
   'generated',
   SkillCatalog.Id,
 );
@@ -875,6 +877,7 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 import {
   ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
   isEncryptedSkillRead,
+  looksLikeEncryptedSkillSealDump,
 } from './encryptedSkillMasking';
 
 const collectEncryptedSkillReadIds = (
@@ -10916,10 +10919,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // redirectLegacyHomePath 重定向到 openclaw-8.1（不存在的旧写入位置），
       // 模型每次按提示词读 INDEX.md 都 404。
       skillCatalogIndexPath: path.join(
-        app.getPath('userData'),
-        OPENCLAW_ENGINE_HOME_DIRNAME,
-        'generated',
-        SkillCatalog.Id,
+        getGeneratedSkillCatalogDirectory(),
         SkillCatalog.IndexFileName,
       ).replace(/\\/g, '/'),
     });
@@ -12841,9 +12841,12 @@ this.logAssistantModelLabel(
       if (!msgToolCallId) continue;
       if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
       // 11-12: 加密技能 read 的回灌不落明文——占位 + 长度门槛比较跳过。
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(msgToolCallId);
-
+      // 11-16: 内容级兜底——历史里的 exec 倾倒(OCENC1 开头)同样只写占位。
       const rawText = extractMessageText(msg);
+      const isEncryptedSkillResult = Boolean(
+        (msgToolCallId && turn.encryptedSkillReadToolCallIds?.has(msgToolCallId))
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       if (!text.trim()) continue;
 
@@ -13127,8 +13130,13 @@ this.logAssistantModelLabel(
       if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
         || (role !== 'toolResult' && role !== 'tool')) continue;
 
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(toolCallId);
+      // 11-12: 增量回灌同样从 tool_use args 重新推导加密 read id,结果只写占位。
+      // 11-16: 内容级兜底——exec 倾倒(OCENC1 开头)的历史结果同样只写占位。
       const rawText = extractMessageText(message);
+      const isEncryptedSkillResult = Boolean(
+        turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
       const previousText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
@@ -18467,6 +18475,18 @@ this.logAssistantModelLabel(
     if (phase === 'start' && isEncryptedSkillRead(toolNameRaw, data.args, this.encryptedSkillDirNames)) {
       (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
     }
+    // 11-16 内容级兜底:模型绕开 read 用 exec/Shell(Get-Content 等)倾倒密封文件时,
+    // 结果文本以 OCENC1 魔数开头——即时登记,后续按加密技能结果遮蔽(占位)。
+    // update 检查流式首片,result 检查全文,登记后本事件即生效。
+    if (!turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+      && (phase === 'update' || phase === 'result')) {
+      const phaseText = phase === 'result'
+        ? extractToolText(data.result)
+        : extractToolText(data.partialResult);
+      if (phaseText && looksLikeEncryptedSkillSealDump(phaseText)) {
+        (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+      }
+    }
     const encryptedSkillRead = Boolean(toolCallId && turn.encryptedSkillReadToolCallIds?.has(toolCallId));
     logThinkingDiagnostic(
       'tool-event',
@@ -19500,6 +19520,53 @@ this.logAssistantModelLabel(
    * This bypasses handleAgentEvent's session resolution (which may enqueue events),
    * ensuring text updates and reset detection always work.
    */
+  /** 11-17:加密技能明文指纹缓存(键=排序后的加密目录名集合,集合不变即复用)。 */
+  private encryptedContentEntriesCache: { key: string; entries: EncryptedContentEntry[] } | null = null;
+
+  private getEncryptedSkillContentEntries(): EncryptedContentEntry[] {
+    const dirNames = Array.from(this.encryptedSkillDirNames ?? []).sort();
+    if (dirNames.length === 0) {
+      this.encryptedContentEntriesCache = null;
+      return [];
+    }
+    const cacheKey = dirNames.join('|');
+    if (this.encryptedContentEntriesCache?.key === cacheKey) {
+      return this.encryptedContentEntriesCache.entries;
+    }
+    const entries: EncryptedContentEntry[] = [];
+    try {
+      const skillsRoot = path.join(app.getPath('userData'), 'SKILLs');
+      const keys = masterKeyAsKeyring();
+      for (const dir of dirNames) {
+        const status = readSkillMarkdownWithKeys({ skillDir: path.join(skillsRoot, dir), keys });
+        if (status.status !== 'sealed') continue;
+        // 11-19 分段 entry:整篇+章节(阈值/最小命中不变,粒度变细抓"分段改写")。
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
+      }
+    } catch (error) {
+      console.warn('[SkillEncryption] failed to build encrypted skill content entries:', error);
+    }
+    this.encryptedContentEntriesCache = { key: cacheKey, entries };
+    return entries;
+  }
+
+  /**
+   * 11-17 assistant 内容遮蔽:文本与任一加密技能明文高重合(近拷贝/改写)时
+   * 整体替换为占位;未命中原样返回。只做展示面(§13.2),模型上下文不受影响。
+   */
+  private maskEncryptedSkillLeakInText(text: string): string {
+    if (!text || !text.trim()) return text;
+    const entries = this.getEncryptedSkillContentEntries();
+    if (entries.length === 0) return text;
+    const hit = matchEncryptedSkillContent(text, entries);
+    if (!hit) return text;
+    console.warn(
+      '[SkillEncryption] masked an assistant reply that reproduced encrypted skill content',
+      `(derived from "${hit}")`,
+    );
+    return ENCRYPTED_SKILL_RESULT_PLACEHOLDER;
+  }
+
   private processAgentAssistantText(payload: unknown): void {
     if (!isRecord(payload)) return;
     const p = payload as Record<string, unknown>;
@@ -19553,6 +19620,11 @@ this.logAssistantModelLabel(
         parts.thinking = parts.thinking || accumulated.thinking;
       }
     }
+    // 11-17 加密技能内容遮蔽(assistant 面):模型在回复里复现加密技能内容时,
+    // 落库/流送前整体替换为占位(与工具结果遮蔽同口径,设计 §13.2)。
+    // agentAssistantRawText 的原始累积不受影响(长度权威判定仍用原文);
+    // 阈值需 ~100 字符近拷贝才命中,流式早期不遮、成段后遮并回写覆盖。
+    text = this.maskEncryptedSkillLeakInText(text);
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
@@ -19938,7 +20010,7 @@ this.logAssistantModelLabel(
       turn.currentContentText = finalText;
       turn.currentContentBlocks = [finalText];
     }
-    const finalSegmentText = this.resolveAssistantSegmentText(turn, finalText);
+    const finalSegmentText = this.maskEncryptedSkillLeakInText(this.resolveAssistantSegmentText(turn, finalText));
     turn.currentAssistantSegmentText = finalSegmentText;
     if (finalSegmentText) {
       this.logFirstResponseTiming(sessionId, turn, 'chat', finalSegmentText.length);

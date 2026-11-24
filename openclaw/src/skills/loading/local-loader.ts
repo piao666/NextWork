@@ -71,6 +71,10 @@ function readSkillFileSync(params: {
     }
     const dirName = path.basename(path.dirname(params.filePath));
     try {
+      // 注意:此处**不**登记 served 指纹——loader 解密服务于目录/路由(明文不
+      // 由此进模型上下文),登记会把写锁在启动即拉响,误杀 skill-creator。登记
+      // 只发生在模型真正读到明文的两个点:read wrapper 的供给命中与就地解密
+      //(agent-tools.read.ts)。
       return { raw: decryptSkillFile({ bytes, dirName }), encrypted: true };
     } catch (error) {
       const reason = error instanceof SkillCryptoError ? error.kind : "failed";

@@ -153,6 +153,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
 import { KitStoreKey } from '../shared/kit/constants';
+import { KnowledgeAuditChangedEvent, KnowledgeAuditIpc } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import {
   getLibraryThumbnailFailureDetails,
@@ -243,9 +244,11 @@ import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShot
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { registerDocClassifyHandlers } from './ipcHandlers/docClassify';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
+import { registerKnowledgeAuditHandlers } from './ipcHandlers/knowledgeAudit';
 import { registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
@@ -263,6 +266,7 @@ import {
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers, registerSkillWorkshopHandlers } from './ipcHandlers/skills';
+import { registerTianwenHandlers } from './ipcHandlers/tianwen';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
@@ -405,6 +409,8 @@ import {
   isKnownPackageKimiK3ModelId,
   resolveAllEnabledProviderConfigs,
   resolveCurrentApiConfig,
+  resolveEmbeddingModelIdFromCatalog,
+  resolveKnowledgeAuditModelId,
   resolveRawApiConfig,
   type ServerModelMetadata,
   type ServerModelMetadataInput,
@@ -507,6 +513,10 @@ import {
 } from './libs/htmlShare/htmlShareSourceKey';
 import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
+import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
+import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
+import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
+import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
@@ -644,6 +654,9 @@ import {
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
+import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
+import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
+import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
@@ -3167,6 +3180,8 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
 const getCurrentOwnerUser = (): Record<string, unknown> | null => {
   try {
     const store = getStore();
+    const tokens = store.get<{ accessToken?: string }>('auth_tokens');
+    if (!tokens?.accessToken?.trim()) return null;
     const authUser = store.get<Record<string, unknown>>(AUTH_USER_STORE_KEY) ?? null;
     if (authUser) return authUser;
     // 旧登录通道（多企业短信登录）只往 kv 的 user_config.userInfo 写登录态、不写
@@ -5652,6 +5667,7 @@ const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
       getStore,
+      getAccountOwnerKey: getCurrentOwnerAccountKey,
       syncOpenClawConfig,
       // Persisted bridge secret: it reaches the engine as
       // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
@@ -7431,11 +7447,45 @@ if (!gotTheLock) {
   });
 
   // IPC 处理程序
+  const tianwenAutoConnector = createTianwenAutoConnector({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    syncOpenClawConfig,
+  });
+
+  const syncTianwenAfterAccountChange = (previousOwnerKey: string): void => {
+    const nextOwnerKey = getCurrentOwnerAccountKey();
+    if (previousOwnerKey === nextOwnerKey) return;
+
+    try {
+      const previousConfig = getTianwenConfig(getStore(), previousOwnerKey);
+      const nextConfig = getTianwenConfig(getStore(), nextOwnerKey);
+      const tianwenWasOrIsConnected = Boolean(
+        (previousConfig?.apiKey && previousConfig.kbId)
+        || (nextConfig?.apiKey && nextConfig.kbId),
+      );
+      if (!tianwenWasOrIsConnected) return;
+
+      void syncOpenClawConfig({
+        reason: 'tianwen:account-changed',
+        restartGatewayIfRunning: true,
+        expectedImpact: OpenClawConfigImpact.Restart,
+      }).catch((error: unknown) => {
+        console.warn('[Tianwen] failed to sync OpenClaw config after account change:', error);
+      });
+    } catch (error) {
+      console.warn('[Tianwen] failed to reconcile config after account change:', error);
+    }
+  };
+
   ipcMain.handle('store:get', (_event, key) => {
     return getStore().get(key);
   });
 
   ipcMain.handle('store:set', async (_event, key, value) => {
+    const previousOwnerKey = key === AUTH_USER_STORE_KEY
+      ? getCurrentOwnerAccountKey()
+      : null;
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
@@ -7448,6 +7498,12 @@ if (!gotTheLock) {
       ? getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config')
       : undefined;
     getStore().set(key, value);
+    if (previousOwnerKey) {
+      syncTianwenAfterAccountChange(previousOwnerKey);
+    }
+    if (key === AUTH_USER_STORE_KEY || key === 'auth_tokens') {
+      tianwenAutoConnector.schedule(`store:${key}`);
+    }
     if (key === 'app_config') {
       const nextAppConfig = value as AppConfigSettings | undefined;
       const previousNotificationSettings = normalizeNotificationSettings(
@@ -7902,6 +7958,7 @@ if (!gotTheLock) {
    */
   const saveAuthTokens = (accessToken: string, refreshToken: string) => {
     getStore().set('auth_tokens', { accessToken, refreshToken });
+    tianwenAutoConnector.schedule('auth:tokens-saved');
   };
 
   const clearAuthTokens = () => {
@@ -7919,7 +7976,10 @@ if (!gotTheLock) {
 
   const saveAuthUser = (user: Record<string, unknown>) => {
     try {
+      const previousOwnerKey = getCurrentOwnerAccountKey();
       getStore().set(AUTH_USER_STORE_KEY, user);
+      syncTianwenAfterAccountChange(previousOwnerKey);
+      tianwenAutoConnector.schedule('auth:user-saved');
     } catch (error) {
       console.warn('[Auth] failed to save auth user for attribution:', error);
     }
@@ -8097,6 +8157,9 @@ if (!gotTheLock) {
     // 坑：这个回调只在刷新被判为 TerminalFailure 时才触发。若把更多状态码留作
     // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
     // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
+    //
+    // 修好刷新路径后，TerminalFailure 只会在凭证**真的**失效时出现（刷新令牌
+    // 无效/过期、企业成员被移出），所以这里直接清除是正确的，不需要再探活兜底。
     onTerminalFailure: () => {
       clearLocalAuthSession({
         reason: AuthSessionChangeReason.RefreshRejected,
@@ -8129,9 +8192,43 @@ if (!gotTheLock) {
     authSessionManager.fetchWithAuth(url, options);
 
   // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
-  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys(与 /api/library
-  // 同一套 TokenAuthenticator)。失败静默退化,永不阻塞明文技能。
-  setDistributionKeysAuthProvider(fetchWithAuth);
+  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys。失败静默退化,
+  // 永不阻塞明文技能。
+  // ⚠️ 2026-11-16 根因勘误:此前这里把 404 归咎于 Electron net.fetch 的代理/路由
+  // 怪癖——错。404 是**真 404**:skillDistributionKeys 当时用 getNextclawAdminBaseUrl
+  // (zs-admin)拼 URL,而接口部署在 nextclaw-server(getAppBackendBaseUrl,与
+  // /api/skills/list 同服务;curl 实测 zs-admin 404 / nextclaw-server 200+keys)。
+  // URL 已在 skillDistributionKeys.ts 修正;Node https 传输保留——与技能市场
+  // fetchCustomMarketplace 同姿势,实测可用。
+  setDistributionKeysAuthProvider((url: string) => new Promise<Response>((resolve, reject) => {
+    import('https').then(https => {
+      const headers: Record<string, string> = {
+        // 某些网关/WAF 会拒绝无 User-Agent 的请求(返回 404/403);curl/浏览器自带 UA,
+        // Node https.get 不带——加上以对齐 curl 行为。
+        'User-Agent': 'NextWork-Client/1.1.1',
+        'Accept': 'application/json',
+      };
+      const token = getAuthTokens()?.accessToken?.trim();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const req = https.get(url, { timeout: 10000, headers }, (res) => {
+        // Response 转 Web Response 供 skillDistributionKeys 统一消费。
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks);
+          resolve(new Response(body, {
+            status: res.statusCode ?? 500,
+            headers: { 'Content-Type': res.headers['content-type'] ?? 'application/json' },
+          }));
+        });
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+    }).catch(reject);
+  }));
 
   getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
     fetchWithAuth,
@@ -12606,6 +12703,46 @@ if (!gotTheLock) {
   });
 
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
+
+  // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  registerTianwenHandlers({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    connectCurrentUser: tianwenAutoConnector.connectCurrentUser,
+    getDownloadsPath: () => app.getPath('downloads'),
+    syncOpenClawConfig,
+  });
+  tianwenAutoConnector.schedule('startup-session-restore');
+
+  // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
+  const docClassifyService = registerDocClassifyHandlers({
+    getStore: () => getStore(),
+    // 统一模型链路：与聊天、冲突检测同一条 token 代理 + 服务端清单，向量模型单独解析。
+    resolveModelLink: {
+      getProxyPort: getOpenClawTokenProxyPort,
+      resolveChatModelId: (preferred) => resolveKnowledgeAuditModelId(preferred),
+      resolveEmbedModelId: resolveEmbeddingModelIdFromCatalog,
+    },
+    // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
+    // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
+    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id),
+  });
+
+  // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）
+  // 协调器依赖 SQLite，实际创建推迟到 initApp 的 initStore() 之后
+  // （模块顶层只有惰性 getter，对齐 registerTianwenHandlers 的 getStore 模式）。
+  const emitKnowledgeAuditChanged = (payload: KnowledgeAuditChangedEvent): void => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(KnowledgeAuditIpc.Changed, payload);
+    }
+  };
+  let knowledgeAuditCoordinator: KnowledgeAuditCoordinator | null = null;
+  let knowledgeAuditStore: KnowledgeAuditStore | null = null;
+  registerKnowledgeAuditHandlers({
+    getCoordinator: () => knowledgeAuditCoordinator,
+    getAuditStore: () => knowledgeAuditStore,
+    getOwnerScope: getCurrentOwnerAccountKey,
+  });
 
   registerDshHandlers({
     getStore: () => getStore(),
@@ -20009,6 +20146,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     getOpenClawEngineManager().removeListener('status', notifyServerModelSyncReady);
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
+    docClassifyService.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
@@ -20580,6 +20718,110 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
     );
+    // 入云审计模型裁决/提取的模型解析（开发方案 §3 client_orchestrated：复用
+    // NextWork 已配置模型，内容只发给模型服务，不发给天问）：
+    // 1) 计费套餐本地 token 代理 + 服务端清单里的文本模型（对齐 classify 的
+    //    "路由基础设施不跟 agent 模型漂移"纪律；env KNOWLEDGE_AUDIT_JUDGE_MODEL /
+    //    KNOWLEDGE_AUDIT_EXTRACT_MODEL 可覆盖，覆盖值直接交给代理，不校验清单）；
+    //    默认首选 `deepseek-v4.1-flash` 的同族模型，清单里没有时按聊天 auto 模式的
+    //    实时候选链（fast/default 档在前，其次 strong）自动选一个还在清单里的模型，
+    //    避免模型列表变更后整条链路静默降级；
+    // 2) 退回用户/企业自配 provider（enabled + apiKey），用其真实配置的模型；
+    // 3) 都没有 → null（协调器降级纯规则）。
+    const resolveKnowledgeAuditAutoCandidates = (): string[] => {
+      const available = getAutoFailoverAvailableModelIds();
+      if (!available || available.size === 0) return [];
+      // 复用聊天 auto 的候选链：与 resolveCoworkRunModelRef/failover 同一份实时清单过滤，
+      // 跳过能力证伪的模型（resolveNextAutoFailoverModel 内部已处理）。
+      const candidates = [
+        resolveNextAutoFailoverModel({ tier: 'default', triedModels: [], availableModelIds: available }),
+        resolveNextAutoFailoverModel({ tier: 'strong', triedModels: [], availableModelIds: available }),
+      ];
+      return candidates.filter((id): id is string => Boolean(id));
+    };
+    const getKnowledgeAuditModelConfig = ():
+      | { baseUrl: string; apiKey: string; model: string }
+      | null => {
+      const overrideModel = (
+        process.env.KNOWLEDGE_AUDIT_JUDGE_MODEL
+        || process.env.KNOWLEDGE_AUDIT_EXTRACT_MODEL
+        || ''
+      ).trim();
+      const proxyPort = getOpenClawTokenProxyPort();
+      if (proxyPort) {
+        // 服务端清单里挑一个文本模型；硬编码首选不在清单时按聊天 auto 候选链兜底，
+        // 避免整条模型链路静默降级为纯规则。
+        const model = overrideModel
+          || resolveKnowledgeAuditModelId('deepseek-v4.1-flash', resolveKnowledgeAuditAutoCandidates());
+        if (model) {
+          // token 代理自动注入鉴权，无需 apiKey。
+          return { baseUrl: `http://127.0.0.1:${proxyPort}/v1`, apiKey: '', model };
+        }
+      }
+      try {
+        type ProviderConfigLike = { enabled?: boolean; apiKey?: string; baseUrl?: string; models?: Array<{ id: string }> };
+        const appConfig = getStore().get<{ providers?: Record<string, ProviderConfigLike>; api?: { key?: string; baseUrl?: string }; model?: { defaultModel?: string } }>('app_config');
+        for (const provider of Object.values(appConfig?.providers ?? {})) {
+          if (provider?.enabled && provider.apiKey && provider.baseUrl) {
+            const model = overrideModel
+              || provider.models?.[0]?.id
+              || appConfig?.model?.defaultModel
+              || '';
+            if (model) return { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+          }
+        }
+        if (appConfig?.api?.key && appConfig.api.baseUrl) {
+          const model = overrideModel || appConfig.model?.defaultModel || '';
+          if (model) return { baseUrl: appConfig.api.baseUrl, apiKey: appConfig.api.key, model };
+        }
+      } catch (error) {
+        console.warn('[KnowledgeAudit] Model config resolution failed', error);
+      }
+      return null;
+    };
+    // 入云前本地知识审计：store 就绪后创建协调器并恢复重启前的任务
+    // （开发方案 §12.2：pending～comparing 从安全步骤重跑）。
+    knowledgeAuditStore = new KnowledgeAuditStore(store.getDatabase());
+    knowledgeAuditCoordinator = new KnowledgeAuditCoordinator({
+      store: knowledgeAuditStore,
+      localKnowledge: docClassifyService,
+      getOwnerScope: getCurrentOwnerAccountKey,
+      getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
+      uploadFileToKb,
+      // 覆盖重传：新内容上传成功后删除天问端旧版本（失败仅告警，不回滚）。
+      deleteFileFromKb: deleteKbDocument,
+      // 外部上传收编：按文件名找云端现存旧版并下载算哈希，建立“云端已有旧版”绑定。
+      listKbDocuments,
+      downloadKbDocument,
+      notifyChanged: emitKnowledgeAuditChanged,
+      // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
+      // client 返回 null，协调器自动降级纯规则（§18）。
+      modelClient: new KnowledgeAuditModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+      // 模型结构化提取（§5.2/§14.2，默认提取器）：同一模型配置；不可用时
+      // 提取器自动降级规则，extractionMode 如实标注。
+      extractionModelClient: new KnowledgeExtractionModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+    });
+    void knowledgeAuditCoordinator
+      .resumePendingJobs()
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);

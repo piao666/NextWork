@@ -81,7 +81,7 @@ export function parseInWorker(filePath: string, signal: AbortSignal): Promise<Pa
       logFailure(ParserFailure.Runtime, error);
       finish(new DistillationError(DistillationErrorCode.ParseFailed));
     });
-    worker.once('exit', (exitCode, exitSignal) => {
+    worker.once('close', (exitCode, exitSignal) => {
       if (settled) return;
       if (exitCode !== 0 || exitSignal || !outcome) {
         const error = new DistillationError(DistillationErrorCode.ParseFailed);
