@@ -1558,6 +1558,13 @@ type ActiveTurn = {
    * 见 coworkTurnRecovery.resolveTurnRetryPlan 的 geometry-budget 分支。
    */
   turnGeometryRetryAttempts?: number;
+  /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
+   * metadata.skillRouteNotice 供渲染层在产出文件下方画小灰字提示。
+   * null/undefined = 本轮无覆盖。
+   */
+  skillRouteNotice?: SkillOverrideNotice | null;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
   /**
@@ -10904,6 +10911,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       });
       turnSkillIds = arbitration.finalSkillIds;
       skillOverrideNotice = arbitration.notice;
+      // 挂到 ActiveTurn：最终 assistant 消息落库时带进 metadata（渲染层在产出
+      // 文件下方画小灰字提示，2026-11-24 用户拍板）。注意此时 turn 已在
+      // activeTurns 里（路由 await 点晚于登记），按 sessionId 取回写。
+      const activeTurnForNotice = this.activeTurns.get(sessionId);
+      if (activeTurnForNotice) activeTurnForNotice.skillRouteNotice = skillOverrideNotice;
       // 与 routing completed 同款观测口径：复测时用四件套（named/routed/final/notice）。
       console.log(
         '[SkillRouter] named skill arbitration.',
@@ -11103,6 +11115,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // head 是不同的目标）。路由本身不读这个字段，见 ActiveTurn 上的注释。
       routingDimension: classifyDimension ?? undefined,
       knownRunIds: new Set([runId]),
+      // 2026-11-24 点名技能仲裁：runTurn 末段（路由 await 处）写入；最终消息
+      // 落库时由 buildFinalAssistantMetadata 读取转成 metadata。
+      skillRouteNotice: null,
       assistantMessageId: null,
       committedAssistantText: '',
       lastCommittedAssistantMessageId: null,
@@ -17939,6 +17954,13 @@ this.logAssistantModelLabel(
       isStreaming: false,
       isFinal: true,
       ...(model ? { model } : {}),
+      // 2026-11-24 点名技能仲裁：路由赢过点名时随最终消息下发（渲染层在产出
+      // 文件下方画小灰字提示）。turn 已结束/缺失时取不到就静默省略——这是
+      // 增强展示，不是关键路径，绝不能让它抛错挡住正常落库。
+      ...(() => {
+        const notice = this.activeTurns.get(sessionId)?.skillRouteNotice ?? null;
+        return notice ? { skillRouteNotice: notice } : {};
+      })(),
     };
   }
 
@@ -20258,6 +20280,9 @@ this.logAssistantModelLabel(
           isStreaming: false,
           isFinal: true,
           ...(finalTurnModel ? { model: finalTurnModel } : {}),
+          // 2026-11-24 点名技能仲裁：路由赢过点名时随最终消息下发（渲染层在产出
+          // 文件下方画小灰字提示）。此处 turn 仍在作用域，直接读最可靠。
+          ...(turn.skillRouteNotice ? { skillRouteNotice: turn.skillRouteNotice } : {}),
         };
         console.debug(
           '[OpenClawRuntime] persisting assistant segment at chat.final',

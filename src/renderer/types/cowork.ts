@@ -116,6 +116,16 @@ export interface CoworkMessageMetadata {
   /** 本轮被自愈重驱作废的正文（同 main 端 CoworkMessageMetadata 同名字段）。 */
   supersededByRecovery?: boolean;
   skillIds?: string[];
+  /**
+   * 2026-11-24 文字点名技能仲裁：路由赢过用户点名时随最终 assistant 消息下发，
+   * 渲染层在产出文件下方画小灰字「说明一下路由：…没用上」。同 main 端同名字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
   skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];

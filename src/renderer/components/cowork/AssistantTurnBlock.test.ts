@@ -400,6 +400,59 @@ test('error-bearing system messages render the error style even when they carry 
   }
 });
 
+// 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方 + B 版通俗文案」）：
+// 路由赢过点名时，最终 assistant 消息带 metadata.skillRouteNotice，在产物卡片
+// 容器（space-y-2 pt-1）内部最末渲染一行小灰字（text-xs text-muted）；无 notice
+// 的轮次不渲染。提示行不依赖复制按钮开关（showCopyButtons）。
+test('skill route notice renders as a small muted line under the artifacts', () => {
+  const notice = {
+    namedSkillId: 'pptx',
+    routedSkillId: 'article-writer',
+    namedDisplayName: 'pptx',
+    routedDisplayName: 'article-writer',
+  };
+  const finalAssistant: CoworkMessage = {
+    id: 'assistant-final',
+    type: 'assistant',
+    content: '已生成 Markdown 模板。',
+    timestamp: 1,
+    metadata: { isFinal: true, skillRouteNotice: notice },
+  };
+  const mkTurn = (metadata: Record<string, unknown>): ConversationTurn => ({
+    id: `turn-${JSON.stringify(metadata).slice(0, 24)}`,
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      // 无 notice 的对照轮必须整体重建 metadata（不能 spread finalAssistant.metadata，
+      // 否则 skillRouteNotice 跟着带过去，对照组假阳性）。
+      message: {
+        ...finalAssistant,
+        metadata: {
+          isFinal: true,
+          ...metadata,
+        } as never,
+      },
+    }],
+  });
+
+  const expectedHint = i18nService.t('skillRouteNoticeHint')
+    .replace('{routed}', 'article-writer')
+    .replace('{named}', 'pptx');
+
+  // 不传 showCopyButtons：提示行必须照常出现（不跟复制按钮走）。
+  const withNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({ skillRouteNotice: notice }),
+  }));
+  expect(withNotice).toContain(expectedHint);
+  expect(withNotice).toContain('text-xs');
+  expect(withNotice).toContain('text-muted');
+
+  const withoutNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({}),
+  }));
+  expect(withoutNotice).not.toContain(expectedHint);
+});
+
 // 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning
 // 接管、suppressedMessageIds 覆盖它）→ 对话流里一个字符都不落。
 test('suppressed error messages render nothing in the flow when taken over by the warning bar', () => {

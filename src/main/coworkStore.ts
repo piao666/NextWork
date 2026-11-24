@@ -671,6 +671,17 @@ export interface CoworkMessageMetadata {
   isCommentary?: boolean;
   skillIds?: string[];
   /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 用户点名时随最终 assistant 消息下发，渲染层据此在产出文件下方画小灰字提示
+   * 「说明一下路由：…没用上」。普通轮次无此字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
+  /**
    * 本轮被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验/裸 SVG 等
    * 「引擎报正常、客户端判不合格」的重驱会在同一轮追加新的思考 + 正文 + 卡片，
    * 旧正文与它 embed 的卡片由此标记退出正文区，只在可折叠过程区里留痕。
