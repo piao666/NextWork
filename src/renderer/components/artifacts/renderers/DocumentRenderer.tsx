@@ -97,7 +97,6 @@ function useFileContent(
 
 // --- Docx Sub-Renderer (docx-preview, high-fidelity rendering) ---
 
-const DOCX_BASE_WIDTH = 794; // A4 width in px at 96dpi
 // 大文档闸见 documentFileContent.OFFICE_DOC_AUTO_RENDER_MAX_BYTES（2026-11-23）。
 
 const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
@@ -107,18 +106,8 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   const [error, setError] = useState<string | null>(null);
   const [rendered, setRendered] = useState(false);
   const [pageCount, setPageCount] = useState(0);
-  const { zoomFactor, zoomIn, zoomOut, resetZoom, handleWheelZoom } = useOfficePreviewZoom();
-  const zoomControls = useMemo<OfficePreviewZoomControlsConfig | null>(() => {
-    if (!rendered || pageCount <= 0) return null;
-    return {
-      zoomFactor,
-      onZoomOut: zoomOut,
-      onZoomIn: zoomIn,
-      onResetZoom: resetZoom,
-    };
-  }, [pageCount, rendered, resetZoom, zoomFactor, zoomIn, zoomOut]);
-
-  useRegisterOfficePreviewZoomControls(zoomControls);
+  // 懒加载控制器：卸载/换文件时断开 IntersectionObserver。
+  const lazyDocxControllerRef = useRef<{ dispose: () => void } | null>(null);
 
   useEffect(() => {
     if (loadError) { setError(loadError); return; }
@@ -149,27 +138,30 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           renderEndnotes: true,
         };
 
-        // 大文档（>8MB）直接走懒加载（2026-11-23 拍板：预览模块不弹确认卡）；
-        // 普通文档仍走一次性 renderAsync。
-        let wordDocument: unknown;
+        // 大文档（>8MB）走懒加载（2026-11-23 拍板：预览模块不弹确认卡）。
+        // 2026-11-24：不再自动 renderAll 全量补块（150 块实测 38–142 秒，
+        // effect 重跑还会并发叠加）；只按视口懒加载，页数不显示。
         if (data.byteLength > OFFICE_DOC_AUTO_RENDER_MAX_BYTES) {
           docDiagEvent('docx-subrender lazy-render chosen', { bytes: data.byteLength });
           const { renderDocxLazy } = await import('./office/word/docxLazyRender');
           if (cancelled) return;
-          const result = await renderDocxLazy(data, container, renderOptions);
-          wordDocument = result.wordDocument;
-          const completeStage = docDiagStart('docx-subrender lazy-render-all');
-          await result.controller.renderAll();
-          completeStage.end();
-        } else {
-          const importStage = docDiagStart('docx-subrender import-lib');
-          const { renderAsync } = await import('docx-preview');
-          importStage.end();
+          const result = await renderDocxLazy(data, container, renderOptions, {
+            shouldAbort: () => cancelled,
+          });
           if (cancelled) return;
-          const renderStage = docDiagStart('docx-subrender renderAsync', data.byteLength);
-          wordDocument = await renderAsync(data, container, undefined, renderOptions);
-          renderStage.end();
+          lazyDocxControllerRef.current = result.controller;
+          setRendered(true);
+          diag.end({ mode: 'lazy', chunks: result.totalChunks });
+          return;
         }
+
+        const importStage = docDiagStart('docx-subrender import-lib');
+        const { renderAsync } = await import('docx-preview');
+        importStage.end();
+        if (cancelled) return;
+        const renderStage = docDiagStart('docx-subrender renderAsync', data.byteLength);
+        const wordDocument: unknown = await renderAsync(data, container, undefined, renderOptions);
+        renderStage.end();
         if (cancelled) return;
 
         const layoutStage = docDiagStart('docx-subrender layout-wait');
@@ -195,28 +187,13 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
     };
 
     render();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      lazyDocxControllerRef.current?.dispose();
+      lazyDocxControllerRef.current = null;
+    };
   }, [data, loadError]);
 
-  // Adaptive zoom based on container width
-  useEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (!wrapper || !rendered) return;
-
-    const updateZoom = () => {
-      const containerWidth = wrapper.clientWidth - 48; // account for document gutter
-      const fitScale = containerWidth < DOCX_BASE_WIDTH ? containerWidth / DOCX_BASE_WIDTH : 1;
-      if (containerRef.current) {
-        containerRef.current.style.zoom = String(fitScale * zoomFactor);
-      }
-    };
-
-    const ro = new ResizeObserver(updateZoom);
-    ro.observe(wrapper);
-    updateZoom();
-
-    return () => ro.disconnect();
-  }, [rendered, zoomFactor]);
 
   if (error) {
     return (
@@ -243,7 +220,7 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           <span>{pageCount} {t('artifactPdfPageCount')}</span>
         </div>
       )}
-      <div ref={wrapperRef} className="flex-1 overflow-auto" onWheel={handleWheelZoom}>
+      <div ref={wrapperRef} className="flex-1 overflow-auto">
         <div ref={containerRef} className="docx-container" />
       </div>
       <style>{`
@@ -275,7 +252,6 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           border-radius: 2px;
           box-sizing: border-box;
           font-family: initial !important;
-          font-size: initial !important;
           line-height: normal !important;
           letter-spacing: normal !important;
         }

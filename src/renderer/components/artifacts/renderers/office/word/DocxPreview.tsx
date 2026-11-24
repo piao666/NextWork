@@ -1,17 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
 import { OFFICE_DOC_AUTO_RENDER_MAX_BYTES, useFileContent } from '../../documentFileContent';
 import { docDiagEvent, docDiagStart } from '../docDiag';
-import { type OfficePreviewZoomControlsConfig, useRegisterOfficePreviewZoomControls } from '../common/OfficePreviewActionsContext';
-import { useOfficePreviewZoom } from '../common/OfficeZoomControls';
 import { getDocxExpectedPageCount, repaginateDocx, waitForDocxLayout } from './docxPagination';
 
 const t = (key: string) => i18nService.t(key);
 
-const DOCX_BASE_WIDTH = 794; // A4 width in px at 96dpi
 // 大文档闸见 documentFileContent.OFFICE_DOC_AUTO_RENDER_MAX_BYTES。
 const DOCX_AUTO_RENDER_MAX_BYTES = OFFICE_DOC_AUTO_RENDER_MAX_BYTES;
 
@@ -26,18 +23,6 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   // 懒加载控制器：卸载时必须断开 IntersectionObserver。
   const lazyControllerRef = useRef<{ dispose: () => void } | null>(null);
   useEffect(() => () => { lazyControllerRef.current?.dispose(); lazyControllerRef.current = null; }, []);
-  const { zoomFactor, zoomIn, zoomOut, resetZoom, handleWheelZoom } = useOfficePreviewZoom();
-  const zoomControls = useMemo<OfficePreviewZoomControlsConfig | null>(() => {
-    if (!rendered || pageCount <= 0) return null;
-    return {
-      zoomFactor,
-      onZoomOut: zoomOut,
-      onZoomIn: zoomIn,
-      onResetZoom: resetZoom,
-    };
-  }, [pageCount, rendered, resetZoom, zoomFactor, zoomIn, zoomOut]);
-
-  useRegisterOfficePreviewZoomControls(zoomControls);
 
   useEffect(() => {
     if (loadError) { setError(loadError); return; }
@@ -68,34 +53,39 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           renderEndnotes: true,
         };
 
-        // 大文档（>8MB）直接走懒加载（2026-11-23 拍板：预览模块不弹确认卡，
-        // 用户要看就直接看）：只渲视口附近的块，滚到哪渲到哪，界面全程可交互；
-        // 普通文档仍走一次性 renderAsync。渲染完 controller.renderAll() 补齐剩余
-        // 块（repaginateDocx 需要完整 DOM 算总页数；块间有帧让步，不会冻结）。
-        const renderConfirmedLarge = data.byteLength > DOCX_AUTO_RENDER_MAX_BYTES;
-        let wordDocument: unknown;
-        if (renderConfirmedLarge) {
+        // 大文档（>8MB）走懒加载（2026-11-23 拍板：预览模块不弹确认卡）：
+        // 只渲视口附近的块，滚到哪渲到哪。2026-11-24 再修正：此前点开就
+        // controller.renderAll() 全量补块只为算总页数，实测 150 块耗时
+        // 38–142 秒（且 effect 重跑会让多个 renderAll 并发叠加），等于换了
+        // 姿势的卡死。现在大文档**不再自动全量渲染**，总页数也不强求
+        //（repaginate 需要完整 DOM）；普通文档（≤8MB）仍走一次性 renderAsync。
+        const useLazyRender = data.byteLength > DOCX_AUTO_RENDER_MAX_BYTES;
+        if (useLazyRender) {
           docDiagEvent('docx-preview lazy-render chosen', { bytes: data.byteLength });
           const { renderDocxLazy } = await import('./docxLazyRender');
           if (cancelled) return;
-          const result = await renderDocxLazy(data, container, renderOptions);
-          wordDocument = result.wordDocument;
+          const result = await renderDocxLazy(data, container, renderOptions, {
+            shouldAbort: () => cancelled,
+          });
+          if (cancelled) return;
           lazyControllerRef.current = result.controller;
-          const completeStage = docDiagStart('docx-preview lazy-render-all');
-          await result.controller.renderAll();
-          completeStage.end();
-          // 打开即第一页（2026-11-23 拍板）：占位/补块过程中容器可能被滚离顶部。
+          // 打开即第一页：占位挂载后把容器滚回顶部。
           const scrollParent = wrapperRef.current;
           if (scrollParent) scrollParent.scrollTop = 0;
-        } else {
-          const importStage = docDiagStart('docx-preview import-lib');
-          const { renderAsync } = await import('docx-preview');
-          importStage.end();
-          if (cancelled) return;
-          const renderStage = docDiagStart('docx-preview renderAsync', data.byteLength);
-          wordDocument = await renderAsync(data, container, undefined, renderOptions);
-          renderStage.end();
+          // 懒加载路径不做 repaginate（DOM 未完整）：首屏有内容即可，
+          // 页数等用户滚到底/后续补块时再不显示。
+          setRendered(true);
+          diag.end({ mode: 'lazy', chunks: result.totalChunks });
+          return;
         }
+
+        const importStage = docDiagStart('docx-preview import-lib');
+        const { renderAsync } = await import('docx-preview');
+        importStage.end();
+        if (cancelled) return;
+        const renderStage = docDiagStart('docx-preview renderAsync', data.byteLength);
+        const wordDocument: unknown = await renderAsync(data, container, undefined, renderOptions);
+        renderStage.end();
         if (cancelled) return;
 
         const layoutStage = docDiagStart('docx-preview layout-wait');
@@ -121,28 +111,13 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
     };
 
     render();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      lazyControllerRef.current?.dispose();
+      lazyControllerRef.current = null;
+    };
   }, [data, loadError]);
 
-  // Adaptive zoom based on container width
-  useEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (!wrapper || !rendered) return;
-
-    const updateZoom = () => {
-      const containerWidth = wrapper.clientWidth - 48; // account for document gutter
-      const fitScale = containerWidth < DOCX_BASE_WIDTH ? containerWidth / DOCX_BASE_WIDTH : 1;
-      if (containerRef.current) {
-        containerRef.current.style.zoom = String(fitScale * zoomFactor);
-      }
-    };
-
-    const ro = new ResizeObserver(updateZoom);
-    ro.observe(wrapper);
-    updateZoom();
-
-    return () => ro.disconnect();
-  }, [rendered, zoomFactor]);
 
   if (error) {
     return (
@@ -167,7 +142,7 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           <span>{pageCount} {t('artifactPdfPageCount')}</span>
         </div>
       )}
-      <div ref={wrapperRef} className="flex-1 overflow-auto" onWheel={handleWheelZoom}>
+      <div ref={wrapperRef} className="flex-1 overflow-auto">
         <div ref={containerRef} className="docx-container" />
       </div>
       <style>{`
@@ -201,7 +176,6 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           border-radius: 2px;
           box-sizing: border-box;
           font-family: initial !important;
-          font-size: initial !important;
           line-height: normal !important;
           letter-spacing: normal !important;
           /* 2026-11-23：页内边距与行高 —— 之前正文贴边、无行距，没法阅读。

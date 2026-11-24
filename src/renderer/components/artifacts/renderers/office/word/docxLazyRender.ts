@@ -83,16 +83,26 @@ export interface LazyDocxController {
   dispose: () => void;
 }
 
-export interface RenderDocxLazyResult extends LazyDocxRenderResult {
+export interface RenderDocxLazyResult extends LazyDocxLazyMeta {
   controller: LazyDocxController;
+}
+
+export interface LazyDocxLazyMeta extends LazyDocxRenderResult {}
+
+export interface RenderDocxLazyOptions {
+  onChunk?: (mounted: number, total: number) => void;
+  /** 宿主取消（effect 重跑/卸载）：渲染循环每次迭代都检查，命中即停。 */
+  shouldAbort?: () => boolean;
 }
 
 export async function renderDocxLazy(
   data: ArrayBuffer,
   container: HTMLElement,
   options: Record<string, unknown>,
-  onChunk?: (mounted: number, total: number) => void,
+  lazyOptions: RenderDocxLazyOptions = {},
 ): Promise<RenderDocxLazyResult> {
+  const { onChunk, shouldAbort } = lazyOptions;
+  const aborted = (): boolean => disposed || Boolean(shouldAbort?.());
   const parseStage = docDiagStart('docx-lazy parse', data.byteLength);
   const wordDocument = await parseAsync(data, options);
   const allChildren = resolveBodyChildren(wordDocument);
@@ -108,6 +118,12 @@ export async function renderDocxLazy(
   docDiagEvent('docx-lazy plan', { elements: total, chunks: totalChunks });
 
   const startedAt = performance.now();
+  // 共享样式宿主：renderDocument 每次都会清空 styleContainer 再重写，
+  // 共享同一个 div 即可保证后续块的页也有样式（2026-11-24：此前每块把
+  // 样式渲进临时容器又随临时容器丢弃，第 2 块起样式丢失）。
+  const styleHost = container.ownerDocument.createElement('div');
+  styleHost.className = 'docx-lazy-style-host';
+  container.appendChild(styleHost);
   const body = (wordDocument as { documentPart: { body: BodyLike } }).documentPart.body;
   const entries: ChunkEntry[] = [];
   const measuredHeights: number[] = [];
@@ -152,11 +168,11 @@ export async function renderDocxLazy(
   };
 
   const renderChunk = async (entry: ChunkEntry): Promise<void> => {
-    if (entry.rendered || disposed) return;
+    if (entry.rendered || aborted()) return;
     // 先占位防重复入队，等滚动停稳再渲（拖动中不渲）。
     entry.rendered = true;
     await waitForScrollSettle();
-    if (disposed) return;
+    if (aborted()) return;
     const slice = allChildren.slice(
       entry.index * DOCX_LAZY_CHUNK_SIZE,
       (entry.index + 1) * DOCX_LAZY_CHUNK_SIZE,
@@ -165,7 +181,7 @@ export async function renderDocxLazy(
     body.children = slice;
     try {
       const temp = container.ownerDocument.createElement('div');
-      await renderDocument(wordDocument, temp, undefined, options);
+      await renderDocument(wordDocument, temp, styleHost, options);
       // 用真实渲染结果替换占位（页元素自包含；样式重复输出留在 temp，不搬）。
       const pages = Array.from(temp.querySelectorAll(PAGE_SELECTOR));
       const frag = container.ownerDocument.createDocumentFragment();
@@ -185,7 +201,7 @@ export async function renderDocxLazy(
         if (!item.isIntersecting) continue;
         const index = Number((item.target as HTMLElement).dataset.chunkIndex);
         const entry = entries[index];
-        if (entry && !entry.rendered) {
+        if (entry && !entry.rendered && !aborted()) {
           void renderChunk(entry).then(() => {
             if (mountedCount === totalChunks) {
               const waiters = renderAllWaiters;
@@ -209,7 +225,7 @@ export async function renderDocxLazy(
      */
     renderAll: async () => {
       for (const entry of entries) {
-        if (disposed) return;
+        if (aborted()) return;
         if (!entry.rendered) {
           await renderChunk(entry);
           await yieldToUI();
