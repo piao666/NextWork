@@ -107,10 +107,25 @@ const FALLBACK_RESTART_MIN_INTERVAL_MS = 10 * 60 * 1000;
 const RATE_LIMIT_RETRY_BUFFER_MS = 2_000;
 const RATE_LIMIT_RETRY_MAX = 6;
 
+/**
+ * 2026-11-24 治本（诊断包 b8eab9f1 / accb3f5c，TWT 测试机）：网关侧 config.set
+ * 在 openclaw.json 文件锁竞争下要等锁 32~120s 才能给出定论（`file lock timeout`
+ * UNAVAILABLE），客户端 15s RPC 超时先到 → fallback 立刻布防 deferred restart →
+ * 300s 硬闸穿透活跃守卫，把跑了 5m04s、每几秒都有工具产出的健康轮整轮杀掉。
+ * 锁竞争是**暂态**：锁持有者（另一写者/慢盘）迟早释放，重启换进程既释放不了
+ * 别人的锁、还附带杀轮。所以 config.set 的超时/锁竞争形态先走「有界延迟重投」，
+ * 重投耗尽仍失败才降级 fallback 布防重启——重投闭包读的是最新盘上内容，成功
+ * 即收敛（Rpc/Applied），不存在 2026-11-10 那种限速吞单。
+ */
+const TRANSIENT_DELIVERY_RETRY_DELAY_MS = 30_000;
+const TRANSIENT_DELIVERY_RETRY_MAX = 10;
+
 let lastFallbackRestartAtMs = 0;
 const pendingStartupDeliveries = new Map<string | undefined, OpenClawConfigDeliveryInput>();
 let rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let rateLimitRetryAttempts = 0;
+let transientRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let transientRetryAttempts = 0;
 
 const scheduleRateLimitedRedelivery = (
   input: OpenClawConfigDeliveryInput,
@@ -156,6 +171,11 @@ export function __resetOpenClawConfigDeliveryStateForTests(): void {
     rateLimitRetryTimer = null;
   }
   rateLimitRetryAttempts = 0;
+  if (transientRetryTimer) {
+    clearTimeout(transientRetryTimer);
+    transientRetryTimer = null;
+  }
+  transientRetryAttempts = 0;
 }
 
 export async function flushPendingOpenClawConfigDelivery(
@@ -193,6 +213,54 @@ const isConfigValidationRejection = (error: unknown): boolean => {
 const isConfigTimeout = (error: unknown): boolean => {
   const message = error instanceof Error ? error.message : String(error);
   return /timeout|timed out/i.test(message);
+};
+
+/**
+ * 网关端 openclaw.json 锁竞争的定论判词（UNAVAILABLE: file lock timeout …
+ * code=file_lock_timeout）。与 diagnoseLockFailure 的正则同口径：客户端 15s
+ * RPC 超时之内能收到的网关明确答复就长这样；收到它 = 网关活着、只是拿不到锁。
+ */
+const isFileLockTimeoutError = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return /file[_ ]lock[_ ]timeout/i.test(message);
+};
+
+/**
+ * 把暂态失败（锁竞争 / 客户端超时）转成一次有界延迟重投而不是立刻布防重启。
+ * 返回 true = 已有重投在途或本次已排上（调用方据此返回 Fallback 但不布防）；
+ * 返回 false = 重投预算耗尽，调用方应按原语义走 fallback（限速逻辑照常生效）。
+ * 见 TRANSIENT_DELIVERY_RETRY_DELAY_MS 处的 2026-11-24 说明。
+ */
+const scheduleTransientRedelivery = (
+  input: OpenClawConfigDeliveryInput,
+  reason: string,
+): boolean => {
+  if (transientRetryTimer) {
+    // 已有重投在途：它触发时会读最新盘上内容，本次变更被同一投递覆盖。
+    console.log(`[ConfigDelivery] transient redelivery already in flight; latest change covered (reason=${reason})`);
+    return true;
+  }
+  if (transientRetryAttempts >= TRANSIENT_DELIVERY_RETRY_MAX) {
+    return false;
+  }
+  transientRetryAttempts += 1;
+  transientRetryTimer = setTimeout(() => {
+    transientRetryTimer = null;
+    void deliverOpenClawConfigToGateway(input).then((result) => {
+      // 重投成功即收敛，预算清零；仍暂态则再排（受同一 MAX 约束）。
+      if (result.mode === OpenClawConfigDeliveryMode.Rpc
+        || result.mode === OpenClawConfigDeliveryMode.Applied) {
+        transientRetryAttempts = 0;
+      }
+    });
+  }, TRANSIENT_DELIVERY_RETRY_DELAY_MS);
+  // 主进程常驻但别让测试或退出被这个 timer 拖住。
+  transientRetryTimer.unref?.();
+  console.warn(
+    `[ConfigDelivery] transient config.set failure; delayed redelivery scheduled in ${TRANSIENT_DELIVERY_RETRY_DELAY_MS / 1000}s`
+    + ` (reason=${reason}, attempt ${transientRetryAttempts}/${TRANSIENT_DELIVERY_RETRY_MAX})`,
+  );
+  return true;
 };
 
 /**
@@ -399,21 +467,38 @@ export async function deliverOpenClawConfigToGateway(
           `config.set rejected payload: ${describeError(error)}; restart skipped`,
         );
       }
-      // A timeout is ambiguous: the set may have landed after we stopped
-      // waiting. Confirm against the gateway before falling back to a restart —
-      // an unnecessary restart here is exactly the loop this fix prevents.
-      if (isConfigTimeout(error)) {
-        const applied = await confirmOpenClawConfigApplied({
-          readConfigFile: () => stripPluginIndexManagedKeysFromRawConfig(input.readConfigFile()),
-          readSnapshot: () => client.request<OpenClawConfigSnapshot>(
-            'config.get',
-            {},
-            { timeoutMs: CONFIG_APPLICATION_CHECK_TIMEOUT_MS },
-          ),
-        });
-        if (applied) {
-          return finish(OpenClawConfigDeliveryMode.Applied, 'current config application confirmed after timeout');
+      // 2026-11-24 治本：超时/锁竞争是暂态（见 scheduleTransientRedelivery）。
+      // 网关在等 openclaw.json 锁（实测 32~120s）而客户端 15s 先放弃时，正确
+      // 动作是耐心重投，不是布防一次会杀在飞轮的硬重启。锁竞争形态是网关的
+      // 明确拒绝（必然未应用，无需确认）；纯超时仍先按原逻辑读回确认。
+      const fileLockContention = isFileLockTimeoutError(error);
+      if (fileLockContention || isConfigTimeout(error)) {
+        if (!fileLockContention) {
+          // A timeout is ambiguous: the set may have landed after we stopped
+          // waiting. Confirm against the gateway before anything else —
+          // an unnecessary restart here is exactly the loop this fix prevents.
+          const applied = await confirmOpenClawConfigApplied({
+            readConfigFile: () => stripPluginIndexManagedKeysFromRawConfig(input.readConfigFile()),
+            readSnapshot: () => client.request<OpenClawConfigSnapshot>(
+              'config.get',
+              {},
+              { timeoutMs: CONFIG_APPLICATION_CHECK_TIMEOUT_MS },
+            ),
+          });
+          if (applied) {
+            return finish(OpenClawConfigDeliveryMode.Applied, 'current config application confirmed after timeout');
+          }
         }
+        if (scheduleTransientRedelivery(input, input.reason)) {
+          return finish(
+            OpenClawConfigDeliveryMode.Fallback,
+            `config.set failed (transient lock/busy): ${describeError(error)}`
+            + `; delayed redelivery in ${TRANSIENT_DELIVERY_RETRY_DELAY_MS / 1000}s`
+            + ` (attempt ${Math.min(transientRetryAttempts, TRANSIENT_DELIVERY_RETRY_MAX)}/${TRANSIENT_DELIVERY_RETRY_MAX})`,
+            false,
+          );
+        }
+        // 重投预算耗尽 → 按原语义降级 fallback（布防重启，限速照常）。
       }
       return fallback(`config.set failed: ${describeError(error)}`);
     }
@@ -432,6 +517,17 @@ export async function deliverOpenClawConfigToGateway(
           OpenClawConfigDeliveryMode.Rejected,
           `config.set rejected payload: ${describeError(retryError)}; restart skipped`,
         );
+      }
+      // hash 重试腿同样吃暂态判词（2026-11-24）：锁竞争/超时 → 延迟重投。
+      if (isFileLockTimeoutError(retryError) || isConfigTimeout(retryError)) {
+        if (scheduleTransientRedelivery(input, `${input.reason}:hash-retry`)) {
+          return finish(
+            OpenClawConfigDeliveryMode.Fallback,
+            `config.set retry failed (transient lock/busy): ${describeError(retryError)}`
+            + `; delayed redelivery in ${TRANSIENT_DELIVERY_RETRY_DELAY_MS / 1000}s`,
+            false,
+          );
+        }
       }
       return fallback(`config.set retry failed: ${describeError(retryError)}`);
     }

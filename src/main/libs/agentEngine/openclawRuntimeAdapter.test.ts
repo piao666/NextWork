@@ -2705,6 +2705,32 @@ test('config restart workload snapshot counts only young, output-free turns as y
   expect(snapshot.state).toBe('busy');
 });
 
+test('config restart workload snapshot counts recently-active turns as progressing', () => {
+  // progressingActiveTurns 服务 deferred hard-cap 的健康轮可续期顺延
+  // （2026-11-24 治本第二层）：年龄无关，只看「最近有没有可见产出」。
+  // 现场：流浪动物 PPT 轮 5m04s 龄、每几秒一次工具调用，被硬闸整轮误杀。
+  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+  const now = Date.now();
+
+  // 5 分钟老轮但 3 秒前刚有工具产出 —— 2026-11-24 现场形态。
+  const progressing = createActiveTurn('s-prog', 'agent:main:lobsterai:s-prog', 'run-prog');
+  progressing.startedAtMs = now - 304_000;
+  progressing.lastProgressAtMs = now - 3_000;
+  adapter.activeTurns.set('s-prog', progressing);
+
+  // 老轮且 10 分钟无产出 —— 真 hang 候选，不该被算成推进中。
+  const stale = createActiveTurn('s-stale', 'agent:main:lobsterai:s-stale', 'run-stale');
+  stale.startedAtMs = now - 10 * 60_000;
+  stale.lastProgressAtMs = now - 10 * 60_000;
+  adapter.activeTurns.set('s-stale', stale);
+
+  const snapshot = adapter.getConfigRestartWorkloadSnapshot();
+  expect(snapshot.activeTurns).toBe(2);
+  expect(snapshot.youngActiveTurns).toBe(0);
+  expect(snapshot.progressingActiveTurns).toBe(1);
+  expect(snapshot.state).toBe('busy');
+});
+
 test('patchSession uses the persisted IM channel session key after runtime cache is empty', async () => {
   const { adapter, requests } = createPatchAdapter({
     isChannelSession: true,
@@ -5242,6 +5268,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     turnToken: 1,
     turnRetrySameModelAttempts: 0,
     startedAtMs: 1,
+    lastProgressAtMs: 1,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
     committedAssistantText: '',

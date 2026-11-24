@@ -561,7 +561,7 @@ import {
 } from './libs/openclawConfigImpact';
 import {
   ConfigWorkloadState,
-  shouldDeferHardCapForYoungTurns,
+  shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
@@ -3656,13 +3656,20 @@ let deferredRestartTimeout: ReturnType<typeof setTimeout> | null = null;
 const DEFERRED_RESTART_POLL_MS = 3_000;
 const DEFERRED_RESTART_MAX_WAIT_MS = 5 * 60_000; // 5 minutes hard cap
 /**
- * 硬超时为年轻轮顺延一次的窗口（2026-11-19 修复，见
- * shouldDeferHardCapForYoungTurns 的注释）。5 分钟 hard cap + 2 分钟顺延 = 7 分钟
- * 上限，仍远小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
+ * 硬超时为健康轮顺延的窗口（2026-11-19 年轻轮修复引入，2026-11-24 扩展为
+ * 「年轻 ∪ 推进中」健康轮的可续期顺延，见 shouldDeferHardCapForHealthyTurns
+ * 的注释）。5 分钟 hard cap + 每轮 2 分钟顺延 × 上限轮数 = 有界总延迟，仍远
+ * 小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
  */
-const DEFERRED_HARD_CAP_YOUNG_DEFER_MS = 2 * 60_000;
-/** 本轮 deferred 调度周期内硬超时顺延额度是否已用（一次）。 */
-let deferredHardCapDeferralUsed = false;
+const DEFERRED_HARD_CAP_HEALTHY_DEFER_MS = 2 * 60_000;
+/**
+ * 健康轮顺延的可续期上限轮数：2 分钟一轮，最多续 5 轮 = hard cap 之上最多
+ * 再等 10 分钟。续期条件是「到点时全部活跃轮仍然健康（年轻或 90s 内有产出）」
+ * ——轮一旦停摆（hang），下一窗口边界立刻杀，防 hang 兜底语义不变。
+ */
+const DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS = 5;
+/** 本轮 deferred 调度周期内健康轮顺延已续的轮数。 */
+let deferredHardCapHealthyDeferralRounds = 0;
 
 const hasActiveGatewayWorkloads = (): boolean => {
   if (openClawRuntimeAdapter?.hasActiveSessions()) return true;
@@ -4166,9 +4173,9 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   console.log(
     `${gwDiagTs()} scheduleDeferredGatewayRestart: scheduling deferred restart, polling every ${DEFERRED_RESTART_POLL_MS}ms, max wait ${DEFERRED_RESTART_MAX_WAIT_MS}ms (reason: ${reason})`,
   );
-  // 新调度周期：硬超时的年轻轮顺延额度重新可用（一次）。同一周期内顺延后的
-  // 第二次到点不再顺延，不会退化成死循环。
-  deferredHardCapDeferralUsed = false;
+  // 新调度周期：硬超时的健康轮顺延轮数重新清零（可续期，有上限）。同一周期内
+  // 续满上限后的到点不再顺延，不会退化成死循环。
+  deferredHardCapHealthyDeferralRounds = 0;
   deferredRestartReason = reason;
   deferredRestartTimer = setInterval(() => {
     if (!hasActiveConfigRestartWorkloads()) {
@@ -4178,50 +4185,60 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
 
   // Hard timeout: restart anyway after max wait to avoid config drift.
   // 2026-11-19 修复（诊断包 8b2fcae9 交叉，会话 c30b8502）：到点时若全部活跃
-  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延一次（额度一次）——那年
-  // 16:12:01 被杀的轮刚起跑 20 秒、第一个模型请求还没发出。老轮 / IM / cron
-  // 在飞时保持原语义立刻杀（hang 兜底优先）。
+  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延——那年 16:12:01 被杀的轮
+  // 刚起跑 20 秒、第一个模型请求还没发出。2026-11-24 治本第二层（诊断包
+  // b8eab9f1 / accb3f5c）：顺延判定扩展为「年轻 ∪ 推进中」的健康轮且可续期
+  // ——那年被杀的流浪动物 PPT 轮 5m04s 龄、每几秒一次工具产出，只因超龄就
+  // 被杀。停摆（hang）轮和 IM / cron 在飞时保持原语义立刻杀（hang 兜底优先）。
   deferredRestartTimeout = setTimeout(() => {
     void maybeExecuteOrDeferHardCap(reason);
   }, DEFERRED_RESTART_MAX_WAIT_MS);
 };
 
 const maybeExecuteOrDeferHardCap = (reason: string) => {
-  if (!deferredHardCapDeferralUsed) {
-    const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
-    let cronBusy: boolean | null = null;
-    try {
-      cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
-    } catch {
-      // CronJobService may not be initialized yet.
-    }
-    if (
-      snapshot
-      && shouldDeferHardCapForYoungTurns({
-        activeTurns: snapshot.activeTurns,
-        youngActiveTurns: snapshot.youngActiveTurns,
-        pendingTurnStartups: snapshot.pendingTurnStartups,
-        imActiveSessions: snapshot.im.activeSessions,
-        cronBusy,
-      })
-    ) {
-      deferredHardCapDeferralUsed = true;
-      console.log(
-        `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred once (${DEFERRED_HARD_CAP_YOUNG_DEFER_MS}ms) — all active turns are young`
-        + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
-      );
-      deferredRestartTimeout = setTimeout(() => {
-        console.warn(
-          `${gwDiagTs()} scheduleDeferredGatewayRestart: young-turn deferral exhausted, forcing restart (reason: ${reason})`,
-        );
-        void executeDeferredGatewayRestart(reason);
-      }, DEFERRED_HARD_CAP_YOUNG_DEFER_MS);
-      return;
-    }
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
   }
-  console.warn(
-    `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
-  );
+  if (
+    snapshot
+    && deferredHardCapHealthyDeferralRounds < DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS
+    && shouldDeferHardCapForHealthyTurns({
+      activeTurns: snapshot.activeTurns,
+      youngActiveTurns: snapshot.youngActiveTurns,
+      progressingActiveTurns: snapshot.progressingActiveTurns,
+      pendingTurnStartups: snapshot.pendingTurnStartups,
+      imActiveSessions: snapshot.im.activeSessions,
+      cronBusy,
+    })
+  ) {
+    deferredHardCapHealthyDeferralRounds += 1;
+    console.log(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
+      + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
+      + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
+      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+    );
+    // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
+    // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
+    deferredRestartTimeout = setTimeout(() => {
+      maybeExecuteOrDeferHardCap(reason);
+    }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
+    return;
+  }
+  if (deferredHardCapHealthyDeferralRounds > 0) {
+    console.warn(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+    );
+  } else {
+    console.warn(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+    );
+  }
   void executeDeferredGatewayRestart(reason);
 };
 

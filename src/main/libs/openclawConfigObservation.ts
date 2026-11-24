@@ -40,6 +40,12 @@ export type HardCapWorkloadSnapshot = {
   activeTurns: number;
   /** 其中「起步窗口内且零可见输出」的轮数（见 adapter.countYoungActiveTurns）。 */
   youngActiveTurns: number;
+  /**
+   * 其中「近期有可见产出推进」的轮数（见 adapter.countProgressingActiveTurns，
+   * 2026-11-24 新增）。可选字段：旧快照/测试可以不给，缺省按 0 处理（退回纯
+   * 年轻轮语义，不改变既有行为）。
+   */
+  progressingActiveTurns?: number;
   /** 还在 turn-start → activeTurns.set 启动窗口的轮数（天然年轻）。 */
   pendingTurnStartups: number;
   /** IM 在飞会话数（无年龄信息，保守不参与顺延）。 */
@@ -59,4 +65,30 @@ export function shouldDeferHardCapForYoungTurns(snapshot: HardCapWorkloadSnapsho
   if (snapshot.activeTurns !== snapshot.youngActiveTurns) return false;
   // 全年轻 / 纯起步窗口：至少要有一个活跃证据才谈得上「顺延」。
   return snapshot.activeTurns > 0 || snapshot.pendingTurnStartups > 0;
+}
+
+/**
+ * 2026-11-24 治本第二层（诊断包 b8eab9f1 / accb3f5c）：硬超时杀轮前的「健康轮」
+ * 顺延判定。5 分钟硬闸的存在意义是防「hang 死的会话永远拦着重启」——hang 轮
+ * 和**健康推进中**的轮可判：本轮把 young（零输出、刚起跑）扩展成 young ∪
+ * progressing（90s 内有可见产出：正文流 / 工具调用 / 思考流）。现场：流浪动物
+ * PPT 轮 5m04s 龄、每几秒一次工具调用，被硬闸整轮杀掉落「执行失败」卡。
+ *
+ * 与年轻轮判定的差别：健康判定不看年龄——跑了 10 分钟但一直有产出的轮同样
+ * 不该杀；判据是「最近还有没有动静」。计数有双计容差（年轻轮可同时因工具
+ * 活动算进 progressing），所以用 young+progressing ≥ activeTurns 判「全部
+ * 健康」，宁可多顺延也不误杀。IM / cron 仍保守不参与（无进度信号）。
+ * 消费方是 main.ts 的可续期顺延（有轮数上限，不会退化成死循环）。
+ */
+export function shouldDeferHardCapForHealthyTurns(snapshot: HardCapWorkloadSnapshot): boolean {
+  if (snapshot.cronBusy === true) return false;
+  if (snapshot.imActiveSessions > 0) return false;
+  const progressing = snapshot.progressingActiveTurns ?? 0;
+  if (snapshot.activeTurns > 0) {
+    // 全部登记轮要么年轻要么在推进 → 健康，可顺延。存在任何一条
+    // 「既不年轻又无近期产出」的轮（真 hang）→ 立刻杀，保持原语义。
+    return snapshot.youngActiveTurns + progressing >= snapshot.activeTurns;
+  }
+  // 无登记轮：纯起步窗口仍算有活跃证据（与年轻轮判定同口径）。
+  return snapshot.pendingTurnStartups > 0;
 }

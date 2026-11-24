@@ -1543,6 +1543,13 @@ type ActiveTurn = {
   turnGeometryRetryAttempts?: number;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
+  /**
+   * 最近一次**可见产出**时间戳（正文流 / 工具事件 / 思考流，见 markTurnProgress）。
+   * 供硬超时杀轮前的「健康推进中」判定（countProgressingActiveTurns）——hang 轮
+   * 与推进中轮的判据就是「最近还有没有动静」，年龄不可作为 hang 证据。
+   * 初始化为 startedAtMs：起跑窗口内天然算推进中。
+   */
+  lastProgressAtMs: number;
   firstResponseTiming: FirstResponseTiming;
   knownRunIds: Set<string>;
   assistantMessageId: string | null;
@@ -5166,15 +5173,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /**
    * 硬超时兜底杀轮前的「年轻轮」阈值：turn 登记未满此时长且零可见输出
    * （committedAssistantText 空、未见 agent assistant 流）即视为年轻，供
-   * getConfigRestartWorkloadSnapshot 的 youngActiveTurns 计数，消费方是
-   * main.ts deferred hard-cap 的单次顺延判定（openclawConfigObservation
-   * .shouldDeferHardCapForYoungTurns）。
+   * getConfigRestartWorkloadSnapshot 的 youngActiveTurns 计数。消费方：
+   * 2026-11-19 起是 main.ts deferred hard-cap 的顺延判定；2026-11-24 起主
+   * 判定换 shouldDeferHardCapForHealthyTurns（年轻 ∪ 推进中，可续期），
+   * shouldDeferHardCapForYoungTurns 保留为纯函数口径兼容。
    *
    * 取 90s：盖过正常轮的首响应（本机实测 31s/80s 两档）加一档余量；2026-11-19
-   * 现场（8b2fcae9 交叉）被误杀的轮 20s 龄，稳稳落在窗口内。年龄超过它的轮
-   * 已按原 hard-cap 语义处理（hang 兜底优先，见那条注释）。
+   * 现场（8b2fcae9 交叉）被误杀的轮 20s 龄，稳稳落在窗口内。年龄超过、也无
+   * 近期产出的轮按原 hard-cap 语义处理（hang 兜底优先）。
    */
   private static readonly RESTART_GATE_YOUNG_TURN_MS = 90_000;
+  /**
+   * 「健康推进中」判定的进度保鲜期：turn 最近一次可见产出（正文流 / 工具事件 /
+   * 思考流）距今不超过该值即视为在推进，供 getConfigRestartWorkloadSnapshot 的
+   * progressingActiveTurns 计数，消费方是 main.ts deferred hard-cap 的可续期
+   * 顺延判定（openclawConfigObservation.shouldDeferHardCapForHealthyTurns）。
+   *
+   * 2026-11-24 现场（b8eab9f1）：被硬闸杀掉的流浪动物 PPT 轮 5m04s 龄、工具
+   * 调用间隔 2~10s；同场 kimi 单次模型请求实测 27s。取 90s 盖过慢模型等待的
+   * 一档余量，同时远大于健康轮的实际产出间隔。超窗只是让判定回到「老轮照杀」
+   * 的原语义，不产生新的误杀。
+   */
+  private static readonly RESTART_GATE_PROGRESS_STALE_MS = 90_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
@@ -8946,6 +8966,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const connected = this.gatewayClient !== null;
     const pendingTurnStartups = this.countFreshPendingTurnStartups();
     const youngActiveTurns = this.countYoungActiveTurns();
+    const progressingActiveTurns = this.countProgressingActiveTurns();
     const state = activeTurns > 0 || im.activeSessions > 0 || pendingTurnStartups > 0
       ? ConfigWorkloadState.Busy
       : !connected ? ConfigWorkloadState.Unknown : im.state;
@@ -8953,6 +8974,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       state,
       activeTurns,
       youngActiveTurns,
+      progressingActiveTurns,
       im,
       connected,
       pendingTurnStartups,
@@ -8975,6 +8997,37 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       young += 1;
     }
     return young;
+  }
+
+  /**
+   * 近期有可见产出的在飞轮数（RESTART_GATE_PROGRESS_STALE_MS 保鲜期内）。只供
+   * 硬超时的健康轮顺延判定消费（shouldDeferHardCapForHealthyTurns），不参与
+   * Busy/Idle 判定——推进中轮和停摆轮对「是否活跃」的答案一样，只在「硬超时
+   * 该不该立刻杀」上不同。心跳应答 / 静默回复不打点（见 markTurnProgress），
+   * 不会把死轮喂成活轮。
+   */
+  private countProgressingActiveTurns(): number {
+    let progressing = 0;
+    const now = Date.now();
+    for (const turn of this.activeTurns.values()) {
+      // lastProgressAtMs 非有限（测试构造/异常路径漏初始化）→ 按无进度处理，
+      // 不能让 NaN 比较把缺字段喂成「推进中」。
+      if (!Number.isFinite(turn.lastProgressAtMs)) continue;
+      if (now - turn.lastProgressAtMs > OpenClawRuntimeAdapter.RESTART_GATE_PROGRESS_STALE_MS) continue;
+      progressing += 1;
+    }
+    return progressing;
+  }
+
+  /**
+   * 记录一次可见产出（供 countProgressingActiveTurns 的保鲜判定）。调用点只选
+   * 高信号漏斗：chat delta / assistant 流（均过滤心跳应答与静默回复——否则引擎
+   * 的周期心跳会把死轮永远喂成「推进中」）、工具事件、思考流与压缩事件（引擎
+   * 在为本轮干活）。seq 去重后的迟到重放不经过这里之外的新路径，打点无害。
+   */
+  private markTurnProgress(turn: ActiveTurn, source: string): void {
+    turn.lastProgressAtMs = Date.now();
+    void source; // 仅诊断用途，保留参数便于将来打点溯源。
   }
 
   /**
@@ -11027,6 +11080,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       generatedSkillCatalogReadToolCallIds: new Set(),
       encryptedSkillReadToolCallIds: new Set(),
       startedAtMs: Date.now(),
+      lastProgressAtMs: Date.now(),
       firstResponseTiming,
       stopRequested: false,
       thinking: createOpenClawThinkingTurnState(),
@@ -17270,6 +17324,7 @@ this.logAssistantModelLabel(
       const assistantText = extractOpenClawAssistantStreamText(dataField) || extractOpenClawAssistantStreamText(agentPayload);
       if (!isHeartbeatAckText(assistantText) && !isSilentReplyText(assistantText) && !isSilentReplyPrefixText(assistantText)) {
         this.postponeChatFinalCompletion(sessionId, turn, 'assistant stream continued');
+        this.markTurnProgress(turn, 'assistant-stream');
       }
       return;
     }
@@ -17293,6 +17348,12 @@ this.logAssistantModelLabel(
   private dispatchAgentEvent(sessionId: string, turn: ActiveTurn, agentPayload: AgentEventPayload): void {
     const stream = typeof agentPayload.stream === 'string' ? agentPayload.stream.trim() : '';
     const hasToolShape = isRecord(agentPayload.data) && typeof agentPayload.data.toolCallId === 'string';
+    // 工具 / 思考 / 压缩流 = 引擎在本轮上干活，是「健康推进中」的直接证据
+    // （markTurnProgress 的 2026-11-24 说明）。lifecycle / error 不打点。
+    if (stream === 'tool' || stream === 'tools' || (!stream && hasToolShape)
+      || stream === 'thinking' || stream === 'compaction') {
+      this.markTurnProgress(turn, `agent-stream:${stream || 'tool'}`);
+    }
     if (stream === 'tool' || stream === 'tools' || (!stream && hasToolShape)) {
       if (Array.isArray(agentPayload.data)) {
         for (const entry of agentPayload.data) {
@@ -19196,6 +19257,7 @@ this.logAssistantModelLabel(
       if (!isHeartbeatAckText(deltaText) && !isSilentReplyText(deltaText) && !isSilentReplyPrefixText(deltaText)) {
         this.cancelLifecycleEndFallback(sessionId, turn, 'chat delta continued');
         this.postponeChatFinalCompletion(sessionId, turn, 'chat delta continued');
+        this.markTurnProgress(turn, 'chat-delta');
       }
       this.handleChatDelta(sessionId, turn, chatPayload);
       return;
@@ -24894,6 +24956,7 @@ this.logAssistantModelLabel(
       contextMaintenanceToolCallIds: new Set(),
       planModeSuppressedToolCallIds: new Set(),
       startedAtMs: Date.now(),
+      lastProgressAtMs: Date.now(),
       generatedSkillCatalogReadToolCallIds: new Set(),
       firstResponseTiming: { turnStartedAtMs: Date.now() },
       stopRequested: false,
