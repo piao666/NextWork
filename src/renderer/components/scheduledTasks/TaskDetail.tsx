@@ -515,12 +515,16 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
                 [2026-11-20 用户反馈] 剩余次数为 0（已到 6 次）时「再失败 0 次将自动
                 关闭任务」读不通，换不带计数的那句（任务已自动关闭）。
                 [2026-11-24 用户反馈] 1-2 次档文案与 ≥3 档句式统一：同样以
-                「再失败 X 次将…」预告后续机制（X = 距 Auto 兜底阈值 3 的差值）。 */}
+                「再失败 X 次将…」预告后续机制（X = 距 Auto 兜底阈值 3 的差值）。
+                [2026-11-25 用户反馈] 失败 1 次时「已连续失败 1 次」读不通，
+                单数档换用不带「连续」的文案。 */}
             {(() => {
               const consecutiveErrors = task.state.consecutiveErrors;
               if (consecutiveErrors < AUTO_FALLBACK_ERROR_THRESHOLD) {
                 return i18nService
-                  .t('scheduledTasksConsecutiveErrorsHint')
+                  .t(consecutiveErrors === 1
+                    ? 'scheduledTasksConsecutiveErrorsHintSingle'
+                    : 'scheduledTasksConsecutiveErrorsHint')
                   .split('{count}').join(String(consecutiveErrors))
                   .split('{remaining}').join(String(AUTO_FALLBACK_ERROR_THRESHOLD - consecutiveErrors));
               }
