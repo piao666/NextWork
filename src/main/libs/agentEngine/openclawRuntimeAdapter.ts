@@ -12879,6 +12879,29 @@ this.logAssistantModelLabel(
     );
   }
 
+  /**
+   * 历史回填新增行的落库位置（2026-11-24 会话 28dac134：子代理制表轮主 Agent 答复
+   * 整体不可见）。
+   *
+   * 回填的行（漏转发的工具调用/结果）在引擎时序上位于本轮终稿**之前**，但
+   * addMessage 只会追加到会话尾部——chat.final 先落终稿、随后 syncFinalAssistant
+   * 才回填，于是终稿后面拖出一串 tool 行。渲染层 preambleThinkingMerge 按
+   * 「正文后面还有 tool_group ⇒ 工具前过渡正文」判定，把整份终稿并进「深度思考」
+   * 折叠块吞掉。终稿已落库（turn.assistantMessageId 有值）时改为插到终稿之前，
+   * 保持时序；终稿未落库（回填先于 chat.final 的路径）照旧追加。
+   */
+  private addBackfilledTurnMessage(
+    sessionId: string,
+    turn: ActiveTurn,
+    message: Omit<CoworkMessage, 'id' | 'timestamp'>,
+  ): CoworkMessage {
+    const anchorId = turn.assistantMessageId;
+    if (anchorId) {
+      return this.store.insertMessageBeforeId(sessionId, anchorId, message);
+    }
+    return this.store.addMessage(sessionId, message);
+  }
+
   private syncToolResultsFromHistory(
     sessionId: string,
     turn: ActiveTurn,
@@ -12952,7 +12975,7 @@ this.logAssistantModelLabel(
         turn.toolResultTextByToolCallId.set(msgToolCallId, text);
         this.emit('messageUpdate', sessionId, existingResultMsgId, text);
       } else {
-        const resultMessage = this.store.addMessage(sessionId, {
+        const resultMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_result',
           content: text,
           metadata,
@@ -13008,7 +13031,7 @@ this.logAssistantModelLabel(
         continue;
       }
 
-      const toolUseMessage = this.store.addMessage(sessionId, {
+      const toolUseMessage = this.addBackfilledTurnMessage(sessionId, turn, {
         type: 'tool_use',
         content: `Using tool: ${call.toolName}`,
         metadata: {
@@ -13069,7 +13092,7 @@ this.logAssistantModelLabel(
       }
 
       if (!turn.toolUseMessageIdByToolCallId.has(entry.toolCallId) && !existingToolUseMessageId) {
-        const toolUseMessage = this.store.addMessage(sessionId, {
+        const toolUseMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_use',
           content: `Using tool: ${entry.toolName}`,
           metadata: {
@@ -13093,7 +13116,7 @@ this.logAssistantModelLabel(
       }
 
       if (!turn.toolResultMessageIdByToolCallId.has(entry.toolCallId) && !existingToolResult) {
-        const resultMessage = this.store.addMessage(sessionId, {
+        const resultMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_result',
           content: entry.resultText,
           metadata: {

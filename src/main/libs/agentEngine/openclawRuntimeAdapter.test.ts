@@ -6955,6 +6955,68 @@ test('chat final backfills only current-turn tool results from history', async (
   }
 });
 
+// 2026-11-24 会话 28dac134（「用子代理做表格」主 Agent 答复整体不可见）：
+// chat.final 先落终稿、settle 期回填再把漏转发的工具行 addMessage 追加到会话
+// 尾部 —— 终稿后面拖出一串 tool 行，渲染层 preambleThinkingMerge 按「正文后
+// 还有 tool_group ⇒ 工具前过渡正文」把整份终稿并进「深度思考」折叠块吞掉。
+// 修复口径：终稿已落库（turn.assistantMessageId 有值）时，回填行插到终稿之前。
+test('chat final backfill inserts missing tool rows before the persisted final assistant message', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '帮我做表格', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: '最终答复：表格如下', timestamp: 3, metadata: { isStreaming: true } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 引擎侧本轮真实时序：工具调用 → 终稿。工具调用从未走 live 转发（本事故
+    // 即 announce/yield-resume 轮的 tool 事件缺失），只能靠 chat.history 回填。
+    const historyMessages = [
+      { role: 'user', content: '帮我做表格' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'call-missing', name: 'read', arguments: { path: '/tmp/a.md' } },
+        ],
+      },
+      { role: 'toolResult', toolCallId: 'call-missing', content: 'file content' },
+      { role: 'assistant', content: '最终答复：表格如下' },
+    ];
+
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-current');
+    turn.assistantMessageId = 'msg-2';
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-current',
+      sessionKey,
+      message: { role: 'assistant', content: '最终答复：表格如下' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(800);
+
+    const finalIndex = session.messages.findIndex(m => m.id === 'msg-2');
+    expect(finalIndex).toBeGreaterThan(-1);
+    const toolRows = session.messages.filter(m => m.type === 'tool_use' || m.type === 'tool_result');
+    expect(toolRows.length).toBeGreaterThan(0);
+    // 回填的工具行必须全部在终稿之前：终稿是本轮最后一条可见消息。
+    for (const row of toolRows) {
+      expect(session.messages.indexOf(row)).toBeLessThan(finalIndex);
+    }
+    expect(session.messages[session.messages.length - 1].id).toBe('msg-2');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('chat error maps non-managed OpenClaw session key to existing local session id', () => {
   const localSessionId = '9d1af7fd-2827-42aa-a28d-8282c9b8df47';
   const { session, store } = createReconcileStore([

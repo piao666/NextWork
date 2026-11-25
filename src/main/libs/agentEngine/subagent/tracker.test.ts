@@ -276,6 +276,64 @@ test('getSubTaskHistory ignores persisted messages when failed run has no sessio
   expect(gatewayClient.request).not.toHaveBeenCalled();
 });
 
+// 2026-11-24 会话 28dac134（「用子代理做表格」子代理卡片永远看不到终稿）：
+// 面板在 run 进行中拉过一次历史（终稿还没产出），终态确认时旧实现把这批
+// 半截消息当场持久化并 markMessagesPersisted —— 此后 getSubTaskHistory 的
+// 内存缓存与 DB 两条腿都只回这批旧数据，子代理终稿永远进不了卡片。
+// 现口径：终态只清缓存不落库；下次 getSubTaskHistory 现拉全量并持久化。
+test('terminal state does not pin a mid-run history snapshot; the next read refetches the final answer', async () => {
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const historyByCall = [
+    // 第一次（run 进行中）：只有任务与过程消息，终稿还没产出
+    { messages: [
+      { id: 'engine-msg-1', role: 'user', content: '制作表格' },
+      { id: 'engine-msg-2', role: 'assistant', content: '我先读取底稿。' },
+    ] },
+    // 第二次（终态后）：终稿已进引擎历史
+    { messages: [
+      { id: 'engine-msg-1', role: 'user', content: '制作表格' },
+      { id: 'engine-msg-2', role: 'assistant', content: '我先读取底稿。' },
+      { id: 'engine-msg-3', role: 'assistant', content: '最终表格：| 游戏 | 热度 |' },
+    ] },
+  ];
+  const request = vi.fn().mockImplementation(async () => historyByCall.shift());
+  const gatewayClient: GatewayClientLike = { request };
+  const tracker = new SubagentTracker(runStore, messageStore, () => gatewayClient);
+  runStore.insertSubagentRun({
+    id: 'run-1',
+    parentSessionId: 'parent-1',
+    sessionKey: 'agent:main:subagent:run-1',
+    agentId: 'worker',
+    task: '制表',
+    label: 'worker',
+    status: 'running',
+    createdAt: 1000,
+  });
+  tracker.onToolStart('run-1', {
+    agentId: 'worker',
+    task: '制表',
+    label: 'worker',
+  }, 'parent-1');
+  tracker.onSpawnResult('run-1', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:subagent:run-1',
+  }), {});
+
+  // 面板在 run 进行中拉了一次历史（半截，无终稿）
+  const midRun = await tracker.getSubTaskHistory('parent-1', 'run-1');
+  expect(midRun.some(m => m.content.includes('最终表格'))).toBe(false);
+
+  // 终态到达（session-key 桥；引擎任务账本桥同一收口路径）
+  expect(tracker.tryMarkTerminalFromSessionKey('agent:main:subagent:run-1', 'done')).toBe(true);
+  // 终态不得把半截缓存钉进库
+  expect(messageStore.hasMessages('run-1')).toBe(false);
+
+  // 卡片重开：现拉全量，终稿可见且落库
+  const complete = await tracker.getSubTaskHistory('parent-1', 'run-1');
+  expect(complete.some(m => m.type === 'assistant' && m.content.includes('最终表格'))).toBe(true);
+  expect(messageStore.getMessages('run-1').some(m => m.content.includes('最终表格'))).toBe(true);
+});
+
 test('deleted subagent run is not reinserted by late spawn results', async () => {
   const tracker = new SubagentTracker(runStore, messageStore, () => null);
   tracker.onToolStart('run-1', {

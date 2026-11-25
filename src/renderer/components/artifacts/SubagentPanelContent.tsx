@@ -159,6 +159,15 @@ const SubagentDetailContent: React.FC<{
     return () => window.clearInterval(timer);
   }, [fetchHistory, fetchStatus, status]);
 
+  // 终态后补拉一次（2026-11-24 会话 28dac134：子代理卡片无输出）：上面的轮询
+  // 只在 status==='running' 时跑，最后一次 fetchHistory 与 fetchStatus 同 tick
+  // 执行、且先于状态翻转 —— 那一拉恰好错过几秒后才落引擎历史的终稿，之后
+  // 轮询停止，面板停留在半截消息上，直到用户关掉重开。
+  useEffect(() => {
+    if (status === 'running') return;
+    void fetchHistory();
+  }, [status, fetchHistory]);
+
   useEffect(() => {
     if (messages.length <= previousMessageCountRef.current || !contentRef.current) {
       previousMessageCountRef.current = messages.length;
