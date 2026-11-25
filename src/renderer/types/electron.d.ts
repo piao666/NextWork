@@ -123,6 +123,7 @@ import type {
   LibraryFavoriteInput,
   LibraryGetLocalItemsData,
   LibraryGetLocalItemsInput,
+  LibraryGetSessionArtifactFilesData,
   LibraryIndexStatus,
   LibraryLocalDetailData,
   LibraryLocalListData,
@@ -1914,6 +1915,9 @@ interface IElectronAPI {
       input: LibraryGetLocalItemsInput,
     ) => Promise<LibraryResult<LibraryGetLocalItemsData>>;
     getLocalDetail: (itemId: string) => Promise<LibraryResult<LibraryLocalDetailData>>;
+    getSessionArtifactFiles: (
+      sessionId: string,
+    ) => Promise<LibraryResult<LibraryGetSessionArtifactFilesData>>;
     recordCandidates: (
       candidates: LibraryArtifactCandidate[],
     ) => Promise<LibraryResult<LibraryRecordCandidatesData>>;

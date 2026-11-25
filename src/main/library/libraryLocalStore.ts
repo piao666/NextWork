@@ -3,6 +3,8 @@ import crypto from 'crypto';
 
 import {
   type LibraryArtifactType,
+  isLibraryArtifactType,
+  isLibraryAvailability,
   LibraryAvailability,
   LibraryCategory,
   LibraryErrorCode,
@@ -27,6 +29,7 @@ import type {
   LibraryArtifactCandidate,
   LibraryFavoriteInput,
   LibraryGetLocalItemsData,
+  LibraryGetSessionArtifactFilesData,
   LibraryLocalCounts,
   LibraryLocalDetailData,
   LibraryLocalListData,
@@ -35,6 +38,7 @@ import type {
   LibraryLocalTaskGroupsOptions,
   LibraryLocalTaskItemsData,
   LibraryLocalTaskItemsOptions,
+  LibrarySessionArtifactFile,
   LibrarySessionRef,
   LibrarySessionRelation,
   LocalArtifactItem,
@@ -405,6 +409,61 @@ export class LibraryLocalStore {
     const row = this.db.prepare('SELECT file_path FROM library_local_artifacts WHERE id = ?')
       .get(itemId) as { file_path: string } | undefined;
     return row?.file_path ?? null;
+  }
+
+  /**
+   * 会话产物恢复（渲染端 hydrate 用）：一个会话在 library 里登记过的全部产物文件。
+   *
+   * 只做 JOIN 两张表的最小投影（file_path / file_name / artifact_type /
+   * availability / 关联行的 last_message_id / session_artifact_id），不经过
+   * hydrateVisibleRows 的完整 Item 组装 —— 恢复侧只需要文件身份与可用性，
+   * 分类/收藏/分享这些展示元数据由「我的文件」页自己拉。
+   *
+   * 排序按关联行 last_related_at DESC：与「我的文件」列表口径一致，最近的
+   * 产物先回来，卡片顺序稳定。
+   */
+  getSessionArtifactFiles(sessionId: string): LibraryGetSessionArtifactFilesData {
+    requireIdentifier(sessionId);
+    const rows = this.db.prepare(`
+      SELECT
+        a.id AS artifact_id,
+        a.file_path,
+        a.file_name,
+        a.artifact_type,
+        a.availability,
+        r.last_message_id,
+        r.session_artifact_id,
+        r.last_related_at
+      FROM library_artifact_sessions r
+      JOIN library_local_artifacts a ON a.id = r.artifact_id
+      WHERE r.session_id = ?
+      ORDER BY r.last_related_at DESC, a.id DESC
+    `).all(sessionId) as Array<{
+      artifact_id: string;
+      file_path: string;
+      file_name: string;
+      artifact_type: string;
+      availability: string;
+      last_message_id: string | null;
+      session_artifact_id: string | null;
+      last_related_at: number;
+    }>;
+    const files: LibrarySessionArtifactFile[] = [];
+    for (const row of rows) {
+      if (!isLibraryArtifactType(row.artifact_type)) continue;
+      if (!isLibraryAvailability(row.availability)) continue;
+      files.push({
+        artifactId: row.artifact_id,
+        filePath: row.file_path,
+        fileName: row.file_name,
+        artifactType: row.artifact_type,
+        availability: row.availability,
+        lastMessageId: row.last_message_id,
+        sessionArtifactId: row.session_artifact_id,
+        lastRelatedAt: row.last_related_at,
+      });
+    }
+    return { sessionId, files };
   }
 
   sessionExists(sessionId: string): boolean {

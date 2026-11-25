@@ -1385,6 +1385,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(LibraryIpc.GetLocalItems, input),
     getLocalDetail: (itemId: string) =>
       ipcRenderer.invoke(LibraryIpc.GetLocalDetail, itemId),
+    getSessionArtifactFiles: (sessionId: string) =>
+      ipcRenderer.invoke(LibraryIpc.GetSessionArtifactFiles, sessionId),
     recordCandidates: (candidates: LibraryArtifactCandidate[]) =>
       ipcRenderer.invoke(LibraryIpc.RecordCandidates, candidates),
     addLocalFiles: (filePaths: string[]) =>

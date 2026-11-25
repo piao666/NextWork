@@ -56,6 +56,7 @@ import {
   isOpenClawWorkspaceArtifactPath,
   loadDetectedFileArtifact,
 } from '../../services/artifactDetection';
+import { fetchRestoredArtifacts } from '../../services/artifactLibraryRestore';
 import {
   dedupeArtifactsForDisplay,
   normalizeFilePathForDedup,
@@ -2645,6 +2646,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSubagentsLoading(false);
     setSelectedSubagent(null);
     loadedFileIdsRef.current = new Set();
+    restoredSessionIdsRef.current = new Set();
     localServiceProjectResolutionKeysRef.current = new Map();
     for (const timer of localServiceProjectRetryTimersRef.current.values()) {
       window.clearTimeout(timer);
@@ -3722,6 +3724,61 @@ if (isAgentBrowserPreviewTabOpen) {
       .join('|');
   }, [currentSession?.messages]);
 
+  // ── 会话产物恢复（library hydrate，2026-11-25 ae60e4c8 治本） ─────────────
+  //
+  // 重扫 effect 只能扫到当前消息窗口（首屏仅最近 COWORK_MESSAGE_PAGE_SIZE 条）
+  // 内的产物锚点；会话早期的产物锚点不在窗口里就恢复不出来，重启后消息流
+  // 的产物卡片整体消失，只能靠「我的文件 → 定位到会话」换窗触发重扫才回来。
+  // 这里在会话打开时从 library 持久层拉回该会话登记过的全部产物，读盘
+  // hydrate 后灌回 redux；窗口重扫继续做增量补充（addArtifact 按同消息
+  // 归一化 filePath 去重，两路不会双卡）。
+  //
+  // 每个会话只拉一次（restoredSessionIdsRef），流式期间不跑 —— 恢复的是
+  // 历史存量，不赶在飞轮的时效。
+  const restoredSessionIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!sessionId || isStreaming) return;
+    if (restoredSessionIdsRef.current.has(sessionId)) return;
+    // 进门即标记：effect 依赖 isStreaming，每轮跑完（true→false）都会重进；
+    // 不先标记的话每个轮次都会向 library 重复拉一遍。库行在会话存续期不会
+    // 变（新产物走重扫/recordCandidates 的增量链路），一次拉取即可。
+    restoredSessionIdsRef.current.add(sessionId);
+
+    let cancelled = false;
+    const restore = async () => {
+      const restored = await fetchRestoredArtifacts(sessionId);
+      if (cancelled || restored.length === 0) return;
+      const cwd = currentSession?.cwd;
+      for (const artifact of restored) {
+        if (cancelled) return;
+        if (loadedFileIdsRef.current.has(artifact.id)) continue;
+        try {
+          const loaded = await loadDetectedFileArtifact(artifact, cwd);
+          if (cancelled) return;
+          if (loaded) {
+            loadedFileIdsRef.current.add(artifact.id);
+            dispatch(addArtifact({ sessionId, artifact: loaded, defaultProjectDirectory: cwd }));
+          } else {
+            // 文件读不出来（missing/被移动）：库行 availability 是 available
+            // 但盘上已不在。不灌死卡、不重试 —— 下一次会话重开时库侧
+            // verifyAvailability 会把它洗成 missing，这条恢复自然消失。
+          }
+        } catch {
+          // 单个产物读盘失败不阻断其余恢复。
+        }
+        // 与重扫 effect 同一条纪律：批量读盘之间让出一帧，别锁死主线程。
+        await yieldToEventLoop();
+      }
+    };
+    void restore();
+    return () => {
+      // 会话切走时中止在途读盘；标记保留（切回来不重拉，与 loadedFileIdsRef
+      // 同生命周期 —— 切会话 effect 会统一重置两者）。
+      cancelled = true;
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- 每会话一次的存量恢复；currentSession?.cwd 只在首跑时读
+  }, [sessionId, isStreaming, dispatch]);
+
   useEffect(() => {
     if (!sessionId || !currentSession?.messages?.length) return;
 
@@ -3785,7 +3842,21 @@ if (isAgentBrowserPreviewTabOpen) {
       console.error('[ArtifactDetection] failed:', err);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
-  }, [sessionId, messageContentSignature, isStreaming, artifactDetectionRetryTick, dispatch, scheduleArtifactFileLoadRetry]);
+  // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
+  // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
+  // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
+  // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
+  // 但内容不同的场景（分页页长不同）也能触发。
+  }, [
+    sessionId,
+    messageContentSignature,
+    isStreaming,
+    artifactDetectionRetryTick,
+    dispatch,
+    scheduleArtifactFileLoadRetry,
+    currentSession?.messagesOffset,
+    currentSession?.messages?.[0]?.id,
+  ]);
 
   useEffect(() => {
     const detectProjectCandidates = window.electron?.shareDeployment?.detectProjectCandidates;
