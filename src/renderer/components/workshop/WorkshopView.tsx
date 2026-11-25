@@ -572,17 +572,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [busy, setBusy] = useState(false);
 
   /**
-   * 【2026-11-25 撤销确认】最后一个版本点回退时的两段式确认框。
-   * 引擎返回 needsConfirm（磁盘未动）→ 这里挂起弹窗；用户确认后带
-   * confirmRevoke: true 重发才真执行。取消则什么都不发生。
+   * 【2026-11-25d 初始版本提示】点回退时技能已是初始版本（链空 / 无快照）——
+   * 不走 toast 灰提示，弹设计稿提示框（插画 + 说明 +「知道了」）。
+   * `noticeText` 由引擎 skipped reason 映射（no rollback chain /
+   * no content snapshot 都是「初始版本」语义）。
    */
-  const [revokeConfirm, setRevokeConfirm] = useState<{
-    entry: SkillProposalManifestEntry;
-    revisionHash: string;
-    revokeKind: 'create' | 'update';
-    /** 当前卡片的提案版本（如 'v2'）—— 描述文案「确定后将从 V2.0 回退至…」用。 */
-    currentVersion?: string;
-  } | null>(null);
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
@@ -1424,20 +1419,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    *   是产品语义的正常分支。reason 原文是英文机器串（如 "active version is older
    *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
    *   一句兜底（真因留日志）。
+   *
+   * 【2026-11-25c 产品口径】撤销/不采纳线已删除：最后一个版本（链空/无快照）
+   * 回退维持原版行为——skipped 弹原灰提示（「该技能还没有可回退的历史版本」/
+   * 「上一版本没有保存快照，无法回退」等），不弹确认框、不动提案状态。
+   * ok 带 restoredVersion 时弹「已经回退至 V1.0 版本」，否则「已回退到上一版！」。
    */
-  /**
-   * 【2026-11-25 撤销确认（用户口径）】最后一个版本回退 = 撤销这次进化（不采纳）。
-   * 两段式：首次请求不带 confirmRevoke，引擎遇撤销场景返回 needsConfirm 且
-   * **磁盘与提案状态原封不动**；这里弹确认框（「当前已是最后一个版本」），
-   * 用户确认后带 confirmRevoke: true 重发才真执行。取消 = 什么都不发生。
-   * needsConfirm 后 revisionHash 可能过期（确认期间提案被并发改），重发前重取。
-   */
-  const executeRollback = async (
-    entry: SkillProposalManifestEntry,
-    options: { confirmRevoke?: boolean; fallbackRevisionHash?: string },
-  ): Promise<void> => {
+  const executeRollback = async (entry: SkillProposalManifestEntry): Promise<void> => {
     const detail = await ensureDetail(entry.id);
-    const revisionHash = detail?.revisionHash ?? options.fallbackRevisionHash;
+    const revisionHash = detail?.revisionHash;
     if (!revisionHash) {
       logProposalFailure('rollback:missing-revision-hash', {
         error: `no revisionHash for ${entry.id}`,
@@ -1447,23 +1437,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     const response = await window.electron.skillWorkshop.rollback({
       proposalId: entry.id,
       expectedRevisionHash: revisionHash,
-      ...(options.confirmRevoke ? { confirmRevoke: true } : {}),
     });
     if (!response?.success) {
       logProposalFailure('rollback', response);
       return;
     }
     const outcome = response.data;
-    if (outcome?.status === 'needsConfirm') {
-      // 撤销场景：磁盘未动，弹确认框等用户拍板。
-      setRevokeConfirm({
-        entry,
-        revisionHash,
-        revokeKind: outcome.revokeKind ?? 'update',
-        currentVersion: detail?.record?.proposedVersion,
-      });
-      return;
-    }
     if (outcome?.status === 'ok') {
       if (outcome.restoredVersion) {
         const bare = outcome.restoredVersion.replace(/^v/i, '');
@@ -1471,29 +1450,22 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
           'success',
         );
-      } else if (outcome.revoked) {
-        // 1125 用户口径（二次修订）：已是最早版本再回退 = 对这条进化说「不采纳」
-        // —— 提案状态落 rejected（与「不采纳」按钮同一终态），toast 同口径。
-        notify(
-          entry.kind === 'create'
-            ? '技能未采纳，进化新建的技能已移除！'
-            : '技能未采纳，已恢复至进化前版本！',
-          'success',
-        );
       } else {
         notify('已回退到上一版！', 'success');
       }
     } else {
       const reason = outcome?.reason ?? '';
+      // 1125d：初始版本（链空 / 无快照）改弹设计稿提示框（插画 +「知道了」），
+      // 其余 skipped 理由（30 天窗口 / 文件缺失）仍走 toast 灰提示。
+      if (reason.includes('no rollback chain') || reason.includes('no content snapshot')) {
+        setRollbackNotice('该技能暂无可回退的版本');
+        return;
+      }
       const copy = reason.includes('30-day')
         ? '距上次应用已超过 30 天，无法回退'
-        : reason.includes('no rollback chain')
-          ? '该技能还没有可回退的历史版本'
-          : reason.includes('no content snapshot')
-            ? '上一版本没有保存快照，无法回退'
-            : reason.includes('missing')
-              ? '技能文件不存在，无法回退'
-              : '当前版本无法回退';
+        : reason.includes('missing')
+          ? '技能文件不存在，无法回退'
+          : '当前版本无法回退';
       notify(copy, 'info', 3000);
     }
     await refreshAfterMutation(entry.id);
@@ -1504,33 +1476,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     void (async () => {
       setBusy(true);
       try {
-        await executeRollback(entry, {});
+        await executeRollback(entry);
       } finally {
         setBusy(false);
       }
     })();
   };
-
-  /** 确认框「确认」：带 confirmRevoke 重发（重取 revisionHash，防确认期间过期）。 */
-  const handleRevokeConfirm = () => {
-    const pending = revokeConfirm;
-    if (!pending || busy) return;
-    setRevokeConfirm(null);
-    void (async () => {
-      setBusy(true);
-      try {
-        await executeRollback(pending.entry, {
-          confirmRevoke: true,
-          fallbackRevisionHash: pending.revisionHash,
-        });
-      } finally {
-        setBusy(false);
-      }
-    })();
-  };
-
-  /** 确认框「取消」：什么都不动（引擎那边本来就未执行）。 */
-  const handleRevokeCancel = () => setRevokeConfirm(null);
 
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
@@ -2611,73 +2562,42 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         />
       )}
 
-      {/* 【2026-11-25 撤销确认】最后一个版本点回退（= 撤销这次进化 / 不采纳）前
-          的确认框。2026-11-25 样式定稿（用户给的设计稿逐项落）：
-          - 弹窗 padding 24px（.workshop-revoke-dialog，index.css）；
-          - 标题：17px/500/24px/T1 —— create 撤销「当前的」、update 撤销
-            「回退到进化前版本」（不带问号）；
-          - 标题下间距 8px；描述 14px/400，**拼接式**：数值（版本号）同字阶
-            加粗（<strong>），如「确定后将从 V2.0 回退至进化前版本」；
-          - 按钮行上间距 24px：取消 = hover 底 + T2 字色；确认 = #181818 底
-            白字（颜色都走主题变量，见 index.css 那段的口径注释）。 */}
-      {revokeConfirm && (
+      {/* 【2026-11-25d 初始版本提示】点回退时已是初始版本——设计稿提示框
+          （.workshop-rollback-notice，index.css）：上下结构 = 插画
+          （skill/versonRlback.webp，166×115、24px 圆角）+ 说明（15px/500/T2、
+          上下 margin 16px 24px）+「知道了」按钮（32px/8px 圆角/左右 20px、
+          #181818 底白字）；弹窗 300×255、16px 圆角、padding 16px、
+          右上角 14×14 关闭。点「知道了」或关闭 = 只是关弹窗，磁盘与提案
+          本来就没动（引擎 skipped）。 */}
+      {rollbackNotice && (
         <Modal
-          onClose={handleRevokeCancel}
+          onClose={() => setRollbackNotice(null)}
           overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
-          className="modal-content non-draggable relative w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
+          className="non-draggable"
         >
-          <div className="workshop-revoke-dialog">
-            {/* 右上角关闭（1125 用户补）：同弹窗族（AdjustProposalDialog）的规格 ——
-                XMark 图标 20×20、#6B6B6B 灰（浅色；深色翻白由挂点类管）、hover 浮底。
-                -mr-1 -mt-1 吃掉图标自身的视觉留白，让它贴住弹窗 padding 的右上角。 */}
+          <div className="workshop-rollback-notice">
             <button
               type="button"
-              onClick={handleRevokeCancel}
+              onClick={() => setRollbackNotice(null)}
               aria-label="关闭"
-              className="workshop-revoke-close absolute right-5 top-5 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
+              className="workshop-rollback-notice-close"
             >
-              <XMarkIcon className="h-5 w-5" />
+              <XMarkIcon className="h-3.5 w-3.5" />
             </button>
-            <h2 className="workshop-revoke-dialog-title">
-              {revokeConfirm.revokeKind === 'create' ? '当前的' : '回退到进化前版本'}
-            </h2>
-            <p className="workshop-revoke-dialog-body">
-              {revokeConfirm.currentVersion ? (
-                <>
-                  确定后将从{' '}
-                  <strong>
-                    V
-                    {(() => {
-                      const bare = revokeConfirm.currentVersion!.replace(/^v/i, '');
-                      return /^\d+$/.test(bare) ? `${bare}.0` : bare;
-                    })()}
-                  </strong>{' '}
-                  {revokeConfirm.revokeKind === 'create'
-                    ? '回退至初始版本，进化新建的技能会被移除。'
-                    : '回退至进化前版本。'}
-                </>
-              ) : revokeConfirm.revokeKind === 'create' ? (
-                '确定后这条进化将不采纳，进化新建的技能会被移除。'
-              ) : (
-                '确定后这条进化将不采纳，技能内容会恢复到进化之前。'
-              )}
-            </p>
-            <div className="workshop-revoke-dialog-actions">
-              <button
-                type="button"
-                onClick={handleRevokeCancel}
-                className="workshop-revoke-cancel-button"
-              >
-                取 消
-              </button>
-              <button
-                type="button"
-                onClick={handleRevokeConfirm}
-                className="workshop-revoke-confirm-button"
-              >
-                确 定
-              </button>
-            </div>
+            <img
+              src={`${import.meta.env.BASE_URL}skill/versonRlback.webp`}
+              className="workshop-rollback-notice-image"
+              alt=""
+              aria-hidden="true"
+            />
+            <p className="workshop-rollback-notice-text">{rollbackNotice}</p>
+            <button
+              type="button"
+              onClick={() => setRollbackNotice(null)}
+              className="workshop-rollback-notice-button"
+            >
+              知道了
+            </button>
           </div>
         </Modal>
       )}

@@ -209,24 +209,19 @@ export interface SkillProposalApplyResult {
  * 【2026-11-18 自进化 S4】回退结果。ok = 磁盘已恢复上一版（restoredSequence =
  * 被退掉的链序号）；skipped = 闸拦下（reason：无链/超 30 天窗口/无快照等），磁盘未动。
  *
- * 【2026-11-25 回退口径】ok 附带两个新字段：
- * - restoredVersion：回退后生效版本的标签（如 'v2'，与看板卡片外显的
- *   record.proposedVersion 同口径）⇒ 前端弹「已经回退至 V2.0 版本」；
- * - revoked：撤销语义 —— 这次进化被整体作废（首次进化）。create = 删除这次
- *   进化新建的技能，update = 恢复进化前内容 ⇒ 前端弹「已撤销这次进化」。
+ * 【2026-11-25 回退口径】ok 可带 restoredVersion（如 'v2'，与看板卡片外显的
+ * record.proposedVersion 同口径）⇒ 前端弹「已经回退至 V2.0 版本」。
  *
- * 【2026-11-25 撤销确认（用户口径）】撤销路线（最后一个版本）两段式：首次请求
- * 不带 confirmRevoke 时遇到撤销场景返回 needsConfirm——磁盘与提案状态原封不动，
- * 前端弹确认框「当前已是最后一个版本」，用户确认后带 confirmRevoke: true
- * 重发才真执行。revokeKind 区分文案（create 删技能 / update 恢复进化前）。
+ * 【2026-11-25c】撤销/不采纳线已按产品口径删除：最后一个版本（链空/无快照）
+ * 回退维持原版 skipped 灰提示（「该技能还没有可回退的历史版本」等），不做
+ * 撤销、不删技能、提案状态不变。此前的 revoked/revokeKind/needsConfirm
+ * 字段已随之移除。
  */
 export interface SkillProposalRollbackResult {
-  status: 'ok' | 'skipped' | 'needsConfirm';
+  status: 'ok' | 'skipped';
   reason?: string;
   restoredSequence?: number;
   restoredVersion?: string;
-  revoked?: boolean;
-  revokeKind?: 'create' | 'update';
   targetSkillFile: string;
 }
 

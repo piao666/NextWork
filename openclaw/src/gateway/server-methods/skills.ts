@@ -688,26 +688,19 @@ export const skillsHandlers: GatewayRequestHandlers = {
               ? resolveAllowedSkillSymlinkTargetRealPaths(resolved.cfg)
               : [],
           },
-          // 1125（用户口径）：撤销路线（最后一个版本）两段式确认——首次请求
-          // 不带，撤销场景返回 needsConfirm 不执行；确认后带 true 重发。
-          ...(parsedParams.confirmRevoke ? { confirmRevoke: true } : {}),
         });
         return {
           status: outcome.status,
           ...(outcome.status === "skipped" ? { reason: outcome.reason } : {}),
-          ...(outcome.status === "needsConfirm"
-            ? { revokeKind: outcome.revokeKind }
-            : {}),
           ...(outcome.status === "ok" && outcome.restoredSequence
             ? { restoredSequence: outcome.restoredSequence }
             : {}),
           // 1125（回退口径）：ok 时带版本标签（上一条提案的 proposedVersion，
-          // 前端补成 V2.0 展示「已经回退至 V2.0 版本」）与撤销标记（首次进化
-          // 的作废语义，create 删技能 / update 恢复进化前内容）。
+          // 前端补成 V2.0 展示「已经回退至 V2.0 版本」）。1125c：撤销/不采纳线
+          // 已按产品口径删除，最后一个版本回退 = 原版 skipped 灰提示。
           ...(outcome.status === "ok" && outcome.restoredVersion
             ? { restoredVersion: outcome.restoredVersion }
             : {}),
-          ...(outcome.status === "ok" && outcome.revoked ? { revoked: true } : {}),
           targetSkillFile: proposal.record.target.skillFile,
         };
       },

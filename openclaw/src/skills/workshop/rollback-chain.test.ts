@@ -250,11 +250,9 @@ describe("rollbackSkillVersion", () => {
     expect(await fs.readFile(skillFile, "utf8")).toContain("# 当前版本");
   });
 
-  // 1125 口径：previousContent 为 null = create 首次应用（apply 前磁盘无此文件）。
-  // 不再是「无快照跳过」，而是撤销这次进化 —— 删掉它新建的技能，revoked: true。
-  // 1125 撤销确认（两段式）：首次不带 confirmRevoke 返回 needsConfirm、磁盘不动；
-  // 带 confirmRevoke 重发才真执行。
-  it("create 首次应用撤销：先 needsConfirm 不动磁盘，确认后删除技能文件", async () => {
+  // 1125c（产品推翻撤销线）：previousContent 为 null = create 首次应用 ——
+  // 维持**原版**行为：skipped「no content snapshot」，磁盘不动、提案状态不变。
+  it("create 首次应用无快照：skipped（no content snapshot）", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化新建的技能\n");
@@ -264,49 +262,31 @@ describe("rollbackSkillVersion", () => {
       { env: testState.env },
     );
 
-    const proposal = makeProposal(skillFile);
-    // 第一段：未确认 —— needsConfirm，磁盘与提案状态原封不动。
-    const unconfirmed = await rollbackSkillVersion({
-      workspaceDir,
-      targetSkillFile: skillFile,
-      proposal,
-      symlinkPolicy,
-      env: testState.env,
-    });
-    expect(unconfirmed.status).toBe("needsConfirm");
-    if (unconfirmed.status === "needsConfirm") {
-      expect(unconfirmed.revokeKind).toBe("create");
-    }
-    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化新建的技能");
-
-    // 第二段：确认后真执行。
     const outcome = await rollbackSkillVersion({
       workspaceDir,
       targetSkillFile: skillFile,
-      proposal,
+      proposal: makeProposal(skillFile),
       symlinkPolicy,
-      confirmRevoke: true,
       env: testState.env,
     });
-    expect(outcome.status).toBe("ok");
-    if (outcome.status === "ok") {
-      expect(outcome.revoked).toBe(true);
-      expect(outcome.restoredVersion).toBeUndefined();
+    expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toContain("no content snapshot");
     }
-    // 技能文件已删、链行已标记回退、提案置 rejected（不采纳，用户 1125 口径）。
-    await expect(fs.readFile(skillFile, "utf8")).rejects.toThrow();
+    // 磁盘未动、提案状态保持 applied。
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化新建的技能");
     const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testState.env });
-    expect(chain[0]?.rolledBackAt).not.toBeNull();
+    expect(chain[0]?.rolledBackAt).toBeNull();
     const database = openOpenClawStateDatabase({ env: testState.env });
     const row = database.db
       .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
       .get("daily-brief-p1") as { status: string } | undefined;
-    expect(row?.status).toBe("rejected");
+    expect(row?.status).toBe("applied");
   });
 
-  // 1125 口径：首次进化（链上没有更早的行）→ 撤销语义，revoked: true、不带版本号。
-  // 撤销路线同样先 needsConfirm（两段式）。
-  it("首次进化回退：先 needsConfirm，确认后恢复进化前内容并返回 revoked", async () => {
+  // 1125c（产品推翻撤销线）：首次进化回退 = 正常回退（原版行为）——恢复
+  // 进化前内容，不带 revoked / 版本号（链上无更早行 ⇒ 前端弹「已回退到上一版！」）。
+  it("首次进化回退：恢复进化前内容，ok 不带版本号", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
@@ -316,31 +296,15 @@ describe("rollbackSkillVersion", () => {
       { env: testState.env },
     );
 
-    const proposal = makeProposal(skillFile);
-    const unconfirmed = await rollbackSkillVersion({
-      workspaceDir,
-      targetSkillFile: skillFile,
-      proposal,
-      symlinkPolicy,
-      env: testState.env,
-    });
-    expect(unconfirmed.status).toBe("needsConfirm");
-    if (unconfirmed.status === "needsConfirm") {
-      expect(unconfirmed.revokeKind).toBe("update");
-    }
-    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化后");
-
     const outcome = await rollbackSkillVersion({
       workspaceDir,
       targetSkillFile: skillFile,
-      proposal,
+      proposal: makeProposal(skillFile),
       symlinkPolicy,
-      confirmRevoke: true,
       env: testState.env,
     });
     expect(outcome.status).toBe("ok");
     if (outcome.status === "ok") {
-      expect(outcome.revoked).toBe(true);
       expect(outcome.restoredVersion).toBeUndefined();
     }
     expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化前原始版");
@@ -383,7 +347,6 @@ describe("rollbackSkillVersion", () => {
     expect(first.status).toBe("ok");
     if (first.status === "ok") {
       expect(first.restoredVersion).toBe("v2");
-      expect(first.revoked).toBeUndefined();
     }
     expect(await fs.readFile(skillFile, "utf8")).toContain("# V2");
 
@@ -402,18 +365,16 @@ describe("rollbackSkillVersion", () => {
     expect(await fs.readFile(skillFile, "utf8")).toContain("# V1");
   });
 
-  // 1125 口径：链空 ≠ 无可回退 —— apply 一向会写老表单条快照
-  // （skill_workshop_proposal_rollbacks），旧 runtime 应用 / 链追加失败的技能
-  // 快照在老表里。老表兜底 = 撤销这次进化路线。
-  it("链空时老表兜底：恢复 apply 前内容并给出上一条提案的版本号", async () => {
+  // 1125c（产品推翻撤销线）：链空 = 原版行为 skipped「no rollback chain」——
+  // 不再做老表快照兜底恢复（那条是撤销线的一部分，已删）。老表里有快照也照旧
+  // skipped：这是产品口径（最后一个版本回退提示原文案），不是数据缺失。
+  it("链空时 skipped（no rollback chain，老表有快照也一样）", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
-    // 点击的那张卡（applied）；更早一条 applied 提案提供版本标签。
-    const earlierAppliedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
     seedProposalRow(skillFile, "daily-brief-p1", {
       proposedVersion: "v1",
-      appliedAt: earlierAppliedAt,
+      appliedAt: new Date(Date.now() - 2 * DAY_MS).toISOString(),
     });
     const clicked = makeProposal(skillFile);
     const database = openOpenClawStateDatabase({ env: testState.env });
@@ -432,17 +393,16 @@ describe("rollbackSkillVersion", () => {
       symlinkPolicy,
       env: testState.env,
     });
-    expect(outcome.status).toBe("ok");
-    if (outcome.status === "ok") {
-      expect(outcome.restoredVersion).toBe("v1");
-      expect(outcome.revoked).toBeUndefined();
+    expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toContain("no rollback chain");
     }
-    expect(await fs.readFile(skillFile, "utf8")).toContain("# 上一条提案的产出");
-    // 被撤销的这次进化 applied → rejected（不采纳）。
+    // 磁盘未动、提案状态保持 applied。
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化后");
     const row = database.db
       .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
       .get(clicked.id) as { status: string } | undefined;
-    expect(row?.status).toBe("rejected");
+    expect(row?.status).toBe("applied");
   });
 
   it("链空且老表也没有快照：skipped（no rollback chain）", async () => {

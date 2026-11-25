@@ -260,24 +260,17 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
     SkillWorkshopIpcChannel.Rollback,
     async (
       _event,
-      options: {
-        agentId?: string;
-        proposalId: string;
-        expectedRevisionHash: string;
-        /** 1125 撤销确认：true = 用户已在确认框点过确认，引擎直接执行撤销路线。 */
-        confirmRevoke?: boolean;
-      },
+      options: { agentId?: string; proposalId: string; expectedRevisionHash: string },
     ): Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>> =>
       // 1118（自进化 S4）：引擎网关 skills.proposals.rollback。回退到哪一版由引擎侧
-      // 回退链决定；skipped（含 reason）与 needsConfirm（1125 撤销两段式确认）
-      // 原样透传给渲染层展示。乐观锁与 apply 同款（expectedRevisionHash 必填），
-      // 代码靠 SKILL_PROPOSAL_REVISION_CHANGED 判。
+      // 回退链决定；skipped（含 reason）原样透传给渲染层展示。乐观锁与 apply 同款
+      // （expectedRevisionHash 必填），代码靠 SKILL_PROPOSAL_REVISION_CHANGED 判。
+      // 1125c：撤销/不采纳线已按产品口径删除，最后一个版本回退 = 原版 skipped 提示。
       respond<SkillProposalRollbackResult>(
         'skills.proposals.rollback',
         withAgent(options?.agentId, {
           proposalId: options?.proposalId,
           expectedRevisionHash: options?.expectedRevisionHash,
-          ...(options?.confirmRevoke ? { confirmRevoke: true } : {}),
         }),
       ),
   );

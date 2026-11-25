@@ -913,39 +913,23 @@ export const SkillsProposalRollbackParamsSchema = closedObject({
   expectedRevisionHash: Sha256String,
   correlationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   reason: Type.Optional(Type.String()),
-  /**
-   * 1125 (two-phase revoke confirmation): when set, the engine executes the
-   * revoke path (last version) immediately. Without it, the revoke path
-   * returns status "needsConfirm" and does not touch disk or proposal state;
-   * the client re-sends with this flag after the user confirms the dialog.
-   */
-  confirmRevoke: Type.Optional(Type.Boolean()),
 });
 
 /**
  * Rollback outcome: ok = disk restored to the previous version, skipped = guarded.
- *
- * 1125 (rollback semantics): ok additionally carries `restoredVersion` (the
- * proposal version label of the version now active on disk, e.g. "v2" — same
- * source as the board card's V2.0) or `revoked: true` when this rollback voided
- * the first evolution of the skill (create evolution removed / update evolution
- * restored to the pre-evolution body).
+ * 1125: ok carries `restoredVersion` (the proposal version label of the version
+ * now active on disk, e.g. "v2" — same source as the board card's V2.0).
+ * 1125c: the revoke/"not adopted" line (revoked / needsConfirm / revokeKind /
+ * confirmRevoke) was removed per product decision — the last version rolls
+ * back to the original skipped notice.
  */
 export const SkillsProposalRollbackResultSchema = closedObject({
-  status: Type.Union([
-    Type.Literal("ok"),
-    Type.Literal("skipped"),
-    Type.Literal("needsConfirm"),
-  ]),
+  status: Type.Union([Type.Literal("ok"), Type.Literal("skipped")]),
   reason: Type.Optional(Type.String()),
   /** The chain sequence of the version that was retired by this rollback. */
   restoredSequence: Type.Optional(Type.Integer({ minimum: 1 })),
   /** The proposal version label (e.g. "v2") of the version restored onto disk. */
   restoredVersion: Type.Optional(NonEmptyString),
-  /** True when this rollback revoked the evolution itself (first evolution void). */
-  revoked: Type.Optional(Type.Boolean()),
-  /** needsConfirm only: which revoke action awaits confirmation. */
-  revokeKind: Type.Optional(Type.Union([Type.Literal("create"), Type.Literal("update")])),
   targetSkillFile: NonEmptyString,
 });
 
