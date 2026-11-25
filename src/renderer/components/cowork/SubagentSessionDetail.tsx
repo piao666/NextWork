@@ -168,7 +168,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span
             className={`h-2 w-2 shrink-0 rounded-full ${
-              status === 'done' ? 'bg-green-500' : status === 'error' ? 'bg-red-500' : 'bg-blue-500 animate-pulse'
+              status === 'done' ? 'bg-green-500' : status === 'error' ? 'bg-red-500' : 'activity-indicator-dot bg-blue-500'
             }`}
           />
           <span className="min-w-0 truncate text-sm font-medium text-foreground">

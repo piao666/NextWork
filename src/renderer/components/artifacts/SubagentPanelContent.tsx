@@ -42,6 +42,8 @@ const getSubagentStatusLabel = (status: SubagentSessionSummary['status']): strin
  * 带文字的状态胶囊（抄自上游 LobsterAI SubagentStatusBadge）：运行中蓝色 +
  * 脉冲圆点、出错红色、完成绿色。替代原先裸的小圆点——只有颜色没有文字，
  * 用户分不清蓝点红点各是什么。2026-11-09。
+ * 运行态圆点动画 2026-11-25 对齐主对话工作圆点：animate-pulse 换成全局
+ * activity-indicator-dot（呼吸+涟漪），只换动画，颜色仍走 bg-current。
  */
 const SubagentStatusBadge: React.FC<{ status: SubagentSessionSummary['status'] }> = ({ status }) => (
   <span
@@ -54,7 +56,7 @@ const SubagentStatusBadge: React.FC<{ status: SubagentSessionSummary['status'] }
     }`}
   >
     <span
-      className={`h-1.5 w-1.5 shrink-0 rounded-full bg-current ${status === 'running' ? 'animate-pulse' : ''}`}
+      className={`h-1.5 w-1.5 shrink-0 rounded-full bg-current ${status === 'running' ? 'activity-indicator-dot' : ''}`}
       aria-hidden="true"
     />
     {getSubagentStatusLabel(status)}
