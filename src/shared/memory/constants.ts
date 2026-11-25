@@ -20,6 +20,7 @@ export const MemoryWrite = {
   FileName: 'MEMORY.md',
   MaxTextBytes: 16_384,
   MaxFileBytes: 4_194_304,
+  LockTimeoutMs: 60_000,
 } as const;
 
 export interface MemoryWriteRequest {

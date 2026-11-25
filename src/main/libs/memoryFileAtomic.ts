@@ -60,25 +60,117 @@ export function assertMemoryRevision(content: string, revision?: string): void {
   }
 }
 
+interface MemoryLockOwner {
+  token: string;
+  pid: number;
+  createdAt: number;
+}
+
+interface MemoryLockSnapshot {
+  owner: MemoryLockOwner;
+  stat: fs.BigIntStats;
+}
+
+const activeMemoryLocks = new Map<string, MemoryLockOwner>();
+
+function readMemoryLockSnapshot(lockPath: string): MemoryLockSnapshot | undefined {
+  const stat = fs.lstatSync(lockPath, { bigint: true });
+  if (!stat.isFile() || stat.size > 1024) return undefined;
+  const content = fs.readFileSync(lockPath, 'utf8');
+  let owner: Partial<MemoryLockOwner> | null;
+  try {
+    owner = JSON.parse(content) as Partial<MemoryLockOwner> | null;
+  } catch {
+    return undefined;
+  }
+  if (!owner || typeof owner.token !== 'string' || !owner.token.trim()
+    || typeof owner.pid !== 'number' || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 2_147_483_647
+    || typeof owner.createdAt !== 'number' || !Number.isSafeInteger(owner.createdAt) || owner.createdAt <= 0) return undefined;
+  return { owner: owner as MemoryLockOwner, stat };
+}
+
+function sameMemoryLockOwner(left: MemoryLockOwner, right: MemoryLockOwner): boolean {
+  return left.token === right.token && left.pid === right.pid && left.createdAt === right.createdAt;
+}
+
+function recoverStaleMemoryLock(lockPath: string): boolean {
+  try {
+    const snapshot = readMemoryLockSnapshot(lockPath);
+    if (!snapshot) {
+      console.warn('[Memory] Invalid lock requires inspection.', { lockPath });
+      return false;
+    }
+    const { owner } = snapshot;
+    let ownerExited = false;
+    try {
+      process.kill(owner.pid, 0);
+    } catch (error) {
+      ownerExited = (error as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+    const expired = Date.now() - owner.createdAt >= MemoryWrite.LockTimeoutMs;
+    if (!ownerExited && !expired) return false;
+    console.warn('[Memory] Recovering stale lock.', { lockPath, ...owner, ownerExited, expired });
+    const current = readMemoryLockSnapshot(lockPath);
+    if (!current || !sameMemoryLockOwner(owner, current.owner)
+      || snapshot.stat.dev !== current.stat.dev || snapshot.stat.ino !== current.stat.ino) {
+      console.warn('[Memory] Stale lock changed; recovery skipped.', { lockPath });
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    console.warn('[Memory] Stale lock removed; retrying acquisition once.', { lockPath, ...owner });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    console.warn('[Memory] Stale lock recovery failed.', { lockPath }, error);
+    return false;
+  }
+}
+
+function acquireMemoryLock(filePath: string, lockPath: string): number {
+  if (activeMemoryLocks.has(lockPath)) {
+    throw new MemoryWriteConflictError(filePath, MemoryErrorCode.LockBusy);
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return fs.openSync(lockPath, 'wx', 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (attempt !== 0 || !recoverStaleMemoryLock(lockPath)) break;
+    }
+  }
+  throw new MemoryWriteConflictError(filePath, MemoryErrorCode.LockBusy);
+}
+
+function assertActiveMemoryLock(filePath: string): void {
+  const lockPath = path.resolve(filePath) + '.lock';
+  const owner = activeMemoryLocks.get(lockPath);
+  if (!owner) return;
+  if (Date.now() - owner.createdAt >= MemoryWrite.LockTimeoutMs) {
+    throw new MemoryWriteConflictError(filePath, MemoryErrorCode.LockBusy);
+  }
+  try {
+    const snapshot = readMemoryLockSnapshot(lockPath);
+    if (snapshot && sameMemoryLockOwner(owner, snapshot.owner)) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  throw new MemoryWriteConflictError(filePath, MemoryErrorCode.LockBusy);
+}
+
 export function withMemoryFileLockSync<Result>(filePath: string, action: () => Result): Result {
   assertMemoryPathSafe(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const lockPath = filePath + '.lock';
+  const lockPath = path.resolve(filePath) + '.lock';
   const token = crypto.randomUUID();
-  let descriptor: number;
+  const descriptor = acquireMemoryLock(filePath, lockPath);
+  const owner = { token, pid: process.pid, createdAt: Date.now() };
   try {
-    descriptor = fs.openSync(lockPath, 'wx', 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new MemoryWriteConflictError(filePath, MemoryErrorCode.LockBusy);
-    }
-    throw error;
-  }
-  try {
-    fs.writeFileSync(descriptor, JSON.stringify({ token, pid: process.pid, createdAt: Date.now() }));
+    fs.writeFileSync(descriptor, JSON.stringify(owner));
     fs.fsyncSync(descriptor);
+    activeMemoryLocks.set(lockPath, owner);
     return action();
   } finally {
+    activeMemoryLocks.delete(lockPath);
     fs.closeSync(descriptor);
     try {
       const owner = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { token?: string };
@@ -99,6 +191,7 @@ export function writeMemoryFileAtomicSync(
   if (Buffer.byteLength(content, 'utf8') > MemoryWrite.MaxFileBytes) {
     throw new MemoryFileError(MemoryErrorCode.TooLarge, 'Memory file exceeds the supported size.');
   }
+  assertActiveMemoryLock(filePath);
   assertMemoryRevision(readMemoryContent(filePath), options.expectedHash);
   const temporaryPath = filePath + '.' + crypto.randomUUID() + '.tmp';
   let descriptor: number | undefined;
@@ -109,6 +202,7 @@ export function writeMemoryFileAtomicSync(
     fs.closeSync(descriptor);
     descriptor = undefined;
     assertMemoryRevision(readMemoryContent(filePath), options.expectedHash);
+    assertActiveMemoryLock(filePath);
     fs.renameSync(temporaryPath, filePath);
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);

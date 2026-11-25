@@ -21,9 +21,9 @@ afterEach(() => {
 });
 
 describe('memory file transaction', () => {
-  test('never waits for or steals an existing lock, even if it looks stale', () => {
+  test('never waits for or steals a live unexpired lock', () => {
     const { filePath } = fixture();
-    fs.writeFileSync(filePath + '.lock', JSON.stringify({ token: 'owner', pid: process.pid, createdAt: 0 }));
+    fs.writeFileSync(filePath + '.lock', JSON.stringify({ token: 'owner', pid: process.pid, createdAt: Date.now() }));
     const action = vi.fn();
     expect(() => withMemoryFileLockSync(filePath, action)).toThrow(expect.objectContaining({ code: MemoryErrorCode.LockBusy }));
     expect(action).not.toHaveBeenCalled();

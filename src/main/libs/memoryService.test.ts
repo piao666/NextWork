@@ -27,6 +27,32 @@ function fixture(enabled = true) {
 const request = { text: 'Use Chinese', agentId: 'main', sessionKey: 'agent:main:lobsterai:session' };
 
 describe('controlled memory gate', () => {
+  test('agent writes recover an expired lock while preserving existing entries', () => {
+    const { service, filePath } = fixture();
+    service.create({ text: 'existing' });
+    fs.writeFileSync(filePath + '.lock', JSON.stringify({ token: 'stale', pid: process.pid, createdAt: Date.now() - MemoryWrite.LockTimeoutMs }));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(service.writeFromAgent(request)).toMatchObject({ success: true });
+    const raw = service.readRaw();
+    expect(raw).toMatchObject({ success: true, content: expect.stringContaining('existing') });
+    expect(raw).toMatchObject({ content: expect.stringContaining(request.text) });
+    expect(fs.existsSync(filePath + '.lock')).toBe(false);
+  });
+
+  test('settings raw saves recover an expired lock even when agent memory is disabled', () => {
+    const { service, filePath } = fixture(false);
+    service.create({ text: 'existing' });
+    fs.writeFileSync(filePath + '.lock', JSON.stringify({ token: 'stale', pid: process.pid, createdAt: Date.now() - MemoryWrite.LockTimeoutMs }));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(service.writeFromAgent(request)).toMatchObject({ code: MemoryErrorCode.Disabled });
+    expect(fs.existsSync(filePath + '.lock')).toBe(true);
+    const raw = service.readRaw();
+    if (!raw.success) throw new Error('Expected snapshot');
+    expect(service.writeRaw({ content: '- saved manually\n', revision: raw.revision })).toMatchObject({ success: true });
+    expect(service.readRaw()).toMatchObject({ content: '- saved manually\n' });
+    expect(fs.existsSync(filePath + '.lock')).toBe(false);
+  });
+
   test('retains section-based search and physical entry references', () => {
     const { service, filePath } = fixture();
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
