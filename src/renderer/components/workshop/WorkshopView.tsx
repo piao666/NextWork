@@ -86,7 +86,7 @@
  *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
  *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -580,6 +580,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     entry: SkillProposalManifestEntry;
     revisionHash: string;
     revokeKind: 'create' | 'update';
+    /** 当前卡片的提案版本（如 'v2'）—— 描述文案「确定后将从 V2.0 回退至…」用。 */
+    currentVersion?: string;
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -1458,6 +1460,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         entry,
         revisionHash,
         revokeKind: outcome.revokeKind ?? 'update',
+        currentVersion: detail?.record?.proposedVersion,
       });
       return;
     }
@@ -2609,50 +2612,72 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       )}
 
       {/* 【2026-11-25 撤销确认】最后一个版本点回退（= 撤销这次进化 / 不采纳）前
-          的确认框。2026-11-25 样式定稿（用户给的完整 class 串 + 字阶）：
-          外壳沿用 AgentConfirmDialog 的 modal-content 那套（w-full max-w-sm
-          rounded-2xl border shadow-modal，Modal 底座不变），**标题不再复用**
-          agent 侧组件的 16px 语义色—— 按设计稿自绘：
-          PingFang SC / 17px / 500 / 24px / T1 #000000（浅色主题下就是纯黑，
-          深色下跟 AgentConfirmDialog 一样保持前景色不写死 —— #000000 在深色
-          主题上会变隐形字，这是既有口径：设计稿 T1 = 近黑，主题翻转时用
-          text-foreground）。
-          标题文案分版本（用户口径）：create 撤销（删技能）=「当前的」，
-          update 撤销（恢复进化前）=「回退到进化前版本」—— 都不带问号。 */}
+          的确认框。2026-11-25 样式定稿（用户给的设计稿逐项落）：
+          - 弹窗 padding 24px（.workshop-revoke-dialog，index.css）；
+          - 标题：17px/500/24px/T1 —— create 撤销「当前的」、update 撤销
+            「回退到进化前版本」（不带问号）；
+          - 标题下间距 8px；描述 14px/400，**拼接式**：数值（版本号）同字阶
+            加粗（<strong>），如「确定后将从 V2.0 回退至进化前版本」；
+          - 按钮行上间距 24px：取消 = hover 底 + T2 字色；确认 = #181818 底
+            白字（颜色都走主题变量，见 index.css 那段的口径注释）。 */}
       {revokeConfirm && (
         <Modal
           onClose={handleRevokeCancel}
           overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
-          className="modal-content non-draggable w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
+          className="modal-content non-draggable relative w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
         >
-          <div className="px-5 py-4">
-            <h2
-              className="text-[17px] font-medium leading-6 tracking-normal text-foreground"
-              style={{ fontFamily: "'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif" }}
-            >
-              {revokeConfirm.revokeKind === 'create' ? '当前的' : '回退到进化前版本'}
-            </h2>
-            <p className="mt-1.5 text-sm leading-5 text-secondary">
-              {revokeConfirm.revokeKind === 'create'
-                ? '当前已是最后一个版本。确认后这条进化将不采纳，进化新建的技能会被移除。'
-                : '当前已是最后一个版本。确认后这条进化将不采纳，技能内容会恢复到进化之前。'}
-            </p>
-          </div>
-          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-4">
+          <div className="workshop-revoke-dialog">
+            {/* 右上角关闭（1125 用户补）：同弹窗族（AdjustProposalDialog）的规格 ——
+                XMark 图标 20×20、#6B6B6B 灰（浅色；深色翻白由挂点类管）、hover 浮底。
+                -mr-1 -mt-1 吃掉图标自身的视觉留白，让它贴住弹窗 padding 的右上角。 */}
             <button
               type="button"
               onClick={handleRevokeCancel}
-              className="px-4 py-2 text-sm font-medium rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+              aria-label="关闭"
+              className="workshop-revoke-close absolute right-5 top-5 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
             >
-              取消
+              <XMarkIcon className="h-5 w-5" />
             </button>
-            <button
-              type="button"
-              onClick={handleRevokeConfirm}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-destructive text-destructive-foreground hover:opacity-90 transition-opacity"
-            >
-              确认不采纳
-            </button>
+            <h2 className="workshop-revoke-dialog-title">
+              {revokeConfirm.revokeKind === 'create' ? '当前的' : '回退到进化前版本'}
+            </h2>
+            <p className="workshop-revoke-dialog-body">
+              {revokeConfirm.currentVersion ? (
+                <>
+                  确定后将从{' '}
+                  <strong>
+                    V
+                    {(() => {
+                      const bare = revokeConfirm.currentVersion!.replace(/^v/i, '');
+                      return /^\d+$/.test(bare) ? `${bare}.0` : bare;
+                    })()}
+                  </strong>{' '}
+                  {revokeConfirm.revokeKind === 'create'
+                    ? '回退至初始版本，进化新建的技能会被移除。'
+                    : '回退至进化前版本。'}
+                </>
+              ) : revokeConfirm.revokeKind === 'create' ? (
+                '确定后这条进化将不采纳，进化新建的技能会被移除。'
+              ) : (
+                '确定后这条进化将不采纳，技能内容会恢复到进化之前。'
+              )}
+            </p>
+            <div className="workshop-revoke-dialog-actions">
+              <button
+                type="button"
+                onClick={handleRevokeCancel}
+                className="workshop-revoke-cancel-button"
+              >
+                取 消
+              </button>
+              <button
+                type="button"
+                onClick={handleRevokeConfirm}
+                className="workshop-revoke-confirm-button"
+              >
+                确 定
+              </button>
+            </div>
           </div>
         </Modal>
       )}

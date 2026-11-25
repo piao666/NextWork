@@ -453,7 +453,11 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
               onClick={() => onRollback(entry)}
               disabled={!canRollback}
               title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法回退'}
-              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+              // 1125（用户给的设计稿）：黑底白字主按钮（#181818 底白字，主题变量
+              // 落地见 index.css 的 .workshop-rollback-primary-button 注释）；
+              // 基础规格（32px 高 / 8px 圆角 / 左右 16px / 14px 字）仍由
+              // PROPOSAL_ACTION_BUTTON_CLASS 提供，别重复写。
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} workshop-rollback-primary-button`}
             >
               回退上一版
             </button>
