@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import { CoworkActivityStage } from '../../../shared/cowork/constants';
+import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   type ActivityChunkEntry,
@@ -29,6 +30,7 @@ import {
   getToolStepDisplay,
   isActivityConsolidatedItem,
   isCronThinkingRestatementSegment,
+  isDuplicateGeneratedVideoAssistantMessage,
   isHiddenTurnItem,
   isScheduledTaskTurn,
   isSupersededAssistantMessage,
@@ -1466,4 +1468,81 @@ test('bracket stripping never rewrites a real filename', () => {
   // 包裹用的引号才是噪声。
   expect(getToolActivityText('exec', { command: 'cat "报告.pdf"' }, 'completed'))
     .toBe('查看 报告.pdf');
+});
+
+// ── 2026-11-25 报障（你好-3c7bcb2d）「视频生成轮底部没模型名」回归 ──────────────
+// 引擎 system-prompt 契约要求模型最终回复自带 MEDIA: 行 + markdown 文件链接，
+// 与「引擎补的重复播报行」同貌。旧判据把整条真实最终回复吞掉（正文+meta 行
+// 全没）。豁免口径：剥掉播报壳（MEDIA token / 文件链接 / 裸路径 / 播报短语）
+// 后还有实质文字的不吞；只剩空壳的照旧吞。
+const createVideoArtifact = (id: string, filePath: string): Artifact => ({
+  id,
+  messageId: `${id}-msg`,
+  sessionId: 'session-video-test',
+  type: 'video',
+  title: 'generated video',
+  content: '',
+  filePath,
+  createdAt: 1,
+});
+
+const createAssistantVideoReply = (id: string, content: string): CoworkMessage => ({
+  id,
+  type: 'assistant',
+  content,
+  timestamp: 1,
+  metadata: { model: 'deepseek-v4.1-flash-1017' },
+});
+
+const VIDEO_REPLY_ARTIFACT = createVideoArtifact(
+  'art-video-1',
+  '/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+);
+
+test('real final video reply with MEDIA token and file link is not swallowed', () => {
+  // 报障原样复刻：模型总结 + MEDIA 行 + 文件链接，全都要展示（含 meta 行模型名）。
+  const message = createAssistantVideoReply('msg-final', [
+    '视频已经生成好了，画面是竖屏 9:16、时长 8 秒、带同步人声：',
+    '',
+    '- 场景：阳光充足的温暖房间，一位扎双马尾、穿浅粉色连衣裙的中国小女孩对着镜头甜笑唱歌',
+    '- 歌词：「我爱你，爱着你，就像老鼠爱大米」',
+    '',
+    'MEDIA:/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+    '',
+    '[generated-video-20261125-100943-1.mp4](file:///Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4)',
+    '',
+    '如果需要调整，比如换成横屏、加长到 12 秒，告诉我方向。',
+  ].join('\n'));
+  expect(isDuplicateGeneratedVideoAssistantMessage(message, [VIDEO_REPLY_ARTIFACT])).toBe(false);
+});
+
+test('pure video announcement shell is still swallowed', () => {
+  // 引擎/工具补的重复播报行：只有播报短语 + 文件链接，剥完是空壳，照旧吞。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-announce',
+      '视频已生成：\n[generated-video-20261125-100943-1.mp4](file:///Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4)',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(true);
+
+  // 只有 MEDIA token 行的空壳同样吞。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-media-token-only',
+      'MEDIA:/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(true);
+});
+
+test('video reply not referencing the artifact path is never swallowed', () => {
+  // 正文提的是别的视频路径，与本轮 artifact 无关，判据前置就返回 false。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-other-path',
+      '视频已生成 [other.mp4](file:///Users/limengke/other.mp4)',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(false);
 });
