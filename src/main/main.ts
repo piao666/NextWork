@@ -350,6 +350,7 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import { reconcileInterruptedStreamingMessages } from './libs/agentEngine/interruptedStreamReconcile';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
 import {
   appendRoutingLedgerEntry,
@@ -15483,6 +15484,12 @@ if (sessionAgentId !== 'main') {
         console.warn('[CoworkIPC] session:get rejected a session that belongs to another account.');
         return { success: false, error: 'Session not found' };
       }
+      // 2026-11-25 修复（会话 7d755520 报障「底部没模型名」）：进程硬杀会跳过全部
+      // 流式收尾路径，悬空消息（isStreaming:true / isFinal:false）永远停在库里——
+      // 正文半截、模型名缺失。读会话前先收口：置终态 + 按 routing 台账回填模型名。
+      // 护栏与口径见 interruptedStreamReconcile.ts 文件头；必须放在 getSession
+      // 之前，下面的返回值才能带着收口后的 metadata。
+      reconcileInterruptedStreamingMessages(getCoworkStore(), sessionId);
       const session = getCoworkStore().getSession(sessionId);
       if (session) {
         // Same composed-replay expansion as startSession/getMessages: this
@@ -16745,6 +16752,15 @@ if (sessionAgentId !== 'main') {
      * 原模型是否仍在白名单。保守口径见 openClawModelAllowedByEnginePolicy。
      */
     isModelAllowedByEngine: modelRef => openClawModelAllowedByEnginePolicy(modelRef),
+    /**
+     * [2026-11-25] 发起前预检拦截（runJob 的所有来路共用：手动运行 / 超时重试 /
+     * 空产出补跑）：任务钉的模型确定已不在**服务端模型目录**（口径：以后端
+     * modellist 为准，不以 NewAPI 通道行为为准）→ run 不发给引擎，经这里往任务
+     * 会话补一条「模型已不可用」提示条。同步、不许抛（service 侧已兜异常）。
+     */
+    onPinnedModelUnavailableRunBlocked: ({ jobId, model }) => {
+      openClawRuntimeAdapter.surfaceCronModelUnavailableBlocked(jobId, model);
+    },
     /**
      * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
      * 补一条结论。同步、不许抛（同上）。

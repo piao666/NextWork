@@ -149,6 +149,14 @@ const AssistantMessageMeta: React.FC<{
           <span>{modelLabel}</span>
         </span>
       )}
+      {/* 2026-11-25（会话 7d755520 报障）：流式被应用重启打断的消息由
+          interruptedStreamReconcile 收口成终态后带此标记。半截正文 + 正常
+          模型名/时间看起来像「模型只回了半句」，这行小灰字把真相说清楚。 */}
+      {turnMetadata?.interruptedByRestart === true && (
+        <span className="inline-flex items-center gap-1">
+          <span>{i18nService.t('coworkStreamInterruptedByRestart')}</span>
+        </span>
+      )}
       {showTimestamp && <span>{formatMessageDateTime(message.timestamp)}</span>}
     </div>
   );

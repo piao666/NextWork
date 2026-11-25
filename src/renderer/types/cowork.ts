@@ -95,6 +95,12 @@ export interface CoworkMessageMetadata {
   isStreaming?: boolean;
   isFinal?: boolean;
   /**
+   * 流式输出被应用重启拦腰打断，终稿（含模型名）从未落地，由主进程
+   * interruptedStreamReconcile 在下次打开会话时收口。meta 行据此画一行
+   * 小灰字「应用重启时被中断」。只在收口路径写，正常轮次没有。
+   */
+  interruptedByRestart?: boolean;
+  /**
    * 已经画在界面上、还没等到主进程回显的乐观用户气泡（见
    * renderer/services/cowork.ts 的 addOptimisticUserMessage）。主进程把这条
    * turn 写进对话后，整条消息会被它回显的那条替换掉，这个标记只在等待期间存在。

@@ -2247,6 +2247,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 保留（如实测量），只把谓词换成「执行失败」。
     coworkTurnFailedFor: '执行失败 · {duration}',
     coworkTurnFailed: '执行失败',
+    // 悬空流式消息被 interruptedStreamReconcile 收口时，meta 行的小灰字标记
+    // （正文半截 + 有模型名 = 流式被应用重启打断，不是模型只回了半句）。
+    coworkStreamInterruptedByRestart: '应用重启时被中断',
     coworkTurnToggleProcess: '展开或收起处理过程',
     coworkGoalStatusActive: '进行中',
     coworkGoalStatusPaused: '已暂停',
@@ -7266,6 +7269,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkTurnPaused: 'Paused',
     coworkTurnFailedFor: 'Failed · {duration}',
     coworkTurnFailed: 'Failed',
+    coworkStreamInterruptedByRestart: 'Interrupted by app restart',
     coworkTurnToggleProcess: 'Expand or collapse the work process',
     coworkGoalStatusActive: 'Pursuing',
     coworkGoalStatusPaused: 'Paused',
