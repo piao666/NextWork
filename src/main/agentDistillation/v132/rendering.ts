@@ -20,6 +20,7 @@ import { renderingCompatibility } from './compatibility';
 import { renderV132Fallback } from './fallback';
 import { retainsResolvedSkillContent, skillContentInstructions, skillContentPolicy } from './skillContent';
 import { skillNamingInstructions, skillNamingPolicy } from './skillNaming';
+import { skillResourcePolicy } from './skillResources';
 import { normalizeV132Routing, validateV132Profile, validateV132Skill } from './validation';
 
 const renderingPolicy = 'engineer-render-v132-final-v1';
@@ -49,7 +50,7 @@ export async function renderV132Artifacts(options: {
   for (const task of agents.mission.tasks) task.skill_id = task.skill_id ? ids.get(task.skill_id) ?? null : null;
   for (const route of agents.routing) route.skill_id = route.skill_id ? ids.get(route.skill_id) ?? null : null;
   const fingerprint = `${renderingPolicy}:${crypto.createHash('sha256').update(JSON.stringify({
-    prompts: prompts.render, compatibility, roleContext, skillContentPolicy, skillNamingPolicy, skillInstructionsPolicy, agentsPresentationPolicy, agentsFactRepairPolicy, extraction, mapping,
+    prompts: prompts.render, compatibility, roleContext, skillContentPolicy, skillNamingPolicy, skillResourcePolicy, skillInstructionsPolicy, agentsPresentationPolicy, agentsFactRepairPolicy, extraction, mapping,
     files: stored.job.files.map(file => ({ id: file.id, name: file.name, hash: file.hash, excluded: file.excluded, errorCode: file.errorCode })),
     context: [stored.input.name, stored.input.goal, stored.input.taskPlan],
   })).digest('hex')}`;

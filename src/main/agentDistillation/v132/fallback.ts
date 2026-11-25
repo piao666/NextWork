@@ -6,6 +6,7 @@ import type { EvidenceInput } from '../v13/evidence';
 import { renderDecisionArtifacts } from '../v131/deterministicRendering';
 import { isExecutableSkill } from '../v131/partialSkills';
 import { presentAgentsProfile } from './agentsPresentation';
+import { guardMissingSkillResources } from './skillResources';
 
 export const continuity = [
   '- 使用会话上下文：先使用已提供的 `IDENTITY.md`、`USER.md`、`AGENTS.md` 内容，缺少必要上下文时再读取相应文件。',
@@ -46,7 +47,7 @@ export function renderV132Fallback(extraction: ExtractionV13, agentId: string, s
     skill.content = skill.content.split(/(?=^## )/m).filter(section => !/^## [^\n]+\n- \(暂无\)\s*$/.test(section)).join('');
     for (const asset of skill.assets ?? []) skill.content = skill.content.replaceAll(`\`assets/${asset.name}\``, `\`{baseDir}/assets/${asset.name}\``);
     skill.content = skill.content.trim();
-    Object.assign(skill, paginateSkillInstructions(skill));
+    Object.assign(skill, paginateSkillInstructions(guardMissingSkillResources(skill)));
   }
   validateArtifacts(artifacts);
   return artifacts;

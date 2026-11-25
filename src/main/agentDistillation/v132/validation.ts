@@ -6,10 +6,11 @@ import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { semanticSkillName } from '../../../shared/skills/distilledNames';
 import { type GeneratedSkill, markdownText } from '../artifacts';
-import { resolvedSkillContent, skillInstructionFiles } from '../skillInstructions';
+import { resolvedSkillContent } from '../skillInstructions';
 import { validDate } from '../v13/rendering';
 import { validateV140User } from '../v140/userProfile';
 import { plainRuleLists } from './fallback';
+import { missingResourceGuard, missingSkillResources } from './skillResources';
 
 const headers = {
   [ProfileFile.Identity]: ['# IDENTITY.md - Who Am I?'],
@@ -79,10 +80,11 @@ export function validateV132Skill(input: string, target: GeneratedSkill): Genera
   const heading = body.split('\n')[0];
   if (heading !== `# ${target.name}` && heading !== `# ${markdownText(target.name)}`) throw new Error('Skill display name differs from resolved name');
   if (!body.slice(heading.length).trim() || /<!--\s*file:/.test(body)) throw new Error('Empty or multiple skill documents');
-  const allowed = new Set([...(target.assets ?? []).map(asset => `{baseDir}/assets/${asset.name}`),
-    ...skillInstructionFiles(target).map(file => file.name)]);
-  for (const match of body.matchAll(/(?:\{baseDir\}\/)?(?:assets|scripts|references)\/[^`\n)<>]+/g)) {
-    if (!allowed.has(match[0])) throw new Error('Skill references an undeclared runtime resource');
+  for (const path of missingSkillResources(body, target)) {
+    const guard = missingResourceGuard(path);
+    if (!body.includes(guard) || !resolvedSkillContent(target).includes(guard)) {
+      throw new Error(`Skill ${target.id} references an undeclared runtime resource: ${path}`);
+    }
   }
   const nameEn = semanticSkillName(metadata.nameEn, metadata.name, target.nameEn);
   const content = ['---', `name: ${target.id}`, `nameZh: ${JSON.stringify(target.name)}`,
