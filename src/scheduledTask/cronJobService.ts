@@ -5,6 +5,8 @@ import {
   CoworkErrorI18nKey,
 } from '../common/coworkErrorClassify';
 import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
+import { isServerCatalogModelAvailable } from '../main/libs/claudeSettings';
+import { t } from '../main/i18n';
 import {
   isManagedSessionKey,
   parseChannelSessionKey,
@@ -400,6 +402,19 @@ interface CronJobServiceDeps {
    * 只读、同步、不许抛（预检侧自己兜异常）。
    */
   isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+  /**
+   * [2026-11-25] 发起前预检拦截（手动运行/超时重试/空产出补跑共用入口 runJob）：
+   * 任务钉的模型**确定不在服务端目录**（isServerCatalogModelAvailable === false，
+   * 口径 = 以后端 modellist 为准，不以 NewAPI 通道行为为准）时，run 直接不发给
+   * 引擎（落点 openclawRuntimeAdapter.surfaceCronModelUnavailableBlocked，往该
+   * 任务的会话补一条「模型已不可用」提示条）。同步、不许抛（runJob 的预检侧
+   * 自己兜异常）。判定为 null（目录未加载/手选专用模型/ref 空）一律放行。
+   */
+  onPinnedModelUnavailableRunBlocked?: (info: {
+    jobId: string;
+    /** 任务钉住的模型（payload.model 原值，含 provider 前缀）。 */
+    model: string;
+  }) => void;
   /**
    * [2026-11-16] Auto 兜底也没救回来（6 连败）→ 任务已自动关闭，往会话里补
    * 一条结论（落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted）。
@@ -1304,6 +1319,11 @@ export class CronJobService {
   }) => void;
   /** 见 CronJobServiceDeps.isModelAllowedByEngine（1124 恢复前预检）。 */
   private readonly isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+  /** 见 CronJobServiceDeps.onPinnedModelUnavailableRunBlocked（1125 发起前预检拦截）。 */
+  private readonly onPinnedModelUnavailableRunBlocked?: (info: {
+    jobId: string;
+    model: string;
+  }) => void;
   /** [2026-11-16] Auto 兜底动作（切 Auto / 恢复 / 六连败关闭）在途的 jobId 集合：
    *  动作本身是异步 cron.update，落库前下一轮 poll 可能又观察到同一个失败跳变 ——
    *  没有这道闸会重复发起（engaged 通知也会重复落）。动作结束（成功或失败）移除。 */
@@ -1377,6 +1397,7 @@ export class CronJobService {
     this.onAutoFallbackExhausted = deps.onAutoFallbackExhausted;
     this.onAutoFallbackRestoreBlocked = deps.onAutoFallbackRestoreBlocked;
     this.isModelAllowedByEngine = deps.isModelAllowedByEngine;
+    this.onPinnedModelUnavailableRunBlocked = deps.onPinnedModelUnavailableRunBlocked;
     this.getSessionModelForRun = deps.getSessionModelForRun;
     this.getCronEmptyRunSupersededRunIds = deps.getCronEmptyRunSupersededRunIds;
     this.taskSnapshot = deps.taskSnapshot;
@@ -1865,6 +1886,14 @@ export class CronJobService {
     // 判一次：已达阈值且仍钉着模型 → 先把 payload.model 清空再跑。失败不拦跑
     //（预检异常/在途冲突时行为退回旧行为，兜底交给 poll）。
     await this.maybeEngageAutoFallbackBeforeManualRun(id);
+    // [2026-11-25] 发起前预检（口径：以后端模型列表为准）：任务钉的模型确定已
+    // 不在服务端目录 → 这轮不发给引擎，直接抛错（三个调用方——手动运行 IPC、
+    // 超时重试、空产出补跑——都有 catch：手动运行把它展示给用户，无人值守路径
+    // 记 warn 不影响主流程），并经钩子往任务会话落一条「模型已不可用」提示条。
+    // 注意顺序在 maybeEngageAutoFallbackBeforeManualRun 之后：已达失败阈值的任务
+    // 先被切到 Auto（payload.model 清空），Auto 兜底轮不该被本闸拦下。
+    // 判定只拦「确定不在」（=== false）；目录未加载/手选专用模型/ref 为空一律放行。
+    await this.rejectRunForUnavailablePinnedModel(id);
     const client = await this.client();
     const result = await client.request<{
       ok?: boolean;
@@ -2751,6 +2780,38 @@ export class CronJobService {
     );
     void this.performAutoFallbackEngage(job, pinnedModel, errorCount)
       .finally(() => this.autoFallbackActionsInFlight.delete(job.id));
+  }
+
+  /**
+   * [2026-11-25] 发起前预检闸（runJob 的所有来路共用：手动运行 IPC、超时重试、
+   * 空产出补跑）。口径（产品/算法拍板）：**以后端模型列表（modellist）为准，
+   * 列表里没有 = 不可用**，不以 NewAPI 通道的实际行为为准——现场 job 5ae2d03a
+   * 「查询北京天气」：qwen3.5-plus 已从目录下架，上游通道却仍 200、引擎 allowlist
+   * 又因 config 重写漂移而放行，任务在「模型不可用」红字下跑成「成功 24.6s」。
+   * 确定不在目录（isServerCatalogModelAvailable === false）→ 这轮不发给引擎：
+   * 抛错（调用方各自 catch：手动运行展示给用户，无人值守路径记 warn）+ 经钩子
+   * 往任务会话落一条「模型已不可用」提示条。
+   *
+   * 判不了（null：目录未加载、手选专用模型、ref 空）与预检自身异常一律放行 ——
+   * 与 isModelAllowedByEngine 同一条纪律：宁可判不了，绝不误判拦下好任务。
+   */
+  private async rejectRunForUnavailablePinnedModel(id: string): Promise<void> {
+    const job = await this.getJobRaw(id);
+    if (!job || job.payload?.kind !== PayloadKind.AgentTurn) return;
+    const pinnedModel = (job.payload.model ?? '').trim();
+    if (!pinnedModel) return; // 未钉模型（Auto / systemEvent 类）不归本闸管。
+    if (isServerCatalogModelAvailable(pinnedModel) !== false) return;
+
+    console.log(
+      `[CronJobService] job ${id} pinned model "${pinnedModel}" is no longer in the server `
+      + 'model catalog; blocking the run before it reaches the engine.',
+    );
+    try {
+      this.onPinnedModelUnavailableRunBlocked?.({ jobId: id, model: pinnedModel });
+    } catch (error) {
+      console.warn(`[CronJobService] model-unavailable notice hook failed for job ${id}:`, error);
+    }
+    throw new Error(t('scheduledTasksFormValidationModelUnavailable'));
   }
 
   /**

@@ -135,6 +135,7 @@ import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
+import { isServerCatalogModelAvailable } from '../claudeSettings';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
   extractAskUserCallFromAssistantText,
@@ -1349,6 +1350,39 @@ export function extractCronJobIdFromSessionKey(sessionKey: unknown): string | nu
   if (typeof sessionKey !== 'string') return null;
   const match = sessionKey.match(/^agent:[^:]+:cron:([^:]+)/i);
   return match ? match[1] : null;
+}
+
+/**
+ * 从 cron finished 事件载荷提取**引擎 job 级**的失败判词（`payload.job.state.lastError`）。
+ *
+ * 为什么需要它（2026-11-25 诊断包 e5049c7e，job e76de74b「每日AI行业新闻」）：同一次
+ * run 的失败，引擎在两个出口给出**两份不同的原文** —— finished 事件的 `payload.error`
+ * （事件级，被引擎 chat/cron 出口洗过的模板，现场是 `⚠️ Agent couldn't generate a
+ * response…`）与 job state 的 `lastError`（结算判词，渲染侧任务详情红字、运行历史
+ * 读的正是它）。客户端两处展示各自拿各的原文归类，界面就出现「详情页说 A、对话错误
+ * 卡说 B」的两句话 —— 与 2026-11-06 修复留痕第五节预言的分叉同构（「数据源本身仍是
+ * 两条链」）。
+ *
+ * 统一方向沿用既有拍板「以详情页为准」：对话错误卡的归类输入优先用 job 级判词
+ * （详情侧同源同字段，输入一致则两句必然一致），事件级 `payload.error` 只作回落。
+ *
+ * 防御「旧值」：只有 job 快照的 `lastStatus` / `lastRunStatus` 明确是 error（本次
+ * finished 广播前引擎已跑完 applyJobResult，失败轮的快照必然带着它）才采用；skipped /
+ * completed / 缺席一律返回 null，回落事件级 —— skipped-preflight 与操作者停用那两条
+ * 判据（吃事件级文本）不受影响。
+ */
+export function extractCronJobLevelLastError(
+  payload: Record<string, unknown>,
+): string | null {
+  const job = isRecord(payload.job) ? payload.job : null;
+  const state = job && isRecord(job.state) ? job.state : null;
+  if (!job || !state) return null;
+  const lastError = typeof state.lastError === 'string' ? state.lastError.trim() : '';
+  if (!lastError) return null;
+  const settledError
+    = state.lastStatus === 'error' || state.lastRunStatus === 'error';
+  if (!settledError) return null;
+  return lastError;
 }
 
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
@@ -14976,6 +15010,34 @@ this.logAssistantModelLabel(
       isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
     ));
 
+    // [2026-11-25] 模型目录闸（口径：以后端模型列表为准，不以 NewAPI 通道行为
+    // 为准）：引擎自己 fire 的轮次（调度 / 手动运行绕过 runJob 预检 / 恢复补跑）
+    // 不经过 CronJobService 的发起前预检，这里在 started 事件上补第二道闸——
+    // 任务钉的模型**确定不在服务端目录**（isServerCatalogModelAvailable === false）
+    // → 立刻停掉这轮 run 并落「模型已不可用」条。现场 job 5ae2d03a：qwen3.5-plus
+    // 已从目录下架，上游通道仍 200、引擎 allowlist 因 config 漂移放行 → 任务在
+    // 「模型不可用」红字下跑成「成功 24.6s」。
+    // 判不了（null：目录未加载 / 手选专用模型 / 未钉模型）一律放行；拦下后本条
+    // 会话不再置 running。停止尽力而为（chat.abort 可能迟到/miss），引擎侧跑完
+    // 也照常入账——但红字条已落，状态不再是无解释的自相矛盾。
+    const blockedPinnedModel = this.extractCronJobPinnedModel(payload);
+    if (blockedPinnedModel && isServerCatalogModelAvailable(blockedPinnedModel) === false) {
+      console.warn(
+        '[CronRunStatus] cron run started with a pinned model no longer in the server catalog; '
+        + 'stopping the run and surfacing a model-unavailable notice.',
+        `Session ${sessionId}.`,
+        `SessionKey ${sessionKey}.`,
+        `Model ${blockedPinnedModel}.`,
+      );
+      this.writeModelUnavailableBlockedNotice(
+        sessionId,
+        isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '',
+        blockedPinnedModel,
+      );
+      this.stopSessionForScheduledTaskHandoff(sessionId);
+      return;
+    }
+
     const session = this.store.getSession(sessionId);
     if (!session || session.status === 'running') return;
 
@@ -15259,7 +15321,27 @@ this.logAssistantModelLabel(
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
       }
-      this.surfaceCronRunFailureMessage(sessionId, runError, payload);
+      // 2026-11-25（诊断包 e5049c7e）：对话错误卡的归类输入优先用引擎 **job 级**判词
+      // （payload.job.state.lastError）—— 任务详情红字 / 运行历史读的就是它。同一次
+      // 失败引擎可能在事件级 error（chat/cron 出口洗过的模板）与 job 级判词里给出
+      // **两份不同原文**（现场：事件级 `⚠️ Agent couldn't generate a response…`，
+      // job 级是 403 预扣费原文），各自归类就成「详情页说 A、对话说 B」的两句话。
+      // 统一方向沿用「以详情页为准」：输入同源，两句必然一致。事件级原文保留在
+      // 技术详情链（errorDetail 由归类输入生成，下面这条 console.log 保留两份
+      // 原文供排查）。job 级缺席 / 快照不是 error 终态（skipped 等正常跳过）时
+      // 原样回落事件级，行为与修复前一致。
+      const jobLevelLastError = extractCronJobLevelLastError(payload);
+      if (jobLevelLastError && jobLevelLastError !== runError) {
+        console.log(
+          '[CronRunStatus] job-level lastError differs from the event error; '
+          + 'classifying the conversation error card with the job-level verdict so the '
+          + 'task detail banner and the conversation card say the same thing. '
+          + `jobId=${typeof payload.jobId === 'string' ? payload.jobId : 'unknown'}, `
+          + `eventError="${runError.replace(/\s+/g, ' ').slice(0, 200)}", `
+          + `jobLevelError="${jobLevelLastError.replace(/\s+/g, ' ').slice(0, 200)}"`,
+        );
+      }
+      this.surfaceCronRunFailureMessage(sessionId, jobLevelLastError ?? runError, payload);
       this.notifySessionsChanged(sessionId);
       // 这一轮也必须在这里收尾 —— 上面那段注释假设的「有 turn 的失败由 lifecycle
       // phase=error 兜底」对 cron 注入的轮**不成立**：引擎把 run 挂在 cron 私有
@@ -16351,6 +16433,75 @@ this.logAssistantModelLabel(
     this.emit('message', sessionId, noticeMsg);
     this.emit('error', sessionId, content);
     this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-25] 模型目录闸的提示条（口径：以后端模型列表为准，列表里没有 =
+   * 不可用，不以 NewAPI 通道行为为准）。两个落条来路共用：
+   *   ① CronJobService.runJob 的发起前预检拦截（钩子 onPinnedModelUnavailableRunBlocked，
+   *      见 surfaceCronModelUnavailableBlocked）；
+   *   ② cron started 事件的第二道闸（markCronSessionRunning 内直接调用）。
+   * 文案与渲染层那条 scheduled-model-unavailable（CoworkPromptInput）完全同句
+   * （scheduledTasksFormValidationModelUnavailable），metadata.error 也走
+   * `model not allowed: <ref>` 同一分类——两条来路落的是同族条，展示与错误
+   * 分层口径一致。幂等沿用 findAlreadySurfacedError（同句文案 + 同 turn）。
+   */
+  private writeModelUnavailableBlockedNotice(
+    sessionId: string,
+    cronJobId: string,
+    model: string,
+  ): void {
+    const content = t('scheduledTasksFormValidationModelUnavailable');
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: `model not allowed: ${model.trim()}`,
+        isError: true,
+        cronJobId: cronJobId || undefined,
+      },
+    });
+    console.log(
+      '[CronRunStatus] scheduled task model no longer in the server catalog; surfacing the model-unavailable notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+      `Model ${model}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-25] CronJobService 发起前预检拦截（onPinnedModelUnavailableRunBlocked
+   * 钩子）的落点：往该任务的会话补一条「模型已不可用」提示条。会话按 jobId 找，
+   * 找不到静默跳过（与介入/恢复受阻那几条同取舍——手动运行路径还有 IPC error
+   * 兜底展示）。同步、不许抛。
+   */
+  surfaceCronModelUnavailableBlocked(jobId: string, model: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeModelUnavailableBlockedNotice(sessionId, normalizedJobId, model);
+  }
+
+  /**
+   * [2026-11-25] 从 cron started 事件的 payload 里取任务钉住的模型
+   * （payload.job.payload.model，agentTurn 类任务才有）。其余形态（systemEvent
+   * 类、未钉模型、字段缺失）返回空串——调用方以「非空且判定 === false」为拦
+   * 截条件，天然跳过 Auto 轮。
+   */
+  private extractCronJobPinnedModel(payload: unknown): string {
+    if (!isRecord(payload)) return '';
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobPayload = job && isRecord(job.payload) ? job.payload : null;
+    if (!jobPayload || jobPayload.kind !== 'agentTurn') return '';
+    return typeof jobPayload.model === 'string' ? jobPayload.model.trim() : '';
   }
 
   /**

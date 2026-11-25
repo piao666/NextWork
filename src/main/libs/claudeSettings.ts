@@ -374,6 +374,38 @@ export function clearServerModelMetadata(): void {
   defaultImageModelId = null;
 }
 
+/**
+ * [2026-11-25] 判定一个模型 ref 是否仍在**服务端目录**（/api/platform/modellist，
+ * 即 serverModelMetadataCache 的来源）里。口径（产品/算法拍板）：以后端模型列表
+ * 为准——列表里没有 = 不可用，**不以 NewAPI 通道的实际行为为准**。现场反例
+ * （job 5ae2d03a「查询北京天气」）：qwen3.5-plus 已从目录下架，上游通道却仍返回
+ * 200，引擎 allowlist 又因 config 重写漂移而放行 → 任务在「模型不可用」的红字下
+ * 跑出一轮「成功 24.6s」，界面自相矛盾。此函数给主进程两道拦截（发起前预检、
+ * cron started 事件闸）提供统一判据。
+ *
+ * 保守口径（与 main.ts openClawModelAllowedByEnginePolicy 的纪律一致：
+ * 宁可判不了，绝不误判 false）：
+ *   - true：ref 剥掉 provider 前缀与 #profile 后缀后的裸 id 在缓存里；
+ *   - false：缓存非空且裸 id 确定不在（手选专用模型除外，见下）；
+ *   - null：ref 空 / 剥不出裸 id / 缓存整体为空（未登录、getModels 尚未返回、
+ *     拉取失败）—— 判不了，调用方一律放行。
+ *
+ * 手选专用（自部署）模型（AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA，如
+ * xjyh-ds-flash）本就不在服务端目录里，但它是合法可跑的通道（详见
+ * coworkAutoFailover.ts 的注释）—— 永远返回 null（判不了），不参与「目录
+ * 没有 = 不可用」的判定，否则用户钉了手选模型的任务会被误拦。
+ */
+export function isServerCatalogModelAvailable(modelRef: string | undefined | null): boolean | null {
+  const ref = (modelRef ?? '').trim().split('#')[0]?.trim() ?? '';
+  if (!ref) return null;
+  const lastSlash = ref.lastIndexOf('/');
+  const bareId = (lastSlash >= 0 ? ref.slice(lastSlash + 1) : ref).trim();
+  if (!bareId) return null;
+  if (isAutoFailoverManualOnlyModel(bareId)) return null;
+  if (serverModelMetadataCache.size === 0) return null;
+  return serverModelMetadataCache.has(bareId);
+}
+
 export function getDefaultImageModelId(): string | null {
   return defaultImageModelId;
 }

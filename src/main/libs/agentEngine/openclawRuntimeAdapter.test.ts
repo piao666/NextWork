@@ -54,6 +54,10 @@ import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
 import { setLanguage, t } from '../../i18n';
+import {
+  clearServerModelMetadata,
+  updateServerModelMetadata,
+} from '../claudeSettings';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
@@ -8002,6 +8006,106 @@ test('chat final: a silent cron run re-runs the job once before surfacing the no
   }
 });
 
+// [2026-11-25] 模型目录闸（口径：以后端模型列表为准，不以 NewAPI 通道行为为
+// 准）：引擎自己 fire 的轮次不经过 runJob 的发起前预检，started 事件上补第二道
+// 闸——任务钉的模型确定不在服务端目录 → 落「模型已不可用」条（与渲染层
+// scheduled-model-unavailable 同文案）+ 停止这轮 run（handoff 停止，无 turn 时补
+// session-scoped abort），会话不再被推成 running。反向钉子是现场 job 5ae2d03a：
+// qwen3.5-plus 已下架，上游通道仍 200 + 引擎 allowlist 漂移放行 → 跑成「成功」。
+test('cron started: pinned model no longer in the server catalog → notice + stop, session stays non-running', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn()); // 与 surfaceCron* 系列同款：emit('error') 需 listener。
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 目录里只有一个无关模型：钉住的 qwen3.5-plus 确定不在。
+  updateServerModelMetadata([{
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  }]);
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        runId: 'run-x',
+      },
+    });
+
+    // 红字条已落（与渲染层同文案、同「model not allowed」错误分类）。
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    // 拦下后不再把会话推成执行中。
+    expect(session.status).not.toBe('running');
+    // 停止侧登记（stoppedSessions 挡住后续 agent 事件重建 ActiveTurn）。
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 目录判不了（缓存为空 → null）时必须放行：任务照常置 running，不落红字条
+// （宁可判不了，绝不误杀 —— 目录未加载的启动窗口里不能把正常任务全拦了）。
+test('cron started: empty server catalog (undecidable) → run proceeds, no notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 不喂目录（缓存空 → null）。
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      jobId: 'job-1125b',
+      job: {
+        id: 'job-1125b',
+        name: '查询北京天气',
+        payload: {
+          kind: 'agentTurn',
+          message: '查询下当日的天气',
+          model: 'lobsterai-server/qwen3.5-plus',
+        },
+      },
+      sessionKey: 'agent:main:cron:job-1125b:run:run-y',
+      runId: 'run-y',
+    },
+  });
+
+  expect(session.messages.some(
+    message => message.type === 'system'
+      && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+  )).toBe(false);
+  expect(session.status).toBe('running');
+});
+
 // 2026-11-18 预算死锁定案（job d0eb3a45 现场：预算被一条 run 花掉后，08:00–08:35
 // 连续 8 个整点槽位零补跑零投递）：预算按 run 重置 —— 下一个**调度槽位**的 run
 // 空跑时重新满额，每轮「要么投递、要么补跑一次」；补跑轮自己空跑不重置（上一条
@@ -9556,6 +9660,124 @@ test('a finished cron run must not settle a session whose active turn is a user 
     },
   });
   expect(store.getSession(session.id)?.status).toBe('completed');
+});
+
+// 2026-11-25（诊断包 e5049c7e，job e76de74b「每日AI行业新闻」）：同一次 run 失败，
+// 引擎在两个出口给出**两份不同原文** —— finished 事件级 `payload.error`（chat/cron
+// 出口洗过的模板 `⚠️ Agent couldn't generate a response…`）与 job 级判词
+// `job.state.lastError`（403 预扣费原文）。任务详情红字 / 运行历史读 job 级，对话
+// 错误卡原先读事件级 —— 各归各的类，界面出现「详情说余额、对话说没生成回复」的
+// 两句话。统一方向沿用既有拍板「以详情页为准」：对话错误卡的归类输入优先用
+// job 级判词（同源同字段，两句必然一致）。
+const NO_VISIBLE_REPLY_EVENT_ERROR
+  = '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+const PRE_DEDUCTION_JOB_LEVEL_ERROR
+  = '预扣费额度失败, 用户剩余额度: ¥0.040083, 需要预扣费额度: ¥0.183737';
+
+function setupFailedCronRunSession() {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+    isChannelSessionKey: vi.fn(() => false),
+  } as never;
+  adapter.syncSessionHistoryFromGateway = vi.fn(async () => {});
+  return { session, store, adapter };
+}
+
+function findSurfacedSystemError(
+  store: ReturnType<typeof createReconcileStore>['store'],
+  sessionId: string,
+): { content: string; metadata: Record<string, unknown> } | undefined {
+  const messages = (store.getSession(sessionId) as unknown as {
+    messages: Array<{ type: string; content: string; metadata?: Record<string, unknown> }>;
+  }).messages;
+  return messages.find(m => m.type === 'system' && m.metadata?.error);
+}
+
+test('a failed cron run classifies the conversation error card with the job-level verdict', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  // 清掉其他用例残留的全局 proxy 证据：主断言走的是文本自身的 PREDUCTION 数值
+  // 判据，不应被单例证据干扰（也不该误吞它）。
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'error' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-11',
+    },
+  });
+
+  expect(store.getSession(session.id)?.status).toBe('error');
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // job 级判词（含两个金额）→ 与任务详情红字同一句「本轮预计消耗超出当前余额」。
+  expect(surfaced?.content).toContain('本轮预计消耗超出当前余额');
+  expect(surfaced?.content).not.toContain('没有生成回复');
+});
+
+test('a failed cron run falls back to the event-level error when the job state has none', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: { id: 'job-77', sessionTarget: 'isolated', agentId: 'main' },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-12',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // 无 job 级判词 → 行为与修复前一致：按事件级模板归类。
+  expect(surfaced?.content).toContain('没有生成回复');
+});
+
+test('a failed cron run ignores a job-level lastError whose snapshot is not an error terminal', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        // 快照不是 error 终态（成功 / skipped / 旧值）—— job.state.lastError 不可信，
+        // 必须回落事件级，否则上一轮的判词会被当作本轮成因说出来。
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'success' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-13',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  expect(surfaced?.content).toContain('没有生成回复');
 });
 
 // 反向闸：active turn 就是本 job 自己的 cron 轮（带 run 长键 vs finished 的 job 级

@@ -18,11 +18,15 @@ vi.mock('electron', () => ({
 // 目录快照换成替身：这一块的判据只有「原模型还在不在清单里」，而真实现读的是
 // main 进程里的一个模块级缓存（claudeSettings 的 serverModelMetadataCache），
 // 测试里没法直接喂。
+// isServerCatalogModelAvailable（1125 发起前预检的判据）默认 null =「判不了 →
+// 放行」——既有用例全部维持旧语义（预检不拦跑），需要拦的场景由用例内
+// mockResolvedValueOnce / mockReturnValue 式覆写再补。
 vi.mock('../main/libs/claudeSettings', () => ({
   getAllServerModelMetadata: vi.fn(() => []),
+  isServerCatalogModelAvailable: vi.fn(() => null as boolean | null),
 }));
 
-import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
+import { getAllServerModelMetadata, isServerCatalogModelAvailable } from '../main/libs/claudeSettings';
 import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
@@ -2260,6 +2264,7 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     onAutoFallbackExhausted?: (info: { jobId: string; errorCount: number }) => void;
     onAutoFallbackRestoreBlocked?: (info: { jobId: string; originalModel: string }) => void;
     isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+    onPinnedModelUnavailableRunBlocked?: (info: { jobId: string; model: string }) => void;
   }) {
     let job = options.job;
     const db = makeFallbackDb();
@@ -2309,6 +2314,7 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       onAutoFallbackExhausted: options.onAutoFallbackExhausted,
       onAutoFallbackRestoreBlocked: options.onAutoFallbackRestoreBlocked,
       isModelAllowedByEngine: options.isModelAllowedByEngine,
+      onPinnedModelUnavailableRunBlocked: options.onPinnedModelUnavailableRunBlocked,
     });
     const setJob = (next: ReturnType<typeof makeGatewayJob>) => {
       job = next;
@@ -2620,6 +2626,53 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
 
     expect(cronUpdatePatches).toHaveLength(0);
     expect(engaged).not.toHaveBeenCalled();
+  });
+
+  // [2026-11-25] 发起前预检闸（口径：以后端模型列表为准，列表里没有 = 不可用）：
+  // 任务钉的模型**确定不在**服务端目录 → runJob 不把 cron.run 发给引擎、抛
+  // 「模型已不可用」、钩子唤起落提示条。反向钉子是现场 job 5ae2d03a：qwen3.5-plus
+  // 下架后上游通道仍 200、引擎 allowlist 因 config 漂移放行 → 任务在「模型不可用」
+  // 红字下跑成「成功 24.6s」。判不了（null）时必须放行（宁可判不了，绝不误杀）。
+  test('发起前预检：钉的模型不在服务端目录 → 不发 cron.run、抛错、钩子唤起', async () => {
+    const job = makeFallbackJob();
+    const blocked = vi.fn();
+    const { service, request } = makeFallbackHarness({
+      job,
+      onPinnedModelUnavailableRunBlocked: blocked,
+    });
+
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
+    try {
+      await expect(service.runJob('job-af1')).rejects.toThrow('当前任务模型已不可用');
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+
+    expect(request.mock.calls.map(call => call[0] as string)).not.toContain('cron.run');
+    expect(blocked).toHaveBeenCalledWith({
+      jobId: 'job-af1',
+      model: 'lobsterai-server/qwen3.6-plus',
+    });
+  });
+
+  test('发起前预检：目录判不了（null）→ 照常发 cron.run、钩子不响', async () => {
+    const job = makeFallbackJob();
+    const blocked = vi.fn();
+    const { service, request } = makeFallbackHarness({
+      job,
+      onPinnedModelUnavailableRunBlocked: blocked,
+    });
+
+    // mock 工厂默认就是 null（判不了），显式钉一条防回归。
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    try {
+      await service.runJob('job-af1');
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+
+    expect(request.mock.calls.map(call => call[0] as string)).toContain('cron.run');
+    expect(blocked).not.toHaveBeenCalled();
   });
 
   // [2026-11-24 治本] 恢复前预检：原模型已不在引擎 allowlist（模型下架/渠道清退）
