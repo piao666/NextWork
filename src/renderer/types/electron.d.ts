@@ -1,6 +1,6 @@
-import type { OpenClawSessionPatch } from '../../common/openclawSession';
 // 2026-11-04：shared/activity 的类型 import 已随签到 / StartupCredit 活动体系整体删除
 //（activity 命名空间从 preload 摘除）。
+import type { OpenClawSessionPatch } from '../../common/openclawSession';
 import type { DistillationApi, InitialProfile } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type { MarkdownFileBridge } from '../../shared/artifactPreview/markdownEditing';
@@ -186,10 +186,10 @@ import type {
   SkillProposalEvaluateResult,
   SkillProposalInspectResult,
   SkillProposalListResult,
+  SkillProposalMergeMarketResult,
   SkillProposalRecord,
   SkillProposalRequestRevisionResult,
   SkillProposalRollbackResult,
-  SkillProposalMergeMarketResult,
   SkillWorkshopIpcResponse,
   SkillWorkshopSettings,
 } from '../../shared/skills/workshop';
