@@ -24,6 +24,10 @@ import { t } from '../i18n';
 import { blendErasePatch, eraseCropRect, imageMaskBounds } from './imageEditingErase';
 import { imageEditingHeader } from './imageEditingHeader';
 import { applyForegroundMatte } from './imageEditingMatte';
+import {
+  ImageEditingModelCompatibility,
+  resolveImageEditingModelCompatibility,
+} from './imageEditingModelCapabilities';
 import type { PersistedGeneratedImageAsset } from './mediaAssetPersistence';
 
 interface ImageEditingDependencies {
@@ -246,11 +250,12 @@ export class ImageEditingService {
     return directory;
   }
 
-  generation(request: ImageEditRequest, model: { capabilities?: string; parameterSpec?: Record<string, unknown>; pricing?: Record<string, unknown> }, additionalPrompt = '') {
-    const spec = model.parameterSpec ?? model.pricing?.parameterSpec as Record<string, unknown> | undefined;
-    const maxImages = (spec?.images as { maxItems?: number } | undefined)?.maxItems ?? 0;
+  generation(request: ImageEditRequest, model: Record<string, unknown>, additionalPrompt = '') {
     const required = request.guidePath ? 2 : 1;
-    if (maxImages < required || !/编辑|edit/i.test(model.capabilities ?? '')) throw new Error(t('imageEditModelUnsupported'));
+    const compatibility = resolveImageEditingModelCompatibility(model, required);
+    if (compatibility.compatibility !== ImageEditingModelCompatibility.Compatible) {
+      throw new Error(t('imageEditModelUnsupported'));
+    }
     // The matte and mask already say exactly what to change; the conversation model's own
     // description of the image can only contradict them.
     const fixedPrompt = request.operation === ImageEditOperation.RemoveBackground || request.operation === ImageEditOperation.Erase;

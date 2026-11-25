@@ -1,5 +1,5 @@
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -268,6 +268,10 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       const inUse = Boolean(result.value.inUse);
       const released = this.state.inUse && !inUse;
       if (inUse !== this.state.inUse) this.publish({ inUse });
+      // Word and WPS can expose readable bytes while they are still rewriting the package. Keep
+      // the current model until the external application releases the file, then load its stable
+      // final version.
+      if (inUse) return;
       if (result.value.version === this.baseVersion) {
         // Unchanged after the program holding it closed it, as its lock file going away reports,
         // or as found on returning to this window: the edits that waited can be written now.
@@ -282,8 +286,22 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       this.loading = true;
       reloading = true;
       this.editor.setReadOnly(true);
+      const previousPackageInfo = this.packageInfo;
+      const previousBytes = await this.editor.save();
       this.packageInfo = packageInfoOf(result.value);
-      await this.editor.load(result.value.bytes);
+      try {
+        await this.editor.load(result.value.bytes);
+      } catch (error) {
+        // Loads are not atomic: the Word engine clears its live model before parsing completes.
+        // Restore the last visible model so a failed external reload cannot leave a blank editor.
+        this.packageInfo = previousPackageInfo;
+        try {
+          await this.editor.load(previousBytes);
+        } catch (rollbackError) {
+          console.error(`${this.options.logTag} Could not restore document after refresh failed:`, rollbackError);
+        }
+        throw error;
+      }
       this.baseVersion = result.value.version;
       this.publish({ status: OfficeSaveState.Saved, errorCode: undefined, issue: undefined, readOnlyReasons: this.packageInfo.readOnly });
     } catch (error) {

@@ -37,6 +37,7 @@ interface AgentTaskRowProps {
   isSelectionDisabled?: boolean;
   showBatchOption?: boolean;
   hasActiveSubagent?: boolean;
+  isDocked?: boolean;
   onSelect: () => void;
   onDelete: () => Promise<void>;
   onShare: () => Promise<void>;
@@ -57,6 +58,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   contextIcon,
   isSelectionDisabled = false,
   showBatchOption = false,
+  isDocked = false,
   onSelect,
   onDelete,
   onShare,
@@ -256,19 +258,23 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-2.5' : 'pl-[30px]'
-      } ${!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled ? (isMenuOpen ? 'pr-[50px]' : `${task.pinned ? 'pr-7' : 'pr-2.5'} hover:pr-[50px] focus-within:pr-[50px]`) : 'pr-2.5'} text-sm font-[400] transition-colors ${
+      } ${!isDocked && !isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled ? (isMenuOpen ? 'pr-[50px]' : `${task.pinned ? 'pr-7' : 'pr-2.5'} hover:pr-[50px] focus-within:pr-[50px]`) : 'pr-2.5'} text-sm font-[400] transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : 'sidebar-interactive-row cursor-pointer text-[#181818] dark:text-foreground'
       }`}
+      style={isDocked ? { backgroundColor: '#E1E3E8' } : undefined}
+      data-agent-task-id={task.id}
+      data-current-agent-task={task.isSelected && !isDocked ? 'true' : undefined}
+      data-current-task-dock={isDocked ? 'true' : undefined}
       onClick={handleRowClick}
       onKeyDown={handleRowKeyDown}
       onMouseMove={() => setSuppressPinHover(false)}
       onMouseLeave={() => setSuppressPinHover(false)}
-      role="treeitem"
+      role={isDocked ? 'button' : 'treeitem'}
       tabIndex={isSelectionDisabled ? -1 : 0}
-      aria-level={isActivityRow ? 1 : 2}
-      aria-selected={task.isSelected}
+      aria-level={isDocked ? undefined : isActivityRow ? 1 : 2}
+      aria-selected={isDocked ? undefined : task.isSelected}
       aria-disabled={isSelectionDisabled || undefined}
     >
       {!isActivityRow
@@ -301,7 +307,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </span>
       )}
 
-      {isBatchMode && (
+      {isBatchMode && !isDocked && (
         <input
           type="checkbox"
           checked={isSelected}
@@ -407,7 +413,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </>
       )}
 
-      {!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
+      {!isDocked && !isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
         <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
           <button
             ref={actionButtonRef}
@@ -447,7 +453,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </div>
       )}
 
-      {isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
+      {!isDocked && isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
         <button
           ref={actionButtonRef}
           type="button"

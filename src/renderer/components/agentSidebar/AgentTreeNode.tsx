@@ -137,6 +137,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
       task,
     })),
   ].sort((a, b) => {
+    if (a.task.isSelected !== b.task.isSelected) return a.task.isSelected ? -1 : 1;
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return b.timestamp - a.timestamp;
   });

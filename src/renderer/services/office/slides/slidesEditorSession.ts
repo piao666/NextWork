@@ -15,7 +15,7 @@ import { type Box, buildSlideView, fontsOf, type ShapeView, ShapeViewKind, type 
 import { type PackageChange, SlidesPackage } from './slidesPackage';
 import { innerShapeElement, ownShapeElement, renderParagraphs, renderSlide, SlideElement, type SlideRenderLabels } from './slidesRender';
 import {
-  addTextBox, cellBody, deleteShape, ensureTextBody, findShape, setShapeBounds, shapeNameOf, shapeText, slideTree, textBodies,
+  addTextBox, addTextBoxToEmptySlide, cellBody, deleteShape, ensureTextBody, findShape, setShapeBounds, shapeNameOf, shapeText, slideTree, textBodies,
 } from './slidesShapes';
 import {
   applyEditedParagraphs, formatRange, paragraphLevel, paragraphsOf, paragraphText, setAlignment, setLevel, type SlidesAlign, type TextStyleChange,
@@ -779,7 +779,23 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
       return;
     }
     this.endTextEditing();
-    this.edit(() => addSlide(pkg, { layout, after: ref ? ref.index : -1 }), { redraw: 'all', select: created => ({ slideId: created.id }) });
+    const size = slideSize(pkg);
+    const w = Math.round(size.cx * 0.4);
+    const h = Math.round(40 * PX_PER_PT * EMU_PER_PX);
+    const done = this.edit(() => {
+      const created = addSlide(pkg, { layout, after: ref ? ref.index : -1 });
+      const shapeId = addTextBoxToEmptySlide(pkg, created.part, {
+        x: (size.cx - w) / 2,
+        y: (size.cy - h) / 2,
+        w,
+        h,
+      }, t('slidesTextBoxName'));
+      return { created, shapeId };
+    }, {
+      redraw: 'all',
+      select: ({ created, shapeId }) => ({ slideId: created.id, shapeId }),
+    });
+    if (done?.result.shapeId) this.beginTextEditing(done.result.shapeId);
   }
 
   duplicateSlide(): void {

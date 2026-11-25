@@ -342,6 +342,13 @@ import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -350,6 +357,14 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './libs/agentEngine/layaTierChain';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
 import {
   appendRoutingLedgerEntry,
@@ -360,21 +375,6 @@ import {
   type RoutingLedgerEntry,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
-import {
-  buildTierLedgerFields,
-  decideTurnTier,
-  demoteSingleFactComplexity,
-  SINGLE_FACT_DEMOTE_RULE_ID,
-  tierSourceToLedgerVia,
-} from './libs/agentEngine/directCoworkTierDecision';
-import {
-  classifyDirectByLayaChain,
-  isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
-  readL2LayaTimeoutMs,
-  resolveL2ChainMode,
-  settleShadowRaceTrace,
-} from './libs/agentEngine/layaTierChain';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -421,6 +421,7 @@ import {
   updateServerModelMetadata,
 } from './libs/claudeSettings';
 import { trackConfigSync } from './libs/configSyncGate';
+import { isMainApplicationDocument } from './libs/contentSecurityPolicy';
 import {
   clearCopilotTokenState,
   initCopilotTokenManager,
@@ -518,7 +519,6 @@ import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditM
 import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
-import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -646,6 +646,7 @@ import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
 import { runStartupCacheWarmup } from './libs/startupCacheWarmup';
+import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
 import {
   applySystemProxyEnv,
   resolveSystemProxyUrlForTargets,
@@ -653,10 +654,10 @@ import {
   setSystemProxyEnabled,
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
-import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
 import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
+import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
@@ -2566,6 +2567,7 @@ const isLinux = process.platform === 'linux';
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 const DEV_SERVER_URL = process.env.ELECTRON_START_URL || 'http://localhost:5180';
+const PACKAGED_RENDERER_ENTRY_PATH = path.join(app.getAppPath(), 'dist', 'index.html');
 const shouldOpenDevTools =
   isDev && process.env.ELECTRON_OPEN_DEVTOOLS !== '0';
 const enableVerboseLogging =
@@ -6622,7 +6624,7 @@ const fetchPlatformMediaModels = async (
         ...item,
         modelId,
         displayName,
-        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'LobsterAI',
+        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'NextWork',
         mediaType,
       };
     })
@@ -12331,7 +12333,7 @@ if (!gotTheLock) {
       console.error('[DataMigration] backup failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up LobsterAI data',
+        error: error instanceof Error ? error.message : 'Failed to back up NextWork data',
       };
     }
   });
@@ -12390,11 +12392,11 @@ if (!gotTheLock) {
         success,
         scheduledRestart: rendererReleased,
         rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import LobsterAI data backup',
+        error: success ? undefined : restoreResult?.error || 'Failed to import NextWork data backup',
       };
     } catch (error) {
       isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import LobsterAI data backup';
+      const message = error instanceof Error ? error.message : 'Failed to import NextWork data backup';
       console.error('[DataMigration] restore scheduling failed:', error);
       if (rendererReleased) {
         dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
@@ -12454,7 +12456,7 @@ if (!gotTheLock) {
       return { success: true, state: await action() };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
+      const message = error instanceof Error ? error.message : 'NextWork in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -12555,7 +12557,7 @@ if (!gotTheLock) {
           const host = getAgentBrowserHost();
           const currentState = host.getState();
           const currentTab = currentState.tabs.find(tab => tab.pageId === currentState.selectedPageId);
-          if (!currentTab) throw new Error('No LobsterAI browser page is open.');
+          if (!currentTab) throw new Error('No NextWork browser page is open.');
           const nextFactor = action === AgentBrowserHostMenuAction.ZoomOut
             ? currentTab.zoomFactor - AgentBrowserZoom.Step
             : action === AgentBrowserHostMenuAction.ZoomIn
@@ -19487,14 +19489,14 @@ if (sessionAgentId !== 'main') {
       }
 
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5180';
-      const appDocumentUrl = new URL(isDev ? DEV_SERVER_URL
-        : pathToFileURL(path.join(__dirname, '../dist/index.html')).href);
-      const requestedDocumentUrl = new URL(details.url);
-      const isMainAppDocument = details.resourceType === 'mainFrame'
-        && details.webContentsId === mainWindow?.webContents.id
-        && requestedDocumentUrl.protocol === appDocumentUrl.protocol
-        && requestedDocumentUrl.host === appDocumentUrl.host
-        && requestedDocumentUrl.pathname === appDocumentUrl.pathname;
+      const appDocumentUrl = isDev
+        ? DEV_SERVER_URL
+        : pathToFileURL(PACKAGED_RENDERER_ENTRY_PATH).href;
+      const isMainAppDocument = isMainApplicationDocument({
+        applicationUrl: appDocumentUrl,
+        requestedUrl: details.url,
+        resourceType: details.resourceType,
+      });
       // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
       // application document instead of enabling JavaScript eval for every renderer response.
       // The initial theme is carried in the document query string, which must not affect matching.
@@ -19934,7 +19936,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // 20260911 white-screen root cause). Resolve from the asar root instead so
       // the path is correct regardless of how deep main.js is nested (same
       // pattern as LibraryThumbnailRenderer's productionHtmlPath).
-      void createdMainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html')).catch(error => {
+      void createdMainWindow.loadFile(PACKAGED_RENDERER_ENTRY_PATH).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
     }
