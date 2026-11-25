@@ -17,7 +17,7 @@
  */
 import React from 'react';
 
-import type { SkillProposalInspectResult, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
+import { SKILL_PROPOSAL_STATUS_LABEL, type SkillProposalInspectResult, type SkillProposalManifestEntry } from '../../../shared/skills/workshop';
 import {
   AuthorLine,
   KindBadge,
@@ -307,7 +307,19 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
         {detailLoading && !detail ? (
           <div className="py-10 text-center text-[13px] text-[#868686]">正在读取提案内容…</div>
         ) : detailError ? (
-          <div className="py-10 text-center text-[13px] text-destructive">{detailError}</div>
+          // 【2026-11-25 用户定案】详情读取失败**一律不出红字**：本身还在加载或审核中，
+          // 本质是状态、不是错误。主现场（11-25 11:41 网关日志实锤）：引擎侧评估/修订
+          // run 持有 target lease（`skill-workshop-target`），inspect 等锁 5s 超时，英文
+          // 原文 "timed out waiting for Skill Workshop target lease" 被
+          // `translateEngineErrorMessage` 兜底成「操作未完成，请稍后重试」。此时提案
+          // 还在处理流程里，正解就是一行灰色状态文案。
+          // 字阶沿用上面 loading 行同款中性灰（不新造样式）；文案跟状态口径对齐：
+          // pending =「待处理中」（用户原话，带进行时）；终态复用 shared 的
+          // `SKILL_PROPOSAL_STATUS_LABEL`（已应用/已拒绝/已隔离/已过时）——与 tab
+          // 胶囊同词，头部状态指示器也标着同一状态，界面上一个口径。
+          <div className="py-10 text-center text-[13px] text-[#868686]">
+            {isPending ? '待处理中' : SKILL_PROPOSAL_STATUS_LABEL[entry.status]}
+          </div>
         ) : (
           // ⚠️ **2026-10-23 用户给了这一层的底色与内边距**：背景 `#F3F4F6`、
           // `padding: 12px 16px 0`（上 12 / 左右 16 / **下 0** —— 底部留白由那道渐隐遮罩顶掉）。

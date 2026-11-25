@@ -78,9 +78,13 @@
  *   ⇒ **失败一条都不弹**：引擎英文原文、`UNTRANSLATED_ENGINE_ERROR_MESSAGE` 兜底句、
  *      「尚未取到版本哈希」「建不出修订会话」这些全部退出 toast，改用 `logProposalFailure`
  *      落 `main-*.log`（渲染层 console 不落盘，见该函数的注释）。
- *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表与详情加载这几路**没有收口**（用户选的是
- *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路。
+ *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表加载这几路**没有收口**（用户选的是
+ *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路，
  *      所以在这几路上看到「操作未完成，请稍后重试」是**预期内的**，别再当 bug 查。
+ *      （详情加载这条路 2026-11-25 起已单独收口：inspect 失败——主因是评估/修订 run
+ *      持有 target lease，inspect 等锁超时——在 `ProposalDetail` 里一律改灰色状态行
+ *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
+ *      不再出任何红字。列表加载那条仍保留红字。）
  */
 import { ChevronDownIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
