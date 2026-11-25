@@ -462,6 +462,40 @@ describe('renaming', () => {
   });
 });
 
+describe('state push coalescing', () => {
+  test('collapses rapid pushes into one trailing push, and pushes immediately once the window elapses', async () => {
+    const src = tmpDir('localkb-src-');
+    const h = makeService();
+    h.service.addFiles(writeSources(src, { 'a.md': '一', 'b.md': '二' }));
+    await organizeLibrary(h);
+    const ev = h.service.getState().events[0];
+    const cat = h.service.getState().categories[0];
+
+    // `emit()` 用 leading + trailing 合并 50ms 窗口内的连续推送。这里把 Date 也伪造，
+    // 让「窗口是否过去」可确定地推进（真实 clock 下两次同步调用间隔不足 1ms，无法稳定复现）。
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+
+    // 两次同步改名落在同一个节流窗口内：不立刻推送，只挂一次尾随推送……
+    const before = h.changes();
+    h.service.renameEvent(ev.id, '新名字');
+    h.service.renameCategory(cat.id, '新类目');
+    expect(h.changes()).toBe(before);
+    // ……但内存状态已同步更新（推送被节流，状态不是）。
+    expect(h.service.getState().events[0].name).toBe('新名字');
+
+    // 窗口过去：恰好补一次尾随推送，且带的是最新整份状态。
+    vi.advanceTimersByTime(60);
+    expect(h.changes()).toBe(before + 1);
+    expect(h.service.getState().categories[0].name).toBe('新类目');
+
+    // 距上次推送已超过窗口：下一次改动立刻推送（leading），无需再等定时器。
+    vi.advanceTimersByTime(60);
+    const afterWindow = h.changes();
+    h.service.renameEvent(ev.id, '再改一次');
+    expect(h.changes()).toBe(afterWindow + 1);
+  });
+});
+
 describe('organize and place', () => {
   test('organize reports countable progress and places every document', async () => {
     const src = tmpDir('localkb-src-');
