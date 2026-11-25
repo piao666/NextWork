@@ -21,7 +21,6 @@ const translations: Record<LanguageType, Record<string, string>> = {
     // 知识审计：本地文档解析子进程（P0-4-1），并作为任务失败原因展示。
     knowledgeAuditParseTimeout: '解析超时',
     knowledgeAuditParserClosed: '本地文档解析子进程已关闭',
-    knowledgeAuditSpreadsheetTooLarge: '表格单元格数超过限制 {limit}',
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -770,7 +769,6 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // Knowledge audit: local document parser child process (P0-4-1), also surfaced as a job failure reason.
     knowledgeAuditParseTimeout: 'Parsing timed out',
     knowledgeAuditParserClosed: 'The local document parser was shut down',
-    knowledgeAuditSpreadsheetTooLarge: 'Spreadsheet exceeds the cell limit of {limit}',
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',

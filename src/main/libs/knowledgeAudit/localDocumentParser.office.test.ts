@@ -75,7 +75,7 @@ describe('localDocumentParser — office / binary formats', () => {
       expect(result.document.parseCoverage).toBe(1);
     });
 
-    test('rejects sheets beyond the cell limit', async () => {
+    test('truncates sheets beyond the cell limit to a partial success', async () => {
       const wb = XLSX.utils.book_new();
       const rows: (string | number)[][] = [];
       for (let i = 0; i < 500; i += 1) rows.push(['a', 'b', 'c', 'd']);
@@ -91,18 +91,22 @@ describe('localDocumentParser — office / binary formats', () => {
         limits: { maxSpreadsheetCells: 100 },
       });
 
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe('parse_failed');
-      expect(result.message).toContain('表格');
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // 4 列 → 行上限 floor(100 / 4) = 25（含表头），24 行数据。
+      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
+      const table = result.document.tables[0];
+      expect(table.headers).toEqual(['a', 'b', 'c', 'd']);
+      expect(table.rows).toHaveLength(24);
     });
 
-    test('rejects sparse sheets whose !ref spans a huge range before materializing', async () => {
+    test('truncates sparse sheets whose !ref spans a huge range before materializing', async () => {
       // 稀疏表：只有 A1 与远端单元有值，但 <dimension> 声明了巨大的包围盒。
       const sheetXml =
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:ZZ10000"/><sheetData><row r="1"><c r="A1" t="str"><v>a</v></c></row><row r="10000"><c r="ZZ10000" t="str"><v>b</v></c></row></sheetData></worksheet>';
       const buffer = await buildXlsxZip(sheetXml).generateAsync({ type: 'nodebuffer' });
-      // 文件本身很小（仅两个单元），证明这次失败不可能来自物化整张 7M 单元的包围盒。
+      // 文件本身很小（仅两个单元），证明这次截断不可能来自物化整张 7M 单元的包围盒。
       expect(buffer.length).toBeLessThan(10_000);
       const filePath = writeTempFile('sparse.xlsx', buffer);
 
@@ -113,15 +117,49 @@ describe('localDocumentParser — office / binary formats', () => {
         limits: { maxSpreadsheetCells: 100 },
       });
 
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe('parse_failed');
-      expect(result.message).toContain('表格');
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // 702 列 → 行上限 max(1, floor(100 / 702)) = 1（仅表头），列上限 100。
+      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
+      const table = result.document.tables[0];
+      expect(table.headers).toHaveLength(100);
+      expect(table.rows).toHaveLength(0);
+    });
+
+    test('keeps rows for sheets whose !ref starts below row 1 (non-A1 origin)', async () => {
+      // <dimension ref="C5:AZ104">：100 行 × 50 列 = 5000 格 > 100 预算。探测把真实范围放在
+      // !fullref（!ref 坍缩成 A1）。此时 startRow=4——读取的「行号上界」必须写成
+      // startRow + rowCap，否则 range 要的第 5、6 行会被读成空行（静默丢数据）。
+      const sheetXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="C5:AZ104"/><sheetData>'
+        + '<row r="5"><c r="C5" t="str"><v>c5</v></c></row>'
+        + '<row r="6"><c r="C6" t="str"><v>c6</v></c></row>'
+        + '<row r="104"><c r="AZ104" t="str"><v>az104</v></c></row>'
+        + '</sheetData></worksheet>';
+      const buffer = await buildXlsxZip(sheetXml).generateAsync({ type: 'nodebuffer' });
+      const filePath = writeTempFile('offset.xlsx', buffer);
+
+      const result = await parseLocalDocument({
+        fileId: 'file-bin',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxSpreadsheetCells: 100 },
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.document.parseCoverage).toBe(0);
+      // 50 列 → 行上限 floor(100 / 50) = 2（第 5、6 行），列上限 50。
+      const table = result.document.tables[0];
+      expect(table.headers[0]).toBe('c5');
+      expect(table.rows).toHaveLength(1);
+      expect(table.rows[0][0]).toBe('c6');
     });
 
     test('falls back to the post-materialization guard for dimension-less workbooks', async () => {
       // 不含 <dimension> 的 300 行 × 4 列表：探测时 !ref 只覆盖第 1 行（面积 4），
-      // 快速失败不触发，只能由物化后校验兜住——记录该兜底是「尽力而为」之外的保证。
+      // 快速判断不触发，只能由物化后裁剪兜住——记录该兜底是「尽力而为」之外的保证。
       const sheetData = Array.from({ length: 300 }, (_value, index) => {
         const r = index + 1;
         return `<row r="${r}"><c r="A${r}" t="str"><v>a</v></c><c r="D${r}" t="str"><v>d</v></c></row>`;
@@ -137,10 +175,14 @@ describe('localDocumentParser — office / binary formats', () => {
         limits: { maxSpreadsheetCells: 100 },
       });
 
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe('parse_failed');
-      expect(result.message).toContain('表格');
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // 4 列 → 物化后裁剪到 floor(100 / 4) = 25 行（含表头），24 行数据。
+      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
+      const table = result.document.tables[0];
+      expect(table.headers).toEqual(['a', '', '', 'd']);
+      expect(table.rows).toHaveLength(24);
     });
   });
 

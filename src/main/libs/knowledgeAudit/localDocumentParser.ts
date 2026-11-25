@@ -150,19 +150,27 @@ export function parseCsvLine(line: string): string[] {
 interface CsvTableResult {
   table: LocalDocumentTable;
   text: string;
+  /** 行数超限、已按预算截断。 */
+  truncated: boolean;
 }
 
-function parseCsvContent(fileName: string, content: string): CsvTableResult {
+function parseCsvContent(fileName: string, content: string, maxCells: number): CsvTableResult {
   const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const rows = lines.map((line) => parseCsvLine(line));
+  // 列数按表头行估（与下方 cellCount 口径一致）；行数上限 = floor(maxCells / 列数)，
+  // 避免物化整表后才发现超限——超限时截断而不是解析失败。
+  const columnCount = lines.length ? Math.max(1, parseCsvLine(lines[0]).length) : 1;
+  const rowLimit = Math.max(1, Math.floor(maxCells / columnCount));
+  const truncated = lines.length > rowLimit;
+  const retained = truncated ? lines.slice(0, rowLimit) : lines;
+  const rows = retained.map((line) => parseCsvLine(line));
   const [headers, ...dataRows] = rows;
   const table: LocalDocumentTable = {
     name: fileName,
     headers: headers ?? [],
     rows: dataRows,
   };
-  const text = lines.join('\n');
-  return { table, text };
+  const text = retained.join('\n');
+  return { table, text, truncated };
 }
 
 // ---------------------------------------------------------------------------
@@ -346,36 +354,34 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
 
     if (format === 'csv') {
       const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
-      const { table, text } = parseCsvContent(path.basename(filePath, path.extname(filePath)), content);
-      const cellCount = table.rows.length * Math.max(1, table.headers.length);
-      if (cellCount > limits.maxSpreadsheetCells) {
-        return fail(
-          KnowledgeAuditErrorCode.ParseFailed,
-          `表格单元格数超过限制 ${limits.maxSpreadsheetCells}: ${cellCount}`,
-        );
-      }
+      const { table, text, truncated } = parseCsvContent(
+        path.basename(filePath, path.extname(filePath)),
+        content,
+        limits.maxSpreadsheetCells,
+      );
       return buildDocument({
         input,
         limits,
         text,
         sections: splitMarkdownIntoSections(text),
         tables: [table],
-        parseCoverage: 1,
-        warnings: [],
+        // 截断的表格覆盖率记 0：不得让下游把不完整内容当成“已覆盖”。
+        parseCoverage: truncated ? 0 : 1,
+        warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
 
     if (format === 'xlsx') {
       const buffer = fs.readFileSync(filePath);
-      const { text, sections, tables } = await parseXlsxBuffer(buffer, limits.maxSpreadsheetCells);
+      const { text, sections, tables, truncated } = await parseXlsxBuffer(buffer, limits.maxSpreadsheetCells);
       return buildDocument({
         input,
         limits,
         text,
         sections,
         tables,
-        parseCoverage: 1,
-        warnings: [],
+        parseCoverage: truncated ? 0 : 1,
+        warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
 

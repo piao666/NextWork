@@ -9,6 +9,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
+import { KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS } from '../../../shared/knowledgeAudit/constants';
 import { TIANWEN_DEFAULT_BASE_URL, type TianwenConfig, TianwenIpc, type TianwenKbDocumentsRequest, type TianwenSearchRequest, type TianwenWikiGraphRequest, type TianwenWikiLogRequest, type TianwenWikiPageListRequest } from '../../../shared/tianwen/constants';
 import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
@@ -251,12 +252,12 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
 
   // —— 新增文档（上传文件 / 文件夹，对齐天问 upload 菜单）——
 
-  /** 知识库可上传的文件扩展名（与天问 upload accept 对齐）。 */
-  // 注意：不含 html —— 天问不接受该格式，知识审计上传门禁会静默丢弃；
-  // 文件选择器不能提供门禁必然拒绝的类型。
-  const KB_UPLOAD_EXTENSIONS = new Set([
-    'md', 'pdf', 'docx', 'doc', 'pptx', 'ppt', 'txt', 'xlsx', 'csv',
-  ]);
+  /**
+   * 知识库可上传的文件扩展名——与知识审计上传门禁共用同一份白名单
+   * （`KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS`）：文件选择器不能提供门禁必然拒绝的类型
+   * （如 html/htm、旧版 doc/ppt/xls）。
+   */
+  const KB_UPLOAD_EXTENSIONS = new Set<string>(KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS);
   /** 文件夹递归收集上限，防失控。 */
   const KB_UPLOAD_MAX_FILES = 200;
   const KB_UPLOAD_MAX_DEPTH = 6;

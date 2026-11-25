@@ -143,6 +143,27 @@ describe('parseLocalDocument', () => {
       expect(table.headers).toEqual(['名称,完整', '备注']);
       expect(table.rows[0]).toEqual(['超时,上限', '无']);
     });
+
+    test('truncates rows beyond the cell budget instead of failing', async () => {
+      const content = ['a,b,c', ...Array.from({ length: 200 }, () => '1,2,3')].join('\n');
+      const filePath = writeTempFile('big.csv', content);
+      const result = await parseLocalDocument({
+        fileId: 'file-1',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxSpreadsheetCells: 100 },
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // 3 列 → 行上限 floor(100 / 3) = 33（含表头），32 行数据。
+      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
+      const table = result.document.tables[0];
+      expect(table.headers).toEqual(['a', 'b', 'c']);
+      expect(table.rows).toHaveLength(32);
+      expect(result.document.text.split('\n')).toHaveLength(33);
+    });
   });
 
   describe('JSON', () => {
