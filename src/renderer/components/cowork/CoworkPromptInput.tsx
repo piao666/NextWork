@@ -194,7 +194,6 @@ import { PastedTextAttachmentCard } from './PastedTextCards';
 import { planPdfVisionBatches } from './pdfVisionBatching';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PromptAttachmentStrip from './PromptAttachmentStrip';
-import { resolveVisiblePromptSkillIds } from './promptSkillVisibility';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -958,7 +957,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [showAddMenu, setShowAddMenu] = useState(false);
     const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
-    const [explicitlySelectedSkillIds, setExplicitlySelectedSkillIds] = useState<string[]>([]);
     const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
     // 模型选择器的开合在这里收口（受控）。
     const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
@@ -1298,11 +1296,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
-  const visibleActiveSkillIds = resolveVisiblePromptSkillIds({
-    activeSkillIds,
-    agentSkillIds: currentAgent?.skillIds ?? [],
-    explicitlySelectedSkillIds,
-  });
+  // 2026-11-25 口径：数字分身绑定的技能照常显示在输入框角标里（此前
+  // promptSkillVisibility 会把它们滤掉，只在用户本轮手选时才亮，已废）。
+  // 技能本身的生效链路不变：activeSkillIds 在切分身时灌入绑定技能。
+  const visibleActiveSkillIds = activeSkillIds;
   const hasActiveSkills = visibleActiveSkillIds.some(
     skillKey => skills.some(skill => skill.skillKey === skillKey),
   );
@@ -2116,21 +2113,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     setIsPatchingModel(false);
   }, [sessionId]);
 
-  const previousSkillVisibilityContextRef = useRef({ sessionId, currentAgentId });
-  useEffect(() => {
-    const previousContext = previousSkillVisibilityContextRef.current;
-    const promotedNewSession = !previousContext.sessionId
-      && Boolean(sessionId)
-      && previousContext.currentAgentId === currentAgentId;
-    if (
-      previousContext.currentAgentId !== currentAgentId
-      || (previousContext.sessionId !== sessionId && !promotedNewSession)
-    ) {
-      setExplicitlySelectedSkillIds([]);
-    }
-    previousSkillVisibilityContextRef.current = { sessionId, currentAgentId };
-  }, [currentAgentId, sessionId]);
-
   // Sync value from draft when sessionId changes
   useEffect(() => {
     // 如果正在切换数字员工，跳过草稿恢复，改为清空
@@ -2225,10 +2207,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     // 无会话草稿时，以 Agent 绑定技能为标准源兜底，
     // 避免切员工后被陈旧/空的草稿覆盖导致弹窗不复选。
+    // 2026-11-25 bug2：员工没绑技能时也必须 dispatch（空数组）—— 原来的
+    // `.length` 守卫会整个跳过重置，上一个上下文手选的技能就这么跨会话残留
+    // （「没带技能的员工，新对话却带上了之前选的技能」正是这个形状）。
     const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent?.skillIds?.length) {
-      dispatch(setActiveSkillIds(bindAgent.skillIds));
-    }
+    dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
     // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
     // 要重跑一次，把第一帧误灌进来的员工技能清掉。
@@ -3277,42 +3260,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   });
 
   const handleSelectSkill = useCallback((skill: Skill) => {
-    console.log('[SkillSync] handleSelectSkill 触发', {
-      skillId: skill.skillKey,
-      skillName: skill.name,
-      agentId: currentAgentId,
-      agentName: agents.find((a) => a.id === currentAgentId)?.name,
-      currentActiveSkillIds: activeSkillIds,
-      willSelect: !activeSkillIds.includes(skill.skillKey),
-    });
-    const willSelect = !activeSkillIds.includes(skill.skillKey);
-    setExplicitlySelectedSkillIds(currentIds => (
-      willSelect
-        ? [...new Set([...currentIds, skill.skillKey])]
-        : currentIds.filter(skillId => skillId !== skill.skillKey)
-    ));
     dispatch(toggleActiveSkill(skill.skillKey));
-    // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
-    // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
-    //
-    // 定时任务会话里不写回：那种会话的技能本就该恒为空（口径见
-    // draftIsScheduledTaskSession 的注释），在这里勾一下就把数字员工的技能配置改掉，
-    // 是把「这一轮想用一下」误当成「这个员工以后都要用」。
-    const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent && bindAgent.id !== 'main' && !draftIsScheduledTaskSession) {
-      const nextIds = willSelect
-        ? [...activeSkillIds, skill.skillKey]
-        : activeSkillIds.filter((skillKey) => skillKey !== skill.skillKey);
-      console.log('[SkillSync] 写回 agent', {
-        agentId: bindAgent.id,
-        nextSkillIds: nextIds,
-      });
-      void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
-    }
-  }, [activeSkillIds, agents, currentAgentId, dispatch, draftIsScheduledTaskSession]);
+    // 2026-11-25 拍板：弹窗勾选不再写回数字分身的持久配置。原先非 main 员工
+    // 勾一下就 updateAgent(skillIds)，把「这一轮想用一下」误当成「这个员工以后
+    // 都要用」——用户在分身对话里勾了技能，新建对话就把旧勾选当默认技能带
+    // 出来，正是 2026-11-25 报的「技能被带入新对话」。分身的持久技能只在
+    // 「我的员工」设置里配；弹窗勾选 = 当前会话一次性值，与首页手选同口径。
+    // 定时任务会话技能恒为空的口径不变（见 draftIsScheduledTaskSession 注释）。
+  }, [activeSkillIds, dispatch]);
 
   const handleRemoveVisibleSkill = useCallback((skillId: string) => {
-    setExplicitlySelectedSkillIds(currentIds => currentIds.filter(id => id !== skillId));
     dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)));
   }, [activeSkillIds, dispatch]);
 
@@ -3362,7 +3319,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       if (cursorPos === 0 && textarea.selectionEnd === 0 && visibleActiveSkillIds.length > 0) {
         event.preventDefault();
         const skillId = visibleActiveSkillIds[visibleActiveSkillIds.length - 1];
-        setExplicitlySelectedSkillIds(currentIds => currentIds.filter(id => id !== skillId));
         dispatch(toggleActiveSkill(skillId));
         return;
       }
