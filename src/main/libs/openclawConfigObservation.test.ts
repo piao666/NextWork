@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { shouldDeferHardCapForYoungTurns } from './openclawConfigObservation';
+import {
+  shouldDeferHardCapForHealthyTurns,
+  shouldDeferHardCapForYoungTurns,
+} from './openclawConfigObservation';
 
 /**
  * 2026-11-19 修复（诊断包 8b2fcae9 交叉，会话 c30b8502）：deferred hard-cap
@@ -87,6 +90,132 @@ describe('shouldDeferHardCapForYoungTurns', () => {
     expect(shouldDeferHardCapForYoungTurns({
       activeTurns: 0,
       youngActiveTurns: 0,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(false);
+  });
+});
+
+/**
+ * 2026-11-24 治本第二层（诊断包 b8eab9f1 / accb3f5c）：硬超时杀轮前的「健康轮」
+ * 判定。现场被杀的流浪动物 PPT 轮 5m04s 龄、每几秒一次工具产出——年龄不是
+ * hang 的证据，「最近有没有动静」才是。健康判定 = young ∪ progressing。
+ */
+describe('shouldDeferHardCapForHealthyTurns', () => {
+  it('defers when the only in-flight turn is old but actively progressing (the 2026-11-24 incident shape)', () => {
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(true);
+  });
+
+  it('defers when young and progressing turns coexist', () => {
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 2,
+      youngActiveTurns: 1,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(true);
+  });
+
+  it('tolerates young+progressing double counting on the same turn (tools before first text)', () => {
+    // 年轻轮（零正文）同时有工具活动 → 两个计数都含它；宁可多顺延也不误杀。
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 1,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(true);
+  });
+
+  it('does not defer when any turn is stale (hang stays guarded regardless of age)', () => {
+    // 跑了很久且 90s 内无产出 = 真 hang 候选 → 原语义立刻杀。
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 2,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(false);
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 0,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(false);
+  });
+
+  it('keeps young-turn semantics when progressing counts are absent (legacy snapshot)', () => {
+    // progressingActiveTurns 缺省 → 退回纯年轻轮判定，不改变既有行为。
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(true);
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(false);
+  });
+
+  it('keeps IM / cron conservative (no progress signal available)', () => {
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 1,
+      cronBusy: false,
+    })).toBe(false);
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: true,
+    })).toBe(false);
+    // cronBusy=null（未知）不构成反证据。
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 1,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 1,
+      pendingTurnStartups: 0,
+      imActiveSessions: 0,
+      cronBusy: null,
+    })).toBe(true);
+  });
+
+  it('defers for pure startup-window turns and nothing else', () => {
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 0,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 0,
+      pendingTurnStartups: 1,
+      imActiveSessions: 0,
+      cronBusy: false,
+    })).toBe(true);
+    expect(shouldDeferHardCapForHealthyTurns({
+      activeTurns: 0,
+      youngActiveTurns: 0,
+      progressingActiveTurns: 0,
       pendingTurnStartups: 0,
       imActiveSessions: 0,
       cronBusy: false,

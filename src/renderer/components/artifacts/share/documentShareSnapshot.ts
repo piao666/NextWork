@@ -29,6 +29,7 @@ import remarkMath from 'remark-math';
 // @ts-ignore
 import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
 import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '../../../utils/pdfjsAssets';
+import { dataUrlToArrayBuffer } from '../renderers/documentFileContent';
 import {
   getDocxExpectedPageCount,
   repaginateDocx,
@@ -555,18 +556,31 @@ async function resolveDocumentBuffer(
       const decoded = decodeHtmlDataUrl(trimmed);
       return decoded ? encodeToArrayBuffer(decoded) : null;
     }
+    // File-backed Office artifacts are edited and autosaved on disk. The
+    // artifact content remains the original data URL, so sharing it would
+    // silently lose added/reordered slides and other live edits.
+    const saved = await readDocumentFileBuffer(filePath);
+    if (saved) return saved;
     // Binary document data URL.
-    return dataUrlToArrayBuffer(trimmed);
+    return await dataUrlToArrayBuffer(trimmed);
   }
   if (trimmed) {
     return encodeToArrayBuffer(trimmed);
   }
+  return readDocumentFileBuffer(filePath);
+}
+
+async function readDocumentFileBuffer(filePath?: string): Promise<ArrayBuffer | null> {
   if (filePath && window.electron?.dialog?.readFileAsDataUrl) {
     const normalized = filePath
       .replace(/^file:\/\//i, '')
       .replace(/^\/[A-Za-z]:/, p => p.slice(1));
-    const result = await window.electron.dialog.readFileAsDataUrl(normalized);
-    if (result?.success && result.dataUrl) return dataUrlToArrayBuffer(result.dataUrl);
+    try {
+      const result = await window.electron.dialog.readFileAsDataUrl(normalized);
+      if (result?.success && result.dataUrl) return await dataUrlToArrayBuffer(result.dataUrl);
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -585,15 +599,6 @@ function decodeHtmlDataUrl(dataUrl: string): string | null {
   }
 }
 
-function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
-  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
 
 // --- DOCX ------------------------------------------------------------------
 

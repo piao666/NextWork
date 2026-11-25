@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { probeScrollJitterThrottled } from './scrollJitterProbe';
 
@@ -74,6 +74,19 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isVisible, setIsVisible] = useState(alwaysRender);
+  const shouldRender = isVisible || alwaysRender;
+  const shouldRenderRef = useRef(shouldRender);
+  const prevShouldRenderRef = useRef(shouldRender);
+  const prevMeasuredHeightRef = useRef<number | null>(null);
+  shouldRenderRef.current = shouldRender;
+
+  const recordContentHeight = useCallback((height: number) => {
+    if (!shouldRenderRef.current || height < MIN_TRUSTED_HEIGHT) return;
+    prevMeasuredHeightRef.current = height;
+    if (heightCache.get(turnId) === height) return;
+    heightCache.set(turnId, height);
+    recordHeightSample(height);
+  }, [turnId]);
 
   // Observe intersection
   useEffect(() => {
@@ -85,27 +98,27 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    let active = true;
     const observer = new IntersectionObserver(
       ([entry]) => {
+        if (!active) return;
+        if (!entry.isIntersecting && shouldRenderRef.current) {
+          recordContentHeight(el.getBoundingClientRect().height);
+        }
         setIsVisible(entry.isIntersecting);
       },
       {
+        root: findScrollParent(el),
         rootMargin: `${rootMargin}px 0px ${rootMargin}px 0px`,
       },
     );
 
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [alwaysRender, rootMargin]);
-
-  // 缓存高度只允许在「真实内容已渲染且以可见态测到」时写入。
-  // 用 ref 而不是 state：ResizeObserver 的回调可能在本轮 DOM 已切成占位、
-  // 但 effect cleanup 还没执行的那个窗口里触发（实测把 80px 占位写进了缓存，
-  // 之后这个 turn 每次上下滚动都跳 ±1467px）。渲染期同步赋值最稳。
-  const shouldRenderRef = useRef(alwaysRender);
-
-  const shouldRender = isVisible || alwaysRender;
-  shouldRenderRef.current = shouldRender;
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [alwaysRender, rootMargin, recordContentHeight]);
 
   // Cache height when content is rendered
   // 注意这里卡的是 shouldRender 而不是 isVisible：alwaysRender 的尾部 turn
@@ -118,17 +131,17 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
-    const ro = new ResizeObserver(([entry]) => {
-      const h = entry.contentRect.height;
-      // 两道闸：正在显示的必须是真实内容；高度必须像内容而不像占位。
-      if (!shouldRenderRef.current) return;
-      if (h < MIN_TRUSTED_HEIGHT) return;
-      heightCache.set(turnId, h);
-      recordHeightSample(h);
+    let active = true;
+    const ro = new ResizeObserver(() => {
+      if (!active || !shouldRenderRef.current) return;
+      recordContentHeight(el.getBoundingClientRect().height);
     });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [shouldRender, turnId]);
+    ro.observe(el, { box: 'border-box' });
+    return () => {
+      active = false;
+      ro.disconnect();
+    };
+  }, [shouldRender, recordContentHeight]);
 
   const cachedHeight = heightCache.get(turnId);
   // 占位高度优先级：真实缓存 > 会话内已测中位数 > 80px 默认值。
@@ -152,24 +165,21 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
   // 所以改成手动补偿，并且必须放在 useLayoutEffect 里（DOM 已更新、绘制之前），
   // 否则用户会先看到一帧跳动。规则：只有变化发生在视口上沿之上时才需要补偿，
   // 视口内的展开本来就是自然的文档流行为。
-  const prevShouldRenderRef = useRef(shouldRender);
-  const prevMeasuredHeightRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const measured = el.getBoundingClientRect().height;
+    const rect = el.getBoundingClientRect();
+    const measured = rect.height;
     const flipped = prevShouldRenderRef.current !== shouldRender;
-    const delta = prevMeasuredHeightRef.current === null ? 0 : measured - prevMeasuredHeightRef.current;
+    const previousHeight = prevMeasuredHeightRef.current;
+    const delta = previousHeight === null ? 0 : measured - previousHeight;
 
     let compensated = 0;
-    if (flipped && Math.abs(delta) > 1) {
+    if (flipped && previousHeight !== null && Math.abs(delta) > 1) {
       const scrollParent = findScrollParent(el);
       if (scrollParent) {
-        const parentTop = scrollParent.getBoundingClientRect().top;
-        const elTop = el.getBoundingClientRect().top;
-        // 元素上沿已在视口之上：这整段高度变化都发生在可视区外，
-        // 下面所有内容都会被平移 delta，反向补回去。
-        if (elTop < parentTop) {
+        const parentTop = scrollParent.getBoundingClientRect().top + scrollParent.clientTop;
+        if (rect.top + previousHeight <= parentTop) {
           scrollParent.scrollTop += delta;
           compensated = delta;
         }
@@ -186,7 +196,8 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
     }
     prevShouldRenderRef.current = shouldRender;
     prevMeasuredHeightRef.current = measured;
-  }, [shouldRender, turnId, cachedHeight, isVisible, alwaysRender]);
+    if (shouldRender) recordContentHeight(measured);
+  }, [shouldRender, turnId, cachedHeight, isVisible, alwaysRender, recordContentHeight]);
 
   return (
     <div
@@ -197,7 +208,7 @@ const LazyRenderTurn: React.FC<LazyRenderTurnProps> = ({
         // 占位期间用估算高度撑住：容器高度与内部占位块保持一致，
         // 避免切回内容时外层再跳一次。
         ...(!shouldRender
-          ? { height: placeholderHeight, minHeight: placeholderHeight }
+          ? { height: placeholderHeight, minHeight: placeholderHeight, boxSizing: 'border-box' }
           : undefined),
       }}
     >

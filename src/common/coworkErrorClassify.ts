@@ -471,11 +471,23 @@ export const CoworkErrorI18nKey = {
    * 中性提示而非错误：各轮失败早由各自出口落过（状态/错误条/运行历史），
    * 这条只说「客户端接下来换自动选模型跑」——与 CronRateLimitExhausted 那
    * 条「说清状况」同构，但语义是「换了个办法在试」而不是「这条路走完了」。
-   * 刻意不带插值（与 main 侧文案纪律同源）。落点
-   * openclawRuntimeAdapter.surfaceCronAutoFallbackEngaged，由 CronJobService
-   * 的介入分支经 deps.onAutoFallbackEngaged 唤起。
+   * 落点 openclawRuntimeAdapter.surfaceCronAutoFallbackEngaged，由
+   * CronJobService 的介入分支经 deps.onAutoFallbackEngaged 唤起。
+   *
+   * [2026-11-24] 文案带 {count} 插值（实际介入次数，常为 4/5——轮询观察 +
+   * 手动重试会把计数顶过 3；此前写死「3 次」与任务面板的 4/6 口径分裂）。
    */
   CronAutoFallbackEngaged: 'coworkErrorCronAutoFallbackEngaged',
+  /**
+   * [2026-11-24] Auto 兜底**恢复受阻**：任务在 Auto 阶段跑成了一轮，但原模型
+   * 已确定不在引擎 allowlist（模型下架/渠道清退）——恢复只会复活「切 Auto →
+   * 成功 → 恢复 → 秒拒」死循环，所以任务留在 Auto 继续跑，请用户重新选模型。
+   * 告知而非错误：本轮是**成功**（Auto 轮扛着产出），用户该做的是改配置不是
+   * 重试。台账标记保证只响一次。落点
+   * openclawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable，由
+   * CronJobService 的恢复受阻分支经 deps.onAutoFallbackRestoreBlocked 唤起。
+   */
+  CronAutoFallbackModelUnavailable: 'coworkErrorCronAutoFallbackModelUnavailable',
   /**
    * [2026-11-16] Auto 兜底也没救回来：连续失败 6 次（3 次原模型 + 3 次
    * Auto），任务开关已被拨到关闭（enabled=false，本体/配置/历史保留，可手动

@@ -3,21 +3,40 @@
 const fs = require('fs');
 const path = require('path');
 const ResEdit = require('resedit');
-const replacementRetryDelays = [100, 250, 500, 1000, 2000, 4000];
+const replacementRetryDelays = [250, 500, 1000, 2000, 4000, 8000, 12000, 16000, 16000];
 const retryableReplacementErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
-async function replaceExecutable(temporaryPath, exePath) {
+function formatReplacementError(error) {
+  return [
+    `code=${error?.code ?? 'unknown'}`,
+    error?.syscall ? `syscall=${error.syscall}` : null,
+    error?.path ? `path=${error.path}` : null,
+    error?.dest ? `dest=${error.dest}` : null,
+    error?.message ? `message=${error.message}` : null,
+  ].filter(Boolean).join(', ');
+}
+
+async function replaceExecutable(temporaryPath, exePath, {
+  rename = fs.renameSync,
+  wait = delay => new Promise(resolve => setTimeout(resolve, delay)),
+  retryDelays = replacementRetryDelays,
+  warn = console.warn,
+} = {}) {
+  let waitedMs = 0;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      fs.renameSync(temporaryPath, exePath);
+      rename(temporaryPath, exePath);
       return;
     } catch (error) {
       if (!retryableReplacementErrors.has(error.code)) throw error;
-      if (attempt >= replacementRetryDelays.length) {
-        throw new Error(`[WinExeResources] Windows still blocks replacement of ${path.basename(exePath)} after bounded retries. Close processes using the package and inspect file-protection logs. The original executable was not deleted.`, { cause: error });
+      const errorDetails = formatReplacementError(error);
+      if (attempt >= retryDelays.length) {
+        throw new Error(`[WinExeResources] Windows still blocks replacement of ${path.basename(exePath)} after ${attempt + 1} attempts and ${waitedMs}ms of bounded retries. Last error: ${errorDetails}. Close processes using the package and inspect file-protection logs. The original executable was not deleted.`, { cause: error });
       }
-      if (attempt === 0) console.warn('[WinExeResources] Executable replacement is temporarily blocked; waiting before retrying.');
-      await new Promise(resolve => setTimeout(resolve, replacementRetryDelays[attempt]));
+      const delay = retryDelays[attempt];
+      warn(`[WinExeResources] Executable replacement attempt ${attempt + 1}/${retryDelays.length + 1} is blocked; retrying in ${delay}ms (${errorDetails}).`);
+      waitedMs += delay;
+      await wait(delay);
     }
   }
 }
@@ -123,4 +142,4 @@ async function editWindowsExecutableResources(exePath, {
   console.log(`[WinExeResources] Updated ${path.basename(exePath)} resources and verified version ${versionParts.join('.')} before signing.`);
 }
 
-module.exports = { editWindowsExecutableResources };
+module.exports = { editWindowsExecutableResources, replaceExecutable };

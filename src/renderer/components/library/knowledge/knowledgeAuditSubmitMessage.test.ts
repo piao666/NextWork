@@ -1,0 +1,76 @@
+import { afterEach, describe, expect, test, vi } from 'vitest';
+
+import type { KnowledgeAuditSubmitBatchResponse } from '../../../../shared/knowledgeAudit/constants';
+import { i18nService, type LanguageType } from '../../../services/i18n';
+import { knowledgeAuditSubmitMessage } from './knowledgeAuditSubmitMessage';
+
+vi.mock('../../../services/config', () => ({ configService: {} }));
+
+const t = (key: string): string => i18nService.t(key);
+
+afterEach(() => i18nService.setLanguage('zh', { persist: false }));
+
+describe('knowledgeAuditSubmitMessage', () => {
+  test.each<LanguageType>(['zh', 'en'])('renders actual submitted and unchanged counts in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], skippedCount: 3 };
+    const message = knowledgeAuditSubmitMessage(result, t);
+    expect(message).toBe([
+      t('knowledgeAuditSubmitted').replace('{count}', '2'),
+      t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'),
+    ].join(' '));
+    expect(message).not.toContain('{count}');
+    expect(message).not.toContain('knowledgeAuditSkippedUnchanged');
+  });
+
+  test.each<LanguageType>(['zh', 'en'])('all skipped is informative without a zero-submitted message in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 4 }, t))
+      .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '4'));
+  });
+
+  test.each<LanguageType>(['zh', 'en'])('renders the updated-admitted count in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1'], updatedCount: 2, skippedCount: 1 };
+    const message = knowledgeAuditSubmitMessage(result, t);
+    expect(message).toBe([
+      t('knowledgeAuditSubmitted').replace('{count}', '1'),
+      t('knowledgeAuditUpdatedAdmitted').replace('{count}', '2'),
+      t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'),
+    ].join(' '));
+    expect(message).not.toContain('{count}');
+  });
+
+  test.each(['localKbAddSubmitted', 'knowledgeDocParseSubmittedMany'])(
+    'uses actual count and preserves contextual copy for %s',
+    (key) => {
+      expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'], skippedCount: 2 }, t, key))
+        .toBe(`${t(key).replace('{count}', '1')} ${t('knowledgeAuditSkippedUnchanged').replace('{count}', '2')}`);
+    },
+  );
+
+  test('unsupported-only submissions are successful but silent', () => {
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], ignoredCount: 3 }, t)).toBe('');
+  });
+
+  test('mixed submissions report only submitted and unchanged files, not unsupported formats', () => {
+    expect(knowledgeAuditSubmitMessage({ batchId: 'batch', jobIds: ['job'], ignoredCount: 2 }, t))
+      .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 1, ignoredCount: 2 }, t))
+      .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'));
+  });
+
+  test('supports legacy responses without skippedCount', () => {
+    expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'] }, t))
+      .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
+  });
+
+  test.each<KnowledgeAuditSubmitBatchResponse | undefined>([
+    undefined,
+    { batchId: '', jobIds: [] },
+    { batchId: '', jobIds: [], skippedCount: 0 },
+    { batchId: 'batch-1', jobIds: [], skippedCount: 0 },
+  ])('leaves empty unsuccessful responses to the caller error message: %j', (result) => {
+    expect(knowledgeAuditSubmitMessage(result, t)).toBeNull();
+  });
+});

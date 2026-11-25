@@ -7,6 +7,10 @@ import {
 } from './cronAutoFallbackLedger';
 import { listDroppedRuns, writeDroppedRun } from './droppedRunLedger';
 
+// 1124 问题一：介入提示 {count} 插值 + 恢复受阻文案的双语红线（先例：
+// i18n.runtimeReloadedParity.test.ts 直接 import main 侧 t）。
+import { setLanguage, t } from '../main/i18n';
+
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
 }));
@@ -14,11 +18,15 @@ vi.mock('electron', () => ({
 // 目录快照换成替身：这一块的判据只有「原模型还在不在清单里」，而真实现读的是
 // main 进程里的一个模块级缓存（claudeSettings 的 serverModelMetadataCache），
 // 测试里没法直接喂。
+// isServerCatalogModelAvailable（1125 发起前预检的判据）默认 null =「判不了 →
+// 放行」——既有用例全部维持旧语义（预检不拦跑），需要拦的场景由用例内
+// mockResolvedValueOnce / mockReturnValue 式覆写再补。
 vi.mock('../main/libs/claudeSettings', () => ({
   getAllServerModelMetadata: vi.fn(() => []),
+  isServerCatalogModelAvailable: vi.fn(() => null as boolean | null),
 }));
 
-import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
+import { getAllServerModelMetadata, isServerCatalogModelAvailable } from '../main/libs/claudeSettings';
 import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
@@ -2254,6 +2262,9 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     job: ReturnType<typeof makeGatewayJob>;
     onAutoFallbackEngaged?: (info: { jobId: string; errorCount: number }) => void;
     onAutoFallbackExhausted?: (info: { jobId: string; errorCount: number }) => void;
+    onAutoFallbackRestoreBlocked?: (info: { jobId: string; originalModel: string }) => void;
+    isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+    onPinnedModelUnavailableRunBlocked?: (info: { jobId: string; model: string }) => void;
   }) {
     let job = options.job;
     const db = makeFallbackDb();
@@ -2261,6 +2272,9 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     const request = vi.fn(async <T>(method: string, params?: unknown) => {
       if (method === 'cron.list') {
         return { jobs: [job] } as T;
+      }
+      if (method === 'cron.run') {
+        return { ok: true, enqueued: true } as T;
       }
       if (method === 'cron.update') {
         const { patch } = (params ?? {}) as { patch?: Record<string, unknown> };
@@ -2298,6 +2312,9 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       getLedgerDb: () => db,
       onAutoFallbackEngaged: options.onAutoFallbackEngaged,
       onAutoFallbackExhausted: options.onAutoFallbackExhausted,
+      onAutoFallbackRestoreBlocked: options.onAutoFallbackRestoreBlocked,
+      isModelAllowedByEngine: options.isModelAllowedByEngine,
+      onPinnedModelUnavailableRunBlocked: options.onPinnedModelUnavailableRunBlocked,
     });
     const setJob = (next: ReturnType<typeof makeGatewayJob>) => {
       job = next;
@@ -2474,6 +2491,49 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
   });
 
+  // [2026-11-24] 恢复受阻的读侧透出：面板「请重新选模型」黄条靠这个显式标记
+  //（isScheduledTaskModelUnavailable 读 payload.model，Auto 期间为空判不出）。
+  test('读侧回填：恢复受阻台账 → task.autoFallbackRestoreBlocked = true', async () => {
+    const job = makeFallbackJob();
+    const { service, db, setJob } = makeFallbackHarness({ job });
+
+    writeAutoFallbackLedger(db, {
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      engagedAtMs: Date.now(),
+      restoreBlockedNotifiedAtMs: Date.now(),
+    });
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+    } as typeof job);
+
+    const task = await service.getJob('job-af1');
+    expect(task?.autoFallbackOriginalModel).toBe('lobsterai-server/qwen3.6-plus');
+    expect(task?.autoFallbackRestoreBlocked).toBe(true);
+
+    const tasks = await service.listJobs();
+    expect(tasks.find(t => t.id === 'job-af1')?.autoFallbackRestoreBlocked).toBe(true);
+  });
+
+  test('读侧回填：普通 Auto 台账（未受阻）不误亮 autoFallbackRestoreBlocked', async () => {
+    const job = makeFallbackJob();
+    const { service, db, setJob } = makeFallbackHarness({ job });
+
+    writeAutoFallbackLedger(db, {
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      engagedAtMs: Date.now(),
+    });
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+    } as typeof job);
+
+    const task = await service.getJob('job-af1');
+    expect(task?.autoFallbackRestoreBlocked).toBeUndefined();
+  });
+
   test('用户显式改模型（updateJob 非空 model）→ 清台账（用户接管）', async () => {
     const job = makeFallbackJob();
     const { service, db } = makeFallbackHarness({ job });
@@ -2502,6 +2562,241 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
 
     expect(exhausted).not.toHaveBeenCalled();
     harness.service.stopPolling();
+  });
+
+  // [2026-11-24 问题二] 手动重试赶不上 15s 轮询的切换窗：第 4 次点重试（引擎计数
+  // 已 3）时，runJob 必须在发 cron.run 之前先把 payload.model 清空 —— 否则这一轮
+  // 仍钉着必败的原模型（现场 job 5ae2d03a：13:48:38 重试 67ms 秒拒，切换
+  // 13:48:55 才发生）。不 startPolling：poll 侧的 engage 不抢跑，专测手动入口。
+  test('手动重试前置：计数已达 3 → 先切 Auto（update）再发 cron.run', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, db, request, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    await service.runJob('job-af1');
+
+    expect(cronUpdatePatches.length).toBeGreaterThanOrEqual(1);
+    expect((cronUpdatePatches[0].payload as { model?: string | null }).model).toBeNull();
+    // 顺序红线：engage 的 cron.update 必须排在 cron.run 之前。
+    const calls = request.mock.calls.map(call => call[0] as string);
+    const updateIdx = calls.indexOf('cron.update');
+    const runIdx = calls.indexOf('cron.run');
+    expect(updateIdx).toBeGreaterThan(-1);
+    expect(runIdx).toBeGreaterThan(updateIdx);
+    // 台账与钩子照常（与 poll 侧 engage 同一动作体）。
+    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+    });
+    expect(engaged).toHaveBeenCalledWith({ jobId: 'job-af1', errorCount: 3 });
+  });
+
+  test('手动重试前置：计数未到 3 → 不切，直接发 cron.run（原模型照跑）', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    setJob({ ...job, state: failureState(2, 2) } as typeof job);
+    await service.runJob('job-af1');
+
+    expect(cronUpdatePatches).toHaveLength(0);
+    expect(engaged).not.toHaveBeenCalled();
+  });
+
+  test('手动重试前置：已在 Auto（payload.model 已空）→ 不重复切', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: failureState(4, 2),
+    } as typeof job);
+    await service.runJob('job-af1');
+
+    expect(cronUpdatePatches).toHaveLength(0);
+    expect(engaged).not.toHaveBeenCalled();
+  });
+
+  // [2026-11-25] 发起前预检闸（口径：以后端模型列表为准，列表里没有 = 不可用）：
+  // 任务钉的模型**确定不在**服务端目录 → runJob 不把 cron.run 发给引擎、抛
+  // 「模型已不可用」、钩子唤起落提示条。反向钉子是现场 job 5ae2d03a：qwen3.5-plus
+  // 下架后上游通道仍 200、引擎 allowlist 因 config 漂移放行 → 任务在「模型不可用」
+  // 红字下跑成「成功 24.6s」。判不了（null）时必须放行（宁可判不了，绝不误杀）。
+  test('发起前预检：钉的模型不在服务端目录 → 不发 cron.run、抛错、钩子唤起', async () => {
+    const job = makeFallbackJob();
+    const blocked = vi.fn();
+    const { service, request } = makeFallbackHarness({
+      job,
+      onPinnedModelUnavailableRunBlocked: blocked,
+    });
+
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
+    try {
+      await expect(service.runJob('job-af1')).rejects.toThrow('当前任务模型已不可用');
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+
+    expect(request.mock.calls.map(call => call[0] as string)).not.toContain('cron.run');
+    expect(blocked).toHaveBeenCalledWith({
+      jobId: 'job-af1',
+      model: 'lobsterai-server/qwen3.6-plus',
+    });
+  });
+
+  test('发起前预检：目录判不了（null）→ 照常发 cron.run、钩子不响', async () => {
+    const job = makeFallbackJob();
+    const blocked = vi.fn();
+    const { service, request } = makeFallbackHarness({
+      job,
+      onPinnedModelUnavailableRunBlocked: blocked,
+    });
+
+    // mock 工厂默认就是 null（判不了），显式钉一条防回归。
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    try {
+      await service.runJob('job-af1');
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+
+    expect(request.mock.calls.map(call => call[0] as string)).toContain('cron.run');
+    expect(blocked).not.toHaveBeenCalled();
+  });
+
+  // [2026-11-24 治本] 恢复前预检：原模型已不在引擎 allowlist（模型下架/渠道清退）
+  // → 不恢复、任务留在 Auto、台账打标 + 「请重新选模型」钩子只响一次。此前行为
+  // 是「切 Auto → 成功 → 恢复 → 秒拒 ×N → 再切 Auto」无限循环（现场 15 分钟
+  // 转 4 圈）。再成功一次不重复提示（标记去重）。
+  test('恢复受阻：预检判 false → 不恢复、台账打标、钩子一次；再次成功不重复', async () => {
+    const job = makeFallbackJob();
+    const restoreBlocked = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackRestoreBlocked: restoreBlocked,
+      isModelAllowedByEngine: () => false,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 第 3 次失败 → 切 Auto（mock 引擎已把 model 删掉）。
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
+    );
+    const patchesAfterEngage = cronUpdatePatches.length;
+    // Auto 轮跑成，但原模型已下架 → 不恢复。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: successState(3),
+    } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(restoreBlocked).toHaveBeenCalledTimes(1));
+    expect(restoreBlocked).toHaveBeenCalledWith({
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+    });
+    // 没有任何「把原模型写回去」的 patch（恢复被拦）。
+    expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
+      (patch.payload as { model?: string | null } | undefined)?.model
+      === 'lobsterai-server/qwen3.6-plus',
+    )).toBe(false);
+    // 台账还在（显示回填靠它），且已打「提示过一次」标记。
+    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      restoreBlockedNotifiedAtMs: expect.any(Number),
+    });
+    // 再成功一轮（lastRunAtMs 变化触发新跳变）→ 标记去重，不再提示、不恢复。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: successState(4),
+    } as typeof job);
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(restoreBlocked).toHaveBeenCalledTimes(1);
+    service.stopPolling();
+  });
+
+  test('恢复受阻只信「确定不在」：预检 null（判不了）→ 维持旧行为照恢复', async () => {
+    const job = makeFallbackJob();
+    const restoreBlocked = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackRestoreBlocked: restoreBlocked,
+      isModelAllowedByEngine: () => null,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
+    );
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: successState(3),
+    } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch =>
+        (patch.payload as { model?: string | null } | undefined)?.model
+        === 'lobsterai-server/qwen3.6-plus',
+      )).toBe(true),
+    );
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    expect(restoreBlocked).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('恢复受阻的出口：用户重选模型（updateJob 非空 model）→ 台账连同标记一起清', async () => {
+    const job = makeFallbackJob();
+    const { service, db } = makeFallbackHarness({ job });
+
+    writeAutoFallbackLedger(db, {
+      jobId: 'job-af1',
+      originalModel: 'lobsterai-server/qwen3.6-plus',
+      engagedAtMs: Date.now(),
+      restoreBlockedNotifiedAtMs: Date.now(),
+    });
+    await service.updateJob('job-af1', {
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report', model: 'deepseek-v4-pro-0813' },
+    });
+
+    expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+  });
+
+  // [2026-11-24 问题一] 介入提示带 {count} 插值：此前写死「3 次」，与任务面板的
+  // N/6 口径分裂。t() 是 main 侧文案的唯一出口，这里钉 zh/en 双语与插值。
+  test('介入提示文案 {count} 插值 + 恢复受阻文案双语齐全', async () => {
+    setLanguage('zh');
+    expect(t('coworkErrorCronAutoFallbackEngaged', { count: 4 }))
+      .toBe('这个任务已连续失败 4 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。');
+    expect(t('coworkErrorCronAutoFallbackModelUnavailable', { model: 'lobsterai-server/qwen3.5-plus' }))
+      .toContain('lobsterai-server/qwen3.5-plus');
+    expect(t('coworkErrorCronAutoFallbackModelUnavailable', { model: 'x' }))
+      .not.toBe('coworkErrorCronAutoFallbackModelUnavailable');
+    setLanguage('en');
+    expect(t('coworkErrorCronAutoFallbackEngaged', { count: 5 }))
+      .toBe('This task failed 5 times in a row, so from the next run it will automatically use other models. Once a run succeeds, it switches back to the original model.');
+    expect(t('coworkErrorCronAutoFallbackModelUnavailable', { model: 'x' }))
+      .not.toBe('coworkErrorCronAutoFallbackModelUnavailable');
+    setLanguage('zh');
   });
 });
 

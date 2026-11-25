@@ -1,16 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
-import { useFileContent } from '../../documentFileContent';
-import { type OfficePreviewZoomControlsConfig, useRegisterOfficePreviewZoomControls } from '../common/OfficePreviewActionsContext';
-import { useOfficePreviewZoom } from '../common/OfficeZoomControls';
+import { OFFICE_DOC_AUTO_RENDER_MAX_BYTES, useFileContent } from '../../documentFileContent';
+import { docDiagEvent, docDiagStart } from '../docDiag';
 import { getDocxExpectedPageCount, repaginateDocx, waitForDocxLayout } from './docxPagination';
 
 const t = (key: string) => i18nService.t(key);
 
-const DOCX_BASE_WIDTH = 794; // A4 width in px at 96dpi
+// 大文档闸见 documentFileContent.OFFICE_DOC_AUTO_RENDER_MAX_BYTES。
+const DOCX_AUTO_RENDER_MAX_BYTES = OFFICE_DOC_AUTO_RENDER_MAX_BYTES;
 
 /** Read-only .docx preview (docx-preview, high-fidelity rendering with true pagination). */
 export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
@@ -20,18 +20,9 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   const [error, setError] = useState<string | null>(null);
   const [rendered, setRendered] = useState(false);
   const [pageCount, setPageCount] = useState(0);
-  const { zoomFactor, zoomIn, zoomOut, resetZoom, handleWheelZoom } = useOfficePreviewZoom();
-  const zoomControls = useMemo<OfficePreviewZoomControlsConfig | null>(() => {
-    if (!rendered || pageCount <= 0) return null;
-    return {
-      zoomFactor,
-      onZoomOut: zoomOut,
-      onZoomIn: zoomIn,
-      onResetZoom: resetZoom,
-    };
-  }, [pageCount, rendered, resetZoom, zoomFactor, zoomIn, zoomOut]);
-
-  useRegisterOfficePreviewZoomControls(zoomControls);
+  // 懒加载控制器：卸载时必须断开 IntersectionObserver。
+  const lazyControllerRef = useRef<{ dispose: () => void } | null>(null);
+  useEffect(() => () => { lazyControllerRef.current?.dispose(); lazyControllerRef.current = null; }, []);
 
   useEffect(() => {
     if (loadError) { setError(loadError); return; }
@@ -40,15 +31,16 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
     let cancelled = false;
 
     const render = async () => {
+      const diag = docDiagStart('docx-preview render', data.byteLength);
+      const container = containerRef.current;
+      if (!container) return;
       try {
-        const { renderAsync } = await import('docx-preview');
-        if (cancelled || !containerRef.current) return;
-
         setError(null);
         setRendered(false);
         setPageCount(0);
-        containerRef.current.innerHTML = '';
-        const wordDocument = await renderAsync(data, containerRef.current, undefined, {
+        container.innerHTML = '';
+
+        const renderOptions = {
           className: 'docx-preview',
           inWrapper: true,
           breakPages: true,
@@ -59,47 +51,73 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           renderFooters: true,
           renderFootnotes: true,
           renderEndnotes: true,
-        });
+        };
 
-        await waitForDocxLayout(containerRef.current);
-        if (cancelled || !containerRef.current) return;
+        // 大文档（>8MB）走懒加载（2026-11-23 拍板：预览模块不弹确认卡）：
+        // 只渲视口附近的块，滚到哪渲到哪。2026-11-24 再修正：此前点开就
+        // controller.renderAll() 全量补块只为算总页数，实测 150 块耗时
+        // 38–142 秒（且 effect 重跑会让多个 renderAll 并发叠加），等于换了
+        // 姿势的卡死。现在大文档**不再自动全量渲染**，总页数也不强求
+        //（repaginate 需要完整 DOM）；普通文档（≤8MB）仍走一次性 renderAsync。
+        const useLazyRender = data.byteLength > DOCX_AUTO_RENDER_MAX_BYTES;
+        if (useLazyRender) {
+          docDiagEvent('docx-preview lazy-render chosen', { bytes: data.byteLength });
+          const { renderDocxLazy } = await import('./docxLazyRender');
+          if (cancelled) return;
+          const result = await renderDocxLazy(data, container, renderOptions, {
+            shouldAbort: () => cancelled,
+          });
+          if (cancelled) return;
+          lazyControllerRef.current = result.controller;
+          // 打开即第一页：占位挂载后把容器滚回顶部。
+          const scrollParent = wrapperRef.current;
+          if (scrollParent) scrollParent.scrollTop = 0;
+          // 懒加载路径不做 repaginate（DOM 未完整）：首屏有内容即可，
+          // 页数等用户滚到底/后续补块时再不显示。
+          setRendered(true);
+          diag.end({ mode: 'lazy', chunks: result.totalChunks });
+          return;
+        }
 
-        const paginationResult = repaginateDocx(containerRef.current, {
+        const importStage = docDiagStart('docx-preview import-lib');
+        const { renderAsync } = await import('docx-preview');
+        importStage.end();
+        if (cancelled) return;
+        const renderStage = docDiagStart('docx-preview renderAsync', data.byteLength);
+        const wordDocument: unknown = await renderAsync(data, container, undefined, renderOptions);
+        renderStage.end();
+        if (cancelled) return;
+
+        const layoutStage = docDiagStart('docx-preview layout-wait');
+        await waitForDocxLayout(container);
+        layoutStage.end();
+        if (cancelled) return;
+
+        const pagStage = docDiagStart('docx-preview repaginate');
+        const paginationResult = repaginateDocx(container, {
           expectedPageCount: getDocxExpectedPageCount(wordDocument),
         });
-        const renderedPageCount = supplementDocxPageNumbers(containerRef.current) || paginationResult.pageCount;
+        pagStage.end({ expected: paginationResult.expectedPageCount, actual: paginationResult.pageCount });
+        const renderedPageCount = supplementDocxPageNumbers(container) || paginationResult.pageCount;
         if (!cancelled) {
           setPageCount(renderedPageCount);
           setRendered(true);
         }
+        diag.end({ pages: renderedPageCount });
       } catch (e) {
+        diag.end({ error: e instanceof Error ? e.message : String(e) });
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       }
     };
 
     render();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      lazyControllerRef.current?.dispose();
+      lazyControllerRef.current = null;
+    };
   }, [data, loadError]);
 
-  // Adaptive zoom based on container width
-  useEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (!wrapper || !rendered) return;
-
-    const updateZoom = () => {
-      const containerWidth = wrapper.clientWidth - 48; // account for document gutter
-      const fitScale = containerWidth < DOCX_BASE_WIDTH ? containerWidth / DOCX_BASE_WIDTH : 1;
-      if (containerRef.current) {
-        containerRef.current.style.zoom = String(fitScale * zoomFactor);
-      }
-    };
-
-    const ro = new ResizeObserver(updateZoom);
-    ro.observe(wrapper);
-    updateZoom();
-
-    return () => ro.disconnect();
-  }, [rendered, zoomFactor]);
 
   if (error) {
     return (
@@ -124,7 +142,7 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           <span>{pageCount} {t('artifactPdfPageCount')}</span>
         </div>
       )}
-      <div ref={wrapperRef} className="flex-1 overflow-auto" onWheel={handleWheelZoom}>
+      <div ref={wrapperRef} className="flex-1 overflow-auto">
         <div ref={containerRef} className="docx-container" />
       </div>
       <style>{`
@@ -132,9 +150,13 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           box-sizing: border-box;
           display: flex;
           flex-direction: column;
-          align-items: center;
+          /* Start oversized documents at the scroll origin. Centering an item wider than the
+             viewport puts its left edge at a negative offset, which horizontal scrolling cannot reach. */
+          align-items: flex-start;
           min-width: 100%;
-          padding: 24px;
+          /* 2026-11-23：24px 太空。页内间距由 section.docx-preview 的 padding
+             承担（页是白底卡片，padding 在页上才是「纸张页边距」的正确位置）。 */
+          padding: 8px 16px;
         }
         .docx-container .docx-preview-wrapper {
           background: transparent !important;
@@ -156,9 +178,15 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           border-radius: 2px;
           box-sizing: border-box;
           font-family: initial !important;
-          font-size: initial !important;
           line-height: normal !important;
           letter-spacing: normal !important;
+          /* 2026-11-23：页内边距与行高 —— 之前正文贴边、无行距，没法阅读。
+             padding 放在页（纸张）上而非外层容器：语义即 Word 页边距。 */
+          /* 2026-11-24 拍板：四周统一 10px。 */
+          padding: 10px !important;
+        }
+        .docx-container section.docx-preview p {
+          line-height: 1.6 !important;
         }
         .docx-container .docx-preview table {
           width: auto;

@@ -111,6 +111,15 @@ export interface ScheduledTask {
    */
   autoFallbackOriginalModel?: string;
   /**
+   * [2026-11-24] Auto 兜底**恢复受阻**：原模型已确定不在引擎 allowlist（模型
+   * 下架/渠道清退），成功后不再恢复，任务留在 Auto 继续跑（见
+   * cronAutoFallbackLedger 的 restoreBlockedNotifiedAtMs）。任务详情/列表据此
+   * 亮「请重新选择模型」黄条（isScheduledTaskModelUnavailable 的口径读
+   * payload.model，Auto 期间为空判不出来，只能靠这个显式标记）。用户重选模型
+   * 或模型回到白名单，标记随台账一起消亡。
+   */
+  autoFallbackRestoreBlocked?: boolean;
+  /**
    * [2026-11-18] 引擎 job 上挂着触发条件脚本（`job.trigger.script`）。
    *
    * 对话里模型创建/更新任务时可能顺手挂上（现场案例：PMO 任务被分身挂了

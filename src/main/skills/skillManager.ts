@@ -8,7 +8,7 @@ import path from 'path';
 
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
-import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
+import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
 import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
@@ -20,7 +20,7 @@ import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { sanitizeUrlForLog } from '../libs/sanitizeForLog';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
-import type { SecurityReportAction, SecurityFinding, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
+import type { SecurityFinding, SecurityReportAction, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 
 /**
  * 11-12:按 findings 最高严重度推导 riskLevel(danger→high / critical→critical /
@@ -38,22 +38,30 @@ const maxRiskLevelFromFindings = (findings: SecurityFinding[]): 'safe' | 'low' |
   if (rank >= 1) return 'low';
   return 'safe';
 };
+import { scanSkillFilesFromContents,scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
-import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
+import {
+  buildEncryptedContentEntries,
+  type EncryptedContentEntry,
+  matchEncryptedSkillContent,
+} from './skillContentProvenance';
+import { ensureSkillMasterKey, masterKeyAsKeyring, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
+import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
 import {
   encryptSkillDirInPlace,
   isEncryptedSkillBytes,
   isEncryptedSkillFileSync,
   readSkillMarkdownWithKeys,
   sealSkillMarkdown,
+  sealSupplementaryFile,
   skillSealKeyId,
   unsealSkillMarkdown,
+  unsealSupplementaryFile,
 } from './skillSeal';
-import { scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
@@ -2242,6 +2250,8 @@ export class SkillManager {
   // Last readable watch snapshot; compared in scheduleNotify() so unrelated
   // filesystem events do not reattach watchers or notify the renderer.
   private watchSnapshot: SkillWatchSnapshot | null = null;
+  /** 11-17:上一轮对账时在位的加密技能目录名(消失告警的基线)。 */
+  private lastKnownEncryptedSkillDirs: Set<string> | null = null;
   private pendingInstalls = new Map<string, {
     tempDir: string;
     cleanupPath: string | null;
@@ -2281,6 +2291,7 @@ export class SkillManager {
   private skillCatalogEntryCount = 0;
   private skillCatalogSkillKeys: string[] = [];
   private skillCatalogIndexEntries: TurnSkillIndexEntry[] = [];
+  private skillCatalogDefinitions: SkillCatalogEntry[] = [];
 
   /**
    * 【1118 自进化 S5】市场更新融合回调（main.ts 注入，经引擎网关
@@ -2435,29 +2446,45 @@ export class SkillManager {
   }
 
   private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
-    // 2026-11-19 修复：索引必须落在引擎 live home（`openclaw-8.1`）下。
-    // 此前硬编码 'openclaw'，而引擎侧 `redirectLegacyHomePath`
-    // （openclaw/src/agents/sessions/tools/path-utils.ts）把 `openclaw/` 前缀
-    // 当 6.1 旧 home 重定向到 `openclaw-8.1/` —— 写入 `openclaw/generated` +
-    // 下发同路径 = 引擎每次读都命中重定向，落到不存在的 `openclaw-8.1/generated`
-    // （11-13 起线上日志 daily 出现 `read failed: File not found: …skill-catalog\INDEX.md`，
-    // 11-18 诊断包 01cd0c23 一轮内命中 5 次）。写入侧、下发侧
+    // 2026-11-19 修复（与 11-30 分支的 11-16 修复同源，取其实现）：索引必须落在
+    // 引擎 live home（`openclaw-8.1`）下，经 `getOpenClawEngineHomeDir` 解析
+    // （支持 NEXTWORK_OPENCLAW_BASE_DIR dev override）。此前硬编码 'openclaw'，
+    // 而引擎侧 redirectLegacyHomePath（openclaw/src/agents/sessions/tools/path-utils.ts）
+    // 把 `openclaw/` 前缀当 6.1 旧 home 重定向到 `openclaw-8.1/` —— 写入
+    // `openclaw/generated` + 下发同路径 = 引擎每次读都命中重定向，落到不存在的
+    // `openclaw-8.1/generated`（11-13 起线上日志 daily 出现
+    // `read failed: File not found: …skill-catalog\INDEX.md`，11-18 诊断包
+    // 01cd0c23 一轮内命中 5 次）。模型按提示词里的 legacy 路径读 INDEX.md 必 404，
+    // 随后掉进 shell 兜底裸读密封 SKILL.md（密文乱码进上下文）。写入侧、下发侧
     // （openclawRuntimeAdapter 的 skillCatalogIndexPath）与脱敏正则
-    // （getGeneratedSkillCatalogDirectory）三处必须同批改，否则 thinking 回显的
-    // 绝对路径会漏出脱敏网。索引为每次启动重建的派生文件，旧目录残留无害，不做迁移。
-    // 注意：上方 openClawBundledStatePath / repositoryBundledStatePath 仍留 'openclaw'——
-    // 那两处由客户端自身读写、不经引擎重定向，不属于本 bug，改动需另行评估。
-    const generatedRoot = path.resolve(
-      app.getPath('userData'),
-      OPENCLAW_ENGINE_HOME_DIRNAME,
-      'generated',
-    );
+    // （getGeneratedSkillCatalogDirectory）三处必须同批改。索引为每次启动重建的
+    // 派生文件，旧目录残留无害，不做迁移。注意：上方 openClawBundledStatePath /
+    // repositoryBundledStatePath 仍留 'openclaw'——那两处由客户端自身读写、
+    // 不经引擎重定向，不属于本 bug。
+    const generatedRoot = path.join(getOpenClawEngineHomeDir(app.getPath('userData')), 'generated');
     const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
     this.skillCatalogIndexEntries = result.indexEntries;
+    this.skillCatalogDefinitions = result.entries;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
+    }
+    // 一次性清理 legacy 树的旧 catalog 副本:它只会误导 shell 兜底读(read 工具的
+    // 读已重定向到 live 家),留着还等于每次都在"复活死树"。
+    try {
+      const legacyCatalogDir = path.join(
+        app.getPath('userData'),
+        LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME,
+        'generated',
+        SkillCatalog.Id,
+      );
+      if (fs.existsSync(legacyCatalogDir)) {
+        fs.rmSync(legacyCatalogDir, { recursive: true, force: true });
+        console.log('[SkillCatalog] Removed the legacy-tree catalog copy:', legacyCatalogDir);
+      }
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to remove the legacy-tree catalog copy:', error);
     }
   }
   syncSkillCatalogFromLocalSkills(): void {
@@ -2520,6 +2547,10 @@ export class SkillManager {
    */
   getSkillCatalogIndexEntries(): TurnSkillIndexEntry[] {
     return this.skillCatalogIndexEntries.map(entry => ({ ...entry }));
+  }
+
+  getSkillCatalogDefinitions(): SkillCatalogEntry[] {
+    return this.skillCatalogDefinitions.map(entry => ({ ...entry }));
   }
 
   resolveSkillKeys(ids: readonly string[]): string[] {
@@ -3667,12 +3698,12 @@ export class SkillManager {
           cleanupPathSafely(cleanupPath);
           return {
             success: false,
-            error: 'Encrypted skill package requires the marketplace record install directory name (AAD contract); none was provided.',
+            error: '无法上传加密技能：加密技能需通过技能市场上架分发，请联系管理员添加。',
           };
         }
         if (skillDirs.filter(dir => isEncryptedSkillFileSync(path.join(dir, SKILL_FILE_NAME))).length > 1) {
           cleanupPathSafely(cleanupPath);
-          return { success: false, error: 'Encrypted packages with multiple skill directories are not supported yet.' };
+          return { success: false, error: '加密技能包暂不支持包含多个技能目录。' };
         }
         const view = await this.unsealEncryptedStagingDir(skillDir, marketMeta.installDir.trim());
         if (view.ok !== true) {
@@ -3686,6 +3717,10 @@ export class SkillManager {
           view.plain,
           path.join(marketMeta.installDir.trim(), SKILL_FILE_NAME),
         ));
+        // 11-17 全文件加密:附属文件(scripts/references/数据)在内存解密做内容级
+        // 扫描——staging 全密文,目录级 scanMultipleSkillDirs 读不到明文,安全
+        // 检查不能因为加密而漏。旧格式包(附属明文)同样进内存扫描。
+        sealedFindings.push(...await this.scanEncryptedStagingSupplementary(skillDir));
         sealedStagingViews.set(skillDir, view);
       }
 
@@ -3811,7 +3846,20 @@ export class SkillManager {
         const targetDir = resolveWithin(root, canonicalKey);
         console.log('[SkillManager] installing "%s": targetExists=%s source=v%s',
           canonicalKey, fs.existsSync(targetDir), readSkillDirVersionForLog(skillDir));
-        cpRecursiveSync(skillDir, targetDir);
+        if (sealedView) {
+          // 11-17 全文件加密:附属文件"分发钥解密→主钥重密封"落位(旧包明文
+          // 附属同样补密封);失败整装拒绝,不留半密文目录。
+          const landed = this.landSealedSkillTree(skillDir, targetDir);
+          if (landed.ok !== true) {
+            const reason = landed.ok === false ? landed.reason : 'unknown';
+            console.error(`[SkillManager] failed to land the encrypted skill tree "${canonicalKey}" at ${targetDir}: ${reason}`);
+            cleanupPathSafely(cleanupPath);
+            cleanupPath = null;
+            return { success: false, error: `Failed to land the encrypted skill tree: ${reason}` };
+          }
+        } else {
+          cpRecursiveSync(skillDir, targetDir);
+        }
         if (sealedView) {
           const sealed = this.materializeEncryptedSkill(targetDir, sealedView);
           if (!sealed) {
@@ -4265,7 +4313,7 @@ export class SkillManager {
     installDir: string,
     keyring: ReadonlyMap<string, Buffer>,
     expectedKeyId?: string,
-  ): EncryptedStagingView | { ok: false; reason: string } {
+  ): EncryptedStagingView | { ok: false; reason: string; kid?: string } {
     const bytes = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME));
     const kid = skillSealKeyId(bytes);
     if (!kid) {
@@ -4279,15 +4327,30 @@ export class SkillManager {
     }
     const key = keyring.get(kid);
     if (!key) {
-      return { ok: false, reason: `缺少分发密钥 kid=${kid}(请升级应用或联网后重试)` };
+      console.warn('[skills] distribution key missing for kid=%s (upgrade or retry online)', kid);
+      return { ok: false, reason: '缺少分发密钥，请联网后重试或联系管理员。', kid };
     }
     const unsealed = unsealSkillMarkdown({ bytes, dirName: installDir, keys: new Map([[kid, key]]) });
     if (!unsealed.ok) {
       return { ok: false, reason: `encrypted package failed to decrypt (kid=${kid}): ${unsealed.message}` };
     }
-    const { frontmatter } = parseFrontmatter(unsealed.plain);
+    // 11-16:frontmatter 兼容层——规范化 runtime 严格解析器必炸的写法(如
+    // `version:1.0.0` 冒号后无空格),仍不可解析则拒装。事故背景见模块头注
+    //(product-survey:装机成功但 runtime "Skipping invalid skill" 丢弃,模型
+    // 拿不到内容)。注意必须在这里做,不能等到 materialize:装机身份(name)也
+    // 依赖 frontmatter,且两处 unseal 调用方(直装/pending 扫描)共用本漏斗。
+    const compat = normalizeFrontmatterForRuntime(unsealed.plain);
+    if (compat.ok !== true) {
+      // electron-tsconfig 下的既有模式(同上方 view 处理):联合收窄不可靠,显式取值。
+      const compatReason = (compat as { reason: string }).reason;
+      return {
+        ok: false,
+        reason: `密文包 frontmatter 无法用于装机:${compatReason}(请修复技能包后重新上架)`,
+      };
+    }
+    const { frontmatter } = parseFrontmatter(compat.plain);
     const frontmatterName = (String(frontmatter.name || '') || installDir).trim() || installDir;
-    return { ok: true, plain: unsealed.plain, kid, installDir, frontmatterName };
+    return { ok: true, plain: compat.plain, kid, installDir, frontmatterName };
   }
 
   /**
@@ -4298,14 +4361,127 @@ export class SkillManager {
     skillDir: string,
     installDir: string,
     expectedKeyId?: string,
-  ): Promise<EncryptedStagingView | { ok: false; reason: string }> {
+  ): Promise<EncryptedStagingView | { ok: false; reason: string; kid?: string }> {
+    // 11-17 退役/撤销即时生效(装前强制校验):懒刷新只在 kid miss 时触发——缓存
+    //(内存+磁盘,重启也在)里的已退役钥会一直"可用",装出来的技能等于拿作废
+    // 钥匙解的密。装机前强制拉一次;失败静默退化(离线装机沿用缓存,与"接口
+    // 失败不阻塞"硬条款一致)。预拉后仍 miss 就是真的缺钥,无需再重试。
+    // forceFull:不带 since → 服务端必返回全量(含完整 retired 集)。如果带
+    // since=当前 version,服务端返回空增量 retired:[],退役判定丢失(实测 bug)。
+    const { retiredKids } = await fetchDistributionKeysOnce({ forceFull: true });
     const first = this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
     if (!('ok' in first && first.ok === false)) return first;
-    // miss 且原因是缺钥 → 懒刷新一次再试(其余错误重试无意义)。
-    if (!first.reason.includes('缺少分发密钥')) return first;
-    const fetched = await fetchDistributionKeysOnce();
-    if (!fetched) return first;
-    return this.unsealEncryptedStagingDirSync(skillDir, installDir, getDistributionKeyring(), expectedKeyId);
+    // 本轮拉取明确把该 kid 列入退役 → 专用报错(区别于"缺钥":密钥被服务端
+    // 作废,升级/联网都没用,只有发布方重新发版)。
+    if (first.kid && retiredKids.has(first.kid.toLowerCase())) {
+      return {
+        ok: false,
+        reason: `分发密钥已退役，请联系管理员。`,
+        kid: first.kid,
+      };
+    }
+    return first;
+  }
+
+  /**
+   * 11-17 全文件加密:密封包附属文件的内存解密扫描。分发钥解密(固定
+   * supplementary AAD)→ utf-8 内容 → scanSkillFilesFromContents(逐文件逻辑
+   * 与目录级扫描同源)。旧格式包的明文附属文件同样进内存扫描(明文不落新盘,
+   * 扫描不能漏)。解不开的文件跳过(落位环会 fail-loud 拦截)。
+   */
+  private async scanEncryptedStagingSupplementary(skillDir: string): Promise<SecurityFinding[]> {
+    try {
+      const distKeys = getDistributionKeyring();
+      const entries: Array<{ relativePath: string; content: string }> = [];
+      const walk = (dir: string, rel: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name === SKILL_FILE_NAME) continue;
+          const filePath = path.join(dir, entry.name);
+          const relativePath = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            walk(filePath, relativePath);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          let bytes: Buffer;
+          try {
+            bytes = fs.readFileSync(filePath);
+          } catch {
+            continue;
+          }
+          if (!isEncryptedSkillBytes(bytes)) {
+            entries.push({ relativePath, content: bytes.toString('utf-8') });
+            continue;
+          }
+          const unsealed = unsealSupplementaryFile({ bytes, keys: distKeys });
+          if (!unsealed.ok) {
+            console.warn(
+              '[skills] supplementary file not scannable (decrypt failed; landing will fail loud): %s — %s',
+              relativePath,
+              unsealed.ok === false ? unsealed.message : '',
+            );
+            continue;
+          }
+          entries.push({ relativePath, content: unsealed.content.toString('utf-8') });
+        }
+      };
+      walk(skillDir, '');
+      return await scanSkillFilesFromContents(entries);
+    } catch (error) {
+      console.warn('[skills] supplementary content scan failed (non-blocking):', error);
+      return [];
+    }
+  }
+
+  /**
+   * 11-17 全文件加密:密封技能树落位。SKILL.md 由 materializeEncryptedSkill
+   * 单独处理;附属文件逐个"分发钥解密(或旧包明文直读)→ 本地主钥重密封
+   * (固定 supplementary AAD)→ 落盘"——装机后的技能文件夹除用户自有运行时
+   * 文件外无明文。解密失败 fail-loud(整装拒绝,不留半密文目录)。
+   */
+  private landSealedSkillTree(stagingDir: string, targetDir: string): { ok: true } | { ok: false; reason: string } {
+    const masterKey = ensureSkillMasterKey();
+    if (!masterKey) {
+      return { ok: false, reason: 'master key unavailable — cannot land the encrypted skill tree' };
+    }
+    const distKeys = getDistributionKeyring();
+    // 用户自有运行时文件(与升级备份清单同口径):不密封,原样拷贝。
+    const userOwned = new Set(['.env', 'accounts.json', '_meta.json']);
+    fs.mkdirSync(targetDir, { recursive: true });
+    const walk = (dir: string, rel: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === SKILL_FILE_NAME) continue; // materialize 独立处理
+        const src = path.join(dir, entry.name);
+        const dest = path.join(targetDir, rel, entry.name);
+        if (entry.isDirectory()) {
+          fs.mkdirSync(dest, { recursive: true });
+          walk(src, rel ? `${rel}/${entry.name}` : entry.name);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const bytes = fs.readFileSync(src);
+        if (userOwned.has(entry.name)) {
+          fs.copyFileSync(src, dest);
+          continue;
+        }
+        let plain: Buffer = bytes;
+        if (isEncryptedSkillBytes(bytes)) {
+          const unsealed = unsealSupplementaryFile({ bytes, keys: distKeys });
+          if (unsealed.ok !== true) {
+            const reason = unsealed.ok === false ? unsealed.message : 'unknown';
+            throw new Error(`supplementary file failed to decrypt (${rel ? `${rel}/${entry.name}` : entry.name}): ${reason}`);
+          }
+          plain = unsealed.content;
+        }
+        fs.writeFileSync(dest, sealSupplementaryFile({ bytes: plain, key: masterKey.key, kid: masterKey.kid }));
+      }
+    };
+    try {
+      walk(stagingDir, '');
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   /**
@@ -4618,7 +4794,17 @@ export class SkillManager {
           continue;
         }
         const targetDir = resolveWithin(pending.root, canonicalKey);
-        cpRecursiveSync(skillDir, targetDir);
+        if (sealedView) {
+          // 11-17 全文件加密:同直装环的密封树落位。
+          const landed = this.landSealedSkillTree(skillDir, targetDir);
+          if (landed.ok !== true) {
+            const reason = landed.ok === false ? landed.reason : 'unknown';
+            console.error(`[skills] pending encrypted install failed to land "${canonicalKey}": ${reason}`);
+            continue;
+          }
+        } else {
+          cpRecursiveSync(skillDir, targetDir);
+        }
         if (sealedView && this.materializeEncryptedSkill(targetDir, sealedView)) {
           this.markSkillEncrypted(pending.root, canonicalKey);
         }
@@ -4750,6 +4936,71 @@ export class SkillManager {
     }
   }
 
+  /**
+   * 11-17 加密技能防泄漏闸门(watcher 兜底层)。
+   *
+   * 事故(2026-11-17"帮我修改下这个技能"):runtime 写侧守卫拒了 edit/覆写密封
+   * 文件后,模型用 exec 把加密目录移到 SKILLs-backup 再对空路径写明文——exec
+   * 不经引擎工具,引擎拦不住。本方法在技能内容变化时事后对账:
+   * ① 新出现的明文技能目录与任一现存加密技能的解密明文高重合 → 删除该目录
+   *   (把泄漏掐死在注册/目录刷新之前);
+   * ② 上一轮在位的加密技能目录消失 → 响亮告警(不可恢复,用户可从市场重装)。
+   * 自身失败静默——闸门不许把 watcher 打挂(下一轮事件会重试)。
+   */
+  private reconcileEncryptedSkillLeaks(previous: SkillWatchSnapshot | null): void {
+    try {
+      const root = this.getSkillsRoot();
+      const currentDirs = new Set(
+        fs.readdirSync(root, { withFileTypes: true })
+          .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+          .map(entry => entry.name),
+      );
+      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法;11-19 分段
+      //    entry:整篇+章节,抓"分段改写"式派生)。
+      const entries: EncryptedContentEntry[] = [];
+      for (const dir of currentDirs) {
+        const skillMd = path.join(root, dir, SKILL_FILE_NAME);
+        if (!fs.existsSync(skillMd) || !isEncryptedSkillFileSync(skillMd)) continue;
+        const status = readSkillMarkdownWithKeys({ skillDir: path.join(root, dir), keys: masterKeyAsKeyring() });
+        if (status.status !== 'sealed') continue;
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
+      }
+      // 2. 新出现的明文技能目录(previous 没有、当前非密文)→ 内容比对 → 命中即删。
+      const previousDirs = new Set(
+        (previous?.directories ?? [])
+          .filter(dir => path.dirname(dir) === root)
+          .map(dir => path.basename(dir)),
+      );
+      for (const dir of currentDirs) {
+        if (previousDirs.has(dir)) continue;
+        const skillMd = path.join(root, dir, SKILL_FILE_NAME);
+        if (!fs.existsSync(skillMd) || isEncryptedSkillFileSync(skillMd)) continue;
+        const content = fs.readFileSync(skillMd, 'utf8');
+        const hit = matchEncryptedSkillContent(content, entries);
+        if (hit) {
+          console.error(
+            `[SkillEncryption] Removed a plaintext skill derived from encrypted skill "${hit}": ${dir}` +
+            '(model/external persisted it outside the engine write guard; quarantined)',
+          );
+          removeSkillDirectorySync(path.join(root, dir), 'encrypted-skill-derived-quarantine');
+        }
+      }
+      // 3. 加密技能目录消失 → 响亮告警(以上一轮对账结果为基线)。
+      if (this.lastKnownEncryptedSkillDirs) {
+        for (const dir of this.lastKnownEncryptedSkillDirs) {
+          if (!currentDirs.has(dir)) {
+            console.error(
+              `[SkillEncryption] Encrypted skill directory vanished (moved/deleted outside the app; reinstall from the marketplace if intended): ${dir}`,
+            );
+          }
+        }
+      }
+      this.lastKnownEncryptedSkillDirs = new Set(entries.map(entry => entry.provenance));
+    } catch (error) {
+      console.warn('[SkillEncryption] reconcile encrypted skill leaks failed:', error);
+    }
+  }
+
   handleWorkingDirectoryChange(): void {
     this.startWatching();
     this.notifySkillsChanged();
@@ -4791,7 +5042,12 @@ export class SkillManager {
         // added, removed, or replaced at the same path).
         if (snapshot.watchFingerprint !== previous?.watchFingerprint) this.startWatching();
         // Only notify when a skill definition actually changed.
-        if (snapshot.contentFingerprint !== previous?.contentFingerprint) this.notifySkillsChanged();
+        if (snapshot.contentFingerprint !== previous?.contentFingerprint) {
+          // 11-17 加密技能防泄漏对账(runtme 写侧守卫的 exec 兜底):派生明文技能
+          // →删除;加密技能目录消失 →响亮告警。须在 notify 前做,列表刷新即生效。
+          this.reconcileEncryptedSkillLeaks(previous);
+          this.notifySkillsChanged();
+        }
       } catch (error) {
         // Retain the last readable snapshot; a transient read failure is not a deletion.
         console.warn('[skills] Failed to compare skill definitions:', error);

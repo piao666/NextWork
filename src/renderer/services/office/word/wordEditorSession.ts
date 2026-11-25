@@ -117,7 +117,13 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
   private notify = (): void => { this.listeners.forEach(listener => listener()); };
 
   async load(bytes: Uint8Array): Promise<void> {
+    // 2026-11-23 埋点：10MB docx 在编辑器链把渲染进程冻死（诊断包 2eb16678）。
+    // start/end 分行打，卡死时最后一条 start 即卡点。
+    console.debug(`[OfficeDocDiag] word-editor load start bytes=${bytes.byteLength}`);
+    const t0 = performance.now();
+    const wasmStage = { end: () => console.debug(`[OfficeDocDiag] word-editor prepare-wasm end elapsedMs=${Math.round(performance.now() - t0)}`) };
     await prepareWordLayout();
+    wasmStage.end();
     if (!this.editor) {
       this.editor = createDocxEditor({
         container: this.host, mode: EDITOR_MODE.View, zoomMode: 'auto',
@@ -148,12 +154,20 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
       this.stopError = this.editor.on('error', error => { console.warn('[WordEditor] Editor rejected an operation:', error); });
     }
     this.editor.setMode(EDITOR_MODE.View);
+    console.debug(`[OfficeDocDiag] word-editor engine-load start bytes=${bytes.byteLength}`);
+    const loadT0 = performance.now();
     this.editor.load(bytes);
+    console.debug(`[OfficeDocDiag] word-editor engine-load submitted elapsedMs=${Math.round(performance.now() - loadT0)}`);
     this.packageBytes = bytes.byteLength;
     // Opening and font admission both run asynchronously, including for embedded fonts.
     const deadline = Date.now() + 30000;
+    let pollCount = 0;
     while (true) {
       const state = this.editor.snapshot();
+      if (pollCount === 0 || pollCount % 50 === 0) {
+        console.debug(`[OfficeDocDiag] word-editor opening poll#${pollCount} elapsedMs=${Math.round(performance.now() - loadT0)} isLoading=${state.isLoading} isOpening=${state.isOpening}`);
+      }
+      pollCount++;
       if (state.parseError) throw new Error(state.parseError);
       if (!state.isLoading && !state.isOpening && !this.editor.fontMeasurement().resolving) {
         // Review or protected content is shown as it is, without an editing check.
@@ -170,6 +184,7 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
       await new Promise(resolve => setTimeout(resolve, 30));
     }
     this.editor.setMode(this.readOnly || this.document.locked ? EDITOR_MODE.View : EDITOR_MODE.Edit);
+    console.debug(`[OfficeDocDiag] word-editor load end elapsedMs=${Math.round(performance.now() - t0)} polls=${pollCount}`);
     this.notify();
   }
 
@@ -338,5 +353,7 @@ const registry = createOfficeEditorRegistry<WordPackageInfo, WordEditorSession>(
 });
 
 export const acquireWordEditor = registry.acquire;
+/** Persist pending edits before another subsystem reads the file from disk. */
+export const flushOpenWordEditor = registry.flush;
 /** Route refreshes through the live session instead of replacing its Redux artifact bytes. */
 export const refreshOpenWordEditor = registry.refresh;

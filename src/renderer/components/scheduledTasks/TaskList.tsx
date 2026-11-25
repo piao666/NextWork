@@ -156,7 +156,10 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
   const nextRunLabel = task.enabled ? formatNextRunRelative(task.state.nextRunAtMs) : null;
   // Saved model no longer resolves: flag it on the card so the problem is
   // visible from the list, not only after opening the edit form.
-  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
+  // [2026-11-24] Auto 兜底恢复受阻（模型下架，任务留在 Auto 跑）同判（显式标记，
+  // 见 TaskDetail 同名注释）。
+  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels)
+    || task.autoFallbackRestoreBlocked === true;
 
   const handleSelectTask = React.useCallback(() => {
     dispatch(selectTask(task.id));

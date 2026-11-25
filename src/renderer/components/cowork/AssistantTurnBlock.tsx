@@ -56,6 +56,7 @@ import {
   resolveStaleConversationOnlyErrorIds,
   resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
+import EncryptedSkillResult from './EncryptedSkillResult';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
@@ -1293,6 +1294,57 @@ const AssistantTurnBlock: React.FC<{
     retainedMediaPollCountsRef.current = retainedMediaPollCounts;
   }, [retainedMediaPollCounts]);
 
+  // 2026-11-24 用户拍板「把 markdown-paragraph 放到 artifact-preview-card-row 下面」：
+  // 最终答复正文（无后续工具组的 assistant 正文，即渲染成 AssistantMessageItem 的
+  // 那条）不再按消息顺序内联，改为在产出文件卡片**之后**渲染。识别口径与正文
+  // 分支的判定同源（hasToolGroupAfter / commentary / superseded / 重复视频条），
+  // 只有本轮且非流式时才生效——流式期间正文照旧原位增长，跑完重排到卡片下面。
+  // ⚠️ 扫 renderItems 而非 consolidatedItems：已让位给真因错误卡的引擎兜底条
+  // （hiddenEngineFallbackIds）不捞回来（否则错误一轮两句话，2026-11-11 拍板回归）。
+  const deferredFinalAssistantItem = useMemo(() => {
+    if (isStreamingTurn) return null;
+    for (let index = renderItems.length - 1; index >= 0; index -= 1) {
+      const item = renderItems[index];
+      if (item.type !== 'assistant') continue;
+      const { metadata } = item.message;
+      if (metadata?.isThinking || metadata?.isCommentary) continue;
+      if (isSupersededAssistantMessage(item.message)) continue;
+      if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
+      const hasToolGroupAfter = renderItems
+        .slice(index + 1)
+        .some(laterItem => laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group');
+      if (hasToolGroupAfter) continue;
+      if (!item.message.content.trim()) continue;
+      return item;
+    }
+    return null;
+  }, [renderItems, isStreamingTurn, videoPathArtifacts]);
+  // 2026-11-24 点名技能仲裁：本轮最终 assistant 消息上的 skillRouteNotice。
+  // 独立于 deferredMetaTarget（后者只在 showCopyButtons 时才有值——提示行不该
+  // 跟着复制按钮的有无消失）。有 deferredFinalAssistantItem 时以它为准（与正文
+  // 重排同一条消息），否则按同口径挑最后一条正文。
+  const skillRouteNotice = useMemo(() => {
+    const source = deferredFinalAssistantItem?.message ?? null;
+    if (source) return source.metadata?.skillRouteNotice ?? null;
+    for (let index = renderItems.length - 1; index >= 0; index -= 1) {
+      const item = renderItems[index];
+      if (item.type !== 'assistant') continue;
+      if (item.message.metadata?.isThinking || item.message.metadata?.isCommentary) continue;
+      if (isSupersededAssistantMessage(item.message)) continue;
+      return item.message.metadata?.skillRouteNotice ?? null;
+    }
+    return null;
+  }, [renderItems, deferredFinalAssistantItem]);
+  // 提示行本体：有产出文件时放进 artifacts 容器最底（用户拍板），没有时单独渲染
+  // 在 meta 行之前。流式期间不渲染（notice 只随最终消息落库，流式期拿不到）。
+  const skillRouteNoticeLine = !isStreamingTurn && skillRouteNotice ? (
+    <div className="px-1 pt-2 text-xs leading-5 text-muted">
+      {i18nService.t('skillRouteNoticeHint')
+        .replace('{named}', skillRouteNotice.namedDisplayName)
+        .replace('{routed}', skillRouteNotice.routedDisplayName)}
+    </div>
+  ) : null;
+
   useEffect(() => {
     setArtifactCardsExpanded(false);
   }, [turn.id]);
@@ -1334,6 +1386,15 @@ const AssistantTurnBlock: React.FC<{
     }
     const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
     const errorKey = getSystemMessageErrorKey(message, normalizedContent);
+    // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
+    // 「已连续失败 N 次，接下来会自动换其他模型运行…」是状态转变的播报，它的
+    // 展示位在定时任务详情面板的黄色横幅（「已连续失败 3 次，任务正在自动更换模型
+    // 重试（3/6）…」—— 只在详情里，不是对话的报错信息）；对话里再落一张卡只会
+    // 与输入框上方的 warning 并排两条报错。当前失败由 warning 承接
+    //（resolveActiveCoworkError 对这个 key 让位倒扫，见 coworkActiveError 那段注释）。
+    // 恢复受阻 / 六连败关闭两条不动：它们是「该去做什么」的待办（去改配置 / 任务
+    // 已自动停用），详情面板之外对话流是唯一出口。
+    if (errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged) return null;
     // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
     // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是
     // 警示形状），2026-11-06 用户报障「执行正常为啥展示 warning 的状态」。换成用户
@@ -1434,6 +1495,13 @@ const AssistantTurnBlock: React.FC<{
   };
 
   const renderOrphanToolResult = (message: CoworkMessage) => {
+    if (message.metadata?.isEncryptedSkillContent === true) {
+      return (
+        <div className="py-1">
+          <EncryptedSkillResult />
+        </div>
+      );
+    }
     const toolResultDisplayRaw = getToolResultDisplay(message);
     const toolResultDisplay = mapDisplayText ? mapDisplayText(toolResultDisplayRaw) : toolResultDisplayRaw;
     const isToolError = Boolean(message.metadata?.isError || message.metadata?.error);
@@ -1604,6 +1672,16 @@ const AssistantTurnBlock: React.FC<{
         .some(laterItem => laterItem.type === 'assistant');
       // 承接本轮 meta 行的那条消息：正文里不渲染，改由末尾统一输出（排在产物卡片后）。
       const defersMeta = deferredMetaTarget?.message.id === item.message.id;
+
+      // 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终正文不在此处内联渲染，
+      // 已摘出去在 artifacts 之后统一输出（见 deferredFinalAssistantItem）。
+      if (
+        !item.message.metadata?.isCommentary
+        && !hasToolGroupAfter
+        && deferredFinalAssistantItem?.message.id === item.message.id
+      ) {
+        return null;
+      }
 
       return (
         item.message.metadata?.isCommentary || hasToolGroupAfter ? (
@@ -1887,6 +1965,41 @@ const AssistantTurnBlock: React.FC<{
                 </div>
               </div>
             )}
+            {/* 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终答复正文从消息顺序流
+                摘出，在 artifacts 之后渲染。渲染结构与正文分支的 AssistantMessageItem
+                完全同款（复制/分叉/meta 行仍走原 defersMeta 链路，此处不带 meta——
+                deferredMetaTarget 已统一在末尾输出）。 */}
+            {deferredFinalAssistantItem && (() => {
+              const item = deferredFinalAssistantItem;
+              const items = renderItems;
+              const index = items.indexOf(item);
+              const hasAssistantAfter = items
+                .slice(index + 1)
+                .some(laterItem => laterItem.type === 'assistant');
+              const isLastAssistant = showCopyButtons && index >= 0;
+              return (
+                <AssistantMessageItem
+                  key={item.message.id}
+                  message={item.message}
+                  resolveLocalFilePath={resolveLocalFilePath}
+                  mapDisplayText={mapDisplayText}
+                  displayOverride={resolveMessageTranslation(item.message.id)}
+                  showCopyButton={isLastAssistant}
+                  onFork={isLastAssistant ? onForkMessage : undefined}
+                  turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+                  modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+                  completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
+                  deferMeta={deferredMetaTarget?.message.id === item.message.id}
+                  renderCanvasEmbed={renderCanvasEmbed}
+                />
+              );
+            })()}
+            {/* 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方、正文
+                再往下」）：路由赢过用户点名时画一行小灰字，顺序=文件卡片 → 正文 →
+                提示行 → meta 行。notice 随最终 assistant 消息的 metadata 下发
+                （skillRouteNotice）；正文里模型可能仍按提示词带一句说明，两处口径
+                一致不冲突。 */}
+            {skillRouteNoticeLine}
             {/* 整轮结果的收尾：复制 / 分叉 / 模型名 / 时间，排在产物卡片之后。 */}
             {deferredMetaTarget && (
               <AssistantMessageMeta

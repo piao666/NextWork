@@ -1,12 +1,14 @@
 import { z } from 'zod';
 
+import { DistillationCapacity } from './capacity';
+
 export const ExtractionKey = { Identity: 'identity', Soul: 'soul', User: 'user', Agents: 'agents', Skills: 'skills' } as const;
 export type ExtractionKey = typeof ExtractionKey[keyof typeof ExtractionKey];
 export const EvidenceSource = { Form: 'form', Doc: 'doc', Account: 'account', Platform: 'platform' } as const;
 export const EvidenceConfidence = { High: 'high', Medium: 'medium', Low: 'low' } as const;
 export const ConflictKind = { Duplicate: 'duplicate_fact', Contradiction: 'contradiction', Misplaced: 'misplaced', Dangling: 'dangling_ref', Uncovered: 'uncovered_task', Sensitive: 'sensitive_restriction' } as const;
 export const DecisionOp = { Set: 'set', Delete: 'delete', Move: 'move', Keep: 'keep' } as const;
-export const V13Limits = { SourceCharacters: 48000, Items: 100, Skills: 16, Attempts: 3 } as const;
+export const V13Limits = { SourceCharacters: 48000, Items: 100, Skills: DistillationCapacity.Skills, Attempts: 3 } as const;
 const text = z.string().trim().min(1).max(4000);
 const confidence = z.enum(Object.values(EvidenceConfidence));
 export const leafSchema = z.object({ value: text, src: z.enum(Object.values(EvidenceSource)), evidence: text, confidence }).strict();
@@ -30,7 +32,7 @@ export const skillSchema = z.object({
   id: z.string().regex(/^skill-\d{2}$/), name: leaf, description: leaf,
   scope: z.object({ applies: leaf, excludes: leaf }).strict(), inputs: leaves,
   steps: z.array(z.object({ no: z.number().int().positive(), action: text, evidence: text, confidence }).strict()).max(V13Limits.Items),
-  done_criteria: leaves, outputs: leaves, notes: leaves,
+  done_criteria: leaves, outputs: leaves, notes: z.array(leafSchema).max(DistillationCapacity.SkillNotes),
   assets: z.array(z.object({ file: z.string().min(1).max(255).refine(value => !/[\\/:\x00-\x1f]/.test(value) && value !== '.' && value !== '..'), role: z.enum(['checklist', 'template', 'example']), evidence: text }).strict()).max(10),
   cross_task_candidates: z.array(z.object({ text, evidence: text }).strict()).max(V13Limits.Items),
 }).strict();

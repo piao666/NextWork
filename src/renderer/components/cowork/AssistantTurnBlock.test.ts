@@ -400,6 +400,59 @@ test('error-bearing system messages render the error style even when they carry 
   }
 });
 
+// 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方 + B 版通俗文案」）：
+// 路由赢过点名时，最终 assistant 消息带 metadata.skillRouteNotice，在产物卡片
+// 容器（space-y-2 pt-1）内部最末渲染一行小灰字（text-xs text-muted）；无 notice
+// 的轮次不渲染。提示行不依赖复制按钮开关（showCopyButtons）。
+test('skill route notice renders as a small muted line under the artifacts', () => {
+  const notice = {
+    namedSkillId: 'pptx',
+    routedSkillId: 'article-writer',
+    namedDisplayName: 'pptx',
+    routedDisplayName: 'article-writer',
+  };
+  const finalAssistant: CoworkMessage = {
+    id: 'assistant-final',
+    type: 'assistant',
+    content: '已生成 Markdown 模板。',
+    timestamp: 1,
+    metadata: { isFinal: true, skillRouteNotice: notice },
+  };
+  const mkTurn = (metadata: Record<string, unknown>): ConversationTurn => ({
+    id: `turn-${JSON.stringify(metadata).slice(0, 24)}`,
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      // 无 notice 的对照轮必须整体重建 metadata（不能 spread finalAssistant.metadata，
+      // 否则 skillRouteNotice 跟着带过去，对照组假阳性）。
+      message: {
+        ...finalAssistant,
+        metadata: {
+          isFinal: true,
+          ...metadata,
+        } as never,
+      },
+    }],
+  });
+
+  const expectedHint = i18nService.t('skillRouteNoticeHint')
+    .replace('{routed}', 'article-writer')
+    .replace('{named}', 'pptx');
+
+  // 不传 showCopyButtons：提示行必须照常出现（不跟复制按钮走）。
+  const withNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({ skillRouteNotice: notice }),
+  }));
+  expect(withNotice).toContain(expectedHint);
+  expect(withNotice).toContain('text-xs');
+  expect(withNotice).toContain('text-muted');
+
+  const withoutNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({}),
+  }));
+  expect(withoutNotice).not.toContain(expectedHint);
+});
+
 // 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning
 // 接管、suppressedMessageIds 覆盖它）→ 对话流里一个字符都不落。
 test('suppressed error messages render nothing in the flow when taken over by the warning bar', () => {
@@ -633,6 +686,37 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).not.toContain(oldCopy);
   expect(html).toContain(newCopy);
   expect(html).toContain('任务执行失败');
+});
+
+// [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
+// 「这个任务已连续失败 3 次，接下来会自动换其他模型运行…」文案由主进程落库
+//（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在
+// 定时任务详情面板的黄色横幅（只在详情里，不是对话的报错信息）。对话里的当前
+// 失败由输入框上方的 warning 承接（resolveActiveCoworkError 对该 key 让位倒扫，
+// 见 coworkActiveError.test.ts 那组用例）。恢复受阻 / 六连败关闭两条不在闸内。
+test('Auto 兜底介入提示在对话流整卡不渲染，真实失败照常', () => {
+  const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
+  const FAILURE_COPY = '服务端出现错误，请稍后重试。';
+  const html = renderWithEntry([
+    {
+      id: 'cron-server-error',
+      type: 'system',
+      content: FAILURE_COPY,
+      timestamp: 2000,
+      metadata: { error: FAILURE_COPY, errorKey: CoworkErrorI18nKey.ServerError, cronJobId: 'job-1' },
+    },
+    {
+      id: 'cron-auto-fallback-engaged',
+      type: 'system',
+      content: NOTICE_COPY,
+      timestamp: 3000,
+      metadata: { error: NOTICE_COPY, errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged, cronJobId: 'job-1' },
+    },
+  ]);
+
+  // 介入提示一个字都不落；真实失败照常（warning 未接管的形态 = 流内卡片）。
+  expect(html).not.toContain('已连续失败 3 次');
+  expect(html).toContain(FAILURE_COPY);
 });
 
 // ---------------------------------------------------------------------------

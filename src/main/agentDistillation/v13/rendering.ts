@@ -1,5 +1,6 @@
 import { load } from 'js-yaml';
 
+import { DistillationCapacity } from '../../../shared/agentDistillation/capacity';
 import { DistillationErrorCode, type DistillationFile, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import type { GeneratedSkill } from '../artifacts';
@@ -101,7 +102,7 @@ export function renderSkillResult(text: string, skill: ExtractionV13['skills'][n
   if (!/^<!-- file: skills\/[a-z0-9]+(?:-[a-z0-9]+)*\/SKILL\.md -->\n/.test(text)) throw new Error('Invalid skill file marker');
   const content = text.replace(/^<!--[^\n]+-->\n/, '');
   const match = content.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
-  if (!match || content.length > 16000 || /<!--|^---$/m.test(match?.[2] ?? '')) throw new Error('Invalid SKILL document');
+  if (!match || content.length > DistillationCapacity.SkillCharacters || /<!--|^---$/m.test(match?.[2] ?? '')) throw new Error('Invalid SKILL document');
   const metadata = load(match[1]) as Record<string, unknown>;
   if (!metadata || typeof metadata !== 'object' || Object.keys(metadata).sort().join(',') !== 'description,name'
     || metadata.name !== skill.name?.value || typeof metadata.description !== 'string' || !metadata.description.trim()) throw new Error('Invalid SKILL frontmatter');

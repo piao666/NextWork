@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 import { containsAgentsManagedMarker } from '../agent/agentsMd';
+import type { MaterialInspection, MaterialInspectionInput } from './materialPreflight';
+import type { SkillReuseReport } from './skillReuse';
 import type { ExtractionKey } from './v13';
 
 export { AGENTS_MANAGED_MARKER } from '../agent/agentsMd';
@@ -10,6 +12,8 @@ export const DistillationIpc = {
   List: 'agents:distillation:list',
   Retry: 'agents:distillation:retry',
   Cancel: 'agents:distillation:cancel',
+  InspectFiles: 'agents:distillation:inspect-files',
+  CancelInspection: 'agents:distillation:cancel-inspection',
   ProfileRead: 'agents:profile:read',
   ProfileSave: 'agents:profile:save',
 } as const;
@@ -32,6 +36,7 @@ export const DistillationPhase = { Base: 'base', Experience: 'experience', Publi
 export type DistillationPhase = typeof DistillationPhase[keyof typeof DistillationPhase];
 
 export const DistillationWarning = {
+  SkillReuseDeferred: 'skill_reuse_deferred', SkillReuseReview: 'skill_reuse_review',
   PendingCapabilities: 'pending_capabilities',
   FutureRule: 'future_rule', RejectedRule: 'rejected_rule', SupersededRule: 'superseded_rule',
   UnresolvedConflict: 'unresolved_conflict', CapacityReview: 'capacity_review', OcrReview: 'ocr_review',
@@ -40,11 +45,16 @@ export const DistillationWarning = {
 export const DistillationErrorCode = {
   InvalidInput: 'invalid_input', InvalidOutput: 'invalid_output', Unsupported: 'unsupported',
   ProfileEmpty: 'profile_empty',
+  KnowledgeIncomplete: 'knowledge_incomplete', BusinessBoundaryInvalid: 'business_boundary_invalid',
+  ReviewInvalid: 'review_invalid', ProcessingBudget: 'processing_budget',
   TooLarge: 'too_large', MaterialTooLarge: 'material_too_large', MaterialTooDense: 'material_too_dense',
+  SkillCapacity: 'skill_capacity', DraftCapacity: 'draft_capacity',
+  VisionPagesExceeded: 'vision_pages_exceeded',
   Empty: 'empty', ParseFailed: 'parse_failed', OcrRequired: 'ocr_required',
   ConversionUnavailable: 'conversion_unavailable', ModelUnavailable: 'model_unavailable',
   ModelFailed: 'model_failed', Timeout: 'timeout', Cancelled: 'cancelled',
   SourceMismatch: 'source_mismatch', Conflict: 'conflict', Security: 'security',
+  Publishing: 'publishing',
   PublishFailed: 'publish_failed', AccountChanged: 'account_changed', NotFound: 'not_found',
   MissingFacts: 'missing_facts', UnresolvedConflict: 'unresolved_conflict',
 } as const;
@@ -59,6 +69,7 @@ export const DISTILLED_SKILL_PREFIX = 'distilled-';
 export const DistillationLimits = {
   Name: 20, Goal: 4000, TaskPlan: 12000, InitialSoulCharacters: 12000, Note: 1000, FileCount: 10,
   FileBytes: 20 * 1024 * 1024, ExpandedBytes: 64 * 1024 * 1024,
+  MaterialCharacters: 500_000,
   PdfVisionPages: 20, PdfVisionPageBytes: 5 * 1024 * 1024, DistillationVisionPages: 20,
   TextCharacters: 2_000_000, ChunkCharacters: 6000, ModelResponseBytes: 256 * 1024,
   TaskCount: 8, ModelTimeoutMs: 120000, ParserTimeoutMs: 120000,
@@ -82,7 +93,7 @@ export const distillationInputSchema = z.object({
   requestId: z.string().uuid(),
   name: z.string().trim().min(1).refine(value => Array.from(value).length <= DistillationLimits.Name),
   model: z.string().trim().max(300).default(''),
-  goal: z.string().trim().min(1).max(DistillationLimits.Goal),
+  goal: z.string().trim().min(1),
   taskPlan: z.string().max(DistillationLimits.TaskPlan).default(''),
   icon: z.string().max(2_000_000).default(''),
   files: z.array(z.object({
@@ -129,6 +140,7 @@ export interface ExperienceUnit extends ExperienceCandidate {
 export interface DocumentBlock { id: string; locator: string; text: string }
 export interface ParsedDocument {
   blocks: DocumentBlock[];
+  recognizedPages?: number;
   image?: boolean;
   pageImages?: Array<{ locator: string; data: Uint8Array }>;
 }
@@ -139,13 +151,17 @@ export interface DistillationFile {
   errorCode?: DistillationErrorCode; blockCount?: number; unitCount?: number; acceptedCount?: number; ocrUsed?: boolean;
 }
 export interface DistillationJob {
-  longMaterial?: { sourceCharacters: number; batches: number; ignored: number; completedBatches?: number; totalBatches?: number };
+  skillReuse?: SkillReuseReport;
+  longMaterial?: { sourceCharacters: number; batches: number; ignored: number; completedBatches?: number; totalBatches?: number;
+    requests?: number; requestLimit?: number; referenceFacts?: number };
   progressPercent?: number;
   phase?: DistillationPhase;
   icon?: string;
   activeModelRequests?: Array<{ id: number; extractionKey?: ExtractionKey; stage?: DistillationStage; startedAt: number; timeoutMs: number }>;
   failedModelRequest?: { extractionKey?: ExtractionKey; stage?: DistillationStage; timeoutMs: number };
-  validationIssues?: Array<{ stage: DistillationStage; extractionKey?: ExtractionKey; attempt: number; detail: string; at: number }>;
+  validationIssues?: Array<{ stage: DistillationStage; phase?: DistillationPhase; modelCall?: number;
+    extractionKey?: ExtractionKey; attempt: number; detail: string; at: number }>;
+  validationCounts?: Record<string, number>;
   pendingCapabilities?: string[];
   modelAttempt?: number;
   reviewCount?: number; diagnostic?: string;
@@ -158,13 +174,15 @@ export interface DistillationJob {
 export interface ProfileSnapshot {
   agentId: string; revision: string; files: Record<ProfileFile, string>;
 }
+export const AgentProfileMetadataLimits = { Name: 100 } as const;
+
 export const profileSaveSchema = z.object({
   agentId: z.string().min(1).max(160), revision: z.string().min(1).max(100),
   updates: z.object({
-    name: z.string().trim().min(1).max(100), description: z.string().max(12000),
+    name: z.string().trim().min(1).max(AgentProfileMetadataLimits.Name), description: z.string(),
     model: z.string().max(300), workingDirectory: z.string().max(4096), icon: z.string().max(2_000_000),
     skillIds: z.array(z.string()).max(100), subagentAllowAgentIds: z.array(z.string()).max(100),
-    dialogMainTitle: z.string().max(300).optional(), dialogSubTitle: z.string().max(12000).optional(),
+    dialogMainTitle: z.string().max(300).optional(), dialogSubTitle: z.string().optional(),
     usageExample: z.string().max(30000).optional(),
     quickCommands: z.array(z.object({ title: z.string(), prompt: z.string(), isDefault: z.boolean().optional() }).strict()).max(100).optional(),
     marketUpdateTime: z.string().max(100).optional(), marketContentUpdateTime: z.string().max(100).optional(),
@@ -177,8 +195,10 @@ export const profileSaveSchema = z.object({
 export const marketProfileSaveSchema = profileSaveSchema.extend({
   marketEmployeeId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   files: profileSaveSchema.shape.files.extend({
+    [ProfileFile.Agents]: z.string().max(30000),
     [ProfileFile.Identity]: z.string().max(30000),
     [ProfileFile.Soul]: z.string().max(30000),
+    [ProfileFile.User]: z.string().max(30000),
   }).refine(files => [files[ProfileFile.Agents], files[ProfileFile.User]]
     .every(content => !containsAgentsManagedMarker(content) && !content.includes('\0'))),
 }).strict();
@@ -186,6 +206,8 @@ export const profileSaveRequestSchema = z.union([profileSaveSchema, marketProfil
 export type ProfileSaveInput = z.infer<typeof profileSaveRequestSchema>;
 export type DistillationResult<Result> = { success: true; value: Result } | { success: false; errorCode: DistillationErrorCode; detail?: string };
 export interface DistillationApi {
+  inspectFiles: (input: MaterialInspectionInput) => Promise<DistillationResult<MaterialInspection>>;
+  cancelInspection: (requestId: string) => Promise<DistillationResult<void>>;
   start: (input: DistillationInput) => Promise<DistillationResult<DistillationJob>>;
   list: () => Promise<DistillationResult<DistillationJob[]>>;
   retry: (id: string) => Promise<DistillationResult<DistillationJob>>;

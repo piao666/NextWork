@@ -21,19 +21,175 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { type MemoryEditVersion, MemoryErrorCode, MemoryWrite } from '../../shared/memory/constants';
+import { normalizeSemanticKey, scoreSimilarity } from './memoryDedup';
+import {
+  assertMemoryPathSafe,
+  assertMemoryRevision,
+  hashMemoryFileContent,
+  MemoryFileError,
+  readMemoryContent,
+  withMemoryFileLockSync,
+  writeMemoryFileAtomicSync,
+} from './memoryFileAtomic';
+
 const TAG = '[OpenClaw Memory]';
+
+/**
+ * MEMORY.md 语义去重的判定阈值。
+ *
+ * **不是** `memoryDedup.NEAR_DUPLICATE_MIN_SCORE`（0.82）。那个值是给
+ * SQLite 路径定的，本文件实测后不能用，原因见下。
+ *
+ * 2026-11-19 用 15 组「最小对比对」（同句式只换一个关键成分：人名、编号、
+ * 日期、IP、否定词）量了两类文本的分数分布：
+ *
+ * | 类别 | 分数区间 |
+ * |---|---|
+ * | **不同事实**（必须不判重） | 0.7222 – **0.8947** |
+ * | **同一事实**（希望判重） | **0.8333** – 1.0000 |
+ *
+ * 两者**重叠**（0.8333–0.8947）。也就是说：**没有任何阈值能同时做到
+ * 「不漏判」和「不误杀」**。0.82 落在不同事实的区间里，必然误杀——
+ * 实测会被吞掉的有：
+ *
+ * ```
+ * 0.8947  我喜欢深色模式…调试代码  ≠  我喜欢浅色模式…调试代码
+ * 0.8889  项目 A 的负责人是张三  ≠  项目 B 的负责人是张三
+ * 0.8750  第 0 条记忆：…编号 0   ≠  第 7 条记忆：…编号 7
+ * 0.8696  这是个阻塞上线的严重问题  ≠  这不是个阻塞上线的严重问题
+ * 0.8462  用户偏好中文回复  ≠  用户偏好英文回复
+ * ```
+ *
+ * 取 **0.94**：在实测样本上与不同事实（上限 0.8947）留出 0.045 的余量，
+ * 同时仍能拦住「归一化后相同」（1.0）与人称前缀改写（0.9492–0.9714）。
+ *
+ * **代价必须说清楚**：0.94 只能拦住**近乎逐字**的重复。换词改写
+ *（"我偏好深色模式" vs "我更喜欢暗色主题"）本来就是 0 分，任何阈值都拦不住。
+ * 这不是 bug，是字符 bigram + 词频算法的能力上限；要真正做语义去重必须
+ * 换算法（同义词表 / embedding），调阈值救不了。
+ *
+ * 方向上的取舍：**阈值偏高 = 宁可留两条，也不吞掉一条不同的事实。**
+ * 漏判的代价是冗余（用户能看见、能手动删），误杀的代价是静默丢数据。
+ */
+const MEMORY_SEMANTIC_DUPLICATE_THRESHOLD = 0.94;
+
+/**
+ * 参与语义去重的最短归一化长度（去掉空白后计字符）。
+ *
+ * 兜底用：极短文本上一个字符的差异就能把分数推得很高，而短文本里
+ * 「只差一个字」通常恰恰是**不同的事实**（编号、人名、项目名）。
+ * 低于这个长度只走精确指纹去重（归一化后完全相同才跳过）。
+ */
+const SEMANTIC_DEDUP_MIN_LENGTH = 16;
+
+/**
+ * 这条文本是否该参与语义判重。
+ *
+ * 调用方必须传**已归一化**的 key（见 `memoryDedup.scoreSimilarity` 的约定）。
+ */
+function shouldRunSemanticDedup(normalizedKey: string): boolean {
+  return normalizedKey.replace(/\s+/g, '').length >= SEMANTIC_DEDUP_MIN_LENGTH;
+}
+
+/**
+ * 两条文本是否**只差数字**（编号、日期、端口、版本号、IP 段…）。
+ *
+ * 为什么这条规则必要：字符 bigram 会被**共享的模板文字**淹没。实测
+ * `第 0 条记忆：…编号 0…` vs `第 11 条记忆：…编号 11…` 得 0.9688，
+ * 越过任何合理阈值——但这两条说的是**不同的东西**，数字就是内容本身。
+ *
+ * 判据：把数字全部抹掉后如果两串**完全相同**，说明唯一的差异是数字，
+ * 那它们必然是不同的事实（同一个事实不会既写「编号 0」又写「编号 11」）。
+ *
+ * 这条规则只往「不判重」方向生效，不会增加误杀风险。
+ */
+function differsOnlyByDigits(left: string, right: string): boolean {
+  const stripDigits = (value: string) => value.replace(/\p{N}+/gu, '');
+  const leftStripped = stripDigits(left);
+  return leftStripped === stripDigits(right) && leftStripped !== left;
+}
+
+/**
+ * 该候选是否构成近重复。
+ *
+ * 分数达标**且**不是「只差数字」——后者是不同的事实。
+ */
+function isMemoryNearDuplicate(currentText: string, incomingText: string, score: number): boolean {
+  if (score < MEMORY_SEMANTIC_DUPLICATE_THRESHOLD) return false;
+  return !differsOnlyByDigits(
+    normalizeSemanticKey(currentText),
+    normalizeSemanticKey(incomingText),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
+/**
+ * 条目的机器注解：从可见正文里剥出来、**原样保留**、不参与 `id` 指纹、
+ * 不参与语义去重、不暴露给编辑框。
+ *
+ * 为什么必须分离（`memory_fix.md` §4.7）：引擎 dreaming 会往条目行尾追加
+ * 元数据，`entry.text` 若把它当正文，会同时污染三处——
+ *
+ * 1. `id = sha1(text)` 随 recall 计数漂移 → `updateMemoryEntry` 按 id 定位
+ *    找不到 → 用户编辑静默丢失（§2.8.1）
+ * 2. `scoreSimilarity` 把逐字相同的元数据模板算成「内容相同」，把 6 条不同
+ *    事实的分数抬到 0.95 以上，误杀 5/6（§2.8.2）
+ * 3. 编辑框把整行机器字段当正文展示，用户删掉就断链（§2.8.3）
+ *
+ * **只覆盖行内后缀**。前导的 `<!-- openclaw-memory-promotion:… -->` /
+ * `<!-- openclaw-memory-lineage:… -->` 是独立成行的标记，解析时已经归入
+ * `verbatim` 段（`HTML_COMMENT_OPEN_RE` 分支），从不进入 `entry.text`，
+ * 因此不需要在这里再剥——剥了反而要负责把它写回去，增加出错面。
+ */
+export interface OpenClawMemoryAnnotations {
+  /**
+   * 原样后缀（含前导空白）。写回时直接接在可见正文后面，
+   * 保证 `text + raw` 与磁盘上的行逐字节相同。
+   *
+   * 单独存一份而不是从下面三个字段重组：重组会丢失原格式（多余空格、
+   * 字段顺序、被截断的 source），而记忆文件是要给引擎再解析的。
+   */
+  raw: string;
+  /** 行尾召回元数据：`[score=… signals=… recalls=… avg=… source=…]`。 */
+  recall?: string;
+  /** 行尾溯源引用：`Source: memory/…md#L74-L74`（consolidation 分支产出）。 */
+  source?: string;
+  /** 行尾 carrier 注解：`<!-- trigger: … -->` / `<!-- importance: … -->` / `<!-- project: … -->`。 */
+  carriers?: string;
+}
+
 export interface OpenClawMemoryEntry {
-  /** SHA-1 of the normalised block text – stable across reads. */
+  /** SHA-1 of the normalised **visible** text – stable across reads. */
   id: string;
-  /** Display/edit text: leading bullet marker stripped, other lines verbatim. */
+  /** Display/edit text: leading bullet marker stripped, engine metadata removed. */
   text: string;
   /** Nearest preceding `##` (or deeper) heading, when present. */
   section?: string;
+  /** 从行尾剥出来的机器注解，写回时原样拼回。 */
+  annotations?: OpenClawMemoryAnnotations;
+}
+
+/**
+ * 写入入口的返回值：在条目本身之外附带「这次到底写没写」。
+ *
+ * 用可选字段而不是 `{ ok, entry }` 联合类型，是为了让所有既有调用方
+ *（`entry.id` / `entry.text`）一行不改；新增的判定只看 `duplicate`。
+ *
+ * 为什么必须能分辨：`addMemoryEntry` 命中近重复时会返回**已存在的那条**，
+ * 如果 UI 只看到「一个 entry」就报「已保存」，用户会以为自己的新说法被
+ * 接受了，实际落盘的是旧文本——这是静默的数据丢失。
+ */
+export interface OpenClawMemoryWriteResult extends OpenClawMemoryEntry {
+  /** 本次被判定为近重复而**没有落盘**（返回的是已存在的那条）。 */
+  duplicate?: boolean;
+  /** `duplicate` 为真时，命中的相似度分数（0–1）。 */
+  matchScore?: number;
+  /** `duplicate` 为真时，命中的已有条目的 id。 */
+  matchedId?: string;
 }
 
 export interface OpenClawMemoryStats {
@@ -119,12 +275,127 @@ function blockDisplayText(lines: string[]): string {
   return [match ? match[1] : first, ...rest].join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// 机器注解剥离（元数据与可见正文分离）
+// ---------------------------------------------------------------------------
+
+/**
+ * 行尾 carrier：`<!-- trigger: … -->` / `<!-- importance: … -->` / `<!-- project: … -->`。
+ *
+ * 与引擎 `stripMemoryAnnotationCarriers`（`memory-host-sdk/src/host/curated-annotations.ts`）
+ * 覆盖同一组标记，但**不能 import 它**——跨进程、跨构建产物。这里只剥行尾，
+ * 中间的 carrier 视为正文（`curated-annotations.ts` 是全局剥，两者刻意不同：
+ * 全局剥会改写用户正文里恰好出现的注释，行尾剥不会）。
+ */
+const TRAILING_CARRIER_RE = /[ \t]*<!--[ \t]*(?:trigger|importance|project)[ \t]*:[^\r\n]*?-->[ \t]*$/iu;
+
+/** 行尾溯源引用：`Source: memory/2026-06-23.md#L74-L74`（consolidation 分支产出）。 */
+const TRAILING_SOURCE_RE = /(?:^|[ \t]+)Source:[ \t]+[^\r\n]*#L\d+-L\d+[ \t]*$/iu;
+
+/**
+ * 行尾召回元数据：`[score=0.800 signals=3 recalls=4 avg=0.750 source=MEMORY.md:5-5]`。
+ *
+ * 字段顺序与引擎 `dreaming-consolidation.ts:179` 的剥离正则一致；`signals`
+ * 做可选，因为 `short-term-promotion-utils.ts:32` 的检测正则允许省略。
+ *
+ * 前导空白用 `(?:^|[ \t]+)`：从右往左剥到最后，recall 正好在行首，此时
+ * 没有前导空格可吃；若强制要求空格，整行元数据的块会只剥掉 carrier，
+ * 留下半截。
+ */
+const TRAILING_RECALL_RE = /(?:^|[ \t]+)\[[ \t]*score=\d+(?:\.\d+)?[ \t]+(?:signals=\d+[ \t]+)?recalls=\d+[ \t]+avg=\d+(?:\.\d+)?[ \t]+source=[^\]\r\n]*\][ \t]*$/iu;
+
+/**
+ * 把块文本拆成「可见正文 + 机器注解」。
+ *
+ * **只从最后一行剥离**，绝不跨行——carrier 语法是行级的（与引擎
+ * `MEMORY_ANNOTATION_CARRIER_RE` 的 `[^\r\n]*?` 一致），跨行剥会把下一条
+ * 条目的合法注解误吞。
+ *
+ * 返回的 `visible` 去掉行尾空白；`annotations.raw` 保留**含前导空白**的
+ * 原始后缀，因此 `visible + raw` 与输入逐字节相同（往返测试依赖这一点）。
+ *
+ * 整行都是元数据时**不剥离**：那说明这条「记忆」本身只有机器字段，剥完是
+ * 空串，`serializeEntryLines` 会抛 `Memory text is required`。保留原文至少
+ * 能在 UI 里看到并手动删除。
+ */
+export function splitEntryAnnotations(
+  text: string,
+): { visible: string; annotations?: OpenClawMemoryAnnotations } {
+  const lastNewline = text.lastIndexOf('\n');
+  const head = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : '';
+  let tail = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+  if (!tail) return { visible: text };
+
+  const rawParts: string[] = [];
+  const recallParts: string[] = [];
+  const sourceParts: string[] = [];
+  const carrierParts: string[] = [];
+
+  // 从右往左反复剥离：文件里的顺序是 Source → recall → carriers，
+  // 所以每一轮都先试 carrier（最右），再 source（最左）。用 unshift 还原正序。
+  for (;;) {
+    const carrier = tail.match(TRAILING_CARRIER_RE);
+    if (carrier?.index !== undefined) {
+      rawParts.unshift(carrier[0]);
+      carrierParts.unshift(carrier[0].trim());
+      tail = tail.slice(0, carrier.index);
+      continue;
+    }
+    const source = tail.match(TRAILING_SOURCE_RE);
+    if (source?.index !== undefined) {
+      rawParts.unshift(source[0]);
+      sourceParts.unshift(source[0].trim());
+      tail = tail.slice(0, source.index);
+      continue;
+    }
+    const recall = tail.match(TRAILING_RECALL_RE);
+    if (recall?.index !== undefined) {
+      rawParts.unshift(recall[0]);
+      recallParts.unshift(recall[0].trim());
+      tail = tail.slice(0, recall.index);
+      continue;
+    }
+    break;
+  }
+
+  if (rawParts.length === 0 || !tail.trim()) return { visible: text };
+
+  return {
+    visible: `${head}${tail.replace(/[ \t]+$/u, '')}`,
+    annotations: {
+      raw: rawParts.join(''),
+      ...(recallParts.length > 0 ? { recall: recallParts.join(' ') } : {}),
+      ...(sourceParts.length > 0 ? { source: sourceParts.join(' ') } : {}),
+      ...(carrierParts.length > 0 ? { carriers: carrierParts.join(' ') } : {}),
+    },
+  };
+}
+
+/** 把注解后缀拼回块行的最后一行。 */
+function withAnnotations(lines: string[], annotations?: OpenClawMemoryAnnotations): string[] {
+  const raw = annotations?.raw;
+  if (!raw || lines.length === 0) return lines;
+  const next = [...lines];
+  next[next.length - 1] = `${next[next.length - 1]}${raw}`;
+  return next;
+}
+
+/** 条目还原成可再次写入的文本（可见正文 + 原始注解后缀）。 */
+export function formatMemoryEntryText(entry: OpenClawMemoryEntry): string {
+  return entry.annotations?.raw ? `${entry.text}${entry.annotations.raw}` : entry.text;
+}
+
 function makeEntrySegment(lines: string[], section: string | undefined): MemorySegment {
-  const text = blockDisplayText(lines);
+  const { visible, annotations } = splitEntryAnnotations(blockDisplayText(lines));
   return {
     kind: 'entry',
     lines,
-    entry: { id: fingerprint(text), text, ...(section ? { section } : {}) },
+    entry: {
+      id: fingerprint(visible),
+      text: visible,
+      ...(section ? { section } : {}),
+      ...(annotations ? { annotations } : {}),
+    },
   };
 }
 
@@ -240,13 +511,13 @@ function segmentsToContent(segments: MemorySegment[]): string {
  * Parse a MEMORY.md file into entries (deduplicated by fingerprint,
  * first occurrence wins).
  */
-export function parseMemoryMd(content: string): OpenClawMemoryEntry[] {
+export function parseMemoryMd(content: string, options: { deduplicate?: boolean } = {}): OpenClawMemoryEntry[] {
   const { segments } = parseMemorySegments(content);
   const seen = new Set<string>();
   const entries: OpenClawMemoryEntry[] = [];
   for (const segment of segments) {
     if (segment.kind !== 'entry' || !segment.entry) continue;
-    if (seen.has(segment.entry.id)) continue;
+    if (options.deduplicate !== false && seen.has(segment.entry.id)) continue;
     seen.add(segment.entry.id);
     entries.push(segment.entry);
   }
@@ -282,7 +553,10 @@ function serializeEntryLines(text: string): string[] {
  */
 export function serializeMemoryMd(entries: OpenClawMemoryEntry[]): string {
   if (entries.length === 0) return `${HEADER}\n`;
-  const blocks = entries.map((entry) => serializeEntryLines(entry.text).join('\n'));
+  const blocks = entries.map((entry) => withAnnotations(
+    serializeEntryLines(entry.text),
+    entry.annotations,
+  ).join('\n'));
   return `${HEADER}\n\n${blocks.join('\n')}\n`;
 }
 
@@ -305,18 +579,22 @@ function readFileOrEmpty(filePath: string): string {
   return '';
 }
 
-/**
- * One-time safety net: before the first block-aware write touches an existing
- * file, keep a snapshot next to it. Never overwritten afterwards.
- */
 function ensureBackup(filePath: string, originalContent: string): void {
   if (!originalContent.trim()) return;
   const backupPath = `${filePath}.bak`;
+  const previousBackupPath = `${backupPath}.1`;
   try {
-    if (!fs.existsSync(backupPath)) {
-      fs.writeFileSync(backupPath, originalContent, 'utf8');
-      console.log(`${TAG} ensureBackup: snapshot saved to ${backupPath}`);
+    assertMemoryPathSafe(backupPath);
+    assertMemoryPathSafe(previousBackupPath);
+    if (fs.existsSync(backupPath)) {
+      // 丢弃最老一代：目标存在时 rename 会失败，先删再 rename。
+      if (fs.existsSync(previousBackupPath)) {
+        fs.unlinkSync(previousBackupPath);
+      }
+      fs.renameSync(backupPath, previousBackupPath);
     }
+    fs.writeFileSync(backupPath, originalContent, { encoding: 'utf8', mode: 0o600 });
+    console.debug(`${TAG} ensureBackup: snapshot rotated — ${backupPath} (previous → ${previousBackupPath})`);
   } catch (error) {
     console.warn(`${TAG} ensureBackup: failed —`, error instanceof Error ? error.message : error);
   }
@@ -335,105 +613,199 @@ function appendBlocksToContent(original: string, blocks: string[]): string {
 // CRUD operations
 // ---------------------------------------------------------------------------
 
-export function readMemoryEntries(filePath: string): OpenClawMemoryEntry[] {
-  return parseMemoryMd(readFileOrEmpty(filePath));
+function findMemoryEntryIndex(segments: MemorySegment[], id: string, entryRef?: number): number {
+  const entries = segments.map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => segment.entry);
+  if (entryRef !== undefined) {
+    const target = entries[entryRef];
+    return target?.segment.entry?.id === id ? target.index : -1;
+  }
+  const matches = entries.filter(({ segment }) => segment.entry?.id === id);
+  if (matches.length > 1) {
+    throw new MemoryFileError(MemoryErrorCode.Conflict, 'Ambiguous memory entry; reload before editing.');
+  }
+  return matches[0]?.index ?? -1;
 }
 
-export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryEntry {
+export function readMemoryEntries(filePath: string): OpenClawMemoryEntry[] {
+  return parseMemoryMd(readMemoryContent(filePath));
+}
+
+export function addMemoryEntry(filePath: string, text: string): OpenClawMemoryWriteResult {
   const blockLines = serializeEntryLines(text);
-  const displayText = blockDisplayText(blockLines);
-  const id = fingerprint(displayText);
+  // 指纹与去重**只看可见正文**：入参若带引擎元数据（dreaming 直接调、或
+  // 迁移时把整行原样回灌），元数据模板逐字相同会把不同事实的分数抬过阈值。
+  // 元数据本身随 blockLines 原样落盘，不丢。
+  const { visible, annotations } = splitEntryAnnotations(blockDisplayText(blockLines));
+  const id = fingerprint(visible);
 
-  const original = readFileOrEmpty(filePath);
-  const { segments, trailingSection } = parseMemorySegments(original);
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readMemoryContent(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments, trailingSection } = parseMemorySegments(original);
 
-  const existing = segments.find((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (existing?.entry) {
-    console.log(`${TAG} addMemoryEntry: duplicate skipped (id=${id.slice(0, 8)}…)`);
-    return existing.entry;
-  }
+    // ---- ① 精确匹配 ----
+    const existing = segments.find((segment) => segment.kind === 'entry' && segment.entry?.id === id);
+    if (existing?.entry) {
+      console.debug(`${TAG} addMemoryEntry: duplicate skipped (id=${id.slice(0, 8)}…)`);
+      return { ...existing.entry, duplicate: true, matchScore: 1, matchedId: existing.entry.id };
+    }
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, appendBlocksToContent(original, [blockLines.join('\n')]), 'utf8');
+    // ---- ② 语义匹配（仅对足够长的文本，见 SEMANTIC_DEDUP_MIN_LENGTH）----
+    const incomingKey = normalizeSemanticKey(visible);
+    if (shouldRunSemanticDedup(incomingKey)) {
+      let best: { segment: MemorySegment; score: number } | undefined;
+      for (const segment of segments) {
+        if (segment.kind !== 'entry' || !segment.entry) continue;
+        const score = scoreSimilarity(normalizeSemanticKey(segment.entry.text), incomingKey);
+        if (isMemoryNearDuplicate(segment.entry.text, visible, score)
+          && (!best || score > best.score)) {
+          best = { segment, score };
+        }
+      }
+      if (best?.segment.entry) {
+        console.debug(`${TAG} addMemoryEntry: near-duplicate skipped (score=${best.score.toFixed(4)})`);
+        return {
+          ...best.segment.entry,
+          duplicate: true,
+          matchScore: best.score,
+          matchedId: best.segment.entry.id,
+        };
+      }
+    }
 
-  const entry: OpenClawMemoryEntry = {
-    id,
-    text: displayText,
-    ...(trailingSection ? { section: trailingSection } : {}),
-  };
-  console.log(`${TAG} addMemoryEntry: added "${displayText.slice(0, 40)}…" (id=${id.slice(0, 8)}…)`);
-  return entry;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(
+      filePath,
+      appendBlocksToContent(original, [blockLines.join('\n')]),
+      { expectedHash },
+    );
+
+    const entry: OpenClawMemoryEntry = {
+      id,
+      text: visible,
+      ...(trailingSection ? { section: trailingSection } : {}),
+      ...(annotations ? { annotations } : {}),
+    };
+    console.debug(`${TAG} Memory entry committed.`);
+    return entry;
+  });
 }
 
 export function updateMemoryEntry(
   filePath: string,
   id: string,
   newText: string,
-): OpenClawMemoryEntry | null {
-  const blockLines = serializeEntryLines(newText);
-  const displayText = blockDisplayText(blockLines);
+  version?: MemoryEditVersion,
+): OpenClawMemoryWriteResult | null {
+  const incomingLines = serializeEntryLines(newText);
+  const { visible, annotations: incomingAnnotations } = splitEntryAnnotations(
+    blockDisplayText(incomingLines),
+  );
 
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (index === -1) {
-    console.warn(`${TAG} updateMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
-    return null;
-  }
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readMemoryContent(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    assertMemoryRevision(original, version?.revision);
+    const { segments } = parseMemorySegments(original);
+    const index = findMemoryEntryIndex(segments, id, version?.entryRef);
+    if (index === -1) {
+      console.warn(`${TAG} updateMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
+      return null;
+    }
 
-  const target = segments[index];
-  const section = target.entry?.section;
-  // Note: ID changes because it's content-based (fingerprint of text)
-  const updated: OpenClawMemoryEntry = {
-    id: fingerprint(displayText),
-    text: displayText,
-    ...(section ? { section } : {}),
-  };
+    const target = segments[index];
+    const section = target.entry?.section;
+    // 调用方没带注解时沿用条目原有的：编辑正文不该丢掉机器字段。
+    const annotations = incomingAnnotations ?? target.entry?.annotations;
+    // Note: ID changes because it's content-based (fingerprint of visible text)
+    const updated: OpenClawMemoryEntry = {
+      id: fingerprint(visible),
+      text: visible,
+      ...(section ? { section } : {}),
+      ...(annotations ? { annotations } : {}),
+    };
 
-  if (target.entry?.text === displayText) {
+    if (target.entry?.text === visible
+      && target.entry?.annotations?.raw === annotations?.raw) {
+      return updated;
+    }
+
+    // 语义判重：改后的文本与**另一条**已有条目等价 → 拒绝这次更新，
+    // 返回那条已有条目（调用方据此提示「已存在相似记忆」）。
+    const exactMatch = segments.find((segment, segmentIndex) => segmentIndex !== index && segment.entry?.id === updated.id);
+    if (exactMatch?.entry) {
+      return { ...exactMatch.entry, duplicate: true, matchScore: 1, matchedId: exactMatch.entry.id };
+    }
+    const updatedKey = normalizeSemanticKey(visible);
+    if (shouldRunSemanticDedup(updatedKey)) {
+      for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+        if (segmentIndex === index) continue;
+        const other = segments[segmentIndex];
+        if (other.kind !== 'entry' || !other.entry) continue;
+        const score = scoreSimilarity(normalizeSemanticKey(other.entry.text), updatedKey);
+        if (isMemoryNearDuplicate(other.entry.text, visible, score)) {
+          console.debug(
+            `${TAG} updateMemoryEntry: near-duplicate rejected (score=${score.toFixed(4)}, `
+            + `id=${id.slice(0, 8)}… ≈ ${other.entry.id.slice(0, 8)}…)`,
+          );
+          return {
+            ...other.entry,
+            duplicate: true,
+            matchScore: score,
+            matchedId: other.entry.id,
+          };
+        }
+      }
+    }
+
+    segments[index] = {
+      kind: 'entry',
+      lines: withAnnotations(serializeEntryLines(visible), annotations),
+      entry: updated,
+    };
+
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
+    console.debug(`${TAG} Memory entry committed.`);
     return updated;
-  }
-
-  const oldText = target.entry?.text ?? '';
-  segments[index] = { kind: 'entry', lines: blockLines, entry: updated };
-
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, segmentsToContent(segments), 'utf8');
-  console.log(`${TAG} updateMemoryEntry: "${oldText.slice(0, 30)}…" → "${displayText.slice(0, 30)}…"`);
-  return updated;
+  });
 }
 
-export function deleteMemoryEntry(filePath: string, id: string): boolean {
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const index = segments.findIndex((segment) => segment.kind === 'entry' && segment.entry?.id === id);
-  if (index === -1) {
-    console.warn(`${TAG} deleteMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
-    return false;
-  }
+export function deleteMemoryEntry(filePath: string, id: string, version?: MemoryEditVersion): boolean {
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readMemoryContent(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    assertMemoryRevision(original, version?.revision);
+    const { segments } = parseMemorySegments(original);
+    const index = findMemoryEntryIndex(segments, id, version?.entryRef);
+    if (index === -1) {
+      console.warn(`${TAG} deleteMemoryEntry: entry not found (id=${id.slice(0, 8)}…)`);
+      return false;
+    }
 
-  const removedText = segments[index].entry?.text;
-  segments.splice(index, 1);
+    segments.splice(index, 1);
 
-  // Collapse the now-doubled blank separator around the removed block.
-  const prev = index > 0 ? segments[index - 1] : undefined;
-  const next = index < segments.length ? segments[index] : undefined;
-  if (
-    prev?.kind === 'verbatim' &&
-    next?.kind === 'verbatim' &&
-    prev.lines[prev.lines.length - 1]?.trim() === '' &&
-    next.lines[0]?.trim() === ''
-  ) {
-    prev.lines.pop();
-  }
+    // Collapse the now-doubled blank separator around the removed block.
+    const prev = index > 0 ? segments[index - 1] : undefined;
+    const next = index < segments.length ? segments[index] : undefined;
+    if (
+      prev?.kind === 'verbatim' &&
+      next?.kind === 'verbatim' &&
+      prev.lines[prev.lines.length - 1]?.trim() === '' &&
+      next.lines[0]?.trim() === ''
+    ) {
+      prev.lines.pop();
+    }
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, segmentsToContent(segments), 'utf8');
-  console.log(`${TAG} deleteMemoryEntry: removed "${removedText?.slice(0, 40)}…"`);
-  return true;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
+    console.debug(`${TAG} Memory entry committed.`);
+    return true;
+  });
 }
 
 export function searchMemoryEntries(
@@ -446,7 +818,7 @@ export function searchMemoryEntries(
   const results = all.filter(
     (entry) => entry.text.toLowerCase().includes(q) || entry.section?.toLowerCase().includes(q),
   );
-  console.log(`${TAG} searchMemoryEntries: query="${q}" → ${results.length}/${all.length} matched`);
+  console.debug(`${TAG} searchMemoryEntries: ${results.length}/${all.length} matched`);
   return results;
 }
 
@@ -455,16 +827,24 @@ export function searchMemoryEntries(
 // ---------------------------------------------------------------------------
 
 export function readMemoryFileRaw(filePath: string): string {
-  return readFileOrEmpty(filePath);
+  return readMemoryContent(filePath);
 }
 
-export function writeMemoryFileRaw(filePath: string, content: string): void {
-  ensureDir(filePath);
-  const original = readFileOrEmpty(filePath);
-  ensureBackup(filePath, original);
+export function writeMemoryFileRaw(filePath: string, content: string, revision?: string): void {
   const next = content === '' || content.endsWith('\n') ? content : `${content}\n`;
-  fs.writeFileSync(filePath, next, 'utf8');
-  console.log(`${TAG} writeMemoryFileRaw: wrote ${next.length} chars to ${filePath}`);
+  if (Buffer.byteLength(next, 'utf8') > MemoryWrite.MaxFileBytes) {
+    throw new MemoryFileError(MemoryErrorCode.TooLarge, 'Memory file exceeds the supported size.');
+  }
+  withMemoryFileLockSync(filePath, () => {
+    ensureDir(filePath);
+    const original = readMemoryContent(filePath);
+    assertMemoryRevision(original, revision);
+    const expectedHash = hashMemoryFileContent(original);
+    if (original === next) return;
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, next, { expectedHash });
+    console.log(`${TAG} writeMemoryFileRaw: wrote ${next.length} chars to ${filePath}`);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +855,9 @@ export function writeMemoryFileRaw(filePath: string, content: string): void {
  * Fingerprints already present in the file: block ids plus per-line
  * fingerprints of entry-block lines, so a single-line text that now lives
  * inside a larger block is not appended again.
+ *
+ * 每行的指纹同样只算**可见正文**——否则「同一行带不同 recall 计数」会被
+ * 当成两条不同的记忆重复追加，正是 §2.8.1 的 id 漂移在批量路径上的复现。
  */
 function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
   const fps = new Set<string>();
@@ -484,7 +867,11 @@ function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
     for (const line of segment.lines) {
       const match = line.match(ANY_BULLET_RE);
       const lineText = (match ? match[1] : line).trim();
-      if (lineText) fps.add(fingerprint(lineText));
+      if (!lineText) continue;
+      const { visible } = splitEntryAnnotations(lineText);
+      // 整行都是元数据时 visible 为空——不能把空串的指纹塞进去，否则
+      // 下一条同为空串的元数据行会被误判成重复。
+      if (visible.trim()) fps.add(fingerprint(visible));
     }
   }
   return fps;
@@ -492,29 +879,34 @@ function collectExistingFingerprints(segments: MemorySegment[]): Set<string> {
 
 /** Append the given texts as blocks, skipping ones that already exist. */
 function appendMemoryTexts(filePath: string, texts: string[]): number {
-  const original = readFileOrEmpty(filePath);
-  const { segments } = parseMemorySegments(original);
-  const existing = collectExistingFingerprints(segments);
+  return withMemoryFileLockSync(filePath, () => {
+    const original = readMemoryContent(filePath);
+    const expectedHash = hashMemoryFileContent(original);
+    const { segments } = parseMemorySegments(original);
+    const existing = collectExistingFingerprints(segments);
 
-  const blocks: string[] = [];
-  for (const raw of texts) {
-    let blockLines: string[];
-    try {
-      blockLines = serializeEntryLines(raw);
-    } catch {
-      continue;
+    const blocks: string[] = [];
+    for (const raw of texts) {
+      let blockLines: string[];
+      try {
+        blockLines = serializeEntryLines(raw);
+      } catch {
+        continue;
+      }
+      // 判重只看可见正文，但落盘保留完整行（含元数据）。
+      const { visible } = splitEntryAnnotations(blockDisplayText(blockLines));
+      const id = fingerprint(visible);
+      if (existing.has(id)) continue;
+      existing.add(id);
+      blocks.push(blockLines.join('\n'));
     }
-    const id = fingerprint(blockDisplayText(blockLines));
-    if (existing.has(id)) continue;
-    existing.add(id);
-    blocks.push(blockLines.join('\n'));
-  }
-  if (blocks.length === 0) return 0;
+    if (blocks.length === 0) return 0;
 
-  ensureDir(filePath);
-  ensureBackup(filePath, original);
-  fs.writeFileSync(filePath, appendBlocksToContent(original, blocks), 'utf8');
-  return blocks.length;
+    ensureDir(filePath);
+    ensureBackup(filePath, original);
+    writeMemoryFileAtomicSync(filePath, appendBlocksToContent(original, blocks), { expectedHash });
+    return blocks.length;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -772,7 +1164,7 @@ export function syncMemoryFileOnWorkspaceChange(
   console.log(`${TAG} Workspace sync: ${oldPath} → ${newPath}`);
 
   try {
-    const oldContent = readFileOrEmpty(oldPath);
+    const oldContent = readMemoryContent(oldPath);
     if (!oldContent.trim()) {
       console.log(`${TAG} Workspace sync: old MEMORY.md empty or missing, skipping`);
       return { synced: false };
@@ -784,7 +1176,9 @@ export function syncMemoryFileOnWorkspaceChange(
       return { synced: false };
     }
 
-    const added = appendMemoryTexts(newPath, oldEntries.map((entry) => entry.text));
+    // 迁移要带上机器注解：只搬可见正文会丢掉 source/trigger/importance，
+    // 而 `appendMemoryTexts` 落盘的是完整行，所以这里必须用 formatMemoryEntryText。
+    const added = appendMemoryTexts(newPath, oldEntries.map((entry) => formatMemoryEntryText(entry)));
 
     // Ensure memory/ directory exists for OpenClaw daily logs
     const memoryDir = path.join(

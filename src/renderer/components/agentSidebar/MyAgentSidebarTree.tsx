@@ -15,7 +15,8 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { AgentId } from '@shared/agent';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
@@ -35,11 +36,18 @@ import {
   CoworkUiEvent,
 } from '../cowork/constants';
 import SidebarExpandIcon from '../icons/SidebarExpandIcon';
+import AgentTaskRow from './AgentTaskRow';
 import AgentTreeNode from './AgentTreeNode';
 import {
   type AgentSidebarBatchItem,
   createSessionBatchItem,
 } from './batchSelection';
+import {
+  CURRENT_TASK_DOCK_GAP,
+  CurrentTaskDockPosition,
+  resolveCurrentTaskDockPosition,
+  resolveCurrentTaskTopDockLayout,
+} from './currentTaskDock';
 import MyAgentSidebarHeader from './MyAgentSidebarHeader';
 import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
 import { useAgentSidebarState } from './useAgentSidebarState';
@@ -47,6 +55,7 @@ import { useAgentSidebarState } from './useAgentSidebarState';
 const ENABLE_AGENT_CREATION_FROM_SIDEBAR = false;
 
 interface MyAgentSidebarTreeProps {
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   isBatchMode: boolean;
   batchAgentId: string | null;
   deletedSessionIds: string[];
@@ -55,6 +64,15 @@ interface MyAgentSidebarTreeProps {
   onToggleSelection: (selectionKey: string, agentId: string) => void;
   onEnterBatchMode: (sessionId: string, agentId: string) => void;
   onBatchSelectableItemsChange: (items: AgentSidebarBatchItem[]) => void;
+}
+
+interface CurrentTaskDockLayout {
+  position: Exclude<CurrentTaskDockPosition, typeof CurrentTaskDockPosition.None>;
+  left: number;
+  top: number;
+  width: number;
+  backgroundColor: string;
+  showPinnedHeader: boolean;
 }
 
 const SortableAgentNode: React.FC<{
@@ -91,6 +109,7 @@ const SortableAgentNode: React.FC<{
 };
 
 const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
+  scrollContainerRef,
   isBatchMode,
   batchAgentId,
   deletedSessionIds,
@@ -112,6 +131,8 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     'home_agent_sidebar',
   );
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
+  const [currentTaskDockLayout, setCurrentTaskDockLayout] = useState<CurrentTaskDockLayout | null>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 6 },
@@ -133,6 +154,11 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     collapseTasks,
     toggleAgentExpanded,
   } = useAgentSidebarState();
+  const selectedTask = useMemo(
+    () => agentNodes.flatMap((agent) => agent.tasks).find((task) => task.isSelected) ?? null,
+    [agentNodes],
+  );
+  const selectedTaskId = selectedTask?.id ?? null;
 
   useEffect(() => {
     void agentService.loadAgents();
@@ -147,7 +173,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       onShowCowork();
       // Clear subagent detail view so the main session detail is shown
       window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-      const session = await coworkService.loadSession(task.id);
+      // 防抖入口：连点任务树时合并成最后一次切换，避免全量 getSession IPC
+      // 风暴把主进程冻死（2026-11-24 案）。
+      const session = await coworkService.loadSessionDebounced(task.id);
       return session;
     } finally {
       coworkService.finishSessionNavigation(task.id);
@@ -211,7 +239,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           }
           onShowCowork();
           window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-          await coworkService.loadSession(session.id);
+          await coworkService.loadSessionDebounced(session.id);
         } finally {
           coworkService.finishSessionNavigation(session.id);
         }
@@ -311,6 +339,99 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const pinnedAgentNodes = agentNodes.filter((agent) => agent.pinned);
   const projectAgentNodes = agentNodes.filter((agent) => !agent.pinned);
   const hasPinnedAgents = pinnedAgentNodes.length > 0;
+
+  useEffect(() => {
+    const scrollContainer = scrollContainerRef.current;
+    const tree = treeRef.current;
+    if (!scrollContainer || !tree || !selectedTaskId || isBatchMode) {
+      setCurrentTaskDockLayout(null);
+      return undefined;
+    }
+
+    let animationFrame: number | null = null;
+    const updateDockLayout = () => {
+      animationFrame = null;
+      const taskRow = tree.querySelector<HTMLElement>('[data-current-agent-task="true"]');
+      if (!taskRow) {
+        setCurrentTaskDockLayout(null);
+        return;
+      }
+
+      const viewportBounds = scrollContainer.getBoundingClientRect();
+      const taskBounds = taskRow.getBoundingClientRect();
+      let visibleTop = viewportBounds.top;
+      const myTasksSection = tree.querySelector<HTMLElement>('[data-skin-sidebar-section="my-tasks"]');
+      const myTasksSectionBounds = myTasksSection?.getBoundingClientRect();
+      const backgroundColor = myTasksSection
+        ? window.getComputedStyle(myTasksSection).backgroundColor
+        : window.getComputedStyle(scrollContainer).backgroundColor;
+      if (myTasksSectionBounds
+        && myTasksSectionBounds.top <= viewportBounds.top + 1
+        && myTasksSectionBounds.bottom > viewportBounds.top) {
+        visibleTop = myTasksSectionBounds.bottom;
+      }
+
+      const position = resolveCurrentTaskDockPosition(taskBounds, viewportBounds, visibleTop);
+      if (position === CurrentTaskDockPosition.None) {
+        setCurrentTaskDockLayout(null);
+        return;
+      }
+
+      const pinnedSection = tree.querySelector<HTMLElement>('[data-skin-sidebar-section="pinned"]');
+      const pinnedSectionBounds = pinnedSection?.getBoundingClientRect();
+      const hasVisiblePinnedHeader = !!pinnedSectionBounds
+        && pinnedSectionBounds.top <= viewportBounds.top + 1
+        && pinnedSectionBounds.bottom > viewportBounds.top;
+      const topDockLayout = resolveCurrentTaskTopDockLayout(
+        viewportBounds.top,
+        hasVisiblePinnedHeader ? pinnedSectionBounds?.bottom : undefined,
+      );
+      const showPinnedHeader = position === CurrentTaskDockPosition.Top && topDockLayout.showPinnedHeader;
+      const top = position === CurrentTaskDockPosition.Top
+        ? topDockLayout.top
+        : viewportBounds.bottom - taskBounds.height - CURRENT_TASK_DOCK_GAP;
+      const nextLayout: CurrentTaskDockLayout = {
+        position,
+        left: taskBounds.left,
+        top,
+        width: taskBounds.width,
+        backgroundColor,
+        showPinnedHeader,
+      };
+      setCurrentTaskDockLayout((currentLayout) => {
+        if (currentLayout
+          && currentLayout.position === nextLayout.position
+          && currentLayout.left === nextLayout.left
+          && currentLayout.top === nextLayout.top
+          && currentLayout.width === nextLayout.width
+          && currentLayout.backgroundColor === nextLayout.backgroundColor
+          && currentLayout.showPinnedHeader === nextLayout.showPinnedHeader) {
+          return currentLayout;
+        }
+        return nextLayout;
+      });
+    };
+    const scheduleDockLayoutUpdate = () => {
+      if (animationFrame !== null) return;
+      animationFrame = window.requestAnimationFrame(updateDockLayout);
+    };
+
+    scheduleDockLayoutUpdate();
+    scrollContainer.addEventListener('scroll', scheduleDockLayoutUpdate, { passive: true });
+    window.addEventListener('resize', scheduleDockLayoutUpdate);
+    const resizeObserver = new ResizeObserver(scheduleDockLayoutUpdate);
+    resizeObserver.observe(scrollContainer);
+    resizeObserver.observe(tree);
+
+    return () => {
+      scrollContainer.removeEventListener('scroll', scheduleDockLayoutUpdate);
+      window.removeEventListener('resize', scheduleDockLayoutUpdate);
+      resizeObserver.disconnect();
+      if (animationFrame !== null) {
+        window.cancelAnimationFrame(animationFrame);
+      }
+    };
+  }, [agentNodes, isBatchMode, scrollContainerRef, selectedTaskId]);
 
   const handleReorderAgents = useCallback(async (
     activeId: string,
@@ -419,7 +540,14 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 
   return (
-    <div className="agent-sidebar-tree w-full min-w-0 pb-3" data-has-pinned={hasPinnedAgents} role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
+    <div
+      ref={treeRef}
+      className="agent-sidebar-tree w-full min-w-0 pb-3"
+      data-has-pinned={hasPinnedAgents}
+      data-current-task-dock-position={currentTaskDockLayout?.position}
+      role="tree"
+      aria-label={i18nService.t('myAgentSidebarTitle')}
+    >
       {hasPinnedAgents && (
         <div className="contents">
           <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sidebar-section-heading sticky top-0 z-30 h-[26px] rounded-lg bg-[var(--sidebar-background)]">
@@ -472,6 +600,46 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           {renderSortableAgentGroup(projectAgentNodes)}
         </div>
       ) : null)}
+
+      {selectedTask && currentTaskDockLayout && createPortal(
+        <div
+          className="fixed z-40"
+          style={{
+            left: currentTaskDockLayout.left,
+            top: currentTaskDockLayout.top,
+            width: currentTaskDockLayout.width,
+            backgroundColor: currentTaskDockLayout.backgroundColor,
+          }}
+          data-current-task-dock-position={currentTaskDockLayout.position}
+        >
+          {currentTaskDockLayout.showPinnedHeader && (
+            <div
+              className="agent-sidebar-row-box sidebar-section-heading flex h-[26px] items-center rounded-lg bg-[var(--sidebar-background)]"
+              data-current-task-dock-pinned-header="true"
+            >
+              <span className="truncate pl-2.5 text-[12px] font-[400] leading-[18px] text-[#797979]">
+                {i18nService.t('myAgentSidebarPinned')}
+              </span>
+            </div>
+          )}
+          <div className={currentTaskDockLayout.showPinnedHeader ? 'mt-1' : undefined}>
+            <AgentTaskRow
+              task={selectedTask}
+              isBatchMode={false}
+              isSelected={false}
+              isDocked
+              onSelect={() => void handleSelectTask(selectedTask)}
+              onDelete={() => handleDeleteTask(selectedTask)}
+              onShare={() => handleShareTask(selectedTask)}
+              onTogglePin={(pinned) => handleToggleTaskPin(selectedTask, pinned)}
+              onRename={(title) => handleRenameTask(selectedTask, title)}
+              onToggleSelection={() => undefined}
+              onEnterBatchMode={() => undefined}
+            />
+          </div>
+        </div>,
+        document.body,
+      )}
 
       <AgentCreateModal
         isOpen={isCreateOpen}

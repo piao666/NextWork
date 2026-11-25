@@ -83,28 +83,30 @@ export function OfficeEditorLoader<TSession extends OfficeEditorSession<OfficePa
   children: (session: TSession) => React.ReactElement;
 }): React.ReactElement {
   const [result, setResult] = useState<OfficeResult<TSession>>();
-  const [previewing, setPreviewing] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
     setResult(undefined);
-    setPreviewing(false);
     void acquire(filePath).then(opened => { if (!cancelled) setResult(opened); });
     return () => { cancelled = true; };
   }, [acquire, filePath, attempt]);
   if (result?.success) return <React.Fragment key={result.value.document.file.sessionId}>{children(result.value)}</React.Fragment>;
   if (!result) return <div className="p-6 text-sm opacity-60" role="status">{t(labels.loading)}</div>;
+  // 2026-11-23 拍板：大文档（TooLarge）**直接落回只读预览**，不弹卡不等点击
+  // —— 预览链自带懒加载（分块 + 滚动防抖），点开文件就该看到内容。其余错误
+  // （占用、访问失败等）仍显示原因卡 + 重试。
+  if (result.code === OfficeFileError.TooLarge) {
+    return <div className="h-full min-h-0">{preview}</div>;
+  }
   return (
     <div className="h-full min-h-0 flex flex-col">
       <div className="lobster-office-notice" role="status">
         <p>{officeErrorLabel(labels, result.code)}</p>
         <div className="flex gap-2 mt-2">
-          <button type="button" onClick={() => setPreviewing(true)}>{t('officePreview')}</button>
-          <button type="button" onClick={() => { void openLocalPathWithToast(filePath); }}>{t('officeOpenExternal')}</button>
           <button type="button" onClick={() => setAttempt(value => value + 1)}>{t('retry')}</button>
         </div>
       </div>
-      {previewing && <div className="flex-1 min-h-0">{preview}</div>}
+      {preview}
     </div>
   );
 }

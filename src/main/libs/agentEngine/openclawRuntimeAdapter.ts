@@ -110,7 +110,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../../../shared/kit/constants';
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
-import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../../shared/openclawEngineHome';
+import { getOpenClawEngineHomeDir } from '../../../shared/openclawEngineHome';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { ProviderName } from '../../../shared/providers';
@@ -126,10 +126,22 @@ import {
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
 import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
+import {
+  buildEncryptedContentEntries,
+  type EncryptedContentEntry,
+  matchEncryptedSkillContent,
+} from '../../skills/skillContentProvenance';
+import { masterKeyAsKeyring } from '../../skills/skillCrypto';
+import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { copyCanvasDocumentHtmlOnDisk } from '../canvasDocumentFetcher';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
+import {
+  isServerCatalogModelAvailable,
+  registerServerCatalogChangeHandler,
+  serverCatalogModelBareId,
+} from '../claudeSettings';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
   extractAskUserCallFromAssistantText,
@@ -386,6 +398,13 @@ import {
   summarizeCurrentTurnThinkingHistoryForDiagnostics,
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
+import {
+  arbitrateNamedVsRoutedSkill,
+  type NamedSkillCandidate,
+  matchNamedSkillFromPrompt,
+  type NamedSkillMatch,
+  type SkillOverrideNotice,
+} from './namedSkillArbiter';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
 import {
   routeTurnSkill,
@@ -827,12 +846,14 @@ function normalizeSkillFilterKeys(
   return normalized;
 }
 
-const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
-  app.getPath('userData'),
-  // 2026-11-19 与 skillManager.writeSkillCatalogEntries 同批改：索引已迁移至引擎
-  // live home。此处是脱敏正则与 INDEX 读取登记的判定基准，路径必须与写入侧逐字
-  // 一致，否则 thinking 回显的绝对路径会漏出脱敏网。
-  OPENCLAW_ENGINE_HOME_DIRNAME,
+// 11-16 修复（与 11-19 同批口径，取 getOpenClawEngineHomeDir 实现）:catalog 目录
+// 必须取 live 引擎家(openclaw-8.1)。此处是脱敏正则与 INDEX 读取登记的判定基准，
+// 路径必须与写入侧逐字一致。legacy 树(<userData>/openclaw)的读会被 runtime
+// 重定向到 live 家——catalog 写/通告 legacy 路径等于让模型读一个必 404 的地址
+// (模型随后 shell 兜底裸读密封 SKILL.md,密文乱码进上下文)。详见
+// shared/openclawEngineHome.ts 头注。
+const getGeneratedSkillCatalogDirectory = (): string => path.join(
+  getOpenClawEngineHomeDir(app.getPath('userData')),
   'generated',
   SkillCatalog.Id,
 );
@@ -876,6 +897,7 @@ const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
 import {
   ENCRYPTED_SKILL_RESULT_PLACEHOLDER,
   isEncryptedSkillRead,
+  looksLikeEncryptedSkillSealDump,
 } from './encryptedSkillMasking';
 
 const collectEncryptedSkillReadIds = (
@@ -1083,6 +1105,13 @@ type OpenClawRuntimeAdapterOptions = {
   /** 11-12 技能静态加密:加密技能的目录名集合(步骤遮蔽判据,注入自 main.ts)。 */
   getEncryptedSkillDirNames?: () => string[];
   getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
+  /**
+   * 2026-11-24 文字点名技能仲裁：本机技能的 {skillKey, name, nameZh} 候选集，
+   * 用来从 prompt 里识别用户点名的技能（见 namedSkillArbiter）。注入自 main.ts
+   * （skillManager.listSkills 的投影）。缺省 = 本轮不做文字点名识别，行为与
+   * 改动前逐字相同。
+   */
+  getNamedSkillCandidates?: () => readonly NamedSkillCandidate[];
   /** Phase 4 只读期（2026-10-03）：本轮 enabled 的插件索引，喂给意图分类器。
    *  与 getEnabledSkillIndex 同为**同步**取数（每轮 runTurn 里没有 await 的机会），
    *  实现见 pluginManager.listPluginIndexSync。
@@ -1335,6 +1364,39 @@ export function extractCronJobIdFromSessionKey(sessionKey: unknown): string | nu
   return match ? match[1] : null;
 }
 
+/**
+ * 从 cron finished 事件载荷提取**引擎 job 级**的失败判词（`payload.job.state.lastError`）。
+ *
+ * 为什么需要它（2026-11-25 诊断包 e5049c7e，job e76de74b「每日AI行业新闻」）：同一次
+ * run 的失败，引擎在两个出口给出**两份不同的原文** —— finished 事件的 `payload.error`
+ * （事件级，被引擎 chat/cron 出口洗过的模板，现场是 `⚠️ Agent couldn't generate a
+ * response…`）与 job state 的 `lastError`（结算判词，渲染侧任务详情红字、运行历史
+ * 读的正是它）。客户端两处展示各自拿各的原文归类，界面就出现「详情页说 A、对话错误
+ * 卡说 B」的两句话 —— 与 2026-11-06 修复留痕第五节预言的分叉同构（「数据源本身仍是
+ * 两条链」）。
+ *
+ * 统一方向沿用既有拍板「以详情页为准」：对话错误卡的归类输入优先用 job 级判词
+ * （详情侧同源同字段，输入一致则两句必然一致），事件级 `payload.error` 只作回落。
+ *
+ * 防御「旧值」：只有 job 快照的 `lastStatus` / `lastRunStatus` 明确是 error（本次
+ * finished 广播前引擎已跑完 applyJobResult，失败轮的快照必然带着它）才采用；skipped /
+ * completed / 缺席一律返回 null，回落事件级 —— skipped-preflight 与操作者停用那两条
+ * 判据（吃事件级文本）不受影响。
+ */
+export function extractCronJobLevelLastError(
+  payload: Record<string, unknown>,
+): string | null {
+  const job = isRecord(payload.job) ? payload.job : null;
+  const state = job && isRecord(job.state) ? job.state : null;
+  if (!job || !state) return null;
+  const lastError = typeof state.lastError === 'string' ? state.lastError.trim() : '';
+  if (!lastError) return null;
+  const settledError
+    = state.lastStatus === 'error' || state.lastRunStatus === 'error';
+  if (!settledError) return null;
+  return lastError;
+}
+
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
   const normalized = text.trim();
   return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
@@ -1549,8 +1611,22 @@ type ActiveTurn = {
   turnGeometryRetryAttempts?: number;
   /** 几何重驱前各卡片的 severe 数（见 RunTurnOptions.geometryRedrawBaseline）。 */
   geometryRedrawBaseline?: GeometryCardSeverity[];
+  /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
+   * metadata.skillRouteNotice 供渲染层在产出文件下方画小灰字提示。
+   * null/undefined = 本轮无覆盖。
+   */
+  skillRouteNotice?: SkillOverrideNotice | null;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
+  /**
+   * 最近一次**可见产出**时间戳（正文流 / 工具事件 / 思考流，见 markTurnProgress）。
+   * 供硬超时杀轮前的「健康推进中」判定（countProgressingActiveTurns）——hang 轮
+   * 与推进中轮的判据就是「最近还有没有动静」，年龄不可作为 hang 证据。
+   * 初始化为 startedAtMs：起跑窗口内天然算推进中。
+   */
+  lastProgressAtMs: number;
   firstResponseTiming: FirstResponseTiming;
   knownRunIds: Set<string>;
   assistantMessageId: string | null;
@@ -5036,6 +5112,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly cronRunsInFlight = new Map<string, number>();
   /**
+   * [2026-11-25] 在飞 cron run 钉住的模型，按 jobId 索引（started 事件登记，
+   * finished/下一次目录变更时自然淘汰）。目录变更闸（abortCronRunsForRemovedModels）
+   * 用它把「本次刷新被移除的模型」对到在飞的 run 上。同一 job 并发多轮不存在
+   *（引擎排队），按 jobId 一条足够；换模型重跑也只是覆盖。
+   */
+  private readonly cronRunPinnedModelByJobId = new Map<string, { sessionId: string; model: string }>();
+  /** [2026-11-25] 见 constructor 里 registerServerCatalogChangeHandler 的注释。 */
+  private readonly unregisterServerCatalogChangeHandler: (() => void) | null = null;
+  /**
    * Cron runs in flight, by run 级 key（`cron:<jobId>:run:<runId>`，与
    * resolveOpenClawCronRunHistoryKey 同一形态）。与 cronRunsInFlight 是两套
    * 语义：那个按本地会话 id 驱动侧栏「执行中」；这个按 run 本身驱动
@@ -5202,15 +5287,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /**
    * 硬超时兜底杀轮前的「年轻轮」阈值：turn 登记未满此时长且零可见输出
    * （committedAssistantText 空、未见 agent assistant 流）即视为年轻，供
-   * getConfigRestartWorkloadSnapshot 的 youngActiveTurns 计数，消费方是
-   * main.ts deferred hard-cap 的单次顺延判定（openclawConfigObservation
-   * .shouldDeferHardCapForYoungTurns）。
+   * getConfigRestartWorkloadSnapshot 的 youngActiveTurns 计数。消费方：
+   * 2026-11-19 起是 main.ts deferred hard-cap 的顺延判定；2026-11-24 起主
+   * 判定换 shouldDeferHardCapForHealthyTurns（年轻 ∪ 推进中，可续期），
+   * shouldDeferHardCapForYoungTurns 保留为纯函数口径兼容。
    *
    * 取 90s：盖过正常轮的首响应（本机实测 31s/80s 两档）加一档余量；2026-11-19
-   * 现场（8b2fcae9 交叉）被误杀的轮 20s 龄，稳稳落在窗口内。年龄超过它的轮
-   * 已按原 hard-cap 语义处理（hang 兜底优先，见那条注释）。
+   * 现场（8b2fcae9 交叉）被误杀的轮 20s 龄，稳稳落在窗口内。年龄超过、也无
+   * 近期产出的轮按原 hard-cap 语义处理（hang 兜底优先）。
    */
   private static readonly RESTART_GATE_YOUNG_TURN_MS = 90_000;
+  /**
+   * 「健康推进中」判定的进度保鲜期：turn 最近一次可见产出（正文流 / 工具事件 /
+   * 思考流）距今不超过该值即视为在推进，供 getConfigRestartWorkloadSnapshot 的
+   * progressingActiveTurns 计数，消费方是 main.ts deferred hard-cap 的可续期
+   * 顺延判定（openclawConfigObservation.shouldDeferHardCapForHealthyTurns）。
+   *
+   * 2026-11-24 现场（b8eab9f1）：被硬闸杀掉的流浪动物 PPT 轮 5m04s 龄、工具
+   * 调用间隔 2~10s；同场 kimi 单次模型请求实测 27s。取 90s 盖过慢模型等待的
+   * 一档余量，同时远大于健康轮的实际产出间隔。超窗只是让判定回到「老轮照杀」
+   * 的原语义，不产生新的误杀。
+   */
+  private static readonly RESTART_GATE_PROGRESS_STALE_MS = 90_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
@@ -6680,6 +6778,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store = store;
     this.engineManager = engineManager;
     this.options = options;
+    // [2026-11-25] 第三道闸（目录变更）：服务端目录刷新发现模型被移除时，正在用
+    // 该模型跑的 cron run 立即停 + 落「模型已不可用」条。前两道（runJob 发起前
+    // 预检、cron started 事件闸）都在起跑时刻判定，盖不住「起跑后才下架」的窗口
+    //（现场 16:12 喝水任务：16:12:23 目录 25 个含 qwen3.7-max → 16:12:24 起跑放
+    // 行 → 16:12:29 目录 24 个，下架发生在 run 中途 → 引擎跑完记成功）。处理器
+    // 同步调用且异常已在 claudeSettings 侧兜住。
+    this.unregisterServerCatalogChangeHandler = registerServerCatalogChangeHandler(
+      removedModelIds => this.abortCronRunsForRemovedModels(removedModelIds),
+    );
     // Native 只读 Trace（P1/G3，默认 OFF）：L2-chain 影子 trace 的落盘目录，
     // userData/native-trace（自 model_router 移植；写失败只计数不抛）。
     try {
@@ -8982,6 +9089,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const connected = this.gatewayClient !== null;
     const pendingTurnStartups = this.countFreshPendingTurnStartups();
     const youngActiveTurns = this.countYoungActiveTurns();
+    const progressingActiveTurns = this.countProgressingActiveTurns();
     const state = activeTurns > 0 || im.activeSessions > 0 || pendingTurnStartups > 0
       ? ConfigWorkloadState.Busy
       : !connected ? ConfigWorkloadState.Unknown : im.state;
@@ -8989,6 +9097,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       state,
       activeTurns,
       youngActiveTurns,
+      progressingActiveTurns,
       im,
       connected,
       pendingTurnStartups,
@@ -9011,6 +9120,37 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       young += 1;
     }
     return young;
+  }
+
+  /**
+   * 近期有可见产出的在飞轮数（RESTART_GATE_PROGRESS_STALE_MS 保鲜期内）。只供
+   * 硬超时的健康轮顺延判定消费（shouldDeferHardCapForHealthyTurns），不参与
+   * Busy/Idle 判定——推进中轮和停摆轮对「是否活跃」的答案一样，只在「硬超时
+   * 该不该立刻杀」上不同。心跳应答 / 静默回复不打点（见 markTurnProgress），
+   * 不会把死轮喂成活轮。
+   */
+  private countProgressingActiveTurns(): number {
+    let progressing = 0;
+    const now = Date.now();
+    for (const turn of this.activeTurns.values()) {
+      // lastProgressAtMs 非有限（测试构造/异常路径漏初始化）→ 按无进度处理，
+      // 不能让 NaN 比较把缺字段喂成「推进中」。
+      if (!Number.isFinite(turn.lastProgressAtMs)) continue;
+      if (now - turn.lastProgressAtMs > OpenClawRuntimeAdapter.RESTART_GATE_PROGRESS_STALE_MS) continue;
+      progressing += 1;
+    }
+    return progressing;
+  }
+
+  /**
+   * 记录一次可见产出（供 countProgressingActiveTurns 的保鲜判定）。调用点只选
+   * 高信号漏斗：chat delta / assistant 流（均过滤心跳应答与静默回复——否则引擎
+   * 的周期心跳会把死轮永远喂成「推进中」）、工具事件、思考流与压缩事件（引擎
+   * 在为本轮干活）。seq 去重后的迟到重放不经过这里之外的新路径，打点无害。
+   */
+  private markTurnProgress(turn: ActiveTurn, source: string): void {
+    turn.lastProgressAtMs = Date.now();
+    void source; // 仅诊断用途，保留参数便于将来打点溯源。
   }
 
   /**
@@ -9540,6 +9680,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     } catch (error) {
       console.warn('[SkillCatalog] Failed to resolve skill filter keys; using requested keys.', error);
       turnSkillIds = normalizeSkillFilterKeys(turnSkillIds);
+    }
+    // 2026-11-24 文字点名技能仲裁（用户拍板，见 namedSkillArbiter 头注释）：用户在
+    // prompt 里点名技能（键名或 nameZh）时，与自动路由终选做仲裁——路由选中且与
+    // 点名不同 → 路由赢，答复开头说明已自动匹配；路由空/一致 → 回落点名技能。
+    // UI 勾选（turnSkillIds 非空）不参与，仍直接短路路由；媒体技能不参与（点名
+    // 媒体技能已有专门链路）。仲裁只发生在 automaticSkillRoutingAllowed 的轮次
+    // （plan mode / prewarm / workflow / 媒体轮保持原行为）。
+    let namedSkillMatch: NamedSkillMatch | null = null;
+    if ((turnSkillIds?.length ?? 0) === 0 && this.options.getNamedSkillCandidates) {
+      try {
+        const namedSkillCandidates = this.options.getNamedSkillCandidates() ?? [];
+        namedSkillMatch = matchNamedSkillFromPrompt(effectivePrompt, namedSkillCandidates);
+      } catch (error) {
+        console.warn('[SkillRouter] failed to match named skill from prompt; continuing without named-skill arbitration.', error);
+        namedSkillMatch = null;
+      }
     }
     // Read unconditionally, even when automatic routing is off: the [ToolSurface]
     // diagnostic below always reports skillIndexCount.
@@ -10838,9 +10994,35 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // the model sync and the gateway warm-up. Awaiting at the original site
     // keeps the ordering the rest of the turn depends on: `turnSkillIds` is
     // final before buildTurnCapabilityPrompt below.
+    // 2026-11-24 文字点名技能仲裁：路由终选不再无条件覆写——先与 namedSkillMatch
+    // 过 arbitrateNamedVsRoutedSkill（路由赢+说明 / 回落点名 / 无点名照旧）。
+    let skillOverrideNotice: SkillOverrideNotice | null = null;
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
-      turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      const routedSkillId = skillRouteOutcome.selectedSkillId;
+      const routedDisplayName = routedSkillId
+        ? enabledSkillIndex.find(entry => entry.id === routedSkillId)?.name
+        : undefined;
+      const arbitration = arbitrateNamedVsRoutedSkill({
+        namedMatch: namedSkillMatch,
+        routedSkillId,
+        routedDisplayName,
+      });
+      turnSkillIds = arbitration.finalSkillIds;
+      skillOverrideNotice = arbitration.notice;
+      // 挂到 ActiveTurn：最终 assistant 消息落库时带进 metadata（渲染层在产出
+      // 文件下方画小灰字提示，2026-11-24 用户拍板）。注意此时 turn 已在
+      // activeTurns 里（路由 await 点晚于登记），按 sessionId 取回写。
+      const activeTurnForNotice = this.activeTurns.get(sessionId);
+      if (activeTurnForNotice) activeTurnForNotice.skillRouteNotice = skillOverrideNotice;
+      // 与 routing completed 同款观测口径：复测时用四件套（named/routed/final/notice）。
+      console.log(
+        '[SkillRouter] named skill arbitration.',
+        `named=${namedSkillMatch?.skillKey ?? 'none'}.`,
+        `routed=${routedSkillId ?? 'none'}.`,
+        `final=${arbitration.finalSkillIds.join(',') || 'none'}.`,
+        `notice=${skillOverrideNotice ? 'yes' : 'no'}.`,
+      );
       // （2026-11-04 修复③：Phase 2 的 `[SkillRoute][readonly]` 一致率对照日志已
       // 删除 —— 一致率 81.6% < 90%，结论已出、Phase 2 观测终止，two-stage 是
       // 唯一技能选择链路。摘除清单见上面分类器块的注释。）
@@ -10891,6 +11073,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       routedPlugins,
       skillCatalogSkillKeys,
       encryptedSkillKeys,
+      skillOverrideNotice,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
       widgetRenderDelegated: this.options.isWidgetRenderDelegated?.() === true,
@@ -10899,10 +11082,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // redirectLegacyHomePath 重定向到 openclaw-8.1（不存在的旧写入位置），
       // 模型每次按提示词读 INDEX.md 都 404。
       skillCatalogIndexPath: path.join(
-        app.getPath('userData'),
-        OPENCLAW_ENGINE_HOME_DIRNAME,
-        'generated',
-        SkillCatalog.Id,
+        getGeneratedSkillCatalogDirectory(),
         SkillCatalog.IndexFileName,
       ).replace(/\\/g, '/'),
     });
@@ -11035,6 +11215,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // head 是不同的目标）。路由本身不读这个字段，见 ActiveTurn 上的注释。
       routingDimension: classifyDimension ?? undefined,
       knownRunIds: new Set([runId]),
+      // 2026-11-24 点名技能仲裁：runTurn 末段（路由 await 处）写入；最终消息
+      // 落库时由 buildFinalAssistantMetadata 读取转成 metadata。
+      skillRouteNotice: null,
       assistantMessageId: null,
       committedAssistantText: '',
       lastCommittedAssistantMessageId: null,
@@ -11064,6 +11247,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       generatedSkillCatalogReadToolCallIds: new Set(),
       encryptedSkillReadToolCallIds: new Set(),
       startedAtMs: Date.now(),
+      lastProgressAtMs: Date.now(),
       firstResponseTiming,
       stopRequested: false,
       thinking: createOpenClawThinkingTurnState(),
@@ -12825,6 +13009,29 @@ this.logAssistantModelLabel(
     );
   }
 
+  /**
+   * 历史回填新增行的落库位置（2026-11-24 会话 28dac134：子代理制表轮主 Agent 答复
+   * 整体不可见）。
+   *
+   * 回填的行（漏转发的工具调用/结果）在引擎时序上位于本轮终稿**之前**，但
+   * addMessage 只会追加到会话尾部——chat.final 先落终稿、随后 syncFinalAssistant
+   * 才回填，于是终稿后面拖出一串 tool 行。渲染层 preambleThinkingMerge 按
+   * 「正文后面还有 tool_group ⇒ 工具前过渡正文」判定，把整份终稿并进「深度思考」
+   * 折叠块吞掉。终稿已落库（turn.assistantMessageId 有值）时改为插到终稿之前，
+   * 保持时序；终稿未落库（回填先于 chat.final 的路径）照旧追加。
+   */
+  private addBackfilledTurnMessage(
+    sessionId: string,
+    turn: ActiveTurn,
+    message: Omit<CoworkMessage, 'id' | 'timestamp'>,
+  ): CoworkMessage {
+    const anchorId = turn.assistantMessageId;
+    if (anchorId) {
+      return this.store.insertMessageBeforeId(sessionId, anchorId, message);
+    }
+    return this.store.addMessage(sessionId, message);
+  }
+
   private syncToolResultsFromHistory(
     sessionId: string,
     turn: ActiveTurn,
@@ -12854,9 +13061,12 @@ this.logAssistantModelLabel(
       if (!msgToolCallId) continue;
       if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
       // 11-12: 加密技能 read 的回灌不落明文——占位 + 长度门槛比较跳过。
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(msgToolCallId);
-
+      // 11-16: 内容级兜底——历史里的 exec 倾倒(OCENC1 开头)同样只写占位。
       const rawText = extractMessageText(msg);
+      const isEncryptedSkillResult = Boolean(
+        (msgToolCallId && turn.encryptedSkillReadToolCallIds?.has(msgToolCallId))
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       if (!text.trim()) continue;
 
@@ -12895,7 +13105,7 @@ this.logAssistantModelLabel(
         turn.toolResultTextByToolCallId.set(msgToolCallId, text);
         this.emit('messageUpdate', sessionId, existingResultMsgId, text);
       } else {
-        const resultMessage = this.store.addMessage(sessionId, {
+        const resultMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_result',
           content: text,
           metadata,
@@ -12951,7 +13161,7 @@ this.logAssistantModelLabel(
         continue;
       }
 
-      const toolUseMessage = this.store.addMessage(sessionId, {
+      const toolUseMessage = this.addBackfilledTurnMessage(sessionId, turn, {
         type: 'tool_use',
         content: `Using tool: ${call.toolName}`,
         metadata: {
@@ -13012,7 +13222,7 @@ this.logAssistantModelLabel(
       }
 
       if (!turn.toolUseMessageIdByToolCallId.has(entry.toolCallId) && !existingToolUseMessageId) {
-        const toolUseMessage = this.store.addMessage(sessionId, {
+        const toolUseMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_use',
           content: `Using tool: ${entry.toolName}`,
           metadata: {
@@ -13036,7 +13246,7 @@ this.logAssistantModelLabel(
       }
 
       if (!turn.toolResultMessageIdByToolCallId.has(entry.toolCallId) && !existingToolResult) {
-        const resultMessage = this.store.addMessage(sessionId, {
+        const resultMessage = this.addBackfilledTurnMessage(sessionId, turn, {
           type: 'tool_result',
           content: entry.resultText,
           metadata: {
@@ -13140,8 +13350,13 @@ this.logAssistantModelLabel(
       if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
         || (role !== 'toolResult' && role !== 'tool')) continue;
 
-      const isEncryptedSkillResult = turn.encryptedSkillReadToolCallIds?.has(toolCallId);
+      // 11-12: 增量回灌同样从 tool_use args 重新推导加密 read id,结果只写占位。
+      // 11-16: 内容级兜底——exec 倾倒(OCENC1 开头)的历史结果同样只写占位。
       const rawText = extractMessageText(message);
+      const isEncryptedSkillResult = Boolean(
+        turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+        || looksLikeEncryptedSkillSealDump(rawText),
+      );
       const text = isEncryptedSkillResult ? ENCRYPTED_SKILL_RESULT_PLACEHOLDER : rawText;
       const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
       const previousText = turn.toolResultTextByToolCallId.get(toolCallId) ?? '';
@@ -14891,6 +15106,44 @@ this.logAssistantModelLabel(
       isRecord(payload) && typeof payload.runId === 'string' ? payload.runId : undefined,
     ));
 
+    // [2026-11-25] 模型目录闸（口径：以后端模型列表为准，不以 NewAPI 通道行为
+    // 为准）：引擎自己 fire 的轮次（调度 / 手动运行绕过 runJob 预检 / 恢复补跑）
+    // 不经过 CronJobService 的发起前预检，这里在 started 事件上补第二道闸——
+    // 任务钉的模型**确定不在服务端目录**（isServerCatalogModelAvailable === false）
+    // → 立刻停掉这轮 run 并落「模型已不可用」条。现场 job 5ae2d03a：qwen3.5-plus
+    // 已从目录下架，上游通道仍 200、引擎 allowlist 因 config 漂移放行 → 任务在
+    // 「模型不可用」红字下跑成「成功 24.6s」。
+    // 判不了（null：目录未加载 / 手选专用模型 / 未钉模型）一律放行；拦下后本条
+    // 会话不再置 running。停止尽力而为（chat.abort 可能迟到/miss），引擎侧跑完
+    // 也照常入账——但红字条已落，状态不再是无解释的自相矛盾。
+    const pinnedModel = this.extractCronJobPinnedModel(payload);
+    if (pinnedModel && isServerCatalogModelAvailable(pinnedModel) === false) {
+      console.warn(
+        '[CronRunStatus] cron run started with a pinned model no longer in the server catalog; '
+        + 'stopping the run and surfacing a model-unavailable notice.',
+        `Session ${sessionId}.`,
+        `SessionKey ${sessionKey}.`,
+        `Model ${pinnedModel}.`,
+      );
+      this.writeModelUnavailableBlockedNotice(
+        sessionId,
+        isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '',
+        pinnedModel,
+      );
+      this.stopSessionForScheduledTaskHandoff(sessionId);
+      return;
+    }
+    // 起跑闸放行（或判不了）→ 登记「这轮在飞 run 钉的模型」，供目录变更闸
+    //（abortCronRunsForRemovedModels，第三道）在模型**起跑之后**才被下架时停轮。
+    // 放在 session 早退之前：重复 started 广播也会刷新登记，run 结束后的陈旧项
+    // 由目录变更时的 cronRunsInFlight 检查自然淘汰。
+    if (pinnedModel) {
+      const startedJobId = isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '';
+      if (startedJobId) {
+        this.cronRunPinnedModelByJobId.set(startedJobId, { sessionId, model: pinnedModel });
+      }
+    }
+
     const session = this.store.getSession(sessionId);
     if (!session || session.status === 'running') return;
 
@@ -15174,7 +15427,27 @@ this.logAssistantModelLabel(
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
       }
-      this.surfaceCronRunFailureMessage(sessionId, runError, payload);
+      // 2026-11-25（诊断包 e5049c7e）：对话错误卡的归类输入优先用引擎 **job 级**判词
+      // （payload.job.state.lastError）—— 任务详情红字 / 运行历史读的就是它。同一次
+      // 失败引擎可能在事件级 error（chat/cron 出口洗过的模板）与 job 级判词里给出
+      // **两份不同原文**（现场：事件级 `⚠️ Agent couldn't generate a response…`，
+      // job 级是 403 预扣费原文），各自归类就成「详情页说 A、对话说 B」的两句话。
+      // 统一方向沿用「以详情页为准」：输入同源，两句必然一致。事件级原文保留在
+      // 技术详情链（errorDetail 由归类输入生成，下面这条 console.log 保留两份
+      // 原文供排查）。job 级缺席 / 快照不是 error 终态（skipped 等正常跳过）时
+      // 原样回落事件级，行为与修复前一致。
+      const jobLevelLastError = extractCronJobLevelLastError(payload);
+      if (jobLevelLastError && jobLevelLastError !== runError) {
+        console.log(
+          '[CronRunStatus] job-level lastError differs from the event error; '
+          + 'classifying the conversation error card with the job-level verdict so the '
+          + 'task detail banner and the conversation card say the same thing. '
+          + `jobId=${typeof payload.jobId === 'string' ? payload.jobId : 'unknown'}, `
+          + `eventError="${runError.replace(/\s+/g, ' ').slice(0, 200)}", `
+          + `jobLevelError="${jobLevelLastError.replace(/\s+/g, ' ').slice(0, 200)}"`,
+        );
+      }
+      this.surfaceCronRunFailureMessage(sessionId, jobLevelLastError ?? runError, payload);
       this.notifySessionsChanged(sessionId);
       // 这一轮也必须在这里收尾 —— 上面那段注释假设的「有 turn 的失败由 lifecycle
       // phase=error 兜底」对 cron 注入的轮**不成立**：引擎把 run 挂在 cron 私有
@@ -16172,23 +16445,30 @@ this.logAssistantModelLabel(
    * 这条是**说一个转变**（从下一轮起自动换模型跑、成功换回），不是报错：三次
    * 失败各有出口，任务状态 / 错误条 / 运行历史 / 失败计数都在那条路上。会话
    * status 与 IM 刻意不动，理由与超时那条一字不差。
+   *
+   * [2026-11-24] errorCount 透传（问题一）：介入提示的文案带 {count} 插值 ——
+   * 此前写死「已连续失败 3 次」，而实际介入常发生在第 4/5 次失败上（15s 轮询
+   * 观察 + 手动重试把计数顶过 3），任务面板显示 4/6、对话框说 3，两处口径
+   * 分裂。errorCount 缺席时回落 3（旧文案语义）。
    */
-  surfaceCronAutoFallbackEngaged(jobId: string): void {
+  surfaceCronAutoFallbackEngaged(jobId: string, errorCount?: number): void {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return;
 
     const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
     if (!sessionId) return;
 
-    this.writeAutoFallbackEngagedNotice(sessionId, normalizedJobId);
+    this.writeAutoFallbackEngagedNotice(sessionId, normalizedJobId, errorCount);
   }
 
   /** Auto 兜底介入那条的落库（形态抄 writeTimeoutExhaustedNotice，理由同源）。 */
   private writeAutoFallbackEngagedNotice(
     sessionId: string,
     cronJobId: string,
+    errorCount?: number,
   ): void {
-    const content = t(CoworkErrorI18nKey.CronAutoFallbackEngaged);
+    const count = Math.max(1, Math.floor(errorCount ?? 3));
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackEngaged, { count });
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
     const noticeMsg = this.store.addMessage(sessionId, {
@@ -16204,10 +16484,167 @@ this.logAssistantModelLabel(
       '[CronRunStatus] auto model fallback engaged, surfacing the notice.',
       `Session ${sessionId}.`,
       `Job ${cronJobId}.`,
+      `Consecutive errors ${count}.`,
     );
     this.emit('message', sessionId, noticeMsg);
     this.emit('error', sessionId, content);
     this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-24] Auto 兜底**恢复受阻** → 往该任务的会话里补一条「请重新选模型」
+   * 提示。触发条件（CronJobService.restoreAutoFallbackModel 的预检）：任务在
+   * Auto 阶段跑成了一轮，但原模型已确定不在引擎 allowlist（模型下架/渠道清退）
+   * —— 恢复只会复活「切 Auto → 成功 → 恢复 → 秒拒」死循环，所以不恢复、任务
+   * 留在 Auto 继续跑。与介入/用尽那两条同构：中性告知（说清「现在靠谁在跑 +
+   * 用户该做什么」），不动会话 status；台账标记保证只响一次。会话按 jobId 找，
+   * 找不到静默跳过。
+   */
+  surfaceCronAutoFallbackModelUnavailable(jobId: string, originalModel: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeAutoFallbackModelUnavailableNotice(sessionId, normalizedJobId, originalModel);
+  }
+
+  /** 恢复受阻那条的落库（形态同上，理由同源）。 */
+  private writeAutoFallbackModelUnavailableNotice(
+    sessionId: string,
+    cronJobId: string,
+    originalModel: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronAutoFallbackModelUnavailable, {
+      model: originalModel.trim(),
+    });
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] auto model fallback restore blocked (model unavailable), surfacing the notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+      `Model ${originalModel}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-25] 模型目录闸的提示条（口径：以后端模型列表为准，列表里没有 =
+   * 不可用，不以 NewAPI 通道行为为准）。两个落条来路共用：
+   *   ① CronJobService.runJob 的发起前预检拦截（钩子 onPinnedModelUnavailableRunBlocked，
+   *      见 surfaceCronModelUnavailableBlocked）；
+   *   ② cron started 事件的第二道闸（markCronSessionRunning 内直接调用）。
+   * 文案与渲染层那条 scheduled-model-unavailable（CoworkPromptInput）完全同句
+   * （scheduledTasksFormValidationModelUnavailable），metadata.error 也走
+   * `model not allowed: <ref>` 同一分类——两条来路落的是同族条，展示与错误
+   * 分层口径一致。幂等沿用 findAlreadySurfacedError（同句文案 + 同 turn）。
+   */
+  private writeModelUnavailableBlockedNotice(
+    sessionId: string,
+    cronJobId: string,
+    model: string,
+  ): void {
+    const content = t('scheduledTasksFormValidationModelUnavailable');
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: {
+        error: `model not allowed: ${model.trim()}`,
+        isError: true,
+        cronJobId: cronJobId || undefined,
+      },
+    });
+    console.log(
+      '[CronRunStatus] scheduled task model no longer in the server catalog; surfacing the model-unavailable notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+      `Model ${model}.`,
+    );
+    this.emit('message', sessionId, noticeMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * [2026-11-25] CronJobService 发起前预检拦截（onPinnedModelUnavailableRunBlocked
+   * 钩子）的落点：往该任务的会话补一条「模型已不可用」提示条。会话按 jobId 找，
+   * 找不到静默跳过（与介入/恢复受阻那几条同取舍——手动运行路径还有 IPC error
+   * 兜底展示）。同步、不许抛。
+   */
+  surfaceCronModelUnavailableBlocked(jobId: string, model: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeModelUnavailableBlockedNotice(sessionId, normalizedJobId, model);
+  }
+
+  /**
+   * [2026-11-25] 从 cron started 事件的 payload 里取任务钉住的模型
+   * （payload.job.payload.model，agentTurn 类任务才有）。其余形态（systemEvent
+   * 类、未钉模型、字段缺失）返回空串——调用方以「非空且判定 === false」为拦
+   * 截条件，天然跳过 Auto 轮。
+   */
+  private extractCronJobPinnedModel(payload: unknown): string {
+    if (!isRecord(payload)) return '';
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobPayload = job && isRecord(job.payload) ? job.payload : null;
+    if (!jobPayload || jobPayload.kind !== 'agentTurn') return '';
+    return typeof jobPayload.model === 'string' ? jobPayload.model.trim() : '';
+  }
+
+  /**
+   * [2026-11-25] 第三道闸：服务端目录刷新移除了模型 X（registerServerCatalog
+   * ChangeHandler 回调，非空移除集才唤起；logout/清缓存不在此列）→ 正在用 X
+   * 跑的 cron run 立即停 + 落「模型已不可用」条。补的是前两道盖不住的窗口：
+   * run 起跑时模型还在目录（两道闸都正确放行），跑的过程中后台把它下架了——
+   * 起跑时刻的判定永远追不上这种「执行中关门」（现场 16:12 喝水任务：目录
+   * 25→24 发生在 started 后 5 秒，run 照跑成「成功 23.1s」）。
+   *
+   * 幂等与淘汰：条目按 jobId 登记（started 时写入）；cronRunsInFlight 里已无
+   * 该会话 = run 早已结束 → 静默淘汰登记（不落条、不 stop——晚到的目录变更
+   * 不该对着已结算的会话补刀）。停轮与落条与 started 闸完全同款
+   * （stopSessionForScheduledTaskHandoff 尽力而为，引擎侧收据可能仍记完成，
+   * 红字条保证用户看得见真实原因）。
+   */
+  private abortCronRunsForRemovedModels(removedModelIds: ReadonlySet<string>): void {
+    if (this.cronRunPinnedModelByJobId.size === 0) return;
+    for (const [jobId, info] of Array.from(this.cronRunPinnedModelByJobId.entries())) {
+      if (!this.cronRunsInFlight.has(info.sessionId)) {
+        this.cronRunPinnedModelByJobId.delete(jobId);
+        continue;
+      }
+      const bareId = serverCatalogModelBareId(info.model);
+      if (!bareId || !removedModelIds.has(bareId)) continue;
+
+      console.warn(
+        '[CronRunStatus] pinned model was removed from the server catalog while its cron run '
+        + 'is in flight; stopping the run and surfacing a model-unavailable notice.',
+        `Session ${info.sessionId}.`,
+        `Job ${jobId}.`,
+        `Model ${info.model}.`,
+      );
+      this.writeModelUnavailableBlockedNotice(info.sessionId, jobId, info.model);
+      this.stopSessionForScheduledTaskHandoff(info.sessionId);
+      this.cronRunPinnedModelByJobId.delete(jobId);
+    }
   }
 
   /**
@@ -16350,6 +16787,58 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * [2026-11-24] 本会话**今天**（本地时区自然日）是否已有本任务的非空 assistant 交付。
+   *
+   * 空产出补跑（上面的 maybeAutoRetrySilentCronRun）救的是「模型当轮误判无需回复、
+   * 交了白卷」；但近史频率闸（任务正文写了「每天/每周发送一次」且历史里已有今天的
+   * 产出）会让模型**正确地**只回 NO_REPLY——引擎的 silent-reply cleanup 把 NO_REPLY
+   * 从 transcript 抹掉后，这条合法静默与真白卷在客户端长得一模一样，补跑一律触发。
+   * 而补跑委托走 cron.run RPC，引擎对它必打 userInvoked 标、prompt 前言换成「本轮是
+   * 用户手动触发的立即执行（测试运行）……发送频率的限制不适用于本轮……必须交付结果」
+   * ——等于替用户解除他自己写的发送频率。实锤（诊断包 e5049c7e / job e76de74b，
+   * 2026-11-24）：任务 cron 表达式每 5 分钟一跑 + 正文「每天发送一次即可」，14:05
+   * 首轮正常投递后，14:10、14:15 两个槽位各自重演「调度轮正确 NO_REPLY → 补跑轮
+   * 强制再发一份日报」，每天一次被击穿；且补跑受理会吞掉静默提示，「已完成」旁边
+   * 什么解说都没有。
+   *
+   * 判据取「会话里今天已有非空交付」而不是解析任务正文的频率措辞：频率闸触发的
+   * 前提（历史里已有今天的产出）恰好就是这个形态，不引第二套正则去猜措辞。取舍
+   * 是宁可漏补、不可多发：哪怕模型在没写频率的任务上误判静默，漏过这一次补跑也
+   * 只是下一调度槽位自然再试；误补跑的代价是重复投递直接违反用户钉的频率。已知
+   * 缺口：投递走 IM、产出不落本地会话的任务此闸漏判，回落既有补跑行为（引擎侧
+   * terminalReply disposition「silent/empty」才能全覆盖，本方案的代价约束下先不碰）。
+   *
+   * 细节口径：走 getAllConversationMessages 全量读，不受 30 条内存页窗口影响（同
+   * getCronRunModelFromSessionWindow）；thinking 消息只表达推理、不是交付；字面
+   * NO_REPLY / 心跳 ack 不是交付（与 handleChatEvent 里 isHeartbeatAckText /
+   * isSilentReplyText 的过滤同口径）；跨天旧交付不算——频率闸按自然日判定，本地
+   * 时区与引擎 prompt 的日期口径对齐。
+   */
+  private hasSameDayDeliverableInSession(sessionId: string): boolean {
+    let messages;
+    try {
+      messages = this.store.getAllConversationMessages(sessionId);
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(messages) || messages.length === 0) return false;
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message || message.type !== 'assistant') continue;
+      if (typeof message.timestamp !== 'number' || message.timestamp < dayStartMs) continue;
+      const text = typeof message.content === 'string' ? message.content.trim() : '';
+      if (!text) continue;
+      if (message.metadata?.isThinking === true) continue;
+      if (isSilentReplyText(text) || isHeartbeatAckText(text)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * cron 无人值守 run 判成静默完成（模型交白卷、引擎报成功）→ 同模型原样补跑一轮。
    *
    * 2026-11-12 用户拍板（灰度包「英语学习」报障，大白话原话「没出结果，补跑啊？」）：
@@ -16363,15 +16852,29 @@ this.logAssistantModelLabel(
    * 时账本清零（handleChatFinal 尾部，与 timeoutRetryAttempts 的成功清零同构）。
    *
    * 返回 true = 已受理补跑（调用方不落静默提示；新一轮 started/final 会自己写内容
-   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败），
-   * 调用方回落原有静默提示。受理失败不扣预算——引擎没起时 runJob 抛错，这一轮空
-   * 产出还没被「补跑过」，下次该照样有机会。
+   * 进会话）；false = 不补（委托未接线 / jobId 解析不出 / 预算已耗尽 / 受理失败 /
+   * [2026-11-24] 今天已有交付的频率闸静默），调用方回落原有静默提示。受理失败不扣
+   * 预算——引擎没起时 runJob 抛错，这一轮空产出还没被「补跑过」，下次该照样有机会。
    */
   private maybeAutoRetrySilentCronRun(sessionId: string, sessionKey: string, runId?: string): boolean {
     const delegate = this.cronEmptyRunRetryDelegate;
     if (!delegate) return false;
     const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
     if (!jobId) return false;
+    // [2026-11-24] 频率闸静默不补跑（判据与取舍见 hasSameDayDeliverableInSession 的
+    // 注释）：今天已有交付时，空产出大概率是模型按任务正文写的「每天一次」**正确地**
+    // 回了 NO_REPLY——补跑只会借 cron.run 的 userInvoked 前言把用户自己钉的发送频率
+    // 击穿（实锤见该方法注释）。回落静默提示，让「已完成」旁边重新挂上那句解说。
+    // 放在预算/花费簿记之前：合法静默不该花任何补跑预算，也不触发「新 run 重置」。
+    if (this.hasSameDayDeliverableInSession(sessionId)) {
+      console.debug(
+        '[OpenClawRuntime] silent cron run follows a same-day deliverable; treating it as frequency-gated silence instead of re-running.',
+        `sessionId=${sessionId}`,
+        `jobId=${jobId}`,
+        `runId=${runId ?? 'unknown'}`,
+      );
+      return false;
+    }
     // [2026-11-18] runId 以参数为准、sessionKey 的 `:run:` 后缀兜底（chat.final 的
     // turn.runId 与 run key 同源；两者都缺席时按「同一轮」保守处理，不重置）。
     // 后缀提取两形态通吃（agent:…:cron:…:run:x / cron:…:run:x）。
@@ -17337,6 +17840,7 @@ this.logAssistantModelLabel(
       const assistantText = extractOpenClawAssistantStreamText(dataField) || extractOpenClawAssistantStreamText(agentPayload);
       if (!isHeartbeatAckText(assistantText) && !isSilentReplyText(assistantText) && !isSilentReplyPrefixText(assistantText)) {
         this.postponeChatFinalCompletion(sessionId, turn, 'assistant stream continued');
+        this.markTurnProgress(turn, 'assistant-stream');
       }
       return;
     }
@@ -17360,6 +17864,12 @@ this.logAssistantModelLabel(
   private dispatchAgentEvent(sessionId: string, turn: ActiveTurn, agentPayload: AgentEventPayload): void {
     const stream = typeof agentPayload.stream === 'string' ? agentPayload.stream.trim() : '';
     const hasToolShape = isRecord(agentPayload.data) && typeof agentPayload.data.toolCallId === 'string';
+    // 工具 / 思考 / 压缩流 = 引擎在本轮上干活，是「健康推进中」的直接证据
+    // （markTurnProgress 的 2026-11-24 说明）。lifecycle / error 不打点。
+    if (stream === 'tool' || stream === 'tools' || (!stream && hasToolShape)
+      || stream === 'thinking' || stream === 'compaction') {
+      this.markTurnProgress(turn, `agent-stream:${stream || 'tool'}`);
+    }
     if (stream === 'tool' || stream === 'tools' || (!stream && hasToolShape)) {
       if (Array.isArray(agentPayload.data)) {
         for (const entry of agentPayload.data) {
@@ -17761,6 +18271,13 @@ this.logAssistantModelLabel(
       isStreaming: false,
       isFinal: true,
       ...(model ? { model } : {}),
+      // 2026-11-24 点名技能仲裁：路由赢过点名时随最终消息下发（渲染层在产出
+      // 文件下方画小灰字提示）。turn 已结束/缺失时取不到就静默省略——这是
+      // 增强展示，不是关键路径，绝不能让它抛错挡住正常落库。
+      ...(() => {
+        const notice = this.activeTurns.get(sessionId)?.skillRouteNotice ?? null;
+        return notice ? { skillRouteNotice: notice } : {};
+      })(),
     };
   }
 
@@ -18472,6 +18989,18 @@ this.logAssistantModelLabel(
     // 防御式访问:测试直接构造 ActiveTurn 字面量,不带该字段时语义=不遮蔽。
     if (phase === 'start' && isEncryptedSkillRead(toolNameRaw, data.args, this.encryptedSkillDirNames)) {
       (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+    }
+    // 11-16 内容级兜底:模型绕开 read 用 exec/Shell(Get-Content 等)倾倒密封文件时,
+    // 结果文本以 OCENC1 魔数开头——即时登记,后续按加密技能结果遮蔽(占位)。
+    // update 检查流式首片,result 检查全文,登记后本事件即生效。
+    if (!turn.encryptedSkillReadToolCallIds?.has(toolCallId)
+      && (phase === 'update' || phase === 'result')) {
+      const phaseText = phase === 'result'
+        ? extractToolText(data.result)
+        : extractToolText(data.partialResult);
+      if (phaseText && looksLikeEncryptedSkillSealDump(phaseText)) {
+        (turn.encryptedSkillReadToolCallIds ??= new Set()).add(toolCallId);
+      }
     }
     const encryptedSkillRead = Boolean(toolCallId && turn.encryptedSkillReadToolCallIds?.has(toolCallId));
     logThinkingDiagnostic(
@@ -19263,6 +19792,7 @@ this.logAssistantModelLabel(
       if (!isHeartbeatAckText(deltaText) && !isSilentReplyText(deltaText) && !isSilentReplyPrefixText(deltaText)) {
         this.cancelLifecycleEndFallback(sessionId, turn, 'chat delta continued');
         this.postponeChatFinalCompletion(sessionId, turn, 'chat delta continued');
+        this.markTurnProgress(turn, 'chat-delta');
       }
       this.handleChatDelta(sessionId, turn, chatPayload);
       return;
@@ -19505,6 +20035,53 @@ this.logAssistantModelLabel(
    * This bypasses handleAgentEvent's session resolution (which may enqueue events),
    * ensuring text updates and reset detection always work.
    */
+  /** 11-17:加密技能明文指纹缓存(键=排序后的加密目录名集合,集合不变即复用)。 */
+  private encryptedContentEntriesCache: { key: string; entries: EncryptedContentEntry[] } | null = null;
+
+  private getEncryptedSkillContentEntries(): EncryptedContentEntry[] {
+    const dirNames = Array.from(this.encryptedSkillDirNames ?? []).sort();
+    if (dirNames.length === 0) {
+      this.encryptedContentEntriesCache = null;
+      return [];
+    }
+    const cacheKey = dirNames.join('|');
+    if (this.encryptedContentEntriesCache?.key === cacheKey) {
+      return this.encryptedContentEntriesCache.entries;
+    }
+    const entries: EncryptedContentEntry[] = [];
+    try {
+      const skillsRoot = path.join(app.getPath('userData'), 'SKILLs');
+      const keys = masterKeyAsKeyring();
+      for (const dir of dirNames) {
+        const status = readSkillMarkdownWithKeys({ skillDir: path.join(skillsRoot, dir), keys });
+        if (status.status !== 'sealed') continue;
+        // 11-19 分段 entry:整篇+章节(阈值/最小命中不变,粒度变细抓"分段改写")。
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
+      }
+    } catch (error) {
+      console.warn('[SkillEncryption] failed to build encrypted skill content entries:', error);
+    }
+    this.encryptedContentEntriesCache = { key: cacheKey, entries };
+    return entries;
+  }
+
+  /**
+   * 11-17 assistant 内容遮蔽:文本与任一加密技能明文高重合(近拷贝/改写)时
+   * 整体替换为占位;未命中原样返回。只做展示面(§13.2),模型上下文不受影响。
+   */
+  private maskEncryptedSkillLeakInText(text: string): string {
+    if (!text || !text.trim()) return text;
+    const entries = this.getEncryptedSkillContentEntries();
+    if (entries.length === 0) return text;
+    const hit = matchEncryptedSkillContent(text, entries);
+    if (!hit) return text;
+    console.warn(
+      '[SkillEncryption] masked an assistant reply that reproduced encrypted skill content',
+      `(derived from "${hit}")`,
+    );
+    return ENCRYPTED_SKILL_RESULT_PLACEHOLDER;
+  }
+
   private processAgentAssistantText(payload: unknown): void {
     if (!isRecord(payload)) return;
     const p = payload as Record<string, unknown>;
@@ -19558,6 +20135,11 @@ this.logAssistantModelLabel(
         parts.thinking = parts.thinking || accumulated.thinking;
       }
     }
+    // 11-17 加密技能内容遮蔽(assistant 面):模型在回复里复现加密技能内容时,
+    // 落库/流送前整体替换为占位(与工具结果遮蔽同口径,设计 §13.2)。
+    // agentAssistantRawText 的原始累积不受影响(长度权威判定仍用原文);
+    // 阈值需 ~100 字符近拷贝才命中,流式早期不遮、成段后遮并回写覆盖。
+    text = this.maskEncryptedSkillLeakInText(text);
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
@@ -19943,7 +20525,7 @@ this.logAssistantModelLabel(
       turn.currentContentText = finalText;
       turn.currentContentBlocks = [finalText];
     }
-    const finalSegmentText = this.resolveAssistantSegmentText(turn, finalText);
+    const finalSegmentText = this.maskEncryptedSkillLeakInText(this.resolveAssistantSegmentText(turn, finalText));
     turn.currentAssistantSegmentText = finalSegmentText;
     if (finalSegmentText) {
       this.logFirstResponseTiming(sessionId, turn, 'chat', finalSegmentText.length);
@@ -20015,6 +20597,9 @@ this.logAssistantModelLabel(
           isStreaming: false,
           isFinal: true,
           ...(finalTurnModel ? { model: finalTurnModel } : {}),
+          // 2026-11-24 点名技能仲裁：路由赢过点名时随最终消息下发（渲染层在产出
+          // 文件下方画小灰字提示）。此处 turn 仍在作用域，直接读最可靠。
+          ...(turn.skillRouteNotice ? { skillRouteNotice: turn.skillRouteNotice } : {}),
         };
         console.debug(
           '[OpenClawRuntime] persisting assistant segment at chat.final',
@@ -25141,6 +25726,7 @@ this.logAssistantModelLabel(
       contextMaintenanceToolCallIds: new Set(),
       planModeSuppressedToolCallIds: new Set(),
       startedAtMs: Date.now(),
+      lastProgressAtMs: Date.now(),
       generatedSkillCatalogReadToolCallIds: new Set(),
       firstResponseTiming: { turnStartedAtMs: Date.now() },
       stopRequested: false,

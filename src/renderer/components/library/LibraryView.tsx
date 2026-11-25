@@ -73,6 +73,7 @@ import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import ShareUploadIcon from '../icons/ShareUploadIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
+import LibraryKnowledgeView from './knowledge/LibraryKnowledgeView';
 import { LIBRARY_ACTION_MENU_WIDTH_PX } from './libraryActionMenuPresentation';
 import {
   canShareLibraryArtifact,
@@ -205,6 +206,7 @@ const CATEGORY_FILTERS = [
 const SOURCE_FILTERS = [
   LibrarySourceFilter.Local,
   LibrarySourceFilter.Cloud,
+  LibrarySourceFilter.Knowledge,
 ] as const;
 
 const getLocalLibraryError = (code?: LibraryErrorCode, fallback?: string): string => {
@@ -464,6 +466,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
   const wantsLocalGrid = wantsLocal && viewMode === LibraryViewMode.Grid;
   const wantsLocalList = wantsLocal && !wantsLocalGrid;
   const wantsCloud = source === LibrarySourceFilter.Cloud;
+  const wantsKnowledge = source === LibrarySourceFilter.Knowledge;
   const hasActiveLocalFilter = category !== LibraryCategory.All
     || keyword.length > 0
     || favoritesOnly;
@@ -1548,7 +1551,9 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
         aria-busy={loadingFeedback.ariaBusy}
         className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]"
       >
-          {wantsCloud ? (
+          {wantsKnowledge ? (
+            <LibraryKnowledgeView />
+          ) : wantsCloud ? (
             <LibraryCloudView
               data={visibleCloudData}
               loadingFeedback={loadingFeedback}

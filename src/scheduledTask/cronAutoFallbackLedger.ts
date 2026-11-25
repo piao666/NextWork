@@ -13,6 +13,10 @@ import type BetterSqlite3 from 'better-sqlite3';
  *     还是原模型 1-2-3 重新数起）；
  *   - 连续失败到 6 次：把任务开关拨到关闭（enabled=false，任务本体/配置/历史
  *     保留，用户可手动重开），并恢复原模型、清台账。
+ *   - [2026-11-24] 成功后恢复前先预检原模型是否仍在引擎 allowlist：已不在
+ *    （模型下架/渠道清退）就不恢复——否则「切 Auto → 成功 → 恢复 → 秒拒」
+ *     无限循环（现场 job 5ae2d03a：15 分钟转 4 圈）。任务留在 Auto 继续跑，
+ *     台账打 restoreBlockedNotifiedAtMs 标记并往会话补一次「请重新选模型」。
  *
  * 台账存在的唯一理由：**「Auto 只是切换机制，不是显示形态」**。Auto 期间引擎侧
  * payload.model 是空的，而界面上（任务详情/编辑表单）模型名要「原来叫什么还是
@@ -33,6 +37,13 @@ export interface CronAutoFallbackLedgerEntry {
   originalModel: string;
   /** 进入 Auto 兜底的时刻（epoch 毫秒），只作诊断痕迹。 */
   engagedAtMs: number;
+  /**
+   * [2026-11-24] 恢复受阻：原模型已不在引擎 allowlist，成功后**不恢复**，
+   * 任务留在 Auto 继续跑。该时刻记的是「已往会话里补过一次『请重新选模型』
+   * 提示」——之后每轮成功都会再撞预检，有这个标记就不再重复提示。模型回到
+   * allowlist（或用户改模型，updateJob 清台账）后该标记随整条记录消亡。
+   */
+  restoreBlockedNotifiedAtMs?: number;
 }
 
 export function autoFallbackKey(jobId: string): string {
@@ -70,6 +81,10 @@ export function readAutoFallbackLedger(
       jobId: parsed.jobId,
       originalModel: parsed.originalModel,
       engagedAtMs: typeof parsed.engagedAtMs === 'number' ? parsed.engagedAtMs : 0,
+      restoreBlockedNotifiedAtMs:
+        typeof parsed.restoreBlockedNotifiedAtMs === 'number'
+          ? parsed.restoreBlockedNotifiedAtMs
+          : undefined,
     };
   } catch {
     // 损坏行按「无记录」处理：台账是显示回填+恢复依据，宁可缺也别炸列表读路径。
@@ -80,4 +95,22 @@ export function readAutoFallbackLedger(
 /** 清掉一个 job 的 Auto 兜底记录（成功恢复 / 6 连败关闭 / 用户接管模型）。 */
 export function clearAutoFallbackLedger(db: BetterSqlite3.Database, jobId: string): void {
   db.prepare('DELETE FROM kv WHERE key = ?').run(autoFallbackKey(jobId));
+}
+
+/**
+ * [2026-11-24] 打「恢复受阻已提示」标记（见 CronAutoFallbackLedgerEntry 的字段注释）。
+ * 读-改-写整条记录；没有记录/已有标记 = 无事可做（幂等）。
+ */
+export function markAutoFallbackRestoreBlocked(
+  db: BetterSqlite3.Database,
+  jobId: string,
+): CronAutoFallbackLedgerEntry | null {
+  const entry = readAutoFallbackLedger(db, jobId);
+  if (!entry || entry.restoreBlockedNotifiedAtMs) return entry;
+  const next: CronAutoFallbackLedgerEntry = {
+    ...entry,
+    restoreBlockedNotifiedAtMs: Date.now(),
+  };
+  writeAutoFallbackLedger(db, next);
+  return next;
 }

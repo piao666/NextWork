@@ -177,6 +177,18 @@ export function addTextBox(doc: Document, tree: Element, box: { x: number; y: nu
   return String(id);
 }
 
+/** Give a truly blank slide one editable target without changing non-empty layouts. */
+export function addTextBoxToEmptySlide(
+  pkg: SlidesPackage,
+  slidePart: string,
+  box: { x: number; y: number; w: number; h: number },
+  name = 'TextBox',
+): string | undefined {
+  if (shapesIn(slideTree(pkg.xml(slidePart))).length) return undefined;
+  const doc = pkg.edit(slidePart);
+  return addTextBox(doc, slideTree(doc), box, '', {}, undefined, name);
+}
+
 /** A shape's text as ppt_read and "Add to chat" give it: paragraphs by line, table cells by tab. */
 export function shapeText(shape: Element): string {
   const table = tableOf(shape);

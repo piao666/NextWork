@@ -448,7 +448,7 @@ function resolveCronSessionVisibility(
   };
 }
 
-function cronJobIsVisible(
+export function cronJobIsVisible(
   job: CronJob,
   visibility: CronSessionVisibility | undefined,
   defaultAgentId: string | undefined,
@@ -460,6 +460,17 @@ function cronJobIsVisible(
     job.owner?.sessionKey ??
     resolveCronSessionTargetSessionKey(job.sessionTarget) ??
     job.sessionKey;
+  if (!sessionKey) {
+    // 1124 口径分裂治本：UI 任务面板（operator 通道）建的 agentTurn 任务落
+    // sessionTarget "isolated"、无 owner、无 sessionKey——本闸拿不到任何
+    // session 引用时一律判不可见，导致聊天 agent 的 automations 列表永远
+    // 看不到用户在界面建的任务（「查询我的定时任务」口径与面板对不上、
+    // 按名改造重出同名新任务）。ownerless 任务没有会话/人绑定可言，发现
+    // 与变更的人/账号/agent 边界由 cronJobMatchesCallerScope 把关（list/
+    // get/update/remove 每条腿都叠了那道闸）。有 owner 但解析不出 session
+    // 引用的任务维持原判不可见（有归属约束，不在此放宽）。
+    return !job.owner;
+  }
   return Boolean(
     sessionKey && visibility(sessionKey, job.owner?.agentId ?? job.agentId ?? defaultAgentId),
   );

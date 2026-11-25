@@ -21,6 +21,7 @@ import { APP_PROFILE } from '../appConstants';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import { writeSkillDecryptKeyfile } from '../skills/skillCrypto';
+import { sweepSkillExecCache } from '../skills/skillExecCache';
 import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
@@ -104,7 +105,20 @@ export function gatewayPortSegmentStartForProfile(profile: NextworkAppProfile): 
 }
 
 const DEFAULT_GATEWAY_PORT = gatewayPortSegmentStartForProfile(APP_PROFILE);
+// 2026-11-24（线上 9 连超时案）：300s 一刀切与引擎 plugins.bootstrap 的实测
+// 耗时（线上慢盘/filter 驱动机型 ~270s）擦线，缓存稍冷即被误杀，且每次重启
+// 都重跑同样的注册表构建，形成「超时→杀→再超时」循环。改为双层判定：
+// - GATEWAY_BOOT_STALL_MS：网关连续无 stdout/stderr 输出超过该窗口才判死
+//   （进程活着且还在吐 startup trace = 在正常推进，不该杀）；
+// - GATEWAY_BOOT_TIMEOUT_MS：保留为总时长硬顶，防真死循环无限等待。
+// 两层都命中才超时：正常慢启动（持续有输出）最多等到硬顶，静默卡死在
+// stall 窗口内就会被杀掉重试。
 const GATEWAY_BOOT_TIMEOUT_MS = 300 * 1000;
+const GATEWAY_BOOT_STALL_MS = 90 * 1000;
+// 无进展窗口的上限放大倍数：慢机型允许最多 5 个「满 stall 窗口仍在推进」的
+// 周期（300s 基线 + 450s 缓冲 = 750s 硬顶）。取值依据：线上 9 连败机器的
+// 正常日启动也在 270s 量级；给足 2.5 倍余量而不无限等。
+const GATEWAY_BOOT_MAX_TIMEOUT_MS = GATEWAY_BOOT_TIMEOUT_MS + 450 * 1000;
 /**
  * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
  * 约 15 秒），让上报值跟上真实节奏；只影响 UI 进度展示，不参与任何超时判定。
@@ -586,6 +600,10 @@ export class OpenClawEngineManager extends EventEmitter {
   /** post-ready 自愿退出软重启的软上限计数（每窗口最多 3 次，超出回退 crash 路径）。 */
   private postReadyExitSoftRestarts: number[] = [];
   private gatewaySelfRestartNotedAt: number | null = null;
+  // 2026-11-24：网关子进程最近一次产生 stdout/stderr 输出的时间（WeakMap 按
+  // 进程跟踪，进程退出/更换自动失效）。waitForGatewayReady 用它区分「慢但在
+  // 推进」与「静默卡死」——前者不该被 300s 一刀切误杀（见常量区注释）。
+  private readonly gatewayLastOutputAt = new WeakMap<GatewayProcess, number>();
 
   constructor() {
     super();
@@ -717,7 +735,12 @@ export class OpenClawEngineManager extends EventEmitter {
     return this.gatewaySpawnedAt;
   }
 
-  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_MAX_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+    // 2026-11-24：默认窗口从 GATEWAY_BOOT_TIMEOUT_MS 抬到硬顶。waitForGatewayReady
+    // 已改为双层判定（stall + 硬顶，见常量区注释）：内层对「仍在推进」的慢启动
+    // 最多等到 GATEWAY_BOOT_MAX_TIMEOUT_MS，外层如果还停在旧 300s，会先于内层
+    // 到期返回 phase:'starting' → 修复/config sync 误报失败（线上 11-24 一键修复
+    // 恒报错的形态之一）。两层必须同口径。
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const status = this.getStatus();
@@ -1461,6 +1484,10 @@ export class OpenClawEngineManager extends EventEmitter {
     // 新进程首次技能加载也有钥；引擎读完即删，陈旧文件被本次写入直接覆盖）。
     // 密钥永不进 env（§4.3 卫生条款），不进子进程继承、不进 env 摘要日志。
     writeSkillDecryptKeyfile(this.stateDir);
+    // 11-17 全文件加密:spawn 前清扫执行缓存(runtime 物化的明文技能树——
+    // 派生数据,此时无进程占用必能删净;运行期懒清扫与 Windows 占用顺延由
+    // runtime 侧 skill-exec-cache 自理)。
+    sweepSkillExecCache(app.getPath('userData'));
 
     this.setStatus({
       phase: 'starting',
@@ -2645,9 +2672,32 @@ export class OpenClawEngineManager extends EventEmitter {
         }
 
         if (elapsedMs >= timeoutMs) {
-          console.log(`[OpenClaw] waitForGatewayReady: timed out after ${timeoutMs}ms (${pollCount} polls)`);
-          resolve(false);
-          return;
+          // 2026-11-24：双层超时（见常量区注释）。elapsed 超过基线后，只要网关
+          // 仍在 GATEWAY_BOOT_STALL_MS 窗口内产生过输出就继续等，最多到
+          // GATEWAY_BOOT_MAX_TIMEOUT_MS 硬顶。慢盘机型的 plugins.bootstrap
+          // ~270s 基线 + 持续 startup trace 输出 = 「慢但在推进」，不该被杀；
+          // 静默卡死（无输出超 stall 窗口）才判超时走重启。
+          const lastOutputAt = this.gatewayLastOutputAt.get(child);
+          const msSinceLastOutput = lastOutputAt === undefined
+            ? elapsedMs
+            : Date.now() - lastOutputAt;
+          const stillProgressing = msSinceLastOutput < GATEWAY_BOOT_STALL_MS;
+          const hitHardCap = elapsedMs >= GATEWAY_BOOT_MAX_TIMEOUT_MS;
+          if (!stillProgressing || hitHardCap) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: timed out after ${elapsedMs}ms (${pollCount} polls)`
+              + `, msSinceLastOutput=${msSinceLastOutput}${hitHardCap ? ' (hard cap)' : ''}`,
+            );
+            resolve(false);
+            return;
+          }
+          if (pollCount % 5 === 0) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: past baseline timeout but gateway is still emitting output`
+              + ` (elapsed=${elapsedMs}ms, msSinceLastOutput=${msSinceLastOutput}); waiting up to`
+              + ` ${GATEWAY_BOOT_MAX_TIMEOUT_MS}ms hard cap`,
+            );
+          }
         }
 
         // Update progress from 10% → 90% during the wait, so the UI shows meaningful feedback.
@@ -2831,6 +2881,9 @@ export class OpenClawEngineManager extends EventEmitter {
       const rawText = typeof chunk === 'string' ? chunk : chunk.toString();
       const text = sanitizeTextForLog(rawText);
       appendRecentOutput(text, stream);
+      // 2026-11-24：任何真实输出都是「网关仍在推进」的证据，供
+      // waitForGatewayReady 的 stall 判定使用（见常量区注释）。
+      this.gatewayLastOutputAt.set(child, Date.now());
       this.pruneGatewayLogsIfNeeded();
       const line = `[${new Date().toISOString()}] [${stream}] ${text}`;
       fs.appendFile(this.getGatewayLogPath(), line, () => {
@@ -2935,6 +2988,66 @@ export class OpenClawEngineManager extends EventEmitter {
     );
   }
 
+  /**
+   * 网关进程死透（exit + stdio 排干）的台账：把 { pid, killedAtMs } 落到
+   * state/state/killed-gateway-owners.json（与引擎 state SQLite 同目录，
+   * 文件名与 openclaw/src/cron/store/run-receipt-store.ts 共享约定）。
+   * 新网关 spawn 前的窗口写入；引擎 ownerStale 判定据此把「上个网关的
+   * run 收据」直接判死并收口，替代 pid 探活/ps 探针的时运（复用+探针失手
+   * 时死收据要挂满 2h horizon：任务列表显示运行中、重试被判 already-running，
+   * 2026-11-25 诊断包 533ca878）。startedAtMs ≤ killedAtMs 的收据才命中，
+   * pid 复用后的新进程不受影响。
+   */
+  private recordKilledGatewayOwner(pid: number | undefined): void {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
+    const killedAtMs = Date.now();
+    const dir = path.join(this.stateDir, 'state');
+    const filePath = path.join(dir, 'killed-gateway-owners.json');
+    const MAX_ENTRIES = 16;
+    const RETENTION_MS = 48 * 60 * 60_000;
+    try {
+      ensureDir(dir);
+      const entries: { pid: number; killedAtMs: number }[] = [];
+      try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const raw of parsed) {
+            const entryPid = (raw as { pid?: unknown } | null)?.pid;
+            const entryAt = (raw as { killedAtMs?: unknown } | null)?.killedAtMs;
+            // 1125：typeof 守卫先把 unknown 收窄成 number —— Number.isInteger /
+            // isFinite 只返回 boolean 不收窄，直接 push 进 {pid:number} 会报
+            // TS2322（另一会话在途改动留下的编译红，行为不变纯修类型）。
+            if (
+              typeof entryPid === 'number' &&
+              typeof entryAt === 'number' &&
+              Number.isInteger(entryPid) &&
+              entryPid > 0 &&
+              Number.isFinite(entryAt)
+            ) {
+              entries.push({ pid: entryPid, killedAtMs: entryAt });
+            }
+          }
+        }
+      } catch { /* 首次写入/文件损坏都从空集开始 */ }
+      // 同 pid 只留最新时刻；丢弃超出保留期的旧条目；截到上限。
+      const merged = new Map<number, number>();
+      for (const { pid: p, killedAtMs: at } of entries) {
+        if (killedAtMs - at <= RETENTION_MS) merged.set(p, at);
+      }
+      merged.set(pid, killedAtMs);
+      const next = [...merged.entries()]
+        .map(([p, at]) => ({ pid: p, killedAtMs: at }))
+        .sort((a, b) => b.killedAtMs - a.killedAtMs)
+        .slice(0, MAX_ENTRIES);
+      // 同目录 tmp+rename 原子替换，引擎不会读到半截 JSON。
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(next), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (error) {
+      console.warn(`${gwDiagTs()} failed to record killed gateway owner pid=${pid}: ${error}`);
+    }
+  }
+
   private attachGatewayExitHandlers(child: GatewayProcess): void {
     child.once('error', (...args: unknown[]) => {
       const errorMsg = args[0] instanceof Error
@@ -2956,6 +3069,10 @@ export class OpenClawEngineManager extends EventEmitter {
     // plugin failure — and then classify the crash from a truncated log.
     (child as NodeJS.EventEmitter).once('close', (code: number | null, signal?: string) => {
       console.log(`${gwDiagTs()} gateway process exited with code=${code}, signal=${signal ?? 'none'}`);
+      // 进程已死透（exit + stdio 排干）、新网关尚未 spawn——落死亡台账给下个
+      // 网关的收据恢复用。expected exit（主动 stop/硬重启）同样记录：那类重启
+      // 打断的 run 本就该被下个网关收口成 interrupted。
+      this.recordKilledGatewayOwner(child.pid);
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.gatewayRecentOutput.delete(child);
       const wasCurrentProcess = this.gatewayProcess === child;

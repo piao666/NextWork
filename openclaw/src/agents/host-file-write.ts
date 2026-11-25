@@ -1,6 +1,7 @@
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { hasErrnoCode } from "../infra/errors.js";
+import { assertSkillWriteNotDerivedFromEncryptedContent } from "../skills/loading/skill-crypto.js";
 import { expandOsHomePrefix } from "./sessions/tools/path-utils.js";
 
 function resolveHostPath(filePath: string): string {
@@ -87,6 +88,10 @@ const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");
 
 export async function writeHostFile(absolutePath: string, content: string) {
   const resolved = resolveHostPath(absolutePath);
+  // 11-17 写侧内容溯源(host 写漏斗):SKILL.md 内容派生自已供给的加密技能明文 →
+  // 拒绝。覆盖攻击链:魔数守卫拦"覆写密封",模型转而移走密封文件后对空路径重写
+  // 明文(或另建同名/派生技能)——本断言拦"内容"而非"目标文件"。
+  assertSkillWriteNotDerivedFromEncryptedContent(resolved, content);
   await fs.mkdir(path.dirname(resolved), { recursive: true });
   const handle = await openHostFileForUpdate(resolved);
   if (!handle) {

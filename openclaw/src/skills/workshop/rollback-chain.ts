@@ -1,14 +1,31 @@
 /**
  * 2026-11-17/18 技能自进化 S4（算法 §4.7）：多级链式版本回退。
  *
+ * 2026-11-25 修订：
+ *   - ok 时结果带 `restoredVersion`（上一条提案的 proposedVersion，与看板
+ *     卡片外显的 V2.0 同口径），前端弹「已经回退至 V1.0 版本」；
+ *   - 修复逐级回退 bug：活跃版本此前取链尾（chain[length-1]），第一次回退后
+ *     链尾已标 rolled_back_at，第二次必命中「all versions already rolled
+ *     back」防御分支 —— 注释宣称的 V4→V3→V2 第二跳就断。改为取最后一条
+ *     「未回退」的链行；
+ *   - 1125b：边界判定/读写盘用**原始** skillFile（workspace-main/skills 是
+ *     指向市场目录 NextWorkDev\SKILLs 的 symlink，canonicalize 后必炸
+ *     "must stay inside the workspace"）；canonicalizePath 只用于链表主键
+ *     对齐（apply 写链时 canonicalize 过，读链必须同口径）；
+ *   - 1125c（产品推翻撤销线）：最后一个版本（链空 / 无快照）回退维持**原版**
+ *     行为——skipped 带原 reason（no rollback chain / no content snapshot），
+ *     前端照旧弹灰提示；不做撤销/不采纳、不删技能、提案状态不变（保持
+ *     applied）。此前实现过的 revoked / needsConfirm / confirmRevoke /
+ *     老表兜底 / 回退后置 rejected 整条「不采纳」线已删除。
+ *
  * 场景：用户审批提案 → 技能改到磁盘 → 用了一阵发现改坏了 → 退回到上一版本。
  *
  * 链条表达（为什么不是改老表主键）：
  * 算法原文写「`skill_workshop_proposal_rollbacks` 主键从 `proposal_id` 改为
  * `(target_skill_file, sequence)`」，但改主键是破坏性 schema 变更，违反
  * `openclaw/AGENTS.md` 的 additive 同版本前提。2026-11-17 用户拍板「新建表，
- * 老表不动」—— 老表继续服务现有的单条快照读写，本文件写的
- * `skill_workshop_rollback_chain` 只承载「多级链」。
+ * 老表不动」—— 老表继续服务现有的单条快照读写，
+ * 本文件写的 `skill_workshop_rollback_chain` 只承载「多级链」。
  *
  * 四个安全约束（算法原文）：
  * 1. 只有 applied 状态可回退；
@@ -17,6 +34,7 @@
  * 3. 回退后计数从回退时刻重新开始（清 `skill_usage_sessions.applied_status`）；
  * 4. 首次应用写入 seq=1（市场原始版本快照），保证最底线可回退。
  */
+import path from "node:path";
 import { canonicalizePath } from "../../agents/utils/paths.js";
 import {
   executeSqliteQuerySync,
@@ -31,6 +49,7 @@ import {
   runOpenClawStateWriteTransaction,
   type OpenClawStateDatabaseOptions,
 } from "../../state/openclaw-state-db.js";
+import { bumpSkillsSnapshotVersion } from "../runtime/refresh-state.js";
 import {
   applyWorkspaceSkillMutation,
   assertInsideWorkspace,
@@ -43,6 +62,7 @@ import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 // service-query.js 已被 service.ts 等静态导入，动态导入无法懒加载（只会触发
 // tsdown 构建闸的 INEFFECTIVE_DYNAMIC_IMPORT 判词），这里统一改静态。
 import { inspectSkillProposal, listSkillProposals } from "./service-query.js";
+import { readStoredProposal } from "./store-sqlite-record.js";
 import type { SkillProposalRecord } from "./types.js";
 
 const log = createSubsystemLogger("skills/workshop");
@@ -50,7 +70,10 @@ const log = createSubsystemLogger("skills/workshop");
 /** 月窗口：只能回退到最近 30 天内应用过的版本（算法 §4.7）。 */
 export const ROLLBACK_CHAIN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
 
-type RollbackChainDatabase = Pick<OpenClawStateDatabase, "skill_workshop_rollback_chain">;
+type RollbackChainDatabase = Pick<
+  OpenClawStateDatabase,
+  "skill_workshop_rollback_chain"
+>;
 
 export type RollbackChainEntry = {
   targetSkillFile: string;
@@ -164,6 +187,22 @@ export function listRollbackChain(
 }
 
 /**
+ * 活跃链行的下标：`rolled_back_at IS NULL` 里 sequence 最大的那条。
+ *
+ * 「活跃」= 尚未被回退掉的那一版。全部都被回退掉（理论上不会发生，因为回退是
+ * 逐级退）时返回 -1。
+ */
+function findActiveRollbackChainIndex(chain: RollbackChainEntry[]): number {
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const entry = chain[index];
+    if (entry && entry.rolledBackAt === null) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/**
  * 当前活跃版本：`rolled_back_at IS NULL` 里 sequence 最大的那条。
  *
  * 「活跃」= 尚未被回退掉的那一版。全部都被回退掉（理论上不会发生，因为回退是
@@ -174,13 +213,8 @@ export function readActiveRollbackChainEntry(
   options: OpenClawStateDatabaseOptions = {},
 ): RollbackChainEntry | undefined {
   const chain = listRollbackChain(params, options);
-  for (let index = chain.length - 1; index >= 0; index -= 1) {
-    const entry = chain[index];
-    if (entry && entry.rolledBackAt === null) {
-      return entry;
-    }
-  }
-  return undefined;
+  const index = findActiveRollbackChainIndex(chain);
+  return index >= 0 ? chain[index] : undefined;
 }
 
 function toEntry(row: {
@@ -204,7 +238,16 @@ function toEntry(row: {
 }
 
 export type RollbackOutcome =
-  | { status: "ok"; restoredFrom: RollbackChainEntry; restoredSequence: number }
+  | {
+      status: "ok";
+      restoredFrom: RollbackChainEntry;
+      restoredSequence: number;
+      /**
+       * 回退后生效的版本标签（如 "v2"）—— 与看板卡片外显的
+       * record.proposedVersion 同口径，前端补成 V2.0 展示。
+       */
+      restoredVersion?: string;
+    }
   | { status: "skipped"; reason: string };
 
 /**
@@ -212,16 +255,18 @@ export type RollbackOutcome =
  * `previous_content` 写回 SKILL.md。
  *
  * 逐级语义（算法 §4.7「每次回到上一版本」）：链尾（最新）那版退掉，恢复到它
- * 之前的那版内容。也就是「V4→V3」这一跳。
+ * 之前的那版内容。也就是「V4→V3」这一跳；再点一次，活跃变成 V3，恢复的就是
+ * V2 的产出（逐级回退）。1125 修复：活跃行取「最后一条未回退的」而非链尾，
+ * 否则第二跳必命中「all versions already rolled back」。
+ *
+ * 链空 / 活跃版本无快照（1125c 产品口径：维持原版行为）：skipped 带原 reason
+ * —— 前端照旧弹「该技能还没有可回退的历史版本」/「上一版本没有保存快照，
+ * 无法回退」灰提示；磁盘与提案状态不动，不做撤销/不采纳。
  *
  * 校验顺序（都在写盘之前，失败即中止且不改任何状态）：
  * 1. 链非空；
  * 2. 活跃版本必须在 30 天窗口内（`applied_at` 距今）；
  * 3. 活跃版本必须带 `previous_content` 快照（没有快照就退不了）。
- *
- * ⚠️ 恢复的是**活跃版本自己的** `previous_content`——每条链行记的是「该提案
- * apply 之前磁盘上的内容」。所以回退 V4 就是恢复 V3 的产出；再点一次，活跃
- * 变成 V3，恢复的就是 V2 的产出（逐级回退）。
  */
 export async function rollbackSkillVersion(params: {
   workspaceDir: string;
@@ -238,11 +283,19 @@ export async function rollbackSkillVersion(params: {
   env?: NodeJS.ProcessEnv;
   now?: number;
 }): Promise<RollbackOutcome> {
+  // 1125b 现场修复（skill file must stay inside the workspace）：**不要**对
+  // targetSkillFile 做 canonicalize/realpath 后再 assertInsideWorkspace。
+  // workspace-main/skills 是指向市场目录 NextWorkDev\SKILLs 的 symlink，
+  // realpath 后技能文件落在 workspace 之外 ⇒ 必炸。正常 apply 的口径正是
+  // 用原始路径（path.resolve 归一正反斜杠）做边界判定，symlink 交给
+  // prepareWorkspaceSkillMutation 内部的白名单闸。canonicalize 只用于
+  // 链表主键对齐（apply 写链时 canonicalize 过，读链必须同口径）。
+  const rawSkillFile = path.resolve(params.targetSkillFile);
   const skillFile = canonicalizePath(params.targetSkillFile);
   // 1119（加密分支合并对齐）：加密技能不可回退——磁盘是 OCENC1 密文，没有
   // 可写的明文版本可恢复；不拦的话读盘会撞 G3（readWorkspaceSkillFile 的
   // ENCRYPTED_SKILL_NOT_EDITABLE throw），这里提前给出 rollback 语义的 skipped。
-  if (isEncryptedSkillFileSync(skillFile)) {
+  if (isEncryptedSkillFileSync(rawSkillFile)) {
     return {
       status: "skipped",
       reason: "encrypted skill is not rollbackable",
@@ -260,11 +313,10 @@ export async function rollbackSkillVersion(params: {
           reason: "no rollback chain for this skill",
         } satisfies RollbackOutcome;
       }
-      const active = chain[chain.length - 1];
+      // 1125 修复：活跃版本 = 最后一条「未回退」的链行，不是链尾。
+      const activeIndex = findActiveRollbackChainIndex(chain);
+      const active = activeIndex >= 0 ? chain[activeIndex] : undefined;
       if (!active) {
-        return { status: "skipped", reason: "no active version" } satisfies RollbackOutcome;
-      }
-      if (active.rolledBackAt !== null) {
         // 全部已回退 —— 防御性分支，正常流程不会走到。
         return {
           status: "skipped",
@@ -279,7 +331,8 @@ export async function rollbackSkillVersion(params: {
           reason: "active version is older than the 30-day rollback window",
         } satisfies RollbackOutcome;
       }
-      // 恢复的是**活跃版本自己的** previous_content（= 它 apply 之前磁盘上的内容）。
+      // 无快照 = create 首次应用（apply 前磁盘上没有这个文件）—— 无可恢复
+      // 内容（1125c：原版行为，不做撤销删技能）。
       if (active.previousContent === null) {
         return {
           status: "skipped",
@@ -287,8 +340,9 @@ export async function rollbackSkillVersion(params: {
         } satisfies RollbackOutcome;
       }
 
-      assertInsideWorkspace(params.workspaceDir, skillFile, "skill file");
-      const currentContent = await readWorkspaceSkillFile(skillFile);
+      // 边界判定 + 读写盘用原始路径（见函数头 1125b 注释）；链主键用 skillFile。
+      assertInsideWorkspace(params.workspaceDir, rawSkillFile, "skill file");
+      const currentContent = await readWorkspaceSkillFile(rawSkillFile);
       if (currentContent === null) {
         return { status: "skipped", reason: "target skill is missing" } satisfies RollbackOutcome;
       }
@@ -298,7 +352,7 @@ export async function rollbackSkillVersion(params: {
       const mutation = await prepareWorkspaceSkillMutation({
         workspaceDir: params.workspaceDir,
         skillDir: params.proposal.target.skillDir,
-        skillFile,
+        skillFile: rawSkillFile,
         content: active.previousContent,
         mode: "update",
         symlinkPolicy: params.symlinkPolicy,
@@ -322,7 +376,7 @@ export async function rollbackSkillVersion(params: {
       void database;
 
       // 回退后计数从回退时刻重新开始（算法安全约束 3）。
-      clearAppliedVerdictsForSkill(skillFile, store);
+      clearAppliedVerdictsForSkill(rawSkillFile, store);
 
       // 1118（算法口径答复）：回退后该技能的 pending 提案一律置「已过时」——
       // 它们的基线是回退前的版本，apply 会把磁盘又写回新版，等于撤销用户的回退。
@@ -339,15 +393,40 @@ export async function rollbackSkillVersion(params: {
         store,
       );
 
+      // bump 技能快照版本，让引擎侧技能列表感知磁盘变化（apply 同款；1125 补，
+      // 此前 rollback 漏了这一步）。
+      bumpSkillsSnapshotVersion({
+        workspaceDir: params.workspaceDir,
+        reason: "workshop",
+        changedPath: rawSkillFile,
+      });
+
+      // 版本标签（1125 口径）：恢复的内容是「链上前一行那条提案」的产出 ——
+      // 取它的 proposedVersion，与看板卡片外显同口径；链上没有更早的行
+      // （首次进化）就不带版本号，前端弹「已回退到上一版！」。
+      const previousEntry = activeIndex > 0 ? chain[activeIndex - 1] : undefined;
+      const restoredVersion = previousEntry
+        ? readProposalProposedVersion(previousEntry.proposalId, store)
+        : undefined;
+
       log.info(`rolled back ${skillFile} from sequence ${active.sequence}`);
       return {
         status: "ok",
         restoredFrom: active,
         restoredSequence: active.sequence,
+        ...(restoredVersion ? { restoredVersion } : {}),
       } satisfies RollbackOutcome;
     },
     store,
   );
+}
+
+/** 读一条提案的 proposedVersion（record 缺失 / 解析失败返回 undefined）。 */
+function readProposalProposedVersion(
+  proposalId: string,
+  store: OpenClawStateDatabaseOptions,
+): string | undefined {
+  return readStoredProposal(proposalId, { env: store.env })?.record.proposedVersion;
 }
 
 /**

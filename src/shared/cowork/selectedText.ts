@@ -103,6 +103,9 @@ const normalizeSnippet = (value: unknown): CoworkSelectedTextSnippet | null => {
   if (
     sourceType === CoworkSelectedTextSource.ArtifactMarkdown
     || sourceType === CoworkSelectedTextSource.ArtifactText
+    || sourceType === CoworkSelectedTextSource.ArtifactSheet
+    || sourceType === CoworkSelectedTextSource.ArtifactWord
+    || sourceType === CoworkSelectedTextSource.ArtifactSlides
   ) {
     const normalizedSourceId = explicitSourceId || artifactId;
     if (!normalizedSourceId) return null;
@@ -174,6 +177,18 @@ const getSnippetHeading = (snippet: CoworkSelectedTextSnippet, index: number): s
   if (sourceType === CoworkSelectedTextSource.ArtifactText) {
     const title = snippet.sourceTitle?.trim() || 'text file';
     return `[Excerpt ${index + 1} from text file ${title}]`;
+  }
+  if (sourceType === CoworkSelectedTextSource.ArtifactSheet) {
+    const title = snippet.sourceTitle?.trim() || 'spreadsheet';
+    return `[Excerpt ${index + 1} from spreadsheet ${title}]`;
+  }
+  if (sourceType === CoworkSelectedTextSource.ArtifactWord) {
+    const title = snippet.sourceTitle?.trim() || 'Word document';
+    return `[Excerpt ${index + 1} from Word document ${title}]`;
+  }
+  if (sourceType === CoworkSelectedTextSource.ArtifactSlides) {
+    const title = snippet.sourceTitle?.trim() || 'presentation';
+    return `[Excerpt ${index + 1} from presentation ${title}]`;
   }
   return `[Excerpt ${index + 1} from assistant message]`;
 };

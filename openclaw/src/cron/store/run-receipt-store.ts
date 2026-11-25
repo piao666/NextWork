@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { Selectable } from "kysely";
 import type { AdmittedRunContext } from "../../agents/admitted-run-context.js";
@@ -17,6 +19,7 @@ import {
 } from "../../infra/kysely-sync.js";
 import { getFileLockProcessStartTime, isPidDefinitelyDead } from "../../shared/pid-alive.js";
 import type { DB as OpenClawStateDatabase } from "../../state/openclaw-state-db.generated.js";
+import { resolveOpenClawStateSqliteDir } from "../../state/openclaw-state-db.paths.js";
 import {
   runOpenClawStateWriteTransaction,
   type OpenClawStateDatabaseOptions,
@@ -301,7 +304,67 @@ function observeOwner(row: CronRunReceiptRow): CronRunReceiptOwnerObservation {
   };
 }
 
+/**
+ * Electron 宿主在杀死一个 gateway 进程后落下的台账（与 state SQLite 同目录，
+ * 文件名由 main 与此处共享约定）。条目 = { pid, killedAtMs }。旧引擎死透、
+ * 新引擎尚未 spawn 的窗口写入，新进程首次 ownerStale 判定时读取并缓存。
+ * startedAtMs ≤ killedAtMs 的收据才命中——pid 复用后的新进程不受影响。
+ */
+const KILLED_GATEWAY_OWNERS_FILE = "killed-gateway-owners.json";
+
+type KilledGatewayOwnerEntry = { pid: number; killedAtMs: number };
+
+let confirmedDeadGatewayOwners: KilledGatewayOwnerEntry[] | null = null;
+
+function loadKilledGatewayOwners(): KilledGatewayOwnerEntry[] {
+  if (confirmedDeadGatewayOwners !== null) {
+    return confirmedDeadGatewayOwners;
+  }
+  confirmedDeadGatewayOwners = [];
+  try {
+    const filePath = path.join(
+      resolveOpenClawStateSqliteDir(),
+      KILLED_GATEWAY_OWNERS_FILE,
+    );
+    const parsed: unknown = JSON.parse(fsSync.readFileSync(filePath, "utf8"));
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        const pid = (entry as { pid?: unknown } | null)?.pid;
+        const killedAtMs = (entry as { killedAtMs?: unknown } | null)?.killedAtMs;
+        if (
+          typeof pid === "number" &&
+          Number.isInteger(pid) &&
+          pid > 0 &&
+          typeof killedAtMs === "number" &&
+          Number.isFinite(killedAtMs)
+        ) {
+          confirmedDeadGatewayOwners.push({ pid, killedAtMs });
+        }
+      }
+    }
+  } catch {
+    // 文件缺失/损坏 = 无已知死亡 owner，回到常规探活口径。
+  }
+  return confirmedDeadGatewayOwners;
+}
+
+function isConfirmedDeadGatewayOwner(owner: CronRunReceiptOwnerObservation): boolean {
+  for (const entry of loadKilledGatewayOwners()) {
+    if (entry.pid === owner.ownerPid && owner.startedAtMs <= entry.killedAtMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function ownerStale(owner: CronRunReceiptOwnerObservation, nowMs = Date.now()): boolean {
+  if (isConfirmedDeadGatewayOwner(owner)) {
+    // Electron 宿主亲历的死亡事实（app 退出/重启时亲手杀掉的网关进程），
+    // 优先于一切探活时运：pid 复用后 kill(pid,0) 会探到复用进程、ps 探针
+    // 也可能拿不到 start time，两者都失手时收据要挂满 2h horizon——重启后
+    // 任务列表显示「运行中」、手动重试被判 already-running 的分裂源头。
+    return true;
+  }
   if (owner.ownerPid === process.pid) {
     return !locallyOwnedReceipts.has(owner.receiptId);
   }
@@ -549,6 +612,11 @@ export function inspectActiveCronRunReceipt(params: {
         jobId: params.jobId,
       }),
   );
+}
+
+/** Resets the killed-gateway-owner ledger cache between tests. */
+export function resetKilledGatewayOwnersForTest(): void {
+  confirmedDeadGatewayOwners = null;
 }
 
 export function isCronRunReceiptOwnerStale(

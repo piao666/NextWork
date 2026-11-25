@@ -8,6 +8,7 @@ import {
   clearServerModelMetadata,
   evaluateServerModelRunGate,
   getAllServerModelMetadata,
+  resolveKnowledgeAuditModelId,
   ServerModelRunGateReason,
   updateServerModelMetadata,
 } from './claudeSettings';
@@ -283,6 +284,80 @@ describe('server model run gate', () => {
       allowed: false,
       reason: ServerModelRunGateReason.TransportUnsupported,
     });
+  });
+});
+
+describe('resolveKnowledgeAuditModelId', () => {
+  const seed = (models: Array<Record<string, unknown>>): void => {
+    updateServerModelMetadata(models.map((model) => ({
+      provider: 'server',
+      apiFormat: 'openai',
+      ...model,
+    })));
+  };
+
+  test('returns null for an empty catalog', () => {
+    expect(resolveKnowledgeAuditModelId('deepseek-v4.1-flash')).toBeNull();
+  });
+
+  test('prefers an exact catalog match for the requested id', () => {
+    seed([
+      { modelId: 'deepseek-v4.1-flash-1017' },
+      { modelId: 'qwen3.7-max' },
+    ]);
+    expect(resolveKnowledgeAuditModelId('qwen3.7-max')).toBe('qwen3.7-max');
+  });
+
+  test('prefers the same family (prefix) over the server default text model', () => {
+    seed([
+      { modelId: 'deepseek-v4.1-flash-1017' },
+      { modelId: 'doubao-seed-2-0-pro-260215', isDefaultText: 1 },
+    ]);
+    // 硬编码首选 deepseek-v4.1-flash 不在清单里，但同族 …-1017 在 → 取同族。
+    expect(resolveKnowledgeAuditModelId('deepseek-v4.1-flash')).toBe('deepseek-v4.1-flash-1017');
+  });
+
+  test('falls back to the server default text model when no id or family matches', () => {
+    seed([
+      { modelId: 'glm-5.1' },
+      { modelId: 'doubao-seed-2-0-pro-260215', isDefaultText: 1 },
+    ]);
+    expect(resolveKnowledgeAuditModelId('some-unknown-model')).toBe('doubao-seed-2-0-pro-260215');
+  });
+
+  test('prefers caller-supplied auto candidates (chat auto chain) over the server default text model', () => {
+    seed([
+      { modelId: 'qwen3.6-flash' },
+      { modelId: 'doubao-seed-2-0-pro-260215', isDefaultText: 1 },
+    ]);
+    // 首选 deepseek 同族不在清单 → 走聊天 auto 实时候选链（default 档头 qwen3.6-flash）。
+    expect(resolveKnowledgeAuditModelId('deepseek-v4.1-flash', ['qwen3.6-flash'])).toBe('qwen3.6-flash');
+  });
+
+  test('skips auto candidates absent from the catalog and continues the fallback chain', () => {
+    seed([
+      { modelId: 'glm-5.1' },
+      { modelId: 'doubao-seed-2-0-pro-260215', isDefaultText: 1 },
+    ]);
+    expect(resolveKnowledgeAuditModelId('deepseek-v4.1-flash', ['glm-5.3', 'kimi-k2.6'])).toBe('doubao-seed-2-0-pro-260215');
+  });
+
+  test('falls back to the first flash-named text model, skipping image models', () => {
+    seed([
+      { modelId: 'image-doubao', modelType: 2 },
+      { modelId: 'deepseek-v4.1-flash-1017' },
+      { modelId: 'qwen3.7-max' },
+    ]);
+    expect(resolveKnowledgeAuditModelId('unknown-model')).toBe('deepseek-v4.1-flash-1017');
+  });
+
+  test('last resort is the first text model', () => {
+    seed([
+      { modelId: 'image-doubao', modelType: 2, isDefaultImage: 1 },
+      { modelId: 'glm-5.1' },
+      { modelId: 'kimi-k3' },
+    ]);
+    expect(resolveKnowledgeAuditModelId('missing')).toBe('glm-5.1');
   });
 });
 

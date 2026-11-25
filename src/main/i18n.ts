@@ -454,7 +454,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 中性提示（不是错误条——各轮失败已有各自出口），刻意不带插值（同上纪律）。
     // 不说「重试」：这是切换运行方式，不是把同一轮再跑一遍。落点见
     // CoworkErrorI18nKey.CronAutoFallbackEngaged。
-    coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
+    coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 {count} 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
+    coworkErrorCronAutoFallbackModelUnavailable: '这个任务原本指定的模型 {model} 已不在可用模型列表中，目前由自动选择的模型继续执行。请在任务设置里重新选择模型，保存后即恢复为你指定的模型。',
     // [2026-11-16] Auto 兜底用尽：连 6 次失败（3 次原模型 + 3 次自动换模型），
     // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。落点见
     // CoworkErrorI18nKey.CronAutoFallbackExhausted。
@@ -1118,7 +1119,8 @@ browserCredentialApprovalHeader: 'Saved login',
     // Auto fallback engaged after 3 consecutive failures: from the next cycle the engine picks
     // a model on its own. Neutral notice (each failure already has its own exit), no placeholder
     // interpolation (same discipline). See CoworkErrorI18nKey.CronAutoFallbackEngaged.
-    coworkErrorCronAutoFallbackEngaged: 'This task failed 3 times in a row, so from the next run it will automatically use other models. Once a run succeeds, it switches back to the original model.',
+    coworkErrorCronAutoFallbackEngaged: 'This task failed {count} times in a row, so from the next run it will automatically use other models. Once a run succeeds, it switches back to the original model.',
+    coworkErrorCronAutoFallbackModelUnavailable: 'The model {model} pinned on this task is no longer in the available model list, so the task keeps running with automatically selected models. Re-pick a model in the task settings; once saved, the task uses your choice again.',
     // Auto fallback exhausted: 6 consecutive failures (3 on the pinned model + 3 on auto), and
     // the task switch has been turned off (config and history kept; it can be re-enabled).
     // See CoworkErrorI18nKey.CronAutoFallbackExhausted.

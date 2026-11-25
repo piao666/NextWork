@@ -333,6 +333,39 @@ test('应用重启打断任务轮的报错照常上抬 warning', () => {
   expect(result?.cronJobId).toBe('job-1');
 });
 
+// 2026-11-24 用户拍板（诊断包 减肥食谱推荐 533ca878）：任务执行中退出应用 →
+// 重开 → 点错误条的「重试」→ 引擎还在重建 model runtime plugin（"prepared model
+// runtime plugin generation was superseded"），重试轮 15s 后被打死、落
+// RuntimeReloaded。它此前误归系统级（SYSTEM_LEVEL_ERROR_KEYS），warning 不弹 →
+// activeError 为空 → suppressFailureActivity 为假，turn 底部「任务执行失败」行
+// 与消息流里的系统卡片并排两条（用户原话「为啥展示俩文本报错的提示」）。与
+// CronRunInterruptedByRestart 当年移出同款：它就是刚点重试那一轮的当前执行报错，
+// 最新时照常上抬 warning —— 两处重复一起收敛。
+test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded 非系统级）', () => {
+  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+  const runtimeReloaded = message({
+    id: 'e-runtime-reloaded',
+    type: 'system',
+    content: runtimeReloadedCopy,
+    metadata: {
+      isError: true,
+      error: 'prepared model runtime plugin generation was superseded',
+      errorKey: CoworkErrorI18nKey.RuntimeReloaded,
+      cronJobId: 'job-1',
+    },
+  });
+
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+    runtimeReloaded,
+  ]);
+
+  // 上抬 warning：连带 suppressFailureActivity=true（收底部「任务执行失败」行）
+  // 与 suppressedMessageIds（收流内系统卡片）—— 双文案从判定链根上消解。
+  expect(result?.messageId).toBe('e-runtime-reloaded');
+  expect(result?.cronJobId).toBe('job-1');
+});
+
 test('工具执行失败不会点亮模型错误条', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '写个文件' }),
@@ -1323,7 +1356,99 @@ test('投递失败（渠道未启用）不上升为错误条', () => {
   expect(result).toBeNull();
 });
 
-// ── 「这一轮从头到尾没回报过终态」的分流（2026-11-05 收进 / 2026-11-11 移出）────
+// ── Auto 兜底介入提示让位（2026-11-24 用户现场）──────────────────────────────
+//
+// 现场形状：job「每日推荐一个减肥食谱给我」第 3 次失败（ServerError，16s）落了
+// 失败判词，CronJobService 观察到三连败紧随其后落下介入提示「这个任务已连续失败
+// 3 次…」。86f91449a 把介入提示收进 CONVERSATION_ONLY_ERROR_KEYS 后，尾扫在它
+// 身上无差别 return null —— 真实失败既不上抬 warning（用户拍板「warning 组件
+// 显示第一个的 error 内容」）、卡片照留流内与介入提示并排两条（「不应该出现两个
+// 报错的error信息」）。修法两件：① 介入提示让位 —— 倒扫越过它，命中前面的真实
+// 失败上抬 warning；② 介入提示整卡不进对话流（AssistantTurnBlock renderSystemMessage
+// 按 key 隐藏，它的展示位在任务详情面板的黄色横幅）。介入提示也不进 errorGroup，
+// suppressedMessageIds 收不走它（收它的活由渲染闸干）。
+test('Auto 兜底介入提示不挡真实失败上抬 warning：倒扫越过它命中失败判词', () => {
+  const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
+  const SERVER_COPY = '服务端出现错误，请稍后重试。';
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: SERVER_COPY,
+      metadata: {
+        error: SERVER_COPY,
+        errorKey: CoworkErrorI18nKey.ServerError,
+        cronJobId: '533ca878-0000-0000-0000-000000000000',
+      },
+    }),
+    message({
+      id: 'n1',
+      type: 'system',
+      content: NOTICE_COPY,
+      metadata: {
+        error: NOTICE_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged,
+        cronJobId: '533ca878-0000-0000-0000-000000000000',
+      },
+    }),
+  ]);
+
+  // 真实失败上抬 warning（按 key 说得出原因，不走「说不出原因」吞条）。
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  // 失败判词卡片被 warning 接管收走；介入提示不在接管集合里，留在对话流。
+  expect(result?.suppressedMessageIds).toContain('e1');
+  expect(result?.suppressedMessageIds).not.toContain('n1');
+});
+
+// 对照：同族另外两条（恢复受阻 / 六连败自动关闭）不让位 —— 尾部是它们时照旧
+// 不弹 warning，真实失败留在对话流卡片里。
+test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让位给真实失败', () => {
+  const UNAVAILABLE_COPY = '当前模型已不可用，请重新选择。';
+  const EXHAUSTED_COPY = '这个任务已连续失败 6 次，已自动停用。';
+  const SERVER_COPY = '服务端出现错误，请稍后重试。';
+  const failure = () => message({
+    id: 'e1',
+    type: 'system',
+    content: SERVER_COPY,
+    metadata: {
+      error: SERVER_COPY,
+      errorKey: CoworkErrorI18nKey.ServerError,
+      cronJobId: 'job-x',
+    },
+  });
+
+  expect(resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    failure(),
+    message({
+      id: 'n1',
+      type: 'system',
+      content: UNAVAILABLE_COPY,
+      metadata: {
+        error: UNAVAILABLE_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+        cronJobId: 'job-x',
+      },
+    }),
+  ])).toBeNull();
+
+  expect(resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    failure(),
+    message({
+      id: 'n2',
+      type: 'system',
+      content: EXHAUSTED_COPY,
+      metadata: {
+        error: EXHAUSTED_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackExhausted,
+        cronJobId: 'job-x',
+      },
+    }),
+  ])).toBeNull();
+});
 //
 // 2026-11-05 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话
 // 中部躺着 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了

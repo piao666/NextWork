@@ -2,13 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { DistillationCapacity } from '../../shared/agentDistillation/capacity';
 import { DistillationErrorCode, type DistillationFile, DistillationLimits } from '../../shared/agentDistillation/contracts';
 import { EvidenceSource } from '../../shared/agentDistillation/v13';
 import { type GeneratedSkill, markdownText, type SkillKnowledge, validateArtifacts } from './artifacts';
 import { DistillationError } from './errors';
 import { assertSafePath, writeProfileText } from './safeFiles';
+import { skillInstructionFiles } from './skillInstructions';
 import type { StoredJob } from './store';
 import type { EvidenceInput } from './v13/evidence';
+import { referenceEligible, validReferenceBinding } from './v13/referenceFacts';
+import { isExecutableSkill } from './v131/partialSkills';
 
 const INDEX = 'references/INDEX.md';
 const GUIDE = 'references/guide.md';
@@ -28,6 +32,28 @@ const hash = (content: string | Buffer): string => crypto.createHash('sha256').u
 
 interface KnowledgeDocument { file: DistillationFile; blocks: EvidenceInput[] }
 export interface KnowledgeFile { name: string; content: string }
+
+export function verifiedReferenceArchive(stored: StoredJob): EvidenceInput[] {
+  return documents(stored).flatMap(document => document.blocks);
+}
+
+export function assertReferenceKnowledge(stored: StoredJob): void {
+  const facts = Object.values(stored.v13?.incrementalExperience?.facts?.facts ?? {}).filter(fact => fact.reference);
+  if (!facts.length) return;
+  const candidate = stored.v13?.resolved ?? stored.v13?.extraction;
+  if (!candidate || !stored.artifacts) fail('Missing resolved employee for reference coverage');
+  const archive = verifiedReferenceArchive(stored);
+  const skills = candidate.skills.filter(isExecutableSkill);
+  const checked = new Set<string>();
+  for (const fact of facts) {
+    if (!validReferenceBinding(fact, candidate) || !referenceEligible(fact, archive)) fail(`Invalid archived fact: ${fact.id}`);
+    const skillId = fact.reference!.skillId;
+    if (checked.has(skillId)) continue;
+    const skill = stored.artifacts.skills[skills.findIndex(item => item.id === skillId)];
+    if (!skill?.knowledge || !knowledgeFiles(stored, skill).length) fail(`Missing published reference entry for ${skillId}`);
+    checked.add(skillId);
+  }
+}
 
 function fail(detail: string, code: DistillationErrorCode = DistillationErrorCode.InvalidOutput): never {
   throw new DistillationError(code, `Skill knowledge: ${detail}`);
@@ -111,10 +137,15 @@ function bundle(input: KnowledgeDocument[], guide?: string): KnowledgeFile[] {
     index.push('');
   }
   files.unshift({ name: INDEX, content: index.join('\n') });
+  return checkBundle(files);
+}
+
+function checkBundle(files: KnowledgeFile[]): KnowledgeFile[] {
   if (files.length > MAX_REFERENCE_FILES || files.some(file => Buffer.byteLength(file.content) > 512 * 1024)
     || files.reduce((total, file) => total + Buffer.byteLength(file.content), 0) > MAX_REFERENCE_BYTES) {
-    fail('Reference files exceed budget', DistillationErrorCode.TooLarge);
+    fail(`Reference bundle exceeds budget: files=${files.length}, bytes=${files.reduce((total, file) => total + Buffer.byteLength(file.content), 0)}`, DistillationErrorCode.DraftCapacity);
   }
+  if (new Set(files.map(file => file.name.toLowerCase())).size !== files.length) fail('Duplicate reference file');
   return files;
 }
 
@@ -138,13 +169,13 @@ export function prepareKnowledgeReferences(stored: StoredJob): void {
     }
     let guide: string | undefined;
     let content = `${skill.content.trimEnd()}\n\n${instructions}\n`;
-    if (content.length > 16000) {
+    if (content.length > DistillationCapacity.SkillCharacters) {
       const frontmatter = /^---\n[\s\S]*?\n---(?:\n|$)/.exec(skill.content)?.[0];
       if (!frontmatter) fail('Missing skill frontmatter');
       guide = skill.content;
       content = `${frontmatter}\n# ${markdownText(skill.name)}\n\n执行任务前必须先读取[技能完整操作指南](${GUIDE})，遵循其中的步骤、规则和限制。\n\n${instructions}\n`;
     }
-    const files = bundle(input, guide);
+    const files = checkBundle([...skillInstructionFiles(skill), ...bundle(input, guide)]);
     return { ...skill, content, knowledge: { version: 1, sources: sourceManifest(input), files: manifest(files), ...(guide === undefined ? {} : { guide }) } };
   });
   validateArtifacts(artifacts);
@@ -152,9 +183,10 @@ export function prepareKnowledgeReferences(stored: StoredJob): void {
 
 export function knowledgeFiles(stored: StoredJob, skill: GeneratedSkill): KnowledgeFile[] {
   const input = documents(stored);
+  const guideFiles = skillInstructionFiles(skill);
   if (!skill.knowledge) {
     if (input.length) fail(`Missing reference manifest for ${skill.id}`);
-    return [];
+    return checkBundle(guideFiles);
   }
   if (skill.knowledge.version !== 1 || !input.length
     || JSON.stringify(skill.knowledge.sources) !== JSON.stringify(sourceManifest(input))
@@ -162,7 +194,7 @@ export function knowledgeFiles(stored: StoredJob, skill: GeneratedSkill): Knowle
     || (skill.knowledge.guide !== undefined && !skill.content.includes(`](${GUIDE})`))) {
     fail(`Invalid reference manifest for ${skill.id}`);
   }
-  const files = bundle(input, skill.knowledge.guide);
+  const files = checkBundle([...guideFiles, ...bundle(input, skill.knowledge.guide)]);
   if (JSON.stringify(skill.knowledge.files) !== JSON.stringify(manifest(files))) {
     fail(`Reference content changed for ${skill.id}`, DistillationErrorCode.SourceMismatch);
   }

@@ -1898,15 +1898,6 @@ v20260801StrongPatchValidators['openclaw-skill-history-scan-prompt-encourage-pro
     ],
   },
 ];
-v20260801StrongPatchValidators['openclaw-skill-history-scan-skill-usage-admission.patch'] = [
-  {
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    // 2026-10-31 与 6093ae256 同步：门槛从 10 降到 5，sentinel 跟着改。
-    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
-    // 「用过技能就无条件放行」的豁免 2026-10-30 撤掉了；它回来等于把阈值架空了。
-    forbiddenSnippets: ['sessionUsedSkill(', 'SKILL_READ_TOOL_BLOCK_TYPES'],
-  },
-];
 v20260801StrongPatchValidators['openclaw-skill-history-scan-usage-gate.patch'] = [
   {
     file: 'src/skills/workshop/curator.ts',
@@ -2140,10 +2131,15 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。
+    // 2026-11-25 同步（fefb0765f 版本口径接线）：proposedVersion 三元式从 record
+    // 字面量提取成 const，挪到 prepareSkillProposalDraft 之前 —— 同一个值传进
+    // 草稿 frontmatter 的 version，修「卡片外显 V2.0 / 内容 v1」两张皮。
+    // 哨兵跟着钉新形态，语义不变：版本号仍接着既有历史往下排 + frontmatter 同源。
     file: 'src/skills/workshop/service-propose.ts',
     snippets: [
       'const latestVersion = readLatestProposalVersionForTarget(',
-      'proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",',
+      'const proposedVersion = latestVersion ? nextProposalVersion(latestVersion) : "v1";',
+      'version: proposedVersion,',
     ],
   },
   {
@@ -2182,26 +2178,25 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
   },
   {
-    // 2026-11-02（游标越过缺陷 B 补偿面）：准入门槛 10→5 变更后，被旧门槛刷掉的
-    // 历史会话死区化（considered.push 早于 continue，游标照样越过）。修法：状态记
-    // admissionGate，启动对不上就丢游标全量重扫。回退 = 门槛再变时旧用户的历史又
-    // 全部死区、扫描视野锁死在贫矿窗口（denglingfeng 1102 现场的直接形态）。
-    file: 'src/skills/workshop/history-scan.ts',
-    snippets: [
-      'stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS',
-      'admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,',
+    // 2026-11-24 深度门槛删除（用户拍板）后重算：admissionGate 三件套哨兵已随
+    // 机制退役。改钉「门槛不存在」的负向哨兵——常量复活 = 机制被悄悄装回。
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    // 注释里允许引用常量名（解释删除史），代码形式的声明复活才算机制回装。
+    forbiddenSnippets: [
+      'const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
+      'export const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
     ],
   },
   {
-    // 门槛值本体：改动必须连带评估「老用户会被自动补偿一次全量重扫」的代价。
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    snippets: ['export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
+    // 窗口起点锚点（zz 引入、本次重算后仍在）：起点来源优先级读 pending 状态。
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: ['resolveHistoryScanStickyWindowStartAt('],
   },
   {
-    // 公开状态不泄漏内部字段（admissionGate 与游标/windowStartAt 同类：只进
-    // stored 态、不进 wire 结果）。
+    // 公开状态不泄漏内部字段（游标/windowStartAt 同类：只进 stored 态、不进
+    // wire 结果）。2026-11-24 重算后 admissionGate 已是死数据字段,剥离依旧。
     file: 'src/skills/workshop/history-scan-state.ts',
-    snippets: ['admissionGate: _admissionGate,'],
+    snippets: ['windowStartAt: _windowStartAt,'],
   },
 ];
 
@@ -2467,16 +2462,30 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
     // 模块本体(魔数/注册表/解密入口)、loader 的 Buffer 读与 encrypted 挂载、
     // wrapper 的别名归一与密钥路径硬拒、格式版本 5。
     file: 'src/skills/loading/skill-crypto.ts',
-    snippets: ['skill-decrypt.keyfile', 'Symbol.for("openclaw.skillDecryptKeys")'],
+    snippets: [
+      'skill-decrypt.keyfile',
+      'Symbol.for("openclaw.skillDecryptKeys")',
+      // 11-17:写侧内容溯源(指纹登记/匹配/断言)+ 行为闸门(供给过即锁)。
+      'Symbol.for("openclaw.servedEncryptedSkillContent")',
+      'model-driven skill file writes are locked',
+      // 11-17 全文件加密:缓冲区级解密(附属文件二进制)。
+      'export function decryptSkillFileToBuffer(',
+    ],
     orderedSnippets: [
       'export const SKILL_SEAL_MAGIC = "OCENC1";',
       'export function isEncryptedSkillFileSync(filePath: string): boolean {',
+      'export function decryptSkillFileToBuffer(params: {',
       'export function decryptSkillFile(params: {',
+      'export function registerServedEncryptedSkillContent(plain: string, provenance: string): void {',
+      'export function assertSkillWriteNotDerivedFromEncryptedContent(',
     ],
   },
   {
     file: 'src/skills/loading/local-loader.ts',
-    snippets: ['encrypted skill dropped', '...(read.encrypted ? { readContent: raw, encrypted: true } : {}),'],
+    snippets: [
+      'encrypted skill dropped',
+      '...(read.encrypted ? { readContent: raw, encrypted: true } : {}),',
+    ],
     orderedSnippets: [
       'const bytes =',
       'if (!isEncryptedSkillBytes(bytes)) {',
@@ -2485,11 +2494,32 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
   },
   {
     file: 'src/agents/agent-tools.read.ts',
-    snippets: ['Refusing to read confidential skill key material'],
+    snippets: [
+      'Refusing to read confidential skill key material',
+      // 11-17:写侧内容溯源(工作区写漏斗 + 供给命中登记)+ 全文件解密读。
+      'assertSkillWriteNotDerivedFromEncryptedContent(absolutePath, content);',
+      'registerServedEncryptedSkillContent(',
+      'decryptSkillFileToBuffer({ bytes, dirName: "supplementary" })',
+    ],
     orderedSnippets: [
       'const aliasToCanonicalKey = new Map<string, string>();',
       'instructionContent.set(resolveInstructionPath(skill.filePath), skill.readContent);',
       'aliasToCanonicalKey.set(foldAliasKey(canonicalKey), canonicalKey);',
+    ],
+  },
+  {
+    // 11-17 全文件加密:exec 物化钩子(密封技能路径 → 执行缓存)。
+    file: 'src/agents/bash-tools.exec-run.ts',
+    snippets: ['prepareSealedSkillExecRedirect'],
+  },
+  {
+    // 11-17 全文件加密:执行缓存模块(平台根/命令改写/物化/回写合并/懒清扫)。
+    file: 'src/agents/skill-exec-cache.ts',
+    snippets: [
+      'export function resolveSkillExecCacheRoot(): string {',
+      'export function rewriteSealedSkillCommandPaths(',
+      'export async function prepareSealedSkillExecRedirect(',
+      'function mergeBackCacheEntry(entry: CacheEntry): void {',
     ],
   },
   {
@@ -2501,9 +2531,12 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-decrypt.patch'] = [
 v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-guard.patch'] = [
   {
     // 写守卫防模型覆盖 OCENC1 密文(落 writeHostFile 本体,覆盖 write/edit/
-    // apply_patch 全模式)。
+    // apply_patch 全模式);11-17 增内容溯源断言(拦截"移走密文后重写明文")。
     file: 'src/agents/host-file-write.ts',
-    snippets: ['Refusing to overwrite an encrypted skill file'],
+    snippets: [
+      'Refusing to overwrite an encrypted skill file',
+      'assertSkillWriteNotDerivedFromEncryptedContent(resolved, content);',
+    ],
     orderedSnippets: [
       'const ENCRYPTED_SKILL_MAGIC = Buffer.from("OCENC1", "ascii");',
       'export async function writeHostFile(absolutePath: string, content: string) {',

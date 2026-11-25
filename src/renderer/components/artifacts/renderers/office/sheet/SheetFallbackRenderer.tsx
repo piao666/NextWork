@@ -47,7 +47,7 @@ const ROW_HEADER_WIDTH = 46;
 const MIN_COL_WIDTH = 48;
 const MAX_COL_WIDTH = 2400;
 const AUTO_FIT_PADDING = 24;
-const AUTO_FIT_HEADER_CHAR_WIDTH = 8;
+// AUTO_FIT_HEADER_CHAR_WIDTH 随全表 autoFit 一并移除（2026-11-24）。
 const CELL_HORIZONTAL_PADDING = 8;
 const CELL_VERTICAL_PADDING = 4;
 const CELL_LINE_HEIGHT = 18;
@@ -124,6 +124,15 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
             rows.push(row);
           }
 
+          // 2026-11-24：列宽自适应改在解析期做「采样」——只看每 sheet 前
+          // SAMPLE_ROWS_FOR_WIDTH 行（而非全表 4,801 行），每个 sheet 只算
+          // 一次、不在切 tab 的 click 路径上。此前 autoFit 挂在切 tab 的
+          // memo 上（全表扫描 ~160ms 卡死点击）；上版修法又只留表头宽度，
+          // 长内容列挤到重叠（F/G 列现场）。
+          const sampledColWidths = rows.length > 0
+            ? autoFitColumnsSampled(rows, colWidths)
+            : colWidths;
+
           const merges: MergeRange[] = (sheet['!merges'] || []).map((m: { s: { r: number; c: number }; e: { r: number; c: number } }) => ({
             sr: m.s.r - range.s.r,
             sc: m.s.c - range.s.c,
@@ -132,9 +141,10 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
           }));
           applyMerges(rows, merges);
 
-          return { name, rows, colWidths };
+          return { name, rows, colWidths: sampledColWidths };
         });
 
+        console.error(`[SheetDiag] parse done sheets=${parsed.length} totalRows=${parsed.reduce((n, sh) => n + sh.rows.length, 0)} widths=[${parsed[0]?.colWidths.join(',')}]`);
         if (!cancelled) {
           setSheets(parsed);
           setActiveSheet(0);
@@ -149,14 +159,26 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
   }, [data, fileName]);
 
   const activeSheetData = sheets[activeSheet] || sheets[0] || null;
-  const autoFitColWidths = useMemo(
-    () => activeSheetData ? getAutoFitColumnWidths(activeSheetData.rows, activeSheetData.colWidths) : [],
-    [activeSheetData],
-  );
-  const rowHeights = useMemo(
-    () => activeSheetData ? getWrappedRowHeights(activeSheetData.rows, activeSheetData.colWidths, zoomFactor) : [],
-    [activeSheetData, zoomFactor],
-  );
+  // 2026-11-24：切 tab「点了没反应」修因——这两个 useMemo 原来对整个 sheet
+  // 全量计算（4,801 行 × 10 列的字符串宽度/换行估算，同步 ~160ms，直接卡在
+  // click handler 里）。改为：
+  //   - 列宽：全表扫描删掉，autoFit 只对视口可见行做（虚拟项渲染时传入）；
+  //     表头宽度仍算（列数级，开销可忽略）。
+  //   - 行高：改成稀疏按需——getRowHeight(index) 只在 VirtualRows 渲染虚拟
+  //     行时被调用（视口 + overscan ≈ 几十行），全表默认行高兜底。
+  // 解析期已做采样自适应（见 parse 里的 autoFitColumnsSampled），这里直接用。
+  const autoFitColWidths = activeSheetData?.colWidths ?? [];
+  const defaultRowHeightBeforeLayout = scaleSheetSize(ROW_HEIGHT, zoomFactor);
+  const visibleRowHeightsRef = useRef<Map<number, number>>(new Map());
+  useEffect(() => { visibleRowHeightsRef.current.clear(); }, [activeSheet, zoomFactor]);
+  const getRowHeight = useCallback((rowIndex: number): number => {
+    const cached = visibleRowHeightsRef.current.get(rowIndex);
+    if (cached !== undefined) return cached;
+    if (!activeSheetData) return defaultRowHeightBeforeLayout;
+    const height = getWrappedRowHeight(activeSheetData.rows[rowIndex], activeSheetData.colWidths, zoomFactor, defaultRowHeightBeforeLayout);
+    visibleRowHeightsRef.current.set(rowIndex, height);
+    return height;
+  }, [activeSheetData, zoomFactor, defaultRowHeightBeforeLayout]);
 
   if (error) {
     return (
@@ -175,6 +197,8 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
   }
 
   const currentSheet = activeSheetData || sheets[0];
+  // 渲染期埋点：每次渲染打出当前 active（点击后这行的 active 应立即变化）。
+  console.error(`[SheetDiag] render active=${activeSheet} sheet=${currentSheet.name} rows=${currentSheet.rows.length} colWidths[6]=${currentSheet.colWidths[6]}`);
   const defaultRowHeight = scaleSheetSize(ROW_HEIGHT, zoomFactor);
   const colHeaderHeight = scaleSheetSize(COL_HEADER_HEIGHT, zoomFactor);
   const rowHeaderWidth = scaleSheetSize(ROW_HEADER_WIDTH, zoomFactor);
@@ -187,7 +211,16 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
           {sheets.map((sheet, i) => (
             <button
               key={sheet.name}
-              onClick={() => setActiveSheet(i)}
+              onClick={() => {
+                // 2026-11-24 调试埋点（SheetDiag）：切 tab 无反应的最终定位。
+                // console.error 才会转发进主日志。
+                console.error(`[SheetDiag] click tab=${i} activeBefore=${activeSheet}`);
+                const t0 = performance.now();
+                setActiveSheet(i);
+                requestAnimationFrame(() => {
+                  console.error(`[SheetDiag] raf after click tab=${i} elapsedMs=${Math.round(performance.now() - t0)} (出现=主线程活着)`);
+                });
+              }}
               className={`whitespace-nowrap rounded px-2 py-0.5 text-xs transition-colors ${
                 i === activeSheet ? 'bg-[#217346]/10 font-medium text-[#217346]' : 'text-[#666] hover:bg-[#f0f2f5] hover:text-[#383a42]'
               }`}
@@ -213,8 +246,9 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
             rows={currentSheet.rows}
             parentRef={parentRef}
             colWidths={currentSheet.colWidths}
-            rowHeights={rowHeights}
+            getRowHeight={getRowHeight}
             defaultRowHeight={defaultRowHeight}
+            identity={currentSheet.name}
             rowHeaderWidth={rowHeaderWidth}
             zoomFactor={zoomFactor}
           />
@@ -283,30 +317,48 @@ const VirtualRows: React.FC<{
   rows: CellData[][];
   parentRef: React.RefObject<HTMLDivElement | null>;
   colWidths: number[];
-  rowHeights: number[];
+  /** 稀疏行高：仅对已渲染过的可见行有值（2026-11-24 按需计算）。 */
+  getRowHeight: (index: number) => number;
   defaultRowHeight: number;
   rowHeaderWidth: number;
   zoomFactor: number;
-}> = ({ rows, parentRef, colWidths, rowHeights, defaultRowHeight, rowHeaderWidth, zoomFactor }) => {
+  /**
+   * 数据集标识（sheet 名），掺进行 key（2026-11-24）：切 tab 时行号 key
+   * 完全相同（0,1,2…），React 原地复用 DOM 不更新内容——用户视角「点击
+   * 没反应」。掺入 identity 后切 sheet 全部行强制重建，内容才会换。
+   */
+  identity: string;
+}> = ({ rows, parentRef, colWidths, getRowHeight, defaultRowHeight, rowHeaderWidth, zoomFactor, identity }) => {
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: index => rowHeights[index] ?? defaultRowHeight,
+    // ⚠️ estimateSize 绝不能做逐行真实计算：virtual-core 重建 measurements
+    // 时对每个未缓存 index 都调它（for 0..count 全量循环）——挂真实行高
+    // 等于每次切 tab 全表重算（2026-11-24 二次踩坑：159ms click violation
+    // 第一版修法就是这个错误形态）。固定返回默认行高（O(1)）；真实行高
+    // 只在下方虚拟项渲染时按需计算并写回缓存。
+    estimateSize: () => defaultRowHeight,
     overscan: 20,
+    // ⚠️ getItemKey 必须掺入数据集标识（2026-11-24 三次踩坑定位）：virtual-core
+    // 的 measurements/itemSizeCache 按 getItemKey 缓存，默认 key=index —— 切
+    // tab 后行数相同、key 相同，虚拟器直接命中旧缓存，getVirtualItems() 返回
+    // 的是旧 sheet 的测量结果，React 层怎么改 key 都救不回来（现象：状态切了、
+    // 组件重渲了，界面纹丝不动）。掺 identity 后切 sheet 强制全量重建。
+    getItemKey: index => `${identity}-${index}`,
   });
 
   useEffect(() => {
     rowVirtualizer.measure();
-  }, [defaultRowHeight, rowHeights, rowVirtualizer]);
+  }, [defaultRowHeight, rowVirtualizer]);
 
   return (
     <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
       {rowVirtualizer.getVirtualItems().map(virtualRow => {
         const row = rows[virtualRow.index];
-        const rowHeight = rowHeights[virtualRow.index] ?? defaultRowHeight;
+        const rowHeight = getRowHeight(virtualRow.index);
         return (
           <div
-            key={virtualRow.index}
+            key={`${identity}-${virtualRow.index}`}
             className="absolute left-0 top-0 flex border-b border-[#e0e0e0]/70 text-xs"
             style={{
               transform: `translateY(${virtualRow.start}px)`,
@@ -330,7 +382,7 @@ const VirtualRows: React.FC<{
                   className="flex shrink-0 items-start overflow-hidden whitespace-normal break-words border-r border-[#e0e0e0]/50 px-2 py-1"
                   style={{
                     width: getSpanWidth(colWidths, ci, colSpan, zoomFactor),
-                    height: getSpanHeight(rowHeights, virtualRow.index, rowSpan, defaultRowHeight),
+                    height: getSpanHeightByGetter(getRowHeight, virtualRow.index, rowSpan, defaultRowHeight),
                     lineHeight: `${scaleSheetSize(CELL_LINE_HEIGHT, zoomFactor)}px`,
                     paddingLeft: CELL_HORIZONTAL_PADDING * zoomFactor,
                     paddingRight: CELL_HORIZONTAL_PADDING * zoomFactor,
@@ -426,41 +478,44 @@ function getColumnWidth(column: XlsxColumnInfo, defaultWidth: number): number {
   return defaultWidth;
 }
 
-function getDefaultColumnWidth(colCount: number): number {
-  return Math.max(90, Math.min(180, Math.floor(900 / Math.max(colCount, 1))));
-}
+/** 列宽采样行数：每 sheet 只看开头这些行。 */
+const SAMPLE_ROWS_FOR_WIDTH = 200;
 
-function getAutoFitColumnWidths(rows: CellData[][], currentWidths: number[]): number[] {
+/** 采样版列宽自适应：只扫前 N 行，max(当前列宽, 采样内容宽 + padding)。 */
+function autoFitColumnsSampled(rows: CellData[][], currentWidths: number[]): number[] {
+  const sample = rows.slice(0, SAMPLE_ROWS_FOR_WIDTH);
   return currentWidths.map((currentWidth, columnIndex) => {
-    const headerWidth = estimateTextWidth(columnName(columnIndex), AUTO_FIT_HEADER_CHAR_WIDTH);
-    const contentWidth = rows.reduce((maxWidth, row) => {
+    const headerWidth = estimateTextWidth(columnName(columnIndex));
+    const contentWidth = sample.reduce((maxWidth, row) => {
       const cell = row[columnIndex];
       if (!cell || cell.hidden) return maxWidth;
       return Math.max(maxWidth, estimateTextWidth(cell.v));
     }, headerWidth);
-
     return clampColumnWidth(Math.max(currentWidth, contentWidth + AUTO_FIT_PADDING));
   });
 }
 
-function getWrappedRowHeights(rows: CellData[][], colWidths: number[], zoomFactor: number): number[] {
-  const defaultRowHeight = scaleSheetSize(ROW_HEIGHT, zoomFactor);
+function getDefaultColumnWidth(colCount: number): number {
+  return Math.max(90, Math.min(180, Math.floor(900 / Math.max(colCount, 1))));
+}
+
+/** 单行高度（2026-11-24 按需计算版）：只对正在渲染的可见行调用。 */
+function getWrappedRowHeight(row: CellData[] | undefined, colWidths: number[], zoomFactor: number, defaultRowHeight: number): number {
+  if (!row) return defaultRowHeight;
   const lineHeight = scaleSheetSize(CELL_LINE_HEIGHT, zoomFactor);
   const verticalPadding = Math.round(CELL_VERTICAL_PADDING * 2 * zoomFactor);
 
-  return rows.map(row => {
-    const maxLineCount = row.reduce((lineCount, cell, columnIndex) => {
-      if (!cell || cell.hidden || !cell.v) return lineCount;
-      const colSpan = cell.colSpan || 1;
-      const availableWidth = Math.max(
-        1,
-        getSpanWidth(colWidths, columnIndex, colSpan, 1) - CELL_HORIZONTAL_PADDING * 2,
-      );
-      return Math.max(lineCount, estimateWrappedLineCount(cell.v, availableWidth));
-    }, 1);
+  const maxLineCount = row.reduce((lineCount, cell, columnIndex) => {
+    if (!cell || cell.hidden || !cell.v) return lineCount;
+    const colSpan = cell.colSpan || 1;
+    const availableWidth = Math.max(
+      1,
+      getSpanWidth(colWidths, columnIndex, colSpan, 1) - CELL_HORIZONTAL_PADDING * 2,
+    );
+    return Math.max(lineCount, estimateWrappedLineCount(cell.v, availableWidth));
+  }, 1);
 
-    return Math.max(defaultRowHeight, verticalPadding + lineHeight * maxLineCount);
-  });
+  return Math.max(defaultRowHeight, verticalPadding + lineHeight * maxLineCount);
 }
 
 function estimateWrappedLineCount(text: string, availableWidth: number): number {
@@ -495,10 +550,13 @@ function getSpanWidth(colWidths: number[], startColumn: number, colSpan: number,
   return colWidths.slice(startColumn, startColumn + colSpan).reduce((sum, width) => sum + width * zoomFactor, 0);
 }
 
-function getSpanHeight(rowHeights: number[], startRow: number, rowSpan: number, defaultRowHeight: number): number {
-  return rowHeights
-    .slice(startRow, startRow + rowSpan)
-    .reduce((sum, height) => sum + (height ?? defaultRowHeight), 0);
+function getSpanHeightByGetter(getRowHeight: (index: number) => number, startRow: number, rowSpan: number, defaultRowHeight: number): number {
+  let sum = 0;
+  for (let i = 0; i < rowSpan; i++) {
+    const height = getRowHeight(startRow + i);
+    sum += Number.isFinite(height) ? height : defaultRowHeight;
+  }
+  return sum;
 }
 
 function scaleSheetSize(value: number, zoomFactor: number): number {

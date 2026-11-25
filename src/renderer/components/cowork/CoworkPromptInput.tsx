@@ -36,6 +36,7 @@ import {
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
 import {
+  type CoworkPastedTextBlock,
   createPastedTextAttachment,
   isPastedTextAttachment,
   shouldPasteAsTextCard,
@@ -68,6 +69,7 @@ import {
   type PreparedCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
 import { i18nService } from '../../services/i18n';
+import { toWebpDataUrl } from '../../services/imageConversion';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { isLoginRequiredModel } from '../../services/loginRequiredModel';
 import {
@@ -84,7 +86,6 @@ import {
   resolveManualModelMode,
   resolveManualModelModeBeforeSessionLoad,
 } from '../../services/modelModePreference';
-import { openOwnRechargePage } from '../../services/recharge';
 import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
 import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
@@ -173,7 +174,6 @@ import {
 } from './agentModelSelection';
 import AttachmentCard from './AttachmentCard';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
-import ChatLoginExperienceModal from './ChatLoginExperienceModal';
 import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
 import FolderSelectorPopover from './FolderSelectorPopover';
@@ -302,8 +302,11 @@ const matchesScheduledTaskSession = (
   ? isScheduledTaskSession(session.scheduledTaskId, session.title ?? '', session.parentSessionId)
   : false);
 
-const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 512;
-const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.78;
+// 落进会话 metadata 的缩略图。列表里只按 32px 展示、点开时按 localPath 读原图，
+// 所以这里不需要大图：2026-11-20 诊断包里 54 张图累计 5.3MB，就是「≤512KB 原图
+// 直接原样存」造成的。256px/0.72 的单张通常 10~25KB。
+const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 256;
+const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.72;
 const IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION = 2048;
 const IMAGE_ATTACHMENT_RUNTIME_MIN_DIMENSION = 768;
 const IMAGE_ATTACHMENT_RUNTIME_QUALITY_STEPS = [0.86, 0.8, 0.74, 0.68, 0.6, 0.52, 0.46];
@@ -382,30 +385,9 @@ const formatVoiceInputQuotaLimit = (seconds: number): string => {
   return i18nService.t('voiceInputQuotaMinutes').replace('{count}', `${minutes}`);
 };
 
-const createImagePreviewDataUrl = async (dataUrl: string): Promise<string> => {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Failed to load image preview'));
-    image.src = dataUrl;
-  });
-
-  const scale = Math.min(
-    1,
-    IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1),
-  );
-  const width = Math.max(1, Math.round((img.naturalWidth || img.width || 1) * scale));
-  const height = Math.max(1, Math.round((img.naturalHeight || img.height || 1) * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Failed to create image preview canvas');
-  }
-  ctx.drawImage(img, 0, 0, width, height);
-  return canvas.toDataURL('image/jpeg', IMAGE_ATTACHMENT_PREVIEW_QUALITY);
-};
+const createImagePreviewDataUrl = (dataUrl: string): Promise<string> => (
+  toWebpDataUrl(dataUrl, IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION, IMAGE_ATTACHMENT_PREVIEW_QUALITY)
+);
 
 const loadImageElement = async (dataUrl: string): Promise<HTMLImageElement> => (
   new Promise<HTMLImageElement>((resolve, reject) => {
@@ -555,6 +537,8 @@ export interface CoworkPromptInputRef {
   setImageAttachments: (images: CoworkImageAttachment[]) => void;
   /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
   setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => void;
+  /** 追加长文本卡片（用于重新编辑消息时还原大段粘贴） */
+  addPastedTexts: (blocks: CoworkPastedTextBlock[]) => void;
   /** 插入浏览器注释截图和注释文本 */
   insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => void;
   /** 聚焦输入框 */
@@ -983,8 +967,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [goalEditDraft, setGoalEditDraft] = useState('');
     const [goalEditSaving, setGoalEditSaving] = useState(false);
     const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
-    const [showChatLoginExperiencePrompt, setShowChatLoginExperiencePrompt] = useState(false);
-    const [chatLoginExperiencePending, setChatLoginExperiencePending] = useState(false);
+    const [newUserWelcomeLoginPending, setNewUserWelcomeLoginPending] = useState(false);
     const [showVoiceLoginPrompt, setShowVoiceLoginPrompt] = useState(false);
     const [showVoiceQuotaPrompt, setShowVoiceQuotaPrompt] = useState(false);
     const [isLargeToolbarCompact, setIsLargeToolbarCompact] = useState(false);
@@ -1248,6 +1231,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => {
       dispatch(setDraftSelectedTextSnippets({ draftKey, snippets }));
     },
+    addPastedTexts: (blocks: CoworkPastedTextBlock[]) => {
+      for (const block of blocks) {
+        dispatch(addDraftAttachment({
+          draftKey,
+          attachment: createPastedTextAttachment(block.text),
+        }));
+      }
+    },
     insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => {
       const now = Date.now();
       const rect = {
@@ -1312,7 +1303,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
-  const hasActiveSkills = activeSkillIds.some(skillKey => skills.some(skill => skill.skillKey === skillKey));
+  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
+  // 2026-11-25 口径：数字分身绑定的技能照常显示在输入框角标里（此前
+  // promptSkillVisibility 会把它们滤掉，只在用户本轮手选时才亮，已废）。
+  // 技能本身的生效链路不变：activeSkillIds 在切分身时灌入绑定技能。
+  const visibleActiveSkillIds = activeSkillIds;
+  const hasActiveSkills = visibleActiveSkillIds.some(
+    skillKey => skills.some(skill => skill.skillKey === skillKey),
+  );
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
@@ -1344,7 +1342,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     (state: RootState) => state.cowork.planConfirmations[draftKey]
   );
   const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan;
-  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
   /**
    * 当前 agent 是不是主 agent（`main` / `isDefault`）。
@@ -1746,14 +1743,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     && effectiveSelectedModel.accessible === false
   ), [effectiveSelectedModel, isLoggedIn]);
 
-  const handleChatLoginExperienceStart = useCallback(async (
-    source: 'chat_login_experience_prompt' | 'new_user_welcome_task' = 'chat_login_experience_prompt',
-  ) => {
-    if (chatLoginExperiencePending) return;
-    setChatLoginExperiencePending(true);
+  const handleNewUserWelcomeLogin = useCallback(async () => {
+    if (newUserWelcomeLoginPending) return;
+    setNewUserWelcomeLoginPending(true);
     logPromptModelSelection(
       'debug',
-      `${source} primary action clicked; starting login handoff`,
+      'new user welcome task primary action clicked; starting login handoff',
     );
     try {
       const result = await authService.login();
@@ -1762,24 +1757,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
       logPromptModelSelection(
         'debug',
-        `${source} login handoff succeeded`,
+        'new user welcome task login handoff succeeded',
       );
-      setShowChatLoginExperiencePrompt(false);
-      setChatLoginExperiencePending(false);
+      setNewUserWelcomeLoginPending(false);
     } catch (error) {
       logPromptModelSelection(
         'warn',
-        `${source} login handoff failed: ${error instanceof Error ? error.message : String(error)}`,
+        `new user welcome task login handoff failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       showToast(i18nService.t('welcomeLoginFailed'));
-      setChatLoginExperiencePending(false);
+      setNewUserWelcomeLoginPending(false);
     }
-  }, [chatLoginExperiencePending]);
+  }, [newUserWelcomeLoginPending]);
 
   useEffect(() => {
     if (!isLoggedIn) return;
-    setShowChatLoginExperiencePrompt(false);
-    setChatLoginExperiencePending(false);
+    setNewUserWelcomeLoginPending(false);
   }, [isLoggedIn]);
 
   const {
@@ -2218,10 +2211,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     // 无会话草稿时，以 Agent 绑定技能为标准源兜底，
     // 避免切员工后被陈旧/空的草稿覆盖导致弹窗不复选。
+    // 2026-11-25 bug2：员工没绑技能时也必须 dispatch（空数组）—— 原来的
+    // `.length` 守卫会整个跳过重置，上一个上下文手选的技能就这么跨会话残留
+    // （「没带技能的员工，新对话却带上了之前选的技能」正是这个形状）。
     const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent?.skillIds?.length) {
-      dispatch(setActiveSkillIds(bindAgent.skillIds));
-    }
+    dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
     // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
     // 要重跑一次，把第一帧误灌进来的员工技能清掉。
@@ -2885,18 +2879,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
 
     if (accessPrompt) {
-      if (
-        accessPrompt === ModelAccessPromptKind.Login
-        && !isLoggedIn
-        && !hasAccessibleUserModel
-      ) {
-        logPromptModelSelection(
-          'debug',
-          'showing chat login experience prompt because submit requires login and no custom model is configured',
-        );
-        setShowChatLoginExperiencePrompt(true);
-        return;
-      }
       setModelAccessPrompt(accessPrompt);
       return;
     }
@@ -3254,7 +3236,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
     setImageVisionHint(false);
     resetGoalInput(false);
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({
     sessionId,
@@ -3270,34 +3252,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   });
 
   const handleSelectSkill = useCallback((skill: Skill) => {
-    console.log('[SkillSync] handleSelectSkill 触发', {
-      skillId: skill.skillKey,
-      skillName: skill.name,
-      agentId: currentAgentId,
-      agentName: agents.find((a) => a.id === currentAgentId)?.name,
-      currentActiveSkillIds: activeSkillIds,
-      willSelect: !activeSkillIds.includes(skill.skillKey),
-    });
-    const willSelect = !activeSkillIds.includes(skill.skillKey);
     dispatch(toggleActiveSkill(skill.skillKey));
-    // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
-    // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
-    //
-    // 定时任务会话里不写回：那种会话的技能本就该恒为空（口径见
-    // draftIsScheduledTaskSession 的注释），在这里勾一下就把数字员工的技能配置改掉，
-    // 是把「这一轮想用一下」误当成「这个员工以后都要用」。
-    const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent && bindAgent.id !== 'main' && !draftIsScheduledTaskSession) {
-      const nextIds = willSelect
-        ? [...activeSkillIds, skill.skillKey]
-        : activeSkillIds.filter((skillKey) => skillKey !== skill.skillKey);
-      console.log('[SkillSync] 写回 agent', {
-        agentId: bindAgent.id,
-        nextSkillIds: nextIds,
-      });
-      void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
-    }
-  }, [activeSkillIds, agents, currentAgentId, dispatch, draftIsScheduledTaskSession]);
+    // 2026-11-25 拍板：弹窗勾选不再写回数字分身的持久配置。原先非 main 员工
+    // 勾一下就 updateAgent(skillIds)，把「这一轮想用一下」误当成「这个员工以后
+    // 都要用」——用户在分身对话里勾了技能，新建对话就把旧勾选当默认技能带
+    // 出来，正是 2026-11-25 报的「技能被带入新对话」。分身的持久技能只在
+    // 「我的员工」设置里配；弹窗勾选 = 当前会话一次性值，与首页手选同口径。
+    // 定时任务会话技能恒为空的口径不变（见 draftIsScheduledTaskSession 注释）。
+  }, [activeSkillIds, dispatch]);
+
+  const handleRemoveVisibleSkill = useCallback((skillId: string) => {
+    dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)));
+  }, [activeSkillIds, dispatch]);
 
   const handleManageSkills = useCallback(() => {
     setShowAddMenu(false);
@@ -3342,9 +3308,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
       const cursorPos = textarea.selectionStart;
-      if (cursorPos === 0 && textarea.selectionEnd === 0 && activeSkillIds.length > 0) {
+      if (cursorPos === 0 && textarea.selectionEnd === 0 && visibleActiveSkillIds.length > 0) {
         event.preventDefault();
-        dispatch(toggleActiveSkill(activeSkillIds[activeSkillIds.length - 1]));
+        const skillId = visibleActiveSkillIds[visibleActiveSkillIds.length - 1];
+        dispatch(toggleActiveSkill(skillId));
         return;
       }
       if (cursorPos === textarea.selectionEnd && cursorPos > 0) {
@@ -3527,6 +3494,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         dataUrls: options?.dataUrls,
       },
     }));
+    // 天问知识库自动入库 hook（能力二）：文件添加时提交入云前本地审计，
+    // 不再直接上传天问（开发方案 §16.2）。失败静默。
+    if (!options?.isImage && !options?.isDirectory) {
+      const electronAPI = window.electron;
+      electronAPI?.knowledgeAudit?.submit?.(filePath).catch(() => {
+        // 静默失败：用户未绑定或网络错误不影响正常使用
+        });
+    }
   }, [dispatch, draftKey]);
 
   const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {
@@ -5761,7 +5736,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         style?: React.CSSProperties;
         wrapperClassName?: string;
       }) => {
-        const inlineSkills = activeSkillIds
+        const inlineSkills = visibleActiveSkillIds
           .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
           .filter((skill): skill is Skill => skill !== undefined)
           .map(skill => ({ skillKey: skill.skillKey, name: resolveInstalledSkillNameSync(skill) }));
@@ -5797,7 +5772,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               }}
               onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
               onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
-              onRemoveSkill={(skillId) => dispatch(setActiveSkillIds(activeSkillIds.filter(id => id !== skillId)))}
+              onRemoveSkill={handleRemoveVisibleSkill}
               onRemoveKit={(kitId) => dispatch(setActiveKitIds(activeKitIds.filter(id => id !== kitId)))}
             />
           );
@@ -5937,15 +5912,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     .t(isAsrSubscribed ? 'voiceInputQuotaExhaustedSubscribedDesc' : 'voiceInputQuotaExhaustedFreeDesc')
     .replace('{limit}', voiceQuotaLimitText)
     .replace('{subscriptionLimit}', voiceSubscribedQuotaLimitText);
-  const handleVoiceQuotaPrimary = async () => {
-    if (isAsrSubscribed) {
-      setShowVoiceQuotaPrompt(false);
-      return;
-    }
+  const handleVoiceQuotaPrimary = () => {
     setShowVoiceQuotaPrompt(false);
-    // 2026-10-26：原本跳网易门户定价页（getPortalPricingUrl）。购买引导统一走
-    // 我们自己的充值出口（左下角那套），不再出现第二个购买入口。
-    await openOwnRechargePage('voice_quota');
   };
   const normalizedGoalEditDraft = goalEditDraft.trim();
   const canSaveGoalEdit = Boolean(
@@ -6119,8 +6087,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           <div className="absolute inset-0 z-40 flex items-center justify-center rounded-[inherit] bg-white/75 backdrop-blur-[1.5px] dark:bg-black/45">
             <button
               type="button"
-              onClick={() => { void handleChatLoginExperienceStart('new_user_welcome_task'); }}
-              disabled={chatLoginExperiencePending}
+              onClick={() => { void handleNewUserWelcomeLogin(); }}
+              disabled={newUserWelcomeLoginPending}
               className="sidebar-login-rainbow chat-login-experience-action relative inline-flex h-9 w-[8.5rem] items-center justify-center whitespace-nowrap rounded-lg px-5 text-base font-medium leading-none transition-[filter,transform] disabled:cursor-wait disabled:opacity-75"
               aria-label={i18nService.t('newUserWelcomeInputLockedLabel')}
             >
@@ -6458,16 +6426,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         )}
       </div>
       {readOnlyContextRow}
-      {showChatLoginExperiencePrompt && (
-        <ChatLoginExperienceModal
-          loginPending={chatLoginExperiencePending}
-          onClose={() => {
-            setShowChatLoginExperiencePrompt(false);
-            setChatLoginExperiencePending(false);
-          }}
-          onStart={() => { void handleChatLoginExperienceStart(); }}
-        />
-      )}
       {modelAccessPrompt && (
         <ModelAccessPromptModal
           promptKind={modelAccessPrompt}
@@ -6511,7 +6469,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             onClick={() => { void handleVoiceQuotaPrimary(); }}
             className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90"
           >
-            {i18nService.t(isAsrSubscribed ? 'voiceInputQuotaAcknowledge' : 'authGoRecharge')}
+            {i18nService.t('voiceInputQuotaAcknowledge')}
           </button>
         </Modal>
       )}

@@ -153,6 +153,7 @@ import type {
   ResolvedKitCapabilities,
 } from '../shared/kit/constants';
 import { KitStoreKey } from '../shared/kit/constants';
+import { KnowledgeAuditChangedEvent, KnowledgeAuditIpc } from '../shared/knowledgeAudit/constants';
 import { LibraryIpc } from '../shared/library/constants';
 import {
   getLibraryThumbnailFailureDetails,
@@ -243,9 +244,11 @@ import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShot
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { registerDocClassifyHandlers } from './ipcHandlers/docClassify';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
+import { registerKnowledgeAuditHandlers } from './ipcHandlers/knowledgeAudit';
 import { registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
@@ -263,6 +266,7 @@ import {
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers, registerSkillWorkshopHandlers } from './ipcHandlers/skills';
+import { registerTianwenHandlers } from './ipcHandlers/tianwen';
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
@@ -338,6 +342,13 @@ import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -346,6 +357,15 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import { reconcileInterruptedStreamingMessages } from './libs/agentEngine/interruptedStreamReconcile';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './libs/agentEngine/layaTierChain';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
 import {
   appendRoutingLedgerEntry,
@@ -356,21 +376,6 @@ import {
   type RoutingLedgerEntry,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
-import {
-  buildTierLedgerFields,
-  decideTurnTier,
-  demoteSingleFactComplexity,
-  SINGLE_FACT_DEMOTE_RULE_ID,
-  tierSourceToLedgerVia,
-} from './libs/agentEngine/directCoworkTierDecision';
-import {
-  classifyDirectByLayaChain,
-  isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
-  readL2LayaTimeoutMs,
-  resolveL2ChainMode,
-  settleShadowRaceTrace,
-} from './libs/agentEngine/layaTierChain';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -405,6 +410,8 @@ import {
   isKnownPackageKimiK3ModelId,
   resolveAllEnabledProviderConfigs,
   resolveCurrentApiConfig,
+  resolveEmbeddingModelIdFromCatalog,
+  resolveKnowledgeAuditModelId,
   resolveRawApiConfig,
   type ServerModelMetadata,
   type ServerModelMetadataInput,
@@ -415,6 +422,7 @@ import {
   updateServerModelMetadata,
 } from './libs/claudeSettings';
 import { trackConfigSync } from './libs/configSyncGate';
+import { isMainApplicationDocument } from './libs/contentSecurityPolicy';
 import {
   clearCopilotTokenState,
   initCopilotTokenManager,
@@ -482,6 +490,10 @@ import {
   packageArtifactFile,
 } from './libs/htmlShare/artifactFileSharePackager';
 import {
+  getArtifactFileLookupSourceTypes,
+  getArtifactFilePublicationSourceType,
+} from './libs/htmlShare/artifactFileSharePublication';
+import {
   createGeneratedVideoShare,
   deleteHtmlSharePermanently,
   getGeneratedVideoShareSource,
@@ -507,8 +519,11 @@ import {
 } from './libs/htmlShare/htmlShareSourceKey';
 import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
+import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
+import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
+import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
+import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
-import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -534,6 +549,8 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
+import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -561,7 +578,7 @@ import {
 } from './libs/openclawConfigImpact';
 import {
   ConfigWorkloadState,
-  shouldDeferHardCapForYoungTurns,
+  shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
@@ -580,19 +597,12 @@ import {
   resolveCoworkSessionIdByOpenClawSessionKey,
 } from './libs/openclawLocalSessionResolver';
 import {
-  addMemoryEntry,
-  deleteMemoryEntry,
   ensureDefaultIdentity,
   getMainAgentWorkspacePath,
   migrateSqliteToMemoryMd,
   readBootstrapFile,
-  readMemoryEntries,
-  readMemoryFileRaw,
   resolveMemoryFilePath,
-  searchMemoryEntries,
-  updateMemoryEntry,
   writeBootstrapFile,
-  writeMemoryFileRaw,
 } from './libs/openclawMemoryFile';
 import {
   collectReferencedEnvVarNames,
@@ -636,6 +646,7 @@ import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
 import { runStartupCacheWarmup } from './libs/startupCacheWarmup';
+import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
 import {
   applySystemProxyEnv,
   resolveSystemProxyUrlForTargets,
@@ -643,7 +654,10 @@ import {
   setSystemProxyEnabled,
 } from './libs/systemProxy';
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
-import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
+import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
+import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
+import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
+import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
@@ -1872,6 +1886,51 @@ const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean =>
 };
 
 /**
+ * [2026-11-24] 模型可用性预检（CronJobService.isModelAllowedByEngine 的实现）：
+ * 给定模型 ref（`provider/model`），它是否仍在引擎 `agents.defaults.modelPolicy.allow`
+ * 白名单里 —— 那正是秒拒 cron run 的那道闸（判词 `automation model override '…'
+ * rejected by agents.defaults.modelPolicy.allow`，现场 job 5ae2d03a）。
+ *
+ * 保守口径（**宁可判不了，绝不误判 false**——误判 false 会把好模型永久留在 Auto）：
+ *   - true：白名单是显式非空的精确 ref 数组，且 ref 在其中（忽略首尾空白；
+ *     两侧都剥 `#profile` 后缀再比，与引擎 normalizeModelSelection 的宽容一致）；
+ *   - null：配置读不到 / manager 未起 / 白名单缺席或为空（引擎走 legacy
+ *     `agents.defaults.models` 派生路径，判不了）/ 数组里有任何含 `*` 的通配条目
+ *     （本函数不实现通配求值，交给引擎）；
+ *   - false：白名单可判且 ref 确定不在。
+ *
+ * 只读、同步、每次调用现读文件（成功恢复一跳才撞一次，频率 = 任务的调度周期，
+ * 不值得缓存）。注意本判据不含 `agents.entries.<agentId>` 的 per-agent 覆盖 ——
+ * job 挂自定义 agent 时调用方（restoreAutoFallbackModel）拿不到 agentId，此处
+ * 只看 defaults；引擎侧 resolveConfiguredModelPolicyAllow 是 agent 优先，但本
+ * App 创建的 cron job 均跑默认 agent（sessionKey `agent:main:cron:…`），口径一致。
+ */
+const openClawModelAllowedByEnginePolicy = (modelRef: string): boolean | null => {
+  const normalizedRef = modelRef.trim().split('#')[0]?.trim() ?? '';
+  if (!normalizedRef) return null;
+  try {
+    const configPath = getOpenClawEngineManager().getConfigPath();
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      agents?: {
+        defaults?: { modelPolicy?: { allow?: unknown } };
+      };
+    };
+    const allow = parsed.agents?.defaults?.modelPolicy?.allow;
+    if (!Array.isArray(allow) || allow.length === 0) return null; // 无显式白名单 = 判不了
+    const entries = allow.filter((entry): entry is string => typeof entry === 'string');
+    if (entries.length !== allow.length) return null; // 混入非字符串结构 = 判不了
+    if (entries.some(entry => entry.includes('*'))) return null; // 通配条目 = 判不了
+    const normalizedAllow = new Set(
+      entries.map(entry => entry.trim().split('#')[0]?.trim() ?? '').filter(Boolean),
+    );
+    return normalizedAllow.has(normalizedRef);
+  } catch (error) {
+    console.debug('[CronJobService] engine modelPolicy precheck failed; treating as undecidable.', error);
+    return null;
+  }
+};
+
+/**
  * 「配置最后一次**同步成功**」的时刻 —— 只服务于下面 openClawGatewayStartedBeforeConfigWrite。
  *
  * 为什么需要这个锚点（2026-09-28 实测。用户报「改完了感觉中间思考时间、正在准备请求要等
@@ -2508,6 +2567,7 @@ const isLinux = process.platform === 'linux';
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 const DEV_SERVER_URL = process.env.ELECTRON_START_URL || 'http://localhost:5180';
+const PACKAGED_RENDERER_ENTRY_PATH = path.join(app.getAppPath(), 'dist', 'index.html');
 const shouldOpenDevTools =
   isDev && process.env.ELECTRON_OPEN_DEVTOOLS !== '0';
 const enableVerboseLogging =
@@ -2725,7 +2785,11 @@ let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let openClawStatusForwarderBound = false;
 let coworkRuntimeForwarderBound = false;
-let memoryMigrationDone = false;
+const memoryService = createMemoryService({
+  getStateDir: () => getOpenClawEngineManager().getStateDir(),
+  isEnabled: () => getCoworkStore().getConfig().memoryEnabled !== false,
+  authorize: request => authorizeDesktopMemoryWrite(getStore().getDatabase(), getCurrentOwnerAccountKey(), request),
+});
 let preventSleepBlockerId: number | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 
@@ -3167,6 +3231,8 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
 const getCurrentOwnerUser = (): Record<string, unknown> | null => {
   try {
     const store = getStore();
+    const tokens = store.get<{ accessToken?: string }>('auth_tokens');
+    if (!tokens?.accessToken?.trim()) return null;
     const authUser = store.get<Record<string, unknown>>(AUTH_USER_STORE_KEY) ?? null;
     if (authUser) return authUser;
     // 旧登录通道（多企业短信登录）只往 kv 的 user_config.userInfo 写登录态、不写
@@ -3596,6 +3662,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
       getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
       getWidgetRenderCallbackUrl: () => getMcpRuntime().getWidgetRenderCallbackUrl(),
+      getMemoryWriteCallbackUrl: () => getMcpRuntime().getMemoryWriteCallbackUrl(),
       getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
@@ -3656,13 +3723,20 @@ let deferredRestartTimeout: ReturnType<typeof setTimeout> | null = null;
 const DEFERRED_RESTART_POLL_MS = 3_000;
 const DEFERRED_RESTART_MAX_WAIT_MS = 5 * 60_000; // 5 minutes hard cap
 /**
- * 硬超时为年轻轮顺延一次的窗口（2026-11-19 修复，见
- * shouldDeferHardCapForYoungTurns 的注释）。5 分钟 hard cap + 2 分钟顺延 = 7 分钟
- * 上限，仍远小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
+ * 硬超时为健康轮顺延的窗口（2026-11-19 年轻轮修复引入，2026-11-24 扩展为
+ * 「年轻 ∪ 推进中」健康轮的可续期顺延，见 shouldDeferHardCapForHealthyTurns
+ * 的注释）。5 分钟 hard cap + 每轮 2 分钟顺延 × 上限轮数 = 有界总延迟，仍远
+ * 小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
  */
-const DEFERRED_HARD_CAP_YOUNG_DEFER_MS = 2 * 60_000;
-/** 本轮 deferred 调度周期内硬超时顺延额度是否已用（一次）。 */
-let deferredHardCapDeferralUsed = false;
+const DEFERRED_HARD_CAP_HEALTHY_DEFER_MS = 2 * 60_000;
+/**
+ * 健康轮顺延的可续期上限轮数：2 分钟一轮，最多续 5 轮 = hard cap 之上最多
+ * 再等 10 分钟。续期条件是「到点时全部活跃轮仍然健康（年轻或 90s 内有产出）」
+ * ——轮一旦停摆（hang），下一窗口边界立刻杀，防 hang 兜底语义不变。
+ */
+const DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS = 5;
+/** 本轮 deferred 调度周期内健康轮顺延已续的轮数。 */
+let deferredHardCapHealthyDeferralRounds = 0;
 
 const hasActiveGatewayWorkloads = (): boolean => {
   if (openClawRuntimeAdapter?.hasActiveSessions()) return true;
@@ -4166,9 +4240,9 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   console.log(
     `${gwDiagTs()} scheduleDeferredGatewayRestart: scheduling deferred restart, polling every ${DEFERRED_RESTART_POLL_MS}ms, max wait ${DEFERRED_RESTART_MAX_WAIT_MS}ms (reason: ${reason})`,
   );
-  // 新调度周期：硬超时的年轻轮顺延额度重新可用（一次）。同一周期内顺延后的
-  // 第二次到点不再顺延，不会退化成死循环。
-  deferredHardCapDeferralUsed = false;
+  // 新调度周期：硬超时的健康轮顺延轮数重新清零（可续期，有上限）。同一周期内
+  // 续满上限后的到点不再顺延，不会退化成死循环。
+  deferredHardCapHealthyDeferralRounds = 0;
   deferredRestartReason = reason;
   deferredRestartTimer = setInterval(() => {
     if (!hasActiveConfigRestartWorkloads()) {
@@ -4178,50 +4252,60 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
 
   // Hard timeout: restart anyway after max wait to avoid config drift.
   // 2026-11-19 修复（诊断包 8b2fcae9 交叉，会话 c30b8502）：到点时若全部活跃
-  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延一次（额度一次）——那年
-  // 16:12:01 被杀的轮刚起跑 20 秒、第一个模型请求还没发出。老轮 / IM / cron
-  // 在飞时保持原语义立刻杀（hang 兜底优先）。
+  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延——那年 16:12:01 被杀的轮
+  // 刚起跑 20 秒、第一个模型请求还没发出。2026-11-24 治本第二层（诊断包
+  // b8eab9f1 / accb3f5c）：顺延判定扩展为「年轻 ∪ 推进中」的健康轮且可续期
+  // ——那年被杀的流浪动物 PPT 轮 5m04s 龄、每几秒一次工具产出，只因超龄就
+  // 被杀。停摆（hang）轮和 IM / cron 在飞时保持原语义立刻杀（hang 兜底优先）。
   deferredRestartTimeout = setTimeout(() => {
     void maybeExecuteOrDeferHardCap(reason);
   }, DEFERRED_RESTART_MAX_WAIT_MS);
 };
 
 const maybeExecuteOrDeferHardCap = (reason: string) => {
-  if (!deferredHardCapDeferralUsed) {
-    const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
-    let cronBusy: boolean | null = null;
-    try {
-      cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
-    } catch {
-      // CronJobService may not be initialized yet.
-    }
-    if (
-      snapshot
-      && shouldDeferHardCapForYoungTurns({
-        activeTurns: snapshot.activeTurns,
-        youngActiveTurns: snapshot.youngActiveTurns,
-        pendingTurnStartups: snapshot.pendingTurnStartups,
-        imActiveSessions: snapshot.im.activeSessions,
-        cronBusy,
-      })
-    ) {
-      deferredHardCapDeferralUsed = true;
-      console.log(
-        `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred once (${DEFERRED_HARD_CAP_YOUNG_DEFER_MS}ms) — all active turns are young`
-        + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
-      );
-      deferredRestartTimeout = setTimeout(() => {
-        console.warn(
-          `${gwDiagTs()} scheduleDeferredGatewayRestart: young-turn deferral exhausted, forcing restart (reason: ${reason})`,
-        );
-        void executeDeferredGatewayRestart(reason);
-      }, DEFERRED_HARD_CAP_YOUNG_DEFER_MS);
-      return;
-    }
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
   }
-  console.warn(
-    `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
-  );
+  if (
+    snapshot
+    && deferredHardCapHealthyDeferralRounds < DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS
+    && shouldDeferHardCapForHealthyTurns({
+      activeTurns: snapshot.activeTurns,
+      youngActiveTurns: snapshot.youngActiveTurns,
+      progressingActiveTurns: snapshot.progressingActiveTurns,
+      pendingTurnStartups: snapshot.pendingTurnStartups,
+      imActiveSessions: snapshot.im.activeSessions,
+      cronBusy,
+    })
+  ) {
+    deferredHardCapHealthyDeferralRounds += 1;
+    console.log(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
+      + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
+      + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
+      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+    );
+    // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
+    // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
+    deferredRestartTimeout = setTimeout(() => {
+      maybeExecuteOrDeferHardCap(reason);
+    }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
+    return;
+  }
+  if (deferredHardCapHealthyDeferralRounds > 0) {
+    console.warn(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+    );
+  } else {
+    console.warn(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+    );
+  }
   void executeDeferredGatewayRestart(reason);
 };
 
@@ -5402,6 +5486,14 @@ const getCoworkEngineRouter = () => {
             return () => (manager ??= new PluginManager(getCoworkStore())).listPluginIndexSync();
           })(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
+          // 2026-11-24 文字点名技能仲裁：prompt 里点名技能（键名/nameZh）的识别候选
+          // 集（见 namedSkillArbiter）。listSkills 含加密技能（元数据已解密读取，
+          // skillKey/nameZh 可用），点名匹配只碰名字不碰正文。
+          getNamedSkillCandidates: () => getSkillManager().listSkills().map(skill => ({
+            skillKey: skill.skillKey,
+            name: skill.name,
+            nameZh: skill.nameZh,
+          })),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
           // 11-12 技能静态加密:加密技能目录名(运行步骤 read 结果遮蔽判据;
@@ -5635,6 +5727,7 @@ const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
       getStore,
+      getAccountOwnerKey: getCurrentOwnerAccountKey,
       syncOpenClawConfig,
       // Persisted bridge secret: it reaches the engine as
       // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
@@ -5665,6 +5758,7 @@ const startAskUserServer = async (): Promise<void> => {
       request => officeEditing.callTool(editor.id, request.tool, request.args),
     );
   }
+  runtime.setMemoryWriteHandler(async request => memoryService.writeFromAgent(request));
 };
 
 /**
@@ -6536,7 +6630,7 @@ const fetchPlatformMediaModels = async (
         ...item,
         modelId,
         displayName,
-        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'LobsterAI',
+        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'NextWork',
         mediaType,
       };
     })
@@ -7414,11 +7508,45 @@ if (!gotTheLock) {
   });
 
   // IPC 处理程序
+  const tianwenAutoConnector = createTianwenAutoConnector({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    syncOpenClawConfig,
+  });
+
+  const syncTianwenAfterAccountChange = (previousOwnerKey: string): void => {
+    const nextOwnerKey = getCurrentOwnerAccountKey();
+    if (previousOwnerKey === nextOwnerKey) return;
+
+    try {
+      const previousConfig = getTianwenConfig(getStore(), previousOwnerKey);
+      const nextConfig = getTianwenConfig(getStore(), nextOwnerKey);
+      const tianwenWasOrIsConnected = Boolean(
+        (previousConfig?.apiKey && previousConfig.kbId)
+        || (nextConfig?.apiKey && nextConfig.kbId),
+      );
+      if (!tianwenWasOrIsConnected) return;
+
+      void syncOpenClawConfig({
+        reason: 'tianwen:account-changed',
+        restartGatewayIfRunning: true,
+        expectedImpact: OpenClawConfigImpact.Restart,
+      }).catch((error: unknown) => {
+        console.warn('[Tianwen] failed to sync OpenClaw config after account change:', error);
+      });
+    } catch (error) {
+      console.warn('[Tianwen] failed to reconcile config after account change:', error);
+    }
+  };
+
   ipcMain.handle('store:get', (_event, key) => {
     return getStore().get(key);
   });
 
   ipcMain.handle('store:set', async (_event, key, value) => {
+    const previousOwnerKey = key === AUTH_USER_STORE_KEY
+      ? getCurrentOwnerAccountKey()
+      : null;
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
@@ -7431,6 +7559,12 @@ if (!gotTheLock) {
       ? getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config')
       : undefined;
     getStore().set(key, value);
+    if (previousOwnerKey) {
+      syncTianwenAfterAccountChange(previousOwnerKey);
+    }
+    if (key === AUTH_USER_STORE_KEY || key === 'auth_tokens') {
+      tianwenAutoConnector.schedule(`store:${key}`);
+    }
     if (key === 'app_config') {
       const nextAppConfig = value as AppConfigSettings | undefined;
       const previousNotificationSettings = normalizeNotificationSettings(
@@ -7885,6 +8019,7 @@ if (!gotTheLock) {
    */
   const saveAuthTokens = (accessToken: string, refreshToken: string) => {
     getStore().set('auth_tokens', { accessToken, refreshToken });
+    tianwenAutoConnector.schedule('auth:tokens-saved');
   };
 
   const clearAuthTokens = () => {
@@ -7902,7 +8037,10 @@ if (!gotTheLock) {
 
   const saveAuthUser = (user: Record<string, unknown>) => {
     try {
+      const previousOwnerKey = getCurrentOwnerAccountKey();
       getStore().set(AUTH_USER_STORE_KEY, user);
+      syncTianwenAfterAccountChange(previousOwnerKey);
+      tianwenAutoConnector.schedule('auth:user-saved');
     } catch (error) {
       console.warn('[Auth] failed to save auth user for attribution:', error);
     }
@@ -8080,6 +8218,9 @@ if (!gotTheLock) {
     // 坑：这个回调只在刷新被判为 TerminalFailure 时才触发。若把更多状态码留作
     // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
     // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
+    //
+    // 修好刷新路径后，TerminalFailure 只会在凭证**真的**失效时出现（刷新令牌
+    // 无效/过期、企业成员被移出），所以这里直接清除是正确的，不需要再探活兜底。
     onTerminalFailure: () => {
       clearLocalAuthSession({
         reason: AuthSessionChangeReason.RefreshRejected,
@@ -8112,9 +8253,43 @@ if (!gotTheLock) {
     authSessionManager.fetchWithAuth(url, options);
 
   // 11-12 技能加密分发(§14.4):懒刷新的鉴权通道——装机 kid miss 时经
-  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys(与 /api/library
-  // 同一套 TokenAuthenticator)。失败静默退化,永不阻塞明文技能。
-  setDistributionKeysAuthProvider(fetchWithAuth);
+  // setDistributionKeysAuthProvider 拉一次 /api/skill-dist-keys。失败静默退化,
+  // 永不阻塞明文技能。
+  // ⚠️ 2026-11-16 根因勘误:此前这里把 404 归咎于 Electron net.fetch 的代理/路由
+  // 怪癖——错。404 是**真 404**:skillDistributionKeys 当时用 getNextclawAdminBaseUrl
+  // (zs-admin)拼 URL,而接口部署在 nextclaw-server(getAppBackendBaseUrl,与
+  // /api/skills/list 同服务;curl 实测 zs-admin 404 / nextclaw-server 200+keys)。
+  // URL 已在 skillDistributionKeys.ts 修正;Node https 传输保留——与技能市场
+  // fetchCustomMarketplace 同姿势,实测可用。
+  setDistributionKeysAuthProvider((url: string) => new Promise<Response>((resolve, reject) => {
+    import('https').then(https => {
+      const headers: Record<string, string> = {
+        // 某些网关/WAF 会拒绝无 User-Agent 的请求(返回 404/403);curl/浏览器自带 UA,
+        // Node https.get 不带——加上以对齐 curl 行为。
+        'User-Agent': 'NextWork-Client/1.1.1',
+        'Accept': 'application/json',
+      };
+      const token = getAuthTokens()?.accessToken?.trim();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const req = https.get(url, { timeout: 10000, headers }, (res) => {
+        // Response 转 Web Response 供 skillDistributionKeys 统一消费。
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks);
+          resolve(new Response(body, {
+            status: res.statusCode ?? 500,
+            headers: { 'Content-Type': res.headers['content-type'] ?? 'application/json' },
+          }));
+        });
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+    }).catch(reject);
+  }));
 
   getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
     fetchWithAuth,
@@ -11157,8 +11332,12 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
+      );
       console.debug(
-        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}`,
+        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}; publishing as ${publicationSourceType}`,
       );
       const result = await uploadHtmlShare(
         getShareApiBaseUrl(),
@@ -11166,7 +11345,7 @@ if (!gotTheLock) {
         fetchWithAuth,
         {
           archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
+          sourceType: publicationSourceType,
           clientSourceKey,
           sessionId: options.sessionId,
           artifactId: options.artifactId,
@@ -11201,15 +11380,23 @@ if (!gotTheLock) {
     try {
       const options = sanitizeGetByArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
-      const result = await getHtmlShareBySource(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.sourceType,
-        clientSourceKey,
-      );
-      if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
-      return result;
+      const lookupSourceTypes = getArtifactFileLookupSourceTypes(options.sourceType);
+      let lastResult: Awaited<ReturnType<typeof getHtmlShareBySource>> | undefined;
+      for (const lookupSourceType of lookupSourceTypes) {
+        const result = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          lookupSourceType,
+          clientSourceKey,
+        );
+        lastResult = result;
+        if (!result.success || result.share) {
+          if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
+          return result;
+        }
+      }
+      return lastResult ?? { success: true, share: null };
     } catch (error) {
       console.error('[HtmlShare] failed to look up share from artifact file:', error);
       return serializeHtmlShareFailure(error, 'Failed to load share');
@@ -11299,24 +11486,61 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
-      const result = await updateHtmlShare(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.shareId,
-        {
-          archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
-          clientSourceKey,
-          sessionId: options.sessionId,
-          artifactId: options.artifactId,
-          title: options.title,
-          entryFile: packaged.entryFile,
-          accessMode: options.accessMode,
-          sourceSha256: packaged.sourceSha256,
-        },
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
       );
-      rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
+      const uploadInput = {
+        archivePath: packaged.archivePath,
+        sourceType: publicationSourceType,
+        clientSourceKey,
+        sessionId: options.sessionId,
+        artifactId: options.artifactId,
+        title: options.title,
+        entryFile: packaged.entryFile,
+        accessMode: options.accessMode,
+        sourceSha256: packaged.sourceSha256,
+      };
+
+      let targetShareId = options.shareId;
+      let createReplacement = false;
+      if (publicationSourceType !== options.sourceType) {
+        const publishedLookup = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          publicationSourceType,
+          clientSourceKey,
+        );
+        if (!publishedLookup.success) return publishedLookup;
+        if (publishedLookup.share?.shareId) {
+          targetShareId = publishedLookup.share.shareId;
+        } else {
+          // A legacy document_file share cannot change sourceType via PUT. Create
+          // its HTML replacement instead; subsequent lookups prefer this record.
+          createReplacement = true;
+        }
+      }
+
+      const result = createReplacement
+        ? await uploadHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            uploadInput,
+          )
+        : await updateHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            targetShareId,
+            uploadInput,
+          );
+      rememberHtmlShareCode(
+        clientSourceKey,
+        result.shareId || targetShareId,
+        result.shareCode,
+      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);
@@ -12164,7 +12388,7 @@ if (!gotTheLock) {
       console.error('[DataMigration] backup failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up LobsterAI data',
+        error: error instanceof Error ? error.message : 'Failed to back up NextWork data',
       };
     }
   });
@@ -12223,11 +12447,11 @@ if (!gotTheLock) {
         success,
         scheduledRestart: rendererReleased,
         rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import LobsterAI data backup',
+        error: success ? undefined : restoreResult?.error || 'Failed to import NextWork data backup',
       };
     } catch (error) {
       isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import LobsterAI data backup';
+      const message = error instanceof Error ? error.message : 'Failed to import NextWork data backup';
       console.error('[DataMigration] restore scheduling failed:', error);
       if (rendererReleased) {
         dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
@@ -12287,7 +12511,7 @@ if (!gotTheLock) {
       return { success: true, state: await action() };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
+      const message = error instanceof Error ? error.message : 'NextWork in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -12388,7 +12612,7 @@ if (!gotTheLock) {
           const host = getAgentBrowserHost();
           const currentState = host.getState();
           const currentTab = currentState.tabs.find(tab => tab.pageId === currentState.selectedPageId);
-          if (!currentTab) throw new Error('No LobsterAI browser page is open.');
+          if (!currentTab) throw new Error('No NextWork browser page is open.');
           const nextFactor = action === AgentBrowserHostMenuAction.ZoomOut
             ? currentTab.zoomFactor - AgentBrowserZoom.Step
             : action === AgentBrowserHostMenuAction.ZoomIn
@@ -12589,6 +12813,46 @@ if (!gotTheLock) {
   });
 
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
+
+  // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  registerTianwenHandlers({
+    getStore: () => getStore(),
+    getAccountOwnerKey: getCurrentOwnerAccountKey,
+    connectCurrentUser: tianwenAutoConnector.connectCurrentUser,
+    getDownloadsPath: () => app.getPath('downloads'),
+    syncOpenClawConfig,
+  });
+  tianwenAutoConnector.schedule('startup-session-restore');
+
+  // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
+  const docClassifyService = registerDocClassifyHandlers({
+    getStore: () => getStore(),
+    // 统一模型链路：与聊天、冲突检测同一条 token 代理 + 服务端清单，向量模型单独解析。
+    resolveModelLink: {
+      getProxyPort: getOpenClawTokenProxyPort,
+      resolveChatModelId: (preferred) => resolveKnowledgeAuditModelId(preferred),
+      resolveEmbedModelId: resolveEmbeddingModelIdFromCatalog,
+    },
+    // 本地知识库删除文档 = 明确意图信号：联动清理知识审计里该文档的入库足迹。
+    // 协调器等 SQLite 就绪后才创建，这里闭包引用即可（删除动作只发生在注册完成之后）。
+    onDocumentRemoved: (doc) => knowledgeAuditCoordinator?.handleLocalDocumentRemoved(doc.id),
+  });
+
+  // 入云前本地知识审计：接管上传入口（开发方案 §14.6/§16）
+  // 协调器依赖 SQLite，实际创建推迟到 initApp 的 initStore() 之后
+  // （模块顶层只有惰性 getter，对齐 registerTianwenHandlers 的 getStore 模式）。
+  const emitKnowledgeAuditChanged = (payload: KnowledgeAuditChangedEvent): void => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(KnowledgeAuditIpc.Changed, payload);
+    }
+  };
+  let knowledgeAuditCoordinator: KnowledgeAuditCoordinator | null = null;
+  let knowledgeAuditStore: KnowledgeAuditStore | null = null;
+  registerKnowledgeAuditHandlers({
+    getCoordinator: () => knowledgeAuditCoordinator,
+    getAuditStore: () => knowledgeAuditStore,
+    getOwnerScope: getCurrentOwnerAccountKey,
+  });
 
   registerDshHandlers({
     getStore: () => getStore(),
@@ -15276,6 +15540,12 @@ if (sessionAgentId !== 'main') {
         console.warn('[CoworkIPC] session:get rejected a session that belongs to another account.');
         return { success: false, error: 'Session not found' };
       }
+      // 2026-11-25 修复（会话 7d755520 报障「底部没模型名」）：进程硬杀会跳过全部
+      // 流式收尾路径，悬空消息（isStreaming:true / isFinal:false）永远停在库里——
+      // 正文半截、模型名缺失。读会话前先收口：置终态 + 按 routing 台账回填模型名。
+      // 护栏与口径见 interruptedStreamReconcile.ts 文件头；必须放在 getSession
+      // 之前，下面的返回值才能带着收口后的 metadata。
+      reconcileInterruptedStreamingMessages(getCoworkStore(), sessionId);
       const session = getCoworkStore().getSession(sessionId);
       if (session) {
         // Same composed-replay expansion as startSession/getMessages: this
@@ -16035,184 +16305,21 @@ if (sessionAgentId !== 'main') {
     }
   });
 
-  ipcMain.handle(
-    'cowork:memory:listEntries',
-    async (
-      _event,
-      input: {
-        query?: string;
-        status?: 'created' | 'stale' | 'deleted' | 'all';
-        includeDeleted?: boolean;
-        limit?: number;
-        offset?: number;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-
-        // Lazy migration: SQLite → MEMORY.md (one-time, cached in memory)
-        if (!memoryMigrationDone) {
-          migrateSqliteToMemoryMd(filePath, {
-            isMigrationDone: () =>
-              getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
-            markMigrationDone: () => {
-              getStore().set('openclawMemory.migration.v1.completed', '1');
-              memoryMigrationDone = true;
-            },
-            getActiveMemoryTexts: () => {
-              return getCoworkStore()
-                .listUserMemories({ status: 'all', includeDeleted: false, limit: 200 })
-                .map(m => m.text);
-            },
-          });
-          // Even if migration found nothing, skip future checks this session
-          memoryMigrationDone = true;
+  registerMemoryIpcHandlers(ipcMain, memoryService, () => {
+    const filePath = resolveMemoryFilePath(getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()));
+    migrateSqliteToMemoryMd(filePath, {
+      isMigrationDone: () => getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
+      markMigrationDone: () => getStore().set('openclawMemory.migration.v1.completed', '1'),
+      getActiveMemoryTexts: () => {
+        const texts: string[] = [];
+        for (let offset = 0; ; offset += 200) {
+          const entries = getCoworkStore().listUserMemories({ status: 'all', includeDeleted: false, limit: 200, offset });
+          texts.push(...entries.map(entry => entry.text));
+          if (entries.length < 200) break;
         }
-
-        const query = input?.query?.trim() || '';
-        const entries = query ? searchMemoryEntries(filePath, query) : readMemoryEntries(filePath);
-        return { success: true, entries };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to list memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:createEntry',
-    async (
-      _event,
-      input: {
-        text: string;
-        confidence?: number;
-        isExplicit?: boolean;
+        return texts;
       },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const entry = addMemoryEntry(filePath, input.text);
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to create memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:updateEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-        text?: string;
-        confidence?: number;
-        status?: 'created' | 'stale' | 'deleted';
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        if (!input.text) {
-          return { success: false, error: 'Memory text is required' };
-        }
-        const entry = updateMemoryEntry(filePath, input.id, input.text);
-        if (!entry) {
-          return { success: false, error: 'Memory entry not found' };
-        }
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to update memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:deleteEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const success = deleteMemoryEntry(filePath, input.id);
-        return success ? { success: true } : { success: false, error: 'Memory entry not found' };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(CoworkIpcChannel.MemoryReadRaw, async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      return { success: true, content: readMemoryFileRaw(filePath) };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to read memory file',
-      };
-    }
-  });
-  ipcMain.handle(CoworkIpcChannel.MemoryWriteRaw, async (_event, input: { content: string }) => {
-    try {
-      if (typeof input?.content !== 'string') {
-        return { success: false, error: 'Memory content is required' };
-      }
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      writeMemoryFileRaw(filePath, input.content);
-      return { success: true };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to write memory file',
-      };
-    }
-  });
-  ipcMain.handle('cowork:memory:getStats', async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      const entries = readMemoryEntries(filePath);
-      return {
-        success: true,
-        stats: {
-          total: entries.length,
-          created: entries.length,
-          stale: 0,
-          deleted: 0,
-          explicit: entries.length,
-          implicit: 0,
-        },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get memory stats',
-      };
-    }
+    });
   });
   // ── Dreaming content display ──────────────────────────────────────────
   ipcMain.handle('cowork:dreaming:status', async () => {
@@ -16522,8 +16629,30 @@ if (sessionAgentId !== 'main') {
      * 往该任务的会话里补一条中性提示。同步、不许抛（轮询尾段调用；adapter 侧
      * 找不到会话时静默跳过，取舍与超时那条相同）。
      */
-    onAutoFallbackEngaged: ({ jobId }) => {
-      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId);
+    onAutoFallbackEngaged: ({ jobId, errorCount }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId, errorCount);
+    },
+    /**
+     * [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，任务留在 Auto
+     * 继续跑）→ 往该任务的会话里补一条「请重新选模型」提示。同步、不许抛（同上）。
+     */
+    onAutoFallbackRestoreBlocked: ({ jobId, originalModel }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable(jobId, originalModel);
+    },
+    /**
+     * [2026-11-24] 恢复前预检：读引擎 openclaw.json 的
+     * agents.defaults.modelPolicy.allow（正是秒拒 cron run 的那道闸），判断
+     * 原模型是否仍在白名单。保守口径见 openClawModelAllowedByEnginePolicy。
+     */
+    isModelAllowedByEngine: modelRef => openClawModelAllowedByEnginePolicy(modelRef),
+    /**
+     * [2026-11-25] 发起前预检拦截（runJob 的所有来路共用：手动运行 / 超时重试 /
+     * 空产出补跑）：任务钉的模型确定已不在**服务端模型目录**（口径：以后端
+     * modellist 为准，不以 NewAPI 通道行为为准）→ run 不发给引擎，经这里往任务
+     * 会话补一条「模型已不可用」提示条。同步、不许抛（service 侧已兜异常）。
+     */
+    onPinnedModelUnavailableRunBlocked: ({ jobId, model }) => {
+      openClawRuntimeAdapter.surfaceCronModelUnavailableBlocked(jobId, model);
     },
     /**
      * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
@@ -19267,14 +19396,14 @@ if (sessionAgentId !== 'main') {
       }
 
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5180';
-      const appDocumentUrl = new URL(isDev ? DEV_SERVER_URL
-        : pathToFileURL(path.join(__dirname, '../dist/index.html')).href);
-      const requestedDocumentUrl = new URL(details.url);
-      const isMainAppDocument = details.resourceType === 'mainFrame'
-        && details.webContentsId === mainWindow?.webContents.id
-        && requestedDocumentUrl.protocol === appDocumentUrl.protocol
-        && requestedDocumentUrl.host === appDocumentUrl.host
-        && requestedDocumentUrl.pathname === appDocumentUrl.pathname;
+      const appDocumentUrl = isDev
+        ? DEV_SERVER_URL
+        : pathToFileURL(PACKAGED_RENDERER_ENTRY_PATH).href;
+      const isMainAppDocument = isMainApplicationDocument({
+        applicationUrl: appDocumentUrl,
+        requestedUrl: details.url,
+        resourceType: details.resourceType,
+      });
       // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
       // application document instead of enabling JavaScript eval for every renderer response.
       // The initial theme is carried in the document query string, which must not affect matching.
@@ -19286,8 +19415,12 @@ if (sessionAgentId !== 'main') {
           : `script-src 'self'${wordWasmSource}`,
         "style-src 'self' 'unsafe-inline' https:",
         `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
-        // 允许连接到所有域名，不做限制
-        'connect-src *',
+        // 允许连接到所有域名，不做限制。data: 必须显式列出——'*' 只匹配网络
+        // 协议（http/https/ws/wss），不含 data:；文档预览的 dataUrlToArrayBuffer
+        // 用 fetch(dataUrl) 解码 base64（比 atob 逐字节循环快一个量级），
+        // 2026-11-23 诊断包 2eb16678 复测发现被拦后静默退回同步解码并刷
+        // CSP 错误。
+        'connect-src * data:',
         "font-src 'self' data: blob: https:",
         `media-src 'self' data: blob: file: https: http: ${ArtifactPreviewProtocol.LocalFile}:`,
         "worker-src 'self' blob:",
@@ -19710,7 +19843,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // 20260911 white-screen root cause). Resolve from the asar root instead so
       // the path is correct regardless of how deep main.js is nested (same
       // pattern as LibraryThumbnailRenderer's productionHtmlPath).
-      void createdMainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html')).catch(error => {
+      void createdMainWindow.loadFile(PACKAGED_RENDERER_ENTRY_PATH).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
     }
@@ -19988,6 +20121,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     getOpenClawEngineManager().removeListener('status', notifyServerModelSyncReady);
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
+    docClassifyService.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
@@ -20559,6 +20693,110 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
     );
+    // 入云审计模型裁决/提取的模型解析（开发方案 §3 client_orchestrated：复用
+    // NextWork 已配置模型，内容只发给模型服务，不发给天问）：
+    // 1) 计费套餐本地 token 代理 + 服务端清单里的文本模型（对齐 classify 的
+    //    "路由基础设施不跟 agent 模型漂移"纪律；env KNOWLEDGE_AUDIT_JUDGE_MODEL /
+    //    KNOWLEDGE_AUDIT_EXTRACT_MODEL 可覆盖，覆盖值直接交给代理，不校验清单）；
+    //    默认首选 `deepseek-v4.1-flash` 的同族模型，清单里没有时按聊天 auto 模式的
+    //    实时候选链（fast/default 档在前，其次 strong）自动选一个还在清单里的模型，
+    //    避免模型列表变更后整条链路静默降级；
+    // 2) 退回用户/企业自配 provider（enabled + apiKey），用其真实配置的模型；
+    // 3) 都没有 → null（协调器降级纯规则）。
+    const resolveKnowledgeAuditAutoCandidates = (): string[] => {
+      const available = getAutoFailoverAvailableModelIds();
+      if (!available || available.size === 0) return [];
+      // 复用聊天 auto 的候选链：与 resolveCoworkRunModelRef/failover 同一份实时清单过滤，
+      // 跳过能力证伪的模型（resolveNextAutoFailoverModel 内部已处理）。
+      const candidates = [
+        resolveNextAutoFailoverModel({ tier: 'default', triedModels: [], availableModelIds: available }),
+        resolveNextAutoFailoverModel({ tier: 'strong', triedModels: [], availableModelIds: available }),
+      ];
+      return candidates.filter((id): id is string => Boolean(id));
+    };
+    const getKnowledgeAuditModelConfig = ():
+      | { baseUrl: string; apiKey: string; model: string }
+      | null => {
+      const overrideModel = (
+        process.env.KNOWLEDGE_AUDIT_JUDGE_MODEL
+        || process.env.KNOWLEDGE_AUDIT_EXTRACT_MODEL
+        || ''
+      ).trim();
+      const proxyPort = getOpenClawTokenProxyPort();
+      if (proxyPort) {
+        // 服务端清单里挑一个文本模型；硬编码首选不在清单时按聊天 auto 候选链兜底，
+        // 避免整条模型链路静默降级为纯规则。
+        const model = overrideModel
+          || resolveKnowledgeAuditModelId('deepseek-v4.1-flash', resolveKnowledgeAuditAutoCandidates());
+        if (model) {
+          // token 代理自动注入鉴权，无需 apiKey。
+          return { baseUrl: `http://127.0.0.1:${proxyPort}/v1`, apiKey: '', model };
+        }
+      }
+      try {
+        type ProviderConfigLike = { enabled?: boolean; apiKey?: string; baseUrl?: string; models?: Array<{ id: string }> };
+        const appConfig = getStore().get<{ providers?: Record<string, ProviderConfigLike>; api?: { key?: string; baseUrl?: string }; model?: { defaultModel?: string } }>('app_config');
+        for (const provider of Object.values(appConfig?.providers ?? {})) {
+          if (provider?.enabled && provider.apiKey && provider.baseUrl) {
+            const model = overrideModel
+              || provider.models?.[0]?.id
+              || appConfig?.model?.defaultModel
+              || '';
+            if (model) return { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model };
+          }
+        }
+        if (appConfig?.api?.key && appConfig.api.baseUrl) {
+          const model = overrideModel || appConfig.model?.defaultModel || '';
+          if (model) return { baseUrl: appConfig.api.baseUrl, apiKey: appConfig.api.key, model };
+        }
+      } catch (error) {
+        console.warn('[KnowledgeAudit] Model config resolution failed', error);
+      }
+      return null;
+    };
+    // 入云前本地知识审计：store 就绪后创建协调器并恢复重启前的任务
+    // （开发方案 §12.2：pending～comparing 从安全步骤重跑）。
+    knowledgeAuditStore = new KnowledgeAuditStore(store.getDatabase());
+    knowledgeAuditCoordinator = new KnowledgeAuditCoordinator({
+      store: knowledgeAuditStore,
+      localKnowledge: docClassifyService,
+      getOwnerScope: getCurrentOwnerAccountKey,
+      getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
+      uploadFileToKb,
+      // 覆盖重传：新内容上传成功后删除天问端旧版本（失败仅告警，不回滚）。
+      deleteFileFromKb: deleteKbDocument,
+      // 外部上传收编：按文件名找云端现存旧版并下载算哈希，建立“云端已有旧版”绑定。
+      listKbDocuments,
+      downloadKbDocument,
+      notifyChanged: emitKnowledgeAuditChanged,
+      // 模型结构化裁决（§10.4）：复用 NextWork 已配置模型；配置不可用时
+      // client 返回 null，协调器自动降级纯规则（§18）。
+      modelClient: new KnowledgeAuditModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+      // 模型结构化提取（§5.2/§14.2，默认提取器）：同一模型配置；不可用时
+      // 提取器自动降级规则，extractionMode 如实标注。
+      extractionModelClient: new KnowledgeExtractionModelClient({
+        getModelConfig: getKnowledgeAuditModelConfig,
+        fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
+      }),
+    });
+    void knowledgeAuditCoordinator
+      .resumePendingJobs()
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);

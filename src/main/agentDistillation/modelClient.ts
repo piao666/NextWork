@@ -7,6 +7,7 @@ import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
 import { checkCancelled, DistillationError, ModelHttpError } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
+import { retryAfterMilliseconds } from './modelRetry';
 import { resolveDistillationModel } from './modelSelection';
 import { modelRequestMaximumOutputTokens, modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
@@ -28,7 +29,8 @@ export function createDistillationModelClient(onModel: (model: string) => void):
     const modelMaximumOutputTokens = modelRequestMaximumOutputTokens(resolution.providerMetadata?.providerName, config.model,
       config.apiType, resolution.providerMetadata?.maxTokens, { enableThinking: enableThinking === true, outputTokenCeiling });
     const maximumOutputTokens = Math.min(modelMaximumOutputTokens, contextLimit - system.length - input.length - 1024);
-    if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge);
+    if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge,
+      'Model context budget exhausted: contextWindow=' + contextLimit + ', systemCharacters=' + system.length + ', inputCharacters=' + input.length);
     const requestedOutputTokens = Number.isFinite(maxOutputTokens) && maxOutputTokens >= 1 ? Math.floor(maxOutputTokens) : DistillationLimits.ModelOutputTokens;
     const maxTokens = Math.min(requestedOutputTokens, maximumOutputTokens);
     const anthropic = config.apiType === ApiFormat.Anthropic;
@@ -69,7 +71,7 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new ModelHttpError(response.status);
+        throw new ModelHttpError(response.status, retryAfterMilliseconds(response.headers.get('retry-after')));
       }
       if (!response.body) throw new DistillationError(DistillationErrorCode.ModelFailed, 'Model response has no body');
       const reader = response.body.getReader();
@@ -80,7 +82,8 @@ export function createDistillationModelClient(onModel: (model: string) => void):
           const chunk = await reader.read();
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > DistillationLimits.ModelResponseBytes) throw new DistillationError(DistillationErrorCode.TooLarge);
+          if (bytes > DistillationLimits.ModelResponseBytes) throw new DistillationError(DistillationErrorCode.TooLarge,
+            'Model response byte budget exceeded: receivedBytes=' + bytes + ', limit=' + DistillationLimits.ModelResponseBytes);
           chunks.push(chunk.value);
         }
       } finally { await reader.cancel(); }

@@ -2239,6 +2239,37 @@ export const getVideoPathArtifacts = (artifacts: Artifact[] | undefined): Artifa
   return result;
 };
 
+// 2026-11-25 报障（你好-3c7bcb2d）「视频生成轮底部没模型名」：真凶不是模型名丢了
+// （消息 metadata 带着真名、CoworkModelLabel 全链绿），而是这条消息整条被
+// isDuplicateGeneratedVideoAssistantMessage 误吞——正文、meta 行（模型名/时间/
+// 复制/分叉）一起消失。引擎 system-prompt 契约（openclaw/src/agents/system-prompt.ts
+// 「MEDIA 指令与 markdown 文件链接两条交付路都要钉住」）要求模型最终回复自带
+// MEDIA: 行 + 文件链接，与旧判据想吞的「引擎补的重复播报行」完全同貌。
+// 豁免口径：把正文剥到只剩「播报壳」（MEDIA token 行 / 视频文件链接 / 裸视频
+// 路径 / 播报短语）后还剩实质文字的，是模型真实最终回复，不吞。
+const VIDEO_ANNOUNCEMENT_PHRASES_RE = /视频(?:已生成|生成完成)|video\s+(?:generated|generation\s+succeeded|generation\s+complete)|saved\s+generated\s+(?:video|image)s?|(?:video|image)\s+generation\s+succeeded/gi;
+const MARKDOWN_ANY_LINK_LINE_RE = /\[[^\]]*\]\([^)]*\)/g;
+const VIDEO_PATH_INLINE_RE = new RegExp(LOCAL_VIDEO_PATH_DISPLAY_RE.source, 'gi');
+
+const stripVideoAnnouncementShellLines = (rawContent: string): string[] => {
+  const kept: string[] = [];
+  for (const line of rawContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // MEDIA token 行（含流式期半截 token）整行是附件指令，不带正文信息。
+    if (/^\[?MEDIA(?::|\b|$)/i.test(trimmed)) continue;
+    // 剥掉行内的 markdown 链接、裸视频路径、播报短语，剩余若只有标点/空白，
+    // 这一行就是纯播报壳。
+    const residual = trimmed
+      .replace(MARKDOWN_ANY_LINK_LINE_RE, '')
+      .replace(VIDEO_PATH_INLINE_RE, '')
+      .replace(VIDEO_ANNOUNCEMENT_PHRASES_RE, '')
+      .replace(/[\s\p{P}\p{S}]/gu, '');
+    if (residual) kept.push(line);
+  }
+  return kept;
+};
+
 export const isDuplicateGeneratedVideoAssistantMessage = (
   message: CoworkMessage,
   videoArtifacts: Artifact[],
@@ -2257,9 +2288,14 @@ export const isDuplicateGeneratedVideoAssistantMessage = (
   const referencesGeneratedVideo = textPaths.some(filePath => artifactPaths.has(normalizeFilePathForDedup(filePath)));
   if (!referencesGeneratedVideo) return false;
 
-  return GENERATED_VIDEO_TEXT_RE.test(rawContent)
+  const looksLikeAnnouncement = GENERATED_VIDEO_TEXT_RE.test(rawContent)
     || MEDIA_TOKEN_MARKER_RE.test(rawContent)
     || PARTIAL_MEDIA_TOKEN_MARKER_RE.test(rawContent);
+  if (!looksLikeAnnouncement) return false;
+
+  // 剥掉播报壳后还有实质文字 = 模型按引擎契约写的完整最终回复（场景描述、
+  // 后续建议等），不是引擎补的重复播报行——放行，让正文与 meta 行照常渲染。
+  return stripVideoAnnouncementShellLines(rawContent).length === 0;
 };
 
 export const getMediaCompletionDisplayText = (

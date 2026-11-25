@@ -17,12 +17,14 @@ import {
   addMemoryEntry,
   deleteMemoryEntry,
   ensureDefaultIdentity,
+  formatMemoryEntryText,
   migrateSqliteToMemoryMd,
   parseMemoryMd,
   readMemoryFileRaw,
   resolveMemoryFilePath,
   searchMemoryEntries,
   serializeMemoryMd,
+  splitEntryAnnotations,
   updateMemoryEntry,
   writeMemoryFileRaw,
 } from './openclawMemoryFile';
@@ -169,6 +171,206 @@ test('addMemoryEntry: adds a new entry to an empty file', () => {
   }
 });
 
+// ==================== 二·补 B · A 阶段：元数据分离 ====================
+
+/** 引擎 dreaming 写入的真实元数据模板（short-term-promotion-apply.ts:84/90）。 */
+const RECALL_META =
+  '[score=0.800 signals=3 recalls=4 avg=0.750 source=MEMORY.md:5-5]';
+const CARRIER_META = '<!-- trigger: 项目进展 --> <!-- importance: 7 -->';
+
+test('splitEntryAnnotations: 只剥行尾召回元数据与 carrier，正文逐字保留', () => {
+  const { visible, annotations } = splitEntryAnnotations(
+    `项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}`,
+  );
+  expect(visible).toBe('项目 A：负责人张三。');
+  expect(annotations?.recall).toBe(RECALL_META);
+  expect(annotations?.carriers).toBe(`${CARRIER_META.split(' --> ')[0]} --> ${CARRIER_META.split(' --> ')[1]}`);
+  // raw 保留含前导空白的后缀，可见正文 + raw 必须与输入逐字节相同。
+  expect(`${visible}${annotations?.raw}`).toBe(
+    `项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}`,
+  );
+});
+
+test('splitEntryAnnotations: 无元数据的正文原样返回，不生成 annotations', () => {
+  const plain = '项目 A：负责人张三。';
+  const result = splitEntryAnnotations(plain);
+  expect(result.visible).toBe(plain);
+  expect(result.annotations).toBeUndefined();
+});
+
+test('splitEntryAnnotations: 中间的 carrier 不剥——只有行尾才是机器注解', () => {
+  // 正文里恰好出现的注释不能被当成元数据吞掉；引擎的 strip 是全局剥，
+  // 主进程刻意只剥行尾，避免改写用户正文。
+  const text = '这条记忆提到了 <!-- trigger: 示例 --> 这个写法';
+  const { visible, annotations } = splitEntryAnnotations(text);
+  expect(visible).toBe(text);
+  expect(annotations).toBeUndefined();
+});
+
+test('splitEntryAnnotations: 多行块只从最后一行剥', () => {
+  const { visible, annotations } = splitEntryAnnotations(
+    `发布流程：\n  - 先升版本号\n  - 再跑安装包验证 ${RECALL_META}`,
+  );
+  expect(visible).toBe('发布流程：\n  - 先升版本号\n  - 再跑安装包验证');
+  expect(annotations?.recall).toBe(RECALL_META);
+});
+
+test('splitEntryAnnotations: 整行都是元数据时不剥（剥完是空串）', () => {
+  const text = `${RECALL_META} ${CARRIER_META}`;
+  const result = splitEntryAnnotations(text);
+  // 保留原文：至少能在 UI 里看到并手动删除，而不是让 serializeEntryLines
+  // 抛「Memory text is required」。
+  expect(result.visible).toBe(text);
+  expect(result.annotations).toBeUndefined();
+});
+
+test('splitEntryAnnotations: Source 溯源引用也归入注解', () => {
+  const { visible, annotations } = splitEntryAnnotations(
+    'promoted fact Source: memory/2026-06-23.md#L74-L74 <!-- trigger: 发布 --> <!-- importance: 8 -->',
+  );
+  expect(visible).toBe('promoted fact');
+  expect(annotations?.source).toBe('Source: memory/2026-06-23.md#L74-L74');
+  expect(annotations?.carriers).toContain('trigger');
+  expect(`${visible}${annotations?.raw}`).toBe(
+    'promoted fact Source: memory/2026-06-23.md#L74-L74 <!-- trigger: 发布 --> <!-- importance: 8 -->',
+  );
+});
+
+test('parseMemoryMd: 元数据不进 entry.text，但进 annotations', () => {
+  const md = `## 项目\n\n- 项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}\n`;
+  const [entry] = parseMemoryMd(md);
+  expect(entry.text).toBe('项目 A：负责人张三。');
+  expect(entry.section).toBe('项目');
+  expect(entry.annotations?.recall).toBe(RECALL_META);
+  expect(entry.annotations?.raw).toContain(RECALL_META);
+});
+
+test('parseMemoryMd: 同一事实只有 recalls 变化 → id 相同', () => {
+  // §2.8.1：id 曾随 recall 计数漂移，导致 updateMemoryEntry 定位不到。
+  const make = (recalls: number) =>
+    `- 项目 A：负责人张三。 [score=0.800 signals=3 recalls=${recalls} avg=0.750 source=MEMORY.md:5-5] ${CARRIER_META}\n`;
+  const [four] = parseMemoryMd(make(4));
+  const [nine] = parseMemoryMd(make(9));
+  expect(four.id).toBe(nine.id);
+  expect(four.text).toBe(nine.text);
+  // 但元数据本身没有丢。
+  expect(four.annotations?.recall).toContain('recalls=4');
+  expect(nine.annotations?.recall).toContain('recalls=9');
+});
+
+test('parse → serialize 往返：含元数据的文件逐字节还原', () => {
+  const md = [
+    '# Long-Term Memory',
+    '',
+    '## 项目',
+    '',
+    `- 项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}`,
+    '',
+    `- 部署脚本放在 scripts 目录下。 [score=0.950 signals=2 recalls=7 avg=0.900 source=MEMORY.md:9-9] <!-- trigger: 部署 --> <!-- importance: 9 -->`,
+    '',
+  ].join('\n');
+
+  const entries = parseMemoryMd(md);
+  expect(entries.length).toBe(2);
+
+  // 单看条目：可见正文 + raw 注解 = 磁盘上那一行（去掉列表标记后）。
+  expect(formatMemoryEntryText(entries[0])).toBe(`项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}`);
+
+  // 整文件序列化（serializeMemoryMd 会重写 header 与空行，故只比对条目行）。
+  const reserialized = serializeMemoryMd(entries);
+  const reparsed = parseMemoryMd(reserialized);
+  expect(reparsed.map((e) => `- ${formatMemoryEntryText(e)}`)).toEqual([
+    `- 项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}`,
+    '- 部署脚本放在 scripts 目录下。 [score=0.950 signals=2 recalls=7 avg=0.900 source=MEMORY.md:9-9] <!-- trigger: 部署 --> <!-- importance: 9 -->',
+  ]);
+  // 二次解析的 id 与首次相同（id 只由可见正文决定）。
+  expect(reparsed.map((e) => e.id)).toEqual(entries.map((e) => e.id));
+});
+
+test('§2.8.2 验收：6 条不同事实带相同元数据模板 → 6 条全落盘', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const facts = [
+      '用户偏好使用深色模式进行代码调试。',
+      '用户偏好使用浅色模式进行代码调试。',
+      '这是个阻塞上线的问题需要处理。',
+      '这不是个阻塞上线的问题需要处理。',
+      '第 0 条记忆：部署脚本放在 scripts 目录下。',
+      '第 7 条记忆：部署脚本放在 scripts 目录下。',
+    ];
+    const outcomes = facts.map((fact) => {
+      const result = addMemoryEntry(filePath, `${fact} ${RECALL_META} ${CARRIER_META}`);
+      return { fact, duplicate: result.duplicate === true, score: result.matchScore };
+    });
+
+    expect(outcomes.filter((o) => o.duplicate)).toEqual([]);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(6);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('updateMemoryEntry: 编辑可见正文后元数据原样保留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const original = `- 项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}\n`;
+    fs.writeFileSync(filePath, original, 'utf-8');
+    const [entry] = parseMemoryMd(original);
+
+    // 模拟编辑框：只传可见正文（不含元数据）。
+    const updated = updateMemoryEntry(filePath, entry.id, '项目 A：负责人张三，负责后端接口联调。');
+    expect(updated?.text).toBe('项目 A：负责人张三，负责后端接口联调。');
+
+    const written = fs.readFileSync(filePath, 'utf-8');
+    // 正文变了，元数据必须还在——否则 Source 断链、trigger 召回失效、
+    // importance 排序归零（§2.8.3）。
+    expect(written).toContain(`项目 A：负责人张三，负责后端接口联调。 ${RECALL_META} ${CARRIER_META}`);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('updateMemoryEntry: 未改动正文时 id 与注解都保持稳定', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const original = `- 项目 A：负责人张三。 ${RECALL_META} ${CARRIER_META}\n`;
+    fs.writeFileSync(filePath, original, 'utf-8');
+    const [entry] = parseMemoryMd(original);
+
+    const result = updateMemoryEntry(filePath, entry.id, '项目 A：负责人张三。');
+    // 命中「文本未变」的短路：返回的 id 必须与入参一致，否则渲染层的
+    // coworkMemoryEditingId 会立刻失效（§2.8.1 的后果链）。
+    expect(result?.id).toBe(entry.id);
+    expect(result?.annotations?.raw).toBe(entry.annotations?.raw);
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(original);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('deleteMemoryEntry: 删除含元数据的条目后其余条目元数据不受影响', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const keep = `- 保留的条目。 ${RECALL_META} ${CARRIER_META}`;
+    const remove = `- 要删掉的条目。 [score=0.900 signals=1 recalls=2 avg=0.800 source=MEMORY.md:9-9] <!-- trigger: 其他 --> <!-- importance: 5 -->`;
+    fs.writeFileSync(filePath, `${keep}\n\n${remove}\n`, 'utf-8');
+
+    const [keepEntry, removeEntry] = parseMemoryMd(fs.readFileSync(filePath, 'utf-8'));
+    expect(deleteMemoryEntry(filePath, removeEntry.id)).toBe(true);
+
+    const written = fs.readFileSync(filePath, 'utf-8');
+    expect(written).toContain(keep);
+    expect(written).not.toContain('要删掉的条目');
+    expect(parseMemoryMd(written).map((e) => e.id)).toEqual([keepEntry.id]);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
 test('addMemoryEntry: skips duplicate (same fingerprint)', () => {
   const dir = makeTmpDir();
   try {
@@ -213,6 +415,219 @@ test('addMemoryEntry: throws for empty text', () => {
   try {
     const filePath = memFilePath(dir);
     expect(() => addMemoryEntry(filePath, '')).toThrow(/required/i);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+// ==================== 语义去重 gate ====================
+
+test('addMemoryEntry: 精确重复 → 返回已有条目并标记 duplicate', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    const first = addMemoryEntry(filePath, 'I prefer dark mode');
+
+    const second = addMemoryEntry(filePath, 'I prefer dark mode');
+
+    expect(second.duplicate).toBe(true);
+    expect(second.matchScore).toBe(1);
+    expect(second.matchedId).toBe(first.id);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 大小写/标点不同 → 精确指纹命中，不新增', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer Dark Mode.');
+
+    const second = addMemoryEntry(filePath, 'i prefer dark mode');
+
+    expect(second.duplicate).toBe(true);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 英文人称前缀改写 → 语义命中（实测 0.9492）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    // 归一化后 30 字符（≥ SEMANTIC_DEDUP_MIN_LENGTH），语义判重生效。
+    addMemoryEntry(filePath, 'I prefer dark mode for the code editor');
+
+    const second = addMemoryEntry(filePath, 'the user prefers dark mode for the code editor');
+
+    expect(second.duplicate).toBe(true);
+    expect(second.matchScore).toBeGreaterThanOrEqual(0.94);
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(1);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 只差数字 → 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '第 0 条记忆：这是一条足够长的独立事实，编号 0');
+
+    // 抹掉数字后两串完全相同 → 唯一的差异是数字本身。
+    // 原始 bigram 分数会到 0.875（越过 0.82），但数字就是内容。
+    addMemoryEntry(filePath, '第 7 条记忆：这是一条足够长的独立事实，编号 7');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 长句只换一个词（浅色/深色）→ 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我喜欢深色模式，因为我经常在夜间工作调试代码');
+
+    // 原始 bigram 分数 0.8947——共享的模板文字把分数撑得很高。
+    addMemoryEntry(filePath, '我喜欢浅色模式，因为我经常在夜间工作调试代码');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 否定句 vs 肯定句 → 不同事实，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '这是个阻塞上线的严重问题');
+
+    addMemoryEntry(filePath, '这不是个阻塞上线的严重问题');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 中文反义（喜欢 vs 讨厌）→ 低于阈值，两条都留', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我喜欢深色模式并且经常在夜间工作');
+
+    addMemoryEntry(filePath, '我讨厌深色模式并且经常在夜间工作');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 中文同义改写 → 实测 0 分，两条都留（算法能力边界）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, '我偏爱深色模式并且经常在夜间工作');
+
+    // 字符 bigram 与词频都没有交集：这套算法判不出同义改写。
+    // 这里按实测钉死行为——真要支持必须换算法（同义词表 / embedding），
+    // 而不是调阈值。
+    addMemoryEntry(filePath, '我更喜欢使用暗色主题并且经常在夜间工作');
+
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 完全无关的两条 → 正常追加', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    const second = addMemoryEntry(filePath, 'schedule the meeting for Friday');
+
+    expect(second.duplicate).toBeUndefined();
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 短文本只走精确去重，不做语义判重', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    // 归一化后仅 14 字符，低于 SEMANTIC_DEDUP_MIN_LENGTH。
+    // 若不设下限，`the user prefers dark mode` 的 bigram Dice 是 0.8889
+    //（越过 0.94 阈值？不，低于——但同样短的对会越过）。短文本里
+    //「只差一个字」通常就是不同的事实，所以整段跳过语义判重。
+    const second = addMemoryEntry(filePath, 'the user prefers dark mode');
+
+    expect(second.duplicate).toBeUndefined();
+    expect(parseMemoryMd(fs.readFileSync(filePath, 'utf-8')).length).toBe(2);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 重复命中时不改写文件（内容与 mtime 都不变）', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+    const before = fs.readFileSync(filePath, 'utf-8');
+    const beforeMtime = fs.statSync(filePath).mtimeMs;
+
+    addMemoryEntry(filePath, 'I prefer dark mode');
+
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(before);
+    expect(fs.statSync(filePath).mtimeMs).toBe(beforeMtime);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('addMemoryEntry: 写入后不残留 .lock 侧车文件', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode');
+    expect(fs.existsSync(`${filePath}.lock`)).toBe(false);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('updateMemoryEntry: 改成与另一条等价的文本 → 拒绝更新并返回已有条目', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = memFilePath(dir);
+    addMemoryEntry(filePath, 'I prefer dark mode for the code editor');
+    const second = addMemoryEntry(filePath, 'I work in Beijing on the payment service');
+
+    const result = updateMemoryEntry(
+      filePath,
+      second.id,
+      'the user prefers dark mode for the code editor',
+    );
+
+    expect(result?.duplicate).toBe(true);
+    // 文件里仍是原来两条，second 的旧文本没有被改写。
+    const entries = parseMemoryMd(fs.readFileSync(filePath, 'utf-8'));
+    expect(entries.length).toBe(2);
+    expect(entries.some((e) => e.text === 'I work in Beijing on the payment service')).toBe(true);
+    expect(entries.some((e) => e.text === 'the user prefers dark mode for the code editor')).toBe(false);
   } finally {
     cleanupDir(dir);
   }
@@ -645,19 +1060,35 @@ test('addMemoryEntry: multi-line input becomes one bullet block', () => {
   }
 });
 
-test('mutations create MEMORY.md.bak once and never overwrite it', () => {
+test('mutations rotate MEMORY.md.bak: .bak = previous version, .bak.1 = the one before', () => {
   const dir = makeTmpDir();
   try {
     const filePath = memFilePath(dir);
     addMemoryEntry(filePath, 'entry A');
+    // 首次写入前内容为空：不备份。
     expect(fs.existsSync(`${filePath}.bak`)).toBe(false);
 
-    const beforeB = fs.readFileSync(filePath, 'utf-8');
+    const afterA = fs.readFileSync(filePath, 'utf-8');
     addMemoryEntry(filePath, 'entry B');
-    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(beforeB);
+    // 第二次写入：.bak = 写入前内容（第一次写入后的内容）。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterA);
+    expect(fs.existsSync(`${filePath}.bak.1`)).toBe(false);
 
+    const afterB = fs.readFileSync(filePath, 'utf-8');
     addMemoryEntry(filePath, 'entry C');
-    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(beforeB);
+    // 第三次写入：.bak = 第三次写入前内容（第二次写入后的内容），
+    // .bak.1 = 上一代 .bak 的内容（第一次写入后的内容）。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterB);
+    expect(fs.readFileSync(`${filePath}.bak.1`, 'utf-8')).toBe(afterA);
+    // 只保留 2 个世代，不存在更老的 .bak.2。
+    expect(fs.existsSync(`${filePath}.bak.2`)).toBe(false);
+
+    const afterC = fs.readFileSync(filePath, 'utf-8');
+    addMemoryEntry(filePath, 'entry D');
+    // 第四次写入：最早的一代（afterA）被丢弃。
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf-8')).toBe(afterC);
+    expect(fs.readFileSync(`${filePath}.bak.1`, 'utf-8')).toBe(afterB);
+    expect(fs.existsSync(`${filePath}.bak.2`)).toBe(false);
   } finally {
     cleanupDir(dir);
   }

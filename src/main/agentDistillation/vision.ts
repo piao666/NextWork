@@ -22,8 +22,12 @@ export async function recognizeDocumentImages(options: {
   maxPages: number;
   imageText: ImageText;
 }): Promise<{ parsed: ParsedDocument; recognizedPages: number }> {
+  if (options.parsed.recognizedPages) {
+    if (options.parsed.recognizedPages > options.maxPages) throw new DistillationError(DistillationErrorCode.VisionPagesExceeded);
+    return { parsed: options.parsed, recognizedPages: options.parsed.recognizedPages };
+  }
   if (options.parsed.image) {
-    if (options.maxPages < 1) throw new DistillationError(DistillationErrorCode.TooLarge);
+    if (options.maxPages < 1) throw new DistillationError(DistillationErrorCode.VisionPagesExceeded);
     const text = await options.imageText(options.filePath, options.prompts, options.signal,
       options.expectedModel, options.selectedModel, undefined, 'image');
     if (!text.trim()) throw new DistillationError(DistillationErrorCode.Empty);
@@ -31,7 +35,7 @@ export async function recognizeDocumentImages(options: {
   }
 
   const pages = options.parsed.pageImages ?? [];
-  if (pages.length > options.maxPages) throw new DistillationError(DistillationErrorCode.TooLarge);
+  if (pages.length > options.maxPages) throw new DistillationError(DistillationErrorCode.VisionPagesExceeded);
   if (!pages.length) return { parsed: options.parsed, recognizedPages: 0 };
 
   const recognized: ParsedDocument['blocks'] = [];

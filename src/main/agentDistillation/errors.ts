@@ -1,8 +1,8 @@
 import { DistillationErrorCode } from '../../shared/agentDistillation/contracts';
 
 export class DistillationError extends Error {
-  constructor(public readonly code: DistillationErrorCode, detail?: string) {
-    super(detail ?? code);
+  constructor(public readonly code: DistillationErrorCode, detail?: string, cause?: unknown) {
+    super(detail ?? code, cause === undefined ? undefined : { cause });
     this.name = 'DistillationError';
   }
 }
@@ -21,7 +21,7 @@ export class InvalidModelJsonError extends DistillationError {
 }
 
 export class ModelHttpError extends DistillationError {
-  constructor(public readonly status: number) {
+  constructor(public readonly status: number, public readonly retryAfterMs?: number) {
     super(DistillationErrorCode.ModelFailed, `HTTP ${status}`);
     this.name = 'ModelHttpError';
   }

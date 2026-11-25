@@ -330,6 +330,33 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 等多个结算出口，风险大于收益。用户能感知到的变化是「不再被红条拦在输入框上方」。
    */
   CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
+  /**
+   * [2026-11-24] Auto 兜底「告知族」三条 —— 与上面 CronRateLimitExhausted
+   * 同构：都是**状态转变的播报**，不是待办。
+   *
+   * 现场（job 5ae2d03a「查询北京天气」，用户报障问题一）：模型被移出
+   * allowlist 后，介入提示「这个任务已连续失败 3 次…」占据了输入框上方的
+   * warning 位、带着「重试」按钮 —— 用户点重试，cron.run 又拿必败的原模型
+   * 起跑（67ms 秒拒），三件事互相矛盾：
+   *   1. 提示说「会自动换模型」，按钮跑的却还是原模型（问题二，主进程
+   *      maybeEngageAutoFallbackBeforeManualRun 已治）；
+   *   2. 文案写死 3 次，任务面板说 4/6（{count} 插值已治）；
+   *   3. 一条「换了个办法在试」的中性告知占了「待办」的位置 —— 本条治这个。
+   * 移进集合后：介入提示照常落对话流卡片；warning 位留给真实的失败原文
+   *（那颗重试按钮从 1124 起点了真的会先切 Auto，语义成立）。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackEngaged,
+  /**
+   * [2026-11-24] 恢复受阻：原模型已下架，任务留在 Auto 继续跑。告知「去
+   * 改配置」而不是「点重试」—— 重试解决不了模型下架。同族同处置。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+  /**
+   * [2026-11-24] 六连败自动关闭：任务开关已拨关，顶上挂「重试」重跑的是
+   * 已停用的任务，语义不成立。结论留对话流（与 1117 拍板的暂停第三态不同：
+   * 这条是收场播报，没有「重新启用」的按钮位诉求）。同族同处置。
+   */
+  CoworkErrorI18nKey.CronAutoFallbackExhausted,
 ]);
 
 /**
@@ -419,8 +446,27 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.TranscriptOversized,
   /** 引擎 transcript 投影重建中（可自愈的瞬时态）。 */
   CoworkErrorI18nKey.TranscriptProjectionRebuilding,
-  /** 引擎插件世代更换导致这一轮被拒（配置同步 / 引擎重载触发）。 */
-  CoworkErrorI18nKey.RuntimeReloaded,
+  /**
+   * ⚠️ **不在这个集合里**：RuntimeReloaded「引擎重启把这一轮打断」。2026-11-24
+   * 用户拍板（诊断包 减肥食谱推荐 533ca878）：任务执行中退出应用 → 重开 → 点错误条
+   * 的「重试」→ 引擎还在重建 model runtime plugin（"prepared model runtime plugin
+   * generation was superseded"），重试轮 15s 后被打死、落 RuntimeReloaded。它留在
+   * 系统级集合里制造了与 CronRunInterruptedByRestart 移出前**一模一样**的连环问题：
+   * ① warning 不弹（用户拍板「应该调用 warning 组件」——它就是刚点重试那一轮的
+   * 当前执行报错，与 CronRunInterruptedByRestart 同族）；② activeError 为空 →
+   * suppressFailureActivity 为假 → 底部「任务执行失败」行照渲染，与消息流里的
+   * 系统卡片并排两条（用户原话「为啥展示俩文本报错的提示」）。移出后两条收敛与
+   * CronRunInterruptedByRestart 当年同款：最新 → 上抬 warning（suppressedMessageIds
+   * 收卡片 + suppressFailureActivity 收失败行），历史 → 消息流卡片。
+   *
+   * 注意与 EngineNotReady 等真·基础设施 key 的分工：那些是「引擎没起来」的系统
+   * 事件；RuntimeReloaded 是**已经把用户的一轮打死了的终局判词**，run 死了引擎
+   * 不会续跑它（CronRunStatus 结算为 terminal、CronJobService 判定无人接手自动
+   * 重试 —— main 日志原话「the run stays error until the user re-runs it or the
+   * next schedule cycle fires」，连「稍后会自动重试」那句文案在这条路上都不成立），
+   * 语义上属于终局型执行失败，不是引擎侧可自愈的瞬态。
+   */
+
   /**
    * ⚠️ **不在**这个集合里：CronRunInterruptedByRestart（应用重启打断了正在跑的
    * 任务轮）。2026-11-11 用户拍板（对着实录纠正）：任务**执行**被中断是当前执行
@@ -1701,7 +1747,28 @@ export const resolveActiveCoworkError = (
     //
     // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
     // logUnnamedCauseSuppression 在日志里报一次。
-    if (isConversationOnlyError(message)) return null;
+    //
+    // [2026-11-24] Auto 兜底介入提示是这一族里唯一**让位**的：它落在失败判词
+    // **之后**（CronJobService 观察到三连败才落，必在尾部）、说的是「接下来换
+    // 模型再试」—— 尾扫命中它时继续往前，把真实的失败原文上抬 warning（用户
+    // 拍板「warning 组件显示第一个的 error 内容」）。此前无差别 return null 把
+    // 倒扫断在了它身上：真实失败既不上抬、卡片照留流内，与介入提示并排两条报错、
+    // warning 一次不弹（2026-11-24 用户现场「每日推荐一个减肥食谱给我」三连败，
+    // 与 RuntimeReloaded 移出系统级前的双文案同构；86f91449a 把介入提示移出
+    // warning 位时写明「warning 位留给真实的失败原文」，这行 return null 让那个
+    // 意图没送达）。介入提示本身也不再进对话流（用户同日拍板「对话里面不要显示
+    // 这个」）：整卡隐藏在 AssistantTurnBlock renderSystemMessage，它的展示位是
+    // 定时任务详情面板的黄色横幅。恢复受阻 / 六连败关闭两条**不让位**：前者告知
+    // 「去改配置」、后者任务已拨关，顶上挂「重试」的语义都不成立，照旧交回对话流。
+    if (isConversationOnlyError(message)) {
+      if (
+        typeof message.metadata?.errorKey === 'string'
+        && message.metadata.errorKey.trim() === CoworkErrorI18nKey.CronAutoFallbackEngaged
+      ) {
+        continue;
+      }
+      return null;
+    }
 
     // 暂停通知是本轮的**收尾判词**（run 终局，TERMINAL_RUN_ERROR_KEYS 同族语义），
     // 只在「本轮没有别的判词」时才当当前错误出面（2026-11-13 报障现场：纯暂停收尾

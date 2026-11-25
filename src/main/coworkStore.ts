@@ -48,6 +48,7 @@ import {
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { reconcileAgentUsage } from './agentUsage';
+import { stringifyCoworkMetadataForStorage } from './coworkMetadataPayload';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -663,12 +664,31 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /**
+   * 这条 assistant 消息的流式输出被应用重启拦腰打断，终稿（含模型名）从未落地，
+   * 由 interruptedStreamReconcile 在下次打开会话时收口成终态。渲染侧据此在
+   * meta 行画一行小灰字「应用重启时被中断」（2026-11-25 会话 7d755520 报障，
+   * 同 cron 侧 RuntimeReloaded「重启打断不是用户也不是模型的锅」口径）。
+   * 只在收口路径写，正常轮次永远没有。
+   */
+  interruptedByRestart?: boolean;
   /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
   isGenerating?: boolean;
   /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
   liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
+  /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 用户点名时随最终 assistant 消息下发，渲染层据此在产出文件下方画小灰字提示
+   * 「说明一下路由：…没用上」。普通轮次无此字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
   /**
    * 本轮被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验/裸 SVG 等
    * 「引擎报正常、客户端判不合格」的重驱会在同一轮追加新的思考 + 正文 + 卡片，
@@ -2755,7 +2775,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           sequence,
         );
@@ -2824,7 +2844,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           targetSequence,
         );
@@ -3181,7 +3201,7 @@ this.writeSessionProjections([id], () => {
           id: uuidv4(),
           type: message.type,
           content: message.content,
-          metadata: message.metadata ? JSON.stringify(message.metadata) : null,
+          metadata: message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           timestamp: messageTimestamp,
         });
       }
@@ -3262,7 +3282,7 @@ this.writeSessionProjections([id], () => {
     }
     if (updates.metadata !== undefined) {
       setClauses.push('metadata = ?');
-      values.push(updates.metadata ? JSON.stringify(updates.metadata) : null);
+      values.push(updates.metadata ? stringifyCoworkMetadataForStorage(updates.metadata) : null);
     }
 
     if (setClauses.length === 0) return;

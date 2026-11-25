@@ -1,13 +1,16 @@
 import { FAILSAFE_SCHEMA, load } from 'js-yaml';
 
 import { containsAgentsManagedMarker } from '../../../shared/agent/agentsMd';
+import { DistillationCapacity } from '../../../shared/agentDistillation/capacity';
 import { ProfileFile } from '../../../shared/agentDistillation/contracts';
 import type { ExtractionV13 } from '../../../shared/agentDistillation/v13';
 import { semanticSkillName } from '../../../shared/skills/distilledNames';
 import { type GeneratedSkill, markdownText } from '../artifacts';
+import { resolvedSkillContent } from '../skillInstructions';
 import { validDate } from '../v13/rendering';
 import { validateV140User } from '../v140/userProfile';
 import { plainRuleLists } from './fallback';
+import { missingResourceGuard, missingSkillResources } from './skillResources';
 
 const headers = {
   [ProfileFile.Identity]: ['# IDENTITY.md - Who Am I?'],
@@ -64,7 +67,7 @@ export function validateV132Profile(file: ProfileFile, input: string, extraction
 }
 
 export function validateV132Skill(input: string, target: GeneratedSkill): GeneratedSkill {
-  validMarkdown(input, 16000);
+  validMarkdown(input, DistillationCapacity.SkillCharacters);
   const marker = /^<!--\s*file:\s*skills\/([a-z0-9-]+)\/SKILL\.md\s*-->\s*\n/.exec(input);
   const text = (marker ? input.slice(marker[0].length) : input).trim();
   const frontmatter = /^---\n([\s\S]*?)\n---\n([\s\S]+)$/.exec(text);
@@ -77,13 +80,17 @@ export function validateV132Skill(input: string, target: GeneratedSkill): Genera
   const heading = body.split('\n')[0];
   if (heading !== `# ${target.name}` && heading !== `# ${markdownText(target.name)}`) throw new Error('Skill display name differs from resolved name');
   if (!body.slice(heading.length).trim() || /<!--\s*file:/.test(body)) throw new Error('Empty or multiple skill documents');
-  const allowed = new Set((target.assets ?? []).map(asset => `{baseDir}/assets/${asset.name}`));
-  for (const match of body.matchAll(/(?:\{baseDir\}\/)?(?:assets|scripts|references)\/[^`\n)<>]+/g)) {
-    if (!allowed.has(match[0])) throw new Error('Skill references an undeclared runtime resource');
+  for (const path of missingSkillResources(body, target)) {
+    const guard = missingResourceGuard(path);
+    if (!body.includes(guard) || !resolvedSkillContent(target).includes(guard)) {
+      throw new Error(`Skill ${target.id} references an undeclared runtime resource: ${path}`);
+    }
   }
   const nameEn = semanticSkillName(metadata.nameEn, metadata.name, target.nameEn);
   const content = ['---', `name: ${target.id}`, `nameZh: ${JSON.stringify(target.name)}`,
     ...(nameEn ? [`nameEn: ${JSON.stringify(nameEn)}`] : []), `description: ${JSON.stringify(metadata.description)}`, '---', '', body].join('\n');
-  validMarkdown(content, 16000);
-  return { ...target, ...(nameEn ? { nameEn } : {}), content };
+  validMarkdown(content, DistillationCapacity.SkillCharacters);
+  const result = { ...target, ...(nameEn ? { nameEn } : {}), content };
+  resolvedSkillContent(result);
+  return result;
 }

@@ -79,6 +79,13 @@ export class SubagentTracker {
   private readonly subagentSessionKeys = new Map<string, string>();
   /** Maps toolCallId → collected conversation messages (CoworkMessage format) */
   private readonly subagentMessages = new Map<string, SubagentCoworkMessage[]>();
+
+  /**
+   * 缓存来源标记：值为 true 的 run，其 subagentMessages 来自 fetchSubagentHistory
+   * 的网关历史快照（可能拉在 run 进行中、缺终稿），终态时不得整批钉进库
+   * （2026-11-24 会话 28dac134：子代理卡片永远看不到终稿的真因）。
+   */
+  private readonly historySnapshotCacheRunIds = new Set<string>();
   /** Maps toolCallId → agentId for correlating spawn start → result */
   private readonly subagentToolCallIdToAgentId = new Map<string, string>();
   /** Maps toolCallId → lifecycle status */
@@ -472,6 +479,7 @@ export class SubagentTracker {
     if (!parentSessionId) {
       this.subagentSessionKeys.clear();
       this.subagentMessages.clear();
+      this.historySnapshotCacheRunIds.clear();
       this.subagentStatus.clear();
       this.subagentToolCallIdToAgentId.clear();
       this.agentIdToToolCallIds.clear();
@@ -777,6 +785,7 @@ export class SubagentTracker {
     const agentId = this.subagentToolCallIdToAgentId.get(runId);
     this.subagentSessionKeys.delete(runId);
     this.subagentMessages.delete(runId);
+    this.historySnapshotCacheRunIds.delete(runId);
     this.subagentStatus.delete(runId);
     this.subagentToolCallIdToAgentId.delete(runId);
     this.pendingSpawnInfo.delete(runId);
@@ -1021,6 +1030,7 @@ export class SubagentTracker {
 
       // Cache locally
       this.subagentMessages.set(runId, messages);
+      this.historySnapshotCacheRunIds.add(runId);
 
       // Only persist to database if the subagent is confirmed done/error.
       // If still running, the history may be incomplete — persist later when
@@ -1102,16 +1112,27 @@ export class SubagentTracker {
    * We do NOT persist the cached messages here because they may have been fetched
    * while the subagent was still running (incomplete). Persistence will happen
    * on the next getSubTaskHistory call which will see status=done and persist.
+   *
+   * 2026-11-24 会话 28dac134（子代理卡片永远看不到终稿）：终态确认时缓存常是
+   * 运行中途拉取的半截历史快照（本例 10:59:07 拉的 20 条，子代理终稿 10:59:29
+   * 才产出）。旧实现违背上面 docstring，把快照当场持久化并 markMessagesPersisted
+   * —— 此后 getSubTaskHistory 的缓存与 DB 两条腿都只回这批旧数据，终稿永远进
+   * 不了卡片。现按 docstring 原意：快照缓存只清不落库；活事件收集的缓存（引擎
+   * 历史里没有的行，如客户端自产的错误消息）维持落库语义。
    */
   private tryPersistCachedMessages(runId: string): void {
-    const currentStatus = this.subagentStatus.get(runId) || this.store.getRunStatus(runId);
     const cachedMessages = this.subagentMessages.get(runId);
-    if (cachedMessages && cachedMessages.length > 0 && (currentStatus === 'done' || currentStatus === 'error')) {
-      this.persistMessages(runId, cachedMessages);
-      return;
+    const isHistorySnapshot = this.historySnapshotCacheRunIds.has(runId);
+    if (cachedMessages && cachedMessages.length > 0 && !isHistorySnapshot) {
+      const currentStatus = this.subagentStatus.get(runId) || this.store.getRunStatus(runId);
+      if (currentStatus === 'done' || currentStatus === 'error') {
+        this.persistMessages(runId, cachedMessages);
+        return;
+      }
     }
 
     // Clear potentially stale/incomplete cached messages
     this.subagentMessages.delete(runId);
+    this.historySnapshotCacheRunIds.delete(runId);
   }
 }

@@ -54,6 +54,10 @@ import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
 import { setLanguage, t } from '../../i18n';
+import {
+  clearServerModelMetadata,
+  updateServerModelMetadata,
+} from '../claudeSettings';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
@@ -2705,6 +2709,32 @@ test('config restart workload snapshot counts only young, output-free turns as y
   expect(snapshot.state).toBe('busy');
 });
 
+test('config restart workload snapshot counts recently-active turns as progressing', () => {
+  // progressingActiveTurns 服务 deferred hard-cap 的健康轮可续期顺延
+  // （2026-11-24 治本第二层）：年龄无关，只看「最近有没有可见产出」。
+  // 现场：流浪动物 PPT 轮 5m04s 龄、每几秒一次工具调用，被硬闸整轮误杀。
+  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+  const now = Date.now();
+
+  // 5 分钟老轮但 3 秒前刚有工具产出 —— 2026-11-24 现场形态。
+  const progressing = createActiveTurn('s-prog', 'agent:main:lobsterai:s-prog', 'run-prog');
+  progressing.startedAtMs = now - 304_000;
+  progressing.lastProgressAtMs = now - 3_000;
+  adapter.activeTurns.set('s-prog', progressing);
+
+  // 老轮且 10 分钟无产出 —— 真 hang 候选，不该被算成推进中。
+  const stale = createActiveTurn('s-stale', 'agent:main:lobsterai:s-stale', 'run-stale');
+  stale.startedAtMs = now - 10 * 60_000;
+  stale.lastProgressAtMs = now - 10 * 60_000;
+  adapter.activeTurns.set('s-stale', stale);
+
+  const snapshot = adapter.getConfigRestartWorkloadSnapshot();
+  expect(snapshot.activeTurns).toBe(2);
+  expect(snapshot.youngActiveTurns).toBe(0);
+  expect(snapshot.progressingActiveTurns).toBe(1);
+  expect(snapshot.state).toBe('busy');
+});
+
 test('patchSession uses the persisted IM channel session key after runtime cache is empty', async () => {
   const { adapter, requests } = createPatchAdapter({
     isChannelSession: true,
@@ -3683,6 +3713,12 @@ function createRunTurnAdapter(options: {
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
   skillCatalogEntryCount?: number;
   skillCatalogSkillKeys?: string[];
+  /** 2026-11-24 文字点名技能仲裁：注入后自动路由两段才会在测试里真跑。 */
+  enabledSkillIndex?: Array<{ id: string; name: string; description: string }>;
+  skillRouterPort?: number;
+  shortlistTurnSkills?: (options: unknown) => Promise<Array<{ id: string; name: string; description: string }>>;
+  routeTurnSkill?: (options: unknown) => Promise<string | null>;
+  namedSkillCandidates?: Array<{ skillKey: string; name?: string; nameZh?: string }>;
   /** chat.history 返回的 messages（默认空数组 = run 不在历史里）。 */
   chatHistoryMessages?: Array<Record<string, unknown>>;
   /** true = chat.history 回显最近一次 chat.send 的 idempotencyKey（模拟引擎迟到收单）。 */
@@ -3774,6 +3810,21 @@ function createRunTurnAdapter(options: {
       : {}),
     ...(options.skillCatalogSkillKeys
       ? { getSkillCatalogSkillKeys: () => options.skillCatalogSkillKeys ?? [] }
+      : {}),
+    ...(options.enabledSkillIndex
+      ? { getEnabledSkillIndex: () => options.enabledSkillIndex ?? [] }
+      : {}),
+    ...(options.skillRouterPort !== undefined
+      ? { getSkillRouterPort: () => options.skillRouterPort ?? null }
+      : {}),
+    ...(options.shortlistTurnSkills
+      ? { shortlistTurnSkills: options.shortlistTurnSkills as never }
+      : {}),
+    ...(options.routeTurnSkill
+      ? { routeTurnSkill: options.routeTurnSkill as never }
+      : {}),
+    ...(options.namedSkillCandidates
+      ? { getNamedSkillCandidates: () => options.namedSkillCandidates ?? [] }
       : {}),
   });
   adapter.gatewayClient = {
@@ -5242,6 +5293,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     turnToken: 1,
     turnRetrySameModelAttempts: 0,
     startedAtMs: 1,
+    lastProgressAtMs: 1,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
     committedAssistantText: '',
@@ -6907,6 +6959,68 @@ test('chat final backfills only current-turn tool results from history', async (
   }
 });
 
+// 2026-11-24 会话 28dac134（「用子代理做表格」主 Agent 答复整体不可见）：
+// chat.final 先落终稿、settle 期回填再把漏转发的工具行 addMessage 追加到会话
+// 尾部 —— 终稿后面拖出一串 tool 行，渲染层 preambleThinkingMerge 按「正文后
+// 还有 tool_group ⇒ 工具前过渡正文」把整份终稿并进「深度思考」折叠块吞掉。
+// 修复口径：终稿已落库（turn.assistantMessageId 有值）时，回填行插到终稿之前。
+test('chat final backfill inserts missing tool rows before the persisted final assistant message', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '帮我做表格', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: '最终答复：表格如下', timestamp: 3, metadata: { isStreaming: true } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 引擎侧本轮真实时序：工具调用 → 终稿。工具调用从未走 live 转发（本事故
+    // 即 announce/yield-resume 轮的 tool 事件缺失），只能靠 chat.history 回填。
+    const historyMessages = [
+      { role: 'user', content: '帮我做表格' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'call-missing', name: 'read', arguments: { path: '/tmp/a.md' } },
+        ],
+      },
+      { role: 'toolResult', toolCallId: 'call-missing', content: 'file content' },
+      { role: 'assistant', content: '最终答复：表格如下' },
+    ];
+
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-current');
+    turn.assistantMessageId = 'msg-2';
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-current',
+      sessionKey,
+      message: { role: 'assistant', content: '最终答复：表格如下' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(800);
+
+    const finalIndex = session.messages.findIndex(m => m.id === 'msg-2');
+    expect(finalIndex).toBeGreaterThan(-1);
+    const toolRows = session.messages.filter(m => m.type === 'tool_use' || m.type === 'tool_result');
+    expect(toolRows.length).toBeGreaterThan(0);
+    // 回填的工具行必须全部在终稿之前：终稿是本轮最后一条可见消息。
+    for (const row of toolRows) {
+      expect(session.messages.indexOf(row)).toBeLessThan(finalIndex);
+    }
+    expect(session.messages[session.messages.length - 1].id).toBe('msg-2');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('chat error maps non-managed OpenClaw session key to existing local session id', () => {
   const localSessionId = '9d1af7fd-2827-42aa-a28d-8282c9b8df47';
   const { session, store } = createReconcileStore([
@@ -7892,6 +8006,328 @@ test('chat final: a silent cron run re-runs the job once before surfacing the no
   }
 });
 
+// [2026-11-25] 模型目录闸（口径：以后端模型列表为准，不以 NewAPI 通道行为为
+// 准）：引擎自己 fire 的轮次不经过 runJob 的发起前预检，started 事件上补第二道
+// 闸——任务钉的模型确定不在服务端目录 → 落「模型已不可用」条（与渲染层
+// scheduled-model-unavailable 同文案）+ 停止这轮 run（handoff 停止，无 turn 时补
+// session-scoped abort），会话不再被推成 running。反向钉子是现场 job 5ae2d03a：
+// qwen3.5-plus 已下架，上游通道仍 200 + 引擎 allowlist 漂移放行 → 跑成「成功」。
+test('cron started: pinned model no longer in the server catalog → notice + stop, session stays non-running', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn()); // 与 surfaceCron* 系列同款：emit('error') 需 listener。
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 目录里只有一个无关模型：钉住的 qwen3.5-plus 确定不在。
+  updateServerModelMetadata([{
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  }]);
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        runId: 'run-x',
+      },
+    });
+
+    // 红字条已落（与渲染层同文案、同「model not allowed」错误分类）。
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    // 拦下后不再把会话推成执行中。
+    expect(session.status).not.toBe('running');
+    // 停止侧登记（stoppedSessions 挡住后续 agent 事件重建 ActiveTurn）。
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 目录判不了（缓存为空 → null）时必须放行：任务照常置 running，不落红字条
+// （宁可判不了，绝不误杀 —— 目录未加载的启动窗口里不能把正常任务全拦了）。
+test('cron started: empty server catalog (undecidable) → run proceeds, no notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 不喂目录（缓存空 → null）。
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      jobId: 'job-1125b',
+      job: {
+        id: 'job-1125b',
+        name: '查询北京天气',
+        payload: {
+          kind: 'agentTurn',
+          message: '查询下当日的天气',
+          model: 'lobsterai-server/qwen3.5-plus',
+        },
+      },
+      sessionKey: 'agent:main:cron:job-1125b:run:run-y',
+      runId: 'run-y',
+    },
+  });
+
+  expect(session.messages.some(
+    message => message.type === 'system'
+      && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+  )).toBe(false);
+  expect(session.status).toBe('running');
+});
+
+// [2026-11-25 第三道闸] run 起跑时模型还在目录（两道起跑闸正确放行），跑的
+// 过程中后台把它下架 → 目录刷新（updateServerModelMetadata）当场停轮 + 落
+// 「模型已不可用」条。现场 16:12 喝水任务：目录 25→24 发生在 started 后 5
+// 秒，run 照跑成「成功 23.1s」——起跑时刻的判定永远追不上「执行中关门」。
+test('catalog change: model removed mid-run → in-flight cron run stopped with notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  const qwen37 = {
+    modelId: 'qwen3.7-max',
+    modelName: 'qwen3.7-max',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: true,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 131_072,
+  };
+  const deepseek = {
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  };
+  try {
+    // 起跑时刻：目录里有 qwen3.7-max → 起跑闸放行、会话置 running。
+    updateServerModelMetadata([qwen37, deepseek]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125c',
+        job: {
+          id: 'job-1125c',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125c:run:run-z',
+        runId: 'run-z',
+      },
+    });
+    expect(session.status).toBe('running');
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+
+    // 执行中途：后台下架 qwen3.7-max → 目录刷新（只剩 deepseek）→ 停轮 + 落条。
+    updateServerModelMetadata([deepseek]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+    // 处理过的登记摘除（同模型再无重复动作）。
+    expect(adapter['cronRunPinnedModelByJobId'].has('job-1125c')).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 移除的是别的模型 → 在飞 run 不受影响（不 stop、不落条）。
+test('catalog change: unrelated model removed → in-flight cron run unaffected', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+      {
+        modelId: 'glm-5.3',
+        modelName: 'glm-5.3',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: false,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 200_000,
+        maxTokens: 8_192,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125d',
+        job: {
+          id: 'job-1125d',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125d:run:run-w',
+        runId: 'run-w',
+      },
+    });
+
+    // 下架的是 glm-5.3（与这轮无关）→ 不 stop、不落条。
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+    expect(session.status).toBe('running');
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// logout/清缓存不是「全部下架」：clearServerModelMetadata 直接清空，绝不触发
+// 目录变更闸（否则登录态一变就把在飞轮全杀了）。
+test('catalog clear (logout) never triggers the mid-run gate', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125e',
+        job: {
+          id: 'job-1125e',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125e:run:run-v',
+        runId: 'run-v',
+      },
+    });
+
+    clearServerModelMetadata();
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
 // 2026-11-18 预算死锁定案（job d0eb3a45 现场：预算被一条 run 花掉后，08:00–08:35
 // 连续 8 个整点槽位零补跑零投递）：预算按 run 重置 —— 下一个**调度槽位**的 run
 // 空跑时重新满额，每轮「要么投递、要么补跑一次」；补跑轮自己空跑不重置（上一条
@@ -8024,6 +8460,115 @@ test('chat final: a cron run with visible output clears the empty-run retry budg
     vi.useRealTimers();
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-24 频率闸静默不补跑（诊断包 e5049c7e / job e76de74b 实锤）：任务 cron 每
+// 5 分钟一跑 + 正文「每天发送一次即可」，首轮投递后每个槽位都重演「调度轮正确
+// NO_REPLY → 补跑轮借 userInvoked 前言强制再发一份」。修法：会话里今天已有非空
+// assistant 交付时，空产出按频率闸静默处理——不补跑、回落静默提示（见
+// hasSameDayDeliverableInSession 的注释）。
+// ─────────────────────────────────────────────────────────────────────────────
+test('chat final: a silent cron run following a same-day deliverable is not re-run', async () => {
+  vi.useFakeTimers();
+  try {
+    const nowMs = Date.now();
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} },
+      // 14:05 那轮的交付：今天、非空、非 thinking。
+      {
+        id: 'msg-2',
+        type: 'assistant',
+        content: '今日成语：画蛇添足',
+        timestamp: nowMs - 5 * 60_000,
+        metadata: {},
+      },
+      // 本轮的 thinking：只表达推理，不算交付。
+      {
+        id: 'msg-3',
+        type: 'assistant',
+        content: 'The task says once per day… Therefore NO_REPLY.',
+        timestamp: nowMs - 1_000,
+        metadata: { isThinking: true },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 14:10 槽位静默：今天已有交付 → 频率闸静默，不补跑、直接落提示。
+    await driveSilentCronFinal(adapter, session.id, 'run-e1');
+    expect(reRun).not.toHaveBeenCalled();
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(true);
+    expect(session.status).toBe('completed');
+
+    // 14:15 槽位同样静默：每个槽位各自落提示，不触发补跑链。
+    await driveSilentCronFinal(adapter, session.id, 'run-e2');
+    expect(reRun).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: the same-day deliverable guard only counts real deliverables', async () => {
+  vi.useFakeTimers();
+  try {
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60_000;
+    const cases: Array<{ label: string; extra: Record<string, unknown> }> = [
+      {
+        // 只有 thinking：不算交付 → 照常补跑。
+        label: 'thinking-only',
+        extra: {
+          id: 'msg-t', type: 'assistant', content: 'thinking… NO_REPLY',
+          timestamp: nowMs - 1_000, metadata: { isThinking: true },
+        },
+      },
+      {
+        // 字面 NO_REPLY：被引擎 cleanup 抹剩的字面量不是交付 → 照常补跑。
+        label: 'literal silent token',
+        extra: {
+          id: 'msg-n', type: 'assistant', content: 'NO_REPLY',
+          timestamp: nowMs - 1_000, metadata: {},
+        },
+      },
+      {
+        // 昨天的交付：频率闸按自然日判 → 照常补跑。
+        label: 'yesterday deliverable',
+        extra: {
+          id: 'msg-y', type: 'assistant', content: '昨天的成语',
+          timestamp: nowMs - dayMs, metadata: {},
+        },
+      },
+    ];
+    for (const { label, extra } of cases) {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} },
+        extra,
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+      };
+      const reRun = vi.fn(async () => true);
+      adapter.setCronEmptyRunRetryDelegate(reRun);
+      await driveSilentCronFinal(adapter, session.id, `run-g-${label}`);
+      expect(reRun, `case "${label}" should still re-run`).toHaveBeenCalledTimes(1);
+      expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 
 // 同一件事的**反面**：不是无人值守 run 的会话，零可见仍要落「空回复故障」，不能被
 // 上面那条静默出口连坐 —— 判据是会话键（`:cron:<jobId>:run:`），不是「空」本身。
@@ -9339,6 +9884,124 @@ test('a finished cron run must not settle a session whose active turn is a user 
   expect(store.getSession(session.id)?.status).toBe('completed');
 });
 
+// 2026-11-25（诊断包 e5049c7e，job e76de74b「每日AI行业新闻」）：同一次 run 失败，
+// 引擎在两个出口给出**两份不同原文** —— finished 事件级 `payload.error`（chat/cron
+// 出口洗过的模板 `⚠️ Agent couldn't generate a response…`）与 job 级判词
+// `job.state.lastError`（403 预扣费原文）。任务详情红字 / 运行历史读 job 级，对话
+// 错误卡原先读事件级 —— 各归各的类，界面出现「详情说余额、对话说没生成回复」的
+// 两句话。统一方向沿用既有拍板「以详情页为准」：对话错误卡的归类输入优先用
+// job 级判词（同源同字段，两句必然一致）。
+const NO_VISIBLE_REPLY_EVENT_ERROR
+  = '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+const PRE_DEDUCTION_JOB_LEVEL_ERROR
+  = '预扣费额度失败, 用户剩余额度: ¥0.040083, 需要预扣费额度: ¥0.183737';
+
+function setupFailedCronRunSession() {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+    isChannelSessionKey: vi.fn(() => false),
+  } as never;
+  adapter.syncSessionHistoryFromGateway = vi.fn(async () => {});
+  return { session, store, adapter };
+}
+
+function findSurfacedSystemError(
+  store: ReturnType<typeof createReconcileStore>['store'],
+  sessionId: string,
+): { content: string; metadata: Record<string, unknown> } | undefined {
+  const messages = (store.getSession(sessionId) as unknown as {
+    messages: Array<{ type: string; content: string; metadata?: Record<string, unknown> }>;
+  }).messages;
+  return messages.find(m => m.type === 'system' && m.metadata?.error);
+}
+
+test('a failed cron run classifies the conversation error card with the job-level verdict', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  // 清掉其他用例残留的全局 proxy 证据：主断言走的是文本自身的 PREDUCTION 数值
+  // 判据，不应被单例证据干扰（也不该误吞它）。
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'error' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-11',
+    },
+  });
+
+  expect(store.getSession(session.id)?.status).toBe('error');
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // job 级判词（含两个金额）→ 与任务详情红字同一句「本轮预计消耗超出当前余额」。
+  expect(surfaced?.content).toContain('本轮预计消耗超出当前余额');
+  expect(surfaced?.content).not.toContain('没有生成回复');
+});
+
+test('a failed cron run falls back to the event-level error when the job state has none', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: { id: 'job-77', sessionTarget: 'isolated', agentId: 'main' },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-12',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // 无 job 级判词 → 行为与修复前一致：按事件级模板归类。
+  expect(surfaced?.content).toContain('没有生成回复');
+});
+
+test('a failed cron run ignores a job-level lastError whose snapshot is not an error terminal', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        // 快照不是 error 终态（成功 / skipped / 旧值）—— job.state.lastError 不可信，
+        // 必须回落事件级，否则上一轮的判词会被当作本轮成因说出来。
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'success' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-13',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  expect(surfaced?.content).toContain('没有生成回复');
+});
+
 // 反向闸：active turn 就是本 job 自己的 cron 轮（带 run 长键 vs finished 的 job 级
 // 短键，cacheKey 必须对得上）—— 照旧结算，不许把「run finished 但 turn 还挂着」
 // 的老行为改丢。
@@ -10466,6 +11129,141 @@ test('continueSession normalizes an explicit directory id to the OpenClaw skill 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices']);
+});
+
+// ── 2026-11-24 文字点名技能仲裁（用户拍板：仅文字点名走「路由赢+答复说明」）──
+
+test('named skill loses to a different routed skill and injects the override notice', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const { adapter, requests } = createRunTurnAdapter({
+      skillCatalogSkillKeys: ['product-survey', 'consulting-analysis'],
+      enabledSkillIndex: [
+        { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+        { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+      ],
+      skillRouterPort: 8923,
+      shortlistTurnSkills: async () => [
+        { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+      ],
+      routeTurnSkill: async () => 'consulting-analysis',
+      namedSkillCandidates: [
+        { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+      ],
+    });
+
+    await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+      skillIds: [],
+      allowAutomaticSkillRouting: true,
+    });
+
+    const chatSend = requests.find(request => request.method === 'chat.send');
+    expect(chatSend?.params.skillFilter).toEqual(['consulting-analysis']);
+    expect(chatSend?.params.message).toContain('技能仲裁说明');
+    expect(chatSend?.params.message).toContain('说明一下路由');
+    expect(chatSend?.params.message).toContain('没用上');
+    expect(chatSend?.params.message).toContain('正文末尾');
+    expect(chatSend?.params.message).toContain('产品调查');
+    expect(chatSend?.params.message).toContain('咨询分析');
+    expect(log).toHaveBeenCalledWith('[SkillRouter] named skill arbitration.',
+      'named=product-survey.',
+      'routed=consulting-analysis.',
+      'final=consulting-analysis.',
+      'notice=yes.');
+  } finally {
+    log.mockRestore();
+  }
+});
+
+test('named skill wins with no notice when routing selects the same skill', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    enabledSkillIndex: [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    routeTurnSkill: async () => 'product-survey',
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['product-survey']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('named skill is the fallback when routing returns no selection', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    enabledSkillIndex: [
+      { id: 'product-survey', name: '产品调查', description: '产品调查与评分' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [],
+    routeTurnSkill: async () => null,
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['product-survey']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('an explicit UI skill selection bypasses named-skill arbitration entirely', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '调用产品调查，帮我分析蓝牙耳机竞品', {
+    skillIds: ['docx'],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
+});
+
+test('routing without a named skill keeps the pre-arbitration behavior', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    skillCatalogSkillKeys: ['consulting-analysis'],
+    enabledSkillIndex: [
+      { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+    ],
+    skillRouterPort: 8923,
+    shortlistTurnSkills: async () => [
+      { id: 'consulting-analysis', name: '咨询分析', description: '咨询分析' },
+    ],
+    routeTurnSkill: async () => 'consulting-analysis',
+    namedSkillCandidates: [
+      { skillKey: 'product-survey', name: 'product-survey', nameZh: '产品调查' },
+    ],
+  });
+
+  await adapter.continueSession('session-1', '帮我做个竞品分析', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['consulting-analysis']);
+  expect(chatSend?.params.message).not.toContain('技能仲裁说明');
 });
 
 test('continueSession does not add the catalog to a dedicated media generation turn', async () => {
@@ -12147,8 +12945,8 @@ test('generated skill catalog index rows and paths never reach thinking output',
 });
 
 test('generated skill catalog read detection covers catalog files only', () => {
-  // 2026-11-19：实现改用 OPENCLAW_ENGINE_HOME_DIRNAME（openclaw-8.1），
-  // 此测试 mock app.getPath = () => process.cwd()，路径字面量随之同步。
+  // 2026-11-19：实现改用 live 引擎家（openclaw-8.1，经 getOpenClawEngineHomeDir
+  // 解析），此测试 mock app.getPath = () => process.cwd()，路径字面量随之同步。
   const catalogDirectory = path.join(process.cwd(), 'openclaw-8.1', 'generated', 'skill-catalog');
   const catalogIndexPath = path.join(catalogDirectory, 'INDEX.md');
 
