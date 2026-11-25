@@ -208,11 +208,20 @@ export interface SkillProposalApplyResult {
 /**
  * 【2026-11-18 自进化 S4】回退结果。ok = 磁盘已恢复上一版（restoredSequence =
  * 被退掉的链序号）；skipped = 闸拦下（reason：无链/超 30 天窗口/无快照等），磁盘未动。
+ *
+ * 【2026-11-25 回退口径】ok 附带两个新字段：
+ * - restoredVersion：回退后生效版本的标签（如 'v2'，与看板卡片外显的
+ *   record.proposedVersion 同口径）⇒ 前端弹「已经回退至 V2.0 版本」；
+ * - revoked：撤销语义 —— 这次进化被整体作废（首次进化）。create = 删除这次
+ *   进化新建的技能，update = 恢复进化前内容 ⇒ 前端弹「已撤销这次进化」。
+ * 两者互斥；都没有时（理论兜底）沿用「已回退到上一版」。
  */
 export interface SkillProposalRollbackResult {
   status: 'ok' | 'skipped';
   reason?: string;
   restoredSequence?: number;
+  restoredVersion?: string;
+  revoked?: boolean;
   targetSkillFile: string;
 }
 

@@ -915,12 +915,24 @@ export const SkillsProposalRollbackParamsSchema = closedObject({
   reason: Type.Optional(Type.String()),
 });
 
-/** Rollback outcome: ok = disk restored to the previous version, skipped = guarded. */
+/**
+ * Rollback outcome: ok = disk restored to the previous version, skipped = guarded.
+ *
+ * 1125 (rollback semantics): ok additionally carries `restoredVersion` (the
+ * proposal version label of the version now active on disk, e.g. "v2" — same
+ * source as the board card's V2.0) or `revoked: true` when this rollback voided
+ * the first evolution of the skill (create evolution removed / update evolution
+ * restored to the pre-evolution body).
+ */
 export const SkillsProposalRollbackResultSchema = closedObject({
   status: Type.Union([Type.Literal("ok"), Type.Literal("skipped")]),
   reason: Type.Optional(Type.String()),
   /** The chain sequence of the version that was retired by this rollback. */
   restoredSequence: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** The proposal version label (e.g. "v2") of the version restored onto disk. */
+  restoredVersion: Type.Optional(NonEmptyString),
+  /** True when this rollback revoked the evolution itself (first evolution void). */
+  revoked: Type.Optional(Type.Boolean()),
   targetSkillFile: NonEmptyString,
 });
 

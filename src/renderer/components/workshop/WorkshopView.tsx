@@ -1391,8 +1391,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   /**
    * 【2026-11-18 自进化 S4】回退上一版：磁盘恢复到活跃链版本 apply 之前的内容。
    *
+   * 【2026-11-25 回退口径】（用户拍板）：
+   * - 已进化过（恢复的是上一条提案的产出）⇒ 引擎带 `restoredVersion`（如 'v2'），
+   *   弹「已经回退至 V2.0 版本」—— 版本号与看板卡片外显同口径同格式；
+   * - 未被进化过 / 首次进化被回退 ⇒ 引擎带 `revoked: true`（撤销这次进化）：
+   *   create 删技能 / update 恢复进化前内容，弹「已撤销这次进化…」；
+   * - 都没有（理论兜底）⇒ 沿用「已回退到上一版！」。
+   * 版本标签格式化与 `ProposalDetail` 的 `proposedVersionLabel` 同款（v2→V2.0、
+   * 已带点原样）—— 两处口径必须一致，改一处记得同步另一处。
+   *
    * 提示策略沿用 `runWriteAction` 的两条硬规矩做一处**有依据的偏离**：
-   * - 成功 →「已回退到上一版！」（点下去就弹那一套这里没有——回退是已应用态的
+   * - 成功 → 直接报结果（点下去就弹那一套这里没有——回退是已应用态的
    *   低频操作，直接报结果比预弹更诚实）；
    * - skipped → **要弹**（info）。这不是引擎故障，是算法定下的安全闸（超 30 天
    *   月窗口 / 无快照 / 无链），用户点下去没有效果时必须知道为什么——与「失败
@@ -1424,7 +1433,22 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         }
         const outcome = response.data;
         if (outcome?.status === 'ok') {
-          notify('已回退到上一版！', 'success');
+          if (outcome.restoredVersion) {
+            const bare = outcome.restoredVersion.replace(/^v/i, '');
+            notify(
+              `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
+              'success',
+            );
+          } else if (outcome.revoked) {
+            notify(
+              entry.kind === 'create'
+                ? '已撤销这次进化，技能已移除！'
+                : '已撤销这次进化，已恢复至进化前版本！',
+              'success',
+            );
+          } else {
+            notify('已回退到上一版！', 'success');
+          }
         } else {
           const reason = outcome?.reason ?? '';
           const copy = reason.includes('30-day')

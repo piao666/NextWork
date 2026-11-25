@@ -38,10 +38,18 @@ const DAY_MS = 24 * 60 * 60 * 1_000;
 /**
  * 链表的 `proposal_id` 有外键指向 `skill_workshop_proposals`（算法 DDL 原文），
  * 所以每条链记录都要先有对应的提案行。测试里统一走这个 helper 造。
+ * proposedVersion / appliedAt 供 1125 回退口径（版本标签 + 撤销语义）断言用。
  */
-function seedProposalRow(skillFile: string, proposalId: string): SkillProposalRecord {
+function seedProposalRow(
+  skillFile: string,
+  proposalId: string,
+  overrides: { proposedVersion?: string; appliedAt?: string } = {},
+): SkillProposalRecord {
   const skillDir = path.dirname(skillFile);
   const now = new Date().toISOString();
+  // proposedVersion 必给默认值：markAppliedProposalStaleAfterRollback 落事件时
+  // skill_workshop_proposal_events.proposed_version 是 NOT NULL 列（生产 record
+  // 该字段必有；测试种子此前漏了）。
   const record = {
     schema: "openclaw.skill-workshop.proposal.v1",
     id: proposalId,
@@ -51,8 +59,10 @@ function seedProposalRow(skillFile: string, proposalId: string): SkillProposalRe
     description: "每日简报",
     createdAt: now,
     updatedAt: now,
+    proposedVersion: overrides.proposedVersion ?? "v1",
     draftHash: "hash",
     draftFile: "PROPOSAL.md",
+    ...(overrides.appliedAt ? { appliedAt: overrides.appliedAt } : {}),
     target: {
       skillName: "daily-brief",
       skillKey: "daily-brief",
@@ -69,7 +79,7 @@ function seedProposalRow(skillFile: string, proposalId: string): SkillProposalRe
         created_at, updated_at, draft_hash, applied_at
       ) VALUES (?, ?, ?, 'update', 'applied', ?, ?, 'hash', ?)`,
     )
-    .run(proposalId, JSON.stringify(record), path.dirname(skillDir), now, now, now);
+    .run(proposalId, JSON.stringify(record), path.dirname(skillDir), now, now, overrides.appliedAt ?? null);
   return record as unknown as SkillProposalRecord;
 }
 
@@ -240,10 +250,12 @@ describe("rollbackSkillVersion", () => {
     expect(await fs.readFile(skillFile, "utf8")).toContain("# 当前版本");
   });
 
-  it("活跃版本没有内容快照时跳过", async () => {
+  // 1125 口径：previousContent 为 null = create 首次应用（apply 前磁盘无此文件）。
+  // 不再是「无快照跳过」，而是撤销这次进化 —— 删掉它新建的技能，revoked: true。
+  it("create 首次应用撤销：删除技能文件并返回 revoked", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
-    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 当前版本\n");
+    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化新建的技能\n");
     seedProposalRow(skillFile, "daily-brief-p1");
     await appendRollbackChainEntry(
       { targetSkillFile: skillFile, proposalId: "daily-brief-p1", previousContent: null },
@@ -257,7 +269,166 @@ describe("rollbackSkillVersion", () => {
       symlinkPolicy,
       env: testState.env,
     });
+    expect(outcome.status).toBe("ok");
+    if (outcome.status === "ok") {
+      expect(outcome.revoked).toBe(true);
+      expect(outcome.restoredVersion).toBeUndefined();
+    }
+    // 技能文件已删、链行已标记回退、提案置 stale。
+    await expect(fs.readFile(skillFile, "utf8")).rejects.toThrow();
+    const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testState.env });
+    expect(chain[0]?.rolledBackAt).not.toBeNull();
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    const row = database.db
+      .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
+      .get("daily-brief-p1") as { status: string } | undefined;
+    expect(row?.status).toBe("stale");
+  });
+
+  // 1125 口径：首次进化（链上没有更早的行）→ 撤销语义，revoked: true、不带版本号。
+  it("首次进化回退：恢复进化前内容并返回 revoked", async () => {
+    const workspaceDir = testState.path("workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
+    seedProposalRow(skillFile, "daily-brief-p1", { proposedVersion: "v1" });
+    await appendRollbackChainEntry(
+      { targetSkillFile: skillFile, proposalId: "daily-brief-p1", previousContent: "# 进化前原始版\n" },
+      { env: testState.env },
+    );
+
+    const outcome = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal: makeProposal(skillFile),
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(outcome.status).toBe("ok");
+    if (outcome.status === "ok") {
+      expect(outcome.revoked).toBe(true);
+      expect(outcome.restoredVersion).toBeUndefined();
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化前原始版");
+  });
+
+  // 1125 修复：逐级回退第二跳。此前活跃版本取链尾，第一次回退后链尾已标
+  // rolled_back_at，第二次必命中「all versions already rolled back」——
+  // V4→V3→V2 的第二跳就断。现在第二跳恢复的是 seq1 的 previousContent。
+  it("逐级回退：第二次回退恢复更早一版（不再卡死在链尾）", async () => {
+    const workspaceDir = testState.path("workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# V3\n");
+    seedProposalRow(skillFile, "daily-brief-p1", { proposedVersion: "v1" });
+    seedProposalRow(skillFile, "daily-brief-p2", { proposedVersion: "v2" });
+    seedProposalRow(skillFile, "daily-brief-p3", { proposedVersion: "v3" });
+
+    await appendRollbackChainEntry(
+      { targetSkillFile: skillFile, proposalId: "daily-brief-p1", previousContent: "# 原始\n" },
+      { env: testState.env },
+    );
+    await appendRollbackChainEntry(
+      { targetSkillFile: skillFile, proposalId: "daily-brief-p2", previousContent: "# V1\n" },
+      { env: testState.env },
+    );
+    await appendRollbackChainEntry(
+      { targetSkillFile: skillFile, proposalId: "daily-brief-p3", previousContent: "# V2\n" },
+      { env: testState.env },
+    );
+
+    // 第一跳：V3 → V2（恢复 seq3 的 previousContent），版本标签 = 上一条提案 v2。
+    // 点击用的提案记录造一次复用（第二次回退同一条卡也能再点 —— 逐级语义）。
+    const clicked = makeProposal(skillFile);
+    const first = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal: clicked,
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(first.status).toBe("ok");
+    if (first.status === "ok") {
+      expect(first.restoredVersion).toBe("v2");
+      expect(first.revoked).toBeUndefined();
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# V2");
+
+    // 第二跳：V2 → V1（恢复 seq2 的 previousContent），版本标签 = v1。
+    const second = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal: clicked,
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(second.status).toBe("ok");
+    if (second.status === "ok") {
+      expect(second.restoredVersion).toBe("v1");
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# V1");
+  });
+
+  // 1125 口径：链空 ≠ 无可回退 —— apply 一向会写老表单条快照
+  // （skill_workshop_proposal_rollbacks），旧 runtime 应用 / 链追加失败的技能
+  // 快照在老表里。老表兜底 = 撤销这次进化路线。
+  it("链空时老表兜底：恢复 apply 前内容并给出上一条提案的版本号", async () => {
+    const workspaceDir = testState.path("workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
+    // 点击的那张卡（applied）；更早一条 applied 提案提供版本标签。
+    const earlierAppliedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    seedProposalRow(skillFile, "daily-brief-p1", {
+      proposedVersion: "v1",
+      appliedAt: earlierAppliedAt,
+    });
+    const clicked = makeProposal(skillFile);
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    database.db
+      .prepare(
+        `INSERT INTO skill_workshop_proposal_rollbacks (
+          proposal_id, written_at, target_skill_file, action, previous_content
+        ) VALUES (?, ?, ?, 'update', ?)`,
+      )
+      .run(clicked.id, new Date().toISOString(), skillFile, "# 上一条提案的产出\n");
+
+    const outcome = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal: clicked,
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(outcome.status).toBe("ok");
+    if (outcome.status === "ok") {
+      expect(outcome.restoredVersion).toBe("v1");
+      expect(outcome.revoked).toBeUndefined();
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 上一条提案的产出");
+    // 被撤销的这次进化 applied → stale。
+    const row = database.db
+      .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
+      .get(clicked.id) as { status: string } | undefined;
+    expect(row?.status).toBe("stale");
+  });
+
+  it("链空且老表也没有快照：skipped（no rollback chain）", async () => {
+    const workspaceDir = testState.path("workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 当前版本\n");
+    // 只造被点击的提案行（不重复 makeProposal —— 同 id 会撞 UNIQUE）。
+    const clicked = seedProposalRow(skillFile, "daily-brief-20261118-abc123");
+
+    const outcome = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal: clicked,
+      symlinkPolicy,
+      env: testState.env,
+    });
     expect(outcome.status).toBe("skipped");
+    if (outcome.status === "skipped") {
+      expect(outcome.reason).toContain("no rollback chain");
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 当前版本");
   });
 });
 
