@@ -18,6 +18,7 @@ import {
   KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS,
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
   KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS,
+  KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS,
   KnowledgeAuditErrorCode,
   type LocalDocumentSection,
   type LocalDocumentTable,
@@ -218,6 +219,57 @@ const extensionOf = (filePath: string): string => path.extname(filePath).replace
 export const isSupportedKnowledgeAuditFile = (filePath: string): boolean => (
   (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).includes(extensionOf(filePath))
 );
+
+/** 扩展名是否属于「可上传天问云端」白名单（天问接受的格式 ∩ NextWork 可解析格式）。 */
+export const isTianwenUploadableFile = (filePath: string): boolean => (
+  (KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS as readonly string[]).includes(extensionOf(filePath))
+);
+
+/**
+ * 天问上传门禁：格式白名单 + 50 MB 大小上限。
+ *
+ * 不管「自动冲突检查」开没开，知识审计流水线送检/上传前都必须过这道闸：
+ * - 关闭冲突检查时走 `runMinimalAuditPhases`，不会调用 `parseLocalDocument`，
+ *   所以大小校验必须在这里独立存在，否则超大文件会一路放行到云端；
+ * - `html`/`htm` 等 NextWork 本地可解析、天问不接受的格式在这里被丢弃。
+ *
+ * 文件不存在时返回 `{ ok: true }`：缺失文件由下游 `pruneMissingJobs` /
+ * `checkUploadGate`（→ FileMissing）处理，门禁不抢这个职责（否则每次 stat 失败
+ * 都会把任务误判成格式错误）。
+ */
+export const checkTianwenUploadGate = (
+  filePath: string,
+  limits?: Partial<ParseLimits>,
+): { ok: true } | { ok: false; code: KnowledgeAuditErrorCode; message: string } => {
+  const extension = extensionOf(filePath);
+  if (!isTianwenUploadableFile(filePath)) {
+    const supported = (KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS as readonly string[]).join('/');
+    return {
+      ok: false,
+      code: KnowledgeAuditErrorCode.UnsupportedFormat,
+      message: `不支持上传天问的文件格式 .${extension}（支持 ${supported}）`,
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    // 文件缺失交给下游 FileMissing 处理，门禁不在这里判失败。
+    return { ok: true };
+  }
+
+  const maxFileBytes = limits?.maxFileBytes ?? KNOWLEDGE_AUDIT_PARSE_LIMITS.maxFileBytes;
+  if (stat.size > maxFileBytes) {
+    return {
+      ok: false,
+      code: KnowledgeAuditErrorCode.FileTooLarge,
+      message: `文件超过大小限制 ${maxFileBytes} 字节: ${stat.size}`,
+    };
+  }
+
+  return { ok: true };
+};
 
 // ---------------------------------------------------------------------------
 // 入口

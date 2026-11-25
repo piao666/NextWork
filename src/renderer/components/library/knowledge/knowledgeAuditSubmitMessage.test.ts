@@ -82,6 +82,36 @@ describe('knowledgeAuditSubmitMessage', () => {
       .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
   });
 
+  test.each<LanguageType>(['zh', 'en'])('surfaces the oversized count in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1'], skippedCount: 1, oversizedCount: 2 };
+    const message = knowledgeAuditSubmitMessage(result, t);
+    expect(message).toBe([
+      t('knowledgeAuditSubmitted').replace('{count}', '1'),
+      t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'),
+      t('knowledgeAuditSkippedOversized').replace('{count}', '2'),
+    ].join(' '));
+    expect(message).not.toContain('{count}');
+  });
+
+  test.each<LanguageType>(['zh', 'en'])('reports oversized files alone when nothing was queued in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], oversizedCount: 3 }, t))
+      .toBe(t('knowledgeAuditSkippedOversized').replace('{count}', '3'));
+  });
+
+  test.each<LanguageType>(['zh', 'en'])('surfaces the oversized count when auto conflict check is off in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], oversizedCount: 1 };
+    const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', false);
+    expect(message).toBe([
+      t('knowledgeAuditAddedDirect').replace('{count}', '2'),
+      t('knowledgeAuditSkippedOversized').replace('{count}', '1'),
+    ].join(' '));
+    expect(message).not.toContain('{count}');
+    expect(message).not.toContain(t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'));
+  });
+
   test.each<KnowledgeAuditSubmitBatchResponse | undefined>([
     undefined,
     { batchId: '', jobIds: [] },

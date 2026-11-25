@@ -5,6 +5,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  KNOWLEDGE_AUDIT_PARSE_LIMITS,
   type KnowledgeAuditChangedEvent,
   KnowledgeAuditErrorCode,
   KnowledgeAuditSourceType,
@@ -34,6 +35,15 @@ describe('knowledgeAuditCoordinator', () => {
   const writeFile = (name: string, content: string): string => {
     const filePath = path.join(tempDir, name);
     fs.writeFileSync(filePath, content);
+    return filePath;
+  };
+
+  /** 稀疏文件：statSync().size 立刻是目标大小，但不占实际磁盘（避免测试写满 50 MB）。 */
+  const writeSparseFile = (name: string, sizeBytes: number): string => {
+    const filePath = path.join(tempDir, name);
+    const fd = fs.openSync(filePath, 'w');
+    fs.ftruncateSync(fd, sizeBytes);
+    fs.closeSync(fd);
     return filePath;
   };
 
@@ -183,6 +193,42 @@ describe('knowledgeAuditCoordinator', () => {
     const result = await coordinator.submitBatch({ filePaths: unsupported, sourceType: KnowledgeAuditSourceType.Manual });
     expect(result).toEqual({ batchId: '', jobIds: [], skippedCount: 0, ignoredCount: 201 });
     await coordinator.runBatch(result.batchId);
+    expect(store.listJobs({ ownerScope: 'user-a' })).toEqual([]);
+    expect(changedEvents).toEqual([]);
+  });
+
+  test('oversized files are gated out before task creation even when conflict detection is off', async () => {
+    const noConflictCheck = new KnowledgeAuditCoordinator({
+      store,
+      getTianwenConfig: () => ({ ...tianwenConfig, autoConflictCheck: false }),
+      getOwnerScope: () => 'user-a',
+      uploadFileToKb: vi.fn(async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc' })),
+      notifyChanged: (event) => changedEvents.push(event),
+    });
+    // 一个字节超过 50 MB 上限：关闭冲突检查走 runMinimalAuditPhases，不调 parseLocalDocument，
+    // 没有上传门禁就会一路放行到云端 —— 这里断言它被挡在任务创建之前。
+    const oversized = writeSparseFile('oversized.md', KNOWLEDGE_AUDIT_PARSE_LIMITS.maxFileBytes + 1);
+
+    const result = await noConflictCheck.submitBatch({
+      filePaths: [oversized],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+
+    expect(result).toEqual({ batchId: '', jobIds: [], skippedCount: 0, oversizedCount: 1 });
+    expect(store.listJobs({ ownerScope: 'user-a' })).toEqual([]);
+    expect(changedEvents).toEqual([]);
+  });
+
+  test('html files are dropped as unsupported format before any local work', async () => {
+    // html 本地可解析但天问不接受：上传门禁在任务创建前丢弃，计入 ignoredCount。
+    const html = writeFile('page.html', '<html><body><p>hi</p></body></html>');
+
+    const result = await coordinator.submitBatch({
+      filePaths: [html],
+      sourceType: KnowledgeAuditSourceType.Manual,
+    });
+
+    expect(result).toEqual({ batchId: '', jobIds: [], skippedCount: 0, ignoredCount: 1 });
     expect(store.listJobs({ ownerScope: 'user-a' })).toEqual([]);
     expect(changedEvents).toEqual([]);
   });
@@ -355,6 +401,22 @@ describe('knowledgeAuditCoordinator', () => {
 
     expect(result.results[0].ok).toBe(false);
     expect(result.results[0].errorCode).toBe(KnowledgeAuditErrorCode.HashChanged);
+    expect(uploadCalls).toHaveLength(0);
+  });
+
+  test('uploadSelected refuses a file that grew past the upload size limit', async () => {
+    const filePath = writeFile('grew.md', '# 规范\n\n接口超时时间为60秒。');
+    const { batchId, jobIds } = await submitAndRun([filePath]);
+    store.setSelection(jobIds[0], true);
+
+    // 检测后文件被换成超过 50 MB 的版本：上传门禁先于 checkUploadGate 的哈希校验命中，
+    // 报 FileTooLarge 而不是 HashChanged（legacy / resumePendingJobs 任务只在这里被 gate）。
+    writeSparseFile('grew.md', KNOWLEDGE_AUDIT_PARSE_LIMITS.maxFileBytes + 1);
+
+    const result = await coordinator.uploadSelected({ batchId, fileIds: [jobIds[0]] });
+
+    expect(result.results[0].ok).toBe(false);
+    expect(result.results[0].errorCode).toBe(KnowledgeAuditErrorCode.FileTooLarge);
     expect(uploadCalls).toHaveLength(0);
   });
 

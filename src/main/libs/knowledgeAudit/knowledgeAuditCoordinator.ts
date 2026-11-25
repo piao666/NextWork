@@ -73,7 +73,7 @@ import {
   ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
-import { isSupportedKnowledgeAuditFile } from './localDocumentParser';
+import { checkTianwenUploadGate, isSupportedKnowledgeAuditFile } from './localDocumentParser';
 import {
   disposeLocalDocumentParserWorker,
   parseLocalDocumentInWorker,
@@ -422,7 +422,29 @@ export class KnowledgeAuditCoordinator {
       throw new Error('提交的文件列表为空');
     }
     const supportedPaths = filePaths.filter(isSupportedKnowledgeAuditFile);
-    const ignoredCount = filePaths.length - supportedPaths.length;
+    // 上传门禁（格式白名单 ∩ 50 MB）**先于** doRunBatch 的冲突检查分支执行：无论
+    // 「自动冲突检查」开关开没开，送检前都要过这道闸。关闭时批次走 runMinimalAuditPhases，
+    // 不调用 parseLocalDocument，没有这道闸超大文件会一路放行到云端；格式白名单同时把
+    // NextWork 本地可解析、天问不接受的 html/htm 挡掉。批大小上限仍按 supportedPaths 计
+    // （只对支持格式做 stat，不 stat 不支持的原始路径，保持现有语义）。legacy /
+    // resumePendingJobs 的历史任务不经过这里，只在 uploadSelected 再 gate 一次。
+    const acceptedPaths: string[] = [];
+    let blockedFormatCount = 0;
+    let oversizedCount = 0;
+    for (const filePath of supportedPaths) {
+      const gate = checkTianwenUploadGate(filePath);
+      if (gate.ok === false) {
+        if (gate.code === KnowledgeAuditErrorCode.FileTooLarge) {
+          oversizedCount += 1;
+        } else {
+          blockedFormatCount += 1;
+        }
+      } else {
+        acceptedPaths.push(filePath);
+      }
+    }
+    // 格式不支持的（含 html/htm）与原本就不支持的一并静默忽略。
+    const ignoredCount = filePaths.length - supportedPaths.length + blockedFormatCount;
     if (supportedPaths.length > KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles) {
       throw new Error(`单批次文件数超过限制 ${KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles}`);
     }
@@ -443,7 +465,7 @@ export class KnowledgeAuditCoordinator {
     // 新加入的文档不受影响，照常全量检测。
     const submittedPaths: string[] = [];
     let updatedCount = 0;
-    for (const filePath of supportedPaths) {
+    for (const filePath of acceptedPaths) {
       // 先走更新分支：让本地记录的内容哈希/大小/时间与源文件保持如实（即使这次要建检测任务）。
       const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope);
       if (outcome === UpdateOutcome.Updated) updatedCount += 1;
@@ -507,9 +529,10 @@ export class KnowledgeAuditCoordinator {
       batchId,
       jobIds,
       // 内容未变的重复提交（更新分支静默消化 + 判重跳过），如实计入“跳过”。
-      skippedCount: supportedPaths.length - updatedCount - finalPaths.length,
+      skippedCount: acceptedPaths.length - updatedCount - finalPaths.length,
       ...(updatedCount > 0 ? { updatedCount } : {}),
       ...(ignoredCount > 0 ? { ignoredCount } : {}),
+      ...(oversizedCount > 0 ? { oversizedCount } : {}),
     };
   }
 
@@ -1652,8 +1675,11 @@ export class KnowledgeAuditCoordinator {
 
       // 上传的就是被检的那份源文件（知识库不存副本，本地记录与任务共用同一条路径）。
       const uploadPath = job.filePath;
-      if (!isSupportedKnowledgeAuditFile(uploadPath)) {
-        results.push({ fileId, ok: false, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat });
+      // 统一上传门禁（格式 ∩ 50 MB）；legacy / resumePendingJobs 的历史任务只在这里被 gate 到。
+      // 文件缺失时门禁放行（ok:true），由下面的 checkUploadGate 报 FileMissing。
+      const uploadGate = checkTianwenUploadGate(uploadPath);
+      if (uploadGate.ok === false) {
+        results.push({ fileId, ok: false, errorCode: uploadGate.code, errorMessage: uploadGate.message });
         continue;
       }
       // 放行校验（主进程重新读取状态和文件哈希，§15）。

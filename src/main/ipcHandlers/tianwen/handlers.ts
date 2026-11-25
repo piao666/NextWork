@@ -252,8 +252,10 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
   // —— 新增文档（上传文件 / 文件夹，对齐天问 upload 菜单）——
 
   /** 知识库可上传的文件扩展名（与天问 upload accept 对齐）。 */
+  // 注意：不含 html —— 天问不接受该格式，知识审计上传门禁会静默丢弃；
+  // 文件选择器不能提供门禁必然拒绝的类型。
   const KB_UPLOAD_EXTENSIONS = new Set([
-    'md', 'pdf', 'docx', 'doc', 'pptx', 'ppt', 'txt', 'xlsx', 'csv', 'html',
+    'md', 'pdf', 'docx', 'doc', 'pptx', 'ppt', 'txt', 'xlsx', 'csv',
   ]);
   /** 文件夹递归收集上限，防失控。 */
   const KB_UPLOAD_MAX_FILES = 200;

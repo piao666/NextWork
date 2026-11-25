@@ -117,7 +117,7 @@ export function createLocalDocumentParserClient(
     delete env.NODE_OPTIONS;
     delete env.NODE_PATH;
     delete env.ELECTRON_NO_ASAR;
-    // `--max-old-space-size=2048`：maxFileBytes 是 100 MB（蒸馏 worker 的 256 只对应
+    // `--max-old-space-size=2048`：maxFileBytes 是 50 MB（蒸馏 worker 的 256 只对应
     // 它的 20 MB 上限），给解析大表格 / 大 PDF 留出堆空间。
     const forkOptions: ForkOptions & { windowsHide: boolean } = {
       execPath,

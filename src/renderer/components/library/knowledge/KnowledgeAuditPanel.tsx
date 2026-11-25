@@ -29,6 +29,7 @@ const t = (key: string): string => i18nService.t(key);
 const ERROR_MESSAGE_KEYS: Record<string, string> = {
   [KnowledgeAuditErrorCode.HashChanged]: 'knowledgeAuditErrorHashChanged',
   [KnowledgeAuditErrorCode.FileMissing]: 'knowledgeAuditErrorFileMissing',
+  [KnowledgeAuditErrorCode.FileTooLarge]: 'knowledgeAuditErrorFileTooLarge',
   [KnowledgeAuditErrorCode.UnresolvedConflict]: 'knowledgeAuditErrorUnresolvedConflict',
   [KnowledgeAuditErrorCode.NotReadyForUpload]: 'knowledgeAuditErrorNotReady',
   [KnowledgeAuditErrorCode.TianwenNotConfigured]: 'knowledgeAuditErrorTianwenNotConfigured',

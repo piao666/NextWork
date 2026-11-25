@@ -7,7 +7,7 @@ import {
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
   KnowledgeAuditErrorCode,
 } from '../../../shared/knowledgeAudit/constants';
-import { parseLocalDocument, stripExportProvenance } from './localDocumentParser';
+import { checkTianwenUploadGate, isTianwenUploadableFile, parseLocalDocument, stripExportProvenance } from './localDocumentParser';
 
 describe('stripExportProvenance', () => {
   test('removes the DingTalk export provenance line (url + last-updated date)', () => {
@@ -222,6 +222,69 @@ describe('parseLocalDocument', () => {
 
     test('exposes default parse limits', () => {
       expect(KNOWLEDGE_AUDIT_PARSE_LIMITS.maxParsedCharacters).toBeGreaterThan(0);
+    });
+  });
+});
+
+describe('checkTianwenUploadGate', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ka-gate-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const writeTempFile = (name: string, content: string | Buffer): string => {
+    const filePath = path.join(tempDir, name);
+    fs.writeFileSync(filePath, content);
+    return filePath;
+  };
+
+  test('isTianwenUploadableFile accepts only the Tianwen ∩ NextWork whitelist', () => {
+    for (const ext of ['pdf', 'txt', 'md', 'markdown', 'docx', 'pptx', 'csv', 'xlsx']) {
+      expect(isTianwenUploadableFile(`doc.${ext}`)).toBe(true);
+      expect(isTianwenUploadableFile(`doc.${ext.toUpperCase()}`)).toBe(true);
+    }
+    // html/htm 是 NextWork 本地可解析但天问不接受的格式；其余是别的入口的白名单。
+    for (const ext of ['html', 'htm', 'json', 'doc', 'ppt', 'xls', 'png', 'mp3', 'dwg']) {
+      expect(isTianwenUploadableFile(`doc.${ext}`)).toBe(false);
+    }
+  });
+
+  test.each(['html', 'htm', 'exe'])('rejects .%s as unsupported format', (ext) => {
+    expect(checkTianwenUploadGate(`document.${ext}`)).toMatchObject({
+      ok: false,
+      code: KnowledgeAuditErrorCode.UnsupportedFormat,
+    });
+  });
+
+  test.each(['pdf', 'xlsx', 'md', 'markdown', 'txt', 'csv', 'docx', 'pptx'])(
+    'accepts .%s',
+    (ext) => {
+      const filePath = writeTempFile(`ok.${ext}`, 'x');
+      expect(checkTianwenUploadGate(filePath)).toEqual({ ok: true });
+    },
+  );
+
+  test('a missing path returns ok:true instead of throwing', () => {
+    const missing = path.join(tempDir, 'missing.md');
+    expect(() => checkTianwenUploadGate(missing)).not.toThrow();
+    // 缺失文件由下游 pruneMissingJobs / checkUploadGate（→ FileMissing）处理。
+    expect(checkTianwenUploadGate(missing)).toEqual({ ok: true });
+  });
+
+  test('accepts a file exactly at the limit and rejects one byte over', () => {
+    const atLimit = writeTempFile('at-limit.txt', 'x'.repeat(64));
+    expect(checkTianwenUploadGate(atLimit, { maxFileBytes: 64 })).toEqual({ ok: true });
+
+    const overLimit = writeTempFile('over-limit.txt', 'x'.repeat(65));
+    expect(checkTianwenUploadGate(overLimit, { maxFileBytes: 64 })).toEqual({
+      ok: false,
+      code: KnowledgeAuditErrorCode.FileTooLarge,
+      message: expect.any(String),
     });
   });
 });

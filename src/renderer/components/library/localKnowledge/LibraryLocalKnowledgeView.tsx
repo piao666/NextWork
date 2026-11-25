@@ -46,6 +46,7 @@ import {
 } from '../../../../shared/docClassify/constants';
 import {
   isKnowledgeAuditInboxJob,
+  KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS,
   KnowledgeAuditErrorCode,
   KnowledgeAuditSourceType,
   KnowledgeStaleReuploadState,
@@ -330,7 +331,12 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     const audit = window.electron?.knowledgeAudit;
     if (!pickFiles || !audit?.submitBatch) return;
     void (async () => {
-      const picked = await pickFiles({ title: t('localKbAddFiles') });
+      // 选择器只提供「可上传天问」的格式：否则用户选了 html 等天问不收的类型，
+      // 会被上传门禁静默丢弃（见 KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS）。
+      const picked = await pickFiles({
+        title: t('localKbAddFiles'),
+        filters: [{ name: t('localKbAddFiles'), extensions: [...KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS] }],
+      });
       if (!picked?.success || picked.paths.length === 0) return;
       try {
         const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
