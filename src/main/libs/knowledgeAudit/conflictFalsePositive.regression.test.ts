@@ -21,7 +21,7 @@ describe('冲突误报回归：无关项目同标题主题不应判为冲突或�
   let store: KnowledgeAuditStore;
   let tempDir: string;
   let coordinator: KnowledgeAuditCoordinator;
-  const tianwenConfig: TianwenConfig = { apiKey: 'sk-test', kbId: 'kb-1' };
+  const tianwenConfig: TianwenConfig = { apiKey: 'sk-test', kbId: 'kb-1', autoConflictCheck: true };
 
   const writeFile = (name: string, content: string): string => {
     const filePath = path.join(tempDir, name);

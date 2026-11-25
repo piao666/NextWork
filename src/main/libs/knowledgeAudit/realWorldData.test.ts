@@ -61,7 +61,7 @@ const buildHarness = (): Harness => {
   const modelCalls: ModelJudgeInput[] = [];
   const coordinator = new KnowledgeAuditCoordinator({
     store,
-    getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-real', kbId: 'kb-real' }),
+    getTianwenConfig: (): TianwenConfig => ({ apiKey: 'sk-real', kbId: 'kb-real', autoConflictCheck: true }),
     getOwnerScope: () => 'user-real',
     uploadFileToKb: vi.fn(async (): Promise<TianwenUploadResult> => ({ success: true, documentId: 'doc-real' })),
     notifyChanged: () => undefined,
