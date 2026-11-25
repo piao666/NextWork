@@ -54,10 +54,14 @@ export function documentSignature(input: DocumentSimilarityInput): Set<string> {
   return bigramsOf(parts.join(' '));
 }
 
-/** 两篇文档的相似度（0~1）；任一方没有可用表示时返回 0。 */
-export function documentSimilarity(a: DocumentSimilarityInput, b: DocumentSimilarityInput): number {
-  const left = documentSignature(a);
-  const right = documentSignature(b);
+/**
+ * 两篇文档签名的相似度（0~1）；任一方没有可用表示时返回 0。
+ *
+ * 签名与比较拆开：比较阶段会对同一篇文档与多个对侧配对，调用方可以按文档
+ * 缓存 `documentSignature` 的结果，避免每对重建签名（大批次 × 历史库时是
+ * 主进程同步 CPU 的主要开销）。
+ */
+export function similarityOfSignatures(left: Set<string>, right: Set<string>): number {
   if (left.size === 0 || right.size === 0) return 0;
   let intersection = 0;
   for (const gram of left) {
@@ -66,4 +70,9 @@ export function documentSimilarity(a: DocumentSimilarityInput, b: DocumentSimila
   const containment = intersection / Math.min(left.size, right.size);
   const jaccard = intersection / (left.size + right.size - intersection);
   return 0.7 * containment + 0.3 * jaccard;
+}
+
+/** 两篇文档的相似度（0~1）；任一方没有可用表示时返回 0。 */
+export function documentSimilarity(a: DocumentSimilarityInput, b: DocumentSimilarityInput): number {
+  return similarityOfSignatures(documentSignature(a), documentSignature(b));
 }

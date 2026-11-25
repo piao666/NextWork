@@ -63,7 +63,11 @@ import {
   sharedClaimKeyRatio,
 } from './claimSemantics';
 import { mapLimit } from './concurrency';
-import { DOCUMENT_SIMILARITY_THRESHOLD, documentSimilarity } from './documentSimilarity';
+import {
+  DOCUMENT_SIMILARITY_THRESHOLD,
+  documentSignature,
+  similarityOfSignatures,
+} from './documentSimilarity';
 import type { KnowledgeAuditModelClient, ModelJudgeInput, ModelJudgeVerdict } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
@@ -1002,7 +1006,28 @@ export class KnowledgeAuditCoordinator {
    *
    * 第 3/4 条不枚举具体词：短限定词用公共前后缀比例判断，详略关系用事实覆盖判断。
    */
-  private documentFamilyForPair(left: KnowledgeDocRef, right: KnowledgeDocRef): DocumentFamilyKind | null {
+
+  /** 取文档签名；给了缓存则按 fileId 记忆（比较阶段同一篇会与多个对侧配对）。 */
+  private documentSignatureFor(
+    doc: KnowledgeDocRef,
+    cache?: Map<string, Set<string>>,
+  ): Set<string> {
+    const cached = cache?.get(doc.fileId);
+    if (cached) return cached;
+    const signature = documentSignature({
+      summary: doc.knowledge.summary,
+      keywords: doc.knowledge.keywords,
+      claims: doc.knowledge.claims,
+    });
+    cache?.set(doc.fileId, signature);
+    return signature;
+  }
+
+  private documentFamilyForPair(
+    left: KnowledgeDocRef,
+    right: KnowledgeDocRef,
+    signatureCache?: Map<string, Set<string>>,
+  ): DocumentFamilyKind | null {
     const fileFamily = documentFamilyKind(
       normalizeFileNameForRelation(left.fileName),
       normalizeFileNameForRelation(right.fileName),
@@ -1025,9 +1050,9 @@ export class KnowledgeAuditCoordinator {
       const rightFrom = documentEffectiveDate(right.knowledge.claims);
       if (leftFrom && rightFrom && leftFrom !== rightFrom) {
         const sharedKeys = sharedClaimCount(left.knowledge.claims, right.knowledge.claims);
-        const contentSimilarity = documentSimilarity(
-          { summary: left.knowledge.summary, keywords: left.knowledge.keywords, claims: left.knowledge.claims },
-          { summary: right.knowledge.summary, keywords: right.knowledge.keywords, claims: right.knowledge.claims },
+        const contentSimilarity = similarityOfSignatures(
+          this.documentSignatureFor(left, signatureCache),
+          this.documentSignatureFor(right, signatureCache),
         );
         if (sharedKeys >= 2 || contentSimilarity >= DOCUMENT_SIMILARITY_THRESHOLD) return 'version';
         // 同主题 + 日期不同，但内容不相似、也没有共享事实：这是两个无关项目
@@ -1041,17 +1066,9 @@ export class KnowledgeAuditCoordinator {
     if (isClaimDetailVariant(left.knowledge.claims, right.knowledge.claims)) return 'variant';
 
     // 文档级相似度：用摘要 + 关键词 + 事实做本地表示，判断两篇是不是在讲同一份东西。
-    const similarity = documentSimilarity(
-      {
-        summary: left.knowledge.summary,
-        keywords: left.knowledge.keywords,
-        claims: left.knowledge.claims,
-      },
-      {
-        summary: right.knowledge.summary,
-        keywords: right.knowledge.keywords,
-        claims: right.knowledge.claims,
-      },
+    const similarity = similarityOfSignatures(
+      this.documentSignatureFor(left, signatureCache),
+      this.documentSignatureFor(right, signatureCache),
     );
     const sameDocument = similarity >= DOCUMENT_SIMILARITY_THRESHOLD
       || titleQualifierVariant(left.title, right.title);
@@ -1252,6 +1269,9 @@ export class KnowledgeAuditCoordinator {
     const ownerScope = this.deps.getOwnerScope();
     // 「自动冲突检查」关闭时不比较：不写任何冲突关系（等价于“无冲突”），只走下面的终态
     // 循环把任务放开为 ready_for_selection。事实行已在准入阶段写好（最小或完整），入库不受影响。
+    // 文档签名缓存：同一批文档互为对侧、又各自与历史文档配对，签名按 fileId
+    // 只算一次，避免每个文档对都重建（大批次 × 200 条历史时的主进程同步开销）。
+    const signatureCache = new Map<string, Set<string>>();
     for (const job of conflictDetectionEnabled ? jobs : []) {
       const knowledge = knowledgeByJob.get(job.jobId);
       if (!knowledge) continue; // 解析失败的 job 不参与比较。
@@ -1382,7 +1402,7 @@ export class KnowledgeAuditCoordinator {
       // - variant：同一主题的不同详细程度（精简版/详细版），不构成冲突。
       const comparableDocs: KnowledgeDocRef[] = [];
       for (const other of representatives) {
-        const family = this.documentFamilyForPair(leftDoc, other);
+        const family = this.documentFamilyForPair(leftDoc, other, signatureCache);
         if (!family) {
           comparableDocs.push(other);
           continue;

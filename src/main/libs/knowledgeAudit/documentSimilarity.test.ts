@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'vitest';
 
 import type { LocalKnowledgeClaim } from '../../../shared/knowledgeAudit/constants';
-import { DOCUMENT_SIMILARITY_THRESHOLD, documentSimilarity } from './documentSimilarity';
+import {
+  DOCUMENT_SIMILARITY_THRESHOLD,
+  documentSignature,
+  documentSimilarity,
+  similarityOfSignatures,
+} from './documentSimilarity';
 
 const claim = (subject: string, predicate: string, value: string | number, unit?: string) => ({
   subject,
@@ -11,6 +16,14 @@ const claim = (subject: string, predicate: string, value: string | number, unit?
 }) as Pick<LocalKnowledgeClaim, 'subject' | 'predicate' | 'value' | 'unit'>;
 
 describe('documentSimilarity', () => {
+  test('similarityOfSignatures matches documentSimilarity for the same inputs', () => {
+    // 比较阶段按文档缓存签名后走 similarityOfSignatures；两条路径必须同值。
+    const a = { summary: '接口超时规范', keywords: ['超时'], claims: [claim('接口', '超时时间', 60, '秒')] };
+    const b = { summary: '接口超时规范（详细版）', keywords: ['超时'], claims: [claim('接口', '超时时间', 90, '秒')] };
+    expect(similarityOfSignatures(documentSignature(a), documentSignature(b)))
+      .toBe(documentSimilarity(a, b));
+  });
+
   test('identical knowledge is fully similar', () => {
     const doc = {
       summary: 'WorkBuddy 上下文压缩机制：达到阈值后自动压缩上下文，保留最近消息。',
