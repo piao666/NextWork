@@ -18,7 +18,12 @@ import {
   KnowledgeAuditErrorCode,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { setLanguage } from '../../i18n';
 import type { ParseLocalDocumentInput } from './localDocumentParser';
+
+// 子进程是独立进程，i18n 语言不会自动继承：用父进程通过 env 传来的语言初始化，
+// 解析器里的 t() 才会返回正确语种（缺省 zh）。
+setLanguage(process.env.LOCAL_DOCUMENT_PARSER_LANG === 'en' ? 'en' : 'zh');
 
 export interface ParseRequestMessage {
   id: number;

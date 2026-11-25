@@ -32,6 +32,7 @@ import {
   KnowledgeAuditErrorCode,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { getLanguage, t } from '../../i18n';
 import {
   parseLocalDocument,
   type ParseLocalDocumentInput,
@@ -111,6 +112,8 @@ export function createLocalDocumentParserClient(
     // 不能用 `process.send` 判断——Vitest 4 默认 forks pool 的 worker 也有
     // `process.send`（见 localDocumentParserWorker.ts 注释）。
     env.LOCAL_DOCUMENT_PARSER_WORKER = '1';
+    // 子进程是独立进程，i18n 语言不会自动继承：把当前语言带过去，解析器里的 t() 才对。
+    env.LOCAL_DOCUMENT_PARSER_LANG = getLanguage();
     delete env.NODE_OPTIONS;
     delete env.NODE_PATH;
     delete env.ELECTRON_NO_ASAR;
@@ -174,7 +177,7 @@ export function createLocalDocumentParserClient(
       if (!active || active.id !== request.id) return;
       const current = active;
       active = null;
-      settle(current, { ok: false, code: KnowledgeAuditErrorCode.ParseTimeout, message: '解析超时' });
+      settle(current, { ok: false, code: KnowledgeAuditErrorCode.ParseTimeout, message: t('knowledgeAuditParseTimeout') });
       // 杀掉 worker 后由 close 处理器兜底：置空 worker，并把排队请求派发到新 worker。
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }, timeoutMs);
@@ -195,7 +198,7 @@ export function createLocalDocumentParserClient(
       return Promise.resolve({
         ok: false,
         code: KnowledgeAuditErrorCode.ParseFailed,
-        message: '本地文档解析子进程已关闭',
+        message: t('knowledgeAuditParserClosed'),
       });
     }
     // vitest / 打包缺 worker：安全回退到主进程同步解析（行为与旧实现一致）。
@@ -245,7 +248,7 @@ export function parseLocalDocumentInWorker(
     return Promise.resolve({
       ok: false,
       code: KnowledgeAuditErrorCode.ParseFailed,
-      message: '本地文档解析子进程已关闭',
+      message: t('knowledgeAuditParserClosed'),
     });
   }
   return getDefaultClient().parse(input);

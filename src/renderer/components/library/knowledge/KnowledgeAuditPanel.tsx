@@ -34,6 +34,7 @@ const ERROR_MESSAGE_KEYS: Record<string, string> = {
   [KnowledgeAuditErrorCode.TianwenNotConfigured]: 'knowledgeAuditErrorTianwenNotConfigured',
   [KnowledgeAuditErrorCode.TianwenUploadFailed]: 'knowledgeAuditErrorTianwenUploadFailed',
   [KnowledgeAuditErrorCode.ParseFailed]: 'knowledgeAuditStatusFailed',
+  [KnowledgeAuditErrorCode.ParseTimeout]: 'knowledgeAuditErrorParseTimeout',
   [KnowledgeAuditErrorCode.UnsupportedFormat]: 'knowledgeAuditErrorUnsupportedFormat',
   [KnowledgeAuditErrorCode.LocalAdmissionFailed]: 'knowledgeAuditAddToLocalFailed',
 };

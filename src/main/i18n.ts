@@ -18,6 +18,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
     localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
     localKbUndoUnavailable: '目录在整理后又有改动，或者已经撤回过，不能再撤回。',
+    // 知识审计：本地文档解析子进程（P0-4-1），并作为任务失败原因展示。
+    knowledgeAuditParseTimeout: '解析超时',
+    knowledgeAuditParserClosed: '本地文档解析子进程已关闭',
+    knowledgeAuditSpreadsheetTooLarge: '表格单元格数超过限制 {limit}',
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -763,6 +767,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
   en: {
     localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
     localKbUndoUnavailable: 'The folders changed after organizing or were already restored, so this can no longer be undone.',
+    // Knowledge audit: local document parser child process (P0-4-1), also surfaced as a job failure reason.
+    knowledgeAuditParseTimeout: 'Parsing timed out',
+    knowledgeAuditParserClosed: 'The local document parser was shut down',
+    knowledgeAuditSpreadsheetTooLarge: 'Spreadsheet exceeds the cell limit of {limit}',
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',

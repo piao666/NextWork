@@ -19,6 +19,7 @@ import {
   type LocalDocumentSection,
   type LocalDocumentTable,
 } from '../../../shared/knowledgeAudit/constants';
+import { t } from '../../i18n';
 
 // ---------------------------------------------------------------------------
 // XML 文本提取（Node 环境无 DOMParser，用字符串扫描）
@@ -258,7 +259,7 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
     const range = XLSX.utils.decode_range(ref);
     const area = (range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1);
     if (area > cellLimit) {
-      throw new Error(`表格单元格数超过限制 ${cellLimit}`);
+      throw new Error(t('knowledgeAuditSpreadsheetTooLarge', { limit: cellLimit }));
     }
   }
 
@@ -283,7 +284,7 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
     // 故 numRows * numCols === area；若这些选项变化，两个口径会分叉。
     const cellCount = stringRows.length * Math.max(1, ...stringRows.map((r) => r.length), 1);
     if (cellCount > cellLimit) {
-      throw new Error(`表格单元格数超过限制 ${cellLimit}`);
+      throw new Error(t('knowledgeAuditSpreadsheetTooLarge', { limit: cellLimit }));
     }
     const [headers, ...dataRows] = stringRows;
     tables.push({ name: sheetName, headers: headers ?? [], rows: dataRows });
