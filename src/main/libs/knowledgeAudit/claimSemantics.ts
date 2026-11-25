@@ -442,6 +442,24 @@ export function valuesEquivalent(
   left: Pick<LocalKnowledgeClaim, 'value' | 'unit' | 'normalizedValue'>,
   right: Pick<LocalKnowledgeClaim, 'value' | 'unit' | 'normalizedValue'>,
 ): boolean {
+  // 数值型取值先比单位族与归一化值，再考虑文本写法：否则「60 秒」与「60 分钟」
+  // 这类同数字不同单位的对子会在下面的文本相等捷径里被误判为同一事实。
+  // 真等价（60 秒 vs 1 分钟）仍由归一化值命中；60 秒 vs 60（无单位）不再判等，
+  // 由可比性判断降级为互补，避免假冲突。
+  if (
+    claimValueKind(left) === ClaimValueKind.Number
+    && claimValueKind(right) === ClaimValueKind.Number
+    && (left.unit || right.unit)
+  ) {
+    const leftNumber = Number(normalizeClaimText(left.value));
+    const rightNumber = Number(normalizeClaimText(right.value));
+    if (!Number.isNaN(leftNumber) && !Number.isNaN(rightNumber)) {
+      const leftNormalized = normalizeClaimValue(leftNumber, left.unit);
+      const rightNormalized = normalizeClaimValue(rightNumber, right.unit);
+      return leftNormalized.unit === rightNormalized.unit
+        && leftNormalized.normalized === rightNormalized.normalized;
+    }
+  }
   if (
     left.normalizedValue !== undefined
     && right.normalizedValue !== undefined
@@ -477,6 +495,19 @@ export function valuesEquivalent(
     const leftCanonical = canonicalClaimText(leftText);
     const rightCanonical = canonicalClaimText(rightText);
     if (versionSignature(leftText) !== versionSignature(rightText)) return false;
+    // 数字变化（iPhone 15/16 Pro、第 2/3 季度）是真实差异，不是错别字。
+    // 只在「数字以外的部分完全一致」时启用，OCR 的字母→数字混淆
+    // （qwen3.6-flash / qwen3.6-f1ash）模板不同，不受影响。
+    if (
+      leftCanonical.replace(/\d+/g, '#') === rightCanonical.replace(/\d+/g, '#')
+      && leftCanonical.replace(/\D+/g, '') !== rightCanonical.replace(/\D+/g, '')
+    ) {
+      return false;
+    }
+    // 英文否定词只出现在一侧时是相反取值（enabled / not enabled），不是详略差异。
+    // 按词边界匹配，避免 another/know 这类词误伤。
+    const englishNegation = /\b(?:not|no|without|except|neither|nor)\b/i;
+    if (englishNegation.test(leftText) !== englishNegation.test(rightText)) return false;
     // 一侧是另一侧的更具体写法（「必须」/「必须携带」）视为同一事实；
     // 但差异里带否定词（「启用」/「不启用」）时必须保留为不同取值。
     if (

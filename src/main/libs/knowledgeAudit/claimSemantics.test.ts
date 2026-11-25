@@ -84,12 +84,26 @@ describe('valuesEquivalent', () => {
   test('tolerates OCR/typo differences but not changed numbers', () => {
     expect(valuesEquivalent({ value: 'proauctjson' }, { value: 'productjson' })).toBe(true);
     expect(valuesEquivalent({ value: 'qwen3.6-flash' }, { value: 'qwen3.5-flash' })).toBe(false);
+    // 字母→数字的 OCR 混淆（l/1）仍是同一写法；纯数字变化（15/16）才是真实差异。
+    expect(valuesEquivalent({ value: 'qwen3.6-flash' }, { value: 'qwen3.6-f1ash' })).toBe(true);
+    expect(valuesEquivalent({ value: 'iPhone 15 Pro' }, { value: 'iPhone 16 Pro' })).toBe(false);
     expect(valuesEquivalent({ value: '已修复' }, { value: '未修复' })).toBe(false);
+  });
+
+  test('does not equate the same number with different units', () => {
+    // 文本相等的捷径不得绕过单位：60 秒与 60 分钟、80% 与 80 个是不同取值。
+    expect(valuesEquivalent({ value: 60, unit: '秒' }, { value: 60, unit: '分钟' })).toBe(false);
+    expect(valuesEquivalent({ value: 80, unit: '%' }, { value: 80, unit: '个' })).toBe(false);
+    // 真等价仍由归一化值判定（60 秒 == 1 分钟）。
+    expect(valuesEquivalent({ value: 60, unit: '秒' }, { value: 1, unit: '分钟' })).toBe(true);
   });
 
   test('treats a more specific wording as the same fact but keeps negation', () => {
     expect(valuesEquivalent({ value: '必须' }, { value: '必须携带' })).toBe(true);
     expect(valuesEquivalent({ value: '启用' }, { value: '不启用' })).toBe(false);
+    // 英文否定词按词边界识别，避免 another/know 误伤。
+    expect(valuesEquivalent({ value: 'enabled' }, { value: 'not enabled' })).toBe(false);
+    expect(valuesEquivalent({ value: 'another' }, { value: 'another one' })).toBe(true);
   });
 
   test('does not equate free-text descriptions', () => {
