@@ -2,6 +2,7 @@
 // 结束后执行（旧行为：直接拒绝 already-running + 落 skipped 终态）。
 // 配套第 2 条：在飞手动轮的执行窗口盖住已到期的自动 slot 时，运行历史补一条
 // skipped 说明（不发 cron 事件 —— 对话流不许出现「任务发起」）。
+import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import {
   createDueIsolatedJob,
@@ -15,6 +16,14 @@ import {
   setCommandLaneConcurrency,
 } from "../../process/command-queue.js";
 import { CommandLane } from "../../process/lanes.js";
+import {
+  openOpenClawStateDatabase,
+  runOpenClawStateWriteTransaction,
+} from "../../state/openclaw-state-db.js";
+import {
+  claimCronRunReceiptInDatabase,
+  prepareCronRunReceiptClaim,
+} from "../store/run-receipt-store.js";
 import { saveCronStore } from "../store.js";
 import { cronStoreKey } from "../store/key.js";
 import { readCronTaskRunHistoryPage } from "../task-run-history.js";
@@ -155,6 +164,112 @@ describe("cron manual run queued behind an active run (product 2026-11-19)", () 
     blocking.finish();
     await timerPromise;
     clearCommandLane(CommandLane.Cron);
+  });
+
+  it("keeps the event loop responsive while queued behind a run whose holder is only a persisted state residue", async () => {
+    vi.useRealTimers();
+    clearCommandLane(CommandLane.Cron);
+    setCommandLaneConcurrency(CommandLane.Cron, 2);
+
+    // 2026-11-25（诊断包 533ca878）：app 退出杀网关留下的 run 残留 ——
+    // job.state 持 runningAtMs + 一条 status=running 的收据护住它（recompute
+    // 不清孤儿 marker），但本进程没有任何 in-process active marker。旧实现里
+    // 排队等待循环 waitForCronJobInactive（无 marker 立即 resolve）× run()
+    // already-running（全微任务路径）咬合成零退避自旋，微任务自我补充把
+    // 事件循环饿死 9 分钟（stdout/日志/HTTP/ws 全静默，直到 SIGKILL）。
+    // 这条测试钉住三点：
+    // ① 排队期间事件循环必须活着（macrotask timer 能按时 fire）；
+    // ② already-running 期间不执行；
+    // ③ 退避轮询必须能捡到外部收口（残留清除后排队轮真正执行）。
+    const store = manualQueueFixtures.makeStorePath();
+    const dueAt = Date.parse("2026-02-06T10:05:04.000Z");
+    const job = createDueIsolatedJob({
+      id: "queued-behind-state-residue",
+      nowMs: dueAt,
+      nextRunAtMs: dueAt,
+    });
+    job.state = { ...job.state, runningAtMs: dueAt - 60_000 };
+    await saveCronStore(store.storePath, { version: 1, jobs: [job] });
+
+    // 假 owner：一个挂住的真实子进程（探活 kill(pid,0) 成功 → 收据「活」，
+    // 不会在 preflight 的 recompute 里被当孤儿清掉 —— 与真实残留同构）。
+    const foreignOwner = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600_000)"], {
+      stdio: "ignore",
+    });
+    try {
+      const prepared = prepareCronRunReceiptClaim({
+        storePath: store.storePath,
+        job,
+        agentId: job.agentId ?? "main",
+        startedAtMs: dueAt - 60_000,
+      });
+      runOpenClawStateWriteTransaction(({ db }) => {
+        claimCronRunReceiptInDatabase({
+          database: db,
+          prepared,
+          resolveAgentId: (current) => current.agentId ?? "main",
+        });
+        // 收据改为「外域 owner」：探活时进程活着（挂住的子进程）、
+        // owner_start_time 不可比对 → 2h horizon 内不被判 stale。
+        db.prepare(
+          `UPDATE cron_run_receipts
+              SET owner_pid = ?, owner_start_time = NULL, started_at_ms = ?, status = 'running'
+            WHERE receipt_id = ?`,
+        ).run(foreignOwner.pid, dueAt - 60_000, prepared.handle.receiptId);
+      });
+
+      const blocking = createBlockingRunner();
+      const state = createCronServiceState({
+        cronEnabled: true,
+        storePath: store.storePath,
+        log: noopLogger,
+        enqueueSystemEvent: vi.fn(),
+        requestHeartbeat: vi.fn(),
+        runIsolatedAgentJob: blocking.runner,
+        onEvent: vi.fn(),
+      });
+
+      const ack = await enqueueRun(state, job.id, "force", { userInvoked: true });
+      expect(ack).toMatchObject({ ok: true, enqueued: true, queuedBehindActiveRun: true });
+
+      // ① 事件循环存活：250ms 的 macrotask timer 必须按时 fire。
+      // （自旋形态下这个 await 会挂死到测试超时 —— 回归即失败。）
+      let loopAlive = false;
+      await new Promise<void>((resolve) => {
+        setTimeout(() => {
+          loopAlive = true;
+          resolve();
+        }, 250);
+      });
+      expect(loopAlive).toBe(true);
+      // ② already-running 期间不执行。
+      expect(blocking.runner).not.toHaveBeenCalled();
+
+      // ③ 外部收口（其他机制清掉残留）：收据置终态 + 内存 job.state 去掉
+      // runningAtMs，退避轮询在下一个间隔内捡到并真正执行。
+      runOpenClawStateWriteTransaction(({ db }) =>
+        db
+          .prepare(
+            `UPDATE cron_run_receipts SET status = 'interrupted', finished_at_ms = ? WHERE receipt_id = ?`,
+          )
+          .run(dueAt - 60_000, prepared.handle.receiptId),
+      );
+      const residueJob = state.store?.jobs.find((entry) => entry.id === job.id);
+      expect(residueJob?.state.runningAtMs).toBeTypeOf("number");
+      delete residueJob!.state.runningAtMs;
+      await vi.waitFor(() => expect(blocking.runner).toHaveBeenCalled(), { timeout: 12_000 });
+      blocking.finish("recovered");
+      await vi.waitFor(
+        () =>
+          expect(
+            state.store?.jobs.find((entry) => entry.id === job.id)?.state.runningAtMs,
+          ).toBeTypeOf("number"),
+        { timeout: 10_000 },
+      );
+      clearCommandLane(CommandLane.Cron);
+    } finally {
+      foreignOwner.kill();
+    }
   });
 
   it("records a skipped history entry (without cron events) when the active manual run's window covers a due slot", async () => {

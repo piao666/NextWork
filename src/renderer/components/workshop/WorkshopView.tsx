@@ -107,8 +107,7 @@ import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
-import { AgentConfirmDialogVariant } from '../agent/constants';
-import AgentConfirmDialog from '../agent/AgentConfirmDialog';
+import Modal from '../common/Modal';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -2610,23 +2609,52 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       )}
 
       {/* 【2026-11-25 撤销确认】最后一个版本点回退（= 撤销这次进化 / 不采纳）前
-          的确认框。复用 agent 侧的 AgentConfirmDialog（同一套 Modal 底座与
-          destructive 确认按钮样式，别在工坊再造一个）。文案按 revokeKind 分：
-          create = 删技能，update = 恢复进化前内容。 */}
+          的确认框。2026-11-25 样式定稿（用户给的完整 class 串 + 字阶）：
+          外壳沿用 AgentConfirmDialog 的 modal-content 那套（w-full max-w-sm
+          rounded-2xl border shadow-modal，Modal 底座不变），**标题不再复用**
+          agent 侧组件的 16px 语义色—— 按设计稿自绘：
+          PingFang SC / 17px / 500 / 24px / T1 #000000（浅色主题下就是纯黑，
+          深色下跟 AgentConfirmDialog 一样保持前景色不写死 —— #000000 在深色
+          主题上会变隐形字，这是既有口径：设计稿 T1 = 近黑，主题翻转时用
+          text-foreground）。
+          标题文案分版本（用户口径）：create 撤销（删技能）=「当前的」，
+          update 撤销（恢复进化前）=「回退到进化前版本」—— 都不带问号。 */}
       {revokeConfirm && (
-        <AgentConfirmDialog
-          variant={AgentConfirmDialogVariant.Delete}
-          title={revokeConfirm.revokeKind === 'create' ? '移除进化新建的技能？' : '回退到进化前版本？'}
-          message={
-            revokeConfirm.revokeKind === 'create'
-              ? '当前已是最后一个版本。确认后这条进化将不采纳，进化新建的技能会被移除。'
-              : '当前已是最后一个版本。确认后这条进化将不采纳，技能内容会恢复到进化之前。'
-          }
-          cancelLabel="取消"
-          confirmLabel="确认不采纳"
-          onCancel={handleRevokeCancel}
-          onConfirm={handleRevokeConfirm}
-        />
+        <Modal
+          onClose={handleRevokeCancel}
+          overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
+          className="modal-content non-draggable w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
+        >
+          <div className="px-5 py-4">
+            <h2
+              className="text-[17px] font-medium leading-6 tracking-normal text-foreground"
+              style={{ fontFamily: "'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif" }}
+            >
+              {revokeConfirm.revokeKind === 'create' ? '当前的' : '回退到进化前版本'}
+            </h2>
+            <p className="mt-1.5 text-sm leading-5 text-secondary">
+              {revokeConfirm.revokeKind === 'create'
+                ? '当前已是最后一个版本。确认后这条进化将不采纳，进化新建的技能会被移除。'
+                : '当前已是最后一个版本。确认后这条进化将不采纳，技能内容会恢复到进化之前。'}
+            </p>
+          </div>
+          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-4">
+            <button
+              type="button"
+              onClick={handleRevokeCancel}
+              className="px-4 py-2 text-sm font-medium rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={handleRevokeConfirm}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-destructive text-destructive-foreground hover:opacity-90 transition-opacity"
+            >
+              确认不采纳
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* 设计稿（25）：操作反馈在**顶部居中**，不在右侧。 */}

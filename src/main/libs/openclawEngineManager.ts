@@ -2988,6 +2988,66 @@ export class OpenClawEngineManager extends EventEmitter {
     );
   }
 
+  /**
+   * 网关进程死透（exit + stdio 排干）的台账：把 { pid, killedAtMs } 落到
+   * state/state/killed-gateway-owners.json（与引擎 state SQLite 同目录，
+   * 文件名与 openclaw/src/cron/store/run-receipt-store.ts 共享约定）。
+   * 新网关 spawn 前的窗口写入；引擎 ownerStale 判定据此把「上个网关的
+   * run 收据」直接判死并收口，替代 pid 探活/ps 探针的时运（复用+探针失手
+   * 时死收据要挂满 2h horizon：任务列表显示运行中、重试被判 already-running，
+   * 2026-11-25 诊断包 533ca878）。startedAtMs ≤ killedAtMs 的收据才命中，
+   * pid 复用后的新进程不受影响。
+   */
+  private recordKilledGatewayOwner(pid: number | undefined): void {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
+    const killedAtMs = Date.now();
+    const dir = path.join(this.stateDir, 'state');
+    const filePath = path.join(dir, 'killed-gateway-owners.json');
+    const MAX_ENTRIES = 16;
+    const RETENTION_MS = 48 * 60 * 60_000;
+    try {
+      ensureDir(dir);
+      const entries: { pid: number; killedAtMs: number }[] = [];
+      try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const raw of parsed) {
+            const entryPid = (raw as { pid?: unknown } | null)?.pid;
+            const entryAt = (raw as { killedAtMs?: unknown } | null)?.killedAtMs;
+            // 1125：typeof 守卫先把 unknown 收窄成 number —— Number.isInteger /
+            // isFinite 只返回 boolean 不收窄，直接 push 进 {pid:number} 会报
+            // TS2322（另一会话在途改动留下的编译红，行为不变纯修类型）。
+            if (
+              typeof entryPid === 'number' &&
+              typeof entryAt === 'number' &&
+              Number.isInteger(entryPid) &&
+              entryPid > 0 &&
+              Number.isFinite(entryAt)
+            ) {
+              entries.push({ pid: entryPid, killedAtMs: entryAt });
+            }
+          }
+        }
+      } catch { /* 首次写入/文件损坏都从空集开始 */ }
+      // 同 pid 只留最新时刻；丢弃超出保留期的旧条目；截到上限。
+      const merged = new Map<number, number>();
+      for (const { pid: p, killedAtMs: at } of entries) {
+        if (killedAtMs - at <= RETENTION_MS) merged.set(p, at);
+      }
+      merged.set(pid, killedAtMs);
+      const next = [...merged.entries()]
+        .map(([p, at]) => ({ pid: p, killedAtMs: at }))
+        .sort((a, b) => b.killedAtMs - a.killedAtMs)
+        .slice(0, MAX_ENTRIES);
+      // 同目录 tmp+rename 原子替换，引擎不会读到半截 JSON。
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(next), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (error) {
+      console.warn(`${gwDiagTs()} failed to record killed gateway owner pid=${pid}: ${error}`);
+    }
+  }
+
   private attachGatewayExitHandlers(child: GatewayProcess): void {
     child.once('error', (...args: unknown[]) => {
       const errorMsg = args[0] instanceof Error
@@ -3009,6 +3069,10 @@ export class OpenClawEngineManager extends EventEmitter {
     // plugin failure — and then classify the crash from a truncated log.
     (child as NodeJS.EventEmitter).once('close', (code: number | null, signal?: string) => {
       console.log(`${gwDiagTs()} gateway process exited with code=${code}, signal=${signal ?? 'none'}`);
+      // 进程已死透（exit + stdio 排干）、新网关尚未 spawn——落死亡台账给下个
+      // 网关的收据恢复用。expected exit（主动 stop/硬重启）同样记录：那类重启
+      // 打断的 run 本就该被下个网关收口成 interrupted。
+      this.recordKilledGatewayOwner(child.pid);
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.gatewayRecentOutput.delete(child);
       const wasCurrentProcess = this.gatewayProcess === child;
