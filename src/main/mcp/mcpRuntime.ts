@@ -19,6 +19,8 @@ import {
   McpBridgeServer,
   type MediaGenerationRequest,
   type MediaGenerationResponse,
+  type MemoryWriteRequest,
+  type MemoryWriteResponse,
   type WebSearchRequest,
   type WebSearchResponse,
   type WidgetRenderBridgeRequest,
@@ -133,6 +135,9 @@ export class McpRuntime {
   private widgetRenderHandler:
     | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
     | null = null;
+  private memoryWriteHandler:
+    | ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>)
+    | null = null;
 
   constructor(private readonly deps: McpRuntimeDeps) {
     this.bridgeSecret = deps.bridgeSecret ?? crypto.randomUUID();
@@ -208,6 +213,19 @@ export class McpRuntime {
     return this.bridgeServer?.widgetRenderCallbackUrl ?? null;
   }
 
+  /**
+   * 注入 MEMORY.md 受控写入实现（主进程的 `addMemoryEntry`）。
+   *
+   * 与其它 handler 一样先存字段再在 bridge 启动时挂上：bootstrap 里
+   * `startAskUserServer()` 早于部分 handler 的 setter，两条路径都必须覆盖。
+   */
+  setMemoryWriteHandler(
+    handler: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>,
+  ): void {
+    this.memoryWriteHandler = handler;
+    this.bridgeServer?.onMemoryWrite(handler);
+  }
+
   getAskUserCallbackUrl(): string | null {
     return this.bridgeServer?.askUserCallbackUrl ?? null;
   }
@@ -226,6 +244,10 @@ export class McpRuntime {
 
   getWebSearchCallbackUrl(): string | null {
     return this.bridgeServer?.webSearchCallbackUrl ?? null;
+  }
+
+  getMemoryWriteCallbackUrl(): string | null {
+    return this.bridgeServer?.memoryWriteCallbackUrl ?? null;
   }
 
   getBridgeSecret(): string {
@@ -348,6 +370,10 @@ export class McpRuntime {
 
     if (this.widgetRenderHandler) {
       this.bridgeServer.onWidgetRender(this.widgetRenderHandler);
+    }
+
+    if (this.memoryWriteHandler) {
+      this.bridgeServer.onMemoryWrite(this.memoryWriteHandler);
     }
 
     // DingTalk mcp-gw bridge: the stdio gateway script POSTs /dingtalk/token

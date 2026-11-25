@@ -214,14 +214,22 @@ describe('OpenClaw config impact classification', () => {
 
   test('classifies non-OpenClaw cowork memory policy changes as none', () => {
     const result = classifyCoworkConfigChange(
-      { memoryEnabled: true, memoryLlmJudgeEnabled: true },
-      { memoryEnabled: false, memoryLlmJudgeEnabled: false },
+      { memoryLlmJudgeEnabled: true },
+      { memoryLlmJudgeEnabled: false },
     );
 
     expect(result).toEqual({
       impact: OpenClawConfigImpact.None,
       reasons: [],
     });
+  });
+
+  test('restarts on memory toggle but not when the enabled default is made explicit', () => {
+    expect(classifyCoworkConfigChange({ memoryEnabled: true }, { memoryEnabled: false })).toEqual({
+      impact: OpenClawConfigImpact.Restart,
+      reasons: [OpenClawConfigImpactReason.CoworkMemoryConfig],
+    });
+    expect(classifyCoworkConfigChange({}, { memoryEnabled: true }).impact).toBe(OpenClawConfigImpact.None);
   });
 
   test('classifies IM fingerprint changes as restart and identical fingerprints as none', () => {

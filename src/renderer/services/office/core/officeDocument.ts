@@ -1,5 +1,5 @@
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -74,6 +74,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   private timer?: ReturnType<typeof setTimeout>;
   private saving?: Promise<void>;
   private refreshing?: Promise<void>;
+  private refreshRequested = false;
   private loading = false;
   private resolving = false;
   private relocating = false;
@@ -128,7 +129,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     // 2026-11-23 埋点：定位大 docx 在编辑器链的冻结点（诊断包 2eb16678）。
     const bytes = opened.recovery?.bytes ?? opened.bytes;
     const initT0 = performance.now();
-    console.error(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
+    console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
     // 编辑器大文档闸（方案 A，2026-11-23）：编辑器在渲染主线程同步解析整个
     // 包，没有懒加载路径。>2MB 拒开编辑（TooLarge 提示卡：可预览，预览分块
     // 加载不卡顿），要编辑走系统 Word/WPS。预览链自己的 8MB 懒加载阈值在
@@ -147,10 +148,9 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       // Recovery is shown for an explicit choice. Opening a file must never overwrite it.
       this.publish({ ready: true, restored, status: restored ? OfficeSaveState.Conflict : OfficeSaveState.Saved,
         readOnlyReasons: this.packageInfo.readOnly });
-      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize end elapsedMs=${Math.round(performance.now() - initT0)}`);
+      console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize end elapsedMs=${Math.round(performance.now() - initT0)}`);
     } catch (error) {
-      console.warn(`${this.options.logTag} Could not initialize editor:`, error);
-      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize failed elapsedMs=${Math.round(performance.now() - initT0)}`);
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize failed elapsedMs=${Math.round(performance.now() - initT0)}`, error);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Unsupported });
     } finally {
       this.opened = undefined;
@@ -243,8 +243,15 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   }
 
   refresh = (): Promise<void> => {
+    if (this.disposed) return Promise.resolve();
+    this.refreshRequested = true;
     if (this.refreshing) return this.refreshing;
-    this.refreshing = this.refreshFromDisk().finally(() => { this.refreshing = undefined; });
+    this.refreshing = (async () => {
+      do {
+        this.refreshRequested = false;
+        await this.refreshFromDisk();
+      } while (this.refreshRequested && !this.disposed);
+    })().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   };
 
@@ -269,6 +276,9 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       const released = this.state.inUse && !inUse;
       if (inUse !== this.state.inUse) this.publish({ inUse });
       if (result.value.version === this.baseVersion) {
+        if (!this.dirty && !this.state.needsResolution && this.state.status === OfficeSaveState.Error) {
+          this.publish({ status: OfficeSaveState.Saved, errorCode: undefined, issue: undefined });
+        }
         // Unchanged after the program holding it closed it, as its lock file going away reports,
         // or as found on returning to this window: the edits that waited can be written now.
         if (released && this.dirty) void this.flush();
@@ -282,8 +292,22 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       this.loading = true;
       reloading = true;
       this.editor.setReadOnly(true);
+      const previousPackageInfo = this.packageInfo;
+      const previousBytes = await this.editor.save();
       this.packageInfo = packageInfoOf(result.value);
-      await this.editor.load(result.value.bytes);
+      try {
+        await this.editor.load(result.value.bytes);
+      } catch (error) {
+        // Loads are not atomic: the Word engine clears its live model before parsing completes.
+        // Restore the last visible model so a failed external reload cannot leave a blank editor.
+        this.packageInfo = previousPackageInfo;
+        try {
+          await this.editor.load(previousBytes);
+        } catch (rollbackError) {
+          console.error(`${this.options.logTag} Could not restore document after refresh failed:`, rollbackError);
+        }
+        throw error;
+      }
       this.baseVersion = result.value.version;
       this.publish({ status: OfficeSaveState.Saved, errorCode: undefined, issue: undefined, readOnlyReasons: this.packageInfo.readOnly });
     } catch (error) {

@@ -18,7 +18,6 @@
 import DOMPurify from 'dompurify';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { dataUrlToArrayBuffer } from '../renderers/documentFileContent';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
 import rehypeKatex from 'rehype-katex';
@@ -30,6 +29,7 @@ import remarkMath from 'remark-math';
 // @ts-ignore
 import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
 import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '../../../utils/pdfjsAssets';
+import { dataUrlToArrayBuffer } from '../renderers/documentFileContent';
 import {
   getDocxExpectedPageCount,
   repaginateDocx,
@@ -556,18 +556,31 @@ async function resolveDocumentBuffer(
       const decoded = decodeHtmlDataUrl(trimmed);
       return decoded ? encodeToArrayBuffer(decoded) : null;
     }
+    // File-backed Office artifacts are edited and autosaved on disk. The
+    // artifact content remains the original data URL, so sharing it would
+    // silently lose added/reordered slides and other live edits.
+    const saved = await readDocumentFileBuffer(filePath);
+    if (saved) return saved;
     // Binary document data URL.
     return await dataUrlToArrayBuffer(trimmed);
   }
   if (trimmed) {
     return encodeToArrayBuffer(trimmed);
   }
+  return readDocumentFileBuffer(filePath);
+}
+
+async function readDocumentFileBuffer(filePath?: string): Promise<ArrayBuffer | null> {
   if (filePath && window.electron?.dialog?.readFileAsDataUrl) {
     const normalized = filePath
       .replace(/^file:\/\//i, '')
       .replace(/^\/[A-Za-z]:/, p => p.slice(1));
-    const result = await window.electron.dialog.readFileAsDataUrl(normalized);
-    if (result?.success && result.dataUrl) return await dataUrlToArrayBuffer(result.dataUrl);
+    try {
+      const result = await window.electron.dialog.readFileAsDataUrl(normalized);
+      if (result?.success && result.dataUrl) return await dataUrlToArrayBuffer(result.dataUrl);
+    } catch {
+      return null;
+    }
   }
   return null;
 }

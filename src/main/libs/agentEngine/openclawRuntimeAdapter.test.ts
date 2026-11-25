@@ -8106,6 +8106,228 @@ test('cron started: empty server catalog (undecidable) → run proceeds, no noti
   expect(session.status).toBe('running');
 });
 
+// [2026-11-25 第三道闸] run 起跑时模型还在目录（两道起跑闸正确放行），跑的
+// 过程中后台把它下架 → 目录刷新（updateServerModelMetadata）当场停轮 + 落
+// 「模型已不可用」条。现场 16:12 喝水任务：目录 25→24 发生在 started 后 5
+// 秒，run 照跑成「成功 23.1s」——起跑时刻的判定永远追不上「执行中关门」。
+test('catalog change: model removed mid-run → in-flight cron run stopped with notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  const qwen37 = {
+    modelId: 'qwen3.7-max',
+    modelName: 'qwen3.7-max',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: true,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 131_072,
+  };
+  const deepseek = {
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  };
+  try {
+    // 起跑时刻：目录里有 qwen3.7-max → 起跑闸放行、会话置 running。
+    updateServerModelMetadata([qwen37, deepseek]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125c',
+        job: {
+          id: 'job-1125c',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125c:run:run-z',
+        runId: 'run-z',
+      },
+    });
+    expect(session.status).toBe('running');
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+
+    // 执行中途：后台下架 qwen3.7-max → 目录刷新（只剩 deepseek）→ 停轮 + 落条。
+    updateServerModelMetadata([deepseek]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+    // 处理过的登记摘除（同模型再无重复动作）。
+    expect(adapter['cronRunPinnedModelByJobId'].has('job-1125c')).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 移除的是别的模型 → 在飞 run 不受影响（不 stop、不落条）。
+test('catalog change: unrelated model removed → in-flight cron run unaffected', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+      {
+        modelId: 'glm-5.3',
+        modelName: 'glm-5.3',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: false,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 200_000,
+        maxTokens: 8_192,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125d',
+        job: {
+          id: 'job-1125d',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125d:run:run-w',
+        runId: 'run-w',
+      },
+    });
+
+    // 下架的是 glm-5.3（与这轮无关）→ 不 stop、不落条。
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+    expect(session.status).toBe('running');
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// logout/清缓存不是「全部下架」：clearServerModelMetadata 直接清空，绝不触发
+// 目录变更闸（否则登录态一变就把在飞轮全杀了）。
+test('catalog clear (logout) never triggers the mid-run gate', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125e',
+        job: {
+          id: 'job-1125e',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125e:run:run-v',
+        runId: 'run-v',
+      },
+    });
+
+    clearServerModelMetadata();
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
 // 2026-11-18 预算死锁定案（job d0eb3a45 现场：预算被一条 run 花掉后，08:00–08:35
 // 连续 8 个整点槽位零补跑零投递）：预算按 run 重置 —— 下一个**调度槽位**的 run
 // 空跑时重新满额，每轮「要么投递、要么补跑一次」；补跑轮自己空跑不重置（上一条

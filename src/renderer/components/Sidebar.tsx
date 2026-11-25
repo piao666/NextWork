@@ -140,6 +140,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const userMenuTriggerRef = useRef<HTMLDivElement>(null);
   const userMenuCardRef = useRef<HTMLDivElement>(null);
   const skillsMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const agentSidebarScrollRef = useRef<HTMLDivElement>(null);
   const showSkillsMenu = useCallback(() => {
     const rect = skillsMenuTriggerRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -664,9 +665,11 @@ const Sidebar: React.FC<SidebarProps> = ({
         {/* 侧边栏底部广告位（client banner）已于 2026-09-29 整体下线，
             这里固定 pb-10 即可，不再需要按广告可见性动态预留底部内边距。 */}
         <div
-          className="scrollbar-hidden h-full overflow-y-auto px-2.5 pb-10"
+          ref={agentSidebarScrollRef}
+          className="scrollbar-hidden relative h-full overflow-y-auto px-2.5 pb-10"
         >
           <MyAgentSidebarTree
+            scrollContainerRef={agentSidebarScrollRef}
             isBatchMode={isBatchMode}
             batchAgentId={batchAgentId}
             deletedSessionIds={deletedSessionIds}

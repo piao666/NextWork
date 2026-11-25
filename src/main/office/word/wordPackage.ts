@@ -56,7 +56,9 @@ function parseFontTable(xml: string | undefined): WordDocumentFontDecl[] {
   return fonts;
 }
 
-const REVIEW_ELEMENT = /<(?:[^\s<>/=:]+:)?(ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|trPrChange|tcPrChange|numberingChange|comment|commentRangeStart|commentRangeEnd|commentReference|documentProtection|altChunk|object)(?:\s|\/?>)/g;
+const REVIEW_ELEMENT = /<(?:[^\s<>/=:]+:)?(ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|trPrChange|tcPrChange|numberingChange|comment|commentRangeStart|commentRangeEnd|commentReference|altChunk|object)(?:\s|\/?>)/g;
+const DOCUMENT_PROTECTION_ELEMENT = /<(?:[^\s<>/=:]+:)?documentProtection(?=\s|\/?>)(?:[^"'<>]|"[^"]*"|'[^']*')*\/?>/g;
+const INACTIVE_PROTECTION_VALUES = new Set(['0', 'false', 'off']);
 const REASON_BY_ELEMENT: Record<string, WordReadOnlyReason> = {
   ins: WordReadOnlyReason.Revisions, del: WordReadOnlyReason.Revisions,
   moveFrom: WordReadOnlyReason.Revisions, moveTo: WordReadOnlyReason.Revisions,
@@ -66,7 +68,7 @@ const REASON_BY_ELEMENT: Record<string, WordReadOnlyReason> = {
   numberingChange: WordReadOnlyReason.Revisions,
   comment: WordReadOnlyReason.Comments, commentRangeStart: WordReadOnlyReason.Comments,
   commentRangeEnd: WordReadOnlyReason.Comments, commentReference: WordReadOnlyReason.Comments,
-  documentProtection: WordReadOnlyReason.Protection, altChunk: WordReadOnlyReason.Embedded, object: WordReadOnlyReason.Embedded,
+  altChunk: WordReadOnlyReason.Embedded, object: WordReadOnlyReason.Embedded,
 };
 
 /**
@@ -94,6 +96,10 @@ export function inspectWordPackage(bytes: Uint8Array): WordPackageInfo {
   for (const [name, text] of xml) {
     if (!/\.xml$|\.rels$/i.test(name)) continue;
     for (const match of text.matchAll(REVIEW_ELEMENT)) readOnly.add(REASON_BY_ELEMENT[match[1]]);
+    for (const match of text.matchAll(DOCUMENT_PROTECTION_ELEMENT)) {
+      const enforcement = [...xmlAttributes(match[0])].find(([attribute]) => attribute.split(':').pop() === 'enforcement')?.[1].trim();
+      if (enforcement !== undefined && !INACTIVE_PROTECTION_VALUES.has(enforcement)) readOnly.add(WordReadOnlyReason.Protection);
+    }
     // Linked (not embedded) resources other than hyperlinks are never fetched; keep them untouched.
     if (name.endsWith('.rels') && packageRelationships(text, name).some(relation => relation.external && !relation.type.endsWith('/hyperlink'))) {
       readOnly.add(WordReadOnlyReason.ExternalContent);

@@ -67,8 +67,8 @@ import {
   prepareCoworkPromptPayload,
   type PreparedCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
-import { toWebpDataUrl } from '../../services/imageConversion';
 import { i18nService } from '../../services/i18n';
+import { toWebpDataUrl } from '../../services/imageConversion';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { isLoginRequiredModel } from '../../services/loginRequiredModel';
 import {
@@ -85,7 +85,6 @@ import {
   resolveManualModelMode,
   resolveManualModelModeBeforeSessionLoad,
 } from '../../services/modelModePreference';
-import { openOwnRechargePage } from '../../services/recharge';
 import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
 import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
@@ -174,7 +173,6 @@ import {
 } from './agentModelSelection';
 import AttachmentCard from './AttachmentCard';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
-import ChatLoginExperienceModal from './ChatLoginExperienceModal';
 import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
 import FolderSelectorPopover from './FolderSelectorPopover';
@@ -966,8 +964,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [goalEditDraft, setGoalEditDraft] = useState('');
     const [goalEditSaving, setGoalEditSaving] = useState(false);
     const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
-    const [showChatLoginExperiencePrompt, setShowChatLoginExperiencePrompt] = useState(false);
-    const [chatLoginExperiencePending, setChatLoginExperiencePending] = useState(false);
+    const [newUserWelcomeLoginPending, setNewUserWelcomeLoginPending] = useState(false);
     const [showVoiceLoginPrompt, setShowVoiceLoginPrompt] = useState(false);
     const [showVoiceQuotaPrompt, setShowVoiceQuotaPrompt] = useState(false);
     const [isLargeToolbarCompact, setIsLargeToolbarCompact] = useState(false);
@@ -1735,14 +1732,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     && effectiveSelectedModel.accessible === false
   ), [effectiveSelectedModel, isLoggedIn]);
 
-  const handleChatLoginExperienceStart = useCallback(async (
-    source: 'chat_login_experience_prompt' | 'new_user_welcome_task' = 'chat_login_experience_prompt',
-  ) => {
-    if (chatLoginExperiencePending) return;
-    setChatLoginExperiencePending(true);
+  const handleNewUserWelcomeLogin = useCallback(async () => {
+    if (newUserWelcomeLoginPending) return;
+    setNewUserWelcomeLoginPending(true);
     logPromptModelSelection(
       'debug',
-      `${source} primary action clicked; starting login handoff`,
+      'new user welcome task primary action clicked; starting login handoff',
     );
     try {
       const result = await authService.login();
@@ -1751,24 +1746,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
       logPromptModelSelection(
         'debug',
-        `${source} login handoff succeeded`,
+        'new user welcome task login handoff succeeded',
       );
-      setShowChatLoginExperiencePrompt(false);
-      setChatLoginExperiencePending(false);
+      setNewUserWelcomeLoginPending(false);
     } catch (error) {
       logPromptModelSelection(
         'warn',
-        `${source} login handoff failed: ${error instanceof Error ? error.message : String(error)}`,
+        `new user welcome task login handoff failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       showToast(i18nService.t('welcomeLoginFailed'));
-      setChatLoginExperiencePending(false);
+      setNewUserWelcomeLoginPending(false);
     }
-  }, [chatLoginExperiencePending]);
+  }, [newUserWelcomeLoginPending]);
 
   useEffect(() => {
     if (!isLoggedIn) return;
-    setShowChatLoginExperiencePrompt(false);
-    setChatLoginExperiencePending(false);
+    setNewUserWelcomeLoginPending(false);
   }, [isLoggedIn]);
 
   const {
@@ -2875,18 +2868,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
 
     if (accessPrompt) {
-      if (
-        accessPrompt === ModelAccessPromptKind.Login
-        && !isLoggedIn
-        && !hasAccessibleUserModel
-      ) {
-        logPromptModelSelection(
-          'debug',
-          'showing chat login experience prompt because submit requires login and no custom model is configured',
-        );
-        setShowChatLoginExperiencePrompt(true);
-        return;
-      }
       setModelAccessPrompt(accessPrompt);
       return;
     }
@@ -3244,7 +3225,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
     setImageVisionHint(false);
     resetGoalInput(false);
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isPlanMode, planConfirmation, goal, sessionId, preparePromptPayload, hydrateVisionAttachments, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore, submitRestrictedPlanModel]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({
     sessionId,
@@ -5920,15 +5901,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     .t(isAsrSubscribed ? 'voiceInputQuotaExhaustedSubscribedDesc' : 'voiceInputQuotaExhaustedFreeDesc')
     .replace('{limit}', voiceQuotaLimitText)
     .replace('{subscriptionLimit}', voiceSubscribedQuotaLimitText);
-  const handleVoiceQuotaPrimary = async () => {
-    if (isAsrSubscribed) {
-      setShowVoiceQuotaPrompt(false);
-      return;
-    }
+  const handleVoiceQuotaPrimary = () => {
     setShowVoiceQuotaPrompt(false);
-    // 2026-10-26：原本跳网易门户定价页（getPortalPricingUrl）。购买引导统一走
-    // 我们自己的充值出口（左下角那套），不再出现第二个购买入口。
-    await openOwnRechargePage('voice_quota');
   };
   const normalizedGoalEditDraft = goalEditDraft.trim();
   const canSaveGoalEdit = Boolean(
@@ -6102,8 +6076,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           <div className="absolute inset-0 z-40 flex items-center justify-center rounded-[inherit] bg-white/75 backdrop-blur-[1.5px] dark:bg-black/45">
             <button
               type="button"
-              onClick={() => { void handleChatLoginExperienceStart('new_user_welcome_task'); }}
-              disabled={chatLoginExperiencePending}
+              onClick={() => { void handleNewUserWelcomeLogin(); }}
+              disabled={newUserWelcomeLoginPending}
               className="sidebar-login-rainbow chat-login-experience-action relative inline-flex h-9 w-[8.5rem] items-center justify-center whitespace-nowrap rounded-lg px-5 text-base font-medium leading-none transition-[filter,transform] disabled:cursor-wait disabled:opacity-75"
               aria-label={i18nService.t('newUserWelcomeInputLockedLabel')}
             >
@@ -6441,16 +6415,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         )}
       </div>
       {readOnlyContextRow}
-      {showChatLoginExperiencePrompt && (
-        <ChatLoginExperienceModal
-          loginPending={chatLoginExperiencePending}
-          onClose={() => {
-            setShowChatLoginExperiencePrompt(false);
-            setChatLoginExperiencePending(false);
-          }}
-          onStart={() => { void handleChatLoginExperienceStart(); }}
-        />
-      )}
       {modelAccessPrompt && (
         <ModelAccessPromptModal
           promptKind={modelAccessPrompt}
@@ -6494,7 +6458,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             onClick={() => { void handleVoiceQuotaPrimary(); }}
             className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90"
           >
-            {i18nService.t(isAsrSubscribed ? 'voiceInputQuotaAcknowledge' : 'authGoRecharge')}
+            {i18nService.t('voiceInputQuotaAcknowledge')}
           </button>
         </Modal>
       )}

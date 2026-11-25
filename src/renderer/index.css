@@ -1382,6 +1382,14 @@ html:where([data-theme="classic-light"]):not(.dark)
   --sidebar-agent-top: 52px;
 }
 
+.agent-sidebar-tree[data-current-task-dock-position='top'] [data-skin-sidebar-section='my-tasks'] {
+  top: 60px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-position='top'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 86px;
+}
+
 .sidebar-section-heading {
   background: var(--sidebar-background);
   isolation: isolate;

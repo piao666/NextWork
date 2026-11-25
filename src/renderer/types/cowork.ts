@@ -336,6 +336,9 @@ export interface OpenClawGatewayRepairResult {
 }
 
 export interface CoworkUserMemoryEntry {
+  revision?: string;
+  entryRef?: number;
+  duplicate?: boolean;
   id: string;
   text: string;
   section?: string;
@@ -343,11 +346,6 @@ export interface CoworkUserMemoryEntry {
 
 export interface CoworkMemoryStats {
   total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 // Cowork pending permission request

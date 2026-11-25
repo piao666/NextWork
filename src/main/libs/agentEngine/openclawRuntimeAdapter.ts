@@ -135,7 +135,11 @@ import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
-import { isServerCatalogModelAvailable } from '../claudeSettings';
+import {
+  isServerCatalogModelAvailable,
+  registerServerCatalogChangeHandler,
+  serverCatalogModelBareId,
+} from '../claudeSettings';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
   extractAskUserCallFromAssistantText,
@@ -5065,6 +5069,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly cronRunsInFlight = new Map<string, number>();
   /**
+   * [2026-11-25] 在飞 cron run 钉住的模型，按 jobId 索引（started 事件登记，
+   * finished/下一次目录变更时自然淘汰）。目录变更闸（abortCronRunsForRemovedModels）
+   * 用它把「本次刷新被移除的模型」对到在飞的 run 上。同一 job 并发多轮不存在
+   *（引擎排队），按 jobId 一条足够；换模型重跑也只是覆盖。
+   */
+  private readonly cronRunPinnedModelByJobId = new Map<string, { sessionId: string; model: string }>();
+  /** [2026-11-25] 见 constructor 里 registerServerCatalogChangeHandler 的注释。 */
+  private readonly unregisterServerCatalogChangeHandler: (() => void) | null = null;
+  /**
    * Cron runs in flight, by run 级 key（`cron:<jobId>:run:<runId>`，与
    * resolveOpenClawCronRunHistoryKey 同一形态）。与 cronRunsInFlight 是两套
    * 语义：那个按本地会话 id 驱动侧栏「执行中」；这个按 run 本身驱动
@@ -6722,6 +6735,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store = store;
     this.engineManager = engineManager;
     this.options = options;
+    // [2026-11-25] 第三道闸（目录变更）：服务端目录刷新发现模型被移除时，正在用
+    // 该模型跑的 cron run 立即停 + 落「模型已不可用」条。前两道（runJob 发起前
+    // 预检、cron started 事件闸）都在起跑时刻判定，盖不住「起跑后才下架」的窗口
+    //（现场 16:12 喝水任务：16:12:23 目录 25 个含 qwen3.7-max → 16:12:24 起跑放
+    // 行 → 16:12:29 目录 24 个，下架发生在 run 中途 → 引擎跑完记成功）。处理器
+    // 同步调用且异常已在 claudeSettings 侧兜住。
+    this.unregisterServerCatalogChangeHandler = registerServerCatalogChangeHandler(
+      removedModelIds => this.abortCronRunsForRemovedModels(removedModelIds),
+    );
     // Native 只读 Trace（P1/G3，默认 OFF）：L2-chain 影子 trace 的落盘目录，
     // userData/native-trace（自 model_router 移植；写失败只计数不抛）。
     try {
@@ -15020,22 +15042,32 @@ this.logAssistantModelLabel(
     // 判不了（null：目录未加载 / 手选专用模型 / 未钉模型）一律放行；拦下后本条
     // 会话不再置 running。停止尽力而为（chat.abort 可能迟到/miss），引擎侧跑完
     // 也照常入账——但红字条已落，状态不再是无解释的自相矛盾。
-    const blockedPinnedModel = this.extractCronJobPinnedModel(payload);
-    if (blockedPinnedModel && isServerCatalogModelAvailable(blockedPinnedModel) === false) {
+    const pinnedModel = this.extractCronJobPinnedModel(payload);
+    if (pinnedModel && isServerCatalogModelAvailable(pinnedModel) === false) {
       console.warn(
         '[CronRunStatus] cron run started with a pinned model no longer in the server catalog; '
         + 'stopping the run and surfacing a model-unavailable notice.',
         `Session ${sessionId}.`,
         `SessionKey ${sessionKey}.`,
-        `Model ${blockedPinnedModel}.`,
+        `Model ${pinnedModel}.`,
       );
       this.writeModelUnavailableBlockedNotice(
         sessionId,
         isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '',
-        blockedPinnedModel,
+        pinnedModel,
       );
       this.stopSessionForScheduledTaskHandoff(sessionId);
       return;
+    }
+    // 起跑闸放行（或判不了）→ 登记「这轮在飞 run 钉的模型」，供目录变更闸
+    //（abortCronRunsForRemovedModels，第三道）在模型**起跑之后**才被下架时停轮。
+    // 放在 session 早退之前：重复 started 广播也会刷新登记，run 结束后的陈旧项
+    // 由目录变更时的 cronRunsInFlight 检查自然淘汰。
+    if (pinnedModel) {
+      const startedJobId = isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '';
+      if (startedJobId) {
+        this.cronRunPinnedModelByJobId.set(startedJobId, { sessionId, model: pinnedModel });
+      }
     }
 
     const session = this.store.getSession(sessionId);
@@ -16502,6 +16534,43 @@ this.logAssistantModelLabel(
     const jobPayload = job && isRecord(job.payload) ? job.payload : null;
     if (!jobPayload || jobPayload.kind !== 'agentTurn') return '';
     return typeof jobPayload.model === 'string' ? jobPayload.model.trim() : '';
+  }
+
+  /**
+   * [2026-11-25] 第三道闸：服务端目录刷新移除了模型 X（registerServerCatalog
+   * ChangeHandler 回调，非空移除集才唤起；logout/清缓存不在此列）→ 正在用 X
+   * 跑的 cron run 立即停 + 落「模型已不可用」条。补的是前两道盖不住的窗口：
+   * run 起跑时模型还在目录（两道闸都正确放行），跑的过程中后台把它下架了——
+   * 起跑时刻的判定永远追不上这种「执行中关门」（现场 16:12 喝水任务：目录
+   * 25→24 发生在 started 后 5 秒，run 照跑成「成功 23.1s」）。
+   *
+   * 幂等与淘汰：条目按 jobId 登记（started 时写入）；cronRunsInFlight 里已无
+   * 该会话 = run 早已结束 → 静默淘汰登记（不落条、不 stop——晚到的目录变更
+   * 不该对着已结算的会话补刀）。停轮与落条与 started 闸完全同款
+   * （stopSessionForScheduledTaskHandoff 尽力而为，引擎侧收据可能仍记完成，
+   * 红字条保证用户看得见真实原因）。
+   */
+  private abortCronRunsForRemovedModels(removedModelIds: ReadonlySet<string>): void {
+    if (this.cronRunPinnedModelByJobId.size === 0) return;
+    for (const [jobId, info] of Array.from(this.cronRunPinnedModelByJobId.entries())) {
+      if (!this.cronRunsInFlight.has(info.sessionId)) {
+        this.cronRunPinnedModelByJobId.delete(jobId);
+        continue;
+      }
+      const bareId = serverCatalogModelBareId(info.model);
+      if (!bareId || !removedModelIds.has(bareId)) continue;
+
+      console.warn(
+        '[CronRunStatus] pinned model was removed from the server catalog while its cron run '
+        + 'is in flight; stopping the run and surfacing a model-unavailable notice.',
+        `Session ${info.sessionId}.`,
+        `Job ${jobId}.`,
+        `Model ${info.model}.`,
+      );
+      this.writeModelUnavailableBlockedNotice(info.sessionId, jobId, info.model);
+      this.stopSessionForScheduledTaskHandoff(info.sessionId);
+      this.cronRunPinnedModelByJobId.delete(jobId);
+    }
   }
 
   /**

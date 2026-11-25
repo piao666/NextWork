@@ -365,9 +365,49 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
   console.log('[ClaudeSettings] Default image model:', defaultImageModelId || 'not set');
 
   const next = serializeServerModelMetadata(getComparableServerModelMetadata(nextCache));
+  // [2026-11-25] 目录「缩容」通知：本次刷新里被移除的模型（上一份有、这一份
+  // 没有）。只在两侧都非空时计算——logout/清缓存（clearServerModelMetadata 或
+  // 传入空数组）不是「全部下架」，绝不能触发（否则登录态一变就把在飞轮全杀
+  // 了）。处理器在缓存切换前同步调用，异常各自兜住不许炸 getModels 主流程。
+  if (serverModelMetadataCache.size > 0 && nextCache.size > 0) {
+    const removedModelIds = new Set<string>();
+    for (const modelId of serverModelMetadataCache.keys()) {
+      if (!nextCache.has(modelId)) removedModelIds.add(modelId);
+    }
+    if (removedModelIds.size > 0 && serverCatalogChangeHandlers.size > 0) {
+      for (const handler of serverCatalogChangeHandlers) {
+        try {
+          handler(removedModelIds);
+        } catch (error) {
+          console.warn(
+            '[ClaudeSettings] server catalog change handler failed; continuing.',
+            error,
+          );
+        }
+      }
+    }
+  }
   serverModelMetadataCache = nextCache;
   return previous !== next;
 }
+
+/**
+ * [2026-11-25] 目录变更处理器：入参 = 本次刷新中被移除的模型裸 id 集合（非空
+ * 才会唤起）。用途见 adapter 的 abortCronRunsForRemovedModels——「执行中途模型
+ * 被后台下架 → 在飞 cron run 立即停 + 落条」的第三道闸（前两道都在起跑时刻
+ * 判定，盖不住起跑后才下架的窗口，现场 2026-11-25 16:12 喝水任务复现）。返回
+ * 注销函数。处理器同步调用、异常已兜。
+ */
+export function registerServerCatalogChangeHandler(
+  handler: (removedModelIds: ReadonlySet<string>) => void,
+): () => void {
+  serverCatalogChangeHandlers.add(handler);
+  return () => {
+    serverCatalogChangeHandlers.delete(handler);
+  };
+}
+
+const serverCatalogChangeHandlers = new Set<(removedModelIds: ReadonlySet<string>) => void>();
 
 export function clearServerModelMetadata(): void {
   serverModelMetadataCache.clear();
@@ -395,11 +435,21 @@ export function clearServerModelMetadata(): void {
  * coworkAutoFailover.ts 的注释）—— 永远返回 null（判不了），不参与「目录
  * 没有 = 不可用」的判定，否则用户钉了手选模型的任务会被误拦。
  */
-export function isServerCatalogModelAvailable(modelRef: string | undefined | null): boolean | null {
+/**
+ * [2026-11-25] 从模型 ref（`provider/model`、可能带 `#profile` 后缀）剥出裸模型
+ * id。isServerCatalogModelAvailable 与目录变更闸（adapter 的
+ * abortCronRunsForRemovedModels）共用同一剥法，避免两处口径漂移。
+ */
+export function serverCatalogModelBareId(modelRef: string | undefined | null): string | null {
   const ref = (modelRef ?? '').trim().split('#')[0]?.trim() ?? '';
   if (!ref) return null;
   const lastSlash = ref.lastIndexOf('/');
   const bareId = (lastSlash >= 0 ? ref.slice(lastSlash + 1) : ref).trim();
+  return bareId || null;
+}
+
+export function isServerCatalogModelAvailable(modelRef: string | undefined | null): boolean | null {
+  const bareId = serverCatalogModelBareId(modelRef);
   if (!bareId) return null;
   if (isAutoFailoverManualOnlyModel(bareId)) return null;
   if (serverModelMetadataCache.size === 0) return null;

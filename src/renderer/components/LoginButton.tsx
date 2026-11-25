@@ -6,16 +6,8 @@ import React, {
 import { useSelector } from 'react-redux';
 
 import logoutIconUrl from '../assets/icons/logout.svg';
-import rechargeIconUrl from '../assets/icons/recharge.svg';
 import { authService } from '../services/auth';
 import { i18nService } from '../services/i18n';
-// 2026-10-26：账号菜单原先有 5 个入口跳网易门户（积分明细 / 用量概览 / 套餐升级 / 邀请 /
-// 积分活动，全是 c.youdao.com 的 lobsterai 站点）。用户拍板：我们没有积分明细、没有邀请、
-// 也没有网易的那些页面，一律删掉；「买 / 升级 / 充值」只留自有充值页这一个出口。
-// 2026-11-04：积分区 UI（CreditItemRow / 积分展开 / AccountPlanAction 套餐展示）与
-// 签到 / StartupCredit 活动入口一并删除——数据源 GetProfileSummary 与活动接口后端
-// 均不存在，菜单只剩账户信息 + 充值 + 退出。
-import { openOwnRechargePage } from '../services/recharge';
 import { RootState } from '../store';
 import UserAvatarIcon from './icons/UserAvatarIcon';
 
@@ -88,15 +80,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
     onClose();
   };
 
-  const handleRecharge = async () => {
-    // 购买出口收口到 services/recharge.ts（左下角那套自有充值页）。
-    const message = 'opening own recharge page from account menu';
-    console.debug(`[LoginButton] ${message}`);
-    writeAccountMenuRendererLog('debug', message);
-    await openOwnRechargePage('account_menu');
-    onClose();
-  };
-
   const phoneSuffix = user?.phone ? user.phone.slice(-4) : '';
 
   return (
@@ -115,13 +98,6 @@ const UserMenu: React.FC<UserMenuProps> = ({
 
       {/* Actions */}
       <div className="py-1">
-        {/* 2026-11-04：积分重置活动奖励入口已删（credits-reset-campaign 后端无路由，
-            profile-summary 数据源同样已摘）。 */}
-        <AccountMenuAction
-          icon={<PortalMenuIcon src={rechargeIconUrl} darkInvert />}
-          label={i18nService.t('authGoRecharge')}
-          onClick={handleRecharge}
-        />
         <AccountMenuAction
           icon={<PortalMenuIcon src={logoutIconUrl} darkInvert />}
           label={i18nService.t('authLogout')}

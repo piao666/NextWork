@@ -324,7 +324,7 @@ export const AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA: Record<string, ServerMode
   AUTO_FAILOVER_MANUAL_ONLY_MODEL_IDS.map(modelId => [modelId, {
     modelId,
     modelName: modelId,
-    provider: 'LobsterAI',
+    provider: 'NextWork',
     apiFormat: 'openai',
     supportsImage: false,
     supportsVideo: false,
