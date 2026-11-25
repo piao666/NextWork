@@ -490,6 +490,10 @@ import {
   packageArtifactFile,
 } from './libs/htmlShare/artifactFileSharePackager';
 import {
+  getArtifactFileLookupSourceTypes,
+  getArtifactFilePublicationSourceType,
+} from './libs/htmlShare/artifactFileSharePublication';
+import {
   createGeneratedVideoShare,
   deleteHtmlSharePermanently,
   getGeneratedVideoShareSource,
@@ -11328,8 +11332,12 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
+      );
       console.debug(
-        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}`,
+        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}; publishing as ${publicationSourceType}`,
       );
       const result = await uploadHtmlShare(
         getShareApiBaseUrl(),
@@ -11337,7 +11345,7 @@ if (!gotTheLock) {
         fetchWithAuth,
         {
           archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
+          sourceType: publicationSourceType,
           clientSourceKey,
           sessionId: options.sessionId,
           artifactId: options.artifactId,
@@ -11372,15 +11380,23 @@ if (!gotTheLock) {
     try {
       const options = sanitizeGetByArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
-      const result = await getHtmlShareBySource(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.sourceType,
-        clientSourceKey,
-      );
-      if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
-      return result;
+      const lookupSourceTypes = getArtifactFileLookupSourceTypes(options.sourceType);
+      let lastResult: Awaited<ReturnType<typeof getHtmlShareBySource>> | undefined;
+      for (const lookupSourceType of lookupSourceTypes) {
+        const result = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          lookupSourceType,
+          clientSourceKey,
+        );
+        lastResult = result;
+        if (!result.success || result.share) {
+          if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
+          return result;
+        }
+      }
+      return lastResult ?? { success: true, share: null };
     } catch (error) {
       console.error('[HtmlShare] failed to look up share from artifact file:', error);
       return serializeHtmlShareFailure(error, 'Failed to load share');
@@ -11470,24 +11486,61 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
-      const result = await updateHtmlShare(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.shareId,
-        {
-          archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
-          clientSourceKey,
-          sessionId: options.sessionId,
-          artifactId: options.artifactId,
-          title: options.title,
-          entryFile: packaged.entryFile,
-          accessMode: options.accessMode,
-          sourceSha256: packaged.sourceSha256,
-        },
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
       );
-      rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
+      const uploadInput = {
+        archivePath: packaged.archivePath,
+        sourceType: publicationSourceType,
+        clientSourceKey,
+        sessionId: options.sessionId,
+        artifactId: options.artifactId,
+        title: options.title,
+        entryFile: packaged.entryFile,
+        accessMode: options.accessMode,
+        sourceSha256: packaged.sourceSha256,
+      };
+
+      let targetShareId = options.shareId;
+      let createReplacement = false;
+      if (publicationSourceType !== options.sourceType) {
+        const publishedLookup = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          publicationSourceType,
+          clientSourceKey,
+        );
+        if (!publishedLookup.success) return publishedLookup;
+        if (publishedLookup.share?.shareId) {
+          targetShareId = publishedLookup.share.shareId;
+        } else {
+          // A legacy document_file share cannot change sourceType via PUT. Create
+          // its HTML replacement instead; subsequent lookups prefer this record.
+          createReplacement = true;
+        }
+      }
+
+      const result = createReplacement
+        ? await uploadHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            uploadInput,
+          )
+        : await updateHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            targetShareId,
+            uploadInput,
+          );
+      rememberHtmlShareCode(
+        clientSourceKey,
+        result.shareId || targetShareId,
+        result.shareCode,
+      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);

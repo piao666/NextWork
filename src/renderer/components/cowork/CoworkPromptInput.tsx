@@ -36,6 +36,7 @@ import {
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
 import {
+  type CoworkPastedTextBlock,
   createPastedTextAttachment,
   isPastedTextAttachment,
   shouldPasteAsTextCard,
@@ -536,6 +537,8 @@ export interface CoworkPromptInputRef {
   setImageAttachments: (images: CoworkImageAttachment[]) => void;
   /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
   setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => void;
+  /** 追加长文本卡片（用于重新编辑消息时还原大段粘贴） */
+  addPastedTexts: (blocks: CoworkPastedTextBlock[]) => void;
   /** 插入浏览器注释截图和注释文本 */
   insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => void;
   /** 聚焦输入框 */
@@ -1227,6 +1230,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     },
     setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => {
       dispatch(setDraftSelectedTextSnippets({ draftKey, snippets }));
+    },
+    addPastedTexts: (blocks: CoworkPastedTextBlock[]) => {
+      for (const block of blocks) {
+        dispatch(addDraftAttachment({
+          draftKey,
+          attachment: createPastedTextAttachment(block.text),
+        }));
+      }
     },
     insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => {
       const now = Date.now();

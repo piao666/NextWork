@@ -1273,5 +1273,7 @@ const registry = createOfficeEditorRegistry<SlidesPackageInfo, SlidesEditorSessi
 });
 
 export const acquireSlidesEditor = registry.acquire;
+/** Persist pending edits before another subsystem reads the file from disk. */
+export const flushOpenSlidesEditor = registry.flush;
 /** Route refreshes through the live session instead of replacing its artifact bytes. */
 export const refreshOpenSlidesEditor = registry.refresh;

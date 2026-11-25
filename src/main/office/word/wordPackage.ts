@@ -97,8 +97,11 @@ export function inspectWordPackage(bytes: Uint8Array): WordPackageInfo {
     if (!/\.xml$|\.rels$/i.test(name)) continue;
     for (const match of text.matchAll(REVIEW_ELEMENT)) readOnly.add(REASON_BY_ELEMENT[match[1]]);
     for (const match of text.matchAll(DOCUMENT_PROTECTION_ELEMENT)) {
-      const enforcement = [...xmlAttributes(match[0])].find(([attribute]) => attribute.split(':').pop() === 'enforcement')?.[1].trim();
-      if (enforcement !== undefined && !INACTIVE_PROTECTION_VALUES.has(enforcement)) readOnly.add(WordReadOnlyReason.Protection);
+      const enforcement = [...xmlAttributes(match[0])]
+        .find(([attribute]) => attribute.split(':').pop() === 'enforcement')?.[1].trim().toLowerCase();
+      if (enforcement === undefined || !INACTIVE_PROTECTION_VALUES.has(enforcement)) {
+        readOnly.add(WordReadOnlyReason.Protection);
+      }
     }
     // Linked (not embedded) resources other than hyperlinks are never fetched; keep them untouched.
     if (name.endsWith('.rels') && packageRelationships(text, name).some(relation => relation.external && !relation.type.endsWith('/hyperlink'))) {

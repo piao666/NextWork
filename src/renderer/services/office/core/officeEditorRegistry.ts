@@ -20,6 +20,8 @@ export interface OfficeEditorRegistryOptions<TInfo extends OfficePackageInfo, TS
 export interface OfficeEditorRegistry<TSession> {
   /** The live session of a file, opening it on first use; concurrent calls share one open. */
   acquire: (filePath: string) => Promise<OfficeResult<TSession>>;
+  /** Persists the live editor state; false when the file is not open. */
+  flush: (filePath: string) => Promise<boolean>;
   /** Reloads an open file from disk through its session instead of replacing it; false when not open. */
   refresh: (filePath: string) => Promise<boolean>;
 }
@@ -126,6 +128,15 @@ export function createOfficeEditorRegistry<TInfo extends OfficePackageInfo, TSes
     return pending;
   };
 
+  const flush = async (filePath: string): Promise<boolean> => {
+    const pending = paths.get(normalizeShellFilePath(filePath));
+    if (!pending) return false;
+    const result = await pending;
+    if (!result.success) return false;
+    await result.value.document.flush();
+    return true;
+  };
+
   const refresh = async (filePath: string): Promise<boolean> => {
     const pending = paths.get(normalizeShellFilePath(filePath));
     if (!pending) return false;
@@ -141,5 +152,5 @@ export function createOfficeEditorRegistry<TInfo extends OfficePackageInfo, TSes
       for (const session of sessions.values()) void session.document.flush();
     });
   }
-  return { acquire, refresh };
+  return { acquire, flush, refresh };
 }

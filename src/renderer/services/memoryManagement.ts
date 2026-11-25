@@ -2,6 +2,19 @@ import { MemoryErrorCode } from '../../shared/memory/constants';
 import type { CoworkUserMemoryEntry } from '../types/cowork';
 import { i18nService } from './i18n';
 
+export function sortMemoryEntriesNewestFirst(
+  entries: readonly CoworkUserMemoryEntry[],
+): CoworkUserMemoryEntry[] {
+  return entries
+    .map((entry, originalIndex) => ({ entry, originalIndex }))
+    .sort((left, right) => {
+      const leftRef = Number.isSafeInteger(left.entry.entryRef) ? left.entry.entryRef as number : -1;
+      const rightRef = Number.isSafeInteger(right.entry.entryRef) ? right.entry.entryRef as number : -1;
+      return rightRef - leftRef || left.originalIndex - right.originalIndex;
+    })
+    .map(({ entry }) => entry);
+}
+
 function failure(code?: string): Error {
   const key = code === MemoryErrorCode.Conflict || code === MemoryErrorCode.LockBusy
     ? 'coworkMemoryConflict'

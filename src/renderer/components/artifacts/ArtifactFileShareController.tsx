@@ -31,6 +31,7 @@ import { useSelector } from 'react-redux';
 import { authService } from '@/services/auth';
 import { copyTextToClipboard } from '@/services/clipboard';
 import { i18nService } from '@/services/i18n';
+import { flushOpenOfficeEditor } from '@/services/office/officeFormats';
 import {
   armPublishingSubscriptionRecovery,
   PublishingSubscriptionRecoveryRefreshOutcome,
@@ -345,6 +346,9 @@ async function convertDocumentShareRequest(
     request.sourceType === HtmlShareSourceType.MarkdownFile;
   if (!convertable) return request;
   try {
+    if (request.sourceType === HtmlShareSourceType.DocumentFile && request.filePath) {
+      await flushOpenOfficeEditor(request.filePath);
+    }
     const snapshot = await snapshotDocumentShareContent({
       fileName: request.fileName || '',
       content: request.content || '',

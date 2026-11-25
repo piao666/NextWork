@@ -38,6 +38,7 @@ import { coworkService } from '../services/cowork';
 import { decryptSecret, decryptWithPassword, EncryptedPayload, encryptWithPassword, PasswordEncryptedPayload } from '../services/encryption';
 import { i18nService, LanguageType } from '../services/i18n';
 import { imService } from '../services/im';
+import { sortMemoryEntriesNewestFirst } from '../services/memoryManagement';
 import { formatShortcutForDisplay, getShortcutConflictSignature, getShortcutKeyFromEvent, matchesShortcut } from '../services/shortcuts';
 import {
   type ThemeDefaultChangedDetail,
@@ -4305,7 +4306,7 @@ const Settings: React.FC<SettingsProps> = ({
           { key: 'embedding' as const, titleKey: 'coworkMemoryTabEmbedding' },
         ];
         const coworkMemoryGroups: Array<{ section?: string; entries: CoworkUserMemoryEntry[] }> = [];
-        for (const entry of coworkMemoryEntries) {
+        for (const entry of sortMemoryEntriesNewestFirst(coworkMemoryEntries)) {
           const lastGroup = coworkMemoryGroups[coworkMemoryGroups.length - 1];
           if (lastGroup && (lastGroup.section ?? '') === (entry.section ?? '')) {
             lastGroup.entries.push(entry);

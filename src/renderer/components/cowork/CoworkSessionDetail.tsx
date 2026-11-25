@@ -31,6 +31,7 @@ import {
 } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
+import { extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -4841,17 +4842,20 @@ if (isAgentBrowserPreviewTabOpen) {
         imageAttachments = restoredImages;
       }
 
-      // Set text content
+      // Restore plain text and large-paste cards separately so internal
+      // <pasted_text> transport markers never appear in the composer.
       // 2026-11-04 用户报:对话里点「重新编辑」编辑定时任务题目,输入框回填的是
       // 引擎回灌条的原始 content —— `[cron:<id> <name>]` 编号、时间块、近史注入
       // 块和历轮回复全文一大串。回填用气泡同款清洗(parseUserMessageForDisplay
       // 剥掉全部机器包装),编辑所见 = 气泡所见;普通消息该函数原样返回。
-      const editContent = parseUserMessageForDisplay(message.content || '');
-      if (editContent.trim()) {
+      const { text: reEditText, blocks: pastedTexts } = extractPastedTextBlocks(message.content || '');
+      const editContent = parseUserMessageForDisplay(reEditText);
+      if (message.content?.trim()) {
         ref.setValue(editContent);
       }
       // Restore image attachments (always call to clear previous attachments)
       ref.setImageAttachments(imageAttachments);
+      ref.addPastedTexts(pastedTexts);
       const selectedTextSnippets = (metadata?.selectedTextSnippets ?? []) as CoworkSelectedTextSnippet[];
       ref.setSelectedTextSnippets(selectedTextSnippets);
       // Restore active skills

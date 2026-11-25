@@ -353,5 +353,7 @@ const registry = createOfficeEditorRegistry<WordPackageInfo, WordEditorSession>(
 });
 
 export const acquireWordEditor = registry.acquire;
+/** Persist pending edits before another subsystem reads the file from disk. */
+export const flushOpenWordEditor = registry.flush;
 /** Route refreshes through the live session instead of replacing its Redux artifact bytes. */
 export const refreshOpenWordEditor = registry.refresh;
