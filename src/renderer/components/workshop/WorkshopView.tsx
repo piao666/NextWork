@@ -1395,7 +1395,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * - 已进化过（恢复的是上一条提案的产出）⇒ 引擎带 `restoredVersion`（如 'v2'），
    *   弹「已经回退至 V2.0 版本」—— 版本号与看板卡片外显同口径同格式；
    * - 未被进化过 / 首次进化被回退 ⇒ 引擎带 `revoked: true`（撤销这次进化）：
-   *   create 删技能 / update 恢复进化前内容，弹「已撤销这次进化…」；
+   *   create 删技能 / update 恢复进化前内容，**提案状态落 rejected（不采纳）**
+   *   —— 与「不采纳」按钮同一终态（toast 同口径）；
    * - 都没有（理论兜底）⇒ 沿用「已回退到上一版！」。
    * 版本标签格式化与 `ProposalDetail` 的 `proposedVersionLabel` 同款（v2→V2.0、
    * 已带点原样）—— 两处口径必须一致，改一处记得同步另一处。
@@ -1440,10 +1441,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               'success',
             );
           } else if (outcome.revoked) {
+            // 1125 用户口径（二次修订）：已是最早版本再回退 = 对这条进化说「不采纳」
+            // —— 提案状态落 rejected（与「不采纳」按钮同一终态），toast 同口径。
             notify(
               entry.kind === 'create'
-                ? '已撤销这次进化，技能已移除！'
-                : '已撤销这次进化，已恢复至进化前版本！',
+                ? '技能未采纳，进化新建的技能已移除！'
+                : '技能未采纳，已恢复至进化前版本！',
               'success',
             );
           } else {

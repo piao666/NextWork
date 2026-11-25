@@ -274,7 +274,7 @@ describe("rollbackSkillVersion", () => {
       expect(outcome.revoked).toBe(true);
       expect(outcome.restoredVersion).toBeUndefined();
     }
-    // 技能文件已删、链行已标记回退、提案置 stale。
+    // 技能文件已删、链行已标记回退、提案置 rejected（不采纳，用户 1125 口径）。
     await expect(fs.readFile(skillFile, "utf8")).rejects.toThrow();
     const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testState.env });
     expect(chain[0]?.rolledBackAt).not.toBeNull();
@@ -282,7 +282,7 @@ describe("rollbackSkillVersion", () => {
     const row = database.db
       .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
       .get("daily-brief-p1") as { status: string } | undefined;
-    expect(row?.status).toBe("stale");
+    expect(row?.status).toBe("rejected");
   });
 
   // 1125 口径：首次进化（链上没有更早的行）→ 撤销语义，revoked: true、不带版本号。
@@ -403,11 +403,11 @@ describe("rollbackSkillVersion", () => {
       expect(outcome.revoked).toBeUndefined();
     }
     expect(await fs.readFile(skillFile, "utf8")).toContain("# 上一条提案的产出");
-    // 被撤销的这次进化 applied → stale。
+    // 被撤销的这次进化 applied → rejected（不采纳）。
     const row = database.db
       .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
       .get(clicked.id) as { status: string } | undefined;
-    expect(row?.status).toBe("stale");
+    expect(row?.status).toBe("rejected");
   });
 
   it("链空且老表也没有快照：skipped（no rollback chain）", async () => {

@@ -4,8 +4,9 @@
  *   - 「已进化过」→ 回退到上一版，结果带 `restoredVersion`（上一条提案的
  *     proposedVersion，与看板卡片 V2.0 同口径），前端弹「已经回退至 V1.0 版本」；
  *   - 「未被进化过 / 首次进化」→ 回退走**撤销这次进化**路线（`revoked: true`）：
- *     update 恢复进化前内容、create 删除这次进化新建的技能目录；被撤销的提案
- *     applied → stale（statusReason 留痕），等于这次进化作废；
+ *     update 恢复进化前内容、create 删除这次进化新建的技能目录；被回退的提案
+ *     applied → **rejected（不采纳）**（用户口径：与看板「不采纳」按钮同一
+ *     终态），等于这次进化作废；
  *   - 链空 ≠ 无可回退：apply 从来都同时写一张单条快照老表
  *     （skill_workshop_proposal_rollbacks），旧 runtime 应用 / 链追加失败（只
  *     warn）的技能快照仍在老表里 —— 链空时走老表兜底，就是「撤销」路线；
@@ -266,7 +267,8 @@ export type RollbackOutcome =
  *
  * 撤销语义（1125 口径）：首次进化（链上没有更早的行 / 链空走老表）时恢复的是
  * 进化前原始内容 —— revoked: true，前端弹「已撤销这次进化」；create 提案
- * （apply 前磁盘无文件）撤销 = 删除这次进化新建的技能目录。
+ * （apply 前磁盘无文件）撤销 = 删除这次进化新建的技能目录。被回退的提案
+ * applied → rejected（不采纳，与看板「不采纳」按钮同终态）。
  *
  * 链空时走老表兜底（skill_workshop_proposal_rollbacks，apply 从来都写）：
  * 旧 runtime 应用 / 链追加失败（只 warn）的技能快照在老表里 —— 这正是
@@ -580,9 +582,10 @@ async function revokeCreatedSkill(
 
 /**
  * 回退/撤销成功后的统一收尾（链上与老表兜底共用）：
- * - 被退掉的这次进化 applied → stale（statusReason 留痕）。枚举里没有
- *   「已回退」值，SQLite CHECK 硬枚举五种状态，加新值是破坏性 schema 变更
- *   —— 复用 stale，看板显示「已过时」，statusReason 里写明回退作废；
+ * - 被退掉的这次进化 applied → **rejected（不采纳）**（1125 用户口径：已应用
+ *   的提案点回退、且已是最早版本时 = 对这条进化说「不采纳」，与看板「不采纳」
+ *   按钮同一终态；正常逐级回退退掉的提案同理——它的产出已不在磁盘上）。
+ *   rejectedAt + statusReason 留痕，事件 type "rejected"；
  * - 清计数（约束 3）；
  * - 该技能的 pending 提案全部置 stale（1118 口径，防 apply 撤销用户的回退）；
  * - bump 技能快照版本，让引擎侧技能列表感知磁盘变化（apply 同款；此前
@@ -602,7 +605,7 @@ async function finalizeRollbackEffects(
     undoneProposalId: string;
   },
 ): Promise<void> {
-  markAppliedProposalStaleAfterRollback(context.undoneProposalId, context.store);
+  markAppliedProposalRejectedAfterRollback(context.undoneProposalId, context.store);
   clearAppliedVerdictsForSkill(context.skillFile, context.store);
   await markPendingProposalsStaleAfterRollback(
     {
@@ -621,8 +624,8 @@ async function finalizeRollbackEffects(
   });
 }
 
-/** applied → stale（回退作废）。其他状态不动（pending 由 markPending…收口）。 */
-function markAppliedProposalStaleAfterRollback(
+/** applied → rejected（回退 = 不采纳这次进化）。其他状态不动（pending 由 markPending…收口）。 */
+function markAppliedProposalRejectedAfterRollback(
   proposalId: string,
   store: OpenClawStateDatabaseOptions,
 ): boolean {
@@ -631,20 +634,20 @@ function markAppliedProposalStaleAfterRollback(
     return false;
   }
   const now = new Date().toISOString();
-  const stale: SkillProposalRecord = {
+  const rejected: SkillProposalRecord = {
     ...stored.record,
-    status: "stale",
+    status: "rejected",
     updatedAt: now,
-    staleAt: now,
-    statusReason: "Rolled back: this evolution is no longer on disk.",
+    rejectedAt: now,
+    statusReason: "Rolled back: this evolution was rejected by rollback.",
   };
   const event = createSkillProposalEvent({
-    record: stale,
-    type: "stale",
+    record: rejected,
+    type: "rejected",
     occurredAt: now,
   });
   runOpenClawStateWriteTransaction(({ db }) => {
-    updateProposal(db, stored.row, stale);
+    updateProposal(db, stored.row, rejected);
     appendSkillProposalEvent(db, event);
   }, store);
   return true;
