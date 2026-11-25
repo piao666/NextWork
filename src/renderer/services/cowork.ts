@@ -417,6 +417,7 @@ class CoworkService {
 
   private setCurrentSessionStreaming(sessionId: string, isStreaming: boolean, reason: string): void {
     if (!isStreaming) {
+      this.stopAssistantPresentations(sessionId, true);
       this.lastTurnEventAt.delete(sessionId);
     }
     const state = store.getState().cowork;
@@ -435,11 +436,39 @@ class CoworkService {
     return `${sessionId}:${messageId}`;
   }
 
+  private stopAssistantPresentations(sessionId: string, flush = false): void {
+    let stoppedCount = 0;
+    let bufferedChars = 0;
+    for (const [key, entry] of this.assistantPresentationStreams) {
+      if (entry.sessionId !== sessionId) continue;
+      stoppedCount += 1;
+      bufferedChars += Math.max(0, entry.targetContent.length - entry.typewriter.getVisibleText().length);
+      entry.typewriter.stop();
+      this.assistantPresentationStreams.delete(key);
+      if (flush) {
+        store.dispatch(updateMessageContent({
+          sessionId,
+          messageId: entry.messageId,
+          content: entry.targetContent,
+          metadata: { ...entry.metadata, isStreaming: false },
+        }));
+      }
+    }
+    if (stoppedCount > 0) {
+      this.logDiagnostic(
+        'debug',
+        `assistant presentation stopped: session=${sessionId}; messages=${stoppedCount}; bufferedChars=${bufferedChars}; flush=${flush}.`,
+      );
+    }
+  }
+
   private shouldSmoothAssistantContent(
     content: string,
     metadata?: Record<string, unknown>,
   ): boolean {
     return Array.from(content).length >= ASSISTANT_PRESENTATION_MIN_TOTAL_CHARS
+      && metadata?.isFinal !== true
+      && metadata?.isStreaming !== false
       && metadata?.isThinking !== true
       && metadata?.isCommentary !== true
       && metadata?.isError !== true;
@@ -491,19 +520,30 @@ class CoworkService {
   ): boolean {
     const key = this.assistantPresentationKey(sessionId, messageId);
     const activeEntry = this.assistantPresentationStreams.get(key);
+    const session = store.getState().cowork.currentSession;
+    const currentMessage = session?.id === sessionId
+      ? session.messages.find(message => message.id === messageId)
+      : undefined;
+    const mergedMetadata = { ...currentMessage?.metadata, ...activeEntry?.metadata, ...metadata };
+    if (
+      session?.id !== sessionId
+      || session.status !== CoworkSessionStatusValue.Running
+      || !this.shouldSmoothAssistantContent(content, mergedMetadata)
+      || (currentMessage && !content.startsWith(currentMessage.content))
+    ) {
+      activeEntry?.typewriter.stop();
+      this.assistantPresentationStreams.delete(key);
+      return false;
+    }
     if (activeEntry) {
       activeEntry.targetContent = content;
-      activeEntry.metadata = { ...activeEntry.metadata, ...metadata };
+      activeEntry.metadata = mergedMetadata;
       activeEntry.typewriter.push(content);
       return true;
     }
 
-    const currentMessage = store.getState().cowork.currentSession?.messages
-      .find(message => message.id === messageId);
     if (
       currentMessage?.type !== 'assistant'
-      || !this.shouldSmoothAssistantContent(content, { ...currentMessage.metadata, ...metadata })
-      || !content.startsWith(currentMessage.content)
       || Array.from(content.slice(currentMessage.content.length)).length < ASSISTANT_PRESENTATION_MIN_JUMP_CHARS
     ) {
       return false;
@@ -514,7 +554,7 @@ class CoworkService {
       messageId,
       currentMessage.content,
       content,
-      { ...currentMessage.metadata, ...metadata },
+      mergedMetadata,
     );
     return true;
   }
@@ -630,7 +670,15 @@ class CoworkService {
 
       // A new user turn means this session is actively running again
       // (especially important for IM-triggered turns that do not call continueSession from renderer).
-      if (message.type === 'user' || message.type === 'assistant' || message.type === 'tool_use' || message.type === 'tool_result') {
+      const sessionState = store.getState().cowork;
+      const session = sessionState.currentSession?.id === sessionId
+        ? sessionState.currentSession
+        : sessionState.sessions.find(session => session.id === sessionId);
+      if (message.type === 'user' || (
+        (message.type === 'assistant' || message.type === 'tool_use' || message.type === 'tool_result')
+        && message.metadata?.isFinal !== true
+        && (!session || session.status === CoworkSessionStatusValue.Running)
+      )) {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
         this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
       }
@@ -662,8 +710,24 @@ class CoworkService {
           return;
         }
       }
+      const currentSession = store.getState().cowork.currentSession;
+      const messageMetadata = message.type === 'assistant' && session && session.status !== CoworkSessionStatusValue.Running
+        ? { ...message.metadata, isStreaming: false }
+        : message.metadata;
       if (
         message.type === 'assistant'
+        && currentSession?.id === sessionId
+        && currentSession.messages.some(existing => existing.id === message.id)
+      ) {
+        if (!this.presentAssistantMessageUpdate(sessionId, message.id, message.content, messageMetadata)) {
+          store.dispatch(updateMessageContent({ sessionId, messageId: message.id, content: message.content, metadata: messageMetadata }));
+        }
+        return;
+      }
+      if (
+        message.type === 'assistant'
+        && currentSession?.id === sessionId
+        && currentSession.status === CoworkSessionStatusValue.Running
         && this.shouldSmoothAssistantContent(message.content, message.metadata)
       ) {
         const initialContent = Array.from(message.content).slice(0, 2).join('');
@@ -685,7 +749,7 @@ class CoworkService {
         );
         return;
       }
-      store.dispatch(addMessage({ sessionId, message, beforeMessageId }));
+      store.dispatch(addMessage({ sessionId, message: { ...message, metadata: messageMetadata }, beforeMessageId }));
     });
     this.streamListenerCleanups.push(messageCleanup);
 
@@ -712,8 +776,11 @@ class CoworkService {
           `[CoworkFirstResponseTiming] first assistant content chunk for session ${sessionId} (content.length=${content.length}${deltaMs !== null ? `, sendToFirstChunkMs=${deltaMs}ms` : ''})`,
         );
       }
-      const session = store.getState().cowork.sessions.find(s => s.id === sessionId);
-      if (metadata?.isFinal !== true && session?.status !== 'completed') {
+      const state = store.getState().cowork;
+      const session = state.currentSession?.id === sessionId
+        ? state.currentSession
+        : state.sessions.find(session => session.id === sessionId);
+      if (metadata?.isFinal !== true && (!session || session.status === CoworkSessionStatusValue.Running)) {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
         this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
       }
@@ -723,8 +790,11 @@ class CoworkService {
           `received final message metadata for session ${sessionId}, message ${messageId}, model ${metadata.model}`,
         );
       }
-      if (!this.presentAssistantMessageUpdate(sessionId, messageId, content, metadata)) {
-        store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata }));
+      const presentationMetadata = session && session.status !== CoworkSessionStatusValue.Running
+        ? { ...metadata, isStreaming: false }
+        : metadata;
+      if (!this.presentAssistantMessageUpdate(sessionId, messageId, content, presentationMetadata)) {
+        store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata: presentationMetadata }));
       }
     });
     this.streamListenerCleanups.push(messageUpdateCleanup);
@@ -751,11 +821,11 @@ class CoworkService {
           `received session status transition: session=${sessionId}; ${previousStatus ?? 'unknown'} -> ${status}.`,
         );
       }
+      this.setCurrentSessionStreaming(sessionId, status === CoworkSessionStatusValue.Running, `stream_status_${status}`);
       store.dispatch(updateSessionStatus({ sessionId, status }));
       if (typeof inputLocked === 'boolean') {
         store.dispatch(setSessionInputLocked({ sessionId, locked: inputLocked }));
       }
-      this.setCurrentSessionStreaming(sessionId, status === 'running', `stream_status_${status}`);
       if (status === CoworkSessionStatusValue.Running) {
         this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
       } else if (status === CoworkSessionStatusValue.Completed) {
@@ -852,8 +922,8 @@ class CoworkService {
         stage: CoworkActivityStage.Completed,
         timestamp: Date.now(),
       }));
-      store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
+      store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
       this.scheduleFinalContextUsageRefresh(sessionId, true);
       this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
     });
@@ -983,8 +1053,8 @@ class CoworkService {
       stage: CoworkActivityStage.Failed,
       timestamp: Date.now(),
     }));
-    store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
     this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
+    store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
     this.queuedFollowUpCoordinator.handleSessionError(sessionId);
     if (options?.skipMessage === true) {
       return;
@@ -2729,6 +2799,7 @@ class CoworkService {
             }
           }
         }
+        this.stopAssistantPresentations(sessionId);
         store.dispatch(setCurrentSession(session));
         this.setCurrentSessionStreaming(sessionId, session.status === 'running', 'load_session_completed');
         void this.loadSessionMessageRailIndex(sessionId);
@@ -2892,6 +2963,7 @@ class CoworkService {
 
     const result = await cowork.getSessionMessages({ sessionId, limit: boundedPageSize, offset });
     if (result.success && result.messages && result.messages.length > 0) {
+      this.stopAssistantPresentations(sessionId);
       store.dispatch(setMessageWindow({
         sessionId,
         messages: result.messages,
@@ -3025,6 +3097,7 @@ class CoworkService {
       if (result.success && result.session) {
         const currentSessionId = store.getState().cowork.currentSessionId;
         if (currentSessionId === sessionId) {
+          this.stopAssistantPresentations(sessionId);
           store.dispatch(setCurrentSession(result.session));
           this.setCurrentSessionStreaming(sessionId, result.session.status === 'running', 'patch_session_completed');
           void this.refreshContextUsage(sessionId, { notifyCompaction: false });
