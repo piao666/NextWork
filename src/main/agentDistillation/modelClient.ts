@@ -12,7 +12,7 @@ import { resolveDistillationModel } from './modelSelection';
 import { modelRequestMaximumOutputTokens, modelRequestThinking, modelRequestTimeoutMs } from './requestPolicy';
 
 export function createDistillationModelClient(onModel: (model: string) => void): GenerateText {
-  return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens }) => {
+  return async ({ system, input, image, signal, expectedModel, selectedModel, extractionKey, stage, maxOutputTokens, enableThinking, reasoningEffort, timeoutMs: requestedTimeoutMs, outputTokenCeiling }) => {
     checkCancelled(signal);
     const resolution = resolveDistillationModel(selectedModel || expectedModel);
     const config = resolution.config;
@@ -27,7 +27,7 @@ export function createDistillationModelClient(onModel: (model: string) => void):
     const configuredContextWindow = resolution.providerMetadata?.contextWindow;
     const contextLimit = Number.isFinite(configuredContextWindow) && configuredContextWindow >= 1 ? Math.floor(configuredContextWindow) : 32000;
     const modelMaximumOutputTokens = modelRequestMaximumOutputTokens(resolution.providerMetadata?.providerName, config.model,
-      config.apiType, resolution.providerMetadata?.maxTokens);
+      config.apiType, resolution.providerMetadata?.maxTokens, { enableThinking: enableThinking === true, outputTokenCeiling });
     const maximumOutputTokens = Math.min(modelMaximumOutputTokens, contextLimit - system.length - input.length - 1024);
     if (maximumOutputTokens < 1) throw new DistillationError(DistillationErrorCode.TooLarge,
       'Model context budget exhausted: contextWindow=' + contextLimit + ', systemCharacters=' + system.length + ', inputCharacters=' + input.length);
@@ -57,13 +57,13 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       generationConfig: { maxOutputTokens: maxTokens },
     } : {
       model: config.model, stream: false,
-      ...modelRequestThinking(resolution.providerMetadata?.providerName, config.model, config.apiType),
+      ...modelRequestThinking(resolution.providerMetadata?.providerName, config.model, config.apiType, enableThinking === true, reasoningEffort),
       max_tokens: maxTokens,
       ...(anthropic ? { system, messages: [{ role: 'user', content: textContent }] }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: textContent }] }),
     };
     onModel(modelRef);
-    const timeoutMs = modelRequestTimeoutMs(extractionKey, stage);
+    const timeoutMs = requestedTimeoutMs ?? modelRequestTimeoutMs(extractionKey, stage);
     const timeout = AbortSignal.timeout(timeoutMs);
     try {
       const response = await net.fetch(endpoint, {

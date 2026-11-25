@@ -8,6 +8,7 @@
  * arrive here already partially stripped (e.g. Feishu messages may be just a bare path).
  */
 
+import { stripCronCurrentConversationBlock } from '../../common/cronCurrentConversation';
 import { stripCronRecentRunHistoryBlock } from '../../common/cronRecentRunHistory';
 import { stripCronWorkspaceMemoryBlock } from '../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
@@ -162,12 +163,22 @@ export function parseUserMessageForDisplay(
   // The Chinese weekday anchor table (added 2026-11-10 to fix qwen misreading the
   // weekday) sits right after the Current-time lines; the strip list missed it and
   // 30 lines of date/weekday table leaked into the user bubble (2026-11-11 report).
+  // The recent conversation excerpt the engine prepends for sessionTarget:"current"
+  // jobs (see cronCurrentConversation.ts) is agent-facing input too — 2026-11-07 it
+  // was stripped in the scheduledTasks run view (stripCronMetadataPrefix) but this
+  // bubble chain never got it, so the excerpt showed up as an un-collapsed wall of
+  // "- Assistant: …" lines in the wake-up bubble (2026-11-17 report, ~1.5k chars vs
+  // a 70-char job body). Its anchor requires the block at the head of the text, so
+  // it must run right after the [cron:…] prefix is gone — same position as the
+  // run-view chain.
   result = stripCronRecentRunHistoryBlock(
     stripCronWorkspaceMemoryBlock(
       stripCronUnattendedPreamble(
         stripCronWeekdayAnchorBlock(
-          result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
-        ),
+          stripCronCurrentConversationBlock(
+            result.replace(CRON_PROMPT_PREFIX_RE, ''),
+          ),
+        ).replace(CRON_TIME_CONTEXT_LINES_RE, ''),
       ),
     ),
   );

@@ -6,6 +6,8 @@ import { TaskDisplayStatus, taskDisplayStatusLabelKey } from './utils';
 const chipClasses: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]:
     'bg-blue-500/10 text-blue-600 dark:text-blue-400',
+  [TaskDisplayStatus.Queued]:
+    'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
   [TaskDisplayStatus.Paused]:
     'bg-surface-raised text-secondary',
   [TaskDisplayStatus.Success]:
@@ -20,6 +22,7 @@ const chipClasses: Record<TaskDisplayStatus, string> = {
 
 const dotClasses: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'bg-blue-500',
+  [TaskDisplayStatus.Queued]: 'bg-indigo-500',
   [TaskDisplayStatus.Paused]: 'bg-gray-400 dark:bg-gray-500',
   [TaskDisplayStatus.Success]: 'bg-green-500',
   [TaskDisplayStatus.Error]: 'bg-red-500',

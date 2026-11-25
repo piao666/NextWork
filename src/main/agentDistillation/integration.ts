@@ -8,9 +8,11 @@ import {
 type ProfileSaveInput,
 } from '../../shared/agentDistillation/contracts';
 import type { MaterialInspectionInput } from '../../shared/agentDistillation/materialPreflight';
+import { SkillReuseMode } from '../../shared/agentDistillation/skillReuse';
 import type { AgentManager } from '../agentManager';
 import type { BindCreatedAgent } from '../im/agentCreationBindings';
 import { scanSkillSecurity } from '../libs/skillSecurity/skillSecurityScanner';
+import { readSkillMarkdownForApp } from '../skills/skillCrypto';
 import type { SkillManager } from '../skills/skillManager';
 import { validateArtifacts } from './artifacts';
 import { checkCancelled, DistillationError, errorCode } from './errors';
@@ -25,6 +27,9 @@ import { loadDistillationPrompts } from './prompts';
 import { publishDistillation } from './publication';
 import { writeProfileText } from './safeFiles';
 import { DistillationService } from './service';
+import type { ReusableSkill } from './skillReuse/catalog';
+import { readReusableLibrary } from './skillReuse/library';
+import { prepareSkillReuse, revalidateSkillReuse } from './skillReuse/service';
 import { DistillationStore } from './store';
 import { copySkillAssets } from './v13/assets';
 import { scanDistilledProfile } from './v13/security';
@@ -40,13 +45,16 @@ interface IntegrationDependencies {
   defaultModel: () => string;
   sync: () => Promise<{ success: boolean }>;
   transaction: (operation: () => void) => void;
-  refreshWorkingDirectory?: (agentId: string) => void;
   bindIM?: BindCreatedAgent;
 }
 
 export function registerDistillationHandlers(deps: IntegrationDependencies): void {
   const root = path.join(app.getPath('userData'), 'distillation');
   const store = new DistillationStore(deps.db);
+  const loadReusableSkills = async (signal: AbortSignal, ids?: string[]) => {
+    const definitions = deps.skills.getSkillCatalogDefinitions().filter(entry => !ids || ids.includes(entry.skillKey));
+    return readReusableLibrary({ definitions, installed: deps.skills.listSkills(), read: readSkillMarkdownForApp, signal });
+  };
   const assertAgentExists = (agentId: string): void => {
     if (!deps.agents.getAgent(agentId)) throw new DistillationError(DistillationErrorCode.NotFound);
   };
@@ -75,6 +83,11 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
     modelLimits: selected => resolveDistillationModel(selected).providerMetadata,
     parse: (filePath, signal, selectedModel) => preflight.parse(filePath, signal, selectedModel),
     imageText: imageText(generate),
+    prepareSkills: (stored, signal, generateText) => prepareSkillReuse({ stored, signal, generate: generateText,
+      load: loadReusableSkills, save: () => store.save(stored), assertActive: () => {
+        checkCancelled(signal);
+        if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
+      } }),
     publish: async (stored, signal) => {
       checkCancelled(signal);
       if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
@@ -85,6 +98,16 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
       }
       const available = deps.skills.listSkills();
       if (stored.input.skillIds.some(id => !available.some(skill => (skill.id === id || skill.skillKey === id) && skill.enabled))) throw new DistillationError(DistillationErrorCode.Conflict);
+      const verifyReuse = async () => {
+        if (!stored.skillReuse) return;
+        const ids = stored.skillReuse.report.matches.filter(match => match.mode === SkillReuseMode.Reuse).map(match => match.id);
+        const skills: ReusableSkill[] = ids.length ? (await loadReusableSkills(signal, ids)).skills : [];
+        checkCancelled(signal);
+        if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
+        revalidateSkillReuse(stored, skills);
+        store.save(stored);
+      };
+      await verifyReuse();
       for (const id of stored.input.collaboratorAgentIds) {
         assertAgentExists(id);
         if (!deps.agents.getAgent(id)?.enabled) throw new DistillationError(DistillationErrorCode.Conflict);
@@ -102,7 +125,7 @@ export function registerDistillationHandlers(deps: IntegrationDependencies): voi
       checkCancelled(signal);
       if (stored.owner !== deps.owner()) throw new DistillationError(DistillationErrorCode.AccountChanged);
       await publishDistillation(stored, signal, {
-        ...deps, profiles, store, skillRoot: deps.skills.getSkillsRoot(), sourceRoot: path.join(root, stored.job.id),
+        ...deps, profiles, store, verifyReuse, skillRoot: deps.skills.getSkillsRoot(), sourceRoot: path.join(root, stored.job.id),
       });
     },
   });

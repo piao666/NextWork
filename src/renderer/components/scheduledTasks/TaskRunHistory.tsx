@@ -18,7 +18,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, type ScheduledTaskErrorEvidence } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, isSlotOverlappedByManualRunError, type ScheduledTaskErrorEvidence } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -71,9 +71,28 @@ const deliveryStatusKeys: Record<string, string> = {
   'not-requested': 'scheduledTasksRunDeliveryNotRequested',
 };
 
+/**
+ * [2026-11-18 用户拍板] 投递失败不再是红色报错/裸「未投递」：钉钉/微信私聊
+ * 机器人登录态或发送凭证断了（如微信 context_token 过期）时，任务本体照常
+ * 跑、结果照常落在会话里（按普通定时任务对待），徽标只给**行动指引**——
+ * 告诉用户怎么恢复渠道，而不是让他以为任务坏了。渠道判不出来给通用文案。
+ */
+const deliveryReconnectKeys = (channel: string | null | undefined): string => {
+  const ch = (channel ?? '').toLowerCase();
+  if (ch.includes('weixin') || ch.includes('wechat')) {
+    // 微信 bot 协议：context_token 只随用户入站消息下发、约 2 小时过期，
+    // 主动刷新做不到——给机器人发条消息是唯一恢复路径。
+    return 'scheduledTasksRunDeliveryNotDeliveredWeixin';
+  }
+  if (ch.includes('dingtalk')) {
+    return 'scheduledTasksRunDeliveryNotDeliveredDingtalk';
+  }
+  return 'scheduledTasksRunDeliveryNotDeliveredGeneric';
+};
+
 const deliveryBadgeClass: Record<string, string> = {
   delivered: 'text-emerald-600',
-  'not-delivered': 'text-red-500',
+  'not-delivered': 'text-yellow-600 dark:text-yellow-400',
   unknown: 'text-yellow-600',
   'not-requested': 'text-secondary/60',
 };
@@ -302,27 +321,31 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     2026-11-05 二次口径：unknown（投递结果未知）也不渲染——
                     它出现的场景几乎都是 run 被重启/中断打断、没跑到投递环节，
                     错误行已有红字终态，黄标挂着只会被读成第二份报错
-                    （用户原话：不渲染这个状态）。delivered / not-delivered 照旧。 */}
-                {run.deliveryStatus &&
-                  (run.deliveryStatus === 'delivered' ||
-                    run.deliveryStatus === 'not-delivered') && (
+                    （用户原话：不渲染这个状态）。
+                    2026-11-18 三次口径（用户拍板）：not-delivered 不再是红色
+                    报错，改成黄色行动指引——渠道断了给恢复路径（微信=给机器
+                    人发条消息刷新凭证；钉钉=重新连接），任务本体成功、会话
+                    照常可看，按普通定时任务对待。delivered 绿徽标照旧。 */}
+                {(run.deliveryStatus === 'delivered' ||
+                  run.deliveryStatus === 'not-delivered') && (
                   <span
                     className={`shrink-0 text-xs ${
                       deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
                     }`}
                     title={
-                      // [1110] 任务降级为「仅通知失败」后，投递错误不再出现在
-                      // run.error（引擎 bestEffort：主体成功、错误只落
-                      // deliveryError）。「未投递」徽标是唯一线索，tooltip 得带上
-                      // 具体原因，否则用户只看到红字不知道为什么没送到。
+                      // [1110] 任务降级为「仅通知失败」后，投递错误只落
+                      // deliveryError。指引徽标是线索入口，tooltip 带上具体
+                      // 原因（引擎原文），否则用户只看到黄标不知道断在哪。
                       [run.deliveryChannel, run.deliveryError]
                         .filter(Boolean)
                         .join('\n') || undefined
                     }
                   >
                     {i18nService.t(
-                      deliveryStatusKeys[run.deliveryStatus] ??
-                        'scheduledTasksRunDeliveryUnknown',
+                      run.deliveryStatus === 'not-delivered'
+                        ? deliveryReconnectKeys(run.deliveryChannel)
+                        : (deliveryStatusKeys[run.deliveryStatus] ??
+                          'scheduledTasksRunDeliveryUnknown'),
                     )}
                   </span>
                 )}
@@ -343,8 +366,11 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 {/* 跳过的 run 行也带原因（2026-11-06 用户现场）：本地 provider
                     探活失败被引擎记成 skipped + run.error，行里只剩黄色「跳过」
                     徽标看不懂。同判据（isLocalProviderSkippedError）收窄，黄色
-                    文本与徽标同色系，不会被读成报错。 */}
-                {run.status === 'skipped' && run.error && isLocalProviderSkippedError(run.error) && (
+                    文本与徽标同色系，不会被读成报错。
+                    2026-11-19 产品第 2 条加入第二类：自动 slot 被同任务在飞手动
+                    轮盖住（时间相近已暂停执行），同样黄字说明。 */}
+                {run.status === 'skipped' && run.error
+                  && (isLocalProviderSkippedError(run.error) || isSlotOverlappedByManualRunError(run.error)) && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-yellow-600 dark:text-yellow-400"
                     title={formatScheduledTaskRunError(run.error, {

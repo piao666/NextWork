@@ -22,6 +22,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
+import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
 import type { OpenClawSessionPatch } from '../common/openclawSession';
@@ -31,7 +32,6 @@ import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
 } from '../scheduledTask/migrate';
-import { isUpstreamModelRejectionError } from '../scheduledTask/modelUnavailable';
 import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
@@ -76,6 +76,7 @@ import {
   type BrowserWebAccessConfig,
   normalizeBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
+import { CanvasIpc } from '../shared/canvas/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import { CommandPlatform } from '../shared/commandDispatcher/constants';
 import {
@@ -144,6 +145,8 @@ import {
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
 import { IMPairingIpc } from '../shared/im/pairing';
+import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
+import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -206,7 +209,7 @@ import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from 
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
-import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
+import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
@@ -214,7 +217,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
-import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkMessageMetadata, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { bindCreatedAgent } from './im/agentCreationBindings';
@@ -243,8 +246,10 @@ import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispa
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { registerDocClassifyHandlers } from './ipcHandlers/docClassify';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
+import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { registerKnowledgeAuditHandlers } from './ipcHandlers/knowledgeAudit';
+import { registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
@@ -292,33 +297,58 @@ import {
 import {
   isAutoFailoverEnabled,
   isAutoFailoverManualOnlyModel,
+  isMediumPoolGroup,
+  isMediumRouteAllowed,
+  isMediumRouteEnabled,
   isRetiredServerModelRef,
+  isSimpleRouteEnabled,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMediumTierModel,
   resolveNextAutoFailoverModel,
+  resolveSimpleBaselineModel,
   resolveStrongTierModel,
   resolveTierForModel,
 } from './libs/agentEngine/coworkAutoFailover';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
+  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
+  type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
+import type { L2FailureReason, ValidComplexity } from './libs/agentEngine/directCoworkClassifyContract';
 import {
-  isExplicitContinuationShaped,
+  type ClassificationRuleHit,
   isLongTaskShaped,
-  type L1Decision,
+  isShortAnaphoraShaped,
   matchClassificationRules,
 } from './libs/agentEngine/directCoworkClassifyRules';
+import { decideL3, L3_POLICY_VERSION } from './libs/agentEngine/directCoworkL3Rules';
+import {
+  decideLegacyTurnTier,
+  LEGACY_COMPUTE_MODES,
+  LEGACY_LIVE_MODES,
+  type LegacyTierDecision,
+  legacyViaForChannel,
+  resolveRoutingChainMode,
+} from './libs/agentEngine/directCoworkLegacyTier';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
+import {
+  buildTierLedgerFields,
+  decideTurnTier,
+  demoteSingleFactComplexity,
+  SINGLE_FACT_DEMOTE_RULE_ID,
+  tierSourceToLedgerVia,
+} from './libs/agentEngine/directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   describeModelDimensionScore,
@@ -327,15 +357,24 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import {
+  classifyDirectByLayaChain,
+  isL2ShadowRaceEnabled,
+  readL2LayaFallbackModel,
+  readL2LayaTimeoutMs,
+  resolveL2ChainMode,
+  settleShadowRaceTrace,
+} from './libs/agentEngine/layaTierChain';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   initRoutingLedger,
   readLastRoutingVerdictBySession,
+  resolveTierEffective,
+  type RoutingLedgerEntry,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
-import { decideTurnTier } from './libs/agentEngine/turnTierDecision';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -360,6 +399,7 @@ import {
   isBusinessApiOnCooldown,
   noteBusinessApiMeltdown,
 } from './libs/businessApiMeltdown';
+import { fetchCanvasDocumentHtml, readCanvasDocumentHtmlFromDisk } from './libs/canvasDocumentFetcher';
 import {
   clearServerModelMetadata,
   evaluateServerModelRunGate,
@@ -381,6 +421,7 @@ import {
   updateServerModelMetadata,
 } from './libs/claudeSettings';
 import { trackConfigSync } from './libs/configSyncGate';
+import { isMainApplicationDocument } from './libs/contentSecurityPolicy';
 import {
   clearCopilotTokenState,
   initCopilotTokenManager,
@@ -405,7 +446,6 @@ import {
   getElectronNodeRuntimePath,
   probeCoworkModelReadiness,
 } from './libs/coworkUtil';
-import { planCronModelFallback } from './libs/cronModelFallback';
 import {
   assertDataMigrationSqliteSnapshotMatchesLiveSync,
   buildDataMigrationBackupFileName,
@@ -437,6 +477,7 @@ import {
   syncEnterpriseConfig,
 } from './libs/enterpriseConfigSync';
 import {
+  createInlineHtmlPreviewSession,
   createOfficePreviewSession,
   createPreviewSession,
   destroyPreviewSession,
@@ -471,6 +512,7 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
+import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
@@ -494,7 +536,6 @@ import {
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
-import type { MemoryWriteRequest, MemoryWriteResponse } from './libs/mcpBridgeServer';
 import {
   markMcpUpgradeResetComplete,
   planMcpUpgradeReset,
@@ -503,7 +544,8 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
-import { MemoryWriteConflictError } from './libs/memoryFileAtomic';
+import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
+import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -529,7 +571,10 @@ import {
   OpenClawConfigImpactReason,
   removeImpactDecisionReasons,
 } from './libs/openclawConfigImpact';
-import { ConfigWorkloadState } from './libs/openclawConfigObservation';
+import {
+  ConfigWorkloadState,
+  shouldDeferHardCapForHealthyTurns,
+} from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -541,31 +586,27 @@ import {
   backupOpenClawConfig,
   getOpenClawGatewayRepairBusyError,
 } from './libs/openclawGatewayRepair';
+import { hasBundledOpenClawExtension } from './libs/openclawLocalExtensions';
 import {
   getCoworkParentSessionId,
   resolveCoworkSessionIdByOpenClawSessionKey,
 } from './libs/openclawLocalSessionResolver';
 import {
-  addMemoryEntry,
-  deleteMemoryEntry,
   ensureDefaultIdentity,
   getMainAgentWorkspacePath,
   migrateSqliteToMemoryMd,
   readBootstrapFile,
-  readMemoryEntries,
-  readMemoryFileRaw,
   resolveMemoryFilePath,
-  searchMemoryEntries,
-  updateMemoryEntry,
   writeBootstrapFile,
-  writeMemoryFileRaw,
 } from './libs/openclawMemoryFile';
-import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './libs/openclawSecretEnv';
+import {
+  collectReferencedEnvVarNames,
+  expandReferencedSecretEnvVarNames,
+  pickReferencedSecretEnvVars,
+} from './libs/openclawSecretEnv';
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
-  peekFreshOpenClawTokenProxyEndpointClosedError,
-  peekRecentOpenClawTokenProxyQuotaError,
   restartOpenClawTokenProxy,
   startOpenClawTokenProxy,
   stopOpenClawTokenProxy,
@@ -600,6 +641,7 @@ import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
 import { runStartupCacheWarmup } from './libs/startupCacheWarmup';
+import { reapStrayInstallDirectoryProcesses } from './libs/strayProcessReaper';
 import {
   applySystemProxyEnv,
   resolveSystemProxyUrlForTargets,
@@ -610,7 +652,13 @@ import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
 import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
+import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
+import {
+  getInstallDirectory,
+  isInsideInstallDirectory,
+  WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE,
+} from './libs/workingDirectoryGuard';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
 import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
@@ -638,6 +686,8 @@ import {
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
 import { isMediaGenerationTurn } from './mediaTurnModelRouting';
+import { MAIN_OFFICE_FORMATS } from './office/formats';
+import { OfficeEditing } from './office/officeEditing';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 import {
@@ -664,6 +714,7 @@ import { StartupProfiler } from './startupProfiler';
 import { SubagentMessageStore } from './subagentMessageStore';
 import { SubagentRunStore } from './subagentRunStore';
 import { createTray, destroyTray, updateTrayMenu, updateTrayReminder } from './trayManager';
+import { createWidgetRenderRuntime } from './widgetRenderRuntime';
 import {
   AppWindowStoreKey,
   MIN_APP_WINDOW_HEIGHT,
@@ -1830,6 +1881,51 @@ const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean =>
 };
 
 /**
+ * [2026-11-24] 模型可用性预检（CronJobService.isModelAllowedByEngine 的实现）：
+ * 给定模型 ref（`provider/model`），它是否仍在引擎 `agents.defaults.modelPolicy.allow`
+ * 白名单里 —— 那正是秒拒 cron run 的那道闸（判词 `automation model override '…'
+ * rejected by agents.defaults.modelPolicy.allow`，现场 job 5ae2d03a）。
+ *
+ * 保守口径（**宁可判不了，绝不误判 false**——误判 false 会把好模型永久留在 Auto）：
+ *   - true：白名单是显式非空的精确 ref 数组，且 ref 在其中（忽略首尾空白；
+ *     两侧都剥 `#profile` 后缀再比，与引擎 normalizeModelSelection 的宽容一致）；
+ *   - null：配置读不到 / manager 未起 / 白名单缺席或为空（引擎走 legacy
+ *     `agents.defaults.models` 派生路径，判不了）/ 数组里有任何含 `*` 的通配条目
+ *     （本函数不实现通配求值，交给引擎）；
+ *   - false：白名单可判且 ref 确定不在。
+ *
+ * 只读、同步、每次调用现读文件（成功恢复一跳才撞一次，频率 = 任务的调度周期，
+ * 不值得缓存）。注意本判据不含 `agents.entries.<agentId>` 的 per-agent 覆盖 ——
+ * job 挂自定义 agent 时调用方（restoreAutoFallbackModel）拿不到 agentId，此处
+ * 只看 defaults；引擎侧 resolveConfiguredModelPolicyAllow 是 agent 优先，但本
+ * App 创建的 cron job 均跑默认 agent（sessionKey `agent:main:cron:…`），口径一致。
+ */
+const openClawModelAllowedByEnginePolicy = (modelRef: string): boolean | null => {
+  const normalizedRef = modelRef.trim().split('#')[0]?.trim() ?? '';
+  if (!normalizedRef) return null;
+  try {
+    const configPath = getOpenClawEngineManager().getConfigPath();
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      agents?: {
+        defaults?: { modelPolicy?: { allow?: unknown } };
+      };
+    };
+    const allow = parsed.agents?.defaults?.modelPolicy?.allow;
+    if (!Array.isArray(allow) || allow.length === 0) return null; // 无显式白名单 = 判不了
+    const entries = allow.filter((entry): entry is string => typeof entry === 'string');
+    if (entries.length !== allow.length) return null; // 混入非字符串结构 = 判不了
+    if (entries.some(entry => entry.includes('*'))) return null; // 通配条目 = 判不了
+    const normalizedAllow = new Set(
+      entries.map(entry => entry.trim().split('#')[0]?.trim() ?? '').filter(Boolean),
+    );
+    return normalizedAllow.has(normalizedRef);
+  } catch (error) {
+    console.debug('[CronJobService] engine modelPolicy precheck failed; treating as undecidable.', error);
+    return null;
+  }
+};
+
+/**
  * 「配置最后一次**同步成功**」的时刻 —— 只服务于下面 openClawGatewayStartedBeforeConfigWrite。
  *
  * 为什么需要这个锚点（2026-09-28 实测。用户报「改完了感觉中间思考时间、正在准备请求要等
@@ -2466,6 +2562,7 @@ const isLinux = process.platform === 'linux';
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
 const DEV_SERVER_URL = process.env.ELECTRON_START_URL || 'http://localhost:5180';
+const PACKAGED_RENDERER_ENTRY_PATH = path.join(app.getAppPath(), 'dist', 'index.html');
 const shouldOpenDevTools =
   isDev && process.env.ELECTRON_OPEN_DEVTOOLS !== '0';
 const enableVerboseLogging =
@@ -2683,7 +2780,11 @@ let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let openClawStatusForwarderBound = false;
 let coworkRuntimeForwarderBound = false;
-let memoryMigrationDone = false;
+const memoryService = createMemoryService({
+  getStateDir: () => getOpenClawEngineManager().getStateDir(),
+  isEnabled: () => getCoworkStore().getConfig().memoryEnabled !== false,
+  authorize: request => authorizeDesktopMemoryWrite(getStore().getDatabase(), getCurrentOwnerAccountKey(), request),
+});
 let preventSleepBlockerId: number | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 
@@ -3275,6 +3376,58 @@ const sendCoworkStreamErrorEvent = (sessionId: string, errorMessage: string): vo
 };
 
 /**
+ * 起跑段（pre-engine）失败的就地自动重试 —— 2026-11-17 用户拍板（诊断包
+ * 870cb238，会话「生成一份关于保护环境的md」报障定案）。
+ *
+ * 现场形态：网关进程慢启动（测试机实测 5.5 分钟才 ready），turn 起跑段的 ws
+ * 客户端 90s 连接超时（`OpenClaw gateway client connect timeout after
+ * 90000ms.`）——请求**从未到达引擎**，runId 未生成，adapter 的 error 出口、
+ * maybeAutoRetryTurn 自愈预算（那只覆盖 chat.error / chat.final 之后的失败）
+ * 全都够不着。原链路直接 settleCoworkTurnFailure 判死会话：用户看到「发了
+ * 消息、没有任何返回」的空跑（错误条还被 hasNamedCause 吞掉，详见
+ * settleCoworkTurnFailure 里 2026-11-17 的注释）。
+ *
+ * 用户口径原话：「不能有空跑……空跑实在不行，当前重试，失败显示warning组件」
+ * —— 本函数就是「当前重试」那一半（失败弹 warning 由 settleCoworkTurnFailure
+ * 落 errorKey 那半接管）。判据刻意**只收 GatewayConnectTimeout 这一个 key**：
+ * 这是唯一实证「网关稍后必然 ready、重试必解」的形态（网关 17:30:01 running，
+ * 超时判死于 17:30:08——差 7 秒）；其余 pre-engine 失败（配置错、会话锁死）
+ * 原样重发大概率同败，白烧一轮。将来有新形态要收，先拿诊断包实证再加。
+ *
+ * 每会话一次的闸（preEngineRetryUsedSessionIds）防循环：重试轮又超时 → 不再
+ * 二次重试 → 走 settle。redrive 成功后把名额还回去（起跑成功即证明网关活了，
+ * 这条会话下次撞窗口仍值得救）。runtime Set，不落库 —— 与
+ * coworkTurnRecovery 的 totalSteps 同一取舍（进程重启清零，重启后不盲目续跑）。
+ */
+const preEngineRetryUsedSessionIds = new Set<string>();
+/** 重试前的退避 —— 给慢启动的网关留一点恢复余量；重发本身又有 90s 连接窗口兜。 */
+const PRE_ENGINE_RETRY_BACKOFF_MS = 5_000;
+
+const retryPreEngineFailureOnce = async (
+  sessionId: string,
+  rawError: unknown,
+  redrive: () => Promise<unknown>,
+): Promise<boolean> => {
+  const errorMessage = rawError instanceof Error ? rawError.message : String(rawError);
+  if (classifyErrorKey(errorMessage) !== CoworkErrorI18nKey.GatewayConnectTimeout) return false;
+  if (preEngineRetryUsedSessionIds.has(sessionId)) return false;
+  preEngineRetryUsedSessionIds.add(sessionId);
+  console.warn(
+    `[CoworkTurnRetry] pre-engine gateway connect timeout; redriving turn once. session=${sessionId}`,
+  );
+  await sleep(PRE_ENGINE_RETRY_BACKOFF_MS);
+  try {
+    await redrive();
+    // 起跑成功：名额还回（本轮成功不代表网关永远健康，下一轮撞窗口仍该救）。
+    preEngineRetryUsedSessionIds.delete(sessionId);
+    return true;
+  } catch (retryError) {
+    console.error('[CoworkTurnRetry] pre-engine redrive failed:', retryError);
+    return false;
+  }
+};
+
+/**
  * IPC 链路 runtime 调用（startSession / continueSession）reject 后的统一收尾
  * （2026-11-30 根治「标准报价不得低于8折」定案：三处 catch 原本是三份漂移实现，
  * startSession 与天气合成轮是贫瘠版 —— 只广播 `cowork:stream:error`，**不写库**。
@@ -3316,14 +3469,33 @@ const settleCoworkTurnFailure = (sessionId: string, rawError: unknown): void => 
       const duplicateError = coworkStore
         .getRecentSessionMessages(sessionId, 5)
         .some(message => message.type === 'system'
-          && message.content.trim() === errorMessage.trim());
+          // 比对 metadata.error（引擎/主进程原文）而不是 content —— 2026-11-17 起
+          // content 落的是中文译文（见下方 errorKey 分支），拿译文比对去重会失配，
+          // 同一次失败落两条。历史消息只有 content 时回落到它，判据兼容。
+          && (typeof message.metadata?.error === 'string'
+            ? message.metadata.error
+            : message.content
+          ).trim() === errorMessage.trim());
       if (duplicateError) return;
     }
+    // 2026-11-17（诊断包 870cb238，起跑段网关连接超时报障）：落库时归类出
+    // errorKey、正文落中文译文。此前这句原文（`OpenClaw gateway client connect
+    // timeout after 90000ms.`）谁都不认 → 渲染侧 hasNamedCause 全假 → 错误条
+    // （warning 组件）一次都不弹，用户看到「发了消息、没有任何返回」的空跑。
+    // 用户拍板口径：「要么成功，要么失败；失败显示 warning 组件」—— errorKey
+    // 落库后渲染侧第一步判据（key 压过文案）即命中。原始错误文本保留在
+    // metadata.error，供技术详情与日志回收。
+    const settledErrorKey = classifyErrorKey(errorMessage);
+    const settledDisplayMessage = settledErrorKey ? t(settledErrorKey) : errorMessage;
     coworkStore.updateSession(sessionId, { status: 'error' });
     const errorMsg = coworkStore.addMessage(sessionId, {
       type: 'system',
-      content: errorMessage,
-      metadata: { error: errorMessage, isError: true },
+      content: settledDisplayMessage,
+      metadata: {
+        error: errorMessage,
+        isError: true,
+        ...(settledErrorKey ? { errorKey: settledErrorKey } : {}),
+      },
     });
     BrowserWindow.getAllWindows().forEach(win => {
       if (win.isDestroyed()) return;
@@ -3484,8 +3656,9 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getAskUserCallbackUrl: () => getMcpRuntime().getAskUserCallbackUrl(),
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
       getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
-      getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
+      getWidgetRenderCallbackUrl: () => getMcpRuntime().getWidgetRenderCallbackUrl(),
       getMemoryWriteCallbackUrl: () => getMcpRuntime().getMemoryWriteCallbackUrl(),
+      getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
         const bridgeUrl = mcpRuntime.getBrowserCallbackUrl();
@@ -3512,6 +3685,17 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
           },
         );
       },
+      getOfficeMcpServers: () => {
+        const mcpRuntime = getMcpRuntime();
+        return officeEditing.mcpServers(
+          path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
+          {
+            electronNodeRuntimePath: getElectronNodeRuntimePath(),
+            bridgeSecret: mcpRuntime.getBridgeSecret(),
+            callbackUrl: id => mcpRuntime.getEditorCallbackUrl(id),
+          },
+        );
+      },
       getMcpBridgeSecret: () => getMcpRuntime().getBridgeSecret(),
       getAgents: () => getCoworkStore().listAgents(),
       getUserPlugins: () =>
@@ -3533,6 +3717,21 @@ let deferredRestartTimer: ReturnType<typeof setInterval> | null = null;
 let deferredRestartTimeout: ReturnType<typeof setTimeout> | null = null;
 const DEFERRED_RESTART_POLL_MS = 3_000;
 const DEFERRED_RESTART_MAX_WAIT_MS = 5 * 60_000; // 5 minutes hard cap
+/**
+ * 硬超时为健康轮顺延的窗口（2026-11-19 年轻轮修复引入，2026-11-24 扩展为
+ * 「年轻 ∪ 推进中」健康轮的可续期顺延，见 shouldDeferHardCapForHealthyTurns
+ * 的注释）。5 分钟 hard cap + 每轮 2 分钟顺延 × 上限轮数 = 有界总延迟，仍远
+ * 小于 1 小时看门狗。窗口内轮跑完时 3s 空闲轮询照常触发重启，不受影响。
+ */
+const DEFERRED_HARD_CAP_HEALTHY_DEFER_MS = 2 * 60_000;
+/**
+ * 健康轮顺延的可续期上限轮数：2 分钟一轮，最多续 5 轮 = hard cap 之上最多
+ * 再等 10 分钟。续期条件是「到点时全部活跃轮仍然健康（年轻或 90s 内有产出）」
+ * ——轮一旦停摆（hang），下一窗口边界立刻杀，防 hang 兜底语义不变。
+ */
+const DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS = 5;
+/** 本轮 deferred 调度周期内健康轮顺延已续的轮数。 */
+let deferredHardCapHealthyDeferralRounds = 0;
 
 const hasActiveGatewayWorkloads = (): boolean => {
   if (openClawRuntimeAdapter?.hasActiveSessions()) return true;
@@ -3818,13 +4017,13 @@ const reconcileChannelAccountsWithConfig = async (options: {
     return { satisfied: true, detail: 'rpc client unavailable' };
   }
 
-  let runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
-  try {
+  const readRuntimeAccounts = async (): Promise<Map<string, Array<Record<string, unknown>>>> => {
     const status = await client.request<{ channelAccounts?: Record<string, unknown> }>(
       'channels.status',
       // Mirror the imGatewayManager probe shape (params carry probe:false).
       { probe: false, timeoutMs: 2000 },
     );
+    const runtimeAccounts = new Map<string, Array<Record<string, unknown>>>();
     const channelAccounts = asChannelPlainRecord(status?.channelAccounts);
     if (channelAccounts) {
       for (const [channel, accountsValue] of Object.entries(channelAccounts)) {
@@ -3834,6 +4033,12 @@ const reconcileChannelAccountsWithConfig = async (options: {
         runtimeAccounts.set(channel, snapshots);
       }
     }
+    return runtimeAccounts;
+  };
+
+  let runtimeAccounts: Map<string, Array<Record<string, unknown>>>;
+  try {
+    runtimeAccounts = await readRuntimeAccounts();
   } catch (error) {
     console.warn('[ChannelReconcile] channels.status probe failed — keeping no-restart behavior:', error);
     return { satisfied: true, detail: 'channels.status unavailable' };
@@ -3850,12 +4055,28 @@ const reconcileChannelAccountsWithConfig = async (options: {
   }
 
   const failed: string[] = [];
+  // 2026-11-12 补丁（A 腿）：channels.start 不抛错 ≠ 账号起来了。引擎侧
+  // startChannel 在 linkState 探测不过（not-linked/unknown）或启动任务被静默跳过
+  // 时，RPC 照常 ack，只是 payload.started=false；此前只按「不抛错」判 satisfied，
+  // 把本该落地的硬重启掐掉了（1112 事故：16:11 对账 acked，钉钉账号实际从未
+  // startAccount，17:30 cron 投递全灭）。现在两级校验：
+  //   ① channels.start 响应必须 started===true；
+  //   ② 全部 start 后回读 channels.status，复核每个账号 running===true。
+  // 任何一级不过 → satisfied=false → 放行硬重启（fail-closed）。
+  const notRunning: string[] = [];
   for (const demand of down) {
     try {
-      await client.request('channels.start', {
-        channel: demand.channel,
-        accountId: demand.accountId,
-      });
+      const result = await client.request<{ started?: unknown }>(
+        'channels.start',
+        { channel: demand.channel, accountId: demand.accountId },
+      );
+      if (result?.started !== true) {
+        notRunning.push(`${demand.channel}/${demand.accountId}: started=${String(result?.started)}`);
+        console.warn(
+          `[ChannelReconcile] channels.start acked but started=${String(result?.started)} for ${demand.channel}/${demand.accountId}`,
+        );
+        continue;
+      }
       console.log(`[ChannelReconcile] channels.start acked: ${demand.channel}/${demand.accountId}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -3863,8 +4084,28 @@ const reconcileChannelAccountsWithConfig = async (options: {
       console.warn(`[ChannelReconcile] channels.start failed for ${demand.channel}/${demand.accountId}:`, error);
     }
   }
-  if (failed.length > 0) {
-    return { satisfied: false, detail: `channels.start failed — ${failed.join('; ')}` };
+  // ② 回读复核：start acked 只代表「启动请求被受理」；running 标志由引擎在账号
+  // 真实接管后写入，linkState unknown / 启动异常都会在此现形。
+  if (failed.length === 0 && notRunning.length === 0) {
+    try {
+      const recheckAccounts = await readRuntimeAccounts();
+      for (const demand of down) {
+        const snapshots = recheckAccounts.get(demand.channel) ?? [];
+        const snapshot = snapshots.find((entry) => entry.accountId === demand.accountId);
+        if (!snapshot || snapshot.running !== true) {
+          notRunning.push(`${demand.channel}/${demand.accountId}: running !== true after channels.start`);
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notRunning.push(`channels.status recheck failed: ${message}`);
+    }
+  }
+  if (failed.length > 0 || notRunning.length > 0) {
+    const parts: string[] = [];
+    if (failed.length > 0) parts.push(`channels.start failed — ${failed.join('; ')}`);
+    if (notRunning.length > 0) parts.push(`account not running — ${notRunning.join('; ')}`);
+    return { satisfied: false, detail: parts.join(' | ') };
   }
   return {
     satisfied: true,
@@ -3962,8 +4203,15 @@ let pendingSelfRestartReevaluation: PendingSelfRestartReevaluation | null = null
 const selfRestartSatisfiesSync = (
   options: SyncOpenClawConfigOptions,
   secretEnvVarsChanged: boolean,
+  // 2026-11-12 补丁（B 腿）：SKIP env 脱节只能靠换进程解决，进程内自重启
+  // （SIGUSR1，OPENCLAW_NO_RESPAWN）继承原 env、洗不掉 SKIP 标志——它满足不了
+  // 这类诉求，必须 requiresRespawn。
+  channelSkipEnvStale = false,
 ): boolean => {
   if (secretEnvVarsChanged) {
+    return false;
+  }
+  if (channelSkipEnvStale) {
     return false;
   }
   if (options.restartGatewayIfRunning === true) {
@@ -3987,6 +4235,9 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   console.log(
     `${gwDiagTs()} scheduleDeferredGatewayRestart: scheduling deferred restart, polling every ${DEFERRED_RESTART_POLL_MS}ms, max wait ${DEFERRED_RESTART_MAX_WAIT_MS}ms (reason: ${reason})`,
   );
+  // 新调度周期：硬超时的健康轮顺延轮数重新清零（可续期，有上限）。同一周期内
+  // 续满上限后的到点不再顺延，不会退化成死循环。
+  deferredHardCapHealthyDeferralRounds = 0;
   deferredRestartReason = reason;
   deferredRestartTimer = setInterval(() => {
     if (!hasActiveConfigRestartWorkloads()) {
@@ -3995,12 +4246,62 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   }, DEFERRED_RESTART_POLL_MS);
 
   // Hard timeout: restart anyway after max wait to avoid config drift.
+  // 2026-11-19 修复（诊断包 8b2fcae9 交叉，会话 c30b8502）：到点时若全部活跃
+  // 证据都是「起步窗口内、零输出」的年轻轮，先顺延——那年 16:12:01 被杀的轮
+  // 刚起跑 20 秒、第一个模型请求还没发出。2026-11-24 治本第二层（诊断包
+  // b8eab9f1 / accb3f5c）：顺延判定扩展为「年轻 ∪ 推进中」的健康轮且可续期
+  // ——那年被杀的流浪动物 PPT 轮 5m04s 龄、每几秒一次工具产出，只因超龄就
+  // 被杀。停摆（hang）轮和 IM / cron 在飞时保持原语义立刻杀（hang 兜底优先）。
   deferredRestartTimeout = setTimeout(() => {
+    void maybeExecuteOrDeferHardCap(reason);
+  }, DEFERRED_RESTART_MAX_WAIT_MS);
+};
+
+const maybeExecuteOrDeferHardCap = (reason: string) => {
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
+  }
+  if (
+    snapshot
+    && deferredHardCapHealthyDeferralRounds < DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS
+    && shouldDeferHardCapForHealthyTurns({
+      activeTurns: snapshot.activeTurns,
+      youngActiveTurns: snapshot.youngActiveTurns,
+      progressingActiveTurns: snapshot.progressingActiveTurns,
+      pendingTurnStartups: snapshot.pendingTurnStartups,
+      imActiveSessions: snapshot.im.activeSessions,
+      cronBusy,
+    })
+  ) {
+    deferredHardCapHealthyDeferralRounds += 1;
+    console.log(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
+      + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
+      + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
+      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+    );
+    // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
+    // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
+    deferredRestartTimeout = setTimeout(() => {
+      maybeExecuteOrDeferHardCap(reason);
+    }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
+    return;
+  }
+  if (deferredHardCapHealthyDeferralRounds > 0) {
+    console.warn(
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+    );
+  } else {
     console.warn(
       `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
     );
-    void executeDeferredGatewayRestart(reason);
-  }, DEFERRED_RESTART_MAX_WAIT_MS);
+  }
+  void executeDeferredGatewayRestart(reason);
 };
 
 // F4(重启死循环修复)：restart 后等待 last-good 落盘的时间窗。OpenClaw 网关完整启动
@@ -4070,11 +4371,18 @@ const _syncOpenClawConfigImpl = async (
   } catch (error) {
     console.warn('[OpenClawConfigSync] failed to inspect referenced secret env vars, comparing all secrets:', error);
   }
-  const effectiveNextSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(nextSecretEnvVars, referencedSecretEnvVarNames)
+  // nextclaw CLI 的 4 个变量不进占位符（设计取舍见 nextclawAgentCli.ts），单靠
+  // referenced 过滤会漏掉「空 token(登出态 fork) → 有值(重登)」的翻转，引擎不换
+  // 进程、CLI 读到空 token 报 exit 3（2026-11-16 现场）。并进强制比较集合后，
+  // 所有登录路径（OAuth exchange / 短信 auth_tokens 落库）的 sync 都能感知。
+  const expandedSecretEnvVarNames = referencedSecretEnvVarNames
+    ? expandReferencedSecretEnvVarNames(referencedSecretEnvVarNames)
+    : null;
+  const effectiveNextSecretEnvVars = expandedSecretEnvVarNames
+    ? pickReferencedSecretEnvVars(nextSecretEnvVars, expandedSecretEnvVarNames)
     : nextSecretEnvVars;
-  const effectivePrevSecretEnvVars = referencedSecretEnvVarNames
-    ? pickReferencedSecretEnvVars(prevSecretEnvVars, referencedSecretEnvVarNames)
+  const effectivePrevSecretEnvVars = expandedSecretEnvVarNames
+    ? pickReferencedSecretEnvVars(prevSecretEnvVars, expandedSecretEnvVarNames)
     : prevSecretEnvVars;
   const secretEnvVarsChanged = JSON.stringify(effectiveNextSecretEnvVars) !== JSON.stringify(effectivePrevSecretEnvVars);
   getOpenClawEngineManager().setSecretEnvVars(nextSecretEnvVars);
@@ -4102,7 +4410,7 @@ const _syncOpenClawConfigImpl = async (
     if (removed.length) console.log(`${D()}   removed: ${removed.join(', ')}`);
     if (modified.length) console.log(`${D()}   modified: ${modified.join(', ')}`);
   } else {
-    console.log(`${D()} secretEnvVars unchanged (${Object.keys(effectiveNextSecretEnvVars).length}/${Object.keys(nextSecretEnvVars).length} referenced keys)`);
+    console.log(`${D()} secretEnvVars unchanged (${Object.keys(effectiveNextSecretEnvVars).length}/${Object.keys(nextSecretEnvVars).length} compared keys)`);
   }
 
   // Force a hard restart when env/bindings changed, or when the caller explicitly
@@ -4113,15 +4421,23 @@ const _syncOpenClawConfigImpl = async (
     && options.expectedImpact === OpenClawConfigImpact.Restart;
   const syncRestartImpact =
     syncResult.restartImpact === OpenClawConfigImpact.Restart;
+  // 2026-11-12 补丁（B 腿）：登出态 spawn 的网关进程带着 OPENCLAW_SKIP_CHANNELS=1
+  // （enabledChannels=none）。重登后配置恢复了非 lazy 渠道账号，但 SKIP 标志烧在
+  // 进程 env 里：config.set 热送达 / SIGUSR1 进程内重启（OPENCLAW_NO_RESPAWN）都
+  // 洗不掉它，渠道账号永远起不来，cron 投递静默全灭（1112 事故：钉钉 17:30 轮
+  // run 成功、投递死在 clientId 缺失，运行历史仍显示成功）。SKIP env 脱节时唯一
+  // 可靠的恢复手段就是换进程重新 spawn（重建 env）。
+  const channelSkipEnvStale = getOpenClawEngineManager().gatewayChannelEnvStale();
   const needsHardRestart =
     secretEnvVarsChanged ||
     syncResult.bindingsChanged === true ||
     syncRestartImpact ||
     expectedRestartImpact ||
+    channelSkipEnvStale ||
     options.restartGatewayIfRunning === true;
 
   console.log(
-    `${D()} needsHardRestart=${needsHardRestart} (envChanged=${secretEnvVarsChanged} bindingsChanged=${!!syncResult.bindingsChanged} configChanged=${syncResult.changed} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} expectedRestart=${expectedRestartImpact} restartFlag=${!!options.restartGatewayIfRunning})`,
+    `${D()} needsHardRestart=${needsHardRestart} (envChanged=${secretEnvVarsChanged} bindingsChanged=${!!syncResult.bindingsChanged} configChanged=${syncResult.changed} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} expectedRestart=${expectedRestartImpact} channelSkipEnvStale=${channelSkipEnvStale} restartFlag=${!!options.restartGatewayIfRunning})`,
   );
 
   if (!needsHardRestart) {
@@ -4194,6 +4510,9 @@ const _syncOpenClawConfigImpl = async (
     if (syncResult.bindingsChanged === true) return false;
     if (syncRestartImpact) return false;
     if (expectedRestartImpact) return false;
+    // 2026-11-12 补丁（B 腿）：SKIP env 脱节属进程级过期，「进程启动读的就是这份
+    // 文件」不成立——文件内容它读了，但 env 决定的渠道启动行为是登出态的。
+    if (channelSkipEnvStale) return false;
     if (syncResult.changed) return false; // 本轮确有写入 → 交 F5 锚定门/F4 轮询正常处理
     if (!options.restartGatewayIfRunning) return false;
     const spawnedAt = manager.getGatewaySpawnedAt();
@@ -4229,10 +4548,14 @@ const _syncOpenClawConfigImpl = async (
   // reload applied），5 分钟硬超时仍穿透活跃守卫强杀了 2 条在跑的轮次（ab55d160）。
   // 注意 env 变化不进这里：secretEnvVarsChanged 是真实重启项（无法热应用），触发
   // needsHardRestart 的来源不是兜底意志；本探测只处理「重启需求全部来自兜底意志」。
+  // 2026-11-12 补丁（B 腿）：channelSkipEnvStale 同属真实重启项（进程 env 无法热
+  // 应用、热拉起也只救当下这一口气，后续 reload 仍会被 SKIP env 跳过渠道重启），
+  // 不进本探测。
   if (
     options.forceRestart
     && !syncResult.changed
     && !secretEnvVarsChanged
+    && !channelSkipEnvStale
     && syncResult.bindingsChanged !== true
     && !syncRestartImpact
     && !expectedRestartImpact
@@ -4301,7 +4624,7 @@ const _syncOpenClawConfigImpl = async (
     // Killing the gateway mid self-restart poisons its single-instance lock
     // (empty lock file → 30s of "gateway already running; lock timeout").
     // Park the demand; the gateway-ready callback re-evaluates it.
-    const requiresRespawn = !selfRestartSatisfiesSync(options, secretEnvVarsChanged);
+    const requiresRespawn = !selfRestartSatisfiesSync(options, secretEnvVarsChanged, channelSkipEnvStale);
     pendingSelfRestartReevaluation = {
       reasons: [...(pendingSelfRestartReevaluation?.reasons ?? []), options.reason],
       requiresRespawn: (pendingSelfRestartReevaluation?.requiresRespawn ?? false) || requiresRespawn,
@@ -4346,7 +4669,12 @@ const _syncOpenClawConfigImpl = async (
       `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
     );
     if (openClawRuntimeAdapter) {
-      openClawRuntimeAdapter.disconnectGatewayClient();
+      // turnErrorReason 必须含 "service restart" 字样（coworkErrorClassify:1108）
+      // 才能归到 coworkErrorServiceRestart。被杀轮的用户看到「AI 引擎正在重启，
+      // 请稍后重试。」而不是谎报的「连接中断」（2026-11-19 诊断包 8b2fcae9 定案）。
+      openClawRuntimeAdapter.disconnectGatewayClient({
+        turnErrorReason: 'OpenClaw gateway service restart (config update)',
+      });
     }
 
     recordGatewayConnectionEvent('intentional-stop', {
@@ -4846,6 +5174,12 @@ const bindCoworkRuntimeForwarder = (): void => {
   );
 
   runtime.on('sessionStatus', (sessionId: string, status: string, inputLocked?: boolean) => {
+    // completed → running 回摆（2026-11-13 cron 空产出补跑实测）：那条会话先前
+    // 挂着的「已完成」桌面通知已不成立，按会话撤销（用户手动在同一会话续跑
+    // 也走这里，语义同样成立——旧完成事实被新运行取代）。
+    if (status === 'running') {
+      getDesktopNotificationManager().handleSessionResumed(sessionId);
+    }
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
@@ -5037,6 +5371,30 @@ const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
   return models.length ? new Set(models.map(model => model.modelId)) : null;
 };
 
+// ─────────────────────────────────────────────────────────────────────────
+// Medium 轮主力池（2026-11-16 自 model_router 移植）：group=2 主力 ∪ group=1
+// 极速。为什么并上 group=1：平台 group=2 只有 4 个模型，glm-5.1 在 8/9 维度
+// 池内最高——「按类别」退化成恒选；极速档里的 deepseek-v4-flash-0731
+// （reasoning 79.7 / knowledge 61.2 / math 80.0）纳入后三维度才分化。
+// 为什么排除 group=3：顶级留给 complex 轮的 strong 链（升档语义）。
+// 实时数据源：与 getAutoFailoverAvailableModelIds 同一次快照，两个视图永不
+// 打架。池空（平台没配 group）→ 空数组，medium 不换模型。
+// ─────────────────────────────────────────────────────────────────────────
+let mediumPoolLogged = false;
+
+const getMediumPoolModelIds = (): readonly string[] => {
+  const pool = getAllServerModelMetadata()
+    .filter(model => isMediumPoolGroup(model.group))
+    .map(model => model.modelId);
+  // 诊断：medium 池是「平台 group 数据」与「medium 路由」之间的唯一接点，
+  // 池为空 = 平台没配 group（medium 不换模型，安全回退）。首次解析时打一行。
+  if (!mediumPoolLogged) {
+    mediumPoolLogged = true;
+    console.log(`[CoworkDirect] medium-pool resolved: ${pool.length} models (group=2|1)${pool.length ? ` → ${pool.join(', ')}` : ' — medium route disabled (empty pool)'}`);
+  }
+  return pool;
+};
+
 // Live image-capable catalog for the auto vision route (2026-09-22: an auto
 // turn carrying images must run on a model that can actually see them, see
 // resolveVisionCapableModel). Derived from the SAME metadata call as the
@@ -5072,12 +5430,19 @@ const getCoworkEngineRouter = () => {
         {
           normalizeModelRef: normalizeOpenClawModelRef,
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
+          // Medium 轮主力池（2026-11-16 自 model_router 移植）：与
+          // getAutoFailoverAvailableModelIds 同一次 getAllServerModelMetadata 快照。
+          getMediumPoolModelIds: () => getMediumPoolModelIds(),
           getVisionCapableModelIds: () => getVisionCapableModelIds(),
           // 【1112】cron 轮的消息模型标签取任务钉住的模型（payload.model），
           // 不取会话/agent 默认 —— 两者是两条不相干的取值链，混用会让同一轮先
           // 显示 agent 默认、再被 cron-history-reconcile 改成引擎真值。见
           // OpenClawRuntimeAdapterOptions.getCronJobModelRef。
           getCronJobModelRef: (jobId: string) => getCronJobService().getJobModelSync(jobId),
+          isWidgetRenderDelegated: () => (
+            Boolean(getMcpRuntime().getWidgetRenderCallbackUrl())
+            && hasBundledOpenClawExtension('nextwork-widget-renderer')
+          ),
           onGatewayClientReady: () => {
             const replay = trackConfigSync(openClawConfigApplyQueue.then(() => {
               const manager = getOpenClawEngineManager();
@@ -5116,6 +5481,14 @@ const getCoworkEngineRouter = () => {
             return () => (manager ??= new PluginManager(getCoworkStore())).listPluginIndexSync();
           })(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
+          // 2026-11-24 文字点名技能仲裁：prompt 里点名技能（键名/nameZh）的识别候选
+          // 集（见 namedSkillArbiter）。listSkills 含加密技能（元数据已解密读取，
+          // skillKey/nameZh 可用），点名匹配只碰名字不碰正文。
+          getNamedSkillCandidates: () => getSkillManager().listSkills().map(skill => ({
+            skillKey: skill.skillKey,
+            name: skill.name,
+            nameZh: skill.nameZh,
+          })),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
           // 11-12 技能静态加密:加密技能目录名(运行步骤 read 结果遮蔽判据;
@@ -5140,6 +5513,23 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
+            // 微信重扫码换绑后插件会删掉旧 bot 账号：新账号与同一 peer 的会话
+            // 接管旧会话，避免左侧同一个人多出一条「[微信] 私聊」。数据源与
+            // scheduledTask 的换绑对账同口径（引擎 state 目录 accounts.json）。
+            isWeixinAccountLive: (accountId: string) => {
+              try {
+                const stateDir = getOpenClawEngineManager().getStateDir();
+                const indexPath = path.join(stateDir, 'openclaw-weixin', 'accounts.json');
+                const parsedIndex: unknown = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+                if (!Array.isArray(parsedIndex)) return null;
+                const wanted = accountId.trim().toLowerCase();
+                return parsedIndex.some(
+                  id => typeof id === 'string' && id.trim().toLowerCase() === wanted,
+                );
+              } catch {
+                return null;
+              }
+            },
             // 切换 cron 投递渠道时旧会话被 reclaim 删除 —— 主进程发起的写入要
             // 自己推 `cowork:sessions:changed`（渲染侧列表唯一的刷新入口），
             // 否则侧边栏留着死条目、点进去 not found（2026-11-09 现场）。
@@ -5175,6 +5565,21 @@ const getCoworkEngineRouter = () => {
           ),
           scheduleDeferredRestart: scheduleDeferredGatewayRestart,
         });
+      });
+      // 2026-11-12 cron 空产出补跑注入：无人值守 run 静默完成（模型交白卷、引擎报
+      // 成功）时 adapter 调这里把 job 原样再跑一轮。与超时重试（BUG-004）同一个
+      // runJob 入口、同一语义：同模型补跑，不换模型（换模型链路已于 11-12 整体删除）。
+      openClawRuntimeAdapter.setCronEmptyRunRetryDelegate(async jobId => {
+        try {
+          await getCronJobService().runJob(jobId);
+          console.log(
+            `[CronRunStatus] re-ran job ${jobId} after a silent empty run (same model).`,
+          );
+          return true;
+        } catch (error) {
+          console.warn(`[CronRunStatus] empty-run re-run failed for job ${jobId}:`, error);
+          return false;
+        }
       });
     }
     coworkEngineRouter = new CoworkEngineRouter({
@@ -5247,7 +5652,38 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
 
 const getSkillManager = () => {
   if (!skillManager) {
-    skillManager = new SkillManager(getStore);
+    // 1118（自进化 S5）：市场更新融合回调——SkillManager 融合段（mergeMarketWithMarketPackage）
+    // 经这里调引擎网关 skills.proposals.mergeMarket。SkillManager 保持零引擎依赖可单测。
+    // 返回 null = 引擎/网关不可达（连不上/未就绪），SkillManager 侧按「引擎未就绪，无法融合」
+    // 报给用户（失败语义不含静默跳过）。
+    skillManager = new SkillManager(getStore, async (skillKey, marketContent) => {
+      try {
+        const adapter = openClawRuntimeAdapter;
+        if (!adapter) return null;
+        await adapter.connectGatewayIfNeeded();
+        const client = adapter.getGatewayClient();
+        if (!client) return null;
+        const result = await client.request<{
+          status: 'ok' | 'error';
+          mergedContent?: string;
+          error?: string;
+        }>(
+          'skills.proposals.mergeMarket',
+          { agentId: AgentId.Main, skillKey, marketContent },
+          { timeoutMs: 6 * 60_000 },
+        );
+        if (result.status === 'error') {
+          return { error: result.error ?? '技能融合失败' };
+        }
+        if (!result.mergedContent) {
+          return { error: '技能融合失败：引擎未返回融合结果' };
+        }
+        return { mergedContent: result.mergedContent };
+      } catch (error) {
+        console.warn('[SkillUpgrade][S5] mergeMarket gateway call failed:', error);
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+    });
   }
   return skillManager;
 };
@@ -5306,52 +5742,18 @@ const getMcpRuntime = (): McpRuntime => {
   return mcpRuntime;
 };
 
-/**
- * MEMORY.md 受控写入：agent 侧唯一允许的记忆写入通道。
- *
- * 为什么必须在主进程执行而不是插件侧：去重判据（阈值 0.94 + 「只差数字」
- * 否决 + 长度下限 16）只有这一份实现（`addMemoryEntry`）。插件收到
- * `memory_write` 后经 loopback 回调转到 `McpRuntime.setMemoryWriteHandler`，
- * 最终落到这里 —— 设置页、dreaming、agent 三条写入链路共用同一套语义门槛。
- *
- * `MemoryWriteConflictError` 单独标 `conflict`：文件在读写窗口内被别的写入方
- * 改动不是数据损坏，是「请重试」，模型据此重试而不是报一个看不懂的失败。
- */
-const handleMemoryWriteCallback = async (request: MemoryWriteRequest): Promise<MemoryWriteResponse> => {
-  try {
-    const filePath = resolveMemoryFilePath(
-      getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-    );
-    const entry = addMemoryEntry(filePath, request.text);
-    return {
-      success: true,
-      written: entry.duplicate !== true,
-      duplicate: entry.duplicate === true,
-      entry: {
-        id: entry.id,
-        text: entry.text,
-        ...(entry.section ? { section: entry.section } : {}),
-      },
-      ...(typeof entry.matchScore === 'number' ? { matchScore: entry.matchScore } : {}),
-    };
-  } catch (error) {
-    if (error instanceof MemoryWriteConflictError) {
-      return { success: false, conflict: true, error: error.message };
-    }
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : 'Failed to write memory entry',
-    };
-  }
-};
-
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
   runtime.setBrowserToolHandler(request => getAgentBrowserHost().handleToolRequest(request));
-  // 必须在 bridge 启动后挂：setter 既写字段也立即挂到已存在的 server 上，
-  // 与 bootstrap 里「startAskUserServer 早于 setter」的顺序兼容（见 setter 注释）。
-  runtime.setMemoryWriteHandler(handleMemoryWriteCallback);
+  for (const editor of officeEditing.editors) {
+    runtime.setEditorToolHandler(
+      editor.id,
+      editor.editorName,
+      request => officeEditing.callTool(editor.id, request.tool, request.args),
+    );
+  }
+  runtime.setMemoryWriteHandler(async request => memoryService.writeFromAgent(request));
 };
 
 /**
@@ -5512,45 +5914,6 @@ const getIMGatewayManager = () => {
   return imGatewayManager;
 };
 
-const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => {
-  const normalizedAgentId = agentId.trim() || AgentId.Main;
-  const resolvedCwd = resolveAgentDefaultWorkingDirectory(normalizedAgentId);
-  if (!resolvedCwd) {
-    return 0;
-  }
-
-  try {
-    const imStore = getIMGatewayManager().getIMStore();
-    const coworkStore = getCoworkStore();
-    let updatedCount = 0;
-
-    for (const mapping of imStore.listSessionMappings()) {
-      if ((mapping.agentId || AgentId.Main) !== normalizedAgentId) {
-        continue;
-      }
-
-      const session = coworkStore.getSession(mapping.coworkSessionId);
-      if (!session || session.cwd === resolvedCwd) {
-        continue;
-      }
-
-      coworkStore.updateSession(session.id, { cwd: resolvedCwd }, { touchUpdatedAt: false });
-      updatedCount += 1;
-    }
-
-    if (updatedCount > 0) {
-      console.debug(
-        `[ChannelSessionSync] refreshed ${updatedCount} IM session working directories for agent ${normalizedAgentId} to ${resolvedCwd}`,
-      );
-    }
-
-    openClawRuntimeAdapter?.clearChannelSessionCache();
-    return updatedCount;
-  } catch (error) {
-    console.warn('[ChannelSessionSync] failed to refresh IM session working directories:', error);
-    return 0;
-  }
-};
 
 type CoworkImageAttachmentMain = {
   name: string;
@@ -5687,6 +6050,51 @@ const getNotificationIconPath = (): string | null => {
 
 // 保存对主窗口的引用
 let mainWindow: BrowserWindow | null = null;
+const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
+const imageEditing = new ImageEditingService({
+  directory: path.join(app.getPath('userData'), 'image-editing'),
+  getMessage: (sessionId, messageId) => {
+    const metadata = getCoworkStore().getMessageMetadata(sessionId, messageId);
+    return metadata ? { type: 'user', metadata: metadata as Record<string, unknown> } : null;
+  },
+  saveMessageMetadata: (sessionId, messageId, metadata) => {
+    getCoworkStore().updateMessage(sessionId, messageId, { metadata: metadata as CoworkMessageMetadata });
+  },
+  getCwd: sessionId => getCoworkStore().getSession(sessionId)?.cwd,
+  get: key => getStore().get(key),
+  set: (key, value) => getStore().set(key, value),
+  changed: version => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(ImageEditingIpc.Changed, version);
+    }
+  },
+  publish: version => {
+    const content = `[${version.title}](${pathToFileURL(version.filePath).toString()})`;
+    let message: CoworkMessage = {
+      id: `image-edit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      type: 'system',
+      content,
+      timestamp: Date.now(),
+      metadata: {
+        toolResultDetails: {
+          assets: [{ type: 'image', filePath: version.filePath, localPath: version.filePath, filename: version.title }],
+        },
+      },
+    };
+    try {
+      message = getCoworkStore().addMessage(version.sessionId, {
+        type: 'system',
+        content,
+        metadata: message.metadata,
+      });
+    } catch {
+      // The source session may have been deleted while the editor was open.
+    }
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (!win.isDestroyed()) win.webContents.send('cowork:stream:message', { sessionId: version.sessionId, message });
+    });
+  },
+});
 let dataMigrationRestoreWindow: BrowserWindow | null = null;
 let desktopNotificationManager: DesktopNotificationManager | null = null;
 let ensureMainWindowForReason: ((reason: string) => BrowserWindow | null) | null = null;
@@ -5801,6 +6209,7 @@ interface MediaTaskTracker {
   sessionId: string;
   mediaType: 'image' | 'video';
   model: string;
+  imageEdit?: ImageEditRequest;
   backendKind?: 'lobster' | 'newapi-video';
   startedAt: number;
   pollCount: number;
@@ -6003,6 +6412,96 @@ const resolveDirectNewapiVideoSize = (params: Record<string, unknown>): string |
   return `${toEven(ratioWidth * scale)}x${toEven(ratioHeight * scale)}`;
 };
 
+/**
+ * 直连 NewAPI 的视频任务，产物 URL 该从哪儿取。
+ *
+ * 2026-11-12 现场（客户机包 b320488b，17 个 taskId **全部** `succeeded` / `100%`）：
+ * 磁盘上一支视频都没有，日志里连一条下载失败都没有 —— 因为这里的 `resultUrls` 是空的。
+ *
+ * 根因：网关 model-api-test 走的是 **OpenAI Sora 风格契约**（同 `docs/2026-10-26-视频时长
+ * 比例失效-根因与修法.md` 记的那套）。Sora 风格的 `GET /v1/videos/{id}` 响应里
+ * **没有 URL 字段**，产物要另外从 `GET /v1/videos/{id}/content` 拉二进制。客户端只认
+ * `metadata.url` / `output.url` / `url` 三个名字，全落空 → `assets = []` →
+ * `persistGeneratedVideos` 第一行 `videoAssets.length === 0` 直接返回空 →
+ * 成功了、界面显示成功、磁盘什么都没有、**一句告警都不打**。
+ *
+ * 实测（2026-11-17，本机 newapi 凭证直连）：
+ * - `GET /v1/videos/{真实id}` → `{"code":"task_not_exist",...}`（任务早已过期）
+ * - `GET /v1/videos/task_fake123/content` → `{"error":{"message":"Task not found",...}}`
+ *   —— 401（不带鉴权时）/ 404 `Task not found` 说明**路由存在**，只是任务没了。
+ *   乱写的 `/v1/zzzznonexistent` 回的是 `Invalid URL (GET ...)`，形状不同。
+ *
+ * 所以取产物的顺序是：**先认网关直接给的 URL，一个都没有才回落到 content 端点**。
+ * content 端点要 `Authorization: Bearer`，凭据走 asset 的 `requestHeaders` 带下去
+ * （图片那条链是带签名的公网 OSS 地址，不需要也不该带）。
+ *
+ * 只在 `status === 'succeeded'` 时回落到 content 端点：任务还没跑完时那个地址必然
+ * 404，把它当结果行展示给用户只是噪音（旧逻辑在 processing 时也确实什么都不显示）。
+ */
+const resolveDirectNewapiVideoResultAssets = (params: {
+  baseUrl: string;
+  apiKey: string;
+  taskId: string;
+  task: Record<string, unknown>;
+  status: string;
+}): RemoteGeneratedMediaAsset[] => {
+  const { baseUrl, apiKey, taskId, task, status } = params;
+  const providedUrls = [
+    ...(Array.isArray(task.resultUrls) ? task.resultUrls : []),
+  ].filter((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+
+  const singleUrl = pickFirstString(
+    (task.metadata as Record<string, unknown> | undefined)?.url,
+    (task.output as Record<string, unknown> | undefined)?.url,
+    task.url,
+  );
+  if (singleUrl) providedUrls.push(singleUrl);
+
+  if (providedUrls.length > 0) {
+    return providedUrls.map((url, outputIndex) => ({
+      type: 'video',
+      url,
+      outputIndex,
+      mimeType: resolveGeneratedMediaAssetMimeType('video', url),
+    }));
+  }
+
+  // `task.id` 在部分网关实现里是数字主键（不是任务 ID），所以调用方传进来的
+  // `taskId`（本来就是从任务响应里解出来的那个）优先。
+  const taskIdForContent = pickFirstString(taskId, task.id, task.taskId, task.upstreamTaskId);
+  if (status !== 'succeeded') {
+    return [];
+  }
+  if (!baseUrl || !apiKey || !taskIdForContent) {
+    console.warn('[MediaGeneration] direct NewAPI video succeeded but no result URL and the content endpoint cannot be built:', serializeForLog({
+      hasBaseUrl: Boolean(baseUrl),
+      hasApiKey: Boolean(apiKey),
+      hasTaskId: Boolean(taskIdForContent),
+      taskKeys: Object.keys(task),
+    }));
+    return [];
+  }
+
+  // 回落端点：Sora 风格契约下产物就在这上面。鉴权头随 asset 一起带下去。
+  return [{
+    type: 'video',
+    url: `${baseUrl}/videos/${encodeURIComponent(taskIdForContent)}/content`,
+    outputIndex: 0,
+    mimeType: 'video/mp4',
+    requestHeaders: { Authorization: `Bearer ${apiKey}` },
+  }];
+};
+
+/**
+ * 把资产里的 `requestHeaders` 抹掉再往外发。
+ *
+ * `details` / `toolResultDetails` 会原样进渲染进程、落进会话转录、还可能被打进
+ * 用户报障的诊断包。直连 NewAPI 的视频资产在这里面装的是 `Authorization: Bearer
+ * <newapi apiKey>` —— **必须**先脱敏，别让 key 顺着工具结果流出去。
+ */
+const redactMediaAssetHeaders = (assets: RemoteGeneratedMediaAsset[]): RemoteGeneratedMediaAsset[] =>
+  assets.map(({ requestHeaders: _requestHeaders, ...rest }) => rest);
+
 const pickFirstString = (...values: unknown[]): string | undefined => {
   for (const value of values) {
     if (typeof value === 'string' && value.trim()) return value.trim();
@@ -6126,7 +6625,7 @@ const fetchPlatformMediaModels = async (
         ...item,
         modelId,
         displayName,
-        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'LobsterAI',
+        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'NextWork',
         mediaType,
       };
     })
@@ -7454,6 +7953,9 @@ if (!gotTheLock) {
 
   ipcMain.handle('app:getVersion', () => app.getVersion());
   ipcMain.handle('app:getSystemLocale', () => app.getLocale());
+  // 工作目录护栏(2026-11-13 杜英含事故):渲染侧选目录后立即比对安装目录,
+  // 命中就地 toast 拦下,不依赖保存时的 IPC 报错。
+  ipcMain.handle('app:getInstallDirectory', () => getInstallDirectory());
   ipcMain.handle(AppIpcChannel.GetKeyfromAttribution, () => getKeyfromAttribution(getStore()));
 
   // Document reading IPC handler（登录相关文案/协议文档，供 DocumentModal 使用）
@@ -7789,6 +8291,24 @@ if (!gotTheLock) {
     getBaseUrl: getAppBackendBaseUrl,
   }));
 
+  // show_widget 出图委派：讲解文字仍由用户选的模型写，图交给固定出图模型
+  // （deepseek-v4.1-flash-1017，同一张图连续两次明确不满改 deepseek-v4-pro-0813，
+  // 失败回落本轮原模型）。规则见 libs/agentEngine/widgetRenderRouting.ts。
+  const widgetRenderService = createWidgetRenderRuntime({
+    getDatabase: () => getStore().getDatabase(),
+    getFallbackModel: (sessionId) => (
+      openClawRuntimeAdapter?.getActiveTurnModel(sessionId)
+      || resolveCoworkRunModelRef({ sessionId })
+      || null
+    ),
+    getSkillsRoots: () => [
+      getSkillManager().getSkillsRoot(),
+      path.join(app.getAppPath(), 'SKILLs'),
+      path.join(process.resourcesPath ?? '', 'SKILLs'),
+    ],
+  });
+  getMcpRuntime().setWidgetRenderHandler((request, signal) => widgetRenderService.handle(request, signal));
+
   const loadAvailableServerModels = async (options: {
     reason: string;
     awaitConfigSync?: boolean;
@@ -7911,298 +8431,7 @@ if (!gotTheLock) {
     return pendingServerModelPreflightRefresh;
   };
 
-  /**
-   * 定时任务兜底换模型时，按任务内容判档 —— 复用对话 auto 的同一条分类器
-   * （双模型 race）与 B4 合并表 decideTurnTier，口径与直连/引擎侧一致。
-   * Cron 轮没有会话台账，L1 层不参与（l1TierFloor 恒 null）。undecided
-   * （分类器失败 × 非长任务形态）映射回 null —— 「没判出来」交调用方按
-   * 原策略（planCronModelFallback 的同档优先链）处理，不是 default 的判决。
-   */
-  const resolveCronPromptTier = async (prompt: string): Promise<'strong' | 'default' | null> => {
-    const trimmed = prompt.trim();
-    if (!trimmed) return null;
-    try {
-      const race = await classifyDirectComplexityRace({
-        prompt: trimmed,
-        port: getOpenClawTokenProxyPort(),
-        model: resolveClassifyModel(),
-        extraBody: resolveClassifyExtraBody(),
-        timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
-          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-          : undefined,
-        availableModelIds: getAutoFailoverAvailableModelIds(),
-      });
-      // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决（L3 过渡口径，见
-      // openclawRuntimeAdapter 的 longTaskShapeHit 段）—— 2026-11-05 B4 起并入
-      // 合一表：行 3（L2 simple + L3 命中 → strong）/ 行 5（L2 null + L3 命中
-      // → strong，0913 §九）/ 行 6（null + 未命中 → undecided → 这里映射回
-      // null），与直连/引擎侧同一张表，行为与旧手写版逐字一致。
-      const decision = decideTurnTier({
-        classification: race.classification,
-        l1TierFloor: null,
-        l3Hit: isLongTaskShaped(trimmed),
-        status: race.classification ? 'valid' : 'failed',
-      });
-      return decision.tier === 'undecided' ? null : decision.tier;
-    } catch {
-      return null;
-    }
-  };
 
-  // 兜底换模型：定时任务因“模型不可用”失败时，把任务换到当前可用的模型上 ——
-  // 2026-09-24 用户要求：“哪怕模型报错也要给我走其他的模型进行兜底，参考对话的
-  // auto 模式按任务来切换模型”。旧实现在模型确实下架时直接放弃（模型还在就重跑
-  // 同一个），任务会每轮躺在同一个死模型上失败。
-  //
-  // 换完必须把新模型**写回任务**：定时任务由引擎按 schedule 自己触发，不写回的
-  // 话下一轮照样死在旧模型上，任务详情也会一直显示旧模型、用户以为没修好。
-  // 选模型的规矩见 libs/cronModelFallback.ts（同档优先 → 按任务内容判档 → 跨档）。
-  //
-  // `cronModelFallbackTried` 跨轮记忆已试过的模型（含任务原本那个）：没有它，
-  // 每轮兜底都会从链头重新挑同一个候选，遇到“目录说有、引擎照样拒”的模型会
-  // 无限打转。
-  const cronModelFallbackTried = new Map<string, string[]>();
-
-  const applyCronModelFallback = async (options: {
-    jobId: string;
-    /** 任务已取不到时（被删/改名）用的 ref，由调用方带上。 */
-    fallbackModelRef: string;
-    /** 失败钩子要先把服务端目录刷到最新再判；手动运行前渲染层已经刷过。 */
-    refreshCatalogFirst?: boolean;
-    /**
-     * 调用来源，只影响日志文案：`failure` = 任务已经因为模型不可用失败了一轮；
-     * `preflight` = 赶在下一轮运行之前主动检查（用户要的「执行之前就做两件事」）。
-     * 两者走同一套决议，区分开只是为了排查时能一眼看出是哪条路切的。
-     */
-    source?: 'failure' | 'preflight';
-    /**
-     * 这一轮失败是**上下文撑爆**（`Context overflow: prompt too large for the
-     * model.`），不是模型不可用（2026-10-15 加）。传给 planCronModelFallback 让它
-     * **跳过 retry-current**：撑爆窗口的是会话自己的历史，拿同一个模型重跑必然
-     * 撞回同一堵墙，只有换个 contextWindow 更大的候选才有救。
-     */
-    contextOverflow?: boolean;
-    /**
-     * **任何报错兜底**（2026-11-11 用户拍板：「只要任何报错就给我切换模型，重试」）：
-     * 来自 any-error 通道（cronJobService 里「其它钩子都不认领」的失败）时传 true ——
-     * planCronModelFallback 据此跳过 retry-current 直接换模型。语义与注释见
-     * planCronModelFallback 的 forceSwitch 参数。
-     */
-    forceModelSwitch?: boolean;
-  }): Promise<
-    | { action: 'keep' }
-    | { action: 'switched'; modelRef: string }
-    | { action: 'give-up'; reason: string }
-  > => {
-    if (options.refreshCatalogFirst) {
-      await refreshServerModelsForRunPreflight();
-    }
-    const service = getCronJobService();
-    const task = await service.getJob(options.jobId);
-    // 成功即清账（2026-11-11 随 any-error 通道一起加）：`cronModelFallbackTried` 记的
-    // 是「连续失败换过哪些模型」，任务一旦跑成一轮就翻篇。不清的话，一个偶尔失败
-    // 的任务会把整条候选链慢慢「吃穿」—— 每次失败换一个、tried 只增不减，最后
-    // chain-exhausted 永久 give-up，尽管每个模型单跑都好好的。挂在 preflight 这条
-    // 路上天然生效：每轮运行前都会过这里，上一轮成功 → lastStatus=success → 清零。
-    if (task?.state?.lastStatus === 'success') {
-      cronModelFallbackTried.delete(options.jobId);
-    }
-    const taskModelRef =
-      (task?.payload?.kind === 'agentTurn' ? task.payload.model?.trim() : '') ||
-      options.fallbackModelRef;
-    const plan = await planCronModelFallback({
-      currentModelRef: taskModelRef,
-      availableModelIds: getAutoFailoverAvailableModelIds(),
-      // 上一轮是**上游**（推理网关）明确拒了这个模型的 —— 那模型目录已经不可信：
-      // 目录（列表接口）里列着它，恰恰就是那一轮失败的原因，再判「它还在 → 重跑
-      // 一次」只会把同一个死模型继续喂下去。两种形态：①上游 404
-      // `Model not exist`（2026-10-12 glm-4.7 自旋 7 轮）；②上游 403 预扣费额度
-      // 失败但账上还有钱 —— 模型条目还在目录里、被关的只是这一档的可用性，可
-      // **余额是账户状态，刷新目录动不了它**，拿同一个贵模型重跑必然再回同一句
-      // 403（2026-10-12 客户机 g-5.5 实测：测试原话「你第一次咋没切换呢」）。
-      // 给这个信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
-      // isUpstreamModelRejectionError；allowlist 拒绝那种请求没出本机的不在此列。
-      //
-      // proxy 的证据一起传：引擎把 403 原文洗成 `LLM request failed.` 的那一轮
-      // （2026-10-13 客户机里「娱乐新闻」相邻两轮就跑出了两种出口），
-      // `task.state.lastError` 里判不出面别，只有它见过上游原文。
-      currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError, {
-        preDeductionShortOfBalance:
-          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
-        // 上游把这个模型的 endpoint 关了（2026-11-05 诊断包 058d3126）：模型条目
-        // 照样在目录里（列表接口与推理网关两条链路），被关的只是这一档的入口。
-        // 不传这条，本决议会判成 retry-current —— 刷新目录再拿同一个模型重跑，
-        // 必然再撞同一个 400（客户机 15:00/15:15/15:30 三轮实证）。判据见
-        // isUpstreamModelRejectionError 的 endpointClosed 分支。
-        endpointClosed: !!peekFreshOpenClawTokenProxyEndpointClosedError(),
-      }),
-      // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
-      // planCronModelFallback 里这个参数的注释。
-      currentModelFailedByContextOverflow: options.contextOverflow === true,
-      // 任何报错兜底：见 planCronModelFallback 的 forceSwitch 注释。
-      forceSwitch: options.forceModelSwitch === true,
-      triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
-      resolvePromptTier: () =>
-        resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
-    });
-
-    if (plan.action === 'retry-current') return { action: 'keep' };
-    if (plan.action === 'give-up') return { action: 'give-up', reason: plan.reason };
-    if (!task?.payload || task.payload.kind !== 'agentTurn') {
-      return { action: 'give-up', reason: 'no-agent-turn-payload' };
-    }
-
-    const tried = cronModelFallbackTried.get(options.jobId) ?? [];
-    cronModelFallbackTried.set(options.jobId, [
-      ...tried,
-      normalizeModelIdForFailover(taskModelRef),
-    ]);
-    // 写回候选链里挑出的那个**具体模型**，而不是清空 payload.model 去走 Auto。
-    // 2026-09-28 用户口径（原话）：「如果模型没报错按照模型的加载不要走 auto，
-    // 只有异常才走 auto」。0927 那句「改成 auto 模式，自己切换模型」的本意是
-    // 「自动换一个能用的模型」，而清空成 Auto 的实际执行结果是任务**长期停在
-    // Auto**：任务里再没有模型名，界面胶囊一直显示 "Auto"，用户看不出它到底在用
-    // 哪个模型，也没有任何机制把原模型找回来 —— GatewayPayload 只有 message /
-    // timeoutSeconds / model / thinking，压根没有可放「原模型」的字段，一旦清空
-    // 就永久丢失。写成具体模型后任务里始终是一个明确的名字，跑通与否一眼可查。
-    // 同一次改动也把「执行前的检查」接上了（见 handleCronRunPreflightModelCheck）：
-    // 模型还在目录里就什么都不做，不在就换成一个能用的，而不是先失败一轮。
-    // 目录整体为空或候选链耗尽时上面已 give-up —— 那种情况没有可换的模型，任务
-    // 照旧失败并如实报错，不假装成功。
-    await service.updateJob(options.jobId, {
-      payload: { ...task.payload, model: plan.modelRef },
-    });
-    // 模型换了，任务详情/列表要跟着变 —— 否则用户看到的还是那个死掉的模型。
-    service.refreshRenderers();
-    console.log(
-      `[CronJobService] ${options.source === 'preflight' ? 'run-preflight: ' : ''}` +
-        `job ${options.jobId} model "${taskModelRef}" unavailable → ` +
-        `switched the job to "${plan.modelRef}" (`
-        + `tier=${plan.tier}, by=${plan.decidedBy})`,
-    );
-    return { action: 'switched', modelRef: plan.modelRef };
-  };
-
-  const handleCronModelUnavailableFailure = async (options: {
-    jobId: string;
-    modelRef: string;
-    /**
-     * 见 CronJobServiceDeps.onModelUnavailableFailure：三种形态共用这条出口。
-     * `any-error`（2026-11-11 用户拍板「只要任何报错就给我切换模型，重试」）= 其它
-     * 钩子都不认领的失败 —— 走 forceModelSwitch，跳过 retry-current 直接换。
-     */
-    reason?: 'model-unavailable' | 'context-overflow' | 'any-error';
-  }): Promise<boolean> => {
-    const contextOverflow = options.reason === 'context-overflow';
-    const anyError = options.reason === 'any-error';
-    try {
-      const result = await applyCronModelFallback({
-        jobId: options.jobId,
-        fallbackModelRef: options.modelRef,
-        refreshCatalogFirst: true,
-        ...(contextOverflow ? { contextOverflow: true } : {}),
-        ...(anyError ? { forceModelSwitch: true } : {}),
-      });
-      if (result.action === 'give-up') {
-        console.warn(
-          `[CronJobService] model "${options.modelRef}" is unavailable and no fallback resolved ` +
-            `(${result.reason}); leaving job ${options.jobId} for manual model re-selection`,
-        );
-        return false;
-      }
-      const service = getCronJobService();
-      if (result.action === 'switched') {
-        // 这一轮是引擎按点自己触发的，用户没在现场：任务里的模型已经被改写，不主动
-        // 说一句，用户只会看到模型莫名其妙变了（2026-09-25 用户要求：「模型报错应该
-        // 提示当前模型报错，自动切换成了其他模型」）。手动运行那条路不走这里 —— 它
-        // 把 switchedTo 直接回给渲染层，渲染层自己弹 toast，在这里再推一次就成了两句。
-        service.notifyModelAutoSwitched({
-          jobId: options.jobId,
-          fromModel: options.modelRef,
-          toModel: result.modelRef,
-        });
-      }
-      await service.runJob(options.jobId);
-      console.log(
-        `[CronJobService] auto-retried job ${options.jobId} after model catalog refresh` +
-          (result.action === 'switched' ? ` (now on ${result.modelRef})` : ''),
-      );
-      return true;
-    } catch (error) {
-      console.warn(
-        `[CronJobService] model-unavailable auto retry failed for job ${options.jobId}:`,
-        error,
-      );
-      return false;
-    }
-  };
-
-  /**
-   * 服务端目录刷新的窗口：一批任务的 nextRunAtMs 常常挤在同一分钟里，逐个去刷
-   * 平台接口既没必要也容易被限流，窗口内复用上一次的快照即可（判据仍是同一份
-   * 内存快照，getAutoFailoverAvailableModelIds 读的就是它）。
-   */
-  const CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS = 60_000;
-  let lastCronPreflightCatalogRefreshAtMs = 0;
-
-  /**
-   * 执行前的模型可用性检查 —— 引擎按点触发的那一轮跑起来**之前**，先看任务钉的模型
-   * 还在不在服务端目录里（2026-09-27 用户要求，原话：「定时任务执行之前就做两件事：
-   * 1.模型是否存在可用，如果可以那么展示模型。2.不可用展示 auto」；0928 把兜底口径
-   * 定死：「如果模型没报错按照模型的加载不要走 auto，只有异常才走 auto」—— 所以兜底
-   * 的结果是换一个**具体可用的模型**，而不是把任务清成 Auto）。
-   *
-   * 为什么除了下面那条失败后的路，还要有这条执行前的：失败后那条得等任务真的拿死模型
-   * 跑一轮、失败一轮才动手，用户先看到一个失败的任务和一个错的模型名，一个调度周期
-   * （本例 5 分钟）白扔。检查落在下一轮运行前的窗口内（CronJobService 按 nextRunAtMs
-   * 判定），修完再跑：可用就是那个模型名，不可用就换成一个能用的具体模型 —— 两者都是
-   * 任务里真实存着的值，不靠展示层修饰。
-   *
-   * 与失败后那条共用同一套决议（applyCronModelFallback → planCronModelFallback），
-   * 于是三件事天然一致：模型还在目录里 → keep，什么都不做；不在 → 写回候选链挑出的
-   * 具体模型；目录没同步（no-catalog）或候选链耗尽 → give-up，什么都不做，留给下面
-   * 那条失败后的路接手。**这里不重跑任务** —— 这一轮的运行由引擎自己按点触发，本钩子
-   * 只负责把模型提前修好。
-   */
-  const handleCronRunPreflightModelCheck = async (options: {
-    jobId: string;
-    modelRef: string;
-  }): Promise<boolean> => {
-    try {
-      const now = Date.now();
-      const shouldRefreshCatalog =
-        now - lastCronPreflightCatalogRefreshAtMs >= CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS;
-      if (shouldRefreshCatalog) {
-        lastCronPreflightCatalogRefreshAtMs = now;
-      }
-      const result = await applyCronModelFallback({
-        jobId: options.jobId,
-        fallbackModelRef: options.modelRef,
-        refreshCatalogFirst: shouldRefreshCatalog,
-        source: 'preflight',
-      });
-      if (result.action !== 'switched') {
-        // keep = 模型还在目录里，任务照旧跑；give-up = 目录或候选链给不出替代，
-        // 也照旧跑（真失败了下一条路会接手）。两种都不打扰用户。
-        return false;
-      }
-      // 用户没主动改过任何东西，任务模型却变了：必须说一句，否则下轮用户只会发现
-      // 「我的模型怎么变了」。文案与失败后那条路同一份（「已自动切换到 ... 运行」），
-      // 不是报错提示 —— 报错提示的口径另见 CoworkPromptInput 里模型胶囊的注释。
-      getCronJobService().notifyModelAutoSwitched({
-        jobId: options.jobId,
-        fromModel: options.modelRef,
-        toModel: result.modelRef,
-      });
-      return true;
-    } catch (error) {
-      console.warn(
-        `[CronJobService] run-preflight model check failed for job ${options.jobId}:`,
-        error,
-      );
-      return false;
-    }
-  };
 
   const resolveCoworkRunModelRef = (options: {
     sessionId?: string;
@@ -8585,13 +8814,18 @@ if (!gotTheLock) {
       if (skinPreflight) return skinPreflight;
     }
 
-    // 2026-10-21：优先级现在是"调用方显式点名优先、selection 兜底"，规则本体与完整取证
-    // 见 mediaGenerationPolicy 的 `resolveEffectiveMediaModel`。此处原先是用 selection
-    // 无条件覆盖显式模型（`selectedModelSource='selection-override'`），把技能为中文文本
-    // 准确性特意选的 qwen-image-2.0-pro 顶成 seedream，8 页幻灯片中文全糊
-    // （客户机包 d3131d3d；同提示词 A/B 实测 qwen 逐字正确、seedream 整页错字）。
-    if (action === 'generate' && resolvedModelFromSelection && explicitModel && explicitModel !== resolvedModelFromSelection) {
-      console.log(`[MediaGeneration] honoring explicit model "${explicitModel}" over session selection "${resolvedModelFromSelection}" (selectionMode=${selection?.mode ?? 'none'}).`);
+    // 2026-11-17 用户拍板：**图片/视频模型只看用户手选，选了哪个走哪个。**
+    // 规则本体与完整取证见 mediaGenerationPolicy 的 `resolveEffectiveMediaModel`。
+    // 现场：手选 g-image-2 后说「再生成一个机器风格的」（省略"图片"二字）→
+    // 意图判据未命中 → 没注入「必须用 g-image-2」→ 模型从上一轮 tool_call 里
+    // 抄了 qwen-image-2.0-pro。旧规则「显式优先」让这个抄来的名字顶掉了手选，
+    // 界面标签显示 qwen，g-image-2 全程没生效。
+    // 现在的口径：selection 是用户的媒体模型选择，**优先于**调用方点名的模型名；
+    // 只有本会话没有任何媒体 selection 时，才回落到 args.model。
+    // （2026-10-21 那版翻转的背景是 nextppt 点名 qwen 保中文逐字准确，那份技能
+    //   需要特定模型时应由用户手选，详见 mediaGenerationPolicy 的注释。）
+    if (action === 'generate' && explicitModel && resolvedModelFromSelection && explicitModel !== resolvedModelFromSelection) {
+      console.log(`[MediaGeneration] using session selection "${resolvedModelFromSelection}" over caller-named model "${explicitModel}" (selectionMode=${selection?.mode ?? 'none'}).`);
     }
     console.log('[MediaGeneration] received tool request:', serializeForLog({
       tool,
@@ -8695,21 +8929,15 @@ if (!gotTheLock) {
             : typeof task.progress === 'string' && task.progress.trim()
               ? Number(task.progress)
               : undefined;
-          const resultUrl = pickFirstString(
-            (task.metadata as Record<string, unknown> | undefined)?.url,
-            (task.output as Record<string, unknown> | undefined)?.url,
-            task.url,
-          );
-          const resultUrls = resultUrl ? [resultUrl] : [];
+          const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
+          const resultUrls = assets.map(asset => asset.url);
           if (sessionId && TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
             pendingMediaTasks.delete(taskId);
           }
-          const assets = resultUrls.map(url => ({
-            type: 'video' as const,
-            url,
-            mimeType: resolveGeneratedMediaAssetMimeType('video', url),
-          }));
-          let detailsAssets: unknown[] = assets;
+          // `details` 会原样进渲染进程（emitMediaStatusPollUpdate / 工具结果），
+          // 而直连资产的 `requestHeaders` 里是 NewAPI 的 Bearer key —— 落盘失败
+          // 时 detailsAssets 会退回到这一份原始 assets，**必须**先抹掉再往外发。
+          let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
           if (status === 'succeeded' && sessionId) {
             const persistResult = await persistGeneratedVideos(sessionId, assets);
@@ -8787,7 +9015,12 @@ if (!gotTheLock) {
         let resultLines: string[];
         let detailsAssets: unknown[] = assets;
         if (status === 'succeeded' && statusMediaType === 'image' && sessionId) {
-          const persistResult = await persistGeneratedImages(sessionId, assets);
+          const persistResult = await persistGeneratedImages(
+            sessionId,
+            assets,
+            trackedTask?.imageEdit,
+            taskId,
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -8907,6 +9140,12 @@ if (!gotTheLock) {
       // 真正需要用户拍板的事（例如一个可用模型都没有）不再在这里拦，交给
       // mediaGenerationPolicy 的 gate 文案 + ask_user，文案里按"零个/唯一/多个"
       // 三种情形分别处理。
+      const refs = sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
+      const imageEditId = mediaType === MediaGenerationRequestType.Image
+        ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id
+        : undefined;
+      const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
+      let generationPrompt = prompt;
       let params: Record<string, unknown> = {};
       if (args.image) {
         const existing = (args.images as string[]) || [];
@@ -8956,7 +9195,6 @@ if (!gotTheLock) {
         }
       }
 
-      const refs = sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       params = applyMediaReferencesToGenerationParams({
         mediaType: mediaType === MediaGenerationRequestType.Video
           ? MediaGenerationRequestType.Video
@@ -8964,6 +9202,27 @@ if (!gotTheLock) {
         params,
         refs,
       });
+      if (imageEdit) {
+        const imageModels = await fetchPlatformMediaModels(MediaGenerationRequestType.Image) as Array<{
+          modelId?: string;
+          capabilities?: string;
+          parameterSpec?: Record<string, unknown>;
+          pricing?: Record<string, unknown>;
+        }>;
+        const modelCapability = imageModels.find(model => (
+          canonicalizeMediaModelId(model.modelId) === canonicalizeMediaModelId(selectedModel)
+        ));
+        if (!modelCapability) {
+          return {
+            content: [{ type: 'text', text: t('imageEditModelUnsupported') }],
+            isError: true,
+            details: { status: 'failed', warnings: ['IMAGE_EDIT_MODEL_UNSUPPORTED'] },
+          };
+        }
+        const editGeneration = imageEditing.generation(imageEdit, modelCapability, prompt);
+        generationPrompt = editGeneration.prompt;
+        params = editGeneration.params;
+      }
 
       // Convert local file paths to data URLs
       const MEDIA_MIME: Record<string, string> = {
@@ -9044,7 +9303,7 @@ if (!gotTheLock) {
             : 1;
         const directPayload: Record<string, unknown> = {
           model: selectedModel,
-          prompt,
+          prompt: generationPrompt,
           size: explicitSize,
           n: count,
         };
@@ -9059,8 +9318,8 @@ if (!gotTheLock) {
           requestUrl,
           mediaType,
           selectedModel,
-          promptLength: prompt.length,
-          promptPreview: prompt.slice(0, 120),
+          promptLength: generationPrompt.length,
+          promptPreview: generationPrompt.slice(0, 120),
           imageCount: images.length,
           size: explicitSize,
           n: count,
@@ -9113,7 +9372,12 @@ if (!gotTheLock) {
         let detailsAssets: unknown[] = assets;
         let resultLines = resultUrls.map((url, index) => `  - ![Generated image ${index + 1}](${url})`);
         if (sessionId) {
-          const persistResult = await persistGeneratedImages(sessionId, assets);
+          const persistResult = await persistGeneratedImages(
+            sessionId,
+            assets,
+            imageEdit,
+            request.context.toolCallId,
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -9299,7 +9563,7 @@ if (!gotTheLock) {
         type: mediaType === 'video'
           ? (happyHorse11Selection?.type ?? inferVideoGenerationType())
           : inferImageGenerationType(),
-        prompt,
+        prompt: generationPrompt,
         params,
       };
 
@@ -9313,8 +9577,8 @@ if (!gotTheLock) {
           modelSelectionReason: happyHorse11Selection.reason,
           inputImageCount: happyHorse11Selection.imageCount,
         } : {}),
-        promptLength: prompt.length,
-        promptPreview: prompt.slice(0, 120),
+        promptLength: generationPrompt.length,
+        promptPreview: generationPrompt.slice(0, 120),
         params: summarizeMediaGenerationParamsForLog(params),
       }));
       const resp = await fetchWithAuth(`${serverBaseUrl}${endpoint}`, {
@@ -9399,7 +9663,12 @@ if (!gotTheLock) {
       ];
 
       if (status === 'succeeded' && mediaType === 'image' && sessionId) {
-        const persistResult = await persistGeneratedImages(sessionId, assets);
+        const persistResult = await persistGeneratedImages(
+          sessionId,
+          assets,
+          imageEdit,
+          String(task.taskId),
+        );
         if (persistResult && persistResult.saved.length > 0) {
           detailsAssets = persistResult.saved;
           const fileLines = persistResult.saved.map(asset =>
@@ -9440,6 +9709,7 @@ if (!gotTheLock) {
             sessionId,
             mediaType,
             model: upstreamModel || outputModel,
+            ...(imageEdit ? { imageEdit } : {}),
             startedAt: Date.now(),
             pollCount: 0,
             timeoutMs,
@@ -9565,17 +9835,8 @@ if (!gotTheLock) {
           }
           if (TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
             tasksToRemove.push(taskId);
-            const resultUrl = pickFirstString(
-              (task.metadata as Record<string, unknown> | undefined)?.url,
-              (task.output as Record<string, unknown> | undefined)?.url,
-              task.url,
-            );
-            const resultUrls = resultUrl ? [resultUrl] : [];
-            const assets = resultUrls.map(url => ({
-              type: 'video' as const,
-              url,
-              mimeType: resolveGeneratedMediaAssetMimeType('video', url),
-            }));
+            const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
+            const resultUrls = assets.map(asset => asset.url);
             const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
@@ -9602,7 +9863,8 @@ if (!gotTheLock) {
               ].join('\n'), {
                 toolResultDetails: {
                   status: 'succeeded',
-                  assets,
+                  // 同上：`requestHeaders` 里是 NewAPI 的 Bearer key，别外发。
+                  assets: redactMediaAssetHeaders(assets),
                   taskId,
                   model: mediaModelIdForOutput(tracker.model),
                   mediaType: 'video',
@@ -9654,7 +9916,12 @@ if (!gotTheLock) {
             mimeType: resolveGeneratedMediaAssetMimeType(tracker.mediaType, url),
           }));
           if (status === 'succeeded' && tracker.mediaType === 'image') {
-            const persistResult = await persistGeneratedImages(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedImages(
+              tracker.sessionId,
+              assets,
+              tracker.imageEdit,
+              taskId,
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -9784,7 +10051,18 @@ if (!gotTheLock) {
   const persistGeneratedImages = async (
     sessionId: string,
     assets: RemoteGeneratedMediaAsset[],
+    edit?: ImageEditRequest,
+    taskId = '',
   ): Promise<PersistGeneratedImageAssetsResult | null> => {
+    const finalizeResult = async (
+      result: PersistGeneratedImageAssetsResult | null,
+    ): Promise<PersistGeneratedImageAssetsResult | null> => {
+      if (!result || !edit || result.saved.length === 0) return result;
+      return {
+        ...result,
+        saved: await imageEditing.finalize(edit, taskId, result.saved),
+      };
+    };
     const imageAssets = assets.filter(asset => asset.type === 'image' && asset.url.trim());
     if (imageAssets.length === 0) return null;
 
@@ -9806,12 +10084,14 @@ if (!gotTheLock) {
       return true;
     });
     if (pendingAssets.length === 0) {
-      return cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null;
+      return finalizeResult(cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null);
     }
 
     try {
       const result = await persistGeneratedImageAssets({
-        cwd,
+        cwd: edit && composesImageEditLocally(edit.operation)
+          ? await imageEditing.downloadDirectory(edit)
+          : cwd,
         assets: pendingAssets,
         fetchAsset: url => session.defaultSession.fetch(url),
       });
@@ -9821,13 +10101,13 @@ if (!gotTheLock) {
       for (const failed of result.failed) {
         console.warn('[MediaGeneration] failed to persist generated image:', serializeForLog({ sessionId, error: failed.error }));
       }
-      return {
+      return finalizeResult({
         saved: [...cachedAssets, ...result.saved],
         failed: result.failed,
-      };
+      });
     } catch (error) {
       console.warn('[MediaGeneration] failed to persist generated image assets:', error);
-      return cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null;
+      return finalizeResult(cachedAssets.length > 0 ? { saved: cachedAssets, failed: [] } : null);
     }
   };
 
@@ -9836,7 +10116,19 @@ if (!gotTheLock) {
     assets: RemoteGeneratedMediaAsset[],
   ): Promise<PersistGeneratedImageAssetsResult | null> => {
     const videoAssets = assets.filter(asset => asset.type === 'video' && asset.url.trim());
-    if (videoAssets.length === 0) return null;
+    if (videoAssets.length === 0) {
+      // 2026-11-12 现场：这条早退是**完全静默**的——网关回了 `succeeded`，
+      // 客户端一个 URL 都没解出来，于是「成功、界面显示成功、磁盘上什么都没有、
+      // 日志里零告警」。根因是直连 NewAPI 的产物挂在 `/videos/{id}/content` 上，
+      // 见 `resolveDirectNewapiVideoResultAssets`；这里补一句告警，让同类回归
+      // 下次能直接从日志认出来，而不是靠翻 messages.jsonl 数 `Results:` 行。
+      console.warn('[MediaGeneration] video persistence skipped because no video asset URL was resolved from the task result:', serializeForLog({
+        sessionId,
+        assetCount: assets.length,
+        assetTypes: assets.map(asset => asset.type),
+      }));
+      return null;
+    }
 
     const sessionForAssets = getCoworkStore().getSession(sessionId);
     const cwd = sessionForAssets?.cwd?.trim();
@@ -9885,7 +10177,10 @@ if (!gotTheLock) {
             const result = await persistGeneratedVideoAssets({
               cwd,
               assets: [asset],
-              fetchAsset: url => session.defaultSession.fetch(url),
+              // `requestHeaders` 是直连 NewAPI 的 `/videos/{id}/content` 端点要的
+              // `Authorization: Bearer`（见 `resolveDirectNewapiVideoResultAssets`）。
+              // 图片/平台分支的资产没有这个字段，传 undefined，行为不变。
+              fetchAsset: (url, init) => session.defaultSession.fetch(url, init),
             });
             const saved = result.saved[0] ?? null;
             if (saved) {
@@ -10050,18 +10345,17 @@ if (!gotTheLock) {
    * 引擎每次 resolve 时现取，清掉即生效、不必重启。nextclaw CLI 的 4 个变量
    * （accessToken / baseUrl / 两个 AES key）只被引擎内的脚本现读、不写进
    * openclaw.json 的 ${VAR} 占位符（见 nextclawAgentCli.ts 的设计说明），于是
-   * 它们只活在引擎进程 fork 那一刻的 env 快照里；而重启判据只比对「被占位符
-   * 引用到的」secret 变量（见 syncOpenClawConfig 的 needsHardRestart，日志原文
-   * 是 referenced keys），这 4 个不在其中 —— 换账号后没有任何机制会把它们刷进
-   * 已经在跑的引擎。
+   * 它们只活在引擎进程 fork 那一刻的 env 快照里。
    *
-   * 症状（客户机 2026-10-22）：换账号后 CLI 拿旧 token 打服务端 → exit 3 →
-   * 模型答「登录状态可能已过期，请重新登录」。但重登同样不重启引擎，照做还是
-   * 失败，只有重启客户端才生效 —— 界面上明明已登录，用户却陷在死循环里。更重的
-   * 一种是旧 token 尚未失效时，用上一个账号的身份与权限返回数据。
+   * 2026-11-16 治本之后这条钩子成了**第二道保险**：syncOpenClawConfig 的
+   * secretEnvVarsChanged 比较已通过 openclawSecretEnv 的
+   * ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 覆盖这 4 个变量，任何登录路径触发的
+   * sync（含短信登录的 auth-tokens-login）都能感知 token 翻转并硬重启。本钩子
+   * 的剩余价值是「不等 sync 排队、换账号立刻换进程」的即时性 —— 尤其覆盖
+   * auth:exchange（OAuth 门户通道）这条原本连 sync 都不一定立刻走的路。
    *
-   * 只在账号真的变了（含首次登录）时动手：同一账号的 token 轮换不该重启引擎
-   * —— 那正是规格 §6 用 env、不写占位符换来的好处，别在这里抵掉。
+   * 只在账号真的变了（含首次登录）时动手：同账号的登录有 env 比较那道闸
+   * 兜着（值没变就不重启），这里不做多余动作。
    *
    * 刻意走硬重启（restartGateway）而**不是** syncOpenClawConfig 那套「有活跃任务就
    * 推迟」：换账号那一刻旧凭证已经失效，还在跑的 turn 本来就是在用错身份；而延迟重
@@ -11700,12 +11994,7 @@ if (!gotTheLock) {
           : typeof task.progress === 'string' && task.progress.trim()
             ? Number(task.progress)
             : undefined;
-        const resultUrl = pickFirstString(
-          (task.metadata as Record<string, unknown> | undefined)?.url,
-          (task.output as Record<string, unknown> | undefined)?.url,
-          task.url,
-        );
-        const resultUrls = resultUrl ? [resultUrl] : [];
+        const resultUrls = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId: normalizedTaskId, task, status }).map(asset => asset.url);
         const resolvedModel = mediaModelIdForOutput(task.model, trackedTask?.model);
         const normalizedTask = {
           ...task,
@@ -11857,6 +12146,56 @@ if (!gotTheLock) {
     }
   });
 
+  // Canvas documents are protected by gateway capability auth. Browser iframes
+  // cannot attach an Authorization header, so the main process fetches the HTML
+  // with its gateway token and hands it to the renderer as a string.
+  ipcMain.handle(CanvasIpc.FetchDocumentHtml, async (_event, rawPath: unknown) => {
+    try {
+      const manager = getOpenClawEngineManager();
+      // 先读盘：引擎未就绪时 gateway 不可达，历史卡片也要能看。
+      const diskHtml = await readCanvasDocumentHtmlFromDisk(manager.getStateDir(), rawPath as string);
+      if (diskHtml != null) {
+        return { success: true, html: diskHtml };
+      }
+      const connection = manager.getGatewayConnectionInfo();
+      const token = manager.getGatewayToken();
+      if (!connection.port || !token) {
+        return { success: false, error: 'Gateway connection unavailable' };
+      }
+      return await fetchCanvasDocumentHtml(connection.port, token, rawPath as string);
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to fetch canvas document',
+      };
+    }
+  });
+
+  // srcdoc / blob: iframe 继承父页面 CSP（打包版无 unsafe-inline），widget 内联脚本全被拦。
+  // 交给本地预览服务以 http 文档托管：不继承父 CSP，也被 frame-src 放行。
+  // 会话按 sessionId 只读一次性托管，卡片卸载时释放。
+  ipcMain.handle(CanvasIpc.HostDocument, async (_event, html: unknown) => {
+    try {
+      if (typeof html !== 'string' || !html) {
+        return { success: false, error: 'Invalid canvas document html' };
+      }
+      const { sessionId, url } = await createInlineHtmlPreviewSession(html);
+      return { success: true, sessionId, url };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to host canvas document',
+      };
+    }
+  });
+
+  ipcMain.handle(CanvasIpc.ReleaseDocument, (_event, sessionId: unknown) => {
+    if (typeof sessionId === 'string' && /^[0-9a-f]{32}$/.test(sessionId)) {
+      destroyPreviewSession(sessionId);
+    }
+    return { success: true };
+  });
+
   ipcMain.handle(OpenClawEngineIpc.Install, async () => {
     try {
       const status = await bootstrapOpenClawEngine({
@@ -11995,7 +12334,7 @@ if (!gotTheLock) {
       console.error('[DataMigration] backup failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up LobsterAI data',
+        error: error instanceof Error ? error.message : 'Failed to back up NextWork data',
       };
     }
   });
@@ -12054,11 +12393,11 @@ if (!gotTheLock) {
         success,
         scheduledRestart: rendererReleased,
         rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import LobsterAI data backup',
+        error: success ? undefined : restoreResult?.error || 'Failed to import NextWork data backup',
       };
     } catch (error) {
       isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import LobsterAI data backup';
+      const message = error instanceof Error ? error.message : 'Failed to import NextWork data backup';
       console.error('[DataMigration] restore scheduling failed:', error);
       if (rendererReleased) {
         dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
@@ -12118,7 +12457,7 @@ if (!gotTheLock) {
       return { success: true, state: await action() };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
+      const message = error instanceof Error ? error.message : 'NextWork in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -12219,7 +12558,7 @@ if (!gotTheLock) {
           const host = getAgentBrowserHost();
           const currentState = host.getState();
           const currentTab = currentState.tabs.find(tab => tab.pageId === currentState.selectedPageId);
-          if (!currentTab) throw new Error('No LobsterAI browser page is open.');
+          if (!currentTab) throw new Error('No NextWork browser page is open.');
           const nextFactor = action === AgentBrowserHostMenuAction.ZoomOut
             ? currentTab.zoomFactor - AgentBrowserZoom.Step
             : action === AgentBrowserHostMenuAction.ZoomIn
@@ -12582,6 +12921,11 @@ if (!gotTheLock) {
             error: 'Please select a task folder before submitting.',
           };
         }
+        // 护栏(2026-11-13 杜英含事故):只拦用户显式传入的目录,默认目录来自
+        // agent/config 的写入口(已各自设闸),这里再拦会把存量用户卡死。
+        if (options.cwd?.trim() && isInsideInstallDirectory(options.cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const imageAttachmentValidation = validateCoworkImageAttachmentsForRuntime(options.imageAttachments);
         if (imageAttachmentValidation.ok === false) {
           return {
@@ -12689,7 +13033,7 @@ if (!gotTheLock) {
         coworkStoreInstance.addMessage(session.id, {
           type: 'user',
           content: prompt,
-          metadata: messageMetadata,
+          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences) },
         });
 
         // ⚠️ 服务端模型 gate 原位置在 createSession **之前**（2026-10-09 挪到这里）。
@@ -12844,32 +13188,42 @@ if (!gotTheLock) {
           `Session ${session.id}.`,
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
+        // 提成变量供 catch 里的 pre-engine 重试复用（2026-11-17：网关慢启动窗口
+        // 的起跑超时要原载荷重发一次，见 retryPreEngineFailureOnce）。
+        const startSessionOptions = {
+          skipInitialUserMessage: true,
+          clarifyGate: true,
+          systemPrompt,
+          skillIds: runtimeSkillIds,
+          allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+          messageSkillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
+          kitIds: options.kitIds,
+          kitReferences: options.kitReferences,
+          resolvedKitCapabilities: options.resolvedKitCapabilities,
+          workspaceRoot: taskWorkingDirectory,
+          confirmationMode: 'modal' as const,
+          imageAttachments: options.imageAttachments,
+          agentId: options.agentId,
+          mediaSelection: normalizedMediaSelection,
+          workflowKind,
+          mediaReferences: options.mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
+        };
         runtime
-          .startSession(session.id, prompt, {
-            skipInitialUserMessage: true,
-            clarifyGate: true,
-            systemPrompt,
-            skillIds: runtimeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
-            messageSkillIds: options.activeSkillIds,
-            skillPlacements: options.skillPlacements,
-            kitIds: options.kitIds,
-            kitReferences: options.kitReferences,
-            resolvedKitCapabilities: options.resolvedKitCapabilities,
-            workspaceRoot: taskWorkingDirectory,
-            confirmationMode: 'modal',
-            imageAttachments: options.imageAttachments,
-            agentId: options.agentId,
-            mediaSelection: normalizedMediaSelection,
-            workflowKind,
-            mediaReferences: options.mediaReferences,
-            selectedTextSnippets,
-            browserAnnotations,
-            manualModelSelection: options.manualModelSelection === true,
-            mediaGenerationTurn,
-          })
-          .catch(error => {
+          .startSession(session.id, prompt, startSessionOptions)
+          .catch(async error => {
             console.error('[Cowork] session error:', error);
+            // 起跑段网关连接超时（2026-11-17 用户拍板「当前重试」）：原载荷就地
+            // 重发一次，redrive 成功则本轮被接住、不落任何错误。判定与每会话
+            // 闸见 retryPreEngineFailureOnce。
+            if (await retryPreEngineFailureOnce(session.id, error, () =>
+              runtime.startSession(session.id, prompt, startSessionOptions))) {
+              return;
+            }
             // 统一收尾（2026-11-30 根治）：pre-engine 阶段失败（网关客户端连接
             // 超时等）原本只广播不落库，会话在 DB 里永远 running。判据、去重与
             // 广播顺序的完整理由见 settleCoworkTurnFailure 的注释块。
@@ -13179,17 +13533,24 @@ if (sessionAgentId !== 'main') {
             });
           });
           coworkStoreInstance.updateSession(options.sessionId, { status: 'running' });
+          // 提成变量供 catch 里的 pre-engine 重试复用（同 startSession 那处）。
+          const composedContinueOptions = {
+            systemPrompt: continuationSystemPrompt,
+            skipInitialUserMessage: true,
+            clarifyGate: true,
+            manualModelSelection: options.manualModelSelection === true,
+            // 与原轮同一判定：合成天气轮是这一轮的续传，模型口径不能跳变。
+            mediaGenerationTurn,
+          };
           runtime
-            .continueSession(options.sessionId, composedPrompt, {
-              systemPrompt: continuationSystemPrompt,
-              skipInitialUserMessage: true,
-              clarifyGate: true,
-              manualModelSelection: options.manualModelSelection === true,
-              // 与原轮同一判定：合成天气轮是这一轮的续传，模型口径不能跳变。
-              mediaGenerationTurn,
-            })
-            .catch(error => {
+            .continueSession(options.sessionId, composedPrompt, composedContinueOptions)
+            .catch(async error => {
               console.error('[Cowork] continue error:', error);
+              // 起跑段网关连接超时就地重试（2026-11-17，见 retryPreEngineFailureOnce）。
+              if (await retryPreEngineFailureOnce(options.sessionId, error, () =>
+                runtime.continueSession(options.sessionId, composedPrompt, composedContinueOptions))) {
+                return;
+              }
               // 统一收尾（2026-11-30 根治）：与 startSession 同一条缺口——此前
               // 只广播不落库。理由见 settleCoworkTurnFailure 的注释块。
               settleCoworkTurnFailure(options.sessionId, error);
@@ -13326,28 +13687,35 @@ if (sessionAgentId !== 'main') {
         if (pendingWeatherPrompt !== undefined) {
           pendingCityClarifications.delete(options.sessionId);
         }
+        // 提成变量供 catch 里的 pre-engine 重试复用（同 startSession 那处）。
+        const continueSessionOptions = {
+          systemPrompt: continuationSystemPrompt,
+          clarifyGate: true,
+          skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
+          allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
+          messageSkillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
+          kitIds: options.kitIds,
+          kitReferences: options.kitReferences,
+          resolvedKitCapabilities: options.resolvedKitCapabilities,
+          imageAttachments: options.imageAttachments,
+          mediaSelection: normalizedMediaSelection,
+          workflowKind,
+          mediaReferences: options.mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
+        };
         runtime
-          .continueSession(options.sessionId, options.prompt, {
-            systemPrompt: continuationSystemPrompt,
-            clarifyGate: true,
-            skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
-            messageSkillIds: options.activeSkillIds,
-            skillPlacements: options.skillPlacements,
-            kitIds: options.kitIds,
-            kitReferences: options.kitReferences,
-            resolvedKitCapabilities: options.resolvedKitCapabilities,
-            imageAttachments: options.imageAttachments,
-            mediaSelection: normalizedMediaSelection,
-            workflowKind,
-            mediaReferences: options.mediaReferences,
-            selectedTextSnippets,
-            browserAnnotations,
-            manualModelSelection: options.manualModelSelection === true,
-            mediaGenerationTurn,
-          })
-          .catch(error => {
+          .continueSession(options.sessionId, options.prompt, continueSessionOptions)
+          .catch(async error => {
             console.error('[Cowork] continue error:', error);
+            // 起跑段网关连接超时就地重试（2026-11-17，见 retryPreEngineFailureOnce）。
+            if (await retryPreEngineFailureOnce(options.sessionId, error, () =>
+              runtime.continueSession(options.sessionId, options.prompt, continueSessionOptions))) {
+              return;
+            }
             // 本函数是这段收尾逻辑的原始出处（2026-09-27 / 2026-10-10 / 2026-10-13
             // 三次实证的全部判据与去重口径）。2026-11-30 根治「标准报价」时把它
             // 抽成 settleCoworkTurnFailure 统一三处 IPC catch —— 完整理由见该函数
@@ -13621,9 +13989,25 @@ if (sessionAgentId !== 'main') {
       /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
        * the ledger's model field records the classifier actually used. */
       let classifyRaceModel = '';
-      let classifyRuleHit: L1Decision | null = null;
-      /** B1：L1 层带入的档位下限（明确承接轮从台账最新行的有效档位继承）。 */
-      let classifyL1Floor: 'strong' | null = null;
+      let classifyRaceFailure: L2FailureReason | null = null;
+      let classifyRuleHit: ClassificationRuleHit | null = null;
+      // L2-chain（2026-11-16 自 model_router 移植）：laya/race 两臂共用的「生效
+      // complexity」消费口径。在 classifyEnabled 判定块外声明（块外升档块/台账
+      // 写入也要读它）。
+      let l2ChainMode: 'race' | 'laya' = 'race';
+      let l2EffectiveComplexity: ValidComplexity | null = null;
+      // 2026-11-15（海总追加）单事实降档：laya/race 共用的「生效 category」——
+      // 降档白名单以 L2 category 为门槛，与 l2EffectiveComplexity 同生命周期。
+      let l2EffectiveCategory: string | null = null;
+      // 升档块内计算（demote 需 L3 结论）、块外台账消费——directTierDecision 同模式。
+      let directSingleFactDemote: { complexity: ValidComplexity | null; demoted: boolean } | null = null;
+      let l2LayaComplexity: 'simple' | 'medium' | 'complex' | null = null;
+      let l2LayaLatencyMs: number | null = null;
+      let l2LayaFallbackApplied = false;
+      let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
+      // L2-chain 影子 race（C3-radical）：laya 主路径起跑同一 tick 火 off，race
+      // promise settle 后 fire-and-forget 写独立 trace（layaTierChain.
+      // settleShadowRaceTrace），turn 路径零等待、零串行。
       if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. B1（2026-11-05，与引擎侧同构）：旧短指代族 + 宽承接族
@@ -13631,17 +14015,18 @@ if (sessionAgentId !== 'main') {
         // （维度上下文）与**有效档位下限**（0916：nullFallback→strong 的长任务
         // 「继续」保持 strong）。台账读只对接承形态的 prompt 收费。
         // tier-only 继承轮 classification 留 null（不再伪造 'inherited:strong'），
-        // 档位语义由 classifyL1Floor 承载。
-        const continuationLedgerVerdict = isExplicitContinuationShaped(prompt)
+        // 档位语义由 classifyRuleHit.tierFloor 承载。
+        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
           ? readLastRoutingVerdictBySession(sessionId)
           : null;
         classifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: continuationLedgerVerdict?.classification ?? null,
-          inheritedTier: continuationLedgerVerdict?.tier ?? null,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
+          // B5 补口：继承来源（latest-turn vs 更早轮）透传进 ruleHit → 台账 l1HistorySource。
+          inheritedClassificationSource: anaphoraLedgerVerdict?.classificationSource ?? null,
         });
         if (classifyRuleHit) {
-          classifyL1Floor = classifyRuleHit.tierFloor;
           classification = classifyRuleHit.classification
             ? {
                 category: classifyRuleHit.classification.category,
@@ -13651,19 +14036,23 @@ if (sessionAgentId !== 'main') {
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
             `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `rule=${classifyRuleHit.ruleId} tierFloor=${classifyRuleHit.tierFloor ?? 'none'} took=0ms`,
+            `rule=${classifyRuleHit.ruleId}` +
+            (classifyRuleHit.tierFloor ? ` tierFloor=${classifyRuleHit.tierFloor}` : '') +
+            ' took=0ms',
           );
         } else {
           const classifyStartedAt = Date.now();
-          // Dual-model race (0914 领导评审#2): the fixed classifier must not
-          // be a single point of failure — a 429/slow tail on one leg is
-          // covered by the other. extraBody lets thinking-disable experiments
-          // run without code changes (§十#3).
-          const race = await classifyDirectComplexityRace({
+          // L2-chain（2026-11-16 自 model_router 移植，拍板 P1–P5）：本轮走 race
+          // （旧实现）还是 laya（新实现：Laya 推理 + 单腿兜底）。两条路径共享
+          // race 调用形状，下游消费位根据 D1（B 臂 laya valid 时产出真实
+          // classification）逐位适配。回退 = 一行 env `COWORK_L2_CHAIN=race`。
+          l2ChainMode = resolveL2ChainMode();
+          const historyUserMessages = Array.isArray(request?.historyUserMessages)
+            ? request.historyUserMessages
+            : [];
+          const sharedRaceOptions = {
             prompt,
-            historyUserMessages: Array.isArray(request?.historyUserMessages)
-              ? request.historyUserMessages
-              : [],
+            historyUserMessages,
             port: proxyPort,
             // FIXED classifier model — the direct turn's modelId may follow
             // the user's model pick, but the classifier must not (drift fix
@@ -13682,16 +14071,103 @@ if (sessionAgentId !== 'main') {
             // server-side are chain-replaced instead of erroring every
             // turn — same source the auto-failover candidate filter uses.
             availableModelIds: getAutoFailoverAvailableModelIds(),
-          });
-          classification = race.classification;
-          classifyRaceModel = race.model;
-          classifyTookMs = Date.now() - classifyStartedAt;
-          console.log(
-            `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `took=${classifyTookMs}ms` +
-            (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
-          );
+          };
+          if (l2ChainMode === 'laya') {
+            // ─ L2-chain B 主路径：Laya 推理 + 单腿兜底（不走 race 竞速）──
+            // C3 影子 race：与 Laya 主路径**同一 tick** 火 off，settle 后由
+            // fire-and-forget 回调写独立 trace（零 bounded-await，零 turn
+            // 路径开销）。direct 通道无 runId 概念——退化 sessionId+ts 派生键。
+            if (isL2ShadowRaceEnabled()) {
+              const shadowStartedAtMs = Date.now();
+              settleShadowRaceTrace({
+                promise: classifyDirectComplexityRace(sharedRaceOptions)
+                  .catch((): ClassifyDirectRaceResult | null => null),
+                runId: `direct:${sessionId}:${shadowStartedAtMs}`,
+                sessionId,
+                channel: 'direct',
+                startedAtMs: shadowStartedAtMs,
+              });
+            }
+            const l2 = await classifyDirectByLayaChain({
+              taskText: [
+                `任务：${prompt.trim().slice(0, 2000)}`,
+                // D8 信息面公平——与 race 的 historyUserMessages 同源。
+                ...(historyUserMessages.length > 0
+                  ? [`[历史用户消息] ${historyUserMessages.join(' | ').slice(0, 500)}`]
+                  : []),
+              ].join('\n'),
+              timeoutMs: readL2LayaTimeoutMs(),
+              deps: {
+                runLlmFallback: async () => {
+                  const fallbackStarted = Date.now();
+                  // 单腿兜底：调 classifyDirectComplexityOutcome（race 的单腿版），
+                  // model 由 env 可读（D2 决策，缺省 'ic-model'）。**不走 race**——
+                  // 这是「Laya 失败时回单腿」的最小路径。
+                  const fallbackOutcome = await classifyDirectComplexityOutcome({
+                    ...sharedRaceOptions,
+                    model: readL2LayaFallbackModel(),
+                  });
+                  return {
+                    classification: fallbackOutcome.classification
+                      ? {
+                          category: fallbackOutcome.classification.category,
+                          complexity: fallbackOutcome.classification.complexity,
+                        }
+                      : null,
+                    failure: fallbackOutcome.failure ?? null,
+                    model: readL2LayaFallbackModel(),
+                    latencyMs: Date.now() - fallbackStarted,
+                  };
+                },
+              },
+            });
+            // 2026-11-11（D1 修订）：B 臂**产出真实 classification**——category 是
+            // 动态路由链的第一环（→ directDimension → 维度重排 → 该维度 head 模型）。
+            classification = l2.classification
+              ? {
+                  category: l2.classification.category,
+                  complexity: l2.classification.complexity as DirectClassification['complexity'],
+                }
+              : null;
+            classifyRaceModel = l2.model;
+            classifyRaceFailure = l2.failure;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            l2EffectiveComplexity = l2.complexity;
+            // 单事实降档：laya 臂的 category 同样提到块外（D1 修订后 laya valid
+            // 时 classification 携带真 category——降档白名单的门槛输入）。
+            l2EffectiveCategory = l2.classification?.category ?? null;
+            // L2-chain 的 layaComplexity 只允许三档（simple/medium/complex，
+            // 不含 reasoning——裁决⑫主判把 reasoning 与 complex 合臂处理，
+            // criteria 也只下发作三档）。laya 返回 reasoning 会被
+            // parseLayaTierDecision 容错映到 complex；这里再做一道窄化防御。
+            l2LayaComplexity = l2.source === 'laya' && l2.complexity !== 'reasoning'
+              ? l2.complexity
+              : null;
+            l2LayaLatencyMs = l2.latencyMs;
+            l2LayaFallbackApplied = l2.fallbackApplied;
+            l2LayaFallbackComplexity = l2.fallbackComplexity;
+            console.log(
+              `[CoworkDirect] l2-chain=laya #${requestId} session=${sessionId} ` +
+              `complexity=${l2.complexity ?? 'null'} source=${l2.source} fallback=${l2.fallbackApplied} ` +
+              `took=${classifyTookMs}ms layaLatency=${l2.latencyMs}ms`,
+            );
+          } else {
+            // Dual-model race (0914 领导评审#2): the fixed classifier must not
+            // be a single point of failure — a 429/slow tail on one leg is
+            // covered by the other. extraBody lets thinking-disable experiments
+            // run without code changes (§十#3).
+            const race = await classifyDirectComplexityRace(sharedRaceOptions);
+            classification = race.classification;
+            classifyRaceModel = race.model;
+            classifyRaceFailure = race.failure ?? null;
+            classifyTookMs = Date.now() - classifyStartedAt;
+            console.log(
+              `[CoworkDirect] l2-chain=race #${requestId} session=${sessionId} ` +
+              `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+              `took=${classifyTookMs}ms` +
+              (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
+            );
+          }
         }
       }
       // Step 2: route the direct turn to the strong tier for complex /
@@ -13728,31 +14204,106 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
+      // medium 路由（2026-11-11）：medium 轮在 group=2 主力池内换模型。台账的
+      // tierEffective 必须据此写 'medium' —— 池内模型可能恰好在 strong 链上
+      // （glm-5.1），按名字反查会把这轮误记成「申请 default 却升成 strong」。
+      let directMediumRouteApplied = false;
       let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' | 'l1-inherited' = 'direct-route';
+      // B3：L3 判决要写进台账，而台账写入在升档块之外，所以声明提到块外；
+      // 升档块没跑（手选模型 / 路由关闭）时保持 null，不写 L3 字段。
+      let directL3Decision: ReturnType<typeof decideL3> | null = null;
+      // B5：合并层结论与方向闸结果同样要进块外的台账写入。
+      let directTierDecision: ReturnType<typeof decideTurnTier> | null = null;
+      let directGateBlocked = false;
+      // B4/F5：申请 strong 但没升成的原因（六枚口径：让统计脚本能区分
+      // 「手选/路由关闭（未参与）」「方向闸/无目标/目标不可用（申请被拦）」）。
+      // 没申请 strong、或升档成功 → null。tierRequested 缺省 = 合并层没跑。
+      let directBlockedReason: RoutingLedgerEntry['upgradeBlockedReason'] = null;
+      // T3 形态 A：legacy 判定在升档块内算、块外台账写入要引用——块外先声明
+      //（null = next 轮 / 升档块没跑，两种语义在台账上都表现为「无 T3 字段」）。
+      let legacyTierDecision: LegacyTierDecision | null = null;
+      // L2-chain：链路 B（laya 主路径）的 effectiveComplexity 来自
+      // classifyDirectByLayaChain 返回的 l2.complexity；race 臂 classification 直接
+      // 提供。本变量统一两臂的「生效 complexity」消费口径，下游所有原本读
+      // `classification?.complexity` 的位置（wantsStrongTier / nullInheritedVerdict /
+      // decideTurnTier）都改用该 effectiveComplexity——避免出现 classification
+      // 恒 null 的 B 臂把所有下游当「null 轮」误记。
+      const effectiveComplexity = l2ChainMode === 'laya' ? l2EffectiveComplexity : (classification?.complexity ?? null);
       if (routeTierEnabled && !userPickedModel) {
-        // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档 ——
+        // Null fallback (0913 §九, same contract as the engine side): a null
+        // verdict is an absence, not a verdict — a long-task-shaped prompt
+        // that timed out takes the conservative strong tier for THIS turn.
+        // Direct is per-turn routing (no pin map), and one-shot long tasks
+        // never reach a retry turn: the conservative upgrade is the only
+        // safety net for the null + long deliverable combination.
+        // 2026-09-23 并集扩展（与 engine 侧同构）：上一轮实际跑的档位同样是
+        // 独立信号 —— 上一轮 strong 的会话在分类器失败时保守继承。
+        // L2-chain：null 触发条件按 effectiveComplexity 判空，B 臂 classification
+        // 恒 null 不会误当 null 轮。
+        const nullInheritedVerdict = !effectiveComplexity && !classifyRuleHit
+          ? readLastRoutingVerdictBySession(sessionId)
+          : null;
+        // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
         // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
         // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
-        const longTaskShapeHit = isLongTaskShaped(prompt);
-        // ── B4 合并层（2026-11-05，v3 §7.2，与引擎侧同构）────────────────────
-        // 本轮最终档位收敛到 decideTurnTier 一张表（L2 判决 / L1 明确承接下限 /
-        // L3 形态兜底），取代下面的手写并集（原 2026-09-23 继承臂 +
-        // isLightInteractionShaped 否决位已整体拆除 —— 非明确承接的句子即使
-        // 前轮 strong、分类器也失败了，也只得到 undecided 按基线跑；轻问跨话题
-        // 报障（「今天礼拜几」）结构性解决，事故锚见 turnTierDecision.test.ts）。
-        const tierDecision = decideTurnTier({
-          classification,
-          l1TierFloor: classifyL1Floor,
-          l3Hit: longTaskShapeHit,
-          status: classification ? 'valid' : 'failed',
-          emptyInput: !prompt?.trim(),
+        // B3（2026-11-16 自 model_router 移植）：宽词表退役为 legacy 影子，
+        // strict 四规则（l3-strict-four-v1）接任——decideL3 按模式分派。
+        const l3Decision = decideL3(prompt, { legacy: isLongTaskShaped });
+        directL3Decision = l3Decision;
+        const longTaskShapeHit = l3Decision.strong;
+        // 2026-11-15（海总追加）：单事实降档——判档模型把「查一个值」误判 complex
+        // 的客户端止血，详见 demoteSingleFactComplexity 头注释。L1 strong 下限/
+        // L3 高置信在此让位；台账一律消费降档后的值。
+        directSingleFactDemote = demoteSingleFactComplexity({
+          prompt,
+          complexity: effectiveComplexity,
+          category: l2ChainMode === 'laya'
+            ? l2EffectiveCategory
+            : (classification?.category ?? null),
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
         });
-        const wantsStrongTierForTurn = tierDecision.tier === 'strong';
+        const tierDecision = decideTurnTier({
+          prompt,
+          l2Complexity: directSingleFactDemote.complexity,
+          l1RuleHit: !!classifyRuleHit,
+          l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+          l3Strong: longTaskShapeHit,
+          inherited: nullInheritedVerdict,
+        });
+        // ── T3 旁路对比（形态 A，裁决⑥）：direct 通道同构接线 ─────────────
+        // 与引擎侧同一套纪律：legacy 判定只在 legacy/compare 轮计算，输入共用
+        // 本轮分类结果与 null 轮台账读取；era 的 direct 继承臂没有轻交互否决
+        //（era 快照的一字之差锚，见 decideLegacyTurnTier 的 channel 分支）。
+        const routingChainMode = resolveRoutingChainMode();
+        legacyTierDecision = LEGACY_COMPUTE_MODES.has(routingChainMode)
+          ? decideLegacyTurnTier({
+              prompt,
+              // L2-chain：legacy 判定同样消费 effectiveComplexity（与合并层对齐），
+              // B 臂 classification 恒 null 不应让 legacy 把本轮当「分类失败」。
+              l2Complexity: effectiveComplexity,
+              inheritedClassification: nullInheritedVerdict?.classification ?? null,
+              inheritedTier: nullInheritedVerdict?.tier ?? null,
+              channel: 'direct',
+            })
+          : null;
+        // 生效位（裁决⑪）：compare/legacy 轮由 legacy 结论定档；swap 轮由新链
+        //（tierDecision）定档——legacyTierDecision 在 swap 下照算但只作影子记账。
+        const wantsStrongTierForTurn = LEGACY_LIVE_MODES.has(routingChainMode) && legacyTierDecision
+          ? legacyTierDecision.tier === 'strong'
+          : tierDecision.tier === 'strong';
+        directTierDecision = tierDecision;
+        directGateBlocked = wantsStrongTierForTurn
+          && !!strongTierModel
+          && modelId !== strongTierModel
+          && !isStrongTierUpgradeAllowed(modelId, strongTierModel, directDimension, directAvailableModelIds);
+        // B4/F5：申请了 strong 才谈被拦；没申请（L2=medium 等）保持 null。
+        // direct 的目标恒从强链解析（resolveStrongTierModel 已做目录过滤），
+        // 所以没有 unavailable-model 分支；vision-override 也只有引擎侧有。
         if (wantsStrongTierForTurn) {
-          directRouteVia = tierDecision.source === 'l2_decision' ? 'direct-route'
-            : tierDecision.source === 'l1_inherited_tier' ? 'l1-inherited'
-            : tierDecision.source === 'l3_null_protection' ? 'null-fallback'
-            : 'long-task-shape';
+          if (!strongTierModel) directBlockedReason = 'no-target';
+          else if (modelId === strongTierModel) directBlockedReason = 'no-model-change';
+          else if (directGateBlocked) directBlockedReason = 'direction-gate';
         }
         if (
           wantsStrongTierForTurn
@@ -13767,6 +14318,13 @@ if (sessionAgentId !== 'main') {
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
+          // via 取生效方（legacy 轮）的结论；era direct 通道的折算口径不变。
+          const activeVia = legacyTierDecision
+            ? legacyViaForChannel(legacyTierDecision.via, 'direct')
+            : tierSourceToLedgerVia(tierDecision.source);
+          directRouteVia = activeVia === 'engine-route'
+            ? 'direct-route'
+            : activeVia as typeof directRouteVia;
           const directDimensionTrace = directDimension && directDimension !== 'general'
             ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
               + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`
@@ -13779,6 +14337,72 @@ if (sessionAgentId !== 'main') {
             ` → strong tier ${strongTierModel}` +
             directDimensionTrace,
           );
+        } else if (
+          // ── Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）──
+          // 修复前 medium 轮 `turnModelId` 保持 agent 默认模型、根本不参与选择，
+          // 「按类别动态选模型」在 medium 档缺失（实测 5 个任务 4 个 medium 全跑
+          // 默认 qwen3.7-max）。这里在 group=2 主力池内按维度重排选 head。
+          // 方向闸 `isMediumRouteAllowed` 保证：当前已是强档模型时不降级、
+          // 目标必须在池内、位次只能更靠前。
+          !wantsStrongTierForTurn
+          && isMediumRouteEnabled()
+          && effectiveComplexity === 'medium'
+          && !userPickedModel
+        ) {
+          const mediumPool = getMediumPoolModelIds();
+          if (mediumPool.length > 0) {
+            const mediumTarget = resolveMediumTierModel(
+              mediumPool,
+              directAvailableModelIds,
+              directDimension,
+            );
+            if (
+              mediumTarget
+              && mediumTarget !== turnModelId
+              && isMediumRouteAllowed(
+                turnModelId,
+                mediumTarget,
+                mediumPool,
+                directDimension,
+                directAvailableModelIds,
+              )
+            ) {
+              const mediumFrom = turnModelId;
+              turnModelId = mediumTarget;
+              directMediumRouteApplied = true;
+              console.log(
+                `[CoworkDirect] medium-route #${requestId} session=${sessionId} ` +
+                `${mediumFrom || '(default)'} → ${mediumTarget}` +
+                (directDimension && directDimension !== 'general'
+                  ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
+                    + ` target=${describeModelDimensionScore(mediumTarget, directDimension)}`
+                  : ' dim=general(链序)'),
+              );
+            }
+          }
+        } else if (
+          // ── Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）──
+          // 修复前 simple 轮（含打招呼 rule=greeting 腿）turnModelId 保持 agent
+          // 默认模型 —— 而后端目录 isDefaultText=1 落在 qwen3.7-max（group3 旗舰）
+          // 时，最轻的寒暄跑最贵的档（2026-11-12 测试机与 dev 双复现；后端已确认
+          // 默认模型不会改）。与 medium 路由同结构、同一个门：strong 决不让位、
+          // 手选模型（userPickedModel）一律豁免；COWORK_SIMPLE_ROUTE=0 可整体
+          // 回退。目标恒取 group=1 综合分 head（resolveSimpleBaselineModel 已做
+          // 目录过滤与 honest-error 空串），目标与当前相同则不换。
+          !wantsStrongTierForTurn
+          && isSimpleRouteEnabled()
+          && effectiveComplexity === 'simple'
+          && !userPickedModel
+        ) {
+          const simpleTarget = resolveSimpleBaselineModel(directAvailableModelIds);
+          if (simpleTarget && simpleTarget !== turnModelId) {
+            console.log(
+              `[CoworkDirect] simple-route #${requestId} session=${sessionId} ` +
+              `${turnModelId || '(default)'} → ${simpleTarget}` +
+              (classifyRuleHit ? ` rule=${classifyRuleHit.ruleId}` : ''),
+            );
+            turnModelId = simpleTarget;
+          }
         }
       }
       // Routing ledger W1 (direct channel, 0913 decision A): success and null
@@ -13791,6 +14415,14 @@ if (sessionAgentId !== 'main') {
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
           ? [{ ts: new Date().toISOString(), from: modelId, to: strongTierModel, via: directRouteVia }]
           : undefined;
+        // C3-radical：不再做 bounded-await——shadow race 数据由独立 trace 文件
+        // （getNativeTraceDir()/l2-shadow-race.jsonl）承载；本分 append 即刻完成，
+        // turn 路径零影子开销。
+        // 2026-11-15 单事实降档：台账 result 一律反映降档后的生效 complexity
+        //（race 臂同 laya 臂——demote 动作在升档块内，块未跑时回落原值）。
+        const complexityForLedger = directSingleFactDemote
+          ? directSingleFactDemote.complexity
+          : effectiveComplexity;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),
           sessionId,
@@ -13802,14 +14434,24 @@ if (sessionAgentId !== 'main') {
               : [prompt],
           },
           result: classification
-            ? { category: classification.category, complexity: classification.complexity }
-            : null,
+            ? {
+                category: classification.category,
+                complexity: complexityForLedger ?? classification.complexity,
+              }
+            : complexityForLedger
+              // L2-chain（D1 修订）：laya 臂 valid 时产出真实 classification；
+              // 仅当 classification 为 null 而 effectiveComplexity 有效（兜底腿
+              // 判出但未透传为 classification 的形态）时用哨兵 category 记账，
+              // 与「分类失败 = result=null」语义分开。
+              ? { category: 'laya-tier-chain', complexity: complexityForLedger }
+              : null,
           // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
           // 参与了但 category 无对应维度）。两处写入点必须同步。
           dimension: directDimension ?? undefined,
-          // B1：规则命中轮 tier-only 继承时 result 为 null，但没发模型请求、
-          // 没有 nullReason 可归因（stats 靠 ruleId 识别规则行），照旧记 null。
-          nullReason: classifyRuleHit
+          // L2-chain：按生效 complexity（effectiveComplexity）判本行
+          // result 是否 null——race 臂等价于 classification；laya 臂
+          // classification 恒 null，必须用 effectiveComplexity。
+          nullReason: classifyRuleHit || complexityForLedger !== null
             ? null
             : classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
@@ -13819,7 +14461,82 @@ if (sessionAgentId !== 'main') {
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,
-          ruleId: classifyRuleHit?.ruleId,
+          ruleId: classifyRuleHit?.ruleId
+            // 2026-11-15 单事实降档：L1 未命中的降档轮在此露出可排查标记。
+            ?? (directSingleFactDemote?.demoted ? SINGLE_FACT_DEMOTE_RULE_ID : undefined),
+          l3RuleId: directL3Decision?.ruleId ?? undefined,
+          l3PolicyVersion: directL3Decision ? L3_POLICY_VERSION : undefined,
+          l3Mode: directL3Decision?.mode,
+          // L2-chain 台账字段：链路 B 一轮写全；race 臂 / rule 命中轮均缺省
+          //（不写 l2Chain='race'——保留旧行形态，让「链路 B 启用前」与
+          // 「race arm」仍可在统计端区分）。
+          ...(l2ChainMode === 'laya' && !classifyRuleHit ? {
+            l2Chain: 'laya' as const,
+            layaComplexity: l2LayaComplexity,
+            layaLatencyMs: l2LayaLatencyMs,
+            layaFallbackApplied: l2LayaFallbackApplied,
+            layaFallbackComplexity: l2LayaFallbackComplexity,
+            // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
+            // 台账不写 shadowRace* 字段，避免与 trace 文件双源歧义。
+            // P0 修正：routingPolicyVersion 不覆写——B 臂行语义版本仍是
+            // l1-l3-v3（判档合并层未变），实验轴标签由 l2Chain='laya' 独担。
+          } : {}),
+          // P1-03（2026-11-13 审计）：启动门只看「合并层是否真的跑了」的
+          // 两个产物（directTierDecision / directL3Decision）；compare/legacy
+          // 形态下两者照算非 null，原 tier 组照写——行为对既有形态零变化。
+          ...(directTierDecision && directL3Decision
+            ? {
+                ...buildTierLedgerFields({
+                  decision: directTierDecision,
+                  l1RuleHit: !!classifyRuleHit,
+                  l1TierFloor: classifyRuleHit?.tierFloor ?? null,
+                  // L2-chain：hasClassification 用的是「本行是否拿到了有效
+                  // complexity」，不是 classification 对象本身。
+                  hasClassification: effectiveComplexity !== null,
+                  l2Failure: classifyRaceFailure,
+                  pluginIssue: classification?.pluginIssue ?? null,
+                  l3: directL3Decision,
+                  l3Evidence: directL3Decision,
+                  upgradeApplied: directRouteUpgraded,
+                  directionGateBlocked: directGateBlocked,
+                  hasUpgradeTarget: !!strongTierModel,
+                }),
+                // B4/F5：被拦原因按本通道的六枚口径展开。direct 没有 vision
+                // 抢占（枚举在引擎侧才有），升档成功 → null。
+                upgradeBlockedReason: directRouteUpgraded ? null : directBlockedReason,
+                // B4/F5：实际执行模型的档位 —— 与 tier（申请侧旧字段）分开。
+                // medium 路由换到的模型可能恰好在 strong 链上（glm-5.1），
+                // 显式写 'medium'，避免按名字反查把 default 轮误记成 strong。
+                tierEffective: resolveTierEffective(turnModelId, directMediumRouteApplied),
+                // B5 补口（缺陷 1）：direct 轮的模型恒经 resolveDirectModel 解析
+                //（手选/会话 override → agent 默认），升档时 turnModelId 已是目标、
+                // 未升时即基线——它就是实际执行模型，直接落 effectiveModel。
+                effectiveModel: turnModelId || null,
+                // B5 补口（缺陷 2）：L1 规则 id 独立成字段（与引擎侧同口径）。
+                l1RuleId: classifyRuleHit?.ruleId,
+                // B5 补口（缺陷 3）：继承来源，ruleHit 未命中时缺省。
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
+                // T3（compare 双判记账）：与引擎写入点同构。
+                ...(legacyTierDecision && directTierDecision ? {
+                  legacyTier: legacyTierDecision.tier,
+                  nextTier: directTierDecision.tier,
+                  nextTierSource: directTierDecision.source,
+                  chainDivergent: legacyTierDecision.tier !== directTierDecision.tier,
+                  chainDivergence: legacyTierDecision.tier === directTierDecision.tier
+                    ? null
+                    : (legacyTierDecision.tier === 'strong' ? 'legacy-only-strong' : 'next-only-strong'),
+                } : {}),
+              }
+            : {
+                // 合并层没跑：手选（manual-selection）或路由关闭（disabled-route）。
+                // 分类器轮仍要记账，tierRequested 保持缺省（=「合并层未参与」），
+                // 不伪造申请值。
+                upgradeBlockedReason: userPickedModel ? 'manual-selection' as const : 'disabled-route' as const,
+                tierEffective: resolveTierEffective(turnModelId),
+                effectiveModel: turnModelId || null,
+                l1RuleId: classifyRuleHit?.ruleId,
+                l1HistorySource: classifyRuleHit?.historySource ?? undefined,
+              }),
           upgradeTrail: ledgerUpgrade,
         });
       }
@@ -13901,6 +14618,10 @@ if (sessionAgentId !== 'main') {
         });
         if (!selectedTaskDirectory) {
           return { success: false, error: 'Please select a task folder before submitting.' };
+        }
+        // 护栏(2026-11-13 杜英含事故):只拦用户显式传入的目录。
+        if (options.cwd?.trim() && isInsideInstallDirectory(options.cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
         }
         const title = options.title?.trim()
           || buildSessionTitleFromInput(prompt, t('coworkDefaultSessionTitle'));
@@ -14500,6 +15221,10 @@ if (sessionAgentId !== 'main') {
         if (!sessionId || !cwd) {
           return { success: false, error: 'Session id and cwd are required' };
         }
+        // 护栏(2026-11-13 杜英含事故):会话 cwd 同样禁止落在程序安装目录内。
+        if (isInsideInstallDirectory(cwd)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const coworkStoreInstance = getCoworkStore();
         const existing = coworkStoreInstance.getSession(sessionId);
         if (!existing) {
@@ -14511,6 +15236,66 @@ if (sessionAgentId !== 'main') {
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to update session cwd',
+        };
+      }
+    },
+  );
+
+  /**
+   * 会话工作目录**只读**校验（2026-11-19 工作目录改名/丢失恢复弹窗的数据腿）。
+   *
+   * 绝不能用 isUsableWorkingDirectory / resolveTaskWorkingDirectory 来查：那两个
+   * 会顺手 mkdirSync 把目录建出来，这里要的恰恰是「目录真没了」这个事实，建了
+   * 目录用户就永远看不到恢复弹窗了。只用 existsSync + statSync 判断。
+   *
+   * renderer 在打开历史会话准备继续对话时调一次；cwd 没了会弹恢复弹窗
+   * （选新目录 / 落默认目录），见 CoworkSessionDetail 的 WorkdirRestoreModal。
+   * 返回 defaultDirectory 是为了让「否」分支和 resolveTaskWorkingDirectory 的
+   * 静默回退落同一个目录（resolveDefaultProjectDirectory，~/NextWork/project），
+   * 别在 renderer 里再写一份路径字面量。
+   */
+  ipcMain.handle(
+    CoworkIpcChannel.VerifySessionWorkingDirectory,
+    async (_event, sessionId: string) => {
+      try {
+        const normalizedSessionId = sessionId?.trim();
+        if (!normalizedSessionId) {
+          return { success: false, error: 'Session id is required' };
+        }
+        if (!isSessionAccessibleForCurrentAccount(normalizedSessionId)) {
+          return { success: false, error: 'Session not found' };
+        }
+        const session = getCoworkStore().getSession(normalizedSessionId);
+        if (!session) {
+          return { success: false, error: 'Session not found' };
+        }
+        const cwd = session.cwd?.trim() ?? '';
+        // 没绑目录的会话（新会话/从未发过消息）没有可校验的东西，不算缺失。
+        if (!cwd) {
+          return { success: true, exists: true, cwd: '', defaultDirectory: '' };
+        }
+        let exists = false;
+        try {
+          exists = fs.existsSync(cwd) && fs.statSync(cwd).isDirectory();
+        } catch {
+          // statSync 抛错（如盘符被拔掉后的 EPERM/ENOENT）一律按不存在处理。
+          exists = false;
+        }
+        if (!exists) {
+          console.warn(
+            `[Cowork] session ${normalizedSessionId} working directory is missing on disk: ${cwd}`,
+          );
+        }
+        return {
+          success: true,
+          exists,
+          cwd,
+          defaultDirectory: resolveDefaultProjectDirectory(),
+        };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to verify working directory',
         };
       }
     },
@@ -14976,7 +15761,6 @@ if (sessionAgentId !== 'main') {
     getCoworkStore,
     getCoworkEngineRouter,
     getIMGatewayManager,
-    refreshImSessionWorkingDirectoriesForAgent,
     resolveAgentWorkspacePath,
     syncOpenClawConfig,
   });
@@ -15461,197 +16245,21 @@ if (sessionAgentId !== 'main') {
     }
   });
 
-  ipcMain.handle(
-    'cowork:memory:listEntries',
-    async (
-      _event,
-      input: {
-        query?: string;
-        status?: 'created' | 'stale' | 'deleted' | 'all';
-        includeDeleted?: boolean;
-        limit?: number;
-        offset?: number;
+  registerMemoryIpcHandlers(ipcMain, memoryService, () => {
+    const filePath = resolveMemoryFilePath(getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()));
+    migrateSqliteToMemoryMd(filePath, {
+      isMigrationDone: () => getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
+      markMigrationDone: () => getStore().set('openclawMemory.migration.v1.completed', '1'),
+      getActiveMemoryTexts: () => {
+        const texts: string[] = [];
+        for (let offset = 0; ; offset += 200) {
+          const entries = getCoworkStore().listUserMemories({ status: 'all', includeDeleted: false, limit: 200, offset });
+          texts.push(...entries.map(entry => entry.text));
+          if (entries.length < 200) break;
+        }
+        return texts;
       },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-
-        // Lazy migration: SQLite → MEMORY.md (one-time, cached in memory)
-        if (!memoryMigrationDone) {
-          migrateSqliteToMemoryMd(filePath, {
-            isMigrationDone: () =>
-              getStore().get<string>('openclawMemory.migration.v1.completed') === '1',
-            markMigrationDone: () => {
-              getStore().set('openclawMemory.migration.v1.completed', '1');
-              memoryMigrationDone = true;
-            },
-            getActiveMemoryTexts: () => {
-              return getCoworkStore()
-                .listUserMemories({ status: 'all', includeDeleted: false, limit: 200 })
-                .map(m => m.text);
-            },
-          });
-          // Even if migration found nothing, skip future checks this session
-          memoryMigrationDone = true;
-        }
-
-        const query = input?.query?.trim() || '';
-        const entries = query ? searchMemoryEntries(filePath, query) : readMemoryEntries(filePath);
-        return { success: true, entries };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to list memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:createEntry',
-    async (
-      _event,
-      input: {
-        text: string;
-        confidence?: number;
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const entry = addMemoryEntry(filePath, input.text);
-        return { success: true, entry };
-      } catch (error) {
-        if (error instanceof MemoryWriteConflictError) {
-          // 文件在读写窗口内被别的写入方（引擎 dreaming / 另一个窗口）改动。
-          // 这不是数据损坏，是「请重试」——单独标出来，别让渲染层把它
-          // 当成普通失败提示。
-          return { success: false, conflict: true, error: error.message };
-        }
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to create memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:updateEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-        text?: string;
-        confidence?: number;
-        status?: 'created' | 'stale' | 'deleted';
-        isExplicit?: boolean;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        if (!input.text) {
-          return { success: false, error: 'Memory text is required' };
-        }
-        const entry = updateMemoryEntry(filePath, input.id, input.text);
-        if (!entry) {
-          return { success: false, error: 'Memory entry not found' };
-        }
-        return { success: true, entry };
-      } catch (error) {
-        if (error instanceof MemoryWriteConflictError) {
-          return { success: false, conflict: true, error: error.message };
-        }
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to update memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    'cowork:memory:deleteEntry',
-    async (
-      _event,
-      input: {
-        id: string;
-      },
-    ) => {
-      try {
-        const filePath = resolveMemoryFilePath(
-          getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-        );
-        const success = deleteMemoryEntry(filePath, input.id);
-        return success ? { success: true } : { success: false, error: 'Memory entry not found' };
-      } catch (error) {
-        if (error instanceof MemoryWriteConflictError) {
-          return { success: false, conflict: true, error: error.message };
-        }
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(CoworkIpcChannel.MemoryReadRaw, async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      return { success: true, content: readMemoryFileRaw(filePath) };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to read memory file',
-      };
-    }
-  });
-  ipcMain.handle(CoworkIpcChannel.MemoryWriteRaw, async (_event, input: { content: string }) => {
-    try {
-      if (typeof input?.content !== 'string') {
-        return { success: false, error: 'Memory content is required' };
-      }
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      writeMemoryFileRaw(filePath, input.content);
-      return { success: true };
-    } catch (error) {
-      if (error instanceof MemoryWriteConflictError) {
-        return { success: false, conflict: true, error: error.message };
-      }
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to write memory file',
-      };
-    }
-  });
-  ipcMain.handle('cowork:memory:getStats', async () => {
-    try {
-      const filePath = resolveMemoryFilePath(
-        getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      );
-      const entries = readMemoryEntries(filePath);
-      // MEMORY.md is a plain-text file: the only truthful statistic is the
-      // number of parsed entry blocks. There is no created/stale/deleted
-      // state, nor explicit/implicit origin marking, so none is reported.
-      return {
-        success: true,
-        stats: {
-          total: entries.length,
-        },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to get memory stats',
-      };
-    }
+    });
   });
   // ── Dreaming content display ──────────────────────────────────────────
   ipcMain.handle('cowork:dreaming:status', async () => {
@@ -15803,6 +16411,11 @@ if (sessionAgentId !== 'main') {
     embeddingRemoteApiKey?: string;
   }) => {
     try {
+      // 护栏(2026-11-13 杜英含事故):全局工作目录禁止落在程序安装目录内,
+      // 否则版本更新时安装器整树替换会把嵌套的工作目录一并卷走。
+      if (config.workingDirectory !== undefined && isInsideInstallDirectory(config.workingDirectory)) {
+        return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+      }
       const normalizedExecutionMode =
         config.executionMode && String(config.executionMode) === 'container'
           ? 'local'
@@ -15903,12 +16516,9 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
-    // [S2b/P-04] 换模型台账（modelSwitchLedger 的 kv 存储，sqliteStore 的 kv 表）。
-    // 2026-11-06 报障现场实测：此前装配漏了这一项，CronJobService 构造函数把它兜成
-    // 恒 null —— run-preflight 两次自动换模型全部 "switch record lost"，任务详情无
-    // 持久痕迹，原模型恢复后也永远换不回（restoreAutoSwitchedModel 无据可依）。
-    // 惰性求值：换模型发生在运行期，store 那时早已初始化；万一早于 initStore 的
-    // 极端竞态，兜成 null 走既有「台账不可用」告警，不让异常炸穿轮询链。
+    // dropped-run / 台账 kv 的 SQLite 句柄。惰性求值：发生在运行期，store 那时
+    // 早已初始化；万一早于 initStore 的极端竞态，兜成 null 走既有「台账不可用」
+    // 告警，不让异常炸穿轮询链。
     getLedgerDb: () => {
       try {
         return getStore().getDatabase();
@@ -15916,8 +16526,6 @@ if (sessionAgentId !== 'main') {
         return null;
       }
     },
-    onModelUnavailableFailure: handleCronModelUnavailableFailure,
-    onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
     /**
      * 限流重试额度用尽 → 往该任务的会话里补一条「建议换模型」的提示。
      *
@@ -15933,8 +16541,8 @@ if (sessionAgentId !== 'main') {
     /**
      * BUG-004（2026-11-03）：超时失败 → 同模型自动重跑（用户拍板「定时任务超时自动
      * 重试 3 次，还是不行就停止，并记录报错内容」）。**不换模型、不刷目录**：超时与
-     * 模型配置无关（与 handleCronModelUnavailableFailure 的差别就在这），换掉用户
-     * 钉的模型等于替用户改配置；重跑本身就是处置（超时常见成因是当轮卡死/上游抖动）。
+     * 模型配置无关，换掉用户钉的模型等于替用户改配置；重跑本身就是处置（超时常见
+     * 成因是当轮卡死/上游抖动）。
      * 「停止」的语义与限流那条一致：任务不禁用，下一个调度周期照常。
      */
     onRunTimeoutFailure: async ({ jobId, attempt }) => {
@@ -15955,6 +16563,34 @@ if (sessionAgentId !== 'main') {
      */
     onTimeoutRetriesExhausted: ({ jobId }) => {
       openClawRuntimeAdapter.surfaceCronTimeoutRetriesExhausted(jobId);
+    },
+    /**
+     * [2026-11-16] Auto 兜底介入（连续失败 3 次 → 从下一轮起自动换模型跑）→
+     * 往该任务的会话里补一条中性提示。同步、不许抛（轮询尾段调用；adapter 侧
+     * 找不到会话时静默跳过，取舍与超时那条相同）。
+     */
+    onAutoFallbackEngaged: ({ jobId, errorCount }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackEngaged(jobId, errorCount);
+    },
+    /**
+     * [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，任务留在 Auto
+     * 继续跑）→ 往该任务的会话里补一条「请重新选模型」提示。同步、不许抛（同上）。
+     */
+    onAutoFallbackRestoreBlocked: ({ jobId, originalModel }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable(jobId, originalModel);
+    },
+    /**
+     * [2026-11-24] 恢复前预检：读引擎 openclaw.json 的
+     * agents.defaults.modelPolicy.allow（正是秒拒 cron run 的那道闸），判断
+     * 原模型是否仍在白名单。保守口径见 openClawModelAllowedByEnginePolicy。
+     */
+    isModelAllowedByEngine: modelRef => openClawModelAllowedByEnginePolicy(modelRef),
+    /**
+     * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
+     * 补一条结论。同步、不许抛（同上）。
+     */
+    onAutoFallbackExhausted: ({ jobId }) => {
+      openClawRuntimeAdapter.surfaceCronAutoFallbackExhausted(jobId);
     },
     /**
      * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
@@ -15979,6 +16615,10 @@ if (sessionAgentId !== 'main') {
     // 会话消息按时间窗回填，纯显示层补齐。窗口容差在 CronJobService 侧定。
     getSessionModelForRun: ({ sessionId, startedAtMs, finishedAtMs }) =>
       openClawRuntimeAdapter.getCronRunModelFromSessionWindow(sessionId, startedAtMs, finishedAtMs),
+    // [2026-11-16] 空产出补跑已接管的主轮 runId：运行历史把「已完成但零产出」
+    // 的主轮滤掉，补跑轮是这轮任务的交付行（用户拍板「没返回结果重试的应合并」）。
+    getCronEmptyRunSupersededRunIds: () =>
+      openClawRuntimeAdapter.getCronEmptyRunSupersededRunIds(),
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({
@@ -16053,15 +16693,6 @@ if (sessionAgentId !== 'main') {
           win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
         }
       }
-    },
-    /**
-     * 手动运行前的模型兜底：与“失败后自动兜底”共用同一套决议
-     * （applyCronModelFallback）。目录不在这里刷 —— 渲染层的 runManually 已经先
-     * 调过 refreshServerModels，那一步落到 main 的就是同一份目录缓存。
-     */
-    ensureCronTaskModelRunnable: async (jobId: string) => {
-      const result = await applyCronModelFallback({ jobId, fallbackModelRef: '' });
-      return { switchedTo: result.action === 'switched' ? result.modelRef : null };
     },
     // 微信换绑对账：读引擎 state 的 openclaw-weixin 账号索引（见 handlers 的
     // repairWeixinReboundDeliveryAccount——2026-11-09 换绑后 cron 投递全灭的根因）。
@@ -18083,6 +18714,9 @@ if (sessionAgentId !== 'main') {
     getAuthTokens,
     fetchWithAuth,
   });
+  registerMarkdownEditingHandlers(() => mainWindow);
+  officeEditing.register(() => mainWindow);
+  registerImageEditingHandlers(() => mainWindow, imageEditing);
 
   // 2026-09-14 恢复实时（用户要求「一边说一边转」）：火山 sauc 直连实时会话
   // （免费），渲染端 useCoworkVoiceInput 实时优先、起不来降级 upload 分段转写。
@@ -18693,15 +19327,31 @@ if (sessionAgentId !== 'main') {
       }
 
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5180';
+      const appDocumentUrl = isDev
+        ? DEV_SERVER_URL
+        : pathToFileURL(PACKAGED_RENDERER_ENTRY_PATH).href;
+      const isMainAppDocument = isMainApplicationDocument({
+        applicationUrl: appDocumentUrl,
+        requestedUrl: details.url,
+        resourceType: details.resourceType,
+      });
+      // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
+      // application document instead of enabling JavaScript eval for every renderer response.
+      // The initial theme is carried in the document query string, which must not affect matching.
+      const wordWasmSource = isMainAppDocument ? " 'wasm-unsafe-eval'" : '';
       const cspDirectives = [
         "default-src 'self'",
         isDev
-          ? `script-src 'self' 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
-          : "script-src 'self'",
+          ? `script-src 'self'${wordWasmSource} 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
+          : `script-src 'self'${wordWasmSource}`,
         "style-src 'self' 'unsafe-inline' https:",
         `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
-        // 允许连接到所有域名，不做限制
-        'connect-src *',
+        // 允许连接到所有域名，不做限制。data: 必须显式列出——'*' 只匹配网络
+        // 协议（http/https/ws/wss），不含 data:；文档预览的 dataUrlToArrayBuffer
+        // 用 fetch(dataUrl) 解码 base64（比 atob 逐字节循环快一个量级），
+        // 2026-11-23 诊断包 2eb16678 复测发现被拦后静默退回同步解码并刷
+        // CSP 错误。
+        'connect-src * data:',
         "font-src 'self' data: blob: https:",
         `media-src 'self' data: blob: file: https: http: ${ArtifactPreviewProtocol.LocalFile}:`,
         "worker-src 'self' blob:",
@@ -19124,7 +19774,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // 20260911 white-screen root cause). Resolve from the asar root instead so
       // the path is correct regardless of how deep main.js is nested (same
       // pattern as LibraryThumbnailRenderer's productionHtmlPath).
-      void createdMainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html')).catch(error => {
+      void createdMainWindow.loadFile(PACKAGED_RENDERER_ENTRY_PATH).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
     }
@@ -19495,6 +20145,29 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     currentAppCleanupStep = 'store';
     sqliteBackupManager?.stopPeriodicBackupLoop();
+
+    // 收割安装目录内的遗留子进程(2026-11-16 杜机更新卡死事故的补刀)。
+    // 网关/引擎等正常清理在前——这步只兜漏网之鱼:引擎跑任务的 exec/bash
+    // 子进程不在任何已知进程名单上,exe 却在安装树内(自带 runtime)。它们
+    // 存活一天,旧目录就删不动,stock 卸载器 6×105s 盲等就重演。判据只认
+    // 「exe 在安装树内」,绝不按命令行引用杀用户自己的程序(资源管理器/
+    // 编辑器);外部占用者由安装器侧前置目录锁闸门弹窗提示。
+    // fail-open:任何异常都不允许中断退出清理链。
+    currentAppCleanupStep = 'stray-session-processes';
+    try {
+      const reaped = reapStrayInstallDirectoryProcesses(getInstallDirectory());
+      if (reaped.reaped.length > 0) {
+        console.log(
+          `[Main] Reaped ${reaped.reaped.length} stray install-tree process(es) on quit:`,
+          reaped.reaped.map(r => `pid=${r.pid} exe=${r.executablePath ?? 'unknown'}`).join('; '),
+        );
+      } else {
+        console.log('[Main] No stray install-tree processes found on quit');
+      }
+    } catch (error) {
+      console.warn('[Main] Stray process reap failed (non-fatal):', error);
+    }
+
     unsubscribeLibrarySessionChanges?.();
     unsubscribeLibrarySessionChanges = null;
     libraryIndexService?.stop();
@@ -19531,6 +20204,18 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   // quit finish.
   const APP_CLEANUP_WATCHDOG_MS = 20_000;
 
+  // 2026-11-20 更新卡死专项（Windows「仍在占用安装目录」连环报障的根因补齐）：
+  // in-app 更新先拉安装器（Start-Process 不等返回）再走 quitAppWithoutConfirmation。
+  // 安装器的 customCheckAppRunning → stopNextWorkProcesses 以 30×500ms kill 循环
+  // 清场，但应用侧 if 这边在通用 20s 预算里排队清理（cowork 会话停服、IM 断连、
+  // 网关 SIGTERM 6s+reap 2s……），两个进程互相对峙：应用「还没退完」在安装器
+  // 眼里就是「仍在占用安装目录」。更新场景的清理完整性本来就不重要——安装器
+  // 会把整棵树强杀重来，应用侧唯一要保的是「绝不僵尸化」。所以更新触发的退出
+  // 走独立短预算：10s 内清不完直接 force exit，漏网的交给安装器补刀。
+  // 判别串出现在 trigger 前缀即可命中（runAppCleanupAndExit 的 trigger 直传）。
+  const APP_UPDATE_QUIT_TRIGGER_PREFIX = 'update install';
+  const APP_UPDATE_CLEANUP_WATCHDOG_MS = 10_000;
+
   // While the quit confirmation is open on macOS, the parentless alert runs a
   // nested native loop: app.exit() only stops that modal session and the main
   // loop never quits, leaving a process that ignores every later exit call
@@ -19554,12 +20239,22 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // renderer 还活着，清理流程该走的消息照走。
     hideAppWindowsForQuit();
 
+    // 更新触发的退出走短预算（见 APP_UPDATE_CLEANUP_WATCHDOG_MS 注释）：
+    // 应用侧清不完就退，安装器侧的 kill 循环 + 目录锁探测会兜底。
+    // trigger 形态：'Windows update install' / 'macOS update install' /
+    // 'Windows update installer wizard'（直接调用）或
+    // 'before-quit:bypass:Windows update install'（经 gate 透传）——都含
+    // 'update install' 串，前缀用 indexOf 覆盖两种形态。
+    const isUpdateQuit = trigger.includes(APP_UPDATE_QUIT_TRIGGER_PREFIX);
+    const watchdogBudgetMs = isUpdateQuit
+      ? APP_UPDATE_CLEANUP_WATCHDOG_MS
+      : APP_CLEANUP_WATCHDOG_MS;
     const watchdog = setTimeout(() => {
       console.error(
-        `[Main] App cleanup did not finish within ${APP_CLEANUP_WATCHDOG_MS}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`,
+        `[Main] App cleanup did not finish within ${watchdogBudgetMs}ms (trigger=${trigger}, stuck at step: ${currentAppCleanupStep}), forcing exit`,
       );
       exitAppProcess(1);
-    }, APP_CLEANUP_WATCHDOG_MS);
+    }, watchdogBudgetMs);
 
     // 把 trigger 传进去：runAppCleanup 的 reason 默认值是 'quit'，之前所有退出
     // 路径（用户确认/bypass/信号/force-exit）在 happy path 上都只打 'quit'，
@@ -19593,8 +20288,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // bypass = 程序化退出（更新安装/relaunch/OS 关机）先 armBypass 再 app.quit()，
       // quitAppWithoutConfirmation 已经打过它的 reason，这里补 verdict 一行，
       // 让 cleanup 日志（trigger=before-quit:bypass）可直接归因。
+      // reason 优先拼进 trigger：更新安装的退出需要被看门狗识别（短预算），
+      // 也让 cleanup 日志直接回答「谁触发的退出」而不是统一的 bypass。
+      const bypassReason = appQuitConfirmationGate.takeArmedBypassReason();
       console.log('[Main] before-quit: quitting without confirmation (verdict=bypass)');
-      runAppCleanupAndExit('before-quit:bypass');
+      runAppCleanupAndExit(bypassReason ? `before-quit:bypass:${bypassReason}` : 'before-quit:bypass');
       return;
     }
 
@@ -19674,6 +20372,82 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log(`[Migration] User data migration result: ${result.status}`);
   };
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Test 包 laya 全量 bootstrap（2026-11-16 自 model_router 16c2eaf5 移植）：
+  // test profile 双击即用——env 全套注入 + 包内烘焙 key，零启动器、零外部密钥。
+  //   · key：包内 Resources/laya-test/New_api_key.txt（extraResources 随
+  //     test 构建烤入，prod 构建不烤）。缺 key / 非 test profile 时本函数不注入
+  //     任何键值——不开半条链（honest-error）。
+  //   · dev（profile=dev）与其它环境零影响，实验台环境变量优先级不变
+  //     （setDefault 只补缺省，不覆盖显式注入）。
+  // ─────────────────────────────────────────────────────────────────────────
+  const LAYA_TEST_ENDPOINT = 'https://model-api-test.maas.com.cn/v1/systemone';
+  const LAYA_TEST_MODEL = 'xjyh-jev-1.1';
+  const LAYA_TEST_KEY_FILE = path.join(process.resourcesPath ?? '', 'laya-test', 'New_api_key.txt');
+
+  const readBundledLayaTestApiKey = (): string => {
+    if (!app.isPackaged || !process.resourcesPath) return '';
+    try {
+      return fs.readFileSync(LAYA_TEST_KEY_FILE, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const applyTestLayaDefaults = (): void => {
+    if (APP_PROFILE !== 'test') return;
+    const setDefault = (key: string, value: string): void => {
+      if (!process.env[key]) process.env[key] = value;
+    };
+    // 2026-11-17（key认证改动说明.txt）：laya 判档不再依赖包内烤 key，改走本地
+    // token proxy + 登录凭证（proxy 收到请求后无条件用自己的登录凭证覆盖
+    // Authorization，客户端 key 字段不会外发）。换账号/换环境自动生效，包内
+    // 不再有明文 key。
+    //   apiKey 必须是「非空占位符」：layaTierChain 在 apiKey 为空时直接返回
+    //   not_ready 不发请求——占位符让链路起跑，真实凭证由 proxy 注入。
+    //   后端前提：NewAPI 管理后台须给 nextclaw 分组开通 xjyh-jev-1.1 渠道授权，
+    //   未开通时上游 503（No available channel）→ laya 腿走既有兜底（ic-model），
+    //   不炸判档主链。
+    const bundledKey = readBundledLayaTestApiKey();
+    const proxyPort = getOpenClawTokenProxyPort();
+    if (proxyPort) {
+      const proxySystemoneUrl = `http://127.0.0.1:${proxyPort}/v1/systemone`;
+      setDefault('COWORK_L2_LAYA_ENDPOINT', proxySystemoneUrl);
+      setDefault('COWORK_L2_LAYA_API_KEY', 'proxy-session-token');
+      setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', proxySystemoneUrl);
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', 'proxy-session-token');
+    } else if (bundledKey) {
+      // 兜底：proxy 未就绪时回退直连（仅当包内仍烤了 key——新包不再烤，
+      // 此分支自然失效，见 electron-builder-config 的 extraResources 说明）。
+      setDefault('COWORK_L2_LAYA_ENDPOINT', LAYA_TEST_ENDPOINT);
+      setDefault('COWORK_L2_LAYA_API_KEY', bundledKey);
+      setDefault('NEXTWORK_LAYA_ACTIVE_ENDPOINT', LAYA_TEST_ENDPOINT);
+      setDefault('NEXTWORK_LAYA_ACTIVE_API_KEY', bundledKey);
+    }
+    setDefault('COWORK_ROUTING_CHAIN', 'next');
+    setDefault('COWORK_L3_MODE', 'strict');
+    setDefault('COWORK_L2_CHAIN', 'laya');
+    setDefault('COWORK_L2_SHADOW_RACE', '0');
+    setDefault('COWORK_L2_LAYA_TIMEOUT_MS', '2000');
+    setDefault('COWORK_L2_LAYA_FALLBACK_MODEL', 'ic-model');
+    setDefault('COWORK_L2_LAYA_MODEL', LAYA_TEST_MODEL);
+    setDefault('NEXTWORK_LAYA_ACTIVE_ENABLED', '1');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODE', 'active');
+    setDefault('NEXTWORK_LAYA_ACTIVE_SCOPE', 'all');
+    setDefault('NEXTWORK_LAYA_ACTIVE_CONTROL_PERCENT', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_MARGIN', '0.10');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MIN_CONFIDENCE', '0');
+    setDefault('NEXTWORK_LAYA_ACTIVE_TIMEOUT_MS', '900');
+    setDefault('NEXTWORK_LAYA_ACTIVE_MODEL', LAYA_TEST_MODEL);
+    // 双击图标也写 trace（观测与启动器一致）；缺 key 时 Stage2 gate 仍会后端证伪，
+    // 但判档/路由链已可用。
+    setDefault('LAYA_NATIVE_TRACE_ENABLED', '1');
+    console.log(
+      `[LayaTestDefaults] test-profile env applied (auth=${proxyPort ? 'token-proxy' : bundledKey ? 'bundled-key(fallback)' : 'MISSING'},`
+      + ' chain=laya no-shadow-race, stage2=full-active, routing=next/strict)',
+    );
+  };
+
   const initApp = async () => {
     const profiler = new StartupProfiler();
 
@@ -19682,6 +20456,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     await app.whenReady();
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
+    // 2026-11-13：test 包的 laya 全量默认要赶在任何一轮对话 / cron / 判档读
+    // 环境变量之前注入——放 whenReady 后第一拍。
+    applyTestLayaDefaults();
 
     // 注入意图路由的评分目录（2026-11-09 评分/队列动态化）：intentModelRouting
     // 的维度分/综合分与 coworkAutoFailover 的动态候选链都从这里惰性读取
@@ -19742,6 +20519,33 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
 
+    // [PrefCarry] 1120：跨 profile 更新的外观偏好携带。现场：dev（深色）→
+    // 安装 2.0.0 test 渠道包 → APP_PROFILE 随安装器签名切成 test → userData
+    // 换成 NextWorkTest 旧目录 → 主题「被重置」。深色值在旧库里完好，这里
+    // 从 handoff 标记指向的旧 profile 库携带 theme/themeId/language/字号到
+    // 当前库（只带≠出厂默认的值，防止默认值反向覆盖）。必须早于窗口创建：
+    // getInitialTheme 的 ?theme= 首帧注入与窗口底色都读 app_config。
+    try {
+      const carryoverResult = applyUpdateProfilePrefCarryover({
+        currentProfile: APP_PROFILE,
+        userDataPath: app.getPath('userData'),
+        appDataRoot: path.dirname(app.getPath('userData')),
+        siblingAppNames: ALL_APP_NAMES,
+        dbFilename: DB_FILENAME,
+        readAppConfig: () => store?.get<Record<string, unknown>>('app_config'),
+        writeAppConfig: next => { store?.set('app_config', next); },
+      });
+      if (carryoverResult && carryoverResult.carriedKeys.length > 0) {
+        console.log(
+          `[Main] initApp: pref carryover applied from profile ${carryoverResult.sourceProfile}: `
+          + carryoverResult.carriedKeys.join(', '),
+        );
+      }
+    } catch (prefCarryError) {
+      // 携带是纯增益：失败绝不能挡启动。
+      console.warn('[Main] initApp: update profile pref carryover failed:', prefCarryError);
+    }
+
     // [2026-11-11] 重进后的「重启打断」报错提速：引擎冷启动前直读 state 库预判。
     // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库
     // （cron_jobs.state_json），但正式对账要等「引擎冷启动 → ws 握手 → 15s 轮询」
@@ -19788,7 +20592,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     })();
 
     registerDistillationHandlers({
-      refreshWorkingDirectory: refreshImSessionWorkingDirectoriesForAgent,
+      // [2026-11-20] refreshWorkingDirectory（agent 目录热更新刷 IM 会话）已随单向泵
+      // 拆除移除：已有 IM 会话 cwd 不再被 agent 默认目录改写（方案 A，见
+      // openclawChannelSessionSync 复用路径注释）。
       bindIM: (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings),
       db: store.getDatabase(),
       transaction: operation => getCoworkStore().runSessionTransaction(operation),
@@ -20000,14 +20806,27 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 别抢答」）这才放行。第一趟没落条的那批在这里补上 —— 整条仍是「引擎冷启动
     // 之前」，比等 gateway ready 后的 15s 轮询早几十秒。两趟幂等（闸④⑤），
     // 第一趟已落条的会被 hasErrorNotice 拦下。
+    // [2026-11-17 补兜底] 第一趟 IIFE 自带 try/catch（reconcile 失败返回 []），
+    // 这趟当年漏了同款——reconcile 内部任何异常（现场：router 无监听者时
+    // ERR_UNHANDLED_ERROR）会一路穿出 initApp，createWindow 永不执行、进程
+    // code 0 退出。对齐第一趟的承诺：单条失败记 warn，其余条目继续，绝不
+    // 中断启动。（router 层已治本 emitErrorSafe，这里是纵深防御。）
     if (startupInterruptedSnapshots.length > 0) {
       const runtimeAdapter = openClawRuntimeAdapter;
       for (const snapshot of startupInterruptedSnapshots) {
         if (snapshot.lastRunAtMs === null || !runtimeAdapter) continue;
-        runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
-          snapshot.jobId,
-          snapshot.lastRunAtMs,
-        );
+        try {
+          runtimeAdapter.reconcileUnsurfacedInterruptedCronRun(
+            snapshot.jobId,
+            snapshot.lastRunAtMs,
+          );
+        } catch (error) {
+          console.warn(
+            '[CronRunStatus] startup second-pass reconcile failed for one snapshot (others continue):',
+            `Job ${snapshot.jobId}.`,
+            error,
+          );
+        }
       }
     }
     // Inject store getter into claudeSettings
@@ -20123,6 +20942,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         },
       });
       console.log('[Main] OpenClaw token proxy started');
+      // 2026-11-18（算法 P0 定位，test 包实测）：applyTestLayaDefaults 早于 proxy
+      // 启动执行（initApp 第一拍），getOpenClawTokenProxyPort() 此刻为 null；
+      // 而新包不再烤 key（bundledKey 为空）——两个分支都不进，laya 的
+      // endpoint/apiKey 从未注入，resolveL2ChainMode() 三要素不全回退 race。
+      // 现场形态：判档腿全是 ic-model/ic-model-bk 重试（每轮多 ~500ms），
+      // 台账 l2Chain=null，proxy 日志零条 /v1/systemone。
+      // 修复：proxy 就绪后补一次（setDefault 只在 env 未设置时写入，幂等；
+      // 老包若烤了 key，第一拍已注入直连，这里不会覆盖）。
+      applyTestLayaDefaults();
       // Upstream warmup — see prewarmTokenProxyUpstream above. Gated by the
       // tier-routing flags (direct channel + engine sessions.patch channel)
       // so default runs are untouched.

@@ -101,14 +101,38 @@ export interface CoworkMessageMetadata {
    */
   optimisticPending?: boolean;
   isThinking?: boolean;
+  /**
+   * 工具调用的参数还在流式生成中（引擎 phase: input_delta）。此时调用还没
+   * 开始执行，是占位步骤；引擎会随事件带上实时 diff（liveEditDiff）。
+   * 上游 LobsterAI 同名字段，抄自其 types。
+   */
+  isGenerating?: boolean;
+  /**
+   * 参数流式期间的实时 +N/-N 行数计数（引擎 input_delta 事件的 diff 字段，
+   * 主进程 handleToolInputDelta 写入）。只在 isGenerating 期间有意义。
+   */
+  liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
+  /** 本轮被自愈重驱作废的正文（同 main 端 CoworkMessageMetadata 同名字段）。 */
+  supersededByRecovery?: boolean;
   skillIds?: string[];
+  /**
+   * 2026-11-24 文字点名技能仲裁：路由赢过用户点名时随最终 assistant 消息下发，
+   * 渲染层在产出文件下方画小灰字「说明一下路由：…没用上」。同 main 端同名字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
   skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
   imageAttachmentPreviews?: CoworkImageAttachmentPreview[];
+  imageEdits?: import('../../shared/imageEditing/types').ImageEditMessageSnapshot[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -306,6 +330,8 @@ export interface OpenClawGatewayRepairResult {
 }
 
 export interface CoworkUserMemoryEntry {
+  revision?: string;
+  entryRef?: number;
   id: string;
   text: string;
   section?: string;

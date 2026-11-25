@@ -85,6 +85,8 @@ interface ProposalListProps {
   /** 「修改」被锁住时点下去的回调（锁住仍可点，点了弹一句提示，见 ProposalDetail 同名 prop）。 */
   onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
+  /** 【2026-11-18 S4】已应用提案的「回退上一版」，透传给 ProposalDetail。 */
+  onRollback?: (entry: SkillProposalManifestEntry) => void;
 }
 
 const ProposalList: React.FC<ProposalListProps> = ({
@@ -102,6 +104,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
   onAdjust,
   onAdjustBlocked,
   onReject,
+  onRollback,
 }) => {
   const [activeTab, setActiveTab] = useState<ProposalTabKey>('pending');
   const [search, setSearch] = useState('');
@@ -558,6 +561,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
               onAdjust={onAdjust}
               onAdjustBlocked={onAdjustBlocked}
               onReject={onReject}
+              onRollback={onRollback}
             />
           ) : (
             <div className="mx-auto flex min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">

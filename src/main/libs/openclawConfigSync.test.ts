@@ -448,6 +448,45 @@ describe('buildProviderSelection — DeepSeek DSML compat', () => {
   });
 });
 
+describe('buildProviderSelection — GLM reasoning effort 兜底（1118）', () => {
+  const buildModel = (modelId: string) => buildProviderSelection({
+    apiKey: 'test-key',
+    baseURL: 'https://example.com/v1',
+    modelId,
+    apiType: 'openai',
+    providerName: ProviderName.LobsteraiServer,
+  }).providerConfig.models[0];
+
+  // 现场见 isLobsteraiGlmReasoningModel 注释：glm-5.3 无兜底时 effort 意图被
+  // 静默丢弃，「发3个成语」跑出 160 秒。值域 low/high/max 是网关真机实测
+  // （minimal/medium 400）。zai thinkingFormat 打开引擎 thinking 双参数形态。
+  test('declares zai format, effort gate, glm-native value range and level map for glm models', () => {
+    const model = buildModel('glm-5.3');
+    expect(model?.compat).toMatchObject({
+      thinkingFormat: 'zai',
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['low', 'high', 'max'],
+    });
+    // 语义档显式映射进 glm 值域（medium→high 保「中等偏强」意图，不经降级链）。
+    expect(model?.thinkingLevelMap).toMatchObject({
+      minimal: 'low',
+      low: 'low',
+      medium: 'high',
+      high: 'high',
+      xhigh: 'max',
+      max: 'max',
+    });
+  });
+
+  test('covers glm version variants but not unrelated ids', () => {
+    expect(buildModel('glm-5.3')?.compat?.thinkingFormat).toBe('zai');
+    expect(buildModel('GLM-4.7')?.compat?.thinkingFormat).toBe('zai');
+    // 非 glm id 不扩面（与 kimi 兜底同纪律）。
+    expect(buildModel('qwen3.6-flash')?.compat?.thinkingFormat).toBeUndefined();
+    expect(buildModel('deepseek-v4-flash-0731')?.compat?.thinkingFormat).toBe('deepseek');
+  });
+});
+
 describe('pickServerImageFallbackModelId', () => {
   test('prefers the first configured vision candidate present in the manifest', () => {
     expect(pickServerImageFallbackModelId([

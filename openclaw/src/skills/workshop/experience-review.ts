@@ -29,6 +29,9 @@ import { assertSkillReviewRunSucceeded } from "./review-outcome.js";
 import type { SkillWorkshopProposalMutationBudget } from "./types.js";
 
 // 2026-10-31 与 HISTORY_SCAN_MIN_MODEL_ITERATIONS 同步：同一对话满 5 轮即入审阅（原 10）。
+// 2026-11-24：历史扫描侧的深度门槛已删（用户拍板，见 history-scan-transcript.ts 头注释）。
+// 本常量属实时经验审阅路由，该路由已撤（reason=route-removed, history-scan-only），
+// 现为死代码，保留待路由整体清理时一并处理。
 const EXPERIENCE_REVIEW_MIN_MODEL_ITERATIONS = 5;
 const EXPERIENCE_REVIEW_IDLE_MS = 30_000;
 const EXPERIENCE_REVIEW_RETRY_IDLE_MS = 30_000;

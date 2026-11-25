@@ -135,6 +135,7 @@ export function writeSkillCatalog(
   count: number;
   skillKeys: string[];
   indexEntries: TurnSkillIndexEntry[];
+  entries: SkillCatalogEntry[];
   catalogDir: string;
 } {
   const catalogDir = path.join(generatedRoot, SkillCatalog.Id);
@@ -162,6 +163,7 @@ export function writeSkillCatalog(
     count,
     skillKeys,
     indexEntries,
+    entries: visibleEntries.map(entry => ({ ...entry, modelVisible: true })),
     catalogDir,
   };
 }

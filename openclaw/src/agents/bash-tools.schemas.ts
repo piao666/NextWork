@@ -24,6 +24,13 @@ const PROCESS_TOOL_ACTIONS = [
 /** Parameters accepted by the exec tool. */
 export const execSchema = Type.Object({
   command: Type.String({ description: "Shell command." }),
+  // LobsterAI: desktop step labels show this instead of the raw command.
+  description: Type.Optional(
+    Type.String({
+      description:
+        "Short non-technical summary of what this command does, in the user's language; shown to the user instead of the command.",
+    }),
+  ),
   workdir: Type.Optional(
     Type.String({
       description: "Omit/empty string: default; whitespace-only invalid.",
@@ -82,6 +89,7 @@ export const execCompletionSchema = Type.Omit(execSchema, ["yieldMs", "backgroun
 /** Parameters exposed by node-only exec surfaces. */
 export const nodeExecSchema = Type.Object({
   command: execSchema.properties.command,
+  description: execSchema.properties.description,
   workdir: execSchema.properties.workdir,
   env: execSchema.properties.env,
   timeoutSeconds: execSchema.properties.timeoutSeconds,

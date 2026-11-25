@@ -12,10 +12,15 @@
  *   const msg = t('imMissingCredentials', { fields: 'appId, appSecret' });
  */
 
+import { imageEditingTranslations } from '../shared/imageEditing/copy';
+import { mediaTranslations } from '../shared/media/copy';
+
 export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    ...imageEditingTranslations.zh,
+    ...mediaTranslations.zh,
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -259,6 +264,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     coworkErrorGatewayDisconnected: 'AI 引擎连接中断，请重试。',
+    // 2026-11-17（诊断包 870cb238）：turn 起跑段网关 ws 客户端连接超时（网关慢启动
+    // 窗口）。主进程落库时带 errorKey=GatewayConnectTimeout，渲染侧错误条据此弹出
+    // warning。文案刻意说明「已自动重试仍未成功」—— 主进程 retryPreEngineFailureOnce
+    // 先就地重试过一轮，落到这条时重试已用尽（用户口径「要么成功，要么失败；失败
+    // 显示 warning 组件」）。⚠️ 必须与 renderer/services/i18n.ts 逐字相同。
+    coworkErrorGatewayConnectTimeout: 'AI 引擎正在启动，自动重试后仍未连接成功。请再次点击重试，或稍等片刻后重新发送。',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
     // 2026-10-22 补「或更换模型」。改因：上游 504 现场（诊断包 ac62432f）里引擎把
@@ -344,13 +355,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 兜底那句「模型请求失败」正是用户被支错方向的原因。
     coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
-    // `Cron job disabled by operator.`）。这条的形态翻过三轮（详见
-    // openclawRuntimeAdapter 的 markCronSessionFinished 失败分支注释）：静默 →
-    // 错误条（2026-10-12 拍板）→ 2026-11-07 第三态 —— 落进会话但**不**点亮
-    // 错误条：一条不带 error metadata 的中性通知（灰提示卡）+ 会话按正常收尾
-    // 置 completed。用户主动暂停是正常收尾，不是故障。文案与定时任务详情页 /
-    // 运行历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key
-    // 的兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
+    // `Cron job disabled by operator.`）。这条的形态翻过多轮（详见
+    // openclawRuntimeAdapter 的 settleCronRunDisabledByOperator 注释）：静默 →
+    // 错误条（2026-10-12 拍板）→ 第三态中性通知（2026-11-07）→ 走 warning
+    // 组件（2026-11-12）→ **2026-11-17 起按报错处理**：会话状态直接置 error，
+    // 左侧任务列表那一行亮红色告警。文案本身不变，仍与定时任务详情页 / 运行
+    // 历史一字不差 —— 同一个事件在界面上只有一种说法（renderer 侧同 key 的
+    // 兄弟条目 scheduledTasksRunCancelledJobPaused 与它同句）。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
     // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job removed by operator.` 或 `Cancelled by operator.`，见
@@ -427,6 +438,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     scheduledTasksInvalidCronTimezone: 'Cron 时区名无效。请填写标准 IANA 时区名；中国时区请填 Asia/Shanghai（beijing、shanghai 这类城市名引擎不认）。',
     scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
     scheduledTasksRunCancelled: '本次运行已取消。',
+    // 2026-11-19 产品第 2 条：与 renderer/i18n 一字不差（isNamedCauseCopy 整句
+    // 比对），不带插值。判词来源见 scheduledTaskOnlyErrorKeys.ts。
+    scheduledTasksRunSlotOverlappedByManualRun: '这次计划执行与手动执行时间相近，已暂停本次执行，任务将在下个计划时间正常运行。',
+    // 2026-11-19 产品第 4 条（main 侧落库对话流提示条用）。与 renderer 一字不差。
+    scheduledTasksRunQueuedBehindActiveRun: '任务正在执行中，本次执行将在当前运行结束后自动开始。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksFormValidationModelUnavailable: '当前任务模型已不可用，请重新选择',
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
@@ -434,6 +450,16 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差，也刻意不带插值（同上）。开头先说「这次运行超时」：
     // 超时被引擎洗成「没有生成回复」的误导（见 timeoutFailure.ts）正靠这条纠正。
     coworkErrorCronTimeoutRetriesExhausted: '这次运行超时了，自动重试 3 次也没成功，本轮已停止。可以稍后手动重跑，或给这个任务换个模型。',
+    // [2026-11-16] Auto 兜底介入：连续失败 3 次，从下一轮起自动换模型跑。
+    // 中性提示（不是错误条——各轮失败已有各自出口），刻意不带插值（同上纪律）。
+    // 不说「重试」：这是切换运行方式，不是把同一轮再跑一遍。落点见
+    // CoworkErrorI18nKey.CronAutoFallbackEngaged。
+    coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 {count} 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
+    coworkErrorCronAutoFallbackModelUnavailable: '这个任务原本指定的模型 {model} 已不在可用模型列表中，目前由自动选择的模型继续执行。请在任务设置里重新选择模型，保存后即恢复为你指定的模型。',
+    // [2026-11-16] Auto 兜底用尽：连 6 次失败（3 次原模型 + 3 次自动换模型），
+    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。落点见
+    // CoworkErrorI18nKey.CronAutoFallbackExhausted。
+    coworkErrorCronAutoFallbackExhausted: '这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，或检查任务配置和模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
     // 那条的落点 —— 那条是「该有产出却没有」，重跑有意义；这条重跑还是同一个结果）。
@@ -759,6 +785,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    ...imageEditingTranslations.en,
+    ...mediaTranslations.en,
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',
@@ -970,6 +998,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorGatewayHeapOutOfMemory: 'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     coworkErrorGatewayDisconnected: 'AI engine connection lost. Please retry.',
+    // 2026-11-17 (bundle 870cb238): pre-engine gateway client connect timeout during
+    // slow gateway startup. Must stay identical to renderer/services/i18n.ts.
+    coworkErrorGatewayConnectTimeout: 'The AI engine was starting up and could not be reached even after an automatic retry. Please retry, or resend in a moment.',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
     // 2026-10-22: added "or switch to a different model" alongside the Chinese copy
@@ -1075,12 +1106,25 @@ browserCredentialApprovalHeader: 'Saved login',
     scheduledTasksRunCancelledJobPaused:
       'The task was paused, so this run was cancelled.',
     scheduledTasksRunCancelled: 'This run was cancelled.',
+    scheduledTasksRunSlotOverlappedByManualRun:
+      'This scheduled run was too close to a manual run, so it was skipped; the task resumes at its next scheduled time.',
+    scheduledTasksRunQueuedBehindActiveRun:
+      'The task is currently running; this execution will start automatically once the active run finishes.',
     scheduledTasksModelTemporarilyUnavailable:
       'The task model is temporarily unavailable. Please try again later or select another model.',
     scheduledTasksFormValidationModelUnavailable:
       'The task model is unavailable. Please select another',
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     coworkErrorCronTimeoutRetriesExhausted: 'This run timed out, and 3 automatic retries did not get through either, so this run was stopped. Run the task again later, or give it a different model.',
+    // Auto fallback engaged after 3 consecutive failures: from the next cycle the engine picks
+    // a model on its own. Neutral notice (each failure already has its own exit), no placeholder
+    // interpolation (same discipline). See CoworkErrorI18nKey.CronAutoFallbackEngaged.
+    coworkErrorCronAutoFallbackEngaged: 'This task failed {count} times in a row, so from the next run it will automatically use other models. Once a run succeeds, it switches back to the original model.',
+    coworkErrorCronAutoFallbackModelUnavailable: 'The model {model} pinned on this task is no longer in the available model list, so the task keeps running with automatically selected models. Re-pick a model in the task settings; once saved, the task uses your choice again.',
+    // Auto fallback exhausted: 6 consecutive failures (3 on the pinned model + 3 on auto), and
+    // the task switch has been turned off (config and history kept; it can be re-enabled).
+    // See CoworkErrorI18nKey.CronAutoFallbackExhausted.
+    coworkErrorCronAutoFallbackExhausted: 'This task kept failing even after switching models automatically — 6 failures in total — so it has been turned off automatically. You can re-enable it, or check the task setup and its model.',
     // An unattended cron run ended silently on purpose (the model replied NO_REPLY), so the
     // conversation gets one line explaining the blank. Deliberately does NOT suggest running
     // the task again — there was nothing to deliver, so a rerun lands in the same place. See

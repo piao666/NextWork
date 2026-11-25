@@ -372,7 +372,7 @@ export const EnterpriseAccountMenu = ({
             <strong className="font-medium text-foreground">
               {formatCredits(context.memberQuota.remaining)}
               <span className="font-normal text-secondary">
-                {' / '}{formatCredits(context.memberQuota.limit)} {i18nService.t('authCreditsUnit')}
+                {' / '}{formatCredits(context.memberQuota.limit)} {i18nService.t('authUsageUnit')}
               </span>
             </strong>
           </div>

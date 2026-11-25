@@ -25,6 +25,7 @@ import {
   persistQueuedCronRunReservations,
   releaseQueuedCronRun,
   reserveQueuedCronRun,
+  resolveCronDeliveryTargetKey,
   resolveRunConcurrency,
   setCronRunCapacityListener,
   tryAcquireCronRunSlots,
@@ -217,8 +218,19 @@ async function onAdmittedTimer(state: CronServiceState) {
         return [];
       }
 
-      const admissionReleases = tryAcquireCronRunSlots(state, due.length);
-      const admittedDue = due.slice(0, admissionReleases.length);
+      // Delivery-target serialization (2026-11-13): jobs announcing into the same
+      // IM conversation must not run concurrently — their overlapping
+      // reconciliations delete each other's session rows. A target-blocked job
+      // gets no slot here (null), stays unreserved, and is retried by the
+      // capacity wake once the occupying run for its target finishes.
+      const admissionSlots = tryAcquireCronRunSlots(
+        state,
+        due.map((job) => ({ id: job.id, targetKey: resolveCronDeliveryTargetKey(job) })),
+      );
+      const admittedDue = due.filter((_, index) => admissionSlots[index] != null);
+      const admissionReleases = admissionSlots.filter(
+        (release): release is () => void => release != null,
+      );
       if (admittedDue.length < due.length) {
         // Keep unreserved work durable and wake it as soon as shared capacity
         // becomes available. A partial batch gates that wake until its own

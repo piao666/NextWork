@@ -83,16 +83,48 @@ const ZH_SUPPRESSED_RE =
 const ZH_ANNOUNCED_RE =
   /\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用[^）]*）。最终回复的正文就是要送给对方的内容本身[^。]*。/;
 
+/**
+ * 手动触发(测试运行)专用句:引擎在 userInvoked 轮的前言最末尾追加(见
+ * run-prepare-runtime.ts 的 userInvokedLine,2026-11-09 拍板加进 prompt)。这句是
+ * 给模型看的执行纪律(本轮必须产出、别回 NO_REPLY),对看对话的用户没有意义——
+ * 2026-11-20 用户拍板「可以让 AI 知道,但是用户知道没意义」:prompt 保留,展示侧剥。
+ * 句尾的 token(NO_REPLY)是 SILENT_REPLY_TOKEN 插值,只认插值、不认具体值;
+ * 整句其余部分引擎逐字固定。
+ */
+const ZH_USER_INVOKED_RE =
+  /\s*本轮为用户手动触发的测试运行：必须按当前时间实际执行任务并给出结果，不要回复\s*\S+?。\s*$/;;
+
+/**
+ * 近史 FOOTER 的手动版改写(run-recent-history.runtime.ts 的
+ * RECENT_RUN_FOOTER_MANUAL,引擎只在 userInvoked 轮注入,位于历轮回灌块末尾):
+ * 「本轮是用户手动触发的立即执行(测试运行)…」。它跟着回灌块走,正常路径由
+ * cronRecentRunHistory 的 FOOTER 正则收尾;但历史 FOOTER 匹配按自动版末句锚定,
+ * 手动版尾部不同——2026-11-20 实测 17:06 会话里它裸露在 user 气泡里。这里兜底
+ * 剥一次(幂等,已被回灌块正则收走的文本不会再匹配)。
+ */
+const ZH_RECENT_RUN_FOOTER_MANUAL_RE =
+  /\s*本轮是用户手动触发的立即执行（测试运行），按当前时间实际运行一次：上面关于发送频率的限制不适用于本轮——即使历史里已有今天的产出，也要照常完成本轮任务并交付结果，仅避开已出现过的具体条目即可。\s*$/;;
+
 /** 快速守卫:不含任一锚点的普通消息直接返回,不给正则做功。 */
 const EN_ANCHOR = 'This is an unattended scheduled run.';
 const ZH_ANCHOR = '这是一次无人值守的定时任务运行。';
+const ZH_MANUAL_ANCHOR = '本轮为用户手动触发的测试运行';
+const ZH_FOOTER_MANUAL_ANCHOR = '本轮是用户手动触发的立即执行';
 
 /**
  * 把用户消息里引擎拼进去的无人值守前言整段删掉,只留下用户自己的内容。
  * 幂等,且不会碰不含该文案的消息。
  */
 export function stripCronUnattendedPreamble(text: string): string {
-  if (!text || (!text.includes(EN_ANCHOR) && !text.includes(ZH_ANCHOR))) return text;
+  if (
+    !text
+    || (!text.includes(EN_ANCHOR)
+      && !text.includes(ZH_ANCHOR)
+      && !text.includes(ZH_MANUAL_ANCHOR)
+      && !text.includes(ZH_FOOTER_MANUAL_ANCHOR))
+  ) {
+    return text;
+  }
   return text
     .replace(EN_CORE_RE, '')
     .replace(EN_TRUSTED_RE, '')
@@ -101,5 +133,7 @@ export function stripCronUnattendedPreamble(text: string): string {
     .replace(ZH_TRUSTED_V2_RE, '')
     .replace(ZH_TRUSTED_V3_RE, '')
     .replace(ZH_SUPPRESSED_RE, '')
-    .replace(ZH_ANNOUNCED_RE, '');
+    .replace(ZH_ANNOUNCED_RE, '')
+    .replace(ZH_USER_INVOKED_RE, '')
+    .replace(ZH_RECENT_RUN_FOOTER_MANUAL_RE, '');
 }

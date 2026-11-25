@@ -28,7 +28,8 @@ function createTempFile(fileName: string, content: string): string {
 function toLocalFileUrl(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   const pathForUrl = normalized.startsWith('/') ? normalized : `/${normalized}`;
-  return `localfile://${pathForUrl.split('/').map(encodeURIComponent).join('/')}`;
+  // 与渲染进程一致：带占位 host（空 host 的 localfile:/// 在 Blink 里是 Invalid URL）。
+  return `localfile://local${pathForUrl.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 describe('artifact local file protocol', () => {
@@ -44,6 +45,19 @@ describe('artifact local file protocol', () => {
   test('resolves localfile URLs back to absolute file paths', () => {
     const filePath = createTempFile('generated video.mp4', '0123456789');
     expect(path.normalize(getLocalFileProtocolPath(toLocalFileUrl(filePath)))).toBe(path.normalize(filePath));
+  });
+
+  test('placeholder host is stripped on every platform shape', () => {
+    // 占位 host 是新 URL 形态（strict parser 才认），必须原样还原成路径。
+    expect(getLocalFileProtocolPath('localfile://local/C%3A/Users/a%20b/clip.mp4'))
+      .toBe(process.platform === 'win32' ? 'C:/Users/a b/clip.mp4' : '/C:/Users/a b/clip.mp4');
+    expect(getLocalFileProtocolPath('localfile://localhost/C%3A/Users/a/clip.mp4'))
+      .toBe(process.platform === 'win32' ? 'C:/Users/a/clip.mp4' : '/C:/Users/a/clip.mp4');
+  });
+
+  test('legacy empty-host URLs still resolve (backwards compatibility)', () => {
+    expect(getLocalFileProtocolPath('localfile:///C%3A/Users/a/clip.mp4'))
+      .toBe(process.platform === 'win32' ? 'C:/Users/a/clip.mp4' : '/C:/Users/a/clip.mp4');
   });
 
   test('recovers paths that were previously prefixed with cwd and MEDIA marker', () => {

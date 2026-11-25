@@ -17,6 +17,8 @@ import {
 } from "../../test-utils/openclaw-test-state.js";
 import {
   getSkillCuratorStatus,
+  listConfirmedSessionIdsForScope,
+  readSkillConfirmedSessionCount,
   readSkillUsageByKey,
   readSkillUsageSessionWindow,
   registerSkillUsageTracking,
@@ -477,5 +479,220 @@ describe("skill usage session window", () => {
     expect(
       readSkillUsageByKey({ env: testState.env }, { sinceMs: 10 * DAY }).get("pdf"),
     ).toMatchObject({ sessionCount: 5 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1118（算法口径答复）：reject 也推进计数窗口。
+// 语义：这批证据已经看过并给出了结论（采纳或拒绝），之后的进化从该时刻起
+// 重新计数。防「rejected 不动窗口 ⇒ 计数仍 ≥3 ⇒ 下个 tick 再触发 ⇒ 再出提案
+// ⇒ 再 reject」的无限循环（每 tick 烧一次完整模型 run）。
+// ---------------------------------------------------------------------------
+describe("confirmed count window advances on reject (1118 算法口径)", () => {
+  const DAY = 24 * 60 * 60_000;
+
+  function seedConfirmed(
+    skillFile: string,
+    sessionId: string,
+    ts: number,
+    rootSessionId?: string,
+  ) {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    ensureSkillUsageSessionsSchema(database.db);
+    database.db
+      .prepare(
+        `INSERT INTO skill_usage_sessions (
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
+          applied_status, root_session_id
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
+      )
+      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
+  }
+
+  function seedTerminalProposal(
+    skillFile: string,
+    proposalId: string,
+    status: "applied" | "rejected",
+    terminalAt: string,
+  ) {
+    const skillDir = skillFile.replace(/[\/]SKILL\.md$/, "");
+    const now = new Date(terminalAt).toISOString();
+    const record = {
+      schema: "openclaw.skill-workshop.proposal.v1",
+      id: proposalId,
+      kind: "update",
+      status,
+      title: "demo",
+      description: "demo",
+      createdAt: now,
+      updatedAt: now,
+      draftHash: "hash",
+      draftFile: "PROPOSAL.md",
+      target: { skillName: "demo", skillKey: "demo", skillDir, skillFile },
+      scan: {},
+      ...(status === "rejected" ? { rejectedAt: terminalAt } : {}),
+    };
+    openOpenClawStateDatabase({ env: testState.env }).db
+      .prepare(
+        `INSERT INTO skill_workshop_proposals (
+          proposal_id, record_json, workspace_dir, kind, status,
+          created_at, updated_at, draft_hash${status === "applied" ? ", applied_at" : ""}
+        ) VALUES (?, ?, ?, 'update', ?, ?, ?, 'hash'${status === "applied" ? ", ?" : ""})`,
+      )
+      .run(
+        proposalId,
+        JSON.stringify(record),
+        skillDir,
+        status,
+        now,
+        now,
+        ...(status === "applied" ? [terminalAt] : []),
+      );
+  }
+
+  it("reject 后旧会话不计入窗口，需重新积累 confirmed", () => {
+    const file = testState.path("skills", "rejectdemo", "SKILL.md");
+    const rejectAt = new Date("2026-11-18T10:00:00Z").getTime();
+    // 3 个 confirmed 会话都在 reject 之前 —— 窗口推进后一个都不数。
+    seedConfirmed(file, "s1", rejectAt - 3 * DAY);
+    seedConfirmed(file, "s2", rejectAt - 2 * DAY);
+    seedConfirmed(file, "s3", rejectAt - DAY);
+    seedTerminalProposal(
+      file,
+      "demo-rejected-1",
+      "rejected",
+      new Date(rejectAt).toISOString(),
+    );
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(0);
+  });
+
+  it("reject 之后新增的 confirmed 会话照常计数", () => {
+    const file = testState.path("skills", "rejectdemo2", "SKILL.md");
+    const rejectAt = new Date("2026-11-18T10:00:00Z").getTime();
+    seedConfirmed(file, "old1", rejectAt - DAY);
+    seedTerminalProposal(
+      file,
+      "demo-rejected-2",
+      "rejected",
+      new Date(rejectAt).toISOString(),
+    );
+    // reject 之后攒了 3 个新 confirmed 会话 → 计数 = 3（可再触发）。
+    seedConfirmed(file, "new1", rejectAt + DAY);
+    seedConfirmed(file, "new2", rejectAt + 2 * DAY);
+    seedConfirmed(file, "new3", rejectAt + 3 * DAY);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+
+  it("无提案终态时保持全量计数（旧行为）", () => {
+    const file = testState.path("skills", "rejectdemo3", "SKILL.md");
+    seedConfirmed(file, "s1", 10 * DAY);
+    seedConfirmed(file, "s2", 10 * DAY);
+    seedConfirmed(file, "s3", 10 * DAY);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// 1118（算法口径答复）：按族去重——同一逻辑对话（主 + 子 agent）只计 1 次。
+// 族键 = COALESCE(root_session_id, session_id)；root 缺失的行自成族。
+// ---------------------------------------------------------------------------
+describe("confirmed count dedupes by session family (1118 算法口径)", () => {
+  const DAY = 24 * 60 * 60_000;
+
+  function seed(skillFile: string, sessionId: string, ts: number, rootSessionId?: string) {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    ensureSkillUsageSessionsSchema(database.db);
+    database.db
+      .prepare(
+        `INSERT INTO skill_usage_sessions (
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
+          applied_status, root_session_id
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
+      )
+      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
+  }
+
+  it("主会话 + 其子 agent 用同一技能 → 只计 1 次", () => {
+    const file = testState.path("skills", "familydemo", "SKILL.md");
+    // 主会话 s-main（root 列 NULL，自成根）+ 两个子（root=s-main）→ 一个族。
+    seed(file, "s-main", 10 * DAY);
+    seed(file, "s-child-1", 10 * DAY, "s-main");
+    seed(file, "s-child-2", 10 * DAY + 1, "s-main");
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(1);
+  });
+
+  it("三个不同族的会话 → 计 3 次（可触发）", () => {
+    const file = testState.path("skills", "familydemo2", "SKILL.md");
+    seed(file, "f1-main", 10 * DAY);
+    seed(file, "f1-child", 10 * DAY, "f1-main");
+    seed(file, "f2-main", 10 * DAY + 1);
+    seed(file, "f3-main", 10 * DAY + 2);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+
+  it("无 lineage 的独立会话各自成族（cron 孤儿 run 语义）", () => {
+    const file = testState.path("skills", "familydemo3", "SKILL.md");
+    // 三个 run 各自没有 root（root 列 NULL）→ COALESCE 回退自身 id → 3 个族。
+    seed(file, "cron-run-1", 10 * DAY);
+    seed(file, "cron-run-2", 10 * DAY + 1);
+    seed(file, "cron-run-3", 10 * DAY + 2);
+
+    expect(readSkillConfirmedSessionCount({ skillFile: file }, { env: testState.env })).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-20（单一链路）：历史扫描候选的 confirmed 门槛——过杆技能的
+// confirmed 会话（两种键形态）才进审阅池；明细表缺失返回 null。
+// ---------------------------------------------------------------------------
+describe("listConfirmedSessionIdsForScope (单一链路候选门槛)", () => {
+  const DAY = 24 * 60 * 60_000;
+
+  function seedConfirmed(skillFile: string, sessionId: string, ts: number, rootSessionId?: string) {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    ensureSkillUsageSessionsSchema(database.db);
+    database.db
+      .prepare(
+        `INSERT INTO skill_usage_sessions (
+          skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count,
+          applied_status, root_session_id
+        ) VALUES (?, ?, ?, ?, 'main', 1, 'confirmed', ?)`,
+      )
+      .run(skillFile, sessionId, ts, ts, rootSessionId ?? null);
+  }
+
+  it("过杆技能（confirmed≥3）的会话进集合，两种键形态都收录", () => {
+    const file = testState.path("skills", "gated-skill", "SKILL.md");
+    // 三个 confirmed 会话（族去重后=3 → 达标）。root 各自成族。
+    for (const [i, sid] of ["g1", "g2", "g3"].entries()) {
+      seedConfirmed(file, sid, (10 + i) * DAY, `root-${sid}`);
+    }
+    const ids = listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env });
+    expect(ids).not.toBeNull();
+    expect(ids!.has("g1")).toBe(true);
+    expect(ids!.has("g2")).toBe(true);
+    expect(ids!.has("g3")).toBe(true);
+  });
+
+  it("未达标技能（confirmed<3）的会话不进集合", () => {
+    const file = testState.path("skills", "cold-skill", "SKILL.md");
+    seedConfirmed(file, "c1", 10 * DAY);
+    seedConfirmed(file, "c2", 10 * DAY);
+    const ids = listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env });
+    expect(ids).not.toBeNull();
+    expect(ids!.has("c1")).toBe(false);
+    expect(ids!.has("c2")).toBe(false);
+  });
+
+  it("明细表缺失返回 null（调用方按无候选处理）", () => {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    database.db.exec("DROP TABLE IF EXISTS skill_usage_sessions");
+    expect(listConfirmedSessionIdsForScope({ agentId: "main", env: testState.env })).toBeNull();
   });
 });

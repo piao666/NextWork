@@ -483,6 +483,8 @@ export const OpenClawSchemaShape = {
             .optional(),
           approvalPolicy: z.union([z.literal("pending"), z.literal("auto")]).optional(),
           allowSymlinkTargetWrites: z.boolean().optional(),
+          // 1120：客户端下发的 C 端隐藏技能 key（有道系等）——自进化链路跳过。
+          hiddenSkillKeys: z.array(z.string().min(1)).optional(),
           maxPending: z.number().int().min(1).optional(),
           maxSkillBytes: z.number().int().min(1).optional(),
         })

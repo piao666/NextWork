@@ -10,6 +10,8 @@ type SkillWorkshopConfig = {
     historyScanIntervalDays: number;
   };
   allowSymlinkTargetWrites: boolean;
+  /** 1120：客户端下发的 C 端隐藏技能 key（有道系等）——自进化链路跳过它们。 */
+  hiddenSkillKeys: readonly string[];
   approvalPolicy: "pending" | "auto";
   maxPending: number;
   maxSkillBytes: number;
@@ -21,6 +23,7 @@ const DEFAULT_CONFIG: SkillWorkshopConfig = {
     historyScanIntervalDays: 0,
   },
   allowSymlinkTargetWrites: false,
+  hiddenSkillKeys: [],
   approvalPolicy: "auto",
   maxPending: 50,
   maxSkillBytes: 40_000,
@@ -75,6 +78,9 @@ export function resolveSkillWorkshopConfig(config?: OpenClawConfig): SkillWorksh
         30,
       ),
     },
+    hiddenSkillKeys: Array.isArray(raw.hiddenSkillKeys)
+      ? (raw.hiddenSkillKeys.filter((k): k is string => typeof k === "string" && k.length > 0))
+      : [],
     allowSymlinkTargetWrites: readBooleanOr(
       raw.allowSymlinkTargetWrites,
       DEFAULT_CONFIG.allowSymlinkTargetWrites,

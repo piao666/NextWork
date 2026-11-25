@@ -7,6 +7,10 @@
 import crypto from 'crypto';
 import http from 'http';
 
+import { MemoryErrorCode, MemoryWrite, type MemoryWriteRequest, type MemoryWriteResponse } from '../../shared/memory/constants';
+import { MemoryFileError } from './memoryFileAtomic';
+export type { MemoryWriteRequest, MemoryWriteResponse } from '../../shared/memory/constants';
+
 import {
   listenWithLoopbackPortCandidates,
   LOOPBACK_FIXED_PORT_BASES,
@@ -87,6 +91,10 @@ export type BrowserToolResponse = {
   isError?: boolean;
 };
 
+export type EditorToolRequest = BrowserToolRequest;
+export type EditorToolResponse = BrowserToolResponse;
+export type EditorToolHandler = (request: EditorToolRequest) => Promise<EditorToolResponse>;
+
 export type DingtalkTokenResponse = {
   accessToken: string;
   expiresAt: number;
@@ -108,39 +116,19 @@ export type WebSearchResponse = Record<string, unknown> & {
   success: boolean;
 };
 
-/**
- * MEMORY.md 受控写入请求。
- *
- * `text` 是模型给出的「一条事实」，主进程调用 `addMemoryEntry` 走完整的语义
- * 去重 gate（阈值 / 只差数字否决 / 长度下限都在那边）。这里刻意不接受
- * 「整份文件内容」或条目 id——agent 只有追加一条记忆这一种写入能力，改、删
- * 仍由用户通过设置页操作。
- *
- * **不接受 `section`**：`addMemoryEntry` 按文件尾部现存 heading 分组，没有
- * 「指定分组」这个参数。曾经透传过一个 `section` 字段，但它在这里被丢弃、
- * 永不生效——留着一个骗模型的参数比没有更糟。
- */
-export type MemoryWriteRequest = {
-  text: string;
+/** nextwork-widget-renderer 插件的出图回调（见 widgetRenderService.ts）。 */
+export type WidgetRenderBridgeRequest = {
+  sessionKey: string;
+  runId?: string;
+  toolCallId?: string;
+  title?: string;
+  widgetCode: string;
 };
 
-export type MemoryWriteResponse = {
-  success: boolean;
-  /** 本次是否真的新增了一条（false 且 success=true 表示命中判重）。 */
-  written?: boolean;
-  /** 命中判重时已有的那条（`OpenClawMemoryEntry` 形状）。 */
-  entry?: {
-    id: string;
-    text: string;
-    section?: string;
-  } | null;
-  /** 命中判重时的相似度（0–1）。 */
-  matchScore?: number;
-  duplicate?: boolean;
-  /** 文件在读写窗口内被别的写入方改动，调用方应重试。 */
-  conflict?: boolean;
-  error?: string;
-};
+export type WidgetRenderBridgeResponse =
+  | { action: 'replace'; widgetCode: string; model: string }
+  | { action: 'passthrough' }
+  | { action: 'block'; reason: string };
 
 export class McpBridgeServer {
   private server: http.Server | null = null;
@@ -151,8 +139,13 @@ export class McpBridgeServer {
   private onAskUserDismissCallback: ((requestId: string) => void) | null = null;
   private onMediaGenerationCallback: ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>) | null = null;
   private onBrowserToolCallback: ((request: BrowserToolRequest) => Promise<BrowserToolResponse>) | null = null;
+  private readonly editorTools = new Map<string, { editorName: string; handler: EditorToolHandler }>();
   private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
   private onWebSearchCallback: ((request: WebSearchRequest) => Promise<WebSearchResponse>) | null = null;
+  private onWidgetRenderCallback:
+    | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
+    | null = null;
+
   private onMemoryWriteCallback: ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>) | null = null;
 
   constructor(secret: string) {
@@ -162,6 +155,14 @@ export class McpBridgeServer {
 
   get port(): number | null {
     return this._port;
+  }
+
+  get memoryWriteCallbackUrl(): string | null {
+    return this._port ? 'http://127.0.0.1:' + this._port + MemoryWrite.BridgePath : null;
+  }
+
+  onMemoryWrite(callback: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>): void {
+    this.onMemoryWriteCallback = callback;
   }
 
   get askUserCallbackUrl(): string | null {
@@ -176,6 +177,10 @@ export class McpBridgeServer {
     return this._port ? `http://127.0.0.1:${this._port}/browser/tool` : null;
   }
 
+  editorCallbackUrl(route: string): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/${route}/tool` : null;
+  }
+
   get dingtalkTokenCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/dingtalk/token` : null;
   }
@@ -184,8 +189,8 @@ export class McpBridgeServer {
     return this._port ? `http://127.0.0.1:${this._port}/web-search` : null;
   }
 
-  get memoryWriteCallbackUrl(): string | null {
-    return this._port ? `http://127.0.0.1:${this._port}/memory/write` : null;
+  get widgetRenderCallbackUrl(): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/widget-render` : null;
   }
 
   /**
@@ -216,18 +221,18 @@ export class McpBridgeServer {
     this.onBrowserToolCallback = callback;
   }
 
+  onEditorTool(route: string, editorName: string, handler: EditorToolHandler): void {
+    this.editorTools.set(route, { editorName, handler });
+  }
+
   onWebSearch(callback: (request: WebSearchRequest) => Promise<WebSearchResponse>): void {
     this.onWebSearchCallback = callback;
   }
 
-  /**
-   * MEMORY.md 受控接入口。
-   *
-   * 回调由主进程注入（`addMemoryEntry`），插件侧只负责转发——判重逻辑必须
-   * 只有一份实现，不能复制到网关进程。
-   */
-  onMemoryWrite(callback: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>): void {
-    this.onMemoryWriteCallback = callback;
+  onWidgetRender(
+    callback: (request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>,
+  ): void {
+    this.onWidgetRenderCallback = callback;
   }
 
   /**
@@ -371,6 +376,11 @@ export class McpBridgeServer {
       return;
     }
 
+    if (req.url === MemoryWrite.BridgePath) {
+      await this.handleMemoryWrite(req, res);
+      return;
+    }
+
     if (req.url?.startsWith('/askuser')) {
       await this.handleAskUser(req, res);
       return;
@@ -386,6 +396,13 @@ export class McpBridgeServer {
       return;
     }
 
+    const editorRoute = /^\/([a-z][a-z0-9-]*)\/tool(?:[/?]|$)/.exec(req.url ?? '')?.[1];
+    const editorTool = editorRoute ? this.editorTools.get(editorRoute) : undefined;
+    if (editorTool) {
+      await this.handleEditorTool(req, res, editorTool.handler, editorTool.editorName);
+      return;
+    }
+
     if (req.url?.startsWith('/dingtalk/token')) {
       await this.handleDingtalkToken(req, res);
       return;
@@ -396,8 +413,8 @@ export class McpBridgeServer {
       return;
     }
 
-    if (req.url?.startsWith('/memory/write')) {
-      await this.handleMemoryWrite(req, res);
+    if (req.url?.startsWith('/widget-render')) {
+      await this.handleWidgetRender(req, res);
       return;
     }
 
@@ -557,6 +574,42 @@ export class McpBridgeServer {
     }
   }
 
+  private async handleEditorTool(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    callback: EditorToolHandler,
+    editorName: string,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const reply = (status: number, payload: BrowserToolResponse): void => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      const request = JSON.parse(await this.readBody(req)) as EditorToolRequest;
+      if (typeof request.tool !== 'string' || !request.tool.trim()) {
+        reply(400, { content: [{ type: 'text', text: `Missing ${editorName} tool name.` }], isError: true });
+        return;
+      }
+      const result = await callback({
+        tool: request.tool,
+        args: request.args && typeof request.args === 'object' && !Array.isArray(request.args)
+          ? request.args
+          : {},
+      });
+      log('INFO', `${editorName} tool ${request.tool} completed in ${Date.now() - startedAt}ms with isError=${result.isError ?? false}`);
+      reply(200, result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('ERROR', `${editorName} tool request failed after ${Date.now() - startedAt}ms: ${message}`);
+      reply(500, {
+        content: [{ type: 'text', text: `LobsterAI ${editorName} editor error: ${message}` }],
+        isError: true,
+      });
+    }
+  }
+
   private async handleDingtalkToken(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
       // Consume the (empty) request body so the socket is not left dangling.
@@ -621,49 +674,100 @@ export class McpBridgeServer {
     }
   }
 
-  private async handleMemoryWrite(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  /**
+   * 出图回调。处理器未注册时回 passthrough（插件放行原参数，主模型写的若是说明书
+   * 会被 show_widget 当文本渲染 —— 只在启动窗口内可能发生，比整轮拦死好）。
+   * 插件断开连接（工具调用被取消）时中止生成。
+   */
+  private async handleWidgetRender(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const startedAt = Date.now();
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
     try {
       const body = await this.readBody(req);
-      const input = JSON.parse(body) as Partial<MemoryWriteRequest>;
-      const text = typeof input.text === 'string' ? input.text.trim() : '';
-      if (!text) {
+      const input = JSON.parse(body) as Partial<WidgetRenderBridgeRequest>;
+      if (typeof input.sessionKey !== 'string' || typeof input.widgetCode !== 'string') {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'memory text is required' }));
+        res.end(JSON.stringify({ error: 'sessionKey and widgetCode are required' }));
         return;
       }
-      if (!this.onMemoryWriteCallback) {
-        // 503 而不是 200+error：工具侧据此走 isError 分支，模型会看到「记忆服务
-        // 未就绪」而不是把一次未落盘的写入当成成功。
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'memory write service is not ready' }));
+      if (!this.onWidgetRenderCallback) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ action: 'passthrough' }));
         return;
       }
-
-      const result = await this.onMemoryWriteCallback({ text });
-      log(
-        'INFO',
-        `Memory write ${result.success ? (result.duplicate ? 'duplicate' : 'saved') : 'failed'} `
-        + `in ${Date.now() - startedAt}ms, written=${result.written === true}`,
-      );
-      res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(result));
+      const result = await this.onWidgetRenderCallback(input as WidgetRenderBridgeRequest, controller.signal);
+      log('INFO', `Widget render ${result.action} in ${Date.now() - startedAt}ms`);
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      log('ERROR', `Memory write failed after ${Date.now() - startedAt}ms: ${message}`);
+      log('ERROR', `Widget render failed after ${Date.now() - startedAt}ms: ${message}`);
       if (!res.writableEnded) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: message }));
+        res.end(JSON.stringify({ error: 'Widget render failed' }));
       }
     }
   }
 
-  private readBody(req: http.IncomingMessage): Promise<string> {
+  private async handleMemoryWrite(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let dispatching = false;
+    try {
+      const body = await this.readBody(req, MemoryWrite.MaxTextBytes * 8, 10_000);
+      const input = JSON.parse(body) as Partial<MemoryWriteRequest> | null;
+      if (!input || typeof input.text !== 'string' || !input.text.trim()
+        || typeof input.agentId !== 'string' || !input.agentId.trim()
+        || typeof input.sessionKey !== 'string' || !input.sessionKey.trim()) {
+        throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Text and trusted session identity are required.');
+      }
+      if (!this.onMemoryWriteCallback) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, code: MemoryErrorCode.Unavailable, error: 'Memory service is unavailable.' }));
+        return;
+      }
+      dispatching = true;
+      const result = await this.onMemoryWriteCallback({ text: input.text, agentId: input.agentId, sessionKey: input.sessionKey });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (error) {
+      const code = error instanceof MemoryFileError ? error.code : dispatching ? MemoryErrorCode.Io : MemoryErrorCode.InvalidInput;
+      if (dispatching) console.error('[MemoryBridge] Write handler failed.', error);
+      res.writeHead(dispatching ? 500 : code === MemoryErrorCode.TooLarge ? 413 : 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code, error: dispatching ? 'Memory write failed.' : 'Invalid memory write request.' }));
+    }
+  }
+
+  private readBody(req: http.IncomingMessage, maxBytes = Infinity, timeoutMs?: number): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', reject);
+      let bytes = 0;
+      let failed = false;
+      const fail = (error: Error) => {
+        failed = true;
+        chunks.length = 0;
+        if (timer) clearTimeout(timer);
+        reject(error);
+      };
+      const timer = timeoutMs ? setTimeout(() => fail(new Error('Request body timeout.')), timeoutMs) : undefined;
+      req.on('data', (chunk: Buffer) => {
+        if (failed) return;
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          fail(new MemoryFileError(MemoryErrorCode.TooLarge, 'Request body is too large.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (timer) clearTimeout(timer);
+        if (!failed) resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+      req.on('error', fail);
+      req.on('aborted', () => fail(new Error('Request aborted.')));
     });
   }
 }

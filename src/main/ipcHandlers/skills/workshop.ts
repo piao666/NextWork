@@ -21,6 +21,8 @@ import {
   type SkillProposalListResult,
   type SkillProposalRecord,
   type SkillProposalRequestRevisionResult,
+  type SkillProposalRollbackResult,
+  type SkillProposalMergeMarketResult,
   SkillWorkshopIpcChannel,
   type SkillWorkshopIpcResponse,
   type SkillWorkshopSettings,
@@ -67,6 +69,11 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const HISTORY_SCAN_TIMEOUT_MS = 30 * 60_000;
 /** 修订请求同样要起一个完整 agent run，但比全历史扫描轻，2 分钟封顶。 */
 const REQUEST_REVISION_TIMEOUT_MS = 120_000;
+/**
+ * 【1118 S5】市场融合也是一整个模型 run（引擎侧 MERGE_TIMEOUT_MS 5 分钟封顶），
+ * 客户端超时档位对齐放宽到 6 分钟：留出网关转发与 result 投影的余量。
+ */
+const MERGE_MARKET_TIMEOUT_MS = 6 * 60_000;
 
 /**
  * 【2026-10-28】修订指令的**硬约束前缀**，与用户填的修订意见拼成一段再发给引擎。
@@ -234,8 +241,7 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
   );
 
   ipcMain.handle(
-    SkillWorkshopIpcChannel.Evaluate,
-    async (
+    SkillWorkshopIpcChannel.Evaluate,    async (
       _event,
       options: { agentId?: string; proposalId: string; expectedRevisionHash?: string },
     ): Promise<SkillWorkshopIpcResponse<SkillProposalEvaluateResult>> =>
@@ -247,6 +253,43 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
             ? { expectedRevisionHash: options.expectedRevisionHash }
             : {}),
         }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.Rollback,
+    async (
+      _event,
+      options: { agentId?: string; proposalId: string; expectedRevisionHash: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>> =>
+      // 1118（自进化 S4）：引擎网关 skills.proposals.rollback。回退到哪一版由引擎侧
+      // 回退链决定；skipped（含 reason）原样透传给渲染层展示。乐观锁与 apply 同款
+      // （expectedRevisionHash 必填），代码靠 SKILL_PROPOSAL_REVISION_CHANGED 判。
+      respond<SkillProposalRollbackResult>(
+        'skills.proposals.rollback',
+        withAgent(options?.agentId, {
+          proposalId: options?.proposalId,
+          expectedRevisionHash: options?.expectedRevisionHash,
+        }),
+      ),
+  );
+
+  ipcMain.handle(
+    SkillWorkshopIpcChannel.MergeMarket,
+    async (
+      _event,
+      options: { agentId?: string; skillKey: string; marketContent: string },
+    ): Promise<SkillWorkshopIpcResponse<SkillProposalMergeMarketResult>> =>
+      // 1118（自进化 S5）：引擎网关 skills.proposals.mergeMarket。marketContent 是
+      // 客户端下载市场包后抽出的 SKILL.md 全文；本地版本引擎自己读磁盘（权威源）。
+      // 融合是一个完整模型 run（超时 5 分钟），超时档位给宽。
+      respond<SkillProposalMergeMarketResult>(
+        'skills.proposals.mergeMarket',
+        withAgent(options?.agentId, {
+          skillKey: options?.skillKey,
+          marketContent: options?.marketContent,
+        }),
+        MERGE_MARKET_TIMEOUT_MS,
       ),
   );
 

@@ -33,6 +33,7 @@ function makeTask(overrides: {
   lastStatus?: ScheduledTask['state']['lastStatus'];
   lastError?: string | null;
   payloadModel?: string;
+  timeoutSeconds?: number;
 }): ScheduledTask {
   return {
     id: 'task-1',
@@ -46,6 +47,7 @@ function makeTask(overrides: {
       kind: 'agentTurn',
       message: 'hello',
       ...(overrides.payloadModel !== undefined ? { model: overrides.payloadModel } : {}),
+      ...(overrides.timeoutSeconds !== undefined ? { timeoutSeconds: overrides.timeoutSeconds } : {}),
     },
     delivery: { mode: 'none' },
     agentId: null,
@@ -70,12 +72,89 @@ function makeServerModel(id: string): Model {
 
 describe('getTaskDisplayStatus', () => {
   test('running wins over everything, including paused', () => {
-    expect(getTaskDisplayStatus(makeTask({ runningAtMs: 123, enabled: false }))).toBe(
-      TaskDisplayStatus.Running,
-    );
+    expect(
+      getTaskDisplayStatus(makeTask({ runningAtMs: Date.now() - 1_000, enabled: false })),
+    ).toBe(TaskDisplayStatus.Running);
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'running' }))).toBe(
       TaskDisplayStatus.Running,
     );
+  });
+
+  // 2026-11-13 报障（「引擎启动后显示已运行 5m7s」）：引擎冷启动窗口里渲染层拿到
+  // 的是快照残影，里面的 runningAtMs 是上一进程留下的瞬时标记；清空它的那次推送
+  // 丢了（轮询早退 / ready:false 快照回读都不经过引擎活状态）。原来 1018 行那支
+  // 判据「有值就 Running」没有任何时效闸，计时起点从此作废、数字每秒膨胀。
+  test('a concluded run (lastRunAtMs >= runningAtMs) stops counting as running', () => {
+    // 引擎收尾写 lastRunAtMs = 本轮 startedAt —— 与起飞时写的 runningAtMs 同一
+    // 毫秒值（相等或更晚都说明那一轮早收尾了）。顺序执行的前一轮起点必然更早，
+    // 所以真在跑的轮次不会命中这个判据（零误报）。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: 1_700_000_000_000,
+        lastRunAtMs: 1_700_000_000_000,
+        lastStatus: 'success',
+      })),
+    ).toBe(TaskDisplayStatus.Success);
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: 1_700_000_000_000,
+        lastRunAtMs: 1_700_000_000_500,
+        lastStatus: 'error',
+      })),
+    ).toBe(TaskDisplayStatus.Error);
+    // 映射层见 runningAtMs 有值会把 lastStatus 翻成 running（mapGatewayState 的
+    // 合流）：同源污染不得经 lastStatus === 'running' 分支 + 15 分钟闸把 Running
+    // 续回来 —— 收尾态直接走终局分类。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 60_000,
+        lastRunAtMs: Date.now() - 60_000,
+        lastStatus: 'running',
+      })),
+    ).not.toBe(TaskDisplayStatus.Running);
+  });
+
+  test('a runningAtMs beyond the wall-clock timeout stops counting as running', () => {
+    // 缺省上限对齐引擎 agentTurn 安全上限（60 分钟）+ 容差：真在跑的轮次活不到
+    // 这之外，越过它的起点一定不是这一轮。
+    const staleStartMs = Date.now() - (3_600 * 1000 + 60_000);
+    expect(
+      getTaskDisplayStatus(makeTask({ runningAtMs: staleStartMs, lastRunAtMs: null, lastStatus: 'success' })),
+    ).toBe(TaskDisplayStatus.Success);
+  });
+
+  test('the wall-clock limit honors the task timeoutSeconds', () => {
+    // 配了 60s 上限：2 分钟前的起点已经越过上限（+30s 容差），按结论判；
+    // 30 秒前的起点还在墙内，照常 Running。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 120_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 60,
+      })),
+    ).toBe(TaskDisplayStatus.Success);
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 30_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 60,
+      })),
+    ).toBe(TaskDisplayStatus.Running);
+  });
+
+  test('timeoutSeconds <= 0 falls back to the default safety limit', () => {
+    // 引擎把 ≤0 当「无上限」；渲染层不重复引擎分支，按缺省 60 分钟兜底 ——
+    // 与 isScheduledTaskTimeoutFailure 的 effectiveTimeoutSeconds 同一约定。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 120_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 0,
+      })),
+    ).toBe(TaskDisplayStatus.Running);
   });
 
   test('disabled task shows paused regardless of last result', () => {

@@ -2,6 +2,7 @@
 import { copyReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { NormalizeReplyOutcome } from "../../auto-reply/reply/normalize-reply.js";
 import { hasReplyPayloadContent } from "../../interactive/payload.js";
+import { findCodeRegions } from "../../shared/text/code-regions.js";
 import {
   resolveDirectCronFallbackSourceIndex,
   resolveDirectCronSummaryFallbackText,
@@ -13,14 +14,104 @@ type CronChannelTransform = {
   apply: (payload: ReplyPayload) => ReplyPayload | null;
 };
 
+// Cron deliveries land in external IM inboxes. Loopback URLs reference the
+// sender's own machine, so model output that leaks one (e.g. a local bridge
+// server probed mid-run) delivers a dead link plus its 404 filler to people
+// who can never open it. Strip them from delivered text; code spans and the
+// operator-facing transcript keep the original.
+// Charsets exclude \u0000 so masked code-region placeholders survive stripping.
+const LOOPBACK_URL_TOKEN_RE = /https?:\/\/[^\s<>"'`\u0000]+/gi;
+const LOOPBACK_MARKDOWN_LINK_RE =
+  /\[([^\]\n]*)\]\(\s*<?((?:https?:\/\/)[^\s<>)\u0000]+)>?\s*(?:"[^"\n]*")?\s*\)/gi;
+const LOOPBACK_ANGLE_AUTOLINK_RE = /<((?:https?:\/\/)[^<>\s\u0000]+)>/gi;
+const URL_TRAILING_PUNCTUATION = ".,;:!?)]}」』）】》»";
+
+/** Loopback hosts resolve to the machine that rendered the link, not its reader. */
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+function isLoopbackUrlToken(token: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(token).hostname);
+  } catch {
+    return false;
+  }
+}
+function stripLoopbackUrlsOutsideCode(text: string): string {
+  // Markdown links keep their label: `[label](http://127.0.0.1:8923/)` → `label`.
+  const withoutMarkdownLinks = text.replace(
+    LOOPBACK_MARKDOWN_LINK_RE,
+    (match, label: string, rawUrl: string) => (isLoopbackUrlToken(rawUrl) ? label : match),
+  );
+  const withoutAutolinks = withoutMarkdownLinks.replace(LOOPBACK_ANGLE_AUTOLINK_RE, (match, rawUrl: string) =>
+    isLoopbackUrlToken(rawUrl) ? "" : match,
+  );
+  const withoutBareUrls = withoutAutolinks.replace(LOOPBACK_URL_TOKEN_RE, (token) => {
+    let end = token.length;
+    while (end > 0 && URL_TRAILING_PUNCTUATION.includes(token[end - 1]!)) {
+      end--;
+    }
+    const url = token.slice(0, end);
+    return isLoopbackUrlToken(url) ? token.slice(end) : token;
+  });
+  return withoutBareUrls
+    .replace(/ {2,}/g, " ")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+/** Strips loopback URLs from cron delivery text while leaving code regions intact. */
+export function stripLoopbackUrlsFromCronDeliveryText(
+  text: string | undefined,
+): string | undefined {
+  if (text === undefined || !/https?:\/\//i.test(text)) {
+    return text;
+  }
+  const codeRegions = findCodeRegions(text);
+  if (codeRegions.length === 0) {
+    return stripLoopbackUrlsOutsideCode(text);
+  }
+  const CODE_ESCAPE = "\u0000e";
+  const CODE_PLACEHOLDER = "\u0000p";
+  const preservedCode: string[] = [];
+  let masked = "";
+  let cursor = 0;
+  for (const region of codeRegions) {
+    masked += text.slice(cursor, region.start).replaceAll("\u0000", CODE_ESCAPE);
+    masked += CODE_PLACEHOLDER;
+    preservedCode.push(text.slice(region.start, region.end));
+    cursor = region.end;
+  }
+  masked += text.slice(cursor).replaceAll("\u0000", CODE_ESCAPE);
+  const stripped = stripLoopbackUrlsOutsideCode(masked);
+  let restored = "";
+  cursor = 0;
+  for (const code of preservedCode) {
+    const placeholder = stripped.indexOf(CODE_PLACEHOLDER, cursor);
+    restored += stripped.slice(cursor, placeholder).replaceAll(CODE_ESCAPE, "\u0000");
+    restored += code;
+    cursor = placeholder + CODE_PLACEHOLDER.length;
+  }
+  return restored + stripped.slice(cursor).replaceAll(CODE_ESCAPE, "\u0000");
+}
+
 function normalizeDirectPayload(payload: ReplyPayload): ReplyPayload {
-  const normalized = payload.text ? normalizeSilentReplyText(payload.text) : undefined;
-  return normalized
-    ? copyReplyPayloadMetadata(payload, {
-        ...payload,
-        text: normalized.strippedTrailingSilentToken ? undefined : normalized.text,
-      })
-    : payload;
+  if (payload.text === undefined) {
+    return payload;
+  }
+  const normalized = normalizeSilentReplyText(stripLoopbackUrlsFromCronDeliveryText(payload.text));
+  return copyReplyPayloadMetadata(payload, {
+    ...payload,
+    text: normalized.strippedTrailingSilentToken ? undefined : normalized.text,
+  });
 }
 
 export function normalizeDirectCronDeliveryPayloads(params: {
@@ -30,7 +121,9 @@ export function normalizeDirectCronDeliveryPayloads(params: {
   synthesizedText?: string;
   channelTransform?: CronChannelTransform;
 }): NormalizeReplyOutcome<ReplyPayload[]> {
-  const fallback = normalizeSilentReplyText(resolveDirectCronSummaryFallbackText(params));
+  const fallback = normalizeSilentReplyText(
+    stripLoopbackUrlsFromCronDeliveryText(resolveDirectCronSummaryFallbackText(params)),
+  );
   const fallbackText = fallback.strippedTrailingSilentToken ? undefined : fallback.text;
   const candidates = params.deliveryPayloads
     .map(normalizeDirectPayload)

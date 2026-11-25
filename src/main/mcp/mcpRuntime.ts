@@ -15,6 +15,7 @@ import {
   type AskUserResponse,
   type BrowserToolRequest,
   type BrowserToolResponse,
+  type EditorToolHandler,
   McpBridgeServer,
   type MediaGenerationRequest,
   type MediaGenerationResponse,
@@ -22,6 +23,8 @@ import {
   type MemoryWriteResponse,
   type WebSearchRequest,
   type WebSearchResponse,
+  type WidgetRenderBridgeRequest,
+  type WidgetRenderBridgeResponse,
 } from '../libs/mcpBridgeServer';
 import { OpenClawConfigImpact } from '../libs/openclawConfigImpact';
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
@@ -125,8 +128,12 @@ export class McpRuntime {
   private browserToolHandler:
     | ((request: BrowserToolRequest) => Promise<BrowserToolResponse>)
     | null = null;
+  private readonly editorToolHandlers = new Map<string, { editorName: string; handler: EditorToolHandler }>();
   private webSearchHandler:
     | ((request: WebSearchRequest) => Promise<WebSearchResponse>)
+    | null = null;
+  private widgetRenderHandler:
+    | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
     | null = null;
   private memoryWriteHandler:
     | ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>)
@@ -179,11 +186,31 @@ export class McpRuntime {
     this.bridgeServer?.onBrowserTool(handler);
   }
 
+  setEditorToolHandler(route: string, editorName: string, handler: EditorToolHandler): void {
+    this.editorToolHandlers.set(route, { editorName, handler });
+    this.bridgeServer?.onEditorTool(route, editorName, handler);
+  }
+
+  getEditorCallbackUrl(route: string): string | null {
+    return this.bridgeServer?.editorCallbackUrl(route) ?? null;
+  }
+
   setWebSearchHandler(
     handler: (request: WebSearchRequest) => Promise<WebSearchResponse>,
   ): void {
     this.webSearchHandler = handler;
     this.bridgeServer?.onWebSearch(handler);
+  }
+
+  setWidgetRenderHandler(
+    handler: (request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>,
+  ): void {
+    this.widgetRenderHandler = handler;
+    this.bridgeServer?.onWidgetRender(handler);
+  }
+
+  getWidgetRenderCallbackUrl(): string | null {
+    return this.bridgeServer?.widgetRenderCallbackUrl ?? null;
   }
 
   /**
@@ -333,8 +360,16 @@ export class McpRuntime {
       this.bridgeServer.onBrowserTool(this.browserToolHandler);
     }
 
+    for (const [route, { editorName, handler }] of this.editorToolHandlers) {
+      this.bridgeServer.onEditorTool(route, editorName, handler);
+    }
+
     if (this.webSearchHandler) {
       this.bridgeServer.onWebSearch(this.webSearchHandler);
+    }
+
+    if (this.widgetRenderHandler) {
+      this.bridgeServer.onWidgetRender(this.widgetRenderHandler);
     }
 
     if (this.memoryWriteHandler) {

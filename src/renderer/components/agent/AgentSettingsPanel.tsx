@@ -7,7 +7,7 @@ import { PlatformRegistry } from '@shared/platform';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
-import { ProfileFile } from '../../../shared/agentDistillation/contracts';
+import { AgentProfileMetadataLimits, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { agentService, getMarketEmployeeId } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
@@ -39,9 +39,7 @@ const MULTI_INSTANCE_PLATFORMS: MultiInstancePlatform[] = ['dingtalk', 'feishu',
 const isMultiInstancePlatform = (platform: Platform): platform is MultiInstancePlatform =>
   MULTI_INSTANCE_PLATFORMS.includes(platform as MultiInstancePlatform);
 
-// 与「我的员工」编辑页（AgentsView）和新建数字员工弹窗（AgentCreateModal）保持同一套长度规则
-const AGENT_NAME_MAX_LENGTH = 20;
-const AGENT_DESCRIPTION_MAX_LENGTH = 100;
+const AGENT_NAME_MAX_LENGTH = AgentProfileMetadataLimits.Name;
 
 interface AgentSettingsPanelProps {
   agentId: string | null;
@@ -407,7 +405,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             value={nameInputValue}
             onChange={(event) => {
               setNameTouched(true);
-              setName(event.target.value.slice(0, AGENT_NAME_MAX_LENGTH));
+              setName(event.target.value);
             }}
             maxLength={AGENT_NAME_MAX_LENGTH}
             placeholder={i18nService.t('agentNamePlaceholder')}
@@ -420,11 +418,9 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         <span className="agent-settings-field agent-settings-description-field">
           <textarea
             value={description}
-            onChange={(event) => setDescription(event.target.value.slice(0, AGENT_DESCRIPTION_MAX_LENGTH))}
-            maxLength={AGENT_DESCRIPTION_MAX_LENGTH}
+            onChange={(event) => setDescription(event.target.value)}
             placeholder={i18nService.t('agentDescriptionPlaceholder')}
           />
-          <small>{description.length}/{AGENT_DESCRIPTION_MAX_LENGTH}</small>
         </span>
       </label>
       <div className="agent-settings-model-field">
@@ -460,6 +456,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           </button>
         ))}
       </div>
+      {settingsSubTab === 'role' && (
+        <p className="text-xs text-secondary/60">
+          {i18nService.t('employeeDistillRoleShareHint')}
+        </p>
+      )}
       <div className="agent-settings-editor-input">
         <AgentProfileMarkdownEditor
           key={`${agentId}:${settingsSubTab}`}

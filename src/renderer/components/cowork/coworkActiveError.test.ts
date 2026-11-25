@@ -3,7 +3,15 @@ import { describe, expect, test } from 'vitest';
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import { resolveActiveCoworkError, resolveCoworkErrorGroupDisplay, resolveStaleConversationOnlyErrorIds, resolveSupersededCoworkErrorIds } from './coworkActiveError';
+import {
+  hasSuccessfulReplyAfter,
+  hasUserMessageAfter,
+  resolveActiveCoworkError,
+  resolveCoworkErrorGroupDisplay,
+  resolveCoworkErrorGroupDisplaysByRun,
+  resolveStaleConversationOnlyErrorIds,
+  resolveSupersededCoworkErrorIds,
+} from './coworkActiveError';
 
 const message = (
   overrides: Pick<CoworkMessage, 'id' | 'type'> & Partial<CoworkMessage>,
@@ -108,6 +116,39 @@ test('IM 播报 turn 内跨轮成功投递不吞历史报错卡', () => {
   const superseded = resolveSupersededCoworkErrorIds(items);
   expect(superseded.has('e1')).toBe(false); // 终局型历史报错必须保留
   expect(superseded.has('e2')).toBe(false); // 终局型最新报错同样不被后续成功投递吞
+  expect(superseded.size).toBe(0);
+});
+
+// 2026-11-12 钉钉私聊现场（诊断包 b697a64e，job 3e2624f6「英语学习」每 15 分钟一轮）：
+// 17:30:08 CronRunDisabledByOperator 暂停卡落库（1112 拍板移出
+// CONVERSATION_ONLY_ERROR_KEYS 后落进了 superseded 射程）→ 17:36:28 上一轮
+// 延迟投递的成功正文落库，间隔 6 分 18 秒 < 15 分钟窗 → 暂停卡被整组判
+// superseded 吞掉（用户原话「这块还有一次任务暂停的错误提示没有了」）。
+// 暂停是 run 的终局（操作者亲手停用，引擎不会再续跑），后续成功必属另一轮
+// —— 与 CronRunInterruptedByRestart 同族，补进 TERMINAL_RUN_ERROR_KEYS。
+test('暂停卡不被窗内后续成功投递吞掉（CronRunDisabledByOperator 终局化）', () => {
+  const base = 17 * 3_600_000;
+  const items = [
+    message({ id: 'u1', type: 'user', content: '你好', timestamp: 10 * 3_600_000 }),
+    // 17:00/17:15/17:30 三轮静默完成的告知卡（非错误，不参与判定）。
+    message({ id: 's1', type: 'system', content: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。', timestamp: base + 15 * 60_000 }),
+    // 17:30:08 暂停卡。
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '任务已暂停，正在执行的本次运行已取消。',
+      timestamp: base + 30 * 60_000 + 8_000,
+      metadata: {
+        isError: true,
+        error: '任务已暂停，正在执行的本次运行已取消。',
+        errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+      },
+    }),
+    // 17:36:28 上一轮（17:35）延迟投递的成功正文 —— 落在 15 分钟同轮窗内。
+    message({ id: 'a1', type: 'assistant', content: '## 英语学习 · 第四十三期', timestamp: base + 36 * 60_000 + 28_000 }),
+  ];
+  const superseded = resolveSupersededCoworkErrorIds(items);
+  expect(superseded.has('e1')).toBe(false); // 暂停卡必须照常渲染
   expect(superseded.size).toBe(0);
 });
 
@@ -289,6 +330,39 @@ test('应用重启打断任务轮的报错照常上抬 warning', () => {
   // 「任务执行失败」行）、suppressedMessageIds 覆盖卡片（收掉流内错误卡）——
   // 重复报错从判定链根上消解。
   expect(result?.messageId).toBe('e-interrupted');
+  expect(result?.cronJobId).toBe('job-1');
+});
+
+// 2026-11-24 用户拍板（诊断包 减肥食谱推荐 533ca878）：任务执行中退出应用 →
+// 重开 → 点错误条的「重试」→ 引擎还在重建 model runtime plugin（"prepared model
+// runtime plugin generation was superseded"），重试轮 15s 后被打死、落
+// RuntimeReloaded。它此前误归系统级（SYSTEM_LEVEL_ERROR_KEYS），warning 不弹 →
+// activeError 为空 → suppressFailureActivity 为假，turn 底部「任务执行失败」行
+// 与消息流里的系统卡片并排两条（用户原话「为啥展示俩文本报错的提示」）。与
+// CronRunInterruptedByRestart 当年移出同款：它就是刚点重试那一轮的当前执行报错，
+// 最新时照常上抬 warning —— 两处重复一起收敛。
+test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded 非系统级）', () => {
+  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+  const runtimeReloaded = message({
+    id: 'e-runtime-reloaded',
+    type: 'system',
+    content: runtimeReloadedCopy,
+    metadata: {
+      isError: true,
+      error: 'prepared model runtime plugin generation was superseded',
+      errorKey: CoworkErrorI18nKey.RuntimeReloaded,
+      cronJobId: 'job-1',
+    },
+  });
+
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+    runtimeReloaded,
+  ]);
+
+  // 上抬 warning：连带 suppressFailureActivity=true（收底部「任务执行失败」行）
+  // 与 suppressedMessageIds（收流内系统卡片）—— 双文案从判定链根上消解。
+  expect(result?.messageId).toBe('e-runtime-reloaded');
   expect(result?.cronJobId).toBe('job-1');
 });
 
@@ -1020,6 +1094,97 @@ test('暂停任务中止的一轮：上抬 warning，标题与详情页同句', 
   expect(result?.title).toBe(PAUSED_COPY);
 });
 
+// 2026-11-13 报障（会话 61c660ba「测试8」seq 118 现场）：1107 第三态落库的**存量**
+// 暂停通知只有 errorKey、没有 metadata.error —— 用户口径下它同样是「当前/最后的
+// 任务失败」，必须照样点亮 warning（isLegacyCronDisabledNotice 兜底，判据见其注释：
+// 精确只认暂停这一个 key，刻意中性的 CronSilentCompletion / TurnRetriesExhausted
+// 一族不许卷进来）。
+test('存量暂停通知（只有 errorKey、不带 error）：同样上抬 warning', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  expect(result?.title).toBe(PAUSED_COPY);
+});
+
+// 存量形态的另一半（「只看报错是不是最新的」）：暂停通知之后对话已推进（成功回复），
+// 它属于历史 → warning 收掉、回到消息流的卡片（红图标样式）。
+test('存量暂停通知后有成功回复：warning 收掉，回消息流卡片', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: '📅 发送时间：2026年11月13日 09:48 **【厚积薄发】** …',
+      metadata: { isFinal: true },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
+// 防扩大闸：别的 key 的 errorKey-only 中性告知**不许**因为这次兼容变成 error-bearing
+//（CronSilentCompletion 是成功的一种形态，弹 warning 会把成功轮渲染成红色待办）。
+test('CronSilentCompletion 的 errorKey-only 形态仍不算错误', () => {
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
+// 让位规则（2026-11-13，统一适用新旧两种落库形态）：暂停通知是本轮**收尾判词**，
+// 本轮它之前已有别的错误时把 warning 让给那条 —— 1111 用户原话钉过这个现场
+//（余额报错后跟暂停通知，挂的是余额）。新形态（带 error）在这里一并钉住。
+test('余额报错后跟新形态暂停通知：warning 让位给余额错误', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每次发送2段简短的英语对话给我'),
+    message({
+      id: 'e-balance',
+      type: 'system',
+      content: '当前余额不足，请企业管理员充值后继续使用',
+      metadata: {
+        isError: true,
+        error: '当前余额不足，请企业管理员充值后继续使用',
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+      },
+    }),
+    message({
+      id: 's-paused',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { error: PAUSED_COPY, errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-balance');
+  expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
+});
+
 // 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
 // （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
 //（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
@@ -1191,7 +1356,99 @@ test('投递失败（渠道未启用）不上升为错误条', () => {
   expect(result).toBeNull();
 });
 
-// ── 「这一轮从头到尾没回报过终态」的分流（2026-11-05 收进 / 2026-11-11 移出）────
+// ── Auto 兜底介入提示让位（2026-11-24 用户现场）──────────────────────────────
+//
+// 现场形状：job「每日推荐一个减肥食谱给我」第 3 次失败（ServerError，16s）落了
+// 失败判词，CronJobService 观察到三连败紧随其后落下介入提示「这个任务已连续失败
+// 3 次…」。86f91449a 把介入提示收进 CONVERSATION_ONLY_ERROR_KEYS 后，尾扫在它
+// 身上无差别 return null —— 真实失败既不上抬 warning（用户拍板「warning 组件
+// 显示第一个的 error 内容」）、卡片照留流内与介入提示并排两条（「不应该出现两个
+// 报错的error信息」）。修法两件：① 介入提示让位 —— 倒扫越过它，命中前面的真实
+// 失败上抬 warning；② 介入提示整卡不进对话流（AssistantTurnBlock renderSystemMessage
+// 按 key 隐藏，它的展示位在任务详情面板的黄色横幅）。介入提示也不进 errorGroup，
+// suppressedMessageIds 收不走它（收它的活由渲染闸干）。
+test('Auto 兜底介入提示不挡真实失败上抬 warning：倒扫越过它命中失败判词', () => {
+  const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
+  const SERVER_COPY = '服务端出现错误，请稍后重试。';
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: SERVER_COPY,
+      metadata: {
+        error: SERVER_COPY,
+        errorKey: CoworkErrorI18nKey.ServerError,
+        cronJobId: '533ca878-0000-0000-0000-000000000000',
+      },
+    }),
+    message({
+      id: 'n1',
+      type: 'system',
+      content: NOTICE_COPY,
+      metadata: {
+        error: NOTICE_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged,
+        cronJobId: '533ca878-0000-0000-0000-000000000000',
+      },
+    }),
+  ]);
+
+  // 真实失败上抬 warning（按 key 说得出原因，不走「说不出原因」吞条）。
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  // 失败判词卡片被 warning 接管收走；介入提示不在接管集合里，留在对话流。
+  expect(result?.suppressedMessageIds).toContain('e1');
+  expect(result?.suppressedMessageIds).not.toContain('n1');
+});
+
+// 对照：同族另外两条（恢复受阻 / 六连败自动关闭）不让位 —— 尾部是它们时照旧
+// 不弹 warning，真实失败留在对话流卡片里。
+test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让位给真实失败', () => {
+  const UNAVAILABLE_COPY = '当前模型已不可用，请重新选择。';
+  const EXHAUSTED_COPY = '这个任务已连续失败 6 次，已自动停用。';
+  const SERVER_COPY = '服务端出现错误，请稍后重试。';
+  const failure = () => message({
+    id: 'e1',
+    type: 'system',
+    content: SERVER_COPY,
+    metadata: {
+      error: SERVER_COPY,
+      errorKey: CoworkErrorI18nKey.ServerError,
+      cronJobId: 'job-x',
+    },
+  });
+
+  expect(resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    failure(),
+    message({
+      id: 'n1',
+      type: 'system',
+      content: UNAVAILABLE_COPY,
+      metadata: {
+        error: UNAVAILABLE_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
+        cronJobId: 'job-x',
+      },
+    }),
+  ])).toBeNull();
+
+  expect(resolveActiveCoworkError([
+    cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
+    failure(),
+    message({
+      id: 'n2',
+      type: 'system',
+      content: EXHAUSTED_COPY,
+      metadata: {
+        error: EXHAUSTED_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackExhausted,
+        cronJobId: 'job-x',
+      },
+    }),
+  ])).toBeNull();
+});
 //
 // 2026-11-05 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话
 // 中部躺着 11:01 与 11:09 两条 coworkErrorCronRunNoResult（几十小时前某一轮丢了
@@ -1348,5 +1605,188 @@ describe('resolveStaleConversationOnlyErrorIds', () => {
     expect([...resolveStaleConversationOnlyErrorIds([])]).toEqual([]);
     const normal = message({ id: 'n', type: 'assistant', content: 'ok' });
     expect([...resolveStaleConversationOnlyErrorIds([normal])]).toEqual([]);
+  });
+});
+
+// 2026-11-17 用户报障（诊断包 定时 减肥食谱推荐-533ca878，会话 533ca878）：定时任务
+// 暂停报错「任务已暂停，正在执行的本次运行已取消。」后点「重试」重跑成功，对话记录里
+// 那条报错**彻底消失**（用户原话「应该显示：任务已暂停，正在执行的本次运行已取消」）。
+// 根因：dismissedErrorGroupIds 是「重试中先收起来」的记账，只增不减，重试跑成了也没人
+// 把卡片放回来。hasSuccessfulReplyAfter 就是「重试已经跑成、卡片该放回来」的判据。
+describe('hasSuccessfulReplyAfter —— 重试跑成后放回报错卡片', () => {
+  const pausedNotice = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '任务已暂停，正在执行的本次运行已取消。',
+    metadata: {
+      error: '任务已暂停，正在执行的本次运行已取消。',
+      errorKey: CoworkErrorI18nKey.CronRunDisabledByOperator,
+    },
+  });
+
+  test('重试跑成（后面落了成功回复）→ 放回', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      message({ id: 'think', type: 'assistant', content: '思考', metadata: { isThinking: true } }),
+      message({ id: 'reply', type: 'assistant', content: '今天的减肥食谱推荐来啦' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(true);
+  });
+
+  test('重试刚点下去、新一轮 user 刚唤醒 → 卡片继续收着', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('重试又失败（尾部是新的报错）→ 旧卡片让位给新报错，不算跑成', () => {
+    const items = [
+      message({ id: 'wake-1', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      pausedNotice('paused'),
+      message({ id: 'wake-2', type: 'user', content: '每次推荐一个减肥食谱给我' }),
+      message({
+        id: 'new-error',
+        type: 'system',
+        content: 'LLM idle timeout',
+        metadata: { error: 'LLM idle timeout', isError: true },
+      }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('引擎兜底文案不算成功回复', () => {
+    const items = [
+      pausedNotice('paused'),
+      message({ id: 'fallback', type: 'assistant', content: 'The agent run failed before producing a reply.' }),
+    ];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+
+  test('消息 id 不在窗口里 / 空列表 → false（保守收起）', () => {
+    expect(hasSuccessfulReplyAfter([], 'paused')).toBe(false);
+    expect(hasSuccessfulReplyAfter(null, 'paused')).toBe(false);
+    const items = [message({ id: 'reply', type: 'assistant', content: '好的' })];
+    expect(hasSuccessfulReplyAfter(items, 'paused')).toBe(false);
+  });
+});
+
+// 2026-11-18 用户拍板（会话 f24ab248 余额现场）：报错条上点「重试」，重试轮执行
+// 1m19s 期间对话流里上一轮报错零显示（warning 被 dismiss 收掉、卡片压着等成功
+// 回复），跑完才冒出来 —— 「第二个任务都开始执行了，执行过程中第一个后面异常
+// 没有任何返回」。hasUserMessageAfter 认「新一轮 user 已落库（重试已发出去）」，
+// 比成功回复判据更早触发：重试一开跑，报错就回到对话流。
+describe('hasUserMessageAfter —— 重试开跑即放回报错卡片', () => {
+  const balanceError = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '当前余额不足，请企业管理员充值后继续使用',
+    metadata: {
+      error: '当前余额不足，请企业管理员充值后继续使用',
+      errorKey: CoworkErrorI18nKey.InsufficientBalance,
+    },
+  });
+
+  test('重试的 user 消息已落库、尚无任何回复 → true（执行期间立即放回）', () => {
+    const items = [
+      message({ id: 'ask', type: 'user', content: '你直接根据手机号查好了' }),
+      balanceError('quota'),
+      message({ id: 'resent', type: 'user', content: '你直接根据手机号查好了' }),
+      message({ id: 'think', type: 'assistant', content: '思考中', metadata: { isThinking: true } }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(true);
+  });
+
+  test('重试刚点下去、重发还没落库（错误后只有 thinking/tool）→ false（继续收着）', () => {
+    const items = [
+      message({ id: 'ask', type: 'user', content: '你直接根据手机号查好了' }),
+      balanceError('quota'),
+      message({ id: 'think', type: 'assistant', content: '思考中', metadata: { isThinking: true } }),
+      message({ id: 'tool', type: 'tool_result', content: '(no output)' }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
+  });
+
+  test('错误后跟的是空 user 消息（无正文）→ false', () => {
+    const items = [
+      balanceError('quota'),
+      message({ id: 'empty', type: 'user', content: '' }),
+    ];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
+  });
+
+  test('消息 id 不在窗口里 / 空列表 → false（保守收起）', () => {
+    expect(hasUserMessageAfter([], 'quota')).toBe(false);
+    expect(hasUserMessageAfter(null, 'quota')).toBe(false);
+    const items = [message({ id: 'ask', type: 'user', content: '好的' })];
+    expect(hasUserMessageAfter(items, 'quota')).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// resolveCoworkErrorGroupDisplaysByRun —— 按 run 边界切错误组（2026-11-18）。
+// 现场：微信镜像 931e5b01 一次 user「你好」起的 turn 塞了 14 条跨调度日的报错，
+// 旧「整组并卡」只渲染第一张，其余全部零渲染（用户原话「有的失败了，结果没
+// 显示报错信息」）。修法：错误之间隔着成功回复（= 上一轮已交付）就切段。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('resolveCoworkErrorGroupDisplaysByRun', () => {
+  const balanceError = (id: string): CoworkMessage => message({
+    id,
+    type: 'system',
+    content: '当前余额不足',
+    metadata: { error: '当前余额不足', errorKey: 'coworkErrorInsufficientBalance' },
+  });
+  const reply = (id: string): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '今日成语分享：画蛇添足',
+  });
+  const thinking = (id: string): CoworkMessage => message({
+    id,
+    type: 'assistant',
+    content: '让我核对一下典源',
+    metadata: { isThinking: true },
+  });
+
+  test('同 run 的两条错误仍并成一组（并卡语义不变）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), balanceError('e2')],
+      { turnStart: message({ id: 'u', type: 'user', content: '每日成语' }) },
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1', 'e2']);
+  });
+
+  test('错误隔着成功回复 → 切成两组、各归各的卡（2026-11-18 现场）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), reply('r1'), balanceError('e2'), reply('r2'), balanceError('e3')],
+      { turnStart: message({ id: 'u', type: 'user', content: '你好' }) },
+    );
+    expect(groups).toHaveLength(3);
+    expect(groups.map(group => group.messageIds)).toEqual([['e1'], ['e2'], ['e3']]);
+  });
+
+  test('思考流不是 run 边界（中间的思考不切组）', () => {
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      [balanceError('e1'), thinking('t1'), balanceError('e2')],
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1', 'e2']);
+  });
+
+  test('conversation-only 告知照旧不进组', () => {
+    const notice = message({
+      id: 'conv-only',
+      type: 'system',
+      content: '结果未能发送',
+      metadata: { error: '结果未能发送', errorKey: 'coworkErrorCronDeliveryTargetUnavailable' },
+    });
+    const groups = resolveCoworkErrorGroupDisplaysByRun([notice, balanceError('e1')]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.messageIds).toEqual(['e1']);
   });
 });

@@ -33,6 +33,20 @@ function renderContent(content: unknown): string {
       if (block.type === "text" && typeof block.text === "string") {
         return block.text;
       }
+      // 2026-11-17 技能自进化 S3（算法 C5）：thinking 块渲染为可读文本。
+      //
+      // 此前 thinking 走 `safeJson` 兜底，输出的是 `{"type":"thinking","thinking":"…"}`
+      // 这种原始 JSON —— 定向回溯要求「样本含完整 thinking 链」（算法 §4.5），
+      // 原始 JSON 既占体积又难被模型读懂。这里统一成 `[thinking]\n<text>`。
+      //
+      // 对被 redact 的思考（安全过滤抹掉正文、只剩不透明签名）只留标记，不留密文。
+      // 对现有历史扫描的影响：只增加 `[thinking]` 块，原有 text / toolCall 格式不变。
+      if (block.type === "thinking") {
+        if (block.redacted === true || typeof block.thinking !== "string") {
+          return "[thinking redacted]";
+        }
+        return `[thinking]\n${block.thinking}`;
+      }
       if (["toolCall", "tool_use", "function_call"].includes(String(block.type))) {
         const toolName = typeof block.name === "string" ? block.name : "unknown";
         return `[tool call: ${toolName}] ${safeJson(

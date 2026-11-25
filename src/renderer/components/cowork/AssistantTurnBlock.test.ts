@@ -75,6 +75,41 @@ test.each([
   expect(html).not.toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
 });
 
+// 2026-11-20 三次拍板收口（用户原话「根据这块的文案给我找这个组件调用不要新造」）：
+// 定时任务落库的余额报错（主进程 cron 失败出口带 metadata.cronJobId）在历史轮
+// **直接用既有的 CreditQuotaExhaustedBanner**——与普通对话完全一致，不做特殊
+// 分支。当天首版闸（cron 落库不渲染）、二版灰字行均已撤掉；最新轮由输入框上方
+// 的 warning 接管（标题同为原文）。此用例钉住「cron 与普通对话一视同仁」，
+// 防止特殊分支再被加回来。
+test.each([
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+  CoworkErrorI18nKey.InsufficientBalance,
+])('cron-origin %s renders the existing balance banner, same as ordinary conversations', errorKey => {
+  const systemMessage: CoworkMessage = {
+    id: 'cron-payment-error',
+    type: 'system',
+    content: errorKey,
+    timestamp: 1,
+    metadata: {
+      isError: true,
+      errorKey,
+      error: '当前余额不足，请企业管理员充值后继续使用',
+      cronJobId: 'job-1120',
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'cron-payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 横幅卡的标题 + 副标题都在（组件原样，无 cron 特殊形态）。
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerTitle'));
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+});
+
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
 // 思考内容直接输出出来了」），箭头常驻可见 —— 所以这里断言正文不外露、箭头在。
 test.each(['', '正在分析问题'])('keeps a single collapsed deep thinking header when streaming content exists (%j)', (content) => {
@@ -365,6 +400,59 @@ test('error-bearing system messages render the error style even when they carry 
   }
 });
 
+// 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方 + B 版通俗文案」）：
+// 路由赢过点名时，最终 assistant 消息带 metadata.skillRouteNotice，在产物卡片
+// 容器（space-y-2 pt-1）内部最末渲染一行小灰字（text-xs text-muted）；无 notice
+// 的轮次不渲染。提示行不依赖复制按钮开关（showCopyButtons）。
+test('skill route notice renders as a small muted line under the artifacts', () => {
+  const notice = {
+    namedSkillId: 'pptx',
+    routedSkillId: 'article-writer',
+    namedDisplayName: 'pptx',
+    routedDisplayName: 'article-writer',
+  };
+  const finalAssistant: CoworkMessage = {
+    id: 'assistant-final',
+    type: 'assistant',
+    content: '已生成 Markdown 模板。',
+    timestamp: 1,
+    metadata: { isFinal: true, skillRouteNotice: notice },
+  };
+  const mkTurn = (metadata: Record<string, unknown>): ConversationTurn => ({
+    id: `turn-${JSON.stringify(metadata).slice(0, 24)}`,
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      // 无 notice 的对照轮必须整体重建 metadata（不能 spread finalAssistant.metadata，
+      // 否则 skillRouteNotice 跟着带过去，对照组假阳性）。
+      message: {
+        ...finalAssistant,
+        metadata: {
+          isFinal: true,
+          ...metadata,
+        } as never,
+      },
+    }],
+  });
+
+  const expectedHint = i18nService.t('skillRouteNoticeHint')
+    .replace('{routed}', 'article-writer')
+    .replace('{named}', 'pptx');
+
+  // 不传 showCopyButtons：提示行必须照常出现（不跟复制按钮走）。
+  const withNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({ skillRouteNotice: notice }),
+  }));
+  expect(withNotice).toContain(expectedHint);
+  expect(withNotice).toContain('text-xs');
+  expect(withNotice).toContain('text-muted');
+
+  const withoutNotice = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: mkTurn({}),
+  }));
+  expect(withoutNotice).not.toContain(expectedHint);
+});
+
 // 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning
 // 接管、suppressedMessageIds 覆盖它）→ 对话流里一个字符都不落。
 test('suppressed error messages render nothing in the flow when taken over by the warning bar', () => {
@@ -600,6 +688,37 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).toContain('任务执行失败');
 });
 
+// [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
+// 「这个任务已连续失败 3 次，接下来会自动换其他模型运行…」文案由主进程落库
+//（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在
+// 定时任务详情面板的黄色横幅（只在详情里，不是对话的报错信息）。对话里的当前
+// 失败由输入框上方的 warning 承接（resolveActiveCoworkError 对该 key 让位倒扫，
+// 见 coworkActiveError.test.ts 那组用例）。恢复受阻 / 六连败关闭两条不在闸内。
+test('Auto 兜底介入提示在对话流整卡不渲染，真实失败照常', () => {
+  const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
+  const FAILURE_COPY = '服务端出现错误，请稍后重试。';
+  const html = renderWithEntry([
+    {
+      id: 'cron-server-error',
+      type: 'system',
+      content: FAILURE_COPY,
+      timestamp: 2000,
+      metadata: { error: FAILURE_COPY, errorKey: CoworkErrorI18nKey.ServerError, cronJobId: 'job-1' },
+    },
+    {
+      id: 'cron-auto-fallback-engaged',
+      type: 'system',
+      content: NOTICE_COPY,
+      timestamp: 3000,
+      metadata: { error: NOTICE_COPY, errorKey: CoworkErrorI18nKey.CronAutoFallbackEngaged, cronJobId: 'job-1' },
+    },
+  ]);
+
+  // 介入提示一个字都不落；真实失败照常（warning 未接管的形态 = 流内卡片）。
+  expect(html).not.toContain('已连续失败 3 次');
+  expect(html).toContain(FAILURE_COPY);
+});
+
 // ---------------------------------------------------------------------------
 // 2026-11-12 测试反馈「历史详情显示余额不足，点击进入里面显示已完成」：失败轮同样
 // 是「跑完了」，旧的完成态文案照写「已完成 · Xs」，和同屏的余额不足红卡打架。
@@ -733,8 +852,7 @@ test('an engine fallback assistant row yields to the settled system error card i
   expect(html).not.toContain('The agent run failed before producing a reply');
 });
 
-test('the engine fallback assistant row still renders when no settled error card exists', () => {
-  const turn: ConversationTurn = {
+test('the engine fallback assistant row still renders when no settled error card exists', () => {  const turn: ConversationTurn = {
     id: 'turn-fallback-only',
     userMessage: { id: 'user-1', type: 'user', content: '跑一轮', timestamp: 1000 },
     assistantItems: [
@@ -755,4 +873,256 @@ test('the engine fallback assistant row still renders when no settled error card
 
   // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+});
+
+// ── Canvas 卡片 title 去重（2026-11-17 会话 9d8bbe22 泳道图现场）──────────────
+//
+// 现场：模型同轮连画三张同 title 泳道图（viewId 各异），最新一张被正文 embed 引用。
+// 旧逻辑收集 title 表时把被 embed 的最新版 continue 跳过，表里只剩前两张，
+// 「放行最后一张」放行的是第二版 —— 第二版走 tool_result 路径、第三版走 embed 路径，
+// 两张同屏。修法：被 embed 引用的卡片也进表占位；放行时若最后一张已被 embed 引用，
+// 整组一张都不放行（embed 路径已负责渲染最新版）。
+//
+// CanvasWidgetCard 在测试环境没有 electron API，文档拉取走 error 分支，但卡片
+// 容器与头部标签（headerLabel = title）照常渲染 —— 用「退货流程泳道图」在输出里
+// 出现的次数计数放行了几张卡片（headerLabel 每张卡恰好出现一次；正文里的
+// [embed ...] 标记已被剥掉不进 DOM，不干扰计数）。
+
+const canvasToolResult = (viewId: string, title: string): CoworkMessage => ({
+  id: `result-${viewId}`,
+  type: 'tool_result',
+  content: JSON.stringify({
+    kind: 'canvas',
+    presentation: { target: 'assistant_message', title },
+    view: { id: viewId, url: `/__openclaw__/canvas/documents/${viewId}/index.html` },
+    text: `Widget hosted at /__openclaw__/canvas/documents/${viewId}/index.html`,
+  }),
+  timestamp: 1,
+});
+
+const canvasToolUse = (viewId: string): CoworkMessage => ({
+  id: `use-${viewId}`,
+  type: 'tool_use',
+  content: 'Using tool: show_widget',
+  timestamp: 1,
+  metadata: { toolName: 'show_widget', toolUseId: `call_${viewId}` },
+});
+
+const countCardHeaders = (html: string, label: string): number =>
+  (html.match(new RegExp(`>${label}<`, 'g')) ?? []).length;
+
+test('same-title canvas widgets: the embedded latest version suppresses the whole tool_result group', () => {
+  // 三张同 title：v1、v2 不被 embed；v3 被正文 embed 引用（最新版）。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-dedup',
+    userMessage: { id: 'user-1', type: 'user', content: '画泳道图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v1'), toolResult: canvasToolResult('cv_v1', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v2'), toolResult: canvasToolResult('cv_v2', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v3'), toolResult: canvasToolResult('cv_v3', '退货流程泳道图') } },
+      {
+        type: 'assistant',
+        message: {
+          id: 'answer-1',
+          type: 'assistant',
+          content: '[embed ref="cv_v3" title="退货流程泳道图" height="400" /]\n\n**流程说明**：客户发起退货。',
+          timestamp: 2000,
+          metadata: { isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // embed 路径渲染最新版（cv_v3）一张；tool_result 路径整组不放行
+  // （旧逻辑会放行 v2，出现第二张卡）。
+  expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
+});
+
+test('same-title canvas widgets without an embed still render only the latest one', () => {
+  // 对照：没有任何 embed 时，同 title 三张只放行最后一张（v3）—— 旧行为保持。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-dedup-no-embed',
+    userMessage: { id: 'user-1', type: 'user', content: '画泳道图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v1'), toolResult: canvasToolResult('cv_v1', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v2'), toolResult: canvasToolResult('cv_v2', '退货流程泳道图') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_v3'), toolResult: canvasToolResult('cv_v3', '退货流程泳道图') } },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
+});
+
+// 2026-11-19 微信镜像 2bd592a8 现场（用户原话「这块有时候报错，有时候没报错」）：
+// 同一失败落了两条 —— 引擎兜底 assistant 条 + settle 真因 system 条，但**这次兜底条
+// 排在前面**（诊断包 seq 102/103、105/106、112/113…；而 seq 72/87 那两轮是 system
+// 在前）。旧判据「组内只在 messageIds[0] 位置出卡」把锚点钉在兜底条上，而兜底条在
+// 本轮已有真因卡时被整条剔掉 → 整组零渲染：turn 头写「执行失败 · 1s」，报错原因
+// 一个字都看不到。锚点改成「组内第一条真的会渲染的消息」后两种落库顺序都能出卡。
+test.each([
+  ['fallback first (engine row landed before the settled error)', true],
+  ['system first (settled error landed before the engine row)', false],
+])('%s — the settled balance card renders whichever order the two rows were stored in', (_label, fallbackFirst) => {
+  const balanceCopy = i18nService.t('coworkErrorInsufficientBalance');
+  const fallbackItem = {
+    type: 'assistant' as const,
+    message: {
+      id: 'assistant-fallback',
+      type: 'assistant' as const,
+      content: 'The agent run failed before producing a reply.',
+      timestamp: fallbackFirst ? 1100 : 3000,
+      metadata: { isStreaming: false, isFinal: true },
+    },
+  };
+  const systemItem = {
+    type: 'system' as const,
+    message: {
+      id: 'system-balance',
+      type: 'system' as const,
+      content: balanceCopy,
+      timestamp: fallbackFirst ? 3000 : 2000,
+      metadata: {
+        error: balanceCopy,
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+        cronJobId: 'job-1',
+      },
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-dual-error-order',
+    userMessage: { id: 'user-1', type: 'user', content: '每次分享一首流行歌曲给我', timestamp: 1000 },
+    assistantItems: fallbackFirst ? [fallbackItem, systemItem] : [systemItem, fallbackItem],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  // 真因卡必须在：余额横幅 + 充值指引。
+  expect(html).toContain(balanceCopy);
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+  // 兜底条不抢话（同一失败不两说）。
+  expect(html).not.toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+  expect(html).not.toContain('The agent run failed before producing a reply');
+});
+
+// 2026-11-19 用户拍板：工具调用前的过渡正文（preamble）并入紧邻的「深度思考」折叠块。
+// 诊断包 cedc98da 实例：引擎一条 assistant 消息里是 thinking + text + toolCall，拆开后
+// preamble 落成普通正文，原先按「中间汇报」常显 —— 用户折叠「深度思考」后这两句还在，
+// 读起来就像思考内容漏出来了。
+test('merges a pre-tool preamble into the neighbouring deep-thinking block', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-preamble-merge',
+    userMessage: { id: 'user-1', type: 'user', content: '画项目时间线', timestamp: 1 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'thinking-1',
+          type: 'assistant',
+          content: '用户要时间线。垂直阶梯加左侧竖线。',
+          timestamp: 2,
+          metadata: { isThinking: true },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'preamble-1',
+          type: 'assistant',
+          content: '## 项目时间线\n\n下面按月把五个关键节点依次排开。',
+          timestamp: 3,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+      {
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: {
+            id: 'tool-use-1',
+            type: 'tool_use',
+            content: 'Using tool: show_widget',
+            timestamp: 4,
+            metadata: { toolName: 'show_widget', toolUseId: 'call-1' },
+          },
+          toolResult: {
+            id: 'tool-result-1',
+            type: 'tool_result',
+            content: 'ok',
+            timestamp: 5,
+            metadata: { toolUseId: 'call-1' },
+          },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'final-1',
+          type: 'assistant',
+          content: '## 项目时间线\n\n按月份排列的五个里程碑如下。',
+          timestamp: 6,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 过渡正文默认收起后不再外露（原先作为「中间汇报」常显在页面上）。
+  expect(html).not.toContain('下面按月把五个关键节点依次排开');
+  // 并入后只有 thinking-1 这一行「深度思考」，不再为 preamble 单开一行。
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
+  // 正式答复照常常显。
+  expect(html).toContain('按月份排列的五个里程碑如下');
+});
+
+test('renders a pre-tool preamble without preceding thinking as its own collapsed thinking block', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-preamble-standalone',
+    userMessage: { id: 'user-1', type: 'user', content: '画图', timestamp: 1 },
+    assistantItems: [
+      {
+        type: 'assistant',
+        message: {
+          id: 'preamble-1',
+          type: 'assistant',
+          content: '## 预算分配结构\n\n下面按四类支出展示全年预算分配。',
+          timestamp: 2,
+          metadata: { isStreaming: false, isFinal: true },
+        },
+      },
+      {
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: {
+            id: 'tool-use-1',
+            type: 'tool_use',
+            content: 'Using tool: show_widget',
+            timestamp: 3,
+            metadata: { toolName: 'show_widget', toolUseId: 'call-1' },
+          },
+          toolResult: {
+            id: 'tool-result-1',
+            type: 'tool_result',
+            content: 'ok',
+            timestamp: 4,
+            metadata: { toolUseId: 'call-1' },
+          },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 没有前置思考时，自己收成一个可折叠的「深度思考」块，默认收起、内容不外露。
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
+  expect(html).not.toContain('下面按四类支出展示全年预算分配');
 });

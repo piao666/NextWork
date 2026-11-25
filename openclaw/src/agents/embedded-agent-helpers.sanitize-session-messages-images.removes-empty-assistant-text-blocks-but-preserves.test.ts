@@ -383,6 +383,41 @@ describe("sanitizeSessionMessagesImages", () => {
       { type: "text", text: "[empty content omitted]" },
     ]);
   });
+  it("strips legacy internal media-omission lines but keeps media reference blocks", async () => {
+    // Older builds replaced display-only media reference blocks with
+    // `[session:history] omitted image payload: ...` and the model copied the
+    // line into later replies. Replay must remove the residue and keep the
+    // reference block untouched.
+    const referenceBlock = {
+      type: "image",
+      artifactId: "artifact_managed_image_1",
+      url: "/api/chat/media/outgoing/x/1/full",
+      openUrl: "/api/chat/media/outgoing/x/1/full",
+      alt: "第1关效果图.png",
+      mimeType: "image/png",
+    };
+    const input = castAgentMessages([
+      makeOpenAiResponsesAssistantMessage(
+        [
+          {
+            type: "text",
+            text: "已交付：\n[第1关效果图](/tmp/l1.png)\n[session:history] omitted image payload: missing data or mimeType",
+          },
+          referenceBlock as unknown as { type: "image"; data: string; mimeType: string },
+        ],
+        "stop",
+      ),
+    ]);
+
+    const out = await sanitizeSessionMessagesImages(input, "session:history");
+
+    const content = (out[0] as { content?: Array<Record<string, unknown>> }).content ?? [];
+    const textBlock = content.find((block) => block.type === "text");
+    expect(textBlock?.text).toBe("已交付：\n[第1关效果图](/tmp/l1.png)");
+    const imageBlock = content.find((block) => block.type === "image");
+    expect(imageBlock?.artifactId).toBe("artifact_managed_image_1");
+    expect(JSON.stringify(out)).not.toContain("omitted image payload");
+  });
   it("leaves non-assistant messages unchanged", async () => {
     const input = [
       { role: "user", content: "hello", timestamp: nextTimestamp() } satisfies UserMessage,

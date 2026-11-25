@@ -36,6 +36,7 @@ import {
   GatewayDrainingError,
   isGatewaySubordinateWorkAdmissionClosed,
   isGatewayWorkAdmissionClosed,
+  logSubordinateAdmissionRejection,
   markGatewayRestartDraining,
   resetGatewayWorkAdmission,
   runWithGatewayRootWorkReadmission,
@@ -570,6 +571,7 @@ export function enqueueCommandInLane<T>(
 ): Promise<T> {
   const queueState = getQueueState();
   if (isGatewaySubordinateWorkAdmissionClosed()) {
+    logSubordinateAdmissionRejection(lane);
     return Promise.reject(new GatewayDrainingError());
   }
   const runInAsyncContext = AsyncLocalStorage.snapshot();

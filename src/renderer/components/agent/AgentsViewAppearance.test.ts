@@ -72,7 +72,7 @@ describe('employee design component states', () => {
     expect(toolbar).toContain('orderedPrimaryCategories.map');
     expect(toolbar).toContain("activeTab === 'myAgents' ? (");
     expect(toolbar).toContain('EmployeeIconName.Back');
-    expect(toolbar).toContain('setActiveTab(getPrimaryTabKey(firstCategory.id))');
+    expect(toolbar).toContain('selectTab(getPrimaryTabKey(firstCategory.id))');
   });
 
   test('uses a 32px secondary category row and single-column 500px cards at a 540px content width', () => {
@@ -92,6 +92,17 @@ describe('employee design component states', () => {
     const refresh = source.slice(source.indexOf('const refreshMarketCascade ='), source.indexOf('const loadMarketData ='));
     expect(refresh).toContain('setPrimaryCategories(employeesService.toPrimaryCategories(tree))');
     expect(refresh).not.toContain('setActiveTab');
+  });
+
+  test('manual tab selection wins over the deferred initial-tab application', () => {
+    // 用户手动切换 tab 时必须置 hasAppliedInitialPrimaryTabRef，
+    // 否则一级分类加载完成后 loadPrimaryCategories 会把用户已点开的
+    // 「我的数字分身」覆盖回第一个分类 tab（未加载完成时点击尤其如此）
+    expect(source).toContain('const selectTab = useCallback((tab: TabType) => {');
+    expect(source).toContain('hasAppliedInitialPrimaryTabRef.current = true');
+    expect(source).toContain('setActiveTab(tab)');
+    const initialApply = source.slice(source.indexOf('const loadPrimaryCategories ='), source.indexOf('const deriveCategoryView ='));
+    expect(initialApply).toContain('if (!hasAppliedInitialPrimaryTabRef.current)');
   });
 
   test('uses the design backdrop and lets description height follow its content', () => {
@@ -333,7 +344,7 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain('text-[16px] font-medium leading-[22px]');
     expect(toolbar).toContain('text-[#868686] hover:text-black');
     expect(toolbar).toContain("? 'text-black dark:text-foreground'");
-    expect(toolbar).toContain('setActiveTab(tabKey)');
+    expect(toolbar).toContain('selectTab(tabKey)');
     expect(toolbar).toContain('loadEmployeesBySearchRef.current(searchKeyword)');
     expect(toolbar).toContain('canScrollPrimaryTabsLeft &&');
     expect(toolbar).toContain('canScrollPrimaryTabsRight &&');
@@ -348,7 +359,7 @@ describe('employee market toolbar appearance', () => {
     expect(toolbar).toContain('border border-[#EBEBEB]');
     expect(toolbar).toContain('bg-black/[0.08]');
     expect(toolbar).toContain('text-[#585858]');
-    expect(toolbar).toContain("setActiveTab('myAgents')");
+    expect(toolbar).toContain("selectTab('myAgents')");
     expect(toolbar).toContain('enabledAgents.length');
     expect(toolbar).toContain('onClick={() => setIsCreateOpen(true)}');
     expect(toolbar).toContain('disabled={updatableCount === 0 || isUpdating}');

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
-import { type DistillationJob, type DistillationResult, DistillationStatus } from '../../shared/agentDistillation/contracts';
+import { type DistillationResult } from '../../shared/agentDistillation/contracts';
+import { store } from '../store';
 import { agentService } from './agent';
+import { DistillationJobsFeed, EMPTY_DISTILLATION_JOBS } from './distillationJobsFeed';
 import { i18nService } from './i18n';
 import { skillService } from './skill';
 
@@ -11,36 +13,30 @@ export async function unwrapDistillation<Result>(request: Promise<DistillationRe
   return result.value;
 }
 
-export function useDistillationJobs() {
-  const [jobs, setJobs] = useState<DistillationJob[]>([]);
-  const [error, setError] = useState('');
-  const completed = useRef(new Set<string>());
-  const mounted = useRef(false);
-  const loading = useRef(false);
-  const refresh = useCallback(async () => {
-    if (loading.current || !window.electron?.agents?.distillation) return;
-    loading.current = true;
-    try {
-      const next = await unwrapDistillation(window.electron.agents.distillation.list());
-      if (!mounted.current) return;
-      setJobs(next);
-      setError('');
-      for (const job of next) {
-        if (job.status === DistillationStatus.Succeeded && !completed.current.has(job.id)) {
-          completed.current.add(job.id);
-          void agentService.loadAgents();
-          void skillService.loadSkills();
-        }
-      }
-    } catch (reason) {
-      if (mounted.current) setError(reason instanceof Error ? reason.message : i18nService.t('distillation.error.model_failed'));
-    } finally { loading.current = false; }
-  }, []);
-  useEffect(() => {
-    mounted.current = true;
-    void refresh();
-    const interval = window.setInterval(() => { void refresh(); }, 1500);
-    return () => { mounted.current = false; window.clearInterval(interval); };
-  }, [refresh]);
-  return { jobs, error, refresh };
+const jobsFeed = new DistillationJobsFeed({
+  load: () => unwrapDistillation(window.electron.agents.distillation.list()),
+  onSucceeded: () => {
+    void agentService.loadAgents();
+    void skillService.loadSkills();
+  },
+  errorMessage: reason => reason instanceof Error ? reason.message : i18nService.t('distillation.error.model_failed'),
+});
+
+const syncAccount = () => {
+  const { auth, login } = store.getState();
+  const user = login.userInfo;
+  jobsFeed.setScope(login.isLoggedIn && user
+    ? JSON.stringify([auth.accountGeneration, user.id, user.phone, user.username, user.enterpriseId, user.deptId]) : null);
+};
+syncAccount();
+const unsubscribeAccount = store.subscribe(syncAccount);
+if (import.meta.hot) import.meta.hot.dispose(() => { unsubscribeAccount(); jobsFeed.destroy(); });
+
+const subscribeDisabled = () => () => {};
+const getDisabledSnapshot = () => EMPTY_DISTILLATION_JOBS;
+
+export function useDistillationJobs(enabled = true) {
+  const snapshot = useSyncExternalStore(enabled ? jobsFeed.subscribe : subscribeDisabled,
+    enabled ? jobsFeed.getSnapshot : getDisabledSnapshot, getDisabledSnapshot);
+  return { ...snapshot, refresh: jobsFeed.refreshAfterMutation };
 }

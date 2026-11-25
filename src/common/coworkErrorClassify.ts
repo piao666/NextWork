@@ -331,6 +331,23 @@ export const CoworkErrorI18nKey = {
   EnterpriseInsufficientBalance: 'coworkErrorEnterpriseInsufficientBalance',
   EnterpriseInsufficientCredit: 'coworkErrorEnterpriseInsufficientCredit',
   GatewayDisconnected: 'coworkErrorGatewayDisconnected',
+  /**
+   * 网关 ws 客户端**连接超时**（2026-11-17 报障定案，诊断包 870cb238）：
+   * 主进程 `OpenClaw gateway client connect timeout after 90000ms.` —— turn
+   * 起跑段（pre-engine）网关慢启动窗口里 90s 握手失败，请求从未到达引擎。
+   *
+   * 与 GatewayDisconnected 的分工：那边认的是「已建立的连接断了」
+   *（not connected / stopped / disconnected），这边是「从来就没连上」—— 网关
+   * 正在冷启动（测试机上实测 5.5 分钟），稍后必然 ready。**形态瞬时、重试必解**
+   * 的这一特性由主进程的起跑失败自动重试接管（main.ts 的
+   * retryPreEngineFailureOnce），重试用尽才落这条错误 —— 落库时带本 key，
+   * 渲染侧错误条（warning 组件）才弹得出来（2026-11-17 用户口径原话
+   * 「要么成功，要么失败……失败显示warning组件」；此前这句原文谁都不认，
+   * hasNamedCause 全假 → 错误条不弹，用户看到的就是「发了消息、没有任何
+   * 返回」的空跑）。刻意**不进**渲染侧 SYSTEM_LEVEL_ERROR_KEYS —— 那个集合
+   * 会把错误压回对话流不上抬 warning，与本次拍板相反。
+   */
+  GatewayConnectTimeout: 'coworkErrorGatewayConnectTimeout',
   GatewayDraining: 'coworkErrorGatewayDraining',
   ImageAttachmentTooLarge: 'coworkErrorImageAttachmentTooLarge',
   ImageInputNotSupported: 'coworkErrorImageInputNotSupported',
@@ -447,6 +464,40 @@ export const CoworkErrorI18nKey = {
    * 由 CronJobService 的额度用尽分支经 deps.onTimeoutRetriesExhausted 唤起。
    */
   CronTimeoutRetriesExhausted: 'coworkErrorCronTimeoutRetriesExhausted',
+  /**
+   * [2026-11-16] 定时任务连续失败 3 次，App 侧切入 Auto 兜底（引擎侧
+   * payload.model 清空、自动选模型；原模型记 kv 台账，成功即恢复）。
+   *
+   * 中性提示而非错误：各轮失败早由各自出口落过（状态/错误条/运行历史），
+   * 这条只说「客户端接下来换自动选模型跑」——与 CronRateLimitExhausted 那
+   * 条「说清状况」同构，但语义是「换了个办法在试」而不是「这条路走完了」。
+   * 落点 openclawRuntimeAdapter.surfaceCronAutoFallbackEngaged，由
+   * CronJobService 的介入分支经 deps.onAutoFallbackEngaged 唤起。
+   *
+   * [2026-11-24] 文案带 {count} 插值（实际介入次数，常为 4/5——轮询观察 +
+   * 手动重试会把计数顶过 3；此前写死「3 次」与任务面板的 4/6 口径分裂）。
+   */
+  CronAutoFallbackEngaged: 'coworkErrorCronAutoFallbackEngaged',
+  /**
+   * [2026-11-24] Auto 兜底**恢复受阻**：任务在 Auto 阶段跑成了一轮，但原模型
+   * 已确定不在引擎 allowlist（模型下架/渠道清退）——恢复只会复活「切 Auto →
+   * 成功 → 恢复 → 秒拒」死循环，所以任务留在 Auto 继续跑，请用户重新选模型。
+   * 告知而非错误：本轮是**成功**（Auto 轮扛着产出），用户该做的是改配置不是
+   * 重试。台账标记保证只响一次。落点
+   * openclawRuntimeAdapter.surfaceCronAutoFallbackModelUnavailable，由
+   * CronJobService 的恢复受阻分支经 deps.onAutoFallbackRestoreBlocked 唤起。
+   */
+  CronAutoFallbackModelUnavailable: 'coworkErrorCronAutoFallbackModelUnavailable',
+  /**
+   * [2026-11-16] Auto 兜底也没救回来：连续失败 6 次（3 次原模型 + 3 次
+   * Auto），任务开关已被拨到关闭（enabled=false，本体/配置/历史保留，可手动
+   * 重开；重开 = 原模型从 1 重新数）。
+   *
+   * 落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted，由
+   * CronJobService 的六连败分支经 deps.onAutoFallbackExhausted 唤起。只补
+   * 结论、不动状态（同 onTimeoutRetriesExhausted 纪律）。
+   */
+  CronAutoFallbackExhausted: 'coworkErrorCronAutoFallbackExhausted',
   /**
    * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
    *
@@ -1036,6 +1087,15 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/session transcript projection is rebuilding|transcript projection (?:is )?(?:being )?rebuil|projection.*needs? reconcile/i, CoworkErrorI18nKey.TranscriptProjectionRebuilding],
   [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],
   [/gateway request timeout for sessions\.patch/i, 'coworkGatewaySessionSyncTimeout'],
+  // 2026-11-17 报障定案（诊断包 870cb238，会话 870cb238-c30f-4ed4-b810）：
+  // turn 起跑段网关 ws 客户端 90s 握手超时 —— `OpenClaw gateway client connect
+  // timeout after 90000ms.`。网关当时在慢启动（该机实测 5.5 分钟才 ready），
+  // 请求从未到达引擎。这句原文此前**谁都不认**（上一族认 not connected /
+  // stopped / disconnected，各差一两个词），漏到兜底 ModelRequestFailed →
+  // UNNAMED_CAUSE → 错误条不弹，用户看到「发了消息没有任何返回」。
+  // 必须排在 `gateway.*disconnect` 宽规则之前不必须（timeout 不含 disconnect，
+  // 互不抢答），但与那一族放在一起维护 —— 同属网关链路健康族。
+  [/gateway client connect timeout/i, CoworkErrorI18nKey.GatewayConnectTimeout],
   // 引擎客户端在 socket 未 open 时对任何 request **同步**回的那一句
   //（`openclaw/dist/client-*.js`: `if (!socket?.isOpen()) return Promise.reject(
   // new Error("gateway not connected"))`）。下面那条 `gateway.*disconnect` 认的是

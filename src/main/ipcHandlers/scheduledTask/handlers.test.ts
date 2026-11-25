@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const { registeredHandlers } = vi.hoisted(() => ({
   registeredHandlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -23,8 +24,8 @@ import {
   WakeMode,
 } from '../../../scheduledTask/constants';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
-import { t } from '../../i18n';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
+import { t } from '../../i18n';
 import {
   downgradeJobsWithMissingDeliveryChannels,
   migrateScheduledTaskAnnounceJobs,
@@ -694,8 +695,8 @@ describe('registerScheduledTaskHandlers', () => {
     const handler = registeredHandlers.get(ScheduledTaskIpc.RunManually);
     const result = await handler?.(undefined, 'job-1');
 
-    // switchedTo 是「手动运行前的模型兜底是否换了模型」的回报（handler 里
-    // ensureCronTaskModelRunnable 的结果），本轮没有提供该依赖 → null。
+    // 2026-11-12 起手动运行前的模型兜底已删（换模型链路整体移除），
+    // switchedTo 恒为 null。
     expect(result).toEqual({ success: true, switchedTo: null });
     expect(cronJobService.updateJob).toHaveBeenCalledWith('job-1', {
       sessionTarget: SessionTarget.Isolated,
@@ -855,6 +856,115 @@ describe('registerScheduledTaskHandlers', () => {
         accountId: '57bf1451bd53-im-bot',
       }),
     }));
+  });
+
+  /**
+   * 2026-11-12 现场（job d8803219「儿歌分享1」，16:00 轮未投递）：表单保存不带
+   * accountId（微信单实例渠道），归一化里 gateway hints 从**换绑前死账号的残留
+   * 会话**把 accountId 洗回 job——前置对账对空 accountId 放行，注入之后此前
+   * 无人复核。落库的死账号由引擎自主调度投递（weixin not configured +
+   * delivery-recovery 拒盲重放），那一轮永久丢失。注入后必须复核。
+   */
+  test('rebinds a dead accountId that gateway hints injected into the saved task', async () => {
+    // 活账号索引：57bf… 在册；死账号 deadbeef… 已被换绑清理。
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-rebind-hint-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts', '57bf1451bd53-im-bot.json'),
+      JSON.stringify({ token: 't', userId: 'WxId_ZhangSan@im.wechat' }),
+      'utf-8',
+    );
+
+    // gateway sessions.list 里该 peer 名下只剩死账号的残留会话（活账号名下
+    // 的会话尚未建立）——hints 据此注入 accountId: deadbeef-im-bot。
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: 'deadbeef0000-im-bot',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+        // 刻意不带 accountId：表单正常保存形态。
+      },
+    });
+
+    expect(cronJobService.updateJob).toHaveBeenCalledWith('job-1', expect.objectContaining({
+      delivery: expect.objectContaining({
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        accountId: '57bf1451bd53-im-bot',
+      }),
+    }));
+  });
+
+  test('keeps a live accountId that gateway hints injected into the saved task', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-hint-live-'));
+    fs.mkdirSync(path.join(stateDir, 'openclaw-weixin', 'accounts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateDir, 'openclaw-weixin', 'accounts.json'),
+      JSON.stringify(['57bf1451bd53-im-bot']),
+      'utf-8',
+    );
+
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          updatedAt: 2_000,
+          lastChannel: 'openclaw-weixin',
+          lastTo: 'WxId_ZhangSan@im.wechat',
+          lastAccountId: '57bf1451bd53-im-bot',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers({
+      ...deps,
+      getOpenClawEngineStateDir: () => stateDir,
+    });
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Update);
+    await handler?.(undefined, 'job-1', {
+      name: 'weixin report',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'openclaw-weixin',
+        to: 'wxid_zhangsan@im.wechat',
+      },
+    });
+
+    const input = cronJobService.updateJob.mock.calls[0][1] as { delivery: Record<string, unknown> };
+    expect(input.delivery.accountId).toBe('57bf1451bd53-im-bot');
   });
 
   test('leaves a live weixin delivery account alone when saving the task', async () => {
@@ -1499,6 +1609,58 @@ describe('downgradeJobsWithMissingDeliveryChannels', () => {
         },
       });
     });
+
+    /**
+     * 1117 现场（任务 21e110af「歌曲分享」，19:20 未投递）：表单保存的微信靶标
+     * 被小写化（会话键派生物），任务又没带 accountId。插件按小写 id 查
+     * contextToken 必然落空，投递直接失败。账号文件里的 userId 是微信端原始
+     * 写法 —— 两个都能就地补上，不用等 gateway。
+     */
+    test('fills a missing accountId and restores lowercase target casing from the account file', async () => {
+      writeWeixinAccounts(
+        ['108e2f3d7b4b-im-bot'],
+        { '108e2f3d7b4b-im-bot': 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(result).toEqual({ checked: 1, downgraded: 0 });
+      expect(cronJobService.updateJob).toHaveBeenCalledWith('ding-job', {
+        delivery: {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '108e2f3d7b4b-im-bot',
+        },
+      });
+    });
+
+    test('keeps a mixed-case target untouched (native casing beats the account file)', async () => {
+      writeWeixinAccounts(
+        ['373f6ccf35e6-im-bot'],
+        { '373f6ccf35e6-im-bot': 'O9CQ80XTKFFXZPPSULXYIJVXVU48@IM.WECHAT' },
+      );
+      const { cronJobService, deps } = makeRebindDeps([
+        makeJob({
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80xtkfFXzPpsulXYiJvxVU48@im.wechat',
+          accountId: '373f6ccf35e6-im-bot',
+        }),
+      ], null, { weixin: { enabled: true } });
+
+      const result = await downgradeJobsWithMissingDeliveryChannels(deps);
+
+      expect(result).toEqual({ checked: 1, downgraded: 0 });
+      expect(cronJobService.updateJob).not.toHaveBeenCalled();
+    });
   });
 
   test('does nothing when the IM gateway manager is unavailable', async () => {
@@ -1564,5 +1726,98 @@ describe('annotateErrorWithQuotaExhaustion (bug #14 regression lock)', () => {
     expect(isLobsterAIQuotaExhaustedError('LLM request failed.')).toBe(false);
     // 有证据时的追加在 annotateErrorWithQuotaExhaustion 内部（依赖 proxy 单槽状态，
     // 纯函数不可直接测——判据半边已锁，追加半边留 handlers 级集成测试）
+  });
+});
+
+/**
+ * 2026-11-17 现场（任务 21e110af「歌曲分享」）：微信换绑后任务 delivery 没有
+ * accountId，大小写自愈又把 to 修成了原生写法，但账号一直空着。引擎拼投递镜像
+ * 路由键时把空账号兜底成占位账号 `default`，于是一条并不存在的
+ * `agent:main:openclaw-weixin:default:direct:<peer>` 会话把后续每轮任务结果
+ * 都接走 —— 左侧同一个人冒出多条「[微信] 私聊」。
+ *
+ * 迁移是引擎自主投递前最后一个客户端对账时点：这里补空 accountId。
+ */
+function makeWeixinMigrationTask(to: string) {
+  return {
+    id: 'weixin-job',
+    name: 'weixin report',
+    description: '',
+    enabled: true,
+    schedule: { kind: 'cron', expr: '0 9 * * *' },
+    sessionTarget: SessionTarget.Isolated,
+    wakeMode: WakeMode.Now,
+    payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+    delivery: {
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to,
+    },
+    agentId: 'main',
+    sessionKey: null,
+    state: {
+      nextRunAtMs: null,
+      lastRunAtMs: null,
+      lastStatus: null,
+      lastError: null,
+      lastDurationMs: null,
+      runningAtMs: null,
+      consecutiveErrors: 0,
+    },
+    createdAt: '2026-09-20T00:00:00.000Z',
+    updatedAt: '2026-09-20T00:00:00.000Z',
+  };
+}
+
+test('fills a missing Weixin delivery accountId from the gateway session during migration', async () => {
+  const request = vi.fn(async () => ({
+    sessions: [
+      {
+        updatedAt: 2_000,
+        lastChannel: 'openclaw-weixin',
+        lastTo: 'WxId_ZhangSan@im.wechat',
+        lastAccountId: 'weixin-bot-2',
+      },
+    ],
+  }));
+  const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+    gatewayClient: { request },
+  });
+  const task = makeWeixinMigrationTask('wxid_zhangsan@im.wechat');
+  delete (task.delivery as { accountId?: string }).accountId;
+  cronJobService.listJobs.mockResolvedValue([task]);
+
+  const result = await migrateScheduledTaskAnnounceJobs(deps);
+
+  expect(result).toEqual({ checked: 1, updated: 1 });
+  expect(cronJobService.updateJob).toHaveBeenCalledWith('weixin-job', {
+    delivery: {
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'WxId_ZhangSan@im.wechat',
+      accountId: 'weixin-bot-2',
+    },
+  });
+});
+
+test('adopts the Weixin delivery accountId from a conversation target prefix', async () => {
+  const request = vi.fn(async () => ({ sessions: [] }));
+  const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+    gatewayClient: { request },
+  });
+  const task = makeWeixinMigrationTask('373f6ccf35e6-im-bot:direct:wxid_zhangsan@im.wechat');
+  delete (task.delivery as { accountId?: string }).accountId;
+  cronJobService.listJobs.mockResolvedValue([task]);
+
+  const result = await migrateScheduledTaskAnnounceJobs(deps);
+
+  expect(result).toEqual({ checked: 1, updated: 1 });
+  expect(cronJobService.updateJob).toHaveBeenCalledWith('weixin-job', {
+    delivery: {
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'wxid_zhangsan@im.wechat',
+      accountId: '373f6ccf35e6-im-bot',
+    },
   });
 });

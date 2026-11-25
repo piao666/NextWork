@@ -8,9 +8,9 @@ import path from 'path';
 
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
-import { getOpenClawEngineHomeDir, LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { distilledSkillDisplayName } from '../../shared/skills/distilledNames';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
@@ -20,7 +20,7 @@ import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { sanitizeUrlForLog } from '../libs/sanitizeForLog';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
-import type { SecurityReportAction, SecurityFinding, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
+import type { SecurityFinding, SecurityReportAction, SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 
 /**
  * 11-12:按 findings 最高严重度推导 riskLevel(danger→high / critical→critical /
@@ -38,17 +38,19 @@ const maxRiskLevelFromFindings = (findings: SecurityFinding[]): 'safe' | 'low' |
   if (rank >= 1) return 'low';
   return 'safe';
 };
+import { scanSkillFilesFromContents,scanSkillMarkdownContent } from '../libs/skillSecurity/skillSecurityScanner';
 import { SqliteStore } from '../sqliteStore';
 import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
-import { masterKeyAsKeyring, ensureSkillMasterKey, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import {
-  buildEncryptedContentEntry,
-  matchEncryptedSkillContent,
+  buildEncryptedContentEntries,
   type EncryptedContentEntry,
+  matchEncryptedSkillContent,
 } from './skillContentProvenance';
+import { ensureSkillMasterKey, masterKeyAsKeyring, readSkillMarkdownForApp, resetSkillMasterKey } from './skillCrypto';
 import { fetchDistributionKeysOnce, getDistributionKeyring } from './skillDistributionKeys';
+import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
 import {
   encryptSkillDirInPlace,
   isEncryptedSkillBytes,
@@ -60,8 +62,6 @@ import {
   unsealSkillMarkdown,
   unsealSupplementaryFile,
 } from './skillSeal';
-import { normalizeFrontmatterForRuntime } from './skillFrontmatterCompat';
-import { scanSkillMarkdownContent, scanSkillFilesFromContents } from '../libs/skillSecurity/skillSecurityScanner';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /** 加密技能的 prompt 占位(非空——自动路由目录按 prompt 真值过滤,空占位会让技能静默退目录)。 */
@@ -2291,8 +2291,33 @@ export class SkillManager {
   private skillCatalogEntryCount = 0;
   private skillCatalogSkillKeys: string[] = [];
   private skillCatalogIndexEntries: TurnSkillIndexEntry[] = [];
+  private skillCatalogDefinitions: SkillCatalogEntry[] = [];
 
-  constructor(private getStore: () => SqliteStore) {
+  /**
+   * 【1118 自进化 S5】市场更新融合回调（main.ts 注入，经引擎网关
+   * skills.proposals.mergeMarket 跑模型融合）。
+   *
+   * 为什么注入而不直连 runtime adapter：SkillManager 要可单测（构造只收 store，
+   * market Origin 测试等全是零依赖起的）；融合属引擎能力，靠回调反转依赖。
+   * 返回 null = 融合不可用/失败——失败语义（用户拍板）：**不兜底覆盖**，调用方
+   * 直接向用户报「融合失败」，升级中止。
+   */
+  private mergeMarketSkillContent?: (
+    skillKey: string,
+    marketContent: string,
+  ) => Promise<{ mergedContent: string } | { error: string } | null>;
+
+  /** 融合失败原文（回调返回 error 时缓存，升级出口转给用户）。 */
+  private lastMergeMarketError: string | null = null;
+
+  constructor(
+    private getStore: () => SqliteStore,
+    mergeMarketSkillContent?: (
+      skillKey: string,
+      marketContent: string,
+    ) => Promise<{ mergedContent: string } | { error: string } | null>,
+  ) {
+    this.mergeMarketSkillContent = mergeMarketSkillContent;
     try {
       this.writeSkillCatalogEntries([]);
     } catch (error) {
@@ -2421,16 +2446,27 @@ export class SkillManager {
   }
 
   private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
-    // 11-16 修复:catalog 必须落在**live 引擎家**(openclaw-8.1)。此前写在 legacy
-    // 树(<userData>/openclaw),而 runtime 的读工具会把 legacy 路径重定向到 live
-    // 家(zz-openclaw-legacy-home-path-redirect)——模型按提示词里的 legacy 路径读
-    // INDEX.md 必 404,随后掉进 shell 兜底裸读密封 SKILL.md(密文乱码进上下文)。
-    // 见 shared/openclawEngineHome.ts 头注。
+    // 2026-11-19 修复（与 11-30 分支的 11-16 修复同源，取其实现）：索引必须落在
+    // 引擎 live home（`openclaw-8.1`）下，经 `getOpenClawEngineHomeDir` 解析
+    // （支持 NEXTWORK_OPENCLAW_BASE_DIR dev override）。此前硬编码 'openclaw'，
+    // 而引擎侧 redirectLegacyHomePath（openclaw/src/agents/sessions/tools/path-utils.ts）
+    // 把 `openclaw/` 前缀当 6.1 旧 home 重定向到 `openclaw-8.1/` —— 写入
+    // `openclaw/generated` + 下发同路径 = 引擎每次读都命中重定向，落到不存在的
+    // `openclaw-8.1/generated`（11-13 起线上日志 daily 出现
+    // `read failed: File not found: …skill-catalog\INDEX.md`，11-18 诊断包
+    // 01cd0c23 一轮内命中 5 次）。模型按提示词里的 legacy 路径读 INDEX.md 必 404，
+    // 随后掉进 shell 兜底裸读密封 SKILL.md（密文乱码进上下文）。写入侧、下发侧
+    // （openclawRuntimeAdapter 的 skillCatalogIndexPath）与脱敏正则
+    // （getGeneratedSkillCatalogDirectory）三处必须同批改。索引为每次启动重建的
+    // 派生文件，旧目录残留无害，不做迁移。注意：上方 openClawBundledStatePath /
+    // repositoryBundledStatePath 仍留 'openclaw'——那两处由客户端自身读写、
+    // 不经引擎重定向，不属于本 bug。
     const generatedRoot = path.join(getOpenClawEngineHomeDir(app.getPath('userData')), 'generated');
     const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
     this.skillCatalogIndexEntries = result.indexEntries;
+    this.skillCatalogDefinitions = result.entries;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
     }
@@ -2511,6 +2547,10 @@ export class SkillManager {
    */
   getSkillCatalogIndexEntries(): TurnSkillIndexEntry[] {
     return this.skillCatalogIndexEntries.map(entry => ({ ...entry }));
+  }
+
+  getSkillCatalogDefinitions(): SkillCatalogEntry[] {
+    return this.skillCatalogDefinitions.map(entry => ({ ...entry }));
   }
 
   resolveSkillKeys(ids: readonly string[]): string[] {
@@ -3956,6 +3996,68 @@ export class SkillManager {
     }
   }
 
+  /**
+   * 【1118 自进化 S5】融合市场包与本地磁盘版本，成功则把融合结果写回**临时包内**
+   * 的 SKILL.md——下游（安全扫描、原子交换、用户配置恢复）全部走原升级路径，
+   * 无需任何特判。返回 'engine-not-merged' = 融合失败（error 已缓存），调用方中止升级。
+   *
+   * 融合语义（算法 §4.7b + 用户口述）：本地独有段（自进化改进）保留、市场新增段
+   * 并入、冲突段语义合并；引擎侧三道闸（非空/剥围栏/frontmatter 合法）不过即 error。
+   * 引擎还会顺手把该技能的 pending 提案 revise 到融合后基线（不影响这里的主流程）。
+   */
+  private async mergeMarketWithMarketPackage(
+    skillKey: string,
+    matchingSkillDir: string,
+  ): Promise<'engine-merged' | 'engine-not-merged' | 'merge-unavailable'> {
+    this.lastMergeMarketError = null;
+    const callback = this.mergeMarketSkillContent;
+    if (!callback) return 'merge-unavailable';
+    const marketSkillPath = path.join(matchingSkillDir, SKILL_FILE_NAME);
+    let marketContent: string;
+    try {
+      marketContent = fs.readFileSync(marketSkillPath, 'utf8');
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] cannot read market SKILL.md:', error);
+      // 市场包自身没 SKILL.md 属上游包坏——按融合失败处理（不静默覆盖）。
+      this.lastMergeMarketError = '市场包缺少 SKILL.md，无法融合';
+      return 'engine-not-merged';
+    }
+    let outcome: Awaited<ReturnType<typeof callback>>;
+    try {
+      outcome = await callback(skillKey, marketContent);
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] merge call threw:', error);
+      this.lastMergeMarketError = error instanceof Error ? error.message : String(error);
+      return 'engine-not-merged';
+    }
+    if (!outcome) {
+      // 回调侧网关不可用（引擎未起等）——用户拍板失败语义不含「静默跳过融合」，
+      // 但引擎没起来时升级本来也到不了运行态；按失败处理并带上可读原因。
+      this.lastMergeMarketError = '技能引擎未就绪，无法融合';
+      return 'engine-not-merged';
+    }
+    if ('error' in outcome) {
+      this.lastMergeMarketError = outcome.error;
+      console.warn('[SkillUpgrade][S5] merge failed:', outcome.error);
+      return 'engine-not-merged';
+    }
+    // 融合成功 → 替换临时包内 SKILL.md。写的是 mkdtemp 临时目录（本轮升级私有），
+    // 失败只可能是磁盘级问题，按融合失败出口处理，不碰用户磁盘上的现有技能。
+    try {
+      fs.writeFileSync(marketSkillPath, outcome.mergedContent, 'utf8');
+    } catch (error) {
+      console.warn('[SkillUpgrade][S5] cannot write merged SKILL.md into staged package:', error);
+      this.lastMergeMarketError = '融合结果写入临时包失败';
+      return 'engine-not-merged';
+    }
+    console.log(
+      '[SkillUpgrade][S5] market merge ok: skill=%s mergedBytes=%d',
+      skillKey,
+      Buffer.byteLength(outcome.mergedContent, 'utf8'),
+    );
+    return 'engine-merged';
+  }
+
   private async performUpgradeDownload(
     skillId: string,
     downloadUrl: string,
@@ -4061,6 +4163,25 @@ export class SkillManager {
       }
       console.log('[SkillUpgrade] staged package dir: %s v=%s {%s}',
         matchingSkillDir, readSkillDirVersionForLog(matchingSkillDir), describeSkillDirForLog(matchingSkillDir));
+
+      // 1118（自进化 S5）：市场更新融合——本地自进化改进不丢。
+      // 拦在安全扫描与落盘之前：融合失败按用户拍板「提示用户、可再次操作」，
+      // 不兜底覆盖（覆盖=丢自进化成果，正是 S5 要消灭的行为）。
+      // 注入未接线（老测试零依赖构造）时跳过融合走原路径，兼容存量行为。
+      if (this.mergeMarketSkillContent) {
+        const mergeOutcome = await this.mergeMarketWithMarketPackage(skillId, matchingSkillDir);
+        if (mergeOutcome === 'engine-not-merged') {
+          // 融合失败已在回调侧返回错误原文——这里转成升级失败出口。
+          cleanupPathSafely(cleanupPath);
+          cleanupPath = null;
+          return {
+            success: false,
+            // 兜底文案在英文表也缺这个 key（t() 落 key 原文），直接给中文兜底句——
+            // 与用户拍板的失败语义一致：「提示用户融合失败，让用户再次操作」。
+            error: this.lastMergeMarketError ?? '技能融合失败，请稍后重试',
+          };
+        }
+      }
 
       // Security scan
       let auditReport: SkillSecurityReport | null = null;
@@ -4834,15 +4955,15 @@ export class SkillManager {
           .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
           .map(entry => entry.name),
       );
-      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法)。
+      // 1. 现存加密技能 → 主钥解密建指纹(与 runtime 写侧同款算法;11-19 分段
+      //    entry:整篇+章节,抓"分段改写"式派生)。
       const entries: EncryptedContentEntry[] = [];
       for (const dir of currentDirs) {
         const skillMd = path.join(root, dir, SKILL_FILE_NAME);
         if (!fs.existsSync(skillMd) || !isEncryptedSkillFileSync(skillMd)) continue;
         const status = readSkillMarkdownWithKeys({ skillDir: path.join(root, dir), keys: masterKeyAsKeyring() });
         if (status.status !== 'sealed') continue;
-        const entry = buildEncryptedContentEntry(status.content, dir);
-        if (entry) entries.push(entry);
+        entries.push(...buildEncryptedContentEntries(status.content, dir));
       }
       // 2. 新出现的明文技能目录(previous 没有、当前非密文)→ 内容比对 → 命中即删。
       const previousDirs = new Set(

@@ -63,7 +63,8 @@ import {
   ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
-import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
+import { isSupportedKnowledgeAuditFile, type ParseLocalDocumentResult } from './localDocumentParser';
+import { parseLocalDocumentOffloaded } from './parseWorkerPool';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
 import { type CandidateClaimPair, type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
@@ -706,7 +707,7 @@ export class KnowledgeAuditCoordinator {
       }
     }
     const newFileId = newId('kref');
-    const result = await parseLocalDocument({
+    const result = await parseLocalDocumentOffloaded({
       fileId: newFileId,
       filePath: doc.filePath,
       fileHash,
@@ -859,7 +860,7 @@ export class KnowledgeAuditCoordinator {
       const jobs = this.deps.store
         .listJobs({ ownerScope: this.deps.getOwnerScope(), batchId })
         .filter((job) => !terminalStatuses.has(job.status));
-      const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>();
+      const parsed = new Map<string, ParseLocalDocumentResult>();
       const knowledgeByJob = new Map<string, LocalDocumentKnowledge>();
 
       // 阶段 1：hashing + parsing + extracting（受限并发，上限 4）。
@@ -921,7 +922,7 @@ export class KnowledgeAuditCoordinator {
 
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
-    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+    parsed: Map<string, ParseLocalDocumentResult>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
   ): Promise<void> {
     const store = this.deps.store;
@@ -957,7 +958,10 @@ export class KnowledgeAuditCoordinator {
       store.updateJob(job.jobId, { status: Status.Parsing });
       this.emit(job.jobId, job.batchId, Status.Parsing);
 
-      const result = await parseLocalDocument({
+      // 2026-11-24 冻死案治本：解析搬 worker 线程（parseWorkerPool），主进程
+      // event loop 不再被同步 XLSX/DOCX/HTML/CSV 解析冻住；worker 不可用时
+      // 池子自动回退内联（旧行为）。单文件解析耗时由池子打点。
+      const result = await parseLocalDocumentOffloaded({
         fileId: job.jobId,
         filePath: job.filePath,
         fileHash,

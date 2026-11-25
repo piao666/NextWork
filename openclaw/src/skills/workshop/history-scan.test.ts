@@ -580,61 +580,9 @@ describe("Skill Workshop history scan", () => {
     }
   });
 
-  // 2026-11-02（游标越过缺陷 B 补偿面）：门槛刷掉的会话照样推进游标、永不回看。
-  // 2026-10-31 门槛 10→5 后，被旧门槛刷掉的历史全部死区化，扫描视野锁死在
-  // 「上次扫描前 1 小时」的贫矿里（denglingfeng 1102 现场）。修法：状态记
-  // `admissionGate`，对不上就丢游标全量重扫一次。
-  it("resets a completed scan state whose admission gate no longer matches", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-history-scan-gate-"));
-    try {
-      const workspaceDir = path.join(tempDir, "workspace");
-      await fs.mkdir(workspaceDir, { recursive: true });
-      const env = { ...process.env, OPENCLAW_STATE_DIR: path.join(tempDir, "state") };
-      const config = { session: { store: path.join(tempDir, "sessions.json") } };
-      const storePath = resolveSessionStorePathCore(config.session.store, { agentId: "main" });
-      const stateKey = historyScanStateKey("main", workspaceDir, storePath);
-
-      // 一份「旧门槛（10）时代」的已完成状态：游标已推进、计数已积累。
-      // 现实原型就是 denglingfeng 清游标前那份：reviewedSessions 4、ideasFound 0、
-      // 游标越过全部可学历史。
-      historyScanStore(env).register(stateKey, {
-        schema: "openclaw.skill-workshop.history-scan.v1",
-        hasScanned: true,
-        reviewedSessions: 66,
-        ideasFound: 9,
-        hasMore: false,
-        lastScanReviewed: 4,
-        lastScanIdeas: 1,
-        lastScanAt: new Date().toISOString(),
-        admissionGate: 10,
-        oldestCursor: { instanceId: "stale-oldest", updatedAtMs: 1 },
-        newestCursor: { instanceId: "stale-newest", updatedAtMs: 999 },
-      } satisfies StoredSkillHistoryScanState);
-
-      await runSkillHistoryScan({ agentId: "main", config, env, workspaceDir });
-
-      // 旧计数没有沿用（66 归零、游标消失）= 状态被丢弃、按首扫全量重扫；
-      // 新状态带上当前门槛值，之后同门槛的扫描不再重置。
-      const reset = historyScanStore(env).lookup(stateKey) as StoredSkillHistoryScanState;
-      expect(reset.admissionGate).toBe(5);
-      expect(reset.reviewedSessions).toBe(0);
-      expect(reset.oldestCursor).toBeUndefined();
-      expect(reset.newestCursor).toBeUndefined();
-      // 公开状态不泄漏内部字段。
-      expect(getSkillHistoryScanStatus({ agentId: "main", config, env, workspaceDir })).not.toHaveProperty(
-        "admissionGate",
-      );
-
-      await runSkillHistoryScan({ agentId: "main", config, env, workspaceDir });
-      const kept = historyScanStore(env).lookup(stateKey) as StoredSkillHistoryScanState;
-      expect(kept.admissionGate).toBe(5);
-      expect(kept.hasScanned).toBe(true);
-    } finally {
-      // 同上：先放 sqlite 句柄再删临时目录，Windows 上防 EBUSY。
-      closeOpenClawStateDatabaseForTest();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
+  // 2026-11-24 深度门槛删除（用户拍板）：原「admissionGate 对不上丢游标全量重扫」
+  // 的补偿机制随门槛一并移除，该用例整段删除。老状态里残留的 admissionGate
+  // 字段成为死数据（读侧公开投影继续剥离），不触发重扫。
 
   it("keeps scan cursors separate when the transcript store changes", async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-history-store-scope-"));

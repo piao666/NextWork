@@ -3,8 +3,9 @@ import type { Agent } from '../types/agent';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../utils/agentQuickCommands';
 import { agentService } from './agent';
 import { coworkService } from './cowork';
+import { employeeMarketService } from './employeeMarket';
 import { getEmployeeInitialProfile } from './employeeProfile';
-import { type Employee, employeesService } from './employees';
+import type { Employee } from './employees';
 import { buildMarketEncryptedMeta, skillService } from './skill';
 
 export interface EmployeeProtocolOpenRequest {
@@ -35,13 +36,10 @@ const findInstalledAgent = async (employeeId: number): Promise<Agent | null> => 
   return agents?.find((agent: Agent) => agent.enabled && agent.presetId === presetId) ?? null;
 };
 
-const findEmployeeInList = (employees: Employee[], employeeId: number): Employee | null => (
-  employees.find(item => item.id === employeeId) ?? null
-);
-
 const findMarketEmployee = async (employeeId: number): Promise<Employee | null> => {
-  const cascadeNodes = await employeesService.fetchEmployeeCascade();
-  return findEmployeeInList(employeesService.flattenCascadeEmployees(cascadeNodes), employeeId);
+  const employees = await employeeMarketService.search('');
+  if (!employees.some(employee => employee.id === employeeId)) return null;
+  return employeeMarketService.fetchDetail(employeeId, true);
 };
 
 export const findMissingInstalledSkillIds = (

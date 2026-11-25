@@ -172,6 +172,26 @@ test('fixThinkingBudgetConstraint lowers thinking_budget when it equals max_comp
   expect(request.max_completion_tokens).toBe(8192);
 });
 
+test('fixThinkingBudgetConstraint injects thinking_budget when request omits it (gateway injected budget overshoots max)', () => {
+  // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：body 缺 thinking_budget，
+  // 32768 由 NewAPI 网关注入 —— 缺失即注入 max - 1，与 openclawTokenProxy 同族修复一致。
+  const request: Record<string, unknown> = {
+    model: 'kimi-k2.6',
+    max_completion_tokens: 16384,
+    reasoning_effort: 'medium',
+  };
+
+  expect(testUtils.fixThinkingBudgetConstraint(
+    request,
+    '400 <400> ***.***.InvalidParameter: max_completion_tokens [16384] must be greater than thinking_budget [32768]',
+  )).toEqual({
+    changed: true,
+    adjustedThinkingBudget: 16383,
+  });
+  expect(request.thinking_budget).toBe(16383);
+  expect(request.max_completion_tokens).toBe(16384);
+});
+
 test('fixThinkingBudgetConstraint does not touch unrelated 400 errors', () => {
   const request: Record<string, unknown> = {
     max_completion_tokens: 8192,

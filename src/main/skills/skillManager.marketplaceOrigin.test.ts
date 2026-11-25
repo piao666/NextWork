@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ZipFile } from 'yazl';
 
 const electronMocks = vi.hoisted(() => ({
@@ -276,4 +276,100 @@ test('本地没有该技能时走正常直装，绑定同样写上', async () =>
 
   expect(result.success).toBe(true);
   expect(readState()['youdaoopenpods']?.marketplaceId).toBe('openpods-personal-api');
+});
+
+// ---------------------------------------------------------------------------
+// 1118 自进化 S5：市场更新融合
+//
+// 用户口述流程：「在上游的技能更新时，用户点击更新，会先有一个弹窗，提示更新的
+// 内容会和现有磁盘的进行融合，如果有提案，等上游更新的和本地磁盘的融合之后，
+// 再将本地新的版本（也就是融合之后的）和提案进行结合，出一个新版本的提案」
+// +「如果融合失败，提示用户融合失败，让用户再次操作」。
+//
+// 这个文件守的是主进程侧的三条硬约束：
+//  ① 融合结果必须真正写进**暂存包**里（否则下游原子交换装的还是市场原版）；
+//  ② 融合失败必须**中止升级**（不兜底覆盖——覆盖就丢了本地自进化改进）；
+//  ③ 没注入融合回调（老调用方/单测）时保持原行为，不能把升级打坏。
+// ---------------------------------------------------------------------------
+describe('S5 市场更新融合', () => {
+  test('融合成功：暂存包里的 SKILL.md 换成融合结果，升级正常完成', async () => {
+    writeInstalledSkill('youdaoopenpods', 'YoudaoOpenPods', '1.0.0');
+    const archivePath = await createSkillZip('youdaoopenpods', 'YoudaoOpenPods', '1.1.0');
+    electronMocks.fetchImpl = async () => new Response(fs.readFileSync(archivePath), { status: 200 });
+
+    const calls: Array<{ skillKey: string; marketContent: string }> = [];
+    const mergedManager = new SkillManager(
+      () => ({
+        get: (key: string) => storeValues.get(key),
+        set: (key: string, value: unknown) => storeValues.set(key, value),
+      }) as never,
+      async (skillKey, marketContent) => {
+        calls.push({ skillKey, marketContent });
+        return { mergedContent: skillDefinition('YoudaoOpenPods', '1.1.0-merged') };
+      },
+    );
+    try {
+      const result = await mergedManager.upgradeSkill(
+        'youdaoopenpods',
+        'https://cdn.example.com/youdaoopenpods.zip',
+      );
+      expect(result.success).toBe(true);
+      // 回调收到了市场包原文（含市场版本号），说明读的是暂存包而不是磁盘。
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.skillKey).toBe('youdaoopenpods');
+      expect(calls[0]?.marketContent).toContain('version: 1.1.0');
+      // 落盘的是融合结果。
+      const installed = fs.readFileSync(
+        path.join(electronMocks.userData, 'SKILLs', 'youdaoopenpods', 'SKILL.md'),
+        'utf8',
+      );
+      expect(installed).toContain('1.1.0-merged');
+    } finally {
+      mergedManager.stopWatching();
+    }
+  });
+
+  test('融合失败：升级中止、错误透传、磁盘保持原版本（不兜底覆盖）', async () => {
+    writeInstalledSkill('youdaoopenpods', 'YoudaoOpenPods', '1.0.0');
+    const archivePath = await createSkillZip('youdaoopenpods', 'YoudaoOpenPods', '1.1.0');
+    electronMocks.fetchImpl = async () => new Response(fs.readFileSync(archivePath), { status: 200 });
+
+    const failingManager = new SkillManager(
+      () => ({
+        get: (key: string) => storeValues.get(key),
+        set: (key: string, value: unknown) => storeValues.set(key, value),
+      }) as never,
+      async () => ({ error: '融合失败：模型输出不是合法的 SKILL.md' }),
+    );
+    try {
+      const result = await failingManager.upgradeSkill(
+        'youdaoopenpods',
+        'https://cdn.example.com/youdaoopenpods.zip',
+      );
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('融合失败');
+      // 磁盘上还是 1.0.0 —— 「提示用户融合失败，让用户再次操作」的前提是没动盘。
+      const installed = fs.readFileSync(
+        path.join(electronMocks.userData, 'SKILLs', 'youdaoopenpods', 'SKILL.md'),
+        'utf8',
+      );
+      expect(installed).toContain('version: 1.0.0');
+    } finally {
+      failingManager.stopWatching();
+    }
+  });
+
+  test('未注入融合回调时保持原升级行为（兼容存量调用方）', async () => {
+    writeInstalledSkill('youdaoopenpods', 'YoudaoOpenPods', '1.0.0');
+    const archivePath = await createSkillZip('youdaoopenpods', 'YoudaoOpenPods', '1.1.0');
+    electronMocks.fetchImpl = async () => new Response(fs.readFileSync(archivePath), { status: 200 });
+
+    const result = await manager.upgradeSkill('youdaoopenpods', 'https://cdn.example.com/youdaoopenpods.zip');
+    expect(result.success).toBe(true);
+    const installed = fs.readFileSync(
+      path.join(electronMocks.userData, 'SKILLs', 'youdaoopenpods', 'SKILL.md'),
+      'utf8',
+    );
+    expect(installed).toContain('version: 1.1.0');
+  });
 });

@@ -189,6 +189,179 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 2026-11-13：cron 投递产出 >2000 被引擎侧 chunker 拆成多块、每块各建一张
+  // AI Card——收件人看到「一张连续卡片变多段」。2000 是普通消息 API 口径，
+  // 对默认走 AI Card 的 outbound 过于保守（交互路径 final 整段入卡从不拆条）。
+  // patch 后 chunk limit 提到 20000，典型产出整块入一张卡。
+  test('raises outbound textChunkLimit for single-card AI delivery in source and dist runtimes', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceChannel = path.join(pluginDir, 'src', 'channel.ts');
+    const distRuntime = path.join(pluginDir, 'dist', 'runtime-test.mjs');
+    fs.mkdirSync(path.dirname(sourceChannel), { recursive: true });
+    fs.mkdirSync(path.dirname(distRuntime), { recursive: true });
+
+    const channelSource = [
+      'outbound: {',
+      '  deliveryMode: "direct",',
+      '  chunker: (text, limit) => {',
+      '    return [text];',
+      '  },',
+      '  chunkerMode: "markdown",',
+      '  textChunkLimit: 2000,',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(sourceChannel, channelSource);
+    // dist bundle 形态：tab 缩进 + 2e3 数字字面量
+    fs.writeFileSync(
+      distRuntime,
+      channelSource.replace(/^  /gm, '\t').replace('textChunkLimit: 2000', 'textChunkLimit: 2e3'),
+    );
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    const patchedSource = fs.readFileSync(sourceChannel, 'utf-8');
+    const patchedDist = fs.readFileSync(distRuntime, 'utf-8');
+    expect(patchedSource).toContain('textChunkLimit: 20000, /* dingtalk_outbound_chunk_limit_patch */');
+    expect(patchedDist).toContain('textChunkLimit: 2e4, /* dingtalk_outbound_chunk_limit_patch */');
+    expect(patchedSource.match(/dingtalk_outbound_chunk_limit_patch/g)).toHaveLength(1);
+    expect(patchedDist.match(/dingtalk_outbound_chunk_limit_patch/g)).toHaveLength(1);
+    // chunkerMode 等邻位配置不动
+    expect(patchedSource).toContain('chunkerMode: "markdown",');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // 2026-11-13（Patch B）：chunk limit 提到 20000 后，sendTextToDingTalk 若 AI Card
+  // 失败，默认 fallbackToNormal=true 会把 ≤20000 整段灌进 batchSend 普通消息 API
+  // ——超限被截断/拒收（BUG-002 同口径）。patch 后：>2000 首发送禁用普通消息降级
+  // （失败直接返 ok:false，不发超限消息不留半截），失败再按 2000 硬切降级重发；
+  // ≤2000 短内容行为不变（首发即带 fallbackToNormal=true，一次调用）。
+  test('hard-splits fallback normal sends when AI Card delivery fails (messaging source and dist)', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceMessaging = path.join(pluginDir, 'src', 'services', 'messaging.ts');
+    const distMessaging = path.join(pluginDir, 'dist', 'messaging-test.mjs');
+    fs.mkdirSync(path.dirname(sourceMessaging), { recursive: true });
+    fs.mkdirSync(path.dirname(distMessaging), { recursive: true });
+
+    // sendTextToDingTalk 尾部的真实形态：src 4 空格缩进 + replyToId 尾逗号
+    const messagingSource = [
+      'export async function sendTextToDingTalk(params: {',
+      '  config: DingtalkConfig;',
+      '}) {',
+      '  const { config, target, text, replyToId } = params;',
+      '  const targetParam = parseDingtalkTargetParam(target);',
+      '  return sendProactive(config, targetParam, text, {',
+      '    msgType: "text",',
+      '    replyToId,',
+      '  });',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(sourceMessaging, messagingSource);
+    // dist bundle 形态：tab 缩进 + replyToId 无尾逗号（原本是末属性）
+    fs.writeFileSync(
+      distMessaging,
+      [
+        'async function sendTextToDingTalk(params) {',
+        '\tconst { config, target, text, replyToId } = params;',
+        '\tconst targetParam = parseDingtalkTargetParam(target);',
+        '\treturn sendProactive(config, targetParam, text, {',
+        '\t\tmsgType: "text",',
+        '\t\treplyToId',
+        '\t});',
+        '}',
+      ].join('\n'),
+    );
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    for (const patchedPath of [sourceMessaging, distMessaging]) {
+      const patched = fs.readFileSync(patchedPath, 'utf-8');
+      expect(patched).toContain('dingtalk_proactive_fallback_chunk_patch');
+      expect(patched.match(/dingtalk_proactive_fallback_chunk_patch/g)).toHaveLength(1);
+      // 首发送必须带 fallbackToNormal: text.length <= 2000
+      expect(patched).toContain('fallbackToNormal: text.length <= 2000,');
+    }
+
+    // 行为验证（dist 形态）：提取 patch 后的函数体，桩掉依赖跑四组用例。
+    const patched = fs.readFileSync(distMessaging, 'utf-8');
+    const header = 'async function sendTextToDingTalk(params) {';
+    const fnStart = patched.indexOf(header);
+    expect(fnStart).toBeGreaterThanOrEqual(0);
+    let depth = 1;
+    let i = fnStart + header.length;
+    while (depth > 0 && i < patched.length) {
+      const c = patched[i];
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+      i++;
+    }
+    const body = patched.slice(fnStart + header.length, i - 1);
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    // eslint-disable-next-line no-new-func
+    const sendTextToDingTalk = new AsyncFunction(
+      'params',
+      'sendProactive',
+      'createLoggerFromConfig',
+      'parseDingtalkTargetParam',
+      body + '; return sendTextToDingTalk(params);',
+    );
+    const parseStub = (target: string) =>
+      target.startsWith('user:')
+        ? { type: 'user', userId: target.slice(5) }
+        : { type: 'group', openConversationId: target.slice(6) };
+    const run = async (text: string) => {
+      const calls: Array<{ len: number; fallbackToNormal: unknown }> = [];
+      // 桩语义：>2000 且 fallbackToNormal=false（AI Card 失败且不许降级）→ 失败；
+      // 其余（≤2000，或允许降级的普通消息）→ 成功。
+      const stub = async (
+        _config: unknown,
+        _targetParam: unknown,
+        content: string,
+        options: { fallbackToNormal?: boolean },
+      ) => {
+        calls.push({ len: content.length, fallbackToNormal: options.fallbackToNormal });
+        if (content.length > 2000 && options.fallbackToNormal === false) {
+          return { ok: false, error: 'Failed to create AI Card', usedAICard: false };
+        }
+        return { ok: true, processQueryKey: `k${calls.length}`, usedAICard: true };
+      };
+      const result = await sendTextToDingTalk(
+        { config: { clientId: 'x' }, target: 'user:u1', text },
+        stub,
+        () => ({ info: () => {}, error: () => {} }),
+        parseStub,
+      );
+      return { calls, result };
+    };
+
+    // ① 5000 单行：首发（fb=false）失败 + 3 块 2000/2000/1000
+    const c1 = await run('x'.repeat(5000));
+    expect(c1.calls.map((c) => c.len)).toEqual([5000, 2000, 2000, 1000]);
+    expect(c1.calls[0].fallbackToNormal).toBe(false);
+    expect(c1.result.ok).toBe(true);
+    // ② 短文：单次调用、允许降级（旧行为不变）
+    const c2 = await run('short');
+    expect(c2.calls).toHaveLength(1);
+    expect(c2.calls[0].fallbackToNormal).toBe(true);
+    expect(c2.result.ok).toBe(true);
+    // ③ 混合：首发失败 + line1 + 4500 行切 3 块 + line2，块块 ≤2000
+    const c3 = await run('line1\n' + 'y'.repeat(4500) + '\nline2');
+    expect(c3.calls[0].len).toBe(4512);
+    expect(c3.calls[0].fallbackToNormal).toBe(false);
+    expect(c3.calls.slice(1).every((c) => c.len <= 2000)).toBe(true);
+    expect(c3.result.ok).toBe(true);
+    // ④ 恰好 2000：边界按「允许降级」处理，单次调用
+    const c4 = await run('a'.repeat(2000));
+    expect(c4.calls).toHaveLength(1);
+    expect(c4.calls[0].fallbackToNormal).toBe(true);
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
   // ask_user 选项提示：引擎按 kind="tool" + channelData.askUser 投递，插件原先把它静默丢弃，
   // 钉钉端（尤其手机）完全看不到选项。patch 后必须按普通消息发出，且 src / dist 缩进各自一致。
   test('delivers ask_user option prompts as plain messages in source and dist dispatchers', () => {

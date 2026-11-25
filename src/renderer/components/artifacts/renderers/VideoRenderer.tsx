@@ -6,6 +6,8 @@ import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localF
 
 import { buildVideoSources } from './videoSources';
 
+export { buildLocalFileSrc } from './videoSources';
+
 interface VideoRendererProps {
   artifact: Artifact;
 }
@@ -77,9 +79,13 @@ const VideoRenderer: React.FC<VideoRendererProps> = ({ artifact }) => {
         key={src}
         src={src}
         controls
+        // 预览面板里的视频只用于播放，全屏入口去掉（2026-11-23 用户拍板）。
+        // controlsList 在桌面 Chromium 上不生效，真正的隐藏靠 index.css 里的
+        // `.artifact-video-preview::-webkit-media-controls-fullscreen-button`。
+        controlsList="nofullscreen"
         playsInline
         preload="metadata"
-        className="block max-w-full max-h-full rounded bg-black object-contain"
+        className="artifact-video-preview block max-w-full max-h-full rounded bg-black object-contain"
         style={videoAspectRatio ? { aspectRatio: videoAspectRatio } : undefined}
         onLoadedMetadata={(event) => {
           const { videoHeight, videoWidth } = event.currentTarget;

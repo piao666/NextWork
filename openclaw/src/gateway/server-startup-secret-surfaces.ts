@@ -5,8 +5,21 @@ import type { ChannelAutostartSuppression } from "./server-channels.js";
 type GatewaySecretsActivationReason = "startup" | "reload" | "restart-check";
 
 /**
- * Keeps the recoverable source config separate from the SecretRef assignment
- * surface that is safe to resolve during crash-loop recovery.
+ * Resolves the startup config projection.
+ *
+ * Crash-loop suppression is a channel *autostart* control only: the channel
+ * manager owns it via `setAutostartSuppression`, and recovery re-runs autostart
+ * from the same manager. It must never be expressed by removing `channels` from
+ * the config surface, because that projected config becomes the process-wide
+ * runtime snapshot. Stripping `channels` there does not merely skip secret
+ * resolution: every downstream consumer (cron delivery, health monitor, channel
+ * status) then observes a config with no channels at all and silently fails
+ * with `clientId is required` for the whole suppression window.
+ *
+ * Secret-resolution safety during recovery is already covered by
+ * `allowUnavailableSecretOwners`, which degrades unresolvable owners instead of
+ * failing startup. So this projection stays the identity here, matching the
+ * `reload` / `restart-check` reasons.
  */
 export function resolveGatewayStartupSecretProjection(params: {
   config: OpenClawConfig;
@@ -15,20 +28,7 @@ export function resolveGatewayStartupSecretProjection(params: {
   env?: NodeJS.ProcessEnv;
 }): { sourceConfig: OpenClawConfig; assignmentConfig?: OpenClawConfig } {
   const sourceConfig = resolveGatewayStartupSourceConfig(params.config, params.env ?? process.env);
-  if (
-    params.reason !== "startup" ||
-    params.channelAutostartSuppression == null ||
-    !sourceConfig.channels
-  ) {
-    return { sourceConfig };
-  }
-  return {
-    sourceConfig,
-    assignmentConfig: {
-      ...sourceConfig,
-      channels: undefined,
-    },
-  };
+  return { sourceConfig };
 }
 
 export function resolveGatewayStartupSourceConfig(

@@ -7,13 +7,14 @@ import { canonicalizePath } from "../../agents/utils/paths.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveSkillWorkshopConfig } from "./config.js";
-import { runSkillHistoryScan } from "./history-scan.js";
 import {
   historyScanStateKey,
   historyScanStore,
   isStoredHistoryScanState,
   type SkillHistoryScanDirection,
 } from "./history-scan-state.js";
+import { runSkillHistoryScan } from "./history-scan.js";
+
 
 export async function runSkillHistoryScanForAgent(params: {
   config: OpenClawConfig;
@@ -55,12 +56,18 @@ export async function runSkillHistoryScanForAgent(params: {
       direction,
       ...(params.env ? { env: params.env } : {}),
     });
+    // 2026-11-20（算法口径：单一链路）：撤掉独立的定向回溯触发（原管线 B）。
+    // 新链路 = 上月 A 的全套机制原样保留（时间窗口/批次/翻页/游标/LLM 审阅
+    // 出提案）+ 候选门槛从旧的 read 暴力计数换成 S1 判定的 confirmed ≥3
+    // （listHistoryScanCandidates 内过滤）。达标技能的深度分析由审阅官在
+    // 同一个审阅 run 里看样本完成，不再另起一条触发链。
     return { status: "ok", summary: "skill history scan completed" };
   } catch (error) {
     const summary = `Skill history scan failed for ${workspaceDir}: ${String(error)}`;
     return { status: "error", summary, error: summary };
   }
 }
+
 
 function resolveHistoryScanDirection(params: {
   config: OpenClawConfig;

@@ -1,4 +1,4 @@
-import { combineReducers, configureStore, type AnyAction } from '@reduxjs/toolkit';
+import { type AnyAction,combineReducers, configureStore } from '@reduxjs/toolkit';
 
 import enterpriseAccountReducer from '../features/enterpriseAccount/enterpriseAccountSlice';
 import { libraryArtifactListener } from './libraryArtifactListener';
@@ -7,14 +7,15 @@ import artifactReducer from './slices/artifactSlice';
 import asrQuotaReducer from './slices/asrQuotaSlice';
 import authReducer from './slices/authSlice';
 import coworkReducer from './slices/coworkSlice';
+import imageEditorReducer from './slices/imageEditorSlice';
 import imReducer from './slices/imSlice';
 import kitReducer from './slices/kitSlice';
+import loginReducer from './slices/loginSlice';
 import mcpReducer from './slices/mcpSlice';
 import modelReducer from './slices/modelSlice';
 import quickActionReducer from './slices/quickActionSlice';
 import scheduledTaskReducer from './slices/scheduledTaskSlice';
 import skillReducer from './slices/skillSlice';
-import loginReducer from './slices/loginSlice';
 
 const appReducer = combineReducers({
   model: modelReducer,
@@ -22,6 +23,7 @@ const appReducer = combineReducers({
   skill: skillReducer,
   mcp: mcpReducer,
   im: imReducer,
+  imageEditor: imageEditorReducer,
   quickAction: quickActionReducer,
   scheduledTask: scheduledTaskReducer,
   agent: agentReducer,

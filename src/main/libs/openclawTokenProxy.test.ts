@@ -450,6 +450,44 @@ test('fixThinkingBudgetConstraintInBuffer lowers thinking_budget when it equals 
   });
 });
 
+test('fixThinkingBudgetConstraintInBuffer injects thinking_budget when body omits it (gateway injected budget overshoots max)', () => {
+  // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：请求体只有
+  // max_completion_tokens=16384，thinking_budget=32768 是 NewAPI 网关注入的
+  // —— 修复必须允许 body 缺字段，缺失即注入 max - 1。
+  const body = Buffer.from(JSON.stringify({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 16384,
+    reasoning_effort: 'medium',
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    '400 <400> ***.***.InvalidParameter: max_completion_tokens [16384] must be greater than thinking_budget [32768]',
+  );
+
+  expect(result.changed).toBe(true);
+  expect(result.adjustedThinkingBudget).toBe(16383);
+  expect(JSON.parse(result.body.toString('utf8'))).toMatchObject({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 16384,
+    thinking_budget: 16383,
+  });
+});
+
+test('fixThinkingBudgetConstraintInBuffer leaves missing-thinking_budget bodies unchanged when max is 1', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 1,
+  }));
+
+  const result = testUtils.fixThinkingBudgetConstraintInBuffer(
+    body,
+    '400 <400> InvalidParameter: max_completion_tokens [1] must be greater than thinking_budget [32768]',
+  );
+
+  expect(result.changed).toBe(false);
+});
+
 test('fixThinkingBudgetConstraintInBuffer leaves unrelated errors unchanged', () => {
   const body = Buffer.from(JSON.stringify({
     model: 'qwen3.6-flash',
@@ -466,6 +504,99 @@ test('fixThinkingBudgetConstraintInBuffer leaves unrelated errors unchanged', ()
     changed: false,
     body,
   });
+});
+
+// 2026-11-16 现场（报障包 56b96c77，glm-5.3）：引擎按 1M 上下文动态推出的
+// max_completion_tokens=888554 撞上游 131072 硬上限，错误文案就是上游原句
+// 「Range of max_completion_tokens should be [1, 131072]」。下面用例的报错
+// 文案与请求体数值全部照抄实发 dump，保证判词不认错形状。
+test('fixMaxCompletionTokensRangeInBuffer clamps to upstream range max (glm-5.3 incident)', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'glm-5.3',
+    max_completion_tokens: 888554,
+    messages: [{ role: 'user', content: '查询我上周的考勤时长' }],
+  }));
+
+  const result = testUtils.fixMaxCompletionTokensRangeInBuffer(
+    body,
+    '<400> InternalError.Algo.InvalidParameter: Range of max_completion_tokens should be [1, 131072]',
+  );
+
+  expect(result.changed).toBe(true);
+  expect(result.clampedTo).toBe(131072);
+  const parsed = JSON.parse(result.body.toString('utf8')) as Record<string, unknown>;
+  expect(parsed.max_completion_tokens).toBe(131072);
+  expect('max_tokens' in parsed).toBe(false);
+  expect(parsed.model).toBe('glm-5.3');
+});
+
+test('fixMaxCompletionTokensRangeInBuffer supports max_tokens field and between wording', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'glm-5.3',
+    max_tokens: 900000,
+  }));
+
+  const result = testUtils.fixMaxCompletionTokensRangeInBuffer(
+    body,
+    '400 InvalidParameter: max_completion_tokens must be between 1 and 131072',
+  );
+
+  expect(result.changed).toBe(true);
+  expect(result.clampedTo).toBe(131072);
+  const parsed = JSON.parse(result.body.toString('utf8')) as Record<string, unknown>;
+  expect(parsed.max_completion_tokens).toBe(131072);
+  expect('max_tokens' in parsed).toBe(false);
+});
+
+test('fixMaxCompletionTokensRangeInBuffer lowers thinking_budget when it overshoots the clamped max', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'kimi-k2.6',
+    max_completion_tokens: 888554,
+    thinking_budget: 200000,
+  }));
+
+  const result = testUtils.fixMaxCompletionTokensRangeInBuffer(
+    body,
+    'Range of max_completion_tokens should be [1, 131072]',
+  );
+
+  expect(result.changed).toBe(true);
+  const parsed = JSON.parse(result.body.toString('utf8')) as Record<string, unknown>;
+  expect(parsed.max_completion_tokens).toBe(131072);
+  // 反超新上限的 thinking_budget 一并压到 max − 1，避免下一枪
+  // 「must be greater than thinking_budget」再吃一次 400。
+  expect(parsed.thinking_budget).toBe(131071);
+});
+
+test('fixMaxCompletionTokensRangeInBuffer leaves in-range values unchanged', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'glm-5.3',
+    max_completion_tokens: 131072,
+  }));
+
+  const result = testUtils.fixMaxCompletionTokensRangeInBuffer(
+    body,
+    'Range of max_completion_tokens should be [1, 131072]',
+  );
+
+  expect(result).toEqual({ changed: false, body });
+});
+
+test('fixMaxCompletionTokensRangeInBuffer ignores non-range errors (thinking constraint wording must not match)', () => {
+  const body = Buffer.from(JSON.stringify({
+    model: 'qwen3.6-flash',
+    max_completion_tokens: 8192,
+    thinking_budget: 8192,
+  }));
+
+  // kimi/qwen 那句「[8192] must be greater than thinking_budget [8192]」不含
+  // 逗号区间，range 解析必须认不出来，否则会跟 thinking_budget 修复抢道。
+  const result = testUtils.fixMaxCompletionTokensRangeInBuffer(
+    body,
+    'HTTP 400: <400> InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]',
+  );
+
+  expect(result).toEqual({ changed: false, body });
 });
 
 test('keeps Kimi K3 package payloads byte-for-byte transparent', () => {

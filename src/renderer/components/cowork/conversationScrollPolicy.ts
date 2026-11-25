@@ -37,6 +37,10 @@ export const shouldAutoScrollForPosition = (
   return distanceToBottom <= threshold;
 };
 
+export const shouldSettleScrollToBottomIntent = (
+  distanceToBottom: number,
+): boolean => distanceToBottom <= CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD;
+
 export const isAtConversationSessionBottom = (
   messagesOffset: number,
   loadedMessageCount: number,

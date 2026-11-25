@@ -521,4 +521,77 @@ If nothing to store, reply with NO_REPLY.`)).toBe(true);
       expect(extractGatewayMessageText({ role: 'assistant', content: fenced })).toBe(fenced);
     });
   });
+
+  // 2026-11-13 钉钉私聊 0007ba52 现场：定时任务用 `message` 工具把结果投递到钉钉，
+  // 引擎侧落的助手行 `model="delivery-mirror"`（记账标记，不是模型名）但带 usage。
+  // 入口把它拦成 `model` 缺席之后，下游再也分不清「引擎没给模型」和「被我们拦掉了」——
+  // 前者该保持空白，后者该去同轮邻居借模型（见 openclawRuntimeAdapter 的
+  // lastAssistantModel）。所以拦掉伪名的同时必须留下这个事实。
+  describe('bookkeeping model markers leave a trace for downstream fallback', () => {
+    test('a delivery-mirror row keeps usage but reports modelIsBookkeeping', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: 'AI 行业周报草稿（2026-11-09 ~ 2026-11-13）…',
+        model: 'delivery-mirror',
+        usage: { input: 0, output: 0, totalTokens: 0 },
+      });
+
+      expect(entry).toEqual({
+        role: 'assistant',
+        text: 'AI 行业周报草稿（2026-11-09 ~ 2026-11-13）…',
+        usage: { input: 0, output: 0, totalTokens: 0 },
+        modelIsBookkeeping: true,
+      });
+      // 伪名一个字都不许漏出去。
+      expect(entry?.model).toBeUndefined();
+    });
+
+    test('a gateway-injected row reports modelIsBookkeeping too', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: '网关注入的播报正文',
+        model: 'gateway-injected',
+        usage: { input: 12, output: 34 },
+      });
+
+      expect(entry?.model).toBeUndefined();
+      expect(entry?.modelIsBookkeeping).toBe(true);
+    });
+
+    test('a real model name does not set modelIsBookkeeping', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: '正常回复',
+        model: 'lobsterai-server/glm-5.3',
+        usage: { input: 1, output: 2 },
+      });
+
+      expect(entry?.model).toBe('lobsterai-server/glm-5.3');
+      expect(entry?.modelIsBookkeeping).toBeUndefined();
+    });
+
+    // 「引擎压根没给 model」是另一回事：那可能根本不是模型产出的行，下游不能凭空
+    // 造一个模型名出来 —— 所以没有 model 字段时标记位也必须缺席。
+    test('an assistant row without any model field stays unmarked', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: '没有模型字段的助手行',
+      });
+
+      expect(entry?.model).toBeUndefined();
+      expect(entry?.modelIsBookkeeping).toBeUndefined();
+    });
+
+    // 非 assistant 行不看 model：user 行的 model 字段没有语义。
+    test('user rows never carry the bookkeeping flag', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'user',
+        content: '你好',
+        model: 'delivery-mirror',
+      });
+
+      expect(entry?.model).toBeUndefined();
+      expect(entry?.modelIsBookkeeping).toBeUndefined();
+    });
+  });
 });

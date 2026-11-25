@@ -19,7 +19,7 @@ import {
   transcodeAudioBufferMock,
 } from "../../tts/tts-runtime.test-support.js";
 import { maybeApplyTtsToCronPayloads } from "./delivery-dispatch-policy.js";
-import { normalizeDirectCronDeliveryPayloads } from "./delivery-payload-normalization.js";
+import { normalizeDirectCronDeliveryPayloads, stripLoopbackUrlsFromCronDeliveryText } from "./delivery-payload-normalization.js";
 import { resolveCronPayloadOutcome } from "./helpers.js";
 
 // Keep the production TTS policy and provider adapter; only audio persistence
@@ -115,5 +115,70 @@ describe("cron canonical speech payload delivery", () => {
       }),
     ]);
     expect(getReplyPayloadMetadata(payloads[0]!)?.tts?.text).toBe(spokenText);
+  });
+});
+
+describe("cron delivery loopback URL stripping", () => {
+  const strip = stripLoopbackUrlsFromCronDeliveryText;
+
+  it("strips bare loopback URLs from template field text", () => {
+    const text = "提前看： http://127.0.0.1:8923/ \n待确认： \n会后跟进： none";
+    expect(strip(text)).toBe("提前看：\n待确认：\n会后跟进： none");
+  });
+
+  it("keeps sentence punctuation adjacent to the stripped URL", () => {
+    expect(strip("Bridge at http://localhost:8923. See logs.")).toBe(
+      "Bridge at . See logs.",
+    );
+  });
+
+  it("keeps markdown link labels while dropping loopback link targets", () => {
+    expect(strip("资料见 [本地桥接](http://localhost:8923/api/health)。")).toBe(
+      "资料见 本地桥接。",
+    );
+  });
+
+  it("removes loopback angle autolinks entirely", () => {
+    expect(strip("probe <http://[::1]:8923/> failed")).toBe("probe failed");
+  });
+
+  it.each([
+    "https://example.com/report",
+    "https://127-0-0-1.example.com/x",
+    "http://203.0.113.7:8923/",
+  ])("preserves non-loopback URL %s", (url) => {
+    expect(strip(`see ${url} now`)).toBe(`see ${url} now`);
+  });
+
+  it("leaves loopback URLs inside code regions intact", () => {
+    const text = "run:\n```\ncurl http://127.0.0.1:8923/api/health\n```\ndone";
+    expect(strip(text)).toBe(text);
+  });
+
+  it("returns text without URLs unchanged", () => {
+    expect(strip("plain report text\n- item")).toBe("plain report text\n- item");
+  });
+
+  it("drops a payload whose text is only a loopback URL", () => {
+    const normalized = normalizeDirectCronDeliveryPayloads({
+      deliveryPayloads: [{ text: "http://127.0.0.1:8923/" }, { text: "Report ready." }],
+    });
+    expect(normalized.kind).toBe("deliver");
+    if (normalized.kind !== "deliver") {
+      throw new Error("expected the surviving report payload to remain deliverable");
+    }
+    expect(normalized.payload).toEqual([{ text: "Report ready." }]);
+  });
+
+  it("strips loopback URLs from the summary fallback text", () => {
+    const normalized = normalizeDirectCronDeliveryPayloads({
+      deliveryPayloads: [],
+      summary: "probe http://127.0.0.1:8923/ failed",
+    });
+    expect(normalized.kind).toBe("deliver");
+    if (normalized.kind !== "deliver") {
+      throw new Error("expected the stripped fallback to remain deliverable");
+    }
+    expect(normalized.payload).toEqual([{ text: "probe failed" }]);
   });
 });

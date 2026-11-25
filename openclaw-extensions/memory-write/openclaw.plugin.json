@@ -11,6 +11,10 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "allowWrite": {
+        "type": "boolean",
+        "default": false
+      },
       "callbackUrl": {
         "type": "string",
         "description": "Loopback callback URL owned by the NextWork main process"

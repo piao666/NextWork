@@ -200,13 +200,20 @@ const sendRequest = ({ method, url, body, encrypt }) => new Promise((resolve, re
     Accept: 'application/json',
   };
 
+  // 服务端对**写操作**(GET/HEAD 之外)强制要求加密标头:即使这条命令没有 body,
+  // 也必须带 `X-Api-Encrypt: 1` 和一份加密后的 JSON(空对象),否则会被网关拦成
+  // 「请求未包含加密标头,请检查是否正确配置了加密标头」。
+  // 2026-11-17「停用员工账号」即栽在这里:`user enable/disable/delete` 的入参全在
+  // query 上、没有 body,旧逻辑判断 `body !== undefined` 不成立,于是从来没带过这个头。
+  const requiresEncryptedBody = method !== 'GET' && method !== 'HEAD';
+  const shouldSendBody = body !== undefined || (encrypt && requiresEncryptedBody);
   let payload;
-  if (body !== undefined) {
+  if (shouldSendBody) {
     if (encrypt) {
-      payload = encryptBody(JSON.stringify(body), env.requestKey);
+      payload = encryptBody(JSON.stringify(body ?? {}), env.requestKey);
       headers['X-Api-Encrypt'] = '1';
     } else {
-      payload = JSON.stringify(body);
+      payload = JSON.stringify(body ?? {});
     }
     headers['Content-Type'] = 'application/json';
     headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');

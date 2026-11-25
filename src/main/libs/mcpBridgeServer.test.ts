@@ -271,185 +271,48 @@ describe('McpBridgeServer web search bridge', () => {
   });
 });
 
-describe('McpBridgeServer memory write bridge', () => {
-  testIfLoopback('authenticates and forwards MEMORY.md writes to the injected handler', async () => {
-    const secret = 'memory-write-test-secret';
-    const server = new McpBridgeServer(secret);
-    const received: Array<{ text: string }> = [];
-
-    try {
-      await server.start();
-      server.onMemoryWrite(async request => {
-        received.push(request);
-        return {
-          success: true,
-          written: true,
-          duplicate: false,
-          entry: { id: 'abc123', text: request.text },
-        };
-      });
-
-      const unauthorized = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: '部署脚本放在 scripts 目录下。' }),
-      });
-      expect(unauthorized.status).toBe(401);
-
-      const response = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-mcp-bridge-secret': secret,
-        },
-        body: JSON.stringify({ text: '部署脚本放在 scripts 目录下。' }),
-      });
-      expect(response.ok).toBe(true);
-      await expect(response.json()).resolves.toEqual({
-        success: true,
-        written: true,
-        duplicate: false,
-        entry: { id: 'abc123', text: '部署脚本放在 scripts 目录下。' },
-      });
-      // 首尾空白必须由桥接层裁掉，否则指纹和去重会被无关空格影响。
-      expect(received).toEqual([{ text: '部署脚本放在 scripts 目录下。' }]);
-    } finally {
-      await server.stop();
-    }
+describe('McpBridgeServer widget render bridge', () => {
+  const post = (url: string, secret: string | null, body: unknown) => fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(secret ? { 'x-mcp-bridge-secret': secret } : {}),
+    },
+    body: JSON.stringify(body),
   });
 
-  testIfLoopback('rejects an empty text with 400 without invoking the handler', async () => {
-    const secret = 'memory-write-test-secret';
+  testIfLoopback('authenticates and forwards render requests to the handler', async () => {
+    const secret = 'widget-render-secret';
     const server = new McpBridgeServer(secret);
-    let called = false;
-
     try {
       await server.start();
-      server.onMemoryWrite(async () => {
-        called = true;
-        return { success: true, written: true };
-      });
-
-      const response = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-mcp-bridge-secret': secret,
-        },
-        // 只有空白：trim 后为空，必须在桥接层挡掉——落到 addMemoryEntry 会抛
-        //「Memory text is required」，错误信息对模型没有指导意义。
-        body: JSON.stringify({ text: '   ' }),
-      });
-
-      expect(response.status).toBe(400);
-      await expect(response.json()).resolves.toEqual({
-        success: false,
-        error: 'memory text is required',
-      });
-      expect(called).toBe(false);
-    } finally {
-      await server.stop();
-    }
-  });
-
-  testIfLoopback('returns 503 while the memory write handler is unavailable', async () => {
-    const secret = 'memory-write-test-secret';
-    const server = new McpBridgeServer(secret);
-
-    try {
-      await server.start();
-      const response = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-mcp-bridge-secret': secret,
-        },
-        body: JSON.stringify({ text: '这是一条足够长的独立事实，用来验证未就绪分支。' }),
-      });
-
-      // 503 而不是 200+success:false：插件侧据 status 判断「服务未就绪」，
-      // 200 会让一次未落盘的写入看起来像成功。
-      expect(response.status).toBe(503);
-      await expect(response.json()).resolves.toEqual({
-        success: false,
-        error: 'memory write service is not ready',
-      });
-    } finally {
-      await server.stop();
-    }
-  });
-
-  testIfLoopback('passes duplicate and conflict outcomes through unchanged', async () => {
-    const secret = 'memory-write-test-secret';
-    const server = new McpBridgeServer(secret);
-
-    try {
-      await server.start();
-
-      // ① 命中去重：success=true + duplicate=true。这不是失败，模型要看到
-      //   「已存在」而不是「写入失败去重试」。
-      server.onMemoryWrite(async () => ({
-        success: true,
-        written: false,
-        duplicate: true,
-        matchScore: 0.9753,
-        entry: { id: 'dup-id', text: '已有的一条记忆。' },
+      server.onWidgetRender(async request => ({
+        action: 'replace',
+        widgetCode: `<svg><title>${request.title}</title></svg>`,
+        model: 'm',
       }));
-      const duplicate = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-        body: JSON.stringify({ text: '已有的一条记忆。' }),
-      });
-      expect(duplicate.status).toBe(200);
-      await expect(duplicate.json()).resolves.toEqual({
-        success: true,
-        written: false,
-        duplicate: true,
-        matchScore: 0.9753,
-        entry: { id: 'dup-id', text: '已有的一条记忆。' },
-      });
-
-      // ② 并发冲突：success=false + conflict=true，HTTP 500。渲染层/模型
-      //   据此走「请重试」而不是「数据损坏」。
-      server.onMemoryWrite(async () => ({
-        success: false,
-        conflict: true,
-        error: 'Memory file changed while writing',
-      }));
-      const conflict = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-        body: JSON.stringify({ text: '并发写入时被别的写入方改动的条目。' }),
-      });
-      expect(conflict.status).toBe(500);
-      await expect(conflict.json()).resolves.toEqual({
-        success: false,
-        conflict: true,
-        error: 'Memory file changed while writing',
+      const payload = { sessionKey: 'agent:main:lobsterai:s1', title: 'T', widgetCode: '说明书' };
+      expect((await post(server.widgetRenderCallbackUrl!, null, payload)).status).toBe(401);
+      const response = await post(server.widgetRenderCallbackUrl!, secret, payload);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        action: 'replace',
+        widgetCode: '<svg><title>T</title></svg>',
+        model: 'm',
       });
     } finally {
       await server.stop();
     }
   });
 
-  testIfLoopback('returns 500 with the thrown message when the handler rejects', async () => {
-    const secret = 'memory-write-test-secret';
+  testIfLoopback('passes through when no handler is registered, rejects malformed bodies', async () => {
+    const secret = 'widget-render-secret';
     const server = new McpBridgeServer(secret);
-
     try {
       await server.start();
-      server.onMemoryWrite(async () => {
-        throw new Error('disk full');
-      });
-
-      const response = await fetch(server.memoryWriteCallbackUrl!, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-        body: JSON.stringify({ text: '触发 handler 抛错的一条记忆。' }),
-      });
-
-      expect(response.status).toBe(500);
-      await expect(response.json()).resolves.toEqual({ success: false, error: 'disk full' });
+      const passthrough = await post(server.widgetRenderCallbackUrl!, secret, { sessionKey: 'k', widgetCode: 'x' });
+      await expect(passthrough.json()).resolves.toEqual({ action: 'passthrough' });
+      expect((await post(server.widgetRenderCallbackUrl!, secret, { sessionKey: 'k' })).status).toBe(400);
     } finally {
       await server.stop();
     }

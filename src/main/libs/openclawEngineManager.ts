@@ -105,7 +105,20 @@ export function gatewayPortSegmentStartForProfile(profile: NextworkAppProfile): 
 }
 
 const DEFAULT_GATEWAY_PORT = gatewayPortSegmentStartForProfile(APP_PROFILE);
+// 2026-11-24（线上 9 连超时案）：300s 一刀切与引擎 plugins.bootstrap 的实测
+// 耗时（线上慢盘/filter 驱动机型 ~270s）擦线，缓存稍冷即被误杀，且每次重启
+// 都重跑同样的注册表构建，形成「超时→杀→再超时」循环。改为双层判定：
+// - GATEWAY_BOOT_STALL_MS：网关连续无 stdout/stderr 输出超过该窗口才判死
+//   （进程活着且还在吐 startup trace = 在正常推进，不该杀）；
+// - GATEWAY_BOOT_TIMEOUT_MS：保留为总时长硬顶，防真死循环无限等待。
+// 两层都命中才超时：正常慢启动（持续有输出）最多等到硬顶，静默卡死在
+// stall 窗口内就会被杀掉重试。
 const GATEWAY_BOOT_TIMEOUT_MS = 300 * 1000;
+const GATEWAY_BOOT_STALL_MS = 90 * 1000;
+// 无进展窗口的上限放大倍数：慢机型允许最多 5 个「满 stall 窗口仍在推进」的
+// 周期（300s 基线 + 450s 缓冲 = 750s 硬顶）。取值依据：线上 9 连败机器的
+// 正常日启动也在 270s 量级；给足 2.5 倍余量而不无限等。
+const GATEWAY_BOOT_MAX_TIMEOUT_MS = GATEWAY_BOOT_TIMEOUT_MS + 450 * 1000;
 /**
  * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
  * 约 15 秒），让上报值跟上真实节奏；只影响 UI 进度展示，不参与任何超时判定。
@@ -576,12 +589,21 @@ export class OpenClawEngineManager extends EventEmitter {
   private secretEnvVars: Record<string, string> = {};
   private secretEnvVarsProvider?: () => Record<string, string>;
   private gatewaySpawnedAt: number | null = null;
+  // 2026-11-12 补丁（B 腿前置）：本次 OS 级 spawn 是否带 OPENCLAW_SKIP_CHANNELS=1。
+  // SKIP 标志烧在进程 env 里，config.set 热送达 / SIGUSR1 进程内重启
+  // （OPENCLAW_NO_RESPAWN）都洗不掉——只有客户端重新 spawn 才能换掉 env。
+  // 每次 spawn 时随 shouldSkipChannelStartup() 一并重算。
+  private gatewaySpawnedSkipChannels = false;
   private gatewayLogPrunedDateKey: string | null = null;
   /** 最近一次网关真正 ready 的时间戳（ready 之后的自愿退出不按启动崩溃计数）。 */
   private lastGatewayReadyAt: number | null = null;
   /** post-ready 自愿退出软重启的软上限计数（每窗口最多 3 次，超出回退 crash 路径）。 */
   private postReadyExitSoftRestarts: number[] = [];
   private gatewaySelfRestartNotedAt: number | null = null;
+  // 2026-11-24：网关子进程最近一次产生 stdout/stderr 输出的时间（WeakMap 按
+  // 进程跟踪，进程退出/更换自动失效）。waitForGatewayReady 用它区分「慢但在
+  // 推进」与「静默卡死」——前者不该被 300s 一刀切误杀（见常量区注释）。
+  private readonly gatewayLastOutputAt = new WeakMap<GatewayProcess, number>();
 
   constructor() {
     super();
@@ -713,7 +735,12 @@ export class OpenClawEngineManager extends EventEmitter {
     return this.gatewaySpawnedAt;
   }
 
-  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+  async waitForGatewayStartup(timeoutMs: number = GATEWAY_BOOT_MAX_TIMEOUT_MS): Promise<OpenClawEngineStatus> {
+    // 2026-11-24：默认窗口从 GATEWAY_BOOT_TIMEOUT_MS 抬到硬顶。waitForGatewayReady
+    // 已改为双层判定（stall + 硬顶，见常量区注释）：内层对「仍在推进」的慢启动
+    // 最多等到 GATEWAY_BOOT_MAX_TIMEOUT_MS，外层如果还停在旧 300s，会先于内层
+    // 到期返回 phase:'starting' → 修复/config sync 误报失败（线上 11-24 一键修复
+    // 恒报错的形态之一）。两层必须同口径。
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const status = this.getStatus();
@@ -1232,6 +1259,32 @@ export class OpenClawEngineManager extends EventEmitter {
     }
   }
 
+  /**
+   * 2026-11-12 补丁（B 腿）：当前网关进程的 SKIP_CHANNELS env 是否已与盘上配置脱节。
+   *
+   * 登出态下 spawn 的进程带着 OPENCLAW_SKIP_CHANNELS=1（当时 enabledChannels=none）。
+   * 重登后配置恢复了非 lazy 渠道（钉钉/飞书等），但 SKIP 标志烧在进程 env 里——
+   * config.set 热送达、SIGUSR1 进程内重启（OPENCLAW_NO_RESPAWN）都洗不掉，渠道账号
+   * 永远起不来（1112 事故：钉钉 cron 投递以「Invalid DingtalkConfig: clientId is
+   * required」全灭，运行历史仍显示成功）。判定「spawn 于 SKIP 态、且当前配置已要求
+   * 非 lazy 渠道启动」时，唯一可靠的恢复手段是换进程（重新 spawn 重建 env）。
+   *
+   * 读取失败按 false 处理：拿不准时不额外触发硬重启（fail-safe，重启兜底走原链路）。
+   */
+  gatewayChannelEnvStale(): boolean {
+    if (!this.gatewaySpawnedSkipChannels) {
+      return false;
+    }
+    try {
+      const config = parseJsonFile<{ channels?: Record<string, { enabled?: boolean }> }>(this.configPath);
+      const decision = resolveShouldSkipChannelStartup(config?.channels ?? {});
+      return !decision.skip;
+    } catch (err) {
+      console.warn('[OpenClaw] gatewayChannelEnvStale: cannot read config, treating as not stale: ', err);
+      return false;
+    }
+  }
+
   async startGateway(reason = 'unknown'): Promise<OpenClawEngineStatus> {
     const generation = this.gatewayLifecycleGeneration;
     if (this.stopGatewayPromise) {
@@ -1457,6 +1510,10 @@ export class OpenClawEngineManager extends EventEmitter {
     console.log(
       `[OpenClaw] spawn #${this.gatewayGeneration + 1} prewarm policy: OPENCLAW_SKIP_STARTUP_MODEL_PREWARM=${this.gatewayGeneration === 0 ? '1 (first spawn — cold-start critical path, unchanged)' : 'unset (mid-session restart — engine background prewarm rides along)'}`,
     );
+    // 2026-11-12 补丁（B 腿前置）：spawn 决策只做一次并记录在案——重登后
+    // openclawConfigSync 侧靠 gatewayChannelEnvStale() 对出「进程 env 已过期」。
+    const spawnSkipChannels = this.shouldSkipChannelStartup();
+    this.gatewaySpawnedSkipChannels = spawnSkipChannels;
 
     const env: NodeJS.ProcessEnv = {
       // Strip direct provider API keys that would otherwise make the 8.1 runtime
@@ -1515,7 +1572,7 @@ export class OpenClawEngineManager extends EventEmitter {
       // NOTE: SKIP_CHANNELS/SKIP_PROVIDERS are gated on whether any NON-skip-safe
       // channel is enabled (see shouldSkipChannelStartup). Core chat rides the WS
       // gateway methods, not channels.
-      ...(this.shouldSkipChannelStartup() ? { OPENCLAW_SKIP_CHANNELS: '1', OPENCLAW_SKIP_PROVIDERS: '1' } : {}),
+      ...(spawnSkipChannels ? { OPENCLAW_SKIP_CHANNELS: '1', OPENCLAW_SKIP_PROVIDERS: '1' } : {}),
       // 刀3(预热冷热分离)：模型预热跳过只给**app 会话首次 spawn**（冷启动关键
       // 路径，字节行为与旧版一致）。中途重启（config-sync/crash 恢复/自重启）
       // 不再跳过：引擎侧该预热在后台跑、不阻塞 /startupz（server-startup-
@@ -2615,9 +2672,32 @@ export class OpenClawEngineManager extends EventEmitter {
         }
 
         if (elapsedMs >= timeoutMs) {
-          console.log(`[OpenClaw] waitForGatewayReady: timed out after ${timeoutMs}ms (${pollCount} polls)`);
-          resolve(false);
-          return;
+          // 2026-11-24：双层超时（见常量区注释）。elapsed 超过基线后，只要网关
+          // 仍在 GATEWAY_BOOT_STALL_MS 窗口内产生过输出就继续等，最多到
+          // GATEWAY_BOOT_MAX_TIMEOUT_MS 硬顶。慢盘机型的 plugins.bootstrap
+          // ~270s 基线 + 持续 startup trace 输出 = 「慢但在推进」，不该被杀；
+          // 静默卡死（无输出超 stall 窗口）才判超时走重启。
+          const lastOutputAt = this.gatewayLastOutputAt.get(child);
+          const msSinceLastOutput = lastOutputAt === undefined
+            ? elapsedMs
+            : Date.now() - lastOutputAt;
+          const stillProgressing = msSinceLastOutput < GATEWAY_BOOT_STALL_MS;
+          const hitHardCap = elapsedMs >= GATEWAY_BOOT_MAX_TIMEOUT_MS;
+          if (!stillProgressing || hitHardCap) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: timed out after ${elapsedMs}ms (${pollCount} polls)`
+              + `, msSinceLastOutput=${msSinceLastOutput}${hitHardCap ? ' (hard cap)' : ''}`,
+            );
+            resolve(false);
+            return;
+          }
+          if (pollCount % 5 === 0) {
+            console.log(
+              `[OpenClaw] waitForGatewayReady: past baseline timeout but gateway is still emitting output`
+              + ` (elapsed=${elapsedMs}ms, msSinceLastOutput=${msSinceLastOutput}); waiting up to`
+              + ` ${GATEWAY_BOOT_MAX_TIMEOUT_MS}ms hard cap`,
+            );
+          }
         }
 
         // Update progress from 10% → 90% during the wait, so the UI shows meaningful feedback.
@@ -2801,6 +2881,9 @@ export class OpenClawEngineManager extends EventEmitter {
       const rawText = typeof chunk === 'string' ? chunk : chunk.toString();
       const text = sanitizeTextForLog(rawText);
       appendRecentOutput(text, stream);
+      // 2026-11-24：任何真实输出都是「网关仍在推进」的证据，供
+      // waitForGatewayReady 的 stall 判定使用（见常量区注释）。
+      this.gatewayLastOutputAt.set(child, Date.now());
       this.pruneGatewayLogsIfNeeded();
       const line = `[${new Date().toISOString()}] [${stream}] ${text}`;
       fs.appendFile(this.getGatewayLogPath(), line, () => {

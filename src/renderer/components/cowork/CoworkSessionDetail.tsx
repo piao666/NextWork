@@ -147,6 +147,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import {
@@ -164,6 +165,7 @@ import {
   getAutoPreviewOpenTarget,
   selectAutoPreviewArtifact,
 } from '../artifacts/autoPreviewPolicy';
+import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { localizeArtifactErrorText } from '../artifacts/renderers/errorText';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
@@ -179,9 +181,10 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
   shouldLoadNewerConversationMessages,
+  shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -329,8 +332,7 @@ const getLocalServiceProjectMetadataKey = (
 const NAV_SCROLL_LOCK_DURATION = 800;
 const NAV_BOTTOM_SNAP_THRESHOLD = 20;
 const WHEEL_DELTA_LINE_HEIGHT = 16;
-const SCROLL_TO_BOTTOM_SETTLE_THRESHOLD = 24;
-const SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS = [600, 1200, 1800] as const;
+const SCROLL_TO_BOTTOM_FALLBACK_DELAY_MS = 800;
 const AutoScrollDetachSource = {
   ConversationWheel: 'conversation_wheel',
   ScrollToBottomControlWheel: 'scroll_to_bottom_control_wheel',
@@ -1232,10 +1234,8 @@ const ArtifactTabPlusIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => 
   </svg>
 );
 
-// relative z-[15]：溢出时标签栏两端的滚动渐隐遮罩是 z-10，关闭按钮必须浮在它上面，
-// 又不能高过固定「+」的 z-20，所以取中间值。
 const artifactTabCloseButtonClassName =
-  'relative z-[15] mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
+  'mr-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-transparent transition-colors group-hover:bg-muted group-hover:text-background hover:!bg-foreground hover:!text-background';
 
 const ArtifactBrowserTabIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -1477,6 +1477,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     },
     [currentSession?.agentId, currentSession?.id],
   );
+
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -1531,14 +1532,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // reaches a terminal state, without changing the persisted parent status.
   const isSessionBusy = isStreaming || isContextMaintenance || hasRunningSubagents;
   /**
-   * 这一轮的失败**正在被重跑**（定时任务的兜底换模型重跑）。
+   * 这一轮的失败**正在被重跑**（定时任务的同模型自动重试 / 用户手点重跑）。
    *
-   * 定时任务撞上模型不可用 / 上游 403 时，主进程会换一个模型把任务重新跑一遍
-   * （main.ts 的 handleCronModelUnavailableFailure），引擎随即广播新一轮的
-   * cron started —— 会话回到「执行中」，可活动时间线还停在上一条 Failed 上
-   *（定时任务的轮次不走 cowork 的活动事件通道，coworkSlice 的 setActivity 又有
-   * 「上一轮已终态」守卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着
-   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证）。
+   * 定时任务超时失败后主进程会同模型重跑（onRunTimeoutFailure，最多 3 次），
+   * 用户也可以手点重跑 —— 两种都会让引擎随即广播新一轮的 cron started，会话
+   * 回到「执行中」，可活动时间线还停在上一条 Failed 上（定时任务的轮次不走
+   * cowork 的活动事件通道，coworkSlice 的 setActivity 又有「上一轮已终态」守
+   * 卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着任务执行失败」，
+   * 以为又挂了一次（2026-10-13 用户实证）。
    *
    * 两个判据都由权威来源给出，不靠猜：
    *   - 会话 running：引擎 cron started 事件推来的状态（openclawRuntimeAdapter 的
@@ -1573,6 +1574,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const prevScrollHeightRef = useRef<number | null>(null);
   const scrollToBottomIntentRef = useRef(false);
   const scrollToBottomSettleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  /**
+   * 贴底 effect 的空转闸签名（`${sessionId}:${scrollHeight}`）：
+   * 上一次贴底写入时的会话与内容高度。已贴底且签名未变时跳过重复写
+   * scrollTop 与探针落盘（2026-11-19 线上流式收尾卡住时空转 60-80ms/次的修复）。
+   */
+  const lastForceBottomSignatureRef = useRef<string | null>(null);
   const suppressSelectedTextActionUntilRef = useRef(0);
   const clearScrollToBottomSettleTimers = useCallback(() => {
     scrollToBottomSettleTimersRef.current.forEach(timer => clearTimeout(timer));
@@ -4284,20 +4291,27 @@ if (isAgentBrowserPreviewTabOpen) {
     syncRailThumb(container);
     syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const scrollToBottomSettled = scrollToBottomIntentRef.current
+      && shouldSettleScrollToBottomIntent(distanceToBottom);
+    if (scrollToBottomSettled) {
+      scrollToBottomIntentRef.current = false;
+      clearScrollToBottomSettleTimers();
+      userDetachedFromBottomRef.current = false;
+      updateShouldAutoScroll(true);
+    }
     const nextShouldAutoScroll = shouldAutoScrollForPosition(
       distanceToBottom,
       userDetachedFromBottomRef.current,
+      scrollToBottomIntentRef.current,
     );
-    if (userDetachedFromBottomRef.current && nextShouldAutoScroll) {
+    if (!scrollToBottomSettled && userDetachedFromBottomRef.current && nextShouldAutoScroll) {
       userDetachedFromBottomRef.current = false;
       logAutoScrollDiagnostic(
         `Auto-scroll reattached at conversation bottom; session=${currentSession?.id ?? 'unknown'}; distanceToBottom=${Math.max(0, Math.round(distanceToBottom))}.`,
       );
     }
-    updateShouldAutoScroll(nextShouldAutoScroll);
-    if (scrollToBottomIntentRef.current && distanceToBottom <= SCROLL_TO_BOTTOM_SETTLE_THRESHOLD) {
-      scrollToBottomIntentRef.current = false;
-      clearScrollToBottomSettleTimers();
+    if (!scrollToBottomSettled) {
+      updateShouldAutoScroll(nextShouldAutoScroll);
     }
 
     // Check if content overflows the container (use functional updater to avoid redundant re-renders)
@@ -4445,9 +4459,7 @@ if (isAgentBrowserPreviewTabOpen) {
     clearScrollToBottomSettleTimers();
     userDetachedFromBottomRef.current = false;
     scrollToBottomIntentRef.current = true;
-    if (prefersReducedMotion) {
-      updateShouldAutoScroll(true);
-    }
+    updateShouldAutoScroll(false);
     container.scrollTo({
       top: container.scrollHeight,
       behavior: prefersReducedMotion ? 'auto' : 'smooth',
@@ -4455,27 +4467,20 @@ if (isAgentBrowserPreviewTabOpen) {
     const lastRail = railItemCountRef.current > 0 ? railItemCountRef.current - 1 : -1;
     currentRailIndexRef.current = lastRail;
     setCurrentRailIndex(lastRail);
-    SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS.forEach((delayMs, index) => {
-      const timer = setTimeout(() => {
-        if (!scrollToBottomIntentRef.current) return;
-        const latestContainer = scrollContainerRef.current;
-        if (!latestContainer) return;
-        const latestDistance = latestContainer.scrollHeight - latestContainer.scrollTop - latestContainer.clientHeight;
-        if (latestDistance <= SCROLL_TO_BOTTOM_SETTLE_THRESHOLD) {
-          scrollToBottomIntentRef.current = false;
-          clearScrollToBottomSettleTimers();
-          updateShouldAutoScroll(true);
-          return;
-        }
-        latestContainer.scrollTo({
-          top: latestContainer.scrollHeight,
-          behavior: prefersReducedMotion || index === SCROLL_TO_BOTTOM_SETTLE_DELAYS_MS.length - 1
-            ? 'auto'
-            : 'smooth',
-        });
-      }, delayMs);
-      scrollToBottomSettleTimersRef.current.push(timer);
-    });
+    const timer = setTimeout(() => {
+      if (!scrollToBottomIntentRef.current) return;
+      const latestContainer = scrollContainerRef.current;
+      if (!latestContainer) return;
+      latestContainer.scrollTo({
+        top: latestContainer.scrollHeight,
+        behavior: 'auto',
+      });
+      scrollToBottomIntentRef.current = false;
+      clearScrollToBottomSettleTimers();
+      userDetachedFromBottomRef.current = false;
+      updateShouldAutoScroll(true);
+    }, SCROLL_TO_BOTTOM_FALLBACK_DELAY_MS);
+    scrollToBottomSettleTimersRef.current.push(timer);
   }, [clearScrollToBottomSettleTimers, currentSession?.id, updateShouldAutoScroll]);
 
   const handleScrollToBottomWheel = useCallback((event: React.WheelEvent<HTMLButtonElement>) => {
@@ -5019,6 +5024,12 @@ if (isAgentBrowserPreviewTabOpen) {
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
+  // 2026-11-20 二次拍板（用户原话「如果定时任务报错是最新的发出，那么走 warning 组件
+  // 展示；如果不是最新的，文本形式展示」）→ 三次拍板收口：最新轮照旧走 warning
+  // （标题就是 activeError.title，那句「当前余额不足，请企业管理员充值后继续使用」，
+  // 不换中性话、不新造文案）；历史轮在消息流里直接渲染**既有的
+  // CreditQuotaExhaustedBanner**（见 AssistantTurnBlock 余额横幅分支的注释）。首版闸
+  // （cron 落库整块隐藏）已撤掉。运行历史弹窗 / 任务列表照旧。
   // 只要当前这条活动错误是超限形状，就把这次超限记下来 —— 后面同一轮的失败顶上来的
   // 时候，靠这份快照把形态钉回去（判据与理由见 stickyOutputLimit 的说明）。
   // 用**压制后**的 activeError 而不是原始 resolved：用户处置过的超限本来就不该再粘。
@@ -5034,10 +5045,23 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [activeError, currentSession?.id]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
-  // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。
+  // dismissedErrorGroupIds）。
   const suppressedErrorIds = useMemo(() => {
     const ids = new Set(activeError?.suppressedMessageIds ?? []);
-    for (const id of dismissedErrorGroupIds) ids.add(id);
+    // 2026-11-18 拍板（会话 f24ab248 余额现场）：重试**执行期间**上一轮报错必须
+    // 立即回到对话流 —— 用户原话「第二个任务都开始执行了，执行过程中第一个后面
+    // 异常没有任何返回」「非要第二个任务执行完了，才显示第一个对话的报错信息」。
+    // 旧判据只认 hasSuccessfulReplyAfter（跑成才放回），重试轮执行 1m19s 期间
+    // 报错零显示。dismiss 收卡的窗口收缩为「点击重试 → 重发 user 消息落库」那
+    // 一两秒交接真空期（09-28「重试过程要干净」的本意也只是这个瞬间，warning
+    // 收走、loading 点亮之间不闪旧卡）；重发的 user 消息一落（= 新一轮已在执行，
+    // 报错已是历史），卡片立即放回，与 2026-11-11 拍板「历史报错回到消息流原
+    // 卡片」同一条规则。IM 镜像等没有 user 唤醒条的会话由成功回复判据兜底（1117）。
+    for (const id of dismissedErrorGroupIds) {
+      if (hasUserMessageAfter(messages, id)) continue;
+      if (hasSuccessfulReplyAfter(messages, id)) continue;
+      ids.add(id);
+    }
     // 已处理的超限错误：它被 resolvedOutputLimitMessageIds 压掉之后，activeError 就
     // 不再是这组 id 的来源了，不在这里补回来的话，转录里那组报错卡片会冒回来
     //（错误条没了、对话里却挂着报错，比不处理还乱）。
@@ -5045,7 +5069,7 @@ if (isAgentBrowserPreviewTabOpen) {
       for (const id of resolution.suppressedMessageIds) ids.add(id);
     }
     return ids;
-  }, [activeError, dismissedErrorGroupIds, outputLimitResolutions]);
+  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
 
   /**
    * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句
@@ -5439,6 +5463,11 @@ if (isAgentBrowserPreviewTabOpen) {
    * cronJobService.runJob 才是「重跑任务」那条路（按钮文案 2026-10-19 起就叫
    * 「重试」，与默认相同 —— 差别在动作）：投递照常、运行记录照常。
    *
+   * 2026-11-13 再补 resumeIfPaused：用户跑着任务时手动把开关关了（暂停），点
+   * 「重试」后这一轮照跑，但开关仍关着 —— 跑完列表显示「已完成」+「已暂停」，
+   * 用户读成「任务没恢复」。重试带上这个旗子，service 会先把开关打开再派发；
+   * 「立即运行」（详情页 / 列表卡片）不带 —— 那是测一轮，不该重新武装计划。
+   *
    * 失败时 runManually 自己已经 toast + 解锁按钮（见 services/scheduledTask.ts），
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
    */
@@ -5457,11 +5486,13 @@ if (isAgentBrowserPreviewTabOpen) {
           : [...new Set([...previous, ...activeError.suppressedMessageIds])]
       ));
     }
-    void scheduledTaskService.runManually(jobId).catch(() => {
-      // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
-      setDismissedErrorMessageId(null);
-      setDismissedErrorGroupIds([]);
-    });
+    void scheduledTaskService
+      .runManually(jobId, { resumeIfPaused: true })
+      .catch(() => {
+        // 失败原因已由 runManually 提示（toast），这里只把刚收起的错误条放回来。
+        setDismissedErrorMessageId(null);
+        setDismissedErrorGroupIds([]);
+      });
   }, [activeError]);
 
   /**
@@ -6112,10 +6143,27 @@ if (isAgentBrowserPreviewTabOpen) {
     if (container) {
       const beforeTop = container.scrollTop;
       const beforeHeight = container.scrollHeight;
+      // 空转闸（2026-11-19 线上报障）：流式收尾状态卡住时本 effect 以 60-80ms
+      // 重跑，但内容高度与滚动位置都没变（top/height/delta 连续多次采样完全一致），
+      // 每次仍执行「读 scrollHeight → 写 scrollTop → 无条件落盘探针」的强制同步
+      // 布局 + 磁盘 I/O，把渲染/GPU 进程 CPU 打满。已贴底且本会话内容高度没变
+      // 时直接跳过写与日志；真实增量（高度变化）走原逻辑。
+      // 签名带 sessionId：切会话后 scrollHeight 碰巧相同也不许跳过。
+      const atBottom = beforeTop >= beforeHeight - container.clientHeight - 1;
+      if (
+        atBottom
+        && lastForceBottomSignatureRef.current === `${currentSession?.id}:${beforeHeight}`
+      ) {
+        return;
+      }
+      lastForceBottomSignatureRef.current = `${currentSession?.id}:${beforeHeight}`;
       container.scrollTop = container.scrollHeight;
       // 探针只读 DOM 与 ref，不引入新的 deps（否则每个增量都会重建 effect）。
-      probeScrollJitter(
-        `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+      // 2026-11-19 起走节流版：线上峰值 64 条/秒的写盘本身也是卡顿放大器。
+      probeScrollJitterThrottled(
+        'force-bottom-effect',
+        () => `force-bottom[effect] beforeTop=${Math.round(beforeTop)} beforeHeight=${beforeHeight} afterTop=${Math.round(container.scrollTop)} afterHeight=${container.scrollHeight} client=${container.clientHeight} delta=${Math.round(container.scrollHeight - beforeHeight)} msgLen=${messagesLength} isStreaming=${isStreaming} compacting=${isContextCompacting} turns=${turns.length}`,
+        200,
       );
       setIsScrollable(container.scrollHeight > container.clientHeight);
     }
@@ -6127,7 +6175,7 @@ if (isAgentBrowserPreviewTabOpen) {
       currentRailIndexRef.current = lastRail;
       setCurrentRailIndex(lastRail);
     }
-  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length]);
+  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length, currentSession?.id]);
 
 
   useLayoutEffect(() => {
@@ -6322,6 +6370,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 message={turn.userMessage}
                 skills={skills}
                 marketplaceKits={marketplaceKits}
+                sessionId={currentSession.id}
                 onReEdit={remoteManaged ? undefined : handleReEdit}
                 onResend={remoteManaged || isSessionBusy ? undefined : handleResendMessage}
                 onLocateSelectedText={handleLocateSelectedText}
@@ -6462,7 +6511,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.FileList
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6500,7 +6549,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab
                           || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
                           || tab.id !== activeBrowserPreviewTabId
@@ -6537,7 +6586,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.AgentBrowser
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6578,7 +6627,7 @@ if (isAgentBrowserPreviewTabOpen) {
                           ? 'true'
                           : undefined
                       }
-                      className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
+                      className={`non-draggable group relative flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                         activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.Subagents
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
@@ -6613,7 +6662,7 @@ if (isAgentBrowserPreviewTabOpen) {
                       <div
                         key={tab.id}
                         data-artifact-preview-active={isActive ? 'true' : undefined}
-                        className={`non-draggable group flex h-7 max-w-[190px] shrink-0 items-center rounded-lg text-xs transition-colors ${
+                        className={`non-draggable group relative flex h-7 max-w-[190px] shrink-0 items-center rounded-lg text-xs transition-colors data-[artifact-preview-active=true]:z-[15] ${
                           isActive
                             ? 'bg-surface-raised text-foreground shadow-sm'
                             : 'text-secondary hover:bg-surface hover:text-foreground'
@@ -6686,13 +6735,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 )}
                 {(artifactTabsCanScrollLeft || artifactTabsCanScrollRight) && (
                   <>
-                    {/*
-                      2026-11-07：多标签溢出时贴边的标签（含 × 关闭按钮）整块被这两块遮罩糊住，
-                      表现成「多文件时关闭按钮没有了」。
-                      - × 已抬到 z-[15]（见 artifactTabCloseButtonClassName），保证浮在 z-10 遮罩之上；
-                      - 这里再去掉 backdrop-blur-sm（它模糊的是遮罩下方的标签本体，只会让边缘更脏），
-                        并把实心段收短，滚动提示仍然保留。
-                    */}
+                    {/* 激活标签整体高于渐隐遮罩，避免关闭按钮脱离标签背景单独悬浮。 */}
                     {artifactTabsCanScrollLeft && (
                       <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10 bg-gradient-to-r from-background from-[25%] to-transparent [mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_right,black_0%,black_40%,rgba(0,0,0,0.75)_72%,transparent_100%)]" />
                     )}
@@ -7204,7 +7247,7 @@ if (isAgentBrowserPreviewTabOpen) {
                             />
                           ) : (
                             <MarkdownContent
-                              content={item.content}
+                              content={stripInternalMediaOmissionLines(item.content)}
                               className="prose dark:prose-invert max-w-none text-xs leading-5"
                               resolveLocalFilePath={resolveLocalFilePath}
                               showRevealInFolderAction
@@ -7288,6 +7331,12 @@ if (isAgentBrowserPreviewTabOpen) {
             />
           ) : activeError && !outputLimitPromptMode ? (
             <CoworkModelErrorNotice
+              // 2026-11-20 三次拍板（用户原话「我们不是有余额不足请联系管理员的报错
+              // 信息么？为啥不显示那个你要新发明？」）：定时任务会话里的余额族报错照常
+              // 出 warning，标题**直接用 activeError.title** —— 它本来就是那句「当前
+              // 余额不足，请企业管理员充值后继续使用」，不换中性话、不新造文案。
+              // 之前 hideCronQuotaErrorBar 首版闸（整块隐藏）已按二次拍板撤掉。
+              // 这条 warning 的「最新轮」形态对普通对话与 cron 会话一视同仁。
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
@@ -7522,6 +7571,7 @@ if (isAgentBrowserPreviewTabOpen) {
     )}
       </div>
     </div>
+    <ImageStudioHost sessionId={currentSession.id} />
     </LocalFileRescueProvider>
     </ArtifactFileShareProvider>
   );

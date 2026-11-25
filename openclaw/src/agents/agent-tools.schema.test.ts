@@ -49,7 +49,8 @@ describe("direct exec tool schema", () => {
     const describeField = (name: string) => fields[name]?.description ?? "";
     const descriptions = Object.values(fields).map((field) => field.description ?? "");
 
-    expect(descriptions.join("").length).toBeLessThan(550);
+    // LobsterAI: +120 chars for the user-facing `description` summary field.
+    expect(descriptions.join("").length).toBeLessThan(650);
     expect(describeField("workdir")).toContain("empty string");
     expect(describeField("workdir")).toContain("whitespace-only");
     expect(describeField("yieldMs")).toContain("Milliseconds");

@@ -39,6 +39,13 @@ describe('OpenClaw extension manifests', () => {
     ]);
   });
 
+  test('widget renderer is a startup-activated hook plugin that needs a bridge callback', () => {
+    const manifest = readManifest('nextwork-widget-renderer');
+    expect(manifest.activation).toEqual({ onStartup: true });
+    expect((manifest.configSchema as { required?: string[] }).required).toEqual(['callbackUrl', 'secret']);
+    expect(readPackageOpenClawExtensions('nextwork-widget-renderer')).toEqual(['./index.ts']);
+  });
+
   test('declares TypeScript entries for local extensions that are precompiled for packaging', () => {
     expect(readPackageOpenClawExtensions('mcp-bridge')).toEqual(['./index.ts']);
     expect(readPackageOpenClawExtensions('ask-user-question')).toEqual(['./index.ts']);

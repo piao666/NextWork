@@ -388,10 +388,13 @@ describe('classifyDirectComplexityRace F2/F3（2026-11-05 v3 第一批落地）'
       ]);
     });
     const race = await classifyDirectComplexityRace({ ...RACE_OPTIONS, pluginIndex: PLUGINS });
-    // 没有完整腿：第一条非 null 判决胜，plugin 建议归一 []（消费端不下发
-    // pluginFilter，安全方向不变）—— 这是 F2 刻意保留的旧行为。
+    // 没有完整腿：第一条非 null 判决胜（旧行为保留），F2 观测字段 pluginIssue
+    // 跟着它进台账（我方 B5 口径：半坏腿胜出时**不归一 pluginIds**，而是留下
+    // pluginIssue='invalid-type' 痕迹——消费端对缺省 pluginIds 与 [] 同效，
+    // 都不下发 pluginFilter；合并自 feat/11-30 的断言按此口径改写）。
     expect(race.classification).not.toBeNull();
-    expect(race.classification?.pluginIds).toEqual([]);
+    expect(race.classification?.pluginIssue).toBeTruthy();
+    expect(race.classification?.pluginIds).toBeUndefined();
     // 只跑竞速两腿，不因此触发链补（半坏不是失败）。
     expect(calls.length).toBe(2);
   });
@@ -743,13 +746,41 @@ describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03�
     expect(result?.pluginIds).toEqual(['user-mail', 'calendar', 'no-desc-plugin']);
   });
 
-  test('没选到（[] / 非数组）→ 空数组，不含幻觉 id', async () => {
+  test('模型明确返回 [] → 合法空，带 pluginIds:[] 且无 pluginIssue', async () => {
     mockFetch([
-      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}'),
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": []}'),
       DONE,
     ]);
     const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
     expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: [] });
+  });
+
+  test.each([
+    ['缺键', '{"category": "chitchat", "complexity": "simple"}', 'missing'],
+    ['字符串', '{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}', 'invalid-type'],
+    ['null', '{"category": "chitchat", "complexity": "simple", "pluginIds": null}', 'invalid-type'],
+    ['含非字符串元素', '{"category": "chitchat", "complexity": "simple", "pluginIds": ["user-mail", 3]}', 'invalid-type'],
+    ['全是索引外 id', '{"category": "chitchat", "complexity": "simple", "pluginIds": ["ghost", "Calendar"]}', 'invalid-id'],
+  ])('F2 插件字段异常（%s）→ 不带 pluginIds，标 %s，category/complexity 保留', async (_name, json, issue) => {
+    mockFetch([chunkEvent(json), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIssue: issue });
+    expect(result).not.toHaveProperty('pluginIds');
+  });
+
+  test('F2 部分命中（ghost + user-mail）→ 剔除越界保留命中，不算异常', async () => {
+    mockFetch([
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": ["ghost", "user-mail"]}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: ['user-mail'] });
+  });
+
+  test('没传索引 → 缺 pluginIds 不算异常（无 pluginIssue）', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS });
+    expect(result).not.toHaveProperty('pluginIssue');
   });
 
   test('没传索引 → 返回值不含 pluginIds 键（既有整对象断言的成立条件）', async () => {
@@ -757,6 +788,242 @@ describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03�
     const result = await classifyDirectComplexity({ ...OPTIONS });
     expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
     expect(result).not.toHaveProperty('pluginIds');
+  });
+});
+
+describe('classifyDirectComplexity B2 类别白名单', () => {
+  test.each([
+    ['十类以外', '{"category": "writing:report", "complexity": "medium"}'],
+    ['B1 已废的伪类别', '{"category": "inherited:strong", "complexity": "complex"}'],
+    ['大小写不符', '{"category": "Chitchat", "complexity": "simple"}'],
+    // 「前后空白」用例已按目标分支 B2 trim 加固迁移：见本 describe 前文
+    // 「B2：category 带首尾空白 → trim 后对表照常通过」（2026-11-11 合并）。
+    ['非字符串', '{"category": 3, "complexity": "simple"}'],
+  ])('%s → 整条结果作废（null），复杂度也不采信', async (_name, json) => {
+    mockFetch([chunkEvent(json), DONE]);
+    expect(await classifyDirectComplexity(OPTIONS)).toBeNull();
+  });
+
+  test('竞速：一腿类别非法、另一腿合法 → 合法腿赢', async () => {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      const json = model === 'ic-model'
+        ? '{"category": "writing:report", "complexity": "complex"}'
+        : '{"category": "writing:draft", "complexity": "medium"}';
+      return sseResponse([chunkEvent(json), DONE]);
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS, model: 'ic-model' });
+    expect(race.model).toBe('ic-model-bk');
+    expect(race.classification).toEqual({ category: 'writing:draft', complexity: 'medium' });
+  });
+});
+
+describe('classifyDirectComplexityRace F2 严格胜者（插件字段异常的腿让位）', () => {
+  const A = 'ic-model';
+  const B = 'ic-model-bk';
+  const RACE = { ...OPTIONS, model: A, pluginIndex: [{ id: 'user-mail', description: '收发邮件' }] };
+  const bad = '{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}';
+  const good = '{"category": "chitchat", "complexity": "simple", "pluginIds": ["user-mail"]}';
+
+  beforeEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  function mockByModel(byModel: Record<string, string>): void {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      return sseResponse([chunkEvent(byModel[model] ?? ''), DONE]);
+    });
+  }
+
+  test('一腿插件字段损坏、另一腿完整 → 完整的腿赢', async () => {
+    mockByModel({ [A]: bad, [B]: good });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.model).toBe(B);
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: ['user-mail'] });
+  });
+
+  test('两腿都损坏 → 降级胜出：保留 category/complexity，带 pluginIssue 不带 pluginIds', async () => {
+    mockByModel({ [A]: bad, [B]: bad });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.classification).toEqual({
+      category: 'chitchat',
+      complexity: 'simple',
+      pluginIssue: 'invalid-type',
+    });
+    expect(race.classification).not.toHaveProperty('pluginIds');
+  });
+
+  test('一腿损坏、另一腿 null → 取损坏腿的降级结论（不丢 L2 档位）', async () => {
+    mockByModel({ [A]: bad, [B]: '截断' });
+    const race = await classifyDirectComplexityRace(RACE);
+    expect(race.classification?.pluginIssue).toBe('invalid-type');
+    expect(race.classification?.complexity).toBe('simple');
+  });
+});
+
+describe('classifyDirectComplexity F4 framing (CRLF / split chunks / no closing blank line)', () => {
+  const JSON_TEXT = '{"category": "chitchat", "complexity": "simple"}';
+  const FRAME = `data: ${JSON.stringify({ choices: [{ delta: { content: JSON_TEXT } }] })}`;
+  const EXPECTED = { category: 'chitchat', complexity: 'simple' };
+
+  function chunked(text: string, step: number): string[] {
+    const chunks: string[] = [];
+    for (let i = 0; i < text.length; i += step) chunks.push(text.slice(i, i + step));
+    return chunks;
+  }
+
+  test('CRLF frame separators parse (previously never split -> null)', async () => {
+    mockFetch([`${FRAME}\r\n\r\ndata: [DONE]\r\n\r\n`]);
+    expect(await classifyDirectComplexity(OPTIONS)).toEqual(EXPECTED);
+  });
+
+  test('CRLF split at every chunk size: same result', async () => {
+    const text = `${FRAME}\r\n\r\ndata: [DONE]\r\n\r\n`;
+    for (const step of [1, 2, 3, 7, 13]) {
+      mockFetch(chunked(text, step));
+      expect(await classifyDirectComplexity(OPTIONS)).toEqual(EXPECTED);
+    }
+  });
+
+  test('last frame without closing blank line, stream ends: flushed and parsed', async () => {
+    mockFetch([FRAME]);
+    expect(await classifyDirectComplexity(OPTIONS)).toEqual(EXPECTED);
+  });
+});
+
+describe('classifyDirectComplexityRace F3 父级取消贯通', () => {
+  const A = 'ic-model';
+  const B = 'ic-model-bk';
+  const RACE = { ...OPTIONS, model: A, timeoutMs: 10_000 };
+  const CHAIN_NEXT = resolveNextAutoFailoverModel({
+    tier: 'default',
+    triedModels: [A, B],
+    availableModelIds: null,
+  }) ?? '';
+
+  beforeEach(() => {
+    delete process.env.COWORK_AUTO_FAILOVER;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL_BK;
+  });
+
+  /** 永远挂起的 fetch：只有信号 abort 才会 reject，模拟真实网络对 abort 的响应。 */
+  function mockHangingFetch(): FetchCall[] {
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(new Error('aborted'));
+        else signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    return calls;
+  }
+
+  /** 腿窗口是 10s：贯通失效时只会"慢慢超时"而不是失败，所以必须断言在窗口内立即返回。 */
+  async function settlesPromptly<T>(promise: Promise<T>): Promise<T> {
+    const HUNG = Symbol('hung');
+    const outcome = await Promise.race([
+      promise,
+      new Promise<typeof HUNG>(resolve => setTimeout(() => resolve(HUNG), 1000)),
+    ]);
+    expect(outcome).not.toBe(HUNG);
+    return outcome as T;
+  }
+
+  const sentModels = (calls: FetchCall[]): Array<string | undefined> =>
+    calls.map(c => (JSON.parse(String(c.init.body)) as { model?: string }).model);
+
+  test('竞速中途父级取消 → 每一腿被 abort、立即返回 null、不开链补', async () => {
+    const calls = mockHangingFetch();
+    const parent = new AbortController();
+    const racing = classifyDirectComplexityRace({ ...RACE, abortSignal: parent.signal });
+    await vi.waitFor(() => expect(calls.length).toBe(2));
+    parent.abort();
+    const race = await settlesPromptly(racing);
+    expect(race.classification).toBeNull();
+    expect(race.model).toBe('');
+    for (const call of calls) {
+      expect((call.init.signal as AbortSignal).aborted).toBe(true);
+    }
+    expect(sentModels(calls)).not.toContain(CHAIN_NEXT);
+    expect(calls.length).toBe(2);
+  });
+
+  test('父级在调用前已取消 → 腿信号起手即 abort、不开链补', async () => {
+    const calls = mockHangingFetch();
+    const parent = new AbortController();
+    parent.abort();
+    const race = await settlesPromptly(
+      classifyDirectComplexityRace({ ...RACE, abortSignal: parent.signal }),
+    );
+    expect(race.classification).toBeNull();
+    expect(sentModels(calls)).not.toContain(CHAIN_NEXT);
+    for (const call of calls) {
+      expect((call.init.signal as AbortSignal).aborted).toBe(true);
+    }
+  });
+
+  test('对照：父级未取消、两腿全 null → 链补照常补跑', async () => {
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      return sseResponse(model === CHAIN_NEXT
+        ? [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]
+        : [chunkEvent('截断')]);
+    });
+    const parent = new AbortController();
+    const race = await classifyDirectComplexityRace({ ...RACE, abortSignal: parent.signal });
+    expect(race.model).toBe(CHAIN_NEXT);
+    expect(race.legCount).toBe(3);
+  });
+
+  test('竞速结束后父级监听被拆除（胜出路径）', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const parent = new AbortController();
+    const add = vi.spyOn(parent.signal, 'addEventListener');
+    const remove = vi.spyOn(parent.signal, 'removeEventListener');
+    const race = await classifyDirectComplexityRace({ ...RACE, abortSignal: parent.signal });
+    expect(race.classification).not.toBeNull();
+    const added = add.mock.calls.filter(c => c[0] === 'abort');
+    const removed = remove.mock.calls.filter(c => c[0] === 'abort');
+    expect(added.length).toBeGreaterThan(0);
+    for (const [, listener] of added) {
+      expect(removed.some(([, l]) => l === listener)).toBe(true);
+    }
+  });
+
+  test('竞速结束后父级监听被拆除（全灭路径）', async () => {
+    mockFetch([chunkEvent('截断')]);
+    process.env.COWORK_AUTO_FAILOVER = '0';
+    const parent = new AbortController();
+    const add = vi.spyOn(parent.signal, 'addEventListener');
+    const remove = vi.spyOn(parent.signal, 'removeEventListener');
+    const race = await classifyDirectComplexityRace({ ...RACE, abortSignal: parent.signal });
+    expect(race.classification).toBeNull();
+    const added = add.mock.calls.filter(c => c[0] === 'abort');
+    const removed = remove.mock.calls.filter(c => c[0] === 'abort');
+    expect(added.length).toBeGreaterThan(0);
+    for (const [, listener] of added) {
+      expect(removed.some(([, l]) => l === listener)).toBe(true);
+    }
+  });
+
+  test('单腿 classifyDirectComplexity 结束后父级监听被拆除', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const parent = new AbortController();
+    const add = vi.spyOn(parent.signal, 'addEventListener');
+    const remove = vi.spyOn(parent.signal, 'removeEventListener');
+    const result = await classifyDirectComplexity({ ...OPTIONS, abortSignal: parent.signal });
+    expect(result).not.toBeNull();
+    const added = add.mock.calls.filter(c => c[0] === 'abort');
+    expect(added.length).toBe(1);
+    expect(remove.mock.calls.some(c => c[0] === 'abort' && c[1] === added[0][1])).toBe(true);
   });
 });
 

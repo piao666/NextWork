@@ -22,6 +22,7 @@ import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ExecutionIconName } from '../icons/executionIconPaths';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
 import type { MediaPollingGroup } from './MediaPollingIndicator';
+import { ActivityStepKind } from './constants';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -133,7 +134,7 @@ const getToolTargetBasename = (input?: Record<string, unknown>): string | null =
     'target_file',
     'targetFile',
   ]);
-  return path ? getFileBasename(path) : null;
+  return path ? normalizeTargetName(getFileBasename(path)) : null;
 };
 
 const getCommandActivityKey = (command: string): string => {
@@ -154,17 +155,63 @@ const getCommandActivityKey = (command: string): string => {
 
 type SemanticStepKind = 'analyze' | 'create' | 'fetch' | 'view' | 'edit' | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
 
+/**
+ * 目标名里至少得有一个「像名字」的字符（字母 / 数字 / 汉字）。命令里抠出来的
+ * 候选常常是 `（`、`）`、`--flag`、纯标点这类残片——照原样塞进「查看 {target}」
+ * 就变成用户看到的「查看（」那种半截括号（2026-11-20 测试包实锤）。宁可退回
+ * 泛化文案，也不显示一段看不懂的符号。
+ */
+const hasMeaningfulTargetChar = (value: string): boolean => /[\p{L}\p{N}]/u.test(value);
+
+/**
+ * 剥掉挂在文件名两端、其实不属于文件名的括号 / 引号噪声（`"report.md"`、
+ * `【附件】x.pdf` 这类）。但**成对**的开闭括号不算噪声：「(2026) 年度报告.pdf」
+ * 里那对括号是名字本身，削掉就把文件名改写了。
+ */
+const TARGET_BRACKET_PAIRS: Record<string, string> = {
+  '（': '）',
+  '(': ')',
+  '【': '】',
+  '[': ']',
+  '「': '」',
+  '『': '』',
+  '《': '》',
+  '〈': '〉',
+};
+
+const stripTargetWrapping = (value: string): string => {
+  const trimmed = value.replace(/^[\s"'`]+/u, '').replace(/[\s"'`]+$/u, '');
+  const opener = trimmed[0];
+  const closer = opener ? TARGET_BRACKET_PAIRS[opener] : undefined;
+  // 首字符是开括号、且后面还有配对的闭括号 —— 括号是名字的一部分，整串原样保留。
+  if (closer && trimmed.indexOf(closer, 1) > 0) return trimmed;
+  return trimmed
+    .replace(/^[\s"'`（(【\[「『《〈<]+/u, '')
+    .replace(/[\s"'`）)】\]」』》〉>]+$/u, '');
+};
+
+/** 目标名统一出口：先剥包裹噪声，再判定「是否还像个名字」。 */
+const normalizeTargetName = (value: string | null | undefined): string | null => {
+  if (!value) return null;
+  const stripped = stripTargetWrapping(value);
+  return hasMeaningfulTargetChar(stripped) ? stripped : null;
+};
+
 const getSemanticStepText = (
   kind: SemanticStepKind,
   target: string | null,
   state: 'running' | 'completed' | 'failed',
 ): string => {
   const suffix = state === 'running' ? 'Running' : state === 'failed' ? 'Failed' : 'Completed';
-  if (kind === 'task' && !target) {
+  // 上游 target 抽取可能给出「（」这种残片，这里再兜一道：不像名字就当没有 target。
+  const safeTarget = normalizeTargetName(target);
+  if (kind === 'task' && !safeTarget) {
     return i18nService.t(`coworkActivityStepTaskGeneric${suffix}`);
   }
+  // 用函数形态替换：字符串形态会把 target 里的 `$&`/`$'` 当成替换模式展开，
+  // 模型给出的文件名里真出现过 `$` 组合。
   return i18nService.t(`coworkActivityStep${kind.charAt(0).toUpperCase()}${kind.slice(1)}${suffix}`)
-    .replace('{target}', target ?? i18nService.t('coworkActivityStepTarget'));
+    .replace('{target}', () => safeTarget ?? i18nService.t('coworkActivityStepTarget'));
 };
 
 const getSafeCommandTarget = (command: string): string | null => {
@@ -190,7 +237,11 @@ const getSafeCommandTargets = (command: string): string[] => {
     .filter(token => !/[*?]/.test(token) && !token.includes('>') && !token.includes('<'))
     .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
     .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
-    .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
+    // 去掉路径分隔符之后必须还像个人名/文件名：``（`、`）`、`--` 这类残片一律丢
+    //（2026-11-20 测试包：「查看（」那种只剩半截括号的行就是这么来的）。
+    .map(token => normalizeTargetName(getFileBasename(token.replace(/[;,)]$/, ''))))
+    .filter((token): token is string => Boolean(token))
+    .map(token => truncatePreview(token, 64));
   return [...new Set(candidates)];
 };
 
@@ -271,6 +322,26 @@ const getCommandSemanticActivityText = (
   return getSemanticStepText('task', target ?? safeExecutable, state);
 };
 
+const SHELL_COMMAND_DESCRIPTION_MAX_CHARS = 80;
+
+/**
+ * 模型调 shell 类工具时自己附带的白话说明（exec 工具的 description 参数，
+ * 如「检查 Node.js 版本」）。步骤行直接展示它而不是裸命令——裸命令对办公
+ * 用户是噪音；命令本体仍留在点开后的步骤详情里，一步之遥。抄自上游
+ * LobsterAI e782e174（getShellCommandDescription）。非 shell 工具的
+ * description 参数另有含义，不读。
+ */
+export const getShellCommandDescription = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | null => {
+  if (!isBashLikeToolName(rawToolName) || !toolInput) return null;
+  const description = toTrimmedString(toolInput.description);
+  return description
+    ? truncatePreview(description.replace(/\s+/g, ' '), SHELL_COMMAND_DESCRIPTION_MAX_CHARS)
+    : null;
+};
+
 export const getToolActivityText = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
@@ -302,6 +373,20 @@ export const getToolActivityText = (
   } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
     return getSemanticStepText('edit', target, state);
   } else if (isBashLikeToolName(rawToolName)) {
+    // 模型自己写的白话说明优先于命令正则猜语义：它是模型写的完整句子，最贴近
+    // 「这步在干什么」。上游对三种状态都直接显示说明（状态信号靠行上的红点与
+    // shimmer），本地红点已撤、失败语义靠行文案表达，所以 running/failed 各补
+    // 一层状态前缀，completed 与上游一致裸显说明。
+    const commandDescription = getShellCommandDescription(rawToolName, toolInput);
+    if (commandDescription) {
+      if (state === 'running') {
+        return i18nService.t('coworkActivityStepDescriptionRunning').replace('{target}', commandDescription);
+      }
+      if (state === 'failed') {
+        return i18nService.t('coworkActivityStepDescriptionFailed').replace('{target}', commandDescription);
+      }
+      return commandDescription;
+    }
     const command = toolInput
       ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
       : '';
@@ -877,6 +962,399 @@ export const getToolResultRawText = (message: CoworkMessage): string => {
     return message.metadata?.error ?? '';
   }
   return '';
+};
+
+export interface CanvasWidgetPayload {
+  url: string;
+  viewId?: string;
+  title?: string;
+  preferredHeight?: number;
+}
+
+const CANVAS_DOCUMENT_PATH_PREFIX = '/__openclaw__/canvas/documents/';
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+
+const readString = (record: Record<string, unknown> | null, ...keys: string[]): string | undefined => {
+  for (const key of keys) {
+    const value = record?.[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+};
+
+const readNumber = (record: Record<string, unknown> | null, ...keys: string[]): number | undefined => {
+  for (const key of keys) {
+    const value = record?.[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+};
+
+const parseCanvasJson = (raw: string): Record<string, unknown> | null => {
+  const candidates = [raw.trim()];
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(raw.slice(firstBrace, lastBrace + 1));
+  }
+  for (const candidate of candidates) {
+    if (!candidate.startsWith('{') && !candidate.startsWith('[')) continue;
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (Array.isArray(parsed)) {
+        // Some projections serialize a content block array rather than one object.
+        return parsed.find((entry) => {
+          const record = asRecord(entry);
+          return record?.kind === 'canvas' || record?.type === 'canvas';
+        }) as Record<string, unknown> | undefined ?? null;
+      }
+      if (parsed && typeof parsed === 'object') {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // The tool result may wrap JSON in receipt text; try the next candidate.
+    }
+  }
+  return null;
+};
+
+const normalizeCanvasDocumentUrl = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const url = value.trim();
+  if (!url.startsWith(CANVAS_DOCUMENT_PATH_PREFIX)) return null;
+  if (url.includes('..') || url.includes('://') || url.includes('\\')) return null;
+  if (/[\u0000-\u001f\u007f]/.test(url) || url.length > 2048) return null;
+  return url;
+};
+
+const MAX_CANVAS_SCAN_DEPTH = 8;
+const MAX_CANVAS_SCAN_NODES = 400;
+
+const canvasFromRecord = (record: Record<string, unknown>): CanvasWidgetPayload | null => {
+  if (record.kind === 'canvas') {
+    const view = asRecord(record.view);
+    const presentation = asRecord(record.presentation);
+    const url = normalizeCanvasDocumentUrl(view?.url ?? view?.entryUrl);
+    if (!url) return null;
+    return {
+      url,
+      viewId: readString(view, 'id', 'docId'),
+      title: readString(presentation, 'title') ?? readString(view, 'title'),
+      preferredHeight: readNumber(presentation, 'preferredHeight', 'preferred_height')
+        ?? readNumber(view, 'preferredHeight', 'preferred_height'),
+    };
+  }
+  if (record.type === 'canvas') {
+    const preview = asRecord(record.preview);
+    if (!preview || preview.kind !== 'canvas') return null;
+    const url = normalizeCanvasDocumentUrl(preview.url);
+    if (!url) return null;
+    return {
+      url,
+      viewId: readString(preview, 'viewId'),
+      title: readString(preview, 'title'),
+      preferredHeight: readNumber(preview, 'preferredHeight'),
+    };
+  }
+  return null;
+};
+
+/**
+ * Walks a tool result tree looking for a Canvas document reference. The result
+ * may be nested arbitrarily deep because `tool_search` proxies `show_widget`
+ * through `tool_call`, whose result wraps both a `details` object and a
+ * `content[].text` JSON string. Strings that look like JSON are parsed again.
+ */
+const findCanvasPayload = (
+  value: unknown,
+  depth: number,
+  budget: { remaining: number },
+): CanvasWidgetPayload | null => {
+  if (depth > MAX_CANVAS_SCAN_DEPTH || budget.remaining <= 0) return null;
+  budget.remaining -= 1;
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+    try {
+      return findCanvasPayload(JSON.parse(trimmed) as unknown, depth + 1, budget);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const hit = findCanvasPayload(entry, depth + 1, budget);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const record = asRecord(value);
+  if (!record) return null;
+  const direct = canvasFromRecord(record);
+  if (direct) return direct;
+
+  const visited = new Set<string>();
+  const preferredKeys = ['result', 'details', 'output', 'data', 'content', 'preview', 'toolResult'];
+  for (const key of preferredKeys) {
+    if (!(key in record)) continue;
+    visited.add(key);
+    const hit = findCanvasPayload(record[key], depth + 1, budget);
+    if (hit) return hit;
+  }
+  for (const [key, child] of Object.entries(record)) {
+    if (visited.has(key) || !child) continue;
+    if (typeof child !== 'object' && typeof child !== 'string') continue;
+    const hit = findCanvasPayload(child, depth + 1, budget);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+/**
+ * Detects a `show_widget` Canvas preview in a tool_result message.
+ *
+ * Shapes reaching this renderer:
+ *  A. Raw show_widget result: { kind: "canvas", view: { id, url }, presentation: {...} }
+ *  B. Gateway history projection: { type: "canvas", preview: { kind: "canvas", url, ... } }
+ *  C. tool_call proxy result: { tool: {...}, result: { details: A, content: [{ text: "A as JSON" }] } }
+ */
+export const parseCanvasWidgetPayload = (message: CoworkMessage): CanvasWidgetPayload | null => {
+  const raw = getToolResultRawText(message);
+  if (!raw.trim()) return null;
+  const parsed = parseCanvasJson(raw);
+  if (parsed) {
+    const hit = findCanvasPayload(parsed, 0, { remaining: MAX_CANVAS_SCAN_NODES });
+    if (hit) return hit;
+  }
+  return findCanvasPayload(raw, 0, { remaining: MAX_CANVAS_SCAN_NODES });
+};
+
+/**
+ * 引擎的 `[embed ...]` 短代码：官方 Control UI 在渲染助手正文前会把它抽出来，
+ * 换成内联 Canvas 卡片（`openclaw/src/chat/canvas-render.ts` 的 extractCanvasShortcodes）。
+ *
+ * 2026-11-11 实测：模型按引擎 system prompt 在正文里写了
+ * `[embed ref="cv_1a43…" title="用户登录流程图" height="520" /]`，而客户端没实现这套
+ * 解析，于是原始标记直接以文本露出来，卡片还从 tool_result 那条路径又渲染了一张、
+ * 位置落在整轮最上面 —— 既重复又和文字脱节。
+ *
+ * 这里按引擎同一套语义处理：识别自闭合与成对两种写法、跳过代码围栏里的示例、
+ * `ref` 折算成文档 URL、`height` 折算成卡片高度、`target` 不是 assistant_message 的忽略。
+ * 解析结果按位置切段，卡片就渲染在标记那一行的位置上。
+ */
+export type AssistantContentSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'canvas'; payload: CanvasWidgetPayload };
+
+const CANVAS_EMBED_BLOCK_RE = /\[embed\s+([^\]]*?[^\]/]|)\]([\s\S]*?)\[\/embed\]/gi;
+// 2026-11-18（会话 ee1131d2）：模型把三处 embed 都写成 HTML 风格的 `[embed ref="…" />`
+// （漏了 `]`），旧正则只认 `/]`，标记原文露在正文里，卡片也全部退回 tool_result 路径、
+// 堆在正文上方。结尾 `/]`、`/>]`、`/>` 都按自闭合识别。
+const CANVAS_EMBED_SELF_CLOSING_RE = /\[embed\s+([^\]]*?)\/(?:>?\]|>)/gi;
+// 2026-11-23 实测：模型把结尾写成 `height="520" /"]`（`/` 后多一个引号），上面的正则
+// 要求 `/` 紧跟 `]`，匹配不上，标记原文露在正文里。属性本来就由 parseCanvasEmbedAttributes
+// 单独按 key="value" 抽取，结尾的杂字符不影响，所以兜底：同一行内 `[embed` 到第一个 `]`
+// 都当自闭合标记。与成对写法的开标签同起点时，排序稳定、成对写法先入列表会胜出。
+const CANVAS_EMBED_LENIENT_RE = /\[embed\s+([^\]\n]*)\]/gi;
+
+// 2026-11-19 实测：模型把 embed 写成 `[embed ref=“cv_…” title=“…” height=“340” /]`
+// （中文输入习惯带出的弯引号），旧正则只认 ASCII `"`/`'`，ref 解析不出 → 标记原文露在
+// 正文里、卡片退回 tool_result 路径堆到正文上方。弯引号 / 全角引号统一按 ASCII 处理。
+const normalizeEmbedQuotes = (raw: string): string => raw
+  .replace(/[“”„‟″＂]/g, '"')
+  .replace(/[‘’‚‛′＇]/g, "'");
+
+const parseCanvasEmbedAttributes = (input: string): Record<string, string> => {
+  const attributes: Record<string, string> = {};
+  const raw = normalizeEmbedQuotes(input);
+  const re = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw))) {
+    const key = match[1]?.trim().toLowerCase();
+    const value = (match[2] ?? match[3] ?? '').trim();
+    if (key && value) {
+      attributes[key] = value;
+    }
+  }
+  return attributes;
+};
+
+const canvasPayloadFromEmbedAttributes = (
+  attributes: Record<string, string>,
+): CanvasWidgetPayload | null => {
+  const target = attributes.target?.trim().toLowerCase();
+  if (target && target !== 'assistant_message') return null;
+  const ref = attributes.ref?.trim();
+  const directUrl = attributes.url ? normalizeCanvasDocumentUrl(attributes.url) : null;
+  const url = directUrl
+    ?? (ref
+      ? normalizeCanvasDocumentUrl(`${CANVAS_DOCUMENT_PATH_PREFIX}${encodeURIComponent(ref)}/index.html`)
+      : null);
+  if (!url) return null;
+  const height = attributes.height && Number.isFinite(Number(attributes.height))
+    ? Number(attributes.height)
+    : undefined;
+  return {
+    url,
+    ...(ref ? { viewId: ref } : {}),
+    ...(attributes.title?.trim() ? { title: attributes.title.trim() } : {}),
+    ...(height ? { preferredHeight: height } : {}),
+  };
+};
+
+/** 代码围栏区间：围栏里的 `[embed ...]` 是示例，必须原样保留成文字。 */
+const fencedCodeSpans = (text: string): Array<[number, number]> => {
+  const spans: Array<[number, number]> = [];
+  const re = /^[ \t]*(`{3,}|~{3,})[^\n]*$/gm;
+  let open: { start: number; marker: string } | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    const marker = match[1][0];
+    if (!open) {
+      open = { start: match.index, marker };
+      continue;
+    }
+    if (marker !== open.marker) continue;
+    spans.push([open.start, match.index + match[0].length]);
+    open = null;
+  }
+  if (open) spans.push([open.start, text.length]);
+  return spans;
+};
+
+/**
+ * 把助手正文按 `[embed ...]` 切成「文字 / 卡片」序列。没有可识别标记时原样返回一段文字。
+ */
+export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantContentSegment[] => {
+  const raw = content ?? '';
+  if (!raw.toLowerCase().includes('[embed')) return [{ kind: 'text', text: raw }];
+  const fences = fencedCodeSpans(raw);
+  const isFenced = (index: number) => fences.some(([start, end]) => index >= start && index < end);
+
+  const matches: Array<{ start: number; end: number; payload: CanvasWidgetPayload }> = [];
+  for (const re of [CANVAS_EMBED_BLOCK_RE, CANVAS_EMBED_SELF_CLOSING_RE, CANVAS_EMBED_LENIENT_RE]) {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw))) {
+      const matched = match[0];
+      if (!matched) {
+        re.lastIndex += 1;
+        continue;
+      }
+      const start = match.index ?? 0;
+      if (isFenced(start)) continue;
+      const payload = canvasPayloadFromEmbedAttributes(parseCanvasEmbedAttributes(match[1] ?? ''));
+      if (!payload) continue;
+      matches.push({ start, end: start + matched.length, payload });
+    }
+  }
+  if (matches.length === 0) return [{ kind: 'text', text: raw }];
+
+  matches.sort((left, right) => left.start - right.start);
+  const segments: AssistantContentSegment[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    if (match.start < cursor) continue;
+    const before = raw.slice(cursor, match.start).replace(/^\s+|\s+$/g, '');
+    if (before) segments.push({ kind: 'text', text: before });
+    segments.push({ kind: 'canvas', payload: match.payload });
+    cursor = match.end;
+  }
+  const rest = raw.slice(cursor).replace(/^\s+|\s+$/g, '');
+  if (rest) segments.push({ kind: 'text', text: rest });
+  return segments;
+};
+
+/** 卡片去重键：同一 Canvas 文档的 viewId 稳定，url 兜底。 */
+export const canvasPayloadKey = (payload: CanvasWidgetPayload): string => payload.viewId || payload.url;
+
+/** 本轮一次 show_widget 产出的卡片，以及模型可能拿来当 ref 的别名（调用参数里的 name/title）。 */
+export interface CanvasWidgetSource {
+  payload: CanvasWidgetPayload;
+  aliases: string[];
+}
+
+const CANVAS_ALIAS_KEYS = ['name', 'title', 'widget_name', 'widgetName'];
+const CANVAS_ARG_CONTAINER_KEYS = ['args', 'arguments', 'params', 'input'];
+
+/**
+ * 读出 show_widget 调用参数里的 name/title。工具可能经 `tool_call` 代理调用，
+ * 真实参数包在 `args` 里，所以内外两层都看。
+ */
+export const getCanvasWidgetAliases = (toolInput: unknown): string[] => {
+  const aliases = new Set<string>();
+  const collect = (record: Record<string, unknown> | null) => {
+    for (const key of CANVAS_ALIAS_KEYS) {
+      const value = readString(record, key);
+      if (value) aliases.add(value);
+    }
+  };
+  const root = asRecord(toolInput);
+  collect(root);
+  for (const key of CANVAS_ARG_CONTAINER_KEYS) {
+    const nested = root?.[key];
+    collect(asRecord(typeof nested === 'string' ? parseCanvasJson(nested) : nested));
+  }
+  return [...aliases];
+};
+
+const CANVAS_DOC_ID_RE = /^cv_[0-9a-z]+$/i;
+
+/**
+ * 把正文 `[embed ...]` 解析成真正可加载的卡片。
+ *
+ * 2026-11-12 实测：模型在 show_widget 还没返回时就写了 `[embed ref="login_flow" /]`，
+ * ref 用的是它自己传的 `name`，不是工具返回的 `view.id`；拿到结果后又写了一次
+ * `[embed ref="cv_f59b…" /]`。客户端按 ref 直接拼 URL，第一张 404，第二张正常 ——
+ * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title / 卡片标题」把 ref
+ * 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
+ * 避免露出 404 卡片。
+ */
+export const resolveCanvasEmbedPayload = (
+  embed: CanvasWidgetPayload,
+  sources: CanvasWidgetSource[],
+): CanvasWidgetPayload | null => {
+  const merge = (source: CanvasWidgetSource): CanvasWidgetPayload => ({
+    ...source.payload,
+    ...(embed.title ? { title: embed.title } : {}),
+    ...(embed.preferredHeight ? { preferredHeight: embed.preferredHeight } : {}),
+  });
+  const byUrl = sources.find((source) => source.payload.url === embed.url);
+  if (byUrl) return merge(byUrl);
+  const ref = embed.viewId;
+  if (!ref) return embed;
+  const byId = sources.find((source) => source.payload.viewId === ref);
+  if (byId) return merge(byId);
+  // 同名重画时取最近一次。
+  const byAlias = [...sources].reverse().find((source) => (
+    source.aliases.includes(ref) || source.payload.title === ref
+  ));
+  if (byAlias) return merge(byAlias);
+  if (CANVAS_DOC_ID_RE.test(ref)) return embed;
+  if (embed.title) {
+    const byTitle = [...sources].reverse().find((source) => (
+      source.payload.title === embed.title || source.aliases.includes(embed.title!)
+    ));
+    if (byTitle) return merge(byTitle);
+  }
+  return null;
+};
+
+/** 只保留文字：用于搜索、复制、列表摘要这类不需要卡片的位置。 */
+export const stripCanvasEmbedMarkers = (content: string): string => {
+  const raw = content ?? '';
+  if (!raw.toLowerCase().includes('[embed')) return raw;
+  return splitAssistantContentByCanvasEmbeds(raw)
+    .filter((segment): segment is { kind: 'text'; text: string } => segment.kind === 'text')
+    .map((segment) => segment.text)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 };
 
 export const getToolResultDisplay = (message: CoworkMessage): string => {
@@ -1695,7 +2173,7 @@ const stripMediaFileLinksForDisplay = (value: string): string =>
     .trimEnd();
 
 export const getAssistantMessageDisplayText = (content: string): string =>
-  stripMediaDisplayTokens(stripMediaFileLinksForDisplay(content));
+  stripCanvasEmbedMarkers(stripMediaDisplayTokens(stripMediaFileLinksForDisplay(content)));
 
 const extractLocalVideoPathsFromText = (content: string): string[] => {
   const paths: string[] = [];
@@ -2111,6 +2589,31 @@ export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
     || item.message.metadata?.isCommentary === true
   );
 };
+
+/**
+ * 被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验不过时同一轮会重画，
+ * 旧正文 + 旧卡片原先留在正文区，界面成了「思考→卡片和结果→思考→卡片和结果」。
+ *
+ * 2026-11-17（会话 9d8bbe22）：曾把它收进可折叠过程区，结果展开后旧总结夹在
+ * 「深度思考」之间、且与最终总结几乎同文，用户读成「思考过程里出现了总结」。
+ * 作废总结对用户零价值 —— 渲染层直接不显示（库里保留，排查可查），它 embed 的
+ * 旧卡片同样不渲染。
+ */
+export const isSupersededAssistantMessage = (message: CoworkMessage): boolean => (
+  message.type === 'assistant' && message.metadata?.supersededByRecovery === true
+);
+
+/**
+ * 对话流里整条不渲染的项：空思考块（只剩一行没正文的「深度思考」，还会把前后
+ * 两段工具调用切成两组）与被自愈重驱作废的旧总结（见 isSupersededAssistantMessage）。
+ */
+export const isHiddenTurnItem = (item: ConsolidatedItem): boolean => (
+  item.type === 'assistant'
+  && (
+    (item.message.metadata?.isThinking === true && !hasText(item.message.content))
+    || isSupersededAssistantMessage(item.message)
+  )
+);
 
 type ActivityPhaseKind = 'analysis' | 'creation' | 'validation' | 'delivery' | 'subtask' | 'other';
 
@@ -2576,11 +3079,19 @@ export const getActivityGroupStatusIcon = (items: ConsolidatedItem[]): string | 
 
 export type ActivityStepDisplay = { name: string; summary: string | null };
 
-/** Compact one-line row label for a tool step; file tools show just the basename. */
+/**
+ * Compact one-line row label for a tool step; file tools show just the
+ * basename, and a described shell call reads as its summary alone（抄自上游
+ * LobsterAI：模型给了 description 就只显说明，不带工具名）.
+ */
 export const getToolStepDisplay = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): ActivityStepDisplay => {
+  const commandDescription = getShellCommandDescription(rawToolName, toolInput);
+  if (commandDescription) {
+    return { name: commandDescription, summary: null };
+  }
   const name = getToolDisplayName(rawToolName);
   let summary = getToolInputSummary(rawToolName, toolInput);
   if (summary) {
@@ -2589,6 +3100,9 @@ export const getToolStepDisplay = (
       summary = getFileBasename(summary);
     }
     summary = truncatePreview(summary.split('\n')[0].trim(), 96);
+    // 展开态步骤行同一条口径：抠出来的如果不剩名字（只剩「（」这类残片），
+    // 干脆不挂摘要，别把半截符号当文件名显示。
+    summary = normalizeTargetName(summary);
   }
   return { name, summary: summary ?? null };
 };
@@ -2637,15 +3151,18 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
     if (normalized === 'sessionsspawn') {
       return i18nService.t('coworkActivityLiveSpawnSubagent');
     }
-    const { summary } = getToolStepDisplay(toolName, item.group.toolUse.metadata?.toolInput);
+    const toolInput = item.group.toolUse.metadata?.toolInput;
+    // shell 步骤永远不在这里点名裸命令；命令本体在详情里（抄自上游 LobsterAI）。
+    if (isBashLikeToolName(toolName)) {
+      return getShellCommandDescription(toolName, toolInput)
+        ?? i18nService.t('coworkActivityLiveCommandGeneric');
+    }
+    const { summary } = getToolStepDisplay(toolName, toolInput);
     const verb = (templateKey: string, genericKey: string): string => (
       summary
         ? i18nService.t(templateKey).replace('{target}', summary)
         : i18nService.t(genericKey)
     );
-    if (isBashLikeToolName(toolName)) {
-      return verb('coworkActivityLiveCommand', 'coworkActivityLiveCommandGeneric');
-    }
     if (READ_TOOL_NAMES.has(normalized)) {
       return verb('coworkActivityLiveRead', 'coworkActivityLiveReadGeneric');
     }
@@ -2659,4 +3176,308 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
   }
   const { name, summary } = getActivityStepDisplay(item);
   return summary ? `${name} ${summary}` : name;
+};
+
+// ── Live activity helpers（抄自上游 LobsterAI，供步骤行/live 窗口/实时 diff 用）──
+
+const PLAN_TOOL_NAMES = new Set(['progresscard', 'updateplan', 'todowrite']);
+
+export const isPlanToolName = (toolName: string | undefined): boolean => (
+  toolName !== undefined && PLAN_TOOL_NAMES.has(normalizeToolName(toolName))
+);
+
+const PROCESS_OUTPUT_ACTIONS = new Set(['poll', 'log', 'list']);
+
+/**
+ * 只读后台命令输出的 `process` 调用（poll/log/list）：在等一条已上屏的命令，
+ * 不算新步骤。抄自上游 LobsterAI isProcessOutputCheck。
+ */
+export const isProcessOutputCheck = (group: ToolGroupItem): boolean => {
+  const rawName = group.toolUse.metadata?.toolName;
+  if (typeof rawName !== 'string' || normalizeToolName(rawName) !== 'process') return false;
+  const action = getToolInputString(group.toolUse.metadata?.toolInput ?? {}, ['action']);
+  return action !== null && PROCESS_OUTPUT_ACTIONS.has(action.trim().toLowerCase());
+};
+
+export const isToolGroupSettled = (group: ToolGroupItem): boolean => {
+  const meta = group.toolResult?.metadata;
+  if (!group.toolResult) return false;
+  return !(meta?.isStreaming && !meta?.isFinal);
+};
+
+/**
+ * 参数还在流式生成中的工具调用（引擎 phase: input_delta）的实时
+ * +N/-N 行数计数。只在 isGenerating 期间有意义；匹配的 start 事件
+ * 到来后占位退役。抄自上游 LobsterAI getLiveEditDiff。
+ */
+export const getLiveEditDiff = (message: CoworkMessage): { added: number; removed: number } | null => {
+  if (!message.metadata?.isGenerating) return null;
+  const diff = message.metadata.liveEditDiff;
+  if (!diff || typeof diff.added !== 'number' || typeof diff.removed !== 'number') return null;
+  return { added: diff.added, removed: diff.removed };
+};
+
+export type ActivityLiveDetail =
+  | { kind: 'reasoning'; text: string }
+  | { kind: 'output'; text: string };
+
+const ACTIVITY_LIVE_DETAIL_MAX_CHARS = 220;
+
+const getTextTail = (value: string, maxChars: number): string => {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= maxChars ? collapsed : `…${collapsed.slice(-maxChars)}`;
+};
+
+const getLastNonEmptyLine = (value: string): string => {
+  const lines = value.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (line) return line;
+  }
+  return '';
+};
+
+/**
+ * 活动行头下方那行弱化文案：正在跑的步骤眼下在干什么——流式思考的尾部，
+ * 或命令刚打印的最后一行。它让一段跑里最长的两个静默段屏幕仍在动。
+ * 头部文案已经说清的返回 null。抄自上游 LobsterAI getActivityLiveDetail。
+ */
+export const getActivityLiveDetail = (item: ConsolidatedItem): ActivityLiveDetail | null => {
+  if (item.type === 'assistant') {
+    if (!item.message.metadata?.isThinking) return null;
+    const text = getTextTail(item.message.content, ACTIVITY_LIVE_DETAIL_MAX_CHARS);
+    return text ? { kind: 'reasoning', text } : null;
+  }
+  if (item.type !== 'tool_group' || !item.group.toolResult) return null;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  if (!isBashLikeToolName(typeof rawName === 'string' ? rawName : undefined)) return null;
+  const line = getLastNonEmptyLine(normalizeToolResultText(getToolResultRawText(item.group.toolResult)));
+  return line ? { kind: 'output', text: truncatePreview(line, ACTIVITY_LIVE_DETAIL_MAX_CHARS) } : null;
+};
+
+/**
+ * 一个工作项是否还带着自己的运行态：没有结果或结果还在流的工具步骤、
+ * 进行中的媒体生成，或仍在流式的 assistant 消息。
+ * 抄自上游 LobsterAI isActivityItemLive。
+ */
+export const isActivityItemLive = (item: ConsolidatedItem): boolean => {
+  if (item.type === 'tool_group') {
+    return !isToolGroupSettled(item.group)
+      || isMediaGenerateRunning(item.group)
+      || isMediaStatusPollRunning(item.group);
+  }
+  if (item.type === 'media_polling_group') {
+    return !item.group.isComplete;
+  }
+  return item.type === 'assistant' && Boolean(item.message.metadata?.isStreaming);
+};
+
+/**
+ * 一条还在流式的思考/回复的身份与长度标识，其余为 null。文本每增长一次
+ * 它就变一次，卡顿计时器以它为键测模型多久没再写。
+ * 抄自上游 LobsterAI getStreamingTextSignature。
+ */
+export const getStreamingTextSignature = (item: ConsolidatedItem | null): string | null => {
+  if (!item || item.type !== 'assistant' || !item.message.metadata?.isStreaming) return null;
+  return `${item.message.id}:${item.message.content.length}`;
+};
+
+/**
+ * 参数流式期间上屏、但工具从未开始的文件步骤：run 在生成中途停了，
+ * 什么都没写。turn 不再运行后它没有可展示的东西。
+ * 抄自上游 LobsterAI isAbandonedToolPlaceholder。
+ */
+export const isAbandonedToolPlaceholder = (item: AssistantTurnItem): boolean => (
+  item.type === 'tool_group'
+  && item.group.toolUse.metadata?.isGenerating === true
+  && !item.group.toolResult
+);
+
+/**
+ * 只在运行期间有意义的工作项：一条思考、一次对后台命令输出的等待、
+ * 一次进度卡更新。settle 后它们离开运行中 turn 的窗口（后续步骤从它们
+ * 接着算），完整列表里仍保留。抄自上游 LobsterAI isTransientActivityItem。
+ */
+export const isTransientActivityItem = (item: ConsolidatedItem): boolean => {
+  if (item.type === 'assistant') return item.message.metadata?.isThinking === true;
+  if (item.type !== 'tool_group') return false;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  return isPlanToolName(typeof rawName === 'string' ? rawName : undefined)
+    || isProcessOutputCheck(item.group);
+};
+
+/** 运行中的 turn 在屏幕上保留的最新步骤数。抄自上游 LobsterAI。 */
+export const ACTIVITY_LIVE_WINDOW_STEPS = 5;
+
+export type LiveActivityWindow = {
+  /** 窗口之前的全部，折在一行「更早的步骤」后面。 */
+  earlier: ActivityChunkEntry[];
+  /** 那行折走的步骤数（不含思考与等待）。 */
+  earlierStepCount: number;
+  /** 最新的步骤，尾部项是 transient 时也保留。 */
+  recent: ActivityChunkEntry[];
+};
+
+/**
+ * 运行中 turn 的尾段显示什么：最新几步各占一行，更早的折进一行，
+ * 长 run 不再无限增长。settle 的 transient 项掉出窗口；尾部项永远
+ * 留着，所以「agent 眼下在干什么」那行永不消失。
+ * 抄自上游 LobsterAI getLiveActivityWindow。
+ */
+export const getLiveActivityWindow = (
+  entries: ActivityChunkEntry[],
+  maxSteps: number = ACTIVITY_LIVE_WINDOW_STEPS,
+): LiveActivityWindow => {
+  const steps = entries.filter((entry) => !isTransientActivityItem(entry.item));
+  const earlierStepCount = Math.max(0, steps.length - maxSteps);
+  const recent = steps.slice(earlierStepCount);
+  const lastEntry = entries[entries.length - 1];
+  if (lastEntry && isTransientActivityItem(lastEntry.item)) {
+    recent.push(lastEntry);
+  }
+  const earlier = earlierStepCount > 0 ? entries.slice(0, entries.indexOf(recent[0])) : [];
+  return { earlier, earlierStepCount, recent };
+};
+
+const MCP_TOOL_NAME_SEPARATOR = '__';
+
+/** 是否 MCP 工具名（含 `__` 分隔符）。抄自上游 LobsterAI isMcpToolName。 */
+export const isMcpToolName = (toolName: string | undefined): boolean => (
+  Boolean(toolName?.includes(MCP_TOOL_NAME_SEPARATOR))
+);
+
+/** MCP 工具名的动作半段（读者关心的部分）。抄自上游 LobsterAI。 */
+const getMcpToolActionName = (toolName: string): string => (
+  toolName.slice(toolName.lastIndexOf(MCP_TOOL_NAME_SEPARATOR) + MCP_TOOL_NAME_SEPARATOR.length)
+);
+
+const FILE_SEARCH_TOOL_NAMES = new Set(['glob', 'grep', 'find', 'ls', 'search', 'searchfiles', 'filesearch', 'listdir']);
+const WEB_SEARCH_TOOL_NAMES = new Set(['websearch', 'searchweb']);
+const WEB_FETCH_TOOL_NAMES = new Set(['webfetch', 'fetch', 'fetchurl', 'fetchpage']);
+const BROWSER_TOOL_NAMES = new Set(['browser', 'agentbrowser']);
+const MEMORY_TOOL_NAMES = new Set(['memorysearch', 'memoryget']);
+const SUBAGENT_IO_TOOL_NAMES = new Set(['sessionssend', 'sessionsread', 'sessionshistory', 'sessionslist', 'sessionsresume']);
+const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
+const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
+const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage']);
+/** 内置 web 搜索，或 MCP 搜索类工具（如 `tavily__tavily_search`）。 */
+const isWebSearchToolName = (toolName: string | undefined): boolean => {
+  if (!toolName) return false;
+  if (WEB_SEARCH_TOOL_NAMES.has(normalizeToolName(toolName))) return true;
+  return isMcpToolName(toolName) && normalizeToolName(getMcpToolActionName(toolName)).includes('search');
+};
+
+/** 辅助步骤：进度卡/计划更新、后台命令输出轮询——摘要行不数它们。 */
+const isAuxiliaryActivityStep = (item: ConsolidatedItem): boolean => (
+  item.type === 'tool_group' && isTransientActivityItem(item)
+);
+
+/**
+ * 活动流单行步骤的语义类型判定（决定行首图标）。抄自上游 LobsterAI
+ * getActivityStepKind。
+ */
+export const getActivityStepKind = (item: ConsolidatedItem): ActivityStepKind => {
+  if (item.type === 'assistant') return ActivityStepKind.Thinking;
+  if (item.type === 'media_polling_group') return ActivityStepKind.Media;
+  if (item.type !== 'tool_group') return ActivityStepKind.Tool;
+  const rawName = item.group.toolUse.metadata?.toolName;
+  const toolName = typeof rawName === 'string' ? rawName : undefined;
+  const normalized = toolName ? normalizeToolName(toolName) : '';
+  if (isBashLikeToolName(toolName) || normalized === 'process') return ActivityStepKind.Command;
+  if (READ_TOOL_NAMES.has(normalized)) return ActivityStepKind.Read;
+  if (EDIT_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return ActivityStepKind.Edit;
+  if (FILE_SEARCH_TOOL_NAMES.has(normalized) || MEMORY_TOOL_NAMES.has(normalized)) return ActivityStepKind.Search;
+  if (
+    isWebSearchToolName(toolName)
+    || WEB_FETCH_TOOL_NAMES.has(normalized)
+    || BROWSER_TOOL_NAMES.has(normalized)
+  ) {
+    return ActivityStepKind.Web;
+  }
+  if (MEDIA_GENERATE_TOOL_NAMES.has(normalized) || IMAGE_VIEW_TOOL_NAMES.has(normalized)) return ActivityStepKind.Media;
+  if (SUBAGENT_TOOL_NAMES.has(normalized)) return ActivityStepKind.Agent;
+  if (isPlanToolName(toolName)) return ActivityStepKind.Todo;
+  if (isCronToolName(toolName)) return ActivityStepKind.Schedule;
+  return ActivityStepKind.Tool;
+};
+
+/**
+ * 折叠 run 摘要行的图标：其文案领头的类型（命令、读文件、编辑，同
+ * getActivityGroupHeaderLabel 的排序），否则第一个其它工具步骤的类型。
+ * 抄自上游 LobsterAI getActivityGroupStepKind。
+ */
+export const getActivityGroupStepKind = (items: ConsolidatedItem[]): ActivityStepKind => {
+  const workItems = items.filter((item) => !isAuxiliaryActivityStep(item));
+  const kinds = (workItems.some((item) => item.type !== 'assistant') ? workItems : items)
+    .map(getActivityStepKind);
+  const leadKind = [ActivityStepKind.Command, ActivityStepKind.Read, ActivityStepKind.Edit]
+    .find((kind) => kinds.includes(kind));
+  return leadKind ?? kinds.find((kind) => kind !== ActivityStepKind.Thinking) ?? ActivityStepKind.Thinking;
+};
+
+
+const ASK_USER_TOOL_NAMES = new Set(['askuser', 'askuserquestion', 'btw']);
+const MESSAGE_TOOL_NAMES = new Set(['message', 'sendmessage']);
+const FILE_PATH_INPUT_KEYS = ['file_path', 'path', 'filePath', 'target_file', 'targetFile'];
+
+/** skills 目录下的读取是 agent 在研读自己的说明，不是在读用户的文件。 */
+const isSkillInstructionPath = (value: string | null): boolean => (
+  value !== null && /(^|[\/])skills[\/]/i.test(value)
+);
+
+/**
+ * 状态行的短文案：正在跑的步骤眼下在干什么（「正在运行命令」「正在读取
+ * 技能说明」）。与活动行头文案分工——行头已经点名目标，这里只报动作。
+ * 抄自上游 LobsterAI getActivityLiveStatusText。
+ */
+export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
+  if (item.type === 'assistant') {
+    return i18nService.t(item.message.metadata?.isThinking ? 'coworkThinking' : 'coworkActivityStatusReplying');
+  }
+  if (item.type === 'media_polling_group') {
+    return i18nService.t(
+      normalizeToolName(item.group.toolName) === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
+    );
+  }
+  if (item.type !== 'tool_group') {
+    return i18nService.t('coworkActivityStatusTool');
+  }
+  const rawName = item.group.toolUse.metadata?.toolName;
+  const toolName = typeof rawName === 'string' ? rawName : undefined;
+  const normalized = toolName ? normalizeToolName(toolName) : '';
+  if (MEDIA_GENERATE_TOOL_NAMES.has(normalized)) {
+    return i18nService.t(
+      parseMediaStreamingInfo(item.group).taskId
+        ? (normalized === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
+        : 'mediaTaskPreparing',
+    );
+  }
+  const toolInput = item.group.toolUse.metadata?.toolInput;
+  if (item.group.toolUse.metadata?.isGenerating) {
+    return i18nService.t(
+      WRITE_TOOL_NAMES.has(normalized) ? 'coworkActivityStatusWriting' : 'coworkActivityStatusEditing',
+    );
+  }
+  if (isBashLikeToolName(toolName)) return i18nService.t('coworkActivityStatusCommand');
+  if (normalized === 'process') return i18nService.t('coworkActivityStatusCommandOutput');
+  if (READ_TOOL_NAMES.has(normalized)) {
+    const path = toolInput ? getToolInputString(toolInput, FILE_PATH_INPUT_KEYS) : null;
+    return i18nService.t(isSkillInstructionPath(path) ? 'coworkActivityStatusReadingSkill' : 'coworkActivityStatusReading');
+  }
+  if (WRITE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusWriting');
+  if (EDIT_ONLY_TOOL_NAMES.has(normalized) || normalized === 'applypatch') return i18nService.t('coworkActivityStatusEditing');
+  if (FILE_SEARCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSearchingFiles');
+  if (isWebSearchToolName(toolName)) return i18nService.t('coworkActivityStatusSearchingWeb');
+  if (WEB_FETCH_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusFetchingWeb');
+  if (BROWSER_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusBrowser');
+  if (MEMORY_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusMemory');
+  if (isPlanToolName(toolName)) return i18nService.t('coworkActivityStatusTodo');
+  if (ASK_USER_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusAsking');
+  if (isCronToolName(toolName)) return i18nService.t('coworkActivityStatusCron');
+  if (normalized === 'sessionsspawn') return i18nService.t('coworkActivityLiveSpawnSubagent');
+  if (normalized === 'sessionsyield') return i18nService.t('coworkActivityLiveWaitSubagents');
+  if (SUBAGENT_IO_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSubagentIo');
+  if (MESSAGE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusMessaging');
+  if (IMAGE_VIEW_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusViewingImage');
+  return i18nService.t('coworkActivityStatusTool');
 };

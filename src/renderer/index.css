@@ -1336,6 +1336,16 @@ html:where([data-theme="classic-dark"])
   background-color: var(--lobster-scroll-thumb-hover);
 }
 
+/*
+ * 产物预览面板里的视频只用于播放，不要全屏入口（2026-11-23 用户拍板）。
+ * `controlslist="nofullscreen"` 在桌面版 Chromium 上不生效，只能从原生控制条的
+ * 阴影 DOM 里把全屏按钮裁掉；overflow(⋮) 菜单里的「全屏」项也走同一个伪元素，
+ * 一并消失。
+ */
+.artifact-video-preview::-webkit-media-controls-fullscreen-button {
+  display: none !important;
+}
+
 .scrollbar-hidden {
   -ms-overflow-style: none;
   scrollbar-width: none;
@@ -1370,6 +1380,14 @@ html:where([data-theme="classic-light"]):not(.dark)
 
 .agent-sidebar-tree[data-has-pinned='true'] .agent-sidebar-unpinned {
   --sidebar-agent-top: 52px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-position='top'] [data-skin-sidebar-section='my-tasks'] {
+  top: 60px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-position='top'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 86px;
 }
 
 .sidebar-section-heading {

@@ -13,6 +13,7 @@ import {
   BrowserWebSearchProvider,
   defaultBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { MemoryWrite } from '../../shared/memory/constants';
 import { ProviderName } from '../../shared/providers';
 import { DEFAULT_QQ_CONFIG } from '../im/types';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
@@ -765,8 +766,6 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.installs).toBeUndefined();
     expect(config.plugins.entries['runtime-injected-plugin']).toEqual({ enabled: true });
     expect(config.plugins.allow).toContain('runtime-injected-plugin');
-    // createSync 默认 memoryEnabled=false：记忆总开关关闭时槽位写 'none'（见
-    // 「turns memory search and the memory slot off」用例）。
     expect(config.plugins.slots.memory).toBe('none');
     expect(config.gateway.port).toBe(18789);
   });
@@ -809,69 +808,6 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
     expect(config.memory.search.remote).toBeUndefined();
     expect(config.agents.defaults.memorySearch).toBeUndefined();
-  });
-
-  test('turns memory search and the memory slot off when memoryEnabled is false', async () => {
-    const sync = await createSync({
-      getCoworkConfig: () => ({
-        workingDirectory: tmpDir,
-        systemPrompt: '',
-        executionMode: 'local',
-        agentEngine: 'openclaw',
-        memoryEnabled: false,
-        memoryImplicitUpdateEnabled: false,
-        memoryLlmJudgeEnabled: false,
-        memoryGuardLevel: 'balanced',
-        memoryUserMemoriesMaxItems: 100,
-        skipMissedJobs: false,
-        embeddingEnabled: false,
-        embeddingProvider: 'openai',
-        embeddingModel: '',
-        embeddingLocalModelPath: '',
-        embeddingVectorWeight: 0.7,
-        embeddingRemoteBaseUrl: '',
-        embeddingRemoteApiKey: '',
-      }),
-    });
-
-    const result = sync.sync('memory-search-disabled');
-    expect(result.ok).toBe(true);
-
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.memory.search.enabled).toBe(false);
-    // 'none' 是引擎官方的关闭槽位语义（openclaw/src/plugins/slots.ts）。
-    expect(config.plugins.slots.memory).toBe('none');
-  });
-
-  test('keeps memory search and the memory slot on when memoryEnabled is true', async () => {
-    const sync = await createSync({
-      getCoworkConfig: () => ({
-        workingDirectory: tmpDir,
-        systemPrompt: '',
-        executionMode: 'local',
-        agentEngine: 'openclaw',
-        memoryEnabled: true,
-        memoryImplicitUpdateEnabled: false,
-        memoryLlmJudgeEnabled: false,
-        memoryGuardLevel: 'balanced',
-        memoryUserMemoriesMaxItems: 100,
-        skipMissedJobs: false,
-        embeddingEnabled: false,
-        embeddingProvider: 'openai',
-        embeddingModel: '',
-        embeddingLocalModelPath: '',
-        embeddingVectorWeight: 0.7,
-        embeddingRemoteBaseUrl: '',
-        embeddingRemoteApiKey: '',
-      }),
-    });
-
-    const result = sync.sync('memory-search-enabled');
-    expect(result.ok).toBe(true);
-
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.memory.search.enabled).toBe(true);
-    expect(config.plugins.slots.memory).toBe('memory-core');
   });
 
   test('configures OpenClaw chat image attachment limit to 30MB', async () => {
@@ -1502,7 +1438,11 @@ describe('OpenClawConfigSync runtime config output', () => {
         input: ['text'],
       }),
     ]));
-    expect(provider.models).toHaveLength(7);
+    // 2026-11-17：第 8 个是 xjyh-ds-flash（手选专用静态注册，见
+    // AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA 的七道闸提交）；服务端清单 7 个
+    // 之外多出的 manual-only 不影响下方逐项断言——each 只核对已知形态。
+    expect(provider.models).toHaveLength(8);
+    expect(JSON.stringify(provider.models)).toContain('xjyh-ds-flash');
     expect(JSON.stringify(provider.models)).toContain('cacheControlFormat');
     expect(JSON.stringify(provider.models)).not.toContain('supportsLongCacheRetention');
     expect(config.agents.defaults.models).toEqual(expect.objectContaining({
@@ -2503,6 +2443,32 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.allow).toContain('xai');
   });
 
+  test.each([true, false])('syncs memory switch %s without unloading the write protection plugin', async memoryEnabled => {
+    const sync = await createSync({
+      getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled, embeddingEnabled: false }),
+      getMemoryWriteCallbackUrl: () => 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+    });
+    expect(sync.sync('memory-toggle').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.memory.search.enabled).toBe(memoryEnabled);
+    expect(config.plugins.slots.memory).toBe(memoryEnabled ? 'memory-core' : 'none');
+    expect(config.plugins.entries[MemoryWrite.PluginId]).toEqual({ enabled: true, config: {
+      allowWrite: memoryEnabled,
+      callbackUrl: 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+      secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+      requestTimeoutMs: 15_000,
+    } });
+    expect(config.plugins.allow).toContain(MemoryWrite.PluginId);
+  });
+
+  test('does not enable writes before the bridge is ready', async () => {
+    const sync = await createSync({ getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled: true }) });
+    expect(sync.sync('memory-no-bridge').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.plugins.entries[MemoryWrite.PluginId].config.allowWrite).toBe(false);
+    expect(config.plugins.entries[MemoryWrite.PluginId].enabled).toBe(true);
+  });
+
   test('keeps memory-core selected and explicitly disables dreaming when dreaming is off', async () => {
     fs.writeFileSync(configPath, JSON.stringify({
       plugins: {
@@ -2529,7 +2495,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
@@ -2543,10 +2509,8 @@ describe('OpenClawConfigSync runtime config output', () => {
     const result = sync.sync('dreaming-disabled-cleanup');
     expect(result.ok).toBe(true);
 
-    // 记忆总开关关闭：槽位写 'none'，但 memory-core 条目本身（dreaming 配置）
-    // 仍保留，重新打开开关时无需再等一次 dreaming 写入。
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.plugins.slots.memory).toBe('none');
+    expect(config.plugins.slots.memory).toBe('memory-core');
     expect(config.plugins.allow).toContain('memory-core');
     expect(config.plugins.entries['memory-core']).toEqual({
       enabled: true,
@@ -2568,7 +2532,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
@@ -2583,7 +2547,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(result.ok).toBe(true);
 
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.plugins.slots.memory).toBe('none');
+    expect(config.plugins.slots.memory).toBe('memory-core');
     expect(config.plugins.allow).toContain('memory-core');
     expect(config.plugins.entries['memory-core']).toEqual({
       enabled: true,
@@ -3948,40 +3912,6 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.tools.web.search).toEqual({ enabled: true });
     expect(config.plugins.allow).not.toContain('nextwork-web-search');
     expect(config.plugins.entries['nextwork-web-search']).toBeUndefined();
-  });
-
-  test('declares the memory_write bridge plugin once its callback URL is ready', async () => {
-    const callbackUrl = 'http://127.0.0.1:3210/memory/write';
-    const sync = await createSync({
-      getMemoryWriteCallbackUrl: () => callbackUrl,
-    });
-
-    expect(sync.sync('memory-write-bridge-ready').ok).toBe(true);
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    // plugins.allow 是严格白名单：不列进去插件根本不会加载。
-    expect(config.plugins.allow).toContain('memory-write');
-    expect(config.plugins.entries['memory-write']).toEqual({
-      enabled: true,
-      config: {
-        callbackUrl,
-        secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
-        requestTimeoutMs: 30_000,
-      },
-    });
-  });
-
-  test('keeps memory-write disabled instead of pointing at a dead callback URL', async () => {
-    const sync = await createSync({
-      getMemoryWriteCallbackUrl: () => null,
-    });
-
-    expect(sync.sync('memory-write-bridge-not-ready').ok).toBe(true);
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    // 条目仍然存在但显式 enabled=false：留一个 enabled=true 却没有 URL 的
-    // 空配置会让插件在启动时静默不注册工具，用户只会看到「工具莫名其妙
-    // 不出现」。显式 false 让状态可解释。
-    expect(config.plugins.entries['memory-write']).toEqual({ enabled: false });
-    expect(config.plugins.allow).toContain('memory-write');
   });
 
   test('enables DuckDuckGo only when it is explicitly selected', async () => {

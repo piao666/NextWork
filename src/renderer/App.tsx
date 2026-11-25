@@ -69,6 +69,7 @@ import { authService } from './services/auth';
 import { commandDispatcherService } from './services/commandDispatcher';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
+import { beginEmployeeMarketTiming } from './services/employeeMarketPerformance';
 import { type EmployeeProtocolOpenRequest, employeeProtocolService } from './services/employeeProtocol';
 import { i18nService } from './services/i18n';
 import {
@@ -773,8 +774,9 @@ const initPassRunningRef = useRef(false);
   }, [handleShowMcp, handleShowSkills]);
 
 const handleShowAgents = useCallback(() => {
+    if (mainView !== 'agents') beginEmployeeMarketTiming();
     setMainView('agents');
-  }, []);
+  }, [mainView]);
 
   // 进化工坊（技能自进化）：跟「数字分身」「我的文件」同级的主视图，不是浮层弹窗
   // （设计稿 23/26 都是铺满内容区的独立界面，左侧边栏一直可见）。

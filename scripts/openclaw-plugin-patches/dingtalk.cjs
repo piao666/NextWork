@@ -413,6 +413,30 @@ function findDingtalkDistRuntimeBundles(pluginDir) {
     .map(entry => path.join(distDir, entry.name));
 }
 
+/**
+ * dist chunk 里带 sendTextToDingTalk 定义体的文件（当前是 messaging-*.mjs；
+ * runtime-*.mjs 只 import 该符号不含定义体）。按内容探测而非文件名，构建
+ * hash 变化时依然命中；无定义体的 chunk 由 patch 函数内锚点缺失自动跳过。
+ */
+function findDingtalkDistMessagingBundles(pluginDir) {
+  const distDir = path.join(pluginDir, 'dist');
+  if (!fs.existsSync(distDir)) {
+    return [];
+  }
+
+  return fs
+    .readdirSync(distDir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.mjs'))
+    .map(entry => path.join(distDir, entry.name))
+    .filter(filePath => {
+      try {
+        return fs.readFileSync(filePath, 'utf8').includes('function sendTextToDingTalk');
+      } catch {
+        return false;
+      }
+    });
+}
+
 function patchDingtalkOutboundErrorPropagation(channelPath, label, log) {
   if (!fs.existsSync(channelPath)) {
     return;
@@ -605,6 +629,138 @@ function patchDingtalkChunker(channelPath, label, log) {
   src = src.replace(pattern, `${replacement}${eol}${match[2]}chunkerMode: "markdown",`);
   fs.writeFileSync(channelPath, src);
   log(`Patched ${label}: chunker hard-splits lines longer than the limit (BUG-002)`);
+}
+
+/**
+ * 2026-11-13：钉钉 cron 投递「一张连续卡片被拆成多段消息」。
+ *
+ * 症状：每日英语学习类日报产出 >2000 字符后，收件人收到多张分段卡片而非一张连续卡片。
+ *
+ * 根因：channel.ts outbound 的 `textChunkLimit: 2000` 是按钉钉普通消息 API
+ * （batchSend）的口径设的，但 sendTextToDingTalk 默认 useAICard=true——引擎侧
+ * chunker 在 sendText 之前就把产出拆成 ≤2000 的多块，每块各建一张 AI Card。
+ * 交互路径的流式 AI Card 从不拆条（final 整段 accumulatedText 直接入一张卡），
+ * AI Card 本身能承载远超 2000 的 markdown，2000 对它过于保守。
+ *
+ * 修复（Patch A）：chunk limit 提到 20000——典型 cron 产出整块入一张卡；
+ * 超过 20000 的极端产出仍分段（多卡优于任何超限风险）。AI Card 失败降级
+ * 普通消息时的 2000 硬切由 Patch B（patchDingtalkProactiveFallbackChunk）兜住。
+ * 打在 src/channel.ts 与 dist/runtime-*.mjs 双份（与 chunker patch 同分发链）。
+ */
+function patchDingtalkOutboundChunkLimit(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_outbound_chunk_limit_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} chunk-limit patch already applied, skipping`);
+    return;
+  }
+
+  // src 形态 `textChunkLimit: 2000,`（4 空格缩进）；dist 形态 `textChunkLimit: 2e3,`（tab 缩进）。
+  // channel.ts 全文唯一；dist 里 schema 段是 `textChunkLimit: z$1.number()...` 不会撞上。
+  const pattern = /([ \t]*)textChunkLimit: (2000|2e3),/;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: textChunkLimit pattern not found, skipping chunk-limit patch`);
+    return;
+  }
+
+  const value = match[2] === '2e3' ? '2e4' : '20000';
+  src = src.replace(pattern, `${match[1]}textChunkLimit: ${value}, /* ${patchMarker} */`);
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound textChunkLimit 2000 -> ${value} (single-card AI Card delivery)`);
+}
+
+/**
+ * 2026-11-13（Patch B，配 patchDingtalkOutboundChunkLimit）：AI Card 失败降级
+ * 普通消息时按 2000 硬切重发。
+ *
+ * chunk limit 提到 20000 之后，`sendTextToDingTalk → sendProactive` 若 AI Card
+ * 创建失败，默认 fallbackToNormal=true 会把整段 ≤20000 的内容灌进 batchSend
+ * 普通消息 API——超限会被截断或拒收（BUG-002 同口径）。修复：内容 >2000 时
+ * 首发送带 fallbackToNormal=false（失败直接返 ok:false，不发超限普通消息、
+ * 不留半截），失败后再按 2000 硬切成 pieces 逐条降级发送；≤2000 的短内容
+ * 行为不变。打在 src/services/messaging.ts 与含 sendTextToDingTalk 定义体的
+ * dist chunk（messaging-*.mjs；runtime-*.mjs 只 import，无定义体不会命中）。
+ */
+function patchDingtalkProactiveFallbackChunk(messagingPath, label, log) {
+  if (!fs.existsSync(messagingPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(messagingPath, 'utf8');
+  const patchMarker = 'dingtalk_proactive_fallback_chunk_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} proactive fallback chunk patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点：sendTextToDingTalk 尾部的 return sendProactive(...)。
+  // src（4 空格缩进、replyToId 带尾逗号）与 dist（tab 缩进、无尾逗号）两形态；
+  // 尾逗号用 `,?` 自适应。sendMediaToDingTalk 的文本部分是 `await` 赋值形态，
+  // 不会撞上这个锚点。
+  const pattern = /([ \t]*)return sendProactive\(config, targetParam, text, \{\r?\n([ \t]*)msgType: "text",\r?\n[ \t]*replyToId,?\r?\n[ \t]*\}\);/;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: sendTextToDingTalk return pattern not found, skipping fallback chunk patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const isDist = match[2].includes('\t');
+  const bodyIndent = isDist ? `${indent}\t` : `${indent}  `;
+  const replacement = [
+    `${indent}const firstSend = /* ${patchMarker} */ await sendProactive(config, targetParam, text, {`,
+    `${bodyIndent}msgType: "text",`,
+    `${bodyIndent}replyToId,`,
+    `${bodyIndent}fallbackToNormal: text.length <= 2000,`,
+    `${indent}});`,
+    `${indent}if (firstSend.ok || text.length <= 2000) {`,
+    `${bodyIndent}return firstSend;`,
+    `${indent}}`,
+    `${indent}// AI Card 失败（fallbackToNormal=false 直接返 ok:false）：按 2000 硬切降级重发，`,
+    `${indent}// 避免 batchSend 普通消息超限被截断/拒收（BUG-002 同口径）。`,
+    `${indent}const pieces = [];`,
+    `${indent}let current = "";`,
+    `${indent}for (const line of text.split("\\n")) {`,
+    `${bodyIndent}if (line.length > 2000) {`,
+    `${bodyIndent}  if (current) pieces.push(current);`,
+    `${bodyIndent}  current = "";`,
+    `${bodyIndent}  for (let i = 0; i < line.length; i += 2000) {`,
+    `${bodyIndent}    pieces.push(line.slice(i, i + 2000));`,
+    `${bodyIndent}  }`,
+    `${bodyIndent}  continue;`,
+    `${bodyIndent}}`,
+    `${bodyIndent}const candidate = current + (current ? "\\n" : "") + line;`,
+    `${bodyIndent}if (candidate.length <= 2000) {`,
+    `${bodyIndent}  current = candidate;`,
+    `${bodyIndent}} else {`,
+    `${bodyIndent}  if (current) pieces.push(current);`,
+    `${bodyIndent}  current = line;`,
+    `${bodyIndent}}`,
+    `${indent}}`,
+    `${indent}if (current) pieces.push(current);`,
+    `${indent}let lastResult = firstSend;`,
+    `${indent}for (const piece of pieces) {`,
+    `${bodyIndent}const pieceResult = await sendProactive(config, targetParam, piece, {`,
+    `${bodyIndent}  msgType: "text",`,
+    `${bodyIndent}  replyToId,`,
+    `${bodyIndent}});`,
+    `${bodyIndent}lastResult = pieceResult;`,
+    `${bodyIndent}if (!pieceResult.ok) {`,
+    `${bodyIndent}  break;`,
+    `${bodyIndent}}`,
+    `${indent}}`,
+    `${indent}return lastResult;`,
+  ].join(eol);
+
+  src = src.replace(pattern, replacement);
+  fs.writeFileSync(messagingPath, src);
+  log(`Patched ${label}: sendTextToDingTalk fallback hard-splits >2000 texts (AI Card single-card + batchSend-safe fallback)`);
 }
 
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
@@ -825,6 +981,34 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     patchDingtalkChunker(
       runtimeBundlePath,
       `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  // 2026-11-13：cron 投递整段入一张 AI Card（chunk limit 2000 -> 20000）
+  patchDingtalkOutboundChunkLimit(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkOutboundChunkLimit(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  // 2026-11-13：AI Card 失败降级普通消息时按 2000 硬切重发（配上面的 chunk limit patch）
+  patchDingtalkProactiveFallbackChunk(
+    path.join(pluginDir, 'src', 'services', 'messaging.ts'),
+    'dingtalk-connector/src/services/messaging.ts',
+    log
+  );
+  for (const messagingBundlePath of findDingtalkDistMessagingBundles(pluginDir)) {
+    patchDingtalkProactiveFallbackChunk(
+      messagingBundlePath,
+      `dingtalk-connector/dist/${path.basename(messagingBundlePath)}`,
       log
     );
   }

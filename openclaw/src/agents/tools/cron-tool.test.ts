@@ -123,7 +123,7 @@ describe("cron tool", () => {
   }
 
   it("keeps the minimum one-shot call contract in the compact tool description", () => {
-    const description = createTestCronTool().description.replace(/s+/g, " ").trim().slice(0, 180);
+    const description = createTestCronTool().description.replace(/\s+/g, " ").trim().slice(0, 180);
 
     expect(description).toContain("Required top-level action");
     expect(description).toContain('action:"add"');

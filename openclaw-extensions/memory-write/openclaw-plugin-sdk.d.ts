@@ -1,5 +1,14 @@
 // Type declarations for openclaw/plugin-sdk
 declare module 'openclaw/plugin-sdk' {
+  export interface OpenClawPluginToolContext {
+    config?: unknown;
+    runtimeConfig?: unknown;
+    getRuntimeConfig?: () => unknown;
+    workspaceDir?: string;
+    agentId?: string;
+    sessionKey?: string;
+  }
+
   export interface OpenClawPluginApi {
     pluginConfig: unknown;
     /** 启动时快照；长期存活的工具应优先用 runtime.config.current()。 */
@@ -28,4 +37,3 @@ declare module 'openclaw/plugin-sdk/agent-scope-runtime' {
   }): { defaultAgentId: string; sessionAgentId: string };
   export function resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
 }
-

@@ -88,6 +88,7 @@ import {
   selectPanelWidth,
   setPanelWidth,
   setPreviewTabContentView,
+  updateArtifactFilePath,
   updateLocalServiceProjectMetadata,
 } from '@/store/slices/artifactSlice';
 import {
@@ -4721,6 +4722,11 @@ await handleHtmlShareResult(result);
                     artifact={selectedArtifact}
                     sessionArtifacts={artifacts}
                     selectedTextContext={selectedTextContext}
+                    onFileRelocated={filePath => dispatch(updateArtifactFilePath({
+                      sessionId: selectedArtifact.sessionId,
+                      artifactId: selectedArtifact.id,
+                      filePath,
+                    }))}
                   />
                 ) : (
                   <CodeRenderer artifact={selectedArtifact} />

@@ -91,6 +91,8 @@ import {
   formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
+  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
+  MINUTES_PER_DAY,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
@@ -98,6 +100,7 @@ import {
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
+import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
 import Toast from '../common/Toast';
@@ -106,6 +109,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
+import WorkshopDebugPanel from './WorkshopDebugPanel';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
@@ -463,15 +467,25 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  *
- * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
- * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。当年
- * 落盘的分钟级小数值由 coworkStore 读回时归一到 1 天（见 parseSkillWorkshopScanIntervalDays），
- * 不会再到这里显示成「1分钟」。
+ * 【2026-10-31】加 1/5/10 分钟的**调试档位**（需求方：「3，5，10 分钟的测试扫描时间，
+ * 用来测长时间技能开启关闭的功能」，随后追改「把 3 分钟改成 1 分钟，我着急要」）。
+ * 它们与天档共存于同一下拉，落的是**同一个字段**，
+ * 只是值是小数天（1 分钟 = 1/1440 ≈ 0.000694 天）。引擎侧为此把该字段从「整数天」
+ * 放宽成「0-30 的任意数」，并把「不足一天 = 关闭」的判定统一改成「只有 0 = 关闭」。
+ * 分钟档是**一次性调试功能**，将来删的时候把 `SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS`
+ * 这一段从数组里摘掉即可（引擎侧的放宽**不用回滚**，天档行为一个字没变）。
  */
-const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> = [
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boolean }> = [
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => ({
+    days: minutes / MINUTES_PER_DAY,
+    // 分钟档单独标「(调试)」：它是一次性测试档位，将来连调试条一起删。
+    label: `${minutes}分钟(调试)`,
+    debug: true,
+  })),
   ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
     days,
     label: `${days}天`,
+    debug: false,
   })),
 ];
 
@@ -671,7 +685,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         return cached ?? [];
       }
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
-      const next = dedupeProposals(response.data.proposals);
+      // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进工坊——展示层隐藏名单与
+      // 技能中心/技能弹层同一套（isHiddenCSkill），存量提案（引擎侧不知道客户端
+      // 隐藏口径）在渲染层统一滤掉。用户处理不到它们 = 等同不存在。
+      const next = dedupeProposals(response.data.proposals).filter(
+        (entry) => !isHiddenCSkill(entry.skillKey, entry.skillName, entry.skillName),
+      );
       // 【2026-11-07】空结果不回写快照，也不抹掉屏幕上已有的列表（详见 canReplaceListCache）。
       if (!allowEmpty && !canReplaceListCache(cached, next)) {
         console.warn('[WorkshopView] list came back empty while a non-empty snapshot exists (ignored):', cached?.length);
@@ -795,9 +814,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setActiveTab('pending');
     setBoardIndex(0);
     void loadList().then((next) => {
-      // 待处理默认落在第一条待处理上，没有待处理就停在第一条。
-      const firstPending = next.findIndex((p) => p.status === 'pending');
-      setBoardIndex(firstPending >= 0 ? firstPending : 0);
+      // 归位到**第一条待处理**：`boardIndex` 的消费端（boardCurrent / ProposalBoard 的
+      // currentIndex）全部按 `pendingProposals`（**过滤后**）取值，0 就是第一条待处理。
+      // ⚠️ 【2026-11-18 修「重进工坊自动跳到第二个技能」】旧写法在全量列表 `next` 上
+      //    `findIndex(p => p.status === 'pending')`，算出来的是**全量索引**：列表头部
+      //    排着刚被采纳/拒绝的提案（updatedAt 最新、非 pending）时它会偏移，挂载归位
+      //    就落到 `pendingProposals[1]`（第二个待处理）—— 头上有几条非 pending 偏几格。
+      //    没有待处理时 boardCurrent 本来就是 null（boardIndex 是几都不影响显示），
+      //    所以直接归零即可，不需要在全量列表上找位置。
+      setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
     void loadHistory();
@@ -1358,6 +1383,63 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       advance,
       'info',
     );
+
+  /**
+   * 【2026-11-18 自进化 S4】回退上一版：磁盘恢复到活跃链版本 apply 之前的内容。
+   *
+   * 提示策略沿用 `runWriteAction` 的两条硬规矩做一处**有依据的偏离**：
+   * - 成功 →「已回退到上一版！」（点下去就弹那一套这里没有——回退是已应用态的
+   *   低频操作，直接报结果比预弹更诚实）；
+   * - skipped → **要弹**（info）。这不是引擎故障，是算法定下的安全闸（超 30 天
+   *   月窗口 / 无快照 / 无链），用户点下去没有效果时必须知道为什么——与「失败
+   *   一条都不弹」的规矩不冲突：那条针对引擎报错（自有 main-*.log 留痕），这条
+   *   是产品语义的正常分支。reason 原文是英文机器串（如 "active version is older
+   *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
+   *   一句兜底（真因留日志）。
+   */
+  const handleRollback = (entry: SkillProposalManifestEntry) => {
+    if (busy) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        const detail = await ensureDetail(entry.id);
+        const revisionHash = detail?.revisionHash;
+        if (!revisionHash) {
+          logProposalFailure('rollback:missing-revision-hash', {
+            error: `no revisionHash for ${entry.id}`,
+          });
+          return;
+        }
+        const response = await window.electron.skillWorkshop.rollback({
+          proposalId: entry.id,
+          expectedRevisionHash: revisionHash,
+        });
+        if (!response?.success) {
+          logProposalFailure('rollback', response);
+          return;
+        }
+        const outcome = response.data;
+        if (outcome?.status === 'ok') {
+          notify('已回退到上一版！', 'success');
+        } else {
+          const reason = outcome?.reason ?? '';
+          const copy = reason.includes('30-day')
+            ? '距上次应用已超过 30 天，无法回退'
+            : reason.includes('no rollback chain')
+              ? '该技能还没有可回退的历史版本'
+              : reason.includes('no content snapshot')
+                ? '上一版本没有保存快照，无法回退'
+                : reason.includes('missing')
+                  ? '技能文件不存在，无法回退'
+                  : '当前版本无法回退';
+          notify(copy, 'info', 3000);
+        }
+        await refreshAfterMutation(entry.id);
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
 
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
@@ -2056,6 +2138,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           </div>
         </header>
 
+        {/* 【2026-10-31】调试条：直接摊开三类时间的**原始参数值**（扫描周期 / 上次关闭 /
+            上次扫描）。需求方原话：「要能直接看到这块的参数数据」「普通用户要能看到，
+            这反正是调试测试功能，回头咱还会删除的」。⇒ **不加任何门槛、不折叠**。
+            删除方式与全部口径见 WorkshopDebugPanel.tsx 文件头。
+            放在 header 之后、内容区之前：它属于「页面级参数」而不是某个 tab 的内容。 */}
+        <WorkshopDebugPanel
+          scanIntervalDays={evolutionPeriodDays}
+          autonomousEnabled={autonomousOn}
+          lastDisabledAt={settings?.lastDisabledAt ?? ''}
+          lastScanAt={history?.lastScanAt}
+          hasScanned={Boolean(history?.hasScanned)}
+        />
+
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
             现在由各块自己管（大卡的列容器、底部缩略条的 `px-6`），两层叠起来会变成 48px，
@@ -2366,6 +2461,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
                   onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
                 />
               )
             ) : activeTab === 'pending' ? (
@@ -2400,6 +2496,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
               />
             )}
           </div>

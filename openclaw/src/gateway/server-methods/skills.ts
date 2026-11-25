@@ -17,6 +17,8 @@ import {
   validateSkillsProposalInspectParams,
   validateSkillsProposalRequestRevisionParams,
   validateSkillsProposalReviseParams,
+  validateSkillsProposalRollbackParams,
+  validateSkillsProposalMergeMarketParams,
   validateSkillsProposalsListParams,
   validateSkillsProposalUpdateParams,
   validateSkillsSearchParams,
@@ -57,6 +59,18 @@ import {
 } from "../../skills/workshop/curator.js";
 import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
 import {
+  rollbackSkillVersion,
+} from "../../skills/workshop/rollback-chain.js";
+import {
+  mergeMarketSkillVersion,
+  revisePendingProposalAfterMerge,
+} from "../../skills/workshop/market-merge.js";
+import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
+import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
+import { isEncryptedSkillFileSync } from "../../skills/loading/skill-crypto.js";
+import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
+import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
+import {
   applySkillProposal,
   evaluateSkillProposal,
   inspectSkillProposal,
@@ -69,6 +83,7 @@ import {
   reviseSkillProposal,
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
+import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
 import type { SkillProposalReadResult, SkillProposalRecord } from "../../skills/workshop/types.js";
 import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
 import { skillsUploadHandlers } from "./skills-upload.js";
@@ -633,6 +648,153 @@ export const skillsHandlers: GatewayRequestHandlers = {
           correlationId: parsedParams.correlationId,
           reason: parsedParams.reason,
         }).then(projectGatewaySkillProposalRecord),
+    });
+  },
+  "skills.proposals.rollback": async ({ params, respond, context }) => {
+    await runSkillsProposalWorkspaceHandler({
+      method: "skills.proposals.rollback",
+      rawParams: params,
+      respond,
+      context,
+      validate: validateSkillsProposalRollbackParams,
+      run: async (parsedParams, resolved) => {
+        // 1118（自进化 S4）：多级版本回退的网关入口。proposal 只用来定位目标
+        // 技能（target.skillFile/skillDir）+ 校验操作者的乐观锁视图；真正回退
+        // 到哪一版由 rollback 链的活跃条目决定（rollbackSkillVersion 内部）。
+        const proposal = await inspectSkillProposal(parsedParams.proposalId, {
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+        });
+        if (!proposal) {
+          respond(
+            false,
+            undefined,
+            errorShape(
+              ErrorCodes.INVALID_REQUEST,
+              `Skill proposal not found: ${parsedParams.proposalId}`,
+            ),
+          );
+          return SKILL_PROPOSAL_RESPONSE_HANDLED;
+        }
+        assertExpectedRevisionHash(proposal.revisionHash, parsedParams.expectedRevisionHash);
+        const workshopConfig = resolveSkillWorkshopConfig(resolved.cfg);
+        const outcome = await rollbackSkillVersion({
+          workspaceDir: resolved.workspaceDir,
+          targetSkillFile: proposal.record.target.skillFile,
+          proposal: proposal.record,
+          symlinkPolicy: {
+            allowWrites: workshopConfig.allowSymlinkTargetWrites,
+            allowedTargetRealPaths: workshopConfig.allowSymlinkTargetWrites
+              ? resolveAllowedSkillSymlinkTargetRealPaths(resolved.cfg)
+              : [],
+          },
+        });
+        return {
+          status: outcome.status,
+          ...(outcome.status === "skipped" ? { reason: outcome.reason } : {}),
+          ...(outcome.status === "ok" ? { restoredSequence: outcome.restoredSequence } : {}),
+          targetSkillFile: proposal.record.target.skillFile,
+        };
+      },
+    });
+  },
+  "skills.proposals.mergeMarket": async ({ params, respond, context }) => {
+    await runSkillsProposalWorkspaceHandler({
+      method: "skills.proposals.mergeMarket",
+      rawParams: params,
+      respond,
+      context,
+      validate: validateSkillsProposalMergeMarketParams,
+      run: async (parsedParams, resolved) => {
+        // 1118（自进化 S5）：市场更新融合。客户端已把市场包下下来、抽出市场版
+        // SKILL.md 全文传进来；本地版本由网关自己从 workspace 磁盘读（权威源，
+        // 客户端传的话可能读的是 skills 根目录那份而非 workspace 生效那份）。
+        const status = buildWorkspaceSkillStatus(resolved.workspaceDir, {
+          config: resolved.cfg,
+          agentId: resolved.agentId,
+        });
+        const targetSkill = resolveSkillStatusEntry(status.skills, parsedParams.skillKey);
+        if (!targetSkill) {
+          return {
+            status: "error" as const,
+            error: `Skill not found in workspace: ${parsedParams.skillKey}`,
+          };
+        }
+        // 1119（加密分支合并对齐）：加密技能不做市场融合——磁盘是 OCENC1 密文，
+        // readWorkspaceSkillFile 读出的密文喂给融合模型等于废 run；且融合后走
+        // propose+apply 写盘会撞加密写守卫（host-file-write encrypted guard）。
+        // 与工坊三道闸（加密分支 98de72b23）同一口径，返回 error 由客户端弹提示。
+        if (isEncryptedSkillFileSync(targetSkill.filePath)) {
+          return {
+            status: "error" as const,
+            error: `Skill is encrypted and cannot participate in market merge: ${parsedParams.skillKey}`,
+          };
+        }
+        const localContent = await readWorkspaceSkillFile(targetSkill.filePath);
+        if (localContent === null) {
+          return {
+            status: "error" as const,
+            error: `Skill file is missing: ${targetSkill.filePath}`,
+          };
+        }
+        const outcome = await mergeMarketSkillVersion({
+          agentId: resolved.agentId,
+          config: resolved.cfg,
+          localContent,
+          marketContent: parsedParams.marketContent,
+          skillKey: parsedParams.skillKey,
+          workspaceDir: resolved.workspaceDir,
+        });
+        if (outcome.status === "error") {
+          return { status: "error" as const, error: outcome.error };
+        }
+        // 1118（算法口径答复 Q1）：融合结果作为**基线**落盘——走标准提案链路
+        // （proposeUpdateSkill → applySkillProposal），而不是直接写文件：
+        //  - apply 内部自动追加回退链 seq 记录（previousContent = 融合前磁盘内容，
+        //    即算法说的「市场原始版本快照」最底线可回退）；
+        //  - applied 右移计数窗口 ⇒ 后续进化从融合基线起重新数（「把这个作为
+        //    基线」的语义）；
+        //  - 状态机/事件/安全扫描全套复用，客户端随后走原 upgrade 路径装的
+        //    也是同一份融合内容（prepare 前磁盘已是融合版，提案 target 哈希一致）。
+        // 注意顺序：先 propose+apply（写盘），再 revise pending 提案——revise 的
+        // 基线是「融合后磁盘」，先写盘才对得上。
+        // expectedCurrentContentHash 绑定的是 propose 时磁盘现状（= localContent，
+        // 融合前内容），防「融合 run 期间磁盘被别的路径改了」的竞态。
+        const baselineProposal = await proposeUpdateSkill({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          skillName: parsedParams.skillKey,
+          content: outcome.mergedContent,
+          description: "marketplace-merge: 市场版本与本地改进的融合基线",
+          createdBy: "skill-workshop",
+          ...(localContent
+            ? { expectedCurrentContentHash: hashSkillProposalContent(localContent) }
+            : {}),
+          config: resolved.cfg,
+        });
+        await applySkillProposal({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          config: resolved.cfg,
+          proposalId: baselineProposal.record.id,
+          expectedRevisionHash: baselineProposal.revisionHash,
+          eventActor: { type: "gateway" },
+          reason: "marketplace merge baseline",
+        });
+        // 融合基线已落盘 → revise pending 提案到新基线（失败不影响主结果，
+        // market-merge 内部已降级 warn）。
+        const revisedProposalId = await revisePendingProposalAfterMerge({
+          agentId: resolved.agentId,
+          workspaceDir: resolved.workspaceDir,
+          skillKey: parsedParams.skillKey,
+          mergedContent: outcome.mergedContent,
+        });
+        return {
+          status: "ok" as const,
+          mergedContent: outcome.mergedContent,
+          ...(revisedProposalId ? { revisedProposalId } : {}),
+        };
+      },
     });
   },
   "skills.proposals.quarantine": async ({ params, respond, context }) => {
