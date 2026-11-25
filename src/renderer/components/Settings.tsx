@@ -70,7 +70,7 @@ import PluginsSettings, { type PluginsSettingsHandle } from './plugins/PluginsSe
 import AboutVersionRow from './settings/AboutVersionRow';
 import AccountSecuritySettings from './settings/AccountSecuritySettings';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
-import KnowledgeBaseSettings from './settings/KnowledgeBaseSettings';
+import KnowledgeBaseSettings, { type KnowledgeBaseSettingsHandle } from './settings/KnowledgeBaseSettings';
 import {
   buildOpenAICompatibleChatCompletionsUrl,
   buildOpenAIConnectionTestRequestBody,
@@ -923,6 +923,8 @@ const Settings: React.FC<SettingsProps> = ({
 
   // Plugin settings handle (deferred save)
   const pluginsSettingsRef = useRef<PluginsSettingsHandle>(null);
+  // Knowledge base settings handle (deferred save)：与插件页一致，取消丢弃草稿、保存才落盘。
+  const knowledgeBaseSettingsRef = useRef<KnowledgeBaseSettingsHandle>(null);
 
   // Add state for active provider
   const [activeProvider, setActiveProvider] = useState<ProviderType>(getDefaultActiveProvider());
@@ -2715,6 +2717,18 @@ const Settings: React.FC<SettingsProps> = ({
         }
       }
 
+      // 天问知识库开关：同样是「草稿 → 保存」——开关只改本地草稿，这里才真正写盘；
+      // 点「取消」走 onClose() 卸载本页、草稿丢弃，不会误保存。
+      if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current) {
+        const pendingChanges = knowledgeBaseSettingsRef.current.getPendingChanges();
+        if (pendingChanges) {
+          // 写前重读：避免用挂载时的旧快照整份覆盖（例如期间写入了 apiKey/kbId）。
+          const stored = (await window.electron?.tianwen?.getConfig()) ?? {};
+          await window.electron?.tianwen?.configure({ ...stored, ...pendingChanges });
+          knowledgeBaseSettingsRef.current.resetDirty();
+        }
+      }
+
       didSaveRef.current = true;
       // 1111 报障：保存成功后弹窗直接关闭、无任何反馈（钉钉开关 →「待保存」黄条 →
       // 点保存后尤其无感）。这里在关闭前发全局 toast；Toast 渲染在 App 层
@@ -2773,14 +2787,20 @@ const Settings: React.FC<SettingsProps> = ({
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => doTabChange(tab))) {
       return;
     }
+    if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current?.guardLeave(() => doTabChange(tab))) {
+      return;
+    }
     doTabChange(tab);
   }, [activeTab, doTabChange, isBackingUpOpenClawData, isRestoringOpenClawData]);
 
-  // Guarded close: check plugin dirty state before closing
+  // Guarded close: check plugin/knowledge-base dirty state before closing
   const guardedClose = useCallback(() => {
     if (accountSecuritySubmittingRef.current) return;
     if (isBackingUpOpenClawData || isRestoringOpenClawData) return;
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => onClose())) {
+      return;
+    }
+    if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current?.guardLeave(() => onClose())) {
       return;
     }
     onClose();
@@ -4720,7 +4740,7 @@ const Settings: React.FC<SettingsProps> = ({
         );
 
       case 'knowledgeBase':
-        return <KnowledgeBaseSettings />;
+        return <KnowledgeBaseSettings handleRef={knowledgeBaseSettingsRef} />;
 
       case 'about':
         return (
