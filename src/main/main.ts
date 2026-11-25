@@ -7365,7 +7365,8 @@ if (!gotTheLock) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
     }
-    // 主界面已画出：此时再恢复知识审计的待跑批次，避免大文档同步解析抢占启动绘制。
+    // 主界面已画出：此时再恢复知识审计的待跑批次，避免启动期批次推进（任务状态写库、
+    // 启动对账）与首帧抢主线程。（文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
     startKnowledgeAuditResume();
   });
 
@@ -12421,15 +12422,16 @@ if (!gotTheLock) {
   });
   // 重启恢复的墙钟预算：超预算即停，剩余批次保持可恢复状态，留给下次启动继续。
   const KNOWLEDGE_AUDIT_RESUME_BUDGET_MS = 10_000;
-  // 重启恢复（§12.2）的一次性触发：解析大文档是同步 CPU，若在 initApp 里与
-  // createWindow() 并发，会把主进程事件循环占满、窗口还没画完就黑屏。因此推迟到
-  // 窗口首帧（window:renderer-first-paint）之后，并由兜底定时器保证 renderer 永不
-  // 首帧时也能恢复。一次性守卫保证候选触发点幂等。
+  // 重启恢复（§12.2）的一次性触发：恢复批次会在主进程上推进任务状态、做启动对账；
+  // 若在 initApp 里与 createWindow() 并发，会拖慢首帧。因此推迟到窗口首帧
+  // （window:renderer-first-paint）之后，并由兜底定时器保证 renderer 永不首帧时也能
+  // 恢复。一次性守卫保证候选触发点幂等。
+  // （文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
   //
   // 已知限制（有意为之，不打算在本机制里解决）：
-  // 1. setImmediate 只在批次之间让出事件循环；单个超大批次仍会在首帧之后阻塞主线程。
-  //    一个病态电子表格的真正缓解是 officeFormatParsers.ts 的两遍探测（同工作树的
-  //    Plan A），不在本机制。
+  // 1. setImmediate 只在批次之间让出事件循环；单个超大批次的哈希 / 落库仍会在首帧之后
+  //    占用主线程。病态电子表格的解析本身已由子进程 + officeFormatParsers.ts 的两遍探测
+  //    兜住，不在本机制。
   // 2. 恢复完成前，知识库面板可能短暂显示上一轮遗留的进行中状态（首帧优先于状态新鲜度）。
   //
   // 注意：resumePendingJobs 因预算被截断时，下面的 reconcileExternalCloudBindings()
