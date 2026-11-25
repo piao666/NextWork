@@ -1,5 +1,8 @@
-import { CanvasDataLabelGeometry, CanvasLabelGeometry } from '../../../shared/canvas/constants';
+import { CanvasDataLabelGeometry, CanvasLabelGeometry, CanvasLayoutLimits } from '../../../shared/canvas/constants';
 import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
+import { type AxisScaleIssue, findAxisScaleIssues } from './widgetAxisScale';
+import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
+import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
 
 /**
  * Canvas Widget 几何校验（2026-11-16 新增）。
@@ -21,6 +24,12 @@ import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
  *   4. 带 marker-end 的连线终点没落在任何节点边上（箭头悬空 / 扎进框里，2026-11-20）
  *   5. 文字与文字互相重叠（2026-11-23 柱线组合图「78元」「1.8万单」叠字）
  *   6. 数据折线穿过文字（2026-11-23 同一现场；只认串起 data-x 数据点的折线）
+ *   7. 饼图 / 环形图分段（2026-11-24 会话 d17cc773：path 圆弧手算扇形画坏一段；见 widgetPieGeometry）
+ *   8. 数据点 / 柱顶与所属 y 轴刻度不符（2026-11-25 双轴图折线按另一套比例尺画；见 widgetAxisScale）
+ *   9. 画布过宽 / 文字过小（2026-11-25 会话 cf018a82：viewBox 宽 2800 被缩到卡片宽，字只剩 3–6px）
+ *  10. 不带箭头的连线留了悬空线头（2026-11-25 分层架构总线停在空白处 / 多伸出一截）
+ *  11. 箭头指向空白、孤立节点（2026-11-25「下单到支付」泳道图：箭头停在泳道中间、「超时未付」无连线）
+ *  12. 连线大面积漏画、箭头短到看不见（2026-11-25 会话 7ece4db7 退款图：8 个节点只画了 2 根箭头）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -63,10 +72,20 @@ export interface CanvasGeometryIssue {
     | 'text-tight-gap'
     | 'text-text-overlap'
     | 'data-line-through-text'
+    | 'data-label-detached'
     | 'connector-endpoint-off-node'
+    | 'connector-dangling-end'
+    | 'connector-endpoint-dangling'
+    | 'connector-too-short'
+    | 'connector-self-loop'
+    | 'node-isolated'
     | 'connector-through-node'
     | 'node-overlap'
-    | 'node-outside-container';
+    | 'node-outside-container'
+    | 'viewbox-too-wide'
+    | 'text-too-small'
+    | PieGeometryIssue['kind']
+    | AxisScaleIssue['kind'];
   description: string;
   /**
    * 严重问题：用户一眼能看出来的错（字出画布、字压进节点框、线穿过字）。
@@ -120,8 +139,26 @@ const estimateTextWidth = (text: string, fontSize: number): number => {
   return width;
 };
 
+const readTextAnchor = (attrs: string): SvgTextElement['anchor'] | null =>
+  (/text-anchor\s*[=:]\s*"?(start|middle|end)/.exec(attrs)?.[1] as SvgTextElement['anchor'] | undefined) ?? null;
+
+/** 自身声明的竖向基线：central/middle → true，其他值 → false，没写 → null（继承外层 `<g>`）。 */
+const readCentralBaseline = (attrs: string): boolean | null => {
+  if (!/dominant-baseline\s*[=:]/i.test(attrs)) return null;
+  return hasCentralBaseline(attrs);
+};
+
+/**
+ * 文字排版属性按 SVG 规则从外层 `<g>` 继承（2026-11-25 诊断包 a956a423）：登录流程图把
+ * `text-anchor="middle"` 写在包住全部节点文字的 `<g>` 上，原先只读 `<text>` 自身属性，
+ * 居中文字被当成左对齐算 bbox，「账号密码正确？」被判压住右侧连线（severe），一张合格的
+ * 图因此被几何重驱重画。字号、基线同理。
+ */
 const parseTextElements = (svg: string): SvgTextElement[] => {
   const texts: SvgTextElement[] = [];
+  const inheritedAnchor = buildInheritedGroupValueLookup(svg, readTextAnchor);
+  const inheritedCentral = buildInheritedGroupValueLookup(svg, readCentralBaseline);
+  const inheritedFontSize = buildInheritedGroupValueLookup(svg, readFontSize);
   let match: RegExpExecArray | null;
   SVG_TEXT_RE.lastIndex = 0;
   while ((match = SVG_TEXT_RE.exec(svg))) {
@@ -131,9 +168,10 @@ const parseTextElements = (svg: string): SvgTextElement[] => {
     const x = num(attrs, 'x');
     const y = num(attrs, 'y');
     if (x == null || y == null) continue;
-    const fontSize = readFontSize(attrs) ?? 13;
-    const anchorMatch = /text-anchor\s*[=:]\s*"?(start|middle|end)/.exec(attrs);
-    const anchor = (anchorMatch?.[1] ?? 'start') as SvgTextElement['anchor'];
+    const offset = match.index;
+    const fontSize = readFontSize(attrs) ?? inheritedFontSize(offset) ?? 13;
+    const anchor = readTextAnchor(attrs) ?? inheritedAnchor(offset) ?? 'start';
+    const centralBaseline = readCentralBaseline(attrs) ?? inheritedCentral(offset) ?? false;
     const width = estimateTextWidth(content, fontSize);
     const bboxH = fontSize * 1.1;
     const transform = /\btransform\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]?.trim();
@@ -160,7 +198,7 @@ const parseTextElements = (svg: string): SvgTextElement[] => {
     }
     const bboxX = anchor === 'middle' ? x - width / 2 : anchor === 'end' ? x - width : x;
     // central 基线时 y 是文字竖向中心；默认基线时 y 是基线（字身大部分在上方）。
-    const bboxY = hasCentralBaseline(attrs) ? y - bboxH / 2 : y - fontSize * 0.8;
+    const bboxY = centralBaseline ? y - bboxH / 2 : y - fontSize * 0.8;
     texts.push({
       content,
       x,
@@ -203,38 +241,47 @@ export const readOwnMarker = (attrs: string, markerRe: RegExp = MARKER_ATTR_RE):
 };
 
 /**
- * 某个偏移处是否处在带箭头的 `<g>` 里（就近的 `<g>` 声明优先，`none` 可覆盖外层）。
+ * 某个偏移处从外层 `<g>` 继承到的属性值：就近声明过该属性的 `<g>` 优先，都没声明 → null。
  * 正则级的栈扫描：模型产出的 SVG 嵌套很浅，够用；不做完整 XML 解析。
  */
-export const buildInheritedMarkerLookup = (
+const buildInheritedGroupValueLookup = <T>(
   svg: string,
-  markerRe: RegExp = MARKER_ATTR_RE,
-): ((offset: number) => boolean) => {
-  const events: Array<{ offset: number; open: boolean; marker: boolean | null }> = [];
-  G_TAG_RE.lastIndex = 0;
+  read: (attrs: string) => T | null,
+): ((offset: number) => T | null) => {
+  const events: Array<{ offset: number; open: boolean; value: T | null }> = [];
+  const gTagRe = new RegExp(G_TAG_RE.source, G_TAG_RE.flags);
   let match: RegExpExecArray | null;
-  while ((match = G_TAG_RE.exec(svg))) {
+  while ((match = gTagRe.exec(svg))) {
     const isClose = match[0].startsWith('</');
     const selfClosing = !isClose && /\/\s*>$/.test(match[0]);
     if (selfClosing) continue;
     events.push({
       offset: match.index,
       open: !isClose,
-      marker: isClose ? null : readOwnMarker(match[1] ?? '', markerRe),
+      value: isClose ? null : read(match[1] ?? ''),
     });
   }
   return (offset: number) => {
-    const stack: Array<boolean | null> = [];
+    const stack: Array<T | null> = [];
     for (const event of events) {
       if (event.offset >= offset) break;
-      if (event.open) stack.push(event.marker);
+      if (event.open) stack.push(event.value);
       else stack.pop();
     }
     for (let i = stack.length - 1; i >= 0; i -= 1) {
-      if (stack[i] !== null) return stack[i] === true;
+      if (stack[i] !== null) return stack[i];
     }
-    return false;
+    return null;
   };
+};
+
+/** 某个偏移处是否处在带箭头的 `<g>` 里（就近的 `<g>` 声明优先，`none` 可覆盖外层）。 */
+export const buildInheritedMarkerLookup = (
+  svg: string,
+  markerRe: RegExp = MARKER_ATTR_RE,
+): ((offset: number) => boolean) => {
+  const lookup = buildInheritedGroupValueLookup(svg, attrs => readOwnMarker(attrs, markerRe));
+  return (offset: number) => lookup(offset) ?? false;
 };
 
 const parseLineElements = (svg: string): SvgLineElement[] => {
@@ -257,10 +304,30 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
     lines.push({ x1, y1, x2, y2, hasArrow: resolveArrow(attrs, match.index) });
   }
   // path 里的 M x,y L x,y / H / V 直线段也算线（模型常用 path 画连线）。
-  // 命令字母（L/H/V）夹在坐标之间，正则要把它们吃掉再取末两个数字为终点。
+  // 2026-11-26 会话 94266bd2：原先只取起点和终点连成一条线，回退折线
+  // `M481,184 L481,208 L332,208 L332,74` 被当成斜线 (481,184)→(332,74)，斜穿「支付失败」
+  // 被判压线。能按 M/L/H/V 逐段解析的按真实折线段拆开；带曲线的仍按首尾近似。
   SVG_PATH_LINE_RE.lastIndex = 0;
   while ((match = SVG_PATH_LINE_RE.exec(svg))) {
     const d = match[2] ?? '';
+    const hasArrow = resolveArrow(match[1] ?? '', match.index);
+    // 闭合 path 是形状（菱形 / 多边形节点），不是连线。
+    if (/[Zz]/.test(d)) continue;
+    // 一个 path 里有多段（`M… L… M… L…`）时逐段解析：tracePathPoints 会把后一段的 M 当成 L，
+    // 凭空连出一条图上没有的线。相对 m 起头的后续段定位不了，退回首尾近似。
+    const subpaths = /m/.test(d) ? [d] : d.split(/(?=M)/).filter(part => part.trim());
+    const traced = subpaths.map(tracePathPoints);
+    if (traced.length > 0 && traced.every(points => points != null)) {
+      for (const points of traced) {
+        for (let i = 0; points && i + 1 < points.length; i += 1) {
+          const [x1, y1] = points[i];
+          const [x2, y2] = points[i + 1];
+          if (x1 === x2 && y1 === y2) continue;
+          lines.push({ x1, y1, x2, y2, hasArrow });
+        }
+      }
+      continue;
+    }
     const coords = /M\s*(-?[\d.]+)[,\s]+(-?[\d.]+)([\s,]*[LHVlhv][\s,]*-?[\d.]+[\s,]+-?[\d.]+)+/.exec(d);
     if (!coords) continue;
     const startX = Number.parseFloat(coords[1]);
@@ -273,13 +340,7 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
     if (!Number.isFinite(startX) || !Number.isFinite(startY)
       || !Number.isFinite(endX) || !Number.isFinite(endY)) continue;
     if (startX === endX && startY === endY) continue;
-    lines.push({
-      x1: startX,
-      y1: startY,
-      x2: endX,
-      y2: endY,
-      hasArrow: resolveArrow(match[1] ?? '', match.index),
-    });
+    lines.push({ x1: startX, y1: startY, x2: endX, y2: endY, hasArrow });
   }
   return lines;
 };
@@ -439,6 +500,17 @@ const parseArrowEndpoints = (svg: string): ArrowEndpoint[] => parseArrowConnecto
   .map(toEndpoint)
   .filter((endpoint): endpoint is ArrowEndpoint => endpoint != null);
 
+/** 四个顶点正好是外接框四边中点（±2px）的菱形。 */
+const isDiamond = (points: Array<[number, number]>): boolean => {
+  if (points.length !== 4) return false;
+  const xs = points.map(([px]) => px);
+  const ys = points.map(([, py]) => py);
+  const [x1, x2, y1, y2] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const [cx, cy] = [(x1 + x2) / 2, (y1 + y2) / 2];
+  return ([[cx, y1], [x2, cy], [cx, y2], [x1, cy]] as Array<[number, number]>)
+    .every(([mx, my]) => points.some(([px, py]) => Math.abs(px - mx) <= 2 && Math.abs(py - my) <= 2));
+};
+
 export const parseShapes = (svg: string): Shape[] => {
   const shapes: Shape[] = parseRectElements(svg).map(rect => ({ kind: 'rect' as const, ...rect }));
   let match: RegExpExecArray | null;
@@ -447,6 +519,20 @@ export const parseShapes = (svg: string): Shape[] => {
     const raw = /\bpoints="([^"]*)"/.exec(match[1] ?? '')?.[1];
     const points = raw ? parsePointList(raw) : [];
     if (points.length >= 3) shapes.push({ kind: 'polygon', points });
+  }
+  // 菱形常写成闭合 path（`M614,92 L670,124 L614,156 L558,124 Z`）。2026-11-26 会话 94266bd2：
+  // 只认 <polygon> 时，终点贴边 / 布局 / 连通性检查都看不见这种菱形，箭头从菱形顶点画到
+  // 菱形中心、判定节点没有出边全部漏报。只收菱形（四个顶点在外接框
+  // 四边中点）：漏斗图的梯形层也是闭合 path，它的引出线本来就停在旁注文字前，算成节点会误报悬空。
+  const closedPathRe = /<path\b[^>]*\bd="([^"]*[Zz][^"]*)"/gi;
+  while ((match = closedPathRe.exec(svg))) {
+    const points = tracePathPoints(match[1]);
+    // tracePathPoints 遇 Z 会把首点再推一次：去掉闭合重复点。
+    const vertices = points && points.length >= 2
+      && points[0][0] === points[points.length - 1][0] && points[0][1] === points[points.length - 1][1]
+      ? points.slice(0, -1)
+      : points;
+    if (vertices && isDiamond(vertices)) shapes.push({ kind: 'polygon', points: vertices });
   }
   const circleRe = /<circle\b([^>]*)\/?>/gi;
   while ((match = circleRe.exec(svg))) {
@@ -583,50 +669,7 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
   if (/<(?:g|rect|line|path|polyline|polygon|circle)\b[^>]*\btransform\s*=/i.test(body)) return [];
   const connectors = parseArrowConnectors(body);
   if (connectors.length < 2) return [];
-
-  const anchors: Array<[number, number]> = [];
-  for (const match of body.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/gi)) {
-    const x = layoutNum(match[1] ?? '', 'x');
-    const y = layoutNum(match[1] ?? '', 'y');
-    if (x != null && y != null && (match[2] ?? '').trim()) anchors.push([x, y]);
-  }
-
-  const boxes: LayoutBox[] = [];
-  const seen = new Set<string>();
-  const addBox = (box: LayoutBox) => {
-    const key = `${box.x},${box.y},${box.w},${box.h}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    boxes.push(box);
-  };
-  for (const match of body.matchAll(/<rect\b([^>]*)\/?>/gi)) {
-    const attrs = match[1] ?? '';
-    const x = layoutNum(attrs, 'x');
-    const y = layoutNum(attrs, 'y');
-    const w = layoutNum(attrs, 'width');
-    const h = layoutNum(attrs, 'height');
-    if (x == null || y == null || w == null || h == null || w <= 0 || h <= 0) continue;
-    const invisible = /\bfill\s*=\s*"none"/i.test(attrs) && /\bstroke\s*=\s*"none"/i.test(attrs);
-    if (invisible) continue;
-    const rx = layoutNum(attrs, 'rx') ?? layoutNum(attrs, 'ry') ?? 0;
-    addBox({ x, y, w, h, rounded: rx >= 4 });
-  }
-  for (const shape of parseShapes(body)) {
-    if (shape.kind !== 'polygon') continue;
-    const xs = shape.points.map(([px]) => px);
-    const ys = shape.points.map(([, py]) => py);
-    const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
-    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true });
-  }
-
-  const containers = boxes.filter(outer => boxes.some(inner => inner !== outer
-    && inner.w * inner.h < outer.w * outer.h * 0.9 && boxContainsLoose(outer, inner)));
-  const isTableRow = (box: LayoutBox) => boxes.some(other => other !== box
-    && Math.abs(other.w - box.w) < 1 && Math.abs(other.x - box.x) < 1
-    && (Math.abs(other.y - (box.y + box.h)) <= 2 || Math.abs(box.y - (other.y + other.h)) <= 2));
-  const nodes = boxes.filter(box => box.rounded && !containers.includes(box)
-    && box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H && !isTableRow(box)
-    && anchors.some(([ax, ay]) => pointInBox(ax, ay, box)));
+  const { containers, nodes } = collectLayoutNodes(body);
   if (nodes.length < 3) return [];
 
   const issues: CanvasGeometryIssue[] = [];
@@ -700,6 +743,540 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
       });
       break;
     }
+  }
+  return issues;
+};
+
+/**
+ * 结构图里的「节点」与「容器」识别（findLayoutIssues 与 findFlowConnectivityIssues 共用）：
+ *  - 节点 = 圆角矩形（rx ≥ 4）或多边形外接框，≥ 40×24，框内有文字，不是容器，
+ *    不是表格行（同 x 同宽、上下紧贴），不是透明点击热区（fill/stroke 都是 none）；
+ *  - 容器 = 包住了另一个框的框（泳道背景、层带、分组外框）；
+ *  - 坐标完全相同的重复框只算一个（模型常叠一个透明框做热区）。
+ */
+const collectLayoutNodes = (body: string): { containers: LayoutBox[]; nodes: LayoutBox[] } => {
+  const anchors: Array<[number, number]> = [];
+  for (const match of body.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/gi)) {
+    const x = layoutNum(match[1] ?? '', 'x');
+    const y = layoutNum(match[1] ?? '', 'y');
+    if (x != null && y != null && (match[2] ?? '').trim()) anchors.push([x, y]);
+  }
+
+  const boxes: LayoutBox[] = [];
+  const seen = new Set<string>();
+  const addBox = (box: LayoutBox) => {
+    const key = `${box.x},${box.y},${box.w},${box.h}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    boxes.push(box);
+  };
+  for (const match of body.matchAll(/<rect\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] ?? '';
+    const x = layoutNum(attrs, 'x');
+    const y = layoutNum(attrs, 'y');
+    const w = layoutNum(attrs, 'width');
+    const h = layoutNum(attrs, 'height');
+    if (x == null || y == null || w == null || h == null || w <= 0 || h <= 0) continue;
+    const invisible = /\bfill\s*=\s*"none"/i.test(attrs) && /\bstroke\s*=\s*"none"/i.test(attrs);
+    if (invisible) continue;
+    const rx = layoutNum(attrs, 'rx') ?? layoutNum(attrs, 'ry') ?? 0;
+    addBox({ x, y, w, h, rounded: rx >= 4 });
+  }
+  for (const shape of parseShapes(body)) {
+    if (shape.kind !== 'polygon') continue;
+    const xs = shape.points.map(([px]) => px);
+    const ys = shape.points.map(([, py]) => py);
+    const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true });
+  }
+
+  const containers = boxes.filter(outer => boxes.some(inner => inner !== outer
+    && inner.w * inner.h < outer.w * outer.h * 0.9 && boxContainsLoose(outer, inner)));
+  const isTableRow = (box: LayoutBox) => boxes.some(other => other !== box
+    && Math.abs(other.w - box.w) < 1 && Math.abs(other.x - box.x) < 1
+    && (Math.abs(other.y - (box.y + box.h)) <= 2 || Math.abs(box.y - (other.y + other.h)) <= 2));
+  const nodes = boxes.filter(box => box.rounded && !containers.includes(box)
+    && box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H && !isTableRow(box)
+    && anchors.some(([ax, ay]) => pointInBox(ax, ay, box)));
+  return { containers, nodes };
+};
+
+/** 线头落在节点边 / 另一段线上的容差（px）。 */
+const DANGLING_ATTACH_TOLERANCE_PX = 2;
+
+/** 所有直线段连线（line / 只含 M/L/H/V 的 path / polyline），标出是否带终点箭头；闭合 path 是形状，跳过。 */
+const parseWires = (body: string): Array<{ points: Array<[number, number]>; arrow: boolean }> => {
+  const inheritsEndArrow = buildInheritedMarkerLookup(body, MARKER_END_ATTR_RE);
+  const wires: Array<{ points: Array<[number, number]>; arrow: boolean }> = [];
+  for (const match of body.matchAll(/<(line|path|polyline)\b([^>]*)\/?>/gi)) {
+    const tag = match[1].toLowerCase();
+    const attrs = match[2] ?? '';
+    let points: Array<[number, number]> | null = null;
+    if (tag === 'line') {
+      const x1 = num(attrs, 'x1');
+      const y1 = num(attrs, 'y1');
+      const x2 = num(attrs, 'x2');
+      const y2 = num(attrs, 'y2');
+      if (x1 != null && y1 != null && x2 != null && y2 != null) points = [[x1, y1], [x2, y2]];
+    } else if (tag === 'path') {
+      const d = /\bd="([^"]*)"/.exec(attrs)?.[1];
+      if (d) points = tracePathPoints(d);
+    } else {
+      const raw = /\bpoints="([^"]*)"/.exec(attrs)?.[1];
+      if (raw) points = parsePointList(raw);
+    }
+    if (!points || points.length < 2) continue;
+    const [fx, fy] = points[0];
+    const [lx, ly] = points[points.length - 1];
+    if (fx === lx && fy === ly) continue;
+    const arrow = readOwnMarker(attrs, MARKER_END_ATTR_RE) ?? inheritsEndArrow(match.index ?? 0);
+    wires.push({ points, arrow });
+  }
+  return wires;
+};
+
+/** 射线法：点是否在多边形内。 */
+const pointInPolygon = (px: number, py: number, points: Array<[number, number]>): boolean => {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+    const [xi, yi] = points[i];
+    const [xj, yj] = points[j];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+
+/** 点是否落在框的边上（±tolerance），不含框内部。 */
+const pointOnBoxEdge = (px: number, py: number, box: { x: number; y: number; w: number; h: number }, tolerance: number): boolean =>
+  pointInBox(px, py, box, tolerance) && !pointInBox(px, py, {
+    x: box.x + tolerance, y: box.y + tolerance, w: box.w - tolerance * 2, h: box.h - tolerance * 2,
+  });
+
+/** 孤立节点判定：连线端点离节点框这么近以内算「连到了它」。 */
+const ISOLATED_NODE_ATTACH_PAD_PX = 4;
+/** 孤立节点只查步骤大小的框；更大的是讲解卡片 / 分组说明。 */
+const ISOLATED_NODE_MAX_W = 260;
+const ISOLATED_NODE_MAX_H = 90;
+/**
+ * 带箭头连线总长不到这么多，箭头和线基本看不见（两个节点挤在一起 / 零长度线）。
+ * 取 6：本机 594 张历史图回放，8–10px 的多是相邻节点间只露箭头尖、仍看得出方向，
+ * 不算错；现场退款图那根 4px（还画反了）和零长度线才是真问题。
+ */
+const CONNECTOR_MIN_LENGTH_PX = 6;
+/** 没连线的步骤节点至少这么多、且多于已连线节点，才判「连线大面积漏画」。 */
+const UNWIRED_MAJORITY_MIN_NODES = 2;
+/** 箭头尖离所在形状的边至少这么深，才算「扎在节点内部」（贴边 / 差几像素是终点贴边检查的事）。 */
+const ARROW_BURIED_DEPTH_PX = 8;
+
+/** 节点框里的文字（取第一段），给反馈点名用；没有返回空串。 */
+const nodeLabel = (body: string, node: LayoutBox): string => {
+  for (const match of body.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/gi)) {
+    const x = layoutNum(match[1] ?? '', 'x');
+    const y = layoutNum(match[1] ?? '', 'y');
+    const content = (match[2] ?? '').trim();
+    if (x != null && y != null && content && pointInBox(x, y, node)) return content;
+  }
+  return '';
+};
+
+/**
+ * 流程连通性（2026-11-25「下单到支付完成主流程」泳道图现场）：
+ *   - **箭头指向空白**：「等待支付」往下的箭头 (339.5,540)→(339.5,600) 终点在泳道背景中间，
+ *     离任何节点都 > 16px。原「终点贴边」检查只报 ≤16px 的差一点没接上（再远怕误报数据图
+ *     坐标轴箭头），于是放行；
+ *   - **孤立节点**：「超时未付」没有任何连线，悬在泳道里。
+ * 两种都是用户一眼能看出的错，判 severe。
+ *
+ * 只查结构图：≥ 2 条带箭头连线、≥ 3 个节点（同 findLayoutIssues 的节点口径），数据图整图跳过。
+ * 箭头终点落在任一非容器形状上 / 附近（≤ ENDPOINT_NEAR_MISS_PX，近距离的交给终点贴边检查）、
+ * 容器边上（层带之间的箭头）、或另一段连线上（汇入总线）都不算空白。
+ * 孤立节点只报落在「已连通节点」外接范围内的（范围外的多半是图例、注释卡片）；任何连线端点
+ * 落在容器边上时（分层图层带之间一根箭头、节点本身不连线）整图不查孤立节点。
+ */
+const findFlowConnectivityIssues = (svg: string): CanvasGeometryIssue[] => {
+  if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
+  const body = stripDefinitions(svg);
+  if (/<(?:g|rect|line|path|polyline|polygon|circle)\b[^>]*\btransform\s*=/i.test(body)) return [];
+  const connectors = parseArrowConnectors(body);
+  if (connectors.length < 2) return [];
+  const { containers, nodes } = collectLayoutNodes(body);
+  if (nodes.length < 3) return [];
+  const wires = parseWires(body);
+  const isContainerShape = (shape: Shape): boolean => shape.kind === 'rect'
+    && containers.some(box => box.x === shape.x && box.y === shape.y && box.w === shape.w && box.h === shape.h);
+  // 闭合 path 画的形状（菱形之外还有平行四边形等）都算箭头的落点，否则指向它们的箭头全被当成
+  // 指向空白（历史回放首轮误报的主力）。菱形 parseShapes 已收，重复一份不影响判定。
+  const closedPaths: Shape[] = [];
+  for (const match of body.matchAll(/<path[^>]*d="([^"]*[Zz][^"]*)"/gi)) {
+    const points = tracePathPoints(match[1]);
+    if (points && points.length >= 4) closedPaths.push({ kind: 'polygon', points });
+  }
+  const shapes = [...parseShapes(body), ...closedPaths];
+  // 节点内文字不算「端点标注」：只留不在任何节点框里的文字。
+  const texts = parseTextElements(body).filter(text => !nodes.some(node => pointInBox(text.x, text.y, node)));
+  const nodeShapes = shapes.filter(shape => !isContainerShape(shape));
+  // 落在另一段线附近（≤ ENDPOINT_NEAR_MISS_PX）就算接上：时序图消息箭头常停在生命线前 8px，
+  // 那是「差一点」而不是「指向空白」（历史回放 TCP 三次握手误报）。
+  const onWire = (point: [number, number], self: Array<[number, number]>): boolean => wires.some(wire => wire.points !== self
+    && wire.points.slice(1).some((p, k) => distanceToSegment(point[0], point[1], wire.points[k], p) <= ENDPOINT_NEAR_MISS_PX));
+
+  const issues: CanvasGeometryIssue[] = [];
+
+  // 0. 箭头短到看不见（2026-11-25 会话 7ece4db7：(260,52)→(256,52) 只有 4px，比箭头本身还短）
+  for (const points of connectors) {
+    let length = 0;
+    for (let i = 0; i + 1 < points.length; i += 1) {
+      length += Math.hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+    }
+    if (length >= CONNECTOR_MIN_LENGTH_PX) continue;
+    const [fx, fy] = points[0];
+    const [ex, ey] = points[points.length - 1];
+    issues.push({
+      kind: 'connector-too-short',
+      severe: true,
+      description: `带箭头连线 (${formatCoord(fx)},${formatCoord(fy)})→(${formatCoord(ex)},${formatCoord(ey)}) 只有 ${length.toFixed(0)}px，`
+        + `箭头和线都看不见，两端节点挤在一起。请拉开节点（间距 ≥ 40px），让连线有足够长度。`,
+    });
+  }
+
+  // 0b. 箭头尖扎在节点内部（2026-11-26 会话 94266bd2：从「支付处理」菱形顶点画到菱形中心，
+  //     箭头停在菱形正中，看起来判定节点没有任何出边）。判据收窄到「终点离形状边 ≥ 8px、
+  //     起点也在同一形状里 / 边上」，且形状是步骤大小：沿节点边走的线、泳道背景里的线不算；
+  //     过短的线由上一项负责。
+  const insideOrOnShape = ([px, py]: [number, number], shape: Shape): boolean => {
+    if (shape.kind === 'rect') return pointInBox(px, py, shape, ISOLATED_NODE_ATTACH_PAD_PX);
+    if (shape.kind === 'circle') return Math.hypot(px - shape.cx, py - shape.cy) <= shape.r + ISOLATED_NODE_ATTACH_PAD_PX;
+    if (pointInPolygon(px, py, shape.points)) return true;
+    const [bx, by] = closestOnShapeBoundary(px, py, shape);
+    return Math.hypot(bx - px, by - py) <= ISOLATED_NODE_ATTACH_PAD_PX;
+  };
+  const buriedIn = ([px, py]: [number, number], shape: Shape): boolean => {
+    const inside = shape.kind === 'rect' ? pointInBox(px, py, shape)
+      : shape.kind === 'circle' ? Math.hypot(px - shape.cx, py - shape.cy) < shape.r
+        : pointInPolygon(px, py, shape.points);
+    if (!inside) return false;
+    const [bx, by] = closestOnShapeBoundary(px, py, shape);
+    return Math.hypot(bx - px, by - py) >= ARROW_BURIED_DEPTH_PX;
+  };
+  const shapeSize = (shape: Shape): { w: number; h: number } => {
+    if (shape.kind === 'rect') return shape;
+    if (shape.kind === 'circle') return { w: shape.r * 2, h: shape.r * 2 };
+    const xs = shape.points.map(([px]) => px);
+    const ys = shape.points.map(([, py]) => py);
+    return { w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+  };
+  for (const points of connectors) {
+    let length = 0;
+    for (let i = 0; i + 1 < points.length; i += 1) {
+      length += Math.hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+    }
+    if (length < CONNECTOR_MIN_LENGTH_PX) continue;
+    const start = points[0];
+    const end = points[points.length - 1];
+    // 起点接着另一根线的终点：是入边的最后一段（残差旁路线 + 单独一段箭头），不是从本节点出发。
+    const continuesWire = wires.some(wire => {
+      const [lx, ly] = wire.points[wire.points.length - 1];
+      const same = wire.points.length === points.length
+        && wire.points.every(([px, py], k) => px === points[k][0] && py === points[k][1]);
+      return !same && Math.hypot(lx - start[0], ly - start[1]) <= DANGLING_ATTACH_TOLERANCE_PX
+        && Math.hypot(wire.points[0][0] - start[0], wire.points[0][1] - start[1]) > DANGLING_ATTACH_TOLERANCE_PX;
+    });
+    if (continuesWire) continue;
+    const owner = nodeShapes.find(shape => {
+      const { w, h } = shapeSize(shape);
+      return w >= LAYOUT_NODE_MIN_W && h >= LAYOUT_NODE_MIN_H && w <= ISOLATED_NODE_MAX_W && h <= ISOLATED_NODE_MAX_H
+        && buriedIn(end, shape) && insideOrOnShape(start, shape);
+    });
+    if (!owner) continue;
+    issues.push({
+      kind: 'connector-self-loop',
+      severe: true,
+      description: `带箭头连线 (${formatCoord(start[0])},${formatCoord(start[1])})→(${formatCoord(end[0])},${formatCoord(end[1])}) `
+        + `从${describeShape(owner)}出发，箭头又扎回它的内部，看起来这个节点没有出边。`
+        + '请从这个节点的边出发，连到下一步节点的边上。',
+    });
+  }
+
+  // 1. 箭头终点指向空白
+  for (const points of connectors) {
+    const end = points[points.length - 1];
+    const [ex, ey] = end;
+    const nearShape = nodeShapes.some(shape => {
+      const [bx, by] = closestOnShapeBoundary(ex, ey, shape);
+      if (Math.hypot(bx - ex, by - ey) <= ENDPOINT_NEAR_MISS_PX) return true;
+      // 终点扎进形状内部（矩形 / 菱形 / 圆）：连到了，只是没停在边上 —— 那是终点贴边检查的事。
+      if (shape.kind === 'rect') return pointInBox(ex, ey, shape);
+      if (shape.kind === 'circle') return Math.hypot(ex - shape.cx, ey - shape.cy) <= shape.r;
+      return pointInPolygon(ex, ey, shape.points);
+    });
+    if (nearShape) continue;
+    // 箭头指向分组框 / 层带的边（从框外进来，「指向这一组」）是合法写法，不报。
+    // 但起点所在的那条泳道 / 分组的边不算接上：横向泳道高 96、节点在中间，从节点往下悬空的
+    // 箭头几乎总停在本泳道边 16px 内（相邻泳道的边与它重合，也一并不算）。
+    const [sx, sy] = points[0];
+    const nearEdges = containers.filter(box => pointOnBoxEdge(ex, ey, box, ENDPOINT_NEAR_MISS_PX));
+    const startsInsideNearEdge = nearEdges.some(box => pointInBox(sx, sy, box));
+    if (nearEdges.length > 0 && !startsInsideNearEdge) continue;
+    // 指向一段无框文字（「输出」「Inputs」这类端点标注）是合法写法（历史回放 Transformer 架构图）。
+    if (texts.some(text => pointInBox(ex, ey, text.bbox, ENDPOINT_NEAR_MISS_PX))) continue;
+    const self = wires.find(wire => wire.points.length === points.length
+      && wire.points.every(([px, py], k) => px === points[k][0] && py === points[k][1]))?.points ?? points;
+    if (onWire(end, self)) continue;
+    let nearest: { box: LayoutBox; point: [number, number]; distance: number } | null = null;
+    for (const node of nodes) {
+      const point = closestOnShapeBoundary(ex, ey, { kind: 'rect', x: node.x, y: node.y, w: node.w, h: node.h });
+      const distance = Math.hypot(point[0] - ex, point[1] - ey);
+      if (!nearest || distance < nearest.distance) nearest = { box: node, point, distance };
+    }
+    const [fx, fy] = points[points.length - 2];
+    issues.push({
+      kind: 'connector-endpoint-dangling',
+      severe: true,
+      description: `带箭头连线 (${formatCoord(fx)},${formatCoord(fy)})→(${formatCoord(ex)},${formatCoord(ey)}) 的箭头指向空白，没有连到任何节点。`
+        + (nearest
+          ? `如果它要连到最近的${describeBox(nearest.box)}，终点改为 (${formatCoord(nearest.point[0])},${formatCoord(nearest.point[1])})，最后一段保持水平或竖直；如果这一步本来就没有后续，删掉这根线。`
+          : '把终点接到目标节点边上，或删掉这根线。'),
+    });
+  }
+
+  // 2. 孤立节点（没有任何连线端点接到它）
+  const endpoints = wires.flatMap(wire => [wire.points[0], wire.points[wire.points.length - 1]]);
+  const containerWired = endpoints.some(([px, py]) => !nodes.some(node => pointInBox(px, py, node, ISOLATED_NODE_ATTACH_PAD_PX))
+    && containers.some(box => pointOnBoxEdge(px, py, box, DANGLING_ATTACH_TOLERANCE_PX)));
+  if (containerWired) return issues;
+  const isWired = (node: LayoutBox): boolean => endpoints.some(([px, py]) => pointInBox(px, py, node, ISOLATED_NODE_ATTACH_PAD_PX));
+  const wired = nodes.filter(isWired);
+  // 2a. 连线大面积漏画（2026-11-25 会话 7ece4db7 退款图：思考超时后关思考重画，8 个节点只剩
+  //     2 根箭头，「是 / 否」标签悬在空白处）。下面逐个查孤立节点只认「已连通范围内」的，
+  //     连通部分只剩一角时其余节点全在范围外，漏报。没连线的步骤节点多于已连线的，每个都报：
+  //     必须按节点计数，「新版更差退回旧版」和出图后修复都按 severe 条数比较 —— 只报一条时
+  //     缺线版（3 处叠字 + 1 条）比连线齐全但标签压线的第一版（6 条）还「好」，退回不会触发。
+  const stepNodes = nodes.filter(node => node.h <= ISOLATED_NODE_MAX_H && node.w <= ISOLATED_NODE_MAX_W);
+  // 只看与流程主体同行或同列的步骤节点（从已连线节点出发，沿「同行 / 同列」逐步扩展）：
+  // 讲解卡片与流程混排的图（历史回放「位置编码」：底部三张要点卡片自成一行、与流程节点
+  // 既不同行也不同列）不算漏画。现场退款图缺线的节点都能沿行列连到主链上。
+  const sameLane = (a: LayoutBox, b: LayoutBox) =>
+    Math.abs((a.y + a.h / 2) - (b.y + b.h / 2)) <= 8 || Math.abs((a.x + a.w / 2) - (b.x + b.w / 2)) <= 8;
+  // 与已连线节点同高才算步骤节点（同孤立节点检查口径）：「位置编码」底部要点卡片高 80、流程节点高 44。
+  const stepSized = (node: LayoutBox) => wired.some(other => Math.abs(other.h - node.h) <= 2);
+  const flowSteps = stepNodes.filter(node => wired.includes(node));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const node of stepNodes) {
+      if (flowSteps.includes(node) || !stepSized(node) || !flowSteps.some(other => sameLane(other, node))) continue;
+      flowSteps.push(node);
+      grew = true;
+    }
+  }
+  const unwiredSteps = flowSteps.filter(node => !wired.includes(node));
+  const wiredSteps = flowSteps.filter(node => wired.includes(node));
+  // 只认「节点连节点」的流程图：至少有一根箭头两头都接在节点上。对比卡片 / 机制示意图
+  //（历史回放「三种 Attention」：箭头连的是 x₁→y₁ 这类文字，标题卡片本来就不连线）不查。
+  const attachedNode = (point: [number, number]) => nodes.find(node => pointInBox(point[0], point[1], node, ISOLATED_NODE_ATTACH_PAD_PX));
+  const hasNodeToNodeEdge = connectors.some(points => {
+    const from = attachedNode(points[0]);
+    const to = attachedNode(points[points.length - 1]);
+    return from != null && to != null && from !== to;
+  });
+  if (hasNodeToNodeEdge && unwiredSteps.length >= UNWIRED_MAJORITY_MIN_NODES
+    && unwiredSteps.length > wiredSteps.length) {
+    const consideredSteps = wiredSteps.length + unwiredSteps.length;
+    for (const node of unwiredSteps) {
+      const name = nodeLabel(body, node);
+      issues.push({
+        kind: 'node-isolated',
+        severe: true,
+        description: `${name ? `节点「${name}」` : describeBox(node)}没有任何连线：本图 ${consideredSteps} 个步骤节点里 `
+          + `${unwiredSteps.length} 个没连线，流程图的连线大面积漏画。请按说明书把每条连线（含判定的「是 / 否」出边）都画出来，每个节点至少接一条线。`,
+      });
+    }
+    return issues;
+  }
+  if (wired.length < 2) return issues;
+  // 已连通范围向四周放宽一个节点身位（2026-11-26 会话 94266bd2：「支付失败」与流程节点同高、
+  // 就在已连通范围下面一行、一根线都没连，原先按「范围外多半是图例」跳过）。图例、注释卡片
+  // 通常不与流程节点同高，仍由下面的同高判据挡住。
+  const rowPad = Math.max(...wired.map(node => node.h)) + 40;
+  const hull = {
+    x1: Math.min(...wired.map(node => node.x)),
+    y1: Math.min(...wired.map(node => node.y)) - rowPad,
+    x2: Math.max(...wired.map(node => node.x + node.w)),
+    y2: Math.max(...wired.map(node => node.y + node.h)) + rowPad,
+  };
+  for (const node of nodes) {
+    if (wired.includes(node)) continue;
+    // 只认「步骤大小」的节点：与某个已连线节点同高、且不是大卡片。讲解卡片、图例框、
+    // 分组说明（历史回放「位置编码」640×140、旧图侧栏 250×230）本来就不连线。
+    if (node.h > ISOLATED_NODE_MAX_H || node.w > ISOLATED_NODE_MAX_W) continue;
+    if (!wired.some(other => Math.abs(other.h - node.h) <= 2)) continue;
+    const cx = node.x + node.w / 2;
+    const cy = node.y + node.h / 2;
+    if (cx < hull.x1 || cx > hull.x2 || cy < hull.y1 || cy > hull.y2) continue;
+    issues.push({
+      kind: 'node-isolated',
+      severe: true,
+      description: `${describeBox(node)}没有任何连线接到它，孤零零地悬在流程里。请补上它与前后步骤的连线（终点落在节点边中点）；如果这一步不属于主流程，删掉它，把内容写进正文。`,
+    });
+  }
+  return issues;
+};
+
+const distanceToSegment = (
+  px: number, py: number, [ax, ay]: [number, number], [bx, by]: [number, number],
+): number => {
+  const [cx, cy] = closestOnSegment(px, py, ax, ay, bx, by);
+  return Math.hypot(cx - px, cy - py);
+};
+
+/**
+ * 不带箭头的连线留了悬空线头（2026-11-25 电商交易整体架构现场）。
+ *
+ * 分层架构图改成「层间总线、不带箭头」后，箭头终点检查（只查带 marker-end 的线）管不到
+ * 它们：现场存储层往下三根竖线停在空白处、支付流水库右侧总线多伸出一截，全部放行。
+ *
+ * 判据：把不带箭头的线按「一端落在另一段线上」连成网；**只查碰到过节点的网**（时间线
+ * 主轴、装饰线、分隔线碰不到带文字的节点框，不会进来）。网里每个线头必须落在节点边上 /
+ * 节点框内，或落在另一段线（含带箭头的线）上，否则就是悬空。
+ * 数据图（根 `data-chart`）整图跳过：坐标轴、网格线、参考线的线头本来就不接东西。
+ */
+const findDanglingConnectorIssues = (svg: string): CanvasGeometryIssue[] => {
+  // 数据图：根 data-chart，或老图根上没写但数据点带 data-x（历史回放里有折线图漏写 data-chart）。
+  if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
+  // 箭头写在 <style> 的 CSS 类里（`.arrow{marker-end:…}`，老图写法）：认不出哪些线带箭头，
+  // 箭头尖（refX=0 时伸出终点外）接上节点的线会被误判悬空 —— 整图跳过。现行规范要求内联。
+  if (/<style\b[^>]*>[\s\S]*?marker-end[\s\S]*?<\/style>/i.test(svg)) return [];
+  const body = stripDefinitions(svg);
+  if (/<(?:g|rect|line|path|polyline|polygon|circle)\b[^>]*\btransform\s*=/i.test(body)) return [];
+
+  const anchors: Array<[number, number]> = [];
+  // 文字里常带 `<tspan>`（上下标，如「Q（n×d_k）」），按整段 <text>…</text> 取，去掉内层标签再判空
+  //（2026-11-25 历史回放：只认无子标签的 <text> 时 Q/K/V 节点没认成节点，误报线头悬空）。
+  for (const match of body.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/gi)) {
+    const x = layoutNum(match[1] ?? '', 'x');
+    const y = layoutNum(match[1] ?? '', 'y');
+    if (x != null && y != null && (match[2] ?? '').replace(/<[^>]*>/g, '').trim()) anchors.push([x, y]);
+  }
+  const shapeBox = (shape: Shape): { x: number; y: number; w: number; h: number } => {
+    if (shape.kind === 'rect') return shape;
+    if (shape.kind === 'circle') return { x: shape.cx - shape.r, y: shape.cy - shape.r, w: shape.r * 2, h: shape.r * 2 };
+    const xs = shape.points.map(([px]) => px);
+    const ys = shape.points.map(([, py]) => py);
+    return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+  };
+  const allShapes = parseShapes(body);
+  const nodes = allShapes.filter(shape => {
+    const box = shapeBox(shape);
+    return box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H
+      && anchors.some(([ax, ay]) => pointInBox(ax, ay, box));
+  });
+  if (nodes.length < 2) return [];
+
+  type Wire = { points: Array<[number, number]>; arrow: boolean };
+  const wires: Wire[] = parseWires(body);
+  const plain = wires.map((wire, index) => ({ wire, index })).filter(({ wire }) => !wire.arrow);
+  if (plain.length === 0) return [];
+
+  const touches = ([px, py]: [number, number], shape: Shape): boolean => {
+    if (pointInBox(px, py, shapeBox(shape))) return true;
+    const [bx, by] = closestOnShapeBoundary(px, py, shape);
+    return Math.hypot(bx - px, by - py) <= DANGLING_ATTACH_TOLERANCE_PX;
+  };
+  const onNode = (point: [number, number]): boolean => nodes.some(shape => touches(point, shape));
+  /** 线头接上了任何形状都不算悬空 —— 含手画的小三角箭头（polygon）、圆点等非节点形状。 */
+  const onAnyShape = (point: [number, number]): boolean => allShapes.some(shape => touches(point, shape));
+  /** 线头 point（属于 wires[owner] 的 end 端）落在哪些别的线上。 */
+  const attachedWires = (point: [number, number], owner: number, end: 'first' | 'last'): number[] => {
+    const hits: number[] = [];
+    wires.forEach((wire, index) => {
+      const segments = wire.points.length - 1;
+      for (let k = 0; k < segments; k += 1) {
+        // 自己这一端所在的那段不算（线头当然落在自己身上）。
+        if (index === owner && ((end === 'first' && k === 0) || (end === 'last' && k === segments - 1))) continue;
+        if (distanceToSegment(point[0], point[1], wire.points[k], wire.points[k + 1]) <= DANGLING_ATTACH_TOLERANCE_PX) {
+          hits.push(index);
+          return;
+        }
+      }
+    });
+    return hits;
+  };
+
+  // 并查集：线头落在另一段线上就算连通。
+  const parent = wires.map((_, index) => index);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const touchesNode = new Set<number>();
+  const ends = plain.flatMap(({ wire, index }) => ([
+    { index, end: 'first' as const, point: wire.points[0], prev: wire.points[1] },
+    { index, end: 'last' as const, point: wire.points[wire.points.length - 1], prev: wire.points[wire.points.length - 2] },
+  ]));
+  const endState = ends.map(item => {
+    const node = onNode(item.point);
+    const attached = attachedWires(item.point, item.index, item.end);
+    for (const other of attached) parent[find(item.index)] = find(other);
+    return { ...item, node, attached };
+  });
+  for (const item of endState) if (item.node) touchesNode.add(item.index);
+  wires.forEach((wire, index) => {
+    if (wire.arrow) touchesNode.add(index); // 带箭头的线本来就连节点
+  });
+  const componentsTouchingNode = new Set([...touchesNode].map(find));
+  /**
+   * 骨干线（时序图生命线、时间线主轴）：一端在节点上，中段挂着别的线的端点。它的另一端
+   * 本来就伸进空白（2026-11-25 历史回放：时序图 7 条生命线全被误报）。
+   * 分层图的问题线不满足：竖线停在空白处的中段没挂东西；多伸出的总线另一端在线上不在节点上。
+   */
+  const isBackbone = (index: number): boolean => {
+    const { points } = wires[index];
+    if (!onNode(points[0]) && !onNode(points[points.length - 1])) return false;
+    return wires.some((wire, other) => other !== index
+      && [wire.points[0], wire.points[wire.points.length - 1]].some(end => {
+        const isOwnEnd = (p: [number, number]) => Math.hypot(p[0] - end[0], p[1] - end[1]) <= DANGLING_ATTACH_TOLERANCE_PX;
+        if (isOwnEnd(points[0]) || isOwnEnd(points[points.length - 1])) return false;
+        return points.slice(1).some((p, k) => distanceToSegment(end[0], end[1], points[k], p) <= DANGLING_ATTACH_TOLERANCE_PX);
+      }));
+  };
+
+  const issues: CanvasGeometryIssue[] = [];
+  for (const item of endState) {
+    if (item.node || item.attached.length > 0) continue;
+    if (!componentsTouchingNode.has(find(item.index))) continue;
+    if (onAnyShape(item.point) || isBackbone(item.index)) continue;
+    const [px, py] = item.point;
+    const [qx, qy] = item.prev;
+    // 修正建议：这段线上离线头最近的接线点（任一别的线的端点落在这段上），多伸出来的总线
+    // 截到这里；没有接线点再给最近的节点边。
+    let trimTo: [number, number] | null = null;
+    let trimDistance = Number.POSITIVE_INFINITY;
+    wires.forEach((wire, index) => {
+      if (index === item.index) return;
+      for (const end of [wire.points[0], wire.points[wire.points.length - 1]]) {
+        const distance = Math.hypot(end[0] - px, end[1] - py);
+        if (distance > DANGLING_ATTACH_TOLERANCE_PX && distance < trimDistance
+          && distanceToSegment(end[0], end[1], item.prev, item.point) <= DANGLING_ATTACH_TOLERANCE_PX) {
+          trimTo = end;
+          trimDistance = distance;
+        }
+      }
+    });
+    let fix: string;
+    if (trimTo) {
+      fix = `这一段多伸出来了，把线头截到 (${formatCoord(trimTo[0])},${formatCoord(trimTo[1])})（这段线上最外侧的接线点）。`;
+    } else {
+      let nearest: { point: [number, number]; distance: number } | null = null;
+      for (const shape of nodes) {
+        const point = closestOnShapeBoundary(px, py, shape);
+        const distance = Math.hypot(point[0] - px, point[1] - py);
+        if (!nearest || distance < nearest.distance) nearest = { point, distance };
+      }
+      fix = nearest
+        ? `如果它要连到节点，线头改到最近的节点边上 (${formatCoord(nearest.point[0])},${formatCoord(nearest.point[1])})，最后一段保持水平或竖直；如果不需要这根线，删掉它。`
+        : '接到目标节点边上，或删掉这根线。';
+    }
+    issues.push({
+      kind: 'connector-dangling-end',
+      severe: true,
+      description: `连线 (${formatCoord(qx)},${formatCoord(qy)})→(${formatCoord(px)},${formatCoord(py)}) 的线头 (${formatCoord(px)},${formatCoord(py)}) 悬空：既没接到节点边上，也没接到其他连线上，看起来像断线。${fix}`,
+    });
   }
   return issues;
 };
@@ -856,6 +1433,57 @@ export const extractSvg = (html: string): string | null => {
 type Bbox = { x: number; y: number; w: number; h: number };
 
 /**
+ * 画布过宽 / 文字过小（2026-11-25 会话 cf018a82）。
+ *
+ * 6 层 × 4 个超长部门名的组织架构图：第一版画在 680 宽画布里，字出界、压框被打回，
+ * 反馈里还写着「或加宽画布」；主模型于是在说明书里写了 viewBox 宽 2800，出图模型照做，
+ * 元素互不相交 → 0 问题通过。卡片按约 680 宽等比缩放，13px 字在屏幕上只剩约 3px。
+ *
+ * 判据：屏幕显示宽度按 min(viewBox 宽, 根节点内联 max-width, 680) 估算，
+ * 缩放比 = 显示宽 / viewBox 宽；最小字号 × 缩放比 < MinTextFontPx 即严重（一眼看不清）。
+ * 只超宽、缩放后字号仍可读的报不严重（委派模式不为它重画）。整图只报一条。
+ */
+const SVG_ROOT_TAG_RE = /<svg\b[^>]*>/i;
+const findCanvasScaleIssues = (
+  svg: string,
+  viewW: number | null,
+  texts: SvgTextElement[],
+): CanvasGeometryIssue[] => {
+  if (viewW == null || viewW <= 0 || texts.length === 0) return [];
+  const { MaxViewBoxWidthPx, MinTextFontPx } = CanvasLayoutLimits;
+  const rootTag = SVG_ROOT_TAG_RE.exec(svg)?.[0] ?? '';
+  const declaredMax = Number.parseFloat(/max-width\s*:\s*([\d.]+)px/i.exec(rootTag)?.[1] ?? '');
+  const displayW = Math.min(
+    viewW,
+    MaxViewBoxWidthPx,
+    Number.isFinite(declaredMax) && declaredMax > 0 ? declaredMax : Number.POSITIVE_INFINITY,
+  );
+  const scale = displayW / viewW;
+  const minFont = Math.min(...texts.map(text => text.fontSize));
+  const shownFont = Math.round(minFont * scale * 10) / 10;
+  const tooWide = viewW > MaxViewBoxWidthPx;
+  const tooSmall = shownFont < MinTextFontPx;
+  if (!tooWide && !tooSmall) return [];
+  const layoutHint = '放不下时缩短节点文字、减少同一行的节点数，或把并排节点改成纵向排列 / 分多行；'
+    + '重写说明书时不要写画布宽度、坐标和字号';
+  if (tooSmall) {
+    return [{
+      kind: 'text-too-small',
+      severe: true,
+      description: tooWide
+        ? `画布 viewBox 宽 ${viewW} 超过上限 ${MaxViewBoxWidthPx}，卡片会把整图等比缩小到约 ${Math.round(scale * 100)}%，`
+          + `${minFont}px 文字在屏幕上只剩约 ${shownFont}px，看不清。请把 viewBox 宽控制在 ${MaxViewBoxWidthPx} 以内、文字保持 12–13px；${layoutHint}`
+        : `文字字号 ${minFont}px 在屏幕上约 ${shownFont}px，低于可读下限 ${MinTextFontPx}px。请把节点文字改回 13px、标签 12px；${layoutHint}`,
+    }];
+  }
+  return [{
+    kind: 'viewbox-too-wide',
+    severe: false,
+    description: `画布 viewBox 宽 ${viewW} 超过上限 ${MaxViewBoxWidthPx}，会被等比缩小到约 ${Math.round(scale * 100)}%（${minFont}px 字显示约 ${shownFont}px）。请把宽度压回 ${MaxViewBoxWidthPx} 以内；${layoutHint}`,
+  }];
+};
+
+/**
  * 文字与文字互相重叠（2026-11-23 柱线组合图现场）。
  *
  * 4 月柱顶「78元」和折线点旁「1.8万单」挤在同一处，原有四项检查都只看文字和线 / 框，
@@ -864,7 +1492,13 @@ type Bbox = { x: number; y: number; w: number; h: number };
  * 字压字一眼可见，按严重问题处理。
  */
 const TEXT_OVERLAP_SHRINK_PX = 1;
-const findTextTextOverlaps = (texts: SvgTextElement[]): CanvasGeometryIssue[] => {
+/**
+ * 数据点标签的位置建议：label 文字下标 → 「改为 x=… y=…（…）」。
+ * 2026-11-25 会话 80531fab：叠字检查一律建议「上移 N px」，用在折线点标签上会把标签挪离自己的
+ * 点（4 个标签上移 23px，浮到相邻点旁边）。点标签之间叠字时改给公式坐标。
+ */
+type DataLabelHints = Map<number, string>;
+const findTextTextOverlaps = (texts: SvgTextElement[], dataLabelHints: DataLabelHints = new Map()): CanvasGeometryIssue[] => {
   const issues: CanvasGeometryIssue[] = [];
   const shrink = (b: Bbox): Bbox => ({
     x: b.x + TEXT_OVERLAP_SHRINK_PX,
@@ -878,6 +1512,18 @@ const findTextTextOverlaps = (texts: SvgTextElement[]): CanvasGeometryIssue[] =>
       const b = texts[j];
       if (a.content === b.content && a.x === b.x && a.y === b.y) continue;
       if (!rectsIntersect(shrink(a.bbox), shrink(b.bbox))) continue;
+      const pointHint = dataLabelHints.get(j) ?? dataLabelHints.get(i);
+      if (pointHint) {
+        const target = dataLabelHints.has(j) ? b : a;
+        issues.push({
+          kind: 'text-text-overlap',
+          severe: true,
+          description: `文字「${a.content}」(bbox x=${a.bbox.x.toFixed(0)} y=${a.bbox.y.toFixed(0)} w=${a.bbox.w.toFixed(0)}) 与文字「${b.content}」(bbox x=${b.bbox.x.toFixed(0)} y=${b.bbox.y.toFixed(0)} w=${b.bbox.w.toFixed(0)}) 互相重叠。`
+            + `「${target.content}」是数据点标签，必须紧贴自己的点：请改为 ${pointHint}；**不要整体上移 / 平移远离数据点**（标签会看起来像别的点的数值）。`
+            + `仍放不下就省掉这个标签（数值交给悬浮提示）。`,
+        });
+        continue;
+      }
       // 修正坐标：把后写的那段（组合图里通常是后画的折线标签）整体上移到前一段上方。
       const shiftUp = Math.ceil(b.bbox.y + b.bbox.h - a.bbox.y + CanvasDataLabelGeometry.TextClearancePx);
       issues.push({
@@ -1009,6 +1655,60 @@ const findDataLineThroughText = (svg: string, texts: SvgTextElement[]): CanvasGe
 
 const rectKey = (r: { x: number; y: number; w: number; h: number }): string => `${r.x},${r.y},${r.w},${r.h}`;
 
+/**
+ * 数据点标签分析（2026-11-25 会话 80531fab）：按内容认出每个 data-x 圆点的数值标签
+ * （见 widgetDataLabelMatch），给出两样东西：
+ *   - hints：标签文字下标 → 公式坐标，供叠字检查改给「贴着点」的建议而不是「上移」；
+ *   - issues：标签离自己的点超过 MaxLabelGapPx → `data-label-detached`（severe）。
+ *     修复版按「上移 23px」避开叠字后 severe 归零，标签却浮到相邻点旁边；这项把它拦下。
+ * 只看单系列、按 x 排序后的点（多系列标签避让另有规则，不报）；带平移分组的图跳过。
+ */
+const analyzeDataPointLabels = (
+  svg: string,
+  texts: SvgTextElement[],
+): { hints: DataLabelHints; issues: CanvasGeometryIssue[] } => {
+  const empty = { hints: new Map<number, string>(), issues: [] as CanvasGeometryIssue[] };
+  const body = stripDefinitions(svg);
+  if (/<(?:g|circle|text)\b[^>]*\stransform\s*=\s*"[^"]*(?:translate|scale|matrix)/i.test(body)) return empty;
+  const points: Array<{ x: number; y: number; raw: string; series: string }> = [];
+  const categories = new Set<string>();
+  for (const match of body.matchAll(/<(circle|rect)\b([^>]*)\/?>/gi)) {
+    const attrs = match[2] ?? '';
+    const label = /\bdata-x\s*=\s*"([^"]*)"/.exec(attrs)?.[1];
+    if (label == null) continue;
+    categories.add(label.trim());
+    if (match[1].toLowerCase() !== 'circle' || /stroke-dasharray/i.test(attrs)) continue;
+    const raw = /\bdata-y\s*=\s*"([^"]*)"/.exec(attrs)?.[1];
+    const cx = num(attrs, 'cx');
+    const cy = num(attrs, 'cy');
+    if (raw == null || cx == null || cy == null) continue;
+    points.push({ x: cx, y: cy, raw: raw.trim(), series: /\bdata-series\s*=\s*"([^"]*)"/.exec(attrs)?.[1] ?? '' });
+  }
+  if (points.length < 2 || new Set(points.map(p => p.series)).size > 1) return empty;
+  points.sort((a, b) => a.x - b.x);
+  const labelOf = matchDataPointLabels(
+    points,
+    texts.map(text => ({ content: text.content, x: text.x, anchor: text.anchor, box: text.bbox })),
+    categories,
+  );
+  const coords = points.map(p => [p.x, p.y] as [number, number]);
+  const hints: DataLabelHints = new Map();
+  const issues: CanvasGeometryIssue[] = [];
+  for (const [p, t] of labelOf) {
+    const hint = suggestDataPointLabel(coords, p);
+    hints.set(t, hint);
+    const gap = pointToBoxDistance(points[p], texts[t].bbox);
+    if (gap <= CanvasDataLabelGeometry.MaxLabelGapPx) continue;
+    issues.push({
+      kind: 'data-label-detached',
+      severe: true,
+      description: `数据点 (${points[p].x},${points[p].y}) 的数值标签「${texts[t].content}」离点 ${gap.toFixed(0)}px，`
+        + `看起来像是别的点的数值。请改为 ${hint}；与其他标签冲突时省掉它（数值交给悬浮提示），不要把标签平移到远离数据点的位置。`,
+    });
+  }
+  return { hints, issues };
+};
+
 /** 数据柱：带 `data-x` 标注的 `<rect>`（见常驻提示词「悬浮交互标注」）。 */
 const findDataBarKeys = (svg: string): Set<string> => {
   const keys = new Set<string>();
@@ -1023,6 +1723,9 @@ const findDataBarKeys = (svg: string): Set<string> => {
   }
   return keys;
 };
+
+/** 框内文字：文字 bbox 四边离框边至少这么多才算收在框里（估宽有误差，留 2px）。 */
+const NODE_LABEL_INSET_PX = 2;
 
 /**
  * 校验一份 SVG 的几何（导出给测试直接用）。
@@ -1046,15 +1749,23 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const dataBarKeys = findDataBarKeys(svg);
 
   for (const text of texts) {
-    // 节点框内的正常标签（文字中心在框内且框明显大于文字）：线连的就是这个框，
+    // 节点框内的正常标签（文字中心在框内、且文字整个收在框里）：线连的就是这个框，
     // 框内文字与框边连线「相交」是几何必然、视觉正常 —— 线检测与窄间隙检测都跳过。
     // （2026-11-16 15:41 实测修正：容差提到 12px 后，规范流程图的框内文字被误判压线。）
+    // 2026-11-26 会话 94266bd2：原判据要求框宽 > 文字宽 × 1.4，「生成支付单」(65px) 放在
+    // 89px 宽的框里（左右各留 12px，排版正常）不达标，被判「压住了不属于它的框」，一张
+    // 合格的订单支付图因此被打回重画、重画版连线丢光。补一条「文字四边离框边 ≥ 2px」，
+    // 两条满足其一即算框内（原判据保留：大框里文字略伸出框边的旧图不因此新增误报）。
     const textCx = text.bbox.x + text.bbox.w / 2;
     const textCy = text.bbox.y + text.bbox.h / 2;
     const isNodeLabel = rects.some(rect => (
       textCx >= rect.x && textCx <= rect.x + rect.w
       && textCy >= rect.y && textCy <= rect.y + rect.h
-      && rect.w > text.bbox.w * 1.4 && rect.h > text.bbox.h * 1.4
+      && (
+        (rect.w > text.bbox.w * 1.4 && rect.h > text.bbox.h * 1.4)
+        || (text.bbox.x >= rect.x + NODE_LABEL_INSET_PX && text.bbox.x + text.bbox.w <= rect.x + rect.w - NODE_LABEL_INSET_PX
+          && text.bbox.y >= rect.y + NODE_LABEL_INSET_PX && text.bbox.y + text.bbox.h <= rect.y + rect.h - NODE_LABEL_INSET_PX)
+      )
     ));
     // 2026-11-17：轴线刻度标签贴轴是数据图正常形态（见 isAxisTickLabel 注释），
     // 线检测跳过 —— 否则折线图 y 轴刻度全部误报，模型改到预算烧光也过不了。
@@ -1091,7 +1802,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
         issues.push({
           kind: 'text-outside-viewbox',
           severe: true,
-          description: `文字「${text.content}」(bbox x=${text.bbox.x.toFixed(0)} y=${text.bbox.y.toFixed(0)} w=${text.bbox.w.toFixed(0)}) 超出 viewBox (0 0 ${viewW} ${viewH})，请移回画布内或加宽画布`,
+          description: `文字「${text.content}」(bbox x=${text.bbox.x.toFixed(0)} y=${text.bbox.y.toFixed(0)} w=${text.bbox.w.toFixed(0)}) 超出 viewBox (0 0 ${viewW} ${viewH})，请移回画布内；放不下时缩短文字、减少同行节点或改成纵向排列，不要加宽画布（宽度上限 ${CanvasLayoutLimits.MaxViewBoxWidthPx}）`,
         });
       }
     }
@@ -1124,10 +1835,18 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
       }
     }
   }
-  issues.push(...findTextTextOverlaps(texts));
+  const dataLabels = analyzeDataPointLabels(svg, texts);
+  issues.push(...findTextTextOverlaps(texts, dataLabels.hints));
+  issues.push(...dataLabels.issues);
   issues.push(...findDataLineThroughText(svg, texts));
   issues.push(...findConnectorEndpointIssues(svg));
+  issues.push(...findDanglingConnectorIssues(svg));
   issues.push(...findLayoutIssues(svg));
+  issues.push(...findFlowConnectivityIssues(svg));
+  issues.push(...findPieGeometryIssues(svg));
+  issues.push(...findAxisScaleIssues(svg));
+  // 放最前：反馈只列前 8 条，整图级问题不能被几十条局部问题挤掉。
+  issues.unshift(...findCanvasScaleIssues(svg, viewW, texts));
   return issues;
 };
 
@@ -1161,5 +1880,73 @@ export const formatGeometryIssuesForModel = (
     ...lines,
     report.issues.length > 8 ? `（共 ${report.issues.length} 处，仅列前 8 处）` : '',
     `修正方法：直接采用上面每条给出的新坐标；其余标签同样按「标签位置公式」（竖线标签 x = 线x + ${LABEL_OFFSET_FROM_VERTICAL_LINE_PX}、横线标签 y = 线y − ${LABEL_OFFSET_FROM_HORIZONTAL_LINE_PX}）核对，确保文字与任何线段保持 ≥${LINE_OVERLAP_TOLERANCE_PX}px、不与节点框相交；带箭头连线的终点必须正好等于目标节点的边中点坐标。`,
+  ].filter(Boolean).join('\n');
+};
+
+/** 各类问题给写说明书的对话模型看的说法：只讲现象，不带坐标。 */
+const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
+  'text-line-overlap': '文字压在连线上',
+  'text-rect-overlap': '文字压住了不属于它的节点框',
+  'text-outside-viewbox': '文字超出画布',
+  'text-tight-gap': '文字挤在两个节点之间',
+  'text-text-overlap': '文字互相重叠',
+  'data-line-through-text': '数据折线穿过文字',
+  'data-label-detached': '数值标签离开了自己的数据点',
+  'connector-endpoint-off-node': '箭头没接到节点上',
+  'connector-dangling-end': '连线悬空、没接到任何节点',
+  'connector-endpoint-dangling': '箭头指向空白、没连到下一步',
+  'connector-too-short': '连线短到看不见（两端节点挤在一起）',
+  'connector-self-loop': '箭头起点终点都在同一个节点里（判定节点看不出出边）',
+  'node-isolated': '有节点没有任何连线（孤立节点 / 连线漏画）',
+  'connector-through-node': '连线从无关节点中间穿过',
+  'node-overlap': '节点互相重叠',
+  'node-outside-container': '节点伸出所在分组框',
+  'viewbox-too-wide': '画布过宽、整图被缩小',
+  'text-too-small': '文字过小',
+  'pie-arc-path': '饼图扇区画坏',
+  'pie-segment-mismatch': '饼图扇区与占比不符',
+  'data-point-off-axis': '数据点 / 柱子与坐标轴刻度不符',
+  'data-out-of-axis-range': '数据超出坐标轴范围',
+};
+
+/** 节点较多时建议拆图的阈值（几何问题条数）。 */
+const BRIEF_SPLIT_HINT_MIN_ISSUES = 3;
+
+/**
+ * 出图委派模式下给对话模型的几何反馈（2026-11-25 诊断包 d5fafb2c）。
+ *
+ * 委派模式里对话模型只写说明书，说明书规定「不写坐标」、出图模型也会忽略说明书里的坐标。
+ * formatGeometryIssuesForModel 的反馈却带着 bbox 和「直接采用新坐标」，对话模型照抄进说明书：
+ * 现场退款图重画时说明书写满了节点坐标，且多处互相重叠（退款处理与显示原因同在 x=20 y=680），
+ * 新版 severe 1→6。这里只告诉它「哪张图、什么问题、涉及哪些文字」，排版交给出图模型。
+ */
+export const formatGeometryIssuesForBrief = (
+  report: CanvasGeometryReport,
+  cardLabel?: string,
+): string => {
+  if (report.issues.length === 0) return '';
+  const groups = new Map<CanvasGeometryIssue['kind'], Set<string>>();
+  for (const issue of report.issues) {
+    const texts = groups.get(issue.kind) ?? new Set<string>();
+    for (const match of issue.description.matchAll(/「([^」]{1,24})」/g)) {
+      // 跳过描述里的规则名引用（如「标签位置公式」「组合图标签避让」）。
+      if (!/公式|规则|避让/.test(match[1])) texts.add(match[1]);
+    }
+    groups.set(issue.kind, texts);
+  }
+  const lines = [...groups.entries()].map(([kind, texts], index) => {
+    const involved = texts.size ? `（涉及：${[...texts].slice(0, 6).map(text => `「${text}」`).join('、')}）` : '';
+    return `${index + 1}. ${BRIEF_ISSUE_PHRASES[kind] ?? '排版有问题'}${involved}`;
+  });
+  const prefix = cardLabel?.trim() ? `【${cardLabel.trim()}】` : '';
+  return [
+    `${prefix}上一轮生成的可视化卡片存在排版问题，必须重新调用 show_widget 重画：`,
+    ...lines,
+    '重画方法：标题沿用原图标题，说明书第一行写 `修改上一张图: 是`（出图模型才会拿到上一版在原图上修，'
+    + '写「否」等于从头再画一张，原来画对的部分也可能丢）；内容和结构照原样写，在末尾把上面的问题逐条写进去，交给出图模型重新排版；'
+    + '**不要在说明书里写坐标、节点位置、画布尺寸或字号**（出图模型会忽略这些，自己写的坐标还容易互相重叠）。',
+    report.issues.length >= BRIEF_SPLIT_HINT_MIN_ISSUES
+      ? '这张图问题较多，通常是一张图塞了太多节点或分支：重画时精简结构——合并重复节点（同名「结束」「通知用户」只留一个），把细枝末节的步骤并进相邻节点；被精简的细节写在正文讲解里。'
+      : '',
   ].filter(Boolean).join('\n');
 };

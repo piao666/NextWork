@@ -17,8 +17,11 @@ type FakeShape = {
   // 模拟浏览器 computed style 的 SVG 默认值：fill=black、stroke=none。
   computed: { fill: string; stroke: string };
   getAttribute: (name: string) => string | null;
+  removeAttribute: (name: string) => void;
   closest: (selector: string) => FakeShape | null;
 };
+
+type FakeTitle = { tagName: string; textContent: string; removed: boolean; remove: () => void };
 
 type FakeSvg = {
   attrs: Record<string, string>;
@@ -26,10 +29,17 @@ type FakeSvg = {
   parentElement: null;
   bbox: { x: number; y: number; width: number; height: number };
   shapes: FakeShape[];
+  children: FakeTitle[];
   getAttribute: (name: string) => string | null;
   setAttribute: (name: string, value: string) => void;
+  hasAttribute: (name: string) => boolean;
   getBBox: () => { x: number; y: number; width: number; height: number };
   querySelectorAll: (selector: string) => FakeShape[];
+};
+
+const makeTitle = (textContent: string, tagName = 'title'): FakeTitle => {
+  const title: FakeTitle = { tagName, textContent, removed: false, remove: () => { title.removed = true; } };
+  return title;
 };
 
 const makeShape = (
@@ -45,6 +55,7 @@ const makeShape = (
     inDefs: false,
     computed: { fill: 'black', stroke: 'none' },
     getAttribute: () => null,
+    removeAttribute: () => undefined,
     closest: () => null,
   };
   const shape: FakeShape = {
@@ -55,6 +66,7 @@ const makeShape = (
     inDefs: options.inDefs ?? false,
     computed: { fill: 'black', stroke: 'none' },
     getAttribute: (name) => shape.attrs[name] ?? null,
+    removeAttribute: (name) => { delete shape.attrs[name]; },
     closest: () => (shape.inDefs ? shape : null),
   };
   return shape;
@@ -65,6 +77,7 @@ const makeSvg = (
   bbox: FakeSvg['bbox'],
   maxWidth = '',
   shapes: FakeShape[] = [],
+  children: FakeTitle[] = [],
 ): FakeSvg => {
   const svg: FakeSvg = {
     attrs: { viewBox },
@@ -72,8 +85,10 @@ const makeSvg = (
     parentElement: null,
     bbox,
     shapes,
+    children,
     getAttribute: (name) => svg.attrs[name] ?? null,
     setAttribute: (name, value) => { svg.attrs[name] = value; },
+    hasAttribute: (name) => name in svg.attrs,
     getBBox: () => svg.bbox,
     querySelectorAll: () => svg.shapes,
   };
@@ -121,6 +136,30 @@ describe('injectWidgetBaseline svg script', () => {
   });
 });
 
+describe('injectWidgetBaseline root title', () => {
+  // 2026-11-25（用户登录流程图现场）：根 <title> 被浏览器弹成原生悬浮提示框，看起来像多了一个节点。
+  const fit = { x: 20, y: 20, width: 600, height: 200 };
+
+  test('root <title> moves to aria-label and is removed', () => {
+    const title = makeTitle('用户登录流程图');
+    const desc = makeTitle('用户输入凭据，校验后判定是否通过', 'desc');
+    const svg = makeSvg('0 0 680 240', fit, '', [], [title, desc]);
+    runScript([svg]);
+    expect(title.removed).toBe(true);
+    expect(svg.attrs['aria-label']).toBe('用户登录流程图');
+    expect(desc.removed).toBe(false);
+  });
+
+  test('an existing aria-label is kept; the title is still removed', () => {
+    const title = makeTitle('用户登录流程图');
+    const svg = makeSvg('0 0 680 240', fit, '', [], [title]);
+    svg.attrs['aria-label'] = '登录流程';
+    runScript([svg]);
+    expect(svg.attrs['aria-label']).toBe('登录流程');
+    expect(title.removed).toBe(true);
+  });
+});
+
 describe('injectWidgetBaseline connector safety net', () => {
   const bbox = { x: 10, y: 10, width: 400, height: 300 };
 
@@ -163,6 +202,30 @@ describe('injectWidgetBaseline connector safety net', () => {
     styled.computed.stroke = 'rgb(1, 2, 3)';
     runScript([makeSvg('0 0 520 400', bbox, '', [styled])]);
     expect(styled.style.stroke).toBe('');
+  });
+});
+
+describe('injectWidgetBaseline arc segment safety net', () => {
+  // 2026-11-24 会话 01e03dcb：环形分段带 non-scaling-stroke，窗口窄于 680 时后几段消失。
+  const bbox = { x: 10, y: 10, width: 400, height: 300 };
+
+  test('arc segments (dash period ≈ circumference) drop non-scaling-stroke', () => {
+    const ring = makeShape('circle', {
+      r: '110',
+      'vector-effect': 'non-scaling-stroke',
+      'stroke-dasharray': '136.1 691.2',
+    });
+    runScript([makeSvg('0 0 680 400', bbox, '', [ring])]);
+    expect(ring.attrs['vector-effect']).toBeUndefined();
+    expect(ring.attrs['stroke-dasharray']).toBe('136.1 691.2');
+  });
+
+  test('short dashed circles and plain lines keep non-scaling-stroke', () => {
+    const dashed = makeShape('circle', { r: '40', 'vector-effect': 'non-scaling-stroke', 'stroke-dasharray': '4 4' });
+    const line = makeShape('line', { 'vector-effect': 'non-scaling-stroke' });
+    runScript([makeSvg('0 0 680 400', bbox, '', [dashed, line])]);
+    expect(dashed.attrs['vector-effect']).toBe('non-scaling-stroke');
+    expect(line.attrs['vector-effect']).toBe('non-scaling-stroke');
   });
 });
 

@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import {
   buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
+  extractCanvasEmbedReferences,
   extractUnbackedWriteClaimFileNames,
+  findDanglingCanvasEmbedRefs,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
@@ -804,6 +806,79 @@ describe('looksLikeRawSvgInFinalText 裸 SVG 进正文（2026-11-16 现场新增
 });
 
 /**
+ * 正文 embed 悬空（2026-11-25 会话 5971c6c1「缅甸呢」）：模型零 show_widget 调用，
+ * 正文却写了 `[embed ref="cv_placeholder" …]`，界面出 404 卡片。
+ */
+describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
+  const REAL_ID = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
+  const isRealDocumentId = (ref: string) => /^cv_[0-9a-f]{32}$/i.test(ref);
+  const baseContext = {
+    turnViewIds: new Set<string>(),
+    turnAliases: new Set<string>(),
+    isRealDocumentId,
+    documentExists: () => true as boolean | undefined,
+  };
+
+  test('抽取：现场原文、url 形态、弯引号；跳过围栏与非 assistant_message target', () => {
+    const text = [
+      '## 结论',
+      '[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]',
+      `[embed url="/__openclaw__/canvas/documents/${REAL_ID}/index.html" /]`,
+      '[embed ref=“cv_curly” title=“弯引号” /]',
+      '[embed ref="cv_panel" target="control_ui" /]',
+      '```text\n[embed ref="cv_example" /]\n```',
+    ].join('\n');
+    expect(extractCanvasEmbedReferences(text)).toEqual([
+      { ref: 'cv_placeholder', title: '缅甸分区最佳出行月份' },
+      { ref: REAL_ID },
+      { ref: 'cv_curly', title: '弯引号' },
+    ]);
+    expect(extractCanvasEmbedReferences('没有标记的正文')).toEqual([]);
+  });
+
+  test('现场形态：本轮零 show_widget + 编造 ref → 悬空', () => {
+    const refs = extractCanvasEmbedReferences('[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]');
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual(['cv_placeholder']);
+  });
+
+  test('本轮 show_widget 返回的 view.id 不算悬空', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set([REAL_ID]),
+      documentExists: () => false,
+    })).toEqual([]);
+  });
+
+  test('引用历史图：真实 id 形态且文档在盘上 → 不算；盘上没有 → 悬空；判不了 → 不算', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => false })).toEqual([REAL_ID]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => undefined })).toEqual([]);
+  });
+
+  test('ref 或 title 命中本轮 show_widget 的 name/title 别名 → 不算（renderer 会映射）', () => {
+    const aliases = new Set(['login_flow', '用户登录流程图']);
+    expect(findDanglingCanvasEmbedRefs(
+      extractCanvasEmbedReferences('[embed ref="login_flow" /]'),
+      { ...baseContext, turnAliases: aliases },
+    )).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(
+      extractCanvasEmbedReferences('[embed ref="whatever" title="用户登录流程图" /]'),
+      { ...baseContext, turnAliases: aliases },
+    )).toEqual([]);
+  });
+
+  test('悬空可重试，且重驱判词点名悬空的 ref', () => {
+    expect(classifyTurnRetryFailure({ danglingCanvasEmbed: true })).toBe('retryable');
+    const directive = buildTurnRecoveryDirective({ danglingCanvasEmbedRefs: ['cv_placeholder'] });
+    expect(directive).toContain('`cv_placeholder`');
+    expect(directive).toContain('show_widget');
+    expect(buildTurnRecoveryDirective()).not.toContain('图没有生成');
+  });
+});
+
+/**
  * 提取「谎称落盘」判据宣称的文件名（2026-11-18 治本）。提取出的 basename 交给
  * adapter 的 hasSessionWriteEvidenceForClaimedFile 去会话历史里核对写盘证据 ——
  * 这里只锁文本侧：1118 现场原文必须提到「产品调查-konikoni.md」（小写归一），
@@ -948,5 +1023,47 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     expect(looksLikeMidSentenceTruncation(
       '以上工作都做完了，附件已生成。以上就是全部结论',
     )).toBe(false);
+  });
+
+  /**
+   * 2026-11-24（客户机 TWT，诊断包 5b09f7f6「画一个用户登录流程图」）：正文以
+   * 「项尾不加句号」的 markdown 列表收尾，末字「程」被判半句截断 ⇒ 7 次重驱
+   * （qwen ×3 → 换 kimi-k3.1-pro ×3，后者把思维链写进正文）。下面第一条是现场原文。
+   */
+  test('1124 现场：无句号风格列表收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '[embed ref="cv_7ddcccc092934ff2b82805d87fd8d2ad" title="用户登录流程图" height="480" /]\n\n'
+      + '这是一个标准的用户登录流程图，涵盖了完整的登录验证链路：\n\n'
+      + '- **主流程**：输入账号密码 → 验证格式 → 查询用户 → 验证密码 → 登录成功 → 跳转首页\n'
+      + '- **异常分支**：格式错误、用户不存在、密码错误三种情况分别给出对应提示，'
+      + '其中格式错误和密码错误会返回重新输入，用户不存在则终止流程',
+    )).toBe(false);
+    // 有序列表 + 兄弟项之间空行，同一风格。
+    expect(looksLikeMidSentenceTruncation(
+      '部署步骤：\n\n1. 拉取最新代码\n\n2. 安装依赖\n\n3. 执行构建脚本',
+    )).toBe(false);
+  });
+
+  /** 第五道闸的边界：不满足「统一无句号风格」或末字承诺下文的，仍判截断。 */
+  test('列表收尾的截断形态仍要命中', () => {
+    // 兄弟项带句号、末项没有 ⇒ 风格不一致，末项是断在半路。
+    expect(looksLikeMidSentenceTruncation(
+      '要点如下：\n- 第一步先核对账号信息。\n- 第二步提交申请，等待审核通过后再去',
+    )).toBe(true);
+    // 单项列表没有风格参照。
+    expect(looksLikeMidSentenceTruncation(
+      '结论如下：\n- 当前方案在高并发下会出现连接池耗尽的问题，需要调整最大连接数和超时',
+    )).toBe(true);
+    // 末字是承诺下文的符号（「：」「，」「→」）。
+    expect(looksLikeMidSentenceTruncation(
+      '流程：\n- 输入账号\n- 校验密码 →',
+    )).toBe(true);
+    expect(looksLikeMidSentenceTruncation(
+      '流程：\n- 输入账号\n- 校验密码，然后：',
+    )).toBe(true);
+    // 末行不是列表项（列表后又起了一段被掐的正文）。
+    expect(looksLikeMidSentenceTruncation(
+      '- 输入账号\n- 校验密码\n\n接下来我们看异常分支的处理逻辑',
+    )).toBe(true);
   });
 });

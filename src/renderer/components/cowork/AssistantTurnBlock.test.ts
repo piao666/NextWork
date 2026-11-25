@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
@@ -872,6 +872,107 @@ test('same-title canvas widgets without an embed still render only the latest on
   expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
 });
 
+// 2026-11-25 诊断包 a956a423（断网现场）：正文只写到登录图的 embed，退款图的 embed 还没
+// 写出来就断了。旧逻辑里登录图跟着正文、退款图按工具时序排在正文上方 —— 顺序反了。
+// 曾改为挪到正文末尾，用户要求去掉：正文已锚定其他卡片时，没被引用的卡片先不展示。
+describe('canvas cards the answer did not embed stay hidden', () => {
+  const answer = (content: string): ConversationTurn['assistantItems'][number] => ({
+    type: 'assistant',
+    message: {
+      id: 'answer-1',
+      type: 'assistant',
+      content,
+      timestamp: 3000,
+      metadata: { isFinal: true },
+    },
+  });
+  const widget = (viewId: string, title: string): ConversationTurn['assistantItems'][number] => ({
+    type: 'tool_group',
+    group: { type: 'tool_group', toolUse: canvasToolUse(viewId), toolResult: canvasToolResult(viewId, title) },
+  });
+
+  test('an un-embedded card is not shown when the answer embeds its sibling', () => {
+    const turn: ConversationTurn = {
+      id: 'turn-partial-embed',
+      userMessage: { id: 'user-1', type: 'user', content: '分别画登录流程图和退款流程图', timestamp: 1000 },
+      assistantItems: [
+        widget('cv_login', '登录流程图'),
+        widget('cv_refund', '退款流程图'),
+        answer('## 一、登录流程图\n\n[embed ref="cv_login" title="登录流程图" height="560" /]\n\n关键设计说明：三层校验'),
+      ],
+    };
+
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+    expect(countCardHeaders(html, '登录流程图')).toBe(1);
+    expect(countCardHeaders(html, '退款流程图')).toBe(0);
+    expect(html.indexOf('>登录流程图<')).toBeLessThan(html.indexOf('关键设计说明'));
+  });
+
+  test('when the answer embeds nothing, cards keep their tool-call order (unchanged)', () => {
+    const turn: ConversationTurn = {
+      id: 'turn-no-embed',
+      userMessage: { id: 'user-1', type: 'user', content: '画两张图', timestamp: 1000 },
+      assistantItems: [
+        widget('cv_login', '登录流程图'),
+        widget('cv_refund', '退款流程图'),
+        answer('两张图都画好了。'),
+      ],
+    };
+
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+    const login = html.indexOf('>登录流程图<');
+    const refund = html.indexOf('>退款流程图<');
+    const answerText = html.indexOf('两张图都画好了');
+    expect(login).toBeGreaterThan(-1);
+    expect(login).toBeLessThan(refund);
+    expect(refund).toBeLessThan(answerText);
+  });
+
+  // 2026-11-25（会话 d9e0a3d6）：引用的卡片流式中也显示（跟着正文出现），
+  // 没被引用的卡片流式中仍不出。
+  test('while streaming: the cited card shows, the uncited card does not', () => {
+    const turn: ConversationTurn = {
+      id: 'turn-streaming',
+      userMessage: { id: 'user-1', type: 'user', content: '画两张图', timestamp: 1000 },
+      assistantItems: [
+        widget('cv_login', '登录流程图'),
+        widget('cv_refund', '退款流程图'),
+        answer('[embed ref="cv_login" title="登录流程图" /]\n\n说明'),
+      ],
+    };
+
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn, isStreamingTurn: true }));
+    expect(countCardHeaders(html, '登录流程图')).toBe(1);
+    expect(countCardHeaders(html, '退款流程图')).toBe(0);
+  });
+
+  test('while streaming: a half-written trailing embed marker is not shown as raw text', () => {
+    const turn: ConversationTurn = {
+      id: 'turn-streaming-partial',
+      userMessage: { id: 'user-1', type: 'user', content: '画两张图', timestamp: 1000 },
+      assistantItems: [
+        widget('cv_login', '登录流程图'),
+        widget('cv_refund', '退款流程图'),
+        {
+          type: 'assistant',
+          message: {
+            id: 'answer-streaming',
+            type: 'assistant',
+            content: '[embed ref="cv_login" title="登录流程图" /]\n\n登录说明\n\n[embed ref="cv_ref',
+            timestamp: 3000,
+            metadata: { isStreaming: true },
+          },
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn, isStreamingTurn: true }));
+    expect(countCardHeaders(html, '登录流程图')).toBe(1);
+    expect(html).toContain('登录说明');
+    expect(html).not.toContain('[embed');
+  });
+});
+
 // 2026-11-19 微信镜像 2bd592a8 现场（用户原话「这块有时候报错，有时候没报错」）：
 // 同一失败落了两条 —— 引擎兜底 assistant 条 + settle 真因 system 条，但**这次兜底条
 // 排在前面**（诊断包 seq 102/103、105/106、112/113…；而 seq 72/87 那两轮是 system
@@ -1041,4 +1142,49 @@ test('renders a pre-tool preamble without preceding thinking as its own collapse
   // 没有前置思考时，自己收成一个可折叠的「深度思考」块，默认收起、内容不外露。
   expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
   expect(html).not.toContain('下面按四类支出展示全年预算分配');
+});
+
+// 2026-11-25 dev 会话 d9e0a3d6 的消息形态（tool_search 目录模式）：每张图一对 tool_call 外壳 +
+// show_widget 调用，两条 tool_result 都带 canvas 载荷；几何重驱后旧正文作废、新正文引用全部 4 张。
+describe('real tool_search shape: cited cards render, uncited cards do not', () => {
+  const use = (id: string, toolName: string): CoworkMessage => ({
+    id: `use-${id}`, type: 'tool_use', content: `Using tool: ${toolName}`, timestamp: 1,
+    metadata: { toolName, toolUseId: id },
+  });
+  const result = (id: string, viewId: string, title: string): CoworkMessage => ({
+    ...canvasToolResult(viewId, title), id: `result-${id}`, metadata: { toolUseId: id },
+  });
+  const answerMsg = (id: string, content: string, superseded = false): CoworkMessage => ({
+    id, type: 'assistant', content, timestamp: 3000,
+    metadata: { isFinal: true, ...(superseded ? { supersededByRecovery: true } : {}) },
+  });
+  const embed = (viewId: string, title: string) => `[embed ref="${viewId}" title="${title}" height="400" /]`;
+
+  test('all four cited cards show once; the superseded old trend chart does not', async () => {
+    const { buildConversationTurns, buildDisplayItems } = await import('./messageDisplayUtils');
+    const charts: Array<[string, string]> = [
+      ['cv_02e6cb33390c4063baa86b4006f4dd02', '端到端流程'],
+      ['cv_77ff81c97d1e458b8bd5433b8e072e7d', '整体架构'],
+      ['cv_086753ea40494457ae16ee03ef17dd1d', '订单主状态机'],
+      ['cv_ecec3a256b4642d489911abe952c14c4', '订单量趋势'],
+    ];
+    const messages: CoworkMessage[] = [
+      { id: 'u1', type: 'user', content: '系统讲解电商下单到支付', timestamp: 0 },
+      ...charts.map((_, i) => use(`tool_call_${i}`, 'tool_call')),
+      ...charts.map((_, i) => use(`ts:tool_call_${i}:show_widget`, 'show_widget')),
+      ...charts.flatMap(([v, t], i) => [result(`ts:tool_call_${i}:show_widget`, v, t), result(`tool_call_${i}`, v, t)]),
+      answerMsg('a-old', charts.map(([v, t]) => `## ${t}\n\n${embed(v, t)}\n\n说明`).join('\n\n'), true),
+      use('tool_call_5', 'tool_call'),
+      use('ts:tool_call_5:show_widget', 'show_widget'),
+      result('ts:tool_call_5:show_widget', 'cv_fc4debf359ee4a2ea252b99081db81a9', '订单量趋势'),
+      result('tool_call_5', 'cv_fc4debf359ee4a2ea252b99081db81a9', '订单量趋势'),
+      answerMsg('a-final', [...charts.slice(0, 3), ['cv_fc4debf359ee4a2ea252b99081db81a9', '订单量趋势'] as [string, string]]
+        .map(([v, t]) => `## 小节 ${t}\n\n${embed(v, t)}\n\n说明`).join('\n\n')),
+    ];
+    const [turn] = buildConversationTurns(buildDisplayItems(messages));
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+    // 引用的 4 张（含重画后的新趋势图）各出一张卡；作废正文引用的旧趋势图不额外出卡。
+    for (const [, t] of charts) expect(countCardHeaders(html, t)).toBe(1);
+    expect(html).not.toContain('[embed');
+  });
 });

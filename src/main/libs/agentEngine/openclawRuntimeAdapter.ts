@@ -36,6 +36,7 @@ import {
   type BrowserControlGatewayRequest,
   OpenClawBrowserGatewayMethod,
 } from '../../../shared/browserWebAccess/constants';
+import { CANVAS_DOCUMENT_ID_RE } from '../../../shared/canvas/constants';
 import {
   buildBrowserAnnotationPromptSection,
   type CoworkBrowserAnnotationMessageBatch,
@@ -125,15 +126,9 @@ import {
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
 import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
-import {
-  buildEncryptedContentEntries,
-  type EncryptedContentEntry,
-  matchEncryptedSkillContent,
-} from '../../skills/skillContentProvenance';
-import { masterKeyAsKeyring } from '../../skills/skillCrypto';
-import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
+import { copyCanvasDocumentHtmlOnDisk } from '../canvasDocumentFetcher';
 import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
@@ -203,7 +198,11 @@ import {
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
-import { formatGeometryIssuesForModel, validateCanvasDocumentGeometry } from './canvasGeometryValidator';
+import {
+  formatGeometryIssuesForBrief,
+  formatGeometryIssuesForModel,
+  validateCanvasDocumentGeometry,
+} from './canvasGeometryValidator';
 import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
@@ -246,7 +245,9 @@ import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrac
 import {
   buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
+  extractCanvasEmbedReferences,
   extractUnbackedWriteClaimFileNames,
+  findDanglingCanvasEmbedRefs,
   type GeometryRecoveryScope,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
@@ -1375,6 +1376,11 @@ type RunTurnOptions = {
    */
   turnGeometryRetryAttempts?: number;
   /**
+   * 2026-11-25（诊断包 a956a423）：几何重驱前各卡片的 severe 数，随重驱带到新 turn，
+   * 供新版更差时退回旧版（restoreBetterGeometryBaseline）。
+   */
+  geometryRedrawBaseline?: GeometryCardSeverity[];
+  /**
    * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
    * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
    * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
@@ -1541,6 +1547,8 @@ type ActiveTurn = {
    * 见 coworkTurnRecovery.resolveTurnRetryPlan 的 geometry-budget 分支。
    */
   turnGeometryRetryAttempts?: number;
+  /** 几何重驱前各卡片的 severe 数（见 RunTurnOptions.geometryRedrawBaseline）。 */
+  geometryRedrawBaseline?: GeometryCardSeverity[];
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
   firstResponseTiming: FirstResponseTiming;
@@ -3150,6 +3158,34 @@ const COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND: Record<string, string> 
 const FRIENDLY_NOTICE_KEY_BY_ERROR_KEY: Record<string, string> = {
   [CoworkErrorI18nKey.ModelResponseTimeout]: CoworkErrorI18nKey.ModelResponseTimeoutNotice,
   [CoworkErrorI18nKey.NetworkError]: CoworkErrorI18nKey.NetworkErrorNotice,
+};
+
+/**
+ * 「这条失败 adapter 已经落过条、emit 过 error」的标记（2026-11-25 诊断包 a956a423）。
+ *
+ * runTurn 的 completionPromise 由 rejectTurn 拒绝，而走到 rejectTurn 的每个出口都已先
+ * 落条并 emit('error')。自愈重驱（performTurnRecoveryReDrive / 换模型重发）的 `.catch`
+ * 原先无条件再 emit('error')，main.ts 收到后按原文再落一条：断网那一轮 handleChatError
+ * 落了中性提示「连接中断…」，紧接着又多出一条红色「网络连接失败…」。中性提示不带
+ * metadata.error，main.ts 的同文案去重比不中，只能在源头标记。
+ *
+ * runTurn 起跑前抛出的异常（网关不可用等）没有这个标记，`.catch` 照旧上报。
+ */
+const TURN_ERROR_SURFACED = Symbol('turnErrorSurfaced');
+
+const markTurnErrorSurfaced = (error: Error): void => {
+  (error as Error & { [TURN_ERROR_SURFACED]?: true })[TURN_ERROR_SURFACED] = true;
+};
+
+export const isTurnErrorAlreadySurfaced = (error: unknown): boolean =>
+  error instanceof Error
+  && (error as Error & { [TURN_ERROR_SURFACED]?: true })[TURN_ERROR_SURFACED] === true;
+
+/** 一张 canvas 卡片的几何校验结果：按标题把重驱前后的同一张图对上（见 restoreBetterGeometryBaseline）。 */
+type GeometryCardSeverity = {
+  title: string;
+  viewId: string;
+  severe: number;
 };
 
 /**
@@ -10980,6 +11016,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 2026-11-17：几何重驱独立计数，经 RunTurnOptions 从重驱轮带过来
       //（cleanupSessionTurn 后新 turn 归零，不传递就永远数不到 1）。
       turnGeometryRetryAttempts: options.turnGeometryRetryAttempts ?? 0,
+      geometryRedrawBaseline: options.geometryRedrawBaseline,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -12696,17 +12733,20 @@ this.logAssistantModelLabel(
     messageId: string | null,
     content: string,
     model: string,
+    options: { source?: string; onlyIfStreaming?: boolean } = {},
   ): void {
     if (!messageId) return;
+
+    const session = this.store.getSession(sessionId);
+    const message = session?.messages.find((item) => item.id === messageId);
+    if (!message) return;
+    // 已经定稿的消息（chat.final 落过库）不动：内容与模型标签以终态那次为准。
+    if (options.onlyIfStreaming && message.metadata?.isStreaming !== true) return;
 
     this.clearPendingStoreUpdate(messageId);
     this.clearPendingMessageUpdate(messageId);
     this.lastStoreUpdateTime.delete(messageId);
     this.lastMessageUpdateEmitTime.delete(messageId);
-
-    const session = this.store.getSession(sessionId);
-    const message = session?.messages.find((item) => item.id === messageId);
-    if (!message) return;
 
     const finalContent = content || message.content;
     const existingModel = typeof message.metadata?.model === 'string' && message.metadata.model.trim()
@@ -12723,7 +12763,7 @@ this.logAssistantModelLabel(
     };
 
     this.logAssistantModelLabel(
-      'stopped-stream-finalize',
+      options.source ?? 'stopped-stream-finalize',
       sessionId,
       messageId,
       existingModel,
@@ -12755,6 +12795,33 @@ this.logAssistantModelLabel(
       turn.assistantMessageId,
       turn.currentAssistantSegmentText || turn.currentText,
       model,
+    );
+  }
+
+  /**
+   * 自愈重驱 / 换模型重发接手前，把上一次尝试流到一半的消息定稿（2026-11-25 诊断包 a956a423）。
+   *
+   * 断网那一轮正文流到第 329 字时连接断开，重驱前 cleanupSessionTurn 只清定时器，这段
+   * 正文落库后一直是 `{isStreaming:true,isFinal:false}`、没有 `model` —— 气泡底部缺模型名，
+   * 还挂着流式态。这里补上终态与模型标签；已经定稿的消息（几何重驱前 chat.final 落过库）
+   * 不动。
+   */
+  private finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId: string, turn: ActiveTurn): void {
+    const model = turn.model || this.resolveCurrentModelForSession(sessionId);
+    const options = { source: 'redrive-interrupted-finalize', onlyIfStreaming: true };
+    this.finalizeStoppedStreamingMessage(
+      sessionId,
+      turn.thinking.messageId,
+      turn.thinking.currentText,
+      model,
+      options,
+    );
+    this.finalizeStoppedStreamingMessage(
+      sessionId,
+      turn.assistantMessageId,
+      turn.currentAssistantSegmentText || turn.currentText,
+      model,
+      options,
     );
   }
 
@@ -20677,6 +20744,31 @@ this.logAssistantModelLabel(
       );
     }
 
+    // 2026-11-25（会话 5971c6c1「缅甸呢」）：模型零 show_widget 调用，正文却照前几轮的
+    // 格式写了 `[embed ref="cv_placeholder" …]` —— 界面出「Canvas document HTTP 404」。
+    // 与裸 SVG 同族：判据为「正文 embed 引用的卡片既不是本轮 show_widget 产出、也不在
+    // 盘上」（findDanglingCanvasEmbedRefs）。重驱判词点名悬空的 ref，模型补调 show_widget
+    // 或删掉标记；预算用尽时 renderer 也不会为编造的 ref 渲染 404 卡片。
+    if (!turn.stopRequested) {
+      const danglingRefs = this.collectDanglingCanvasEmbedRefs(sessionId, turn, visibleFinalTextForDecision);
+      if (danglingRefs.length > 0) {
+        if (this.maybeAutoRetryTurn(sessionId, turn, {
+          danglingCanvasEmbed: true,
+          danglingCanvasEmbedRefs: danglingRefs,
+        })) {
+          this.markTurnAnswersSupersededByRecovery(sessionId);
+          return;
+        }
+        console.warn(
+          '[OpenClawRuntime] a turn embedded canvas refs that no show_widget produced; '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `refs=${danglingRefs.join(',')}`,
+        );
+      }
+    }
+
     // 2026-11-16（几何校验闭环）：本轮有 show_widget 调用时，读 canvas 文档做几何
     // 校验（文字 bbox 与线段/框求交、越界）。发现重叠则走 maybeAutoRetryTurn 重驱，
     // 重发提示带结构化错误（哪个标签、和哪条线/框、怎么修）—— 模型收到具体坐标
@@ -20689,6 +20781,10 @@ this.logAssistantModelLabel(
     if (!turn.stopRequested && this.hasTurnShowWidgetToolCall(sessionId)) {
       const geometryFeedback = await this.collectCanvasGeometryFeedback(sessionId, turn);
       if (geometryFeedback) {
+        // 先记下本版各卡的 severe 数，重驱接手后经 RunTurnOptions 带到新 turn；
+        // 已有基线（这已是重驱后的那一轮）就保留原值，不能被更差的版本覆盖。
+        const hadBaseline = turn.geometryRedrawBaseline !== undefined;
+        if (!hadBaseline) turn.geometryRedrawBaseline = geometryFeedback.checkedCards;
         if (this.maybeAutoRetryTurn(sessionId, turn, {
           canvasGeometryIssues: true,
           geometryFeedback: geometryFeedback.feedback,
@@ -20702,6 +20798,8 @@ this.logAssistantModelLabel(
           this.markTurnAnswersSupersededByRecovery(sessionId);
           return;
         }
+        if (!hadBaseline) turn.geometryRedrawBaseline = undefined;
+        await this.restoreBetterGeometryBaseline(sessionId, turn, geometryFeedback.checkedCards);
         console.warn(
           '[OpenClawRuntime] canvas geometry issues found but no auto-retry took over; '
           + 'completing the turn as-is.',
@@ -20729,11 +20827,11 @@ this.logAssistantModelLabel(
   private async collectCanvasGeometryFeedback(
     sessionId: string,
     turn: ActiveTurn,
-  ): Promise<{ feedback: string; scope: GeometryRecoveryScope } | null> {
+  ): Promise<{ feedback: string; scope: GeometryRecoveryScope; checkedCards: GeometryCardSeverity[] } | null> {
     if (turn.toolResultTextByToolCallId.size === 0) return null;
     // 一轮可能有多张图：先按 view.id 去重建卡索引，校验后只把有问题的卡放进重画清单。
     // 其余卡保留真实 view.id，重驱正文直接复用原 embed，不再花一次出图模型调用重画。
-    const cards: Array<{ viewId: string; label: string }> = [];
+    const cards: Array<{ viewId: string; title: string; label: string }> = [];
     const seen = new Set<string>();
     for (const text of turn.toolResultTextByToolCallId.values()) {
       const match = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/.exec(text);
@@ -20741,7 +20839,7 @@ this.logAssistantModelLabel(
       seen.add(match[1]);
       const titleMatch = /"title"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
       const title = titleMatch ? titleMatch[1].replace(/\\"/g, '"') : match[1];
-      cards.push({ viewId: match[1], label: `${title}（${match[1]}）` });
+      cards.push({ viewId: match[1], title, label: `${title}（${match[1]}）` });
     }
     if (cards.length === 0) return null;
 
@@ -20756,6 +20854,7 @@ this.logAssistantModelLabel(
     const redrawCards: string[] = [];
     const preservedCards = cards.map(card => card.label);
     const allIssues: string[] = [];
+    const checkedCards: GeometryCardSeverity[] = [];
     // 出图委派模式（2026-11-22 测试包会话 8e32bbf7）：一次重画 40–130 秒，「标签离线
     // 不足 12px」「窄间隙」「端点差几像素」这类不严重问题不值得重画（端点已由
     // widgetConnectorSnap 程序吸附），只有严重问题（字出画布、字压节点框、线穿过字）
@@ -20765,11 +20864,22 @@ this.logAssistantModelLabel(
       const documentPath = `/__openclaw__/canvas/documents/${card.viewId}/index.html`;
       try {
         const rawReport = await validateCanvasDocumentGeometry(stateDir, documentPath);
+        if (rawReport) {
+          checkedCards.push({
+            title: card.title,
+            viewId: card.viewId,
+            severe: rawReport.issues.filter(issue => issue.severe).length,
+          });
+        }
         const report = rawReport && severeOnly
           ? { ...rawReport, issues: rawReport.issues.filter(issue => issue.severe) }
           : rawReport;
         if (!report || report.issues.length === 0) continue;
-        const formatted = formatGeometryIssuesForModel(report, card.label);
+        // 委派模式下对话模型只写说明书：反馈不带坐标，免得它把坐标抄进说明书
+        //（2026-11-25 诊断包 d5fafb2c，见 formatGeometryIssuesForBrief）。
+        const formatted = severeOnly
+          ? formatGeometryIssuesForBrief(report, card.label)
+          : formatGeometryIssuesForModel(report, card.label);
         if (!formatted) continue;
         allIssues.push(formatted);
         redrawCards.push(card.label);
@@ -20788,7 +20898,127 @@ this.logAssistantModelLabel(
     return {
       feedback: allIssues.join('\n\n'),
       scope: { redrawCards, preservedCards },
+      checkedCards,
     };
+  }
+
+  /**
+   * 几何重驱的新版比旧版更差时退回旧版（2026-11-25 诊断包 a956a423）。
+   *
+   * 现场：第二张登录图 severe=1 被打回重画，新版 severe=2（两组节点完全重叠、有框没有
+   * 文字），几何预算已用完只能放行 —— 用户拿到的是更差的那张。这里按标题对上重驱前记下
+   * 的旧版（geometryRedrawBaseline），新版 severe 严格更多时把旧版文档 HTML 覆盖到新卡上。
+   * 新卡的 view.id、标题、正文 embed 都不动，所以正文与历史回灌都不受影响。
+   *
+   * 必须在本轮结算（deferChatFinalCompletion）之前做完：流式中卡片不渲染，结算后才首次
+   * 拉文档，用户看到的就是退回后的版本。尽力而为，失败只留日志。
+   */
+  private async restoreBetterGeometryBaseline(
+    sessionId: string,
+    turn: ActiveTurn,
+    checkedCards: GeometryCardSeverity[],
+  ): Promise<void> {
+    const baseline = turn.geometryRedrawBaseline ?? [];
+    if (baseline.length === 0 || checkedCards.length === 0) return;
+    let stateDir = '';
+    try {
+      stateDir = this.engineManager.getStateDir();
+    } catch {
+      return;
+    }
+    if (!stateDir) return;
+    const baselineByTitle = new Map(baseline.map(card => [card.title, card]));
+    for (const card of checkedCards) {
+      const previous = baselineByTitle.get(card.title);
+      if (!previous || previous.viewId === card.viewId) continue;
+      if (card.severe <= previous.severe) continue;
+      const restored = await copyCanvasDocumentHtmlOnDisk(
+        stateDir,
+        `/__openclaw__/canvas/documents/${previous.viewId}/index.html`,
+        `/__openclaw__/canvas/documents/${card.viewId}/index.html`,
+      );
+      console.warn(
+        '[OpenClawRuntime] geometry redraw came out worse than the previous version; '
+        + (restored ? 'restored the previous version.' : 'failed to restore the previous version.'),
+        `sessionId=${sessionId}`,
+        `title=${card.title}`,
+        `previous=${previous.viewId} severe=${previous.severe}`,
+        `redrawn=${card.viewId} severe=${card.severe}`,
+      );
+    }
+  }
+
+  /**
+   * 正文里引用了不存在卡片的 embed ref（2026-11-25 会话 5971c6c1）。判据见
+   * coworkTurnRecovery.findDanglingCanvasEmbedRefs；这里只负责收集本轮上下文：
+   *   - 本轮 show_widget 返回的 view.id（turn.toolResultTextByToolCallId）；
+   *   - 本用户轮 show_widget 调用参数里的 name/title（renderer 会按别名映射，不算悬空）；
+   *   - 真实 id 形态的 ref 读盘确认文档存在（引用历史图 / 几何重驱复用原图）。
+   */
+  private collectDanglingCanvasEmbedRefs(sessionId: string, turn: ActiveTurn, text: string): string[] {
+    const references = extractCanvasEmbedReferences(text);
+    if (references.length === 0) return [];
+
+    const turnViewIds = new Set<string>();
+    for (const resultText of turn.toolResultTextByToolCallId.values()) {
+      const re = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/g;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(resultText))) turnViewIds.add(match[1]);
+    }
+
+    const turnAliases = new Set<string>();
+    const session = this.store.getSession(sessionId);
+    if (session) {
+      let lastUserIdx = -1;
+      for (let i = session.messages.length - 1; i >= 0; i--) {
+        if (session.messages[i].type === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const collect = (value: unknown) => {
+        const record = typeof value === 'string'
+          ? (() => { try { return JSON.parse(value) as unknown; } catch { return null; } })()
+          : value;
+        if (!isRecord(record)) return;
+        for (const key of ['name', 'title', 'widget_name', 'widgetName']) {
+          const alias = record[key];
+          if (typeof alias === 'string' && alias.trim()) turnAliases.add(alias.trim());
+        }
+      };
+      for (let i = lastUserIdx + 1; i < session.messages.length; i++) {
+        const message = session.messages[i];
+        if (message.type !== 'tool_use') continue;
+        const metadata = isRecord(message.metadata) ? message.metadata : {};
+        const input = metadata.toolInput;
+        collect(input);
+        if (isRecord(input)) {
+          for (const key of ['args', 'arguments', 'params', 'input']) collect(input[key]);
+        }
+      }
+    }
+
+    let documentsDir = '';
+    try {
+      const stateDir = this.engineManager.getStateDir();
+      if (stateDir) documentsDir = path.join(stateDir, 'canvas', 'documents');
+    } catch {
+      documentsDir = '';
+    }
+
+    return findDanglingCanvasEmbedRefs(references, {
+      turnViewIds,
+      turnAliases,
+      isRealDocumentId: ref => CANVAS_DOCUMENT_ID_RE.test(ref),
+      documentExists: (ref) => {
+        if (!documentsDir) return undefined;
+        try {
+          return fs.existsSync(path.join(documentsDir, ref));
+        } catch {
+          return undefined;
+        }
+      },
+    });
   }
 
   private async retryIncompletePlanModeResponse(
@@ -22043,6 +22273,12 @@ this.logAssistantModelLabel(
        */
       rawSvgInFinalText?: boolean;
       /**
+       * 正文 embed 引用了不存在的卡片（2026-11-25 会话 5971c6c1）：判据见
+       * coworkTurnRecovery.findDanglingCanvasEmbedRefs；refs 进重驱判词点名。
+       */
+      danglingCanvasEmbed?: boolean;
+      danglingCanvasEmbedRefs?: string[];
+      /**
        * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
        * 卡片存在文字与线段/框重叠、文字越界等几何问题。geometryFeedback 携带结构化
        * 错误描述（哪个标签、和哪条线/框、怎么修），重发时带给模型。
@@ -22288,6 +22524,7 @@ this.logAssistantModelLabel(
         // 流的重复计数给出。
         identicalToolCallLoop: input.identicalToolCallLoop !== undefined,
         rawSvgInFinalText: input.rawSvgInFinalText === true,
+        danglingCanvasEmbed: input.danglingCanvasEmbed === true,
         canvasGeometryIssues: input.canvasGeometryIssues === true,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
         endpointClosed: endpointClosedEvidence !== null,
@@ -22516,6 +22753,7 @@ this.logAssistantModelLabel(
       + `error=${String(errorMessage ?? '').slice(0, 120)}; `
       + `tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
     );
+    this.finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId, turn);
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -22541,7 +22779,8 @@ this.logAssistantModelLabel(
         retryError,
       );
       this.store.updateSession(sessionId, { status: 'error' });
-      this.emit('error', sessionId, retryMessage);
+      // 重发那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
+      if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
     });
     return true;
   }
@@ -22564,6 +22803,8 @@ this.logAssistantModelLabel(
       stopReason?: string | null;
       /** 同参数死循环的取证（见 maybeAutoRetryTurn 同名字段）—— 重发判词要用它点名。 */
       identicalToolCallLoop?: { toolName: string; repeats: number };
+      /** 正文 embed 悬空的 ref（2026-11-25）—— 重发判词点名，模型补调 show_widget。 */
+      danglingCanvasEmbedRefs?: string[];
       /** 几何校验闭环（2026-11-16）：canvas 卡片几何重叠的结构化反馈，重发时带给模型。 */
       geometryFeedback?: string;
       /** 几何重驱只重画问题图（2026-11-22）；非几何重驱不传。 */
@@ -22591,7 +22832,10 @@ this.logAssistantModelLabel(
     // 2026-11-23：判词与用户原话分开传 —— prompt 保持 resendPayload.prompt（用户原话），
     // 判词走 RunTurnOptions.recoveryDirective 进 [Client recovery directive] 段。
     const recoveryDirective = buildTurnRecoveryDirective(
-      { identicalToolCallLoop: input.identicalToolCallLoop },
+      {
+        identicalToolCallLoop: input.identicalToolCallLoop,
+        danglingCanvasEmbedRefs: input.danglingCanvasEmbedRefs,
+      },
       input.geometryScope,
       input.geometryFeedback,
     );
@@ -22648,6 +22892,7 @@ this.logAssistantModelLabel(
       sessionId,
       (this.turnRecoveryStepCounters.get(sessionId) ?? 0) + 1,
     );
+    this.finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId, turn);
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -22665,6 +22910,7 @@ this.logAssistantModelLabel(
       // 2026-11-17：几何重驱计数同样传递 —— 重驱后的新 turn 要记得「本用户轮已经
       // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
       turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
+      geometryRedrawBaseline: turn.geometryRedrawBaseline,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -22672,7 +22918,8 @@ this.logAssistantModelLabel(
         retryError,
       );
       this.store.updateSession(sessionId, { status: 'error' });
-      this.emit('error', sessionId, retryMessage);
+      // 重驱那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
+      if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
     });
   }
 
@@ -25051,6 +25298,8 @@ this.logAssistantModelLabel(
     const pending = this.pendingTurns.get(sessionId);
     if (!pending) return;
     this.pendingTurns.delete(sessionId);
+    // 走到 rejectTurn 的出口都已先落条 + emit('error')，打上标记供重驱的 .catch 识别。
+    markTurnErrorSurfaced(error);
     pending.reject(error);
   }
 

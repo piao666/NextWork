@@ -10,6 +10,7 @@ import {
   isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
+import { CANVAS_DOCUMENT_ID_RE } from '../../../shared/canvas/constants';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -21,8 +22,8 @@ import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ExecutionIconName } from '../icons/executionIconPaths';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
-import type { MediaPollingGroup } from './MediaPollingIndicator';
 import { ActivityStepKind } from './constants';
+import type { MediaPollingGroup } from './MediaPollingIndicator';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -1303,8 +1304,6 @@ export const getCanvasWidgetAliases = (toolInput: unknown): string[] => {
   return [...aliases];
 };
 
-const CANVAS_DOC_ID_RE = /^cv_[0-9a-z]+$/i;
-
 /**
  * 把正文 `[embed ...]` 解析成真正可加载的卡片。
  *
@@ -1335,7 +1334,9 @@ export const resolveCanvasEmbedPayload = (
     source.aliases.includes(ref) || source.payload.title === ref
   ));
   if (byAlias) return merge(byAlias);
-  if (CANVAS_DOC_ID_RE.test(ref)) return embed;
+  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
+  // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
+  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
   if (embed.title) {
     const byTitle = [...sources].reverse().find((source) => (
       source.payload.title === embed.title || source.aliases.includes(embed.title!)
@@ -1343,6 +1344,37 @@ export const resolveCanvasEmbedPayload = (
     if (byTitle) return merge(byTitle);
   }
   return null;
+};
+
+/**
+ * 流式正文末尾还没写完的 `[embed …` 标记先不显示（2026-11-25）。
+ *
+ * 引用的卡片流式中也渲染之后，模型逐字输出时正文尾巴会短暂出现 `[embed ref="cv_0a1` 这类
+ * 半截标记：既不是完整标记（切不成卡片），又会以原文露出来，写完的一瞬间才变成卡片。
+ * 判据：**最后一个** `[embed`（不分大小写、不在代码围栏里）之后，在同一行内还没出现 `]`
+ * 或 `/>` —— 完整自闭合 / 宽松写法都以 `]` 收尾，成对写法的开标签也以 `]` 收尾，HTML 风格
+ * 的 `/>` 解析器也认。只截末尾这一段，
+ * 前面已写完的标记照常解析。也覆盖只写出 `[` / `[e` / `[emb` 这种更短的前缀。
+ * 只在流式中调用：轮次结束后正文是什么就显示什么（真写坏的标记仍按原样露出，便于发现）。
+ */
+const PARTIAL_EMBED_PREFIX_RE = /\[(?:e(?:m(?:b(?:e(?:d)?)?)?)?)?$/i;
+
+export const hidePartialTrailingCanvasEmbed = (content: string): string => {
+  const raw = content ?? '';
+  const lower = raw.toLowerCase();
+  const start = lower.lastIndexOf('[embed');
+  // 写完的标记以 `]` 收尾；HTML 风格的 `/>`（漏写 `]`，解析器也按自闭合认）同样算写完。
+  const tail = raw.slice(start);
+  if (start >= 0 && !tail.includes(']') && !tail.includes('/>')) {
+    const fenced = fencedCodeSpans(raw).some(([from, to]) => start >= from && start < to);
+    // 标记不会跨行；同一行没写完才算半截（避免把后面整段正文吞掉）。
+    if (!fenced && !tail.includes('\n')) return raw.slice(0, start).replace(/\s+$/, '');
+  }
+  const prefix = PARTIAL_EMBED_PREFIX_RE.exec(raw);
+  if (prefix && !fencedCodeSpans(raw).some(([from, to]) => prefix.index >= from && prefix.index < to)) {
+    return raw.slice(0, prefix.index).replace(/\s+$/, '');
+  }
+  return raw;
 };
 
 /** 只保留文字：用于搜索、复制、列表摘要这类不需要卡片的位置。 */

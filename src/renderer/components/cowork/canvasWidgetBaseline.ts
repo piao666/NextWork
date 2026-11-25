@@ -86,6 +86,19 @@ svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
  * class，可能由样式表控制），补 `fill:none`；算出来不描边的线补默认描边色。
  * 闭合 path（形状、箭头）和 marker / defs 内的元素不动。
  */
+/*
+ * 2026-11-24（会话 01e03dcb，饼图改环形图）：模型给环形分段 `<circle>` 加了
+ * `vector-effect="non-scaling-stroke"`，dasharray / dashoffset 随之按屏幕像素计算，
+ * SVG 被缩小后屏幕周长变短、偏移却不变，后几段被挤出圆周消失，放大窗口才完整。
+ * `arcs` 兜底历史图：dasharray 一个周期 ≥ 周长 90% 的圆（圆弧分段 / 进度环）去掉
+ * vector-effect（属性与内联 style 都清）。新图由主进程 widgetArcStrokeFix 出图时就去掉。
+ */
+/*
+ * 2026-11-25（用户登录流程图现场）：根 SVG 的 `<title>` 被浏览器显示成原生悬浮提示，鼠标一停就在
+ * 图上弹出「用户登录流程图」方框，用户以为是多画了一个节点。`rootTitle` 把根节点的直接子 `<title>`
+ * 转存到 aria-label（已有则不覆盖）后移除，无障碍信息不丢。只动根上的标题：节点内的 `<title>`
+ * （设计规范允许把副标题 / 备注放进去）仍是悬浮看详情的入口。
+ */
 const SVG_NO_UPSCALE_SCRIPT = `<script data-nextwork-widget-svg-cap>(()=>{
 const roots=()=>[...document.querySelectorAll('svg[viewBox]')].filter(el=>!(el.parentElement&&el.parentElement.closest('svg')));
 const vbOf=el=>{const v=(el.getAttribute('viewBox')||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>0&&v[3]>0?v:null;};
@@ -105,7 +118,14 @@ const open=tag==='path'?!/[zZ]/.test(p.getAttribute('d')||''):true;
 if(open&&!hasFill(p,root))p.style.fill='none';
 const cs=getComputedStyle(p);
 if(cs.stroke==='none'&&(tag==='line'||cs.fill==='none'))p.style.stroke='var(--border-strong, #94a3b8)';}};
-const run=()=>{for(const el of roots()){lines(el);fit(el);cap(el);}};
+const dashLen=raw=>{if(!raw||/^\\s*none\\s*$/i.test(raw))return 0;const v=String(raw).trim().split(/[\\s,]+/).map(parseFloat);if(!v.length||v.some(n=>!Number.isFinite(n)||n<0))return 0;const s=v.reduce((a,b)=>a+b,0);return v.length%2?s*2:s;};
+const arcs=root=>{for(const c of root.querySelectorAll('circle')){
+const ve=c.getAttribute('vector-effect');if(!(ve&&/non-scaling-stroke/i.test(ve))&&!(c.style&&/non-scaling-stroke/i.test(c.style.vectorEffect||'')))continue;
+const r=parseFloat(c.getAttribute('r'));if(!(r>0))continue;
+if(dashLen((c.style&&c.style.strokeDasharray)||c.getAttribute('stroke-dasharray'))<2*Math.PI*r*0.9)continue;
+c.removeAttribute('vector-effect');if(c.style)c.style.vectorEffect='';}};
+const rootTitle=el=>{for(const t of [...el.children]){if((t.tagName||'').toLowerCase()!=='title')continue;const s=(t.textContent||'').trim();if(s&&!el.hasAttribute('aria-label'))el.setAttribute('aria-label',s);t.remove();}};
+const run=()=>{for(const el of roots()){rootTitle(el);lines(el);arcs(el);fit(el);cap(el);}};
 run();addEventListener('DOMContentLoaded',run);addEventListener('load',run);
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
 })();</script>`;

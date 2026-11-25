@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkActivityStage } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../types/cowork';
@@ -15,8 +15,8 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityRepeatKey,
-  getCanvasWidgetAliases,
   getActivityStepDisplay,
+  getCanvasWidgetAliases,
   getShellCommandDescription,
   getStreamingActivityStatusText,
   getToolActivityDetail,
@@ -25,8 +25,9 @@ import {
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
-  getTurnAnswerStartIndex,
   getToolStepDisplay,
+  getTurnAnswerStartIndex,
+  hidePartialTrailingCanvasEmbed,
   isActivityConsolidatedItem,
   isCronThinkingRestatementSegment,
   isHiddenTurnItem,
@@ -501,6 +502,18 @@ test('tool activity detail exposes useful safe search and browser targets', () =
 test('tool display names brand the skin workflow tools', () => {
   expect(getToolDisplayName('lobsterai_skin_manage')).toBe('NextWork 外观定制');
   expect(getToolDisplayName('lobsterai_image_generate')).toBe('图片生成');
+});
+
+test('tool display names hide built-in lobster MCP server names', () => {
+  expect(getToolDisplayName('lobster-excel__excel_read')).toBe('读取表格');
+  expect(getToolDisplayName('lobster-excel__excel_edit')).toBe('编辑表格');
+  expect(getToolDisplayName('mcp:lobster-excel:lobster-excel__excel_read')).toBe('读取表格');
+  expect(getToolDisplayName('lobster-word__word_read')).toBe('读取文档');
+  expect(getToolDisplayName('lobster-ppt__ppt_edit')).toBe('编辑演示文稿');
+  expect(getToolDisplayName('lobster-browser-credentials__login_with_saved_credential'))
+    .toBe('login_with_saved_credential');
+  expect(getToolActivityText('lobster-excel__excel_read', { path: '/tmp/图标.xlsx' }, 'running'))
+    .not.toMatch(/lobster/i);
 });
 
 test('tool input summary brands skin management actions', () => {
@@ -1411,6 +1424,38 @@ test('stripCanvasEmbedMarkers: removes the shortcode and collapses leftover blan
   expect(stripCanvasEmbedMarkers('没有标记的正文')).toBe('没有标记的正文');
 });
 
+// 2026-11-25：引用的卡片流式中也渲染后，正文尾巴上没写完的 `[embed …` 先不露原文。
+describe('hidePartialTrailingCanvasEmbed', () => {
+  test('cuts an unfinished trailing marker, keeps text before it', () => {
+    expect(hidePartialTrailingCanvasEmbed('说明一\n\n[embed ref="cv_0a1')).toBe('说明一');
+    expect(hidePartialTrailingCanvasEmbed('说明一 [embed ref="cv_0a1" title="登录流程图" height="5')).toBe('说明一');
+  });
+
+  test('cuts shorter prefixes of the marker at the very end', () => {
+    for (const tail of ['[', '[e', '[emb', '[embed', '[EMBED']) {
+      expect(hidePartialTrailingCanvasEmbed(`说明一\n\n${tail}`)).toBe('说明一');
+    }
+  });
+
+  test('keeps completed markers (all endings) untouched', () => {
+    for (const marker of ['[embed ref="cv_1" /]', '[embed ref="cv_1" />', '[embed ref="cv_1" /"]']) {
+      const content = `说明一\n\n${marker}`;
+      expect(hidePartialTrailingCanvasEmbed(content)).toBe(content);
+    }
+    const twoMarkers = '[embed ref="cv_1" /]\n\n说明\n\n[embed ref="cv_2';
+    expect(hidePartialTrailingCanvasEmbed(twoMarkers)).toBe('[embed ref="cv_1" /]\n\n说明');
+  });
+
+  test('does not touch ordinary brackets, markers followed by more lines, or fenced examples', () => {
+    expect(hidePartialTrailingCanvasEmbed('数组 [1, 2]')).toBe('数组 [1, 2]');
+    expect(hidePartialTrailingCanvasEmbed('参见 [链接')).toBe('参见 [链接');
+    const brokenThenText = '[embed ref="cv_1"\n后面还有正文';
+    expect(hidePartialTrailingCanvasEmbed(brokenThenText)).toBe(brokenThenText);
+    const fenced = '示例：\n```\n[embed ref="cv_1';
+    expect(hidePartialTrailingCanvasEmbed(fenced)).toBe(fenced);
+  });
+});
+
 test('resolveCanvasEmbedPayload: maps a name-based ref to the real show_widget card', () => {
   const real = {
     url: '/__openclaw__/canvas/documents/cv_f59bc25069bc4c96a4e92956fdadb9a6/index.html',
@@ -1438,9 +1483,20 @@ test('resolveCanvasEmbedPayload: drops unknown non-id refs instead of rendering 
   if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
   expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
   // 真实文档 id 即使本轮没有对应工具结果（例如引用历史图）也照常渲染。
-  const [idSegment] = splitAssistantContentByCanvasEmbeds('[embed ref="cv_abc123" /]');
+  const realId = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
+  const [idSegment] = splitAssistantContentByCanvasEmbeds(`[embed ref="${realId}" /]`);
   if (idSegment.kind !== 'canvas') throw new Error('expected canvas segment');
-  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe('cv_abc123');
+  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe(realId);
+});
+
+// 2026-11-25（会话 5971c6c1「缅甸呢」）：本轮没调 show_widget，正文写了
+// `[embed ref="cv_placeholder" …]`。只看 `cv_` 前缀会把它当真实文档 → 404 卡片。
+test('resolveCanvasEmbedPayload: drops fabricated cv_-prefixed refs that are not real document ids', () => {
+  for (const ref of ['cv_placeholder', 'cv_abc123', 'cv_new_fix_2026']) {
+    const [segment] = splitAssistantContentByCanvasEmbeds(`[embed ref="${ref}" title="缅甸分区最佳出行月份" height="340" /]`);
+    if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+    expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
+  }
 });
 
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，

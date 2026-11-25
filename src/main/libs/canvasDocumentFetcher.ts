@@ -34,6 +34,44 @@ export const readCanvasDocumentHtmlFromDisk = async (
   stateDir: string,
   rawPath: string,
 ): Promise<string | null> => {
+  const filePath = await resolveCanvasDocumentFileOnDisk(stateDir, rawPath);
+  if (!filePath) return null;
+  try {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size > MAX_HTML_CHARS * 4) return null;
+    const html = await fs.readFile(filePath, 'utf8');
+    return html.length > MAX_HTML_CHARS ? null : html;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * 用另一份 canvas 文档的 HTML 覆盖目标文档（2026-11-25 诊断包 a956a423：几何重驱后的新版
+ * 比旧版更差时，退回旧版）。两端路径的校验与 readCanvasDocumentHtmlFromDisk 同一套 ——
+ * 只认 documents 目录内的 `.html`，目标必须已存在（只覆盖、不新建）。成功返回 true。
+ */
+export const copyCanvasDocumentHtmlOnDisk = async (
+  stateDir: string,
+  fromRawPath: string,
+  toRawPath: string,
+): Promise<boolean> => {
+  const html = await readCanvasDocumentHtmlFromDisk(stateDir, fromRawPath);
+  if (html == null) return false;
+  const target = await resolveCanvasDocumentFileOnDisk(stateDir, toRawPath);
+  if (!target) return false;
+  try {
+    await fs.writeFile(target, html, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const resolveCanvasDocumentFileOnDisk = async (
+  stateDir: string,
+  rawPath: string,
+): Promise<string | null> => {
   if (!stateDir || !isAllowedCanvasDocumentPath(rawPath)) return null;
   const relative = rawPath.trim().replace(/[?#].*$/, '').slice(CANVAS_DOCUMENT_PATH_PREFIX.length);
   const segments: string[] = [];
@@ -55,10 +93,7 @@ export const readCanvasDocumentHtmlFromDisk = async (
     const documentsDir = await fs.realpath(path.join(stateDir, 'canvas', 'documents'));
     const filePath = await fs.realpath(path.join(documentsDir, ...segments));
     if (!filePath.startsWith(`${documentsDir}${path.sep}`)) return null;
-    const stat = await fs.stat(filePath);
-    if (!stat.isFile() || stat.size > MAX_HTML_CHARS * 4) return null;
-    const html = await fs.readFile(filePath, 'utf8');
-    return html.length > MAX_HTML_CHARS ? null : html;
+    return filePath;
   } catch {
     return null;
   }

@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 // 断网闸门用例要改 `net.isOnline()` 的返回值（vi.spyOn）—— 直接 import 拿到的是
 // 上面 vi.mock 工厂造的那个对象，spy 改的就是被测代码看到的那一个。
 import { net } from 'electron';
-import { expect, test, vi } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: {
@@ -11430,6 +11430,229 @@ test('the same failed run reported twice spends only one recovery step', async (
   } finally {
     vi.useRealTimers();
   }
+});
+
+// 2026-11-25 诊断包 a956a423：几何重驱后的登录图 severe 1 → 2（节点重叠、空框），
+// 几何预算已用完只能放行。新版比旧版更差时，用旧版文档覆盖新卡。
+describe('geometry redraw that comes out worse falls back to the previous version (2026-11-25 a956a423)', () => {
+  const BAD_TEXT_OUT = '<svg viewBox="0 0 200 100"><text x="190" y="50">很长很长很长的标签</text></svg>';
+  const GOOD = '<svg viewBox="0 0 200 100"><text x="20" y="50">好</text></svg>';
+  const WORSE = '<svg viewBox="0 0 200 100">'
+    + '<rect x="10" y="10" width="80" height="40"/><rect x="20" y="20" width="80" height="40"/>'
+    + '<text x="190" y="50">很长很长很长的标签</text></svg>';
+
+  const setup = (docs: Record<string, string>) => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geometry-baseline-'));
+    for (const [id, svg] of Object.entries(docs)) {
+      const dir = path.join(stateDir, 'canvas', 'documents', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), `<html><body>${svg}</body></html>`);
+    }
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '画登录流程图', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store as never, { getStateDir: () => stateDir } as never);
+    const turn = createActiveTurn(session.id, `agent:main:lobsterai:${session.id}`, 'run-geometry-baseline');
+    const inner = adapter as unknown as {
+      collectCanvasGeometryFeedback(sessionId: string, turn: unknown): Promise<{
+        checkedCards: Array<{ title: string; viewId: string; severe: number }>;
+      } | null>;
+      restoreBetterGeometryBaseline(
+        sessionId: string,
+        turn: unknown,
+        checked: Array<{ title: string; viewId: string; severe: number }>,
+      ): Promise<void>;
+    };
+    const readDoc = (id: string) => fs.readFileSync(path.join(stateDir, 'canvas', 'documents', id, 'index.html'), 'utf8');
+    const addCard = (viewId: string, title: string) => {
+      turn.toolResultTextByToolCallId.set(`call-${viewId}`, JSON.stringify({
+        kind: 'canvas',
+        presentation: { title },
+        view: { id: viewId, url: `/__openclaw__/canvas/documents/${viewId}/index.html` },
+      }));
+    };
+    return { stateDir, session, turn, inner, readDoc, addCard };
+  };
+
+  test('records per-card severe counts keyed by title', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_refund_v1: GOOD });
+    try {
+      h.addCard('cv_login_v1', '登录流程图');
+      h.addCard('cv_refund_v1', '退款流程图');
+      const feedback = await h.inner.collectCanvasGeometryFeedback(h.session.id, h.turn);
+      expect(feedback?.checkedCards).toEqual([
+        { title: '登录流程图', viewId: 'cv_login_v1', severe: 1 },
+        { title: '退款流程图', viewId: 'cv_refund_v1', severe: 0 },
+      ]);
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores the previous version when the redraw has more severe issues', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_login_v2: WORSE });
+    try {
+      h.turn.geometryRedrawBaseline = [{ title: '登录流程图', viewId: 'cv_login_v1', severe: 1 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, [
+        { title: '登录流程图', viewId: 'cv_login_v2', severe: 2 },
+      ]);
+      expect(h.readDoc('cv_login_v2')).toBe(h.readDoc('cv_login_v1'));
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps the redraw when it is no worse, or when no previous version matches by title', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_login_v2: WORSE, cv_refund_v2: WORSE });
+    try {
+      const before = h.readDoc('cv_login_v2');
+      h.turn.geometryRedrawBaseline = [{ title: '登录流程图', viewId: 'cv_login_v1', severe: 2 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, [
+        { title: '登录流程图', viewId: 'cv_login_v2', severe: 2 },
+        { title: '退款流程图', viewId: 'cv_refund_v2', severe: 5 },
+      ]);
+      expect(h.readDoc('cv_login_v2')).toBe(before);
+      expect(h.readDoc('cv_refund_v2')).toBe(`<html><body>${WORSE}</body></html>`);
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// 2026-11-25 诊断包 a956a423（断网现场）：正文流到一半断网 → 自愈重驱接手。
+//   ① 流到一半的那段正文落库后一直是 isStreaming:true、没有 model —— 气泡缺模型名；
+//   ② 重驱那一轮自己已落中性提示并 emit('error')，重驱的 .catch 又 emit 一次，
+//      main.ts 再落一条红色错误 —— 同一次失败两条提示。
+describe('recovery re-drive after a mid-stream disconnect (2026-11-25 a956a423)', () => {
+  const failWithTimeout = (h: ReturnType<typeof createTurnRecoveryHarness>) => {
+    h.adapter.handleChatEvent({
+      state: 'error',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      errorMessage: 'LLM request timed out.',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+  };
+
+  test('finalizes the interrupted streaming answer with the turn model before re-driving', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-midstream-disconnect');
+      const partial = h.store.addMessage(h.session.id, {
+        type: 'assistant',
+        content: '已经按常见的通用业务流程画好两张图',
+        metadata: { isStreaming: true, isFinal: false },
+      }) as { id: string; content: string; metadata: Record<string, unknown> };
+      h.turn.assistantMessageId = partial.id;
+      h.turn.currentAssistantSegmentText = partial.content;
+      const updates: Array<[string, Record<string, unknown> | undefined]> = [];
+      h.adapter.on('messageUpdate', (_sessionId, messageId, _content, metadata) => {
+        updates.push([messageId, metadata as Record<string, unknown> | undefined]);
+      });
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(partial.metadata).toMatchObject({
+        isStreaming: false,
+        isFinal: true,
+        model: 'lobsterai-server/deepseek-v4.1-flash',
+      });
+      expect(updates.some(([id, metadata]) => id === partial.id && metadata?.isStreaming === false)).toBe(true);
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('leaves an already-final answer untouched', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-final-then-redrive');
+      const finalAnswer = h.store.addMessage(h.session.id, {
+        type: 'assistant',
+        content: '两张流程图都画好了',
+        metadata: { isStreaming: false, isFinal: true, model: 'deepseek-v4.1-flash-1017' },
+      }) as { id: string; metadata: Record<string, unknown> };
+      h.turn.assistantMessageId = finalAnswer.id;
+      h.turn.currentAssistantSegmentText = '两张流程图都画好了（被截断的旧值）';
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(finalAnswer).toMatchObject({
+        content: '两张流程图都画好了',
+        metadata: { isStreaming: false, isFinal: true, model: 'deepseek-v4.1-flash-1017' },
+      });
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not emit a second error when the re-driven turn already surfaced its own failure', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-redrive-surfaced');
+      const surfaced = new Error('网络连接失败，请检查网络设置后重试。');
+      const rejectTurn = (h.adapter as unknown as {
+        rejectTurn(sessionId: string, error: Error): void;
+      }).rejectTurn.bind(h.adapter);
+      // 重驱那一轮：自己落条 + emit('error')，再 rejectTurn（与 handleChatError 收尾同序）。
+      h.runTurnSpy.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+        (h.adapter as unknown as { pendingTurns: Map<string, unknown> }).pendingTurns
+          .set(h.session.id, { resolve: () => undefined, reject });
+        h.adapter.emit('error', h.session.id, '连接中断，稍后再试，或更换其他模型。');
+        rejectTurn(h.session.id, surfaced);
+      }));
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(h.errorSpy).toHaveBeenCalledOnce();
+      expect(h.errorSpy).toHaveBeenCalledWith(h.session.id, '连接中断，稍后再试，或更换其他模型。');
+      expect(h.session.status).toBe('error');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('still reports a re-drive that fails before the turn starts', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-redrive-prestart');
+      h.runTurnSpy.mockRejectedValueOnce(new Error('OpenClaw gateway client is unavailable.'));
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.errorSpy).toHaveBeenCalledWith(h.session.id, 'OpenClaw gateway client is unavailable.');
+      expect(h.session.status).toBe('error');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
 });
 
 // 结构化判据必须真的接进来：`providerRuntimeFailureKind=empty_response` 这类形态

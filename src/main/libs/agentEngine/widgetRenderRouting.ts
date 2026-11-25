@@ -25,11 +25,13 @@ export const WIDGET_RENDER_PROVIDER = 'lobsterai-server';
 export const WidgetBriefMarker = {
   Revision: '修改上一张图',
   Dissatisfied: '用户明确不满',
+  /** 可选行：用户本轮明确要求的图数超过每轮上限时写「是」，本轮不再按上限拦截。 */
+  MoreWidgets: '用户要求多图',
 } as const;
 
 export type ParsedWidgetInput =
   | { kind: 'code' }
-  | { kind: 'brief'; revision: boolean; dissatisfied: boolean; brief: string };
+  | { kind: 'brief'; revision: boolean; dissatisfied: boolean; moreWidgets: boolean; brief: string };
 
 const YES_PATTERN = /^(?:是|yes|true|y)$/i;
 
@@ -58,9 +60,80 @@ export const parseWidgetInput = (input: string): ParsedWidgetInput => {
     kind: 'brief',
     revision: readMarker(brief, WidgetBriefMarker.Revision) === true,
     dissatisfied: readMarker(brief, WidgetBriefMarker.Dissatisfied) === true,
+    moreWidgets: readMarker(brief, WidgetBriefMarker.MoreWidgets) === true,
     brief,
   };
 };
+
+const normalizeQuotaTitle = (title: string | undefined): string => (title ?? '').trim().toLowerCase();
+
+type TurnWidgetQuota = {
+  userMessageId: string;
+  titles: Set<string>;
+  unlimited: boolean;
+};
+
+/**
+ * 每轮出图张数上限（2026-11-25 用户要求：每轮最多 4 张，用户明确要更多时以用户为准）。
+ *
+ * 只靠提示词管不住：此前提示词写着「一轮里可以也应该多次调用」，模型按概念逐节画，
+ * 一轮画 5–7 张。这里在出图委派入口按「会话 + 用户消息 id」计数：
+ *
+ * - 计的是**不同标题**的图：几何校验重驱、改图会用同一标题重画，不多占名额；
+ * - `修改上一张图: 是` 的调用不占名额、不拦（重画已有的图，标题偶尔会改）；
+ * - 本轮任一张说明书写了 `用户要求多图: 是`，本轮不再拦；
+ * - 拿不到用户消息 id 时不拦（宁可放过，不误拦正常出图）。
+ *
+ * 只保留每个会话当前这条用户消息的计数，新消息到来即重置。
+ */
+export class WidgetTurnQuota {
+  private readonly sessions = new Map<string, TurnWidgetQuota>();
+
+  constructor(private readonly limit: number) {}
+
+  /** 允许出图返回 true 并记下这张；超出上限返回 false（不记）。 */
+  admit(
+    sessionId: string,
+    userMessageId: string | null,
+    input: { title?: string; revision: boolean; moreWidgets: boolean },
+  ): boolean {
+    if (!userMessageId) return true;
+    let state = this.sessions.get(sessionId);
+    if (!state || state.userMessageId !== userMessageId) {
+      state = { userMessageId, titles: new Set(), unlimited: false };
+      this.sessions.set(sessionId, state);
+    }
+    if (input.moreWidgets) state.unlimited = true;
+    const key = normalizeQuotaTitle(input.title);
+    if (state.titles.has(key) || input.revision) return true;
+    if (!state.unlimited && state.titles.size >= this.limit) return false;
+    state.titles.add(key);
+    return true;
+  }
+
+  clear(sessionId?: string): void {
+    if (sessionId) this.sessions.delete(sessionId);
+    else this.sessions.clear();
+  }
+}
+
+/**
+ * 说明书里用户是不是明确要求调整颜色（加深 / 变浅 / 换色）。
+ *
+ * 2026-11-25 诊断包 79739252：「把 A、B 的柱子颜色改深一点」画出来后，出图后的程序统一改色
+ * （widgetChartColorFix）会把单序列柱改回 80% / 45% 的标准配色，用户要的加深被直接抹掉。
+ * 用户点名要的颜色优先于默认配色，命中时跳过程序改色。
+ *
+ * 只认「颜色词 + 调整动作」或明确的调色动词；「沿用上一版的深色配色」这类沿用描述不算。
+ */
+const COLOR_CHANGE_PATTERNS: RegExp[] = [
+  /(?:颜色|配色|色系|色调|填充色|柱色|主色)[^\n。；;，,]{0,12}?(?:改|换|调|加深|变深|深一|深些|深点|更深|浅一|浅些|浅点|更浅|变浅|亮一|暗一|太浅|太深|太淡)/,
+  /(?:加深|调深|变深|调浅|变浅|换色|改色|换个颜色|换种颜色)/,
+  /(?:换成|改成|改为|换为|用)[^\n。；;，,]{0,6}?(?:红|橙|黄|绿|青|蓝|紫|粉|灰|黑|棕)色/,
+];
+
+export const briefRequestsColorChange = (brief: string): boolean =>
+  COLOR_CHANGE_PATTERNS.some(pattern => pattern.test(brief));
 
 type SessionDissatisfaction = {
   count: number;

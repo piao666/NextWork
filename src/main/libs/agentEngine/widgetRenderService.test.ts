@@ -97,6 +97,87 @@ describe('WidgetRenderService', () => {
     expect(generate.mock.calls[2][0].input).toContain('上一版 widget 代码');
   });
 
+  test('改图随附上一版代码时写明：图型变了只沿用数据和文字，版式按新图型重画（2026-11-24 柱状图改饼图现场）', async () => {
+    const generate = vi.fn().mockResolvedValue(SVG);
+    const message = { value: 'm1' };
+    const service = createService(generate, message);
+    await service.handle(request('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 80、C 120'));
+    message.value = 'm2';
+    await service.handle(request('修改上一张图: 是\n用户明确不满: 否\n改成饼图'));
+    const input = generate.mock.calls[1][0].input as string;
+    expect(input).toContain('上一版 widget 代码');
+    expect(input).toContain('若说明书的图型与上一版不同');
+    expect(input).toContain('按新图型的设计规范重画');
+  });
+
+  describe('改图底稿按图标题取（2026-11-25 诊断包 a956a423）', () => {
+    const LOGIN = '<svg viewBox="0 0 200 100"><text x="20" y="50">登录</text></svg>';
+    const REFUND = '<svg viewBox="0 0 200 100"><text x="20" y="50">退款</text></svg>';
+    const draw = (title: string, widgetCode: string) => ({ sessionKey: 'k', title, widgetCode });
+
+    test('同一轮先画登录图再画退款图，改登录图时随附的是登录图而不是最后画的退款图', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(LOGIN)
+        .mockResolvedValueOnce(REFUND)
+        .mockResolvedValueOnce(LOGIN);
+      const service = createService(generate);
+      await service.handle(draw('登录流程图', '修改上一张图: 否\n用户明确不满: 否\n画登录流程'));
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      await service.handle(draw('登录流程图', '修改上一张图: 是\n用户明确不满: 否\n只修正版式'));
+      const input = generate.mock.calls[2][0].input as string;
+      expect(input).toContain('上一版 widget 代码');
+      expect(input).toContain('登录');
+      expect(input).not.toContain('退款');
+    });
+
+    test('会话里画过多张、标题都对不上：不给底稿，按说明书重画', async () => {
+      const generate = vi.fn().mockResolvedValue(SVG);
+      const service = createService(generate);
+      await service.handle(draw('登录流程图', '修改上一张图: 否\n用户明确不满: 否\n画登录流程'));
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      await service.handle(draw('注册流程图', '修改上一张图: 是\n用户明确不满: 否\n改一下'));
+      expect(generate.mock.calls[2][0].input).not.toContain('上一版 widget 代码');
+    });
+
+    test('会话里只有一张图时改了标题也能拿到底稿（柱状图改饼图）', async () => {
+      const generate = vi.fn().mockResolvedValue(SVG);
+      const service = createService(generate);
+      await service.handle(draw('季度营收柱状图', '修改上一张图: 否\n用户明确不满: 否\n柱状图'));
+      await service.handle(draw('季度营收饼图', '修改上一张图: 是\n用户明确不满: 否\n改成饼图'));
+      expect(generate.mock.calls[1][0].input).toContain('上一版 widget 代码');
+    });
+
+    // 2026-11-25 会话 7ece4db7：几何重驱重画时主模型写了「修改上一张图: 否」，出图模型从头重画，
+    // 退款图连线从 12 根掉到 2 根。同一条用户消息里同标题再画一次只可能是重画。
+    test('同一条用户消息里同标题再画一次（写了「否」）：照样带上上一版当底稿', async () => {
+      const generate = vi.fn().mockResolvedValueOnce(REFUND).mockResolvedValueOnce(REFUND);
+      const service = createService(generate);
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程，修正排版'));
+      const input = generate.mock.calls[1][0].input as string;
+      expect(input).toContain('上一版 widget 代码');
+      expect(input).toContain('退款');
+    });
+
+    test('新的用户消息里同标题画新图（写了「否」）：不带底稿', async () => {
+      const generate = vi.fn().mockResolvedValue(REFUND);
+      const message = { value: 'm1' };
+      const service = createService(generate, message);
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      message.value = 'm2';
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n再画一张退款流程'));
+      expect(generate.mock.calls[1][0].input).not.toContain('上一版 widget 代码');
+    });
+
+    test('同一条消息里不同标题（写了「否」）：不带底稿', async () => {
+      const generate = vi.fn().mockResolvedValue(SVG);
+      const service = createService(generate);
+      await service.handle(draw('登录流程图', '修改上一张图: 否\n用户明确不满: 否\n画登录流程'));
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      expect(generate.mock.calls[1][0].input).not.toContain('上一版 widget 代码');
+    });
+  });
+
   test('用户中途没表达不满，计数清零，不升 pro', async () => {
     const generate = vi.fn().mockResolvedValue(SVG);
     const message = { value: 'm1' };
@@ -232,6 +313,21 @@ describe('WidgetRenderService', () => {
       expect(generate.mock.calls[1][0].input).toContain('很长很长的文字');
     });
 
+    test('修复清单与说明书分段：程序给的坐标不被「说明书坐标一律忽略」抹掉（2026-11-25 诊断包 d5fafb2c）', async () => {
+      const generate = vi.fn().mockResolvedValueOnce(BAD).mockResolvedValueOnce(GOOD);
+      await make(generate).handle(request('画图'));
+      const input: string = generate.mock.calls[1][0].input;
+      const briefStart = input.indexOf('# 绘图说明书');
+      const repairStart = input.indexOf('# 上一版的几何问题');
+      expect(briefStart).toBeGreaterThanOrEqual(0);
+      expect(repairStart).toBeGreaterThan(briefStart);
+      // 说明书段（到下一个一级标题为止）里不含修复清单。
+      const briefSection = input.slice(briefStart, input.indexOf('\n\n# ', briefStart + 1));
+      expect(briefSection).not.toContain('很长很长的文字');
+      expect(input.slice(repairStart)).toContain('很长很长的文字');
+      expect(input.slice(repairStart)).toContain('不受上面「说明书坐标一律忽略」的约束');
+    });
+
     test('没有 severe：不触发修复', async () => {
       const generate = vi.fn().mockResolvedValue(GOOD);
       await make(generate).handle(request('画图'));
@@ -243,6 +339,25 @@ describe('WidgetRenderService', () => {
       const result = await make(generate).handle(request('画图'));
       expect(result).toMatchObject({ action: 'replace', widgetCode: BAD });
       expect(generate).toHaveBeenCalledTimes(2);
+    });
+
+    test('修复版 severe 变少但数据仍偏离坐标轴、偏轴处没变少：丢弃修复（2026-11-25 双轴图 10→8 被采用）', async () => {
+      // 单轴柱状图（widgetDualAxisFix 不处理）：0–4 刻度，3.1 的柱顶画在 2.5 处 → 偏轴；
+      // 原图另有一处字出画布，修复版只修好了字，柱仍偏轴。
+      const chart = (extra: string) => '<svg viewBox="0 0 400 300" data-chart="bar">'
+        + ['4', '3', '2', '1', '0'].map((v, i) => `<text x="52" y="${44 + i * 60}" text-anchor="end" font-size="12">${v}</text>`).join('')
+        + '<rect x="100" y="90" width="40" height="150" data-x="Q1" data-y="3.1亿" data-series="营收" data-axis="left"/>'
+        + '<rect x="200" y="120" width="40" height="120" data-x="Q2" data-y="2亿" data-series="营收" data-axis="left"/>'
+        + `${extra}</svg>`;
+      const before = chart('<text x="500" y="20" style="font-size:13px">很长很长的文字</text>');
+      const after = chart('');
+      const generate = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(after);
+      const log = vi.fn();
+      const result = await make(generate, { log }).handle(request('画图'));
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ action: 'replace' });
+      expect((result as { widgetCode: string }).widgetCode).toContain('很长很长的文字');
+      expect(log.mock.calls.some(([message]) => String(message).includes('data off axis'))).toBe(true);
     });
 
     test('修复请求失败：保留原图，不拖垮出图', async () => {
@@ -272,5 +387,184 @@ describe('WidgetRenderService', () => {
     const code = (result as { widgetCode: string }).widgetCode;
     expect(code).toContain('text-anchor:middle" transform=');
     expect(code).not.toContain('text-anchor="middle"');
+  });
+
+  test('出图结果里柱高与刻度比例尺不一致被程序校正（2026-11-24 四季度营收柱状图）', async () => {
+    const BAR = [
+      '<svg viewBox="0 0 680 380" data-chart="bar">',
+      ...[['4', 40], ['3', 110], ['2', 180], ['1', 250], ['0', 320]]
+        .map(([v, y]) => `<text x="52" y="${y}" text-anchor="end">${v}</text>`),
+      '<rect x="100" y="251.4" width="72" height="68.6" data-x="Q1" data-y="1.2亿"/>',
+      '<rect x="520" y="142.9" width="72" height="177.1" data-x="Q4" data-y="3.1亿"/>',
+      '</svg>',
+    ].join('');
+    const generate = vi.fn().mockResolvedValue(BAR);
+    const result = await createService(generate).handle(request('画柱状图'));
+    const code = (result as { widgetCode: string }).widgetCode;
+    expect(code).toContain('<rect x="100" y="236" width="72" height="84"');
+    expect(code).toContain('<rect x="520" y="103" width="72" height="217"');
+  });
+
+  test('折线画成贝塞尔曲线、点不在线上：程序按圆心改成直线折线（2026-11-25 诊断包 b145af0f）', async () => {
+    const LINE = [
+      '<svg viewBox="0 0 680 380" data-chart="line" data-plot="60 60 640 320">',
+      '<path d="M100,276 C150,200 250,300 300,224" fill="none" stroke="var(--accent-fill)"/>',
+      '<circle cx="100" cy="276" r="3" data-x="1月" data-y="3.1%"/>',
+      '<circle cx="200" cy="250" r="3" data-x="2月" data-y="3.2%"/>',
+      '<circle cx="300" cy="224" r="3" data-x="3月" data-y="3.4%"/>',
+      '</svg>',
+    ].join('');
+    const brief = (extra: string) => `修改上一张图: 否\n用户明确不满: 否\n图型：折线图\n${extra}`;
+    const run = async (text: string) => {
+      const result = await createService(vi.fn().mockResolvedValue(LINE)).handle(request(text));
+      return (result as { widgetCode: string }).widgetCode;
+    };
+    // 说明书写了「平滑」也改直：这条曲线没经过 2 月的点。
+    for (const text of [brief(''), brief('- 用平滑折线连接各数据点')]) {
+      const code = await run(text);
+      expect(code).toContain('d="M100,276 L200,250 L300,224"');
+      expect(code).not.toMatch(/d="M100,276 C/);
+    }
+  });
+
+  test('单折线图只给末点写了标签：程序补齐其余点的数值标签（2026-11-25 连续 8 天评分）', async () => {
+    const LINE = [
+      '<svg viewBox="0 0 680 380" data-chart="line" data-plot="60 60 640 320">',
+      '<polyline points="100,276 200,250 300,224" style="fill:none"/>',
+      '<circle cx="100" cy="276" r="3" data-x="11/18" data-y="6.0"/>',
+      '<circle cx="200" cy="250" r="3" data-x="11/19" data-y="6.1"/>',
+      '<circle cx="300" cy="224" r="4" data-x="11/20" data-y="6.2"/>',
+      '<text x="300" y="214" text-anchor="middle" style="font-size:12px">6.2</text>',
+      '</svg>',
+    ].join('');
+    const log = vi.fn();
+    const service = new WidgetRenderService({
+      generate: vi.fn().mockResolvedValue(LINE),
+      resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+      getFallbackModel: () => null,
+      getSystemPrompt: () => 'SYSTEM',
+      log,
+    });
+    const result = await service.handle(request('画折线图'));
+    const code = (result as { widgetCode: string }).widgetCode;
+    expect(code).toContain('>6.0</text>');
+    expect(code).toContain('>6.1</text>');
+    expect(code.match(/>6\.2<\/text>/g)).toHaveLength(1);
+    expect(log.mock.calls.some(([line]) => String(line).includes('line labels added 2'))).toBe(true);
+  });
+});
+
+describe('WidgetRenderService 用户点名的颜色不被统一改色抹掉（2026-11-25 诊断包 79739252）', () => {
+  const bars = (fillA: string, fillB: string, b = '80') => [
+    '<svg viewBox="0 0 680 300" data-chart="bar" data-plot="60 40 640 260">',
+    ...[['120', 40], ['90', 95], ['60', 150], ['30', 205], ['0', 260]]
+      .map(([v, y]) => `<text x="52" y="${y}" text-anchor="end">${v}</text>`),
+    `<rect x="205" y="76.7" width="90" height="183.3" rx="5" style="fill:${fillA}" data-x="产品 A" data-y="100万件"/>`,
+    `<rect x="405" y="${(260 - Number(b) * 220 / 120).toFixed(1)}" width="90" height="${(Number(b) * 220 / 120).toFixed(1)}" rx="5" style="fill:${fillB}" data-x="产品 B" data-y="${b}万件"/>`,
+    '</svg>',
+  ].join('');
+  const DEEP_A = 'color-mix(in srgb, var(--accent-fill) 70%, var(--text-strong))';
+  const DEEP_B = 'color-mix(in srgb, var(--accent-fill) 45%, var(--text-strong))';
+  const title = '产品 A、B 销量对比（万件）';
+  const draw = (widgetCode: string) => ({ sessionKey: 'k', title, widgetCode });
+
+  test('「柱子颜色改深一点」：保留出图模型加深后的颜色；之后改数据时出图模型画回默认色，程序按上一版带回加深色', async () => {
+    // 2026-11-25 dev 复现（会话 cffb914f）：第 3 轮说明书只写「B 改为 95」，出图模型按设计规范
+    // 画回 80% / 45% 默认配色，第 2 轮加深的颜色丢了。
+    const DEFAULT_A = 'color-mix(in srgb, var(--accent-fill) 80%, var(--card))';
+    const DEFAULT_B = 'color-mix(in srgb, var(--accent-fill) 45%, var(--card))';
+    const generate = vi.fn()
+      .mockResolvedValueOnce(bars('var(--accent-fill)', DEFAULT_B))
+      .mockResolvedValueOnce(bars(DEEP_A, DEEP_B))
+      .mockResolvedValueOnce(bars(DEFAULT_A, DEFAULT_B, '95'));
+    const message = { value: 'm1' };
+    const log = vi.fn();
+    const service = new WidgetRenderService({
+      generate,
+      resolveSession: () => ({ sessionId: 's1', userMessageId: message.value }),
+      getFallbackModel: () => null,
+      getSystemPrompt: () => 'SYSTEM',
+      log,
+    });
+    await service.handle(draw('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 80'));
+    message.value = 'm2';
+    const deepened = await service.handle(draw('修改上一张图: 是\n用户明确不满: 否\n用户原话：「把 A、B 的柱子颜色改深一点」'));
+    const deepCode = (deepened as { widgetCode: string }).widgetCode;
+    expect(deepCode).toContain(`fill:${DEEP_A}`);
+    expect(deepCode).toContain(`fill:${DEEP_B}`);
+    expect(generate.mock.calls[1][0].input).toContain('保持原有色相');
+    message.value = 'm3';
+    const updated = await service.handle(draw('修改上一张图: 是\n用户明确不满: 否\n改动：产品 B 数值改为 95，柱顶数值重新显示'));
+    const updatedCode = (updated as { widgetCode: string }).widgetCode;
+    expect(generate.mock.calls[2][0].input).toContain('说明书没提颜色时，每个数据元素沿用上一版的颜色');
+    expect(updatedCode).toContain(`fill:${DEEP_A}`);
+    expect(updatedCode).toContain(`fill:${DEEP_B}`);
+    expect(updatedCode).toContain('data-y="95万件"');
+    expect(log.mock.calls.some(([line]) => String(line).includes('chart colors fixed carry(2)'))).toBe(true);
+  });
+
+  test('首次出图（没有改色要求）仍统一改色', async () => {
+    const generate = vi.fn().mockResolvedValue(bars('var(--accent-fill)', 'var(--muted)'));
+    const result = await createService(generate).handle(draw('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 80'));
+    const code = (result as { widgetCode: string }).widgetCode;
+    expect(code).not.toContain('fill:var(--muted)');
+    expect(code).toContain('color-mix(in srgb, var(--accent-fill) 80%, var(--card))');
+  });
+
+  test('用户定的配色只沿用到同图型：改成饼图仍按饼图规范统一改色', async () => {
+    const pie = '<svg viewBox="0 0 400 300" data-chart="pie">'
+      + '<circle cx="200" cy="150" r="80" stroke-dasharray="10 90" style="fill:none;stroke:var(--accent-fill)" data-x="产品 A" data-y="100"/>'
+      + '<circle cx="200" cy="150" r="80" stroke-dasharray="10 90" style="fill:none;stroke:var(--accent-fill)" data-x="产品 B" data-y="80"/>'
+      + '</svg>';
+    const generate = vi.fn()
+      .mockResolvedValueOnce(bars(DEEP_A, DEEP_B))
+      .mockResolvedValueOnce(pie);
+    const message = { value: 'm1' };
+    const service = createService(generate, message);
+    await service.handle(draw('修改上一张图: 是\n用户明确不满: 否\n柱子颜色改深一点'));
+    message.value = 'm2';
+    const result = await service.handle(draw('修改上一张图: 是\n用户明确不满: 否\n改成饼图'));
+    expect((result as { widgetCode: string }).widgetCode).toContain('stroke:var(--ok)');
+  });
+});
+
+describe('WidgetRenderService 说明书里的尺寸不覆盖设计规范（2026-11-25 会话 cf018a82）', () => {
+  test('出图输入声明：说明书写的 viewBox / 坐标 / 字号一律忽略，宽度上限 680', async () => {
+    const generate = vi.fn().mockResolvedValue(`\`\`\`svg\n${SVG}\n\`\`\``);
+    await createService(generate).handle(request('修改上一张图: 否\n用户明确不满: 否\n组织架构图，viewBox 宽度至少 2800px，字号 12-13px'));
+    const input: string = generate.mock.calls[0][0].input;
+    expect(input).toContain('一律忽略，按设计规范排版');
+    expect(input).toContain('viewBox 宽不超过 680');
+    expect(input).toContain('不要加宽画布或缩小字号');
+  });
+});
+
+describe('WidgetRenderService 每轮出图张数上限（2026-11-25 用户要求）', () => {
+  const brief = '修改上一张图: 否\n用户明确不满: 否\n画流程图';
+
+  test('同一条用户消息第 5 张新图被拦，不调用出图模型；主模型直接写代码也计数', async () => {
+    const generate = vi.fn().mockResolvedValue(`\`\`\`svg\n${SVG}\n\`\`\``);
+    const service = createService(generate);
+    for (const title of ['A', 'B', 'C']) {
+      expect((await service.handle({ ...request(brief), title })).action).toBe('replace');
+    }
+    expect((await service.handle({ ...request(SVG), title: 'D' })).action).toBe('passthrough');
+    const blocked = await service.handle({ ...request(brief), title: 'E' });
+    expect(blocked).toMatchObject({ action: 'block' });
+    expect(blocked.action === 'block' && blocked.reason).toContain('本轮已画满 4 张图');
+    expect(generate).toHaveBeenCalledTimes(3);
+  });
+
+  test('几何重驱重画同标题不被拦；用户要求多图时放行', async () => {
+    const generate = vi.fn().mockResolvedValue(`\`\`\`svg\n${SVG}\n\`\`\``);
+    const service = createService(generate);
+    for (const title of ['A', 'B', 'C', 'D']) await service.handle({ ...request(brief), title });
+    const redraw = await service.handle({ ...request('修改上一张图: 是\n用户明确不满: 否\n修正重叠'), title: 'B' });
+    expect(redraw.action).toBe('replace');
+    const more = await service.handle({
+      ...request('修改上一张图: 否\n用户明确不满: 否\n用户要求多图: 是\n画第五张'),
+      title: 'E',
+    });
+    expect(more.action).toBe('replace');
   });
 });

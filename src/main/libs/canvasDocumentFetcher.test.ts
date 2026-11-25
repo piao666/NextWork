@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
-import { readCanvasDocumentHtmlFromDisk } from './canvasDocumentFetcher';
+import { copyCanvasDocumentHtmlOnDisk, readCanvasDocumentHtmlFromDisk } from './canvasDocumentFetcher';
 
 describe('readCanvasDocumentHtmlFromDisk', () => {
   let stateDir: string;
@@ -37,5 +37,42 @@ describe('readCanvasDocumentHtmlFromDisk', () => {
     await expect(read('/etc/passwd')).resolves.toBeNull();
     await expect(readCanvasDocumentHtmlFromDisk('', '/__openclaw__/canvas/documents/cv_abc/index.html'))
       .resolves.toBeNull();
+  });
+});
+
+describe('copyCanvasDocumentHtmlOnDisk', () => {
+  let stateDir: string;
+  const doc = (id: string) => `/__openclaw__/canvas/documents/${id}/index.html`;
+
+  beforeAll(() => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'canvas-copy-'));
+    for (const [id, html] of [['cv_old', '<html>old</html>'], ['cv_new', '<html>new</html>']]) {
+      const dir = path.join(stateDir, 'canvas', 'documents', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), html);
+    }
+    fs.writeFileSync(path.join(stateDir, 'secret.html'), 'secret');
+  });
+
+  afterAll(() => {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  test('overwrites the target document with the source document', async () => {
+    await expect(copyCanvasDocumentHtmlOnDisk(stateDir, doc('cv_old'), doc('cv_new'))).resolves.toBe(true);
+    expect(fs.readFileSync(path.join(stateDir, 'canvas', 'documents', 'cv_new', 'index.html'), 'utf8'))
+      .toBe('<html>old</html>');
+  });
+
+  test('refuses missing targets and paths outside the documents directory', async () => {
+    await expect(copyCanvasDocumentHtmlOnDisk(stateDir, doc('cv_old'), doc('cv_missing'))).resolves.toBe(false);
+    await expect(copyCanvasDocumentHtmlOnDisk(stateDir, doc('cv_missing'), doc('cv_new'))).resolves.toBe(false);
+    await expect(copyCanvasDocumentHtmlOnDisk(
+      stateDir,
+      doc('cv_old'),
+      '/__openclaw__/canvas/documents/%2E%2E/%2E%2E/secret.html',
+    )).resolves.toBe(false);
+    expect(fs.existsSync(path.join(stateDir, 'canvas', 'documents', 'cv_missing'))).toBe(false);
+    expect(fs.readFileSync(path.join(stateDir, 'secret.html'), 'utf8')).toBe('secret');
   });
 });

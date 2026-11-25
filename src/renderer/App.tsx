@@ -76,6 +76,7 @@ import {
   invalidateLatestAsyncRequest,
   isLatestAsyncRequest,
 } from './services/latestAsyncRequest';
+import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { scheduledTaskService } from './services/scheduledTask';
 import { matchesShortcut, matchesShortcutWhileEditing } from './services/shortcuts';
 import { skillService } from './services/skill';
@@ -316,6 +317,10 @@ const initPassRunningRef = useRef(false);
    *
    * ⚠️ **别往这里加回定时器或进页面触发**：现口径下扫描节奏的唯一来源是引擎 cron。
    */
+
+  // Office 编辑器 MCP 工具（lobster-excel / lobster-word / lobster-ppt）的渲染端应答。
+  // 主进程把 excel_read 等调用经 IPC 转发到这里由实时编辑器处理；不装监听则每次调用都空等到超时。
+  useEffect(() => installOfficeAgentBridges(), []);
 
   useEffect(() => {
     let cancelled = false;

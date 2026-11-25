@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  briefRequestsColorChange,
   extractWidgetCode,
   looksLikeWidgetCode,
   parseWidgetInput,
@@ -8,6 +9,7 @@ import {
   WIDGET_RENDER_FLASH_MODEL,
   WIDGET_RENDER_PRO_MODEL,
   WidgetDissatisfactionTracker,
+  WidgetTurnQuota,
 } from './widgetRenderRouting';
 
 describe('parseWidgetInput', () => {
@@ -33,6 +35,72 @@ describe('parseWidgetInput', () => {
 
   test('以 < 开头但不是图形代码的说明书仍按说明书处理', () => {
     expect(looksLikeWidgetCode('<说明>画个图')).toBe(false);
+  });
+
+  test('可选第三行「用户要求多图」：写了读成 true，没写为 false', () => {
+    expect(parseWidgetInput('修改上一张图: 否\n用户明确不满: 否\n用户要求多图: 是\n图型：流程图'))
+      .toMatchObject({ kind: 'brief', moreWidgets: true });
+    expect(parseWidgetInput('修改上一张图: 否\n用户明确不满: 否\n图型：流程图'))
+      .toMatchObject({ kind: 'brief', moreWidgets: false });
+  });
+});
+
+// 2026-11-25 用户要求：每轮最多 4 张图，用户明确要更多才多画。
+describe('WidgetTurnQuota', () => {
+  const fresh = (title: string) => ({ title, revision: false, moreWidgets: false });
+
+  test('同一条用户消息第 5 张新图被拦；新消息到来后重新计数', () => {
+    const quota = new WidgetTurnQuota(4);
+    for (const title of ['A', 'B', 'C', 'D']) expect(quota.admit('s1', 'm1', fresh(title))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('E'))).toBe(false);
+    expect(quota.admit('s1', 'm2', fresh('E'))).toBe(true);
+  });
+
+  test('几何重驱 / 改图重画已有标题、或标了修改上一张图：不占名额、不拦', () => {
+    const quota = new WidgetTurnQuota(2);
+    expect(quota.admit('s1', 'm1', fresh('A'))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('B'))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh(' a '))).toBe(true);
+    expect(quota.admit('s1', 'm1', { title: 'A 改名', revision: true, moreWidgets: false })).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('C'))).toBe(false);
+  });
+
+  test('本轮任一张写了「用户要求多图: 是」，本轮不再拦', () => {
+    const quota = new WidgetTurnQuota(1);
+    expect(quota.admit('s1', 'm1', { title: 'A', revision: false, moreWidgets: true })).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('B'))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('C'))).toBe(true);
+    expect(quota.admit('s1', 'm2', fresh('D'))).toBe(true);
+    expect(quota.admit('s1', 'm2', fresh('E'))).toBe(false);
+  });
+
+  test('拿不到用户消息 id 时不拦；不同会话分开计数', () => {
+    const quota = new WidgetTurnQuota(1);
+    expect(quota.admit('s1', null, fresh('A'))).toBe(true);
+    expect(quota.admit('s1', null, fresh('B'))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('A'))).toBe(true);
+    expect(quota.admit('s2', 'm9', fresh('B'))).toBe(true);
+    expect(quota.admit('s1', 'm1', fresh('B'))).toBe(false);
+  });
+});
+
+describe('briefRequestsColorChange（2026-11-25 诊断包 79739252）', () => {
+  test.each([
+    '用户原话：「把 A、B 的柱子颜色改深一点」',
+    '要改的地方：两根柱子在原配色基础上整体加深',
+    '柱子太浅了，调深一些',
+    '把配色换一下',
+    '把 B 柱换成红色',
+  ])('改色要求：%s', (brief) => {
+    expect(briefRequestsColorChange(brief)).toBe(true);
+  });
+
+  test.each([
+    '图型：柱状图\n- 产品 A：100\n- 产品 B：95（由上一版 80 改为 95）',
+    '沿用上一版的深色柱体配色与整体版式',
+    '强调：产品 A 为最大值',
+  ])('不是改色要求：%s', (brief) => {
+    expect(briefRequestsColorChange(brief)).toBe(false);
   });
 });
 

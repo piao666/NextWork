@@ -285,6 +285,13 @@ export type TurnRetryEligibilityInput = {
    */
   rawSvgInFinalText?: boolean;
   /**
+   * 正文 embed 引用了不存在的卡片（2026-11-25 会话 5971c6c1 现场新增）：模型零
+   * show_widget 调用却写了 `[embed ref="cv_placeholder" …]`，界面出 404 卡片。
+   * 与 rawSvgInFinalText 同族：引擎报 isError=false，只能由客户端判定。判据见
+   * findDanglingCanvasEmbedRefs。
+   */
+  danglingCanvasEmbed?: boolean;
+  /**
    * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
    * 卡片存在文字与线段/框重叠、文字越界等几何问题（判据见
    * canvasGeometryValidator）。与上面几条同族：引擎报 isError=false，只能由
@@ -366,6 +373,11 @@ export type TurnRecoveryPromptContext = {
    * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
    */
   identicalToolCallLoop?: { toolName: string; repeats: number };
+  /**
+   * 正文里引用了不存在卡片的 embed ref（2026-11-25 会话 5971c6c1）。模型看不到
+   * 「这张图根本没生成」—— 它以为自己画过了。判词点名这些 ref，模型才会去补调 show_widget。
+   */
+  danglingCanvasEmbedRefs?: string[];
 };
 
 /**
@@ -452,6 +464,9 @@ export function classifyTurnRetryFailure(
   // **明确没拿到结果**（图没走 show_widget，裸 SVG 在 React 里渲染报错）。重发
   // 「从中断处继续」，模型看到自己上一跳的裸 SVG 与零工具记录，会改调 show_widget。
   if (input.rawSvgInFinalText) return 'retryable';
+  // 正文 embed 悬空（2026-11-25）：同族 —— 模型没调 show_widget 却写了编造的 ref，
+  // 重发时判词点名悬空的 ref，模型补调 show_widget 拿真实 view.id。
+  if (input.danglingCanvasEmbed) return 'retryable';
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
@@ -707,6 +722,15 @@ export function buildTurnRecoveryDirective(
       + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
     ]
     : [];
+  const danglingRefs = context?.danglingCanvasEmbedRefs?.filter(Boolean) ?? [];
+  const danglingEmbedHint = danglingRefs.length
+    ? [
+      `【图没有生成】上一轮正文里的 embed 标记引用了不存在的卡片：${danglingRefs.map(ref => `\`${ref}\``).join('、')}。`
+      + '这些 id 不是本轮 `show_widget` 返回的，也没有对应的文档，界面上显示为加载失败。'
+      + '如果这张图仍然需要，请先调用 `show_widget` 生成它，再用工具返回的 `view.id` 写 embed；'
+      + '如果不需要图，就删掉这条 embed 标记，只保留文字。',
+    ]
+    : [];
   const canvasRule = geometryScope
     ? [
         geometryScope.redrawCards.length
@@ -733,6 +757,7 @@ export function buildTurnRecoveryDirective(
     : [
         '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
         ...loopHint,
+        ...danglingEmbedHint,
         '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
       ];
   return [
@@ -922,6 +947,46 @@ const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
  * 且 URL 本身已是一段可读的完整收尾；比给每个带出处的答案白追一轮便宜得多。
  */
 const MID_SENTENCE_TRUNCATION_URL_ENDING = /https?:\/\/\S+$/i;
+/**
+ * 无句号列表收尾 —— 第五道误伤闸（2026-11-24 客户机 TWT，诊断包 5b09f7f6，
+ * 会话 5b09f7f6「画一个用户登录流程图」）。
+ *
+ * 现场 qwen3.6-plus 首轮就画好图、写完正文：
+ *   「这是一个标准的用户登录流程图，涵盖了完整的登录验证链路：
+ *    - **主流程**：输入账号密码 → … → 登录成功 → 跳转首页
+ *    - **异常分支**：…格式错误和密码错误会返回重新输入，用户不存在则终止流程」
+ * markdown 列表项不写句号是常规写法，末字「程」却是裸汉字 ⇒ 判半句截断 ⇒ 重驱；
+ * 每轮复刻同款收尾 ⇒ 连环命中，qwen 3 次烧尽后换到 kimi-k3.1-pro 再烧 3 次
+ * （kimi 那几轮把思维链写进正文，用户截图看到的就是它），共画 7 张图、10 分半，
+ * 最后弹「这一轮自动续写几次仍未推进」。
+ *
+ * 判据取窄：末行是列表项 ∧ 末字是文字/数字（不是「，」「：」「→」这类承诺下文的
+ * 符号）∧ 同一列表里**至少一个**前序兄弟项 ∧ 前序兄弟项**全部**不以句末标点收尾
+ * —— 即作者这份列表的统一风格就是「项尾不加句号」，末项没句号与风格一致。
+ * 兄弟项带句号而末项没有（风格不一致）、或单项列表，仍按截断处理。
+ *
+ * 取窄代价：在「无句号风格列表」的末项中途断流会被放过 —— 少一次自动续写；
+ * 与上面几道闸同一取舍：宁可漏判少追一轮，不可给完整答案白追一轮。
+ */
+const MID_SENTENCE_TRUNCATION_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)、])\s+\S/;
+const MID_SENTENCE_TRUNCATION_SENTENCE_TERMINATOR = /[。．！？!?；;.…]$/;
+const MID_SENTENCE_TRUNCATION_WORD_ENDING = /[\p{L}\p{N}]$/u;
+
+function looksLikeUnpunctuatedListEnding(trimmed: string): boolean {
+  const lines = trimmed.split('\n').map(line => line.trimEnd());
+  const lastLine = lines[lines.length - 1] ?? '';
+  if (!MID_SENTENCE_TRUNCATION_LIST_ITEM.test(lastLine)) return false;
+  if (!MID_SENTENCE_TRUNCATION_WORD_ENDING.test(lastLine)) return false;
+  let siblingCount = 0;
+  for (let index = lines.length - 2; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    if (!MID_SENTENCE_TRUNCATION_LIST_ITEM.test(line)) break;
+    if (MID_SENTENCE_TRUNCATION_SENTENCE_TERMINATOR.test(line)) return false;
+    siblingCount += 1;
+  }
+  return siblingCount > 0;
+}
 
 export function looksLikeMidSentenceTruncation(text: string): boolean {
   const trimmed = text.trim();
@@ -931,6 +996,8 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
   // 来源链接收尾（2026-11-23，见常量注释）：用整段文本而不是 tail —— URL 可能比
   // 尾窗更长，只要它真的收在结尾，`https?://` 必在 trimmed 内。
   if (MID_SENTENCE_TRUNCATION_URL_ENDING.test(trimmed)) return false;
+  // 无句号风格列表的末项（2026-11-24，见常量注释）：同样看整段文本 —— 列表可能比尾窗长。
+  if (looksLikeUnpunctuatedListEnding(trimmed)) return false;
   // 完成态排除只看**末句**（2026-11-18 收窄）：标记埋在前文句子里（引述状态名/
   // 转述别人「已完成」）而末句还在继续时，收工总结的解释不成立。取末句=最后一个
   // 句界之后的内容；末句为空串（正文收在句读上）时标记测试自然不命中，行为不变。
@@ -1053,4 +1120,105 @@ const RAW_SVG_OPEN_TAG = /<svg[\s>]/i;
 export function looksLikeRawSvgInFinalText(text: string): boolean {
   if (!text) return false;
   return RAW_SVG_OPEN_TAG.test(text);
+}
+
+/** 正文里一处 `[embed …]` 标记的引用信息（只取判「是否悬空」需要的字段）。 */
+export type CanvasEmbedReference = {
+  /** `ref` 属性原值；只写了 `url` 时取 URL 里的文档 id。 */
+  ref: string;
+  title?: string;
+};
+
+const CANVAS_EMBED_TAG_RE = /\[embed\s+([^\]\n]*)\]/gi;
+const CANVAS_EMBED_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const CANVAS_EMBED_URL_ID_RE = /\/__openclaw__\/canvas\/documents\/([^/?#]+)\//;
+const FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})[^\n]*$/gm;
+
+const fencedSpans = (text: string): Array<[number, number]> => {
+  const spans: Array<[number, number]> = [];
+  let open: { start: number; marker: string } | null = null;
+  FENCE_LINE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCE_LINE_RE.exec(text))) {
+    const marker = match[1][0];
+    if (!open) {
+      open = { start: match.index, marker };
+    } else if (marker === open.marker) {
+      spans.push([open.start, match.index + match[0].length]);
+      open = null;
+    }
+  }
+  if (open) spans.push([open.start, text.length]);
+  return spans;
+};
+
+/**
+ * 抽出正文里的 `[embed …]` 引用（2026-11-25 会话 5971c6c1 现场新增）。
+ *
+ * 与 renderer 的 splitAssistantContentByCanvasEmbeds 同一套语义的**最小子集**：
+ * 跳过代码围栏里的示例、弯引号按 ASCII 处理、`target` 不是 assistant_message 的忽略。
+ * 结尾杂字符（`/]`、`/>`、`/"]`）不影响 —— 属性按 key="value" 单独抽取。
+ */
+export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference[] {
+  if (!text || !text.toLowerCase().includes('[embed')) return [];
+  const fences = fencedSpans(text);
+  const refs: CanvasEmbedReference[] = [];
+  CANVAS_EMBED_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CANVAS_EMBED_TAG_RE.exec(text))) {
+    const start = match.index;
+    if (fences.some(([s, e]) => start >= s && start < e)) continue;
+    const raw = (match[1] ?? '')
+      .replace(/[“”„‟″＂]/g, '"')
+      .replace(/[‘’‚‛′＇]/g, "'");
+    const attrs: Record<string, string> = {};
+    CANVAS_EMBED_ATTR_RE.lastIndex = 0;
+    let attr: RegExpExecArray | null;
+    while ((attr = CANVAS_EMBED_ATTR_RE.exec(raw))) {
+      const value = (attr[2] ?? attr[3] ?? '').trim();
+      if (value) attrs[attr[1].toLowerCase()] = value;
+    }
+    const target = attrs.target?.toLowerCase();
+    if (target && target !== 'assistant_message') continue;
+    const ref = attrs.ref ?? (attrs.url ? CANVAS_EMBED_URL_ID_RE.exec(attrs.url)?.[1] : undefined);
+    if (!ref) continue;
+    refs.push({ ref, ...(attrs.title ? { title: attrs.title } : {}) });
+  }
+  return refs;
+}
+
+/**
+ * 正文 embed 引用了**不存在的卡片**（2026-11-25 会话 5971c6c1「缅甸呢」现场新增）。
+ *
+ * 现场：同会话前 4 轮都是「show_widget → 用返回的 view.id 写 embed」，第 5 轮模型
+ * 思考里写了「就画」，却零 show_widget 调用直接收尾，正文照格式写了
+ * `[embed ref="cv_placeholder" …]` —— 界面出「Canvas document HTTP 404」卡片。
+ * 与「裸 SVG 进正文」同族：引擎报 isError=false，只能由客户端自己判定。
+ *
+ * 一处引用算「能落地」，满足任一即可（与 renderer 的 resolveCanvasEmbedPayload 对齐，
+ * 那边能映射上的，这里一律不打回）：
+ *   1. ref 是本轮 show_widget 返回的 view.id；
+ *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
+ *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）。
+ *
+ * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
+ * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
+ */
+export function findDanglingCanvasEmbedRefs(
+  references: CanvasEmbedReference[],
+  context: {
+    turnViewIds: ReadonlySet<string>;
+    turnAliases: ReadonlySet<string>;
+    isRealDocumentId: (ref: string) => boolean;
+    documentExists: (ref: string) => boolean | undefined;
+  },
+): string[] {
+  const dangling: string[] = [];
+  for (const { ref, title } of references) {
+    if (context.turnViewIds.has(ref)) continue;
+    if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
+    if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
+    if (!dangling.includes(ref)) dangling.push(ref);
+  }
+  return dangling;
 }

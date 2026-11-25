@@ -84,6 +84,7 @@ import {
   getVideoPathArtifacts,
   getVisibleAssistantItems,
   hasText,
+  hidePartialTrailingCanvasEmbed,
   isActivityConsolidatedItem,
   isActivityItemLive,
   isContextCompactionMessage,
@@ -193,7 +194,9 @@ const CommentaryBlock: React.FC<{
   const mappedContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
-  const content = stripInternalMediaOmissionLines(localizeEngineFallbackAssistantText(mappedContent));
+  const fullContent = stripInternalMediaOmissionLines(localizeEngineFallbackAssistantText(mappedContent));
+  // 流式中正文尾巴可能是还没写完的 `[embed …`，先不露原文（见 hidePartialTrailingCanvasEmbed）。
+  const content = message.metadata?.isStreaming ? hidePartialTrailingCanvasEmbed(fullContent) : fullContent;
   if (!content.trim()) return null;
   // 2026-11-12 实测：`metadata.isCommentary` 为真的消息走这里，而本组件原先直接
   // `MarkdownContent` 渲染整段正文，**没做 `[embed ...]` 解析** —— 于是同一轮里
@@ -1142,15 +1145,17 @@ const AssistantTurnBlock: React.FC<{
     return { embeddedCanvasKeys: keys, embedOwners: owners, supersededCanvasKeys: superseded };
   }, [consolidatedItems, canvasSources]);
   const renderCanvasEmbed = useCallback((payload: CanvasWidgetPayload, embedKey: string) => {
-    // 与 tool_result 那条路径一致（见下方 isStreamingTurn 分支）：流式中不出卡片，
-    // 轮次（含几何校验重驱）全部结束后再和正文一起展示（2026-11-16）。
-    if (isStreamingTurn) return null;
+    // 2026-11-25（会话 d9e0a3d6）：正文引用的卡片**流式中也渲染**。原先这里 `isStreamingTurn`
+    // 直接 return null（11-16 为「思考中就冒出卡片」加的，顺带拦了引用路径），结果正文写到
+    // 图的位置是空的，整轮（含几何重驱）结束才一起出来，约 1.5 分钟。引用的卡片锚定在正文
+    // 那一行，跟着文字出现不打乱「讲解 → 图」顺序；`[embed]` 只能在 show_widget 返回后写，
+    // 写出来时文档已就绪。没被引用的卡片（tool_result 路径）流式中仍不出。
     const resolved = resolveCanvasEmbedPayload(payload, canvasSources);
     if (!resolved) return null;
     const owner = embedOwners.get(canvasPayloadKey(resolved));
     if (owner && owner !== embedKey) return null;
     return <CanvasWidgetCard key={embedKey} payload={resolved} />;
-  }, [canvasSources, embedOwners, isStreamingTurn]);
+  }, [canvasSources, embedOwners]);
   const canvasWidgetToolUseIds = useMemo(() => {
     const seen = new Set<string>();
     const ids = new Set<string>();
@@ -1202,6 +1207,16 @@ const AssistantTurnBlock: React.FC<{
     }
     return ids;
   }, [displayChunks, embeddedCanvasKeys, supersededCanvasKeys]);
+  /**
+   * 正文已经用 `[embed]` 锚定了部分卡片时，没被引用的卡片先不展示，只留在过程区
+   * （2026-11-25 诊断包 a956a423 后改）。
+   *
+   * 现场：断网前正文只写到登录图的 `[embed]`，退款图的 embed 还没写出来，退款图按
+   * tool_result 的时序排在正文上方 ——「先退款、后登录」。曾改为把漏引用的卡片挪到正文
+   * 末尾，但正文没讲到的图孤零零挂在最后、和讲解对不上，用户要求去掉：正文没引用就不展示。
+   * 正文一张都没 embed 时（模型不写 embed 的老形态）不动，仍按工具时序穿插。
+   */
+  const hidesUnembeddedCanvas = embeddedCanvasKeys.size > 0;
   const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
     item.type === 'tool_group'
       ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
@@ -1802,7 +1817,8 @@ const AssistantTurnBlock: React.FC<{
                   // 顺序。轮次结束（isStreamingTurn=false）后这里自然恢复渲染，卡片
                   // 按真实时序与正文一起按顺序展示。流式期间该工具调用仍进过程区
                   // （上面 processRun 的路径），用户能看到「正在生成图表」的过程项。
-                  if (isStreamingTurn) {
+                  // 正文已锚定其他卡片、却没引用这张：先不展示，只留在过程区（见 hidesUnembeddedCanvas）。
+                  if (isStreamingTurn || hidesUnembeddedCanvas) {
                     processRun.push(entry);
                     continue;
                   }
@@ -1821,11 +1837,12 @@ const AssistantTurnBlock: React.FC<{
                 );
               }
               // 思考块跟活动组一样属于过程区：跑完一起收起，展开这行才重新看到。
-              return isThinkingConsolidatedItem(chunk.item)
-                ? (showProcessContent
+              if (isThinkingConsolidatedItem(chunk.item)) {
+                return showProcessContent
                   ? renderConversationItem(chunk.item, chunk.index, renderItems)
-                  : null)
-                : renderConversationItem(chunk.item, chunk.index, renderItems);
+                  : null;
+              }
+              return renderConversationItem(chunk.item, chunk.index, renderItems);
             })}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
