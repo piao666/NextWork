@@ -252,7 +252,9 @@ describe("rollbackSkillVersion", () => {
 
   // 1125 口径：previousContent 为 null = create 首次应用（apply 前磁盘无此文件）。
   // 不再是「无快照跳过」，而是撤销这次进化 —— 删掉它新建的技能，revoked: true。
-  it("create 首次应用撤销：删除技能文件并返回 revoked", async () => {
+  // 1125 撤销确认（两段式）：首次不带 confirmRevoke 返回 needsConfirm、磁盘不动；
+  // 带 confirmRevoke 重发才真执行。
+  it("create 首次应用撤销：先 needsConfirm 不动磁盘，确认后删除技能文件", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化新建的技能\n");
@@ -262,11 +264,28 @@ describe("rollbackSkillVersion", () => {
       { env: testState.env },
     );
 
+    const proposal = makeProposal(skillFile);
+    // 第一段：未确认 —— needsConfirm，磁盘与提案状态原封不动。
+    const unconfirmed = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal,
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(unconfirmed.status).toBe("needsConfirm");
+    if (unconfirmed.status === "needsConfirm") {
+      expect(unconfirmed.revokeKind).toBe("create");
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化新建的技能");
+
+    // 第二段：确认后真执行。
     const outcome = await rollbackSkillVersion({
       workspaceDir,
       targetSkillFile: skillFile,
-      proposal: makeProposal(skillFile),
+      proposal,
       symlinkPolicy,
+      confirmRevoke: true,
       env: testState.env,
     });
     expect(outcome.status).toBe("ok");
@@ -286,7 +305,8 @@ describe("rollbackSkillVersion", () => {
   });
 
   // 1125 口径：首次进化（链上没有更早的行）→ 撤销语义，revoked: true、不带版本号。
-  it("首次进化回退：恢复进化前内容并返回 revoked", async () => {
+  // 撤销路线同样先 needsConfirm（两段式）。
+  it("首次进化回退：先 needsConfirm，确认后恢复进化前内容并返回 revoked", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
@@ -296,11 +316,26 @@ describe("rollbackSkillVersion", () => {
       { env: testState.env },
     );
 
+    const proposal = makeProposal(skillFile);
+    const unconfirmed = await rollbackSkillVersion({
+      workspaceDir,
+      targetSkillFile: skillFile,
+      proposal,
+      symlinkPolicy,
+      env: testState.env,
+    });
+    expect(unconfirmed.status).toBe("needsConfirm");
+    if (unconfirmed.status === "needsConfirm") {
+      expect(unconfirmed.revokeKind).toBe("update");
+    }
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化后");
+
     const outcome = await rollbackSkillVersion({
       workspaceDir,
       targetSkillFile: skillFile,
-      proposal: makeProposal(skillFile),
+      proposal,
       symlinkPolicy,
+      confirmRevoke: true,
       env: testState.env,
     });
     expect(outcome.status).toBe("ok");

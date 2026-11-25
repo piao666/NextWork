@@ -214,14 +214,19 @@ export interface SkillProposalApplyResult {
  *   record.proposedVersion 同口径）⇒ 前端弹「已经回退至 V2.0 版本」；
  * - revoked：撤销语义 —— 这次进化被整体作废（首次进化）。create = 删除这次
  *   进化新建的技能，update = 恢复进化前内容 ⇒ 前端弹「已撤销这次进化」。
- * 两者互斥；都没有时（理论兜底）沿用「已回退到上一版」。
+ *
+ * 【2026-11-25 撤销确认（用户口径）】撤销路线（最后一个版本）两段式：首次请求
+ * 不带 confirmRevoke 时遇到撤销场景返回 needsConfirm——磁盘与提案状态原封不动，
+ * 前端弹确认框「当前已是最后一个版本」，用户确认后带 confirmRevoke: true
+ * 重发才真执行。revokeKind 区分文案（create 删技能 / update 恢复进化前）。
  */
 export interface SkillProposalRollbackResult {
-  status: 'ok' | 'skipped';
+  status: 'ok' | 'skipped' | 'needsConfirm';
   reason?: string;
   restoredSequence?: number;
   restoredVersion?: string;
   revoked?: boolean;
+  revokeKind?: 'create' | 'update';
   targetSkillFile: string;
 }
 

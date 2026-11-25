@@ -107,6 +107,8 @@ import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
+import { AgentConfirmDialogVariant } from '../agent/constants';
+import AgentConfirmDialog from '../agent/AgentConfirmDialog';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -569,6 +571,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     Record<string, { sessionId: string; startedAt: number }>
   >({});
   const [busy, setBusy] = useState(false);
+
+  /**
+   * 【2026-11-25 撤销确认】最后一个版本点回退时的两段式确认框。
+   * 引擎返回 needsConfirm（磁盘未动）→ 这里挂起弹窗；用户确认后带
+   * confirmRevoke: true 重发才真执行。取消则什么都不发生。
+   */
+  const [revokeConfirm, setRevokeConfirm] = useState<{
+    entry: SkillProposalManifestEntry;
+    revisionHash: string;
+    revokeKind: 'create' | 'update';
+  } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
@@ -1411,66 +1424,111 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
    *   一句兜底（真因留日志）。
    */
+  /**
+   * 【2026-11-25 撤销确认（用户口径）】最后一个版本回退 = 撤销这次进化（不采纳）。
+   * 两段式：首次请求不带 confirmRevoke，引擎遇撤销场景返回 needsConfirm 且
+   * **磁盘与提案状态原封不动**；这里弹确认框（「当前已是最后一个版本」），
+   * 用户确认后带 confirmRevoke: true 重发才真执行。取消 = 什么都不发生。
+   * needsConfirm 后 revisionHash 可能过期（确认期间提案被并发改），重发前重取。
+   */
+  const executeRollback = async (
+    entry: SkillProposalManifestEntry,
+    options: { confirmRevoke?: boolean; fallbackRevisionHash?: string },
+  ): Promise<void> => {
+    const detail = await ensureDetail(entry.id);
+    const revisionHash = detail?.revisionHash ?? options.fallbackRevisionHash;
+    if (!revisionHash) {
+      logProposalFailure('rollback:missing-revision-hash', {
+        error: `no revisionHash for ${entry.id}`,
+      });
+      return;
+    }
+    const response = await window.electron.skillWorkshop.rollback({
+      proposalId: entry.id,
+      expectedRevisionHash: revisionHash,
+      ...(options.confirmRevoke ? { confirmRevoke: true } : {}),
+    });
+    if (!response?.success) {
+      logProposalFailure('rollback', response);
+      return;
+    }
+    const outcome = response.data;
+    if (outcome?.status === 'needsConfirm') {
+      // 撤销场景：磁盘未动，弹确认框等用户拍板。
+      setRevokeConfirm({
+        entry,
+        revisionHash,
+        revokeKind: outcome.revokeKind ?? 'update',
+      });
+      return;
+    }
+    if (outcome?.status === 'ok') {
+      if (outcome.restoredVersion) {
+        const bare = outcome.restoredVersion.replace(/^v/i, '');
+        notify(
+          `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
+          'success',
+        );
+      } else if (outcome.revoked) {
+        // 1125 用户口径（二次修订）：已是最早版本再回退 = 对这条进化说「不采纳」
+        // —— 提案状态落 rejected（与「不采纳」按钮同一终态），toast 同口径。
+        notify(
+          entry.kind === 'create'
+            ? '技能未采纳，进化新建的技能已移除！'
+            : '技能未采纳，已恢复至进化前版本！',
+          'success',
+        );
+      } else {
+        notify('已回退到上一版！', 'success');
+      }
+    } else {
+      const reason = outcome?.reason ?? '';
+      const copy = reason.includes('30-day')
+        ? '距上次应用已超过 30 天，无法回退'
+        : reason.includes('no rollback chain')
+          ? '该技能还没有可回退的历史版本'
+          : reason.includes('no content snapshot')
+            ? '上一版本没有保存快照，无法回退'
+            : reason.includes('missing')
+              ? '技能文件不存在，无法回退'
+              : '当前版本无法回退';
+      notify(copy, 'info', 3000);
+    }
+    await refreshAfterMutation(entry.id);
+  };
+
   const handleRollback = (entry: SkillProposalManifestEntry) => {
     if (busy) return;
     void (async () => {
       setBusy(true);
       try {
-        const detail = await ensureDetail(entry.id);
-        const revisionHash = detail?.revisionHash;
-        if (!revisionHash) {
-          logProposalFailure('rollback:missing-revision-hash', {
-            error: `no revisionHash for ${entry.id}`,
-          });
-          return;
-        }
-        const response = await window.electron.skillWorkshop.rollback({
-          proposalId: entry.id,
-          expectedRevisionHash: revisionHash,
-        });
-        if (!response?.success) {
-          logProposalFailure('rollback', response);
-          return;
-        }
-        const outcome = response.data;
-        if (outcome?.status === 'ok') {
-          if (outcome.restoredVersion) {
-            const bare = outcome.restoredVersion.replace(/^v/i, '');
-            notify(
-              `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
-              'success',
-            );
-          } else if (outcome.revoked) {
-            // 1125 用户口径（二次修订）：已是最早版本再回退 = 对这条进化说「不采纳」
-            // —— 提案状态落 rejected（与「不采纳」按钮同一终态），toast 同口径。
-            notify(
-              entry.kind === 'create'
-                ? '技能未采纳，进化新建的技能已移除！'
-                : '技能未采纳，已恢复至进化前版本！',
-              'success',
-            );
-          } else {
-            notify('已回退到上一版！', 'success');
-          }
-        } else {
-          const reason = outcome?.reason ?? '';
-          const copy = reason.includes('30-day')
-            ? '距上次应用已超过 30 天，无法回退'
-            : reason.includes('no rollback chain')
-              ? '该技能还没有可回退的历史版本'
-              : reason.includes('no content snapshot')
-                ? '上一版本没有保存快照，无法回退'
-                : reason.includes('missing')
-                  ? '技能文件不存在，无法回退'
-                  : '当前版本无法回退';
-          notify(copy, 'info', 3000);
-        }
-        await refreshAfterMutation(entry.id);
+        await executeRollback(entry, {});
       } finally {
         setBusy(false);
       }
     })();
   };
+
+  /** 确认框「确认」：带 confirmRevoke 重发（重取 revisionHash，防确认期间过期）。 */
+  const handleRevokeConfirm = () => {
+    const pending = revokeConfirm;
+    if (!pending || busy) return;
+    setRevokeConfirm(null);
+    void (async () => {
+      setBusy(true);
+      try {
+        await executeRollback(pending.entry, {
+          confirmRevoke: true,
+          fallbackRevisionHash: pending.revisionHash,
+        });
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  /** 确认框「取消」：什么都不动（引擎那边本来就未执行）。 */
+  const handleRevokeCancel = () => setRevokeConfirm(null);
 
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
@@ -2548,6 +2606,26 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           submitting={submittingRevision}
           onClose={() => setAdjustTarget(null)}
           onSubmit={(note) => void handleSubmitRevision(note)}
+        />
+      )}
+
+      {/* 【2026-11-25 撤销确认】最后一个版本点回退（= 撤销这次进化 / 不采纳）前
+          的确认框。复用 agent 侧的 AgentConfirmDialog（同一套 Modal 底座与
+          destructive 确认按钮样式，别在工坊再造一个）。文案按 revokeKind 分：
+          create = 删技能，update = 恢复进化前内容。 */}
+      {revokeConfirm && (
+        <AgentConfirmDialog
+          variant={AgentConfirmDialogVariant.Delete}
+          title={revokeConfirm.revokeKind === 'create' ? '移除进化新建的技能？' : '回退到进化前版本？'}
+          message={
+            revokeConfirm.revokeKind === 'create'
+              ? '当前已是最后一个版本。确认后这条进化将不采纳，进化新建的技能会被移除。'
+              : '当前已是最后一个版本。确认后这条进化将不采纳，技能内容会恢复到进化之前。'
+          }
+          cancelLabel="取消"
+          confirmLabel="确认不采纳"
+          onCancel={handleRevokeCancel}
+          onConfirm={handleRevokeConfirm}
         />
       )}
 

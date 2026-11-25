@@ -913,6 +913,13 @@ export const SkillsProposalRollbackParamsSchema = closedObject({
   expectedRevisionHash: Sha256String,
   correlationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   reason: Type.Optional(Type.String()),
+  /**
+   * 1125 (two-phase revoke confirmation): when set, the engine executes the
+   * revoke path (last version) immediately. Without it, the revoke path
+   * returns status "needsConfirm" and does not touch disk or proposal state;
+   * the client re-sends with this flag after the user confirms the dialog.
+   */
+  confirmRevoke: Type.Optional(Type.Boolean()),
 });
 
 /**
@@ -925,7 +932,11 @@ export const SkillsProposalRollbackParamsSchema = closedObject({
  * restored to the pre-evolution body).
  */
 export const SkillsProposalRollbackResultSchema = closedObject({
-  status: Type.Union([Type.Literal("ok"), Type.Literal("skipped")]),
+  status: Type.Union([
+    Type.Literal("ok"),
+    Type.Literal("skipped"),
+    Type.Literal("needsConfirm"),
+  ]),
   reason: Type.Optional(Type.String()),
   /** The chain sequence of the version that was retired by this rollback. */
   restoredSequence: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -933,6 +944,8 @@ export const SkillsProposalRollbackResultSchema = closedObject({
   restoredVersion: Type.Optional(NonEmptyString),
   /** True when this rollback revoked the evolution itself (first evolution void). */
   revoked: Type.Optional(Type.Boolean()),
+  /** needsConfirm only: which revoke action awaits confirmation. */
+  revokeKind: Type.Optional(Type.Union([Type.Literal("create"), Type.Literal("update")])),
   targetSkillFile: NonEmptyString,
 });
 

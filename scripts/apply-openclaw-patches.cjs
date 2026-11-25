@@ -2131,10 +2131,15 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。
+    // 2026-11-25 同步（fefb0765f 版本口径接线）：proposedVersion 三元式从 record
+    // 字面量提取成 const，挪到 prepareSkillProposalDraft 之前 —— 同一个值传进
+    // 草稿 frontmatter 的 version，修「卡片外显 V2.0 / 内容 v1」两张皮。
+    // 哨兵跟着钉新形态，语义不变：版本号仍接着既有历史往下排 + frontmatter 同源。
     file: 'src/skills/workshop/service-propose.ts',
     snippets: [
       'const latestVersion = readLatestProposalVersionForTarget(',
-      'proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",',
+      'const proposedVersion = latestVersion ? nextProposalVersion(latestVersion) : "v1";',
+      'version: proposedVersion,',
     ],
   },
   {

@@ -688,10 +688,16 @@ export const skillsHandlers: GatewayRequestHandlers = {
               ? resolveAllowedSkillSymlinkTargetRealPaths(resolved.cfg)
               : [],
           },
+          // 1125（用户口径）：撤销路线（最后一个版本）两段式确认——首次请求
+          // 不带，撤销场景返回 needsConfirm 不执行；确认后带 true 重发。
+          ...(parsedParams.confirmRevoke ? { confirmRevoke: true } : {}),
         });
         return {
           status: outcome.status,
           ...(outcome.status === "skipped" ? { reason: outcome.reason } : {}),
+          ...(outcome.status === "needsConfirm"
+            ? { revokeKind: outcome.revokeKind }
+            : {}),
           ...(outcome.status === "ok" && outcome.restoredSequence
             ? { restoredSequence: outcome.restoredSequence }
             : {}),

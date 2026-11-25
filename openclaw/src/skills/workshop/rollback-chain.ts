@@ -254,6 +254,16 @@ export type RollbackOutcome =
       /** 撤销语义：这次进化被整体作废（首次进化 / create 删除）。 */
       revoked?: boolean;
     }
+  | {
+      /**
+       * 1125（用户口径）：撤销路线（最后一个版本）先要用户确认。首次请求
+       * 不带 confirmRevoke 时遇到撤销场景返回本状态——**不执行任何动作**，
+       * 磁盘与提案状态原封不动；前端弹确认框，确认后带 confirmRevoke 重发。
+       * revokeKind 告诉前端文案口径：create = 删除技能，update = 恢复进化前。
+       */
+      status: "needsConfirm";
+      revokeKind: "create" | "update";
+    }
   | { status: "skipped"; reason: string };
 
 /**
@@ -291,14 +301,28 @@ export async function rollbackSkillVersion(params: {
     allowWrites: boolean;
     allowedTargetRealPaths: readonly string[];
   };
+  /**
+   * 1125（用户口径）：撤销路线（最后一个版本）执行前需要用户确认。首次
+   * 请求不带本参数（或 false）时，撤销场景返回 needsConfirm 且不执行；
+   * 前端弹确认框后带 true 重发才真执行。
+   */
+  confirmRevoke?: boolean;
   env?: NodeJS.ProcessEnv;
   now?: number;
 }): Promise<RollbackOutcome> {
+  // 1125b 现场修复（skill file must stay inside the workspace）：**不要**对
+  // targetSkillFile 做 canonicalize/realpath 后再 assertInsideWorkspace。
+  // workspace-main/skills 是指向市场目录 NextWorkDev\SKILLs 的 symlink，
+  // realpath 后技能文件落在 workspace 之外 ⇒ 必炸。正常 apply 的口径正是
+  // 用原始路径（path.resolve 归一正反斜杠）做边界判定，symlink 交给
+  // prepareWorkspaceSkillMutation 内部的白名单闸。canonicalize 只用于
+  // 链表主键对齐（apply 写链时 canonicalize 过，读链必须同口径）。
+  const rawSkillFile = path.resolve(params.targetSkillFile);
   const skillFile = canonicalizePath(params.targetSkillFile);
   // 1119（加密分支合并对齐）：加密技能不可回退——磁盘是 OCENC1 密文，没有
   // 可写的明文版本可恢复；不拦的话读盘会撞 G3（readWorkspaceSkillFile 的
   // ENCRYPTED_SKILL_NOT_EDITABLE throw），这里提前给出 rollback 语义的 skipped。
-  if (isEncryptedSkillFileSync(skillFile)) {
+  if (isEncryptedSkillFileSync(rawSkillFile)) {
     return {
       status: "skipped",
       reason: "encrypted skill is not rollbackable",
@@ -312,7 +336,7 @@ export async function rollbackSkillVersion(params: {
       const chain = listRollbackChain({ targetSkillFile: skillFile }, store);
       if (chain.length === 0) {
         // 1125：链空 ≠ 无可回退，先试老表快照兜底。
-        return await rollbackViaLegacySnapshot(params, skillFile, store, now);
+        return await rollbackViaLegacySnapshot(params, store, now);
       }
       // 1125 修复：活跃版本 = 最后一条「未回退」的链行，不是链尾。
       const activeIndex = findActiveRollbackChainIndex(chain);
@@ -334,17 +358,38 @@ export async function rollbackSkillVersion(params: {
       }
       // previous_content 为 null = apply 前磁盘上没有这个文件（create 首次应用）。
       // 1125 口径：不是「无快照不可回退」，而是撤销这次进化 —— 删掉它新建的技能。
+      // 撤销要删文件，先要用户确认（needsConfirm 两段式）。
       if (active.previousContent === null) {
+        if (!params.confirmRevoke) {
+          return {
+            status: "needsConfirm",
+            revokeKind: "create",
+          } satisfies RollbackOutcome;
+        }
         return await revokeCreatedSkill(params, {
-          skillFile,
           store,
           proposalId: active.proposalId,
           sequence: active.sequence,
         });
       }
 
-      assertInsideWorkspace(params.workspaceDir, skillFile, "skill file");
-      const currentContent = await readWorkspaceSkillFile(skillFile);
+      // 版本标签（1125 口径）：恢复的内容是「链上前一行那条提案」的产出 ——
+      // 取它的 proposedVersion，与看板卡片外显同口径。链上没有更早的行 =
+      // 恢复的是进化前原始版本 ⇒ revoked（撤销这次进化），不带版本号。
+      // 1125（用户口径）：撤销路线要先弹确认（needsConfirm 两段式）——
+      // 判定挪到写盘之前，未确认时磁盘与链状态原封不动。
+      const previousEntry = activeIndex > 0 ? chain[activeIndex - 1] : undefined;
+      const revoked = !previousEntry;
+      if (revoked && !params.confirmRevoke) {
+        return {
+          status: "needsConfirm",
+          revokeKind: "update",
+        } satisfies RollbackOutcome;
+      }
+
+      // 边界判定 + 读写盘用原始路径（见函数头 1125b 注释）；链主键用 skillFile。
+      assertInsideWorkspace(params.workspaceDir, rawSkillFile, "skill file");
+      const currentContent = await readWorkspaceSkillFile(rawSkillFile);
       if (currentContent === null) {
         return { status: "skipped", reason: "target skill is missing" } satisfies RollbackOutcome;
       }
@@ -354,7 +399,7 @@ export async function rollbackSkillVersion(params: {
       const mutation = await prepareWorkspaceSkillMutation({
         workspaceDir: params.workspaceDir,
         skillDir: params.proposal.target.skillDir,
-        skillFile,
+        skillFile: rawSkillFile,
         content: active.previousContent,
         mode: "update",
         symlinkPolicy: params.symlinkPolicy,
@@ -378,19 +423,14 @@ export async function rollbackSkillVersion(params: {
       void database;
 
       await finalizeRollbackEffects(params, {
-        skillFile,
+        skillFile: rawSkillFile,
         store,
         undoneProposalId: active.proposalId,
       });
 
-      // 版本标签（1125 口径）：恢复的内容是「链上前一行那条提案」的产出 ——
-      // 取它的 proposedVersion，与看板卡片外显同口径。链上没有更早的行 =
-      // 恢复的是进化前原始版本 ⇒ revoked（撤销这次进化），不带版本号。
-      const previousEntry = activeIndex > 0 ? chain[activeIndex - 1] : undefined;
       const restoredVersion = previousEntry
         ? readProposalProposedVersion(previousEntry.proposalId, store)
         : undefined;
-      const revoked = !previousEntry;
 
       log.info(`rolled back ${skillFile} from sequence ${active.sequence}`);
       return {
@@ -421,12 +461,14 @@ async function rollbackViaLegacySnapshot(
       allowWrites: boolean;
       allowedTargetRealPaths: readonly string[];
     };
+    confirmRevoke?: boolean;
     env?: NodeJS.ProcessEnv;
   },
-  skillFile: string,
   store: OpenClawStateDatabaseOptions,
   now: number,
 ): Promise<RollbackOutcome> {
+  // 原始路径做边界/读写（1125b symlink 修复，见 rollbackSkillVersion 头注释）。
+  const rawSkillFile = path.resolve(params.targetSkillFile);
   const legacy = await readSkillProposalRollback(params.proposal.id, { env: store.env });
   if (!legacy) {
     return {
@@ -446,15 +488,29 @@ async function rollbackViaLegacySnapshot(
   }
 
   if (legacy.previousContent != null) {
-    assertInsideWorkspace(params.workspaceDir, skillFile, "skill file");
-    const currentContent = await readWorkspaceSkillFile(skillFile);
+    // 撤销路线（无更早 applied 提案 = 进化前原始版本）先要用户确认。
+    const restoredVersion = readPreviousAppliedProposalVersion({
+      skillFile: canonicalizePath(params.targetSkillFile),
+      excludeProposalId: params.proposal.id,
+      ...(params.proposal.appliedAt ? { beforeAppliedAt: params.proposal.appliedAt } : {}),
+      store,
+    });
+    if (!restoredVersion && !params.confirmRevoke) {
+      return {
+        status: "needsConfirm",
+        revokeKind: "update",
+      } satisfies RollbackOutcome;
+    }
+
+    assertInsideWorkspace(params.workspaceDir, rawSkillFile, "skill file");
+    const currentContent = await readWorkspaceSkillFile(rawSkillFile);
     if (currentContent === null) {
       return { status: "skipped", reason: "target skill is missing" } satisfies RollbackOutcome;
     }
     const mutation = await prepareWorkspaceSkillMutation({
       workspaceDir: params.workspaceDir,
       skillDir: params.proposal.target.skillDir,
-      skillFile,
+      skillFile: rawSkillFile,
       content: legacy.previousContent,
       mode: "update",
       symlinkPolicy: params.symlinkPolicy,
@@ -462,20 +518,12 @@ async function rollbackViaLegacySnapshot(
     await applyWorkspaceSkillMutation(mutation);
 
     await finalizeRollbackEffects(params, {
-      skillFile,
+      skillFile: rawSkillFile,
       store,
       undoneProposalId: params.proposal.id,
     });
 
-    // 版本标签：恢复的是「本提案 apply 前」的内容 = 上一条 applied 提案的产出。
-    // 查不到更早的 applied 提案 = 进化前原始版本 ⇒ revoked（撤销这次进化）。
-    const restoredVersion = readPreviousAppliedProposalVersion({
-      skillFile,
-      excludeProposalId: params.proposal.id,
-      ...(params.proposal.appliedAt ? { beforeAppliedAt: params.proposal.appliedAt } : {}),
-      store,
-    });
-    log.info(`rolled back ${skillFile} via legacy snapshot`);
+    log.info(`rolled back ${rawSkillFile} via legacy snapshot`);
     return {
       status: "ok",
       ...(restoredVersion ? { restoredVersion } : { revoked: true }),
@@ -483,8 +531,14 @@ async function rollbackViaLegacySnapshot(
   }
 
   // create（apply 前磁盘无此文件）：撤销 = 删除这次进化新建的技能目录。
+  // 删文件，先要用户确认（needsConfirm 两段式）。
+  if (!params.confirmRevoke) {
+    return {
+      status: "needsConfirm",
+      revokeKind: "create",
+    } satisfies RollbackOutcome;
+  }
   return await revokeCreatedSkill(params, {
-    skillFile,
     store,
     proposalId: params.proposal.id,
     legacySupportFiles: legacy.supportFiles,
@@ -505,17 +559,21 @@ async function revokeCreatedSkill(
     env?: NodeJS.ProcessEnv;
   },
   context: {
-    skillFile: string;
     store: OpenClawStateDatabaseOptions;
     proposalId: string;
     sequence?: number;
     legacySupportFiles?: SkillProposalRollback["supportFiles"];
   },
 ): Promise<RollbackOutcome> {
-  assertInsideWorkspace(params.workspaceDir, context.skillFile, "skill file");
-  const skillDir = canonicalizePath(params.proposal.target.skillDir);
+  // 原始路径做边界/删除（1125b symlink 修复）：canonicalize 会把穿过
+  // workspace-main/skills symlink 的路径解析到市场目录，边界判定必炸。
+  const rawSkillFile = path.resolve(params.targetSkillFile);
+  const skillDir = path.resolve(params.proposal.target.skillDir);
+  assertInsideWorkspace(params.workspaceDir, rawSkillFile, "skill file");
   assertInsideWorkspace(params.workspaceDir, skillDir, "skill directory");
-  const currentContent = await readWorkspaceSkillFile(context.skillFile);
+  // 链主键（链行存在则标记回退）用 canonicalize 口径。
+  const chainSkillFile = canonicalizePath(params.targetSkillFile);
+  const currentContent = await readWorkspaceSkillFile(rawSkillFile);
   if (currentContent === null) {
     return { status: "skipped", reason: "target skill is missing" } satisfies RollbackOutcome;
   }
@@ -524,7 +582,7 @@ async function revokeCreatedSkill(
   // 与 collection-rollback 删目录同一套。
   await removePathWithinRoot({
     rootDir: params.workspaceDir,
-    relativePath: relativeWorkspacePath(params.workspaceDir, context.skillFile),
+    relativePath: relativeWorkspacePath(params.workspaceDir, rawSkillFile),
     recursive: false,
     force: false,
   });
@@ -560,19 +618,19 @@ async function revokeCreatedSkill(
         tx
           .updateTable("skill_workshop_rollback_chain")
           .set({ rolled_back_at: rolledBackAt })
-          .where("target_skill_file", "=", context.skillFile)
+          .where("target_skill_file", "=", chainSkillFile)
           .where("sequence", "=", sequence),
       );
     }, context.store);
   }
 
   await finalizeRollbackEffects(params, {
-    skillFile: context.skillFile,
+    skillFile: rawSkillFile,
     store: context.store,
     undoneProposalId: context.proposalId,
   });
 
-  log.info(`revoked create evolution ${context.skillFile} (proposal ${context.proposalId})`);
+  log.info(`revoked create evolution ${rawSkillFile} (proposal ${context.proposalId})`);
   return {
     status: "ok",
     revoked: true,

@@ -708,6 +708,8 @@ interface IElectronAPI {
       agentId?: string;
       proposalId: string;
       expectedRevisionHash: string;
+      /** 1125 撤销确认：true = 用户已在确认框点过确认，引擎直接执行撤销路线。 */
+      confirmRevoke?: boolean;
     }) => Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>>;
     mergeMarket: (options: {
       agentId?: string;
