@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
+  KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS,
   KnowledgeAuditErrorCode,
 } from '../../../shared/knowledgeAudit/constants';
+import { t } from '../../i18n';
 import { checkTianwenUploadGate, isTianwenUploadableFile, parseLocalDocument, stripExportProvenance } from './localDocumentParser';
 
 describe('stripExportProvenance', () => {
@@ -28,6 +30,15 @@ describe('stripExportProvenance', () => {
 });
 
 describe('parseLocalDocument', () => {
+  const localizedUnsupportedMessage = (extension: string): string => {
+    const message = t('knowledgeAuditUnsupportedFormat', {
+      extension,
+      supported: KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS.join('/'),
+    });
+    expect(message).not.toBe('knowledgeAuditUnsupportedFormat');
+    return message;
+  };
+
   let tempDir: string;
 
   beforeEach(() => {
@@ -172,7 +183,7 @@ describe('parseLocalDocument', () => {
       expect(await parse(filePath)).toEqual({
         ok: false,
         code: KnowledgeAuditErrorCode.UnsupportedFormat,
-        message: expect.stringContaining('不支持的文件格式 .json'),
+        message: localizedUnsupportedMessage('json'),
       });
     });
   });

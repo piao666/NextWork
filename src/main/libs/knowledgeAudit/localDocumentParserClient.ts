@@ -113,6 +113,7 @@ export function createLocalDocumentParserClient(
     // `process.send`（见 localDocumentParserWorker.ts 注释）。
     env.LOCAL_DOCUMENT_PARSER_WORKER = '1';
     // 子进程是独立进程，i18n 语言不会自动继承：把当前语言带过去，解析器里的 t() 才对。
+    // 语言是 fork 时快照；会话中途切换语言不会刷新已运行 worker 的解析文案。
     env.LOCAL_DOCUMENT_PARSER_LANG = getLanguage();
     delete env.NODE_OPTIONS;
     delete env.NODE_PATH;
@@ -142,14 +143,19 @@ export function createLocalDocumentParserClient(
     child.on('error', (error) => {
       if (disposed || worker !== child) return;
       console.error(`[KnowledgeAuditParser] Worker error: ${error.message}`, error);
-      handleWorkerGone(`本地文档解析子进程异常: ${error.message}`);
+      handleWorkerGone(t('knowledgeAuditParserWorkerError', { message: error.message }));
     });
     child.on('close', (code, signal) => {
       if (disposed || worker !== child) return;
       console.error(
         `[KnowledgeAuditParser] Worker exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`,
       );
-      handleWorkerGone(`本地文档解析子进程已退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+      handleWorkerGone(
+        t('knowledgeAuditParserWorkerExited', {
+          code: code ?? 'null',
+          signal: signal ?? 'null',
+        }),
+      );
     });
     worker = child;
     return child;

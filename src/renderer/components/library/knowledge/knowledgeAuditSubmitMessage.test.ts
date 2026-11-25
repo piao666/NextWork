@@ -14,7 +14,7 @@ describe('knowledgeAuditSubmitMessage', () => {
   test.each<LanguageType>(['zh', 'en'])('renders actual submitted and unchanged counts in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
     const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], skippedCount: 3 };
-    const message = knowledgeAuditSubmitMessage(result, t);
+    const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', true);
     expect(message).toBe([
       t('knowledgeAuditSubmitted').replace('{count}', '2'),
       t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'),
@@ -25,14 +25,14 @@ describe('knowledgeAuditSubmitMessage', () => {
 
   test.each<LanguageType>(['zh', 'en'])('all skipped is informative without a zero-submitted message in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
-    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 4 }, t))
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 4 }, t, 'knowledgeAuditSubmitted', true))
       .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '4'));
   });
 
   test.each<LanguageType>(['zh', 'en'])('renders the updated-admitted count in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
     const result = { batchId: 'batch-1', jobIds: ['job-1'], updatedCount: 2, skippedCount: 1 };
-    const message = knowledgeAuditSubmitMessage(result, t);
+    const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', true);
     expect(message).toBe([
       t('knowledgeAuditSubmitted').replace('{count}', '1'),
       t('knowledgeAuditUpdatedAdmitted').replace('{count}', '2'),
@@ -44,20 +44,33 @@ describe('knowledgeAuditSubmitMessage', () => {
   test.each(['localKbAddSubmitted', 'knowledgeDocParseSubmittedMany'])(
     'uses actual count and preserves contextual copy for %s',
     (key) => {
-      expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'], skippedCount: 2 }, t, key))
+      expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'], skippedCount: 2 }, t, key, true))
         .toBe(`${t(key).replace('{count}', '1')} ${t('knowledgeAuditSkippedUnchanged').replace('{count}', '2')}`);
     },
   );
 
-  test.each<LanguageType>(['zh', 'en'])('auto conflict check off reports a direct add without the check wording in %s', (language) => {
+  test.each<LanguageType>(['zh', 'en'])('auto conflict check off or unset reports a direct add without the check wording in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
     const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], skippedCount: 3 };
-    const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', false);
-    expect(message).toBe(t('knowledgeAuditAddedDirect').replace('{count}', '2'));
-    expect(message).not.toContain('{count}');
-    // 关闭时不再出现「做冲突检查」或「已跳过已入库且内容未变」这类检测口径的计数。
-    expect(message).not.toBe(t('localKbAddSubmitted').replace('{count}', '2'));
-    expect(message).not.toContain(t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'));
+    for (const autoConflictCheck of [false, undefined]) {
+      const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', autoConflictCheck);
+      expect(message).toBe(t('knowledgeAuditAddedDirect').replace('{count}', '2'));
+      expect(message).not.toContain('{count}');
+      // 关闭/未配置时不再出现「做冲突检查」或「已跳过已入库且内容未变」这类检测口径的计数。
+      expect(message).not.toBe(t('localKbAddSubmitted').replace('{count}', '2'));
+      expect(message).not.toContain(t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'));
+    }
+  });
+
+  test.each<LanguageType>(['zh', 'en'])('auto conflict check explicitly on reports the audit wording in %s', (language) => {
+    i18nService.setLanguage(language, { persist: false });
+    const result = { batchId: 'batch-1', jobIds: ['job-1', 'job-2'], skippedCount: 3 };
+    const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', true);
+    expect(message).toBe([
+      t('localKbAddSubmitted').replace('{count}', '2'),
+      t('knowledgeAuditSkippedUnchanged').replace('{count}', '3'),
+    ].join(' '));
+    expect(message).not.toContain(t('knowledgeAuditAddedDirect').replace('{count}', '2'));
   });
 
   test('auto conflict check off stays silent when nothing was queued', () => {
@@ -67,25 +80,25 @@ describe('knowledgeAuditSubmitMessage', () => {
   });
 
   test('unsupported-only submissions are successful but silent', () => {
-    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], ignoredCount: 3 }, t)).toBe('');
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], ignoredCount: 3 }, t, 'knowledgeAuditSubmitted', true)).toBe('');
   });
 
   test('mixed submissions report only submitted and unchanged files, not unsupported formats', () => {
-    expect(knowledgeAuditSubmitMessage({ batchId: 'batch', jobIds: ['job'], ignoredCount: 2 }, t))
+    expect(knowledgeAuditSubmitMessage({ batchId: 'batch', jobIds: ['job'], ignoredCount: 2 }, t, 'knowledgeAuditSubmitted', true))
       .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
-    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 1, ignoredCount: 2 }, t))
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], skippedCount: 1, ignoredCount: 2 }, t, 'knowledgeAuditSubmitted', true))
       .toBe(t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'));
   });
 
   test('supports legacy responses without skippedCount', () => {
-    expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'] }, t))
+    expect(knowledgeAuditSubmitMessage({ batchId: 'batch-1', jobIds: ['job-1'] }, t, 'knowledgeAuditSubmitted', true))
       .toBe(t('knowledgeAuditSubmitted').replace('{count}', '1'));
   });
 
   test.each<LanguageType>(['zh', 'en'])('surfaces the oversized count in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
     const result = { batchId: 'batch-1', jobIds: ['job-1'], skippedCount: 1, oversizedCount: 2 };
-    const message = knowledgeAuditSubmitMessage(result, t);
+    const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', true);
     expect(message).toBe([
       t('knowledgeAuditSubmitted').replace('{count}', '1'),
       t('knowledgeAuditSkippedUnchanged').replace('{count}', '1'),
@@ -96,7 +109,7 @@ describe('knowledgeAuditSubmitMessage', () => {
 
   test.each<LanguageType>(['zh', 'en'])('reports oversized files alone when nothing was queued in %s', (language) => {
     i18nService.setLanguage(language, { persist: false });
-    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], oversizedCount: 3 }, t))
+    expect(knowledgeAuditSubmitMessage({ batchId: '', jobIds: [], oversizedCount: 3 }, t, 'knowledgeAuditSubmitted', true))
       .toBe(t('knowledgeAuditSkippedOversized').replace('{count}', '3'));
   });
 
@@ -118,6 +131,6 @@ describe('knowledgeAuditSubmitMessage', () => {
     { batchId: '', jobIds: [], skippedCount: 0 },
     { batchId: 'batch-1', jobIds: [], skippedCount: 0 },
   ])('leaves empty unsuccessful responses to the caller error message: %j', (result) => {
-    expect(knowledgeAuditSubmitMessage(result, t)).toBeNull();
+    expect(knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', true)).toBeNull();
   });
 });

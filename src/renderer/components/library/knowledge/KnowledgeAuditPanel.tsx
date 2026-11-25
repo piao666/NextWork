@@ -281,9 +281,9 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
       )}
 
       {/* 分析中：参考文档归类的进度卡（转圈 + 阶段 + 进度条）。进度拆成两段：
-          提取事实（按已提取文档数）与仲裁（按已完成文档数）。自动冲突检查关闭时
-          主进程不做解析/提取，进度卡无意义，故不渲染。 */}
-      {autoConflictCheck !== false && hasBusy && progress && (
+          提取事实（按已提取文档数）与仲裁（按已完成文档数）。自动冲突检查只有
+          显式开启时才做解析/提取，未配置/关闭时进度卡无意义，故不渲染。 */}
+      {autoConflictCheck === true && hasBusy && progress && (
         <div
           role="status"
           aria-live="polite"

@@ -24,6 +24,7 @@ import {
   type LocalDocumentTable,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { t } from '../../i18n';
 import {
   parseDocxBuffer,
   parseHtmlContent,
@@ -255,7 +256,7 @@ export const checkTianwenUploadGate = (
     return {
       ok: false,
       code: KnowledgeAuditErrorCode.UnsupportedFormat,
-      message: `不支持上传天问的文件格式 .${extension}（支持 ${supported}）`,
+      message: t('knowledgeAuditUploadUnsupportedFormat', { extension, supported }),
     };
   }
 
@@ -272,7 +273,7 @@ export const checkTianwenUploadGate = (
     return {
       ok: false,
       code: KnowledgeAuditErrorCode.FileTooLarge,
-      message: `文件超过大小限制 ${maxFileBytes} 字节: ${stat.size}`,
+      message: t('knowledgeAuditFileTooLarge', { limit: maxFileBytes, size: stat.size }),
     };
   }
 
@@ -291,7 +292,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   if ((KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS as readonly string[]).includes(extension)) {
     return fail(
       KnowledgeAuditErrorCode.UnsupportedFormat,
-      `不支持旧版 Office 格式 .${extension}，请先转换为 .docx/.xlsx/.pptx 后再检测`,
+      t('knowledgeAuditLegacyOfficeFormat', { extension }),
     );
   }
 
@@ -300,7 +301,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
     const supported = (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).join('/');
     return fail(
       KnowledgeAuditErrorCode.UnsupportedFormat,
-      `不支持的文件格式 .${extension}（支持 ${supported}）`,
+      t('knowledgeAuditUnsupportedFormat', { extension, supported }),
     );
   }
 
@@ -308,17 +309,17 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   try {
     stat = fs.statSync(filePath);
   } catch {
-    return fail(KnowledgeAuditErrorCode.FileMissing, `文件不存在: ${filePath}`);
+    return fail(KnowledgeAuditErrorCode.FileMissing, t('knowledgeAuditFileMissing', { path: filePath }));
   }
 
   if (!stat.isFile()) {
-    return fail(KnowledgeAuditErrorCode.FileMissing, `路径不是文件: ${filePath}`);
+    return fail(KnowledgeAuditErrorCode.FileMissing, t('knowledgeAuditPathNotFile', { path: filePath }));
   }
 
   if (stat.size > limits.maxFileBytes) {
     return fail(
       KnowledgeAuditErrorCode.FileTooLarge,
-      `文件超过大小限制 ${limits.maxFileBytes} 字节: ${stat.size}`,
+      t('knowledgeAuditFileTooLarge', { limit: limits.maxFileBytes, size: stat.size }),
     );
   }
 
@@ -455,10 +456,10 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
       });
     }
 
-    return fail(KnowledgeAuditErrorCode.ParseFailed, `格式 .${extension} 的解析器尚未实现`);
+    return fail(KnowledgeAuditErrorCode.ParseFailed, t('knowledgeAuditParserNotImplemented', { extension }));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return fail(KnowledgeAuditErrorCode.ParseFailed, `解析失败: ${message}`);
+    return fail(KnowledgeAuditErrorCode.ParseFailed, t('knowledgeAuditParseFailed', { message }));
   }
 }
 
