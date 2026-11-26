@@ -186,7 +186,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,isCoworkErrorBearingMessage,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -5147,6 +5147,33 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
 
   /**
+   * [2026-11-26 方案 A] 「已被成功回复超越」的错误消息 id 集合 —— 余额族历史错误卡
+   * 的降级判据。
+   *
+   * 现场根因（诊断见 docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留
+   * -根因与改造方案.md）：报错账号余额 ¥0.02 撞预扣 403 落了「余额不足」错误卡，
+   * 用户换登录到 ¥95,643 的账号后同会话重试**当场成功**（扣的已是新账号），但旧
+   * 错误卡是落库消息——会话重载后在消息流里复活，以「当前状态」的视觉强度（余额
+   * 大横幅 + 充值指引）杵在成功回复旁边，被读成「重试还是失败」。
+   *
+   * 判据刻意复用 `hasSuccessfulReplyAfter`（1117 修复「重试后报错卡永久消失」时定
+   * 的同源判据，语义 = 该错误之后已有成功回复）：错误已被后续成功轮超越 → 它的
+   * 余额指引对「现在」为假（充值了 / 换账号了），横幅降级为普通灰色历史错误卡；
+   * **尾部最新的失败**（之后没有成功回复）不在集合里，横幅照常 —— 真没钱时提示
+   * 不丢。只降余额族的横幅形态（AssistantTurnBlock 的 isCreditQuotaExhaustedKey
+   * 分支）；消息正文 / 技术详情 / 落库数据一律不动，翻旧账不受影响。
+   */
+  const supersededBalanceErrorIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const message of messages ?? []) {
+      if (message.type !== 'system') continue;
+      if (!isCoworkErrorBearingMessage(message)) continue;
+      if (hasSuccessfulReplyAfter(messages, message.id)) ids.add(message.id);
+    }
+    return ids;
+  }, [messages]);
+
+  /**
    * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句
    *（2026-10-10 用户拍板：「都交互选择了，不要展示这个……因为我们不属于报错，
    * 是上下文交互提醒」；随后又对着截图定了呈现方式：「我们这块有设计稿啊……
@@ -6469,6 +6496,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 onOpenLocalService={handleOpenLocalServiceArtifact}
                 onDeployLocalService={handleDeployLocalServiceArtifact}
                 suppressedMessageIds={suppressedErrorIds}
+                supersededBalanceErrorIds={supersededBalanceErrorIds}
                 suppressFailureActivity={Boolean(activeError)}
                 retryingActivity={isLastTurn && isTurnRetrying}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}

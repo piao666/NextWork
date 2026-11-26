@@ -650,6 +650,16 @@ const AssistantTurnBlock: React.FC<{
    * 文案与技术详情统一由错误条呈现；历史里的老错误不受影响，仍照常显示。
    */
   suppressedMessageIds?: ReadonlySet<string> | null;
+  /**
+   * [2026-11-26 方案 A]「已被成功回复超越」的错误消息 id 集合（会话级预计算，
+   * 判据 = hasSuccessfulReplyAfter，来源见 CoworkSessionDetail）。余额族历史错误
+   * 卡命中它时**不再渲染 CreditQuotaExhaustedBanner**（大横幅语义是「现在的余额
+   * 状态」，而它已被后续成功轮超越——换账号/充值后重试成功，横幅对现在为假），
+   * 落回普通灰色历史错误卡；正文、技术详情、落库数据不动。尾部最新失败不在
+   * 集合里，横幅照常。现场与根因见
+   * docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留-根因与改造方案.md。
+   */
+  supersededBalanceErrorIds?: ReadonlySet<string> | null;
   /** 这轮的失败已由错误条接管时，底部的「任务执行失败」行不再重复占位。 */
   suppressFailureActivity?: boolean;
   /**
@@ -683,6 +693,7 @@ const AssistantTurnBlock: React.FC<{
   isStreamingTurn = false,
   completedGoal,
   suppressedMessageIds = null,
+  supersededBalanceErrorIds = null,
   suppressFailureActivity = false,
   retryingActivity = false,
   showTimestamp = true,
@@ -1423,7 +1434,21 @@ const AssistantTurnBlock: React.FC<{
     const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
-    if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
+    //
+    // [2026-11-26 方案 A] 追加降级闸：错误已在**后续成功回复**之前（被超越——
+    // 换账号 / 充值后重试当场跑成的现场形态）时不再渲染横幅，落回下面的普通
+    // 灰色历史错误卡。横幅语义是「现在的余额状态」，对已超越的历史轮为假——
+    // 现场用户换到 ¥95,643 的账号重试成功后，旧卡仍以大横幅 + 充值指引杵在
+    // 成功回复旁边，被读成「重试还是失败」。判据集合由会话级
+    // hasSuccessfulReplyAfter 预计算（见 CoworkSessionDetail），与 1117「重试
+    // 跑成后放回报错卡」同源；消息正文 / 技术详情 / 落库数据不动。尾部最新
+    // 失败（之后没有成功回复）不命中，横幅照常。根因与方案见
+    // docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留-根因与改造方案.md。
+    if (
+      isCreditQuotaExhaustedKey(errorKey)
+      && !classifyRateLimitDetail(message.metadata?.errorDetail)
+      && !supersededBalanceErrorIds?.has(message.id)
+    ) {
       // 2026-11-20 三次拍板收口：定时任务会话里余额族报错**直接用既有的
       // CreditQuotaExhaustedBanner 组件**（用户原话「根据这块的文案给我找这个组件
       // 调用不要新造」——标题 + 「如需继续使用，请联系企业管理员充值。」副标题 +

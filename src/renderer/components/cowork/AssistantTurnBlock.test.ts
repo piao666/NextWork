@@ -115,6 +115,74 @@ test.each([
   expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
 });
 
+// [2026-11-26 方案 A]「已被成功回复超越」的余额族历史错误卡降级：不再渲染
+// CreditQuotaExhaustedBanner（大横幅 + 「如需继续使用，请联系企业管理员充值。」
+// 副标题的语义是「现在的余额状态」），落回普通灰色历史错误卡 —— 错误文案原样
+// 保留（留痕，不违反 1117「重试后报错卡永久消失是 bug」定案）。
+// 现场根因：报错账号余额 ¥0.02 撞预扣 403 落卡，换登录到 ¥95,643 的账号后同会话
+// 重试当场成功，但旧错误卡随会话重载复活、与成功回复并排，被读成「重试还是
+// 失败」。集合由 CoworkSessionDetail 按 hasSuccessfulReplyAfter 预计算传入。
+test.each([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+])('superseded %s renders the plain historical error card, not the balance banner', errorKey => {
+  const systemMessage: CoworkMessage = {
+    id: 'superseded-balance-error',
+    type: 'system',
+    content: errorKey,
+    timestamp: 1,
+    metadata: {
+      isError: true,
+      errorKey,
+      error: '当前余额不足，请企业管理员充值后继续使用',
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'superseded-balance-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    supersededBalanceErrorIds: new Set(['superseded-balance-error']),
+  }));
+
+  // 横幅副标题（banner 组件独有）不再渲染。
+  expect(html).not.toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+  // 落回普通灰色历史错误卡：错误文案原文保留（留痕可翻），错误图标是系统卡那颗。
+  expect(html).toContain('当前余额不足');
+  expect(html).toContain('icon-ico_error');
+});
+
+// 对照组：同样形态的错误卡，**不在**降级集合里（之后没有成功回复 = 尾部最新
+// 失败，真没钱）→ 横幅照常渲染，充值指引不丢。
+test('balance banner stays when the error is NOT superseded by a later successful reply', () => {
+  const systemMessage: CoworkMessage = {
+    id: 'latest-balance-error',
+    type: 'system',
+    content: CoworkErrorI18nKey.InsufficientBalance,
+    timestamp: 1,
+    metadata: {
+      isError: true,
+      errorKey: CoworkErrorI18nKey.InsufficientBalance,
+      error: '当前余额不足，请企业管理员充值后继续使用',
+    },
+  };
+  const turn: ConversationTurn = {
+    id: 'latest-balance-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    supersededBalanceErrorIds: new Set(['some-other-error']),
+  }));
+
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerTitle'));
+  expect(html).toContain(i18nService.t('coworkCreditQuotaBannerDescription'));
+});
+
 // 2026-10-26：流式轮次里的思考块也默认收起（原先恒展开，用户反馈「对话过程中
 // 思考内容直接输出出来了」），箭头常驻可见 —— 所以这里断言正文不外露、箭头在。
 test.each(['', '正在分析问题'])('keeps a single collapsed deep thinking header when streaming content exists (%j)', (content) => {
