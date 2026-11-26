@@ -577,6 +577,53 @@ test('forbidden-cwd spawn drops the placeholder row instead of recording an erro
   expect(retryRun?.sessionKey).toBe('agent:main:dashboard:2c64e796');
 });
 
+// 2026-11-26 17:07 本地复现（会话 df1ef63b）：模型把中文请求原样填进
+// sessions_spawn.taskName → 引擎格式校验拒（Invalid taskName …[a-z][a-z0-9_-]*）
+// → 自纠成英文标识符重试成功。与 cwd 越界同族：参数被拒、子会话从未创建、
+// 0s 假失败行不得进面板。
+test('Invalid taskName spawn drops the placeholder row instead of recording an error', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  // 首次 spawn：taskName 用了中文，被引擎格式校验拒（status=error）。
+  tracker.onToolStart('call-spawn-taskname', {
+    agentId: 'main',
+    task: '生成建筑设计MD文件',
+    taskName: '生成建筑设计MD文件',
+    label: '建筑设计MD生成',
+  }, 'parent-1');
+  expect(runStore.getSubagentRun('call-spawn-taskname')?.status).toBe('running');
+
+  tracker.onSpawnResult('call-spawn-taskname', JSON.stringify({
+    status: 'error',
+    error: 'Invalid taskName "生成建筑设计MD文件". Use 1-64 chars matching [a-z][a-z0-9_-]*.',
+  }), {
+    agentId: 'main',
+    taskName: '生成建筑设计MD文件',
+  });
+
+  // 子代理从未启动：占位行撤掉，不留 error 终态行。
+  expect(runStore.getSubagentRun('call-spawn-taskname')).toBeNull();
+
+  // 模型自纠成英文标识符重试（新 toolCallId）：照常占位 + accepted。
+  tracker.onToolStart('call-spawn-taskname-retry', {
+    agentId: 'main',
+    task: '生成建筑设计MD文件',
+    taskName: 'arch-design-md',
+    label: '建筑设计MD生成',
+  }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-taskname-retry', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:subagent:0b6b356e',
+  }), {
+    agentId: 'main',
+    taskName: 'arch-design-md',
+  });
+
+  const retryRun = runStore.getSubagentRun('call-spawn-taskname-retry');
+  expect(retryRun?.status).toBe('running');
+  expect(retryRun?.sessionKey).toBe('agent:main:subagent:0b6b356e');
+});
+
 // ── 引擎任务账本桥接（2026-11-18 会话 e5ad5292 翻案） ──────────────────────
 // 病根复现口径：引擎把 subagent 任务判成 timed_out 只广播 task 事件 / 写引擎
 // 账本，客户端不消费 → subagent_runs 永远 running，app 重启后被 stale 兜底

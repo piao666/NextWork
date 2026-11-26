@@ -4799,6 +4799,10 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   // sessions_spawn 不带 cwd，否则模型照「set command cwd」指引把目录填进
   // spawn.cwd，被引擎 agent workspace 白名单拒。
   expect(chatSend?.params.message).toContain('never pass this path (or any cwd) to `sessions_spawn`');
+  // 2026-11-26 17:07 本地复现（会话 df1ef63b）：模型把中文请求填进 taskName 被
+  // 引擎格式校验拒后自纠重试——taskName 格式与 label 分工须在提示词讲明。
+  expect(chatSend?.params.message).toContain('`taskName` must match `[a-z][a-z0-9_-]*`');
+  expect(chatSend?.params.message).toContain('put the human-readable name in `label` instead');
   expect(chatSend?.params.message).toContain('clickable Markdown link');
   expect(chatSend?.params.message).toContain('Percent-encode spaces');
   expect(chatSend?.params.message).toContain('a directory name, a file count, or');

@@ -11658,6 +11658,12 @@ this.logAssistantModelLabel(
         // 次就报错」的观感来源。spawn 是唯一必须例外的工具：子会话工作区由
         // 引擎管理，交付路径写进 task 文本即可（模型重试成功时正是这么做的）。
         'Exception: never pass this path (or any cwd) to `sessions_spawn` — child sessions run in the engine-managed agent workspace and a spawn cwd outside it is rejected; state absolute deliverable paths in the spawn task text instead.',
+        // 2026-11-26 17:07 本地复现（会话 df1ef63b）：模型把用户中文请求原样填进
+        // sessions_spawn.taskName，被引擎格式校验拒（Invalid taskName … [a-z][a-z0-9_-]*）
+        // 后自纠成英文重名重试才成功——同族「首次 spawn 被拒 + 模型自纠」假失败。
+        // taskName 是引擎侧英文标识符；给人看的中文名走 label（成功那次正是
+        // label=中文 + taskName=arch-design-md）。
+        'Also: `sessions_spawn` `taskName` must match `[a-z][a-z0-9_-]*` (1-64 lowercase ASCII chars) or be omitted — never a human language name; put the human-readable name in `label` instead.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
         '- List every user-facing file you produced this turn as a clickable Markdown link in the',
         '  final reply, one file per line, with its absolute path; a directory name, a file count, or',

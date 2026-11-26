@@ -686,14 +686,22 @@ export class SubagentTracker {
     // 该 cwd 越界文案：撤掉占位行、不入 error 终态；模型重试的新 toolCallId 会
     // 插新占位行。主会话 tool_result 仍完整显示 forbidden 原因，无信息损失。
     // 其它 forbidden（如缺 agentId）不走此分支，保持原 error 语义。
-    if (
-      parsed?.status === 'forbidden'
-      && typeof parsed?.error === 'string'
-      && parsed.error.includes('outside configured agent workspaces')
-    ) {
+    //
+    // 2026-11-26 17:07 本地复现（会话 df1ef63b）同族第二洞：模型把中文请求原样
+    // 填进 taskName，被引擎格式校验拒（status=error，文案 Invalid taskName …
+    // [a-z][a-z0-9_-]*），自纠成英文标识符重试即成功。与 cwd 越界同为「spawn
+    // 参数被拒 + 子会话从未创建 + 模型自纠」，一并纳入撤行。
+    const spawnRejectError = typeof parsed?.error === 'string' ? parsed.error : '';
+    const isRejectedSpawnCall = !isAccepted
+      && (
+        spawnRejectError.includes('outside configured agent workspaces')
+        || spawnRejectError.startsWith('Invalid taskName')
+      );
+    if (isRejectedSpawnCall) {
       console.log(
-        '[SubagentTracker] forbidden-cwd spawn result; dropping placeholder row (model retries without cwd):',
+        '[SubagentTracker] spawn call rejected before child start; dropping placeholder row (model retries with fixed args):',
         toolCallId,
+        spawnRejectError.slice(0, 120),
       );
       this.deletedSubagentRunIds.add(toolCallId);
       this.clearSubagentMemory(toolCallId);
@@ -701,7 +709,7 @@ export class SubagentTracker {
       try {
         this.store.deleteSubagentRun(toolCallId);
       } catch (error) {
-        console.warn('[SubagentTracker] failed to drop forbidden-cwd placeholder row:', toolCallId, error);
+        console.warn('[SubagentTracker] failed to drop rejected-spawn placeholder row:', toolCallId, error);
       }
       return;
     }
