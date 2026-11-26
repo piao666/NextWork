@@ -2788,7 +2788,7 @@ let coworkRuntimeForwarderBound = false;
 const memoryService = createMemoryService({
   getStateDir: () => getOpenClawEngineManager().getStateDir(),
   isEnabled: () => getCoworkStore().getConfig().memoryEnabled !== false,
-  authorize: request => authorizeDesktopMemoryWrite(getStore().getDatabase(), getCurrentOwnerAccountKey(), request),
+  authorize: request => authorizeDesktopMemoryWrite(getStore().getDatabase(), request),
 });
 let preventSleepBlockerId: number | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
