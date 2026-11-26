@@ -2314,6 +2314,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'PDF「{name}」转成图片后总体积超过 {limit}，请拆分或压缩后再添加。',
     coworkPdfRenderFailed: 'PDF「{name}」读取失败，请确认文件是否损坏，或换一种格式。',
     coworkAttachmentPageCount: '{count} 页',
+    // 大文件添加时的占位卡（2026-11-26）：渲染/读取期间输入框先落一张灰卡 + 进度条。
+    coworkAttachmentUploadingPercent: '准备中 {percent}%',
+    coworkAttachmentPreparing: '附件还在准备中，请稍候…',
     coworkExpandAllImages: '展开全部',
     coworkCollapseAllImages: '收起全部',
     // PDF 分批发送（2026-10-23）：首批随本轮发出，其余批次排队，每轮结束后自动继续。
@@ -7309,6 +7312,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} in total once converted to images. Split or compress it and try again.',
     coworkPdfRenderFailed: 'Could not read the PDF “{name}”. Check that the file is not damaged, or try another format.',
     coworkAttachmentPageCount: '{count} pages',
+    // Placeholder cards while large files are being prepared (2026-11-26).
+    coworkAttachmentUploadingPercent: 'Preparing {percent}%',
+    coworkAttachmentPreparing: 'Attachments are still being prepared, please wait…',
     coworkExpandAllImages: 'Expand all',
     coworkCollapseAllImages: 'Collapse all',
     // Batched PDF sending (2026-10-23): the first batch rides the current turn, the rest

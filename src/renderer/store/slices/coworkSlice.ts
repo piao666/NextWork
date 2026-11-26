@@ -67,6 +67,14 @@ export interface DraftAttachment {
   dataUrls?: string[];
   /** Full text of a large paste shown as a card; path is `pasted:<id>`. */
   pastedText?: string;
+  /**
+   * 附件预处理进度（0~1）：大文件添加时「读文件 / 渲 PDF 页」耗时数秒到数十秒，
+   * 期间先占位落一张灰卡 + 进度条（AttachmentCard 认这个字段），免得用户以为没传上。
+   * 生命周期：addDraftAttachment 占位（uploadProgress: 0）→ updateDraftAttachmentProgress
+   * 推进 → 完成时 upsertDraftAttachment 升级成正式附件（字段抹掉）。
+   * undefined = 附件就绪。draftAttachments 不持久化，无跨重启残留。
+   */
+  uploadProgress?: number;
 }
 
 export const PlanConfirmationState = {
@@ -1600,6 +1608,20 @@ const coworkSlice = createSlice({
       state.draftAttachments[draftKey] = next;
     },
 
+    updateDraftAttachmentProgress(state, action: PayloadAction<{ draftKey: string; path: string; progress: number }>) {
+      const { draftKey, path, progress } = action.payload;
+      const existing = state.draftAttachments[draftKey];
+      if (!existing) return;
+      const index = existing.findIndex(a => a.path === path);
+      // 找不到 = 用户已删卡或草稿已清：静默忽略，绝不 append（否则会把删掉的占位复活）。
+      if (index === -1) return;
+      const current = existing[index];
+      if (current.uploadProgress === progress) return;
+      const next = [...existing];
+      next[index] = { ...current, uploadProgress: progress };
+      state.draftAttachments[draftKey] = next;
+    },
+
     clearDraftAttachments(state, action: PayloadAction<string>) {
       delete state.draftAttachments[action.payload];
     },
@@ -1731,6 +1753,7 @@ export const {
   setDraftAttachments,
   addDraftAttachment,
   upsertDraftAttachment,
+  updateDraftAttachmentProgress,
   clearDraftAttachments,
   setDraftSelectedTextSnippets,
   addDraftSelectedTextSnippet,
