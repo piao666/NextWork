@@ -415,8 +415,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       // itself or covering the adjacent header. Clip the backing to the viewport.
       const paddingTop = position === CurrentTaskDockPosition.Top
         ? Math.min(CURRENT_TASK_DOCK_GAP, placement.top - viewportBounds.top) : 0;
-      const paddingBottom = position === CurrentTaskDockPosition.Bottom
-        ? Math.min(CURRENT_TASK_DOCK_GAP, viewportBounds.bottom - placement.top - placement.height) : 0;
+      // Top docks also need a lower backing edge so clipped text cannot peek
+      // out below the card. Section header offsets reserve this same extra gap.
+      const paddingBottom = Math.min(CURRENT_TASK_DOCK_GAP, viewportBounds.bottom - placement.top - placement.height);
       const nextLayout: CurrentTaskDockLayout = {
         position,
         taskId: selectedTaskId,

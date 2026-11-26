@@ -61,6 +61,16 @@ export const resolveCurrentTaskDockPosition = (
       && taskBounds.bottom <= viewportBounds.bottom)) {
     return CurrentTaskDockPosition.None;
   }
+  // A row entering from the opposite edge belongs in the list immediately,
+  // even while partially clipped. Otherwise it briefly jumps to the dock until
+  // its trailing edge arrives, especially when its employee header is visible.
+  const intersectsViewport = taskBounds.bottom > viewportBounds.top
+    && taskBounds.top < viewportBounds.bottom;
+  const isEntering = direction === CurrentTaskScrollDirection.Up
+    ? taskBounds.bottom > viewportBounds.bottom
+    : taskBounds.top < viewportBounds.top;
+  if (intersectsViewport && isEntering) return CurrentTaskDockPosition.None;
+
   return direction === CurrentTaskScrollDirection.Down
     ? CurrentTaskDockPosition.Bottom
     : CurrentTaskDockPosition.Top;

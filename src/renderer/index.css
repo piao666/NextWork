@@ -1489,24 +1489,25 @@ html:where([data-theme="classic-light"]):not(.dark)
   --sidebar-agent-top: 52px;
 }
 
+/* Header (26px) + task (30px) + opaque backing gaps (4px on both edges). */
 .agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-pinned {
-  --sidebar-agent-top: 60px;
+  --sidebar-agent-top: 64px;
 }
 
 .agent-sidebar-tree[data-current-task-dock-section='pinned'] [data-skin-sidebar-section='my-tasks'] {
-  top: 60px;
+  top: 64px;
 }
 
 .agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-unpinned {
-  --sidebar-agent-top: 86px;
+  --sidebar-agent-top: 90px;
 }
 
 .agent-sidebar-tree[data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
-  --sidebar-agent-top: 60px;
+  --sidebar-agent-top: 64px;
 }
 
 .agent-sidebar-tree[data-has-pinned='true'][data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
-  --sidebar-agent-top: 86px;
+  --sidebar-agent-top: 90px;
 }
 
 .sidebar-section-heading {
