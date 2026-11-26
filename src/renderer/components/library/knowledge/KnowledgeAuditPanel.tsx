@@ -21,6 +21,7 @@ import {
 } from '../../../../shared/knowledgeAudit/constants';
 import { i18nService } from '../../../services/i18n';
 import { resolveKnowledgeAuditProgress } from '../../../services/knowledgeAuditProgress';
+import { useTianwenAutoConflictCheck } from './useTianwenAutoConflictCheck';
 
 const t = (key: string): string => i18nService.t(key);
 
@@ -28,11 +29,13 @@ const t = (key: string): string => i18nService.t(key);
 const ERROR_MESSAGE_KEYS: Record<string, string> = {
   [KnowledgeAuditErrorCode.HashChanged]: 'knowledgeAuditErrorHashChanged',
   [KnowledgeAuditErrorCode.FileMissing]: 'knowledgeAuditErrorFileMissing',
+  [KnowledgeAuditErrorCode.FileTooLarge]: 'knowledgeAuditErrorFileTooLarge',
   [KnowledgeAuditErrorCode.UnresolvedConflict]: 'knowledgeAuditErrorUnresolvedConflict',
   [KnowledgeAuditErrorCode.NotReadyForUpload]: 'knowledgeAuditErrorNotReady',
   [KnowledgeAuditErrorCode.TianwenNotConfigured]: 'knowledgeAuditErrorTianwenNotConfigured',
   [KnowledgeAuditErrorCode.TianwenUploadFailed]: 'knowledgeAuditErrorTianwenUploadFailed',
   [KnowledgeAuditErrorCode.ParseFailed]: 'knowledgeAuditStatusFailed',
+  [KnowledgeAuditErrorCode.ParseTimeout]: 'knowledgeAuditErrorParseTimeout',
   [KnowledgeAuditErrorCode.UnsupportedFormat]: 'knowledgeAuditErrorUnsupportedFormat',
   [KnowledgeAuditErrorCode.LocalAdmissionFailed]: 'knowledgeAuditAddToLocalFailed',
 };
@@ -110,6 +113,9 @@ function ConflictFactSide({ label, evidence }: ConflictFactSideProps) {
 export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeAuditPanelProps) {
   const audit = window.electron?.knowledgeAudit;
   const [jobs, setJobs] = useState<KnowledgeAuditJobDetail[]>([]);
+  // 「设置 → 知识库」的自动冲突检查开关。关闭时主进程跳过整条解析/提取流水线，
+  // 这里也不再渲染「分析中 · 提取事实」进度卡（异常与冲突卡片仍需保留）。
+  const autoConflictCheck = useTianwenAutoConflictCheck();
   const [mutating, setMutating] = useState(false);
   // Ref guards cover rapid clicks before React commits disabled buttons, including other cards.
   const mutationRef = useRef(false);
@@ -275,8 +281,9 @@ export function KnowledgeAuditPanel({ onUploaded, showTitle = true }: KnowledgeA
       )}
 
       {/* 分析中：参考文档归类的进度卡（转圈 + 阶段 + 进度条）。进度拆成两段：
-          提取事实（按已提取文档数）与仲裁（按已完成文档数）。 */}
-      {hasBusy && progress && (
+          提取事实（按已提取文档数）与仲裁（按已完成文档数）。自动冲突检查只有
+          显式开启时才做解析/提取，未配置/关闭时进度卡无意义，故不渲染。 */}
+      {autoConflictCheck === true && hasBusy && progress && (
         <div
           role="status"
           aria-live="polite"

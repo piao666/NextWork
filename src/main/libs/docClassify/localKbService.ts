@@ -9,9 +9,12 @@
  *
  * 后台行为：
  *   - 自动归位：整理过、模型配置可用、没有任务在跑时，加了新文档 3 秒后自动归位；
- *     归位失败后 5 分钟内不再自动开始。
+ *     归位失败后 5 分钟内不再自动开始。只有**源文件读得到**的「新加入」文档才算
+ *     可归位——源文件缺失的文档不会被反复重跑（否则会自循环、界面一直闪）。
  *   - 取消：整理被取消时不应用结果，原来的目录不动；归位被取消时已经归好的保留，
  *     剩下的还是「新加入」。
+ *   - 撤回：在现有目录上一键整理之后，只要目录没再被改过，就能整份退回整理前；
+ *     加、删、挪文档，改名，自动归位都会让撤回作废。第一次整理和全部重新整理不留撤回。
  *   - 源文件缺失：不主动扫描；整理/归位读正文前检查存在性，缺失的跳过并计入任务结果，
  *     删记录或删天问解析由用户自己动手。
  */
@@ -22,7 +25,6 @@ import path from 'path';
 import {
   LOCAL_KB_NEW_CATEGORY_ID,
   type LocalKbAddResult,
-  type LocalKbCategory,
   LocalKbDocOrigin,
   LocalKbDocStatus,
   type LocalKbDocument,
@@ -34,15 +36,26 @@ import {
   LocalKbPlaceAction,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
+import { t } from '../../i18n';
 import type { SqliteStore } from '../../sqliteStore';
 import { type ChatClient, type EmbedClient, OpenAICompatChatClient, OpenAICompatEmbedClient } from './core/llm';
 import { DEFAULT_MAX_TOKENS, embedDocs, organize, prepareDocs, tagTypes } from './core/organize';
 import { placeOne } from './core/place';
 import { DEFAULT_TYPE_VOCAB } from './core/prompts';
-import type { DocInput, OrganizeResult, PlaceAction, PlaceDir } from './core/types';
-import { type LocalKbSnapshot,LocalKbStore } from './localKbStore';
+import { type DocInput, type PlaceAction, PlaceOutcome } from './core/types';
+import {
+  buildFullOrganization,
+  buildPlaceDirs,
+  CATEGORY_SELECTION_STEP,
+  INCREMENTAL_PLACE_STEP,
+  incrementalCandidates,
+  organizeIncrementally,
+  realCategories,
+  type VectorStore,
+} from './localKbOrganize';
+import { EMPTY_LOCAL_KB_REVIEW, type LocalKbReview, type LocalKbSnapshot, LocalKbStore } from './localKbStore';
 import type { DocClassifyModelConfig } from './modelConfig';
-import { chooseCategories, nearestCategory, OTHER_CATEGORY_NAME } from './newEventCategory';
+import { nearestCategory, OTHER_CATEGORY_NAME, tryChooseCategories } from './newEventCategory';
 import { extractText, fileExt, isTextExtractable, readDocumentDateSync } from './textExtract';
 
 /** 文档数超过这个值时第 2 步和划子事给更大的输出上限（原型在 230 篇上用 32000）。 */
@@ -84,6 +97,19 @@ const MAX_FILES_PER_ADD = 2000;
 /** 读正文时每读几篇推一次进度（每篇都推会把整份状态发几百次）。 */
 const READ_PROGRESS_EMIT_EVERY = 10;
 
+/**
+ * 状态推送节流窗口（ms）：窗口内的连续变化合并成一次尾随推送。
+ *
+ * 归位时每篇文档都会改状态并推送一次（`setStep`/进度/`categorizeNewEvents` 也在推），
+ * 100 篇就会把**整份** `getState()` 推给渲染层几百次，触发同样多次 React 全量重渲染。
+ * 整份状态是**全量替换**（每份都是完整的，见 emit 的注释），中间态可以安全跳过，
+ * 所以用 leading + trailing 合并：窗口外立刻推，窗口内只挂一次尾随推送补上最新状态。
+ *
+ * 范围：只减少**渲染层/IPC** 的整份状态推送次数。真正的开销大头是每篇文档都会
+ * `persist()` → `LocalKbStore.save()` 整表重写（见 localKbStore.ts），不在本次改动范围内。
+ */
+const EMIT_THROTTLE_MS = 50;
+
 export interface LocalKbTiming {
   /** 加了新文档后等多久自动归位。 */
   autoPlaceDelayMs: number;
@@ -102,12 +128,14 @@ const STEP_BY_CORE_TAG: Record<string, LocalKbJobStep> = {
   m1_sub: LocalKbJobStep.Subdivide,
   m1_top: LocalKbJobStep.TopLevel,
   types: LocalKbJobStep.Types,
+  [INCREMENTAL_PLACE_STEP]: LocalKbJobStep.Place,
+  [CATEGORY_SELECTION_STEP]: LocalKbJobStep.TopLevel,
 };
 
 const ACTION_BY_CORE: Record<PlaceAction, LocalKbPlaceAction> = {
-  自动归入: LocalKbPlaceAction.AutoPlace,
-  自动新建: LocalKbPlaceAction.AutoCreate,
-  待整理: LocalKbPlaceAction.NeedsReview,
+  [PlaceOutcome.AutoPlace]: LocalKbPlaceAction.AutoPlace,
+  [PlaceOutcome.AutoCreate]: LocalKbPlaceAction.AutoCreate,
+  [PlaceOutcome.NeedsReview]: LocalKbPlaceAction.NeedsReview,
 };
 
 const EMPTY_SNAPSHOT: LocalKbSnapshot = {
@@ -154,7 +182,10 @@ export class LocalKbService {
   private readonly timing: LocalKbTiming;
   private readonly createClients: (cfg: DocClassifyModelConfig) => DocClassifyClients;
   private state: LocalKbSnapshot = { ...EMPTY_SNAPSHOT };
-  private vectors: Record<string, number[]> = {};
+  private vectors: VectorStore = {};
+  private review: LocalKbReview = EMPTY_LOCAL_KB_REVIEW;
+  /** 目录每变一次加一；整理跑模型期间目录被改过，就不写回这次的结果。 */
+  private directoryRevision = 0;
   private vectorsDirty = false;
   /** 是否已经从 SQLite 读过一次；数据库没就绪前保持 false。 */
   private loaded = false;
@@ -165,6 +196,10 @@ export class LocalKbService {
 
   private autoPlaceTimer: ReturnType<typeof setTimeout> | null = null;
   private autoPlaceBlockedUntil = 0;
+  /** 上一次把状态推给渲染层的时间；节流窗口的起点。 */
+  private lastEmitAt = 0;
+  /** 节流窗口内挂起的尾随推送；只保留最新一次。 */
+  private emitTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: LocalKbServiceDeps) {
     this.timing = { ...DEFAULT_LOCAL_KB_TIMING, ...(deps.timing ?? {}) };
@@ -174,7 +209,7 @@ export class LocalKbService {
   getState(): LocalKbState {
     this.ensureLoaded();
     const { documents, categories, events, organizedAt } = this.state;
-    return { documents, categories, events, organizedAt, job: this.job };
+    return { documents, categories, events, organizedAt, job: this.job, canUndoOrganize: this.review.undo !== null };
   }
 
   isBusy(): boolean {
@@ -186,6 +221,7 @@ export class LocalKbService {
     if (this.disposed) return;
     this.disposed = true;
     this.clearAutoPlaceTimer();
+    this.clearEmitTimer();
     this.jobAbort?.abort();
   }
 
@@ -251,6 +287,7 @@ export class LocalKbService {
       }
     }
     if (result.added > 0) {
+      this.markDirectoryChanged();
       this.persist();
       this.emit();
       this.scheduleAutoPlace();
@@ -287,6 +324,7 @@ export class LocalKbService {
     doc.mtimeMs = st.mtimeMs;
     doc.sizeBytes = st.size;
     doc.dateMs = documentDateMs(sourcePath, st.mtimeMs);
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     return { ...doc };
@@ -302,6 +340,10 @@ export class LocalKbService {
       this.vectorsDirty = true;
     }
     this.dropEmptyEvents();
+    // 移走后一个类目都不剩，就回到没整理过：之后加的文档留在待整理、等再点一键整理，
+    // 不然自动归位没有可比的类目，会全挂进「其他」。
+    if (realCategories(this.state).length === 0) this.state.organizedAt = null;
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     this.deps.onDocumentRemoved?.({ ...doc });
@@ -324,6 +366,7 @@ export class LocalKbService {
     doc.status = LocalKbDocStatus.Manual;
     doc.suggestion = null;
     this.dropEmptyEvents();
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
     return true;
@@ -336,7 +379,9 @@ export class LocalKbService {
     const next = this.requireName(name);
     const ev = this.state.events.find((e) => e.id === eventId);
     if (!ev) throw new Error('Folder not found.');
+    if (ev.name === next) return;
     ev.name = next;
+    this.markDirectoryChanged();
     // 待整理文档的建议里记着目录名，跟着改
     for (const d of this.state.documents) {
       if (d.suggestion?.eventId === eventId) d.suggestion = { ...d.suggestion, eventName: next };
@@ -350,87 +395,120 @@ export class LocalKbService {
     const next = this.requireName(name);
     const cat = this.state.categories.find((c) => c.id === categoryId);
     if (!cat) throw new Error('Category not found.');
+    if (cat.name === next) return;
     cat.name = next;
+    this.markDirectoryChanged();
     this.persist();
     this.emit();
   }
 
   // ------------------------------------------------------------ 一键整理
 
-  /** 对全部文档重新整理，后台执行；进度通过 onChanged 推送。取消时不应用结果。 */
+  /** 一键整理：没整理过就整个建目录；整理过就只整理新加的、待整理和「其他」里的，原目录和手动调过的不动。 */
+  startOrganize(): void {
+    this.requireStore();
+    if (this.state.organizedAt === null || !realCategories(this.state).length) {
+      this.startFullOrganization(LocalKbJobKind.Organize);
+    } else {
+      this.startIncrementalOrganization();
+    }
+  }
+
+  /** 全部重新整理：整个目录按内容重建，手动调过的也重排。前端点了先弹确认再调。 */
   startOrganizeAll(): void {
-    const cfg = this.requireIdle();
-    const clients = this.createClients(cfg);
-    this.runJob(LocalKbJobKind.Organize, async (signal) => {
+    this.startFullOrganization(LocalKbJobKind.Rebuild);
+  }
+
+  private startFullOrganization(kind: LocalKbJobKind): void {
+    const clients = this.createClients(this.requireIdle());
+    this.runJob(kind, async (signal) => {
       const docs = [...this.state.documents];
-      if (docs.length === 0) throw new Error('知识库里还没有文档');
+      if (!docs.length) throw new Error('知识库里还没有文档');
       const { inputs, missingCount } = await this.readInputs(docs, signal);
       this.recordMissingSources(missingCount);
-      if (inputs.length === 0) throw new Error('源文件都不可用，没有可整理的文档');
-      const large = docs.length > LARGE_SET_THRESHOLD;
-      const res = await organize(inputs.map((x) => x.input), {
-        chat: clients.chat,
-        embed: clients.embed,
-        maxTokens: large
-          ? { ...DEFAULT_MAX_TOKENS, refine: LARGE_SET_MAX_TOKENS, sub: LARGE_SET_MAX_TOKENS }
-          : DEFAULT_MAX_TOKENS,
-        signal,
-        onStep: (tag, detail) => this.setStep(STEP_BY_CORE_TAG[tag] ?? null, detail ?? ''),
-        onProgress: (tag, done, total) => this.setProgress(STEP_BY_CORE_TAG[tag] ?? null, done, total),
+      if (!inputs.length) throw new Error('源文件都不可用，没有可整理的文档');
+      const result = await organize(inputs.map((x) => x.input), {
+        ...clients, ...this.organizeOptions(docs.length), signal,
       });
-      // 结果要么整份应用，要么不动；取消之后到这里也不应用
+
+      // 结果要么整份应用，要么不动；取消之后到这里也不应用。整理期间加的、移除的文档按现在的状态合进来。
       signal.throwIfAborted();
-      this.applyOrganizeResult(inputs.map((x) => x.doc), res);
+      const next = buildFullOrganization(this.state, inputs.map((x) => x.doc), result, this.vectors);
+      this.commitOrganization(next.snapshot, EMPTY_LOCAL_KB_REVIEW, next.vectors);
     });
   }
 
-  private applyOrganizeResult(docs: LocalKbDocument[], res: OrganizeResult): void {
-    const idByName = new Map(docs.map((d) => [d.name, d.id]));
-    // 整理期间被移除的文档不再写回
-    const present = new Map(this.state.documents.map((d) => [d.id, d]));
-    const categories: LocalKbCategory[] = res.categories.map((c) => ({ id: `cat-${c.index}`, name: c.name }));
-    const events: LocalKbEvent[] = [];
-    for (const c of res.categories) {
-      for (const ev of c.events) {
-        events.push({ id: ev.id, name: ev.name, desc: ev.desc, categoryId: `cat-${c.index}`, direct: false });
-      }
-    }
-    const known = new Set(events.map((e) => e.id));
-    for (const r of res.perDoc) {
-      if (known.has(r.eventId)) continue;
-      // 只有 1 篇的事：不建目录，文档直接显示在类目下
-      const ev = res.events.find((e) => e.id === r.eventId);
-      events.push({
-        id: r.eventId, name: ev?.name ?? r.eventName, desc: ev?.desc ?? '', categoryId: `cat-${r.categoryIndex}`,
-        direct: true,
+  private startIncrementalOrganization(): void {
+    const clients = this.createClients(this.requireIdle());
+    this.runJob(LocalKbJobKind.Organize, async (signal) => {
+      const revision = this.directoryRevision;
+      const next = structuredClone(this.state);
+      const vectors = { ...this.vectors };
+      const candidates = incrementalCandidates(next);
+      const { inputs, missingCount } = await this.readInputs(candidates, signal);
+      this.recordMissingSources(missingCount);
+      const docInputs = inputs.map((x) => x.input);
+      const counts = await organizeIncrementally(next, vectors, new Set(candidates.map((doc) => doc.id)), docInputs, {
+        ...clients, ...this.organizeOptions(inputs.length), signal,
       });
-      known.add(r.eventId);
+      signal.throwIfAborted();
+      // 跑模型期间用户挪了、加了或删了文档：这次结果作废，不覆盖用户的改动。
+      if (revision !== this.directoryRevision) throw new Error(t('localKbDirectoryChanged'));
+      if (counts.placed > 0 || counts.created > 0) {
+        next.organizedAt = Date.now();
+        // 只有这次读过的文档换了向量，撤回时把它们原来的向量放回去。
+        const previousVectors = Object.fromEntries(inputs.map(({ doc }) => [doc.id, this.vectors[doc.id] ?? null]));
+        this.commitOrganization(next, { undo: this.captureUndo(previousVectors) }, vectors);
+      }
+      this.job = { ...this.job!, organizeSummary: counts };
+    });
+  }
+
+  /** 撤回最近一次整理：目录、文档状态、时间和向量都回到整理前。没有可撤回的返回 false。 */
+  undoOrganize(): boolean {
+    this.requireDirectoryIdle();
+    const { undo } = this.review;
+    if (!undo) return false;
+    const vectors = { ...this.vectors };
+    for (const [docId, vector] of Object.entries(undo.previousVectors)) {
+      if (vector) vectors[docId] = vector;
+      else delete vectors[docId];
     }
-    for (const r of res.perDoc) {
-      const doc = present.get(idByName.get(r.name) ?? '');
-      if (!doc) continue;
-      doc.eventId = r.eventId;
-      doc.status = LocalKbDocStatus.Placed;
-      doc.type = r.type;
-      doc.reason = r.typeReason;
-      doc.suggestion = null;
-    }
-    const organizedIds = new Set(docs.map((d) => d.id));
-    const vectors: Record<string, number[]> = {};
-    for (const [name, vec] of res.vectors) {
-      const id = idByName.get(name);
-      if (id && present.has(id)) vectors[id] = Array.from(vec);
-    }
-    // 整理期间新加的文档不在这次结果里，留着它们已有的向量
-    for (const d of this.state.documents) {
-      if (!organizedIds.has(d.id) && this.vectors[d.id]) vectors[d.id] = this.vectors[d.id];
-    }
-    this.vectors = vectors;
-    this.vectorsDirty = true;
-    this.state.categories = categories;
-    this.state.events = events;
-    this.state.organizedAt = Date.now();
-    this.dropEmptyEvents();
+    this.commitOrganization(undo.snapshot, EMPTY_LOCAL_KB_REVIEW, Object.keys(undo.previousVectors).length ? vectors : undefined);
+    // 撤回不排自动归位：退回来的「新加入」文档等用户自己再整理。
+    this.clearAutoPlaceTimer();
+    // 撤回是离散操作，同步推送，避免和后续操作合并后迟迟不更新界面。
+    this.flushEmit();
+    return true;
+  }
+
+  private organizeOptions(count: number) {
+    return {
+      maxTokens: count > LARGE_SET_THRESHOLD
+        ? { ...DEFAULT_MAX_TOKENS, refine: LARGE_SET_MAX_TOKENS, sub: LARGE_SET_MAX_TOKENS }
+        : DEFAULT_MAX_TOKENS,
+      onStep: (tag: string, detail?: string) => this.setStep(STEP_BY_CORE_TAG[tag] ?? null, detail ?? ''),
+      onProgress: (tag: string, done: number, total: number) => this.setProgress(STEP_BY_CORE_TAG[tag] ?? null, done, total),
+    };
+  }
+
+  /** 目录被整理以外的操作改了：撤回快照作废，跑着的整理也不再写回。 */
+  private markDirectoryChanged(): void {
+    if (this.review.undo) this.review = { ...this.review, undo: null };
+    this.directoryRevision += 1;
+  }
+
+  private captureUndo(previousVectors: Record<string, number[] | null> = {}) {
+    return { snapshot: structuredClone(this.state), previousVectors };
+  }
+
+  private commitOrganization(snapshot: LocalKbSnapshot, review: LocalKbReview, vectors?: VectorStore): void {
+    // 目录、撤回快照和向量在同一个事务里写完，再换内存里的状态。
+    this.store!.save(snapshot, review, vectors);
+    this.state = snapshot;
+    this.review = review;
+    if (vectors) this.vectors = vectors;
+    this.directoryRevision += 1;
   }
 
   // ------------------------------------------------------------ 逐篇归位
@@ -481,10 +559,10 @@ export class LocalKbService {
         // 归位期间被移除或手动挪走的跳过
         if (!doc || !stillNew(doc)) continue;
         this.setStep(LocalKbJobStep.Place, `${i + 1}/${n}`, { done: i, total: n });
-        const dec = await placeOne(prepared[i], this.placeDirs(), vecOf, mtimeOf, { chat: clients.chat, signal });
+        const dec = await placeOne(prepared[i], buildPlaceDirs(this.state), vecOf, mtimeOf, { chat: clients.chat, signal });
         if (!stillNew(doc)) continue;
         const action = ACTION_BY_CORE[dec.action];
-        if (action === LocalKbPlaceAction.AutoPlace && dec.targetId) {
+        if (action === LocalKbPlaceAction.AutoPlace && dec.targetId && this.state.events.some((e) => e.id === dec.targetId)) {
           doc.eventId = dec.targetId;
           doc.status = LocalKbDocStatus.Placed;
           doc.suggestion = null;
@@ -504,6 +582,7 @@ export class LocalKbService {
           };
         }
         doc.reason = dec.reason;
+        this.markDirectoryChanged();
         this.setProgress(LocalKbJobStep.Place, i + 1, n, false);
         this.persist();
         this.emit();
@@ -551,7 +630,20 @@ export class LocalKbService {
     return !this.disposed
       && this.state.organizedAt !== null
       && Date.now() >= this.autoPlaceBlockedUntil
-      && this.state.documents.some((d) => d.status === LocalKbDocStatus.New);
+      && this.hasPlaceableNewDocument();
+  }
+
+  /**
+   * 是否有「可归位的新文档」：源文件读得到才算。
+   *
+   * 源文件缺失的文档会一直停在「新加入」（记录保留，删不删由用户决定，见文件头注释）。
+   * 若只按状态判断，自动归位会因为它反复重跑——每 3 秒起一次、每次都报「源文件不可用」，
+   * 界面上表现为提示条关不掉、页面一直闪（2026-11-24 修复）。
+   */
+  private hasPlaceableNewDocument(): boolean {
+    return this.state.documents.some(
+      (d) => d.status === LocalKbDocStatus.New && fs.existsSync(d.filePath),
+    );
   }
 
   private scheduleAutoPlace(): void {
@@ -597,6 +689,7 @@ export class LocalKbService {
     if (!store) return false;
     this.store = new LocalKbStore(store.getDatabase());
     this.state = this.store.load();
+    this.review = this.store.loadReview();
     this.vectors = this.store.loadVectors();
     this.loaded = true;
     return true;
@@ -606,9 +699,13 @@ export class LocalKbService {
     if (!this.ensureLoaded()) throw new Error('本地知识库存储尚未就绪');
   }
 
-  private requireIdle(): DocClassifyModelConfig {
+  private requireDirectoryIdle(): void {
     if (this.isBusy()) throw new Error('上一项整理还没完成');
     this.requireStore();
+  }
+
+  private requireIdle(): DocClassifyModelConfig {
+    this.requireDirectoryIdle();
     const cfg = this.deps.getModelConfig();
     if (!cfg) throw new Error('没有可用的模型配置，请先登录');
     return cfg;
@@ -627,7 +724,7 @@ export class LocalKbService {
       kind, status: LocalKbJobStatus.Running, step: LocalKbJobStep.ReadText, detail: '', progress: null,
       startedAt: Date.now(), finishedAt: null, error: null, missingSourceCount: 0,
     };
-    this.emit();
+    this.flushEmit();
     let status: LocalKbJobStatus = LocalKbJobStatus.Done;
     void work(controller.signal).then(() => {
       this.job = {
@@ -650,8 +747,9 @@ export class LocalKbService {
       };
     }).finally(() => {
       if (this.jobAbort === controller) this.jobAbort = null;
-      this.persist();
-      this.emit();
+      if (kind === LocalKbJobKind.Place) this.persist();
+      // 终态必须同步推送：渲染层的进度/结果和测试的 waitJobEnd 都依赖这一次。
+      this.flushEmit();
       this.afterJob(kind, status);
     });
   }
@@ -674,8 +772,38 @@ export class LocalKbService {
     if (emit) this.emit();
   }
 
+  /**
+   * 推送状态给渲染层。leading + trailing 节流：距上次推送超过 `EMIT_THROTTLE_MS` 就立刻推，
+   * 否则只挂一次尾随推送，把窗口内的多次变化合并成一次。
+   *
+   * 推送的始终是完整 `getState()`（全量替换），渲染层直接整体覆盖，跳过中间态不会缺数据。
+   */
   private emit(): void {
+    const elapsed = Date.now() - this.lastEmitAt;
+    if (elapsed >= EMIT_THROTTLE_MS) {
+      this.flushEmit();
+      return;
+    }
+    this.clearEmitTimer();
+    this.emitTimer = setTimeout(() => this.flushEmit(), EMIT_THROTTLE_MS - elapsed);
+    this.emitTimer.unref?.();
+  }
+
+  /**
+   * 立刻把最新状态推给渲染层。任务终态等必须同步到达的推送走这里，不被节流吞掉；
+   * 同时在推送前清掉已挂起的尾随推送，避免同一次变化推两遍。
+   */
+  private flushEmit(): void {
+    this.clearEmitTimer();
+    this.lastEmitAt = Date.now();
     this.deps.onChanged(this.getState());
+  }
+
+  private clearEmitTimer(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
   }
 
   /**
@@ -707,18 +835,6 @@ export class LocalKbService {
     return { inputs: out, missingCount };
   }
 
-  /** 逐篇归位用的目录：每个事目录和里面已放好的文档（待整理、新加的不算）。 */
-  private placeDirs(): PlaceDir[] {
-    return this.state.events.map((e) => ({
-      id: e.id,
-      name: e.name,
-      desc: e.desc,
-      files: this.state.documents
-        .filter((d) => d.eventId === e.id && d.status !== LocalKbDocStatus.Pending && d.status !== LocalKbDocStatus.New)
-        .map((d) => d.name),
-    })).filter((d) => d.files.length > 0);
-  }
-
   /**
    * New folder. Placement leaves it under the placeholder category until categorizeNewEvents runs
    * at the end of the job; a manual move passes the category directly.
@@ -737,13 +853,9 @@ export class LocalKbService {
     return ev;
   }
 
-  private realCategories(): LocalKbCategory[] {
-    return this.state.categories.filter((c) => c.id !== LOCAL_KB_NEW_CATEGORY_ID);
-  }
-
   /** Id of the 「其他」 category, created when missing. */
   private otherCategoryId(): string {
-    const existing = this.realCategories().find((c) => c.name === OTHER_CATEGORY_NAME);
+    const existing = realCategories(this.state).find((c) => c.name === OTHER_CATEGORY_NAME);
     if (existing) return existing.id;
     return this.addCategory(OTHER_CATEGORY_NAME);
   }
@@ -759,7 +871,7 @@ export class LocalKbService {
   /** Category by vector similarity to each category's documents; null when no vectors to compare. */
   private nearestCategoryFor(docIds: string[]): string | null {
     const vecs = docIds.map((id) => this.vectors[id] ?? []).filter((v) => v.length > 0);
-    const categories = this.realCategories().map((c) => {
+    const categories = realCategories(this.state).map((c) => {
       const eventIds = new Set(this.state.events.filter((e) => e.categoryId === c.id).map((e) => e.id));
       const vectors = this.state.documents
         .filter((d) => d.eventId && eventIds.has(d.eventId) && !docIds.includes(d.id))
@@ -784,32 +896,24 @@ export class LocalKbService {
   private async categorizeNewEvents(chat: ChatClient, signal: AbortSignal): Promise<void> {
     const pending = this.state.events.filter((e) => e.categoryId === LOCAL_KB_NEW_CATEGORY_ID);
     if (pending.length === 0) return;
-    const cats = this.realCategories();
+    const cats = realCategories(this.state);
     const docsOf = (eventId: string): LocalKbDocument[] => this.state.documents.filter((d) => d.eventId === eventId);
     this.setStep(LocalKbJobStep.TopLevel, `${pending.length}`, { done: 0, total: pending.length });
-    let choices: Array<{ category: number; newCategoryName: string; desc: string }> | null = null;
-    if (cats.length > 0) {
-      try {
-        choices = await chooseCategories({
-          chat,
-          categories: cats.map((c) => ({
-            name: c.name,
-            events: this.state.events.filter((e) => e.categoryId === c.id).map((e) => e.name),
-          })),
-          events: pending.map((e) => ({ name: e.name, files: docsOf(e.id).map((d) => d.name) })),
-          signal,
-        });
-      } catch (error) {
-        if (signal.aborted) throw error;
-        console.warn('[DocClassify] choosing categories for new folders failed, using vectors:', error);
-      }
-    }
+    const choices = await tryChooseCategories({
+      chat, signal,
+      categories: cats.map((c) => ({
+        name: c.name,
+        events: this.state.events.filter((e) => e.categoryId === c.id).map((e) => e.name),
+      })),
+      events: pending.map((e) => ({ name: e.name, files: docsOf(e.id).map((d) => d.name) })),
+    });
+    signal.throwIfAborted();
     pending.forEach((ev, i) => {
       const choice = choices?.[i];
       if (choice && choice.category >= 0) {
         ev.categoryId = cats[choice.category].id;
       } else if (choice) {
-        const sameName = this.realCategories().find((c) => c.name === choice.newCategoryName);
+        const sameName = realCategories(this.state).find((c) => c.name === choice.newCategoryName);
         ev.categoryId = sameName ? sameName.id : this.addCategory(choice.newCategoryName);
       } else {
         ev.categoryId = this.nearestCategoryFor(docsOf(ev.id).map((d) => d.id)) ?? this.otherCategoryId();
@@ -817,6 +921,7 @@ export class LocalKbService {
       if (choice?.desc && !ev.desc) ev.desc = choice.desc;
     });
     this.dropEmptyEvents();
+    this.markDirectoryChanged();
     this.setProgress(LocalKbJobStep.TopLevel, pending.length, pending.length, false);
     this.persist();
     this.emit();
@@ -873,10 +978,7 @@ export class LocalKbService {
 
   private persist(): void {
     if (!this.ensureLoaded() || !this.store) return;
-    this.store.save(this.state);
-    if (this.vectorsDirty) {
-      this.store.saveVectors(this.vectors);
-      this.vectorsDirty = false;
-    }
+    this.store.save(this.state, this.review, this.vectorsDirty ? this.vectors : undefined);
+    this.vectorsDirty = false;
   }
 }

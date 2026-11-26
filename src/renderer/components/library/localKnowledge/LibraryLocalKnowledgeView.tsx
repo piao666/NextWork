@@ -46,6 +46,7 @@ import {
 } from '../../../../shared/docClassify/constants';
 import {
   isKnowledgeAuditInboxJob,
+  KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS,
   KnowledgeAuditErrorCode,
   KnowledgeAuditSourceType,
   KnowledgeStaleReuploadState,
@@ -54,6 +55,7 @@ import type { TianwenKbDocument } from '../../../../shared/tianwen/constants';
 import { MANAGEMENT_TITLE_TEXT } from '../../common/managementTypography';
 import { KnowledgeAuditPanel } from '../knowledge/KnowledgeAuditPanel';
 import { knowledgeAuditSubmitMessage } from '../knowledge/knowledgeAuditSubmitMessage';
+import { useTianwenAutoConflictCheck } from '../knowledge/useTianwenAutoConflictCheck';
 import LibraryShareConfirmDialog from '../LibraryShareConfirmDialog';
 import {
   canDeepProcess,
@@ -101,6 +103,7 @@ import {
   searchDocuments,
 } from './localKbModel';
 import LocalKbMoveDialog from './LocalKbMoveDialog';
+import LocalKbOrganizeReview from './LocalKbOrganizeReview';
 import LocalKbToolbar from './LocalKbToolbar';
 import LocalKbTree, { type LocalKbTreeExtraNode } from './LocalKbTree';
 import {
@@ -169,6 +172,8 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const api = window.electron?.docClassify;
   const embedded = Boolean(knowledgeBaseId);
   const cloud = useKnowledgeCloud(knowledgeBaseId);
+  // 「自动冲突检查」关闭时文档直接入库：提交提示不再描述检测流程。
+  const autoConflictCheck = useTianwenAutoConflictCheck();
   /** Top entry in the 知识库 tab; null while a tree node is selected. */
   const [filter, setFilter] = useState<KnowledgeDocFilter | null>(KnowledgeDocFilter.All);
   const [viewMode, setViewMode] = useState<KnowledgeDocViewMode>(KnowledgeDocViewMode.List);
@@ -181,7 +186,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const deferredQuery = useDeferredValue(query);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [removingIds, setRemovingIds] = useState<string[] | null>(null);
   const [deletingParseRow, setDeletingParseRow] = useState<KnowledgeDocRow | null>(null);
   const [movingIds, setMovingIds] = useState<string[] | null>(null);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
@@ -189,10 +194,12 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const noticeIdRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastJobRef = useRef<LocalKbJob | null>(null);
+  const runningJobKeyRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
 
   const model = useMemo(() => buildLocalKbModel(state), [state]);
@@ -240,6 +247,11 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     try {
       off = api.onChanged((next) => {
         pushed = true;
+        if (next.job?.status === LocalKbJobStatus.Running) {
+          const key = getJobKey(next.job);
+          runningJobKeyRef.current = key;
+          observedRunningJobKeys.add(key);
+        }
         setState(normalizeLocalKbState(next));
         setLoaded(true);
       });
@@ -272,30 +284,31 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
 
   useEffect(() => {
     const job = state.job;
-    const prev = lastJobRef.current;
     lastJobRef.current = job;
     if (!job) return;
     const key = getJobKey(job);
     if (job.status === LocalKbJobStatus.Running) {
+      runningJobKeyRef.current = key;
       observedRunningJobKeys.add(key);
       return;
     }
     setCancelling(false);
-    const finishedNow = prev !== null && prev.status === LocalKbJobStatus.Running && getJobKey(prev) === key;
-    if (!finishedNow) return;
-    // Source files that went missing (deleted, moved, drive unmounted) are the user's to resolve:
-    // the job still finishes, but it must say so instead of quietly producing a wrong tree.
-    if ((job.missingSourceCount ?? 0) > 0) {
-      showNotice(NoticeTone.Error, tf('localKbMissingSources', { count: job.missingSourceCount }));
+    if (runningJobKeyRef.current !== key) return;
+    runningJobKeyRef.current = null;
+    const missing = job.missingSourceCount > 0 ? tf('localKbMissingSources', { count: job.missingSourceCount }) : '';
+    if (job.status !== LocalKbJobStatus.Done || job.kind === LocalKbJobKind.Place) {
+      if (missing) showNotice(NoticeTone.Error, missing);
+      return;
     }
-    // Placement runs by itself after every new document, so only the first organize is announced.
-    if (job.status !== LocalKbJobStatus.Done || job.kind !== LocalKbJobKind.Organize) return;
     const duration = job.finishedAt !== null && job.startedAt > 0 ? job.finishedAt - job.startedAt : 0;
-    showNotice(NoticeTone.Success, tf('localKbOrganizeDone', {
-      categories: model.counts.categories,
-      events: model.counts.events,
-      duration: formatDuration(duration),
-    }));
+    const summary = job.organizeSummary
+      ? (job.organizeSummary.placed + job.organizeSummary.created > 0
+        ? tf('localKbIncrementalDone', { ...job.organizeSummary })
+        : t('localKbIncrementalNothing'))
+      : tf('localKbOrganizeDone', {
+        categories: model.counts.categories, events: model.counts.events, duration: formatDuration(duration),
+      });
+    showNotice(missing ? NoticeTone.Error : NoticeTone.Success, [summary, missing].filter(Boolean).join(' '));
   }, [model.counts.categories, model.counts.events, showNotice, state.job]);
 
   useEffect(() => {
@@ -318,11 +331,16 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     const audit = window.electron?.knowledgeAudit;
     if (!pickFiles || !audit?.submitBatch) return;
     void (async () => {
-      const picked = await pickFiles({ title: t('localKbAddFiles') });
+      // 选择器只提供「可上传天问」的格式：否则用户选了 html 等天问不收的类型，
+      // 会被上传门禁静默丢弃（见 KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS）。
+      const picked = await pickFiles({
+        title: t('localKbAddFiles'),
+        filters: [{ name: t('localKbAddFiles'), extensions: [...KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS] }],
+      });
       if (!picked?.success || picked.paths.length === 0) return;
       try {
         const result = await audit.submitBatch({ filePaths: picked.paths, sourceType: KnowledgeAuditSourceType.Manual });
-        const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted');
+        const message = knowledgeAuditSubmitMessage(result, t, 'localKbAddSubmitted', autoConflictCheck);
         if (message === null) {
           showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
           return;
@@ -334,14 +352,27 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         showNotice(NoticeTone.Error, t('localKbAddSubmitFailed'));
       }
     })();
-  }, [showNotice]);
+  }, [autoConflictCheck, showNotice]);
 
-  /** 全量整理：任何时刻都可重新执行（主进程整份应用结果或不动，任务互斥）。 */
   const startOrganize = useCallback(() => {
     if (!api) return;
     setNotice(null);
+    void callDocClassify(() => api.organize()).then(report);
+  }, [api, report]);
+
+  const startRebuild = useCallback(() => {
+    if (!api) return;
+    setConfirmRebuild(false);
+    setNotice(null);
     void callDocClassify(() => api.organizeAll()).then(report);
   }, [api, report]);
+
+  const undoOrganize = useCallback(() => {
+    if (!api) return;
+    void callDocClassify(() => api.undoOrganize()).then((result) => {
+      if (report(result)) showNotice(NoticeTone.Success, t('localKbUndoOrganizeDone'));
+    });
+  }, [api, report, showNotice]);
 
   const retryPlace = useCallback(() => {
     if (!api) return;
@@ -376,6 +407,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     if (!job) return;
     dismissJob();
     if (job.kind === LocalKbJobKind.Place) retryPlace();
+    else if (job.kind === LocalKbJobKind.Rebuild) setConfirmRebuild(true);
     else startOrganize();
   }, [dismissJob, job, retryPlace, startOrganize]);
 
@@ -591,7 +623,7 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
       if (api) void callDocClassify(() => api.revealDocument(docId)).then(report);
     },
     onMove: (docId) => setMovingIds([docId]),
-    onRemove: (docId) => setRemovingId(docId),
+    onRemove: (docId) => setRemovingIds([docId]),
     onAccept: (docId) => {
       const current = modelRef.current;
       const request = resolveSuggestionTarget(current, current.docById.get(docId)?.suggestion ?? null);
@@ -614,14 +646,18 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
     onDeleteParse: (row) => setDeletingParseRow(row),
   }), [onOpenCloudDoc, rowActions, submitParse]);
 
-  // Removes the document from the knowledge base only: the copy and its folder entry go, the user's
-  // original file stays. The Tianwen copy is untouched here — deleting it is the explicit「删除解析」flow.
-  const confirmRemove = (): void => {
-    const docId = removingId;
-    setRemovingId(null);
-    if (!api || !docId) return;
-    void callDocClassify(() => api.removeDocument(docId)).then(report);
-  };
+  // Removes the documents from the knowledge base only: the copies and their folder entries go, the
+  // user's original files stay. The Tianwen copies are untouched here — deleting them is the
+  // explicit「删除解析」flow.
+  const confirmRemove = useCallback(async () => {
+    const docIds = removingIds;
+    setRemovingIds(null);
+    if (!api || !docIds || docIds.length === 0) return;
+    for (const docId of docIds) {
+      if (!report(await callDocClassify(() => api.removeDocument(docId)))) return;
+    }
+    setCheckedKeys(new Set());
+  }, [api, removingIds, report]);
 
   // 删除解析（已解析条目的自救口）：只删天问端文档与解析结果，本地记录与冲突检查记录保留。
   // 云端删除结果不做成败分支：删除成功、云端 404（早已删）或超时（清理可能已实际完成）
@@ -865,7 +901,8 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
   const movingDocs = (movingIds ?? [])
     .map((id) => model.docById.get(id))
     .filter((doc): doc is LocalKbDocument => doc !== undefined);
-  const removingDoc = removingId ? model.docById.get(removingId) : undefined;
+  // 单篇走文件名确认弹窗，多篇走数量确认弹窗（见下方 removingIds 的两个弹窗）。
+  const removingDoc = removingIds?.length === 1 ? model.docById.get(removingIds[0]) : undefined;
   const hasDocs = model.counts.documents > 0 || (embedded && cloud.cloudDocs.length > 0);
   const inUnparsed = docView.kind === KnowledgeDocViewKind.Unparsed;
 
@@ -881,6 +918,14 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
             className={BUTTON}
           >
             {t('localKbMoveTo')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRemovingIds(checkedRows.map((row) => row.local!.id))}
+            disabled={busy}
+            className={BUTTON}
+          >
+            {t('localKbRemoveMany')}
           </button>
           <button type="button" onClick={() => setCheckedKeys(new Set())} className={BUTTON}>
             {t('knowledgeDocClearSelection')}
@@ -921,7 +966,21 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
         documentCount={model.counts.documents}
         onAdd={handleAdd}
         onOrganize={startOrganize}
+        onRebuild={organized ? () => setConfirmRebuild(true) : undefined}
       />
+
+      <LocalKbOrganizeReview state={state} busy={busy} onUndo={undoOrganize} />
+
+      {confirmRebuild && (
+        <LibraryShareConfirmDialog
+          title={t('localKbRebuild')}
+          message={t('localKbRebuildConfirm')}
+          confirmLabel={t('localKbRebuild')}
+          destructive
+          onCancel={() => setConfirmRebuild(false)}
+          onConfirm={startRebuild}
+        />
+      )}
 
       {(!modelReady || showJobCard || notice || (embedded && cloud.cloudError)) && (
         <div className="mt-3 flex shrink-0 flex-col gap-2">
@@ -1090,7 +1149,18 @@ const LibraryLocalKnowledgeView: React.FC<LibraryLocalKnowledgeViewProps> = ({ k
           message={tf('localKbRemoveConfirm', { name: removingDoc.name })}
           confirmLabel={t('localKbRemove')}
           destructive
-          onCancel={() => setRemovingId(null)}
+          onCancel={() => setRemovingIds(null)}
+          onConfirm={confirmRemove}
+        />
+      )}
+
+      {removingIds && removingIds.length > 1 && (
+        <LibraryShareConfirmDialog
+          title={t('localKbRemoveTitle')}
+          message={tf('localKbRemoveManyConfirm', { count: removingIds.length })}
+          confirmLabel={t('localKbRemove')}
+          destructive
+          onCancel={() => setRemovingIds(null)}
           onConfirm={confirmRemove}
         />
       )}

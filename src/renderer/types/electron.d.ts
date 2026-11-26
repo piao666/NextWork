@@ -812,7 +812,9 @@ interface IElectronAPI {
     getState: () => Promise<DocClassifyResult<LocalKbState>>;
     getModelConfigStatus: () => Promise<DocClassifyResult<LocalKbModelConfigStatus>>;
     addFiles: () => Promise<DocClassifyResult<LocalKbAddResult>>;
+    organize: () => Promise<DocClassifyResult>;
     organizeAll: () => Promise<DocClassifyResult>;
+    undoOrganize: () => Promise<DocClassifyResult>;
     placePending: () => Promise<DocClassifyResult>;
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) => Promise<DocClassifyResult>;
     removeDocument: (docId: string) => Promise<DocClassifyResult>;

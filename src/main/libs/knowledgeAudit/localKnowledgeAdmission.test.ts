@@ -45,7 +45,7 @@ describe('audit to local knowledge admission', () => {
       onChanged: localChanged,
     });
     coordinator = new KnowledgeAuditCoordinator({
-      store, localKnowledge, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      store, localKnowledge, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoConflictCheck: true }),
       uploadFileToKb: upload, notifyChanged: changed,
     });
     vi.clearAllMocks();
@@ -681,7 +681,7 @@ describe('audit to local knowledge admission', () => {
     for (const [owner, kbId, tenantId] of [['other-owner', 'kb', undefined], ['owner', 'other-kb', undefined], ['owner', 'kb', 2]] as const) {
       const other = new KnowledgeAuditCoordinator({
         store, localKnowledge, getOwnerScope: () => owner,
-        getTianwenConfig: () => ({ apiKey: 'test', kbId, tianwenTenantId: tenantId }),
+        getTianwenConfig: () => ({ apiKey: 'test', kbId, tianwenTenantId: tenantId, autoConflictCheck: true }),
         uploadFileToKb: upload, notifyChanged: changed,
       });
       const next = await other.submitBatch({ filePaths: [source], sourceType: KnowledgeAuditSourceType.Manual });

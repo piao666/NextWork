@@ -648,8 +648,8 @@ import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
 import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
 import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
-import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { setDistributionKeysAuthProvider } from './skills/skillDistributionKeys';
+import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -7365,6 +7365,9 @@ if (!gotTheLock) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
     }
+    // 主界面已画出：此时再恢复知识审计的待跑批次，避免启动期批次推进（任务状态写库、
+    // 启动对账）与首帧抢主线程。（文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
+    startKnowledgeAuditResume();
   });
 
   ipcMain.on('window-minimize', () => {
@@ -12377,6 +12380,8 @@ if (!gotTheLock) {
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
 
   // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  // 启动恢复（schedule('startup-session-restore')）不在这里调度：它要读 kv 里的
+  // auth_tokens / auth_user，必须等 initApp 里的 initStore() 完成，见那里的调用点。
   registerTianwenHandlers({
     getStore: () => getStore(),
     getAccountOwnerKey: getCurrentOwnerAccountKey,
@@ -12384,7 +12389,6 @@ if (!gotTheLock) {
     getDownloadsPath: () => app.getPath('downloads'),
     syncOpenClawConfig,
   });
-  tianwenAutoConnector.schedule('startup-session-restore');
 
   // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
   const docClassifyService = registerDocClassifyHandlers({
@@ -12414,7 +12418,44 @@ if (!gotTheLock) {
     getCoordinator: () => knowledgeAuditCoordinator,
     getAuditStore: () => knowledgeAuditStore,
     getOwnerScope: getCurrentOwnerAccountKey,
+    getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
   });
+  // 重启恢复的墙钟预算：超预算即停，剩余批次保持可恢复状态，留给下次启动继续。
+  const KNOWLEDGE_AUDIT_RESUME_BUDGET_MS = 10_000;
+  // 重启恢复（§12.2）的一次性触发：恢复批次会在主进程上推进任务状态、做启动对账；
+  // 若在 initApp 里与 createWindow() 并发，会拖慢首帧。因此推迟到窗口首帧
+  // （window:renderer-first-paint）之后，并由兜底定时器保证 renderer 永不首帧时也能
+  // 恢复。一次性守卫保证候选触发点幂等。
+  // （文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
+  //
+  // 已知限制（有意为之，不打算在本机制里解决）：
+  // 1. setImmediate 只在批次之间让出事件循环；单个超大批次的哈希 / 落库仍会在首帧之后
+  //    占用主线程。病态电子表格的解析本身已由子进程 + officeFormatParsers.ts 的两遍探测
+  //    兜住，不在本机制。
+  // 2. 恢复完成前，知识库面板可能短暂显示上一轮遗留的进行中状态（首帧优先于状态新鲜度）。
+  //
+  // 注意：resumePendingJobs 因预算被截断时，下面的 reconcileExternalCloudBindings()
+  // 仍会无条件运行（与未截断时一致）——启动对账可能在部分批次的本地事实尚未同步时进行。
+  let knowledgeAuditResumeStarted = false;
+  const startKnowledgeAuditResume = (): void => {
+    if (knowledgeAuditResumeStarted) return;
+    const coordinator = knowledgeAuditCoordinator;
+    if (!coordinator) return;
+    knowledgeAuditResumeStarted = true;
+    void coordinator
+      .resumePendingJobs({ budgetMs: KNOWLEDGE_AUDIT_RESUME_BUDGET_MS })
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
+  };
 
   registerDshHandlers({
     getStore: () => getStore(),
@@ -18858,6 +18899,15 @@ if (sessionAgentId !== 'main') {
       mainWindow.show();
     }, SHOW_FALLBACK_DELAY_MS);
 
+    // 兜底：renderer 始终不首帧（卡死/未挂载）时，知识审计的待跑批次也不能无限期
+    // 饿着。一次性守卫保证与 window:renderer-first-paint 触发幂等。
+    // 该定时器在窗口 closed 时清除（见下方 clearTimeout）：若窗口在首帧前就关闭且不足
+    // 10s，恢复会推迟到下一个窗口或下次启动。
+    const KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS = 10_000;
+    const knowledgeAuditResumeFallbackTimer = setTimeout(() => {
+      startKnowledgeAuditResume();
+    }, KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS);
+
     let hasOpenedDevelopmentTools = false;
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
@@ -19077,6 +19127,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       developmentLoadRecovery?.dispose();
       clearLoadWatchdog();
       clearTimeout(showFallbackTimer);
+      clearTimeout(knowledgeAuditResumeFallbackTimer);
       windowStatePersist.cleanup();
       authCallbackRouter.markRendererUnavailable();
       isOpenSessionFromNotificationReady = false;
@@ -19345,6 +19396,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
     docClassifyService.dispose();
+    knowledgeAuditCoordinator?.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
@@ -19684,6 +19736,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
 
+    // 天问知识库「登录态恢复」：必须在 store 赋值之后调度。schedule() 会起一个
+    // 250ms 的 settle 定时器，回调第一句就读 kv（auth_tokens / auth_user）；若像
+    // 以前那样在模块求值期调用，慢机上定时器会抢在 initStore() 之前触发，抛
+    // "Store not initialized" 并落到全局 uncaughtException（2026-11-20 日志 10 次，
+    // 全部满足 app.whenReady() 耗时 > 250ms）。
+    tianwenAutoConnector.schedule('startup-session-restore');
+
     // [2026-11-11] 重进后的「重启打断」报错提速：引擎冷启动前直读 state 库预判。
     // 退出应用打断在跑的 cron run 后，失败状态已持久化在本地引擎 state 库
     // （cron_jobs.state_json），但正式对账要等「引擎冷启动 → ws 握手 → 15s 轮询」
@@ -19851,19 +19910,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
       }),
     });
-    void knowledgeAuditCoordinator
-      .resumePendingJobs()
-      .then((batchCount) => {
-        if (batchCount > 0) {
-          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
-        }
-        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
-        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
-        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
-      })
-      .catch((error: unknown) => {
-        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
-      });
+    // 审计重启恢复改由窗口首帧（或兜底定时器）触发：见 startKnowledgeAuditResume。
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);

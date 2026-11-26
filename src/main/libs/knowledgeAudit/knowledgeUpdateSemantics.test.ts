@@ -119,7 +119,7 @@ describe('document update semantics', () => {
       store,
       localKnowledge: library,
       getOwnerScope: () => 'owner',
-      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoConflictCheck: true }),
       uploadFileToKb: upload,
       deleteFileFromKb: deleteCloud,
       listKbDocuments: listCloud,

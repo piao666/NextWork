@@ -17,8 +17,12 @@ export const DocClassifyIpc = {
   GetState: 'docClassify:getState',
   /** 弹系统选择框，把选中的文件记录进本地知识库（不复制文件）。 */
   AddFiles: 'docClassify:addFiles',
+  /** 首次建立目录，之后在现有目录上整理。 */
+  Organize: 'docClassify:organize',
   /** 对本地知识库里的全部文档重新整理目录。 */
   OrganizeAll: 'docClassify:organizeAll',
+  /** 撤回最近一次在现有目录上的整理，目录回到整理前。 */
+  UndoOrganize: 'docClassify:undoOrganize',
   /** 把还没归位的新文档逐篇归到已有目录或新建。 */
   PlacePending: 'docClassify:placePending',
   /** 把一篇文档挪到指定的事目录（采纳建议或手动调整）。 */
@@ -61,6 +65,7 @@ export type LocalKbDocStatus = typeof LocalKbDocStatus[keyof typeof LocalKbDocSt
 
 export const LocalKbJobKind = {
   Organize: 'organize',
+  Rebuild: 'rebuild',
   Place: 'place',
 } as const;
 export type LocalKbJobKind = typeof LocalKbJobKind[keyof typeof LocalKbJobKind];
@@ -162,6 +167,11 @@ export interface LocalKbCategory {
   name: string;
 }
 
+export interface LocalKbOrganizeSummary {
+  placed: number;
+  created: number;
+}
+
 export interface LocalKbJob {
   kind: LocalKbJobKind;
   status: LocalKbJobStatus;
@@ -178,6 +188,7 @@ export interface LocalKbJob {
    * 源文件生命周期由用户掌握，知识库不主动扫描，只在任务读取时发现并如实上报。
    */
   missingSourceCount: number;
+  organizeSummary?: LocalKbOrganizeSummary;
 }
 
 export interface LocalKbState {
@@ -187,6 +198,8 @@ export interface LocalKbState {
   /** 最近一次一键整理的时间；没整理过为 null。 */
   organizedAt: number | null;
   job: LocalKbJob | null;
+  /** 最近一次整理之后目录还没被改过，可以撤回。 */
+  canUndoOrganize: boolean;
 }
 
 /** 模型配置来源：开发环境变量、kv 里的手动配置、本机 token 代理、登录时下发的网关直连。 */

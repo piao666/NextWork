@@ -16,6 +16,21 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
+    localKbUndoUnavailable: '目录在整理后又有改动，或者已经撤回过，不能再撤回。',
+    // 知识审计：本地文档解析子进程（P0-4-1），并作为任务失败原因展示。
+    knowledgeAuditParseTimeout: '解析超时',
+    knowledgeAuditParserClosed: '本地文档解析子进程已关闭',
+    knowledgeAuditUploadUnsupportedFormat: '不支持上传天问的文件格式 .{extension}（支持 {supported}）',
+    knowledgeAuditFileTooLarge: '文件超过大小限制 {limit} 字节: {size}',
+    knowledgeAuditLegacyOfficeFormat: '不支持旧版 Office 格式 .{extension}，请先转换为 .docx/.xlsx/.pptx 后再检测',
+    knowledgeAuditUnsupportedFormat: '不支持的文件格式 .{extension}（支持 {supported}）',
+    knowledgeAuditFileMissing: '文件不存在: {path}',
+    knowledgeAuditPathNotFile: '路径不是文件: {path}',
+    knowledgeAuditParserNotImplemented: '格式 .{extension} 的解析器尚未实现',
+    knowledgeAuditParseFailed: '解析失败: {message}',
+    knowledgeAuditParserWorkerError: '本地文档解析子进程异常: {message}',
+    knowledgeAuditParserWorkerExited: '本地文档解析子进程已退出 (code={code}, signal={signal})',
     // Tray menu
     trayShowWindow: '打开 NextWork',
     trayNewTask: '新建任务',
@@ -759,6 +774,21 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
+    localKbUndoUnavailable: 'The folders changed after organizing or were already restored, so this can no longer be undone.',
+    // Knowledge audit: local document parser child process (P0-4-1), also surfaced as a job failure reason.
+    knowledgeAuditParseTimeout: 'Parsing timed out',
+    knowledgeAuditParserClosed: 'The local document parser was shut down',
+    knowledgeAuditUploadUnsupportedFormat: 'File format .{extension} cannot be uploaded to Tianwen (supported: {supported})',
+    knowledgeAuditFileTooLarge: 'File exceeds the size limit of {limit} bytes: {size}',
+    knowledgeAuditLegacyOfficeFormat: 'Legacy Office format .{extension} is not supported. Convert it to .docx/.xlsx/.pptx before auditing.',
+    knowledgeAuditUnsupportedFormat: 'Unsupported file format .{extension} (supported: {supported})',
+    knowledgeAuditFileMissing: 'File does not exist: {path}',
+    knowledgeAuditPathNotFile: 'Path is not a file: {path}',
+    knowledgeAuditParserNotImplemented: 'No parser has been implemented for format .{extension} yet',
+    knowledgeAuditParseFailed: 'Parsing failed: {message}',
+    knowledgeAuditParserWorkerError: 'Local document parser child process error: {message}',
+    knowledgeAuditParserWorkerExited: 'Local document parser child process exited (code={code}, signal={signal})',
     // Tray menu
     trayShowWindow: 'Open NextWork',
     trayNewTask: 'New Task',

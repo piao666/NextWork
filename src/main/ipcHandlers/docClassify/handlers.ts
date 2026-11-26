@@ -13,6 +13,7 @@ import {
   type LocalKbModelConfigStatus,
   type LocalKbState,
 } from '../../../shared/docClassify/constants';
+import { t } from '../../i18n';
 import { LocalKbService } from '../../libs/docClassify/localKbService';
 import {
   type DocClassifyModelLinkDeps,
@@ -82,10 +83,27 @@ export function registerDocClassifyHandlers(deps: DocClassifyHandlerDeps): Local
     }
   });
 
+  ipcMain.handle(DocClassifyIpc.Organize, (): DocClassifyResult => {
+    try {
+      service.startOrganize();
+      return { success: true };
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
   ipcMain.handle(DocClassifyIpc.OrganizeAll, (): DocClassifyResult => {
     try {
       service.startOrganizeAll();
       return { success: true };
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  ipcMain.handle(DocClassifyIpc.UndoOrganize, (): DocClassifyResult => {
+    try {
+      return service.undoOrganize() ? { success: true } : fail(t('localKbUndoUnavailable'));
     } catch (error) {
       return fail(error);
     }

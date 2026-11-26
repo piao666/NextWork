@@ -51,7 +51,7 @@ describe('automatic admission after conflict choices', () => {
       onChanged: changed,
     });
     coordinator = new KnowledgeAuditCoordinator({
-      store, localKnowledge: library, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      store, localKnowledge: library, getOwnerScope: () => 'owner', getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoConflictCheck: true }),
       uploadFileToKb: upload, notifyChanged: changed,
     });
     vi.clearAllMocks();
@@ -233,7 +233,7 @@ describe('automatic admission after conflict choices', () => {
       store,
       localKnowledge: library,
       getOwnerScope: () => 'owner',
-      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoConflictCheck: true }),
       uploadFileToKb: upload,
       notifyChanged: changed,
       extractor: scopedExtractor,
