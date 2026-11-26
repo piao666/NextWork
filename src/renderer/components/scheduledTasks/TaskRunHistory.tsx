@@ -437,6 +437,8 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
           runStatus={viewingRun.status}
           runDurationMs={viewingRun.durationMs}
           runTimeoutSeconds={runErrorEvidence.timeoutSeconds ?? null}
+          // 台账里本轮实际跑的模型（与列表行同源），弹窗里回填到 assistant 底部。
+          runModel={viewingRun.model}
           onClose={() => setViewingRun(null)}
         />
       )}
