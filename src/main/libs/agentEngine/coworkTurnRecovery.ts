@@ -948,6 +948,26 @@ const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
  */
 const MID_SENTENCE_TRUNCATION_URL_ENDING = /https?:\/\/\S+$/i;
 /**
+ * 来源引用行收尾 —— 第六道误伤闸（2026-11-26 客户机诊断包 e729abdd，会话
+ * e729abdd「小明最喜欢吃蛋糕」）。
+ *
+ * 现场（NUM-001 系列问答轮）：模型回答完整正确，但 memory_search 检索轮的收尾
+ * 惯例是引擎的标准来源引用行
+ *   「NUM-001 是**云平台项目的项目编号**，…\n\nSource: MEMORY.md#L37-L42」
+ * 末字符 `2` 是裸数字，不在 ACCEPTABLE_ENDINGS 里 ⇒ 判半句截断 ⇒ 重驱；重驱后
+ * 模型复刻同款来源行 ⇒ 每轮再命中 ⇒ 6 步预算烧尽，用户看到同一答案刷 7 遍
+ * （转录 21:16:13~21:16:54 七条终稿、路由台账 7 次 steer；1123 URL 闸只认
+ * `https?://`，本地记忆引用行不带 http 前缀，四道闸全漏放）。
+ *
+ * 判据取窄：**末行**以来源标签（Source / 来源 / 出处 / 引用 / 摘自）开头、冒号后
+ * 还有内容（`\S`）。与 URL 闸分工：那条接「来源：… https://…」带链接的形态（末字
+ * 是 `/` 或数字），这条接无链接的本地引用（`MEMORY.md#L37-L42` /「来源：某某公告」）。
+ * 取窄代价：正文真在 `Source: MEMORY.md#L3` 中间掐断会被放过 —— 少追一次自动
+ * 续写，与上面几道闸同一取舍（宁可漏判少追一轮，不可给完整答案白追一轮）。
+ */
+const MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE =
+  /^\s*(?:source|来源|出处|引用|摘自)\s*[:：]\s*\S/i;
+/**
  * 无句号列表收尾 —— 第五道误伤闸（2026-11-24 客户机 TWT，诊断包 5b09f7f6，
  * 会话 5b09f7f6「画一个用户登录流程图」）。
  *
@@ -996,6 +1016,13 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
   // 来源链接收尾（2026-11-23，见常量注释）：用整段文本而不是 tail —— URL 可能比
   // 尾窗更长，只要它真的收在结尾，`https?://` 必在 trimmed 内。
   if (MID_SENTENCE_TRUNCATION_URL_ENDING.test(trimmed)) return false;
+  // 来源引用行收尾（2026-11-26，见常量注释）：取末行判定。trimmed 后末行必非空
+  // （结尾空白已被 trim 掉），空行尾不构成形态；引用行埋在前文的不受影响。
+  {
+    const lines = trimmed.split('\n');
+    const lastLine = lines[lines.length - 1] ?? '';
+    if (MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE.test(lastLine)) return false;
+  }
   // 无句号风格列表的末项（2026-11-24，见常量注释）：同样看整段文本 —— 列表可能比尾窗长。
   if (looksLikeUnpunctuatedListEnding(trimmed)) return false;
   // 完成态排除只看**末句**（2026-11-18 收窄）：标记埋在前文句子里（引述状态名/

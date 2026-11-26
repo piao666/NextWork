@@ -701,6 +701,33 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       '好的，我按这个思路处理。\n\n先解包蓝版。',
     )).toBe(true);
   });
+
+  /**
+   * 2026-11-26（客户机诊断包 9295564f「记住小张的喜好」）：判定文本的现场形态。
+   * 整轮 canonical 131 字（history 回灌的整轮投影）尾窗里带着**工具调用前的过渡句**
+   * 「用户明确要求记住，我来把这条偏好持久化保存。」—— memory_write 早已跑完、回复
+   * 以完成态收尾，但过渡句的「我来」命中承诺词（句内无 你/您/条件词）⇒ 误判「只承诺
+   * 不执行」⇒ re-drive ⇒「已经记住了」刷 2 遍。
+   *
+   * 文本侧两条形态都钉住：canonical 会命中（这是事实，改判据本身不修它），107 字
+   * 最终回复段不命中（adapter 侧改用最终段做 probe 的依据就是这两行）。改
+   * DEFERRED_PROMISE_MARKERS / probe 选择逻辑前先看这里与 adapter 21176 附近的注释。
+   */
+  test('1126 现场：工具前过渡句带「我来」，最终回复段不带', () => {
+    // canonical 全文（131 字，含过渡句）—— 现状判 true，即误判的复现证据。
+    expect(looksLikeDeferredExecutionPromise(
+      '用户明确要求记住，我来把这条偏好持久化保存。\n\n已经记住了 ✅\n\n'
+      + '**小张的喜好**：喜欢喝啤酒、吃炸鸡。\n\n我把它写进长期记忆了，以后你再提起'
+      + '小张，我就能直接想起这个偏好，不用重新问。如果之后小张口味有变化，或者你'
+      + '想补充其他关于小张的信息，随时告诉我更新就好。',
+    )).toBe(true);
+    // 最终回复段（107 字，syncFinal 的 canonicalSegmentText）—— probe 应取这段。
+    expect(looksLikeDeferredExecutionPromise(
+      '已经记住了 ✅\n\n**小张的喜好**：喜欢喝啤酒、吃炸鸡。\n\n我把它写进长期记忆了，'
+      + '以后你再提起小张，我就能直接想起这个偏好，不用重新问。如果之后小张口味有'
+      + '变化，或者你想补充其他关于小张的信息，随时告诉我更新就好。',
+    )).toBe(false);
+  });
 });
 
 /**
@@ -1064,6 +1091,36 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     // 末行不是列表项（列表后又起了一段被掐的正文）。
     expect(looksLikeMidSentenceTruncation(
       '- 输入账号\n- 校验密码\n\n接下来我们看异常分支的处理逻辑',
+    )).toBe(true);
+  });
+
+  /**
+   * 2026-11-26（客户机诊断包 e729abdd，会话 e729abdd「小明最喜欢吃蛋糕」）：memory_search
+   * 检索轮的收尾惯例是引擎标准来源引用行 `Source: MEMORY.md#L37-L42`（不带 http 前缀，
+   * 1123 的 URL 闸接不住），末字符 `2` 是裸数字 ⇒ 判半句截断 ⇒ 每轮重驱复刻同款收尾
+   * ⇒ 6 步预算烧尽，同一答案刷 7 遍（转录 21:16:13~21:16:54 七条终稿）。第一条是
+   * 现场原文。
+   */
+  test('1126 现场：以本地记忆来源引用行收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      'NUM-001 是**云平台项目的项目编号**，按你的说明，2025 年和 2026 年都用这一个编号。\n\n'
+      + 'Source: MEMORY.md#L37-L42',
+    )).toBe(false);
+    // 中文标签 + 无链接的本地引用形态。
+    expect(looksLikeMidSentenceTruncation(
+      '查询结果如上，两个年份共用同一编号。\n\n来源：MEMORY.md#L37-L42',
+    )).toBe(false);
+    // 大小写不敏感（SOURCE:）。
+    expect(looksLikeMidSentenceTruncation(
+      '结论已经核对。\n\nSOURCE: MEMORY.md#L10',
+    )).toBe(false);
+    // 边界：引用行后还有正文 ⇒ 末行不是引用行，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      'Source: MEMORY.md#L37-L42\n\n如果还有疑问可以继续',
+    )).toBe(true);
+    // 边界：冒号后没有内容的空标签行不放过（形态证据不足）。
+    expect(looksLikeMidSentenceTruncation(
+      '结论如上，详见下方\n\nSource:',
     )).toBe(true);
   });
 });

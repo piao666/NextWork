@@ -1890,6 +1890,26 @@ const DISK_WRITE_CAPABLE_TOOL_NAMES = new Set([
   'write',
   'write_file',
 ]);
+/**
+ * 平台媒体生成工具名（三品牌全集，2026-11-26 诊断包 cb50f639 现场新增）。
+ *
+ * 现场（会话 cb50f639「生成一张再海边玩水的照片」，kimi-k3.1-pro）：图片真实生成、
+ * tool_result 带产物路径，回复「已生成一张写实风格的海边玩水照片。……「海边玩水照片.png」」
+ * 命中谎报判据（VERB「已生成」+ TARGET `.png`）——但媒体生成工具**不在**
+ * DISK_WRITE_CAPABLE_TOOL_NAMES 里，hasTurnDiskWriteCapableToolCall 判 false、
+ * 全历史证据兜底（hasSessionWriteEvidenceForClaimedFile 同样只认该集合）也找不到证据
+ * ⇒ 误判「谎称落盘」⇒ re-drive 3 次 ⇒ 回复复刷 4 遍 + 「这一轮自动续写几次仍未推进」。
+ * 媒体生成工具的产出**就是磁盘文件**（png/mp4，filename 进 toolInput、sourcePath 进
+ * tool_result），比 shell 还确定，语义上本来就属于这个集合——只是名字不在其中。
+ *
+ * 不往 Set 里逐个加字符串而用正则：品牌前缀有三套（lobsterai/nextclaw/nextwork，与
+ * 渲染层 getMediaToolKind 的全集同口径；主进程不能 import renderer 文件，此处按同一
+ * 规律收口），逐个枚举会在下次品牌更名时再漏一批（1126 媒体工具品牌分裂同款事故）。
+ */
+const MEDIA_GENERATION_TOOL_NAME_PATTERN = /^(?:lobsterai|nextclaw|nextwork)_(?:image|video)_generate$/;
+/** 跑过它就有可能真的产生了文件 —— Set 成员或平台媒体生成工具（入参均须小写）。 */
+const isDiskWriteCapableToolName = (toolName: string): boolean =>
+  DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName) || MEDIA_GENERATION_TOOL_NAME_PATTERN.test(toolName);
 
 const PLAN_MODE_SAFE_EXEC_COMMANDS = new Set([
   'cat',
@@ -5803,7 +5823,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const toolName = typeof metadata.toolName === 'string'
         ? metadata.toolName.trim().toLowerCase()
         : '';
-      if (toolName && DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName)) return true;
+      if (toolName && isDiskWriteCapableToolName(toolName)) return true;
     }
     return false;
   }
@@ -5819,7 +5839,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 缺的那半：拿 extractUnbackedWriteClaimFileNames 提取的 basename，去会话**全量**
    * 历史里找写盘工具的证据。
    *
-   * 证据两路（都只认 DISK_WRITE_CAPABLE_TOOL_NAMES 的调用，搜索/读取类不算）：
+   * 证据两路（都只认 isDiskWriteCapableToolName 的调用——Set 成员或媒体生成工具，
+   * 搜索/读取类不算）：
    *   ① tool_use 的 toolInput（write 的 file_path、bash 命令行里的重定向路径）；
    *   ② 同一 toolUseId 的 tool_result 正文（「Successfully wrote N bytes to /path」）。
    * tool_result 消息不带 toolName（只有 toolUseId），所以先建 id → 正文映射再关联。
@@ -5850,7 +5871,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const toolName = typeof metadata.toolName === 'string'
         ? metadata.toolName.trim().toLowerCase()
         : '';
-      if (!toolName || !DISK_WRITE_CAPABLE_TOOL_NAMES.has(toolName)) continue;
+      if (!toolName || !isDiskWriteCapableToolName(toolName)) continue;
       const toolUseId = typeof metadata.toolUseId === 'string' ? metadata.toolUseId.trim() : '';
       const evidence = `${JSON.stringify(metadata.toolInput ?? {})}\n${
         resultTextByToolUseId.get(toolUseId) ?? ''
@@ -21188,12 +21209,24 @@ this.logAssistantModelLabel(
     // （≥ ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS，含误伤分析见常量注释），有工具时维持
     // 原判据。无论死因是上游掐流还是思考泄漏后自终止，「最终可见文本是进行时分析、
     // 无 tool call、无结论」形态下重发「从中断处继续」都有效（1022 现场实测同理）。
+    // 2026-11-26（诊断包 9295564f「记住小张的喜好」）：承诺句判据的入参改看**最终
+    // 回复段**（turn.currentAssistantSegmentText），canonical 全文只做兜底。现场整轮
+    // canonical 131 字（history 回灌的整轮投影，含工具调用前的过渡句「用户明确要求
+    // 记住，我来把这条偏好持久化保存。」），尾窗 160 字把它整个圈进来 —— memory_write
+    // 早已跑完、回复也以完成态收尾，但过渡句里的「我来」命中承诺词（该句无 你/您/
+    // 条件词）⇒ 误判「只承诺不执行」⇒ re-drive ⇒ 用户看到「已经记住了」刷 2 遍。
+    // 「收尾形态」语义只该看最后一段（107 字纯回复段，不含过渡句）；最终段为空
+    // （thinking-only / 静默轮）时回落 canonical，行为与原先一致。长度下限**刻意维持
+    // visibleFinalTextForDecision**：承诺词真落在最终段时（10-22 PPT 形态）该轮必须
+    // 被追上，不能因段切分变短而漏。
+    const deferredPromiseProbeText = turn.currentAssistantSegmentText.trim()
+      || visibleFinalTextForDecision;
     if (
       !turn.stopRequested
       && (this.hasTurnToolWork(sessionId, turn)
         || visibleFinalTextForDecision.trim().length
           >= OpenClawRuntimeAdapter.ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS)
-      && looksLikeDeferredExecutionPromise(visibleFinalTextForDecision)
+      && looksLikeDeferredExecutionPromise(deferredPromiseProbeText)
     ) {
       if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
         return;

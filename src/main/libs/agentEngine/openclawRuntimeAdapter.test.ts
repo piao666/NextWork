@@ -18760,3 +18760,91 @@ test('write evidence only counts write-capable tools, not read-only ones', () =>
     '文件已保存至 C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md。'))
     .toBe(false);
 });
+
+/**
+ * 媒体生成工具的写盘能力（2026-11-26 诊断包 cb50f639「生成一张再海边玩水的照片」
+ * 现场新增）。
+ *
+ * 现场（kimi-k3.1-pro，手选态）：nextclaw_image_generate 真实产出 png（filename 进
+ * toolInput、产物路径进 tool_result），回复「已生成一张写实风格的海边玩水照片。
+ * ……「海边玩水照片.png」」命中谎报判据 —— 但媒体工具不在写盘名单里：本轮核对
+ * hasTurnDiskWriteCapableToolCall 判 false、全历史证据兜底也找不到 ⇒ 误判「谎称
+ * 落盘」⇒ re-drive 3 次 ⇒ 回复复刷 4 遍 + 「这一轮自动续写几次仍未推进」。
+ * 媒体生成工具的产出就是磁盘文件，本就该在写盘能力口径里（见
+ * MEDIA_GENERATION_TOOL_NAME_PATTERN 注释；三品牌前缀与渲染层 getMediaToolKind 同口径）。
+ */
+test('media generation tool calls count as write evidence for claimed output files', () => {
+  const { store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '生成一张再海边玩水的照片', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2', type: 'tool_use', content: 'Using tool: nextclaw_image_generate', timestamp: 2,
+      metadata: {
+        toolName: 'nextclaw_image_generate',
+        toolInput: {
+          prompt: '真实摄影风格的照片：晴朗的夏日海边……',
+          aspectRatio: '16:9',
+          filename: '海边玩水照片.png',
+        },
+        toolUseId: 'call-media-1',
+      },
+    },
+    {
+      id: 'msg-3', type: 'tool_result', timestamp: 3,
+      content: 'Image generation task created.\nModel: qwen-image-2.0-pro\nStatus: succeeded\n'
+        + 'Results:\n  - [海边玩水照片.png](file:///C:/Users/zskjyxgs/NextWork/project/海边玩水照片.png)',
+      metadata: { toolUseId: 'call-media-1' },
+    },
+    { id: 'msg-4', type: 'assistant', content: '已生成一张写实风格的海边玩水照片。', timestamp: 4, metadata: {} },
+    // 本轮：复述产物（跨轮形态，靠全历史证据豁免）。
+    { id: 'msg-5', type: 'user', content: '图片发我看看', timestamp: 5, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasSessionWriteEvidenceForClaimedFile: (sessionId: string, text: string) => boolean;
+    hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+  };
+
+  // 现场原文：复述媒体产物文件名 → 上一轮的生成证据（入参 filename + 结果产物路径
+  // 两路）认领，不再判谎报。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '已生成一张写实风格的海边玩水照片。\n\n[查看或下载「海边玩水照片.png」]'
+    + '(C:/Users/zskjyxgs/NextWork/project/海边玩水照片.png)')).toBe(true);
+
+  // 宣称的是另一个从没生成过的文件 → 证据不认，真谎报照旧被闸门接住。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '已生成 沙滩日落照片.png，可以直接下载。')).toBe(false);
+});
+
+/** 同一现场的本轮核对：媒体生成轮真调过工具 ⇒ hasTurnDiskWriteCapableToolCall 为 true。 */
+test('a turn that called a media generation tool counts as disk-write capable', () => {
+  // 三品牌前缀的图片/视频生成工具都要认（品牌分裂教训见 1126）。
+  for (const toolName of [
+    'lobsterai_image_generate', 'nextclaw_image_generate', 'nextwork_image_generate',
+    'lobsterai_video_generate', 'nextclaw_video_generate', 'nextwork_video_generate',
+  ]) {
+    const { store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '生成一张照片', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2', type: 'tool_use', content: `Using tool: ${toolName}`, timestamp: 2,
+        metadata: { toolName, toolInput: { filename: 'out.png' }, toolUseId: 'call-1' },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const internal = adapter as unknown as {
+      hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+    };
+    expect(internal.hasTurnDiskWriteCapableToolCall('session-1'),
+      `${toolName} should count as disk-write capable`).toBe(true);
+  }
+
+  // 反向保底：没调过任何工具的轮（模型谎称已生成）仍判 false —— 谎报闸不失效。
+  const { store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '生成一张照片', timestamp: 1, metadata: {} },
+    { id: 'msg-2', type: 'assistant', content: '已生成 照片.png。', timestamp: 2, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+  };
+  expect(internal.hasTurnDiskWriteCapableToolCall('session-1')).toBe(false);
+});
