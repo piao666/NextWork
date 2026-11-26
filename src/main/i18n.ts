@@ -457,8 +457,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 {count} 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
     coworkErrorCronAutoFallbackModelUnavailable: '这个任务原本指定的模型 {model} 已不在可用模型列表中，目前由自动选择的模型继续执行。请在任务设置里重新选择模型，保存后即恢复为你指定的模型。',
     // [2026-11-16] Auto 兜底用尽：连 6 次失败（3 次原模型 + 3 次自动换模型），
-    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。落点见
-    // CoworkErrorI18nKey.CronAutoFallbackExhausted。
+    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。
+    // [2026-11-26 用户拍板] 这条不再进对话流（状态播报不是报错）；文案保留用于
+    // 识别存量消息。见 CoworkErrorI18nKey.CronAutoFallbackExhausted。
     coworkErrorCronAutoFallbackExhausted: '这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，或检查任务配置和模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput

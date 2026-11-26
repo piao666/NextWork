@@ -33,6 +33,7 @@ import {
   getTaskQueueAheadCount,
   isEngineInternalSessionKey,
   isLocalProviderSkippedError,
+  isScheduledTaskBalanceShortageError,
   isScheduledTaskModelUnavailable,
   isSlotOverlappedByManualRunError,
   resolveScheduledTaskErrorDetail,
@@ -223,11 +224,37 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // survives belongs to jobs that picked a channel/conversation or real
   // failures — show the banner for those.
   const showErrorBanner = Boolean(task.state.lastError && lastStatus === TaskStatus.Error);
+  // [2026-11-26 用户/测试反馈，诊断包 定时 AI行业新闻 e5049c7e] 余额不足是账号
+  // 层面的问题，不是任务本身跑坏了。现场（余额 ¥0.007926，预扣额 ¥0.037166）
+  // 换哪个模型都跑不动，Auto 兜底也救不回来。
+  //
+  // [2026-11-26 用户第二次拍板] 这块**整块不显示**（含技术详情）：同一句已经在
+  // 运行历史行里（formatScheduledTaskRunError 走同一套余额文案），对话里也有
+  // 当轮真实报错，详情页再挂一块只是重复。判据复用 isScheduledTaskBalanceShortageError
+  // （与 utils 的文案统一同源）。
+  const balanceShortage = showErrorBanner
+    && isScheduledTaskBalanceShortageError(task.state.lastError ?? '');
+  const showErrorDetailBanner = showErrorBanner && !balanceShortage;
+  const friendlyLastError = showErrorDetailBanner
+    ? sanitizeUserVisibleBrandText(
+      formatScheduledTaskLastError(task.state.lastError ?? '', taskErrorEvidence),
+    )
+    : '';
   // 友好文案之下的引擎原文（只有被替换过才有）。没有它时，一句「任务执行出错，
   // 请重试」就等于把失败原因彻底丢掉 —— 2026-09-27 用户就是找不到报错在哪。
-  const errorDetail = showErrorBanner
+  const errorDetail = showErrorDetailBanner
     ? resolveScheduledTaskErrorDetail(task.state.lastError, taskErrorEvidence)
     : null;
+  const errorDetailBlock = errorDetail ? (
+    <details className="mt-1.5">
+      <summary className="cursor-pointer text-muted transition-colors hover:text-secondary">
+        {i18nService.t('coworkErrorTechnicalDetails')}
+      </summary>
+      <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-raised px-3 py-2 font-mono text-code text-secondary">
+        {errorDetail}
+      </pre>
+    </details>
+  ) : null;
   // 「跳过」的自助解释（2026-11-06 用户现场）：任务状态只剩「跳过」两个字，
   // 用户不知道是什么意思。引擎在本地 provider 探活失败（预检超时）时会写
   // lastError 并把 run 记成 skipped —— 那是「本地服务没响应上，下个计划时间
@@ -463,21 +490,10 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
             <div className={valueClass}>{formatDuration(task.state.lastDurationMs)}</div>
           </div>
         </div>
-        {showErrorBanner && (
+        {showErrorDetailBanner && (
           <div className="mt-3 break-words rounded-lg border border-red-500/20 bg-red-500/[0.06] px-3 py-2 text-xs leading-5 text-red-600 dark:text-red-400">
-            {sanitizeUserVisibleBrandText(
-              formatScheduledTaskLastError(task.state.lastError ?? '', taskErrorEvidence),
-            )}
-            {errorDetail && (
-              <details className="mt-1.5">
-                <summary className="cursor-pointer text-muted transition-colors hover:text-secondary">
-                  {i18nService.t('coworkErrorTechnicalDetails')}
-                </summary>
-                <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-raised px-3 py-2 font-mono text-code text-secondary">
-                  {errorDetail}
-                </pre>
-              </details>
-            )}
+            {friendlyLastError}
+            {errorDetailBlock}
           </div>
         )}
         {skippedNotice && (

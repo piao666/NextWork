@@ -16674,47 +16674,12 @@ this.logAssistantModelLabel(
     }
   }
 
-  /**
-   * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已由 CronJobService 拨到
-   * 关闭）→ 往会话补一条结论。与 surfaceCronTimeoutRetriesExhausted 同构：只补
-   * 结论、不动状态（六轮失败各有出口），会话按 jobId 找，找不到静默跳过。
-   */
-  surfaceCronAutoFallbackExhausted(jobId: string): void {
-    const normalizedJobId = jobId.trim();
-    if (!normalizedJobId) return;
-
-    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
-    if (!sessionId) return;
-
-    this.writeAutoFallbackExhaustedNotice(sessionId, normalizedJobId);
-  }
-
-  /** Auto 兜底用尽那条的落库（形态同上，理由同源）。 */
-  private writeAutoFallbackExhaustedNotice(
-    sessionId: string,
-    cronJobId: string,
-  ): void {
-    const content = t(CoworkErrorI18nKey.CronAutoFallbackExhausted);
-    if (this.findAlreadySurfacedError(sessionId, content)) return;
-
-    const noticeMsg = this.store.addMessage(sessionId, {
-      type: 'system',
-      content,
-      metadata: {
-        error: content,
-        errorKey: CoworkErrorI18nKey.CronAutoFallbackExhausted,
-        cronJobId,
-      },
-    });
-    console.log(
-      '[CronRunStatus] auto model fallback exhausted (task disabled), surfacing the final notice.',
-      `Session ${sessionId}.`,
-      `Job ${cronJobId}.`,
-    );
-    this.emit('message', sessionId, noticeMsg);
-    this.emit('error', sessionId, content);
-    this.notifySessionsChanged(sessionId);
-  }
+  // [2026-11-26 用户拍板] 「六连败自动关闭」不再往会话补结论卡：这是状态转变
+  // 的播报，不是报错信息；对话里只该显示当轮真实的失败原文（现场是余额不足）。
+  // 结论本身在定时任务详情页的黄条里（scheduledTasksAutoFallbackHintLast），
+  // 不需要在对话流再落一张 system 卡。原先的 surfaceCronAutoFallbackExhausted /
+  // writeAutoFallbackExhaustedNotice 已删除；存量会话里已落的那条由渲染层
+  // AssistantTurnBlock 按 errorKey 隐藏。
 
   /**
    * 当前 active turn 实际驱动的模型（effectiveModel：含档位路由 / vision 路由 /

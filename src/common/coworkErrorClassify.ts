@@ -493,9 +493,10 @@ export const CoworkErrorI18nKey = {
    * Auto），任务开关已被拨到关闭（enabled=false，本体/配置/历史保留，可手动
    * 重开；重开 = 原模型从 1 重新数）。
    *
-   * 落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted，由
-   * CronJobService 的六连败分支经 deps.onAutoFallbackExhausted 唤起。只补
-   * 结论、不动状态（同 onTimeoutRetriesExhausted 纪律）。
+   * [2026-11-26 用户拍板] 这条**不再落进对话流**：它是状态转变的播报，不是报错；
+   * 对话里只展示当轮真实失败（现场是余额不足）。原落点
+   * openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted 已删除；存量消息由
+   * AssistantTurnBlock 按本 key 隐藏。key 与文案保留，用于识别历史消息。
    */
   CronAutoFallbackExhausted: 'coworkErrorCronAutoFallbackExhausted',
   /**

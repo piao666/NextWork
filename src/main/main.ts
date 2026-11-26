@@ -16656,11 +16656,11 @@ if (sessionAgentId !== 'main') {
     },
     /**
      * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
-     * 补一条结论。同步、不许抛（同上）。
+     * 补一条结论。
+     * [2026-11-26 用户拍板撤销] 结论播报不再进对话流：它是状态提示、不是报错，
+     * 对话里只留当轮真实失败原文；结论由详情页黄条承担。钩子保留但不再接线，
+     * 见 openclawRuntimeAdapter 同日期注释。
      */
-    onAutoFallbackExhausted: ({ jobId }) => {
-      openClawRuntimeAdapter.surfaceCronAutoFallbackExhausted(jobId);
-    },
     /**
      * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
      * 由引擎 startup repair 在 bootstrap 阶段 emit —— 早于 ws 握手，跨重启必丢。

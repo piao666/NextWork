@@ -417,7 +417,10 @@ interface CronJobServiceDeps {
   }) => void;
   /**
    * [2026-11-16] Auto 兜底也没救回来（6 连败）→ 任务已自动关闭，往会话里补
-   * 一条结论（落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted）。
+   * 一条结论。
+   * [2026-11-26 用户拍板撤销] 结论播报不再进对话流（那是状态提示、不是报错；
+   * 对话只展示当轮真实失败原文）。main 侧已不再接线 onAutoFallbackExhausted，
+   * 钩子保留为可选扩展点；结论由详情页黄条承担。
    * 与 onTimeoutRetriesExhausted 同纪律：只补结论、不动状态（各轮失败早由
    * 各自出口落过了），只在「刚好第 6 次失败的那一跳」唤起一次。同步、不许抛。
    */

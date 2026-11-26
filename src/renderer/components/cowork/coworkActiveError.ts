@@ -353,8 +353,12 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
   /**
    * [2026-11-24] 六连败自动关闭：任务开关已拨关，顶上挂「重试」重跑的是
-   * 已停用的任务，语义不成立。结论留对话流（与 1117 拍板的暂停第三态不同：
-   * 这条是收场播报，没有「重新启用」的按钮位诉求）。同族同处置。
+   * 已停用的任务，语义不成立。同族同处置（不上抬 warning）。
+   *
+   * [2026-11-26 用户拍板] 这条连对话流卡片也不再显示（AssistantTurnBlock 按
+   * errorKey 整条隐藏，主进程已停止落库）—— 它是状态播报不是报错，结论在
+   * 定时任务详情页黄条。集合里保留本 key 只作防御：存量消息/旧版主进程若还
+   * 推进来，也绝不占用输入框上方的 warning 位。
    */
   CoworkErrorI18nKey.CronAutoFallbackExhausted,
 ]);

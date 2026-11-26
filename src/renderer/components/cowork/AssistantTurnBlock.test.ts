@@ -867,7 +867,8 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
 //（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在
 // 定时任务详情面板的黄色横幅（只在详情里，不是对话的报错信息）。对话里的当前
 // 失败由输入框上方的 warning 承接（resolveActiveCoworkError 对该 key 让位倒扫，
-// 见 coworkActiveError.test.ts 那组用例）。恢复受阻 / 六连败关闭两条不在闸内。
+// 见 coworkActiveError.test.ts 那组用例）。恢复受阻仍是「去改配置」的待办，
+// 保留在对话流。
 test('Auto 兜底介入提示在对话流整卡不渲染，真实失败照常', () => {
   const NOTICE_COPY = '这个任务已连续失败 3 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。';
   const FAILURE_COPY = '服务端出现错误，请稍后重试。';
@@ -890,6 +891,43 @@ test('Auto 兜底介入提示在对话流整卡不渲染，真实失败照常', 
 
   // 介入提示一个字都不落；真实失败照常（warning 未接管的形态 = 流内卡片）。
   expect(html).not.toContain('已连续失败 3 次');
+  expect(html).toContain(FAILURE_COPY);
+});
+
+// [2026-11-26 用户反馈，诊断包 定时 AI行业新闻 e5049c7e] 六连败自动关闭的结论
+// 「这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，
+// 或检查任务配置和模型。」被用户读成「消息提示不是报错信息」——它不该出现在对话流，
+// 对话里只该展示当轮真实的失败原文（现场是余额不足）。主进程 2026-11-26 起不再
+// 落这条，这里钉渲染侧的存量过滤：旧会话里已落库的那张卡也不再显示。
+test('六连败自动关闭的结论播报在对话流整卡不渲染，真实失败照常', () => {
+  const EXHAUSTED_COPY = '这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，或检查任务配置和模型。';
+  const FAILURE_COPY = i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+  const html = renderWithEntry([
+    {
+      id: 'cron-balance-failure',
+      type: 'system',
+      content: FAILURE_COPY,
+      timestamp: 2000,
+      metadata: {
+        error: FAILURE_COPY,
+        errorKey: CoworkErrorI18nKey.InsufficientBalance,
+        cronJobId: 'job-1',
+      },
+    },
+    {
+      id: 'cron-auto-fallback-exhausted',
+      type: 'system',
+      content: EXHAUSTED_COPY,
+      timestamp: 3000,
+      metadata: {
+        error: EXHAUSTED_COPY,
+        errorKey: CoworkErrorI18nKey.CronAutoFallbackExhausted,
+        cronJobId: 'job-1',
+      },
+    },
+  ]);
+
+  expect(html).not.toContain('已达 6 次');
   expect(html).toContain(FAILURE_COPY);
 });
 

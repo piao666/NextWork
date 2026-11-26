@@ -17,6 +17,7 @@ import {
   isLocalProviderSkippedError,
   isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
+  isScheduledTaskBalanceShortageError,
   isScheduledTaskModelUnavailable,
   isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
@@ -524,6 +525,47 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskRunError(rawError)).toBe(
       i18nService.t('scheduledTasksLegacyWorkspaceData'),
     );
+  });
+
+  test('unifies the pre-deduction-short-of-balance copy with the enterprise balance copy', () => {
+    // [2026-11-26 用户/测试反馈，诊断包 定时 AI行业新闻 e5049c7e] 同一轮失败：
+    // 会话错误卡（main 出口）说「当前余额不足，请企业管理员充值后继续使用」，
+    // 详情页/运行历史却说「本轮预计消耗超出当前余额，可改用消耗更低的模型继续，
+    // 或请企业管理员充值。」—— 并排看是两句。定时任务三处界面统一成企业版那句；
+    // 归类本身仍保留 InsufficientBalanceForModelCost（自动换模型依赖它）。
+    const rawError = '预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166 '
+      + '(request id: 202611260440004249265398268d9d672PFKEqD)';
+    const copy = i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+    expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+    // 运行历史行与运行弹窗走同一 sibling，自动同步。
+    expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+    // 技术详情仍给引擎原文（诊断用），只有展示文案被改写。
+    expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+  });
+
+  test('plain insufficient-balance errors keep the same enterprise copy', () => {
+    // 引擎洗过的 billing 模板 2026-11-26 起被 classify 判为 ProviderBillingRejected
+    // （对话页走「充值或切换账号」新文案）；定时任务侧按本会话拍板仍统一企业版
+    // 那句，现场 job.state.lastError 就是这种形态（诊断包 e5049c7e 12:30 那轮）。
+    const rawError = '⚠️ lobsterai-server (deepseek-v4.1-flash-1017) returned a billing error — '
+      + 'your API key has run out of credits or has an insufficient balance. '
+      + 'Check your lobsterai-server billing dashboard and top up or switch to another account.';
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('coworkErrorEnterpriseInsufficientBalance'),
+    );
+  });
+
+  test('isScheduledTaskBalanceShortageError separates balance from other task failures', () => {
+    // 详情页用它把余额类失败整块隐藏（含技术详情）—— 2026-11-26 两次拍板收敛；
+    // 运行历史 / 运行弹窗照常显示统一后的企业版文案。
+    expect(isScheduledTaskBalanceShortageError(
+      '预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166',
+    )).toBe(true);
+    expect(isScheduledTaskBalanceShortageError(
+      '⚠️ lobsterai-server (qwen3.5-plus) returned a billing error — your API key has run out of credits',
+    )).toBe(true);
+    expect(isScheduledTaskBalanceShortageError('Channel is required (no configured channels detected).')).toBe(false);
+    expect(isScheduledTaskBalanceShortageError('')).toBe(false);
   });
 
   test('falls back to localized copy for unrelated English task errors', () => {

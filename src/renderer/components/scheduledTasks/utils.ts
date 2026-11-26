@@ -122,6 +122,43 @@ const RESTART_WINDOW_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.AuthMissing,
 ]);
 
+/**
+ * 余额不足两个面：`InsufficientBalance`（账上真没钱）与
+ * `InsufficientBalanceForModelCost`（账上还有钱、但不够本轮按单价预算的预扣额）。
+ *
+ * [2026-11-26 用户/测试反馈，诊断包 定时 AI行业新闻 e5049c7e] 定时任务详情页把
+ * 「预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166」说成
+ * 「本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。」，
+ * 而同一会话里（main 出口落库的错误卡）说的是「当前余额不足，请企业管理员充值
+ * 后继续使用。」—— 并排看是两句不同的话。用户拍板：定时任务三处界面（详情页 /
+ * 运行历史 / 运行弹窗）统一用企业版那句。
+ *
+ * 归类（classifyErrorKey）不动：`InsufficientBalanceForModelCost` 仍是独立 key，
+ * main 侧自动换模型的判据与对话页文案都依赖它；这里只收口**定时任务展示文案**。
+ * 对话页的「可改用消耗更低的模型」保留 —— 那条链路上换模型是真可执行的动作。
+ */
+const BALANCE_SHORTAGE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.InsufficientBalanceForModelCost,
+  // [2026-11-26 同日补充] 引擎洗过的 billing 模板（`⚠️ <provider> (<model>)
+  // returned a billing error — …`，上游金额已丢；现场 job.state.lastError 就是
+  // 这种形态）目前仍由 coworkErrorClassify 的 billing 宽规则判为
+  // InsufficientBalance（ERROR_RULES 里 `billing` 那条），已在上面的第一项覆盖。
+  // 若后续为它单独立 key（ProviderBillingRejected），需在此处同步补入；在那之前
+  // 不能引用，否则类型检查会报 key 不存在。
+  // 定时任务侧口径不变：这类形态视同余额不足 —— 详情页整块隐藏 + 运行历史/弹窗
+  // 显示企业版那句。
+]);
+
+/** 这条报错是否属于余额不足（含「够别的、不够这一轮」的预扣费不足）。
+ *  详情页用它把余额类失败**整块不显示**（2026-11-26 用户两次拍板收敛：余额是
+ *  账号层面的问题，同一句已在运行历史行与对话里，详情页再挂一块只是重复）；
+ *  运行历史 / 运行弹窗照常用统一后的企业版文案。 */
+export function isScheduledTaskBalanceShortageError(raw: string): boolean {
+  const errorKey = classifyErrorKey(raw);
+  return errorKey !== null && BALANCE_SHORTAGE_ERROR_KEYS.has(errorKey);
+}
+
 /** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
  *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
 const TIMEOUT_DISPLAY_REWRITE_KEYS: ReadonlySet<string> = new Set([
@@ -188,7 +225,9 @@ export function formatScheduledTaskLastError(
   // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额
   // 不足，请充值后重试。」、点进任务对话页说「当前余额不足，请企业管理员充值
   // 后继续使用」，并排看是两句不同的话。IM 回执同步（imGatewayManager）。
-  if (errorKey === CoworkErrorI18nKey.InsufficientBalance) {
+  // [2026-11-26] 预扣费不足（InsufficientBalanceForModelCost）也并入这一句：
+  // 见 BALANCE_SHORTAGE_ERROR_KEYS 的注释（诊断包 e5049c7e 现场）。
+  if (errorKey !== null && BALANCE_SHORTAGE_ERROR_KEYS.has(errorKey)) {
     return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
   }
   // BUG-004：时长贴上限 + 文案被洗成 NoVisibleReply/ModelRequestFailed/兜底
