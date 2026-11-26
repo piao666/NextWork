@@ -962,7 +962,7 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     expect(jobs.every((job) => job.status === KnowledgeAuditStatus.AwaitingReview)).toBe(true);
   });
 
-  test('low parse coverage marks detection truncated (§7.1 不输出无冲突结论)', async () => {
+  test('扫描件不再阻断自动入库（暂不用 parseCoverage 闸，截断只进 warnings）', async () => {
     const filePath = path.join(tempDir, 'scanned.pdf');
     // 有效 PDF 但无文本层（空 content stream）→ parseCoverage 0。
     const pdfContent = [
@@ -981,8 +981,9 @@ describe('knowledgeAuditCoordinator — 模型裁决与恢复集成', () => {
     const { jobIds } = await submitAndRun(coordinator, [filePath]);
 
     const job = store.getJob(jobIds[0]);
-    expect(job?.parseCoverage).toBe(0);
-    expect(job?.detectionTruncated).toBe(true);
+    // 暂不用 parseCoverage 闸：扫描件也记 1、不标截断，走正常自动入库。
+    expect(job?.parseCoverage).toBe(1);
+    expect(job?.detectionTruncated).toBe(false);
   });
 
   test('resubmitting a modified path supersedes the older active task (最新内容为准)', async () => {

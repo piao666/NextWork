@@ -94,11 +94,35 @@ describe('localDocumentParser — office / binary formats', () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       // 4 列 → 行上限 floor(100 / 4) = 25（含表头），24 行数据。
-      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.parseCoverage).toBe(1);
       expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
       const table = result.document.tables[0];
       expect(table.headers).toEqual(['a', 'b', 'c', 'd']);
       expect(table.rows).toHaveLength(24);
+    });
+
+    test('truncates the workbook cumulatively across sheets (整文件 100 格口径)', async () => {
+      // 两张 60 行的表：逐 sheet 各自 60 ≤ 100 都不截断，但累计 120 > 100 应截断。
+      const wb = XLSX.utils.book_new();
+      for (const name of ['Sheet1', 'Sheet2']) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(Array.from({ length: 60 }, () => ['x'])), name);
+      }
+      const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+      const filePath = writeTempFile('cumulative.xlsx', buffer);
+
+      const result = await parseLocalDocument({
+        fileId: 'file-bin',
+        filePath,
+        fileHash: 'hash',
+        limits: { maxSpreadsheetCells: 100 },
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // 累计 100 格：首表 60 行完整保留，次表裁剪到剩余 40 行（各含 1 行表头）。
+      expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
+      expect(result.document.tables[0].rows).toHaveLength(59);
+      expect(result.document.tables[1].rows).toHaveLength(39);
     });
 
     test('truncates sparse sheets whose !ref spans a huge range before materializing', async () => {
@@ -120,7 +144,7 @@ describe('localDocumentParser — office / binary formats', () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       // 702 列 → 行上限 max(1, floor(100 / 702)) = 1（仅表头），列上限 100。
-      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.parseCoverage).toBe(1);
       expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
       const table = result.document.tables[0];
       expect(table.headers).toHaveLength(100);
@@ -149,7 +173,7 @@ describe('localDocumentParser — office / binary formats', () => {
 
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.parseCoverage).toBe(1);
       // 50 列 → 行上限 floor(100 / 50) = 2（第 5、6 行），列上限 50。
       const table = result.document.tables[0];
       expect(table.headers[0]).toBe('c5');
@@ -178,7 +202,7 @@ describe('localDocumentParser — office / binary formats', () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       // 4 列 → 物化后裁剪到 floor(100 / 4) = 25 行（含表头），24 行数据。
-      expect(result.document.parseCoverage).toBe(0);
+      expect(result.document.parseCoverage).toBe(1);
       expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
       const table = result.document.tables[0];
       expect(table.headers).toEqual(['a', '', '', 'd']);

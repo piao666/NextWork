@@ -1438,9 +1438,6 @@ export class KnowledgeAuditCoordinator {
 
       const matchResult = matchCandidateClaimPairs(leftDoc, comparableDocs);
       const candidates = matchResult.pairs;
-      if (matchResult.truncated) {
-        store.updateJob(job.jobId, { detectionTruncated: true });
-      }
 
       // 先同步算规则裁决，并按原始顺序确定性地占用模型裁决预算；
       // 再把需要咨询模型的对按上限并发提交（网络等待），最后按原顺序落库。
@@ -1582,8 +1579,7 @@ export class KnowledgeAuditCoordinator {
     // 冲突组双侧文档都被阻断（镜像关系归属一侧，双侧判断）。
     for (const job of jobs) {
       if (!knowledgeByJob.has(job.jobId)) continue;
-      // 重读 job：parseCoverage/detectionTruncated 在解析阶段已回写；
-      // 已被外部失效/取消的任务不覆盖终态。
+      // 重读 job：已被外部失效/取消的任务不覆盖终态。
       const current = store.getJob(job.jobId);
       if (!current || current.status === Status.Failed || current.status === Status.Cancelled) continue;
       const unresolved = store.listUnresolvedRelations({ ownerScope, batchId });
@@ -1595,13 +1591,8 @@ export class KnowledgeAuditCoordinator {
           && isBlockingRelation(rel.relationType, rel.confidence),
       );
       const nextStatus = hasBlocking ? Status.AwaitingReview : Status.ReadyForSelection;
-      // §7.1：覆盖率过低不得输出“无冲突”结论 → 标记截断，
-      // 由 UI 明示“检测范围已截断/结果可能不完整”，用户手动选择即承担风险。
-      const lowCoverage = current.parseCoverage !== undefined && current.parseCoverage < 0.5;
-      store.updateJob(job.jobId, {
-        status: nextStatus,
-        ...(lowCoverage || current.detectionTruncated ? { detectionTruncated: true } : {}),
-      });
+      // 暂不用 parseCoverage / detectionTruncated 闸：截断不再阻断自动入库（截断只进 warnings）。
+      store.updateJob(job.jobId, { status: nextStatus });
       this.emit(job.jobId, batchId, nextStatus);
     }
   }

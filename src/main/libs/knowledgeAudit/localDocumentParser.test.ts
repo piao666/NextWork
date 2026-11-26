@@ -168,7 +168,8 @@ describe('parseLocalDocument', () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       // 3 列 → 行上限 floor(100 / 3) = 33（含表头），32 行数据。
-      expect(result.document.parseCoverage).toBe(0);
+      // 暂不用 parseCoverage 闸：截断也记 1（只进 warnings）。
+      expect(result.document.parseCoverage).toBe(1);
       expect(result.document.warnings).toContain('parsed text truncated at 100 cells');
       const table = result.document.tables[0];
       expect(table.headers).toEqual(['a', 'b', 'c']);

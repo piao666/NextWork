@@ -252,14 +252,19 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
   // - 不能用 sheetRows 的行数上限间接限制单元格——它只约束行、不约束列。
   // 代价：探测仍会完整解压并扫描一遍工作簿（未超限路径约多 5–10%），并非纯降本。
   //
-  // 超限时按预算截断（rows × cols ≤ cellLimit），文档照常入库而不是解析失败。
+  // 超限时按预算截断（**整个工作簿累计** rows × cols ≤ cellLimit），文档照常入库而不是解析失败。
+  // 逐 sheet 各自 10 万会漏掉「合计超限」（如两张 6 万），与 CSV 的「整文件」口径也不一致。
   const probe = XLSX.read(buffer, { type: 'buffer', sheetRows: 1 });
   let truncated = false;
   // 每个超限工作表的行列上限；物化时通过 sheet_to_json 的 range 裁剪。
   const sheetCaps = new Map<string, { rowCap: number; colCap: number; startRow: number; startCol: number }>();
+  // 预算耗尽后整体丢弃的工作表（不再物化）。
+  const droppedSheets = new Set<string>();
   // 全工作簿共用的行数上限（XLSX.read 只有 sheetRows 一个全局行界）。取各表行数上界，避免把
   // 探测未超限的工作表一并截短。
   let sheetRows = 0;
+  // 累计剩余预算：按 SheetNames 顺序消耗，前面的表优先完整保留。
+  let remaining = cellLimit;
   for (const sheetName of probe.SheetNames) {
     const sheet = probe.Sheets[sheetName];
     if (!sheet) continue;
@@ -268,18 +273,25 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
     const range = XLSX.utils.decode_range(ref);
     const rows = range.e.r - range.s.r + 1;
     const cols = range.e.c - range.s.c + 1;
-    if (rows * cols > cellLimit) {
-      truncated = true;
-      const rowCap = Math.max(1, Math.floor(cellLimit / cols));
-      const colCap = Math.max(1, Math.floor(cellLimit / rowCap));
-      sheetCaps.set(sheetName, { rowCap, colCap, startRow: range.s.r, startCol: range.s.c });
-      // `sheetRows` 是「行号上界」（读取时行号 >= sheetRows 的单元格被跳过），不是行数：
-      // 表从第 s.r 行开始时，要保留到 s.r + rowCap - 1 行，上界得写 s.r + rowCap。
-      sheetRows = Math.max(sheetRows, range.s.r + rowCap);
-    } else {
+    if (rows * cols <= remaining) {
       // 未截断的表要整表读：上界取最后一行的下一行。
+      remaining -= rows * cols;
       sheetRows = Math.max(sheetRows, range.e.r + 1);
+      continue;
     }
+    truncated = true;
+    if (remaining <= 0) {
+      // 预算已被前面的表吃满：整表丢弃。
+      droppedSheets.add(sheetName);
+      continue;
+    }
+    const rowCap = Math.max(1, Math.floor(remaining / cols));
+    const colCap = Math.max(1, Math.floor(remaining / rowCap));
+    sheetCaps.set(sheetName, { rowCap, colCap, startRow: range.s.r, startCol: range.s.c });
+    // `sheetRows` 是「行号上界」（读取时行号 >= sheetRows 的单元格被跳过），不是行数：
+    // 表从第 s.r 行开始时，要保留到 s.r + rowCap - 1 行，上界得写 s.r + rowCap。
+    sheetRows = Math.max(sheetRows, range.s.r + rowCap);
+    remaining = 0;
   }
 
   // 已知范围缺口（留作后续项，本次不改）：maxFileBytes 限制的是压缩后体积，探测仍会完整解压
@@ -293,8 +305,11 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
     : XLSX.read(buffer, { type: 'buffer' });
   const tables: LocalDocumentTable[] = [];
   const textParts: string[] = [];
+  // 物化阶段的累计剩余预算（对不含 <dimension> 的工作表是主守卫）。
+  let remainingCells = cellLimit;
 
   for (const sheetName of workbook.SheetNames) {
+    if (droppedSheets.has(sheetName)) continue;
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
     const cap = sheetCaps.get(sheetName);
@@ -313,16 +328,18 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
         : {}),
     });
     let stringRows = rows.map((row) => (row as unknown[]).map((cell) => String(cell ?? '')));
-    // 物化后裁剪：对不含 <dimension> 的工作表它是**主守卫**（探测的 !ref 会坍缩到第 1 行、
-    // 拿不到真实上界），对普通工作簿是探测命中后的兜底。对**未裁剪**的表，这个口径等于
+    // 物化后裁剪（累计口径）：对不含 <dimension> 的工作表它是**主守卫**（探测的 !ref 会坍缩到
+    // 第 1 行、拿不到真实上界），对普通工作簿是探测命中后的兜底。对**未裁剪**的表，这个口径等于
     // !ref 包围盒面积——因为 sheet_to_json 用 header: 1、defval: ''（blankrows 默认 true）
     // 会对 !ref 内每一行产出等长数组，故 numRows * numCols === area；裁剪过的表则不成立
     //（range 已限定在 rowCap × colCap 内）。若这些选项变化，两个口径会分叉。
     const numCols = Math.max(1, ...stringRows.map((r) => r.length), 1);
-    if (stringRows.length * numCols > cellLimit) {
+    const rowsAllowed = Math.max(1, Math.floor(remainingCells / numCols));
+    if (stringRows.length > rowsAllowed) {
       truncated = true;
-      stringRows = stringRows.slice(0, Math.max(1, Math.floor(cellLimit / numCols)));
+      stringRows = stringRows.slice(0, rowsAllowed);
     }
+    remainingCells = Math.max(0, remainingCells - stringRows.length * numCols);
     const [headers, ...dataRows] = stringRows;
     tables.push({ name: sheetName, headers: headers ?? [], rows: dataRows });
     const textPart = stringRows.map((row) => row.join(' ')).join('\n');

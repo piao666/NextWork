@@ -366,8 +366,8 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
         text,
         sections: splitMarkdownIntoSections(text),
         tables: [table],
-        // 截断的表格覆盖率记 0：不得让下游把不完整内容当成“已覆盖”。
-        parseCoverage: truncated ? 0 : 1,
+        // 暂不用 parseCoverage 闸：一律记 1（截断只进 warnings，不阻断下游自动入库）。
+        parseCoverage: 1,
         warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
@@ -381,7 +381,8 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
         text,
         sections,
         tables,
-        parseCoverage: truncated ? 0 : 1,
+        // 暂不用 parseCoverage 闸：一律记 1（截断只进 warnings）。
+        parseCoverage: 1,
         warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
@@ -450,8 +451,8 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
         sections,
         tables: [],
         pageCount,
-        // 扫描件覆盖率未知 → 0，禁止输出“无冲突”结论。
-        parseCoverage: scanned ? 0 : 1,
+        // 暂不用 parseCoverage 闸：扫描件也一律记 1（截断只进 warnings）。
+        parseCoverage: 1,
         warnings,
       });
     }
