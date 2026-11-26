@@ -25,7 +25,7 @@ import {
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
 } from './ProposalChrome';
-import { displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
+import { canShowRollbackAction, displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -88,7 +88,10 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
 }) => {
   const record = detail?.record ?? null;
   const isPending = entry.status === 'pending';
-  const isApplied = entry.status === 'applied';
+  // 【2026-11-26 用户点名】「待处理」右下角不显示「回退上一版」——回退只属于已应用态
+  // 的事后反悔。判据收敛到 `canShowRollbackAction`（唯一口径），下面 canRollback 与
+  // 回退按钮行、以及 `ProposalList` 的 onRollback 透传全走它；`pending` 恒 false。
+  const isApplied = canShowRollbackAction(entry);
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
@@ -439,7 +442,10 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
       {/* 1118（自进化 S4）：已应用提案的操作行——「回退」。
           与 pending 态的操作行分开渲染：语义不同（这不是审批，是事后反悔），
           且引擎侧回退链有 30 天月窗口/快照闸，skipped 的 reason 由调用方
-          （WorkshopView.handleRollback）转成用户可读的提示，这里只管按钮。 */}
+          （WorkshopView.handleRollback）转成用户可读的提示，这里只管按钮。
+          ⚠️ **2026-11-26 用户点名「待处理右下角不要显示回退」**：闸就是
+          `isApplied`（= `canShowRollbackAction`，只认 applied），pending 恒 false。
+          别放宽成「非终态」或「有 onRollback 就显示」——那正好是用户要的这个 bug。 */}
       {isApplied && onRollback && (
         <div className="mt-4 flex shrink-0 items-center justify-end gap-3">
           {engineStarting ? (
