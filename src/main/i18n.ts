@@ -490,6 +490,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对）。
     coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
     coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
+    coworkErrorCanvasGeometryUnresolvedNotice: '这张图的排版可能还有问题（如节点重叠、连线未接上），可以让我重新画一版。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
     // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
@@ -1149,6 +1150,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // verbatim resend is bound to hit the same wall. Keep identical to renderer/services/i18n.ts.
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
     coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
+    coworkErrorCanvasGeometryUnresolvedNotice: 'The layout of this diagram may still have problems (such as overlapping nodes or unconnected lines). You can ask me to draw it again.',
     // The engine refused a session key that carries no agent namespace (an old conversation
     // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
     // the user can act on: which conversation, retry, and the fallback if retrying fails.

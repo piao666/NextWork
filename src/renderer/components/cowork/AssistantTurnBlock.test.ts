@@ -1269,6 +1269,54 @@ describe('canvas cards the answer did not embed stay hidden', () => {
   });
 });
 
+// 2026-11-26 诊断包 98cb1889（登录 / 支付 / 退款三张流程图）：收尾补回的前段正文
+//（restoreLostPreToolAssistantSegment，带 embed → 插在最终正文之前）与最终正文之间
+// 没有工具组，两条都满足「后面没有工具组」，旧逻辑各出一行 meta —— 同一轮两行模型栏。
+test('a restored pre-tool segment right before the final answer does not get its own meta row', () => {
+  const widget = (viewId: string, title: string): ConversationTurn['assistantItems'][number] => ({
+    type: 'tool_group',
+    group: { type: 'tool_group', toolUse: canvasToolUse(viewId), toolResult: canvasToolResult(viewId, title) },
+  });
+  const turn: ConversationTurn = {
+    id: 'turn-restored-segment',
+    userMessage: { id: 'user-1', type: 'user', content: '依次讲解三个流程并画图', timestamp: 1000 },
+    assistantItems: [
+      widget('cv_login', '用户登录流程'),
+      widget('cv_pay', '订单支付流程'),
+      widget('cv_refund', '售后退款流程'),
+      {
+        type: 'assistant',
+        message: {
+          id: 'restored-segment',
+          type: 'assistant',
+          content: '## 一、登录\n\n[embed ref="cv_login" title="用户登录流程" /]\n\n登录说明\n\n## 二、支付\n\n[embed ref="cv_pay" title="订单支付流程" /]\n\n支付说明',
+          timestamp: 3001,
+          metadata: { isFinal: true },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'final-answer',
+          type: 'assistant',
+          content: '## 三、退款\n\n[embed ref="cv_refund" title="售后退款流程" /]\n\n退款说明',
+          timestamp: 3000,
+          metadata: { isFinal: true },
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  const metaRows = html.match(/cowork-assistant-message-meta"/g) ?? [];
+  expect(metaRows).toHaveLength(1);
+  expect(html).toContain('登录说明');
+  expect(html).toContain('支付说明');
+  expect(html).toContain('退款说明');
+  // 唯一那行 meta 排在整轮最后（退款正文之后）。
+  expect(html.indexOf('cowork-assistant-message-meta"')).toBeGreaterThan(html.indexOf('退款说明'));
+});
+
 // 2026-11-19 微信镜像 2bd592a8 现场（用户原话「这块有时候报错，有时候没报错」）：
 // 同一失败落了两条 —— 引擎兜底 assistant 条 + settle 真因 system 条，但**这次兜底条
 // 排在前面**（诊断包 seq 102/103、105/106、112/113…；而 seq 72/87 那两轮是 system

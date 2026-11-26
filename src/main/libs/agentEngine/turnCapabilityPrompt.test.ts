@@ -498,6 +498,18 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(buildWidgetRenderSystemPrompt(null)).toContain('**泳道图横排版式');
   });
 
+  // 2026-11-27 会话 14deecaf「退货流程泳道图」：首版 10 节点 + 11 条连线（含跨泳道回退线）挤爆，
+  // 合并到 8 节点、判定留在本泳道、删回退线后一次画对。
+  test('泳道图承载量：说明书阶段就限节点 ≤ 8、跨泳道连线 ≤ 5、不写回退线，判定只在本泳道分支', () => {
+    const brief = buildTurnCapabilityPrompt({ prompt: '画泳道图展示退货流程，含客户、客服、仓储三条泳道', widgetRenderDelegated: true });
+    expect(brief).toContain('**节点 ≤ 8 个（含判定菱形）、跨泳道连线 ≤ 5 条、不写回退线**');
+    expect(brief).toContain('判定只在做判定的那条泳道里分支，不跨泳道绕行');
+    expect(brief).toContain('按「主流程一张、异常处理一张」拆成两张图');
+    const render = buildWidgetRenderSystemPrompt(null);
+    expect(render).toContain('**泳道图另有更紧的上限：节点 ≤ 8 个（含菱形）、跨泳道连线 ≤ 5 条、不画回退线**');
+    expect(render).toContain('**菱形放在做这个判定的那条泳道，只在本泳道内分支**');
+  });
+
   // 2026-11-25 诊断包 a956a423：用户只说「画登录流程图」，说明书自行加风控 / 二次验证 / 锁定，17 节点。
   // 2026-11-25 用户反馈：硬上限 5 步把登录图压成 3 步、「校验」太笼统，改为按问题复杂度分档。
   test('流程图 / 泳道图步数按问题复杂度分档：常识流程 5–7 步、用户给定 ≤ 10 步、不加可选环节', () => {

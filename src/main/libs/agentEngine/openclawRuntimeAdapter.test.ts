@@ -103,6 +103,7 @@ import {
   resolveOpenClawToolLoopErrorOverride,
   resolveToolEventIsError,
 } from './openclawRuntimeAdapter';
+import { LOGIN_CLEAN_SVG, LOGIN_REDRAW_BRIEF, LOGIN_REDRAW_SVG } from './widgetBriefCoverage.test.helpers';
 
 test('browser control requests use the embedded gateway RPC', async () => {
   const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
@@ -12289,9 +12290,29 @@ describe('geometry redraw that comes out worse falls back to the previous versio
       h.addCard('cv_refund_v1', '退款流程图');
       const feedback = await h.inner.collectCanvasGeometryFeedback(h.session.id, h.turn);
       expect(feedback?.checkedCards).toEqual([
-        { title: '登录流程图', viewId: 'cv_login_v1', severe: 1 },
-        { title: '退款流程图', viewId: 'cv_refund_v1', severe: 0 },
+        { title: '登录流程图', viewId: 'cv_login_v1', severe: 1, flow: 0 },
+        { title: '退款流程图', viewId: 'cv_refund_v1', severe: 0, flow: 0 },
       ]);
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  // 2026-11-26 会话 5c1b705d：重画版 severe 2→1 按条数算「变好」，实际漏画节点、分支连错。
+  test('checks each card against its show_widget brief and restores when flow semantics got worse', async () => {
+    const h = setup({ cv_login_v1: LOGIN_CLEAN_SVG, cv_login_v2: LOGIN_REDRAW_SVG });
+    try {
+      h.addCard('cv_login_v2', '用户登录流程');
+      (h.turn.toolArgsByToolCallId ??= new Map()).set('call-cv_login_v2', {
+        title: '用户登录流程',
+        widget_code: LOGIN_REDRAW_BRIEF,
+      });
+      const feedback = await h.inner.collectCanvasGeometryFeedback(h.session.id, h.turn);
+      const card = feedback?.checkedCards[0];
+      expect(card?.flow).toBeGreaterThan(0);
+      h.turn.geometryRedrawBaseline = [{ title: '用户登录流程', viewId: 'cv_login_v1', severe: card!.severe + 3, flow: 0 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, feedback!.checkedCards);
+      expect(h.readDoc('cv_login_v2')).toBe(h.readDoc('cv_login_v1'));
     } finally {
       fs.rmSync(h.stateDir, { recursive: true, force: true });
     }
@@ -12324,6 +12345,39 @@ describe('geometry redraw that comes out worse falls back to the previous versio
     } finally {
       fs.rmSync(h.stateDir, { recursive: true, force: true });
     }
+  });
+});
+
+// 2026-11-26 会话 972c9313「退货流程泳道图」：同轮重画后仍 severe 10，几何预算用尽原样交付，
+// 界面却是正常的「已完成」。补一条中性提示（只带 errorKey、不带 metadata.error）。
+describe('canvas delivered with unresolved geometry issues surfaces a neutral notice (2026-11-26 972c9313)', () => {
+  const setup = () => {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '画泳道图展示退货流程', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store as never);
+    const inner = adapter as unknown as {
+      surfaceCanvasGeometryUnresolved(sessionId: string, redrawCards: string[]): void;
+    };
+    return { session, inner };
+  };
+
+  test('adds one neutral notice per turn, without metadata.error', () => {
+    const h = setup();
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
+    const notices = h.session.messages.filter(message => message.type === 'system');
+    expect(notices).toHaveLength(1);
+    const metadata = notices[0].metadata as Record<string, unknown>;
+    expect(metadata.errorKey).toBe(CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice);
+    expect(metadata.error).toBeUndefined();
+    expect(String(notices[0].content)).not.toContain('重试');
+  });
+
+  test('adds nothing when no card needs a redraw', () => {
+    const h = setup();
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, []);
+    expect(h.session.messages.filter(message => message.type === 'system')).toHaveLength(0);
   });
 });
 

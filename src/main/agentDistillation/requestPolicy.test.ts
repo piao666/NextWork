@@ -28,4 +28,14 @@ describe('modelRequestThinking', () => {
     expect(modelRequestThinking(ProviderName.LobsteraiServer, 'deepseek-v4.1-flash-1017', ApiFormat.OpenAI, false, 'low'))
       .toEqual({ thinking: { type: 'disabled' } });
   });
+
+  // 2026-11-26 诊断包 dff1fab5：qwen 关思考重试没发任何字段，实际照样思考 6255 token。
+  test('平台 qwen3 系关思考时显式发 enable_thinking:false，开思考时不发字段', () => {
+    expect(modelRequestThinking(ProviderName.LobsteraiServer, 'qwen3.6-plus', ApiFormat.OpenAI))
+      .toEqual({ enable_thinking: false });
+    expect(modelRequestThinking(ProviderName.LobsteraiServer, 'qwen3.6-plus', ApiFormat.OpenAI, false, 'low'))
+      .toEqual({ enable_thinking: false });
+    expect(modelRequestThinking(ProviderName.LobsteraiServer, 'qwen3.6-plus', ApiFormat.OpenAI, true, 'low')).toEqual({});
+    expect(modelRequestThinking(ProviderName.OpenAI, 'qwen3.6-plus', ApiFormat.OpenAI)).toEqual({});
+  });
 });

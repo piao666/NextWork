@@ -29,6 +29,11 @@ export function modelRequestThinking(
   }
   if (/^glm-5\.3$/i.test(modelId)) return { thinking: { type: 'enabled' }, reasoning_effort: 'low' };
   if (/^kimi-k3$/i.test(modelId)) return { reasoning_effort: 'minimal' };
+  // 平台 qwen3 系默认开思考，不发字段等于开着（2026-11-26 诊断包 dff1fab5：出图「关思考重试」
+  // 打到 qwen3.6-plus 上，日志 thinking=false 实际 reasoningTokens=6255，300 秒照样超时）。
+  // 关思考必须显式发 enable_thinking:false（DashScope 约定，同 directCoworkClassify）；
+  // 要开思考时维持原样不发字段，不改变既有开思考行为。
+  if (/^qwen3/i.test(modelId)) return enableThinking ? {} : { enable_thinking: false };
   return {};
 }
 

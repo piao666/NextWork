@@ -7,6 +7,7 @@ import {
   formatGeometryIssuesForModel,
   validateSvgGeometry,
 } from './canvasGeometryValidator';
+import { LOGIN_THROUGH_NODE_SVG } from './canvasLoginThroughNode.test.helpers';
 
 /**
  * 几何校验闭环（2026-11-16）的判据测试。
@@ -117,6 +118,57 @@ describe('validateSvgGeometry 文字排版属性从外层 <g> 继承（2026-11-2
       </g>
     `);
     expect(validateSvgGeometry(svg).some(i => i.kind === 'text-line-overlap')).toBe(true);
+  });
+});
+
+describe('validateSvgGeometry 文字排版属性写在 <style> 类里（2026-11-26 诊断包 dff1fab5）', () => {
+  // 现场原文：6 层组织架构图根节点，框 x=215 w=250，文字 x=340 居中；
+  // text-anchor / dominant-baseline 写在 `.node-text` 类里。原先按左对齐算 bbox x∈[340,548]
+  // 越过框右边 465，判 text-rect-overlap（severe），合格的图被几何重驱重画。
+  const orgRoot = (css: string, textClass = 'node-text') => makeSvg(`
+    <style>
+      .node-rect { fill:#eee; stroke:#333; }
+      ${css}
+    </style>
+    <rect class="node-rect" x="215" y="40" width="250" height="44"/>
+    <text class="${textClass}" x="340" y="62">集团总部战略决策与运营管理委员会</text>
+  `);
+  const NODE_TEXT_CSS = '.node-text { font-size:13px; font-weight:500; text-anchor:middle; dominant-baseline:central; }';
+
+  test('现场原文：类里声明居中，文字收在框内，不报 text-rect-overlap', () => {
+    expect(validateSvgGeometry(orgRoot(NODE_TEXT_CSS)).filter(i => i.kind === 'text-rect-overlap')).toHaveLength(0);
+  });
+
+  test('对照：没有类规则时仍按 start 算，判压框（行为不变）', () => {
+    expect(validateSvgGeometry(orgRoot('')).some(i => i.kind === 'text-rect-overlap' && i.severe)).toBe(true);
+  });
+
+  test('多类名、逗号并列选择器、text.类名 前缀都能认', () => {
+    const svg = (css: string) => orgRoot(css, 'label node-text');
+    expect(validateSvgGeometry(svg(NODE_TEXT_CSS)).filter(i => i.kind === 'text-rect-overlap')).toHaveLength(0);
+    expect(validateSvgGeometry(svg('.title, .node-text { text-anchor:middle; dominant-baseline:central; }'))
+      .filter(i => i.kind === 'text-rect-overlap')).toHaveLength(0);
+    expect(validateSvgGeometry(svg('text.node-text { text-anchor:middle; dominant-baseline:central; }'))
+      .filter(i => i.kind === 'text-rect-overlap')).toHaveLength(0);
+  });
+
+  test('后代 / 伪类等复杂选择器不认，宁可退回原判据', () => {
+    expect(validateSvgGeometry(orgRoot('.nodes .node-text { text-anchor:middle; dominant-baseline:central; }'))
+      .some(i => i.kind === 'text-rect-overlap')).toBe(true);
+  });
+
+  test('元素自身属性优先于类规则', () => {
+    const svg = orgRoot(NODE_TEXT_CSS).replace('x="340" y="62"', 'x="340" y="62" text-anchor="start"');
+    expect(validateSvgGeometry(svg).some(i => i.kind === 'text-rect-overlap')).toBe(true);
+  });
+
+  test('外层 <g> 的类规则同样被子元素继承', () => {
+    const svg = makeSvg(`
+      <style>.nodes { text-anchor:middle; dominant-baseline:central; }</style>
+      <rect x="215" y="40" width="250" height="44"/>
+      <g class="nodes"><text x="340" y="62">集团总部战略决策与运营管理委员会</text></g>
+    `);
+    expect(validateSvgGeometry(svg).filter(i => i.kind === 'text-rect-overlap')).toHaveLength(0);
   });
 });
 
@@ -1222,5 +1274,52 @@ describe('validateSvgGeometry 文字互叠的修改建议按图型给（2026-11-
     const svg = `<svg viewBox="0 0 520 360" data-chart="combo"><text x="100" y="50" text-anchor="middle">78元</text><text x="96" y="50" text-anchor="middle">1.8万单</text></svg>`;
     const overlap = validateSvgGeometry(svg).find(issue => issue.kind === 'text-text-overlap');
     expect(overlap?.description).toContain('组合图标签避让');
+  });
+});
+
+/**
+ * 2026-11-27 会话 b5b5f7d0：登录图「密码正确？」的「是」出边从下顶点直穿「密码错误 · 计数+1」，
+ * 检查报了，但委派反馈只剩「连线从无关节点中间穿过」，两轮重画同一个结构；最终版「是」压在
+ * 错误框上边线上，被当成错误框的标签漏报。
+ */
+describe('登录图连线直穿错误框（2026-11-27 会话 b5b5f7d0）', () => {
+  test('穿节点问题点名起止节点与被穿节点，并指出共用顶点的改法', () => {
+    const through = validateSvgGeometry(LOGIN_THROUGH_NODE_SVG).filter(issue => issue.kind === 'connector-through-node');
+    expect(through).toHaveLength(1);
+    expect(through[0].briefHint).toContain('「密码正确？」→「是否锁定？」的连线从「密码错误 · 计数+1」中间穿过');
+    expect(through[0].briefHint).toContain('同一个顶点');
+    expect(through[0].briefHint).not.toMatch(/\d{2,}/);
+    // 出图模型的修复提示只看 description：同样带上节点名。
+    expect(through[0].description).toContain('「密码错误 · 计数+1」');
+  });
+
+  test('委派反馈用 briefHint 单独成条，不再只有泛泛一句', () => {
+    const issues = validateSvgGeometry(LOGIN_THROUGH_NODE_SVG).filter(issue => issue.severe);
+    const feedback = formatGeometryIssuesForBrief({ documentPath: 'doc', issues }, '用户登录流程（cv_1）');
+    expect(feedback).toContain('「密码正确？」→「是否锁定？」的连线从「密码错误 · 计数+1」中间穿过');
+    expect(feedback).not.toContain('连线从无关节点中间穿过');
+  });
+
+  test('「是」压在别的节点框边线上：不当成框内标签豁免', () => {
+    const issues = validateSvgGeometry(LOGIN_THROUGH_NODE_SVG);
+    expect(issues.some(issue => issue.kind === 'text-rect-overlap' && issue.description.includes('「是」'))).toBe(true);
+  });
+
+  test('分支标签收在框内（四边留白）仍算框内文字；框里没有别的标签时照旧豁免', () => {
+    const inside = makeSvg(`
+      <rect x="40" y="40" width="120" height="44" rx="8"/>
+      <text x="100" y="62" text-anchor="middle" dominant-baseline="central">是</text>
+    `);
+    expect(validateSvgGeometry(inside).filter(issue => issue.kind === 'text-rect-overlap')).toHaveLength(0);
+  });
+
+  test('穿节点但不共用顶点：只给绕开的通用改法', () => {
+    const svg = makeSvg(
+      node(40, 20, '提交') + node(40, 120, '审核') + node(40, 220, '归档') + node(300, 20, '通知')
+      + arrow('100,64 100,220') + arrow('160,42 300,42'),
+      600, 600,
+    );
+    const through = validateSvgGeometry(svg).find(issue => issue.kind === 'connector-through-node');
+    expect(through?.briefHint).toBe('「提交」→「归档」的连线从「审核」中间穿过：请让这条线绕开「审核」，或调整节点位置');
   });
 });

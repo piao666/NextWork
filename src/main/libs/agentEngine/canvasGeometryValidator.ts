@@ -1,7 +1,10 @@
 import { CanvasDataLabelGeometry, CanvasLabelGeometry, CanvasLayoutLimits } from '../../../shared/canvas/constants';
 import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
 import { type AxisScaleIssue, findAxisScaleIssues } from './widgetAxisScale';
+import { type BriefCoverageIssue, type BriefCoverageNode, findBriefCoverageIssues } from './widgetBriefCoverage';
 import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
+import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetDataMarkBounds';
+import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
 
 /**
@@ -31,6 +34,9 @@ import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometr
  *  11. 箭头指向空白、孤立节点（2026-11-25「下单到支付」泳道图：箭头停在泳道中间、「超时未付」无连线）
  *  12. 连线大面积漏画、箭头短到看不见（2026-11-25 会话 7ece4db7 退款图：8 个节点只画了 2 根箭头）
  *  13. 判定菱形缺入边 / 缺出边、「是 / 否」没挂在菱形出边上（2026-11-26 诊断包 fef1484c 登录图）
+ *  14. 数据点 / 折线顶点跑出绘图区、数据图漏写 data-x / data-y（2026-11-26 诊断包 b765184e；见 widgetDataMarkBounds）
+ *  15. 流程图漏画说明书里的节点 / 连线、节点框里没有文字（2026-11-26 会话 5c1b705d；见 widgetBriefCoverage、
+ *      validateSvgAgainstBrief）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -88,8 +94,18 @@ export interface CanvasGeometryIssue {
     | 'viewbox-too-wide'
     | 'text-too-small'
     | PieGeometryIssue['kind']
-    | AxisScaleIssue['kind'];
+    | PieBoundsIssue['kind']
+    | 'node-empty'
+    | AxisScaleIssue['kind']
+    | DataMarkBoundsIssue['kind']
+    | BriefCoverageIssue['kind'];
   description: string;
+  /**
+   * 给写说明书的对话模型看的说法（不带坐标，点名节点文字）；formatGeometryIssuesForBrief 优先用它。
+   * 2026-11-27 会话 b5b5f7d0：「连线从无关节点中间穿过」只有坐标没有节点名，委派反馈剥掉坐标后
+   * 只剩一句泛泛的话，对话模型照抄进说明书，出图模型不知道是哪根线、两版同样的错。
+   */
+  briefHint?: string;
   /**
    * 严重问题：用户一眼能看出来的错（字出画布、字压进节点框、线穿过字）。
    * 不严重的是「离得太近」类（标签距线 < 12px、窄间隙、端点差几像素）——
@@ -114,10 +130,25 @@ export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']>
   'node-isolated',
   'connector-endpoint-dangling',
   'connector-self-loop',
+  'node-empty',
+  'node-missing',
+  'brief-edge-missing',
 ]);
 
 export const countFlowSemanticIssues = (issues: readonly CanvasGeometryIssue[]): number =>
   issues.filter(issue => FLOW_SEMANTIC_ISSUE_KINDS.has(issue.kind)).length;
+
+/**
+ * 连线走向类问题：关思考逐点挪坐标修不好，要重新规划连线从哪个顶点引出、走哪条通道
+ * （2026-11-27 会话 b5b5f7d0：登录图「是」出边直穿错误框，关思考快速重画两版同一个结构）。
+ * 不算流程语义问题（流程读出来没错），只用来决定同轮重画要不要开思考。
+ */
+export const CONNECTOR_ROUTING_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']> = new Set<CanvasGeometryIssue['kind']>([
+  'connector-through-node',
+]);
+
+export const countConnectorRoutingIssues = (issues: readonly CanvasGeometryIssue[]): number =>
+  issues.filter(issue => CONNECTOR_ROUTING_ISSUE_KINDS.has(issue.kind)).length;
 
 const SVG_TEXT_RE = /<text\b([^>]*)>([^<]*)<\/text>/gi;
 const SVG_RECT_RE = /<rect\b([^>]*)\/?>/gi;
@@ -167,17 +198,68 @@ const readCentralBaseline = (attrs: string): boolean | null => {
   return hasCentralBaseline(attrs);
 };
 
+const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+const CSS_RULE_RE = /([^{}]+)\{([^{}]*)\}/g;
+const CLASS_ATTR_RE = /\bclass\s*=\s*"([^"]*)"/i;
+
+/**
+ * `<style>` 里单类选择器（`.node-text { … }`）的声明，按类名索引。
+ *
+ * 2026-11-26 诊断包 dff1fab5（6 层组织架构图）：出图模型把 `text-anchor:middle;
+ * dominant-baseline:central` 写在 `.node-text` 类里，原先只读元素自身属性和外层 `<g>`，
+ * 居中的「集团总部战略决策与运营管理委员会」被当成左对齐，判「压住不属于它的节点框」
+ * （severe），一张合格的图被几何重驱重画，重画又连续超时 10 分钟，用户最后什么图都没拿到。
+ *
+ * 只认 `.类名`（可逗号并列、可带 `text` 前缀如 `text.label`）；后代、伪类等复杂选择器跳过，
+ * 宁可漏认（退回原判据）也不把规则套到不相干的元素上。同类多条规则按出现顺序后者覆盖前者。
+ */
+const parseClassStyles = (svg: string): Map<string, string> => {
+  const styles = new Map<string, string>();
+  STYLE_BLOCK_RE.lastIndex = 0;
+  let block: RegExpExecArray | null;
+  while ((block = STYLE_BLOCK_RE.exec(svg))) {
+    const css = (block[1] ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
+    CSS_RULE_RE.lastIndex = 0;
+    let rule: RegExpExecArray | null;
+    while ((rule = CSS_RULE_RE.exec(css))) {
+      const declarations = rule[2] ?? '';
+      for (const selector of (rule[1] ?? '').split(',')) {
+        const className = /^\s*(?:text)?\.([\w-]+)\s*$/.exec(selector)?.[1];
+        if (!className) continue;
+        styles.set(className, `${styles.get(className) ?? ''};${declarations}`);
+      }
+    }
+  }
+  return styles;
+};
+
+/** 元素 class 命中的 `<style>` 声明拼成一段（读排版属性用，同 inline style 的写法）。 */
+const classStyleOf = (attrs: string, classStyles: Map<string, string>): string => {
+  if (classStyles.size === 0) return '';
+  const classes = CLASS_ATTR_RE.exec(attrs)?.[1]?.trim().split(/\s+/) ?? [];
+  return classes.map(name => classStyles.get(name) ?? '').filter(Boolean).join(';');
+};
+
 /**
  * 文字排版属性按 SVG 规则从外层 `<g>` 继承（2026-11-25 诊断包 a956a423）：登录流程图把
  * `text-anchor="middle"` 写在包住全部节点文字的 `<g>` 上，原先只读 `<text>` 自身属性，
  * 居中文字被当成左对齐算 bbox，「账号密码正确？」被判压住右侧连线（severe），一张合格的
  * 图因此被几何重驱重画。字号、基线同理。
+ *
+ * 优先级：元素自身属性 / inline style → 元素 class 的 `<style>` 规则 → 外层 `<g>`
+ * （`<g>` 自己的 class 规则也算它的声明）。
  */
 const parseTextElements = (svg: string): SvgTextElement[] => {
   const texts: SvgTextElement[] = [];
-  const inheritedAnchor = buildInheritedGroupValueLookup(svg, readTextAnchor);
-  const inheritedCentral = buildInheritedGroupValueLookup(svg, readCentralBaseline);
-  const inheritedFontSize = buildInheritedGroupValueLookup(svg, readFontSize);
+  const classStyles = parseClassStyles(svg);
+  const withClassStyle = <T>(read: (attrs: string) => T | null) => (attrs: string): T | null =>
+    read(attrs) ?? read(classStyleOf(attrs, classStyles));
+  const readAnchorWithClass = withClassStyle(readTextAnchor);
+  const readCentralWithClass = withClassStyle(readCentralBaseline);
+  const readFontSizeWithClass = withClassStyle(readFontSize);
+  const inheritedAnchor = buildInheritedGroupValueLookup(svg, readAnchorWithClass);
+  const inheritedCentral = buildInheritedGroupValueLookup(svg, readCentralWithClass);
+  const inheritedFontSize = buildInheritedGroupValueLookup(svg, readFontSizeWithClass);
   let match: RegExpExecArray | null;
   SVG_TEXT_RE.lastIndex = 0;
   while ((match = SVG_TEXT_RE.exec(svg))) {
@@ -188,9 +270,9 @@ const parseTextElements = (svg: string): SvgTextElement[] => {
     const y = num(attrs, 'y');
     if (x == null || y == null) continue;
     const offset = match.index;
-    const fontSize = readFontSize(attrs) ?? inheritedFontSize(offset) ?? 13;
-    const anchor = readTextAnchor(attrs) ?? inheritedAnchor(offset) ?? 'start';
-    const centralBaseline = readCentralBaseline(attrs) ?? inheritedCentral(offset) ?? false;
+    const fontSize = readFontSizeWithClass(attrs) ?? inheritedFontSize(offset) ?? 13;
+    const anchor = readAnchorWithClass(attrs) ?? inheritedAnchor(offset) ?? 'start';
+    const centralBaseline = readCentralWithClass(attrs) ?? inheritedCentral(offset) ?? false;
     const width = estimateTextWidth(content, fontSize);
     const bboxH = fontSize * 1.1;
     const transform = /\btransform\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]?.trim();
@@ -636,7 +718,8 @@ const findConnectorEndpointIssues = (svg: string): CanvasGeometryIssue[] => {
   return issues;
 };
 
-type LayoutBox = { x: number; y: number; w: number; h: number; rounded: boolean };
+/** `polygon`：来自多边形 / 菱形 path 的外接框（流程图里就是判定节点）。 */
+type LayoutBox = { x: number; y: number; w: number; h: number; rounded: boolean; polygon?: boolean };
 
 /** 节点框最小尺寸：小于它的是图例色块、徽标、箭头头部等，不当节点。 */
 const LAYOUT_NODE_MIN_W = 40;
@@ -670,6 +753,48 @@ const layoutNum = (attrs: string, name: string): number | null => {
   return Number.isFinite(value) ? value : null;
 };
 
+/** 结构图里的文字锚点（只取坐标与内容，给布局问题点名节点用）。 */
+const parseLayoutLabels = (body: string): Array<{ x: number; y: number; content: string }> => {
+  const labels: Array<{ x: number; y: number; content: string }> = [];
+  for (const match of body.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/gi)) {
+    const x = layoutNum(match[1] ?? '', 'x');
+    const y = layoutNum(match[1] ?? '', 'y');
+    const content = (match[2] ?? '').trim();
+    if (x != null && y != null && content) labels.push({ x, y, content });
+  }
+  return labels;
+};
+
+/**
+ * 「连线穿过无关节点」给对话模型的说法：点名起止节点与被穿的节点，不带坐标（2026-11-27 会话 b5b5f7d0）。
+ *
+ * 现场登录图：判定「密码正确？」的「否」「是」两条出边都从菱形下顶点出发，「否」连正下方的
+ * 「密码错误·计数+1」，「是」要去更下面的「是否锁定？」只能直线穿过错误框。委派反馈原先只有
+ * 「连线从无关节点中间穿过」，两轮重画都是同一个结构、只挪了坐标。从判定出发且与另一条出边
+ * 共用同一个顶点时，直接给出改法（换一个顶点引出）。
+ */
+const describeThroughNodeForBrief = (options: {
+  source?: LayoutBox;
+  target?: LayoutBox;
+  crossed: LayoutBox;
+  labelOf: (box: LayoutBox) => string;
+  sharesStartVertex: boolean;
+}): string | undefined => {
+  const quote = (box?: LayoutBox) => {
+    const label = box ? options.labelOf(box) : '';
+    return label ? `「${label}」` : '';
+  };
+  const crossed = quote(options.crossed);
+  if (!crossed) return undefined;
+  const from = quote(options.source);
+  const to = quote(options.target);
+  const route = from && to ? `${from}→${to}的连线` : from ? `从${from}出发的连线` : to ? `连到${to}的连线` : '有一条连线';
+  const fix = options.source?.polygon && options.sharesStartVertex
+    ? `：${from}的两条出边从同一个顶点引出，其中一条只能直穿${crossed}；请让这条出边改从菱形的另一个顶点（左 / 右）引出，再折线连到${to || '目标节点'}`
+    : `：请让这条线绕开${crossed}，或调整节点位置`;
+  return `${route}从${crossed}中间穿过${fix}`;
+};
+
 /**
  * 结构图布局检查（2026-11-23）：连线穿过无关节点、节点互相重叠、节点越出所属容器。
  *
@@ -692,6 +817,11 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
   if (nodes.length < 3) return [];
 
   const issues: CanvasGeometryIssue[] = [];
+  const labels = parseLayoutLabels(body);
+  const labelOf = (box: LayoutBox): string => labels
+    .find(label => pointInBox(label.x, label.y, box) && !BRANCH_LABEL_RE.test(label.content))?.content ?? '';
+  const attachedNode = (px: number, py: number): LayoutBox | undefined => nodes
+    .find(candidate => pointInBox(px, py, candidate, CONNECTED_NODE_PAD_PX));
 
   // 1. 连线穿过无关节点
   for (const points of connectors) {
@@ -723,10 +853,20 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
       }
       if (!hit) continue;
       const route = points.map(([px, py]) => `(${formatCoord(px)},${formatCoord(py)})`).join('→');
+      const briefHint = describeThroughNodeForBrief({
+        source: attachedNode(sx, sy),
+        target: attachedNode(ex, ey),
+        crossed: node,
+        labelOf,
+        sharesStartVertex: connectors.some(other => other !== points
+          && Math.abs(other[0][0] - sx) <= 2 && Math.abs(other[0][1] - sy) <= 2),
+      });
       issues.push({
         kind: 'connector-through-node',
         severe: true,
-        description: `带箭头连线 ${route} 从${describeBox(node)}中间穿过，看起来像连到了它。请改走节点之间的空白通道（用水平/竖直折线绕开，拐点离节点框 ≥ 16px），或者调整节点位置让这条线不经过它。`,
+        // 出图模型的修复提示只用 description：坐标之外也点名节点、带上改法。
+        description: `带箭头连线 ${route} 从${describeBox(node)}中间穿过，看起来像连到了它。${briefHint ? `（${briefHint}）` : ''}请改走节点之间的空白通道（用水平/竖直折线绕开，拐点离节点框 ≥ 16px），或者调整节点位置让这条线不经过它。`,
+        briefHint,
       });
     }
   }
@@ -806,7 +946,7 @@ const collectLayoutNodes = (body: string): { containers: LayoutBox[]; nodes: Lay
     const xs = shape.points.map(([px]) => px);
     const ys = shape.points.map(([, py]) => py);
     const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
-    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true });
+    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true, polygon: true });
   }
 
   const containers = boxes.filter(outer => boxes.some(inner => inner !== outer
@@ -896,6 +1036,98 @@ const nodeLabel = (body: string, node: LayoutBox): string => {
     if (x != null && y != null && content && pointInBox(x, y, node)) return content;
   }
   return '';
+};
+
+/**
+ * 节点框里没有文字（2026-11-26 会话 5c1b705d 登录图重画版）：出图模型漏写「提示账号异常」的文字，
+ * 中下方留下一个和其它节点同样大小、同样配色的空红框。collectLayoutNodes 只认「框内有文字」的节点，
+ * 这种空框连节点都不算，任何检查都看不见它。
+ *
+ * 只查结构图（≥ 2 条带箭头连线、≥ 3 个节点）；空框必须与某个节点**同宽同高**（±2px，步骤节点
+ * 的标准尺寸），且不与任何节点重叠（叠在节点下面的阴影 / 高亮底框不算）、不是透明热区。
+ * 图里有读不出坐标的文字（只写在 tspan 上）时不查，免得把有字的框当成空框。
+ */
+const findEmptyNodeIssues = (svg: string): CanvasGeometryIssue[] => {
+  if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
+  const body = stripDefinitions(svg);
+  if (/<(?:g|rect|text|tspan)\b[^>]*\btransform\s*=/i.test(body)) return [];
+  if (parseArrowConnectors(body).length < 2) return [];
+  const { containers, nodes } = collectLayoutNodes(body);
+  if (nodes.length < 3) return [];
+  const anchors: Array<[number, number]> = [];
+  for (const match of body.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/gi)) {
+    if (!(match[2] ?? '').replace(/<[^>]*>/g, '').trim()) continue;
+    const x = layoutNum(match[1] ?? '', 'x');
+    const y = layoutNum(match[1] ?? '', 'y');
+    if (x == null || y == null) return [];
+    anchors.push([x, y]);
+  }
+  const issues: CanvasGeometryIssue[] = [];
+  const seen = new Set<string>();
+  for (const match of body.matchAll(/<rect\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] ?? '';
+    const x = layoutNum(attrs, 'x');
+    const y = layoutNum(attrs, 'y');
+    const w = layoutNum(attrs, 'width');
+    const h = layoutNum(attrs, 'height');
+    if (x == null || y == null || w == null || h == null) continue;
+    if (/\bfill\s*=\s*"none"/i.test(attrs) && /\bstroke\s*=\s*"none"/i.test(attrs)) continue;
+    if ((layoutNum(attrs, 'rx') ?? layoutNum(attrs, 'ry') ?? 0) < 4) continue;
+    const box = { x, y, w, h, rounded: true };
+    const key = `${x},${y},${w},${h}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (nodes.some(node => node.x === x && node.y === y && node.w === w && node.h === h)) continue;
+    if (containers.some(container => container.x === x && container.y === y && container.w === w && container.h === h)) continue;
+    if (!nodes.some(node => Math.abs(node.w - w) <= 2 && Math.abs(node.h - h) <= 2)) continue;
+    if (nodes.some(node => boxInter(node, box) > 0)) continue;
+    if (anchors.some(([ax, ay]) => pointInBox(ax, ay, box, 2))) continue;
+    issues.push({
+      kind: 'node-empty',
+      severe: true,
+      description: `${describeBox(box)}里没有任何文字，是一个空节点（多半是漏写了节点名）。`
+        + '请在框内写上说明书里对应的节点名；如果这一步不需要，删掉这个框和连到它的线。',
+    });
+  }
+  return issues;
+};
+
+/**
+ * 说明书 ↔ 成图核对的图形输入（见 widgetBriefCoverage）：节点框 + 框内文字、全部直线段连线。
+ * 节点按 collectLayoutNodes 的口径；同一个框里的多行文字按从上到下拼成一个名字。
+ */
+const findBriefCoverageGeometryIssues = (svg: string, brief: string, title?: string): CanvasGeometryIssue[] => {
+  if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
+  const body = stripDefinitions(svg);
+  if (/<(?:g|rect|line|path|polyline|polygon|circle|text)\b[^>]*\btransform\s*=/i.test(body)) return [];
+  const texts: Array<{ x: number | null; y: number | null; content: string }> = [];
+  for (const match of body.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/gi)) {
+    const content = (match[2] ?? '').replace(/<[^>]*>/g, '').trim();
+    if (!content) continue;
+    texts.push({ x: layoutNum(match[1] ?? '', 'x'), y: layoutNum(match[1] ?? '', 'y'), content });
+  }
+  const { nodes } = collectLayoutNodes(body);
+  const labeledNodes: BriefCoverageNode[] = nodes.map(node => ({
+    x: node.x,
+    y: node.y,
+    w: node.w,
+    h: node.h,
+    label: texts
+      .filter(text => text.x != null && text.y != null && pointInBox(text.x, text.y, node))
+      .sort((a, b) => (a.y ?? 0) - (b.y ?? 0))
+      .map(text => text.content)
+      .join(''),
+  }));
+  const hasCurvedWires = [...body.matchAll(/<path\b[^>]*\bd="([^"]*)"/gi)]
+    .some(match => !/[Zz]/.test(match[1]) && tracePathPoints(match[1]) == null);
+  return findBriefCoverageIssues({
+    brief,
+    title,
+    texts: texts.map(text => text.content),
+    nodes: labeledNodes,
+    wires: parseWires(body),
+    hasCurvedWires,
+  });
 };
 
 /**
@@ -1913,11 +2145,18 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
     // 两条满足其一即算框内（原判据保留：大框里文字略伸出框边的旧图不因此新增误报）。
     const textCx = text.bbox.x + text.bbox.w / 2;
     const textCy = text.bbox.y + text.bbox.h / 2;
+    // 2026-11-27 会话 b5b5f7d0：「是」(12px) 落在「密码错误·计数+1」框的上边线上，中心在框内、
+    // 框又远大于它，按「框 > 文字 × 1.4」被当成这个框的标签，压框 / 压线检查全部跳过。框里已经
+    // 有自己的标签时，短的分支标签（是 / 否…）不是它的标签：只认整个收在框内（四边留 2px）的情况。
+    const isBranchLabel = BRANCH_LABEL_RE.test(text.content.trim());
+    const rectHasOwnLabel = (rect: SvgRectElement) => texts.some(other => other !== text
+      && !BRANCH_LABEL_RE.test(other.content.trim())
+      && pointInBox(other.bbox.x + other.bbox.w / 2, other.bbox.y + other.bbox.h / 2, rect));
     const isNodeLabel = rects.some(rect => (
       textCx >= rect.x && textCx <= rect.x + rect.w
       && textCy >= rect.y && textCy <= rect.y + rect.h
       && (
-        (rect.w > text.bbox.w * 1.4 && rect.h > text.bbox.h * 1.4)
+        ((rect.w > text.bbox.w * 1.4 && rect.h > text.bbox.h * 1.4) && !(isBranchLabel && rectHasOwnLabel(rect)))
         || (text.bbox.x >= rect.x + NODE_LABEL_INSET_PX && text.bbox.x + text.bbox.w <= rect.x + rect.w - NODE_LABEL_INSET_PX
           && text.bbox.y >= rect.y + NODE_LABEL_INSET_PX && text.bbox.y + text.bbox.h <= rect.y + rect.h - NODE_LABEL_INSET_PX)
       )
@@ -1999,12 +2238,40 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   issues.push(...findDanglingConnectorIssues(svg));
   issues.push(...findLayoutIssues(svg));
   issues.push(...findFlowConnectivityIssues(svg));
+  issues.push(...findEmptyNodeIssues(svg));
   issues.push(...findDecisionBranchIssues(svg));
   issues.push(...findPieGeometryIssues(svg));
-  issues.push(...findAxisScaleIssues(svg));
+  issues.push(...findPieBoundsIssues(svg));
+  const axisIssues = findAxisScaleIssues(svg);
+  issues.push(...axisIssues);
+  // 比例尺校验已报「跑出绘图区」时不重复报越界（同一件事，两条指令只会让修复模型困惑）。
+  const axisReportedOutside = axisIssues.some(issue => issue.kind === 'data-outside-plot');
+  issues.push(...findDataMarkBoundsIssues(svg)
+    .filter(issue => !(axisReportedOutside && issue.kind === 'data-mark-outside-plot')));
   // 放最前：反馈只列前 8 条，整图级问题不能被几十条局部问题挤掉。
   issues.unshift(...findCanvasScaleIssues(svg, viewW, texts));
   return issues;
+};
+
+/** 出图说明书（委派出图时 show_widget 的 widget_code）与图标题：用来核对成图有没有漏画节点 / 连线。 */
+export type CanvasBriefContext = { brief?: string | null; title?: string | null };
+
+/**
+ * validateSvgGeometry + 说明书核对（见 widgetBriefCoverage）。没有说明书、或说明书本身就是代码
+ * （主模型自己写的 SVG）时等同 validateSvgGeometry。说明书类问题排在最前：反馈只列前 8 条，
+ * 漏画节点 / 连线比压线严重，不能被局部问题挤掉。
+ */
+export const validateSvgAgainstBrief = (svg: string, context?: CanvasBriefContext): CanvasGeometryIssue[] => {
+  const issues = validateSvgGeometry(svg);
+  const brief = context?.brief?.trim();
+  if (!brief || /^\s*</.test(brief)) return issues;
+  let briefIssues: CanvasGeometryIssue[] = [];
+  try {
+    briefIssues = findBriefCoverageGeometryIssues(svg, brief, context?.title ?? undefined);
+  } catch {
+    // 核对是尽力而为：解析出错不影响原有几何校验。
+  }
+  return [...briefIssues, ...issues];
 };
 
 /**
@@ -2014,12 +2281,13 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
 export const validateCanvasDocumentGeometry = async (
   stateDir: string,
   documentPath: string,
+  context?: CanvasBriefContext,
 ): Promise<CanvasGeometryReport | null> => {
   const html = await readCanvasDocumentHtmlFromDisk(stateDir, documentPath);
   if (!html) return null;
   const svg = extractSvg(html);
   if (!svg) return null;
-  return { documentPath, issues: validateSvgGeometry(svg) };
+  return { documentPath, issues: validateSvgAgainstBrief(svg, context) };
 };
 
 /** 把 issues 拼成给模型的结构化反馈文本（重驱提示词用）。
@@ -2064,11 +2332,17 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'text-too-small': '文字过小',
   'pie-arc-path': '饼图扇区画坏',
   'pie-segment-mismatch': '饼图扇区与占比不符',
+  'pie-outside-viewbox': '饼图超出画布 / 盖住图例（描边过粗）',
   'data-point-off-axis': '数据点 / 柱子与坐标轴刻度不符',
   'data-out-of-axis-range': '数据超出坐标轴范围',
   'axis-tick-misplaced': 'y 轴有刻度位置与数值不成比例',
   'axis-ticks-uneven': 'y 轴刻度间距不等',
   'data-outside-plot': '数据点 / 柱子跑出绘图区',
+  'data-mark-outside-plot': '数据点 / 折线跑出绘图区、末端被裁掉（y 轴刻度没画够）',
+  'data-annotation-missing': '数据点 / 柱没写 data-x / data-y 标注',
+  'node-empty': '有节点框里没有文字（空框）',
+  'node-missing': '说明书里的节点没有画出来',
+  'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',
 };
 
 /** 节点较多时建议拆图的阈值（几何问题条数）。 */
@@ -2088,7 +2362,13 @@ export const formatGeometryIssuesForBrief = (
 ): string => {
   if (report.issues.length === 0) return '';
   const groups = new Map<CanvasGeometryIssue['kind'], Set<string>>();
+  // 带 briefHint 的问题单独成条（已点名节点、给出改法），不并进按类型归并的泛泛说法。
+  const hints: string[] = [];
   for (const issue of report.issues) {
+    if (issue.briefHint) {
+      if (!hints.includes(issue.briefHint)) hints.push(issue.briefHint);
+      continue;
+    }
     const texts = groups.get(issue.kind) ?? new Set<string>();
     for (const match of issue.description.matchAll(/「([^」]{1,24})」/g)) {
       // 跳过描述里的规则名引用（如「标签位置公式」「组合图标签避让」）。
@@ -2096,10 +2376,13 @@ export const formatGeometryIssuesForBrief = (
     }
     groups.set(issue.kind, texts);
   }
-  const lines = [...groups.entries()].map(([kind, texts], index) => {
-    const involved = texts.size ? `（涉及：${[...texts].slice(0, 6).map(text => `「${text}」`).join('、')}）` : '';
-    return `${index + 1}. ${BRIEF_ISSUE_PHRASES[kind] ?? '排版有问题'}${involved}`;
-  });
+  const lines = [
+    ...[...groups.entries()].map(([kind, texts]) => {
+      const involved = texts.size ? `（涉及：${[...texts].slice(0, 6).map(text => `「${text}」`).join('、')}）` : '';
+      return `${BRIEF_ISSUE_PHRASES[kind] ?? '排版有问题'}${involved}`;
+    }),
+    ...hints,
+  ].map((line, index) => `${index + 1}. ${line}`);
   const prefix = cardLabel?.trim() ? `【${cardLabel.trim()}】` : '';
   return [
     `${prefix}上一轮生成的可视化卡片存在排版问题，必须重新调用 show_widget 重画：`,

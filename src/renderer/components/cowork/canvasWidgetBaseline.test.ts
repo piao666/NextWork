@@ -235,10 +235,29 @@ describe('chart hover script', () => {
     nwParseBox: (raw: string | null) => { x0: number; y0: number; x1: number; y1: number } | null;
     nwGroupByX: <T extends { x: string }>(items: T[]) => Array<{ x: string; items: T[] }>;
     nwTooltipPos: (px: number, py: number, w: number, h: number, vw: number, vh: number, gap: number) => { left: number; top: number };
+    nwInferKind: (raw: string | null, els: Array<{ tag: string; pct?: boolean; dashed?: boolean }>) => string | null;
   };
   const helpers = new Function(
-    `${CHART_HOVER_HELPERS_SOURCE};return {nwNearestIndex,nwParseBox,nwGroupByX,nwTooltipPos};`,
+    `${CHART_HOVER_HELPERS_SOURCE};return {nwNearestIndex,nwParseBox,nwGroupByX,nwTooltipPos,nwInferKind};`,
   )() as Helpers;
+
+  // 2026-11-25 诊断包 7cbfcb81：分组柱状图根上漏写 data-chart，悬浮无高亮、无准线。
+  test('chart kind: declared kind wins, missing kind is inferred from data elements', () => {
+    expect(helpers.nwInferKind('bar', [])).toBe('bar');
+    expect(helpers.nwInferKind(' Line ', [{ tag: 'rect' }])).toBe('line');
+    expect(helpers.nwInferKind(null, [{ tag: 'rect' }, { tag: 'rect' }])).toBe('bar');
+    expect(helpers.nwInferKind('grouped-bar', [{ tag: 'rect' }])).toBe('bar');
+    expect(helpers.nwInferKind(null, [{ tag: 'rect' }, { tag: 'circle' }, { tag: 'circle' }])).toBe('bar');
+    expect(helpers.nwInferKind(null, [{ tag: 'circle' }, { tag: 'circle' }])).toBe('line');
+    expect(helpers.nwInferKind(null, [{ tag: 'circle', dashed: true }])).toBe('pie');
+    expect(helpers.nwInferKind(null, [{ tag: 'path', pct: true }])).toBe('pie');
+  });
+
+  test('chart kind: no data elements, or a single point, stays untouched', () => {
+    expect(helpers.nwInferKind(null, [])).toBeNull();
+    expect(helpers.nwInferKind('', [])).toBeNull();
+    expect(helpers.nwInferKind(null, [{ tag: 'circle' }])).toBeNull();
+  });
 
   test('is injected after the svg cap script', () => {
     const html = injectWidgetBaseline('<html><head></head><body></body></html>');
