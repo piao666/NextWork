@@ -1476,6 +1476,11 @@ html:where([data-theme="classic-light"]):not(.dark)
   width: 100%;
 }
 
+/* Preserve the original row geometry for docking, without a clipped duplicate. */
+.agent-sidebar-tree[data-current-task-dock-position] [data-current-agent-task='true'] {
+  visibility: hidden;
+}
+
 .agent-sidebar-tree[data-has-pinned='true'] [data-skin-sidebar-section='my-tasks'] {
   top: 26px;
 }
@@ -1484,11 +1489,23 @@ html:where([data-theme="classic-light"]):not(.dark)
   --sidebar-agent-top: 52px;
 }
 
-.agent-sidebar-tree[data-current-task-dock-position='top'] [data-skin-sidebar-section='my-tasks'] {
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-pinned {
+  --sidebar-agent-top: 60px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] [data-skin-sidebar-section='my-tasks'] {
   top: 60px;
 }
 
-.agent-sidebar-tree[data-current-task-dock-position='top'] .agent-sidebar-unpinned {
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 86px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 60px;
+}
+
+.agent-sidebar-tree[data-has-pinned='true'][data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
   --sidebar-agent-top: 86px;
 }
 
