@@ -1272,3 +1272,65 @@ describe('real tool_search shape: cited cards render, uncited cards do not', () 
     expect(html).not.toContain('[embed');
   });
 });
+
+// 2026-11-26 诊断包 27f550c7（「依次讲解登录 / 支付 / 退款并分别画流程图」）的落库形态：
+// 收尾补回的前两节正文（含登录图、支付图的 embed）被插在第三次 show_widget 之前，
+// 后面还挂着工具组。旧逻辑把它当「工具调用前的过渡正文」收进「深度思考」折叠块，
+// embed 不解析；两张图又因「已被正文引用」不走工具结果路径 —— 三张图只剩退款一张。
+test('a pre-tool body that embeds canvases still renders its cards (3 flowcharts, not 1)', async () => {
+  const { buildConversationTurns, buildDisplayItems } = await import('./messageDisplayUtils');
+  const use = (id: string, toolName: string): CoworkMessage => ({
+    id: `use-${id}`, type: 'tool_use', content: `Using tool: ${toolName}`, timestamp: 1,
+    metadata: { toolName, toolUseId: id },
+  });
+  const result = (id: string, viewId: string, title: string): CoworkMessage => ({
+    ...canvasToolResult(viewId, title), id: `result-${id}`, metadata: { toolUseId: id },
+  });
+  const thinking = (id: string): CoworkMessage => ({
+    id, type: 'assistant', content: `思考 ${id}`, timestamp: 2, metadata: { isThinking: true, isFinal: true },
+  });
+  const embed = (viewId: string, title: string) => `[embed ref="${viewId}" title="${title}" height="320" /]`;
+  const login = 'cv_590ae3ab932f4a5a85be4fa295cdf8c9';
+  const pay = 'cv_54d4b590f11f4ade8c660793225f8915';
+  const refund = 'cv_decb4a2ddd6f4e8e94bbdddab4e81a26';
+  const messages: CoworkMessage[] = [
+    { id: 'u1', type: 'user', content: '依次讲解三个流程并分别画流程图', timestamp: 0 },
+    thinking('t1'),
+    use('call_1', 'tool_call'),
+    use('ts:call_1:show_widget:1', 'show_widget'),
+    result('ts:call_1:show_widget:1', login, '用户登录流程'),
+    result('call_1', login, '用户登录流程'),
+    thinking('t2'),
+    use('call_2', 'tool_call'),
+    use('ts:call_2:show_widget:2', 'show_widget'),
+    result('ts:call_2:show_widget:2', pay, '订单支付流程'),
+    result('call_2', pay, '订单支付流程'),
+    thinking('t3'),
+    use('call_3', 'tool_call'),
+    {
+      id: 'restored', type: 'assistant', timestamp: 3, metadata: { isFinal: true },
+      content: `## 一、登录\n\n登录讲解。\n\n${embed(login, '用户登录流程')}\n\n---\n\n## 二、支付\n\n支付讲解。\n\n${embed(pay, '订单支付流程')}\n\n---\n\n## 三、退款\n\n退款导语。`,
+    },
+    use('ts:call_3:show_widget:3', 'show_widget'),
+    result('ts:call_3:show_widget:3', refund, '售后退款流程'),
+    result('call_3', refund, '售后退款流程'),
+    thinking('t4'),
+    {
+      id: 'final', type: 'assistant', timestamp: 4, metadata: { isFinal: true },
+      content: `${embed(refund, '售后退款流程')}\n\n退款说明。`,
+    },
+  ];
+  const [turn] = buildConversationTurns(buildDisplayItems(messages));
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  for (const title of ['用户登录流程', '订单支付流程', '售后退款流程']) {
+    expect(countCardHeaders(html, title)).toBe(1);
+  }
+  // 讲解正文常显（不被收进「深度思考」），并且每张图紧跟它的讲解。
+  expect(html).toContain('登录讲解');
+  expect(html.indexOf('登录讲解')).toBeLessThan(html.indexOf('>用户登录流程<'));
+  expect(html.indexOf('>用户登录流程<')).toBeLessThan(html.indexOf('支付讲解'));
+  expect(html.indexOf('支付讲解')).toBeLessThan(html.indexOf('>订单支付流程<'));
+  expect(html.indexOf('>订单支付流程<')).toBeLessThan(html.indexOf('>售后退款流程<'));
+  expect(html).not.toContain('[embed');
+});

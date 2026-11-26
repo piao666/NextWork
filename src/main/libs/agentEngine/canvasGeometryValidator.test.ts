@@ -1112,3 +1112,115 @@ ${text}<text x="64" y="52">提交订单</text><text x="191" y="52">生成支付�
     expect(validateSvgGeometry(svg).filter(issue => issue.kind === 'connector-self-loop')).toEqual([]);
   });
 });
+
+describe('validateSvgGeometry 判定菱形与「是 / 否」标签（2026-11-26 诊断包 fef1484c）', () => {
+  const ARROW_G = '<g style="fill:none;stroke:var(--muted)" marker-end="url(#arrow)">';
+  const NODE_G = '<g text-anchor="middle" dominant-baseline="central" style="font-size:13px">';
+  const LABEL_G = '<g text-anchor="middle" dominant-baseline="central" style="font-size:12px">';
+  // 规范画法：输入 → 菱形「密码正确？」，是 → 进入首页（向右），否 → 提示错误（向下）。
+  const flow = (options: {
+    lines?: string;
+    labels?: string;
+  } = {}) => makeSvg(`
+    <rect x="20" y="30" width="100" height="44" rx="8"/>
+    <polygon points="220,20 280,52 220,84 160,52"/>
+    <rect x="340" y="30" width="100" height="44" rx="8"/>
+    <rect x="170" y="160" width="100" height="44" rx="8"/>
+    ${ARROW_G}${options.lines ?? `
+      <line x1="120" y1="52" x2="160" y2="52"/>
+      <line x1="280" y1="52" x2="340" y2="52"/>
+      <line x1="220" y1="84" x2="220" y2="160"/>`}
+    </g>
+    ${NODE_G}
+      <text x="70" y="52">输入密码</text>
+      <text x="220" y="52">密码正确？</text>
+      <text x="390" y="52">进入首页</text>
+      <text x="220" y="182">提示错误</text>
+    </g>
+    ${LABEL_G}${options.labels ?? `
+      <text x="310" y="32">是</text>
+      <text x="236" y="122" text-anchor="start">否</text>`}
+    </g>
+  `);
+  const kinds = (svg: string) => validateSvgGeometry(svg)
+    .filter(issue => issue.kind === 'decision-branch-missing' || issue.kind === 'branch-label-misplaced');
+
+  test('规范画法：入边 1 条、出边 2 条、是 / 否各挂在出边旁 → 不报', () => {
+    expect(kinds(flow())).toEqual([]);
+  });
+
+  test('现场：菱形没有入边（前一步没连过来）→ decision-branch-missing', () => {
+    const issues = kinds(flow({ lines: `
+      <line x1="280" y1="52" x2="340" y2="52"/>
+      <line x1="220" y1="84" x2="220" y2="160"/>` }));
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ kind: 'decision-branch-missing', severe: true });
+    expect(issues[0].description).toContain('密码正确？');
+    expect(issues[0].description).toContain('没有入边');
+  });
+
+  test('菱形只画了一条出边 → decision-branch-missing，且挂不上的「否」也报', () => {
+    const issues = kinds(flow({ lines: `
+      <line x1="120" y1="52" x2="160" y2="52"/>
+      <line x1="280" y1="52" x2="340" y2="52"/>` }));
+    expect(issues.find(issue => issue.kind === 'decision-branch-missing')?.description).toContain('只有 1 条出边');
+    expect(issues.some(issue => issue.kind === 'branch-label-misplaced' && issue.description.includes('「否」'))).toBe(true);
+  });
+
+  test('现场：「是」写在菱形顶尖内部 → branch-label-misplaced', () => {
+    const issues = kinds(flow({ labels: `
+      <text x="220" y="28">是</text>
+      <text x="236" y="122" text-anchor="start">否</text>` }));
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ kind: 'branch-label-misplaced', severe: true });
+    expect(issues[0].description).toContain('菱形内部');
+  });
+
+  test('现场：「是」贴着菱形的入边 → branch-label-misplaced（入边）', () => {
+    const issues = kinds(flow({ labels: `
+      <text x="140" y="32">是</text>
+      <text x="236" y="122" text-anchor="start">否</text>` }));
+    expect(issues).toHaveLength(1);
+    expect(issues[0].description).toContain('入边');
+  });
+
+  test('长标签「否（重试）」按公式左对齐放在竖线右侧 → 不报（按外框算距离）', () => {
+    expect(kinds(flow({ labels: `
+      <text x="310" y="32">是</text>
+      <text x="236" y="122" text-anchor="start">否（重试）</text>` }))).toEqual([]);
+  });
+
+  test('没有菱形的图（状态机「成功 / 失败」转移）不查', () => {
+    const svg = makeSvg(`
+      <rect x="20" y="30" width="100" height="44" rx="8"/>
+      <rect x="200" y="30" width="100" height="44" rx="8"/>
+      <rect x="200" y="160" width="100" height="44" rx="8"/>
+      ${ARROW_G}<line x1="120" y1="52" x2="200" y2="52"/><line x1="120" y1="60" x2="200" y2="170"/></g>
+      ${NODE_G}<text x="70" y="52">待支付</text><text x="250" y="52">已支付</text><text x="250" y="182">已取消</text></g>
+      ${LABEL_G}<text x="400" y="300">成功</text></g>
+    `);
+    expect(kinds(svg)).toEqual([]);
+  });
+
+  test('闭合 path 画的菱形同样检查', () => {
+    const svg = flow().replace('<polygon points="220,20 280,52 220,84 160,52"/>', '<path d="M220,20 L280,52 L220,84 L160,52 Z"/>');
+    expect(kinds(svg)).toEqual([]);
+    const missingIn = svg.replace('<line x1="120" y1="52" x2="160" y2="52"/>', '');
+    expect(kinds(missingIn).map(issue => issue.kind)).toEqual(['decision-branch-missing']);
+  });
+});
+
+describe('validateSvgGeometry 文字互叠的修改建议按图型给（2026-11-26 诊断包 fef1484c）', () => {
+  test('流程图节点名叠字：建议拉开节点，不提组合图规则', () => {
+    const svg = makeSvg('<text x="100" y="50" text-anchor="middle">验证密码</text><text x="96" y="50" text-anchor="middle">密码正确？</text>');
+    const overlap = validateSvgGeometry(svg).find(issue => issue.kind === 'text-text-overlap');
+    expect(overlap?.description).toContain('把节点拉开');
+    expect(overlap?.description).not.toContain('组合图');
+  });
+
+  test('数据图叠字：仍给组合图避让规则', () => {
+    const svg = `<svg viewBox="0 0 520 360" data-chart="combo"><text x="100" y="50" text-anchor="middle">78元</text><text x="96" y="50" text-anchor="middle">1.8万单</text></svg>`;
+    const overlap = validateSvgGeometry(svg).find(issue => issue.kind === 'text-text-overlap');
+    expect(overlap?.description).toContain('组合图标签避让');
+  });
+});

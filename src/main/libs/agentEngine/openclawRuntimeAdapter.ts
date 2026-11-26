@@ -267,6 +267,7 @@ import {
   looksLikeMidSentenceTruncation,
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
+  midSentenceTruncationFingerprint,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
@@ -1443,6 +1444,12 @@ type RunTurnOptions = {
    */
   geometryRedrawBaseline?: GeometryCardSeverity[];
   /**
+   * 2026-11-26（诊断包 03c3ece8）：上一次因「半句截断」重驱时那一轮正文的收尾指纹
+   * （midSentenceTruncationFingerprint），随重驱 / 换模型带到新 turn。新 turn 再判半句
+   * 截断且指纹相同 ⇒ 模型就是这么收尾，停手按正常完成处理（复刻刹车）。
+   */
+  midSentenceTruncationFingerprint?: string;
+  /**
    * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
    * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
    * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
@@ -1611,6 +1618,8 @@ type ActiveTurn = {
   turnGeometryRetryAttempts?: number;
   /** 几何重驱前各卡片的 severe 数（见 RunTurnOptions.geometryRedrawBaseline）。 */
   geometryRedrawBaseline?: GeometryCardSeverity[];
+  /** 半句截断复刻刹车的收尾指纹（见 RunTurnOptions.midSentenceTruncationFingerprint）。 */
+  midSentenceTruncationFingerprint?: string;
   /**
    * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
    * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
@@ -4272,6 +4281,45 @@ const isPreToolProcessNarration = (text: string): boolean => {
   if (averageChars >= 120) return false;
   return /tool_describe|tool_call|show_widget|参数结构|重新调用|再次调用|调用失败/.test(text);
 };
+
+/**
+ * 补回的前段正文插在哪条消息前面（restoreLostPreToolAssistantSegment 用）。
+ *
+ * 默认插在本轮最后一个 tool_use 之前：老形态（正文不写 `[embed]`）靠这个位置让卡片
+ * 按工具时序落在两段文字之间（2026-11-11「一二三 → 图 → 四五」）。
+ *
+ * 2026-11-26（诊断包 27f550c7「登录 / 支付 / 退款三张流程图」）：正文里带 `[embed]`
+ * 时卡片位置由正文自己锚定，不再依赖工具时序。模型「讲一节 → 调一次 show_widget」
+ * 交替三次，流式没切段，收尾补回的前两节（含登录图、支付图的 embed）被插在第三次
+ * show_widget 之前 —— 后面还挂着工具组，渲染层当成「工具调用前的过渡正文」收进
+ * 「深度思考」折叠块，两处 embed 不解析；而这两张图又因「已被正文引用」不走工具结果
+ * 路径出卡，结果整轮只剩退款一张图。带 embed 的补回段改插在本轮最终正文之前（即
+ * 最后一个工具结果之后），后面不再有工具组，按正文渲染、embed 正常出卡。
+ * 找不到最终正文时退回默认位置。
+ */
+export const resolveLostPreToolSegmentAnchorId = (
+  turnMessages: Array<Pick<CoworkMessage, 'id' | 'type' | 'metadata'>>,
+  missingText: string,
+): string | undefined => {
+  let lastToolUseIndex = -1;
+  let lastToolResultIndex = -1;
+  for (let i = turnMessages.length - 1; i >= 0; i -= 1) {
+    const type = turnMessages[i].type;
+    if (lastToolUseIndex < 0 && type === 'tool_use') lastToolUseIndex = i;
+    if (lastToolResultIndex < 0 && type === 'tool_result') lastToolResultIndex = i;
+    if (lastToolUseIndex >= 0 && lastToolResultIndex >= 0) break;
+  }
+  if (CANVAS_EMBED_MARKER_RE.test(missingText)) {
+    const afterToolWork = Math.max(lastToolUseIndex, lastToolResultIndex) + 1;
+    const finalAssistant = turnMessages.slice(afterToolWork).find((message) => (
+      message.type === 'assistant' && message.metadata?.isThinking !== true
+    ));
+    if (finalAssistant) return finalAssistant.id;
+  }
+  return lastToolUseIndex >= 0 ? turnMessages[lastToolUseIndex].id : undefined;
+};
+
+const CANVAS_EMBED_MARKER_RE = /\[embed\b/i;
 
 const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
   let lastUserIdx = -1;
@@ -11197,6 +11245,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       //（cleanupSessionTurn 后新 turn 归零，不传递就永远数不到 1）。
       turnGeometryRetryAttempts: options.turnGeometryRetryAttempts ?? 0,
       geometryRedrawBaseline: options.geometryRedrawBaseline,
+      midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -21234,16 +21283,33 @@ this.logAssistantModelLabel(
         >= OpenClawRuntimeAdapter.MID_SENTENCE_TRUNCATION_MIN_CHARS
       && looksLikeMidSentenceTruncation(visibleFinalTextForDecision)
     ) {
-      if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
-        return;
+      // 2026-11-26 复刻刹车（诊断包 03c3ece8，判据见 midSentenceTruncationFingerprint）：
+      // 上一次半句重驱时的收尾与本轮逐字相同 ⇒ 模型就是这么收尾，不是断流 —— 停手，
+      // 按正常完成往下走。指纹只在重驱确实接手后才记，没接手（预算用尽等）不留脏值。
+      const fingerprint = midSentenceTruncationFingerprint(visibleFinalTextForDecision);
+      if (turn.midSentenceTruncationFingerprint === fingerprint) {
+        console.warn(
+          '[OpenClawRuntime] a turn ended "mid-sentence" with the exact same ending as the previous '
+          + 're-drive; treating it as the model\'s normal ending and completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `ending=${JSON.stringify(fingerprint)}`,
+        );
+      } else {
+        const previousFingerprint = turn.midSentenceTruncationFingerprint;
+        turn.midSentenceTruncationFingerprint = fingerprint;
+        if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
+          return;
+        }
+        turn.midSentenceTruncationFingerprint = previousFingerprint;
+        console.warn(
+          '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+        );
       }
-      console.warn(
-        '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
-        + 'completing it as-is.',
-        `sessionId=${sessionId}`,
-        `runId=${payload.runId ?? turn.runId}`,
-        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
-      );
     }
 
     // 2026-10-29（客户机 23265 现场）：模型在收尾里宣告「文件已保存至 X:\…\某文件.md」，
@@ -23357,6 +23423,8 @@ this.logAssistantModelLabel(
       autoFailoverTriedModels: triedModels,
       // 换模型 = 新的一次机会：本模型的重试计数归零（每个模型独立 3 次）。
       turnRetrySameModelAttempts: 0,
+      // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
+      midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -23496,6 +23564,7 @@ this.logAssistantModelLabel(
       // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
       turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
       geometryRedrawBaseline: turn.geometryRedrawBaseline,
+      midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -24665,13 +24734,7 @@ this.logAssistantModelLabel(
     ));
     if (alreadyPersisted) return;
 
-    let anchorId: string | undefined;
-    for (let i = turnMessages.length - 1; i >= 0; i -= 1) {
-      if (turnMessages[i].type === 'tool_use') {
-        anchorId = turnMessages[i].id;
-        break;
-      }
-    }
+    const anchorId = resolveLostPreToolSegmentAnchorId(turnMessages, missing);
     if (!anchorId) return;
 
     const inserted = this.store.insertMessageBeforeId(sessionId, anchorId, {

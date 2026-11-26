@@ -360,6 +360,61 @@ describe('WidgetRenderService', () => {
       expect(log.mock.calls.some(([message]) => String(message).includes('data off axis'))).toBe(true);
     });
 
+    describe('修复版坐标轴校验（2026-11-26 诊断包 72900738 连续 8 天评分）', () => {
+      const SCORES = [6.0, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7];
+      const BASE_TICKS: Array<[number, string]> = [[344, '5.8'], [269, '6.0'], [194, '6.2'], [119, '6.4'], [44, '6.6']];
+      const onScale = (v: number) => Math.round((339.8 - (v - 5.8) * 375) * 10) / 10;
+      const scoreSvg = (ticks: Array<[number, string]>, cy: (v: number) => number) =>
+        '<svg viewBox="0 0 680 400" data-chart="line" data-plot="60 40 640 340">'
+        + ticks.map(([y, v]) => `<text x="52" y="${y}" text-anchor="end" font-size="12">${v}</text>`).join('')
+        + SCORES.map((v, i) => `<circle cx="${96 + i * 78}" cy="${cy(v)}" r="3" data-x="第${i + 1}天" data-y="${v.toFixed(1)}"/>`).join('')
+        + '</svg>';
+      /** 首版 cv_407：刻度 5.8–6.6、点按 5.9–6.7 算。 */
+      const FIRST = scoreSvg(BASE_TICKS, v => onScale(v - 0.1));
+
+      test('修复版补了写错位置的刻度、末点跑出绘图区：丢弃修复，保留原图', async () => {
+        const repaired = scoreSvg([...BASE_TICKS, [24, '6.8']], onScale);
+        const generate = vi.fn().mockResolvedValueOnce(FIRST).mockResolvedValueOnce(repaired);
+        const log = vi.fn();
+        const result = await make(generate, { log }).handle(request('画图'));
+        expect(generate).toHaveBeenCalledTimes(2);
+        expect((result as { widgetCode: string }).widgetCode).not.toContain('>6.8<');
+        expect(log.mock.calls.some(([message]) => /repair discarded.*(introduced axis issues|data off axis)/.test(String(message)))).toBe(true);
+      });
+
+      test('修复版刻度不等距、比例尺核对不了：不当成「0 个问题」采用', async () => {
+        const uneven: Array<[number, string]> = [[344, '5.8'], [300, '6.0'], [194, '6.2'], [150, '6.4'], [44, '6.6'], [20, '6.8']];
+        const repaired = scoreSvg(uneven, v => 40 + (6.8 - v) * 250);
+        const generate = vi.fn().mockResolvedValueOnce(FIRST).mockResolvedValueOnce(repaired);
+        const log = vi.fn();
+        const result = await make(generate, { log }).handle(request('画图'));
+        expect((result as { widgetCode: string }).widgetCode).not.toContain('>6.8<');
+        expect(log.mock.calls.some(([message]) => String(message).includes('repair discarded'))).toBe(true);
+      });
+
+      test('修复版刻度 5.8–6.8 等距、点全对：采用修复', async () => {
+        const ticks: Array<[number, string]> = [[344, '5.8'], [284, '6.0'], [224, '6.2'], [164, '6.4'], [104, '6.6'], [44, '6.8']];
+        const repaired = scoreSvg(ticks, v => Math.round((339.8 - (v - 5.8) * 300) * 10) / 10);
+        const generate = vi.fn().mockResolvedValueOnce(FIRST).mockResolvedValueOnce(repaired);
+        const result = await make(generate).handle(request('画图'));
+        expect((result as { widgetCode: string }).widgetCode).toContain('>6.8<');
+      });
+
+      test('首版带网格线：程序直接重写刻度、重算点位，不再调模型修复', async () => {
+        const grid = [340, 265, 190, 115, 40].map(y => `<line x1="60" y1="${y}" x2="640" y2="${y}" stroke="var(--border)" stroke-dasharray="4"/>`).join('');
+        const first = FIRST.replace('data-plot="60 40 640 340">', `data-plot="60 40 640 340">${grid}`);
+        const generate = vi.fn().mockResolvedValue(first);
+        const log = vi.fn();
+        const result = await make(generate, { log }).handle(request('画图'));
+        expect(generate).toHaveBeenCalledTimes(1);
+        const code = (result as { widgetCode: string }).widgetCode;
+        expect(code).toContain('<text x="52" y="44" text-anchor="end" font-size="12">6.8</text>');
+        expect(code).toContain('cy="340" r="3" data-x="第1天"');
+        expect(code).toContain('cy="77.5" r="3" data-x="第8天"');
+        expect(log.mock.calls.some(([message]) => /line axis fixed [1-9]/.test(String(message)))).toBe(true);
+      });
+    });
+
     test('修复请求失败：保留原图，不拖垮出图', async () => {
       const generate = vi.fn().mockResolvedValueOnce(BAD).mockRejectedValueOnce(new Error('HTTP 503'));
       const result = await make(generate).handle(request('画图'));
@@ -566,5 +621,91 @@ describe('WidgetRenderService 每轮出图张数上限（2026-11-25 用户要求
       title: 'E',
     });
     expect(more.action).toBe('replace');
+  });
+});
+
+describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef1484c）', () => {
+  const QWEN = 'lobsterai-server/qwen3.6-plus';
+  const BRIEF = '修改上一张图: 否\n用户明确不满: 否\n图型：流程图\n- 输入密码 → 密码正确？→ 是/否';
+  const flowRequest = (brief: string) => ({ sessionKey: 'k', title: '登录流程图', widgetCode: brief });
+  // 菱形「密码正确？」没有入边（输入密码与它之间没画线）：decision-branch-missing（severe）。
+  const NO_IN_EDGE = '<svg viewBox="0 0 520 260">'
+    + '<rect x="20" y="30" width="100" height="44" rx="8"/><polygon points="220,20 280,52 220,84 160,52"/>'
+    + '<rect x="340" y="30" width="100" height="44" rx="8"/><rect x="170" y="160" width="100" height="44" rx="8"/>'
+    + '<g style="fill:none;stroke:#999" marker-end="url(#arrow)">'
+    + '<line x1="280" y1="52" x2="340" y2="52"/><line x1="220" y1="84" x2="220" y2="160"/></g>'
+    + '<g text-anchor="middle" dominant-baseline="central"><text x="70" y="52">输入密码</text>'
+    + '<text x="220" y="52">密码正确？</text><text x="390" y="52">进入首页</text><text x="220" y="182">提示错误</text></g>'
+    + '<g text-anchor="middle" dominant-baseline="central" style="font-size:12px">'
+    + '<text x="310" y="32">是</text><text x="236" y="122" text-anchor="start">否</text></g></svg>';
+  const FIXED = NO_IN_EDGE.replace('<line x1="280"', '<line x1="120" y1="52" x2="160" y2="52"/><line x1="280"');
+  // 修复版：入边仍然没画，但多出一处文字越界被模型「修好」—— severe 总数持平、语义没好转。
+  const NO_IN_EDGE_WITH_OVERFLOW = NO_IN_EDGE.replace('</svg>', '<text x="600" y="20">多余</text></svg>');
+
+  const make = (generate: WidgetRenderServiceDeps['generate'], extra: Partial<WidgetRenderServiceDeps> = {}) =>
+    new WidgetRenderService({
+      generate,
+      resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+      getFallbackModel: () => QWEN,
+      getSystemPrompt: () => 'SYSTEM',
+      ...extra,
+    });
+
+  test('出图后判定缺入边：交给修复；修复版补上入边就采用', async () => {
+    const generate = vi.fn().mockResolvedValueOnce(NO_IN_EDGE).mockResolvedValueOnce(FIXED);
+    const result = await make(generate).handle(flowRequest(BRIEF));
+    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED });
+    expect(generate.mock.calls[1][0].input).toContain('没有入边');
+  });
+
+  test('修复版 severe 变少但流程语义问题没减少：不采用', async () => {
+    const generate = vi.fn().mockResolvedValueOnce(NO_IN_EDGE_WITH_OVERFLOW).mockResolvedValueOnce(NO_IN_EDGE);
+    const logs: string[] = [];
+    const result = await make(generate, { log: message => logs.push(message) }).handle(flowRequest(BRIEF));
+    expect(result).toMatchObject({ action: 'replace', widgetCode: NO_IN_EDGE_WITH_OVERFLOW });
+    expect(logs.some(message => message.includes('flow semantics 1->1'))).toBe(true);
+  });
+
+  test('判定数超预算的流程图说明书：不调出图模型，直接退回主模型', async () => {
+    const generate = vi.fn();
+    const brief = `${BRIEF}\n- 是 → 账号正常？→ 是/否\n- 是 → 首次登录？→ 是/否\n- 是 → 风控通过？→ 是/否`;
+    const result = await make(generate).handle(flowRequest(brief));
+    expect(result.action).toBe('block');
+    expect(result.action === 'block' && result.reason).toContain('4 个判定');
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  describe('结构图思考超时：换下一个模型开思考画，不在同模型上关思考重画', () => {
+    const truncated = () => Object.assign(new Error('Model output was truncated'), { finishReason: 'length' });
+    const structure = { isStructureChart: () => true, repairSevereGeometry: false };
+
+    test('flash 开思考超时 → qwen 开思考，不关思考重试 flash', async () => {
+      const generate = vi.fn().mockRejectedValueOnce(truncated()).mockResolvedValueOnce(FIXED);
+      const result = await make(generate, structure).handle(flowRequest(BRIEF));
+      expect(result).toMatchObject({ action: 'replace', model: QWEN });
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [QWEN, true],
+      ]);
+    });
+
+    test('最后一个候选也超时：才关思考重画（总比不出图好）', async () => {
+      const generate = vi.fn()
+        .mockRejectedValueOnce(truncated())
+        .mockRejectedValueOnce(truncated())
+        .mockResolvedValueOnce(FIXED);
+      const result = await make(generate, structure).handle(flowRequest(BRIEF));
+      expect(result).toMatchObject({ action: 'replace', model: QWEN });
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [QWEN, true], [QWEN, false],
+      ]);
+    });
+
+    test('非结构图（不传 isStructureChart）行为不变：同模型关思考重试', async () => {
+      const generate = vi.fn().mockRejectedValueOnce(truncated()).mockResolvedValueOnce(FIXED);
+      await make(generate, { repairSevereGeometry: false }).handle(flowRequest(BRIEF));
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, false],
+      ]);
+    });
   });
 });

@@ -896,9 +896,19 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
  * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
  */
 const MID_SENTENCE_TRUNCATION_TAIL_WINDOW = 160;
-/** 合法收尾字符 —— 句读、封口、markdown 结构。停在别的字符上一律按半句截断处理。 */
+/**
+ * 合法收尾字符 —— 句读、封口、markdown 结构、数值单位。停在别的字符上一律按半句截断处理。
+ *
+ * 数值单位（`%` `％` `‰` `℃` `℉` `°`）是 2026-11-26 补的（诊断包 03c3ece8，「用折线图
+ * 展示 1-12 月转化率」）：数据图正文的结论句几乎都收在数值上 ——
+ *   「- 12月达到全年峰值4.7%」
+ * 末字 `%` 既不是文字也不是数字，连 1124 的无句号列表闸也放不过 ⇒ 判半句截断 ⇒ 每轮
+ * 复刻同款收尾、连环命中：qwen 3 次 → 换 kimi-k3.1-pro 再 3 次（后者把思维链写进正文），
+ * 共画 7 张图，最后弹「这一轮自动续写几次仍未推进」。单位符号本身就是一个数值的完整
+ * 收口，停在它上面不可能是「写到一半」。
+ */
 const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
-  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#]/;
+  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#%％‰℃℉°]/;
 /** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
 const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
@@ -1004,6 +1014,23 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
   const lastSentence = tail.split(MID_SENTENCE_TRUNCATION_SENTENCE_SPLIT).pop() ?? '';
   if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(lastSentence)) return false;
   return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
+}
+
+/**
+ * 半句截断重驱的「复刻刹车」指纹（2026-11-26，诊断包 03c3ece8）。
+ *
+ * 判据再怎么补，总有下一种没见过的合法收尾（1106 倒计时、1123 URL、1124 无句号列表、
+ * 1126 百分号 —— 四次都是同一个连环：完整答案被判截断 → 重驱 → 模型复刻同款收尾 →
+ * 再命中 → 预算烧尽）。真截断时上游每次断在不同位置，重驱后的收尾几乎不可能与上一轮
+ * 逐字相同；逐字相同 ⇒ 这就是模型的收尾习惯，不是断流。所以调用点拿本函数的结果与上一轮
+ * 半句重驱时记下的指纹比对，相同即停手按正常完成处理 —— 把未知误判的代价从 6 轮压到 1 轮。
+ *
+ * 指纹 = 去掉首尾空白、空白折叠后的末 40 字符：足够区分不同断点，又不受换行/缩进抖动影响。
+ */
+const MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS = 40;
+
+export function midSentenceTruncationFingerprint(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(-MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS);
 }
 
 /**

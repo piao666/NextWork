@@ -12,6 +12,7 @@ import {
   looksLikeMidSentenceTruncation,
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
+  midSentenceTruncationFingerprint,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
@@ -1065,5 +1066,41 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     expect(looksLikeMidSentenceTruncation(
       '- 输入账号\n- 校验密码\n\n接下来我们看异常分支的处理逻辑',
     )).toBe(true);
+  });
+
+  /**
+   * 2026-11-26（诊断包 03c3ece8「用折线图展示 1-12 月转化率」）：数据图正文的结论句收在
+   * 数值单位 `%` 上，既不在合法收尾表里、也过不了无句号列表闸（末字不是文字/数字）⇒
+   * 7 次重驱（qwen ×3 → kimi ×3）。下面第一条是现场原文。
+   */
+  test('1126 现场：以数值单位收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '以下是1-12月转化率的折线图：\n\n'
+      + '[embed ref="cv_069a3b20d90d43559ad4cbbfc84e89eb" title="1-12月转化率趋势" height="320" /]\n\n'
+      + '**趋势说明：**\n'
+      + '- 全年转化率整体呈上升趋势，从1月的3.1%增长至12月的4.7%，提升了1.6个百分点\n'
+      + '- 4月、7月、11月出现小幅回落，但随后均继续攀升\n'
+      + '- 12月达到全年峰值4.7%',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation('本季度毛利率环比提升至 32.5％')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('今天北京最高气温预计达到 12℃')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('坡道的设计倾角应控制在 15°')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('出生率已经下降到 6.39‰')).toBe(false);
+    // 边界：单位后面还有残片 ⇒ 末字是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation('转化率达到 4.7% 之后我们再看')).toBe(true);
+  });
+});
+
+describe('midSentenceTruncationFingerprint 复刻刹车指纹', () => {
+  test('空白抖动不影响指纹，只取末尾 40 字符', () => {
+    const ending = '- 4月、7月、11月出现小幅回落，但随后均继续攀升\n- 12月达到全年峰值4.7';
+    expect(midSentenceTruncationFingerprint(`第一版前文\n\n${ending}`))
+      .toBe(midSentenceTruncationFingerprint(`完全不同的第二版前文……\n${ending.replace('\n', '\n\n')}  \n`));
+    expect(midSentenceTruncationFingerprint('x'.repeat(100) + '结尾')).toHaveLength(40);
+  });
+
+  test('断在不同位置的真截断指纹不同', () => {
+    expect(midSentenceTruncationFingerprint('先加数据表'))
+      .not.toBe(midSentenceTruncationFingerprint('先加数据表，再写'));
   });
 });

@@ -7,16 +7,20 @@
  */
 
 import { CanvasLayoutLimits } from '../../../shared/canvas/constants';
-import { validateSvgGeometry } from './canvasGeometryValidator';
+import { countFlowSemanticIssues, validateSvgGeometry } from './canvasGeometryValidator';
 import { fixWidgetArcStroke } from './widgetArcStrokeFix';
+import { AXIS_SCALE_ISSUE_KINDS, isAxisScaleCheckable } from './widgetAxisScale';
 import { fixWidgetBarScale } from './widgetBarScaleFix';
 import { carryOverChartColors, fixWidgetChartColors } from './widgetChartColorFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
-import { fixWidgetDualAxisScale } from './widgetDualAxisFix';
+import { fixWidgetDualAxisScale, fixWidgetLineAxisScale } from './widgetDualAxisFix';
+import { compactWidgetFlowRows } from './widgetFlowRowCompact';
 import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
 import {
   briefRequestsColorChange,
+  checkFlowBriefBudget,
+  countBriefFlowDecisions,
   extractWidgetCode,
   parseWidgetInput,
   resolveWidgetRenderModelChain,
@@ -73,6 +77,12 @@ export type WidgetRenderServiceDeps = {
    * （非流式请求），只能靠超时止损；到点后同模型关思考重试。
    */
   thinkingAttemptTimeoutMs?: number;
+  /**
+   * 这张图是不是结构图（流程 / 架构 / 状态机等要推连线的图）。不传 = 一律不是（行为同前）。
+   * 结构图开思考超时后**不再同模型关思考重画**，改由下一个候选模型开着思考画
+   * （2026-11-26 诊断包 fef1484c：登录图三版都是关思考画的，连线全部连错）。
+   */
+  isStructureChart?: (hint: string) => boolean;
   /** 出图后对 severe 几何问题做一次关思考修复；false 关闭。默认开。 */
   repairSevereGeometry?: boolean;
   repairTimeoutMs?: number;
@@ -264,6 +274,12 @@ export class WidgetRenderService {
       return { action: 'passthrough' };
     }
     if (!parsed.brief) return { action: 'block', reason: 'widget_code 为空，请写绘图说明书后重试。' };
+    // 判定数超预算的流程图先退回主模型精简，不送去出图（见 checkFlowBriefBudget）。
+    const overBudget = checkFlowBriefBudget(request.title, parsed.brief);
+    if (overBudget) {
+      log(`[WidgetRender] blocked: flow brief over decision budget (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}, decisions=${countBriefFlowDecisions(parsed.brief)}).`);
+      return { action: 'block', reason: overBudget };
+    }
 
     const sessionId = session?.sessionId ?? `key:${request.sessionKey}`;
     const dissatisfiedCount = this.tracker.record(sessionId, session?.userMessageId ?? null, parsed);
@@ -288,6 +304,7 @@ export class WidgetRenderService {
     ].filter(Boolean).join('\n');
     const system = this.deps.getSystemPrompt(graphHint);
     const thinking = this.deps.shouldThink?.(graphHint) ?? true;
+    const structureChart = this.deps.isStructureChart?.(graphHint) ?? false;
     const input = buildRenderInput(request.title?.trim() ?? '', parsed.brief, previousCode);
     log(
       `[WidgetRender] session=${sessionId} revision=${parsed.revision}${sameTurnRedraw ? ' sameTurnRedraw=true' : ''} dissatisfied=${parsed.dissatisfied} thinking=${thinking} `
@@ -322,6 +339,10 @@ export class WidgetRenderService {
           // 程序修正文字排版写坏的 style 声明（见 widgetTextNormalize），不再为此重画。
           const normalized = normalizeWidgetText(code);
           code = normalized.code;
+          // 程序收紧流程图两行之间多余的空白（见 widgetFlowRowCompact），换行箭头不再固定 170px。
+          // 须在端点吸附之后：按吸好的端点判断竖线是否贯穿空白带。
+          const rowCompact = compactWidgetFlowRows(code);
+          code = rowCompact.code;
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
@@ -329,6 +350,10 @@ export class WidgetRenderService {
           // 须在改色之前：改色按折线顶点与数据点重合来认折线。
           const dualAxis = fixWidgetDualAxisScale(code);
           code = dualAxis.code;
+          // 单轴折线图同一套算术（2026-11-26 诊断包 72900738 连续 8 天评分：刻度没画够、点按另一套
+          // 比例尺算，模型修一次反而补出写错位置的刻度）：程序重写刻度、重算点位。
+          const lineAxis = fixWidgetLineAxisScale(code);
+          code = lineAxis.code;
           // 程序把折线图数据线改成逐点直线（见 widgetLineStraighten）：须在双轴校正之后（按挪好的
           // 点位连线）、改色之前（改色按折线顶点与数据点重合来认折线，曲线认不出）。
           const straightened = straightenWidgetDataLines(code, allowSmooth);
@@ -359,7 +384,7 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, bar scale fixed ${barScale.fixed}, dual axis fixed ${dualAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, bar scale fixed ${barScale.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
@@ -368,6 +393,13 @@ export class WidgetRenderService {
           failures.push(`${modelRef}: ${message}`);
           log(`[WidgetRender] ${modelRef} failed after ${Date.now() - startedAt}ms: ${message}`);
           if (!(thinkingForAttempt && hitThinkingBudget(error, attemptSignal, signal))) break;
+          // 结构图关思考画出来的连线常常是错的（2026-11-26 诊断包 fef1484c：登录图三版全是关
+          // 思考画的，菱形缺入边、「是」写在菱形里）。不在同模型上关思考重来，交给下一个候选
+          // 模型开着思考画；已经是最后一个候选时，才退而求其次关思考重画，总比不出图好。
+          if (structureChart && modelRef !== chain[chain.length - 1]) {
+            log(`[WidgetRender] ${modelRef} 思考预算耗尽，结构图不关思考重画，换下一个模型。`);
+            break;
+          }
           thinkingForAttempt = false;
           log(`[WidgetRender] ${modelRef} 思考预算耗尽，同模型关思考重试。`);
         }
@@ -441,7 +473,9 @@ export class WidgetRenderService {
       const extracted = extractWidgetCode(reply);
       if (!extracted) throw new Error('repair reply contained no svg/html code');
       const snappedResult = snapWidgetConnectors(extracted);
-      const scaled = fixWidgetDualAxisScale(fixWidgetBarScale(normalizeWidgetText(snappedResult.code).code).code).code;
+      const scaled = fixWidgetLineAxisScale(
+        fixWidgetDualAxisScale(fixWidgetBarScale(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code).code,
+      ).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
       const code = fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code;
       const snapped = snappedResult.snapped;
@@ -453,10 +487,35 @@ export class WidgetRenderService {
       }
       // 2026-11-25：双轴图修复后 severe 10→8 被采用，但 5 处数据仍偏离坐标轴。数据画错比
       // 叠字更严重——修复版只要还有数据偏轴、且偏轴处没有变少，就不采用。
-      const offAxis = (issues: typeof before) => issues
-        .filter(issue => issue.kind === 'data-point-off-axis' || issue.kind === 'data-out-of-axis-range').length;
+      // 计数覆盖整个比例尺校验（含刻度写错位置 / 不等距 / 点跑出绘图区）。
+      const offAxis = (issues: typeof before) => issues.filter(issue => AXIS_SCALE_ISSUE_KINDS.has(issue.kind)).length;
       if (offAxis(afterIssues) > 0 && offAxis(afterIssues) >= offAxis(before)) {
         options.log(`[WidgetRender] repair discarded in ${Date.now() - startedAt}ms: data off axis ${offAxis(before)}->${offAxis(afterIssues)}, 保留原图。`);
+        return null;
+      }
+      // 2026-11-26 诊断包 72900738（连续 8 天评分）：修复版补了一个写错位置的「6.8」刻度，整列
+      // 刻度拟合不成比例尺，比例尺校验整侧跳过 → severe 6→0 被采用，第 8 天的点画在绘图区外。
+      // 修复前有数据 / 坐标轴问题、修复后连比例尺都核对不了：「0 个问题」不算修好。
+      if (offAxis(before) > 0 && !isAxisScaleCheckable(code)) {
+        options.log(`[WidgetRender] repair discarded in ${Date.now() - startedAt}ms: axis scale unverifiable after repair (data off axis ${offAxis(before)}->?), 保留原图。`);
+        return null;
+      }
+      // 同一现场按新判据：修复版 6→3 条，但「刻度写错位置」「点跑出绘图区」是修复新引入的错。
+      // 修复只该消掉问题，引入原图没有的坐标轴类错误就不采用。
+      const introduced = [...new Set(afterIssues
+        .filter(issue => AXIS_SCALE_ISSUE_KINDS.has(issue.kind) && !before.some(prev => prev.kind === issue.kind))
+        .map(issue => issue.kind))];
+      if (introduced.length > 0) {
+        options.log(`[WidgetRender] repair discarded in ${Date.now() - startedAt}ms: repair introduced axis issues ${introduced.join(',')}, 保留原图。`);
+        return null;
+      }
+      // 2026-11-26 诊断包 fef1484c：登录图修复版 severe 13→6、10→4 都被采用，但连线一直是错的
+      // （判定缺入边、「是」写在菱形里）。流程连错比压线严重——修复版只要还有流程语义问题、
+      // 且没有变少，就不采用。
+      const flowBefore = countFlowSemanticIssues(before);
+      const flowAfter = countFlowSemanticIssues(afterIssues);
+      if (flowAfter > 0 && flowAfter >= flowBefore) {
+        options.log(`[WidgetRender] repair discarded in ${Date.now() - startedAt}ms: flow semantics ${flowBefore}->${flowAfter}, 保留原图。`);
         return null;
       }
       return { code, snapped, before: before.length, after };

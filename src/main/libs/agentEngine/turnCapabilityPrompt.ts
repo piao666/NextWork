@@ -10,7 +10,7 @@ import {
 import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import { isMediaGenerationSkillId } from '../../mediaGenerationPolicy';
 import type { SkillOverrideNotice } from './namedSkillArbiter';
-import { WidgetBriefMarker } from './widgetRenderRouting';
+import { MAX_DETAILED_FLOW_DECISIONS, MAX_FLOW_DECISIONS, WidgetBriefMarker } from './widgetRenderRouting';
 
 export const TurnCapability = {
   Office: 'office',
@@ -540,7 +540,7 @@ const INLINE_WIDGET_BRIEF_PROMPT = [
   '## 可视化绘图说明书（`widget_code` 的写法）',
   '',
   '本客户端由专门的出图模型负责把图画出来：**你调 `show_widget` 时，`widget_code` 只写绘图说明书，不写 SVG / HTML 代码**。说明书是给出图模型看的，用户看不到。',
-  `**说明书前两行固定写判断标记**（每次都写，「是」或「否」）：\n\`${WidgetBriefMarker.Revision}: 是/否\` —— 本次是在改上一轮已经画出的那张图（「换成柱状图」「把 B 加进去」「颜色再深点」都算），不是画一张新图；\n\`${WidgetBriefMarker.Dissatisfied}: 是/否\` —— 用户在本轮**明确表达了对上一张图的不满意**（如「不对」「太丑」「看不清」「还是不行」「重画」），只是补充需求、没有表达不满就写「否」；画新图时写「否」。\n只有用户本轮**明确要求的图数超过 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 张**时，第三行再加 \`${WidgetBriefMarker.MoreWidgets}: 是\`；否则不写这一行，超出 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 张的出图会被拦下。`,
+  `**说明书前两行固定写判断标记**（每次都写，「是」或「否」）：\n\`${WidgetBriefMarker.Revision}: 是/否\` —— 本次是在改上一轮已经画出的那张图（「换成柱状图」「把 B 加进去」「颜色再深点」都算），不是画一张新图；\n\`${WidgetBriefMarker.Dissatisfied}: 是/否\` —— 用户在本轮**明确表达了对上一张图的不满意**（如「不对」「太丑」「看不清」「还是不行」「重画」），只是补充需求、没有表达不满就写「否」；画新图时写「否」。\n只有用户本轮**明确要求的图数超过 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 张**时，第三行再加 \`${WidgetBriefMarker.MoreWidgets}: 是\`；否则不写这一行，超出 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 张的出图会被拦下。\n流程图 / 泳道图只有在用户**给了具体步骤或明确要求完整 / 详细流程**时，再加一行 \`${WidgetBriefMarker.DetailedFlow}: 是\`（判定可到 ${MAX_DETAILED_FLOW_DECISIONS} 个）；否则不写，判定超过 ${MAX_FLOW_DECISIONS} 个的说明书会被退回。`,
   // 2026-11-25 简洁度改版（会话 8d5b8fb1 微服务架构）：旧版 ② 要求「全部内容：每条连线（起点 →
   // 终点：标签）」，主模型写出 13 条带标签连线 + 实线 / 虚线区分 + 三处强调，出图模型照画，
   // 连线交叉、标签挤压，几何打回后主模型又往说明书里写坐标。改成「先定问题、只给骨架」。
@@ -665,7 +665,7 @@ const INLINE_WIDGET_DESIGN_PROMPT = [
   + '第一行仍从左往右；**第二行从右往左排**：设第一行占用的最低点为 `B`（节点、出口框里最低的 y），第二行 `cy₂ = B + 92`；第二行第一个节点与第一行末节点**同一个 cx**（正下方），后面的节点依次往左排，间距规则同 ①；第二行的连线是上一节点左边中点 → 下一节点右边中点的水平线，箭头朝左。'
   + '**换行连线**是一根竖线：第一行末节点底边中点 → 第二行首节点顶边中点，不拐弯、不横穿整图。第二行菱形的出口同样排在它正下方一行。'
   + `⑤ **标签**（12px，同下方「标签位置公式」）：主链横线上的「是 / 通过」写 \`x = 线段中点 x\`、\`y = 线y − ${CanvasLabelGeometry.HorizontalLineLabelOffsetPx}\`；向下出口竖线、换行竖线上的标签写 \`x = 线x + ${CanvasLabelGeometry.VerticalLineLabelOffsetPx}\`、竖线中点 y。带标签的那段横线 gap 至少 = 标签宽 + 16。**标签绝不写进任何节点/菱形内部**。**「是/否」只挂在菱形的出边上，不得标在两个结果框之间的连线上**。`
-  + '⑥ **整图高 = 最低元素底边 + 20**（一行带出口约 250，两行约 420），宽 ≤ 680。',
+  + '⑥ **整图高 = 最低元素底边 + 20**（一行带出口约 250；两行时第一行没有出口框约 320、有出口框约 410），宽 ≤ 680。**第二行的 `cy₂` 一律按 ④ 的 `B + 92` 算，不要按整图高倒推**——第一行没有出口框时 `B` 就是第一行节点底边，换行竖线只有约 60px。',
   // 2026-11-25 用户拍板（「下单到支付完成主流程」泳道图 13 节点 viewBox 680×872）：纵向泳道列里
   // 每一步各占一行，三列大半是空格；还出现箭头指向空白、孤立节点。改横向泳道 + 「换泳道不换列」。
   '**泳道图横排版式（泳道图照做）**：**泳道是横向的行，流程从左往右走**。'
@@ -984,6 +984,14 @@ export type WidgetThinkingPolicy = 'default' | 'structure-off';
 
 export function resolveWidgetThinkingPolicy(raw: string | null | undefined): WidgetThinkingPolicy {
   return raw?.trim().toLowerCase() === 'structure-off' ? 'structure-off' : 'default';
+}
+
+/**
+ * 是不是要推连线的结构图：命中流程 / 泳道（二）、架构（三）或状态机（七）章节。
+ * 思考超时后这类图不同模型关思考重画（2026-11-26 诊断包 fef1484c，见 WidgetRenderServiceDeps.isStructureChart）。
+ */
+export function widgetRenderIsStructureChart(hint: string | null | undefined): boolean {
+  return matchVisualizationGuideIds(hint).some(id => id === '二' || id === '三' || id === '七');
 }
 
 /** 按图型裁剪技能全文；不认识图型时只靠常驻规范，不注入无关章节。 */

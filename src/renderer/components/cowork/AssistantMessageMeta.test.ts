@@ -8,7 +8,7 @@ import { expect, test } from 'vitest';
 import type { Model } from '../../store/slices/modelSlice';
 import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import ModelIcon from '../ModelIcon';
-import AssistantMessageMeta from './AssistantMessageMeta';
+import AssistantMessageMeta, { getAssistantMessageCopyContent } from './AssistantMessageMeta';
 
 const modelFixture: Model = {
   id: 'deepseek-v4-pro-0813',
@@ -137,4 +137,15 @@ test('fork action reuses the copy action button appearance', () => {
   expect(actionClasses).toHaveLength(2);
   expect(actionClasses[0]).toBe(actionClasses[1]);
   expect(html).toContain('h-4 w-4');
+});
+
+// 2026-11-26 用户反馈：复制助手消息时带出了 `[embed ref=... /]` 卡片标记原文。
+test('copy content drops canvas embed markers and keeps the surrounding text', () => {
+  const content = '这是组织架构图：\n\n[embed ref="cv_4b98c364d18d4710862d285240ef2d52" title="6层组织架构图" height="640" /]\n\n图里共 6 层。';
+  const copied = getAssistantMessageCopyContent({
+    id: 'message-1', type: 'assistant', content, timestamp: 1,
+  });
+
+  expect(copied).not.toContain('[embed');
+  expect(copied).toBe('这是组织架构图：\n\n图里共 6 层。');
 });
