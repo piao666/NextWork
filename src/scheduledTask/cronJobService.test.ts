@@ -2679,7 +2679,83 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
   // → 不恢复、任务留在 Auto、台账打标 + 「请重新选模型」钩子只响一次。此前行为
   // 是「切 Auto → 成功 → 恢复 → 秒拒 ×N → 再切 Auto」无限循环（现场 15 分钟
   // 转 4 圈）。再成功一次不重复提示（标记去重）。
-  test('恢复受阻：预检判 false → 不恢复、台账打标、钩子一次；再次成功不重复', async () => {
+  // [2026-11-26] 兜底介入的目录预检（口径：以后端 modellist 为准）：任务钉的模型
+  // **确定不在服务端目录**时,Auto 兜底机制整体不介入——不切 Auto(切了只会带来
+  // 长文案 + Auto 轮成功与任务失败并存的三重矛盾)、也不走六连败自动关闭(连败
+  // 原因是模型下架,不是「换模型也救不了」)。现场 2026-11-26 17:51-17:55:介入
+  // → Auto 轮「成功」→「已完成·4s」+「任务执行失败」+ success icon 并存。
+  test('目录预检：3 连败但模型不在服务端目录 → 不切 Auto、不写台账、钩子不响', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const exhausted = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+      onAutoFallbackExhausted: exhausted,
+    });
+
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
+    try {
+      service.startPolling();
+      await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+      setJob({ ...job, state: failureState(3, 2) } as typeof job);
+      service.notifyGatewayReady();
+      // 给 poll 侧的 fire-and-forget 动作留时间,然后确认什么都没发生。
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      expect(cronUpdatePatches).toHaveLength(0);
+      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+      expect(engaged).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+  });
+
+  test('目录预检：6 连败但模型不在服务端目录 → 不六连败自动关闭', async () => {
+    const job = makeFallbackJob();
+    const exhausted = vi.fn();
+    const { service, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackExhausted: exhausted,
+    });
+
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
+    try {
+      service.startPolling();
+      await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+      setJob({ ...job, state: failureState(6, 2) } as typeof job);
+      service.notifyGatewayReady();
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      expect(cronUpdatePatches).toHaveLength(0);
+      expect(exhausted).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+  });
+
+  test('目录预检：手动入口 3 连败且模型不在目录 → 不先切 Auto（runJob 抛「模型不可用」）', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
+    try {
+      setJob({ ...job, state: failureState(3, 2) } as typeof job);
+      await expect(service.runJob('job-af1')).rejects.toThrow('当前任务模型已不可用');
+
+      expect(cronUpdatePatches).toHaveLength(0);
+      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+      expect(engaged).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+    }
+  });
+
+  test('恢复受阻：预检判 false → 写回钉模型、清台账、钩子一次；任务回「失败+报错」正轨', async () => {
     const job = makeFallbackJob();
     const restoreBlocked = vi.fn();
     const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
@@ -2697,7 +2773,7 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
     );
     const patchesAfterEngage = cronUpdatePatches.length;
-    // Auto 轮跑成，但原模型已下架 → 不恢复。
+    // Auto 轮跑成，但原模型已下架 → 写回钉模型（不再留在 Auto 继续跑）。
     setJob({
       ...job,
       payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
@@ -2709,20 +2785,21 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       jobId: 'job-af1',
       originalModel: 'lobsterai-server/qwen3.6-plus',
     });
-    // 没有任何「把原模型写回去」的 patch（恢复被拦）。
-    expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
-      (patch.payload as { model?: string | null } | undefined)?.model
-      === 'lobsterai-server/qwen3.6-plus',
-    )).toBe(false);
-    // 台账还在（显示回填靠它），且已打「提示过一次」标记。
-    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
-      originalModel: 'lobsterai-server/qwen3.6-plus',
-      restoreBlockedNotifiedAtMs: expect.any(Number),
-    });
-    // 再成功一轮（lastRunAtMs 变化触发新跳变）→ 标记去重，不再提示、不恢复。
+    // [2026-11-26 用户拍板] 原模型写回 payload —— 下一轮起跑被目录闸拒，
+    // 任务停在「失败 + 一条红字」，不再执行成「成功」。
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
+        (patch.payload as { model?: string | null } | undefined)?.model
+        === 'lobsterai-server/qwen3.6-plus',
+      )).toBe(true),
+    );
+    // 台账已清（写回成功 = Auto 阶段结束，显示/恢复都以 payload.model 为准）。
+    await vi.waitFor(() =>
+      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull(),
+    );
+    // 再成功一轮 → 台账已空，restore 不触发，钩子仍只响一次。
     setJob({
       ...job,
-      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
       state: successState(4),
     } as typeof job);
     service.notifyGatewayReady();

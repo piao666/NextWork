@@ -2752,6 +2752,26 @@ export class CronJobService {
 
     if (lastStatus !== TaskStatus.Error) return;
 
+    // [2026-11-26] 模型目录预检（口径：以后端 modellist 为准）：任务钉的模型
+    // **确定已不在服务端目录**时，兜底机制整体不介入——
+    //   - 不切 Auto：切了只会把「模型已不可用」变成一串长文案（介入条 + 恢复
+    //     受阻条），且 Auto 轮跑成后与任务失败态并存（「已完成·4s」+「任务执行
+    //     失败」+ success icon 的三重矛盾，现场 2026-11-26 17:51-17:55 实录）；
+    //   - 不走六连败自动关闭：连败原因明确是模型下架，不是「换模型也救不了」，
+    //     关开关只会让用户以为任务被系统停了。
+    // 任务停在 error + 一条「模型已不可用」红字（started 闸落的、按 job 节流），
+    // 用户去任务里改模型即恢复。判不了（null：目录未加载 / 手选专用模型）一律
+    // 走旧行为——这条预检只封「确定不在」的形态。
+    const catalogGateModel = job.payload?.kind === PayloadKind.AgentTurn
+      ? (job.payload.model ?? '').trim()
+      : '';
+    if (
+      catalogGateModel
+      && isServerCatalogModelAvailable(catalogGateModel) === false
+    ) {
+      return;
+    }
+
     if (consecutiveErrors >= CronJobService.AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS) {
       this.disableJobAfterAutoFallbackExhausted(job, consecutiveErrors);
       return;
@@ -2835,6 +2855,9 @@ export class CronJobService {
       if (job.payload?.kind !== PayloadKind.AgentTurn) return;
       const pinnedModel = (job.payload.model ?? '').trim();
       if (!pinnedModel) return;
+      // [2026-11-26] 同 poll 侧的目录预检（见 maybeEngageAutoFallback 内注释）：
+      // 模型确定不在服务端目录 → 手动入口也不切 Auto。判不了走旧行为。
+      if (isServerCatalogModelAvailable(pinnedModel) === false) return;
       const consecutiveErrors = safeFiniteNumber(job.state.consecutiveErrors ?? 0, 0);
       if (consecutiveErrors < CronJobService.AUTO_FALLBACK_ERROR_THRESHOLD) return;
 
@@ -2970,33 +2993,37 @@ export class CronJobService {
   }
 
   /**
-   * [2026-11-24] 恢复受阻（预检判原模型确定不在引擎 allowlist）：不恢复、任务
-   * 留在 Auto 继续跑（产出不断），台账打 restoreBlockedNotifiedAtMs 标记并往
-   * 会话补**一次**「请重新选模型」提示。之后每轮成功都会再撞预检，靠标记去重。
+   * [2026-11-24] 恢复受阻（预检判原模型确定不在引擎 allowlist）。[2026-11-26
+   * 用户拍板改口径] **不再留在 Auto 继续跑**：留在 Auto = 每轮用自动模型跑成
+   * 「成功」，与任务失败态/「模型已不可用」红字同屏打架（现场：Auto 轮「已
+   * 完成 · 37s」完整交付 + 结尾红字 + 重试）。改为**把用户钉的模型写回
+   * payload**——下一轮起跑立刻被目录闸拒（引擎 allowlist 也会拒），任务停在
+   * 「失败 + 一条红字」不再执行；用户重试换了模型即恢复执行（闸读新模型
+   * 放行）。1124 的死循环（切 Auto → 成功 → 恢复 → 秒拒 → 再切 Auto）已由
+   * maybeEngageAutoFallback 的目录预检封死（模型确定不在目录 → 不再切
+   * Auto），写回是安全的。
    *
-   * 出口收敛：用户在表单里重选模型（updateJob 非空 model 清台账，1124 判据）/
-   * 原模型回到 allowlist（下一轮成功走正常恢复，恢复时清台账）——两种都会把
-   * 标记连同台账一起消亡，不存在「永久卡死在提示态」。标记写不进（db 抖动）
-   * 就整条跳过：宁可漏提示也别重复刷屏（下一轮成功会再试一次）。
-   *
-   * 同步（在 poll 尾段被调）、不许抛。
+   * 写回失败（updateJob 抛错）：台账保留且已打 restoreBlockedNotifiedAtMs
+   * 标记——下一轮 Auto 成功会再撞进这里重试写回，标记防重复刷屏。出口：用户
+   * 在表单里重选模型（updateJob 非空 model 清台账）/ 写回成功（清台账）。
+   * 同步（在 poll 尾段被调）、不许抛；写回动作 fire-and-forget。
    */
   private blockAutoFallbackRestore(
     db: import('better-sqlite3').Database,
     jobId: string,
     entry: { originalModel: string; restoreBlockedNotifiedAtMs?: number },
   ): void {
-    if (entry.restoreBlockedNotifiedAtMs) return; // 已提示过：保持 Auto 静默跑。
+    if (entry.restoreBlockedNotifiedAtMs) return; // 已处理过：写回失败时的下一轮静默兜底。
     console.warn(
       `[CronJobService] job ${jobId} succeeded on Auto fallback but the pinned model `
-      + `"${entry.originalModel}" is no longer allowed by the engine → keeping Auto and `
-      + `asking the user to re-pick the model (no restore loop).`,
+      + `"${entry.originalModel}" is no longer available → re-pinning the model and leaving `
+      + `the task in the error state (no Auto reruns, no restore loop).`,
     );
     try {
       markAutoFallbackRestoreBlocked(db, jobId);
     } catch (error) {
       console.warn(
-        `[CronJobService] failed to mark restore-blocked for job ${jobId}; skipping the notice this round.`,
+        `[CronJobService] failed to mark restore-blocked for job ${jobId}; skipping this round.`,
         error,
       );
       return;
@@ -3006,6 +3033,44 @@ export class CronJobService {
     } catch (error) {
       console.warn(`[CronJobService] auto-fallback restore-blocked hook failed:`, jobId, error);
     }
+    if (this.autoFallbackActionsInFlight.has(jobId)) return;
+    this.autoFallbackActionsInFlight.add(jobId);
+    void (async () => {
+      try {
+        // 与 restoreAutoFallbackModel 同款护栏：payload patch 是字段级 merge，
+        // message 必须带当前值（空串会清掉任务提示词）；state.nextRunAtMs 带引擎
+        // 成功结算后的自然槽，不带的话连败退避槽可能让写回后的第一轮立即触发
+        // （1126 现场同族）。
+        const current = await this.getJob(jobId);
+        const message = current?.payload.kind === PayloadKind.AgentTurn
+          ? current.payload.message
+          : '';
+        const naturalNextRunAtMs = current?.state.nextRunAtMs ?? null;
+        await this.updateJob(jobId, {
+          payload: {
+            kind: PayloadKind.AgentTurn,
+            message,
+            model: entry.originalModel,
+          },
+          ...(naturalNextRunAtMs !== null
+            ? { state: { nextRunAtMs: naturalNextRunAtMs } }
+            : {}),
+        });
+        clearAutoFallbackLedger(db, jobId);
+        this.emitFullRefresh();
+        console.log(
+          `[CronJobService] job ${jobId} re-pinned the unavailable model "${entry.originalModel}"; `
+          + 'the next run will be blocked at the catalog gate (error state, no execution).',
+        );
+      } catch (error) {
+        console.warn(
+          `[CronJobService] failed to re-pin the model for job ${jobId}; will retry on the next Auto success.`,
+          error,
+        );
+      } finally {
+        this.autoFallbackActionsInFlight.delete(jobId);
+      }
+    })();
   }
 
   /**

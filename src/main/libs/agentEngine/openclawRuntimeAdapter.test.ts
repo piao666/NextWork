@@ -76,6 +76,7 @@ import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
   buildRuntimeErrorMetadata,
+  buildToolFailureSignature,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
   extractCronRunIdFromSessionKey,
@@ -8070,6 +8071,47 @@ test('cron started: pinned model no longer in the server catalog → notice + st
       message => message.type === 'system'
         && message.content === t('scheduledTasksFormValidationModelUnavailable'),
     )).toBe(true);
+    // [2026-11-26] 按 job 节流：同 job 同模型，下一轮 started 的红字被节流掉
+    // （现场反例：每 5 分钟一轮、8 小时刷了 31 条同文案红字）。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x2',
+        runId: 'run-x2',
+      },
+    });
+    expect(session.messages.filter(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toHaveLength(1);
+    // [2026-11-26 用户拍板「不能执行成功」] 拦下的 run 已登记 closed-run 台账：
+    // 引擎若无视 abort 照跑完，它的交付（chat final 里的 assistant 正文）在
+    // handleChatEvent 入口被当迟到事件丢弃 —— 轮不可能把产出写进会话、结算成
+    // 「成功」。现场反例：37 秒完整交付 + 结尾红字 + 重试并存。
+    adapter.handleGatewayEvent({
+      event: 'chat',
+      payload: {
+        state: 'final',
+        runId: 'run-x',
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        message: {
+          role: 'assistant',
+          content: '今日北京天气：多云转晴，气温 3~14℃（被闸判死的轮不应交付此内容）',
+        },
+      },
+    });
+    expect(session.messages.some(message => message.type === 'assistant')).toBe(false);
     // 拦下后不再把会话推成执行中。
     expect(session.status).not.toBe('running');
     // 停止侧登记（stoppedSessions 挡住后续 agent 事件重建 ActiveTurn）。
@@ -18956,5 +18998,59 @@ describe('resolveLostPreToolSegmentAnchorId', () => {
   test('falls back to the last tool_use when no final body exists yet', () => {
     const missing = '[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" /]';
     expect(resolveLostPreToolSegmentAnchorId(turnMessages.slice(0, -1), missing)).toBe('tool-use-2-inner');
+  });
+});
+
+// 2026-11-26 诊断包 ff852ae0：NewAPI 失败文本里的 request id（无连字符长串）
+// 不在任何 volatile 归一化 pattern 里，同一句服务端报错每次签名都不同，宽轨迹
+// 重复计数每次重置为 1，5 次软 steer 从未触发（日志 `tool-failure` 0 命中），
+// 最终烧满 12 次硬停。用例锁住「剥掉 request id 后同款失败同一签名」。
+describe('buildToolFailureSignature: request-id volatility', () => {
+  test('same NewAPI rejection with different request ids keeps one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053123604674348268d9d6qXMkVv5j)',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('closed-endpoint JSON bodies with different request ids keep one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528658818742e03404164f2bdc6cf7ab386a860e45"}}',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('different failure texts still keep different signatures', () => {
+    const sizeLimit = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const closedEndpoint = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    expect(sizeLimit).not.toBe(closedEndpoint);
+  });
+
+  test('ordinary text without request ids is not blurred by the new pattern', () => {
+    const a = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/a.txt\'');
+    const b = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/b.txt\'');
+    expect(a).not.toBe(b);
   });
 });

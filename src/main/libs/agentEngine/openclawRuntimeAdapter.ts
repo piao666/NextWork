@@ -5186,6 +5186,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    *（引擎排队），按 jobId 一条足够；换模型重跑也只是覆盖。
    */
   private readonly cronRunPinnedModelByJobId = new Map<string, { sessionId: string; model: string }>();
+  /**
+   * [2026-11-26] 「模型已不可用」红字条按 job 节流的台账（jobId → 落过条的
+   * 模型）。同 job 同模型只落一条（下架期间任务照 fire，8 小时 31 条同文案的
+   * 现场反例）；用户改模型（键变）或进程重启（内存台账清空，最多多落一条）
+   * 后可再落。见 writeModelUnavailableBlockedNotice 的注释。
+   */
+  private readonly modelUnavailableNoticeByJob = new Map<string, string>();
   /** [2026-11-25] 见 constructor 里 registerServerCatalogChangeHandler 的注释。 */
   private readonly unregisterServerCatalogChangeHandler: (() => void) | null = null;
   /**
@@ -15207,6 +15214,18 @@ this.logAssistantModelLabel(
         `SessionKey ${sessionKey}.`,
         `Model ${pinnedModel}.`,
       );
+      // [2026-11-26 用户拍板「不能执行成功」] 把这个 runId 登记进 closed-run
+      // 台账：引擎侧若无视 abort 照跑（allowlist 漂移的机器），它的 delta/final
+      // 在 handleChatEvent / agent 事件入口会被当迟到事件丢弃 —— 交付不进会话、
+      // 轮不可能结算成「成功」。不带 allowRetryReopen（被闸判死的轮不认引擎
+      // 的同 runId 重试）。会话状态：settle 走「finished but session no longer
+      // running → leaving the earlier state (error) untouched」。
+      const blockedRunId = isRecord(payload) && typeof payload.runId === 'string'
+        ? payload.runId.trim()
+        : '';
+      if (blockedRunId) {
+        this.rememberRecentlyClosedRunId(blockedRunId, { sessionId, sessionKey });
+      }
       this.writeModelUnavailableBlockedNotice(
         sessionId,
         isRecord(payload) && typeof payload.jobId === 'string' ? payload.jobId : '',
@@ -16576,10 +16595,14 @@ this.logAssistantModelLabel(
   /**
    * [2026-11-24] Auto 兜底**恢复受阻** → 往该任务的会话里补一条「请重新选模型」
    * 提示。触发条件（CronJobService.restoreAutoFallbackModel 的预检）：任务在
-   * Auto 阶段跑成了一轮，但原模型已确定不在引擎 allowlist（模型下架/渠道清退）
-   * —— 恢复只会复活「切 Auto → 成功 → 恢复 → 秒拒」死循环，所以不恢复、任务
-   * 留在 Auto 继续跑。与介入/用尽那两条同构：中性告知（说清「现在靠谁在跑 +
-   * 用户该做什么」），不动会话 status；台账标记保证只响一次。会话按 jobId 找，
+   * Auto 阶段跑成了一轮，但原模型已确定不可用 —— 恢复只会复活「切 Auto →
+   * 成功 → 恢复 → 秒拒」死循环，所以不恢复、任务留在 Auto 继续跑。
+   *
+   * [2026-11-26 用户拍板] 文案收敛：不再落原来那段三句长文案（「已不在可用
+   * 模型列表中，目前由自动选择的模型继续执行…保存后恢复」——用户反馈报错
+   * 就该一句话），与预检/started/目录变更三道闸的红字条共用同一句
+   * 「当前任务模型已不可用，请重新选择」（writeModelUnavailableBlockedNotice，
+   * 含按 job 节流）。不动会话 status；台账标记保证只响一次。会话按 jobId 找，
    * 找不到静默跳过。
    */
   surfaceCronAutoFallbackModelUnavailable(jobId: string, originalModel: string): void {
@@ -16589,38 +16612,13 @@ this.logAssistantModelLabel(
     const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
     if (!sessionId) return;
 
-    this.writeAutoFallbackModelUnavailableNotice(sessionId, normalizedJobId, originalModel);
-  }
-
-  /** 恢复受阻那条的落库（形态同上，理由同源）。 */
-  private writeAutoFallbackModelUnavailableNotice(
-    sessionId: string,
-    cronJobId: string,
-    originalModel: string,
-  ): void {
-    const content = t(CoworkErrorI18nKey.CronAutoFallbackModelUnavailable, {
-      model: originalModel.trim(),
-    });
-    if (this.findAlreadySurfacedError(sessionId, content)) return;
-
-    const noticeMsg = this.store.addMessage(sessionId, {
-      type: 'system',
-      content,
-      metadata: {
-        error: content,
-        errorKey: CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
-        cronJobId,
-      },
-    });
     console.log(
-      '[CronRunStatus] auto model fallback restore blocked (model unavailable), surfacing the notice.',
+      '[CronRunStatus] auto model fallback restore blocked (model unavailable); surfacing the short notice.',
       `Session ${sessionId}.`,
-      `Job ${cronJobId}.`,
+      `Job ${normalizedJobId}.`,
       `Model ${originalModel}.`,
     );
-    this.emit('message', sessionId, noticeMsg);
-    this.emit('error', sessionId, content);
-    this.notifySessionsChanged(sessionId);
+    this.writeModelUnavailableBlockedNotice(sessionId, normalizedJobId, originalModel);
   }
 
   /**
@@ -16628,17 +16626,33 @@ this.logAssistantModelLabel(
    * 不可用，不以 NewAPI 通道行为为准）。两个落条来路共用：
    *   ① CronJobService.runJob 的发起前预检拦截（钩子 onPinnedModelUnavailableRunBlocked，
    *      见 surfaceCronModelUnavailableBlocked）；
-   *   ② cron started 事件的第二道闸（markCronSessionRunning 内直接调用）。
+   *   ② cron started 事件的第二道闸（markCronSessionRunning 内直接调用）；
+   *   ③ 目录变更闸 abortCronRunsForRemovedModels（在飞轮被中途掐断）。
    * 文案与渲染层那条 scheduled-model-unavailable（CoworkPromptInput）完全同句
    * （scheduledTasksFormValidationModelUnavailable），metadata.error 也走
-   * `model not allowed: <ref>` 同一分类——两条来路落的是同族条，展示与错误
-   * 分层口径一致。幂等沿用 findAlreadySurfacedError（同句文案 + 同 turn）。
+   * `model not allowed: <ref>` 同一分类——各来路落的是同族条，展示与错误
+   * 分层口径一致。
+   *
+   * [2026-11-26] 按 job 节流：模型下架期间任务照常 fire（现场 8 小时每 5 分钟
+   * 一轮、刷了 31 条同文案红字——状态没变化，一条就够，任务详情黄横幅也一直在）。
+   * 同 job 同模型只落一条；用户改模型（model 键变）或进程重启后可再落。闸的
+   * 拦截面日志每轮照打，可观测性不受影响。
    */
   private writeModelUnavailableBlockedNotice(
     sessionId: string,
     cronJobId: string,
     model: string,
   ): void {
+    const jobIdKey = cronJobId.trim();
+    const modelKey = model.trim();
+    if (jobIdKey && this.modelUnavailableNoticeByJob.get(jobIdKey) === modelKey) {
+      console.log(
+        '[CronRunStatus] model-unavailable notice already surfaced for this job+model; throttling.',
+        `Job ${jobIdKey}.`,
+        `Model ${modelKey}.`,
+      );
+      return;
+    }
     const content = t('scheduledTasksFormValidationModelUnavailable');
     if (this.findAlreadySurfacedError(sessionId, content)) return;
 
@@ -16646,11 +16660,14 @@ this.logAssistantModelLabel(
       type: 'system',
       content,
       metadata: {
-        error: `model not allowed: ${model.trim()}`,
+        error: `model not allowed: ${modelKey}`,
         isError: true,
-        cronJobId: cronJobId || undefined,
+        cronJobId: jobIdKey || undefined,
       },
     });
+    if (jobIdKey) {
+      this.modelUnavailableNoticeByJob.set(jobIdKey, modelKey);
+    }
     console.log(
       '[CronRunStatus] scheduled task model no longer in the server catalog; surfacing the model-unavailable notice.',
       `Session ${sessionId}.`,
