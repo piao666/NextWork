@@ -720,6 +720,7 @@ export class McpBridgeServer {
       const body = await this.readBody(req, MemoryWrite.MaxTextBytes * 8, 10_000);
       const input = JSON.parse(body) as Partial<MemoryWriteRequest> | null;
       if (!input || typeof input.text !== 'string' || !input.text.trim()
+        || (input.supersedes !== undefined && (typeof input.supersedes !== 'string' || !input.supersedes.trim()))
         || typeof input.agentId !== 'string' || !input.agentId.trim()
         || typeof input.sessionKey !== 'string' || !input.sessionKey.trim()) {
         throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Text and trusted session identity are required.');
@@ -730,7 +731,12 @@ export class McpBridgeServer {
         return;
       }
       dispatching = true;
-      const result = await this.onMemoryWriteCallback({ text: input.text, agentId: input.agentId, sessionKey: input.sessionKey });
+      const result = await this.onMemoryWriteCallback({
+        text: input.text,
+        ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
+        agentId: input.agentId,
+        sessionKey: input.sessionKey,
+      });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
     } catch (error) {

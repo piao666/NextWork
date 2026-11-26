@@ -808,6 +808,12 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
     expect(config.memory.search.remote).toBeUndefined();
     expect(config.agents.defaults.memorySearch).toBeUndefined();
+    const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('## Memory Conflict Handling');
+    expect(agentsMd).toContain('state what the stored memory says');
+    expect(agentsMd).toContain('Answer and act using the verified current answer');
+    expect(agentsMd).toContain('complete current memory text in `supersedes`');
+    expect(agentsMd).toContain('Do not append the correction as a second active fact');
   });
 
   test('configures OpenClaw chat image attachment limit to 30MB', async () => {
@@ -3754,6 +3760,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## PPTX Build Path');
     expect(agentsMd).not.toContain('## Math Formula Formatting');
     expect(agentsMd).not.toContain('## Memory Policy');
+    expect(agentsMd).not.toContain('## Memory Conflict Handling');
     expect(agentsMd).not.toContain('## Skill Creation');
     expect(agentsMd).not.toContain('## Scheduled Tasks');
     expect(agentsMd).not.toContain('dingtalk_list_servers');

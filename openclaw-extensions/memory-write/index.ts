@@ -107,23 +107,33 @@ const plugin = {
       return {
         name: MemoryProtocol.ToolName,
         label: 'Memory Write',
-        description: 'Remember one durable fact only when explicitly requested. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
+        description: 'Remember one durable fact only when explicitly requested. To correct an existing memory, provide its complete current text in supersedes; the old value is removed from active memory and retained only in audit history. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
         parameters: {
           type: 'object',
-          properties: { text: { type: 'string', minLength: 1, maxLength: 16384, description: 'One complete durable fact or preference.' } },
+          properties: {
+            text: { type: 'string', minLength: 1, maxLength: 16384, description: 'One complete durable fact or preference.' },
+            supersedes: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 16384,
+              description: 'For an explicit correction only: the complete current text of the one active memory this fact replaces. Omit for a normal new memory. Never guess or use partial text.',
+            },
+          },
           required: ['text'],
           additionalProperties: false,
         },
         async execute(_id: string, params: unknown, signal?: AbortSignal) {
           try {
             const memoryText = text(record(params).text);
-            if (!canWrite() || !memoryText || Buffer.byteLength(memoryText) > 16_384) throw new Error('Memory writing is disabled or the input is invalid.');
+            const supersedes = text(record(params).supersedes);
+            if (!canWrite() || !memoryText || Buffer.byteLength(memoryText) > 16_384
+              || Buffer.byteLength(supersedes) > 16_384) throw new Error('Memory writing is disabled or the input is invalid.');
             const timeout = AbortSignal.timeout(timeoutMs);
             const response = await fetch(callbackUrl, {
               method: 'POST',
               redirect: 'error',
               headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-              body: JSON.stringify({ text: memoryText, agentId, sessionKey }),
+              body: JSON.stringify({ text: memoryText, ...(supersedes ? { supersedes } : {}), agentId, sessionKey }),
               signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
             });
             const result = record(await response.json());
@@ -131,9 +141,15 @@ const plugin = {
               throw new Error(text(result.error) || 'Memory was not saved.');
             }
             const duplicate = record(result.entry).duplicate === true;
+            const replaced = record(result.entry).replaced === true;
             return {
-              content: [{ type: 'text', text: duplicate ? 'This memory already exists; nothing was changed.' : 'Memory saved.' }],
-              details: { success: true, duplicate, written: !duplicate },
+              content: [{
+                type: 'text',
+                text: replaced
+                  ? 'Memory corrected. The previous value was removed from active memory and retained in audit history.'
+                  : duplicate ? 'This memory already exists; nothing was changed.' : 'Memory saved.',
+              }],
+              details: { success: true, duplicate, replaced, written: !duplicate || replaced },
             };
           } catch (error) {
             return {
