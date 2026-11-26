@@ -532,6 +532,51 @@ test('forbidden spawn result is recorded as error', () => {
   });
 });
 
+// 2026-11-26 三个测试方诊断包（c18c59af/a061a295/f56b5b95）：模型首次
+// sessions_spawn 带会话 cwd → 引擎白名单 forbidden → 省略 cwd 重试成功。
+// 首次那条 0s 假失败行（子代理从未启动）不得进面板：占位行撤掉，重试的
+// 新 toolCallId 照常落 running 占位并 accepted。
+test('forbidden-cwd spawn drops the placeholder row instead of recording an error', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  // 首次 spawn：带 cwd，被引擎白名单拒。
+  tracker.onToolStart('call-spawn-cwd', {
+    agentId: 'main',
+    task: 'develop the game',
+    cwd: '/Users/limengke/NextWork/project/fruit-merge',
+  }, 'parent-1');
+  expect(runStore.getSubagentRun('call-spawn-cwd')?.status).toBe('running');
+
+  tracker.onSpawnResult('call-spawn-cwd', JSON.stringify({
+    status: 'forbidden',
+    error: 'Visible session cwd "/Users/limengke/NextWork/project/fruit-merge" is outside configured agent workspaces and requires operator.admin. Omit cwd to use the target agent workspace, or ask the operator to start the session from a registered project. Do not substitute the synchronous `openclaw agent` CLI for a persistent visible session.',
+  }), {
+    agentId: 'main',
+    task: 'develop the game',
+    cwd: '/Users/limengke/NextWork/project/fruit-merge',
+  });
+
+  // 子代理从未启动：占位行撤掉，不留 error 终态行。
+  expect(runStore.getSubagentRun('call-spawn-cwd')).toBeNull();
+
+  // 模型随即省略 cwd 重试（新 toolCallId）：照常占位 + accepted。
+  tracker.onToolStart('call-spawn-retry', {
+    agentId: 'main',
+    task: 'develop the game',
+  }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-retry', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:dashboard:2c64e796',
+  }), {
+    agentId: 'main',
+    task: 'develop the game',
+  });
+
+  const retryRun = runStore.getSubagentRun('call-spawn-retry');
+  expect(retryRun?.status).toBe('running');
+  expect(retryRun?.sessionKey).toBe('agent:main:dashboard:2c64e796');
+});
+
 // ── 引擎任务账本桥接（2026-11-18 会话 e5ad5292 翻案） ──────────────────────
 // 病根复现口径：引擎把 subagent 任务判成 timed_out 只广播 task 事件 / 写引擎
 // 账本，客户端不消费 → subagent_runs 永远 running，app 重启后被 stale 兜底

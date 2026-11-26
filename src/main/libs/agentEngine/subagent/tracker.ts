@@ -678,6 +678,34 @@ export class SubagentTracker {
     const isError = !isAccepted;
     const status: SubagentChildSessionCandidateParams['status'] = isError ? 'error' : 'running';
 
+    // 2026-11-26 三个测试方诊断包（c18c59af/a061a295/f56b5b95）：模型首次
+    // sessions_spawn 会把会话工作目录填进 cwd，被引擎 agent workspace 白名单拒
+    // （status=forbidden，子会话从未创建）；模型随即省略 cwd 重试同名 spawn 即
+    // 成功。这条 0s 假失败行（session_key 为空）留在面板上就是「子 agent 一执行
+    // 第一次就报错」的观感来源——子代理没启动，谈不上执行失败。窄判据只匹配
+    // 该 cwd 越界文案：撤掉占位行、不入 error 终态；模型重试的新 toolCallId 会
+    // 插新占位行。主会话 tool_result 仍完整显示 forbidden 原因，无信息损失。
+    // 其它 forbidden（如缺 agentId）不走此分支，保持原 error 语义。
+    if (
+      parsed?.status === 'forbidden'
+      && typeof parsed?.error === 'string'
+      && parsed.error.includes('outside configured agent workspaces')
+    ) {
+      console.log(
+        '[SubagentTracker] forbidden-cwd spawn result; dropping placeholder row (model retries without cwd):',
+        toolCallId,
+      );
+      this.deletedSubagentRunIds.add(toolCallId);
+      this.clearSubagentMemory(toolCallId);
+      this.messageStore?.deleteByRunIds([toolCallId]);
+      try {
+        this.store.deleteSubagentRun(toolCallId);
+      } catch (error) {
+        console.warn('[SubagentTracker] failed to drop forbidden-cwd placeholder row:', toolCallId, error);
+      }
+      return;
+    }
+
     // Store session key in memory
     const hadSessionKey = this.subagentSessionKeys.has(toolCallId);
     if (childSessionKey) {

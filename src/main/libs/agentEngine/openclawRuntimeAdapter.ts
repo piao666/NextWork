@@ -11603,6 +11603,12 @@ this.logAssistantModelLabel(
         `Absolute path: ${JSON.stringify(sessionCwd)}`,
         'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
         'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
+        // 2026-11-26 三个测试方诊断包（c18c59af/a061a295/f56b5b95）：模型照上一句
+        // 把会话目录填进 sessions_spawn.cwd，被引擎 agent workspace 白名单拒
+        // （status=forbidden），随后省略 cwd 重试才成功——「子 agent 一执行第一
+        // 次就报错」的观感来源。spawn 是唯一必须例外的工具：子会话工作区由
+        // 引擎管理，交付路径写进 task 文本即可（模型重试成功时正是这么做的）。
+        'Exception: never pass this path (or any cwd) to `sessions_spawn` — child sessions run in the engine-managed agent workspace and a spawn cwd outside it is rejected; state absolute deliverable paths in the spawn task text instead.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
         '- List every user-facing file you produced this turn as a clickable Markdown link in the',
         '  final reply, one file per line, with its absolute path; a directory name, a file count, or',

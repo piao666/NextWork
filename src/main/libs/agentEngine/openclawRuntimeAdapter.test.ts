@@ -4793,6 +4793,10 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain('[Session working directory]');
   expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
+  // 2026-11-26（c18c59af/a061a295/f56b5b95 三诊断包）：会话 cwd 段必须明说
+  // sessions_spawn 不带 cwd，否则模型照「set command cwd」指引把目录填进
+  // spawn.cwd，被引擎 agent workspace 白名单拒。
+  expect(chatSend?.params.message).toContain('never pass this path (or any cwd) to `sessions_spawn`');
   expect(chatSend?.params.message).toContain('clickable Markdown link');
   expect(chatSend?.params.message).toContain('Percent-encode spaces');
   expect(chatSend?.params.message).toContain('a directory name, a file count, or');
