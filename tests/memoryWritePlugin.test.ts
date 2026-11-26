@@ -19,7 +19,7 @@ vi.mock('openclaw/plugin-sdk/agent-scope-runtime', () => ({
   },
 }));
 
-type Tool = { parameters: { properties:Record<string, unknown> }; execute(id: string, params: unknown, signal?: AbortSignal): Promise<{ isError?: boolean; details?: { success: boolean; duplicate: boolean; written: boolean } }> };
+type Tool = { parameters: { properties:Record<string, unknown> }; execute(id: string, params: unknown, signal?: AbortSignal): Promise<{ isError?: boolean; details?: { success: boolean; duplicate: boolean; replaced: boolean; written: boolean } }> };
 type Context = { agentId?: string; sessionKey?: string; workspaceDir?: string };
 type Hook = (event: { toolName: string; params: unknown; derivedPaths?: string[] }, context: Context) => { block: boolean } | undefined;
 const directories: string[] = [];
@@ -53,10 +53,27 @@ function fixture(allowWrite = true) {
 }
 
 describe('memory-write plugin contract', () => {
-  test('uses the same bridge protocol and exposes only text to the model', () => {
+  test('uses the same bridge protocol and exposes explicit supersession to the model', () => {
     const { tool } = fixture();
     for (const field of ['PluginId', 'ToolName', 'BridgePath', 'FileName'] as const) expect(MemoryProtocol[field]).toBe(MemoryWrite[field]);
-    expect(Object.keys(tool!.parameters.properties)).toEqual(['text']);
+    expect(Object.keys(tool!.parameters.properties)).toEqual(['text', 'supersedes']);
+  });
+
+  test('forwards a correction with trusted identity and reports replacement', async () => {
+    const { tool, context } = fixture();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      success: true,
+      entry: { id: 'new', text: 'new value', replaced: true, replacedId: 'old' },
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await tool!.execute('call', { text: 'new value', supersedes: 'old value' });
+    expect(result).toMatchObject({ details: { success: true, replaced: true, written: true } });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      text: 'new value',
+      supersedes: 'old value',
+      agentId: context.agentId,
+      sessionKey: context.sessionKey,
+    });
   });
 
   test('sends trusted identity, rejects redirects and does not retry a denied write', async () => {

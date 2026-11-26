@@ -104,6 +104,61 @@ describe('controlled memory gate', () => {
     expect(fs.existsSync(filePath)).toBe(false);
   });
 
+  test('supersedes an active memory and keeps the old value only in audit history', () => {
+    const { service, directory, filePath } = fixture();
+    service.create({ text: 'The user works in Beijing' });
+    const result = service.writeFromAgent({
+      ...request,
+      text: 'The user works in Shanghai',
+      supersedes: 'The user works in Beijing',
+    });
+    expect(result).toMatchObject({
+      success: true,
+      entry: { text: 'The user works in Shanghai', replaced: true },
+    });
+    const active = fs.readFileSync(filePath, 'utf8');
+    expect(active).toContain('The user works in Shanghai');
+    expect(active).not.toContain('The user works in Beijing');
+    const historyPath = path.join(directory, MemoryWrite.HistoryDirectoryName, 'main.jsonl');
+    const events = fs.readFileSync(historyPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      phase: 'prepared',
+      source: 'agent',
+      superseded: { text: 'The user works in Beijing' },
+      replacement: { text: 'The user works in Shanghai' },
+    });
+    expect(events[1]).toMatchObject({ phase: 'committed', eventId: events[0].eventId });
+  });
+
+  test('fails closed when the exact memory to supersede is unavailable', () => {
+    const { service, directory, filePath } = fixture();
+    service.create({ text: 'The user works in Beijing' });
+    expect(service.writeFromAgent({
+      ...request,
+      text: 'The user works in Shanghai',
+      supersedes: 'works in Beijing',
+    })).toMatchObject({ success: false, code: MemoryErrorCode.Conflict });
+    const active = fs.readFileSync(filePath, 'utf8');
+    expect(active).toContain('The user works in Beijing');
+    expect(active).not.toContain('The user works in Shanghai');
+    expect(fs.existsSync(path.join(directory, MemoryWrite.HistoryDirectoryName, 'main.jsonl'))).toBe(false);
+  });
+
+  test('removes the old memory when its replacement already exists', () => {
+    const { service } = fixture();
+    service.create({ text: 'Preferred language is English' });
+    service.create({ text: 'Preferred language is Chinese' });
+    expect(service.writeFromAgent({
+      ...request,
+      text: 'Preferred language is Chinese',
+      supersedes: 'Preferred language is English',
+    })).toMatchObject({ success: true, entry: { duplicate: true, replaced: true } });
+    const snapshot = service.list({});
+    if (!snapshot.success) throw new Error('Expected snapshot');
+    expect(snapshot.entries.map(entry => entry.text)).toEqual(['Preferred language is Chinese']);
+  });
+
   test('rejects stale edits, deletes and raw replacement without losing concurrent entries', () => {
     const { service } = fixture();
     service.create({ text: 'alpha' });
@@ -131,14 +186,17 @@ describe('controlled memory gate', () => {
     expect(remaining.entries[0].section).toBe('First');
   });
 
-  test('short exact duplicates are rejected during edit', () => {
+  test('editing to an existing value removes the superseded entry', () => {
     const { service } = fixture();
     service.create({ text: 'yes' });
     service.create({ text: 'no' });
     const snapshot = service.list({});
     if (!snapshot.success) throw new Error('Expected snapshot');
-    expect(service.update({ ...snapshot.entries[1], text: 'yes' })).toMatchObject({ success: true, entry: { duplicate: true } });
-    expect(service.stats()).toEqual({ success: true, stats: { total: 2 } });
+    expect(service.update({ ...snapshot.entries[1], text: 'yes' })).toMatchObject({
+      success: true,
+      entry: { duplicate: true, replaced: true },
+    });
+    expect(service.stats()).toEqual({ success: true, stats: { total: 1 } });
   });
 
   test('backup failures do not block reads, queries or permitted writes', () => {

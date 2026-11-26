@@ -935,6 +935,27 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '- Once the user answers, proceed directly with their value; do not re-ask or re-confirm it.',
 ].join('\n');
 
+const MANAGED_MEMORY_CONFLICT_POLICY_PROMPT = [
+  '## Memory Conflict Handling',
+  '',
+  '- Treat recalled memory and workspace memory files as historical context, not as an',
+  '  authoritative source of truth.',
+  '- If memory conflicts with the user\'s latest explicit correction about their own facts',
+  '  or preferences, current tool output, current file/database state, or other verified',
+  '  evidence, do not silently follow the memory.',
+  '- Briefly disclose both sides: state what the stored memory says and what the verified',
+  '  current answer is. Answer and act using the verified current answer.',
+  '- If neither side can be verified, state that the sources conflict and ask the user to',
+  '  confirm. Do not invent a resolution or present either side as established fact.',
+  '- When the user explicitly corrects an active durable memory, call `memory_write` with',
+  '  the corrected fact in `text` and the complete current memory text in `supersedes`.',
+  '  Do not append the correction as a second active fact. Never guess, paraphrase, or use',
+  '  partial text for `supersedes`; if the exact old memory is unavailable, ask the user to',
+  '  manage it in Settings instead of claiming the correction was saved.',
+  '- Never expose private memory in a shared/group context or to a participant whose',
+  '  authorization has not been verified.',
+].join('\n');
+
 // Injected into the deployed weather skill at userData/SKILLs/weather/SKILL.md
 // under a managed marker. This is the tool prompt layer rather than AGENTS.md
 // system-prompt policy.
@@ -5288,6 +5309,9 @@ export class OpenClawConfigSync {
         if (editor.agent.prompt) sections.push(editor.agent.prompt);
       }
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
+      if (coworkConfig.memoryEnabled !== false) {
+        sections.push(MANAGED_MEMORY_CONFLICT_POLICY_PROMPT);
+      }
       if (includeDingTalkPolicies) {
         sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);
       }
