@@ -18,6 +18,7 @@ import {
   getActivityRepeatKey,
   getActivityStepDisplay,
   getCanvasWidgetAliases,
+  getMessageModelLabel,
   getShellCommandDescription,
   getStreamingActivityStatusText,
   getToolActivityDetail,
@@ -1733,4 +1734,17 @@ test('video reply not referencing the artifact path is never swallowed', () => {
     ),
     [VIDEO_REPLY_ARTIFACT],
   )).toBe(false);
+});
+
+// 2026-11-25 线上 1.1.43：「周报草稿」定时任务的后台结果落进会话，消息底部
+// 模型名位置显示字面量「automation-result」——不在模型列表里，是引擎记账标记。
+// 入口（openclawHistory.extractGatewayHistoryEntry）拦的是新回灌的行；已经落库的
+// 旧脏值不会再走回灌，只有展示层能兜住，所以这里直测 getMessageModelLabel。
+test('never renders the automation-result background completion marker as a model name', () => {
+  expect(getMessageModelLabel({ model: 'automation-result' })).toBeNull();
+  // 前两代记账标记同样不许漏。
+  expect(getMessageModelLabel({ model: 'delivery-mirror' })).toBeNull();
+  expect(getMessageModelLabel({ model: 'gateway-injected' })).toBeNull();
+  // 真实模型名照常显示（provider 前缀只留末段）。
+  expect(getMessageModelLabel({ model: 'lobsterai-server/qwen3.6-plus' })).toBe('qwen3.6-plus');
 });

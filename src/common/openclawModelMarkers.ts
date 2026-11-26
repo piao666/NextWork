@@ -5,11 +5,24 @@
  *   - `src/shared/transcript-only-openclaw-assistant.ts` 的
  *     `OPENCLAW_DELIVERY_MIRROR_MODEL = "delivery-mirror"`；
  *   - `src/agents/embedded-agent-subscribe.handlers.messages.stream.ts` 的
- *     `provider === "openclaw" && (model === "delivery-mirror" || model === "gateway-injected")`。
+ *     `provider === "openclaw" && (model === "delivery-mirror" || model === "gateway-injected")`；
+ *   - `src/sessions/background-session-result.ts` 的
+ *     `AUTOMATION_RESULT_MODEL = "automation-result"`。
  *
  * 什么时候会出现这类行：模型这一轮调了 `message` 工具（内置外发工具）把回复投递出去，
  * 引擎会把投递结果回写成一条助手镜像行，`provider="openclaw"`、`model="delivery-mirror"`；
  * `gateway-injected` 是网关注入的行，同一类。
+ *
+ * ⚠️ `automation-result` 与前两个**用途不同，处理方式必须一致但依据不同**：
+ * 它是定时任务后台跑完后，引擎把结果提交进已有会话时写的 `model` 字段
+ * （`commitBackgroundResultToSession`）。引擎注释明确说这是**真实对话产出**，
+ * 故意留在 delivery-mirror 过滤集之外（`background-session-result.ts:20-22`）——
+ * 所以客户端**只能剥掉它的 `model` 字段，绝不能整行丢弃**，否则 cron 结果正文
+ * 会一起消失。所幸本仓两道拦点本来就只拦 model、保留正文，把它加进白名单即可。
+ *
+ * 2026-11-25 线上 1.1.43 报障：定时任务「周报草稿」跑完（19:39），后台结果
+ * 19:40 落进会话，消息底部的模型名位置显示字面量「automation-result」——
+ * 用户原话「底部输出的模型名未在已有模型列表中」。根因就是白名单漏了这一个。
  *
  * ⚠️ 为什么本仓必须自己拦（2026-09-28 用户实机报「这块底下的模型名词呢」）：
  * 引擎自己的 `chat.history` 会藏掉**裸**镜像行，但**保留 message-tool 镜像行**
@@ -33,10 +46,12 @@
 
 export const OPENCLAW_DELIVERY_MIRROR_MODEL = 'delivery-mirror';
 export const OPENCLAW_GATEWAY_INJECTED_MODEL = 'gateway-injected';
+export const OPENCLAW_AUTOMATION_RESULT_MODEL = 'automation-result';
 
 const OPENCLAW_BOOKKEEPING_MODEL_NAMES: ReadonlySet<string> = new Set([
   OPENCLAW_DELIVERY_MIRROR_MODEL,
   OPENCLAW_GATEWAY_INJECTED_MODEL,
+  OPENCLAW_AUTOMATION_RESULT_MODEL,
 ]);
 
 /**

@@ -558,6 +558,25 @@ If nothing to store, reply with NO_REPLY.`)).toBe(true);
       expect(entry?.modelIsBookkeeping).toBe(true);
     });
 
+    // 2026-11-25 线上 1.1.43：「周报草稿」定时任务 19:39 跑完，后台结果 19:40 落进
+    // 会话，底部模型名显示字面量「automation-result」。引擎 background-session-result.ts
+    // 的 AUTOMATION_RESULT_MODEL 是记账标记（不是真实模型），但它与前两代不同 ——
+    // 引擎注释说这是**真实对话产出**，故意不让 replay 过滤，所以正文一个字都不能丢，
+    // 只剥 model 字段。剥掉后留 modelIsBookkeeping，下游 lastAssistantModel 会去
+    // 同轮邻居借真名（借不到就空白，绝不显示伪名）。
+    test('an automation-result background completion keeps its text and reports modelIsBookkeeping', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: '周报草稿\n\n【待补充】优先级最高的3-5项工作安排',
+        model: 'automation-result',
+        usage: { input: 0, output: 0, totalTokens: 0 },
+      });
+
+      expect(entry?.text).toBe('周报草稿\n\n【待补充】优先级最高的3-5项工作安排');
+      expect(entry?.model).toBeUndefined();
+      expect(entry?.modelIsBookkeeping).toBe(true);
+    });
+
     test('a real model name does not set modelIsBookkeeping', () => {
       const entry = extractGatewayHistoryEntry({
         role: 'assistant',
