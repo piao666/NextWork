@@ -23,6 +23,9 @@ describe('memory bridge isolation', () => {
       const response = await post(request);
       expect(await response.json()).toMatchObject({ success: false, code: MemoryErrorCode.Unauthorized });
       expect(handler).toHaveBeenCalledWith(request);
+      const correction = { ...request, text: 'new value', supersedes: 'old value' };
+      await post(correction);
+      expect(handler).toHaveBeenLastCalledWith(correction);
     } finally { await server.stop(); }
   });
 

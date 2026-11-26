@@ -23,6 +23,7 @@ import {
   getToolActivityDetail,
   getToolActivityText,
   getToolDisplayName,
+  type ToolGroupItem,
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
@@ -33,6 +34,7 @@ import {
   isCronThinkingRestatementSegment,
   isDuplicateGeneratedVideoAssistantMessage,
   isHiddenTurnItem,
+  isMediaStatusPoll,
   isScheduledTaskTurn,
   isSupersededAssistantMessage,
   parseCanvasWidgetPayload,
@@ -586,6 +588,136 @@ test('media display model keeps the latest model when a turn generates more than
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'qwen-image-2.0' }),
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
   ])).toBe('wan2.7-image-pro');
+});
+
+// ── 媒体生成工具的品牌全集与 action 语义（2026-11-26 测试机报障） ───────────
+// 现场（诊断包 48a798e4）：nextclaw_video_generate 的 generate + status 两次调用
+// 同显「已完成 视频生成」被相邻重复行合并挂 ×2，用户读成「视频生成了两次」
+// （实际只生成一次，status 是查任务状态的轮询调用）。三处根因一起修：
+// 轮询白名单只认 lobsterai 旧名、步骤行文案不分 action、重复键只看文案。
+
+const createMediaStep = (
+  index: number,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): ActivityChunkEntry & { group: ToolGroupItem } => ({
+  index,
+  group: {
+    type: 'tool_group' as const,
+    toolUse: {
+      id: `media-${index}-use`,
+      type: 'tool_use' as const,
+      content: '',
+      timestamp: index * 2,
+      metadata: { toolName, toolInput },
+    },
+    toolResult: {
+      id: `media-${index}-result`,
+      type: 'tool_result' as const,
+      content: 'ok',
+      timestamp: index * 2 + 1,
+      metadata: {},
+    },
+  },
+  item: {
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id: `media-${index}-use`,
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: index * 2,
+        metadata: { toolName, toolInput },
+      },
+      toolResult: {
+        id: `media-${index}-result`,
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: index * 2 + 1,
+        metadata: {},
+      },
+    },
+  },
+});
+
+test('media steps read by action, not one blanket label per tool', () => {
+  // generate 仍走显示名（「已完成 视频生成」），status/list/cancel 各自语义化。
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'generate', model: 'doubao-seedance-2-0-260128' },
+    'completed',
+  )).toBe('已完成 视频生成');
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'status', taskId: 'task_x71yp13Levkmy3k' },
+    'completed',
+  )).toBe('视频生成状态查询完成');
+  expect(getToolActivityText(
+    'lobsterai_image_generate',
+    { action: 'status', taskId: 'task_img' },
+    'running',
+  )).toBe('正在查询图片生成状态');
+  expect(getToolActivityText(
+    'nextwork_video_generate',
+    { action: 'list' },
+    'completed',
+  )).toBe('可用模型列表查询完成');
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'cancel', taskId: 'task_x71' },
+    'failed',
+  )).toBe('取消生成任务失败');
+});
+
+test('media generate and status steps never fold into a ×N row', () => {
+  // 报障现场复现数据：generate 之后紧跟 status 轮询（引擎契约恰好一次）。
+  const units = buildActivityRenderUnits([
+    createMediaStep(0, 'nextclaw_video_generate', {
+      action: 'generate',
+      model: 'doubao-seedance-2-0-260128',
+      durationSeconds: 4,
+    }),
+    createMediaStep(1, 'nextclaw_video_generate', {
+      action: 'status',
+      taskId: 'task_x71yp13Levkmy3kCGWiNDbfV3C2k8XKX',
+    }),
+  ]);
+
+  expect(units).toHaveLength(2);
+  expect(units.every((unit) => unit.repeated.length === 0)).toBe(true);
+});
+
+test('isMediaStatusPoll recognizes every brand tool name, not just lobsterai', () => {
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'status',
+    taskId: 'task_x71yp13Levkmy3k',
+  }).group)).toBe(true);
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextwork_image_generate', {
+    action: 'status',
+    taskId: 'task_img',
+  }).group)).toBe(true);
+  expect(isMediaStatusPoll(createMediaStep(0, 'lobsterai_image_generate', {
+    action: 'status',
+    taskId: 'task_img_legacy',
+  }).group)).toBe(true);
+  // 非 status action、非媒体工具名、缺 taskId 都不算轮询。
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'generate',
+  }).group)).toBe(false);
+  expect(isMediaStatusPoll(createMediaStep(0, 'web_search', {
+    action: 'status',
+    taskId: 'x',
+  }).group)).toBe(false);
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'status',
+  }).group)).toBe(false);
+});
+
+test('tool_describe reads as a schema-load step, not an internal tool name', () => {
+  expect(getToolDisplayName('tool_describe')).toBe('加载工具参数');
+  expect(getToolActivityText('tool_describe', { id: 'nextclaw_video_generate' }, 'completed'))
+    .toBe('已完成 加载工具参数');
 });
 
 // ── 活动组内的重复步骤聚合 ──────────────────────────────────────────────────

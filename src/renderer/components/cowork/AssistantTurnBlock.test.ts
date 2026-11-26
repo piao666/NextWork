@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import {
@@ -11,6 +11,11 @@ import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
+
+// renderToStaticMarkup 没有 redux Provider；单条目活动组直渲染步骤行后，
+// ToolCallGroup 的 useSelector 会被真正执行到（旧代码组折叠时行不渲染，
+// 侥幸绕过了这一层）。测试场景一律按「非流式」读。
+vi.mock('react-redux', () => ({ useSelector: () => false }));
 
 // 2026-11-11 用户拍板（二次收敛，只看报错是不是最新的）：余额族报错是**历史**时
 //（本用例：不传 suppressedMessageIds = 没被 warning 接管 = 对话已推进）在消息流里
@@ -225,6 +230,107 @@ test('keeps every thinking segment in place instead of merging them into one top
   expect(firstRow).toBeGreaterThan(-1);
   expect(toolRow).toBeGreaterThan(firstRow);
   expect(secondRow).toBeGreaterThan(toolRow);
+});
+
+test('single-step activity group renders the step row directly without a header', () => {
+  // 2026-11-26 测试机报障「思考过程显示顺序不对」：单步骤组也套组头，折叠态组头
+  // 文案抄唯一一条的行文案，点开组头变脸成「调用了 1 个工具」、下面再摆一行同
+  // 文案——同一句上下两层。单条目时组头没有聚合价值，直接渲染步骤行本身。
+  const singleToolItem = () => ({
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id: 'describe-1-use',
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: 2,
+        metadata: { toolName: 'tool_describe', toolUseId: 'call_describe_1', toolInput: { id: 'nextclaw_video_generate' } },
+      },
+      toolResult: {
+        id: 'describe-1-result',
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: 3,
+        metadata: { toolUseId: 'call_describe_1' },
+      },
+    },
+  });
+
+  const turn: ConversationTurn = {
+    id: 'turn-single-step-group',
+    userMessage: null,
+    assistantItems: [
+      singleToolItem(),
+      {
+        type: 'assistant' as const,
+        message: {
+          id: 'final-after-describe',
+          type: 'assistant' as const,
+          content: '视频已生成完成。',
+          timestamp: 4,
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 步骤行直接在场，文案是语义化的「已完成 加载工具参数」。
+  expect(html).toContain('已完成 加载工具参数');
+  // 不再出「调用了 1 个工具」组头，也不再裸吐内部工具名。
+  expect(html).not.toContain('调用了 1 个工具');
+  expect(html).not.toContain('tool_describe');
+});
+
+test('multi-step activity group still folds behind the group header', () => {
+  // read 和 write 属不同活动阶段（analysis / creation），会被拆成两个单条目组；
+  // 要验证「多步组仍有组头」，用同阶段的两条 read（renderToStaticMarkup 不跑
+  // effect，组保持折叠态，页面只见组头语义文案、不见组内步骤行）。
+  const toolItem = (id: string, toolName: string) => ({
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id: `${id}-use`,
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: 2,
+        metadata: { toolName, toolUseId: id },
+      },
+      toolResult: {
+        id: `${id}-result`,
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: 3,
+        metadata: { toolUseId: id },
+      },
+    },
+  });
+
+  const turn: ConversationTurn = {
+    id: 'turn-multi-step-group',
+    userMessage: null,
+    assistantItems: [
+      toolItem('read-1', 'read'),
+      toolItem('read-2', 'read'),
+      {
+        type: 'assistant' as const,
+        message: {
+          id: 'final-after-steps',
+          type: 'assistant' as const,
+          content: '完成。',
+          timestamp: 4,
+        },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 组头在场（折叠态语义文案「查看 …」）；组内步骤行未渲染（折叠），
+  // 与单条目组的直渲染形成对照。
+  expect(html).toContain('查看 相关内容');
 });
 
 test('system message file links resolve against the session working directory', () => {

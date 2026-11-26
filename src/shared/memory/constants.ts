@@ -13,11 +13,19 @@ export const MemoryErrorCode = {
 
 export type MemoryErrorCode = typeof MemoryErrorCode[keyof typeof MemoryErrorCode];
 
+export const MemorySupersessionSource = {
+  Agent: 'agent',
+  Settings: 'settings',
+} as const;
+
+export type MemorySupersessionSource = typeof MemorySupersessionSource[keyof typeof MemorySupersessionSource];
+
 export const MemoryWrite = {
   PluginId: 'memory-write',
   ToolName: 'memory_write',
   BridgePath: '/memory/write',
   FileName: 'MEMORY.md',
+  HistoryDirectoryName: 'memory-history',
   MaxTextBytes: 16_384,
   MaxFileBytes: 4_194_304,
   LockTimeoutMs: 60_000,
@@ -25,13 +33,21 @@ export const MemoryWrite = {
 
 export interface MemoryWriteRequest {
   text: string;
+  supersedes?: string;
   agentId: string;
   sessionKey: string;
 }
 
 export interface MemoryWriteResponse {
   success: boolean;
-  entry?: { id: string; text: string; duplicate?: boolean; matchScore?: number };
+  entry?: {
+    id: string;
+    text: string;
+    duplicate?: boolean;
+    matchScore?: number;
+    replaced?: boolean;
+    replacedId?: string;
+  };
   code?: MemoryErrorCode;
   error?: string;
 }

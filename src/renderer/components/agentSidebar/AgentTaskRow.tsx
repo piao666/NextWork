@@ -380,7 +380,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             </span>
           )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
-            <span className={`sidebar-task-title truncate ${task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'}`}>{displayTitle}</span>
+            <span className={`sidebar-task-title truncate ${isDocked ? 'font-[600]' : task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'}`}>{displayTitle}</span>
             {contextLabel && (
               <span className="flex min-w-0 items-center gap-1 text-[11px] font-[400] leading-4 text-secondary">
                 {contextIcon && (

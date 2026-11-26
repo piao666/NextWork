@@ -357,6 +357,31 @@ export const getToolActivityText = (
       : 'Running';
   let key: string;
 
+  // 媒体生成工具按 action 区分文案（2026-11-26 测试机报障）：generate 与 status
+  // 是两类完全不同的调用，同为「已完成 视频生成」会被相邻重复行合并挂 ×2，
+  // 用户读成「视频生成了两次」——实际只生成一次，status 只是查询任务状态的
+  // 轮询调用（引擎契约要求恰好一次，内部轮询到终态）。generate 走默认分支的
+  // 显示名（「视频生成」）不变。
+  const mediaKind = getMediaToolKind(rawToolName);
+  if (mediaKind) {
+    const rawAction = toolInput ? toolInput.action : undefined;
+    const action = typeof rawAction === 'string' && rawAction.trim()
+      ? rawAction.trim().toLowerCase()
+      : 'generate';
+    if (action === 'status') {
+      return i18nService.t(`coworkActivityMediaStatus${suffix}`)
+        .replace('{media}', () => i18nService.t(
+          mediaKind === 'video' ? 'coworkActivityMediaKindVideo' : 'coworkActivityMediaKindImage',
+        ));
+    }
+    if (action === 'list') {
+      return i18nService.t(`coworkActivityMediaList${suffix}`);
+    }
+    if (action === 'cancel') {
+      return i18nService.t(`coworkActivityMediaCancel${suffix}`);
+    }
+  }
+
   if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
     return getSemanticStepText('view', target, state);
   }
@@ -707,6 +732,10 @@ export const getToolDisplayName = (toolName: string | undefined): string => {
       return 'Subagent';
     case 'sessionsyield':
       return i18nService.t('coworkToolWaitingSubagents');
+    case 'tooldescribe':
+      // 延迟加载工具参数结构的内部调用（第一次调用前先 tool_describe 拿 schema），
+      // 裸吐内部名「已完成tool_describe」对用户是噪音（2026-11-26 测试机报障）。
+      return i18nService.t('coworkToolNameToolDescribe');
     default:
       return toolName;
   }
@@ -2319,8 +2348,11 @@ export const getMediaCompletionDisplayText = (
 export const isMediaStatusPoll = (group: ToolGroupItem): boolean => {
   const toolName = group.toolUse.metadata?.toolName;
   if (!toolName) return false;
-  const normalized = normalizeToolName(toolName);
-  if (normalized !== 'lobsteraivideogenerate' && normalized !== 'lobsteraiimagegenerate') return false;
+  // 媁体工具名按 getMediaToolKind 全集判定（lobsterai / nextclaw / nextwork 三品牌，
+  // 2026-11-26 测试机报障：nextclaw_video_generate 的 status 轮询不被旧白名单
+  // 认识，媒体轮询识别失效，最后作为普通步骤行留在活动组里与 generate 行合并）。
+  const mediaKind = getMediaToolKind(toolName);
+  if (mediaKind !== 'image' && mediaKind !== 'video') return false;
   const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
   return input?.action === 'status' && typeof input?.taskId === 'string';
 };
@@ -2368,9 +2400,8 @@ const getMediaPollCount = (group: ToolGroupItem): number | undefined => {
 
 export const isMediaGenerateRunning = (group: ToolGroupItem): boolean => {
   const toolName = group.toolUse.metadata?.toolName;
-  if (!toolName) return false;
-  const normalized = normalizeToolName(toolName);
-  if (normalized !== 'lobsteraivideogenerate') return false;
+  // 品牌全集判定，与 isMediaStatusPoll 同批（2026-11-26）。
+  if (getMediaToolKind(toolName) !== 'video') return false;
   const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
   const action = input?.action;
   if (action !== 'generate' && action !== undefined) return false;
@@ -3206,7 +3237,8 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
       ? item.group.toolUse.metadata?.toolName
       : null;
   if (typeof mediaToolName === 'string') {
-    const isVideo = normalizeToolName(mediaToolName) === 'lobsteraivideogenerate';
+    // 品牌全集判定，与 isMediaStatusPoll 同批（2026-11-26）。
+    const isVideo = getMediaToolKind(mediaToolName) === 'video';
     return i18nService.t(isVideo ? 'mediaGeneratingVideo' : 'mediaGeneratingImage');
   }
   if (item.type === 'tool_group') {
@@ -3425,7 +3457,7 @@ const WEB_FETCH_TOOL_NAMES = new Set(['webfetch', 'fetch', 'fetchurl', 'fetchpag
 const BROWSER_TOOL_NAMES = new Set(['browser', 'agentbrowser']);
 const MEMORY_TOOL_NAMES = new Set(['memorysearch', 'memoryget']);
 const SUBAGENT_IO_TOOL_NAMES = new Set(['sessionssend', 'sessionsread', 'sessionshistory', 'sessionslist', 'sessionsresume']);
-const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
+const MEDIA_GENERATE_TOOL_NAMES = new Set([...VIDEO_MEDIA_TOOL_NAMES, ...IMAGE_MEDIA_TOOL_NAMES]);
 const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
 const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage']);
 /** 内置 web 搜索，或 MCP 搜索类工具（如 `tavily__tavily_search`）。 */
@@ -3504,7 +3536,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
   }
   if (item.type === 'media_polling_group') {
     return i18nService.t(
-      normalizeToolName(item.group.toolName) === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
+      getMediaToolKind(item.group.toolName) === 'video' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
     );
   }
   if (item.type !== 'tool_group') {
@@ -3516,7 +3548,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
   if (MEDIA_GENERATE_TOOL_NAMES.has(normalized)) {
     return i18nService.t(
       parseMediaStreamingInfo(item.group).taskId
-        ? (normalized === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
+        ? (getMediaToolKind(toolName) === 'video' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
         : 'mediaTaskPreparing',
     );
   }

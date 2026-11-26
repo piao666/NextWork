@@ -2,9 +2,9 @@ import path from 'path';
 
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkIpcChannel } from '../../shared/cowork/constants';
-import { type MemoryEditVersion, MemoryErrorCode, type MemoryFailure, MemoryWrite, type MemoryWriteRequest } from '../../shared/memory/constants';
+import { type MemoryEditVersion, MemoryErrorCode, type MemoryFailure, MemorySupersessionSource, MemoryWrite, type MemoryWriteRequest } from '../../shared/memory/constants';
 import { hashMemoryFileContent, MemoryFileError } from './memoryFileAtomic';
-import { addMemoryEntry, deleteMemoryEntry, parseMemoryMd, readMemoryFileRaw, updateMemoryEntry, writeMemoryFileRaw } from './openclawMemoryFile';
+import { addMemoryEntry, deleteMemoryEntry, parseMemoryMd, readMemoryFileRaw, supersedeMemoryEntry, writeMemoryFileRaw } from './openclawMemoryFile';
 
 export interface MemoryAuthorization {
   agentId: string;
@@ -52,6 +52,17 @@ function textInput(input: Record<string, unknown>): string {
   return input.text;
 }
 
+function supersedesInput(input: Record<string, unknown>): string | undefined {
+  if (input.supersedes === undefined) return undefined;
+  if (typeof input.supersedes !== 'string' || !input.supersedes.trim()) {
+    throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Superseded memory text is invalid.');
+  }
+  if (Buffer.byteLength(input.supersedes, 'utf8') > MemoryWrite.MaxTextBytes) {
+    throw new MemoryFileError(MemoryErrorCode.TooLarge, 'Superseded memory text exceeds the supported size.');
+  }
+  return input.supersedes;
+}
+
 function revisionInput(input: Record<string, unknown>): string {
   if (typeof input.revision !== 'string' || !/^[a-f0-9]{64}$/.test(input.revision)) {
     throw new MemoryFileError(MemoryErrorCode.Conflict, 'Reload memory before editing.');
@@ -74,6 +85,11 @@ export function createMemoryService(dependencies: MemoryServiceDependencies) {
     }
     return path.join(dependencies.getStateDir(), 'workspace-' + agentId, MemoryWrite.FileName);
   };
+  const historyFilePath = (agentId: string) => path.join(
+    dependencies.getStateDir(),
+    MemoryWrite.HistoryDirectoryName,
+    `${agentId}.jsonl`,
+  );
   const snapshot = () => {
     const content = readMemoryFileRaw(filePath());
     const revision = hashMemoryFileContent(content);
@@ -91,7 +107,16 @@ export function createMemoryService(dependencies: MemoryServiceDependencies) {
     update: (input: unknown) => execute(() => {
       const request = record(input);
       const version = entryInput(request);
-      const entry = updateMemoryEntry(filePath(), version.id, textInput(request), version);
+      const entry = supersedeMemoryEntry(
+        filePath(),
+        version,
+        textInput(request),
+        {
+          historyFilePath: historyFilePath(AgentId.Main),
+          agentId: AgentId.Main,
+          source: MemorySupersessionSource.Settings,
+        },
+      );
       if (!entry) throw new MemoryFileError(MemoryErrorCode.NotFound, 'Memory entry no longer exists.');
       return { success: true as const, entry };
     }),
@@ -123,12 +148,35 @@ export function createMemoryService(dependencies: MemoryServiceDependencies) {
         throw new MemoryFileError(MemoryErrorCode.Unauthorized, 'Trusted session identity is required.');
       }
       const text = textInput(request);
-      const authorization = dependencies.authorize({ text, agentId: request.agentId, sessionKey: request.sessionKey });
+      const supersedes = supersedesInput(request);
+      const authorization = dependencies.authorize({
+        text,
+        ...(supersedes ? { supersedes } : {}),
+        agentId: request.agentId,
+        sessionKey: request.sessionKey,
+      });
       if (!authorization || authorization.agentId !== request.agentId || authorization.identityVerified !== true
         || authorization.channelAllowed !== true || authorization.memberAuthorized !== true) {
         throw new MemoryFileError(MemoryErrorCode.Unauthorized, 'Memory write permission could not be verified.');
       }
-      const entry = addMemoryEntry(filePath(authorization.agentId), text);
+      const entry = supersedes
+        ? supersedeMemoryEntry(
+          filePath(authorization.agentId),
+          { text: supersedes },
+          text,
+          {
+            historyFilePath: historyFilePath(authorization.agentId),
+            agentId: authorization.agentId,
+            source: MemorySupersessionSource.Agent,
+          },
+        )
+        : addMemoryEntry(filePath(authorization.agentId), text);
+      if (!entry) {
+        throw new MemoryFileError(
+          MemoryErrorCode.Conflict,
+          'The active memory to correct was not found; reload memory before retrying.',
+        );
+      }
       return { success: true as const, entry };
     }),
   };
