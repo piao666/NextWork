@@ -6,6 +6,7 @@
  */
 import { SILENT_REPLY_TOKEN } from "../../../auto-reply/tokens.js";
 import { getRuntimeConfig } from "../../../config/config.js";
+import type { GatewayContextResolver } from "../../../gateway/server-methods/types.js";
 import { logWarn } from "../../../logger.js";
 import { getSharedGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
 import { isCronSessionKey } from "../../../sessions/session-key-utils.js";
@@ -16,6 +17,7 @@ import {
 import { INTERNAL_MESSAGE_CHANNEL } from "../../../utils/message-channel.js";
 import { buildAnnounceIdempotencyKey } from "../../announce-idempotency.js";
 import { resolveSubagentRequesterAgentId } from "../../subagent-requester-owner.js";
+import { getFencedActiveSubagentGatewayContextResolver } from "../registry/subagent-registry-gateway-context.js";
 import {
   getLatestSubagentRunByChildSessionKey,
   hasDescendantRunAwaitingSettle,
@@ -47,6 +49,29 @@ const REQUESTER_SETTLE_WAKE_MAX_AMBIGUOUS_REPLAYS = 3;
 const REQUESTER_SETTLE_WAKE_MAX_DEFERRALS = 10;
 const REQUESTER_SETTLE_WAKE_RETRY_DELAYS_MS = [30_000, 120_000] as const;
 const activeRequesterSettleWakeBatches = new Set<string>();
+
+/**
+ * Resolves the Gateway context for a detached settle-wake dispatch.
+ *
+ * Entry-bound resolvers capture the spawning turn's admitted request context,
+ * which retires once that turn ends; the wake fires long after, outside any
+ * request scope. Prefer a still-live shared binding, but fall back to the
+ * registry's instance-fenced resolver: a detached wake's routing authority
+ * comes from the live Gateway instance, not from the spawning turns.
+ */
+function composeRequesterSettleWakeGatewayContextResolver(
+  owners: readonly object[],
+): GatewayContextResolver | undefined {
+  const shared = getSharedGatewayContextResolver(owners);
+  const lifecycle = getFencedActiveSubagentGatewayContextResolver();
+  if (!shared) {
+    return lifecycle;
+  }
+  if (!lifecycle) {
+    return shared;
+  }
+  return () => shared() ?? lifecycle();
+}
 
 function buildRequesterSettleWakeMessage(params: {
   findings?: string;
@@ -477,7 +502,7 @@ export async function maybeWakeRequesterAfterAllChildrenSettled(params: {
           attemptIndex === 0 ? wakeKeyBase : `${wakeKeyBase}:retry-${attemptIndex}`,
         ),
         signal: params.signal,
-        resolveGatewayContext: getSharedGatewayContextResolver(settledBatch),
+        resolveGatewayContext: composeRequesterSettleWakeGatewayContextResolver(settledBatch),
       });
     } catch (error) {
       // A transport exception can arrive after gateway admission. Replay the
