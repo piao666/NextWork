@@ -7,6 +7,7 @@ import { parseManagedSessionKey } from './openclawChannelSessionSync';
 
 export function authorizeDesktopMemoryWrite(
   database: Database.Database,
+  _ownerAccountKey: string,
   request: MemoryWriteRequest,
 ): MemoryAuthorization | null {
   const managed = parseManagedSessionKey(request.sessionKey);
