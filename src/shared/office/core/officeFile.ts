@@ -27,16 +27,6 @@ export type OfficeResult<T> = { success: true; value: T } | { success: false; co
  */
 export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
 
-/**
- * 编辑器链（@docx-editor.dev）的拒开阈值（2026-11-23，方案 A 拍板）。
- *
- * 编辑器是「解析整个包 → 全量排版」的同步架构，没有懒加载路径；实测
- * 10MB/29,805 段把渲染进程冻结到会话都切不动（诊断包 2eb16678），2MB
- * 档也会卡数秒。超过此值拒开编辑（TooLarge 提示卡：可预览，预览分块
- * 加载不卡顿），要编辑走系统 Word/WPS。
- */
-export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES = 2 * 1024 * 1024;
-
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {
   readOnly: TReason[];

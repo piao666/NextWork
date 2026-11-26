@@ -1,5 +1,5 @@
 import {
-  OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -44,6 +44,8 @@ export class OfficeExportRefusal extends Error {
 export interface OfficeDocumentOptions {
   autosaveDelayMs: number;
   logTag: string;
+  /** Optional renderer-side safety limit for an editor that cannot load large packages safely. */
+  maxEditorBytes?: number;
 }
 
 /** The file a document belongs to; its bytes live in the editor, not here. */
@@ -130,12 +132,9 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     const bytes = opened.recovery?.bytes ?? opened.bytes;
     const initT0 = performance.now();
     console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
-    // 编辑器大文档闸（方案 A，2026-11-23）：编辑器在渲染主线程同步解析整个
-    // 包，没有懒加载路径。>2MB 拒开编辑（TooLarge 提示卡：可预览，预览分块
-    // 加载不卡顿），要编辑走系统 Word/WPS。预览链自己的 8MB 懒加载阈值在
-    // OFFICE_DOC_RENDER_SAFE_MAX_BYTES，两条阈值有意不同。
-    if (bytes.byteLength > OFFICE_DOC_EDIT_SAFE_MAX_BYTES) {
-      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${OFFICE_DOC_EDIT_SAFE_MAX_BYTES}`);
+    const maxEditorBytes = this.options.maxEditorBytes;
+    if (maxEditorBytes !== undefined && bytes.byteLength > maxEditorBytes) {
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${maxEditorBytes}`);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
       this.opened = undefined;
       this.loading = false;
