@@ -68,6 +68,7 @@ import {
   readLocalServiceProjectDirectoryCandidate as readNodeDeploymentProjectDirectoryCandidate,
   writeLocalServiceProjectDirectory as writeNodeDeploymentProjectDirectory,
 } from '@/services/localServiceProjectDirectoryCache';
+import { refreshOpenOfficeEditor } from '@/services/office/officeFormats';
 import {
   armPublishingSubscriptionRecovery,
   PublishingSubscriptionRecoveryRefreshOutcome,
@@ -4044,6 +4045,12 @@ await handleHtmlShareResult(result);
       return;
     }
     try {
+      // The live Office editor already owns disk-change reconciliation. Re-reading its file into
+      // the artifact store after every autosave causes a redundant panel render and visible flash.
+      if (selectedArtifact.type === ArtifactTypeValue.Document
+        && await refreshOpenOfficeEditor(selectedArtifact.filePath)) {
+        return;
+      }
       if (selectedArtifact.type === ArtifactTypeValue.Html) {
         dispatch(addArtifact({
           sessionId: selectedArtifact.sessionId,

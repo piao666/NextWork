@@ -71,6 +71,7 @@ import {
 } from '../quotaExhaustionEvidence';
 import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
+import { midSentenceTruncationFingerprint } from './coworkTurnRecovery';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
@@ -93,6 +94,7 @@ import {
   OpenClawRuntimeAdapter,
   pickPersistedAssistantSegment,
   resolveFriendlyNoticeKey,
+  resolveLostPreToolSegmentAnchorId,
   resolveMaxConsecutiveToolErrors,
   resolveMaxToolCallsPerTurn,
   resolveOpenClawOutputLimitErrorMessage,
@@ -14153,6 +14155,73 @@ test('a zero-tool turn ending mid-sentence re-drives the turn', async () => {
   }
 });
 
+// 2026-11-26（诊断包 03c3ece8）：半句截断复刻刹车。判据误判一种没见过的合法收尾时，
+// 模型每轮重驱都会逐字复刻同款收尾 —— 上一次半句重驱记下的指纹与本轮相同 ⇒ 停手按
+// 正常完成处理，不再烧预算。首轮重驱必须把指纹带进新 turn，否则刹车永远拉不住。
+test('a mid-sentence re-drive carries the ending fingerprint and an identical ending stops the loop', async () => {
+  vi.useFakeTimers();
+  try {
+    const truncatedText = '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+      + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、报备保护、激励设计、升降级退出机制——这些是 LAP 没有';
+
+    const setup = (runId: string, fingerprint?: string) => {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '参照 LAP 框架，做一份渠道合作伙伴拓展手册', timestamp: 1, metadata: {} },
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      const retryAdapter = adapter as unknown as {
+        runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+        syncFinalAssistantWithHistory(): Promise<void>;
+      };
+      const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+      vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+      const completeSpy = vi.fn();
+      adapter.on('complete', completeSpy);
+      session.status = 'running';
+      const turn = createActiveTurn(session.id, sessionKey, runId);
+      turn.model = 'lobsterai-server/kimi-k3';
+      turn.autoFailover = { prompt: '参照 LAP 框架，做一份渠道合作伙伴拓展手册', options: {}, triedModels: [] };
+      if (fingerprint !== undefined) {
+        turn.midSentenceTruncationFingerprint = fingerprint;
+        turn.turnRetrySameModelAttempts = 1;
+      }
+      adapter.activeTurns.set(session.id, turn);
+      adapter.sessionIdByRunId.set(runId, session.id);
+      adapter.rememberSessionKey(session.id, sessionKey);
+      return { adapter, session, sessionKey, runTurnSpy, completeSpy };
+    };
+
+    // 首轮：判半句截断 → 重驱，指纹随 options 带进新 turn。
+    const first = setup('run-fp-first');
+    first.adapter.handleChatEvent({
+      state: 'final', runId: 'run-fp-first', sessionKey: first.sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(first.runTurnSpy).toHaveBeenCalledOnce();
+    const carried = (first.runTurnSpy.mock.calls[0]?.[2] as { midSentenceTruncationFingerprint?: string })
+      .midSentenceTruncationFingerprint;
+    expect(carried).toBe(midSentenceTruncationFingerprint(truncatedText));
+
+    // 重驱后的轮：收尾逐字相同 ⇒ 刹车，不再重驱，按正常完成收工。
+    const second = setup('run-fp-second', carried);
+    second.adapter.handleChatEvent({
+      state: 'final', runId: 'run-fp-second', sessionKey: second.sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(second.runTurnSpy).not.toHaveBeenCalled();
+    expect(second.completeSpy).toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s）：
 // **有工具轮**（整轮 exec/edit 多跳）同样以半句形态断掉——末跳 102 字符停在
 // 「……+ AI 预审复用现有验收对照。\n\n先加数据表：」，引擎报 isError=false /
@@ -18851,4 +18920,37 @@ test('a turn that called a media generation tool counts as disk-write capable', 
     hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
   };
   expect(internal.hasTurnDiskWriteCapableToolCall('session-1')).toBe(false);
+});
+
+// 2026-11-26（诊断包 27f550c7「登录 / 支付 / 退款三张流程图」）：收尾补回的前段正文带
+// `[embed]` 时，必须插在本轮最终正文之前，而不是最后一个 tool_use 之前 —— 后者让补回段
+// 后面还挂着工具组，渲染层收进「深度思考」折叠块，前两张图都不出。
+describe('resolveLostPreToolSegmentAnchorId', () => {
+  const turnMessages = [
+    { id: 'thinking-1', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'tool-use-1', type: 'tool_use' as const },
+    { id: 'tool-result-1', type: 'tool_result' as const },
+    { id: 'thinking-2', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'tool-use-2', type: 'tool_use' as const },
+    { id: 'tool-use-2-inner', type: 'tool_use' as const },
+    { id: 'tool-result-2-inner', type: 'tool_result' as const },
+    { id: 'tool-result-2', type: 'tool_result' as const },
+    { id: 'thinking-3', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'final', type: 'assistant' as const, metadata: {} },
+  ];
+
+  test('anchors a segment that embeds canvases before the final assistant body', () => {
+    const missing = '## 用户登录流程\n\n讲解。\n\n[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" title="用户登录流程" /]';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages, missing)).toBe('final');
+  });
+
+  test('keeps the legacy anchor (last tool_use) for segments without embeds', () => {
+    const missing = '一、背景\n\n二、现状\n\n三、问题';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages, missing)).toBe('tool-use-2-inner');
+  });
+
+  test('falls back to the last tool_use when no final body exists yet', () => {
+    const missing = '[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" /]';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages.slice(0, -1), missing)).toBe('tool-use-2-inner');
+  });
 });

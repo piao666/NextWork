@@ -30,6 +30,7 @@ import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometr
  *  10. 不带箭头的连线留了悬空线头（2026-11-25 分层架构总线停在空白处 / 多伸出一截）
  *  11. 箭头指向空白、孤立节点（2026-11-25「下单到支付」泳道图：箭头停在泳道中间、「超时未付」无连线）
  *  12. 连线大面积漏画、箭头短到看不见（2026-11-25 会话 7ece4db7 退款图：8 个节点只画了 2 根箭头）
+ *  13. 判定菱形缺入边 / 缺出边、「是 / 否」没挂在菱形出边上（2026-11-26 诊断包 fef1484c 登录图）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -79,6 +80,8 @@ export interface CanvasGeometryIssue {
     | 'connector-too-short'
     | 'connector-self-loop'
     | 'node-isolated'
+    | 'decision-branch-missing'
+    | 'branch-label-misplaced'
     | 'connector-through-node'
     | 'node-overlap'
     | 'node-outside-container'
@@ -99,6 +102,22 @@ export interface CanvasGeometryReport {
   documentPath: string;
   issues: CanvasGeometryIssue[];
 }
+
+/**
+ * 流程语义类问题：连线连错 / 漏画、判定缺分支、「是 / 否」挂错（2026-11-26 诊断包 fef1484c）。
+ * 与「离得太近」「压线」不同，这类错误让图**读出来的流程是错的**。比较两版图的好坏时不能只看
+ * severe 总数：现场修复版 severe 13→6 被采用，但连线一直是错的。
+ */
+export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']> = new Set<CanvasGeometryIssue['kind']>([
+  'decision-branch-missing',
+  'branch-label-misplaced',
+  'node-isolated',
+  'connector-endpoint-dangling',
+  'connector-self-loop',
+]);
+
+export const countFlowSemanticIssues = (issues: readonly CanvasGeometryIssue[]): number =>
+  issues.filter(issue => FLOW_SEMANTIC_ISSUE_KINDS.has(issue.kind)).length;
 
 const SVG_TEXT_RE = /<text\b([^>]*)>([^<]*)<\/text>/gi;
 const SVG_RECT_RE = /<rect\b([^>]*)\/?>/gi;
@@ -1128,6 +1147,133 @@ const distanceToSegment = (
   return Math.hypot(cx - px, cy - py);
 };
 
+/** 判定出边标签：两个字以内的是 / 否 / 通过 / 不通过 / 成功 / 失败 / Y / N（可带「（重试）」这类括注）。 */
+const BRANCH_LABEL_RE = /^(?:是|否|通过|不通过|成功|失败|正确|错误|Y|N|Yes|No)(?:[（(][^）)]{0,6}[）)])?$/i;
+/** 分支标签离它所标注出边的最大距离：按标签公式放（线旁 16 / 线上 20）再留余量。 */
+const BRANCH_LABEL_MAX_DISTANCE_PX = 36;
+/** 连线端点落在菱形边上 / 外接框附近这么多以内，算连到这个菱形。 */
+const DECISION_ATTACH_PAD_PX = 4;
+
+/**
+ * 判定菱形与「是 / 否」标签的语义检查（2026-11-26 诊断包 fef1484c 登录流程图）。
+ *
+ * 现场：思考超时后关思考重画，几何上只剩 4 处小问题，语义却全乱了 ——
+ *   - 「验证密码」与「密码正确？」之间没有线，菱形「密码正确？」**没有入边**；
+ *   - 「首次登录？」画成了矩形，「账号正常？」的「是」出边箭头停在空白处；
+ *   - 两个「是」写在菱形顶尖**内部**（不挂在任何出边上），另一个「是」贴着菱形的**入边**。
+ * 原有检查只看重叠，这些全部放行，自动修复还按「severe 变少」把它们当成改进收下。
+ *
+ * 只查结构图：至少 2 条带箭头连线、至少 1 个菱形；数据图整图跳过。
+ *   1. 每个菱形至少 1 条入边、2 条出边（缺任一判 severe，`decision-branch-missing`）；
+ *   2. 每个「是 / 否」类标签必须靠近某个菱形的**出边**（离出边 ≤ 36px），且不在任何菱形内部、
+ *      也不是更靠近一条入边（`branch-label-misplaced`，severe）。
+ * 两条都只在图里画了菱形时才查：没有菱形的图（如状态机的「成功 / 失败」转移）不受影响。
+ */
+const findDecisionBranchIssues = (svg: string): CanvasGeometryIssue[] => {
+  if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
+  const body = stripDefinitions(svg);
+  if (/<(?:g|rect|line|path|polyline|polygon|circle)\b[^>]*\btransform\s*=/i.test(body)) return [];
+  const connectors = parseArrowConnectors(body);
+  if (connectors.length < 2) return [];
+  const diamonds = parseShapes(body)
+    .filter((shape): shape is Extract<Shape, { kind: 'polygon' }> => shape.kind === 'polygon' && isDiamond(shape.points))
+    .filter(shape => {
+      const xs = shape.points.map(([px]) => px);
+      const ys = shape.points.map(([, py]) => py);
+      return Math.max(...xs) - Math.min(...xs) >= LAYOUT_NODE_MIN_W && Math.max(...ys) - Math.min(...ys) >= LAYOUT_NODE_MIN_H;
+    });
+  if (diamonds.length === 0) return [];
+
+  const touches = ([px, py]: [number, number], diamond: Extract<Shape, { kind: 'polygon' }>): boolean => {
+    if (pointInPolygon(px, py, diamond.points)) return true;
+    const [bx, by] = closestOnShapeBoundary(px, py, diamond);
+    return Math.hypot(bx - px, by - py) <= DECISION_ATTACH_PAD_PX;
+  };
+  const texts = parseTextElements(body);
+  const diamondName = (diamond: Extract<Shape, { kind: 'polygon' }>): string => texts
+    .find(text => pointInPolygon(text.x, text.y, diamond.points) && !BRANCH_LABEL_RE.test(text.content))?.content ?? '';
+  const describeDiamond = (diamond: Extract<Shape, { kind: 'polygon' }>): string => {
+    const name = diamondName(diamond);
+    return name ? `判定「${name}」` : `判定菱形 (${diamond.points.map(([x, y]) => `${x},${y}`).join(' ')})`;
+  };
+
+  const issues: CanvasGeometryIssue[] = [];
+  const outEdges: Array<Array<[number, number]>> = [];
+  const inEdges: Array<Array<[number, number]>> = [];
+
+  // 1. 菱形的入边 / 出边是否画全
+  for (const diamond of diamonds) {
+    const incoming = connectors.filter(points => touches(points[points.length - 1], diamond) && !touches(points[0], diamond));
+    const outgoing = connectors.filter(points => touches(points[0], diamond) && !touches(points[points.length - 1], diamond));
+    inEdges.push(...incoming);
+    outEdges.push(...outgoing);
+    const name = describeDiamond(diamond);
+    if (incoming.length === 0) {
+      issues.push({
+        kind: 'decision-branch-missing',
+        severe: true,
+        description: `${name}没有入边：前一步没有箭头连到它，看起来这个判定凭空出现。`
+          + '请从上一步节点的边画一根带箭头的线，终点落在菱形的顶点上。',
+      });
+    }
+    if (outgoing.length < 2) {
+      issues.push({
+        kind: 'decision-branch-missing',
+        severe: true,
+        description: `${name}只有 ${outgoing.length} 条出边：判定必须同时画出「是」「否」两条出边，`
+          + '各自连到对应的下一步节点（从菱形左右或上下顶点引出），并在每条出边旁标「是 / 否」。',
+      });
+    }
+  }
+
+  // 2. 「是 / 否」标签必须挂在菱形出边旁。距离按标签**外框**算，不按中心：竖线标签按公式
+  //    放在线右 16px、左对齐，「否（重试）」这种长标签的中心离线 40px 以上，但外框贴着线。
+  const distanceToPolyline = (box: Bbox, points: Array<[number, number]>): number => {
+    const corners: Array<[number, number]> = [
+      [box.x, box.y], [box.x + box.w, box.y], [box.x, box.y + box.h], [box.x + box.w, box.y + box.h],
+    ];
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i + 1 < points.length; i += 1) {
+      const [a, b] = [points[i], points[i + 1]];
+      if (segmentIntersectsRect(a[0], a[1], b[0], b[1], box)) return 0;
+      for (const corner of corners) best = Math.min(best, distanceToSegment(corner[0], corner[1], a, b));
+      for (const [px, py] of [a, b]) {
+        const dx = Math.max(box.x - px, 0, px - (box.x + box.w));
+        const dy = Math.max(box.y - py, 0, py - (box.y + box.h));
+        best = Math.min(best, Math.hypot(dx, dy));
+      }
+    }
+    return best;
+  };
+  for (const text of texts) {
+    if (!BRANCH_LABEL_RE.test(text.content.trim())) continue;
+    const cx = text.bbox.x + text.bbox.w / 2;
+    const cy = text.bbox.y + text.bbox.h / 2;
+    const insideDiamond = diamonds.find(diamond => pointInPolygon(cx, cy, diamond.points));
+    if (insideDiamond) {
+      issues.push({
+        kind: 'branch-label-misplaced',
+        severe: true,
+        description: `分支标签「${text.content}」写在${describeDiamond(insideDiamond)}的菱形内部，没有挂在任何出边上，读不出是哪条分支。`
+          + `请把它移到对应出边旁：竖线标签 x = 线x + ${LABEL_OFFSET_FROM_VERTICAL_LINE_PX}、横线标签 y = 线y − ${LABEL_OFFSET_FROM_HORIZONTAL_LINE_PX}。`,
+      });
+      continue;
+    }
+    const nearestOut = Math.min(...outEdges.map(points => distanceToPolyline(text.bbox, points)), Number.POSITIVE_INFINITY);
+    const nearestIn = Math.min(...inEdges.map(points => distanceToPolyline(text.bbox, points)), Number.POSITIVE_INFINITY);
+    if (nearestOut <= BRANCH_LABEL_MAX_DISTANCE_PX && nearestOut <= nearestIn) continue;
+    issues.push({
+      kind: 'branch-label-misplaced',
+      severe: true,
+      description: nearestIn < nearestOut && nearestIn <= BRANCH_LABEL_MAX_DISTANCE_PX
+        ? `分支标签「${text.content}」贴着的是判定菱形的入边，看起来在标注进入判定的那根线。请把它移到菱形对应出边旁。`
+        : `分支标签「${text.content}」(x=${formatCoord(text.x)} y=${formatCoord(text.y)}) 附近没有任何判定菱形的出边，不知道在标哪条分支。`
+          + '「是 / 否」只能写在菱形出边旁；这条出边如果漏画了，先把它画出来。',
+    });
+  }
+  return issues;
+};
+
 /**
  * 不带箭头的连线留了悬空线头（2026-11-25 电商交易整体架构现场）。
  *
@@ -1498,7 +1644,11 @@ const TEXT_OVERLAP_SHRINK_PX = 1;
  * 点（4 个标签上移 23px，浮到相邻点旁边）。点标签之间叠字时改给公式坐标。
  */
 type DataLabelHints = Map<number, string>;
-const findTextTextOverlaps = (texts: SvgTextElement[], dataLabelHints: DataLabelHints = new Map()): CanvasGeometryIssue[] => {
+const findTextTextOverlaps = (
+  texts: SvgTextElement[],
+  dataLabelHints: DataLabelHints = new Map(),
+  isDataChart = false,
+): CanvasGeometryIssue[] => {
   const issues: CanvasGeometryIssue[] = [];
   const shrink = (b: Bbox): Bbox => ({
     x: b.x + TEXT_OVERLAP_SHRINK_PX,
@@ -1525,11 +1675,16 @@ const findTextTextOverlaps = (texts: SvgTextElement[], dataLabelHints: DataLabel
         continue;
       }
       // 修正坐标：把后写的那段（组合图里通常是后画的折线标签）整体上移到前一段上方。
+      // 「组合图标签避让」只对数据图有意义（2026-11-26 诊断包 fef1484c：流程图节点名叠字也收到
+      // 「只给折线系列写常驻标签」，被带进了说明书）；结构图改成「拉开节点」。
       const shiftUp = Math.ceil(b.bbox.y + b.bbox.h - a.bbox.y + CanvasDataLabelGeometry.TextClearancePx);
+      const overlapPrefix = `文字「${a.content}」(bbox x=${a.bbox.x.toFixed(0)} y=${a.bbox.y.toFixed(0)} w=${a.bbox.w.toFixed(0)}) 与文字「${b.content}」(bbox x=${b.bbox.x.toFixed(0)} y=${b.bbox.y.toFixed(0)} w=${b.bbox.w.toFixed(0)}) 互相重叠。`;
       issues.push({
         kind: 'text-text-overlap',
         severe: true,
-        description: `文字「${a.content}」(bbox x=${a.bbox.x.toFixed(0)} y=${a.bbox.y.toFixed(0)} w=${a.bbox.w.toFixed(0)}) 与文字「${b.content}」(bbox x=${b.bbox.x.toFixed(0)} y=${b.bbox.y.toFixed(0)} w=${b.bbox.w.toFixed(0)}) 互相重叠。可把「${b.content}」改到 y=${Math.round(b.y - shiftUp)}（上移 ${shiftUp}px），或按「组合图标签避让」规则：只给折线系列写常驻标签（按数据点标签公式），柱顶标签省掉（仅最大值 / 末根且距同列折线点 ≥28px 时可保留），柱值交给悬浮提示。`,
+        description: isDataChart
+          ? `${overlapPrefix}可把「${b.content}」改到 y=${Math.round(b.y - shiftUp)}（上移 ${shiftUp}px），或按「组合图标签避让」规则：只给折线系列写常驻标签（按数据点标签公式），柱顶标签省掉（仅最大值 / 末根且距同列折线点 ≥28px 时可保留），柱值交给悬浮提示。`
+          : `${overlapPrefix}两段文字属于不同节点时，说明这两个节点叠在一起或挨得太近：请把节点拉开（相邻节点间距 ≥ 40px），每段文字只留在自己的节点框里；同一节点的两行文字则上下错开（行距 ≥ 18px）。`,
       });
     }
   }
@@ -1836,13 +1991,15 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
     }
   }
   const dataLabels = analyzeDataPointLabels(svg, texts);
-  issues.push(...findTextTextOverlaps(texts, dataLabels.hints));
+  const isDataChart = /<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg);
+  issues.push(...findTextTextOverlaps(texts, dataLabels.hints, isDataChart));
   issues.push(...dataLabels.issues);
   issues.push(...findDataLineThroughText(svg, texts));
   issues.push(...findConnectorEndpointIssues(svg));
   issues.push(...findDanglingConnectorIssues(svg));
   issues.push(...findLayoutIssues(svg));
   issues.push(...findFlowConnectivityIssues(svg));
+  issues.push(...findDecisionBranchIssues(svg));
   issues.push(...findPieGeometryIssues(svg));
   issues.push(...findAxisScaleIssues(svg));
   // 放最前：反馈只列前 8 条，整图级问题不能被几十条局部问题挤掉。
@@ -1898,6 +2055,8 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'connector-too-short': '连线短到看不见（两端节点挤在一起）',
   'connector-self-loop': '箭头起点终点都在同一个节点里（判定节点看不出出边）',
   'node-isolated': '有节点没有任何连线（孤立节点 / 连线漏画）',
+  'decision-branch-missing': '判定节点缺入边或缺「是 / 否」出边',
+  'branch-label-misplaced': '「是 / 否」标签没有挂在判定的出边上',
   'connector-through-node': '连线从无关节点中间穿过',
   'node-overlap': '节点互相重叠',
   'node-outside-container': '节点伸出所在分组框',
@@ -1907,6 +2066,9 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'pie-segment-mismatch': '饼图扇区与占比不符',
   'data-point-off-axis': '数据点 / 柱子与坐标轴刻度不符',
   'data-out-of-axis-range': '数据超出坐标轴范围',
+  'axis-tick-misplaced': 'y 轴有刻度位置与数值不成比例',
+  'axis-ticks-uneven': 'y 轴刻度间距不等',
+  'data-outside-plot': '数据点 / 柱子跑出绘图区',
 };
 
 /** 节点较多时建议拆图的阈值（几何问题条数）。 */

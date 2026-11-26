@@ -4,7 +4,7 @@ import { CanvasChartPalette,canvasMixColor } from '../../../shared/canvas/consta
 import { validateSvgGeometry } from './canvasGeometryValidator';
 import { findAxisScaleIssues } from './widgetAxisScale';
 import { fixWidgetChartColors } from './widgetChartColorFix';
-import { fixWidgetDualAxisScale } from './widgetDualAxisFix';
+import { fixWidgetDualAxisScale, fixWidgetLineAxisScale } from './widgetDualAxisFix';
 
 /**
  * 2026-11-25 现场「1-4月客单价与订单量双轴图」两版原样（只去掉 title / desc / defs）。
@@ -261,5 +261,99 @@ describe('fixWidgetChartColors 柱线组合图（2026-11-25 cv_2e92：柱与折�
     expect(paintOf(code, /<rect[^>]*data-series="线上"[^>]*>/, 'fill')).toBe('var(--accent-fill)');
     expect(paintOf(code, /<rect[^>]*data-series="线下"[^>]*>/, 'fill')).toBe('var(--ok)');
     expect(paintOf(code, /<circle[^>]*data-series="增速"[^>]*>/, 'fill')).toBe('var(--warn)');
+  });
+});
+
+/**
+ * 2026-11-26 诊断包 72900738「连续 8 天评分」两版原样（只保留网格、坐标轴、刻度、折线、点与标签）。
+ * 评分 6.0…6.7。cv_407：刻度 5.8–6.6、点按 5.9–6.7 算；cv_938（模型修复版）：点按刻度算，
+ * 第 8 天 cy=2.3 跑出绘图区，补了一个写在 y=24 的「6.8」。
+ */
+const SCORE_GRID = `<g style="stroke:var(--border);stroke-width:0.5;stroke-dasharray:4">
+    <line x1="60" y1="340" x2="640" y2="340"/>
+    <line x1="60" y1="265" x2="640" y2="265"/>
+    <line x1="60" y1="190" x2="640" y2="190"/>
+    <line x1="60" y1="115" x2="640" y2="115"/>
+    <line x1="60" y1="40" x2="640" y2="40"/>
+  </g>
+  <g style="stroke:var(--muted);stroke-width:1">
+    <line x1="60" y1="40" x2="60" y2="340"/>
+    <line x1="60" y1="340" x2="640" y2="340"/>
+  </g>
+  <text transform="rotate(-90 20 190)" x="20" y="190" text-anchor="middle" style="fill:var(--muted);font-size:12px">评分</text>`;
+const SCORE_X = [96, 174, 252, 330, 408, 486, 564];
+const scoreChart = (ticks: string, ys: number[], lastX: number, lastLabelY: number) => {
+  const xs = [...SCORE_X, lastX];
+  const values = ['6.0', '6.1', '6.2', '6.3', '6.4', '6.5', '6.6', '6.7'];
+  return `<svg data-chart="line" data-plot="60 40 640 340" width="100%" viewBox="0 0 680 400">
+  ${SCORE_GRID}
+  <g style="fill:var(--muted);font-size:12px" text-anchor="end">${ticks}</g>
+  <path d="M${xs.map((x, i) => `${x},${ys[i]}`).join(' L')}" style="fill:none;stroke:var(--accent-fill);stroke-width:1.5"/>
+  <g style="fill:var(--accent-fill)">
+${xs.map((x, i) => `    <circle cx="${x}" cy="${ys[i]}" r="${i === 7 ? 4 : 3}" data-x="第${i + 1}天" data-y="${values[i]}"/>`).join('\n')}
+  </g>
+  <g style="fill:var(--text-strong);font-size:12px">
+${xs.slice(0, 7).map((x, i) => `    <text x="${x - 6}" y="${ys[i] - 8}" text-anchor="end">${values[i]}</text>`).join('\n')}
+    <text x="${lastX}" y="${lastLabelY}" text-anchor="middle" style="font-weight:500">6.7</text>
+  </g>
+</svg>`;
+};
+const TICKS_58_66 = ['5.8', '6.0', '6.2', '6.4', '6.6'].map((v, i) => `<text x="52" y="${344 - i * 75}">${v}</text>`).join('');
+const CV_407 = scoreChart(TICKS_58_66, [302.5, 265, 227.5, 190, 152.5, 115, 77.5, 58.75], 604, 48.75);
+const CV_938 = scoreChart(`${TICKS_58_66}<text x="52" y="24">6.8</text>`, [264.8, 227.3, 189.8, 152.3, 114.8, 77.3, 39.8, 2.3], 638, 20);
+
+describe('fixWidgetLineAxisScale（单轴折线图，诊断包 72900738）', () => {
+  const cyOf = (code: string, day: number) => Number(new RegExp(`cy="([0-9.]+)" r="[0-9]" data-x="第${day}天"`).exec(code)?.[1]);
+  const tickTexts = (code: string) => [...code.matchAll(/<text x="52" y="([\d.]+)">([^<]+)<\/text>/g)].map(m => [Number(m[1]), m[2]]);
+
+  for (const [name, svg] of [['cv_407 首版：刻度没画够、点整体错一档', CV_407], ['cv_938 修复版：补错位置的 6.8、末点出绘图区', CV_938]] as const) {
+    test(`${name} → 刻度 6.0–6.8 等距、点按比例尺、比例尺校验与几何校验零 severe`, () => {
+      expect(findAxisScaleIssues(svg).length).toBeGreaterThan(0);
+      const { code, fixed } = fixWidgetLineAxisScale(svg);
+      expect(fixed).toBeGreaterThan(0);
+      // 网格线位置不动，5 档刻度改写为 6.0 / 6.2 / … / 6.8，多余的刻度删掉。
+      expect(tickTexts(code)).toEqual([[344, '6.0'], [269, '6.2'], [194, '6.4'], [119, '6.6'], [44, '6.8']]);
+      // 0.2 = 75px：6.0 在底线 340，6.7 在 77.5。
+      expect(cyOf(code, 1)).toBe(340);
+      expect(cyOf(code, 8)).toBe(77.5);
+      for (let day = 1; day <= 8; day += 1) expect(cyOf(code, day)).toBeCloseTo(340 - (day - 1) * 37.5, 1);
+      // 折线顶点、点旁标签跟随。
+      expect(code).toMatch(/<path d="M96,340 L174,302\.5 [^"]*,77\.5"/);
+      expect(code).toContain('<text x="90" y="332" text-anchor="end">6.0</text>');
+      expect(findAxisScaleIssues(code)).toEqual([]);
+      expect(validateSvgGeometry(code).filter(issue => issue.severe)).toEqual([]);
+    });
+  }
+
+  test('比例尺本来就对的折线图（会话里的活跃用户图形态）：不动', () => {
+    const ticks = ['5.8', '6.0', '6.2', '6.4', '6.6', '6.8'].map((v, i) => `<text x="52" y="${344 - i * 60}">${v}</text>`).join('');
+    const svg = scoreChart(ticks, [6.0, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7].map(v => 339.8 - (v - 5.8) * 300), 638, 40)
+      .replace(/<line x1="60" y1="(265|190|115)"[^>]*\/>/g, '');
+    expect(findAxisScaleIssues(svg)).toEqual([]);
+    expect(fixWidgetLineAxisScale(svg)).toEqual({ code: svg, fixed: 0 });
+  });
+
+  test('柱状图、双轴图、带 translate 的分组、没写 data-chart="line"：不动（归别的修正）', () => {
+    expect(fixWidgetLineAxisScale(CV_407.replace('data-chart="line"', 'data-chart="bar"')).fixed).toBe(0);
+    expect(fixWidgetLineAxisScale(CV_407.replace('data-y="6.0"', 'data-y="6.0" data-axis="right"')).fixed).toBe(0);
+    expect(fixWidgetLineAxisScale(CV_407.replace('<g style="fill:var(--accent-fill)">', '<g transform="translate(0 4)">')).fixed).toBe(0);
+    expect(fixWidgetLineAxisScale(CV_407.replace(' data-chart="line"', '')).fixed).toBe(0);
+  });
+
+  test('没有网格线（档位无从确定）：不动，交给校验与模型修复', () => {
+    const svg = CV_407.replace(/<line x1="60" y1="(265|190|115)"[^>]*\/>/g, '').replace(/<line x1="60" y1="(340|40)" x2="640"[^>]*\/>/g, '');
+    expect(fixWidgetLineAxisScale(svg).fixed).toBe(0);
+  });
+
+  test('整数数据不出小数刻度：100…166 万 → 整数步长', () => {
+    const values = [100, 108, 115, 112, 126, 130, 128, 140, 145, 150, 158, 166];
+    const ticks = ['80', '95', '110', '125', '140'].map((v, i) => `<text x="52" y="${344 - i * 75}">${v}</text>`).join('');
+    const svg = `<svg data-chart="line" data-plot="60 40 640 340" viewBox="0 0 680 400">${SCORE_GRID}${ticks}`
+      + values.map((v, i) => `<circle cx="${86 + i * 50}" cy="${339.8 - (v - 80) * 5}" r="3" data-x="${i + 1}月" data-y="${v}万"/>`).join('')
+      + '</svg>';
+    const { code, fixed } = fixWidgetLineAxisScale(svg);
+    expect(fixed).toBeGreaterThan(0);
+    expect(tickTexts(code).every(([, v]) => /^\d+$/.test(String(v)))).toBe(true);
+    expect(findAxisScaleIssues(code)).toEqual([]);
   });
 });

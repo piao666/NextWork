@@ -38,6 +38,7 @@ import {
 } from '../renderers/docxPagination';
 import { extractSnapshotStyles, preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './markdownPreprocess';
 import { fixPptxData } from './pptxFix';
+import { getPptxPresentationSlideOrder, reorderPptxPreviewSlides } from './pptxSlideOrder';
 
 export interface DocumentSnapshotResult {
   html: string;
@@ -899,6 +900,7 @@ async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<Docume
 
     const pptxPreview = await import('pptx-preview');
     const fixedData = await fixPptxData(data);
+    const presentationSlideOrder = await getPptxPresentationSlideOrder(fixedData).catch(() => []);
 
     iframeDoc.open();
     iframeDoc.write(PPTX_SNAPSHOT_IFRAME_SHELL);
@@ -912,6 +914,11 @@ async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<Docume
 
     const mainPreviewer = pptxPreview.init(mainRoot, { width: 600, mode: 'list' });
     await mainPreviewer.preview(fixedData);
+    reorderPptxPreviewSlides(
+      mainRoot,
+      mainPreviewer.pptx.slides.map(slide => String(slide.name)),
+      presentationSlideOrder,
+    );
 
     // Replace canvases (charts / rendered text) with inline images.
     const canvases = Array.from(mainRoot.querySelectorAll<HTMLCanvasElement>('canvas'));

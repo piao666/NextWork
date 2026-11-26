@@ -27,6 +27,8 @@ export const WidgetBriefMarker = {
   Dissatisfied: '用户明确不满',
   /** 可选行：用户本轮明确要求的图数超过每轮上限时写「是」，本轮不再按上限拦截。 */
   MoreWidgets: '用户要求多图',
+  /** 可选行：用户给了具体步骤或要求完整 / 详细流程时写「是」，判定上限从 3 放宽到 4。 */
+  DetailedFlow: '用户要求完整流程',
 } as const;
 
 export type ParsedWidgetInput =
@@ -236,4 +238,41 @@ export const extractWidgetCode = (reply: string): string | null => {
   }
   if (looksLikeWidgetCode(candidate) && /<\/[a-z]+>\s*$/i.test(candidate)) return candidate;
   return null;
+};
+
+/**
+ * 流程图说明书的判定数预算（2026-11-26 诊断包 fef1484c）。
+ *
+ * 常驻提示词规定常识流程「判定菱形 ≤ 3」、用户给了具体步骤 / 要求完整时 ≤ 4。现场用户只说了
+ * 「分别画登录流程图和退款流程图」，主模型照样写了 4 个判定的登录图：出图模型开思考三次都在
+ * 150 秒超时、关思考重画后连线全部连错。退款图 3 个判定，开思考 58 秒画对。预算只靠提示词守
+ * 不住，这里在出图前数一遍。
+ *
+ * 判定按「问句 → 是/否」数（说明书骨架的固定写法：`格式正确？→ 是/否`），同一个问句只算一次。
+ * 只查流程图 / 泳道图；数不出判定时不拦。说明书写了 `用户要求完整流程: 是` 时上限放宽到 4。
+ */
+export const MAX_FLOW_DECISIONS = 3;
+export const MAX_DETAILED_FLOW_DECISIONS = 4;
+
+const FLOW_BRIEF_RE = /流程图|泳道|flowchart/i;
+const DECISION_QUESTION_RE = /([^\s→\-·•:：、，,（）()]{1,20}[？?])\s*(?:→|->)\s*(?:是|否|Y|N)\s*[/／|]\s*(?:是|否|Y|N)/gi;
+
+export const countBriefFlowDecisions = (brief: string): number => {
+  const questions = new Set<string>();
+  for (const match of brief.matchAll(DECISION_QUESTION_RE)) questions.add(match[1].replace(/[？?]$/, ''));
+  return questions.size;
+};
+
+/** 超预算时返回给主模型的退回理由；不超或不是流程图返回 null。 */
+export const checkFlowBriefBudget = (title: string | undefined, brief: string): string | null => {
+  if (!FLOW_BRIEF_RE.test(`${title ?? ''}\n${brief}`)) return null;
+  const detailed = readMarker(brief, WidgetBriefMarker.DetailedFlow) === true;
+  const limit = detailed ? MAX_DETAILED_FLOW_DECISIONS : MAX_FLOW_DECISIONS;
+  const decisions = countBriefFlowDecisions(brief);
+  if (decisions <= limit) return null;
+  return `这张流程图的说明书写了 ${decisions} 个判定，超过上限 ${limit} 个`
+    + `（常识流程 ≤ ${MAX_FLOW_DECISIONS} 个；用户给了具体步骤或要求完整流程时 ≤ ${MAX_DETAILED_FLOW_DECISIONS} 个，`
+    + `说明书加一行 \`${WidgetBriefMarker.DetailedFlow}: 是\`）。判定太多时出图模型推不完连线，画出来的「是 / 否」会挂错。`
+    + '请精简后重新调用 show_widget：只保留主干上最关键的判定，次要分支写进讲解正文；确实都需要时按阶段拆成两张图。'
+    + '这次退回不是用户反馈，不要向用户提起。';
 };

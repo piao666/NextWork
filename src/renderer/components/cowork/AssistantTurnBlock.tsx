@@ -1062,6 +1062,41 @@ const AssistantTurnBlock: React.FC<{
    * 找不到前置思考（模型没吐 thinking 就直接写导语再调工具）就把它自己渲染成一个
    * 同款的「深度思考」折叠块，仍然可折叠，不再常显。
    */
+  /** 本轮所有 show_widget 的真实卡片，embed 的 ref 要映射回这里。 */
+  const canvasSources = useMemo(() => {
+    const sources: CanvasWidgetSource[] = [];
+    for (const item of consolidatedItems) {
+      if (item.type !== 'tool_group' || !item.group.toolResult) continue;
+      const payload = parseCanvasWidgetPayload(item.group.toolResult);
+      if (!payload) continue;
+      sources.push({
+        payload,
+        aliases: getCanvasWidgetAliases(item.group.toolUse.metadata?.toolInput),
+      });
+    }
+    return sources;
+  }, [consolidatedItems]);
+  /**
+   * 正文里用 `[embed]` 引用了真实卡片的消息 id（2026-11-26，诊断包 27f550c7）。
+   *
+   * 这类消息即使后面还跟着工具组，也是**正文**而不是「工具调用前的过渡正文」：
+   * `[embed]` 只能在 show_widget 返回后写，带着它说明这段是讲解 + 配图。原先按
+   * hasToolGroupAfter 一律收进「深度思考」折叠块，ThinkingBlock 不解析 embed，
+   * 而这些图又因「已被正文引用」不走工具结果路径出卡 —— 三张流程图只剩一张。
+   */
+  const canvasEmbedAnchorMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of renderItems) {
+      if (item.type !== 'assistant' || item.message.metadata?.isThinking) continue;
+      const content = item.message.content ?? '';
+      if (!content.toLowerCase().includes('[embed')) continue;
+      const anchorsCanvas = splitAssistantContentByCanvasEmbeds(content).some((segment) => (
+        segment.kind === 'canvas' && resolveCanvasEmbedPayload(segment.payload, canvasSources) !== null
+      ));
+      if (anchorsCanvas) ids.add(item.message.id);
+    }
+    return ids;
+  }, [renderItems, canvasSources]);
   const preambleThinkingMerge = useMemo(() => {
     const appendedByThinkingId = new Map<string, string[]>();
     const mergedAwayMessageIds = new Set<string>();
@@ -1069,6 +1104,11 @@ const AssistantTurnBlock: React.FC<{
     renderItems.forEach((item, index) => {
       if (item.type === 'assistant' && item.message.metadata?.isThinking) {
         lastThinking = item.message;
+        return;
+      }
+      if (item.type === 'assistant' && canvasEmbedAnchorMessageIds.has(item.message.id)) {
+        // 引用了卡片的正文不是过渡正文，不并入思考块（见 canvasEmbedAnchorMessageIds）。
+        lastThinking = null;
         return;
       }
       if (item.type !== 'assistant') {
@@ -1096,7 +1136,7 @@ const AssistantTurnBlock: React.FC<{
       lastThinking = null;
     });
     return { appendedByThinkingId, mergedAwayMessageIds };
-  }, [renderItems]);
+  }, [renderItems, canvasEmbedAnchorMessageIds]);
   const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
   // 一次 show_widget 可能同时留下「原始 tool_result」和「tool_call 代理包装」两条消息，
   // 解析出来其实是同一个 Canvas 文档。按 viewId/url 只保留第一次出现的位置，让卡片
@@ -1106,20 +1146,6 @@ const AssistantTurnBlock: React.FC<{
    * 正文里指定，tool_result 那条路径就不能再出一张（否则同一张图会出现两次，
    * 且其中一张固定堆在整轮最上面）。
    */
-  /** 本轮所有 show_widget 的真实卡片，embed 的 ref 要映射回这里。 */
-  const canvasSources = useMemo(() => {
-    const sources: CanvasWidgetSource[] = [];
-    for (const item of consolidatedItems) {
-      if (item.type !== 'tool_group' || !item.group.toolResult) continue;
-      const payload = parseCanvasWidgetPayload(item.group.toolResult);
-      if (!payload) continue;
-      sources.push({
-        payload,
-        aliases: getCanvasWidgetAliases(item.group.toolUse.metadata?.toolInput),
-      });
-    }
-    return sources;
-  }, [consolidatedItems]);
   /**
    * 2026-11-12 实测：同一张图被模型 embed 两次（先用自起的 name 当 ref，拿到结果后
    * 又用 view.id 写一次），渲染出一张 404 + 一张正常的。这里把每个 embed 先映射到
@@ -1717,34 +1743,37 @@ const AssistantTurnBlock: React.FC<{
         return null;
       }
 
+      // 后面还有工具组的正文默认是「工具调用前的过渡正文」；但引用了卡片的正文是讲解 +
+      // 配图，照常按正文渲染（见 canvasEmbedAnchorMessageIds，2026-11-26）。
+      const isPreToolPreamble = hasToolGroupAfter
+        && !canvasEmbedAnchorMessageIds.has(item.message.id);
+
       return (
-        item.message.metadata?.isCommentary || hasToolGroupAfter ? (
-          hasToolGroupAfter ? (
-            // 工具调用前的过渡正文：已并入紧邻思考块的那条不再单独渲染；没有前置
-            // 思考的，自己也收成一个同款「深度思考」折叠块（2026-11-19 用户拍板，
-            // 口径与判据见 preambleThinkingMerge 的注释）。
-            preambleThinkingMerge.mergedAwayMessageIds.has(item.message.id) ? null : (
-              <ThinkingBlock
-                key={item.message.id}
-                message={{
-                  ...item.message,
-                  metadata: { ...item.message.metadata, isThinking: true },
-                }}
-                mapDisplayText={mapDisplayText}
-                externalTranslation={resolveMessageTranslation(item.message.id)}
-                externalShowTranslation={showTranslation}
-              />
-            )
-          ) : (
-            <CommentaryBlock
+        isPreToolPreamble ? (
+          // 工具调用前的过渡正文：已并入紧邻思考块的那条不再单独渲染；没有前置
+          // 思考的，自己也收成一个同款「深度思考」折叠块（2026-11-19 用户拍板，
+          // 口径与判据见 preambleThinkingMerge 的注释）。
+          preambleThinkingMerge.mergedAwayMessageIds.has(item.message.id) ? null : (
+            <ThinkingBlock
               key={item.message.id}
-              message={item.message}
+              message={{
+                ...item.message,
+                metadata: { ...item.message.metadata, isThinking: true },
+              }}
               mapDisplayText={mapDisplayText}
-              displayOverride={resolveMessageTranslation(item.message.id)}
-              resolveLocalFilePath={resolveLocalFilePath}
-              renderCanvasEmbed={renderCanvasEmbed}
+              externalTranslation={resolveMessageTranslation(item.message.id)}
+              externalShowTranslation={showTranslation}
             />
           )
+        ) : item.message.metadata?.isCommentary ? (
+          <CommentaryBlock
+            key={item.message.id}
+            message={item.message}
+            mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
+            resolveLocalFilePath={resolveLocalFilePath}
+            renderCanvasEmbed={renderCanvasEmbed}
+          />
         ) : (
           <AssistantMessageItem
             key={item.message.id}

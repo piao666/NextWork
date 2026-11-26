@@ -5,8 +5,10 @@ import { Provider } from 'react-redux';
 import { expect, test, vi } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
+import { CoworkSessionStatusValue } from '../../types/cowork';
 import AgentTreeNode from './AgentTreeNode';
-import type { AgentSidebarAgentNode } from './types';
+import { AgentSidebarIndicator } from './constants';
+import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
 
 test.each([[false, false], [false, true], [true, false], [true, true]])('employee selected=%s expanded=%s keeps hover-only appearance without covering tasks', (isSelected, isExpanded) => {
   const agent: AgentSidebarAgentNode = {
@@ -77,4 +79,49 @@ test.each([[false, false], [false, true], [true, false], [true, true]])('employe
   if (isExpanded) {
     expect(html).toContain('flex-col gap-0 pt-0');
   }
+});
+
+
+test('selecting an older task preserves its position instead of moving it above pinned or newer tasks', () => {
+  const tasks: AgentSidebarTaskNode[] = [
+    { id: 'newer', pinned: false, updatedAt: 300 },
+    { id: 'older', pinned: false, updatedAt: 200 },
+    { id: 'pinned', pinned: true, updatedAt: 100 },
+  ].map((task) => ({
+    ...task,
+    agentId: 'test-agent',
+    title: task.id,
+    createdAt: 100,
+    isScheduledTask: false,
+    status: CoworkSessionStatusValue.Completed,
+    indicator: AgentSidebarIndicator.None,
+    isSelected: false,
+  }));
+  const store = configureStore({ reducer: () => ({ agent: { currentAgentId: 'test-agent' } }) });
+  const onAction = vi.fn();
+  const onAsyncAction = vi.fn(async () => {});
+  const renderOrder = (selectedId: string) => {
+    const agent: AgentSidebarAgentNode = {
+      id: 'test-agent', name: 'Test agent', icon: '', enabled: true, pinned: false,
+      isExpanded: true, isTaskListExpanded: true, canExpandTasks: false,
+      canCollapseTasks: false, isLoadingTasks: false, hasLoadError: false,
+      tasks: tasks.map((task) => ({ ...task, isSelected: task.id === selectedId })),
+    };
+    const html = renderToStaticMarkup(React.createElement(Provider, {
+      store,
+      children: React.createElement(AgentTreeNode, {
+        agent, isSelected: true, isBatchMode: false, batchAgentId: null, selectedKeys: new Set<string>(),
+        onToggleExpanded: onAction, onCreateTask: onAction, onDeleteAgent: onAsyncAction,
+        onToggleAgentPin: onAsyncAction, onRetryLoadTasks: onAction, onLoadMoreTasks: onAction,
+        onCollapseTasks: onAction, onSelectTask: onAction, onDeleteTask: onAsyncAction,
+        onShareTask: onAsyncAction, onToggleTaskPin: onAsyncAction, onRenameTask: onAsyncAction,
+        onToggleSelection: onAction, onEnterBatchMode: onAction,
+      }),
+    }));
+    expect(html).toContain('data-agent-task-group="test-agent"');
+    return [...html.matchAll(/data-agent-task-id="([^"]+)"/g)].map((match) => match[1]);
+  };
+  expect(renderOrder('')).toEqual(['pinned', 'newer', 'older']);
+  expect(renderOrder('older')).toEqual(renderOrder(''));
+  expect(renderOrder('newer')).toEqual(renderOrder(''));
 });

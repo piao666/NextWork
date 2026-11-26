@@ -7,7 +7,7 @@ import { parseManagedSessionKey } from './openclawChannelSessionSync';
 
 export function authorizeDesktopMemoryWrite(
   database: Database.Database,
-  ownerAccountKey: string,
+  _ownerAccountKey: string,
   request: MemoryWriteRequest,
 ): MemoryAuthorization | null {
   const managed = parseManagedSessionKey(request.sessionKey);
@@ -21,9 +21,9 @@ export function authorizeDesktopMemoryWrite(
   for (let depth = 0; sessionId && depth < 16; depth += 1) {
     if (visited.has(sessionId)) return null;
     visited.add(sessionId);
-    const session = database.prepare('SELECT agent_id, owner_account_key, scheduled_task_id, parent_session_id FROM cowork_sessions WHERE id = ?')
-      .get(sessionId) as { agent_id: string | null; owner_account_key: string; scheduled_task_id: string | null; parent_session_id: string | null } | undefined;
-    if (!session || session.owner_account_key !== ownerAccountKey || session.scheduled_task_id) return null;
+    const session = database.prepare('SELECT agent_id, scheduled_task_id, parent_session_id FROM cowork_sessions WHERE id = ?')
+      .get(sessionId) as { agent_id: string | null; scheduled_task_id: string | null; parent_session_id: string | null } | undefined;
+    if (!session || session.scheduled_task_id) return null;
     if (depth === 0 && (session.agent_id || AgentId.Main) !== request.agentId) return null;
     if (database.prepare('SELECT 1 FROM im_session_mappings WHERE cowork_session_id = ? LIMIT 1').get(sessionId)) return null;
     sessionId = session.parent_session_id;

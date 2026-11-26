@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import { validateSvgGeometry } from './canvasGeometryValidator';
-import { findAxisScaleIssues } from './widgetAxisScale';
+import { findAxisScaleIssues, isAxisScaleCheckable } from './widgetAxisScale';
 
 /**
  * 2026-11-25 现场「1-4月客单价与订单量双轴图」：右轴 90…70 五档（4 个区间），左轴只写
@@ -141,5 +141,79 @@ describe('findAxisScaleIssues', () => {
     expect(issues[0].description).toContain('2.5–4.5');
     // 刻度画到 5.0 就不报。
     expect(findAxisScaleIssues(rate(['2.5', '3.0', '3.5', '4.0', '4.5', '5.0'], yOf, values))).toEqual([]);
+  });
+
+  /**
+   * 2026-11-26 诊断包 72900738（连续 8 天评分 6.0…6.7）。首版 cv_407：刻度 5.8–6.6（每 0.2 = 75px），
+   * 点按 5.9–6.7 算；修复版 cv_938：点改按刻度算，第 8 天 6.7 落到 cy=2.3（绘图区顶 40 之上），
+   * 再补一个「6.8」刻度写在 y=24（按比例应在 y≈-35）。旧逻辑整列拟合失败、整侧跳过 → 0 issue。
+   */
+  describe('连续 8 天评分（诊断包 72900738）', () => {
+    const SCORES = [6.0, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7];
+    const scoreSvg = (ticks: Array<[number, string]>, cy: (v: number) => number) =>
+      '<svg viewBox="0 0 680 400" data-chart="line" data-plot="60 40 640 340">'
+      + '<g style="fill:var(--muted);font-size:12px" text-anchor="end">'
+      + ticks.map(([y, v]) => `<text x="52" y="${y}">${v}</text>`).join('')
+      + '</g>'
+      + SCORES.map((v, i) => `<circle cx="${96 + i * 78}" cy="${cy(v)}" r="3" data-x="第${i + 1}天" data-y="${v.toFixed(1)}"/>`).join('')
+      + '</svg>';
+    const BASE_TICKS: Array<[number, string]> = [[344, '5.8'], [269, '6.0'], [194, '6.2'], [119, '6.4'], [44, '6.6']];
+    /** 按 5.8–6.6 刻度的真实比例尺（字形中心 = y − 4.2）。 */
+    const onScale = (v: number) => Math.round((339.8 - (v - 5.8) * 375) * 10) / 10;
+
+    test('修复版 cv_938：补错位置的 6.8 刻度 → 报刻度写错、超出范围、点跑出绘图区', () => {
+      const svg = scoreSvg([...BASE_TICKS, [24, '6.8']], onScale);
+      const issues = findAxisScaleIssues(svg);
+      const kinds = issues.map(issue => issue.kind);
+      expect(kinds).toContain('axis-tick-misplaced');
+      expect(kinds).toContain('data-out-of-axis-range');
+      expect(kinds).toContain('data-outside-plot');
+      expect(issues.every(issue => issue.severe)).toBe(true);
+      const tick = issues.find(issue => issue.kind === 'axis-tick-misplaced');
+      expect(tick?.description).toContain('「6.8」写在 y=24');
+      expect(tick?.description).toContain('绘图区之外');
+      expect(issues.find(issue => issue.kind === 'data-outside-plot')?.description).toContain('「第8天」');
+      expect(isAxisScaleCheckable(svg)).toBe(true);
+    });
+
+    test('首版 cv_407：要重选刻度时，偏轴提示不再给旧比例尺坐标', () => {
+      const issues = findAxisScaleIssues(scoreSvg(BASE_TICKS, v => onScale(v - 0.1)));
+      expect(issues[0].kind).toBe('data-out-of-axis-range');
+      const offAxis = issues.filter(issue => issue.kind === 'data-point-off-axis');
+      expect(offAxis.length).toBeGreaterThan(0);
+      expect(offAxis.every(issue => !/cy 应为/.test(issue.description))).toBe(true);
+      expect(offAxis[0].description).toContain('不要沿用当前刻度下的坐标');
+    });
+
+    test('正确画法：刻度 5.8–6.8 等距、点按比例尺 → 零 issue', () => {
+      const ticks: Array<[number, string]> = [[344, '5.8'], [284, '6.0'], [224, '6.2'], [164, '6.4'], [104, '6.6'], [44, '6.8']];
+      expect(findAxisScaleIssues(scoreSvg(ticks, v => Math.round((339.8 - (v - 5.8) * 300) * 10) / 10))).toEqual([]);
+    });
+
+    test('某个刻度只差几像素（排版误差）：不报刻度写错', () => {
+      const ticks = BASE_TICKS.map(([y, v]): [number, string] => (v === '6.2' ? [y + 3, v] : [y, v]));
+      expect(findAxisScaleIssues(scoreSvg(ticks, v => (v > 6.6 ? 40 : onScale(v))))
+        .some(issue => issue.kind === 'axis-tick-misplaced')).toBe(false);
+    });
+
+    test('刻度等步长、位置不等距（错不止一个）→ axis-ticks-uneven，且判为核对不了', () => {
+      const ticks: Array<[number, string]> = [[344, '5.8'], [300, '6.0'], [194, '6.2'], [150, '6.4'], [44, '6.6']];
+      const svg = scoreSvg(ticks, v => (v > 6.6 ? 40 : onScale(v)));
+      const issues = findAxisScaleIssues(svg);
+      expect(issues).toHaveLength(1);
+      expect(issues[0]).toMatchObject({ kind: 'axis-ticks-uneven', severe: true });
+      expect(isAxisScaleCheckable(svg)).toBe(false);
+    });
+
+    test('没写 data-plot：不查「跑出绘图区」', () => {
+      const svg = scoreSvg(BASE_TICKS, onScale).replace(' data-plot="60 40 640 340"', '');
+      expect(findAxisScaleIssues(svg).some(issue => issue.kind === 'data-outside-plot')).toBe(false);
+    });
+  });
+
+  test('isAxisScaleCheckable：非数据图 / 饼图返回 false，正常柱状图返回 true', () => {
+    expect(isAxisScaleCheckable('<svg viewBox="0 0 200 100"><text x="10" y="20">流程</text></svg>')).toBe(false);
+    expect(isAxisScaleCheckable(CORRECT_SVG)).toBe(true);
+    expect(isAxisScaleCheckable(CORRECT_SVG.replace('data-chart="bar"', 'data-chart="pie"'))).toBe(false);
   });
 });

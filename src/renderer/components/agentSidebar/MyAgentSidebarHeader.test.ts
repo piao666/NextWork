@@ -44,12 +44,29 @@ test('pinned tasks use the same unobstructed header height as my tasks', () => {
 test('keeps the reviewed section alignment before the first employee task', () => {
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
-  expect(tree).toContain('className="w-full min-w-0 pb-3"');
-  expect(employee).toContain('group sticky top-[26px]');
+  expect(tree).toContain('className="agent-sidebar-tree w-full min-w-0 pb-3"');
+  expect(employee).toContain('group sticky top-[var(--sidebar-agent-top,26px)]');
   expect(employee).toContain('flex-col gap-0 pt-0');
   expect(employee).not.toContain('agent-sidebar-sticky-mask');
   expect(employee).not.toContain('flex-col gap-0 pt-[4px]');
   expect(employee).not.toContain('flex-col gap-0 pt-[6px]');
   expect(tree).not.toContain('pt-[10px]');
   expect(employee).not.toContain('pt-[10px]');
+});
+
+
+test('top docking only reserves space below the owner section, not unconditionally below pinned tasks', () => {
+  const css = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
+  expect(css).not.toContain(".agent-sidebar-tree[data-current-task-dock-position='top']");
+  expect(css).toContain(".agent-sidebar-tree[data-current-task-dock-section='pinned'] [data-skin-sidebar-section='my-tasks']");
+  expect(css).toContain(".agent-sidebar-tree[data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned");
+});
+
+
+test('docking hides the partially clipped original without removing its layout space', () => {
+  const css = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
+  const rule = css.match(/\.agent-sidebar-tree\[data-current-task-dock-position\] \[data-current-agent-task='true'\]\s*\{([^}]+)\}/)?.[1];
+  expect(rule).toBeDefined();
+  expect(rule).toContain('visibility: hidden');
+  expect(rule).not.toContain('display: none');
 });

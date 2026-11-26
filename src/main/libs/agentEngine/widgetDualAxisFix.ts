@@ -1,3 +1,4 @@
+import { findAxisScaleIssues } from './widgetAxisScale';
 import { parseDisplayNumber } from './widgetBarScaleFix';
 
 /**
@@ -25,6 +26,13 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  *   - 分组 / 数据元素没有 translate / scale / matrix；
  *   - 至少 3 条等距网格线，数据柱底边都在最底那条线上；
  *   - 两侧各至少有一列纯数字刻度文字（不凭空造坐标轴）。
+ *
+ * 单轴折线图同一套算术（2026-11-26 诊断包 72900738，连续 8 天评分 6.0…6.7）：首版刻度 5.8–6.6、
+ * 点按 5.9–6.7 算；出图模型关思考修一次，照抄旧坐标、补了个位置写错的「6.8」刻度，末点跑出
+ * 绘图区。由 `fixWidgetLineAxisScale` 程序直接改，只走左轴，额外收窄：
+ *   - 根 `data-chart="line"`、没有右轴、数据元素全是折线点（柱状图归 widgetBarScaleFix）；
+ *   - 比例尺校验（widgetAxisScale）已报超出刻度范围 / 点偏轴 / 刻度写错 / 刻度不等距 / 点出绘图区，
+ *     比例尺正确的图一律不动（不会因为四舍五入或底线没写刻度被改）。
  */
 
 export type DualAxisFixResult = {
@@ -94,8 +102,11 @@ const niceStepAtLeast = (raw: number): number => {
 
 const nextNiceStep = (step: number): number => niceStepAtLeast(step * 1.0001);
 
-const formatTickValue = (value: number, percent: boolean): string =>
-  `${Number.parseFloat(value.toFixed(6))}${percent ? '%' : ''}`;
+/** 刻度文字：同一列按步长的小数位数统一写（步长 0.2 → 6.0 / 6.2 …，不出现「6」与「6.2」混排）。 */
+const formatTickValue = (value: number, percent: boolean, step: number): string => {
+  const decimals = Math.min(6, (String(Number.parseFloat(step.toFixed(6))).split('.')[1] ?? '').length);
+  return `${value.toFixed(decimals)}${percent ? '%' : ''}`;
+};
 
 /** 默认基线的文字，字形中心比 y 高约 0.35em；central / middle 就是 y。 */
 const textAnchorY = (tag: string, y: number): number => {
@@ -222,8 +233,14 @@ const findAxisColumn = (
 
 type Scale = { lo: number; step: number };
 
+/**
+ * 轴底要不要留空：柱必须（否则最小那根柱高为 0）；单轴折线图也留（2026-11-26 诊断包 72900738：
+ * 不留时 6.0 的点正好压在 x 轴上）。双轴图的折线沿用原行为（贴底也可，柱那一侧已留空）。
+ */
+type Padding = 'bar' | 'line' | 'none';
+
 /** 已有刻度是等差数列（按网格序号）且补齐后装得下数据：沿用；否则返回 null。 */
-const extendExisting = (column: AxisColumn, n: number, min: number, max: number, hasBars: boolean): Scale | null => {
+const extendExisting = (column: AxisColumn, n: number, min: number, max: number, padding: Padding): Scale | null => {
   const entries = [...column.onGrid.entries()].map(([i, text]) => ({ i, v: Number.parseFloat(text.content.replace(/[,%]/g, '')) }));
   if (entries.length < 2) return null;
   entries.sort((a, b) => a.i - b.i);
@@ -233,20 +250,55 @@ const extendExisting = (column: AxisColumn, n: number, min: number, max: number,
   const eps = step * 1e-6;
   if (entries.some(e => Math.abs(lo + e.i * step - e.v) > eps)) return null;
   if (min < lo - eps || max > lo + n * step + eps) return null;
-  // 柱的起点必须低于最小柱值，否则最小那根柱高为 0。
-  if (hasBars && lo >= min - eps) return null;
+  // 柱 / 单轴折线的起点必须低于最小值，否则最小那根柱高为 0、最低的点压在 x 轴上。
+  if (padding !== 'none' && lo >= min - eps) return null;
   return { lo, step };
 };
 
+/** 数值的小数位数（去掉浮点尾差）。 */
+const decimalsOf = (value: number): number => (String(Number.parseFloat(value.toFixed(6))).split('.')[1] ?? '').length;
+
+/** 数值文字的小数位数（「6.0」→ 1，「166万」→ 0）。 */
+const decimalsOfText = (text: string): number => /\d\.(\d+)/.exec(text)?.[1].length ?? 0;
+
+/**
+ * 单轴折线图的刻度：步长取整齐值且**小数位数不超过原刻度 / 数据**，从小到大试：
+ *   ① 起点比最小值低一档以内（最低的点离开 x 轴）；② 装不下就让起点等于最小值所在档（点落在底线上）。
+ * 2026-11-26 诊断包 72900738（6.0…6.7，4 个区间）：通用重建会取 0.25 步长写成「5.75 / 6.25」，
+ * 刻度文字变宽压到竖排的 y 轴名；这里得到 6.0 / 6.2 / … / 6.8。
+ */
+const rebuildLineScale = (n: number, min: number, max: number, maxDecimals: number): Scale => {
+  const floorTo = (value: number, step: number) => Math.floor(value / step + 1e-9) * step;
+  const range = Math.max(max - min, Math.abs(max) * 0.01, 1e-9);
+  let step = niceStepAtLeast(range / n);
+  for (let guard = 0; guard < 40; guard += 1) {
+    if (decimalsOf(step) <= maxDecimals) {
+      const eps = step * 1e-6;
+      const padded = floorTo(min - eps, step);
+      if (padded + n * step >= max - eps) return { lo: padded, step };
+      const flush = floorTo(min + eps, step);
+      if (flush + n * step >= max - eps) return { lo: flush, step };
+    }
+    step = nextNiceStep(step);
+  }
+  return rebuildScale(n, min, max, 'line');
+};
+
 /** 按档数取整齐步长重建：起点取步长整数倍，装下 [min, max]。 */
-const rebuildScale = (n: number, min: number, max: number, hasBars: boolean): Scale => {
+const rebuildScale = (n: number, min: number, max: number, padding: Padding): Scale => {
   const floorTo = (value: number, step: number) => Math.floor(value / step + 1e-9) * step;
   // 柱从 0 起最直观：数据最小值不到最大值一半时直接从 0 起。
-  if (hasBars && min >= 0 && min < max * 0.5) {
+  if (padding === 'bar' && min >= 0 && min < max * 0.5) {
     return { lo: 0, step: niceStepAtLeast(max / n) };
   }
-  // 柱不从 0 起时，起点再往下留出数据跨度的一半，最小那根柱也有看得见的高度。
-  const floor = hasBars ? min - Math.max((max - min) * 0.5, Math.abs(max) * 0.02) : min;
+  // 柱不从 0 起时，起点再往下留出数据跨度的一半，最小那根柱也有看得见的高度；
+  // 单轴折线留数据跨度的一成，最低的点离开 x 轴。
+  const range = max - min;
+  const floor = padding === 'bar'
+    ? min - Math.max(range * 0.5, Math.abs(max) * 0.02)
+    : padding === 'line'
+      ? min - (range > 0 ? range * 0.1 : Math.abs(max) * 0.02 || 1)
+      : min;
   let step = niceStepAtLeast(Math.max(max - floor, Math.abs(max) * 0.1, 1e-9) / n);
   for (let guard = 0; guard < 20; guard += 1) {
     const lo = floorTo(floor, step);
@@ -282,7 +334,33 @@ const fixDualAxisSvg = (svg: string): { svg: string; fixed: number } => {
   const elements = parseDataElements(svg);
   if (!elements || elements.length === 0) return unchanged;
   if (!elements.some(e => e.side === 'right') || !elements.some(e => e.side === 'left')) return unchanged;
+  return rescaleAxes(svg, elements, ['left', 'right']);
+};
 
+/** 比例尺校验报的这几类问题，单轴折线图才由程序重算（其余如超出画布不归这里管）。 */
+const LINE_RESCALE_TRIGGERS = new Set([
+  'data-point-off-axis', 'data-out-of-axis-range', 'axis-tick-misplaced', 'axis-ticks-uneven', 'data-outside-plot',
+]);
+
+const fixSingleAxisLineSvg = (svg: string): { svg: string; fixed: number } => {
+  const unchanged = { svg, fixed: 0 };
+  const rootTag = /<svg\b[^>]*>/i.exec(svg)?.[0] ?? '';
+  if ((attr(rootTag, 'data-chart') ?? '').toLowerCase() !== 'line') return unchanged;
+  if (/\sdata-axis\s*=\s*"right"/i.test(svg)) return unchanged;
+  if (/<(?:g|rect|circle|polyline|path|line)\b[^>]*\stransform\s*=\s*"[^"]*(?:translate|scale|matrix)/i.test(svg)) return unchanged;
+  const elements = parseDataElements(svg);
+  if (!elements || elements.length === 0 || elements.some(e => e.kind !== 'point')) return unchanged;
+  // 比例尺本来就对的图不动：只在校验报了数据 / 坐标轴问题时重算。
+  if (!findAxisScaleIssues(svg).some(issue => LINE_RESCALE_TRIGGERS.has(issue.kind))) return unchanged;
+  return rescaleAxes(svg, elements, ['left']);
+};
+
+/**
+ * 网格线位置不动，按各侧数据重写刻度、重算点 / 柱，标签与折线顶点跟随（算法见文件头）。
+ * `sides` 里每一侧都必须有一列落在网格线上的刻度，否则原样返回。
+ */
+const rescaleAxes = (svg: string, elements: DataEl[], sides: Side[]): { svg: string; fixed: number } => {
+  const unchanged = { svg, fixed: 0 };
   const { left, right } = plotBounds(svg, elements);
   const gridTopDown = findGridYs(svg, left, right);
   if (gridTopDown.length < MIN_GRID_LINES) return unchanged;
@@ -300,16 +378,22 @@ const fixDualAxisSvg = (svg: string): { svg: string; fixed: number } => {
   const edits: Edit[] = [];
   let fixed = 0;
   const moved = new Map<DataEl, number>();
+  /** 刻度列里的全部文字：不能被当成数据点的数值标签（「6.0」既是刻度也可能是点值）。 */
+  const axisTextStarts = new Set<number>();
 
-  for (const side of ['left', 'right'] as const) {
+  for (const side of sides) {
     const own = elements.filter(e => e.side === side);
     const column = findAxisColumn(texts, side, left, right, gridFromBottom);
     if (!column) return unchanged;
+    for (const text of column.texts) axisTextStarts.add(text.start);
     const values = own.map(e => e.value);
     const min = Math.min(...values);
     const max = Math.max(...values);
-    const hasBars = own.some(e => e.kind === 'bar');
-    const scale = extendExisting(column, n, min, max, hasBars) ?? rebuildScale(n, min, max, hasBars);
+    const padding: Padding = own.some(e => e.kind === 'bar') ? 'bar' : sides.length === 1 ? 'line' : 'none';
+    const scale = extendExisting(column, n, min, max, padding)
+      ?? (padding === 'line'
+        ? rebuildLineScale(n, min, max, Math.max(...[...column.texts.map(t => t.content), ...own.map(e => e.raw)].map(decimalsOfText)))
+        : rebuildScale(n, min, max, padding));
     const percent = column.texts.some(text => text.content.endsWith('%'));
 
     // 刻度：网格线上的改字，空着的照模板补（从上到下，与常见写法顺序一致），不在网格线上的删掉。
@@ -317,7 +401,7 @@ const fixDualAxisSvg = (svg: string): { svg: string; fixed: number } => {
     const offset = template.y - gridFromBottom[templateIndex];
     const inserts: string[] = [];
     for (let i = n; i >= 0; i -= 1) {
-      const label = formatTickValue(scale.lo + i * scale.step, percent);
+      const label = formatTickValue(scale.lo + i * scale.step, percent, scale.step);
       const existing = column.onGrid.get(i);
       if (existing) {
         if (existing.content !== label) {
@@ -356,7 +440,7 @@ const fixDualAxisSvg = (svg: string): { svg: string; fixed: number } => {
   if (fixed === 0) return unchanged;
 
   // 数值标签：文字与 data-y 完全相同、离元素旧位置最近的那个，跟着平移。
-  const tickTexts = new Set(edits.map(edit => edit.start));
+  const tickTexts = new Set([...edits.map(edit => edit.start), ...axisTextStarts]);
   for (const [element, newY] of moved) {
     const anchorX = element.kind === 'bar' ? element.x + element.w / 2 : element.x;
     const label = texts
@@ -394,10 +478,19 @@ const fixDualAxisSvg = (svg: string): { svg: string; fixed: number } => {
 };
 
 /** 校正 widget 代码里所有双轴图的刻度与数据位置。不是双轴图或已经正确时原样返回。 */
-export const fixWidgetDualAxisScale = (widgetCode: string): DualAxisFixResult => {
+export const fixWidgetDualAxisScale = (widgetCode: string): DualAxisFixResult => applyToSvgs(widgetCode, fixDualAxisSvg);
+
+/**
+ * 校正单轴折线图的 y 轴刻度与点位（2026-11-26 诊断包 72900738）：刻度没画够、刻度写错位置、
+ * 点按另一套比例尺算时，网格线不动，重写刻度、重算点位，标签与折线顶点跟随。
+ * 不是单轴折线图、或比例尺校验没报问题时原样返回。
+ */
+export const fixWidgetLineAxisScale = (widgetCode: string): DualAxisFixResult => applyToSvgs(widgetCode, fixSingleAxisLineSvg);
+
+const applyToSvgs = (widgetCode: string, fix: (svg: string) => { svg: string; fixed: number }): DualAxisFixResult => {
   let fixed = 0;
   const code = widgetCode.replace(/<svg\b[\s\S]*?<\/svg>/gi, (svg) => {
-    const result = fixDualAxisSvg(svg);
+    const result = fix(svg);
     fixed += result.fixed;
     return result.svg;
   });

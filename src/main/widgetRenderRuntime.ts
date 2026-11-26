@@ -12,6 +12,7 @@ import {
   buildWidgetRenderSystemPrompt,
   matchVisualizationGuideIds,
   resolveWidgetThinkingPolicy,
+  widgetRenderIsStructureChart,
   widgetRenderNeedsThinking,
 } from './libs/agentEngine/turnCapabilityPrompt';
 import type { WidgetRenderGenerate } from './libs/agentEngine/widgetRenderService';
@@ -131,5 +132,6 @@ export const createWidgetRenderRuntime = (deps: WidgetRenderRuntimeDeps): Widget
     log: deps.log ?? ((message) => console.log(message)),
     attemptTimeoutMs: WIDGET_RENDER_ATTEMPT_TIMEOUT_MS,
     thinkingAttemptTimeoutMs: WIDGET_RENDER_THINKING_ATTEMPT_TIMEOUT_MS,
+    isStructureChart: widgetRenderIsStructureChart,
   });
 };
