@@ -67,6 +67,7 @@ export const CoworkIpcChannel = {
   SubTaskHistory: 'cowork:subTask:history',
   SubagentList: 'cowork:subagent:list',
   SubagentListByAgent: 'cowork:subagent:listByAgent',
+  SubagentRunningParents: 'cowork:subagent:runningParents',
   SubagentDelete: 'cowork:subagent:delete',
   MarkSessionViewed: 'cowork:session:markViewed',
   SetActiveSession: 'cowork:session:setActive',

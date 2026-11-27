@@ -30,6 +30,8 @@ export interface MaxTokens {
 }
 
 /** 原型默认 16000（common.MAX_TOKENS）。天问团队空间 230 篇时第 2 步和划子事用 32000（run.py BIG_MAX_TOKENS）。 */
+export const DEFAULT_CLUSTER_DISTANCE = 0.34;
+
 export const DEFAULT_MAX_TOKENS: MaxTokens = { refine: 16000, sub: 16000, top: 16000, types: 16000 };
 
 export interface OrganizeOptions {
@@ -280,7 +282,7 @@ export async function organize(inputs: DocInput[], o: OrganizeOptions): Promise<
   onStep?.("embed", `${docs.length} 篇`);
   const vectors = await embedDocs(docs, o.embed, { signal, onProgress });
   const { events, labels } = await refineEvents(docs, vectors, {
-    chat: o.chat, threshold: o.threshold ?? 0.34, excerpt: o.excerpt, subLimit: o.subLimit, maxTokens: mt, onStep, onProgress,
+    chat: o.chat, threshold: o.threshold ?? DEFAULT_CLUSTER_DISTANCE, excerpt: o.excerpt, subLimit: o.subLimit, maxTokens: mt, onStep, onProgress,
     concurrency, signal,
   });
   const { categories, top } = await buildCategories(docs, events, { chat: o.chat, maxTokens: mt.top, onStep, signal });

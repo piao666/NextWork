@@ -9,6 +9,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
+import { KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS } from '../../../shared/knowledgeAudit/constants';
 import { TIANWEN_DEFAULT_BASE_URL, type TianwenConfig, TianwenIpc, type TianwenKbDocumentsRequest, type TianwenSearchRequest, type TianwenWikiGraphRequest, type TianwenWikiLogRequest, type TianwenWikiPageListRequest } from '../../../shared/tianwen/constants';
 import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
@@ -107,10 +108,13 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
   ipcMain.handle(TianwenIpc.GetConfig, () => getConfig(getStore()) ?? null);
 
   ipcMain.handle(TianwenIpc.Configure, (_event, config: TianwenConfig) => {
+    const previous = getConfig(getStore());
     setConfig(getStore(), config);
-    // 只在 apiKey + kbId 就绪时才 sync（注入 search_knowledge 工具）；
-    // 保存 baseUrl / 半成品配置不触发网关重启
-    syncTianwenConfigIfNeeded(deps, config);
+    // 只有 apiKey + kbId 决定「是否注入 search_knowledge 工具」；改其他偏好
+    //（自动入库、自动冲突检查）不影响 OpenClaw 配置，不应触发同步/网关重启。
+    if (previous?.apiKey !== config.apiKey || previous?.kbId !== config.kbId) {
+      syncTianwenConfigIfNeeded(deps, config);
+    }
     return { success: true };
   });
 
@@ -248,10 +252,12 @@ export function registerTianwenHandlers(deps: TianwenHandlerDeps): void {
 
   // —— 新增文档（上传文件 / 文件夹，对齐天问 upload 菜单）——
 
-  /** 知识库可上传的文件扩展名（与天问 upload accept 对齐）。 */
-  const KB_UPLOAD_EXTENSIONS = new Set([
-    'md', 'pdf', 'docx', 'doc', 'pptx', 'ppt', 'txt', 'xlsx', 'csv', 'html',
-  ]);
+  /**
+   * 知识库可上传的文件扩展名——与知识审计上传门禁共用同一份白名单
+   * （`KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS`）：文件选择器不能提供门禁必然拒绝的类型
+   * （如 html/htm、旧版 doc/ppt/xls）。
+   */
+  const KB_UPLOAD_EXTENSIONS = new Set<string>(KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS);
   /** 文件夹递归收集上限，防失控。 */
   const KB_UPLOAD_MAX_FILES = 200;
   const KB_UPLOAD_MAX_DEPTH = 6;

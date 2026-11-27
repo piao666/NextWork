@@ -2,7 +2,6 @@ import { describe, expect, test } from 'vitest';
 
 import {
   CURRENT_TASK_DOCK_GAP,
-  CURRENT_TASK_DOCK_HEADER_HEIGHT,
   CurrentTaskDockPosition,
   CurrentTaskDockScope,
   CurrentTaskScrollDirection,
@@ -17,24 +16,31 @@ const header = { top: 126, bottom: 160 };
 const taskHeight = 30;
 
 describe('current task content movement direction', () => {
-  test('content moving down docks at the bottom and content moving up docks at the top, regardless of the exit edge', () => {
-    for (const task of [{ top: 70, bottom: 100 }, { top: 500, bottom: 530 }]) {
-      expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.Down))
-        .toBe(CurrentTaskDockPosition.Bottom);
-      expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.Up))
-        .toBe(CurrentTaskDockPosition.Top);
+  test('an offscreen row docks at the edge it crossed regardless of content direction', () => {
+    const tasks = [
+      { bounds: { top: 70, bottom: 100 }, position: CurrentTaskDockPosition.Top },
+      { bounds: { top: 500, bottom: 530 }, position: CurrentTaskDockPosition.Bottom },
+    ];
+    for (const { bounds, position } of tasks) {
+      expect(resolveCurrentTaskDockPosition(bounds, viewport, CurrentTaskScrollDirection.Down))
+        .toBe(position);
+      expect(resolveCurrentTaskDockPosition(bounds, viewport, CurrentTaskScrollDirection.Up))
+        .toBe(position);
     }
   });
 
   test.each([
-    { scrollTop: 120, direction: CurrentTaskScrollDirection.Up, position: CurrentTaskDockPosition.Top },
-    { scrollTop: 80, direction: CurrentTaskScrollDirection.Down, position: CurrentTaskDockPosition.Bottom },
-  ])('scrollTop=$scrollTop moves content $direction and docks at $position', ({ scrollTop, direction, position }) => {
+    { scrollTop: 120, direction: CurrentTaskScrollDirection.Up },
+    { scrollTop: 80, direction: CurrentTaskScrollDirection.Down },
+  ])('scrollTop=$scrollTop moves content $direction without changing the row exit edge', ({ scrollTop, direction }) => {
     const contentDirection = resolveCurrentTaskScrollDirection(100, scrollTop, CurrentTaskScrollDirection.None);
     expect(contentDirection).toBe(direction);
-    for (const task of [{ top: 70, bottom: 100 }, { top: 500, bottom: 530 }]) {
-      expect(resolveCurrentTaskDockPosition(task, viewport, contentDirection)).toBe(position);
-    }
+    expect(resolveCurrentTaskDockPosition(
+      { top: 70, bottom: 100 }, viewport, contentDirection,
+    )).toBe(CurrentTaskDockPosition.Top);
+    expect(resolveCurrentTaskDockPosition(
+      { top: 500, bottom: 530 }, viewport, contentDirection,
+    )).toBe(CurrentTaskDockPosition.Bottom);
   });
 
   test('selection alone never docks, even if the selected row is offscreen', () => {
@@ -55,14 +61,37 @@ describe('current task content movement direction', () => {
   });
 
   test.each([
-    { top: 99.75, bottom: 129.75 },
-    { top: 70.25, bottom: 100.25 },
-    { top: 470.25, bottom: 500.25 },
-    { top: 499.75, bottom: 529.75 },
-  ])('docks immediately when either edge crosses the viewport, even by a fraction of a pixel (%o)', (task) => {
-    expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.Up)).toBe(CurrentTaskDockPosition.Top);
-    expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.Down)).toBe(CurrentTaskDockPosition.Bottom);
-    expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.None)).toBe(CurrentTaskDockPosition.None);
+    {
+      task: { top: 99.75, bottom: 129.75 },
+      exitingDirection: CurrentTaskScrollDirection.Up,
+      enteringDirection: CurrentTaskScrollDirection.Down,
+      position: CurrentTaskDockPosition.Top,
+    },
+    {
+      task: { top: 70.25, bottom: 100.25 },
+      exitingDirection: CurrentTaskScrollDirection.Up,
+      enteringDirection: CurrentTaskScrollDirection.Down,
+      position: CurrentTaskDockPosition.Top,
+    },
+    {
+      task: { top: 470.25, bottom: 500.25 },
+      exitingDirection: CurrentTaskScrollDirection.Down,
+      enteringDirection: CurrentTaskScrollDirection.Up,
+      position: CurrentTaskDockPosition.Bottom,
+    },
+    {
+      task: { top: 499.75, bottom: 529.75 },
+      exitingDirection: CurrentTaskScrollDirection.Down,
+      enteringDirection: CurrentTaskScrollDirection.Up,
+      position: CurrentTaskDockPosition.Bottom,
+    },
+  ])('docks a clipped row only while it exits the viewport ($task)', ({
+    task, exitingDirection, enteringDirection, position,
+  }) => {
+    expect(resolveCurrentTaskDockPosition(task, viewport, exitingDirection)).toBe(position);
+    expect(resolveCurrentTaskDockPosition(task, viewport, enteringDirection)).toBe(CurrentTaskDockPosition.None);
+    expect(resolveCurrentTaskDockPosition(task, viewport, CurrentTaskScrollDirection.None))
+      .toBe(CurrentTaskDockPosition.None);
   });
 
   test('does not treat a sticky header edge as the viewport boundary', () => {
@@ -72,7 +101,7 @@ describe('current task content movement direction', () => {
     }
   });
 
-  test('a direction reversal changes the dock, but resize/data updates do not', () => {
+  test('tracks direction changes, but resize and data updates preserve the last direction', () => {
     let direction = resolveCurrentTaskScrollDirection(0, 100, CurrentTaskScrollDirection.None);
     expect(direction).toBe(CurrentTaskScrollDirection.Up);
     direction = resolveCurrentTaskScrollDirection(100, 99, direction);
@@ -81,29 +110,28 @@ describe('current task content movement direction', () => {
   });
 
   test('does not dock when there is no visible task area', () => {
-    expect(resolveCurrentTaskDockPosition({ top: 0, bottom: 30 }, { top: 100, bottom: 100 }, CurrentTaskScrollDirection.Down))
-      .toBe(CurrentTaskDockPosition.None);
+    expect(resolveCurrentTaskDockPosition(
+      { top: 0, bottom: 30 }, { top: 100, bottom: 100 }, CurrentTaskScrollDirection.Down,
+    )).toBe(CurrentTaskDockPosition.None);
   });
 });
 
 describe('current task employee and section ownership', () => {
-  test('content moving up docks under the visible owner employee, not just the section', () => {
+  test('a top dock stays under its visible owner employee', () => {
     expect(resolveCurrentTaskDockPlacement(CurrentTaskDockPosition.Top, viewport, taskHeight, section,
       { top: 0, bottom: 800 }, header)).toEqual({
       top: header.bottom + CURRENT_TASK_DOCK_GAP,
       height: taskHeight,
       scope: CurrentTaskDockScope.Agent,
-      showSectionHeader: false,
     });
   });
 
-  test('content moving down stays at the visible bottom of the owner employee', () => {
+  test('a bottom dock stays at the viewport bottom and uses section scope', () => {
     for (const groupBottom of [400, 800]) {
       const layout = resolveCurrentTaskDockPlacement(CurrentTaskDockPosition.Bottom, viewport, taskHeight, section,
         { top: 0, bottom: groupBottom }, header);
-      expect(layout.top).toBe(Math.min(groupBottom, viewport.bottom) - taskHeight - CURRENT_TASK_DOCK_GAP);
-      expect(layout.scope).toBe(CurrentTaskDockScope.Agent);
-      expect(layout.showSectionHeader).toBe(false);
+      expect(layout.top).toBe(viewport.bottom - taskHeight - CURRENT_TASK_DOCK_GAP);
+      expect(layout.scope).toBe(CurrentTaskDockScope.Section);
     }
   });
 
@@ -112,23 +140,20 @@ describe('current task employee and section ownership', () => {
       { top: -200, bottom: 100 }, { top: 66, bottom: 100 });
     expect(layout.top).toBe(ownerSection.bottom + CURRENT_TASK_DOCK_GAP);
     expect(layout.scope).toBe(CurrentTaskDockScope.Section);
-    expect(layout.showSectionHeader).toBe(false);
   });
 
-  test('an offscreen employee gets an ownership label at the viewport bottom', () => {
+  test('an offscreen employee uses section scope at the viewport bottom', () => {
     const layout = resolveCurrentTaskDockPlacement(CurrentTaskDockPosition.Bottom, viewport, taskHeight, section,
       { top: -200, bottom: 100 }, { top: 66, bottom: 100 });
-    expect(layout.showSectionHeader).toBe(true);
     expect(layout.scope).toBe(CurrentTaskDockScope.Section);
-    expect(layout.height).toBe(taskHeight + CURRENT_TASK_DOCK_HEADER_HEIGHT + CURRENT_TASK_DOCK_GAP);
+    expect(layout.height).toBe(taskHeight);
     expect(layout.top + layout.height).toBe(viewport.bottom - CURRENT_TASK_DOCK_GAP);
   });
 
-  test('shows the real owner section label at the top if that header is offscreen', () => {
+  test('uses section scope at the top if the owner section header is offscreen', () => {
     const layout = resolveCurrentTaskDockPlacement(CurrentTaskDockPosition.Top, viewport, taskHeight,
       { top: 700, bottom: 726 }, { top: 726, bottom: 1000 }, { top: 726, bottom: 760 });
     expect(layout.top).toBe(viewport.top);
-    expect(layout.showSectionHeader).toBe(true);
     expect(layout.scope).toBe(CurrentTaskDockScope.Section);
   });
 

@@ -53,6 +53,8 @@
  */
 
 import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -1308,11 +1310,18 @@ const fencedSpans = (text: string): Array<[number, number]> => {
  * 与 renderer 的 splitAssistantContentByCanvasEmbeds 同一套语义的**最小子集**：
  * 跳过代码围栏里的示例、弯引号按 ASCII 处理、`target` 不是 assistant_message 的忽略。
  * 结尾杂字符（`/]`、`/>`、`/"]`）不影响 —— 属性按 key="value" 单独抽取。
+ * 裸 `[cv_…]` 引用排在最前（只用于判悬空 / 收集，顺序无关）。
  */
 export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference[] {
-  if (!text || !text.toLowerCase().includes('[embed')) return [];
+  if (!hasCanvasEmbedMarker(text)) return [];
   const fences = fencedSpans(text);
   const refs: CanvasEmbedReference[] = [];
+  // 裸 `[cv_…]`（2026-11-27 诊断包 a61e84ae，丢了 embed 外壳）renderer 也按卡片渲染，
+  // 这里同样算引用 —— 否则「已引用卡片」与悬空判断都和界面对不上。
+  for (const bare of findBareCanvasRefs(text)) {
+    if (fences.some(([s, e]) => bare.start >= s && bare.start < e)) continue;
+    refs.push({ ref: bare.ref });
+  }
   CANVAS_EMBED_TAG_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = CANVAS_EMBED_TAG_RE.exec(text))) {
@@ -1349,7 +1358,9 @@ export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference
  * 那边能映射上的，这里一律不打回）：
  *   1. ref 是本轮 show_widget 返回的 view.id；
  *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
- *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）。
+ *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
+ *   4. ref 是真实 id 形态、与本轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
+ *      findNearCanvasDocumentId 映射回原卡片；2026-11-27 诊断包 050614b3）。
  *
  * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
  * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
@@ -1367,6 +1378,7 @@ export function findDanglingCanvasEmbedRefs(
   for (const { ref, title } of references) {
     if (context.turnViewIds.has(ref)) continue;
     if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
+    if (findNearCanvasDocumentId(ref, context.turnViewIds)) continue;
     if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
     if (!dangling.includes(ref)) dangling.push(ref);
   }

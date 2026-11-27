@@ -44,6 +44,15 @@ describe('matchNamedSkillFromPrompt', () => {
     expect(matchNamedSkillFromPrompt('查一下 product-surveys 的口碑', CANDIDATES)).toBeNull();
   });
 
+  test('文件扩展名不算点名（诊断包 04df1110：输入文件 图标.xlsx）', () => {
+    const candidates: NamedSkillCandidate[] = [{ skillKey: 'xlsx', name: 'xlsx' }];
+    expect(matchNamedSkillFromPrompt(
+      '帮我做个柱状图\n\n输入文件: /Users/limengke/Desktop/只为测试/图标.xlsx',
+      candidates,
+    )).toBeNull();
+    expect(matchNamedSkillFromPrompt('用 xlsx 技能整理这张表', candidates)?.skillKey).toBe('xlsx');
+  });
+
   test('多个别名命中取最长（产品调查压过分析）', () => {
     const match = matchNamedSkillFromPrompt('调用产品调查分析竞品', CANDIDATES);
     expect(match?.skillKey).toBe('product-survey');

@@ -98,7 +98,12 @@ export interface PlaceDir {
   files: string[];
 }
 
-export type PlaceAction = "自动归入" | "自动新建" | "待整理";
+export const PlaceOutcome = {
+  AutoPlace: '自动归入',
+  AutoCreate: '自动新建',
+  NeedsReview: '待整理',
+} as const;
+export type PlaceAction = typeof PlaceOutcome[keyof typeof PlaceOutcome];
 
 /** 逐篇归位的一次结果（原型 run_incremental_b 的一条记录，加上 evaluate.gate_b 的判断）。 */
 export interface PlaceDecision {

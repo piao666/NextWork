@@ -48,6 +48,7 @@ export const ShortcutAction = {
   OpenSettingsMemory: 'openSettingsMemory',
   OpenSettingsDreaming: 'openSettingsDreaming',
   OpenSettingsPlugins: 'openSettingsPlugins',
+  OpenSettingsKnowledgeBase: 'openSettingsKnowledgeBase',
   OpenSettingsShortcuts: 'openSettingsShortcuts',
   OpenSettingsAbout: 'openSettingsAbout',
 } as const;
@@ -267,6 +268,7 @@ export const defaultConfig: AppConfig = {
     [ShortcutAction.OpenSettingsMemory]: '',
     [ShortcutAction.OpenSettingsDreaming]: '',
     [ShortcutAction.OpenSettingsPlugins]: '',
+    [ShortcutAction.OpenSettingsKnowledgeBase]: '',
     [ShortcutAction.OpenSettingsShortcuts]: '',
     [ShortcutAction.OpenSettingsAbout]: '',
   }

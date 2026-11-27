@@ -143,8 +143,17 @@ export interface TianwenConfig {
   storageProvider?: string;
   /** 向量化模型 ID，创建知识库时传给天问。 */
   embeddingModelId?: string;
-  /** 是否自动入库（默认 true）。 */
+  /**
+   * 「聊天文档自动加入知识库」：聊天中选择的文件、AI 产生/修改的文件是否自动提交
+   * 入云前本地审计（默认 true）。关闭后这些文件不再自动收集，用户仍可在知识库页面
+   * 手动「添加文档」。
+   */
   autoUpload?: boolean;
+  /**
+   * 「自动冲突检查」：入库前是否跑冲突检查（比较阶段，默认 false）。
+   * 关闭时跳过比较、不写任何冲突关系，文档直接放行入本地知识库。
+   */
+  autoConflictCheck?: boolean;
   /** 天问用户 ID（绑定后记录）。 */
   tianwenUserId?: string;
   /** 天问 tenant ID。 */

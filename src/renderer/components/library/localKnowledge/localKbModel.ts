@@ -63,6 +63,7 @@ export const EMPTY_LOCAL_KB_STATE: LocalKbState = {
   events: [],
   organizedAt: null,
   job: null,
+  canUndoOrganize: false,
 };
 
 const DOC_STATUSES = new Set<string>(Object.values(LocalKbDocStatus));
@@ -142,6 +143,12 @@ const normalizeJob = (raw: Partial<LocalKbJob>): LocalKbJob | null => {
     finishedAt: typeof raw.finishedAt === 'number' && Number.isFinite(raw.finishedAt) ? raw.finishedAt : null,
     error: typeof raw.error === 'string' && raw.error ? raw.error : null,
     missingSourceCount: finiteOr(raw.missingSourceCount, 0),
+    organizeSummary: raw.organizeSummary && typeof raw.organizeSummary === 'object'
+      ? {
+        placed: finiteOr(raw.organizeSummary.placed, 0),
+        created: finiteOr(raw.organizeSummary.created, 0),
+      }
+      : undefined,
   };
 };
 
@@ -158,6 +165,7 @@ export function normalizeLocalKbState(raw: Partial<LocalKbState> | null | undefi
     events: Array.isArray(raw.events) ? raw.events.map(normalizeEvent).filter((e) => e.id) : [],
     organizedAt: typeof raw.organizedAt === 'number' && Number.isFinite(raw.organizedAt) ? raw.organizedAt : null,
     job: raw.job && typeof raw.job === 'object' ? normalizeJob(raw.job) : null,
+    canUndoOrganize: raw.canUndoOrganize === true,
   };
 }
 

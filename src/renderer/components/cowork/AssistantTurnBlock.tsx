@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { classifyErrorKey, CoworkErrorI18nKey, isCoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
+import { hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import type { CoworkActivityTimelineEntry } from '../../../shared/cowork/constants';
 import {
   type CoworkErrorDetail,
@@ -1110,7 +1111,7 @@ const AssistantTurnBlock: React.FC<{
     for (const item of renderItems) {
       if (item.type !== 'assistant' || item.message.metadata?.isThinking) continue;
       const content = item.message.content ?? '';
-      if (!content.toLowerCase().includes('[embed')) continue;
+      if (!hasCanvasEmbedMarker(content)) continue;
       const anchorsCanvas = splitAssistantContentByCanvasEmbeds(content).some((segment) => (
         segment.kind === 'canvas' && resolveCanvasEmbedPayload(segment.payload, canvasSources) !== null
       ));
@@ -1184,7 +1185,7 @@ const AssistantTurnBlock: React.FC<{
     for (const item of consolidatedItems) {
       if (item.type !== 'assistant' || item.message.metadata?.isThinking) continue;
       const content = item.message.content ?? '';
-      if (!content.toLowerCase().includes('[embed')) continue;
+      if (!hasCanvasEmbedMarker(content)) continue;
       const isSuperseded = isSupersededAssistantMessage(item.message);
       splitAssistantContentByCanvasEmbeds(content).forEach((segment, segmentIndex) => {
         if (segment.kind !== 'canvas') return;

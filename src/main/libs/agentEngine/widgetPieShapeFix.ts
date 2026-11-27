@@ -122,12 +122,20 @@ const coordinatesAreRoot = (svg: string, cx: number, cy: number): boolean => {
   return true;
 };
 
+/**
+ * 饼图分段：dasharray 周期够一整圈的圆弧，或带 data-pct 的 dasharray 圆。
+ * 后者不看周期 —— 2026-11-27 会话 e47ce8ff：环形图 r=120（C≈754）每段写成 `段长 377`，
+ * 间隔只有半圈，各段在一圈内重复两次、互相盖住，按周期识别会把整个环漏掉；有 data-pct 就能按占比重算。
+ */
+const isPieSegment = (tag: string): boolean =>
+  isArcSegment(tag) || (/stroke-dasharray/i.test(tag) && attr(tag, 'data-pct') != null);
+
 /** 同圆心、同半径、同线宽的圆弧分段归成一个饼；至少 2 段。 */
 const findRings = (svg: string): Ring[] => {
   const groups = new Map<string, Ring>();
   for (const match of svg.matchAll(/<circle\b[^>]*>/gi)) {
     const tag = match[0];
-    if (!isArcSegment(tag)) continue;
+    if (!isPieSegment(tag)) continue;
     const cx = num(attr(tag, 'cx')) ?? 0;
     const cy = num(attr(tag, 'cy')) ?? 0;
     const r = num(attr(tag, 'r'));
@@ -365,6 +373,108 @@ const completeLegend = (svg: string, segments: Segment[]): { svg: string; fixed:
   return { svg: next, fixed };
 };
 
+/** 环形图中心文字离内沿至少留的距离。 */
+const CENTER_CLEARANCE_PX = 4;
+/** 为放下中心文字，内沿最多扩到外沿的这个比例（环宽 ≥ 0.3R，再细就不像环形图了）。 */
+const MAX_HOLE_RATIO = 0.7;
+/** 中心文字最小字号；缩到这里仍放不下也不再缩。 */
+const MIN_CENTER_FONT_PX = 10;
+
+type CenterText = { whole: string; open: string; content: string; x: number; y: number; fs: number; longest: string };
+
+/** `<style>` 里 `.cls { font-size: Npx }` 这类简单规则给出的字号。 */
+const classFontSize = (svg: string, open: string): number | null => {
+  const classes = (attr(open, 'class') ?? '').trim().split(/\s+/).filter(Boolean);
+  for (const cls of classes.reverse()) {
+    const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rule = new RegExp(`\\.${escaped}\\s*\\{([^}]*)\\}`).exec(svg)?.[1];
+    const value = num(/font-size\s*:\s*([\d.]+)/i.exec(rule ?? '')?.[1] ?? null);
+    if (value != null) return value;
+  }
+  return null;
+};
+
+/** 按估算字宽取最宽的那段文字（中文按 1 个字号、其余按 0.6）。 */
+const widest = (candidates: string[]): string => candidates.reduce((best, text) => {
+  const width = (s: string) => [...s].reduce((sum, ch) => sum + (/[⺀-￿]/.test(ch) ? 1 : 0.6), 0);
+  return width(text) > width(best) ? text : best;
+}, '');
+
+/**
+ * 环形图中心文字（data-pie-center，悬浮时换成各段名称 / 数值 / 占比，按最宽的那个算）。
+ * 有一行读不出字号（继承自外层分组等）就返回 null，不冒险改。
+ */
+const centerTextsOf = (svg: string, ring: Ring, tags: string[], outer: number, inner: number): CenterText[] | null => {
+  const swapped: Record<string, string[]> = { label: [], value: [], pct: [] };
+  for (const tag of tags) {
+    swapped.label.push(attr(tag, 'data-x') ?? '');
+    swapped.value.push(attr(tag, 'data-y') ?? '');
+    swapped.pct.push(attr(tag, 'data-pct') ?? '');
+  }
+  const items: CenterText[] = [];
+  for (const match of svg.matchAll(/(<text\b[^>]*>)([^<]*)<\/text>/gi)) {
+    const open = match[1];
+    const content = match[2].trim();
+    const x = num(attr(open, 'x'));
+    const y = num(attr(open, 'y'));
+    if (x == null || y == null || !content || /\s(?:transform|dy)\s*=/i.test(open)) continue;
+    const role = attr(open, 'data-pie-center');
+    if (role == null && Math.hypot(x - ring.cx, y - ring.cy) >= Math.max(outer * 0.5, inner - 2)) continue;
+    const fs = num(presentation(open, 'font-size')) ?? classFontSize(svg, open);
+    if (fs == null) return null;
+    items.push({ whole: match[0], open, content, x, y, fs, longest: widest([content, ...(swapped[role ?? ''] ?? [])]) });
+  }
+  return items;
+};
+
+/** 文字框最远角到圆心的距离（这一行要放进去所需的内沿半径）。 */
+const neededRadius = (ring: Ring, text: CenterText, fs: number, x: number, y: number): number => {
+  const box = textBox(setProp(text.open, 'font-size', `${fs}`), text.longest, x, y);
+  return Math.max(...[box.x0, box.x1].flatMap(bx => [box.y0, box.y1].map(by => Math.hypot(bx - ring.cx, by - ring.cy))));
+};
+
+/** 在 style 里写字号（压过 class / 属性），去掉同名属性。 */
+const setFontSize = (open: string, fs: number): string => {
+  const withoutAttr = open.replace(/\sfont-size\s*=\s*"[^"]*"/i, '');
+  if (/\sstyle\s*=\s*"[^"]*font-size\s*:/i.test(withoutAttr)) {
+    return withoutAttr.replace(/(\sstyle\s*=\s*"[^"]*?font-size\s*:\s*)[^;"]+/i, `$1${fs}px`);
+  }
+  if (/\sstyle\s*=\s*"/i.test(withoutAttr)) {
+    return withoutAttr.replace(/(\sstyle\s*=\s*")([^"]*)(")/i, (_, head: string, style: string, tail: string) =>
+      `${head}${style.trim() && !/;\s*$/.test(style) ? `${style};` : style}font-size:${fs}px${tail}`);
+  }
+  return withoutAttr.replace(/\s*>$/, ` style="font-size:${fs}px">`);
+};
+
+/**
+ * 环形图中心文字放不进空心（2026-11-27「春节出行方式占比」：中心写「74.6亿人次」24px，
+ * 内沿只有外沿的三分之一，字压在环上；悬浮时换成「自驾出行 / 79.3%」同样压环）。
+ * 先把内沿扩到放得下（最多 MAX_HOLE_RATIO），仍放不下就按比例缩小中心文字的字号与行距。
+ * 返回新内沿与改好的 svg；不需要改返回 null。
+ */
+const fitCenterText = (
+  svg: string, ring: Ring, tags: string[], outer: number, inner: number,
+): { svg: string; inner: number } | null => {
+  const texts = centerTextsOf(svg, ring, tags, outer, inner);
+  if (!texts || texts.length === 0) return null;
+  const need = Math.max(...texts.map(text => neededRadius(ring, text, text.fs, text.x, text.y)));
+  // 留半像素余量：字号 / 坐标四舍五入后再跑一遍不该又缩一次（保证可重复执行）。
+  if (need + CENTER_CLEARANCE_PX <= inner + 0.5) return null;
+  const newInner = Math.max(inner, Math.min(need + CENTER_CLEARANCE_PX, outer * MAX_HOLE_RATIO));
+  if (need + CENTER_CLEARANCE_PX <= newInner) return { svg, inner: newInner };
+  // 文字框随字号与到圆心的偏移线性缩放：按同一比例缩，最远角正好落到内沿内。
+  const k = (newInner - CENTER_CLEARANCE_PX) / need;
+  let next = svg;
+  for (const text of texts) {
+    const fs = Math.max(round1(text.fs * k), MIN_CENTER_FONT_PX);
+    const x = round(ring.cx + (text.x - ring.cx) * k);
+    const y = round(ring.cy + (text.y - ring.cy) * k);
+    const open = setFontSize(setProp(setProp(text.open, 'x', `${x}`), 'y', `${y}`), fs);
+    next = next.replace(text.whole, text.whole.replace(text.open, open));
+  }
+  return { svg: next, inner: newInner };
+};
+
 /** 两个分段的 dasharray / dashoffset 在 EPSILON 内相同（只差四舍五入不算改动）。 */
 const sameNumbers = (a: string, b: string): boolean => ['stroke-dasharray', 'stroke-dashoffset'].every((name) => {
   const parse = (tag: string) => (presentation(tag, name) ?? '0').trim().split(/[\s,]+/).map(Number);
@@ -414,9 +524,18 @@ const fixSvg = (svg: string, intent: PieShape | null): { svg: string; fixed: num
     const solid0 = inner0 <= SOLID_INNER_MAX_PX;
     const shape: PieShape = intent ?? (solid0 ? 'solid' : 'donut');
     const outer = rootCoords ? allowedOuter(body, ring, outer0, inner0, viewBox) : outer0;
-    const inner = shape === 'solid'
+    let inner = shape === 'solid'
       ? 0
       : solid0 ? outer * (1 - DONUT_WIDTH_RATIO) : inner0 * (outer / outer0);
+    // 环形图中心文字放不进空心：扩内沿、必要时缩字（见 fitCenterText）。
+    if (shape === 'donut' && rootCoords) {
+      const fit = fitCenterText(next, ring, ring.tags, outer, inner);
+      if (fit) {
+        if (fit.svg !== next) changed = true;
+        next = fit.svg;
+        inner = fit.inner;
+      }
+    }
     const rNew = shape === 'solid' ? outer / 2 : (outer + inner) / 2;
     const swNew = shape === 'solid' ? outer : outer - inner;
     if (Math.abs(rNew - ring.r) >= EPSILON || Math.abs(swNew - ring.sw) >= EPSILON) changed = true;

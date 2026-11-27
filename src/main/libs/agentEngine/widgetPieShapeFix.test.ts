@@ -226,3 +226,113 @@ describe('fixWidgetPieShape：环外裸百分比', () => {
     expect(fixWidgetPieShape(svg, DONUT_BRIEF).code).toContain('数据来源：2026');
   });
 });
+
+/**
+ * 2026-11-27 会话 e47ce8ff（cv_890a3fb1）：环形图 r=120（C≈753.98），每段 dasharray 写成「段长 377」——
+ * 间隔只有半圈，各段在一圈内重复两次互相盖住（D、E 各出现两块，A、B 只剩一半）。段长 / 起点都对，
+ * 周期 < 90% 周长使 isArcSegment 不认，修正与校验全部放行。下面是落盘 SVG 正文。
+ */
+const HALF_GAP_DONUT = '<svg data-chart="pie" width="100%" viewBox="0 0 680 460" role="img">'
+  + '<g data-chart="pie" transform="rotate(-90 250 180)">'
+  + [['A', 20, '149.2', '0', 'style="stroke:var(--accent-fill)"'], ['B', 30, '224.2', '-150.8', 'style="stroke:var(--ok)"'],
+    ['C', 10, '73.7', '-376.99', 'stroke="var(--warn)"'], ['D', 25, '186.5', '-452.39', 'stroke="var(--danger)"'],
+    ['E', 15, '111.1', '-640.88', 'stroke="var(--muted)"']]
+    .map(([x, pct, dash, offset, color]) => `<circle cx="250" cy="180" r="120" fill="none" stroke-width="60" stroke-linecap="butt"\n      stroke-dasharray="${dash} 377" stroke-dashoffset="${offset}"\n      data-x="${x}" data-y="${pct}%" data-pct="${pct}%" data-series="${x}" ${color}/>`).join('')
+  + '</g>'
+  + '<text x="250" y="166" text-anchor="middle" dominant-baseline="central" style="font-size:13px" data-pie-center="label">合计</text>'
+  + '<text x="250" y="188" text-anchor="middle" dominant-baseline="central" style="font-size:24px" data-pie-center="value">100%</text>'
+  + '<g style="font-size:12px">' + [86, 120, 154, 188, 222].map((y, index) =>
+    `<rect x="430" y="${y}" width="12" height="12" rx="2"/><text x="450" y="${y + 6}" dominant-baseline="central">${'ABCDE'[index]} ${[20, 30, 10, 25, 15][index]}%</text>`).join('')
+  + '</g></svg>';
+
+describe('fixWidgetPieShape：dasharray 间隔不足一整圈', () => {
+  test('现场环形图：校验报周期过短；修正按 data-pct 重算成「段长 C」，修完零 issue', () => {
+    const before = findPieGeometryIssues(HALF_GAP_DONUT);
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ kind: 'pie-segment-mismatch', severe: true });
+    expect(before[0].description).toContain('短于周长 754');
+
+    const { code, fixed } = fixWidgetPieShape(HALF_GAP_DONUT, DONUT_BRIEF);
+    expect(fixed).toBe(1);
+    const segments = circles(code);
+    expect(segments).toHaveLength(5);
+    // 环几何不动（外沿 150、内沿 90），只改 dash：C = 753.98
+    expect(segments.every(tag => num(tag, 'r') === 120 && num(tag, 'stroke-width') === 60)).toBe(true);
+    expect(segments[0]).toContain('stroke-dasharray="148.8 753.98" stroke-dashoffset="0"');
+    expect(segments[3]).toContain('stroke-dasharray="186.5 753.98" stroke-dashoffset="-452.39"');
+    expect(segments[4]).toContain('stroke-dasharray="111.1 753.98" stroke-dashoffset="-640.88"');
+    expect(code.match(/data-pie-center/g)).toHaveLength(2);
+    expect(findPieGeometryIssues(code)).toEqual([]);
+    expect(findPieBoundsIssues(code)).toEqual([]);
+    expect(fixWidgetPieShape(code, DONUT_BRIEF)).toEqual({ code, fixed: 0 });
+  });
+});
+
+/**
+ * 2026-11-27「春节出行方式占比」环形图：中心「74.6亿人次」24px，内沿只有外沿的三分之一，
+ * 字压在环上；悬浮时中心换成「公路营业性客运」等更长的名称，同样压环。
+ */
+const TRAVEL = [['自驾出行', '74.6亿人次', 79.3], ['公路营业性客运', '12.8亿人次', 13.6], ['铁路', '5.38亿人次', 5.7], ['民航', '0.94亿人次', 1.4]] as const;
+const travelDonut = (r: number, sw: number) => {
+  const C = 2 * Math.PI * r;
+  let cumulative = 0;
+  return '<svg data-chart="pie" viewBox="0 0 680 420"><g transform="rotate(-90 340 170)">'
+    + TRAVEL.map(([x, y, pct]) => {
+      const length = C * pct / 100;
+      const tag = `<circle cx="340" cy="170" r="${r}" fill="none" stroke-width="${sw}" stroke-dasharray="${(length - 2).toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-cumulative).toFixed(2)}" data-x="${x}" data-y="${y}" data-pct="${pct}%"/>`;
+      cumulative += length;
+      return tag;
+    }).join('')
+    + '</g>'
+    + '<text x="340" y="152" text-anchor="middle" dominant-baseline="central" style="font-size:12px;fill:var(--muted)" data-pie-center="label">自驾出行</text>'
+    + '<text x="340" y="176" text-anchor="middle" dominant-baseline="central" style="font-size:24px;font-weight:500" data-pie-center="value">74.6亿人次</text>'
+    + '<text x="340" y="198" text-anchor="middle" dominant-baseline="central" style="font-size:12px;fill:var(--muted)" data-pie-center="pct">79.3%</text>'
+    + '</svg>';
+};
+const ringOf = (code: string) => {
+  const tag = circles(code)[0];
+  const r = num(tag, 'r');
+  const sw = num(tag, 'stroke-width');
+  return { outer: r + sw / 2, inner: r - sw / 2 };
+};
+const centerAttr = (code: string, role: string, pattern: RegExp) => {
+  const tag = new RegExp(`<text\\b[^>]*data-pie-center="${role}"[^>]*>`).exec(code)?.[0] ?? '';
+  return Number(pattern.exec(tag)?.[1]);
+};
+const fontOf = (code: string, role: string) => centerAttr(code, role, /font-size:([0-9.]+)px/);
+
+describe('fixWidgetPieShape：环形图中心文字放不进空心', () => {
+  test('现场：外沿不变，内沿扩到放得下中心文字（含悬浮换上的长名称），字号不动', () => {
+    const before = travelDonut(95, 90); // 外沿 140、内沿 50
+    const { code, fixed } = fixWidgetPieShape(before, '春节出行方式占比环形图');
+    expect(fixed).toBe(1);
+    const { outer, inner } = ringOf(code);
+    expect(outer).toBeCloseTo(140, 1);
+    // 「74.6亿人次」24px 宽约 130，框角离圆心约 67；加 4px 余量
+    expect(inner).toBeGreaterThan(70);
+    expect(inner).toBeLessThan(75);
+    expect(fontOf(code, 'value')).toBe(24);
+    expect(findPieGeometryIssues(code)).toEqual([]);
+    expect(fixWidgetPieShape(code, '春节出行方式占比环形图')).toEqual({ code, fixed: 0 });
+  });
+
+  test('环太小、内沿扩到 0.7R 仍放不下：按比例缩小中心文字与行距', () => {
+    const { code } = fixWidgetPieShape(travelDonut(55, 50), '环形图'); // 外沿 80、内沿 30
+    const { outer, inner } = ringOf(code);
+    expect(inner).toBeCloseTo(outer * 0.7, 1);
+    const value = fontOf(code, 'value');
+    expect(value).toBeLessThan(24);
+    expect(value).toBeGreaterThan(16);
+    expect(fontOf(code, 'label')).toBeLessThan(12);
+    // 行距跟着收：value 行仍在 label 行下方、离圆心更近
+    const y = (role: string) => centerAttr(code, role, /\sy="([0-9.]+)"/);
+    expect(y('label')).toBeGreaterThan(152);
+    expect(y('pct')).toBeLessThan(198);
+    expect(fixWidgetPieShape(code, '环形图')).toEqual({ code, fixed: 0 });
+  });
+
+  test('中心文字本来就放得下时不动', () => {
+    const roomy = travelDonut(115, 50); // 外沿 140、内沿 90
+    expect(fixWidgetPieShape(roomy, '环形图').fixed).toBe(0);
+  });
+});

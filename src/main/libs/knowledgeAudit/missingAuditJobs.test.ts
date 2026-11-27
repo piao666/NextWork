@@ -51,7 +51,7 @@ describe('missing audit jobs during asynchronous processing', () => {
     new KnowledgeAuditCoordinator({
       store,
       getOwnerScope: () => ownerScope,
-      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb' }),
+      getTianwenConfig: () => ({ apiKey: 'test', kbId: 'kb', autoConflictCheck: true }),
       uploadFileToKb: async () => ({ success: true, documentId: 'unused-cloud-document' }),
       notifyChanged: (event) => changedEvents.push(event),
       ...overrides,

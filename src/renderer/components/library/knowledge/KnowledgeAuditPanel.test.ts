@@ -15,6 +15,10 @@ import {
 } from '../../../../shared/knowledgeAudit/constants';
 import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
 
+vi.mock('./useTianwenAutoConflictCheck', () => ({
+  useTianwenAutoConflictCheck: () => true,
+}));
+
 // Seed loaded jobs without mounting Electron; retain real React refs and button handlers.
 const state = vi.hoisted(() => ({
   jobs: [] as KnowledgeAuditJobDetail[],

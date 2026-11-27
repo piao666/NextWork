@@ -1553,6 +1553,43 @@ test('splitAssistantContentByCanvasEmbeds: ignores unsafe urls and non-assistant
   )).toHaveLength(1);
 });
 
+// 2026-11-27 诊断包 a61e84ae：qwen3.6-plus 丢了 embed 外壳，正文只写了裸 `[cv_…]`，id 原文露在界面上。
+const BARE_REF_ID = 'cv_a6c6d42c09e6465cbadbdc25ab8d9ce6';
+
+test('splitAssistantContentByCanvasEmbeds: renders a bare `[cv_…]` ref as a card', () => {
+  const content = `以下是四个一线城市1-6月的销量对比：\n\n[${BARE_REF_ID}]\n\n从数据可以看出：\n- **深圳4月**以19万件领跑`;
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text']);
+  const card = segments[1];
+  if (card.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(card.payload.viewId).toBe(BARE_REF_ID);
+  expect(card.payload.url).toBe(`/__openclaw__/canvas/documents/${BARE_REF_ID}/index.html`);
+  expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('cv_'))).toBe(false);
+  expect(stripCanvasEmbedMarkers(content)).not.toContain('cv_');
+});
+
+test('splitAssistantContentByCanvasEmbeds: leaves non-id brackets, markdown links, code and fences alone', () => {
+  for (const content of [
+    '编造的 [cv_placeholder] 不是卡片',
+    `[${BARE_REF_ID}](https://example.com) 是链接`,
+    `[${BARE_REF_ID}]: https://example.com`,
+    `行内代码 \`[${BARE_REF_ID}]\``,
+    `示例：\n\`\`\`\n[${BARE_REF_ID}]\n\`\`\``,
+  ]) {
+    expect(splitAssistantContentByCanvasEmbeds(content)).toEqual([{ kind: 'text', text: content }]);
+  }
+});
+
+test('splitAssistantContentByCanvasEmbeds: a regular embed and a bare ref in one message both render', () => {
+  const other = 'cv_f59bc25069bc4c96a4e92956fdadb9a6';
+  const segments = splitAssistantContentByCanvasEmbeds(
+    `第一节\n\n[embed ref="${other}" title="图一" /]\n\n第二节\n\n[${BARE_REF_ID}]`,
+  );
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text', 'canvas']);
+  const ids = segments.flatMap(segment => (segment.kind === 'canvas' ? [segment.payload.viewId] : []));
+  expect(ids).toEqual([other, BARE_REF_ID]);
+});
+
 test('stripCanvasEmbedMarkers: removes the shortcode and collapses leftover blank lines', () => {
   const content = '第一段\n\n[embed ref="cv_1" /]\n\n第二段';
   expect(stripCanvasEmbedMarkers(content)).toBe('第一段\n\n第二段');
@@ -1567,9 +1604,11 @@ describe('hidePartialTrailingCanvasEmbed', () => {
   });
 
   test('cuts shorter prefixes of the marker at the very end', () => {
-    for (const tail of ['[', '[e', '[emb', '[embed', '[EMBED']) {
+    for (const tail of ['[', '[e', '[emb', '[embed', '[EMBED', '[c', '[cv', '[cv_', '[cv_a6c6d42c']) {
       expect(hidePartialTrailingCanvasEmbed(`说明一\n\n${tail}`)).toBe('说明一');
     }
+    const finished = `说明一\n\n[${BARE_REF_ID}]`;
+    expect(hidePartialTrailingCanvasEmbed(finished)).toBe(finished);
   });
 
   test('keeps completed markers (all endings) untouched', () => {
@@ -1632,6 +1671,41 @@ test('resolveCanvasEmbedPayload: drops fabricated cv_-prefixed refs that are not
     if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
     expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
   }
+});
+
+// 2026-11-27（诊断包 050614b3）：模型把 `cv_00beba53ce064b52aae…` 抄成 `cv_00beba53ce064b52eaa…`。
+// 错 id 形态合法，原先被当「引用历史图」放行 → Canvas document HTTP 404 空白卡片。
+test('resolveCanvasEmbedPayload: maps a mistyped view.id back to this turn\'s card', () => {
+  const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+  const otherId = 'cv_a229caa730a648bf9ca63e1ed0f2cd53';
+  const sources = [
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${otherId}/index.html`, viewId: otherId, title: '一年中什么时候买最便宜' },
+      aliases: ['promo-price-timeline', '一年中什么时候买最便宜'],
+    },
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${realId}/index.html`, viewId: realId, title: '下单前四步自查' },
+      aliases: ['order-checklist-flow', '下单前四步自查'],
+    },
+  ];
+  const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+  // 带标题（现场原文）与不带标题都要映射回去。
+  for (const marker of [
+    `[embed ref="${typoId}" title="下单前四步自查" height="300" />`,
+    `[embed ref="${typoId}" height="300" /]`,
+  ]) {
+    const [segment] = splitAssistantContentByCanvasEmbeds(marker);
+    if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+    const resolved = resolveCanvasEmbedPayload(segment.payload, sources);
+    expect(resolved?.viewId).toBe(realId);
+    expect(resolved?.url).toBe(`/__openclaw__/canvas/documents/${realId}/index.html`);
+    expect(resolved?.preferredHeight).toBe(300);
+  }
+  // 与本轮卡片都差很远的真实 id 仍按「引用历史图」放行，不会被误映射。
+  const historyId = 'cv_e940905e6906474081e73a9a68591aa4';
+  const [history] = splitAssistantContentByCanvasEmbeds(`[embed ref="${historyId}" /]`);
+  if (history.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(history.payload, sources)?.viewId).toBe(historyId);
 });
 
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，

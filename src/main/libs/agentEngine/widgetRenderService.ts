@@ -21,6 +21,11 @@ import { fixWidgetChartKind } from './widgetChartKindFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
 import { fixWidgetDualAxisScale, fixWidgetLineAxisScale } from './widgetDualAxisFix';
 import { compactWidgetFlowRows } from './widgetFlowRowCompact';
+import { fixWidgetGroupedBarLayout } from './widgetGroupedBarLayout';
+import { flattenWidgetGroupTranslates } from './widgetGroupTranslateFlatten';
+import { gapWidgetLabelLines } from './widgetLabelLineGap';
+import { checkLaneBriefAssignments } from './widgetLaneAssignment';
+import { alignWidgetLegends } from './widgetLegendAlign';
 import { fixWidgetLineAnnotations } from './widgetLineAnnotateFix';
 import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
@@ -293,6 +298,8 @@ export class WidgetRenderService {
   private readonly tracker: WidgetDissatisfactionTracker;
   private readonly drafts = new WidgetDraftStore();
   private readonly turnQuota: WidgetTurnQuota;
+  /** 已因泳道归属没写全退回过的图（会话 + 用户消息 + 标题），见 handle 里的门禁。 */
+  private readonly laneGateBlocked = new Set<string>();
 
   constructor(private readonly deps: WidgetRenderServiceDeps) {
     this.tracker = deps.tracker ?? new WidgetDissatisfactionTracker();
@@ -329,6 +336,18 @@ export class WidgetRenderService {
     if (overBudget) {
       log(`[WidgetRender] blocked: flow brief over decision budget (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}, decisions=${countBriefFlowDecisions(parsed.brief)}).`);
       return { action: 'block', reason: overBudget };
+    }
+    // 泳道图说明书没写全节点归属时先退回主模型补上（见 checkLaneBriefAssignments）。同一轮同一张图
+    // 只退回一次：补完仍读不全（写法太散）就放行，出图后照样按读得出的归属核对，不让用户卡在来回退。
+    const laneGap = checkLaneBriefAssignments(request.title, parsed.brief);
+    if (laneGap) {
+      const gateKey = `${session?.sessionId ?? request.sessionKey}\u0000${session?.userMessageId ?? ''}\u0000${(request.title ?? '').trim().toLowerCase()}`;
+      if (!this.laneGateBlocked.has(gateKey)) {
+        this.laneGateBlocked.add(gateKey);
+        log(`[WidgetRender] blocked: swimlane brief missing lane assignments (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}).`);
+        return { action: 'block', reason: laneGap };
+      }
+      log(`[WidgetRender] swimlane brief still missing lane assignments after one retry, rendering anyway (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}).`);
     }
 
     const sessionId = session?.sessionId ?? `key:${request.sessionKey}`;
@@ -429,8 +448,12 @@ export class WidgetRenderService {
           });
           const extracted = extractWidgetCode(reply);
           if (!extracted) throw new Error('reply contained no svg/html code');
+          // 平移分组展开成根坐标（见 widgetGroupTranslateFlatten，2026-11-27 诊断包「饼图异常」：
+          // 图例项各包一层 translate，下游只读自身坐标，叠字误报、图例全染成 A 色、饼压图例没修）。
+          // 须在所有后处理之前：它们都按根坐标系工作。
+          const flattened = flattenWidgetGroupTranslates(extracted);
           // 程序修正「差几像素没接上」的连线端点（见 widgetConnectorSnap），不再为此重画。
-          let { code, snapped } = snapWidgetConnectors(extracted);
+          let { code, snapped } = snapWidgetConnectors(flattened.code);
           // 程序修正文字排版写坏的 style 声明（见 widgetTextNormalize），不再为此重画。
           const normalized = normalizeWidgetText(code);
           code = normalized.code;
@@ -450,6 +473,10 @@ export class WidgetRenderService {
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
+          // 程序重排分组柱状图的横向布局（见 widgetGroupedBarLayout，2026-11-27 诊断包 0ff7619e：
+          // 组宽大于组间距，相邻两天的柱互相压住）。须在改色之前：改色按 data-series 认系列，与位置无关。
+          const groupedBars = fixWidgetGroupedBarLayout(code);
+          code = groupedBars.code;
           // 程序校正双轴图两侧刻度与各系列位置（见 widgetDualAxisFix），不再为此重画。
           // 须在改色之前：改色按折线顶点与数据点重合来认折线。
           const dualAxis = fixWidgetDualAxisScale(code);
@@ -485,6 +512,15 @@ export class WidgetRenderService {
           // 须在 widgetPieBounds 之后：那边按模型排版用的半径把越界的实心饼缩回来。
           const pieShape = fixWidgetPieShape(code, graphHint);
           code = pieShape.code;
+          // 图例文字与色块垂直居中对齐（见 widgetLegendAlign，2026-11-27「春节出行方式占比」：
+          // 文字按字母基线写在色块中心线上，整排色块看着浮在字上方）。
+          const legendAlign = alignWidgetLegends(code);
+          code = legendAlign.code;
+          // 连线压在文字上（泳道名、分支标签）的那一段用遮罩挖掉，不挪坐标（见 widgetLabelLineGap，
+          // 2026-11-27「采购申请审批泳道图」）。放在几何修复之前：挖空后不再算压线，不为此白跑一轮修复；
+          // 修复版同样会再挖一次。
+          const labelGap = gapWidgetLabelLines(code);
+          code = labelGap.code;
           // 修复固定交给首选模型（flash，或连续不满后的 pro）关思考做，不跟随出图模型：
           // 2026-11-26 诊断包 d7c2e1c6 回落到 qwen 出图后，修复也走 qwen，60 秒超时没修成。
           const repair = await this.repairSevereGeometry({
@@ -501,7 +537,7 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, grouped bars fixed ${groupedBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
@@ -611,15 +647,15 @@ export class WidgetRenderService {
       });
       const extracted = extractWidgetCode(reply);
       if (!extracted) throw new Error('repair reply contained no svg/html code');
-      const snappedResult = snapWidgetConnectors(extracted);
+      const snappedResult = snapWidgetConnectors(flattenWidgetGroupTranslates(extracted).code);
       const scaled = fixWidgetLineAxisScale(
-        fixWidgetDualAxisScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code,
+        fixWidgetDualAxisScale(fixWidgetGroupedBarLayout(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code,
       ).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
-      const code = fixWidgetPieShape(
+      const code = gapWidgetLabelLines(alignWidgetLegends(fixWidgetPieShape(
         fixWidgetPieBounds(fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code).code,
         [options.title, options.brief].filter(Boolean).join('\n'),
-      ).code;
+      ).code).code).code;
       const snapped = snappedResult.snapped;
       const afterIssues = severeIssuesOf(code, options.briefContext);
       const after = afterIssues.length;
@@ -672,5 +708,6 @@ export class WidgetRenderService {
   clearSession(sessionId: string): void {
     this.tracker.clear(sessionId);
     this.drafts.clear(sessionId);
+    for (const key of this.laneGateBlocked) if (key.startsWith(`${sessionId}\u0000`)) this.laneGateBlocked.delete(key);
   }
 }

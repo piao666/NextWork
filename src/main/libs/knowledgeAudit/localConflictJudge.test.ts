@@ -227,3 +227,70 @@ describe('judgeClaimPair — 验收标准核心场景', () => {
     expect(result.scopeOverlap).toBe(true);
   });
 });
+
+describe('judgeClaimPair — 误报收敛（精度优先）', () => {
+  test('document metadata (publish date / version number) is not a conflict', () => {
+    const publishLeft = claim({ subject: '产品', predicate: '发布日期', value: '2026-10-15' });
+    const publishRight = claim({ subject: '产品', predicate: '发布日期', value: '2026-11-20' });
+    expect(judgeClaimPair(side(publishLeft), side(publishRight)).relationType)
+      .toBe(KnowledgeRelationType.Related);
+
+    const versionLeft = claim({ subject: '产品', predicate: '版本号', value: 'v2.3.0' });
+    const versionRight = claim({ subject: '产品', predicate: '版本号', value: 'v2.4.0' });
+    expect(judgeClaimPair(side(versionLeft), side(versionRight)).relationType)
+      .toBe(KnowledgeRelationType.Related);
+  });
+
+  test('config paths / identifiers are not conflicts', () => {
+    const left = claim({
+      subject: '产品级默认配置',
+      predicate: '读取顺序',
+      value: '环境变量 > settings.json > product.json（内置默认值）',
+    });
+    const right = claim({
+      subject: '产品级默认配置',
+      predicate: '读取顺序',
+      value: '环境变量 ＞ settings.json > proauct.json（内置默认值）',
+    });
+
+    expect(judgeClaimPair(side(left), side(right)).relationType)
+      .toBe(KnowledgeRelationType.Related);
+  });
+
+  test('free-text descriptions with different wording are complements, not conflicts', () => {
+    const left = claim({ subject: '报销单', predicate: '审批流程', value: '直属主管审批，财务复核' });
+    const right = claim({ subject: '报销单', predicate: '审批流程', value: '主管审批后财务打款' });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Complements);
+    expect(result.recommendation).toBe('none');
+  });
+
+  test('OCR-level typos in the same value are the same fact', () => {
+    const left = claim({ predicate: '压缩模型', value: 'qwen3.6-flash' });
+    const right = claim({ predicate: '压缩模型', value: 'qwen3.6-f1ash' });
+
+    expect(judgeClaimPair(side(left), side(right)).relationType)
+      .toBe(KnowledgeRelationType.SameFact);
+  });
+
+  test('date values that do not overlap are version evolution, not conflict', () => {
+    const left = claim({ predicate: '上线时间', value: '2026-01-01', effectiveFrom: '2026-01-01', effectiveTo: '2026-06-30' });
+    const right = claim({ predicate: '上线时间', value: '2026-07-01', effectiveFrom: '2026-07-01' });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Supersedes);
+  });
+
+  test('a version number difference is recorded but does not block', () => {
+    const left = claim({ subject: '接口', predicate: '接口版本', value: 'v1.0.0' });
+    const right = claim({ subject: '接口', predicate: '接口版本', value: 'v2.0.0' });
+
+    const result = judgeClaimPair(side(left), side(right));
+
+    expect(result.relationType).toBe(KnowledgeRelationType.Uncertain);
+    expect(result.confidence).toBeLessThan(0.65);
+  });
+});

@@ -175,6 +175,32 @@ describe('ModelKnowledgeExtractor', () => {
     }
   });
 
+  test('模型返回 0 条事实时用规则事实补齐，并如实标注 hybrid', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { client } = fakeModelClient({
+        summary: '模型摘要',
+        keywords: ['模型关键词'],
+        entities: [],
+        claims: [],
+        extractionConfidence: 0,
+      });
+      const extractor = new ModelKnowledgeExtractor({ modelClient: client });
+
+      const knowledge = await extractor.extract({
+        document: doc('生产环境接口超时时间为60秒。'),
+        mode: KnowledgeExtractionMode.Model,
+      });
+
+      expect(knowledge.extractionMode).toBe(KnowledgeExtractionMode.Hybrid);
+      expect(knowledge.summary).toBe('模型摘要');
+      expect(knowledge.claims.length).toBeGreaterThanOrEqual(1);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test('rules 模式直接走规则，不调用模型', async () => {
     const { client, calls } = fakeModelClient(MODEL_KNOWLEDGE);
     const extractor = new ModelKnowledgeExtractor({ modelClient: client });

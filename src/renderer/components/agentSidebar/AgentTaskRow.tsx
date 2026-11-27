@@ -238,7 +238,9 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
   const isActivityRow = !!contextLabel;
   const scheduledTaskLabel = i18nService.t('myAgentSidebarScheduledTask');
-  const showRunningStatus = task.status === CoworkSessionStatusValue.Running;
+  const showRunningStatus =
+    task.status === CoworkSessionStatusValue.Running
+    || task.indicator === AgentSidebarIndicator.Running;
   const showCompletedStatus = task.indicator === AgentSidebarIndicator.CompletedUnread;
   const showErrorStatus = task.status === CoworkSessionStatusValue.Error;
   // 左侧插槽（absolute left-1）同时只容纳一个标记：状态标记与任务类型标记

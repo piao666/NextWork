@@ -76,7 +76,12 @@ const submitArtifactsToKnowledgeAudit = async (
         filePaths: [artifact.filePath],
         sourceType: KnowledgeAuditSourceType.AgentGenerated,
       });
-      if (result.batchId || (result.skippedCount ?? 0) > 0 || (result.ignoredCount ?? 0) > 0) {
+      if (
+        result.batchId
+        || (result.skippedCount ?? 0) > 0
+        || (result.ignoredCount ?? 0) > 0
+        || (result.oversizedCount ?? 0) > 0
+      ) {
         auditSubmittedFingerprints.set(normalizedPath, fingerprint);
       } else {
         console.debug('[KnowledgeAudit] Generated document was not accepted for local audit.');

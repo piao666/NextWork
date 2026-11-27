@@ -354,7 +354,9 @@ contextBridge.exposeInMainWorld('electron', {
     getState: () => ipcRenderer.invoke(DocClassifyIpc.GetState),
     getModelConfigStatus: () => ipcRenderer.invoke(DocClassifyIpc.GetModelConfigStatus),
     addFiles: () => ipcRenderer.invoke(DocClassifyIpc.AddFiles),
+    organize: () => ipcRenderer.invoke(DocClassifyIpc.Organize),
     organizeAll: () => ipcRenderer.invoke(DocClassifyIpc.OrganizeAll),
+    undoOrganize: () => ipcRenderer.invoke(DocClassifyIpc.UndoOrganize),
     placePending: () => ipcRenderer.invoke(DocClassifyIpc.PlacePending),
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) =>
       ipcRenderer.invoke(DocClassifyIpc.MoveDocument, docId, eventId, newEventName),
@@ -944,6 +946,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubagentList, { parentSessionId }),
     listSubagentSessionsByAgent: (options: { agentId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    listRunningSubagentParentSessionIds: () =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentRunningParents),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
     // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在 main.ts 的

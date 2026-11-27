@@ -896,6 +896,20 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(extractCanvasEmbedReferences('没有标记的正文')).toEqual([]);
   });
 
+  test('裸 `[cv_…]`（诊断包 a61e84ae，丢了 embed 外壳）也算引用；编造 id、链接、围栏里的不算', () => {
+    const text = [
+      `以下是销量对比：\n\n[${REAL_ID}]\n\n从数据可以看出`,
+      '[cv_placeholder]',
+      `[${REAL_ID}](https://example.com)`,
+      '```\n[cv_00000000000000000000000000000000]\n```',
+    ].join('\n');
+    expect(extractCanvasEmbedReferences(text)).toEqual([{ ref: REAL_ID }]);
+    expect(findDanglingCanvasEmbedRefs(extractCanvasEmbedReferences(`[${REAL_ID}]`), {
+      ...baseContext,
+      turnViewIds: new Set([REAL_ID]),
+    })).toEqual([]);
+  });
+
   test('现场形态：本轮零 show_widget + 编造 ref → 悬空', () => {
     const refs = extractCanvasEmbedReferences('[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]');
     expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual(['cv_placeholder']);
@@ -927,6 +941,23 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
       extractCanvasEmbedReferences('[embed ref="whatever" title="用户登录流程图" /]'),
       { ...baseContext, turnAliases: aliases },
     )).toEqual([]);
+  });
+
+  // 2026-11-27 诊断包 050614b3：模型把 view.id 的 `aae` 抄成 `eaa`，盘上没有该文档。
+  test('抄错几个字符的 view.id：能映射回本轮卡片 → 不算；离本轮卡片都远 → 仍悬空', () => {
+    const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+    const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+    const refs = extractCanvasEmbedReferences(`[embed ref="${typoId}" height="300" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set([realId, 'cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set(['cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([typoId]);
   });
 
   test('悬空可重试，且重驱判词点名悬空的 ref', () => {

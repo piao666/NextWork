@@ -1004,3 +1004,42 @@ describe('WidgetRenderService 出图总时限（2026-11-26 诊断包 d7c2e1c6 �
     expect(generate).toHaveBeenCalledTimes(1);
   });
 });
+
+// 2026-11-27 会话 6b3aed25：泳道归属没写进说明书时出图模型按版式就近摆，「修改采购单」进了部门主管泳道。
+describe('WidgetRenderService 泳道图说明书必须写明节点归属', () => {
+  const NARRATIVE = [
+    '修改上一张图: 否',
+    '用户明确不满: 否',
+    '图型：泳道图',
+    '泳道：客户、客服、仓储',
+    '1. 客户 → 提交退货申请',
+    '2. 客服 → 审核退货信息 → 判定菱形：审核通过？',
+    '   - 否 → 通知客户驳回原因 → 流程结束',
+    '3. 客户 → 寄回商品',
+  ].join('\n');
+
+  test('没写归属：先退回一次（不出图）；同一张图再交一次就放行，不来回退', async () => {
+    const generate = vi.fn().mockResolvedValue(SVG);
+    const service = createService(generate);
+    const first = await service.handle({ ...request(NARRATIVE), title: '退货流程泳道图' });
+    expect(first).toMatchObject({ action: 'block' });
+    expect(first.action === 'block' && first.reason).toContain('没有写明每个节点属于哪条泳道');
+    expect(generate).not.toHaveBeenCalled();
+    const second = await service.handle({ ...request(NARRATIVE), title: '退货流程泳道图' });
+    expect(second).toMatchObject({ action: 'replace' });
+  });
+
+  test('按泳道分组写全了：直接出图', async () => {
+    const generate = vi.fn().mockResolvedValue(SVG);
+    const brief = [
+      '修改上一张图: 否',
+      '用户明确不满: 否',
+      '图型：泳道图',
+      '泳道：客户、客服',
+      '- 客户泳道：「提交退货申请」',
+      '- 客服泳道：「审核退货信息」',
+      '- 提交退货申请 → 审核退货信息',
+    ].join('\n');
+    expect(await createService(generate).handle({ ...request(brief), title: '退货流程泳道图' })).toMatchObject({ action: 'replace' });
+  });
+});
