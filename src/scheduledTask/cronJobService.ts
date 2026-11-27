@@ -39,7 +39,6 @@ import {
 } from './constants';
 import {
   clearAutoFallbackLedger,
-  markAutoFallbackRestoreBlocked,
   readAutoFallbackLedger,
   writeAutoFallbackLedger,
 } from './cronAutoFallbackLedger';
@@ -2975,17 +2974,13 @@ export class CronJobService {
     const entry = readAutoFallbackLedger(db, jobId);
     if (!entry) return;
 
-    // [2026-11-24] 恢复前预检（治本）：原模型已被移出引擎 allowlist（模型下架/
-    // 渠道清退）时恢复 = 复活死循环——「切 Auto → 成功 → 恢复 → 起跑秒拒 ×N →
-    // 再切 Auto」每 15 分钟转一圈（现场 job 5ae2d03a「查询北京天气」：模型
-    // lobsterai-server/qwen3.5-plus 被清退，13:41-13:53 转了 4 圈）。这种「成功
-    // 也治不好原模型」的确定性失败，出路是提示用户重选模型，而不是反复回装。
-    // 只信「确定不在」（=== false）；判不了（null / 钩子缺席）维持旧行为照恢复
-    //——预检是优化不是闸，别把「读不到配置」误当成「模型没了」。
-    if (this.isModelAllowedByEngine?.(entry.originalModel) === false) {
-      this.blockAutoFallbackRestore(db, jobId, entry);
-      return;
-    }
+    // [2026-11-27 用户拍板「改回去」] 撤销 1124 的恢复前预检：**Auto 成功一律
+    // 换回原模型**——哪怕模型确定已下架（用户原话：「成功后重新换回原来的模型，
+    // 重复 1-3 次报错」；确认接受循环后果）。预检曾以「死循环治不好」为由留在
+    // Auto 静默跑，但用户明确要回这个循环：失败就是失败（1-3 次原模型报错）、
+    // 成功就是成功（第 4 次起 Auto 跑成、换回）、循环重复——任务配置永远跟着
+    // 用户钉的模型走，不被系统永久旁路。1124 的死循环现场不再算问题。
+    // isModelAllowedByEngine 钩子保留（判据还有别的消费面），这里不再调用。
 
     this.autoFallbackActionsInFlight.add(jobId);
     console.log(
@@ -3028,38 +3023,6 @@ export class CronJobService {
         this.autoFallbackActionsInFlight.delete(jobId);
       }
     })();
-  }
-
-  /**
-   * [2026-11-24] 恢复受阻（预检判原模型确定不在引擎 allowlist）。[2026-11-27
-   * 用户拍板终态口径] **兜底链整体照走**：3 次报错换模型、6 次自动关闭——模型
-   * 不可用不是例外，连败照常攒，第 4 个周期起切 Auto 用可用模型跑，跑成就是
-   * 干净的成功；Auto 阶段**不往会话落任何提示**（不报错、不写回、不落「模型
-   * 已不可用」红字——那是 1126 现场「成功与红字并存」的病灶）。原模型确定
-   * 死了 → 恢复只会复活「切 Auto → 成功 → 恢复 → 秒拒 → 再切 Auto」死循环
-   * （1124 现场每 15 分钟转一圈），所以不恢复、留在 Auto 继续跑，台账打标防重。
-   * 出口：用户在表单里重选模型（清台账）/ 原模型回到 allowlist（下一轮成功走
-   * 正常恢复）。同步（在 poll 尾段被调）、不许抛。
-   */
-  private blockAutoFallbackRestore(
-    db: import('better-sqlite3').Database,
-    jobId: string,
-    entry: { originalModel: string; restoreBlockedNotifiedAtMs?: number },
-  ): void {
-    if (entry.restoreBlockedNotifiedAtMs) return; // 已处理过：保持 Auto 静默跑。
-    console.warn(
-      `[CronJobService] job ${jobId} succeeded on Auto fallback but the pinned model `
-      + `"${entry.originalModel}" is no longer allowed by the engine → keeping Auto silently `
-      + `(no restore loop, no in-chat notice).`,
-    );
-    try {
-      markAutoFallbackRestoreBlocked(db, jobId);
-    } catch (error) {
-      console.warn(
-        `[CronJobService] failed to mark restore-blocked for job ${jobId}; skipping this round.`,
-        error,
-      );
-    }
   }
 
   /**

@@ -2821,7 +2821,11 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     }
   });
 
-  test('恢复受阻：预检判 false → 不写回、不落任何提示，留在 Auto 静默跑', async () => {
+  // [2026-11-27 用户拍板「改回去」] 撤销 1124 的恢复前预检：Auto 成功一律换回
+  // 原模型——哪怕引擎判它确定不在 allowlist（用户原话「成功后重新换回原来的
+  // 模型，重复 1-3 次报错」，确认接受循环后果）。防回潮钉子：isModelAllowedByEngine
+  // 判 false 也必须照恢复（预检已删，不再有任何「留在 Auto」的分支）。
+  test('恢复恒走：预检判 false（原模型确定下架）也照常换回原模型并清台账', async () => {
     const job = makeFallbackJob();
     const restoreBlocked = vi.fn();
     const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
@@ -2838,28 +2842,23 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     await vi.waitFor(() =>
       expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
     );
-    const patchesAfterEngage = cronUpdatePatches.length;
-    // Auto 轮跑成，但原模型已下架 → 静默留在 Auto：不写回、不落任何提示条
-    //（1127 口径：Auto 阶段的成功是干净的成功，「模型不可用」提示与成功并存
-    // 正是 1126 现场的病灶）。
+    // Auto 轮跑成 → 换回原模型（哪怕 isModelAllowedByEngine 判 false）。
     setJob({
       ...job,
       payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
       state: successState(3),
     } as typeof job);
     service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 50));
 
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch =>
+        (patch.payload as { model?: string | null } | undefined)?.model
+        === 'lobsterai-server/qwen3.6-plus',
+      )).toBe(true),
+    );
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    // 恢复受阻钩子不再被唤（预检已删，没有「受阻」出口）。
     expect(restoreBlocked).not.toHaveBeenCalled();
-    expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
-      (patch.payload as { model?: string | null } | undefined)?.model
-      === 'lobsterai-server/qwen3.6-plus',
-    )).toBe(false);
-    // 台账保留且已打标（Auto 阶段继续，防重）。
-    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
-      originalModel: 'lobsterai-server/qwen3.6-plus',
-      restoreBlockedNotifiedAtMs: expect.any(Number),
-    });
     service.stopPolling();
   });
 
