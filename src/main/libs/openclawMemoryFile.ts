@@ -21,7 +21,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { type MemoryEditVersion, MemoryErrorCode, type MemorySupersessionSource, MemoryWrite } from '../../shared/memory/constants';
+import { type MemoryEditVersion, MemoryErrorCode, MemoryWrite } from '../../shared/memory/constants';
 import { normalizeSemanticKey, scoreSimilarity } from './memoryDedup';
 import {
   assertMemoryPathSafe,
@@ -190,23 +190,6 @@ export interface OpenClawMemoryWriteResult extends OpenClawMemoryEntry {
   matchScore?: number;
   /** `duplicate` 为真时，命中的已有条目的 id。 */
   matchedId?: string;
-  /** This write superseded and removed a previous active memory. */
-  replaced?: boolean;
-  /** Content fingerprint of the memory removed from active memory. */
-  replacedId?: string;
-}
-
-export interface MemorySupersessionTarget {
-  id?: string;
-  text?: string;
-  revision?: string;
-  entryRef?: number;
-}
-
-export interface MemorySupersessionAuditContext {
-  historyFilePath: string;
-  agentId: string;
-  source: MemorySupersessionSource;
 }
 
 export interface OpenClawMemoryStats {
@@ -585,18 +568,6 @@ function ensureDir(filePath: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
 }
 
-function appendMemoryHistoryEvent(filePath: string, event: Record<string, unknown>): void {
-  assertMemoryPathSafe(filePath);
-  ensureDir(filePath);
-  const descriptor = fs.openSync(filePath, 'a', 0o600);
-  try {
-    fs.writeFileSync(descriptor, `${JSON.stringify(event)}\n`, 'utf8');
-    fs.fsyncSync(descriptor);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-}
-
 function readFileOrEmpty(filePath: string): string {
   try {
     if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
@@ -800,138 +771,6 @@ export function updateMemoryEntry(
     writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
     console.debug(`${TAG} Memory entry committed.`);
     return updated;
-  });
-}
-
-export function supersedeMemoryEntry(
-  filePath: string,
-  target: MemorySupersessionTarget,
-  newText: string,
-  audit: MemorySupersessionAuditContext,
-): OpenClawMemoryWriteResult | null {
-  const incomingLines = serializeEntryLines(newText);
-  const { visible, annotations } = splitEntryAnnotations(blockDisplayText(incomingLines));
-
-  return withMemoryFileLockSync(filePath, () => {
-    const original = readMemoryContent(filePath);
-    const expectedHash = hashMemoryFileContent(original);
-    assertMemoryRevision(original, target.revision);
-    const { segments } = parseMemorySegments(original);
-    let index = -1;
-
-    if (target.id) {
-      index = findMemoryEntryIndex(segments, target.id, target.entryRef);
-    } else if (target.text) {
-      const expectedVisible = splitEntryAnnotations(
-        blockDisplayText(serializeEntryLines(target.text)),
-      ).visible;
-      const matches = segments.map((segment, segmentIndex) => ({ segment, segmentIndex }))
-        .filter(({ segment }) => segment.entry?.text === expectedVisible);
-      if (matches.length > 1) {
-        throw new MemoryFileError(
-          MemoryErrorCode.Conflict,
-          'Multiple active memories match the correction; manage them in Settings.',
-        );
-      }
-      index = matches[0]?.segmentIndex ?? -1;
-    }
-
-    if (index === -1) return null;
-    const superseded = segments[index].entry;
-    if (!superseded) return null;
-
-    const replacement: OpenClawMemoryEntry = {
-      id: fingerprint(visible),
-      text: visible,
-      ...(superseded.section ? { section: superseded.section } : {}),
-      ...(annotations ? { annotations } : {}),
-    };
-    if (superseded.text === replacement.text
-      && superseded.annotations?.raw === replacement.annotations?.raw) {
-      return { ...superseded, duplicate: true, matchScore: 1, matchedId: superseded.id };
-    }
-
-    const existingIndex = segments.findIndex((segment, segmentIndex) => (
-      segmentIndex !== index && segment.entry?.id === replacement.id
-    ));
-    const existing = existingIndex === -1 ? undefined : segments[existingIndex].entry;
-    const eventId = crypto.randomUUID();
-    const timestamp = new Date().toISOString();
-    const auditBase = {
-      version: 1,
-      eventId,
-      agentId: audit.agentId,
-      source: audit.source,
-      supersededAt: timestamp,
-      superseded: {
-        id: superseded.id,
-        text: superseded.text,
-        ...(superseded.section ? { section: superseded.section } : {}),
-      },
-      replacement: {
-        id: replacement.id,
-        text: replacement.text,
-        ...(replacement.section ? { section: replacement.section } : {}),
-      },
-    };
-
-    appendMemoryHistoryEvent(audit.historyFilePath, { ...auditBase, phase: 'prepared' });
-    let result: OpenClawMemoryWriteResult;
-    if (existing) {
-      segments.splice(index, 1);
-      const prev = index > 0 ? segments[index - 1] : undefined;
-      const next = index < segments.length ? segments[index] : undefined;
-      if (prev?.kind === 'verbatim' && next?.kind === 'verbatim'
-        && prev.lines[prev.lines.length - 1]?.trim() === '' && next.lines[0]?.trim() === '') {
-        prev.lines.pop();
-      }
-      result = {
-        ...existing,
-        duplicate: true,
-        matchScore: 1,
-        matchedId: existing.id,
-        replaced: true,
-        replacedId: superseded.id,
-      };
-    } else {
-      segments[index] = {
-        kind: 'entry',
-        lines: withAnnotations(incomingLines, annotations),
-        entry: replacement,
-      };
-      result = { ...replacement, replaced: true, replacedId: superseded.id };
-    }
-
-    try {
-      ensureDir(filePath);
-      ensureBackup(filePath, original);
-      writeMemoryFileAtomicSync(filePath, segmentsToContent(segments), { expectedHash });
-    } catch (error) {
-      try {
-        appendMemoryHistoryEvent(audit.historyFilePath, {
-          version: 1,
-          eventId,
-          phase: 'aborted',
-          abortedAt: new Date().toISOString(),
-        });
-      } catch (auditError) {
-        console.warn(`${TAG} Failed to record aborted supersession.`, auditError);
-      }
-      throw error;
-    }
-
-    try {
-      appendMemoryHistoryEvent(audit.historyFilePath, {
-        version: 1,
-        eventId,
-        phase: 'committed',
-        committedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      console.warn(`${TAG} Supersession committed with a pending audit marker.`, error);
-    }
-    console.debug(`${TAG} Memory entry superseded.`);
-    return result;
   });
 }
 
