@@ -1,57 +1,261 @@
 ---
 name: docx
-description: 'Word documents (.docx): create, edit, analyze, tracked changes, comments. Do not use for spreadsheets, presentations, or PDFs.'
-license: Proprietary. LICENSE.txt has complete terms
-official: true
+description: "Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files) or Word templates (.dotx files). Triggers include: any mention of 'Word doc', 'word document', '.docx', '.dotx', or requests to produce professional documents with formatting like tables of contents, headings, page numbers, or letterheads. Also use when extracting or reorganizing content from .docx or .dotx files, inserting or replacing images in documents, performing find-and-replace in Word files, working with tracked changes or comments, or converting content into a polished Word document. If the user asks for a 'report', 'memo', 'letter', 'template', or similar deliverable as a Word or .docx file, use this skill. Do NOT use for PDFs, spreadsheets, Google Docs, or general coding tasks unrelated to document generation."
+license: Complete terms in LICENSE.txt
 ---
+<!-- Modified from anthropics/skills (Apache-2.0): appended nextclaw environment-degradation section, 2026-11-26. -->
 
 # DOCX creation, editing, and analysis
 
-## Never quit Office COM (hard rule)
+<!-- nextclaw-mod: 2026-11-27 生成族收口到 L2。实测事故：路由把「起草合同」判给 docx（Selected docx），
+     模型照下表「Create → 写 docx npm 脚本」自己写 python-docx 直出，S1/S2 走了但 S3 被整个跳过，
+     三道门禁（normalize/validate/content_assert）零执行。产物那次侥幸对是因为模型手抄了 signature
+     参数，不是机制保证；同一环境上一轮就漂成 US Letter。故生成族必须先转 office-routing。 -->
 
-**Never** create an Office COM object (`New-Object -ComObject Word.Application` / `PowerPoint.Application` / `Excel.Application`, `GetTypeFromProgID`, or `CreateObject`) and then call `Application.Quit()`.
+## 先判族：生成族一律先走 `office-routing`（L2）
 
-Why: on Windows these applications are **single-instance COM servers**. When the user already has Word open, COM attaches to **the user's running instance**, and `Quit()` closes the user's application window — the document they are editing and any unsaved changes are lost. This is a real incident (2026-11-18): running a task closed the customer's open presentation.
+**要从零产出一份正式 Word（合同 / 协议 / 公文 / 红头文件 / 标书 / 报告 / 方案 / 制度 / 纪要），
+或用户要求「按规范排版」「按国标」「正式格式」——先读 `$SKILLS_ROOT/office-routing/SKILL.md`，
+走它的 S1 创作 → S2 排版 → S3 转换链路，不要在本技能里直接写生成脚本。**
 
-Do this instead:
+理由：S3（`office-base/s3/convert.mjs`）内跑 normalize + validate + content_assert 三道门禁，
+并兜住 html-to-docx 的四类缺陷（默认 US Letter、`sectPr` 错位、子元素序违反 XSD、`{TOTAL_PAGES}` 不生效）。
+自己写脚本 = 这四类缺陷无人兜底 + 门禁全部绕过。版式基线在 `office-routing/signatures/*.json`，
+手抄参数抄漏一个就漂。
 
-- Work on file contents with python-docx / docx-js (or this skill's scripts). Office does not need to be running.
-- Render previews or PDFs with Edge headless, e.g. `msedge --headless --print-to-pdf="out.pdf" "file:///<abs>/page.html"`.
-- If COM is truly required: only call `Document.Close()` on the document you opened, **never `Application.Quit()`**. Probe first with `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` and, when an instance exists, operate only on your own document.
+**本技能负责的是**：编辑族（改既有 docx）、阅读族（读内容）、以及 L2 明确指回来的底层能力调用。
 
-The exec layer enforces this: a command that combines Office COM creation with `Quit` is rejected before it runs.
+A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
-## Overview
+| Task | Approach |
+|---|---|
+| **Create** a formal document (合同/公文/标书/报告/方案…) | **先走 `office-routing` 的 S1→S2→S3**，不要在此直写脚本 |
+| **Create** a throwaway / 无版式要求的简单 docx | Write a `docx` (npm) script — see gotchas below；仍须跑 office-base 三道门禁 |
+| **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
+| **Read** content | `jszip` 读 `word/document.xml`（本机无 `pandoc`，见环境约束节） |
 
-A user may ask you to create, edit, or analyze the contents of a .docx file. A .docx file is essentially a ZIP archive containing XML files and other resources that you can read or edit. You have different tools and workflows available for different tasks.
+> Script paths below are relative to this skill's directory.
+>
+> <!-- nextclaw-mod: 2026-11-26 路径更正：本客户端的执行 cwd 是用户工作目录，技能目录必须写成 `$SKILLS_ROOT/docx/...`（bash 用双引号包住变量）。上游示例里的裸 `scripts/...` 只在技能目录内 cd 过去才成立，照抄会找不到文件。 -->
 
-## Workflow Decision Tree
+## Creating with docx-js — gotchas
 
-### Reading/Analyzing Content
-Use "Text extraction" or "Raw XML access" sections below
+<!-- nextclaw-mod: 2026-11-27 S3 收口硬约束。见文首「先判族」节的事故说明。 -->
 
-### Creating New Document
-Use "Creating a new Word document" workflow
+> **硬约束（生成正式文档时）**
+>
+> 1. **禁止用 `python-docx`（`from docx import Document` + `doc.save()`）直出正式交付文档。**
+>    本机 `python-docx` 确实可用，但它不经 S3、不跑门禁、不套 signature，属于绕路。
+>    正式文档的唯一出口是 `node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx`。
+>    **该命令开箱即用**（依赖随技能打包、Python 由客户端注入，2026-11-27 实测退出码 0）。
+>    不要设 `NODE_PATH`、不要 `npm install`、不要因「怕跑不起来」预先改道。
+> 2. **已经写出 `layout.html` 就必须把它喂给 `convert.mjs`**，不得把它当"参考稿"再用脚本手工复刻一遍。
+>    S2 的产物是 S3 的**输入**，不是设计草案。
+> 3. **任何路径产出的 `.docx`，交付前都必须跑完 office-base 三道门禁**（见下方「交付前门禁」），
+>    退出码全 0 才算合格。`validate.py` 对空包也报 PASSED，**必须再跑 `content_assert.py`**。
 
-### Editing Existing Document
-- **A document you generated earlier in this same task**
-  Do NOT reopen it as raw XML. Change the docx-js source and re-export with `Packer.toBuffer()`.
+`docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The model knows the API; these are the footguns:
 
-- **Your own document + simple changes**
-  Use "Basic OOXML editing" workflow
+- **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
+- **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
+- **Tables need dual widths:** set `columnWidths` on the table AND `width` on every cell, both in `WidthType.DXA` (PERCENTAGE breaks in Google Docs). Column widths must sum to the table width.
+- **Table shading:** use `ShadingType.CLEAR`, never `SOLID` (renders black).
+- **Lists:** never insert `•` literally; use a `numbering` config with `LevelFormat.BULLET`.
+- **`ImageRun` requires `type:`** (`"png"`, `"jpg"`, …).
+- **`PageBreak` must be inside a `Paragraph`.**
+- **Never use `\n`** — use separate `Paragraph` elements.
+- **Headings:** style every level you use (`title`, `heading1`, `heading2`…) in `styles.default`: `heading1: { run: { font: "Arial", size: 32, bold: true }, paragraph: { spacing: { before: 240, after: 120 }, keepNext: true } }`. Every level needs its own font (even with a document default), `before` and `after` (even if 0) and `keepNext`: the built-in styles set none of them.
+- **TOC:** headings must use built-in `HeadingLevel.*`; custom heading styles need `outlineLevel` set or they won't appear.
+- **Don't use a table as a horizontal rule** — use a paragraph bottom border instead.
+- **Dot-leader / right-aligned-on-same-line:** use `PositionalTab` (`alignment: PositionalTabAlignment.RIGHT`, `leader: PositionalTabLeader.DOT`) inside a `TextRun`, not literal `.` or space padding.
 
-- **Someone else's document**
-  Use **"Redlining workflow"** (recommended default)
+## Verify the output — 交付前门禁（必做）
 
-- **Legal, academic, business, or government docs**
-  Use **"Redlining workflow"** (required)
+<!-- nextclaw-mod: 2026-11-27 替换上游渲染校验段。原文让模型跑 soffice + pdftoppm，本机两者都没有，
+     模型试一遍失败后容易连校验一起放弃。改为直连 office-base 三道门禁（实测两份运行时均可跑）。 -->
 
-## Reading and analyzing content
+**本机没有 `soffice` / `pdftoppm` / `zip`，渲染成图片这条路是死的，不要探测。**
+校验一律走 `office-base`（纯 Python + vendored defusedxml，两份运行时实测 PASSED）：
 
-### Text extraction
-`pandoc` is not available in this environment (see Dependencies). To read the text
-contents of a document, load it with `jszip` — which ships with the bundled `docx`
-package — and parse `word/document.xml`:
+```bash
+PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
+
+# 1) 子元素序归一化（convert.mjs 已内跑；手改过 docx 必须自己跑）
+"$PY" "$SKILLS_ROOT/office-base/normalize_ooxml.py" in.docx out.docx
+
+# 2) XSD 结构校验
+"$PY" "$SKILLS_ROOT/office-base/validate.py" out.docx
+
+# 3) 内容量断言（防空壳包假通过 —— validate 对 0 段也报 PASSED）
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.docx
+
+# 4) 标题一致性（防产物串写 —— 多任务共用中间文件名会互相覆盖，
+#    产出「文件名是合同、内容是公文」的废品，前三道门禁查不出来）
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.docx --expect-title "合同"
+```
+
+| 门禁 | 通过标志 |
+|---|---|
+| `normalize_ooxml.py` | stdout 一行 JSON 统计，退出码 0 |
+| `validate.py` | 末行 `All validations PASSED!`，退出码 0 |
+| `content_assert.py` | `{"passed": true, ...}`，退出码 0 |
+| `content_assert.py --expect-title` | 同上；`leading_text` 须含期望标题片段 |
+
+**中间产物按任务命名**（`<slug>.layout.html` 而非裸 `layout.html`）：同目录多任务共用固定名会
+互相覆盖。实测事故：`软件外包服务合同.docx` 里装的是安全生产通知全文，42 段/1236 字符与公文完全相同。
+
+**通过判据是退出码，不是文字。三个都 0 才算合格。** 任一失败就是交付物不合格，修生成器重出，不得报告成品。
+
+正式文档还应核版式是否等于 signature 声明值（`office-routing/scripts/apply-signature.py` 会输出实测 `textBoxMm`）。
+
+## Editing existing documents
+
+<!-- nextclaw-mod: 2026-11-27 重写本节。原文那条链在本机是**断的**，模型试不通就退化成
+     纯文本替换（实测 replace-text.js，产物 w:ins=0 / w:del=0，用户看不出改了哪里）：
+       · `zip -XrDy` —— 本机没有 zip 命令；
+       · `scripts/office/soffice.py` —— 本机没有 LibreOffice；
+       · `merge_runs.py` / `comment.py` 的 `from office.helpers import ...`
+         —— 工具迁到 office-base 后 import 未同步，ModuleNotFoundError（已修）。
+     现改为：解包/打包走 Python（office-base 的 safe_extract / rezip），
+     留痕替换走新增的 track_replace.py，校验走 office-base/validate.py。全部实测可跑。 -->
+
+### 「把 A 改成 B」= 修订留痕，用 `track_replace.py`（唯一正确出口）
+
+**用户要求改既有文档的文字时，默认交付带修订留痕的版本**，让改动可接受/可拒绝。
+**禁止**直接改 `<w:t>` 文本或写脚本做纯字符串替换 —— 那样 `w:ins`/`w:del` 全为 0，
+改动无痕，用户无法审阅，属不合格产物。
+
+```bash
+PY="$PYTHON"   # 或 "%APPDATA%/<产品>/runtimes/python-win/python.exe"
+
+# 一条命令完成：解包 → 合并碎片 run → 包裹 w:del/w:ins → 重新打包
+"$PY" "$SKILLS_ROOT/docx/scripts/track_replace.py" in.docx out.docx \
+  --old "测试" --new "探测" --author "张三" --all
+
+# 校验每处改动都已留痕（--author 必须与上面一致，且需 --original）
+"$PY" "$SKILLS_ROOT/office-base/validate.py" out.docx --original in.docx --author "张三"
+```
+
+- 默认只改第一处，`--all` 改全部；`--new ""` 是纯删除；`--dry-run` 先看命中数。
+- 成功输出 `{"ok":true,"replaced":N,...}`；**未命中返回退出码 1**，不要当成功。
+- 新 run 继承原 `<w:rPr>`，字体字号不变。
+- 实测（2026-11-27，真实任务「把测试改为探测」）：replaced 3，
+  `w:ins`=3 / `w:del`=3 / `w:delText`=3，author 正确，
+  `validate.py --author` → `Paragraphs: 68 → 68 (0)` + `All validations PASSED!` 退出码 0。
+
+### 其它结构性编辑（改表格、加段落、动样式）
+
+```bash
+# 解包（不要用 unzip：外部 docx 不可信，symlink 会被还原）
+"$PY" -c "import sys,zipfile; sys.path.insert(0,r'$SKILLS_ROOT/office-base'); \
+from helpers import safe_extract; \
+safe_extract(zipfile.ZipFile(sys.argv[1]), __import__('pathlib').Path('unpacked'))" in.docx
+
+"$PY" "$SKILLS_ROOT/docx/scripts/merge_runs.py" unpacked/   # 合并碎片 run，让文本可搜
+# 手改 unpacked/word/document.xml —— 不要 pretty-print，Word 对空白敏感
+
+# 打包：本机无 zip 命令，用 office-base 的 rezip
+"$PY" -c "import sys; sys.path.insert(0,r'$SKILLS_ROOT/office-base'); \
+from helpers import rezip; from pathlib import Path; rezip(Path('unpacked'), Path('out.docx'))"
+
+"$PY" "$SKILLS_ROOT/office-base/validate.py" out.docx --original in.docx
+```
+
+`.doc` 旧格式本机转不了（无 LibreOffice），如实告知用户请另存为 `.docx`，不要探测 `soffice`。
+
+Word splits text across many `<w:r>` runs (revision ids, spell-check markers), so a phrase you can see in the document often doesn't exist as a contiguous string in the XML. `merge_runs.py` merges adjacent identically-formatted runs in `word/document.xml` without changing content or rendering; it also accepts a `.docx` directly (`python scripts/merge_runs.py doc.docx -o merged.docx`).
+
+**Tracked changes:** when redlining, validate with `--author "<the name you redlined under>"` (needs `--original`) — it reports any text you changed without a `<w:ins>`/`<w:del>` around it, which is easy to do by accident and invisible in the accepted view. Wrap runs in `<w:ins>`/`<w:del>` with `w:id`, `w:author`, `w:date` attributes. Inside `<w:del>`, the text element is `<w:delText>`, not `<w:t>`. A deleted paragraph mark (`<w:pPr><w:rPr><w:del w:id=".." w:author=".." w:date=".."/></w:rPr></w:pPr>`) means "merge this paragraph into the next" — so deleting a paragraph outright is that plus a `<w:del>` around every run. The `<w:del/>` must come before the rPr's other children; their order is schema-enforced.
+
+<!-- nextclaw-mod: 2026-11-27：accept_changes.py 依赖 office.soffice（LibreOffice），本机不可用。
+     下面关于 pandoc / accept_changes 的行为差异保留作换环境参考，本机两条路都是死的。 -->
+To produce a clean copy with all tracked changes accepted: **本机做不到** ——
+`scripts/accept_changes.py` 依赖 LibreOffice，`pandoc` 也没有。
+请用户在 Word/WPS 里「接受所有修订」，**不要探测 soffice / pandoc，也不要自己写脚本剥修订标记**
+（手剥极易留下空段落，且会丢掉用户审阅的机会）。
+
+Accepting a deleted paragraph mark should join that paragraph to the one below it, so a paragraph whose runs are *all* deleted vanishes. Word does this; `accept_changes.py` and `pandoc --track-changes=accept` don't always. Both fail the same way — they strip the deleted text but leave the emptied paragraph behind, which reads as a stray empty bullet when it was auto-numbered:
+
+- `pandoc --track-changes=accept` never joins the paragraphs.
+- `accept_changes.py` (LibreOffice) joins them correctly, except when the deleted paragraph is followed by an empty spacer paragraph.
+
+An empty bullet in either view is an artifact of that view, not a defect in the document. Check paragraph deletions in the XML.
+
+## Comments
+
+Comments require six cross-linked files. Use the helper — directory mode when you'll also be editing `document.xml` (saves an unzip/rezip cycle), `.docx`-direct mode otherwise:
+
+```bash
+# Against an already-unpacked directory (preferred when also placing markers)
+python scripts/comment.py unpacked/ "Fees & expenses cap is too low"
+python scripts/comment.py unpacked/ "Agreed" --parent 0
+
+# Against a .docx directly
+python scripts/comment.py contract.docx "This cap is too low" -o annotated.docx
+```
+
+The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `commentsExtensible.xml`, the relationships, and the content-type overrides. Comment IDs are auto-assigned. It then prints the `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>` snippet to add to `word/document.xml` so the comment anchors to specific text — until you place those markers, the comment exists but is not visible.
+
+## Dependencies
+
+`docx` (npm, preinstalled — install only if `require('docx')` fails) · `pandoc` · LibreOffice (`soffice`) · `pdftoppm` (Poppler)
+
+## 本客户端环境约束（nextclaw 注入）
+
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定有 `pandoc`、LibreOffice、Poppler 与一批 pip 包；本客户端都没有，且在客户机上装不上（常离线，`pip install` / `apt-get` / `npm install -g` 均不可用）。下面写清哪些路是死的、改走哪条。
+
+### 硬规则：绝不退出 Office COM
+
+**绝不**创建 Office COM 对象（`New-Object -ComObject Word.Application` / `PowerPoint.Application` / `Excel.Application`、`GetTypeFromProgID`、`CreateObject`）之后再调 `Application.Quit()`。
+
+原因：Windows 上这些是**单实例 COM 服务器**。用户已经开着 Word 时，COM 会附着到**用户正在用的实例**，`Quit()` 关掉的是用户自己的窗口 —— 正在编辑的文档和未保存改动全部丢失。这是真实事故（2026-11-18）：一次任务关掉了客户正在演示的文稿。
+
+正确做法：
+
+- 改文件内容用 `docx` (npm) 或 `jszip`（本技能自带脚本），不需要 Office 运行。
+- 渲染预览/PDF 用 Edge headless（`msedge` 不在 PATH 里，必须给绝对路径）：`"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --print-to-pdf="out.pdf" "file:///C:/abs/page.html"`。
+- 真需要 COM 时：只对你打开的那个文档调 `Document.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` 探测，已存在实例时只操作自己的文档。
+
+执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
+
+### 本机实测可用 / 不可用（2026-11-26）
+
+可用（`node` 可直接 `require`）：
+
+- **`docx`** (npm) — 建新文档。
+- **`jszip`** — 读写既有 `.docx` 的 `word/document.xml`。
+
+不可用，且**装不上** —— 不要浪费时间探测：
+
+- **`pandoc`** — 没有文本/markdown 提取路径。
+- **LibreOffice / `soffice`** — 没有 DOCX→PDF 转换。
+- **Poppler / `pdftoppm`** — 没有 PDF→图片渲染。
+- **`zip` 命令** — 上游的 `zip -XrDy` 打包步骤不可用。
+
+<!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「Python 脚本全不可用（lxml/defusedxml 未装）」不成立。两份客户端 embeddable Python 均有 lxml；defusedxml 由 $SKILLS_ROOT/office-base/vendor/ 随包提供。 -->
+<!-- nextclaw-mod: 2026-11-26 路径更正。执行引擎的 cwd 是用户工作目录，不是仓库根，本文里所有技能目录路径一律相对 `$SKILLS_ROOT`（客户端注入的技能根目录，Windows 下已是正斜杠），不要再写成裸相对路径 `SKILLs/...`。 -->
+**Python 脚本可用，但有两条运行时注意**（2026-11-26 逐项实测）：
+
+- `$SKILLS_ROOT/office-base/validate.py` / `content_assert.py` / `normalize_ooxml.py` **可直连**（入口已自带 sys.path 引导，两份运行时均实测 PASSED）。校验一律走 office-base，不用上游 `scripts/office/validate.py`。
+- **`track_replace.py` / `comment.py` / `merge_runs.py` 现已可直连**，不需要 runpy 引导。
+  <!-- nextclaw-mod: 2026-11-27：三者已内置 _bootstrap_office_base()，自己定位 office-base
+       并前置其目录与 vendor/。此前 comment/merge_runs 的 `from office.helpers import ...`
+       是断链（ModuleNotFoundError: No module named 'office'），整条编辑留痕链失效。 -->
+  ```bash
+  "$PYTHON" "$SKILLS_ROOT/docx/scripts/track_replace.py" in.docx out.docx --old A --new B --author 张三 --all
+  "$PYTHON" "$SKILLS_ROOT/docx/scripts/merge_runs.py" in.docx -o merged.docx
+  "$PYTHON" "$SKILLS_ROOT/docx/scripts/comment.py" in.docx "批注内容" --author 张三 -o out.docx
+  ```
+  仍建议设 `SKILLS_ROOT`（脚本优先按它定位 office-base；未设时按相对路径回退）。
+- **`accept_changes.py` 不可用**：依赖 `office.soffice`（LibreOffice），本机没有。
+  要「接受全部修订」的干净版，请用户在 Word/WPS 里点「接受所有修订」，不要探测 soffice。
+- 两份运行时能力不同：随包 `resources/python-win` 有 `python-pptx`/`Pillow`；用户级
+  `%APPDATA%/<产品>/runtimes/python-win`（客户端默认）有 `lxml`/`python-docx`/`openpyxl`/`pandas`。
+  判断可用性以**实际调用的解释器**为准。
+
+### 替代路径
+
+**读文本** —— 用 `jszip` 解析 `word/document.xml`：
 
 ```js
 const fs = require('fs');
@@ -60,220 +264,31 @@ const JSZip = require('jszip');
 (async () => {
   const zip = await JSZip.loadAsync(fs.readFileSync('path-to-file.docx'));
   const xml = await zip.file('word/document.xml').async('string');
-  // Body text lives in <w:t> elements; strip the tags for a plain-text view.
   console.log(xml.replace(/<[^>]+>/g, '').trim());
 })();
 ```
 
-Save this as a `.js` file and run it with `node your-script.js`.
+**解包 / 重打包** —— 用 `jszip` 逐 entry 写出：`fs.writeFileSync(path.join(outDir, name), await entry.async('nodebuffer'))`；重打包反向合并成一个新 zip 落盘。
 
-### Raw XML access
-You need raw XML access for: comments, complex formatting, document structure, embedded media, and metadata. For any of these features, you'll need to unpack a document and read its raw XML contents.
+**编辑既有文档** —— 读 `word/document.xml` → 改 XML → 用 `jszip` 写回。只改已存在的元素，绝不出现 `<0/>` 这类无命名空间裸标签。
 
-#### Unpacking a file
-`python ooxml/scripts/unpack.py` cannot run in this environment (see Dependencies). Use
-`jszip` instead: load the `.docx`, then write each entry out to a directory with
-`fs.writeFileSync(path.join(outDir, name), await entry.async('nodebuffer'))`. Repacking is
-the same in reverse — merge the edited entries into a fresh zip and write it to disk.
-
-#### Key file structures
-* `word/document.xml` - Main document contents
-* `word/comments.xml` - Comments referenced in document.xml
-* `word/media/` - Embedded images and media files
-* Tracked changes use `<w:ins>` (insertions) and `<w:del>` (deletions) tags
-
-## Creating a new Word document
-
-When creating a new Word document from scratch, use **docx-js**, which allows you to create Word documents using JavaScript/TypeScript.
-
-**NEVER assemble `word/document.xml` by hand, by string concatenation, or by templating.**
-A single malformed element - most often a bare numeric tag such as `<0/>` emitted from a
-chapter loop - makes the whole file unopenable: Word, the in-app preview and every XML
-parser reject it with `StartTag: invalid element name`. docx-js emits well-formed
-`w:`-namespaced XML for you, and there is no case where writing that XML yourself is
-needed to create a new document.
-
-### Workflow
-1. **MANDATORY - READ ENTIRE FILE**: Read [`docx-js.md`](docx-js.md) (~500 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Read the full file content for detailed syntax, critical formatting rules, and best practices before proceeding with document creation.
-2. Create a JavaScript/TypeScript file using Document, Paragraph, TextRun components (You can assume all dependencies are installed, but if not, refer to the dependencies section below)
-3. Export as .docx using Packer.toBuffer()
-4. **MANDATORY - validate the file before reporting it** (see "Validating the output"). A document that fails validation is not a deliverable - fix the generator and re-export.
-
-## Editing an existing Word document
-
-**The Python Document library below cannot run in this environment** — `scripts/document.py`,
-`scripts/utilities.py` and everything under `ooxml/scripts` import `defusedxml`, which is not
-bundled and cannot be installed (see Dependencies). Do not try to install it.
-
-To edit an existing `.docx`, work on the OOXML directly with `jszip`: load the file, modify
-`word/document.xml` (and the other parts you need), then write every entry back out as a zip.
-Unpack it first if that is easier to reason about — same approach as "Unpacking a file".
-
-### Workflow
-1. **MANDATORY - READ ENTIRE FILE**: Read [`ooxml.md`](ooxml.md) (~600 lines) completely from start to finish. **NEVER set any range limits when reading this file.** It documents the OOXML structures you will be editing by hand.
-2. Unpack the document with `jszip` (the bundled `ooxml/scripts/unpack.py` needs `defusedxml`).
-3. Edit the XML in `word/document.xml` — see the "Document Library" section in `ooxml.md` for the element patterns.
-4. Repack it into a `.docx` with `jszip`.
-5. **MANDATORY - validate the file before reporting it** (see "Validating the output").
-
-**CRITICAL**: when editing XML directly, only modify elements that already exist. Never
-emit a bare numeric tag or a tag without a namespace prefix - `<0/>` and the like are
-invalid XML and corrupt the entire document.
-
-## Redlining workflow for document review
-
-This workflow allows you to plan comprehensive tracked changes using markdown before implementing them in OOXML. **CRITICAL**: For complete tracked changes, you must implement ALL changes systematically.
-
-**Batching Strategy**: Group related changes into batches of 3-10 changes. This makes debugging manageable while maintaining efficiency. Test each batch before moving to the next.
-
-**Principle: Minimal, Precise Edits**
-When implementing tracked changes, only mark text that actually changes. Repeating unchanged text makes edits harder to review and appears unprofessional. Break replacements into: [unchanged text] + [deletion] + [insertion] + [unchanged text]. Preserve the original run's RSID for unchanged text by extracting the `<w:r>` element from the original and reusing it.
-
-Example - Changing "30 days" to "60 days" in a sentence:
-```python
-# BAD - Replaces entire sentence
-'<w:del><w:r><w:delText>The term is 30 days.</w:delText></w:r></w:del><w:ins><w:r><w:t>The term is 60 days.</w:t></w:r></w:ins>'
-
-# GOOD - Only marks what changed, preserves original <w:r> for unchanged text
-'<w:r w:rsidR="00AB12CD"><w:t>The term is </w:t></w:r><w:del><w:r><w:delText>30</w:delText></w:r></w:del><w:ins><w:r><w:t>60</w:t></w:r></w:ins><w:r w:rsidR="00AB12CD"><w:t> days.</w:t></w:r>'
-```
-
-### Tracked changes workflow
-
-1. **Get the current text**: `pandoc` is unavailable here. Read `word/document.xml` with
-   `jszip` instead (see "Text extraction" above) and work from that raw XML.
-
-2. **Identify and group changes**: Review the document and identify ALL changes needed, organizing them into logical batches:
-
-   **Location methods** (for finding changes in XML):
-   - Section/heading numbers (e.g., "Section 3.2", "Article IV")
-   - Paragraph identifiers if numbered
-   - Grep patterns with unique surrounding text
-   - Document structure (e.g., "first paragraph", "signature block")
-   - **DO NOT use markdown line numbers** - they don't map to XML structure
-
-   **Batch organization** (group 3-10 related changes per batch):
-   - By section: "Batch 1: Section 2 amendments", "Batch 2: Section 5 updates"
-   - By type: "Batch 1: Date corrections", "Batch 2: Party name changes"
-   - By complexity: Start with simple text replacements, then tackle complex structural changes
-   - Sequential: "Batch 1: Pages 1-3", "Batch 2: Pages 4-6"
-
-3. **Read documentation and unpack**:
-   - **MANDATORY - READ ENTIRE FILE**: Read [`ooxml.md`](ooxml.md) (~600 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Pay special attention to the "Document Library" and "Tracked Change Patterns" sections.
-   - **Unpack the document**: use `jszip` (the bundled `ooxml/scripts/unpack.py` needs `defusedxml`, which is unavailable)
-   - **Note the suggested RSID**: The unpack script will suggest an RSID to use for your tracked changes. Copy this RSID for use in step 4b.
-
-4. **Implement changes in batches**: Group changes logically (by section, by type, or by proximity) and implement them together in a single script. This approach:
-   - Makes debugging easier (smaller batch = easier to isolate errors)
-   - Allows incremental progress
-   - Maintains efficiency (batch size of 3-10 changes works well)
-
-   **Suggested batch groupings:**
-   - By document section (e.g., "Section 3 changes", "Definitions", "Termination clause")
-   - By change type (e.g., "Date changes", "Party name updates", "Legal term replacements")
-   - By proximity (e.g., "Changes on pages 1-3", "Changes in first half of document")
-
-   For each batch of related changes:
-
-   **a. Map text to XML**: Grep for text in `word/document.xml` to verify how text is split across `<w:r>` elements.
-
-   **b. Create and run script**: Use `get_node` to find nodes, implement changes, then `doc.save()`. See **"Document Library"** section in ooxml.md for patterns.
-
-   **Note**: Always grep `word/document.xml` immediately before writing a script to get current line numbers and verify text content. Line numbers change after each script run.
-
-5. **Pack the document**: After all batches are complete, zip the edited directory back into
-   a `.docx` with `jszip` (`python ooxml/scripts/pack.py` cannot run here — see Dependencies).
-
-6. **Final verification**: Do a comprehensive check of the complete document:
-   - Read the final document's `word/document.xml` back with `jszip` (see "Text
-     extraction") — `pandoc` is unavailable here, so verify against the XML.
-   - Verify ALL changes were applied correctly by searching that text for the
-     original and replacement phrases:
-     - The original phrase should NOT be found
-     - The replacement phrase SHOULD be found
-   - Check that no unintended changes were introduced
-
-
-## Validating the output
-
-Every .docx you produce - newly created or edited - must parse before you report it as
-finished. This is what catches hand-editing mistakes (invalid element names, unclosed tags)
-that otherwise produce a file Word cannot open:
+**校验（必做，不依赖任何缺失工具）** —— 纯标准库：
 
 ```bash
 python -c "import sys,zipfile,xml.dom.minidom as m;z=zipfile.ZipFile(sys.argv[1]);[m.parse(z.open(n)) for n in z.namelist() if n.endswith('.xml')];print('OK')" output.docx
 ```
 
-Replace `output.docx` with the real path. The command prints `OK` when every XML part in
-the package is well-formed; anything else is a parse error naming the offending part - fix
-the source and re-generate.
+打印 `OK` 才说明每个 XML part 都良构。失败就是交付物不合格，改生成器重出，不得报告成品。
 
-A document that fails this check is not a deliverable. Never report a .docx as ready, and
-never describe its contents as finished, when this check has not passed.
+**转图片** —— 这条路是死的（`soffice` + `pdftoppm` 都没有），别浪费轮次。要目视核对就退回读 OOXML 文本 + 看文件大小结构；要 PDF 就直接用 `pdf` 技能生成，别从 `.docx` 转。
 
-## Converting Documents to Images
+### 上游脚本的可用性说明
 
-**Not available here.** Both tools used below (`soffice`, `pdftoppm`) are absent from this
-environment and cannot be installed, so this conversion path is a dead end — do not spend
-turns probing for it. To verify a document you generated, read its OOXML back with
-`jszip` (see Dependencies) and check the text, or inspect the file size and structure.
-
-The steps below are kept for environments that do bundle LibreOffice and Poppler:
-
-To visually analyze Word documents, convert them to images using a two-step process:
-
-1. **Convert DOCX to PDF**:
-   ```bash
-   soffice --headless --convert-to pdf document.docx
-   ```
-
-2. **Convert PDF pages to JPEG images**:
-   ```bash
-   pdftoppm -jpeg -r 150 document.pdf page
-   ```
-   This creates files like `page-1.jpg`, `page-2.jpg`, etc.
-
-Options:
-- `-r 150`: Sets resolution to 150 DPI (adjust for quality/size balance)
-- `-jpeg`: Output JPEG format (use `-png` for PNG if preferred)
-- `-f N`: First page to convert (e.g., `-f 2` starts from page 2)
-- `-l N`: Last page to convert (e.g., `-l 5` stops at page 5)
-- `page`: Prefix for output files
-
-Example for specific range:
-```bash
-pdftoppm -jpeg -r 150 -f 2 -l 5 document.pdf page  # Converts only pages 2-5
-```
-
-## Code Style Guidelines
-**IMPORTANT**: When generating code for DOCX operations:
-- Write concise code
-- Avoid verbose variable names and redundant operations
-- Avoid unnecessary print statements
-
-## Dependencies
-
-This environment already ships the runtime these skills need. **Never try to install
-anything** — customer machines are frequently offline, and package managers such as
-`apt-get`, `pip install` and `npm install -g` are not available.
-
-Available:
-
-- **docx** (npm): bundled at `$SKILLS_ROOT/docx/node_modules` and exposed to `node` via
-  `NODE_PATH`. Write a `.js` file and run it with `node your-script.js`, requiring it
-  normally — `const { Document, Packer, Paragraph } = require('docx')`.
-- **jszip**: ships alongside `docx` through its own dependencies. Use it to read an
-  existing `.docx` by unzipping `word/document.xml`.
-
-Not available, and **not installable here**:
-
-- **`ooxml/scripts/*.py`** — these scripts (`unpack.py`, `pack.py`, `validate.py`) import
-  `defusedxml`, which is not bundled, and no `pip install` is possible. Unpack and repack a
-  `.docx` with `jszip` instead: load the file, edit `word/document.xml`, then write the
-  entries back out as a zip.
-- **pandoc** — there is no text/markdown extraction path. Unzip the OOXML and parse
-  `word/document.xml` instead.
-- **LibreOffice / soffice** — no DOCX→PDF conversion. When a PDF is required, generate it
-  directly with the `pdf` skill (`pdf-lib`) rather than converting a `.docx`.
-- **Poppler (`pdftoppm`)** — no PDF→image rendering, so any self-check that needs a
-  rendered image cannot run here; verify the document another way.
+<!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「在本机跑不起来」不成立，见上文「Python 脚本可用」节。 -->
+<!-- nextclaw-mod: 2026-11-27 更正：accept_changes.py 实际不可用（依赖 office.soffice）；
+     comment/merge_runs 已内置 office-base 引导，不再需要 runpy。新增 track_replace.py。 -->
+`scripts/track_replace.py`（新增，留痕替换）、`scripts/comment.py`、`scripts/merge_runs.py`
+**本机可直连**（已内置 office-base 引导，无需 runpy）。
+**`scripts/accept_changes.py` 不可用** —— 依赖 `office.soffice`（LibreOffice）。
+校验走 `$SKILLS_ROOT/office-base/validate.py`（可直连，`--original` + `--author` 查留痕）。
+上游 `scripts/office/validate.py` 保留但不再推荐——office-base 版已含 vendored defusedxml 与 embeddable 引导。
