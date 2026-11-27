@@ -1,7 +1,10 @@
 import type { LibrarySessionArtifactFile } from '../../shared/library/types';
 import { LibraryAvailability } from '../../shared/library/constants';
 import { type Artifact, type ArtifactType, ArtifactTypeValue } from '../types/artifact';
-import { normalizeFilePathForDedup } from './artifactParser';
+import {
+  isIgnoredArtifactPath,
+  normalizeFilePathForDedup,
+} from './artifactParser';
 
 /**
  * 会话产物恢复（治本层，2026-11-25 ae60e4c8）。
@@ -62,6 +65,10 @@ export const toRestoredArtifact = (
   // 不显示更糟。available 恢复；shared/unknown 等其它可用态不在这张表里
   // 出现（library_local_artifacts.availability 只有 available|missing）。
   if (file.availability !== LibraryAvailability.Available) return null;
+  // 与窗口重扫同闸（artifactDetection 的 isIgnoredArtifactPath）。库行是
+  // 历史入库的，规则收窄前漏进去的中间文件（如 pptx 逐页 html）如果不在这里
+  // 再过一遍，重启后会被恢复链路原样灌回，看上去像「修复没生效」。
+  if (isIgnoredArtifactPath(file.filePath)) return null;
   return {
     id: `${RESTORED_ARTIFACT_ID_PREFIX}${file.artifactId}`,
     messageId: file.lastMessageId || '__library__',

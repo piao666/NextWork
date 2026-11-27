@@ -55,6 +55,24 @@ describe('artifactLibraryRestore', () => {
     expect(toRestoredArtifact(file({ artifactType: 'nonsense' as never }), 's')).toBeNull();
   });
 
+  // 2026-11-26 诊断包 5b27e039：9 张 pptx 逐页 html 在规则收窄前入了库。
+  // 恢复链路如果不复用忽略闸，重启后会把这些旧行原样灌回。
+  test('skips pptx slide html parts that were persisted before the rule widened', () => {
+    const slide = (fileName: string, artifactId: string): LibrarySessionArtifactFile => file({
+      artifactId,
+      filePath: `/Users/u/NextWork/project/ai-intro-ppt/slides/${fileName}`,
+      fileName,
+      artifactType: LibraryArtifactType.Html,
+    });
+    const artifacts = buildRestoredArtifacts([
+      slide('slide1-cover.html', 'slide-1'),
+      slide('slide5-ml-principle.html', 'slide-5'),
+      file({ artifactId: 'deck', filePath: '/Users/u/NextWork/project/人工智能入门科普.pptx', fileName: '人工智能入门科普.pptx' }),
+      file({ artifactId: 'page', filePath: '/workspace/slide-deck.html', fileName: 'slide-deck.html', artifactType: LibraryArtifactType.Html }),
+    ], 'session-1');
+    expect(artifacts.map(artifact => artifact.fileName)).toEqual(['人工智能入门科普.pptx', 'slide-deck.html']);
+  });
+
   test('uses a sentinel messageId when the relation has no message id', () => {
     const artifact = toRestoredArtifact(file({ lastMessageId: null }), 'session-1');
     expect(artifact?.messageId).toBe('__library__');

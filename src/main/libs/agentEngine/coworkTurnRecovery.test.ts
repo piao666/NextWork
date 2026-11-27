@@ -160,6 +160,14 @@ describe('classifyTurnRetryFailure 失败归类', () => {
     expect(classifyTurnRetryFailure({ errorMessage: '', stopReason: 'error' })).toBe('retryable');
   });
 
+  // 2026-11-26 诊断包 ff852ae0：runaway 12 次连续失败没有轮级错误文本
+  //（引擎本轮不报错，是工具结果流全部失败），不传这一位会判「形态未知」
+  // 直接终态 —— 与 identicalToolCallLoop 同一个坑。
+  test('连续工具失败（无轮级错误文本）→ retryable', () => {
+    expect(classifyTurnRetryFailure({ consecutiveToolErrors: true })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: '', consecutiveToolErrors: true })).toBe('retryable');
+  });
+
   test('用户主动停止 → null', () => {
     expect(classifyTurnRetryFailure({
       errorMessage: 'LLM request failed.',
@@ -482,6 +490,30 @@ describe('buildTurnRecoveryDirective 恢复判词', () => {
     expect(directive).toContain('exec');
     expect(directive).toContain('20');
     expect(directive).toContain('必须换一条路');
+  });
+
+  // 2026-11-26 诊断包 ff852ae0：连续 12 次工具失败（参数各不相同）原本只硬停，
+  // 拍板「中断这块换模型/换方式执行」后接线自愈链 —— 判词必须点名次数与
+  // 末次失败原文，那是模型判断「服务坏了还是自己做错了」的唯一依据。
+  test('连续工具失败判词点名次数与末次失败原文', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: {
+        count: 12,
+        lastFailureText: 'size is outside the model\'s pixel and aspect-ratio limits',
+      },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).toContain('size is outside');
+    expect(directive).toContain('必须换一条路');
+    expect(directive).toContain('不要继续重试');
+  });
+
+  test('连续工具失败判词无末次文本时不输出空失败段', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: { count: 12 },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).not.toContain('最近一次的失败信息是：');
   });
 
   test('几何重驱带范围时只重画问题图，其余图复用原 embed', () => {
@@ -1140,6 +1172,48 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
   });
 
   /**
+   * 2026-11-27（客户机 ZSKJ，1.1.47，诊断包 7c6c7043「生成一张马尔代夫的照片」）：
+   * 一级 bug（token 消耗）。引擎系统提示词规定媒体轮以 `MEDIA:<path>` 独占一行收尾
+   * （path is not prose），chat.history 回灌后 canonical 全文末字符是 `.png` 的 `g`
+   * ⇒ 判半句截断 ⇒ 重驱 ⇒ 模型再调一次 nextclaw_image_generate ⇒ 新收尾同款 ⇒
+   * 再命中。要一张图给了两张（144325 / 144351），同一句回复刷 3 遍，每次重驱都是
+   * 真实模型调用 + 真实图片生成计费。前一天 04995a2d「生成一张再海边玩水的照片」
+   * 同形态（`图片已生成。\n\nMEDIA:D:\app\…png`），当时只修了谎报写盘闸没接住。
+   * 前两条是两个现场的 `turn.currentText` 原文。
+   */
+  test('1127 现场：以媒体附件指令行 MEDIA: 收尾不算半句截断', () => {
+    // 7c6c7043 现场原文（盘符反斜杠路径）。
+    expect(looksLikeMidSentenceTruncation(
+      '已为你生成一张马尔代夫海岛风光照片。\n\nMEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+    )).toBe(false);
+    // 04995a2d 现场原文（正斜杠路径）。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成，请查看下方附件。\n\nMEDIA:D:/app/generated-image-20261126-182839-1.png',
+    )).toBe(false);
+    // URL 形态（OSS 产物）：不靠 1123 的 URL 闸也能过（`MEDIA:https://…` 原本就被
+    // URL 闸放过，这里钉住不回归）。
+    expect(looksLikeMidSentenceTruncation(
+      '视频已经生成好了。\n\nMEDIA:https://example.com/a/b.mp4',
+    )).toBe(false);
+    // 冒号两侧空白 / 小写：机器指令大小写不敏感。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成。\n\nmedia : D:/app/a.jpeg',
+    )).toBe(false);
+    // 边界：MEDIA 行后面还有正文 ⇒ 末行不是指令行，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      'MEDIA:D:/app/a.png\n\n如果还想换一种风格可以继续',
+    )).toBe(true);
+    // 边界：冒号后没有路径的空指令行不放过（形态证据不足）。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成，见下方\n\nMEDIA:',
+    )).toBe(true);
+    // 边界：`MEDIA:` 埋在行中间（模型把指令写进了正文句子）不算指令行收尾。
+    expect(looksLikeMidSentenceTruncation(
+      '文件在 MEDIA:D:/app/a.png 这个位置，你可以打开看看效果',
+    )).toBe(true);
+  });
+
+  /**
    * 2026-11-26（诊断包 03c3ece8「用折线图展示 1-12 月转化率」）：数据图正文的结论句收在
    * 数值单位 `%` 上，既不在合法收尾表里、也过不了无句号列表闸（末字不是文字/数字）⇒
    * 7 次重驱（qwen ×3 → kimi ×3）。下面第一条是现场原文。
@@ -1173,5 +1247,43 @@ describe('midSentenceTruncationFingerprint 复刻刹车指纹', () => {
   test('断在不同位置的真截断指纹不同', () => {
     expect(midSentenceTruncationFingerprint('先加数据表'))
       .not.toBe(midSentenceTruncationFingerprint('先加数据表，再写'));
+  });
+
+  /**
+   * 2026-11-27（诊断包 7c6c7043，一级 bug）：易变机器片段归一化。媒体轮每重驱一次
+   * 模型就再生成一张图，收尾文件名的时间戳必变 —— 两次重驱的收尾分别是
+   * `…generated-image-20261127-144325-1.png` / `…-144351-1.png`，指纹永不相等，
+   * 刹车形同虚设，3 次模型重试全烧（每次都是真实图片生成计费）。
+   */
+  test('1127 现场：收尾里的时间戳 / 机器 id 不同不算断点不同', () => {
+    // 现场两条 turn.currentText 的末行：时间戳 144325 vs 144351 ⇒ 同一收尾形态。
+    expect(midSentenceTruncationFingerprint(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+    )).toBe(midSentenceTruncationFingerprint(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144351-1.png',
+    ));
+    // 连续长数字：雪花 id / 请求号。
+    expect(midSentenceTruncationFingerprint('下载链接 https://x.com/d/1795688956203/a'))
+      .toBe(midSentenceTruncationFingerprint('下载链接 https://x.com/d/1795688977412/a'));
+    // 十六进制机器 id：OSS 对象键 / 哈希（大小写不敏感）。
+    expect(midSentenceTruncationFingerprint('附件哈希 7d94c736d9e6649b43ee 全部核对'))
+      .toBe(midSentenceTruncationFingerprint('附件哈希 e0a16b3e624b87d49ee2 全部核对'));
+  });
+
+  test('1127 加固边界：短数字与骨架文字仍区分断点（不放宽刹车语义）', () => {
+    // 短数字（年份 / 版本号 / 数值）原样保留：两个不同数值仍是不同断点。
+    expect(midSentenceTruncationFingerprint('全年峰值 4.7'))
+      .not.toBe(midSentenceTruncationFingerprint('全年峰值 4.9'));
+    expect(midSentenceTruncationFingerprint('版本 2026.1'))
+      .not.toBe(midSentenceTruncationFingerprint('版本 2026.2'));
+    // 时间戳相同但骨架文字不同（断点真的挪了）⇒ 仍是不同指纹。
+    expect(midSentenceTruncationFingerprint('图片已生成 MEDIA:D:\\app\\generated-image-20261127-144325-1.png'))
+      .not.toBe(midSentenceTruncationFingerprint('图片已生成，另存为 MEDIA:D:\\app\\out-20261127-144325-1.png'));
+    // 时间戳相同、扩展名不同 ⇒ 不同产物，仍是不同指纹。
+    expect(midSentenceTruncationFingerprint('MEDIA:D:\\app\\generated-image-20261127-144325-1.png'))
+      .not.toBe(midSentenceTruncationFingerprint('MEDIA:D:\\app\\generated-image-20261127-144325-1.mp4'));
+    // 既有用例的短数字收尾不受归一化影响（4.7 不是 ≥8 位长数字）。
+    expect(midSentenceTruncationFingerprint('- 12月达到全年峰值4.7'))
+      .not.toBe(midSentenceTruncationFingerprint('- 12月达到全年峰值4.9'));
   });
 });

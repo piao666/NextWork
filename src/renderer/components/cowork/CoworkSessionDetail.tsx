@@ -199,6 +199,7 @@ import {
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
+  dropDuplicateCronRunPrompts,
   getTurnMessageIds,
   hasRenderableAssistantContent,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -4944,7 +4945,17 @@ if (isAgentBrowserPreviewTabOpen) {
   const isNewUserWelcomeSession = useMemo(() => (
     messages?.some(message => message.metadata?.kind === CoworkOnboardingMessageKind.NewUserWelcome) ?? false
   ), [messages]);
-  const displayItems = useMemo(() => messages ? buildDisplayItems(messages) : [], [messages]);
+  // 主会话视图与 ConversationTurnsView 同口径：先过 dropDuplicateCronRunPrompts。
+  // cron 会话每轮落两条 user——app 起跑时表面的唤醒条（pendingScheduledTaskRun）
+  // + 引擎回灌条（openclawCronRunSessionKey，带 [cron:] 包装/近史/前言），气泡
+  // 渲染链（parseUserMessageForDisplay）把后者剥成与前者一模一样的裸 prompt，
+  // 不去重时用户看到「任务消息发两遍」（2026-11-27 测试机 93bc8d6d 实锤：
+  // 「每日重点新闻简报」每轮双条）。运行历史弹窗（RunSessionModal 的
+  // cleanRunMessages）与子代理视图早已各自去重，唯独主视图漏接。
+  const displayItems = useMemo(
+    () => messages ? buildDisplayItems(dropDuplicateCronRunPrompts(messages)) : [],
+    [messages],
+  );
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
   // 输入框上方错误条的当前状态：会话尾部最新一条有内容的对话消息是错误时才非空。
   // 「重试」点下去要先把当前这条收起来：重试是乐观的，新一轮跑起来之前会话尾部

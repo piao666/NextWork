@@ -14,8 +14,9 @@ import type { ConversationTurn } from './messageDisplayUtils';
 
 // renderToStaticMarkup 没有 redux Provider；单条目活动组直渲染步骤行后，
 // ToolCallGroup 的 useSelector 会被真正执行到（旧代码组折叠时行不渲染，
-// 侥幸绕过了这一层）。测试场景一律按「非流式」读。
-vi.mock('react-redux', () => ({ useSelector: () => false }));
+// 侥幸绕过了这一层）。ArtifactPreviewCard 同理用到 useDispatch。测试场景
+// 一律按「非流式」读。
+vi.mock('react-redux', () => ({ useSelector: () => false, useDispatch: () => vi.fn() }));
 
 // 2026-11-11 用户拍板（二次收敛，只看报错是不是最新的）：余额族报错是**历史**时
 //（本用例：不传 suppressedMessageIds = 没被 warning 接管 = 对话已推进）在消息流里
@@ -625,6 +626,55 @@ test('skill route notice renders as a small muted line under the artifacts', () 
     turn: mkTurn({}),
   }));
   expect(withoutNotice).not.toContain(expectedHint);
+});
+
+// 2026-11-26 翻案（用户看图拍板「生成的文件放到文本的下面」）：11-24 那版是
+// 「文件卡片在上、正文在下」，现在对调为 正文 → 文件卡片 → meta 行。摘出判据不动，
+// 只换渲染位置。对照：不传 artifacts 时没有卡片，顺序断言退化成只验正文在 meta 前。
+test.each([
+  ['有产物卡片', [
+    {
+      id: 'artifact-1',
+      messageId: 'assistant-final',
+      sessionId: 'session-1',
+      type: 'document',
+      title: '企业AI工作台_产品介绍.pptx',
+      content: '',
+      filePath: 'D:\\out\\企业AI工作台_产品介绍.pptx',
+      createdAt: 1,
+    },
+  ] as never],
+  ['无产物卡片', undefined],
+])('final answer body renders above the artifact cards (%s)', (_label, artifacts) => {
+  const finalAssistant: CoworkMessage = {
+    id: 'assistant-final',
+    type: 'assistant',
+    content: '老大，已经帮你生成好了：企业AI工作台产品介绍，共 8 页，16:9。',
+    timestamp: 1,
+    metadata: { isFinal: true },
+  };
+  const turn: ConversationTurn = {
+    id: 'turn-body-above-cards',
+    userMessage: null,
+    assistantItems: [{ type: 'assistant', message: finalAssistant }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn, artifacts, showCopyButtons: true }));
+
+  const bodyAt = html.indexOf('老大，已经帮你生成好了');
+  expect(bodyAt).toBeGreaterThanOrEqual(0);
+  // meta 行的 class 以 cowork-assistant-message-meta 结尾（父容器那个选择器串后面
+  // 跟的是引号，不是同款）。
+  const metaAt = html.indexOf('cowork-assistant-message-meta"');
+  const cardsAt = html.indexOf('artifact-preview-card-row');
+  if (artifacts) {
+    expect(cardsAt).toBeGreaterThan(bodyAt);
+    expect(metaAt).toBeGreaterThan(cardsAt);
+    // 正文只渲染一次（摘出后原位不得再留一份）。
+    expect(html.split('老大，已经帮你生成好了').length - 1).toBe(1);
+  } else {
+    expect(cardsAt).toBe(-1);
+    expect(metaAt).toBeGreaterThan(bodyAt);
+  }
 });
 
 // 2026-11-11 拍板的对拍：同样的两形态，报错是**最新**一条（被输入框上方的 warning

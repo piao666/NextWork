@@ -778,6 +778,7 @@ test('node stream: classifies completion that arrives after the downstream close
   const upstream = new PassThrough();
   const res = createMockProxyResponse();
   const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  testUtils.setRecentProxyStreamTruncationForTest(null);
 
   try {
     testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
@@ -794,8 +795,18 @@ test('node stream: classifies completion that arrives after the downstream close
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('terminal=done'));
     expect(res.end).not.toHaveBeenCalled();
     expect(res.destroy).not.toHaveBeenCalled();
+    // [2026-11-27] 断流证据槽：late_completion 落下的那一刻记时，窗口内 peek 为
+    // true（adapter 的断流截断闸据此判「残躯」）；过期 / 无证据则 false。
+    expect(testUtils.peekRecentProxyStreamTruncation()).toBe(true);
+    testUtils.setRecentProxyStreamTruncationForTest(
+      Date.now() - testUtils.PROXY_STREAM_TRUNCATION_FRESHNESS_MS - 1,
+    );
+    expect(testUtils.peekRecentProxyStreamTruncation()).toBe(false);
+    testUtils.setRecentProxyStreamTruncationForTest(null);
+    expect(testUtils.peekRecentProxyStreamTruncation()).toBe(false);
   } finally {
     warnSpy.mockRestore();
+    testUtils.setRecentProxyStreamTruncationForTest(null);
   }
 });
 

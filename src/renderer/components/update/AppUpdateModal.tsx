@@ -45,8 +45,10 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     ? Math.min(100, Math.max(0, Math.round(rawPercent * 100)))
     : null;
 
+  // 标题口径与左下角状态条（AppUpdateBadge / AppUpdateCard）统一为「更新失败」：
+  // 同一个 Error 状态在两处原本各说各的（「更新失败」vs「下载失败」）。
   const title = isError
-    ? i18nService.t('updateDownloadFailed')
+    ? i18nService.t('updateErrorPill')
     : isInstallError
       ? i18nService.t('updateInstallFailed')
       : canInstall

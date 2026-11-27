@@ -76,10 +76,12 @@ import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
   buildRuntimeErrorMetadata,
+  buildToolFailureSignature,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
   extractCronRunIdFromSessionKey,
   isGeneratedSkillCatalogRead,
+  isGatewayCommentaryFallbackMessage,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
   isOpenClawToolLoopRecoveryTerminatedText,
@@ -8071,6 +8073,47 @@ test('cron started: pinned model no longer in the server catalog → notice + st
       message => message.type === 'system'
         && message.content === t('scheduledTasksFormValidationModelUnavailable'),
     )).toBe(true);
+    // [2026-11-26] 按 job 节流：同 job 同模型，下一轮 started 的红字被节流掉
+    // （现场反例：每 5 分钟一轮、8 小时刷了 31 条同文案红字）。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x2',
+        runId: 'run-x2',
+      },
+    });
+    expect(session.messages.filter(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toHaveLength(1);
+    // [2026-11-26 用户拍板「不能执行成功」] 拦下的 run 已登记 closed-run 台账：
+    // 引擎若无视 abort 照跑完，它的交付（chat final 里的 assistant 正文）在
+    // handleChatEvent 入口被当迟到事件丢弃 —— 轮不可能把产出写进会话、结算成
+    // 「成功」。现场反例：37 秒完整交付 + 结尾红字 + 重试并存。
+    adapter.handleGatewayEvent({
+      event: 'chat',
+      payload: {
+        state: 'final',
+        runId: 'run-x',
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        message: {
+          role: 'assistant',
+          content: '今日北京天气：多云转晴，气温 3~14℃（被闸判死的轮不应交付此内容）',
+        },
+      },
+    });
+    expect(session.messages.some(message => message.type === 'assistant')).toBe(false);
     // 拦下后不再把会话推成执行中。
     expect(session.status).not.toBe('running');
     // 停止侧登记（stoppedSessions 挡住后续 agent 事件重建 ActiveTurn）。
@@ -8468,6 +8511,118 @@ test('chat final: a cron run with visible output clears the empty-run retry budg
     expect(reRun).toHaveBeenCalledTimes(2);
     expect(reRun).toHaveBeenLastCalledWith(SILENT_JOB_ID);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-27 断流截断（现场 09:50/09:55：各 13/10 字符即断，上游 43 个流事件跑完、
+// 引擎↔proxy 连接 0.7s 就关）：final 无正文 + history 拿不回 assistant + 可见文本
+// 超短非空（残躯，空产出分支不进）+ TokenProxy 断流证据在场（60s 窗）⇒ 删残躯 +
+// 强制补跑（绕频率闸——残躯不算交付，正是它把频率闸骗成「今天已交过」的）。
+// ─────────────────────────────────────────────────────────────────────────────
+test('chat final: a stream-truncation stub is deleted and re-run even past the frequency gate', async () => {
+  vi.useFakeTimers();
+  try {
+    // 预置一条「同日短残躯」assistant 消息（模拟上一轮断流残躯已落库）：常规
+    // 频率闸会因此判「今天已有交付」而不补跑——本用例要证明断流证据把它 bypass。
+    const stubContent = '今日北京天气：多云转晴';
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-stub',
+        type: 'assistant',
+        content: stubContent,
+        timestamp: Date.now(),
+        metadata: {},
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      // final 无正文；history 里本轮 assistant 只有 13 字符残躯（引擎收了
+      // 短尸就干净收流落库——现场同款）。canonical 非空 ⇒ 空产出分支不进，
+      // 轮走到断流截断分支。
+      request: async () => ({
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: stubContent },
+        ],
+      }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 断流证据在场（60s 窗口内；fake timers 下 Date.now() 是冻结的同一时刻）。
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(Date.now());
+
+    const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:run-t1`;
+    const runId = 'run-t1';
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    // 现场同款：流转发到渲染层的 13 字符没攒进 turn（previousTextLen=0），
+    // final 无正文、history 兜底拿回短 assistant 残躯。
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // 断流证据 bypass 频率闸：同日短残躯在场也照样补跑（无 bypass 时这轮会被
+    // 频率闸判成「合法静默」而 reRun 零调用——见上一条用例的对照组）。
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    expect(session.status).toBe('running');
+    // 本轮的流式残躯被删（它不算交付）。
+    expect(session.messages.some(
+      (message) => message.type === 'assistant' && message.content === stubContent,
+    )).toBe(false);
+    // 静默提示不落（补跑接住了）。
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(false);
+  } finally {
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a short cron reply without truncation evidence is NOT treated as a stub', async () => {
+  vi.useFakeTimers();
+  try {
+    // 反向钉子：同样的短文本轮，断流证据不在场（模型可能就是回了短句）——
+    // 不删、不补跑，按正常完成收工（判据双保险：短 + 指纹缺一不可）。
+    const stubContent = '今日北京天气：多云转晴';
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: stubContent },
+        ],
+      }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
+
+    const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:run-t2`;
+    const runId = 'run-t2';
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(reRun).not.toHaveBeenCalled();
+    expect(session.status).toBe('completed');
+  } finally {
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
     vi.useRealTimers();
   }
 });
@@ -12023,6 +12178,101 @@ test('chat final error re-drives the same model first and writes the count back 
     process.env = originalEnv;
     vi.useRealTimers();
   }
+});
+
+// 2026-11-26 诊断包 ff852ae0（deepseek-flash 生图 12 连挂后「已自动停止」）：
+// runaway 连续失败闸接线自愈链 —— stopTurnOnConsecutiveToolErrors 先交
+// maybeAutoRetryTurn（判词带「连续失败 N 次 + 末次失败原文」），接不住才硬停。
+// 媒体轮护栏只对这一入口开「零产出豁免」；其它失败入口的媒体轮一个字不动。
+describe('runaway consecutive-tool-error handoff (ff852ae0)', () => {
+  function createRunawayHarness(runId: string) {
+    const h = createTurnRecoveryHarness(runId);
+    h.turn.consecutiveToolErrorCount = 12;
+    h.turn.lastToolFailureText = "size is outside the model's pixel and aspect-ratio limits";
+    const gated = h.adapter as unknown as {
+      stopTurnOnConsecutiveToolErrors(sessionId: string, turn: unknown): void;
+      stopSession(sessionId: string): void;
+      maybeAutoRetryTurn(sessionId: string, turn: unknown, input: Record<string, unknown>): boolean;
+    };
+    vi.spyOn(gated, 'stopSession').mockImplementation(() => undefined);
+    return { ...h, gated };
+  }
+
+  test('zero-output media turn is re-driven with the failure streak directive instead of stopped', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-media-zero-output');
+      h.turn.mediaGenerationTurn = true;
+      // mediaGenerationProduced 未置位 —— 本轮零产出（12 次图像调用全失败）。
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      const [, , optionsArg] = h.runTurnSpy.mock.calls[0] as [string, string, Record<string, unknown>];
+      expect(optionsArg.recoveryDirective).toContain('连续失败了 12 次');
+      expect(optionsArg.recoveryDirective).toContain('size is outside');
+      // 不落硬停文案、不置 error —— 用户看到的是自动重试，不是「已自动停止」。
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('media turn that already produced an asset is still stopped (exemption does not apply)', async () => {
+    const h = createRunawayHarness('run-runaway-media-produced');
+    h.turn.mediaGenerationTurn = true;
+    h.turn.mediaGenerationProduced = true;
+
+    h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.session.messages.some(message =>
+      message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(true);
+  });
+
+  test('non-media turn is re-driven through the unified recovery chain', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-plain-turn');
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('the media guard stays airtight for non-runaway entries (chat error path)', () => {
+    // 豁面刻意只开给 consecutiveToolErrors 入口：chat error 等其余出口的媒体轮
+    // 即使零产出也照旧挡（2026-10-10 纪律未被本次接线波及）。
+    const h = createRunawayHarness('run-runaway-media-chat-error');
+    h.turn.mediaGenerationTurn = true;
+
+    const tookOver = h.gated.maybeAutoRetryTurn(h.session.id, h.turn, {
+      errorMessage: 'LLM request failed.',
+    });
+
+    expect(tookOver).toBe(false);
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+  });
 });
 
 test('chat final error switches the candidate once the same-model attempts are spent', async () => {
@@ -19010,5 +19260,355 @@ describe('resolveLostPreToolSegmentAnchorId', () => {
   test('falls back to the last tool_use when no final body exists yet', () => {
     const missing = '[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" /]';
     expect(resolveLostPreToolSegmentAnchorId(turnMessages.slice(0, -1), missing)).toBe('tool-use-2-inner');
+  });
+});
+
+// 2026-11-26 诊断包 392e1eef（派 2 个子任务出 PPT + 决策摘要）：yield 收尾时
+// chat.final 无文本，客户端退回 chat.history 取「本轮正文」。引擎把工具调用前的过渡
+// 正文（commentary 相位）投影成带 `openclawStreamFallback.source="segment"` 的合成
+// assistant 行——那一轮 history 里能取到的 assistant 文本**只有三条旁白回退行**，
+// 没有任何最终答复。收尾链不认这个标记，把旁白当正文：前两条被
+// restoreLostPreToolAssistantSegment 拼成「丢失的前段」补回（措辞正则没命中，不带
+// isCommentary），最后一条当成本轮最终答复常显在「已完成」下面；这个非空的
+// syncedVisibleText 还让 yield 轮错过 isYieldParkedTurn 的「有意挂起」分支。
+describe('isGatewayCommentaryFallbackMessage', () => {
+  const commentaryRow = {
+    role: 'assistant',
+    content: [{ type: 'text', text: '两个子任务已开始并行执行。' }],
+    openclawStreamFallback: {
+      replacementText: '两个子任务已开始并行执行。',
+      source: 'segment',
+      itemId: 'commentary-0',
+    },
+  };
+
+  test('recognises the engine commentary fallback row by its structural marker', () => {
+    expect(isGatewayCommentaryFallbackMessage(commentaryRow)).toBe(true);
+  });
+
+  test('does not match final answers, unphased text, or same text without the marker', () => {
+    // 真最终答复：引擎保留原消息，不带回退标记。
+    expect(isGatewayCommentaryFallbackMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: '两个子任务已开始并行执行。' }],
+    })).toBe(false);
+    // 无相位的裸文本（老引擎 / 测试桩的常见形状）。
+    expect(isGatewayCommentaryFallbackMessage({ role: 'assistant', content: '最终答复' })).toBe(false);
+    // 同一句话、带标记但 source 不是 segment：不是引擎的旁白回退约定，不认。
+    expect(isGatewayCommentaryFallbackMessage({
+      role: 'assistant',
+      content: '两个子任务已开始并行执行。',
+      openclawStreamFallback: { replacementText: 'x', source: 'other', itemId: 'y' },
+    })).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage({ openclawStreamFallback: 'segment' })).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage(null)).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage('segment')).toBe(false);
+  });
+});
+
+// 上面那个 bug 的行为锁：整轮只有旁白回退行时，收尾链不得把旁白补成正文，也不得
+// 新开「最终答复」；本地已落库的消息原样保留。
+describe('final history sync ignores commentary fallback rows (392e1eef)', () => {
+  const buildYieldHistory = () => ([
+    { role: 'user', content: '基于两份数据出 PPT 和决策摘要，派发 2 个子任务' },
+    // 引擎 chat.history 的真实形状：带 toolCall 的 assistant 消息里，commentary
+    // 块被投影成独立的回退行，原消息因无可见文本被整条丢弃。
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: '我先读取两份原始数据，把统计口径和核心指标一次性算准并固定下来。',
+          textSignature: '{"v":1,"id":"commentary-0","phase":"commentary"}',
+        },
+      ],
+      openclawStreamFallback: { replacementText: '我先读取两份原始数据', source: 'segment', itemId: 'commentary-0' },
+    },
+    { role: 'toolResult', toolCallId: 'call-exec', content: 'ok' },
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: '两个子任务已开始并行执行。我同时准备一份交叉校验脚本。',
+          textSignature: '{"v":1,"id":"commentary-0","phase":"commentary"}',
+        },
+      ],
+      openclawStreamFallback: { replacementText: '两个子任务已开始并行执行。', source: 'segment', itemId: 'commentary-0' },
+    },
+    { role: 'toolResult', toolCallId: 'call-write', content: 'Successfully wrote 5289 bytes' },
+    { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+  ]);
+
+  test('does not restore commentary as the final answer and keeps the yield turn parked', async () => {
+    vi.useFakeTimers();
+    try {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '基于两份数据出 PPT', timestamp: 1, metadata: {} },
+        {
+          id: 'msg-2',
+          type: 'tool_use',
+          content: 'Using tool: sessions_yield',
+          timestamp: 2,
+          metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+        },
+        {
+          id: 'msg-3',
+          type: 'tool_result',
+          content: '{"status":"yielded"}',
+          timestamp: 3,
+          metadata: { toolUseId: 'call-yield' },
+        },
+      ]);
+      const messagesBefore = session.messages.map((message) => ({ ...message }));
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: buildYieldHistory() }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-yield');
+      turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+      turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+      adapter.sessionIdByRunId.set('run-yield', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-yield', sessionKey }, 1);
+      // 远超 60s / 120s 宽限：挂起轮不该武装任何自愈定时器，turn 应保持打开等 announce。
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      // 旁白不得落成 assistant 正文（既不新开最终答复，也不作为「丢失的前段」补回）。
+      const assistantBodies = session.messages.filter(
+        (message) => message.type === 'assistant' && message.metadata?.isThinking !== true,
+      );
+      expect(assistantBodies).toHaveLength(0);
+      expect(JSON.stringify(session.messages)).not.toContain('两个子任务已开始并行执行');
+      expect(JSON.stringify(session.messages)).not.toContain('我先读取两份原始数据');
+      // 本地已落库的行原样保留。
+      expect(session.messages.slice(0, messagesBefore.length)).toEqual(messagesBefore);
+      // 没把 yield 轮误导入「等自愈续跑」：这才是 isYieldParkedTurn 设计的行为。
+      expect(turn.pendingRecoverableFollowup).toBeFalsy();
+      expect(turn.pendingVisibleFinalContinuation).toBeFalsy();
+      expect(turn.finalCompletionTimer).toBeUndefined();
+      expect(adapter.activeTurns.get(session.id)).toBe(turn);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('still takes the real final answer when commentary rows sit beside it', async () => {
+    vi.useFakeTimers();
+    try {
+      const finalAnswer = '两份材料都已完成，我也逐项核对过数字。';
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '基于两份数据出 PPT', timestamp: 1, metadata: {} },
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({
+          messages: [
+            // user + 旁白① + toolResult + 旁白② + toolResult（不含 yield 结果：
+            // 这一轮是正常收尾，不是挂起）。
+            ...buildYieldHistory().slice(0, 5),
+            { role: 'assistant', content: [{ type: 'text', text: finalAnswer }] },
+          ],
+        }),
+      };
+      const turn = createActiveTurn(session.id, sessionKey, 'run-final');
+      adapter.sessionIdByRunId.set('run-final', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-final', sessionKey }, 1);
+      await vi.advanceTimersByTimeAsync(800);
+
+      const assistantBodies = session.messages.filter(
+        (message) => message.type === 'assistant' && message.metadata?.isThinking !== true,
+      );
+      // 旁白不拼进正文、也不作为前段补回：最终答复就是最终答复本身。
+      expect(assistantBodies.map((message) => message.content)).toEqual([finalAnswer]);
+
+      await vi.advanceTimersByTimeAsync(800);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// 同一个诊断包的连带修复：挂起判定要先于 cron 空产出分支。
+//
+// 定时任务里派子任务后 sessions_yield，收尾没有可见正文时，原本走不到挂起分支
+//（它在 hasTurnToolWork 块里，排在 cron 空产出分支之后）—— cron 分支把 turn 关掉
+// 并落一条「模型判断无需回复，已正常完成」，而子任务明明在跑；settle-wake 的
+// announce 轮也没有打开的 turn 可附着。在这之前该缺口被「旁白被当正文」盖住
+//（syncedVisibleText 非空，两个分支都进不去），旁白不再算正文后才露出来。
+describe('yield park takes precedence over the cron empty-output branch', () => {
+  test('a cron run that yielded keeps its turn open and does not announce a silent completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const historyMessages = [
+        { role: 'user', content: '起两个subagent 查考勤' },
+        { role: 'toolResult', toolCallId: 'call-spawn-1', content: '{"status":"accepted"}' },
+        { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+      ];
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+        {
+          id: 'msg-2',
+          type: 'tool_use',
+          content: 'Using tool: sessions_spawn',
+          timestamp: 2,
+          metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+        },
+        {
+          id: 'msg-3',
+          type: 'tool_use',
+          content: 'Using tool: sessions_yield',
+          timestamp: 3,
+          metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+        },
+        {
+          id: 'msg-4',
+          type: 'tool_result',
+          content: '{"status":"yielded"}',
+          timestamp: 4,
+          metadata: { toolUseId: 'call-yield' },
+        },
+      ]);
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:cron:job-1:run:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: historyMessages }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+      turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+      turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-3');
+      turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+      adapter.sessionIdByRunId.set('run-1', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+      // 远超 60s 宽限：挂起轮不该武装任何提示定时器，turn 应保持打开等 announce。
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      expect(adapter.activeTurns.get(session.id)).toBe(turn);
+      expect(turn.finalCompletionTimer).toBeUndefined();
+      // 不得把「正在等子任务」说成「无需回复」。
+      expect(session.messages.some(
+        (message) => message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion,
+      )).toBe(false);
+      expect(session.messages.some(
+        (message) => message.content === t('taskEmptyModelResponse'),
+      )).toBe(false);
+      expect(session.status).not.toBe('error');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a cron run that did not yield still settles as a silent completion', async () => {
+    vi.useFakeTimers();
+    try {
+      // 普通静默轮：模型回了 NO_REPLY、引擎从 transcript 抹掉，history 只剩 user 一条。
+      // 没有任何 sessions_yield 调用 → 挂起判定不命中，照旧走既有的静默完成出口。
+      const historyMessages = [{ role: 'user', content: '查考勤' }];
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      ]);
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:cron:job-1:run:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: historyMessages }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+      adapter.sessionIdByRunId.set('run-1', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      // 既有的诚实提示照旧（不是错误，状态是完成）。
+      expect(session.messages.some(
+        (message) => message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion,
+      )).toBe(true);
+      expect(session.messages.some(
+        (message) => message.content === t('taskEmptyModelResponse'),
+      )).toBe(false);
+      expect(session.status).toBe('completed');
+      expect(adapter.activeTurns.has(session.id)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// 2026-11-26 诊断包 ff852ae0：NewAPI 失败文本里的 request id（无连字符长串）
+// 不在任何 volatile 归一化 pattern 里，同一句服务端报错每次签名都不同，宽轨迹
+// 重复计数每次重置为 1，5 次软 steer 从未触发（日志 `tool-failure` 0 命中），
+// 最终烧满 12 次硬停。用例锁住「剥掉 request id 后同款失败同一签名」。
+describe('buildToolFailureSignature: request-id volatility', () => {
+  test('same NewAPI rejection with different request ids keeps one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053123604674348268d9d6qXMkVv5j)',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('closed-endpoint JSON bodies with different request ids keep one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528658818742e03404164f2bdc6cf7ab386a860e45"}}',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('different failure texts still keep different signatures', () => {
+    const sizeLimit = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const closedEndpoint = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    expect(sizeLimit).not.toBe(closedEndpoint);
+  });
+
+  test('ordinary text without request ids is not blurred by the new pattern', () => {
+    const a = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/a.txt\'');
+    const b = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/b.txt\'');
+    expect(a).not.toBe(b);
   });
 });

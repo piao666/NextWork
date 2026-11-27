@@ -11,6 +11,7 @@ import {
   LibraryChangeReason,
   LibraryLocalFilesSessionId,
   LibraryOrigin,
+  LibraryRelationKind,
 } from '../../shared/library/constants';
 import type { LibraryChangedPayload } from '../../shared/library/types';
 import { LibraryIndexService } from './libraryIndexService';
@@ -232,5 +233,71 @@ describe('LibraryIndexService.managedAssetPurge', () => {
     again.stop();
     expect(changes).toEqual([]);
     expect(store.listTracked().map(item => item.filePath)).toEqual([userFile]);
+  });
+
+  // 2026-11-26 诊断包 5b27e039：模型自拟的 slideN-<slug>.html 漏过旧规则入库，
+  // 「我的文件」与会话产物里显示成 9 个「单页 PPT」。
+  test('purges previously indexed pptx slide html parts once at startup', () => {
+    const slideDir = path.join(root, 'ai-intro-ppt', 'slides');
+    const slideCover = path.join(slideDir, 'slide1-cover.html');
+    const slidePlain = path.join(slideDir, 'slide5-ml-principle.html');
+    const deck = path.join(root, '人工智能入门科普.pptx');
+    const deliverablePage = path.join(root, 'slide-deck.html');
+    insertTrackedFile(slideCover, 1_000);
+    insertTrackedFile(slidePlain, 1_100);
+    insertTrackedFile(deck, 1_200);
+    insertTrackedFile(deliverablePage, 1_300);
+    // 存量机器：v1 清理早已完成，新清理不能被它的完成标记挡住。
+    metadata.set('library.index.managedAssetPurge.v1', true);
+
+    const service = buildService();
+    service.start();
+    service.stop();
+
+    expect(store.listTracked().map(item => item.filePath)).toEqual([deck, deliverablePage]);
+    expect(changes.map(payload => payload.reason)).toEqual([LibraryChangeReason.Repair]);
+    expect(metadata.get('library.index.pptxSlidePartPurge.v1')).toBe(true);
+
+    // 幂等：完成标记已置，第二次启动不再发清理事件。
+    changes = [];
+    const again = buildService();
+    again.start();
+    again.stop();
+    expect(changes).toEqual([]);
+    expect(store.listTracked().map(item => item.filePath)).toEqual([deck, deliverablePage]);
+  });
+
+  test('does not index pptx slide html parts as session artifacts', async () => {
+    const sessionId = 'a3f8c0d2-1111-4222-8333-444455556666';
+    db.prepare(
+      'INSERT INTO cowork_sessions (id, title, cwd, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(sessionId, 'ppt session', root, 1, 1);
+    const slideDir = path.join(root, 'ai-intro-ppt', 'slides');
+    const slidePart = path.join(slideDir, 'slide1-cover.html');
+    const deck = path.join(root, '人工智能入门科普.pptx');
+    fs.mkdirSync(slideDir, { recursive: true });
+    fs.writeFileSync(slidePart, '<html><body><p>cover</p></body></html>');
+    fs.writeFileSync(deck, 'deck');
+
+    const service = buildService();
+    const result = await service.recordCandidates([
+      {
+        sessionId,
+        filePath: slidePart,
+        detectedType: LibraryArtifactType.Html,
+        relationKind: LibraryRelationKind.Referenced,
+        relatedAt: 1,
+      },
+      {
+        sessionId,
+        filePath: deck,
+        detectedType: LibraryArtifactType.Document,
+        relationKind: LibraryRelationKind.Referenced,
+        relatedAt: 1,
+      },
+    ]);
+
+    expect(result).toEqual({ recorded: 1, ignored: 1 });
+    expect(store.listTracked().map(item => item.filePath)).toEqual([deck]);
   });
 });
