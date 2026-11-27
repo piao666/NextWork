@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 
 import type { SubagentMessageStore } from '../../../subagentMessageStore';
-import type { SubagentRunStore, SubagentRunWithParent } from '../../../subagentRunStore';
+import type { SubagentRun, SubagentRunStore, SubagentRunWithParent } from '../../../subagentRunStore';
 import { sanitizeUserVisibleBrandText } from '../../userVisibleBranding';
 import { CHAT_HISTORY_TEXT_MAX_CHARS } from '../chatHistoryMaxChars';
 import {
@@ -206,6 +206,15 @@ export class SubagentTracker {
       if (!agentId) return;
       this.registerPendingSpawn(toolCallId, args, parentSessionId, agentId, params.createdAt ?? Date.now());
       this.commitSpawnResult(toolCallId, parsed);
+      // 【2026-11-27 会话 e3c8ac06】从历史重建的 spawn，它的子会话终态事件很可能
+      // **早于**回填就已到达并被丢弃（回填走终态 chat.history，天然晚于子任务
+      // 跑完）。这条 run 于是挂着「运行中」直到下次重连才被 stale 兜底对账。
+      // 入库后主动对一次账：引擎任务账本已是终态 → 当场收口；仍在跑 →
+      // settleFromEngineTask 对 running 返回 null 不动。走现成的冷却 + 单飞通道，
+      // 高频重放不会打爆网关。
+      if (childSessionKey.trim()) {
+        void this.reconcileRunningRunsWithEngine();
+      }
     } catch { /* result may not be JSON */ }
   }
 
@@ -691,11 +700,20 @@ export class SubagentTracker {
     // 填进 taskName，被引擎格式校验拒（status=error，文案 Invalid taskName …
     // [a-z][a-z0-9_-]*），自纠成英文标识符重试即成功。与 cwd 越界同为「spawn
     // 参数被拒 + 子会话从未创建 + 模型自纠」，一并纳入撤行。
+    //
+    // 2026-11-27 诊断包「权证信息采集-子智能体失败」（会话 e3c8ac06）同族第三洞：
+    // 模型一口气连发 7 个 spawn，第 6、7 个撞并发闸（status=forbidden，文案
+    // sessions_spawn has reached max active children … 5/5）。同样子会话从未创建
+    // （session_key 为空），模型随后（本例在 yield 唤醒轮里）重派即成功。这两条
+    // 0s 假失败行一直挂在面板上，而真正跑完的重派行又因唤醒轮事件不广播而
+    // 不入账——用户看到的就是「job-006/007 失败」，实际引擎台账 7 条全 succeeded。
+    // 文案只锚稳定片段，不随并发上限数值（5/5）与配置键名变化。
     const spawnRejectError = typeof parsed?.error === 'string' ? parsed.error : '';
     const isRejectedSpawnCall = !isAccepted
       && (
         spawnRejectError.includes('outside configured agent workspaces')
         || spawnRejectError.startsWith('Invalid taskName')
+        || spawnRejectError.includes('has reached max active children')
       );
     if (isRejectedSpawnCall) {
       console.log(
@@ -703,6 +721,12 @@ export class SubagentTracker {
         toolCallId,
         spawnRejectError.slice(0, 120),
       );
+      // 父会话 id 要在下面清内存 / 删行**之前**取：存量内层行的清理要按它扫。
+      const rejectedParentSessionId = this.pendingSpawnInfo.get(toolCallId)?.parentSessionId
+        ?? (typeof this.store.getSubagentRun === 'function'
+          ? this.store.getSubagentRun(toolCallId)?.parentSessionId
+          : undefined)
+        ?? '';
       this.deletedSubagentRunIds.add(toolCallId);
       this.clearSubagentMemory(toolCallId);
       this.messageStore?.deleteByRunIds([toolCallId]);
@@ -711,7 +735,50 @@ export class SubagentTracker {
       } catch (error) {
         console.warn('[SubagentTracker] failed to drop rejected-spawn placeholder row:', toolCallId, error);
       }
+      this.dropLegacyInnerRowsForRejectedWrappedSpawn(toolCallId, rejectedParentSessionId);
       return;
+    }
+
+    // 【2026-11-27 会话 e3c8ac06】同一个子会话已入账则不重复插行。
+    //
+    // 同一次 spawn 在不同通道里带不同 id：实时事件流登记的是内层
+    // `tool_search_code:<外层id>:sessions_spawn:<n>`，历史重放带的是外层
+    // `chatcmpl-tool-…`。子会话键（childSessionKey）才是「同一次 spawn」的身份。
+    // 升级后重放老会话时，首轮那些**成功**的 spawn 库里已有内层行（带
+    // sessionKey），若再按外层 id 插一行，面板上每个任务就变成两条。
+    //
+    // 必须放在「把 sessionKey 写进内存」**之前**：写了之后
+    // resolveRunIdByChildSessionKey 会先命中内存里的本 id 自己。实时路径的
+    // sessionKey 是刚生成的 uuid、查不到别的行，自然落到下面的正常入账。
+    if (childSessionKey && isAccepted) {
+      const existingRunId = this.resolveRunIdByChildSessionKey(childSessionKey);
+      const existingByKey = existingRunId && existingRunId !== toolCallId
+        && typeof this.store.getSubagentRun === 'function'
+        ? this.store.getSubagentRun(existingRunId)
+        : null;
+      // 只认同父会话下的行：跨会话的 sessionKey 理论上不会撞（含 uuid），
+      // 真撞上了也各记各的，绝不把别的会话的任务并到这边。
+      if (existingByKey && existingByKey.parentSessionId === this.pendingSpawnInfo.get(toolCallId)?.parentSessionId) {
+        // 把内存映射指到既有行，后续按 childSessionKey 来的终态事件 / 引擎对账
+        // 才命中它；既有行的状态是它的正确账目，不碰。
+        this.subagentSessionKeys.set(existingByKey.id, childSessionKey);
+        if (!this.subagentStatus.has(existingByKey.id)) {
+          this.subagentStatus.set(existingByKey.id, existingByKey.status);
+        }
+        // 本 id 不入账：撤掉 registerPendingSpawn 刚插的占位行。不进拉黑名单
+        // （拉黑会吞掉后续同 id 的事件）。
+        this.clearSubagentMemory(toolCallId);
+        try {
+          this.store.deleteSubagentRun(toolCallId);
+        } catch (error) {
+          console.warn('[SubagentTracker] failed to drop duplicate spawn placeholder row:', toolCallId, error);
+        }
+        console.log(
+          '[SubagentTracker] spawn already tracked under another tool call id; skipping duplicate row:',
+          `${toolCallId} -> ${existingByKey.id}`,
+        );
+        return;
+      }
     }
 
     // Store session key in memory
@@ -814,6 +881,57 @@ export class SubagentTracker {
       this.pendingSpawnInfo.delete(toolCallId);
       console.log('[SubagentTracker] committed spawn result:', toolCallId, status,
         isError ? parsed.error : '');
+    }
+  }
+
+  /**
+   * 【2026-11-27 会话 e3c8ac06】清掉被拒包装 spawn 的**存量内层假失败行**。
+   *
+   * 同一次 spawn 在库里有两种 id：实时事件流登记的是内层 id
+   * `tool_search_code:<外层id>:sessions_spawn:<n>`；历史重放带的是外层 id
+   * `chatcmpl-tool-…`。撤行分支按外层 id 清，清不到改动前已经按内层 id 落库的
+   * 那条 error 行——用户机面板上的「失败」正是这两条存量。
+   *
+   * 判据收得很窄，只认「子会话从未创建」的行：
+   *  - 同一父会话（listSubagentRuns 已按 parent 过滤）；
+   *  - id 以 `tool_search_code:<外层id>:` 开头（引擎生成的确定性结构，非模糊匹配）；
+   *  - status=error 且 sessionKey 为空。
+   * 带 sessionKey 的行说明子会话真建过，绝不碰。不把这些内层 id 加进
+   * deletedSubagentRunIds——那是实时事件的拉黑名单，内层 id 不该被永久拉黑。
+   * 外层 id 自己带 `tool_search_code:` 前缀（实时路径）时不扫，省一次全表读。
+   */
+  private dropLegacyInnerRowsForRejectedWrappedSpawn(
+    outerToolCallId: string,
+    parentSessionId: string,
+  ): void {
+    if (!this.store || !parentSessionId) return;
+    if (outerToolCallId.includes(':')) return;
+    if (typeof this.store.listSubagentRuns !== 'function'
+      || typeof this.store.deleteSubagentRun !== 'function') {
+      return;
+    }
+    const innerPrefix = `tool_search_code:${outerToolCallId}:`;
+    let rows: SubagentRun[] | undefined;
+    try {
+      rows = this.store.listSubagentRuns(parentSessionId);
+    } catch {
+      return;
+    }
+    for (const row of rows ?? []) {
+      const sessionKey = row.sessionKey || this.subagentSessionKeys.get(row.id);
+      if (!row.id.startsWith(innerPrefix)) continue;
+      if (row.status !== 'error' || sessionKey) continue;
+      this.clearSubagentMemory(row.id);
+      this.messageStore?.deleteByRunIds([row.id]);
+      try {
+        this.store.deleteSubagentRun(row.id);
+        console.log(
+          '[SubagentTracker] dropped legacy inner placeholder row of a rejected wrapped spawn:',
+          row.id,
+        );
+      } catch (error) {
+        console.warn('[SubagentTracker] failed to drop legacy inner placeholder row:', row.id, error);
+      }
     }
   }
 
