@@ -42,8 +42,14 @@ class StateSchemaMutationConflictError extends SqliteCoordinatorError {
 }
 
 export function resolveStateLifecycleRuntimeDirectory(): string {
+  // NextWork local fix (2026-11-26): Windows hard-coded the lock directory to
+  // %USERPROFILE%\AppData\Local, which this host's Electron process cannot
+  // write (EPERM happens for every AppData path). The coordinator SQLite file
+  // then fails to open, and the gateway exits with "unable to open database
+  // file" before it can start. Runtime locks are not durable state, so temp is
+  // the right place; the app points TEMP at a writable directory.
   return process.platform === "win32"
-    ? path.join(os.homedir(), "AppData", "Local", "OpenClaw", "locks")
+    ? path.join(os.tmpdir(), "openclaw-state-locks")
     : "/tmp";
 }
 
