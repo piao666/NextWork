@@ -313,7 +313,6 @@ import {
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
-  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -361,9 +360,9 @@ import { reconcileInterruptedStreamingMessages } from './libs/agentEngine/interr
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  runL2FallbackChain,
   settleShadowRaceTrace,
 } from './libs/agentEngine/layaTierChain';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
@@ -14059,6 +14058,13 @@ if (sessionAgentId !== 'main') {
       let l2LayaLatencyMs: number | null = null;
       let l2LayaFallbackApplied = false;
       let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
+      // 2026-11-27 三层降级链（laya 挂 → 双腿竞速 → default 补跑）。
+      // 与 engine 通道同构：这四枚答「兜底怎么走的、走了多远、最终挂在什么」，
+      // 不参与档位合并，只进台账。
+      let l2FallbackStage: 'race' | 'default_chain' | null = null;
+      let l2FallbackLegCount: number | null = null;
+      let l2FallbackFailure: L2FailureReason | null = null;
+      let l2FallbackLatencyMs: number | null = null;
       // L2-chain 影子 race（C3-radical）：laya 主路径起跑同一 tick 火 off，race
       // promise settle 后 fire-and-forget 写独立 trace（layaTierChain.
       // settleShadowRaceTrace），turn 路径零等待、零串行。
@@ -14152,27 +14158,15 @@ if (sessionAgentId !== 'main') {
               ].join('\n'),
               timeoutMs: readL2LayaTimeoutMs(),
               deps: {
-                runLlmFallback: async () => {
-                  const fallbackStarted = Date.now();
-                  // 单腿兜底：调 classifyDirectComplexityOutcome（race 的单腿版），
-                  // model 由 env 可读（D2 决策，缺省 'ic-model'）。**不走 race**——
-                  // 这是「Laya 失败时回单腿」的最小路径。
-                  const fallbackOutcome = await classifyDirectComplexityOutcome({
-                    ...sharedRaceOptions,
-                    model: readL2LayaFallbackModel(),
-                  });
-                  return {
-                    classification: fallbackOutcome.classification
-                      ? {
-                          category: fallbackOutcome.classification.category,
-                          complexity: fallbackOutcome.classification.complexity,
-                        }
-                      : null,
-                    failure: fallbackOutcome.failure ?? null,
-                    model: readL2LayaFallbackModel(),
-                    latencyMs: Date.now() - fallbackStarted,
-                  };
-                },
+                // 2026-11-27 海总裁决：laya 挂不再回退单腿，改回原双腿竞速；
+                // 竞速全灭后由 race 内部补跑 default 链 head（方案 A，固定 1 条）。
+                // 直接复用 sharedRaceOptions —— 与影子 race 同参数（D8 信息面公平），
+                // 且 availableModelIds 已在上面统一注入。
+                runFallbackChain: async (budgetMs) => runL2FallbackChain({
+                  budgetMs,
+                  options: sharedRaceOptions,
+                  classifyRace: classifyDirectComplexityRace,
+                }),
               },
             });
             // 2026-11-11（D1 修订）：B 臂**产出真实 classification**——category 是
@@ -14200,9 +14194,15 @@ if (sessionAgentId !== 'main') {
             l2LayaLatencyMs = l2.latencyMs;
             l2LayaFallbackApplied = l2.fallbackApplied;
             l2LayaFallbackComplexity = l2.fallbackComplexity;
+            // 2026-11-27 三层降级链字段（与 engine 通道同构）。
+            l2FallbackStage = l2.fallbackStage;
+            l2FallbackLegCount = l2.fallbackLegCount;
+            l2FallbackFailure = l2.fallbackFailure;
+            l2FallbackLatencyMs = l2.fallbackLatencyMs;
             console.log(
               `[CoworkDirect] l2-chain=laya #${requestId} session=${sessionId} ` +
-              `complexity=${l2.complexity ?? 'null'} source=${l2.source} fallback=${l2.fallbackApplied} ` +
+              `complexity=${l2.complexity ?? 'null'} source=${l2.source} ` +
+              `fallback=${l2.fallbackApplied ? `${l2.fallbackStage}/${l2.fallbackLegCount}legs` : 'none'} ` +
               `took=${classifyTookMs}ms layaLatency=${l2.latencyMs}ms`,
             );
           } else {
@@ -14530,6 +14530,11 @@ if (sessionAgentId !== 'main') {
             layaLatencyMs: l2LayaLatencyMs,
             layaFallbackApplied: l2LayaFallbackApplied,
             layaFallbackComplexity: l2LayaFallbackComplexity,
+            // 2026-11-27 三层降级链：兜底怎么走的、走了多远、最终挂在什么。
+            l2FallbackStage,
+            l2FallbackLegCount,
+            l2FallbackFailure,
+            l2FallbackLatencyMs,
             // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
             // 台账不写 shadowRace* 字段，避免与 trace 文件双源歧义。
             // P0 修正：routingPolicyVersion 不覆写——B 臂行语义版本仍是

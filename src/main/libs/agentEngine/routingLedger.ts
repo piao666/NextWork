@@ -287,6 +287,26 @@ export type RoutingLedgerEntry = {
   /** L2-chain：兜底腿给出的 complexity（fallbackApplied=true 时与
    *  result.complexity 同）。fallback 腿失败 → null。 */
   layaFallbackComplexity?: 'simple' | 'medium' | 'complex' | 'reasoning' | null;
+  // ── 三层降级链（2026-11-27 海总裁决：laya 挂 → 双腿竞速 → default 补跑）──
+  // 与上面三枚的分工：`layaFallbackApplied` / `layaFallbackComplexity` 只答
+  // 「兜底有没有给出判决」，这四枚答「兜底怎么走的、走了多远、最终挂在什么」。
+  /** 本次兜底走的阶段。laya valid → 缺省；`race` = 双腿竞速给出判决；
+   *  `default_chain` = 竞速全灭后补跑 default 档链 head 给出判决。 */
+  l2FallbackStage?: 'race' | 'default_chain' | null;
+  /** 兜底实际发出腿数（laya 命中 0；竞速命中 2；补跑命中 3；预算不足 0）。 */
+  l2FallbackLegCount?: number | null;
+  /** 兜底腿自身的最终失败态。**与 `l2Status` 分离** —— `l2Status` 恒记 laya
+   *  的原始失败态，否则「laya 不响应」与「laya 响应但兜底也挂」在复盘时无法区分。 */
+  l2FallbackFailure?:
+    | 'cancelled'
+    | 'invalid-category'
+    | 'invalid-complexity'
+    | 'timeout'
+    | 'transport-error'
+    | 'no-verdict'
+    | null;
+  /** 兜底总墙钟（ms，含竞速 + default 补跑两段）。 */
+  l2FallbackLatencyMs?: number | null;
   /** L2-chain 影子对照核心字段（COWORK_L2_SHADOW_RACE=1 且 layaChain=laya 时）：
    *  fire-and-forget 同步火 off 的 race 影子产出的 complexity。
    *  null = 影子没归来（C3 有界等待超时仍照写，见实施计划 §五）。 */

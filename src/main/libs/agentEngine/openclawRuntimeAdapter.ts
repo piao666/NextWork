@@ -285,7 +285,6 @@ import {
 import {
   buildSkillContextHint,
   CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
-  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -326,9 +325,9 @@ import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
   type L2ChainResult,
-  readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  runL2FallbackChain,
   settleShadowRaceTrace,
   shouldAttachHistoryForCoref,
 } from './layaTierChain';
@@ -10295,31 +10294,30 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               ].join('\n'),
               timeoutMs: readL2LayaTimeoutMs(),
               deps: {
-                runLlmFallback: async () => {
-                  const fallbackStarted = Date.now();
-                  // 单腿兜底（与 direct 通道 Step 3 同形态——不调用 race）。
-                  const outcome = await classifyDirectComplexityOutcome({
+                // 2026-11-27 海总裁决：laya 挂不再回退单腿，改回原双腿竞速；
+                // 竞速全灭后由 race 内部补跑 default 链 head（方案 A，固定 1 条）。
+                runFallbackChain: async (budgetMs) => runL2FallbackChain({
+                  budgetMs,
+                  options: {
                     prompt,
                     historyUserMessages: tierClassifyHistoryUserMessages,
                     skillContextHint,
                     port: classifyProxyPort,
-                    model: readL2LayaFallbackModel(),
+                    // ⚠️ 必须用 classifyModel（= resolveClassifyModel()），
+                    // **不能**用 tierClassifyModel：后者在 laya 分支末尾被赋值成
+                    // 'laya'（那只是台账标签），而本闭包在 laya 失败后才执行，
+                    // 读到的就是 'laya' —— 竞速会多烧一条名为 laya 的腿，每次都
+                    // 503 model_not_found（2026-11-27 首轮真机验证实测）。
+                    model: classifyModel,
                     extraBody: resolveClassifyExtraBody(),
                     timeoutMs: tierClassifyTimeoutMs,
                     pluginIndex: classifyPluginIndex,
-                  });
-                  return {
-                    classification: outcome.classification
-                      ? {
-                          category: outcome.classification.category,
-                          complexity: outcome.classification.complexity,
-                        }
-                      : null,
-                    failure: outcome.failure ?? null,
-                    model: readL2LayaFallbackModel(),
-                    latencyMs: Date.now() - fallbackStarted,
-                  };
-                },
+                    // 目录快照必传：default 补跑靠它过滤已下架模型（历史上
+                    // direct/engine 分叉过这里漏传，见 runL2FallbackChain 的注释）。
+                    availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+                  },
+                  classifyRace: classifyDirectComplexityRace,
+                }),
               },
             });
             tierClassifyModel = 'laya';
@@ -10886,6 +10884,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           layaLatencyMs: isL2LayaResult(race) ? race.latencyMs : null,
           layaFallbackApplied: isL2LayaResult(race) ? race.fallbackApplied : false,
           layaFallbackComplexity: isL2LayaResult(race) ? race.fallbackComplexity : null,
+          // 2026-11-27 三层降级链：兜底怎么走的、走了多远、最终挂在什么。
+          // 只在本块（laya 臂且非规则命中轮）写——规则命中轮没走判档，写了反而是噪声。
+          l2FallbackStage: isL2LayaResult(race) ? race.fallbackStage : null,
+          l2FallbackLegCount: isL2LayaResult(race) ? race.fallbackLegCount : null,
+          l2FallbackFailure: isL2LayaResult(race) ? race.fallbackFailure : null,
+          l2FallbackLatencyMs: isL2LayaResult(race) ? race.fallbackLatencyMs : null,
           // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
           // shadowRace*/l2ChainDivergent/Divergence 五项不写——避免与 trace 文件
           // 双源歧义；日报 join run_id 取回（engine 侧 runId 与台账 run_id 同值）。

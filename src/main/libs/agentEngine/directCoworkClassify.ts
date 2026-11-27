@@ -320,6 +320,16 @@ export type ClassifyDirectRaceResult = {
    *  全部）。`requestBytesOut` 容器由 race 层创建并注入每条腿 —— 胜腿先到时
    *  败腿可能还没构建完 body，这里记的是**已构建过**的最大值，仍够对账用。 */
   bodyBytes?: number;
+  /** 2026-11-27（L2 三层降级链）：竞速全灭后**是否真的发起了 default 链补跑**。
+   *
+   *  为什么不复用 `legCount` 判断：legCount 是「实际发出腿数」，而竞速腿数本身
+   *  可变（primary 与备腿去重后可能是 2 条，也可能因 `COWORK_DIRECT_CLASSIFY_MODEL`
+   *  与备腿不同而变 3 条）。补跑时 legCount = legs.length + 1，所以「legCount >= 3」
+   *  在 3 腿竞速下会把「没有补跑」误判成「补跑过」—— 这正是 2026-11-27 首轮
+   *  真机验证暴露的 stage 误标。`chained` 是唯一可靠信号。
+   *
+   *  缺省（undefined）= 没走到补跑判定（早期返回 / 调用方未走 race）。 */
+  chained?: boolean;
   /** B2/B5：分类器没给出可用判决时的失败原因（台账 `l2Status` 的来源）。
    *  有判决（含插件字段降级）时为 null；缺省 = 没走 race。 */
   failure?: L2FailureReason | null;
@@ -386,9 +396,11 @@ export async function classifyDirectComplexityRace(
   // 费用记账容器：腿内构建 body 后回写长度，race 出口带进结果。
   const requestBytesOut: { value: number } = { value: 0 };
   const result = await runRaceLegs(legs, { ...options, requestBytesOut });
-  const raceTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
+  const raceTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes' | 'chained'> = {
     legCount: legs.length,
     bodyBytes: requestBytesOut.value,
+    // 未发起补跑（命中 / 开关关 / 父级取消 / 无候选）都记 false。
+    chained: false,
   };
   if (result.classification || !isAutoFailoverEnabled()) {
     return { ...result, ...raceTelemetry };
@@ -408,9 +420,10 @@ export async function classifyDirectComplexityRace(
   }
   const chained = await classifyDirectComplexityOutcome({ ...options, model: chainedModel, requestBytesOut });
   // 补跑腿也是计费请求：legCount +1，bodyBytes 取容器现值（补跑与竞速同 body 尺寸）。
-  const chainedTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes'> = {
+  const chainedTelemetry: Pick<ClassifyDirectRaceResult, 'legCount' | 'bodyBytes' | 'chained'> = {
     legCount: legs.length + 1,
     bodyBytes: requestBytesOut.value,
+    chained: true,
   };
   if (chained.classification) {
     return { classification: chained.classification, model: chainedModel, failure: null, ...chainedTelemetry };
