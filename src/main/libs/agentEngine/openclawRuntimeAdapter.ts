@@ -4290,8 +4290,44 @@ const currentTurnHasDegradedAssistant = (messages: unknown[]): boolean => {
 };
 
 /**
+ * 这条 chat.history 消息是不是引擎投影出来的**过程旁白回退行**。
+ *
+ * 引擎给「工具调用前的过渡正文」打相位标记（`textSignature.phase=commentary`），
+ * 并且**不发可见流**——所以这类文字在流式阶段永远不会落到本地 store，只在
+ * `chat.history` 里出现。显示投影默认把 commentary 块整块剥掉；带
+ * `includeCommentaryFallbacks` 时（chat.history 恒为 true）改成把每个 commentary
+ * 块投影成一条独立的合成 assistant 消息，形状是
+ * `openclawStreamFallback: { replacementText, source: "segment", itemId }`
+ *（见 openclaw/src/gateway/chat-display-projection.sanitize.ts 的
+ * projectAssistantCommentaryFallbacks）。引擎**明确只给 `final_answer` 相位的块**
+ * 保留原消息，回退行与最终答复在结构上是可分的。
+ *
+ * 2026-11-26 诊断包 392e1eef（派 2 个子任务出 PPT）：主会话 yield 收尾时
+ * chat.final 无文本，客户端退回 chat.history 取「本轮正文」。那一轮 history 里
+ * 能取到的 assistant 文本**只有三条旁白回退行**，没有任何最终答复——收尾链不认
+ * 这个标记，把它们当正文：`restoreLostPreToolAssistantSegment` 把前两条拼成
+ * 「丢失的前段正文」补回（措辞正则没命中，不带 isCommentary），最后一条当成本轮
+ * 最终答复。于是「已完成 · 2m24s」底下常显一行「两个子任务已开始并行执行…」，
+ * 看着像深度思考漏到了过程区外面。更糟的是这个非空的 `syncedVisibleText` 让
+ * yield 轮错过了 `isYieldParkedTurn` 的「有意挂起」分支，被导入「等自愈续跑」。
+ *
+ * 判据只认引擎给的结构标记，不按措辞猜：`source === "segment"` 是引擎对
+ * 「有 id 的耐久进度段」的具名约定（同一判据见引擎
+ * embedded-agent-runner/message-visibility.ts 的 isIntermediateAssistantTranscriptMessage）。
+ */
+export const isGatewayCommentaryFallbackMessage = (message: unknown): boolean => {
+  if (!isRecord(message)) return false;
+  const fallback = message.openclawStreamFallback;
+  if (!isRecord(fallback)) return false;
+  return fallback.source === 'segment';
+};
+
+/**
  * Extract and concatenate all assistant text from the current turn in chat.history.
  * The current turn starts after the last user message.
+ *
+ * 只给聊天收尾链（syncFinalAssistantWithHistory）用：过程旁白回退行不算本轮
+ * 正文，见 isGatewayCommentaryFallbackMessage。
  */
 const extractCurrentTurnAssistantText = (messages: unknown[]): string => {
   // Find the last user message index (turn boundary)
@@ -4311,6 +4347,8 @@ const extractCurrentTurnAssistantText = (messages: unknown[]): string => {
     if (!isRecord(msg)) continue;
     const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
     if (role !== 'assistant') continue;
+    // 过程旁白回退行不是本轮正文（见 isGatewayCommentaryFallbackMessage）。
+    if (isGatewayCommentaryFallbackMessage(msg)) continue;
     let text = extractMessageText(msg).trim();
     text = stripTrailingSilentReplyToken(text);
     if (text && !shouldSuppressHeartbeatText('assistant', text)) {
@@ -4417,12 +4455,20 @@ const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
     return '';
   }
 
+  // 上面的降级扫描刻意**不**跳过旁白回退行：它是「本轮最后一条 assistant 是不是
+  // 占位符」的判定，回退行不会是占位符，纳入扫描只会让降级的最终答复前面多一条
+  // 旁白时闸照样按同一条消息触发，语义不变。
+
   let lastAssistantText = '';
   for (let i = startIdx; i < messages.length; i++) {
     const msg = messages[i];
     if (!isRecord(msg)) continue;
     const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
     if (role !== 'assistant') continue;
+    // 过程旁白回退行不是本轮正文（见 isGatewayCommentaryFallbackMessage）。
+    // 跳过后循环自然往前找真答复；整轮只有旁白时返回空串，由调用方按「history
+    // 里没有正文」的既有路径处理。
+    if (isGatewayCommentaryFallbackMessage(msg)) continue;
     let text = extractMessageText(msg).trim();
     text = stripTrailingSilentReplyToken(text);
     if (text && !shouldSuppressHeartbeatText('assistant', text)) {
@@ -21020,6 +21066,39 @@ this.logAssistantModelLabel(
       );
       await this.syncFinalAssistantWithHistory(sessionId, turn);
       const syncedVisibleText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      // 2026-11-26（诊断包 392e1eef）：yield 挂起轮的空终局要先于下面所有「空/静默
+      // 产出」分支落地。
+      //
+      // 挂起判定原本只在 hasTurnToolWork 块里（往下约 120 行），排在 cron 空产出
+      // 分支之后 —— 而 cron 空产出分支自己会 cleanupSessionTurn 关掉 turn 并落一条
+      // 「模型判断无需回复，已正常完成」。于是「定时任务里派子任务后 yield」这种轮，
+      // 只要收尾时没有可见正文，就走不到挂起分支：turn 被关、settle-wake 的
+      // announce 轮没有打开的 turn 可附着，用户还被告知「无需回复」（子任务明明
+      // 在跑）。11-11 d53675a8 那次修复的本意是「挂起轮不进恢复等待、保持 turn
+      // 打开等 announce」，位置放在后面漏掉了 cron 这条。
+      //
+      // 在那之前这个缺口被另一个 bug 盖住：收尾链把 history 里的过程旁白
+      // （openclawStreamFallback 回退行，见 isGatewayCommentaryFallbackMessage）当成
+      // 本轮正文，syncedVisibleText 非空，cron 分支与挂起分支**都**进不去。旁白
+      // 不再算正文后，轮次真正落到了「空终局」，这处排序问题才露出来。
+      //
+      // 判据与下方挂起分支逐字相同（含 hasTurnToolWork 前提 —— 原分支在块内，
+      // 隐含这一条），只是提到前面。非挂起轮（普通的 NO_REPLY 静默轮等）这里不
+      // 命中，照旧走下面各自的分支，既有语义不变。
+      if (
+        !syncedVisibleText
+        && this.hasTurnToolWork(sessionId, turn)
+        && (payload.runId ?? turn.runId) === turn.runId
+        && this.areSubagentAwareCompletionGuardsEnabled()
+        && this.isYieldParkedTurn(sessionId, turn)
+      ) {
+        console.log(
+          '[OpenClawRuntime] empty final after sessions_yield is an intentional park; keeping the turn open for the settle-wake announce run.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+        return;
+      }
       // cron 无人值守 run 的静默完成（0927）：前言明确允许「没有需要做的事时
       // 就只回复 NO_REPLY」，模型照做之后，引擎的 silent-reply cleanup 会把这一
       // 轮的 NO_REPLY 从 transcript 里抹掉——chat.final 不带 message、chat.history
