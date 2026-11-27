@@ -1,83 +1,15 @@
 ---
 name: pdf
-description: 'PDF files: extract text and tables, create, merge, split, fill forms. Do not use for Word, spreadsheet, or presentation files.'
-license: Proprietary. LICENSE.txt has complete terms
-official: true
+description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
+license: Complete terms in LICENSE.txt
 ---
+<!-- Modified from anthropics/skills (Apache-2.0): appended nextclaw environment-degradation section, 2026-11-26. -->
 
 # PDF Processing Guide
 
 ## Overview
 
-This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see reference.md. If you need to fill out a PDF form, read forms.md and follow its instructions.
-
-## Generating a PDF in this environment
-
-**Use `pdf-lib` from a Node script.** The Python libraries and command-line tools this
-guide describes are not installed here, and nothing can be installed — customer machines
-are often offline, and `pip install`, `apt-get` and `npm install -g` are all unavailable.
-
-`pdf-lib` and `@pdf-lib/fontkit` are bundled and resolve from any script run with `node`:
-
-```js
-const fs = require('fs');
-const { PDFDocument, rgb } = require('pdf-lib');
-const fontkit = require('@pdf-lib/fontkit');
-
-(async () => {
-  const pdf = await PDFDocument.create();
-  pdf.registerFontkit(fontkit);
-
-  // Chinese/Japanese/Korean text needs an embedded Unicode font, and it MUST be a
-  // single-file .ttf/.otf: .ttc collections (msyh.ttc, simsun.ttc, PingFang.ttc, …)
-  // cannot be embedded and fail with "this.font.layout is not a function".
-  const fontPath = [
-    'C:/Windows/Fonts/simhei.ttf',            // Windows
-    '/Library/Fonts/Arial Unicode.ttf',       // macOS
-    '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf',
-  ].find((f) => fs.existsSync(f));
-  if (!fontPath) throw new Error('No single-file CJK font on this machine');
-
-  // subset: true is required — pdf-lib defaults to false, which embeds the entire
-  // font and turns every report into a ~5 MB file (subsetting brings it to a few KB).
-  // Draw everything before save(): the subset is generated on save().
-  const font = await pdf.embedFont(fs.readFileSync(fontPath), { subset: true });
-
-  const page = pdf.addPage([595, 842]); // A4
-  page.drawText('2026年十一出行数据盘点', { x: 50, y: 780, size: 20, font, color: rgb(0, 0, 0) });
-
-  fs.writeFileSync('report.pdf', await pdf.save());
-})();
-```
-
-### Layout discipline for pdf-lib drawing
-
-A PDF that "compiles" can still be unreadable. Follow these rules for anything
-beyond a single line of text:
-
-1. **`drawCircle` takes `size` (= the RADIUS). There is no `radius` option.**
-   Passing `radius:` is silently ignored; with no valid `size` pdf-lib draws a
-   ~200 pt circle that swallows half the page. Always write
-   `page.drawCircle({ x, y, size: r, ... })`.
-2. **Measure, then draw.** Size every box from the text it must hold:
-   `lines = wrap(text)` → `boxH = lines.length * lineHeight + padding`. Never
-   hard-code box heights or table row heights — a fixed-height box overflows
-   and overlaps neighbouring rows as soon as the content is longer than you
-   guessed. pdf-lib has `font.heightAtSize(size)` (no `heightOfTextAtSize`).
-3. **Draw backgrounds first, text last.** Later draws paint over earlier
-   ones; a rectangle drawn after its text covers the text.
-4. **Center text inside a circle by metrics, not by guessed offsets:**
-   `x = cx - font.widthOfTextAtSize(t, size) / 2`,
-   baseline `y ≈ cy - size * 0.36`.
-5. **Wrap CJK text character by character** (no spaces to break on), and
-   never drop lines silently at the page bottom — start a new page instead.
-6. **A table of contents needs page numbers.** Track the page number as you
-   add pages, and put dotted leaders + the number on each TOC row. Stripe
-   rows by row index (`i % 2`), never by y-coordinate modulo.
-
-Save it as a `.js` file and run it with `node your-script.js`. For the full font-scan
-helper, text wrapping, tables and more drawing APIs, read
-[reference.md](reference.md) before building anything non-trivial.
+This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
 
 ## Quick Start
 
@@ -189,64 +121,17 @@ if all_tables:
 
 ### reportlab - Create PDFs
 
-#### Non-Latin and CJK Text Requirement
-
-When creating PDFs that contain Chinese, Japanese, Korean, or other non-Latin
-text, do not use ReportLab's default Helvetica fonts. They do not contain CJK
-glyphs and will often render as square boxes in WPS, Preview, Acrobat, or
-browser PDF viewers.
-
-Always register a Unicode font before drawing text or building Platypus
-stories. Prefer an installed TrueType/OpenType CJK font and fall back to
-ReportLab's built-in `STSong-Light` CID font only when no local font file is
-available.
-
-```python
-from pathlib import Path
-
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.pdfbase.ttfonts import TTFont
-
-def register_cjk_font():
-    candidates = [
-        # Windows
-        ("CJK", "C:/Windows/Fonts/msyh.ttc"),
-        ("CJK", "C:/Windows/Fonts/simsun.ttc"),
-        ("CJK", "C:/Windows/Fonts/simhei.ttf"),
-        # macOS
-        ("CJK", "/System/Library/Fonts/PingFang.ttc"),
-        ("CJK", "/System/Library/Fonts/STHeiti Light.ttc"),
-        # Linux / common OSS fonts
-        ("CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        ("CJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-        ("CJK", "/usr/share/fonts/truetype/arphic/uming.ttc"),
-    ]
-    for font_name, font_path in candidates:
-        if Path(font_path).exists():
-            try:
-                pdfmetrics.registerFont(TTFont(font_name, font_path))
-                return font_name
-            except Exception:
-                continue
-
-    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-    return "STSong-Light"
-```
-
 #### Basic PDF Creation
 ```python
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-font_name = register_cjk_font()
 c = canvas.Canvas("hello.pdf", pagesize=letter)
 width, height = letter
 
 # Add text
-c.setFont(font_name, 12)
 c.drawString(100, height - 100, "Hello World!")
-c.drawString(100, height - 120, "This PDF can render CJK text correctly.")
+c.drawString(100, height - 120, "This is a PDF created with reportlab")
 
 # Add a line
 c.line(100, height - 140, 400, height - 140)
@@ -261,11 +146,8 @@ from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet
 
-font_name = register_cjk_font()
 doc = SimpleDocTemplate("report.pdf", pagesize=letter)
 styles = getSampleStyleSheet()
-for style in styles.byName.values():
-    style.fontName = font_name
 story = []
 
 # Add content
@@ -284,6 +166,26 @@ story.append(Paragraph("Content for page 2", styles['Normal']))
 # Build PDF
 doc.build(story)
 ```
+
+#### Subscripts and Superscripts
+
+**IMPORTANT**: Never use Unicode subscript/superscript characters (₀₁₂₃₄₅₆₇₈₉, ⁰¹²³⁴⁵⁶⁷⁸⁹) in ReportLab PDFs. The built-in fonts do not include these glyphs, causing them to render as solid black boxes.
+
+Instead, use ReportLab's XML markup tags in Paragraph objects:
+```python
+from reportlab.platypus import Paragraph
+from reportlab.lib.styles import getSampleStyleSheet
+
+styles = getSampleStyleSheet()
+
+# Subscripts: use <sub> tag
+chemical = Paragraph("H<sub>2</sub>O", styles['Normal'])
+
+# Superscripts: use <super> tag
+squared = Paragraph("x<super>2</super> + y<super>2</super>", styles['Normal'])
+```
+
+For canvas-drawn text (not Paragraph objects), manually adjust font the size and position rather than using Unicode subscripts/superscripts.
 
 ## Command-Line Tools
 
@@ -403,11 +305,141 @@ with open("encrypted.pdf", "wb") as output:
 | Create PDFs | reportlab | Canvas or Platypus |
 | Command line merge | qpdf | `qpdf --empty --pages ...` |
 | OCR scanned PDFs | pytesseract | Convert to image first |
-| Fill PDF forms | pdf-lib or pypdf (see forms.md) | See forms.md |
+| Fill PDF forms | pdf-lib or pypdf (see FORMS.md) | See FORMS.md |
 
 ## Next Steps
 
-- For advanced pypdfium2 usage, see reference.md
-- For JavaScript libraries (pdf-lib), see reference.md
-- If you need to fill out a PDF form, follow the instructions in forms.md
-- For troubleshooting guides, see reference.md
+- For advanced pypdfium2 usage, see REFERENCE.md
+- For JavaScript libraries (pdf-lib), see REFERENCE.md
+- If you need to fill out a PDF form, follow the instructions in FORMS.md
+- For troubleshooting guides, see REFERENCE.md
+
+## 本客户端环境约束（nextclaw 注入）
+
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `pypdf` / `pdfplumber` / `reportlab` / `pdftotext` / `qpdf` 都可用；本客户端**一个都没有**，且在客户机上装不上（常离线，`pip install` / `apt-get` 均不可用）。下面写清死路与替代路径。
+
+### 硬规则：绝不退出 Office COM
+
+**绝不**创建 Office COM 对象（`New-Object -ComObject Word.Application` / `Excel.Application` / `PowerPoint.Application`、`GetTypeFromProgID`、`CreateObject`）之后再调 `Application.Quit()`。
+
+原因：Windows 上这些是**单实例 COM 服务器**。用户已经开着 Office 时，COM 会附着到**用户正在用的实例**，`Quit()` 关掉的是用户自己的窗口 —— 正在编辑的文档和未保存改动全部丢失。这是真实事故（2026-11-18）：一次任务关掉了客户正在演示的文稿。
+
+对 PDF 任务而言这条尤其相关：`soffice` 不可用时，很容易想到「让 Word/Excel 导出 PDF」。可以做，但**只能对你自己新开的文档操作，只调 `Document.Close()`，绝不 `Application.Quit()`**；先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` 探测，已存在实例时只操作自己的文档。
+
+执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
+
+### 本机实测可用 / 不可用（2026-11-26）
+
+可用（`node` 可直接 `require`）：本技能**没有任何 PDF 专用的 Node 库可用**。
+
+不可用，且**装不上** —— 不要浪费时间探测：
+
+- **`pdf-lib`**、**`@pdf-lib/fontkit`** — 未安装，也不在 `package.json` 依赖里，本机无法 `npm install`。**下文「生成 PDF 用 pdf-lib」的写法本机执行不了**，仅作为换到有该包环境时的参考。
+- **`pypdf`**、**`pdfplumber`**、**`reportlab`**、**`pytesseract`**、**`pdf2image`** — 全部 Python 三方库缺席。
+- **`pdftotext`**、**`qpdf`**、**`pdftk`**、**`pdfimages`** — CLI 全缺。
+- **LibreOffice / `soffice`**、**Poppler / `pdftoppm`** — 全缺。
+
+**结论：本机没有能生成或解析 PDF 的现成库路径。** 需要 PDF 时优先绕开：由 `docx` / `xlsx` / `pptx` 技能产出源文件，用 Edge headless 打印成 PDF —— `msedge` 不在 PATH 里，必须用绝对路径：
+
+```bash
+"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --print-to-pdf="out.pdf" "file:///C:/abs/page.html"
+```
+
+若必须用 pdf-lib 精细绘图，先向用户说明依赖缺失、需要联网安装，不要假装能跑。
+
+### 生成 PDF 用 pdf-lib（本机不可用，仅供参考）
+
+```js
+const fs = require('fs');
+const { PDFDocument, rgb } = require('pdf-lib');
+const fontkit = require('@pdf-lib/fontkit');
+
+(async () => {
+  const pdf = await PDFDocument.create();
+  pdf.registerFontkit(fontkit);
+
+  // 中文/日文/韩文必须嵌入 Unicode 字体，且必须是单文件 .ttf/.otf：
+  // .ttc 字体集合（msyh.ttc、simsun.ttc、PingFang.ttc …）无法嵌入，
+  // 会报 "this.font.layout is not a function"。
+  const fontPath = [
+    'C:/Windows/Fonts/simhei.ttf',            // Windows
+    '/Library/Fonts/Arial Unicode.ttf',       // macOS
+    '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf',
+  ].find((f) => fs.existsSync(f));
+  if (!fontPath) throw new Error('No single-file CJK font on this machine');
+
+  // subset: true 必须显式给 —— pdf-lib 默认 false，会把整个字体嵌进去，
+  // 每份报告变成 ~5 MB；子集化后只有几 KB。
+  // 所有绘制必须在 save() 之前完成：子集在 save() 时生成。
+  const font = await pdf.embedFont(fs.readFileSync(fontPath), { subset: true });
+
+  const page = pdf.addPage([595, 842]); // A4
+  page.drawText('2026年十一出行数据盘点', { x: 50, y: 780, size: 20, font, color: rgb(0, 0, 0) });
+
+  fs.writeFileSync('report.pdf', await pdf.save());
+})();
+```
+
+### pdf-lib 排版纪律
+
+PDF「能生成」不等于「能看」。超出单行文本时必须遵守：
+
+1. **`drawCircle` 取 `size`（= 半径），没有 `radius` 选项。** 传 `radius:` 会被静默忽略；没有合法 `size` 时 pdf-lib 画一个约 200 pt 的圆，吞掉半页。一律写 `page.drawCircle({ x, y, size: r, ... })`。
+2. **先量后排。** 每个盒子按内容算：`lines = wrap(text)` → `boxH = lines.length * lineHeight + padding`。绝不硬编码盒高或表格行高 —— 固定高度的盒子在内容超预期时会溢出并压住相邻行。pdf-lib 的方法是 `font.heightAtSize(size)`（没有 `heightOfTextAtSize`）。
+3. **先画背景，最后画文字。** 后画的覆盖先画的；矩形画在文字之后会把文字盖住。
+4. **圆内居中用度量算，不靠猜偏移：** `x = cx - font.widthOfTextAtSize(t, size) / 2`，基线 `y ≈ cy - size * 0.36`。
+5. **CJK 逐字符换行**（没有空格可断），页底不要静默丢行 —— 另起一页。
+6. **目录必须带页码。** 加页时记录页码，每行目录写点线引导 + 页码。隔行底色按行号取模（`i % 2`），不要按 y 坐标取模。
+
+存成 `.js` 用 `node your-script.js` 跑。更完整的字体扫描、文本换行、表格与绘制 API 见 `REFERENCE.md`。
+
+### 不可用的路径（不要尝试）
+
+<!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「pypdf/pdfplumber 全不可用」不成立。两份客户端 embeddable Python 均有 pypdf（随包 6.21.4 / 用户级 7.0.1），已实测真实读取中文 PDF 成功。pdfplumber 仅随包运行时有。 -->
+- **读 PDF 文本 / 合并 / 拆分 / 旋转 / 加密** —— **`pypdf` 可用**（两份运行时都有，实测读取中文合同 PDF 成功）。调用注意：本机 Python 是 Windows embeddable（`_pth`），`pypdf` 是 site-packages 包可直接 import，无需引导；但上游示例若 import 脚本同目录模块则需 runpy 引导（见 docx 技能同款写法）。
+- **抽取表格** —— `pdfplumber` **仅随包 `resources/python-win` 可用**；用户级运行时（客户端默认）没有。默认路径用 `pypdf` 抽文本，表格结构化受限时间用户说明。
+- **`qpdf` / `pdftk` 命令行** —— 不存在，合并拆分一律走 `pypdf`。
+- **OCR 扫描件** —— `pytesseract` + `pdf2image` 都缺。
+- **PDF 转图片** —— `pdftoppm` / `pdf2image` 都缺，无法做渲染自检。
+- **PDF 表单填写** —— `pypdf` 的表单读写 API 可用（两份运行时）；上游 `FORMS.md` 里依赖额外分析脚本的部分需逐个验证，不要整段照抄。
+
+### CJK 文本渲染注意（上游无此内容，中文必需）
+
+上游在「reportlab - Create PDFs」一节教的是 ReportLab 默认 Helvetica，**它对中日韩文字不含字形，会渲染成方框**。本机虽没有 ReportLab，但同样的陷阱平移到了 pdf-lib：**必须嵌入含 CJK 字形的单文件 `.ttf`**（如 `C:/Windows/Fonts/simhei.ttf`），不能用 `.ttc` 集合，也不能依赖默认字体。
+
+在仍装有 ReportLab 的环境里，正确做法是先注册 Unicode 字体：
+
+```python
+from pathlib import Path
+
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
+
+def register_cjk_font():
+    candidates = [
+        # Windows
+        ("CJK", "C:/Windows/Fonts/msyh.ttc"),
+        ("CJK", "C:/Windows/Fonts/simsun.ttc"),
+        ("CJK", "C:/Windows/Fonts/simhei.ttf"),
+        # macOS
+        ("CJK", "/System/Library/Fonts/PingFang.ttc"),
+        ("CJK", "/System/Library/Fonts/STHeiti Light.ttc"),
+        # Linux / common OSS fonts
+        ("CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ("CJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        ("CJK", "/usr/share/fonts/truetype/arphic/uming.ttc"),
+    ]
+    for font_name, font_path in candidates:
+        if Path(font_path).exists():
+            try:
+                pdfmetrics.registerFont(TTFont(font_name, font_path))
+                return font_name
+            except Exception:
+                continue
+
+    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+    return "STSong-Light"
+```
+
+另注：ReportLab 里**不要用 Unicode 下标/上标字符**（₀₁₂₃₄₅₆₇₈₉、⁰¹²³⁴⁵⁶⁷⁸⁹），内置字体没有这些字形，会渲染成实心黑块；用 `<sub>` / `<super>` 标签代替。

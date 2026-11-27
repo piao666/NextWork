@@ -39,7 +39,8 @@ import pypdfium2 as pdfium
 
 pdf = pdfium.PdfDocument("document.pdf")
 for i, page in enumerate(pdf):
-    text = page.get_text()
+    textpage = page.get_textpage()
+    text = textpage.get_text_range()
     print(f"Page {i+1} text length: {len(text)} chars")
 ```
 
@@ -48,11 +49,6 @@ for i, page in enumerate(pdf):
 ### pdf-lib (MIT License)
 
 pdf-lib is a powerful JavaScript library for creating and modifying PDF documents in any JavaScript environment.
-
-Important: `StandardFonts` only cover basic Latin text. If the PDF contains
-Chinese, Japanese, Korean, or other non-Latin text, embed a real Unicode font
-with `@pdf-lib/fontkit`. Otherwise viewers can show square boxes instead of
-the intended glyphs.
 
 #### Load and Manipulate Existing PDF
 ```javascript
@@ -84,51 +80,15 @@ async function manipulatePDF() {
 
 #### Create Complex PDFs from Scratch
 ```javascript
-import { PDFDocument, rgb } from 'pdf-lib';
-import fontkit from '@pdf-lib/fontkit';
+import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 import fs from 'fs';
-
-function findCjkFont() {
-    // Only single-font files work here. pdf-lib / fontkit cannot embed a TrueType
-    // Collection (.ttc): fontkit hands back a collection wrapper without the
-    // layout() method pdf-lib calls, and embedFont fails with
-    // "this.font.layout is not a function". That rules out the usual CJK system
-    // fonts on Windows (msyh.ttc, simsun.ttc) and macOS (PingFang.ttc, STHeiti
-    // Light.ttc, Songti.ttc) — always pick a standalone .ttf/.otf.
-    const candidates = [
-        // Windows — single-file CJK fonts shipped with the OS
-        'C:/Windows/Fonts/simhei.ttf',   // 黑体
-        'C:/Windows/Fonts/simkai.ttf',   // 楷体
-        'C:/Windows/Fonts/simsunb.ttf',  // 宋体（粗）
-        'C:/Windows/Fonts/Deng.ttf',     // 等线
-        // macOS — Arial Unicode MS is the reliable standalone CJK font
-        '/Library/Fonts/Arial Unicode.ttf',
-        '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
-        // Linux
-        '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf',
-        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf'
-    ];
-    const found = candidates.find(file => fs.existsSync(file));
-    if (!found) {
-        throw new Error(
-            'No single-file CJK font found (.ttc collections cannot be embedded by pdf-lib). ' +
-            'Deliver HTML instead, or ask the user to install a standalone .ttf CJK font.'
-        );
-    }
-    return found;
-}
 
 async function createPDF() {
     const pdfDoc = await PDFDocument.create();
-    pdfDoc.registerFontkit(fontkit);
 
-    // Embed a Unicode font so non-Latin text renders correctly.
-    // Always pass subset: true — the default (false) embeds the whole font file and
-    // makes every generated PDF ~5 MB instead of a few KB. Draw all text before
-    // save(), since that is when the subset is actually built.
-    const fontPath = findCjkFont();
-    const fontBytes = fs.readFileSync(fontPath);
-    const cjkFont = await pdfDoc.embedFont(fontBytes, { subset: true });
+    // Add fonts
+    const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
     // Add page
     const page = pdfDoc.addPage([595, 842]); // A4 size
@@ -139,7 +99,7 @@ async function createPDF() {
         x: 50,
         y: height - 50,
         size: 18,
-        font: cjkFont,
+        font: helveticaBold,
         color: rgb(0.2, 0.2, 0.8)
     });
 
@@ -159,8 +119,6 @@ async function createPDF() {
         ['Gadget', '1', '$75', '$75']
     ];
 
-    // Fixed-step layout: fine for 3 short rows, overflows with real content —
-    // use the adaptive recipe below for anything longer.
     let yPos = height - 150;
     items.forEach(row => {
         let xPos = 50;
@@ -169,7 +127,7 @@ async function createPDF() {
                 x: xPos,
                 y: yPos,
                 size: 12,
-                font: cjkFont
+                font: helveticaFont
             });
             xPos += 120;
         });
@@ -180,51 +138,6 @@ async function createPDF() {
     fs.writeFileSync('created.pdf', pdfBytes);
 }
 ```
-
-#### Adaptive layout recipe (recommended for reports)
-
-For anything longer than a few short lines — multi-section reports, step
-boxes, FAQ cards, real tables — measure first, then draw. The skeleton below
-is the proven starting point (it fixes the classic failure modes: giant
-circles, overflowing fixed-height boxes, overlapped table rows):
-
-```javascript
-// Wrap character by character — CJK text has no spaces to break on.
-function wrap(text, size, maxWidth) {
-    const out = [];
-    let line = '';
-    for (const ch of text) {
-        const t = line + ch;
-        if (font.widthOfTextAtSize(t, size) > maxWidth && line) { out.push(line); line = ch; }
-        else line = t;
-    }
-    if (line) out.push(line);
-    return out;
-}
-
-// pdf-lib only has heightAtSize (heightOfTextAtSize does not exist — that's canvas).
-const fh = (s) => font.heightAtSize(s, { descender: false });
-const blockH = (lines, lh) => lines.length * lh;
-
-// Box height adapts to its content — never hard-code it.
-const descLines = wrap(desc, descSize, colWidth - padding);
-const boxH = Math.max(fh(titleSize) + 6 + blockH(descLines, descLh) + padY * 2, 58);
-
-// Table row height from the tallest cell in the row.
-const cellLines = cells.map((c, i) => wrap(c, size, colW[i] - padX * 2));
-const rh = blockH(new Array(Math.max(...cellLines.map(l => l.length))), lh) + padY * 2;
-
-// Circles take size (= radius), and text is centered by metrics, not guesses:
-page.drawCircle({ x: cx, y: cy, size: r, color: color });   // NOT radius: r
-page.drawText(t, { x: cx - font.widthOfTextAtSize(t, s) / 2, y: cy - s * 0.36, ... });
-```
-
-Rules behind this skeleton: draw backgrounds/boxes **before** their text
-(later draws paint over earlier ones); stripe table rows by row index
-(`i % 2`), never by y-coordinate modulo; if content runs past the page
-bottom, start a new page — never silently drop lines; a table of contents
-must carry page numbers (track the page number as you add pages, dotted
-leaders + right-aligned number per row).
 
 #### Advanced Merge and Split Operations
 ```javascript
@@ -472,9 +385,6 @@ with pdfplumber.open("complex_table.pdf") as pdf:
 
 ### reportlab Advanced Features
 
-For CJK or other non-Latin content, register and use a Unicode font before
-creating paragraphs or tables. Do not use Helvetica for those documents.
-
 #### Create Professional Reports with Tables
 ```python
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph
@@ -493,10 +403,7 @@ doc = SimpleDocTemplate("report.pdf")
 elements = []
 
 # Add title
-font_name = register_cjk_font()
 styles = getSampleStyleSheet()
-for style in styles.byName.values():
-    style.fontName = font_name
 title = Paragraph("Quarterly Sales Report", styles['Title'])
 elements.append(title)
 
@@ -506,7 +413,7 @@ table.setStyle(TableStyle([
     ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
     ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
     ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-    ('FONTNAME', (0, 0), (-1, -1), font_name),
+    ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
     ('FONTSIZE', (0, 0), (-1, 0), 14),
     ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
     ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
@@ -627,7 +534,7 @@ with open("cropped.pdf", "wb") as output:
 - Process pages individually with pypdfium2
 
 ### 2. For Text Extraction
-- `pdftotext -bbox-layout` is fastest for plain text extraction
+- `pdftotext` is fastest for plain text extraction
 - Use pdfplumber for structured data and tables
 - Avoid `pypdf.extract_text()` for very large documents
 
