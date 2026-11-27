@@ -16,7 +16,7 @@ import {
 } from '@dnd-kit/sortable';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
@@ -25,7 +25,7 @@ import { i18nService } from '../../services/i18n';
 import { RootState } from '../../store';
 import { setDraftCollaborationMode } from '../../store/slices/coworkSlice';
 import { CoworkCollaborationMode } from '../../types/cowork';
-import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { isDefaultAgentId } from '../../utils/agentDisplay';
 import AgentCreateModal from '../agent/AgentCreateModal';
 import AgentSettingsPanel from '../agent/AgentSettingsPanel';
 import {
@@ -48,6 +48,7 @@ import {
   CurrentTaskDockScope,
   CurrentTaskDockSection,
   CurrentTaskScrollDirection,
+  resolveCurrentTaskArea,
   resolveCurrentTaskDockPlacement,
   resolveCurrentTaskDockPosition,
   resolveCurrentTaskScrollDirection,
@@ -80,7 +81,6 @@ interface CurrentTaskDockLayout {
   paddingBottom: number;
   taskId: string;
   scope: typeof CurrentTaskDockScope[keyof typeof CurrentTaskDockScope];
-  showSectionHeader: boolean;
 }
 
 const SortableAgentNode: React.FC<{
@@ -177,11 +177,29 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const selectedTaskSectionExpanded = selectedTaskAgent?.pinned ? isPinnedSectionExpanded : isMyTasksSectionExpanded;
   const dockLayout = currentTaskDockLayout?.taskId === selectedTaskId ? currentTaskDockLayout : null;
   const reserveSectionDockSpace = dockLayout?.position === CurrentTaskDockPosition.Top
-    && dockLayout.scope === CurrentTaskDockScope.Section && !dockLayout.showSectionHeader;
+    && dockLayout.scope === CurrentTaskDockScope.Section;
 
   useEffect(() => {
     void agentService.loadAgents();
   }, [accountGeneration]);
+
+  const handleRevealDockedTask = useCallback(() => {
+    const scrollContainer = scrollContainerRef.current;
+    const originalRow = treeRef.current?.querySelector<HTMLElement>('[data-current-agent-task="true"]');
+    if (!scrollContainer || !originalRow) return;
+
+    const viewport = scrollContainer.getBoundingClientRect();
+    const row = originalRow.getBoundingClientRect();
+    // Target the original row, not its body portal. Centering leaves room for
+    // sticky section/employee headers, and scrollTo affects only this sidebar.
+    scrollContainer.scrollTo({
+      top: Math.max(0, scrollContainer.scrollTop + row.top - viewport.top - (viewport.height - row.height) / 2),
+      behavior: 'smooth',
+    });
+    // This task is already selected; reloading it could refresh/reorder the
+    // list while the browser is animating back to its existing position.
+    onShowCowork();
+  }, [scrollContainerRef, onShowCowork]);
 
   const handleSelectTask = useCallback(async (task: AgentSidebarTaskNode) => {
     try {
@@ -379,6 +397,11 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     let animationFrame: number | null = null;
     const updateDockLayout = () => {
       animationFrame = null;
+      // Resolve the net movement once per painted frame, not intermediate scroll
+      // events that can briefly reverse within that same frame.
+      const scroll = dockScrollRef.current;
+      scroll.direction = resolveCurrentTaskScrollDirection(scroll.scrollTop, scrollContainer.scrollTop, scroll.direction);
+      scroll.scrollTop = scrollContainer.scrollTop;
       const taskRow = tree.querySelector<HTMLElement>('[data-current-agent-task="true"]');
       const agentGroup = taskRow?.closest<HTMLElement>('[data-agent-task-group]');
       const agentHeader = agentGroup?.querySelector<HTMLElement>('[data-skin-sidebar-section="agent"]');
@@ -396,8 +419,11 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       // The body portal does not inherit sidebar skin variables. Copy the full
       // painted background, including fixed gradients used by immersive skins.
       const background = window.getComputedStyle(section ?? scrollContainer).background;
+      const taskArea = resolveCurrentTaskArea(
+        viewportBounds, sectionBounds, agentBounds, agentHeaderBounds.height,
+      );
       const position = resolveCurrentTaskDockPosition(
-        taskBounds, viewportBounds, dockScrollRef.current.direction,
+        taskBounds, taskArea, dockScrollRef.current.direction,
       );
       if (position === CurrentTaskDockPosition.None || taskBounds.height === 0 || taskBounds.width === 0) {
         setCurrentTaskDockLayout(null);
@@ -405,7 +431,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       }
 
       const placement = resolveCurrentTaskDockPlacement(
-        position, viewportBounds, taskBounds.height, sectionBounds, agentBounds, agentHeaderBounds,
+        position, viewportBounds, taskBounds.height, sectionBounds, agentBounds, taskArea.agentHeader,
       );
       if (placement.top < viewportBounds.top || placement.top + placement.height > viewportBounds.bottom) {
         setCurrentTaskDockLayout(null);
@@ -428,7 +454,6 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         paddingTop,
         paddingBottom,
         scope: placement.scope,
-        showSectionHeader: placement.showSectionHeader,
       };
       setCurrentTaskDockLayout((currentLayout) => {
         if (currentLayout
@@ -440,8 +465,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           && currentLayout.background === nextLayout.background
           && currentLayout.paddingTop === nextLayout.paddingTop
           && currentLayout.paddingBottom === nextLayout.paddingBottom
-          && currentLayout.scope === nextLayout.scope
-          && currentLayout.showSectionHeader === nextLayout.showSectionHeader) {
+          && currentLayout.scope === nextLayout.scope) {
           return currentLayout;
         }
         return nextLayout;
@@ -449,12 +473,14 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     };
     const scheduleDockLayoutUpdate = () => {
       if (animationFrame !== null) return;
-      animationFrame = window.requestAnimationFrame(updateDockLayout);
+      animationFrame = window.requestAnimationFrame(() => {
+        // Commit the portal and hide/restore its original in this frame. A
+        // deferred React commit lets the browser paint the scrolled row first,
+        // then snap it back to the sticky slot on the following frame.
+        flushSync(updateDockLayout);
+      });
     };
     const handleScroll = () => {
-      const scroll = dockScrollRef.current;
-      scroll.direction = resolveCurrentTaskScrollDirection(scroll.scrollTop, scrollContainer.scrollTop, scroll.direction);
-      scroll.scrollTop = scrollContainer.scrollTop;
       scheduleDockLayoutUpdate();
     };
 
@@ -668,25 +694,13 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           data-current-task-dock-section={selectedTaskSection}
           data-current-task-dock-agent={selectedTask.agentId}
         >
-          {dockLayout.showSectionHeader && (
-            <div
-              className="agent-sidebar-row-box sidebar-section-heading flex h-[26px] items-center rounded-lg bg-[var(--sidebar-background)]"
-              data-current-task-dock-section-header="true"
-              style={{ background: dockLayout.background }}
-            >
-              <span className="truncate pl-2.5 text-[12px] font-[400] leading-[18px] text-[#797979]">
-                {i18nService.t(selectedTaskSection === CurrentTaskDockSection.Pinned ? 'myAgentSidebarPinned' : 'myAgentSidebarTitle')}
-                {selectedTaskAgent && ` \u00b7 ${getAgentDisplayName(selectedTaskAgent)}`}
-              </span>
-            </div>
-          )}
-          <div className={dockLayout.showSectionHeader ? 'mt-1' : undefined}>
+          <div>
             <AgentTaskRow
               task={selectedTask}
               isBatchMode={false}
               isSelected={false}
               isDocked
-              onSelect={() => void handleSelectTask(selectedTask)}
+              onSelect={handleRevealDockedTask}
               onDelete={() => handleDeleteTask(selectedTask)}
               onShare={() => handleShareTask(selectedTask)}
               onTogglePin={(pinned) => handleToggleTaskPin(selectedTask, pinned)}

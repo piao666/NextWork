@@ -99,17 +99,17 @@ import {
   createWriteTool,
 } from "./sessions/index.js";
 import type { TrustedSubagentCompletionHandoff } from "./subagents/announce/subagent-announce-handoff.js";
-import { resolveToolFsConfig } from "./tool-fs-policy.js";
 import type { PreparedSessionPermissionPolicy } from "./tool-fs-policy.js";
+import { resolveToolFsConfig } from "./tool-fs-policy.js";
 import { resolveToolLoopDetectionConfig } from "./tool-loop-detection-config.js";
-import { buildDeclaredToolAllowlistContext } from "./tool-policy-declared-context.js";
-import { applyToolPolicyPipeline } from "./tool-policy-pipeline.js";
 import {
   expandToolGroups,
   hasRestrictiveAllowPolicy,
   normalizeToolPolicyName,
   replaceWithEffectiveToolAllowlist,
 } from "./tool-policy.js";
+import { buildDeclaredToolAllowlistContext } from "./tool-policy-declared-context.js";
+import { applyToolPolicyPipeline } from "./tool-policy-pipeline.js";
 import {
   createToolSearchTools,
   resolveToolSearchConfig,
@@ -122,9 +122,9 @@ import {
 } from "./tool-search.js";
 import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
 import {
-  replaceWithEffectiveCronCreatorToolAllowlist,
   type CronCreatorToolAllowlistEntry,
   type CronToolsAllowCaptureRef,
+  replaceWithEffectiveCronCreatorToolAllowlist,
 } from "./tools/cron-tool.js";
 import type { CronToolOptions } from "./tools/cron-tool.types.js";
 import { wrapToolWithGatewayCallerIdentity } from "./tools/gateway-caller-context.js";
@@ -737,6 +737,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
           options: {
             agentSessionKey: options?.sessionKey,
             runId: options?.runId,
+            trigger: options?.trigger,
             agentChannel: resolveGatewayMessageChannel(
               options?.messageChannel ?? options?.messageProvider,
             ),
@@ -814,6 +815,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
             allowHostBrowserControl: sandbox ? sandbox.browserAllowHostControl : true,
             agentSessionKey: options?.sessionKey,
             runId: options?.runId,
+            trigger: options?.trigger,
             sessionPermissionPolicy,
             execSession: sessionPermissionPolicy
               ? { permissionMode: sessionPermissionPolicy.mode }
