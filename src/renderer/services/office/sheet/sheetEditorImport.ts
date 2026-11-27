@@ -5,7 +5,7 @@ import { analyzeWorkbookStructure, type WorkbookStructureInfo } from './sheetStr
 import { type ResolvedTableStyle, resolveTableStyle } from './sheetTableStyles';
 import { chartPalette } from './xlsxCharts';
 import type { SheetFilter } from './xlsxFilters';
-import type { ImportedSheet, ImportedTable, ImportedWorkbook } from './xlsxImport';
+import type { ImportedSheet, ImportedTable, ImportedWorkbook, WpsCellImages } from './xlsxImport';
 import { RelationshipType } from './xlsxPackage';
 
 /**
@@ -32,6 +32,8 @@ export interface EditorImport {
   palette: string[];
   /** Excel's theme color palette for the font and fill colors: columns of a color and its variants. */
   themeColors: string[][];
+  /** WPS cell pictures (`DISPIMG`), which the grid shows as `#NAME?`; absent for other workbooks. */
+  wpsCellImages?: WpsCellImages;
 }
 
 export function editorImport(imported: ImportedWorkbook): EditorImport {
@@ -61,5 +63,6 @@ export function editorImport(imported: ImportedWorkbook): EditorImport {
     tableStyles,
     palette: chartPalette(baseline.styles),
     themeColors: baseline.styles.themeColorGrid(),
+    ...(imported.wpsCellImages ? { wpsCellImages: imported.wpsCellImages } : {}),
   };
 }

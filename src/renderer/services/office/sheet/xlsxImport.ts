@@ -37,6 +37,9 @@ const EXCEL_EPOCH_1904 = Date.UTC(1904, 0, 1);
 const DAY_MS = 86_400_000;
 /** Formula prefixes Excel writes for newer functions; Univer parses the bare names. */
 const FUTURE_FUNCTION_PREFIX = /_xl(?:fn|ws|pm)\./g;
+/** WPS stores cell pictures in a private part and shows them through a `DISPIMG` formula. */
+const CELL_IMAGES_PART = /(?:^|\/)cellimages\.xml$/i;
+const DISPIMG_FORMULA = /\bDISPIMG\s*\(/i;
 
 export class XlsxImportError extends Error {
   constructor(readonly reason: 'invalid' | 'too-large', message: string) {
@@ -103,6 +106,16 @@ export interface ImportedWorkbook {
   hiddenHyperlinks: number;
   /** Cells, by sheet id, of links the grid does not carry (kept in the file as they are): they cannot follow sorted cells. */
   unshownLinks: Map<string, CellRange[]>;
+  /** Present only for WPS workbooks with cell pictures, which the editor shows as `#NAME?`. */
+  wpsCellImages?: WpsCellImages;
+}
+
+/** WPS keeps cell pictures in a private package part and shows them through `DISPIMG` formulas. */
+export interface WpsCellImages {
+  /** Whether the package carries WPS's `xl/cellimages.xml` part. */
+  partPresent: boolean;
+  /** How many cells show a picture through a `DISPIMG` formula. */
+  dispimgCount: number;
 }
 
 export interface ImportOptions {
@@ -245,7 +258,7 @@ interface SheetContext {
   remainingCells: number;
 }
 
-function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWorksheetData>; cells: number; autoFitRows: number[] } {
+function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWorksheetData>; cells: number; autoFitRows: number[]; cellPictures: number } {
   const data: Partial<IWorksheetData> = {};
   const cellData: IWorksheetData['cellData'] = {};
   const rowData: IWorksheetData['rowData'] = {};
@@ -253,6 +266,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
   let maxRow = -1;
   let maxColumn = -1;
   let cells = 0;
+  let cellPictures = 0;
   const autoFitRows: number[] = [];
 
   const tabColor = firstXmlElement(firstXmlElement(xml, 'sheetPr')?.inner ?? '', 'tabColor');
@@ -339,6 +353,8 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
         data.s = id;
       }
       if (data.si !== undefined) data.si = `${context.sheetIndex}:${data.si}`;
+      // WPS shows cell pictures through `DISPIMG` formulas; the editor has no such function.
+      if (typeof data.f === 'string' && DISPIMG_FORMULA.test(data.f)) cellPictures++;
       if (!fixed && !fitsContent && ((typeof data.v === 'string' && data.v.includes('\n'))
         || (typeof data.s === 'string' && context.styleMap[data.s]?.tb === WRAP_TEXT))) fitsContent = true;
       if (data.v === undefined && data.f === undefined && data.si === undefined && data.s === undefined) continue;
@@ -367,7 +383,7 @@ function parseWorksheet(xml: string, context: SheetContext): { data: Partial<IWo
   data.mergeData = mergeData;
   data.rowCount = Math.min(EXCEL_MAX_ROWS, Math.max(MIN_ROW_COUNT, maxRow + 1 + ROW_PADDING));
   data.columnCount = Math.min(EXCEL_MAX_COLUMNS, Math.max(MIN_COLUMN_COUNT, maxColumn + 1 + COLUMN_PADDING));
-  return { data, cells, autoFitRows };
+  return { data, cells, autoFitRows, cellPictures };
 }
 
 function sheetTables(pkg: XlsxPackage, part: string, sheetId: string): ImportedTable[] {
@@ -483,6 +499,7 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
   const filters = new Map<string, SheetFilter>();
   const notes = new Map<string, ImportedNote[]>();
   const drawingParts = new Map<string, string>();
+  let cellPictures = 0;
   let index = -1;
   for (const element of xmlElements(firstXmlElement(workbookXml, 'sheets')?.inner ?? '', 'sheet')) {
     index++;
@@ -494,10 +511,11 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
     const xml = pkg.text(relation.target);
     if (!xml) throw new XlsxImportError('invalid', `Missing worksheet ${relation.target}`);
     const id = `sheet-${index}`;
-    const { data, cells, autoFitRows: fitRows } = parseWorksheet(xml, {
+    const { data, cells, autoFitRows: fitRows, cellPictures: sheetPictures } = parseWorksheet(xml, {
       strings, styles, styleMap, mdw, date1904, sheetIndex: index, remainingCells: options.maxCells - cellCount,
     });
     cellCount += cells;
+    cellPictures += sheetPictures;
     if (fitRows.length) autoFitRows[id] = fitRows;
     const state = xmlAttribute(element.open, 'state');
     sheetData[id] = {
@@ -604,6 +622,9 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
       }] : []),
     ],
   };
+  // WPS keeps cell pictures in a private part and shows them with `DISPIMG` formulas, which the
+  // editor cannot evaluate: the cells read `#NAME?` and saving the grid drops the pictures.
+  const cellImagesPart = [...pkg.files.keys()].some(name => CELL_IMAGES_PART.test(name));
   return {
     data,
     baseline: { pkg, styles, workbookPart, sheets, snapshot: structuredClone(data), maxDigitWidth: mdw, date1904, conditionalFormats, drawings, dataValidations, filters, notes },
@@ -614,6 +635,7 @@ export function importXlsxPackage(pkg: XlsxPackage, options: ImportOptions): Imp
     hiddenDrawings,
     hiddenHyperlinks,
     unshownLinks,
+    ...(cellImagesPart || cellPictures ? { wpsCellImages: { partPresent: cellImagesPart, dispimgCount: cellPictures } } : {}),
   };
 }
 

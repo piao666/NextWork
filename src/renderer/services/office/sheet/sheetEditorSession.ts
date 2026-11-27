@@ -258,6 +258,8 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
   get hiddenDrawings(): boolean { return Boolean(this.imported?.hiddenDrawings); }
   /** Whether the file has links the grid does not show (they are kept as they are). */
   get hiddenHyperlinks(): boolean { return Boolean(this.imported?.hiddenHyperlinks); }
+  /** WPS cell pictures (`DISPIMG`), which the grid shows as `#NAME?`; their cells are kept as they are. */
+  get wpsCellImages(): EditorImport['wpsCellImages'] { return this.imported?.wpsCellImages; }
 
   /** The workbook's theme color palette (Excel's "Theme Colors"), for the font and fill colors. */
   get themeColors(): string[][] { return this.imported?.themeColors ?? []; }

@@ -113,10 +113,19 @@ function ActiveSheetEditor({ session, onAddToChat, onFileRelocated }: {
     <OfficeEditorShell document={document} state={state} labels={SHEET_LABELS} className="lobster-sheet-editor"
       onFileRelocated={onFileRelocated}
       issueLabel={issue => t(ISSUE_LABEL[issue] ?? 'sheetIssueStructure')}
-      notices={!readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS && (
-        <div className="lobster-office-notice" role="status">
-          <p>{t(REFUSAL_LABEL[session.lastRefusalReason] ?? 'sheetRefused')}</p>
-        </div>
+      notices={(
+        <>
+          {session.wpsCellImages && (
+            <div className="lobster-office-notice" role="status">
+              <p>{t('sheetWpsCellImages')}</p>
+            </div>
+          )}
+          {!readOnly && refusedAt > 0 && now - refusedAt < REFUSAL_NOTICE_MS && (
+            <div className="lobster-office-notice" role="status">
+              <p>{t(REFUSAL_LABEL[session.lastRefusalReason] ?? 'sheetRefused')}</p>
+            </div>
+          )}
+        </>
       )}
       toolbar={<SheetToolbar session={session} disabled={state.needsResolution || !state.ready} />}
       footerStart={<span>{hidden.length ? t('sheetHiddenContent').replace('{items}', officeList(hidden.map(item => HIDDEN_LABEL[item]))) : ''}</span>}>
