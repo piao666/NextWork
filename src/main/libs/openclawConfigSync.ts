@@ -469,6 +469,19 @@ const normalizeComparablePath = (targetPath: string): string => {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 
+const directoriesShareIdentity = (firstPath: string, secondPath: string): boolean => {
+  if (normalizeComparablePath(firstPath) === normalizeComparablePath(secondPath)) return true;
+  try {
+    const first = fs.statSync(firstPath, { bigint: true });
+    const second = fs.statSync(secondPath, { bigint: true });
+    return first.isDirectory() && second.isDirectory()
+      && first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+};
+
 const resolveDirectoryLinkTarget = (linkPath: string): string => {
   let target = fs.readlinkSync(linkPath);
   if (process.platform === 'win32') {
@@ -551,8 +564,18 @@ export const ensureOpenClawWorkspaceSkillLinks = (
     ensureDir(workspaceDir);
     const workspaceSkills = path.join(workspaceDir, 'skills');
     const stagingDir = `${workspaceSkills}.lobsterai-migration`;
+    const stagingExists = pathExistsWithoutFollowingLinks(stagingDir);
+    if (stagingExists && directoriesShareIdentity(stagingDir, canonicalRoot)) {
+      throw new Error(`Cannot migrate workspace skills because staging path aliases the canonical skills root: ${stagingDir}`);
+    }
+    // Some Windows filesystem layers report junctions as ordinary directories.
+    // Never stage or enumerate a workspace alias as legacy content: doing so
+    // moves the canonical skill library itself into the backup directory.
+    const hasCanonicalWorkspaceRoot = pathExistsWithoutFollowingLinks(workspaceSkills)
+      && directoriesShareIdentity(workspaceSkills, canonicalRoot);
+    if (hasCanonicalWorkspaceRoot && !stagingExists) continue;
 
-    if (pathExistsWithoutFollowingLinks(workspaceSkills)) {
+    if (!hasCanonicalWorkspaceRoot && pathExistsWithoutFollowingLinks(workspaceSkills)) {
       const stat = fs.lstatSync(workspaceSkills);
       if (stat.isSymbolicLink()) {
         const isCanonicalLink = normalizeComparablePath(resolveDirectoryLinkTarget(workspaceSkills))
@@ -589,7 +612,9 @@ export const ensureOpenClawWorkspaceSkillLinks = (
       fs.rmdirSync(stagingDir);
     }
 
-    fs.symlinkSync(canonicalRoot, workspaceSkills, process.platform === 'win32' ? 'junction' : 'dir');
+    if (!hasCanonicalWorkspaceRoot) {
+      fs.symlinkSync(canonicalRoot, workspaceSkills, process.platform === 'win32' ? 'junction' : 'dir');
+    }
   }
 };
 

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import {
   OpenClawApi,
@@ -24,6 +24,7 @@ const providerApiKeyEnvVar = (providerName: string): string => {
 const temporaryDirectories: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -41,7 +42,7 @@ describe('ensureOpenClawWorkspaceSkillLinks', () => {
 
     ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
     const workspaceSkills = path.join(workspace, 'skills');
-    expect(fs.lstatSync(workspaceSkills).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(workspaceSkills).ino).toBe(fs.statSync(canonicalRoot).ino);
     expect(fs.readFileSync(path.join(canonicalRoot, 'canonical-skill', 'SKILL.md'), 'utf8'))
       .toContain('Legacy body');
 
@@ -51,6 +52,51 @@ describe('ensureOpenClawWorkspaceSkillLinks', () => {
       .toBe('Workshop body');
 
     expect(() => ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot)).not.toThrow();
+    expect(fs.readFileSync(path.join(canonicalRoot, 'canonical-skill', 'SKILL.md'), 'utf8'))
+      .toContain('Legacy body');
+    expect(fs.readFileSync(path.join(canonicalRoot, 'workshop-created', 'SKILL.md'), 'utf8'))
+      .toBe('Workshop body');
+  });
+
+  test('preserves canonical skills when a junction is reported as a normal directory', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-skill-links-'));
+    temporaryDirectories.push(root);
+    const canonicalRoot = path.join(root, 'user-data', 'SKILLs');
+    const workspace = path.join(root, 'openclaw', 'workspace-main');
+    ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
+    const skillFile = path.join(canonicalRoot, 'custom-skill', 'SKILL.md');
+    fs.mkdirSync(path.dirname(skillFile));
+    fs.writeFileSync(skillFile, '---\nname: custom-skill\n---\nUser content\n');
+    const workspaceSkills = path.join(workspace, 'skills');
+    const lstatSync = fs.lstatSync;
+    vi.spyOn(fs, 'lstatSync').mockImplementation((targetPath, options) => Reflect.apply(
+      path.resolve(String(targetPath)) === workspaceSkills ? fs.statSync : lstatSync,
+      fs,
+      [targetPath, options],
+    ));
+
+    ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
+    ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
+
+    expect(fs.readFileSync(skillFile, 'utf8')).toContain('User content');
+    expect(fs.existsSync(path.join(path.dirname(canonicalRoot), 'skill-workspace-backups'))).toBe(false);
+  });
+
+  test('rejects a migration staging directory that aliases the canonical skills root', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-skill-links-'));
+    temporaryDirectories.push(root);
+    const canonicalRoot = path.join(root, 'user-data', 'SKILLs');
+    const workspace = path.join(root, 'openclaw', 'workspace-main');
+    ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
+    const skillFile = path.join(canonicalRoot, 'custom-skill', 'SKILL.md');
+    fs.mkdirSync(path.dirname(skillFile));
+    fs.writeFileSync(skillFile, '---\nname: custom-skill\n---\nUser content\n');
+    const stagingDir = path.join(workspace, 'skills.lobsterai-migration');
+    fs.symlinkSync(canonicalRoot, stagingDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    expect(() => ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot))
+      .toThrow('staging path aliases the canonical skills root');
+    expect(fs.readFileSync(skillFile, 'utf8')).toContain('User content');
   });
 });
 describe('providerApiKeyEnvVar', () => {
