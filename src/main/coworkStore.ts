@@ -4210,7 +4210,8 @@ this.writeSessionProjections([id], () => {
           request.systemPrompt || '',
           request.identity || '',
           request.model || '',
-          request.workingDirectory || '',
+          // 主 agent 不持有 per-agent 工作目录，理由见 updateAgent 里的同名闸门。
+          id === AgentId.Main ? '' : (request.workingDirectory || ''),
           normalizeAgentAvatarIcon(request.icon),
           JSON.stringify(normalizeStringIdList(request.skillIds)),
           JSON.stringify(normalizeStringIdList(request.subagentAllowAgentIds)),
@@ -4276,8 +4277,22 @@ this.writeSessionProjections([id], () => {
       values.push(updates.model);
     }
     if (updates.workingDirectory !== undefined) {
-      setClauses.push('working_directory = ?');
-      values.push(updates.workingDirectory);
+      // 主 agent 没有默认工作目录这个概念（2026-11-19 用户拍板：主 agent 新建对话
+      // 一律用全局默认目录 cowork_config.workingDirectory；2026-11-27 复核并加本闸）。
+      //
+      // 为什么要在数据层拦：所有写入最终都收口到这里，而调用方绕不过——
+      // profileService.save 用库里的现值拼 nextUpdates 整行写回，渲染层就算不传，
+      // 历史值也会被原样续命。测试机现场（zskjyxgs，测试包）：主 agent 那行存着
+      // 旧首页「记住上次选择」逻辑留下的 D:\app，设置面板里早已没有工作目录
+      // 入口，用户看不到也改不掉，却每次保存都被再写一遍。
+      // 数字员工的预设目录是另一回事，不受影响。
+      const isMainAgent = id.trim() === AgentId.Main;
+      const nextWorkingDirectory = isMainAgent ? '' : updates.workingDirectory;
+      // 值没变就不进 SET：避免主 agent 每次保存都多一列无意义的 updated_at 触发项。
+      if (nextWorkingDirectory !== (existing.workingDirectory || '')) {
+        setClauses.push('working_directory = ?');
+        values.push(nextWorkingDirectory);
+      }
     }
     if (updates.icon !== undefined) {
       setClauses.push('icon = ?');

@@ -149,6 +149,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { isDefaultAgentId } from '../../utils/agentDisplay';
 import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
@@ -1444,12 +1445,18 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const assistantHeaderAgent: AgentSelectorOption = sessionAgent
     ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
   const coworkConfig = useSelector(selectCoworkConfig);
-  // 回显规则与首页一致：
+  // 回显规则与首页一致（口径见 CoworkView.tsx 首页工作目录注释，2026-11-19 用户拍板）：
   //  - 本会话历史选中的目录(cwd)最高优先，回切对话能闭环回显之前选的文件；
-  //  - 没有 cwd 的新建会话：统一带出当前 agent 配的默认文件夹(workingDirectory)，
-  //    空时用全局默认目录(cowork_config.workingDirectory)兜底（数字员工同样兜底到默认 projects 目录）。
+  //  - 没有 cwd 的会话：数字员工带出该 agent 配的默认文件夹(workingDirectory)，
+  //    空时用全局默认目录(cowork_config.workingDirectory)兜底；
+  //  - 主 agent **不读** agents.working_directory，一律全局默认目录。
+  //    ⚠️ 2026-11-27 测试机现场：主 agent 那行存着旧首页逻辑留下的 D:\app，
+  //    这里照旧回退到它 ⇒ cwd 为空的主 agent 会话回显成 D:\app。
   const sessionCwd = currentSession?.cwd?.trim() || '';
-  const agentWorkingDirectoryFallback = sessionAgent?.workingDirectory?.trim() || coworkConfig.workingDirectory || '';
+  const isMainAgentSession = isDefaultAgentId(currentSession?.agentId);
+  const agentWorkingDirectoryFallback = (
+    isMainAgentSession ? '' : (sessionAgent?.workingDirectory?.trim() || '')
+  ) || coworkConfig.workingDirectory || '';
   const sessionWorkingDirectory = sessionCwd || agentWorkingDirectoryFallback;
   // 用户在会话内新选的文件夹：本地覆盖态保证即时回显，同时落库以便闭环。
   const [pickedWorkingDirectory, setPickedWorkingDirectory] = useState<string | null>(null);

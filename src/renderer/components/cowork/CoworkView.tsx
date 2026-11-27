@@ -518,6 +518,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // 死路径不展示：回退全局默认目录（可能为空串=显示「未选择文件夹」，
     // 比"回显一个不存在的 D:\test"更诚实）。
     : (config.workingDirectory || '');
+  // 配置没进 redux 时补取（详见 coworkService.ensureConfigLoaded）。init 里那次补取
+  // 如果赶在主进程启动繁忙期也会落空，所以每次回到首页再试一次：配置已在则不发 IPC，
+  // 进行中的请求自动合并。
+  useEffect(() => {
+    if (shouldPresentConversation || homeWorkingDirectoryForDisplay) return;
+    void coworkService.ensureConfigLoaded();
+  }, [shouldPresentConversation, homeWorkingDirectoryForDisplay]);
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
   const homeEmblemUrl = useSkinAsset(SkinAssetSlot.HomeEmblem);
   const [failedHomeEmblemUrl, setFailedHomeEmblemUrl] = useState<string | null>(null);
@@ -643,6 +650,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   useEffect(() => {
     const init = async () => {
       await coworkService.init();
+      // init 里的 loadConfig 只跑一次且带 12s 超时闸：启动那一刻主进程忙、没在窗口内
+      // 回来时，配置不会进 redux，首页就一直显示「未选择文件夹」（2026-11-27 本机现场）。
+      // 这里补取一次——配置已在则直接返回，不发 IPC。
+      void coworkService.ensureConfigLoaded();
       // 这一次引擎状态读取原先直接 await、没有上限：主进程若一直不回，后面的品牌技能
       // 自动下载就永远排不上（旧版本还会连带把整个视图钉在"加载中"）。上面的
       // onOpenClawEngineStatus 订阅已经挂着，晚到的状态照样刷新，所以这里给一个上限，

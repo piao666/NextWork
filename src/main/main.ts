@@ -523,6 +523,7 @@ import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditM
 import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
+import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -21326,6 +21327,18 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       }
     } catch (err) {
       console.warn('[Main] legacy working-directory path migration failed (non-fatal):', err);
+    }
+
+    // 主 agent 不持有 per-agent 工作目录：清掉 11-19 之前首页「记住上次选择」留下的
+    // 存量值（测试机现场：主 agent 存着 D:\app，会话内兜底读到它 ⇒ 新建对话落到
+    // D:\app）。必须排在上面那次迁移之后——它可能刚改写过同一行的值。
+    try {
+      const cleared = clearMainAgentWorkingDirectory({ db: getStore().getDatabase() });
+      if (cleared.cleared > 0) {
+        console.log('[Main] cleared the main agent working directory left by the legacy home screen:', cleared.cleared);
+      }
+    } catch (err) {
+      console.warn('[Main] main agent working-directory cleanup failed (non-fatal):', err);
     }
 
     // 引擎启动与技能物化并行（不再串行）。

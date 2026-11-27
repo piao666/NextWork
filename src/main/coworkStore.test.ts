@@ -1384,6 +1384,36 @@ test('agent CRUD stores working directory independently', () => {
   expect(store.getAgent(agent.id)?.workingDirectory).toBe('/tmp/docs-next');
 });
 
+test('the main agent never keeps a per-agent working directory', () => {
+  // 主 agent 新建对话一律用全局默认目录（2026-11-19 拍板）。agents.working_directory
+  // 对它没有含义，数据层不接受任何非空值——包括 profileService.save 那种拿库里
+  // 现值整行写回的调用。
+  //
+  // 2026-11-27 测试机现场：主 agent 那行存着旧首页逻辑留下的 D:\app，设置面板里
+  // 早已没有工作目录入口，用户看不到也改不掉，每次保存还被再写一遍。
+  // 预置主 agent 时夹带目录：不落库。
+  const seeded = store.createAgent({ id: 'main', name: 'Main', workingDirectory: 'D:\\app' });
+  expect(seeded.workingDirectory).toBe('');
+
+  // 更新时夹带目录：不落库，同一次更新里的其它字段照常生效。
+  const updated = store.updateAgent('main', { name: 'Renamed', workingDirectory: 'D:\\app' });
+  expect(updated?.workingDirectory).toBe('');
+  expect(updated?.name).toBe('Renamed');
+  expect(store.getAgent('main')?.workingDirectory).toBe('');
+
+  // 存量脏值：只要这一行再被保存一次（哪怕传的就是脏值本身），就被清成空。
+  db.prepare('UPDATE agents SET working_directory = ? WHERE id = ?').run('D:\\app', 'main');
+  expect(store.getAgent('main')?.workingDirectory).toBe('D:\\app');
+  store.updateAgent('main', { workingDirectory: 'D:\\app' });
+  expect(store.getAgent('main')?.workingDirectory).toBe('');
+
+  // 数字员工不受影响：预设目录照常读写。
+  const employee = store.createAgent({ name: 'Employee', workingDirectory: '/tmp/employee-project' });
+  expect(employee.workingDirectory).toBe('/tmp/employee-project');
+  expect(store.updateAgent(employee.id, { workingDirectory: '/tmp/employee-next' })?.workingDirectory)
+    .toBe('/tmp/employee-next');
+});
+
 test('deleteAgent removes its task history before an agent with the same name is recreated', () => {
   const agent = store.createAgent({ name: 'Docs Agent' });
   const session = store.createSession('Old Docs Task', '/tmp/docs-project', '', 'local', [], agent.id);
