@@ -1336,6 +1336,9 @@ const AssistantTurnBlock: React.FC<{
   // 那条）不再按消息顺序内联，改为在产出文件卡片**之后**渲染。识别口径与正文
   // 分支的判定同源（hasToolGroupAfter / commentary / superseded / 重复视频条），
   // 只有本轮且非流式时才生效——流式期间正文照旧原位增长，跑完重排到卡片下面。
+  // 2026-11-26 翻案（用户看图拍板「生成的文件放到文本的下面」）：顺序对调为
+  // 正文**在前**、文件卡片在后（正文 → 文件卡片 → 仲裁提示行 → meta 行）。
+  // 判据（哪条正文被摘出）不动，只换渲染位置；流式期正文照旧原位增长，跑完重排。
   // ⚠️ 扫 renderItems 而非 consolidatedItems：已让位给真因错误卡的引擎兜底条
   // （hiddenEngineFallbackIds）不捞回来（否则错误一轮两句话，2026-11-11 拍板回归）。
   const deferredFinalAssistantItem = useMemo(() => {
@@ -1739,8 +1742,9 @@ const AssistantTurnBlock: React.FC<{
       // 承接本轮 meta 行的那条消息：正文里不渲染，改由末尾统一输出（排在产物卡片后）。
       const defersMeta = deferredMetaTarget?.message.id === item.message.id;
 
-      // 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终正文不在此处内联渲染，
-      // 已摘出去在 artifacts 之后统一输出（见 deferredFinalAssistantItem）。
+      // 2026-11-24 拍板「正文挪到产出文件卡片下面」，2026-11-26 翻案对调（正文在前、
+      // 文件卡片在后）：最终正文不在此处内联渲染，摘出去在该轮块内统一输出
+      // （见 deferredFinalAssistantItem）。
       if (
         !item.message.metadata?.isCommentary
         && !hasToolGroupAfter
@@ -1991,6 +1995,42 @@ const AssistantTurnBlock: React.FC<{
               }
               return renderConversationItem(chunk.item, chunk.index, renderItems);
             })}
+            {/* 2026-11-26 翻案（用户看图拍板「生成的文件放到文本的下面」）：最终答复
+                正文仍从消息顺序流摘出，但改在产出文件卡片**之前**渲染——11-24 那版
+                「卡片在上、正文在下」作废。渲染结构与正文分支的 AssistantMessageItem
+                完全同款（复制/分叉/meta 行仍走原 defersMeta 链路，此处不带 meta——
+                deferredMetaTarget 已统一在末尾输出）。渲染顺序：正文 → 文件卡片 →
+                仲裁提示行 → meta 行。流式期间不摘出（见 deferredFinalAssistantItem
+                的 isStreamingTurn 闸），正文原位增长、卡片也不出。 */}
+            {deferredFinalAssistantItem && (() => {
+              const item = deferredFinalAssistantItem;
+              const items = renderItems;
+              const index = items.indexOf(item);
+              const hasAssistantAfter = items
+                .slice(index + 1)
+                .some(laterItem => laterItem.type === 'assistant');
+              // 2026-11-26 同步 97fc6293e：一轮只出一行 meta，只归 deferredMetaTarget
+              // （卡片下方那版的同款条件，挪位置时一并带过来）。
+              const isLastAssistant = showCopyButtons
+                && index >= 0
+                && deferredMetaTarget?.message.id === item.message.id;
+              return (
+                <AssistantMessageItem
+                  key={item.message.id}
+                  message={item.message}
+                  resolveLocalFilePath={resolveLocalFilePath}
+                  mapDisplayText={mapDisplayText}
+                  displayOverride={resolveMessageTranslation(item.message.id)}
+                  showCopyButton={isLastAssistant}
+                  onFork={isLastAssistant ? onForkMessage : undefined}
+                  turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+                  modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+                  completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
+                  deferMeta={deferredMetaTarget?.message.id === item.message.id}
+                  renderCanvasEmbed={renderCanvasEmbed}
+                />
+              );
+            })()}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
                 <VideoArtifactPathList artifacts={videoPathArtifacts} />
@@ -2034,40 +2074,10 @@ const AssistantTurnBlock: React.FC<{
                 </div>
               </div>
             )}
-            {/* 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终答复正文从消息顺序流
-                摘出，在 artifacts 之后渲染。渲染结构与正文分支的 AssistantMessageItem
-                完全同款（复制/分叉/meta 行仍走原 defersMeta 链路，此处不带 meta——
-                deferredMetaTarget 已统一在末尾输出）。 */}
-            {deferredFinalAssistantItem && (() => {
-              const item = deferredFinalAssistantItem;
-              const items = renderItems;
-              const index = items.indexOf(item);
-              const hasAssistantAfter = items
-                .slice(index + 1)
-                .some(laterItem => laterItem.type === 'assistant');
-              const isLastAssistant = showCopyButtons
-                && index >= 0
-                && deferredMetaTarget?.message.id === item.message.id;
-              return (
-                <AssistantMessageItem
-                  key={item.message.id}
-                  message={item.message}
-                  resolveLocalFilePath={resolveLocalFilePath}
-                  mapDisplayText={mapDisplayText}
-                  displayOverride={resolveMessageTranslation(item.message.id)}
-                  showCopyButton={isLastAssistant}
-                  onFork={isLastAssistant ? onForkMessage : undefined}
-                  turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
-                  modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
-                  completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
-                  deferMeta={deferredMetaTarget?.message.id === item.message.id}
-                  renderCanvasEmbed={renderCanvasEmbed}
-                />
-              );
-            })()}
             {/* 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方、正文
-                再往下」）：路由赢过用户点名时画一行小灰字，顺序=文件卡片 → 正文 →
-                提示行 → meta 行。notice 随最终 assistant 消息的 metadata 下发
+                再往下」；2026-11-26 正文与卡片对调后提示行位置不变）：路由赢过用户点名
+                时画一行小灰字，顺序=正文 → 文件卡片 → 提示行 → meta 行。notice 随
+                最终 assistant 消息的 metadata 下发
                 （skillRouteNotice）；正文里模型可能仍按提示词带一句说明，两处口径
                 一致不冲突。 */}
             {skillRouteNoticeLine}
