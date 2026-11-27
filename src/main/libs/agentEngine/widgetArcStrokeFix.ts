@@ -45,7 +45,8 @@ const hasNonScalingStroke = (tag: string): boolean =>
   /\svector-effect\s*=\s*"\s*non-scaling-stroke\s*"/i.test(tag)
   || NON_SCALING_STYLE_RE.test(readAttr(tag, 'style') ?? '');
 
-const isArcSegment = (tag: string): boolean => {
+/** `<circle>` 是否「用虚线画圆弧」（饼图 / 环形图分段、进度环），widgetPieBounds 共用。 */
+export const isArcSegment = (tag: string): boolean => {
   const r = Number.parseFloat(readAttr(tag, 'r') ?? '');
   if (!Number.isFinite(r) || r <= 0) return false;
   const pattern = dashPatternLength(readStyleProp(tag, 'stroke-dasharray') ?? readAttr(tag, 'stroke-dasharray'));

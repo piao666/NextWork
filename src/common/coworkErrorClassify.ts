@@ -573,6 +573,16 @@ export const CoworkErrorI18nKey = {
   /** 突然断开的中性提示，与 ModelResponseTimeoutNotice 成对（理由同那一条）。 */
   NetworkErrorNotice: 'coworkErrorNetworkErrorNotice',
   /**
+   * 本轮的图带着几何问题交付（2026-11-26 会话 972c9313「退货流程泳道图」）：几何校验打回、
+   * 同轮重画后仍有 severe 问题，重画预算用尽只能原样交付 —— 图上菱形压着节点、箭头停在
+   * 空白处，原先界面上却是正常的「已完成」，用户看不出这张图需要重画。
+   *
+   * 中性告知（与 TurnRetriesExhausted 同构）：只带 errorKey、**不带 `metadata.error`**，
+   * 不进错误组 / 错误条 / 失败计数，会话 status 也不动 —— 这一轮确实交付了图。
+   * 落点在 openclawRuntimeAdapter 的 surfaceCanvasGeometryUnresolved。
+   */
+  CanvasGeometryUnresolvedNotice: 'coworkErrorCanvasGeometryUnresolvedNotice',
+  /**
    * 引擎拒收了一条**没有 agent 归属**的会话 key。
    *
    * 引擎原文（客户机 2026-10-19 16:22:59 逐字）：

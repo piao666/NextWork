@@ -1,6 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { WidgetRenderService, type WidgetRenderServiceDeps } from './widgetRenderService';
+import { LOGIN_THROUGH_NODE_SVG } from './canvasLoginThroughNode.test.helpers';
+import { LOGIN_CLEAN_SVG, LOGIN_REDRAW_BRIEF, LOGIN_REDRAW_SVG } from './widgetBriefCoverage.test.helpers';
+import { WIDGET_RENDER_PREVIOUS_DRAFT_MODEL, WidgetRenderService, type WidgetRenderServiceDeps } from './widgetRenderService';
+import { SCORE_FIELD_BRIEF, SCORE_FIELD_SVG } from './widgetScoreField.test.helpers';
 
 const FLASH = 'lobsterai-server/deepseek-v4.1-flash-1017';
 const PRO = 'lobsterai-server/deepseek-v4-pro-0813';
@@ -67,6 +70,28 @@ describe('WidgetRenderService', () => {
     const result = await createService(generate).handle(request('画图'));
     expect(result.action).toBe('block');
     expect((result as { reason: string }).reason).toContain('图表生成失败');
+    expect((result as { reason: string }).reason).toContain('不要说「出图服务不可用」');
+  });
+
+  // 2026-11-26 诊断包 dff1fab5：原因只写 `cancelled`，主模型意译成「出图服务当前不可用」。
+  test('超时失败：原因写明超时秒数，并点明不是服务不可用', async () => {
+    const generate = vi.fn().mockImplementation(({ signal }: { signal: AbortSignal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+    }));
+    const service = new WidgetRenderService({
+      generate,
+      resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+      getFallbackModel: () => null,
+      getSystemPrompt: () => 'SYSTEM',
+      shouldThink: () => false,
+      attemptTimeoutMs: 20,
+    });
+    const result = await service.handle(request('画图'));
+    expect(result.action).toBe('block');
+    const reason = (result as { reason: string }).reason;
+    expect(reason).toContain('超时（0 秒未出图）');
+    expect(reason).toContain('不是出图服务不可用');
+    expect(reason).not.toContain('cancelled');
   });
 
   test('用户选的主模型就是 flash 时，flash 超时后回落到 pro，而不是直接 block（2026-11-20 现场）', async () => {
@@ -175,6 +200,217 @@ describe('WidgetRenderService', () => {
       await service.handle(draw('登录流程图', '修改上一张图: 否\n用户明确不满: 否\n画登录流程'));
       await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
       expect(generate.mock.calls[1][0].input).not.toContain('上一版 widget 代码');
+    });
+
+    // 2026-11-26 诊断包 dff1fab5：第一版已画好，几何重驱重画三个候选全超时，block 后
+    // 主模型只能说「没能生成」。同轮重画失败时退回已画好的上一版。
+    test('同一条消息里重画同标题失败：退回本轮上一版，不 block', async () => {
+      const generate = vi.fn().mockResolvedValueOnce(REFUND).mockRejectedValue(new Error('HTTP 500'));
+      const service = createService(generate);
+      await service.handle(draw('六层组织架构图', '修改上一张图: 否\n用户明确不满: 否\n画组织架构'));
+      const result = await service.handle(draw('六层组织架构图', '修改上一张图: 是\n用户明确不满: 否\n修正排版'));
+      expect(result).toEqual({ action: 'replace', widgetCode: REFUND, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL });
+    });
+
+    test('新的用户消息里改图失败：照常 block（上一轮的图不能冒充这次的修改结果）', async () => {
+      const generate = vi.fn().mockResolvedValueOnce(REFUND).mockRejectedValue(new Error('HTTP 500'));
+      const message = { value: 'm1' };
+      const service = createService(generate, message);
+      await service.handle(draw('六层组织架构图', '修改上一张图: 否\n用户明确不满: 否\n画组织架构'));
+      message.value = 'm2';
+      const result = await service.handle(draw('六层组织架构图', '修改上一张图: 是\n用户明确不满: 否\n改成三层'));
+      expect(result.action).toBe('block');
+    });
+
+    // 2026-11-26 诊断包 32374e3b：看板第一版已画好，几何重驱重画按候选链 150 + 150 + 300 秒
+    // 逐个超时，用户干等 10 分钟。同轮重画受总时限约束，到点直接退回上一版。
+    const hangUntilAbort = ({ signal }: { signal: AbortSignal }) => new Promise<string>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+    });
+    const createBudgetService = (generate: WidgetRenderServiceDeps['generate'], message = { value: 'm1' }) => new WidgetRenderService({
+      generate,
+      resolveSession: () => ({ sessionId: 's1', userMessageId: message.value }),
+      getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+      getSystemPrompt: () => 'SYSTEM',
+      attemptTimeoutMs: 1_000,
+      thinkingAttemptTimeoutMs: 1_000,
+      sameTurnRedrawBudgetMs: 40,
+      repairSevereGeometry: false,
+    });
+
+    test('同轮重画受总时限约束：到点不再试后续候选，退回上一版', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(REFUND)
+        .mockImplementation(hangUntilAbort);
+      const service = createBudgetService(generate);
+      await service.handle(draw('技能选择策略看板', '修改上一张图: 否\n用户明确不满: 否\n画看板'));
+      const startedAt = Date.now();
+      const result = await service.handle(draw('技能选择策略看板', '修改上一张图: 是\n用户明确不满: 否\n修正连线'));
+      expect(result).toEqual({ action: 'replace', widgetCode: REFUND, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL });
+      // 第一版 1 次 + 重画只来得及试 1 次（总时限 40ms < 单次 1000ms），不再换 qwen。
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(Date.now() - startedAt).toBeLessThan(900);
+    });
+
+    // 2026-11-26 诊断包 d7c2e1c6：退款流程图几何重驱重画按整条候选链开思考重来，
+    // flash 150 + qwen 150 + qwen 关思考 300 秒全部超时。同轮重画只用首选模型关思考在上一版上改。
+    test('同轮重画走快速通道：只用首选模型、关思考、带上一版；失败不换 qwen，直接退回上一版', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(REFUND)
+        .mockRejectedValueOnce(new Error('HTTP 500'));
+      const service = createBudgetService(generate);
+      await service.handle(draw('退款流程图', '修改上一张图: 否\n用户明确不满: 否\n画退款流程'));
+      const result = await service.handle(draw('退款流程图', '修改上一张图: 是\n用户明确不满: 否\n修正连线'));
+      expect(result).toEqual({ action: 'replace', widgetCode: REFUND, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL });
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, false],
+      ]);
+      expect(generate.mock.calls[1][0].input).toContain('上一版 widget 代码');
+    });
+
+    // 2026-11-26 会话 972c9313「退货流程泳道图」：首版关思考画出 severe 16，同轮重画又按快速
+    // 通道关思考，修出 severe 10 原样交付。上一版问题太多时，同轮重画开思考重新排版。
+    const POOR_DRAFT = '<svg viewBox="0 0 400 200"><rect x="20" y="20" width="100" height="44" rx="8"/>'
+      + Array.from({ length: 6 }, (_, i) => `<text x="${700 + i * 10}" y="${20 + i * 20}">越界文字${i}</text>`).join('')
+      + '</svg>';
+
+    test('上一版 severe 问题太多：同轮重画仍只用首选模型、带上一版，但开思考', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(POOR_DRAFT)
+        .mockResolvedValueOnce(REFUND);
+      const logs: string[] = [];
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+        getSystemPrompt: () => 'SYSTEM',
+        repairSevereGeometry: false,
+        log: message => logs.push(message),
+      });
+      await service.handle(draw('退货流程泳道图', '修改上一张图: 否\n用户明确不满: 否\n画泳道图'));
+      const result = await service.handle(draw('退货流程泳道图', '修改上一张图: 是\n用户明确不满: 否\n修正排版'));
+      expect(result).toEqual({ action: 'replace', widgetCode: REFUND, model: FLASH });
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, true],
+      ]);
+      expect(generate.mock.calls[1][0].input).toContain('上一版 widget 代码');
+      expect(logs.some(message => message.includes('thoroughRedraw=true(previous severe 6)'))).toBe(true);
+    });
+
+    test('上一版问题太多但开思考重画仍失败：退回上一版', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(POOR_DRAFT)
+        .mockRejectedValue(new Error('HTTP 500'));
+      const service = createBudgetService(generate);
+      await service.handle(draw('退货流程泳道图', '修改上一张图: 否\n用户明确不满: 否\n画泳道图'));
+      const result = await service.handle(draw('退货流程泳道图', '修改上一张图: 是\n用户明确不满: 否\n修正排版'));
+      expect(result).toEqual({ action: 'replace', widgetCode: POOR_DRAFT, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL });
+      // 开思考那轮报的不是截断 / 超时（HTTP 500），不再关思考补一轮，也不换 qwen。
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, true],
+      ]);
+    });
+
+    test('纯数据图（shouldThink=false）上一版问题再多，同轮重画也不开思考', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(POOR_DRAFT)
+        .mockResolvedValueOnce(REFUND);
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+        getSystemPrompt: () => 'SYSTEM',
+        shouldThink: () => false,
+        repairSevereGeometry: false,
+      });
+      await service.handle(draw('季度营收柱状图', '修改上一张图: 否\n用户明确不满: 否\n画柱状图'));
+      await service.handle(draw('季度营收柱状图', '修改上一张图: 是\n用户明确不满: 否\n修正排版'));
+      expect(generate.mock.calls.map(call => call[0].thinking)).toEqual([false, false]);
+    });
+
+    // 2026-11-26 会话 5c1b705d：登录图上一版 severe 只有 2（不到「问题太多」的阈值），但漏画了
+    // 节点、分支连错，关思考快速重画后更糟。按说明书核对出流程画错时，同轮重画开思考。
+    test('上一版漏画节点 / 连错（流程语义问题）：severe 不多也开思考重画', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(LOGIN_REDRAW_SVG)
+        .mockResolvedValueOnce(LOGIN_CLEAN_SVG);
+      const logs: string[] = [];
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+        getSystemPrompt: () => 'SYSTEM',
+        repairSevereGeometry: false,
+        log: message => logs.push(message),
+      });
+      await service.handle(draw('用户登录流程', LOGIN_REDRAW_BRIEF.replace('修改上一张图: 是', '修改上一张图: 否')));
+      await service.handle(draw('用户登录流程', LOGIN_REDRAW_BRIEF));
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, true],
+      ]);
+      expect(logs.some(message => /thoroughRedraw=true\(previous severe \d+\) previousFlow=\d+/.test(message))).toBe(true);
+      // 出图日志带上说明书核对后的流程语义问题数。
+      expect(logs.some(message => message.includes('rendered by') && / flow=\d+/.test(message))).toBe(true);
+    });
+
+    // 2026-11-27 会话 b5b5f7d0：登录图上一版 severe 只有 1–2 处、没有流程语义问题，但「是」出边
+    // 直穿错误框。关思考快速重画只挪坐标、两版同一个结构。连线走向问题同样开思考重画。
+    test('上一版连线穿过无关节点：severe 不多也开思考重画', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(LOGIN_THROUGH_NODE_SVG)
+        .mockResolvedValueOnce(REFUND);
+      const logs: string[] = [];
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+        getSystemPrompt: () => 'SYSTEM',
+        repairSevereGeometry: false,
+        log: message => logs.push(message),
+      });
+      await service.handle(draw('用户登录流程', '修改上一张图: 否\n用户明确不满: 否\n画登录流程图'));
+      await service.handle(draw('用户登录流程', '修改上一张图: 是\n用户明确不满: 否\n修正连线'));
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, true],
+      ]);
+      // 没有流程语义问题，开思考只因为连线走向（previousFlow 不出现）。
+      expect(logs.some(message => /thoroughRedraw=true\(previous severe 2\) previousRouting=1 /.test(message))).toBe(true);
+    });
+
+    test('几何修复按说明书核对：修复版补齐节点 / 连线才采用', async () => {
+      const generate = vi.fn()
+        .mockResolvedValueOnce(LOGIN_REDRAW_SVG)
+        .mockResolvedValueOnce(LOGIN_REDRAW_SVG);
+      const logs: string[] = [];
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+        getSystemPrompt: () => 'SYSTEM',
+        log: message => logs.push(message),
+      });
+      await service.handle(draw('用户登录流程', LOGIN_REDRAW_BRIEF.replace('修改上一张图: 是', '修改上一张图: 否')));
+      // 修复提示里带上说明书核对出的问题（漏画节点），修复版原样没改 → 不采用。
+      expect(generate.mock.calls[1][0].input).toContain('「提示账号异常」没有画出来');
+      expect(logs.some(message => message.includes('repair discarded'))).toBe(true);
+    });
+
+    test('新的用户消息里改图不受同轮重画总时限约束，也不走快速通道', async () => {
+      let calls = 0;
+      const generate = vi.fn().mockImplementation(async (args: { signal: AbortSignal }) => {
+        calls += 1;
+        if (calls === 1) return REFUND;
+        if (calls === 2) return hangUntilAbort(args);
+        return LOGIN;
+      });
+      const message = { value: 'm1' };
+      const service = createBudgetService(generate, message);
+      await service.handle(draw('技能选择策略看板', '修改上一张图: 否\n用户明确不满: 否\n画看板'));
+      message.value = 'm2';
+      const result = await service.handle(draw('技能选择策略看板', '修改上一张图: 是\n用户明确不满: 否\n加一栏'));
+      // flash 开思考超时（1000ms，未被 40ms 掐断）后照常同模型关思考重来。
+      expect(result).toEqual({ action: 'replace', widgetCode: LOGIN, model: FLASH });
+      expect(generate.mock.calls.slice(1).map(call => call[0].thinking)).toEqual([true, false]);
     });
   });
 
@@ -413,6 +649,18 @@ describe('WidgetRenderService', () => {
         expect(code).toContain('cy="77.5" r="3" data-x="第8天"');
         expect(log.mock.calls.some(([message]) => /line axis fixed [1-9]/.test(String(message)))).toBe(true);
       });
+    });
+
+    // 2026-11-26 诊断包 b765184e：现场图点没写 data-x / data-y、刻度只到 6.5、末两点冲出绘图区。
+    test('现场 cv_988：程序补标注 + 重算刻度点位，不再调模型修复', async () => {
+      const generate = vi.fn().mockResolvedValue(SCORE_FIELD_SVG);
+      const log = vi.fn();
+      const result = await make(generate, { log }).handle({ ...request(SCORE_FIELD_BRIEF), title: '连续8天评分趋势' });
+      expect(generate).toHaveBeenCalledTimes(1);
+      const code = (result as { widgetCode: string }).widgetCode;
+      expect(code).toContain('data-x="第8天" data-y="6.7"');
+      expect(code).not.toMatch(/cy="-/);
+      expect(log.mock.calls.some(([message]) => /line annotated [1-9].*line axis fixed [1-9].*severe=0/.test(String(message)))).toBe(true);
     });
 
     test('修复请求失败：保留原图，不拖垮出图', async () => {
@@ -675,37 +923,84 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
     expect(generate).not.toHaveBeenCalled();
   });
 
-  describe('结构图思考超时：换下一个模型开思考画，不在同模型上关思考重画', () => {
+  describe('结构图思考超时：同模型关思考重画，几何修复兜底（2026-11-26 诊断包 d7c2e1c6）', () => {
     const truncated = () => Object.assign(new Error('Model output was truncated'), { finishReason: 'length' });
-    const structure = { isStructureChart: () => true, repairSevereGeometry: false };
 
-    test('flash 开思考超时 → qwen 开思考，不关思考重试 flash', async () => {
+    test('flash 开思考超时 → flash 关思考，不换 qwen 开思考', async () => {
       const generate = vi.fn().mockRejectedValueOnce(truncated()).mockResolvedValueOnce(FIXED);
-      const result = await make(generate, structure).handle(flowRequest(BRIEF));
-      expect(result).toMatchObject({ action: 'replace', model: QWEN });
-      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
-        [FLASH, true], [QWEN, true],
-      ]);
-    });
-
-    test('最后一个候选也超时：才关思考重画（总比不出图好）', async () => {
-      const generate = vi.fn()
-        .mockRejectedValueOnce(truncated())
-        .mockRejectedValueOnce(truncated())
-        .mockResolvedValueOnce(FIXED);
-      const result = await make(generate, structure).handle(flowRequest(BRIEF));
-      expect(result).toMatchObject({ action: 'replace', model: QWEN });
-      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
-        [FLASH, true], [QWEN, true], [QWEN, false],
-      ]);
-    });
-
-    test('非结构图（不传 isStructureChart）行为不变：同模型关思考重试', async () => {
-      const generate = vi.fn().mockRejectedValueOnce(truncated()).mockResolvedValueOnce(FIXED);
-      await make(generate, { repairSevereGeometry: false }).handle(flowRequest(BRIEF));
+      const result = await make(generate).handle(flowRequest(BRIEF));
+      expect(result).toMatchObject({ action: 'replace', model: FLASH });
       expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
         [FLASH, true], [FLASH, false],
       ]);
     });
+
+    test('flash 关思考画出缺入边：交给修复，修复版补上就采用', async () => {
+      const generate = vi.fn()
+        .mockRejectedValueOnce(truncated())
+        .mockResolvedValueOnce(NO_IN_EDGE)
+        .mockResolvedValueOnce(FIXED);
+      const result = await make(generate).handle(flowRequest(BRIEF));
+      expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED, model: FLASH });
+    });
+
+    test('flash 两轮都失败：才回落 qwen', async () => {
+      const generate = vi.fn()
+        .mockRejectedValueOnce(truncated())
+        .mockRejectedValueOnce(new Error('HTTP 500'))
+        .mockResolvedValueOnce(FIXED);
+      const result = await make(generate, { repairSevereGeometry: false }).handle(flowRequest(BRIEF));
+      expect(result).toMatchObject({ action: 'replace', model: QWEN });
+      expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+        [FLASH, true], [FLASH, false], [QWEN, true],
+      ]);
+    });
+  });
+
+  test('回落到 qwen 出图后，几何修复仍交给 flash 关思考（2026-11-26 诊断包 d7c2e1c6 qwen 修复 60 秒超时）', async () => {
+    const generate = vi.fn()
+      .mockRejectedValueOnce(new Error('HTTP 429'))
+      .mockResolvedValueOnce(NO_IN_EDGE)
+      .mockResolvedValueOnce(FIXED);
+    const result = await make(generate).handle(flowRequest(BRIEF));
+    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED, model: QWEN });
+    expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
+      [FLASH, true], [QWEN, true], [FLASH, false],
+    ]);
+  });
+});
+
+describe('WidgetRenderService 出图总时限（2026-11-26 诊断包 d7c2e1c6 一次出图 645 秒）', () => {
+  const hangUntilAbort = ({ signal }: { signal: AbortSignal }) => new Promise<string>((_, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+  });
+  const BAD = '<svg viewBox="0 0 200 100"><text x="500" y="20" style="font-size:13px">很长很长的文字</text></svg>';
+  const make = (generate: WidgetRenderServiceDeps['generate'], renderBudgetMs: number) => new WidgetRenderService({
+    generate,
+    resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+    getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+    getSystemPrompt: () => 'SYSTEM',
+    attemptTimeoutMs: 1_000,
+    thinkingAttemptTimeoutMs: 1_000,
+    renderBudgetMs,
+  });
+
+  test('总时限用完：不再试后续候选，block 并写明超时', async () => {
+    const generate = vi.fn().mockImplementation(hangUntilAbort);
+    const startedAt = Date.now();
+    const result = await make(generate, 40).handle(request('画架构图'));
+    expect(result.action).toBe('block');
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(Date.now() - startedAt).toBeLessThan(900);
+    const reason = (result as { reason: string }).reason;
+    expect(reason).toContain('出图总时限');
+    expect(reason).toContain('不是出图服务不可用');
+  });
+
+  test('总时限所剩无几：跳过几何修复，交付原图', async () => {
+    const generate = vi.fn().mockResolvedValue(BAD);
+    const result = await make(generate, 3_000).handle(request('画图'));
+    expect(result).toMatchObject({ action: 'replace', widgetCode: BAD, model: FLASH });
+    expect(generate).toHaveBeenCalledTimes(1);
   });
 });

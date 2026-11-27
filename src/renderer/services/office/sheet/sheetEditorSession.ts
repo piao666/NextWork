@@ -44,6 +44,7 @@ import {
 import { StructureRefusal } from './sheetStructureSupport';
 import { StructureTracker, UNSUPPORTED_IMAGE_EDIT } from './sheetStructureTracker';
 import { type DrawnTable, tableCellStyle, underCellStyle } from './sheetTableStyles';
+import { cancelSheetTabDrag } from './sheetTabLifecycle';
 import { registerWorkbookTables, type SheetLanguage, toUniverLocale } from './sheetUniverEngine';
 import { createSheetFormulaWorker, createSheetUniver } from './sheetUniverUi';
 import { installValidationPrompts } from './sheetValidationPrompt';
@@ -259,12 +260,17 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
   /** The workbook's theme color palette (Excel's "Theme Colors"), for the font and fill colors. */
   get themeColors(): string[][] { return this.imported?.themeColors ?? []; }
 
+  protected shown(): () => void {
+    return () => cancelSheetTabDrag(this.host);
+  }
+
   protected disposeEditor(): void {
     this.disposeInstance();
   }
 
   /** Tears the Univer instance and its workers down, before a reload or with the session. */
   private disposeInstance(): void {
+    cancelSheetTabDrag(this.host);
     for (const disposable of this.instanceDisposers.splice(0)) disposable.dispose();
     this.exporter?.dispose();
     this.exporter = undefined;

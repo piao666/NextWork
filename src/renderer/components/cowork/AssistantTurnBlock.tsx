@@ -1726,7 +1726,13 @@ const AssistantTurnBlock: React.FC<{
       const hasToolGroupAfter = items
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group');
-      const isLastAssistant = showCopyButtons && !hasToolGroupAfter;
+      // 一轮只出一行 meta（复制 / 分叉 / 模型名 / 时间），只归 deferredMetaTarget。
+      // 不能只看「后面没有工具组」：收尾补回的前段正文（restoreLostPreToolAssistantSegment，
+      // 带 embed 时插在最终正文之前）与最终正文之间没有工具组，两条都会各出一行 meta ——
+      // 2026-11-26 诊断包 98cb1889「登录 / 支付 / 退款三张流程图」同一轮两行模型栏。
+      const isLastAssistant = showCopyButtons
+        && !hasToolGroupAfter
+        && deferredMetaTarget?.message.id === item.message.id;
       const hasAssistantAfter = items
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'assistant');
@@ -2039,7 +2045,9 @@ const AssistantTurnBlock: React.FC<{
               const hasAssistantAfter = items
                 .slice(index + 1)
                 .some(laterItem => laterItem.type === 'assistant');
-              const isLastAssistant = showCopyButtons && index >= 0;
+              const isLastAssistant = showCopyButtons
+                && index >= 0
+                && deferredMetaTarget?.message.id === item.message.id;
               return (
                 <AssistantMessageItem
                   key={item.message.id}

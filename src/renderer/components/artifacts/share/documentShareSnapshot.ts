@@ -65,14 +65,17 @@ function dataUrlContentType(dataUrl: string): string {
   return match ? match[1].toLowerCase() : '';
 }
 
-function base64DataUrl(buffer: ArrayBuffer, mime = 'text/html'): string {
-  const bytes = new Uint8Array(buffer);
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
     binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
   }
-  return `data:${mime};base64,${btoa(binary)}`;
+  return btoa(binary);
+}
+
+function base64DataUrl(buffer: ArrayBuffer, mime = 'text/html'): string {
+  return `data:${mime};base64,${bytesToBase64(new Uint8Array(buffer))}`;
 }
 
 /**
@@ -965,6 +968,12 @@ const PPTX_SNAPSHOT_CSS = `
 // --- XLSX / CSV / TSV ------------------------------------------------------
 
 const MAX_SNAPSHOT_EMBEDDED_IMAGES = 50;
+// An xlsx picture is base64-encoded once inside the generated HTML and the
+// complete HTML is base64-encoded again for IPC. Keep the decoded pictures
+// comfortably below the main process' 30 MiB content limit after that ~16/9
+// expansion, while still allowing an ordinary phone photo to be embedded.
+const MAX_XLSX_SNAPSHOT_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_XLSX_SNAPSHOT_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
 
 // A cell whose entire value is an image URL-ish reference (remote raster URL or
 // inline base64 data URL) is rendered as a real <img> in the shared page instead
@@ -1106,10 +1115,14 @@ async function collectEmbeddedSheetImages(data: ArrayBuffer): Promise<EmbeddedIm
     for (const mediaPath of new Set(mediaTargets)) {
       const file = zip.file(mediaPath);
       if (!file) continue;
-      const bytes = await file.async('nodebuffer');
+      // The renderer has nodeIntegration disabled. `nodebuffer` happens to work
+      // in Vitest and some development windows, but fails in packaged renderer
+      // processes as soon as a workbook actually contains a drawing. Keep this
+      // path browser-native so inserting a picture cannot break sharing.
+      const bytes = await file.async('uint8array');
       const name = mediaPath.split('/').filter(Boolean).pop() || '';
       const mime = imageMimeFromName(name);
-      items.push({ sheetIndex, dataUrl: `data:${mime};base64,${Buffer.from(bytes).toString('base64')}` });
+      items.push({ sheetIndex, dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}` });
     }
   }
   return items;
@@ -1166,6 +1179,7 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
       : XLSX.read(new Uint8Array(data), { type: 'array', cellStyles: true });
 
   let embeddedImageTotal = 0;
+  let embeddedImageBytes = 0;
   let embeddedImageSkipped = 0;
   const embeddedBySheet = new Map<number, string[]>();
   const supportsEmbeddedImages = extension !== '.csv' && extension !== '.tsv';
@@ -1173,13 +1187,25 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
   for (const item of embeddedItems) {
     if (!Number.isInteger(item.sheetIndex) || item.sheetIndex < 0) continue;
     if (!/^data:image\/[a-z+.-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(item.dataUrl)) continue;
+    const mime = item.dataUrl.match(/^data:(image\/[a-z+.-]+);base64,/i)?.[1].toLowerCase();
+    const extension = mime === 'image/svg+xml' ? '.svg' : mime === 'image/gif' ? '.gif' : '';
+    const dataUrl = await repackImageAsWebp(item.dataUrl, extension);
+    const imageBytes = dataUrlPayloadBytes(dataUrl);
     if (embeddedImageTotal >= MAX_SNAPSHOT_EMBEDDED_IMAGES) {
       embeddedImageSkipped += 1;
       continue;
     }
+    if (
+      imageBytes > MAX_XLSX_SNAPSHOT_IMAGE_BYTES
+      || embeddedImageBytes + imageBytes > MAX_XLSX_SNAPSHOT_IMAGE_TOTAL_BYTES
+    ) {
+      embeddedImageSkipped += 1;
+      continue;
+    }
     embeddedImageTotal += 1;
+    embeddedImageBytes += imageBytes;
     const bucket = embeddedBySheet.get(item.sheetIndex) ?? [];
-    bucket.push(`<img src="${escapeAttr(item.dataUrl)}" class="sheet-image" alt="" loading="lazy">`);
+    bucket.push(`<img src="${escapeAttr(dataUrl)}" class="sheet-image" alt="" loading="lazy">`);
     embeddedBySheet.set(item.sheetIndex, bucket);
   }
   const sheetsHtml = workbook.SheetNames.map((sheetName, sheetIndex) => {

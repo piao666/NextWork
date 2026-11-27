@@ -213,6 +213,7 @@ import {
   findReusableFinalAssistantMessageId,
 } from './assistantMessageReconciliation';
 import {
+  countFlowSemanticIssues,
   formatGeometryIssuesForBrief,
   formatGeometryIssuesForModel,
   validateCanvasDocumentGeometry,
@@ -3338,6 +3339,30 @@ type GeometryCardSeverity = {
   title: string;
   viewId: string;
   severe: number;
+  /**
+   * 流程语义类 severe 问题数（漏画节点 / 连线、连错、判定缺分支，见 FLOW_SEMANTIC_ISSUE_KINDS）。
+   * 比较两版好坏时先比它：2026-11-26 会话 5c1b705d 重画版 severe 2→1、5→4 按条数算「变好」，
+   * 实际丢了节点、分支全部连错。缺省按 0 算。
+   */
+  flow?: number;
+};
+
+/** 几何重画版是否比上一版更差：流程语义问题更多，或一样多但 severe 更多。导出供单测。 */
+export const isGeometryRedrawWorse = (
+  previous: Pick<GeometryCardSeverity, 'severe' | 'flow'>,
+  redrawn: Pick<GeometryCardSeverity, 'severe' | 'flow'>,
+): boolean => {
+  const previousFlow = previous.flow ?? 0;
+  const redrawnFlow = redrawn.flow ?? 0;
+  if (redrawnFlow !== previousFlow) return redrawnFlow > previousFlow;
+  return redrawn.severe > previous.severe;
+};
+
+/** show_widget 调用参数里的说明书（出图委派模式下 widget_code 就是说明书）；拿不到返回 null。 */
+export const readShowWidgetBrief = (args: unknown): string | null => {
+  if (!args || typeof args !== 'object') return null;
+  const code = (args as Record<string, unknown>).widget_code;
+  return typeof code === 'string' ? code : null;
 };
 
 /**
@@ -17318,6 +17343,37 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 本轮的图带着几何问题交付时补一条中性提示（2026-11-26 会话 972c9313「退货流程泳道图」）。
+   *
+   * 现场：首版 severe 16 被几何校验打回，同轮重画 severe 10，几何预算用尽原样交付 —— 菱形
+   * 压着节点、「否」写在菱形里、箭头停在空白处，界面上却是正常的「已完成」，没有任何一句
+   * 话告诉用户这张图该重画。
+   *
+   * 与 surfaceStalledTurnRetriesExhausted 同构：`type:'system'` + 只带 errorKey、**不带
+   * `metadata.error`**（不进错误组 / 错误条 / 失败计数），会话 status 不动 —— 图确实交付了，
+   * 只是补一句「可以让我重画」。同一轮只落一条（findAlreadySurfacedError 去重）。
+   */
+  private surfaceCanvasGeometryUnresolved(sessionId: string, redrawCards: string[]): void {
+    if (redrawCards.length === 0 || !this.store.getSession(sessionId)) return;
+
+    const content = t(CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { errorKey: CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice },
+    });
+    console.warn(
+      '[OpenClawRuntime] canvas delivered with unresolved geometry issues; surfacing a notice.',
+      `sessionId=${sessionId}`,
+      `cards=${redrawCards.join(',')}`,
+    );
+    this.emit('message', sessionId, noticeMessage);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
    * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
    *
    * 判据两层：
@@ -21721,6 +21777,7 @@ this.logAssistantModelLabel(
         }
         if (!hadBaseline) turn.geometryRedrawBaseline = undefined;
         await this.restoreBetterGeometryBaseline(sessionId, turn, geometryFeedback.checkedCards);
+        this.surfaceCanvasGeometryUnresolved(sessionId, geometryFeedback.scope.redrawCards);
         console.warn(
           '[OpenClawRuntime] canvas geometry issues found but no auto-retry took over; '
           + 'completing the turn as-is.',
@@ -21752,15 +21809,17 @@ this.logAssistantModelLabel(
     if (turn.toolResultTextByToolCallId.size === 0) return null;
     // 一轮可能有多张图：先按 view.id 去重建卡索引，校验后只把有问题的卡放进重画清单。
     // 其余卡保留真实 view.id，重驱正文直接复用原 embed，不再花一次出图模型调用重画。
-    const cards: Array<{ viewId: string; title: string; label: string }> = [];
+    const cards: Array<{ viewId: string; title: string; label: string; brief: string | null }> = [];
     const seen = new Set<string>();
-    for (const text of turn.toolResultTextByToolCallId.values()) {
+    for (const [toolCallId, text] of turn.toolResultTextByToolCallId.entries()) {
       const match = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/.exec(text);
       if (!match || seen.has(match[1])) continue;
       seen.add(match[1]);
       const titleMatch = /"title"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
       const title = titleMatch ? titleMatch[1].replace(/\\"/g, '"') : match[1];
-      cards.push({ viewId: match[1], title, label: `${title}（${match[1]}）` });
+      // 说明书用来核对成图有没有漏画节点 / 连线（见 widgetBriefCoverage）；拿不到时只做几何校验。
+      const brief = readShowWidgetBrief(turn.toolArgsByToolCallId?.get(toolCallId));
+      cards.push({ viewId: match[1], title, label: `${title}（${match[1]}）`, brief });
     }
     if (cards.length === 0) return null;
 
@@ -21784,12 +21843,17 @@ this.logAssistantModelLabel(
     for (const card of cards.slice(0, 4)) {
       const documentPath = `/__openclaw__/canvas/documents/${card.viewId}/index.html`;
       try {
-        const rawReport = await validateCanvasDocumentGeometry(stateDir, documentPath);
+        const rawReport = await validateCanvasDocumentGeometry(stateDir, documentPath, {
+          brief: card.brief,
+          title: card.title,
+        });
         if (rawReport) {
+          const severeIssues = rawReport.issues.filter(issue => issue.severe);
           checkedCards.push({
             title: card.title,
             viewId: card.viewId,
-            severe: rawReport.issues.filter(issue => issue.severe).length,
+            severe: severeIssues.length,
+            flow: countFlowSemanticIssues(severeIssues),
           });
         }
         const report = rawReport && severeOnly
@@ -21852,7 +21916,8 @@ this.logAssistantModelLabel(
     for (const card of checkedCards) {
       const previous = baselineByTitle.get(card.title);
       if (!previous || previous.viewId === card.viewId) continue;
-      if (card.severe <= previous.severe) continue;
+      // 2026-11-26 会话 5c1b705d：先比流程语义问题（漏画 / 连错），再比 severe 总数（见 isGeometryRedrawWorse）。
+      if (!isGeometryRedrawWorse(previous, card)) continue;
       const restored = await copyCanvasDocumentHtmlOnDisk(
         stateDir,
         `/__openclaw__/canvas/documents/${previous.viewId}/index.html`,
@@ -21863,8 +21928,8 @@ this.logAssistantModelLabel(
         + (restored ? 'restored the previous version.' : 'failed to restore the previous version.'),
         `sessionId=${sessionId}`,
         `title=${card.title}`,
-        `previous=${previous.viewId} severe=${previous.severe}`,
-        `redrawn=${card.viewId} severe=${card.severe}`,
+        `previous=${previous.viewId} severe=${previous.severe} flow=${previous.flow ?? 0}`,
+        `redrawn=${card.viewId} severe=${card.severe} flow=${card.flow ?? 0}`,
       );
     }
   }

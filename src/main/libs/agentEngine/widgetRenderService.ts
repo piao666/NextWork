@@ -7,16 +7,25 @@
  */
 
 import { CanvasLayoutLimits } from '../../../shared/canvas/constants';
-import { countFlowSemanticIssues, validateSvgGeometry } from './canvasGeometryValidator';
+import {
+  type CanvasBriefContext,
+  countConnectorRoutingIssues,
+  countFlowSemanticIssues,
+  validateSvgAgainstBrief,
+} from './canvasGeometryValidator';
 import { fixWidgetArcStroke } from './widgetArcStrokeFix';
 import { AXIS_SCALE_ISSUE_KINDS, isAxisScaleCheckable } from './widgetAxisScale';
 import { fixWidgetBarScale } from './widgetBarScaleFix';
 import { carryOverChartColors, fixWidgetChartColors } from './widgetChartColorFix';
+import { fixWidgetChartKind } from './widgetChartKindFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
 import { fixWidgetDualAxisScale, fixWidgetLineAxisScale } from './widgetDualAxisFix';
 import { compactWidgetFlowRows } from './widgetFlowRowCompact';
+import { fixWidgetLineAnnotations } from './widgetLineAnnotateFix';
 import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
+import { fixWidgetPieBounds } from './widgetPieBounds';
+import { fixWidgetPieShape } from './widgetPieShapeFix';
 import {
   briefRequestsColorChange,
   checkFlowBriefBudget,
@@ -78,19 +87,55 @@ export type WidgetRenderServiceDeps = {
    */
   thinkingAttemptTimeoutMs?: number;
   /**
-   * 这张图是不是结构图（流程 / 架构 / 状态机等要推连线的图）。不传 = 一律不是（行为同前）。
-   * 结构图开思考超时后**不再同模型关思考重画**，改由下一个候选模型开着思考画
-   * （2026-11-26 诊断包 fef1484c：登录图三版都是关思考画的，连线全部连错）。
+   * 一次出图（全部候选模型 + 几何修复）加起来的总时限；不传 = 不限（只受单次超时约束）。
+   * 2026-11-26 诊断包 d7c2e1c6：退款流程图一次出图按候选链 150 + 150 + 285 + 修复 60 秒
+   * 走了 645 秒，离插件回调上限 660 秒只差 15 秒。
    */
-  isStructureChart?: (hint: string) => boolean;
+  renderBudgetMs?: number;
   /** 出图后对 severe 几何问题做一次关思考修复；false 关闭。默认开。 */
   repairSevereGeometry?: boolean;
   repairTimeoutMs?: number;
+  /**
+   * 同一条用户消息里重画同标题的图（几何重驱重画）时的总时限（含修复）。
+   * 不传 = DEFAULT_SAME_TURN_REDRAW_BUDGET_MS。见 handle 里的说明。
+   */
+  sameTurnRedrawBudgetMs?: number;
+  /**
+   * 上一版问题太多、改为开思考的同轮重画的总时限（含修复）。
+   * 不传 = DEFAULT_THOROUGH_REDRAW_BUDGET_MS。见 WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD。
+   */
+  thoroughRedrawBudgetMs?: number;
   log?: (message: string) => void;
 };
 
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 75_000;
+/**
+ * 同轮重画总时限。2026-11-26 诊断包 32374e3b：看板第一版已画好（118 秒），几何重驱打回重画，
+ * 重画按候选链 150 + 150 + 300 秒逐个超时，用户干等整整 10 分钟才拿到「没能生成」；
+ * 同日诊断包 d7c2e1c6 退款流程图重画同样走满 150 + 150 + 300 秒。
+ * 同轮重画手里已有能交付的上一版，只走快速通道（首选模型关思考、带上一版当底稿，
+ * 平时 5–30 秒），到点直接退回上一版，不值得等满整条候选链。
+ */
+const DEFAULT_SAME_TURN_REDRAW_BUDGET_MS = 120_000;
+/**
+ * 上一版结构图 severe 问题达到这个数时，同轮重画不走快速通道（关思考），改为开思考重画。
+ *
+ * 2026-11-26 会话 972c9313「退货流程泳道图」：首版开思考 150 秒超时、回落关思考画出 severe 16
+ * （菱形压节点、「寄回商品」放错泳道、箭头停在空白处），几何重驱的同轮重画又按快速通道关思考，
+ * 修出 severe 10，重画预算用完原样交付。关思考的模型跳过了设计规范要求的「先列每条泳道的节点
+ * 清单与流转表」，在一张整体排错的图上逐点改坐标改不好；少量问题（1–4 处）快速通道照旧够用。
+ */
+export const WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD = 5;
+/**
+ * 开思考同轮重画的总时限（含修复）：够开思考一轮（150 秒）+ 到点后关思考补一轮（约 15 秒）+ 几何修复；
+ * 到点仍退回上一版（见 handle 末尾的同轮退回）。
+ */
+const DEFAULT_THOROUGH_REDRAW_BUDGET_MS = 210_000;
 const DEFAULT_REPAIR_TIMEOUT_MS = 60_000;
+/** 总时限只剩不到这么多时不再做几何修复（关思考修复平时约 10 秒），直接交付原图。 */
+const MIN_REPAIR_TIMEOUT_MS = 5_000;
+/** 同轮重画失败、退回上一版时 replace 响应里的 model 标记（只进日志）。 */
+export const WIDGET_RENDER_PREVIOUS_DRAFT_MODEL = 'previous-draft';
 /** 修复提示里最多列几条问题，与重驱反馈（formatGeometryIssuesForModel）一致。 */
 const MAX_REPAIR_ISSUES = 8;
 /** 修改上一张图时随附的上一版代码上限，避免把超大文档整份塞进上下文。 */
@@ -143,9 +188,13 @@ const buildRenderInput = (
   '只输出一个代码块（```svg 或 ```html），不要任何解释。',
 ].join('\n\n');
 
-const severeIssuesOf = (code: string) => {
+/**
+ * severe 几何问题；带上说明书时一并核对流程图有没有漏画节点 / 连线（见 widgetBriefCoverage，
+ * 2026-11-26 会话 5c1b705d：重画版丢了两个节点、分支全部连错，几何校验只报 1 处压线）。
+ */
+const severeIssuesOf = (code: string, brief?: CanvasBriefContext) => {
   try {
-    return validateSvgGeometry(code).filter(issue => issue.severe);
+    return validateSvgAgainstBrief(code, brief).filter(issue => issue.severe);
   } catch {
     return [];
   }
@@ -167,10 +216,11 @@ const hitThinkingBudget = (error: unknown, attemptSignal: AbortSignal, userSigna
  * 不改代码、不影响返回值，校验本身出错也不能拖垮出图。数值与重驱判据同源，
  * severe 才会触发重驱（见 openclawRuntimeAdapter 的 severeOnly）。
  */
-const describeGeometry = (code: string): string => {
+const describeGeometry = (code: string, brief?: CanvasBriefContext): string => {
   try {
-    const issues = validateSvgGeometry(code);
-    return `geometry issues=${issues.length} severe=${issues.filter(issue => issue.severe).length}`;
+    const issues = validateSvgAgainstBrief(code, brief);
+    const severe = issues.filter(issue => issue.severe);
+    return `geometry issues=${issues.length} severe=${severe.length} flow=${countFlowSemanticIssues(severe)}`;
   } catch {
     return 'geometry issues=n/a';
   }
@@ -284,15 +334,23 @@ export class WidgetRenderService {
     const sessionId = session?.sessionId ?? `key:${request.sessionKey}`;
     const dissatisfiedCount = this.tracker.record(sessionId, session?.userMessageId ?? null, parsed);
     const fallback = session ? this.deps.getFallbackModel(session.sessionId) : null;
-    const chain = resolveWidgetRenderModelChain(dissatisfiedCount, fallback);
     const userMessageId = session?.userMessageId ?? null;
+    // 同一条用户消息里同标题再画一次只可能是重画（几何重驱 / 主模型自己重画），手里已有本轮
+    // 画好的上一版。
+    const sameTurnDraftAtStart = this.drafts.getSameTurn(sessionId, request.title, userMessageId);
     // 几何重驱重画时主模型常写成「修改上一张图: 否」（2026-11-25 会话 7ece4db7：重画的三张图
     // 全是 revision=false），出图模型拿不到上一版、从头重画，退款图连线从 12 根掉到 2 根。
-    // 同一条用户消息里同标题再画一次只可能是重画：照样带上上一版当底稿。
-    const sameTurnRedraw = !parsed.revision && this.drafts.getSameTurn(sessionId, request.title, userMessageId) != null;
+    // 同轮重画照样带上上一版当底稿。
+    const sameTurnRedraw = !parsed.revision && sameTurnDraftAtStart != null;
     const previousDraft = parsed.revision
       ? this.drafts.get(sessionId, request.title)
-      : sameTurnRedraw ? this.drafts.getSameTurn(sessionId, request.title, userMessageId) : null;
+      : sameTurnDraftAtStart;
+    // 同轮重画走快速通道：只用首选模型、关思考、在上一版上改（平时 5–30 秒），失败或到点就
+    // 退回上一版。2026-11-26 诊断包 d7c2e1c6：退款流程图重画按整条候选链开思考重来，
+    // flash 150 秒 + qwen 150 秒 + qwen 关思考 300 秒全部超时，用户多等 10 分钟、上一版也丢了。
+    const fastRedraw = sameTurnDraftAtStart != null;
+    const fullChain = resolveWidgetRenderModelChain(dissatisfiedCount, fallback);
+    const chain = fastRedraw ? fullChain.slice(0, 1) : fullChain;
     const previousCode = previousDraft?.code ?? null;
     // 改图时用户点名调颜色（或上一版就是用户点名的配色），出图后不再统一改色。
     const colorRequested = parsed.revision && briefRequestsColorChange(parsed.brief);
@@ -303,26 +361,63 @@ export class WidgetRenderService {
       parsed.kind === 'brief' ? parsed.brief : '',
     ].filter(Boolean).join('\n');
     const system = this.deps.getSystemPrompt(graphHint);
-    const thinking = this.deps.shouldThink?.(graphHint) ?? true;
-    const structureChart = this.deps.isStructureChart?.(graphHint) ?? false;
+    const graphNeedsThinking = this.deps.shouldThink?.(graphHint) ?? true;
+    const briefContext: CanvasBriefContext = { brief: parsed.brief, title: request.title };
+    // 上一版结构图问题太多（见 WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD），或流程本身画错了
+    // （漏画节点 / 连线、连错、判定缺分支）：同轮重画仍只用首选模型、仍带上一版，但开思考重新
+    // 排版，并放宽总时限；失败或到点照旧退回上一版。
+    // 2026-11-26 会话 5c1b705d：登录图上一版 severe 只有 2（其中连错 1 处），关思考快速重画后
+    // 丢了两个节点、分支全部连错 —— 连线拓扑错了，关思考逐点改坐标修不好。
+    // 2026-11-27 会话 b5b5f7d0：连线穿过无关节点同理（要换顶点引出、改走通道），关思考两版同一个错。
+    const previousIssues = fastRedraw && graphNeedsThinking && sameTurnDraftAtStart
+      ? severeIssuesOf(sameTurnDraftAtStart.code, briefContext)
+      : [];
+    const previousSevere = previousIssues.length;
+    const previousFlow = countFlowSemanticIssues(previousIssues);
+    const previousRouting = countConnectorRoutingIssues(previousIssues);
+    const thoroughRedraw = previousSevere >= WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD || previousFlow > 0 || previousRouting > 0;
+    const thinking = fastRedraw && !thoroughRedraw ? false : graphNeedsThinking;
     const input = buildRenderInput(request.title?.trim() ?? '', parsed.brief, previousCode);
     log(
-      `[WidgetRender] session=${sessionId} revision=${parsed.revision}${sameTurnRedraw ? ' sameTurnRedraw=true' : ''} dissatisfied=${parsed.dissatisfied} thinking=${thinking} `
+      `[WidgetRender] session=${sessionId} revision=${parsed.revision}${sameTurnRedraw ? ' sameTurnRedraw=true' : ''}${fastRedraw ? ' fastRedraw=true' : ''}${thoroughRedraw ? ` thoroughRedraw=true(previous severe ${previousSevere})${previousFlow > 0 ? ` previousFlow=${previousFlow}` : ''}${previousRouting > 0 ? ` previousRouting=${previousRouting}` : ''}` : ''} dissatisfied=${parsed.dissatisfied} thinking=${thinking} `
       + `count=${dissatisfiedCount}/${WIDGET_RENDER_PRO_THRESHOLD} chain=${chain.join(' -> ')}`,
     );
 
     const attemptTimeoutMs = this.deps.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+    // 总时限：同轮重画用 sameTurnRedrawBudgetMs（上一版问题太多、开思考重画时用
+    // thoroughRedrawBudgetMs；到点都退回上一版），其余用 renderBudgetMs（不传不限）。
+    // 每次尝试与修复的超时都截到剩余时间以内。
+    const budgetMs = thoroughRedraw
+      ? this.deps.thoroughRedrawBudgetMs ?? DEFAULT_THOROUGH_REDRAW_BUDGET_MS
+      : fastRedraw
+        ? this.deps.sameTurnRedrawBudgetMs ?? DEFAULT_SAME_TURN_REDRAW_BUDGET_MS
+        : this.deps.renderBudgetMs ?? null;
+    const deadline = budgetMs == null ? null : Date.now() + budgetMs;
+    const remainingBudgetMs = () => (deadline == null ? Infinity : deadline - Date.now());
+    let budgetExhausted = false;
     const failures: string[] = [];
     for (const modelRef of chain) {
+      if (budgetExhausted) break;
       // 同一个模型最多两轮：第一轮按 shouldThink 的判定；开思考的那一轮若把思考预算烧光
       // （输出被截断 / 超时），第二轮在同一个模型上关思考重来，而不是直接回落到慢得多的
       // 原模型（2026-11-22 实测：截断白等 166–228 秒，回落 qwen 又 200–300 秒甚至超时）。
+      // 结构图同样如此：2026-11-26 诊断包 fef1484c 后曾改成结构图换 qwen 开思考画，但诊断包
+      // d7c2e1c6 里 qwen 开思考 150 秒、关思考 300 秒全部超时，一次出图 645 秒。关思考画的连线
+      // 问题交给出图后的几何修复与流程语义校验兜底。
       let thinkingForAttempt = thinking;
       for (let pass = 0; pass < 2; pass += 1) {
         if (signal?.aborted) return { action: 'block', reason: '出图已取消。' };
-        const timeoutMs = thinkingForAttempt
-          ? Math.min(attemptTimeoutMs, this.deps.thinkingAttemptTimeoutMs ?? attemptTimeoutMs)
-          : attemptTimeoutMs;
+        const remainingMs = remainingBudgetMs();
+        if (remainingMs <= 0) {
+          budgetExhausted = true;
+          break;
+        }
+        const timeoutMs = Math.min(
+          thinkingForAttempt
+            ? Math.min(attemptTimeoutMs, this.deps.thinkingAttemptTimeoutMs ?? attemptTimeoutMs)
+            : attemptTimeoutMs,
+          remainingMs,
+        );
         const attemptSignal = AbortSignal.any([
           ...(signal ? [signal] : []),
           AbortSignal.timeout(timeoutMs),
@@ -343,6 +438,15 @@ export class WidgetRenderService {
           // 须在端点吸附之后：按吸好的端点判断竖线是否贯穿空白带。
           const rowCompact = compactWidgetFlowRows(code);
           code = rowCompact.code;
+          // 程序补上根上漏写的 data-chart（见 widgetChartKindFix）：宿主悬浮高亮 / 准线只认它，
+          // 下面的柱高、折线轴、配色修正也按它认图，所以放在所有数据图修正之前。
+          const chartKind = fixWidgetChartKind(code);
+          code = chartKind.code;
+          // 单折线图漏写 data-x / data-y 时按 x 轴标签与说明书数值补上，挤歪的类目横向重排
+          // （见 widgetLineAnnotateFix，2026-11-26 诊断包 b765184e）：补上后下面的折线轴校正才认得出，
+          // 刻度没画够、点冲出绘图区由程序直接重算，不再交给出图模型修。
+          const lineAnnotate = fixWidgetLineAnnotations(code, parsed.brief);
+          code = lineAnnotate.code;
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
@@ -372,8 +476,21 @@ export class WidgetRenderService {
           // 圆弧分段去掉 non-scaling-stroke（见 widgetArcStrokeFix），否则窗口一窄后几段消失。
           const arcStroke = fixWidgetArcStroke(code);
           code = arcStroke.code;
+          // 实心饼「stroke-width = 2r」写法外沿越出画布 / 压住图例时，程序按模型排版用的半径改写
+          // （见 widgetPieBounds，2026-11-26 诊断包 5b33a9cf 饼图上半截被裁）。
+          const pieBounds = fixWidgetPieBounds(code);
+          code = pieBounds.code;
+          // 饼图 / 环形图按说明书校正形状、按 data-pct 重算分段、避让图例，实心饼删掉中心文字
+          // （见 widgetPieShapeFix，2026-11-26 会话 c8f62cd1：要环形画成实心、间隙挤成一道楔形）。
+          // 须在 widgetPieBounds 之后：那边按模型排版用的半径把越界的实心饼缩回来。
+          const pieShape = fixWidgetPieShape(code, graphHint);
+          code = pieShape.code;
+          // 修复固定交给首选模型（flash，或连续不满后的 pro）关思考做，不跟随出图模型：
+          // 2026-11-26 诊断包 d7c2e1c6 回落到 qwen 出图后，修复也走 qwen，60 秒超时没修成。
           const repair = await this.repairSevereGeometry({
-            modelRef, system, title: request.title?.trim() ?? '', brief: parsed.brief, code, signal, log, allowSmooth,
+            modelRef: fullChain[0], system, title: request.title?.trim() ?? '', brief: parsed.brief, code, signal, log, allowSmooth,
+            briefContext,
+            remainingMs: remainingBudgetMs(),
             recolor: (repaired: string) => this.applyChartColors(colorMode, previousDraft, repaired).code,
           });
           if (repair) {
@@ -384,30 +501,43 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, bar scale fixed ${barScale.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, thinking=${thinkingForAttempt}, `
-            + `${describeGeometry(code)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, thinking=${thinkingForAttempt}, `
+            + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          // 我们自己的单次超时掐断的，写明「超时 N 秒」：原先只有 `cancelled`，主模型把它
+          // 意译成「出图服务当前不可用」（2026-11-26 诊断包 dff1fab5）。
+          const timedOut = attemptSignal.aborted && !signal?.aborted;
+          const message = timedOut
+            ? `超时（${Math.round(timeoutMs / 1000)} 秒未出图）`
+            : error instanceof Error ? error.message : String(error);
           failures.push(`${modelRef}: ${message}`);
           log(`[WidgetRender] ${modelRef} failed after ${Date.now() - startedAt}ms: ${message}`);
           if (!(thinkingForAttempt && hitThinkingBudget(error, attemptSignal, signal))) break;
-          // 结构图关思考画出来的连线常常是错的（2026-11-26 诊断包 fef1484c：登录图三版全是关
-          // 思考画的，菱形缺入边、「是」写在菱形里）。不在同模型上关思考重来，交给下一个候选
-          // 模型开着思考画；已经是最后一个候选时，才退而求其次关思考重画，总比不出图好。
-          if (structureChart && modelRef !== chain[chain.length - 1]) {
-            log(`[WidgetRender] ${modelRef} 思考预算耗尽，结构图不关思考重画，换下一个模型。`);
-            break;
-          }
           thinkingForAttempt = false;
           log(`[WidgetRender] ${modelRef} 思考预算耗尽，同模型关思考重试。`);
         }
       }
     }
+    if (budgetExhausted && budgetMs != null) {
+      failures.push(`${fastRedraw ? '同轮重画' : '出图'}总时限 ${Math.round(budgetMs / 1000)} 秒已用完（超时）`);
+    }
+    // 同一条用户消息里重画同标题的图（几何重驱 / 主模型自己重画）全部失败：退回本轮已画好的
+    // 上一版，而不是 block。2026-11-26 诊断包 dff1fab5：第一版已画好并 embed，被几何校验
+    // 打回重画，重画三个候选全超时，block 后主模型只能告诉用户「没能生成」—— 本可交付的图丢了。
+    const sameTurnDraft = signal?.aborted ? null : this.drafts.getSameTurn(sessionId, request.title, userMessageId);
+    if (sameTurnDraft) {
+      log(`[WidgetRender] same-turn redraw failed (${failures.join('；')}); falling back to the previous version (session=${sessionId}, title=${request.title ?? ''}).`);
+      return { action: 'replace', widgetCode: sameTurnDraft.code, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL };
+    }
+    const timedOut = failures.some(failure => failure.includes('超时'));
     return {
       action: 'block',
-      reason: `图表生成失败（${failures.join('；')}）。请如实告诉用户这张图暂时没能生成，不要改用文字或代码代替。`,
+      reason: `图表生成失败（${failures.join('；')}）。`
+        + (timedOut ? '这是出图模型超时，不是出图服务不可用。' : '')
+        + '请如实告诉用户这张图这次没能画出来（可建议稍后重试，或把图拆小、减少节点），'
+        + '不要说「出图服务不可用」，不要立即用同一份说明书再调用 show_widget，也不要改用文字或代码代替。',
     };
   }
 
@@ -447,10 +577,19 @@ export class WidgetRenderService {
     allowSmooth?: boolean;
     /** 修复版重新上色（与首版同一种配色方式：统一改色 / 保留用户色 / 沿用上一版）。 */
     recolor: (code: string) => string;
+    /** 本次出图总时限还剩多少毫秒（不限为 Infinity）；修复超时截到它以内，剩得太少就不修。 */
+    remainingMs?: number;
+    /** 核对漏画节点 / 连线用的说明书与标题（见 widgetBriefCoverage）。 */
+    briefContext?: CanvasBriefContext;
   }): Promise<{ code: string; snapped: number; before: number; after: number } | null> {
     if (this.deps.repairSevereGeometry === false || options.signal?.aborted) return null;
-    const before = severeIssuesOf(options.code);
+    const before = severeIssuesOf(options.code, options.briefContext);
     if (before.length === 0) return null;
+    const repairTimeoutMs = Math.min(this.deps.repairTimeoutMs ?? DEFAULT_REPAIR_TIMEOUT_MS, options.remainingMs ?? Infinity);
+    if (repairTimeoutMs < MIN_REPAIR_TIMEOUT_MS) {
+      options.log(`[WidgetRender] repair skipped: render budget nearly exhausted (${Math.max(0, Math.round(repairTimeoutMs))}ms left), 保留原图。`);
+      return null;
+    }
     const startedAt = Date.now();
     try {
       const feedback = before.slice(0, MAX_REPAIR_ISSUES).map((issue, index) => `${index + 1}. ${issue.description}`);
@@ -465,7 +604,7 @@ export class WidgetRenderService {
       );
       const signal = AbortSignal.any([
         ...(options.signal ? [options.signal] : []),
-        AbortSignal.timeout(this.deps.repairTimeoutMs ?? DEFAULT_REPAIR_TIMEOUT_MS),
+        AbortSignal.timeout(repairTimeoutMs),
       ]);
       const reply = await this.deps.generate({
         modelRef: options.modelRef, system: options.system, input, signal, thinking: false,
@@ -474,12 +613,15 @@ export class WidgetRenderService {
       if (!extracted) throw new Error('repair reply contained no svg/html code');
       const snappedResult = snapWidgetConnectors(extracted);
       const scaled = fixWidgetLineAxisScale(
-        fixWidgetDualAxisScale(fixWidgetBarScale(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code).code,
+        fixWidgetDualAxisScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code,
       ).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
-      const code = fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code;
+      const code = fixWidgetPieShape(
+        fixWidgetPieBounds(fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code).code,
+        [options.title, options.brief].filter(Boolean).join('\n'),
+      ).code;
       const snapped = snappedResult.snapped;
-      const afterIssues = severeIssuesOf(code);
+      const afterIssues = severeIssuesOf(code, options.briefContext);
       const after = afterIssues.length;
       if (after >= before.length) {
         options.log(`[WidgetRender] repair discarded in ${Date.now() - startedAt}ms: severe ${before.length}->${after}, 保留原图。`);
