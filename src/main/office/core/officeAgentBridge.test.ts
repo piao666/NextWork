@@ -1,0 +1,135 @@
+import type { BrowserWindow, IpcMainEvent } from 'electron';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+
+import type { OfficeAgentRequest, OfficeAgentResponse } from '../../../shared/office/core/officeFile';
+import { OfficeAgentBridge } from './officeAgentBridge';
+
+/**
+ * 桥接层的三条路径（2026-11-27 新增）：
+ *   1. 没有编辑器回执 → 3s 快速失败，且文案指向「换个路子」而不是「重试」；
+ *   2. 有回执但工具算不完 → 等满 timeoutMs 才失败；
+ *   3. 有回执且正常返回 → 原样透传结果。
+ * 背景：excel_read 实测连调 5 次全部等满 60s，模型白烧 5 分钟后改道自写脚本拆 OOXML。
+ */
+
+interface FakeWindow {
+  window: BrowserWindow;
+  webContents: { mainFrame: unknown; isDestroyed: () => boolean };
+  sent: OfficeAgentRequest[];
+  respond: (response: OfficeAgentResponse) => void;
+}
+
+function makeBridge(timeoutMs = 60_000): { bridge: OfficeAgentBridge; fake: FakeWindow } {
+  const sent: OfficeAgentRequest[] = [];
+  const mainFrame = {};
+  const webContents = {
+    mainFrame,
+    isDestroyed: () => false,
+    send: (_channel: string, request: OfficeAgentRequest) => { sent.push(request); },
+  };
+  const window = { webContents, isDestroyed: () => false } as unknown as BrowserWindow;
+  const bridge = new OfficeAgentBridge({
+    getWindow: () => window,
+    tools: ['excel_read', 'excel_edit'],
+    requestChannel: 'office:sheet:agent-request',
+    timeoutMs,
+    editorName: 'Excel',
+    logTag: '[SheetAgent]',
+  });
+  const respond = (response: OfficeAgentResponse): void => {
+    bridge.handleResponse(
+      { sender: webContents, senderFrame: mainFrame } as unknown as IpcMainEvent,
+      response,
+    );
+  };
+  return { bridge, fake: { window, webContents, sent, respond } };
+}
+
+describe('OfficeAgentBridge acknowledgement', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  test('fails fast when no editor acknowledges, and does not tell the agent to retry', async () => {
+    const { bridge, fake } = makeBridge();
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    expect(fake.sent).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(2_999);
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false); // 还没到 3s，不该提前失败
+
+    await vi.advanceTimersByTimeAsync(2);
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    const text = result.content[0].text;
+    expect(text).toContain('No Excel editor is handling this file');
+    expect(text).toContain('retrying will fail the same way');
+    expect(text).toContain('openpyxl');
+    expect(text).not.toContain('try again');
+    // 快速失败远早于工具超时
+    expect(text).not.toContain('60s');
+  });
+
+  test('keeps waiting for the full timeout once the editor acknowledged', async () => {
+    const { bridge, fake } = makeBridge(60_000);
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    fake.respond({ requestId: fake.sent[0].requestId, ack: true } as OfficeAgentResponse);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false); // 已接管，3s 那道闸不该触发
+
+    await vi.advanceTimersByTimeAsync(50_000);
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('did not finish within 60s');
+    expect(result.content[0].text).toContain('Do not retry the same call');
+  });
+
+  test('passes a normal result through after acknowledging', async () => {
+    const { bridge, fake } = makeBridge();
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    const { requestId } = fake.sent[0];
+    fake.respond({ requestId, ack: true } as OfficeAgentResponse);
+    await vi.advanceTimersByTimeAsync(5_000);
+    fake.respond({ requestId, result: { content: [{ type: 'text', text: '{"sheets":["总览"]}' }] } });
+
+    const result = await pending;
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toBe('{"sheets":["总览"]}');
+  });
+
+  test('a result without any acknowledgement still resolves', async () => {
+    const { bridge, fake } = makeBridge();
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    fake.respond({ requestId: fake.sent[0].requestId, result: { content: [{ type: 'text', text: 'ok' }] } });
+    const result = await pending;
+    expect(result.content[0].text).toBe('ok');
+  });
+
+  test('rejects replies from a foreign sender', async () => {
+    const { bridge, fake } = makeBridge();
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    bridge.handleResponse(
+      { sender: {}, senderFrame: {} } as unknown as IpcMainEvent,
+      { requestId: fake.sent[0].requestId, result: { content: [{ type: 'text', text: 'spoofed' }] } },
+    );
+    await vi.advanceTimersByTimeAsync(3_001);
+    const result = await pending;
+    expect(result.content[0].text).not.toContain('spoofed');
+    expect(result.isError).toBe(true);
+  });
+
+  test('cancelAll clears both timers and fails outstanding calls', async () => {
+    const { bridge } = makeBridge();
+    const pending = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    bridge.cancelAll('The editor window reloaded.');
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe('The editor window reloaded.');
+  });
+});

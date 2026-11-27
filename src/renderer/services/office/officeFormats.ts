@@ -50,6 +50,14 @@ export function installOfficeAgentBridges(): () => void {
     const bridge = officeBridge(format.spec.id);
     if (!bridge?.onAgentRequest) return () => undefined;
     return bridge.onAgentRequest(request => {
+      // 立刻回执「本编辑器已接管」（2026-11-27）。必须在 loadAgent() 之前发：
+      // 引擎是动态 import，首次加载可能数秒，主进程若收不到回执会在 3s 后
+      // 判「没人接管」而快速失败。有了回执，主进程才安心等满工具超时。
+      try {
+        bridge.respondAgent({ requestId: request.requestId, ack: true });
+      } catch (error) {
+        console.warn(`${format.agentLogTag} Could not acknowledge the tool call:`, error);
+      }
       void format.loadAgent()
         .then(handle => handle(request))
         .catch((error: unknown): OfficeAgentToolResult => {

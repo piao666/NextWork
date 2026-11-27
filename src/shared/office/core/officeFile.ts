@@ -107,7 +107,19 @@ export interface OfficeAgentToolResult {
 
 export interface OfficeAgentResponse {
   requestId: string;
-  result: OfficeAgentToolResult;
+  /** 最终结果。回执消息（ack:true）不带它，故为可选；主进程只在有 result 时结算。 */
+  result?: OfficeAgentToolResult;
+  /**
+   * 收到请求的回执（2026-11-27）。渲染端一拿到请求就立刻回一条 `{ ack: true }`（无 result），
+   * 主进程据此把「没有任何编辑器接管」与「已接管、正在处理」区分开：
+   * 前者在 ACK_TIMEOUT_MS 内快速失败并给出可执行的指引，后者才等满 timeoutMs。
+   *
+   * 背景实测：excel_read 连调 5 次全部等满 60s 超时（[SheetAgent] Tool ... timed out），
+   * 模型白烧 5 分钟后改道自写 PowerShell 拆 OOXML zip。原实现只有一个超时，
+   * 无法区分「没人接」和「在算」，错误文案还误导成「文件可能太大或仍在打开，请重试」。
+   * 旧渲染端不发 ack 时主进程按老行为等满超时，保持向后兼容。
+   */
+  ack?: boolean;
 }
 
 /** Everything the renderer reaches of one format: its files, exit protection and agent calls. */
