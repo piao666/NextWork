@@ -31,6 +31,13 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'local-tools': { zh: '本地工具', en: 'Local Tools' },
   'music-search': { zh: '音乐搜索', en: 'Music Search' },
   'nextclaw': { zh: '企业人员与账单', en: 'Enterprise Users & Billing' },
+  // 2026-11-26 P4 新增 office-routing 门面；visualization-guide 为既有漏登记，一并补上。
+  'office-routing': { zh: 'Office 编排', en: 'Office Routing' },
+  // office-base 是 docx/pptx/xlsx/pdf 共用的 OOXML 校验底座，不是面向用户的技能。
+  // 必须在 skills.config.json 登记，才会被物化进 userData/SKILLs，上层技能引用
+  // $SKILLS_ROOT/office-base/* 才不落空（enabled 取 true 的原因见 skills.config.json
+  // 与 skillManager.ts 的 !enabled && !targetExists 跳过规则）。
+  'office-base': { zh: 'Office 底座', en: 'Office Base' },
   'pdf': { zh: 'PDF 处理', en: 'PDF Toolkit' },
   'playwright': { zh: 'Playwright 自动化', en: 'Playwright' },
   'pptx': { zh: 'PPT 制作', en: 'PowerPoint Slides' },
@@ -46,6 +53,7 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'stock-explorer': { zh: '行情浏览', en: 'Stock Explorer' },
   'technology-search': { zh: '科技行业搜索', en: 'Technology Search' },
   'tianwen-kb': { zh: '知识库检索', en: 'Knowledge Base Search' },
+  'visualization-guide': { zh: '可视化指南', en: 'Visualization Guide' },
   'weather': { zh: '天气查询', en: 'Weather' },
   'web-search': { zh: '联网搜索', en: 'Web Search' },
   'xlsx': { zh: '表格处理', en: 'Excel Spreadsheets' },

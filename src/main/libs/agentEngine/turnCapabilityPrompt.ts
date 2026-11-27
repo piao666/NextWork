@@ -58,7 +58,9 @@ type TurnCapabilityPromptInput = {
   skillOverrideNotice?: SkillOverrideNotice;
 };
 
-const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx']);
+// 2026-11-26：补 `pdf`（D7/P6 —— pdf 技能被显式选中时也要注入 Office 纪律段）；
+// 加 `office-routing`（P4 —— Word 文档的 L2 编排门面，被路由选中时同样要进 office 段）。
+const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx', 'pdf', 'office-routing']);
 const WEATHER_SKILL_ID = 'weather';
 const WEB_SEARCH_SKILL_IDS = new Set(['web-search', 'technology-search']);
 const SKILL_CREATION_SKILL_IDS = new Set(['skill-creator', 'skill-workshop']);
@@ -102,8 +104,11 @@ const hasAnySkill = (skillIds: string[], candidates: Set<string>): boolean => (
   skillIds.some(skillId => candidates.has(skillId.trim().toLowerCase()))
 );
 
-const OFFICE_ACTION_PATTERN = /(?:\.docx\b|\.xlsx\b|\.pptx\b|(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改|分析|读取|处理).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿)|(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿).{0,16}(?:文件|创建|生成|制作|编辑|修改|转换|导出|分析|读取|处理)|(?:create|generate|make|edit|modify|convert|export|analy[sz]e|read|process).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file))/i;
-const OFFICE_OUTPUT_PATTERN = /(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx)|(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx).{0,16}(?:创建|生成|制作|编辑|修改|转换|导出)|(?:create|generate|make|edit|modify|convert|export).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file)/i;
+// 2026-11-26（P1-5）：补 `.pdf` 与 `PDF` 词元 —— 未显式选技能时「把这份 PDF 总结一下」
+// 「帮我分析这个 report.pdf」也要进 Office 段。ACTION 里「总结」属于读取，一并补进两端
+// 动作表（PDF 在名词位、动作位两种语序都覆盖）；OUTPUT 只补产出语义（导出/转换/生成）。
+const OFFICE_ACTION_PATTERN = /(?:\.docx\b|\.xlsx\b|\.pptx\b|\.pdf\b|(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改|分析|读取|处理|总结).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿|PDF)|(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿|PDF).{0,16}(?:文件|创建|生成|制作|编辑|修改|转换|导出|分析|读取|处理|总结)|(?:create|generate|make|edit|modify|convert|export|analy[sz]e|read|process|summarize|summarise).{0,24}(?:\.docx|\.xlsx|\.pptx|\.pdf|word document|excel workbook|powerpoint|office file|pdf document|pdf))/i;
+const OFFICE_OUTPUT_PATTERN = /(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx|\.pdf|PDF)|(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx|\.pdf|PDF).{0,16}(?:创建|生成|制作|编辑|修改|转换|导出)|(?:create|generate|make|edit|modify|convert|export).{0,24}(?:\.docx|\.xlsx|\.pptx|\.pdf|word document|excel workbook|powerpoint|office file|pdf document|pdf)/i;
 const WEATHER_QUERY_PATTERN = /(?:(?:今天|今日|明天|本周|当前|实时).{0,16}(?:天气|气温|温度|降雨|下雨|下雪)|(?:天气|气温|温度|降雨|下雨|下雪).{0,16}(?:怎么样|如何|多少|几度|情况|预报|实时|今天|今日|明天|当前)|(?:查|查询|看看|告诉我).{0,12}(?:天气|气温|温度|降雨|下雨|下雪)|(?:today(?:'s)?|tomorrow(?:'s)?|current).{0,20}(?:weather|temperature|forecast|rain|snow)|(?:weather|temperature|forecast|rain|snow).{0,20}(?:today|tomorrow|now|current|like|how|what))/i;
 const WEB_SEARCH_DIRECT_TERMS = ['搜索', '搜一下', '查找', '查一下', '查询', '检索', '联网', '网上找', 'search the web', 'web search', 'look up', 'find online'];
 const WEB_SEARCH_RECENCY_TERMS = ['最新', '最近', '近期', '近来', '这几天', '过去几天', '过去一周', '今天', '今日', '今年', '本年', '本年度', '本周', '当前', '实时', 'latest', 'today', 'this year', 'current', 'live'];
@@ -194,7 +199,8 @@ export function resolveTurnSkillIds(input: TurnCapabilityPromptInput): string[] 
 const OFFICE_PROMPT = [
   '## Office 文件',
   '',
-  '创建、编辑或分析 `.docx`、`.xlsx` 或 `.pptx` 文件时，先按技能发现规则查找并读取对应的 `docx`、`xlsx` 或 `pptx` Skill，再遵循 Skill 流程执行。',
+  '创建、编辑或分析 `.docx`、`.xlsx`、`.pptx` 或 `.pdf` 文件时，先按技能发现规则查找并读取对应的 `docx`、`xlsx`、`pptx` 或 `pdf` Skill，再遵循 Skill 流程执行。',
+  '要新建或重排一份 Word 文档（写合同、公文、标书、报告、方案，或把已有素材做成 docx）时，先读 `office-routing` Skill：它决定走生成族（S1 创作 → S2 排版 → S3 转换）还是编辑族（解包改 XML），并指定用哪套版式签名。不要跳过它自行写脚本排版。',
   '不得跳过已有 Office Skill 而直接自行编写 Python 或其他通用脚本；只有目标 Skill 明确要求脚本或目录中没有匹配技能时才能采用通用实现。',
   '不得使用纯文本写入能力直接伪造 Office 文件，也不得通过将 Markdown、HTML、JSON 或其他纯文本内容改名为 Office 扩展名来冒充有效文件。',
   '只有在实际生成或修改了有效的 Office 文件后，才能确认完成；交付前应验证文件格式有效。',

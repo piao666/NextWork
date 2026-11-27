@@ -35,6 +35,15 @@ export const isArkApiKeyAvailableForEngine = (): boolean => Boolean(
 );
 
 /**
+ * 内部共享底座技能：物化到 userData（上层技能按 $SKILLS_ROOT 相对引用它的脚本），
+ * 但不是用户技能、也不该被模型自主路由选中 —— 它的 SKILL.md 自述「不直接面向用户，
+ * 用户不应单独触发」。与媒体技能的「本机跑不通才隐藏」不同，这类技能**无条件**从
+ * 模型可见面（INDEX.md 目录 / 引擎技能清单）拿掉；上层 docx/pptx/xlsx/pdf 技能
+ * 仍可按路径直接调用它的脚本，不受影响。
+ */
+const INTERNAL_BASE_SKILL_IDS = new Set(['office-base']);
+
+/**
  * 该技能是否应当从「模型可见面」里拿掉。
  *
  * @param arkApiKeyAvailable 由 `isArkApiKeyAvailableForEngine()` 预先算好传进来：
@@ -43,4 +52,5 @@ export const isArkApiKeyAvailableForEngine = (): boolean => Boolean(
 export const isSkillHiddenFromModel = (
   skillKey: string,
   arkApiKeyAvailable: boolean,
-): boolean => !arkApiKeyAvailable && isArkDependentMediaGenerationSkillId(skillKey);
+): boolean => INTERNAL_BASE_SKILL_IDS.has(skillKey)
+  || (!arkApiKeyAvailable && isArkDependentMediaGenerationSkillId(skillKey));

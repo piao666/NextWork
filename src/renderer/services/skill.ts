@@ -127,6 +127,12 @@ const HIDDEN_C_SKILL_IDS = new Set([
   // 已安装列表里却看不到 —— 两边口径不一致。拍板：市场卡片一并隐藏，id + openpods
   // 名字关键词双路匹配（市场条目 name 就叫 openpods，描述里的「有道」不参与判定）。
   'openpods-personal-api',
+  // 2026-11-26 office-base 是 OOXML 共享底座（validate/normalize/content_assert/s3），
+  // 必须物化到 userData 供上层技能按 $SKILLS_ROOT 引用，但不是用户技能：
+  // skills.config.json 里 enabled:true 只为保证物化（enabled:false 会被物化 allowlist
+  // 跳过），UI 各展示面（技能中心/弹层/数字员工配置/进化工坊）在此统一隐藏。
+  // 模型可见面另由 mediaSkillVisibility.ts 的 INTERNAL_BASE_SKILL_IDS 收口。
+  'office-base',
 ]);
 const HIDDEN_C_SKILL_NAME_KEYWORDS = [
   // youdao 全系列：中英文名、拼音、id 里带 youdao 的都算（如 Youdao Note、有道词典、友道）

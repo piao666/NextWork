@@ -3219,7 +3219,12 @@ export class SkillManager {
 
   buildAutoRoutingPrompt(): string | null {
     const skills = this.listSkills();
-    const enabled = skills.filter(skill => skill.enabled && skill.prompt && !skill.id.startsWith(DISTILLED_SKILL_PREFIX));
+    // 内部底座技能（office-base）物化但不进自动路由候选池：它不是用户技能，
+    // 模型不应被它的 description 招揽去单独触发。判据与 INDEX.md/引擎清单同源
+    // （mediaSkillVisibility.ts），这里传 true 是因为底座隐藏与 ARK key 无关。
+    const enabled = skills.filter(skill => skill.enabled && skill.prompt
+      && !skill.id.startsWith(DISTILLED_SKILL_PREFIX)
+      && !isSkillHiddenFromModel(skill.skillKey, true));
     if (enabled.length === 0) return null;
 
     const skillEntries = enabled

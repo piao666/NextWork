@@ -69,6 +69,33 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt })).toContain(TurnCapability.FileDelivery);
   });
 
+  test('routes PDF mentions to the office capability without an explicit skill selection', () => {
+    // 2026-11-26 P1-5：OFFICE_SKILL_IDS 已含 pdf，但未显式选技能时 PDF 专名不触发 Office 段。
+    // 「总结 / 读取 / 分析 PDF」是读取不是产出：进 ACTION，不该顺带要求 FileDelivery。
+    expect(resolveTurnCapabilities({ prompt: '把这份 PDF 总结一下' })).toEqual([
+      TurnCapability.Office,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我分析这个 report.pdf' })).toEqual([
+      TurnCapability.Office,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '读取合同.pdf 并提取条款' })).toEqual([
+      TurnCapability.Office,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: 'summarize this report.pdf' })).toEqual([
+      TurnCapability.Office,
+    ]);
+    // 「导出为 PDF」是产出：Office + 文件交付两条都要。
+    expect(resolveTurnCapabilities({ prompt: '导出为 PDF' })).toEqual([
+      TurnCapability.Office,
+      TurnCapability.FileDelivery,
+    ]);
+    // 对照：不含 Office 词元的普通请求不得被误伤。
+    expect(resolveTurnCapabilities({ prompt: '今天天气如何' })).toEqual([
+      TurnCapability.Weather,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '总结一下这次会议' })).toEqual([]);
+  });
+
   test('separates search discovery from browser interaction', () => {
     expect(resolveTurnCapabilities({ prompt: '搜索今天的 AI 新闻' })).toEqual([
       TurnCapability.WebSearch,
