@@ -2675,23 +2675,18 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     expect(blocked).not.toHaveBeenCalled();
   });
 
-  // [2026-11-24 治本] 恢复前预检：原模型已不在引擎 allowlist（模型下架/渠道清退）
-  // → 不恢复、任务留在 Auto、台账打标 + 「请重新选模型」钩子只响一次。此前行为
-  // 是「切 Auto → 成功 → 恢复 → 秒拒 ×N → 再切 Auto」无限循环（现场 15 分钟
-  // 转 4 圈）。再成功一次不重复提示（标记去重）。
-  // [2026-11-26] 兜底介入的目录预检（口径：以后端 modellist 为准）：任务钉的模型
-  // **确定不在服务端目录**时,Auto 兜底机制整体不介入——不切 Auto(切了只会带来
-  // 长文案 + Auto 轮成功与任务失败并存的三重矛盾)、也不走六连败自动关闭(连败
-  // 原因是模型下架,不是「换模型也救不了」)。现场 2026-11-26 17:51-17:55:介入
-  // → Auto 轮「成功」→「已完成·4s」+「任务执行失败」+ success icon 并存。
-  test('目录预检：3 连败但模型不在服务端目录 → 不切 Auto、不写台账、钩子不响', async () => {
+  // [2026-11-27 用户拍板终态口径] 兜底链整体照走:3 次报错换模型、6 次自动关闭
+  // ——模型不可用不是例外,连败照常攒,第 4 个周期起切 Auto 用可用模型跑(跑成
+  // 就是干净的成功,Auto 阶段不落任何模型不可用提示)。1126 曾试过「模型不在
+  // 目录 → 兜底整体不介入」,当天被用户推翻(「第四次应该换模型、第六次应该关,
+  // 哪来的七次?」)——下面三条是防回潮的钉子:isServerCatalogModelAvailable
+  // 判 false 也**不得**绕过兜底链。
+  test('兜底链照走：3 连败且模型不在服务端目录 → 照常切 Auto', async () => {
     const job = makeFallbackJob();
     const engaged = vi.fn();
-    const exhausted = vi.fn();
-    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+    const { service, db, setJob } = makeFallbackHarness({
       job,
       onAutoFallbackEngaged: engaged,
-      onAutoFallbackExhausted: exhausted,
     });
 
     vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
@@ -2700,18 +2695,16 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
       setJob({ ...job, state: failureState(3, 2) } as typeof job);
       service.notifyGatewayReady();
-      // 给 poll 侧的 fire-and-forget 动作留时间,然后确认什么都没发生。
-      await new Promise(resolve => setTimeout(resolve, 300));
 
-      expect(cronUpdatePatches).toHaveLength(0);
-      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
-      expect(engaged).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(engaged).toHaveBeenCalledTimes(1));
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull();
     } finally {
       vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+      service.stopPolling();
     }
   });
 
-  test('目录预检：6 连败但模型不在服务端目录 → 不六连败自动关闭', async () => {
+  test('兜底链照走：6 连败且模型不在服务端目录 → 照常六连败自动关闭', async () => {
     const job = makeFallbackJob();
     const exhausted = vi.fn();
     const { service, cronUpdatePatches, setJob } = makeFallbackHarness({
@@ -2725,19 +2718,20 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
       setJob({ ...job, state: failureState(6, 2) } as typeof job);
       service.notifyGatewayReady();
-      await new Promise(resolve => setTimeout(resolve, 300));
 
-      expect(cronUpdatePatches).toHaveLength(0);
-      expect(exhausted).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(exhausted).toHaveBeenCalledTimes(1));
+      // 关开关的 patch 落了（enabled: false）。
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true);
     } finally {
       vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
+      service.stopPolling();
     }
   });
 
-  test('目录预检：手动入口 3 连败且模型不在目录 → 不先切 Auto（runJob 抛「模型不可用」）', async () => {
+  test('兜底链照走：手动入口 3 连败且模型不在目录 → 先切 Auto 再发 cron.run（预检放行）', async () => {
     const job = makeFallbackJob();
     const engaged = vi.fn();
-    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+    const { service, db, request, setJob } = makeFallbackHarness({
       job,
       onAutoFallbackEngaged: engaged,
     });
@@ -2745,17 +2739,89 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     vi.mocked(isServerCatalogModelAvailable).mockReturnValue(false);
     try {
       setJob({ ...job, state: failureState(3, 2) } as typeof job);
-      await expect(service.runJob('job-af1')).rejects.toThrow('当前任务模型已不可用');
+      // engage 落地（payload.model 清空）后，runJob 预检读到的是「未钉模型」
+      // → 放行，cron.run 照发。
+      await service.runJob('job-af1');
 
-      expect(cronUpdatePatches).toHaveLength(0);
-      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
-      expect(engaged).not.toHaveBeenCalled();
+      expect(request.mock.calls.map(call => call[0] as string)).toContain('cron.run');
+      expect(engaged).toHaveBeenCalledTimes(1);
+      expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull();
     } finally {
       vi.mocked(isServerCatalogModelAvailable).mockReturnValue(null);
     }
   });
 
-  test('恢复受阻：预检判 false → 写回钉模型、清台账、钩子一次；任务回「失败+报错」正轨', async () => {
+  // [2026-11-27] 引擎重启打断的轮 → 等引擎就绪自动重跑（用户拍板「等引擎启动完
+  // 了再执行，不要卡在报错」）。现场 09:45：登出触发引擎硬重启（40s 冷启动），
+  // cron 轮恰在窗口里起飞被 startup repair 判死「job interrupted by gateway
+  // restart」——此前没有任何 auto-retry 钩子认领，轮躺平 error、连败计数还被
+  // 污染。重跑走 runJob（内部 ensureGatewayReady 等 ready；任务已切 Auto 照
+  // Auto 跑；钉的模型已下架则被预检拦下，红字早落过）。
+  test('引擎重启打断：失败跳变 → 10s 后自动重跑（runJob 发出 cron.run）', async () => {
+    vi.useFakeTimers();
+    try {
+      const job = makeFallbackJob();
+      const { service, request, setJob } = makeFallbackHarness({ job });
+
+      service.startPolling();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+
+      setJob({
+        ...job,
+        state: {
+          ...failureState(1, 2),
+          lastError: 'cron: job interrupted by gateway restart',
+        },
+      } as typeof job);
+      service.notifyGatewayReady();
+      // 状态跳变被 poll 观察到 → 登记重跑（10s 延迟）。
+      await vi.advanceTimersByTimeAsync(1_000);
+      const callsBeforeRerun = request.mock.calls.filter(c => c[0] === 'cron.run').length;
+      expect(callsBeforeRerun).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const runCalls = request.mock.calls.filter(c => c[0] === 'cron.run');
+      expect(runCalls.length).toBeGreaterThanOrEqual(1);
+      service.stopPolling();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('引擎重启打断：重跑上限 2 次，第三次同失败不再重跑', async () => {
+    vi.useFakeTimers();
+    try {
+      const job = makeFallbackJob();
+      const { service, request, setJob } = makeFallbackHarness({ job });
+
+      service.startPolling();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+
+      // 三轮「interrupted」失败跳变（模拟引擎反复重启打断重跑）。
+      for (let round = 1; round <= 3; round += 1) {
+        setJob({
+          ...job,
+          state: {
+            ...failureState(round, round),
+            lastError: 'cron: job interrupted by gateway restart',
+          },
+        } as typeof job);
+        service.notifyGatewayReady();
+        await vi.advanceTimersByTimeAsync(12_000);
+      }
+
+      const runCalls = request.mock.calls.filter(c => c[0] === 'cron.run');
+      // 上限 2：第三轮登记被 attempts 闸挡下。
+      expect(runCalls).toHaveLength(2);
+      service.stopPolling();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('恢复受阻：预检判 false → 不写回、不落任何提示，留在 Auto 静默跑', async () => {
     const job = makeFallbackJob();
     const restoreBlocked = vi.fn();
     const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
@@ -2773,38 +2839,27 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
       expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull(),
     );
     const patchesAfterEngage = cronUpdatePatches.length;
-    // Auto 轮跑成，但原模型已下架 → 写回钉模型（不再留在 Auto 继续跑）。
+    // Auto 轮跑成，但原模型已下架 → 静默留在 Auto：不写回、不落任何提示条
+    //（1127 口径：Auto 阶段的成功是干净的成功，「模型不可用」提示与成功并存
+    // 正是 1126 现场的病灶）。
     setJob({
       ...job,
       payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
       state: successState(3),
     } as typeof job);
     service.notifyGatewayReady();
-    await vi.waitFor(() => expect(restoreBlocked).toHaveBeenCalledTimes(1));
-    expect(restoreBlocked).toHaveBeenCalledWith({
-      jobId: 'job-af1',
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(restoreBlocked).not.toHaveBeenCalled();
+    expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
+      (patch.payload as { model?: string | null } | undefined)?.model
+      === 'lobsterai-server/qwen3.6-plus',
+    )).toBe(false);
+    // 台账保留且已打标（Auto 阶段继续，防重）。
+    expect(readAutoFallbackLedger(db, 'job-af1')).toMatchObject({
       originalModel: 'lobsterai-server/qwen3.6-plus',
+      restoreBlockedNotifiedAtMs: expect.any(Number),
     });
-    // [2026-11-26 用户拍板] 原模型写回 payload —— 下一轮起跑被目录闸拒，
-    // 任务停在「失败 + 一条红字」，不再执行成「成功」。
-    await vi.waitFor(() =>
-      expect(cronUpdatePatches.slice(patchesAfterEngage).some(patch =>
-        (patch.payload as { model?: string | null } | undefined)?.model
-        === 'lobsterai-server/qwen3.6-plus',
-      )).toBe(true),
-    );
-    // 台账已清（写回成功 = Auto 阶段结束，显示/恢复都以 payload.model 为准）。
-    await vi.waitFor(() =>
-      expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull(),
-    );
-    // 再成功一轮 → 台账已空，restore 不触发，钩子仍只响一次。
-    setJob({
-      ...job,
-      state: successState(4),
-    } as typeof job);
-    service.notifyGatewayReady();
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(restoreBlocked).toHaveBeenCalledTimes(1);
     service.stopPolling();
   });
 
