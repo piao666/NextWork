@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'crypto';
 import { app, BrowserWindow, net } from 'electron';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 
 import {
@@ -19,6 +18,7 @@ import {
   CoworkSystemMessageKind,
 } from '../../../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
+import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import {
   type OpenClawSessionPatch,
   OpenClawSessionReasoningLevel,
@@ -137,12 +137,12 @@ import { readSkillMarkdownWithKeys } from '../../skills/skillSeal';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { copyCanvasDocumentHtmlOnDisk } from '../canvasDocumentFetcher';
-import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import {
   isServerCatalogModelAvailable,
   registerServerCatalogChangeHandler,
   serverCatalogModelBareId,
 } from '../claudeSettings';
+import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
   extractAskUserCallFromAssistantText,
@@ -190,7 +190,6 @@ import {
   stripTrailingSilentReplyTail,
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
-import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
 import {
   resolveOpenClawThinkingLevelForModel,
@@ -323,6 +322,8 @@ import {
   type IntentDimension,
   resolveDimensionForClassification,
 } from './intentModelRouting';
+import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
+import { setNativeTraceDir } from './layaNativeTrace';
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
@@ -333,9 +334,14 @@ import {
   settleShadowRaceTrace,
   shouldAttachHistoryForCoref,
 } from './layaTierChain';
-import { isLayaActiveArm, selectActiveSkillAfterShortlist } from './layaActiveRouter';
-import { setNativeTraceDir } from './layaNativeTrace';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
+import {
+  arbitrateNamedVsRoutedSkill,
+  matchNamedSkillFromPrompt,
+  type NamedSkillCandidate,
+  type NamedSkillMatch,
+  type SkillOverrideNotice,
+} from './namedSkillArbiter';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
   applyLocalTimestampsToEntries,
@@ -403,13 +409,6 @@ import {
   summarizeCurrentTurnThinkingHistoryForDiagnostics,
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
-import {
-  arbitrateNamedVsRoutedSkill,
-  type NamedSkillCandidate,
-  matchNamedSkillFromPrompt,
-  type NamedSkillMatch,
-  type SkillOverrideNotice,
-} from './namedSkillArbiter';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
 import {
   routeTurnSkill,
@@ -25973,6 +25972,10 @@ this.logAssistantModelLabel(
 
   listSubagentRunsByAgent(agentId: string, limit: number, offset: number) {
     return this.subagentTracker.listSubagentRunsByAgent(agentId, limit, offset);
+  }
+
+  listRunningSubagentParentSessionIds(): string[] {
+    return this.subagentTracker.listRunningSubagentParentSessionIds();
   }
 
   async getSubTaskHistory(

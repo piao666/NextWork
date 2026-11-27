@@ -1483,6 +1483,11 @@ interface IElectronAPI {
       hasMore?: boolean;
       error?: string;
     }>;
+    listRunningSubagentParentSessionIds: () => Promise<{
+      success: boolean;
+      parentSessionIds?: string[];
+      error?: string;
+    }>;
     deleteSubagentSession: (options: {
       parentSessionId: string;
       runId: string;

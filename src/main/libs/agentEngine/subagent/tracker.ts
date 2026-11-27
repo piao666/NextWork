@@ -626,6 +626,34 @@ export class SubagentTracker {
   }
 
   /**
+   * Returns every parent session that still owns an active subagent run.
+   * This powers list-level activity indicators without issuing one IPC request
+   * per visible parent session.
+   */
+  listRunningSubagentParentSessionIds(): string[] {
+    const parentSessionIds = new Set<string>();
+    let shouldReconcile = false;
+
+    for (const run of this.store.listSubagentRunsByStatuses(['running'])) {
+      const memoryStatus = this.subagentStatus.get(run.id);
+      if (!memoryStatus && !this.pendingSpawnInfo.has(run.id)) {
+        const endedAt = this.resolveStaleEndedAt(run.id);
+        this.store.updateSubagentRunStatus(run.id, 'error', endedAt);
+        shouldReconcile = true;
+        continue;
+      }
+      if ((memoryStatus ?? run.status) === 'running' && run.parentSessionId.trim()) {
+        parentSessionIds.add(run.parentSessionId);
+      }
+    }
+
+    if (shouldReconcile) {
+      void this.reconcileRunningRunsWithEngine();
+    }
+    return Array.from(parentSessionIds);
+  }
+
+  /**
    * Fetch conversation history for a subagent session.
    * Tries local cache first, then falls back to gateway RPC.
    * Note: runId parameter is the unique run identifier (toolCallId stored as DB id).
