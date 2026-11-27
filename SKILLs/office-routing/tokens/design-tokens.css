@@ -1,0 +1,130 @@
+/* ============================================================================
+ * office-routing / design-tokens.css —— 中文文档版式基线（自研）
+ *
+ * 定位：这是 S2 排版阶段的**唯一取值来源**。signature.json 只描述"用哪套基线"，
+ * 具体数值全部来自本文件，改版式只改这里，不改 SKILL.md、不改 signature。
+ *
+ * ⚠️ 引擎硬约束（务必先读）
+ *   S3 转换引擎 @turbodocx/html-to-docx 走的是「HTML 子集 → WordprocessingML
+ *   直接映射」，不是浏览器渲染。它**不认识 CSS 变量**（`var(--x)` 会被丢弃），
+ *   也不认识 `rem` / `em` / `calc()`。
+ *   因此：本文件里的自定义属性是**给模型看的取值表**，S2 生成 layout.html 时
+ *   必须把变量**展开成字面量**（字号写 pt、行距写 pt 或倍数、长度写 mm/pt）。
+ *   落地到 layout.html 的 CSS 只允许出现引擎支持的属性：
+ *     text-align / font-size / font-weight / color / background-color /
+ *     text-decoration / line-height / margin（段落级）/ width / height
+ *
+ * 命名：数值单位统一为 pt（字号、行距、段距）与 mm（页面几何）。
+ *       twips 只出现在 signature.json 的导出字段里（S3 用），S2 不用。
+ * ==========================================================================*/
+
+:root {
+  /* ── 1. 页面几何（A4，未在 signature 覆盖时的兜底） ───────────────────── */
+  /* 与 office-base/s3/convert.mjs 的固定默认值保持一致，避免两处漂移 */
+  --page-width-mm: 210;
+  --page-height-mm: 297;
+  --margin-top-mm: 25.4;      /* 2.54cm */
+  --margin-bottom-mm: 25.4;
+  --margin-left-mm: 31.7;     /* 3.17cm */
+  --margin-right-mm: 31.7;
+
+  /* ── 2. 字号阶梯（中文文档常规档位，pt） ───────────────────────────────── */
+  /* 中文字号与磅值对照：初号42 小初36 一号26 小一24 二号22 小二18 三号16
+     小三15 四号14 小四12 五号10.5 小五9 */
+  --font-size-chu: 42pt;        /* 初号 */
+  --font-size-xiao-chu: 36pt;   /* 小初 */
+  --font-size-yi: 26pt;         /* 一号 */
+  --font-size-xiao-yi: 24pt;    /* 小一 */
+  --font-size-er: 22pt;         /* 二号 */
+  --font-size-xiao-er: 18pt;    /* 小二 */
+  --font-size-san: 16pt;        /* 三号 —— 公文正文 */
+  --font-size-xiao-san: 15pt;   /* 小三 —— 常用章标题 */
+  --font-size-si: 14pt;         /* 四号 —— 公文页码 */
+  --font-size-xiao-si: 12pt;    /* 小四 —— 通用文档正文 */
+  --font-size-wu: 10.5pt;       /* 五号 —— 表格内文字 */
+  --font-size-xiao-wu: 9pt;     /* 小五 —— 图注、脚注 */
+
+  /* ── 3. 字体（中文办公三件套，客户机上都有） ───────────────────────────── */
+  /* 引擎只认 --font 传的正文字体（写进 w:ascii + theme）；标题字体由引擎的
+     heading 配置固定为黑体。layout.html 里写 font-family 对中文无效，
+     所以这里的字体名是"给 convert.mjs --font 用的"，不是给 CSS 用的。 */
+  --font-body: 宋体;            /* 通用文档、合同正文 */
+  --font-heading: 黑体;         /* 各级标题 */
+  --font-body-gongwen: 仿宋_GB2312;  /* 公文正文（国标指定） */
+  --font-h1-gongwen: 黑体;      /* 公文一级标题 */
+  --font-h2-gongwen: 楷体_GB2312;    /* 公文二级标题 */
+  --font-cover: 方正小标宋简体;  /* 公文红头/标题（缺失时回退宋体加粗） */
+
+  /* ── 4. 行距 ──────────────────────────────────────────────────────────── */
+  /* 引擎 line-height 支持倍数写法（1.5 / 2.0），也认 pt 固定值。
+     中文正文经验值：
+       小四(12pt) + 1.5 倍  ≈ 27pt   —— 通用文档/合同，阅读舒适
+       三号(16pt) + 固定 29pt        —— 公文国标（22 行 × 29pt = 638pt ≈ 225mm）
+       五号(10.5pt) + 1.15 倍 ≈ 18pt —— 表格内，避免行太高 */
+  --line-height-normal: 1.5;
+  --line-height-tight: 1.15;
+  --line-height-gongwen: 29pt;
+
+  /* ── 5. 段落间距 ──────────────────────────────────────────────────────── */
+  /* 中文文档的首行缩进是 2 个字（不是 2em —— 引擎不认 em，要写 pt 倍数） */
+  --text-indent-2char-xiaosi: 24pt;   /* 小四 12pt × 2 */
+  --text-indent-2char-san: 32pt;      /* 三号 16pt × 2 */
+  --para-space-before: 0pt;
+  --para-space-after: 0pt;            /* 正文段间不留空，靠行距撑开 */
+  --heading-space-before: 12pt;       /* 标题前留白 */
+  --heading-space-after: 6pt;
+
+  /* ── 6. 标题阶梯 ──────────────────────────────────────────────────────── */
+  --h1-size: 16pt;      /* 与 convert.mjs heading1 fontSize 32 half-pt 对应 */
+  --h2-size: 14pt;
+  --h3-size: 13pt;
+  --h1-weight: bold;
+  --h2-weight: bold;
+  --h3-weight: bold;
+
+  /* ── 7. 表格基线 ──────────────────────────────────────────────────────── */
+  /* 引擎固定 0.5pt 黑色实线（borderOptions.size=4），行不跨页（cantSplit）。
+     这里只管字号、内边距语义与对齐。 */
+  --table-font-size: 10.5pt;    /* 五号 */
+  --table-header-weight: bold;
+  --table-header-bg: #f2f2f2;   /* 浅灰表头，避免纯白难辨 */
+  --table-cell-padding: 3pt 6pt;
+  --table-align: center;        /* 单元格默认居中；文本列左对齐时单独覆盖 */
+
+  /* ── 8. 页码 ──────────────────────────────────────────────────────────── */
+  /* 页码必须走 office-base/s3 的 {PAGE} / {TOTAL_PAGES} 占位符（页脚 HTML 内），
+     否则 Word 里是死数字。通用文档用「第 X 页 / 共 Y 页」，公文用「— X —」。 */
+  --page-number-size: 9pt;          /* 通用文档小五 */
+  --page-number-size-gongwen: 14pt; /* 公文四号 */
+  --page-number-format-normal: 第 {PAGE} 页 / 共 {TOTAL_PAGES} 页;
+  --page-number-format-gongwen: — {PAGE} —;
+
+  /* ── 9. 强调色（仅用于表格表头和需要区分的行，正文保持纯黑） ──────────── */
+  /* 中文正式文档不用彩色正文；只有内部分析类文档可以用浅色表头。 */
+  --color-text: #000000;
+  --color-muted: #595959;
+  --color-rule: #000000;       /* 分隔线，实线 */
+}
+
+/* ============================================================================
+ * 展开后的可直接使用值（S2 复制粘贴用；模型也可以直接读这一段）
+ *
+ * 通用文档（general-doc）
+ *   正文    font-size: 12pt;  line-height: 1.5;  text-indent: 24pt
+ *   一级标题 font-size: 16pt;  font-weight: bold;  margin: 12pt 0 6pt 0
+ *   二级标题 font-size: 14pt;  font-weight: bold;  margin: 12pt 0 6pt 0
+ *   三级标题 font-size: 13pt;  font-weight: bold;  margin: 6pt 0 6pt 0
+ *   表格    font-size: 10.5pt;  表头 background-color: #f2f2f2
+ *   页脚    font-size: 9pt;  第 {PAGE} 页 / 共 {TOTAL_PAGES} 页
+ *
+ * 合同（contract）—— 在通用文档基础上加
+ *   条款标题  font-size: 12pt;  font-weight: bold;  text-indent: 0（顶格）
+ *   签署栏    两列等宽表格，无边框或仅顶线；单元格左对齐
+ *
+ * 公文（gongwen）—— GB/T 9704 严格版，见 signatures/gongwen.json
+ *   正文    font-size: 16pt;  line-height: 29pt;  text-indent: 32pt
+ *   一级标题 font-size: 16pt;  font-weight: bold（黑体）
+ *   二级标题 font-size: 16pt;  font-weight: normal（楷体，靠字体区分层级）
+ *   页脚    font-size: 14pt;  — {PAGE} —
+ *
+ * ==========================================================================*/

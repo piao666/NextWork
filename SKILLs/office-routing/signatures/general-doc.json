@@ -1,0 +1,101 @@
+{
+  "id": "general-doc",
+  "label": "通用文档",
+  "extends": null,
+  "domain": "通用（报告 / 方案 / 纪要 / 说明 / 制度 / 内部文档）",
+  "when": [
+    "用户要一份 Word 文档但没有明确领域（报告、方案、总结、纪要、手册、说明书）",
+    "领域识别结果落在 contract / bid / gongwen 之外",
+    "拿不准时用这一份：它是所有 signature 的基线，其余三份只在它之上覆盖差异项"
+  ],
+  "page": {
+    "size": "A4",
+    "widthMm": 210,
+    "heightMm": 297,
+    "widthTwips": 11906,
+    "heightTwips": 16838
+  },
+  "margins": {
+    "topMm": 25.4,
+    "bottomMm": 25.4,
+    "leftMm": 31.7,
+    "rightMm": 31.7,
+    "headerMm": 15.0,
+    "footerMm": 17.5,
+    "topTwips": 1440,
+    "bottomTwips": 1440,
+    "leftTwips": 1797,
+    "rightTwips": 1797,
+    "headerTwips": 850,
+    "footerTwips": 992
+  },
+  "textBox": {
+    "widthMm": 146.61,
+    "heightMm": 246.2,
+    "widthTwips": 8312,
+    "heightTwips": 13958
+  },
+  "fonts": {
+    "body": "宋体",
+    "heading1": "黑体",
+    "heading2": "黑体",
+    "heading3": "黑体",
+    "table": "宋体",
+    "footer": "宋体"
+  },
+  "body": {
+    "fontSizePt": 12,
+    "fontSizeHalfPt": 24,
+    "lineHeight": 1.5,
+    "textIndentPt": 24,
+    "align": "justify",
+    "spaceBeforePt": 0,
+    "spaceAfterPt": 0
+  },
+  "heading": {
+    "h1": {
+      "fontSizePt": 16,
+      "bold": true,
+      "spaceBeforePt": 12,
+      "spaceAfterPt": 6,
+      "align": "left",
+      "pageBreakBefore": false
+    },
+    "h2": {
+      "fontSizePt": 14,
+      "bold": true,
+      "spaceBeforePt": 12,
+      "spaceAfterPt": 6,
+      "align": "left"
+    },
+    "h3": {
+      "fontSizePt": 13,
+      "bold": true,
+      "spaceBeforePt": 6,
+      "spaceAfterPt": 6,
+      "align": "left"
+    }
+  },
+  "table": {
+    "fontSizePt": 10.5,
+    "headerBold": true,
+    "headerBackground": "#f2f2f2",
+    "cellAlign": "center",
+    "textColumnAlign": "left",
+    "borderSizeEighthPt": 4,
+    "rowCantSplit": true,
+    "captionPosition": "above",
+    "captionFontSizePt": 9
+  },
+  "footer": {
+    "template": "第 {PAGE} 页 / 共 {TOTAL_PAGES} 页",
+    "fontSizePt": 9,
+    "align": "center"
+  },
+  "s3": {
+    "orientation": "portrait",
+    "font": "宋体",
+    "fontSizeHalfPt": 24,
+    "note": "convert.mjs 的页边距是固定值（上下 1440 / 左右 1797），与本 signature 一致；换 signature 时若边距不同，须由 S2 用 sectPr 覆盖或接受默认页边距。"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "office-base-skill",
+  "private": true,
+  "dependencies": {
+    "@turbodocx/html-to-docx": "^1.23.3",
+    "jszip": "^3.10.1"
+  }
+}

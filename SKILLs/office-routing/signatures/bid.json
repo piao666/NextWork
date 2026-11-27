@@ -1,0 +1,134 @@
+{
+  "id": "bid",
+  "label": "投标文件（标书）",
+  "extends": "general-doc",
+  "status": "baseline-only",
+  "domain": "投标文件、响应文件、技术标、商务标、资格审查材料",
+  "when": [
+    "用户要写投标文件、响应文件、标书、技术方案书（用于投标）",
+    "出现「招标编号、投标人、评标办法、实质性响应、废标」等要素"
+  ],
+  "p5Handoff": {
+    "note": "本文件当前只有版式基线（P4 交付）。领域判据（63 项检查器、废标条款抽取、评分点映射）由 P5 的 L3 bid-expert 填充，落盘位置：SKILLs/bid-expert/。P5 只往下面判据槽位里填，不改本文件的版式字段。",
+    "ownerSkill": "bid-expert",
+    "migrateFrom": "E:/N-log/out/bid-pipeline/checker/",
+    "slots": [
+      "checklist.disqualification  —— 废标/否决性条款清单（P5 填）",
+      "checklist.substantive      —— 实质性响应项（P5 填）",
+      "scoringMap                 —— 评分点 → 章节映射（P5 填）",
+      "sections.requiredOutline   —— 招标文件要求的章节顺序（P5 从招标文件解析填）"
+    ]
+  },
+  "page": {
+    "size": "A4",
+    "widthMm": 210,
+    "heightMm": 297,
+    "widthTwips": 11906,
+    "heightTwips": 16838
+  },
+  "margins": {
+    "topMm": 25.4,
+    "bottomMm": 25.4,
+    "leftMm": 28,
+    "rightMm": 25,
+    "topTwips": 1440,
+    "bottomTwips": 1440,
+    "leftTwips": 1587,
+    "rightTwips": 1417,
+    "headerTwips": 850,
+    "footerTwips": 992,
+    "note": "标书左侧要装订，左边距 ≥28mm；右侧可略窄。**招标文件对页边距、字体有明文规定时，招标文件优先**——这是废标高发点，P5 要从招标文件里抽这条。"
+  },
+  "textBox": {
+    "widthMm": 157.02,
+    "heightMm": 246.2,
+    "widthTwips": 8902,
+    "heightTwips": 13958
+  },
+  "fonts": {
+    "body": "宋体",
+    "heading1": "黑体",
+    "heading2": "黑体",
+    "heading3": "宋体",
+    "cover": "宋体",
+    "table": "宋体",
+    "footer": "宋体"
+  },
+  "body": {
+    "fontSizePt": 12,
+    "fontSizeHalfPt": 24,
+    "lineHeight": 1.5,
+    "textIndentPt": 24,
+    "align": "justify"
+  },
+  "heading": {
+    "h1": {
+      "fontSizePt": 16,
+      "bold": true,
+      "spaceBeforePt": 12,
+      "spaceAfterPt": 6,
+      "pageBreakBefore": true,
+      "note": "一级章节另起页，便于评委翻查与分册打印"
+    },
+    "h2": {
+      "fontSizePt": 14,
+      "bold": true,
+      "spaceBeforePt": 12,
+      "spaceAfterPt": 6
+    },
+    "h3": {
+      "fontSizePt": 12,
+      "bold": true,
+      "spaceBeforePt": 6,
+      "spaceAfterPt": 6
+    }
+  },
+  "cover": {
+    "required": true,
+    "fields": [
+      "项目名称",
+      "招标编号",
+      "投标人名称（全称，与营业执照一致）",
+      "法定代表人或授权代表",
+      "投标日期"
+    ],
+    "titleFontSizePt": 26,
+    "fontSizePt": 14,
+    "align": "center",
+    "verticalLayout": "table-centered",
+    "note": "封面用单列表格把内容垂直居中（引擎不支持 flex，不能靠 margin 撑）。字段名必须与招标文件一致，逐字照抄。"
+  },
+  "table": {
+    "fontSizePt": 10.5,
+    "headerBold": true,
+    "headerBackground": "#f2f2f2",
+    "cellAlign": "center",
+    "borderSizeEighthPt": 4,
+    "rowCantSplit": true,
+    "captionPosition": "above",
+    "captionFontSizePt": 9
+  },
+  "toc": {
+    "required": true,
+    "engineSupport": false,
+    "note": "引擎不支持 TOC 域（SKILL.md 注明）。折中：S2 生成静态目录页（手工写页码占位），交付说明里提示「目录页码需在 Word 中按 F9 或手动核对」；或者不生成目录只生成章节清单，由 P5 决定。"
+  },
+  "footer": {
+    "template": "第 {PAGE} 页 / 共 {TOTAL_PAGES} 页",
+    "fontSizePt": 9,
+    "align": "center",
+    "note": "标书必须有连续页码，且与目录一致。分册装订时每册单独编页码的做法与「连续页码」冲突，按招标文件要求来。"
+  },
+  "checklist": {
+    "format": [
+      "页边距、字体、行距是否与招标文件的格式要求一致（招标文件优先于本 signature）",
+      "页码是否连续、是否与目录一致",
+      "章节顺序是否与招标文件要求的响应顺序一致",
+      "封面字段是否与招标文件逐字一致（项目名称、招标编号最容易抄错）"
+    ],
+    "disqualification": [],
+    "substantive": [],
+    "note": "disqualification / substantive 两个槽位留空，P5 从 bid-pipeline/checker 的 63 项判据迁入。当前阶段只做版式，不做废标判定。"
+  },
+  "scoringMap": null
+}

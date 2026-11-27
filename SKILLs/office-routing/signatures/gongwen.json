@@ -1,0 +1,170 @@
+{
+  "id": "gongwen",
+  "label": "党政机关公文",
+  "extends": null,
+  "domain": "党政机关公文（通知 / 通报 / 请示 / 报告 / 批复 / 函 / 纪要）",
+  "standard": "GB/T 9704-2012《党政机关公文格式》",
+  "when": [
+    "用户明确说是公文、红头文件、机关行文、内部行文",
+    "出现「主送、抄送、签发人、发文字号、成文日期、印发机关」等公文要素",
+    "用户要求按国标排版、要求仿宋三号"
+  ],
+  "whenNot": [
+    "企业内部通知、公告、制度不是公文，用 general-doc",
+    "没有机关抬头的主观臆测不要套公文版式：国标版式有强约束，套错反而难看"
+  ],
+  "page": {
+    "size": "A4",
+    "widthMm": 210,
+    "heightMm": 297,
+    "widthTwips": 11906,
+    "heightTwips": 16838,
+    "standard": "GB/T 9704-2012 §6.1：公文用纸采用 GB/T 148 规定的 A4 型纸"
+  },
+  "margins": {
+    "topMm": 37,
+    "bottomMm": 35,
+    "leftMm": 28,
+    "rightMm": 26,
+    "topTwips": 2098,
+    "bottomTwips": 1984,
+    "leftTwips": 1587,
+    "rightTwips": 1474,
+    "toleranceMm": 1,
+    "standard": "GB/T 9704-2012 §6.2：上白边 37mm±1mm，下白边 35mm±1mm，左白边 28mm±1mm，右白边 26mm±1mm"
+  },
+  "textBox": {
+    "nominalWidthMm": 156,
+    "nominalHeightMm": 225,
+    "widthMm": 156.02,
+    "heightMm": 225.0,
+    "widthTwips": 8845,
+    "heightTwips": 12756,
+    "standard": "版心 156mm × 225mm（= 210−28−26 × 297−37−35）；每页 22 行 × 每行 28 字"
+  },
+  "fonts": {
+    "body": "仿宋_GB2312",
+    "h1": "黑体",
+    "h2": "楷体_GB2312",
+    "h3": "仿宋_GB2312",
+    "title": "方正小标宋简体",
+    "pageNumber": "宋体",
+    "fallback": {
+      "title": "宋体",
+      "note": "方正小标宋简体多数客户机没有；缺失时回退宋体加粗，字号不变（二号）。不要为字体缺失静默换成黑体——黑体是标题层级用字，会与一级标题混淆。"
+    }
+  },
+  "body": {
+    "fontSizePt": 16,
+    "fontSizeHalfPt": 32,
+    "chineseSizeName": "三号",
+    "lineHeight": 1.8125,
+    "lineHeightExactPt": 29,
+    "textIndentPt": 32,
+    "align": "justify",
+    "spaceBeforePt": 0,
+    "spaceAfterPt": 0,
+    "charsPerLine": 28,
+    "linesPerPage": 22,
+    "standard": "GB/T 9704-2012 §7.3.1：一般用 3 号仿宋体字，每面排 22 行，每行排 28 个字",
+    "engineNote": "引擎的 line-height 走倍数（w:line + auto 规则），无法直接写「固定 29pt」。29 ÷ 16 = 1.8125，用 1.8125 近似；交付前必须核对每页行数是否落在 21–23 行之间（rules/gbt9704.md 有核对口径）。"
+  },
+  "heading": {
+    "h1": {
+      "fontSizePt": 16,
+      "font": "黑体",
+      "bold": false,
+      "textIndentPt": 32,
+      "align": "left",
+      "pattern": "一、",
+      "note": "一级标题「一、」用黑体三号，不加粗（黑体本身已是重字重，再加粗是印刷忌讳）。"
+    },
+    "h2": {
+      "fontSizePt": 16,
+      "font": "楷体_GB2312",
+      "bold": false,
+      "textIndentPt": 32,
+      "align": "left",
+      "pattern": "（一）",
+      "note": "二级标题「（一）」用楷体三号，靠字体差异区分层级，不靠字号。"
+    },
+    "h3": {
+      "fontSizePt": 16,
+      "font": "仿宋_GB2312",
+      "bold": true,
+      "textIndentPt": 32,
+      "align": "left",
+      "pattern": "1.",
+      "note": "三级标题「1.」用仿宋三号加粗。"
+    }
+  },
+  "titleBlock": {
+    "order": [
+      "份号",
+      "密级和保密期限",
+      "紧急程度",
+      "发文机关标志",
+      "发文字号",
+      "签发人",
+      "标题",
+      "主送机关"
+    ],
+    "titleFontSizePt": 22,
+    "titleFont": "方正小标宋简体",
+    "titleAlign": "center",
+    "titleChineseSizeName": "二号",
+    "titleLineHeight": 1.5,
+    "titleSpaceBeforePt": 0,
+    "titleSpaceAfterPt": 24,
+    "standard": "GB/T 9704-2012 §7.2.1–7.3.3",
+    "note": "标题二号小标宋，居中，回行时词意完整、排列对称、长短适宜、间距恰当，一般不超过 3 行且呈梯形或菱形。"
+  },
+  "redHeader": {
+    "applicable": "仅正式发文（上行文 / 下行文）需要红头；简报、内部材料不需要",
+    "ruleLine": "发文机关标志下 4mm 处印一条与版心等宽的红色分隔线（武文线），线粗约 1.5pt",
+    "color": "#FF0000",
+    "note": "S2 里用一张 1px 高的表格行或 <p> 的底边框模拟不了 4mm 定位精度；红灯线用 `<p style=\"border-top:1.5pt solid #FF0000;margin-top:4mm\">` 近似，并在交付说明里提示「红头与红线为近似排版，正式行文请用机关模板」。"
+  },
+  "footer": {
+    "template": "— {PAGE} —",
+    "fontSizePt": 14,
+    "chineseSizeName": "四号",
+    "font": "宋体",
+    "align": "outside",
+    "numberStyle": "半角阿拉伯数字，左右各一条一字线",
+    "standard": "GB/T 9704-2012 §7.3.7：页码用 4 号半角宋体阿拉伯数字，编排在公文版心下边缘之下，数字左右各放一条一字线，一字线上距版心下边缘 7mm；单页码居右空一字，双页码居左空一字",
+    "engineNote": "单双页镜像（odd/even）引擎不支持。折中方案：页码统一居中，保持「— X —」形态；交付说明里注明「单双页码未做奇偶镜像」。"
+  },
+  "table": {
+    "fontSizePt": 16,
+    "headerBold": true,
+    "borderSizeEighthPt": 4,
+    "rowCantSplit": true,
+    "captionPosition": "above",
+    "captionFontSizePt": 14,
+    "note": "公文表格字号一般与正文一致（三号）；表格过宽时允许降到四号，但要保持同表内字号统一。"
+  },
+  "signatureBlock": {
+    "order": [
+      "发文机关署名",
+      "成文日期",
+      "印章"
+    ],
+    "dateRule": "成文日期用阿拉伯数字，年月日标全，年份标全称，月、日不编虚位（即 1 不编为 01）；如 2026 年 11 月 26 日",
+    "align": "right",
+    "rightIndentChars": 4,
+    "spaceBeforePt": 24,
+    "standard": "GB/T 9704-2012 §7.3.5.2",
+    "note": "署名与成文日期居右，成文日期右空四字；印章下压成文日期，骑年盖月。程序不盖印章，交付说明里提示加盖。"
+  },
+  "checklist": [
+    "版心是否为 156×225mm（用 geometry.py 核对 sectPr）",
+    "正文是否三号仿宋（16pt / 仿宋_GB2312），行距是否接近 29pt",
+    "每页是否 22 行左右、每行 28 字左右",
+    "标题层级是否为 黑体一、→ 楷体（一）→ 仿宋加粗 1.",
+    "标题是否二号小标宋、居中、不超过 3 行",
+    "成文日期是否「2026 年 11 月 26 日」格式（不补零）",
+    "页码是否「— X —」四号宋体",
+    "抄送机关、印发机关和印发日期是否在版记（末页）"
+  ]
+}

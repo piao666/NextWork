@@ -1,0 +1,155 @@
+{
+  "id": "contract",
+  "label": "合同 / 协议",
+  "extends": "general-doc",
+  "domain": "合同、协议、承诺书、授权书、补充协议、订单条款",
+  "when": [
+    "用户要写或改合同、协议、承诺书、授权书、补充协议",
+    "文本里出现甲乙方、权利义务、违约责任、争议解决、签署页等条款结构",
+    "需要签署栏、骑缝章提示、条款自动编号"
+  ],
+  "page": {
+    "size": "A4",
+    "widthMm": 210,
+    "heightMm": 297,
+    "widthTwips": 11906,
+    "heightTwips": 16838
+  },
+  "margins": {
+    "topMm": 25.4,
+    "bottomMm": 25.4,
+    "leftMm": 31.7,
+    "rightMm": 31.7,
+    "topTwips": 1440,
+    "bottomTwips": 1440,
+    "leftTwips": 1797,
+    "rightTwips": 1797,
+    "headerTwips": 850,
+    "footerTwips": 992,
+    "note": "合同留装订边：左右边距不小于 3cm，本 signature 用 3.17cm。多页合同建议再加 5mm 左侧装订余量（改 leftMm=36.7）时，S2 必须同步缩小表格宽度。"
+  },
+  "textBox": {
+    "widthMm": 146.61,
+    "heightMm": 246.2,
+    "widthTwips": 8312,
+    "heightTwips": 13958
+  },
+  "fonts": {
+    "body": "宋体",
+    "title": "宋体",
+    "clause": "宋体",
+    "table": "宋体",
+    "footer": "宋体"
+  },
+  "title": {
+    "fontSizePt": 22,
+    "bold": true,
+    "align": "center",
+    "spaceAfterPt": 18,
+    "note": "合同标题用二号宋体加粗居中；不用黑体（合同偏正式文书，黑体多用于公文与报告）。"
+  },
+  "body": {
+    "fontSizePt": 12,
+    "fontSizeHalfPt": 24,
+    "lineHeight": 1.5,
+    "textIndentPt": 24,
+    "align": "justify",
+    "spaceBeforePt": 0,
+    "spaceAfterPt": 0,
+    "note": "条款正文首行缩进 2 字 = 24pt。"
+  },
+  "parties": {
+    "layout": "two-column-label-value",
+    "labelWidthMm": 22,
+    "indentPt": 0,
+    "align": "left",
+    "lineHeight": 1.5,
+    "note": "甲乙方信息用「标签 + 值」两列无边框表格排，标签列固定 22mm，值列占满剩余。比用空格对齐稳定：空格在不同字体下宽度不一致，Word 里会错位。"
+  },
+  "clause": {
+    "h1": {
+      "pattern": "第{n}条",
+      "numbering": "chinese-article",
+      "fontSizePt": 12,
+      "bold": true,
+      "textIndentPt": 0,
+      "spaceBeforePt": 12,
+      "spaceAfterPt": 6,
+      "align": "left",
+      "note": "「第一条」顶格加粗，单独一段；条内正文另起一段并首行缩进 2 字。"
+    },
+    "h2": {
+      "pattern": "（{n}）",
+      "numbering": "chinese-paren",
+      "fontSizePt": 12,
+      "bold": false,
+      "textIndentPt": 24,
+      "align": "left",
+      "note": "款用「（一）」编号，缩进 2 字，不加粗。"
+    },
+    "h3": {
+      "pattern": "{n}.",
+      "numbering": "arabic-dot",
+      "fontSizePt": 12,
+      "bold": false,
+      "textIndentPt": 24,
+      "align": "left"
+    },
+    "numberingRules": [
+      "条用中文数字（第一条…第十条…第一百条），不用阿拉伯数字，避免与款号混淆",
+      "款用中文数字加全角括号（（一）（二））",
+      "项用阿拉伯数字加点（1. 2.）",
+      "禁止跳号；引用其他条款时写「本合同第X条」，不写「见上文」"
+    ]
+  },
+  "table": {
+    "fontSizePt": 10.5,
+    "headerBold": true,
+    "headerBackground": "#f2f2f2",
+    "cellAlign": "left",
+    "borderSizeEighthPt": 4,
+    "rowCantSplit": true,
+    "captionPosition": "above",
+    "captionFontSizePt": 9,
+    "note": "合同里的表格多是价格表、交付清单、验收标准；单元格左对齐比居中好读，金额列右对齐。"
+  },
+  "signatureBlock": {
+    "position": "document-end",
+    "layout": "two-column-equal",
+    "columns": [
+      "甲方（盖章）：",
+      "乙方（盖章）："
+    ],
+    "rows": [
+      "法定代表人或授权代表（签字）：",
+      "地址：",
+      "联系人：",
+      "电话：",
+      "日期：      年    月    日"
+    ],
+    "borderless": true,
+    "spaceBeforePt": 24,
+    "pageBreakBefore": false,
+    "note": "签署栏用两列等宽无边框表格，左右各一列；每列内逐行写标签，值留空。不要用下划线字符拼横线（Word 里长度会错位），空着让用户打印后手写或电子签。"
+  },
+  "seal": {
+    "bindingMargin": true,
+    "crossPageSeal": "文档超过 1 页时，在交付说明里提示「多页合同建议加盖骑缝章」",
+    "note": "骑缝章无法由程序加盖，只能提示。若页数 > 1，交付话术必须包含这一句。"
+  },
+  "footer": {
+    "template": "第 {PAGE} 页 / 共 {TOTAL_PAGES} 页",
+    "fontSizePt": 9,
+    "align": "center",
+    "note": "合同必须有页码：缺页是实质风险。页码同时用于核对总页数。"
+  },
+  "checklist": [
+    "甲乙方名称、地址、联系人、电话是否齐全（与用户提供的一致）",
+    "金额是否同时有阿拉伯数字与大写中文（「人民币壹万元整（¥10,000.00）」）",
+    "金额、比例、期限是否前后一致（同一数字在多处出现时逐个核对）",
+    "条款编号是否连续、无跳号",
+    "是否有违约责任、争议解决、生效条件三条（合同必备）",
+    "签署栏是否甲乙双方各一套、日期留空",
+    "页数 > 1 时是否提示骑缝章"
+  ]
+}

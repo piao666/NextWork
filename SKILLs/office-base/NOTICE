@@ -1,0 +1,58 @@
+office-base — 共享底座来源与修改声明
+=====================================
+
+本目录聚合 OOXML 校验、归一化、内容断言、几何四类确定性工具，
+供 SKILLs/{docx,pptx,xlsx,pdf} 调用，不直接面向最终用户。
+
+按 Apache License 2.0 第 4(b) 条，以下逐项标注来源与本地修改。
+
+--------------------------------------------------------------------
+1. 上游校验器（Apache License 2.0）
+--------------------------------------------------------------------
+来源：anthropics/skills — skills/docx/scripts/office 与
+      skills/pptx/scripts/office（两处实现逐字节相同，取 docx 一份）
+
+拷贝内容（未修改）：
+  validators/__init__.py   validators/base.py
+  validators/docx.py       validators/pptx.py
+  validators/redlining.py
+  helpers/__init__.py      helpers/pptx_chart.py
+  helpers/pptx_slide.py    helpers/pptx_theme.py
+  schemas/                 全套 XSD（39 个文件，1.1 MB）
+
+本地修改：
+  validate.py  见文件头「Local modifications」小节
+                （新增 .pdf / xlsx 良构检查分支、vendor 路径注入）
+
+说明：上游 docx/pptx 目录未随附 LICENSE 文件，本目录的 LICENSE.txt
+      取自同一仓库 skills/pdf/LICENSE.txt（同一 Apache-2.0 全文）。
+
+--------------------------------------------------------------------
+2. normalize_ooxml.py（自有资产）
+--------------------------------------------------------------------
+来源：本仓库 E:/N-log/out/office-probe/normalize_ooxml.py
+修改：无。原样拷贝，实现保持不变。
+
+--------------------------------------------------------------------
+3. geometry.py（自有资产，经提升整理）
+--------------------------------------------------------------------
+来源：本仓库 E:/N-log/out/bid-pipeline/checker/_common.py
+修改：剥离标书体检专属判据（Finding / IdGen / 章节栈遍历 /
+      section_label），仅保留通用几何、rels 与只读解析能力。
+      详见文件头说明。
+
+--------------------------------------------------------------------
+4. content_assert.py（本目录新写）
+--------------------------------------------------------------------
+无上游来源。用于拦截「空包假通过」：上游校验器对空包会输出
+All validations PASSED!（Paragraphs: 0），必须由本断言兜底。
+
+--------------------------------------------------------------------
+5. vendor/defusedxml（Python Software Foundation License 2.0）
+--------------------------------------------------------------------
+来源：defusedxml 0.7.1（本机 site-packages）
+许可证：vendor/defusedxml/LICENSE（PSF-2.0），元数据见 METADATA
+修改：无。仅拷贝 .py 源码，剥离 __pycache__。
+
+随包 vendored 的原因：上游 validators 直接 import defusedxml，
+不 vendored 则目标机器需另行 pip 安装，与「确定性可离线运行」冲突。
