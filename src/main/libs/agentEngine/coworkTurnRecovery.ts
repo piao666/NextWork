@@ -1021,6 +1021,33 @@ const MID_SENTENCE_TRUNCATION_URL_ENDING = /https?:\/\/\S+$/i;
 const MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE =
   /^\s*(?:source|来源|出处|引用|摘自)\s*[:：]\s*\S/i;
 /**
+ * 媒体附件指令行收尾 —— 第七道误伤闸（2026-11-27 客户机 ZSKJ，诊断包 7c6c7043
+ * 「生成一张马尔代夫的照片」；同形态前一天 04995a2d「生成一张再海边玩水的照片」）。
+ *
+ * 一级 bug（token 消耗）：引擎系统提示词规定媒体轮的标准收尾是
+ * 「Media attachment: own line `MEDIA:<path-or-url>` per item; path is not prose」
+ * （openclaw/src/agents/system-prompt.ts）。模型正文只有 18 字
+ * 「已为你生成一张马尔代夫海岛风光照片。」，chat.history 回灌后 canonical 全文成了
+ *   「已为你生成一张马尔代夫海岛风光照片。\n\nMEDIA:D:\app\generated-image-20261127-144325-1.png」
+ * 末字符 `g` 不在 ACCEPTABLE_ENDINGS 里 ⇒ 判半句截断 ⇒ 重驱；重驱指令是「从中断处
+ * 继续」，模型看不到别的可做的就**再调一次** nextclaw_image_generate ⇒ 新收尾仍是
+ * `MEDIA:…png` ⇒ 再命中 ⇒ 3 次模型重试全烧。用户侧：要一张图给了两张、同一句回复
+ * 刷 3 遍；每次重驱都是一次真实模型调用 + 一次真实图片生成计费。
+ *
+ * 与 1126 媒体写盘修复（da83f8f76）的关系：那次补的是「谎报写盘」闸的写盘口径，
+ * 那道闸确实修好了（本轮有 nextclaw_image_generate ⇒ 不进该分支）—— 但同一句话在
+ * 判据链上**更靠前**的半句截断闸先命中，1.1.47 实机复现证明只修那道不够。
+ *
+ * 判据取窄：**末行**以 `MEDIA:` 开头、冒号后有内容（`\S`）。path 是引擎的机器指令
+ * 而非正文，末字符是扩展名末字母（g / 4 / v …）必然不在合法收尾表里 —— 媒体轮
+ * 100% 命中，与模型、提示词无关。
+ *
+ * 取窄代价：正文真在 `MEDIA:D:\a` 中间断流会被放过 —— 那一行本来就是机器指令，
+ * 断了界面也只是少渲染一张附件图（产物文件与卡片不受影响），少追一轮远比每个
+ * 媒体轮白烧一次生成划算。
+ */
+const MID_SENTENCE_TRUNCATION_MEDIA_DIRECTIVE_LINE = /^\s*MEDIA\s*:\s*\S/i;
+/**
  * 无句号列表收尾 —— 第五道误伤闸（2026-11-24 客户机 TWT，诊断包 5b09f7f6，
  * 会话 5b09f7f6「画一个用户登录流程图」）。
  *
@@ -1075,6 +1102,9 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
     const lines = trimmed.split('\n');
     const lastLine = lines[lines.length - 1] ?? '';
     if (MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE.test(lastLine)) return false;
+    // 媒体附件指令行收尾（2026-11-27，见常量注释）：同样取末行。引擎给每个媒体轮
+    // 追加的 `MEDIA:<path>` 是机器指令不是正文，末字符是扩展名末字母。
+    if (MID_SENTENCE_TRUNCATION_MEDIA_DIRECTIVE_LINE.test(lastLine)) return false;
   }
   // 无句号风格列表的末项（2026-11-24，见常量注释）：同样看整段文本 —— 列表可能比尾窗长。
   if (looksLikeUnpunctuatedListEnding(trimmed)) return false;
@@ -1096,11 +1126,34 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
  * 半句重驱时记下的指纹比对，相同即停手按正常完成处理 —— 把未知误判的代价从 6 轮压到 1 轮。
  *
  * 指纹 = 去掉首尾空白、空白折叠后的末 40 字符：足够区分不同断点，又不受换行/缩进抖动影响。
+ *
+ * 2026-11-27 加固（诊断包 7c6c7043，一级 bug）：指纹里的**易变机器片段**先归一化再比对。
+ * 媒体轮两次重驱的收尾是
+ *   `…\n\nMEDIA:D:\app\generated-image-20261127-144325-1.png`
+ *   `…\n\nMEDIA:D:\app\generated-image-20261127-144351-1.png`
+ * 文件名带时间戳 —— 每重驱一次模型就再生成一张图、时间戳必变，指纹**永远**不相等，
+ * 刹车形同虚设，3 次模型重试全烧（每烧一次 = 一次真实生成计费）。同类易变片段：
+ * 日期时间戳（20261127-144325）、雪花/请求 id、十六进制哈希（OSS 对象键、sha）。
+ * 这些是机器生成、同位置每次必变；周围的文字骨架（正文 + 路径前缀 + 扩展名）不变。
+ * 归一化只抹「长数字串 ≥ 8 位」与「十六进制串 ≥ 8 位」—— 短数字（版本号、年份、
+ * 条目数）原样保留，真截断仍靠骨架文字区分，不放宽刹车语义。
  */
 const MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS = 40;
+/** 归一化后易变片段的占位符：`§` 不出现在正常收尾里，不会与真实字符撞指纹。 */
+const MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE = '§';
+const MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS = [
+  // 日期时间戳 / 雪花 id / 长请求号：连续数字 ≥ 8 位（可含 `-` 连接的时间戳段）。
+  /\d(?:-?\d){7,}/g,
+  // 十六进制 / base36 机器 id：≥ 8 位的 [0-9a-f]（OSS 对象键、md5/sha 前缀）。
+  /\b[0-9a-f]{8,}\b/gi,
+];
 
 export function midSentenceTruncationFingerprint(text: string): string {
-  return text.replace(/\s+/g, ' ').trim().slice(-MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS);
+  const normalized = MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS.reduce(
+    (acc, pattern) => acc.replace(pattern, MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE),
+    text,
+  );
+  return normalized.replace(/\s+/g, ' ').trim().slice(-MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS);
 }
 
 /**
