@@ -360,9 +360,25 @@ export type TurnRetryEligibilityInput = {
    * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
    */
   identicalToolCallLoop?: boolean;
+  /**
+   * 连续工具调用失败（2026-11-26 诊断包 ff852ae0 新增）。
+   *
+   * 形态：任意工具失败（参数各不相同）连续达到适配层硬闸
+   * `resolveMaxConsecutiveToolErrors`（默认 12）。与上面那条同族但**方向相反**：
+   * 同参数死循环是「引擎每次都报成功、这一轮原地打转」，这条是「模型一直在换
+   * 参数换模型换尺寸，服务端每条路都打回」—— 两者共同点是**这一轮明确没推进**。
+   *
+   * 为什么归 `retryable` 而不是 `switch-now`：现场（deepseek-flash 生图 12 连挂）
+   * 的成因在**外部服务**（图像端点尺寸校验异常 + endpoint 关闭），也可能在
+   * **任务理解**（模型不知道该停手向用户报告）。给一次带判词的重发，模型才第一
+   * 次拿到「你已经连续失败了 N 次」这条可验证事实，要么换一条明显不同的路，
+   * 要么向用户如实说明服务不可用 —— 原地硬停则只把这句话写给用户看，模型
+   * 什么都没得到。重发判词见 `TurnRecoveryPromptContext.consecutiveToolErrors`。
+   */
+  consecutiveToolErrors?: boolean;
 };
 
-/** `buildTurnRecoveryDirective` 的取证上下文（目前只有同参数死循环一位）。 */
+/** `buildTurnRecoveryDirective` 的取证上下文（同参数死循环 / 连续失败两位）。 */
 export type TurnRecoveryPromptContext = {
   /**
    * 同参数死循环的取证：工具名 + 连续重复次数。见
@@ -373,6 +389,16 @@ export type TurnRecoveryPromptContext = {
    * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
    */
   identicalToolCallLoop?: { toolName: string; repeats: number };
+  /**
+   * 连续工具失败的取证：连续次数 + 最近一次失败原文。见
+   * `TurnRetryEligibilityInput.consecutiveToolErrors` 的形态说明。
+   *
+   * 同样刻意不写成布尔：判词必须点名「连续失败了 N 次」这个模型自己观测不到的
+   * 计数（引擎每个结果都单独递给它，它看不到 streak），并带上最近一次失败文本
+   * —— 那是它判断「服务坏了还是我做错了」的唯一依据。lastFailureText 由调用方
+   * 截断后传入。
+   */
+  consecutiveToolErrors?: { count: number; lastFailureText?: string };
   /**
    * 正文里引用了不存在卡片的 embed ref（2026-11-25 会话 5971c6c1）。模型看不到
    * 「这张图根本没生成」—— 它以为自己画过了。判词点名这些 ref，模型才会去补调 show_widget。
@@ -480,6 +506,10 @@ export function classifyTurnRetryFailure(
   // （工具确实执行了、有结果），所以拿不到任何错误文本；但这一轮**明确没推进**
   // （同一个调用原样重发了 N 次）。放在最后：真错误文本优先按原分类走。
   if (input.identicalToolCallLoop) return 'retryable';
+  // 连续工具调用失败（2026-11-26）：同样拿不到轮级错误文本（引擎本轮没报错，
+  // 是工具结果流全部失败），判据由调用方从连续计数给出。同族同位：真错误文本
+  // 优先按原分类走。
+  if (input.consecutiveToolErrors) return 'retryable';
   return null;
 }
 
@@ -722,6 +752,18 @@ export function buildTurnRecoveryDirective(
       + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
     ]
     : [];
+  const failureStreak = context?.consecutiveToolErrors;
+  const failureHint = failureStreak
+    ? [
+      `【必须换一条路】刚才这一轮里，工具调用连续失败了 ${failureStreak.count} 次，任务没有推进。`
+      + '同一类失败连续出现这么多次，说明原来的做法走不通：不要再用相同或相近的方式重试这些调用。'
+      + (failureStreak.lastFailureText?.trim()
+        ? `最近一次的失败信息是：${failureStreak.lastFailureText.trim()}。`
+        : '')
+      + '请换一种明显不同的做法；如果判断是所需服务暂时不可用，就直接向用户说明失败原因并收尾，'
+      + '不要继续重试。',
+    ]
+    : [];
   const danglingRefs = context?.danglingCanvasEmbedRefs?.filter(Boolean) ?? [];
   const danglingEmbedHint = danglingRefs.length
     ? [
@@ -757,6 +799,7 @@ export function buildTurnRecoveryDirective(
     : [
         '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
         ...loopHint,
+        ...failureHint,
         ...danglingEmbedHint,
         '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
       ];

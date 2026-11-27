@@ -12066,6 +12066,101 @@ test('chat final error re-drives the same model first and writes the count back 
   }
 });
 
+// 2026-11-26 诊断包 ff852ae0（deepseek-flash 生图 12 连挂后「已自动停止」）：
+// runaway 连续失败闸接线自愈链 —— stopTurnOnConsecutiveToolErrors 先交
+// maybeAutoRetryTurn（判词带「连续失败 N 次 + 末次失败原文」），接不住才硬停。
+// 媒体轮护栏只对这一入口开「零产出豁免」；其它失败入口的媒体轮一个字不动。
+describe('runaway consecutive-tool-error handoff (ff852ae0)', () => {
+  function createRunawayHarness(runId: string) {
+    const h = createTurnRecoveryHarness(runId);
+    h.turn.consecutiveToolErrorCount = 12;
+    h.turn.lastToolFailureText = "size is outside the model's pixel and aspect-ratio limits";
+    const gated = h.adapter as unknown as {
+      stopTurnOnConsecutiveToolErrors(sessionId: string, turn: unknown): void;
+      stopSession(sessionId: string): void;
+      maybeAutoRetryTurn(sessionId: string, turn: unknown, input: Record<string, unknown>): boolean;
+    };
+    vi.spyOn(gated, 'stopSession').mockImplementation(() => undefined);
+    return { ...h, gated };
+  }
+
+  test('zero-output media turn is re-driven with the failure streak directive instead of stopped', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-media-zero-output');
+      h.turn.mediaGenerationTurn = true;
+      // mediaGenerationProduced 未置位 —— 本轮零产出（12 次图像调用全失败）。
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      const [, , optionsArg] = h.runTurnSpy.mock.calls[0] as [string, string, Record<string, unknown>];
+      expect(optionsArg.recoveryDirective).toContain('连续失败了 12 次');
+      expect(optionsArg.recoveryDirective).toContain('size is outside');
+      // 不落硬停文案、不置 error —— 用户看到的是自动重试，不是「已自动停止」。
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('media turn that already produced an asset is still stopped (exemption does not apply)', async () => {
+    const h = createRunawayHarness('run-runaway-media-produced');
+    h.turn.mediaGenerationTurn = true;
+    h.turn.mediaGenerationProduced = true;
+
+    h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.session.messages.some(message =>
+      message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(true);
+  });
+
+  test('non-media turn is re-driven through the unified recovery chain', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-plain-turn');
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('the media guard stays airtight for non-runaway entries (chat error path)', () => {
+    // 豁面刻意只开给 consecutiveToolErrors 入口：chat error 等其余出口的媒体轮
+    // 即使零产出也照旧挡（2026-10-10 纪律未被本次接线波及）。
+    const h = createRunawayHarness('run-runaway-media-chat-error');
+    h.turn.mediaGenerationTurn = true;
+
+    const tookOver = h.gated.maybeAutoRetryTurn(h.session.id, h.turn, {
+      errorMessage: 'LLM request failed.',
+    });
+
+    expect(tookOver).toBe(false);
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+  });
+});
+
 test('chat final error switches the candidate once the same-model attempts are spent', async () => {
   vi.useFakeTimers();
   try {

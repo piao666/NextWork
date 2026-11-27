@@ -119,6 +119,7 @@ import { SkillWorkshopIpcChannel } from '../../../shared/skills/workshop';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
+  getMediaGenerationToolKind,
   isMediaGenerationSkillId,
   MediaGenerationTool,
   prefersPlatformMediaTools,
@@ -1571,6 +1572,23 @@ type ActiveTurn = {
    */
   mediaGenerationTurn?: boolean;
   /**
+   * 本轮媒体生成**是否成功产出过资产**（2026-11-26 runaway 接线）。只看生成类
+   * 调用（action=list/status 的查询不算），成功一次即置 true，失败不回退。
+   *
+   * 用途：`maybeAutoRetryTurn` 的媒体轮护栏原本一刀切「重发=重复生成/重复扣费」，
+   * runaway 12 次连续失败的新出口需要零产出豁免 —— 豁免的依据就是这一位：
+   * 一张图/一段视频都没生成出来时，重驱不会重复生成任何资产，护栏那句话
+   * （重复扣费）不成立。刻意只对 consecutiveToolErrors 这一个入口开豁免，
+   * 其余失败出口（chat error 等）的媒体轮行为一个字都不动。
+   */
+  mediaGenerationProduced?: boolean;
+  /**
+   * 本轮最近一次工具失败的原文（截断），供 runaway 停轮接线时带进重发判词。
+   * 模型判断「服务坏了还是我做错了」靠的就是这段文本 —— 停轮文案只写给
+   * 用户看，模型那边原本什么都拿不到。
+   */
+  lastToolFailureText?: string;
+  /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
    * the error). Present on real user turns only; consumed by the
@@ -2638,6 +2656,16 @@ const sha256Hex = (value: string): string => createHash('sha256').update(value).
  *
  * The sixth is ours, and is shared with the path policy above.
  *
+ * The seventh is also ours (2026-11-26, bundle ff852ae0): the NewAPI-style
+ * `request id: 202611261053077522996698268d9d68vs7aZW9` token. It is not a
+ * UUID (no dashes) and not any timestamp shape the engine knows, so every
+ * copy of the same server rejection carried a fresh id and the wide-track
+ * repeat counter reset to 1 on every failure — the 5-strike steer never fired
+ * once in that session while the model burned 12 calls to the cap. The
+ * pattern is deliberately narrow: it requires the literal `request id` /
+ * `trace id` lead followed by a ≥16-char alphanumeric run, so it cannot eat
+ * meaningful text.
+ *
  * Known cost, which the algorithm side accepted as the engine already does: the
  * duration pattern can eat a meaningful number ("took 1024 ms" in a benchmark
  * report), merging two outcomes that really did differ.
@@ -2649,6 +2677,7 @@ const VOLATILE_FAILURE_PATTERNS = [
   /\b\d+(?:\.\d+)?\s?(?:ns|us|ms|seconds?|minutes?|hours?|s)\b/giu,
   /\b(?:pid|ppid)\b[\s#:=]*\d+/giu,
   UUID_PATTERN,
+  /\b(?:request|trace)\s*id\s*[:：]\s*[0-9a-z]{16,}/giu,
 ] as const;
 
 const compareStableStrings = (left: string, right: string): number =>
@@ -2706,6 +2735,23 @@ const normalizeToolFailureText = (text: string): string => {
     shaped = shaped.replace(pattern, '#');
   }
   return shaped.replace(/\s+/g, ' ').trim().slice(0, 2048);
+};
+
+/**
+ * 这是不是一次**生成类**的媒体工具调用（2026-11-26 runaway 接线）。
+ *
+ * `nextclaw_image_generate` / `nextclaw_video_generate` 都带 action 参数：
+ * `list` / `status` 是查询（返回模型清单、任务进度，不产出资产，成功也不该挡
+ * 零产出豁免），缺省与其它 action 是生成。args 缺失时保守按「是生成」处理 ——
+ * 名单先按工具名收窄到媒体工具，错判面只剩媒体轮内部的查询调用，代价是
+ * 少开一次豁免（护栏照旧挡），不会多开。
+ */
+const isMediaGenerationProduceCall = (toolName: string, args: unknown): boolean => {
+  if (getMediaGenerationToolKind(toolName) === null) return false;
+  const action = toToolInputRecord(args)?.action;
+  if (typeof action !== 'string') return true;
+  const lowered = action.toLowerCase();
+  return lowered !== 'list' && lowered !== 'status';
 };
 
 /**
@@ -19380,9 +19426,11 @@ this.logAssistantModelLabel(
         this.turnHistorySync.scheduleToolResultBackfill(sessionId, toolCallId);
       }
       if (turn.consecutiveToolErrorCount >= resolveMaxConsecutiveToolErrors()) {
-        // Phase ① 只读观测（2026-10-03）：先把「此刻若升档会升到谁」写进日志，
-        // **不改变行为** —— 下一行照旧停轮。观测 3~5 天后据此决定是否接线
-        // （方案 §四 ②）。接线时这个调用点原样保留，它会变成真正的分流点。
+        // 2026-10-03 起这里是 Phase ① 只读观测（observeMidTurnUpgrade），2026-11-26
+        // 接上 Phase ②：stopTurnOnConsecutiveToolErrors 现在先交统一自愈链（换模型/
+        // 换方式重发，判词带连续失败取证），接不住才回落硬停。观测调用原样保留 ——
+        // 它照旧回答「若升档会升到谁」，现在多了一层含义：接线后这就是真实分流
+        // 前的最后一次决策快照。
         this.observeMidTurnUpgrade(sessionId, turn);
         this.stopTurnOnConsecutiveToolErrors(sessionId, turn);
         return;
@@ -19391,7 +19439,7 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * Stop a turn whose tools keep failing back to back. This replaces the old
+   * Handle a turn whose tools keep failing back to back. This replaces the old
    * flat "60 tool calls per turn" cap as the primary runaway guard: the failure
    * mode we actually hit (a dead external service making the engine retry on
    * its own — 2026-09-14 weather case) shows up as an unbroken streak of failed
@@ -19403,12 +19451,44 @@ this.logAssistantModelLabel(
    * input, upstream answered 400 twelve times. That kind never recovers on retry,
    * so the user-facing copy must not blame the external service: all this guard
    * actually did was stop the loop.
+   *
+   * 2026-11-26 (bundle ff852ae0, Phase ②): stopping is now the fallback, not the
+   * first move — the turn is first handed to the auto-retry chain with a
+   * "N consecutive failures + last failure text" directive, mirroring what the
+   * identical-args loop gate has done since 2026-11-11. The stop copy above stays
+   * for the cases the chain cannot take over (cron/IM turns, budget exhausted,
+   * user-stopped, media turns that already produced assets, kill switches).
    */
   private stopTurnOnConsecutiveToolErrors(sessionId: string, turn: ActiveTurn): void {
     const cap = resolveMaxConsecutiveToolErrors();
     console.warn(
-      `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.consecutiveToolErrorCount} consecutive failed tool calls (cap ${cap}); stopping the turn.`,
+      `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.consecutiveToolErrorCount} consecutive failed tool calls (cap ${cap}); handing the turn to the auto-retry chain first.`,
     );
+    // Phase ② 接线（2026-11-26，诊断包 ff852ae0：用户拍板「中断这块换模型/
+    // 换方式执行」当时只落了同参数闸，这个闸一直只读观测）。硬停之前先交统一
+    // 自愈链，与同参数重发闸（handleIdenticalToolCallRepeat）同一个模板：
+    // 重发判词带「连续失败 N 次 + 末次失败原文」取证，模型才第一次拿到这条
+    // 它自己观测不到的事实，才有机会换一条路或向用户如实报告服务不可用。
+    //
+    // 调用位置必须在 stopSession 之前（同参数闸同款约束）：stopSession 会写
+    // manuallyStoppedSessions，自愈链的 user-stopped 护栏读的正是它 —— 先停再问
+    // 等于永远问不出「可以重试」。
+    //
+    // 返回 true = 自愈链已接管（重发已发起或已排队）：不落停轮文案、不停轮。
+    // 接不住的情形一律回落原停轮逻辑，一条都不能少：cron/IM 轮没有重发载荷、
+    // 会话预算用尽、用户已主动停止、**已产出资产的媒体轮**（零产出媒体轮有
+    // 专门豁免，见 maybeAutoRetryTurn 的媒体护栏）、COWORK_TURN_RECOVERY=0
+    // 一键回退。
+    const failureEvidence = {
+      count: turn.consecutiveToolErrorCount,
+      lastFailureText: turn.lastToolFailureText,
+    };
+    if (this.maybeAutoRetryTurn(sessionId, turn, { consecutiveToolErrors: failureEvidence })) {
+      console.warn(
+        `[OpenClawRuntime] runaway tool loop: session ${sessionId} handed the turn to the auto-retry chain instead of stopping it.`,
+      );
+      return;
+    }
     const runawayMessage = this.store.addMessage(sessionId, {
       type: 'assistant',
       content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。`,
@@ -19477,6 +19557,19 @@ this.logAssistantModelLabel(
       return;
     }
 
+    // 媒体轮零产出豁免的判据（2026-11-26 runaway 接线）：本轮是否成功产出过
+    // 媒体资产。必须在下面那个成功早退**之前**记 —— 成功路径从那儿 return，
+    // 放在它之后就永远没有机会置位。只认生成类调用（list/status 查询成功不
+    // 算产出），成功一次即置 true、失败不回退。
+    if (
+      turn.mediaGenerationTurn
+      && isMediaGenerationProduceCall(toolNameRaw, args)
+      && !isError
+      && !isStructuredToolFailure(result)
+    ) {
+      turn.mediaGenerationProduced = true;
+    }
+
     if (!isError && !isStructuredToolFailure(result)) {
       turn.consecutiveToolErrorCount = 0;
       turn.lastToolFailureSignature = undefined;
@@ -19487,6 +19580,11 @@ this.logAssistantModelLabel(
     }
 
     turn.consecutiveToolErrorCount += 1;
+
+    // 最近一次失败的原文（2026-11-26 runaway 接线）：停轮交接给自愈链时带进
+    // 重发判词，模型判断「服务坏了还是我做错了」靠它。只留头部一小段 ——
+    // 判词是给模型的指令，不是错误日志转储。
+    turn.lastToolFailureText = resultText.trim().slice(0, 200) || undefined;
 
     // Wide track first, strict track second. Both are always counted: the wide one
     // decides whether to speak up, the strict one decides what to say. Dropping
@@ -19681,9 +19779,12 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * Phase ① 只读观测（2026-10-03）：执行中升档的决策快照，**不改变任何行为**。
+   * 执行中升档的决策快照（2026-10-03 起）。**本函数自身永远只读**：只打日志、
+   * 不改变任何行为 —— 接线后的行为改变在 stopTurnOnConsecutiveToolErrors
+   *（先交自愈链再停轮），不在观测里；决策快照留在分流点之前，日志里因此同时
+   * 有「当时若升档会升到谁」与「自愈链实际做了什么」两侧，事后可对账。
    *
-   * 触发条件本期只接信号 A（`consecutiveToolErrorCount` 达阈值，默认 12）。
+   * 触发条件只接信号 A（`consecutiveToolErrorCount` 达阈值，默认 12）。
    * 引擎侧还有信号 B（`toolLoopBlockReason` —— 引擎 tool-loop-detection 的
    * critical 干预，「无进展的重复」语义最贴「模型陷进去了」）与信号 C（输出
    * 反复截断），按方案 §四 先做最小面，B/C 留到 ③ 评估是否接。
@@ -22987,6 +23088,19 @@ this.logAssistantModelLabel(
        * 传的是**取证**而不是布尔：重发判词必须点名是哪把工具、重复了几次。
        */
       identicalToolCallLoop?: { toolName: string; repeats: number };
+      /**
+       * 连续工具调用失败（2026-11-26 诊断包 ff852ae0：deepseek-flash 生图轮
+       * 12 连挂后「已自动停止：连续 12 次工具调用失败」）。
+       *
+       * 与 identicalToolCallLoop 同族：引擎本轮没有报轮级错误（每个工具结果
+       * 各自失败），拿不到 errorMessage，不传这一位分类层同样判「形态未知」。
+       * 区别在于那条是「引擎每次报成功、原地打转」，这条是「模型一直在换
+       * 参数换模型，外部服务每条路都打回」—— 两者都是「这一轮明确没推进」。
+       *
+       * 同样传取证而不是布尔：重发判词要点名「连续失败 N 次」+ 最近一次失败
+       * 原文（模型判断服务坏了还是自己做错了的唯一依据）。
+       */
+      consecutiveToolErrors?: { count: number; lastFailureText?: string };
     },
   ): boolean {
     /**
@@ -23033,12 +23147,27 @@ this.logAssistantModelLabel(
         this.manuallyStoppedSessions.has(sessionId) ? 'stopped by user' : 'session stopped',
       );
     }
-    // 媒体轮：一个字都不动（2026-10-10 纪律，本次未改）—— 重发这一轮等于把生图 /
+    // 媒体轮：一个字都不动（2026-10-10 纪律）—— 重发这一轮等于把生图 /
     // 生视频再跑一遍，会重复生成、重复扣费，与「模型输出被中断」这条自愈的语义无关。
+    //
+    // 2026-11-26 唯一的例外（诊断包 ff852ae0）：连续工具调用失败（runaway 闸）
+    // 的入口 + 本轮**零产出**（`mediaGenerationProduced` 未置位）时放行。现场
+    // 12 次图像调用全部失败、一张图都没生成 —— 「重驱会重复生成/重复扣费」
+    // 这句话的前提（资产已经存在）不成立，拦下去只剩硬停。豁面刻意只开这一个
+    // 入口（input.consecutiveToolErrors 存在才判）：chat error 等其余出口的
+    // 媒体轮行为一个字都不动，重试烧钱的旧风险面不变。
     if (turn.mediaGenerationTurn) {
-      return notRetrying(
-        'media-generation-turn',
-        're-driving a media turn would regenerate and re-bill the asset',
+      const zeroOutputRunawayExempt = input.consecutiveToolErrors !== undefined
+        && turn.mediaGenerationProduced !== true;
+      if (!zeroOutputRunawayExempt) {
+        return notRetrying(
+          'media-generation-turn',
+          're-driving a media turn would regenerate and re-bill the asset',
+        );
+      }
+      console.warn(
+        `[CoworkTurnRetry] session=${sessionId} media turn hit the runaway tool-error cap `
+        + 'with zero produced assets; allowing the recovery re-drive (nothing to regenerate or re-bill).',
       );
     }
     const session = this.store.getSession(sessionId);
@@ -23201,6 +23330,9 @@ this.logAssistantModelLabel(
         // 同参数死循环（2026-11-11）：同样「引擎报成功」，判据由调用方从工具事件
         // 流的重复计数给出。
         identicalToolCallLoop: input.identicalToolCallLoop !== undefined,
+        // 连续工具失败（2026-11-26）：同样无轮级错误文本，判据由 runaway 闸的
+        // 连续计数给出。
+        consecutiveToolErrors: input.consecutiveToolErrors !== undefined,
         rawSvgInFinalText: input.rawSvgInFinalText === true,
         danglingCanvasEmbed: input.danglingCanvasEmbed === true,
         canvasGeometryIssues: input.canvasGeometryIssues === true,
@@ -23483,6 +23615,8 @@ this.logAssistantModelLabel(
       stopReason?: string | null;
       /** 同参数死循环的取证（见 maybeAutoRetryTurn 同名字段）—— 重发判词要用它点名。 */
       identicalToolCallLoop?: { toolName: string; repeats: number };
+      /** 连续工具失败的取证（2026-11-26 runaway 接线）—— 重发判词点名次数与末次失败。 */
+      consecutiveToolErrors?: { count: number; lastFailureText?: string };
       /** 正文 embed 悬空的 ref（2026-11-25）—— 重发判词点名，模型补调 show_widget。 */
       danglingCanvasEmbedRefs?: string[];
       /** 几何校验闭环（2026-11-16）：canvas 卡片几何重叠的结构化反馈，重发时带给模型。 */
@@ -23514,6 +23648,7 @@ this.logAssistantModelLabel(
     const recoveryDirective = buildTurnRecoveryDirective(
       {
         identicalToolCallLoop: input.identicalToolCallLoop,
+        consecutiveToolErrors: input.consecutiveToolErrors,
         danglingCanvasEmbedRefs: input.danglingCanvasEmbedRefs,
       },
       input.geometryScope,

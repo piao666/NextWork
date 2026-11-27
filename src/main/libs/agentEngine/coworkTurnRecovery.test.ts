@@ -160,6 +160,14 @@ describe('classifyTurnRetryFailure 失败归类', () => {
     expect(classifyTurnRetryFailure({ errorMessage: '', stopReason: 'error' })).toBe('retryable');
   });
 
+  // 2026-11-26 诊断包 ff852ae0：runaway 12 次连续失败没有轮级错误文本
+  //（引擎本轮不报错，是工具结果流全部失败），不传这一位会判「形态未知」
+  // 直接终态 —— 与 identicalToolCallLoop 同一个坑。
+  test('连续工具失败（无轮级错误文本）→ retryable', () => {
+    expect(classifyTurnRetryFailure({ consecutiveToolErrors: true })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: '', consecutiveToolErrors: true })).toBe('retryable');
+  });
+
   test('用户主动停止 → null', () => {
     expect(classifyTurnRetryFailure({
       errorMessage: 'LLM request failed.',
@@ -482,6 +490,30 @@ describe('buildTurnRecoveryDirective 恢复判词', () => {
     expect(directive).toContain('exec');
     expect(directive).toContain('20');
     expect(directive).toContain('必须换一条路');
+  });
+
+  // 2026-11-26 诊断包 ff852ae0：连续 12 次工具失败（参数各不相同）原本只硬停，
+  // 拍板「中断这块换模型/换方式执行」后接线自愈链 —— 判词必须点名次数与
+  // 末次失败原文，那是模型判断「服务坏了还是自己做错了」的唯一依据。
+  test('连续工具失败判词点名次数与末次失败原文', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: {
+        count: 12,
+        lastFailureText: 'size is outside the model\'s pixel and aspect-ratio limits',
+      },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).toContain('size is outside');
+    expect(directive).toContain('必须换一条路');
+    expect(directive).toContain('不要继续重试');
+  });
+
+  test('连续工具失败判词无末次文本时不输出空失败段', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: { count: 12 },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).not.toContain('最近一次的失败信息是：');
   });
 
   test('几何重驱带范围时只重画问题图，其余图复用原 embed', () => {
