@@ -33,7 +33,7 @@ const readStyleProp = (tag: string, name: string): string | null => {
 };
 
 /** dasharray 一个完整重复周期的长度（奇数个值时 SVG 会把列表重复一遍）。 */
-const dashPatternLength = (raw: string | null): number | null => {
+export const dashPatternLength = (raw: string | null): number | null => {
   if (!raw || /^\s*none\s*$/i.test(raw)) return null;
   const values = raw.trim().split(/[\s,]+/).map(part => Number.parseFloat(part));
   if (values.length === 0 || values.some(value => !Number.isFinite(value) || value < 0)) return null;

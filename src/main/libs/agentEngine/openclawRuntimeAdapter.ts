@@ -36,7 +36,7 @@ import {
   type BrowserControlGatewayRequest,
   OpenClawBrowserGatewayMethod,
 } from '../../../shared/browserWebAccess/constants';
-import { CANVAS_DOCUMENT_ID_RE } from '../../../shared/canvas/constants';
+import { CANVAS_DOCUMENT_ID_RE, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import {
   buildBrowserAnnotationPromptSection,
   type CoworkBrowserAnnotationMessageBatch,
@@ -314,6 +314,7 @@ import {
   tierSourceToLedgerVia,
 } from './directCoworkTierDecision';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
+import { isInlineVisualizationCompetingSkillId } from './inlineVisualizationSkillPolicy';
 import {
   describeModelDimensionScore,
   DIMENSION_LABEL,
@@ -4354,7 +4355,7 @@ export const resolveLostPreToolSegmentAnchorId = (
     if (lastToolResultIndex < 0 && type === 'tool_result') lastToolResultIndex = i;
     if (lastToolUseIndex >= 0 && lastToolResultIndex >= 0) break;
   }
-  if (CANVAS_EMBED_MARKER_RE.test(missingText)) {
+  if (hasCanvasEmbedMarker(missingText)) {
     const afterToolWork = Math.max(lastToolUseIndex, lastToolResultIndex) + 1;
     const finalAssistant = turnMessages.slice(afterToolWork).find((message) => (
       message.type === 'assistant' && message.metadata?.isThinking !== true
@@ -4363,8 +4364,6 @@ export const resolveLostPreToolSegmentAnchorId = (
   }
   return lastToolUseIndex >= 0 ? turnMessages[lastToolUseIndex].id : undefined;
 };
-
-const CANVAS_EMBED_MARKER_RE = /\[embed\b/i;
 
 const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
   let lastUserIdx = -1;
@@ -9807,13 +9806,24 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 稳定选出 seedream 并把整轮交给技能链 —— 实测三轮 `Selected seedream`，对照句
     // 那一轮 SkillRouter 记录完全缺席。诊断用的 skillIndexCount 仍报**未过滤**的总数，
     // 这样从日志就能看出池子里有几个被排除了。
-    const routableSkillIndex = enabledSkillIndex.filter(
+    const mediaRoutableSkillIndex = enabledSkillIndex.filter(
       entry => !isMediaGenerationSkillId(entry.id),
     );
-    if (routableSkillIndex.length !== enabledSkillIndex.length) {
+    if (mediaRoutableSkillIndex.length !== enabledSkillIndex.length) {
       console.log(
         '[SkillRouter] excluded media generation skills from candidates.',
-        `Excluded ${enabledSkillIndex.length - routableSkillIndex.length} of ${enabledSkillIndex.length}.`,
+        `Excluded ${enabledSkillIndex.length - mediaRoutableSkillIndex.length} of ${enabledSkillIndex.length}.`,
+      );
+    }
+    // 出图片 / 文件的图表技能同理不参与自动路由：「做个柱状图」交给常驻规则走
+    // show_widget 在对话内出图（诊断包 04df1110，见 inlineVisualizationSkillPolicy）。
+    const routableSkillIndex = mediaRoutableSkillIndex.filter(
+      entry => !isInlineVisualizationCompetingSkillId(entry.id),
+    );
+    if (routableSkillIndex.length !== mediaRoutableSkillIndex.length) {
+      console.log(
+        '[SkillRouter] excluded file-output chart skills from candidates; inline show_widget owns chart requests.',
+        `Excluded ${mediaRoutableSkillIndex.length - routableSkillIndex.length}.`,
       );
     }
     // SINGLE source of truth for the turn's skill gate (see the note above).
@@ -9924,6 +9934,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         if (selectedSkillId && isMediaGenerationSkillId(selectedSkillId)) {
           console.warn(
             '[SkillRouter] rejected a media generation skill selection; platform media tools own that path.',
+            selectedSkillId,
+          );
+          selectedSkillId = null;
+        }
+        if (selectedSkillId && isInlineVisualizationCompetingSkillId(selectedSkillId)) {
+          console.warn(
+            '[SkillRouter] rejected a file-output chart skill selection; inline show_widget owns chart requests.',
             selectedSkillId,
           );
           selectedSkillId = null;

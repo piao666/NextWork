@@ -10,7 +10,7 @@ import {
   isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
-import { CANVAS_DOCUMENT_ID_RE } from '../../../shared/canvas/constants';
+import { CANVAS_DOCUMENT_ID_RE, findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -1262,7 +1262,7 @@ const fencedCodeSpans = (text: string): Array<[number, number]> => {
  */
 export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantContentSegment[] => {
   const raw = content ?? '';
-  if (!raw.toLowerCase().includes('[embed')) return [{ kind: 'text', text: raw }];
+  if (!hasCanvasEmbedMarker(raw)) return [{ kind: 'text', text: raw }];
   const fences = fencedCodeSpans(raw);
   const isFenced = (index: number) => fences.some(([start, end]) => index >= start && index < end);
 
@@ -1282,6 +1282,13 @@ export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantC
       if (!payload) continue;
       matches.push({ start, end: start + matched.length, payload });
     }
+  }
+  // 裸 `[cv_…]`（丢了 embed 外壳，见 findBareCanvasRefs）按 `[embed ref="cv_…" /]` 处理。
+  // 排在 embed 写法之后入列表：同起点时 embed 写法先占位，裸标记被跳过。
+  for (const bare of findBareCanvasRefs(raw)) {
+    if (isFenced(bare.start)) continue;
+    const payload = canvasPayloadFromEmbedAttributes({ ref: bare.ref });
+    if (payload) matches.push({ start: bare.start, end: bare.end, payload });
   }
   if (matches.length === 0) return [{ kind: 'text', text: raw }];
 
@@ -1387,6 +1394,8 @@ export const resolveCanvasEmbedPayload = (
  * 只在流式中调用：轮次结束后正文是什么就显示什么（真写坏的标记仍按原样露出，便于发现）。
  */
 const PARTIAL_EMBED_PREFIX_RE = /\[(?:e(?:m(?:b(?:e(?:d)?)?)?)?)?$/i;
+// 裸 `[cv_…]` 写法（见 findBareCanvasRefs）流式中的半截：`[c` / `[cv` / `[cv_1a2b…`。
+const PARTIAL_BARE_CANVAS_REF_RE = /\[c(?:v(?:_[0-9a-f]{0,32})?)?$/i;
 
 export const hidePartialTrailingCanvasEmbed = (content: string): string => {
   const raw = content ?? '';
@@ -1399,7 +1408,7 @@ export const hidePartialTrailingCanvasEmbed = (content: string): string => {
     // 标记不会跨行；同一行没写完才算半截（避免把后面整段正文吞掉）。
     if (!fenced && !tail.includes('\n')) return raw.slice(0, start).replace(/\s+$/, '');
   }
-  const prefix = PARTIAL_EMBED_PREFIX_RE.exec(raw);
+  const prefix = PARTIAL_EMBED_PREFIX_RE.exec(raw) ?? PARTIAL_BARE_CANVAS_REF_RE.exec(raw);
   if (prefix && !fencedCodeSpans(raw).some(([from, to]) => prefix.index >= from && prefix.index < to)) {
     return raw.slice(0, prefix.index).replace(/\s+$/, '');
   }
@@ -1409,7 +1418,7 @@ export const hidePartialTrailingCanvasEmbed = (content: string): string => {
 /** 只保留文字：用于搜索、复制、列表摘要这类不需要卡片的位置。 */
 export const stripCanvasEmbedMarkers = (content: string): string => {
   const raw = content ?? '';
-  if (!raw.toLowerCase().includes('[embed')) return raw;
+  if (!hasCanvasEmbedMarker(raw)) return raw;
   return splitAssistantContentByCanvasEmbeds(raw)
     .filter((segment): segment is { kind: 'text'; text: string } => segment.kind === 'text')
     .map((segment) => segment.text)

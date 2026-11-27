@@ -151,8 +151,13 @@ const parseDataElements = (svg: string): DataEl[] => {
   return elements.map(e => (e.series && rightSeries.has(e.series) ? { ...e, side: 'right' as const, explicitAxis: true } : e));
 };
 
-/** 堆叠柱：两根柱横向重叠一半以上。 */
+/**
+ * 堆叠柱：同一 data-x 的两根柱横向重叠一半以上。
+ * 不同类目的柱重叠是分组柱排挤了（2026-11-27 诊断包 0ff7619e：组宽 92 > 组间距 82.86，
+ * 「星期一 E」压住「星期二 A」），原先不看类目，整张图被当成堆叠柱、柱顶全部跳过不查。
+ */
 const hasStackedBars = (bars: DataEl[]): boolean => bars.some((a, i) => bars.slice(i + 1).some((b) => {
+  if (a.label !== b.label) return false;
   const overlap = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
   return overlap > 0.5 * Math.min(a.x1 - a.x0, b.x1 - b.x0);
 }));

@@ -9,10 +9,15 @@
  * （`Lᵢ = C × 占比ᵢ`，扣 2px 当间隙），`stroke-dashoffset = −(L₁+…+Lᵢ₋₁)`。本模块按同一
  * 公式核对，打回时直接给出每段应写的数值，修一次就过。
  *
- * 只查两件事：
+ * 只查三件事：
  *   1. 段用 `<path>` 圆弧画（手算扇形最容易画坏）→ 打回，要求改用 circle 分段
  *   2. circle 分段的长度 / 起点与 `data-pct` 不符，或各段合起来不是一整圈
+ *   3. dasharray 一个周期（实画长 + 间隔）短于周长 → 同一段在一圈内重复出现、盖住别的段
+ *      （2026-11-27 会话 e47ce8ff：r=120 的环形图每段写成 `段长 377`，间隔只有半圈；
+ *      段长与起点都对，第 2 条全过，图上各段错位）
  */
+
+import { dashPatternLength } from './widgetArcStrokeFix';
 
 /** 每段两端合计扣掉的间隙（px），与提示词「实画长 Lᵢ − 2」同源。 */
 export const PIE_SEGMENT_GAP_PX = 2;
@@ -36,6 +41,8 @@ type PieSegment = {
   r: number;
   /** 实画长（stroke-dasharray 第一个数）。 */
   drawn: number;
+  /** dasharray 一个重复周期的长度；解析不了为 null。 */
+  pattern: number | null;
   /** stroke-dashoffset，缺省 0。 */
   offset: number;
   /** 段自身 transform 里的 rotate 角度（度），缺省 0。 */
@@ -61,6 +68,11 @@ const readNumber = (attrs: string, name: string): number | null => {
 
 const readAttr = (attrs: string, name: string): string | null =>
   new RegExp(`(?:^|\\s)${name}\\s*=\\s*"([^"]*)"`).exec(attrs)?.[1] ?? null;
+
+/** 读原始值：style 优先（CSS 覆盖属性），其次属性。 */
+const readRaw = (attrs: string, name: string): string | null =>
+  new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`, 'i').exec(readAttr(attrs, 'style') ?? '')?.[1]?.trim()
+  ?? readAttr(attrs, name);
 
 const hasDashArray = (attrs: string): boolean => /stroke-dasharray/i.test(attrs);
 
@@ -129,6 +141,7 @@ const parseSegments = (svg: string): PieSegment[] => {
       cy,
       r,
       drawn,
+      pattern: dashPatternLength(readRaw(attrs, 'stroke-dasharray')),
       offset: readNumber(attrs, 'stroke-dashoffset') ?? 0,
       rotate: rotate ? Number.parseFloat(rotate) : 0,
       pct: parsePct(readAttr(attrs, 'data-pct')),
@@ -163,18 +176,30 @@ const checkSegments = (segments: PieSegment[]): PieGeometryIssue[] => {
   const tolerance = Math.max(circumference * PIE_TOLERANCE_RATIO, PIE_MIN_TOLERANCE_PX);
   const formula = `周长 C = 2π×${round(r)} = ${round(circumference)}；第 i 段 stroke-dasharray="(C×占比ᵢ − ${PIE_SEGMENT_GAP_PX}) ${round(circumference)}"，stroke-dashoffset="−(前面各段 C×占比 之和)"`;
 
+  // 周期短于周长：这一段在一圈内会重复画、盖住后面的段。段长 / 起点对不对都要报。
+  const shortPeriod = segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => segment.pattern != null && segment.pattern < circumference - tolerance);
+  const periodIssues: PieGeometryIssue[] = shortPeriod.length === 0 ? [] : [{
+    kind: 'pie-segment-mismatch',
+    severe: true,
+    description: `饼图段${shortPeriod.slice(0, 3).map(({ segment, index }) => segmentName(segment, index)).join('、')}${shortPeriod.length > 3 ? ` 等 ${shortPeriod.length} 段` : ''}`
+      + `的 stroke-dasharray 一个周期（实画长 + 间隔）只有 ${round(shortPeriod[0].segment.pattern ?? 0)}，短于周长 ${round(circumference)}，`
+      + `同一段会在一圈内重复出现、盖住其他段。dasharray 第二个数（间隔）必须写周长 C 本身：${formula}。`,
+  }];
+
   if (segments.some(segment => segment.pct == null)) {
     // 没有占比可对：只核对各段合起来是不是一整圈。
     const covered = segments.reduce((sum, segment) => sum + segment.drawn + PIE_SEGMENT_GAP_PX, 0);
-    if (Math.abs(covered - circumference) <= tolerance) return [];
-    return [{
+    if (Math.abs(covered - circumference) <= tolerance) return periodIssues;
+    return [...periodIssues, {
       kind: 'pie-segment-mismatch',
       severe: true,
       description: `饼图各段实画长 + 间隙合计 ${round(covered)}，与周长 ${round(circumference)} 不符（${covered < circumference ? '缺一块' : '首尾重叠'}）。请按公式重算：${formula}；并给每段补上 data-pct。`,
     }];
   }
 
-  const issues: PieGeometryIssue[] = [];
+  const issues: PieGeometryIssue[] = [...periodIssues];
   const pctSum = segments.reduce((sum, segment) => sum + (segment.pct ?? 0), 0);
   // 起点角：段自身 rotate + 由 dashoffset 换算的角度（父级统一的 rotate(-90) 对所有段相同，不影响比较）。
   const startOf = (segment: PieSegment) => segment.rotate - (segment.offset / circumference) * 360;

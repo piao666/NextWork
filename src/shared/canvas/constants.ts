@@ -17,6 +17,43 @@ export type CanvasIpc = (typeof CanvasIpc)[keyof typeof CanvasIpc];
  */
 export const CANVAS_DOCUMENT_ID_RE = /^cv_[0-9a-f]{32}$/i;
 
+/**
+ * 裸卡片标记 `[cv_…]`：模型丢了 `embed ref="…"` 外壳，只把 view.id 套在方括号里。
+ *
+ * 2026-11-27（诊断包 a61e84ae，qwen3.6-plus「四城 1-6 月销量柱状图」）：提示词明确要求
+ * `[embed ref="<view_id>" … /]`，模型思考里也拿到了真实 view.id，正文却写成
+ * `[cv_a6c6d42c09e6465cbadbdc25ab8d9ce6]`。解析只认 `[embed`，id 原文露在正文里、卡片退回
+ * tool_result 路径；用户把这串 id 复制回来问「这是什么」。
+ *
+ * 只认真实 id 形态（32 位十六进制），不会误伤普通方括号文字；后面紧跟 `(` / `:` / `[`
+ * 的是 Markdown 链接 / 引用定义，前面紧挨反引号的是行内代码示例，都不算。renderer 与 main
+ * 的 embed 解析共用这一处判据。
+ */
+const BARE_CANVAS_REF_SOURCE = String.raw`(?<!\x60)\[(cv_[0-9a-f]{32})\](?![(:[])`;
+const BARE_CANVAS_REF_TEST_RE = new RegExp(BARE_CANVAS_REF_SOURCE, 'i');
+
+export interface BareCanvasRefMatch {
+  start: number;
+  end: number;
+  ref: string;
+}
+
+export const findBareCanvasRefs = (text: string): BareCanvasRefMatch[] => {
+  if (!text || !BARE_CANVAS_REF_TEST_RE.test(text)) return [];
+  const re = new RegExp(BARE_CANVAS_REF_SOURCE, 'gi');
+  const matches: BareCanvasRefMatch[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    matches.push({ start: match.index, end: match.index + match[0].length, ref: match[1] });
+  }
+  return matches;
+};
+
+/** 正文里有没有可能是卡片标记的写法（`[embed …]` 或裸 `[cv_…]`）—— 各处解析前的快速判断。 */
+export const hasCanvasEmbedMarker = (text: string): boolean => (
+  !!text && (text.toLowerCase().includes('[embed') || BARE_CANVAS_REF_TEST_RE.test(text))
+);
+
 export interface CanvasDocumentFetchResult {
   success: boolean;
   html?: string;

@@ -87,6 +87,18 @@ describe('findPieGeometryIssues', () => {
     expect(issues[0].description).toContain('缺一块');
   });
 
+  test('段长 / 起点都对但 dasharray 间隔不足一整圈 → 报周期过短，要求第二个数写周长', () => {
+    const half = ringSvg(ABC).replaceAll(` ${round(C)}"`, ` ${round(C / 2)}"`);
+    const issues = findPieGeometryIssues(half);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ kind: 'pie-segment-mismatch', severe: true });
+    expect(issues[0].description).toContain('「A」、「B」、「C」');
+    expect(issues[0].description).toContain(`短于周长 ${round(C)}`);
+    // 没标 data-pct 的同样报
+    const unannotated = ringSvg(ABC, { annotate: false }).replaceAll(` ${round(C)}"`, ` ${round(C / 2)}"`);
+    expect(findPieGeometryIssues(unannotated).some(issue => issue.description.includes('短于周长'))).toBe(true);
+  });
+
   test('非饼图不受影响：圆角连线（开放圆弧 path）、虚线装饰圆', () => {
     const flow = '<svg viewBox="0 0 400 300">'
       + '<path d="M100 50 L180 50 A10 10 0 0 1 190 60 L190 120" fill="none" marker-end="url(#arrow)"/>'

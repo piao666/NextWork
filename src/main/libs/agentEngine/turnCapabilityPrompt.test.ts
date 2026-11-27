@@ -273,6 +273,8 @@ describe('buildTurnCapabilityPrompt', () => {
     const noCapabilityPrompt = buildTurnCapabilityPrompt({ prompt: '你好' });
     expect(noCapabilityPrompt).toContain('## 对话内可视化');
     expect(noCapabilityPrompt).toContain('工具名是 `show_widget`');
+    // 诊断包 04df1110：数据图表请求不得改走 chart-visualization 出 PNG 文件。
+    expect(noCapabilityPrompt).toContain('不要读取 `chart-visualization` 等出图片文件的技能说明');
 
     const prompt = buildTurnCapabilityPrompt({
       prompt: '画一个用户登录流程图，不要生成文件',
@@ -508,6 +510,16 @@ describe('buildTurnCapabilityPrompt', () => {
     const render = buildWidgetRenderSystemPrompt(null);
     expect(render).toContain('**泳道图另有更紧的上限：节点 ≤ 8 个（含菱形）、跨泳道连线 ≤ 5 条、不画回退线**');
     expect(render).toContain('**菱形放在做这个判定的那条泳道，只在本泳道内分支**');
+  });
+
+  // 2026-11-27 会话 6b3aed25「采购申请审批流程」：「修改采购单」被画进部门主管泳道。
+  test('泳道归属：说明书按泳道分组写全节点，出图以说明书归属为准、优先于版式', () => {
+    const brief = buildTurnCapabilityPrompt({ prompt: '画采购申请泳道图', widgetRenderDelegated: true });
+    expect(brief).toContain('**泳道图说明书必须写明每个节点属于哪条泳道**');
+    expect(brief).toContain('**驳回后的修改、补充材料、重新提交放在发起人的泳道**');
+    const render = buildWidgetRenderSystemPrompt(null);
+    expect(render).toContain('**节点所属泳道以说明书为准，优先于上面所有版式规则**');
+    expect(render).toContain('**不要为了缩短连线、避开回退线把节点挪进别的泳道**');
   });
 
   // 2026-11-25 诊断包 a956a423：用户只说「画登录流程图」，说明书自行加风控 / 二次验证 / 锁定，17 节点。

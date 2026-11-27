@@ -864,6 +864,20 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(extractCanvasEmbedReferences('没有标记的正文')).toEqual([]);
   });
 
+  test('裸 `[cv_…]`（诊断包 a61e84ae，丢了 embed 外壳）也算引用；编造 id、链接、围栏里的不算', () => {
+    const text = [
+      `以下是销量对比：\n\n[${REAL_ID}]\n\n从数据可以看出`,
+      '[cv_placeholder]',
+      `[${REAL_ID}](https://example.com)`,
+      '```\n[cv_00000000000000000000000000000000]\n```',
+    ].join('\n');
+    expect(extractCanvasEmbedReferences(text)).toEqual([{ ref: REAL_ID }]);
+    expect(findDanglingCanvasEmbedRefs(extractCanvasEmbedReferences(`[${REAL_ID}]`), {
+      ...baseContext,
+      turnViewIds: new Set([REAL_ID]),
+    })).toEqual([]);
+  });
+
   test('现场形态：本轮零 show_widget + 编造 ref → 悬空', () => {
     const refs = extractCanvasEmbedReferences('[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]');
     expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual(['cv_placeholder']);

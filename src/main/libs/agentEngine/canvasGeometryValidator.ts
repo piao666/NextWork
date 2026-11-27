@@ -4,6 +4,7 @@ import { type AxisScaleIssue, findAxisScaleIssues } from './widgetAxisScale';
 import { type BriefCoverageIssue, type BriefCoverageNode, findBriefCoverageIssues } from './widgetBriefCoverage';
 import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
 import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetDataMarkBounds';
+import { findLaneAssignmentIssues, type LaneAssignmentIssue } from './widgetLaneAssignment';
 import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
 
@@ -37,6 +38,7 @@ import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometr
  *  14. 数据点 / 折线顶点跑出绘图区、数据图漏写 data-x / data-y（2026-11-26 诊断包 b765184e；见 widgetDataMarkBounds）
  *  15. 流程图漏画说明书里的节点 / 连线、节点框里没有文字（2026-11-26 会话 5c1b705d；见 widgetBriefCoverage、
  *      validateSvgAgainstBrief）
+ *  16. 泳道图节点画进了说明书没指定的泳道（2026-11-27 会话 6b3aed25；见 widgetLaneAssignment）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -69,6 +71,8 @@ interface SvgLineElement {
    * 只对它做；坐标轴 / 网格线 / 图例色块都不带箭头，贴着它们写字是数据图正常排版。
    */
   hasArrow: boolean;
+  /** 元素上 `mask="url(#id)"` 引用的遮罩 id（见 widgetLabelLineGap：压字处的线被挖掉）。 */
+  maskId?: string;
 }
 
 export interface CanvasGeometryIssue {
@@ -98,7 +102,8 @@ export interface CanvasGeometryIssue {
     | 'node-empty'
     | AxisScaleIssue['kind']
     | DataMarkBoundsIssue['kind']
-    | BriefCoverageIssue['kind'];
+    | BriefCoverageIssue['kind']
+    | LaneAssignmentIssue['kind'];
   description: string;
   /**
    * 给写说明书的对话模型看的说法（不带坐标，点名节点文字）；formatGeometryIssuesForBrief 优先用它。
@@ -133,6 +138,7 @@ export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']>
   'node-empty',
   'node-missing',
   'brief-edge-missing',
+  'node-wrong-lane',
 ]);
 
 export const countFlowSemanticIssues = (issues: readonly CanvasGeometryIssue[]): number =>
@@ -249,7 +255,7 @@ const classStyleOf = (attrs: string, classStyles: Map<string, string>): string =
  * 优先级：元素自身属性 / inline style → 元素 class 的 `<style>` 规则 → 外层 `<g>`
  * （`<g>` 自己的 class 规则也算它的声明）。
  */
-const parseTextElements = (svg: string): SvgTextElement[] => {
+export const parseTextElements = (svg: string): SvgTextElement[] => {
   const texts: SvgTextElement[] = [];
   const classStyles = parseClassStyles(svg);
   const withClassStyle = <T>(read: (attrs: string) => T | null) => (attrs: string): T | null =>
@@ -260,6 +266,13 @@ const parseTextElements = (svg: string): SvgTextElement[] => {
   const inheritedAnchor = buildInheritedGroupValueLookup(svg, readAnchorWithClass);
   const inheritedCentral = buildInheritedGroupValueLookup(svg, readCentralWithClass);
   const inheritedFontSize = buildInheritedGroupValueLookup(svg, readFontSizeWithClass);
+  // 外层 `<g>` 带 transform 的文字坐标不在根坐标系里（2026-11-27 诊断包「饼图异常」：图例项各包一层
+  // translate、局部坐标全是 (18,10)，被当成 5 段字叠在一起报 10 条 severe）。出图流水线会先把
+  // 平移分组展开（widgetGroupTranslateFlatten），展不开的按字面值比只会误报 —— 跳过。
+  const inheritedTransform = buildInheritedGroupValueLookup(
+    svg,
+    attrs => (/\stransform\s*=\s*"\s*[^"\s]/i.test(attrs) ? true : null),
+  );
   let match: RegExpExecArray | null;
   SVG_TEXT_RE.lastIndex = 0;
   while ((match = SVG_TEXT_RE.exec(svg))) {
@@ -270,6 +283,7 @@ const parseTextElements = (svg: string): SvgTextElement[] => {
     const y = num(attrs, 'y');
     if (x == null || y == null) continue;
     const offset = match.index;
+    if (inheritedTransform(offset)) continue;
     const fontSize = readFontSizeWithClass(attrs) ?? inheritedFontSize(offset) ?? 13;
     const anchor = readAnchorWithClass(attrs) ?? inheritedAnchor(offset) ?? 'start';
     const centralBaseline = readCentralWithClass(attrs) ?? inheritedCentral(offset) ?? false;
@@ -329,6 +343,8 @@ const parseRectElements = (svg: string): SvgRectElement[] => {
   return rects;
 };
 
+/** 元素上的 `mask="url(#id)"`（属性或 style 写法）。 */
+const MASK_REF_RE = /\bmask\s*[=:]\s*"?\s*url\(\s*#([^)\s]+)\s*\)/i;
 const MARKER_ATTR_RE = /\bmarker-(?:end|start)\s*[=:]\s*"?\s*([^";\s]+)/i;
 /** 只认终点箭头：端点贴边检查查的是箭头尖所在的那一端。 */
 export const MARKER_END_ATTR_RE = /\bmarker-end\s*[=:]\s*"?\s*([^";\s]+)/i;
@@ -392,6 +408,10 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
     const own = readOwnMarker(attrs);
     return own ?? inheritsArrow(offset);
   };
+  const maskOf = (attrs: string): { maskId?: string } => {
+    const maskId = MASK_REF_RE.exec(attrs)?.[1];
+    return maskId ? { maskId } : {};
+  };
   let match: RegExpExecArray | null;
   SVG_LINE_RE.lastIndex = 0;
   while ((match = SVG_LINE_RE.exec(svg))) {
@@ -402,7 +422,7 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
     const y2 = num(attrs, 'y2');
     if (x1 == null || y1 == null || x2 == null || y2 == null) continue;
     if (x1 === x2 && y1 === y2) continue;
-    lines.push({ x1, y1, x2, y2, hasArrow: resolveArrow(attrs, match.index) });
+    lines.push({ x1, y1, x2, y2, hasArrow: resolveArrow(attrs, match.index), ...maskOf(attrs) });
   }
   // path 里的 M x,y L x,y / H / V 直线段也算线（模型常用 path 画连线）。
   // 2026-11-26 会话 94266bd2：原先只取起点和终点连成一条线，回退折线
@@ -424,7 +444,7 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
           const [x1, y1] = points[i];
           const [x2, y2] = points[i + 1];
           if (x1 === x2 && y1 === y2) continue;
-          lines.push({ x1, y1, x2, y2, hasArrow });
+          lines.push({ x1, y1, x2, y2, hasArrow, ...maskOf(match[1] ?? '') });
         }
       }
       continue;
@@ -441,7 +461,20 @@ const parseLineElements = (svg: string): SvgLineElement[] => {
     if (!Number.isFinite(startX) || !Number.isFinite(startY)
       || !Number.isFinite(endX) || !Number.isFinite(endY)) continue;
     if (startX === endX && startY === endY) continue;
-    lines.push({ x1: startX, y1: startY, x2: endX, y2: endY, hasArrow });
+    lines.push({ x1: startX, y1: startY, x2: endX, y2: endY, hasArrow, ...maskOf(match[1] ?? '') });
+  }
+  // polyline 同样逐段算（2026-11-27「采购申请审批泳道图」：H-V 折线连线压在泳道名上，
+  // 原先只认 line / path，折线压字完全查不到）。
+  for (const polyline of svg.matchAll(/<polyline\b([^>]*)\/?>/gi)) {
+    const attrs = polyline[1] ?? '';
+    const points = parsePointList(/\bpoints="([^"]*)"/.exec(attrs)?.[1] ?? '');
+    const hasArrow = resolveArrow(attrs, polyline.index ?? 0);
+    for (let i = 0; i + 1 < points.length; i += 1) {
+      const [x1, y1] = points[i];
+      const [x2, y2] = points[i + 1];
+      if (x1 === x2 && y1 === y2) continue;
+      lines.push({ x1, y1, x2, y2, hasArrow, ...maskOf(attrs) });
+    }
   }
   return lines;
 };
@@ -737,7 +770,8 @@ const boxInter = (a: { x: number; y: number; w: number; h: number }, b: { x: num
   Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x))
   * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
 
-const boxContainsLoose = (outer: LayoutBox, inner: LayoutBox): boolean => inner.x >= outer.x - 1 && inner.y >= outer.y - 1
+type PlainBox = { x: number; y: number; w: number; h: number };
+const boxContainsLoose = (outer: PlainBox, inner: PlainBox): boolean => inner.x >= outer.x - 1 && inner.y >= outer.y - 1
   && inner.x + inner.w <= outer.x + outer.w + 1 && inner.y + inner.h <= outer.y + outer.h + 1;
 
 const pointInBox = (px: number, py: number, box: { x: number; y: number; w: number; h: number }, pad = 0): boolean =>
@@ -1120,7 +1154,7 @@ const findBriefCoverageGeometryIssues = (svg: string, brief: string, title?: str
   }));
   const hasCurvedWires = [...body.matchAll(/<path\b[^>]*\bd="([^"]*)"/gi)]
     .some(match => !/[Zz]/.test(match[1]) && tracePathPoints(match[1]) == null);
-  return findBriefCoverageIssues({
+  const coverage: CanvasGeometryIssue[] = findBriefCoverageIssues({
     brief,
     title,
     texts: texts.map(text => text.content),
@@ -1128,6 +1162,26 @@ const findBriefCoverageGeometryIssues = (svg: string, brief: string, title?: str
     wires: parseWires(body),
     hasCurvedWires,
   });
+  // 泳道归属：泳道区域取「不是节点框」的矩形（泳道背景、表头）。
+  const laneRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+  for (const match of body.matchAll(/<rect\b([^>]*)\/?>/gi)) {
+    const attrs = match[1] ?? '';
+    const x = layoutNum(attrs, 'x');
+    const y = layoutNum(attrs, 'y');
+    const w = layoutNum(attrs, 'width');
+    const h = layoutNum(attrs, 'height');
+    if (x == null || y == null || w == null || h == null || w <= 0 || h <= 0) continue;
+    if (nodes.some(node => node.x === x && node.y === y && node.w === w && node.h === h)) continue;
+    laneRects.push({ x, y, w, h });
+  }
+  const lane: CanvasGeometryIssue[] = findLaneAssignmentIssues({
+    brief,
+    title,
+    texts: texts.filter((text): text is { x: number; y: number; content: string } => text.x != null && text.y != null),
+    nodes: labeledNodes,
+    rects: laneRects,
+  });
+  return [...lane, ...coverage];
 };
 
 /**
@@ -1158,7 +1212,7 @@ const findFlowConnectivityIssues = (svg: string): CanvasGeometryIssue[] => {
   // 闭合 path 画的形状（菱形之外还有平行四边形等）都算箭头的落点，否则指向它们的箭头全被当成
   // 指向空白（历史回放首轮误报的主力）。菱形 parseShapes 已收，重复一份不影响判定。
   const closedPaths: Shape[] = [];
-  for (const match of body.matchAll(/<path[^>]*d="([^"]*[Zz][^"]*)"/gi)) {
+  for (const match of body.matchAll(/<path\b[^>]*\bd="([^"]*[Zz][^"]*)"/gi)) {
     const points = tracePathPoints(match[1]);
     if (points && points.length >= 4) closedPaths.push({ kind: 'polygon', points });
   }
@@ -1682,7 +1736,7 @@ const rectContains = (
  * 判据取「包住别的矩形」而不是「面积大」：大节点框（一张宽卡片）里没有子矩形，仍然
  * 要查文字有没有压上去。
  */
-const findContainerRects = <T extends { x: number; y: number; w: number; h: number }>(rects: T[]): Set<T> => {
+export const findContainerRects = <T extends { x: number; y: number; w: number; h: number }>(rects: T[]): Set<T> => {
   const containers = new Set<T>();
   for (const outer of rects) {
     if (rects.some(inner => inner !== outer
@@ -2115,6 +2169,27 @@ const findDataBarKeys = (svg: string): Set<string> => {
 const NODE_LABEL_INSET_PX = 2;
 
 /**
+ * `<mask id>` 里挖空（fill 黑色）的矩形，按 mask id 索引（见 widgetLabelLineGap）。
+ * 连线挂着这个 mask、文字落在挖空区里 = 压字的那段线已经去掉，不算压线。
+ */
+const parseMaskHoles = (svg: string): Map<string, LayoutBox[]> => {
+  const holes = new Map<string, LayoutBox[]>();
+  for (const mask of svg.matchAll(/<mask\b([^>]*)>([\s\S]*?)<\/mask>/gi)) {
+    const id = /\bid="([^"]*)"/.exec(mask[1] ?? '')?.[1];
+    if (!id) continue;
+    const boxes: LayoutBox[] = [];
+    for (const rect of (mask[2] ?? '').matchAll(/<rect\b([^>]*)\/?>/gi)) {
+      const attrs = rect[1] ?? '';
+      if (!/\bfill\s*[=:]\s*"?\s*(?:black|#000(?:000)?)\b/i.test(attrs)) continue;
+      const [x, y, w, h] = [num(attrs, 'x'), num(attrs, 'y'), num(attrs, 'width'), num(attrs, 'height')];
+      if (x != null && y != null && w != null && h != null && w > 0 && h > 0) boxes.push({ x, y, w, h, rounded: false });
+    }
+    holes.set(id, boxes);
+  }
+  return holes;
+};
+
+/**
  * 校验一份 SVG 的几何（导出给测试直接用）。
  * 返回 issues 数组；空数组 = 通过。
  */
@@ -2125,7 +2200,8 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const viewH = viewBoxMatch ? Number.parseFloat(viewBoxMatch[2]) : null;
 
   const texts = parseTextElements(svg);
-  const rects = parseRectElements(svg);
+  // 遮罩里的矩形（整画布白底、挖空块）不是图上的框。
+  const rects = parseRectElements(svg.replace(/<mask\b[\s\S]*?<\/mask>/gi, ''));
   const lines = parseLineElements(svg);
   // 标签压线只对「连线」查（2026-11-17 会话 b7027e6e）：数据图的坐标轴 / 网格线 /
   // 图例色块不带箭头，x 轴「Q1」贴轴、数值「610」挨网格线、「产品 A」挨图例线都是
@@ -2134,6 +2210,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const connectorLines = lines.filter(line => line.hasArrow);
   const containerRects = findContainerRects(rects);
   const dataBarKeys = findDataBarKeys(svg);
+  const maskHoles = parseMaskHoles(svg);
 
   for (const text of texts) {
     // 节点框内的正常标签（文字中心在框内、且文字整个收在框里）：线连的就是这个框，
@@ -2164,9 +2241,15 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
     // 2026-11-17：轴线刻度标签贴轴是数据图正常形态（见 isAxisTickLabel 注释），
     // 线检测跳过 —— 否则折线图 y 轴刻度全部误报，模型改到预算烧光也过不了。
     const isTickLabel = isAxisTickLabel(text, lines);
-    // 1. 文字与连线相交（框内标签、轴刻度标签跳过；只查带箭头的连线）
-    if (!isNodeLabel && !isTickLabel) {
+    // 2026-11-27「采购申请审批泳道图」：泳道名「申请人」「部门主管」写在泳道背景（容器）里，
+    // 背景远大于文字，被当成「框内标签」，回退线竖穿泳道名整段没查。容器不是文字的宿主框：
+    // 只有落在容器里、没有别的非容器框收着的文字，压线照查。（压框 / 窄间隙仍按原判据。）
+    const isNodeLabelForLines = isNodeLabel && rects.some(rect => !containerRects.has(rect)
+      && textCx >= rect.x && textCx <= rect.x + rect.w && textCy >= rect.y && textCy <= rect.y + rect.h);
+    // 1. 文字与连线相交（框内标签、轴刻度标签跳过；只查带箭头的连线；压字处已被遮罩挖空的线跳过）
+    if (!isNodeLabelForLines && !isTickLabel) {
       for (const line of connectorLines) {
+        if (line.maskId && maskHoles.get(line.maskId)?.some(hole => boxContainsLoose(hole, text.bbox))) continue;
         if (lineIntersectsBbox(line, text.bbox)) {
           issues.push({
             kind: 'text-line-overlap',
@@ -2343,6 +2426,7 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'node-empty': '有节点框里没有文字（空框）',
   'node-missing': '说明书里的节点没有画出来',
   'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',
+  'node-wrong-lane': '节点画进了说明书没指定的泳道',
 };
 
 /** 节点较多时建议拆图的阈值（几何问题条数）。 */

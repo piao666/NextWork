@@ -53,6 +53,7 @@
  */
 
 import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -1212,11 +1213,18 @@ const fencedSpans = (text: string): Array<[number, number]> => {
  * 与 renderer 的 splitAssistantContentByCanvasEmbeds 同一套语义的**最小子集**：
  * 跳过代码围栏里的示例、弯引号按 ASCII 处理、`target` 不是 assistant_message 的忽略。
  * 结尾杂字符（`/]`、`/>`、`/"]`）不影响 —— 属性按 key="value" 单独抽取。
+ * 裸 `[cv_…]` 引用排在最前（只用于判悬空 / 收集，顺序无关）。
  */
 export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference[] {
-  if (!text || !text.toLowerCase().includes('[embed')) return [];
+  if (!hasCanvasEmbedMarker(text)) return [];
   const fences = fencedSpans(text);
   const refs: CanvasEmbedReference[] = [];
+  // 裸 `[cv_…]`（2026-11-27 诊断包 a61e84ae，丢了 embed 外壳）renderer 也按卡片渲染，
+  // 这里同样算引用 —— 否则「已引用卡片」与悬空判断都和界面对不上。
+  for (const bare of findBareCanvasRefs(text)) {
+    if (fences.some(([s, e]) => bare.start >= s && bare.start < e)) continue;
+    refs.push({ ref: bare.ref });
+  }
   CANVAS_EMBED_TAG_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = CANVAS_EMBED_TAG_RE.exec(text))) {
