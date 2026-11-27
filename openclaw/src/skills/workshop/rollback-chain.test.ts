@@ -365,10 +365,14 @@ describe("rollbackSkillVersion", () => {
     expect(await fs.readFile(skillFile, "utf8")).toContain("# V1");
   });
 
-  // 1125c（产品推翻撤销线）：链空 = 原版行为 skipped「no rollback chain」——
-  // 不再做老表快照兜底恢复（那条是撤销线的一部分，已删）。老表里有快照也照旧
-  // skipped：这是产品口径（最后一个版本回退提示原文案），不是数据缺失。
-  it("链空时 skipped（no rollback chain，老表有快照也一样）", async () => {
+  // 1127 翻案（原「链空时 skipped，老表有快照也一样」）：
+  // 1125c 那条断言的前提是「链是唯一真相，链空 = 没有历史」。但 1127 查明链表
+  // 自 11-17 上线起**从未在真实环境被建出来过**（见 store-sqlite-schema.ts 的
+  // ensureRollbackChainSchema）—— 所谓「链空」其实是建表遗漏的 bug，旧表里的
+  // 快照才是真实存在的历史。修复后 ensure 会把旧表快照回填进链，于是这个
+  // 场景（= 测试机的真实局面：已采纳 + 旧表有快照 + 链上没行）回退**成功**，
+  // 恢复的正是旧表快照的内容。
+  it("链空但老表有快照：回填后回退成功，恢复旧表快照内容", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });
     const skillFile = await writeSkill(workspaceDir, "daily-brief", "# 进化后\n");
@@ -393,18 +397,22 @@ describe("rollbackSkillVersion", () => {
       symlinkPolicy,
       env: testState.env,
     });
-    expect(outcome.status).toBe("skipped");
-    if (outcome.status === "skipped") {
-      expect(outcome.reason).toContain("no rollback chain");
-    }
-    // 磁盘未动、提案状态保持 applied。
-    expect(await fs.readFile(skillFile, "utf8")).toContain("# 进化后");
+    expect(outcome.status).toBe("ok");
+    // 恢复的是旧表快照里的内容，不是凭空造的。
+    expect(await fs.readFile(skillFile, "utf8")).toContain("# 上一条提案的产出");
+    // 回填出来的链行此刻已被这次回退标记。
+    const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testState.env });
+    expect(chain).toHaveLength(1);
+    expect(chain[0]?.proposalId).toBe(clicked.id);
+    expect(chain[0]?.rolledBackAt).not.toBeNull();
+    // 提案状态保持 applied（回退不改提案状态 —— 1125c 口径）。
     const row = database.db
       .prepare("SELECT status FROM skill_workshop_proposals WHERE proposal_id = ?")
       .get(clicked.id) as { status: string } | undefined;
     expect(row?.status).toBe("applied");
   });
 
+  // 真正的「没有历史」：链空、老表也没快照 —— 仍 skipped（初始版本提示框）。
   it("链空且老表也没有快照：skipped（no rollback chain）", async () => {
     const workspaceDir = testState.path("workspace");
     await fs.mkdir(workspaceDir, { recursive: true });

@@ -63,6 +63,7 @@ import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 // tsdown 构建闸的 INEFFECTIVE_DYNAMIC_IMPORT 判词），这里统一改静态。
 import { inspectSkillProposal, listSkillProposals } from "./service-query.js";
 import { readStoredProposal } from "./store-sqlite-record.js";
+import { ensureSkillWorkshopSchema } from "./store-sqlite-schema.js";
 import type { SkillProposalRecord } from "./types.js";
 
 const log = createSubsystemLogger("skills/workshop");
@@ -94,6 +95,29 @@ function chainDb(options: OpenClawStateDatabaseOptions = {}) {
 }
 
 /**
+ * 1127：读写链之前先保证链表存在（治本的另一半）。
+ *
+ * 只补建表语句还不够 —— 链表的读写函数此前**不自带**建表保证，全靠「之前有
+ * 别的调用顺带触发过 `ensureSkillWorkshopSchema`」这个隐含前提。前提一旦不成立
+ * （新装机器首次调用、调用顺序调整），就会重演「静默跳过、数据不丢但永远读不到」。
+ * 所以这里显式 ensure，读写链的路径自给自足。
+ *
+ * 走 `ensureSkillWorkshopSchema`（而不是只调链表专用的那个）：链表的
+ * proposal_id 有外键指向 skill_workshop_proposals，全新机器首次调用时必须先把
+ * 工坊全表建齐。它内部在「本连接已建过」的缓存命中时会再调一次**不看缓存**的
+ * `ensureRollbackChainTable` —— 所以每次走到这里，链表都真的存在。
+ *
+ * 传了外部 `database` 句柄或只读打开时不能建表（外部句柄的调用方自己负责建表，
+ * 只读场景读不到就按空处理）—— 这两种情况原样返回。
+ */
+function ensureChainSchema(options: OpenClawStateDatabaseOptions = {}): void {
+  if (options.database || options.readOnly) {
+    return;
+  }
+  ensureSkillWorkshopSchema(options.env ? { env: options.env } : {});
+}
+
+/**
  * 追加一条链记录（apply 时调用；**不覆盖**已有行，形成完整链）。
  *
  * `sequence` 分配：同一 `target_skill_file` 取 `MAX(sequence) + 1`。
@@ -111,8 +135,15 @@ export async function appendRollbackChainEntry(params: {
   store?: OpenClawStateDatabaseOptions;
 }): Promise<RollbackChainEntry | null> {
   const skillFile = canonicalizePath(params.targetSkillFile);
+  ensureChainSchema(params.store);
   const { database } = chainDb(params.store);
   if (!tableExists(database.db, "skill_workshop_rollback_chain")) {
+    // 1127：走到这里说明 ensure 没能建出表（只读句柄 / 传了外部 database）。
+    // 以前这里静默 return null —— 正是链表十年没人发现的洞。必须留痕。
+    log.warn(
+      `rollback chain table unavailable; skip chain entry for proposal ${params.proposalId} ` +
+        `(store readOnly=${Boolean(params.store?.readOnly)} externalDb=${Boolean(params.store?.database)})`,
+    );
     return null;
   }
   const now = new Date().toISOString();
@@ -172,6 +203,7 @@ export function listRollbackChain(
   options: OpenClawStateDatabaseOptions = {},
 ): RollbackChainEntry[] {
   const skillFile = canonicalizePath(params.targetSkillFile);
+  ensureChainSchema(options);
   const { database, kysely } = chainDb(options);
   if (!tableExists(database.db, "skill_workshop_rollback_chain")) {
     return [];
@@ -269,6 +301,33 @@ export type RollbackOutcome =
  * 3. 活跃版本必须带 `previous_content` 快照（没有快照就退不了）。
  */
 export async function rollbackSkillVersion(params: {
+  workspaceDir: string;
+  targetSkillFile: string;
+  /** 提案作用域的 agent（供回退后的 pending→stale 转移用，与 reject/apply 输入同源）。 */
+  agentId?: string;
+  /** 用于定位提案记录与目标锁的读库选项。 */
+  proposal: SkillProposalRecord;
+  /** 与正常 apply 同一份（`allowSymlinkTargetWrites` 解析结果）。 */
+  symlinkPolicy: {
+    allowWrites: boolean;
+    allowedTargetRealPaths: readonly string[];
+  };
+  env?: NodeJS.ProcessEnv;
+  now?: number;
+}): Promise<RollbackOutcome> {
+  // 1127：出口统一留痕。回退被跳过（skipped）以前**一行日志都不打**，排查
+  // 「暂无可回退的版本」时网关日志里查不到任何线索，只能靠取证脚本翻库。
+  // ok / skipped 都在这里记一笔；不改任何分支的判定与返回值。
+  const outcome = await rollbackSkillVersionUnlogged(params);
+  if (outcome.status === "skipped") {
+    log.info(
+      `rollback skipped for ${path.resolve(params.targetSkillFile)}: ${outcome.reason}`,
+    );
+  }
+  return outcome;
+}
+
+async function rollbackSkillVersionUnlogged(params: {
   workspaceDir: string;
   targetSkillFile: string;
   /** 提案作用域的 agent（供回退后的 pending→stale 转移用，与 reject/apply 输入同源）。 */
