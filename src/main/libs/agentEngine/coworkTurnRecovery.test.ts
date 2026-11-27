@@ -943,6 +943,23 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     )).toEqual([]);
   });
 
+  // 2026-11-27 诊断包 050614b3：模型把 view.id 的 `aae` 抄成 `eaa`，盘上没有该文档。
+  test('抄错几个字符的 view.id：能映射回本轮卡片 → 不算；离本轮卡片都远 → 仍悬空', () => {
+    const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+    const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+    const refs = extractCanvasEmbedReferences(`[embed ref="${typoId}" height="300" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set([realId, 'cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set(['cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([typoId]);
+  });
+
   test('悬空可重试，且重驱判词点名悬空的 ref', () => {
     expect(classifyTurnRetryFailure({ danglingCanvasEmbed: true })).toBe('retryable');
     const directive = buildTurnRecoveryDirective({ danglingCanvasEmbedRefs: ['cv_placeholder'] });

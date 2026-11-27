@@ -54,6 +54,7 @@
 
 import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
 import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -1357,7 +1358,9 @@ export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference
  * 那边能映射上的，这里一律不打回）：
  *   1. ref 是本轮 show_widget 返回的 view.id；
  *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
- *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）。
+ *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
+ *   4. ref 是真实 id 形态、与本轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
+ *      findNearCanvasDocumentId 映射回原卡片；2026-11-27 诊断包 050614b3）。
  *
  * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
  * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
@@ -1375,6 +1378,7 @@ export function findDanglingCanvasEmbedRefs(
   for (const { ref, title } of references) {
     if (context.turnViewIds.has(ref)) continue;
     if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
+    if (findNearCanvasDocumentId(ref, context.turnViewIds)) continue;
     if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
     if (!dangling.includes(ref)) dangling.push(ref);
   }

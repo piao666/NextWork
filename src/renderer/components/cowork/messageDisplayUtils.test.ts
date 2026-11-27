@@ -1673,6 +1673,41 @@ test('resolveCanvasEmbedPayload: drops fabricated cv_-prefixed refs that are not
   }
 });
 
+// 2026-11-27（诊断包 050614b3）：模型把 `cv_00beba53ce064b52aae…` 抄成 `cv_00beba53ce064b52eaa…`。
+// 错 id 形态合法，原先被当「引用历史图」放行 → Canvas document HTTP 404 空白卡片。
+test('resolveCanvasEmbedPayload: maps a mistyped view.id back to this turn\'s card', () => {
+  const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+  const otherId = 'cv_a229caa730a648bf9ca63e1ed0f2cd53';
+  const sources = [
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${otherId}/index.html`, viewId: otherId, title: '一年中什么时候买最便宜' },
+      aliases: ['promo-price-timeline', '一年中什么时候买最便宜'],
+    },
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${realId}/index.html`, viewId: realId, title: '下单前四步自查' },
+      aliases: ['order-checklist-flow', '下单前四步自查'],
+    },
+  ];
+  const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+  // 带标题（现场原文）与不带标题都要映射回去。
+  for (const marker of [
+    `[embed ref="${typoId}" title="下单前四步自查" height="300" />`,
+    `[embed ref="${typoId}" height="300" /]`,
+  ]) {
+    const [segment] = splitAssistantContentByCanvasEmbeds(marker);
+    if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+    const resolved = resolveCanvasEmbedPayload(segment.payload, sources);
+    expect(resolved?.viewId).toBe(realId);
+    expect(resolved?.url).toBe(`/__openclaw__/canvas/documents/${realId}/index.html`);
+    expect(resolved?.preferredHeight).toBe(300);
+  }
+  // 与本轮卡片都差很远的真实 id 仍按「引用历史图」放行，不会被误映射。
+  const historyId = 'cv_e940905e6906474081e73a9a68591aa4';
+  const [history] = splitAssistantContentByCanvasEmbeds(`[embed ref="${historyId}" /]`);
+  if (history.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(history.payload, sources)?.viewId).toBe(historyId);
+});
+
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，
 // 文件名整段丢了。两个入口（文件工具取 basename、shell 命令抽路径）都要挡住残片，
 // 挡住之后退回泛化文案，而不是把半个符号当文件名显示。

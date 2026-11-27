@@ -11,6 +11,7 @@ import {
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import { CANVAS_DOCUMENT_ID_RE, findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -1346,8 +1347,8 @@ export const getCanvasWidgetAliases = (toolInput: unknown): string[] => {
  * 2026-11-12 实测：模型在 show_widget 还没返回时就写了 `[embed ref="login_flow" /]`，
  * ref 用的是它自己传的 `name`，不是工具返回的 `view.id`；拿到结果后又写了一次
  * `[embed ref="cv_f59b…" /]`。客户端按 ref 直接拼 URL，第一张 404，第二张正常 ——
- * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title / 卡片标题」把 ref
- * 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
+ * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title → 抄错几个字符的 view.id
+ * → 卡片标题」把 ref 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
  * 避免露出 404 卡片。
  */
 export const resolveCanvasEmbedPayload = (
@@ -1370,15 +1371,23 @@ export const resolveCanvasEmbedPayload = (
     source.aliases.includes(ref) || source.payload.title === ref
   ));
   if (byAlias) return merge(byAlias);
-  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
-  // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
-  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
+  // 2026-11-27（诊断包 050614b3）：模型抄 view.id 抄错几个字符（`…52aae…` 写成 `…52eaa…`），
+  // 错 id 形态合法，原先直接当「引用历史图」放行 → 404 空白卡片。先按「只差几个字符」
+  // 映射回本轮卡片，再按标题映射，两者都对不上才放行真实 id 形态。
+  const nearId = findNearCanvasDocumentId(ref, sources.map((source) => source.payload.viewId));
+  if (nearId) {
+    const byNearId = sources.find((source) => source.payload.viewId === nearId);
+    if (byNearId) return merge(byNearId);
+  }
   if (embed.title) {
     const byTitle = [...sources].reverse().find((source) => (
       source.payload.title === embed.title || source.aliases.includes(embed.title!)
     ));
     if (byTitle) return merge(byTitle);
   }
+  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
+  // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
+  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
   return null;
 };
 
