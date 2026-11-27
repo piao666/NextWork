@@ -1139,6 +1139,58 @@ test('存量暂停通知后有成功回复：warning 收掉，回消息流卡片
   expect(result).toBeNull();
 });
 
+// [2026-11-27 用户拍板] 模型不可用族的静默完成豁免：恢复链换回原模型后，钉模型的
+// 「模型不可用」报错与 Auto 过渡轮的静默完成条交替出现——静默完成原先算「推进」把
+// warning 收掉，「当前任务模型已不可用」永远挂不到输入框上方；而模型不可用不是
+// 会被对话推进消化掉的问题，warning 必须一直挂到用户换模型。现场：14:45
+// 「查询北京天气」手动执行只看到「已完成 · 无需回复」，模型不可用的 warning 被吞。
+test('模型不可用报错后面的静默完成条不再压掉它的 warning', () => {
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '查询北京天气'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '当前任务模型已不可用，请重新选择',
+      metadata: { error: 'model not allowed: lobsterai-server/qwen3.5-flash', isError: true },
+    }),
+    message({
+      id: 's1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ]);
+
+  // warning 由前面那条模型不可用报错出面（不再是 null 被静默完成口吞掉）。
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
+  expect(result?.title).toBe(i18nService.t('coworkErrorModelUnavailable'));
+});
+
+// 反向钉子：其它报错（非模型不可用族）后面的静默完成照旧历史化 —— 豁免只给
+// 模型不可用族，不许把「报错后静默完成 ⇒ 历史化」的通用规则改掉。
+test('其它报错后面的静默完成条照旧历史化（warning 收掉）', () => {
+  const SILENT_COPY = i18nService.t('coworkErrorCronSilentCompletion');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '查询北京天气'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: 'LLM idle timeout',
+      metadata: { error: 'LLM idle timeout', isError: true },
+    }),
+    message({
+      id: 's1',
+      type: 'system',
+      content: SILENT_COPY,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    }),
+  ]);
+
+  expect(result).toBeNull();
+});
+
 // 防扩大闸：别的 key 的 errorKey-only 中性告知**不许**因为这次兼容变成 error-bearing
 //（CronSilentCompletion 是成功的一种形态，弹 warning 会把成功轮渲染成红色待办）。
 test('CronSilentCompletion 的 errorKey-only 形态仍不算错误', () => {
