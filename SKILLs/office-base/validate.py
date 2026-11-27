@@ -248,11 +248,18 @@ def main():
             ]
         case "xlsx":
             # --- Local modification: 改做 XML 良构检查并明示范围 -----------
+            # nextclaw-mod 2026-11-27：原文案指向 xlsx 技能的 recalc.py，但本机无
+            # LibreOffice/soffice，该脚本执行必然失败（死路）。改为指向公式重算章节
+            # 的读回自检替代，避免调用方照着去跑一条必定报错的命令。
             exts = ", ".join(k for k, v in sorted(OOXML_FAMILY.items()) if v == "xlsx")
             print(
                 f"NOTE: XSD schema validation is NOT performed for xlsx-family files "
                 f"({exts}). Only XML well-formedness is checked below. "
-                "For formula-error checking, use the xlsx skill's recalc.py."
+                "Formula-error checking is NOT available here: the xlsx skill's "
+                "recalc.py requires LibreOffice/soffice, which is not installed and "
+                "cannot be installed on this host. See the xlsx skill's "
+                "formula-recalculation section for the read-back self-check that "
+                "replaces it (assert on formula strings, not cached values)."
             )
             ok = _check_xml_wellformed(unpacked_dir)
             if temp_dir_ctx is not None:

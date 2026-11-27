@@ -11,6 +11,18 @@
     1. zip 可打开，且 package 内 part 数 >= --min-parts
     2. 主文档段落数 >= --min-paragraphs
     3. 主文档文本字符总数 >= --min-text-chars
+    4. 传了 --baseline 时：媒体/图形/图表 part 数与 cellimages 存在性
+       相对原文件只增不减（见下）
+
+--baseline <原文件>（仅 xlsx 族，docx/pptx 传了直接报错退出 2）：
+    背景：WPS 表格的单元格图片存在 xl/cellimages.xml + xl/media/*，
+    openpyxl / SheetJS 全量重写保存会静默丢掉这些 part，而 parts/文本
+    字符数这些指标完全不掉 → 「图片全灭」仍能 passed:true。
+    断言：media 文件数、xl/drawings/drawing*.xml 数、xl/charts/chart*.xml 数
+    相对 baseline 均不得减少，且 baseline 有 cellimages.xml 时产物也必须仍有。
+    任一减少 → passed:false，actual.baseline_diff 给出 baseline/actual 对比。
+    计数口径由 xlsx_facts.py 统一提供，与 xlsx_probe.py 完全一致。
+    可与 --min-parts / --expect-title 叠加，全部通过才算 PASS。
 
 主文档定位：
     docx -> word/document.xml
@@ -20,6 +32,7 @@
 
 用法：
     python content_assert.py <file> [--min-parts N] [--min-paragraphs N] [--min-text-chars N]
+                             [--expect-title TEXT] [--baseline <original.xlsx>]
 
 输出：单行 JSON 到 stdout
     {"passed": true,  "actual": {"parts": .., "paragraphs": .., "text_chars": ..}}
@@ -33,6 +46,13 @@ import json
 import sys
 import zipfile
 from pathlib import Path
+
+# --- Windows embeddable Python（_pth）不把脚本目录放进 sys.path ---------------
+# 与 validate.py 同一处理：显式前置自身目录，才能 `from xlsx_facts import ...`。
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+# ---------------------------------------------------------------------------
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -278,6 +298,42 @@ def _leading_text(zf: zipfile.ZipFile, family: str, limit: int = 400) -> str:
     return out.strip()
 
 
+def _baseline_compare(zf, baseline_path: Path) -> tuple:
+    """包完整性断言：产物相对 baseline 的图片/图形/图表 part 只增不减。
+
+    返回 (ok, detail, reason)。detail 为 baseline/actual 对比明细，直接写进 JSON。
+    计数口径来自 xlsx_facts（与 xlsx_probe.py 共用，避免两份口径漂移）。
+    """
+    from xlsx_facts import xlsx_facts
+
+    with zipfile.ZipFile(baseline_path) as bzf:
+        base = xlsx_facts(bzf)
+    cur = xlsx_facts(zf)
+
+    detail = {}
+    for k in ("media_count", "drawings_count", "charts_count", "dispimg_cells"):
+        detail[k] = {"baseline": base[k], "actual": cur[k]}
+    detail["cellimages_part"] = {
+        "baseline": base["cellimages_part"],
+        "actual": cur["cellimages_part"],
+    }
+
+    lost = [
+        f"{k} {cur[k]} < baseline {base[k]}"
+        for k in ("media_count", "drawings_count", "charts_count")
+        if cur[k] < base[k]
+    ]
+    if base["cellimages_part"] and not cur["cellimages_part"]:
+        lost.append("cellimages.xml 存在，产物中已消失")
+    if lost:
+        return False, detail, (
+            "package integrity regressed vs baseline: " + "; ".join(lost)
+            + " (a full rewrite save (openpyxl/SheetJS) drops WPS cell images - "
+            "use a part-preserving path)"
+        )
+    return True, detail, None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Assert minimum content volume in an OOXML package "
@@ -294,6 +350,14 @@ def main() -> int:
     ap.add_argument("--expect-title", default=None,
                     help="Substring that MUST appear in the leading text "
                          "(guards against cross-task content mix-ups)")
+    # nextclaw-mod 2026-11-27：拦「图片全灭」。WPS 把单元格图片放 xl/cellimages.xml +
+    # xl/media，openpyxl/SheetJS 全量重写保存静默丢光（实测 738 张归零），而
+    # parts/文本字符数一个不掉 → 上一版门禁照样 PASS。--baseline 传原文件，
+    # 断言 media/drawings/charts 数只增不减、cellimages 存在性不退化。
+    # 仅 xlsx 族有效（其余家族的图片落点在别处，本断言不覆盖，故直接报错而非放行）。
+    ap.add_argument("--baseline", default=None, metavar="ORIG.xlsx",
+                    help="xlsx-family only: original file to compare package "
+                         "integrity against (media/drawings/charts must not decrease)")
     args = ap.parse_args()
 
     path = Path(args.path)
@@ -329,6 +393,25 @@ def main() -> int:
     min_parts = d["min_parts"] if args.min_parts is None else args.min_parts
     min_paras = d["min_paragraphs"] if args.min_paragraphs is None else args.min_paragraphs
     min_chars = d["min_text_chars"] if args.min_text_chars is None else args.min_text_chars
+
+    # --baseline 只覆盖 xlsx 族的 part 布局（cellimages/media/drawings/charts）。
+    # docx/pptx 的图片落在 word/media、ppt/media 且由 rels 引用，此处不做断言，
+    # 明示报错好过静默忽略让调用方误以为「已做包完整性检查」。
+    baseline_path = None
+    if args.baseline is not None:
+        if family != "xlsx":
+            print(json.dumps({"passed": False,
+                              "reason": f"--baseline is xlsx-family only; {path.suffix!r} "
+                                        f"is {family}. Usage: content_assert.py "
+                                        f"<file.xlsx> --baseline <original.xlsx>",
+                              "actual": {}}, ensure_ascii=False))
+            return 2
+        baseline_path = Path(args.baseline)
+        if not baseline_path.is_file():
+            print(json.dumps({"passed": False,
+                              "reason": f"baseline not found: {baseline_path}", "actual": {}},
+                             ensure_ascii=False))
+            return 2
 
     # --- 1. zip 可开 ---------------------------------------------------
     try:
@@ -382,6 +465,17 @@ def main() -> int:
                 return emit(False, actual,
                             f"expect_title {args.expect_title!r} not found in leading text "
                             f"{head[:80]!r} (possible cross-task content mix-up)")
+
+        # --- 5. 包完整性 vs 原文件（仅 --baseline 时生效）------------------
+        if baseline_path is not None:
+            try:
+                ok, detail, reason = _baseline_compare(zf, baseline_path)
+            except Exception as e:
+                return emit(False, actual,
+                            f"cannot compare against baseline: {type(e).__name__}: {e}")
+            actual["baseline_diff"] = detail
+            if not ok:
+                return emit(False, actual, reason)
 
     return emit(True, actual)
 

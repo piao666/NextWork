@@ -17,6 +17,7 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，d
 | 交付前校验 XML 是否合规 | `validate.py` |
 | 修 XSD sequence 顺序错误 | `normalize_ooxml.py` |
 | 防止「空包假通过」 | `content_assert.py` |
+| 存盘前查 WPS 单元格图片会不会丢 | `xlsx_probe.py` |
 | 算版心尺寸、查 rels 指向 | `geometry.py`（import） |
 
 ## 脚本清单
@@ -57,6 +58,7 @@ python normalize_ooxml.py <in.docx> <out.docx>
 
 ```bash
 python content_assert.py <file> [--min-parts N] [--min-paragraphs N] [--min-text-chars N]
+python content_assert.py <out.xlsx> --baseline <orig.xlsx>   # 包完整性（仅 xlsx 族）
 ```
 
 **必须与 validate.py 配套使用。** 上游校验器对骨架完整的空包仍输出
@@ -70,6 +72,40 @@ python content_assert.py <file> [--min-parts N] [--min-paragraphs N] [--min-text
 {"passed": true,  "actual": {"parts": 11, "paragraphs": 42, "text_chars": 1830}}
 {"passed": false, "reason": "paragraphs 0 < min_paragraphs 1", "actual": {...}}
 ```
+
+### xlsx_probe.py — 存盘前探查（WPS 单元格图片）
+
+```bash
+python xlsx_probe.py <file.xlsx>
+```
+
+WPS 把单元格图片存成 `DISPIMG` 公式 + 全局 `xl/cellimages.xml` + `xl/media/*`。
+openpyxl / SheetJS **全量重写保存会把这些 part 全部丢掉**（实测 738 张图归零，
+文件仍能正常打开 → 无声失效）。动任何保存之前先探查。
+
+输出单行 JSON，退出码 0（有风险也在 `warnings` 里）/ 1（打不开）：
+
+```json
+{"file": "a.xlsx", "parts": 13, "sheets": [{"name": "商品图册", "part": "xl/worksheets/sheet1.xml"}],
+ "cellimages_part": true, "dispimg_cells": 738, "media_count": 738,
+ "drawings_count": 0, "charts_count": 1, "warnings": ["检测到 WPS 私有单元格图片……"]}
+```
+
+`warnings` 非空 → 只能走保 part 路径（应用内编辑器 / zip 级只增不改），
+且保存后必须跑 `content_assert.py --baseline <原文件>`。
+
+### content_assert.py --baseline — 保存后包完整性
+
+```bash
+python content_assert.py <产物.xlsx> --baseline <原文件.xlsx>
+```
+
+断言 `media` 文件数、`xl/drawings/drawing*.xml` 数、`xl/charts/chart*.xml` 数
+相对原文件**只增不减**，且原文件有 `cellimages.xml` 时产物也必须仍有。任一减少 →
+`passed:false`，`actual.baseline_diff` 给出 baseline/actual 明细，退出码 1。
+计数口径与 `xlsx_probe.py` 共用 `xlsx_facts.py`（同一份实现，不会漂移）。
+**仅 xlsx 族有效**，docx/pptx 传了直接报错退出 2。可与 `--min-parts` /
+`--expect-title` 叠加，全部通过才算 PASS。
 
 ### geometry.py — 几何与只读访问
 
@@ -108,7 +144,9 @@ with Docx("a.docx") as d:
 office-base/
 ├── validate.py            统一入口
 ├── normalize_ooxml.py     顺序归一化
-├── content_assert.py      内容量断言
+├── content_assert.py      内容量断言（--baseline 包完整性）
+├── xlsx_probe.py          xlsx 存盘前探查（WPS 单元格图片风险）
+├── xlsx_facts.py          xlsx 包结构计数（上面两个脚本共用口径）
 ├── geometry.py            几何与只读访问
 ├── validators/            上游 XSD 校验器（base/docx/pptx/redlining）
 ├── helpers/               上游辅助（安全解包、pptx chart/slide/theme）
