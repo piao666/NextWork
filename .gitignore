@@ -129,3 +129,10 @@ electron-smoke.log
 /laya-shadow-logs/
 # Volcengine ASR 本地凭证（dev/userData 手工放置，绝不入库）
 volcAsrCredentials.local.json
+
+# 技能实测在仓库根留下的临时目录（2026-11-26 清理时补）：
+#   tmpXXXXXXXX/  —— pptxgenjs / JSZip 解包 pptx 后未清理的部件目录（[Content_Types].xml、ppt/...）
+#   .build-tmp/   —— 沙箱内跑 vite build 时把 TMPDIR/TEMP/TMP 指到仓库内的 esbuild+node 缓存
+# 只锚定根目录，且带尾斜杠只匹配目录，避免误伤子目录下同名文件。
+/tmp*/
+/.build-tmp/

@@ -1,6 +1,7 @@
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import * as ts from 'typescript';
 import { defineConfig, type Plugin } from 'vite';
 import electron from 'vite-plugin-electron';
 import renderer from 'vite-plugin-electron-renderer';
@@ -28,6 +29,12 @@ const devWatchIgnored = [
   '**/vendor/**',
   '**/openclaw/**',
   '**/SKILLs/**/node_modules/**',
+  // 2026-11-26 本机规避：userData 经 junction 落到项目内，Chromium 的
+  // Cookies/Cache 会被锁，watcher 一碰就 EBUSY 崩溃，必须排除。
+  '**/.dev-userdata/**',
+  '**/.dev-tmp/**',
+  '**/.dev-home/**',
+  '**/.dev-openclaw/**',
 ];
 
 function servePdfJsAsset(
@@ -86,6 +93,50 @@ function pdfJsStaticAssetsPlugin(): Plugin {
   };
 }
 
+/**
+ * esbuild 0.21/0.28 on this Windows host fails to delete the temporary file it
+ * writes for transforms larger than ~1 MB ("remove ...: Access is denied"), and
+ * that failure aborts the main bundle: openclawRuntimeAdapter.ts is ~1.2 MB and
+ * main.ts is ~0.93 MB. The main process is plain TypeScript (no JSX), so it is
+ * transpiled with TypeScript instead; renderer and preload keep esbuild.
+ *
+ * Remove this once openclawRuntimeAdapter.ts is split below the threshold, or
+ * once esbuild no longer fails on this host.
+ */
+function tsTranspilePlugin(): Plugin {
+  return {
+    name: 'lobster-ts-transpile',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!/\.tsx?$/.test(id) || id.includes('/node_modules/')) return null;
+      const result = ts.transpileModule(code, {
+        fileName: id,
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+          sourceMap: true,
+        },
+      });
+      return {
+        code: result.outputText,
+        map: result.sourceMapText ? JSON.parse(result.sourceMapText) : null,
+      };
+    },
+  };
+}
+
+/**
+ * vite-plugin-electron calls `onstart` of whichever entry finishes LAST, not
+ * the main one. Every entry therefore marks the bundle ready, so electron:dev
+ * starts regardless of which entry wins the race.
+ */
+function markElectronReady(): void {
+  const readyPath = path.join(__dirname, 'dist-electron', '.electron-ready');
+  fs.mkdirSync(path.dirname(readyPath), { recursive: true });
+  fs.writeFileSync(readyPath, '');
+}
+
 export default defineConfig(({ command }) => ({
   define: {
     // KaTeX ESM bundle references this compile-time constant.
@@ -101,6 +152,10 @@ export default defineConfig(({ command }) => ({
         // 主进程入口文件
         entry: 'src/main/main.ts',
         vite: {
+          // esbuild 对本机 >1MB 的源文件会在删除临时文件时失败，中止 main 构建；
+          // 改用 TypeScript 转译，见 tsTranspilePlugin。
+          esbuild: false,
+          plugins: [tsTranspilePlugin()],
           build: {
             sourcemap: true,
             outDir: 'dist-electron',
@@ -139,12 +194,7 @@ export default defineConfig(({ command }) => ({
             },
           },
         },
-        onstart() {
-          // Signal that the main process bundle is ready for electron to load.
-          const readyPath = path.join(__dirname, 'dist-electron', '.electron-ready');
-          fs.mkdirSync(path.dirname(readyPath), { recursive: true });
-          fs.writeFileSync(readyPath, '');
-        },
+        onstart: markElectronReady,
       },
       {
         // 预加载脚本入口文件
@@ -159,7 +209,7 @@ export default defineConfig(({ command }) => ({
               : {}),
           },
         },
-        onstart() {},
+        onstart: markElectronReady,
       },
       {
         // Sandboxed webview preload used only for browser annotations.
@@ -171,7 +221,7 @@ export default defineConfig(({ command }) => ({
             minify: false,
           },
         },
-        onstart() {},
+        onstart: markElectronReady,
       },
       {
         // 钉钉授权窗 preload：唯一用途是给 A轨扫码窗/B轨授权窗挂关闭按钮。
@@ -183,7 +233,7 @@ export default defineConfig(({ command }) => ({
             minify: false,
           },
         },
-        onstart() {},
+        onstart: markElectronReady,
       },
       {
         // 知识审计解析 worker（2026-11-24 冻死案）：把同步 XLSX/DOCX/HTML/CSV
@@ -191,13 +241,16 @@ export default defineConfig(({ command }) => ({
         // 运行时路径由 parseWorkerPool 按 dist-electron 布局探测。
         entry: 'src/main/libs/knowledgeAudit/parseWorker.ts',
         vite: {
+          // 同 main：worker 的依赖树里有 >1MB 的文件，esbuild 在本机会删临时文件失败。
+          esbuild: false,
+          plugins: [tsTranspilePlugin()],
           build: {
             sourcemap: true,
             outDir: 'dist-electron',
             minify: false,
           },
         },
-        onstart() {},
+        onstart: markElectronReady,
       },
     ]),
     renderer(),
