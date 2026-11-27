@@ -14,6 +14,8 @@ export const MemoryProtocol = {
   Write: 'write',
   Edit: 'edit',
   Patch: 'apply_patch',
+  CronTrigger: 'cron',
+  MaxTextCharacters: 500,
 } as const;
 
 const GUARDED_TOOLS: Set<string> = new Set([MemoryProtocol.Write, MemoryProtocol.Edit, MemoryProtocol.Patch]);
@@ -91,12 +93,14 @@ const plugin = {
     };
 
     api.registerTool((ctx: OpenClawPluginToolContext) => {
+      const trigger = text((ctx as OpenClawPluginToolContext & { trigger?: string }).trigger);
       const sessionKey = text(ctx.sessionKey);
       if (sessionKey && ctx.workspaceDir) {
         if (sessionDirectories.size >= 256) sessionDirectories.delete(sessionDirectories.keys().next().value!);
         sessionDirectories.set(sessionKey, ctx.workspaceDir);
       }
-      if (!sessionKey || !text(ctx.agentId) || !canWrite() || !secret || !isTrustedCallback(callbackUrl)) return null;
+      if (trigger === MemoryProtocol.CronTrigger || !sessionKey || !text(ctx.agentId)
+        || !canWrite() || !secret || !isTrustedCallback(callbackUrl)) return null;
       let agentId: string;
       try {
         agentId = resolveSessionAgentIdsStrict({ config: currentConfig(), agentId: ctx.agentId, sessionKey }).sessionAgentId;
@@ -107,16 +111,15 @@ const plugin = {
       return {
         name: MemoryProtocol.ToolName,
         label: 'Memory Write',
-        description: 'Remember one durable fact only when explicitly requested. To correct an existing memory, provide its complete current text in supersedes; the old value is removed from active memory and retained only in audit history. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
+        description: 'Remember one durable fact only when explicitly requested. Corrections are saved as new memories; existing memories are not edited, deleted, or merged. Exact or near-duplicate writes may be ignored. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
         parameters: {
           type: 'object',
           properties: {
-            text: { type: 'string', minLength: 1, maxLength: 16384, description: 'One complete durable fact or preference.' },
-            supersedes: {
+            text: {
               type: 'string',
               minLength: 1,
-              maxLength: 16384,
-              description: 'For an explicit correction only: the complete current text of the one active memory this fact replaces. Omit for a normal new memory. Never guess or use partial text.',
+              maxLength: MemoryProtocol.MaxTextCharacters,
+              description: `One complete durable fact or preference, up to ${MemoryProtocol.MaxTextCharacters} characters. Split longer content into multiple atomic facts.`,
             },
           },
           required: ['text'],
@@ -125,15 +128,16 @@ const plugin = {
         async execute(_id: string, params: unknown, signal?: AbortSignal) {
           try {
             const memoryText = text(record(params).text);
-            const supersedes = text(record(params).supersedes);
-            if (!canWrite() || !memoryText || Buffer.byteLength(memoryText) > 16_384
-              || Buffer.byteLength(supersedes) > 16_384) throw new Error('Memory writing is disabled or the input is invalid.');
+            if (!canWrite() || !memoryText) throw new Error('Memory writing is disabled or the input is invalid.');
+            if (Array.from(memoryText).length > MemoryProtocol.MaxTextCharacters) {
+              throw new Error(`A single memory can contain at most ${MemoryProtocol.MaxTextCharacters} characters. Split it into multiple atomic facts.`);
+            }
             const timeout = AbortSignal.timeout(timeoutMs);
             const response = await fetch(callbackUrl, {
               method: 'POST',
               redirect: 'error',
               headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-              body: JSON.stringify({ text: memoryText, ...(supersedes ? { supersedes } : {}), agentId, sessionKey }),
+              body: JSON.stringify({ text: memoryText, agentId, sessionKey, ...(trigger ? { trigger } : {}) }),
               signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
             });
             const result = record(await response.json());
@@ -141,15 +145,9 @@ const plugin = {
               throw new Error(text(result.error) || 'Memory was not saved.');
             }
             const duplicate = record(result.entry).duplicate === true;
-            const replaced = record(result.entry).replaced === true;
             return {
-              content: [{
-                type: 'text',
-                text: replaced
-                  ? 'Memory corrected. The previous value was removed from active memory and retained in audit history.'
-                  : duplicate ? 'This memory already exists; nothing was changed.' : 'Memory saved.',
-              }],
-              details: { success: true, duplicate, replaced, written: !duplicate || replaced },
+              content: [{ type: 'text', text: duplicate ? 'This memory already exists; nothing was changed.' : 'Memory saved.' }],
+              details: { success: true, duplicate, written: !duplicate },
             };
           } catch (error) {
             return {
