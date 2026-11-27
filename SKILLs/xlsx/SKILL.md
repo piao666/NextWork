@@ -14,6 +14,11 @@ license: Complete terms in LICENSE.txt
 | **Quick look** at a sheet | `markitdown file.xlsx` — `## SheetName` per sheet; reads `.xlsm` too. No cell coordinates, so don't plan edits from it |
 | **Read** a model (formulas *and* values) | two `load_workbook` passes — see gotchas |
 
+<!-- nextclaw-mod: 2026-11-27 上表「Create **or edit** → openpyxl」只对从零新建成立。
+     编辑已有 .xlsx 前先跑 `$SKILLS_ROOT/office-base/xlsx_probe.py` 探查，
+     有 WPS 私有图片（DISPIMG / xl/cellimages.xml）时 openpyxl 保存会丢图 —— 见
+     「改已有 xlsx：先探查，再动手」。 -->
+
 > `openpyxl`, `pandas`, and `markitdown` are preinstalled — do not run `pip install` first; write the script and import directly. Only if an import fails (or the `markitdown` command is missing): `pip install` the missing package.
 
 > Script paths below are relative to this skill's directory.
@@ -33,7 +38,12 @@ license: Complete terms in LICENSE.txt
   全量重写，会丢它不认识的部件（WPS 的 xl/cellimages.xml、DISPIMG、部分绘图锚点）。 -->
   默认另存到工作目录的**新文件**（`<原名>_<说明>.xlsx`）。用户明确要求改原文件时，
   先复制一份 `<原名>.备份-<日期>.xlsx` 再写，并在回复里告知备份路径。
+  写之前先跑探查、写之后跑门禁，见「改已有 xlsx：先探查，再动手」。
 - **Editing an existing file: match its conventions exactly.** They override every guideline here. Find its designated input cells first — a distinct font color, fill, or shading marks them — write only there, and leave every existing formula untouched.
+- **清洗 / 筛选 / 排除行必须可审计。** <!-- nextclaw-mod: 2026-11-27 新增。事故形态：清洗时按「排除异常行」直接 dropna / 按条件 drop 掉几十行，交付只说「清洗后 998 行」，用户无从判断被排除的是真异常还是有效数据。 -->
+  排除任何行**之前**，先统计每列 dtype 分布并显式报告（如 `888 float / 23 int / 4 str`），
+  点明异常值（空串、`None`、混合类型列、表尾垃圾行），排除规则写进回复或单元格备注。
+  不许「静默排除碰巧一致」。统计示例见「数据清洗前的类型审计」节。
 
 ## Recalculate (mandatory whenever the file contains formulas)
 
@@ -157,6 +167,58 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 - **`markitdown`** — 命令与包均缺席。
 - **LibreOffice / `soffice`** — 没有公式重算能力。
 
+### 改已有 xlsx：先探查，再动手（强制）
+
+<!-- nextclaw-mod: 2026-11-27 新增强制条款。实测事故：WPS 表格用 DISPIMG 公式 +
+     全局 xl/cellimages.xml 存单元格图片，openpyxl wb.save / SheetJS writeFile 全量重写后
+     738 张图全部消失，图片列退化成 #NAME? / #REF!，产物直接报废。
+     这类风险**在文件里看不出来**（图片不在 cell 里，而在独立 part 中），必须先用
+     xlsx_probe.py 探查计数，保存后再用 content_assert.py --baseline 比对，
+     否则「看起来正常」的产物其实已经丢了一半内容。 -->
+
+凡**编辑 / 清洗 / 筛选已有 `.xlsx`**，第一步（写任何代码之前）必须探查。
+
+<!-- nextclaw-mod: 2026-11-27 解释器变量沿用文末 content_assert 示例的 `"$PY"` 写法；
+     若当前环境只注入了 `$PYTHON`，同义替换即可 —— 两者都指客户端默认 python-win 解释器，
+     不要退化成裸 `python`（PATH 上那份没有 openpyxl/pandas）。 -->
+
+```bash
+# 1) 探查：先看清包里有什么，warnings 非空即有 WPS 私有图片风险
+"$PY" "$SKILLS_ROOT/office-base/xlsx_probe.py" "E:/path/in.xlsx"
+```
+
+输出单行 JSON：`file` / `parts` / `sheets` / `cellimages_part` / `dispimg_cells` /
+`media_count` / `drawings_count` / `charts_count` / `warnings`（中文警告串数组）。
+`EXIT=0` 正常（含「有风险」，风险看 `warnings` 内容不看退出码）；`EXIT=1` 文件不可读。
+
+判读规则：
+
+- **`warnings` 非空**（`dispimg_cells` > 0 或 `cellimages_part` 存在，即 WPS 私有图片）：
+  **禁止** `openpyxl` 的 `wb.save()`、**禁止** SheetJS 的 `XLSX.writeFile()` —— 两者都是
+  全量重写，只保留自己认识的部件，`xl/cellimages.xml`、DISPIMG、media 全部丢失。
+  正路只有两条：
+  1. 走**应用内编辑器 MCP**（`lobster-excel`，硬前提见下一节：文件必须已在应用内打开）；
+  2. **zip 级只增不改** —— 只往包里加新 part 或改目标 sheet XML，绝不重打包整个工作簿。
+     （不是让你自己写 PowerShell 拆 zip，那被**下一节**明令禁止；此路仅在确有必要且能保证
+     其余 part 字节不变时使用。）
+- **`warnings` 为空**也**建议**跑门禁兜底：`drawings_count` / `charts_count` 非 0 时，
+  全量重写同样会丢绘图锚点与图表（见「openpyxl gotchas」中「Saving an upload drops its
+  text boxes, shapes and slicers」）。
+- 只要动过文件，交付前必须门禁：
+
+```bash
+# 2) 门禁：相对原文件，media / cellimages / drawings / charts 只增不减
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"
+```
+
+相对 `--baseline` 指定的原文件，`media` / `cellimages` / `drawings` / `charts` 四类计数
+**只增不减**；任何一类减少即 `EXIT=1`。**`EXIT` 非 0 不得交付**，先回退到保 part 路径重做。
+本条可与第 4 道门禁叠加，一次调用同时校验结构完整性与标题：
+`--expect-title "首 sheet 标题片段"`（口径见下文「上游脚本与文档的可用性说明」）。
+
+> 与既有条款的关系：本节是「不要原地覆盖用户源文件」的**前置检查**——覆盖保护防的是
+> 「写坏源文件」，本节防的是「另存的新文件已经丢内容」。两道都要过。
+
 ### 首选 `lobster-excel` MCP 工具，但它有硬前提
 
 若工具面板里有 `lobster-excel__excel_read` / `excel_*`，**优先用它**：它走应用内 Univer 编辑器，
@@ -172,11 +234,22 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 - **超时一次就不要再重试同一个文件**。它不是「文件大/还在加载」，而是没有编辑器接管。
   反复重试只会白烧 5 分钟（本轮实测烧了 5×60s）。
-- 正确做法：要么请用户在应用内打开该工作簿后再走 MCP，要么**直接降级到 openpyxl / SheetJS**。
+- 正确做法：要么请用户在应用内打开该工作簿后再走 MCP，要么按上节「改已有 xlsx：先探查，
+  再动手」降级 —— 但降级不等于可以全量重写：`warnings` 非空时 `openpyxl` / SheetJS 的
+  保存同样丢图片，只能走保 part 路径，且保存后必须 `content_assert.py --baseline` 过门禁。
 - **禁止自己写 PowerShell / `System.IO.Compression` 拆 OOXML zip 改表**。那等于手工重写
   工作簿，丢样式、丢图片、丢公式缓存，且绕过下面全部读回自检 —— 本轮就是这么翻车的。
+  （探查条款里的「zip 级只增不改」不是这个意思：它只改目标 sheet XML、其余 part 字节不动，
+  且必须过门禁；手工重打包整个包仍然禁止。）
 
 ### 用 Node + SheetJS，不要用 Python
+
+> **⚠️ 限定：本节只适用于从零新建工作簿。** <!-- nextclaw-mod: 2026-11-27 新增限定。
+>      实测依据：SheetJS 0.18.5 用 `XLSX.readFile` 读入含 `xl/cellimages.xml` 的 WPS 包，
+>      再 `XLSX.writeFile` 写出后，该 part 与整个 `xl/media/` 全部消失，DISPIMG 公式退化为
+>      `#NAME?`；样式、图表、绘图锚点同样不保留。-->
+> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。改走应用内编辑器 MCP，
+> 或按上节「改已有 xlsx：先探查，再动手」的保 part 路径。下面的示例是从零建表，适用。
 
 ```js
 const XLSX = require('xlsx');
@@ -240,6 +313,46 @@ assert ws['I4'].value == '=H4/G4', ws['I4'].value
 错误码（`#REF!` / `#DIV/0!` / `#VALUE!` / `#NAME?`）本机算不出来，只能靠核对引用范围与分母保护。
 交付前把每个公式的引用范围再读一遍。
 
+### 数据清洗前的类型审计
+
+<!-- nextclaw-mod: 2026-11-27 新增（P3）。上游只要求「文档化假设」，没要求审计被排除的行。
+     本轮教训：清洗时 dropna 顺手去掉几十行，交付只说「清洗后行数」，用户无法复核。
+     清洗的每一步都必须是别人能重放的。 -->
+
+清洗 / 筛选 / 排除行之前，先看清每列到底是什么类型，并把分布写进回复：
+
+```python
+import openpyxl, collections
+wb = openpyxl.load_workbook('in.xlsx', data_only=True)
+ws = wb[wb.sheetnames[0]]
+rows = list(ws.iter_rows(values_only=True))
+header, body = rows[0], rows[1:]
+for j, name in enumerate(header):
+    c = collections.Counter(type(r[j]).__name__ for r in body)
+    print(f'{name}: {dict(c)}')      # 例：{'float': 888, 'int': 23, 'str': 4}
+# 定位异常：空串 / None / 数字列里混入的 str / 表尾垃圾行
+bad = [(i + 2, r) for i, r in enumerate(body)
+       if any(v is None or (isinstance(v, str) and not v.strip()) for v in r[:len(header)])]
+print('空值行:', bad[:10], '共', len(bad))
+```
+
+pandas 侧等价：
+
+```python
+import pandas as pd
+df = pd.read_excel('in.xlsx')
+print(df.dtypes.to_string(), df.notna().sum().to_string(), sep='\n\n')
+print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtype 明细
+```
+
+报告要求：
+
+- 写出每列分布（`888 float / 23 int / 4 str` 这种形式），不要只写总行数。
+- 显式点名异常：空串、`None`、混合类型列、表尾垃圾行（合计行/备注行被当成数据）。
+- **排除规则写进回复**（或落在产物单元格备注里）：按什么条件排除、排除了多少行、为什么。
+- 不许「静默排除碰巧一致」—— 结果对上了不代表清洗过程正确。
+  与「Requirements for every output」中「清洗 / 筛选 / 排除行必须可审计」一条呼应。
+
 ### 上游脚本与文档的可用性说明
 
 <!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「validate.py 本机跑不起来」不成立；recalc.py 确实不可用（依赖 soffice）。
@@ -256,4 +369,5 @@ assert ws['I4'].value == '=H4/G4', ws['I4'].value
   `"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.xlsx --expect-title "销售分析报表"`
 - **`scripts/recalc.py` 不可用**：依赖 LibreOffice（`soffice`），本机没有。**但这不影响写公式**，见上文「公式重算」节。
 - **`openpyxl` / `pandas` 可用**（2026-11-27 实测，客户端默认运行时）：上游示例可以照用，
-  只需用 `"$PYTHON"` 调解释器，不要裸 `python`。SheetJS 仍是 Node 侧的等价选择，二者按手边环境择一。
+  只需用 `"$PYTHON"` 调解释器，不要裸 `python`。SheetJS 是从零建表的 Node 侧等价选择；
+  但两者的「全量重写」都保不住 WPS 私有部件，编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
