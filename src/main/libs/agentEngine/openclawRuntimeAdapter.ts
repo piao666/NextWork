@@ -203,6 +203,7 @@ import {
   peekFreshOpenClawTokenProxyEndpointClosedError,
   peekRecentOpenClawTokenProxyContentInspectionError,
   peekRecentOpenClawTokenProxyQuotaError,
+  peekRecentProxyStreamTruncation,
 } from '../openclawTokenProxy';
 import { peekQuotaExhaustionEvidence } from '../quotaExhaustionEvidence';
 import { isRepetitiveAssistantText } from '../repetitiveAssistantText';
@@ -5056,6 +5057,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 宁可漏判少追一轮，不可给完整短答复白追一轮。
    */
   private static readonly MID_SENTENCE_TRUNCATION_MIN_CHARS = 20;
+  /**
+   * [2026-11-27] 断流残躯的长度上限（handleChatFinal 的断流截断闸）：可见文本
+   * 非空但低于此值、且 TokenProxy 的 late_completion 断流证据在场 ⇒ 判「断流
+   * 掐成的残躯」而非模型正常收尾，删残躯 + 强制补跑。取 20（与半句闸下限同值、
+   * 同一组现场数据）：正常短答复（「可以」「好的」）配不上断流指纹（peek 不中），
+   * 不会误伤；真断流残躯（现场 13/10 字符）稳定过线。
+   */
+  private static readonly TRUNCATED_STUB_MAX_CHARS = 20;
   private static readonly GATEWAY_SESSION_DELETE_TIMEOUT_MS = 5_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_ABORT_FALLBACK_MS = 10_000;
   private static readonly PLAN_MODE_SAFETY_RECOVERY_AFTER_LIFECYCLE_END_MS = 1_500;
@@ -16966,7 +16975,12 @@ this.logAssistantModelLabel(
    * [2026-11-24] 今天已有交付的频率闸静默），调用方回落原有静默提示。受理失败不扣
    * 预算——引擎没起时 runJob 抛错，这一轮空产出还没被「补跑过」，下次该照样有机会。
    */
-  private maybeAutoRetrySilentCronRun(sessionId: string, sessionKey: string, runId?: string): boolean {
+  private maybeAutoRetrySilentCronRun(
+    sessionId: string,
+    sessionKey: string,
+    runId?: string,
+    options: { bypassFrequencyGate?: boolean } = {},
+  ): boolean {
     const delegate = this.cronEmptyRunRetryDelegate;
     if (!delegate) return false;
     const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId;
@@ -16976,7 +16990,12 @@ this.logAssistantModelLabel(
     // 回了 NO_REPLY——补跑只会借 cron.run 的 userInvoked 前言把用户自己钉的发送频率
     // 击穿（实锤见该方法注释）。回落静默提示，让「已完成」旁边重新挂上那句解说。
     // 放在预算/花费簿记之前：合法静默不该花任何补跑预算，也不触发「新 run 重置」。
-    if (this.hasSameDayDeliverableInSession(sessionId)) {
+    //
+    // [2026-11-27] bypassFrequencyGate（断流截断闸专用）：断流残躯那轮的证据在场
+    // 时，「今天已有交付」恰恰是被残躯污染出来的假象（残躯已在上游被删）——频率
+    // 闸的「模型正确回了 NO_REPLY」前提不成立，直通补跑。只有断流截断闸传 true；
+    // 常规空产出轮照旧走频率闸。
+    if (!options.bypassFrequencyGate && this.hasSameDayDeliverableInSession(sessionId)) {
       console.debug(
         '[OpenClawRuntime] silent cron run follows a same-day deliverable; treating it as frequency-gated silence instead of re-running.',
         `sessionId=${sessionId}`,
@@ -21061,6 +21080,50 @@ this.logAssistantModelLabel(
             // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
             this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
           }
+        }
+        this.cleanupSessionTurn(sessionId);
+        this.resolveTurn(sessionId);
+        return;
+      }
+      // [2026-11-27 断流截断] 上面空产出分支管「零可见文本」；这里管「可见文本
+      // 超短但非空」的断流残躯（现场 09:50/09:55 两轮：各 13/10 字符即断，上游
+      // 43 个流事件跑完、引擎↔proxy 连接 0.7s 就关）。残躯非空 ⇒ 空产出分支不
+      // 进；半句闸（20 字符起判）/承诺句闸（1000 字符起判）的长度下限也够不着
+      // —— 引擎又报 isError=false，整轮以「成功 · 短正文」正常收工，残躯落库还
+      // 被频率闸当成「今天的交付」，后续轮全被判「合法静默」⇒ 任务进入「永远
+      // 成功、永远没产出」的循环。判据 = 超短 + TokenProxy 断流证据在场（60s
+      // 窗口，late_completion_after_downstream_close 的指纹——上游跑完、下游早
+      // 关，这不是模型正常收尾的形状）。处置 = 删残躯（它不算交付，频率闸口径
+      // 随之恢复）+ 强制补跑（绕频率闸：断流证据在场说明上一轮不是「今天已交
+      // 过」）。补跑没接住（委托未接线/预算耗尽）才回落静默提示。
+      if (
+        syncedVisibleText
+        && syncedVisibleText.length < OpenClawRuntimeAdapter.TRUNCATED_STUB_MAX_CHARS
+        && isUnattendedCronRunSessionKey(turn.sessionKey)
+        && !turn.stopRequested
+        && !this.isPrewarmTurnActive(turn)
+        && peekRecentProxyStreamTruncation()
+      ) {
+        console.warn(
+          '[OpenClawRuntime] an unattended cron run ended on a stream-truncation stub '
+          + '(short visible text + fresh late-completion evidence); deleting the stub and re-running.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `stubLen=${syncedVisibleText.length}`,
+        );
+        if (turn.assistantMessageId) {
+          this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+          turn.assistantMessageId = null;
+        }
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.emit('complete', sessionId, payload.runId ?? turn.runId);
+        if (!this.maybeAutoRetrySilentCronRun(
+          sessionId,
+          turn.sessionKey,
+          payload.runId ?? turn.runId,
+          { bypassFrequencyGate: true },
+        )) {
+          this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
         }
         this.cleanupSessionTurn(sessionId);
         this.resolveTurn(sessionId);
