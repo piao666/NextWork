@@ -11,6 +11,7 @@ describe('Office editor table', () => {
       Read: 'artifact:word:read',
       Checkpoint: 'artifact:word:checkpoint',
       Save: 'artifact:word:save',
+      Relocate: 'artifact:word:relocate',
       DiscardDraft: 'artifact:word:discard-draft',
       Release: 'artifact:word:release',
       Changed: 'artifact:word:changed',
