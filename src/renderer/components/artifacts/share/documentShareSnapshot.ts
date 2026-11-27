@@ -28,6 +28,7 @@ import remarkMath from 'remark-math';
 
 // @ts-ignore
 import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
+import { i18nService } from '../../../services/i18n';
 import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '../../../utils/pdfjsAssets';
 import { dataUrlToArrayBuffer } from '../renderers/documentFileContent';
 import {
@@ -974,6 +975,70 @@ const MAX_SNAPSHOT_EMBEDDED_IMAGES = 50;
 // expansion, while still allowing an ordinary phone photo to be embedded.
 const MAX_XLSX_SNAPSHOT_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_XLSX_SNAPSHOT_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_XLSX_SNAPSHOT_CHARTS = 50;
+const MAX_XLSX_SNAPSHOT_CHART_TOTAL_BYTES = 6 * 1024 * 1024;
+
+const FORBIDDEN_INLINE_SVG_TAGS = [
+  'script',
+  'foreignObject',
+  'iframe',
+  'object',
+  'embed',
+  'image',
+  'use',
+  'a',
+  'style',
+  'link',
+  'meta',
+  'audio',
+  'video',
+  'animate',
+  'animateMotion',
+  'animateTransform',
+  'set',
+];
+
+/**
+ * ECharts already returns an SVG string, so keep it as document markup instead
+ * of wrapping it in an SVG data URL. Some share-page CSP/sanitizer paths reject
+ * `data:image/svg+xml` while still leaving the <img> behind, which produces a
+ * broken chart placeholder. Inline SVG does not perform a separate image load.
+ *
+ * The workbook remains untrusted input. DOMPurify strips active SVG content in
+ * the renderer, and the checks below are both defense-in-depth and the safe
+ * fallback used by DOM-less unit tests.
+ */
+function sanitizeInlineChartSvg(svg: string): string | null {
+  const trimmed = svg.trim();
+  if (!/^<svg(?:\s|>)/i.test(trimmed) || !/<\/svg>\s*$/i.test(trimmed)) return null;
+
+  let sanitized = trimmed;
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    try {
+      sanitized = String(DOMPurify.sanitize(trimmed, {
+        USE_PROFILES: { svg: true, svgFilters: true },
+        FORBID_TAGS: FORBIDDEN_INLINE_SVG_TAGS,
+        FORBID_ATTR: ['href', 'xlink:href', 'src'],
+      }));
+    } catch {
+      return null;
+    }
+  }
+
+  if (!/^<svg(?:\s|>)/i.test(sanitized) || !/<\/svg>\s*$/i.test(sanitized)) return null;
+  if (
+    /<\s*\/?\s*(?:script|foreignObject|iframe|object|embed|image|use|a|style|link|meta|audio|video|animate(?:Motion|Transform)?|set)\b/i.test(sanitized)
+    || /\s(?:on[a-z][\w:.-]*|href|xlink:href|src)\s*=/i.test(sanitized)
+    || /(?:javascript|vbscript|data)\s*:|@import\b|expression\s*\(/i.test(sanitized)
+  ) {
+    return null;
+  }
+
+  for (const match of sanitized.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) {
+    if (!/^#[A-Za-z0-9_.:-]+$/.test(match[2])) return null;
+  }
+  return sanitized;
+}
 
 // A cell whose entire value is an image URL-ish reference (remote raster URL or
 // inline base64 data URL) is rendered as a real <img> in the shared page instead
@@ -1069,50 +1134,164 @@ interface EmbeddedImageItem {
   dataUrl: string;
 }
 
-async function collectEmbeddedSheetImages(data: ArrayBuffer): Promise<EmbeddedImageItem[]> {
+interface EmbeddedChartAnchor {
+  fromColumn: number;
+  fromRow: number;
+  toColumn?: number;
+  toRow?: number;
+}
+
+interface EmbeddedChartItem {
+  sheetIndex: number;
+  svg: string;
+  title: string;
+  anchor?: EmbeddedChartAnchor;
+}
+
+interface EmbeddedChartReference {
+  relationshipId: string;
+  anchor?: EmbeddedChartAnchor;
+}
+
+interface EmbeddedSheetObjects {
+  images: EmbeddedImageItem[];
+  charts: EmbeddedChartItem[];
+  unsupportedCharts: number;
+}
+
+interface ZipRelationship {
+  target: string;
+  type: string;
+}
+
+function xmlTagAttribute(tag: string, name: string): string | undefined {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return tag.match(new RegExp(`(?:^|\\s)${escaped}="([^"]*)"`))?.[1];
+}
+
+function zipRelationships(xml: string): Map<string, ZipRelationship> {
+  const relationships = new Map<string, ZipRelationship>();
+  for (const match of xml.matchAll(/<Relationship\b[^>]*\/?\s*>/g)) {
+    const id = xmlTagAttribute(match[0], 'Id');
+    const target = xmlTagAttribute(match[0], 'Target');
+    const type = xmlTagAttribute(match[0], 'Type');
+    if (id && target && type) relationships.set(id, { target, type });
+  }
+  return relationships;
+}
+
+function xmlLocalElementInner(xml: string, localName: string): string | undefined {
+  const escaped = localName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = xml.match(new RegExp(
+    `<(?:[\\w.-]+:)?${escaped}\\b[^>]*>([\\s\\S]*?)<\\/(?:[\\w.-]+:)?${escaped}\\s*>`,
+    'i',
+  ));
+  return match?.[1];
+}
+
+function xmlLocalNumber(xml: string, localName: string): number | undefined {
+  const raw = xmlLocalElementInner(xml, localName);
+  if (raw === undefined) return undefined;
+  const value = Number(raw.trim());
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function chartReferencesFromDrawing(xml: string): EmbeddedChartReference[] {
+  const references: EmbeddedChartReference[] = [];
+  const anchorPattern = /<(?:[\w.-]+:)?(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b[^>]*>[\s\S]*?<\/(?:[\w.-]+:)?\1\s*>/g;
+  for (const match of xml.matchAll(anchorPattern)) {
+    const anchorXml = match[0];
+    const chart = anchorXml.match(/<(?:[\w.-]+:)?chart\b[^>]*\b(?:r:)?id="([^"]+)"/);
+    if (!chart) continue;
+
+    const fromXml = xmlLocalElementInner(anchorXml, 'from');
+    const toXml = xmlLocalElementInner(anchorXml, 'to');
+    const fromColumn = fromXml === undefined ? undefined : xmlLocalNumber(fromXml, 'col');
+    const fromRow = fromXml === undefined ? undefined : xmlLocalNumber(fromXml, 'row');
+    const toColumn = toXml === undefined ? undefined : xmlLocalNumber(toXml, 'col');
+    const toRow = toXml === undefined ? undefined : xmlLocalNumber(toXml, 'row');
+    const anchor = fromColumn !== undefined && fromRow !== undefined
+      ? { fromColumn, fromRow, toColumn, toRow }
+      : undefined;
+    references.push({ relationshipId: chart[1], anchor });
+  }
+
+  // Malformed/vendor-specific drawings may omit a recognized anchor wrapper.
+  // Keep their charts visible, but leave placement unknown so they fall back
+  // below the grid instead of guessing a position.
+  if (references.length === 0) {
+    const ids = new Set(
+      Array.from(xml.matchAll(/<(?:[\w.-]+:)?chart\b[^>]*\b(?:r:)?id="([^"]+)"/g))
+        .map(match => match[1]),
+    );
+    for (const relationshipId of ids) references.push({ relationshipId });
+  }
+  return references;
+}
+
+async function collectEmbeddedSheetObjects(data: ArrayBuffer): Promise<EmbeddedSheetObjects> {
   const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(data);
-  const items: EmbeddedImageItem[] = [];
+  const images: EmbeddedImageItem[] = [];
+  const charts: EmbeddedChartItem[] = [];
+  let unsupportedCharts = 0;
 
   const workbookXml = await readZipText(zip, 'xl/workbook.xml');
   const workbookRelsXml = await readZipText(zip, 'xl/_rels/workbook.xml.rels');
-  if (!workbookXml || !workbookRelsXml) return items;
+  if (!workbookXml || !workbookRelsXml) return { images, charts, unsupportedCharts };
 
-  const sheetOrder = Array.from(workbookXml.matchAll(/<sheet[^>]*r:id="(rId\d+)"/g)).map(m => m[1]);
-  const workbookRelTargets = new Map(
-    Array.from(workbookRelsXml.matchAll(/Id="(rId\d+)"[^>]*Target="([^"]+)"/g)).map(m => [m[1], m[2]]),
-  );
+  const sheetOrder = Array.from(workbookXml.matchAll(/<sheet[^>]*r:id="([^"]+)"/g)).map(match => match[1]);
+  const workbookRelationships = zipRelationships(workbookRelsXml);
+  const styleRelationship = [...workbookRelationships.values()].find(item => /\/styles$/i.test(item.type));
+  const themeRelationship = [...workbookRelationships.values()].find(item => /\/theme$/i.test(item.type));
+  const stylesXml = styleRelationship
+    ? await readZipText(zip, resolveZipRelTarget('xl/workbook.xml', styleRelationship.target))
+    : await readZipText(zip, 'xl/styles.xml');
+  const themeXml = themeRelationship
+    ? await readZipText(zip, resolveZipRelTarget('xl/workbook.xml', themeRelationship.target))
+    : await readZipText(zip, 'xl/theme/theme1.xml');
+  const chartLabel = i18nService.t('sheetChart');
+  const loadChartRuntime = async () => {
+    const [{ parseChart }, { XlsxStyles }, { renderSlidesChartSvg }] = await Promise.all([
+      import('../../../services/office/sheet/xlsxCharts'),
+      import('../../../services/office/sheet/xlsxStyles'),
+      import('../../../services/office/slides/slidesChart'),
+    ]);
+    return {
+      parseChart,
+      renderSlidesChartSvg,
+      styles: new XlsxStyles(stylesXml, themeXml, i18nService.getLanguage()),
+    };
+  };
+  let chartRuntimePromise: ReturnType<typeof loadChartRuntime> | undefined;
 
   for (let sheetIndex = 0; sheetIndex < sheetOrder.length; sheetIndex += 1) {
-    const sheetRel = workbookRelTargets.get(sheetOrder[sheetIndex]);
-    if (!sheetRel || !/worksheets\//i.test(sheetRel)) continue;
-    // Workbook relations are relative to xl/; resolve to a full zip path.
-    const sheetPath = resolveZipRelTarget('xl/workbook.xml', sheetRel);
-    const sheetRelsPath = sheetPathForRels(sheetPath);
-    const sheetRelsXml = await readZipText(zip, sheetRelsPath);
+    const sheetRelationship = workbookRelationships.get(sheetOrder[sheetIndex]);
+    if (!sheetRelationship || !/\/worksheet$/i.test(sheetRelationship.type)) continue;
+    const sheetPath = resolveZipRelTarget('xl/workbook.xml', sheetRelationship.target);
+    const sheetRelsXml = await readZipText(zip, sheetPathForRels(sheetPath));
     if (!sheetRelsXml) continue;
 
-    const drawingTarget = sheetRelsXml.match(/Type="[^"]*\/drawing"[^>]*Target="([^"]+)"/)?.[1];
-    if (!drawingTarget) continue;
+    const drawingRelationship = [...zipRelationships(sheetRelsXml).values()]
+      .find(item => /\/drawing$/i.test(item.type));
+    if (!drawingRelationship) continue;
 
-    const drawingPath = resolveZipRelTarget(sheetPath, drawingTarget);
-    const drawingXml = drawingTarget ? await readZipText(zip, drawingPath) : undefined;
+    const drawingPath = resolveZipRelTarget(sheetPath, drawingRelationship.target);
+    const drawingXml = await readZipText(zip, drawingPath);
     const drawingRelBase = drawingPath.replace(/\/[^/]+$/, '');
     const drawingName = drawingPath.split('/').filter(Boolean).pop() || '';
     const drawingRelsXml = await readZipText(zip, `${drawingRelBase}/_rels/${drawingName}.rels`);
     if (!drawingXml || !drawingRelsXml) continue;
+    const drawingRelationships = zipRelationships(drawingRelsXml);
 
-    const mediaTargets: string[] = [];
-    for (const m of drawingXml.matchAll(/r:(embed|link)="(rId\d+)"/g)) {
-      const relId = m[2];
-      const target = drawingRelsXml.match(new RegExp(`Id="${relId}"[^>]*Target="([^"]+)"`))?.[1];
-      if (target && /media\//i.test(target)) {
-        const mediaPath = resolveZipRelTarget(drawingPath, target);
-        mediaTargets.push(mediaPath);
+    const mediaTargets = new Set<string>();
+    for (const match of drawingXml.matchAll(/r:(?:embed|link)="([^"]+)"/g)) {
+      const relationship = drawingRelationships.get(match[1]);
+      if (relationship && /\/image$/i.test(relationship.type)) {
+        mediaTargets.add(resolveZipRelTarget(drawingPath, relationship.target));
       }
     }
-
-    for (const mediaPath of new Set(mediaTargets)) {
+    for (const mediaPath of mediaTargets) {
       const file = zip.file(mediaPath);
       if (!file) continue;
       // The renderer has nodeIntegration disabled. `nodebuffer` happens to work
@@ -1122,12 +1301,44 @@ async function collectEmbeddedSheetImages(data: ArrayBuffer): Promise<EmbeddedIm
       const bytes = await file.async('uint8array');
       const name = mediaPath.split('/').filter(Boolean).pop() || '';
       const mime = imageMimeFromName(name);
-      items.push({ sheetIndex, dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}` });
+      images.push({ sheetIndex, dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}` });
+    }
+
+    const chartReferences = chartReferencesFromDrawing(drawingXml);
+    for (const chartReference of chartReferences) {
+      const relationship = drawingRelationships.get(chartReference.relationshipId);
+      if (!relationship || !/\/chart$/i.test(relationship.type)) {
+        unsupportedCharts += 1;
+        continue;
+      }
+      const chartXml = await readZipText(zip, resolveZipRelTarget(drawingPath, relationship.target));
+      if (!chartXml) {
+        unsupportedCharts += 1;
+        continue;
+      }
+      try {
+        chartRuntimePromise ??= loadChartRuntime();
+        const { parseChart, renderSlidesChartSvg, styles } = await chartRuntimePromise;
+        const spec = parseChart(chartXml, styles);
+        const svg = renderSlidesChartSvg(spec, 720, 420, { chart: chartLabel });
+        if (!svg) {
+          unsupportedCharts += 1;
+          continue;
+        }
+        charts.push({
+          sheetIndex,
+          svg,
+          title: spec.title?.text || chartLabel,
+          anchor: chartReference.anchor,
+        });
+      } catch (error) {
+        unsupportedCharts += 1;
+        console.warn('[DocumentShare] Could not snapshot an Excel chart:', error);
+      }
     }
   }
-  return items;
+  return { images, charts, unsupportedCharts };
 }
-
 async function readZipText(zip: import('jszip'), path: string): Promise<string | undefined> {
   const file = zip.file(path);
   return file ? file.async('string') : undefined;
@@ -1182,9 +1393,18 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
   let embeddedImageBytes = 0;
   let embeddedImageSkipped = 0;
   const embeddedBySheet = new Map<number, string[]>();
-  const supportsEmbeddedImages = extension !== '.csv' && extension !== '.tsv';
-  const embeddedItems = supportsEmbeddedImages ? await collectEmbeddedSheetImages(data) : [];
-  for (const item of embeddedItems) {
+  const chartsBySheet = new Map<number, Array<{ html: string; anchor?: EmbeddedChartAnchor }>>();
+  const supportsEmbeddedObjects =
+    extension !== '.csv' && extension !== '.tsv' && extension !== '.xls';
+  let embeddedObjects: EmbeddedSheetObjects = { images: [], charts: [], unsupportedCharts: 0 };
+  if (supportsEmbeddedObjects) {
+    try {
+      embeddedObjects = await collectEmbeddedSheetObjects(data);
+    } catch (error) {
+      console.warn('[DocumentShare] Could not inspect Excel drawings; sharing the cell grid only:', error);
+    }
+  }
+  for (const item of embeddedObjects.images) {
     if (!Number.isInteger(item.sheetIndex) || item.sheetIndex < 0) continue;
     if (!/^data:image\/[a-z+.-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(item.dataUrl)) continue;
     const mime = item.dataUrl.match(/^data:(image\/[a-z+.-]+);base64,/i)?.[1].toLowerCase();
@@ -1208,6 +1428,34 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     bucket.push(`<img src="${escapeAttr(dataUrl)}" class="sheet-image" alt="" loading="lazy">`);
     embeddedBySheet.set(item.sheetIndex, bucket);
   }
+
+  let embeddedChartBytes = 0;
+  let embeddedChartTotal = 0;
+  let embeddedChartSkipped = embeddedObjects.unsupportedCharts;
+  for (const item of embeddedObjects.charts) {
+    if (!Number.isInteger(item.sheetIndex) || item.sheetIndex < 0) continue;
+    const svg = sanitizeInlineChartSvg(item.svg);
+    if (!svg) {
+      embeddedChartSkipped += 1;
+      continue;
+    }
+    const svgBytes = new TextEncoder().encode(svg);
+    if (
+      embeddedChartTotal >= MAX_XLSX_SNAPSHOT_CHARTS
+      || embeddedChartBytes + svgBytes.byteLength > MAX_XLSX_SNAPSHOT_CHART_TOTAL_BYTES
+    ) {
+      embeddedChartSkipped += 1;
+      continue;
+    }
+    embeddedChartBytes += svgBytes.byteLength;
+    embeddedChartTotal += 1;
+    const bucket = chartsBySheet.get(item.sheetIndex) ?? [];
+    bucket.push({
+      html: `<div class="sheet-chart" role="img" aria-label="${escapeAttr(item.title)}">${svg}</div>`,
+      anchor: item.anchor,
+    });
+    chartsBySheet.set(item.sheetIndex, bucket);
+  }
   const sheetsHtml = workbook.SheetNames.map((sheetName, sheetIndex) => {
     const sheet = workbook.Sheets[sheetName];
     const ref = sheet['!ref'];
@@ -1219,6 +1467,7 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     // declaredSheetColumnPx.
     const declaredWidths: number[] = [];
     let columnCount = 0;
+    let usedRangeEndColumn: number | undefined;
     // The widths the file declares for its own columns, indexed by absolute
     // column number so a sheet whose used range starts past column A still
     // lines up.
@@ -1245,6 +1494,7 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     };
     if (ref) {
       const range = XLSX.utils.decode_range(ref);
+      usedRangeEndColumn = range.e.c;
       columnCount = range.e.c - range.s.c + 1;
       for (let r = range.s.r; r <= range.e.r; r++) {
         const cells: string[] = [];
@@ -1279,10 +1529,23 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
       }
     }
 
-    // xlsx embedded pictures (drawings) are surfaced as a per-sheet strip. They
-    // are extracted from the zip (see collectEmbeddedSheetImages) because the
-    // bundled SheetJS does not populate `!images`, and they carry no reliable
-    // cell anchor, so sheet-level granularity is the max.
+    // Charts retain their worksheet drawing anchor. A chart whose left edge
+    // starts after the used cell range belongs beside the grid; overlapping or
+    // unanchored charts stay below it so they never obscure shared cell data.
+    const embeddedCharts = chartsBySheet.get(sheetIndex) ?? [];
+    const rightCharts = usedRangeEndColumn === undefined
+      ? []
+      : embeddedCharts.filter(item => (
+          item.anchor !== undefined && item.anchor.fromColumn > usedRangeEndColumn
+        ));
+    const rightChartSet = new Set(rightCharts);
+    const bottomCharts = embeddedCharts.filter(item => !rightChartSet.has(item));
+    const rightChartsHtml = rightCharts.length
+      ? `<div class="sheet-charts sheet-charts-right">${rightCharts.map(item => item.html).join('')}</div>`
+      : '';
+    const bottomChartsHtml = bottomCharts.length
+      ? `<div class="sheet-charts sheet-charts-bottom">${bottomCharts.map(item => item.html).join('')}</div>`
+      : '';
     const embeddedImages = embeddedBySheet.get(sheetIndex) ?? [];
     const embeddedHtml = embeddedImages.length
       ? `<h3 class="sheet-title">${escapeHtml(sheetName)} 图片</h3><div class="sheet-images">${embeddedImages.join('')}</div>`
@@ -1309,16 +1572,27 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
           .join('')}</colgroup>`
       : '';
     const gridWidthAttr = gridWidth > 0 ? ` style="max-width:${gridWidth}px"` : '';
+    const sheetScrollStyle = rightCharts.length > 0 && gridWidth > 0
+      ? ` style="width:${gridWidth}px"`
+      : '';
+    const gridHtml = `<div class="sheet-scroll"${sheetScrollStyle}><table${gridWidthAttr}>${colgroup}${rows.join('')}</table></div>`;
+    const gridAndRightChartsHtml = rightChartsHtml
+      ? `<div class="sheet-layout">${gridHtml}${rightChartsHtml}</div>`
+      : gridHtml;
 
     return `<section class="sheet" data-name="${escapeAttr(sheetName)}">
       <h3 class="sheet-title">${escapeHtml(sheetName)}</h3>
-      <div class="sheet-scroll"><table${gridWidthAttr}>${colgroup}${rows.join('')}</table></div>
+      ${gridAndRightChartsHtml}
+      ${bottomChartsHtml}
       ${embeddedHtml}
     </section>`;
   });
 
   if (embeddedImageSkipped > 0) {
     warnings.push(`${embeddedImageSkipped} embedded image(s) were skipped (unsupported or over the limit).`);
+  }
+  if (embeddedChartSkipped > 0) {
+    warnings.push(`${embeddedChartSkipped} chart(s) were skipped (unsupported or over the limit).`);
   }
 
   if (!sheetsHtml.some(s => s.includes('<tr>'))) {
@@ -1347,6 +1621,13 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     .sheet th, .sheet td { border: 1px solid #e5e7eb; padding: 4px 8px; min-width: 60px; white-space: normal; overflow-wrap: break-word; word-break: break-word; vertical-align: top; }
     .sheet tr:first-child th, .sheet tr:first-child td { font-weight: 600; background: #f9fafb; }
     .cell-img { max-width: 120px; max-height: 120px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; vertical-align: middle; display: inline-block; margin: 2px; }
+    .sheet-layout { display: flex; align-items: flex-start; gap: 12px; max-width: 100%; overflow-x: auto; }
+    .sheet-layout > .sheet-scroll { flex: 0 0 auto; overflow: visible; }
+    .sheet-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; margin-top: 12px; }
+    .sheet-charts-right { display: flex; flex: 0 0 auto; margin-top: 0; }
+    .sheet-charts-right .sheet-chart { flex: 0 0 720px; width: 720px; }
+    .sheet-chart { display: block; width: 100%; max-width: 720px; overflow: hidden; background: #fff; border: 1px solid #e5e7eb; border-radius: 4px; }
+    .sheet-chart svg { display: block; width: 100%; height: auto; }
     .sheet-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .sheet-images img { max-width: 160px; max-height: 160px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; }
   `;

@@ -28,7 +28,6 @@ export const CurrentTaskDockSection = {
 } as const;
 
 export const CURRENT_TASK_DOCK_GAP = 4;
-export const CURRENT_TASK_DOCK_HEADER_HEIGHT = 26;
 
 interface VerticalBounds {
   top: number;
@@ -51,8 +50,7 @@ export const resolveCurrentTaskDockPosition = (
   viewportBounds: VerticalBounds,
   direction: CurrentTaskScrollDirection,
 ): CurrentTaskDockPosition => {
-  // Use only the scroll viewport, not sticky header edges: docking changes
-  // those edges and can otherwise trigger early docking or a one-frame flash.
+  // The caller supplies the stable task area below the owner header.
   // Dock as soon as either edge crosses the viewport, not after the entire
   // row leaves it. A fully contained row (including exact contact) stays put.
   if (direction === CurrentTaskScrollDirection.None
@@ -71,9 +69,35 @@ export const resolveCurrentTaskDockPosition = (
     : taskBounds.top < viewportBounds.top;
   if (intersectsViewport && isEntering) return CurrentTaskDockPosition.None;
 
-  return direction === CurrentTaskScrollDirection.Down
-    ? CurrentTaskDockPosition.Bottom
-    : CurrentTaskDockPosition.Top;
+  // The original row's position chooses the dock edge. Movement only tells
+  // us whether scrolling has started and whether a clipped row is reentering;
+  // reversing the wheel must never send an offscreen row to the opposite edge.
+  return taskBounds.top < viewportBounds.top
+    ? CurrentTaskDockPosition.Top
+    : CurrentTaskDockPosition.Bottom;
+};
+
+// Reconstruct the owner's header without the extra CSS offset reserved for a
+// section dock. Measuring that shifted header would feed the dock back into its
+// own trigger and cause alternating dock/list frames at the employee boundary.
+export const resolveCurrentTaskArea = (
+  viewport: VerticalBounds,
+  sectionHeader: VerticalBounds | undefined,
+  agent: VerticalBounds,
+  agentHeaderHeight: number,
+) => {
+  const sectionVisible = !!sectionHeader && sectionHeader.top >= viewport.top - 1
+    && sectionHeader.bottom < viewport.bottom;
+  const sectionBottom = sectionVisible ? sectionHeader.bottom : viewport.top;
+  const headerTop = Math.min(Math.max(agent.top, sectionBottom), agent.bottom - agentHeaderHeight);
+  const headerBottom = headerTop + agentHeaderHeight;
+  const ownerVisible = headerBottom > sectionBottom && headerTop < viewport.bottom;
+  return {
+    top: ownerVisible ? headerBottom + CURRENT_TASK_DOCK_GAP
+      : sectionVisible ? sectionBottom + CURRENT_TASK_DOCK_GAP : viewport.top,
+    bottom: viewport.bottom,
+    agentHeader: { top: headerTop, bottom: headerBottom },
+  };
 };
 
 export const resolveCurrentTaskDockPlacement = (
@@ -93,15 +117,12 @@ export const resolveCurrentTaskDockPlacement = (
   const withinAgent = agentHeader.bottom > sectionBottom
     && agentHeader.top < viewport.bottom
     && agentBottom - agentTop >= taskHeight;
-  const scope = withinAgent ? CurrentTaskDockScope.Agent : CurrentTaskDockScope.Section;
-  // A bottom dock outside the employee always carries its own section label;
-  // otherwise it would appear to belong to whichever employee is underneath.
-  const showSectionHeader = !withinAgent
-    && (position === CurrentTaskDockPosition.Bottom || !sectionHeaderVisible);
-  const height = taskHeight + (showSectionHeader ? CURRENT_TASK_DOCK_HEADER_HEIGHT + CURRENT_TASK_DOCK_GAP : 0);
+  const scope = position === CurrentTaskDockPosition.Top && withinAgent
+    ? CurrentTaskDockScope.Agent : CurrentTaskDockScope.Section;
+  const height = taskHeight;
   const top = position === CurrentTaskDockPosition.Bottom
-    ? (withinAgent ? agentBottom : viewport.bottom - CURRENT_TASK_DOCK_GAP) - height
+    ? viewport.bottom - CURRENT_TASK_DOCK_GAP - height
     : withinAgent ? agentTop : sectionHeaderVisible ? sectionBottom + CURRENT_TASK_DOCK_GAP : viewport.top;
 
-  return { top, height, scope, showSectionHeader };
+  return { top, height, scope };
 };
