@@ -1137,6 +1137,60 @@ test('the engine fallback assistant row still renders when no settled error card
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
 });
 
+// 2026-11-27 诊断包 a65cb2a6（「执行过程中偶现已处理 0s，一会又正常显示秒数」）。
+// 会话超过首屏窗口后切走再切回：首屏只带最近 30 条、不含这一轮的 user 消息，
+// buildConversationTurns 把它们归成 userMessage=null 的 orphan turn；父会话
+// sessions_yield 后靠在跑的子任务撑住 isSessionBusy，流式分支把「起点不在窗口里」
+// 当成「刚发出」写出「已处理 0s」，补齐后才跳回真实秒数。orphan 流式轮不写假 0。
+test('a streaming orphan turn whose user message is outside the loaded window shows no 已处理 0s', () => {
+  const turn: ConversationTurn = {
+    id: 'orphan-cf80b438-00e2-4317-a26c-d3bf52ea6577',
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: '94a43b3b-706b-4d2c-9b9e-2be3e4d0a111',
+        type: 'assistant',
+        content: '复算底稿已通过回读检查。',
+        timestamp: 1_795_763_817_615,
+        metadata: { isFinal: true },
+      },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  // 假 0 不出现；头部行本身还在（头像 + 名字照常，耗时那一格留空）。
+  expect(html).not.toContain('已处理');
+  expect(html).not.toContain('0s');
+  expect(html).toContain('left-zhuoxiaoxing.png');
+  expect(html).toMatch(/text-secondary"><button[^>]*><span class="truncate"><\/span><\/button>/);
+});
+
+// 对照组：起点 user 消息**在**窗口里的流式轮 —— 引擎还没回第一句（assistantItems
+// 为空，终点取当前时刻）仍写出「已处理 …s」，这是原意，不能被 orphan 闸误伤。
+// renderToStaticMarkup 不跑 effect，终点 = 组件挂载那刻的 Date.now()，秒数取决于
+// 真实时钟，所以只断言「已处理 + 数字s」这个形态，不断言具体数值。
+test('a streaming turn with a loaded user message still shows the running elapsed time', () => {
+  const turn: ConversationTurn = {
+    id: 'user-msg-in-window',
+    userMessage: { id: 'b611a6ce', type: 'user', content: '跑一轮', timestamp: 1 },
+    assistantItems: [],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toMatch(/已处理 \d+(h \d+m|m \d+s|s)/);
+});
+
 // ── Canvas 卡片 title 去重（2026-11-17 会话 9d8bbe22 泳道图现场）──────────────
 //
 // 现场：模型同轮连画三张同 title 泳道图（viewId 各异），最新一张被正文 embed 引用。
