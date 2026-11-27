@@ -274,6 +274,10 @@ CREATE INDEX IF NOT EXISTS idx_web_push_approval_deliveries_subscription
       "skill_usage.session_count INTEGER",
       "skill_usage.last_session_id TEXT",
       "skill_usage_sessions.use_count INTEGER",
+      "skill_usage_sessions.applied_status TEXT",
+      "skill_usage_sessions.evidence TEXT",
+      "skill_usage_sessions.root_session_id TEXT",
+      "skill_usage_sessions.session_key TEXT",
     ]);
 
     const database = createGlobalDatabase();

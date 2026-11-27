@@ -46,8 +46,22 @@ const expectAlwaysVisibleArrow = (html: string) => {
 };
 
 test.each([true, false])('styles activity group headings consistently while streaming is %s', (isStreamingTail) => {
+  // 2026-11-26 起单条目组不再渲染组头（直接渲染步骤行本身），组头样式断言
+  // 的样本用两条目组——组头只在多步组上存在。
   const html = renderToStaticMarkup(React.createElement(ActivityGroupBlock, {
-    entries: [{ item: { type: 'tool_group', group: toolGroup }, index: 0 }],
+    entries: [
+      { item: { type: 'tool_group', group: toolGroup }, index: 0 },
+      {
+        item: {
+          type: 'tool_group',
+          group: {
+            ...toolGroup,
+            toolUse: { ...toolGroup.toolUse, id: 'tool-2' },
+          },
+        },
+        index: 1,
+      },
+    ],
     isStreamingTail,
     renderEntry: () => null,
   }));

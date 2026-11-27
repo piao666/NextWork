@@ -456,6 +456,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           </button>
         ))}
       </div>
+      {settingsSubTab === 'role' && (
+        <p className="text-xs text-secondary/60">
+          {i18nService.t('employeeDistillRoleShareHint')}
+        </p>
+      )}
       <div className="agent-settings-editor-input">
         <AgentProfileMarkdownEditor
           key={`${agentId}:${settingsSubTab}`}

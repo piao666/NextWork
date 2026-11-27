@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import {
+  runRubricCompareEvaluation,
+  RUBRIC_COMPARE_EVALUATOR_ID,
+} from "./rubric-compare-evaluator.js";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type {
@@ -129,6 +133,30 @@ export async function evaluateSkillProposal(
         },
       )
     : [];
+  // 1119（评测闭环 §5 后置门控）：内置 rubric 对比 evaluator——对 candidate/baseline
+  // 各跑 8 维静态评分，Δ < -8 → decision:block（apply 侧 apply-transition 已消费
+  // block 拒绝 apply）。降级语义：无 baseline（create 型）/内容缺失/评分异常时
+  // 不追加 outcome（提案照常）。与插件 evaluator outcomes 同构合并。
+  const rubricOutcome = bundles
+    ? (() => {
+        try {
+          const evaluation = runRubricCompareEvaluation(bundles.candidate, bundles.baseline);
+          return evaluation
+            ? ([
+                {
+                  evaluatorId: RUBRIC_COMPARE_EVALUATOR_ID,
+                  pluginId: "skill-workshop-builtin",
+                  status: "completed" as const,
+                  result: evaluation.outcome.result,
+                },
+              ] as PluginHookSkillProposalEvaluationOutcome[])
+            : [];
+        } catch {
+          return [];
+        }
+      })()
+    : [];
+  const allOutcomes = [...rawOutcomes, ...rubricOutcome];
   const completedAt = new Date().toISOString();
   const evaluation = {
     id: randomUUID(),
@@ -139,7 +167,7 @@ export async function evaluateSkillProposal(
     completedAt,
     ...(correlationId ? { correlationId } : {}),
     ...(bundles ? { targetTreeSha256: bundles.targetTreeSha256 } : {}),
-    outcomes: normalizeEvaluationOutcomes(rawOutcomes),
+    outcomes: normalizeEvaluationOutcomes(allOutcomes),
   };
   assertSkillProposalEvaluationWithinLimit(evaluation);
   const pendingRecord = { ...read.record, evaluation };

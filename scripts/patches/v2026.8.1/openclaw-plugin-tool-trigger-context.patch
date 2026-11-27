@@ -1,0 +1,125 @@
+diff --git a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+index 16773d4c9..468bbc631 100644
+--- a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
++++ b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+@@ -1296,6 +1296,7 @@ describe("createOpenClawCodingTools", () => {
+     createOpenClawCodingTools({
+       config: testConfig,
+       conversationRecall,
++      trigger: "cron",
+       toolConstructionPlan: {
+         includeBaseCodingTools: false,
+         includeShellTools: false,
+@@ -1306,6 +1307,7 @@ describe("createOpenClawCodingTools", () => {
+     });
+ 
+     expect(latestCreateOpenClawToolsOptions().conversationRecall).toEqual(conversationRecall);
++    expect(latestCreateOpenClawToolsOptions().trigger).toBe("cron");
+   });
+ 
+   it("keeps plugin-only construction off the OpenClaw core factory", () => {
+@@ -1343,6 +1345,7 @@ describe("createOpenClawCodingTools", () => {
+         runtimeToolAllowlist: ["memory_search"],
+         modelProvider: "openrouter",
+         modelId: "openrouter/auto",
++        trigger: "cron",
+         nativeChannelId: "oc_native_chat",
+         clientCaps: ["inline-widgets"],
+         preparedModelRuntime,
+@@ -1360,6 +1363,7 @@ describe("createOpenClawCodingTools", () => {
+       const pluginToolOptions = resolvePluginToolsSpy.mock.calls[0]?.[0].options;
+       expect(pluginToolOptions?.modelProvider).toBe("openrouter");
+       expect(pluginToolOptions?.modelId).toBe("openrouter/auto");
++      expect(pluginToolOptions?.trigger).toBe("cron");
+       expect(pluginToolOptions?.nativeChannelId).toBe("oc_native_chat");
+       expect(pluginToolOptions?.clientCaps).toEqual(["inline-widgets"]);
+       expect(pluginToolOptions?.preparedModelRuntime).toBe(preparedModelRuntime);
+diff --git a/src/agents/agent-tools.ts b/src/agents/agent-tools.ts
+index 17169311d..d448eb29f 100644
+--- a/src/agents/agent-tools.ts
++++ b/src/agents/agent-tools.ts
+@@ -737,6 +737,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
+           options: {
+             agentSessionKey: options?.sessionKey,
+             runId: options?.runId,
++            trigger: options?.trigger,
+             agentChannel: resolveGatewayMessageChannel(
+               options?.messageChannel ?? options?.messageProvider,
+             ),
+@@ -814,6 +815,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
+             allowHostBrowserControl: sandbox ? sandbox.browserAllowHostControl : true,
+             agentSessionKey: options?.sessionKey,
+             runId: options?.runId,
++            trigger: options?.trigger,
+             sessionPermissionPolicy,
+             execSession: sessionPermissionPolicy
+               ? { permissionMode: sessionPermissionPolicy.mode }
+diff --git a/src/agents/openclaw-tools.plugin-context.test.ts b/src/agents/openclaw-tools.plugin-context.test.ts
+index 2284002bf..5d147b8b9 100644
+--- a/src/agents/openclaw-tools.plugin-context.test.ts
++++ b/src/agents/openclaw-tools.plugin-context.test.ts
+@@ -7,6 +7,17 @@ import { describe, expect, it } from "vitest";
+ import { resolveOpenClawPluginToolInputs } from "./openclaw-tools.plugin-context.js";
+ 
+ describe("openclaw plugin tool context", () => {
++  it("forwards the trusted runtime trigger", () => {
++    const result = resolveOpenClawPluginToolInputs({
++      options: {
++        config: {} as never,
++        trigger: "cron",
++      },
++    });
++
++    expect(result.context.trigger).toBe("cron");
++  });
++
+   it("forwards trusted requester sender identity", () => {
+     const result = resolveOpenClawPluginToolInputs({
+       options: {
+diff --git a/src/agents/openclaw-tools.plugin-context.ts b/src/agents/openclaw-tools.plugin-context.ts
+index c61195bde..54ec6246e 100644
+--- a/src/agents/openclaw-tools.plugin-context.ts
++++ b/src/agents/openclaw-tools.plugin-context.ts
+@@ -19,6 +19,8 @@ import { resolveWorkspaceRoot } from "./workspace-dir.js";
+ export type OpenClawPluginToolOptions = {
+   agentSessionKey?: string;
+   runId?: string;
++  /** Trusted runtime trigger for this tool run, such as cron or heartbeat. */
++  trigger?: string;
+   agentChannel?: string;
+   agentAccountId?: string;
+   agentTo?: string;
+@@ -102,6 +104,7 @@ export function resolveOpenClawPluginToolInputs(params: {
+       agentDir: options?.agentDir,
+       agentId: sessionAgentId,
+       sessionKey: options?.agentSessionKey,
++      trigger: options?.trigger,
+       sessionId: options?.sessionId,
+       toolBindings: options?.toolBindings,
+       activeProjectKeys: options?.activeProjectKeys,
+diff --git a/src/agents/openclaw-tools.types.ts b/src/agents/openclaw-tools.types.ts
+index 1108dfc41..6c004cd2b 100644
+--- a/src/agents/openclaw-tools.types.ts
++++ b/src/agents/openclaw-tools.types.ts
+@@ -22,6 +22,8 @@ export type OpenClawToolsOptions = {
+   allowHostBrowserControl?: boolean;
+   agentSessionKey?: string;
+   toolBindings?: Readonly<Record<string, unknown>>;
++  /** Trusted runtime trigger for this tool run, such as cron or heartbeat. */
++  trigger?: string;
+   /** Durable store key when it differs from the sandbox/policy session key. */
+   runSessionKey?: string;
+   agentChannel?: string;
+diff --git a/src/plugins/tool-types.ts b/src/plugins/tool-types.ts
+index c68dda253..a86c6a3a4 100644
+--- a/src/plugins/tool-types.ts
++++ b/src/plugins/tool-types.ts
+@@ -31,6 +31,8 @@ export type OpenClawPluginToolContext = {
+   agentDir?: string;
+   agentId?: string;
+   sessionKey?: string;
++  /** Trusted runtime trigger for this tool run, such as cron or heartbeat. */
++  trigger?: string;
+   /** Ephemeral session UUID - regenerated on /new and /reset. Use for per-conversation isolation. */
+   sessionId?: string;
+   /** Out-of-band plugin-owned bindings attached by the current run initiator. */

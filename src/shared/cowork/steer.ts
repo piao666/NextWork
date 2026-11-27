@@ -40,6 +40,8 @@ export interface CoworkSteerResponse {
 export interface CoworkPendingSteer {
   id: string;
   sessionId: string;
+  ownerAccountKey?: string | null;
+  accountGeneration?: number;
   text: string;
   attachments?: CoworkSteerAttachment[];
   imageAttachments?: CoworkImageAttachmentPayload[];
@@ -64,6 +66,7 @@ export interface CoworkPendingSteer {
 }
 
 export interface CoworkSteerAttachment {
+  imageEdit?: import('../imageEditing/types').ImageEditRequest;
   path: string;
   name: string;
   isImage?: boolean;
@@ -71,6 +74,7 @@ export interface CoworkSteerAttachment {
   dataUrl?: string;
   /** 多页附件的逐页图片（PDF 专用）。语义与 DraftAttachment.dataUrls 一致。 */
   dataUrls?: string[];
+  pastedText?: string;
 }
 
 export interface CoworkQueuedMediaSelection {

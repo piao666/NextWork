@@ -60,6 +60,8 @@ export const LAZY_ADDITIVE_STATE_TABLES = [
   "skill_workshop_proposal_events",
   "skill_workshop_collection_reviews",
   "skill_workshop_proposal_rollbacks",
+  // 2026-11-17 技能自进化 S4：多级链式版本回退链（老表保留承载单条快照，本表承载链条）。
+  "skill_workshop_rollback_chain",
   "skill_workshop_proposals",
   // 2026-10-30：历史扫描按「技能 → 会话」明细反查候选会话，取代全量会话枚举。
   "skill_usage_sessions",
@@ -73,6 +75,7 @@ export const LAZY_ADDITIVE_STATE_INDEXES = [
   "idx_github_publication_requests_pending",
   "idx_skill_usage_sessions_time",
   "idx_skill_workshop_collection_reviews_workspace_time",
+  "idx_skill_workshop_rollback_chain_applied",
   "secret_store_entries_live_idx",
 ] as const;
 /** Maximum time one synchronous SQLite call may wait for a lock. */

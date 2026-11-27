@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { hasGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
+import { extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   buildCoworkSkillPlacementSegments,
@@ -12,6 +13,7 @@ import {
 import type { KitReference } from '../../../shared/kit/constants';
 import { copyTextToClipboard } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
+import { useImageEditSnapshots } from '../../services/imageEditSnapshots';
 import { buildKitReferences } from '../../services/kitCapability';
 import {
   resolveInstalledSkillDescriptionSync,
@@ -24,6 +26,7 @@ import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
+import { ImageEditMessageCard } from '../artifacts/imageEditor/ImageEditMessageCard';
 import { PROMPT_KIT_BADGE_CLASS, PROMPT_SKILL_BADGE_CLASS } from '../common/promptContextBadgeStyles';
 import GoalIcon from '../icons/GoalIcon';
 import SkillSelectionIcon from '../icons/SkillSelectionIcon';
@@ -34,6 +37,7 @@ import {
   getMessageModelLabel,
   messageMetaClassName,
 } from './messageDisplayUtils';
+import { UserMessagePastedTexts } from './PastedTextCards';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import UserMessageContent from './UserMessageContent';
 import UserMessageImages from './UserMessageImages';
@@ -226,6 +230,7 @@ const UserMessageItem: React.FC<{
   message: CoworkMessage;
   skills: Skill[];
   marketplaceKits?: MarketplaceKit[];
+  sessionId?: string;
   onReEdit?: (message: CoworkMessage) => void;
   /** 以当前时间重发这一条（重跑这一轮）。不传则不显示按钮。 */
   onResend?: (message: CoworkMessage) => void;
@@ -240,6 +245,7 @@ const UserMessageItem: React.FC<{
   message,
   skills,
   marketplaceKits = [],
+  sessionId,
   onReEdit,
   onResend,
   onLocateSelectedText,
@@ -259,14 +265,23 @@ const UserMessageItem: React.FC<{
   const modelLabel = getMessageModelLabel(message.metadata);
 
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
+  const imageEdits = useImageEditSnapshots(message, sessionId);
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
+  const pastedMessage = useMemo(
+    () => extractPastedTextBlocks(message.content || ''),
+    [message.content],
+  );
   const displayContent = useMemo(
-    () => parseUserMessageForDisplay(message.content || '', {
+    () => parseUserMessageForDisplay(pastedMessage.text, {
       // 不传递 localMediaAttachments，避免图片重复显示
       // 图片会通过下面的 displayImageAttachments 单独渲染
     }),
-    [message.content]
+    [pastedMessage.text]
   );
+  const pastedTexts = pastedMessage.blocks;
+  const copyContent = [displayContent, ...pastedTexts.map(block => block.text)]
+    .filter(Boolean)
+    .join('\n\n');
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];
   const messageSkills = messageSkillIds
@@ -306,7 +321,10 @@ const UserMessageItem: React.FC<{
     : legacyImageAttachments;
   const displayImageAttachments = allImageAttachments;
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
-  const hasBubbleContent = Boolean(displayContent?.trim() || hasCapabilityBadges || selectedTextSnippets.length > 0 || browserAnnotationCount > 0);
+  const hasMessageBody = Boolean(
+    displayContent?.trim() || hasCapabilityBadges || pastedTexts.length > 0 || imageEdits.length > 0,
+  );
+  const hasBubbleContent = Boolean(hasMessageBody || selectedTextSnippets.length > 0 || browserAnnotationCount > 0);
   const handleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
     setExpandedImage(image);
   }, []);
@@ -335,7 +353,7 @@ const UserMessageItem: React.FC<{
               {hasBubbleContent && (
                 <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
                   {browserAnnotationCount > 0 && (
-                    <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                    <div className={(selectedTextSnippets.length > 0 || hasMessageBody) ? 'mb-2' : ''}>
                       <div
                         className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-raised px-2.5 text-xs text-foreground"
                         title={browserAnnotations.flatMap(batch => batch.annotations.map(item => item.comment)).join('\n')}
@@ -346,13 +364,19 @@ const UserMessageItem: React.FC<{
                     </div>
                   )}
                   {selectedTextSnippets.length > 0 && (
-                    <div className={(displayContent?.trim() || hasCapabilityBadges) ? 'mb-2' : ''}>
+                    <div className={hasMessageBody ? 'mb-2' : ''}>
                       <SelectedTextSnippetBadge
                         snippets={selectedTextSnippets}
                         align="right"
                         onLocate={onLocateSelectedText}
                       />
                     </div>
+                  )}
+                  {pastedTexts.length > 0 && (
+                    <UserMessagePastedTexts
+                      blocks={pastedTexts}
+                      className={(displayContent?.trim() || hasCapabilityBadges || imageEdits.length > 0) ? 'mb-2' : ''}
+                    />
                   )}
                   {hasOrderedSkills && (
                     // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
@@ -397,6 +421,16 @@ const UserMessageItem: React.FC<{
                       ) : undefined}
                     />
                   )}
+                  {imageEdits.map(snapshot => {
+                    const preview = imageAttachmentPreviews.find(image => image.localPath === snapshot.source.filePath);
+                    return (
+                      <ImageEditMessageCard
+                        key={snapshot.requestId}
+                        snapshot={snapshot}
+                        fallback={preview ? `data:${preview.mimeType};base64,${preview.base64Data}` : undefined}
+                      />
+                    );
+                  })}
                 </div>
               )}
               <div className="absolute right-0 top-full flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
@@ -420,7 +454,7 @@ const UserMessageItem: React.FC<{
                     // displayContent(引擎回灌的合成 prompt 不是用户打的字)。
                     // 复制跟界面所见一致,与 AssistantMessageMeta 的复制同一条
                     // 原则。普通消息两值相同,不受影响。
-                    content={displayContent}
+                    content={copyContent}
                   />
                 </div>
                 {isGoalSettingMessage && (

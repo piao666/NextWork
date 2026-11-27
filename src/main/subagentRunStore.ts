@@ -112,6 +112,80 @@ export class SubagentRunStore {
     }));
   }
 
+  /**
+   * 【2026-11-18 会话 e5ad5292】引擎 task 事件 / tasks.list 对账需要按
+   * childSessionKey（引擎侧 session_key）反查 run 行 —— 引擎超时判死后
+   * subagent_runs 仍挂 running 的账，就是靠这个 join 收口的。
+   * 表量级是「每会话 spawn 数 × 会话数」，全表扫足够。
+   */
+  findSubagentRunBySessionKey(sessionKey: string): SubagentRun | null {
+    const row = this.db
+      .prepare('SELECT * FROM subagent_runs WHERE session_key = ? LIMIT 1')
+      .get(sessionKey) as
+      | {
+        id: string;
+        parent_session_id: string;
+        session_key: string | null;
+        child_cowork_session_id: string | null;
+        agent_id: string | null;
+        task: string | null;
+        label: string | null;
+        status: string;
+        created_at: number;
+        ended_at: number | null;
+      }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      parentSessionId: row.parent_session_id,
+      sessionKey: row.session_key,
+      childCoworkSessionId: row.child_cowork_session_id,
+      agentId: row.agent_id,
+      task: row.task,
+      label: row.label,
+      status: row.status as SubagentRunStatus,
+      createdAt: row.created_at,
+      endedAt: row.ended_at,
+    };
+  }
+
+  /**
+   * 引擎对账的候选集：running（漏收终态事件）+ error（stale 兜底误标，
+   * 只允许被引擎翻案成 done，见 tracker.settleFromEngineTask）。
+   * 全表扫 + 状态过滤，量级同上，无需索引。
+   */
+  listSubagentRunsByStatuses(statuses: SubagentRunStatus[]): SubagentRun[] {
+    if (statuses.length === 0) return [];
+    const placeholders = statuses.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT * FROM subagent_runs WHERE status IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...statuses) as Array<{
+      id: string;
+      parent_session_id: string;
+      session_key: string | null;
+      child_cowork_session_id: string | null;
+      agent_id: string | null;
+      task: string | null;
+      label: string | null;
+      status: string;
+      created_at: number;
+      ended_at: number | null;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      parentSessionId: row.parent_session_id,
+      sessionKey: row.session_key,
+      childCoworkSessionId: row.child_cowork_session_id,
+      agentId: row.agent_id,
+      task: row.task,
+      label: row.label,
+      status: row.status as SubagentRunStatus,
+      createdAt: row.created_at,
+      endedAt: row.ended_at,
+    }));
+  }
+
   listSubagentRunsByAgent(agentId: string, limit: number, offset: number): SubagentRunWithParent[] {
     interface Row {
       id: string;

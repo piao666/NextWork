@@ -1,0 +1,372 @@
+diff --git a/node_modules/@univerjs/sheets-ui/lib/cjs/index.js b/node_modules/@univerjs/sheets-ui/lib/cjs/index.js
+index a29201c..11a7494 100644
+--- a/node_modules/@univerjs/sheets-ui/lib/cjs/index.js
++++ b/node_modules/@univerjs/sheets-ui/lib/cjs/index.js
+@@ -22791,7 +22791,6 @@ var SlideTabItem = class SlideTabItem {
+ 	}
+ 	disableFixed() {
+ 		if (this._placeholder) {
+-			const primeval = this._slideTabBar.primeval();
+ 			this._slideTabItem.style.removeProperty("position");
+ 			this._slideTabItem.style.removeProperty("left");
+ 			this._slideTabItem.style.removeProperty("top");
+@@ -22805,12 +22804,13 @@ var SlideTabItem = class SlideTabItem {
+ 			this._slideTabItem.style.removeProperty("font-weight");
+ 			this._slideTabItem.style.removeProperty("color");
+ 			this._slideTabItem.style.removeProperty("border-radius");
+-			this._placeholder.after(this._slideTabItem);
+-			primeval.removeChild(this._placeholder);
++			if (this._placeholder.parentNode) this._placeholder.replaceWith(this._slideTabItem);
++			else this._slideTabItem.remove();
+ 			this._placeholder = null;
+ 		}
+ 	}
+ 	enableFixed() {
++		if (this._placeholder) return;
+ 		const placeholder = document.createElement("div");
+ 		const boundingRect = this.getBoundingRect();
+ 		const computedStyles = getComputedStyle(this._slideTabItem);
+@@ -22921,16 +22921,23 @@ var SlideTabBar = class SlideTabBar {
+ 		this._slideScrollbar = new SlideScrollbar(this);
+ 		this._config = config;
+ 		this._initConfig();
++		this._pointerId = null;
++		this._cancelAction = (event) => {
++			if (event.pointerId != null && event.pointerId !== this._pointerId) return;
++			// Reparenting the dragged tab can lose capture before it is captured again.
++			if (event.type === "lostpointercapture" && this._activeTabItem?.getSlideTabItem().hasPointerCapture(this._pointerId)) return;
++			this.cancelDrag();
++		};
++		this._visibilityAction = () => {
++			if (document.hidden) this.cancelDrag();
++		};
+ 		let lastPageX = 0;
+ 		let lastPageY = 0;
+ 		let lastTime = 0;
+ 		this._downAction = (downEvent) => {
+ 			var _this$_activeTabItem, _downEvent$target, _this$_activeTabItem4;
+ 			if ((_this$_activeTabItem = this._activeTabItem) === null || _this$_activeTabItem === void 0 ? void 0 : _this$_activeTabItem.isEditMode()) return;
+-			if (this._longPressTimer) {
+-				clearTimeout(this._longPressTimer);
+-				this._longPressTimer = null;
+-			}
++			this.cancelDrag();
+ 			const slideItemId = (_downEvent$target = downEvent.target) === null || _downEvent$target === void 0 || (_downEvent$target = _downEvent$target.closest(`${config.slideTabBarItemSelector}`)) === null || _downEvent$target === void 0 ? void 0 : _downEvent$target.getAttribute("data-id");
+ 			const slideItemIndex = this._slideTabItems.findIndex((item) => item.getId() === slideItemId);
+ 			if (slideItemId == null || slideItemIndex === -1) return;
+@@ -22952,6 +22959,7 @@ var SlideTabBar = class SlideTabBar {
+ 				return;
+ 			}
+ 			const activeSlideItemElement = this._activeTabItem.getSlideTabItem();
++			this._pointerId = downEvent.pointerId;
+ 			activeSlideItemElement === null || activeSlideItemElement === void 0 || activeSlideItemElement.setPointerCapture(downEvent.pointerId);
+ 			(_this$_activeTabItem4 = this._activeTabItem) === null || _this$_activeTabItem4 === void 0 || _this$_activeTabItem4.addEventListener("pointerup", this._upAction);
+ 			const { x, width } = this._activeTabItem.getBoundingRect();
+@@ -22982,38 +22990,15 @@ var SlideTabBar = class SlideTabBar {
+ 			}, SlideTabBar.LongPressDelay);
+ 		};
+ 		this._upAction = (upEvent) => {
+-			var _this$_activeTabItem8, _this$_activeTabItem9, _this$_activeTabItem10;
+-			if (this._longPressTimer) {
+-				clearTimeout(this._longPressTimer);
+-				this._longPressTimer = null;
+-			}
+-			if (!this._activeTabItem) return;
+-			if (this._activeTabItem.isEditMode()) {
+-				const activeSlideItemElement = this._activeTabItem.getSlideTabItem();
+-				const pointerId = upEvent.pointerId;
+-				if (pointerId != null && activeSlideItemElement.hasPointerCapture(pointerId)) activeSlideItemElement.releasePointerCapture(pointerId);
+-				this._activeTabItem.removeEventListener("pointerup", this._upAction);
+-				return;
+-			}
+-			const isFromScroll = this._autoScrollTime !== null;
+-			this._closeAutoScroll();
+-			this._activeTabItem.disableFixed();
+-			this.updateItems();
+-			const activeSlideItemElement = (_this$_activeTabItem8 = this._activeTabItem) === null || _this$_activeTabItem8 === void 0 ? void 0 : _this$_activeTabItem8.getSlideTabItem();
+-			if (!activeSlideItemElement) return;
+-			activeSlideItemElement.style.cursor = "";
+-			activeSlideItemElement.releasePointerCapture(upEvent.pointerId);
+-			(_this$_activeTabItem9 = this._activeTabItem) === null || _this$_activeTabItem9 === void 0 || _this$_activeTabItem9.removeEventListener("pointermove", this._moveAction);
+-			(_this$_activeTabItem10 = this._activeTabItem) === null || _this$_activeTabItem10 === void 0 || _this$_activeTabItem10.removeEventListener("pointerup", this._upAction);
+-			if (this._config.onSlideEnd && this._activeTabItemIndex !== this._compareIndex && isFromScroll) {
++			if (upEvent.pointerId !== this._pointerId) return;
++			const targetIndex = this._compareIndex;
++			const shouldSort = this._activeTabItem && !this._activeTabItem.isEditMode()
++				&& this._autoScrollTime !== null && this._activeTabItemIndex !== targetIndex;
++			this.cancelDrag();
++			if (this._config.onSlideEnd && shouldSort) {
+ 				this.removeListener();
+-				this._config.onSlideEnd(upEvent, this._compareIndex || 0);
++				this._config.onSlideEnd(upEvent, targetIndex || 0);
+ 			}
+-			this._scrollIncremental = 0;
+-			this._downActionX = 0;
+-			this._moveActionX = 0;
+-			this._dragStartScrollX = this._slideScrollbar.getScrollX();
+-			this._compareIndex = 0;
+ 		};
+ 		this._moveAction = (moveEvent) => {
+ 			if (this._activeTabItem) {
+@@ -23056,6 +23041,7 @@ var SlideTabBar = class SlideTabBar {
+ 	* @param currentIndex
+ 	*/
+ 	update(currentIndex) {
++		this.cancelDrag();
+ 		this.removeListener();
+ 		this._config.currentIndex = currentIndex;
+ 		this._initConfig();
+@@ -23096,15 +23082,27 @@ var SlideTabBar = class SlideTabBar {
+ 		return Math.max(0, this._slideTabBar.scrollWidth - parent.clientWidth) - this._slideTabBar.scrollLeft <= 1;
+ 	}
+ 	addListener() {
++		// Hosts may park a live workbook without unmounting it. A scoped pointercancel
++		// ends the gesture without committing a sheet reorder or discarding edits.
++		this._slideTabBar.addEventListener("pointercancel", this._cancelAction);
++		window.addEventListener("blur", this._cancelAction);
++		document.addEventListener("visibilitychange", this._visibilityAction);
+ 		this._slideTabBar.addEventListener("wheel", this._wheelAction, { passive: false });
+ 		this._slideTabItems.forEach((item) => {
+ 			item.addEventListener("pointerdown", this._downAction);
++			item.addEventListener("pointercancel", this._cancelAction);
++			item.addEventListener("lostpointercapture", this._cancelAction);
+ 		});
+ 	}
+ 	removeListener() {
++		this._slideTabBar.removeEventListener("pointercancel", this._cancelAction);
++		window.removeEventListener("blur", this._cancelAction);
++		document.removeEventListener("visibilitychange", this._visibilityAction);
+ 		this._slideTabBar.removeEventListener("wheel", this._wheelAction);
+ 		this._slideTabItems.forEach((item) => {
+ 			item.removeEventListener("pointerdown", this._downAction);
++			item.removeEventListener("pointercancel", this._cancelAction);
++			item.removeEventListener("lostpointercapture", this._cancelAction);
+ 		});
+ 	}
+ 	setScroll(x) {
+@@ -23202,7 +23200,30 @@ var SlideTabBar = class SlideTabBar {
+ 		if (itemLeft < containerRightPosition && itemLeft + itemWidth + 8 > containerRightPosition) scrollX = itemLeft + itemWidth - containerRightPosition + padding;
+ 		return scrollX;
+ 	}
++	cancelDrag() {
++		if (this._longPressTimer !== null) clearTimeout(this._longPressTimer);
++		this._longPressTimer = null;
++		this._closeAutoScroll();
++		const pointerId = this._pointerId;
++		this._pointerId = null;
++		for (const item of this._slideTabItems) {
++			item.removeEventListener("pointermove", this._moveAction);
++			item.removeEventListener("pointerup", this._upAction);
++			const element = item.getSlideTabItem();
++			if (pointerId != null && element.hasPointerCapture(pointerId)) element.releasePointerCapture(pointerId);
++			item.disableFixed();
++			element.style.cursor = "";
++		}
++		this.updateItems();
++		this._scrollIncremental = 0;
++		this._downActionX = 0;
++		this._moveActionX = 0;
++		this._dragStartScrollX = this._slideScrollbar.getScrollX();
++		this._compareDirection = 0;
++		this._compareIndex = this._activeTabItemIndex;
++	}
+ 	destroy() {
++		this.cancelDrag();
+ 		this.removeListener();
+ 		this._downActionX = 0;
+ 		this._moveActionX = 0;
+@@ -23229,7 +23250,7 @@ var SlideTabBar = class SlideTabBar {
+ 		if (this._autoScrollTime == null) this._autoScrollFrame();
+ 	}
+ 	_closeAutoScroll() {
+-		if (this._autoScrollTime) cancelAnimationFrame(this._autoScrollTime);
++		if (this._autoScrollTime != null) cancelAnimationFrame(this._autoScrollTime);
+ 		this._autoScrollTime = null;
+ 	}
+ 	_scrollLeft(event) {
+diff --git a/node_modules/@univerjs/sheets-ui/lib/es/index.js b/node_modules/@univerjs/sheets-ui/lib/es/index.js
+index a09250a..6bd682b 100644
+--- a/node_modules/@univerjs/sheets-ui/lib/es/index.js
++++ b/node_modules/@univerjs/sheets-ui/lib/es/index.js
+@@ -22790,7 +22790,6 @@ var SlideTabItem = class SlideTabItem {
+ 	}
+ 	disableFixed() {
+ 		if (this._placeholder) {
+-			const primeval = this._slideTabBar.primeval();
+ 			this._slideTabItem.style.removeProperty("position");
+ 			this._slideTabItem.style.removeProperty("left");
+ 			this._slideTabItem.style.removeProperty("top");
+@@ -22804,12 +22803,13 @@ var SlideTabItem = class SlideTabItem {
+ 			this._slideTabItem.style.removeProperty("font-weight");
+ 			this._slideTabItem.style.removeProperty("color");
+ 			this._slideTabItem.style.removeProperty("border-radius");
+-			this._placeholder.after(this._slideTabItem);
+-			primeval.removeChild(this._placeholder);
++			if (this._placeholder.parentNode) this._placeholder.replaceWith(this._slideTabItem);
++			else this._slideTabItem.remove();
+ 			this._placeholder = null;
+ 		}
+ 	}
+ 	enableFixed() {
++		if (this._placeholder) return;
+ 		const placeholder = document.createElement("div");
+ 		const boundingRect = this.getBoundingRect();
+ 		const computedStyles = getComputedStyle(this._slideTabItem);
+@@ -22920,16 +22920,23 @@ var SlideTabBar = class SlideTabBar {
+ 		this._slideScrollbar = new SlideScrollbar(this);
+ 		this._config = config;
+ 		this._initConfig();
++		this._pointerId = null;
++		this._cancelAction = (event) => {
++			if (event.pointerId != null && event.pointerId !== this._pointerId) return;
++			// Reparenting the dragged tab can lose capture before it is captured again.
++			if (event.type === "lostpointercapture" && this._activeTabItem?.getSlideTabItem().hasPointerCapture(this._pointerId)) return;
++			this.cancelDrag();
++		};
++		this._visibilityAction = () => {
++			if (document.hidden) this.cancelDrag();
++		};
+ 		let lastPageX = 0;
+ 		let lastPageY = 0;
+ 		let lastTime = 0;
+ 		this._downAction = (downEvent) => {
+ 			var _this$_activeTabItem, _downEvent$target, _this$_activeTabItem4;
+ 			if ((_this$_activeTabItem = this._activeTabItem) === null || _this$_activeTabItem === void 0 ? void 0 : _this$_activeTabItem.isEditMode()) return;
+-			if (this._longPressTimer) {
+-				clearTimeout(this._longPressTimer);
+-				this._longPressTimer = null;
+-			}
++			this.cancelDrag();
+ 			const slideItemId = (_downEvent$target = downEvent.target) === null || _downEvent$target === void 0 || (_downEvent$target = _downEvent$target.closest(`${config.slideTabBarItemSelector}`)) === null || _downEvent$target === void 0 ? void 0 : _downEvent$target.getAttribute("data-id");
+ 			const slideItemIndex = this._slideTabItems.findIndex((item) => item.getId() === slideItemId);
+ 			if (slideItemId == null || slideItemIndex === -1) return;
+@@ -22951,6 +22958,7 @@ var SlideTabBar = class SlideTabBar {
+ 				return;
+ 			}
+ 			const activeSlideItemElement = this._activeTabItem.getSlideTabItem();
++			this._pointerId = downEvent.pointerId;
+ 			activeSlideItemElement === null || activeSlideItemElement === void 0 || activeSlideItemElement.setPointerCapture(downEvent.pointerId);
+ 			(_this$_activeTabItem4 = this._activeTabItem) === null || _this$_activeTabItem4 === void 0 || _this$_activeTabItem4.addEventListener("pointerup", this._upAction);
+ 			const { x, width } = this._activeTabItem.getBoundingRect();
+@@ -22981,38 +22989,15 @@ var SlideTabBar = class SlideTabBar {
+ 			}, SlideTabBar.LongPressDelay);
+ 		};
+ 		this._upAction = (upEvent) => {
+-			var _this$_activeTabItem8, _this$_activeTabItem9, _this$_activeTabItem10;
+-			if (this._longPressTimer) {
+-				clearTimeout(this._longPressTimer);
+-				this._longPressTimer = null;
+-			}
+-			if (!this._activeTabItem) return;
+-			if (this._activeTabItem.isEditMode()) {
+-				const activeSlideItemElement = this._activeTabItem.getSlideTabItem();
+-				const pointerId = upEvent.pointerId;
+-				if (pointerId != null && activeSlideItemElement.hasPointerCapture(pointerId)) activeSlideItemElement.releasePointerCapture(pointerId);
+-				this._activeTabItem.removeEventListener("pointerup", this._upAction);
+-				return;
+-			}
+-			const isFromScroll = this._autoScrollTime !== null;
+-			this._closeAutoScroll();
+-			this._activeTabItem.disableFixed();
+-			this.updateItems();
+-			const activeSlideItemElement = (_this$_activeTabItem8 = this._activeTabItem) === null || _this$_activeTabItem8 === void 0 ? void 0 : _this$_activeTabItem8.getSlideTabItem();
+-			if (!activeSlideItemElement) return;
+-			activeSlideItemElement.style.cursor = "";
+-			activeSlideItemElement.releasePointerCapture(upEvent.pointerId);
+-			(_this$_activeTabItem9 = this._activeTabItem) === null || _this$_activeTabItem9 === void 0 || _this$_activeTabItem9.removeEventListener("pointermove", this._moveAction);
+-			(_this$_activeTabItem10 = this._activeTabItem) === null || _this$_activeTabItem10 === void 0 || _this$_activeTabItem10.removeEventListener("pointerup", this._upAction);
+-			if (this._config.onSlideEnd && this._activeTabItemIndex !== this._compareIndex && isFromScroll) {
++			if (upEvent.pointerId !== this._pointerId) return;
++			const targetIndex = this._compareIndex;
++			const shouldSort = this._activeTabItem && !this._activeTabItem.isEditMode()
++				&& this._autoScrollTime !== null && this._activeTabItemIndex !== targetIndex;
++			this.cancelDrag();
++			if (this._config.onSlideEnd && shouldSort) {
+ 				this.removeListener();
+-				this._config.onSlideEnd(upEvent, this._compareIndex || 0);
++				this._config.onSlideEnd(upEvent, targetIndex || 0);
+ 			}
+-			this._scrollIncremental = 0;
+-			this._downActionX = 0;
+-			this._moveActionX = 0;
+-			this._dragStartScrollX = this._slideScrollbar.getScrollX();
+-			this._compareIndex = 0;
+ 		};
+ 		this._moveAction = (moveEvent) => {
+ 			if (this._activeTabItem) {
+@@ -23055,6 +23040,7 @@ var SlideTabBar = class SlideTabBar {
+ 	* @param currentIndex
+ 	*/
+ 	update(currentIndex) {
++		this.cancelDrag();
+ 		this.removeListener();
+ 		this._config.currentIndex = currentIndex;
+ 		this._initConfig();
+@@ -23095,15 +23081,27 @@ var SlideTabBar = class SlideTabBar {
+ 		return Math.max(0, this._slideTabBar.scrollWidth - parent.clientWidth) - this._slideTabBar.scrollLeft <= 1;
+ 	}
+ 	addListener() {
++		// Hosts may park a live workbook without unmounting it. A scoped pointercancel
++		// ends the gesture without committing a sheet reorder or discarding edits.
++		this._slideTabBar.addEventListener("pointercancel", this._cancelAction);
++		window.addEventListener("blur", this._cancelAction);
++		document.addEventListener("visibilitychange", this._visibilityAction);
+ 		this._slideTabBar.addEventListener("wheel", this._wheelAction, { passive: false });
+ 		this._slideTabItems.forEach((item) => {
+ 			item.addEventListener("pointerdown", this._downAction);
++			item.addEventListener("pointercancel", this._cancelAction);
++			item.addEventListener("lostpointercapture", this._cancelAction);
+ 		});
+ 	}
+ 	removeListener() {
++		this._slideTabBar.removeEventListener("pointercancel", this._cancelAction);
++		window.removeEventListener("blur", this._cancelAction);
++		document.removeEventListener("visibilitychange", this._visibilityAction);
+ 		this._slideTabBar.removeEventListener("wheel", this._wheelAction);
+ 		this._slideTabItems.forEach((item) => {
+ 			item.removeEventListener("pointerdown", this._downAction);
++			item.removeEventListener("pointercancel", this._cancelAction);
++			item.removeEventListener("lostpointercapture", this._cancelAction);
+ 		});
+ 	}
+ 	setScroll(x) {
+@@ -23201,7 +23199,30 @@ var SlideTabBar = class SlideTabBar {
+ 		if (itemLeft < containerRightPosition && itemLeft + itemWidth + 8 > containerRightPosition) scrollX = itemLeft + itemWidth - containerRightPosition + padding;
+ 		return scrollX;
+ 	}
++	cancelDrag() {
++		if (this._longPressTimer !== null) clearTimeout(this._longPressTimer);
++		this._longPressTimer = null;
++		this._closeAutoScroll();
++		const pointerId = this._pointerId;
++		this._pointerId = null;
++		for (const item of this._slideTabItems) {
++			item.removeEventListener("pointermove", this._moveAction);
++			item.removeEventListener("pointerup", this._upAction);
++			const element = item.getSlideTabItem();
++			if (pointerId != null && element.hasPointerCapture(pointerId)) element.releasePointerCapture(pointerId);
++			item.disableFixed();
++			element.style.cursor = "";
++		}
++		this.updateItems();
++		this._scrollIncremental = 0;
++		this._downActionX = 0;
++		this._moveActionX = 0;
++		this._dragStartScrollX = this._slideScrollbar.getScrollX();
++		this._compareDirection = 0;
++		this._compareIndex = this._activeTabItemIndex;
++	}
+ 	destroy() {
++		this.cancelDrag();
+ 		this.removeListener();
+ 		this._downActionX = 0;
+ 		this._moveActionX = 0;
+@@ -23228,7 +23249,7 @@ var SlideTabBar = class SlideTabBar {
+ 		if (this._autoScrollTime == null) this._autoScrollFrame();
+ 	}
+ 	_closeAutoScroll() {
+-		if (this._autoScrollTime) cancelAnimationFrame(this._autoScrollTime);
++		if (this._autoScrollTime != null) cancelAnimationFrame(this._autoScrollTime);
+ 		this._autoScrollTime = null;
+ 	}
+ 	_scrollLeft(event) {

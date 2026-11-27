@@ -13,6 +13,7 @@ import {
   NEXTCLAW_CLI_AES_RESPONSE_KEY,
   buildNextclawAgentCliEnvVars,
 } from './nextclawAgentCli';
+import { ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS } from './openclawSecretEnv';
 
 const ORIGINAL_API_ENV = process.env.NEXTWORK_API_ENV;
 
@@ -96,5 +97,14 @@ describe('buildNextclawAgentCliEnvVars', () => {
     expect(Buffer.byteLength(NEXTCLAW_CLI_AES_REQUEST_KEY, 'utf8')).toBe(32);
     expect(Buffer.byteLength(NEXTCLAW_CLI_AES_RESPONSE_KEY, 'utf8')).toBe(32);
     expect(NEXTCLAW_CLI_AES_REQUEST_KEY).not.toBe(NEXTCLAW_CLI_AES_RESPONSE_KEY);
+  });
+
+  test('the env keys stay in sync with the always-compare allowlist in openclawSecretEnv', () => {
+    // openclawSecretEnv 刻意不 import 本模块（避免把 electron 依赖带进纯工具
+    // 模块），ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 是手写的镜像。这里锁死两边的
+    // 键集合一致：任一侧改名/增删，这个断言先红，防止「CLI 读 A、比较集合
+    // 认 B」的静默脱节（那会让 nextclaw token 翻转重新漏检，回到 1116 现场）。
+    const emittedKeys = Object.keys(buildNextclawAgentCliEnvVars({ accessToken: 'tok-123' })).sort();
+    expect([...ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS].sort()).toEqual(emittedKeys);
   });
 });

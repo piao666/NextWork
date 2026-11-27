@@ -80,6 +80,13 @@ export const APP_UPDATE_DOWNLOAD_CANCELLED_ERROR = 'update-download-cancelled';
 /** Stable marker used as the generic download failure fallback. */
 export const APP_UPDATE_DOWNLOAD_FAILED_ERROR = 'update-download-failed';
 
+/**
+ * Stable marker followed by ": <code>" when the update download cannot read or
+ * write a local file because the OS refused it (EACCES / EPERM / ENOSPC /
+ * ENOENT / EMFILE …). The code is preserved verbatim.
+ */
+export const APP_UPDATE_DOWNLOAD_FILE_ERROR = 'update-download-file';
+
 /** Stable marker returned when the downloaded installer file is empty. */
 export const APP_UPDATE_INSTALL_EMPTY_ERROR = 'update-install-empty';
 
@@ -166,6 +173,9 @@ export const APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR = 'update-install-launch-fai
 
 /** Stable marker used as the generic install failure fallback. */
 export const APP_UPDATE_INSTALL_FAILED_ERROR = 'update-install-failed';
+
+/** Stable marker followed by ": <code>" for a local file system failure while installing. */
+export const APP_UPDATE_INSTALL_FILE_ERROR = 'update-install-file';
 
 /** Stable marker returned when install is requested in a non-Ready state. */
 export const APP_UPDATE_INSTALL_NOT_READY_ERROR = 'update-install-not-ready';

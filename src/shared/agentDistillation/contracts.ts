@@ -1,8 +1,11 @@
 import { z } from 'zod';
 
+import { containsAgentsManagedMarker } from '../agent/agentsMd';
 import type { MaterialInspection, MaterialInspectionInput } from './materialPreflight';
 import type { SkillReuseReport } from './skillReuse';
 import type { ExtractionKey } from './v13';
+
+export { AGENTS_MANAGED_MARKER } from '../agent/agentsMd';
 
 export const DistillationIpc = {
   Start: 'agents:distillation:start',
@@ -62,7 +65,6 @@ export const ProfileFile = {
 } as const;
 export type ProfileFile = typeof ProfileFile[keyof typeof ProfileFile];
 export const PROFILE_FILES = Object.values(ProfileFile);
-export const AGENTS_MANAGED_MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
 export const DISTILLED_SKILL_PREFIX = 'distilled-';
 export const DistillationLimits = {
   Name: 20, Goal: 4000, TaskPlan: 12000, InitialSoulCharacters: 12000, Note: 1000, FileCount: 10,
@@ -82,7 +84,7 @@ export const initialProfileSchema = z.object({
   [ProfileFile.Soul]: z.string().max(DistillationLimits.InitialSoulCharacters),
   [ProfileFile.User]: z.string().max(4000),
 }).partial().strict().refine(files => Object.values(files).every(content => content === undefined
-  || (!content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))));
+  || (!containsAgentsManagedMarker(content) && !content.includes('\0'))));
 export type InitialProfile = z.infer<typeof initialProfileSchema>;
 export const initialIMBindingsSchema = z.array(z.string().min(1).max(200)).max(100);
 
@@ -198,7 +200,7 @@ export const marketProfileSaveSchema = profileSaveSchema.extend({
     [ProfileFile.Soul]: z.string().max(30000),
     [ProfileFile.User]: z.string().max(30000),
   }).refine(files => [files[ProfileFile.Agents], files[ProfileFile.User]]
-    .every(content => !content.includes(AGENTS_MANAGED_MARKER) && !content.includes('\0'))),
+    .every(content => !containsAgentsManagedMarker(content) && !content.includes('\0'))),
 }).strict();
 export const profileSaveRequestSchema = z.union([profileSaveSchema, marketProfileSaveSchema]);
 export type ProfileSaveInput = z.infer<typeof profileSaveRequestSchema>;

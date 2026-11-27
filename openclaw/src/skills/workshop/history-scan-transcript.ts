@@ -17,18 +17,19 @@ const HISTORY_SCAN_MAX_SESSIONS = 20;
 export const HISTORY_SCAN_MAX_SESSION_CHARS = 16_000;
 export const HISTORY_SCAN_SESSION_OVERHEAD_CHARS = 256;
 /**
- * 一个会话至少要有这么多轮模型迭代，才值得进历史扫描。
+ * 2026-11-24 用户拍板：删除「会话深度门槛」（原 `HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5`，
+ * 整段会话累计 assistant 消息 <5 条即丢弃）。短对话现在照常进审阅池——判定
+ * confirmed（真应用）与候选池匹配（过杆技能）已经筛掉了绝大多数无证据会话，
+ * 深度门槛是第三道冗余闸，用户感知为「对话开了审阅却不涨」的困惑源
+ * （1124 远程实测：3 族 confirmed 齐但因对话太短被拦，「已审阅」不动）。
  *
- * 2026-10-31 调整：从 10 降到 5（同一对话满 5 轮即入扫描）。此前 2026-10-30 曾
- * 从 6 提到 10 并撤掉「用过技能就无条件放宽」的豁免（上游 v2026.8.1 就是纯阈值、
- * 无豁免）；纯阈值保留，数字放宽。
- *
- * ⚠️ 这是「准入门槛」的权威值：`history-scan.ts` 会把它写进扫描状态
- * （`admissionGate`），启动时发现状态里的值与当前代码不一致就丢游标全量重扫
- * （见 runSkillHistoryScanCore 头部注释）——所以**每次改这个数字，老用户会被
- * 自动补偿一次全量重扫**。改它之前想清楚这个代价。
+ * 随门槛一起删除的配套机制（原注释链：10-26 引入=6 → 10-30 对齐实时审阅=10
+ * → 10-31 降回 5）：`history-scan.ts` 里基于 `admissionGate` 的「门槛变更丢游标
+ * 全量重扫」补偿逻辑。门槛已不存在，无值可对，机制整段移除；老状态里残留的
+ * `admissionGate` 字段成为死数据，读侧剥离时继续静默丢弃（见
+ * history-scan-state.ts 的公开投影解构），不触发任何重扫。
  */
-export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;
+
 
 export async function readHistoryScanSession(params: {
   agentId: string;
@@ -62,11 +63,9 @@ export async function readHistoryScanSession(params: {
   if (!review) {
     return undefined;
   }
-  // 纯阈值判定。此前还有一条「只要会话里读过 SKILL.md 就无条件放行」的豁免，
-  // 2026-10-30 撤掉：短会话进审阅拿不到有效证据，反而挤占每轮 20 个会话的预算。
-  if (review.modelIterations < HISTORY_SCAN_MIN_MODEL_ITERATIONS) {
-    return undefined;
-  }
+  // 2026-11-24 用户拍板：删除深度门槛（原 modelIterations < 5 即丢弃）。
+  // 此前还有一条「只要会话里读过 SKILL.md 就无条件放行」的豁免（10-30 撤）；
+  // 现在门槛本身删除，短会话照常进审阅，交给审阅官自己判断有没有可学的。
   const transcript = formatSkillHistoryScanTranscript(review.messages, params.maxTranscriptChars);
   if (!transcript.trim()) {
     return undefined;

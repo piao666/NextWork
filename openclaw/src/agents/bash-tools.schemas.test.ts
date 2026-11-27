@@ -12,3 +12,17 @@ describe("exec environment guidance", () => {
     });
   });
 });
+
+describe("exec command description", () => {
+  it.each([
+    ["full", execSchema],
+    ["completion", execCompletionSchema],
+    ["node", nodeExecSchema],
+  ] as const)("asks for an optional user-facing summary on the %s surface", (_name, schema) => {
+    expect(schema.properties.description).toMatchObject({
+      type: "string",
+      description: expect.stringMatching(/user's language.*instead of the command/i),
+    });
+    expect(schema.required ?? []).not.toContain("description");
+  });
+});

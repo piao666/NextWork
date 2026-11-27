@@ -69,6 +69,8 @@ vi.mock("../spawn/subagent-depth.js", () => ({
     sessionKey.split(":subagent:").length - 1,
 }));
 
+import { bindGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
+import { setActiveSubagentGatewayContextResolver } from "../registry/subagent-registry-gateway-context.js";
 import {
   maybeWakeRequesterAfterAllChildrenSettled,
   type RequesterSettleWakeBatchState,
@@ -178,6 +180,7 @@ describe("maybeWakeRequesterAfterAllChildrenSettled", () => {
     registryRuntimeMock.getLatestSubagentRunByChildSessionKey
       .mockReset()
       .mockReturnValue(undefined);
+    setActiveSubagentGatewayContextResolver(undefined);
   });
 
   it("wakes the requester once with a batch-stable idempotency key when the fan-out drains", async () => {
@@ -1157,5 +1160,57 @@ describe("maybeWakeRequesterAfterAllChildrenSettled", () => {
       ).toBe(false);
       expect(completeBatchSpy).toHaveBeenLastCalledWith(["run-cron"]);
     });
+  });
+
+  it("falls back to the instance lifecycle resolver when entry bindings retire with their spawning turn", async () => {
+    const childA = makeSettledChild({
+      runId: "run-a",
+      completion: { required: true, resultText: "ppt findings" },
+    });
+    const childB = makeSettledChild({
+      runId: "run-b",
+      completion: { required: true, resultText: "summary findings" },
+    });
+    // Turn-scoped bindings captured at spawn time: distinct closures that no
+    // longer resolve a live request context once the spawning turn ended.
+    bindGatewayContextResolver(childA, () => undefined);
+    bindGatewayContextResolver(childB, () => undefined);
+    registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue([childA, childB]);
+    // The lifecycle resolver follows instance replacement through the context's
+    // own resolveGatewayContext, so the stub must expose it.
+    const lifecycleContext = {
+      instance: "live",
+      resolveGatewayContext: () => lifecycleContext,
+    } as never;
+    setActiveSubagentGatewayContextResolver(() => lifecycleContext);
+
+    const woke = await maybeWakeRequesterAfterAllChildrenSettled(wakeParams());
+
+    expect(woke).toBe(true);
+    expect(deliverSpy).toHaveBeenCalledTimes(1);
+    expect(deliveredCallArg().resolveGatewayContext?.()).toBe(lifecycleContext);
+  });
+
+  it("prefers a still-live shared entry binding over the lifecycle resolver", async () => {
+    const childA = makeSettledChild({
+      runId: "run-a",
+      completion: { required: true, resultText: "ppt findings" },
+    });
+    const childB = makeSettledChild({
+      runId: "run-b",
+      completion: { required: true, resultText: "summary findings" },
+    });
+    const turnContext = { instance: "turn" } as never;
+    const sharedResolver = () => turnContext;
+    bindGatewayContextResolver(childA, sharedResolver);
+    bindGatewayContextResolver(childB, sharedResolver);
+    registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue([childA, childB]);
+    setActiveSubagentGatewayContextResolver(() => ({ instance: "lifecycle" }) as never);
+
+    const woke = await maybeWakeRequesterAfterAllChildrenSettled(wakeParams());
+
+    expect(woke).toBe(true);
+    expect(deliverSpy).toHaveBeenCalledTimes(1);
+    expect(deliveredCallArg().resolveGatewayContext?.()).toBe(turnContext);
   });
 });

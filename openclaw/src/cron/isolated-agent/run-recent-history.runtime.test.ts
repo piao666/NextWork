@@ -55,9 +55,18 @@ describe("recent run history footer (bug #39 regression lock)", () => {
 
   // 2026-10-16 现场：条目级查重全绿仍一天误发多次——缺的就是这条频率级判据。
   it("footer carries the frequency-level no-repeat line (daily task, already sent today)", () => {
-    expect(source).toContain("任务正文限定了发送频率");
+    expect(source).toContain("明确写出了发送频率");
     expect(source).toContain("已经有今天的产出");
     expect(source).toContain("直接只回复 NO_REPLY");
+  });
+
+  // 2026-11-19 现场（诊断包 ca63bbd6「分享一首古诗」）：16:20 自动轮被模型
+  // 自行脑补的「cron 触发 = 每天只需一次」压成 NO_REPLY（正文根本没写频率）。
+  // 第 6 条反向禁令锁：没写频率时禁止推断频率、禁止静默，必须照常交付。
+  it("footer forbids inferring a frequency the task text never stated (silent-reply guard)", () => {
+    expect(source).toContain("严禁自行推断或补全频率");
+    expect(source).toContain("不构成静默理由");
+    expect(source).toContain("必须照常完成任务并交付新的内容");
   });
 
   // 同场的配套判据：历史行必须带引擎侧落盘的日期前缀，否则第 5 条认不出

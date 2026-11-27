@@ -325,6 +325,43 @@ describe('OpenClaw cron prompt metadata', () => {
     expect(parseUserMessageForDisplay(msg)).toBe(msg);
   });
 
+  // 2026-11-17 客户机（诊断包 53da2b8b「喝水/休息提醒」）：唤醒条气泡整段露
+  // 出「Recent conversation:」+ 5 条 Assistant 摘录（约 1.5k 字），任务正文只有
+  // 70 字。sessionTarget:"current" 的摘录块 2026-11-07 只在 scheduledTasks 运行
+  // 视图链（stripCronMetadataPrefix）剥了，这条气泡链漏接 —— 本链 fixture 逐字
+  // 复刻现场那轮（含长摘录被压平成单行、块与正文间空行分隔的真实形态）。
+  test('strips the Recent conversation excerpt block in the wake-up bubble', () => {
+    const input = [
+      '[cron:4f42fb28-e19d-4cb7-af59-55b413676c46 喝水/休息提醒] Recent conversation:',
+      '- Assistant: 五点了，一天的活儿差不多该收个尾——起身活动活动筋骨，接杯温水喝干净，再让眼睛看看窗外的远处，别带着一身僵劲儿下班。',
+      '- Assistant: 五点多啦，起身伸个懒腰、接杯温水润润嗓子，再把目光放到窗外远处放松一下，今天收工也能轻松些。',
+      '- Assistant: 五点半了，今天这个点该给自己松口气——起身走两步，接杯温水喝完，再让眼睛望望窗外的远处，收工前先缓一缓。',
+      '',
+      '现在是定时健康提醒时间。请用简短友好的方式提醒用户：起来活动一下、喝杯水、让眼睛休息休息。每次换个说法，不要重复。用一两句话就好，轻松一点。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe(
+      '现在是定时健康提醒时间。请用简短友好的方式提醒用户：起来活动一下、喝杯水、让眼睛休息休息。每次换个说法，不要重复。用一两句话就好，轻松一点。',
+    );
+  });
+
+  // 完整注入形态（摘录块 + 时间块同场）：剥完只剩任务正文。摘录块锚在文首，
+  // 时间块是行级匹配，两层叠加后正文一字不损。
+  test('strips the Recent conversation excerpt together with the time-context block', () => {
+    const input = [
+      '[cron:4f42fb28 喝水/休息提醒] Recent conversation:',
+      '- Assistant: 五点了，一天的活儿差不多该收个尾——起身活动活动筋骨。',
+      '',
+      '现在是定时健康提醒时间。请用简短友好的方式提醒用户：起来活动一下、喝杯水。',
+      'Current time: Monday, November 17th, 2026 - 15:00 (Asia/Shanghai)',
+      'Reference UTC: 2026-11-17 07:00 UTC',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe(
+      '现在是定时健康提醒时间。请用简短友好的方式提醒用户：起来活动一下、喝杯水。',
+    );
+  });
+
   // 2026-10-13 客户机：一轮**失败**的定时任务下，引擎注入的历轮产出回灌块被当成
   // 本轮产出渲染出来，用户以为那是模型的思考过程。注入块与失败无关 —— 它读的是
   // 历轮成功记录，而注入发生在 run 开始之前。

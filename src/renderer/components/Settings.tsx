@@ -38,6 +38,7 @@ import { coworkService } from '../services/cowork';
 import { decryptSecret, decryptWithPassword, EncryptedPayload, encryptWithPassword, PasswordEncryptedPayload } from '../services/encryption';
 import { i18nService, LanguageType } from '../services/i18n';
 import { imService } from '../services/im';
+import { sortMemoryEntriesNewestFirst } from '../services/memoryManagement';
 import { formatShortcutForDisplay, getShortcutConflictSignature, getShortcutKeyFromEvent, matchesShortcut } from '../services/shortcuts';
 import {
   type ThemeDefaultChangedDetail,
@@ -1161,6 +1162,8 @@ const Settings: React.FC<SettingsProps> = ({
   const [showMemoryModal, setShowMemoryModal] = useState<boolean>(false);
   const [coworkMemoryRawMode, setCoworkMemoryRawMode] = useState<boolean>(false);
   const [coworkMemoryRawText, setCoworkMemoryRawText] = useState<string>('');
+  const [coworkMemoryRawRevision, setCoworkMemoryRawRevision] = useState('');
+  const [coworkMemoryEditingVersion, setCoworkMemoryEditingVersion] = useState<Pick<CoworkUserMemoryEntry, 'revision' | 'entryRef'>>({});
   const [coworkMemoryRawSaving, setCoworkMemoryRawSaving] = useState<boolean>(false);
   const [coworkMemoryExpandedIds, setCoworkMemoryExpandedIds] = useState<Set<string>>(new Set());
   const [showOpenClawRepairConfirm, setShowOpenClawRepairConfirm] = useState<boolean>(false);
@@ -2345,6 +2348,7 @@ const Settings: React.FC<SettingsProps> = ({
       console.error('Failed to load cowork memory data:', loadError);
       setCoworkMemoryEntries([]);
       setCoworkMemoryStats(null);
+      setError(loadError instanceof Error ? loadError.message : i18nService.t('coworkMemoryOperationFailed'));
     } finally {
       setCoworkMemoryListLoading(false);
     }
@@ -2359,6 +2363,7 @@ const Settings: React.FC<SettingsProps> = ({
 
   const resetCoworkMemoryEditor = () => {
     setCoworkMemoryEditingId(null);
+    setCoworkMemoryEditingVersion({});
     setCoworkMemoryDraftText('');
     setShowMemoryModal(false);
   };
@@ -2369,15 +2374,12 @@ const Settings: React.FC<SettingsProps> = ({
 
     setCoworkMemoryListLoading(true);
     try {
-      if (coworkMemoryEditingId) {
-        await coworkService.updateMemoryEntry({
-          id: coworkMemoryEditingId,
-          text,
-        });
-      } else {
-        await coworkService.createMemoryEntry({
-          text,
-        });
+      const result = coworkMemoryEditingId
+        ? await coworkService.updateMemoryEntry({ id: coworkMemoryEditingId, text, ...coworkMemoryEditingVersion })
+        : await coworkService.createMemoryEntry({ text });
+      if (result.duplicate) {
+        setError(i18nService.t('coworkMemoryDuplicate'));
+        return;
       }
       resetCoworkMemoryEditor();
       await loadCoworkMemoryData();
@@ -2389,7 +2391,9 @@ const Settings: React.FC<SettingsProps> = ({
   };
 
   const handleEditCoworkMemoryEntry = (entry: CoworkUserMemoryEntry) => {
+    setError(null);
     setCoworkMemoryEditingId(entry.id);
+    setCoworkMemoryEditingVersion({ revision: entry.revision, entryRef: entry.entryRef });
     setCoworkMemoryDraftText(entry.text);
     setShowMemoryModal(true);
   };
@@ -2397,8 +2401,8 @@ const Settings: React.FC<SettingsProps> = ({
   const handleDeleteCoworkMemoryEntry = async (entry: CoworkUserMemoryEntry) => {
     setCoworkMemoryListLoading(true);
     try {
-      await coworkService.deleteMemoryEntry({ id: entry.id });
-      if (coworkMemoryEditingId === entry.id) {
+      await coworkService.deleteMemoryEntry({ id: entry.id, revision: entry.revision, entryRef: entry.entryRef });
+      if (coworkMemoryEditingId === entry.id && coworkMemoryEditingVersion.entryRef === entry.entryRef) {
         resetCoworkMemoryEditor();
       }
       await loadCoworkMemoryData();
@@ -2416,13 +2420,14 @@ const Settings: React.FC<SettingsProps> = ({
 
   const handleEnterCoworkMemoryRawMode = async () => {
     setError(null);
-    const content = await coworkService.readMemoryFileRaw();
-    if (content === null) {
-      setError(i18nService.t('coworkMemoryRawLoadFailed'));
-      return;
+    try {
+      const snapshot = await coworkService.readMemoryFileRaw();
+      setCoworkMemoryRawText(snapshot.content);
+      setCoworkMemoryRawRevision(snapshot.revision);
+      setCoworkMemoryRawMode(true);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : i18nService.t('coworkMemoryRawLoadFailed'));
     }
-    setCoworkMemoryRawText(content);
-    setCoworkMemoryRawMode(true);
   };
 
   const handleSaveCoworkMemoryRaw = async () => {
@@ -2430,13 +2435,15 @@ const Settings: React.FC<SettingsProps> = ({
     setError(null);
     setCoworkMemoryRawSaving(true);
     try {
-      const result = await coworkService.writeMemoryFileRaw(coworkMemoryRawText);
+      const result = await coworkService.writeMemoryFileRaw(coworkMemoryRawText, coworkMemoryRawRevision);
       if (!result.success) {
         setError(result.error || i18nService.t('coworkMemoryRawSaveFailed'));
         return;
       }
       setCoworkMemoryRawMode(false);
       await loadCoworkMemoryData();
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : i18nService.t('coworkMemoryRawSaveFailed'));
     } finally {
       setCoworkMemoryRawSaving(false);
     }
@@ -4323,7 +4330,7 @@ const Settings: React.FC<SettingsProps> = ({
           { key: 'embedding' as const, titleKey: 'coworkMemoryTabEmbedding' },
         ];
         const coworkMemoryGroups: Array<{ section?: string; entries: CoworkUserMemoryEntry[] }> = [];
-        for (const entry of coworkMemoryEntries) {
+        for (const entry of sortMemoryEntriesNewestFirst(coworkMemoryEntries)) {
           const lastGroup = coworkMemoryGroups[coworkMemoryGroups.length - 1];
           if (lastGroup && (lastGroup.section ?? '') === (entry.section ?? '')) {
             lastGroup.entries.push(entry);
@@ -4427,7 +4434,7 @@ const Settings: React.FC<SettingsProps> = ({
                                     entry.text.split('\n').length > 3 || entry.text.length > 240;
                                   const isMemoryTextExpanded = coworkMemoryExpandedIds.has(entry.id);
                                   return (
-                                    <div key={entry.id} className="group px-3 py-3 text-xs transition-colors hover:bg-surface-raised/60">
+                                    <div key={entry.id + ':' + entry.entryRef} className="group px-3 py-3 text-xs transition-colors hover:bg-surface-raised/60">
                                       <div className="flex items-start justify-between gap-3">
                                         <div className="flex-1 min-w-0">
                                           <div
@@ -4512,6 +4519,7 @@ const Settings: React.FC<SettingsProps> = ({
                         autoFocus
                         className="min-h-0 w-full flex-1 resize-none bg-transparent px-5 pt-1 pb-4 text-xs font-mono leading-relaxed text-foreground focus:outline-none"
                       />
+                      {error && <p role="alert" className="px-5 pb-3 text-xs text-red-600 dark:text-red-400">{error}</p>}
                       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 px-5 py-3">
                         <button
                           type="button"
@@ -5247,6 +5255,7 @@ const Settings: React.FC<SettingsProps> = ({
                   <div className="mt-1.5 text-[11px] leading-relaxed text-secondary">
                     {i18nService.t('coworkMemoryCrudMultilineHint')}
                   </div>
+                  {error && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
                 </div>
 
                 <div className="flex justify-end space-x-2 px-5 py-4">

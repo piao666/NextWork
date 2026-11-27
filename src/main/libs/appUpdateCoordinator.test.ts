@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
+  APP_UPDATE_INSTALL_FILE_ERROR,
   APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
+  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateInfo,
   AppUpdateSource,
@@ -904,6 +906,39 @@ describe('AppUpdateCoordinator', () => {
     );
     expect(stored?.installAttempted).toBe(false);
     expect(stored?.installAttemptCount).toBe(0);
+  });
+
+  test('folds a Node fs error from the installer into the install file marker', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store);
+    // 与真实 fs 错误同形：message 是英文系统文案，code 是稳定的 errno。
+    const fsError = Object.assign(
+      new Error("EACCES: permission denied, open 'C:\\Program Files\\NextWork\\NextWork.exe'"),
+      { code: 'EACCES' },
+    );
+    mocks.installUpdate.mockRejectedValue(fsError);
+
+    const result = await coordinator.installReadyUpdate();
+
+    expect(result.success).toBe(false);
+    // 跨 IPC 只带稳定 marker + code，英文原始报错不进界面。
+    expect(result.state.errorMessage).toBe(`${APP_UPDATE_INSTALL_FILE_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}EACCES`);
+  });
+
+  test('keeps a non-fs installer error message verbatim for the renderer to translate', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store);
+    // 无 code 的错误（系统文案、带 marker 的内部错误）主进程不抢折，
+    // 渲染层有它们的精确文案表。
+    mocks.installUpdate.mockRejectedValue(new Error('The operation was canceled by the user.'));
+
+    const result = await coordinator.installReadyUpdate();
+
+    expect(result.state.errorMessage).toBe('The operation was canceled by the user.');
   });
 
   test('prefers NEXTWORK_UPDATE_CURRENT_VERSION for update test version overrides', async () => {

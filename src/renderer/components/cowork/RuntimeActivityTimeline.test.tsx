@@ -241,3 +241,50 @@ test('the Retrying stage also wins when the turn already produced some output', 
   expect(html).toContain('animate-spin');
 });
 
+
+test('prefers the upstream semantic streamStatusLabel over the stage-level text while active', () => {
+  // 2026-11-09：上游语义状态行（正在读取文件…）接进真正在用的这条状态行。
+  // 此前只挂 PendingActivityStatus（timeline 为空才渲染，工具轮永远轮不到），
+  // 真机埋点 label 已算出但界面只显示旧阶段文案 —— 本用例锁定接线。
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.ProcessingToolResult,
+    timestamp: Date.now() - 1_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [{
+      id: 'm-1',
+      type: 'tool_use',
+      content: 'Using tool: read',
+      timestamp: 100,
+      metadata: { toolName: 'read', toolUseId: 'call-1' },
+    }],
+    streamStatusLabel: '正在读取文件',
+  }));
+
+  expect(html).toContain('正在读取文件');
+  expect(html).toContain('data-runtime-activity-timeline="true"');
+  expectInFlowStatus(html);
+});
+
+test('keeps the retrying text when streamStatusLabel is also present', () => {
+  // 子代理/失败/重试档位优先级在语义状态行之前，不被覆盖。
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Retrying,
+    timestamp: Date.now() - 1_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    streamStatusLabel: '正在读取文件',
+  }));
+
+  expect(html).toContain('正在重试…');
+  expect(html).not.toContain('正在读取文件');
+});

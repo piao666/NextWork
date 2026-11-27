@@ -4,8 +4,9 @@ import path from 'node:path';
 
 import { z } from 'zod';
 
+import { containsAgentsManagedMarker, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import {
-  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
+  DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
   PROFILE_FILES, ProfileFile, type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
@@ -21,7 +22,6 @@ interface ProfileDependencies {
   workspace: (agentId: string) => string;
   sync: () => Promise<{ success: boolean }>;
   assertOwner: (agentId: string) => void;
-  refreshWorkingDirectory?: (agentId: string) => void;
   skillNames?: () => Array<{ skillKey: string; nameZh?: string }>;
 }
 
@@ -45,12 +45,13 @@ export function profileRevision(files: Record<ProfileFile, string>, metadata?: U
 }
 
 export function editableAgentsContent(content: string): string {
-  return content.split(AGENTS_MANAGED_MARKER)[0].trimEnd();
+  const marker = findAgentsManagedMarkerIndex(content);
+  return (marker >= 0 ? content.slice(0, marker) : content).trimEnd();
 }
 
 export function composeAgentsContent(editable: string, previous: string): string {
-  if (editable.includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
-  const marker = previous.indexOf(AGENTS_MANAGED_MARKER);
+  if (containsAgentsManagedMarker(editable)) throw new DistillationError(DistillationErrorCode.Security);
+  const marker = findAgentsManagedMarkerIndex(previous);
   return `${editable.trimEnd()}${marker >= 0 ? `\n\n${previous.slice(marker).trimEnd()}` : ''}\n`;
 }
 
@@ -101,7 +102,7 @@ export class AgentProfileService {
     }
     if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
     if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
-    if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
+    if (containsAgentsManagedMarker(input.files[ProfileFile.Agents])) throw new DistillationError(DistillationErrorCode.Security);
     const agent = this.deps.agents.getAgent(input.agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
     if ('marketEmployeeId' in input && agent.presetId !== `market-${input.marketEmployeeId}`) {
@@ -127,10 +128,7 @@ export class AgentProfileService {
       if (PROFILE_FILES.some(file => snapshot.files[file].trim() !== input.files[file].trim())) throw new DistillationError(DistillationErrorCode.Conflict);
       this.store.saveProfile(input.agentId, snapshot.revision, snapshot);
       fs.unlinkSync(journalPath);
-      if (updates.workingDirectory !== nextUpdates.workingDirectory) {
-        try { this.deps.refreshWorkingDirectory?.(input.agentId); }
-        catch (error) { console.error('[Distillation] Session directory refresh failed', error); }
-      }
+      // [2026-11-20] agent 目录热更新不再刷 IM 会话 cwd（单向泵拆除，方案 A）。
       return snapshot;
     } catch (error) {
       if (journalWritten) {

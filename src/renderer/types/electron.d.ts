@@ -1,8 +1,9 @@
-import type { OpenClawSessionPatch } from '../../common/openclawSession';
 // 2026-11-04：shared/activity 的类型 import 已随签到 / StartupCredit 活动体系整体删除
 //（activity 命名空间从 preload 摘除）。
+import type { OpenClawSessionPatch } from '../../common/openclawSession';
 import type { DistillationApi, InitialProfile } from '../../shared/agentDistillation/contracts';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
+import type { MarkdownFileBridge } from '../../shared/artifactPreview/markdownEditing';
 import type {
   AsrTranscribeAudioRequest,
   AsrTranscribeAudioResult,
@@ -95,6 +96,7 @@ import type {
   HtmlShareSourceType,
   HtmlShareStatus,
 } from '../../shared/htmlShare/constants';
+import type { ImageEditingBridge } from '../../shared/imageEditing/types';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -121,6 +123,7 @@ import type {
   LibraryFavoriteInput,
   LibraryGetLocalItemsData,
   LibraryGetLocalItemsInput,
+  LibraryGetSessionArtifactFilesData,
   LibraryIndexStatus,
   LibraryLocalDetailData,
   LibraryLocalListData,
@@ -136,6 +139,7 @@ import type {
   ListLocalWebServicesOptions,
   LocalWebService,
 } from '../../shared/localWebServices/constants';
+import type { OfficeBridges } from '../../shared/office/editors';
 import type {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase as SharedOpenClawEnginePhase,
@@ -183,8 +187,10 @@ import type {
   SkillProposalEvaluateResult,
   SkillProposalInspectResult,
   SkillProposalListResult,
+  SkillProposalMergeMarketResult,
   SkillProposalRecord,
   SkillProposalRequestRevisionResult,
+  SkillProposalRollbackResult,
   SkillWorkshopIpcResponse,
   SkillWorkshopSettings,
 } from '../../shared/skills/workshop';
@@ -360,6 +366,9 @@ interface CoworkTempStorageCleanResult {
 }
 
 interface CoworkUserMemoryEntry {
+  revision?: string;
+  entryRef?: number;
+  duplicate?: boolean;
   id: string;
   text: string;
   section?: string;
@@ -367,11 +376,6 @@ interface CoworkUserMemoryEntry {
 
 interface CoworkMemoryStats {
   total: number;
-  created: number;
-  stale: number;
-  deleted: number;
-  explicit: number;
-  implicit: number;
 }
 
 interface CoworkPermissionRequest {
@@ -699,6 +703,16 @@ interface IElectronAPI {
       expectedRevisionHash: string;
       reason?: string;
     }) => Promise<SkillWorkshopIpcResponse<SkillProposalRecord>>;
+    rollback: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalRollbackResult>>;
+    mergeMarket: (options: {
+      agentId?: string;
+      skillKey: string;
+      marketContent: string;
+    }) => Promise<SkillWorkshopIpcResponse<SkillProposalMergeMarketResult>>;
     evaluate: (options: {
       agentId?: string;
       proposalId: string;
@@ -1215,7 +1229,7 @@ interface IElectronAPI {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       agentId?: string;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
@@ -1241,7 +1255,7 @@ interface IElectronAPI {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       mediaSelection?: { mode: string; modelId?: string; modelName?: string; imageModelId?: string; videoModelId?: string };
@@ -1293,6 +1307,16 @@ interface IElectronAPI {
       sessionId: string;
       cwd: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    /** 会话工作目录只读校验：exists=false 时 renderer 弹恢复弹窗（选新目录/落默认目录）。 */
+    verifyWorkingDirectory: (
+      sessionId: string,
+    ) => Promise<{
+      success: boolean;
+      exists?: boolean;
+      cwd?: string;
+      defaultDirectory?: string;
+      error?: string;
+    }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1461,6 +1485,11 @@ interface IElectronAPI {
       hasMore?: boolean;
       error?: string;
     }>;
+    listRunningSubagentParentSessionIds: () => Promise<{
+      success: boolean;
+      parentSessionIds?: string[];
+      error?: string;
+    }>;
     deleteSubagentSession: (options: {
       parentSessionId: string;
       runId: string;
@@ -1532,20 +1561,23 @@ interface IElectronAPI {
       query?: string;
       limit?: number;
       offset?: number;
-    }) => Promise<{ success: boolean; entries?: CoworkUserMemoryEntry[]; error?: string }>;
+    }) => Promise<{ success: boolean; entries?: CoworkUserMemoryEntry[]; code?: string; error?: string }>;
     createMemoryEntry: (input: {
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; code?: string; error?: string }>;
     updateMemoryEntry: (input: {
+      revision?: string;
+      entryRef?: number;
       id: string;
       text: string;
-    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; error?: string }>;
-    deleteMemoryEntry: (input: { id: string }) => Promise<{ success: boolean; error?: string }>;
-    getMemoryStats: () => Promise<{ success: boolean; stats?: CoworkMemoryStats; error?: string }>;
-    readMemoryFileRaw: () => Promise<{ success: boolean; content?: string; error?: string }>;
+    }) => Promise<{ success: boolean; entry?: CoworkUserMemoryEntry; code?: string; error?: string }>;
+    deleteMemoryEntry: (input: { id: string; revision?: string; entryRef?: number }) => Promise<{ success: boolean; code?: string; error?: string }>;
+    getMemoryStats: () => Promise<{ success: boolean; stats?: CoworkMemoryStats; code?: string; error?: string }>;
+    readMemoryFileRaw: () => Promise<{ success: boolean; content?: string; revision?: string; code?: string; error?: string }>;
     writeMemoryFileRaw: (input: {
+      revision: string;
       content: string;
-    }) => Promise<{ success: boolean; error?: string }>;
+    }) => Promise<{ success: boolean; code?: string; error?: string }>;
     readBootstrapFile: (
       filename: string,
       options?: { agentId?: string },
@@ -1559,6 +1591,13 @@ interface IElectronAPI {
     onStreamMessage: (
       callback: (data: { sessionId: string; message: CoworkMessage; beforeMessageId?: string }) => void,
     ) => () => void;
+    fetchCanvasDocumentHtml: (
+      url: string,
+    ) => Promise<{ success: boolean; html?: string; error?: string }>;
+    hostCanvasDocument?: (
+      html: string,
+    ) => Promise<{ success: boolean; sessionId?: string; url?: string; error?: string }>;
+    releaseCanvasDocument?: (sessionId: string) => Promise<{ success: boolean }>;
     onStreamMessageUpdate: (
       callback: (data: {
         sessionId: string;
@@ -1883,6 +1922,9 @@ interface IElectronAPI {
       input: LibraryGetLocalItemsInput,
     ) => Promise<LibraryResult<LibraryGetLocalItemsData>>;
     getLocalDetail: (itemId: string) => Promise<LibraryResult<LibraryLocalDetailData>>;
+    getSessionArtifactFiles: (
+      sessionId: string,
+    ) => Promise<LibraryResult<LibraryGetSessionArtifactFilesData>>;
     recordCandidates: (
       candidates: LibraryArtifactCandidate[],
     ) => Promise<LibraryResult<LibraryRecordCandidatesData>>;
@@ -1917,6 +1959,9 @@ interface IElectronAPI {
     };
   };
   artifact: {
+    office: OfficeBridges;
+    markdown: MarkdownFileBridge;
+    imageEditing: ImageEditingBridge;
     watchFile: (filePath: string) => Promise<void>;
     unwatchFile: (filePath: string) => Promise<void>;
     onFileChanged: (callback: (data: { filePath: string }) => void) => () => void;
@@ -1974,6 +2019,8 @@ interface IElectronAPI {
   appInfo: {
     getVersion: () => Promise<string>;
     getSystemLocale: () => Promise<string>;
+    /** 程序安装目录(工作目录护栏用)。 */
+    getInstallDirectory: () => Promise<string>;
     getKeyfromAttribution: () => Promise<{ firstKeyfrom: string; latestKeyfrom: string }>;
     relaunch: () => Promise<void>;
     openSystemNotificationSettings: () => Promise<{ success: boolean; error?: string }>;
@@ -2295,6 +2342,11 @@ interface IElectronAPI {
       error?: string;
       /** 任务模型不可用被 main 侧兜底换掉时，换成的模型 ref；没换为 null。 */
       switchedTo?: string | null;
+      /**
+       * [2026-11-19 产品第 3 条] 同一任务在飞轮未结束时，这次执行排队等它
+       * 结束（引擎不再拒绝）；true = 已受理排队，渲染层显示排队提示。
+       */
+      queuedBehindActiveRun?: boolean;
     }>;
     stop: (id: string) => Promise<{ success: boolean; error?: string }>;
     listRuns: (
@@ -2347,11 +2399,6 @@ interface IElectronAPI {
       callback: (data: import('../../scheduledTask/types').ScheduledTaskRunEvent) => void,
     ) => () => void;
     onRefresh: (callback: () => void) => () => void;
-    onModelAutoSwitched: (
-      callback: (
-        data: import('../../scheduledTask/types').ScheduledTaskModelAutoSwitchEvent,
-      ) => void,
-    ) => () => void;
   };
   permissions: {
     checkCalendar: () => Promise<{

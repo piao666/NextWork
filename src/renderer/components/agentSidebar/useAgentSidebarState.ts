@@ -31,6 +31,7 @@ import type {
 } from './types';
 
 const normalizeAgentId = (agentId?: string) => agentId?.trim() || 'main';
+const SUBAGENT_ACTIVITY_POLL_INTERVAL_MS = 5_000;
 
 const logAgentSidebarLoadIssue = (
   level: 'warn' | 'error',
@@ -91,9 +92,13 @@ export const deriveAgentSidebarIndicator = (
   session: CoworkSessionSummary,
   completedUnreadSessionIds: Set<string>,
   pendingPermissionSessionIds: Set<string>,
+  hasRunningSubagent = false,
 ) => {
   if (pendingPermissionSessionIds.has(session.id)) {
     return AgentSidebarIndicator.PendingPermission;
+  }
+  if (hasRunningSubagent) {
+    return AgentSidebarIndicator.Running;
   }
   if (completedUnreadSessionIds.has(session.id)) {
     return AgentSidebarIndicator.CompletedUnread;
@@ -145,6 +150,7 @@ export const toAgentSidebarTaskNode = (
   currentSessionId: string | null,
   completedUnreadSessionIds: Set<string>,
   pendingPermissionSessionIds: Set<string>,
+  hasRunningSubagent = false,
 ): AgentSidebarTaskNode => {
   return {
     id: session.id,
@@ -165,6 +171,7 @@ export const toAgentSidebarTaskNode = (
       session,
       completedUnreadSessionIds,
       pendingPermissionSessionIds,
+      hasRunningSubagent,
     ),
     isSelected: session.id === currentSessionId,
   };
@@ -256,6 +263,7 @@ export const useAgentSidebarState = ({
   const [hasMoreTasksByAgentId, setHasMoreTasksByAgentId] = useState<Record<string, boolean>>({});
   const [loadingAgentIds, setLoadingAgentIds] = useState<string[]>([]);
   const [failedAgentIds, setFailedAgentIds] = useState<string[]>([]);
+  const [runningSubagentParentSessionIds, setRunningSubagentParentSessionIds] = useState<string[]>([]);
   const [preferenceLoaded, setPreferenceLoaded] = useState(false);
 
   const loadedAgentIdsRef = useRef(new Set<string>());
@@ -321,6 +329,10 @@ export const useAgentSidebarState = ({
     () => new Set(pendingPermissionSessionIds),
     [pendingPermissionSessionIds],
   );
+  const runningSubagentParentSessionIdSet = useMemo(
+    () => new Set(runningSubagentParentSessionIds),
+    [runningSubagentParentSessionIds],
+  );
   const expandedAgentIdSet = useMemo(() => new Set(expandedAgentIds), [expandedAgentIds]);
   const expandedTaskListAgentIdSet = useMemo(
     () => new Set(expandedTaskListAgentIds),
@@ -346,6 +358,52 @@ export const useAgentSidebarState = ({
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let refreshInFlight = false;
+    setRunningSubagentParentSessionIds([]);
+
+    const refreshRunningSubagentParents = async () => {
+      if (refreshInFlight) return;
+
+      const listRunningParents =
+        window.electron?.cowork?.listRunningSubagentParentSessionIds;
+      if (!listRunningParents) return;
+
+      refreshInFlight = true;
+      try {
+        const result = await listRunningParents();
+        if (cancelled || !result?.success) return;
+
+        const nextIds = Array.from(new Set(result.parentSessionIds ?? [])).sort();
+        setRunningSubagentParentSessionIds((previous) => {
+          if (
+            previous.length === nextIds.length
+            && previous.every((sessionId, index) => sessionId === nextIds[index])
+          ) {
+            return previous;
+          }
+          return nextIds;
+        });
+      } catch {
+        // Keep the last successful state and retry on the next interval.
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+
+    void refreshRunningSubagentParents();
+    const intervalId = window.setInterval(
+      () => void refreshRunningSubagentParents(),
+      SUBAGENT_ACTIVITY_POLL_INTERVAL_MS,
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [accountGeneration]);
 
   useEffect(() => {
     if (!preferenceLoaded) return;
@@ -880,6 +938,7 @@ export const useAgentSidebarState = ({
           currentSessionId,
           completedUnreadSessionIdSet,
           pendingPermissionSessionIdSet,
+          runningSubagentParentSessionIdSet.has(session.id),
         );
       });
       const node = {
@@ -916,6 +975,7 @@ export const useAgentSidebarState = ({
     includeActivityTasks,
     loadingAgentIdSet,
     pendingPermissionSessionIdSet,
+    runningSubagentParentSessionIdSet,
     sortedEnabledAgents,
     taskPreviewsByAgentId,
     visibleTaskLimitByAgentId,

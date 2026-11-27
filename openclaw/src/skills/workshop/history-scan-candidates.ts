@@ -10,6 +10,7 @@ import {
   compareSkillHistoryScanCandidates,
   isSkillHistoryScanSessionEligible,
 } from "./history-scan-candidate-rules.js";
+import { listConfirmedSessionIdsForScope } from "./curator.js";
 import type {
   SkillHistoryScanCursor,
   SkillHistoryScanDirection,
@@ -214,5 +215,20 @@ export function listHistoryScanCandidates(
   // 窗口过滤：`sinceMs === undefined` 是首次扫描（全量），否则只看窗口内的会话。
   const scoped =
     sinceMs === undefined ? all : all.filter((candidate) => candidate.updatedAtMs >= sinceMs);
-  return scoped.toSorted(compareSkillHistoryScanCandidates);
+  // 2026-11-20（算法口径：单一链路，本月的更新只是把上月的暴力计数换成新判定
+  // 条件）：候选门槛回到「技能维度过杆」——只有 `skill_usage_sessions` 里
+  // confirmed 会话数（族去重口径）达标的技能，其涉及会话才进审阅池。
+  // 这正是 2026-10-31 被撤掉的「按技能反查会话」的进化版：旧版按 read 口径
+  // 的 use_count 暴力计数，现在按 S1 模型判定的 confirmed。时间窗口、批次、
+  // 翻页、游标全部原样保留（上月的机制不动）。
+  const confirmedSessionIds = listConfirmedSessionIdsForScope(params);
+  if (confirmedSessionIds === null) {
+    // 明细表缺失（老库懒建未发生）= 无人达标 = 本轮无候选可审。
+    return [];
+  }
+  const gated = scoped.filter((candidate) =>
+    confirmedSessionIds.has(candidate.instanceId) ||
+    confirmedSessionIds.has(candidate.sessionKey ?? ""),
+  );
+  return gated.toSorted(compareSkillHistoryScanCandidates);
 }

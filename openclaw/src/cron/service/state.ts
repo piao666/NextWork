@@ -321,7 +321,19 @@ type CronServiceDepsInternal = Omit<CronServiceDeps, "nowMs"> & {
 /** Process-local admission state shared by every execution entry point of one cron service. */
 type CronRunAdmission = {
   active: number;
-  waiters: Array<(release: (() => void) | null) => void>;
+  /**
+   * Active runs per IM delivery target key (see resolveCronDeliveryTargetKey).
+   * Runs announcing into the same IM conversation serialize on one slot so
+   * their concurrent reconciliations cannot delete each other's session rows.
+   * Values are the occupying job ids in acquisition order — the queue position
+   * shown to users is the length of this list.
+   */
+  activeByTarget: Map<string, string[]>;
+  waiters: Array<{
+    jobId: string;
+    targetKey: string | null;
+    resolve: (release: (() => void) | null) => void;
+  }>;
   /** One bounded wake-up for scheduled work left without a free slot. */
   capacityListener: (() => void) | null;
 };
@@ -355,6 +367,12 @@ export type CronServiceState = {
   startupCatchup?: object;
   activeManualRunJobIds: Set<string>;
   manualSetupTimeoutNotified: boolean;
+  /**
+   * 已排队等待「同一 job 在飞轮结束」的用户触发手动 run（2026-11-19 产品
+   * 需求第 3/4 条）。纯内存展示视图：入队时加入、lane 任务收尾（执行完/
+   * 超时/资格失效）时移除；cron.list 的 read view 据此带出排队标记。
+   */
+  manualRunQueuedBehindActiveRunJobIds: Set<string>;
   /** Bounds scheduled, manual, and on-exit work with one shared cron limit. */
   runAdmission: CronRunAdmission;
   /** Durable markers for cron runs that are waiting for the shared admission limit. */
@@ -393,7 +411,8 @@ export function createCronServiceState(deps: CronServiceDeps): CronServiceState 
     schedulerStarted: false,
     activeManualRunJobIds: new Set<string>(),
     manualSetupTimeoutNotified: false,
-    runAdmission: { active: 0, waiters: [], capacityListener: null },
+    manualRunQueuedBehindActiveRunJobIds: new Set<string>(),
+    runAdmission: { active: 0, activeByTarget: new Map(), waiters: [], capacityListener: null },
     queuedRunReservationsByJobId: new Map<string, QueuedCronRunReservation>(),
     op: Promise.resolve(),
     warnedDisabled: false,

@@ -6,6 +6,7 @@ import {
   buildManagedSessionKey,
   DEFAULT_MANAGED_AGENT_ID,
   isCronSessionKey,
+  isHeartbeatWakeChannelKey,
   isManagedSessionKey,
   OpenClawChannelSessionSync,
   parseChannelSessionKey,
@@ -335,11 +336,8 @@ test('channel sync reuses a persisted scheduled task session after restart', () 
   expect(getSessionIdByScheduledTaskId).toHaveBeenCalledTimes(1);
   expect(getSessionIdByScheduledTaskId).toHaveBeenCalledWith('daily-monitor', 'ops');
   expect(getSession).toHaveBeenCalledWith('persisted-cron-session', 0);
-  expect(updateSession).toHaveBeenCalledWith(
-    'persisted-cron-session',
-    { cwd: '/repo/ops' },
-    { touchUpdatedAt: false },
-  );
+  // [2026-11-20 方案 A] 复用不再纠正 cwd（单向泵拆除）：/repo/old 原样保留。
+  expect(updateSession).not.toHaveBeenCalled();
   expect(createSession).not.toHaveBeenCalled();
 });
 
@@ -1090,7 +1088,11 @@ test('channel sync backfills the real OpenClaw session key for existing mappings
   expect(updateSessionOpenClawSessionKey).toHaveBeenCalledWith('dm:ou_123', 'feishu', sessionKey, 'main');
 });
 
-test('channel sync corrects existing mapping cwd from the current bound agent', () => {
+// [2026-11-20 方案 A·单向泵拆除] 改 agent 默认目录不再改写已有 IM 会话的 cwd：
+// 11-19 现场（微信会话 931e5b01 被 refresh 批量刷成 D:\test，清空后无人回刷，
+// 死路径留库弹恢复窗）。现在复用已有会话必须原样保留其 cwd —— 目录真丢了由
+// 恢复弹窗（渲染层）/ resolveTaskWorkingDirectory 静默回退（主进程）兜底。
+test('channel sync reuses an existing mapping without touching its cwd', () => {
   const updateSession = vi.fn();
   const sync = new OpenClawChannelSessionSync({
     coworkStore: {
@@ -1141,11 +1143,7 @@ test('channel sync corrects existing mapping cwd from the current bound agent', 
   const sessionKey = 'agent:writer:feishu:dm:ou_123';
 
   expect(sync.resolveOrCreateSession(sessionKey)).toBe('cowork-1');
-  expect(updateSession).toHaveBeenCalledWith(
-    'cowork-1',
-    { cwd: '/repo/writer' },
-    { touchUpdatedAt: false },
-  );
+  expect(updateSession).not.toHaveBeenCalled();
 });
 
 test('channel sync creates separate local sessions for the same group under different agents', () => {
@@ -1411,4 +1409,506 @@ test('findCronSessionIdByJobId 对已回收的 attributed 会话返回 null', ()
   });
 
   expect(sync.findCronSessionIdByJobId('im-job')).toBeNull();
+});
+
+// 2026-11-12 灰度包现场（生活妙招分享 / 每 5 分钟）：任务通知从「不通知」切到
+// 微信、再切回「不通知」，每切一次左侧对话列表就多一条任务记录，旧的那条在
+// DB 里已被 reclaim 删掉、点开 not found。根因：announce 分支把该 job 名下本地
+// 「[定时]」会话全删（包括「不通知」时期的正主），切回后复用查询落空只能新建。
+// 修法：announce 期间正主**休眠保留**（事件照旧只归 IM 会话），切回后原对话续写。
+test('渠道来回切换时本地任务会话休眠保留、切回不通知后原对话续写', () => {
+  const createSession = vi.fn(() => {
+    throw new Error('切换渠道绝不允许新建任务会话');
+  });
+  const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
+  const setSessionAttributedTaskId = vi.fn();
+  const localSession = {
+    id: 'cron-live',
+    title: '[定时] 生活妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'tips-job',
+    status: 'idle' as const,
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const weixinSession = { id: 'weixin-live' };
+  let deliveryPhase: 'none' | 'announce' = 'none';
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string, _depth?: number) => (
+        id === localSession.id ? localSession
+          : id === weixinSession.id ? weixinSession
+            : null
+      ),
+      createSession,
+      getSessionIdByScheduledTaskId: (taskId: string) => (
+        taskId === 'tips-job' ? localSession.id : null
+      ),
+      listSessionIdsByScheduledTaskId: () => [localSession.id],
+      deleteSessions,
+      setSessionAttributedTaskId,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+      listSessionMappings: () => [{
+        imConversationId: '57bf1451bd53-im-bot:direct:o9cq80@im.wechat',
+        platform: 'weixin',
+        coworkSessionId: weixinSession.id,
+        agentId: 'main',
+        openClawSessionKey:
+          'agent:main:openclaw-weixin:57bf1451bd53-im-bot:direct:o9cq80@im.wechat',
+        createdAt: 1,
+        lastActiveAt: 1,
+      }],
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobName: () => '生活妙招分享',
+    resolveJobDelivery: () => (
+      deliveryPhase === 'announce'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+    notifySessionsRemoved,
+  });
+
+  // 1. 不通知时期：事件落到本地任务会话（既有行为）。
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r1')).toBe(localSession.id);
+
+  // 2. 切到微信播报：这一轮归属 IM 会话（既有行为不变）……
+  deliveryPhase = 'announce';
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r2')).toBe(weixinSession.id);
+  expect(setSessionAttributedTaskId).toHaveBeenCalledWith(weixinSession.id, 'tips-job');
+  // ……但本地任务会话必须休眠保留，不能被回收 —— 这是「每切一次多一条记录」的病根。
+  expect(deleteSessions).not.toHaveBeenCalled();
+  expect(notifySessionsRemoved).not.toHaveBeenCalled();
+
+  // 3. 切回不通知：复用最开始那条本地会话续写，而不是新建。
+  deliveryPhase = 'none';
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r3')).toBe(localSession.id);
+  expect(createSession).not.toHaveBeenCalled();
+  expect(deleteSessions).not.toHaveBeenCalled();
+});
+
+// announce 分支的回收从「全删」改成「保最近一条」之后，多余死壳仍要清掉：
+// 冷缓存窗口反复误建留下的旧壳（2026-10-13 现象）不能借这次修复还魂。
+test('IM 播报期回收只清多余死壳，保留最近那条休眠会话', () => {
+  const deleteSessions = vi.fn(() => []);
+  const notifySessionsRemoved = vi.fn();
+  const getSession = vi.fn((id: string) => ({
+    id,
+    title: '[定时] 生活妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'tips-job',
+    status: 'idle' as const,
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: id === 'stale-shell' ? 0 : 1,
+    updatedAt: 1,
+  }));
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession,
+      createSession: () => {
+        throw new Error('announce 期不该新建本地会话');
+      },
+      getSessionIdByScheduledTaskId: () => 'cron-live',
+      listSessionIdsByScheduledTaskId: () => ['cron-live', 'stale-shell'],
+      deleteSessions,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      // 不带 to：resolveImDeliverySession 解析不出 IM 会话返回 null，
+      // 正好把测试聚焦在「回收保留了谁」上。
+    }),
+    notifySessionsRemoved,
+  });
+
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:tips-job:run:r1')).toBeNull();
+  // 死壳被清，正主保留。
+  expect(deleteSessions).toHaveBeenCalledWith(['stale-shell']);
+  expect(deleteSessions).not.toHaveBeenCalledWith(['cron-live']);
+  expect(deleteSessions).not.toHaveBeenCalledWith(['cron-live', 'stale-shell']);
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['stale-shell']);
+});
+
+// 休眠保留之后，「announce 型 job 名下有本地会话」不再是空集 —— 归属查询必须
+// 投递感知：announce 期 attributed（用户正盯着的 IM 会话）优先，休眠壳只做兜底；
+// 不通知期正主优先，上一段播报期留下的 attributed 残留不能抢归属。
+test('findCronSessionIdByJobId 在本地会话休眠保留后按投递形态排序归属', () => {
+  const imSession = { id: 'weixin-live' };
+  const localSession = { id: 'cron-live' };
+  let deliveryPhase: 'none' | 'announce' = 'announce';
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (
+        id === imSession.id ? imSession : id === localSession.id ? localSession : null
+      ),
+      // 两种归属同时存在（休眠壳 + IM 归属）。
+      getSessionIdByScheduledTaskId: () => localSession.id,
+      getSessionIdByAttributedTaskId: () => imSession.id,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => (
+      deliveryPhase === 'announce'
+        ? {
+          mode: DeliveryMode.Announce,
+          channel: 'openclaw-weixin',
+          to: 'o9cq80@im.wechat',
+          accountId: '57bf1451bd53-im-bot',
+        }
+        : { mode: DeliveryMode.None }
+    ),
+  });
+
+  // 播报期：错误/打断对账要落进用户盯着的 IM 会话，不是休眠壳。
+  expect(sync.findCronSessionIdByJobId('tips-job')).toBe(imSession.id);
+  // 切回不通知：正主接回归属，IM 那条 attributed 是残留，不能抢。
+  deliveryPhase = 'none';
+  expect(sync.findCronSessionIdByJobId('tips-job')).toBe(localSession.id);
+});
+
+// --- 引擎占位账号（default）会话键 ---
+
+/**
+ * 2026-11-17 现场（任务 21e110af「歌曲分享」，用户 zskjyxgs）：定时任务的
+ * delivery 不带 accountId，引擎造投递镜像路由键时把空账号兜底成
+ * DEFAULT_ACCOUNT_ID（`default`），gateway 里就多出
+ * `agent:main:openclaw-weixin:default:direct:<peer>` 这条会话。应用侧若照常
+ * 建壳，左侧同一个人会冒出「[微信] 私聊」第 2、第 3 条，且后续每轮投递都往
+ * 最新那条里写。这里钉住：占位账号键只能归并到 peer 的已有会话。
+ */
+test('channel sync maps engine placeholder-account weixin keys onto the peer conversation', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const mappings = [
+    {
+      imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}`,
+      platform: 'weixin' as const,
+      coworkSessionId: 'cowork-weixin',
+      agentId: 'main',
+      openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+      createdAt: 1,
+      lastActiveAt: 2,
+    },
+  ];
+  const createSession = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (id === 'cowork-weixin'
+        ? {
+          id,
+          title: '[微信] 私聊',
+          claudeSessionId: null,
+          status: 'idle' as const,
+          pinned: false,
+          cwd: '/tmp',
+          systemPrompt: '',
+          modelOverride: '',
+          executionMode: 'local',
+          activeSkillIds: [],
+          agentId: 'main',
+          messages: [],
+          createdAt: 1,
+          updatedAt: 1,
+        }
+        : null),
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => mappings,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const placeholderKey = `agent:main:openclaw-weixin:default:direct:${peer}`;
+  expect(sync.isChannelSessionKey(placeholderKey)).toBe(true);
+  expect(sync.resolveOrCreateSession(placeholderKey)).toBe('cowork-weixin');
+  expect(sync.resolveSession(placeholderKey)).toBe('cowork-weixin');
+  expect(createSession).not.toHaveBeenCalled();
+});
+
+test('channel sync skips engine placeholder-account weixin keys without a real conversation', () => {
+  const createSession = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => [],
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const placeholderKey = 'agent:main:openclaw-weixin:default:direct:o9cq80@im.wechat';
+  expect(sync.resolveOrCreateSession(placeholderKey)).toBe(null);
+  expect(createSession).not.toHaveBeenCalled();
+});
+
+/**
+ * 微信重扫码换绑（2026-11-17 现场）：插件按同一 userId 删掉旧 bot 账号，旧
+ * 账号名下的会话再也收不到消息。新账号与同一 peer 的会话若照常新建，左侧就会
+ * 多出一条「[微信] 私聊」，用户看到「旧对话不再继续」。这里钉住接管逻辑。
+ */
+function makeWeixinRebindSync(options: {
+  mappings: Array<Record<string, unknown>>;
+  liveAccountIds: string[];
+}) {
+  const createSession = vi.fn();
+  const createSessionMapping = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (id === 'cowork-old'
+        ? {
+          id,
+          title: '[微信] 私聊',
+          claudeSessionId: null,
+          status: 'idle' as const,
+          pinned: false,
+          cwd: '/tmp',
+          systemPrompt: '',
+          modelOverride: '',
+          executionMode: 'local',
+          activeSkillIds: [],
+          agentId: 'main',
+          messages: [],
+          createdAt: 1,
+          updatedAt: 1,
+        }
+        : null),
+      createSession,
+    },
+    imStore: {
+      getIMSettings: () => ({ skillsEnabled: true, platformAgentBindings: {} }),
+      getSessionMapping: () => null,
+      listSessionMappings: () => options.mappings,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping,
+    },
+    getDefaultCwd: () => '/tmp',
+    isWeixinAccountLive: accountId => options.liveAccountIds.includes(accountId),
+  });
+  return { sync, createSession, createSessionMapping };
+}
+
+test('channel sync rebinds a dead weixin account conversation onto the new account', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const { sync, createSession, createSessionMapping } = makeWeixinRebindSync({
+    mappings: [
+      {
+        imConversationId: `373f6ccf35e6-im-bot:direct:${peer}`,
+        platform: 'weixin',
+        coworkSessionId: 'cowork-old',
+        agentId: 'main',
+        openClawSessionKey: `agent:main:openclaw-weixin:373f6ccf35e6-im-bot:direct:${peer}`,
+        createdAt: 1,
+        lastActiveAt: 1,
+      },
+    ],
+    liveAccountIds: ['108e2f3d7b4b-im-bot'],
+  });
+
+  const sessionKey = `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`;
+  expect(sync.resolveOrCreateSession(sessionKey)).toBe('cowork-old');
+  expect(createSession).not.toHaveBeenCalled();
+  expect(createSessionMapping).toHaveBeenCalledWith(
+    `108e2f3d7b4b-im-bot:direct:${peer}`,
+    'weixin',
+    'cowork-old',
+    'main',
+    sessionKey,
+  );
+});
+
+test('channel sync keeps separate conversations when both weixin accounts are live', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const { sync, createSession, createSessionMapping } = makeWeixinRebindSync({
+    mappings: [
+      {
+        imConversationId: `373f6ccf35e6-im-bot:direct:${peer}`,
+        platform: 'weixin',
+        coworkSessionId: 'cowork-old',
+        agentId: 'main',
+        openClawSessionKey: `agent:main:openclaw-weixin:373f6ccf35e6-im-bot:direct:${peer}`,
+        createdAt: 1,
+        lastActiveAt: 1,
+      },
+    ],
+    liveAccountIds: ['373f6ccf35e6-im-bot', '108e2f3d7b4b-im-bot'],
+  });
+  // createSession 会抛错，说明走到了新建分支（本用例只关心不该接管）。
+  createSession.mockImplementation(() => {
+    throw new Error('createSession called');
+  });
+
+  expect(() => sync.resolveOrCreateSession(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toThrow('createSession called');
+  expect(createSessionMapping).not.toHaveBeenCalled();
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-19 微信 26ec8f9e 现场回归：引擎心跳唤醒键（渠道键 + `:heartbeat` 尾串）。
+// 引擎 wake 触发在渠道会话键尾部拼 `:heartbeat` 跑内部轮询（heartbeat-runner-session.ts），
+// 模型被要求回 NO_REPLY、final 无正文。客户端此前不认识这个后缀：整个尾串被并进
+// conversationId → 建了一条用户可见的「[微信] 私聊」→ 空正文落「未收到有效回复」
+// 假错误卡 → status=error 左侧红叉。三条闸 + 一条存量清理在此钉住。
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('isHeartbeatWakeChannelKey matches engine heartbeat wake keys and nothing else', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  // 现场 16:32:07 的原样键。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+  )).toBe(true);
+  // 引擎的 wake 嵌套重入会产生重复后缀（heartbeat-runner-session.ts 520 行）。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat:heartbeat`,
+  )).toBe(true);
+  // 普通用户会话键不是心跳键 —— 这是消息还能正常落进正主会话的底线。
+  expect(isHeartbeatWakeChannelKey(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toBe(false);
+  // 其他渠道同款。
+  expect(isHeartbeatWakeChannelKey('agent:main:dingtalk-connector:befa:direct:0606002:heartbeat')).toBe(true);
+  expect(isHeartbeatWakeChannelKey('agent:main:dingtalk-connector:befa:direct:0606002')).toBe(false);
+  // 剥掉后缀不是渠道键的（managed / cron / 杂串）不判心跳 —— 交给各自的路径。
+  expect(isHeartbeatWakeChannelKey('agent:main:lobsterai:abc-123:heartbeat')).toBe(false);
+  expect(isHeartbeatWakeChannelKey('agent:main:cron:job-1:heartbeat')).toBe(false);
+  // 用户真配置了以 :heartbeat 结尾的键（引擎 types.ts 警告的形态）：剥完仍是
+  // 渠道键的按引擎口径属于新 base —— 但 conversationId 不可能长这样，负例钉住。
+  expect(isHeartbeatWakeChannelKey('agent:main:main:heartbeat')).toBe(false);
+  expect(isHeartbeatWakeChannelKey('')).toBe(false);
+});
+
+test('channel sync never creates a session for a heartbeat wake key', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const createSession = vi.fn(() => {
+    throw new Error('createSession must not be called for heartbeat wake keys');
+  });
+  const createSessionMapping = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping,
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  const heartbeatKey = `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`;
+  expect(sync.resolveOrCreateSession(heartbeatKey)).toBe(null);
+  // 二次调用（缓存路径）同样拒绝。
+  expect(sync.resolveOrCreateSession(heartbeatKey)).toBe(null);
+  expect(createSessionMapping).not.toHaveBeenCalled();
+  // 同会话的**正主键**不受影响：仍走原路径（这里解析不到映射 → createSession 抛错
+  // 证明走到了新建分支，即没有被误伤）。
+  expect(() => sync.resolveOrCreateSession(
+    `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+  )).toThrow('createSession must not be called for heartbeat wake keys');
+});
+
+test('channel sync removes legacy heartbeat sessions and broadcasts on construction', () => {
+  const peer = 'o9cq80xtkffxzppsulxyijvxvu48@im.wechat';
+  const deleteSession = vi.fn();
+  const deleteMappingByCowork = vi.fn();
+  const notifySessionsRemoved = vi.fn();
+  const realMapping = {
+    imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}`,
+    platform: 'weixin',
+    coworkSessionId: 'cowork-real',
+    agentId: 'main',
+    openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}`,
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+  const heartbeatMapping = {
+    // 2026-11-19 现场落库原样：conversationId 尾部带 :heartbeat。
+    imConversationId: `108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+    platform: 'weixin',
+    coworkSessionId: 'cowork-heartbeat-junk',
+    agentId: 'main',
+    openClawSessionKey: `agent:main:openclaw-weixin:108e2f3d7b4b-im-bot:direct:${peer}:heartbeat`,
+    createdAt: 1,
+    lastActiveAt: 2,
+  };
+  new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession: () => {
+        throw new Error('createSession should not be called');
+      },
+      deleteSession,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      listSessionMappings: () => [heartbeatMapping, realMapping],
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      deleteSessionMappingByCoworkSessionId: deleteMappingByCowork,
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+    notifySessionsRemoved,
+  });
+
+  // 假会话双腿删除 + 广播；真实会话一根汗毛不动。
+  expect(deleteSession).toHaveBeenCalledWith('cowork-heartbeat-junk');
+  expect(deleteMappingByCowork).toHaveBeenCalledWith('cowork-heartbeat-junk');
+  expect(notifySessionsRemoved).toHaveBeenCalledWith(['cowork-heartbeat-junk']);
 });

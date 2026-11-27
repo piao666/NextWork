@@ -15,11 +15,16 @@ import {
   type AskUserResponse,
   type BrowserToolRequest,
   type BrowserToolResponse,
+  type EditorToolHandler,
   McpBridgeServer,
   type MediaGenerationRequest,
   type MediaGenerationResponse,
+  type MemoryWriteRequest,
+  type MemoryWriteResponse,
   type WebSearchRequest,
   type WebSearchResponse,
+  type WidgetRenderBridgeRequest,
+  type WidgetRenderBridgeResponse,
 } from '../libs/mcpBridgeServer';
 import { OpenClawConfigImpact } from '../libs/openclawConfigImpact';
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
@@ -123,8 +128,15 @@ export class McpRuntime {
   private browserToolHandler:
     | ((request: BrowserToolRequest) => Promise<BrowserToolResponse>)
     | null = null;
+  private readonly editorToolHandlers = new Map<string, { editorName: string; handler: EditorToolHandler }>();
   private webSearchHandler:
     | ((request: WebSearchRequest) => Promise<WebSearchResponse>)
+    | null = null;
+  private widgetRenderHandler:
+    | ((request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>)
+    | null = null;
+  private memoryWriteHandler:
+    | ((request: MemoryWriteRequest) => Promise<MemoryWriteResponse>)
     | null = null;
 
   constructor(private readonly deps: McpRuntimeDeps) {
@@ -174,11 +186,44 @@ export class McpRuntime {
     this.bridgeServer?.onBrowserTool(handler);
   }
 
+  setEditorToolHandler(route: string, editorName: string, handler: EditorToolHandler): void {
+    this.editorToolHandlers.set(route, { editorName, handler });
+    this.bridgeServer?.onEditorTool(route, editorName, handler);
+  }
+
+  getEditorCallbackUrl(route: string): string | null {
+    return this.bridgeServer?.editorCallbackUrl(route) ?? null;
+  }
+
   setWebSearchHandler(
     handler: (request: WebSearchRequest) => Promise<WebSearchResponse>,
   ): void {
     this.webSearchHandler = handler;
     this.bridgeServer?.onWebSearch(handler);
+  }
+
+  setWidgetRenderHandler(
+    handler: (request: WidgetRenderBridgeRequest, signal: AbortSignal) => Promise<WidgetRenderBridgeResponse>,
+  ): void {
+    this.widgetRenderHandler = handler;
+    this.bridgeServer?.onWidgetRender(handler);
+  }
+
+  getWidgetRenderCallbackUrl(): string | null {
+    return this.bridgeServer?.widgetRenderCallbackUrl ?? null;
+  }
+
+  /**
+   * 注入 MEMORY.md 受控写入实现（主进程的 `addMemoryEntry`）。
+   *
+   * 与其它 handler 一样先存字段再在 bridge 启动时挂上：bootstrap 里
+   * `startAskUserServer()` 早于部分 handler 的 setter，两条路径都必须覆盖。
+   */
+  setMemoryWriteHandler(
+    handler: (request: MemoryWriteRequest) => Promise<MemoryWriteResponse>,
+  ): void {
+    this.memoryWriteHandler = handler;
+    this.bridgeServer?.onMemoryWrite(handler);
   }
 
   getAskUserCallbackUrl(): string | null {
@@ -199,6 +244,10 @@ export class McpRuntime {
 
   getWebSearchCallbackUrl(): string | null {
     return this.bridgeServer?.webSearchCallbackUrl ?? null;
+  }
+
+  getMemoryWriteCallbackUrl(): string | null {
+    return this.bridgeServer?.memoryWriteCallbackUrl ?? null;
   }
 
   getBridgeSecret(): string {
@@ -311,8 +360,20 @@ export class McpRuntime {
       this.bridgeServer.onBrowserTool(this.browserToolHandler);
     }
 
+    for (const [route, { editorName, handler }] of this.editorToolHandlers) {
+      this.bridgeServer.onEditorTool(route, editorName, handler);
+    }
+
     if (this.webSearchHandler) {
       this.bridgeServer.onWebSearch(this.webSearchHandler);
+    }
+
+    if (this.widgetRenderHandler) {
+      this.bridgeServer.onWidgetRender(this.widgetRenderHandler);
+    }
+
+    if (this.memoryWriteHandler) {
+      this.bridgeServer.onMemoryWrite(this.memoryWriteHandler);
     }
 
     // DingTalk mcp-gw bridge: the stdio gateway script POSTs /dingtalk/token

@@ -43,8 +43,10 @@ test.each([false, true])('recovers enterprise-only models while portal loading i
 
   expect(getModels).toHaveBeenCalledExactlyOnceWith({ force: false });
   expect(store.getState().auth.isLoggedIn).toBe(false);
+  // 手选专用（自部署）模型随服务端清单一起进 redux（2026-11-16），断言改述「包含」。
   expect(store.getState().model.availableModels).toEqual([
     expect.objectContaining({ id: 'test-model', isServerModel: true }),
+    expect.objectContaining({ id: 'xjyh-ds-flash', isServerModel: true }),
   ]);
   expect(store.getState().model.defaultSelectedModel.id).toBe('test-model');
 });

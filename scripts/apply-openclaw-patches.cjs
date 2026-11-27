@@ -1898,15 +1898,6 @@ v20260801StrongPatchValidators['openclaw-skill-history-scan-prompt-encourage-pro
     ],
   },
 ];
-v20260801StrongPatchValidators['openclaw-skill-history-scan-skill-usage-admission.patch'] = [
-  {
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    // 2026-10-31 与 6093ae256 同步：门槛从 10 降到 5，sentinel 跟着改。
-    snippets: ['const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
-    // 「用过技能就无条件放行」的豁免 2026-10-30 撤掉了；它回来等于把阈值架空了。
-    forbiddenSnippets: ['sessionUsedSkill(', 'SKILL_READ_TOOL_BLOCK_TYPES'],
-  },
-];
 v20260801StrongPatchValidators['openclaw-skill-history-scan-usage-gate.patch'] = [
   {
     file: 'src/skills/workshop/curator.ts',
@@ -2096,8 +2087,14 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     file: 'src/skills/workshop/history-scan-review.ts',
+    // 2026-11-19 同步：openclaw-skill-evolution-rubric-eval-loop.patch 把原本的
+    // `const writableSkills = listWritableWorkspaceSkillSummaries(...).map(...)`
+    // 单行链式拆成 writableSkillSummaries + map 两行（map 后的清单给提示词、
+    // 原始 summaries 给 shortboards 评分）。哨兵跟着钉新形态，语义不变：
+    // 可写技能清单被真实读出并注入提示词。
     snippets: [
-      'const writableSkills = listWritableWorkspaceSkillSummaries(',
+      'const writableSkillSummaries = listWritableWorkspaceSkillSummaries(',
+      'const writableSkills = writableSkillSummaries.map(',
       'writableSkills,',
     ],
   },
@@ -2134,10 +2131,15 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
   },
   {
     // Bug 1 版本号接续：不再固定 v1，接着该技能既有历史往下排。
+    // 2026-11-25 同步（fefb0765f 版本口径接线）：proposedVersion 三元式从 record
+    // 字面量提取成 const，挪到 prepareSkillProposalDraft 之前 —— 同一个值传进
+    // 草稿 frontmatter 的 version，修「卡片外显 V2.0 / 内容 v1」两张皮。
+    // 哨兵跟着钉新形态，语义不变：版本号仍接着既有历史往下排 + frontmatter 同源。
     file: 'src/skills/workshop/service-propose.ts',
     snippets: [
       'const latestVersion = readLatestProposalVersionForTarget(',
-      'proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",',
+      'const proposedVersion = latestVersion ? nextProposalVersion(latestVersion) : "v1";',
+      'version: proposedVersion,',
     ],
   },
   {
@@ -2176,26 +2178,25 @@ v20260801StrongPatchValidators['zzz-openclaw-skill-workshop-20261031-bugfixes.pa
     snippets: ['expect(prompt).toContain("Creating a new skill is not available")'],
   },
   {
-    // 2026-11-02（游标越过缺陷 B 补偿面）：准入门槛 10→5 变更后，被旧门槛刷掉的
-    // 历史会话死区化（considered.push 早于 continue，游标照样越过）。修法：状态记
-    // admissionGate，启动对不上就丢游标全量重扫。回退 = 门槛再变时旧用户的历史又
-    // 全部死区、扫描视野锁死在贫矿窗口（denglingfeng 1102 现场的直接形态）。
-    file: 'src/skills/workshop/history-scan.ts',
-    snippets: [
-      'stored.admissionGate !== HISTORY_SCAN_MIN_MODEL_ITERATIONS',
-      'admissionGate: HISTORY_SCAN_MIN_MODEL_ITERATIONS,',
+    // 2026-11-24 深度门槛删除（用户拍板）后重算：admissionGate 三件套哨兵已随
+    // 机制退役。改钉「门槛不存在」的负向哨兵——常量复活 = 机制被悄悄装回。
+    file: 'src/skills/workshop/history-scan-transcript.ts',
+    // 注释里允许引用常量名（解释删除史），代码形式的声明复活才算机制回装。
+    forbiddenSnippets: [
+      'const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
+      'export const HISTORY_SCAN_MIN_MODEL_ITERATIONS',
     ],
   },
   {
-    // 门槛值本体：改动必须连带评估「老用户会被自动补偿一次全量重扫」的代价。
-    file: 'src/skills/workshop/history-scan-transcript.ts',
-    snippets: ['export const HISTORY_SCAN_MIN_MODEL_ITERATIONS = 5;'],
+    // 窗口起点锚点（zz 引入、本次重算后仍在）：起点来源优先级读 pending 状态。
+    file: 'src/skills/workshop/history-scan.ts',
+    snippets: ['resolveHistoryScanStickyWindowStartAt('],
   },
   {
-    // 公开状态不泄漏内部字段（admissionGate 与游标/windowStartAt 同类：只进
-    // stored 态、不进 wire 结果）。
+    // 公开状态不泄漏内部字段（游标/windowStartAt 同类：只进 stored 态、不进
+    // wire 结果）。2026-11-24 重算后 admissionGate 已是死数据字段,剥离依旧。
     file: 'src/skills/workshop/history-scan-state.ts',
-    snippets: ['admissionGate: _admissionGate,'],
+    snippets: ['windowStartAt: _windowStartAt,'],
   },
 ];
 
@@ -2587,6 +2588,35 @@ v20260801StrongPatchValidators['zz-openclaw-encrypted-skill-workshop-exclusion.p
   },
 ];
 
+// 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，「治本」拍板）：cron 投递文本
+// 剥离回环 URL。Sentinels 钉住剥离子进 normalizeDirectPayload 与 summary
+// fallback 两个调用点——partial revert 把 strip 从任一腿拆掉时哨兵即失锚。
+v20260801StrongPatchValidators['zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch'] = [
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.ts',
+    snippets: [
+      'export function stripLoopbackUrlsFromCronDeliveryText',
+      'function isLoopbackHostname',
+      'const LOOPBACK_URL_TOKEN_RE',
+      'function stripLoopbackUrlsOutsideCode',
+      'import { findCodeRegions } from "../../shared/text/code-regions.js"',
+    ],
+    orderedSnippets: [
+      'function normalizeDirectPayload(payload: ReplyPayload): ReplyPayload {',
+      'const normalized = normalizeSilentReplyText(stripLoopbackUrlsFromCronDeliveryText(payload.text));',
+    ],
+    forbiddenSnippets: [
+      'const fallback = normalizeSilentReplyText(resolveDirectCronSummaryFallbackText(params));',
+    ],
+  },
+  {
+    file: 'src/cron/isolated-agent/delivery-payload-normalization.test.ts',
+    snippets: [
+      'describe("cron delivery loopback URL stripping"',
+      'import { normalizeDirectCronDeliveryPayloads, stripLoopbackUrlsFromCronDeliveryText } from "./delivery-payload-normalization.js"',
+    ],
+  },
+];
 
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators

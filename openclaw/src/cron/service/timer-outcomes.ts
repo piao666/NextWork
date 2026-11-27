@@ -323,9 +323,60 @@ export function applyJobResult(
     } else if (opts?.scheduleMode === "preserve") {
       // Forced recurring runs do not consume, replace, or repair a scheduled
       // slot. Preserve the timestamp and its paced provenance as one unit.
-      job.state.nextRunAtMs = previousScheduleState.nextRunAtMs;
-      job.state.pacedNextRunAtMs = previousScheduleState.pacedNextRunAtMs;
-      job.state.forcePreservedNextRunAtMs = previousScheduleState.nextRunAtMs;
+      // 2026-11-12 (NextWork, job 833bc376 forensics): a slot that already came
+      // due while this forced run was executing — typically the retry-backoff
+      // timestamp the failed run wrote before the client's any-error model
+      // switch re-ran the job via cron.run(mode=force) — was covered by this
+      // very run. Preserving its stale timestamp makes the scheduler refire it
+      // immediately after the run ends (16:50:09 force run succeeded after
+      // 86.8s, 16:51:38 refire re-ran the same occurrence and the recent-run
+      // dedupe footer swallowed its output). The one-shot preserve gate above
+      // already protects future at-schedule slots only; recurring jobs now get
+      // the same due check: an expired slot is consumed by this run and the
+      // schedule advances to the next natural slot.
+      const preservedNextRunAtMs = previousScheduleState.nextRunAtMs;
+      if (
+        typeof preservedNextRunAtMs === "number" &&
+        Number.isFinite(preservedNextRunAtMs) &&
+        preservedNextRunAtMs <= result.endedAt
+      ) {
+        try {
+          const naturalNext = computeJobNextRunAtMs(job, result.endedAt);
+          job.state.nextRunAtMs =
+            naturalNext === undefined
+              ? undefined
+              : Math.max(naturalNext, result.endedAt + MIN_REFIRE_GAP_MS);
+          // The expired slot's paced provenance is released with it so natural
+          // schedule math can take ownership.
+          job.state.pacedNextRunAtMs = undefined;
+          job.state.forcePreservedNextRunAtMs = undefined;
+          state.deps.log.info(
+            {
+              jobId: job.id,
+              jobName: job.name,
+              staleNextRunAtMs: preservedNextRunAtMs,
+              nextRunAtMs: job.state.nextRunAtMs,
+            },
+            "cron: force run covered expired slot; advanced to natural next",
+          );
+        } catch (err) {
+          // Schedule-math edge cases must not lose the durable state write;
+          // record the compute error and keep the previous timestamp.
+          recordScheduleComputeError({
+            state,
+            job,
+            err,
+            deferredNotifications: opts?.deferredNotifications,
+          });
+          job.state.nextRunAtMs = previousScheduleState.nextRunAtMs;
+          job.state.pacedNextRunAtMs = previousScheduleState.pacedNextRunAtMs;
+          job.state.forcePreservedNextRunAtMs = previousScheduleState.nextRunAtMs;
+        }
+      } else {
+        job.state.nextRunAtMs = previousScheduleState.nextRunAtMs;
+        job.state.pacedNextRunAtMs = previousScheduleState.pacedNextRunAtMs;
+        job.state.forcePreservedNextRunAtMs = previousScheduleState.nextRunAtMs;
+      }
     } else if (
       result.status === "error" &&
       isJobEnabled(job) &&

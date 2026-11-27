@@ -14,6 +14,7 @@ import {
   readWorkspaceSkillFile,
 } from "../lifecycle/workspace-skill-write.js";
 import { tryRealpath } from "../loading/symlink-targets.js";
+import { resolveSkillWorkshopConfig } from "./config.js";
 import { listWorkshopOwnedSkillDirs } from "./ownership.js";
 
 const WRITABLE_WORKSPACE_SOURCES = new Set(["openclaw-workspace", "agents-skills-project"]);
@@ -67,6 +68,7 @@ export function listWritableWorkspaceSkillSummaries(
     config: opts?.config,
     agentId: opts?.agentId,
   });
+  const hiddenSkillKeys = new Set(resolveSkillWorkshopConfig(opts?.config).hiddenSkillKeys);
   const ownedDirs = listWorkshopOwnedSkillDirs(workspaceDir, opts?.env ? { env: opts.env } : {});
   const summaries: WritableWorkspaceSkillSummary[] = [];
   for (const skill of status.skills) {
@@ -76,6 +78,13 @@ export function listWritableWorkspaceSkillSummaries(
     // G1: encrypted skills never appear in the writable list the history-scan
     // prompt advertises ("COMPLETE list"), so proposals never target them.
     if (isEncryptedSkillFileSync(skill.filePath)) {
+      continue;
+    }
+    // 1120：客户端隐藏技能（C 端有道系/淘宝/美团等）不进自进化——与展示层
+    // isHiddenCSkill 同一名单，经 openclaw.json 的 skills.workshop.hiddenSkillKeys
+    // 下发（configSync）。名单内 key 的技能不进 writable 清单：软提示评分、
+    // 审阅 prompt 的可写目标、候选门槛全走这个入口，一处过滤三层生效。
+    if (hiddenSkillKeys.has(skill.skillKey)) {
       continue;
     }
     const userAuthored = !ownedDirs.has(path.resolve(skill.baseDir));

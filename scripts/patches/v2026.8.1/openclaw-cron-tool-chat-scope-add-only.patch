@@ -1,0 +1,60 @@
+diff --git a/src/agents/tools/cron-tool.ts b/src/agents/tools/cron-tool.ts
+index 24fec09c6..111111111 100644
+--- a/src/agents/tools/cron-tool.ts
++++ b/src/agents/tools/cron-tool.ts
+@@ -25,6 +25,7 @@
+   readNonNegativeIntegerParam,
+   readPositiveIntegerParam,
+   readToolStringParam,
++  textResult,
+ } from "./common.js";
+ import {
+   assertCronToolAgentFieldMatchesScope,
+@@ -118,6 +119,28 @@
+   return { enabled: isRecord(result) && result.enabled === true };
+ }
+ 
++/**
++ * Chat sessions are add-only (1124 decision): reading existing jobs from a
++ * conversation returns a guidance notice instead of data. Cron-triggered runs
++ * keep self-management (selfRemoveOnlyJobId) — they still need list/get/runs
++ * for their own job; operator/CLI surfaces have no agentSessionKey and pass.
++ */
++const CRON_TOOL_CHAT_QUERY_BLOCK_ACTIONS = new Set(["list", "get", "runs"]);
++
++const CRON_TOOL_CHAT_QUERY_BLOCK_MESSAGE = [
++  "定时任务查询已拦截：对话会话只能创建定时任务（add），不能查询已有任务。",
++  "请直接转告用户：对话里无法查看或统计已有定时任务；如需查看、修改或删除，请到客户端的「任务面板」操作。",
++  "注意：任务面板里创建的任务在对话中不可见，但它们仍按计划正常运行——不要据此断定任务不存在，不要新建替代任务，也不要重试 list/get/runs。",
++].join("\n");
++
++function isCronChatQueryBlockedAction(opts: CronToolOptions | undefined, action: string): boolean {
++  return (
++    CRON_TOOL_CHAT_QUERY_BLOCK_ACTIONS.has(action) &&
++    !readCronSelfRemoveOnlyJobId(opts) &&
++    Boolean(opts?.agentSessionKey?.trim())
++  );
++}
++
+ function formatCronTerminalPresentation(
+   params: unknown,
+   result: unknown,
+@@ -187,6 +210,8 @@
+ 
+ ACTIONS: status | list [includeDisabled,limit?,offset?] (use nextOffset for the next page) | get jobId | add job | update jobId job (partial: only supplied fields change; null clears) | remove jobId | run jobId (runMode "force"=now) | runs jobId = history | next_check in:"30m" (own paced run only) | wake text mode?:"now"|"next-heartbeat"(default) nudges a caller-owned lane (sessionKey/agentId to pick another).
+ 
++SCOPE (chat sessions): add only. Chat-created jobs are the only ones visible/manageable here; jobs created or edited in the desktop task panel (and other legacy jobs) are invisible to list/update/remove but still scheduled and running. When the user asks to modify, delete, inspect, or list/count existing jobs (any verb except create): do NOT call list/get/update/remove/runs, do NOT conclude the job does not exist, and do NOT create a replacement — tell the user this surface manages chat-created jobs only and guide them to the task panel for manual operation. Only create when the user explicitly asks to create a new job. Enforced: list/get/runs from a chat session return a guidance notice with no data — never retry them.
++
+ ADD: ${addFields}. Required: schedule+payload.
+ 
+ SCHEDULE:
+@@ -231,6 +256,9 @@
+       const params = args as Record<string, unknown>;
+       const action = readToolStringParam(params, "action", { required: true });
+       assertCronSelfRemoveScope(opts, action, params);
++      if (isCronChatQueryBlockedAction(opts, action)) {
++        return textResult(CRON_TOOL_CHAT_QUERY_BLOCK_MESSAGE, { chatQueryBlocked: action });
++      }
+       const parsedGatewayOpts = readGatewayCallOptions(params);
+       const gatewayOpts: GatewayCallOptions = {
+         ...parsedGatewayOpts,

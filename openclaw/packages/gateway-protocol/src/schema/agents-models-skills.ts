@@ -901,6 +901,60 @@ export const SkillsProposalDecisionParamsSchema = closedObject({
   reason: Type.Optional(Type.String()),
 });
 
+/**
+ * 1118 (skill self-evolution S4): multi-level version rollback. The proposal
+ * locates the target skill; the active rollback-chain entry decides which
+ * version is restored. `expectedRevisionHash` pins the operator's view of the
+ * proposal record (optimistic lock), same contract as decision params.
+ */
+export const SkillsProposalRollbackParamsSchema = closedObject({
+  agentId: Type.Optional(NonEmptyString),
+  proposalId: NonEmptyString,
+  expectedRevisionHash: Sha256String,
+  correlationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  reason: Type.Optional(Type.String()),
+});
+
+/**
+ * Rollback outcome: ok = disk restored to the previous version, skipped = guarded.
+ * 1125: ok carries `restoredVersion` (the proposal version label of the version
+ * now active on disk, e.g. "v2" — same source as the board card's V2.0).
+ * 1125c: the revoke/"not adopted" line (revoked / needsConfirm / revokeKind /
+ * confirmRevoke) was removed per product decision — the last version rolls
+ * back to the original skipped notice.
+ */
+export const SkillsProposalRollbackResultSchema = closedObject({
+  status: Type.Union([Type.Literal("ok"), Type.Literal("skipped")]),
+  reason: Type.Optional(Type.String()),
+  /** The chain sequence of the version that was retired by this rollback. */
+  restoredSequence: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** The proposal version label (e.g. "v2") of the version restored onto disk. */
+  restoredVersion: Type.Optional(NonEmptyString),
+  targetSkillFile: NonEmptyString,
+});
+
+/**
+ * 1118 (skill self-evolution S5): marketplace update merge. The client has
+ * downloaded the new market package and passes the market SKILL.md body; the
+ * gateway reads the local disk body itself (authoritative source) and runs a
+ * model merge. Pending proposals are revised to the merged baseline by the
+ * engine; the client only needs the merged body to continue its install path.
+ */
+export const SkillsProposalMergeMarketParamsSchema = closedObject({
+  agentId: Type.Optional(NonEmptyString),
+  skillKey: NonEmptyString,
+  marketContent: Type.String({ minLength: 1 }),
+});
+
+export const SkillsProposalMergeMarketResultSchema = closedObject({
+  status: Type.Union([Type.Literal("ok"), Type.Literal("error")]),
+  /** Merged SKILL.md body (ok only). Frontmatter-preserving, fence-stripped. */
+  mergedContent: Type.Optional(Type.String({ minLength: 1 })),
+  error: Type.Optional(Type.String()),
+  /** Set when a pending proposal was revised onto the merged baseline. */
+  revisedProposalId: Type.Optional(NonEmptyString),
+});
+
 /** Quarantine payload with optional optimistic-concurrency evidence. */
 export const SkillsProposalActionParamsSchema = closedObject({
   agentId: Type.Optional(NonEmptyString),
@@ -1484,6 +1538,10 @@ export type SkillsProposalRequestRevisionResult = Static<
 >;
 export type SkillsProposalDecisionParams = Static<typeof SkillsProposalDecisionParamsSchema>;
 export type SkillsProposalActionParams = Static<typeof SkillsProposalActionParamsSchema>;
+export type SkillsProposalRollbackParams = Static<typeof SkillsProposalRollbackParamsSchema>;
+export type SkillsProposalRollbackResult = Static<typeof SkillsProposalRollbackResultSchema>;
+export type SkillsProposalMergeMarketParams = Static<typeof SkillsProposalMergeMarketParamsSchema>;
+export type SkillsProposalMergeMarketResult = Static<typeof SkillsProposalMergeMarketResultSchema>;
 export type SkillProposalEvaluation = Static<typeof SkillProposalEvaluationSchema>;
 export type SkillsProposalEvaluateParams = Static<typeof SkillsProposalEvaluateParamsSchema>;
 export type SkillsProposalEvaluateResult = Static<typeof SkillsProposalEvaluateResultSchema>;

@@ -183,7 +183,9 @@ export function stripToolCallXmlFromAssistantText(text: string): string {
   // 把它原样放过。放在这里意味着正文五条来路、thinking、子代理、cron 回灌
   // 全部被盖住 —— 这些来路全都汇到本函数。
   // 短路分支保持「干净文本原样返回」的既有行为，不加 trim。
-  const source = stripModelStopMarkerTail(text);
+  // 方括号形态的 ask_user 也在 quick-re 短路之前剥：它不带任何 XML 标签（见
+  // findBracketAskUserCalls 的现场注释）。没命中时原样透传，不影响下面的既有行为。
+  const source = stripBracketAskUserCalls(stripModelStopMarkerTail(text));
   if (!source || !TOOL_CALL_XML_QUICK_RE.test(source)) return source;
   const codeRegions = findAssistantCodeRegions(source);
   const isInsideCode = (index: number): boolean =>
@@ -298,9 +300,115 @@ const ASK_USER_CALL_BLOCK_RE = new RegExp(
   'gi',
 );
 
+/**
+ * 方括号形态：模型把 `ask_user` 写成正文里的 `[ask_user questions: [...]]`。
+ *
+ * 现场（2026-11-23 会话 32a54bb4，deepseek-v4.1-flash-1017，thinking=low）：
+ *
+ *     [ask_user questions: [{"id":"line_type","header":"折线口径","question":"…",
+ *      "options":[{"label":"…","description":"…"}, …]}
+ *
+ * 工具本轮是直接暴露给模型的、系统提示也写明了工具名，模型 thinking 里也写着「用 ask_user
+ * 问一个问题……用卡片」，但这一跳 stopReason=stop、零 toolCall，调用被写成了正文。很可能
+ * 是在模仿同会话前几跳 show_widget 要求的 `[embed ref="…" /]` 方括号标记。引擎的
+ * detectToolCallShapedText 不认这种形态（日志里连 "looks like a tool call" 都没有），
+ * 标签形态的捞回（ASK_USER_CALL_BLOCK_RE）也不认，于是原样漏到界面。
+ *
+ * 注意现场的 JSON **自己就是残缺的**：外层数组少一个 `]`，方括号壳也没闭合。所以这里
+ * 按括号栈扫描，只在「扫到文本末尾、且不在字符串里」时补齐缺的闭合符 —— 中途括号错配
+ * 一律放弃。判据同标签形态一样从严：工具名必须精确是 ask_user / AskUserQuestion，questions
+ * 必须能渲染成卡片；围栏与行内 code 里的不碰。
+ */
+const BRACKET_ASK_USER_HEAD_RE =
+  /\[\s*(?:ask_user|askuserquestion)\b\s*(?:(?:questions|args|arguments|input)\s*)?[:=]?\s*(?=[[{])/gi;
+
+type BalancedJsonScan = { end: number; repaired: string } | null;
+
+/** 从 `start`（必须是 `[` 或 `{`）起取一段括号配平的 JSON；扫到末尾未闭合时补齐。 */
+const scanBalancedJson = (text: string, start: number): BalancedJsonScan => {
+  const stack: string[] = [];
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '[' || ch === '{') {
+      stack.push(ch === '[' ? ']' : '}');
+    } else if (ch === ']' || ch === '}') {
+      if (stack.pop() !== ch) return null;
+      if (stack.length === 0) return { end: i + 1, repaired: text.slice(start, i + 1) };
+    }
+  }
+  // 截断：只补「不在字符串中间」的那种 —— 停在字符串里说明连值都没写完。
+  if (inString || stack.length === 0) return null;
+  return { end: text.length, repaired: text.slice(start) + stack.reverse().join('') };
+};
+
+const readBracketAskUserQuestions = (payload: unknown): Record<string, unknown>[] | null => {
+  if (isRenderableQuestions(payload)) return payload;
+  const record = asPlainRecord(payload);
+  if (!record) return null;
+  if (isRenderableQuestions(record.questions)) return record.questions;
+  const args = readAskUserArgs(record);
+  return args && isRenderableQuestions(args.questions) ? args.questions : null;
+};
+
+type BracketAskUserCall = { start: number; end: number; questions: Record<string, unknown>[] };
+
+const findBracketAskUserCalls = (text: string): BracketAskUserCall[] => {
+  if (!text || !/\[\s*(?:ask_user|askuserquestion)\b/i.test(text)) return [];
+  const codeRegions = findAssistantCodeRegions(text);
+  const isInsideCode = (index: number): boolean =>
+    codeRegions.some(([start, end]) => index >= start && index < end);
+
+  const calls: BracketAskUserCall[] = [];
+  for (const match of text.matchAll(BRACKET_ASK_USER_HEAD_RE)) {
+    const start = match.index ?? 0;
+    if (isInsideCode(start)) continue;
+    if (calls.length && start < calls[calls.length - 1].end) continue;
+    const scan = scanBalancedJson(text, start + match[0].length);
+    if (!scan) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(scan.repaired);
+    } catch {
+      continue;
+    }
+    const questions = readBracketAskUserQuestions(parsed);
+    if (!questions) continue;
+    // 吞掉方括号壳的闭合 `]`（有的话）。
+    const tail = /^\s*\]/.exec(text.slice(scan.end));
+    calls.push({ start, end: scan.end + (tail ? tail[0].length : 0), questions });
+  }
+  return calls;
+};
+
+/** 只剥能捞成卡片的那几段 —— 剥了却弹不出卡，用户就连问题都看不见了。 */
+const stripBracketAskUserCalls = (text: string): string => {
+  const calls = findBracketAskUserCalls(text);
+  if (calls.length === 0) return text;
+  let result = '';
+  let cursor = 0;
+  for (const call of calls) {
+    result += text.slice(cursor, call.start);
+    cursor = call.end;
+  }
+  result += text.slice(cursor);
+  return result.trim();
+};
+
 export function extractAskUserCallFromAssistantText(
   text: string,
 ): Record<string, unknown>[] | null {
+  const bracketCall = findBracketAskUserCalls(text)[0];
+  if (bracketCall) return bracketCall.questions;
   if (!text || !TOOL_CALL_XML_QUICK_RE.test(text)) return null;
   const codeRegions = findAssistantCodeRegions(text);
   const isInsideCode = (index: number): boolean =>

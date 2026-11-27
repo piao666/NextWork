@@ -12,7 +12,6 @@ import {
   noteActiveCronJobScheduleMutation,
   noteActiveCronJobTriggerMutation,
   onCronJobInactive,
-  requestActiveCronJobCancellation,
 } from "../active-jobs.js";
 import { resolveCronJobConfigRevision } from "../config-revision.js";
 import { cronSchedulingInputsEqual } from "../schedule-identity.js";
@@ -238,9 +237,13 @@ async function persistUpdatedJob(params: {
     // schedule ownership, and idempotent re-saves must not create a new claim.
     noteActiveCronJobScheduleMutation(nextJob.id);
   }
-  if (isJobEnabled(previousJob) && !isJobEnabled(nextJob)) {
-    requestActiveCronJobCancellation(nextJob.id, "Cron job disabled by operator.");
-  }
+  // NextWork patch: disabling a job must NOT abort the in-flight run.
+  // The enabled flag governs future scheduling only; the active run keeps
+  // its abort controller untriggered and settles through the normal path
+  // (agent output + delivery + finished event). Upstream behaviour aborted
+  // the run with "Cron job disabled by operator." which surfaced to users
+  // as a paused-run error although the switch is enable/disable, not
+  // pause/resume.
   if (
     !isDeepStrictEqual(previousJob.trigger, nextJob.trigger) ||
     !isDeepStrictEqual(previousJob.state.triggerState, nextJob.state.triggerState) ||

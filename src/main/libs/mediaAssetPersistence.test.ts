@@ -222,4 +222,47 @@ describe('mediaAssetPersistence', () => {
     expect(result.saved[0].filePath).toBe(path.join(cwd, 'generated-video-20260514-115032-1.mp4'));
     expect(await fs.promises.readFile(result.saved[0].filePath)).toEqual(mp4Buffer);
   });
+
+  /**
+   * 2026-11-12 现场（客户机包 b320488b）：直连 NewAPI 的视频产物挂在
+   * `GET /v1/videos/{id}/content` 上，那个端点要 `Authorization: Bearer`，
+   * 不带就是 401。图片走的是带签名的公网 OSS 地址，不需要也不该带鉴权头。
+   *
+   * 这条用例锁两件事：资产上的 `requestHeaders` 必须原样传到 fetch，
+   * 没写 `requestHeaders` 的资产传下去的 init 必须是 undefined（别给图片
+   * 链路凭空塞一个空 headers 对象）。
+   */
+  test('forwards per-asset requestHeaders to the download fetch', async () => {
+    const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lobster-media-assets-'));
+    const seen: Array<{ url: string; init?: { headers?: Record<string, string> } }> = [];
+
+    const result = await persistGeneratedVideoAssets({
+      cwd,
+      now: new Date(2026, 4, 14, 11, 50, 32),
+      assets: [
+        {
+          type: 'video',
+          url: 'https://model-api.example.com/v1/videos/task_direct_1/content',
+          mimeType: 'video/mp4',
+          requestHeaders: { Authorization: 'Bearer sk-test' },
+        },
+        {
+          type: 'video',
+          url: 'https://oss.example.com/signed/generated.mp4',
+          mimeType: 'video/mp4',
+        },
+      ],
+      fetchAsset: async (url, init) => {
+        seen.push({ url, init });
+        return makeResponse(mp4Buffer, 'video/mp4');
+      },
+    });
+
+    expect(result.failed).toHaveLength(0);
+    expect(seen).toHaveLength(2);
+    expect(seen[0].url).toBe('https://model-api.example.com/v1/videos/task_direct_1/content');
+    expect(seen[0].init).toEqual({ headers: { Authorization: 'Bearer sk-test' } });
+    // 没有 requestHeaders 的资产：不要凭空塞一个空 headers 对象。
+    expect(seen[1].init).toBeUndefined();
+  });
 });

@@ -827,6 +827,9 @@ describe('macOS DMG install', () => {
     vi.spyOn(fs.promises, 'unlink').mockResolvedValue(undefined);
     vi.spyOn(fs.promises, 'rmdir').mockResolvedValue(undefined);
     vi.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    // installMacDmg 收尾段用 access(X_OK) 验证新 bundle 可执行文件存在，
+    // 不存在则退回 app.relaunch() 默认路径。mock 成可达让 relaunch 断言稳定。
+    vi.spyOn(fs.promises, 'access').mockResolvedValue(undefined);
     vi.spyOn(fs.promises, 'readdir').mockImplementation(((dir: fs.PathLike) => {
       const dirPath = String(dir);
       if (dirPath.endsWith(path.join('Contents', 'MacOS'))) {
@@ -851,7 +854,7 @@ describe('macOS DMG install', () => {
     vi.restoreAllMocks();
   });
 
-  test('mounts, validates and schedules a post-quit install on the happy path', async () => {
+  test('mounts, validates and swap-installs in-process on the happy path', async () => {
     attachResponders = [respondMountedAtVolumes];
 
     await installUpdate(DMG_PATH);
@@ -860,20 +863,28 @@ describe('macOS DMG install', () => {
     expect(attachCommands[0]).toContain('-plist');
     expect(attachCommands[0]).not.toContain('-mountpoint');
 
-    expect(cpMocks.spawn).toHaveBeenCalledWith(
+    // 2026-11-20 起 macOS 更新不再走 detached post-quit helper（孤儿进程在
+    // 部分客户机上被外部 SIGKILL，2026-11-20 线上 6/6 失败）：换包在应用
+    // 进程内完成——staging 拷贝 + 原子 mv（swapInstallMacApp），然后主进程
+    // 自己收尾：detach、删 dmg、relaunch、quit。
+    expect(cpMocks.spawn).not.toHaveBeenCalledWith(
       '/bin/sh',
       [expect.stringContaining('nextwork-mac-update-')],
+      expect.anything(),
+    );
+    const swapIndex = execCommands.findIndex((cmd) => cmd.startsWith('cp -R'));
+    const swapInIndex = execCommands.findIndex((cmd) => isSwapInCommand(cmd));
+    expect(swapIndex).toBeGreaterThanOrEqual(0);
+    expect(swapInIndex).toBeGreaterThan(swapIndex);
+    // In-process 收尾：卸挂载 + 删 DMG。
+    expect(detachCommands.length).toBeGreaterThan(0);
+    expect(fs.promises.unlink).toHaveBeenCalledWith(DMG_PATH);
+    // relaunch 指向新 bundle 的可执行文件，然后退出。
+    expect(mocks.relaunch).toHaveBeenCalledWith(
       expect.objectContaining({
-        detached: true,
-        stdio: 'ignore',
+        execPath: `${TARGET_APP}/Contents/MacOS/NextWork`,
       }),
     );
-    expect(detachCommands).toHaveLength(0);
-    expect(fs.promises.unlink).not.toHaveBeenCalled();
-    expect(cpMocks.execFile).not.toHaveBeenCalled();
-    // 重启由 helper 脚本负责（复制完成后它自己启动新 bundle），主进程不再
-    // app.relaunch()，否则会和 helper 抢着开第二个实例。
-    expect(mocks.relaunch).not.toHaveBeenCalled();
     expect(mocks.quit).toHaveBeenCalledOnce();
     expect(mocks.openPath).not.toHaveBeenCalled();
     expect(fs.promises.mkdir).not.toHaveBeenCalled();
@@ -889,12 +900,14 @@ describe('macOS DMG install', () => {
     expect(attachCommands[1]).toContain(`${USER_DATA}/updates/mnt-`);
     // Stale attachment from the failed first attach is torn down before the retry.
     expect(detachCommands.some((cmd) => cmd.includes('/dev/disk4'))).toBe(true);
-    expect(cpMocks.spawn).toHaveBeenCalledWith(
+    // Retry 路径同样走进程内 swap（见 happy path 用例注释）。
+    expect(cpMocks.spawn).not.toHaveBeenCalledWith(
       '/bin/sh',
       [expect.stringContaining('nextwork-mac-update-')],
-      expect.objectContaining({ detached: true }),
+      expect.anything(),
     );
-    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(execCommands.some((cmd) => isSwapInCommand(cmd))).toBe(true);
+    expect(mocks.relaunch).toHaveBeenCalled();
     expect(mocks.quit).toHaveBeenCalledOnce();
     // The explicit mount point directory is removed after detach.
     expect(fs.promises.rmdir).toHaveBeenCalled();

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { AGENTS_MANAGED_MARKER, DistillationLimits, initialIMBindingsSchema, type InitialProfile, initialProfileSchema, ProfileFile } from '../../../shared/agentDistillation/contracts';
+import { containsAgentsManagedMarker } from '../../../shared/agent/agentsMd';
+import { DistillationLimits, initialIMBindingsSchema, type InitialProfile, initialProfileSchema, ProfileFile } from '../../../shared/agentDistillation/contracts';
 import { assertSafePath, writeProfileText } from '../../agentDistillation/safeFiles';
 import type { AgentManager } from '../../agentManager';
 import type { Agent, CreateAgentRequest } from '../../coworkStore';
@@ -18,7 +19,7 @@ export function createAgentWithProfile(request: CreateAgentWithProfileRequest, a
   if (bindings.length && !bindIM) throw new Error('IM binding is unavailable');
   if (initialRole !== undefined && (typeof initialRole !== 'string' || !initialRole.trim()
     || initialRole.length > DistillationLimits.Goal + DistillationLimits.TaskPlan + 1000
-    || initialRole.includes(AGENTS_MANAGED_MARKER) || initialRole.includes('\0'))) {
+    || containsAgentsManagedMarker(initialRole) || initialRole.includes('\0'))) {
     throw new Error('Invalid initial agent profile');
   }
   const files = { ...(initialRole === undefined ? {} : { [ProfileFile.Agents]: initialRole }), ...profile };

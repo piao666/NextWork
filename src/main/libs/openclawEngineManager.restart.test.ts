@@ -21,6 +21,7 @@ import { OpenClawEngineManager, type OpenClawEngineStatus } from './openclawEngi
 interface SupervisorInternals {
   gatewayProcess: ChildProcess | null;
   gatewayRecentOutput: WeakMap<ChildProcess, string[]>;
+  gatewayLastOutputAt: WeakMap<ChildProcess, number>;
   gatewayRestartAttempt: number;
   gatewayRestartTimer: ReturnType<typeof setTimeout> | null;
   startGatewayPromise: Promise<OpenClawEngineStatus> | null;
@@ -62,6 +63,7 @@ function makeSupervisor() {
     desiredVersion: '2026.8.1',
     gatewayProcess: null,
     gatewayRecentOutput: new WeakMap(),
+    gatewayLastOutputAt: new WeakMap(),
     gatewayGenerationByProcess: new WeakMap(),
     gatewayFailureByProcess: new WeakMap(),
     expectedGatewayExits: new WeakSet(),
@@ -265,6 +267,50 @@ describe('OpenClaw gateway restart supervision', () => {
 
     await expect(ready).resolves.toBe(false);
     expect(phases).toEqual([OpenClawEnginePhase.Starting]);
+  });
+
+  // 2026-11-24 线上 9 连超时案：300s 一刀切与引擎 plugins.bootstrap 实测
+  // ~270s 的基线擦线，缓存稍冷即被误杀并循环重启。超时改为双层判定
+  // （stall 窗口 + 硬顶），下面三例钉死三个语义。
+  test('keeps waiting past the baseline timeout while the gateway keeps emitting output', async () => {
+    const { internals, child } = makeSupervisor();
+    vi.spyOn(internals, 'isGatewayStartupReady').mockResolvedValue(false);
+    const ready = internals.waitForGatewayReady(18789, 300_000);
+    const settled = vi.fn();
+    void ready.then(settled);
+
+    // 慢机型形态：每 30s（假时钟）都还有输出。越过 300s 基线后仍不能判死。
+    for (let i = 0; i < 13; i += 1) {
+      internals.gatewayLastOutputAt.set(child, Date.now());
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(settled).not.toHaveBeenCalled();
+
+    // 一旦网关静默超过 stall 窗口（90s 无输出），才允许超时。
+    await vi.advanceTimersByTimeAsync(90_000);
+    await expect(ready).resolves.toBe(false);
+  });
+
+  test('still times out at the baseline window when the gateway never emits output', async () => {
+    const { internals } = makeSupervisor();
+    vi.spyOn(internals, 'isGatewayStartupReady').mockResolvedValue(false);
+    const ready = internals.waitForGatewayReady(18789, 300_000);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    await expect(ready).resolves.toBe(false);
+  });
+
+  test('still times out at the hard cap even while the gateway keeps emitting output', async () => {
+    const { internals, child } = makeSupervisor();
+    vi.spyOn(internals, 'isGatewayStartupReady').mockResolvedValue(false);
+    const ready = internals.waitForGatewayReady(18789, 300_000);
+
+    // 持续有输出也不能无限等：750s（GATEWAY_BOOT_MAX_TIMEOUT_MS）硬顶必须生效。
+    for (let i = 0; i < 26; i += 1) {
+      internals.gatewayLastOutputAt.set(child, Date.now());
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    await expect(ready).resolves.toBe(false);
   });
 
   test('waits for an in-flight startup to acknowledge cancellation before returning from stop', async () => {

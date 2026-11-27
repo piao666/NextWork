@@ -98,7 +98,8 @@
  * 「不写库」是硬约束，任何新写点都要先回到这份纪律复核。
  */
 
-import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { isProviderRateLimitText, isUpstreamEndpointClosedError } from '../../../common/coworkErrorClassify';
+import type { ServerModelMetadata } from '../claudeSettings';
 import type { IntentDimension } from './intentModelRouting';
 import { getModelRoutingCatalog, resolveDimensionOrderedChain } from './intentModelRouting';
 
@@ -205,6 +206,21 @@ export function isAutoFailoverEligibleError(
     return true;
   }
 
+  // 文本兜底之三（2026-11-12，nextclaw-electron 76e8fdcb 同源补全）：上游把
+  // 模型 endpoint 关了整条下线 —— `InvalidEndpoint.ClosedEndpoint` /
+  // `targeted an endpoint that is currently closed` /
+  // `The model X has been offline` 三种窄判词（isUpstreamEndpointClosedError）。
+  // 现场：2026-11-12 dev 实例 strong 轮升级到 glm-5.1（目录 enabled、渠道
+  // 上游已下线，目录与渠道天然存在同步窗口），每轮 400 被 a) 归类层洗成
+  // RequestParameterInvalid、b) 本函数与 isRetiredServerModelText 全不认 ——
+  // auto 会话把引擎报错原样甩给用户，违背「auto 模式应该要切换」（2026-10-13
+  // 同族先例）。与 retired/限流同纪律：形态明确可归类（三种专用判词，宽判
+  // 会误伤限流/容量提示）、换模型必然解决 —— 不碰「未知形态不换模型」。
+  // （2026-11-16 自 model_router 89848866 移植。）
+  if (isUpstreamEndpointClosedError(errorText ?? '')) {
+    return true;
+  }
+
   return false;
 }
 
@@ -217,8 +233,12 @@ export type AutoFailoverTier = 'strong' | 'default';
  *
  * Ordering source (2026-09-21): the algorithm handbook's composite leaderboard
  * (docs/复杂度路由/复杂度路由技术开发手册.md §榜单) — sorted by 综合分
- * descending, tier boundary at 60 (≥60 strong, <60 fast), overseas models
- * excluded per the 0914 red line. The handbook's own tier pools are replaced
+ * descending, overseas models excluded per the 0914 red line. Tier membership
+ * is a MANUAL product call, NOT a score threshold: the old "≥60 strong,
+ * <60 fast" boundary was struck down by the algorithm team on 2026-11-09
+ * (new-era scores coincidentally reproduce the split — 58~60 has no models —
+ * but that is a data coincidence, not the criterion; see the handbook's
+ * tombstone note under §8.1). The handbook's own tier pools are replaced
  * by this ranking; `glm-5.2` / `glm-5.3` / `kimi-k2.6` stay in the chain even
  * though the local test catalog lacks them (test and production catalogs
  * differ; the catalog filter below drops genuinely retired ids at runtime).
@@ -227,21 +247,25 @@ export type AutoFailoverTier = 'strong' | 'default';
  * explicit 2026-09-21 product call (Zhipu preferred in real use), overriding
  * the leaderboard's score order for these two slots only. `glm-5.3` carries
  * no leaderboard score; the rest of the chain keeps the descending-score
- * order. `qwen3.7-max` ranks 67.6 here but measured ttft 8.99s in the 0911
- * probe; it stays because the handbook ranks it, and the latency dimension
- * that would demote it is not implemented.
- */
+ * order. `qwen3.7-max` ranks 67.6 here; the 0911 token-proxy read it at
+ * ttft 8.99s, but the 2026-11-15 direct measurement landed at 1200ms (see
+ * intentModelRouting MODEL_TTFT_MS), which passes the 3000ms latency gate.
+ * （2026-11-16 自 model_router 同步 11-10 的继任模型入链。） */
 export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly string[]> = {
   strong: [
-    'glm-5.3',                    // product pick — Zhipu first
+    'glm-5.3',                    // product pick — Zhipu first（2026-11-10 测试目录已下架；链位保留判档/历史目录兼容）
+    'g-5.5',                      // 11-10 入链：Zhipu 系继任（网关映射 mog-6），插产品 pick 顺延位；est 借 glm-5.2
     'deepseek-v4-pro-0813',       // 69.1
-    'kimi-k2.6',                  // 70.9
-    'glm-5.2',                    // 68.1
-    'qwen3.7-max',                // 67.6 (ttft 8.99s measured)
-    'kimi-k2.5',                  // 65.2
+    'kimi-k2.6',                  // 70.9（2026-11-10 目录 enabled=0）
+    'kimi-k3.1-pro',              // 11-10 入链：kimi pro 系继任 k2.6 位；est 借 kimi-k2.6
+    'glm-5.2',                    // 68.1（目录已下架）
+    'qwen3.7-max',                // 67.6（0911 proxy 8.99s 作废；2026-11-15 直连实测 1200ms 过闸）
+    'kimi-k2.5',                  // 65.2（目录已下架）
+    'kimi-k3',                    // 11-10 入链：kimi 标准系继任 k2.5 位；est 借 kimi-k2.5
     'doubao-seed-2-0-pro-260215', // 63.5
     'glm-5.1',                    // 62.9
     'deepseek-v4-flash-0731',     // 61.6
+    'deepseek-v4.1-flash-1017',   // 11-10 入链：ds flash 系继任；est 借 v4-flash-0731（probe 1.4s 全场最快）
     'qwen3.5-flash',              // 61.4
     'qwen3.6-plus',               // 60.9
   ],
@@ -271,6 +295,18 @@ const AUTO_FAILOVER_MANUAL_ONLY_MODELS: ReadonlySet<string> = new Set([
   'xjyh-ds-flash',
 ]);
 
+/**
+ * 手选专用模型的静态元数据：服务端目录不下发这批模型，主进程的悬空模型守卫
+ * （claudeSettings 的 catalog 校验）与引擎注册表（buildServerFallbackModels）
+ * 需要「非目录但合法」的通道，否则手选它会被判成「已下架」无声换成目录默认
+ * （2026-11-16 用户实测：选了 xjyh-ds-flash 发「你好」，实际跑 deepseek，
+ * 日志 `no longer in the server catalog; falling back`）。
+ * 渲染层入口见 modelSelectorModels.ts 的 MANUAL_ONLY_MODELS，三处同源同步。
+ */
+export const AUTO_FAILOVER_MANUAL_ONLY_MODEL_IDS: readonly string[] = [
+  'xjyh-ds-flash',
+];
+
 /** 该模型是否为手选专用（见 AUTO_FAILOVER_MANUAL_ONLY_MODELS）—— auto 的一切
  * 自动选择（兜底候选、升档目标、direct 通道的 primary 兜底）都不得落到它身上。
  * 与 isAutoFailoverUnfitModel 同款形态：吃 ref 或裸 id，内部归一化。 */
@@ -278,6 +314,27 @@ export function isAutoFailoverManualOnlyModel(modelRef: string | undefined | nul
   const id = normalizeModelIdForFailover(modelRef ?? '');
   return id ? AUTO_FAILOVER_MANUAL_ONLY_MODELS.has(id) : false;
 }
+
+/**
+ * 手选专用模型的运行时元数据（服务端不下发，主进程静态供给）。字段口径对齐
+ * 服务端模型的「能跑」最低要求：openai 传输 + 支持工具调用 + agenticReady，
+ * 否则会被 evaluateServerModelRunGate 拦下（ServerModelRunGateReason 三连拒）。
+ */
+export const AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA: Record<string, ServerModelMetadata> = Object.fromEntries(
+  AUTO_FAILOVER_MANUAL_ONLY_MODEL_IDS.map(modelId => [modelId, {
+    modelId,
+    modelName: modelId,
+    provider: 'NextWork',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 128_000,
+    maxTokens: 8_192,
+  }]),
+);
 
 /**
  * 当前生效的候选链（2026-11-09 评分/队列动态化，用户拍板「模型队列不要再写死
@@ -512,6 +569,184 @@ export function resolveStrongTierModel(
     if (live) return live;
   }
   return chain[0] ?? '';
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Medium 轮按 category 维度路由到「主力模型池」（2026-11-11 海总拍板）
+//
+// **为什么需要**：修复 category 产出后，维度重排只作用于 `complex → strong` 这一
+// 条路；medium/simple 轮 `effectiveModel = currentModel`（agent 默认模型），根本
+// 不参与模型选择。实测：5 个真实任务里 4 个 medium 全跑默认 qwen3.7-max，只有
+// 唯一 complex 轮换了模型——「按类别动态选模型」在 medium 档完全缺失。
+//
+// **池子从哪来**：平台 `platform/modellist` 的 `group` 字段（产品 UI 的三档池）：
+//   group=3 顶级 / group=2 主力 / group=1 极速。
+// 这里用 group=2 的实时清单作 medium 池，再用 category 维度在池内重排选 head
+// （写作→擅长写作的模型、代码→擅长代码的模型），而不是固定取池首。
+//
+// **默认开**（海总拍板）：`COWORK_MEDIUM_ROUTE=0` 可整体回退到「medium 不换模型」。
+// （2026-11-16 自 model_router 移植。）
+// ─────────────────────────────────────────────────────────────────────────
+
+export const MEDIUM_ROUTE_ENV = 'COWORK_MEDIUM_ROUTE' as const;
+
+/** medium 路由开关：**默认开**，`'0'`/`'false'` 关闭（回退到 medium 不换模型）。 */
+export function isMediumRouteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[MEDIUM_ROUTE_ENV]?.trim().toLowerCase();
+  return raw !== '0' && raw !== 'false';
+}
+
+/**
+ * 平台 `group` 字段是否属于 medium 主力池：**主力(group=2) ∪ 极速(group=1)**。
+ *
+ * **为什么并上 group=1**（2026-11-11 扩充）：平台 group=2 只有 4 个模型，而
+ * glm-5.1 在 8/9 个评分维度都是池内最高——「按类别」实际退化成「恒选 glm-5.1」
+ * （实测 9/10 类如此）。极速档里有 `deepseek-v4-flash-0731` 这类
+ * reasoning 79.7 / knowledge 61.2 / math 80.0 的模型，纳入后
+ * reasoning/knowledge/math 三个维度才真正分化。
+ *
+ * **为什么排除 group=3**：顶级模型留给 complex 轮的 strong 链（升档语义），
+ * medium 轮升到顶级会与 complex 轮选出的模型重合，档位失去区分度。
+ *
+ * 抽成纯函数是为了让「哪些 group 进池」这条语义有测试锚定——它决定整个
+ * medium 路由的候选面，改错了只会静默退化（池里模型少几个，维度 head 全塌到
+ * 同一个模型），不会有任何报错。
+ */
+export function isMediumPoolGroup(group: unknown): boolean {
+  const normalized = String(group ?? '').trim();
+  return normalized === '2' || normalized === '1';
+}
+
+/**
+ * 在「主力模型池」内按维度重排后取 head。
+ *
+ * 与 `resolveStrongTierModel` 同构：先按维度重排，再在新链上做目录过滤
+ *（顺序不能反——反了「维度 head 被下架」就不会顺延到该维度第二名）。
+ * 池为空 → 返回 ''（调用方据此不换模型）。
+ */
+export function resolveMediumTierModel(
+  mediumPool: readonly string[],
+  availableModelIds?: ReadonlySet<string> | null,
+  dimension?: IntentDimension | null,
+): string {
+  if (!mediumPool.length) return '';
+  const chain = resolveDimensionOrderedChain(mediumPool, dimension);
+  if (availableModelIds && availableModelIds.size > 0) {
+    const live = chain.find(candidate => availableModelIds.has(candidate));
+    if (live) return live;
+  }
+  return chain[0] ?? '';
+}
+
+/**
+ * medium 换模型的方向闸 —— 防「越换越差」。
+ *
+ * **为什么不能照搬强档闸的「当前在 strong 链就不换」**：agent 默认模型
+ * （qwen3.7-max）本身就在 strong 链里，而 medium 轮的 currentModel 正是它——
+ * 按强链判断会把**所有 medium 轮都拦死**（实测测试当场暴露）。
+ *
+ * medium 轮的正确语义是「这一档该用主力池的模型」，所以判据只有池内位次：
+ *  1. 目标必须能在主力池里找到（`resolveMediumTierModel` 已做目录过滤）；
+ *  2. 当前模型已在主力池 → 只能换到**位次更靠前**的（同档择优，不降级）；
+ *  3. 当前模型不在主力池（agent 默认模型 / 极速模型 / 上轮强档升档模型）
+ *     → 允许切到池 head —— medium 轮本就该收敛到主力档。
+ *  4. 当前模型已被服务端下架 → 必须换掉（位次是历史排名，不能拿来拦）。
+ */
+export function isMediumRouteAllowed(
+  currentModel: string | null | undefined,
+  targetModel: string | null | undefined,
+  mediumPool: readonly string[],
+  dimension?: IntentDimension | null,
+  availableModelIds?: ReadonlySet<string> | null,
+): boolean {
+  const current = normalizeModelIdForFailover(currentModel ?? '');
+  const target = normalizeModelIdForFailover(targetModel ?? '');
+  if (!target || !mediumPool.length) return false;
+  if (!current) return true;
+  if (current === target) return false;
+  // 当前模型已被服务端下架 —— 必须换掉。
+  if (availableModelIds && availableModelIds.size > 0 && !availableModelIds.has(current)) {
+    return true;
+  }
+  const chain = resolveDimensionOrderedChain(mediumPool, dimension);
+  const currentIndex = chain.indexOf(current);
+  // 规则 3：当前不在主力池（默认 / 极速 / 强档 head）→ 允许切到池 head。
+  if (currentIndex < 0) return true;
+  const targetIndex = chain.indexOf(target);
+  if (targetIndex < 0) return false;
+  // 规则 2：同池内只能换到更靠前的位次。
+  return targetIndex < currentIndex;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Simple 轮收敛到「极速池 head」（2026-11-12 海总拍板）
+//
+// **为什么需要**：strong 轮有升档、medium 轮 2026-11-11 起有主力池收敛，simple 轮
+// （含打招呼 `rule=greeting` 腿）却是 `effectiveModel = currentModel` —— 不参与
+// 任何模型选择。实测（2026-11-12 测试机与 dev 双复现）：agent 默认模型是后端
+// 目录 isDefaultText=1 的 qwen3.7-max（group3 旗舰）时，最轻的寒暄请求跑在
+// 最贵的档上，比 medium 的收敛语义还倒挂。后端已确认默认模型就是
+// qwen3.7-max 且不会改，这个成本洞只能由 simple 档自己的收敛来补。
+//
+// **语义**：simple 轮该用「极速档」——取目录 group='1'（平台三档池的极速组）
+// 内综合分 head（含 available 过滤），不做维度重排（chitchat 等 simple 类的
+// category 映射到 'general' 维度，重排本来就是恒等返回）。与 medium 的分工：
+// medium 按任务类别在主力池内择优；simple 无类别可言，直接取极速池 head ——
+// 极速档本身就是「通用快」。
+//
+// **honest-error 契约**：group='1' 池空（平台没配极速组）/ 池内候选全部被
+// 服务端下架 → 返回 ''，调用方保持当前模型不换 —— 无中生有的 target 违背
+// 路由层一贯契约（与 medium 池空回退同款）。
+//
+// **默认开**：`COWORK_SIMPLE_ROUTE=0` 整体回退「simple 轮不换模型」，
+// 结构镜像 COWORK_MEDIUM_ROUTE。
+// （2026-11-16 自 model_router 19e0d866 移植。）
+// ─────────────────────────────────────────────────────────────────────────
+
+export const SIMPLE_ROUTE_ENV = 'COWORK_SIMPLE_ROUTE' as const;
+
+/** simple 收敛开关：**默认开**，`'0'`/`'false'` 关闭（回退 simple 轮不换模型）。 */
+export function isSimpleRouteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[SIMPLE_ROUTE_ENV]?.trim().toLowerCase();
+  return raw !== '0' && raw !== 'false';
+}
+
+/**
+ * Simple 轮的收敛目标：group='1'（极速池）内综合分 head。
+ *
+ * 构池与 getAutoFailoverCandidateChains 同一份数据源、同一套排除口径：
+ * 排除生图模型（modelType === 2）与手选专用模型
+ * （AUTO_FAILOVER_MANUAL_ONLY_MODELS）；池内按综合分 score 降序、同分保持
+ * 目录原序（与动态构链的 byScoreDesc 同款稳定排序）。available 过滤照
+ * resolveMediumTierModel 的 find 语义：head 被服务端下架 → 顺延池内下一个
+ * live 候选；全下架 → ''。
+ *
+ * 不走 resolveDimensionOrderedChain：simple 的 category 恒映射 'general'
+ * （重排恒等），显式按综合分排序既是最简实现，也让「极速 = 通用快」的语义
+ * 直接可读。
+ */
+export function resolveSimpleBaselineModel(
+  availableModelIds?: ReadonlySet<string> | null,
+): string {
+  const catalog = getModelRoutingCatalog();
+  if (!catalog || catalog.length === 0) return '';
+  type Ranked = { id: string; score: number; index: number };
+  const pool: Ranked[] = [];
+  catalog.forEach((entry, index) => {
+    const id = entry.modelId?.trim();
+    if (!id) return;
+    if (String(entry.group ?? '').trim() !== '1') return;
+    if (AUTO_FAILOVER_MANUAL_ONLY_MODELS.has(id)) return;
+    if (entry.modelType === 2) return;
+    pool.push({ id, score: typeof entry.score === 'number' ? entry.score : -1, index });
+  });
+  if (pool.length === 0) return '';
+  pool.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  if (availableModelIds && availableModelIds.size > 0) {
+    const live = pool.find(candidate => availableModelIds.has(candidate.id));
+    return live ? live.id : '';
+  }
+  return pool[0].id;
 }
 
 /**

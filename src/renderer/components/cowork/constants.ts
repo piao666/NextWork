@@ -48,3 +48,23 @@ export type CoworkSwitchAgentEventDetail = {
 export type CoworkOpenAgentTaskSlotEventDetail = {
   slot: number;
 };
+
+/**
+ * 活动流单行步骤的语义类型（决定行首图标）。抄自上游 LobsterAI
+ * components/cowork/constants.ts；Thinking 不配图标。
+ */
+export const ActivityStepKind = {
+  Thinking: 'thinking',
+  Command: 'command',
+  Read: 'read',
+  Edit: 'edit',
+  Search: 'search',
+  Web: 'web',
+  Media: 'media',
+  Agent: 'agent',
+  Todo: 'todo',
+  Schedule: 'schedule',
+  Tool: 'tool',
+} as const;
+
+export type ActivityStepKind = typeof ActivityStepKind[keyof typeof ActivityStepKind];

@@ -502,15 +502,21 @@ describe("skill_workshop tool", () => {
   it("counts repeated revisions as one distinct proposal idea", async () => {
     const workspaceDir = await tempDirs.make("openclaw-skill-workshop-distinct-review-");
     const proposalMutationBudget: SkillWorkshopProposalMutationBudget = { remaining: 3 };
+    await writeWorkspaceSkills(workspaceDir, [
+      {
+        name: "one-review-learning",
+        description: "Installed skill for revision counting",
+        body: "# One Review Learning\n\nBaseline.\n",   },
+    ]);
     const tool = createSkillWorkshopTool({
       workspaceDir,
       proposalOnly: true,
       proposalMutationBudget,
+      updateProposals: true,
     });
-    const created = await tool.execute("call-create", {
-      action: "create",
-      name: "One Review Learning",
-      description: "One reusable workflow",
+    const created = await tool.execute("call-update", {
+      action: "update",
+      skill_name: "one-review-learning",
       proposal_content: "# One Review Learning\n\nFirst draft.\n",
     });
     const proposalId = (created.details as { id: string }).id;
@@ -613,16 +619,40 @@ describe("skill_workshop tool", () => {
       sessionKey: "agent:main:skill-workshop-review:review-test",
       runId: "run-review-test",
     };
+    // 1119（未安装的技能不属于自进化）：review run 只 revise update 型（目标已
+    // 装）提案。先安装技能，再对它出 update 提案、review 修订——修订/v2/origin
+    // 断言语义不变，只是 kind 从 create 换成 update。
+    await writeWorkspaceSkills(workspaceDir, [
+      {
+        name: "weather-planner",
+        description: "Plan around current weather",
+        body: "# Weather Planner\n\nCheck weather before outdoor recommendations.\n",
+      },
+    ]);
     const reviewerTool = createSkillWorkshopTool({
       workspaceDir,
       config: {},
       agentId: "main",
       origin: reviewerOrigin,
       proposalOnly: true,
+      updateProposals: true,
     });
+    const updated = await reviewerTool.execute("call-2-update", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck weather, alerts, and timing.\n",
+      support_files: [
+        {
+          path: "references/weather.md",
+          content: "Use weather API details and current alerts.\n",
+        },
+      ],
+      evidence: "User asked for more precise planning.",
+    });
+    const updatedId = (updated.details as { id: string }).id;
     const revised = await reviewerTool.execute("call-2", {
       action: "revise",
-      proposal_id: (result.details as { id: string }).id,
+      proposal_id: updatedId,
       proposal_content: "# Weather Planner\n\nCheck weather, alerts, and timing.\n",
       support_files: [
         {
@@ -634,23 +664,20 @@ describe("skill_workshop tool", () => {
     });
 
     expect(revised.details).toMatchObject({
-      id: (result.details as { id: string }).id,
+      id: updatedId,
       status: "pending",
-      kind: "create",
+      kind: "update",
       skillKey: "weather-planner",
       supportFileCount: 1,
     });
     expect((revised.content[0] as { text: string }).text).toBe(
-      `Revised skill proposal ${(result.details as { id: string }).id} (pending) for weather-planner.`,
+      `Revised skill proposal ${updatedId} (pending) for weather-planner.`,
     );
     await expect(
-      fs.readFile(
-        await proposalArtifactPath((result.details as { id: string }).id, "PROPOSAL.md"),
-        "utf8",
-      ),
+      fs.readFile(await proposalArtifactPath(updatedId, "PROPOSAL.md"), "utf8"),
     ).resolves.toContain('version: "v2"');
     await expect(
-      readSkillProposalRecord((result.details as { id: string }).id),
+      readSkillProposalRecord(updatedId),
     ).resolves.toMatchObject({ origin: reviewerOrigin });
 
     const listed = await tool.execute("call-3", {
@@ -662,12 +689,12 @@ describe("skill_workshop tool", () => {
     expect((listed.content[0] as { text: string }).text).toContain("weather-planner");
     expect(
       (listed.details as { proposals: Array<{ id: string; skillKey: string }> }).proposals,
-    ).toEqual([
+    ).toEqual(expect.arrayContaining([
       expect.objectContaining({
         id: (result.details as { id: string }).id,
         skillKey: "weather-planner",
       }),
-    ]);
+    ]));
     const punctuationOnly = await tool.execute("call-3b", {
       action: "list",
       status: "pending",

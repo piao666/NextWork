@@ -16,6 +16,7 @@ import { SkinAssetSlot } from '../../../shared/skin/constants';
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
+import { isInsideInstallDirectory } from '../../utils/path';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
@@ -82,6 +83,7 @@ import { createDirectTypewriter } from './directTypewriter';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useHomePromptLayout } from './useHomePromptLayout';
+import WorkdirRestoreModal from './WorkdirRestoreModal';
 
 /**
  * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
@@ -227,6 +229,202 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
   const config = useSelector(selectCoworkConfig);
 
+  // ===== 工作目录丢失恢复（2026-11-19）=====
+  // 本地文件夹被改名/移动/删除后，历史会话 cwd 变成死路径。校验**纯异步、不碰发送
+  // 链路**：会话激活/状态回落时后台查一次，用户发消息时也顺手 fire-and-forget 查
+  // （不 await、不拦截，这轮消息照发——主进程 resolveTaskWorkingDirectory 仍有静默
+  // 回退兜底）。查到目录没了才弹恢复窗（选新目录 / 直接落默认目录）。
+  const [workdirRestore, setWorkdirRestore] = useState<{
+    sessionId: string;
+    agentId: string;
+    missingCwd: string;
+    defaultDirectory: string;
+  } | null>(null);
+  const workdirRestoreRef = useRef(false);
+  // 「已恢复」台账（session → 用户恢复完成时落库的 cwd）：只防「恢复落库后
+  // reducer 里 cwd 未跟上的窗口期」——那段窗口里 activate/send 两条触发腿拿到的
+  // 还是旧死路径，会再弹一次。⚠️ 只在 applyRestoredWorkdir 写入；「目录存在」
+  // 不记（2026-11-19 第五只 bug：存在也记账 → 之后才删的目录被当成已恢复吞掉，
+  // 弹窗永远不出现）。目录再次真实丢失时 cwd 对不上台账，弹窗照常恢复。
+  const resolvedWorkdirsRef = useRef<Map<string, string>>(new Map());
+  // 弹窗互斥：并发 verify 的 MISSING 只落一次弹窗（与上面的台账互补——台账管
+  // 「恢复后 redux 未跟上的窗口期」，这个管「两个查同时在飞」）。
+  const workdirRestoreModalOpenRef = useRef(false);
+  const showWorkdirToast = useCallback((messageKey: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:showToast', { detail: i18nService.t(messageKey) }),
+    );
+  }, []);
+
+  const verifySessionWorkingDirectory = useCallback(async (
+    sessionId: string,
+    sessionAgentId?: string,
+    sessionCwd?: string,
+    trigger?: string,
+  ) => {
+    const verify = window.electron?.cowork?.verifyWorkingDirectory;
+    if (!verify) {
+      // 旧 main 进程没有这个 IPC（Electron 主进程不热更）：明说，别静默吞。
+      console.warn('[CoworkView] verifyWorkingDirectory bridge is unavailable (old main process?).');
+      return;
+    }
+    console.log(
+      `[WorkdirVerify] trigger=${trigger ?? 'unknown'} session=${sessionId} sessionCwd=${sessionCwd ?? ''} resolvedLedger=${resolvedWorkdirsRef.current.get(sessionId) ?? '<none>'}`,
+    );
+    try {
+      const result = await verify(sessionId);
+      if (!result?.success) {
+        console.warn('[WorkdirVerify] verify IPC failed:', result);
+        return;
+      }
+      const currentCwd = sessionCwd?.trim() || result.cwd || '';
+      console.log(
+        `[WorkdirVerify] result session=${sessionId} exists=${result.exists} dbCwd=${result.cwd} currentCwd=${currentCwd}`,
+      );
+      if (result.exists !== false) {
+        // 目录在：什么都不用记。⚠️ 不能把「存在」写进 resolvedWorkdirsRef 台账
+        // （2026-11-19 实测第五只 bug）：台账本是防「恢复落库后 redux 未跟上」的
+        // 窗口期，但「存在也记账」会让**之后才删除**的目录被当成「已恢复过」吞掉
+        // ——用户删了 D:\test 再发消息，弹窗永远不出现。台账只在用户完成恢复时写。
+        return;
+      }
+      // 已按这个死路径恢复过（等 reducer 跟上的窗口期）：别再弹。
+      if (resolvedWorkdirsRef.current.get(sessionId) === currentCwd) {
+        console.log(`[WorkdirVerify] suppressed (already resolved for this cwd): ${currentCwd}`);
+        return;
+      }
+      // 切回会话的竞态（2026-11-19 实测第六只 bug：切走再切回又弹一次，明明恢复
+      // 已落库）：activate effect 抢在 loadSession 完成前用 redux 里残留的旧
+      // currentSession 触发校验——触发时快照的 sessionCwd 是死路径，但库里
+      // （verify 的 dbCwd，即触发那一刻主进程读到的最新值）可能已是恢复后的新目录。
+      // 触发快照过时 ≠ 目录真丢：以库值为准复核——dbCwd 与「已恢复台账」一致
+      // （用户恢复完成落过库）就不弹。
+      if (result.cwd && resolvedWorkdirsRef.current.get(sessionId) === result.cwd) {
+        console.log(`[WorkdirVerify] suppressed (dbCwd already restored): ${result.cwd}`);
+        return;
+      }
+      // 弹窗已在展示（2026-11-19 实测第三只 bug：打开会话的 activate 查与发消息的
+      // send 查并发，两个 exists=false 几乎同时回来各弹一次）。两个并发查只有
+      // 先到的那次能落弹窗；恢复完成关掉弹窗后，后续真实丢失仍会正常再弹。
+      if (workdirRestoreModalOpenRef.current) {
+        console.log(`[WorkdirVerify] suppressed (restore modal already open). dbCwd=${result.cwd}`);
+        return;
+      }
+      console.warn(`[WorkdirVerify] MISSING → showing restore modal. dbCwd=${result.cwd}`);
+      workdirRestoreModalOpenRef.current = true;
+      setWorkdirRestore({
+        sessionId,
+        agentId: sessionAgentId?.trim() || 'main',
+        missingCwd: result.cwd || currentCwd,
+        defaultDirectory: result.defaultDirectory || '',
+      });
+    } catch (error) {
+      // 校验腿失败不阻断任何东西。
+      console.warn('[CoworkView] working directory verify failed:', error);
+    }
+  }, []);
+
+  // 会话激活 / cwd 变化 / 在飞轮跑完回落时后台查一次（异步，与对话无关）。
+  useEffect(() => {
+    const sessionId = currentSession?.id;
+    const cwd = currentSession?.cwd?.trim() || '';
+    if (!sessionId || !cwd) return;
+    if (currentSession?.status === 'running') return;
+    void verifySessionWorkingDirectory(sessionId, currentSession?.agentId, cwd, 'session-activate');
+  }, [currentSession?.id, currentSession?.cwd, currentSession?.status, currentSession?.agentId, verifySessionWorkingDirectory]);
+
+  // 2026-11-20：切换会话时旧会话的恢复弹窗立即收掉。弹窗（2026-11-20 起只覆盖右侧
+  // 对话区、不锁侧边栏）指向的是它弹出的那个会话；用户切走说明先去干别的了，旧会话
+  // 的恢复诉求不该挡住新会话 —— 新会话激活腿会自己再校验，真丢了会对新会话再弹。
+  // 旧会话切回来时 redux cwd 仍是死路径，activate 腿照常再弹一次（d548f15eb 的台账
+  // 只吸收「已恢复落库」的窗口期，不吞未处理的丢失）。
+  useEffect(() => {
+    if (!workdirRestore) return;
+    if (currentSession?.id && workdirRestore.sessionId !== currentSession.id) {
+      console.log(
+        `[WorkdirVerify] session switched (${workdirRestore.sessionId} → ${currentSession.id}); dismissing restore modal.`,
+      );
+      workdirRestoreModalOpenRef.current = false;
+      setWorkdirRestore(null);
+    }
+  }, [currentSession?.id, workdirRestore]);
+
+  /**
+   * 把恢复后的目录落到库里并收尾（用户在弹窗里二选一之后）。
+   * ⚠️ restore 目标由调用方显式传入，不能从 state 读：handleRestoreChooseFolder
+   * 开系统选择器前会把 workdirRestore 清成 null（避免双层弹窗），选择器返回后
+   * state 里已经没有恢复目标——2026-11-19 实测第七只 bug：函数式 setState 读到
+   * null 直接 return，「选择文件夹」选完目录根本没落库，切回来又弹。
+   */
+  const applyRestoredWorkdir = useCallback(
+    (restore: { sessionId: string; agentId: string }, dir: string) => {
+      workdirRestoreModalOpenRef.current = false;
+      setWorkdirRestore(null);
+      // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
+      if (!dir.trim()) {
+        console.warn('[CoworkView] restore resolved without a directory; dismissing.');
+        return;
+      }
+      const normalizedDir = dir.trim();
+      void coworkService.updateSessionCwd(restore.sessionId, normalizedDir);
+      if (restore.agentId !== 'main') {
+        void agentService.updateAgent(restore.agentId, { workingDirectory: normalizedDir });
+      }
+      // 记入已解决台账：reducer 里 cwd 跟上来之前的窗口期，两条触发腿
+      // 拿到的还是旧死路径，别再弹第二次。
+      resolvedWorkdirsRef.current.set(restore.sessionId, normalizedDir);
+      console.log(
+        `[CoworkView] restored working directory for session ${restore.sessionId}: ${normalizedDir}`,
+      );
+      showWorkdirToast('coworkWorkdirRestoreApplied');
+    },
+    [showWorkdirToast],
+  );
+
+  const handleRestoreChooseFolder = useCallback(async () => {
+    const restore = workdirRestore;
+    if (!restore) return;
+    // 先关弹窗再开系统选择器，避免双层弹窗。restore 目标已捕获到局部变量，
+    // 后续落库不依赖 state。
+    workdirRestoreModalOpenRef.current = false;
+    setWorkdirRestore(null);
+    let pickedPath: string | null = null;
+    try {
+      const result = await window.electron?.dialog?.selectDirectory?.();
+      if (result?.success && result.path) pickedPath = result.path;
+    } catch (error) {
+      console.error('[CoworkView] failed to select a restore folder:', error);
+    }
+    if (pickedPath) {
+      // 选目录护栏（口径同 FolderSelectorPopover）：磁盘根目录 / 安装目录内不接受。
+      const isDriveRoot = window.electron?.platform === 'win32'
+        && /^[a-zA-Z]:[/\\]?$/.test(pickedPath.trim());
+      if (isDriveRoot) {
+        showWorkdirToast('folderDriveRootNotAllowed');
+        workdirRestoreModalOpenRef.current = true;
+        setWorkdirRestore(restore);
+        return;
+      }
+      try {
+        const installDirectory = await window.electron?.appInfo?.getInstallDirectory?.();
+        if (installDirectory && isInsideInstallDirectory(pickedPath, installDirectory)) {
+          showWorkdirToast('folderInsideInstallDirNotAllowed');
+          workdirRestoreModalOpenRef.current = true;
+          setWorkdirRestore(restore);
+          return;
+        }
+      } catch (error) {
+        // 取不到安装目录时不阻断，保存链路的主进程闸门仍会兜底。
+        console.error('[CoworkView] failed to resolve install directory:', error);
+      }
+      applyRestoredWorkdir(restore, pickedPath);
+      return;
+    }
+    // 选择器取消/失败 = 「否」：直接落默认目录（与需求口径一致，不挂起等用户）。
+    applyRestoredWorkdir(restore, restore.defaultDirectory);
+  }, [workdirRestore, applyRestoredWorkdir, showWorkdirToast]);
+
+
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -248,13 +446,78 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
-  // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
-  // 空时统一用全局默认目录(cowork_config.workingDirectory)兜底（数字员工同样兜底到默认 projects 目录）。
-  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空；而首页选中的目录会同时写回
-  // agent 的 workingDirectory（见 onWorkingDirectoryChange），所以"本次选中"被清掉后
-  // 回显的仍是用户上次选过的那一个，不会退回到更早的旧目录。
-  const currentAgentWorkingDirectory = currentAgent?.workingDirectory?.trim() || config.workingDirectory || '';
+  // 首页工作目录（2026-11-19 用户拍板方案 1 第二条：主 agent 新建对话永远用
+  // 全局默认目录）：
+  //  - 主 agent：一律 cowork_config.workingDirectory（~/NextWork/project），
+  //    **不再**带出库里 agents.working_directory 记住的上次选择（2026-10-09 的
+  //    「记住上次选择」设计在主 agent 上废止——用户实测「删了 test 之后新建对话
+  //    还是 test」观感混乱；数字员工保留该行为）。
+  //  - 数字员工：agent 配的默认文件夹，空时同样兜底全局默认目录。
+  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空。
+  const currentAgentWorkingDirectory = (
+    currentAgentId === 'main'
+      ? ''
+      : currentAgent?.workingDirectory?.trim()
+  ) || config.workingDirectory || '';
   const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
+
+  // ===== agent 默认目录失活兜底（2026-11-19）=====
+  // 数字员工的 working_directory 指向已删除/改名目录时，首页回显不再展示死路径。
+  // 主 agent 已不读库值（上面方案 1 第二条），此兜底天然只覆盖数字员工。
+  // 只读探测（statFile 桥），目录没了回显切到全局默认目录（cowork_config.workingDirectory
+  // 或空串=渲染层不再展示死路径），agent 库里的旧值不动——用户下次正常选目录时
+  // 自然覆盖。异步加载、不弹窗、不打扰任何流程。
+  // ⚠️ 只探测「库里带的旧默认目录」：homePickedFolder 有值（用户本轮刚选）时跳过——
+  // 刚选中的是用户意图，探测判死会把用户的选择当场弹回默认目录（2026-11-19 实测：
+  // 选了磁盘上还没有的 D:\test，updateAgent 写回后 effect 探测不存在 → 回显被吞）。
+  // 发送链路另有 resolveTaskWorkingDirectory 静默回退，不会发死路径。
+  const [agentDefaultDirUsable, setAgentDefaultDirUsable] = useState(true);
+  // 判死过的目录记账：updateAgent 落库后 redux 会立即带上新目录，effect 会对它
+  // 再探测一次——若选择器刚建的目录 mkdir 有竞态（或 statFile 短暂失败），刚选的
+  // 目录会被误判失活。一旦某个目录被判「死」，就不再对同一目录反复改判。
+  const probedDeadDirsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    let cancelled = false;
+    // 用户本轮刚手选的目录不探测：它优先于库值，探测它等于否定用户的选择。
+    if (homePickedFolder) {
+      setAgentDefaultDirUsable(true);
+      return;
+    }
+    const dirToProbe = currentAgentWorkingDirectory;
+    if (!dirToProbe) {
+      setAgentDefaultDirUsable(true);
+      return;
+    }
+    if (probedDeadDirsRef.current.has(dirToProbe)) {
+      // 已判死：保持失活态（回退全局默认目录），不再探测/改判。
+      setAgentDefaultDirUsable(false);
+      return;
+    }
+    void (async () => {
+      try {
+        const stat = await window.electron?.dialog?.statFile?.(dirToProbe);
+        if (cancelled) return;
+        setAgentDefaultDirUsable(Boolean(stat?.success && stat.isDirectory));
+        if (stat?.success && !stat.isDirectory) {
+          console.warn(`[CoworkView] agent default working directory is not a directory: ${dirToProbe}`);
+          probedDeadDirsRef.current.add(dirToProbe);
+        } else if (!stat?.success) {
+          console.warn(`[CoworkView] agent default working directory is unreachable: ${dirToProbe}`);
+          probedDeadDirsRef.current.add(dirToProbe);
+        }
+      } catch {
+        if (!cancelled) setAgentDefaultDirUsable(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentAgentWorkingDirectory, homePickedFolder]);
+  const homeWorkingDirectoryForDisplay = agentDefaultDirUsable
+    ? effectiveHomeWorkingDirectory
+    // 死路径不展示：回退全局默认目录（可能为空串=显示「未选择文件夹」，
+    // 比"回显一个不存在的 D:\test"更诚实）。
+    : (config.workingDirectory || '');
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
   const homeEmblemUrl = useSkinAsset(SkinAssetSlot.HomeEmblem);
   const [failedHomeEmblemUrl, setFailedHomeEmblemUrl] = useState<string | null>(null);
@@ -687,7 +950,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       directPendingRef.current = {
         tempSessionId: sessionId,
         title: tempSession.title,
-        cwd: tempSession.cwd || effectiveHomeWorkingDirectory,
+        cwd: tempSession.cwd || homeWorkingDirectoryForDisplay,
         agentId: opts.agentId || getSessionAgentId(currentAgentId, knownAgentIds),
         systemPrompt: opts.systemPrompt || '',
         text: [{ role: 'user', content: opts.prompt }],
@@ -992,7 +1255,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         ? await coworkService.createDirectSession({
             prompt,
             title: fallbackTitle,
-            cwd: effectiveHomeWorkingDirectory || undefined,
+            cwd: homeWorkingDirectoryForDisplay || undefined,
             systemPrompt: combinedSystemPrompt,
             agentId: startAgentId,
             modelOverride: sessionModelOverride || undefined,
@@ -1016,7 +1279,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         pinned: false,
         createdAt: now,
         updatedAt: now,
-        cwd: effectiveHomeWorkingDirectory,
+        cwd: homeWorkingDirectoryForDisplay,
         systemPrompt: '',
         modelOverride: sessionModelOverride,
         executionMode: config.executionMode || 'local',
@@ -1130,7 +1393,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const { session: startedSession, error: startError } = await coworkService.startSession({
         prompt,
         title: fallbackTitle,
-        cwd: effectiveHomeWorkingDirectory || undefined,
+        cwd: homeWorkingDirectoryForDisplay || undefined,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         skillPlacements,
@@ -1248,6 +1511,19 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     const targetSession = targetSessionId && targetSessionId !== currentSession.id
       ? { ...currentSession, id: targetSessionId }
       : currentSession;
+    // 工作目录丢失校验：fire-and-forget，不 await、不拦截 —— 这轮消息照发，
+    // 校验结果回来（目录没了）才弹恢复窗，修的是下一轮及以后的落盘路径。
+    if (!workdirRestoreRef.current) {
+      workdirRestoreRef.current = true;
+      void verifySessionWorkingDirectory(
+        targetSession.id,
+        targetSession.agentId,
+        targetSession.cwd?.trim() || '',
+        'continue-send',
+      ).finally(() => {
+        workdirRestoreRef.current = false;
+      });
+    }
     // Prevent duplicate submissions
     if (isContinuingRef.current) return false;
     if (openClawStatus?.phase === 'error') {
@@ -1865,6 +2141,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       ) : currentSession ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
+          {workdirRestore && (
+            <WorkdirRestoreModal
+              missingCwd={workdirRestore.missingCwd}
+              defaultDirectory={workdirRestore.defaultDirectory}
+              onChooseNewFolder={() => {
+                void handleRestoreChooseFolder();
+              }}
+              onUseDefault={() => {
+                applyRestoredWorkdir(workdirRestore, workdirRestore.defaultDirectory);
+              }}
+            />
+          )}
           <CoworkSessionDetail
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
@@ -1926,17 +2214,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   disabled={isEngineReady === false && openClawStatus?.phase === 'error'}
                   placeholder={i18nService.t('coworkPlaceholder')}
                   size="large"
-                  workingDirectory={effectiveHomeWorkingDirectory}
+                  // 死路径不回显：agent 默认目录失活时换成全局默认目录（见
+                  // homeWorkingDirectoryForDisplay 的注释）。
+                  workingDirectory={homeWorkingDirectoryForDisplay}
                   onWorkingDirectoryChange={async (dir: string) => {
                     console.warn('[CoworkView] onWorkingDirectoryChange', { dir, currentAgentId });
                     setHomePickedFolder(dir);
-                    // 首页选中的目录一律写回当前 agent 的 working_directory —— 主 agent
-                    // 与数字员工同一条路。只留在 homePickedFolder 里是不够的：发送消息时
-                    // handleStartSession 会清掉这个"本次选中"态（那里的注释写着"该文件夹已
-                    // 通过 onWorkingDirectoryChange 写回 agent"），于是下一个新对话回显库里
-                    // 的旧目录。而主 agent 的旧目录除此之外**没有任何 UI 能改**（设置面板里
-                    // 没有"默认工作目录"控件，见 AgentWorkingDirectoryField 只服务数字员工），
-                    // 用户就会看到"不管怎么选，新建对话还是原来那个文件夹"（2026-10-09 实测）。
+                    if (currentAgentId === 'main') {
+                      // 主 agent（2026-11-19 拍板）：选目录只对本次生效——首页回显
+                      // 永远从全局默认目录出发，不再把选择写回 agents.working_directory
+                      // 当默认（旧设计会造成「删了 test 新建对话还是 test」的困惑）。
+                      // 发送时本轮 cwd 由 homeWorkingDirectoryForDisplay 带上。
+                      return;
+                    }
+                    // 数字员工：首页选中的目录写回该 agent 的 working_directory——
+                    // 发送消息时 handleStartSession 会清掉"本次选中"态，写回后
+                    // 该员工的下一个新对话仍带出这个目录。
                     await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
                   }}
                   showFolderSelector={true}

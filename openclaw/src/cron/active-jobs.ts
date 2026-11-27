@@ -225,6 +225,41 @@ export function onCronJobInactive(
   marker.onInactive.add(callback);
 }
 
+/**
+ * Resolves true when the given cron job has no active in-process run, false on
+ * timeout. Wakes on the *exact* in-flight run's inactive notification, so a
+ * successor run that replaced the marker keeps the promise pending (the waiter
+ * loop re-enters and waits on the new run).
+ *
+ * 2026-11-19 产品需求（诊断包 ca63bbd6）：同一任务手动轮在飞时，通过对话修改
+ * 并再次执行该任务 → 排队等在飞轮结束后执行。这个等待不能轮询 job state
+ *（marker 是进程内存态），active-jobs 的 inactive 通知就是现成的精确唤醒点。
+ * 超时是兜底：在飞轮自身有墙钟超时上限，正常路径必然先唤醒。
+ */
+export function waitForCronJobInactive(jobId: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const marker = getCurrentCronActiveJobMarker(jobId);
+    if (!marker) {
+      resolve(true);
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeout);
+      // notifyCronJobInactive fires after the map slot may already hold a
+      // successor run (clear → re-mark race); recheck activity so the waiter
+      // loop keeps waiting on the new run instead of firing early.
+      resolve(!isCronJobActive(jobId));
+    };
+    const timeout = setTimeout(finish, Math.max(0, Math.floor(timeoutMs)));
+    onCronJobInactive(marker, finish);
+  });
+}
+
 export function isCronActiveJobMarkerCurrent(marker: CronActiveJobMarker | undefined) {
   if (!marker) {
     return true;

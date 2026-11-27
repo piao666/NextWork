@@ -195,6 +195,7 @@ export function extractMediaReferencesFromPrompt(
       // 计数，一个 PDF 仍只占一个标号），真正的逐页图片由 imageAttachments 负责送。
       dataUrl: getCoworkAttachmentImageDataUrls(item.attachment)[0],
       role: MEDIA_ROLE_BY_TYPE[item.mediaType],
+      ...(item.attachment.imageEdit ? { imageEdit: item.attachment.imageEdit } : {}),
     });
   }
 

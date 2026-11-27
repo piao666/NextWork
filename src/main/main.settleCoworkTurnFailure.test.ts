@@ -72,4 +72,40 @@ describe('cowork IPC turn-failure settle helper', () => {
     // 「settleCoworkTurnFailure = (」，不计数。
     expect(callCount).toBe(3);
   });
+
+  test('settle classifies the error and persists errorKey + localized copy (2026-11-17)', () => {
+    // 诊断包 870cb238（「生成一份关于保护环境的md」）：起跑段网关连接超时的
+    // system 消息此前只有英文原文 + isError —— 渲染侧 hasNamedCause 对它全假
+    // （无 errorKey、原文认不出），错误条（warning 组件）一次都不弹，用户看到
+    // 「发了消息没有任何返回」的空跑。用户拍板「要么成功，要么失败；失败显示
+    // warning 组件」：settle 现在落 errorKey（渲染侧 key 压过文案的第一判据）
+    // + 中文译文正文；原始错误文本保留在 metadata.error。三条断言都是
+    // load-bearing，去掉任何一条错误条都会重新哑掉。
+    expect(settleHelperSource).toContain('const settledErrorKey = classifyErrorKey(errorMessage);');
+    expect(settleHelperSource).toContain('...(settledErrorKey ? { errorKey: settledErrorKey } : {}),');
+    expect(settleHelperSource).toContain('const settledDisplayMessage = settledErrorKey ? t(settledErrorKey) : errorMessage;');
+  });
+
+  test('pre-engine connect timeout retries the current turn before settling (2026-11-17)', () => {
+    // 同一现场的另一半：网关慢启动窗口里起跑超时，不能直接判死会话（用户口径
+    // 「空跑实在不行，当前重试」）。三个 IPC catch 都先走
+    // retryPreEngineFailureOnce —— 判据只认 GatewayConnectTimeout（唯一实证
+    // 「网关稍后必然 ready、重试必解」的形态），每会话一次防循环，redrive 成功
+    // 则不落任何错误。缺任何一条接线，那个入口的超时都会跳过重试直接判死。
+    const retryHelperSource = (() => {
+      const start = mainSource.indexOf('const retryPreEngineFailureOnce = async (');
+      const end = mainSource.indexOf('/**\n * IPC 链路 runtime 调用');
+      if (start < 0) return '';
+      return mainSource.slice(start, end > start ? end : undefined);
+    })();
+    expect(retryHelperSource).not.toBe('');
+    // 判据收窄到这一个 key + 每会话一次的闸。
+    expect(retryHelperSource)
+      .toContain("classifyErrorKey(errorMessage) !== CoworkErrorI18nKey.GatewayConnectTimeout");
+    expect(retryHelperSource).toContain('preEngineRetryUsedSessionIds.has(sessionId)');
+    // 三个 catch 点全部接线。
+    const wiredCount = mainSource.split('retryPreEngineFailureOnce(').length - 1;
+    // 1 定义 + 3 调用点 = 4；定义处是「retryPreEngineFailureOnce = async (」不计数。
+    expect(wiredCount).toBe(3);
+  });
 });

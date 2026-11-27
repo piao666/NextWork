@@ -52,7 +52,7 @@ describe("gateway breaker SecretRef integration", () => {
   });
 
   it(
-    "preserves suppressed channel source for full reload projection",
+    "keeps suppressed channels in the startup snapshot while their refs degrade",
     async () => {
       await withEnvAsync(
         {
@@ -122,15 +122,33 @@ describe("gateway breaker SecretRef integration", () => {
             activateRuntimeSecrets,
           });
 
+          // Suppression must not remove channels from the runtime snapshot:
+          // missing channel credentials degrade that owner instead of failing
+          // startup, while the gateway auth token still resolves.
           expect(startup.cfg.gateway?.auth?.token).toBe("resolved-gateway-token");
-          expect(startup.cfg.channels).toBeUndefined();
+          expect(startup.cfg.channels).toEqual({
+            telegram: {
+              enabled: true,
+              botToken: { ...channelTokenRef },
+            },
+          });
           const activeStartup = getActiveSecretsRuntimeSnapshot();
           if (!activeStartup) {
             throw new Error("Expected an active startup secrets snapshot");
           }
           expect(activeStartup.sourceConfig.gateway?.auth?.token).toEqual(gatewayTokenRef);
           expect(activeStartup.sourceConfig.channels?.telegram?.botToken).toEqual(channelTokenRef);
-          expect(activeStartup.config.channels).toBeUndefined();
+          expect(activeStartup.config.channels).toEqual({
+            telegram: {
+              enabled: true,
+              botToken: { ...channelTokenRef },
+            },
+          });
+          expect(
+            activeStartup.degradedOwners?.some(
+              (owner) => owner.ownerId === "telegram:default",
+            ) ?? false,
+          ).toBe(true);
 
           process.env[CHANNEL_TOKEN_ENV] = "restored-channel-token";
           const reloaded = await activateRuntimeSecrets(activeStartup.sourceConfig, {

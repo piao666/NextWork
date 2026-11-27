@@ -10,6 +10,9 @@ import { AppSettingsIpc } from '../shared/appSettings/constants';
 import { AppUpdateIpc } from '../shared/appUpdate/constants';
 import { ArtifactPreviewIpc } from '../shared/artifactPreview/constants';
 import {
+  MarkdownFileIpc, type RelocateMarkdownFileRequest, type SaveMarkdownFileRequest,
+} from '../shared/artifactPreview/markdownEditing';
+import {
   AsrIpcChannel,
   type AsrTranscribeAudioRequest,
   type VolcAsrCancelRequest,
@@ -46,6 +49,7 @@ import {
   BrowserIpc,
   type BrowserRuntimeProfile,
 } from '../shared/browserWebAccess/constants';
+import { CanvasIpc } from '../shared/canvas/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import {
   CommandDispatcherIpcChannel,
@@ -143,7 +147,9 @@ import type {
   SkinListResponse,
 } from '../shared/skin/types';
 import { TianwenIpc } from '../shared/tianwen/constants';
+import { createImageEditingBridge } from './imageEditingPreload';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
+import { createOfficeBridges } from './office/officePreloadBridges';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 
@@ -229,6 +235,16 @@ contextBridge.exposeInMainWorld('electron', {
       expectedRevisionHash: string;
       reason?: string;
     }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.Reject, options),
+    rollback: (options: {
+      agentId?: string;
+      proposalId: string;
+      expectedRevisionHash: string;
+    }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.Rollback, options),
+    mergeMarket: (options: {
+      agentId?: string;
+      skillKey: string;
+      marketContent: string;
+    }) => ipcRenderer.invoke(SkillWorkshopIpcChannel.MergeMarket, options),
     evaluate: (options: { agentId?: string; proposalId: string; expectedRevisionHash?: string }) =>
       ipcRenderer.invoke(SkillWorkshopIpcChannel.Evaluate, options),
     requestRevision: (options: {
@@ -773,7 +789,7 @@ contextBridge.exposeInMainWorld('electron', {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       agentId?: string;
       modelOverride?: string;
@@ -794,7 +810,7 @@ contextBridge.exposeInMainWorld('electron', {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       mediaSelection?: { mode: string; modelId?: string; modelName?: string; imageModelId?: string; videoModelId?: string };
@@ -836,6 +852,9 @@ contextBridge.exposeInMainWorld('electron', {
     // 界面无任何提示，只有 caller 拿到一个 false。
     updateSessionCwd: (options: { sessionId: string; cwd: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.UpdateSessionCwd, options),
+    // 会话工作目录只读校验（恢复弹窗数据腿，详见 main.ts 该 handler 的注释）。
+    verifyWorkingDirectory: (sessionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.VerifySessionWorkingDirectory, sessionId),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -927,6 +946,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubagentList, { parentSessionId }),
     listSubagentSessionsByAgent: (options: { agentId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    listRunningSubagentParentSessionIds: () =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentRunningParents),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
     // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在 main.ts 的
@@ -976,21 +997,23 @@ contextBridge.exposeInMainWorld('electron', {
       includeDeleted?: boolean;
       limit?: number;
       offset?: number;
-    }) => ipcRenderer.invoke('cowork:memory:listEntries', input),
+    }) => ipcRenderer.invoke(CoworkIpcChannel.MemoryListEntries, input),
     createMemoryEntry: (input: { text: string; confidence?: number; isExplicit?: boolean }) =>
-      ipcRenderer.invoke('cowork:memory:createEntry', input),
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryCreateEntry, input),
     updateMemoryEntry: (input: {
+      revision: string;
+      entryRef: number;
       id: string;
       text?: string;
       confidence?: number;
       status?: 'created' | 'stale' | 'deleted';
       isExplicit?: boolean;
-    }) => ipcRenderer.invoke('cowork:memory:updateEntry', input),
-    deleteMemoryEntry: (input: { id: string }) =>
-      ipcRenderer.invoke('cowork:memory:deleteEntry', input),
-    getMemoryStats: () => ipcRenderer.invoke('cowork:memory:getStats'),
+    }) => ipcRenderer.invoke(CoworkIpcChannel.MemoryUpdateEntry, input),
+    deleteMemoryEntry: (input: { id: string; revision: string; entryRef: number }) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MemoryDeleteEntry, input),
+    getMemoryStats: () => ipcRenderer.invoke(CoworkIpcChannel.MemoryGetStats),
     readMemoryFileRaw: () => ipcRenderer.invoke(CoworkIpcChannel.MemoryReadRaw),
-    writeMemoryFileRaw: (input: { content: string }) =>
+    writeMemoryFileRaw: (input: { content: string; revision: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.MemoryWriteRaw, input),
     getDreamingStatus: () => ipcRenderer.invoke('cowork:dreaming:status'),
     getDreamDiary: () => ipcRenderer.invoke('cowork:dreaming:diary'),
@@ -1009,6 +1032,12 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('cowork:stream:message', handler);
       return () => ipcRenderer.removeListener('cowork:stream:message', handler);
     },
+    fetchCanvasDocumentHtml: (url: string) =>
+      ipcRenderer.invoke(CanvasIpc.FetchDocumentHtml, url),
+    hostCanvasDocument: (html: string) =>
+      ipcRenderer.invoke(CanvasIpc.HostDocument, html),
+    releaseCanvasDocument: (sessionId: string) =>
+      ipcRenderer.invoke(CanvasIpc.ReleaseDocument, sessionId),
     onStreamMessageUpdate: (
       callback: (data: {
         sessionId: string;
@@ -1360,6 +1389,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(LibraryIpc.GetLocalItems, input),
     getLocalDetail: (itemId: string) =>
       ipcRenderer.invoke(LibraryIpc.GetLocalDetail, itemId),
+    getSessionArtifactFiles: (sessionId: string) =>
+      ipcRenderer.invoke(LibraryIpc.GetSessionArtifactFiles, sessionId),
     recordCandidates: (candidates: LibraryArtifactCandidate[]) =>
       ipcRenderer.invoke(LibraryIpc.RecordCandidates, candidates),
     addLocalFiles: (filePaths: string[]) =>
@@ -1418,6 +1449,14 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   artifact: {
+    office: createOfficeBridges(ipcRenderer),
+    markdown: {
+      read: (filePath: string) => ipcRenderer.invoke(MarkdownFileIpc.Read, filePath),
+      save: (request: SaveMarkdownFileRequest) => ipcRenderer.invoke(MarkdownFileIpc.Save, request),
+      relocate: (request: RelocateMarkdownFileRequest) => ipcRenderer.invoke(MarkdownFileIpc.Relocate, request),
+      setHasUnsafeEdits: (hasUnsafeEdits: boolean) => ipcRenderer.send(MarkdownFileIpc.SetUnsafeEdits, hasUnsafeEdits),
+    },
+    imageEditing: createImageEditingBridge(ipcRenderer),
     watchFile: (filePath: string) => ipcRenderer.invoke('artifact:watchFile', filePath),
     unwatchFile: (filePath: string) => ipcRenderer.invoke('artifact:unwatchFile', filePath),
     onFileChanged: (callback: (data: { filePath: string }) => void) => {
@@ -1470,6 +1509,8 @@ contextBridge.exposeInMainWorld('electron', {
   appInfo: {
     getVersion: () => ipcRenderer.invoke('app:getVersion'),
     getSystemLocale: () => ipcRenderer.invoke('app:getSystemLocale'),
+    /** 程序安装目录(2026-11-13 工作目录护栏:渲染侧选目录时即时拦截用)。 */
+    getInstallDirectory: () => ipcRenderer.invoke('app:getInstallDirectory'),
     getKeyfromAttribution: () => ipcRenderer.invoke(AppIpcChannel.GetKeyfromAttribution),
     relaunch: () => ipcRenderer.invoke('app:relaunch'),
     openSystemNotificationSettings: () =>
@@ -1714,11 +1755,6 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = () => callback();
       ipcRenderer.on(ScheduledTaskIpc.Refresh, handler);
       return () => ipcRenderer.removeListener(ScheduledTaskIpc.Refresh, handler);
-    },
-    onModelAutoSwitched: (callback: (data: any) => void) => {
-      const handler = (_event: any, data: any) => callback(data);
-      ipcRenderer.on(ScheduledTaskIpc.ModelAutoSwitched, handler);
-      return () => ipcRenderer.removeListener(ScheduledTaskIpc.ModelAutoSwitched, handler);
     },
   },
   networkStatus: {

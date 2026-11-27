@@ -1,5 +1,6 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   dispatchCommittedSkillChangeBestEffort,
   hasCommittedSkillChangeHooks,
@@ -19,6 +20,7 @@ import { resolveAllowedSkillSymlinkTargetRealPaths } from "../loading/symlink-ta
 import { bumpSkillsSnapshotVersion } from "../runtime/refresh-state.js";
 import { resolveSkillWorkshopConfig } from "./config.js";
 import { readProposalFrontmatter, stripProposalFrontmatterForSkill } from "./frontmatter.js";
+import { appendRollbackChainEntry } from "./rollback-chain.js";
 import { isWorkshopOwnedSkillDir } from "./ownership.js";
 import { createSkillProposalEvent, dispatchSkillProposalChanged } from "./plugin-hooks.js";
 import { readSkillProposalTargetTreeSha256 } from "./proposal-bundle.js";
@@ -48,6 +50,8 @@ import {
   type SkillProposalStatus,
   type SkillProposalSupportFile,
 } from "./types.js";
+
+const log = createSubsystemLogger("skills/workshop");
 
 type SkillProposalApplyOutcome =
   | "apply_failed"
@@ -371,6 +375,24 @@ export async function applySkillProposalTransition(
         reason: "workshop",
         changedPath: record.target.skillFile,
       });
+      // 1118（自进化 S4 C1 收口）：apply 成功后追加多级回退链记录。链表是
+      // 「每提案一条、MAX(sequence)+1、同提案幂等」，失败只 warn 不让 apply
+      // 本身失败——回退链是可观测性/恢复设施，缺一条链记录不应回滚一次成功的
+      // 提案应用（用户已看到 apply 成功；回退失败时 rollbackSkillVersion 会按
+      // 「无快照/无链」跳过并给出 reason，不会半途破坏磁盘）。
+      try {
+        await appendRollbackChainEntry({
+          targetSkillFile: record.target.skillFile,
+          proposalId: record.id,
+          previousContent: mutation.skillFile.previousContent,
+          appliedAt: now,
+          store: storeOptions(input.env),
+        });
+      } catch (error) {
+        log.warn(
+          `append rollback chain entry failed for proposal ${record.id}: ${String(error)}`,
+        );
+      }
       return {
         result: { record: applied, targetSkillFile: record.target.skillFile },
         event: commit.event,

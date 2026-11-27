@@ -8,6 +8,7 @@ import { expect, test } from 'vitest';
 
 import MarkdownContent, {
   isInternalHref,
+  MARKDOWN_FULL_RENDER_LIMIT,
   safeUrlTransform,
   shouldUseLargeMarkdownPreview,
 } from './MarkdownContent';
@@ -143,6 +144,41 @@ test.each([
 test('large markdown preview threshold only applies to oversized content', () => {
   expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024))).toBe(false);
   expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);
+});
+
+test('markdown above the virtualize threshold renders in bounded chunks without truncation', () => {
+  // 2026-11-18 生产事故（会话 5c460627）后续：3.1MB md 靠分块虚拟化渲染，
+  // 视口外占位、滚到才渲染。SSR（renderToStaticMarkup，无 IntersectionObserver）
+  // 下退化为全渲染——10MB 文档内容完整不截断，这是「10MB 是底线」的产品承诺。
+  const content = Array.from({ length: 1200 }, (_, i) => `## 章节 ${i + 1}\n\n${'数据 '.repeat(40)}\n`).join('\n');
+  expect(content.length).toBeGreaterThan(96 * 1024);
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content,
+    enableLargePreview: false,
+  }));
+  expect(html).toContain('章节 1');
+  expect(html).toContain('章节 500');
+  expect(html).not.toMatch(/预览已截断|preview truncated/i);
+});
+
+test('markdown above the pathological hard limit is head-tail truncated', () => {
+  // 32MB 硬闸只拦「parse 本身都会死」的病态输入：头 128KB + 尾 32KB + 省略标记。
+  // marker 布局：头段（保留）、远处中段 marker（应丢弃）、尾部 marker（保留）。
+  const head = `# Head section\n\n${'a '.repeat(72 * 1024)}`;
+  const leadFiller = 'f'.repeat(72 * 1024);
+  const tail = `${'c '.repeat(8 * 1024)}\n\nTail marker tail-marker-end`;
+  const bulk = 'x'.repeat(
+    MARKDOWN_FULL_RENDER_LIMIT - head.length - leadFiller.length - tail.length - 'middle-marker-dropped'.length,
+  );
+  const content = `${head}\n\n${leadFiller}\n\nmiddle-marker-dropped\n\n${bulk}\n\n${tail}`;
+  expect(content.length).toBeGreaterThan(MARKDOWN_FULL_RENDER_LIMIT);
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  expect(html).toContain('Head section');
+  expect(html).toContain('tail-marker-end');
+  expect(html).not.toContain('middle-marker-dropped');
+  expect(html).toMatch(/已截断|truncated/);
 });
 
 test('oversized markdown defaults to a collapsed block that still renders the whole document', () => {

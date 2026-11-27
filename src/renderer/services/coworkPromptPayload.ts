@@ -4,14 +4,21 @@ import {
   getCoworkAttachmentImageDataUrls,
   validateCoworkImageAttachmentSize,
 } from '../../shared/cowork/imageAttachments';
+import {
+  formatPastedTextAttachmentBlocks,
+  isPastedTextAttachment,
+} from '../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import {
   computeMediaLabels,
   extractMediaReferencesFromPrompt,
 } from '../components/cowork/mediaMentionUtils';
 import type { MediaAttachmentRef } from '../types/mediaGeneration';
+import { imageEditUserPrompt } from './imageEditingPrompt';
+import { toWebpDataUrl } from './imageConversion';
 
 export interface CoworkPromptAttachment {
+  imageEdit?: import('../../shared/imageEditing/types').ImageEditRequest;
   path: string;
   name: string;
   isImage?: boolean;
@@ -19,6 +26,7 @@ export interface CoworkPromptAttachment {
   dataUrl?: string;
   /** 多页附件的逐页图片（PDF 专用）。语义与 DraftAttachment.dataUrls 一致。 */
   dataUrls?: string[];
+  pastedText?: string;
 }
 
 export interface PreparedCoworkPromptPayload {
@@ -57,8 +65,12 @@ interface PrepareCoworkPromptPayloadOptions {
   folderLabel: string;
 }
 
-const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 512;
-const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.78;
+// 落进 metadata 的是「渲染副本」，不是用户原图（原图在 localPath，永远是 png/jpg，
+// 这里不碰）。列表只按 32px 展示、点开时按 localPath 读原图，所以副本要小：
+// 2026-11-20 诊断包里 54 张图累计 5.3MB，就是「≤512KB 原图原样存」造成的。
+// 编码统一收口到全局 toWebpDataUrl（带缓存与并发去重）。
+const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 256;
+const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.72;
 
 const extractBase64FromDataUrl = (
   dataUrl: string,
@@ -68,31 +80,9 @@ const extractBase64FromDataUrl = (
   return { mimeType: match[1], base64Data: match[2] };
 };
 
-const createDefaultImagePreviewDataUrl = async (dataUrl: string): Promise<string> => {
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Failed to load image preview'));
-    image.src = dataUrl;
-  });
-
-  const scale = Math.min(
-    1,
-    IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION
-      / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1),
-  );
-  const width = Math.max(1, Math.round((img.naturalWidth || img.width || 1) * scale));
-  const height = Math.max(1, Math.round((img.naturalHeight || img.height || 1) * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Failed to create image preview canvas');
-  }
-  ctx.drawImage(img, 0, 0, width, height);
-  return canvas.toDataURL('image/jpeg', IMAGE_ATTACHMENT_PREVIEW_QUALITY);
-};
+const createDefaultImagePreviewDataUrl = (dataUrl: string): Promise<string> => (
+  toWebpDataUrl(dataUrl, IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION, IMAGE_ATTACHMENT_PREVIEW_QUALITY)
+);
 
 export async function prepareCoworkPromptPayload(
   options: PrepareCoworkPromptPayloadOptions,
@@ -147,25 +137,31 @@ export async function prepareCoworkPromptPayload(
 
       let previewMimeType: string | undefined;
       let previewBase64Data: string | undefined;
-      if (sizeValidation.sizeBytes > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES) {
-        try {
-          const preview = extractBase64FromDataUrl(await createPreview(imageDataUrl));
-          if (preview) {
-            previewMimeType = preview.mimeType;
-            previewBase64Data = preview.base64Data;
-          }
-        } catch {
-          // Report a structured failure below.
+      // 所有图片都生成渲染副本。原先只有 >512KB 才生成，≤512KB 的原图会整张
+      // base64 落进 metadata（2026-11-20 实测 54 张累计 5.3MB）。
+      try {
+        const preview = extractBase64FromDataUrl(await createPreview(imageDataUrl));
+        if (preview) {
+          previewMimeType = preview.mimeType;
+          previewBase64Data = preview.base64Data;
         }
-        if (!previewBase64Data) {
-          return {
-            success: false,
-            failure: {
-              code: CoworkPromptPayloadFailureCode.ImagePreviewFailed,
-              attachmentName: attachment.name,
-            },
-          };
-        }
+      } catch {
+        // 小图仍可由 buildCoworkImageAttachmentPreview 用原图兜底；大图按失败处理。
+      }
+      // toWebpDataUrl 转换失败会原样返回输入，这里识别出「没有变小」的大图，
+      // 避免把原图整张塞回 metadata。
+      const previewDidNotShrink = previewBase64Data === extracted.base64Data;
+      if (
+        !previewBase64Data
+        || (previewDidNotShrink && sizeValidation.sizeBytes > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES)
+      ) {
+        return {
+          success: false,
+          failure: {
+            code: CoworkPromptPayloadFailureCode.ImagePreviewFailed,
+            attachmentName: attachment.name,
+          },
+        };
       }
 
       imageAttachments.push({
@@ -184,14 +180,23 @@ export async function prepareCoworkPromptPayload(
   const attachmentLines = options.attachments
     .filter(attachment => (
       !attachment.path.startsWith('inline:')
+      && !attachment.imageEdit
+      && !isPastedTextAttachment(attachment)
       && !(attachment.isImage && imageAttachmentPathsWithPayload.has(attachment.path))
     ))
     .map(attachment => `${attachment.isDirectory ? options.folderLabel : options.fileLabel}: ${attachment.path}`)
     .join('\n');
-  const finalPrompt = options.basePrompt
-    ? (attachmentLines ? `${options.basePrompt}\n\n${attachmentLines}` : options.basePrompt)
+  const basePrompt = [options.basePrompt, ...formatPastedTextAttachmentBlocks(options.attachments)]
+    .filter(Boolean)
+    .join('\n\n');
+  let finalPrompt = basePrompt
+    ? (attachmentLines ? `${basePrompt}\n\n${attachmentLines}` : basePrompt)
     : attachmentLines;
   const mediaLabels = computeMediaLabels(options.attachments);
+  const editLines = mediaLabels
+    .filter(item => item.attachment.imageEdit)
+    .map(item => `@${item.label} ${imageEditUserPrompt(item.attachment.imageEdit!)}`);
+  if (editLines.length) finalPrompt = [finalPrompt, ...editLines].filter(Boolean).join('\n\n');
   const mediaReferences = extractMediaReferencesFromPrompt(finalPrompt, mediaLabels);
 
   return {

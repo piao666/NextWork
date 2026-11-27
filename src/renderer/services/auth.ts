@@ -37,6 +37,7 @@ import {
   clearServerModels,
   setServerModels,
 } from '../store/slices/modelSlice';
+import { MANUAL_ONLY_MODELS } from '../components/modelSelectorModels';
 import {
   getEnterpriseRoleDisplayLabel,
   pickPrimaryEnterpriseRole,
@@ -1326,8 +1327,13 @@ class AuthService {
       const models = mapAvailableServerModelsToModels(modelsResult.models ?? []);
 
       if (canEnterAppAfterModelSync(modelsResult)) {
-        store.dispatch(setServerModels(models));
-        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels`);
+        // 手选专用（自部署）模型并进 redux 清单（2026-11-16）：服务端目录不下发它们，
+        // 但「手选列表可见 + 选中后 ref 能解析」都依赖 availableModels 里有这一条 ——
+        // 缺了它，resolveOpenClawModelRef 解析不出 xjyh-ds-flash，胶囊回落 agent
+        // 默认（deepseek），显示与提交两层同时错位。列表渲染的可见性控制在
+        // ModelSelector（仅非 auto 显示），这里只保证数据在场。
+        store.dispatch(setServerModels([...models, ...MANUAL_ONLY_MODELS]));
+        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels (+${MANUAL_ONLY_MODELS.length} manual-only)`);
       } else {
         writeAuthRendererLog('warn', 'Model loading returned no usable models; login cannot continue');
         return false;

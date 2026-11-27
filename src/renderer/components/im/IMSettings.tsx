@@ -654,7 +654,7 @@ const IMSettings: React.FC = () => {
     try {
       await window.electron.shell.openExternal(apiKeyUrl);
     } catch {
-      alert('Failed to open browser. Please visit: ' + apiKeyUrl);
+      alert(i18nService.t('emailApiKeyPageOpenFailed'));
     }
   };
 

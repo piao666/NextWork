@@ -1,0 +1,278 @@
+/**
+ * Widget 出图委派（2026-11-20 用户要求）：讲解文字由用户选的模型写，**图本身**
+ * 固定交给 `deepseek-v4.1-flash-1017` 画；同一张图用户连续两次明确不满，改用
+ * `deepseek-v4-pro-0813`；固定模型被限流 / 下架 / 跑失败时回落到本轮原来的模型。
+ *
+ * 链路：主模型调 `show_widget` 时 `widget_code` 只写「绘图说明书」（见
+ * turnCapabilityPrompt 的 INLINE_WIDGET_BRIEF_PROMPT）→ 插件
+ * `nextwork-widget-renderer` 的 before_tool_call hook 把说明书回调给主进程 →
+ * 主进程按本模块挑模型生成 SVG/HTML → hook 改写 `widget_code` → `show_widget`
+ * 照常建文档出卡片。**整轮不换模型、不写库**：会话手选、档位路由、sessions.patch
+ * 一处都不碰。
+ *
+ * 本文件只放纯逻辑（说明书解析、不满计数、模型链、代码抽取），方便单测；网络调用
+ * 在 src/main/widgetRenderService.ts。
+ */
+
+export const WIDGET_RENDER_FLASH_MODEL = 'deepseek-v4.1-flash-1017';
+export const WIDGET_RENDER_PRO_MODEL = 'deepseek-v4-pro-0813';
+/** 同一张图连续几次明确不满后改用 pro。 */
+export const WIDGET_RENDER_PRO_THRESHOLD = 2;
+/** 平台模型的 provider 前缀（与 ProviderName.LobsteraiServer 同值）。 */
+export const WIDGET_RENDER_PROVIDER = 'lobsterai-server';
+
+/** 说明书头部的两行标记 —— 主模型提示词与解析器必须逐字同源。 */
+export const WidgetBriefMarker = {
+  Revision: '修改上一张图',
+  Dissatisfied: '用户明确不满',
+  /** 可选行：用户本轮明确要求的图数超过每轮上限时写「是」，本轮不再按上限拦截。 */
+  MoreWidgets: '用户要求多图',
+  /** 可选行：用户给了具体步骤或要求完整 / 详细流程时写「是」，判定上限从 3 放宽到 4。 */
+  DetailedFlow: '用户要求完整流程',
+} as const;
+
+export type ParsedWidgetInput =
+  | { kind: 'code' }
+  | { kind: 'brief'; revision: boolean; dissatisfied: boolean; moreWidgets: boolean; brief: string };
+
+const YES_PATTERN = /^(?:是|yes|true|y)$/i;
+
+const readMarker = (text: string, marker: string): boolean | null => {
+  const re = new RegExp(`^[\\s>*-]*${marker}\\s*[:：]\\s*([^\\s\\n]+)`, 'm');
+  const match = re.exec(text);
+  if (!match) return null;
+  return YES_PATTERN.test(match[1].replace(/[*`'"。，,.]/g, ''));
+};
+
+/**
+ * 主模型的 `widget_code` 已经是完整图形代码时原样放行（主模型没按说明书写 —— 不坏，
+ * 只是这张图不是 flash 画的）；否则当作说明书。
+ */
+export const looksLikeWidgetCode = (input: string): boolean => {
+  const text = input.trim();
+  if (!text.startsWith('<')) return false;
+  return /^<(?:svg|!doctype|html|div|section|main|style|canvas)\b/i.test(text)
+    || /<svg[\s>]/i.test(text.slice(0, 400));
+};
+
+export const parseWidgetInput = (input: string): ParsedWidgetInput => {
+  if (looksLikeWidgetCode(input)) return { kind: 'code' };
+  const brief = input.trim();
+  return {
+    kind: 'brief',
+    revision: readMarker(brief, WidgetBriefMarker.Revision) === true,
+    dissatisfied: readMarker(brief, WidgetBriefMarker.Dissatisfied) === true,
+    moreWidgets: readMarker(brief, WidgetBriefMarker.MoreWidgets) === true,
+    brief,
+  };
+};
+
+const normalizeQuotaTitle = (title: string | undefined): string => (title ?? '').trim().toLowerCase();
+
+type TurnWidgetQuota = {
+  userMessageId: string;
+  titles: Set<string>;
+  unlimited: boolean;
+};
+
+/**
+ * 每轮出图张数上限（2026-11-25 用户要求：每轮最多 4 张，用户明确要更多时以用户为准）。
+ *
+ * 只靠提示词管不住：此前提示词写着「一轮里可以也应该多次调用」，模型按概念逐节画，
+ * 一轮画 5–7 张。这里在出图委派入口按「会话 + 用户消息 id」计数：
+ *
+ * - 计的是**不同标题**的图：几何校验重驱、改图会用同一标题重画，不多占名额；
+ * - `修改上一张图: 是` 的调用不占名额、不拦（重画已有的图，标题偶尔会改）；
+ * - 本轮任一张说明书写了 `用户要求多图: 是`，本轮不再拦；
+ * - 拿不到用户消息 id 时不拦（宁可放过，不误拦正常出图）。
+ *
+ * 只保留每个会话当前这条用户消息的计数，新消息到来即重置。
+ */
+export class WidgetTurnQuota {
+  private readonly sessions = new Map<string, TurnWidgetQuota>();
+
+  constructor(private readonly limit: number) {}
+
+  /** 允许出图返回 true 并记下这张；超出上限返回 false（不记）。 */
+  admit(
+    sessionId: string,
+    userMessageId: string | null,
+    input: { title?: string; revision: boolean; moreWidgets: boolean },
+  ): boolean {
+    if (!userMessageId) return true;
+    let state = this.sessions.get(sessionId);
+    if (!state || state.userMessageId !== userMessageId) {
+      state = { userMessageId, titles: new Set(), unlimited: false };
+      this.sessions.set(sessionId, state);
+    }
+    if (input.moreWidgets) state.unlimited = true;
+    const key = normalizeQuotaTitle(input.title);
+    if (state.titles.has(key) || input.revision) return true;
+    if (!state.unlimited && state.titles.size >= this.limit) return false;
+    state.titles.add(key);
+    return true;
+  }
+
+  clear(sessionId?: string): void {
+    if (sessionId) this.sessions.delete(sessionId);
+    else this.sessions.clear();
+  }
+}
+
+/**
+ * 说明书里用户是不是明确要求调整颜色（加深 / 变浅 / 换色）。
+ *
+ * 2026-11-25 诊断包 79739252：「把 A、B 的柱子颜色改深一点」画出来后，出图后的程序统一改色
+ * （widgetChartColorFix）会把单序列柱改回 80% / 45% 的标准配色，用户要的加深被直接抹掉。
+ * 用户点名要的颜色优先于默认配色，命中时跳过程序改色。
+ *
+ * 只认「颜色词 + 调整动作」或明确的调色动词；「沿用上一版的深色配色」这类沿用描述不算。
+ */
+const COLOR_CHANGE_PATTERNS: RegExp[] = [
+  /(?:颜色|配色|色系|色调|填充色|柱色|主色)[^\n。；;，,]{0,12}?(?:改|换|调|加深|变深|深一|深些|深点|更深|浅一|浅些|浅点|更浅|变浅|亮一|暗一|太浅|太深|太淡)/,
+  /(?:加深|调深|变深|调浅|变浅|换色|改色|换个颜色|换种颜色)/,
+  /(?:换成|改成|改为|换为|用)[^\n。；;，,]{0,6}?(?:红|橙|黄|绿|青|蓝|紫|粉|灰|黑|棕)色/,
+];
+
+export const briefRequestsColorChange = (brief: string): boolean =>
+  COLOR_CHANGE_PATTERNS.some(pattern => pattern.test(brief));
+
+type SessionDissatisfaction = {
+  count: number;
+  /** 计过数的用户消息 id：一轮多张图 / 几何校验重驱不重复计数。 */
+  countedUserMessageId: string | null;
+};
+
+/**
+ * 按会话的「同一张图连续明确不满」计数（内存，重启清零可接受）。
+ *
+ * - 修改上一张图 + 明确不满 → +1（同一条用户消息只加一次）；
+ * - 修改上一张图但没表达不满（「把 B 也加进去」）→ 连续性断开，清零；
+ * - 画新图（不是修改上一张）→ 清零。
+ *
+ * 计数键是**用户消息 id**而不是 runId：一轮里按节画多张图会多次调 show_widget，
+ * 几何校验 / 裸 SVG 重驱也会起新 run，但都没有新的用户消息 —— 按 runId 计会把
+ * 一次不满数成好几次。
+ */
+export class WidgetDissatisfactionTracker {
+  private readonly sessions = new Map<string, SessionDissatisfaction>();
+
+  record(
+    sessionId: string,
+    userMessageId: string | null,
+    input: { revision: boolean; dissatisfied: boolean },
+  ): number {
+    const state = this.sessions.get(sessionId) ?? { count: 0, countedUserMessageId: null };
+    if (userMessageId && state.countedUserMessageId === userMessageId) {
+      // 同一条用户消息里的后续出图：沿用本轮已定的档位，不再改计数。
+      return state.count;
+    }
+    if (input.revision && input.dissatisfied) {
+      state.count += 1;
+    } else {
+      state.count = 0;
+    }
+    state.countedUserMessageId = userMessageId;
+    this.sessions.set(sessionId, state);
+    return state.count;
+  }
+
+  peek(sessionId: string): number {
+    return this.sessions.get(sessionId)?.count ?? 0;
+  }
+
+  clear(sessionId?: string): void {
+    if (sessionId) this.sessions.delete(sessionId);
+    else this.sessions.clear();
+  }
+}
+
+/** 裸 id 补 provider 前缀；已带前缀的原样返回。 */
+export const toWidgetRenderModelRef = (model: string): string => {
+  const trimmed = model.trim();
+  if (!trimmed) return '';
+  return trimmed.includes('/') ? trimmed : `${WIDGET_RENDER_PROVIDER}/${trimmed}`;
+};
+
+const modelIdOf = (ref: string): string => {
+  const index = ref.indexOf('/');
+  return (index >= 0 ? ref.slice(index + 1) : ref).trim().toLowerCase();
+};
+
+/**
+ * 本次出图依次尝试的模型：固定模型（flash，或连续不满 ≥2 时的 pro）→ 本轮原来
+ * 的模型（回落）。
+ *
+ * 原模型恰好就是固定模型时（用户自己选的就是 flash-1017，2026-11-20 实测），「回落
+ * 到原模型」等于重试同一个模型，固定模型一超时就没有后手。此时回落到另一个出图
+ * 模型（flash ↔ pro），保证链里始终有两个不同的模型。
+ */
+export const resolveWidgetRenderModelChain = (
+  dissatisfiedCount: number,
+  fallbackModel: string | null | undefined,
+): string[] => {
+  const usePro = dissatisfiedCount >= WIDGET_RENDER_PRO_THRESHOLD;
+  const primary = toWidgetRenderModelRef(usePro ? WIDGET_RENDER_PRO_MODEL : WIDGET_RENDER_FLASH_MODEL);
+  const alternate = toWidgetRenderModelRef(usePro ? WIDGET_RENDER_FLASH_MODEL : WIDGET_RENDER_PRO_MODEL);
+  const fallback = toWidgetRenderModelRef(fallbackModel ?? '');
+  const fallbackIsDistinct = fallback && modelIdOf(fallback) !== modelIdOf(primary);
+  return [primary, fallbackIsDistinct ? fallback : alternate];
+};
+
+/**
+ * 从出图模型的回复里抽出 widget 代码：优先代码围栏里的内容，其次正文里完整的
+ * `<svg>…</svg>` / HTML 文档。抽不到返回 null（视为本模型失败，换下一个）。
+ */
+export const extractWidgetCode = (reply: string): string | null => {
+  const text = reply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const fence = /```(?:svg|html|xml)?\s*\n([\s\S]*?)```/i.exec(text);
+  const candidate = (fence ? fence[1] : text).trim();
+  const svg = /<svg[\s>][\s\S]*<\/svg>/i.exec(candidate);
+  const html = /<(?:!doctype html|html)[\s\S]*<\/html>/i.exec(candidate);
+  if (html && (!svg || html.index <= svg.index)) return html[0].trim();
+  if (svg) {
+    // SVG 前面紧跟的 <style> 块（少数模型会这么写）一并保留。
+    const prefix = candidate.slice(0, svg.index);
+    const style = /<style[\s\S]*<\/style>\s*$/i.exec(prefix);
+    return `${style ? style[0] : ''}${svg[0]}`.trim();
+  }
+  if (looksLikeWidgetCode(candidate) && /<\/[a-z]+>\s*$/i.test(candidate)) return candidate;
+  return null;
+};
+
+/**
+ * 流程图说明书的判定数预算（2026-11-26 诊断包 fef1484c）。
+ *
+ * 常驻提示词规定常识流程「判定菱形 ≤ 3」、用户给了具体步骤 / 要求完整时 ≤ 4。现场用户只说了
+ * 「分别画登录流程图和退款流程图」，主模型照样写了 4 个判定的登录图：出图模型开思考三次都在
+ * 150 秒超时、关思考重画后连线全部连错。退款图 3 个判定，开思考 58 秒画对。预算只靠提示词守
+ * 不住，这里在出图前数一遍。
+ *
+ * 判定按「问句 → 是/否」数（说明书骨架的固定写法：`格式正确？→ 是/否`），同一个问句只算一次。
+ * 只查流程图 / 泳道图；数不出判定时不拦。说明书写了 `用户要求完整流程: 是` 时上限放宽到 4。
+ */
+export const MAX_FLOW_DECISIONS = 3;
+export const MAX_DETAILED_FLOW_DECISIONS = 4;
+
+const FLOW_BRIEF_RE = /流程图|泳道|flowchart/i;
+const DECISION_QUESTION_RE = /([^\s→\-·•:：、，,（）()]{1,20}[？?])\s*(?:→|->)\s*(?:是|否|Y|N)\s*[/／|]\s*(?:是|否|Y|N)/gi;
+
+export const countBriefFlowDecisions = (brief: string): number => {
+  const questions = new Set<string>();
+  for (const match of brief.matchAll(DECISION_QUESTION_RE)) questions.add(match[1].replace(/[？?]$/, ''));
+  return questions.size;
+};
+
+/** 超预算时返回给主模型的退回理由；不超或不是流程图返回 null。 */
+export const checkFlowBriefBudget = (title: string | undefined, brief: string): string | null => {
+  if (!FLOW_BRIEF_RE.test(`${title ?? ''}\n${brief}`)) return null;
+  const detailed = readMarker(brief, WidgetBriefMarker.DetailedFlow) === true;
+  const limit = detailed ? MAX_DETAILED_FLOW_DECISIONS : MAX_FLOW_DECISIONS;
+  const decisions = countBriefFlowDecisions(brief);
+  if (decisions <= limit) return null;
+  return `这张流程图的说明书写了 ${decisions} 个判定，超过上限 ${limit} 个`
+    + `（常识流程 ≤ ${MAX_FLOW_DECISIONS} 个；用户给了具体步骤或要求完整流程时 ≤ ${MAX_DETAILED_FLOW_DECISIONS} 个，`
+    + `说明书加一行 \`${WidgetBriefMarker.DetailedFlow}: 是\`）。判定太多时出图模型推不完连线，画出来的「是 / 否」会挂错。`
+    + '请精简后重新调用 show_widget：只保留主干上最关键的判定，次要分支写进讲解正文；确实都需要时按阶段拆成两张图。'
+    + '这次退回不是用户反馈，不要向用户提起。';
+};

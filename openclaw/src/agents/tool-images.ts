@@ -53,6 +53,31 @@ function isImageBlock(block: unknown): block is ImageContentBlock {
   return typeof block.data === "string" && typeof block.mimeType === "string";
 }
 
+/**
+ * Media blocks added by the gateway for display only (managed outgoing media)
+ * carry a reference — `url` / `openUrl` / `artifactId` — and deliberately no
+ * inline `data`, because the bytes live on disk and are served over HTTP.
+ *
+ * They must NOT be treated as corrupt images here: replacing them with a text
+ * placeholder put `[session:history] omitted image payload: ...` into the
+ * persisted assistant reply, and the model then copied that line into later
+ * answers (diagnostics 65654105, 2026-11-21). Upstream transports drop these
+ * blocks themselves when they lack inline bytes, so keeping them is safe.
+ */
+function isMediaReferenceBlock(block: unknown): boolean {
+  if (!isImageTypeBlock(block)) {
+    return false;
+  }
+  const rec = block as Record<string, unknown>;
+  if (typeof rec.data === "string" && rec.data.trim().length > 0) {
+    return false;
+  }
+  return ["url", "openUrl", "artifactId"].some((key) => {
+    const value = rec[key];
+    return typeof value === "string" && value.trim().length > 0;
+  });
+}
+
 function isTextBlock(block: unknown): block is TextContentBlock {
   if (!block || typeof block !== "object") {
     return false;
@@ -323,6 +348,11 @@ export async function sanitizeContentBlocksImages(
   const out: ToolContentBlock[] = [];
   for (const block of blocks) {
     if (!isImageBlock(block)) {
+      if (isMediaReferenceBlock(block)) {
+        // Display-only reference block: no inline bytes by design. Keep it as-is.
+        out.push(block);
+        continue;
+      }
       if (isImageTypeBlock(block)) {
         out.push({
           type: "text",

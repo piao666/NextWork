@@ -119,3 +119,109 @@ describe("recurring job does not re-run a slot it already consumed", () => {
     ).toBe(true);
   });
 });
+
+// Regression: an ok run that started before its natural slot and was still
+// executing when the slot came due has consumed that occurrence.
+//
+// Live incident 2026-11-13 (job cdfeca07, "销售业绩表每周自动同步（周五17:30）"):
+// a startup catch-up started the Friday 17:30 run at 17:28:02; the 29.4-minute
+// ok run ended at 17:57:29 with nextRunAtMs left on the (now past-due) 17:30
+// slot. The slot-consumed check keyed on the run *start* timestamp only, so
+// 17:28 < 17:30 read as "unconsumed" and the timer re-fired the job three
+// seconds after the run ended — the user saw the same task run back to back.
+describe("a run that spans its natural slot consumed that slot", () => {
+  // Job shape from the incident: Friday 17:30 schedule, run started 17:28,
+  // lasted 29.4 minutes, nextRunAtMs still parked on the 17:30 slot.
+  const spannedOkJob = (now: number) => {
+    const slot = now - 2 * 60_000; // 17:30, now is "17:59"
+    const runStart = slot - 2 * 60_000; // 17:28
+    return createCronJob(now, {
+      state: {
+        nextRunAtMs: slot,
+        lastRunAtMs: runStart,
+        lastDurationMs: 29 * 60_000 + 24_000, // 17:28 -> 17:57
+        lastRunStatus: "ok",
+      },
+    });
+  };
+
+  it("does not re-fire a past-due slot covered by the last ok run's window", () => {
+    const now = Date.now();
+    expect(plainTimerTick(spannedOkJob(now), now)).toBe(false);
+  });
+
+  it("does not re-fire the covered slot from the restart catch-up path either", () => {
+    const now = Date.now();
+    const job = spannedOkJob(now);
+    expect(
+      isRunnableJob({
+        state: createMockCronStateForJobs({ jobs: [job], nowMs: now }),
+        job,
+        nowMs: now,
+        allowCronMissedRunByLastRun: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("still re-fires the slot when the failed run's window covered it", () => {
+    const now = Date.now();
+    const slot = now - 2 * 60_000;
+    const job = createCronJob(now, {
+      state: {
+        nextRunAtMs: slot,
+        lastRunAtMs: slot - 2 * 60_000,
+        lastDurationMs: 29 * 60_000,
+        lastRunStatus: "error",
+        consecutiveErrors: 1,
+      },
+    });
+
+    // A failed run never consumes its slot, even when its execution window
+    // covered the slot: the occurrence was not successfully served.
+    expect(plainTimerTick(job, now)).toBe(true);
+  });
+
+  it("treats a skipped run's window as consuming the covered slot", () => {
+    const now = Date.now();
+    const job = createCronJob(now, {
+      state: {
+        nextRunAtMs: now - 2 * 60_000,
+        lastRunAtMs: now - 4 * 60_000,
+        lastDurationMs: 29 * 60_000,
+        lastRunStatus: "skipped",
+      },
+    });
+
+    expect(plainTimerTick(job, now)).toBe(false);
+  });
+
+  it("falls back to the run-start comparison when duration is unrecorded", () => {
+    const now = Date.now();
+    // Legacy state without lastDurationMs: no window is known, so the strict
+    // run-start comparison applies and the slot stays unconsumed.
+    const job = createCronJob(now, {
+      state: {
+        nextRunAtMs: now - 2 * 60_000,
+        lastRunAtMs: now - 4 * 60_000,
+        lastRunStatus: "ok",
+      },
+    });
+
+    expect(plainTimerTick(job, now)).toBe(true);
+  });
+
+  it("still replays a slot that fell after the last run ended", () => {
+    const now = Date.now();
+    // The slot came due after the run finished: a genuinely missed occurrence.
+    const job = createCronJob(now, {
+      state: {
+        nextRunAtMs: now - 60_000,
+        lastRunAtMs: now - 30 * 60_000,
+        lastDurationMs: 5 * 60_000,
+        lastRunStatus: "ok",
+      },
+    });
+
+    expect(plainTimerTick(job, now)).toBe(true);
+  });
+});

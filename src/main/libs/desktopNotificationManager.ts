@@ -161,6 +161,19 @@ export class DesktopNotificationManager {
     this.updateAttentionState();
   }
 
+  /**
+   * 会话从 completed 回摆 running（例如 2026-11-13 的 cron 空产出同模型补跑：
+   * 第一轮空终局先 emit('complete') 记了 pending 并弹了「已完成」通知，紧接着
+   * 补跑受理把会话置回 running）——那条完成通知已经不成立，按会话撤掉，
+   * 别让用户点开一个「已完成」的会话却对着空白正文等 16 秒。
+   * 与 markSessionViewed 的区别：那个是用户主动来看（结果确实完成了）；
+   * 这个是会话自己又活了（旧完成事实被后续运行取代）。
+   */
+  handleSessionResumed(sessionId: string): void {
+    if (!this.pendingCompletions.has(sessionId)) return;
+    this.markSessionViewed(sessionId);
+  }
+
   handleSessionDeleted(sessionId: string): void {
     this.closeWaitingNotificationsForSession(sessionId, 'session deleted');
     if (!this.pendingCompletions.delete(sessionId)) return;

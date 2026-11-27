@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { app, BrowserWindow, session } from 'electron';
+import { app, BrowserWindow, session, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
@@ -9,9 +9,11 @@ import {
   APP_UPDATE_CHECK_HTTP_ERROR,
   APP_UPDATE_DOWNLOAD_CANCELLED_ERROR,
   APP_UPDATE_DOWNLOAD_FAILED_ERROR,
+  APP_UPDATE_DOWNLOAD_FILE_ERROR,
   APP_UPDATE_FILE_INVALID_ERROR,
   APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
   APP_UPDATE_INSTALL_FAILED_ERROR,
+  APP_UPDATE_INSTALL_FILE_ERROR,
   APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_MARKER_DETAIL_SEPARATOR,
@@ -48,6 +50,7 @@ import {
   getUpdateCheckUrl,
 } from './endpoints';
 import { getKeyfromAttribution } from './keyfromAttribution';
+import { writeProfileHandoffMarker } from './updateProfilePrefCarryover';
 
 type ChangeLogLang = {
   title?: string;
@@ -78,6 +81,33 @@ type UpdateApiResponse = {
 type StoredAuthTokens = {
   accessToken?: string;
 };
+
+/**
+ * Node.js 文件系统错误都带一个稳定的字符串 code（EACCES / EPERM / ENOSPC /
+ * ENOENT / EBUSY …）。code 与系统语言无关，而 message 是英文或本地化的系统
+ * 文案，所以跨 IPC 只带 code，由渲染层翻成中文。
+ */
+function readNodeFsErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code) ? code : null;
+}
+
+/**
+ * 把更新流程里的失败归一成渲染层能翻译的消息。只做一件事：把 Node 文件
+ * 系统错误折成 `<marker>: <code>`——这类错误的 message 是英文系统文案
+ * （如 "EACCES: permission denied, open '…'"），渲染层无从识别，只有与系统
+ * 语言无关的 code 能稳定归类。其余错误原样透出：「兜底成中文通用句」统一
+ * 由渲染层 formatAppUpdateError 末尾处理，那里才有完整的已知文案表，
+ * 主进程不在这里抢折，否则会埋掉渲染层能精确翻译的系统文案。
+ */
+function normalizeAppUpdateErrorMessage(error: unknown, fileMarker: string): string {
+  const fsCode = readNodeFsErrorCode(error);
+  if (fsCode) {
+    return `${fileMarker}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${fsCode}`;
+  }
+  return error instanceof Error ? error.message : '';
+}
 
 function formatUpdateUrlForLog(rawUrl: string): string {
   if (process.platform !== 'win32') {
@@ -514,6 +544,12 @@ export class AppUpdateCoordinator {
       });
     }
 
+    // [PrefCarry] 1120：跨 profile 更新的外观偏好携带。安装器启动前在当前
+    // userData 落 handoff 标记（记录来源 profile）。新版本若换了 profile
+    // （如 dev → test 渠道包），启动时凭它从旧库携带 theme/language/字号；
+    // 同 profile 更新则启动时直接清掉。best-effort，失败不阻塞安装。
+    writeProfileHandoffMarker(app.getPath('userData'), APP_PROFILE);
+
     try {
       await installUpdate(filePath, {
         expectedVersion: readyInfo?.latestVersion,
@@ -522,7 +558,8 @@ export class AppUpdateCoordinator {
       return { success: true, state: this.getState() };
     } catch (error) {
       console.error('[AppUpdate] install failed:', error);
-      const message = error instanceof Error ? error.message : APP_UPDATE_INSTALL_FAILED_ERROR;
+      const message = normalizeAppUpdateErrorMessage(error, APP_UPDATE_INSTALL_FILE_ERROR)
+        || APP_UPDATE_INSTALL_FAILED_ERROR;
 
       // The verified installer usually survives a failed launch (e.g. the user
       // dismissed the UAC prompt on Windows), so return to Ready and let the
@@ -709,7 +746,8 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
-        errorMessage: error instanceof Error ? error.message : APP_UPDATE_DOWNLOAD_FAILED_ERROR,
+        errorMessage: normalizeAppUpdateErrorMessage(error, APP_UPDATE_DOWNLOAD_FILE_ERROR)
+          || APP_UPDATE_DOWNLOAD_FAILED_ERROR,
       });
     }
   }
@@ -988,6 +1026,30 @@ export class AppUpdateCoordinator {
       await fs.promises.unlink(filePath);
     } catch {
       // Best effort cleanup only.
+    }
+  }
+
+  /**
+   * Hand an ineffective-update installer to Finder as the user's manual exit.
+   *
+   * 2026-11-20 macOS field case: two failed automatic attempts left the user
+   * with nothing — no error surfacing, a 613MB re-download, and another
+   * failure. The resolution was a colleague copying the app bundle by hand.
+   * When the retry budget is spent the cached installer is still intact
+   * (hash/fingerprint verified), so open it in Finder: on macOS the DMG
+   * mounts and the user drags the app into /Applications; on Windows the
+   * NSIS wizard runs interactively. Best effort — a failure here only logs,
+   * the Error state (update-install-no-effect) is already informing the user.
+   */
+  private async openIneffectiveUpdateForManualInstall(filePath: string): Promise<void> {
+    try {
+      const openError = await shell.openPath(filePath);
+      if (openError) {
+        console.warn(`[AppUpdate] failed to open ineffective-update installer: ${openError}`);
+        shell.showItemInFolder(filePath);
+      }
+    } catch (error) {
+      console.warn('[AppUpdate] failed to reveal ineffective-update installer:', error);
     }
   }
 
@@ -1341,8 +1403,13 @@ export class AppUpdateCoordinator {
             `[AppUpdate] install attempts never changed the running version, declaring the cached update ineffective: source=${source}, storedVersion=${storedReadyFile.version}, currentVersion=${currentVersion}, attempts=${attemptCount}`,
           );
           this.clearStoredReadyFile(source);
-          void this.cleanupReadyFile(storedReadyFile.filePath);
-          void this.pruneCachedInstallerFiles(source);
+          // 2026-11-20 mac 更新事故的补课：判定「更新无效」时不再删掉已下载的
+          // 安装包（613MB 重下只是浪费——文件本身是完好的，hash/指纹校验都过）。
+          // 只清状态记录；包留在缓存里。无效判定的 Error 状态会引导用户走手动
+          // 安装（openIneffectiveUpdateForManualInstall 已把它交给 Finder），
+          // 下一次 resolveMatchingReadyFile 发现版本匹配且文件完好时可复用。
+          // 缓存目录仍有 pruneCachedInstallerFiles 兜底清旧文件，不会无限堆积。
+          const manualInstallAvailable = this.isExpectedReadyInstallerPath(storedReadyFile.filePath);
           this.setState({
             status: AppUpdateStatus.Error,
             source,
@@ -1352,6 +1419,15 @@ export class AppUpdateCoordinator {
             readyFileHash: null,
             errorMessage: APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
           });
+          if (manualInstallAvailable) {
+            // 自动安装连败两次说明这条链路在这台机器上不可用（mac：孤儿 helper
+            // 被 SIGKILL；win：UAC/占用/杀软拦截）。用户此时唯一的出路是手动
+            // 安装——直接把已下载的包交给 Finder，拖一下就完成。这次事故现场
+            // 最终是同事手工换包解决的，产品应该自己做这件事。
+            void this.openIneffectiveUpdateForManualInstall(storedReadyFile.filePath);
+          } else {
+            void this.cleanupReadyFile(storedReadyFile.filePath);
+          }
           continue;
         }
         console.log(

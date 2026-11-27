@@ -237,3 +237,39 @@ describe("workshop gates for encrypted skills", () => {
     expect(listed.proposals.some((entry) => entry.id === proposal.record.id)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 1119（加密分支合并对齐）：自进化 S1-S5 与加密技能的边界。
+// 加密分支的工坊三道闸（G1/G2/G3）在分叉点之前，不知道 1118 的自进化新链路；
+// 这里锁 S3 候选枚举的显式排除闸（与三道闸同一判据 isEncryptedSkillFileSync）。
+// S1/S4/S5 的排除闸分别是 runner 内 skip、rollback skipped、网关 error，
+// 由各文件自有测试覆盖；此处只锁共享的枚举层。
+// ---------------------------------------------------------------------------
+describe("self-evolution encrypted skill exclusion (1119 合并对齐)", () => {
+  it("S3 候选枚举剔除加密技能（listTrackedSkillFiles）", async () => {
+    const workspaceDir = await makeWorkspace();
+    const plainFile = path.join(workspaceDir, "skills", "plain-skill", "SKILL.md");
+    const encFile = path.join(workspaceDir, "skills", "enc-skill", "SKILL.md");
+    await fs.mkdir(path.dirname(plainFile), { recursive: true });
+    await fs.mkdir(path.dirname(encFile), { recursive: true });
+    await fs.writeFile(plainFile, '---\nname: plain-skill\ndescription: d\n---\nbody', 'utf8');
+    // 伪密文：判据只认前 6 字节 OCENC1 magic（isEncryptedSkillFileSync 的嗅探）。
+    await fs.writeFile(encFile, Buffer.concat([SEAL_MAGIC, Buffer.from("ciphertext")]));
+
+    const database = openOpenClawStateDatabase({ env: testEnv });
+    for (const file of [plainFile, encFile]) {
+      database.db
+        .prepare(
+          `INSERT INTO skill_usage_sessions (
+            skill_file, session_id, first_used_at_ms, last_used_at_ms, agent_id, use_count
+          ) VALUES (?, ?, 1, 1, 'main', 1)`,
+        )
+        .run(file, `s-${path.basename(path.dirname(file))}`);
+    }
+
+    const { listTrackedSkillFiles } = await import("./curator.js");
+    const files = listTrackedSkillFiles({ env: testEnv });
+    expect(files).toContain(plainFile);
+    expect(files).not.toContain(encFile);
+  });
+});

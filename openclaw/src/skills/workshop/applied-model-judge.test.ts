@@ -1,0 +1,313 @@
+import { describe, expect, it } from "vitest";
+import {
+  APPLIED_JUDGE_MAX_SKILL_CHARS,
+  APPLIED_JUDGE_OUTPUT_TOOL_CHARS,
+  appliedVerdictToStatus,
+  buildAppliedJudgePrompt,
+  extractToolCalls,
+  parseAppliedVerdicts,
+  renderToolSteps,
+  resolveSkillReadAnchorOrdinal,
+  sliceToolStepsAfterAnchor,
+  summarizeToolArguments,
+  type AppliedJudgeSkill,
+  type AppliedJudgeToolStep,
+} from "./applied-model-judge.js";
+
+describe("extractToolCalls", () => {
+  it("按出现顺序抽取 toolCall 块，跳过对话文本与 thinking", () => {
+    const calls = extractToolCalls([
+      { role: "user", content: "请生成报告" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "internal" },
+          { type: "text", text: "我先读技能" },
+          { type: "toolCall", name: "read", arguments: { path: "/w/skills/a/SKILL.md" } },
+        ],
+      },
+      { role: "toolResult", content: [{ type: "text", text: "ok" }] },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "write", arguments: { path: "r.md" } }],
+      },
+    ]);
+    expect(calls.map((call) => call.toolName)).toEqual(["read", "write"]);
+    expect(calls.map((call) => call.ordinal)).toEqual([1, 2]);
+  });
+
+  it("容忍畸形消息与非数组内容", () => {
+    expect(extractToolCalls([null, 42, { role: "assistant", content: "text" }])).toEqual([]);
+  });
+
+  it("工具名缺失时记 unknown", () => {
+    const calls = extractToolCalls([
+      { role: "assistant", content: [{ type: "toolCall", arguments: {} }] },
+    ]);
+    expect(calls[0]?.toolName).toBe("unknown");
+  });
+});
+
+describe("resolveSkillReadAnchorOrdinal", () => {
+  const calls = extractToolCalls([
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "read", arguments: { path: "/w/skills/a/SKILL.md" } }],
+    },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "read", arguments: { path: "/w/skills/b/SKILL.md" } }],
+    },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "read", arguments: { path: "/w/skills/a/SKILL.md" } }],
+    },
+  ]);
+
+  it("取第一个 read 的序号（重读不覆盖）", () => {
+    expect(resolveSkillReadAnchorOrdinal(calls, "/w/skills/a/SKILL.md")).toBe(1);
+  });
+
+  it("不同技能各自锚点", () => {
+    expect(resolveSkillReadAnchorOrdinal(calls, "/w/skills/b/SKILL.md")).toBe(2);
+  });
+
+  it("没读过返回 undefined", () => {
+    expect(resolveSkillReadAnchorOrdinal(calls, "/w/skills/c/SKILL.md")).toBeUndefined();
+  });
+
+  it("缺少 skillFile 或 path 参数时返回 undefined", () => {
+    expect(resolveSkillReadAnchorOrdinal(calls, undefined)).toBeUndefined();
+    expect(
+      resolveSkillReadAnchorOrdinal(
+        [{ ordinal: 1, toolName: "read", args: { notPath: "x" } }],
+        "/w/x/SKILL.md",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("非 read 工具不参与锚点匹配", () => {
+    expect(
+      resolveSkillReadAnchorOrdinal(
+        [{ ordinal: 1, toolName: "write", args: { path: "/w/skills/a/SKILL.md" } }],
+        "/w/skills/a/SKILL.md",
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("renderToolSteps", () => {
+  it("产出类工具参数截断", () => {
+    const steps = renderToolSteps([
+      {
+        ordinal: 1,
+        toolName: "write",
+        args: { path: "r.md", content: "z".repeat(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 10) },
+      },
+    ]);
+    expect(steps[0]?.argumentsSummary.length).toBeLessThan(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 60);
+  });
+});
+
+describe("sliceToolStepsAfterAnchor", () => {
+  const steps: AppliedJudgeToolStep[] = [
+    { ordinal: 1, toolName: "read", argumentsSummary: '{"path":"a"}' },
+    { ordinal: 2, toolName: "bash", argumentsSummary: '{"command":"x"}' },
+    { ordinal: 3, toolName: "write", argumentsSummary: '{"path":"b"}' },
+  ];
+
+  it("只保留锚点之后的调用", () => {
+    expect(sliceToolStepsAfterAnchor(steps, 1).map((s) => s.ordinal)).toEqual([2, 3]);
+  });
+
+  it("锚点之后没有调用时返回空数组", () => {
+    expect(sliceToolStepsAfterAnchor(steps, 3)).toEqual([]);
+  });
+
+  it("锚点为 0 时全量返回（read 就在第一步的退化情形）", () => {
+    expect(sliceToolStepsAfterAnchor(steps, 0).map((s) => s.ordinal)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("buildAppliedJudgePrompt", () => {
+  const skill = (
+    skillKey: string,
+    content = "body",
+  ): AppliedJudgeSkill & { toolSteps: AppliedJudgeToolStep[] } => ({
+    skillKey,
+    skillName: skillKey,
+    skillContent: content,
+    readAnchorOrdinal: 1,
+    toolSteps: [],
+  });
+
+  it("多技能拼在一次请求里，且包含各自的序列块", () => {
+    const prompt = buildAppliedJudgePrompt({
+      skills: [
+        {
+          ...skill("alpha"),
+          toolSteps: [{ ordinal: 4, toolName: "bash", argumentsSummary: "{}" }],
+        },
+        { ...skill("beta"), toolSteps: [] },
+      ],
+    });
+    expect(prompt).toContain("技能 1：alpha 正文");
+    expect(prompt).toContain("技能 2：beta 正文");
+    expect(prompt).toContain("[call #4] bash {}");
+    expect(prompt).toContain("[no tool calls after the skill read]");
+  });
+
+  it("输出格式要求逐技能一行，key 原样照抄", () => {
+    const prompt = buildAppliedJudgePrompt({ skills: [skill("alpha"), skill("beta")] });
+    expect(prompt).toContain("alpha: { applied | read-only }");
+    expect(prompt).toContain("beta: { applied | read-only }");
+  });
+
+  it("超长 SKILL.md 按上限截断", () => {
+    const prompt = buildAppliedJudgePrompt({
+      skills: [skill("huge", "x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS + 500))],
+    });
+    expect(prompt).toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS));
+    expect(prompt).not.toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS + 1));
+  });
+});
+
+describe("parseAppliedVerdicts", () => {
+  it("解析标准输出", () => {
+    const verdicts = parseAppliedVerdicts(["alpha: applied", "beta: read-only"].join("\n"), [
+      "alpha",
+      "beta",
+    ]);
+    expect(verdicts.get("alpha")).toBe("applied");
+    expect(verdicts.get("beta")).toBe("read-only");
+  });
+
+  it("容错 markdown 强调、引号、列表符号与大小写", () => {
+    const verdicts = parseAppliedVerdicts(
+      ["- **alpha**: APPLIED", '* "beta": Read-Only', "`gamma` : readonly"].join("\n"),
+      ["alpha", "beta", "gamma"],
+    );
+    expect(verdicts.get("alpha")).toBe("applied");
+    expect(verdicts.get("beta")).toBe("read-only");
+    expect(verdicts.get("gamma")).toBe("read-only");
+  });
+
+  it("容忍花括号与 read only 变体", () => {
+    const verdicts = parseAppliedVerdicts("alpha: { applied }\nbeta: read only", ["alpha", "beta"]);
+    expect(verdicts.get("alpha")).toBe("applied");
+    expect(verdicts.get("beta")).toBe("read-only");
+  });
+
+  it("未在输出里出现的技能不出现在结果里（保持 pending）", () => {
+    const verdicts = parseAppliedVerdicts("alpha: applied", ["alpha", "beta"]);
+    expect(verdicts.has("beta")).toBe(false);
+  });
+
+  it("只认白名单内的技能 key，防幻觉", () => {
+    const verdicts = parseAppliedVerdicts("invented-skill: applied", ["alpha"]);
+    expect(verdicts.size).toBe(0);
+  });
+
+  it("空输出与空白名单都返回空", () => {
+    expect(parseAppliedVerdicts("", ["alpha"]).size).toBe(0);
+    expect(parseAppliedVerdicts("alpha: applied", []).size).toBe(0);
+  });
+
+  it("重复行以第一次为准", () => {
+    const verdicts = parseAppliedVerdicts("alpha: applied\nalpha: read-only", ["alpha"]);
+    expect(verdicts.get("alpha")).toBe("applied");
+  });
+
+  it("无法识别的结论不落库", () => {
+    const verdicts = parseAppliedVerdicts("alpha: maybe", ["alpha"]);
+    expect(verdicts.size).toBe(0);
+  });
+
+  it("技能 key 大小写不敏感匹配", () => {
+    const verdicts = parseAppliedVerdicts("Alpha: applied", ["alpha"]);
+    expect(verdicts.get("alpha")).toBe("applied");
+  });
+});
+
+describe("summarizeToolArguments", () => {
+  it("write 的 content 截到上限", () => {
+    const summary = summarizeToolArguments("write", {
+      path: "report.md",
+      content: "y".repeat(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 100),
+    });
+    const parsed = JSON.parse(summary) as { path: string; content: string };
+    expect(parsed.path).toBe("report.md");
+    expect(parsed.content.length).toBe(APPLIED_JUDGE_OUTPUT_TOOL_CHARS);
+  });
+
+  it("edit 的 edits 数组截每条 newText，丢掉 oldText 正文", () => {
+    const summary = summarizeToolArguments("edit", {
+      path: "a.ts",
+      edits: [
+        {
+          oldText: "old".repeat(100),
+          newText: "n".repeat(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 50),
+        },
+      ],
+    });
+    const parsed = JSON.parse(summary) as {
+      edits: Array<{ oldTextMatched?: boolean; newText?: string; oldText?: string }>;
+    };
+    expect(parsed.edits[0]?.oldTextMatched).toBe(true);
+    expect(parsed.edits[0]?.oldText).toBeUndefined();
+    expect(parsed.edits[0]?.newText?.length).toBe(APPLIED_JUDGE_OUTPUT_TOOL_CHARS);
+  });
+
+  it("message 的 content 截到上限", () => {
+    const summary = summarizeToolArguments("message", { content: "m".repeat(500) });
+    expect((JSON.parse(summary) as { content: string }).content.length).toBe(
+      APPLIED_JUDGE_OUTPUT_TOOL_CHARS,
+    );
+  });
+
+  it("非产出类工具整份参数原样保留", () => {
+    const summary = summarizeToolArguments("read", { path: "x.md" });
+    expect(JSON.parse(summary)).toEqual({ path: "x.md" });
+  });
+
+  it("非对象参数走字符串化兜底", () => {
+    expect(summarizeToolArguments("bash", "plain")).toBe('"plain"');
+  });
+});
+
+describe("appliedVerdictToStatus", () => {
+  it("applied → confirmed", () => {
+    expect(appliedVerdictToStatus("applied")).toBe("confirmed");
+  });
+
+  it("read-only → read-only", () => {
+    expect(appliedVerdictToStatus("read-only")).toBe("read-only");
+  });
+});
+
+describe("产出类工具截取", () => {
+  it("write 的 content 截到 200 chars", () => {
+    const prompt = buildAppliedJudgePrompt({
+      skills: [
+        {
+          skillKey: "alpha",
+          skillName: "alpha",
+          skillContent: "body",
+          readAnchorOrdinal: 0,
+          toolSteps: [
+            {
+              ordinal: 1,
+              toolName: "write",
+              argumentsSummary: summarizeToolArguments("write", {
+                path: "report.md",
+                content: "y".repeat(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 100),
+              }),
+            },
+          ],
+        },
+      ],
+    });
+    expect(prompt).toContain("[call #1] write");
+    expect(prompt).not.toContain("y".repeat(APPLIED_JUDGE_OUTPUT_TOOL_CHARS + 1));
+  });
+});

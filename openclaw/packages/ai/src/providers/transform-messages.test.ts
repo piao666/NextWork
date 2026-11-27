@@ -139,6 +139,45 @@ describe("transformMessages", () => {
     expect(projected[2]).toBe(metadata);
   });
 
+  it("drops assistant display-only image references that carry no inline bytes", () => {
+    // Managed outgoing media blocks reference on-disk bytes by URL; they cannot
+    // be replayed to a provider, so the transport must drop them instead of
+    // forwarding an image block with no payload.
+    const messages = [
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "已交付" },
+          {
+            type: "image",
+            artifactId: "artifact_managed_image_1",
+            url: "/api/chat/media/outgoing/x/1/full",
+            openUrl: "/api/chat/media/outgoing/x/1/full",
+            alt: "第1关效果图.png",
+            mimeType: "image/png",
+          },
+        ],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 1,
+      },
+    ] as unknown as Message[];
+
+    const transformed = transformMessages(messages, model);
+
+    expect(transformed[0]?.content).toEqual([{ type: "text", text: "已交付" }]);
+  });
+
   it("pairs trimmed replay tool call and result ids without synthesizing an error", () => {
     const messages = [
       {

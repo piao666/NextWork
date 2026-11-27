@@ -38,16 +38,29 @@ const getSubagentStatusLabel = (status: SubagentSessionSummary['status']): strin
   return i18nService.t('subagentWorking');
 };
 
-const SubagentStatusDot: React.FC<{ status: SubagentSessionSummary['status'] }> = ({ status }) => (
+/**
+ * 带文字的状态胶囊（抄自上游 LobsterAI SubagentStatusBadge）：运行中蓝色 +
+ * 脉冲圆点、出错红色、完成绿色。替代原先裸的小圆点——只有颜色没有文字，
+ * 用户分不清蓝点红点各是什么。2026-11-09。
+ * 运行态圆点动画 2026-11-25 对齐主对话工作圆点：animate-pulse 换成全局
+ * activity-indicator-dot（呼吸+涟漪），只换动画，颜色仍走 bg-current。
+ */
+const SubagentStatusBadge: React.FC<{ status: SubagentSessionSummary['status'] }> = ({ status }) => (
   <span
-    className={`h-2 w-2 shrink-0 rounded-full ${
+    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-xs ${
       status === 'running'
-        ? 'animate-pulse bg-blue-500'
+        ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
         : status === 'error'
-          ? 'bg-red-500'
-          : 'bg-green-500'
+          ? 'bg-red-500/10 text-red-600 dark:text-red-400'
+          : 'bg-green-500/10 text-green-700 dark:text-green-400'
     }`}
-  />
+  >
+    <span
+      className={`h-1.5 w-1.5 shrink-0 rounded-full bg-current ${status === 'running' ? 'activity-indicator-dot' : ''}`}
+      aria-hidden="true"
+    />
+    {getSubagentStatusLabel(status)}
+  </span>
 );
 
 const SubagentPanelRow: React.FC<{
@@ -73,7 +86,7 @@ const SubagentPanelRow: React.FC<{
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
-          <SubagentStatusDot status={subagent.status} />
+          <SubagentStatusBadge status={subagent.status} />
         </span>
         {subagent.task?.trim() && (
           <span className="mt-0.5 block truncate text-xs text-secondary">
@@ -148,6 +161,15 @@ const SubagentDetailContent: React.FC<{
     return () => window.clearInterval(timer);
   }, [fetchHistory, fetchStatus, status]);
 
+  // 终态后补拉一次（2026-11-24 会话 28dac134：子代理卡片无输出）：上面的轮询
+  // 只在 status==='running' 时跑，最后一次 fetchHistory 与 fetchStatus 同 tick
+  // 执行、且先于状态翻转 —— 那一拉恰好错过几秒后才落引擎历史的终稿，之后
+  // 轮询停止，面板停留在半截消息上，直到用户关掉重开。
+  useEffect(() => {
+    if (status === 'running') return;
+    void fetchHistory();
+  }, [status, fetchHistory]);
+
   useEffect(() => {
     if (messages.length <= previousMessageCountRef.current || !contentRef.current) {
       previousMessageCountRef.current = messages.length;
@@ -202,10 +224,7 @@ const SubagentDetailContent: React.FC<{
             <div className="truncate text-xs text-secondary">{subagent.task}</div>
           )}
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-surface px-2 py-1 text-xs text-secondary">
-          <SubagentStatusDot status={status} />
-          <span>{getSubagentStatusLabel(status)}</span>
-        </span>
+        <SubagentStatusBadge status={status} />
       </div>
       <div ref={contentRef} className="min-h-0 flex-1 overflow-y-auto">
         {loading ? (

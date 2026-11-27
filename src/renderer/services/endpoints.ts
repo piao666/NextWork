@@ -219,7 +219,7 @@ export const getEnterpriseRechargeUrl = (enterpriseId: number) => (
   `${getEnterpriseConsoleBaseUrl(enterpriseId)}/recharge`
 );
 export const getEnterpriseRegisterUrl = () => isTestMode()
-  ? 'http://120.27.156.194:30310/register'
+  ? 'https://nextwork-test.maas.com.cn/register'
   : 'http://nextwork.maas.com.cn/register';
 
 // NextClaw 自定义登录接口

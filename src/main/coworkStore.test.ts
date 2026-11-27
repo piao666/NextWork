@@ -755,6 +755,86 @@ test('replaceConversationMessages preserves existing timestamps and uses gateway
   expect(session?.updatedAt).toBe(3000);
 });
 
+// 产物的 id 是 `artifact-local-service-${messageId}-${index}`：messageId 一漂移，
+// artifact id 就变，渲染层 `turnMessageIds.has(a.messageId)` 的归属闸门就再也挂不上
+// —— 卡片整片消失（2026-11-13 钉钉私聊 0007ba52 用户报的「之前产出的本地文件结果
+// 不显示了」）。full replace 每次重插都必须沿用本地原 id。
+test('replaceConversationMessages reuses the existing message id for identical content', () => {
+  const sid = 'sess-replace-reuse-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  insertMessage('msg-user-keep', sid, 'user', '帮我看看这个文件', '{}', 1, 1000);
+  insertMessage('msg-assistant-keep', sid, 'assistant', '好的，已生成 http://127.0.0.1:8923/x.html', '{}', 2, 2000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '帮我看看这个文件' },
+    { role: 'assistant', text: '好的，已生成 http://127.0.0.1:8923/x.html' },
+  ]);
+
+  expect(store.getSession(sid)?.messages.map((message) => message.id)).toEqual([
+    'msg-user-keep',
+    'msg-assistant-keep',
+  ]);
+});
+
+test('replaceConversationMessages aligns duplicate content by queue order', () => {
+  const sid = 'sess-replace-dup-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  // 同一 role + 同一正文出现两次（用户连问两遍「继续」是常态）。
+  insertMessage('msg-dup-1', sid, 'user', '继续', '{}', 1, 1000);
+  insertMessage('msg-dup-2', sid, 'user', '继续', '{}', 2, 2000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '继续' },
+    { role: 'user', text: '继续' },
+  ]);
+
+  // 队列语义：按本地原有顺序逐条对位，不串号、不重复消费。
+  expect(store.getSession(sid)?.messages.map((message) => message.id)).toEqual([
+    'msg-dup-1',
+    'msg-dup-2',
+  ]);
+});
+
+test('replaceConversationMessages mints new ids for entries with no local counterpart', () => {
+  const sid = 'sess-replace-new-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  insertMessage('msg-local-only', sid, 'user', '本地旧消息', '{}', 1, 1000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '本地旧消息' },
+    { role: 'assistant', text: '权威侧新增的回复' },
+  ]);
+
+  const ids = store.getSession(sid)?.messages.map((message) => message.id) ?? [];
+  expect(ids[0]).toBe('msg-local-only');
+  // 没有本地对应项时仍发新 id，且不能与本地 id 撞。
+  expect(ids[1]).not.toBe('msg-local-only');
+  expect(ids[1]).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  );
+});
+
+test('replaceConversationMessages never reuses a preserved (tool/system) message id', () => {
+  const sid = 'sess-replace-preserved-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  // 保留行的 id 不能进复用索引：否则新条目撞上 tool_use 主键，替换直接抛错。
+  insertMessage('msg-user', sid, 'user', '继续', '{}', 1, 1000);
+  insertMessage('tool-1', sid, 'tool_use', '继续', '{}', 2, 1500);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '继续' },
+    { role: 'assistant', text: '继续' },
+  ]);
+
+  const messages = store.getSession(sid)?.messages ?? [];
+  expect(new Set(messages.map((message) => message.id)).size).toBe(messages.length);
+  expect(messages.find((message) => message.type === 'tool_use')?.id).toBe('tool-1');
+});
+
 test('replaceConversationMessages never moves the session updated time backwards', () => {
   const sid = 'sess-replace-backwards';
   insertSession(sid, 'main', 'test', 5000);

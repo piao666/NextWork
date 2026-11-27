@@ -121,6 +121,12 @@ const HIDDEN_C_SKILL_IDS = new Set([
   'youdaonote',
   'youdaonote-llm-wiki',
   'youdaonote-okf-wiki',
+  // 2026-11-24 用户机现场：市场 id openpods-personal-api 的卡片在市场正常展示，
+  // 但包内 frontmatter name: YoudaoOpenPods → 落地 key youdaoopenpods 被「youdao」
+  // 关键词在已安装列表隐藏；用户点「安装」判重命中 already-installed 弹「已安装」，
+  // 已安装列表里却看不到 —— 两边口径不一致。拍板：市场卡片一并隐藏，id + openpods
+  // 名字关键词双路匹配（市场条目 name 就叫 openpods，描述里的「有道」不参与判定）。
+  'openpods-personal-api',
 ]);
 const HIDDEN_C_SKILL_NAME_KEYWORDS = [
   // youdao 全系列：中英文名、拼音、id 里带 youdao 的都算（如 Youdao Note、有道词典、友道）
@@ -137,6 +143,9 @@ const HIDDEN_C_SKILL_NAME_KEYWORDS = [
   'meituan',
   '优惠券',
   '龙虾',
+  // 有道 OpenPods 市场技能（id 见上），英文名 openpods；与已安装列表的 youdao
+  // 关键词口径对齐，避免「市场看得见、已安装看不见」的分裂展示。
+  'openpods',
 ];
 function normalizeSkillNameKey(text: string): string {
   return (text || '').toLowerCase().replace(/[\s_\-./（）()]/g, '');

@@ -1,0 +1,165 @@
+diff --git a/src/agents/tools/skill-workshop-tool.review.test.ts b/src/agents/tools/skill-workshop-tool.review.test.ts
+index 2b04a0990..d056ecb5f 100644
+--- a/src/agents/tools/skill-workshop-tool.review.test.ts
++++ b/src/agents/tools/skill-workshop-tool.review.test.ts
+@@ -684,3 +684,64 @@ describe("skill_workshop review mode", () => {
+     expect(proposalMutationBudget.failedMutations).toBeUndefined();
+   });
+ });
++
++// ---------------------------------------------------------------------------
++// 1119（用户拍板：未安装的技能不属于自进化）：review run（proposalOnly）里的
++// revise 拒绝 create 型提案。现场：product-research 从未安装，历史扫描把创建
++// 会话当使用证据、对其 pending 提案落了 revise 反馈。
++// ---------------------------------------------------------------------------
++describe("Skill Workshop review revise excludes uninstalled (create) proposals", () => {
++  it("review run 拒绝对 create 型提案 revise（目标技能从未安装）", async () => {
++    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-uninstalled-");
++    // 建一个 create 型提案（技能从未落盘）。
++    const createTool = createSkillWorkshopTool({ workspaceDir });
++    const createResult = await createTool.execute("call-uninstalled-create", {
++      action: "create",
++      name: "Never Installed",
++      description: "Authored in a session but never applied",
++      proposal_content: "# Never Installed\n\nDraft body.\n",
++    });
++    const proposalId = (createResult.details as { id: string }).id;
++
++    // review run（proposalOnly=true，历史扫描/定向回溯形态）里 revise 它 → 拒绝。
++    const reviewTool = createSkillWorkshopTool({
++      workspaceDir,
++      proposalOnly: true,
++    });
++    await expect(
++      reviewTool.execute("call-uninstalled-revise", {
++        action: "revise",
++        proposal_id: proposalId,
++        description: "Evolution feedback that should not land",
++      }),
++    ).rejects.toThrow("not installed yet (create proposal)");
++
++    // 提案保持 pending（等用户在工坊处理，未被进化链路动过）。
++    const record = await readSkillProposalRecord(proposalId, { env: testState.env });
++    expect(record?.status).toBe("pending");
++  });
++
++  it("非 review run 的手动 revise 不受影响（用户改自己的 create 提案）", async () => {
++    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-manual-revise-");
++    const createTool = createSkillWorkshopTool({ workspaceDir });
++    const createResult = await createTool.execute("call-manual-create", {
++      action: "create",
++      name: "Manual Draft",
++      description: "User will revise this themselves",
++      proposal_content: "# Manual Draft\n\nBody.\n",
++    });
++    const proposalId = (createResult.details as { id: string }).id;
++
++    // 前台工具（无 proposalOnly）= 用户手动路径 → revise 正常放行。
++    const revised = await createTool.execute("call-manual-revise", {
++      action: "revise",
++      proposal_id: proposalId,
++      description: "User's own edit",
++    });
++    const revisedRecord = await readSkillProposalRecord(
++      (revised.details as { id: string }).id,
++      { env: testState.env },
++    );
++    expect(revisedRecord?.description).toBe("User's own edit");
++  });
++});
+diff --git a/src/agents/tools/skill-workshop-tool.ts b/src/agents/tools/skill-workshop-tool.ts
+index cfbec0d68..9b2a3d2e9 100644
+--- a/src/agents/tools/skill-workshop-tool.ts
++++ b/src/agents/tools/skill-workshop-tool.ts
+@@ -19,6 +19,7 @@ import {
+   applySkillProposal,
+   composeSkillBodyPatch,
+   evaluateSkillProposal,
++  inspectSkillProposal,
+   listSkillProposals,
+   proposeCreateSkill,
+   proposeUpdateSkill,
+@@ -708,6 +709,32 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
+             expectedRevisionHash =
+               readToolStringParam(params, "expected_revision_hash") ?? pendingProposal.revisionHash;
+           }
++          // 1119（用户拍板边界：未安装的技能不属于自进化）：进化审阅 run（历史扫描 /
++          // 定向回溯，proposalOnly=true）里的 revise 只作用于「目标已安装」的提案。
++          // create 型提案的目标技能从未落盘——它不是进化对象（1119 现场：product-research
++          // 被创建会话的转录当使用证据、落了 revise 反馈）。这里按 kind 拒绝；
++          // 提案保留 pending 等用户在工坊自己处理。手动 revise（用户改自己的
++          // create 提案）不走 review run，不受影响。
++          if (options.proposalOnly === true) {
++            // inspect 是纯读（不 reconcile、不改状态），这里只取 kind。
++            const resolved = await inspectSkillProposal(proposalId, {
++              workspaceDir: options.workspaceDir,
++              agentId: options.agentId,
++              env: options.env,
++            });
++            if (!resolved) {
++              throw new ToolInputError(
++                `skill proposal not found: ${proposalId}`,
++              );
++            }
++            if (resolved.record.kind === "create") {
++              throw new ToolInputError(
++                `this Skill Workshop review cannot revise proposal for "${resolved.record.target.skillKey}": ` +
++                  "that skill is not installed yet (create proposal). Self-evolution only mutates " +
++                  "proposals for installed skills; leave uninstalled proposals to the user's review.",
++              );
++            }
++          }
+           proposal = await reviseSkillProposal({
+             workspaceDir: options.workspaceDir,
+             agentId: options.agentId,
+diff --git a/src/skills/workshop/directed-review-run.ts b/src/skills/workshop/directed-review-run.ts
+index b1bcf8a34..883e162d3 100644
+--- a/src/skills/workshop/directed-review-run.ts
++++ b/src/skills/workshop/directed-review-run.ts
+@@ -202,8 +202,15 @@ async function findPendingProposalName(params: {
+       workspaceDir: params.workspaceDir,
+       ...(params.env ? { env: params.env } : {}),
+     });
++    // 1119（未安装技能不属于自进化）：只把「目标已安装」的 pending 提案列为
++    // revise 候选。S3 的调用方按已装 usage 反查进来，skillKey 本身已装——但同
++    // key 的 create 型提案（技能从未落盘）不能被顺手选中。引擎 revise 入口
++    // 另有硬闸兜底，这里前置过滤避免把 run 烧在被拒的 mutation 上。
+     const pending = manifest.proposals.find(
+-      (proposal) => proposal.status === "pending" && proposal.skillKey === params.skillKey,
++      (proposal) =>
++        proposal.status === "pending" &&
++        proposal.skillKey === params.skillKey &&
++        proposal.kind === "update",
+     );
+     return pending?.id;
+   } catch (error) {
+diff --git a/src/skills/workshop/history-scan-prompt.ts b/src/skills/workshop/history-scan-prompt.ts
+index 5bb1f100a..1eb84f5b7 100644
+--- a/src/skills/workshop/history-scan-prompt.ts
++++ b/src/skills/workshop/history-scan-prompt.ts
+@@ -122,7 +122,7 @@ export function buildSkillHistoryScanPrompt(params: {
+     `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal.
+ 
+     Choose exactly one action per skill, in this order of preference:
+-    1. If a pending proposal already exists for that skill, use action=revise with that proposal's name.
++    1. If a pending proposal already exists for that skill AND the skill is in the writable list below, use action=revise with that proposal's name. A pending proposal whose skill is NOT installed (e.g. a skill authored in a recent session but never applied) is NOT an evolution target — skip it and leave it for the user's own review. Sessions that merely authored a skill (writing its SKILL.md via skill_workshop) are authoring evidence, not usage evidence: they do not qualify that skill for any mutation here.
+     2. If the skill is ALREADY INSTALLED but has no pending proposal, use action=update with skill_name=<that skill's key> and proposal_content=<the complete improved SKILL.md>. You MUST call action=read with skill_name first — action=update is rejected with "read the live skill first" otherwise, and rewriting from memory also loses the existing body. This is the normal path and it does NOT modify the live skill — it only records a proposal the user reviews. Do NOT use action=revise without a matching pending proposal: it is rejected with "No pending skill proposal matched".
+     This review only improves skills that are already installed. Creating a new skill is not available in this review at all. If no installed skill covers the work you reviewed, propose nothing for it — never invent a new skill to hold the evidence, and never propose an update for a skill that is not in the writable list below.
+ 
+diff --git a/src/skills/workshop/market-merge.ts b/src/skills/workshop/market-merge.ts
+index 21247d995..5e98696c9 100644
+--- a/src/skills/workshop/market-merge.ts
++++ b/src/skills/workshop/market-merge.ts
+@@ -197,9 +197,12 @@ export async function revisePendingProposalAfterMerge(params: {
+       workspaceDir: params.workspaceDir,
+       ...(params.env ? { env: params.env } : {}),
+     });
++    // 1119（未安装技能不属于自进化）：同款过滤——融合 revise 只作用于 update 型
++    // （目标已装）提案；create 型提案（目标未落盘）交用户工坊处理。
+     const pending = manifest.proposals.find(
+       (proposal) =>
+         proposal.status === "pending" &&
++        proposal.kind === "update" &&
+         (proposal.skillKey === params.skillKey || proposal.skillName === params.skillKey),
+     );
+     if (!pending) {

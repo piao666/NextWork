@@ -158,6 +158,21 @@ export function isGatewayWorkAdmissionClosed(): boolean {
   );
 }
 
+/**
+ * 1122 诊断：subordinate 准入被拒时记录原因快照。
+ * 现场判定 run 反复被拒为 GatewayDrainingError，但 suspend/drain 两条路径均有
+ * 日志且当时并未触发——唯一无日志的分支是「继承的 ALS root 已释放」。这条日志
+ * 一次区分四种原因（restartDraining / restartSignalPending / suspendPhase /
+ * inherited-released），定位后可按需降级为 debug。
+ */
+export function logSubordinateAdmissionRejection(lane: string): void {
+  const state = GATEWAY_WORK_ADMISSION_STATE;
+  const current = state.currentRootWork.getStore();
+  admissionLog.info(
+    `subordinate admission rejected: lane=${lane} restartDraining=${state.restartDraining} restartSignalPending=${state.restartSignalPending} suspendPhase=${state.suspendPhase} inherited=${current ? (current.released ? "released" : "live") : "none"}`,
+  );
+}
+
 /** Existing admitted roots may finish spawning subordinate command/session work.
  * New async chains still see the global fence, preserving refuse-only suspension. */
 export function isGatewaySubordinateWorkAdmissionClosed(): boolean {

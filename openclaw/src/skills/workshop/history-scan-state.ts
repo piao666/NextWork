@@ -35,15 +35,13 @@ export type StoredSkillHistoryScanSnapshot = SkillHistoryScanResult & {
   oldestCursor?: SkillHistoryScanCursor;
   newestCursor?: SkillHistoryScanCursor;
   /**
-   * 写这份状态时生效的**准入门槛值**（`HISTORY_SCAN_MIN_MODEL_ITERATIONS`）。
+   * **已废弃的死字段（2026-11-24 深度门槛删除）**：原为「写这份状态时生效的
+   * 会话深度准入门槛值」（HISTORY_SCAN_MIN_MODEL_ITERATIONS，6→10→5 三轮拍板
+   * 后终删）。配套的「门槛变更丢游标全量重扫」补偿机制已随门槛移除
+   * （见 history-scan-transcript.ts 头注释与 history-scan.ts runSkillHistoryScanCore）。
    *
-   * 2026-11-02 修复（游标越过缺陷 B 的补偿面）：门槛刷掉的会话照样推进游标、
-   * 永不再回看。2026-10-31 门槛 10→5 时，被旧门槛刷掉的历史就全部死区化——
-   * 扫描视野被锁死在「上次扫描前 1 小时」的贫矿里，永远 NOTHING_TO_LEARN
-   * （denglingfeng 1102 现场：清游标手动重扫后才从 66 个会话里学出 9 条）。
-   * 修法：状态记下门槛值，启动时对不上就丢弃游标按首扫全量重扫一次——
-   * 门槛变更对老用户自动补偿。老状态没有这个字段 ⇒ undefined ≠ 当前值 ⇒
-   * 同样触发一次补偿重扫，正好覆盖存量安装。
+   * 老状态里残留的值继续被公开投影解构剥离，无行为影响；新状态不再写入。
+   * 保留字段声明仅为兼容旧存量 JSON 的读取，不是任何闸门。
    */
   admissionGate?: number;
   /**

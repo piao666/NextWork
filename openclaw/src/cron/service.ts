@@ -9,6 +9,7 @@ import * as lifecycleOps from "./service/ops-lifecycle.js";
 import * as mutationOps from "./service/ops-mutations.js";
 import * as readOps from "./service/ops-read.js";
 import * as runOps from "./service/ops-run.js";
+import { describeCronDeliveryQueueAhead } from "./service/run-admission.js";
 import {
   type CronAddOptions,
   type CronServiceDeps,
@@ -102,6 +103,32 @@ export class CronService implements CronServiceContract {
 
   async listPage(opts?: CronListPageOptions) {
     return await readOps.listPage(this.state, opts);
+  }
+
+  /**
+   * 每个任务在它所属 IM 投递目标队列里**前面还有几个** run（键 = jobId）。
+   * 只包含「已到点、启用中、目标被占」的任务；不排队的任务不出现在结果里。
+   *
+   * 纯内存读、无锁、无持久化 —— 它是**展示层**的队列视图，不进 job 契约（
+   * 引擎侧 `queuedAtMs` 是调度内部标记，public-job 明确把它剥掉）。
+   */
+  deliveryQueueAheadByJobId(): Map<string, number> {
+    const result = new Map<string, number>();
+    for (const job of this.state.store?.jobs ?? []) {
+      const ahead = describeCronDeliveryQueueAhead(this.state, job);
+      if (ahead !== null) {
+        result.set(job.id, ahead);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 正在排队等待同一 job 在飞轮结束的 jobId（手动执行排队，2026-11-19 产品
+   * 需求第 3 条）。与 deliveryQueueAheadByJobId 同为内存展示视图。
+   */
+  queuedBehindActiveRunJobIds(): ReadonlySet<string> {
+    return this.state.manualRunQueuedBehindActiveRunJobIds;
   }
 
   async add(input: CronJobCreate, opts?: CronAddOptions) {

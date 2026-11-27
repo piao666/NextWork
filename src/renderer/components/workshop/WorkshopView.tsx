@@ -78,11 +78,15 @@
  *   ⇒ **失败一条都不弹**：引擎英文原文、`UNTRANSLATED_ENGINE_ERROR_MESSAGE` 兜底句、
  *      「尚未取到版本哈希」「建不出修订会话」这些全部退出 toast，改用 `logProposalFailure`
  *      落 `main-*.log`（渲染层 console 不落盘，见该函数的注释）。
- *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表与详情加载这几路**没有收口**（用户选的是
- *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路。
+ *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表加载这几路**没有收口**（用户选的是
+ *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路，
  *      所以在这几路上看到「操作未完成，请稍后重试」是**预期内的**，别再当 bug 查。
+ *      （详情加载这条路 2026-11-25 起已单独收口：inspect 失败——主因是评估/修订 run
+ *      持有 target lease，inspect 等锁超时——在 `ProposalDetail` 里一律改灰色状态行
+ *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
+ *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -91,6 +95,8 @@ import {
   formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
+  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
+  MINUTES_PER_DAY,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
@@ -98,14 +104,17 @@ import {
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
+import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
+import Modal from '../common/Modal';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
 import ProposalList from './ProposalList';
+import WorkshopDebugPanel from './WorkshopDebugPanel';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
 interface WorkshopViewProps {
@@ -463,15 +472,25 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  *
- * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
- * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。当年
- * 落盘的分钟级小数值由 coworkStore 读回时归一到 1 天（见 parseSkillWorkshopScanIntervalDays），
- * 不会再到这里显示成「1分钟」。
+ * 【2026-10-31】加 1/5/10 分钟的**调试档位**（需求方：「3，5，10 分钟的测试扫描时间，
+ * 用来测长时间技能开启关闭的功能」，随后追改「把 3 分钟改成 1 分钟，我着急要」）。
+ * 它们与天档共存于同一下拉，落的是**同一个字段**，
+ * 只是值是小数天（1 分钟 = 1/1440 ≈ 0.000694 天）。引擎侧为此把该字段从「整数天」
+ * 放宽成「0-30 的任意数」，并把「不足一天 = 关闭」的判定统一改成「只有 0 = 关闭」。
+ * 分钟档是**一次性调试功能**，将来删的时候把 `SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS`
+ * 这一段从数组里摘掉即可（引擎侧的放宽**不用回滚**，天档行为一个字没变）。
  */
-const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> = [
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boolean }> = [
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => ({
+    days: minutes / MINUTES_PER_DAY,
+    // 分钟档单独标「(调试)」：它是一次性测试档位，将来连调试条一起删。
+    label: `${minutes}分钟(调试)`,
+    debug: true,
+  })),
   ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
     days,
     label: `${days}天`,
+    debug: false,
   })),
 ];
 
@@ -551,6 +570,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     Record<string, { sessionId: string; startedAt: number }>
   >({});
   const [busy, setBusy] = useState(false);
+
+  /**
+   * 【2026-11-25d 初始版本提示】点回退时技能已是初始版本（链空 / 无快照）——
+   * 不走 toast 灰提示，弹设计稿提示框（插画 + 说明 +「知道了」）。
+   * `noticeText` 由引擎 skipped reason 映射（no rollback chain /
+   * no content snapshot 都是「初始版本」语义）。
+   */
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
@@ -671,7 +698,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         return cached ?? [];
       }
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
-      const next = dedupeProposals(response.data.proposals);
+      // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进工坊——展示层隐藏名单与
+      // 技能中心/技能弹层同一套（isHiddenCSkill），存量提案（引擎侧不知道客户端
+      // 隐藏口径）在渲染层统一滤掉。用户处理不到它们 = 等同不存在。
+      const next = dedupeProposals(response.data.proposals).filter(
+        (entry) => !isHiddenCSkill(entry.skillKey, entry.skillName, entry.skillName),
+      );
       // 【2026-11-07】空结果不回写快照，也不抹掉屏幕上已有的列表（详见 canReplaceListCache）。
       if (!allowEmpty && !canReplaceListCache(cached, next)) {
         console.warn('[WorkshopView] list came back empty while a non-empty snapshot exists (ignored):', cached?.length);
@@ -795,9 +827,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setActiveTab('pending');
     setBoardIndex(0);
     void loadList().then((next) => {
-      // 待处理默认落在第一条待处理上，没有待处理就停在第一条。
-      const firstPending = next.findIndex((p) => p.status === 'pending');
-      setBoardIndex(firstPending >= 0 ? firstPending : 0);
+      // 归位到**第一条待处理**：`boardIndex` 的消费端（boardCurrent / ProposalBoard 的
+      // currentIndex）全部按 `pendingProposals`（**过滤后**）取值，0 就是第一条待处理。
+      // ⚠️ 【2026-11-18 修「重进工坊自动跳到第二个技能」】旧写法在全量列表 `next` 上
+      //    `findIndex(p => p.status === 'pending')`，算出来的是**全量索引**：列表头部
+      //    排着刚被采纳/拒绝的提案（updatedAt 最新、非 pending）时它会偏移，挂载归位
+      //    就落到 `pendingProposals[1]`（第二个待处理）—— 头上有几条非 pending 偏几格。
+      //    没有待处理时 boardCurrent 本来就是 null（boardIndex 是几都不影响显示），
+      //    所以直接归零即可，不需要在全量列表上找位置。
+      setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
     void loadHistory();
@@ -1359,6 +1397,92 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       'info',
     );
 
+  /**
+   * 【2026-11-18 自进化 S4】回退上一版：磁盘恢复到活跃链版本 apply 之前的内容。
+   *
+   * 【2026-11-25 回退口径】（用户拍板）：
+   * - 已进化过（恢复的是上一条提案的产出）⇒ 引擎带 `restoredVersion`（如 'v2'），
+   *   弹「已经回退至 V2.0 版本」—— 版本号与看板卡片外显同口径同格式；
+   * - 未被进化过 / 首次进化被回退 ⇒ 引擎带 `revoked: true`（撤销这次进化）：
+   *   create 删技能 / update 恢复进化前内容，**提案状态落 rejected（不采纳）**
+   *   —— 与「不采纳」按钮同一终态（toast 同口径）；
+   * - 都没有（理论兜底）⇒ 沿用「已回退到上一版！」。
+   * 版本标签格式化与 `ProposalDetail` 的 `proposedVersionLabel` 同款（v2→V2.0、
+   * 已带点原样）—— 两处口径必须一致，改一处记得同步另一处。
+   *
+   * 提示策略沿用 `runWriteAction` 的两条硬规矩做一处**有依据的偏离**：
+   * - 成功 → 直接报结果（点下去就弹那一套这里没有——回退是已应用态的
+   *   低频操作，直接报结果比预弹更诚实）；
+   * - skipped → **要弹**（info）。这不是引擎故障，是算法定下的安全闸（超 30 天
+   *   月窗口 / 无快照 / 无链），用户点下去没有效果时必须知道为什么——与「失败
+   *   一条都不弹」的规矩不冲突：那条针对引擎报错（自有 main-*.log 留痕），这条
+   *   是产品语义的正常分支。reason 原文是英文机器串（如 "active version is older
+   *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
+   *   一句兜底（真因留日志）。
+   *
+   * 【2026-11-25c 产品口径】撤销/不采纳线已删除：最后一个版本（链空/无快照）
+   * 回退维持原版行为——skipped 弹原灰提示（「该技能还没有可回退的历史版本」/
+   * 「上一版本没有保存快照，无法回退」等），不弹确认框、不动提案状态。
+   * ok 带 restoredVersion 时弹「已经回退至 V1.0 版本」，否则「已回退到上一版！」。
+   */
+  const executeRollback = async (entry: SkillProposalManifestEntry): Promise<void> => {
+    const detail = await ensureDetail(entry.id);
+    const revisionHash = detail?.revisionHash;
+    if (!revisionHash) {
+      logProposalFailure('rollback:missing-revision-hash', {
+        error: `no revisionHash for ${entry.id}`,
+      });
+      return;
+    }
+    const response = await window.electron.skillWorkshop.rollback({
+      proposalId: entry.id,
+      expectedRevisionHash: revisionHash,
+    });
+    if (!response?.success) {
+      logProposalFailure('rollback', response);
+      return;
+    }
+    const outcome = response.data;
+    if (outcome?.status === 'ok') {
+      if (outcome.restoredVersion) {
+        const bare = outcome.restoredVersion.replace(/^v/i, '');
+        notify(
+          `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
+          'success',
+        );
+      } else {
+        notify('已回退到上一版！', 'success');
+      }
+    } else {
+      const reason = outcome?.reason ?? '';
+      // 1125d：初始版本（链空 / 无快照）改弹设计稿提示框（插画 +「知道了」），
+      // 其余 skipped 理由（30 天窗口 / 文件缺失）仍走 toast 灰提示。
+      if (reason.includes('no rollback chain') || reason.includes('no content snapshot')) {
+        setRollbackNotice('该技能暂无可回退的版本');
+        return;
+      }
+      const copy = reason.includes('30-day')
+        ? '距上次应用已超过 30 天，无法回退'
+        : reason.includes('missing')
+          ? '技能文件不存在，无法回退'
+          : '当前版本无法回退';
+      notify(copy, 'info', 3000);
+    }
+    await refreshAfterMutation(entry.id);
+  };
+
+  const handleRollback = (entry: SkillProposalManifestEntry) => {
+    if (busy) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        await executeRollback(entry);
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
     const target = adjustTarget;
@@ -1808,7 +1932,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
           {/* `non-draggable` 同样降级为双保险（顶栏本层已不挂 `draggable`，见上）。
               留着是为了将来有人在祖先补 drag 时，tab 还能点。 */}
-          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
+          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full border border-[#DEDEDE] bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
                 key={key}
@@ -2055,6 +2179,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
         </header>
+
+        {/* 【2026-10-31】调试条：直接摊开三类时间的**原始参数值**（扫描周期 / 上次关闭 /
+            上次扫描）。需求方原话：「要能直接看到这块的参数数据」「普通用户要能看到，
+            这反正是调试测试功能，回头咱还会删除的」。⇒ **不加任何门槛、不折叠**。
+            删除方式与全部口径见 WorkshopDebugPanel.tsx 文件头。
+            放在 header 之后、内容区之前：它属于「页面级参数」而不是某个 tab 的内容。 */}
+        <WorkshopDebugPanel
+          scanIntervalDays={evolutionPeriodDays}
+          autonomousEnabled={autonomousOn}
+          lastDisabledAt={settings?.lastDisabledAt ?? ''}
+          lastScanAt={history?.lastScanAt}
+          hasScanned={Boolean(history?.hasScanned)}
+        />
 
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
@@ -2366,6 +2503,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
                   onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
                 />
               )
             ) : activeTab === 'pending' ? (
@@ -2400,6 +2538,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
               />
             )}
           </div>
@@ -2421,6 +2560,46 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           onClose={() => setAdjustTarget(null)}
           onSubmit={(note) => void handleSubmitRevision(note)}
         />
+      )}
+
+      {/* 【2026-11-25d 初始版本提示】点回退时已是初始版本——设计稿提示框
+          （.workshop-rollback-notice，index.css）：上下结构 = 插画
+          （skill/versonRlback.webp，166×115、24px 圆角）+ 说明（15px/500/T2、
+          上下 margin 16px 24px）+「知道了」按钮（32px/8px 圆角/左右 20px、
+          #181818 底白字）；弹窗 300×255、16px 圆角、padding 16px、
+          右上角 14×14 关闭。点「知道了」或关闭 = 只是关弹窗，磁盘与提案
+          本来就没动（引擎 skipped）。 */}
+      {rollbackNotice && (
+        <Modal
+          onClose={() => setRollbackNotice(null)}
+          overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
+          className="non-draggable"
+        >
+          <div className="workshop-rollback-notice">
+            <button
+              type="button"
+              onClick={() => setRollbackNotice(null)}
+              aria-label="关闭"
+              className="workshop-rollback-notice-close"
+            >
+              <XMarkIcon className="h-3.5 w-3.5" />
+            </button>
+            <img
+              src={`${import.meta.env.BASE_URL}skill/versonRlback.webp`}
+              className="workshop-rollback-notice-image"
+              alt=""
+              aria-hidden="true"
+            />
+            <p className="workshop-rollback-notice-text">{rollbackNotice}</p>
+            <button
+              type="button"
+              onClick={() => setRollbackNotice(null)}
+              className="workshop-rollback-notice-button"
+            >
+              知道了
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* 设计稿（25）：操作反馈在**顶部居中**，不在右侧。 */}

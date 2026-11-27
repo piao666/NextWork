@@ -4,6 +4,7 @@ import type { SkillProposalManifestEntry } from '../../../shared/skills/workshop
 import { resolveInstalledSkillNameParts, skillService } from '../../services/skill';
 import type { Skill } from '../../types/skill';
 import {
+  canShowRollbackAction,
   dedupeProposals,
   displayProposalHeading,
   displayProposalSkillName,
@@ -430,5 +431,20 @@ describe('displayProposalHeading 兜底', () => {
     // 构造：skillKey 仍能前缀命中，但 name 为空 ⇒ resolveSkillNameParts 返回 { en: '' }。
     seedInstalled([installedSkill('technology-search', { name: '' })]);
     expect(displayProposalHeading(derivedProposal())).toBe('technology-search-domain-fallback');
+  });
+});
+
+describe('canShowRollbackAction —— 待处理态不显示「回退上一版」', () => {
+  // 2026-11-26 用户点名：「进化工坊/看板，待处理，右下角不要显示回退按钮」。
+  // 回退只属于已应用提案的事后反悔；审批中的右下角只有 不采纳/修改/采纳 三个动作。
+  test('pending 提案的回退按钮必须隐藏', () => {
+    expect(canShowRollbackAction(entry({ status: 'pending' }))).toBe(false);
+  });
+
+  test('只有 applied 才允许回退，其余终态一律不显示', () => {
+    expect(canShowRollbackAction(entry({ status: 'applied' }))).toBe(true);
+    for (const status of ['rejected', 'quarantined', 'stale'] as const) {
+      expect(canShowRollbackAction(entry({ status }))).toBe(false);
+    }
   });
 });

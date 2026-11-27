@@ -22,6 +22,8 @@ export type OpenClawToolsOptions = {
   allowHostBrowserControl?: boolean;
   agentSessionKey?: string;
   toolBindings?: Readonly<Record<string, unknown>>;
+  /** Trusted runtime trigger for this tool run, such as cron or heartbeat. */
+  trigger?: string;
   /** Durable store key when it differs from the sandbox/policy session key. */
   runSessionKey?: string;
   agentChannel?: string;

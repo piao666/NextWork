@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import {
   isOpenClawBookkeepingModel,
+  OPENCLAW_AUTOMATION_RESULT_MODEL,
   OPENCLAW_DELIVERY_MIRROR_MODEL,
   OPENCLAW_GATEWAY_INJECTED_MODEL,
 } from './openclawModelMarkers';
@@ -18,6 +19,15 @@ describe('isOpenClawBookkeepingModel (bug #17 regression lock)', () => {
   test('recognizes both engine bookkeeping model markers', () => {
     expect(isOpenClawBookkeepingModel(OPENCLAW_DELIVERY_MIRROR_MODEL)).toBe(true);
     expect(isOpenClawBookkeepingModel(OPENCLAW_GATEWAY_INJECTED_MODEL)).toBe(true);
+  });
+
+  // 2026-11-25 线上 1.1.43：「周报草稿」定时任务跑完，后台结果落进会话的模型名位置
+  // 显示字面量「automation-result」（用户原话「底部输出的模型名未在已有模型列表中」）。
+  // 引擎 background-session-result.ts 的 AUTOMATION_RESULT_MODEL 是记账标记，
+  // 与 delivery-mirror/gateway-injected 同族，白名单必须一起覆盖。
+  test('recognizes the automation-result background completion marker', () => {
+    expect(OPENCLAW_AUTOMATION_RESULT_MODEL).toBe('automation-result');
+    expect(isOpenClawBookkeepingModel(OPENCLAW_AUTOMATION_RESULT_MODEL)).toBe(true);
   });
 
   test('does not flag real model names with hyphens/underscores/digits/dots', () => {
@@ -40,6 +50,7 @@ describe('isOpenClawBookkeepingModel (bug #17 regression lock)', () => {
   test('trims input before matching (engine may emit padded markers)', () => {
     expect(isOpenClawBookkeepingModel(' delivery-mirror ')).toBe(true);
     expect(isOpenClawBookkeepingModel('\tgateway-injected\n')).toBe(true);
+    expect(isOpenClawBookkeepingModel(' automation-result ')).toBe(true);
   });
 });
 

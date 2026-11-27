@@ -33,6 +33,19 @@ export const ConfigServiceEvent = {
 
 export type ConfigServiceEvent = typeof ConfigServiceEvent[keyof typeof ConfigServiceEvent];
 
+/**
+ * 主题重置取证（2026-11-20）：读取到的存档主题值。与主进程
+ * `[ThemeDiag] sqlite kv startup` 日志配合：kv 里 appConfigPresent=true
+ * 但这里 stored theme 已不是 dark → 被某次写入洗掉；appConfigPresent=false
+ * → 存储被清零重建。转发进 main-*.log 保证落盘。
+ */
+const themeDiagLog = (message: string): void => {
+  console.log(message);
+  try {
+    window.electron?.log?.fromRenderer?.('info', 'ThemeDiag', message);
+  } catch { /* best-effort diagnostics only */ }
+};
+
 type ProviderModel = NonNullable<ProviderConfig['models']>[number];
 
 const getCanonicalProviderModelId = (providerKey: string, modelId: string): string => {
@@ -726,6 +739,14 @@ class ConfigService {
       if (initGeneration !== this.initGeneration) return;
       if (!storedConfig) {
         console.warn('[ConfigService] init: no stored config found, using defaults');
+        themeDiagLog('[ThemeDiag] configService.init: stored app_config ABSENT — 全部用户设置（主题/语言/字号）回默认，对照主进程 kv startup 日志判断是首开还是存储被清零重建');
+      }
+      if (storedConfig) {
+        themeDiagLog(
+          `[ThemeDiag] configService.init: stored theme=${storedConfig.theme ?? '(absent)'}`
+          + ` themeId=${storedConfig.themeId ?? '(absent)'} language=${storedConfig.language ?? '(absent)'}`
+          + ` keyCount=${Object.keys(storedConfig).length}`,
+        );
       }
       if (storedConfig) {
         const previousMigrationVersions = storedConfig.providerModelMigrationVersions;

@@ -102,8 +102,8 @@ export function isScheduledTaskModelUnavailableError(
  *
  * 与 isScheduledTaskModelUnavailableError 的分工：后者是「该不该提示用户重新选
  * 模型」的宽判据（allowlist 拒绝、访问被收回、上游 404 都算在内）；本条只挑出
- * **上游 404** 这一种，用途是给兜底决议提供「模型目录已经不可信」的证据 ——
- * 见 cronModelFallback 的 `currentModelRejectedUpstream`。
+ * **上游 404** 这一种，当初的用途是给兜底决议提供「模型目录已经不可信」的证据
+ *（2026-11-12 起换模型兜底已删；本判据仍在，供展示归类与汇总日志使用）。
  *
  * 为什么必须和 allowlist 拒绝分开（2026-10-12 客户实测）：
  * 引擎 allowlist 拒绝时请求根本没出本机，刷新一次目录/配置再拿同一个模型重跑，

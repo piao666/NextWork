@@ -201,7 +201,11 @@ function publicCronScratch(
   };
 }
 
-function cronJobReadView(job: CronJob) {
+function cronJobReadView(
+  job: CronJob,
+  deliveryQueueAhead?: number,
+  queuedBehindActiveRun?: boolean,
+) {
   const publicJob = toPublicCronJob(job);
   return {
     ...publicJob,
@@ -217,6 +221,12 @@ function cronJobReadView(job: CronJob) {
     lastFailureNotificationDelivered: job.state.lastFailureNotificationDelivered,
     lastFailureNotificationDeliveryStatus: job.state.lastFailureNotificationDeliveryStatus,
     lastFailureNotificationDeliveryError: job.state.lastFailureNotificationDeliveryError,
+    // 同一 IM 会话上的排队位置（2026-11-16）：目标被占、已到点但还没轮到它时
+    // 带上「前面还有几个 run」。缺省不出现在契约里，避免正常任务多一个 null。
+    ...(deliveryQueueAhead !== undefined ? { deliveryQueueAhead } : {}),
+    // 手动执行排队（2026-11-19 第 3/4 条）：用户触发的执行在等同一 job 的
+    // 在飞轮结束。缺省不出现，避免语义混淆成 IM 投递排队。
+    ...(queuedBehindActiveRun === true ? { queuedBehindActiveRun: true } : {}),
   };
 }
 
@@ -438,7 +448,7 @@ function resolveCronSessionVisibility(
   };
 }
 
-function cronJobIsVisible(
+export function cronJobIsVisible(
   job: CronJob,
   visibility: CronSessionVisibility | undefined,
   defaultAgentId: string | undefined,
@@ -450,6 +460,17 @@ function cronJobIsVisible(
     job.owner?.sessionKey ??
     resolveCronSessionTargetSessionKey(job.sessionTarget) ??
     job.sessionKey;
+  if (!sessionKey) {
+    // 1124 口径分裂治本：UI 任务面板（operator 通道）建的 agentTurn 任务落
+    // sessionTarget "isolated"、无 owner、无 sessionKey——本闸拿不到任何
+    // session 引用时一律判不可见，导致聊天 agent 的 automations 列表永远
+    // 看不到用户在界面建的任务（「查询我的定时任务」口径与面板对不上、
+    // 按名改造重出同名新任务）。ownerless 任务没有会话/人绑定可言，发现
+    // 与变更的人/账号/agent 边界由 cronJobMatchesCallerScope 把关（list/
+    // get/update/remove 每条腿都叠了那道闸）。有 owner 但解析不出 session
+    // 引用的任务维持原判不可见（有归属约束，不在此放宽）。
+    return !job.owner;
+  }
   return Boolean(
     sessionKey && visibility(sessionKey, job.owner?.agentId ?? job.agentId ?? defaultAgentId),
   );
@@ -654,7 +675,27 @@ export const cronHandlers: GatewayRequestHandlers = {
       respond(true, { ...page, jobs: page.jobs.map(compactCronListJob) }, undefined);
       return;
     }
-    const jobs = page.jobs.map(cronJobReadView);
+    // 同一 IM 会话上的排队位置（2026-11-16）。纯内存读，与列表同一份 state，
+    // 必须在裁剪/分页**之前**取全量 —— 分页后的 jobs 只是当前页。
+    // 2026-11-17 容错：排队视图是展示层增强（deliveryQueueAhead 只是列表上多一个
+    // 可选字段），跨版本部署里 runtime 的 cron service 可能还没有这个方法（客户机
+    // 1117 半新半旧 runtime：gateway 新代码调旧 service，2162 次 cron.list 全 500，
+    // 任务面板只剩陈旧快照）。缺方法时退化空 Map 走「无人排队」视图——列表本体、
+    // nextRun、运行历史一条都不许被这个增强拖死。宁可不显示排队数，不许炸整条腿。
+    const deliveryQueueAheadFn = context.cron.deliveryQueueAheadByJobId;
+    const deliveryQueueAhead = typeof deliveryQueueAheadFn === "function"
+      ? deliveryQueueAheadFn.call(context.cron)
+      : new Map<string, number>();
+    // 手动执行排队（2026-11-19 第 3/4 条）：同一 job 在飞轮未结束时用户再次触
+    // 发的执行会排队。同样按「缺方法退化」容错（半新半旧 runtime 不许被拖死）。
+    const queuedBehindActiveRunFn = context.cron.queuedBehindActiveRunJobIds;
+    const queuedBehindActiveRunJobIds =
+      typeof queuedBehindActiveRunFn === "function"
+        ? queuedBehindActiveRunFn.call(context.cron)
+        : new Set<string>();
+    const jobs = page.jobs.map((job) =>
+      cronJobReadView(job, deliveryQueueAhead.get(job.id), queuedBehindActiveRunJobIds.has(job.id)),
+    );
     if (p.includeDeliveryPreviews === false) {
       // Full job rows are the default because editors need their payloads. Delivery
       // previews are independently suppressible so list-only callers avoid per-job I/O

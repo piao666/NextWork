@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { DeliveryMode, PayloadKind, ScheduleKind, SessionTarget, WakeMode } from '../../../scheduledTask/constants';
 import type { ScheduledTask, ScheduledTaskChannelOption } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { createScheduledTaskFormState } from './TaskForm';
+import { buildScheduledTaskInput, createScheduledTaskFormState } from './TaskForm';
 import {
   SCHEDULED_TASK_TEMPLATES,
   ScheduledTaskTemplateId,
@@ -101,6 +101,44 @@ describe('createScheduledTaskFormState', () => {
     expect(form.minute).toBe(30);
     expect(form.weekdays).toEqual([1, 2, 3, 4, 5]);
     expect(form.modelId).toBe(fallbackModelRef);
+  });
+});
+
+describe('buildScheduledTaskInput', () => {
+  /**
+   * [1112 回归锁] 表单里没有启停开关，此前提交时硬编码 enabled: true——编辑一个
+   * 已关闭的任务（哪怕只改模型列表），updateJob 的 patch 通道就把关闭状态覆盖成
+   * 开启。编辑必须沿用任务现状；新建保持默认开启。
+   */
+  test('edit preserves a disabled task\'s enabled state', () => {
+    const task = makeTask({ enabled: false });
+    const form = createScheduledTaskFormState(task, fallbackModelRef);
+    form.modelId = 'anthropic/claude-sonnet-4'; // 只改模型，别的都不动
+
+    const input = buildScheduledTaskInput(form, { mode: 'edit', task });
+
+    expect(input.enabled).toBe(false);
+    expect(input.payload).toMatchObject({
+      kind: PayloadKind.AgentTurn,
+      model: 'anthropic/claude-sonnet-4',
+    });
+  });
+
+  test('edit preserves an enabled task\'s enabled state', () => {
+    const task = makeTask({ enabled: true });
+    const form = createScheduledTaskFormState(task, fallbackModelRef);
+
+    const input = buildScheduledTaskInput(form, { mode: 'edit', task });
+
+    expect(input.enabled).toBe(true);
+  });
+
+  test('create defaults to enabled', () => {
+    const form = createScheduledTaskFormState(undefined, fallbackModelRef);
+
+    const input = buildScheduledTaskInput(form, { mode: 'create' });
+
+    expect(input.enabled).toBe(true);
   });
 });
 

@@ -48,6 +48,7 @@ import {
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { reconcileAgentUsage } from './agentUsage';
+import { stringifyCoworkMetadataForStorage } from './coworkMetadataPayload';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -214,13 +215,6 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
  * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
- *
- * ⚠️ **2026-11-01：分钟档调试残留归一。** 1/5/10 分钟调试档已删（连同调试条），
- * 但当年选过它的人库里还躺着 `1/1440` 这类**小于 1 的小数天**——只删选项不动落盘值
- * 的话，界面上周期按钮会显示「1分钟」，且引擎侧 cron 还在**真按 1 分钟扫**（下发
- * 的就是这个原值，见 openclawConfigSync）。所以这里把 (0, 1) 开区间的值一律归到
- * 默认 1 天：能写出这种值的只有已删除的调试 UI，读回来归一后 display 与引擎下发
- * 同时归位。≥1 的非档位值（如 2.5 天）不动——引擎侧「0-30 任意数」的放宽仍保留。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -228,9 +222,7 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   }
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  const clamped = Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
-  if (clamped > 0 && clamped < 1) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  return clamped;
+  return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
 }
 
 /**
@@ -672,11 +664,41 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /**
+   * 这条 assistant 消息的流式输出被应用重启拦腰打断，终稿（含模型名）从未落地，
+   * 由 interruptedStreamReconcile 在下次打开会话时收口成终态。渲染侧据此在
+   * meta 行画一行小灰字「应用重启时被中断」（2026-11-25 会话 7d755520 报障，
+   * 同 cron 侧 RuntimeReloaded「重启打断不是用户也不是模型的锅」口径）。
+   * 只在收口路径写，正常轮次永远没有。
+   */
+  interruptedByRestart?: boolean;
+  /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
+  isGenerating?: boolean;
+  /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
+  liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
+  /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 用户点名时随最终 assistant 消息下发，渲染层据此在产出文件下方画小灰字提示
+   * 「说明一下路由：…没用上」。普通轮次无此字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
+  /**
+   * 本轮被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验/裸 SVG 等
+   * 「引擎报正常、客户端判不合格」的重驱会在同一轮追加新的思考 + 正文 + 卡片，
+   * 旧正文与它 embed 的卡片由此标记退出正文区，只在可折叠过程区里留痕。
+   */
+  supersededByRecovery?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
+  imageEdits?: import('../shared/imageEditing/types').ImageEditMessageSnapshot[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -2753,7 +2775,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           sequence,
         );
@@ -2822,7 +2844,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           targetSequence,
         );
@@ -2867,13 +2889,14 @@ this.writeSessionProjections([id], () => {
       const existingRows = this.db
         .prepare(
           `
-          SELECT type, content, created_at, metadata
+          SELECT id, type, content, created_at, metadata
           FROM cowork_messages
           WHERE session_id = ? AND type IN ('user', 'assistant')
           ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
         `,
         )
         .all(sessionId) as Array<{
+          id: string;
           type: 'user' | 'assistant';
           content: string;
           created_at: number;
@@ -2887,6 +2910,28 @@ this.writeSessionProjections([id], () => {
         const timestamps = existingTimestamps.get(key) ?? [];
         timestamps.push(timestamp);
         existingTimestamps.set(key, timestamps);
+      }
+
+      // 与 existingTimestamps / existingModels 完全同构的第三条索引：本地原有的 **id**。
+      // 重插时优先复用它，而不是无脑 uuidv4()。
+      //
+      // 为什么必须保住 id（2026-11-13 钉钉私聊 0007ba52 实证）：产物的 id 是
+      // `artifact-local-service-${messageId}-${index}` —— **messageId 一漂移，artifact
+      // id 就变**，而渲染层的归属闸门是 `turnMessageIds.has(a.messageId)`。full replace
+      // 把每条 user/assistant 全换新 uuid（本地 25 条被削到 20 条那一次），旧消息身上
+      // 的产物就再也挂不到任何 turn 上，卡片整片消失（用户报的「之前产出的本地文件
+      // 结果不显示了」）。同一条内容重插后沿用旧 id，这条链自然稳定。
+      //
+      // 队列语义与 existingTimestamps 一致（同一个 SQL、同一个顺序、shift() 消费），
+      // 所以重复内容的多条消息逐条对位、不会串号；preservedRows（tool_use/tool_result/
+      // system）的 id 不在这个索引里，天然不会撞。
+      const existingIds = new Map<string, string[]>();
+      for (const row of existingRows) {
+        if (!row.id) continue;
+        const key = `${row.type}\x1f${row.content}`;
+        const ids = existingIds.get(key) ?? [];
+        ids.push(row.id);
+        existingIds.set(key, ids);
       }
 
       // 与 existingTimestamps 完全对称的第二条索引：本地原有的**真 model**。
@@ -2967,12 +3012,14 @@ this.writeSessionProjections([id], () => {
       const nowFallbackSamples: string[] = [];
 
       for (const entry of authoritative) {
-        const id = uuidv4();
+        const existingKey = `${entry.role}\x1f${entry.text}`;
+        // 同一条消息（role + 正文全等）沿用本地原 id：产物 id 由 messageId 派生，
+        // id 一漂移卡片就掉（见 existingIds 的注释）。
+        const id = existingIds.get(existingKey)?.shift() ?? uuidv4();
         const baseMetadata = { isStreaming: false, isFinal: true };
         const mergedMetadata: Record<string, unknown> = entry.metadata
           ? { ...baseMetadata, ...entry.metadata }
           : baseMetadata;
-        const existingKey = `${entry.role}\x1f${entry.text}`;
         const matchingExistingTimestamps = existingTimestamps.get(existingKey);
         const existingTimestamp = matchingExistingTimestamps?.shift();
         // 回填本地原有的真 model。权威侧这次若是**空**的就必须回填 —— 引擎 chat.history
@@ -3154,7 +3201,7 @@ this.writeSessionProjections([id], () => {
           id: uuidv4(),
           type: message.type,
           content: message.content,
-          metadata: message.metadata ? JSON.stringify(message.metadata) : null,
+          metadata: message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           timestamp: messageTimestamp,
         });
       }
@@ -3235,7 +3282,7 @@ this.writeSessionProjections([id], () => {
     }
     if (updates.metadata !== undefined) {
       setClauses.push('metadata = ?');
-      values.push(updates.metadata ? JSON.stringify(updates.metadata) : null);
+      values.push(updates.metadata ? stringifyCoworkMetadataForStorage(updates.metadata) : null);
     }
 
     if (setClauses.length === 0) return;

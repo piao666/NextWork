@@ -1,0 +1,171 @@
+diff --git a/packages/gateway-protocol/src/schema/agents-models-skills.ts b/packages/gateway-protocol/src/schema/agents-models-skills.ts
+index e6dd3233d..6f9f1db9e 100644
+--- a/packages/gateway-protocol/src/schema/agents-models-skills.ts
++++ b/packages/gateway-protocol/src/schema/agents-models-skills.ts
+@@ -924,6 +924,28 @@ export const SkillsProposalRollbackResultSchema = closedObject({
+   targetSkillFile: NonEmptyString,
+ });
+ 
++/**
++ * 1118 (skill self-evolution S5): marketplace update merge. The client has
++ * downloaded the new market package and passes the market SKILL.md body; the
++ * gateway reads the local disk body itself (authoritative source) and runs a
++ * model merge. Pending proposals are revised to the merged baseline by the
++ * engine; the client only needs the merged body to continue its install path.
++ */
++export const SkillsProposalMergeMarketParamsSchema = closedObject({
++  agentId: Type.Optional(NonEmptyString),
++  skillKey: NonEmptyString,
++  marketContent: Type.String({ minLength: 1 }),
++});
++
++export const SkillsProposalMergeMarketResultSchema = closedObject({
++  status: Type.Union([Type.Literal("ok"), Type.Literal("error")]),
++  /** Merged SKILL.md body (ok only). Frontmatter-preserving, fence-stripped. */
++  mergedContent: Type.Optional(Type.String({ minLength: 1 })),
++  error: Type.Optional(Type.String()),
++  /** Set when a pending proposal was revised onto the merged baseline. */
++  revisedProposalId: Type.Optional(NonEmptyString),
++});
++
+ /** Quarantine payload with optional optimistic-concurrency evidence. */
+ export const SkillsProposalActionParamsSchema = closedObject({
+   agentId: Type.Optional(NonEmptyString),
+@@ -1509,6 +1531,8 @@ export type SkillsProposalDecisionParams = Static<typeof SkillsProposalDecisionP
+ export type SkillsProposalActionParams = Static<typeof SkillsProposalActionParamsSchema>;
+ export type SkillsProposalRollbackParams = Static<typeof SkillsProposalRollbackParamsSchema>;
+ export type SkillsProposalRollbackResult = Static<typeof SkillsProposalRollbackResultSchema>;
++export type SkillsProposalMergeMarketParams = Static<typeof SkillsProposalMergeMarketParamsSchema>;
++export type SkillsProposalMergeMarketResult = Static<typeof SkillsProposalMergeMarketResultSchema>;
+ export type SkillProposalEvaluation = Static<typeof SkillProposalEvaluationSchema>;
+ export type SkillsProposalEvaluateParams = Static<typeof SkillsProposalEvaluateParamsSchema>;
+ export type SkillsProposalEvaluateResult = Static<typeof SkillsProposalEvaluateResultSchema>;
+diff --git a/packages/gateway-protocol/src/schema/protocol-schema-fragment-agents-skills.ts b/packages/gateway-protocol/src/schema/protocol-schema-fragment-agents-skills.ts
+index ae625610f..46cd42c40 100644
+--- a/packages/gateway-protocol/src/schema/protocol-schema-fragment-agents-skills.ts
++++ b/packages/gateway-protocol/src/schema/protocol-schema-fragment-agents-skills.ts
+@@ -109,6 +109,8 @@ export const AgentSkillProtocolSchemas = {
+   SkillsProposalActionParams: agentsModelsSkills.SkillsProposalActionParamsSchema,
+   SkillsProposalRollbackParams: agentsModelsSkills.SkillsProposalRollbackParamsSchema,
+   SkillsProposalRollbackResult: agentsModelsSkills.SkillsProposalRollbackResultSchema,
++  SkillsProposalMergeMarketParams: agentsModelsSkills.SkillsProposalMergeMarketParamsSchema,
++  SkillsProposalMergeMarketResult: agentsModelsSkills.SkillsProposalMergeMarketResultSchema,
+   SkillsProposalApplyResult: agentsModelsSkills.SkillsProposalApplyResultSchema,
+   SkillsProposalRecordResult: agentsModelsSkills.SkillsProposalRecordResultSchema,
+   SkillsSecurityVerdictsParams: agentsModelsSkills.SkillsSecurityVerdictsParamsSchema,
+diff --git a/packages/gateway-protocol/src/validator-registry.ts b/packages/gateway-protocol/src/validator-registry.ts
+index f2fc5c4e1..848f580c2 100644
+--- a/packages/gateway-protocol/src/validator-registry.ts
++++ b/packages/gateway-protocol/src/validator-registry.ts
+@@ -413,6 +413,9 @@ export const validateSkillsProposalRequestRevisionParams = compile(
+ export const validateSkillsProposalDecisionParams = compile(S.SkillsProposalDecisionParamsSchema);
+ export const validateSkillsProposalActionParams = compile(S.SkillsProposalActionParamsSchema);
+ export const validateSkillsProposalRollbackParams = compile(S.SkillsProposalRollbackParamsSchema);
++export const validateSkillsProposalMergeMarketParams = compile(
++  S.SkillsProposalMergeMarketParamsSchema,
++);
+ export const validateSkillsProposalEvaluateParams = compile(S.SkillsProposalEvaluateParamsSchema);
+ export const validateSkillsProposalEventsListParams = compile(
+   S.SkillsProposalEventsListParamsSchema,
+diff --git a/src/gateway/methods/core-descriptors.ts b/src/gateway/methods/core-descriptors.ts
+index 2dd384a90..21c63a9c0 100644
+--- a/src/gateway/methods/core-descriptors.ts
++++ b/src/gateway/methods/core-descriptors.ts
+@@ -257,6 +257,8 @@ const CORE_GATEWAY_METHOD_SPECS = [
+   ["skills.proposals.reject", "skills", "operator.admin", "<=2026.7"],
+   // 1118 (skill self-evolution S4): multi-level version rollback entry.
+   ["skills.proposals.rollback", "skills", "operator.admin", "<=2026.7"],
++  // 1118 (skill self-evolution S5): marketplace update merge entry.
++  ["skills.proposals.mergeMarket", "skills", "operator.admin", "<=2026.7"],
+   ["skills.proposals.quarantine", "skills", "operator.admin", "<=2026.7"],
+   ["update.status", "update", "operator.admin", "<=2026.7"],
+   ["update.run", "update", "operator.admin", "<=2026.7", { controlPlaneWrite: true }],
+diff --git a/src/gateway/server-methods/skills.ts b/src/gateway/server-methods/skills.ts
+index b94524616..ce46e8fd8 100644
+--- a/src/gateway/server-methods/skills.ts
++++ b/src/gateway/server-methods/skills.ts
+@@ -18,6 +18,7 @@ import {
+   validateSkillsProposalRequestRevisionParams,
+   validateSkillsProposalReviseParams,
+   validateSkillsProposalRollbackParams,
++  validateSkillsProposalMergeMarketParams,
+   validateSkillsProposalsListParams,
+   validateSkillsProposalUpdateParams,
+   validateSkillsSearchParams,
+@@ -60,6 +61,12 @@ import { assertExpectedRevisionHash } from "../../skills/workshop/service-evalua
+ import {
+   rollbackSkillVersion,
+ } from "../../skills/workshop/rollback-chain.js";
++import {
++  mergeMarketSkillVersion,
++  revisePendingProposalAfterMerge,
++} from "../../skills/workshop/market-merge.js";
++import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
++import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
+ import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
+ import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
+ import {
+@@ -689,6 +696,63 @@ export const skillsHandlers: GatewayRequestHandlers = {
+       },
+     });
+   },
++  "skills.proposals.mergeMarket": async ({ params, respond, context }) => {
++    await runSkillsProposalWorkspaceHandler({
++      method: "skills.proposals.mergeMarket",
++      rawParams: params,
++      respond,
++      context,
++      validate: validateSkillsProposalMergeMarketParams,
++      run: async (parsedParams, resolved) => {
++        // 1118（自进化 S5）：市场更新融合。客户端已把市场包下下来、抽出市场版
++        // SKILL.md 全文传进来；本地版本由网关自己从 workspace 磁盘读（权威源，
++        // 客户端传的话可能读的是 skills 根目录那份而非 workspace 生效那份）。
++        const status = buildWorkspaceSkillStatus(resolved.workspaceDir, {
++          config: resolved.cfg,
++          agentId: resolved.agentId,
++        });
++        const targetSkill = resolveSkillStatusEntry(status.skills, parsedParams.skillKey);
++        if (!targetSkill) {
++          return {
++            status: "error" as const,
++            error: `Skill not found in workspace: ${parsedParams.skillKey}`,
++          };
++        }
++        const localContent = await readWorkspaceSkillFile(targetSkill.filePath);
++        if (localContent === null) {
++          return {
++            status: "error" as const,
++            error: `Skill file is missing: ${targetSkill.filePath}`,
++          };
++        }
++        const outcome = await mergeMarketSkillVersion({
++          agentId: resolved.agentId,
++          config: resolved.cfg,
++          localContent,
++          marketContent: parsedParams.marketContent,
++          skillKey: parsedParams.skillKey,
++          workspaceDir: resolved.workspaceDir,
++        });
++        if (outcome.status === "error") {
++          return { status: "error" as const, error: outcome.error };
++        }
++        // 融合 run 成功 → 先把融合结果写回磁盘（这一步在网关做，客户端拿到
++        // mergedContent 后走原 upgrade 路径时，磁盘已经是融合版基线），再 revise
++        // pending 提案到新基线（失败不影响主结果，market-merge 内部已降级 warn）。
++        const revisedProposalId = await revisePendingProposalAfterMerge({
++          agentId: resolved.agentId,
++          workspaceDir: resolved.workspaceDir,
++          skillKey: parsedParams.skillKey,
++          mergedContent: outcome.mergedContent,
++        });
++        return {
++          status: "ok" as const,
++          mergedContent: outcome.mergedContent,
++          ...(revisedProposalId ? { revisedProposalId } : {}),
++        };
++      },
++    });
++  },
+   "skills.proposals.quarantine": async ({ params, respond, context }) => {
+     await runSkillsProposalWorkspaceHandler({
+       method: "skills.proposals.quarantine",
