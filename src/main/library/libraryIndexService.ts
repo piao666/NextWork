@@ -25,6 +25,7 @@ import type {
   LibraryRecordCandidatesData,
   LocalArtifactItem,
 } from '../../shared/library/types';
+import { isPptxSlidePartPath } from '../../shared/library/slidePartPolicy';
 import {
   buildArtifactFileClientSourceKey,
   buildHtmlShareClientSourceKey,
@@ -150,6 +151,7 @@ export class LibraryIndexService {
   start(): void {
     this.stopped = false;
     this.purgeManagedAssetArtifacts();
+    this.purgePptxSlidePartArtifacts();
     this.rebuildWatchers();
     this.scheduleReconcile(2_000);
   }
@@ -473,7 +475,31 @@ export class LibraryIndexService {
    * 渲染层重扫只负责「不再新增」，删存量只能靠这里。
    */
   private purgeManagedAssetArtifacts(): void {
-    const doneKey = 'library.index.managedAssetPurge.v1';
+    this.purgeExcludedArtifactsOnce(
+      'library.index.managedAssetPurge.v1',
+      'Managed asset purge failed',
+    );
+  }
+
+  /**
+   * 一次性清理历史上被误索引的 PPT 逐页 html（pptx 技能的中间产物）。
+   *
+   * 2026-11-26 诊断包 5b27e039：模型自拟的文件名是 slide1-cover.html 这类
+   * 「数字+后缀」，渲染层当时的忽略规则只认 slideN.html，9 张中间页全部入了
+   * 库，在「我的文件」与会话产物里显示成 9 个「单页 PPT」。
+   *
+   * 不复用 managedAssetPurge.v1 的完成标记：那个标记在存量机器上早已置
+   * true，并进去的话这段清理永远不执行，已入库的行删不掉。完成标记独立，
+   * 判定仍与 isExcludedPath 同源。
+   */
+  private purgePptxSlidePartArtifacts(): void {
+    this.purgeExcludedArtifactsOnce(
+      'library.index.pptxSlidePartPurge.v1',
+      'PPT slide part purge failed',
+    );
+  }
+
+  private purgeExcludedArtifactsOnce(doneKey: string, failureLabel: string): void {
     if (this.getMetadata<boolean>(doneKey)) return;
     try {
       const purgedItemIds: string[] = [];
@@ -490,8 +516,8 @@ export class LibraryIndexService {
     } catch (error) {
       // 不置完成标记，下次启动重试。
       console.warn(
-        '[Library] Failed to purge managed asset artifacts.',
-        getSanitizedFsError('Managed asset purge failed', error),
+        '[Library] Failed to purge excluded artifacts.',
+        getSanitizedFsError(failureLabel, error),
       );
     }
   }
@@ -509,6 +535,7 @@ export class LibraryIndexService {
     // ArchiveWorkspaceArtifact 拷贝到会话 cwd 后再走索引，不受此排除影响。
     if (this.isEngineWorkspaceAssetPath(segments)) return true;
     if (this.isUnderUserDataChild(normalized, 'SKILLs')) return true;
+    if (isPptxSlidePartPath(normalized)) return true;
     const libraryCachePath = path.join(this.userDataPath, 'library');
     return normalized === libraryCachePath || normalized.startsWith(`${libraryCachePath}${path.sep}`);
   }
