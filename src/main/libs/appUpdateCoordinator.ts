@@ -9,9 +9,11 @@ import {
   APP_UPDATE_CHECK_HTTP_ERROR,
   APP_UPDATE_DOWNLOAD_CANCELLED_ERROR,
   APP_UPDATE_DOWNLOAD_FAILED_ERROR,
+  APP_UPDATE_DOWNLOAD_FILE_ERROR,
   APP_UPDATE_FILE_INVALID_ERROR,
   APP_UPDATE_INSTALL_ATTEMPT_LIMIT,
   APP_UPDATE_INSTALL_FAILED_ERROR,
+  APP_UPDATE_INSTALL_FILE_ERROR,
   APP_UPDATE_INSTALL_NO_EFFECT_ERROR,
   APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_MARKER_DETAIL_SEPARATOR,
@@ -79,6 +81,33 @@ type UpdateApiResponse = {
 type StoredAuthTokens = {
   accessToken?: string;
 };
+
+/**
+ * Node.js 文件系统错误都带一个稳定的字符串 code（EACCES / EPERM / ENOSPC /
+ * ENOENT / EBUSY …）。code 与系统语言无关，而 message 是英文或本地化的系统
+ * 文案，所以跨 IPC 只带 code，由渲染层翻成中文。
+ */
+function readNodeFsErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code) ? code : null;
+}
+
+/**
+ * 把更新流程里的失败归一成渲染层能翻译的消息。只做一件事：把 Node 文件
+ * 系统错误折成 `<marker>: <code>`——这类错误的 message 是英文系统文案
+ * （如 "EACCES: permission denied, open '…'"），渲染层无从识别，只有与系统
+ * 语言无关的 code 能稳定归类。其余错误原样透出：「兜底成中文通用句」统一
+ * 由渲染层 formatAppUpdateError 末尾处理，那里才有完整的已知文案表，
+ * 主进程不在这里抢折，否则会埋掉渲染层能精确翻译的系统文案。
+ */
+function normalizeAppUpdateErrorMessage(error: unknown, fileMarker: string): string {
+  const fsCode = readNodeFsErrorCode(error);
+  if (fsCode) {
+    return `${fileMarker}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${fsCode}`;
+  }
+  return error instanceof Error ? error.message : '';
+}
 
 function formatUpdateUrlForLog(rawUrl: string): string {
   if (process.platform !== 'win32') {
@@ -529,7 +558,8 @@ export class AppUpdateCoordinator {
       return { success: true, state: this.getState() };
     } catch (error) {
       console.error('[AppUpdate] install failed:', error);
-      const message = error instanceof Error ? error.message : APP_UPDATE_INSTALL_FAILED_ERROR;
+      const message = normalizeAppUpdateErrorMessage(error, APP_UPDATE_INSTALL_FILE_ERROR)
+        || APP_UPDATE_INSTALL_FAILED_ERROR;
 
       // The verified installer usually survives a failed launch (e.g. the user
       // dismissed the UAC prompt on Windows), so return to Ready and let the
@@ -716,7 +746,8 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
-        errorMessage: error instanceof Error ? error.message : APP_UPDATE_DOWNLOAD_FAILED_ERROR,
+        errorMessage: normalizeAppUpdateErrorMessage(error, APP_UPDATE_DOWNLOAD_FILE_ERROR)
+          || APP_UPDATE_DOWNLOAD_FAILED_ERROR,
       });
     }
   }
