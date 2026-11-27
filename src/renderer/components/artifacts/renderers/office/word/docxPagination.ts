@@ -48,6 +48,13 @@ const MIN_PAGE_FILL_RATIO = 0.94;
 const MAX_PAGE_FILL_RATIO = 1;
 const LAYOUT_WAIT_TIMEOUT_MS = 2000;
 const OVERFLOW_TOLERANCE_PX = 1;
+const DEFAULT_DOCX_PAGE_WIDTH_PX = 794;
+const DEFAULT_DOCX_PAGE_HEIGHT_PX = 1123;
+
+export interface DocxPageFallbackStyle {
+  minHeight?: string;
+  width?: string;
+}
 
 // docx-preview only splits on explicit Word break markers; this pass measures rendered blocks and adds client pages.
 export function getDocxExpectedPageCount(wordDocument: unknown): number | null {
@@ -78,6 +85,8 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
     return { expectedPageCount, pageCount: 0, lowFidelity: false };
   }
 
+  sourcePages.forEach(ensureDocxPageDimensions);
+
   const fillRatio = resolvePageFillRatio(sourcePages.length, expectedPageCount);
   let lowFidelity = false;
 
@@ -94,6 +103,82 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
     pageCount: getDirectDocxPages(wrapper).length,
     lowFidelity,
   };
+}
+
+/**
+ * Word's PAGE / NUMPAGES fields come out of docx-preview unevaluated, so a footer
+ * authored as "Page X of Y" renders as the literal "Page  of" — the field runs are
+ * simply empty. Once pagination has settled, walk the rendered sections in order
+ * and write the real numbers in. Shared by the in-app preview and the share
+ * snapshot so both ends show the same footer.
+ */
+export function supplementDocxPageNumbers(container: HTMLElement): number {
+  const pages = Array.from(container.querySelectorAll<HTMLElement>('section.docx-preview'));
+  const totalPages = pages.length;
+
+  pages.forEach((page, index) => {
+    const pageNumber = index + 1;
+    const scopes = Array.from(page.querySelectorAll<HTMLElement>('header, footer'));
+
+    scopes.forEach(scope => {
+      const textBlocks = Array.from(scope.querySelectorAll<HTMLElement>('p'));
+      const targets = textBlocks.length > 0 ? textBlocks : [scope];
+
+      targets.forEach(target => {
+        const originalText = target.textContent || '';
+        const supplementedText = supplementDocxPageNumberText(originalText, pageNumber, totalPages);
+        if (supplementedText !== originalText) {
+          target.textContent = supplementedText;
+        }
+      });
+    });
+  });
+
+  return totalPages;
+}
+
+function supplementDocxPageNumberText(text: string, pageNumber: number, totalPages: number): string {
+  let result = text;
+  result = result.replace(/第\s*页/g, `第 ${pageNumber} 页`);
+  result = result.replace(/共\s*页/g, `共 ${totalPages} 页`);
+
+  if (/^\s*Page\s*of\s*$/i.test(result)) {
+    return result.replace(/Page\s*of/i, `Page ${pageNumber} of ${totalPages}`);
+  }
+
+  if (/^\s*Page\s*$/i.test(result)) {
+    return result.replace(/Page/i, `Page ${pageNumber}`);
+  }
+
+  return result;
+}
+
+export function getDocxPageFallbackStyle(width: string, minHeight: string): DocxPageFallbackStyle {
+  return {
+    ...(!hasUsablePageLength(width) ? { width: `${DEFAULT_DOCX_PAGE_WIDTH_PX}px` } : {}),
+    ...(!hasUsablePageLength(minHeight) ? { minHeight: `${DEFAULT_DOCX_PAGE_HEIGHT_PX}px` } : {}),
+  };
+}
+
+function ensureDocxPageDimensions(page: HTMLElement): void {
+  const computedStyle = window.getComputedStyle(page);
+  const pageRect = page.getBoundingClientRect();
+  const fallbackStyle = getDocxPageFallbackStyle(
+    pageRect.width > 1 ? computedStyle.width : '',
+    pageRect.height > 1 ? computedStyle.minHeight : '',
+  );
+
+  if (fallbackStyle.width) {
+    page.style.width = fallbackStyle.width;
+  }
+  if (fallbackStyle.minHeight) {
+    page.style.minHeight = fallbackStyle.minHeight;
+  }
+}
+
+function hasUsablePageLength(value: string): boolean {
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) && parsed > 0;
 }
 
 function findDocxWrapper(container: HTMLElement): HTMLElement {

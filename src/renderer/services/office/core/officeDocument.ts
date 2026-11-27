@@ -1,5 +1,5 @@
 import {
-  OFFICE_DOC_EDIT_SAFE_MAX_BYTES, type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
+  type OfficeFileApi, OfficeFileError, type OfficeFileSnapshot, type OfficeOpenResult, type OfficePackageInfo, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 
 /**
@@ -44,6 +44,12 @@ export class OfficeExportRefusal extends Error {
 export interface OfficeDocumentOptions {
   autosaveDelayMs: number;
   logTag: string;
+  /**
+   * The format's editing gate: a larger package opens as a read-only preview instead of the
+   * live editor. The format's session passes its own limit, since each engine freezes at a
+   * different size (see OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT).
+   */
+  editSafeMaxBytes: number;
 }
 
 /** The file a document belongs to; its bytes live in the editor, not here. */
@@ -130,12 +136,14 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     const bytes = opened.recovery?.bytes ?? opened.bytes;
     const initT0 = performance.now();
     console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
-    // 编辑器大文档闸（方案 A，2026-11-23）：编辑器在渲染主线程同步解析整个
-    // 包，没有懒加载路径。>2MB 拒开编辑（TooLarge 提示卡：可预览，预览分块
-    // 加载不卡顿），要编辑走系统 Word/WPS。预览链自己的 8MB 懒加载阈值在
-    // OFFICE_DOC_RENDER_SAFE_MAX_BYTES，两条阈值有意不同。
-    if (bytes.byteLength > OFFICE_DOC_EDIT_SAFE_MAX_BYTES) {
-      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${OFFICE_DOC_EDIT_SAFE_MAX_BYTES}`);
+    // 编辑器大文档闸（2026-11-26，方案 §8.4 B 档：按格式分档，阈值由各自的
+    // editor session 传入）。Word 引擎同步解析整个包、全量排版，没有懒加载
+    // 路径，>2MB 拒开编辑；Sheet/Slides 虚拟滚动、按页构建，暂定 8MB。超限拒开
+    // 编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击，要编辑走
+    // 系统 Word/WPS。预览链自己的懒加载阈值在 OFFICE_DOC_RENDER_SAFE_MAX_BYTES。
+    const limit = this.options.editSafeMaxBytes;
+    if (bytes.byteLength > limit) {
+      console.error(`[OfficeDocDiag] ${this.options.logTag} initialize gate-blocked bytes=${bytes.byteLength} limit=${limit}`);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
       this.opened = undefined;
       this.loading = false;
@@ -151,7 +159,15 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize end elapsedMs=${Math.round(performance.now() - initT0)}`);
     } catch (error) {
       console.error(`[OfficeDocDiag] ${this.options.logTag} initialize failed elapsedMs=${Math.round(performance.now() - initT0)}`, error);
-      this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Unsupported });
+      // 核验方修改（2026-11-26）：load 抛出的带码错误（如 SlidesPackageTooLargeError，
+      // 展开大小/对象数第二道闸）必须按原码发布，否则 TooLarge 被吞成 Unsupported，
+      // UI 走「格式不支持」文案而不是「较大，只读预览」轻提示。只认 OfficeFileError
+      // 值域内的 code，其余错误维持 Unsupported 兜底。
+      const code = (error as { code?: unknown } | null)?.code;
+      const knownCode = typeof code === 'string' && (Object.values(OfficeFileError) as string[]).includes(code)
+        ? code as OfficeFileError
+        : OfficeFileError.Unsupported;
+      this.publish({ status: OfficeSaveState.Error, errorCode: knownCode });
     } finally {
       this.opened = undefined;
       this.loading = false;
@@ -212,7 +228,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
           return;
         }
         this.publish({ status: OfficeSaveState.Saving });
-        const result = await this.api.save(checkpoint);
+        // The checkpoint above already persisted these exact bytes as the recovery draft.
+        const result = await this.api.save({ ...checkpoint, draftWritten: true });
         if (!result.success) {
           if (result.code === OfficeFileError.InUse) {
             // Not a failure: the edits wait in the recovery copy until a refresh finds the file free.

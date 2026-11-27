@@ -251,8 +251,10 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
       const session = this.session(owner, request?.sessionId);
       return this.serial(session.filePath, async () => {
         this.checkWrite(owner, request);
-        // Durably retain the frozen revision even if a conflict or I/O error follows.
-        await this.writeDraft(session, request);
+        // Durably retain the frozen revision even if a conflict or I/O error follows. Autosave
+        // checkpoints first and passes these same bytes, so it flags them and skips the second
+        // write; a standalone save makes no such claim and writes the draft here.
+        if (!request.draftWritten) await this.writeDraft(session, request);
         const version = hash(request.bytes);
         const current = await this.readSnapshot(session.filePath);
         if (await this.resolvePath(session.requestedPath) !== session.filePath) {

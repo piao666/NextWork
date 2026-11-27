@@ -13,7 +13,7 @@ const LOCKING_APPS = 'Excel or WPS';
 
 const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.InvalidFile]: 'The file is not a valid .xlsx workbook.',
-  [OfficeFileError.TooLarge]: 'The workbook exceeds the editor limits (20 MB file, 500,000 stored cells).',
+  [OfficeFileError.TooLarge]: 'The workbook exceeds the 8 MB editor gate; larger files open as a read-only preview instead of the editor. Ask the user to use the system Excel or WPS to edit it, or to reduce its size.',
   [OfficeFileError.Unsupported]: 'The editor cannot open this workbook (encrypted, Strict Open XML, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The Excel editor refused this request.',
   [OfficeFileError.Missing]: 'The workbook was moved or deleted. Ask the user to locate it again in the editor.',

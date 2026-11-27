@@ -60,6 +60,16 @@
 .lobster-office-toolbar-divider { width: 1px; height: 18px; background: rgba(128, 128, 128, .2); margin: 0 4px; }
 .lobster-office-footer { font-size: 11px; opacity: .65; border-top: 1px solid rgba(128, 128, 128, .18); min-height: 34px; }
 .lobster-office-notice { padding: 10px 12px; font-size: 12px; background: rgba(245, 158, 11, .09); flex-shrink: 0; }
+/* A file too large to edit: one quiet bar over the read-only preview, never covering content. */
+.lobster-office-too-large {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: .72;
+  border-bottom: 1px solid rgba(128, 128, 128, .18);
+  flex-shrink: 0;
+}
 .dark .lobster-office-editor { color: #e1e1e1; }
 .dark .lobster-office-toolbar select option { background: #26292d; color: #e1e1e1; }
 

@@ -9,7 +9,7 @@ const LOCKING_APPS = 'PowerPoint or WPS';
 
 const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.InvalidFile]: 'The file is not a valid .pptx presentation.',
-  [OfficeFileError.TooLarge]: 'The presentation exceeds the editor limits (80 MB file, 400 MB expanded).',
+  [OfficeFileError.TooLarge]: 'The presentation exceeds the 8 MB editor gate; larger files open as a read-only preview instead of the editor. Ask the user to use the system PowerPoint or WPS to edit it, or to reduce its size.',
   [OfficeFileError.Unsupported]: 'The editor cannot open this presentation (encrypted, Strict Open XML, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The PowerPoint editor refused this request.',
   [OfficeFileError.Missing]: 'The presentation was moved or deleted. Ask the user to locate it again in the editor.',

@@ -168,8 +168,8 @@ import { localizeArtifactErrorText } from './renderers/errorText';
 import {
   OfficePreviewActionsContext,
   type OfficePreviewZoomControlsConfig,
-} from './renderers/OfficePreviewActionsContext';
-import { OfficeZoomControls } from './renderers/OfficeZoomControls';
+} from './renderers/office/common/OfficePreviewActionsContext';
+import { OfficeZoomControls } from './renderers/office/common/OfficeZoomControls';
 
 const t = (key: string) => i18nService.t(key);
 

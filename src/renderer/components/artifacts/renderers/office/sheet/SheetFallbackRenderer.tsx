@@ -9,11 +9,14 @@ import {
 } from '../common/OfficePreviewActionsContext';
 import { useOfficePreviewZoom } from '../common/OfficeZoomControls';
 import { getExtension } from './excelPreprocess';
+import { createSheetFormulaPreview } from './sheetFormulaPreview';
 
 const t = (key: string) => i18nService.t(key);
 
 interface CellData {
   v: string;
+  formula?: string;
+  pending?: boolean;
   bgColor?: string;
   fontColor?: string;
   bold?: boolean;
@@ -33,6 +36,7 @@ interface SheetData {
   name: string;
   rows: CellData[][];
   colWidths: number[];
+  hasPendingFormulas: boolean;
 }
 
 interface SheetFallbackRendererProps {
@@ -90,6 +94,8 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
     let cancelled = false;
 
     const parse = async () => {
+      setError(null);
+      setSheets([]);
       try {
         const XLSX = await import('xlsx');
         const ext = getExtension(fileName);
@@ -98,7 +104,17 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
               type: 'string',
               FS: ext === '.tsv' ? '\t' : undefined,
             })
-          : XLSX.read(new Uint8Array(data), { type: 'array', cellStyles: true });
+          : XLSX.read(new Uint8Array(data), {
+              type: 'array',
+              cellStyles: true,
+              cellFormula: true,
+              cellNF: true,
+              sheetStubs: true,
+            });
+        // 公式预览：优先用 XLSX 缓存值；无缓存时按受限求值器算（旧链 sheet/ 的能力，
+        // 2026-11-26 合并时回补，新链自创建起就没移植过这里）。
+        const getCellDisplay = await createSheetFormulaPreview(workbook, data, XLSX);
+        if (cancelled) return;
 
         const parsed: SheetData[] = workbook.SheetNames.map(name => {
           const sheet = workbook.Sheets[name];
@@ -112,7 +128,12 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
             for (let c = range.s.c; c <= range.e.c; c++) {
               const addr = XLSX.utils.encode_cell({ r, c });
               const cell = sheet[addr];
-              const cellData: CellData = { v: cell ? cell.w ?? String(cell.v ?? '') : '' };
+              const display = getCellDisplay(name, addr);
+              const cellData: CellData = {
+                v: display.pending ? t('artifactSpreadsheetFormulaPending') : display.text,
+                formula: display.formula,
+                pending: display.pending,
+              };
               const style = cell?.s;
               if (style) {
                 if (style.fgColor?.rgb) cellData.bgColor = `#${style.fgColor.rgb}`;
@@ -141,7 +162,12 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
           }));
           applyMerges(rows, merges);
 
-          return { name, rows, colWidths: sampledColWidths };
+          return {
+            name,
+            rows,
+            colWidths: sampledColWidths,
+            hasPendingFormulas: rows.some(row => row.some(cell => cell.pending)),
+          };
         });
 
         console.error(`[SheetDiag] parse done sheets=${parsed.length} totalRows=${parsed.reduce((n, sh) => n + sh.rows.length, 0)} widths=[${parsed[0]?.colWidths.join(',')}]`);
@@ -230,6 +256,12 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
           ))}
         </div>
       </div>
+
+      {currentSheet.hasPendingFormulas && (
+        <div role="status" className="shrink-0 border-b border-[#e0e0e0] bg-[#f3f4f6] px-3 py-2 text-xs text-[#666]">
+          {t('artifactSpreadsheetFormulaNotice')}
+        </div>
+      )}
 
       <div ref={parentRef} className="flex-1 overflow-auto" onWheel={handleWheelZoom}>
         <div style={{ width: totalWidth, minWidth: '100%' }}>
@@ -394,7 +426,7 @@ const VirtualRows: React.FC<{
                     color: cell.fontColor || (cell.bgColor ? contrastingTextColor(cell.bgColor) : undefined),
                     fontWeight: cell.bold ? 700 : undefined,
                   }}
-                  title={cell.v}
+                  title={cell.formula ? `${cell.v}\n${cell.formula}` : cell.v}
                 >
                   {cell.v}
                 </div>

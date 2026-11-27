@@ -21,6 +21,7 @@ const SHEET_LABELS: OfficeEditorLabels<SheetReadOnlyReason> = {
   editor: 'sheetEditor',
   loading: 'sheetLoading',
   tooLarge: 'sheetTooLarge',
+  tooLargeNotice: 'sheetTooLargeNotice',
   unsupported: 'sheetUnsupported',
   accessFailed: 'sheetAccessFailed',
   inUse: 'sheetInUse',

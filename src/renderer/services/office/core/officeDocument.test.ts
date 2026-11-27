@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
-  type OfficeFileApi, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo,
-  type OfficeRelocateReceipt, type OfficeResult,
+  type OfficeFileApi, OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo,
+  type OfficeRelocateReceipt, type OfficeResult, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 import { SheetHiddenContent, SheetReadOnlyReason } from '../../../../shared/office/sheet/sheetFile';
 import { WordReadOnlyReason } from '../../../../shared/office/word/wordFile';
 import { OfficeDocument, type OfficeEditorPort, OfficeExportRefusal, OfficeSaveState } from './officeDocument';
 
 const AUTOSAVE_MS = 700;
+const MB = 1024 * 1024;
+/** Bytes of a package of the given size; the editors are mocked, so their content is irrelevant. */
+const sizedBytes = (size: number): Uint8Array => new Uint8Array(size);
 const bytes = (value: string): Uint8Array => new TextEncoder().encode(value);
 const success = <T>(value: T): OfficeResult<T> => ({ success: true, value });
 const deferred = <T>() => {
@@ -34,8 +37,8 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
     const api = {
       open: vi.fn(async () => success(file)),
       read: vi.fn(async (): Promise<OfficeResult<OfficeOpenResult<Info>>> => success(file)),
-      checkpoint: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
-      save: vi.fn(async (): Promise<OfficeResult<{ version: string; originalCopyPath?: string }>> => success({ version: 'disk-v2' })),
+      checkpoint: vi.fn(async (_request: OfficeWriteRequest): Promise<OfficeResult<null>> => success(null)),
+      save: vi.fn(async (_request: OfficeWriteRequest): Promise<OfficeResult<{ version: string; originalCopyPath?: string }>> => success({ version: 'disk-v2' })),
       relocate: vi.fn(async (): Promise<OfficeResult<OfficeRelocateReceipt>> => success({ filePath: format.path, version: 'disk-v2' })),
       discardDraft: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
       release: vi.fn(async () => undefined),
@@ -45,13 +48,31 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
       save: vi.fn(async () => bytes('edited')),
       setReadOnly: vi.fn(),
     } satisfies OfficeEditorPort;
-    const document = new OfficeDocument<Info>(file, api, port, { autosaveDelayMs: AUTOSAVE_MS, logTag: '[TestDocument]' });
+    const document = new OfficeDocument<Info>(file, api, port, { autosaveDelayMs: AUTOSAVE_MS, logTag: '[TestDocument]', editSafeMaxBytes: 2 * MB });
     await document.initialize();
     return { document, api, port, file };
   }
 
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  test('an autosave flags the bytes the checkpoint already persisted so the main process does not write the draft twice', async () => {
+    const { document, api } = await harness();
+    document.changed();
+    await document.flush();
+    expect(api.checkpoint).toHaveBeenCalledOnce();
+    expect(api.save.mock.calls[0]).toEqual([expect.objectContaining({ revision: 1, draftWritten: true })]);
+    // The very bytes the checkpoint persisted are the ones the save flags as already durable.
+    expect(api.save.mock.calls[0][0].bytes).toBe(api.checkpoint.mock.calls[0][0].bytes);
+  });
+
+  test('a failed checkpoint never reaches the save that would have claimed the draft', async () => {
+    const { document, api } = await harness();
+    api.checkpoint.mockResolvedValueOnce({ success: false, code: OfficeFileError.Io });
+    document.changed();
+    await document.flush();
+    expect(api.save).not.toHaveBeenCalled();
+  });
 
   test('autosaves without a mounted React subscriber; dirty edits are immediately unsafe', async () => {
     const { document, api } = await harness();
@@ -304,5 +325,91 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
     await document.refresh();
     expect(document.locked).toBe(false);
     expect(port.setReadOnly).toHaveBeenLastCalledWith(false);
+  });
+});
+
+/**
+ * The editing gate is the format's own: Word keeps the 2 MB limit its synchronous layout needs,
+ * while Sheet and Slides (which only lay out what is visible) get the provisional 8 MB limit.
+ * Each case passes the size with the format's limit, exactly as the session does.
+ */
+describe.each([
+  { name: 'Word', path: '/report.docx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word, size: 3 * MB, open: false },
+  { name: 'Word', path: '/report.docx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word, size: MB, open: true },
+  // 验收样本 响应文件_V002.docx = 2,156,025 bytes (2.06 MB): still over the 2 MB Word gate, as
+  // intended — that engine does freeze there. The gate change must not look like it fixed it.
+  { name: 'Word', path: '/响应文件_V002.docx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word, size: 2_156_025, open: false },
+  { name: 'Excel', path: '/book.xlsx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.sheet, size: 3 * MB, open: true },
+  { name: 'Excel', path: '/book.xlsx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.sheet, size: 9 * MB, open: false },
+  { name: 'PowerPoint', path: '/deck.pptx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.slides, size: 3 * MB, open: true },
+  { name: 'PowerPoint', path: '/deck.pptx', limit: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.slides, size: 9 * MB, open: false },
+] as const)('$name editing gate at $size bytes', ({ path, limit, size, open }) => {
+  type Info = OfficePackageInfo & Record<string, unknown>;
+  test(open ? 'opens in the editor' : 'falls back to the read-only preview as TooLarge', async () => {
+    const file: OfficeOpenResult<Info> = { sessionId: 'handle', filePath: path, bytes: sizedBytes(size), version: 'v1', readOnly: [] };
+    const api = {
+      open: vi.fn(async () => success(file)),
+      read: vi.fn(async () => success(file)),
+      checkpoint: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      save: vi.fn(async () => success({ version: 'v2' })),
+      relocate: vi.fn(async (): Promise<OfficeResult<OfficeRelocateReceipt>> => success({ filePath: path, version: 'v2' })),
+      discardDraft: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      release: vi.fn(async () => undefined),
+    } satisfies OfficeFileApi<Info>;
+    const port = {
+      load: vi.fn(async (_bytes: Uint8Array) => undefined), save: vi.fn(async () => sizedBytes(size)), setReadOnly: vi.fn(),
+    } satisfies OfficeEditorPort;
+    const document = new OfficeDocument<Info>(file, api, port, { autosaveDelayMs: AUTOSAVE_MS, logTag: '[TestDocument]', editSafeMaxBytes: limit });
+
+    await document.initialize();
+
+    if (open) {
+      expect(document.getSnapshot().ready).toBe(true);
+      expect(port.load).toHaveBeenCalledOnce();
+    } else {
+      expect(port.load).not.toHaveBeenCalled();
+      expect(document.getSnapshot()).toMatchObject({ ready: false, status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
+    }
+  });
+});
+
+// 核验方补充（2026-11-26）：load 抛出的带码错误必须按原码发布。Slides 的展开
+// 第二道闸（SlidesPackageTooLargeError.code = TooLarge）走的就是这条路；若被
+// 吞成 Unsupported，UI 会显示「格式不支持」而不是「较大，只读预览」轻提示。
+describe('initialize maps coded load failures to their own error code', () => {
+  type Info = OfficePackageInfo & Record<string, unknown>;
+  const setup = (loadError: unknown) => {
+    const file: OfficeOpenResult<Info> = { sessionId: 'handle', filePath: '/deck.pptx', bytes: bytes('small'), version: 'v1', readOnly: [] };
+    const api = {
+      open: vi.fn(async () => success(file)),
+      read: vi.fn(async () => success(file)),
+      checkpoint: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      save: vi.fn(async () => success({ version: 'v2' })),
+      relocate: vi.fn(async (): Promise<OfficeResult<OfficeRelocateReceipt>> => success({ filePath: '/deck.pptx', version: 'v2' })),
+      discardDraft: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      release: vi.fn(async () => undefined),
+    } satisfies OfficeFileApi<Info>;
+    const port = {
+      load: vi.fn(async () => { throw loadError; }), save: vi.fn(async () => bytes('small')), setReadOnly: vi.fn(),
+    } satisfies OfficeEditorPort;
+    return new OfficeDocument<Info>(file, api, port, { autosaveDelayMs: AUTOSAVE_MS, logTag: '[TestDocument]', editSafeMaxBytes: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.slides });
+  };
+
+  test('a TooLarge coded error from load publishes TooLarge, not Unsupported', async () => {
+    const document = setup(Object.assign(new Error('expands past the limit'), { code: OfficeFileError.TooLarge }));
+    await document.initialize();
+    expect(document.getSnapshot()).toMatchObject({ ready: false, status: OfficeSaveState.Error, errorCode: OfficeFileError.TooLarge });
+  });
+
+  test('an unknown error without a recognized code stays Unsupported', async () => {
+    const document = setup(new Error('damaged package'));
+    await document.initialize();
+    expect(document.getSnapshot()).toMatchObject({ ready: false, status: OfficeSaveState.Error, errorCode: OfficeFileError.Unsupported });
+  });
+
+  test('a code outside the OfficeFileError domain is not trusted', async () => {
+    const document = setup(Object.assign(new Error('weird'), { code: 'not-a-real-code' }));
+    await document.initialize();
+    expect(document.getSnapshot()).toMatchObject({ ready: false, status: OfficeSaveState.Error, errorCode: OfficeFileError.Unsupported });
   });
 });

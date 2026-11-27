@@ -1,4 +1,5 @@
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT } from '../../../../shared/office/core/officeFile';
 import type { SlidesPackageInfo } from '../../../../shared/office/slides/slidesFile';
 import { i18nService } from '../../i18n';
 import { themeColorGrid } from '../core/officeColors';
@@ -194,7 +195,10 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   private readonly stopLocale: () => void;
 
   constructor(file: OfficeOpenResult<SlidesPackageInfo>, context: OfficeSessionContext<SlidesPackageInfo>) {
-    super(file, context, { hostClassName: 'lobster-slides-workspace', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[SlidesDocument]' });
+    super(file, context, {
+      hostClassName: 'lobster-slides-workspace', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[SlidesDocument]',
+      editSafeMaxBytes: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.slides,
+    });
     this.stage.tabIndex = 0;
     for (const handle of Object.keys(HANDLES) as Handle[]) {
       const knob = element('span', `lobster-slides-handle lobster-slides-handle-${handle}`);

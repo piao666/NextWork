@@ -62,6 +62,14 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   let opened: OfficeOpenResult<OfficePackageInfo>;
   const drafts = () => path.join(directory, 'drafts');
   const newStore = () => new OfficeFileStore(kit.format, drafts());
+  /** Each recovery draft is staged as a temporary file and renamed into place in the draft directory. */
+  const countDraftWrites = () => {
+    const spy = vi.spyOn(fs, 'rename');
+    return {
+      count: () => spy.mock.calls.filter(([, to]) => path.dirname(String(to)) === drafts() && String(to).endsWith('.draft')).length,
+      restore: () => spy.mockRestore(),
+    };
+  };
   const write = (bytes: Uint8Array, revision: number, baseVersion = opened.version) => ({ sessionId: opened.sessionId, bytes, baseVersion, revision });
   beforeEach(async () => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-office-test-'));
@@ -98,6 +106,42 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
     expect(unwrap(await store.save(1, write(bytes, 1))).version).toBe(hash(bytes));
     expect(await fs.readdir(drafts())).toEqual(['originals']);
     expect((await fs.readdir(directory)).some(name => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  test('an autosave that already checkpointed these bytes writes the recovery draft once, not twice', async () => {
+    const bytes = await kit.variant('自动保存');
+    // One autosave round: checkpoint first, then save with the same bytes marked as checkpointed.
+    const writes = countDraftWrites();
+    try {
+      unwrap(await store.checkpoint(1, write(bytes, 1)));
+      unwrap(await store.save(1, { ...write(bytes, 1), draftWritten: true }));
+      expect(writes.count()).toBe(1);
+    } finally {
+      writes.restore();
+    }
+    expect(await fs.readFile(filePath)).toEqual(Buffer.from(bytes));
+    expect(await fs.readdir(drafts())).toEqual(['originals']);
+  });
+
+  test('a standalone save still writes its own recovery draft', async () => {
+    const bytes = await kit.variant('独立保存');
+    const writes = countDraftWrites();
+    try {
+      unwrap(await store.save(1, write(bytes, 1)));
+      expect(writes.count()).toBe(1);
+    } finally {
+      writes.restore();
+    }
+  });
+
+  test('a save that conflicts keeps the draft the earlier checkpoint wrote', async () => {
+    const mine = await kit.variant('我的编辑');
+    await fs.writeFile(filePath, await kit.variant('外部修改'));
+    unwrap(await store.checkpoint(1, write(mine, 1)));
+    expect(await store.save(1, { ...write(mine, 1), draftWritten: true })).toEqual({ success: false, code: OfficeFileError.Conflict });
+    const restored = unwrap(await newStore().open(2, filePath));
+    expect(Buffer.from(restored.recovery!.bytes)).toEqual(Buffer.from(mine));
+    expect(restored.recovery?.baseVersion).toBe(opened.version);
   });
 
   test('external edits win a conflict and unsaved bytes survive a new process', async () => {

@@ -17,6 +17,8 @@ export interface OfficeSessionOptions {
   autosaveDelayMs: number;
   /** Log tag of the document's saves, e.g. `[SheetDocument]`. */
   logTag: string;
+  /** This format's editing gate; see OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT. */
+  editSafeMaxBytes: number;
 }
 
 /**
@@ -35,7 +37,7 @@ export abstract class OfficeEditorSession<TInfo extends OfficePackageInfo> imple
     this.host.className = options.hostClassName;
     context.parking.appendChild(this.host);
     this.document = new OfficeDocument(file, context.bridge, this, {
-      autosaveDelayMs: options.autosaveDelayMs, logTag: options.logTag,
+      autosaveDelayMs: options.autosaveDelayMs, logTag: options.logTag, editSafeMaxBytes: options.editSafeMaxBytes,
     }, context.reportState);
   }
 

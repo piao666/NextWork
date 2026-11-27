@@ -22,6 +22,7 @@ const SLIDES_LABELS: OfficeEditorLabels<SlidesReadOnlyReason> = {
   editor: 'slidesEditor',
   loading: 'slidesLoading',
   tooLarge: 'slidesTooLarge',
+  tooLargeNotice: 'slidesTooLargeNotice',
   unsupported: 'slidesUnsupported',
   accessFailed: 'slidesAccessFailed',
   inUse: 'slidesInUse',

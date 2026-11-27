@@ -6,6 +6,7 @@ import { commandForSlot, createBrowserAutomationHost, createDocxEditor, type Doc
 import { createT, deepMerge, en, type LocaleStrings, type TranslationKey, zhCN } from '@docx-editor.dev/i18n';
 
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT } from '../../../../shared/office/core/officeFile';
 import { WORD_PACKAGE_LIMITS, type WordPackageInfo } from '../../../../shared/office/word/wordFile';
 import { i18nService } from '../../i18n';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
@@ -68,7 +69,10 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
   private listeners = new Set<() => void>();
 
   constructor(file: OfficeOpenResult<WordPackageInfo>, context: OfficeSessionContext<WordPackageInfo>) {
-    super(file, context, { hostClassName: 'docx-editor lobster-word-surface', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[WordDocument]' });
+    super(file, context, {
+      hostClassName: 'docx-editor lobster-word-surface', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[WordDocument]',
+      editSafeMaxBytes: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word,
+    });
     this.host.addEventListener('keydown', this.noteInput, true);
     this.host.addEventListener('beforeinput', this.noteInput, true);
     this.host.addEventListener('pointerup', this.afterPointerUp, true);

@@ -19,6 +19,7 @@ import { DISABLE_AUTO_FOCUS_KEY, IShortcutService, KeyCode } from '@univerjs/ui'
 import { BehaviorSubject } from 'rxjs';
 
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT } from '../../../../shared/office/core/officeFile';
 import { SHEET_MAX_CELLS, type SheetPackageInfo } from '../../../../shared/office/sheet/sheetFile';
 import { i18nService } from '../../i18n';
 import { OfficeExportRefusal } from '../core/officeDocument';
@@ -35,7 +36,7 @@ import { installAddToChat } from './sheetChatAction';
 import type { SheetSelectionReference } from './sheetChatReference';
 import type { EditorImport } from './sheetEditorImport';
 import { createSheetFileClient, type SheetFileClient } from './sheetFileClient';
-import { measureDigitWidth } from './sheetFonts';
+import { measureDigitWidthNow } from './sheetFonts';
 import { installExcelShortcuts } from './sheetShortcuts';
 import {
   expandThisRowReferences, type FormulaScope, formulaSheetName, IDENTITY_COLUMNS, IDENTITY_ROWS, laterEditsScope, shortenThisRowReferences, transformFormula,
@@ -228,7 +229,10 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
   private themeObserver?: MutationObserver;
 
   constructor(file: OfficeOpenResult<SheetPackageInfo>, context: OfficeSessionContext<SheetPackageInfo>) {
-    super(file, context, { hostClassName: 'lobster-sheet-surface', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[SheetDocument]' });
+    super(file, context, {
+      hostClassName: 'lobster-sheet-surface', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[SheetDocument]',
+      editSafeMaxBytes: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.sheet,
+    });
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -318,8 +322,9 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
     try {
       const fonts = await file.fonts();
       await prepareOfficeFonts([fonts.name, ...fonts.fonts].filter((font): font is string => Boolean(font)));
-      // Column widths count digits of the default font; convert them with the width it really paints at.
-      const digitWidth = measureDigitWidth(fonts.name, fonts.size);
+      // Column widths count digits of the default font; convert them with the width it really paints
+      // at — shaped when the shaper is up, the canvas otherwise.
+      const digitWidth = await measureDigitWidthNow(fonts.name, fonts.size);
       imported = await file.import(digitWidth ? { ...options, digitWidth } : options);
     } catch (error) {
       file.dispose();

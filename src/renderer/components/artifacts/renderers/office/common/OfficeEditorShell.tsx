@@ -18,6 +18,8 @@ export interface OfficeEditorLabels<TReason extends string = string> {
   editor: string;
   loading: string;
   tooLarge: string;
+  /** The one-line bar over the read-only preview of a file that is too large to edit. */
+  tooLargeNotice: string;
   unsupported: string;
   accessFailed: string;
   /** Another program, such as Excel or WPS, holds the file open; shown on opening and while edits wait. */
@@ -72,6 +74,19 @@ export function useOfficeEditorMount(session: OfficeEditorSession<OfficePackageI
 }
 
 /**
+ * A file too large for the live editor: the read-only preview, with one quiet line above it saying
+ * so. Nothing is asked of the user, so a large file still opens on the content.
+ */
+export function OfficeTooLargePreview({ labels, preview }: { labels: OfficeEditorLabels; preview: React.ReactNode }): React.ReactElement {
+  return (
+    <div className="h-full min-h-0 flex flex-col">
+      <p className="lobster-office-too-large" role="status">{t(labels.tooLargeNotice)}</p>
+      <div className="flex-1 min-h-0">{preview}</div>
+    </div>
+  );
+}
+
+/**
  * Opens a file's live editor. While it opens a status shows; when it cannot, the reason comes with
  * the read-only preview, the system app and a retry.
  */
@@ -92,12 +107,11 @@ export function OfficeEditorLoader<TSession extends OfficeEditorSession<OfficePa
   }, [acquire, filePath, attempt]);
   if (result?.success) return <React.Fragment key={result.value.document.file.sessionId}>{children(result.value)}</React.Fragment>;
   if (!result) return <div className="p-6 text-sm opacity-60" role="status">{t(labels.loading)}</div>;
-  // 2026-11-23 拍板：大文档（TooLarge）**直接落回只读预览**，不弹卡不等点击
-  // —— 预览链自带懒加载（分块 + 滚动防抖），点开文件就该看到内容。其余错误
-  // （占用、访问失败等）仍显示原因卡 + 重试。
-  if (result.code === OfficeFileError.TooLarge) {
-    return <div className="h-full min-h-0">{preview}</div>;
-  }
+  // 2026-11-23 拍板 + 2026-11-26 修订：大文档（TooLarge）**直接落回只读预览**，不弹
+  // 卡不等点击 —— 预览链自带懒加载（分块 + 滚动防抖），点开文件就该看到内容。上方只留
+  // 一行轻提示说明这是只读预览、编辑要走系统 Word/WPS，不遮挡内容。其余错误（占用、
+  // 访问失败等）仍显示原因卡 + 重试。
+  if (result.code === OfficeFileError.TooLarge) return <OfficeTooLargePreview labels={labels} preview={preview} />;
   return (
     <div className="h-full min-h-0 flex flex-col">
       <div className="lobster-office-notice" role="status">

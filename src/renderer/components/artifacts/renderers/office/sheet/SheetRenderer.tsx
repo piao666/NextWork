@@ -3,9 +3,10 @@ import React, { useEffect, useState } from 'react';
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
+import { localizeArtifactErrorText } from '../../errorText';
+import { dataUrlToArrayBuffer } from '../../documentFileContent';
 import { getSheetFileName } from './excelPreprocess';
 import { SheetFallbackRenderer } from './SheetFallbackRenderer';
-import { dataUrlToArrayBuffer } from '../../documentFileContent';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -54,7 +55,7 @@ function useSheetFileContent(artifact: Artifact): { data: ArrayBuffer | null; lo
           const buf = await dataUrlToArrayBuffer(artifact.content);
           if (!cancelled) setData(buf);
         } catch (e) {
-          if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+          if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
         } finally {
           if (!cancelled) setLoading(false);
         }
@@ -68,17 +69,17 @@ function useSheetFileContent(artifact: Artifact): { data: ArrayBuffer | null; lo
           if (result?.success && result.dataUrl) {
             setData(await dataUrlToArrayBuffer(result.dataUrl));
           } else {
-            setError(result?.error || 'Failed to read file');
+            setError(localizeArtifactErrorText(result?.error) || t('openFileFailed'));
           }
         } catch (e) {
-          if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+          if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
         } finally {
           if (!cancelled) setLoading(false);
         }
         return;
       }
 
-      setError('No content available');
+      setError(t('artifactNoPreview'));
       setLoading(false);
     };
 

@@ -35,7 +35,7 @@ import {
   repaginateDocx,
   supplementDocxPageNumbers,
   waitForDocxLayout,
-} from '../renderers/docxPagination';
+} from '../renderers/office/word/docxPagination';
 import { extractSnapshotStyles, preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './markdownPreprocess';
 import { fixPptxData } from './pptxFix';
 

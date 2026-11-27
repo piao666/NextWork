@@ -11,7 +11,7 @@ const LOCKING_APPS = 'Word or WPS';
 
 const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.InvalidFile]: 'The file is not a valid .docx package.',
-  [OfficeFileError.TooLarge]: 'The document exceeds the editor limits (25 MB file, 100 MB expanded).',
+  [OfficeFileError.TooLarge]: 'The document exceeds the 2 MB editor gate; larger files open as a read-only preview instead of the editor. Ask the user to use the system Word or WPS to edit it, or to reduce its size.',
   [OfficeFileError.Unsupported]: 'The editor cannot open this document (encrypted, ZIP64 or damaged).',
   [OfficeFileError.Forbidden]: 'The Word editor refused this request.',
   [OfficeFileError.Missing]: 'The document was moved or deleted. Ask the user to locate it again in the editor.',

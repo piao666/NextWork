@@ -1,6 +1,99 @@
 import { unzipSync, type Zippable, zipSync } from 'fflate';
 
+import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { create, elements, NS, type XmlCodec } from './slidesXml';
+
+/**
+ * Limits enforced before a package is inflated. The compressed-size gate in officeDocument
+ * (`OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.slides`, 8 MB) only caps what arrives on disk;
+ * `unzipSync` then expands the whole archive on the renderer's main thread in one synchronous
+ * call, so a small package of highly compressible parts (a few MB of zeros inside images or
+ * media) can still become hundreds of MB and freeze the window. These bound what inflation
+ * would produce.
+ *
+ * 暂定档，待实测回写 — no measured freeze point exists for the slides engine yet:
+ * - an 8 MB compressed pptx normally expands to under 30 MB, so 64 MB leaves roughly 2x room;
+ * - a normal deck has a few hundred parts even at a few hundred slides, so 2000 is far above it.
+ * A package past either is refused as TooLarge and falls back to the read-only preview, exactly
+ * as the compressed-size gate does.
+ */
+export const SLIDES_EXPAND_LIMITS = {
+  maxExpandedBytes: 64 * 1024 * 1024,
+  maxParts: 2000,
+} as const;
+
+/**
+ * Thrown by `SlidesPackage.open` when a package would expand past `SLIDES_EXPAND_LIMITS`.
+ * It carries the same `code` as the main process's `OfficePackageException`, so the editor's
+ * error path can tell a package that is too large from one that is merely damaged.
+ */
+export class SlidesPackageTooLargeError extends Error {
+  readonly code = OfficeFileError.TooLarge;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'SlidesPackageTooLargeError';
+  }
+}
+
+const EOCD_SIGNATURE = 0x06054b50;
+const CENTRAL_ENTRY_SIGNATURE = 0x02014b50;
+/** A zip64 field is written as `0xFFFFFFFF` and its real value goes into a zip64 extra field. */
+const ZIP64_SENTINEL = 0xffffffff;
+
+export interface ZipExpansion {
+  /** Number of central-directory entries (directories included). */
+  entries: number;
+  /** Sum of every entry's declared uncompressed size. */
+  expandedBytes: number;
+}
+
+/**
+ * Read a zip's central directory for the sizes inflation would produce, without inflating.
+ *
+ * Only the End of Central Directory record and the central-directory entries are read; no
+ * compressed data is touched, so this costs a scan over the directory and nothing else. Every
+ * entry's uncompressed size is a `uint32` at offset 24, and its compressed size a `uint32` at
+ * offset 20 of the entry. A zip64 archive stores `0xFFFFFFFF` in either field and puts the real
+ * value into a zip64 extra field; since zip64 is what an archive with such a size needs, both
+ * are treated as "past any limit we accept" and reported as `Infinity`, which the caller refuses.
+ *
+ * `undefined` means the bytes are not a zip this could read (no EOCD, or a directory that does
+ * not end where the EOCD says); `unzipSync` then rejects it on its own, with its own error.
+ */
+export function readZipExpansion(bytes: Uint8Array): ZipExpansion | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // The comment after the EOCD is at most 64 KB, so the record starts within that window.
+  const earliest = Math.max(0, bytes.byteLength - 22 - 0xffff);
+  let end = -1;
+  for (let offset = bytes.byteLength - 22; offset >= earliest; offset--) {
+    if (view.getUint32(offset, true) === EOCD_SIGNATURE) {
+      end = offset;
+      break;
+    }
+  }
+  if (end < 0) return undefined;
+  const entries = view.getUint16(end + 10, true);
+  const directorySize = view.getUint32(end + 12, true);
+  const directoryStart = view.getUint32(end + 16, true);
+  if (entries === 0xffff || directoryStart === ZIP64_SENTINEL || directorySize === ZIP64_SENTINEL) {
+    // A zip64 archive: its real counts and offsets live in a zip64 record this does not read.
+    return { entries: Number.POSITIVE_INFINITY, expandedBytes: Number.POSITIVE_INFINITY };
+  }
+  if (directoryStart + directorySize > end) return undefined;
+  let expandedBytes = 0;
+  let offset = directoryStart;
+  for (let index = 0; index < entries; index++) {
+    // Each entry is 46 fixed bytes plus its name, extra field and comment.
+    if (offset + 46 > bytes.byteLength || view.getUint32(offset, true) !== CENTRAL_ENTRY_SIGNATURE) return undefined;
+    const compressed = view.getUint32(offset + 20, true);
+    const expanded = view.getUint32(offset + 24, true);
+    if (compressed === ZIP64_SENTINEL || expanded === ZIP64_SENTINEL) return { entries, expandedBytes: Number.POSITIVE_INFINITY };
+    expandedBytes += expanded;
+    offset += 46 + view.getUint16(offset + 28, true) + view.getUint16(offset + 30, true) + view.getUint16(offset + 32, true);
+  }
+  return { entries, expandedBytes };
+}
 
 /**
  * A presentation package held as its parts: XML parts are parsed on first use and only the parts
@@ -97,6 +190,15 @@ export class SlidesPackage {
   private constructor(readonly codec: XmlCodec) {}
 
   static open(bytes: Uint8Array, codec: XmlCodec): SlidesPackage {
+    // Check what inflation would cost before paying it: `unzipSync` expands every part in one
+    // synchronous call on the main thread. A package the directory cannot be read from is left
+    // to `unzipSync`, which rejects it with its own error.
+    const expansion = readZipExpansion(bytes);
+    if (expansion && (expansion.expandedBytes > SLIDES_EXPAND_LIMITS.maxExpandedBytes || expansion.entries > SLIDES_EXPAND_LIMITS.maxParts)) {
+      throw new SlidesPackageTooLargeError(
+        `Presentation expands to ${expansion.expandedBytes} bytes in ${expansion.entries} parts, past the ${SLIDES_EXPAND_LIMITS.maxExpandedBytes} byte / ${SLIDES_EXPAND_LIMITS.maxParts} part editing limit`,
+      );
+    }
     const pkg = new SlidesPackage(codec);
     for (const [name, content] of Object.entries(unzipSync(bytes))) {
       if (name.endsWith('/')) continue;

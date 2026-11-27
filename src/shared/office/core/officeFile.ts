@@ -28,14 +28,34 @@ export type OfficeResult<T> = { success: true; value: T } | { success: false; co
 export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
- * 编辑器链（@docx-editor.dev）的拒开阈值（2026-11-23，方案 A 拍板）。
+ * 编辑器链的拒开阈值，按格式分档（2026-11-26，方案 §8.4 B 档；原 2026-11-23
+ * 「方案 A」的 2MB 单档决议只适用于 Word）。
  *
- * 编辑器是「解析整个包 → 全量排版」的同步架构，没有懒加载路径；实测
- * 10MB/29,805 段把渲染进程冻结到会话都切不动（诊断包 2eb16678），2MB
- * 档也会卡数秒。超过此值拒开编辑（TooLarge 提示卡：可预览，预览分块
- * 加载不卡顿），要编辑走系统 Word/WPS。
+ * 三格式的引擎架构不同，冻结点因此不同：
+ * - Word（@docx-editor.dev）：「解析整个包 → 全量排版」的同步架构，没有懒加载
+ *   路径；实测 10MB/29,805 段把渲染进程冻结到会话都切不动（诊断包 2eb16678），
+ *   2MB 档也会卡数秒。故保持 2MB。
+ * - Sheet（@univerjs）与 Slides（自研按页构建）：虚拟滚动 / 按页构建，只有可见
+ *   部分参与排版，没有同步全量排版的痛点；8MB 是**暂定档**，尚无实测冻结点
+ *   支撑，待出冻结数据后回写。
+ *
+ * 超过阈值拒开编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击。
+ * 预览链自己的 8MB 懒加载阈值在 OFFICE_DOC_RENDER_SAFE_MAX_BYTES；Word 的两条
+ * 阈值有意不同（预览可懒加载，编辑器不能）。
  */
-export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES = 2 * 1024 * 1024;
+export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT = {
+  word: 2 * 1024 * 1024,
+  /** 暂定档：Sheet 无实测冻结点。 */
+  sheet: 8 * 1024 * 1024,
+  /** 暂定档：Slides 无实测冻结点。 */
+  slides: 8 * 1024 * 1024,
+} as const satisfies Record<'word' | 'sheet' | 'slides', number>;
+
+/**
+ * Word 的编辑拒开阈值。保留这个导出是为了兼容既有引用；新代码应按格式取
+ * `OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT`，由各自的 editor session 传入。
+ */
+export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES = OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word;
 
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {
@@ -64,6 +84,14 @@ export type OfficeOpenResult<TInfo extends OfficePackageInfo> = OfficeFileSnapsh
 
 export interface OfficeWriteRequest extends OfficeCheckpoint {
   sessionId: string;
+  /**
+   * The caller states that this exact bytes were already durably checkpointed by a
+   * `checkpoint()` call in this same session, so `save()` need not write the recovery draft
+   * again before replacing the file. Autosave always checkpoints first and would otherwise
+   * write the same bytes twice per turn. Omitted by a standalone save, which then writes the
+   * draft itself, exactly as before.
+   */
+  draftWritten?: boolean;
 }
 
 export interface OfficeSaveReceipt {

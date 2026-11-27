@@ -22,6 +22,7 @@ const WORD_LABELS: OfficeEditorLabels<WordReadOnlyReason> = {
   editor: 'wordEditor',
   loading: 'wordLoading',
   tooLarge: 'wordTooLarge',
+  tooLargeNotice: 'wordTooLargeNotice',
   unsupported: 'wordUnsupported',
   accessFailed: 'wordAccessFailed',
   inUse: 'wordInUse',
