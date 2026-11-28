@@ -43,7 +43,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftHomeWorkingDirectory, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
@@ -433,13 +433,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const quickActions = useSelector((state: RootState) => state.quickAction.actions);
   const selectedActionId = useSelector((state: RootState) => state.quickAction.selectedActionId);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
-  const [homePickedFolder, setHomePickedFolder] = useState<string | null>(null);
-  useEffect(() => {
-    // 切 agent 时清空首页"本次选中"态：清掉后展示的是该 agent 自己的默认目录
-    // （选过一次就已写回 agent，见下面的 onWorkingDirectoryChange），
-    // 不会把上一个 agent 的临时选择带过来。
-    setHomePickedFolder(null);
-  }, [currentAgentId]);
+  // 首页手选的工作目录（按 agentId 分别记）。
+  // ⚠️ 必须放 redux：App 里各视图是条件渲染，切到定时任务等菜单时 CoworkView 整个
+  // 卸载，组件状态会丢（2026-11-28 测试反馈：选了目录、没发消息、切菜单再新建对话，
+  // 选的目录没了）。按 agentId 记，切 agent 不会把上一个 agent 的选择带过来。
+  const homePickedFolder = useSelector(
+    (state: RootState) => state.cowork.draftHomeWorkingDirectories[currentAgentId] ?? '',
+  ) || null;
+  const setHomePickedFolder = useCallback((dir: string | null) => {
+    dispatch(setDraftHomeWorkingDirectory({ agentId: currentAgentId, workingDirectory: dir ?? '' }));
+  }, [dispatch, currentAgentId]);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
@@ -1431,11 +1434,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       }
       logCoworkViewModel(`model mode handoff: home → ${tempSessionId} (override=${sessionModelOverride || '(empty)'})`);
       migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
-      // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent
-      // （含主 agent —— 首页选择对所有 agent 一律落库），后续新建对话应回显 agent
-      // 当前默认目录，而不是被首页临时选择一直压着。
-      // ⚠️ 这里清得掉、回显正确的唯一前提是上面那步写回成功；谁要是再把主 agent
-      // 排除在写回之外，就会重现"选完发一条消息，新对话又变回旧文件夹"。
+      // 清掉首页「本次选中」态：选的目录已经随这条消息落进会话 cwd，之后由主进程的
+      // 「上次工作目录」接棒（最近有动静的主 agent 对话的 cwd）。不清的话它会一直
+      // 压在默认值上面。主 agent 的手选**不**写回 agents.working_directory（数据层闸门
+      // 恒落空），所以别指望它落库；数字员工则已由 onWorkingDirectoryChange 写回。
       setHomePickedFolder(null);
       currentSessionIdRef.current = tempSessionId;
       if (isPlanMode) {
@@ -2315,10 +2317,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                     console.warn('[CoworkView] onWorkingDirectoryChange', { dir, currentAgentId });
                     setHomePickedFolder(dir);
                     if (currentAgentId === 'main') {
-                      // 主 agent（2026-11-19 拍板）：选目录只对本次生效——首页回显
-                      // 永远从全局默认目录出发，不再把选择写回 agents.working_directory
-                      // 当默认（旧设计会造成「删了 test 新建对话还是 test」的困惑）。
-                      // 发送时本轮 cwd 由 homeWorkingDirectoryForDisplay 带上。
+                      // 主 agent：选的目录只记在 redux（按 agentId），不写回
+                      // agents.working_directory —— 数据层闸门对主 agent 恒落空，写了也没用。
+                      // 发送时本轮 cwd 由 homeWorkingDirectoryForDisplay 带上，落进会话 cwd；
+                      // 之后的默认目录由主进程的「上次工作目录」接棒（2026-11-28 口径）。
                       return;
                     }
                     // 数字员工：首页选中的目录写回该 agent 的 working_directory——

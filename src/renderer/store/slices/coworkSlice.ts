@@ -112,6 +112,14 @@ interface CoworkState {
   draftSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
   draftCollaborationModes: Record<string, CoworkCollaborationModeType>;
+  /**
+   * 首页手选的工作目录，keyed by agentId（2026-11-28 测试反馈：选了目录、没发消息、
+   * 切到定时任务菜单再新建对话，选的目录丢了）。
+   *
+   * 必须放 redux 而不是 CoworkView 的组件状态：App 里各视图是条件渲染，切菜单时
+   * CoworkView 整个卸载，组件状态随之丢失。与首页草稿（'__home__'）同一道理。
+   */
+  draftHomeWorkingDirectories: Record<string, string>;
   /** Keyed by sessionId, stores the latest proposed plan confirmation UI state. */
   planConfirmations: Record<string, PlanConfirmationStatus>;
   /** Keyed by sessionId, stores ephemeral BTW side-chat windows and messages. */
@@ -172,6 +180,7 @@ const initialState: CoworkState = {
   draftKitIds: {},
   draftSkillIds: {},
   draftCollaborationModes: {},
+  draftHomeWorkingDirectories: {},
   planConfirmations: {},
   btwThreadsBySessionId: {},
   steerDrafts: {},
@@ -1720,6 +1729,21 @@ const coworkSlice = createSlice({
       }
     },
 
+    /**
+     * 设置/清除某 agent 在首页手选的工作目录。空串 = 清除。
+     * 放 redux 是为了在 CoworkView 因切菜单被卸载后仍然保留（见 state 字段注释）。
+     */
+    setDraftHomeWorkingDirectory(state, action: PayloadAction<{ agentId: string; workingDirectory: string }>) {
+      const agentId = action.payload.agentId?.trim();
+      if (!agentId) return;
+      const workingDirectory = action.payload.workingDirectory?.trim() ?? '';
+      if (!workingDirectory) {
+        delete state.draftHomeWorkingDirectories[agentId];
+      } else {
+        state.draftHomeWorkingDirectories[agentId] = workingDirectory;
+      }
+    },
+
     setMediaModels(state, action: PayloadAction<{ image: MediaModel[]; video: MediaModel[] }>) {
       state.mediaModels = action.payload;
     },
@@ -1814,6 +1838,7 @@ export const {
   setPlanConfirmationHandled,
   clearPlanConfirmation,
   setDraftKitIds,
+  setDraftHomeWorkingDirectory,
   setDraftSkillIds,
   setDraftCollaborationMode,
   setMediaModels,

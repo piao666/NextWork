@@ -20,6 +20,7 @@ import {
   clearCurrentSession,
   clearDraftAttachments,
   clearDraftSelectedTextSnippets,
+  setDraftHomeWorkingDirectory,
   setDraftKitIds,
   setDraftPrompt,
   setDraftSkillIds,
@@ -441,6 +442,12 @@ class AgentService {
     store.dispatch(clearDraftSelectedTextSnippets('__home__'));
     store.dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
     store.dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
+    // 首页手选的工作目录跟其它首页草稿同一口径：换员工就清掉，不带给下一个员工。
+    // ⚠️ 只在员工真的换了时清：handleNewChat 也会走这里调 switchAgent(main)，
+    // 用户刚在首页选好目录就点「新建对话」时，不能把他选的目录清掉。
+    if (previousAgentId !== agentId) {
+      store.dispatch(setDraftHomeWorkingDirectory({ agentId: previousAgentId, workingDirectory: '' }));
+    }
 
     store.dispatch(setCurrentAgentId(agentId));
     // 「新建对话」上下文的模型模式记录（HOME_CONTEXT_KEY）跟着上下文一起换：
