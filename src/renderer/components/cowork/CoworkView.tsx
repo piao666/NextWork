@@ -234,12 +234,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   // 链路**：会话激活/状态回落时后台查一次，用户发消息时也顺手 fire-and-forget 查
   // （不 await、不拦截，这轮消息照发——主进程 resolveTaskWorkingDirectory 仍有静默
   // 回退兜底）。查到目录没了才弹恢复窗（选新目录 / 直接落默认目录）。
-  const [workdirRestore, setWorkdirRestore] = useState<{
-    sessionId: string;
-    agentId: string;
+  // 「目录已确认丢失」台账的一条：当时丢失的 cwd + 弹窗「使用默认目录」要落的目录。
+  interface MissingWorkdirEntry {
     missingCwd: string;
     defaultDirectory: string;
-  } | null>(null);
+    agentId: string;
+  }
+  type WorkdirRestoreTarget = MissingWorkdirEntry & { sessionId: string };
+  // 校验「新发现」的丢失。⚠️ 它不是「当前弹窗」的唯一来源 —— 当前弹窗见下面的
+  // activeWorkdirRestore（渲染期由台账 + 这个 state 派生）。
+  const [pendingWorkdirRestore, setPendingWorkdirRestore] = useState<WorkdirRestoreTarget | null>(null);
   const workdirRestoreRef = useRef(false);
   // 「已恢复」台账（session → 用户恢复完成时落库的 cwd）：只防「恢复落库后
   // reducer 里 cwd 未跟上的窗口期」——那段窗口里 activate/send 两条触发腿拿到的
@@ -247,9 +251,38 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   // 不记（2026-11-19 第五只 bug：存在也记账 → 之后才删的目录被当成已恢复吞掉，
   // 弹窗永远不出现）。目录再次真实丢失时 cwd 对不上台账，弹窗照常恢复。
   const resolvedWorkdirsRef = useRef<Map<string, string>>(new Map());
-  // 弹窗互斥：并发 verify 的 MISSING 只落一次弹窗（与上面的台账互补——台账管
-  // 「恢复后 redux 未跟上的窗口期」，这个管「两个查同时在飞」）。
-  const workdirRestoreModalOpenRef = useRef(false);
+  // 「目录已确认丢失」台账（session → 当时丢失的 cwd），2026-11-28。
+  //
+  // 为什么需要它：校验是一次异步 IPC，弹窗只能等结果回来才出 —— 于是每切到一个目录
+  // 被删的会话，都是「会话区先裸露一帧 → 再被弹窗盖住」；切走时弹窗收掉、内容露出，
+  // 切回来又裸露再盖。两个这样的会话来回切就是连续闪（测试报的「页面闪一下」）。
+  //
+  // 记下「这个会话的这个 cwd 已经确认没了」，切回去时首帧就带弹窗，不再裸露。
+  //
+  // 失效：
+  //  - 值是当时的 cwd。会话 cwd 一变（用户恢复过 / 会话内改过目录）就对不上，自动失效。
+  //  - 用户完成恢复时在这里删掉（见 applyRestoredWorkdir）。
+  //  - 目录被删后又建回来：台账会让弹窗照常先出，activate 腿重新校验发现 exists=true
+  //    时把台账清掉并收窗（见 verifySessionWorkingDirectory），不会一直卡着。
+  // ⚠️ 只在「确认丢失」时写。和上面 resolvedWorkdirsRef 一样，「存在」不记。
+  const missingWorkdirsRef = useRef<Map<string, MissingWorkdirEntry>>(new Map());
+  // 台账是 ref，改它本身不会让组件重画 —— 而弹窗是渲染期由台账派生的。所以每次改
+  // 台账都要把这个版本号 +1 来触发重渲染。⚠️ 一律通过下面的 markMissingWorkdir /
+  // clearMissingWorkdir 改台账，别直接碰 missingWorkdirsRef（漏一次就是「台账改了
+  // 弹窗没变」）。
+  const [missingWorkdirsVersion, setMissingWorkdirsVersion] = useState(0);
+  const markMissingWorkdir = useCallback((sessionId: string, entry: MissingWorkdirEntry): void => {
+    missingWorkdirsRef.current.set(sessionId, entry);
+    setMissingWorkdirsVersion((version) => version + 1);
+  }, []);
+  const clearMissingWorkdir = useCallback((sessionId: string): boolean => {
+    const cleared = missingWorkdirsRef.current.delete(sessionId);
+    if (cleared) setMissingWorkdirsVersion((version) => version + 1);
+    return cleared;
+  }, []);
+  // 正在开系统选择器挑恢复目录的会话。期间校验腿不许把该会话写回「已丢失」台账，
+  // 否则弹窗会在系统选择器还开着时被派生出来，变成双层弹窗。
+  const choosingFolderForSessionRef = useRef<string | null>(null);
   const showWorkdirToast = useCallback((messageKey: string) => {
     window.dispatchEvent(
       new CustomEvent('app:showToast', { detail: i18nService.t(messageKey) }),
@@ -286,6 +319,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         // （2026-11-19 实测第五只 bug）：台账本是防「恢复落库后 redux 未跟上」的
         // 窗口期，但「存在也记账」会让**之后才删除**的目录被当成「已恢复过」吞掉
         // ——用户删了 D:\test 再发消息，弹窗永远不出现。台账只在用户完成恢复时写。
+        //
+        // 目录回来了（被删后又建回来，或别处已恢复）：清掉「已丢失」台账并收掉
+        // 因它而首帧带出的弹窗，别让弹窗卡在一个其实能用的目录上。
+        if (clearMissingWorkdir(sessionId)) {
+          console.log(`[WorkdirVerify] directory is back; clearing the missing ledger. session=${sessionId} cwd=${result.cwd}`);
+        }
         return;
       }
       // 已按这个死路径恢复过（等 reducer 跟上的窗口期）：别再弹。
@@ -303,26 +342,35 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         console.log(`[WorkdirVerify] suppressed (dbCwd already restored): ${result.cwd}`);
         return;
       }
-      // 弹窗已在展示（2026-11-19 实测第三只 bug：打开会话的 activate 查与发消息的
-      // send 查并发，两个 exists=false 几乎同时回来各弹一次）。两个并发查只有
-      // 先到的那次能落弹窗；恢复完成关掉弹窗后，后续真实丢失仍会正常再弹。
-      if (workdirRestoreModalOpenRef.current) {
-        console.log(`[WorkdirVerify] suppressed (restore modal already open). dbCwd=${result.cwd}`);
+      const missingCwd = result.cwd || currentCwd;
+      // 已经记在「已丢失」台账里：弹窗由台账在渲染期带出，这里不用再动 state
+      // （也吸收了打开会话的 activate 查与发消息的 send 查并发各弹一次的情况）。
+      if (missingWorkdirsRef.current.get(sessionId)?.missingCwd === missingCwd) {
+        console.log(`[WorkdirVerify] already known missing; modal is derived from the ledger. dbCwd=${missingCwd}`);
         return;
       }
-      console.warn(`[WorkdirVerify] MISSING → showing restore modal. dbCwd=${result.cwd}`);
-      workdirRestoreModalOpenRef.current = true;
-      setWorkdirRestore({
-        sessionId,
-        agentId: sessionAgentId?.trim() || 'main',
-        missingCwd: result.cwd || currentCwd,
+      // 用户正在给这个会话挑恢复目录（系统选择器开着）：此时目录当然还是丢的，
+      // 但不能写回台账 —— 否则弹窗会在选择器还开着时被派生出来，变成双层弹窗。
+      if (choosingFolderForSessionRef.current === sessionId) {
+        console.log(`[WorkdirVerify] suppressed (user is choosing a restore folder). session=${sessionId}`);
+        return;
+      }
+      console.warn(`[WorkdirVerify] MISSING → showing restore modal. dbCwd=${missingCwd}`);
+      // 记入「已丢失」台账：下次切回这个会话时首帧就带弹窗，不再裸露一帧。
+      const entry: MissingWorkdirEntry = {
+        missingCwd,
         defaultDirectory: result.defaultDirectory || '',
-      });
+        agentId: sessionAgentId?.trim() || 'main',
+      };
+      markMissingWorkdir(sessionId, entry);
+      // 首次发现时 redux 可能还没把 currentSession 换成这个会话（activate 腿抢在
+      // loadSession 之前）：state 记一份，等 currentSession 到位后由派生逻辑接上。
+      setPendingWorkdirRestore({ ...entry, sessionId });
     } catch (error) {
       // 校验腿失败不阻断任何东西。
       console.warn('[CoworkView] working directory verify failed:', error);
     }
-  }, []);
+  }, [clearMissingWorkdir, markMissingWorkdir]);
 
   // 会话激活 / cwd 变化 / 在飞轮跑完回落时后台查一次（异步，与对话无关）。
   useEffect(() => {
@@ -333,36 +381,63 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     void verifySessionWorkingDirectory(sessionId, currentSession?.agentId, cwd, 'session-activate');
   }, [currentSession?.id, currentSession?.cwd, currentSession?.status, currentSession?.agentId, verifySessionWorkingDirectory]);
 
-  // 2026-11-20：切换会话时旧会话的恢复弹窗立即收掉。弹窗（2026-11-20 起只覆盖右侧
-  // 对话区、不锁侧边栏）指向的是它弹出的那个会话；用户切走说明先去干别的了，旧会话
-  // 的恢复诉求不该挡住新会话 —— 新会话激活腿会自己再校验，真丢了会对新会话再弹。
-  // 旧会话切回来时 redux cwd 仍是死路径，activate 腿照常再弹一次（d548f15eb 的台账
-  // 只吸收「已恢复落库」的窗口期，不吞未处理的丢失）。
-  useEffect(() => {
-    if (!workdirRestore) return;
-    if (currentSession?.id && workdirRestore.sessionId !== currentSession.id) {
-      console.log(
-        `[WorkdirVerify] session switched (${workdirRestore.sessionId} → ${currentSession.id}); dismissing restore modal.`,
-      );
-      workdirRestoreModalOpenRef.current = false;
-      setWorkdirRestore(null);
+  // 恢复弹窗「现在该不该弹、弹谁」——渲染期派生，不靠 effect 逐帧搬 state。
+  //
+  // 2026-11-28 之前是：切走时 effect 把 workdirRestore 清空 → 等校验 IPC 回来 →
+  // 再 setWorkdirRestore。中间那一帧会话区裸露，于是两个目录被删的会话来回切就是
+  // 连续闪（测试报的「页面闪一下」）。
+  //
+  // 现在：目标会话在「已丢失」台账里、且 redux 里的 cwd 正是当时丢失的那个 ⇒ 首帧
+  // 就带弹窗。校验照常在后台跑（目录回来了会清台账，见 verifySessionWorkingDirectory）。
+  // 台账里没有的（第一次进这个会话 / 已恢复过）才需要等校验结果，用 state 顶上。
+  const currentSessionCwd = currentSession?.cwd?.trim() || '';
+  const currentSessionId = currentSession?.id;
+  // 台账是 ref，这里是渲染期读它。版本号唯一的作用就是让本次渲染「订阅」台账的
+  // 变化：markMissingWorkdir / clearMissingWorkdir 每次改台账都会把它 +1。
+  // ⚠️ 别因为这行「没用到」就删掉 —— 删了之后台账变了组件不重画，弹窗会卡住不消失。
+  void missingWorkdirsVersion;
+  const knownMissing = currentSessionId
+    ? missingWorkdirsRef.current.get(currentSessionId)
+    : undefined;
+  const activeWorkdirRestore = ((): WorkdirRestoreTarget | null => {
+    // ① 台账命中：这个会话的这个 cwd 已确认丢失 → 首帧就弹。
+    // 「使用默认目录」用台账里记下的那个值（校验结果带回来的，与主进程回退同源），
+    // 不能取 state 里的 —— 命中台账时 state 可能属于别的会话或为空，拿到空串会让
+    // 按钮点了没反应。
+    if (currentSessionId && knownMissing && knownMissing.missingCwd === currentSessionCwd) {
+      return { ...knownMissing, sessionId: currentSessionId };
     }
-  }, [currentSession?.id, workdirRestore]);
+    // ② 台账没命中：只在 state 恰好属于当前会话时才弹（校验新发现的丢失）。
+    if (pendingWorkdirRestore && pendingWorkdirRestore.sessionId === currentSessionId) {
+      return pendingWorkdirRestore;
+    }
+    return null;
+  })();
 
   /**
    * 把恢复后的目录落到库里并收尾（用户在弹窗里二选一之后）。
-   * ⚠️ restore 目标由调用方显式传入，不能从 state 读：handleRestoreChooseFolder
-   * 开系统选择器前会把 workdirRestore 清成 null（避免双层弹窗），选择器返回后
-   * state 里已经没有恢复目标——2026-11-19 实测第七只 bug：函数式 setState 读到
-   * null 直接 return，「选择文件夹」选完目录根本没落库，切回来又弹。
+   * ⚠️ restore 目标由调用方显式传入，不能在函数体里重读 state / 台账：
+   * handleRestoreChooseFolder 开系统选择器前会把这条移出「已丢失」台账
+   * （否则弹窗会与系统选择器叠成双层），选择器返回后台账里已经没有恢复目标 ——
+   * 2026-11-19 实测第七只 bug 就是这么来的：读不到目标直接 return，「选择文件夹」
+   * 选完目录根本没落库，切回来又弹。
    */
   const applyRestoredWorkdir = useCallback(
     (restore: { sessionId: string; agentId: string }, dir: string) => {
-      workdirRestoreModalOpenRef.current = false;
-      setWorkdirRestore(null);
-      // 目录拿不到（verify 异常腿）也要能收尾，否则弹窗永远关不掉。
+      // 先清「已丢失」台账：弹窗是渲染期由台账派生的，台账一清弹窗立即消失。
+      // ⚠️ 必须删：恢复后 redux 里的 cwd 要过一会儿才更新，那段时间 cwd 还是旧的
+      // 死路径、仍与台账对得上 —— 不删的话用户点了按钮弹窗还挡在那儿。
+      clearMissingWorkdir(restore.sessionId);
+      // state 只清「就是这个会话的」那一份，不动别的会话的。
+      setPendingWorkdirRestore((pending) => (
+        pending && pending.sessionId === restore.sessionId ? null : pending
+      ));
       if (!dir.trim()) {
-        console.warn('[CoworkView] restore resolved without a directory; dismissing.');
+        // 目录拿不到也要能把弹窗收掉（上面已清台账），否则弹窗永远关不掉。
+        // 但这不等于恢复成功：会话 cwd 仍是死路径，下次激活会重新校验并再弹。
+        console.warn('[CoworkView] restore resolved without a directory; dismissed without persisting.', {
+          sessionId: restore.sessionId,
+        });
         return;
       }
       const normalizedDir = dir.trim();
@@ -378,16 +453,26 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       );
       showWorkdirToast('coworkWorkdirRestoreApplied');
     },
-    [showWorkdirToast],
+    [clearMissingWorkdir, showWorkdirToast],
   );
 
+  // 临时把某会话移出「已丢失」台账（并清掉它的 state），让弹窗消失。
+  // 弹窗可能来自台账（再次进入）也可能来自 state（首次发现），两边都清才能保证消失。
+  const suspendWorkdirRestore = useCallback((sessionId: string): void => {
+    clearMissingWorkdir(sessionId);
+    setPendingWorkdirRestore((pending) => (
+      pending && pending.sessionId === sessionId ? null : pending
+    ));
+  }, [clearMissingWorkdir]);
+
   const handleRestoreChooseFolder = useCallback(async () => {
-    const restore = workdirRestore;
+    const restore = activeWorkdirRestore;
     if (!restore) return;
-    // 先关弹窗再开系统选择器，避免双层弹窗。restore 目标已捕获到局部变量，
-    // 后续落库不依赖 state。
-    workdirRestoreModalOpenRef.current = false;
-    setWorkdirRestore(null);
+    // restore 目标已捕获到局部变量，后续落库不依赖 state / 台账。
+    // 先关弹窗再开系统选择器，避免双层弹窗：弹窗是渲染期由台账派生的，所以要把
+    // 台账里这条**移出**（光清 state 没用）。
+    suspendWorkdirRestore(restore.sessionId);
+    choosingFolderForSessionRef.current = restore.sessionId;
     let pickedPath: string | null = null;
     try {
       const result = await window.electron?.dialog?.selectDirectory?.();
@@ -395,22 +480,30 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     } catch (error) {
       console.error('[CoworkView] failed to select a restore folder:', error);
     }
+    choosingFolderForSessionRef.current = null;
+    // 选了不被允许的目录：把台账放回去，弹窗重新出现让用户重选。
+    // ⚠️ 用 restore（弹窗当时代表的那条）还原，不能依赖「移出前的返回值」：首次发现
+    // 丢失时弹窗是从 state 来的、台账里本来就没有东西，
+    // 照那个还原等于弹窗消失、也不落库，用户既没恢复成功也看不到弹窗。
+    // 走 markMissingWorkdir 写台账：它会触发重渲染，之后切回这个会话也是首帧带弹窗。
+    const resumeWorkdirRestore = (): void => {
+      const { sessionId, ...entry } = restore;
+      markMissingWorkdir(sessionId, entry);
+    };
     if (pickedPath) {
       // 选目录护栏（口径同 FolderSelectorPopover）：磁盘根目录 / 安装目录内不接受。
       const isDriveRoot = window.electron?.platform === 'win32'
         && /^[a-zA-Z]:[/\\]?$/.test(pickedPath.trim());
       if (isDriveRoot) {
         showWorkdirToast('folderDriveRootNotAllowed');
-        workdirRestoreModalOpenRef.current = true;
-        setWorkdirRestore(restore);
+        resumeWorkdirRestore();
         return;
       }
       try {
         const installDirectory = await window.electron?.appInfo?.getInstallDirectory?.();
         if (installDirectory && isInsideInstallDirectory(pickedPath, installDirectory)) {
           showWorkdirToast('folderInsideInstallDirNotAllowed');
-          workdirRestoreModalOpenRef.current = true;
-          setWorkdirRestore(restore);
+          resumeWorkdirRestore();
           return;
         }
       } catch (error) {
@@ -422,7 +515,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
     // 选择器取消/失败 = 「否」：直接落默认目录（与需求口径一致，不挂起等用户）。
     applyRestoredWorkdir(restore, restore.defaultDirectory);
-  }, [workdirRestore, applyRestoredWorkdir, showWorkdirToast]);
+  }, [activeWorkdirRestore, applyRestoredWorkdir, markMissingWorkdir, showWorkdirToast, suspendWorkdirRestore]);
 
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
@@ -2237,15 +2330,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       ) : currentSession ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
-          {workdirRestore && (
+          {activeWorkdirRestore && (
             <WorkdirRestoreModal
-              missingCwd={workdirRestore.missingCwd}
-              defaultDirectory={workdirRestore.defaultDirectory}
+              missingCwd={activeWorkdirRestore.missingCwd}
+              defaultDirectory={activeWorkdirRestore.defaultDirectory}
               onChooseNewFolder={() => {
                 void handleRestoreChooseFolder();
               }}
               onUseDefault={() => {
-                applyRestoredWorkdir(workdirRestore, workdirRestore.defaultDirectory);
+                applyRestoredWorkdir(activeWorkdirRestore, activeWorkdirRestore.defaultDirectory);
               }}
             />
           )}
