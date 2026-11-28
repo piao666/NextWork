@@ -207,14 +207,20 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * 进化周期（天）。夹到引擎 schema 的 [0, 30]；非数字一律回默认 1 天
  * （**不是 0** —— 0 是「不扫」，一个坏值不该把扫描整个关掉）。
  *
- * ⚠️ **2026-10-31：必须用 `Number()`，不能用 `Number.parseInt`。** 界面上新增了
- * 1/5/10 分钟的**调试档位**，它们以小数天下发（1 分钟 = 0.0006944… 天）。
- * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，用户选了分钟档
- * 却发现永远扫不到，且这个错位是无声的（写进去的值在库里是 0.000694 看着还对）。
+ * ⚠️ **必须用 `Number()`，不能用 `Number.parseInt`。** 库里可能存着小数天
+ * （2026-10-31 的 1/5/10 分钟调试档位留下的：1 分钟 = 0.0006944… 天）。
+ * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，且这个错位是无声的。
  *
  * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
  * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
+ *
+ * 【2026-11-28】调试分钟档已删（与 2026-11-01 c4cfcc743 同口径；11-02、11-22 两度
+ * 恢复用于测试，测试完毕再次删除）。下拉里已经选不到分钟档，但**存量**落盘的
+ * (0, 1) 小数天若原样读回，按钮会一直显示「1分钟」。所以这里把 (0, 1) 归一到 1 天：
+ *   · **0 保留** —— 它是「不扫」（用户关掉自主进化时下发的合法值），不能被归一成 1 天；
+ *   · (0, 1) → 1（最小的天档），≥ 1 的值原样。
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**不回滚**，天档行为不变。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -222,7 +228,9 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   }
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
+  const clamped = Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
+  // 分钟档调试残留：(0, 1) 的小数天读回时归一到 1 天；0 = 不扫，原样保留。
+  return clamped > 0 && clamped < 1 ? DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS : clamped;
 }
 
 /**

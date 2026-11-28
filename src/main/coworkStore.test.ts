@@ -1557,6 +1557,53 @@ test('getConfig defaults OpenClaw heartbeat to disabled when config is missing',
   expect(config.openClawHeartbeatEnabled).toBe(false);
 });
 
+/**
+ * 自进化扫描周期的读回口径（2026-11-28）。调试用的 1/5/10 分钟档已从下拉里删除，
+ * 但**存量**落盘的分钟级小数天（1 分钟 = 1/1440 ≈ 0.0006944 天）还会留在库里。
+ * 读回时若原样放行，周期按钮会一直显示「1分钟」（下拉里却已经选不到它）。
+ * 同一个坑 2026-11-01 修过一次（c4cfcc743），11-22 恢复调试档时又改了回去 ——
+ * 这里把它钉住。
+ */
+describe('skillWorkshopScanIntervalDays 读回', () => {
+  const readBack = (raw: string) => {
+    store.setConfig({ skillWorkshopScanIntervalDays: Number(raw) });
+    return store.getConfig().skillWorkshopScanIntervalDays;
+  };
+
+  test('未设置时默认 1 天（不是 0 —— 0 是「不扫」）', () => {
+    expect(store.getConfig().skillWorkshopScanIntervalDays).toBe(1);
+  });
+
+  test('库里残留的 1 分钟（1/1440 天）读回归一到 1 天', () => {
+    expect(readBack('0.0006944444444444445')).toBe(1);
+  });
+
+  test('5 分钟、10 分钟的残留同样归一到 1 天', () => {
+    expect(readBack(String(5 / 1440))).toBe(1);
+    expect(readBack(String(10 / 1440))).toBe(1);
+  });
+
+  test('任何 (0, 1) 的小数天都归一到 1 天', () => {
+    expect(readBack('0.5')).toBe(1);
+    expect(readBack('0.999')).toBe(1);
+  });
+
+  test('0 原样保留 —— 它是「不扫」，是关掉自主进化时下发的合法值', () => {
+    expect(readBack('0')).toBe(0);
+  });
+
+  test('天档 1 / 3 / 7 原样读回', () => {
+    expect(readBack('1')).toBe(1);
+    expect(readBack('3')).toBe(3);
+    expect(readBack('7')).toBe(7);
+  });
+
+  test('超过上限 30 夹到 30；负数夹到 0', () => {
+    expect(readBack('45')).toBe(30);
+    expect(readBack('-2')).toBe(0);
+  });
+});
+
 // 原 `backfillEmptyAgentModels assigns the current default model to empty agents only`
 // 于 2026-10-26 删除：该方法连同 main.ts 里的启动调用一起下线（`agents.model` 空
 // 现在的语义是「这个员工跟随 auto」，回填会让那条口径每次重启就作废，见
