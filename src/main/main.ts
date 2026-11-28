@@ -524,6 +524,7 @@ import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeE
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
+import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -3309,6 +3310,47 @@ const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: strin
   const explicitWorkingDirectory = options.cwd?.trim();
   if (explicitWorkingDirectory) return explicitWorkingDirectory;
   return resolveAgentDefaultWorkingDirectory(options.agentId);
+};
+
+/**
+ * 主 agent 新建对话的工作目录判定（2026-11-28 用户拍板，口径见 newSessionWorkingDirectory.ts）：
+ * 上次工作目录（最近有动静的主 agent 对话的 cwd）还在就用它，已被删除则直接落默认
+ * project 目录，不弹窗、不重建。
+ *
+ * 为什么要抢在 resolveSessionWorkingDirectory / resolveTaskWorkingDirectory 之前：
+ * 后两者遇到不存在的目录会 mkdirSync 递归建出来，刚被用户删掉的目录会被原样重建，
+ * 永远落不到默认 project 目录。
+ *
+ * 只管主 agent。数字员工、显式传了目录（首页手选）一律返回 null，调用方照旧走原解析。
+ *
+ * ⚠️ 必须在 createSession **之前**调用：新会话一落库，它自己就成了 updated_at 最新的
+ * 主 agent 对话，「上次工作目录」会被它自己顶掉。
+ */
+const resolveNewMainAgentSessionWorkingDirectory = (options: { cwd?: string; agentId?: string }): {
+  workingDirectory: string;
+  fellBackToDefaultProject: boolean;
+} | null => {
+  const resolved = resolveNewSessionWorkingDirectory({
+    cwd: options.cwd,
+    agentId: options.agentId,
+    lastWorkingDirectory: getCoworkStore().getMainAgentLastWorkingDirectory(),
+    fallbackWorkingDirectory: getCoworkStore().getConfig().workingDirectory.trim(),
+    defaultProjectDirectory: resolveDefaultProjectDirectory(),
+    isExistingDirectory: (dir) => {
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    },
+  });
+  if (!resolved) return null;
+  if (resolved.fellBackToDefaultProject) {
+    console.warn(
+      `[Cowork] last working directory is missing; new main agent sessions use the default project directory instead: ${resolved.workingDirectory}`,
+    );
+  }
+  return { workingDirectory: resolved.workingDirectory, fellBackToDefaultProject: resolved.fellBackToDefaultProject };
 };
 
 /**
@@ -13050,7 +13092,10 @@ if (!gotTheLock) {
         const coworkStoreInstance = getCoworkStore();
         const config = coworkStoreInstance.getConfig();
         const systemPrompt = options.systemPrompt?.trim() || undefined;
-        const selectedTaskDirectory = resolveSessionWorkingDirectory({
+        const selectedTaskDirectory = resolveNewMainAgentSessionWorkingDirectory({
+          cwd: options.cwd,
+          agentId: options.agentId,
+        })?.workingDirectory ?? resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
         });
@@ -14758,7 +14803,10 @@ if (sessionAgentId !== 'main') {
         // 产品与 Agent 指令现在由 OpenClaw workspace 承载（app 侧不再拼装），
         // 这里只落库本轮选中的能力上下文，与 'cowork:session:start' 保持一致。
         const systemPrompt = options.systemPrompt?.trim() || undefined;
-        const selectedTaskDirectory = resolveSessionWorkingDirectory({
+        const selectedTaskDirectory = resolveNewMainAgentSessionWorkingDirectory({
+          cwd: options.cwd,
+          agentId: options.agentId,
+        })?.workingDirectory ?? resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
         });
@@ -16223,6 +16271,31 @@ if (sessionAgentId !== 'main') {
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to get config',
+      };
+    }
+  });
+
+  /**
+   * 主 agent **新建对话**将使用的默认工作目录（2026-11-28 用户拍板）：上次工作目录
+   * （最近有动静的主 agent 对话的 cwd）还在就返回它；已被删除则返回默认 project 目录。
+   * 给首页回显用——让「显示的目录」与 cowork:session:start 实际落库的 cwd 同源。
+   *
+   * 只读，不建目录、不改库：谁都不会被这条查询改写。
+   */
+  ipcMain.handle(CoworkIpcChannel.ResolveNewSessionWorkingDirectory, async () => {
+    try {
+      const resolved = resolveNewMainAgentSessionWorkingDirectory({ agentId: AgentId.Main });
+      const defaultProjectDirectory = resolveDefaultProjectDirectory();
+      return {
+        success: true,
+        workingDirectory: resolved?.workingDirectory || defaultProjectDirectory,
+        defaultProjectDirectory,
+        fellBackToDefaultProject: resolved?.fellBackToDefaultProject ?? true,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to resolve the working directory',
       };
     }
   });

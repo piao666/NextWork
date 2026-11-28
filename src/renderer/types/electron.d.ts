@@ -1317,6 +1317,15 @@ interface IElectronAPI {
       defaultDirectory?: string;
       error?: string;
     }>;
+    /** 主 agent 新建对话将用的默认工作目录（上次工作目录；它被删了则是默认 project 目录）。 */
+    resolveNewSessionWorkingDirectory: () => Promise<{
+      success: boolean;
+      workingDirectory?: string;
+      defaultProjectDirectory?: string;
+      /** 上次工作目录已不存在，本次落到了默认 project 目录。 */
+      fellBackToDefaultProject?: boolean;
+      error?: string;
+    }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;

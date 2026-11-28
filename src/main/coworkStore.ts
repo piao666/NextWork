@@ -2415,6 +2415,42 @@ this.writeSessionProjections([id], () => {
     return deduped;
   }
 
+  /**
+   * 主 agent 的「上次工作目录」（2026-11-28 用户拍板）：最近有动静的主 agent 对话的 cwd。
+   *
+   * 主 agent 没有设置默认目录的入口，所以新建对话的默认目录就是上次用的那个。
+   *
+   * 为什么按 updated_at 而不是 created_at：用户可能一直在用好几天前建的旧对话，按创建
+   * 时间取会落到另一个更新建、却没在用的对话上。updated_at 只在一轮对话真实开始/结束
+   * （状态变化）时刷新（见 updateSession），点开看一眼、重命名、改目录都不动它 —— 所以
+   * 「最近有动静」=「最近真的在里面发过消息」。
+   *
+   * 只算主 agent 的顶层对话：数字员工、子任务会话（物化子会话）、定时任务的会话都不算，
+   * 它们的目录不代表用户在主对话里选过的。
+   *
+   * ⚠️ 不能直接复用 listRecentCwds：它不分 agent、不分顶层/子任务，也没有「最近」的概念
+   * （按目录去重后是一组最近用过的目录），取它的第一项会混进子任务和定时任务的目录。
+   *
+   * ⚠️ 顶层判定是「且」：parent_session_id 为空 **且** 不是 fork 出来的分支。别照抄
+   * VISIBLE_SESSION_PREDICATE —— 那个是「或」（子会话只要 fork_mode 是默认值就满足），
+   * 用在这里会把子任务的目录当成主 agent 的上次工作目录。
+   */
+  getMainAgentLastWorkingDirectory(): string {
+    const row = this.getOne<{ cwd: string }>(
+      `SELECT s.cwd
+       FROM cowork_sessions s
+       WHERE (s.agent_id = ? OR s.agent_id IS NULL OR TRIM(s.agent_id) = '')
+         AND s.cwd IS NOT NULL AND TRIM(s.cwd) != ''
+         AND s.parent_session_id IS NULL
+         AND COALESCE(s.fork_mode, 'none') = 'none'
+         AND s.scheduled_task_id IS NULL
+       ORDER BY s.updated_at DESC
+       LIMIT 1`,
+      [AgentId.Main],
+    );
+    return row?.cwd?.trim() || '';
+  }
+
   countSessionMessages(sessionId: string): number {
     const row = this.db
       .prepare('SELECT COUNT(*) as count FROM cowork_messages WHERE session_id = ?')

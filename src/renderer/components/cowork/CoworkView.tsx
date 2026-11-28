@@ -446,17 +446,40 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
-  // 首页工作目录（2026-11-19 用户拍板方案 1 第二条：主 agent 新建对话永远用
-  // 全局默认目录）：
-  //  - 主 agent：一律 cowork_config.workingDirectory（~/NextWork/project），
-  //    **不再**带出库里 agents.working_directory 记住的上次选择（2026-10-09 的
-  //    「记住上次选择」设计在主 agent 上废止——用户实测「删了 test 之后新建对话
-  //    还是 test」观感混乱；数字员工保留该行为）。
+  // 首页工作目录：
+  //  - 主 agent（2026-11-28 用户拍板）：以上次工作目录为准 —— 主 agent 没有「设置默认
+  //    目录」的入口，默认就是他上次用的那个（最近有动静的主 agent 对话的 cwd）。它还在
+  //    就用它；已被删除则直接用默认 project 目录，不弹窗。
+  //    值由主进程解析（resolveNewSessionWorkingDirectory），与 cowork:session:start 实际
+  //    落库的 cwd 同源。下面那套 statFile 探测对主 agent 不参与（见那边的 early return）。
+  //    它取代了 2026-11-19 的「主 agent 一律全局默认目录」口径。
   //  - 数字员工：agent 配的默认文件夹，空时同样兜底全局默认目录。
   // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空。
+  const [mainAgentDefaultWorkingDirectory, setMainAgentDefaultWorkingDirectory] = useState('');
+  const resolveMainAgentDefaultWorkingDirectory = useCallback(async () => {
+    const resolve = window.electron?.cowork?.resolveNewSessionWorkingDirectory;
+    if (!resolve) return;
+    try {
+      const result = await resolve();
+      if (!result?.success) return;
+      console.log(
+        `[CoworkView] main agent default working directory resolved: ${result.workingDirectory} (fellBackToDefaultProject=${result.fellBackToDefaultProject === true})`,
+      );
+      setMainAgentDefaultWorkingDirectory(result.workingDirectory?.trim() || '');
+    } catch (error) {
+      console.warn('[CoworkView] failed to resolve the main agent default working directory:', error);
+    }
+  }, []);
+  // 「上次工作目录」是会变的：在哪个对话里发消息，哪个对话的目录就成了下次的默认。
+  // 所以不能只在挂载时查一次 —— 每次回到首页（发完消息点「新建对话」、从旧对话切回
+  // 首页）都重新解析。手选了目录时不重查，免得 IPC 回来把用户刚选的显示冲掉。
+  useEffect(() => {
+    if (currentAgentId !== 'main' || shouldPresentConversation || homePickedFolder) return;
+    void resolveMainAgentDefaultWorkingDirectory();
+  }, [currentAgentId, shouldPresentConversation, homePickedFolder, resolveMainAgentDefaultWorkingDirectory]);
   const currentAgentWorkingDirectory = (
     currentAgentId === 'main'
-      ? ''
+      ? (mainAgentDefaultWorkingDirectory || config.workingDirectory || '')
       : currentAgent?.workingDirectory?.trim()
   ) || config.workingDirectory || '';
   const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
@@ -480,6 +503,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     let cancelled = false;
     // 用户本轮刚手选的目录不探测：它优先于库值，探测它等于否定用户的选择。
     if (homePickedFolder) {
+      setAgentDefaultDirUsable(true);
+      return;
+    }
+    // 主 agent 不走这套探测：它的目录已由主进程做过存在性判定（见上面
+    // mainAgentDefaultWorkingDirectory）。这里再判一次，判死后的回落值
+    // config.workingDirectory 恰恰就是那个已不存在的目录，等于把判定结果又改回去。
+    if (currentAgentId === 'main') {
       setAgentDefaultDirUsable(true);
       return;
     }
@@ -512,11 +542,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentAgentWorkingDirectory, homePickedFolder]);
+  }, [currentAgentWorkingDirectory, currentAgentId, homePickedFolder]);
   const homeWorkingDirectoryForDisplay = agentDefaultDirUsable
     ? effectiveHomeWorkingDirectory
     // 死路径不展示：回退全局默认目录（可能为空串=显示「未选择文件夹」，
-    // 比"回显一个不存在的 D:\test"更诚实）。
+    // 比"回显一个不存在的 D:\test"更诚实）。只对数字员工生效——主 agent 在上面的
+    // effect 里恒置可用，不会走到这一支。
     : (config.workingDirectory || '');
   // 配置没进 redux 时补取（详见 coworkService.ensureConfigLoaded）。init 里那次补取
   // 如果赶在主进程启动繁忙期也会落空，所以每次回到首页再试一次：配置已在则不发 IPC，

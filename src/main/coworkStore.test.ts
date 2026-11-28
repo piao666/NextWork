@@ -413,6 +413,75 @@ test('换绑到同一条会话时不改动任何东西', () => {
   expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(source.id);
 });
 
+describe('getMainAgentLastWorkingDirectory（主 agent 上次工作目录，2026-11-28）', () => {
+  const insertWithCwd = (
+    id: string,
+    cwd: string,
+    options: {
+      agentId?: string | null;
+      updatedAt?: number;
+      createdAt?: number;
+      parentSessionId?: string | null;
+      forkMode?: string;
+      scheduledTaskId?: string | null;
+    } = {},
+  ): void => {
+    const now = options.updatedAt ?? Date.now();
+    db.prepare(
+      `INSERT INTO cowork_sessions (
+        id, title, claude_session_id, scheduled_task_id, status, pinned, pin_order, cwd,
+        system_prompt, model_override, execution_mode, active_skill_ids, agent_id,
+        parent_session_id, fork_mode, created_at, updated_at
+      ) VALUES (?, 't', NULL, ?, 'idle', 0, NULL, ?, '', '', 'local', '[]', ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      options.scheduledTaskId ?? null,
+      cwd,
+      options.agentId === undefined ? 'main' : options.agentId,
+      options.parentSessionId ?? null,
+      options.forkMode ?? 'none',
+      options.createdAt ?? now,
+      now,
+    );
+  };
+
+  test('没有历史对话时为空串', () => {
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('');
+  });
+
+  test('取 updated_at 最新的主 agent 对话的 cwd（不看创建时间）', () => {
+    // 好几天前建的旧对话，最近一直在用 ⇒ updated_at 最新 ⇒ 取它。
+    insertWithCwd('old-but-active', 'D:\\test', { createdAt: 1_000, updatedAt: 9_000 });
+    // 昨天新建、但没在用的对话 ⇒ 不取它。
+    insertWithCwd('new-but-idle', 'E:\\other', { createdAt: 8_000, updatedAt: 5_000 });
+    insertWithCwd('older', 'F:\\older', { createdAt: 500, updatedAt: 3_000 });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\test');
+  });
+
+  test('子任务会话、定时任务会话、数字员工会话都不算', () => {
+    insertWithCwd('real', 'D:\\real', { updatedAt: 1_000 });
+    insertWithCwd('child', 'D:\\child', { updatedAt: 5_000, parentSessionId: 'real' });
+    insertWithCwd('cron', 'D:\\cron', { updatedAt: 6_000, scheduledTaskId: 'job-1' });
+    insertWithCwd('employee', 'D:\\employee', { updatedAt: 7_000, agentId: 'writer' });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\real');
+  });
+
+  test('agent_id 为空的旧会话按主 agent 算', () => {
+    insertWithCwd('legacy', 'D:\\legacy', { updatedAt: 1_000, agentId: null });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\legacy');
+  });
+
+  test('cwd 为空的会话被跳过', () => {
+    insertWithCwd('no-cwd', '   ', { updatedAt: 5_000 });
+    insertWithCwd('has-cwd', 'D:\\has-cwd', { updatedAt: 1_000 });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\has-cwd');
+  });
+});
+
 test('list and search session summaries include IM platform from mappings', () => {
   insertSession('weixin-session', 'main', '[微信] group:o9cq', 2_000);
   insertSession('regular-session', 'main', '[微信] user-written title', 1_000);

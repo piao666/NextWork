@@ -855,6 +855,9 @@ contextBridge.exposeInMainWorld('electron', {
     // 会话工作目录只读校验（恢复弹窗数据腿，详见 main.ts 该 handler 的注释）。
     verifyWorkingDirectory: (sessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.VerifySessionWorkingDirectory, sessionId),
+    // 主 agent 新建对话将用的默认工作目录：上次工作目录还在就是它，被删了则是默认 project 目录。
+    resolveNewSessionWorkingDirectory: () =>
+      ipcRenderer.invoke(CoworkIpcChannel.ResolveNewSessionWorkingDirectory),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
