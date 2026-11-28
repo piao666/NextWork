@@ -549,6 +549,7 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
@@ -7191,6 +7192,24 @@ const markMediaTaskHandledByStatusPolling = (sessionId: string, taskId: string):
 const isMediaTaskHandledByStatusPolling = (sessionId: string, taskId: string): boolean =>
   mediaTasksHandledByStatusPolling.has(getMediaStatusPollKey(sessionId, taskId));
 
+// 模型请求的文件名按 `sessionId:taskId` 记。为什么不挂在 `MediaTaskTracker` 上、
+// 以及 2026-11-28 现场 da8db5be 的来龙去脉，见 libs/mediaTaskFileNames.ts。
+const mediaTaskRequestedFileNames = new Map<string, string>();
+
+const rememberMediaTaskFileName = (sessionId: string | null | undefined, taskId: unknown, fileName: unknown): void => {
+  rememberMediaTaskFileNameIn(mediaTaskRequestedFileNames, sessionId, taskId, fileName);
+};
+
+const withMediaTaskRequestedFileName = <T extends object>(
+  assets: T[],
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): T[] => withMediaTaskRequestedFileNameFrom(mediaTaskRequestedFileNames, assets, sessionId, taskId);
+
+const clearMediaTaskFileNamesForSession = (sessionId: string): void => {
+  clearMediaTaskFileNamesForSessionIn(mediaTaskRequestedFileNames, sessionId);
+};
+
 const clearMediaStatusPollCountsForSession = (sessionId: string): void => {
   for (const key of mediaStatusPollCounts.keys()) {
     if (key.startsWith(`${sessionId}:`)) {
@@ -8948,7 +8967,10 @@ if (!gotTheLock) {
           let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
           if (status === 'succeeded' && sessionId) {
-            const persistResult = await persistGeneratedVideos(sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              sessionId,
+              withMediaTaskRequestedFileName(assets, sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               detailsAssets = persistResult.saved;
               resultLines = persistResult.saved.map(asset =>
@@ -9038,7 +9060,10 @@ if (!gotTheLock) {
             resultLines = resultUrls.map((url, index) => `  - ![Generated image ${index + 1}](${url})`);
           }
         } else if (status === 'succeeded' && statusMediaType === 'video' && sessionId) {
-          const persistResult = await persistGeneratedVideos(sessionId, assets);
+          const persistResult = await persistGeneratedVideos(
+            sessionId,
+            withMediaTaskRequestedFileName(assets, sessionId, taskId),
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -9488,6 +9513,10 @@ if (!gotTheLock) {
         }
         const status = (pickFirstString(taskData.status, taskData.state) || 'processing').replace('completed', 'succeeded');
 
+        // 文件名登记独立于下面的 tracker 登记：tracker 只在未终态时才建，
+        // 而任务同步就 succeeded 时同步返回里就会落盘，同样要拿到模型请求的名字。
+        rememberMediaTaskFileName(sessionId, taskId, args.filename);
+
         if (sessionId && !TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
           registerMediaTaskForPolling({
             taskId,
@@ -9705,6 +9734,16 @@ if (!gotTheLock) {
       }
 
       // Register async media tasks for background polling if not already completed.
+      // 文件名按 `sessionId:taskId` 记，status 轮询和后台轮询落盘时再取——
+      // tracker 会被 `markMediaTaskHandledByStatusPolling` 提前删掉，不能挂在它上面。
+      if (sessionId && typeof task.taskId !== 'undefined' && task.taskId !== null) {
+        rememberMediaTaskFileName(sessionId, String(task.taskId), args.filename);
+        // 工具结果给模型看的是 `upstreamTaskId || taskId`，模型会拿它回调 status。
+        // 两者不同（HappyHorse 换模型场景）时只记 taskId 的话 status 查表会 miss。
+        if (task.upstreamTaskId) {
+          rememberMediaTaskFileName(sessionId, String(task.upstreamTaskId), args.filename);
+        }
+      }
       if (status !== 'succeeded' && status !== 'failed' && status !== 'cancelled') {
         if (sessionId) {
           const metadata = task.metadata as Record<string, unknown> | undefined;
@@ -9845,7 +9884,10 @@ if (!gotTheLock) {
             tasksToRemove.push(taskId);
             const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
             const resultUrls = assets.map(asset => asset.url);
-            const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              tracker.sessionId,
+              withMediaTaskRequestedFileName(assets, tracker.sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -9956,7 +9998,10 @@ if (!gotTheLock) {
               ].join('\n'));
             }
           } else if (status === 'succeeded' && tracker.mediaType === 'video') {
-            const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              tracker.sessionId,
+              withMediaTaskRequestedFileName(assets, tracker.sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -15222,6 +15267,7 @@ if (sessionAgentId !== 'main') {
         if (key.startsWith(`${sessionId}:`)) mediaTasksHandledByStatusPolling.delete(key);
       }
       clearMediaStatusPollCountsForSession(sessionId);
+      clearMediaTaskFileNamesForSession(sessionId);
       // Clean up IM session mapping so that new channel messages
       // create a fresh session instead of referencing a deleted one.
       try {
@@ -20185,6 +20231,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     pendingMediaTasks.clear();
     mediaTasksHandledByStatusPolling.clear();
     mediaStatusPollCounts.clear();
+    mediaTaskRequestedFileNames.clear();
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
 
