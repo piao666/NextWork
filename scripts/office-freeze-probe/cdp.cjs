@@ -14,7 +14,9 @@
  *     取会话 id 一律 `currentSessionId || currentSession?.id`。
  *
  * 打包态同样可用：main.ts 的 remoteDebuggingPort 只看 ELECTRON_REMOTE_DEBUGGING_PORT，
- * 不限 isDev。启动方式见 README 或测量方案 §6.5。
+ * 不限 isDev。启动前**必须彻底退出旧实例**（托盘退出，不是关窗口）：
+ * `requestSingleInstanceLock()` 拿不到锁的新进程会直接 app.quit()，环境变量根本没被
+ * 主进程读到，表现为「设了变量但 9222 不监听」。启动方式见测量方案 §4.1。
  */
 const http = require('http');
 const WebSocket = require('ws');

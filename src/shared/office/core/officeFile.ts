@@ -54,6 +54,10 @@ export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
  * 详细数据：output/freeze-test/{dev-results-r3.jsonl,results-template.csv,测量方案.md §6}，
  * 持久副本 E:/N-log/out/workbuddy_out/office-probe/freeze-test/。
  *
+ * 2026-11-28 打包态复测（NextWork Test 1.1.44，方案 §4.6）：15 档全绿且普遍快于 dev
+ * ——Sheet 0.5/1/2MB initialize 1149/1460/2690ms、maxGap 379/323/302ms；Slides 六档
+ * initialize 40–122ms、maxGap 86–186ms。无热更开销后余量更大，8MB 判定不变。
+ *
  * 超过阈值拒开编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击。
  * 预览链自己的 8MB 懒加载阈值在 OFFICE_DOC_RENDER_SAFE_MAX_BYTES；Word 的两条
  * 阈值有意不同（预览可懒加载，编辑器不能）。

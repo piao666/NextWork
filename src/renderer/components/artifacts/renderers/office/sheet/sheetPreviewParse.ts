@@ -15,6 +15,11 @@
 // 阶段埋点显示 Worker 提交后首帧仅 1ms，开销在百万 CellData 对象的结构化克隆
 // 反序列化（未证实，如需再压可改传紧凑列式数组）。workerMs 21070/26138 属后台耗时，
 // 期间界面可交互。
+//
+// 2026-11-28 打包态复测（NextWork Test 1.1.44）：12MB maxGap 1130ms、16MB 941ms，
+// 日志为 `parse done (worker)` 且无 fallback —— **Worker 从 app.asar 内正常加载**，
+// 这是打包链最容易静默降级的一环，已实证通过。首帧 100/172ms（dev 1–3ms），
+// 打包态首次布局无热更缓存，仍在百毫秒量级不构成冻结。
 
 /** 单个同步块的毫秒预算：块间让出主线程，交互不被长时间饿死。 */
 export const SHEET_PREVIEW_CHUNK_MS = 24;
