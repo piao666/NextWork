@@ -43,12 +43,13 @@ const { connect, sleep, installFreezeProbe, bindUiStore, openArtifact, closeArti
     id: 'preview' + mb, filePath: dst.split(path.sep).join('/'), fileName: `preview${mb}.xlsx`,
   });
 
-  // 阶段 1：等确认闸（超 8MB 应出闸且不解析）
+  // 阶段 1：等确认闸（超 8MB 应出闸且不解析）。文案中英都认，界面语言不影响判定。
+  const GATE_BTN = `/^(在应用内渲染|Render in app)$/`;
   let gate = null;
   for (let i = 0; i < 60; i++) {
     await sleep(500);
     gate = await client.evalJs(`(() => {
-      const load = [...document.querySelectorAll('button')].find(b => b.textContent.includes('在应用内渲染'));
+      const load = [...document.querySelectorAll('button')].find(b => ${GATE_BTN}.test(b.textContent.trim()));
       return load ? JSON.stringify({ gate: true, gap: Math.round(window.__freezeProbe.maxGap) }) : null;
     })()`);
     if (gate) break;
@@ -58,7 +59,7 @@ const { connect, sleep, installFreezeProbe, bindUiStore, openArtifact, closeArti
 
   // 阶段 2：点继续渲染，采样 maxGap 直到行数达标
   await client.evalJs(`(() => {
-    const load = [...document.querySelectorAll('button')].find(b => b.textContent.includes('在应用内渲染'));
+    const load = [...document.querySelectorAll('button')].find(b => ${GATE_BTN}.test(b.textContent.trim()));
     window.__freezeProbe.maxGap = 0;
     window.__t0 = performance.now();
     load.click();
@@ -68,8 +69,11 @@ const { connect, sleep, installFreezeProbe, bindUiStore, openArtifact, closeArti
   for (let i = 0; i < 240; i++) {
     await sleep(500);
     done = await client.evalJs(`(() => {
-      const expect = (${expectRows}).toLocaleString('en-US') + ' 行';
-      const footer = [...document.querySelectorAll('div')].find(d => d.textContent.trim() === expect);
+      const n = (${expectRows}).toLocaleString('en-US');
+      const footer = [...document.querySelectorAll('div')].find(d => {
+        const text = d.textContent.trim();
+        return text === n + ' 行' || text === n + ' rows';
+      });
       return footer ? JSON.stringify({ rendered: true, elapsedMs: Math.round(performance.now() - window.__t0),
         maxGapMs: Math.round(window.__freezeProbe.maxGap), rowText: footer.textContent.trim() }) : null;
     })()`);

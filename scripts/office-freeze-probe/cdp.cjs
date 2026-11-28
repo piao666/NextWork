@@ -7,11 +7,14 @@
  *
  * 三个踩过坑的地方，别再重犯：
  *  1. `Runtime.evaluate` 偶发 "Promise was collected"（GC），必须重试；
- *  2. 页面里 `import('/src/renderer/store/index.ts')` 拿到的 store **可能不是 UI 用的那个**
- *     （vite 依赖优化重载会让模块图分裂）。要拿真 store 只能从 DOM 的 __reactFiber$ 往上找
- *     Provider，见 bindUiStore()；
+ *  2. 页面里 import 源码模块拿到的 store **可能不是 UI 用的那个**（vite 依赖优化重载会让
+ *     模块图分裂），且**打包态根本没有 /src/... 路径**。要拿真 store 只能从 DOM 的
+ *     __reactFiber$ 往上找 Provider，见 bindUiStore()；dispatch 一律用裸 action 对象；
  *  3. `cowork.currentSessionId` 在账号恢复竞态下可能为 null 而 currentSession 有值，
  *     取会话 id 一律 `currentSessionId || currentSession?.id`。
+ *
+ * 打包态同样可用：main.ts 的 remoteDebuggingPort 只看 ELECTRON_REMOTE_DEBUGGING_PORT，
+ * 不限 isDev。启动方式见 README 或测量方案 §6.5。
  */
 const http = require('http');
 const WebSocket = require('ws');
@@ -151,31 +154,35 @@ async function bindUiStore(client) {
   return info;
 }
 
-/** 打开一个文件 artifact（先关面板保证 false→true 触发挂载 effect），返回会话 id。 */
+/**
+ * 打开一个文件 artifact（先关面板保证 false→true 触发挂载 effect），返回会话 id。
+ *
+ * 用裸 action 对象 dispatch，不 import 源码模块：dev 有 vite 的 /src/... 路径，
+ * **打包态没有**（只有编译后的 assets），import 会直接失败。Redux Toolkit 的
+ * action type 就是 `${slice.name}/${reducer}`，payload 形状与 action creator 一致。
+ */
 async function openArtifact(client, { id, filePath, fileName }) {
   return client.evalJs(`(async () => {
-    const m = await import('/src/renderer/store/slices/artifactSlice.ts');
     const store = window.__store;
     const st = store.getState().cowork;
     const sid = st.currentSessionId || (st.currentSession && st.currentSession.id);
     if (!sid) throw new Error('no current session');
-    store.dispatch(m.selectArtifact(null));
-    store.dispatch(m.closePanel({ sessionId: sid }));
+    store.dispatch({ type: 'artifact/selectArtifact', payload: null });
+    store.dispatch({ type: 'artifact/closePanel', payload: { sessionId: sid } });
     await new Promise(r => setTimeout(r, 400));
     const artifact = { id: ${JSON.stringify(id)}, messageId: 'freeze-msg', sessionId: sid, type: 'document',
       title: ${JSON.stringify(fileName)}, content: '', fileName: ${JSON.stringify(fileName)},
       filePath: ${JSON.stringify(filePath)}, createdAt: Date.now(), source: 'file' };
-    store.dispatch(m.addArtifact({ sessionId: sid, artifact }));
-    store.dispatch(m.selectArtifact(${JSON.stringify(id)}));
+    store.dispatch({ type: 'artifact/addArtifact', payload: { sessionId: sid, artifact } });
+    store.dispatch({ type: 'artifact/selectArtifact', payload: ${JSON.stringify(id)} });
     if (window.__freezeProbe) window.__freezeProbe.maxGap = 0;
     return sid;
   })()`);
 }
 
 async function closeArtifact(client) {
-  return client.evalJs(`(async () => {
-    const m = await import('/src/renderer/store/slices/artifactSlice.ts');
-    window.__store.dispatch(m.selectArtifact(null));
+  return client.evalJs(`(() => {
+    window.__store.dispatch({ type: 'artifact/selectArtifact', payload: null });
     return 'closed';
   })()`);
 }
