@@ -16,7 +16,7 @@ import { SkinAssetSlot } from '../../../shared/skin/constants';
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
-import { isInsideInstallDirectory } from '../../utils/path';
+import { isDirectoryMissing, isInsideInstallDirectory } from '../../utils/path';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
@@ -458,10 +458,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [mainAgentDefaultWorkingDirectory, setMainAgentDefaultWorkingDirectory] = useState('');
   const resolveMainAgentDefaultWorkingDirectory = useCallback(async () => {
     const resolve = window.electron?.cowork?.resolveNewSessionWorkingDirectory;
-    if (!resolve) return;
+    if (!resolve) {
+      // 缺桥必须明说，别静默吞（2026-11-28 踩过：这里原来静默 return，首页判定一直没跑
+      // 却一行日志都没有，排查全靠猜）。与下面 verifyWorkingDirectory 同一纪律。
+      console.warn('[CoworkView] resolveNewSessionWorkingDirectory bridge is unavailable (old main process / stale preload?).');
+      return;
+    }
     try {
       const result = await resolve();
-      if (!result?.success) return;
+      if (!result?.success) {
+        console.warn('[CoworkView] resolving the main agent default working directory failed:', result?.error);
+        return;
+      }
       console.log(
         `[CoworkView] main agent default working directory resolved: ${result.workingDirectory} (fellBackToDefaultProject=${result.fellBackToDefaultProject === true})`,
       );
@@ -472,17 +480,61 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, []);
   // 「上次工作目录」是会变的：在哪个对话里发消息，哪个对话的目录就成了下次的默认。
   // 所以不能只在挂载时查一次 —— 每次回到首页（发完消息点「新建对话」、从旧对话切回
-  // 首页）都重新解析。手选了目录时不重查，免得 IPC 回来把用户刚选的显示冲掉。
+  // 首页）都重新解析。
+  //
+  // 手选了目录时也解析：解析结果只写 mainAgentDefaultWorkingDirectory，不碰
+  // homePickedFolder，冲不掉用户刚选的显示；但默认值要保持最新 —— 发完消息
+  // homePickedFolder 被清掉后，首页显示的就是这个默认值。
   useEffect(() => {
-    if (currentAgentId !== 'main' || shouldPresentConversation || homePickedFolder) return;
+    if (currentAgentId !== 'main' || shouldPresentConversation) return;
     void resolveMainAgentDefaultWorkingDirectory();
-  }, [currentAgentId, shouldPresentConversation, homePickedFolder, resolveMainAgentDefaultWorkingDirectory]);
+  }, [currentAgentId, shouldPresentConversation, resolveMainAgentDefaultWorkingDirectory]);
+
+  // 手选目录的存在性判定（2026-11-28 测试反馈：「新建对话的时候就要判定」）。
+  // homePickedFolder 不会被 onNewChat 清空（只有切 agent / 发完消息才清），所以
+  // 「手选一个目录 → 把它删了 → 不发消息」时，首页会一直显示那个已删除的目录。
+  // 目录没了就不展示它，改展示上面解析出的默认值。
+  // 触发时机：手选变化时 + 窗口重新获得焦点时（用户常切到资源管理器删完再切回来，
+  // 这时首页没离开过，只靠「回到首页」探不到）。
+  const [homePickedFolderMissing, setHomePickedFolderMissing] = useState(false);
+  useEffect(() => {
+    if (currentAgentId !== 'main' || shouldPresentConversation || !homePickedFolder) {
+      setHomePickedFolderMissing(false);
+      return;
+    }
+    let cancelled = false;
+    const picked = homePickedFolder;
+    const probe = async (): Promise<void> => {
+      try {
+        const stat = await window.electron?.dialog?.statFile?.(picked);
+        if (cancelled) return;
+        // 只在主进程明确回了「路径不存在」时判死（见 isDirectoryMissing）；其它失败
+        // （EPERM、桥异常）不判死，避免把用户刚选的目录无故吞掉。
+        setHomePickedFolderMissing(isDirectoryMissing(stat));
+      } catch {
+        // 探测失败不改变展示。
+      }
+    };
+    void probe();
+    const onFocus = (): void => {
+      void probe();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [currentAgentId, shouldPresentConversation, homePickedFolder]);
   const currentAgentWorkingDirectory = (
     currentAgentId === 'main'
       ? (mainAgentDefaultWorkingDirectory || config.workingDirectory || '')
       : currentAgent?.workingDirectory?.trim()
   ) || config.workingDirectory || '';
-  const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
+  // 主 agent 手选的目录被删：不展示它，落到解析出的默认值（目录在则仍用它）。
+  const effectiveHomePickedFolder = (
+    currentAgentId === 'main' && homePickedFolderMissing
+  ) ? null : homePickedFolder;
+  const effectiveHomeWorkingDirectory = (effectiveHomePickedFolder ?? currentAgentWorkingDirectory) || '';
 
   // ===== agent 默认目录失活兜底（2026-11-19）=====
   // 数字员工的 working_directory 指向已删除/改名目录时，首页回显不再展示死路径。
