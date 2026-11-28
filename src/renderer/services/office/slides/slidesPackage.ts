@@ -11,9 +11,13 @@ import { create, elements, NS, type XmlCodec } from './slidesXml';
  * media) can still become hundreds of MB and freeze the window. These bound what inflation
  * would produce.
  *
- * 暂定档，待实测回写 — no measured freeze point exists for the slides engine yet:
- * - an 8 MB compressed pptx normally expands to under 30 MB, so 64 MB leaves roughly 2x room;
- * - a normal deck has a few hundred parts even at a few hundred slides, so 2000 is far above it.
+ * 2026-11-27 实测回写（tests/slidesExpansionProbe.test.ts，5/5 绿）：两档维持，不再标暂定。
+ * - 梯度样本 0.5–7.5MB 六档展开体积仅 0.61–7.9MB（噪声 PNG 压不动，磁盘≈展开），
+ *   目录扫描 0.04–0.4ms，全部在限内；64MB / 2000 parts 相对真实负载有两个数量级余量。
+ * - 三类对抗样本被零成本拒开（TooLarge 原码，未解压）：65MB 零字节单 part（磁盘仅 65KB）、
+ *   2001 微 part、zip64 哨兵；63MB + 1999 parts 边界正常放行。
+ * - 同日应用内梯度：六档 initialize 56–226ms、心跳 maxGap 103–341ms，64MB 内未见冻结，
+ *   无需下调。数据 output/freeze-test/{expansion-results.json,dev-results.jsonl}。
  * A package past either is refused as TooLarge and falls back to the read-only preview, exactly
  * as the compressed-size gate does.
  */

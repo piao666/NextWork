@@ -24,6 +24,11 @@ export type OfficeResult<T> = { success: true; value: T } | { success: false; co
  *
  * 预览有懒加载路径（docxLazyRender：分块渲染 + 滚动防抖），超阈值只是
  * 换渲染方式、不冻结，所以阈值取宽：8MB 以内整渲，以上走懒加载。
+ *
+ * 2026-11-27 冻结点实测补记：Sheet 只读预览此前没有懒加载/确认路径，12MB≈158 万格、
+ * 16MB≈210 万格在主线程一次性物化，心跳探针 maxGap 11.4s / 11.0s。现已给 Sheet 预览
+ * 接上同一 8MB 阈值（OFFICE_DOC_AUTO_RENDER_MAX_BYTES）：超阈值先出确认闸，用户点头后
+ * 解析整链走 Web Worker，maxGap 降到 1285ms / 1681ms。阈值本身不动，缺的是那条路径。
  */
 export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -35,9 +40,19 @@ export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
  * - Word（@docx-editor.dev）：「解析整个包 → 全量排版」的同步架构，没有懒加载
  *   路径；实测 10MB/29,805 段把渲染进程冻结到会话都切不动（诊断包 2eb16678），
  *   2MB 档也会卡数秒。故保持 2MB。
- * - Sheet（@univerjs）与 Slides（自研按页构建）：虚拟滚动 / 按页构建，只有可见
- *   部分参与排版，没有同步全量排版的痛点；8MB 是**暂定档**，尚无实测冻结点
- *   支撑，待出冻结数据后回写。
+ * - Sheet（@univerjs）：导入在 file worker 里做，主线程不冻结；2026-11-27 实测
+ *   （dev 梯度 r3，6 列销售明细，心跳探针 50ms）0.5/1/2MB 均可编辑，initialize
+ *   1912/2679/4653ms、maxGap 312/288/541ms，全在冻结线（>5s 或 >2s）以内。
+ * - Slides（自研按页构建）：只有可见页参与排版；同日实测 6 档 0.5–7.5MB 全绿，
+ *   initialize 56–226ms、maxGap 103–341ms，离冻结线极远，8MB 档余量充足。
+ *
+ * 2026-11-27 实测回写（方案 §7.1 硬约束 3）：**8MB 两档维持，不再标暂定**。
+ * 依据是「8MB 以内不冻结」这一必要条件已满足，且 8.5MB 起被闸拒开、落只读预览。
+ * 但 Sheet 的真实第一约束不是字节而是格数：`SHEET_MAX_CELLS=500_000` 在 4MB 紧凑
+ * 样本（52.6 万格）就先撞上，4/6/7.5MB 三档走的是格数拒开，8MB 字节闸根本轮不到。
+ * 字节闸只对「低密度大文件」（宽表少行、大量样式/媒体）兜底，两者是串联而非替代。
+ * 详细数据：output/freeze-test/{dev-results-r3.jsonl,results-template.csv,测量方案.md §6}，
+ * 持久副本 E:/N-log/out/workbuddy_out/office-probe/freeze-test/。
  *
  * 超过阈值拒开编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击。
  * 预览链自己的 8MB 懒加载阈值在 OFFICE_DOC_RENDER_SAFE_MAX_BYTES；Word 的两条
@@ -45,9 +60,9 @@ export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
  */
 export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT = {
   word: 2 * 1024 * 1024,
-  /** 暂定档：Sheet 无实测冻结点。 */
+  /** 实测档（2026-11-27）：≤2MB 可编辑且 maxGap≤541ms；真实第一约束是 SHEET_MAX_CELLS。 */
   sheet: 8 * 1024 * 1024,
-  /** 暂定档：Slides 无实测冻结点。 */
+  /** 实测档（2026-11-27）：0.5–7.5MB 六档 initialize≤226ms、maxGap≤341ms，余量充足。 */
   slides: 8 * 1024 * 1024,
 } as const satisfies Record<'word' | 'sheet' | 'slides', number>;
 

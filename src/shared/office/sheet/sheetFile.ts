@@ -36,7 +36,15 @@ export const SHEET_PACKAGE_LIMITS: OfficePackageLimits = {
   maxParts: 4096,
 };
 
-/** Workbooks with more stored cells than this open in the read-only preview. */
+/**
+ * Workbooks with more stored cells than this open in the read-only preview.
+ *
+ * 2026-11-27 冻结点实测：这是 Sheet 编辑链的**第一约束**，比 8MB 字节闸先撞上。
+ * 6 列紧凑样本 4MB 就有 52.6 万格 → 4/6/7.5MB 三档全部由本闸拒开（TooLarge），
+ * `OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.sheet` 的 8MB 只对低密度大文件兜底。
+ * 拒开后主线程 maxGap 仅 85–226ms（导入在 file worker 里做），代价是 3–5.6s 的
+ * 导入耗时而非冻结。数据见 output/freeze-test/dev-results-r3.jsonl。
+ */
 export const SHEET_MAX_CELLS = 500_000;
 
 export type SheetFileBridge = OfficeFileBridge<SheetPackageInfo>;

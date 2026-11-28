@@ -35,6 +35,9 @@ const devWatchIgnored = [
   '**/.dev-tmp/**',
   '**/.dev-home/**',
   '**/.dev-openclaw/**',
+  // 2026-11-27 冻结点实测：梯度样本每轮往 output/freeze-test/_run/ 拷新副本，
+  // Electron 打开文件瞬间持锁，watcher 触碰即 EBUSY 崩掉整个 dev server。
+  '**/output/freeze-test/**',
 ];
 
 function servePdfJsAsset(
