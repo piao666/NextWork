@@ -1,5 +1,6 @@
 // Gateway RPC handlers for skill discovery, install/update, and proposal workflows.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   buildClawHubTrustErrorDetails,
   ErrorCodes,
@@ -59,6 +60,7 @@ import {
 } from "../../skills/workshop/curator.js";
 import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
 import {
+  buildRollbackChainSummary,
   rollbackSkillVersion,
 } from "../../skills/workshop/rollback-chain.js";
 import {
@@ -84,7 +86,11 @@ import {
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
 import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
-import type { SkillProposalReadResult, SkillProposalRecord } from "../../skills/workshop/types.js";
+import type {
+  SkillProposalReadResult,
+  SkillProposalRecord,
+  SkillProposalRollbackChainSummary,
+} from "../../skills/workshop/types.js";
 import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
 import { skillsUploadHandlers } from "./skills-upload.js";
 import {
@@ -98,6 +104,9 @@ import { assertValidParams } from "./validation.js";
 
 type ClawHubInstallResult = Awaited<ReturnType<typeof installSkillFromClawHub>>;
 type ClawHubInstallParams = Parameters<typeof installSkillFromClawHub>[0];
+
+// 1127：工坊提案接口的降级留痕（如详情附带的回退链摘要读取失败）。
+const log = createSubsystemLogger("gateway/skills");
 
 const clawHubInstallsInFlight = new Map<string, Promise<ClawHubInstallResult>>();
 
@@ -464,7 +473,26 @@ export const skillsHandlers: GatewayRequestHandlers = {
           );
           return SKILL_PROPOSAL_RESPONSE_HANDLED;
         }
-        return projectGatewaySkillProposalReadResult(proposal);
+        // 1127：附带回退链摘要 —— 前端点「回退上一版」前据此判断有没有上一版、
+        // 上一版是哪个版本。口径与 rollbackSkillVersion 同一套（见
+        // buildRollbackChainSummary 的注释）。读链失败不拖垮详情：不带摘要，
+        // 前端按「拿不到链」处理（不弹确认窗，交给引擎判定）。
+        // ⚠️ buildRollbackChainSummary 是**同步**函数（内部全是 node:sqlite 的同步读），
+        // 不能 `.catch()` —— 1128 现场：对同步函数调 .catch 直接抛
+        // "o3g(...).catch is not a function"，inspect 100% 报错 ⇒ 前端拿不到
+        // revisionHash ⇒ 回退按钮全部置灰。同步调用只能用 try/catch 兜。
+        let rollbackChain: SkillProposalRollbackChainSummary | undefined;
+        try {
+          rollbackChain = buildRollbackChainSummary(proposal.record.target.skillFile);
+        } catch (error) {
+          log.warn(
+            `skills.proposals.inspect: rollback chain summary failed for ${parsedParams.proposalId}: ${String(error)}`,
+          );
+        }
+        return projectGatewaySkillProposalReadResult({
+          ...proposal,
+          ...(rollbackChain ? { rollbackChain } : {}),
+        });
       },
     });
   },

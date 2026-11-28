@@ -64,7 +64,7 @@ import { isEncryptedSkillFileSync } from "../loading/skill-crypto.js";
 import { inspectSkillProposal, listSkillProposals } from "./service-query.js";
 import { readStoredProposal } from "./store-sqlite-record.js";
 import { ensureSkillWorkshopSchema } from "./store-sqlite-schema.js";
-import type { SkillProposalRecord } from "./types.js";
+import type { SkillProposalRecord, SkillProposalRollbackChainSummary } from "./types.js";
 
 const log = createSubsystemLogger("skills/workshop");
 
@@ -247,6 +247,110 @@ export function readActiveRollbackChainEntry(
   const chain = listRollbackChain(params, options);
   const index = findActiveRollbackChainIndex(chain);
   return index >= 0 ? chain[index] : undefined;
+}
+
+/**
+ * 1127：给详情接口组装「回退链摘要」—— 前端点「回退上一版」前的唯一判据来源。
+ *
+ * 为什么必须由引擎给（而不是前端从清单推断）：渲染层对提案清单做过
+ * `dedupeProposals`，每个技能只留最新一条已采纳提案。前端据此判断「有没有
+ * 更早的已采纳版本」时，旧版本（v3）根本不在清单里 ⇒ 误判成「最后一版」⇒
+ * 绕过确认窗直接调 rollback，而本模块的链是完整的，于是真把版本退掉了。
+ * 界面清单 ≠ 回退链，两边数据源本来就不同，不能互相推断。
+ *
+ * 口径与 `rollbackSkillVersion` 完全同一套（同一个 `listRollbackChain`、同一个
+ * `findActiveRollbackChainIndex`），保证「确认窗说能退」和「引擎实际能退」一致：
+ * - active  = 最后一条未回退的链行（全部已回退时省略）；
+ * - previous = active 在链上的前一条（active 已是第一条 = 最后一版时省略）。
+ *
+ * 版本号一律读提案记录里真实存储的 `proposedVersion`，不做任何推算
+ * （版本号是标签不是算术：v0.34 减一没有意义，算出来的版本也可能根本不存在）。
+ * 提案记录缺失 / 解析失败时省略 version，前端只显示能读到的那部分。
+ *
+ * 纯读、不改任何状态；链表读不到（只读句柄等）返回 undefined。
+ */
+export function buildRollbackChainSummary(
+  targetSkillFile: string,
+  options: OpenClawStateDatabaseOptions & { now?: number } = {},
+): SkillProposalRollbackChainSummary | undefined {
+  const skillFile = canonicalizePath(targetSkillFile);
+  const chain = listRollbackChain({ targetSkillFile: skillFile }, options);
+  if (chain.length === 0) {
+    return undefined;
+  }
+  const versionOf = (proposalId: string): string | undefined => {
+    try {
+      const version = readStoredProposal(proposalId, { env: options.env })?.record.proposedVersion;
+      return version?.trim() ? version.trim() : undefined;
+    } catch {
+      // 单条提案记录坏了不该拖垮整个详情；这一条就不带版本号。
+      return undefined;
+    }
+  };
+  const toVersionRef = (entry: RollbackChainEntry) => {
+    const version = versionOf(entry.proposalId);
+    return {
+      sequence: entry.sequence,
+      proposalId: entry.proposalId,
+      ...(version ? { version } : {}),
+    };
+  };
+  const activeIndex = findActiveRollbackChainIndex(chain);
+  const active = activeIndex >= 0 ? chain[activeIndex] : undefined;
+  const entries = chain.map((entry) => {
+    const version = versionOf(entry.proposalId);
+    return {
+      sequence: entry.sequence,
+      proposalId: entry.proposalId,
+      ...(version ? { version } : {}),
+      appliedAt: entry.appliedAt,
+      rolledBackAt: entry.rolledBackAt,
+    };
+  });
+  if (!active) {
+    // 整条链都已回退：没有活跃版本 ⇒ 退不了。
+    return { entries, canRollback: false };
+  }
+  const previousEntry = activeIndex > 0 ? chain[activeIndex - 1] : undefined;
+
+  // —— 以下闸逐条对应 rollbackSkillVersion 里 return ok 之前的判定，口径必须一致 ——
+  // 1128 产品口径：回退只有两种表现 —— 能退 ⇒ 弹确认窗；不能退 ⇒ 弹
+  // 「该技能暂无可回退的版本」。不允许出现「不弹窗、直接回退、toast 报成功」。
+  // 此前判据是「活跃版本前面还有链记录」，比回退函数严：市场自带技能的首次
+  // 进化（update 型 v1）链上只有一条、却带着采纳前内容的快照 ⇒ 前端不弹窗、
+  // 引擎真退了（1128 现场 pdf）。
+  // 闸 b) 月窗口：按 applied_at 判（与回退函数同一个常量、同一种比较）。
+  const appliedAtMs = active.appliedAt ? Date.parse(active.appliedAt) : Number.NaN;
+  const now = options.now ?? Date.now();
+  const withinWindow = !(
+    Number.isFinite(appliedAtMs) &&
+    now - appliedAtMs > ROLLBACK_CHAIN_MAX_AGE_MS
+  );
+  // 闸 c) 有快照：previousContent === null = create 首次应用，无可恢复内容。
+  const hasSnapshot = active.previousContent !== null;
+  const canRollback = withinWindow && hasSnapshot;
+
+  if (!canRollback) {
+    return {
+      entries,
+      active: toVersionRef(active),
+      canRollback: false,
+      ...(previousEntry ? { previous: toVersionRef(previousEntry) } : {}),
+    };
+  }
+  // 能退：target 指向退回去的那一版。
+  //   前面有链记录 ⇒ 前一条的 proposedVersion（V4.0 → V3.0）；
+  //   是链上第一条但有快照 ⇒ 退回采纳前的初始内容，没有提案版本号 ⇒ isInitial。
+  const target = previousEntry
+    ? { ...toVersionRef(previousEntry), isInitial: false }
+    : { sequence: 0, proposalId: "", isInitial: true };
+  return {
+    entries,
+    active: toVersionRef(active),
+    ...(previousEntry ? { previous: toVersionRef(previousEntry) } : {}),
+    canRollback: true,
+    target,
+  };
 }
 
 function toEntry(row: {

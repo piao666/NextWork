@@ -11,6 +11,7 @@ import {
 } from "../../test-utils/openclaw-test-state.js";
 import {
   appendRollbackChainEntry,
+  buildRollbackChainSummary,
   clearAppliedVerdictsForSkill,
   listRollbackChain,
   readActiveRollbackChainEntry,
@@ -471,5 +472,233 @@ describe("clearAppliedVerdictsForSkill", () => {
         env: testState.env,
       }),
     ).toBe(0);
+  });
+});
+
+/**
+ * 1127/1128 回退链摘要：前端点「回退上一版」前的唯一判据来源。
+ *
+ * 现场事故一（1127）：渲染层清单做过 dedupeProposals（每技能只留最新一条已采纳
+ * 提案），前端据此判断「有没有上一版」时把 v3 漏掉 ⇒ 误判最后一版 ⇒ 绕过确认窗
+ * 真把 v4 退了。
+ *
+ * 现场事故二（1128）：判据曾是「活跃版本前面还有链记录」，比回退函数严。
+ * 市场自带技能的首次进化（update 型 v1）链上只有一条、却带着采纳前内容的快照
+ * ⇒ 前端认为不能退、不弹窗，引擎认为能退、真退了（pdf）。
+ *
+ * 产品口径：回退只有两种表现 —— canRollback=true ⇒ 弹确认窗；false ⇒ 弹
+ * 「该技能暂无可回退的版本」。所以 canRollback 必须与 rollbackSkillVersion
+ * 的闸逐条一致，每条用例都直接断言它。
+ */
+describe("buildRollbackChainSummary", () => {
+  const skillFileOf = () => path.join(testState.path("skills", "docx"), "SKILL.md");
+  const DAY_MS = 24 * 60 * 60 * 1_000;
+
+  async function seedChain(
+    rows: Array<{ id: string; version: string; previousContent?: string | null; appliedAt?: string }>,
+  ): Promise<string> {
+    const skillFile = skillFileOf();
+    for (const row of rows) {
+      seedProposalRow(skillFile, row.id, {
+        proposedVersion: row.version,
+        ...(row.appliedAt ? { appliedAt: row.appliedAt } : {}),
+      });
+      await appendRollbackChainEntry(
+        {
+          targetSkillFile: skillFile,
+          proposalId: row.id,
+          previousContent: row.previousContent === undefined ? `before-${row.id}` : row.previousContent,
+          // appliedAt 必须传到这里：摘要与回退函数读的是**链表**的 applied_at
+          // （不是提案表的 applied_at）。
+          ...(row.appliedAt ? { appliedAt: row.appliedAt } : {}),
+        },
+        { env: testState.env },
+      );
+    }
+    return skillFile;
+  }
+
+  function markRolledBack(proposalId: string): void {
+    const database = openOpenClawStateDatabase({ env: testState.env });
+    database.db
+      .prepare("UPDATE skill_workshop_rollback_chain SET rolled_back_at = ? WHERE proposal_id = ?")
+      .run(new Date().toISOString(), proposalId);
+  }
+
+  it("两级链都未回退：能退，active=v4、target=v3（弹确认窗 V4.0 → V3.0）", async () => {
+    const skillFile = await seedChain([
+      { id: "docx-p-v3", version: "v3" },
+      { id: "docx-p-v4", version: "v4" },
+    ]);
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.canRollback).toBe(true);
+    expect(summary?.entries).toHaveLength(2);
+    expect(summary?.active).toMatchObject({ sequence: 2, proposalId: "docx-p-v4", version: "v4" });
+    expect(summary?.target).toMatchObject({
+      sequence: 1,
+      proposalId: "docx-p-v3",
+      version: "v3",
+      isInitial: false,
+    });
+    expect(summary?.entries.every((entry) => entry.rolledBackAt === null)).toBe(true);
+  });
+
+  it("1128 pdf 现场：链上只有一条、但有快照（市场自带技能的首次进化）⇒ 能退，退回初始版本", async () => {
+    // 旧判据在这里返回「没有 previous ⇒ 不能退」，与引擎实际能退不一致。
+    const skillFile = await seedChain([{ id: "pdf-p-v1", version: "v1", previousContent: "市场原始内容" }]);
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.canRollback).toBe(true);
+    expect(summary?.active).toMatchObject({ sequence: 1, proposalId: "pdf-p-v1", version: "v1" });
+    // 链上没有前一条：退回的是采纳前的初始内容，没有提案版本号。
+    expect(summary?.previous).toBeUndefined();
+    expect(summary?.target).toMatchObject({ isInitial: true });
+    expect(summary?.target?.version).toBeUndefined();
+  });
+
+  it("create 首次应用（无快照）：不能退", async () => {
+    const skillFile = await seedChain([{ id: "docx-p-v1", version: "v1", previousContent: null }]);
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.canRollback).toBe(false);
+    expect(summary?.active).toMatchObject({ sequence: 1, version: "v1" });
+    expect(summary?.target).toBeUndefined();
+  });
+
+  it("最新一版被退掉后：活跃版本落到 v3，v3 的快照仍可退 ⇒ 能退，退回初始版本", async () => {
+    // docx 现场的真实形态：v3、v4 的快照是同一份市场原始内容。
+    const skillFile = await seedChain([
+      { id: "docx-p-v3", version: "v3", previousContent: "市场原始内容" },
+      { id: "docx-p-v4", version: "v4", previousContent: "市场原始内容" },
+    ]);
+    markRolledBack("docx-p-v4");
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.active).toMatchObject({ sequence: 1, proposalId: "docx-p-v3", version: "v3" });
+    expect(summary?.canRollback).toBe(true);
+    expect(summary?.target).toMatchObject({ isInitial: true });
+  });
+
+  it("整条链都已回退：不能退，无 active", async () => {
+    const skillFile = await seedChain([{ id: "docx-p-v1", version: "v1" }]);
+    markRolledBack("docx-p-v1");
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.canRollback).toBe(false);
+    expect(summary?.active).toBeUndefined();
+    expect(summary?.target).toBeUndefined();
+    expect(summary?.entries).toHaveLength(1);
+    expect(summary?.entries[0]?.rolledBackAt).toBeTruthy();
+  });
+
+  it("活跃版本超过 30 天窗口：不能退（与回退函数同一道闸）", async () => {
+    const now = Date.now();
+    const skillFile = await seedChain([
+      {
+        id: "docx-p-v1",
+        version: "v1",
+        previousContent: "有快照也不行",
+        appliedAt: new Date(now - 31 * DAY_MS).toISOString(),
+      },
+    ]);
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env, now });
+    expect(summary?.canRollback).toBe(false);
+  });
+
+  it("窗口边缘：29 天能退、31 天不能退", async () => {
+    const now = Date.now();
+    const skillFile = await seedChain([
+      { id: "docx-p-fresh", version: "v1", appliedAt: new Date(now - 29 * DAY_MS).toISOString() },
+    ]);
+    expect(buildRollbackChainSummary(skillFile, { env: testState.env, now })?.canRollback).toBe(true);
+    markRolledBack("docx-p-fresh");
+    await seedChain([
+      { id: "docx-p-old", version: "v2", appliedAt: new Date(now - 31 * DAY_MS).toISOString() },
+    ]);
+    expect(buildRollbackChainSummary(skillFile, { env: testState.env, now })?.canRollback).toBe(false);
+  });
+
+  it("版本号照真实存储读、不做任何推算（v0.34 这类版本号原样返回）", async () => {
+    const skillFile = await seedChain([
+      { id: "docx-p-a", version: "v0.34" },
+      { id: "docx-p-b", version: "v0.35" },
+    ]);
+    const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+    expect(summary?.active?.version).toBe("v0.35");
+    // 是读出来的 "v0.34"，不是算出来的别的数。
+    expect(summary?.target?.version).toBe("v0.34");
+  });
+
+  it("没有链记录：返回 undefined", () => {
+    expect(buildRollbackChainSummary(skillFileOf(), { env: testState.env })).toBeUndefined();
+  });
+
+  it("canRollback 与 rollbackSkillVersion 的实际结果一致（逐场景对拍）", async () => {
+    // 同一份链数据：摘要说能退的，回退函数必须真的 ok；说不能退的必须 skipped。
+    // 这条直接守住「回退只有两种表现」—— 两边一旦不一致，这里立刻红。
+    const workspaceDir = testState.path("workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const cases: Array<{
+      name: string;
+      skill: string;
+      rows: Parameters<typeof seedChain>[0];
+      rollBack?: string[];
+    }> = [
+      {
+        name: "两级未回退",
+        skill: "rt-two",
+        rows: [{ id: "rt-a1", version: "v1" }, { id: "rt-a2", version: "v2" }],
+      },
+      { name: "单级有快照（pdf 现场）", skill: "rt-one", rows: [{ id: "rt-b1", version: "v1" }] },
+      {
+        name: "单级无快照（create 首次应用）",
+        skill: "rt-nosnap",
+        rows: [{ id: "rt-c1", version: "v1", previousContent: null }],
+      },
+      {
+        name: "两级、最新一版已回退",
+        skill: "rt-after",
+        rows: [{ id: "rt-d1", version: "v1" }, { id: "rt-d2", version: "v2" }],
+        rollBack: ["rt-d2"],
+      },
+      { name: "全部已回退", skill: "rt-all", rows: [{ id: "rt-e1", version: "v1" }], rollBack: ["rt-e1"] },
+      {
+        name: "超 30 天窗口",
+        skill: "rt-old",
+        rows: [
+          { id: "rt-f1", version: "v1", appliedAt: new Date(Date.now() - 31 * DAY_MS).toISOString() },
+        ],
+      },
+    ];
+    for (const testCase of cases) {
+      const skillFile = await writeSkill(workspaceDir, testCase.skill, "# 当前版本\n");
+      const proposals = new Map<string, ReturnType<typeof seedProposalRow>>();
+      for (const row of testCase.rows) {
+        proposals.set(row.id, seedProposalRow(skillFile, row.id, { proposedVersion: row.version }));
+        await appendRollbackChainEntry(
+          {
+            targetSkillFile: skillFile,
+            proposalId: row.id,
+            previousContent: row.previousContent === undefined ? "# 上一版本\n" : row.previousContent,
+            ...(row.appliedAt ? { appliedAt: row.appliedAt } : {}),
+          },
+          { env: testState.env },
+        );
+      }
+      for (const rolledBack of testCase.rollBack ?? []) {
+        markRolledBack(rolledBack);
+      }
+      const summary = buildRollbackChainSummary(skillFile, { env: testState.env });
+      // 回退函数用的是「活跃版本」，proposal 只用于定位记录与目标锁。
+      const activeId = summary?.active?.proposalId ?? testCase.rows[0]!.id;
+      const outcome = await rollbackSkillVersion({
+        workspaceDir,
+        targetSkillFile: skillFile,
+        proposal: proposals.get(activeId) ?? makeProposal(skillFile),
+        symlinkPolicy,
+        env: testState.env,
+      });
+      expect(
+        outcome.status,
+        `场景「${testCase.name}」：摘要 canRollback=${summary?.canRollback}，回退结果=${outcome.status}` +
+          (outcome.status === "skipped" ? `（${outcome.reason}）` : ""),
+      ).toBe(summary?.canRollback ? "ok" : "skipped");
+    }
   });
 });
