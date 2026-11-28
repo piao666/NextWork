@@ -19612,3 +19612,168 @@ describe('buildToolFailureSignature: request-id volatility', () => {
     expect(a).not.toBe(b);
   });
 });
+
+/**
+ * 2026-11-28 诊断包 4ba9b3b2（会话「调研今年春节旅游…word和ppt」）：sessions_yield
+ * 之后的唤醒轮（runId 前缀 announce:requester-settle:）不广播工具事件，工具行只能靠
+ * settle 轮询拉 chat.history 物化；而轮询随 yield 轮的 turn 关闭 / 15 分钟上限而停。
+ * 唤醒轮的事件到达时要把轮询续上 —— 且只对唤醒轮续，普通 follow-up 轮不受影响。
+ */
+describe('requester-settle wake turn keeps the settle backfill poll alive', () => {
+  const WAKE_RUN_ID = 'announce:requester-settle:main:agent:main:lobsterai:session-1:77b98d27-35ab-4c19-abc0-d6f5557d5a1a,e40a00c1-a907-42c8-bdfe-a754627e3be9:yield-1';
+
+  const setup = () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '调研今年春节旅游', timestamp: 1, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, WAKE_RUN_ID));
+    adapter.sessionIdByRunId.set(WAKE_RUN_ID, session.id);
+    const turnHistorySync = (adapter as unknown as {
+      turnHistorySync: {
+        isSettleBackfillPollingActive(sessionId: string): boolean;
+        startSettleBackfillPolling(sessionId: string): void;
+        stopSettleBackfillPolling(sessionId: string): void;
+      };
+    }).turnHistorySync;
+    const startSpy = vi.spyOn(turnHistorySync, 'startSettleBackfillPolling');
+    const stopSpy = vi.spyOn(turnHistorySync, 'stopSettleBackfillPolling');
+    return { adapter, session, sessionKey, startSpy, stopSpy, turnHistorySync };
+  };
+
+  const teardown = () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  };
+
+  test('restarts the poll when a wake-turn agent event arrives and the poll is not running', () => {
+    const { adapter, session, sessionKey, startSpy, stopSpy, turnHistorySync } = setup();
+    try {
+      expect(turnHistorySync.isSettleBackfillPollingActive(session.id)).toBe(false);
+
+      // 唤醒轮的首个事件就是 lifecycle start（现场 12:15:42，比第一次工具调用早 36 秒）。
+      adapter.handleAgentEvent({
+        runId: WAKE_RUN_ID,
+        sessionKey,
+        stream: 'lifecycle',
+        data: { phase: 'start' },
+      }, 1);
+
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).toHaveBeenCalledWith(session.id);
+      expect(turnHistorySync.isSettleBackfillPollingActive(session.id)).toBe(true);
+      // 绝不能靠 stop+start 续命：那会把 2s 间隔清零（见 openclawTurnHistorySync.test.ts）。
+      expect(stopSpy).not.toHaveBeenCalled();
+    } finally {
+      teardown();
+    }
+  });
+
+  test('does not restart or reset the poll on every wake-turn event once it is running', () => {
+    const { adapter, session, sessionKey, startSpy, stopSpy, turnHistorySync } = setup();
+    try {
+      adapter.handleAgentEvent({
+        runId: WAKE_RUN_ID,
+        sessionKey,
+        stream: 'lifecycle',
+        data: { phase: 'start' },
+      }, 1);
+      for (let seq = 2; seq < 40; seq += 1) {
+        adapter.handleAgentEvent({
+          runId: WAKE_RUN_ID,
+          sessionKey,
+          stream: 'thinking',
+          data: { text: `reasoning ${seq}` },
+        }, seq);
+        adapter.handleChatEvent({
+          state: 'delta',
+          runId: WAKE_RUN_ID,
+          sessionKey,
+          message: { role: 'assistant', content: [{ type: 'text', text: `chunk ${seq}` }] },
+        }, seq);
+      }
+      // 首个事件续上之后，后续 76 个事件一次都不许再碰定时器。
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(turnHistorySync.isSettleBackfillPollingActive(session.id)).toBe(true);
+    } finally {
+      teardown();
+    }
+  });
+
+  test('a chat delta from the wake turn also brings the poll back when the agent event was missed', () => {
+    const { adapter, session, sessionKey, startSpy, turnHistorySync } = setup();
+    try {
+      adapter.handleChatEvent({
+        state: 'delta',
+        runId: WAKE_RUN_ID,
+        sessionKey,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已完成' }] },
+      }, 1);
+
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).toHaveBeenCalledWith(session.id);
+      expect(turnHistorySync.isSettleBackfillPollingActive(session.id)).toBe(true);
+    } finally {
+      teardown();
+    }
+  });
+
+  test('does not start a settle poll for an ordinary follow-up run', () => {
+    const { adapter, session, sessionKey, startSpy, turnHistorySync } = setup();
+    try {
+      const ordinaryRunId = '63cb528f-d19e-43fd-864d-166f88e4843a';
+      adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, ordinaryRunId));
+      adapter.sessionIdByRunId.set(ordinaryRunId, session.id);
+
+      adapter.handleAgentEvent({
+        runId: ordinaryRunId,
+        sessionKey,
+        stream: 'lifecycle',
+        data: { phase: 'start' },
+      }, 1);
+      adapter.handleChatEvent({
+        state: 'delta',
+        runId: ordinaryRunId,
+        sessionKey,
+        message: { role: 'assistant', content: [{ type: 'text', text: '普通一轮' }] },
+      }, 2);
+
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(turnHistorySync.isSettleBackfillPollingActive(session.id)).toBe(false);
+    } finally {
+      teardown();
+    }
+  });
+
+  test('lookalike runIds do not start a settle poll', () => {
+    const { adapter, session, sessionKey, startSpy } = setup();
+    try {
+      adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-x'));
+      // 判据是模块级函数，这里经行为间接验证：形似而非的 id 一个都不许续轮询。
+      const lookalikes = [
+        'announce:requester-settleXmain:agent:main:yield-1',
+        'announce:v1:agent:main:subagent:018d2ac6-1111-4111-8111-111111111111',
+        'requester-settle:main',
+        'xannounce:requester-settle:main',
+      ];
+      lookalikes.forEach((runId, index) => {
+        adapter.sessionIdByRunId.set(runId, session.id);
+        adapter.handleChatEvent({
+          state: 'delta',
+          runId,
+          sessionKey,
+          message: { role: 'assistant', content: [{ type: 'text', text: `t${index}` }] },
+        }, index + 1);
+      });
+      expect(startSpy).not.toHaveBeenCalled();
+    } finally {
+      teardown();
+    }
+  });
+});

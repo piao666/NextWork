@@ -10,6 +10,12 @@ import {
 
 type ThinkingMessagePayload = Omit<CoworkMessage, 'id' | 'timestamp'>;
 
+/**
+ * 对账读库的窗口。store.getSession 默认只回尾部 30 条 —— 函数头注释里「分页尾窗
+ * 会吞掉早期思考行」说的就是它。见 reconcileOpenClawThinkingBlocks 内的说明。
+ */
+const RECONCILE_STORE_READ_LIMIT = 500;
+
 export type OpenClawThinkingReconciliationStore = Pick<
   CoworkStore,
   'addMessage' | 'getSession' | 'insertMessageBeforeId' | 'updateMessage'
@@ -88,7 +94,12 @@ export const reconcileOpenClawThinkingBlocks = (
   );
   if (canonicalBlocks.length === 0) return;
 
-  const session = options.store.getSession(options.sessionId);
+  // 显式取 500 行页（2026-11-28 诊断包 4ba9b3b2）：默认 getSession 只回尾部 30 条。
+  // 现场终态回填一口气插入 46 条工具行，把本轮早先流式落库的 14 条「无 key 思考行」
+  // 全部挤出尾窗 —— 下面「复用同正文的临时行」那一查一条都找不到，10 个块逐个
+  // 新建，用户看到每段思考重复两遍。turn 内的 key→id 索引（messageIdByThinkingKey）
+  // 只认带 key 的行，对这些流式阶段落的无 key 行帮不上忙，只能把窗口开大。
+  const session = options.store.getSession(options.sessionId, RECONCILE_STORE_READ_LIMIT);
   if (!session) return;
 
   const currentTurnMessages = getCurrentTurnMessages(session.messages);

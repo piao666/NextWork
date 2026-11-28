@@ -92,3 +92,90 @@ test('clearSession cancels pending work for that session', async () => {
 
   expect(requestHistory).not.toHaveBeenCalled();
 });
+
+/**
+ * 2026-11-28 诊断包 4ba9b3b2：settle 轮询是唤醒轮工具行唯一的物化通道，但它随
+ * yield 轮的 turn 存活、且有 15 分钟上限。唤醒轮的事件到达时靠
+ * isSettleBackfillPollingActive 判活决定要不要重启 —— 下面几条把这个判活钉住。
+ */
+const createSettleSync = (overrides: Partial<ConstructorParameters<typeof OpenClawTurnHistorySync>[0]> = {}) => {
+  const requestHistory = vi.fn(async () => []);
+  const handleSettleBackfillHistory = vi.fn();
+  let turnPresent = true;
+  const sync = new OpenClawTurnHistorySync({
+    getTurn: () => (turnPresent ? { sessionKey: 'agent:main:session-1', turnToken: 7 } : undefined),
+    requestHistory,
+    handleThinkingHistory: vi.fn(),
+    handleBackfillHistory: vi.fn(),
+    handleSettleBackfillHistory,
+    ...overrides,
+  });
+  return {
+    sync,
+    requestHistory,
+    handleSettleBackfillHistory,
+    removeTurn: () => { turnPresent = false; },
+  };
+};
+
+test('settle poll reports active while running and an active poll does not restart its interval', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const { requestHistory, sync } = createSettleSync();
+
+  expect(sync.isSettleBackfillPollingActive('session-1')).toBe(false);
+  sync.startSettleBackfillPolling('session-1');
+  expect(sync.isSettleBackfillPollingActive('session-1')).toBe(true);
+
+  // 判活为真时调用方不得重启：否则每次事件都把 2s 间隔清零，事件一密集轮询就
+  // 一直凑不满间隔、一次都跑不了。走 1.5s 后再判活，间隔不得被重置。
+  await vi.advanceTimersByTimeAsync(1_500);
+  if (sync.isSettleBackfillPollingActive('session-1')) {
+    sync.startSettleBackfillPolling('session-1');
+  }
+  await vi.advanceTimersByTimeAsync(600);
+  expect(requestHistory).toHaveBeenCalledTimes(1);
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(requestHistory).toHaveBeenCalledTimes(2);
+  expect(requestHistory).toHaveBeenCalledWith('agent:main:session-1', 50);
+});
+
+test('settle poll past its 15-minute cap is reported inactive, cleared, and can restart from a fresh clock', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const { requestHistory, sync } = createSettleSync();
+
+  sync.startSettleBackfillPolling('session-1');
+  await vi.advanceTimersByTimeAsync(15 * 60_000 + 2_000);
+  expect(sync.isSettleBackfillPollingActive('session-1')).toBe(false);
+
+  // 现场形态：子任务排了 24 分钟，唤醒轮才到。僵尸定时器已被上一行判活清掉，
+  // 这里 start 必须能重新起算并恢复轮询 —— 而不是被幂等判断挡回去。
+  const requestsBefore = requestHistory.mock.calls.length;
+  sync.startSettleBackfillPolling('session-1');
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(requestHistory.mock.calls.length).toBeGreaterThan(requestsBefore);
+  expect(sync.isSettleBackfillPollingActive('session-1')).toBe(true);
+});
+
+test('settle poll delivers history to the settle backfill handler and stops itself once the turn is gone', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const messages = [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'exec' }] }];
+  const { handleSettleBackfillHistory, removeTurn, requestHistory, sync } = createSettleSync({
+    requestHistory: vi.fn(async () => messages),
+  });
+
+  sync.startSettleBackfillPolling('session-1');
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(handleSettleBackfillHistory).toHaveBeenCalledWith('session-1', messages);
+
+  // turn 结束即自停（cleanupSessionTurn 的契约）：不能给下一个 turn 漏轮询。
+  removeTurn();
+  await vi.advanceTimersByTimeAsync(10_000);
+  const callsAfterStop = requestHistory.mock.calls.length;
+  expect(sync.isSettleBackfillPollingActive('session-1')).toBe(false);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(requestHistory.mock.calls.length).toBe(callsAfterStop);
+});

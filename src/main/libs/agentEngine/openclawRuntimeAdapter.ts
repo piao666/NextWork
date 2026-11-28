@@ -498,6 +498,14 @@ const GATEWAY_READY_TIMEOUT_MS = 90_000;
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS = 5_000;
 const FINAL_HISTORY_SYNC_LIMIT = 50;
+/**
+ * chat.history 回填/对账时「读库找已有消息行」的窗口（2026-11-28 诊断包 4ba9b3b2）。
+ * store.getSession 默认只回尾部 30 条；终态回填一口气插入几十行后，本轮早先流式
+ * 落库的思考行就被挤出窗口，对账找不到它们 → 再建一批重复行。取值与
+ * isYieldParkedTurn 的 500 行页一致；只在这些低频路径（终态、settle 轮询 tick）
+ * 上读，不进流式热路径。
+ */
+const HISTORY_SYNC_STORE_READ_LIMIT = 500;
 const CHANNEL_SESSION_DISCOVERY_LIMIT = 200;
 export const OPENCLAW_CHAT_SEND_PAYLOAD_LIMIT_BYTES = 30 * 1000 * 1000;
 export const OPENCLAW_CHAT_SEND_PAYLOAD_SAFETY_MARGIN_BYTES = 500 * 1000;
@@ -609,6 +617,19 @@ function isSyntheticSteerRunId(runId: string): boolean {
   return runId.startsWith('steer-')
     || runId.startsWith('tool-repeat-')
     || runId.startsWith('tool-failure-');
+}
+
+/**
+ * sessions_yield 之后的「结算唤醒轮」runId（2026-11-28 诊断包 4ba9b3b2）。
+ *
+ * 引擎定型为 `announce:requester-settle:<agent>:<父会话 key>:<子任务 id,…>:yield-N`。
+ * 这一轮的 agent-events **不广播到 session 事件流**（同源事实见
+ * subagent/historyBackfill.ts 文件头与 openclawTurnHistorySync.ts 的
+ * startSettleBackfillPolling）：它的工具调用主进程一个事件都收不到，消息行只能靠
+ * 拉 chat.history 物化。只认前缀，不解析后面的段——子任务 id 的段数随并发数变。
+ */
+function isRequesterSettleWakeRunId(runId: string): boolean {
+  return runId.startsWith('announce:requester-settle:');
 }
 
 function encodeGoalJsonString(trimmed: string): string {
@@ -13368,7 +13389,10 @@ this.logAssistantModelLabel(
     const calls = collectCurrentTurnHistoryToolCalls(historyMessages);
     if (calls.length === 0) return;
 
-    const session = this.store.getSession(sessionId);
+    // 显式取 500 行页：默认 getSession 只回尾部 30 条，长轮里本轮早期已落库的
+    // tool_use 行会滑出窗口，这里就会把它们当成「缺失」再回填一遍（理由与取值
+    // 同 isYieldParkedTurn，2026-11-28 诊断包 4ba9b3b2）。
+    const session = this.store.getSession(sessionId, HISTORY_SYNC_STORE_READ_LIMIT);
     const existingToolUseIds = new Map<string, string>();
     for (const message of session?.messages ?? []) {
       if (message.type !== 'tool_use' || !isRecord(message.metadata)) continue;
@@ -13427,7 +13451,9 @@ this.logAssistantModelLabel(
     const entries = collectBackfillableHistoryToolEntries(historyMessages);
     if (entries.length === 0) return;
 
-    const session = this.store.getSession(sessionId);
+    // 同 syncVisibleToolUsesFromHistory：默认 30 行尾窗会把本轮早期已落库的工具行
+    // 挤出去，读库判重必须看得到它们。
+    const session = this.store.getSession(sessionId, HISTORY_SYNC_STORE_READ_LIMIT);
     const existingToolUseIds = new Map<string, string>();
     const existingToolResultIds = new Map<string, { messageId: string; text: string }>();
     for (const message of session?.messages ?? []) {
@@ -18053,6 +18079,12 @@ this.logAssistantModelLabel(
         return;
       }
       this.bindRunIdToTurn(sessionId, runId);
+      // 结算唤醒轮的事件不广播工具流，消息行全靠 chat.history 轮询物化——
+      // 轮询若已随 yield 轮的 turn 关闭 / 超 15 分钟上限而停，在这里续上
+      // （幂等；判据与理由见 maybeRestartSettleBackfillForWakeTurn）。
+      if (isRequesterSettleWakeRunId(runId)) {
+        this.maybeRestartSettleBackfillForWakeTurn(sessionId, 'agent event');
+      }
     }
 
     // Buffer agent events while user messages are being prefetched for channel sessions.
@@ -20091,6 +20123,13 @@ this.logAssistantModelLabel(
         return;
       }
       this.lastChatSeqByRunId.set(runId, seq);
+    }
+
+    // 结算唤醒轮的兜底续接：agent 事件侧（handleAgentEvent）是主入口，但唤醒轮
+    // 的 lifecycle start 若被别的闸挡掉，这里就是轮询唯一能起得来的地方——
+    // 唤醒轮照常广播 chat.delta。只在 delta 上做，final 之后没必要再轮询。
+    if (state === 'delta' && isRequesterSettleWakeRunId(runId)) {
+      this.maybeRestartSettleBackfillForWakeTurn(sessionId, 'chat delta');
     }
 
     if (state === 'delta') {
@@ -25826,6 +25865,41 @@ this.logAssistantModelLabel(
     void this.syncSessionHistoryFromGateway(sessionId, sessionKey).catch((err) => {
       console.warn('[ChannelSync] post-turn incremental sync failed for', sessionKey, err);
     });
+  }
+
+  /**
+   * 结算唤醒轮的 chat.history 轮询续接（2026-11-28 诊断包 4ba9b3b2，会话
+   * 「调研今年春节旅游…word和ppt」）。
+   *
+   * 现场：yield 之后子任务排了 24 分钟，唤醒轮里主 Agent 做了 51 次工具调用，
+   * 界面上最终回复后面却拖着一长串工具行、回复本身被顶到它们前面。应用库里
+   * 唤醒轮的 14 条思考行之间**没有任何工具行**，23 对工具行全是终态一次性回填的
+   * （created_at 扎堆在同一秒）。
+   *
+   * 根因：唤醒轮的 agent-events 不广播工具流，物化唯一靠 settle 轮询；而轮询随
+   * yield 轮的 turn 存活——
+   *   ① yield 轮终局带可见文本（本例 328 字）时不走「挂起保 turn」分支，
+   *      cleanupSessionTurn 把轮询一并清掉，唤醒轮到达时是新建的 turn；
+   *   ② 即便 turn 保住了，轮询有 15 分钟上限且**从启动时刻算起**，子任务排得
+   *      久一点，唤醒轮一开始 tick 就自检退出。
+   * 两种情况下新建/残留的 turn 去重映射是空的，终态只能整轮重放。
+   *
+   * 做法：唤醒轮的事件到达时，**只在轮询确实没在跑时**才重启。不能每个事件都
+   * stop+start —— 那等于每次都把 2s 定时器清零重排，事件一密集（thinking 流式）
+   * 轮询反而一直凑不满间隔、一次都跑不了。判活用 isSettleBackfillPollingActive：
+   * 它把「定时器还在但已超上限」的僵尸顺手清掉，随后 start 才能重新起算，而不是
+   * 被 startSettleBackfillPolling 的幂等判断挡回去。
+   * turn 不在（被冷却/已关闭 run 的闸挡掉）时是 no-op。
+   */
+  private maybeRestartSettleBackfillForWakeTurn(sessionId: string, trigger: string): void {
+    if (!this.activeTurns.has(sessionId)) return;
+    if (this.turnHistorySync.isSettleBackfillPollingActive(sessionId)) return;
+    this.turnHistorySync.startSettleBackfillPolling(sessionId);
+    console.debug(
+      '[OpenClawRuntime] settle backfill poll restarted for the requester-settle wake turn.',
+      `sessionId=${sessionId}`,
+      `trigger=${trigger}`,
+    );
   }
 
   private cleanupSessionTurn(sessionId: string): void {
