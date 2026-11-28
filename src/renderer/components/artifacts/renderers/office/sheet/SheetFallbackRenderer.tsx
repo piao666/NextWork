@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { i18nService } from '@/services/i18n';
 
+import { OFFICE_DOC_AUTO_RENDER_MAX_BYTES } from '../../documentFileContent';
 import {
   type OfficePreviewZoomControlsConfig,
   useRegisterOfficePreviewZoomControls,
@@ -10,34 +11,22 @@ import {
 import { useOfficePreviewZoom } from '../common/OfficeZoomControls';
 import { getExtension } from './excelPreprocess';
 import { createSheetFormulaPreview } from './sheetFormulaPreview';
+import {
+  type CellData,
+  clampColumnWidth,
+  columnName,
+  estimateTextWidth,
+  finalizeSheet,
+  getColumnWidths,
+  materializeRow,
+  MAX_COL_WIDTH,
+  MIN_COL_WIDTH,
+  type SheetData,
+} from './sheetPreviewModel';
+import { runChunked } from './sheetPreviewParse';
+import { parseSheetPreviewInWorker } from './sheetPreviewWorkerClient';
 
 const t = (key: string) => i18nService.t(key);
-
-interface CellData {
-  v: string;
-  formula?: string;
-  pending?: boolean;
-  bgColor?: string;
-  fontColor?: string;
-  bold?: boolean;
-  colSpan?: number;
-  rowSpan?: number;
-  hidden?: boolean;
-}
-
-interface MergeRange {
-  sr: number;
-  sc: number;
-  er: number;
-  ec: number;
-}
-
-interface SheetData {
-  name: string;
-  rows: CellData[][];
-  colWidths: number[];
-  hasPendingFormulas: boolean;
-}
 
 interface SheetFallbackRendererProps {
   data: ArrayBuffer;
@@ -48,19 +37,10 @@ interface SheetFallbackRendererProps {
 const ROW_HEIGHT = 28;
 const COL_HEADER_HEIGHT = 28;
 const ROW_HEADER_WIDTH = 46;
-const MIN_COL_WIDTH = 48;
-const MAX_COL_WIDTH = 2400;
-const AUTO_FIT_PADDING = 24;
 // AUTO_FIT_HEADER_CHAR_WIDTH 随全表 autoFit 一并移除（2026-11-24）。
 const CELL_HORIZONTAL_PADDING = 8;
 const CELL_VERTICAL_PADDING = 4;
 const CELL_LINE_HEIGHT = 18;
-
-interface XlsxColumnInfo {
-  wpx?: number;
-  wch?: number;
-  width?: number;
-}
 
 export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ data, fileName }) => {
   const [sheets, setSheets] = useState<SheetData[]>([]);
@@ -96,7 +76,29 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
     const parse = async () => {
       setError(null);
       setSheets([]);
+      const parseT0 = performance.now();
       try {
+        // 2026-11-27 冻结点实测（第二轮）：>8MB 工作簿的 XLSX.read + 公式缓存
+        // 扫描是同步段，物化分块后仍余 9.1s 连续冻结。大文件整条解析链进
+        // Worker（sheetPreview.worker），主线程只收成品；Worker 失败回落
+        // 主线程分块路径（口径由 sheetPreviewModel 共享）。
+        if (data.byteLength > OFFICE_DOC_AUTO_RENDER_MAX_BYTES) {
+          try {
+            const sheets = await parseSheetPreviewInWorker(data, fileName, t('artifactSpreadsheetFormulaPending'), () => cancelled);
+            if (cancelled) return;
+            const workerDone = performance.now();
+            console.error(`[SheetDiag] parse done (worker) sheets=${sheets.length} totalRows=${sheets.reduce((n, sh) => n + sh.rows.length, 0)} workerMs=${Math.round(workerDone - parseT0)}`);
+            setSheets(sheets);
+            setActiveSheet(0);
+            requestAnimationFrame(() => {
+              console.error(`[SheetDiag] first frame after worker commit frameMs=${Math.round(performance.now() - workerDone)}`);
+            });
+            return;
+          } catch (workerError) {
+            if (cancelled) return;
+            console.error('[SheetDiag] preview worker failed, falling back to chunked main-thread parse:', workerError);
+          }
+        }
         const XLSX = await import('xlsx');
         const ext = getExtension(fileName);
         const workbook = ext === '.csv' || ext === '.tsv'
@@ -116,61 +118,34 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
         const getCellDisplay = await createSheetFormulaPreview(workbook, data, XLSX);
         if (cancelled) return;
 
-        const parsed: SheetData[] = workbook.SheetNames.map(name => {
+        // 物化按行分块（runChunked，24ms 预算/块），块间让出主线程。
+        const parsed: SheetData[] = [];
+        for (const name of workbook.SheetNames) {
           const sheet = workbook.Sheets[name];
           const range = XLSX.utils.decode_range(sheet['!ref'] || 'A1');
           const colCount = range.e.c - range.s.c + 1;
-          const colWidths = getColumnWidths(sheet as Record<string, unknown>, range, colCount);
-          const rows: CellData[][] = [];
-
-          for (let r = range.s.r; r <= range.e.r; r++) {
-            const row: CellData[] = [];
-            for (let c = range.s.c; c <= range.e.c; c++) {
-              const addr = XLSX.utils.encode_cell({ r, c });
-              const cell = sheet[addr];
-              const display = getCellDisplay(name, addr);
-              const cellData: CellData = {
-                v: display.pending ? t('artifactSpreadsheetFormulaPending') : display.text,
-                formula: display.formula,
-                pending: display.pending,
-              };
-              const style = cell?.s;
-              if (style) {
-                if (style.fgColor?.rgb) cellData.bgColor = `#${style.fgColor.rgb}`;
-                if (style.color?.rgb) cellData.fontColor = `#${style.color.rgb}`;
-                if (style.bold) cellData.bold = true;
-              }
-              row.push(cellData);
-            }
-            rows.push(row);
-          }
-
-          // 2026-11-24：列宽自适应改在解析期做「采样」——只看每 sheet 前
-          // SAMPLE_ROWS_FOR_WIDTH 行（而非全表 4,801 行），每个 sheet 只算
-          // 一次、不在切 tab 的 click 路径上。此前 autoFit 挂在切 tab 的
-          // memo 上（全表扫描 ~160ms 卡死点击）；上版修法又只留表头宽度，
-          // 长内容列挤到重叠（F/G 列现场）。
-          const sampledColWidths = rows.length > 0
-            ? autoFitColumnsSampled(rows, colWidths)
-            : colWidths;
-
-          const merges: MergeRange[] = (sheet['!merges'] || []).map((m: { s: { r: number; c: number }; e: { r: number; c: number } }) => ({
-            sr: m.s.r - range.s.r,
-            sc: m.s.c - range.s.c,
-            er: m.e.r - range.s.r,
-            ec: m.e.c - range.s.c,
-          }));
-          applyMerges(rows, merges);
-
-          return {
+          const ctx = {
             name,
-            rows,
-            colWidths: sampledColWidths,
-            hasPendingFormulas: rows.some(row => row.some(cell => cell.pending)),
+            sheet: sheet as Record<string, unknown>,
+            range,
+            colWidths: getColumnWidths(sheet as Record<string, unknown>, range, colCount),
+            utils: XLSX.utils,
+            getCellDisplay,
+            pendingLabel: t('artifactSpreadsheetFormulaPending'),
           };
-        });
+          const rows: CellData[][] = [];
+          let hasPendingFormulas = false;
+          const rowIndexes = Array.from({ length: range.e.r - range.s.r + 1 }, (_, i) => range.s.r + i);
+          const materialized = await runChunked(rowIndexes, r => {
+            const { row, pending } = materializeRow(ctx, r);
+            if (pending) hasPendingFormulas = true;
+            rows.push(row);
+          }, { shouldAbort: () => cancelled });
+          if (!materialized || cancelled) return;
+          parsed.push(finalizeSheet(ctx, rows, hasPendingFormulas));
+        }
 
-        console.error(`[SheetDiag] parse done sheets=${parsed.length} totalRows=${parsed.reduce((n, sh) => n + sh.rows.length, 0)} widths=[${parsed[0]?.colWidths.join(',')}]`);
+        console.error(`[SheetDiag] parse done sheets=${parsed.length} totalRows=${parsed.reduce((n, sh) => n + sh.rows.length, 0)} widths=[${parsed[0]?.colWidths.join(',')}] elapsedMs=${Math.round(performance.now() - parseT0)}`);
         if (!cancelled) {
           setSheets(parsed);
           setActiveSheet(0);
@@ -486,51 +461,6 @@ function handleColumnResizeKeyDown(
   onColumnResize(columnIndex, currentWidth + direction * step);
 }
 
-function getColumnWidths(sheet: Record<string, unknown>, range: { s: { c: number } }, colCount: number): number[] {
-  const defaultWidth = getDefaultColumnWidth(colCount);
-  const columns = Array.isArray(sheet['!cols']) ? sheet['!cols'] as Array<XlsxColumnInfo | undefined> : [];
-  return Array.from({ length: colCount }, (_, index) => {
-    const column = columns[range.s.c + index];
-    return column ? getColumnWidth(column, defaultWidth) : defaultWidth;
-  });
-}
-
-function getColumnWidth(column: XlsxColumnInfo, defaultWidth: number): number {
-  if (typeof column.wpx === 'number' && Number.isFinite(column.wpx)) {
-    return clampColumnWidth(column.wpx);
-  }
-
-  const characterWidth = typeof column.wch === 'number' && Number.isFinite(column.wch)
-    ? column.wch
-    : column.width;
-  if (typeof characterWidth === 'number' && Number.isFinite(characterWidth)) {
-    return clampColumnWidth(Math.round(characterWidth * 7 + 12));
-  }
-
-  return defaultWidth;
-}
-
-/** 列宽采样行数：每 sheet 只看开头这些行。 */
-const SAMPLE_ROWS_FOR_WIDTH = 200;
-
-/** 采样版列宽自适应：只扫前 N 行，max(当前列宽, 采样内容宽 + padding)。 */
-function autoFitColumnsSampled(rows: CellData[][], currentWidths: number[]): number[] {
-  const sample = rows.slice(0, SAMPLE_ROWS_FOR_WIDTH);
-  return currentWidths.map((currentWidth, columnIndex) => {
-    const headerWidth = estimateTextWidth(columnName(columnIndex));
-    const contentWidth = sample.reduce((maxWidth, row) => {
-      const cell = row[columnIndex];
-      if (!cell || cell.hidden) return maxWidth;
-      return Math.max(maxWidth, estimateTextWidth(cell.v));
-    }, headerWidth);
-    return clampColumnWidth(Math.max(currentWidth, contentWidth + AUTO_FIT_PADDING));
-  });
-}
-
-function getDefaultColumnWidth(colCount: number): number {
-  return Math.max(90, Math.min(180, Math.floor(900 / Math.max(colCount, 1))));
-}
-
 /** 单行高度（2026-11-24 按需计算版）：只对正在渲染的可见行调用。 */
 function getWrappedRowHeight(row: CellData[] | undefined, colWidths: number[], zoomFactor: number, defaultRowHeight: number): number {
   if (!row) return defaultRowHeight;
@@ -557,27 +487,6 @@ function estimateWrappedLineCount(text: string, availableWidth: number): number 
   }, 0);
 }
 
-function estimateTextWidth(text: string, fallbackCharWidth = 7): number {
-  let width = 0;
-  for (const char of text) {
-    width += getEstimatedCharacterWidth(char, fallbackCharWidth);
-  }
-  return width;
-}
-
-function getEstimatedCharacterWidth(char: string, fallbackCharWidth: number): number {
-  if (/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/u.test(char)) return 13;
-  if (/[\uff00-\uffef]/u.test(char)) return 12;
-  if (/\s/u.test(char)) return 4;
-  if (/[A-Z0-9]/u.test(char)) return 8;
-  if (/[ilI.,;:|]/u.test(char)) return 4;
-  return fallbackCharWidth;
-}
-
-function clampColumnWidth(width: number): number {
-  return Math.max(MIN_COL_WIDTH, Math.min(MAX_COL_WIDTH, Math.round(width)));
-}
-
 function getSpanWidth(colWidths: number[], startColumn: number, colSpan: number, zoomFactor: number): number {
   return colWidths.slice(startColumn, startColumn + colSpan).reduce((sum, width) => sum + width * zoomFactor, 0);
 }
@@ -595,21 +504,6 @@ function scaleSheetSize(value: number, zoomFactor: number): number {
   return Math.max(1, Math.round(value * zoomFactor));
 }
 
-function applyMerges(rows: CellData[][], merges: MergeRange[]) {
-  for (const m of merges) {
-    if (rows[m.sr]?.[m.sc]) {
-      rows[m.sr][m.sc].colSpan = m.ec - m.sc + 1;
-      rows[m.sr][m.sc].rowSpan = m.er - m.sr + 1;
-    }
-    for (let r = m.sr; r <= m.er; r++) {
-      for (let c = m.sc; c <= m.ec; c++) {
-        if (r === m.sr && c === m.sc) continue;
-        if (rows[r]?.[c]) rows[r][c].hidden = true;
-      }
-    }
-  }
-}
-
 function contrastingTextColor(bgHex: string): string {
   const hex = bgHex.replace('#', '').slice(-6);
   const r = parseInt(hex.substring(0, 2), 16);
@@ -619,13 +513,3 @@ function contrastingTextColor(bgHex: string): string {
   return luminance > 0.5 ? '#383a42' : '#ffffff';
 }
 
-function columnName(index: number): string {
-  let name = '';
-  let n = index + 1;
-  while (n > 0) {
-    const mod = (n - 1) % 26;
-    name = String.fromCharCode(65 + mod) + name;
-    n = Math.floor((n - mod) / 26);
-  }
-  return name;
-}

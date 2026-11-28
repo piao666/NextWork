@@ -45,12 +45,13 @@ function relationships(xml: string): Record<string, Record<string, string>> {
 export async function readFormulaCachePresence(
   data: ArrayBuffer,
   workbook: WorkBook,
+  preloadedZip?: JSZip,
 ): Promise<Map<string, Set<string>> | null> {
   const header = new Uint8Array(data, 0, Math.min(2, data.byteLength));
   if (header[0] !== 0x50 || header[1] !== 0x4b) return null;
   const result = new Map<string, Set<string>>();
   try {
-    const zip = await JSZip.loadAsync(data);
+    const zip = preloadedZip ?? await JSZip.loadAsync(data);
     const root = relationships(await readXml(zip, '_rels/.rels'));
     const office = Object.values(root).find(entry => entry.Type?.endsWith('/officeDocument'));
     if (!office) return result;

@@ -2,9 +2,10 @@ import React, { useEffect, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
+import { openLocalPathWithToast } from '@/utils/localFileActions';
 
+import { dataUrlToArrayBuffer, formatArtifactBytes, OFFICE_DOC_AUTO_RENDER_MAX_BYTES } from '../../documentFileContent';
 import { localizeArtifactErrorText } from '../../errorText';
-import { dataUrlToArrayBuffer } from '../../documentFileContent';
 import { getSheetFileName } from './excelPreprocess';
 import { SheetFallbackRenderer } from './SheetFallbackRenderer';
 
@@ -17,6 +18,11 @@ interface SheetRendererProps {
 export const SheetRenderer: React.FC<SheetRendererProps> = ({ artifact }) => {
   const { data, loading, error } = useSheetFileContent(artifact);
   const fileName = getSheetFileName(artifact.fileName, artifact.filePath);
+  // 2026-11-27 冻结点实测：12/16MB 样本预览物化 158–210 万格，主线程冻结
+  // 11s+。超过预览字节闸（8MB，与 Word 同值）不自动解析，出确认闸；用户
+  // 点头后走分块物化（SheetFallbackRenderer/runChunked），期间界面保持响应。
+  const [renderConfirmed, setRenderConfirmed] = useState(false);
+  useEffect(() => { setRenderConfirmed(false); }, [artifact.filePath, artifact.content]);
 
   if (loading) {
     return (
@@ -30,6 +36,33 @@ export const SheetRenderer: React.FC<SheetRendererProps> = ({ artifact }) => {
     return (
       <div className="flex h-full items-center justify-center p-4 text-sm text-red-500">
         {t('artifactDocumentError')}: {error || t('artifactNoPreview')}
+      </div>
+    );
+  }
+
+  if (data.byteLength > OFFICE_DOC_AUTO_RENDER_MAX_BYTES && !renderConfirmed) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+        <div className="text-sm font-medium">
+          {t('artifactDocumentTooLargeTitle').replace('{size}', formatArtifactBytes(data.byteLength))}
+        </div>
+        <div className="max-w-md text-xs text-muted">{t('artifactSheetTooLargeBody')}</div>
+        <div className="mt-1 flex items-center gap-2">
+          {artifact.filePath && (
+            <button
+              onClick={() => { void openLocalPathWithToast(artifact.filePath!); }}
+              className="rounded border border-[#d8d8d8] px-3 py-1.5 text-xs transition-colors hover:bg-[#f0f2f5]"
+            >
+              {t('artifactOpenWithApp')}
+            </button>
+          )}
+          <button
+            onClick={() => setRenderConfirmed(true)}
+            className="rounded bg-primary px-3 py-1.5 text-xs text-white transition-colors hover:bg-primary/90"
+          >
+            {t('artifactDocumentTooLargeLoad')}
+          </button>
+        </div>
       </div>
     );
   }

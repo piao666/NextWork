@@ -2,7 +2,11 @@ import type { CellObject, WorkBook } from 'xlsx';
 
 import { readFormulaCachePresence } from './sheetFormulaCache';
 
-type XlsxModule = typeof import('xlsx');
+// 结构化子集：主线程传真 XLSX，Worker 传 { utils, SSF } 即可（2026-11-27）。
+type XlsxModule = {
+  utils: { decode_cell: (addr: string) => { r: number; c: number }; encode_cell: (cell: { r: number; c: number }) => string };
+  SSF: { format: (fmt: string | number, value: number) => string };
+};
 type Scalar = number | string | boolean | null;
 type Value = Scalar | Scalar[];
 
@@ -154,8 +158,8 @@ export interface SheetCellDisplay {
   pending: boolean;
 }
 
-export async function createSheetFormulaPreview(workbook: WorkBook, data: ArrayBuffer, XLSX: XlsxModule) {
-  const cached = await readFormulaCachePresence(data, workbook);
+export async function createSheetFormulaPreview(workbook: WorkBook, data: ArrayBuffer, XLSX: XlsxModule, preloadedZip?: import('jszip')) {
+  const cached = await readFormulaCachePresence(data, workbook, preloadedZip);
   const resolved = new Map<string, Scalar>();
   const unavailable = new Set<string>();
   const active = new Set<string>();
@@ -219,7 +223,7 @@ export async function createSheetFormulaPreview(workbook: WorkBook, data: ArrayB
     try {
       const value = getValue(sheetName, address);
       const text = value === null ? '0' : typeof value === 'boolean' ? String(value).toUpperCase()
-        : cell.z ? XLSX.SSF.format(cell.z, value) : String(value);
+        : cell.z ? XLSX.SSF.format(String(cell.z), Number(value)) : String(value);
       return { text, formula, pending: false };
     } catch {
       return { text: '', formula, pending: true };
