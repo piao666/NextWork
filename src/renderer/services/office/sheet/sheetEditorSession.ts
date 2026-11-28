@@ -50,7 +50,7 @@ import { installValidationPrompts } from './sheetValidationPrompt';
 import type { ChartSpec } from './xlsxCharts';
 import { XlsxExportError } from './xlsxExport';
 import { pendingFilterValues } from './xlsxFilters';
-import { type ImportOptions, XlsxImportError } from './xlsxImport';
+import { type ImportOptions, workbookImportFailure, XlsxImportError } from './xlsxImport';
 import { StructurePlan } from './xlsxStructureExport';
 
 const AUTOSAVE_DELAY_MS = 1000;
@@ -330,7 +330,7 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
       imported = await file.import(digitWidth ? { ...options, digitWidth } : options);
     } catch (error) {
       file.dispose();
-      if (error instanceof XlsxImportError) throw new Error(`Workbook cannot be edited: ${error.message}`);
+      if (error instanceof XlsxImportError) throw workbookImportFailure(error);
       throw error;
     }
     this.disposeInstance();

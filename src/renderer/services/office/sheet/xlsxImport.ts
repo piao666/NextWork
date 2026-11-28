@@ -1,5 +1,6 @@
 import type { ICellData, IRange, IStyleData, IWorkbookData, IWorksheetData } from '@univerjs/core';
 
+import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { type CellRange, cellReference, EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS, parseCellReference, parseRangeReference } from './sheetAddress';
 import { SHEET_CHART_COMPONENT } from './sheetChartHost';
 import { expandThisRowReferences } from './sheetStructure';
@@ -45,6 +46,20 @@ export class XlsxImportError extends Error {
   constructor(readonly reason: 'invalid' | 'too-large', message: string) {
     super(message);
   }
+}
+
+/**
+ * Wrap an import failure for the editor's load path. A `too-large` refusal (more stored cells
+ * than SHEET_MAX_CELLS) is the same "too big to edit" decision as the compressed-size gate, so
+ * it carries the TooLarge code: initialize publishes it verbatim and the UI falls back to the
+ * read-only preview with the light notice. Without the code it degraded to Unsupported, which
+ * tells the user the file is encrypted or damaged and offers a pointless retry (measured
+ * 2026-11-27 on the 4–7.5 MB freeze-point gradient samples).
+ */
+export function workbookImportFailure(error: XlsxImportError): Error & { code?: string } {
+  const wrapped = new Error(`Workbook cannot be edited: ${error.message}`) as Error & { code?: string };
+  if (error.reason === 'too-large') wrapped.code = OfficeFileError.TooLarge;
+  return wrapped;
 }
 
 export interface ImportedSheet {

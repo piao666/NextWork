@@ -51,3 +51,21 @@ describe('WPS cell pictures', () => {
     expect(editorImport(imported).wpsCellImages).toBeUndefined();
   });
 });
+// 2026-11-27 冻结点实测发现的错误码缺陷：>SHEET_MAX_CELLS 的 too-large 拒开被包成裸
+// Error → initialize 按码发布认不出 → Unsupported「加密/损坏」误导文案。修复后必须带
+// TooLarge 原码，走只读预览轻提示（与压缩闸同语义）。
+describe('workbookImportFailure', () => {
+  test('a too-large import refusal carries the TooLarge code', async () => {
+    const { workbookImportFailure, XlsxImportError } = await import('./xlsxImport');
+    const { OfficeFileError } = await import('../../../../shared/office/core/officeFile');
+    const wrapped = workbookImportFailure(new XlsxImportError('too-large', 'Too many cells to edit'));
+    expect(wrapped.code).toBe(OfficeFileError.TooLarge);
+    expect(wrapped.message).toContain('Too many cells to edit');
+  });
+
+  test('an invalid-package refusal stays uncoded (Unsupported fallback)', async () => {
+    const { workbookImportFailure, XlsxImportError } = await import('./xlsxImport');
+    const wrapped = workbookImportFailure(new XlsxImportError('invalid', 'Missing worksheet'));
+    expect(wrapped.code).toBeUndefined();
+  });
+});
