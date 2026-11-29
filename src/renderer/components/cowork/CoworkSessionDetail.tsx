@@ -175,6 +175,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import type { AgentSelectorOption } from './AgentContextAvatar';
+import { resolveFileListPreviewTabOpen } from './artifactPreviewTabRestore';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
 import ContextUsageIndicator from './ContextUsageIndicator';
@@ -186,7 +187,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,isCoworkErrorBearingMessage,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -2613,7 +2614,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [isPanelOpen]);
 
   useEffect(() => {
-    setIsFileListPreviewTabOpen(sessionId ? fileListPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
+    const storedFileListPreviewTabOpen = sessionId
+      ? fileListPreviewTabOpenBySessionRef.current[sessionId]
+      : undefined;
+    setIsFileListPreviewTabOpen(resolveFileListPreviewTabOpen({
+      isPanelOpen,
+      storedOpen: storedFileListPreviewTabOpen,
+      hasArtifactPreviewTabs: artifactTabsWithArtifacts.length > 0,
+    }));
     const restoredBrowserTabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
     const restoredActiveBrowserTab = restoredBrowserTabs.find(
       tab => tab.id === (sessionId ? activeBrowserPreviewTabIdBySessionRef.current[sessionId] : null),
@@ -2657,6 +2665,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     artifactLoadRetryTimersRef.current.forEach(timer => window.clearTimeout(timer));
     artifactLoadRetryTimersRef.current = new Set();
     setAutoPreviewPendingTurnId(null);
+    // Restore this component-local snapshot only when the session changes. Later
+    // tab changes are explicit user choices and must not replay the snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   useEffect(() => (
@@ -3724,6 +3735,7 @@ if (isAgentBrowserPreviewTabOpen) {
       .map(m => `${m.id}:${m.content?.length ?? 0}:${m.content?.slice(-160) ?? ''}`)
       .join('|');
   }, [currentSession?.messages]);
+  const firstCurrentSessionMessageId = currentSession?.messages?.[0]?.id;
 
   // ── 会话产物恢复（library hydrate，2026-11-25 ae60e4c8 治本） ─────────────
   //
@@ -3842,12 +3854,12 @@ if (isAgentBrowserPreviewTabOpen) {
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
-  // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
-  // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
-  // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
-  // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
-  // 但内容不同的场景（分页页长不同）也能触发。
+    // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
+    // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
+    // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
+    // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
+    // 但内容不同的场景（分页页长不同）也能触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- signatures drive detection; dispatch/load are idempotent
   }, [
     sessionId,
     messageContentSignature,
@@ -3856,7 +3868,7 @@ if (isAgentBrowserPreviewTabOpen) {
     dispatch,
     scheduleArtifactFileLoadRetry,
     currentSession?.messagesOffset,
-    currentSession?.messages?.[0]?.id,
+    firstCurrentSessionMessageId,
   ]);
 
   useEffect(() => {
