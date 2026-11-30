@@ -1035,11 +1035,30 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     silent = false,
   ): Promise<boolean> => {
     if (scanInFlightRef.current) {
+      // 【1130 诊断留痕】已有扫描在飞时再来一枪会被静默合并（返回 true，调用方以为发过了）。
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'warn',
+          'WorkshopView',
+          'toggle-trace step=scan-skipped-in-flight',
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       return true;
     }
     scanInFlightRef.current = true;
     setScanning(true);
     try {
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'info',
+          'WorkshopView',
+          `toggle-trace step=scan-send direction=${directionOverride ?? 'auto'}`,
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       // 【2026-10-26 用户定案】调用方可以指定方向。开关开启那条路固定传 `'newer'`
       // （见 runInitialScanWhenReady）—— 用户要的是「点开启就扫到我刚聊的那段对话」。
       // 引擎的三态裁决在 `hasMore=true` 时给的是 `'older'`，而 older 的实现是
@@ -1152,6 +1171,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
 
   const runInitialScanWhenReady = async () => {
     if (initialScanLoopRef.current) {
+      // 【1130 诊断留痕】连点开关时第二次「开」会走到这里被静默丢弃 —— 上一枪还在飞
+      // （含「引擎没就绪 → 5s 轮询」那条路），这一枪就不发了。是否合理另议，先留痕。
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'warn',
+          'WorkshopView',
+          'toggle-trace step=initial-scan-skipped-loop-busy',
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       return;
     }
     initialScanLoopRef.current = true;
@@ -1757,10 +1787,28 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       return;
     }
     const t0 = performance.now();
+    // 【1130 诊断留痕】线上包主进程日志不记渲染层 console（实测 `[renderer]` 计数为 0），
+    // 「拨开开关后扫描没发出去」这类现场只能事后从引擎侧反推。下面几处关键分支
+    // 都落一条 `main-*.log`，判据 = `[WorkshopView] toggle-trace`。
+    const trace = (step: string, extra?: Record<string, unknown>) => {
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'info',
+          'WorkshopView',
+          `toggle-trace step=${step} next=${next} synced=${autonomousSyncedRef.current} loopBusy=${initialScanLoopRef.current} scanBusy=${scanInFlightRef.current}${
+            extra ? ' ' + Object.entries(extra).map(([k, v]) => `${k}=${String(v)}`).join(' ') : ''
+          }`,
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
+    };
+    trace('commit-start');
     try {
       const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
       console.log(`[workshop:toggle] commit done in ${(performance.now() - t0).toFixed(0)}ms, success=`, response?.success, 'err=', response?.error);
       if (!response?.success) {
+        trace('commit-failed', { err: response?.error ?? '(none)', code: response?.code ?? '(none)' });
         notify(explainFailure(response), 'error');
         return; // UI 不回滚：本地是权威值，下次同步会再带过去
       }
@@ -1769,14 +1817,20 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       // **必须放在这里（setSettings 返回之后）**：上面那个 await 返回时，这次配置同步（含引擎
       // **硬重启**，实测 48.6 秒）已经走完，此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run
       // 不算「活跃任务」，重启不会为它让路（详见 runInitialScanWhenReady 的注释）。
-      // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚聊的那段对话」，
+      // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚才那段对话」，
       // 理由见 runInitialScanWhenReady 里那段注释。【2026-11-01 起】这是客户端**唯一**的
       // 扫描发起点（switch-on effect 已删），删掉这枪拨开开关就没人扫了。
-      if (next) void runInitialScanWhenReady();
+      if (next) {
+        trace('commit-ok-scheduling-scan');
+        void runInitialScanWhenReady();
+      } else {
+        trace('commit-ok-no-scan');
+      }
       // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
       // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
     } catch (error) {
       console.warn('[workshop:toggle] commit threw:', error);
+      trace('commit-threw', { err: error instanceof Error ? error.message : String(error) });
       notify('保存失败，稍后配置同步会再尝试', 'error');
     }
   };
