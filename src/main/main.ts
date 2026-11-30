@@ -517,7 +517,7 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
-import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
+import { composesImageEditLocally, ImageEditingService,ImageEditResultError } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
@@ -9224,7 +9224,7 @@ if (!gotTheLock) {
             details: { status: 'failed', warnings: ['IMAGE_EDIT_MODEL_UNSUPPORTED'] },
           };
         }
-        const editGeneration = imageEditing.generation(imageEdit, modelCapability, prompt);
+        const editGeneration = await imageEditing.generation(imageEdit, modelCapability, prompt);
         generationPrompt = editGeneration.prompt;
         params = editGeneration.params;
       }
@@ -9743,7 +9743,7 @@ if (!gotTheLock) {
         return { content: [{ type: 'text', text: 'Not logged in. Please log in to use media generation.' }], isError: true };
       }
       console.error('[MediaGeneration] media generation request failed:', error);
-      return { content: [{ type: 'text', text: `Media generation error: ${msg}` }], isError: true };
+      return { content: [{ type: 'text', text: error instanceof ImageEditResultError ? msg : `Media generation error: ${msg}` }], isError: true };
     }
   };
 
@@ -10062,20 +10062,21 @@ if (!gotTheLock) {
     const finalizeResult = async (
       result: PersistGeneratedImageAssetsResult | null,
     ): Promise<PersistGeneratedImageAssetsResult | null> => {
-      if (!result || !edit || result.saved.length === 0) return result;
+      if (!edit) return result;
+      if (!result || result.saved.length === 0) throw new ImageEditResultError(t('imageEditResultMissing'));
       return {
         ...result,
         saved: await imageEditing.finalize(edit, taskId, result.saved),
       };
     };
     const imageAssets = assets.filter(asset => asset.type === 'image' && asset.url.trim());
-    if (imageAssets.length === 0) return null;
+    if (imageAssets.length === 0) return finalizeResult(null);
 
     const sessionForAssets = getCoworkStore().getSession(sessionId);
     const cwd = sessionForAssets?.cwd?.trim();
     if (!cwd) {
       console.warn('[MediaGeneration] skipped image persistence because the session working directory was missing.');
-      return null;
+      return finalizeResult(null);
     }
 
     const cachedAssets: PersistedGeneratedImageAsset[] = [];

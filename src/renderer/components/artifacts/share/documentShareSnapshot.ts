@@ -38,6 +38,7 @@ import {
   waitForDocxLayout,
 } from '../renderers/docxPagination';
 import { extractSnapshotStyles, preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './markdownPreprocess';
+import { freezePptxCharts } from './pptxChartSnapshot';
 import { fixPptxData } from './pptxFix';
 import { getPptxPresentationSlideOrder, reorderPptxPreviewSlides } from './pptxSlideOrder';
 
@@ -923,6 +924,8 @@ async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<Docume
       mainPreviewer.pptx.slides.map(slide => String(slide.name)),
       presentationSlideOrder,
     );
+    await freezePptxCharts(mainRoot, sanitizeInlineChartSvg);
+    await inlineBlobResources(mainRoot);
 
     // Replace canvases (charts / rendered text) with inline images.
     const canvases = Array.from(mainRoot.querySelectorAll<HTMLCanvasElement>('canvas'));
