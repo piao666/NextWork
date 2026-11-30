@@ -148,6 +148,19 @@ const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
 
 /**
+ * 【1130 修】提案详情（inspect）失败后的自动补试间隔：8 秒。
+ *
+ * 取值依据：inspect 被挡的主因之一是评估 / 修订 run 持有 target lease，引擎侧等锁
+ * `TARGET_LEASE_WAIT_MS = 5_000`（openclaw/src/skills/workshop/target-lock.ts）超时后报错。
+ * 首次请求可能已经耗掉这 5 秒，再留 3 秒余量，所以是 8 秒。只补**一次**，见使用处那段注释。
+ *
+ * ⚠️ 能救的范围有限，别当成根治：lease 最长 `TARGET_LEASE_MS = 60_000`，且修订 run 本身
+ * 可达数分钟 —— 被长时间占着时这一枪同样会失败。它的作用是兜住瞬时失败（引擎刚重启、
+ * 网关抖动、run 刚好收尾），失败原因由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
+ */
+const INSPECT_RETRY_DELAY_MS = 8_000;
+
+/**
  * 引擎**已知**英文错误消息 → 中文。
  *
  * 【2026-10-27 用户定案】原话：「这块消息提示冒出来一个什么英文的 project 啥玩野的，
@@ -735,6 +748,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       try {
         const response = await window.electron.skillWorkshop.inspect({ proposalId });
         if (!response?.success || !response.data) {
+          // 【1130 诊断留痕】inspect 失败 ⇒ 拿不到 revisionHash ⇒ 采纳/不采纳/修改全灰，
+          // 且不会自动重试。此前这里只 setDetailError、不落任何日志（渲染层 console 不进
+          // main-*.log），线上「采纳置灰」只能靠用户悬停看到「尚未取到提案版本哈希」，
+          // 事后从引擎日志反查不到原因。判据 = `[WorkshopView] inspect-failed`。
+          try {
+            window.electron?.log?.fromRenderer?.(
+              'warn',
+              'WorkshopView',
+              `inspect-failed id=${proposalId} engineNotReady=${Boolean(response?.engineNotReady)} code=${response?.code ?? '(none)'} error=${response?.error ?? '(none)'}`,
+            );
+          } catch {
+            // 日志通道缺失不该影响主流程
+          }
           setDetailError(
             response?.engineNotReady
               ? ENGINE_NOT_READY_MESSAGE
@@ -743,9 +769,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           return null;
         }
         const detail = response.data;
+        if (!detail?.revisionHash) {
+          // 【1130 诊断留痕】接口成功但结果里没有 revisionHash —— 同样会让按钮全灰，
+          // 且界面不会显示任何错误（走的是「有 detail 但无哈希」这条路）。
+          try {
+            window.electron?.log?.fromRenderer?.(
+              'warn',
+              'WorkshopView',
+              `inspect-no-revision-hash id=${proposalId} keys=${detail ? Object.keys(detail).join(',') : '(null)'}`,
+            );
+          } catch {
+            // 日志通道缺失不该影响主流程
+          }
+        }
         setDetails((prev) => ({ ...prev, [proposalId]: detail }));
         return detail;
       } catch (error) {
+        // 【1130 诊断留痕】inspect 抛异常（IPC 超时等）——同上，此前不留痕。
+        try {
+          window.electron?.log?.fromRenderer?.(
+            'warn',
+            'WorkshopView',
+            `inspect-threw id=${proposalId} error=${error instanceof Error ? error.message : String(error)}`,
+          );
+        } catch {
+          // 日志通道缺失不该影响主流程
+        }
         setDetailError(error instanceof Error ? error.message : '读取提案失败');
         return null;
       } finally {
@@ -872,6 +921,25 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     if (!activeProposalId) return;
     if (detailsRef.current[activeProposalId]) return;
     void loadDetail(activeProposalId);
+    // 【1130 修】inspect 失败后自动补一次。
+    //
+    // 现场（Intel Mac 生产 1.2.0）：提案「待处理中」，但「采纳」置灰、悬停提示
+    // 「尚未取到提案版本哈希」—— 按钮点亮靠 revisionHash，它只在 inspect 结果里；
+    // inspect 一失败就全灰。而此前失败后**没有任何重试**：只有翻到别的卡再翻回来
+    // 才会再发。用户看到的就是「待处理中却点不了」，只能干等或反复进出页面。
+    //
+    // inspect 失败的常见主因是瞬时的：评估 / 修订 run 持有 target lease 时读会被挡
+    // （实测锁 5s 超时），run 一结束就恢复。所以这里隔一段时间补一次。
+    //
+    // 约束（避免请求风暴）：
+    // - 只对**当前选中**的提案、只补**一次**；仍失败就停，交给用户翻卡或下次选中；
+    // - 切换选中项即取消（cleanup 清定时器），不会给已经不看的提案发请求；
+    // - 成功后有缓存，上面的 `detailsRef` 短路保证不会再发。
+    const retryTimer = window.setTimeout(() => {
+      if (detailsRef.current[activeProposalId]) return;
+      void loadDetail(activeProposalId, true);
+    }, INSPECT_RETRY_DELAY_MS);
+    return () => window.clearTimeout(retryTimer);
   }, [activeProposalId, loadDetail]);
 
   // 提案技能名的中文补译（2026-10-25 用户点名「复用技能界面的翻译逻辑」）：
