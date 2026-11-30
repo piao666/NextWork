@@ -77,6 +77,60 @@ export function rescueLocalFilePath(
 /** 给组件树用的形状：`(filePath) => 真实路径 | null`。 */
 export type LocalFileRescueResolver = (filePath: string) => string | null;
 
+/**
+ * 「链接文字是对的、href 是错的」时的候选路径：用 href 的目录 + 链接文字重新拼一次。
+ *
+ * 2026-11-30 会话 bbe2c7d4（Mac wutata，诊断现场）：模型手写
+ * `[东南亚家居日用电商市场进入方案.docx](/Users/wutata/NextWork/V2/%E4%B8%9C…%E5%B8%82%E8%BF%9B%E5%85%A5…docx)`，
+ * 显示文字是完整文件名，href 的 percent-encode 却漏了一个「场」字 —— 解出来是
+ * 「…电商市进入方案.docx」。文件真实存在（exec 跑脚本生成的），用户点正文里的引用
+ * 只得到「文件不存在」。docx 是 exec 产物，不在 write/edit 入参索引里，同名兜底也
+ * 够不着（见 collectRescueSourcePaths）。
+ *
+ * 这种形态下**链接文字是模型没编错的那部分**（它不用对文字做 percent-encoding），
+ * 所以拿文字当文件名、沿用 href 的目录再试一次。只在目录相同、仅文件名不同时给候选：
+ * 目录不同是「龙虾/螃蟹」那类，归同名兜底管，这里不越界去猜目录。
+ *
+ * 不做存在性判断 —— 由调用方 openPath/showItemInFolder 的结果说话；候选也打不开
+ * 时照旧报「文件不存在」，并带上**原路径**（见 MarkdownContent 的失败提示）。
+ *
+ * @param filePath href 解码后的路径（打不开的那条）
+ * @param linkText 链接的显示文字
+ * @returns 候选绝对路径；文字不像文件名 / 与原路径相同 / 目录为空时返回 null
+ */
+export function buildCandidateFromLinkText(filePath: string, linkText: string): string | null {
+  const trimmedPath = typeof filePath === 'string' ? filePath.trim() : '';
+  if (!trimmedPath) return null;
+
+  // 文字常见杂质：首尾空白、包裹的反引号/引号（`[ \`报告.docx\` ](…)` 会被解析成
+  // 行内代码，文字两侧各带一个反引号）。先去空白再剥引号 —— 顺序反了的话开头的空格
+  // 会挡住引号，剥不掉。
+  const cleanedText = typeof linkText === 'string'
+    ? linkText.trim().replace(/\s+/g, ' ').replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, '').trim()
+    : '';
+  if (!cleanedText) return null;
+
+  // 文字本身带路径分隔符时它自己就是一条路径，不该再拼到 href 的目录下
+  // （`[output/a.md](/x/output/a.md)` 这类文字与 href 一致的链接不必处理）。
+  if (cleanedText.includes('/') || cleanedText.includes('\\')) return null;
+  // 目录链接（文字以 / 结尾、没有扩展名）不是文件，不拼。
+  if (!hasFileExtension(cleanedText)) return null;
+  // 百分号编码残留的文字：那是 href 的另一种写法，拼上去只会得到同一条错路径。
+  if (/%[0-9A-Fa-f]{2}/.test(cleanedText)) return null;
+
+  const lastSlash = Math.max(trimmedPath.lastIndexOf('/'), trimmedPath.lastIndexOf('\\'));
+  if (lastSlash <= 0) return null;
+  const directory = trimmedPath.slice(0, lastSlash + 1);
+  const candidate = `${directory}${cleanedText}`;
+
+  if (normalizeFilePathForDedup(candidate) === normalizeFilePathForDedup(trimmedPath)) {
+    return null;
+  }
+  return candidate;
+}
+
+const hasFileExtension = (value: string): boolean => /\.[A-Za-z0-9]{1,6}$/.test(value);
+
 export function createLocalFileRescueResolver(
   paths: Iterable<string | undefined | null>,
 ): LocalFileRescueResolver {

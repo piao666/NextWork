@@ -13,7 +13,7 @@ import rehypeRaw from 'rehype-raw';
 import remarkMath from 'remark-math';
 
 import { useLocalFileRescue } from '../providers/LocalFileRescueProvider';
-import type { LocalFileRescueResolver } from '../services/artifactPathRescue';
+import { buildCandidateFromLinkText, type LocalFileRescueResolver } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
@@ -673,6 +673,13 @@ const createMarkdownComponents = (
       const rescuePath = (targetPath: string): string | null => (
         rescueLocalFilePath ? rescueLocalFilePath(targetPath) : null
       );
+      // 「链接文字兜底」：href 打不开时，用 href 的目录 + 链接文字再拼一次（见
+      // buildCandidateFromLinkText）。现场（2026-11-30 会话 bbe2c7d4）：模型手写的链接
+      // 文字是完整文件名，href 的 percent-encode 却漏了一个字；文件是 exec 跑脚本生成的，
+      // 不在 write/edit 入参索引里，同名兜底够不着 —— 靠链接文字才拉得回来。
+      const candidateFromText = (targetPath: string): string | null => (
+        buildCandidateFromLinkText(targetPath, linkText)
+      );
 
       const handleClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
         e.preventDefault();
@@ -699,6 +706,12 @@ const createMarkdownComponents = (
                 const rescuedResult = await window.electron.shell.openPath(rescued);
                 if (rescuedResult?.success) return;
               }
+              // 上文的目录不对时，回到 href 自己的目录，按链接文字再拼一次。
+              const textCandidate = candidateFromText(filePath);
+              if (textCandidate && textCandidate !== fallbackPath) {
+                const candidateResult = await window.electron.shell.openPath(textCandidate);
+                if (candidateResult?.success) return;
+              }
               console.error('Failed to open file (fallback):', fallbackPath, fallbackResult?.error);
               // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
               // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。这里传的是
@@ -711,7 +724,13 @@ const createMarkdownComponents = (
               const rescuedResult = await window.electron.shell.openPath(rescued);
               if (rescuedResult?.success) return;
             }
+            const textCandidate = candidateFromText(filePath);
+            if (textCandidate) {
+              const candidateResult = await window.electron.shell.openPath(textCandidate);
+              if (candidateResult?.success) return;
+            }
             console.error('Failed to open file:', filePath, result?.error);
+            // 报原路径：用户点的就是它，候选只是后台多试的一次。
             showShellFailureToast(result, 'openFileFailed', filePath);
           }
         } catch (error) {
@@ -762,6 +781,12 @@ const createMarkdownComponents = (
             ? rescueLocalFilePath(fallbackPath ?? filePath)
             : null;
           if (rescueTarget && rescueTarget !== lastAttemptedPath && await tryReveal(rescueTarget)) {
+            return;
+          }
+
+          // 链接文字兜底：回到 href 自己的目录，按链接文字再拼一次（见 candidateFromText）。
+          const textCandidate = candidateFromText(filePath);
+          if (textCandidate && await tryReveal(textCandidate)) {
             return;
           }
 
