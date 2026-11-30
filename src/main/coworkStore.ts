@@ -519,6 +519,14 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /**
+   * 这条 assistant 消息的流式输出被应用重启拦腰打断，终稿（含模型名）从未落地，
+   * 由 interruptedStreamReconcile 在下次打开会话时收口成终态。渲染侧据此在
+   * meta 行画一行小灰字「应用重启时被中断」（2026-11-25 会话 7d755520 报障，
+   * 同 cron 侧 RuntimeReloaded「重启打断不是用户也不是模型的锅」口径）。
+   * 只在收口路径写，正常轮次永远没有。
+   */
+  interruptedByRestart?: boolean;
   /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
   isGenerating?: boolean;
   /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */

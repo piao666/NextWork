@@ -198,6 +198,31 @@ export interface LibraryGetLocalItemsData {
   unavailableItemIds: string[];
 }
 
+/**
+ * 会话产物恢复：按会话 id 取该会话在 library 里登记过的全部产物文件。
+ *
+ * 消息流产物卡片（artifact-preview-card-row）的数据源是渲染端 redux，
+ * 重启后重扫只能扫到首屏消息窗口（COWORK_MESSAGE_PAGE_SIZE=30 条）内的
+ * 产物锚点消息；会话早期的产物锚点不在窗口里就永远恢复不出来（2026-11-25
+ * ae60e4c8 现场）。这条通道让会话打开时能从持久层直接拿回全量产物。
+ */
+export interface LibrarySessionArtifactFile {
+  artifactId: string;
+  filePath: string;
+  fileName: string;
+  artifactType: LibraryArtifactType;
+  availability: LibraryAvailability;
+  /** 关联行里最后一次出现该产物的消息 id（用于卡片归位到轮次；可能为 null）。 */
+  lastMessageId: string | null;
+  sessionArtifactId: string | null;
+  lastRelatedAt: number;
+}
+
+export interface LibraryGetSessionArtifactFilesData {
+  sessionId: string;
+  files: LibrarySessionArtifactFile[];
+}
+
 export interface LibraryCloudListOptions {
   kind?: LibraryCloudKind;
   category?: LibraryCategory;

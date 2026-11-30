@@ -167,6 +167,21 @@ const ActivityGroupBlock: React.FC<{
     );
   }
 
+  // 单条目组不套组头（2026-11-26 测试机报障「思考过程显示顺序不对」）：组头
+  // 折叠态文案抄组内唯一一条的行文案，点开后组头换成「调用了 1 个工具」计数
+  // 摘要、下面再摆一行同文案——用户看到同一句上下两层、组头点开变脸，收起时
+  // 两层一起消失，读起来像顺序错乱。单条目时组头没有任何聚合价值，直接渲染
+  // 那一步骤行本身：行自己可点开输入/输出详情，流式态自行表现 live。
+  // 放在 live 窗口分支之后：多步组的 live 窗口语义不受影响，单步组也不需要
+  // 「显示更早的 N 步」。
+  if (entries.length === 1) {
+    return (
+      <div className="flex flex-col gap-4">
+        {renderEntry(entries[0], { compact: true })}
+      </div>
+    );
+  }
+
   return (
     <div>
       <button

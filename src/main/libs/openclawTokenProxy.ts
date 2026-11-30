@@ -165,6 +165,13 @@ export const CONTENT_INSPECTION_FRESHNESS_MS = 60_000;
  * 400（请求体确实有问题）会被旧证据翻案成「模型不可用」，把用户支去换模型。
  */
 export const ENDPOINT_CLOSED_FRESHNESS_MS = RECENT_QUOTA_ERROR_TTL_MS;
+/**
+ * [2026-11-27] 断流证据（late_completion_after_downstream_close）的新鲜窗口。
+ * final 的 history 兜底同步在断流后几秒内到达，60s 富余；不取 5 分钟那种宽窗
+ * ——断流指纹本身不带会话身份，窗口越长，别的会话的断流被误对到 cron 轮头上
+ * 的机会越大（后果只是多补跑一轮，但没必要放那么宽）。
+ */
+export const PROXY_STREAM_TRUNCATION_FRESHNESS_MS = 60_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 /**
  * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
@@ -201,6 +208,16 @@ let proxyPort: number | null = null;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
 let recentContentInspectionError: OpenClawTokenProxyContentInspectionError | null = null;
 let recentEndpointClosedError: OpenClawTokenProxyEndpointClosedError | null = null;
+/**
+ * [2026-11-27] 最近一次「上游迟到完成、下游早关」断流的时刻。现场（09:50/09:55
+ * 两轮，各 13/10 字符即断）：模型侧 43 个流事件跑完（terminal=done），引擎↔proxy
+ * 的连接却在 0.7-0.8s 就关闭 → 引擎收到短尸后干净收流（isError=false）→ 轮被
+ * 结算成「成功 · 无内容」，cron 任务从此进入「永远成功、永远没产出」的循环。消费方
+ * （adapter 的断流截断闸）靠时间窗对号：final 兜底同步在断流后几秒内到达，60s
+ * 窗口足够覆盖；同机并发的别的会话断流可能被误对到 cron 轮头上——后果只是多补跑
+ * 一轮（预算内，良性），反向（漏判）不会发生。纯时刻戳，不带会话身份。
+ */
+let recentProxyStreamTruncationAtMs: number | null = null;
 let proxyConfig: OpenClawTokenProxyConfig | null = null;
 let proxyStopping = false;
 
@@ -642,6 +659,17 @@ export function peekFreshOpenClawTokenProxyEndpointClosedError(
     return null;
   }
   return error;
+}
+
+/**
+ * [2026-11-27] 最近是否有「上游迟到完成、下游早关」的断流（60s 窗口）。消费方是
+ * adapter 的断流截断闸：cron 轮 final 的可见文本超短 + 本证据在场 ⇒ 这轮被断流
+ * 掐成残躯，不是模型正常收尾 ⇒ 删残躯 + 强制补跑（绕频率闸）。见
+ * recentProxyStreamTruncationAtMs 的注释（语义、误对后果都写在那）。
+ */
+export function peekRecentProxyStreamTruncation(now = Date.now()): boolean {
+  return recentProxyStreamTruncationAtMs !== null
+    && now - recentProxyStreamTruncationAtMs <= PROXY_STREAM_TRUNCATION_FRESHNESS_MS;
 }
 
 function collectRequestBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -2055,6 +2083,10 @@ function endProxyResponseAfterScan(
     if (scanState.terminalKind === ProxySSETerminalKind.Error) {
       console.error(formatProxySSEOutcome('late_error_after_downstream_close', scanState));
     } else if (scanState.sawTerminalPacket) {
+      // [2026-11-27] 上游跑完了（terminal 包都在），下游（引擎）却早已断开——
+      // 这就是「断流吞内容」的现场指纹。记下时刻，供 adapter 的断流截断闸在
+      // 秒级窗口内对号（见 recentProxyStreamTruncationAtMs 的注释）。
+      recentProxyStreamTruncationAtMs = Date.now();
       console.warn(formatProxySSEOutcome('late_completion_after_downstream_close', scanState));
     } else {
       console.error(formatProxySSEOutcome('incomplete_end_after_downstream_close', scanState));
@@ -2184,6 +2216,13 @@ export const __openClawTokenProxyTestUtils = {
   clearRecentEndpointClosedErrorForTest: () => {
     recentEndpointClosedError = null;
   },
+  // [2026-11-27] 断流证据槽的测试置位/清场：adapter 的断流截断闸测试需要把
+  // 槽位置成「刚断流」；用例之间也要能清掉（槽位只读不消费）。
+  setRecentProxyStreamTruncationForTest: (atMs: number | null) => {
+    recentProxyStreamTruncationAtMs = atMs;
+  },
+  peekRecentProxyStreamTruncation,
+  PROXY_STREAM_TRUNCATION_FRESHNESS_MS,
   // 过期窗口导出给测试对齐，免得断言里写死一个跟着常量漂移的数字。
   RECENT_QUOTA_ERROR_TTL_MS,
   ENDPOINT_CLOSED_FRESHNESS_MS,

@@ -150,7 +150,9 @@ export const DocxPreview: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           box-sizing: border-box;
           display: flex;
           flex-direction: column;
-          align-items: center;
+          /* Start oversized documents at the scroll origin. Centering an item wider than the
+             viewport puts its left edge at a negative offset, which horizontal scrolling cannot reach. */
+          align-items: flex-start;
           min-width: 100%;
           /* 2026-11-23：24px 太空。页内间距由 section.docx-preview 的 padding
              承担（页是白底卡片，padding 在页上才是「纸张页边距」的正确位置）。 */

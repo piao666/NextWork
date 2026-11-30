@@ -53,6 +53,8 @@
  */
 
 import { classifyErrorKey, CoworkErrorI18nKey, isDeterministicLinkFailureCode, isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
 /** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
@@ -285,6 +287,13 @@ export type TurnRetryEligibilityInput = {
    */
   rawSvgInFinalText?: boolean;
   /**
+   * 正文 embed 引用了不存在的卡片（2026-11-25 会话 5971c6c1 现场新增）：模型零
+   * show_widget 调用却写了 `[embed ref="cv_placeholder" …]`，界面出 404 卡片。
+   * 与 rawSvgInFinalText 同族：引擎报 isError=false，只能由客户端判定。判据见
+   * findDanglingCanvasEmbedRefs。
+   */
+  danglingCanvasEmbed?: boolean;
+  /**
    * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
    * 卡片存在文字与线段/框重叠、文字越界等几何问题（判据见
    * canvasGeometryValidator）。与上面几条同族：引擎报 isError=false，只能由
@@ -353,9 +362,25 @@ export type TurnRetryEligibilityInput = {
    * 可验证的事实带进上下文 —— 那是模型唯一的信息来源。
    */
   identicalToolCallLoop?: boolean;
+  /**
+   * 连续工具调用失败（2026-11-26 诊断包 ff852ae0 新增）。
+   *
+   * 形态：任意工具失败（参数各不相同）连续达到适配层硬闸
+   * `resolveMaxConsecutiveToolErrors`（默认 12）。与上面那条同族但**方向相反**：
+   * 同参数死循环是「引擎每次都报成功、这一轮原地打转」，这条是「模型一直在换
+   * 参数换模型换尺寸，服务端每条路都打回」—— 两者共同点是**这一轮明确没推进**。
+   *
+   * 为什么归 `retryable` 而不是 `switch-now`：现场（deepseek-flash 生图 12 连挂）
+   * 的成因在**外部服务**（图像端点尺寸校验异常 + endpoint 关闭），也可能在
+   * **任务理解**（模型不知道该停手向用户报告）。给一次带判词的重发，模型才第一
+   * 次拿到「你已经连续失败了 N 次」这条可验证事实，要么换一条明显不同的路，
+   * 要么向用户如实说明服务不可用 —— 原地硬停则只把这句话写给用户看，模型
+   * 什么都没得到。重发判词见 `TurnRecoveryPromptContext.consecutiveToolErrors`。
+   */
+  consecutiveToolErrors?: boolean;
 };
 
-/** `buildTurnRecoveryDirective` 的取证上下文（目前只有同参数死循环一位）。 */
+/** `buildTurnRecoveryDirective` 的取证上下文（同参数死循环 / 连续失败两位）。 */
 export type TurnRecoveryPromptContext = {
   /**
    * 同参数死循环的取证：工具名 + 连续重复次数。见
@@ -366,6 +391,21 @@ export type TurnRecoveryPromptContext = {
    * 现场每次结果的文件名都在变，说「结果没变化」是句假话，模型一旦发现就整句都不信了）。
    */
   identicalToolCallLoop?: { toolName: string; repeats: number };
+  /**
+   * 连续工具失败的取证：连续次数 + 最近一次失败原文。见
+   * `TurnRetryEligibilityInput.consecutiveToolErrors` 的形态说明。
+   *
+   * 同样刻意不写成布尔：判词必须点名「连续失败了 N 次」这个模型自己观测不到的
+   * 计数（引擎每个结果都单独递给它，它看不到 streak），并带上最近一次失败文本
+   * —— 那是它判断「服务坏了还是我做错了」的唯一依据。lastFailureText 由调用方
+   * 截断后传入。
+   */
+  consecutiveToolErrors?: { count: number; lastFailureText?: string };
+  /**
+   * 正文里引用了不存在卡片的 embed ref（2026-11-25 会话 5971c6c1）。模型看不到
+   * 「这张图根本没生成」—— 它以为自己画过了。判词点名这些 ref，模型才会去补调 show_widget。
+   */
+  danglingCanvasEmbedRefs?: string[];
 };
 
 /**
@@ -452,6 +492,9 @@ export function classifyTurnRetryFailure(
   // **明确没拿到结果**（图没走 show_widget，裸 SVG 在 React 里渲染报错）。重发
   // 「从中断处继续」，模型看到自己上一跳的裸 SVG 与零工具记录，会改调 show_widget。
   if (input.rawSvgInFinalText) return 'retryable';
+  // 正文 embed 悬空（2026-11-25）：同族 —— 模型没调 show_widget 却写了编造的 ref，
+  // 重发时判词点名悬空的 ref，模型补调 show_widget 拿真实 view.id。
+  if (input.danglingCanvasEmbed) return 'retryable';
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
@@ -465,6 +508,10 @@ export function classifyTurnRetryFailure(
   // （工具确实执行了、有结果），所以拿不到任何错误文本；但这一轮**明确没推进**
   // （同一个调用原样重发了 N 次）。放在最后：真错误文本优先按原分类走。
   if (input.identicalToolCallLoop) return 'retryable';
+  // 连续工具调用失败（2026-11-26）：同样拿不到轮级错误文本（引擎本轮没报错，
+  // 是工具结果流全部失败），判据由调用方从连续计数给出。同族同位：真错误文本
+  // 优先按原分类走。
+  if (input.consecutiveToolErrors) return 'retryable';
   return null;
 }
 
@@ -707,6 +754,27 @@ export function buildTurnRecoveryDirective(
       + '或先确认这一步是不是已经做完了），也可以直接收尾并说明卡在哪里。',
     ]
     : [];
+  const failureStreak = context?.consecutiveToolErrors;
+  const failureHint = failureStreak
+    ? [
+      `【必须换一条路】刚才这一轮里，工具调用连续失败了 ${failureStreak.count} 次，任务没有推进。`
+      + '同一类失败连续出现这么多次，说明原来的做法走不通：不要再用相同或相近的方式重试这些调用。'
+      + (failureStreak.lastFailureText?.trim()
+        ? `最近一次的失败信息是：${failureStreak.lastFailureText.trim()}。`
+        : '')
+      + '请换一种明显不同的做法；如果判断是所需服务暂时不可用，就直接向用户说明失败原因并收尾，'
+      + '不要继续重试。',
+    ]
+    : [];
+  const danglingRefs = context?.danglingCanvasEmbedRefs?.filter(Boolean) ?? [];
+  const danglingEmbedHint = danglingRefs.length
+    ? [
+      `【图没有生成】上一轮正文里的 embed 标记引用了不存在的卡片：${danglingRefs.map(ref => `\`${ref}\``).join('、')}。`
+      + '这些 id 不是本轮 `show_widget` 返回的，也没有对应的文档，界面上显示为加载失败。'
+      + '如果这张图仍然需要，请先调用 `show_widget` 生成它，再用工具返回的 `view.id` 写 embed；'
+      + '如果不需要图，就删掉这条 embed 标记，只保留文字。',
+    ]
+    : [];
   const canvasRule = geometryScope
     ? [
         geometryScope.redrawCards.length
@@ -733,6 +801,8 @@ export function buildTurnRecoveryDirective(
     : [
         '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
         ...loopHint,
+        ...failureHint,
+        ...danglingEmbedHint,
         '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
       ];
   return [
@@ -871,9 +941,19 @@ export function looksLikeDeferredExecutionPromise(text: string): boolean {
  * 「，」「、」「：」**刻意不算**合法收尾：它们本身承诺还有下文，停在那里就是断。
  */
 const MID_SENTENCE_TRUNCATION_TAIL_WINDOW = 160;
-/** 合法收尾字符 —— 句读、封口、markdown 结构。停在别的字符上一律按半句截断处理。 */
+/**
+ * 合法收尾字符 —— 句读、封口、markdown 结构、数值单位。停在别的字符上一律按半句截断处理。
+ *
+ * 数值单位（`%` `％` `‰` `℃` `℉` `°`）是 2026-11-26 补的（诊断包 03c3ece8，「用折线图
+ * 展示 1-12 月转化率」）：数据图正文的结论句几乎都收在数值上 ——
+ *   「- 12月达到全年峰值4.7%」
+ * 末字 `%` 既不是文字也不是数字，连 1124 的无句号列表闸也放不过 ⇒ 判半句截断 ⇒ 每轮
+ * 复刻同款收尾、连环命中：qwen 3 次 → 换 kimi-k3.1-pro 再 3 次（后者把思维链写进正文），
+ * 共画 7 张图，最后弹「这一轮自动续写几次仍未推进」。单位符号本身就是一个数值的完整
+ * 收口，停在它上面不可能是「写到一半」。
+ */
 const MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS =
-  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#]/;
+  /[。．！？!?…；;.)）」』"'’”】\]}>|*_`~#%％‰℃℉°]/;
 /** 完成态标记 —— 收工总结丢了句号的形态，与 DEFERRED_PROMISE_COMPLETION_MARKERS 同口径。 */
 const MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|已交付|已保存|已生成|已更新|已输出|全部完成|完毕|以上就是|如上所述)/;
@@ -922,6 +1002,93 @@ const MID_SENTENCE_TRUNCATION_COUNTDOWN_MARKERS =
  * 且 URL 本身已是一段可读的完整收尾；比给每个带出处的答案白追一轮便宜得多。
  */
 const MID_SENTENCE_TRUNCATION_URL_ENDING = /https?:\/\/\S+$/i;
+/**
+ * 来源引用行收尾 —— 第六道误伤闸（2026-11-26 客户机诊断包 e729abdd，会话
+ * e729abdd「小明最喜欢吃蛋糕」）。
+ *
+ * 现场（NUM-001 系列问答轮）：模型回答完整正确，但 memory_search 检索轮的收尾
+ * 惯例是引擎的标准来源引用行
+ *   「NUM-001 是**云平台项目的项目编号**，…\n\nSource: MEMORY.md#L37-L42」
+ * 末字符 `2` 是裸数字，不在 ACCEPTABLE_ENDINGS 里 ⇒ 判半句截断 ⇒ 重驱；重驱后
+ * 模型复刻同款来源行 ⇒ 每轮再命中 ⇒ 6 步预算烧尽，用户看到同一答案刷 7 遍
+ * （转录 21:16:13~21:16:54 七条终稿、路由台账 7 次 steer；1123 URL 闸只认
+ * `https?://`，本地记忆引用行不带 http 前缀，四道闸全漏放）。
+ *
+ * 判据取窄：**末行**以来源标签（Source / 来源 / 出处 / 引用 / 摘自）开头、冒号后
+ * 还有内容（`\S`）。与 URL 闸分工：那条接「来源：… https://…」带链接的形态（末字
+ * 是 `/` 或数字），这条接无链接的本地引用（`MEMORY.md#L37-L42` /「来源：某某公告」）。
+ * 取窄代价：正文真在 `Source: MEMORY.md#L3` 中间掐断会被放过 —— 少追一次自动
+ * 续写，与上面几道闸同一取舍（宁可漏判少追一轮，不可给完整答案白追一轮）。
+ */
+const MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE =
+  /^\s*(?:source|来源|出处|引用|摘自)\s*[:：]\s*\S/i;
+/**
+ * 媒体附件指令行收尾 —— 第七道误伤闸（2026-11-27 客户机 ZSKJ，诊断包 7c6c7043
+ * 「生成一张马尔代夫的照片」；同形态前一天 04995a2d「生成一张再海边玩水的照片」）。
+ *
+ * 一级 bug（token 消耗）：引擎系统提示词规定媒体轮的标准收尾是
+ * 「Media attachment: own line `MEDIA:<path-or-url>` per item; path is not prose」
+ * （openclaw/src/agents/system-prompt.ts）。模型正文只有 18 字
+ * 「已为你生成一张马尔代夫海岛风光照片。」，chat.history 回灌后 canonical 全文成了
+ *   「已为你生成一张马尔代夫海岛风光照片。\n\nMEDIA:D:\app\generated-image-20261127-144325-1.png」
+ * 末字符 `g` 不在 ACCEPTABLE_ENDINGS 里 ⇒ 判半句截断 ⇒ 重驱；重驱指令是「从中断处
+ * 继续」，模型看不到别的可做的就**再调一次** nextclaw_image_generate ⇒ 新收尾仍是
+ * `MEDIA:…png` ⇒ 再命中 ⇒ 3 次模型重试全烧。用户侧：要一张图给了两张、同一句回复
+ * 刷 3 遍；每次重驱都是一次真实模型调用 + 一次真实图片生成计费。
+ *
+ * 与 1126 媒体写盘修复（da83f8f76）的关系：那次补的是「谎报写盘」闸的写盘口径，
+ * 那道闸确实修好了（本轮有 nextclaw_image_generate ⇒ 不进该分支）—— 但同一句话在
+ * 判据链上**更靠前**的半句截断闸先命中，1.1.47 实机复现证明只修那道不够。
+ *
+ * 判据取窄：**末行**以 `MEDIA:` 开头、冒号后有内容（`\S`）。path 是引擎的机器指令
+ * 而非正文，末字符是扩展名末字母（g / 4 / v …）必然不在合法收尾表里 —— 媒体轮
+ * 100% 命中，与模型、提示词无关。
+ *
+ * 取窄代价：正文真在 `MEDIA:D:\a` 中间断流会被放过 —— 那一行本来就是机器指令，
+ * 断了界面也只是少渲染一张附件图（产物文件与卡片不受影响），少追一轮远比每个
+ * 媒体轮白烧一次生成划算。
+ */
+const MID_SENTENCE_TRUNCATION_MEDIA_DIRECTIVE_LINE = /^\s*MEDIA\s*:\s*\S/i;
+/**
+ * 无句号列表收尾 —— 第五道误伤闸（2026-11-24 客户机 TWT，诊断包 5b09f7f6，
+ * 会话 5b09f7f6「画一个用户登录流程图」）。
+ *
+ * 现场 qwen3.6-plus 首轮就画好图、写完正文：
+ *   「这是一个标准的用户登录流程图，涵盖了完整的登录验证链路：
+ *    - **主流程**：输入账号密码 → … → 登录成功 → 跳转首页
+ *    - **异常分支**：…格式错误和密码错误会返回重新输入，用户不存在则终止流程」
+ * markdown 列表项不写句号是常规写法，末字「程」却是裸汉字 ⇒ 判半句截断 ⇒ 重驱；
+ * 每轮复刻同款收尾 ⇒ 连环命中，qwen 3 次烧尽后换到 kimi-k3.1-pro 再烧 3 次
+ * （kimi 那几轮把思维链写进正文，用户截图看到的就是它），共画 7 张图、10 分半，
+ * 最后弹「这一轮自动续写几次仍未推进」。
+ *
+ * 判据取窄：末行是列表项 ∧ 末字是文字/数字（不是「，」「：」「→」这类承诺下文的
+ * 符号）∧ 同一列表里**至少一个**前序兄弟项 ∧ 前序兄弟项**全部**不以句末标点收尾
+ * —— 即作者这份列表的统一风格就是「项尾不加句号」，末项没句号与风格一致。
+ * 兄弟项带句号而末项没有（风格不一致）、或单项列表，仍按截断处理。
+ *
+ * 取窄代价：在「无句号风格列表」的末项中途断流会被放过 —— 少一次自动续写；
+ * 与上面几道闸同一取舍：宁可漏判少追一轮，不可给完整答案白追一轮。
+ */
+const MID_SENTENCE_TRUNCATION_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)、])\s+\S/;
+const MID_SENTENCE_TRUNCATION_SENTENCE_TERMINATOR = /[。．！？!?；;.…]$/;
+const MID_SENTENCE_TRUNCATION_WORD_ENDING = /[\p{L}\p{N}]$/u;
+
+function looksLikeUnpunctuatedListEnding(trimmed: string): boolean {
+  const lines = trimmed.split('\n').map(line => line.trimEnd());
+  const lastLine = lines[lines.length - 1] ?? '';
+  if (!MID_SENTENCE_TRUNCATION_LIST_ITEM.test(lastLine)) return false;
+  if (!MID_SENTENCE_TRUNCATION_WORD_ENDING.test(lastLine)) return false;
+  let siblingCount = 0;
+  for (let index = lines.length - 2; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    if (!MID_SENTENCE_TRUNCATION_LIST_ITEM.test(line)) break;
+    if (MID_SENTENCE_TRUNCATION_SENTENCE_TERMINATOR.test(line)) return false;
+    siblingCount += 1;
+  }
+  return siblingCount > 0;
+}
 
 export function looksLikeMidSentenceTruncation(text: string): boolean {
   const trimmed = text.trim();
@@ -931,12 +1098,64 @@ export function looksLikeMidSentenceTruncation(text: string): boolean {
   // 来源链接收尾（2026-11-23，见常量注释）：用整段文本而不是 tail —— URL 可能比
   // 尾窗更长，只要它真的收在结尾，`https?://` 必在 trimmed 内。
   if (MID_SENTENCE_TRUNCATION_URL_ENDING.test(trimmed)) return false;
+  // 来源引用行收尾（2026-11-26，见常量注释）：取末行判定。trimmed 后末行必非空
+  // （结尾空白已被 trim 掉），空行尾不构成形态；引用行埋在前文的不受影响。
+  {
+    const lines = trimmed.split('\n');
+    const lastLine = lines[lines.length - 1] ?? '';
+    if (MID_SENTENCE_TRUNCATION_SOURCE_CITATION_LINE.test(lastLine)) return false;
+    // 媒体附件指令行收尾（2026-11-27，见常量注释）：同样取末行。引擎给每个媒体轮
+    // 追加的 `MEDIA:<path>` 是机器指令不是正文，末字符是扩展名末字母。
+    if (MID_SENTENCE_TRUNCATION_MEDIA_DIRECTIVE_LINE.test(lastLine)) return false;
+  }
+  // 无句号风格列表的末项（2026-11-24，见常量注释）：同样看整段文本 —— 列表可能比尾窗长。
+  if (looksLikeUnpunctuatedListEnding(trimmed)) return false;
   // 完成态排除只看**末句**（2026-11-18 收窄）：标记埋在前文句子里（引述状态名/
   // 转述别人「已完成」）而末句还在继续时，收工总结的解释不成立。取末句=最后一个
   // 句界之后的内容；末句为空串（正文收在句读上）时标记测试自然不命中，行为不变。
   const lastSentence = tail.split(MID_SENTENCE_TRUNCATION_SENTENCE_SPLIT).pop() ?? '';
   if (MID_SENTENCE_TRUNCATION_COMPLETION_MARKERS.test(lastSentence)) return false;
   return !MID_SENTENCE_TRUNCATION_ACCEPTABLE_ENDINGS.test(trimmed.slice(-1));
+}
+
+/**
+ * 半句截断重驱的「复刻刹车」指纹（2026-11-26，诊断包 03c3ece8）。
+ *
+ * 判据再怎么补，总有下一种没见过的合法收尾（1106 倒计时、1123 URL、1124 无句号列表、
+ * 1126 百分号 —— 四次都是同一个连环：完整答案被判截断 → 重驱 → 模型复刻同款收尾 →
+ * 再命中 → 预算烧尽）。真截断时上游每次断在不同位置，重驱后的收尾几乎不可能与上一轮
+ * 逐字相同；逐字相同 ⇒ 这就是模型的收尾习惯，不是断流。所以调用点拿本函数的结果与上一轮
+ * 半句重驱时记下的指纹比对，相同即停手按正常完成处理 —— 把未知误判的代价从 6 轮压到 1 轮。
+ *
+ * 指纹 = 去掉首尾空白、空白折叠后的末 40 字符：足够区分不同断点，又不受换行/缩进抖动影响。
+ *
+ * 2026-11-27 加固（诊断包 7c6c7043，一级 bug）：指纹里的**易变机器片段**先归一化再比对。
+ * 媒体轮两次重驱的收尾是
+ *   `…\n\nMEDIA:D:\app\generated-image-20261127-144325-1.png`
+ *   `…\n\nMEDIA:D:\app\generated-image-20261127-144351-1.png`
+ * 文件名带时间戳 —— 每重驱一次模型就再生成一张图、时间戳必变，指纹**永远**不相等，
+ * 刹车形同虚设，3 次模型重试全烧（每烧一次 = 一次真实生成计费）。同类易变片段：
+ * 日期时间戳（20261127-144325）、雪花/请求 id、十六进制哈希（OSS 对象键、sha）。
+ * 这些是机器生成、同位置每次必变；周围的文字骨架（正文 + 路径前缀 + 扩展名）不变。
+ * 归一化只抹「长数字串 ≥ 8 位」与「十六进制串 ≥ 8 位」—— 短数字（版本号、年份、
+ * 条目数）原样保留，真截断仍靠骨架文字区分，不放宽刹车语义。
+ */
+const MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS = 40;
+/** 归一化后易变片段的占位符：`§` 不出现在正常收尾里，不会与真实字符撞指纹。 */
+const MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE = '§';
+const MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS = [
+  // 日期时间戳 / 雪花 id / 长请求号：连续数字 ≥ 8 位（可含 `-` 连接的时间戳段）。
+  /\d(?:-?\d){7,}/g,
+  // 十六进制 / base36 机器 id：≥ 8 位的 [0-9a-f]（OSS 对象键、md5/sha 前缀）。
+  /\b[0-9a-f]{8,}\b/gi,
+];
+
+export function midSentenceTruncationFingerprint(text: string): string {
+  const normalized = MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS.reduce(
+    (acc, pattern) => acc.replace(pattern, MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE),
+    text,
+  );
+  return normalized.replace(/\s+/g, ' ').trim().slice(-MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS);
 }
 
 /**
@@ -1053,4 +1272,115 @@ const RAW_SVG_OPEN_TAG = /<svg[\s>]/i;
 export function looksLikeRawSvgInFinalText(text: string): boolean {
   if (!text) return false;
   return RAW_SVG_OPEN_TAG.test(text);
+}
+
+/** 正文里一处 `[embed …]` 标记的引用信息（只取判「是否悬空」需要的字段）。 */
+export type CanvasEmbedReference = {
+  /** `ref` 属性原值；只写了 `url` 时取 URL 里的文档 id。 */
+  ref: string;
+  title?: string;
+};
+
+const CANVAS_EMBED_TAG_RE = /\[embed\s+([^\]\n]*)\]/gi;
+const CANVAS_EMBED_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const CANVAS_EMBED_URL_ID_RE = /\/__openclaw__\/canvas\/documents\/([^/?#]+)\//;
+const FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})[^\n]*$/gm;
+
+const fencedSpans = (text: string): Array<[number, number]> => {
+  const spans: Array<[number, number]> = [];
+  let open: { start: number; marker: string } | null = null;
+  FENCE_LINE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCE_LINE_RE.exec(text))) {
+    const marker = match[1][0];
+    if (!open) {
+      open = { start: match.index, marker };
+    } else if (marker === open.marker) {
+      spans.push([open.start, match.index + match[0].length]);
+      open = null;
+    }
+  }
+  if (open) spans.push([open.start, text.length]);
+  return spans;
+};
+
+/**
+ * 抽出正文里的 `[embed …]` 引用（2026-11-25 会话 5971c6c1 现场新增）。
+ *
+ * 与 renderer 的 splitAssistantContentByCanvasEmbeds 同一套语义的**最小子集**：
+ * 跳过代码围栏里的示例、弯引号按 ASCII 处理、`target` 不是 assistant_message 的忽略。
+ * 结尾杂字符（`/]`、`/>`、`/"]`）不影响 —— 属性按 key="value" 单独抽取。
+ * 裸 `[cv_…]` 引用排在最前（只用于判悬空 / 收集，顺序无关）。
+ */
+export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference[] {
+  if (!hasCanvasEmbedMarker(text)) return [];
+  const fences = fencedSpans(text);
+  const refs: CanvasEmbedReference[] = [];
+  // 裸 `[cv_…]`（2026-11-27 诊断包 a61e84ae，丢了 embed 外壳）renderer 也按卡片渲染，
+  // 这里同样算引用 —— 否则「已引用卡片」与悬空判断都和界面对不上。
+  for (const bare of findBareCanvasRefs(text)) {
+    if (fences.some(([s, e]) => bare.start >= s && bare.start < e)) continue;
+    refs.push({ ref: bare.ref });
+  }
+  CANVAS_EMBED_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CANVAS_EMBED_TAG_RE.exec(text))) {
+    const start = match.index;
+    if (fences.some(([s, e]) => start >= s && start < e)) continue;
+    const raw = (match[1] ?? '')
+      .replace(/[“”„‟″＂]/g, '"')
+      .replace(/[‘’‚‛′＇]/g, "'");
+    const attrs: Record<string, string> = {};
+    CANVAS_EMBED_ATTR_RE.lastIndex = 0;
+    let attr: RegExpExecArray | null;
+    while ((attr = CANVAS_EMBED_ATTR_RE.exec(raw))) {
+      const value = (attr[2] ?? attr[3] ?? '').trim();
+      if (value) attrs[attr[1].toLowerCase()] = value;
+    }
+    const target = attrs.target?.toLowerCase();
+    if (target && target !== 'assistant_message') continue;
+    const ref = attrs.ref ?? (attrs.url ? CANVAS_EMBED_URL_ID_RE.exec(attrs.url)?.[1] : undefined);
+    if (!ref) continue;
+    refs.push({ ref, ...(attrs.title ? { title: attrs.title } : {}) });
+  }
+  return refs;
+}
+
+/**
+ * 正文 embed 引用了**不存在的卡片**（2026-11-25 会话 5971c6c1「缅甸呢」现场新增）。
+ *
+ * 现场：同会话前 4 轮都是「show_widget → 用返回的 view.id 写 embed」，第 5 轮模型
+ * 思考里写了「就画」，却零 show_widget 调用直接收尾，正文照格式写了
+ * `[embed ref="cv_placeholder" …]` —— 界面出「Canvas document HTTP 404」卡片。
+ * 与「裸 SVG 进正文」同族：引擎报 isError=false，只能由客户端自己判定。
+ *
+ * 一处引用算「能落地」，满足任一即可（与 renderer 的 resolveCanvasEmbedPayload 对齐，
+ * 那边能映射上的，这里一律不打回）：
+ *   1. ref 是本轮 show_widget 返回的 view.id；
+ *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
+ *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
+ *   4. ref 是真实 id 形态、与本轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
+ *      findNearCanvasDocumentId 映射回原卡片；2026-11-27 诊断包 050614b3）。
+ *
+ * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
+ * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
+ */
+export function findDanglingCanvasEmbedRefs(
+  references: CanvasEmbedReference[],
+  context: {
+    turnViewIds: ReadonlySet<string>;
+    turnAliases: ReadonlySet<string>;
+    isRealDocumentId: (ref: string) => boolean;
+    documentExists: (ref: string) => boolean | undefined;
+  },
+): string[] {
+  const dangling: string[] = [];
+  for (const { ref, title } of references) {
+    if (context.turnViewIds.has(ref)) continue;
+    if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
+    if (findNearCanvasDocumentId(ref, context.turnViewIds)) continue;
+    if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
+    if (!dangling.includes(ref)) dangling.push(ref);
+  }
+  return dangling;
 }

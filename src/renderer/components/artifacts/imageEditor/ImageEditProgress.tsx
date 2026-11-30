@@ -9,6 +9,7 @@ import { imageEditTitle } from '../../../services/imageEditing';
 import type { RootState } from '../../../store';
 import type { ImageEditJob } from '../../../store/slices/imageEditorSlice';
 import { CoworkSessionStatusValue } from '../../../types/cowork';
+import { localizeImageEditFailureReason } from './imageEditErrorDisplay';
 import { AiEditIcon } from './ImageEditingIcons';
 import { ImageEditJobPhase, type ImageEditJobStatus, imageEditJobStatus } from './imageEditJobStatus';
 
@@ -40,7 +41,10 @@ export function ImageEditProgressCard({ job, status, className, onShowInChat, on
   const showInChat = onShowInChat && <button type="button" className={ghostClass} onClick={onShowInChat}>{t('imageEditShowInChat')}</button>;
 
   if (failed) {
-    const cause = status.reason ? t('imageEditFailureReason').replace('{label}', t(status.labelKey)).replace('{reason}', status.reason) : t(status.labelKey);
+    const localizedReason = status.reason ? localizeImageEditFailureReason(status.reason, t) : undefined;
+    const cause = localizedReason
+      ? t('imageEditFailureReason').replace('{label}', t(status.labelKey)).replace('{reason}', localizedReason)
+      : t(status.labelKey);
     return <div role="alert" className={`${className} flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl p-2 pl-2.5`}>
       <span aria-hidden="true" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/10 text-red-500">
         <ExclamationTriangleIcon className="h-[18px] w-[18px]" />

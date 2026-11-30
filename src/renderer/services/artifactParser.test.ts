@@ -1067,6 +1067,25 @@ describe('isIgnoredArtifactPath', () => {
     expect(isIgnoredArtifactPath('D:\\ws\\deck\\slides\\slide4.HTML')).toBe(true);
   });
 
+  // 2026-11-26 诊断包 5b27e039：模型自拟的「数字+后缀」文件名全部漏闸，
+  // 9 张中间页被当成「单页 PPT」进了作品库。
+  test('ignores pptx slide html parts with a model-chosen slug suffix', () => {
+    expect(isIgnoredArtifactPath('/Users/u/NextWork/project/ai-intro-ppt/slides/slide1-cover.html')).toBe(true);
+    expect(isIgnoredArtifactPath('/Users/u/NextWork/project/ai-intro-ppt/slides/slide2-what-is-ai.html')).toBe(true);
+    expect(isIgnoredArtifactPath('/Users/u/NextWork/project/ai-intro-ppt/slides/slide3-history.html')).toBe(true);
+    expect(isIgnoredArtifactPath('/Users/u/NextWork/project/ai-intro-ppt/slides/slide5-ml-principle.html')).toBe(true);
+    expect(isIgnoredArtifactPath('/Users/u/NextWork/project/ai-intro-ppt/slides/slide9-start.html')).toBe(true);
+    expect(isIgnoredArtifactPath('D:\\ws\\deck\\slides\\slide7_can_do.html')).toBe(true);
+    expect(isIgnoredArtifactPath('D:\\ws\\deck\\slides\\slide8.cannot.do.html')).toBe(true);
+    expect(isIgnoredArtifactPath('/cwd/deck/slides/slide2 what is ai.html')).toBe(true);
+  });
+
+  test('keeps html deliverables that merely start with slide', () => {
+    expect(isIgnoredArtifactPath('/cwd/output/slide-deck.html')).toBe(false);
+    expect(isIgnoredArtifactPath('/cwd/output/slides-overview.html')).toBe(false);
+    expect(isIgnoredArtifactPath('/cwd/output/slide.html')).toBe(false);
+  });
+
   test('keeps normal deliverable paths', () => {
     expect(isIgnoredArtifactPath('/cwd/output/report.md')).toBe(false);
     expect(isIgnoredArtifactPath('./output/report.md')).toBe(false);

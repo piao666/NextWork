@@ -100,8 +100,14 @@ const readFileAsBytes = async (nativePath: string): Promise<Uint8Array | null> =
  *
  * 「单轮装不下」不再是本模块的事：整份渲完之后由 planPdfVisionBatches 切批，
  * 超出的批次走排队续发（见 services/coworkPdfBatchQueue.ts）。
+ *
+ * onProgress：每渲完一页回调一次（done/total），供输入框占位卡的进度条用。
+ * 读字节与 pdfjs 解析阶段没有进度事件，那一段由调用方的伪进度兜着。
  */
-export async function renderPdfPagesForVision(nativePath: string): Promise<PdfVisionRenderResult> {
+export async function renderPdfPagesForVision(
+  nativePath: string,
+  onProgress?: (donePages: number, totalPages: number) => void,
+): Promise<PdfVisionRenderResult> {
   let bytes: Uint8Array | null = null;
   try {
     bytes = await readFileAsBytes(nativePath);
@@ -146,6 +152,7 @@ export async function renderPdfPagesForVision(nativePath: string): Promise<PdfVi
     if (pageCount > PdfVisionMaxPages) {
       return { success: false, failure: { reason: 'too_many_pages', pageCount } };
     }
+    onProgress?.(0, pageCount);
 
     const { width, height } = PdfVisionRenderSize;
     const dataUrls: string[] = [];
@@ -198,6 +205,7 @@ export async function renderPdfPagesForVision(nativePath: string): Promise<PdfVi
         return { success: false, failure: { reason: 'too_large', pageCount } };
       }
       dataUrls.push(dataUrl);
+      onProgress?.(pageNumber, pageCount);
     }
 
     return { success: true, pageCount, dataUrls };

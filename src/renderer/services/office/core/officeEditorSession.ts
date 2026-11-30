@@ -37,7 +37,9 @@ export abstract class OfficeEditorSession<TInfo extends OfficePackageInfo> imple
     this.host.className = options.hostClassName;
     context.parking.appendChild(this.host);
     this.document = new OfficeDocument(file, context.bridge, this, {
-      autosaveDelayMs: options.autosaveDelayMs, logTag: options.logTag, editSafeMaxBytes: options.editSafeMaxBytes,
+      autosaveDelayMs: options.autosaveDelayMs,
+      logTag: options.logTag,
+      editSafeMaxBytes: options.editSafeMaxBytes,
     }, context.reportState);
   }
 

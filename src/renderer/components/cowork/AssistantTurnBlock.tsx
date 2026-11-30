@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { classifyErrorKey, CoworkErrorI18nKey, isCoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
+import { hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import type { CoworkActivityTimelineEntry } from '../../../shared/cowork/constants';
 import {
   type CoworkErrorDetail,
@@ -85,6 +86,7 @@ import {
   getVideoPathArtifacts,
   getVisibleAssistantItems,
   hasText,
+  hidePartialTrailingCanvasEmbed,
   isActivityConsolidatedItem,
   isActivityItemLive,
   isContextCompactionMessage,
@@ -194,7 +196,9 @@ const CommentaryBlock: React.FC<{
   const mappedContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
-  const content = stripInternalMediaOmissionLines(localizeEngineFallbackAssistantText(mappedContent));
+  const fullContent = stripInternalMediaOmissionLines(localizeEngineFallbackAssistantText(mappedContent));
+  // 流式中正文尾巴可能是还没写完的 `[embed …`，先不露原文（见 hidePartialTrailingCanvasEmbed）。
+  const content = message.metadata?.isStreaming ? hidePartialTrailingCanvasEmbed(fullContent) : fullContent;
   if (!content.trim()) return null;
   // 2026-11-12 实测：`metadata.isCommentary` 为真的消息走这里，而本组件原先直接
   // `MarkdownContent` 渲染整段正文，**没做 `[embed ...]` 解析** —— 于是同一轮里
@@ -647,6 +651,16 @@ const AssistantTurnBlock: React.FC<{
    * 文案与技术详情统一由错误条呈现；历史里的老错误不受影响，仍照常显示。
    */
   suppressedMessageIds?: ReadonlySet<string> | null;
+  /**
+   * [2026-11-26 方案 A]「已被成功回复超越」的错误消息 id 集合（会话级预计算，
+   * 判据 = hasSuccessfulReplyAfter，来源见 CoworkSessionDetail）。余额族历史错误
+   * 卡命中它时**不再渲染 CreditQuotaExhaustedBanner**（大横幅语义是「现在的余额
+   * 状态」，而它已被后续成功轮超越——换账号/充值后重试成功，横幅对现在为假），
+   * 落回普通灰色历史错误卡；正文、技术详情、落库数据不动。尾部最新失败不在
+   * 集合里，横幅照常。现场与根因见
+   * docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留-根因与改造方案.md。
+   */
+  supersededBalanceErrorIds?: ReadonlySet<string> | null;
   /** 这轮的失败已由错误条接管时，底部的「任务执行失败」行不再重复占位。 */
   suppressFailureActivity?: boolean;
   /**
@@ -680,6 +694,7 @@ const AssistantTurnBlock: React.FC<{
   isStreamingTurn = false,
   completedGoal,
   suppressedMessageIds = null,
+  supersededBalanceErrorIds = null,
   suppressFailureActivity = false,
   retryingActivity = false,
   showTimestamp = true,
@@ -1048,6 +1063,41 @@ const AssistantTurnBlock: React.FC<{
    * 找不到前置思考（模型没吐 thinking 就直接写导语再调工具）就把它自己渲染成一个
    * 同款的「深度思考」折叠块，仍然可折叠，不再常显。
    */
+  /** 本轮所有 show_widget 的真实卡片，embed 的 ref 要映射回这里。 */
+  const canvasSources = useMemo(() => {
+    const sources: CanvasWidgetSource[] = [];
+    for (const item of consolidatedItems) {
+      if (item.type !== 'tool_group' || !item.group.toolResult) continue;
+      const payload = parseCanvasWidgetPayload(item.group.toolResult);
+      if (!payload) continue;
+      sources.push({
+        payload,
+        aliases: getCanvasWidgetAliases(item.group.toolUse.metadata?.toolInput),
+      });
+    }
+    return sources;
+  }, [consolidatedItems]);
+  /**
+   * 正文里用 `[embed]` 引用了真实卡片的消息 id（2026-11-26，诊断包 27f550c7）。
+   *
+   * 这类消息即使后面还跟着工具组，也是**正文**而不是「工具调用前的过渡正文」：
+   * `[embed]` 只能在 show_widget 返回后写，带着它说明这段是讲解 + 配图。原先按
+   * hasToolGroupAfter 一律收进「深度思考」折叠块，ThinkingBlock 不解析 embed，
+   * 而这些图又因「已被正文引用」不走工具结果路径出卡 —— 三张流程图只剩一张。
+   */
+  const canvasEmbedAnchorMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of renderItems) {
+      if (item.type !== 'assistant' || item.message.metadata?.isThinking) continue;
+      const content = item.message.content ?? '';
+      if (!hasCanvasEmbedMarker(content)) continue;
+      const anchorsCanvas = splitAssistantContentByCanvasEmbeds(content).some((segment) => (
+        segment.kind === 'canvas' && resolveCanvasEmbedPayload(segment.payload, canvasSources) !== null
+      ));
+      if (anchorsCanvas) ids.add(item.message.id);
+    }
+    return ids;
+  }, [renderItems, canvasSources]);
   const preambleThinkingMerge = useMemo(() => {
     const appendedByThinkingId = new Map<string, string[]>();
     const mergedAwayMessageIds = new Set<string>();
@@ -1055,6 +1105,11 @@ const AssistantTurnBlock: React.FC<{
     renderItems.forEach((item, index) => {
       if (item.type === 'assistant' && item.message.metadata?.isThinking) {
         lastThinking = item.message;
+        return;
+      }
+      if (item.type === 'assistant' && canvasEmbedAnchorMessageIds.has(item.message.id)) {
+        // 引用了卡片的正文不是过渡正文，不并入思考块（见 canvasEmbedAnchorMessageIds）。
+        lastThinking = null;
         return;
       }
       if (item.type !== 'assistant') {
@@ -1082,7 +1137,7 @@ const AssistantTurnBlock: React.FC<{
       lastThinking = null;
     });
     return { appendedByThinkingId, mergedAwayMessageIds };
-  }, [renderItems]);
+  }, [renderItems, canvasEmbedAnchorMessageIds]);
   const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
   // 一次 show_widget 可能同时留下「原始 tool_result」和「tool_call 代理包装」两条消息，
   // 解析出来其实是同一个 Canvas 文档。按 viewId/url 只保留第一次出现的位置，让卡片
@@ -1092,20 +1147,6 @@ const AssistantTurnBlock: React.FC<{
    * 正文里指定，tool_result 那条路径就不能再出一张（否则同一张图会出现两次，
    * 且其中一张固定堆在整轮最上面）。
    */
-  /** 本轮所有 show_widget 的真实卡片，embed 的 ref 要映射回这里。 */
-  const canvasSources = useMemo(() => {
-    const sources: CanvasWidgetSource[] = [];
-    for (const item of consolidatedItems) {
-      if (item.type !== 'tool_group' || !item.group.toolResult) continue;
-      const payload = parseCanvasWidgetPayload(item.group.toolResult);
-      if (!payload) continue;
-      sources.push({
-        payload,
-        aliases: getCanvasWidgetAliases(item.group.toolUse.metadata?.toolInput),
-      });
-    }
-    return sources;
-  }, [consolidatedItems]);
   /**
    * 2026-11-12 实测：同一张图被模型 embed 两次（先用自起的 name 当 ref，拿到结果后
    * 又用 view.id 写一次），渲染出一张 404 + 一张正常的。这里把每个 embed 先映射到
@@ -1123,7 +1164,7 @@ const AssistantTurnBlock: React.FC<{
     for (const item of consolidatedItems) {
       if (item.type !== 'assistant' || item.message.metadata?.isThinking) continue;
       const content = item.message.content ?? '';
-      if (!content.toLowerCase().includes('[embed')) continue;
+      if (!hasCanvasEmbedMarker(content)) continue;
       const isSuperseded = isSupersededAssistantMessage(item.message);
       splitAssistantContentByCanvasEmbeds(content).forEach((segment, segmentIndex) => {
         if (segment.kind !== 'canvas') return;
@@ -1143,15 +1184,17 @@ const AssistantTurnBlock: React.FC<{
     return { embeddedCanvasKeys: keys, embedOwners: owners, supersededCanvasKeys: superseded };
   }, [consolidatedItems, canvasSources]);
   const renderCanvasEmbed = useCallback((payload: CanvasWidgetPayload, embedKey: string) => {
-    // 与 tool_result 那条路径一致（见下方 isStreamingTurn 分支）：流式中不出卡片，
-    // 轮次（含几何校验重驱）全部结束后再和正文一起展示（2026-11-16）。
-    if (isStreamingTurn) return null;
+    // 2026-11-25（会话 d9e0a3d6）：正文引用的卡片**流式中也渲染**。原先这里 `isStreamingTurn`
+    // 直接 return null（11-16 为「思考中就冒出卡片」加的，顺带拦了引用路径），结果正文写到
+    // 图的位置是空的，整轮（含几何重驱）结束才一起出来，约 1.5 分钟。引用的卡片锚定在正文
+    // 那一行，跟着文字出现不打乱「讲解 → 图」顺序；`[embed]` 只能在 show_widget 返回后写，
+    // 写出来时文档已就绪。没被引用的卡片（tool_result 路径）流式中仍不出。
     const resolved = resolveCanvasEmbedPayload(payload, canvasSources);
     if (!resolved) return null;
     const owner = embedOwners.get(canvasPayloadKey(resolved));
     if (owner && owner !== embedKey) return null;
     return <CanvasWidgetCard key={embedKey} payload={resolved} />;
-  }, [canvasSources, embedOwners, isStreamingTurn]);
+  }, [canvasSources, embedOwners]);
   const canvasWidgetToolUseIds = useMemo(() => {
     const seen = new Set<string>();
     const ids = new Set<string>();
@@ -1203,6 +1246,16 @@ const AssistantTurnBlock: React.FC<{
     }
     return ids;
   }, [displayChunks, embeddedCanvasKeys, supersededCanvasKeys]);
+  /**
+   * 正文已经用 `[embed]` 锚定了部分卡片时，没被引用的卡片先不展示，只留在过程区
+   * （2026-11-25 诊断包 a956a423 后改）。
+   *
+   * 现场：断网前正文只写到登录图的 `[embed]`，退款图的 embed 还没写出来，退款图按
+   * tool_result 的时序排在正文上方 ——「先退款、后登录」。曾改为把漏引用的卡片挪到正文
+   * 末尾，但正文没讲到的图孤零零挂在最后、和讲解对不上，用户要求去掉：正文没引用就不展示。
+   * 正文一张都没 embed 时（模型不写 embed 的老形态）不动，仍按工具时序穿插。
+   */
+  const hidesUnembeddedCanvas = embeddedCanvasKeys.size > 0;
   const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
     item.type === 'tool_group'
       ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
@@ -1284,6 +1337,9 @@ const AssistantTurnBlock: React.FC<{
   // 那条）不再按消息顺序内联，改为在产出文件卡片**之后**渲染。识别口径与正文
   // 分支的判定同源（hasToolGroupAfter / commentary / superseded / 重复视频条），
   // 只有本轮且非流式时才生效——流式期间正文照旧原位增长，跑完重排到卡片下面。
+  // 2026-11-26 翻案（用户看图拍板「生成的文件放到文本的下面」）：顺序对调为
+  // 正文**在前**、文件卡片在后（正文 → 文件卡片 → 仲裁提示行 → meta 行）。
+  // 判据（哪条正文被摘出）不动，只换渲染位置；流式期正文照旧原位增长，跑完重排。
   // ⚠️ 扫 renderItems 而非 consolidatedItems：已让位给真因错误卡的引擎兜底条
   // （hiddenEngineFallbackIds）不捞回来（否则错误一轮两句话，2026-11-11 拍板回归）。
   const deferredFinalAssistantItem = useMemo(() => {
@@ -1377,9 +1433,18 @@ const AssistantTurnBlock: React.FC<{
     // 重试（3/6）…」—— 只在详情里，不是对话的报错信息）；对话里再落一张卡只会
     // 与输入框上方的 warning 并排两条报错。当前失败由 warning 承接
     //（resolveActiveCoworkError 对这个 key 让位倒扫，见 coworkActiveError 那段注释）。
-    // 恢复受阻 / 六连败关闭两条不动：它们是「该去做什么」的待办（去改配置 / 任务
-    // 已自动停用），详情面板之外对话流是唯一出口。
-    if (errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged) return null;
+    //
+    // [2026-11-26 用户反馈] 六连败自动关闭（CronAutoFallbackExhausted）同理不进
+    // 对话流：用户原话「这个是消息提示不是报错信息，就展示报错信息就行了」。
+    // 主进程同日已停止落这条（openclawRuntimeAdapter 的 surface 方法删除），这里
+    // 再按 errorKey 过滤，是为了把**存量会话**里已经落在库里的那条一并隐藏 ——
+    // 结论本身在定时任务详情页的黄条（「已连续失败 N 次，任务已自动关闭」）。
+    // 恢复受阻（CronAutoFallbackModelUnavailable）仍留在对话流：它带「去改配置」
+    // 的待办，详情面板之外对话流是唯一出口。
+    if (
+      errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged
+      || errorKey === CoworkErrorI18nKey.CronAutoFallbackExhausted
+    ) return null;
     // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
     // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是
     // 警示形状），2026-11-06 用户报障「执行正常为啥展示 warning 的状态」。换成用户
@@ -1408,7 +1473,21 @@ const AssistantTurnBlock: React.FC<{
     const styledAsError = isCoworkErrorBearingMessage(message);
     // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
     // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
-    if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
+    //
+    // [2026-11-26 方案 A] 追加降级闸：错误已在**后续成功回复**之前（被超越——
+    // 换账号 / 充值后重试当场跑成的现场形态）时不再渲染横幅，落回下面的普通
+    // 灰色历史错误卡。横幅语义是「现在的余额状态」，对已超越的历史轮为假——
+    // 现场用户换到 ¥95,643 的账号重试成功后，旧卡仍以大横幅 + 充值指引杵在
+    // 成功回复旁边，被读成「重试还是失败」。判据集合由会话级
+    // hasSuccessfulReplyAfter 预计算（见 CoworkSessionDetail），与 1117「重试
+    // 跑成后放回报错卡」同源；消息正文 / 技术详情 / 落库数据不动。尾部最新
+    // 失败（之后没有成功回复）不命中，横幅照常。根因与方案见
+    // docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留-根因与改造方案.md。
+    if (
+      isCreditQuotaExhaustedKey(errorKey)
+      && !classifyRateLimitDetail(message.metadata?.errorDetail)
+      && !supersededBalanceErrorIds?.has(message.id)
+    ) {
       // 2026-11-20 三次拍板收口：定时任务会话里余额族报错**直接用既有的
       // CreditQuotaExhaustedBanner 组件**（用户原话「根据这块的文案给我找这个组件
       // 调用不要新造」——标题 + 「如需继续使用，请联系企业管理员充值。」副标题 +
@@ -1651,15 +1730,22 @@ const AssistantTurnBlock: React.FC<{
       const hasToolGroupAfter = items
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group');
-      const isLastAssistant = showCopyButtons && !hasToolGroupAfter;
+      // 一轮只出一行 meta（复制 / 分叉 / 模型名 / 时间），只归 deferredMetaTarget。
+      // 不能只看「后面没有工具组」：收尾补回的前段正文（restoreLostPreToolAssistantSegment，
+      // 带 embed 时插在最终正文之前）与最终正文之间没有工具组，两条都会各出一行 meta ——
+      // 2026-11-26 诊断包 98cb1889「登录 / 支付 / 退款三张流程图」同一轮两行模型栏。
+      const isLastAssistant = showCopyButtons
+        && !hasToolGroupAfter
+        && deferredMetaTarget?.message.id === item.message.id;
       const hasAssistantAfter = items
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'assistant');
       // 承接本轮 meta 行的那条消息：正文里不渲染，改由末尾统一输出（排在产物卡片后）。
       const defersMeta = deferredMetaTarget?.message.id === item.message.id;
 
-      // 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终正文不在此处内联渲染，
-      // 已摘出去在 artifacts 之后统一输出（见 deferredFinalAssistantItem）。
+      // 2026-11-24 拍板「正文挪到产出文件卡片下面」，2026-11-26 翻案对调（正文在前、
+      // 文件卡片在后）：最终正文不在此处内联渲染，摘出去在该轮块内统一输出
+      // （见 deferredFinalAssistantItem）。
       if (
         !item.message.metadata?.isCommentary
         && !hasToolGroupAfter
@@ -1668,34 +1754,37 @@ const AssistantTurnBlock: React.FC<{
         return null;
       }
 
+      // 后面还有工具组的正文默认是「工具调用前的过渡正文」；但引用了卡片的正文是讲解 +
+      // 配图，照常按正文渲染（见 canvasEmbedAnchorMessageIds，2026-11-26）。
+      const isPreToolPreamble = hasToolGroupAfter
+        && !canvasEmbedAnchorMessageIds.has(item.message.id);
+
       return (
-        item.message.metadata?.isCommentary || hasToolGroupAfter ? (
-          hasToolGroupAfter ? (
-            // 工具调用前的过渡正文：已并入紧邻思考块的那条不再单独渲染；没有前置
-            // 思考的，自己也收成一个同款「深度思考」折叠块（2026-11-19 用户拍板，
-            // 口径与判据见 preambleThinkingMerge 的注释）。
-            preambleThinkingMerge.mergedAwayMessageIds.has(item.message.id) ? null : (
-              <ThinkingBlock
-                key={item.message.id}
-                message={{
-                  ...item.message,
-                  metadata: { ...item.message.metadata, isThinking: true },
-                }}
-                mapDisplayText={mapDisplayText}
-                externalTranslation={resolveMessageTranslation(item.message.id)}
-                externalShowTranslation={showTranslation}
-              />
-            )
-          ) : (
-            <CommentaryBlock
+        isPreToolPreamble ? (
+          // 工具调用前的过渡正文：已并入紧邻思考块的那条不再单独渲染；没有前置
+          // 思考的，自己也收成一个同款「深度思考」折叠块（2026-11-19 用户拍板，
+          // 口径与判据见 preambleThinkingMerge 的注释）。
+          preambleThinkingMerge.mergedAwayMessageIds.has(item.message.id) ? null : (
+            <ThinkingBlock
               key={item.message.id}
-              message={item.message}
+              message={{
+                ...item.message,
+                metadata: { ...item.message.metadata, isThinking: true },
+              }}
               mapDisplayText={mapDisplayText}
-              displayOverride={resolveMessageTranslation(item.message.id)}
-              resolveLocalFilePath={resolveLocalFilePath}
-              renderCanvasEmbed={renderCanvasEmbed}
+              externalTranslation={resolveMessageTranslation(item.message.id)}
+              externalShowTranslation={showTranslation}
             />
           )
+        ) : item.message.metadata?.isCommentary ? (
+          <CommentaryBlock
+            key={item.message.id}
+            message={item.message}
+            mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
+            resolveLocalFilePath={resolveLocalFilePath}
+            renderCanvasEmbed={renderCanvasEmbed}
+          />
         ) : (
           <AssistantMessageItem
             key={item.message.id}
@@ -1880,7 +1969,8 @@ const AssistantTurnBlock: React.FC<{
                   // 顺序。轮次结束（isStreamingTurn=false）后这里自然恢复渲染，卡片
                   // 按真实时序与正文一起按顺序展示。流式期间该工具调用仍进过程区
                   // （上面 processRun 的路径），用户能看到「正在生成图表」的过程项。
-                  if (isStreamingTurn) {
+                  // 正文已锚定其他卡片、却没引用这张：先不展示，只留在过程区（见 hidesUnembeddedCanvas）。
+                  if (isStreamingTurn || hidesUnembeddedCanvas) {
                     processRun.push(entry);
                     continue;
                   }
@@ -1899,12 +1989,49 @@ const AssistantTurnBlock: React.FC<{
                 );
               }
               // 思考块跟活动组一样属于过程区：跑完一起收起，展开这行才重新看到。
-              return isThinkingConsolidatedItem(chunk.item)
-                ? (showProcessContent
+              if (isThinkingConsolidatedItem(chunk.item)) {
+                return showProcessContent
                   ? renderConversationItem(chunk.item, chunk.index, renderItems)
-                  : null)
-                : renderConversationItem(chunk.item, chunk.index, renderItems);
+                  : null;
+              }
+              return renderConversationItem(chunk.item, chunk.index, renderItems);
             })}
+            {/* 2026-11-26 翻案（用户看图拍板「生成的文件放到文本的下面」）：最终答复
+                正文仍从消息顺序流摘出，但改在产出文件卡片**之前**渲染——11-24 那版
+                「卡片在上、正文在下」作废。渲染结构与正文分支的 AssistantMessageItem
+                完全同款（复制/分叉/meta 行仍走原 defersMeta 链路，此处不带 meta——
+                deferredMetaTarget 已统一在末尾输出）。渲染顺序：正文 → 文件卡片 →
+                仲裁提示行 → meta 行。流式期间不摘出（见 deferredFinalAssistantItem
+                的 isStreamingTurn 闸），正文原位增长、卡片也不出。 */}
+            {deferredFinalAssistantItem && (() => {
+              const item = deferredFinalAssistantItem;
+              const items = renderItems;
+              const index = items.indexOf(item);
+              const hasAssistantAfter = items
+                .slice(index + 1)
+                .some(laterItem => laterItem.type === 'assistant');
+              // 2026-11-26 同步 97fc6293e：一轮只出一行 meta，只归 deferredMetaTarget
+              // （卡片下方那版的同款条件，挪位置时一并带过来）。
+              const isLastAssistant = showCopyButtons
+                && index >= 0
+                && deferredMetaTarget?.message.id === item.message.id;
+              return (
+                <AssistantMessageItem
+                  key={item.message.id}
+                  message={item.message}
+                  resolveLocalFilePath={resolveLocalFilePath}
+                  mapDisplayText={mapDisplayText}
+                  displayOverride={resolveMessageTranslation(item.message.id)}
+                  showCopyButton={isLastAssistant}
+                  onFork={isLastAssistant ? onForkMessage : undefined}
+                  turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+                  modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+                  completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
+                  deferMeta={deferredMetaTarget?.message.id === item.message.id}
+                  renderCanvasEmbed={renderCanvasEmbed}
+                />
+              );
+            })()}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
                 <VideoArtifactPathList artifacts={videoPathArtifacts} />
@@ -1948,38 +2075,10 @@ const AssistantTurnBlock: React.FC<{
                 </div>
               </div>
             )}
-            {/* 2026-11-24 拍板「正文挪到产出文件卡片下面」：最终答复正文从消息顺序流
-                摘出，在 artifacts 之后渲染。渲染结构与正文分支的 AssistantMessageItem
-                完全同款（复制/分叉/meta 行仍走原 defersMeta 链路，此处不带 meta——
-                deferredMetaTarget 已统一在末尾输出）。 */}
-            {deferredFinalAssistantItem && (() => {
-              const item = deferredFinalAssistantItem;
-              const items = renderItems;
-              const index = items.indexOf(item);
-              const hasAssistantAfter = items
-                .slice(index + 1)
-                .some(laterItem => laterItem.type === 'assistant');
-              const isLastAssistant = showCopyButtons && index >= 0;
-              return (
-                <AssistantMessageItem
-                  key={item.message.id}
-                  message={item.message}
-                  resolveLocalFilePath={resolveLocalFilePath}
-                  mapDisplayText={mapDisplayText}
-                  displayOverride={resolveMessageTranslation(item.message.id)}
-                  showCopyButton={isLastAssistant}
-                  onFork={isLastAssistant ? onForkMessage : undefined}
-                  turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
-                  modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
-                  completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
-                  deferMeta={deferredMetaTarget?.message.id === item.message.id}
-                  renderCanvasEmbed={renderCanvasEmbed}
-                />
-              );
-            })()}
             {/* 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方、正文
-                再往下」）：路由赢过用户点名时画一行小灰字，顺序=文件卡片 → 正文 →
-                提示行 → meta 行。notice 随最终 assistant 消息的 metadata 下发
+                再往下」；2026-11-26 正文与卡片对调后提示行位置不变）：路由赢过用户点名
+                时画一行小灰字，顺序=正文 → 文件卡片 → 提示行 → meta 行。notice 随
+                最终 assistant 消息的 metadata 下发
                 （skillRouteNotice）；正文里模型可能仍按提示词带一句说明，两处口径
                 一致不冲突。 */}
             {skillRouteNoticeLine}

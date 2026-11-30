@@ -179,6 +179,23 @@ interface EngineSessionResolution {
   baseKey: string;
   sessionIds: string[];
   sessionKeys: string[];
+  /** Canvas view ids (`cv_…`) that show_widget results in this session's transcript point at. */
+  canvasViewIds: string[];
+}
+
+const CANVAS_DOCUMENT_REF_RE = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\//g;
+/** Per-document cap; a chart document is a few KB, anything bigger is not a chart. */
+const MAX_CANVAS_DOCUMENT_BYTES = 2 * 1024 * 1024;
+/** Upper bound on documents per package (the per-turn widget quota keeps real sessions far below). */
+const MAX_CANVAS_DOCUMENTS = 64;
+
+function collectCanvasViewIds(rows: Array<Record<string, unknown>>): string[] {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.event_json !== 'string') continue;
+    for (const match of row.event_json.matchAll(CANVAS_DOCUMENT_REF_RE)) ids.add(match[1]);
+  }
+  return [...ids];
 }
 
 /**
@@ -203,7 +220,7 @@ function resolveEngineSessions(
     if (typeof row.session_id === 'string' && row.session_id) sessionIds.push(row.session_id);
     if (typeof row.session_key === 'string' && row.session_key) sessionKeys.push(row.session_key);
   }
-  return { baseKey, sessionIds, sessionKeys };
+  return { baseKey, sessionIds, sessionKeys, canvasViewIds: [] };
 }
 
 function collectAgentDbEvidence(
@@ -265,6 +282,7 @@ function collectAgentDbEvidence(
       const events = agentDb
         .prepare(`SELECT session_id, seq, created_at, event_json FROM transcript_events WHERE session_id IN (${quotePlaceholders(resolution.sessionIds.length)}) ORDER BY session_id ASC, seq ASC`)
         .all(...resolution.sessionIds) as Array<Record<string, unknown>>;
+      resolution.canvasViewIds = collectCanvasViewIds(events);
       builder.addJsonl(
         'engine.transcript-events',
         'engine/transcript-events.jsonl',
@@ -404,6 +422,50 @@ function collectTranscriptFiles(
   }
 }
 
+/**
+ * Copy the canvas documents (show_widget charts) this session produced, as
+ * `engine/canvas/<cv_id>.html`. 2026-11-25 诊断包 d5fafb2c：流程图缺箭头、文字重叠，
+ * 包里只有说明书和日志，看不到出图模型实际画出的 SVG，只能靠推断定位。
+ * Ids come from the transcript (tool results carry the document URL); a view id
+ * is a plain token, and the resolved path must stay inside `canvas/documents`.
+ */
+function collectCanvasDocuments(
+  stateDir: string,
+  viewIds: string[],
+  builder: EvidenceBuilder,
+): void {
+  if (viewIds.length === 0) {
+    builder.empty('engine.canvas-documents', 'no show_widget document in this session');
+    return;
+  }
+
+  const documentsDir = path.resolve(stateDir, 'canvas', 'documents');
+  let copied = 0;
+  const missing: string[] = [];
+  for (const viewId of viewIds.slice(0, MAX_CANVAS_DOCUMENTS)) {
+    if (!/^cv_[A-Za-z0-9_-]+$/.test(viewId)) continue;
+    const filePath = path.join(documentsDir, viewId, 'index.html');
+    if (!filePath.startsWith(`${documentsDir}${path.sep}`)) continue;
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size > MAX_CANVAS_DOCUMENT_BYTES) {
+        missing.push(viewId);
+        continue;
+      }
+      builder.addFile('engine.canvas-documents', `engine/canvas/${viewId}.html`, filePath, stat.size);
+      copied += 1;
+    } catch {
+      missing.push(viewId);
+    }
+  }
+
+  if (copied === 0) {
+    builder.empty('engine.canvas-documents', `no canvas document on disk under ${documentsDir}`);
+  } else if (missing.length > 0) {
+    builder.empty('engine.canvas-documents', `missing or oversized: ${missing.join(', ')}`);
+  }
+}
+
 export function collectEngineEvidence(
   input: EngineEvidenceInput,
 ): CoworkSessionDiagnosticsEvidenceCollection {
@@ -428,6 +490,12 @@ export function collectEngineEvidence(
     collectTranscriptFiles(input.stateDir, agentId, resolution?.sessionIds ?? [], builder);
   } catch (error) {
     builder.failed('engine.transcript-files', error instanceof Error ? error.message : 'collection failed');
+  }
+
+  try {
+    collectCanvasDocuments(input.stateDir, resolution?.canvasViewIds ?? [], builder);
+  } catch (error) {
+    builder.failed('engine.canvas-documents', error instanceof Error ? error.message : 'collection failed');
   }
 
   return builder.build();

@@ -16,7 +16,7 @@ import {
 } from '@dnd-kit/sortable';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
@@ -45,8 +45,13 @@ import {
 import {
   CURRENT_TASK_DOCK_GAP,
   CurrentTaskDockPosition,
+  CurrentTaskDockScope,
+  CurrentTaskDockSection,
+  CurrentTaskScrollDirection,
+  resolveCurrentTaskArea,
+  resolveCurrentTaskDockPlacement,
   resolveCurrentTaskDockPosition,
-  resolveCurrentTaskTopDockLayout,
+  resolveCurrentTaskScrollDirection,
 } from './currentTaskDock';
 import MyAgentSidebarHeader from './MyAgentSidebarHeader';
 import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
@@ -71,8 +76,11 @@ interface CurrentTaskDockLayout {
   left: number;
   top: number;
   width: number;
-  backgroundColor: string;
-  showPinnedHeader: boolean;
+  background: string;
+  paddingTop: number;
+  paddingBottom: number;
+  taskId: string;
+  scope: typeof CurrentTaskDockScope[keyof typeof CurrentTaskDockScope];
 }
 
 const SortableAgentNode: React.FC<{
@@ -133,6 +141,11 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const [settingsAgentId, setSettingsAgentId] = useState<string | null>(null);
   const [currentTaskDockLayout, setCurrentTaskDockLayout] = useState<CurrentTaskDockLayout | null>(null);
   const treeRef = useRef<HTMLDivElement>(null);
+  const dockScrollRef = useRef({
+    taskId: '',
+    scrollTop: 0,
+    direction: CurrentTaskScrollDirection.None as CurrentTaskScrollDirection,
+  });
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 6 },
@@ -159,10 +172,34 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     [agentNodes],
   );
   const selectedTaskId = selectedTask?.id ?? null;
+  const selectedTaskAgent = agentNodes.find((agent) => agent.id === selectedTask?.agentId);
+  const selectedTaskSection = selectedTaskAgent?.pinned ? CurrentTaskDockSection.Pinned : CurrentTaskDockSection.MyTasks;
+  const selectedTaskSectionExpanded = selectedTaskAgent?.pinned ? isPinnedSectionExpanded : isMyTasksSectionExpanded;
+  const dockLayout = currentTaskDockLayout?.taskId === selectedTaskId ? currentTaskDockLayout : null;
+  const reserveSectionDockSpace = dockLayout?.position === CurrentTaskDockPosition.Top
+    && dockLayout.scope === CurrentTaskDockScope.Section;
 
   useEffect(() => {
     void agentService.loadAgents();
   }, [accountGeneration]);
+
+  const handleRevealDockedTask = useCallback(() => {
+    const scrollContainer = scrollContainerRef.current;
+    const originalRow = treeRef.current?.querySelector<HTMLElement>('[data-current-agent-task="true"]');
+    if (!scrollContainer || !originalRow) return;
+
+    const viewport = scrollContainer.getBoundingClientRect();
+    const row = originalRow.getBoundingClientRect();
+    // Target the original row, not its body portal. Centering leaves room for
+    // sticky section/employee headers, and scrollTo affects only this sidebar.
+    scrollContainer.scrollTo({
+      top: Math.max(0, scrollContainer.scrollTop + row.top - viewport.top - (viewport.height - row.height) / 2),
+      behavior: 'smooth',
+    });
+    // This task is already selected; reloading it could refresh/reorder the
+    // list while the browser is animating back to its existing position.
+    onShowCowork();
+  }, [scrollContainerRef, onShowCowork]);
 
   const handleSelectTask = useCallback(async (task: AgentSidebarTaskNode) => {
     try {
@@ -343,69 +380,92 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   useEffect(() => {
     const scrollContainer = scrollContainerRef.current;
     const tree = treeRef.current;
-    if (!scrollContainer || !tree || !selectedTaskId || isBatchMode) {
+    if (!scrollContainer || !tree || !selectedTaskId || isBatchMode
+      || !selectedTaskAgent?.isExpanded || !selectedTaskSectionExpanded) {
       setCurrentTaskDockLayout(null);
+      dockScrollRef.current.taskId = '';
       return undefined;
     }
 
+    if (dockScrollRef.current.taskId !== selectedTaskId) {
+      dockScrollRef.current = {
+        taskId: selectedTaskId,
+        scrollTop: scrollContainer.scrollTop,
+        direction: CurrentTaskScrollDirection.None,
+      };
+    }
     let animationFrame: number | null = null;
     const updateDockLayout = () => {
       animationFrame = null;
+      // Resolve the net movement once per painted frame, not intermediate scroll
+      // events that can briefly reverse within that same frame.
+      const scroll = dockScrollRef.current;
+      scroll.direction = resolveCurrentTaskScrollDirection(scroll.scrollTop, scrollContainer.scrollTop, scroll.direction);
+      scroll.scrollTop = scrollContainer.scrollTop;
       const taskRow = tree.querySelector<HTMLElement>('[data-current-agent-task="true"]');
-      if (!taskRow) {
+      const agentGroup = taskRow?.closest<HTMLElement>('[data-agent-task-group]');
+      const agentHeader = agentGroup?.querySelector<HTMLElement>('[data-skin-sidebar-section="agent"]');
+      if (!taskRow || !agentGroup || !agentHeader) {
         setCurrentTaskDockLayout(null);
         return;
       }
 
       const viewportBounds = scrollContainer.getBoundingClientRect();
       const taskBounds = taskRow.getBoundingClientRect();
-      let visibleTop = viewportBounds.top;
-      const myTasksSection = tree.querySelector<HTMLElement>('[data-skin-sidebar-section="my-tasks"]');
-      const myTasksSectionBounds = myTasksSection?.getBoundingClientRect();
-      const backgroundColor = myTasksSection
-        ? window.getComputedStyle(myTasksSection).backgroundColor
-        : window.getComputedStyle(scrollContainer).backgroundColor;
-      if (myTasksSectionBounds
-        && myTasksSectionBounds.top <= viewportBounds.top + 1
-        && myTasksSectionBounds.bottom > viewportBounds.top) {
-        visibleTop = myTasksSectionBounds.bottom;
-      }
-
-      const position = resolveCurrentTaskDockPosition(taskBounds, viewportBounds, visibleTop);
-      if (position === CurrentTaskDockPosition.None) {
+      const agentBounds = agentGroup.getBoundingClientRect();
+      const agentHeaderBounds = agentHeader.getBoundingClientRect();
+      const section = tree.querySelector<HTMLElement>(`[data-skin-sidebar-section="${selectedTaskSection}"]`);
+      const sectionBounds = section?.getBoundingClientRect();
+      // The body portal does not inherit sidebar skin variables. Copy the full
+      // painted background, including fixed gradients used by immersive skins.
+      const background = window.getComputedStyle(section ?? scrollContainer).background;
+      const taskArea = resolveCurrentTaskArea(
+        viewportBounds, sectionBounds, agentBounds, agentHeaderBounds.height,
+      );
+      const position = resolveCurrentTaskDockPosition(
+        taskBounds, taskArea, dockScrollRef.current.direction,
+      );
+      if (position === CurrentTaskDockPosition.None || taskBounds.height === 0 || taskBounds.width === 0) {
         setCurrentTaskDockLayout(null);
         return;
       }
 
-      const pinnedSection = tree.querySelector<HTMLElement>('[data-skin-sidebar-section="pinned"]');
-      const pinnedSectionBounds = pinnedSection?.getBoundingClientRect();
-      const hasVisiblePinnedHeader = !!pinnedSectionBounds
-        && pinnedSectionBounds.top <= viewportBounds.top + 1
-        && pinnedSectionBounds.bottom > viewportBounds.top;
-      const topDockLayout = resolveCurrentTaskTopDockLayout(
-        viewportBounds.top,
-        hasVisiblePinnedHeader ? pinnedSectionBounds?.bottom : undefined,
+      const placement = resolveCurrentTaskDockPlacement(
+        position, viewportBounds, taskBounds.height, sectionBounds, agentBounds, taskArea.agentHeader,
       );
-      const showPinnedHeader = position === CurrentTaskDockPosition.Top && topDockLayout.showPinnedHeader;
-      const top = position === CurrentTaskDockPosition.Top
-        ? topDockLayout.top
-        : viewportBounds.bottom - taskBounds.height - CURRENT_TASK_DOCK_GAP;
+      if (placement.top < viewportBounds.top || placement.top + placement.height > viewportBounds.bottom) {
+        setCurrentTaskDockLayout(null);
+        return;
+      }
+      // Paint the docking gap as part of the backing, without moving the task
+      // itself or covering the adjacent header. Clip the backing to the viewport.
+      const paddingTop = position === CurrentTaskDockPosition.Top
+        ? Math.min(CURRENT_TASK_DOCK_GAP, placement.top - viewportBounds.top) : 0;
+      // Top docks also need a lower backing edge so clipped text cannot peek
+      // out below the card. Section header offsets reserve this same extra gap.
+      const paddingBottom = Math.min(CURRENT_TASK_DOCK_GAP, viewportBounds.bottom - placement.top - placement.height);
       const nextLayout: CurrentTaskDockLayout = {
         position,
+        taskId: selectedTaskId,
         left: taskBounds.left,
-        top,
+        top: placement.top - paddingTop,
         width: taskBounds.width,
-        backgroundColor,
-        showPinnedHeader,
+        background,
+        paddingTop,
+        paddingBottom,
+        scope: placement.scope,
       };
       setCurrentTaskDockLayout((currentLayout) => {
         if (currentLayout
+          && currentLayout.taskId === nextLayout.taskId
           && currentLayout.position === nextLayout.position
           && currentLayout.left === nextLayout.left
           && currentLayout.top === nextLayout.top
           && currentLayout.width === nextLayout.width
-          && currentLayout.backgroundColor === nextLayout.backgroundColor
-          && currentLayout.showPinnedHeader === nextLayout.showPinnedHeader) {
+          && currentLayout.background === nextLayout.background
+          && currentLayout.paddingTop === nextLayout.paddingTop
+          && currentLayout.paddingBottom === nextLayout.paddingBottom
+          && currentLayout.scope === nextLayout.scope) {
           return currentLayout;
         }
         return nextLayout;
@@ -413,25 +473,35 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     };
     const scheduleDockLayoutUpdate = () => {
       if (animationFrame !== null) return;
-      animationFrame = window.requestAnimationFrame(updateDockLayout);
+      animationFrame = window.requestAnimationFrame(() => {
+        // Commit the portal and hide/restore its original in this frame. A
+        // deferred React commit lets the browser paint the scrolled row first,
+        // then snap it back to the sticky slot on the following frame.
+        flushSync(updateDockLayout);
+      });
+    };
+    const handleScroll = () => {
+      scheduleDockLayoutUpdate();
     };
 
     scheduleDockLayoutUpdate();
-    scrollContainer.addEventListener('scroll', scheduleDockLayoutUpdate, { passive: true });
+    scrollContainer.addEventListener('scroll', handleScroll, { passive: true });
     window.addEventListener('resize', scheduleDockLayoutUpdate);
     const resizeObserver = new ResizeObserver(scheduleDockLayoutUpdate);
     resizeObserver.observe(scrollContainer);
     resizeObserver.observe(tree);
+    const observedTaskRow = tree.querySelector<HTMLElement>('[data-current-agent-task="true"]');
+    if (observedTaskRow) resizeObserver.observe(observedTaskRow);
 
     return () => {
-      scrollContainer.removeEventListener('scroll', scheduleDockLayoutUpdate);
+      scrollContainer.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', scheduleDockLayoutUpdate);
       resizeObserver.disconnect();
       if (animationFrame !== null) {
         window.cancelAnimationFrame(animationFrame);
       }
     };
-  }, [agentNodes, isBatchMode, scrollContainerRef, selectedTaskId]);
+  }, [agentNodes, isBatchMode, scrollContainerRef, selectedTaskId, selectedTaskAgent?.isExpanded, selectedTaskSection, selectedTaskSectionExpanded]);
 
   const handleReorderAgents = useCallback(async (
     activeId: string,
@@ -544,7 +614,8 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       ref={treeRef}
       className="agent-sidebar-tree w-full min-w-0 pb-3"
       data-has-pinned={hasPinnedAgents}
-      data-current-task-dock-position={currentTaskDockLayout?.position}
+      data-current-task-dock-position={dockLayout?.position}
+      data-current-task-dock-section={reserveSectionDockSpace ? selectedTaskSection : undefined}
       role="tree"
       aria-label={i18nService.t('myAgentSidebarTitle')}
     >
@@ -561,7 +632,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
               <SidebarExpandIcon isExpanded={isPinnedSectionExpanded} />
             </button>
           </div>
-          <div className="mb-2">
+          <div className="agent-sidebar-pinned mb-2">
             {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
           </div>
         </div>
@@ -601,34 +672,35 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         </div>
       ) : null)}
 
-      {selectedTask && currentTaskDockLayout && createPortal(
+      {selectedTask && dockLayout && createPortal(
         <div
           className="fixed z-40"
           style={{
-            left: currentTaskDockLayout.left,
-            top: currentTaskDockLayout.top,
-            width: currentTaskDockLayout.width,
-            backgroundColor: currentTaskDockLayout.backgroundColor,
+            left: dockLayout.left,
+            top: dockLayout.top,
+            width: dockLayout.width,
+            background: dockLayout.background,
+            paddingTop: dockLayout.paddingTop,
+            paddingBottom: dockLayout.paddingBottom,
           }}
-          data-current-task-dock-position={currentTaskDockLayout.position}
+          onWheel={(event) => {
+            const scrollContainer = scrollContainerRef.current;
+            if (!scrollContainer) return;
+            const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+              : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? scrollContainer.clientHeight : 1;
+            scrollContainer.scrollTop += event.deltaY * unit;
+          }}
+          data-current-task-dock-position={dockLayout.position}
+          data-current-task-dock-section={selectedTaskSection}
+          data-current-task-dock-agent={selectedTask.agentId}
         >
-          {currentTaskDockLayout.showPinnedHeader && (
-            <div
-              className="agent-sidebar-row-box sidebar-section-heading flex h-[26px] items-center rounded-lg bg-[var(--sidebar-background)]"
-              data-current-task-dock-pinned-header="true"
-            >
-              <span className="truncate pl-2.5 text-[12px] font-[400] leading-[18px] text-[#797979]">
-                {i18nService.t('myAgentSidebarPinned')}
-              </span>
-            </div>
-          )}
-          <div className={currentTaskDockLayout.showPinnedHeader ? 'mt-1' : undefined}>
+          <div>
             <AgentTaskRow
               task={selectedTask}
               isBatchMode={false}
               isSelected={false}
               isDocked
-              onSelect={() => void handleSelectTask(selectedTask)}
+              onSelect={handleRevealDockedTask}
               onDelete={() => handleDeleteTask(selectedTask)}
               onShare={() => handleShareTask(selectedTask)}
               onTogglePin={(pinned) => handleToggleTaskPin(selectedTask, pinned)}

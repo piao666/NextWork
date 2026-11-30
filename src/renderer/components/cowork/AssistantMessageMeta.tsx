@@ -20,6 +20,7 @@ import {
   getMessageModelLabel,
   MEDIA_TOKEN_DISPLAY_RE,
   messageMetaClassName,
+  stripCanvasEmbedMarkers,
 } from './messageDisplayUtils';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 
@@ -35,8 +36,9 @@ export const getAssistantMessageCopyContent = (
   // 旧版引擎写进正文的内部图片占位行，界面上不显示，复制出来也不该带。
   const proposedPlan = parseProposedPlanBlock(stripInternalMediaOmissionLines(rawContent));
   // 与 AssistantMessageItem 同一条剥离:界面上没那条装饰横线,复制出来也不该有。
+  // `[embed ...]` 在界面上渲染成卡片，复制时只要文字，不带卡片标记原文。
   const displayContent = stripTrailingDecorativeRules(
-    proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, ''),
+    stripCanvasEmbedMarkers(proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '')),
   ).trimEnd();
   return [
     displayContent,
@@ -147,6 +149,14 @@ const AssistantMessageMeta: React.FC<{
         <span className="inline-flex items-center gap-1">
           <MessageModelIcon modelRef={modelIconRef} modelLabel={modelLabel} />
           <span>{modelLabel}</span>
+        </span>
+      )}
+      {/* 2026-11-25（会话 7d755520 报障）：流式被应用重启打断的消息由
+          interruptedStreamReconcile 收口成终态后带此标记。半截正文 + 正常
+          模型名/时间看起来像「模型只回了半句」，这行小灰字把真相说清楚。 */}
+      {turnMetadata?.interruptedByRestart === true && (
+        <span className="inline-flex items-center gap-1">
+          <span>{i18nService.t('coworkStreamInterruptedByRestart')}</span>
         </span>
       )}
       {showTimestamp && <span>{formatMessageDateTime(message.timestamp)}</span>}

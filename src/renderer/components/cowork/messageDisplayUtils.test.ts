@@ -1,6 +1,7 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { CoworkActivityStage } from '../../../shared/cowork/constants';
+import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   type ActivityChunkEntry,
@@ -15,21 +16,26 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityRepeatKey,
-  getCanvasWidgetAliases,
   getActivityStepDisplay,
+  getCanvasWidgetAliases,
+  getMessageModelLabel,
   getShellCommandDescription,
   getStreamingActivityStatusText,
   getToolActivityDetail,
   getToolActivityText,
   getToolDisplayName,
+  type ToolGroupItem,
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
-  getTurnAnswerStartIndex,
   getToolStepDisplay,
+  getTurnAnswerStartIndex,
+  hidePartialTrailingCanvasEmbed,
   isActivityConsolidatedItem,
   isCronThinkingRestatementSegment,
+  isDuplicateGeneratedVideoAssistantMessage,
   isHiddenTurnItem,
+  isMediaStatusPoll,
   isScheduledTaskTurn,
   isSupersededAssistantMessage,
   parseCanvasWidgetPayload,
@@ -503,6 +509,18 @@ test('tool display names brand the skin workflow tools', () => {
   expect(getToolDisplayName('lobsterai_image_generate')).toBe('图片生成');
 });
 
+test('tool display names hide built-in lobster MCP server names', () => {
+  expect(getToolDisplayName('lobster-excel__excel_read')).toBe('读取表格');
+  expect(getToolDisplayName('lobster-excel__excel_edit')).toBe('编辑表格');
+  expect(getToolDisplayName('mcp:lobster-excel:lobster-excel__excel_read')).toBe('读取表格');
+  expect(getToolDisplayName('lobster-word__word_read')).toBe('读取文档');
+  expect(getToolDisplayName('lobster-ppt__ppt_edit')).toBe('编辑演示文稿');
+  expect(getToolDisplayName('lobster-browser-credentials__login_with_saved_credential'))
+    .toBe('login_with_saved_credential');
+  expect(getToolActivityText('lobster-excel__excel_read', { path: '/tmp/图标.xlsx' }, 'running'))
+    .not.toMatch(/lobster/i);
+});
+
 test('tool input summary brands skin management actions', () => {
   expect(getToolInputSummary('lobsterai_skin_manage', { action: 'create_draft' }))
     .toBe('创建外观草稿');
@@ -571,6 +589,136 @@ test('media display model keeps the latest model when a turn generates more than
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'qwen-image-2.0' }),
     createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
   ])).toBe('wan2.7-image-pro');
+});
+
+// ── 媒体生成工具的品牌全集与 action 语义（2026-11-26 测试机报障） ───────────
+// 现场（诊断包 48a798e4）：nextclaw_video_generate 的 generate + status 两次调用
+// 同显「已完成 视频生成」被相邻重复行合并挂 ×2，用户读成「视频生成了两次」
+// （实际只生成一次，status 是查任务状态的轮询调用）。三处根因一起修：
+// 轮询白名单只认 lobsterai 旧名、步骤行文案不分 action、重复键只看文案。
+
+const createMediaStep = (
+  index: number,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): ActivityChunkEntry & { group: ToolGroupItem } => ({
+  index,
+  group: {
+    type: 'tool_group' as const,
+    toolUse: {
+      id: `media-${index}-use`,
+      type: 'tool_use' as const,
+      content: '',
+      timestamp: index * 2,
+      metadata: { toolName, toolInput },
+    },
+    toolResult: {
+      id: `media-${index}-result`,
+      type: 'tool_result' as const,
+      content: 'ok',
+      timestamp: index * 2 + 1,
+      metadata: {},
+    },
+  },
+  item: {
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id: `media-${index}-use`,
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: index * 2,
+        metadata: { toolName, toolInput },
+      },
+      toolResult: {
+        id: `media-${index}-result`,
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: index * 2 + 1,
+        metadata: {},
+      },
+    },
+  },
+});
+
+test('media steps read by action, not one blanket label per tool', () => {
+  // generate 仍走显示名（「已完成 视频生成」），status/list/cancel 各自语义化。
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'generate', model: 'doubao-seedance-2-0-260128' },
+    'completed',
+  )).toBe('已完成 视频生成');
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'status', taskId: 'task_x71yp13Levkmy3k' },
+    'completed',
+  )).toBe('视频生成状态查询完成');
+  expect(getToolActivityText(
+    'lobsterai_image_generate',
+    { action: 'status', taskId: 'task_img' },
+    'running',
+  )).toBe('正在查询图片生成状态');
+  expect(getToolActivityText(
+    'nextwork_video_generate',
+    { action: 'list' },
+    'completed',
+  )).toBe('可用模型列表查询完成');
+  expect(getToolActivityText(
+    'nextclaw_video_generate',
+    { action: 'cancel', taskId: 'task_x71' },
+    'failed',
+  )).toBe('取消生成任务失败');
+});
+
+test('media generate and status steps never fold into a ×N row', () => {
+  // 报障现场复现数据：generate 之后紧跟 status 轮询（引擎契约恰好一次）。
+  const units = buildActivityRenderUnits([
+    createMediaStep(0, 'nextclaw_video_generate', {
+      action: 'generate',
+      model: 'doubao-seedance-2-0-260128',
+      durationSeconds: 4,
+    }),
+    createMediaStep(1, 'nextclaw_video_generate', {
+      action: 'status',
+      taskId: 'task_x71yp13Levkmy3kCGWiNDbfV3C2k8XKX',
+    }),
+  ]);
+
+  expect(units).toHaveLength(2);
+  expect(units.every((unit) => unit.repeated.length === 0)).toBe(true);
+});
+
+test('isMediaStatusPoll recognizes every brand tool name, not just lobsterai', () => {
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'status',
+    taskId: 'task_x71yp13Levkmy3k',
+  }).group)).toBe(true);
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextwork_image_generate', {
+    action: 'status',
+    taskId: 'task_img',
+  }).group)).toBe(true);
+  expect(isMediaStatusPoll(createMediaStep(0, 'lobsterai_image_generate', {
+    action: 'status',
+    taskId: 'task_img_legacy',
+  }).group)).toBe(true);
+  // 非 status action、非媒体工具名、缺 taskId 都不算轮询。
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'generate',
+  }).group)).toBe(false);
+  expect(isMediaStatusPoll(createMediaStep(0, 'web_search', {
+    action: 'status',
+    taskId: 'x',
+  }).group)).toBe(false);
+  expect(isMediaStatusPoll(createMediaStep(0, 'nextclaw_video_generate', {
+    action: 'status',
+  }).group)).toBe(false);
+});
+
+test('tool_describe reads as a schema-load step, not an internal tool name', () => {
+  expect(getToolDisplayName('tool_describe')).toBe('加载工具参数');
+  expect(getToolActivityText('tool_describe', { id: 'nextclaw_video_generate' }, 'completed'))
+    .toBe('已完成 加载工具参数');
 });
 
 // ── 活动组内的重复步骤聚合 ──────────────────────────────────────────────────
@@ -1405,10 +1553,81 @@ test('splitAssistantContentByCanvasEmbeds: ignores unsafe urls and non-assistant
   )).toHaveLength(1);
 });
 
+// 2026-11-27 诊断包 a61e84ae：qwen3.6-plus 丢了 embed 外壳，正文只写了裸 `[cv_…]`，id 原文露在界面上。
+const BARE_REF_ID = 'cv_a6c6d42c09e6465cbadbdc25ab8d9ce6';
+
+test('splitAssistantContentByCanvasEmbeds: renders a bare `[cv_…]` ref as a card', () => {
+  const content = `以下是四个一线城市1-6月的销量对比：\n\n[${BARE_REF_ID}]\n\n从数据可以看出：\n- **深圳4月**以19万件领跑`;
+  const segments = splitAssistantContentByCanvasEmbeds(content);
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text']);
+  const card = segments[1];
+  if (card.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(card.payload.viewId).toBe(BARE_REF_ID);
+  expect(card.payload.url).toBe(`/__openclaw__/canvas/documents/${BARE_REF_ID}/index.html`);
+  expect(segments.some(segment => segment.kind === 'text' && segment.text.includes('cv_'))).toBe(false);
+  expect(stripCanvasEmbedMarkers(content)).not.toContain('cv_');
+});
+
+test('splitAssistantContentByCanvasEmbeds: leaves non-id brackets, markdown links, code and fences alone', () => {
+  for (const content of [
+    '编造的 [cv_placeholder] 不是卡片',
+    `[${BARE_REF_ID}](https://example.com) 是链接`,
+    `[${BARE_REF_ID}]: https://example.com`,
+    `行内代码 \`[${BARE_REF_ID}]\``,
+    `示例：\n\`\`\`\n[${BARE_REF_ID}]\n\`\`\``,
+  ]) {
+    expect(splitAssistantContentByCanvasEmbeds(content)).toEqual([{ kind: 'text', text: content }]);
+  }
+});
+
+test('splitAssistantContentByCanvasEmbeds: a regular embed and a bare ref in one message both render', () => {
+  const other = 'cv_f59bc25069bc4c96a4e92956fdadb9a6';
+  const segments = splitAssistantContentByCanvasEmbeds(
+    `第一节\n\n[embed ref="${other}" title="图一" /]\n\n第二节\n\n[${BARE_REF_ID}]`,
+  );
+  expect(segments.map(segment => segment.kind)).toEqual(['text', 'canvas', 'text', 'canvas']);
+  const ids = segments.flatMap(segment => (segment.kind === 'canvas' ? [segment.payload.viewId] : []));
+  expect(ids).toEqual([other, BARE_REF_ID]);
+});
+
 test('stripCanvasEmbedMarkers: removes the shortcode and collapses leftover blank lines', () => {
   const content = '第一段\n\n[embed ref="cv_1" /]\n\n第二段';
   expect(stripCanvasEmbedMarkers(content)).toBe('第一段\n\n第二段');
   expect(stripCanvasEmbedMarkers('没有标记的正文')).toBe('没有标记的正文');
+});
+
+// 2026-11-25：引用的卡片流式中也渲染后，正文尾巴上没写完的 `[embed …` 先不露原文。
+describe('hidePartialTrailingCanvasEmbed', () => {
+  test('cuts an unfinished trailing marker, keeps text before it', () => {
+    expect(hidePartialTrailingCanvasEmbed('说明一\n\n[embed ref="cv_0a1')).toBe('说明一');
+    expect(hidePartialTrailingCanvasEmbed('说明一 [embed ref="cv_0a1" title="登录流程图" height="5')).toBe('说明一');
+  });
+
+  test('cuts shorter prefixes of the marker at the very end', () => {
+    for (const tail of ['[', '[e', '[emb', '[embed', '[EMBED', '[c', '[cv', '[cv_', '[cv_a6c6d42c']) {
+      expect(hidePartialTrailingCanvasEmbed(`说明一\n\n${tail}`)).toBe('说明一');
+    }
+    const finished = `说明一\n\n[${BARE_REF_ID}]`;
+    expect(hidePartialTrailingCanvasEmbed(finished)).toBe(finished);
+  });
+
+  test('keeps completed markers (all endings) untouched', () => {
+    for (const marker of ['[embed ref="cv_1" /]', '[embed ref="cv_1" />', '[embed ref="cv_1" /"]']) {
+      const content = `说明一\n\n${marker}`;
+      expect(hidePartialTrailingCanvasEmbed(content)).toBe(content);
+    }
+    const twoMarkers = '[embed ref="cv_1" /]\n\n说明\n\n[embed ref="cv_2';
+    expect(hidePartialTrailingCanvasEmbed(twoMarkers)).toBe('[embed ref="cv_1" /]\n\n说明');
+  });
+
+  test('does not touch ordinary brackets, markers followed by more lines, or fenced examples', () => {
+    expect(hidePartialTrailingCanvasEmbed('数组 [1, 2]')).toBe('数组 [1, 2]');
+    expect(hidePartialTrailingCanvasEmbed('参见 [链接')).toBe('参见 [链接');
+    const brokenThenText = '[embed ref="cv_1"\n后面还有正文';
+    expect(hidePartialTrailingCanvasEmbed(brokenThenText)).toBe(brokenThenText);
+    const fenced = '示例：\n```\n[embed ref="cv_1';
+    expect(hidePartialTrailingCanvasEmbed(fenced)).toBe(fenced);
+  });
 });
 
 test('resolveCanvasEmbedPayload: maps a name-based ref to the real show_widget card', () => {
@@ -1438,9 +1657,55 @@ test('resolveCanvasEmbedPayload: drops unknown non-id refs instead of rendering 
   if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
   expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
   // 真实文档 id 即使本轮没有对应工具结果（例如引用历史图）也照常渲染。
-  const [idSegment] = splitAssistantContentByCanvasEmbeds('[embed ref="cv_abc123" /]');
+  const realId = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
+  const [idSegment] = splitAssistantContentByCanvasEmbeds(`[embed ref="${realId}" /]`);
   if (idSegment.kind !== 'canvas') throw new Error('expected canvas segment');
-  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe('cv_abc123');
+  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe(realId);
+});
+
+// 2026-11-25（会话 5971c6c1「缅甸呢」）：本轮没调 show_widget，正文写了
+// `[embed ref="cv_placeholder" …]`。只看 `cv_` 前缀会把它当真实文档 → 404 卡片。
+test('resolveCanvasEmbedPayload: drops fabricated cv_-prefixed refs that are not real document ids', () => {
+  for (const ref of ['cv_placeholder', 'cv_abc123', 'cv_new_fix_2026']) {
+    const [segment] = splitAssistantContentByCanvasEmbeds(`[embed ref="${ref}" title="缅甸分区最佳出行月份" height="340" /]`);
+    if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+    expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
+  }
+});
+
+// 2026-11-27（诊断包 050614b3）：模型把 `cv_00beba53ce064b52aae…` 抄成 `cv_00beba53ce064b52eaa…`。
+// 错 id 形态合法，原先被当「引用历史图」放行 → Canvas document HTTP 404 空白卡片。
+test('resolveCanvasEmbedPayload: maps a mistyped view.id back to this turn\'s card', () => {
+  const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+  const otherId = 'cv_a229caa730a648bf9ca63e1ed0f2cd53';
+  const sources = [
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${otherId}/index.html`, viewId: otherId, title: '一年中什么时候买最便宜' },
+      aliases: ['promo-price-timeline', '一年中什么时候买最便宜'],
+    },
+    {
+      payload: { url: `/__openclaw__/canvas/documents/${realId}/index.html`, viewId: realId, title: '下单前四步自查' },
+      aliases: ['order-checklist-flow', '下单前四步自查'],
+    },
+  ];
+  const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+  // 带标题（现场原文）与不带标题都要映射回去。
+  for (const marker of [
+    `[embed ref="${typoId}" title="下单前四步自查" height="300" />`,
+    `[embed ref="${typoId}" height="300" /]`,
+  ]) {
+    const [segment] = splitAssistantContentByCanvasEmbeds(marker);
+    if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+    const resolved = resolveCanvasEmbedPayload(segment.payload, sources);
+    expect(resolved?.viewId).toBe(realId);
+    expect(resolved?.url).toBe(`/__openclaw__/canvas/documents/${realId}/index.html`);
+    expect(resolved?.preferredHeight).toBe(300);
+  }
+  // 与本轮卡片都差很远的真实 id 仍按「引用历史图」放行，不会被误映射。
+  const historyId = 'cv_e940905e6906474081e73a9a68591aa4';
+  const [history] = splitAssistantContentByCanvasEmbeds(`[embed ref="${historyId}" /]`);
+  if (history.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(history.payload, sources)?.viewId).toBe(historyId);
 });
 
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，
@@ -1466,4 +1731,94 @@ test('bracket stripping never rewrites a real filename', () => {
   // 包裹用的引号才是噪声。
   expect(getToolActivityText('exec', { command: 'cat "报告.pdf"' }, 'completed'))
     .toBe('查看 报告.pdf');
+});
+
+// ── 2026-11-25 报障（你好-3c7bcb2d）「视频生成轮底部没模型名」回归 ──────────────
+// 引擎 system-prompt 契约要求模型最终回复自带 MEDIA: 行 + markdown 文件链接，
+// 与「引擎补的重复播报行」同貌。旧判据把整条真实最终回复吞掉（正文+meta 行
+// 全没）。豁免口径：剥掉播报壳（MEDIA token / 文件链接 / 裸路径 / 播报短语）
+// 后还有实质文字的不吞；只剩空壳的照旧吞。
+const createVideoArtifact = (id: string, filePath: string): Artifact => ({
+  id,
+  messageId: `${id}-msg`,
+  sessionId: 'session-video-test',
+  type: 'video',
+  title: 'generated video',
+  content: '',
+  filePath,
+  createdAt: 1,
+});
+
+const createAssistantVideoReply = (id: string, content: string): CoworkMessage => ({
+  id,
+  type: 'assistant',
+  content,
+  timestamp: 1,
+  metadata: { model: 'deepseek-v4.1-flash-1017' },
+});
+
+const VIDEO_REPLY_ARTIFACT = createVideoArtifact(
+  'art-video-1',
+  '/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+);
+
+test('real final video reply with MEDIA token and file link is not swallowed', () => {
+  // 报障原样复刻：模型总结 + MEDIA 行 + 文件链接，全都要展示（含 meta 行模型名）。
+  const message = createAssistantVideoReply('msg-final', [
+    '视频已经生成好了，画面是竖屏 9:16、时长 8 秒、带同步人声：',
+    '',
+    '- 场景：阳光充足的温暖房间，一位扎双马尾、穿浅粉色连衣裙的中国小女孩对着镜头甜笑唱歌',
+    '- 歌词：「我爱你，爱着你，就像老鼠爱大米」',
+    '',
+    'MEDIA:/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+    '',
+    '[generated-video-20261125-100943-1.mp4](file:///Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4)',
+    '',
+    '如果需要调整，比如换成横屏、加长到 12 秒，告诉我方向。',
+  ].join('\n'));
+  expect(isDuplicateGeneratedVideoAssistantMessage(message, [VIDEO_REPLY_ARTIFACT])).toBe(false);
+});
+
+test('pure video announcement shell is still swallowed', () => {
+  // 引擎/工具补的重复播报行：只有播报短语 + 文件链接，剥完是空壳，照旧吞。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-announce',
+      '视频已生成：\n[generated-video-20261125-100943-1.mp4](file:///Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4)',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(true);
+
+  // 只有 MEDIA token 行的空壳同样吞。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-media-token-only',
+      'MEDIA:/Users/limengke/NextWork/project/generated-video-20261125-100943-1.mp4',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(true);
+});
+
+test('video reply not referencing the artifact path is never swallowed', () => {
+  // 正文提的是别的视频路径，与本轮 artifact 无关，判据前置就返回 false。
+  expect(isDuplicateGeneratedVideoAssistantMessage(
+    createAssistantVideoReply(
+      'msg-other-path',
+      '视频已生成 [other.mp4](file:///Users/limengke/other.mp4)',
+    ),
+    [VIDEO_REPLY_ARTIFACT],
+  )).toBe(false);
+});
+
+// 2026-11-25 线上 1.1.43：「周报草稿」定时任务的后台结果落进会话，消息底部
+// 模型名位置显示字面量「automation-result」——不在模型列表里，是引擎记账标记。
+// 入口（openclawHistory.extractGatewayHistoryEntry）拦的是新回灌的行；已经落库的
+// 旧脏值不会再走回灌，只有展示层能兜住，所以这里直测 getMessageModelLabel。
+test('never renders the automation-result background completion marker as a model name', () => {
+  expect(getMessageModelLabel({ model: 'automation-result' })).toBeNull();
+  // 前两代记账标记同样不许漏。
+  expect(getMessageModelLabel({ model: 'delivery-mirror' })).toBeNull();
+  expect(getMessageModelLabel({ model: 'gateway-injected' })).toBeNull();
+  // 真实模型名照常显示（provider 前缀只留末段）。
+  expect(getMessageModelLabel({ model: 'lobsterai-server/qwen3.6-plus' })).toBe('qwen3.6-plus');
 });

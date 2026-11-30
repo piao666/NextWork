@@ -79,6 +79,13 @@ export class SubagentTracker {
   private readonly subagentSessionKeys = new Map<string, string>();
   /** Maps toolCallId → collected conversation messages (CoworkMessage format) */
   private readonly subagentMessages = new Map<string, SubagentCoworkMessage[]>();
+
+  /**
+   * 缓存来源标记：值为 true 的 run，其 subagentMessages 来自 fetchSubagentHistory
+   * 的网关历史快照（可能拉在 run 进行中、缺终稿），终态时不得整批钉进库
+   * （2026-11-24 会话 28dac134：子代理卡片永远看不到终稿的真因）。
+   */
+  private readonly historySnapshotCacheRunIds = new Set<string>();
   /** Maps toolCallId → agentId for correlating spawn start → result */
   private readonly subagentToolCallIdToAgentId = new Map<string, string>();
   /** Maps toolCallId → lifecycle status */
@@ -472,6 +479,7 @@ export class SubagentTracker {
     if (!parentSessionId) {
       this.subagentSessionKeys.clear();
       this.subagentMessages.clear();
+      this.historySnapshotCacheRunIds.clear();
       this.subagentStatus.clear();
       this.subagentToolCallIdToAgentId.clear();
       this.agentIdToToolCallIds.clear();
@@ -618,6 +626,34 @@ export class SubagentTracker {
   }
 
   /**
+   * Returns every parent session that still owns an active subagent run.
+   * This powers list-level activity indicators without issuing one IPC request
+   * per visible parent session.
+   */
+  listRunningSubagentParentSessionIds(): string[] {
+    const parentSessionIds = new Set<string>();
+    let shouldReconcile = false;
+
+    for (const run of this.store.listSubagentRunsByStatuses(['running'])) {
+      const memoryStatus = this.subagentStatus.get(run.id);
+      if (!memoryStatus && !this.pendingSpawnInfo.has(run.id)) {
+        const endedAt = this.resolveStaleEndedAt(run.id);
+        this.store.updateSubagentRunStatus(run.id, 'error', endedAt);
+        shouldReconcile = true;
+        continue;
+      }
+      if ((memoryStatus ?? run.status) === 'running' && run.parentSessionId.trim()) {
+        parentSessionIds.add(run.parentSessionId);
+      }
+    }
+
+    if (shouldReconcile) {
+      void this.reconcileRunningRunsWithEngine();
+    }
+    return Array.from(parentSessionIds);
+  }
+
+  /**
    * Fetch conversation history for a subagent session.
    * Tries local cache first, then falls back to gateway RPC.
    * Note: runId parameter is the unique run identifier (toolCallId stored as DB id).
@@ -669,6 +705,42 @@ export class SubagentTracker {
     const isAccepted = parsed?.status === 'accepted' && Boolean(childSessionKey);
     const isError = !isAccepted;
     const status: SubagentChildSessionCandidateParams['status'] = isError ? 'error' : 'running';
+
+    // 2026-11-26 三个测试方诊断包（c18c59af/a061a295/f56b5b95）：模型首次
+    // sessions_spawn 会把会话工作目录填进 cwd，被引擎 agent workspace 白名单拒
+    // （status=forbidden，子会话从未创建）；模型随即省略 cwd 重试同名 spawn 即
+    // 成功。这条 0s 假失败行（session_key 为空）留在面板上就是「子 agent 一执行
+    // 第一次就报错」的观感来源——子代理没启动，谈不上执行失败。窄判据只匹配
+    // 该 cwd 越界文案：撤掉占位行、不入 error 终态；模型重试的新 toolCallId 会
+    // 插新占位行。主会话 tool_result 仍完整显示 forbidden 原因，无信息损失。
+    // 其它 forbidden（如缺 agentId）不走此分支，保持原 error 语义。
+    //
+    // 2026-11-26 17:07 本地复现（会话 df1ef63b）同族第二洞：模型把中文请求原样
+    // 填进 taskName，被引擎格式校验拒（status=error，文案 Invalid taskName …
+    // [a-z][a-z0-9_-]*），自纠成英文标识符重试即成功。与 cwd 越界同为「spawn
+    // 参数被拒 + 子会话从未创建 + 模型自纠」，一并纳入撤行。
+    const spawnRejectError = typeof parsed?.error === 'string' ? parsed.error : '';
+    const isRejectedSpawnCall = !isAccepted
+      && (
+        spawnRejectError.includes('outside configured agent workspaces')
+        || spawnRejectError.startsWith('Invalid taskName')
+      );
+    if (isRejectedSpawnCall) {
+      console.log(
+        '[SubagentTracker] spawn call rejected before child start; dropping placeholder row (model retries with fixed args):',
+        toolCallId,
+        spawnRejectError.slice(0, 120),
+      );
+      this.deletedSubagentRunIds.add(toolCallId);
+      this.clearSubagentMemory(toolCallId);
+      this.messageStore?.deleteByRunIds([toolCallId]);
+      try {
+        this.store.deleteSubagentRun(toolCallId);
+      } catch (error) {
+        console.warn('[SubagentTracker] failed to drop rejected-spawn placeholder row:', toolCallId, error);
+      }
+      return;
+    }
 
     // Store session key in memory
     const hadSessionKey = this.subagentSessionKeys.has(toolCallId);
@@ -777,6 +849,7 @@ export class SubagentTracker {
     const agentId = this.subagentToolCallIdToAgentId.get(runId);
     this.subagentSessionKeys.delete(runId);
     this.subagentMessages.delete(runId);
+    this.historySnapshotCacheRunIds.delete(runId);
     this.subagentStatus.delete(runId);
     this.subagentToolCallIdToAgentId.delete(runId);
     this.pendingSpawnInfo.delete(runId);
@@ -1021,6 +1094,7 @@ export class SubagentTracker {
 
       // Cache locally
       this.subagentMessages.set(runId, messages);
+      this.historySnapshotCacheRunIds.add(runId);
 
       // Only persist to database if the subagent is confirmed done/error.
       // If still running, the history may be incomplete — persist later when
@@ -1102,16 +1176,27 @@ export class SubagentTracker {
    * We do NOT persist the cached messages here because they may have been fetched
    * while the subagent was still running (incomplete). Persistence will happen
    * on the next getSubTaskHistory call which will see status=done and persist.
+   *
+   * 2026-11-24 会话 28dac134（子代理卡片永远看不到终稿）：终态确认时缓存常是
+   * 运行中途拉取的半截历史快照（本例 10:59:07 拉的 20 条，子代理终稿 10:59:29
+   * 才产出）。旧实现违背上面 docstring，把快照当场持久化并 markMessagesPersisted
+   * —— 此后 getSubTaskHistory 的缓存与 DB 两条腿都只回这批旧数据，终稿永远进
+   * 不了卡片。现按 docstring 原意：快照缓存只清不落库；活事件收集的缓存（引擎
+   * 历史里没有的行，如客户端自产的错误消息）维持落库语义。
    */
   private tryPersistCachedMessages(runId: string): void {
-    const currentStatus = this.subagentStatus.get(runId) || this.store.getRunStatus(runId);
     const cachedMessages = this.subagentMessages.get(runId);
-    if (cachedMessages && cachedMessages.length > 0 && (currentStatus === 'done' || currentStatus === 'error')) {
-      this.persistMessages(runId, cachedMessages);
-      return;
+    const isHistorySnapshot = this.historySnapshotCacheRunIds.has(runId);
+    if (cachedMessages && cachedMessages.length > 0 && !isHistorySnapshot) {
+      const currentStatus = this.subagentStatus.get(runId) || this.store.getRunStatus(runId);
+      if (currentStatus === 'done' || currentStatus === 'error') {
+        this.persistMessages(runId, cachedMessages);
+        return;
+      }
     }
 
     // Clear potentially stale/incomplete cached messages
     this.subagentMessages.delete(runId);
+    this.historySnapshotCacheRunIds.delete(runId);
   }
 }

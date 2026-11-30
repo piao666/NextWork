@@ -27,6 +27,7 @@ import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
 import { OfficeEditorSession, type OfficeSessionContext } from '../core/officeEditorSession';
 import { prepareOfficeFonts } from '../core/officeFonts';
 import { type CellRange, parseRangeReference, rangeReference } from './sheetAddress';
+import { installCellEditorPointerRefocus } from './sheetCellEditor';
 import { installPlainTypedCells } from './sheetCellInput';
 import { chartHost, readChartData, registerChartHost, SHEET_CHART_COMPONENT } from './sheetChartHost';
 import {
@@ -44,6 +45,7 @@ import {
 import { StructureRefusal } from './sheetStructureSupport';
 import { StructureTracker, UNSUPPORTED_IMAGE_EDIT } from './sheetStructureTracker';
 import { type DrawnTable, tableCellStyle, underCellStyle } from './sheetTableStyles';
+import { cancelSheetTabDrag } from './sheetTabLifecycle';
 import { registerWorkbookTables, type SheetLanguage, toUniverLocale } from './sheetUniverEngine';
 import { createSheetFormulaWorker, createSheetUniver } from './sheetUniverUi';
 import { installValidationPrompts } from './sheetValidationPrompt';
@@ -264,12 +266,17 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
   /** The workbook's theme color palette (Excel's "Theme Colors"), for the font and fill colors. */
   get themeColors(): string[][] { return this.imported?.themeColors ?? []; }
 
+  protected shown(): () => void {
+    return () => cancelSheetTabDrag(this.host);
+  }
+
   protected disposeEditor(): void {
     this.disposeInstance();
   }
 
   /** Tears the Univer instance and its workers down, before a reload or with the session. */
   private disposeInstance(): void {
+    cancelSheetTabDrag(this.host);
     for (const disposable of this.instanceDisposers.splice(0)) disposable.dispose();
     this.exporter?.dispose();
     this.exporter = undefined;
@@ -382,6 +389,7 @@ export class SheetEditorSession extends OfficeEditorSession<SheetPackageInfo> {
       installValidationPrompts(univer, workbook, { alertTitle: i18nService.t('sheetDataValidation') }),
       installExcelShortcuts(univer, api, { language }),
       installPlainTypedCells(univer),
+      installCellEditorPointerRefocus(univer, this.host),
       installAddToChat(univer, workbook, {
         label: i18nService.t('coworkSelectedTextAddToChat'),
         labels: { empty: i18nService.t('sheetChatEmptyCells'), moreRows: i18nService.t('sheetChatMoreRows') },
@@ -958,5 +966,7 @@ const registry = createOfficeEditorRegistry<SheetPackageInfo, SheetEditorSession
 });
 
 export const acquireSheetEditor = registry.acquire;
+/** Persist pending edits before another subsystem reads the file from disk. */
+export const flushOpenSheetEditor = registry.flush;
 /** Route refreshes through the live session instead of replacing its Redux artifact bytes. */
 export const refreshOpenSheetEditor = registry.refresh;

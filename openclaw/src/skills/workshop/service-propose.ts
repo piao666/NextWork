@@ -100,10 +100,16 @@ export async function proposeCreateSkill(
   }
 
   const now = new Date().toISOString();
+  // 1125（版本口径接线）：record.proposedVersion 与草稿 frontmatter 的 version 必须同源。
+  // 此前 propose 路径不传 version，frontmatter 永远落 renderProposalMarkdown 的默认 "v1"，
+  // 而卡片外显的 record.proposedVersion 可以是 v2 —— 同一条提案两个版本号（现场：
+  // local-video-analysis 外面 V2.0、内容 v1）。revise 路径（service.ts）早已传
+  // nextVersion，这里照抄同一口径。create 首版固定 "v1"，与 record 一致。
   const prepared = prepareSkillProposalDraft({
     name: target.skillKey,
     description,
     content: input.content,
+    version: "v1",
     date: now,
     maxSkillBytes: config.maxSkillBytes,
     supportFiles: input.supportFiles,
@@ -252,12 +258,26 @@ export async function proposeUpdateSkill(
   }
   const description = resolveUpdateProposalDescription(input.description, targetSkill.description);
 
+  // 【2026-10-31】版本号接着该技能的既有历史往下排，不再固定 v1。
+  // 真机现场：pptx 的 5 条 pending 全是 v1/v2 交错，卡片上完全看不出先后。
+  const latestVersion = readLatestProposalVersionForTarget({
+    workspaceDir: input.workspaceDir,
+    skillFile: targetSkill.filePath,
+    ...(input.env ? { store: { env: input.env } } : {}),
+  });
+  // 1125（版本口径接线）：算出来的 proposedVersion 先于 draft 渲染 —— frontmatter 的
+  // version 与 record.proposedVersion 用同一个值（此前 frontmatter 落默认 "v1"，
+  // 卡片外显却可能是 v2，同一条提案两个版本号。现场：local-video-analysis
+  // 外面 V2.0、内容 v1）。revise 路径（service.ts）早已同款接线。
+  const proposedVersion = latestVersion ? nextProposalVersion(latestVersion) : "v1";
+
   const now = new Date().toISOString();
   const prepared = prepareSkillProposalDraft({
     name: targetSkill.skillKey,
     description,
     content: draftContent,
     fallbackFrontmatterContent: currentContent,
+    version: proposedVersion,
     date: now,
     maxSkillBytes: config.maxSkillBytes,
     supportFiles: input.supportFiles,
@@ -281,13 +301,6 @@ export async function proposeUpdateSkill(
     agentId: input.origin?.agentId ?? input.agentId,
   });
   const originRunProvenance = mergeProposalOriginRunProvenance(undefined, origin);
-  // 【2026-10-31】版本号接着该技能的既有历史往下排，不再固定 v1。
-  // 真机现场：pptx 的 5 条 pending 全是 v1/v2 交错，卡片上完全看不出先后。
-  const latestVersion = readLatestProposalVersionForTarget({
-    workspaceDir: input.workspaceDir,
-    skillFile: targetSkill.filePath,
-    ...(input.env ? { store: { env: input.env } } : {}),
-  });
   const record: SkillProposalRecord = {
     schema: SKILL_WORKSHOP_SCHEMA,
     id,
@@ -301,7 +314,7 @@ export async function proposeUpdateSkill(
     ...(input.autonomousCapture ? { autonomousCapture: true as const } : {}),
     ...(origin ? { origin } : {}),
     ...originRunProvenance,
-    proposedVersion: latestVersion ? nextProposalVersion(latestVersion) : "v1",
+    proposedVersion,
     draftFile: createSkillProposalGenerationDraftFile(),
     draftHash,
     target: {

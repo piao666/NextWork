@@ -312,4 +312,54 @@ describe('collectEngineEvidence', () => {
     expect(taskRows).toHaveLength(2);
     expect(sectionFor(result.sections, 'engine.audit-events')?.status).toBe('empty');
   });
+
+  // 2026-11-25 诊断包 d5fafb2c：流程图缺箭头，包里没有实际画出的 SVG，只能推断。
+  test('copies the canvas documents referenced by show_widget results in this session', () => {
+    const layout = createLayout();
+    const db = createAgentDb(layout.agentDbPath);
+    insertWindow(db, 'session-base', BASE_KEY, 1);
+    insertWindow(db, 'session-other', 'agent:main:lobsterai:unrelated', 2);
+    const toolResult = (viewId: string) => ({
+      type: 'message',
+      message: {
+        role: 'toolResult',
+        toolName: 'show_widget',
+        content: [{ type: 'text', text: `{"view":{"url":"/__openclaw__/canvas/documents/${viewId}/index.html"}}` }],
+      },
+    });
+    insertTranscriptEvent(db, 'session-base', 1, toolResult('cv_aaa'));
+    insertTranscriptEvent(db, 'session-base', 2, toolResult('cv_aaa'));
+    insertTranscriptEvent(db, 'session-base', 3, toolResult('cv_gone'));
+    insertTranscriptEvent(db, 'session-other', 1, toolResult('cv_other'));
+    db.close();
+    for (const viewId of ['cv_aaa', 'cv_other']) {
+      const dir = path.join(layout.stateDir, 'canvas', 'documents', viewId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), '<svg></svg>');
+    }
+
+    const result = collectEngineEvidence(baseInput(layout));
+
+    const canvasEntries = result.entries.filter((entry) => entry.archiveName.startsWith('engine/canvas/'));
+    expect(canvasEntries.map((entry) => entry.archiveName)).toEqual(['engine/canvas/cv_aaa.html']);
+    expect(canvasEntries[0].filePath).toBe(
+      path.join(path.resolve(layout.stateDir), 'canvas', 'documents', 'cv_aaa', 'index.html'),
+    );
+    const sections = result.sections.filter((section) => section.name === 'engine.canvas-documents');
+    expect(sections.map((section) => section.status)).toEqual(['ok', 'empty']);
+    expect(sections[1].reason).toContain('cv_gone');
+  });
+
+  test('reports empty canvas documents when the session drew nothing', () => {
+    const layout = createLayout();
+    const db = createAgentDb(layout.agentDbPath);
+    insertWindow(db, 'session-base', BASE_KEY, 1);
+    insertTranscriptEvent(db, 'session-base', 1, { kind: 'user-message', text: 'hello' });
+    db.close();
+
+    const result = collectEngineEvidence(baseInput(layout));
+
+    expect(sectionFor(result.sections, 'engine.canvas-documents')?.status).toBe('empty');
+    expect(result.entries.some((entry) => entry.archiveName.startsWith('engine/canvas/'))).toBe(false);
+  });
 });

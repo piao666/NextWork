@@ -41,6 +41,13 @@ export const WIDGET_RENDER_ATTEMPT_TIMEOUT_MS = 300_000;
  * 非流式请求拿不到「思考 token 已超 N」的中途信号，只能靠超时止损。
  */
 export const WIDGET_RENDER_THINKING_ATTEMPT_TIMEOUT_MS = 150_000;
+/**
+ * 一次出图（全部候选 + 几何修复）的总时限。2026-11-26 诊断包 d7c2e1c6：退款流程图一次出图
+ * 走了 645 秒（flash 开思考 150 + qwen 开思考 150 + qwen 关思考 285 + 修复 60），离插件回调
+ * 上限 660 秒只差 15 秒，用户以为卡死。6 分钟够 flash 开思考 150 秒 + 关思考重来 + 修复，
+ * 再给回落模型留一次机会；到点 block，让主模型如实告诉用户。
+ */
+export const WIDGET_RENDER_BUDGET_MS = 360_000;
 const VISUALIZATION_GUIDE_SKILL_ID = 'visualization-guide';
 /** 出图思考策略开关：`structure-off` = 架构 / 流程图也关思考；不设或其他值 = 现状。 */
 const WIDGET_THINKING_POLICY_ENV = 'NEXTWORK_WIDGET_THINKING_POLICY';
@@ -131,5 +138,6 @@ export const createWidgetRenderRuntime = (deps: WidgetRenderRuntimeDeps): Widget
     log: deps.log ?? ((message) => console.log(message)),
     attemptTimeoutMs: WIDGET_RENDER_ATTEMPT_TIMEOUT_MS,
     thinkingAttemptTimeoutMs: WIDGET_RENDER_THINKING_ATTEMPT_TIMEOUT_MS,
+    renderBudgetMs: WIDGET_RENDER_BUDGET_MS,
   });
 };

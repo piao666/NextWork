@@ -944,6 +944,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubagentList, { parentSessionId }),
     listSubagentSessionsByAgent: (options: { agentId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentListByAgent, options),
+    listRunningSubagentParentSessionIds: () =>
+      ipcRenderer.invoke(CoworkIpcChannel.SubagentRunningParents),
     deleteSubagentSession: (options: { parentSessionId: string; runId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubagentDelete, options),
     // ⚠️ 补回（2026-10-28，同 2792d8a0f 那次误删）。main 侧 handler 在 main.ts 的
@@ -1385,6 +1387,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(LibraryIpc.GetLocalItems, input),
     getLocalDetail: (itemId: string) =>
       ipcRenderer.invoke(LibraryIpc.GetLocalDetail, itemId),
+    getSessionArtifactFiles: (sessionId: string) =>
+      ipcRenderer.invoke(LibraryIpc.GetSessionArtifactFiles, sessionId),
     recordCandidates: (candidates: LibraryArtifactCandidate[]) =>
       ipcRenderer.invoke(LibraryIpc.RecordCandidates, candidates),
     addLocalFiles: (filePaths: string[]) =>

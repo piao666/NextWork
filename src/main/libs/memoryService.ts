@@ -46,8 +46,11 @@ function textInput(input: Record<string, unknown>): string {
   if (typeof input.text !== 'string' || !input.text.trim()) {
     throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Memory text is required.');
   }
-  if (Buffer.byteLength(input.text, 'utf8') > MemoryWrite.MaxTextBytes) {
-    throw new MemoryFileError(MemoryErrorCode.TooLarge, 'Memory text exceeds the supported size.');
+  if (Array.from(input.text).length > MemoryWrite.MaxTextCharacters) {
+    throw new MemoryFileError(
+      MemoryErrorCode.TooLarge,
+      `A single memory can contain at most ${MemoryWrite.MaxTextCharacters} characters. Split it into multiple atomic facts and retry.`,
+    );
   }
   return input.text;
 }
@@ -122,8 +125,19 @@ export function createMemoryService(dependencies: MemoryServiceDependencies) {
       if (typeof request.agentId !== 'string' || typeof request.sessionKey !== 'string' || !request.sessionKey.trim()) {
         throw new MemoryFileError(MemoryErrorCode.Unauthorized, 'Trusted session identity is required.');
       }
+      if (request.trigger === MemoryWrite.CronTrigger) {
+        throw new MemoryFileError(
+          MemoryErrorCode.Unauthorized,
+          'Scheduled tasks cannot write long-term memory. Confirm the fact in a desktop conversation first.',
+        );
+      }
       const text = textInput(request);
-      const authorization = dependencies.authorize({ text, agentId: request.agentId, sessionKey: request.sessionKey });
+      const authorization = dependencies.authorize({
+        text,
+        agentId: request.agentId,
+        sessionKey: request.sessionKey,
+        ...(typeof request.trigger === 'string' ? { trigger: request.trigger } : {}),
+      });
       if (!authorization || authorization.agentId !== request.agentId || authorization.identityVerified !== true
         || authorization.channelAllowed !== true || authorization.memberAuthorized !== true) {
         throw new MemoryFileError(MemoryErrorCode.Unauthorized, 'Memory write permission could not be verified.');

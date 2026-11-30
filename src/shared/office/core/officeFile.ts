@@ -32,6 +32,7 @@ export type OfficeResult<T> = { success: true; value: T } | { success: false; co
  */
 export const OFFICE_DOC_RENDER_SAFE_MAX_BYTES = 8 * 1024 * 1024;
 
+
 /**
  * 编辑器链的拒开阈值，按格式分档（2026-11-26，方案 §8.4 B 档；原 2026-11-23
  * 「方案 A」的 2MB 单档决议只适用于 Word）。

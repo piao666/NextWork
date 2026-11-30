@@ -56,6 +56,17 @@ const numberOf = (value: string | number | null | undefined): number | null => {
   return Number.isFinite(number) ? number : null;
 };
 
+/** Ignore only empty trailing slots, never interior gaps, zero values or formatted-away labels. */
+function populatedLength(data: ResolvedData): number {
+  const columns = [data.values, data.text, ...(data.levels ?? [])];
+  let length = Math.max(0, ...columns.map(column => column.length));
+  while (length > 0 && columns.every(column => {
+    const value = column[length - 1];
+    return value === null || value === undefined || value === '';
+  })) length--;
+  return length;
+}
+
 /** Excel's series colors: the theme accents, then darker and lighter variants of them. */
 export function seriesColor(palette: string[], index: number): string {
   const base = palette[index % palette.length] ?? DEFAULT_PALETTE[index % DEFAULT_PALETTE.length];
@@ -291,13 +302,16 @@ export function chartOption(spec: ChartSpec, context: ChartOptionContext): EChar
   const horizontal = spec.plots.some(plot => plot.type === ChartPlotType.Bar && plot.horizontal);
   const categorySource = spec.plots.flatMap(plot => plot.series).find(series => series.categories)?.categories;
   const categories = read(categorySource);
-  const length = Math.max(categories.text.length, ...spec.plots.flatMap(plot => plot.series).map(series => read(series.values).values.length));
+  // Whole-column selections and sparse OOXML caches can include hundreds of unused slots.
+  // Trim their shared empty tail only for display; retain references so future edits still appear.
+  const length = Math.max(populatedLength(categories), ...spec.plots.flatMap(plot => plot.series)
+    .map(series => Math.max(populatedLength(read(series.values)), populatedLength(read(series.categories)))));
   const categoryNames = Array.from({ length }, (_unused, index) => categories.text[index] ?? String(index + 1));
   const series: SeriesOption[] = [];
   let percent = false;
   spec.plots.forEach((plot, plotIndex) => {
     const stacked = plot.grouping === 'stacked' || plot.grouping === 'percentStacked';
-    const allValues = plot.series.map(item => read(item.values).values.map(numberOf));
+    const allValues = plot.series.map(item => read(item.values).values.slice(0, length).map(numberOf));
     const totals = categoryNames.map((_name, index) => allValues.reduce((sum, values) => sum + Math.abs(values[index] ?? 0), 0));
     if (plot.grouping === 'percentStacked') percent = true;
     plot.series.forEach((item, index) => {

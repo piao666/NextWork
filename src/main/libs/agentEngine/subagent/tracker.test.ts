@@ -276,6 +276,64 @@ test('getSubTaskHistory ignores persisted messages when failed run has no sessio
   expect(gatewayClient.request).not.toHaveBeenCalled();
 });
 
+// 2026-11-24 会话 28dac134（「用子代理做表格」子代理卡片永远看不到终稿）：
+// 面板在 run 进行中拉过一次历史（终稿还没产出），终态确认时旧实现把这批
+// 半截消息当场持久化并 markMessagesPersisted —— 此后 getSubTaskHistory 的
+// 内存缓存与 DB 两条腿都只回这批旧数据，子代理终稿永远进不了卡片。
+// 现口径：终态只清缓存不落库；下次 getSubTaskHistory 现拉全量并持久化。
+test('terminal state does not pin a mid-run history snapshot; the next read refetches the final answer', async () => {
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const historyByCall = [
+    // 第一次（run 进行中）：只有任务与过程消息，终稿还没产出
+    { messages: [
+      { id: 'engine-msg-1', role: 'user', content: '制作表格' },
+      { id: 'engine-msg-2', role: 'assistant', content: '我先读取底稿。' },
+    ] },
+    // 第二次（终态后）：终稿已进引擎历史
+    { messages: [
+      { id: 'engine-msg-1', role: 'user', content: '制作表格' },
+      { id: 'engine-msg-2', role: 'assistant', content: '我先读取底稿。' },
+      { id: 'engine-msg-3', role: 'assistant', content: '最终表格：| 游戏 | 热度 |' },
+    ] },
+  ];
+  const request = vi.fn().mockImplementation(async () => historyByCall.shift());
+  const gatewayClient: GatewayClientLike = { request };
+  const tracker = new SubagentTracker(runStore, messageStore, () => gatewayClient);
+  runStore.insertSubagentRun({
+    id: 'run-1',
+    parentSessionId: 'parent-1',
+    sessionKey: 'agent:main:subagent:run-1',
+    agentId: 'worker',
+    task: '制表',
+    label: 'worker',
+    status: 'running',
+    createdAt: 1000,
+  });
+  tracker.onToolStart('run-1', {
+    agentId: 'worker',
+    task: '制表',
+    label: 'worker',
+  }, 'parent-1');
+  tracker.onSpawnResult('run-1', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:subagent:run-1',
+  }), {});
+
+  // 面板在 run 进行中拉了一次历史（半截，无终稿）
+  const midRun = await tracker.getSubTaskHistory('parent-1', 'run-1');
+  expect(midRun.some(m => m.content.includes('最终表格'))).toBe(false);
+
+  // 终态到达（session-key 桥；引擎任务账本桥同一收口路径）
+  expect(tracker.tryMarkTerminalFromSessionKey('agent:main:subagent:run-1', 'done')).toBe(true);
+  // 终态不得把半截缓存钉进库
+  expect(messageStore.hasMessages('run-1')).toBe(false);
+
+  // 卡片重开：现拉全量，终稿可见且落库
+  const complete = await tracker.getSubTaskHistory('parent-1', 'run-1');
+  expect(complete.some(m => m.type === 'assistant' && m.content.includes('最终表格'))).toBe(true);
+  expect(messageStore.getMessages('run-1').some(m => m.content.includes('最终表格'))).toBe(true);
+});
+
 test('deleted subagent run is not reinserted by late spawn results', async () => {
   const tracker = new SubagentTracker(runStore, messageStore, () => null);
   tracker.onToolStart('run-1', {
@@ -472,6 +530,98 @@ test('forbidden spawn result is recorded as error', () => {
     createdAt: expect.any(Number),
     endedAt: expect.any(Number),
   });
+});
+
+// 2026-11-26 三个测试方诊断包（c18c59af/a061a295/f56b5b95）：模型首次
+// sessions_spawn 带会话 cwd → 引擎白名单 forbidden → 省略 cwd 重试成功。
+// 首次那条 0s 假失败行（子代理从未启动）不得进面板：占位行撤掉，重试的
+// 新 toolCallId 照常落 running 占位并 accepted。
+test('forbidden-cwd spawn drops the placeholder row instead of recording an error', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  // 首次 spawn：带 cwd，被引擎白名单拒。
+  tracker.onToolStart('call-spawn-cwd', {
+    agentId: 'main',
+    task: 'develop the game',
+    cwd: '/Users/limengke/NextWork/project/fruit-merge',
+  }, 'parent-1');
+  expect(runStore.getSubagentRun('call-spawn-cwd')?.status).toBe('running');
+
+  tracker.onSpawnResult('call-spawn-cwd', JSON.stringify({
+    status: 'forbidden',
+    error: 'Visible session cwd "/Users/limengke/NextWork/project/fruit-merge" is outside configured agent workspaces and requires operator.admin. Omit cwd to use the target agent workspace, or ask the operator to start the session from a registered project. Do not substitute the synchronous `openclaw agent` CLI for a persistent visible session.',
+  }), {
+    agentId: 'main',
+    task: 'develop the game',
+    cwd: '/Users/limengke/NextWork/project/fruit-merge',
+  });
+
+  // 子代理从未启动：占位行撤掉，不留 error 终态行。
+  expect(runStore.getSubagentRun('call-spawn-cwd')).toBeNull();
+
+  // 模型随即省略 cwd 重试（新 toolCallId）：照常占位 + accepted。
+  tracker.onToolStart('call-spawn-retry', {
+    agentId: 'main',
+    task: 'develop the game',
+  }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-retry', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:dashboard:2c64e796',
+  }), {
+    agentId: 'main',
+    task: 'develop the game',
+  });
+
+  const retryRun = runStore.getSubagentRun('call-spawn-retry');
+  expect(retryRun?.status).toBe('running');
+  expect(retryRun?.sessionKey).toBe('agent:main:dashboard:2c64e796');
+});
+
+// 2026-11-26 17:07 本地复现（会话 df1ef63b）：模型把中文请求原样填进
+// sessions_spawn.taskName → 引擎格式校验拒（Invalid taskName …[a-z][a-z0-9_-]*）
+// → 自纠成英文标识符重试成功。与 cwd 越界同族：参数被拒、子会话从未创建、
+// 0s 假失败行不得进面板。
+test('Invalid taskName spawn drops the placeholder row instead of recording an error', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  // 首次 spawn：taskName 用了中文，被引擎格式校验拒（status=error）。
+  tracker.onToolStart('call-spawn-taskname', {
+    agentId: 'main',
+    task: '生成建筑设计MD文件',
+    taskName: '生成建筑设计MD文件',
+    label: '建筑设计MD生成',
+  }, 'parent-1');
+  expect(runStore.getSubagentRun('call-spawn-taskname')?.status).toBe('running');
+
+  tracker.onSpawnResult('call-spawn-taskname', JSON.stringify({
+    status: 'error',
+    error: 'Invalid taskName "生成建筑设计MD文件". Use 1-64 chars matching [a-z][a-z0-9_-]*.',
+  }), {
+    agentId: 'main',
+    taskName: '生成建筑设计MD文件',
+  });
+
+  // 子代理从未启动：占位行撤掉，不留 error 终态行。
+  expect(runStore.getSubagentRun('call-spawn-taskname')).toBeNull();
+
+  // 模型自纠成英文标识符重试（新 toolCallId）：照常占位 + accepted。
+  tracker.onToolStart('call-spawn-taskname-retry', {
+    agentId: 'main',
+    task: '生成建筑设计MD文件',
+    taskName: 'arch-design-md',
+    label: '建筑设计MD生成',
+  }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-taskname-retry', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:subagent:0b6b356e',
+  }), {
+    agentId: 'main',
+    taskName: 'arch-design-md',
+  });
+
+  const retryRun = runStore.getSubagentRun('call-spawn-taskname-retry');
+  expect(retryRun?.status).toBe('running');
+  expect(retryRun?.sessionKey).toBe('agent:main:subagent:0b6b356e');
 });
 
 // ── 引擎任务账本桥接（2026-11-18 会话 e5ad5292 翻案） ──────────────────────

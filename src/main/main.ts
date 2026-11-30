@@ -357,6 +357,7 @@ import {
   resolveDimensionForClassification,
   setModelRoutingCatalogProvider,
 } from './libs/agentEngine/intentModelRouting';
+import { reconcileInterruptedStreamingMessages } from './libs/agentEngine/interruptedStreamReconcile';
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
@@ -489,6 +490,10 @@ import {
   packageArtifactFile,
 } from './libs/htmlShare/artifactFileSharePackager';
 import {
+  getArtifactFileLookupSourceTypes,
+  getArtifactFilePublicationSourceType,
+} from './libs/htmlShare/artifactFileSharePublication';
+import {
   createGeneratedVideoShare,
   deleteHtmlSharePermanently,
   getGeneratedVideoShareSource,
@@ -512,7 +517,7 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
-import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
+import { composesImageEditLocally, ImageEditingService,ImageEditResultError } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
@@ -9219,7 +9224,7 @@ if (!gotTheLock) {
             details: { status: 'failed', warnings: ['IMAGE_EDIT_MODEL_UNSUPPORTED'] },
           };
         }
-        const editGeneration = imageEditing.generation(imageEdit, modelCapability, prompt);
+        const editGeneration = await imageEditing.generation(imageEdit, modelCapability, prompt);
         generationPrompt = editGeneration.prompt;
         params = editGeneration.params;
       }
@@ -9738,7 +9743,7 @@ if (!gotTheLock) {
         return { content: [{ type: 'text', text: 'Not logged in. Please log in to use media generation.' }], isError: true };
       }
       console.error('[MediaGeneration] media generation request failed:', error);
-      return { content: [{ type: 'text', text: `Media generation error: ${msg}` }], isError: true };
+      return { content: [{ type: 'text', text: error instanceof ImageEditResultError ? msg : `Media generation error: ${msg}` }], isError: true };
     }
   };
 
@@ -10057,20 +10062,21 @@ if (!gotTheLock) {
     const finalizeResult = async (
       result: PersistGeneratedImageAssetsResult | null,
     ): Promise<PersistGeneratedImageAssetsResult | null> => {
-      if (!result || !edit || result.saved.length === 0) return result;
+      if (!edit) return result;
+      if (!result || result.saved.length === 0) throw new ImageEditResultError(t('imageEditResultMissing'));
       return {
         ...result,
         saved: await imageEditing.finalize(edit, taskId, result.saved),
       };
     };
     const imageAssets = assets.filter(asset => asset.type === 'image' && asset.url.trim());
-    if (imageAssets.length === 0) return null;
+    if (imageAssets.length === 0) return finalizeResult(null);
 
     const sessionForAssets = getCoworkStore().getSession(sessionId);
     const cwd = sessionForAssets?.cwd?.trim();
     if (!cwd) {
       console.warn('[MediaGeneration] skipped image persistence because the session working directory was missing.');
-      return null;
+      return finalizeResult(null);
     }
 
     const cachedAssets: PersistedGeneratedImageAsset[] = [];
@@ -11327,8 +11333,12 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
+      );
       console.debug(
-        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}`,
+        `[HtmlShare] packaged ${options.sourceType} share with ${packaged.totalBytes} bytes and entry ${packaged.entryFile}; publishing as ${publicationSourceType}`,
       );
       const result = await uploadHtmlShare(
         getShareApiBaseUrl(),
@@ -11336,7 +11346,7 @@ if (!gotTheLock) {
         fetchWithAuth,
         {
           archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
+          sourceType: publicationSourceType,
           clientSourceKey,
           sessionId: options.sessionId,
           artifactId: options.artifactId,
@@ -11371,15 +11381,23 @@ if (!gotTheLock) {
     try {
       const options = sanitizeGetByArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
-      const result = await getHtmlShareBySource(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.sourceType,
-        clientSourceKey,
-      );
-      if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
-      return result;
+      const lookupSourceTypes = getArtifactFileLookupSourceTypes(options.sourceType);
+      let lastResult: Awaited<ReturnType<typeof getHtmlShareBySource>> | undefined;
+      for (const lookupSourceType of lookupSourceTypes) {
+        const result = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          lookupSourceType,
+          clientSourceKey,
+        );
+        lastResult = result;
+        if (!result.success || result.share) {
+          if (result.success) fillHtmlShareCodeFromCache(clientSourceKey, result.share);
+          return result;
+        }
+      }
+      return lastResult ?? { success: true, share: null };
     } catch (error) {
       console.error('[HtmlShare] failed to look up share from artifact file:', error);
       return serializeHtmlShareFailure(error, 'Failed to load share');
@@ -11469,24 +11487,61 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
-      const result = await updateHtmlShare(
-        getShareApiBaseUrl(),
-        getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
-        options.shareId,
-        {
-          archivePath: packaged.archivePath,
-          sourceType: options.sourceType,
-          clientSourceKey,
-          sessionId: options.sessionId,
-          artifactId: options.artifactId,
-          title: options.title,
-          entryFile: packaged.entryFile,
-          accessMode: options.accessMode,
-          sourceSha256: packaged.sourceSha256,
-        },
+      const publicationSourceType = getArtifactFilePublicationSourceType(
+        options.sourceType,
+        packaged,
       );
-      rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
+      const uploadInput = {
+        archivePath: packaged.archivePath,
+        sourceType: publicationSourceType,
+        clientSourceKey,
+        sessionId: options.sessionId,
+        artifactId: options.artifactId,
+        title: options.title,
+        entryFile: packaged.entryFile,
+        accessMode: options.accessMode,
+        sourceSha256: packaged.sourceSha256,
+      };
+
+      let targetShareId = options.shareId;
+      let createReplacement = false;
+      if (publicationSourceType !== options.sourceType) {
+        const publishedLookup = await getHtmlShareBySource(
+          getShareApiBaseUrl(),
+          getHtmlSharePublicBaseUrl(),
+          fetchWithAuth,
+          publicationSourceType,
+          clientSourceKey,
+        );
+        if (!publishedLookup.success) return publishedLookup;
+        if (publishedLookup.share?.shareId) {
+          targetShareId = publishedLookup.share.shareId;
+        } else {
+          // A legacy document_file share cannot change sourceType via PUT. Create
+          // its HTML replacement instead; subsequent lookups prefer this record.
+          createReplacement = true;
+        }
+      }
+
+      const result = createReplacement
+        ? await uploadHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            uploadInput,
+          )
+        : await updateHtmlShare(
+            getShareApiBaseUrl(),
+            getHtmlSharePublicBaseUrl(),
+            fetchWithAuth,
+            targetShareId,
+            uploadInput,
+          );
+      rememberHtmlShareCode(
+        clientSourceKey,
+        result.shareId || targetShareId,
+        result.shareCode,
+      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);
@@ -15486,6 +15541,12 @@ if (sessionAgentId !== 'main') {
         console.warn('[CoworkIPC] session:get rejected a session that belongs to another account.');
         return { success: false, error: 'Session not found' };
       }
+      // 2026-11-25 修复（会话 7d755520 报障「底部没模型名」）：进程硬杀会跳过全部
+      // 流式收尾路径，悬空消息（isStreaming:true / isFinal:false）永远停在库里——
+      // 正文半截、模型名缺失。读会话前先收口：置终态 + 按 routing 台账回填模型名。
+      // 护栏与口径见 interruptedStreamReconcile.ts 文件头；必须放在 getSession
+      // 之前，下面的返回值才能带着收口后的 metadata。
+      reconcileInterruptedStreamingMessages(getCoworkStore(), sessionId);
       const session = getCoworkStore().getSession(sessionId);
       if (session) {
         // Same composed-replay expansion as startSession/getMessages: this
@@ -16586,12 +16647,21 @@ if (sessionAgentId !== 'main') {
      */
     isModelAllowedByEngine: modelRef => openClawModelAllowedByEnginePolicy(modelRef),
     /**
-     * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
-     * 补一条结论。同步、不许抛（同上）。
+     * [2026-11-25] 发起前预检拦截（runJob 的所有来路共用：手动运行 / 超时重试 /
+     * 空产出补跑）：任务钉的模型确定已不在**服务端模型目录**（口径：以后端
+     * modellist 为准，不以 NewAPI 通道行为为准）→ run 不发给引擎，经这里往任务
+     * 会话补一条「模型已不可用」提示条。同步、不许抛（service 侧已兜异常）。
      */
-    onAutoFallbackExhausted: ({ jobId }) => {
-      openClawRuntimeAdapter.surfaceCronAutoFallbackExhausted(jobId);
+    onPinnedModelUnavailableRunBlocked: ({ jobId, model }) => {
+      openClawRuntimeAdapter.surfaceCronModelUnavailableBlocked(jobId, model);
     },
+    /**
+     * [2026-11-16] Auto 兜底也没救回来（6 连败，任务开关已拨到关闭）→ 往会话里
+     * 补一条结论。
+     * [2026-11-26 用户拍板撤销] 结论播报不再进对话流：它是状态提示、不是报错，
+     * 对话里只留当轮真实失败原文；结论由详情页黄条承担。钩子保留但不再接线，
+     * 见 openclawRuntimeAdapter 同日期注释。
+     */
     /**
      * [2026-11-09] 重启后丢播报对账：应用退出/重启打断的那轮 cron run，失败事件
      * 由引擎 startup repair 在 bootstrap 阶段 emit —— 早于 ws 握手，跨重启必丢。

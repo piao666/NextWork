@@ -717,11 +717,12 @@ export class McpBridgeServer {
   private async handleMemoryWrite(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     let dispatching = false;
     try {
-      const body = await this.readBody(req, MemoryWrite.MaxTextBytes * 8, 10_000);
+      const body = await this.readBody(req, MemoryWrite.MaxRequestBodyBytes, 10_000);
       const input = JSON.parse(body) as Partial<MemoryWriteRequest> | null;
       if (!input || typeof input.text !== 'string' || !input.text.trim()
         || typeof input.agentId !== 'string' || !input.agentId.trim()
-        || typeof input.sessionKey !== 'string' || !input.sessionKey.trim()) {
+        || typeof input.sessionKey !== 'string' || !input.sessionKey.trim()
+        || (input.trigger !== undefined && typeof input.trigger !== 'string')) {
         throw new MemoryFileError(MemoryErrorCode.InvalidInput, 'Text and trusted session identity are required.');
       }
       if (!this.onMemoryWriteCallback) {
@@ -730,7 +731,13 @@ export class McpBridgeServer {
         return;
       }
       dispatching = true;
-      const result = await this.onMemoryWriteCallback({ text: input.text, agentId: input.agentId, sessionKey: input.sessionKey });
+      const trigger = input.trigger?.trim();
+      const result = await this.onMemoryWriteCallback({
+        text: input.text,
+        agentId: input.agentId,
+        sessionKey: input.sessionKey,
+        ...(trigger ? { trigger } : {}),
+      });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
     } catch (error) {

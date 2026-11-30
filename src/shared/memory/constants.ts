@@ -18,7 +18,9 @@ export const MemoryWrite = {
   ToolName: 'memory_write',
   BridgePath: '/memory/write',
   FileName: 'MEMORY.md',
-  MaxTextBytes: 16_384,
+  CronTrigger: 'cron',
+  MaxTextCharacters: 500,
+  MaxRequestBodyBytes: 16_384,
   MaxFileBytes: 4_194_304,
   LockTimeoutMs: 60_000,
 } as const;
@@ -27,6 +29,7 @@ export interface MemoryWriteRequest {
   text: string;
   agentId: string;
   sessionKey: string;
+  trigger?: string;
 }
 
 export interface MemoryWriteResponse {

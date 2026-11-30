@@ -10,6 +10,8 @@ import {
   isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
+import { CANVAS_DOCUMENT_ID_RE, findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -21,8 +23,8 @@ import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ExecutionIconName } from '../icons/executionIconPaths';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
-import type { MediaPollingGroup } from './MediaPollingIndicator';
 import { ActivityStepKind } from './constants';
+import type { MediaPollingGroup } from './MediaPollingIndicator';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -355,6 +357,31 @@ export const getToolActivityText = (
       ? 'Completed'
       : 'Running';
   let key: string;
+
+  // 媒体生成工具按 action 区分文案（2026-11-26 测试机报障）：generate 与 status
+  // 是两类完全不同的调用，同为「已完成 视频生成」会被相邻重复行合并挂 ×2，
+  // 用户读成「视频生成了两次」——实际只生成一次，status 只是查询任务状态的
+  // 轮询调用（引擎契约要求恰好一次，内部轮询到终态）。generate 走默认分支的
+  // 显示名（「视频生成」）不变。
+  const mediaKind = getMediaToolKind(rawToolName);
+  if (mediaKind) {
+    const rawAction = toolInput ? toolInput.action : undefined;
+    const action = typeof rawAction === 'string' && rawAction.trim()
+      ? rawAction.trim().toLowerCase()
+      : 'generate';
+    if (action === 'status') {
+      return i18nService.t(`coworkActivityMediaStatus${suffix}`)
+        .replace('{media}', () => i18nService.t(
+          mediaKind === 'video' ? 'coworkActivityMediaKindVideo' : 'coworkActivityMediaKindImage',
+        ));
+    }
+    if (action === 'list') {
+      return i18nService.t(`coworkActivityMediaList${suffix}`);
+    }
+    if (action === 'cancel') {
+      return i18nService.t(`coworkActivityMediaCancel${suffix}`);
+    }
+  }
 
   if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
     return getSemanticStepText('view', target, state);
@@ -706,6 +733,10 @@ export const getToolDisplayName = (toolName: string | undefined): string => {
       return 'Subagent';
     case 'sessionsyield':
       return i18nService.t('coworkToolWaitingSubagents');
+    case 'tooldescribe':
+      // 延迟加载工具参数结构的内部调用（第一次调用前先 tool_describe 拿 schema），
+      // 裸吐内部名「已完成tool_describe」对用户是噪音（2026-11-26 测试机报障）。
+      return i18nService.t('coworkToolNameToolDescribe');
     default:
       return toolName;
   }
@@ -1232,7 +1263,7 @@ const fencedCodeSpans = (text: string): Array<[number, number]> => {
  */
 export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantContentSegment[] => {
   const raw = content ?? '';
-  if (!raw.toLowerCase().includes('[embed')) return [{ kind: 'text', text: raw }];
+  if (!hasCanvasEmbedMarker(raw)) return [{ kind: 'text', text: raw }];
   const fences = fencedCodeSpans(raw);
   const isFenced = (index: number) => fences.some(([start, end]) => index >= start && index < end);
 
@@ -1252,6 +1283,13 @@ export const splitAssistantContentByCanvasEmbeds = (content: string): AssistantC
       if (!payload) continue;
       matches.push({ start, end: start + matched.length, payload });
     }
+  }
+  // 裸 `[cv_…]`（丢了 embed 外壳，见 findBareCanvasRefs）按 `[embed ref="cv_…" /]` 处理。
+  // 排在 embed 写法之后入列表：同起点时 embed 写法先占位，裸标记被跳过。
+  for (const bare of findBareCanvasRefs(raw)) {
+    if (isFenced(bare.start)) continue;
+    const payload = canvasPayloadFromEmbedAttributes({ ref: bare.ref });
+    if (payload) matches.push({ start: bare.start, end: bare.end, payload });
   }
   if (matches.length === 0) return [{ kind: 'text', text: raw }];
 
@@ -1303,16 +1341,14 @@ export const getCanvasWidgetAliases = (toolInput: unknown): string[] => {
   return [...aliases];
 };
 
-const CANVAS_DOC_ID_RE = /^cv_[0-9a-z]+$/i;
-
 /**
  * 把正文 `[embed ...]` 解析成真正可加载的卡片。
  *
  * 2026-11-12 实测：模型在 show_widget 还没返回时就写了 `[embed ref="login_flow" /]`，
  * ref 用的是它自己传的 `name`，不是工具返回的 `view.id`；拿到结果后又写了一次
  * `[embed ref="cv_f59b…" /]`。客户端按 ref 直接拼 URL，第一张 404，第二张正常 ——
- * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title / 卡片标题」把 ref
- * 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
+ * 同一张图出现两次。这里按「url → view.id → 调用参数 name/title → 抄错几个字符的 view.id
+ * → 卡片标题」把 ref 映射回本轮真实的卡片；映射不到、又不像文档 id 的 ref 返回 null（不渲染），
  * 避免露出 404 卡片。
  */
 export const resolveCanvasEmbedPayload = (
@@ -1335,20 +1371,63 @@ export const resolveCanvasEmbedPayload = (
     source.aliases.includes(ref) || source.payload.title === ref
   ));
   if (byAlias) return merge(byAlias);
-  if (CANVAS_DOC_ID_RE.test(ref)) return embed;
+  // 2026-11-27（诊断包 050614b3）：模型抄 view.id 抄错几个字符（`…52aae…` 写成 `…52eaa…`），
+  // 错 id 形态合法，原先直接当「引用历史图」放行 → 404 空白卡片。先按「只差几个字符」
+  // 映射回本轮卡片，再按标题映射，两者都对不上才放行真实 id 形态。
+  const nearId = findNearCanvasDocumentId(ref, sources.map((source) => source.payload.viewId));
+  if (nearId) {
+    const byNearId = sources.find((source) => source.payload.viewId === nearId);
+    if (byNearId) return merge(byNearId);
+  }
   if (embed.title) {
     const byTitle = [...sources].reverse().find((source) => (
       source.payload.title === embed.title || source.aliases.includes(embed.title!)
     ));
     if (byTitle) return merge(byTitle);
   }
+  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
+  // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
+  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
   return null;
+};
+
+/**
+ * 流式正文末尾还没写完的 `[embed …` 标记先不显示（2026-11-25）。
+ *
+ * 引用的卡片流式中也渲染之后，模型逐字输出时正文尾巴会短暂出现 `[embed ref="cv_0a1` 这类
+ * 半截标记：既不是完整标记（切不成卡片），又会以原文露出来，写完的一瞬间才变成卡片。
+ * 判据：**最后一个** `[embed`（不分大小写、不在代码围栏里）之后，在同一行内还没出现 `]`
+ * 或 `/>` —— 完整自闭合 / 宽松写法都以 `]` 收尾，成对写法的开标签也以 `]` 收尾，HTML 风格
+ * 的 `/>` 解析器也认。只截末尾这一段，
+ * 前面已写完的标记照常解析。也覆盖只写出 `[` / `[e` / `[emb` 这种更短的前缀。
+ * 只在流式中调用：轮次结束后正文是什么就显示什么（真写坏的标记仍按原样露出，便于发现）。
+ */
+const PARTIAL_EMBED_PREFIX_RE = /\[(?:e(?:m(?:b(?:e(?:d)?)?)?)?)?$/i;
+// 裸 `[cv_…]` 写法（见 findBareCanvasRefs）流式中的半截：`[c` / `[cv` / `[cv_1a2b…`。
+const PARTIAL_BARE_CANVAS_REF_RE = /\[c(?:v(?:_[0-9a-f]{0,32})?)?$/i;
+
+export const hidePartialTrailingCanvasEmbed = (content: string): string => {
+  const raw = content ?? '';
+  const lower = raw.toLowerCase();
+  const start = lower.lastIndexOf('[embed');
+  // 写完的标记以 `]` 收尾；HTML 风格的 `/>`（漏写 `]`，解析器也按自闭合认）同样算写完。
+  const tail = raw.slice(start);
+  if (start >= 0 && !tail.includes(']') && !tail.includes('/>')) {
+    const fenced = fencedCodeSpans(raw).some(([from, to]) => start >= from && start < to);
+    // 标记不会跨行；同一行没写完才算半截（避免把后面整段正文吞掉）。
+    if (!fenced && !tail.includes('\n')) return raw.slice(0, start).replace(/\s+$/, '');
+  }
+  const prefix = PARTIAL_EMBED_PREFIX_RE.exec(raw) ?? PARTIAL_BARE_CANVAS_REF_RE.exec(raw);
+  if (prefix && !fencedCodeSpans(raw).some(([from, to]) => prefix.index >= from && prefix.index < to)) {
+    return raw.slice(0, prefix.index).replace(/\s+$/, '');
+  }
+  return raw;
 };
 
 /** 只保留文字：用于搜索、复制、列表摘要这类不需要卡片的位置。 */
 export const stripCanvasEmbedMarkers = (content: string): string => {
   const raw = content ?? '';
-  if (!raw.toLowerCase().includes('[embed')) return raw;
+  if (!hasCanvasEmbedMarker(raw)) return raw;
   return splitAssistantContentByCanvasEmbeds(raw)
     .filter((segment): segment is { kind: 'text'; text: string } => segment.kind === 'text')
     .map((segment) => segment.text)
@@ -2207,6 +2286,37 @@ export const getVideoPathArtifacts = (artifacts: Artifact[] | undefined): Artifa
   return result;
 };
 
+// 2026-11-25 报障（你好-3c7bcb2d）「视频生成轮底部没模型名」：真凶不是模型名丢了
+// （消息 metadata 带着真名、CoworkModelLabel 全链绿），而是这条消息整条被
+// isDuplicateGeneratedVideoAssistantMessage 误吞——正文、meta 行（模型名/时间/
+// 复制/分叉）一起消失。引擎 system-prompt 契约（openclaw/src/agents/system-prompt.ts
+// 「MEDIA 指令与 markdown 文件链接两条交付路都要钉住」）要求模型最终回复自带
+// MEDIA: 行 + 文件链接，与旧判据想吞的「引擎补的重复播报行」完全同貌。
+// 豁免口径：把正文剥到只剩「播报壳」（MEDIA token 行 / 视频文件链接 / 裸视频
+// 路径 / 播报短语）后还剩实质文字的，是模型真实最终回复，不吞。
+const VIDEO_ANNOUNCEMENT_PHRASES_RE = /视频(?:已生成|生成完成)|video\s+(?:generated|generation\s+succeeded|generation\s+complete)|saved\s+generated\s+(?:video|image)s?|(?:video|image)\s+generation\s+succeeded/gi;
+const MARKDOWN_ANY_LINK_LINE_RE = /\[[^\]]*\]\([^)]*\)/g;
+const VIDEO_PATH_INLINE_RE = new RegExp(LOCAL_VIDEO_PATH_DISPLAY_RE.source, 'gi');
+
+const stripVideoAnnouncementShellLines = (rawContent: string): string[] => {
+  const kept: string[] = [];
+  for (const line of rawContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // MEDIA token 行（含流式期半截 token）整行是附件指令，不带正文信息。
+    if (/^\[?MEDIA(?::|\b|$)/i.test(trimmed)) continue;
+    // 剥掉行内的 markdown 链接、裸视频路径、播报短语，剩余若只有标点/空白，
+    // 这一行就是纯播报壳。
+    const residual = trimmed
+      .replace(MARKDOWN_ANY_LINK_LINE_RE, '')
+      .replace(VIDEO_PATH_INLINE_RE, '')
+      .replace(VIDEO_ANNOUNCEMENT_PHRASES_RE, '')
+      .replace(/[\s\p{P}\p{S}]/gu, '');
+    if (residual) kept.push(line);
+  }
+  return kept;
+};
+
 export const isDuplicateGeneratedVideoAssistantMessage = (
   message: CoworkMessage,
   videoArtifacts: Artifact[],
@@ -2225,9 +2335,14 @@ export const isDuplicateGeneratedVideoAssistantMessage = (
   const referencesGeneratedVideo = textPaths.some(filePath => artifactPaths.has(normalizeFilePathForDedup(filePath)));
   if (!referencesGeneratedVideo) return false;
 
-  return GENERATED_VIDEO_TEXT_RE.test(rawContent)
+  const looksLikeAnnouncement = GENERATED_VIDEO_TEXT_RE.test(rawContent)
     || MEDIA_TOKEN_MARKER_RE.test(rawContent)
     || PARTIAL_MEDIA_TOKEN_MARKER_RE.test(rawContent);
+  if (!looksLikeAnnouncement) return false;
+
+  // 剥掉播报壳后还有实质文字 = 模型按引擎契约写的完整最终回复（场景描述、
+  // 后续建议等），不是引擎补的重复播报行——放行，让正文与 meta 行照常渲染。
+  return stripVideoAnnouncementShellLines(rawContent).length === 0;
 };
 
 export const getMediaCompletionDisplayText = (
@@ -2251,8 +2366,11 @@ export const getMediaCompletionDisplayText = (
 export const isMediaStatusPoll = (group: ToolGroupItem): boolean => {
   const toolName = group.toolUse.metadata?.toolName;
   if (!toolName) return false;
-  const normalized = normalizeToolName(toolName);
-  if (normalized !== 'lobsteraivideogenerate' && normalized !== 'lobsteraiimagegenerate') return false;
+  // 媁体工具名按 getMediaToolKind 全集判定（lobsterai / nextclaw / nextwork 三品牌，
+  // 2026-11-26 测试机报障：nextclaw_video_generate 的 status 轮询不被旧白名单
+  // 认识，媒体轮询识别失效，最后作为普通步骤行留在活动组里与 generate 行合并）。
+  const mediaKind = getMediaToolKind(toolName);
+  if (mediaKind !== 'image' && mediaKind !== 'video') return false;
   const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
   return input?.action === 'status' && typeof input?.taskId === 'string';
 };
@@ -2300,9 +2418,8 @@ const getMediaPollCount = (group: ToolGroupItem): number | undefined => {
 
 export const isMediaGenerateRunning = (group: ToolGroupItem): boolean => {
   const toolName = group.toolUse.metadata?.toolName;
-  if (!toolName) return false;
-  const normalized = normalizeToolName(toolName);
-  if (normalized !== 'lobsteraivideogenerate') return false;
+  // 品牌全集判定，与 isMediaStatusPoll 同批（2026-11-26）。
+  if (getMediaToolKind(toolName) !== 'video') return false;
   const input = group.toolUse.metadata?.toolInput as Record<string, unknown> | undefined;
   const action = input?.action;
   if (action !== 'generate' && action !== undefined) return false;
@@ -3138,7 +3255,8 @@ export const getActivityCurrentActionText = (item: ConsolidatedItem): string => 
       ? item.group.toolUse.metadata?.toolName
       : null;
   if (typeof mediaToolName === 'string') {
-    const isVideo = normalizeToolName(mediaToolName) === 'lobsteraivideogenerate';
+    // 品牌全集判定，与 isMediaStatusPoll 同批（2026-11-26）。
+    const isVideo = getMediaToolKind(mediaToolName) === 'video';
     return i18nService.t(isVideo ? 'mediaGeneratingVideo' : 'mediaGeneratingImage');
   }
   if (item.type === 'tool_group') {
@@ -3357,7 +3475,7 @@ const WEB_FETCH_TOOL_NAMES = new Set(['webfetch', 'fetch', 'fetchurl', 'fetchpag
 const BROWSER_TOOL_NAMES = new Set(['browser', 'agentbrowser']);
 const MEMORY_TOOL_NAMES = new Set(['memorysearch', 'memoryget']);
 const SUBAGENT_IO_TOOL_NAMES = new Set(['sessionssend', 'sessionsread', 'sessionshistory', 'sessionslist', 'sessionsresume']);
-const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
+const MEDIA_GENERATE_TOOL_NAMES = new Set([...VIDEO_MEDIA_TOOL_NAMES, ...IMAGE_MEDIA_TOOL_NAMES]);
 const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
 const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage']);
 /** 内置 web 搜索，或 MCP 搜索类工具（如 `tavily__tavily_search`）。 */
@@ -3436,7 +3554,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
   }
   if (item.type === 'media_polling_group') {
     return i18nService.t(
-      normalizeToolName(item.group.toolName) === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
+      getMediaToolKind(item.group.toolName) === 'video' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage',
     );
   }
   if (item.type !== 'tool_group') {
@@ -3448,7 +3566,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
   if (MEDIA_GENERATE_TOOL_NAMES.has(normalized)) {
     return i18nService.t(
       parseMediaStreamingInfo(item.group).taskId
-        ? (normalized === 'lobsteraivideogenerate' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
+        ? (getMediaToolKind(toolName) === 'video' ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')
         : 'mediaTaskPreparing',
     );
   }

@@ -21,7 +21,7 @@ import {
   type ImageVersion,
 } from '../../shared/imageEditing/types';
 import { t } from '../i18n';
-import { blendErasePatch, eraseCropRect, imageMaskBounds } from './imageEditingErase';
+import { blendErasePatch, createEraseReference, eraseCropRect, imageEraseResultIssue, imageMaskBounds } from './imageEditingErase';
 import { imageEditingHeader } from './imageEditingHeader';
 import { applyForegroundMatte } from './imageEditingMatte';
 import {
@@ -250,8 +250,9 @@ export class ImageEditingService {
     return directory;
   }
 
-  generation(request: ImageEditRequest, model: Record<string, unknown>, additionalPrompt = '') {
-    const required = request.guidePath ? 2 : 1;
+  async generation(request: ImageEditRequest, model: Record<string, unknown>, additionalPrompt = '') {
+    const erasing = request.operation === ImageEditOperation.Erase;
+    const required = request.guidePath && !erasing ? 2 : 1;
     const compatibility = resolveImageEditingModelCompatibility(model, required);
     if (compatibility.compatibility !== ImageEditingModelCompatibility.Compatible) {
       throw new Error(t('imageEditModelUnsupported'));
@@ -259,10 +260,21 @@ export class ImageEditingService {
     // The matte and mask already say exactly what to change; the conversation model's own
     // description of the image can only contradict them.
     const fixedPrompt = request.operation === ImageEditOperation.RemoveBackground || request.operation === ImageEditOperation.Erase;
-    const crop = request.operation === ImageEditOperation.Erase ? request.eraseCrop : undefined;
+    const crop = erasing ? request.eraseCrop : undefined;
+    let images = [request.source.filePath, ...(request.guidePath ? [request.guidePath] : [])];
+    if (erasing) {
+      const maskPath = crop?.maskPath ?? request.guidePath;
+      if (!maskPath) throw new ImageEditResultError(t('imageEditFailed'));
+      const source = inspect(await fs.readFile(crop?.sourcePath ?? request.source.filePath));
+      const mask = inspect(await fs.readFile(maskPath));
+      if (mask.width !== source.width || mask.height !== source.height) throw new ImageEditResultError(t('imageEditInvalidSize'));
+      const reference = createEraseReference(source.image.toBitmap(), mask.image.toBitmap());
+      const image = nativeImage.createFromBitmap(Buffer.from(reference), { width: source.width, height: source.height });
+      images = [`data:image/png;base64,${image.toPNG().toString('base64')}`];
+    }
     return { prompt: imageEditPrompt(request) + (additionalPrompt && !fixedPrompt
       ? `\nAdditional instructions: ${additionalPrompt}` : ''), params: {
-      images: crop ? [crop.sourcePath, crop.maskPath] : [request.source.filePath, ...(request.guidePath ? [request.guidePath] : [])],
+      images,
       n: 1, size: crop ? imageGenerationSize(crop.width, crop.height) : imageGenerationSize(request.source.width, request.source.height, request.aspectRatio),
       ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}), output_format: 'png', watermark: false,
     } };
@@ -282,13 +294,21 @@ export class ImageEditingService {
       // Requests staged before close-ups existed sent the full image.
       const crop = request.eraseCrop ?? { x: 0, y: 0, ...size };
       const patch = output.resize({ width: crop.width, height: crop.height, quality: 'best' });
-      try { bytes = blendErasePatch(original.image.toBitmap(), mask.image.toBitmap(), patch.toBitmap(), original.width, crop); }
+      const sourceBitmap = original.image.toBitmap();
+      const maskBitmap = mask.image.toBitmap();
+      try { bytes = blendErasePatch(sourceBitmap, maskBitmap, patch.toBitmap(), original.width, crop); }
       catch { throw new ImageEditResultError(t('imageEditFailed')); }
+      const issue = imageEraseResultIssue(sourceBitmap, maskBitmap, bytes);
+      if (issue) {
+        console.warn('[ImageEditing] Erase output rejected:', { requestId: request.id, issue });
+        throw new ImageEditResultError(t('imageEditEraseNotApplied'));
+      }
     }
     return nativeImage.createFromBitmap(Buffer.from(bytes), size);
   }
 
   async finalize(request: ImageEditRequest, taskId: string, assets: PersistedGeneratedImageAsset[]) {
+    if (assets.length === 0) throw new ImageEditResultError(t('imageEditResultMissing'));
     const finalized: PersistedGeneratedImageAsset[] = [];
     const composed = composesImageEditLocally(request.operation);
     const resultAsset = (asset: PersistedGeneratedImageAsset, filePath: string): PersistedGeneratedImageAsset => ({

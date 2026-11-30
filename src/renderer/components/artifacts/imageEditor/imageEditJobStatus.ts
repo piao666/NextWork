@@ -1,7 +1,11 @@
 import { MediaDeliveryStatus, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../../../../shared/media/constants';
 import type { CoworkMessage } from '../../../types/cowork';
 
-const MediaToolNames = new Set(['lobsteraiimagegenerate', 'lobsteraivideogenerate']);
+const MediaToolNames = new Set([
+  'lobsteraiimagegenerate', 'lobsteraivideogenerate',
+  'nextclawimagegenerate', 'nextclawvideogenerate',
+  'nextworkimagegenerate', 'nextworkvideogenerate',
+]);
 const isMediaGenerationToolName = (name: string): boolean => (
   MediaToolNames.has(name.replace(/[^a-z0-9]/gi, '').toLowerCase())
 );

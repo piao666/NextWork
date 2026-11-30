@@ -31,6 +31,7 @@ import {
 } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
+import { extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -55,6 +56,7 @@ import {
   isOpenClawWorkspaceArtifactPath,
   loadDetectedFileArtifact,
 } from '../../services/artifactDetection';
+import { fetchRestoredArtifacts } from '../../services/artifactLibraryRestore';
 import {
   dedupeArtifactsForDisplay,
   normalizeFilePathForDedup,
@@ -173,6 +175,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import type { AgentSelectorOption } from './AgentContextAvatar';
+import { resolveFileListPreviewTabOpen } from './artifactPreviewTabRestore';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
 import ContextUsageIndicator from './ContextUsageIndicator';
@@ -184,7 +187,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -197,6 +200,7 @@ import {
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
+  dropDuplicateCronRunPrompts,
   getTurnMessageIds,
   hasRenderableAssistantContent,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -2610,7 +2614,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [isPanelOpen]);
 
   useEffect(() => {
-    setIsFileListPreviewTabOpen(sessionId ? fileListPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
+    const storedFileListPreviewTabOpen = sessionId
+      ? fileListPreviewTabOpenBySessionRef.current[sessionId]
+      : undefined;
+    setIsFileListPreviewTabOpen(resolveFileListPreviewTabOpen({
+      isPanelOpen,
+      storedOpen: storedFileListPreviewTabOpen,
+      hasArtifactPreviewTabs: artifactTabsWithArtifacts.length > 0,
+    }));
     const restoredBrowserTabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
     const restoredActiveBrowserTab = restoredBrowserTabs.find(
       tab => tab.id === (sessionId ? activeBrowserPreviewTabIdBySessionRef.current[sessionId] : null),
@@ -2644,6 +2655,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSubagentsLoading(false);
     setSelectedSubagent(null);
     loadedFileIdsRef.current = new Set();
+    restoredSessionIdsRef.current = new Set();
     localServiceProjectResolutionKeysRef.current = new Map();
     for (const timer of localServiceProjectRetryTimersRef.current.values()) {
       window.clearTimeout(timer);
@@ -2653,6 +2665,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     artifactLoadRetryTimersRef.current.forEach(timer => window.clearTimeout(timer));
     artifactLoadRetryTimersRef.current = new Set();
     setAutoPreviewPendingTurnId(null);
+    // Restore this component-local snapshot only when the session changes. Later
+    // tab changes are explicit user choices and must not replay the snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   useEffect(() => (
@@ -3720,6 +3735,62 @@ if (isAgentBrowserPreviewTabOpen) {
       .map(m => `${m.id}:${m.content?.length ?? 0}:${m.content?.slice(-160) ?? ''}`)
       .join('|');
   }, [currentSession?.messages]);
+  const firstCurrentSessionMessageId = currentSession?.messages?.[0]?.id;
+
+  // ── 会话产物恢复（library hydrate，2026-11-25 ae60e4c8 治本） ─────────────
+  //
+  // 重扫 effect 只能扫到当前消息窗口（首屏仅最近 COWORK_MESSAGE_PAGE_SIZE 条）
+  // 内的产物锚点；会话早期的产物锚点不在窗口里就恢复不出来，重启后消息流
+  // 的产物卡片整体消失，只能靠「我的文件 → 定位到会话」换窗触发重扫才回来。
+  // 这里在会话打开时从 library 持久层拉回该会话登记过的全部产物，读盘
+  // hydrate 后灌回 redux；窗口重扫继续做增量补充（addArtifact 按同消息
+  // 归一化 filePath 去重，两路不会双卡）。
+  //
+  // 每个会话只拉一次（restoredSessionIdsRef），流式期间不跑 —— 恢复的是
+  // 历史存量，不赶在飞轮的时效。
+  const restoredSessionIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!sessionId || isStreaming) return;
+    if (restoredSessionIdsRef.current.has(sessionId)) return;
+    // 进门即标记：effect 依赖 isStreaming，每轮跑完（true→false）都会重进；
+    // 不先标记的话每个轮次都会向 library 重复拉一遍。库行在会话存续期不会
+    // 变（新产物走重扫/recordCandidates 的增量链路），一次拉取即可。
+    restoredSessionIdsRef.current.add(sessionId);
+
+    let cancelled = false;
+    const restore = async () => {
+      const restored = await fetchRestoredArtifacts(sessionId);
+      if (cancelled || restored.length === 0) return;
+      const cwd = currentSession?.cwd;
+      for (const artifact of restored) {
+        if (cancelled) return;
+        if (loadedFileIdsRef.current.has(artifact.id)) continue;
+        try {
+          const loaded = await loadDetectedFileArtifact(artifact, cwd);
+          if (cancelled) return;
+          if (loaded) {
+            loadedFileIdsRef.current.add(artifact.id);
+            dispatch(addArtifact({ sessionId, artifact: loaded, defaultProjectDirectory: cwd }));
+          } else {
+            // 文件读不出来（missing/被移动）：库行 availability 是 available
+            // 但盘上已不在。不灌死卡、不重试 —— 下一次会话重开时库侧
+            // verifyAvailability 会把它洗成 missing，这条恢复自然消失。
+          }
+        } catch {
+          // 单个产物读盘失败不阻断其余恢复。
+        }
+        // 与重扫 effect 同一条纪律：批量读盘之间让出一帧，别锁死主线程。
+        await yieldToEventLoop();
+      }
+    };
+    void restore();
+    return () => {
+      // 会话切走时中止在途读盘；标记保留（切回来不重拉，与 loadedFileIdsRef
+      // 同生命周期 —— 切会话 effect 会统一重置两者）。
+      cancelled = true;
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- 每会话一次的存量恢复；currentSession?.cwd 只在首跑时读
+  }, [sessionId, isStreaming, dispatch]);
 
   useEffect(() => {
     if (!sessionId || !currentSession?.messages?.length) return;
@@ -3783,8 +3854,22 @@ if (isAgentBrowserPreviewTabOpen) {
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
-  }, [sessionId, messageContentSignature, isStreaming, artifactDetectionRetryTick, dispatch, scheduleArtifactFileLoadRetry]);
+    // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
+    // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
+    // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
+    // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
+    // 但内容不同的场景（分页页长不同）也能触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- signatures drive detection; dispatch/load are idempotent
+  }, [
+    sessionId,
+    messageContentSignature,
+    isStreaming,
+    artifactDetectionRetryTick,
+    dispatch,
+    scheduleArtifactFileLoadRetry,
+    currentSession?.messagesOffset,
+    firstCurrentSessionMessageId,
+  ]);
 
   useEffect(() => {
     const detectProjectCandidates = window.electron?.shareDeployment?.detectProjectCandidates;
@@ -4841,17 +4926,20 @@ if (isAgentBrowserPreviewTabOpen) {
         imageAttachments = restoredImages;
       }
 
-      // Set text content
+      // Restore plain text and large-paste cards separately so internal
+      // <pasted_text> transport markers never appear in the composer.
       // 2026-11-04 用户报:对话里点「重新编辑」编辑定时任务题目,输入框回填的是
       // 引擎回灌条的原始 content —— `[cron:<id> <name>]` 编号、时间块、近史注入
       // 块和历轮回复全文一大串。回填用气泡同款清洗(parseUserMessageForDisplay
       // 剥掉全部机器包装),编辑所见 = 气泡所见;普通消息该函数原样返回。
-      const editContent = parseUserMessageForDisplay(message.content || '');
-      if (editContent.trim()) {
+      const { text: reEditText, blocks: pastedTexts } = extractPastedTextBlocks(message.content || '');
+      const editContent = parseUserMessageForDisplay(reEditText);
+      if (message.content?.trim()) {
         ref.setValue(editContent);
       }
       // Restore image attachments (always call to clear previous attachments)
       ref.setImageAttachments(imageAttachments);
+      ref.addPastedTexts(pastedTexts);
       const selectedTextSnippets = (metadata?.selectedTextSnippets ?? []) as CoworkSelectedTextSnippet[];
       ref.setSelectedTextSnippets(selectedTextSnippets);
       // Restore active skills
@@ -4869,7 +4957,17 @@ if (isAgentBrowserPreviewTabOpen) {
   const isNewUserWelcomeSession = useMemo(() => (
     messages?.some(message => message.metadata?.kind === CoworkOnboardingMessageKind.NewUserWelcome) ?? false
   ), [messages]);
-  const displayItems = useMemo(() => messages ? buildDisplayItems(messages) : [], [messages]);
+  // 主会话视图与 ConversationTurnsView 同口径：先过 dropDuplicateCronRunPrompts。
+  // cron 会话每轮落两条 user——app 起跑时表面的唤醒条（pendingScheduledTaskRun）
+  // + 引擎回灌条（openclawCronRunSessionKey，带 [cron:] 包装/近史/前言），气泡
+  // 渲染链（parseUserMessageForDisplay）把后者剥成与前者一模一样的裸 prompt，
+  // 不去重时用户看到「任务消息发两遍」（2026-11-27 测试机 93bc8d6d 实锤：
+  // 「每日重点新闻简报」每轮双条）。运行历史弹窗（RunSessionModal 的
+  // cleanRunMessages）与子代理视图早已各自去重，唯独主视图漏接。
+  const displayItems = useMemo(
+    () => messages ? buildDisplayItems(dropDuplicateCronRunPrompts(messages)) : [],
+    [messages],
+  );
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
   // 输入框上方错误条的当前状态：会话尾部最新一条有内容的对话消息是错误时才非空。
   // 「重试」点下去要先把当前这条收起来：重试是乐观的，新一轮跑起来之前会话尾部
@@ -5070,6 +5168,33 @@ if (isAgentBrowserPreviewTabOpen) {
     }
     return ids;
   }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
+
+  /**
+   * [2026-11-26 方案 A] 「已被成功回复超越」的错误消息 id 集合 —— 余额族历史错误卡
+   * 的降级判据。
+   *
+   * 现场根因（诊断见 docs/2026-11-26-余额不足误报-换账号重试成功后旧错误卡残留
+   * -根因与改造方案.md）：报错账号余额 ¥0.02 撞预扣 403 落了「余额不足」错误卡，
+   * 用户换登录到 ¥95,643 的账号后同会话重试**当场成功**（扣的已是新账号），但旧
+   * 错误卡是落库消息——会话重载后在消息流里复活，以「当前状态」的视觉强度（余额
+   * 大横幅 + 充值指引）杵在成功回复旁边，被读成「重试还是失败」。
+   *
+   * 判据刻意复用 `hasSuccessfulReplyAfter`（1117 修复「重试后报错卡永久消失」时定
+   * 的同源判据，语义 = 该错误之后已有成功回复）：错误已被后续成功轮超越 → 它的
+   * 余额指引对「现在」为假（充值了 / 换账号了），横幅降级为普通灰色历史错误卡；
+   * **尾部最新的失败**（之后没有成功回复）不在集合里，横幅照常 —— 真没钱时提示
+   * 不丢。只降余额族的横幅形态（AssistantTurnBlock 的 isCreditQuotaExhaustedKey
+   * 分支）；消息正文 / 技术详情 / 落库数据一律不动，翻旧账不受影响。
+   */
+  const supersededBalanceErrorIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const message of messages ?? []) {
+      if (message.type !== 'system') continue;
+      if (!isCoworkErrorBearingMessage(message)) continue;
+      if (hasSuccessfulReplyAfter(messages, message.id)) ids.add(message.id);
+    }
+    return ids;
+  }, [messages]);
 
   /**
    * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句
@@ -6394,6 +6519,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 onOpenLocalService={handleOpenLocalServiceArtifact}
                 onDeployLocalService={handleDeployLocalServiceArtifact}
                 suppressedMessageIds={suppressedErrorIds}
+                supersededBalanceErrorIds={supersededBalanceErrorIds}
                 suppressFailureActivity={Boolean(activeError)}
                 retryingActivity={isLastTurn && isTurnRetrying}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}

@@ -353,8 +353,12 @@ const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.CronAutoFallbackModelUnavailable,
   /**
    * [2026-11-24] 六连败自动关闭：任务开关已拨关，顶上挂「重试」重跑的是
-   * 已停用的任务，语义不成立。结论留对话流（与 1117 拍板的暂停第三态不同：
-   * 这条是收场播报，没有「重新启用」的按钮位诉求）。同族同处置。
+   * 已停用的任务，语义不成立。同族同处置（不上抬 warning）。
+   *
+   * [2026-11-26 用户拍板] 这条连对话流卡片也不再显示（AssistantTurnBlock 按
+   * errorKey 整条隐藏，主进程已停止落库）—— 它是状态播报不是报错，结论在
+   * 定时任务详情页黄条。集合里保留本 key 只作防御：存量消息/旧版主进程若还
+   * 推进来，也绝不占用输入框上方的 warning 位。
    */
   CoworkErrorI18nKey.CronAutoFallbackExhausted,
 ]);
@@ -586,6 +590,17 @@ const messageErrorText = (message: CoworkMessage): string => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : '';
   return errorText || message.content;
 };
+
+/**
+ * [2026-11-27] 这条消息是不是「模型不可用」族报错（引擎 `model not allowed` /
+ * 定时任务闸落的同句系）。只服务于倒扫的历史化豁免（见 resolveActiveCoworkError
+ * 里 [2026-11-27] 那段注释）：静默完成条压不掉它，warning 必须一直挂着直到用户
+ * 换了模型。
+ */
+const isModelUnavailableErrorMessage = (message: CoworkMessage): boolean => (
+  isCoworkErrorBearingMessage(message)
+  && classifyErrorKey(messageErrorText(message)) === CoworkErrorI18nKey.ModelUnavailable
+);
 
 /**
  * 这条错误是不是**上游内容安全审核**拦下来的。
@@ -931,6 +946,19 @@ const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boole
   // 「算得出 contextOverflow 却已经在上面 return null 了」的缝。
   if (isContextOverflowMessage(message)) return true;
   if (scheduledTaskTurn && resolveScheduledTaskOwnErrorKey(message)) return true;
+  // [2026-11-27] 原文分类兜底：裸英文判词（`model not allowed: <provider>/<model>`
+  // 等）在主进程没落 errorKey 的出口（1125 的目录闸红字条就是）与历史消息上，
+  // 前面所有判据全空 —— 按既有口径「有具体原因的一律照旧弹」（2026-09-29），
+  // classifyErrorKey 认得出的非兜底 key 就算 named。现场：模型不可用红字条因
+  // 无 errorKey 被判「说不出原因」整组吞掉，warning 一次不弹（2026-11-27 14:45
+  // 「查询北京天气」，用户原话「应该报错 warning 组件啊」）。兜底 key
+  //（ModelRequestFailed / Unknown）仍排除——那条「不弹」的拍板原样保留。
+  const classifiedFromRawText = classifyErrorKey(messageErrorText(message));
+  if (
+    classifiedFromRawText !== null
+    && classifiedFromRawText !== CoworkErrorI18nKey.ModelRequestFailed
+    && classifiedFromRawText !== CoworkErrorI18nKey.Unknown
+  ) return true;
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (hasStructuredCoworkErrorCause(detail)) return true;
   // 引擎 2026-11-07 起的显式判词（诊断包 d55f55f6）：那轮失败**没有留下任何原始
@@ -1733,7 +1761,26 @@ export const resolveActiveCoworkError = (
       //     报错后跟一条暂停通知，原先被「尾部不是错误」整个吞掉）。
       // 2026-09-29 那条「不再兜底弹条」的拍板不受影响：这里仍只认转录里真实
       // 落下的报错消息，不靠 session 状态硬造。
-      if (isHistoricizingMessage(message)) return null;
+      //
+      // [2026-11-27 用户拍板] 模型不可用族的唯一豁免：静默完成条（Auto 过渡轮
+      // 空产出落下的「无需回复，已正常完成」）压不掉「模型不可用」报错 ——
+      // 现场（14:45「查询北京天气」）：恢复链换回原模型后，钉模型的报错与
+      // 静默条交替出现，静默条算「推进」把 warning 收掉，「当前任务模型已不可
+      // 用，请重新选择」永远挂不到输入框上方；而模型不可用**不是会被对话推进
+      // 消化掉的问题**——任务还钉着那个模型，warning 就该一直在。判据：本条是
+      // 静默完成 + 前面存在模型不可用类报错 → 不算推进（continue 让倒扫命中
+      // 那条报错，warning 由它出面）。其它报错（限流/欠费/…）照旧被静默完成
+      // 历史化；user / 成功 assistant 的推进语义原样保留。
+      if (
+        isHistoricizingMessage(message)
+        && !(
+          message.type === 'system'
+          && message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion
+          && messages.some(earlier => isModelUnavailableErrorMessage(earlier))
+        )
+      ) {
+        return null;
+      }
       continue;
     }
 
@@ -1793,7 +1840,9 @@ export const resolveActiveCoworkError = (
     // 系统级报错（引擎启动 / 网关 / 会话基础设施，见 SYSTEM_LEVEL_ERROR_KEYS）
     // 同样留在对话流里，不上抬 warning —— 2026-11-11 用户拍板：输入框上方的
     // warning 只承接「agent 输入交互 / 上下文输出」这一链路的报错。
-    if (isSystemLevelCoworkError(message)) return null;
+    if (isSystemLevelCoworkError(message)) {
+      return null;
+    }
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;

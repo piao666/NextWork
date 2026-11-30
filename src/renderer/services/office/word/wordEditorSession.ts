@@ -12,6 +12,7 @@ import { i18nService } from '../../i18n';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
 import { OfficeEditorSession, type OfficeSessionContext } from '../core/officeEditorSession';
 import { WordCompositionTracker } from './wordComposition';
+import { isWordEditorReadyForEditing } from './wordEditingReadiness';
 import { createWordFontResolver, prepareWordLayout, type WordFontReportEntry } from './wordFonts';
 import { prepareWordImage, WordImageError } from './wordImages';
 import { insertPictureAtCaret, insertTableAtCaret, type MissedPicture, missedPicture, selectMissedPicture } from './wordInsertion';
@@ -20,7 +21,6 @@ const EDITOR_MODE = { Edit: 'edit', View: 'view' } as const;
 /** How `getEditingMode()` names the viewing mode set through `EDITOR_MODE.View`. */
 const ENGINE_VIEWING_MODE = 'viewing';
 const ZOOM_MODE = { Fit: 'fit', Fixed: 'fixed' } as const;
-const SHAPED_MEASURER = 'shaped';
 const CARET_SELECTOR = '.docx-editor-one-surface__caret';
 const SCROLL_CONTAINER_SELECTOR = '.docx-editor__scroll-container';
 const CSS_PX_PER_POINT = 96 / 72;
@@ -70,7 +70,9 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
 
   constructor(file: OfficeOpenResult<WordPackageInfo>, context: OfficeSessionContext<WordPackageInfo>) {
     super(file, context, {
-      hostClassName: 'docx-editor lobster-word-surface', autosaveDelayMs: AUTOSAVE_DELAY_MS, logTag: '[WordDocument]',
+      hostClassName: 'docx-editor lobster-word-surface',
+      autosaveDelayMs: AUTOSAVE_DELAY_MS,
+      logTag: '[WordDocument]',
       editSafeMaxBytes: OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT.word,
     });
     this.host.addEventListener('keydown', this.noteInput, true);
@@ -173,14 +175,21 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
       }
       pollCount++;
       if (state.parseError) throw new Error(state.parseError);
-      if (!state.isLoading && !state.isOpening && !this.editor.fontMeasurement().resolving) {
+      const measurement = this.editor.fontMeasurement();
+      if (!state.isLoading && !state.isOpening && !measurement.resolving) {
         // Review or protected content is shown as it is, without an editing check.
         if (this.document.locked) break;
         // snapshot.editable includes the current viewing mode, not just file capability.
         this.editor.setMode(EDITOR_MODE.Edit);
-        if (!this.editor.snapshot().editable || this.editor.fontMeasurement().measurer !== SHAPED_MEASURER) {
+        const editSnapshot = this.editor.snapshot();
+        const editMeasurement = this.editor.fontMeasurement();
+        console.debug(`[OfficeDocDiag] word-editor edit-ready editable=${editSnapshot.editable} measurer=${editMeasurement.measurer} resolving=${editMeasurement.resolving} mode=${this.editor.getEditingMode()}`);
+        if (!isWordEditorReadyForEditing(editSnapshot, editMeasurement)) {
           this.editor.setMode(EDITOR_MODE.View);
-          throw new Error('Document cannot be edited with shaped fonts');
+          throw new Error('Document cannot be edited');
+        }
+        if (editMeasurement.measurer === 'fixed') {
+          console.warn('[WordEditor] Editing with fallback font measurement; line and page breaks may differ.');
         }
         break;
       }
@@ -357,5 +366,7 @@ const registry = createOfficeEditorRegistry<WordPackageInfo, WordEditorSession>(
 });
 
 export const acquireWordEditor = registry.acquire;
+/** Persist pending edits before another subsystem reads the file from disk. */
+export const flushOpenWordEditor = registry.flush;
 /** Route refreshes through the live session instead of replacing its Redux artifact bytes. */
 export const refreshOpenWordEditor = registry.refresh;

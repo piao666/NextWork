@@ -86,6 +86,19 @@ svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
  * class，可能由样式表控制），补 `fill:none`；算出来不描边的线补默认描边色。
  * 闭合 path（形状、箭头）和 marker / defs 内的元素不动。
  */
+/*
+ * 2026-11-24（会话 01e03dcb，饼图改环形图）：模型给环形分段 `<circle>` 加了
+ * `vector-effect="non-scaling-stroke"`，dasharray / dashoffset 随之按屏幕像素计算，
+ * SVG 被缩小后屏幕周长变短、偏移却不变，后几段被挤出圆周消失，放大窗口才完整。
+ * `arcs` 兜底历史图：dasharray 一个周期 ≥ 周长 90% 的圆（圆弧分段 / 进度环）去掉
+ * vector-effect（属性与内联 style 都清）。新图由主进程 widgetArcStrokeFix 出图时就去掉。
+ */
+/*
+ * 2026-11-25（用户登录流程图现场）：根 SVG 的 `<title>` 被浏览器显示成原生悬浮提示，鼠标一停就在
+ * 图上弹出「用户登录流程图」方框，用户以为是多画了一个节点。`rootTitle` 把根节点的直接子 `<title>`
+ * 转存到 aria-label（已有则不覆盖）后移除，无障碍信息不丢。只动根上的标题：节点内的 `<title>`
+ * （设计规范允许把副标题 / 备注放进去）仍是悬浮看详情的入口。
+ */
 const SVG_NO_UPSCALE_SCRIPT = `<script data-nextwork-widget-svg-cap>(()=>{
 const roots=()=>[...document.querySelectorAll('svg[viewBox]')].filter(el=>!(el.parentElement&&el.parentElement.closest('svg')));
 const vbOf=el=>{const v=(el.getAttribute('viewBox')||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>0&&v[3]>0?v:null;};
@@ -105,7 +118,14 @@ const open=tag==='path'?!/[zZ]/.test(p.getAttribute('d')||''):true;
 if(open&&!hasFill(p,root))p.style.fill='none';
 const cs=getComputedStyle(p);
 if(cs.stroke==='none'&&(tag==='line'||cs.fill==='none'))p.style.stroke='var(--border-strong, #94a3b8)';}};
-const run=()=>{for(const el of roots()){lines(el);fit(el);cap(el);}};
+const dashLen=raw=>{if(!raw||/^\\s*none\\s*$/i.test(raw))return 0;const v=String(raw).trim().split(/[\\s,]+/).map(parseFloat);if(!v.length||v.some(n=>!Number.isFinite(n)||n<0))return 0;const s=v.reduce((a,b)=>a+b,0);return v.length%2?s*2:s;};
+const arcs=root=>{for(const c of root.querySelectorAll('circle')){
+const ve=c.getAttribute('vector-effect');if(!(ve&&/non-scaling-stroke/i.test(ve))&&!(c.style&&/non-scaling-stroke/i.test(c.style.vectorEffect||'')))continue;
+const r=parseFloat(c.getAttribute('r'));if(!(r>0))continue;
+if(dashLen((c.style&&c.style.strokeDasharray)||c.getAttribute('stroke-dasharray'))<2*Math.PI*r*0.9)continue;
+c.removeAttribute('vector-effect');if(c.style)c.style.vectorEffect='';}};
+const rootTitle=el=>{for(const t of [...el.children]){if((t.tagName||'').toLowerCase()!=='title')continue;const s=(t.textContent||'').trim();if(s&&!el.hasAttribute('aria-label'))el.setAttribute('aria-label',s);t.remove();}};
+const run=()=>{for(const el of roots()){rootTitle(el);lines(el);arcs(el);fit(el);cap(el);}};
 run();addEventListener('DOMContentLoaded',run);addEventListener('load',run);
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
 })();</script>`;
@@ -122,17 +142,24 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  *   - 数据元素：`data-x`（类目）`data-y`（带单位的显示值）`data-series`（系列名，可选）
  *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
  *   - 饼图中心：`<text data-pie-center="label|value|pct">`，悬浮时换成当前段，移开恢复
- * 未标 `data-chart` 的图不受影响，`<title>` 仍是兜底。
- * 标了 `data-chart` 的图在接管时会移除其内全部 `<title>`（根标题先转存到 aria-label），
+ * 2026-11-26（诊断包 7cbfcb81「各星期数据柱状图」悬浮无高亮无准线）：出图模型漏写根上的
+ * `data-chart`，原先整张图静默跳过。现在根上没写（或写了宿主不认的值）时按数据元素推断
+ * （`nwInferKind`，口径同主进程 widgetChartKindFix，但 line 不再核对数据线 —— 宿主兜底宁可
+ * 多给悬浮）：带 data-pct / 圆弧虚线段 → pie，
+ * 有数据 `<rect>` → bar，≥2 个数据 `<circle>` → line；推断出来后补写到根上。
+ * 没有任何 `[data-x][data-y]` 元素的图（流程图等）不受影响，`<title>` 仍是兜底。
+ * 接管的图会移除其内全部 `<title>`（根标题先转存到 aria-label），
  * 否则浏览器原生提示会和宿主提示框叠成两层回显。
  *
- * 纯函数（就近列、分组、提示框定位）单独放在 HELPERS 里，便于单测。
+ * 纯函数（就近列、分组、提示框定位、图型推断）单独放在 HELPERS 里，便于单测。
  */
 const CHART_HOVER_HELPERS = `
 function nwNearestIndex(centers,x){let best=-1,dist=Infinity;for(let i=0;i<centers.length;i++){const d=Math.abs(centers[i]-x);if(d<dist){dist=d;best=i;}}return best;}
 function nwParseBox(raw){const v=String(raw||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?{x0:v[0],y0:v[1],x1:v[2],y1:v[3]}:null;}
 function nwGroupByX(items){const order=[];const map=new Map();for(const it of items){if(!map.has(it.x)){map.set(it.x,[]);order.push(it.x);}map.get(it.x).push(it);}return order.map(k=>({x:k,items:map.get(k)}));}
 function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
+function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(k==='bar'||k==='line'||k==='pie')return k;if(!els.length)return null;
+if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return 'pie';if(els.some(e=>e.tag==='rect'))return 'bar';if(els.filter(e=>e.tag==='circle').length>=2)return 'line';return null;}
 `;
 
 const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
@@ -192,12 +219,15 @@ const cs=getComputedStyle(target);const sw=parseFloat(cs.strokeWidth);if(isPaint
 const swap={label:target.getAttribute('data-x'),value:target.getAttribute('data-y'),pct:target.getAttribute('data-pct')};
 for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttribute('data-pie-center')];if(!v)continue;remember(t,'text',t.textContent);t.textContent=v;}
 showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
-const setup=svg=>{if(svg.__nwChart)return;const kind=(svg.getAttribute('data-chart')||'').toLowerCase();if(kind!=='bar'&&kind!=='line'&&kind!=='pie')return;
+const descOf=el=>{const dash=el.getAttribute('stroke-dasharray')||(el.style&&el.style.strokeDasharray)||'';
+return{tag:el.tagName.toLowerCase(),pct:el.hasAttribute('data-pct'),dashed:!!dash&&!/^\\s*none\\s*$/i.test(dash)};};
+const setup=svg=>{if(svg.__nwChart)return;const kind=nwInferKind(svg.getAttribute('data-chart'),items(svg).map(descOf));if(!kind)return;
+if(svg.getAttribute('data-chart')!==kind)svg.setAttribute('data-chart',kind);
 svg.__nwChart={key:null};
 for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
 const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
 svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
-const run=()=>{for(const svg of document.querySelectorAll('svg[data-chart]'))setup(svg);};
+const run=()=>{for(const svg of document.querySelectorAll('svg'))if(!(svg.parentElement&&svg.parentElement.closest('svg')))setup(svg);};
 const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};
 addEventListener('DOMContentLoaded',run);addEventListener('load',run);addEventListener('blur',clearAll);
 addEventListener('message',e=>{if(e.data&&e.data.type==='openclaw:widget-snapshot-request')clearAll();});

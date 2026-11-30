@@ -14,9 +14,17 @@ export const MemoryProtocol = {
   Write: 'write',
   Edit: 'edit',
   Patch: 'apply_patch',
+  Exec: 'exec',
+  CronTrigger: 'cron',
+  MaxTextCharacters: 500,
 } as const;
 
-const GUARDED_TOOLS: Set<string> = new Set([MemoryProtocol.Write, MemoryProtocol.Edit, MemoryProtocol.Patch]);
+const GUARDED_TOOLS: Set<string> = new Set([
+  MemoryProtocol.Write,
+  MemoryProtocol.Edit,
+  MemoryProtocol.Patch,
+  MemoryProtocol.Exec,
+]);
 const record = (value: unknown): Record<string, unknown> => (
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 );
@@ -74,6 +82,47 @@ export function targetsMemory(targets: string[], cwd: string, workspaces: string
   });
 }
 
+function normalizeCommandPath(value: string): string {
+  const normalized = value.replace(/\\/gu, '/').replace(/\/{2,}/gu, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function extractExecMemoryTargets(command: string): string[] {
+  const targets: string[] = [];
+  const addTarget = (value: string) => {
+    const cleaned = value.trim().replace(/^[\[({\x22']+|[\])},\x22']+$/gu, '');
+    if (/memory\.md/iu.test(cleaned)) targets.push(cleaned);
+  };
+  for (const match of command.matchAll(/([\x22'])([^\r\n]*?memory\.md[^\r\n]*?)\1/giu)) {
+    addTarget(match[2]);
+  }
+  for (const token of command.split(/\s+/u)) {
+    if (!/memory\.md/iu.test(token)) continue;
+    for (const segment of token.split(/[<>=|;&]/u)) addTarget(segment);
+  }
+  return [...new Set(targets)];
+}
+
+export function execTargetsMemory(params: Record<string, unknown>, cwd: string, workspaces: string[]): boolean {
+  const commandValue = params.command;
+  const commands = typeof commandValue === 'string'
+    ? [commandValue]
+    : Array.isArray(commandValue) ? commandValue.filter((value): value is string => typeof value === 'string') : [];
+  const requestedWorkdir = text(params.workdir) || text(params.cwd);
+  const workdir = requestedWorkdir ? path.resolve(cwd, requestedWorkdir) : cwd;
+  return commands.some(command => {
+    if (!/memory\.md/iu.test(command)) return false;
+    if (targetsMemory(extractExecMemoryTargets(command), workdir, workspaces)) return true;
+    const normalizedCommand = normalizeCommandPath(command);
+    return workspaces.some(workspace => {
+      const normalizedWorkspace = normalizeCommandPath(workspace).replace(/\/+$/u, '');
+      const normalizedMemory = normalizeCommandPath(path.join(workspace, MemoryProtocol.FileName));
+      return normalizedCommand.includes(normalizedMemory)
+        || (normalizedCommand.includes(normalizedWorkspace) && /memory\.md/iu.test(command));
+    });
+  });
+}
+
 const plugin = {
   id: MemoryProtocol.PluginId,
   name: 'Memory Write',
@@ -91,12 +140,14 @@ const plugin = {
     };
 
     api.registerTool((ctx: OpenClawPluginToolContext) => {
+      const trigger = text((ctx as OpenClawPluginToolContext & { trigger?: string }).trigger);
       const sessionKey = text(ctx.sessionKey);
       if (sessionKey && ctx.workspaceDir) {
         if (sessionDirectories.size >= 256) sessionDirectories.delete(sessionDirectories.keys().next().value!);
         sessionDirectories.set(sessionKey, ctx.workspaceDir);
       }
-      if (!sessionKey || !text(ctx.agentId) || !canWrite() || !secret || !isTrustedCallback(callbackUrl)) return null;
+      if (trigger === MemoryProtocol.CronTrigger || !sessionKey || !text(ctx.agentId)
+        || !canWrite() || !secret || !isTrustedCallback(callbackUrl)) return null;
       let agentId: string;
       try {
         agentId = resolveSessionAgentIdsStrict({ config: currentConfig(), agentId: ctx.agentId, sessionKey }).sessionAgentId;
@@ -107,23 +158,33 @@ const plugin = {
       return {
         name: MemoryProtocol.ToolName,
         label: 'Memory Write',
-        description: 'Remember one durable fact only when explicitly requested. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
+        description: 'Remember one durable fact only when explicitly requested. Corrections are saved as new memories; existing memories are not edited, deleted, or merged. Exact or near-duplicate writes may be ignored. Uses the active agent memory gate. Never use file tools or shell as a fallback; denied writes are not saved.',
         parameters: {
           type: 'object',
-          properties: { text: { type: 'string', minLength: 1, maxLength: 16384, description: 'One complete durable fact or preference.' } },
+          properties: {
+            text: {
+              type: 'string',
+              minLength: 1,
+              maxLength: MemoryProtocol.MaxTextCharacters,
+              description: `One complete durable fact or preference, up to ${MemoryProtocol.MaxTextCharacters} characters. Split longer content into multiple atomic facts.`,
+            },
+          },
           required: ['text'],
           additionalProperties: false,
         },
         async execute(_id: string, params: unknown, signal?: AbortSignal) {
           try {
             const memoryText = text(record(params).text);
-            if (!canWrite() || !memoryText || Buffer.byteLength(memoryText) > 16_384) throw new Error('Memory writing is disabled or the input is invalid.');
+            if (!canWrite() || !memoryText) throw new Error('Memory writing is disabled or the input is invalid.');
+            if (Array.from(memoryText).length > MemoryProtocol.MaxTextCharacters) {
+              throw new Error(`A single memory can contain at most ${MemoryProtocol.MaxTextCharacters} characters. Split it into multiple atomic facts.`);
+            }
             const timeout = AbortSignal.timeout(timeoutMs);
             const response = await fetch(callbackUrl, {
               method: 'POST',
               redirect: 'error',
               headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
-              body: JSON.stringify({ text: memoryText, agentId, sessionKey }),
+              body: JSON.stringify({ text: memoryText, agentId, sessionKey, ...(trigger ? { trigger } : {}) }),
               signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
             });
             const result = record(await response.json());
@@ -148,19 +209,22 @@ const plugin = {
     api.on(MemoryProtocol.Hook, (event: { toolName: string; params: unknown; derivedPaths?: string[] }, ctx: { agentId?: string; sessionKey?: string }) => {
       if (!GUARDED_TOOLS.has(event.toolName)) return undefined;
       const config = currentConfig();
+      const params = record(event.params);
       const configured = record(record(config).agents).list;
       const agentIds = Array.isArray(configured) ? configured.map(agent => text(record(agent).id)).filter(Boolean) : [];
       if (ctx.agentId) agentIds.push(ctx.agentId);
       const workspaces = [...new Set(agentIds)].flatMap(agentId => {
         try { return [resolveAgentWorkspaceDir(config, agentId)]; } catch { return []; }
       });
-      const targets = [...extractWriteTargets(event.toolName, record(event.params)), ...(event.derivedPaths ?? [])];
+      const targets = [...extractWriteTargets(event.toolName, params), ...(event.derivedPaths ?? [])];
       let cwd = sessionDirectories.get(ctx.sessionKey ?? '');
       if (!cwd && ctx.agentId) {
         try { cwd = resolveAgentWorkspaceDir(config, ctx.agentId); } catch { cwd = undefined; }
       }
       const absoluteTargets = targets.filter(target => path.isAbsolute(target));
-      const blocked = targetsMemory(absoluteTargets, path.parse(process.cwd()).root, workspaces)
+      const blocked = (event.toolName === MemoryProtocol.Exec
+        && execTargetsMemory(params, cwd ?? path.parse(process.cwd()).root, workspaces))
+        || targetsMemory(absoluteTargets, path.parse(process.cwd()).root, workspaces)
         || (cwd && workspaces.length ? targetsMemory(targets, cwd, workspaces) : targets.some(target => path.basename(target).replace(/[. ]+$/u, '').toLowerCase() === MemoryProtocol.FileName.toLowerCase()));
       return blocked ? { block: true, blockReason: 'Agent MEMORY.md is protected. Use memory_write; if unavailable or denied, do not retry with file tools or shell. Manual changes belong in Settings.' } : undefined;
     }, { matcher: [...GUARDED_TOOLS] });

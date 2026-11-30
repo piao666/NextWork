@@ -138,8 +138,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize start bytes=${bytes.byteLength} recovery=${Boolean(opened.recovery)}`);
     // 编辑器大文档闸（2026-11-26，方案 §8.4 B 档：按格式分档，阈值由各自的
     // editor session 传入）。Word 引擎同步解析整个包、全量排版，没有懒加载
-    // 路径，>2MB 拒开编辑；Sheet/Slides 虚拟滚动、按页构建，暂定 8MB。超限拒开
-    // 编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击，要编辑走
+    // 路径，>2MB 拒开编辑；Sheet/Slides 虚拟滚动、按页构建，8MB（2026-11-27 实测回写）。
+    // 超限拒开编辑（TooLarge）：落回只读预览并显示一行轻提示，不弹卡不等点击，要编辑走
     // 系统 Word/WPS。预览链自己的懒加载阈值在 OFFICE_DOC_RENDER_SAFE_MAX_BYTES。
     const limit = this.options.editSafeMaxBytes;
     if (bytes.byteLength > limit) {

@@ -119,3 +119,52 @@ description: Use when stock.
     expect(result.metrics?.rubricBaselineTotal).toBeLessThanOrEqual(RUBRIC_MAX_TOTAL);
   });
 });
+
+/**
+ * 2026-11-25（用户拍板，对齐《自进化对接方案》§六.1）：门控主闸前移到落库前。
+ * rubricGateRejectsProposalContent 供 store 层 writeSkillProposal /
+ * replaceSkillProposalDraft 在落库前调用——Δ < -8 返回 blocked（提案不落库）。
+ */
+describe("rubricGateRejectsProposalContent（生成侧主闸）", () => {
+  it("无 baseline（create 型目标未落盘）→ null（降级放行落库）", () => {
+    expect(rubricGateRejectsProposalContent({ candidateText: BASELINE, baselineText: null })).toBeNull();
+    expect(rubricGateRejectsProposalContent({ candidateText: BASELINE, baselineText: "  " })).toBeNull();
+  });
+
+  it("candidate 缺失 → null（降级放行）", () => {
+    expect(rubricGateRejectsProposalContent({ candidateText: "", baselineText: BASELINE })).toBeNull();
+    expect(rubricGateRejectsProposalContent({ candidateText: null, baselineText: BASELINE })).toBeNull();
+  });
+
+  it("与 evaluator 同口径：劣化 Δ < -8 → blocked + reason 含维度明细", () => {
+    const DEGRADED = `---
+name: stock-analyzer
+description: Use when stock.
+---
+
+随便处理数据，灵活应用。可以理解的是这个技能很有用。
+`;
+    const gate = rubricGateRejectsProposalContent({ candidateText: DEGRADED, baselineText: BASELINE });
+    expect(gate).not.toBeNull();
+    expect(gate!.blocked).toBe(true);
+    expect(gate!.delta).toBeLessThan(RUBRIC_GATE_DELTA_THRESHOLD);
+    expect(gate!.reason).toContain("static rubric gate rejected");
+    expect(gate!.reason).toContain("dim");
+  });
+
+  it("内容不变 / 阈值内 → blocked=false（照常落库）", () => {
+    const gate = rubricGateRejectsProposalContent({ candidateText: BASELINE, baselineText: BASELINE });
+    expect(gate).not.toBeNull();
+    expect(gate!.blocked).toBe(false);
+    expect(gate!.delta).toBe(0);
+  });
+
+  it("与 runRubricCompareEvaluation 的 Δ 数值一致（同一实现）", () => {
+    const DEGRADED = `${BASELINE}\n\n可以理解的是，总而言之这个技能很好。`;
+    const evaluator = runRubricCompareEvaluation(bundle(DEGRADED), bundle(BASELINE));
+    const gate = rubricGateRejectsProposalContent({ candidateText: DEGRADED, baselineText: BASELINE });
+    expect(evaluator).not.toBeNull();
+    expect(gate).not.toBeNull();
+    expect(gate!.delta).toBe(evaluator!.outcome.result.metrics?.rubricDelta);
+  });
+});

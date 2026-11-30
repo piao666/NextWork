@@ -9,6 +9,49 @@ const CROP_MAX_ASPECT = 2;
 // Close-ups that cover most of the image gain nothing over the full image.
 const CROP_FULL_IMAGE_AREA = 0.6;
 const MASK_THRESHOLD = 32;
+const ERASE_MARKER_BGRA = [255, 0, 255, 255] as const;
+export const ImageEraseResultIssue = { Unchanged: 'unchanged', MarkerRemaining: 'marker-remaining' } as const;
+export type ImageEraseResultIssue = typeof ImageEraseResultIssue[keyof typeof ImageEraseResultIssue];
+
+export function createEraseReference(source: Uint8Array, mask: Uint8Array): Uint8Array {
+  if (source.length !== mask.length || source.length % 4 !== 0) throw new Error('Image erase reference dimensions differ');
+  const reference = new Uint8Array(source);
+  for (let offset = 0; offset < mask.length; offset += 4) {
+    if (Math.max(mask[offset], mask[offset + 1], mask[offset + 2]) >= MASK_THRESHOLD) {
+      reference.set(ERASE_MARKER_BGRA, offset);
+    }
+  }
+  return reference;
+}
+
+export function imageEraseResultIssue(source: Uint8Array, mask: Uint8Array, result: Uint8Array): ImageEraseResultIssue | undefined {
+  if (source.length !== mask.length || source.length !== result.length || source.length % 4 !== 0) {
+    throw new Error('Image erase result dimensions differ');
+  }
+  let markedPixels = 0;
+  let changedPixels = 0;
+  let markerPixels = 0;
+  let totalDifference = 0;
+  const isMarker = (pixels: Uint8Array, offset: number) => pixels[offset] >= 160 && pixels[offset + 2] >= 160
+    && Math.min(pixels[offset], pixels[offset + 2]) - pixels[offset + 1] >= 100;
+  for (let offset = 0; offset < mask.length; offset += 4) {
+    if (Math.max(mask[offset], mask[offset + 1], mask[offset + 2]) < MASK_THRESHOLD) continue;
+    markedPixels++;
+    let maxDifference = 0;
+    for (let channel = 0; channel < 3; channel++) {
+      const difference = Math.abs(source[offset + channel] - result[offset + channel]);
+      totalDifference += difference;
+      maxDifference = Math.max(maxDifference, difference);
+    }
+    if (maxDifference >= 12) changedPixels++;
+    if (isMarker(result, offset) && !isMarker(source, offset)) markerPixels++;
+  }
+  if (!markedPixels || totalDifference / (markedPixels * 3) < 2 || changedPixels / markedPixels < 0.01) {
+    return ImageEraseResultIssue.Unchanged;
+  }
+  if (markerPixels / markedPixels >= 0.01) return ImageEraseResultIssue.MarkerRemaining;
+  return undefined;
+}
 
 /** Bounds of the marked (white) area in an Electron BGRA bitmap, or undefined when nothing is marked. */
 export function imageMaskBounds(mask: Uint8Array, width: number): ImageEditRect | undefined {

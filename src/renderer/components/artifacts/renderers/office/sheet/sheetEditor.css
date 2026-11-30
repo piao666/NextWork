@@ -44,6 +44,8 @@
 .lobster-sheet-mount { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 /* Univer sizes itself to its container; the host fills the mount point. */
 .lobster-sheet-surface { position: absolute; inset: 0; }
+/* Sheet tabs remain reachable through wheel scrolling and the worksheet list menu. */
+.lobster-sheet-surface [data-u-comp="sheet-bar-scroll-buttons"] { display: none; }
 .lobster-sheet-chart-frame { position: relative; width: 100%; height: 100%; }
 .lobster-sheet-chart { width: 100%; height: 100%; background: #fff; }
 /* The title edited in place, where ECharts draws it (18 px, centered, 8 px from the top). */

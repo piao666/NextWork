@@ -52,7 +52,10 @@ export function listSkillEvolutionCandidates(params: {
     }
     candidates.push({ skillFile, basis: verdict.basis, value: verdict.value });
   }
-  // 达标的排在前面：confirmed 口径优先于冷启动口径（后者是过渡兜底）。
+  // 2026-11-25 注释修订（对齐《自进化对接方案》§一/§三）：原注释「confirmed
+  // 口径优先于冷启动口径（后者是过渡兜底）」已过时——冷启动 1120 拍板撤除
+  // （单一链路），isSkillEvolutionTriggered 的 basis 恒为 "confirmed"，此排序
+  // 分支实际不再区分口径，仅按 value 降序。保留结构兼容，勿据旧注释恢复冷启动。
   return candidates.toSorted((left, right) => {
     if (left.basis !== right.basis) {
       return left.basis === "confirmed" ? -1 : 1;

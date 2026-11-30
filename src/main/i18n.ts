@@ -457,8 +457,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorCronAutoFallbackEngaged: '这个任务已连续失败 {count} 次，接下来会自动换其他模型运行。运行成功后会自动换回原来的模型。',
     coworkErrorCronAutoFallbackModelUnavailable: '这个任务原本指定的模型 {model} 已不在可用模型列表中，目前由自动选择的模型继续执行。请在任务设置里重新选择模型，保存后即恢复为你指定的模型。',
     // [2026-11-16] Auto 兜底用尽：连 6 次失败（3 次原模型 + 3 次自动换模型），
-    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。落点见
-    // CoworkErrorI18nKey.CronAutoFallbackExhausted。
+    // 任务开关已自动关闭（配置与历史保留，可手动重新开启）。
+    // [2026-11-26 用户拍板] 这条不再进对话流（状态播报不是报错）；文案保留用于
+    // 识别存量消息。见 CoworkErrorI18nKey.CronAutoFallbackExhausted。
     coworkErrorCronAutoFallbackExhausted: '这个任务自动换模型后仍连续失败，已达 6 次，任务已自动关闭。可以重新开启任务，或检查任务配置和模型。',
     // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
     // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
@@ -489,6 +490,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // ⚠️ 与 renderer 侧一字不差（渲染侧判「这条说没说清原因」是整句比对）。
     coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
     coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
+    coworkErrorCanvasGeometryUnresolvedNotice: '这张图的排版可能还有问题（如节点重叠、连线未接上），可以让我重新画一版。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
     // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
@@ -1148,6 +1150,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // verbatim resend is bound to hit the same wall. Keep identical to renderer/services/i18n.ts.
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
     coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
+    coworkErrorCanvasGeometryUnresolvedNotice: 'The layout of this diagram may still have problems (such as overlapping nodes or unconnected lines). You can ask me to draw it again.',
     // The engine refused a session key that carries no agent namespace (an old conversation
     // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
     // the user can act on: which conversation, retry, and the fallback if retrying fails.

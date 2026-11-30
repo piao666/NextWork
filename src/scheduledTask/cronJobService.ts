@@ -5,6 +5,8 @@ import {
   CoworkErrorI18nKey,
 } from '../common/coworkErrorClassify';
 import { recordGatewayConnectionEvent } from '../main/libs/agentEngine/gatewayConnectionDiagnostics';
+import { isServerCatalogModelAvailable } from '../main/libs/claudeSettings';
+import { t } from '../main/i18n';
 import {
   isManagedSessionKey,
   parseChannelSessionKey,
@@ -37,7 +39,6 @@ import {
 } from './constants';
 import {
   clearAutoFallbackLedger,
-  markAutoFallbackRestoreBlocked,
   readAutoFallbackLedger,
   writeAutoFallbackLedger,
 } from './cronAutoFallbackLedger';
@@ -401,8 +402,24 @@ interface CronJobServiceDeps {
    */
   isModelAllowedByEngine?: (modelRef: string) => boolean | null;
   /**
+   * [2026-11-25] 发起前预检拦截（手动运行/超时重试/空产出补跑共用入口 runJob）：
+   * 任务钉的模型**确定不在服务端目录**（isServerCatalogModelAvailable === false，
+   * 口径 = 以后端 modellist 为准，不以 NewAPI 通道行为为准）时，run 直接不发给
+   * 引擎（落点 openclawRuntimeAdapter.surfaceCronModelUnavailableBlocked，往该
+   * 任务的会话补一条「模型已不可用」提示条）。同步、不许抛（runJob 的预检侧
+   * 自己兜异常）。判定为 null（目录未加载/手选专用模型/ref 空）一律放行。
+   */
+  onPinnedModelUnavailableRunBlocked?: (info: {
+    jobId: string;
+    /** 任务钉住的模型（payload.model 原值，含 provider 前缀）。 */
+    model: string;
+  }) => void;
+  /**
    * [2026-11-16] Auto 兜底也没救回来（6 连败）→ 任务已自动关闭，往会话里补
-   * 一条结论（落点 openclawRuntimeAdapter.surfaceCronAutoFallbackExhausted）。
+   * 一条结论。
+   * [2026-11-26 用户拍板撤销] 结论播报不再进对话流（那是状态提示、不是报错；
+   * 对话只展示当轮真实失败原文）。main 侧已不再接线 onAutoFallbackExhausted，
+   * 钩子保留为可选扩展点；结论由详情页黄条承担。
    * 与 onTimeoutRetriesExhausted 同纪律：只补结论、不动状态（各轮失败早由
    * 各自出口落过了），只在「刚好第 6 次失败的那一跳」唤起一次。同步、不许抛。
    */
@@ -1304,6 +1321,11 @@ export class CronJobService {
   }) => void;
   /** 见 CronJobServiceDeps.isModelAllowedByEngine（1124 恢复前预检）。 */
   private readonly isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+  /** 见 CronJobServiceDeps.onPinnedModelUnavailableRunBlocked（1125 发起前预检拦截）。 */
+  private readonly onPinnedModelUnavailableRunBlocked?: (info: {
+    jobId: string;
+    model: string;
+  }) => void;
   /** [2026-11-16] Auto 兜底动作（切 Auto / 恢复 / 六连败关闭）在途的 jobId 集合：
    *  动作本身是异步 cron.update，落库前下一轮 poll 可能又观察到同一个失败跳变 ——
    *  没有这道闸会重复发起（engaged 通知也会重复落）。动作结束（成功或失败）移除。 */
@@ -1320,6 +1342,11 @@ export class CronJobService {
    *  扣一次，最多 3 次；观察到该任务跑成一轮（lastStatus=success）就清零 —— 账记
    *  的是「连续失败」，不是任务终身额度。进程内存态，重启清零（同限流账本取舍）。 */
   private timeoutRetryAttempts: Map<string, number> = new Map();
+  /** [2026-11-27] jobId -> 引擎重启打断的重跑已用次数（maybeScheduleInterrupted
+   *  Rerun）：每 job 每进程最多 2 次（防引擎频繁重启下转圈）。进程内存态。 */
+  private interruptedRerunAttempts: Map<string, number> = new Map();
+  /** [2026-11-27] 正在等延迟触发重跑的 job（去重：同一失败跳变只登记一次）。 */
+  private pendingInterruptedReruns: Set<string> = new Set();
   /** Synchronous jobId -> name cache, populated during polling. */
   private jobNameCache: Map<string, string> = new Map();
   /** Synchronous jobId → 任务钉住的模型（payload.model）。空串表示这个 job 没钉
@@ -1363,6 +1390,12 @@ export class CronJobService {
   /** [2026-11-16] Auto 兜底也没救回来的阈值：6 连败（3 次原模型 + 3 次 Auto）→
    *  任务开关拨到关闭（enabled=false，任务本体/配置/历史保留，用户可手动重开）。 */
   private static readonly AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS = 6;
+  /** [2026-11-27] 引擎重启打断的重跑上限（每 job 每进程）：防「引擎频繁重启 +
+   *  重跑又被打断」的循环。 */
+  private static readonly INTERRUPTED_RERUN_MAX_ATTEMPTS = 2;
+  /** [2026-11-27] 引擎重启打断的重跑延迟：观察到失败时 cron.list 已通，但引擎
+   *  startup 尾段还差几秒 —— 留个窗口再跑（runJob 内部还会等 ensureGatewayReady）。 */
+  private static readonly INTERRUPTED_RERUN_DELAY_MS = 10_000;
 
   constructor(deps: CronJobServiceDeps) {
     this.getGatewayClient = deps.getGatewayClient;
@@ -1377,6 +1410,7 @@ export class CronJobService {
     this.onAutoFallbackExhausted = deps.onAutoFallbackExhausted;
     this.onAutoFallbackRestoreBlocked = deps.onAutoFallbackRestoreBlocked;
     this.isModelAllowedByEngine = deps.isModelAllowedByEngine;
+    this.onPinnedModelUnavailableRunBlocked = deps.onPinnedModelUnavailableRunBlocked;
     this.getSessionModelForRun = deps.getSessionModelForRun;
     this.getCronEmptyRunSupersededRunIds = deps.getCronEmptyRunSupersededRunIds;
     this.taskSnapshot = deps.taskSnapshot;
@@ -1865,6 +1899,14 @@ export class CronJobService {
     // 判一次：已达阈值且仍钉着模型 → 先把 payload.model 清空再跑。失败不拦跑
     //（预检异常/在途冲突时行为退回旧行为，兜底交给 poll）。
     await this.maybeEngageAutoFallbackBeforeManualRun(id);
+    // [2026-11-25] 发起前预检（口径：以后端模型列表为准）：任务钉的模型确定已
+    // 不在服务端目录 → 这轮不发给引擎，直接抛错（三个调用方——手动运行 IPC、
+    // 超时重试、空产出补跑——都有 catch：手动运行把它展示给用户，无人值守路径
+    // 记 warn 不影响主流程），并经钩子往任务会话落一条「模型已不可用」提示条。
+    // 注意顺序在 maybeEngageAutoFallbackBeforeManualRun 之后：已达失败阈值的任务
+    // 先被切到 Auto（payload.model 清空），Auto 兜底轮不该被本闸拦下。
+    // 判定只拦「确定不在」（=== false）；目录未加载/手选专用模型/ref 为空一律放行。
+    await this.rejectRunForUnavailablePinnedModel(id);
     const client = await this.client();
     const result = await client.request<{
       ok?: boolean;
@@ -2289,6 +2331,10 @@ export class CronJobService {
     this.runningJobIds.clear();
     this.fastPollUntilMs = 0;
     this.firstPollDone = false;
+    // [2026-11-27] 引擎重启打断的重跑登记一并撤掉：轮询停了没人观察状态，悬着的
+    // 延迟重跑只会在引擎早关掉之后凭空触发一次 cron.run（与限流重试同取舍）。
+    this.pendingInterruptedReruns.clear();
+    this.interruptedRerunAttempts.clear();
   }
 
   /**
@@ -2368,6 +2414,8 @@ export class CronJobService {
             // 时引擎（热）重启」的丢事件形态；跨进程丢事件（事件早于 ws 握手）由
             // 首轮分支那道例外补。钩子自带五层幂等闸，重复观察无害。
             this.maybeReconcileInterruptedRun(job, task);
+            // [2026-11-27] 引擎重启打断 → 等引擎就绪后自动重跑（见方法注释）。
+            this.maybeScheduleInterruptedRerun(job, task);
             // 限流那条与上面两条同源：都只在**观察到状态跳变**时动手 —— app 启动后
             // 才看到的历史失败不重跑（首轮 `previousHash === undefined` 那道闸已经
             // 挡掉了），用户手点「运行」走的是另一条路（handlers 里的 run）。
@@ -2515,6 +2563,50 @@ export class CronJobService {
     } catch (error) {
       console.warn(`[CronJobService] interrupted-run reconcile hook failed for job ${job.id}:`, error);
     }
+  }
+
+  /**
+   * [2026-11-27] 引擎重启打断的那轮 → 等引擎就绪后自动重跑（用户拍板「能不能等
+   * 引擎启动完了再执行，非要卡在报错么」）。现场 2026-11-27 09:45：09:42:39 登出
+   * 触发引擎硬重启（40s 冷启动），09:45:04 的 cron 轮恰在启动窗口里起飞，引擎
+   * startup repair 把它判成「cron: job interrupted by gateway restart」→ 此前
+   * **没有任何 auto-retry 钩子认领这种失败**（errorKey=InterruptedByRestart，
+   * 日志「NO auto-retry hook claims」），轮躺平在 error、连败计数还被污染 ——
+   * 明明是引擎的锅，却给兜底计数 +1。
+   *
+   * 与超时重跑（maybeAutoRetryTimedOutRun）同款纪律：同模型/当前任务状态原样
+   * 重跑（runJob —— 若任务已切 Auto 就照 Auto 跑；钉的模型若已下架会被发起前
+   * 预检拦下，红字早落过，这里 catch 掉即可）。runJob 内部走 ensureGatewayReady，
+   * 引擎若还没就绪会等它 —— 「等引擎启动完了再执行」正是靠这一腿。
+   *
+   * 防循环：每 job 每进程最多 2 次（引擎频繁重启的极端下不至于转圈）；仅在
+   * **状态跳变**分支登记（本进程活着观察到的），跨进程历史失败不追溯（首轮
+   * previousHash===undefined 的既有取舍，与超时/兜底同闸）。延迟 10s 触发：给
+   * 引擎 startup 尾段留窗口（观察到失败时 cron.list 已通，但完整 ready 还差几秒）。
+   */
+  private maybeScheduleInterruptedRerun(job: GatewayJob, task: ScheduledTask): void {
+    if (task.state.lastStatus !== TaskStatus.Error) return;
+    const lastError = task.state.lastError ?? '';
+    if (classifyErrorKey(lastError) !== CoworkErrorI18nKey.CronRunInterruptedByRestart) return;
+    const attempts = this.interruptedRerunAttempts.get(job.id) ?? 0;
+    if (attempts >= CronJobService.INTERRUPTED_RERUN_MAX_ATTEMPTS) return;
+    if (this.pendingInterruptedReruns.has(job.id)) return;
+
+    this.pendingInterruptedReruns.add(job.id);
+    this.interruptedRerunAttempts.set(job.id, attempts + 1);
+    console.log(
+      `[CronJobService] job ${job.id} was interrupted by a gateway restart → re-running it `
+      + `once the engine settles (attempt ${attempts + 1}/${CronJobService.INTERRUPTED_RERUN_MAX_ATTEMPTS}).`,
+    );
+    setTimeout(() => {
+      this.pendingInterruptedReruns.delete(job.id);
+      void this.runJob(job.id).catch(error => {
+        console.warn(
+          `[CronJobService] interrupted-run rerun failed for job ${job.id}:`,
+          error,
+        );
+      });
+    }, CronJobService.INTERRUPTED_RERUN_DELAY_MS);
   }
 
 
@@ -2754,6 +2846,38 @@ export class CronJobService {
   }
 
   /**
+   * [2026-11-25] 发起前预检闸（runJob 的所有来路共用：手动运行 IPC、超时重试、
+   * 空产出补跑）。口径（产品/算法拍板）：**以后端模型列表（modellist）为准，
+   * 列表里没有 = 不可用**，不以 NewAPI 通道的实际行为为准——现场 job 5ae2d03a
+   * 「查询北京天气」：qwen3.5-plus 已从目录下架，上游通道却仍 200、引擎 allowlist
+   * 又因 config 重写漂移而放行，任务在「模型不可用」红字下跑成「成功 24.6s」。
+   * 确定不在目录（isServerCatalogModelAvailable === false）→ 这轮不发给引擎：
+   * 抛错（调用方各自 catch：手动运行展示给用户，无人值守路径记 warn）+ 经钩子
+   * 往任务会话落一条「模型已不可用」提示条。
+   *
+   * 判不了（null：目录未加载、手选专用模型、ref 空）与预检自身异常一律放行 ——
+   * 与 isModelAllowedByEngine 同一条纪律：宁可判不了，绝不误判拦下好任务。
+   */
+  private async rejectRunForUnavailablePinnedModel(id: string): Promise<void> {
+    const job = await this.getJobRaw(id);
+    if (!job || job.payload?.kind !== PayloadKind.AgentTurn) return;
+    const pinnedModel = (job.payload.model ?? '').trim();
+    if (!pinnedModel) return; // 未钉模型（Auto / systemEvent 类）不归本闸管。
+    if (isServerCatalogModelAvailable(pinnedModel) !== false) return;
+
+    console.log(
+      `[CronJobService] job ${id} pinned model "${pinnedModel}" is no longer in the server `
+      + 'model catalog; blocking the run before it reaches the engine.',
+    );
+    try {
+      this.onPinnedModelUnavailableRunBlocked?.({ jobId: id, model: pinnedModel });
+    } catch (error) {
+      console.warn(`[CronJobService] model-unavailable notice hook failed for job ${id}:`, error);
+    }
+    throw new Error(t('scheduledTasksFormValidationModelUnavailable'));
+  }
+
+  /**
    * [2026-11-24] 手动执行入口（runJob：错误条重试 / 详情页立即运行 / 超时空跑
    * 补跑）的 Auto 兜底前置。判据与 poll 侧 maybeEngageAutoFallback 完全同源
    *（引擎 job.state.consecutiveErrors >= 阈值 且 payload.model 非空），只是
@@ -2850,17 +2974,13 @@ export class CronJobService {
     const entry = readAutoFallbackLedger(db, jobId);
     if (!entry) return;
 
-    // [2026-11-24] 恢复前预检（治本）：原模型已被移出引擎 allowlist（模型下架/
-    // 渠道清退）时恢复 = 复活死循环——「切 Auto → 成功 → 恢复 → 起跑秒拒 ×N →
-    // 再切 Auto」每 15 分钟转一圈（现场 job 5ae2d03a「查询北京天气」：模型
-    // lobsterai-server/qwen3.5-plus 被清退，13:41-13:53 转了 4 圈）。这种「成功
-    // 也治不好原模型」的确定性失败，出路是提示用户重选模型，而不是反复回装。
-    // 只信「确定不在」（=== false）；判不了（null / 钩子缺席）维持旧行为照恢复
-    //——预检是优化不是闸，别把「读不到配置」误当成「模型没了」。
-    if (this.isModelAllowedByEngine?.(entry.originalModel) === false) {
-      this.blockAutoFallbackRestore(db, jobId, entry);
-      return;
-    }
+    // [2026-11-27 用户拍板「改回去」] 撤销 1124 的恢复前预检：**Auto 成功一律
+    // 换回原模型**——哪怕模型确定已下架（用户原话：「成功后重新换回原来的模型，
+    // 重复 1-3 次报错」；确认接受循环后果）。预检曾以「死循环治不好」为由留在
+    // Auto 静默跑，但用户明确要回这个循环：失败就是失败（1-3 次原模型报错）、
+    // 成功就是成功（第 4 次起 Auto 跑成、换回）、循环重复——任务配置永远跟着
+    // 用户钉的模型走，不被系统永久旁路。1124 的死循环现场不再算问题。
+    // isModelAllowedByEngine 钩子保留（判据还有别的消费面），这里不再调用。
 
     this.autoFallbackActionsInFlight.add(jobId);
     console.log(
@@ -2903,45 +3023,6 @@ export class CronJobService {
         this.autoFallbackActionsInFlight.delete(jobId);
       }
     })();
-  }
-
-  /**
-   * [2026-11-24] 恢复受阻（预检判原模型确定不在引擎 allowlist）：不恢复、任务
-   * 留在 Auto 继续跑（产出不断），台账打 restoreBlockedNotifiedAtMs 标记并往
-   * 会话补**一次**「请重新选模型」提示。之后每轮成功都会再撞预检，靠标记去重。
-   *
-   * 出口收敛：用户在表单里重选模型（updateJob 非空 model 清台账，1124 判据）/
-   * 原模型回到 allowlist（下一轮成功走正常恢复，恢复时清台账）——两种都会把
-   * 标记连同台账一起消亡，不存在「永久卡死在提示态」。标记写不进（db 抖动）
-   * 就整条跳过：宁可漏提示也别重复刷屏（下一轮成功会再试一次）。
-   *
-   * 同步（在 poll 尾段被调）、不许抛。
-   */
-  private blockAutoFallbackRestore(
-    db: import('better-sqlite3').Database,
-    jobId: string,
-    entry: { originalModel: string; restoreBlockedNotifiedAtMs?: number },
-  ): void {
-    if (entry.restoreBlockedNotifiedAtMs) return; // 已提示过：保持 Auto 静默跑。
-    console.warn(
-      `[CronJobService] job ${jobId} succeeded on Auto fallback but the pinned model `
-      + `"${entry.originalModel}" is no longer allowed by the engine → keeping Auto and `
-      + `asking the user to re-pick the model (no restore loop).`,
-    );
-    try {
-      markAutoFallbackRestoreBlocked(db, jobId);
-    } catch (error) {
-      console.warn(
-        `[CronJobService] failed to mark restore-blocked for job ${jobId}; skipping the notice this round.`,
-        error,
-      );
-      return;
-    }
-    try {
-      this.onAutoFallbackRestoreBlocked?.({ jobId, originalModel: entry.originalModel });
-    } catch (error) {
-      console.warn(`[CronJobService] auto-fallback restore-blocked hook failed:`, jobId, error);
-    }
   }
 
   /**

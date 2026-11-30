@@ -36,6 +36,7 @@ import {
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
 import {
+  type CoworkPastedTextBlock,
   createPastedTextAttachment,
   isPastedTextAttachment,
   shouldPasteAsTextCard,
@@ -118,6 +119,7 @@ import {
   setSessionInputLocked,
   setSteerDraft,
   updateCurrentSessionModelOverride,
+  updateDraftAttachmentProgress,
   updateSessionGoal,
   upsertDraftAttachment,
 } from '../../store/slices/coworkSlice';
@@ -311,6 +313,9 @@ const IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION = 2048;
 const IMAGE_ATTACHMENT_RUNTIME_MIN_DIMENSION = 768;
 const IMAGE_ATTACHMENT_RUNTIME_QUALITY_STEPS = [0.86, 0.8, 0.74, 0.68, 0.6, 0.52, 0.46];
 const INLINE_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+// 非图片大文件的纯视觉占位动画阈值/时长（拍板 B，2026-11-26）：添加瞬时但有确认感。
+const ATTACHMENT_VISUAL_PROGRESS_MIN_BYTES = 4 * 1024 * 1024;
+const ATTACHMENT_VISUAL_PROGRESS_DURATION_MS = 800;
 
 const isImagePath = (filePath: string): boolean => {
   return isImageAttachmentLike({ path: filePath, isImage: false });
@@ -339,10 +344,14 @@ const showToast = (message: string): void => {
  * 「页数超限」「体积超限」都必须**明确拒绝并说明**，不能静默只带前几页 ——
  * 静默丢内容正是这次要修的毛病。
  */
-const readPdfAsImageDataUrls = async (filePath: string, fileName: string): Promise<string[] | null> => {
+const readPdfAsImageDataUrls = async (
+  filePath: string,
+  fileName: string,
+  onProgress?: (donePages: number, totalPages: number) => void,
+): Promise<string[] | null> => {
   let result: Awaited<ReturnType<typeof renderPdfPagesForVision>>;
   try {
-    result = await renderPdfPagesForVision(filePath);
+    result = await renderPdfPagesForVision(filePath, onProgress);
   } catch (error) {
     console.error('[CoworkPromptInput] PDF vision render threw:', error);
     showToast(i18nService.t('coworkPdfRenderFailed').replace('{name}', fileName));
@@ -537,6 +546,8 @@ export interface CoworkPromptInputRef {
   setImageAttachments: (images: CoworkImageAttachment[]) => void;
   /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
   setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => void;
+  /** 追加长文本卡片（用于重新编辑消息时还原大段粘贴） */
+  addPastedTexts: (blocks: CoworkPastedTextBlock[]) => void;
   /** 插入浏览器注释截图和注释文本 */
   insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => void;
   /** 聚焦输入框 */
@@ -1229,6 +1240,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     },
     setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => {
       dispatch(setDraftSelectedTextSnippets({ draftKey, snippets }));
+    },
+    addPastedTexts: (blocks: CoworkPastedTextBlock[]) => {
+      for (const block of blocks) {
+        dispatch(addDraftAttachment({
+          draftKey,
+          attachment: createPastedTextAttachment(block.text),
+        }));
+      }
     },
     insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => {
       const now = Date.now();
@@ -2218,10 +2237,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     // 无会话草稿时，以 Agent 绑定技能为标准源兜底，
     // 避免切员工后被陈旧/空的草稿覆盖导致弹窗不复选。
+    // 2026-11-25 bug2：员工没绑技能时也必须 dispatch（空数组）—— 原来的
+    // `.length` 守卫会整个跳过重置，上一个上下文手选的技能就这么跨会话残留
+    // （「没带技能的员工，新对话却带上了之前选的技能」正是这个形状）。
     const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent?.skillIds?.length) {
-      dispatch(setActiveSkillIds(bindAgent.skillIds));
-    }
+    dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
     // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
     // 要重跑一次，把第一帧误灌进来的员工技能清掉。
@@ -2479,9 +2499,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const failures: string[] = [];
     for (const attachment of pending) {
       if (isPdfFilePath(attachment.path)) {
-        const dataUrls = await readPdfAsImageDataUrls(attachment.path, attachment.name);
+        // 发送时刻补渲染同样可达数十秒：就地给已有卡挂上进度条（update 只写
+        // uploadProgress，不动 dataUrl(s)），渲染完 upsert 正式卡时自然抹掉。
+        dispatch(updateDraftAttachmentProgress({ draftKey, path: attachment.path, progress: 0 }));
+        const dataUrls = await readPdfAsImageDataUrls(attachment.path, attachment.name, (done, total) => {
+          if (total > 0) {
+            dispatch(updateDraftAttachmentProgress({ draftKey, path: attachment.path, progress: done / total }));
+          }
+        });
         if (!dataUrls || dataUrls.length === 0) {
           failures.push(attachment.name);
+          // 失败：抹掉刚挂上的进度标记，卡片恢复普通形态（失败不落 dataUrls，
+          // 与修复前行为一致 —— 原样纯路径继续走）。
+          dispatch(upsertDraftAttachment({ draftKey, attachment: { ...attachment, uploadProgress: undefined } }));
           continue;
         }
         const next: CoworkAttachment = { ...attachment, isImage: true, dataUrls, dataUrl: undefined };
@@ -2522,6 +2552,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }, [dispatch, draftKey, modelSupportsImage]);
 
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button') => {
+    // 附件还在准备中（占位卡带 uploadProgress）：拦住全部提交路径 —— 附件此刻没有
+    // dataUrl(s)，PDF 会被 hydrateVisionAttachments 再渲一遍、与进行中的渲染并发。
+    // Enter 键不走按钮的 disabled，必须在这里再拦一道。读 store 而非闭包 attachments，
+    // 免得把巨型 useCallback 的 deps 再搅一层。
+    {
+      const currentAttachments = store.getState().cowork.draftAttachments[draftKey] ?? [];
+      if (currentAttachments.some(attachment => typeof attachment.uploadProgress === 'number')) {
+        showToast(i18nService.t('coworkAttachmentPreparing'));
+        return;
+      }
+    }
     let effectiveSubmitMethod = submitMethod;
     const btwCommand = !goalInputActive && !steerInputActive && !isVoiceRecording
       ? parseCoworkBtwCommand(value)
@@ -3258,14 +3299,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   });
 
   const handleSelectSkill = useCallback((skill: Skill) => {
-    console.log('[SkillSync] handleSelectSkill 触发', {
-      skillId: skill.skillKey,
-      skillName: skill.name,
-      agentId: currentAgentId,
-      agentName: agents.find((a) => a.id === currentAgentId)?.name,
-      currentActiveSkillIds: activeSkillIds,
-      willSelect: !activeSkillIds.includes(skill.skillKey),
-    });
     const willSelect = !activeSkillIds.includes(skill.skillKey);
     setExplicitlySelectedSkillIds(currentIds => (
       willSelect
@@ -3273,24 +3306,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         : currentIds.filter(skillId => skillId !== skill.skillKey)
     ));
     dispatch(toggleActiveSkill(skill.skillKey));
-    // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
-    // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
-    //
-    // 定时任务会话里不写回：那种会话的技能本就该恒为空（口径见
-    // draftIsScheduledTaskSession 的注释），在这里勾一下就把数字员工的技能配置改掉，
-    // 是把「这一轮想用一下」误当成「这个员工以后都要用」。
-    const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent && bindAgent.id !== 'main' && !draftIsScheduledTaskSession) {
-      const nextIds = willSelect
-        ? [...activeSkillIds, skill.skillKey]
-        : activeSkillIds.filter((skillKey) => skillKey !== skill.skillKey);
-      console.log('[SkillSync] 写回 agent', {
-        agentId: bindAgent.id,
-        nextSkillIds: nextIds,
-      });
-      void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
-    }
-  }, [activeSkillIds, agents, currentAgentId, dispatch, draftIsScheduledTaskSession]);
+    // 2026-11-25 拍板：弹窗勾选不再写回数字分身的持久配置。原先非 main 员工
+    // 勾一下就 updateAgent(skillIds)，把「这一轮想用一下」误当成「这个员工以后
+    // 都要用」——用户在分身对话里勾了技能，新建对话就把旧勾选当默认技能带
+    // 出来，正是 2026-11-25 报的「技能被带入新对话」。分身的持久技能只在
+    // 「我的员工」设置里配；弹窗勾选 = 当前会话一次性值，与首页手选同口径。
+    // 定时任务会话技能恒为空的口径不变（见 draftIsScheduledTaskSession 注释）。
+  }, [activeSkillIds, dispatch]);
 
   const handleRemoveVisibleSkill = useCallback((skillId: string) => {
     setExplicitlySelectedSkillIds(currentIds => currentIds.filter(id => id !== skillId));
@@ -3537,6 +3559,131 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
   }, [dispatch, draftKey]);
 
+  // ── 大文件占位上传（2026-11-26）──────────────────────────────────────────
+  // 添加大文件后「读 dataUrl / 渲 PDF 页」要跑数秒到数十秒，期间输入框先落一张占位
+  // 灰卡 + 底部进度条（AttachmentCard 认 uploadProgress），否则用户以为没传上。
+  // 进度两层：真实进度（PDF 页 done/total、FileReader loaded/total）优先；拿不到事件
+  // 的阶段（readFileAsDataUrl IPC、saveInlineFile 的 base64 传输）由 ticker 伪进度兜
+  // 底，渐近 0.9、绝不满格 —— 完成瞬间占位删除、原 addAttachment 落正式卡（去重与
+  // knowledgeAudit 副作用原封不动），不存在「卡在 99%」。
+  // 剪贴板文件没有 nativePath：占位用 `staging:` 伪 path 贯穿，完成时删占位换正式卡
+  // （key 变化重挂一次，形态近似无感）。
+  interface PendingUploadEntry {
+    real: number | null;
+    fake: number;
+    timer: ReturnType<typeof setInterval> | null;
+  }
+  const pendingUploadsRef = useRef(new Map<string, PendingUploadEntry>());
+
+  useEffect(() => () => {
+    // 卸载即清：draftAttachments 本就随会话走，ticker 不清会往新会话里 dispatch。
+    for (const entry of pendingUploadsRef.current.values()) {
+      if (entry.timer) clearInterval(entry.timer);
+    }
+    pendingUploadsRef.current.clear();
+  }, []);
+
+  const reportAttachmentProgress = useCallback((path: string, progress: number) => {
+    const entry = pendingUploadsRef.current.get(path);
+    if (!entry) {
+      console.warn('[AttachmentUpload] reportAttachmentProgress skipped: no pending entry', { path, progress });
+      return;
+    }
+    entry.real = Math.max(entry.real ?? 0, progress);
+    const shown = Math.max(entry.fake, entry.real);
+    console.debug('[AttachmentUpload] real progress', { path, real: entry.real, fake: entry.fake, shown });
+    dispatch(updateDraftAttachmentProgress({ draftKey: draftKeyRef.current, path, progress: shown }));
+  }, [dispatch]);
+
+  const beginAttachmentPlaceholder = useCallback((path: string, name: string) => {
+    // 该 path 已有就绪附件（重复拖同一文件）：不占位 —— 后续 addDraftAttachment 同样
+    // 丢弃，与旧行为一致，也不把已有正式卡降级回占位。
+    const alreadyReady = (store.getState().cowork.draftAttachments[draftKeyRef.current] ?? [])
+      .some(a => a.path === path && typeof a.uploadProgress !== 'number');
+    console.debug('[AttachmentUpload] begin placeholder', {
+      path,
+      name,
+      draftKey: draftKeyRef.current,
+      alreadyReady,
+    });
+    if (alreadyReady) return;
+    dispatch(upsertDraftAttachment({
+      draftKey: draftKeyRef.current,
+      attachment: { path, name, uploadProgress: 0 },
+    }));
+    const entry: PendingUploadEntry = { real: null, fake: 0, timer: null };
+    entry.timer = setInterval(() => {
+      entry.fake = Math.min(0.9, entry.fake + (0.9 - entry.fake) * 0.18);
+      const shown = Math.max(entry.fake, entry.real ?? 0);
+      console.debug('[AttachmentUpload] tick', { path, fake: entry.fake, real: entry.real, shown });
+      dispatch(updateDraftAttachmentProgress({
+        draftKey: draftKeyRef.current,
+        path,
+        progress: shown,
+      }));
+    }, 400);
+    pendingUploadsRef.current.set(path, entry);
+  }, [dispatch]);
+
+  /** 占位收尾：删占位卡（含失败放弃）；ticker 一并停。 */
+  const discardAttachmentPlaceholder = useCallback((path: string) => {
+    const entry = pendingUploadsRef.current.get(path);
+    if (entry?.timer) clearInterval(entry.timer);
+    pendingUploadsRef.current.delete(path);
+    const current = store.getState().cowork.draftAttachments[draftKeyRef.current];
+    const inStore = current?.some(a => a.path === path) ?? false;
+    console.debug('[AttachmentUpload] discard placeholder', { path, inStore });
+    if (!inStore) return;
+    dispatch(setDraftAttachments({
+      draftKey: draftKeyRef.current,
+      attachments: current.filter(a => a.path !== path),
+    }));
+  }, [dispatch]);
+
+  /**
+   * 纯视觉占位动画（2026-11-26 拍板 B）：非图片大文件「添加」本身是瞬时的（只把
+   * 路径记进草稿，零读取零传输），但产品要求 >4MB 的文件落卡前先灰卡 + 进度条
+   * 走一圈再变身，给用户「正在接收」的确认感。**底下没有真实操作在跑** —— 进度
+   * 线性走满 800ms（封顶 0.97，不到 1 免得「卡在 99%」的错觉）后由调用方 discard
+   * 占位、落正式卡。4MB 以下直接落卡，不闪一帧动画。
+   * entry 也进 pendingUploadsRef：卸载/切会话时 timer 要被清掉。
+   */
+  const stageVisualFileProgress = useCallback((path: string, name: string): Promise<void> => {
+    const startedAt = Date.now();
+    return new Promise(resolve => {
+      console.debug('[AttachmentUpload] visual placeholder begin', { path, name });
+      dispatch(upsertDraftAttachment({
+        draftKey: draftKeyRef.current,
+        attachment: { path, name, uploadProgress: 0 },
+      }));
+      const entry: PendingUploadEntry = { real: null, fake: 1, timer: null };
+      entry.timer = setInterval(() => {
+        const elapsed = Date.now() - startedAt;
+        const progress = Math.min(0.97, elapsed / ATTACHMENT_VISUAL_PROGRESS_DURATION_MS);
+        dispatch(updateDraftAttachmentProgress({ draftKey: draftKeyRef.current, path, progress }));
+        if (elapsed >= ATTACHMENT_VISUAL_PROGRESS_DURATION_MS) {
+          if (entry.timer) clearInterval(entry.timer);
+          pendingUploadsRef.current.delete(path);
+          console.debug('[AttachmentUpload] visual placeholder done', { path, elapsed });
+          resolve();
+        }
+      }, 80);
+      pendingUploadsRef.current.set(path, entry);
+    });
+  }, [dispatch]);
+
+  /** 非图片大文件（>4MB）：视觉占位动画后落正式卡。小文件直接落（现状）。 */
+  const addNativeFileWithVisualProgress = useCallback(async (path: string, name: string, sizeBytes: number) => {
+    if (!(sizeBytes > ATTACHMENT_VISUAL_PROGRESS_MIN_BYTES)) {
+      addAttachment(path);
+      return;
+    }
+    await stageVisualFileProgress(path, name);
+    // 动画期间用户可能删了草稿/清了卡：discard 内部会查 store，删不存在的占位是 no-op。
+    discardAttachmentPlaceholder(path);
+    addAttachment(path);
+  }, [addAttachment, discardAttachmentPlaceholder, stageVisualFileProgress]);
+
   const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {
     // Use the dataUrl as the unique key (no file path for inline images)
     const pseudoPath = `inline:${name}:${Date.now()}`;
@@ -3551,9 +3698,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }));
   }, [dispatch, draftKey]);
 
-  const fileToDataUrl = useCallback((file: File): Promise<string> => {
+  const fileToDataUrl = useCallback((file: File, onProgress?: (fraction: number) => void): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
+      // FileReader 是唯一有真实进度事件的慢操作（剪贴板大图）：占位卡进度条走它。
+      if (onProgress) {
+        reader.onprogress = event => {
+          if (event.lengthComputable && event.total > 0) {
+            onProgress(event.loaded / event.total);
+          }
+        };
+      }
       reader.onload = () => {
         const result = reader.result;
         if (typeof result !== 'string') {
@@ -3667,6 +3822,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const files = Array.from(fileList ?? []);
     if (files.length === 0) return;
 
+    // 非图片大文件的视觉占位动画收集到循环后并行跑（占位卡全部立刻出现）。
+    const visualProgressFiles: Array<{ path: string; name: string; size: number }> = [];
+
     let hasImageWithoutVision = false;
     for (const file of files) {
       const nativePath = getNativeFilePath(file);
@@ -3709,20 +3867,29 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             // 闸门触发或渲染失败时函数内部已经弹过提示，这里直接跳过、不落附件 ——
             // 绝不退化成「只带前几页」或「当普通文件附上」。
             if (fileIsPdf) {
-              const pdfDataUrls = await readPdfAsImageDataUrls(nativePath, file.name);
+              // 大 PDF 渲染可达数十秒：先占位（灰卡+进度条），渲完换正式卡。
+              beginAttachmentPlaceholder(nativePath, file.name);
+              const pdfDataUrls = await readPdfAsImageDataUrls(nativePath, file.name, (done, total) => {
+                if (total > 0) reportAttachmentProgress(nativePath, done / total);
+              });
               if (pdfDataUrls && pdfDataUrls.length > 0) {
                 console.log('[CoworkPromptInput] handleIncomingFiles: pdf vision pages ready', {
                   nativePath,
                   pageCount: pdfDataUrls.length,
                 });
+                discardAttachmentPlaceholder(nativePath);
                 addAttachment(nativePath, { isImage: true, dataUrls: pdfDataUrls });
+              } else {
+                discardAttachmentPlaceholder(nativePath);
               }
               continue;
             }
             try {
+              beginAttachmentPlaceholder(nativePath, file.name);
               const result = await window.electron.dialog.readFileAsDataUrl(nativePath);
               if (result.success && result.dataUrl) {
                 console.log('[CoworkPromptInput] handleIncomingFiles: native image read OK', { nativePath, dataUrlLength: result.dataUrl.length });
+                discardAttachmentPlaceholder(nativePath);
                 addAttachment(nativePath, { isImage: true, dataUrl: result.dataUrl });
                 continue;
               }
@@ -3732,6 +3899,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             }
             // Fallback: add as regular file attachment
             console.warn('[CoworkPromptInput] handleIncomingFiles: native image fallback to path-only (no dataUrl)', { nativePath });
+            discardAttachmentPlaceholder(nativePath);
             addAttachment(nativePath);
           } else {
             // No native path (clipboard/drag from browser):
@@ -3742,25 +3910,37 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             // 原始字节的 data URL 既不能当图片给卡片预览（<img> 加载不出），也不能
             // 当 image 送模型（mimeType 会是 application/pdf）。
             if (fileIsPdf) {
+              // 剪贴板文件无 nativePath：占位用 staging 伪 path，落盘后才换正式卡。
+              const stagingPath = `staging:${file.name}:${Date.now()}`;
+              beginAttachmentPlaceholder(stagingPath, file.name);
               const stagedPdfPath = await saveInlineFile(file);
               if (!stagedPdfPath) {
                 showToast(i18nService.t('coworkPdfRenderFailed').replace('{name}', file.name));
+                discardAttachmentPlaceholder(stagingPath);
                 continue;
               }
-              const pdfDataUrls = await readPdfAsImageDataUrls(stagedPdfPath, file.name);
+              const pdfDataUrls = await readPdfAsImageDataUrls(stagedPdfPath, file.name, (done, total) => {
+                if (total > 0) reportAttachmentProgress(stagingPath, done / total);
+              });
               if (pdfDataUrls && pdfDataUrls.length > 0) {
                 console.log('[CoworkPromptInput] handleIncomingFiles: clipboard pdf vision pages ready', {
                   stagedPdfPath,
                   pageCount: pdfDataUrls.length,
                 });
+                discardAttachmentPlaceholder(stagingPath);
                 addAttachment(stagedPdfPath, { isImage: true, dataUrls: pdfDataUrls });
+              } else {
+                discardAttachmentPlaceholder(stagingPath);
               }
               continue;
             }
 
+            const stagingPath = `staging:${file.name}:${Date.now()}`;
+            beginAttachmentPlaceholder(stagingPath, file.name);
+
             let dataUrl: string | null = null;
             try {
-              dataUrl = await fileToDataUrl(file);
+              dataUrl = await fileToDataUrl(file, fraction => reportAttachmentProgress(stagingPath, fraction));
               console.log('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl OK', { dataUrlLength: dataUrl?.length ?? 0 });
             } catch (error) {
               console.error('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl FAILED:', error);
@@ -3770,15 +3950,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             console.log('[CoworkPromptInput] handleIncomingFiles: clipboard saveInlineFile result', { stagedPath, hasDataUrl: !!dataUrl });
 
             if (stagedPath) {
+              discardAttachmentPlaceholder(stagingPath);
               addAttachment(stagedPath, {
                 isImage: true,
                 dataUrl: dataUrl ?? undefined,
               });
             } else if (dataUrl) {
               console.warn('Clipboard image saved only in memory (disk save failed)');
+              discardAttachmentPlaceholder(stagingPath);
               addImageAttachmentFromDataUrl(file.name, dataUrl);
             } else {
               console.error('Failed to process clipboard image: both dataUrl and disk save failed');
+              discardAttachmentPlaceholder(stagingPath);
             }
           }
           continue;
@@ -3794,19 +3977,34 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
       // Non-image file or model doesn't support images: use original flow
       if (nativePath) {
-        addAttachment(nativePath);
+        console.debug('[AttachmentUpload] native file via visual progress', {
+          path: nativePath,
+          size: file.size,
+          fileIsImage,
+          modelSupportsImage,
+          reason: fileIsImage ? 'model does not support images' : 'non-image file',
+        });
+        // 拍板 B：>4MB 走纯视觉占位动画（见 stageVisualFileProgress 注释）。多文件
+        // 并行（循环后 Promise.all）：串行会让第 N 张占位卡等 800ms×N 才出现。
+        visualProgressFiles.push({ path: nativePath, name: file.name, size: file.size });
         continue;
       }
 
+      const stagingPath = `staging:${file.name}:${Date.now()}`;
+      beginAttachmentPlaceholder(stagingPath, file.name);
       const stagedPath = await saveInlineFile(file);
+      discardAttachmentPlaceholder(stagingPath);
       if (stagedPath) {
         addAttachment(stagedPath);
       }
     }
+    if (visualProgressFiles.length > 0) {
+      await Promise.all(visualProgressFiles.map(file => addNativeFileWithVisualProgress(file.path, file.name, file.size)));
+    }
     if (hasImageWithoutVision) {
       setImageVisionHint(true);
     }
-  }, [addAttachment, addImageAttachmentFromDataUrl, disabled, effectiveSelectedModel, fileToDataUrl, getNativeFilePath, modelSupportsImage, saveInlineFile, statNativePath, voiceInputLocksEditing]);
+  }, [addAttachment, addImageAttachmentFromDataUrl, addNativeFileWithVisualProgress, beginAttachmentPlaceholder, discardAttachmentPlaceholder, disabled, effectiveSelectedModel, fileToDataUrl, getNativeFilePath, modelSupportsImage, reportAttachmentProgress, saveInlineFile, statNativePath, voiceInputLocksEditing]);
 
   const handleAddFile = useCallback(async () => {
     if (isAddingFile || disabled || voiceInputLocksEditing) {
@@ -3822,6 +4020,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         return;
       }
       let hasImageWithoutVision = false;
+      // 非图片大文件的视觉占位动画收集到循环后并行跑（占位卡全部立刻出现）。
+      const visualProgressFiles: Array<{ path: string; name: string; size: number }> = [];
       for (const filePath of result.paths) {
         // PDF 同 handleIncomingFiles：渲染全部页走视觉通道（见 pdfVisionRender.ts 顶部注释）。
         const filePathIsPdf = isPdfFilePath(filePath);
@@ -3829,24 +4029,34 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           if (modelSupportsImage) {
             if (filePathIsPdf) {
               // 失败的提示与拒绝都在 readPdfAsImageDataUrls 里，这里不落附件。
+              // 大 PDF 渲染可达数十秒：先占位（灰卡+进度条），渲完换正式卡。
+              beginAttachmentPlaceholder(filePath, getFileNameFromPath(filePath));
               const pdfDataUrls = await readPdfAsImageDataUrls(
                 filePath,
                 getFileNameFromPath(filePath),
+                (done, total) => {
+                  if (total > 0) reportAttachmentProgress(filePath, done / total);
+                },
               );
               if (pdfDataUrls && pdfDataUrls.length > 0) {
                 console.debug('[CoworkPromptInput] handleAddFile: pdf vision pages ready', {
                   pageCount: pdfDataUrls.length,
                 });
+                discardAttachmentPlaceholder(filePath);
                 addAttachment(filePath, { isImage: true, dataUrls: pdfDataUrls });
+              } else {
+                discardAttachmentPlaceholder(filePath);
               }
               continue;
             }
             try {
+              beginAttachmentPlaceholder(filePath, getFileNameFromPath(filePath));
               const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
               if (readResult.success && readResult.dataUrl) {
                 console.debug('[CoworkPromptInput] handleAddFile: image read OK', {
                   dataUrlLength: readResult.dataUrl.length,
                 });
+                discardAttachmentPlaceholder(filePath);
                 addAttachment(filePath, { isImage: true, dataUrl: readResult.dataUrl });
                 continue;
               }
@@ -3861,7 +4071,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             hasImageWithoutVision = true;
           }
         }
-        addAttachment(filePath);
+        // 旧占位（图片读取失败 fallback 时开着）先收：小文件路径不走动画，占位
+        // 留在 store 会一直挡发送闸。视觉动画的 upsert 会覆盖同 path，无需再处理。
+        discardAttachmentPlaceholder(filePath);
+        visualProgressFiles.push({ path: filePath, name: getFileNameFromPath(filePath), size: 0 });
+      }
+      if (visualProgressFiles.length > 0) {
+        await Promise.all(visualProgressFiles.map(async file => {
+          // 拍板 B：>4MB 走视觉占位动画。selectFiles 只给路径，size 走 statFile。
+          try {
+            const stat = await window.electron.dialog.statFile(file.path);
+            if (stat.success) file.size = stat.size ?? 0;
+          } catch (error) {
+            console.warn('[CoworkPromptInput] handleAddFile: statFile failed, skip visual progress', error);
+          }
+          await addNativeFileWithVisualProgress(file.path, file.name, file.size);
+        }));
       }
       if (hasImageWithoutVision) {
         setImageVisionHint(true);
@@ -3871,7 +4096,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     } finally {
       setIsAddingFile(false);
     }
-  }, [addAttachment, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, voiceInputLocksEditing]);
+  }, [addAttachment, addNativeFileWithVisualProgress, beginAttachmentPlaceholder, discardAttachmentPlaceholder, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, reportAttachmentProgress, voiceInputLocksEditing]);
 
   const handleOpenAddMenu = useCallback(() => {
     setShowSkillsPopover(false);
@@ -4813,9 +5038,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   // 会让这里的判据**误报**。已知风险，暂按「宁可拦一下也不让失效模型跑完」取向前者。
   const scheduledTaskModelIsInvalid = scheduledTaskModel?.id === '__invalid__';
 
+  // 占位中的附件（读文件/渲 PDF 页）：卡片还没数据，此刻发送要么丢附件、要么与
+  // 进行中的渲染并发跑两遍。按钮灰掉 + handleSubmit 里再拦一道（Enter 不走按钮）。
+  const hasUploadingAttachments = attachments.some(
+    attachment => typeof attachment.uploadProgress === 'number',
+  );
+
   const canSubmit = !disabled
     && !isVoiceRecognizing
     && !isPatchingModel
+    && !hasUploadingAttachments
     // auto 态下 override 失效是脏数据（见 autoModelActive 注释），不挡提交：
     // 引擎会换模型。手选态照旧挡住（模型不可用必须让用户先改）。
     && (!agentModelIsInvalid || !manualModelMode)

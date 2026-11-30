@@ -441,9 +441,14 @@ export function readSkillConfirmedSessionCount(
  *
  * **两表并集**（不是只看明细表）：
  * - `skill_usage_sessions` —— 有会话明细的技能，才有 confirmed 行；
- * - `skill_usage` —— 老数据可能只有聚合行、没有明细（明细表 10-30 才加）。
- *   冷启动兜底（算法 B2）恰恰就是给这种「confirmed 还没积累」的情形用的，
+ * - `skill_usage` —— 老数据可能只有聚合行、没有明细（明细表 10-30 才加），
  *   只看明细表会让这类技能永远进不了候选。
+ *
+ * 2026-11-25 注释修订（对齐《自进化对接方案》§1.2）：本函数历史注释曾以
+ * 「冷启动兜底（算法 B2）」解释两表并集的动机——冷启动已于 1120 拍板撤除
+ * （单一链路，confirmed 唯一口径，见 isSkillEvolutionTriggered 头注释），原
+ * 依据失效。并集本身保留：理由是老数据兼容（聚合行先于明细表存在），与
+ * 冷启动无关。
  */
 export function listTrackedSkillFiles(options: OpenClawStateDatabaseOptions = {}): string[] {
   const { database, kysely } = curatorDb(options);

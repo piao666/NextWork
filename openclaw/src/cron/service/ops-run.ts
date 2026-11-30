@@ -1,7 +1,11 @@
 import { enqueueCommandInLane } from "../../process/command-queue.js";
 import { runWithGatewayIndependentRootWorkContinuation } from "../../process/gateway-work-admission.js";
 import { CommandLane } from "../../process/lanes.js";
-import { isCronActiveJobMarkerCurrent, waitForCronJobInactive } from "../active-jobs.js";
+import {
+  isCronActiveJobMarkerCurrent,
+  isCronJobActive,
+  waitForCronJobInactive,
+} from "../active-jobs.js";
 import {
   CronRunReceiptRevisionError,
   finishCronRunReceipt,
@@ -84,6 +88,23 @@ const CRON_SLOT_OVERLAPPED_MANUAL_RUN_ERROR =
  * skipped 终态，而不是永远挂着）。
  */
 const MANUAL_RUN_QUEUE_WAIT_MAX_MS = 65 * 60_000;
+
+/**
+ * 「本进程无在飞 marker 但 run() 判 already-running」时的固定退避间隔。
+ * 这个组合意味着 holder 只存在于 job.state/收据层（跨进程残留），没有任何
+ * 进程内唤醒点可等；waitForCronJobInactive 对无 marker 立即 resolve、run()
+ * 的 already-running 路径又全是立即 resolve 的微任务，两者咬合成零退避自旋
+ * （微任务自我补充，事件循环永远进不了 timers/poll），曾把整个 gateway
+ * 饿死 9 分钟（2026-11-25 诊断包 533ca878：10:37:53 lane dequeue 后 stdout/
+ * 日志/HTTP/ws 全部静默直到 SIGKILL）。退避把它变成廉价轮询。
+ */
+const MANUAL_RUN_QUEUE_BACKOFF_MS = 5_000;
+
+function sleepManualRunQueueBackoff(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 type ManualRunCoreResult = Awaited<ReturnType<typeof executeJobCoreWithTimeout>>;
 
@@ -758,11 +779,26 @@ async function enqueueManualRunBehindActiveRun(
           try {
             const deadline = state.deps.nowMs() + MANUAL_RUN_QUEUE_WAIT_MAX_MS;
             let result: Awaited<ReturnType<typeof run>> | undefined;
+            let firstAttempt = true;
             while (result === undefined) {
               const remaining = deadline - state.deps.nowMs();
-              if (remaining <= 0 || !(await waitForCronJobInactive(id, remaining))) {
+              if (remaining <= 0) {
                 break;
               }
+              if (isCronJobActive(id)) {
+                // 本进程有在飞轮：等它的精确 inactive 通知（含第三者抢跑的新轮）。
+                if (!(await waitForCronJobInactive(id, remaining))) {
+                  break;
+                }
+              } else if (!firstAttempt) {
+                // 无 marker 却 already-running：收据/状态层残留，无唤醒点——
+                // 固定退避轮询（见 MANUAL_RUN_QUEUE_BACKOFF_MS 注释），不自旋。
+                await sleepManualRunQueueBackoff(Math.min(MANUAL_RUN_QUEUE_BACKOFF_MS, remaining));
+                if (state.stopped) {
+                  break;
+                }
+              }
+              firstAttempt = false;
               result = await run(state, id, mode, {
                 runId,
                 scheduleOwnershipAtMs,
@@ -838,6 +874,7 @@ async function enqueueManualRunBehindActiveRun(
           } finally {
             state.manualRunQueuedBehindActiveRunJobIds.delete(id);
           }
+
         },
         {
           warnAfterMs: 5_000,

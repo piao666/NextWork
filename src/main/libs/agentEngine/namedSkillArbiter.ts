@@ -55,9 +55,13 @@ const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\
 
 const hasChinese = (value: string): boolean => CJK_PATTERN.test(value);
 
-/** ASCII 别名（skillKey / 英文名）按词边界匹配，避免 product-survey 命中 product-surveys。 */
+/**
+ * ASCII 别名（skillKey / 英文名）按词边界匹配，避免 product-survey 命中 product-surveys。
+ * 前面是 `.` 的不算：`图标.xlsx` 是文件扩展名，不是点名 xlsx 技能（2026-11-27 诊断包
+ * 04df1110：附件行「输入文件: …/图标.xlsx」被当成点名，仲裁日志 named=xlsx）。
+ */
 const asciiKeyPattern = (alias: string): RegExp => new RegExp(
-  `(?<![a-z0-9_-])${escapeRegExp(alias.toLowerCase())}(?![a-z0-9_-])`,
+  `(?<![a-z0-9_.-])${escapeRegExp(alias.toLowerCase())}(?![a-z0-9_-])`,
 );
 
 function collectAliases(candidate: NamedSkillCandidate): string[] {

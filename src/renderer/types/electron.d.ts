@@ -123,6 +123,7 @@ import type {
   LibraryFavoriteInput,
   LibraryGetLocalItemsData,
   LibraryGetLocalItemsInput,
+  LibraryGetSessionArtifactFilesData,
   LibraryIndexStatus,
   LibraryLocalDetailData,
   LibraryLocalListData,
@@ -1482,6 +1483,11 @@ interface IElectronAPI {
       hasMore?: boolean;
       error?: string;
     }>;
+    listRunningSubagentParentSessionIds: () => Promise<{
+      success: boolean;
+      parentSessionIds?: string[];
+      error?: string;
+    }>;
     deleteSubagentSession: (options: {
       parentSessionId: string;
       runId: string;
@@ -1914,6 +1920,9 @@ interface IElectronAPI {
       input: LibraryGetLocalItemsInput,
     ) => Promise<LibraryResult<LibraryGetLocalItemsData>>;
     getLocalDetail: (itemId: string) => Promise<LibraryResult<LibraryLocalDetailData>>;
+    getSessionArtifactFiles: (
+      sessionId: string,
+    ) => Promise<LibraryResult<LibraryGetSessionArtifactFilesData>>;
     recordCandidates: (
       candidates: LibraryArtifactCandidate[],
     ) => Promise<LibraryResult<LibraryRecordCandidatesData>>;

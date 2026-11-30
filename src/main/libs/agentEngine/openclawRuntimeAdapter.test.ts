@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 // 断网闸门用例要改 `net.isOnline()` 的返回值（vi.spyOn）—— 直接 import 拿到的是
 // 上面 vi.mock 工厂造的那个对象，spy 改的就是被测代码看到的那一个。
 import { net } from 'electron';
-import { expect, test, vi } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: {
@@ -54,6 +54,10 @@ import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
 import { setLanguage, t } from '../../i18n';
+import {
+  clearServerModelMetadata,
+  updateServerModelMetadata,
+} from '../claudeSettings';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
@@ -67,14 +71,17 @@ import {
 } from '../quotaExhaustionEvidence';
 import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
+import { midSentenceTruncationFingerprint } from './coworkTurnRecovery';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
   buildOpenClawRuntimeErrorDetail,
   buildRuntimeErrorMetadata,
+  buildToolFailureSignature,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
   extractCronRunIdFromSessionKey,
   isGeneratedSkillCatalogRead,
+  isGatewayCommentaryFallbackMessage,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
   isOpenClawToolLoopRecoveryTerminatedText,
@@ -89,6 +96,7 @@ import {
   OpenClawRuntimeAdapter,
   pickPersistedAssistantSegment,
   resolveFriendlyNoticeKey,
+  resolveLostPreToolSegmentAnchorId,
   resolveMaxConsecutiveToolErrors,
   resolveMaxToolCallsPerTurn,
   resolveOpenClawOutputLimitErrorMessage,
@@ -97,6 +105,7 @@ import {
   resolveOpenClawToolLoopErrorOverride,
   resolveToolEventIsError,
 } from './openclawRuntimeAdapter';
+import { LOGIN_CLEAN_SVG, LOGIN_REDRAW_BRIEF, LOGIN_REDRAW_SVG } from './widgetBriefCoverage.test.helpers';
 
 test('browser control requests use the embedded gateway RPC', async () => {
   const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
@@ -4789,6 +4798,14 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain('[Session working directory]');
   expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
+  // 2026-11-26（c18c59af/a061a295/f56b5b95 三诊断包）：会话 cwd 段必须明说
+  // sessions_spawn 不带 cwd，否则模型照「set command cwd」指引把目录填进
+  // spawn.cwd，被引擎 agent workspace 白名单拒。
+  expect(chatSend?.params.message).toContain('never pass this path (or any cwd) to `sessions_spawn`');
+  // 2026-11-26 17:07 本地复现（会话 df1ef63b）：模型把中文请求填进 taskName 被
+  // 引擎格式校验拒后自纠重试——taskName 格式与 label 分工须在提示词讲明。
+  expect(chatSend?.params.message).toContain('`taskName` must match `[a-z][a-z0-9_-]*`');
+  expect(chatSend?.params.message).toContain('put the human-readable name in `label` instead');
   expect(chatSend?.params.message).toContain('clickable Markdown link');
   expect(chatSend?.params.message).toContain('Percent-encode spaces');
   expect(chatSend?.params.message).toContain('a directory name, a file count, or');
@@ -6955,6 +6972,68 @@ test('chat final backfills only current-turn tool results from history', async (
   }
 });
 
+// 2026-11-24 会话 28dac134（「用子代理做表格」主 Agent 答复整体不可见）：
+// chat.final 先落终稿、settle 期回填再把漏转发的工具行 addMessage 追加到会话
+// 尾部 —— 终稿后面拖出一串 tool 行，渲染层 preambleThinkingMerge 按「正文后
+// 还有 tool_group ⇒ 工具前过渡正文」把整份终稿并进「深度思考」折叠块吞掉。
+// 修复口径：终稿已落库（turn.assistantMessageId 有值）时，回填行插到终稿之前。
+test('chat final backfill inserts missing tool rows before the persisted final assistant message', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '帮我做表格', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: '最终答复：表格如下', timestamp: 3, metadata: { isStreaming: true } },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    // 引擎侧本轮真实时序：工具调用 → 终稿。工具调用从未走 live 转发（本事故
+    // 即 announce/yield-resume 轮的 tool 事件缺失），只能靠 chat.history 回填。
+    const historyMessages = [
+      { role: 'user', content: '帮我做表格' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'call-missing', name: 'read', arguments: { path: '/tmp/a.md' } },
+        ],
+      },
+      { role: 'toolResult', toolCallId: 'call-missing', content: 'file content' },
+      { role: 'assistant', content: '最终答复：表格如下' },
+    ];
+
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: historyMessages }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-current');
+    turn.assistantMessageId = 'msg-2';
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: 'run-current',
+      sessionKey,
+      message: { role: 'assistant', content: '最终答复：表格如下' },
+    }, 1);
+    await vi.advanceTimersByTimeAsync(800);
+
+    const finalIndex = session.messages.findIndex(m => m.id === 'msg-2');
+    expect(finalIndex).toBeGreaterThan(-1);
+    const toolRows = session.messages.filter(m => m.type === 'tool_use' || m.type === 'tool_result');
+    expect(toolRows.length).toBeGreaterThan(0);
+    // 回填的工具行必须全部在终稿之前：终稿是本轮最后一条可见消息。
+    for (const row of toolRows) {
+      expect(session.messages.indexOf(row)).toBeLessThan(finalIndex);
+    }
+    expect(session.messages[session.messages.length - 1].id).toBe('msg-2');
+    expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('chat error maps non-managed OpenClaw session key to existing local session id', () => {
   const localSessionId = '9d1af7fd-2827-42aa-a28d-8282c9b8df47';
   const { session, store } = createReconcileStore([
@@ -7940,6 +8019,369 @@ test('chat final: a silent cron run re-runs the job once before surfacing the no
   }
 });
 
+// [2026-11-25] 模型目录闸（口径：以后端模型列表为准，不以 NewAPI 通道行为为
+// 准）：引擎自己 fire 的轮次不经过 runJob 的发起前预检，started 事件上补第二道
+// 闸——任务钉的模型确定不在服务端目录 → 落「模型已不可用」条（与渲染层
+// scheduled-model-unavailable 同文案）+ 停止这轮 run（handoff 停止，无 turn 时补
+// session-scoped abort），会话不再被推成 running。反向钉子是现场 job 5ae2d03a：
+// qwen3.5-plus 已下架，上游通道仍 200 + 引擎 allowlist 漂移放行 → 跑成「成功」。
+test('cron started: pinned model no longer in the server catalog → notice + stop, session stays non-running', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn()); // 与 surfaceCron* 系列同款：emit('error') 需 listener。
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 目录里只有一个无关模型：钉住的 qwen3.5-plus 确定不在。
+  updateServerModelMetadata([{
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  }]);
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        runId: 'run-x',
+      },
+    });
+
+    // 红字条已落（与渲染层同文案、同「model not allowed」错误分类）。
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    // [2026-11-26] 按 job 节流：同 job 同模型，下一轮 started 的红字被节流掉
+    // （现场反例：每 5 分钟一轮、8 小时刷了 31 条同文案红字）。
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125',
+        job: {
+          id: 'job-1125',
+          name: '查询北京天气',
+          payload: {
+            kind: 'agentTurn',
+            message: '查询下当日的天气，及明天的天气',
+            model: 'lobsterai-server/qwen3.5-plus',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125:run:run-x2',
+        runId: 'run-x2',
+      },
+    });
+    expect(session.messages.filter(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toHaveLength(1);
+    // [2026-11-26 用户拍板「不能执行成功」] 拦下的 run 已登记 closed-run 台账：
+    // 引擎若无视 abort 照跑完，它的交付（chat final 里的 assistant 正文）在
+    // handleChatEvent 入口被当迟到事件丢弃 —— 轮不可能把产出写进会话、结算成
+    // 「成功」。现场反例：37 秒完整交付 + 结尾红字 + 重试并存。
+    adapter.handleGatewayEvent({
+      event: 'chat',
+      payload: {
+        state: 'final',
+        runId: 'run-x',
+        sessionKey: 'agent:main:cron:job-1125:run:run-x',
+        message: {
+          role: 'assistant',
+          content: '今日北京天气：多云转晴，气温 3~14℃（被闸判死的轮不应交付此内容）',
+        },
+      },
+    });
+    expect(session.messages.some(message => message.type === 'assistant')).toBe(false);
+    // 拦下后不再把会话推成执行中。
+    expect(session.status).not.toBe('running');
+    // 停止侧登记（stoppedSessions 挡住后续 agent 事件重建 ActiveTurn）。
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 目录判不了（缓存为空 → null）时必须放行：任务照常置 running，不落红字条
+// （宁可判不了，绝不误杀 —— 目录未加载的启动窗口里不能把正常任务全拦了）。
+test('cron started: empty server catalog (undecidable) → run proceeds, no notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  // 不喂目录（缓存空 → null）。
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'started',
+      jobId: 'job-1125b',
+      job: {
+        id: 'job-1125b',
+        name: '查询北京天气',
+        payload: {
+          kind: 'agentTurn',
+          message: '查询下当日的天气',
+          model: 'lobsterai-server/qwen3.5-plus',
+        },
+      },
+      sessionKey: 'agent:main:cron:job-1125b:run:run-y',
+      runId: 'run-y',
+    },
+  });
+
+  expect(session.messages.some(
+    message => message.type === 'system'
+      && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+  )).toBe(false);
+  expect(session.status).toBe('running');
+});
+
+// [2026-11-25 第三道闸] run 起跑时模型还在目录（两道起跑闸正确放行），跑的
+// 过程中后台把它下架 → 目录刷新（updateServerModelMetadata）当场停轮 + 落
+// 「模型已不可用」条。现场 16:12 喝水任务：目录 25→24 发生在 started 后 5
+// 秒，run 照跑成「成功 23.1s」——起跑时刻的判定永远追不上「执行中关门」。
+test('catalog change: model removed mid-run → in-flight cron run stopped with notice', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  const qwen37 = {
+    modelId: 'qwen3.7-max',
+    modelName: 'qwen3.7-max',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: true,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 131_072,
+  };
+  const deepseek = {
+    modelId: 'deepseek-v4.1-flash-1017',
+    modelName: 'deepseek-v4.1-flash-1017',
+    provider: 'LobsterAI',
+    apiFormat: 'openai',
+    supportsImage: false,
+    supportsVideo: false,
+    supportsThinking: true,
+    supportsToolCalling: true,
+    agenticReady: true,
+    contextWindow: 1_000_000,
+    maxTokens: 32_768,
+  };
+  try {
+    // 起跑时刻：目录里有 qwen3.7-max → 起跑闸放行、会话置 running。
+    updateServerModelMetadata([qwen37, deepseek]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125c',
+        job: {
+          id: 'job-1125c',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125c:run:run-z',
+        runId: 'run-z',
+      },
+    });
+    expect(session.status).toBe('running');
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+
+    // 执行中途：后台下架 qwen3.7-max → 目录刷新（只剩 deepseek）→ 停轮 + 落条。
+    updateServerModelMetadata([deepseek]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(true);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(true);
+    // 处理过的登记摘除（同模型再无重复动作）。
+    expect(adapter['cronRunPinnedModelByJobId'].has('job-1125c')).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// 移除的是别的模型 → 在飞 run 不受影响（不 stop、不落条）。
+test('catalog change: unrelated model removed → in-flight cron run unaffected', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+      {
+        modelId: 'glm-5.3',
+        modelName: 'glm-5.3',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: false,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 200_000,
+        maxTokens: 8_192,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125d',
+        job: {
+          id: 'job-1125d',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125d:run:run-w',
+        runId: 'run-w',
+      },
+    });
+
+    // 下架的是 glm-5.3（与这轮无关）→ 不 stop、不落条。
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+    expect(session.status).toBe('running');
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
+// logout/清缓存不是「全部下架」：clearServerModelMetadata 直接清空，绝不触发
+// 目录变更闸（否则登录态一变就把在飞轮全杀了）。
+test('catalog clear (logout) never triggers the mid-run gate', () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  try {
+    updateServerModelMetadata([
+      {
+        modelId: 'qwen3.7-max',
+        modelName: 'qwen3.7-max',
+        provider: 'LobsterAI',
+        apiFormat: 'openai',
+        supportsImage: true,
+        supportsVideo: false,
+        supportsThinking: true,
+        supportsToolCalling: true,
+        agenticReady: true,
+        contextWindow: 1_000_000,
+        maxTokens: 131_072,
+      },
+    ]);
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'started',
+        jobId: 'job-1125e',
+        job: {
+          id: 'job-1125e',
+          name: '喝水/休息提醒',
+          payload: {
+            kind: 'agentTurn',
+            message: '现在是定时健康提醒时间',
+            model: 'lobsterai-server/qwen3.7-max',
+          },
+        },
+        sessionKey: 'agent:main:cron:job-1125e:run:run-v',
+        runId: 'run-v',
+      },
+    });
+
+    clearServerModelMetadata();
+    expect(session.messages.some(
+      message => message.type === 'system'
+        && message.content === t('scheduledTasksFormValidationModelUnavailable'),
+    )).toBe(false);
+    expect(adapter['stoppedSessions'].has(session.id)).toBe(false);
+  } finally {
+    clearServerModelMetadata();
+  }
+});
+
 // 2026-11-18 预算死锁定案（job d0eb3a45 现场：预算被一条 run 花掉后，08:00–08:35
 // 连续 8 个整点槽位零补跑零投递）：预算按 run 重置 —— 下一个**调度槽位**的 run
 // 空跑时重新满额，每轮「要么投递、要么补跑一次」；补跑轮自己空跑不重置（上一条
@@ -8069,6 +8511,118 @@ test('chat final: a cron run with visible output clears the empty-run retry budg
     expect(reRun).toHaveBeenCalledTimes(2);
     expect(reRun).toHaveBeenLastCalledWith(SILENT_JOB_ID);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-27 断流截断（现场 09:50/09:55：各 13/10 字符即断，上游 43 个流事件跑完、
+// 引擎↔proxy 连接 0.7s 就关）：final 无正文 + history 拿不回 assistant + 可见文本
+// 超短非空（残躯，空产出分支不进）+ TokenProxy 断流证据在场（60s 窗）⇒ 删残躯 +
+// 强制补跑（绕频率闸——残躯不算交付，正是它把频率闸骗成「今天已交过」的）。
+// ─────────────────────────────────────────────────────────────────────────────
+test('chat final: a stream-truncation stub is deleted and re-run even past the frequency gate', async () => {
+  vi.useFakeTimers();
+  try {
+    // 预置一条「同日短残躯」assistant 消息（模拟上一轮断流残躯已落库）：常规
+    // 频率闸会因此判「今天已有交付」而不补跑——本用例要证明断流证据把它 bypass。
+    const stubContent = '今日北京天气：多云转晴';
+    const { session, store } = createReconcileStore([
+      {
+        id: 'msg-stub',
+        type: 'assistant',
+        content: stubContent,
+        timestamp: Date.now(),
+        metadata: {},
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      // final 无正文；history 里本轮 assistant 只有 13 字符残躯（引擎收了
+      // 短尸就干净收流落库——现场同款）。canonical 非空 ⇒ 空产出分支不进，
+      // 轮走到断流截断分支。
+      request: async () => ({
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: stubContent },
+        ],
+      }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+
+    // 断流证据在场（60s 窗口内；fake timers 下 Date.now() 是冻结的同一时刻）。
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(Date.now());
+
+    const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:run-t1`;
+    const runId = 'run-t1';
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    // 现场同款：流转发到渲染层的 13 字符没攒进 turn（previousTextLen=0），
+    // final 无正文、history 兜底拿回短 assistant 残躯。
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // 断流证据 bypass 频率闸：同日短残躯在场也照样补跑（无 bypass 时这轮会被
+    // 频率闸判成「合法静默」而 reRun 零调用——见上一条用例的对照组）。
+    expect(reRun).toHaveBeenCalledTimes(1);
+    expect(reRun).toHaveBeenCalledWith(SILENT_JOB_ID);
+    expect(session.status).toBe('running');
+    // 本轮的流式残躯被删（它不算交付）。
+    expect(session.messages.some(
+      (message) => message.type === 'assistant' && message.content === stubContent,
+    )).toBe(false);
+    // 静默提示不落（补跑接住了）。
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(false);
+  } finally {
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
+    vi.useRealTimers();
+  }
+});
+
+test('chat final: a short cron reply without truncation evidence is NOT treated as a stub', async () => {
+  vi.useFakeTimers();
+  try {
+    // 反向钉子：同样的短文本轮，断流证据不在场（模型可能就是回了短句）——
+    // 不删、不补跑，按正常完成收工（判据双保险：短 + 指纹缺一不可）。
+    const stubContent = '今日北京天气：多云转晴';
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: stubContent },
+        ],
+      }),
+    };
+    const reRun = vi.fn(async () => true);
+    adapter.setCronEmptyRunRetryDelegate(reRun);
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
+
+    const sessionKey = `agent:main:cron:${SILENT_JOB_ID}:run:run-t2`;
+    const runId = 'run-t2';
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(reRun).not.toHaveBeenCalled();
+    expect(session.status).toBe('completed');
+  } finally {
+    __openClawTokenProxyTestUtils.setRecentProxyStreamTruncationForTest(null);
     vi.useRealTimers();
   }
 });
@@ -9494,6 +10048,124 @@ test('a finished cron run must not settle a session whose active turn is a user 
     },
   });
   expect(store.getSession(session.id)?.status).toBe('completed');
+});
+
+// 2026-11-25（诊断包 e5049c7e，job e76de74b「每日AI行业新闻」）：同一次 run 失败，
+// 引擎在两个出口给出**两份不同原文** —— finished 事件级 `payload.error`（chat/cron
+// 出口洗过的模板 `⚠️ Agent couldn't generate a response…`）与 job 级判词
+// `job.state.lastError`（403 预扣费原文）。任务详情红字 / 运行历史读 job 级，对话
+// 错误卡原先读事件级 —— 各归各的类，界面出现「详情说余额、对话说没生成回复」的
+// 两句话。统一方向沿用既有拍板「以详情页为准」：对话错误卡的归类输入优先用
+// job 级判词（同源同字段，两句必然一致）。
+const NO_VISIBLE_REPLY_EVENT_ERROR
+  = '⚠️ Agent couldn\'t generate a response. Note: some tool actions may have '
+    + 'already been executed — please verify before retrying.';
+const PRE_DEDUCTION_JOB_LEVEL_ERROR
+  = '预扣费额度失败, 用户剩余额度: ¥0.040083, 需要预扣费额度: ¥0.183737';
+
+function setupFailedCronRunSession() {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+    isChannelSessionKey: vi.fn(() => false),
+  } as never;
+  adapter.syncSessionHistoryFromGateway = vi.fn(async () => {});
+  return { session, store, adapter };
+}
+
+function findSurfacedSystemError(
+  store: ReturnType<typeof createReconcileStore>['store'],
+  sessionId: string,
+): { content: string; metadata: Record<string, unknown> } | undefined {
+  const messages = (store.getSession(sessionId) as unknown as {
+    messages: Array<{ type: string; content: string; metadata?: Record<string, unknown> }>;
+  }).messages;
+  return messages.find(m => m.type === 'system' && m.metadata?.error);
+}
+
+test('a failed cron run classifies the conversation error card with the job-level verdict', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  // 清掉其他用例残留的全局 proxy 证据：主断言走的是文本自身的 PREDUCTION 数值
+  // 判据，不应被单例证据干扰（也不该误吞它）。
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'error' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-11',
+    },
+  });
+
+  expect(store.getSession(session.id)?.status).toBe('error');
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // job 级判词（含两个金额）→ 与任务详情红字同一句「本轮预计消耗超出当前余额」。
+  expect(surfaced?.content).toContain('本轮预计消耗超出当前余额');
+  expect(surfaced?.content).not.toContain('没有生成回复');
+});
+
+test('a failed cron run falls back to the event-level error when the job state has none', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: { id: 'job-77', sessionTarget: 'isolated', agentId: 'main' },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-12',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  // 无 job 级判词 → 行为与修复前一致：按事件级模板归类。
+  expect(surfaced?.content).toContain('没有生成回复');
+});
+
+test('a failed cron run ignores a job-level lastError whose snapshot is not an error terminal', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  consumeRecentOpenClawTokenProxyQuotaError();
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      jobId: 'job-77',
+      job: {
+        id: 'job-77',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        // 快照不是 error 终态（成功 / skipped / 旧值）—— job.state.lastError 不可信，
+        // 必须回落事件级，否则上一轮的判词会被当作本轮成因说出来。
+        state: { lastError: PRE_DEDUCTION_JOB_LEVEL_ERROR, lastStatus: 'success' },
+      },
+      error: NO_VISIBLE_REPLY_EVENT_ERROR,
+      sessionKey: 'agent:main:cron:job-77:run:run-13',
+    },
+  });
+
+  const surfaced = findSurfacedSystemError(store, session.id);
+  expect(surfaced).toBeDefined();
+  expect(surfaced?.content).toContain('没有生成回复');
 });
 
 // 反向闸：active turn 就是本 job 自己的 cron 轮（带 run 长键 vs finished 的 job 级
@@ -11508,6 +12180,101 @@ test('chat final error re-drives the same model first and writes the count back 
   }
 });
 
+// 2026-11-26 诊断包 ff852ae0（deepseek-flash 生图 12 连挂后「已自动停止」）：
+// runaway 连续失败闸接线自愈链 —— stopTurnOnConsecutiveToolErrors 先交
+// maybeAutoRetryTurn（判词带「连续失败 N 次 + 末次失败原文」），接不住才硬停。
+// 媒体轮护栏只对这一入口开「零产出豁免」；其它失败入口的媒体轮一个字不动。
+describe('runaway consecutive-tool-error handoff (ff852ae0)', () => {
+  function createRunawayHarness(runId: string) {
+    const h = createTurnRecoveryHarness(runId);
+    h.turn.consecutiveToolErrorCount = 12;
+    h.turn.lastToolFailureText = "size is outside the model's pixel and aspect-ratio limits";
+    const gated = h.adapter as unknown as {
+      stopTurnOnConsecutiveToolErrors(sessionId: string, turn: unknown): void;
+      stopSession(sessionId: string): void;
+      maybeAutoRetryTurn(sessionId: string, turn: unknown, input: Record<string, unknown>): boolean;
+    };
+    vi.spyOn(gated, 'stopSession').mockImplementation(() => undefined);
+    return { ...h, gated };
+  }
+
+  test('zero-output media turn is re-driven with the failure streak directive instead of stopped', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-media-zero-output');
+      h.turn.mediaGenerationTurn = true;
+      // mediaGenerationProduced 未置位 —— 本轮零产出（12 次图像调用全失败）。
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      const [, , optionsArg] = h.runTurnSpy.mock.calls[0] as [string, string, Record<string, unknown>];
+      expect(optionsArg.recoveryDirective).toContain('连续失败了 12 次');
+      expect(optionsArg.recoveryDirective).toContain('size is outside');
+      // 不落硬停文案、不置 error —— 用户看到的是自动重试，不是「已自动停止」。
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('media turn that already produced an asset is still stopped (exemption does not apply)', async () => {
+    const h = createRunawayHarness('run-runaway-media-produced');
+    h.turn.mediaGenerationTurn = true;
+    h.turn.mediaGenerationProduced = true;
+
+    h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.session.messages.some(message =>
+      message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(true);
+  });
+
+  test('non-media turn is re-driven through the unified recovery chain', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createRunawayHarness('run-runaway-plain-turn');
+
+      h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(h.session.messages.some(message =>
+        message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(false);
+      expect(h.session.status).toBe('running');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('the media guard stays airtight for non-runaway entries (chat error path)', () => {
+    // 豁面刻意只开给 consecutiveToolErrors 入口：chat error 等其余出口的媒体轮
+    // 即使零产出也照旧挡（2026-10-10 纪律未被本次接线波及）。
+    const h = createRunawayHarness('run-runaway-media-chat-error');
+    h.turn.mediaGenerationTurn = true;
+
+    const tookOver = h.gated.maybeAutoRetryTurn(h.session.id, h.turn, {
+      errorMessage: 'LLM request failed.',
+    });
+
+    expect(tookOver).toBe(false);
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+  });
+});
+
 test('chat final error switches the candidate once the same-model attempts are spent', async () => {
   vi.useFakeTimers();
   try {
@@ -11722,6 +12489,282 @@ test('the same failed run reported twice spends only one recovery step', async (
   } finally {
     vi.useRealTimers();
   }
+});
+
+// 2026-11-25 诊断包 a956a423：几何重驱后的登录图 severe 1 → 2（节点重叠、空框），
+// 几何预算已用完只能放行。新版比旧版更差时，用旧版文档覆盖新卡。
+describe('geometry redraw that comes out worse falls back to the previous version (2026-11-25 a956a423)', () => {
+  const BAD_TEXT_OUT = '<svg viewBox="0 0 200 100"><text x="190" y="50">很长很长很长的标签</text></svg>';
+  const GOOD = '<svg viewBox="0 0 200 100"><text x="20" y="50">好</text></svg>';
+  const WORSE = '<svg viewBox="0 0 200 100">'
+    + '<rect x="10" y="10" width="80" height="40"/><rect x="20" y="20" width="80" height="40"/>'
+    + '<text x="190" y="50">很长很长很长的标签</text></svg>';
+
+  const setup = (docs: Record<string, string>) => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geometry-baseline-'));
+    for (const [id, svg] of Object.entries(docs)) {
+      const dir = path.join(stateDir, 'canvas', 'documents', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), `<html><body>${svg}</body></html>`);
+    }
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '画登录流程图', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store as never, { getStateDir: () => stateDir } as never);
+    const turn = createActiveTurn(session.id, `agent:main:lobsterai:${session.id}`, 'run-geometry-baseline');
+    const inner = adapter as unknown as {
+      collectCanvasGeometryFeedback(sessionId: string, turn: unknown): Promise<{
+        checkedCards: Array<{ title: string; viewId: string; severe: number }>;
+      } | null>;
+      restoreBetterGeometryBaseline(
+        sessionId: string,
+        turn: unknown,
+        checked: Array<{ title: string; viewId: string; severe: number }>,
+      ): Promise<void>;
+    };
+    const readDoc = (id: string) => fs.readFileSync(path.join(stateDir, 'canvas', 'documents', id, 'index.html'), 'utf8');
+    const addCard = (viewId: string, title: string) => {
+      turn.toolResultTextByToolCallId.set(`call-${viewId}`, JSON.stringify({
+        kind: 'canvas',
+        presentation: { title },
+        view: { id: viewId, url: `/__openclaw__/canvas/documents/${viewId}/index.html` },
+      }));
+    };
+    return { stateDir, session, turn, inner, readDoc, addCard };
+  };
+
+  test('records per-card severe counts keyed by title', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_refund_v1: GOOD });
+    try {
+      h.addCard('cv_login_v1', '登录流程图');
+      h.addCard('cv_refund_v1', '退款流程图');
+      const feedback = await h.inner.collectCanvasGeometryFeedback(h.session.id, h.turn);
+      expect(feedback?.checkedCards).toEqual([
+        { title: '登录流程图', viewId: 'cv_login_v1', severe: 1, flow: 0 },
+        { title: '退款流程图', viewId: 'cv_refund_v1', severe: 0, flow: 0 },
+      ]);
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  // 2026-11-26 会话 5c1b705d：重画版 severe 2→1 按条数算「变好」，实际漏画节点、分支连错。
+  test('checks each card against its show_widget brief and restores when flow semantics got worse', async () => {
+    const h = setup({ cv_login_v1: LOGIN_CLEAN_SVG, cv_login_v2: LOGIN_REDRAW_SVG });
+    try {
+      h.addCard('cv_login_v2', '用户登录流程');
+      (h.turn.toolArgsByToolCallId ??= new Map()).set('call-cv_login_v2', {
+        title: '用户登录流程',
+        widget_code: LOGIN_REDRAW_BRIEF,
+      });
+      const feedback = await h.inner.collectCanvasGeometryFeedback(h.session.id, h.turn);
+      const card = feedback?.checkedCards[0];
+      expect(card?.flow).toBeGreaterThan(0);
+      h.turn.geometryRedrawBaseline = [{ title: '用户登录流程', viewId: 'cv_login_v1', severe: card!.severe + 3, flow: 0 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, feedback!.checkedCards);
+      expect(h.readDoc('cv_login_v2')).toBe(h.readDoc('cv_login_v1'));
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores the previous version when the redraw has more severe issues', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_login_v2: WORSE });
+    try {
+      h.turn.geometryRedrawBaseline = [{ title: '登录流程图', viewId: 'cv_login_v1', severe: 1 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, [
+        { title: '登录流程图', viewId: 'cv_login_v2', severe: 2 },
+      ]);
+      expect(h.readDoc('cv_login_v2')).toBe(h.readDoc('cv_login_v1'));
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps the redraw when it is no worse, or when no previous version matches by title', async () => {
+    const h = setup({ cv_login_v1: BAD_TEXT_OUT, cv_login_v2: WORSE, cv_refund_v2: WORSE });
+    try {
+      const before = h.readDoc('cv_login_v2');
+      h.turn.geometryRedrawBaseline = [{ title: '登录流程图', viewId: 'cv_login_v1', severe: 2 }];
+      await h.inner.restoreBetterGeometryBaseline(h.session.id, h.turn, [
+        { title: '登录流程图', viewId: 'cv_login_v2', severe: 2 },
+        { title: '退款流程图', viewId: 'cv_refund_v2', severe: 5 },
+      ]);
+      expect(h.readDoc('cv_login_v2')).toBe(before);
+      expect(h.readDoc('cv_refund_v2')).toBe(`<html><body>${WORSE}</body></html>`);
+    } finally {
+      fs.rmSync(h.stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// 2026-11-26 会话 972c9313「退货流程泳道图」：同轮重画后仍 severe 10，几何预算用尽原样交付，
+// 界面却是正常的「已完成」。补一条中性提示（只带 errorKey、不带 metadata.error）。
+describe('canvas delivered with unresolved geometry issues surfaces a neutral notice (2026-11-26 972c9313)', () => {
+  const setup = () => {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '画泳道图展示退货流程', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store as never);
+    const inner = adapter as unknown as {
+      surfaceCanvasGeometryUnresolved(sessionId: string, redrawCards: string[]): void;
+    };
+    return { session, inner };
+  };
+
+  test('adds one neutral notice per turn, without metadata.error', () => {
+    const h = setup();
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
+    const notices = h.session.messages.filter(message => message.type === 'system');
+    expect(notices).toHaveLength(1);
+    const metadata = notices[0].metadata as Record<string, unknown>;
+    expect(metadata.errorKey).toBe(CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice);
+    expect(metadata.error).toBeUndefined();
+    expect(String(notices[0].content)).not.toContain('重试');
+  });
+
+  test('adds nothing when no card needs a redraw', () => {
+    const h = setup();
+    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, []);
+    expect(h.session.messages.filter(message => message.type === 'system')).toHaveLength(0);
+  });
+});
+
+// 2026-11-25 诊断包 a956a423（断网现场）：正文流到一半断网 → 自愈重驱接手。
+//   ① 流到一半的那段正文落库后一直是 isStreaming:true、没有 model —— 气泡缺模型名；
+//   ② 重驱那一轮自己已落中性提示并 emit('error')，重驱的 .catch 又 emit 一次，
+//      main.ts 再落一条红色错误 —— 同一次失败两条提示。
+describe('recovery re-drive after a mid-stream disconnect (2026-11-25 a956a423)', () => {
+  const failWithTimeout = (h: ReturnType<typeof createTurnRecoveryHarness>) => {
+    h.adapter.handleChatEvent({
+      state: 'error',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      errorMessage: 'LLM request timed out.',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+  };
+
+  test('finalizes the interrupted streaming answer with the turn model before re-driving', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-midstream-disconnect');
+      const partial = h.store.addMessage(h.session.id, {
+        type: 'assistant',
+        content: '已经按常见的通用业务流程画好两张图',
+        metadata: { isStreaming: true, isFinal: false },
+      }) as { id: string; content: string; metadata: Record<string, unknown> };
+      h.turn.assistantMessageId = partial.id;
+      h.turn.currentAssistantSegmentText = partial.content;
+      const updates: Array<[string, Record<string, unknown> | undefined]> = [];
+      h.adapter.on('messageUpdate', (_sessionId, messageId, _content, metadata) => {
+        updates.push([messageId, metadata as Record<string, unknown> | undefined]);
+      });
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(partial.metadata).toMatchObject({
+        isStreaming: false,
+        isFinal: true,
+        model: 'lobsterai-server/deepseek-v4.1-flash',
+      });
+      expect(updates.some(([id, metadata]) => id === partial.id && metadata?.isStreaming === false)).toBe(true);
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('leaves an already-final answer untouched', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-final-then-redrive');
+      const finalAnswer = h.store.addMessage(h.session.id, {
+        type: 'assistant',
+        content: '两张流程图都画好了',
+        metadata: { isStreaming: false, isFinal: true, model: 'deepseek-v4.1-flash-1017' },
+      }) as { id: string; metadata: Record<string, unknown> };
+      h.turn.assistantMessageId = finalAnswer.id;
+      h.turn.currentAssistantSegmentText = '两张流程图都画好了（被截断的旧值）';
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(finalAnswer).toMatchObject({
+        content: '两张流程图都画好了',
+        metadata: { isStreaming: false, isFinal: true, model: 'deepseek-v4.1-flash-1017' },
+      });
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not emit a second error when the re-driven turn already surfaced its own failure', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-redrive-surfaced');
+      const surfaced = new Error('网络连接失败，请检查网络设置后重试。');
+      const rejectTurn = (h.adapter as unknown as {
+        rejectTurn(sessionId: string, error: Error): void;
+      }).rejectTurn.bind(h.adapter);
+      // 重驱那一轮：自己落条 + emit('error')，再 rejectTurn（与 handleChatError 收尾同序）。
+      h.runTurnSpy.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+        (h.adapter as unknown as { pendingTurns: Map<string, unknown> }).pendingTurns
+          .set(h.session.id, { resolve: () => undefined, reject });
+        h.adapter.emit('error', h.session.id, '连接中断，稍后再试，或更换其他模型。');
+        rejectTurn(h.session.id, surfaced);
+      }));
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.runTurnSpy).toHaveBeenCalledOnce();
+      expect(h.errorSpy).toHaveBeenCalledOnce();
+      expect(h.errorSpy).toHaveBeenCalledWith(h.session.id, '连接中断，稍后再试，或更换其他模型。');
+      expect(h.session.status).toBe('error');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
+
+  test('still reports a re-drive that fails before the turn starts', async () => {
+    vi.useFakeTimers();
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+    try {
+      const h = createTurnRecoveryHarness('run-redrive-prestart');
+      h.runTurnSpy.mockRejectedValueOnce(new Error('OpenClaw gateway client is unavailable.'));
+
+      failWithTimeout(h);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      expect(h.errorSpy).toHaveBeenCalledWith(h.session.id, 'OpenClaw gateway client is unavailable.');
+      expect(h.session.status).toBe('error');
+    } finally {
+      process.env = originalEnv;
+      vi.useRealTimers();
+    }
+  });
 });
 
 // 结构化判据必须真的接进来：`providerRuntimeFailureKind=empty_response` 这类形态
@@ -13415,6 +14458,73 @@ test('a zero-tool turn ending mid-sentence re-drives the turn', async () => {
     expect(session.status).toBe('running');
     expect(completeSpy).not.toHaveBeenCalled();
     expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 2026-11-26（诊断包 03c3ece8）：半句截断复刻刹车。判据误判一种没见过的合法收尾时，
+// 模型每轮重驱都会逐字复刻同款收尾 —— 上一次半句重驱记下的指纹与本轮相同 ⇒ 停手按
+// 正常完成处理，不再烧预算。首轮重驱必须把指纹带进新 turn，否则刹车永远拉不住。
+test('a mid-sentence re-drive carries the ending fingerprint and an identical ending stops the loop', async () => {
+  vi.useFakeTimers();
+  try {
+    const truncatedText = '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+      + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、报备保护、激励设计、升降级退出机制——这些是 LAP 没有';
+
+    const setup = (runId: string, fingerprint?: string) => {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '参照 LAP 框架，做一份渠道合作伙伴拓展手册', timestamp: 1, metadata: {} },
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      const retryAdapter = adapter as unknown as {
+        runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+        syncFinalAssistantWithHistory(): Promise<void>;
+      };
+      const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+      vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+      const completeSpy = vi.fn();
+      adapter.on('complete', completeSpy);
+      session.status = 'running';
+      const turn = createActiveTurn(session.id, sessionKey, runId);
+      turn.model = 'lobsterai-server/kimi-k3';
+      turn.autoFailover = { prompt: '参照 LAP 框架，做一份渠道合作伙伴拓展手册', options: {}, triedModels: [] };
+      if (fingerprint !== undefined) {
+        turn.midSentenceTruncationFingerprint = fingerprint;
+        turn.turnRetrySameModelAttempts = 1;
+      }
+      adapter.activeTurns.set(session.id, turn);
+      adapter.sessionIdByRunId.set(runId, session.id);
+      adapter.rememberSessionKey(session.id, sessionKey);
+      return { adapter, session, sessionKey, runTurnSpy, completeSpy };
+    };
+
+    // 首轮：判半句截断 → 重驱，指纹随 options 带进新 turn。
+    const first = setup('run-fp-first');
+    first.adapter.handleChatEvent({
+      state: 'final', runId: 'run-fp-first', sessionKey: first.sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(first.runTurnSpy).toHaveBeenCalledOnce();
+    const carried = (first.runTurnSpy.mock.calls[0]?.[2] as { midSentenceTruncationFingerprint?: string })
+      .midSentenceTruncationFingerprint;
+    expect(carried).toBe(midSentenceTruncationFingerprint(truncatedText));
+
+    // 重驱后的轮：收尾逐字相同 ⇒ 刹车，不再重驱，按正常完成收工。
+    const second = setup('run-fp-second', carried);
+    second.adapter.handleChatEvent({
+      state: 'final', runId: 'run-fp-second', sessionKey: second.sessionKey,
+      message: { role: 'assistant', content: truncatedText },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(second.runTurnSpy).not.toHaveBeenCalled();
+    expect(second.completeSpy).toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }
@@ -18030,4 +19140,475 @@ test('write evidence only counts write-capable tools, not read-only ones', () =>
   expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
     '文件已保存至 C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md。'))
     .toBe(false);
+});
+
+/**
+ * 媒体生成工具的写盘能力（2026-11-26 诊断包 cb50f639「生成一张再海边玩水的照片」
+ * 现场新增）。
+ *
+ * 现场（kimi-k3.1-pro，手选态）：nextclaw_image_generate 真实产出 png（filename 进
+ * toolInput、产物路径进 tool_result），回复「已生成一张写实风格的海边玩水照片。
+ * ……「海边玩水照片.png」」命中谎报判据 —— 但媒体工具不在写盘名单里：本轮核对
+ * hasTurnDiskWriteCapableToolCall 判 false、全历史证据兜底也找不到 ⇒ 误判「谎称
+ * 落盘」⇒ re-drive 3 次 ⇒ 回复复刷 4 遍 + 「这一轮自动续写几次仍未推进」。
+ * 媒体生成工具的产出就是磁盘文件，本就该在写盘能力口径里（见
+ * MEDIA_GENERATION_TOOL_NAME_PATTERN 注释；三品牌前缀与渲染层 getMediaToolKind 同口径）。
+ */
+test('media generation tool calls count as write evidence for claimed output files', () => {
+  const { store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '生成一张再海边玩水的照片', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2', type: 'tool_use', content: 'Using tool: nextclaw_image_generate', timestamp: 2,
+      metadata: {
+        toolName: 'nextclaw_image_generate',
+        toolInput: {
+          prompt: '真实摄影风格的照片：晴朗的夏日海边……',
+          aspectRatio: '16:9',
+          filename: '海边玩水照片.png',
+        },
+        toolUseId: 'call-media-1',
+      },
+    },
+    {
+      id: 'msg-3', type: 'tool_result', timestamp: 3,
+      content: 'Image generation task created.\nModel: qwen-image-2.0-pro\nStatus: succeeded\n'
+        + 'Results:\n  - [海边玩水照片.png](file:///C:/Users/zskjyxgs/NextWork/project/海边玩水照片.png)',
+      metadata: { toolUseId: 'call-media-1' },
+    },
+    { id: 'msg-4', type: 'assistant', content: '已生成一张写实风格的海边玩水照片。', timestamp: 4, metadata: {} },
+    // 本轮：复述产物（跨轮形态，靠全历史证据豁免）。
+    { id: 'msg-5', type: 'user', content: '图片发我看看', timestamp: 5, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasSessionWriteEvidenceForClaimedFile: (sessionId: string, text: string) => boolean;
+    hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+  };
+
+  // 现场原文：复述媒体产物文件名 → 上一轮的生成证据（入参 filename + 结果产物路径
+  // 两路）认领，不再判谎报。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '已生成一张写实风格的海边玩水照片。\n\n[查看或下载「海边玩水照片.png」]'
+    + '(C:/Users/zskjyxgs/NextWork/project/海边玩水照片.png)')).toBe(true);
+
+  // 宣称的是另一个从没生成过的文件 → 证据不认，真谎报照旧被闸门接住。
+  expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
+    '已生成 沙滩日落照片.png，可以直接下载。')).toBe(false);
+});
+
+/** 同一现场的本轮核对：媒体生成轮真调过工具 ⇒ hasTurnDiskWriteCapableToolCall 为 true。 */
+test('a turn that called a media generation tool counts as disk-write capable', () => {
+  // 三品牌前缀的图片/视频生成工具都要认（品牌分裂教训见 1126）。
+  for (const toolName of [
+    'lobsterai_image_generate', 'nextclaw_image_generate', 'nextwork_image_generate',
+    'lobsterai_video_generate', 'nextclaw_video_generate', 'nextwork_video_generate',
+  ]) {
+    const { store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '生成一张照片', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2', type: 'tool_use', content: `Using tool: ${toolName}`, timestamp: 2,
+        metadata: { toolName, toolInput: { filename: 'out.png' }, toolUseId: 'call-1' },
+      },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const internal = adapter as unknown as {
+      hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+    };
+    expect(internal.hasTurnDiskWriteCapableToolCall('session-1'),
+      `${toolName} should count as disk-write capable`).toBe(true);
+  }
+
+  // 反向保底：没调过任何工具的轮（模型谎称已生成）仍判 false —— 谎报闸不失效。
+  const { store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '生成一张照片', timestamp: 1, metadata: {} },
+    { id: 'msg-2', type: 'assistant', content: '已生成 照片.png。', timestamp: 2, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const internal = adapter as unknown as {
+    hasTurnDiskWriteCapableToolCall: (sessionId: string) => boolean;
+  };
+  expect(internal.hasTurnDiskWriteCapableToolCall('session-1')).toBe(false);
+});
+
+// 2026-11-26（诊断包 27f550c7「登录 / 支付 / 退款三张流程图」）：收尾补回的前段正文带
+// `[embed]` 时，必须插在本轮最终正文之前，而不是最后一个 tool_use 之前 —— 后者让补回段
+// 后面还挂着工具组，渲染层收进「深度思考」折叠块，前两张图都不出。
+describe('resolveLostPreToolSegmentAnchorId', () => {
+  const turnMessages = [
+    { id: 'thinking-1', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'tool-use-1', type: 'tool_use' as const },
+    { id: 'tool-result-1', type: 'tool_result' as const },
+    { id: 'thinking-2', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'tool-use-2', type: 'tool_use' as const },
+    { id: 'tool-use-2-inner', type: 'tool_use' as const },
+    { id: 'tool-result-2-inner', type: 'tool_result' as const },
+    { id: 'tool-result-2', type: 'tool_result' as const },
+    { id: 'thinking-3', type: 'assistant' as const, metadata: { isThinking: true } },
+    { id: 'final', type: 'assistant' as const, metadata: {} },
+  ];
+
+  test('anchors a segment that embeds canvases before the final assistant body', () => {
+    const missing = '## 用户登录流程\n\n讲解。\n\n[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" title="用户登录流程" /]';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages, missing)).toBe('final');
+  });
+
+  test('keeps the legacy anchor (last tool_use) for segments without embeds', () => {
+    const missing = '一、背景\n\n二、现状\n\n三、问题';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages, missing)).toBe('tool-use-2-inner');
+  });
+
+  test('falls back to the last tool_use when no final body exists yet', () => {
+    const missing = '[embed ref="cv_590ae3ab932f4a5a85be4fa295cdf8c9" /]';
+    expect(resolveLostPreToolSegmentAnchorId(turnMessages.slice(0, -1), missing)).toBe('tool-use-2-inner');
+  });
+});
+
+// 2026-11-26 诊断包 392e1eef（派 2 个子任务出 PPT + 决策摘要）：yield 收尾时
+// chat.final 无文本，客户端退回 chat.history 取「本轮正文」。引擎把工具调用前的过渡
+// 正文（commentary 相位）投影成带 `openclawStreamFallback.source="segment"` 的合成
+// assistant 行——那一轮 history 里能取到的 assistant 文本**只有三条旁白回退行**，
+// 没有任何最终答复。收尾链不认这个标记，把旁白当正文：前两条被
+// restoreLostPreToolAssistantSegment 拼成「丢失的前段」补回（措辞正则没命中，不带
+// isCommentary），最后一条当成本轮最终答复常显在「已完成」下面；这个非空的
+// syncedVisibleText 还让 yield 轮错过 isYieldParkedTurn 的「有意挂起」分支。
+describe('isGatewayCommentaryFallbackMessage', () => {
+  const commentaryRow = {
+    role: 'assistant',
+    content: [{ type: 'text', text: '两个子任务已开始并行执行。' }],
+    openclawStreamFallback: {
+      replacementText: '两个子任务已开始并行执行。',
+      source: 'segment',
+      itemId: 'commentary-0',
+    },
+  };
+
+  test('recognises the engine commentary fallback row by its structural marker', () => {
+    expect(isGatewayCommentaryFallbackMessage(commentaryRow)).toBe(true);
+  });
+
+  test('does not match final answers, unphased text, or same text without the marker', () => {
+    // 真最终答复：引擎保留原消息，不带回退标记。
+    expect(isGatewayCommentaryFallbackMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: '两个子任务已开始并行执行。' }],
+    })).toBe(false);
+    // 无相位的裸文本（老引擎 / 测试桩的常见形状）。
+    expect(isGatewayCommentaryFallbackMessage({ role: 'assistant', content: '最终答复' })).toBe(false);
+    // 同一句话、带标记但 source 不是 segment：不是引擎的旁白回退约定，不认。
+    expect(isGatewayCommentaryFallbackMessage({
+      role: 'assistant',
+      content: '两个子任务已开始并行执行。',
+      openclawStreamFallback: { replacementText: 'x', source: 'other', itemId: 'y' },
+    })).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage({ openclawStreamFallback: 'segment' })).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage(null)).toBe(false);
+    expect(isGatewayCommentaryFallbackMessage('segment')).toBe(false);
+  });
+});
+
+// 上面那个 bug 的行为锁：整轮只有旁白回退行时，收尾链不得把旁白补成正文，也不得
+// 新开「最终答复」；本地已落库的消息原样保留。
+describe('final history sync ignores commentary fallback rows (392e1eef)', () => {
+  const buildYieldHistory = () => ([
+    { role: 'user', content: '基于两份数据出 PPT 和决策摘要，派发 2 个子任务' },
+    // 引擎 chat.history 的真实形状：带 toolCall 的 assistant 消息里，commentary
+    // 块被投影成独立的回退行，原消息因无可见文本被整条丢弃。
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: '我先读取两份原始数据，把统计口径和核心指标一次性算准并固定下来。',
+          textSignature: '{"v":1,"id":"commentary-0","phase":"commentary"}',
+        },
+      ],
+      openclawStreamFallback: { replacementText: '我先读取两份原始数据', source: 'segment', itemId: 'commentary-0' },
+    },
+    { role: 'toolResult', toolCallId: 'call-exec', content: 'ok' },
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: '两个子任务已开始并行执行。我同时准备一份交叉校验脚本。',
+          textSignature: '{"v":1,"id":"commentary-0","phase":"commentary"}',
+        },
+      ],
+      openclawStreamFallback: { replacementText: '两个子任务已开始并行执行。', source: 'segment', itemId: 'commentary-0' },
+    },
+    { role: 'toolResult', toolCallId: 'call-write', content: 'Successfully wrote 5289 bytes' },
+    { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+  ]);
+
+  test('does not restore commentary as the final answer and keeps the yield turn parked', async () => {
+    vi.useFakeTimers();
+    try {
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '基于两份数据出 PPT', timestamp: 1, metadata: {} },
+        {
+          id: 'msg-2',
+          type: 'tool_use',
+          content: 'Using tool: sessions_yield',
+          timestamp: 2,
+          metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+        },
+        {
+          id: 'msg-3',
+          type: 'tool_result',
+          content: '{"status":"yielded"}',
+          timestamp: 3,
+          metadata: { toolUseId: 'call-yield' },
+        },
+      ]);
+      const messagesBefore = session.messages.map((message) => ({ ...message }));
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: buildYieldHistory() }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-yield');
+      turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-2');
+      turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+      adapter.sessionIdByRunId.set('run-yield', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-yield', sessionKey }, 1);
+      // 远超 60s / 120s 宽限：挂起轮不该武装任何自愈定时器，turn 应保持打开等 announce。
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      // 旁白不得落成 assistant 正文（既不新开最终答复，也不作为「丢失的前段」补回）。
+      const assistantBodies = session.messages.filter(
+        (message) => message.type === 'assistant' && message.metadata?.isThinking !== true,
+      );
+      expect(assistantBodies).toHaveLength(0);
+      expect(JSON.stringify(session.messages)).not.toContain('两个子任务已开始并行执行');
+      expect(JSON.stringify(session.messages)).not.toContain('我先读取两份原始数据');
+      // 本地已落库的行原样保留。
+      expect(session.messages.slice(0, messagesBefore.length)).toEqual(messagesBefore);
+      // 没把 yield 轮误导入「等自愈续跑」：这才是 isYieldParkedTurn 设计的行为。
+      expect(turn.pendingRecoverableFollowup).toBeFalsy();
+      expect(turn.pendingVisibleFinalContinuation).toBeFalsy();
+      expect(turn.finalCompletionTimer).toBeUndefined();
+      expect(adapter.activeTurns.get(session.id)).toBe(turn);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('still takes the real final answer when commentary rows sit beside it', async () => {
+    vi.useFakeTimers();
+    try {
+      const finalAnswer = '两份材料都已完成，我也逐项核对过数字。';
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '基于两份数据出 PPT', timestamp: 1, metadata: {} },
+      ]);
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:lobsterai:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({
+          messages: [
+            // user + 旁白① + toolResult + 旁白② + toolResult（不含 yield 结果：
+            // 这一轮是正常收尾，不是挂起）。
+            ...buildYieldHistory().slice(0, 5),
+            { role: 'assistant', content: [{ type: 'text', text: finalAnswer }] },
+          ],
+        }),
+      };
+      const turn = createActiveTurn(session.id, sessionKey, 'run-final');
+      adapter.sessionIdByRunId.set('run-final', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-final', sessionKey }, 1);
+      await vi.advanceTimersByTimeAsync(800);
+
+      const assistantBodies = session.messages.filter(
+        (message) => message.type === 'assistant' && message.metadata?.isThinking !== true,
+      );
+      // 旁白不拼进正文、也不作为前段补回：最终答复就是最终答复本身。
+      expect(assistantBodies.map((message) => message.content)).toEqual([finalAnswer]);
+
+      await vi.advanceTimersByTimeAsync(800);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// 同一个诊断包的连带修复：挂起判定要先于 cron 空产出分支。
+//
+// 定时任务里派子任务后 sessions_yield，收尾没有可见正文时，原本走不到挂起分支
+//（它在 hasTurnToolWork 块里，排在 cron 空产出分支之后）—— cron 分支把 turn 关掉
+// 并落一条「模型判断无需回复，已正常完成」，而子任务明明在跑；settle-wake 的
+// announce 轮也没有打开的 turn 可附着。在这之前该缺口被「旁白被当正文」盖住
+//（syncedVisibleText 非空，两个分支都进不去），旁白不再算正文后才露出来。
+describe('yield park takes precedence over the cron empty-output branch', () => {
+  test('a cron run that yielded keeps its turn open and does not announce a silent completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const historyMessages = [
+        { role: 'user', content: '起两个subagent 查考勤' },
+        { role: 'toolResult', toolCallId: 'call-spawn-1', content: '{"status":"accepted"}' },
+        { role: 'toolResult', toolCallId: 'call-yield', content: '{"status":"yielded"}' },
+      ];
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '起两个subagent 查考勤', timestamp: 1, metadata: {} },
+        {
+          id: 'msg-2',
+          type: 'tool_use',
+          content: 'Using tool: sessions_spawn',
+          timestamp: 2,
+          metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+        },
+        {
+          id: 'msg-3',
+          type: 'tool_use',
+          content: 'Using tool: sessions_yield',
+          timestamp: 3,
+          metadata: { toolUseId: 'call-yield', toolName: 'sessions_yield' },
+        },
+        {
+          id: 'msg-4',
+          type: 'tool_result',
+          content: '{"status":"yielded"}',
+          timestamp: 4,
+          metadata: { toolUseId: 'call-yield' },
+        },
+      ]);
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:cron:job-1:run:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: historyMessages }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+      turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+      turn.toolUseMessageIdByToolCallId.set('call-yield', 'msg-3');
+      turn.toolResultTextByToolCallId.set('call-yield', '{"status":"yielded"}');
+      adapter.sessionIdByRunId.set('run-1', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+      // 远超 60s 宽限：挂起轮不该武装任何提示定时器，turn 应保持打开等 announce。
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      expect(adapter.activeTurns.get(session.id)).toBe(turn);
+      expect(turn.finalCompletionTimer).toBeUndefined();
+      // 不得把「正在等子任务」说成「无需回复」。
+      expect(session.messages.some(
+        (message) => message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion,
+      )).toBe(false);
+      expect(session.messages.some(
+        (message) => message.content === t('taskEmptyModelResponse'),
+      )).toBe(false);
+      expect(session.status).not.toBe('error');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a cron run that did not yield still settles as a silent completion', async () => {
+    vi.useFakeTimers();
+    try {
+      // 普通静默轮：模型回了 NO_REPLY、引擎从 transcript 抹掉，history 只剩 user 一条。
+      // 没有任何 sessions_yield 调用 → 挂起判定不命中，照旧走既有的静默完成出口。
+      const historyMessages = [{ role: 'user', content: '查考勤' }];
+      const { session, store } = createReconcileStore([
+        { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      ]);
+
+      const adapter = new OpenClawRuntimeAdapter(store, {});
+      const sessionKey = `agent:main:cron:job-1:run:${session.id}`;
+      adapter.gatewayClient = {
+        start: () => {},
+        stop: () => {},
+        request: async () => ({ messages: historyMessages }),
+      };
+
+      const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+      adapter.sessionIdByRunId.set('run-1', session.id);
+      adapter.activeTurns.set(session.id, turn);
+      adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+      adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      // 既有的诚实提示照旧（不是错误，状态是完成）。
+      expect(session.messages.some(
+        (message) => message.metadata?.errorKey === CoworkErrorI18nKey.CronSilentCompletion,
+      )).toBe(true);
+      expect(session.messages.some(
+        (message) => message.content === t('taskEmptyModelResponse'),
+      )).toBe(false);
+      expect(session.status).toBe('completed');
+      expect(adapter.activeTurns.has(session.id)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// 2026-11-26 诊断包 ff852ae0：NewAPI 失败文本里的 request id（无连字符长串）
+// 不在任何 volatile 归一化 pattern 里，同一句服务端报错每次签名都不同，宽轨迹
+// 重复计数每次重置为 1，5 次软 steer 从未触发（日志 `tool-failure` 0 命中），
+// 最终烧满 12 次硬停。用例锁住「剥掉 request id 后同款失败同一签名」。
+describe('buildToolFailureSignature: request-id volatility', () => {
+  test('same NewAPI rejection with different request ids keeps one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053123604674348268d9d6qXMkVv5j)',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('closed-endpoint JSON bodies with different request ids keep one signature', () => {
+    const first = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    const second = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528658818742e03404164f2bdc6cf7ab386a860e45"}}',
+    );
+    expect(first).toBe(second);
+  });
+
+  test('different failure texts still keep different signatures', () => {
+    const sizeLimit = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      'size is outside the model\'s pixel and aspect-ratio limits (request id: 202611261053077522996698268d9d68vs7aZW9)',
+    );
+    const closedEndpoint = buildToolFailureSignature(
+      'nextclaw_image_generate',
+      'error',
+      '{"error":{"code":"InvalidEndpoint.ClosedEndpoint","message":"The request targeted an endpoint that is currently closed or temporarily unavailable. Request id: 02179569040528958818742e03404164f2bdc6cf7ab386af37c9a"}}',
+    );
+    expect(sizeLimit).not.toBe(closedEndpoint);
+  });
+
+  test('ordinary text without request ids is not blurred by the new pattern', () => {
+    const a = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/a.txt\'');
+    const b = buildToolFailureSignature('read_file', 'error', 'ENOENT: no such file or directory, open \'C:/tmp/b.txt\'');
+    expect(a).not.toBe(b);
+  });
 });

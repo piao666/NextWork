@@ -15,6 +15,7 @@ import {
   assertWorkspaceSkillSupportPathSetIsFileOnly,
   MAX_WORKSPACE_SKILL_SUPPORT_FILE_BYTES,
   normalizeWorkspaceSkillSupportPath,
+  readWorkspaceSkillFile,
 } from "../lifecycle/workspace-skill-write.js";
 import {
   cleanupSkillProposalGenerations,
@@ -25,6 +26,7 @@ import {
 } from "./proposal-generation.js";
 import { hashSkillProposalContent } from "./proposal-hash.js";
 import { reconcileInterruptedSkillProposalApply } from "./reconcile-transition.js";
+import { rubricGateRejectsProposalContent } from "./rubric-compare-evaluator.js";
 import { hashSkillProposalRevision } from "./revision-hash.js";
 import {
   assertProposalId,
@@ -279,6 +281,32 @@ export function readLatestProposalVersionForTarget(params: {
   return best?.version;
 }
 
+/**
+ * 2026-11-25（用户拍板，对齐《自进化对接方案》§六.1）：评分门控主闸——提案落库前
+ * 对 candidate（提案正文全文）与 baseline（磁盘 SKILL.md 当前内容）跑 8 维静态
+ * 对比，Δ < −8 抛错拒绝（提案不落库、不进列表；审阅 run 的模型收到错误反馈可
+ * 换方向重拟）。降级放行：baseline 读不到（create 型目标技能未落盘、文件读失败）
+ * 或评分器异常——与 apply 侧兜底 evaluator（rubric-compare-evaluator）同一口径。
+ */
+async function assertRubricGateForProposalContent(params: {
+  targetSkillFile: string;
+  candidateText: string;
+}): Promise<void> {
+  let baselineText: string | null = null;
+  try {
+    baselineText = await readWorkspaceSkillFile(params.targetSkillFile);
+  } catch {
+    return;
+  }
+  const gate = rubricGateRejectsProposalContent({
+    candidateText: params.candidateText,
+    baselineText,
+  });
+  if (gate?.blocked) {
+    throw new Error(gate.reason);
+  }
+}
+
 export async function writeSkillProposal(params: {
   record: SkillProposalRecord;
   content: string;
@@ -293,6 +321,14 @@ export async function writeSkillProposal(params: {
   assertSkillProposalContentSize(params.content);
   ensureSkillWorkshopSchema(params.store);
   await stageSkillProposalGeneration(params);
+  // 2026-11-25（用户拍板，对齐《自进化对接方案》§六.1）：评分门控主闸前移到
+  // 落库前——Δ < -8 的提案「不进提案」（不落库），替代原先「落库后 apply 时
+  // block」的形态（提案挂在列表里点不动，用户感知为 bug）。降级口径不变：
+  // baseline 读不到（create 型目标技能未落盘/读失败）或评分异常一律放行。
+  await assertRubricGateForProposalContent({
+    targetSkillFile: params.record.target.skillFile,
+    candidateText: params.content,
+  });
 
   try {
     return runOpenClawStateWriteTransaction(
@@ -401,6 +437,13 @@ export async function replaceSkillProposalDraft(params: {
     logWarn(`skill-workshop: failed to clean unowned proposal generations: ${String(error)}`);
   });
   await stageSkillProposalGeneration(params);
+  // 2026-11-25（用户拍板，同 writeSkillProposal 门控）：revise 草稿替换前同闸拦截
+  // ——否则 V2 降分内容照样进提案列表，apply 被兜底 evaluator 拒绝时用户感知
+  // 与新建提案被 block 完全同款（挂一个点不动的提案）。降级口径同上。
+  await assertRubricGateForProposalContent({
+    targetSkillFile: params.record.target.skillFile,
+    candidateText: params.content,
+  });
 
   let commit;
   try {

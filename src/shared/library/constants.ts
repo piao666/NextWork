@@ -174,6 +174,7 @@ export const LibraryIpc = {
   ListCloud: 'library:listCloud',
   GetLocalItems: 'library:getLocalItems',
   GetLocalDetail: 'library:getLocalDetail',
+  GetSessionArtifactFiles: 'library:getSessionArtifactFiles',
   RecordCandidates: 'library:recordCandidates',
   AddLocalFiles: 'library:addLocalFiles',
   SyncWorkspaceFiles: 'library:syncWorkspaceFiles',
@@ -310,4 +311,9 @@ export const isLibraryRelationKind = (value: unknown): value is LibraryRelationK
 export const isLibraryArtifactType = (value: unknown): value is LibraryArtifactType => (
   typeof value === 'string'
   && Object.values(LibraryArtifactType).includes(value as LibraryArtifactType)
+);
+
+export const isLibraryAvailability = (value: unknown): value is LibraryAvailability => (
+  typeof value === 'string'
+  && Object.values(LibraryAvailability).includes(value as LibraryAvailability)
 );

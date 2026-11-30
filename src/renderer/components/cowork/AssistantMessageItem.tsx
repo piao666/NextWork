@@ -8,7 +8,7 @@ import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmissi
 import MarkdownContent from '../MarkdownContent';
 import AssistantMessageMeta from './AssistantMessageMeta';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
-import { type CanvasWidgetPayload,MEDIA_TOKEN_DISPLAY_RE, splitAssistantContentByCanvasEmbeds } from './messageDisplayUtils';
+import { type CanvasWidgetPayload, hidePartialTrailingCanvasEmbed, MEDIA_TOKEN_DISPLAY_RE, splitAssistantContentByCanvasEmbeds } from './messageDisplayUtils';
 import ProposedPlanBlock from './ProposedPlanBlock';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 
@@ -72,10 +72,14 @@ const AssistantMessageItem: React.FC<{
   const displayContent = stripTrailingDecorativeRules(
     proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, ''),
   ).trimEnd();
+  // 流式中正文尾巴可能是还没写完的 `[embed …`，先不露原文（见 hidePartialTrailingCanvasEmbed）。
+  const streamingSafeContent = message.metadata?.isStreaming
+    ? hidePartialTrailingCanvasEmbed(displayContent)
+    : displayContent;
   // 引擎在正文里用 `[embed ...]` 标卡片位置（见 messageDisplayUtils 的
   // splitAssistantContentByCanvasEmbeds）。有标记时按段渲染：文字 → 卡片 → 文字，
   // 卡片就落在模型指定的那一行，不再从 tool_result 路径堆到整轮最上面。
-  const contentSegments = splitAssistantContentByCanvasEmbeds(displayContent);
+  const contentSegments = splitAssistantContentByCanvasEmbeds(streamingSafeContent);
   const hasCanvasEmbeds = contentSegments.some((segment) => segment.kind === 'canvas');
   const showMeta = showCopyButton && !deferMeta;
   const handleImageClick = useCallback((image: ImagePreviewSource) => {
@@ -129,7 +133,7 @@ const AssistantMessageItem: React.FC<{
               </div>
             ) : (
               <MarkdownContent
-                content={displayContent}
+                content={streamingSafeContent}
                 className="prose dark:prose-invert max-w-none [&>p]:my-[10px] [&>p:first-child]:mt-0 [&>p:last-child]:mb-0"
                 resolveLocalFilePath={resolveLocalFilePath}
                 forceExpanded={forceSearchExpanded}

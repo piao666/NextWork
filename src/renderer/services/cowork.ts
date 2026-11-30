@@ -64,6 +64,7 @@ import {
   setContextUsage,
   setCurrentSession,
   setCurrentSessionId,
+  setDraftSkillIds,
   setHasMoreSessions,
   setMessageRailIndex,
   setMessageRailIndexLoading,
@@ -86,7 +87,7 @@ import {
   updateSteerStatus,
   updateToolUseMediaStatus,
 } from '../store/slices/coworkSlice';
-import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
+import { setActiveSkillIds } from '../store/slices/skillSlice';
 import type {
   CoworkApiConfig,
   CoworkConfigUpdate,
@@ -223,11 +224,13 @@ const STALLED_TURN_SETTLE_MS = 500;
 const restoreCurrentAgentDefaultSkills = (): void => {
   const state = store.getState();
   const currentAgent = state.agent.agents.find((agent) => agent.id === state.agent.currentAgentId);
-  if (currentAgent?.skillIds?.length) {
-    store.dispatch(setActiveSkillIds(currentAgent.skillIds));
-  } else {
-    store.dispatch(clearActiveSkills());
-  }
+  // 2026-11-25 bug2：只重置 activeSkillIds 不够 —— 输入框的恢复 effect 在 draftKey
+  // 切回 '__home__' 时会优先读 draftSkillIds['__home__']，把之前手选的技能灌回来，
+  // 直接击穿「新建对话 = 员工默认技能」的口径。这里同批把 home 草稿技能也对齐成
+  // 员工默认（空数组会把草稿键删掉，恢复 effect 走 agent 兜底分支，两头一个口径）。
+  const skillIds = currentAgent?.skillIds ?? [];
+  store.dispatch(setActiveSkillIds(skillIds));
+  store.dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds }));
 };
 
 /**
