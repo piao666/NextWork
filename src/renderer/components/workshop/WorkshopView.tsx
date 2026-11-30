@@ -111,6 +111,7 @@ import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import ProposalBoard from './ProposalBoard';
+import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 
@@ -1062,6 +1063,23 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    */
   const handleAdjustBlocked = () => {
     notify('当前修改任务正在执行中，请等修改完成后再操作', 'info', 3000);
+  };
+
+  /**
+   * 【2026-11-30 用户口径】「采纳 / 不采纳」置灰时**点下去**的提示。
+   * 原话：「采纳的时候不能不可点击，如果置灰，真的不能点，需要提示消息」。
+   *
+   * 此前这两个按钮是原生 `disabled`：点不动、也不触发 click ⇒ 用户对着灰按钮点，
+   * **没有任何反应**，只有悬停才有一句技术用语。生产 1.2.0 现场（提案「待处理中」
+   * 但采纳灰）就是这么被报上来的。
+   *
+   * 文案按原因分，**只在 `ProposalChrome` 写一遍**（两副壳共用）。这里只管播报：
+   * `info` 档、停 3 秒，与 `handleAdjustBlocked` 同规格。
+   * ⚠️ 这句是「动作没被发起」的原因，不是动作结果 —— 10-28「三个动作只有三句死文案、
+   * 失败一条不弹」那条口径管的是结果，这里不碰它（与 `handleAdjustBlocked` 同一先例）。
+   */
+  const handleActionBlocked = (reason: ProposalActionBlockedReason) => {
+    notify(PROPOSAL_ACTION_BLOCKED_MESSAGE[reason], 'info', 3000);
   };
 
   /**
@@ -2757,6 +2775,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                   revisionRunning={isRevisionRunning(boardCurrent?.id)}
                   onAdjustBlocked={handleAdjustBlocked}
+                  onActionBlocked={handleActionBlocked}
                   autonomousEnabled={autonomousOn}
                   onEnableAutonomous={handleToggleAutonomous}
                   listLoading
@@ -2776,6 +2795,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                   revisionRunning={isRevisionRunning(activeProposalId)}
                   onAdjustBlocked={handleAdjustBlocked}
+                  onActionBlocked={handleActionBlocked}
                   listLoading
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
@@ -2794,6 +2814,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                 revisionRunning={isRevisionRunning(boardCurrent?.id)}
                 onAdjustBlocked={handleAdjustBlocked}
+                onActionBlocked={handleActionBlocked}
                 autonomousEnabled={autonomousOn}
                 onEnableAutonomous={handleToggleAutonomous}
                 onUse={(entry) => void handleApply(entry, true)}
@@ -2812,6 +2833,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                 revisionRunning={isRevisionRunning(activeProposalId)}
                 onAdjustBlocked={handleAdjustBlocked}
+                onActionBlocked={handleActionBlocked}
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}

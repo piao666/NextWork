@@ -24,6 +24,8 @@ import {
   MetaSeparator,
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
+  proposalActionBlockedClass,
+  type ProposalActionBlockedReason,
 } from './ProposalChrome';
 import { canShowRollbackAction, displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
 
@@ -60,9 +62,22 @@ interface ProposalDetailProps {
    * 原生 `disabled` 的按钮**不触发 click**，两个要求在同一个按钮上互斥
    * ⇒ 「修改」不用 `disabled`，改用 `aria-disabled` + 灰化样式 + 这里拦一道，
    * 视觉上是禁用的，点得动、点了就提示。
-   * ⚠️ 「采纳 / 不采纳」保持原生 `disabled`（用户没要求它们可点，弹提示会更吵）。
    */
   onAdjustBlocked?: () => void;
+  /**
+   * 「采纳 / 不采纳」被锁住时**点下去**的回调（2026-11-30）。
+   *
+   * 口径变更：10-29 这里写的是「采纳 / 不采纳保持原生 disabled（用户没要求它们可点，
+   * 弹提示会更吵）」。**1130 用户推翻**：「置灰真的不能点，需要提示消息」。
+   * 现场（生产 1.2.0）：提案「待处理中」但采纳置灰，原生 disabled 不触发 click，
+   * 用户去点**没有任何反应**，只有悬停才有一句技术用语「尚未取到提案版本哈希」。
+   * ⇒ 改成与「修改」同款：`aria-disabled` + 灰化样式 + 这里拦一道。
+   *
+   * ⚠️ 它提示的是「动作**没被发起**的原因」，与 10-28「三个动作只有三句死文案、
+   * 失败一条不弹」不冲突 —— 那条管的是动作的**结果**，这里不碰结果。
+   * 参数 = 具体是哪个条件把 `canAct` 压成 false（判定在本组件里，见 `blockedReason`）。
+   */
+  onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
   /**
    * 【2026-11-18 自进化 S4】「回退」：已应用提案退回上一版本（V4→V3→…逐级，
@@ -83,6 +98,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   onApply,
   onAdjust,
   onAdjustBlocked,
+  onActionBlocked,
   onReject,
   onRollback,
 }) => {
@@ -95,6 +111,14 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
+  // 【1130】置灰时点了要说「为什么」：这里算出是哪一个条件压的 `canAct`。
+  // 顺序与 ProposalChrome 里 `ProposalActionBlockedReason` 的注释一致。
+  // pending 态才可能走到按钮（非 pending 渲染的是「该提案已处理」文案），所以这里只需拆后三个条件。
+  const blockedReason: ProposalActionBlockedReason = revisionRunning
+    ? 'revision-running'
+    : !detail?.revisionHash
+      ? 'revision-hash-missing'
+      : 'busy';
   // 1118（S4）：回退只在已应用态可点，闸与写动作同款（引擎网关要求哈希必填）。
   const canRollback = isApplied && !busy && !revisionRunning && Boolean(detail?.revisionHash);
   const supportFileCount = record?.supportFiles?.length ?? 0;
@@ -404,10 +428,15 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           <>
             <button
               type="button"
-              onClick={() => onReject(entry)}
-              disabled={!canAct}
-              title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法不采纳'}
-              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+              onClick={() => (canAct ? onReject(entry) : onActionBlocked?.(blockedReason))}
+              // 【1130 修】「采纳 / 不采纳」从原生 disabled 改成 aria-disabled + onClick 里拦一道，
+              // 与「修改」同一写法。理由（生产 1.2.0 现场）：原生 disabled 的按钮不触发 click，
+              // 置灰后用户去点**没有任何反应**，只有悬停才有一句技术用语
+              // 「尚未取到提案版本哈希」。现在点了会有一句人话（`onActionBlocked`）。
+              // 注意：`onActionBlocked` 提示的是「动作没被发起的原因」，不是动作结果 ——
+              // 10-28「三个动作只有三句死文案、失败不弹」那条口径管的是结果，这里不碰它。
+              aria-disabled={!canAct}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${proposalActionBlockedClass(canAct)}`}
             >
               不采纳
             </button>
@@ -428,10 +457,10 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onApply(entry)}
-              disabled={!canAct}
-              title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法采纳'}
-              className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90`}
+              onClick={() => (canAct ? onApply(entry) : onActionBlocked?.(blockedReason))}
+              // 同「不采纳」：aria-disabled + onClick 拦一道，见上。
+              aria-disabled={!canAct}
+              className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90${proposalActionBlockedClass(canAct)}`}
             >
               采纳
             </button>

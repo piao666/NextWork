@@ -25,6 +25,8 @@ import {
   KindBadge,
   PROPOSAL_ACTION_BUTTON_CLASS,
   ProposalStatusIndicator,
+  proposalActionBlockedClass,
+  type ProposalActionBlockedReason,
 } from './ProposalChrome';
 import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalHeading, displayProposalSkillName } from './proposalView';
 import { WorkshopScanningStage } from './WorkshopScanningStage';
@@ -64,6 +66,8 @@ interface ProposalBoardProps {
   onAdjust: (entry: SkillProposalManifestEntry) => void;
   /** 「修改」被锁时点下去的回调（用户要求「禁用 + 点击时给消息」，见 ProposalDetail）。 */
   onAdjustBlocked?: () => void;
+  /** 「采纳 / 不采纳」被锁时点下去的回调（1130 用户口径，与 ProposalDetail 同款，理由见那边）。 */
+  onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
 }
 
@@ -128,6 +132,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   onUse,
   onAdjust,
   onAdjustBlocked,
+  onActionBlocked,
   onSkip,
 }) => {
   const total = proposals.length;
@@ -351,6 +356,12 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
+  // 【1130】置灰时点了要说「为什么」，与 ProposalDetail 同款（判定顺序见 ProposalChrome）。
+  const blockedReason: ProposalActionBlockedReason = revisionRunning
+    ? 'revision-running'
+    : !detail?.revisionHash
+      ? 'revision-hash-missing'
+      : 'busy';
   // `extraText`（evidence/goal 那段补充说明）2026-10-23 已按用户要求**去掉**：
   // 卡片里不再有第二个文本段落，描述区自己固定高 + 滚动来兜长文案。
 
@@ -605,10 +616,11 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 <>
                   <button
                     type="button"
-                    onClick={() => onSkip(current)}
-                    disabled={!canAct}
-                    title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法不采纳'}
-                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised`}
+                    onClick={() => (canAct ? onSkip(current) : onActionBlocked?.(blockedReason))}
+                    // 【1130 修】与 ProposalDetail 同一口径：不用原生 `disabled`，用 aria-disabled +
+                    // 灰化 + onClick 拦一道 —— 置灰后点了要有一句话。理由见 ProposalDetail。
+                    aria-disabled={!canAct}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} border border-border bg-surface text-foreground transition-colors hover:bg-surface-raised${proposalActionBlockedClass(canAct)}`}
                   >
                     不采纳
                   </button>
@@ -628,10 +640,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onUse(current)}
-                    disabled={!canAct}
-                    title={detail?.revisionHash ? undefined : '尚未取到提案版本哈希，无法采纳'}
-                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90`}
+                    onClick={() => (canAct ? onUse(current) : onActionBlocked?.(blockedReason))}
+                    // 同「不采纳」：aria-disabled + onClick 拦一道，见上。
+                    aria-disabled={!canAct}
+                    className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90${proposalActionBlockedClass(canAct)}`}
                   >
                     采纳
                   </button>
