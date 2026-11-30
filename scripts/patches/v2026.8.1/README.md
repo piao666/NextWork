@@ -2300,3 +2300,342 @@ renderer）。方案、溯源与影响评估全文见
 
 **退役条件**：引擎升级到 ≥2026.11.x（上游 #172068 系已含彻底版）时整体删掉本 patch；
 仅 `subagent-followup` 拼接帽若上游加了同等兜底也一并退役。
+
+## zai thinkingFormat 分支补发 reasoning_effort（1118 现场案）
+
+**patch 名**：`openclaw-zai-glm-reasoning-effort.patch`（11 行 / 1 文件，
+`packages/ai/src/providers/openai-completions.ts`）。
+
+**现象**：glm-5.3 经本地 token proxy 的请求思考时长失控——「每日发送 3 个成语」
+（job d0eb3a45 / run 12646d87）单轮 160 秒，其中 130 秒是思考链。根因有两层：
+（1）引擎 openai-completions-compat 的 `supportsReasoningEffort` 因
+`usesExplicitProxyLikeEndpoint`（endpointClass=local）默认 false，thinking 档位意图
+被静默丢弃，请求体不带任何 thinking 参数；（2）客户端 glm 系无兜底（deepseek
+0918 / kimi 1106 都有，glm 被漏掉）。
+
+**修法**：zai thinkingFormat 分支在发 `thinking:{type,clear_thinking}` 的同时，
+按与其他 format 分支相同的 `compat.supportsReasoningEffort` 闸补发
+`reasoning_effort`。effort 值在到达该分支前已完成模型感知换算
+（thinkingLevelMap / reasoningEffortMap / resolveOpenAIReasoningEffortForModel），
+所以这里只是补发送，不做换算。GLM 思考强度只受 effort 控制——本地 proxy 真机
+实测同一 prompt：只发 thinking 思考 1759 字符，thinking+effort=low 思考 100 字符
+（17 倍差）。值域实测 low/high/max（minimal/medium 400，
+错误体明示 `'reasoning_effort' must be one of: 'low','high','max'`）。
+
+**客户端配套**（不在本 patch 内，`openclawConfigSync.ts`）：`isLobsteraiGlmReasoningModel`
+兜底下发 `thinkingFormat:'zai'` + `supportedReasoningEfforts:['low','high','max']` +
+`thinkingLevelMap`（语义档显式映射 minimal→low / medium→high / xhigh→max，
+不经引擎降级链保意图）；服务端 thinkingConfig / runtime profile 在场时不覆盖。
+
+**测试**：`openclaw-completions.compat.test.ts` 83 passed（含
+openai-completions.test / openai-completions-params / openai-reasoning-effort）；
+客户端 `openclawConfigSync.test.ts` 35 passed（含新增 GLM 兜底 3 用例）。
+
+**生效条件**：需重建 runtime（OPENCLAW_FORCE_BUILD=1 或 patchHash 变化触发）并
+重启应用。算法归因文档《2026-11-18-glm53问题归因与修复方向.md》中的 P1 项即此。
+
+## 技能自进化 S4 收口：apply 接回退链 + skills.proposals.rollback 网关方法（1118）
+
+**patch 名**：`openclaw-skill-evolution-s4-rollback-gateway.patch`（213 行 / 6 文件）。
+
+**背景**：S4 引擎侧（rollback-chain.ts 多级链式回退）1117 已落地但有硬缺口——
+`appendRollbackChainEntry` 零生产调用方，apply 仍只写老表单条快照，回退链永远
+不会产生数据，多级回退实际不可用；且无网关方法，客户端无法触达。
+
+**修法**（引擎侧 6 文件）：
+- `apply-transition.ts`：apply 成功提交后追加链记录（previousContent =
+  mutation 快照，同提案幂等；失败只 warn 不回滚成功的 apply——链是恢复设施，
+  `rollbackSkillVersion` 会按「无链/无快照」安全跳过）；
+- `gateway-protocol`（schema ×2 + validator）：`SkillsProposalRollbackParams/Result`
+  （params = proposalId + expectedRevisionHash 乐观锁，与 decision 同款）；
+- `server-methods/skills.ts`：`skills.proposals.rollback` handler（proposal 定位
+  目标技能，链表决定退到哪版，skipped+reason 原样透出）；
+- `core-descriptors.ts`：方法注册（operator.admin）。
+
+**客户端配套**（不在本 patch，仓库 src/）：shared 契约 Rollback 通道 + 类型；
+IPC handler 转发；preload/electron.d.ts 暴露；WorkshopView「回退上一版」按钮
+（仅 applied 态，skipped reason 映射用户话）。
+
+**测试**：`rollback-chain.apply-hook.test.ts`（新增，apply→链集成 2 用例）；
+`service.test.ts`（清库顺序补链表 DELETE，40 过 / 2 既存红基线）；引擎 tsc、
+网关相关测试、客户端 tsc + 工坊测试全绿。
+
+**生效条件**：需重建 runtime 并重启应用。C2（市场安装时写 seq=1 首快照）仍
+待算法给口径，见《2026-11-18-技能自进化-各模块问题与待确认清单-给算法》§四。
+
+## 技能自进化 S5 收口：市场更新融合网关方法（1118）
+
+**patch 名**：`openclaw-skill-evolution-s5-market-merge-gateway.patch`（171 行 / 5 文件）。
+
+**背景**：S5 引擎侧（market-merge.ts：三方 prompt / 剥围栏 / detached 融合 run /
+融合后 revise pending 提案）1118 上午已落地，但**零生产调用方**——市场更新仍是
+整目录覆盖，本地自进化改进会被市场包冲掉（正是 S5 要消灭的行为）。
+
+**修法**（引擎侧 5 文件）：
+- `gateway-protocol`（schema ×2 + validator）：`SkillsProposalMergeMarketParams/Result`
+  （params = skillKey + 市场 SKILL.md 全文；result = ok+mergedContent 或 error）；
+- `server-methods/skills.ts`：`skills.proposals.mergeMarket` handler —— 本地版本
+  由网关**自己从 workspace 磁盘读**（权威源；客户端传的话可能是 skills 根目录
+  那份而非生效那份），模型融合后返回全文，并顺手把该技能的 pending 提案 revise
+  到融合后基线（失败不影响主结果）；
+- `core-descriptors.ts`：方法注册（operator.admin）。
+
+**客户端配套**（不在本 patch，仓库 src/）：
+- `SkillManager` 构造注入 `mergeMarketSkillContent` 回调（保持零引擎依赖可单测）；
+  `mergeMarketWithMarketPackage` 在**安全扫描与原子交换之前**把融合结果写回暂存包
+  的 SKILL.md —— 下游全部走原升级路径，无需特判；
+- 融合失败：**不兜底覆盖**、升级中止、错误原文透传给用户（用户拍板「提示融合
+  失败，让用户再次操作」）；
+- `main.ts` 接线：经网关 `skills.proposals.mergeMarket` 调引擎，超时 6 分钟；
+- `SkillsManager.tsx`：点「更新」先弹确认弹窗（说明「更新的内容会和现有磁盘的
+  进行融合」），确认后才执行；`i18n` 新增 4 条中英文文案。
+
+**测试**：`skillManager.marketplaceOrigin.test.ts` 新增 S5 三用例（融合成功写回
+暂存包 / 融合失败不覆盖磁盘 / 未注入回调保持原行为），13 passed；引擎
+`market-merge.test.ts` + `rollback-chain.apply-hook.test.ts` 10 passed；客户端
+相关测试面 234 passed；客户端与引擎 tsc 均 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。算法 §4.7b 全链路（弹窗→融合→写回→
+revise 提案）至此闭环。
+
+## 自进化算法口径落地：回退置 stale + reject 推进计数窗口（1118）
+
+**patch 名**：`openclaw-skill-evolution-rollback-stale-and-reject-window.patch`（168 行 / 2 文件）。
+
+**算法口径来源**（2026-11-18 答复）：
+1. 「如果用户进行了回退，那么提案里面如果有该 skill，这个归为已过时，之后再进化，
+   就按照用户回退的那个版本来」；
+2. 「reject 后从该时刻重新计数」（连续 reject 是否暂停自进化，后续再议）。
+
+**修法**：
+- `rollback-chain.ts`：`rollbackSkillVersion` 成功后把该技能**全部 pending 提案**置
+  stale（复用 `transitionPendingSkillProposalToStale`，与 revise 撞 target 变更同套
+  转移）。为什么是全部：pending 的基线都是回退前版本，apply 任何一条都会撤销用户
+  的回退；新链从回退后基线重新积累（S1 判定在清零后的新 confirmed 会话上重判）。
+  stale 是保护性动作，单条失败降级 warn 不阻塞磁盘恢复。
+- `curator.ts`：`readLastAppliedAtMs` 窗口从「只认 applied」扩为「applied 与
+  rejected 两类终态的最近时刻」——reject 也右移计数窗口，防「rejected 不动窗口
+  ⇒ 计数仍 ≥3 ⇒ 每 tick 重触发 ⇒ 再出提案 ⇒ 再 reject」的无限循环（每 tick
+  烧一次完整模型 run）。
+
+**测试**：curator.test 新增 3 用例（reject 后旧会话不计入 / reject 后新会话照常
+计数 / 无终态保持全量）16 passed；rollback-chain / apply-hook / market-merge 回归
+19 passed；引擎 tsc（core）我的文件 0 错误。
+
+**待算法后续**：连续 reject N 次是否暂停自进化（冷却期）——已登记待确认清单，
+本轮不实现。
+
+**生效条件**：需重建 runtime 并重启应用。
+
+## 自进化算法口径第 2 轮：族去重 + 融合基线（1118）
+
+**patch 名**：`openclaw-skill-evolution-family-dedupe-and-merge-baseline.patch`（97 行 / 2 文件）。
+
+**算法口径来源**（2026-11-18 第 2 轮答复）：
+1. 「按照族去重，同一个对话不管是主 agent 还是子 agent 调用，都记作一次」；
+2. 「第一个快照按照和市场的融合时写入，把这个作为基线」。
+
+**修法**：
+- `curator.ts`：计数去重键从 `COUNT(DISTINCT session_id)` 改为
+  `COUNT(DISTINCT COALESCE(root_session_id, session_id))` ——主会话 + 其 spawn 的
+  子 agent（root 指向同一根）折叠为 1 次；root 缺失的行（主会话自己 / 老数据 /
+  cron 孤儿 run）COALESCE 回退自身 id 各自成族，与「每轮对话」语义一致。
+  样本列表（`listSkillConfirmedSessions`）**不折叠**——S3 定向回溯按算法口径
+  放行全部层级，族内重叠去重发生在 prompt 层（算法 §4.4 原文）。
+- `server-methods/skills.ts`（mergeMarket handler）：融合结果不再由客户端直接
+  写盘，改为网关侧走标准提案链路 `proposeUpdateSkill(融合后内容) →
+  applySkillProposal`——apply 内部自动追加回退链 seq 记录（previousContent =
+  融合前磁盘内容 = 最底线可回退快照）、右移计数窗口（后续进化从融合基线起
+  重新积累）、复用状态机/事件/安全扫描全套。`expectedCurrentContentHash` 绑定
+  propose 时磁盘现状防融合 run 期间的竞态。
+
+**测试**：curator.test 新增族去重 3 用例（主+子折叠为 1 / 三族计 3 / 无 lineage
+各成族）19 passed；rollback-chain.apply-hook 新增融合基线 1 用例（propose+apply
+→ seq=1 快照 = 融合前内容）3 passed；S4/S5 回归 19 passed；引擎 tsc（core）我的
+文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。追问清单第 2 轮的 §一（族去重）与
+Q1（首快照时机）就此闭环；prompt 判词审定与连续 reject 冷却期仍待算法。
+## 技能静态加密 + 引擎运行时内存解密——decrypt 补丁（1112）
+
+`zz-openclaw-encrypted-skill-decrypt.patch`：方案见
+`docs/1111-技能静态加密与运行时内存解密-设计方案.md`（四轮验证定稿）。本补丁承载读路径：
+`local-loader.ts` readSkillFileSync 改 Buffer 读入（唯一物理读入点），OCENC1 魔数命中即用
+`skill-crypto.ts`（新增模块：OCENC1 v1 解析 + AES-256-GCM，AAD=头16B+目录 basename；
+一次性 keyfile 读+删，`Symbol.for("openclaw.skillDecryptKeys")` 进程级注册表）解密，明文挂
+`Skill.readContent` + 新增 `Skill.encrypted` 字段；解密失败 fail-loud 丢弃 + 无内容诊断。
+`agent-tools.read.ts` wrapper：凡带 readContent 即虚拟整篇供给（原 node:// 守卫放宽），
+realpath/大小写别名归一到 canonical 键（防 junction↔canonical 路径 miss 与重复投递），
+read 工具对 `skill-decrypt.keyfile`/`skill-decrypt-key.enc` 文件名结构性硬拒。
+`skills/types.ts` WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION 4→5（触发存量快照一次性重建）。
+
+**注意**：keyfile 再探测钩子只允许落在 skill-crypto 模块内部（解密路径天然触发）——
+勿改 workspace-skill-loader/session-snapshot/refresh-state/loading-config/config-eval
+五文件（zzz-openclaw-skill-source-record-cache-20261110 有叠层）。session.ts 独立 runner
+不覆盖（应用只以 gateway 拉起引擎）；引擎侧另有 4 处 SKILL.md 直读面未补丁（source-install/
+skill-change-hook/collection-reconcile[已由工坊闸闭合]/clawhub-uninstall），升级时留意。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:win-x64`，
+patchHash 变更自动触发，构建前关闭运行中的 Electron 应用）。
+
+**退役条件**：上游原生支持加密技能分发时整体删除；升级 openclaw 版本时 loader/wrapper
+两处 hunk 需按新源重导出（`node scripts/export-skill-encryption-patches.mjs`）。
+
+## 技能静态加密——guard 补丁（1112）
+
+`zz-openclaw-encrypted-skill-guard.patch`：写守卫 + 目录保密条款。`host-file-write.ts`
+writeHostFile 本体写前读首 6 字节，OCENC1 魔数命中即抛"encrypted skill files are
+read-only"——一处覆盖 write/edit/apply_patch 全部模式与全部权限档（评审实证：apply_patch
+在 workspaceOnly:false/full 权限会话有绕过两工厂的旁路，故必须下沉本体；删除后新建归
+应用侧 tamper 检测兜底）。`skill-contract.ts` 两 formatter：任一技能 encrypted 时目录头
+追加正文+密钥双保密条款（条件输出，明文-only 主机目录逐字节不变），加密技能条目加
+`<encrypted>true</encrypted>` 行（code-mode 解析器只抽 name/location，新行无破坏，parity
+测试已跑齐）。导出用 `node scripts/export-skill-encryption-patches.mjs`。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**。
+
+**退役条件**：同 decrypt 补丁，整体随技能加密特性退役。
+
+## 技能静态加密——workshop-exclusion 补丁（1112）
+
+`zz-openclaw-encrypted-skill-workshop-exclusion.patch`：工坊排除三道闸 + 存量过滤 +
+沙箱 S1。G1 `listWritableWorkspaceSkillSummaries` 剔除加密技能（历史扫描"COMPLETE list"
+不再瞄准加密技能）；G2 `assertWritableSkillTarget` 本体魔数嗅探（硬性条款：collection
+工具的可写清单经 collection-reconcile 的 try/catch 依赖此断言闭合，嗅探必须在此函数
+本体内）；G3 `readWorkspaceSkillFile` 加密即抛（单点覆盖全部 8 调用方，含 apply 必经的
+prepareWorkspaceSkillMutation）；"不存在→null"语义保持。`service-query.ts`
+listSkillProposals 对 pending create+update 提案按目标魔数前置过滤 + reconcile 就地
+捕获 G3 错误转 stale（防整列表接口失败与"永远点不动"的 pending）。
+`workspace-skill-sync.runtime.ts` S1：加密技能整目录不进沙箱同步（filter 落 plans 构建
+处——manifest/usage/preserved/清理环四者口径一致，历史已同步目录顺带清除；当前未启用
+沙箱模式，本 filter 为保底空转）。**勿动** service-propose/service/skill-workshop-tool*/
+store/types/history-scan 家族（均有叠层）。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**。
+
+**退役条件**：同 decrypt 补丁，整体随技能加密特性退役。
+
+## 自进化 × 加密技能合并对齐：四处显式排除闸（1119）
+
+**patch 名**：`openclaw-skill-evolution-encrypted-exclusion.patch`（153 行 / 5 文件）。
+
+**背景**：加密分支（feat/11-12-skill-encryption，合并 commit 416b76040）的工坊
+三道闸（G1/G2/G3）在分叉点 fddbc9223 之前，不知道 1118 的自进化新链路。合并后
+S1-S5 对加密技能的行为靠 G3（readWorkspaceSkillFile 的 ENCRYPTED_SKILL_NOT_EDITABLE
+throw）天然兜底，但错误形态差（warn 噪音 / 500 / 库存异常）。本 patch 显式化。
+
+**四处排除**（全部与三道闸同判据 `isEncryptedSkillFileSync`，6 字节 magic 嗅探）：
+- S1 `applied-judge-runner`：判定候选循环跳过加密技能（不参与 applied 计数）；
+- S3 `curator.listTrackedSkillFiles`：进化候选枚举剔除（usage 落库照常，只是
+  不进定向回溯）；
+- S4 `rollback-chain.rollbackSkillVersion`：入口返回 skipped（"encrypted skill
+  is not rollbackable"）；
+- S5 网关 mergeMarket handler：返回 error（加密技能不参与市场融合；不拦的话
+  密文喂融合模型 + 写盘撞加密写守卫）。
+
+**测试**：encrypted-gates.test 新增 1 用例（S3 枚举剔除加密技能）7 passed；
+自进化回归面（applied-model-judge/curator/rollback-chain×2/market-merge）
+71 passed；tsc 我的 4 文件 0 新错误。
+
+**生效条件**：需重建 runtime 并重启应用。
+
+
+## 自进化评测闭环：8 维静态评分 + 软提示 + 后置门控（1119）
+
+**patch 名**：`openclaw-skill-evolution-rubric-eval-loop.patch`（7 文件，
+新增 4 + 修改 3）。
+
+**算法文档**：《skill评测闭环方案.md》v2.0（附录 A 扣分细则 / 附录 B 正则——
+原型代码未随文档交接，按附录规格从零移植）。
+
+**三步闭环**：
+- **前置评分 + 软注入**（§3/§4）：`rubric-static-scorer.ts` 纯代码 8 维评分
+  （正则/计数/文件存在性，零 LLM、幂等）；`history-scan-review` 构建审阅
+  prompt 前对可写技能跑分，`extractShortboards` 取加权缺口 ≥3.0 且分 ≤6 的
+  top-2 维度，`renderShortboardsSection` 渲染软提示段（措辞三铁律 + 算法口径
+  「增益不收窄」：短板只是附加关注点，无证据则忽略，其他进化证据照常受理）。
+  无短板 → 整段省略，行为与改动前一致。
+- **后置门控**（§5）：`rubric-compare-evaluator.ts` 对 candidate/baseline 各跑
+  一次评分，Δ < -8 → `decision:"block"`（apply 侧 apply-transition 既有 block
+  消费直接拒绝 apply，decisionReason 含维度明细）。作为内置 evaluator 在
+  `service-evaluation` 内联追加（不走插件 registry），与插件 outcome 同构。
+- **算法口径落地**：candidate 的 dim6 直接复用 baseline 值（共享资源目录，
+  避免虚假提升）；门控降级（无 baseline/内容缺失/评分异常）一律不 block。
+
+**测试**：rubric-static-scorer.test 11 passed（幂等/满分 77/短板提取/措辞三
+铁律/24 条截断）；rubric-compare-evaluator.test 7 passed（Δ<−8 block / 边界
+通过 / dim6 复用 / 降级）；history-scan 回归 9 passed；service-evaluation
+20 passed + 1 既存红基线（overlays update candidates，1118 在案）；
+tsc 我的 7 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。
+
+
+## 自进化边界：未安装的技能不属于自进化（1119 product-research 现场）
+
+**patch 名**：`openclaw-skill-evolution-uninstalled-target-gate.patch`（165 行 / 5 文件）。
+
+**现场**（诊断包 05798dca / DESKTOP-DT6DSQE）：用户让 AI 创建了 product-research
+技能（提案 pending、从未 apply 安装），历史扫描把**创建会话的转录**当成了使用
+证据（转录里 `skill_workshop create` 的 toolCall 参数含完整 SKILL.md 草稿，
+[tool call] JSON 原样摊开），叠加「有 pending 提案就优先 revise」，从未用过的
+技能收到两轮进化反馈（24 次 mutation 调用）。
+
+**根因**：usage 门槛（S1-S3 链）只对已装技能发射 `skill.used`，未安装技能
+零 usage——但**历史扫描审阅不看 usage 门槛**（审的是窗口内会话内容），而
+revise 优先级不校验目标是否安装。用户拍板边界：**未安装的技能不属于自进化**。
+
+**修法**（四处）：
+- 工具层硬闸（主闸）：review run（proposalOnly，历史扫描/定向回溯形态）里
+  revise 的提案若为 create 型（目标从未落盘）→ ToolInputError 拒绝，提案保持
+  pending 等用户工坊处理；**手动 revise 不受影响**（非 review run）；
+- prompt 边界（历史扫描优先级第 1 条）：revise 仅限「目标在 writable 清单」的
+  提案；创作会话是 authoring 证据不是 usage 证据；
+- S3 定向回溯 findPendingProposalName：候选过滤 kind==="update"；
+- S5 market-merge revise 定位：同款过滤。
+
+**测试**：skill-workshop-tool.review.test 新增 2 用例（review run 拒 create 型
+revise 且提案保持 pending / 手动 revise 不受影响）28 passed；S3/S5/历史扫描
+回归 15 passed；service.test 2 失败 = 1118 既存红基线；tsc 我的 5 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启应用。
+
+## 自进化单一链路：A 框架全保留 + confirmed 门槛换暴力计数（1120 算法拍板）
+
+**patch 名**：`openclaw-skill-evolution-single-pipeline-gate.patch`（244 行 / 4 文件）。
+
+**算法口径**（1120）：「上个月的那些时间窗口机制都得保留，批次处理之类也是；
+本月的更新只是把上月的暴力计数 5 次改为新的判定条件，定时和时间窗口没变」+
+此前拍板「不要管线 A 和 B，只要一个链路」。
+
+**链路定稿**：
+```
+cron tick 到点 → 候选收集（A 原有：时间窗口/批次/翻页/游标全保留）
+  → 技能门槛：confirmed 会话数（族去重）≥3（新判定，替换 10-31 撤掉的 read 暴力计数）
+  → LLM 审阅官出提案（A 原有）→ 8 维评分门控 Δ<-8（评测闭环，已有）
+```
+
+**修法**：
+- `history-scan-candidates.listHistoryScanCandidates`：候选收集后按
+  `listConfirmedSessionIdsForScope` 过滤——只有过杆技能的 confirmed 会话
+  （sessionId ∪ session_key 双键形态）进审阅池。上月的时间窗口（sinceMs）、
+  older/newer 翻页、游标、批次机制全部原样不动。
+- `curator.listConfirmedSessionIdsForScope`（新）：先找过杆技能
+  （isSkillEvolutionTriggered confirmed 口径），再反查其 confirmed 会话集。
+  明细表缺失返回 null（按无候选处理，不炸扫描）。
+- `history-scan-cron`：撤掉管线 B 的独立触发（`runDirectedReviewsAfterScan`
+  整函数删除）——达标技能的深挖由 A 的审阅官在同一个 run 里看样本完成。
+
+**测试**：curator.test 新增 3 用例（过杆收录双键 / 未达标不收 / 缺表 null）
+22 passed；history-scan-cron/prompt、directed-review-prompt 回归 14 passed；
+tsc 我的 4 文件 0 错误。
+
+**生效条件**：需重建 runtime 并重启。
+
+### 追加（1120 冷启动删除）
+
+单一链路 patch 追加一段：删除冷启动兜底（isSkillEvolutionTriggered 收成纯
+confirmed ≥3 判定，SKILL_COLD_START_USE_COUNT_THRESHOLD 常量与 use_count
+回退分支一并删除）。依据：1120 算法拍板单一链路时未确认保留该兜底，且 read
+口径与「真正应用」判定冲突。测试 directed-review-cron 用例同步适配
+（use_count 高但零 confirmed 不再触发）30 passed。

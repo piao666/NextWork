@@ -69,6 +69,7 @@ import { authService } from './services/auth';
 import { commandDispatcherService } from './services/commandDispatcher';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
+import { beginEmployeeMarketTiming } from './services/employeeMarketPerformance';
 import { type EmployeeProtocolOpenRequest, employeeProtocolService } from './services/employeeProtocol';
 import { i18nService } from './services/i18n';
 import {
@@ -76,6 +77,7 @@ import {
   invalidateLatestAsyncRequest,
   isLatestAsyncRequest,
 } from './services/latestAsyncRequest';
+import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { scheduledTaskService } from './services/scheduledTask';
 import { matchesShortcut, matchesShortcutWhileEditing } from './services/shortcuts';
 import { skillService } from './services/skill';
@@ -127,6 +129,7 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Array<{
   { action: ShortcutAction.OpenSettingsMemory, initialTab: 'coworkMemory' },
   { action: ShortcutAction.OpenSettingsDreaming, initialTab: 'coworkDreaming' },
   { action: ShortcutAction.OpenSettingsPlugins, initialTab: 'plugins' },
+  { action: ShortcutAction.OpenSettingsKnowledgeBase, initialTab: 'knowledgeBase' },
   { action: ShortcutAction.OpenSettingsShortcuts, initialTab: 'shortcuts' },
   { action: ShortcutAction.OpenSettingsAbout, initialTab: 'about' },
 ];
@@ -316,6 +319,10 @@ const initPassRunningRef = useRef(false);
    *
    * ⚠️ **别往这里加回定时器或进页面触发**：现口径下扫描节奏的唯一来源是引擎 cron。
    */
+
+  // Office 编辑器 MCP 工具（lobster-excel / lobster-word / lobster-ppt）的渲染端应答。
+  // 主进程把 excel_read 等调用经 IPC 转发到这里由实时编辑器处理；不装监听则每次调用都空等到超时。
+  useEffect(() => installOfficeAgentBridges(), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -773,8 +780,9 @@ const initPassRunningRef = useRef(false);
   }, [handleShowMcp, handleShowSkills]);
 
 const handleShowAgents = useCallback(() => {
+    if (mainView !== 'agents') beginEmployeeMarketTiming();
     setMainView('agents');
-  }, []);
+  }, [mainView]);
 
   // 进化工坊（技能自进化）：跟「数字分身」「我的文件」同级的主视图，不是浮层弹窗
   // （设计稿 23/26 都是铺满内容区的独立界面，左侧边栏一直可见）。

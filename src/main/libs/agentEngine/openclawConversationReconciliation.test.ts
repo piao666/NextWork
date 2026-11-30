@@ -1,15 +1,19 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  collectLocalOnlyCronRunEntries,
   collectLocalOnlyTailEntries,
   findTailAlignment,
   isCronPromptCoveredBy,
   isCronRunPromptEntryFor,
+  isInSyncToleratingCronWakeAndLocalTail,
   isSameReconciledEntryWithCronWrapper,
+  mergeLocalOnlyCronRunEntries,
   mergePendingScheduledTaskRunEntries,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
+import { OpenClawCronRunMetadataKey } from '../../../shared/cowork/openclawCronSessionKey';
 
 const pendingEntry = (text: string): ReconciledConversationEntry => ({
   role: 'user',
@@ -246,6 +250,114 @@ describe('tail collection', () => {
 });
 
 /**
+ * 2026-11-19 歌曲分享 2bd592a8 现场（诊断包「微信 主对话框.zip」）：
+ * 微信投递失败（对方 48h 未说话、上下文过期）的两轮 cron 产出只写进本地
+ * （CronHistorySync 带 `openclawCronRunSessionKey`），引擎 IM transcript 里
+ * 没有这一轮。后面成功轮落在尾部、权威能对上，`collectLocalOnlyTailEntries`
+ * 第一步就 break，夹在中间的两条失败轮正文被 16:40:25 的
+ * `full replace local: 7 → auth: 4` 整窗抹掉 —— 用户看到「执行成功、运行历史
+ * 有内容、对话框里什么都没有」。
+ */
+describe('本地独有 cron 轮条目保护（投递失败轮正文不被 full replace 抹掉）', () => {
+  const cronRunKey = 'cron:21e110af:run:36d5c362';
+
+  const cronRunEntry = (
+    text: string,
+    timestamp: number,
+    role: 'user' | 'assistant' = 'assistant',
+  ): ReconciledConversationEntry => ({
+    role,
+    text,
+    timestamp,
+    metadata: { [OpenClawCronRunMetadataKey.SessionKey]: cronRunKey },
+  });
+
+  const stamped = (
+    entry: ReconciledConversationEntry,
+    timestamp: number,
+  ): ReconciledConversationEntry => ({ ...entry, timestamp });
+
+  test('夹在中间、尾部能对上的失败轮条目会被捞出来', () => {
+    const authoritative = [
+      stamped(userEntry('你干嘛呢'), 500),
+      stamped(assistantEntry('《后来》'), 1500),
+      stamped(assistantEntry('刚才在查你那个歌曲分享定时任务…'), 1600),
+      stamped(assistantEntry('《晴天》'), 2500),
+      stamped(assistantEntry('《起风了》'), 3500),
+    ];
+    const local = [
+      stamped(userEntry('你干嘛呢'), 500),
+      cronRunEntry('《漂洋过海来看你》', 700),
+      cronRunEntry('《小幸运》', 900),
+      ...authoritative.slice(1),
+    ];
+
+    // 原有尾部口径捞不到（尾部能对上，第一步就 break）。
+    expect(collectLocalOnlyTailEntries(authoritative, local)).toEqual([]);
+
+    const collected = collectLocalOnlyCronRunEntries(authoritative, local);
+    expect(collected.map((entry) => entry.text)).toEqual(['《漂洋过海来看你》', '《小幸运》']);
+  });
+
+  test('无 cron run 标记的本地独有条不在此保护（仍走尾部口径，防僵尸条抖动）', () => {
+    const authoritative = [stamped(userEntry('问题'), 500), stamped(assistantEntry('答案'), 1500)];
+    const local = [
+      stamped(userEntry('问题'), 500),
+      assistantEntry('没有标记的本地独有条'),
+      stamped(assistantEntry('答案'), 1500),
+    ];
+
+    expect(collectLocalOnlyCronRunEntries(authoritative, local)).toEqual([]);
+  });
+
+  test('merge 按落库时间插回原位，不改变权威顺序、不重复', () => {
+    const authoritative = [
+      stamped(userEntry('你干嘛呢'), 500),
+      stamped(assistantEntry('《后来》'), 1500),
+      stamped(assistantEntry('《晴天》'), 2500),
+    ];
+    const local = [
+      stamped(userEntry('你干嘛呢'), 500),
+      cronRunEntry('《漂洋过海来看你》', 700),
+      cronRunEntry('《小幸运》', 900),
+      ...authoritative.slice(1),
+    ];
+
+    const merged = mergeLocalOnlyCronRunEntries(authoritative, local, authoritative);
+    expect(merged.map((entry) => entry.text)).toEqual([
+      '你干嘛呢',
+      '《漂洋过海来看你》',
+      '《小幸运》',
+      '《后来》',
+      '《晴天》',
+    ]);
+    // 幂等：已在结果里的条目不会重复插入。
+    expect(mergeLocalOnlyCronRunEntries(merged, local, authoritative)).toEqual(merged);
+  });
+
+  test('容忍判据把这些结构性差异算作已同步，避免每轮重写抖动', () => {
+    const authoritative = [
+      stamped(userEntry('你干嘛呢'), 500),
+      stamped(assistantEntry('《后来》'), 1500),
+    ];
+    const withCronRun = [
+      stamped(userEntry('你干嘛呢'), 500),
+      cronRunEntry('《漂洋过海来看你》', 700),
+      stamped(assistantEntry('《后来》'), 1500),
+    ];
+    expect(isInSyncToleratingCronWakeAndLocalTail(withCronRun, authoritative)).toBe(true);
+
+    // 同样的差异但没有 cron run 标记 → 不支持，交回原替换路径。
+    const withoutMark = [
+      stamped(userEntry('你干嘛呢'), 500),
+      stamped(assistantEntry('《漂洋过海来看你》'), 700),
+      stamped(assistantEntry('《后来》'), 1500),
+    ];
+    expect(isInSyncToleratingCronWakeAndLocalTail(withoutMark, authoritative)).toBe(false);
+  });
+});
+
+/**
  * 对齐判据必须认「本地裸提示词 pending 条 ≡ 引擎 [cron:…] 回灌条」。
  * 2026-11-05 实机（诊断包 969d0d7b）：会话 975 次 reconcile 里 633 次 full
  * replace + 593 次 tail replace，11:12:20 一秒内 3 次替换、3 次 renderer 重载
@@ -380,5 +492,108 @@ describe('runKey 缺席的 pending（2026-11-11 微信现场）', () => {
     });
 
     expect(merged).toHaveLength(2);
+  });
+});
+
+/**
+ * 2026-11-12 钉钉私聊现场（诊断包 b697a64e，job 3e2624f6「英语学习」每 15 分钟一轮）：
+ *
+ * 17:36:30 [Reconcile] full replace — local: 100 → auth: 43, alignIdx: -1。
+ * 本地 = 网关权威 43 条 + 4 条唤醒条（17:00/17:15/17:30/17:35 各轮 app surface
+ * 的任务提示词，权威 IM transcript 里永远没有）→ user 锚匹配全灭 → 对齐 -1
+ * → full replace 把唤醒条整批洗掉 → assistant/system 失去 user 分轮，
+ * buildConversationTurns 归并进同一个 orphan turn 堆成一块。
+ *
+ * 17:45 之后每 10 秒：full replace — local: 44 → auth: 43, alignIdx: 0,
+ * preservedLocalTail: 1 —— 剩下一条本地独有的半截 thinking 条让长度恒差 1，
+ * 每轮 poll 整窗重写（当天 25 次 full replace）。
+ *
+ * 判稳口径：滤掉唤醒条 + 剥掉本地独有尾部后与权威逐条全等 → 已经同步，
+ * 不再重写。job 3e2624f6「英语学习」每 15 分钟一轮。
+ */
+describe('isInSyncToleratingCronWakeAndLocalTail（2026-11-12 钉钉私聊现场）', () => {
+  test('本地 = 权威 + 唤醒条（run 已收口，b697a64e 17:36 洗条形态）→ 判稳', () => {
+    const authoritative = [
+      userEntry('10:14 的 IM 用户消息'),
+      assistantEntry('10:30 第四十二期正文'),
+    ];
+    const local = [
+      userEntry('10:14 的 IM 用户消息'),
+      pendingEntry('英语学习提示词（17:00 轮）'),
+      assistantEntry('10:30 第四十二期正文'),
+    ];
+
+    expect(isInSyncToleratingCronWakeAndLocalTail(local, authoritative)).toBe(true);
+  });
+
+  test('唤醒条夹在多轮之间 + 本地独有 thinking 尾巴 → 判稳（洗条 + 10 秒风暴双形态）', () => {
+    const authoritative = [
+      userEntry('10:14 的 IM 用户消息'),
+      assistantEntry('10:30 第四十二期正文'),
+      assistantEntry('17:36 第四十三期正文'),
+    ];
+    const local = [
+      userEntry('10:14 的 IM 用户消息'),
+      pendingEntry('英语学习提示词（17:00 轮）'),
+      pendingEntry('英语学习提示词（17:15 轮）'),
+      assistantEntry('10:30 第四十二期正文'),
+      pendingEntry('英语学习提示词（17:35 轮）'),
+      assistantEntry('17:36 第四十三期正文'),
+      // 17:45 轮 run 死后留下的半截思维链条目：isFinal 永远 false。
+      { role: 'assistant', text: 'Let me check the latest…', metadata: { isThinking: true } },
+    ];
+
+    expect(isInSyncToleratingCronWakeAndLocalTail(local, authoritative)).toBe(true);
+  });
+
+  test('权威有本地缺的新条（真分歧）→ 不判稳，交回替换路径', () => {
+    const authoritative = [
+      assistantEntry('10:30 正文'),
+      assistantEntry('17:36 新投递（本地还没落库）'),
+    ];
+    const local = [
+      assistantEntry('10:30 正文'),
+      pendingEntry('17:35 轮提示词'),
+    ];
+
+    expect(isInSyncToleratingCronWakeAndLocalTail(local, authoritative)).toBe(false);
+  });
+
+  test('本地比权威多老前缀（bounded 窗口）→ 不判稳，走 tail replace 保前缀', () => {
+    const authoritative = [
+      userEntry('窗口内的 user'),
+      assistantEntry('窗口内的回复'),
+    ];
+    const local = [
+      userEntry('滚出窗口的老消息'),
+      assistantEntry('滚出窗口的老回复'),
+      userEntry('窗口内的 user'),
+      assistantEntry('窗口内的回复'),
+    ];
+
+    expect(isInSyncToleratingCronWakeAndLocalTail(local, authoritative)).toBe(false);
+  });
+
+  test('权威为空 → 不判稳（保持旧早退语义）', () => {
+    expect(isInSyncToleratingCronWakeAndLocalTail([userEntry('本地')], [])).toBe(false);
+  });
+
+  test('本地 = 权威（完全相等）→ 判稳', () => {
+    const entries = [userEntry('问'), assistantEntry('答')];
+    expect(isInSyncToleratingCronWakeAndLocalTail(entries, entries)).toBe(true);
+  });
+
+  test('独有尾部条恰与权威某条同文时不误剥（剥尾遇到权威全集内的文本即停）', () => {
+    const authoritative = [
+      assistantEntry('投递正文'),
+      assistantEntry('新的投递正文'),
+    ];
+    const local = [
+      assistantEntry('投递正文'),
+      // 这条与权威第 1 条同文：剥尾循环会在这里停住，core 长度对不上 → 不判稳。
+      assistantEntry('投递正文'),
+    ];
+
+    expect(isInSyncToleratingCronWakeAndLocalTail(local, authoritative)).toBe(false);
   });
 });

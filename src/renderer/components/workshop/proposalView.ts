@@ -685,3 +685,23 @@ export const countEvolvedSkills = (proposals: SkillProposalManifestEntry[]): num
 /** 待处理提案数（含看板计数与「N 个提案等待中」）。 */
 export const countPending = (proposals: SkillProposalManifestEntry[]): number =>
   proposals.filter((p) => p.status === 'pending').length;
+
+/**
+ * 「回退上一版」按钮的唯一可见性判据（2026-11-26 用户点名）。
+ *
+ * 用户原话：「进化工坊/看板，待处理，右下角不要显示回退按钮」。
+ * 回退是**已应用提案的事后反悔**；审批中（pending）的右下角只能是
+ * 不采纳 / 修改 / 采纳 三个审批动作，待处理永远不该出现回退。
+ *
+ * ⚠️ **三处消费点必须共用这一个判据，别各自再写 `status === 'applied'`**：
+ *   · `ProposalDetail` 的 `isApplied`（回退按钮行的渲染闸）
+ *   · `ProposalDetail` 的 `canRollback`（回退可点闸）
+ *   · `ProposalList` 往 `ProposalDetail` 透传 `onRollback`（入口闸）
+ * 口径一旦分裂，就会出现「代码里写着只有已应用、界面上待处理却冒出按钮」这类
+ * 只能靠现场截图才能发现的偏差（同类事故：1125 媒体工具品牌白名单分裂）。
+ *
+ * 判据写死 `=== 'applied'`：pending / rejected / quarantined / stale 一律 false。
+ */
+export const canShowRollbackAction = (
+  entry: Pick<SkillProposalManifestEntry, 'status'>,
+): boolean => entry.status === 'applied';

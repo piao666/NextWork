@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
-import { getCompactFolderName } from '../../utils/path';
+import { getCompactFolderName, isDirectoryMissing, isInsideInstallDirectory } from '../../utils/path';
 import ChevronRightIcon from '../icons/ChevronRightIcon';
 import ClockIcon from '../icons/ClockIcon';
 import FolderIcon from '../icons/FolderIcon';
@@ -74,6 +74,32 @@ const rememberRecentFolder = (folder: string): void => {
   } catch {
     // localStorage may be unavailable in private or restricted renderer contexts.
   }
+};
+
+const writeStoredRecentFolders = (folders: string[]): void => {
+  try {
+    window.localStorage.setItem(RECENT_FOLDERS_STORAGE_KEY, JSON.stringify(folders.slice(0, RECENT_FOLDERS_LIMIT)));
+  } catch {
+    // 同上：存不了不影响使用，下次打开再探一遍就是。
+  }
+};
+
+/**
+ * 只保留磁盘上还在的目录（2026-11-28 测试反馈：已删除的文件夹，「最近使用」里也要删掉）。
+ * 判死口径见 utils/path.ts 的 isDirectoryMissing；并发探测，单个探测失败按「还在」。
+ */
+export const filterExistingDirectories = async (folders: string[]): Promise<string[]> => {
+  const statFile = window.electron?.dialog?.statFile;
+  if (!statFile) return folders;
+  const results = await Promise.all(folders.map(async (folder) => {
+    try {
+      const stat = await statFile(folder);
+      return { folder, exists: !isDirectoryMissing(stat) };
+    } catch {
+      return { folder, exists: true };
+    }
+  }));
+  return results.filter(item => item.exists).map(item => item.folder);
 };
 
 const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
@@ -175,7 +201,16 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
               merged.push(trimmed);
             }
           }
-          setRecentFolders(merged);
+          // 已删除的目录不进「最近使用」（2026-11-28 测试反馈）。当前正在用的目录
+          // （customRecentFolders）也一并判——它被删了同样不该出现在列表里。
+          const existing = await filterExistingDirectories(merged);
+          // 本地记住的那份顺手清掉死路径，免得每次打开都重新探一遍。
+          const stored = readStoredRecentFolders();
+          const keptStored = stored.filter(item => existing.includes(item));
+          if (keptStored.length !== stored.length) {
+            writeStoredRecentFolders(keptStored);
+          }
+          setRecentFolders(existing);
         } catch (error) {
           console.error('Failed to load recent folders:', error);
           setRecentFolders([
@@ -259,19 +294,43 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
     return /^[a-zA-Z]:[/\\]?$/.test(dirPath.trim());
   };
 
+  const showFolderRejectedToast = (messageKey: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:showToast', {
+        detail: i18nService.t(messageKey),
+      }),
+    );
+  };
+
+  /**
+   * 选目录护栏(2026-11-13 杜英含事故):磁盘根目录 与 程序安装目录内部
+   * 都不允许作为工作目录。返回 true 表示已拦下(调用方直接 return)。
+   * 主进程各写入入口另有同口径闸门,这里只是让用户当场看到原因。
+   */
+  const rejectInvalidFolder = async (dirPath: string): Promise<boolean> => {
+    if (isWindowsDriveRoot(dirPath)) {
+      showFolderRejectedToast('folderDriveRootNotAllowed');
+      return true;
+    }
+    try {
+      const installDirectory = await window.electron.appInfo.getInstallDirectory();
+      if (installDirectory && isInsideInstallDirectory(dirPath, installDirectory)) {
+        showFolderRejectedToast('folderInsideInstallDirNotAllowed');
+        return true;
+      }
+    } catch (error) {
+      // 取不到安装目录时不阻断选择,保存链路的主进程闸门仍会兜底。
+      console.error('Failed to resolve install directory:', error);
+    }
+    return false;
+  };
+
   const handleAddFolder = async () => {
     onClose();
     try {
       const result = await window.electron.dialog.selectDirectory();
       if (result.success && result.path) {
-        if (isWindowsDriveRoot(result.path)) {
-          window.dispatchEvent(
-            new CustomEvent('app:showToast', {
-              detail: i18nService.t('folderDriveRootNotAllowed'),
-            }),
-          );
-          return;
-        }
+        if (await rejectInvalidFolder(result.path)) return;
         rememberRecentFolder(result.path);
         onSelectFolder(result.path);
       }
@@ -280,15 +339,8 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
     }
   };
 
-  const handleSelectRecentFolder = (path: string) => {
-    if (isWindowsDriveRoot(path)) {
-      window.dispatchEvent(
-        new CustomEvent('app:showToast', {
-          detail: i18nService.t('folderDriveRootNotAllowed'),
-        }),
-      );
-      return;
-    }
+  const handleSelectRecentFolder = async (path: string) => {
+    if (await rejectInvalidFolder(path)) return;
     rememberRecentFolder(path);
     onSelectFolder(path);
     onClose();
@@ -397,7 +449,7 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
             recentFolders.map((folder, index) => (
               <button
                 key={index}
-                onClick={() => handleSelectRecentFolder(folder)}
+                onClick={() => void handleSelectRecentFolder(folder)}
                 onMouseEnter={event => handleFolderMouseEnter(folder, event)}
                 onMouseLeave={handleFolderMouseLeave}
                 className="w-full px-3 py-2 text-left text-sm text-foreground transition-colors first:rounded-t-lg last:rounded-b-lg hover:bg-surface-raised"

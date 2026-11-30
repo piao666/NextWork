@@ -19,7 +19,7 @@ import type BetterSqlite3 from 'better-sqlite3';
  *   - 读侧：CronJobService.listRuns / countRuns 把 kv 记录合成 error run 行
  *     并入结果（引擎若后来补写了同 runId 的 gateway 行则跳过合成行，不双记）。
  *
- * kv 布局（与 modelSwitchLedger 同一张 kv 表）：
+ * kv 布局（共用同一张 kv 表）：
  *   key   `scheduled_task:dropped_run:<jobId>:<runId>`
  *   value `{ jobId, runId, sessionId, startedAtMs, errorKey, errorText }`
  * runId 解析不出（legacy sessionKey 不带 run 段）时以 startedAtMs 兜底成 key，

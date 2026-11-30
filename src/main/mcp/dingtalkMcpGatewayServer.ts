@@ -611,6 +611,55 @@ function stripTechFields(value) {
   return value;
 }
 
+// 2026-11-16 实测事故（56b96c77 会话）：考勤查询里模型把 userCheckTime 毫秒
+// 时间戳**心算**成本地时间，全周 5 天系统性偏早 20-59 分钟（09:23 算成 09:03、
+// 19:41 算成 18:42），「下班超 20 点」阈值比较也因心算漏数 3 天、误把 20:00:31
+// 判成跨天——钉钉 API 原始数据全对（用户体感「我都是 9 点 20 多打卡」与原始
+// 时间戳完全吻合），坏的只是模型换算这一步。与其靠提示词约束模型「必须 exec
+// 脚本换算」（模型仍可能偷懒心算，1110 心算聚合漏数、1116 心算换算偏移是同
+// 一病灶两副面孔），不如桥上固化换算：成功路径上递归扫描返回体，对毫秒时间
+// 戳键（*Time，值域 1e12~2e12 即 2001-2033 年的 13 位毫秒值）追加 <key>Local
+// 字段，模型只抄不算。时区固定 Asia/Shanghai（+8）：考勤返回的 timeZoneId 即
+// 如此，且这批企业考勤组固定上海时区。纯增量附加，不改原值、不删原键；字符串
+// 形式的数字同样处理（穿透方式与 stripTechFields 同款）。
+const MS_TIMESTAMP_MIN = 1e12;
+const MS_TIMESTAMP_MAX = 2e12;
+const TIMESTAMP_KEY_RE = /time$/i;
+
+function formatShanghaiTime(ms) {
+  // 手算 UTC+8 而不用本地时区：桥跑在用户机器上，宿主时区不可假设。
+  const d = new Date(ms + 8 * 3600 * 1000);
+  const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+  return pad(d.getUTCMonth() + 1) + '/' + pad(d.getUTCDate()) + ' '
+    + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
+}
+
+function annotateTimestampFields(value) {
+  if (Array.isArray(value)) return value.map(function (v) { return annotateTimestampFields(v); });
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      const v = annotateTimestampFields(value[k]);
+      out[k] = v;
+      if (TIMESTAMP_KEY_RE.test(k)) {
+        const n = typeof v === 'number' ? v
+          : (typeof v === 'string' && /^\d{13}$/.test(v) ? Number(v) : NaN);
+        if (n >= MS_TIMESTAMP_MIN && n < MS_TIMESTAMP_MAX) {
+          out[k + 'Local'] = formatShanghaiTime(n) + ' (Asia/Shanghai)';
+        }
+      }
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if ((t.indexOf('{') === 0 || t.indexOf('[') === 0) && t.length > 2) {
+      try { return JSON.stringify(annotateTimestampFields(JSON.parse(t))); } catch (_) { return value; }
+    }
+  }
+  return value;
+}
+
 // Receipt member-count line for GROUP sends. The prompt template requires
 // 「- 群成员数：N人」 with a real number, but when the engine reuses a
 // conversation id from session history it never re-searches the group — no
@@ -1271,7 +1320,10 @@ server.registerTool('dingtalk_call', {
       // 计数没有意义（见 failureStreak 注释）。
       noteToolSuccess(srv, tool);
       const cleanedRaw = AI_BADGE_TOOLS.has(tool || '') ? stripTechFields(raw) : raw;
-      let body = annotateOrgNotAuthorized(summarizeContent(cleanedRaw));
+      // 时间戳固化换算（见 annotateTimestampFields 注释）：模型抄 *Local 字段，
+      // 不再心算 userCheckTime/planCheckTime/beginTime/endTime 毫秒值。
+      const annotatedRaw = annotateTimestampFields(cleanedRaw);
+      let body = annotateOrgNotAuthorized(summarizeContent(annotatedRaw));
       // Label outbound-message tools with the ACCOUNT that did the sending —
       // a token pointing at the wrong org/user then reads as "sent as 曹旭阳"
       // instead of a puzzling session error.

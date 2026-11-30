@@ -33,6 +33,11 @@ const RETAINED_PATCHES = [
   // 2026-11-10（客户现场 4c02ae02，nextppt）：Windows exec 描述告知 shell 是
   // PowerShell，杜绝 `dir /b` 这类 cmd 语法被解析成路径（「找不到路径"E:\b"」）。
   // 与 openclaw-windows-shell-redirect-utf8 不同文件，无叠加顺序要求。
+  // 2026-11-13（上游 LobsterAI e782e174 配套）：exec 工具 schema 加可选
+  // `description` 参数，模型才能传「这句命令在干什么」的白话说明。渲染侧
+  // getShellCommandDescription 读它当步骤行文案（本仓 16b229dbf 已落）。
+  // 少了这条引擎腿，模型只能把说明硬塞进命令串，渲染侧永远读不到。
+  'openclaw-exec-command-description.patch',
   'openclaw-exec-description-powershell-hint.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-channel-pairing-list-details.patch',
@@ -43,6 +48,11 @@ const RETAINED_PATCHES = [
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
   'openclaw-cron-announce-delivery-notice.patch',
+  // 2026-11-17（用户拍板）：停用开关只管「之后还跑不跑」，不再 abort 在飞 run——
+  // 「执行中点关闭 → 当轮跑完正常结算 → 之后不再调度」。上游 disable 会取消
+  // 在飞轮并落 "Cron job disabled by operator." 终态，用户读成暂停/报错。
+  // 引擎侧回归用例（ops.regression.test.ts）随语义同步改。
+  'openclaw-cron-disable-keeps-inflight-run.patch',
   'openclaw-cron-failure-copy-zh.patch',
   'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-notification-best-effort.patch',
@@ -74,6 +84,38 @@ const RETAINED_PATCHES = [
   'openclaw-image-optimize-failure-keeps-original.patch',
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
+  // 2026-11-18（客户 PPT 被关事故）：exec 执行前拦「Office COM 创建 + Application.Quit()」。
+  // Windows 上 PowerPoint/Word/Excel/Outlook 是单实例 COM 服务器，Quit() 关的是用户正在
+  // 使用的应用窗口。只拦两者同时命中；只探测、只 Close 自己文档的命令照常放行。
+  'openclaw-office-com-quit-hard-gate.patch',
+  // 2026-11-18（glm 思考过长案）：zai thinkingFormat 分支补发 reasoning_effort
+  // ——GLM 思考强度只受 effort 控制（实测 1759 vs 100 字符），不发等于放任模型
+  // 默认强度。客户端配套在 openclawConfigSync 下发 zai compat + 值域 + levelMap。
+  'openclaw-zai-glm-reasoning-effort.patch',
+  // 2026-11-18（自进化 S4 收口）：apply 追加回退链 + skills.proposals.rollback
+  // 网关方法（协议 schema/handler/descriptor 三处同步）。客户端配套在 WorkshopView。
+  'openclaw-skill-evolution-s4-rollback-gateway.patch',
+  // 2026-11-18（自进化 S5 收口）：skills.proposals.mergeMarket 网关方法
+  // （市场更新融合，协议 schema + handler + descriptor）。客户端配套在 SkillManager。
+  'openclaw-skill-evolution-s5-market-merge-gateway.patch',
+  // 2026-11-18（算法口径答复落地）：回退后 pending 提案置 stale（基线过期）+
+  // reject 推进计数窗口（防 rejected 状态下每 tick 重触发烧模型 run）。
+  'openclaw-skill-evolution-rollback-stale-and-reject-window.patch',
+  // 2026-11-18（算法口径第 2 轮）：计数按族去重（COALESCE(root_session_id,
+  // session_id)）+ 市场融合基线走 propose+apply（产生 seq=1 回退快照）。
+  'openclaw-skill-evolution-family-dedupe-and-merge-baseline.patch',
+  // 2026-11-19（加密分支合并对齐）：自进化 S1/S3/S4/S5 对加密技能的显式排除
+  // （与工坊三道闸同判据 isEncryptedSkillFileSync）。
+  'openclaw-skill-evolution-encrypted-exclusion.patch',
+  // 2026-11-19（算法《自进化对接方案》（原《skill评测闭环方案》v2.0））：8 维静态评分 + 软提示注入 +
+  // 后置门控（Δ<-8 block）。
+  'openclaw-skill-evolution-rubric-eval-loop.patch',
+  // 2026-11-19（用户拍板：未安装的技能不属于自进化）：进化链路对 create 型
+  // 提案（目标从未落盘）不 revise——工具层硬闸 + prompt 边界 + S3/S5 候选过滤。
+  'openclaw-skill-evolution-uninstalled-target-gate.patch',
+  // 2026-11-20（算法拍板：单一链路）：上月 A 的窗口/批次/翻页/游标/审阅全保留，
+  // 候选门槛从 read 暴力计数换成 confirmed ≥3；撤掉管线 B 的独立触发。
+  'openclaw-skill-evolution-single-pipeline-gate.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-provider-cooldown.patch',
@@ -222,6 +264,23 @@ const RETAINED_PATCHES = [
   // workspace-skill-loader.ts 的 pre-image 已含 zz-openclaw-skill-sidecar-metadata
   // 的改动，须排其后 —— `zzz-` 前缀落位。
   'zzz-openclaw-skill-source-record-cache-20261110.patch',
+  // 2026-11-12（技能静态加密+运行时内存解密，方案 docs/1111）：三个互无文件交集的
+  // 补丁族——decrypt（loader 唯一读入点解密挂 readContent/encrypted + read wrapper
+  // 虚拟供给与 realpath/大小写别名归一 + keyfile 路径硬拒 + 目录格式版本 5）、
+  // guard（writeHostFile 写守卫防模型写坏密文 + 目录保密条款与 <encrypted> 行）、
+  // workshop-exclusion（工坊三道闸 G1/G2/G3 + 存量提案过滤 + 沙箱 S1 剔除）。
+  // 全部落零叠层文件（11 个目标文件 126 补丁 diff 头复核）。
+  'zz-openclaw-encrypted-skill-decrypt.patch',
+  'zz-openclaw-encrypted-skill-guard.patch',
+  'zz-openclaw-encrypted-skill-workshop-exclusion.patch',
+  // 2026-11-12（钉钉 cron 投递输出 127.0.0.1:8923，用户拍板「治本」）：补跑轮
+  // 模型 exec 探测本地 web-search Bridge Server，把回环 URL 与 404 文案填进
+  // 模板字段投给外部 IM 收件人——收件人永远打不开发送方本机。投递归一化层
+  // （normalizeDirectCronDeliveryPayloads，TTS/custody/transport/mirror 之前
+  // 的唯一入口）剥离回环 URL：裸 URL 删、markdown 链接保 label 删目标、角括号
+  // autolink 整删；代码区（findCodeRegions 掩码）与面向操作者的转录不动。
+  // 新文件无叠加冲突，`zzzzzz-` 前缀落位。
+  'zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch',
 ] as const;
 
 const RETIRED_PATCHES = [

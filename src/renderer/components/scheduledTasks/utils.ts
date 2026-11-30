@@ -3,16 +3,20 @@ import cronstrue from 'cronstrue/i18n';
 import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
 import { stripCronCurrentConversationBlock } from '../../../common/cronCurrentConversation';
 import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
-import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { stripCronWeekdayAnchorBlock } from '../../../common/cronWeekdayAnchor';
+import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
   isLocalProviderSkippedError,
   resolveScheduledTaskOnlyErrorKey,
 } from '../../../scheduledTask/scheduledTaskOnlyErrorKeys';
-import { isScheduledTaskTimeoutFailure } from '../../../scheduledTask/timeoutFailure';
+import {
+  DEFAULT_AGENT_TURN_TIMEOUT_SECONDS,
+  isScheduledTaskTimeoutFailure,
+  TIMEOUT_DURATION_TOLERANCE_MS,
+} from '../../../scheduledTask/timeoutFailure';
 import type {
   Schedule,
   ScheduleCron,
@@ -64,6 +68,16 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
  */
 
 /**
+ * [2026-11-19 产品第 2 条] skipped run 的 error 值得向用户解释的判面之二：
+ * 自动 slot 被同一任务在飞的手动轮盖住（引擎判词 CRON_SLOT_OVERLAPPED_MANUAL_RUN
+ * _ERROR，归类成 scheduledTasksRunSlotOverlappedByManualRun）。与本地 provider
+ * 探活失败同待遇：运行历史行黄字说明 + 详情/弹窗头部黄字，不读成报错。
+ */
+export function isSlotOverlappedByManualRunError(raw: string): boolean {
+  return /cron scheduled slot skipped: overlapped by an active manual run/i.test(raw);
+}
+
+/**
  * BUG-004（2026-11-03）：超时判定证据。引擎跑满墙钟上限的失败有两个出口两种
  * 形态：job 级 error 保留原文（`LLM request timed out.`，classify 本来就是
  * ModelResponseTimeout，文案正确）；chat 出口（message processed）被引擎洗成
@@ -107,6 +121,43 @@ const RESTART_WINDOW_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.CronRunInterruptedByRestart,
   CoworkErrorI18nKey.AuthMissing,
 ]);
+
+/**
+ * 余额不足两个面：`InsufficientBalance`（账上真没钱）与
+ * `InsufficientBalanceForModelCost`（账上还有钱、但不够本轮按单价预算的预扣额）。
+ *
+ * [2026-11-26 用户/测试反馈，诊断包 定时 AI行业新闻 e5049c7e] 定时任务详情页把
+ * 「预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166」说成
+ * 「本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。」，
+ * 而同一会话里（main 出口落库的错误卡）说的是「当前余额不足，请企业管理员充值
+ * 后继续使用。」—— 并排看是两句不同的话。用户拍板：定时任务三处界面（详情页 /
+ * 运行历史 / 运行弹窗）统一用企业版那句。
+ *
+ * 归类（classifyErrorKey）不动：`InsufficientBalanceForModelCost` 仍是独立 key，
+ * main 侧自动换模型的判据与对话页文案都依赖它；这里只收口**定时任务展示文案**。
+ * 对话页的「可改用消耗更低的模型」保留 —— 那条链路上换模型是真可执行的动作。
+ */
+const BALANCE_SHORTAGE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.InsufficientBalanceForModelCost,
+  // [2026-11-26 同日补充] 引擎洗过的 billing 模板（`⚠️ <provider> (<model>)
+  // returned a billing error — …`，上游金额已丢；现场 job.state.lastError 就是
+  // 这种形态）目前仍由 coworkErrorClassify 的 billing 宽规则判为
+  // InsufficientBalance（ERROR_RULES 里 `billing` 那条），已在上面的第一项覆盖。
+  // 若后续为它单独立 key（ProviderBillingRejected），需在此处同步补入；在那之前
+  // 不能引用，否则类型检查会报 key 不存在。
+  // 定时任务侧口径不变：这类形态视同余额不足 —— 详情页整块隐藏 + 运行历史/弹窗
+  // 显示企业版那句。
+]);
+
+/** 这条报错是否属于余额不足（含「够别的、不够这一轮」的预扣费不足）。
+ *  详情页用它把余额类失败**整块不显示**（2026-11-26 用户两次拍板收敛：余额是
+ *  账号层面的问题，同一句已在运行历史行与对话里，详情页再挂一块只是重复）；
+ *  运行历史 / 运行弹窗照常用统一后的企业版文案。 */
+export function isScheduledTaskBalanceShortageError(raw: string): boolean {
+  const errorKey = classifyErrorKey(raw);
+  return errorKey !== null && BALANCE_SHORTAGE_ERROR_KEYS.has(errorKey);
+}
 
 /** 只有这些 classify 键的形态才需要改写：ModelResponseTimeout 本来就对，
  *  ownKey 命中的形态（操作者取消/投递渠道等）在进到这层之前就返回了。 */
@@ -174,7 +225,9 @@ export function formatScheduledTaskLastError(
   // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额
   // 不足，请充值后重试。」、点进任务对话页说「当前余额不足，请企业管理员充值
   // 后继续使用」，并排看是两句不同的话。IM 回执同步（imGatewayManager）。
-  if (errorKey === CoworkErrorI18nKey.InsufficientBalance) {
+  // [2026-11-26] 预扣费不足（InsufficientBalanceForModelCost）也并入这一句：
+  // 见 BALANCE_SHORTAGE_ERROR_KEYS 的注释（诊断包 e5049c7e 现场）。
+  if (errorKey !== null && BALANCE_SHORTAGE_ERROR_KEYS.has(errorKey)) {
     return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
   }
   // BUG-004：时长贴上限 + 文案被洗成 NoVisibleReply/ModelRequestFailed/兜底
@@ -985,6 +1038,7 @@ export function getTaskPromptText(task: ScheduledTask): string {
  */
 export const TaskDisplayStatus = {
   Running: 'running',
+  Queued: 'queued',
   Paused: 'paused',
   Success: 'success',
   Error: 'error',
@@ -994,14 +1048,39 @@ export const TaskDisplayStatus = {
 export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDisplayStatus];
 
 /**
+ * 该任务此刻是否「在同一个 IM 投递会话的队列里排队」。
+ *
+ * 判据完全委托给引擎侧现算的 `deliveryQueueAhead`（App 不重复推导——队列在引擎
+ * 准入层的进程内存里，本地无法从 job state 复原）。字段缺席/null = 没在排队。
+ */
+export function isTaskQueuedForDelivery(task: ScheduledTask): boolean {
+  return typeof task.state.deliveryQueueAhead === 'number';
+}
+
+/** 排队位置（前方还有几个 run）。没在排队时返回 null。 */
+export function getTaskQueueAheadCount(task: ScheduledTask): number | null {
+  return typeof task.state.deliveryQueueAhead === 'number'
+    ? task.state.deliveryQueueAhead
+    : null;
+}
+
+/**
+ * [2026-11-19 产品第 3/4 条] 用户触发的执行在排队等**同一任务**在飞轮结束
+ *（手动/对话触发执行时该任务正在跑，引擎排队而非拒绝）。判据同样委托引擎
+ * 内存视图（`queuedBehindActiveRun`），App 不自行推导。
+ */
+export function isTaskQueuedBehindActiveRun(task: ScheduledTask): boolean {
+  return task.state.queuedBehindActiveRun === true;
+}
+
+/**
  * 引擎报 `lastStatus: 'running'` 但早就没收尾时，多久之后不再当「运行中」。
  *
  * 这个标记由引擎在 run 开始时写进 job state，正常情况下结束时的写回会覆盖它。
  * 但写回会被丢：2026-09-27 当天日志里 116 次 `started` 对 115 次 `finished`，
  * 17:41:15 那一轮永远没有结局事件（引擎侧 receipt 却是 ok），标记就留在了 job
- * state 里，直到下一轮成功才被覆盖。而**引擎从不写 `runningAtMs`**（state_json
- * 里根本没这个字段），这个标记是界面判「运行中」的唯一依据 —— 于是任务早跑完了，
- * 卡片和详情页还在转，用户看到的就是「上个任务没停止」。
+ * state 里，直到下一轮成功才被覆盖。这个标记是界面判「运行中」的依据之一 —— 于是
+ * 任务早跑完了，卡片和详情页还在转，用户看到的就是「上个任务没停止」。
  *
  * 判据用 `lastRunAtMs`：它是**本轮开始时刻**，真在跑的任务也不会刷新它，所以
  * `now - lastRunAtMs` 就是这一轮已经过去的时间。取 15 分钟是为了留足余量 ——
@@ -1013,9 +1092,63 @@ export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDispla
  */
 const RUNNING_STALE_MS = 15 * 60 * 1000;
 
+/**
+ * `runningAtMs` 分支的时效上限：一轮 agentTurn 的墙钟超时 + 容差。
+ *
+ * 引擎在 run 起飞时写 `runningAtMs`（run-admission.ts），收尾时清空（timer-outcomes
+ * 的 applyJobResult）。但清空那一次状态推送会被丢：轮询早退（getGatewayClient 为
+ * null）、ws 断连、快照回读（ready:false）都拿不到清空后的值 —— 残留的起点被
+ * 「已运行 {duration}」拿去现算，数字每秒膨胀。所以这支判据必须自带时效闸。
+ *
+ * 上限取任务自己的 `timeoutSeconds`（缺省对齐引擎 AGENT_TURN_SAFETY_TIMEOUT_MS
+ * = 60 分钟）：真在跑的轮次最长就活到墙钟上限，越过上限（+容差吸收 abort/finalize
+ * 时序差，与 isScheduledTaskTimeoutFailure 同一对常量）还挂着的起点一定不是这一轮。
+ * 不能复用上面的 15 分钟：那是对「引擎没写 runningAtMs 时代」实测时长的经验值，
+ * 套到这里会把配了长超时的真在跑任务误判成没在跑。
+ */
+function resolveRunningAtStaleLimitMs(payload: ScheduledTaskPayload): number {
+  const timeoutSeconds =
+    payload.kind === 'agentTurn' ? payload.timeoutSeconds : undefined;
+  // 与 isScheduledTaskTimeoutFailure 同一约定：配了 ≤0（引擎按「无上限」处理）或
+  // 没配时按缺省安全上限兜底，渲染层不重复引擎的分支逻辑。
+  const effectiveTimeoutSeconds =
+    typeof timeoutSeconds === 'number' && timeoutSeconds > 0
+      ? timeoutSeconds
+      : DEFAULT_AGENT_TURN_TIMEOUT_SECONDS;
+  return effectiveTimeoutSeconds * 1000 + TIMEOUT_DURATION_TOLERANCE_MS;
+}
+
 export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
-  if (state.runningAtMs) return TaskDisplayStatus.Running;
+  // 排队优先于其它所有判定（2026-11-16）：排队 = 已到点、启用中、目标被别的 run
+  // 占着。任务没坏、也没闲着，只是在等 —— 这是介于「运行中」与「等待下次运行」
+  // 之间被引擎串行化出来的第四态，不先判它就会落回「上次运行 成功」，用户读成
+  // 「任务没执行」（这正是排队可见性要治的问题）。
+  if (isTaskQueuedForDelivery(task)) {
+    return TaskDisplayStatus.Queued;
+  }
+  // 同任务执行排队（2026-11-19）：与投递排队同优先级 —— 任务没坏，只是在等
+  // 当前这轮跑完，排在 running 判定之前才不会显示成「正在运行」（在飞的
+  // 是上一轮触发，不是这次点击的那次）。
+  if (isTaskQueuedBehindActiveRun(task)) {
+    return TaskDisplayStatus.Queued;
+  }
+  if (state.runningAtMs) {
+    // 引擎收尾写 `lastRunAtMs = result.startedAt`，与起飞时写的 runningAtMs 同一
+    // 毫秒值；顺序执行的前一轮起点又必然更早。所以 `lastRunAtMs >= runningAtMs`
+    // 是零误报的「这一轮早已收尾」信号 —— 起点还在只是清空它的那次推送没送到。
+    // （settlePendingRun 的派发锁判据用的就是同款比较，两边口径一致。）
+    const concluded =
+      state.lastRunAtMs !== null && state.lastRunAtMs >= state.runningAtMs;
+    if (!concluded && Date.now() - state.runningAtMs <= resolveRunningAtStaleLimitMs(task.payload)) {
+      return TaskDisplayStatus.Running;
+    }
+    // 残留：concluded 或越过墙钟上限。**直接**按「上一次运行」的如实结论判 —— 不能
+    // 掉进下面 lastStatus === 'running' 那支：映射层（mapGatewayTaskState）见
+    // runningAtMs 有值就把 lastStatus 翻成了 running，那是同一个标记污染出来的
+    // 同源证据，不是独立判据，经 15 分钟闸会把 Running 续回来。
+    return classifySettledTaskStatus(task);
+  }
   if (state.lastStatus === 'running') {
     const startedAtMs = state.lastRunAtMs;
     if (startedAtMs === null || Date.now() - startedAtMs <= RUNNING_STALE_MS) {
@@ -1024,6 +1157,12 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
     // 残留：本轮早就过了任何可能的运行时长，引擎却没留下结局。按「上一次运行」
     // 的如实结论往下判 —— running 不是结论，不该被当成结论展示。
   }
+  return classifySettledTaskStatus(task);
+}
+
+/** 「不再运行中」之后的终局分类：按启用态与上一次运行结论如实判。 */
+function classifySettledTaskStatus(task: ScheduledTask): TaskDisplayStatus {
+  const { state } = task;
   if (!task.enabled) return TaskDisplayStatus.Paused;
   if (state.lastStatus === 'success') return TaskDisplayStatus.Success;
   if (state.lastStatus === 'error') return TaskDisplayStatus.Error;
@@ -1033,6 +1172,7 @@ export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
 
 export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Running]: 'scheduledTasksStatusRunning',
+  [TaskDisplayStatus.Queued]: 'scheduledTasksStatusQueued',
   [TaskDisplayStatus.Paused]: 'scheduledTasksStatusPaused',
   [TaskDisplayStatus.Success]: 'scheduledTasksStatusSuccess',
   [TaskDisplayStatus.Error]: 'scheduledTasksStatusError',

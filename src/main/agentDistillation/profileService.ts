@@ -4,8 +4,9 @@ import path from 'node:path';
 
 import { z } from 'zod';
 
+import { containsAgentsManagedMarker, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import {
-  AGENTS_MANAGED_MARKER, DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
+  DistillationErrorCode, DISTILLED_SKILL_PREFIX, marketProfileSaveSchema,
   PROFILE_FILES, ProfileFile, type ProfileSaveInput, profileSaveSchema, type ProfileSnapshot,
 } from '../../shared/agentDistillation/contracts';
 import { getEmptyProfileFile } from '../../shared/agentDistillation/profileValidation';
@@ -21,7 +22,6 @@ interface ProfileDependencies {
   workspace: (agentId: string) => string;
   sync: () => Promise<{ success: boolean }>;
   assertOwner: (agentId: string) => void;
-  refreshWorkingDirectory?: (agentId: string) => void;
   skillNames?: () => Array<{ skillKey: string; nameZh?: string }>;
 }
 
@@ -45,12 +45,13 @@ export function profileRevision(files: Record<ProfileFile, string>, metadata?: U
 }
 
 export function editableAgentsContent(content: string): string {
-  return content.split(AGENTS_MANAGED_MARKER)[0].trimEnd();
+  const marker = findAgentsManagedMarkerIndex(content);
+  return (marker >= 0 ? content.slice(0, marker) : content).trimEnd();
 }
 
 export function composeAgentsContent(editable: string, previous: string): string {
-  if (editable.includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
-  const marker = previous.indexOf(AGENTS_MANAGED_MARKER);
+  if (containsAgentsManagedMarker(editable)) throw new DistillationError(DistillationErrorCode.Security);
+  const marker = findAgentsManagedMarkerIndex(previous);
   return `${editable.trimEnd()}${marker >= 0 ? `\n\n${previous.slice(marker).trimEnd()}` : ''}\n`;
 }
 
@@ -101,7 +102,7 @@ export class AgentProfileService {
     }
     if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
     if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
-    if (input.files[ProfileFile.Agents].includes(AGENTS_MANAGED_MARKER)) throw new DistillationError(DistillationErrorCode.Security);
+    if (containsAgentsManagedMarker(input.files[ProfileFile.Agents])) throw new DistillationError(DistillationErrorCode.Security);
     const agent = this.deps.agents.getAgent(input.agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
     if ('marketEmployeeId' in input && agent.presetId !== `market-${input.marketEmployeeId}`) {
@@ -127,46 +128,55 @@ export class AgentProfileService {
       if (PROFILE_FILES.some(file => snapshot.files[file].trim() !== input.files[file].trim())) throw new DistillationError(DistillationErrorCode.Conflict);
       this.store.saveProfile(input.agentId, snapshot.revision, snapshot);
       fs.unlinkSync(journalPath);
-      if (updates.workingDirectory !== nextUpdates.workingDirectory) {
-        try { this.deps.refreshWorkingDirectory?.(input.agentId); }
-        catch (error) { console.error('[Distillation] Session directory refresh failed', error); }
-      }
+      // [2026-11-20] agent 目录热更新不再刷 IM 会话 cwd（单向泵拆除，方案 A）。
       return snapshot;
     } catch (error) {
       if (journalWritten) {
-        this.recover(input.agentId);
+        const recovery = this.recover(input.agentId);
+        if (recovery === 'preserved') throw new DistillationError(DistillationErrorCode.Conflict, undefined, error);
         await this.deps.sync().catch(() => ({ success: false }));
       }
       throw error;
     } finally { this.locks.delete(input.agentId); }
   }
 
-  recover(agentId: string): void {
+  recover(agentId: string): 'none' | 'rolled-back' | 'preserved' {
     this.deps.assertOwner(agentId);
     const directory = this.deps.workspace(agentId);
     const journalPath = path.join(directory, JOURNAL_NAME);
     assertSafePath(journalPath);
-    if (!fs.existsSync(journalPath)) return;
+    if (!fs.existsSync(journalPath)) return 'none';
     if (fs.statSync(journalPath).size > 20 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.Security);
     const journal = journalSchema.parse(JSON.parse(fs.readFileSync(journalPath, 'utf8')));
     if (journal.agentId !== agentId) throw new DistillationError(DistillationErrorCode.Security);
     const current = this.readRaw(agentId);
+    const conflicts: string[] = [];
     for (const file of PROFILE_FILES) {
       const normalize = file === ProfileFile.Agents ? editableAgentsContent
         : file === ProfileFile.Soul || file === ProfileFile.Identity ? (content: string) => content.trim() : (content: string) => content;
       const text = normalize(current[file]);
-      if (text !== normalize(journal.before[file]) && text !== normalize(journal.next[file])) throw new DistillationError(DistillationErrorCode.Conflict);
+      if (text !== normalize(journal.before[file]) && text !== normalize(journal.next[file])) conflicts.push(file);
     }
     const agent = this.deps.agents.getAgent(agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
     const metadata = profileMetadata(agent);
     for (const key of Object.keys(metadata) as Array<keyof typeof journal.updates>) {
       const value = JSON.stringify(metadata[key]);
-      if (value !== JSON.stringify(journal.updates[key]) && value !== JSON.stringify(journal.nextUpdates[key])) throw new DistillationError(DistillationErrorCode.Conflict);
+      if (value !== JSON.stringify(journal.updates[key]) && value !== JSON.stringify(journal.nextUpdates[key])) conflicts.push(`metadata.${key}`);
     }
-    for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), journal.before[file]);
+    if (conflicts.length) {
+      const backup = `.nextwork-profile-recovery-${crypto.randomUUID()}.json`;
+      writeProfileText(path.join(directory, backup), JSON.stringify({ version: 1, recoveredAt: Date.now(),
+        conflicts, journal, current: { files: current, updates: metadata } }));
+      fs.unlinkSync(journalPath);
+      console.warn('[Distillation] Preserved newer profile and archived stale recovery journal', { agentId, conflicts, backup });
+      return 'preserved';
+    }
+    for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), file === ProfileFile.Agents
+      ? composeAgentsContent(editableAgentsContent(journal.before[file]), current[file]) : journal.before[file]);
     this.deps.agents.updateAgent(agentId, journal.updates);
     fs.unlinkSync(journalPath);
+    return 'rolled-back';
   }
 
   private readRaw(agentId: string): Record<ProfileFile, string> {

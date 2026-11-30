@@ -70,7 +70,7 @@ const AdjustProposalDialog: React.FC<AdjustProposalDialogProps> = ({
           —— 主窗口最小高度 `MIN_APP_WINDOW_HEIGHT = 600`（windowState.ts:8），
           这个弹窗按设计值算下来总高约 546px + 上下留白，正常能放下，但一旦窗口更矮
           或字体放大就会溢出，所以按 repo 既有写法兜一层（同 `PluginsSettings.tsx:654`、
-          `ChatLoginExperienceModal.tsx:22`）：
+          `Modal.tsx:106`）：
           · `max-h-[calc(100vh-48px)]`：上下各留 24px，超了就靠**内部收缩**消化，
             不是整块溢出屏幕（`overflow-hidden` 是最后一道，正常路径用不上）。
           · 用 `flex-col` 才能让子项收缩：块级子元素之间的高度是「谁也别让」的，

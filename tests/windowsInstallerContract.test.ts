@@ -10,9 +10,7 @@ const appBuilderPatch = repoFile('patches/app-builder-lib+24.13.3.patch');
 const stockInstallSection = repoFile(
   'node_modules/app-builder-lib/templates/nsis/installSection.nsh',
 );
-const installSection = repoFile(
-  'node_modules/app-builder-lib/templates/nsis/installSection.nsh',
-);
+const installSection = repoFile('node_modules/app-builder-lib/templates/nsis/installSection.nsh');
 const installUtilTemplate = repoFile(
   'node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh',
 );
@@ -22,15 +20,11 @@ const extractTemplate = repoFile(
 const installerTemplate = repoFile(
   'node_modules/app-builder-lib/templates/nsis/include/installer.nsh',
 );
-const rootInstallerTemplate = repoFile(
-  'node_modules/app-builder-lib/templates/nsis/installer.nsi',
-);
+const rootInstallerTemplate = repoFile('node_modules/app-builder-lib/templates/nsis/installer.nsi');
 const webPackageTemplate = repoFile(
   'node_modules/app-builder-lib/templates/nsis/include/webPackage.nsh',
 );
-const multiUserTemplate = repoFile(
-  'node_modules/app-builder-lib/templates/nsis/multiUser.nsh',
-);
+const multiUserTemplate = repoFile('node_modules/app-builder-lib/templates/nsis/multiUser.nsh');
 const differentialUpdateInfoBuilder = repoFile(
   'node_modules/app-builder-lib/out/targets/differentialUpdateInfoBuilder.js',
 );
@@ -68,7 +62,7 @@ const classifyFreshTarget = ({
       ? 'fresh-install'
       : 'possible-existing';
   }
-  return entries?.some((entry) => entry !== '.' && entry !== '..')
+  return entries?.some(entry => entry !== '.' && entry !== '..')
     ? 'possible-existing'
     : 'fresh-install';
 };
@@ -96,8 +90,6 @@ describe('Windows installer hardening contracts', () => {
     expect(setSilent).toBeGreaterThan(-1);
     expect(initLog).toBeGreaterThan(setSilent);
   });
-
-
 
   test('hides the silent banner only for double-click-silent dictbind artifacts', () => {
     const policyEnd = installerInclude.indexOf('Var lobsterCurrentProcessPid');
@@ -175,12 +167,12 @@ describe('Windows installer hardening contracts', () => {
     );
     // Pristine 24.13.3 runs these hooks before installApplicationFiles; verify
     // against the actual stock template (patches are not applied everywhere).
-    const installFiles = stockInstallSection.indexOf(
-      '!insertmacro installApplicationFiles',
-    );
+    const installFiles = stockInstallSection.indexOf('!insertmacro installApplicationFiles');
     const setOutPath = stockInstallSection.indexOf('SetOutPath $INSTDIR');
 
-    expect(appBuilderPatch).toContain('A custom update fast path may rename $INSTDIR in CHECK_APP_RUNNING.');
+    expect(appBuilderPatch).toContain(
+      'A custom update fast path may rename $INSTDIR in CHECK_APP_RUNNING.',
+    );
     expect(appBuilderPatch).toContain('Var /GLOBAL keepShortcuts');
     expect(oldUninstaller).toBeGreaterThan(-1);
     expect(postUninstallHook).toBeGreaterThan(oldUninstaller);
@@ -194,17 +186,13 @@ describe('Windows installer hardening contracts', () => {
   test('applies and verifies Defender exclusion only after legacy uninstallers', () => {
     expect(installerInclude).toContain('!macro customAfterUninstallOldVersions');
     expect(installerInclude).toContain('point=post-old-uninstaller');
-    expect(installerInclude).toContain(
-      String.raw`$$target = $$env:LOBSTERAI_INSTALL_ROOT;`,
-    );
+    expect(installerInclude).toContain(String.raw`$$target = $$env:LOBSTERAI_INSTALL_ROOT;`);
     expect(installerInclude).toContain('before_count=');
     expect(installerInclude).toContain('remove=');
     expect(installerInclude).toContain('after_count=');
     expect(installerInclude).toContain('Remove-MpPreference -ExclusionPath $$targets');
     expect(installerInclude).toContain('phase=old-install-cleanup-scheduled');
-    expect(installerInclude).toContain(
-      '${If} $lobsterOldInstallRenameStatus == "committed"',
-    );
+    expect(installerInclude).toContain('${If} $lobsterOldInstallRenameStatus == "committed"');
     expect(installerInclude).toContain('target=exact-current-backup');
     expect(installerInclude).not.toContain('target_pattern=$INSTDIR.old');
     expect(installerInclude.indexOf('phase=old-install-cleanup-scheduled')).toBeGreaterThan(
@@ -242,9 +230,7 @@ describe('Windows installer hardening contracts', () => {
     expect(installerInclude).toContain('phase=old-install-commit-complete');
     expect(installerInclude).toContain('phase=skill-backup-failed-abort');
     expect(installerInclude).toContain('phase=skill-restore-failed');
-    expect(installerInclude).toContain(
-      'StrCmp $lobsterOldInstallRollbackStatus "success"',
-    );
+    expect(installerInclude).toContain('StrCmp $lobsterOldInstallRollbackStatus "success"');
     expect(installerInclude).toContain('!macro customBeforeInstallerQuit REASON');
     expect(appBuilderPatch).toContain('!define MUI_CUSTOMFUNCTION_ABORT');
     expect(appBuilderPatch).toContain('Function .onInstFailed');
@@ -259,6 +245,80 @@ describe('Windows installer hardening contracts', () => {
     const cleanup = installerInclude.indexOf('phase=old-install-cleanup-scheduled');
     expect(commit).toBeGreaterThan(-1);
     expect(cleanup).toBeGreaterThan(commit);
+  });
+
+  test('salvages user data from the backup tree before scheduling its deletion', () => {
+    // 2026-11-13 incident: a user pointed their working directory inside the
+    // install directory; the update flow renamed the tree aside and the
+    // scheduled Remove-Item took their work with it. Before any cleanup the
+    // installer must move top-level entries the new tree does not own back
+    // into $INSTDIR, and only a verified "preserved" may reach the deletion.
+    const committed = installerInclude.indexOf(
+      '${If} $lobsterOldInstallRenameStatus == "committed"',
+    );
+    const preserveLog = installerInclude.indexOf('phase=user-data-preserve-complete');
+    const preserveAbort = installerInclude.indexOf('phase=user-data-preserve-abort');
+    expect(committed).toBeGreaterThan(-1);
+    expect(preserveLog).toBeGreaterThan(committed);
+    expect(preserveLog).toBeLessThan(
+      installerInclude.indexOf('LobsterExecHiddenDetached', preserveLog),
+    );
+    expect(preserveAbort).toBeGreaterThan(preserveLog);
+    // The abort block physically follows the cleanup dispatch (it is a jump
+    // target inside the committed branch), so ordering is asserted through
+    // the gate below, not by byte offsets here.
+
+    // The gate: anything but "preserved" diverts away from the cleanup
+    // dispatch (the Remove-Item push) into the fail-closed abort branch.
+    const gate = installerInclude.indexOf(
+      'StrCmp $lobsterUserDataPreserveStatus "preserved" 0 UserDataPreserveNotClean',
+    );
+    expect(gate).toBeGreaterThan(preserveLog);
+    expect(gate).toBeLessThan(
+      installerInclude.indexOf('SetEnvironmentVariable(t "LOBSTERAI_OLD_CLEANUP_PATH"'),
+    );
+
+    // Slice to the Quit after the abort's own SetErrorLevel, not the first
+    // ${EndIf}: the branch contains an inner ${If} ${Silent} block whose
+    // ${EndIf} comes before the exit.
+    const abortEnd = installerInclude.indexOf('SetErrorLevel 4', preserveAbort);
+    expect(abortEnd).toBeGreaterThan(preserveAbort);
+    const abort = installerInclude.slice(
+      preserveAbort,
+      installerInclude.indexOf('Quit', abortEnd) + 'Quit'.length,
+    );
+    expect(abort).toContain('SetErrorLevel 4');
+
+    // The helper travels through the hidden launcher with env-var inputs
+    // (never interpolated paths) and moves only entries the new tree lacks.
+    // The command line is a multi-line continuation string, so all assertions
+    // run against the block from the env-var setup through the ToStack call.
+    const helperBlock = installerInclude.slice(
+      installerInclude.indexOf('LOBSTERAI_PRESERVE_BACKUP'),
+      installerInclude.indexOf(
+        '!insertmacro LobsterExecHiddenToStack',
+        installerInclude.indexOf('LOBSTERAI_PRESERVE_BACKUP'),
+      ),
+    );
+    expect(helperBlock).toContain(
+      'Push \'"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command',
+    );
+    expect(helperBlock).toContain('if (Test-Path -LiteralPath $$dest) { continue };');
+    expect(helperBlock).toContain(
+      'Move-Item -LiteralPath $$e.FullName -Destination $$dest -ErrorAction Stop',
+    );
+    expect(helperBlock).toContain('Get-ChildItem -LiteralPath $$backup -Force -ErrorAction Stop');
+    // Enumeration failures must fail the helper, not be swallowed as an empty
+    // listing (which would classify every user file as deletable).
+    expect(helperBlock).toContain('preserve-enumerate-failed');
+    expect(helperBlock).toContain('exit 22');
+    expect(helperBlock).toContain('exit 24');
+
+    // The abort dialog tells the user, in Chinese, that their files are in
+    // the backup directory instead of vanishing behind a non-zero exit.
+    const abortDialog = decodeNsisUnicode(installerInclude.slice(preserveAbort, abortEnd));
+    expect(abortDialog).toContain('已原样保留在备份目录中');
+    expect(abortDialog).toContain('请手动把需要的文件从备份目录移出');
   });
 
   test('gates every Windows installer build on applied patches and these contracts', () => {
@@ -280,7 +340,9 @@ describe('Windows installer hardening contracts', () => {
     const builderSpawn = webBuildScript.indexOf('const result = spawnSync(command, args, {');
     expect(gateCall).toBeGreaterThan(-1);
     expect(builderSpawn).toBeGreaterThan(gateCall);
-    expect(webBuildScript.slice(gateCall, builderSpawn)).toContain('process.exit(gate.status ?? 1)');
+    expect(webBuildScript.slice(gateCall, builderSpawn)).toContain(
+      'process.exit(gate.status ?? 1)',
+    );
   });
 
   test('resolves the per-user install dir without a fixed-size struct read', () => {
@@ -296,7 +358,7 @@ describe('Windows installer hardening contracts', () => {
     const stripComments = (text: string): string =>
       text
         .split(/\r?\n/)
-        .filter((line) => !/^\s*[#;]/.test(line))
+        .filter(line => !/^\s*[#;]/.test(line))
         .join('\n');
     const macroCode = stripComments(multiUserTemplate.slice(macroStart, macroEnd));
     expect(macroCode).not.toContain('SHGetKnownFolderPath');
@@ -316,7 +378,7 @@ describe('Windows installer hardening contracts', () => {
   test('does not block silent web installs on a download failure prompt', () => {
     const failureMessage = webPackageTemplate
       .split(/\r?\n/)
-      .find((line) => line.includes('Messagebox MB_RETRYCANCEL|MB_ICONEXCLAMATION'));
+      .find(line => line.includes('Messagebox MB_RETRYCANCEL|MB_ICONEXCLAMATION'));
 
     expect(failureMessage).toContain('/SD IDCANCEL IDRETRY download');
     expect(appBuilderPatch).toContain('/SD IDCANCEL IDRETRY download');
@@ -328,7 +390,7 @@ describe('Windows installer hardening contracts', () => {
     // installer sits at 0% CPU with no way to finish.
     const inetcCalls = webPackageTemplate
       .split(/\r?\n/)
-      .filter((line) => line.includes('inetc::get'));
+      .filter(line => line.includes('inetc::get'));
     expect(inetcCalls).toHaveLength(2);
     for (const call of inetcCalls) {
       expect(call).toContain('/CONNECTTIMEOUT 30 /RECEIVETIMEOUT 60');
@@ -359,9 +421,7 @@ describe('Windows installer hardening contracts', () => {
     );
     expect(failureExitCode).toBeGreaterThan(retryDialog);
     expect(failureQuitHook).toBeGreaterThan(failureExitCode);
-    const cancelledBranches = webPackageTemplate
-      .split('${if} $0 == "Cancelled"')
-      .slice(1);
+    const cancelledBranches = webPackageTemplate.split('${if} $0 == "Cancelled"').slice(1);
     expect(cancelledBranches).toHaveLength(2);
     for (const branch of cancelledBranches) {
       expect(branch.indexOf('SetErrorLevel 1')).toBeGreaterThan(-1);
@@ -428,7 +488,7 @@ describe('Windows installer hardening contracts', () => {
     // A stale sibling package must not block silent installs on a dialog.
     const siblingMismatchDialog = acquireBody
       .split(/\r?\n/)
-      .find((line) => line.includes('found locally, but checksum'));
+      .find(line => line.includes('found locally, but checksum'));
     expect(siblingMismatchDialog).toContain('/SD IDOK');
 
     // Downloaded payloads are hash-verified; a mismatch is fed back into the
@@ -437,13 +497,17 @@ describe('Windows installer hardening contracts', () => {
     const downloadMacroEnd = webPackageTemplate.indexOf('!macroend', downloadMacroStart);
     const downloadBody = webPackageTemplate.slice(downloadMacroStart, downloadMacroEnd);
     const noProxyCall = downloadBody.indexOf('inetc::get /NOPROXY');
-    const verify = downloadBody.indexOf('${StdUtils.HashFile} $3 "SHA2-512" "$PLUGINSDIR\\package.7z"');
+    const verify = downloadBody.indexOf(
+      '${StdUtils.HashFile} $3 "SHA2-512" "$PLUGINSDIR\\package.7z"',
+    );
     const mismatchStatus = downloadBody.indexOf('StrCpy $0 "Checksum Mismatch"');
     const failureDispatch = downloadBody.indexOf('${elseif} $0 != "OK"');
     expect(verify).toBeGreaterThan(noProxyCall);
     expect(mismatchStatus).toBeGreaterThan(verify);
     expect(failureDispatch).toBeGreaterThan(mismatchStatus);
-    expect(downloadBody.slice(verify, mismatchStatus)).toContain('Delete "$PLUGINSDIR\\package.7z"');
+    expect(downloadBody.slice(verify, mismatchStatus)).toContain(
+      'Delete "$PLUGINSDIR\\package.7z"',
+    );
 
     // A cache hit must not be moved onto itself — the moveFile copy+delete
     // fallback would destroy the cached payload.
@@ -505,9 +569,7 @@ describe('Windows installer hardening contracts', () => {
     // customBeforeInstallerQuit writes its own line before the rollback: the
     // rollback returns without logging when no fast-path rename happened,
     // which previously let a silent web-download failure quit without a trace.
-    const quitMacroStart = installerInclude.indexOf(
-      '!macro customBeforeInstallerQuit REASON',
-    );
+    const quitMacroStart = installerInclude.indexOf('!macro customBeforeInstallerQuit REASON');
     const quitMacroEnd = installerInclude.indexOf('!macroend', quitMacroStart);
     const quitMacro = installerInclude.slice(quitMacroStart, quitMacroEnd);
     const quitLog = quitMacro.indexOf('!insertmacro LobsterLogInstallerQuit "${REASON}"');
@@ -522,9 +584,7 @@ describe('Windows installer hardening contracts', () => {
       'process.env.LOBSTERAI_REUSE_NSIS_WEB_PACKAGE === "1"',
     );
     expect(differentialUpdateInfoBuilder).toContain('footer.readUInt32BE(0)');
-    expect(differentialUpdateInfoBuilder).toContain(
-      '"reusing existing embedded block map"',
-    );
+    expect(differentialUpdateInfoBuilder).toContain('"reusing existing embedded block map"');
     expect(differentialUpdateInfoBuilder).toContain('hash_1.hashFile)(file)');
     expect(appBuilderPatch).toContain('LOBSTERAI_REUSE_NSIS_WEB_PACKAGE');
   });
@@ -534,9 +594,7 @@ describe('Windows installer hardening contracts', () => {
     const end = installerInclude.indexOf('OldInstallRenameComplete:', start);
     const failure = installerInclude.slice(start, end);
 
-    expect(failure).toContain(
-      '!insertmacro customRollbackOldInstall "rename-verification-failed"',
-    );
+    expect(failure).toContain('!insertmacro customRollbackOldInstall "rename-verification-failed"');
     expect(failure).toContain(
       'StrCmp $lobsterOldInstallRollbackStatus "success" OldInstallRenameVerificationRestored',
     );
@@ -582,15 +640,33 @@ describe('Windows installer hardening contracts', () => {
     // loses against slow teardown and respawned processes.
     const loop = stopMacro.indexOf('for ($$i = 0; $$i -lt 30; $$i++)');
     const emptyCheck = stopMacro.indexOf('if ($$procs.Count -eq 0) { exit 0 }');
-    const rekill = stopMacro.indexOf(
-      '$$procs | Stop-Process -Force -ErrorAction SilentlyContinue',
-    );
+    const liveness = stopMacro.indexOf('$$exited = $$p.HasExited');
+    const kill = stopMacro.indexOf('$$p.Kill()');
+    const aliveCheck = stopMacro.indexOf('if ($$alive -eq 0) { exit 0 }');
     const sleep = stopMacro.indexOf('Start-Sleep -Milliseconds 500');
     expect(loop).toBeGreaterThan(-1);
     expect(emptyCheck).toBeGreaterThan(loop);
-    expect(rekill).toBeGreaterThan(emptyCheck);
-    expect(sleep).toBeGreaterThan(rekill);
+    expect(liveness).toBeGreaterThan(emptyCheck);
+    expect(kill).toBeGreaterThan(liveness);
+    expect(aliveCheck).toBeGreaterThan(kill);
+    expect(sleep).toBeGreaterThan(aliveCheck);
     expect(stopMacro).toContain('exit 3');
+
+    // Liveness must be decided per process by HasExited (GetExitCodeProcess),
+    // never by the enumeration that produced the list: a process in kernel
+    // termination stays enumerable while it is already dead, and counting it
+    // as a survivor is what failed the gate closed on 2026-11-17.
+    expect(stopMacro).not.toContain('Stop-Process -Force -ErrorAction SilentlyContinue');
+    expect(stopMacro).toContain(
+      'try { $$exited = $$p.HasExited } catch { $$exited = -not (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue) }',
+    );
+
+    // A rejected kill (Access denied) is written to the log instead of being
+    // swallowed: that verdict is the only way to distinguish a privilege
+    // mismatch from slow teardown after the fact.
+    expect(stopMacro).toContain('try { $$p.Kill() } catch { $$killError = $$_.Exception.Message }');
+    expect(stopMacro).toContain('phase=process-kill-error attempt_id=$$attemptId');
+    expect(stopMacro).toContain('error=$$msg');
 
     // Survivor dump runs only on the exit-3 verdict, receives its inputs via
     // the child environment, and always clears them afterwards.
@@ -613,7 +689,9 @@ describe('Windows installer hardening contracts', () => {
     // executable path is still readable, and encodes both counts into the
     // exit code (10 * pathless + readable). A readable survivor is a live
     // process and must never be bypassed by the rename probe.
-    expect(stopMacro).toContain('if ($$fp -eq \\"unknown\\") { $$pathless++ } else { $$readable++ }');
+    expect(stopMacro).toContain(
+      'if ($$fp -eq \\"unknown\\") { $$pathless++ } else { $$readable++ }',
+    );
     expect(stopMacro).toContain('exit (10 * $$pathless + $$readable)');
     const decodeKnown = stopMacro.indexOf('IntOp $2 $1 % 10');
     const decodePathless = stopMacro.indexOf('IntOp $3 $1 / 10');
@@ -662,9 +740,29 @@ describe('Windows installer hardening contracts', () => {
     // directory within the 20 x 500ms budget before reporting success, and a
     // restore that never lands is its own "stranded" status with a named
     // recovery path in the log.
-    expect(gate).toContain('IntCmp $lobsterGhostProbeRestoreAttempts 20 LobsterGhostProbeRestoreStranded');
+    //
+    // The probe rename itself is retried on the same budget: the first
+    // attempt fires milliseconds after the kill budget runs out, while the
+    // blocker's image section is still being released -- treating that single
+    // ERROR_ACCESS_DENIED as a live holder is what produced the 2026-11-17
+    // "please reboot" dialog on a machine whose blocker was already dead.
+    expect(gate).toContain('LobsterGhostProbeRenameAttempt:');
+    expect(gate).toContain(
+      'IntOp $lobsterGhostProbeRenameAttempts $lobsterGhostProbeRenameAttempts + 1',
+    );
+    expect(gate).toContain(
+      'IntCmp $lobsterGhostProbeRenameAttempts 20 LobsterGhostProbeHeld LobsterGhostProbeRenameRetry LobsterGhostProbeHeld',
+    );
+    expect(gate).toContain('LobsterGhostProbeRenameRetry:');
+    expect(gate).toContain('StrCpy $lobsterGhostProbeRenameAttempts 0');
+    expect(gate).toContain('rename_attempts=$lobsterGhostProbeRenameAttempts');
+    expect(gate).toContain(
+      'IntCmp $lobsterGhostProbeRestoreAttempts 20 LobsterGhostProbeRestoreStranded',
+    );
     expect(gate).toContain('LobsterGhostProbeRestoreSucceeded:');
-    expect(gate).toContain('phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus');
+    expect(gate).toContain(
+      'phase=process-stop-ghost-probe attempt_id=$lobsterInstallerAttemptId status=$lobsterGhostProbeStatus',
+    );
     expect(gate).toContain(
       'StrCmp $lobsterTargetProcessesStopStatus "success" TargetProcessesStopped',
     );
@@ -678,9 +776,9 @@ describe('Windows installer hardening contracts', () => {
     const gateDialogs = decodeNsisUnicode(gate);
     expect(gateDialogs).toContain('请先重启 Windows，再运行安装程序。');
     expect(gateDialogs).toContain('恢复目录：$lobsterGhostProbePath');
-    expect(gateDialogs).toContain('NextWork 仍在运行，旧版本未被替换。');
-    expect(gateDialogs).toContain('请先手动退出 NextWork（含托盘图标），再运行安装程序。');
-    expect(gateDialogs).toContain('有无法结束的 NextWork 进程仍占用安装目录，旧版本未被替换。');
+    expect(gateDialogs).toContain('KoniKoni 仍在运行，旧版本未被替换。');
+    expect(gateDialogs).toContain('请先手动退出 KoniKoni（含托盘图标），再运行安装程序。');
+    expect(gateDialogs).toContain('有无法结束的 KoniKoni 进程仍占用安装目录，旧版本未被替换。');
     expect(gateDialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "failed" 0 +3');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "stranded" 0 +3');
@@ -694,7 +792,6 @@ describe('Windows installer hardening contracts', () => {
     expect(gate).toContain('SetErrorLevel 2');
     expect(gate).toContain('Quit');
   });
-
 
   test('probes the install directory instead of trusting a stuck retry dialog', () => {
     // Field report (2026-11-05): an update stalled on "NextWork 无法关闭。
@@ -712,8 +809,10 @@ describe('Windows installer hardening contracts', () => {
     // MoveFileW is the operation the install needs, so its return value is the
     // verdict: nonzero = success, zero = still held. ?e is only trustworthy on
     // failure, so the status must never be derived from the error code.
-    expect(probe).toContain("kernel32::MoveFileW(w \"$R1\", w \"$lobsterProbeLockPath\") i .R4 ?e");
-    expect(probe).toContain('IntCmp $R4 0 LobsterProbeHeld LobsterProbeRestore LobsterProbeRestore');
+    expect(probe).toContain('kernel32::MoveFileW(w "$R1", w "$lobsterProbeLockPath") i .R4 ?e');
+    expect(probe).toContain(
+      'IntCmp $R4 0 LobsterProbeHeld LobsterProbeRestore LobsterProbeRestore',
+    );
     expect(probe).toContain('StrCpy $lobsterProbeLockStatus "holder"');
     expect(probe).toContain('StrCpy $lobsterProbeLockStatus "no-holder"');
     expect(probe).toContain('StrCpy $lobsterProbeLockStatus "stranded"');
@@ -727,7 +826,9 @@ describe('Windows installer hardening contracts', () => {
     // Registry InstallLocation values can carry a trailing backslash, which
     // GetFullPathName keeps; "$dir\\.lockprobe..." would be an invalid path and
     // the probe would report a phantom holder. Trim it, but never a bare root.
-    expect(probe).toContain('IntCmp $R3 3 LobsterProbeTrimmed LobsterProbeTrimmed LobsterProbeTrimCut');
+    expect(probe).toContain(
+      'IntCmp $R3 3 LobsterProbeTrimmed LobsterProbeTrimmed LobsterProbeTrimCut',
+    );
     // "dir\\*.*" answers for an empty directory too, unlike a bare path.
     expect(probe).toContain('IfFileExists "$R1\\*.*" 0 LobsterProbeAbsent');
     // A current directory inside the tree would block the rename on our own
@@ -773,12 +874,18 @@ describe('Windows installer hardening contracts', () => {
       'phase=old-uninstaller-blocked attempt_id=$lobsterInstallerAttemptId install_dir=$installationDir probe=$lobsterProbeLockStatus',
     );
     // Only the two "nothing holds it" verdicts let the install continue.
-    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "absent" LobsterOldUninstallerBlockProceed');
-    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "no-holder" LobsterOldUninstallerBlockProceed');
-    expect(macro).toContain('StrCmp $lobsterProbeLockStatus "holder" LobsterOldUninstallerBlockHolder');
+    expect(macro).toContain(
+      'StrCmp $lobsterProbeLockStatus "absent" LobsterOldUninstallerBlockProceed',
+    );
+    expect(macro).toContain(
+      'StrCmp $lobsterProbeLockStatus "no-holder" LobsterOldUninstallerBlockProceed',
+    );
+    expect(macro).toContain(
+      'StrCmp $lobsterProbeLockStatus "holder" LobsterOldUninstallerBlockHolder',
+    );
 
     const dialogs = decodeNsisUnicode(macro);
-    expect(dialogs).toContain('更新已停止：NextWork 仍在占用安装目录，旧版本未能完成卸载。');
+    expect(dialogs).toContain('更新已停止：KoniKoni 仍在占用安装目录，旧版本未能完成卸载。');
     expect(dialogs).toContain('恢复目录：$lobsterProbeLockPath');
     expect(dialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
   });
@@ -814,14 +921,18 @@ describe('Windows installer hardening contracts', () => {
     expect(macro).toContain(
       'phase=payload-copy-blocked attempt_id=$lobsterInstallerAttemptId target=$OUTDIR probe=$lobsterProbeLockStatus',
     );
-    expect(macro).toContain('phase=payload-copy-decision attempt_id=$lobsterInstallerAttemptId choice=$lobsterPayloadCopyChoice');
+    expect(macro).toContain(
+      'phase=payload-copy-decision attempt_id=$lobsterInstallerAttemptId choice=$lobsterPayloadCopyChoice',
+    );
     // The silent default is CANCEL here: silence must never pick the
     // destructive branch.
     expect(macro).toContain('/SD IDCANCEL IDRETRY LobsterPayloadCopyRetry');
 
     const dialogs = decodeNsisUnicode(macro);
     expect(dialogs).toContain('更新文件写入失败：安装目录仍被其他程序占用，旧版本尚未被替换。');
-    expect(dialogs).toContain('更新文件写入失败：安装目录没有被其他程序占用，可能是磁盘空间不足或被安全软件拦截。');
+    expect(dialogs).toContain(
+      '更新文件写入失败：安装目录没有被其他程序占用，可能是磁盘空间不足或被安全软件拦截。',
+    );
   });
 
   test('a blocked old uninstaller reports failure without repeating itself in English', () => {
@@ -835,7 +946,9 @@ describe('Windows installer hardening contracts', () => {
     const fnEnd = installerInclude.indexOf('FunctionEnd', fnStart);
     expect(fnStart).toBeGreaterThan(-1);
     const fn = installerInclude.slice(fnStart, fnEnd);
-    expect(fn).toContain('StrCmp $lobsterOldUninstallerBlockProbe "blocked" LobsterUninstallFailureBlocked');
+    expect(fn).toContain(
+      'StrCmp $lobsterOldUninstallerBlockProbe "blocked" LobsterUninstallFailureBlocked',
+    );
     expect(fn).toContain('MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK');
     expect(fn).toContain('SetErrorLevel 2');
     expect(fn).toContain('Quit');
@@ -843,11 +956,10 @@ describe('Windows installer hardening contracts', () => {
     expect(fn).toContain('IfErrors 0 LobsterUninstallFailureCheck');
   });
 
-
   test('treats only an enumerably empty target as fresh', () => {
-    expect(
-      classifyFreshTarget({ hasRegistrationEvidence: false, entries: [] }),
-    ).toBe('fresh-install');
+    expect(classifyFreshTarget({ hasRegistrationEvidence: false, entries: [] })).toBe(
+      'fresh-install',
+    );
     expect(
       classifyFreshTarget({
         hasRegistrationEvidence: false,
@@ -899,9 +1011,7 @@ describe('Windows installer hardening contracts', () => {
     const start = installerInclude.indexOf('!macro DetectFreshOrPossibleExisting');
     const end = installerInclude.indexOf('!macroend', start);
     const detector = installerInclude.slice(start, end);
-    expect(detector).toContain(
-      String.raw`kernel32::FindFirstFileW(w "$INSTDIR\*", p r6) p .r4 ?e`,
-    );
+    expect(detector).toContain(String.raw`kernel32::FindFirstFileW(w "$INSTDIR\*", p r6) p .r4 ?e`);
     expect(detector).toContain(String.raw`kernel32::FindNextFileW(p r4, p r6) i .r0 ?e`);
     expect(detector).toContain('StrCmp $5 "."');
     expect(detector).toContain('StrCmp $5 ".."');
@@ -924,9 +1034,7 @@ describe('Windows installer hardening contracts', () => {
     );
     expect(installerInclude).toContain(String.raw`$WINDIR\Sysnative\tar.exe`);
     expect(installerInclude).toContain(String.raw`$WINDIR\System32\tar.exe`);
-    expect(installerInclude).toContain(
-      String.raw`Push '"$lobsterTrustedTarPath" -xf`,
-    );
+    expect(installerInclude).toContain(String.raw`Push '"$lobsterTrustedTarPath" -xf`);
     expect(installerInclude).not.toMatch(
       /(?:nsExec::\w+|Exec|Push)\s+['"][^'"\n]*\bpowershell(?:\.exe)?\b/i,
     );
@@ -937,14 +1045,13 @@ describe('Windows installer hardening contracts', () => {
     // through the child environment, never through string interpolation.
     const interpretedCommands = installerInclude
       .split('\n')
-      .filter((line) => /^\s*Push\s+'.*-Command/.test(line));
+      .filter(line => /^\s*Push\s+'.*-Command/.test(line));
     expect(interpretedCommands.length).toBeGreaterThan(0);
     for (const command of interpretedCommands) {
       expect(command).toContain('$lobsterTrustedPowerShellPath');
       expect(command).not.toMatch(/\$(?:INSTDIR|APPDATA|lobsterOldInstall\w*)/);
     }
   });
-
 
   test('rebalances Defender exclusions in one helper launch', () => {
     // Trim (install-scope root + legacy SKILLs entry) always runs; the
@@ -1003,34 +1110,23 @@ describe('Windows installer hardening contracts', () => {
     expect(watchdog).toContain('LOBSTERAI_WATCHDOG_TIMEOUT');
     expect(watchdog).toContain('LOBSTERAI_WATCHDOG_TERMINATION_FAILED');
     expect(watchdog).toContain('function Write-LobsterWatchdogMarker');
-    expect(watchdog).toContain(
-      'LOBSTERAI_WATCHDOG_MARKER_WRITE_FAILED:',
+    expect(watchdog).toContain('LOBSTERAI_WATCHDOG_MARKER_WRITE_FAILED:');
+    expect(watchdog.match(/Set-Content -LiteralPath \$\$marker/g)).toHaveLength(1);
+    expect(watchdog.indexOf('StrCmp $R2 "error"')).toBeLessThan(watchdog.indexOf('IntCmp $R2 0'));
+    expect(watchdog).toContain('StrCmp $R2 "126" TarExtractTerminationFailed');
+    expect(watchdog.indexOf('StrCmp $R2 "126" TarExtractTerminationFailed')).toBeLessThan(
+      watchdog.indexOf('StrCmp $R4 "process-termination-failed" TarExtractTerminationFailed'),
     );
-    expect(
-      watchdog.match(/Set-Content -LiteralPath \$\$marker/g),
-    ).toHaveLength(1);
-    expect(watchdog.indexOf('StrCmp $R2 "error"')).toBeLessThan(
-      watchdog.indexOf('IntCmp $R2 0'),
-    );
-    expect(watchdog).toContain(
-      'StrCmp $R2 "126" TarExtractTerminationFailed',
-    );
-    expect(
-      watchdog.indexOf('StrCmp $R2 "126" TarExtractTerminationFailed'),
-    ).toBeLessThan(
-      watchdog.indexOf(
-        'StrCmp $R4 "process-termination-failed" TarExtractTerminationFailed',
-      ),
-    );
-    expect(watchdog).toContain(
-      'StrCmp $R4 "process-timeout" 0 TarExtractNumericResult',
-    );
+    expect(watchdog).toContain('StrCmp $R4 "process-timeout" 0 TarExtractNumericResult');
     expect(watchdog).toContain('StrCmp $R2 "124" TarExtractTimeout');
   });
 
   test('requires complete OpenClaw bundle assets, Skills, and Python before committing an installation', () => {
     const extractVerifyStart = installerInclude.indexOf('TarExtractVerify:');
-    const extractVerifyEnd = installerInclude.indexOf('TarExtractProcessFailed:', extractVerifyStart);
+    const extractVerifyEnd = installerInclude.indexOf(
+      'TarExtractProcessFailed:',
+      extractVerifyStart,
+    );
     const extractVerify = installerInclude.slice(extractVerifyStart, extractVerifyEnd);
     expect(extractVerify).toContain('TarExtractVerifyBundleAssets:');
     expect(extractVerify).toContain(String.raw`resources\cfmind\web-tree-sitter.wasm`);
@@ -1041,7 +1137,10 @@ describe('Windows installer hardening contracts', () => {
     expect(extractVerify).toContain('TarExtractRequiredResourceMissing:');
 
     const prevalidateStart = installerInclude.indexOf('NewInstallPrevalidateBundleAssets:');
-    const prevalidateEnd = installerInclude.indexOf('NewInstallPrevalidateSucceeded:', prevalidateStart);
+    const prevalidateEnd = installerInclude.indexOf(
+      'NewInstallPrevalidateSucceeded:',
+      prevalidateStart,
+    );
     const prevalidate = installerInclude.slice(prevalidateStart, prevalidateEnd);
     expect(prevalidate).toContain('NewInstallPrevalidateBundleAssets:');
     expect(prevalidate).toContain(String.raw`resources\cfmind\web-tree-sitter.wasm`);
@@ -1067,9 +1166,7 @@ describe('Windows installer hardening contracts', () => {
     );
     expect(installerInclude).toContain('if ($$manifest.attemptId -ne $$attempt)');
     expect(installerInclude).toContain('if ($$manifest.source -ne $$source)');
-    expect(installerInclude).toContain(
-      String.raw`skills-backup\$lobsterInstallerAttemptId`,
-    );
+    expect(installerInclude).toContain(String.raw`skills-backup\$lobsterInstallerAttemptId`);
     expect(installerInclude).not.toContain(String.raw`skills-backup\*.*`);
 
     const restoreStart = installerInclude.indexOf(
@@ -1127,7 +1224,9 @@ describe('Windows installer hardening contracts', () => {
     expect(installerInclude).toContain(
       'legacy-backup-failed phase=\\" + $$phase + \\" skill=\\" + $$currentSkill + \\" error=\\" + $$errorText',
     );
-    expect(installerInclude).toContain('$$legacyBundled = @(\\"qwen-image\\", \\"technology-search\\")');
+    expect(installerInclude).toContain(
+      '$$legacyBundled = @(\\"qwen-image\\", \\"technology-search\\")',
+    );
   });
 
   test('re-checks the attempt manifest after a verified backup before replacing the old install', () => {
@@ -1135,9 +1234,7 @@ describe('Windows installer hardening contracts', () => {
     const postcheck = installerInclude.indexOf(
       'IfFileExists "$nextworkAppDataDir\\skills-backup\\$lobsterInstallerAttemptId\\backup-manifest.json" SkillBackupValidated',
     );
-    const postcheckLog = installerInclude.indexOf(
-      'phase=skill-backup-manifest-postcheck-missing',
-    );
+    const postcheckLog = installerInclude.indexOf('phase=skill-backup-manifest-postcheck-missing');
     const failedAbort = installerInclude.indexOf('SkillBackupFailedAbort:');
     const swapStart = installerInclude.indexOf('phase=old-install-rename-start');
 
@@ -1168,8 +1265,8 @@ describe('Windows installer hardening contracts', () => {
     expect(degraded.match(/Goto SkillRestoreValidated/g)).toHaveLength(2);
     const instructions = degraded
       .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith(';'));
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !line.startsWith(';'));
     expect(instructions[instructions.length - 1]).toBe('Goto SkillRestoreValidated');
 
     // Only restore exit code 20 may enter the conflict branch.
@@ -1190,21 +1287,15 @@ describe('Windows installer hardening contracts', () => {
     const initStart = installerInclude.indexOf('!macro customInit');
     const initEnd = installerInclude.indexOf('!macroend', initStart);
     const init = installerInclude.slice(initStart, initEnd);
-    expect(installerInclude).toContain(
-      "System::Call 'ole32::CoCreateGuid(g .s)'",
-    );
+    expect(installerInclude).toContain("System::Call 'ole32::CoCreateGuid(g .s)'");
     expect(installerInclude).toContain('RequestExecutionLevel admin');
     expect(init).toContain('!insertmacro EnsureInstallerAttemptId');
     expect(init.indexOf('!insertmacro EnsureInstallerAttemptId')).toBeLessThan(
       init.indexOf('FileOpen $9'),
     );
-    expect(init).toContain(
-      'FileOpen $9 "$nextworkAppDataDir\\install-timing.log" a',
-    );
+    expect(init).toContain('FileOpen $9 "$nextworkAppDataDir\\install-timing.log" a');
     expect(init).toContain('FileSeek $9 0 END');
-    expect(init).not.toContain(
-      'FileOpen $9 "$nextworkAppDataDir\\install-timing.log" w',
-    );
+    expect(init).not.toContain('FileOpen $9 "$nextworkAppDataDir\\install-timing.log" w');
     expect(init).toContain('StrCpy $lobsterInvocationSource "unknown"');
     expect(init).toContain('${If} ${isUpdated}');
     expect(init).toContain('${AndIf} ${isForceRun}');
@@ -1213,7 +1304,7 @@ describe('Windows installer hardening contracts', () => {
 
     const phaseWrites = installerInclude
       .split('\n')
-      .filter((line) => /FileWrite .*phase=/.test(line));
+      .filter(line => /FileWrite .*phase=/.test(line));
     expect(phaseWrites.length).toBeGreaterThan(0);
     for (const phaseWrite of phaseWrites) {
       expect(phaseWrite).toContain('attempt_id=');
@@ -1226,9 +1317,7 @@ describe('Windows installer hardening contracts', () => {
       installerInclude.indexOf('TarExtractDone:'),
     );
 
-    expect(failure).toContain(
-      '!insertmacro customRollbackOldInstall "resource-extraction-failed"',
-    );
+    expect(failure).toContain('!insertmacro customRollbackOldInstall "resource-extraction-failed"');
     expect(failure).toContain('SetErrorLevel 3');
     expect(failure).toContain('Quit');
     expect(installerInclude).toContain(
@@ -1251,9 +1340,7 @@ describe('Windows installer hardening contracts', () => {
     expect(relaunch).toContain('${StdUtils.TestParameter} $0 "updated"');
     expect(relaunch).toContain('${StdUtils.TestParameter} $0 "force-run"');
     expect(relaunch).toContain('IfSilent 0 LobsterOldAppRelaunchInteractive');
-    expect(relaunch).toContain(
-      'StrCmp $lobsterTargetProcessesStopStatus "success"',
-    );
+    expect(relaunch).toContain('StrCmp $lobsterTargetProcessesStopStatus "success"');
     expect(installerInclude).toContain(
       'StrCpy $lobsterOldAppAsarPath "$INSTDIR\\resources\\app.asar"',
     );
@@ -1396,7 +1483,6 @@ describe('Windows installer hardening contracts', () => {
     expect(extract).toBeGreaterThan(selectHook);
   });
 
-
   test('validates the staged payload against build-time sizes before CopyFiles', () => {
     // Template ordering: the extract-end hook (which validates) sits between
     // Nsis7z::Extract and the CopyFiles commit loop.
@@ -1412,13 +1498,14 @@ describe('Windows installer hardening contracts', () => {
     // The nsh wires validation into the extract-end hook for both the staged
     // and the fallback-direct trees.
     expect(installerInclude).toContain('!macro LobsterValidateStagedPayload MODE');
-    expect(installerInclude).toContain(
-      '!insertmacro LobsterValidateStagedPayload "${MODE}"',
-    );
+    expect(installerInclude).toContain('!insertmacro LobsterValidateStagedPayload "${MODE}"');
 
     const validate = installerInclude.slice(
       installerInclude.indexOf('!macro LobsterValidateStagedPayload MODE'),
-      installerInclude.indexOf('!macroend', installerInclude.indexOf('!macro LobsterValidateStagedPayload MODE')),
+      installerInclude.indexOf(
+        '!macroend',
+        installerInclude.indexOf('!macro LobsterValidateStagedPayload MODE'),
+      ),
     );
     expect(validate).toContain(String.raw`"$0\${APP_EXECUTABLE_FILENAME}"`);
     expect(validate).toContain(String.raw`"$0\resources\win-resources.tar"`);
@@ -1465,16 +1552,14 @@ describe('Windows installer hardening contracts', () => {
     // A build machine that itself truncated the extraResources copy must
     // fail the build instead of baking the wrong "expected" size in.
     expect(builderHooks).toContain('packagedTarBytes !== tarBytes');
-    expect(builderHooks).toContain("path.join(context.appOutDir, 'resources', 'win-resources.tar')");
+    expect(builderHooks).toContain(
+      "path.join(context.appOutDir, 'resources', 'win-resources.tar')",
+    );
   });
 
   test('captures a bounded tar failure tail without changing exit semantics', () => {
-    expect(installerInclude).not.toContain(
-      String.raw`nsExec::ExecToLog '"$lobsterTrustedTarPath"`,
-    );
-    const tarStart = installerInclude.indexOf(
-      String.raw`Push '"$lobsterTrustedTarPath" -xf`,
-    );
+    expect(installerInclude).not.toContain(String.raw`nsExec::ExecToLog '"$lobsterTrustedTarPath"`);
+    const tarStart = installerInclude.indexOf(String.raw`Push '"$lobsterTrustedTarPath" -xf`);
     const tarEnd = installerInclude.indexOf('TarExtractElectron:', tarStart);
     const tar = installerInclude.slice(tarStart, tarEnd);
 
@@ -1498,7 +1583,10 @@ describe('Windows installer hardening contracts', () => {
     // The sanitizer bounds the text and collapses it to one line.
     const sanitizer = installerInclude.slice(
       installerInclude.indexOf('Function lobsterBuildSingleLineTail'),
-      installerInclude.indexOf('FunctionEnd', installerInclude.indexOf('Function lobsterBuildSingleLineTail')),
+      installerInclude.indexOf(
+        'FunctionEnd',
+        installerInclude.indexOf('Function lobsterBuildSingleLineTail'),
+      ),
     );
     expect(sanitizer).toContain('StrCpy $0 $0 512 $1');
     expect(sanitizer).toContain('StrCmp $2 "$\\r" LobsterTailBlank');
@@ -1539,4 +1627,57 @@ describe('Windows installer hardening contracts', () => {
     expect(appBuilderPatch).toContain('defines.APP_PACKAGE_URL_IS_INCOMPLETE = null;');
   });
 
+  test('probes a rename-failed locked install dir before any legacy uninstaller attempt', () => {
+    // Field 2026-11-16: the fast-path rename failed on a held tree, the stock
+    // uninstallOldVersion loop then ran the legacy uninstaller five times
+    // (~105s each, 11+ minutes total) with zero wizard feedback before the
+    // user killed it. The gate must ask the directory first.
+    const gateStart = installerInclude.indexOf(
+      '; -- Pre-uninstaller directory lock gate (2026-11-16 field case) --',
+    );
+    expect(gateStart).toBeGreaterThan(-1);
+
+    const renameComplete = installerInclude.indexOf('OldInstallRenameComplete:');
+    const macroEnd = installerInclude.indexOf('!macroend', gateStart);
+    expect(gateStart).toBeGreaterThan(renameComplete);
+    expect(gateStart).toBeLessThan(macroEnd);
+
+    // Only a rename failure with the source tree still standing arms the gate.
+    // gateBody spans the whole gate including both stop branches, bounded by
+    // the next top-level statement (the Defender-exclusion comment).
+    const gateBody = installerInclude.slice(
+      gateStart,
+      installerInclude.indexOf('    ; The install-scope Defender exclusion', gateStart),
+    );
+    expect(gateBody).toContain(`\${If} $lobsterOldInstallRenameStatus == "failed"`);
+    expect(gateBody).toContain(`\${AndIf} $2 == "true"`);
+    expect(gateBody).toContain(`!insertmacro LobsterProbeDirectoryLock "$lobsterOldInstallOriginalPath"`);
+
+    // Every gate decision is observable in install-timing.log.
+    expect(gateBody).toContain('phase=pre-uninstaller-lock-gate');
+
+    // holder / stranded stop the install with a Chinese explanation before
+    // the first legacy uninstaller spawn; absent / no-holder fall through to
+    // the stock fallback untouched.
+    // 2026-11-20: holder no longer stops on first sight -- the field case
+    // (杜机) proved the holder is usually a transient external handle, and
+    // the immediate stop traded the only working path (the legacy uninstaller
+    // grinding through) for a prompt loop. The gate now re-probes with
+    // backoff: 10 rounds x 3s (probe_round logged per round), only the hold
+    // outliving that budget reaches the Chinese dialog + error level 2.
+    expect(gateBody.indexOf('PreUninstallerGateHolder:')).toBeGreaterThan(-1);
+    expect(gateBody.indexOf('PreUninstallerGateStranded:')).toBeGreaterThan(-1);
+    expect(gateBody).toContain('Goto CustomCheckInstallerDone');
+    expect(gateBody).toContain('PreUninstallerGateProbeLoop:');
+    expect(gateBody).toContain('PreUninstallerGateHolderWait:');
+    expect(gateBody).toContain('Sleep 3000');
+    expect(gateBody).toContain('probe_round=$R8');
+    expect(gateBody.match(/SetErrorLevel 2/g)).toHaveLength(2);
+    expect(gateBody.match(/Quit/g)).toHaveLength(2);
+
+    // The stock six-attempt fallback itself stays intact: the gate only
+    // short-circuits verifiably-held trees.
+    expect(installUtilTemplate).toContain('UninstallLoop:');
+    expect(installUtilTemplate).toContain(String.raw`StrCpy $R5 0`);
+  });
 });

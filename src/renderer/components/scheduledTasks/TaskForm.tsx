@@ -178,8 +178,11 @@ export function createScheduledTaskFormState(
   const parsedBuilder = rawCronExpr
     ? (exprToCronBuilder(rawCronExpr) ?? { ...DEFAULT_CRON_BUILDER })
     : { ...DEFAULT_CRON_BUILDER };
+  // [2026-11-16] Auto 兜底期间 payload.model 为空——表单 seed 也用台账里的原模型
+  // （「原来叫什么还是什么」）：用户打开表单看到的是原模型而非空/Auto，保存后
+  // 即恢复原模型（updateJob 用户接管清台账）。仅在 payload.model 真为空时生效。
   const taskModelRef = task.payload.kind === PayloadKind.AgentTurn
-    ? (task.payload.model?.trim() || fallbackModelRef)
+    ? (task.payload.model?.trim() || task.autoFallbackOriginalModel || fallbackModelRef)
     : '';
 
   return {
@@ -271,6 +274,62 @@ function previewCron(expr: string): { ok: true; label: string } | { ok: false } 
   } catch {
     return { ok: false };
   }
+}
+
+/**
+ * 提交时把表单态组装成 ScheduledTaskInput。抽成纯函数是为了可测：
+ * enabled 的取值规则（编辑沿用任务现状、新建默认开启）是 1112 修复的回归点。
+ */
+export function buildScheduledTaskInput(
+  form: FormState,
+  opts: { mode: 'create' | 'edit'; task?: ScheduledTask },
+): ScheduledTaskInput {
+  const { mode, task } = opts;
+  const isAdvanced = form.planType === 'advanced';
+  const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
+  const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
+
+  const payload: ScheduledTaskInput['payload'] = isSystemEventTask
+    ? {
+        kind: PayloadKind.SystemEvent,
+        text: form.payloadText.trim(),
+      }
+    : {
+        kind: PayloadKind.AgentTurn,
+        message: form.payloadText.trim(),
+        model: form.modelId,
+      };
+
+  return {
+    name: form.name.trim(),
+    description: '',
+    // 1112 现场：表单里没有启停开关，此前硬编码 true——用户改模型列表等任意
+    // 字段保存一次，updateJob 的 patch 通道就把「已关闭」任务原样覆盖成开启。
+    // 编辑沿用任务当前状态（与下面 sessionTarget 的「不篡改表单未管字段」同一
+    // 原则），新建仍默认开启。
+    enabled: mode === 'edit' && task ? task.enabled : true,
+    schedule,
+    // systemEvent（引擎自有文案型任务）只能用 main；agentTurn 反过来不能用 main
+    // —— 引擎的 cron 校验只允许 main 配 systemEvent / script。agentTurn 给
+    // isolated，主进程侧还会按 sessionTargetPolicy 再归一一次（那个文件头部记着：
+    // 0925 试过的 session:cron:<jobId> 会让每次运行都卡在引擎准入，不要再走回去）。
+    // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
+    //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
+    ...(mode === 'edit' && task
+      ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
+      : { sessionTarget: isSystemEventTask ? SessionTarget.Main : SessionTarget.Isolated }),
+    wakeMode: WakeMode.Now,
+    payload,
+    delivery:
+      form.notifyChannel === 'none'
+        ? { mode: DeliveryMode.None }
+        : {
+            mode: DeliveryMode.Announce,
+            channel: form.notifyChannel,
+            ...(form.notifyTo ? { to: form.notifyTo } : {}),
+            ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
+          },
+  };
 }
 
 const TaskForm: React.FC<TaskFormProps> = ({
@@ -544,45 +603,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
-
-      const payload: ScheduledTaskInput['payload'] = isSystemEventTask
-        ? {
-            kind: PayloadKind.SystemEvent,
-            text: form.payloadText.trim(),
-          }
-        : {
-            kind: PayloadKind.AgentTurn,
-            message: form.payloadText.trim(),
-            model: form.modelId,
-          };
-
-      const input: ScheduledTaskInput = {
-        name: form.name.trim(),
-        description: '',
-        enabled: true,
-        schedule,
-        // systemEvent（引擎自有文案型任务）只能用 main；agentTurn 反过来不能用 main
-        // —— 引擎的 cron 校验只允许 main 配 systemEvent / script。agentTurn 给
-        // isolated，主进程侧还会按 sessionTargetPolicy 再归一一次（那个文件头部记着：
-        // 0925 试过的 session:cron:<jobId> 会让每次运行都卡在引擎准入，不要再走回去）。
-        // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
-        //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
-        ...(mode === 'edit' && task
-          ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
-          : { sessionTarget: isSystemEventTask ? SessionTarget.Main : SessionTarget.Isolated }),
-        wakeMode: WakeMode.Now,
-        payload,
-        delivery:
-          form.notifyChannel === 'none'
-            ? { mode: DeliveryMode.None }
-            : {
-                mode: DeliveryMode.Announce,
-                channel: form.notifyChannel,
-                ...(form.notifyTo ? { to: form.notifyTo } : {}),
-                ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
-              },
-      };
+      const input = buildScheduledTaskInput(form, { mode, task });
 
       if (mode === 'create') {
         const newId = await scheduledTaskService.createTask(input);

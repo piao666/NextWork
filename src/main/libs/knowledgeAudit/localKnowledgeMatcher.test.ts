@@ -5,10 +5,13 @@ import {
   type LocalKnowledgeClaim,
 } from '../../../shared/knowledgeAudit/constants';
 import {
+  documentFamilyKind,
   type KnowledgeDocRef,
   matchCandidateClaimPairs,
   normalizeFileNameForRelation,
   scoreDocumentRelation,
+  titleQualifierMatchesScope,
+  titleQualifierVariant,
 } from './localKnowledgeMatcher';
 
 const claim = (overrides: Partial<LocalKnowledgeClaim>): LocalKnowledgeClaim => ({
@@ -51,6 +54,64 @@ describe('normalizeFileNameForRelation', () => {
     expect(normalizeFileNameForRelation('项目计划v1.docx').base).toBe('项目计划');
     expect(normalizeFileNameForRelation('项目计划-修订版.docx').versionToken).toBe('修订版');
     expect(normalizeFileNameForRelation('项目计划.docx').base).toBe('项目计划');
+  });
+
+  test('keeps detail-level wording in the base name (no variant word list)', () => {
+    const slim = normalizeFileNameForRelation('WorkBuddy上下文压缩机制 精简版.md');
+    const detail = normalizeFileNameForRelation('WorkBuddy上下文压缩机制 详细版 v1.md');
+
+    expect(slim.base).toBe('workbuddy上下文压缩机制 精简版');
+    expect(detail.base).toBe('workbuddy上下文压缩机制 详细版');
+    expect(detail.versionToken).toBe('v1');
+  });
+});
+
+describe('documentFamilyKind', () => {
+  test('only explicit version tokens form a version family', () => {
+    const v1 = normalizeFileNameForRelation('项目计划-v1.md');
+    const v2 = normalizeFileNameForRelation('项目计划-v2.md');
+    expect(documentFamilyKind(v1, v2)).toBe('version');
+
+    const plan = normalizeFileNameForRelation('项目计划.md');
+    expect(documentFamilyKind(plan, v2)).toBe('version');
+
+    expect(documentFamilyKind(
+      normalizeFileNameForRelation('合同.md'),
+      normalizeFileNameForRelation('接口.md'),
+    )).toBeNull();
+  });
+});
+
+describe('titleQualifierVariant', () => {
+  test('recognizes a short non-numeric qualifier after a shared topic', () => {
+    expect(titleQualifierVariant('WorkBuddy 上下文压缩机制 精简版', 'WorkBuddy 上下文压缩机制 详细版')).toBe(true);
+    expect(titleQualifierVariant('项目方案 北京', '项目方案 上海')).toBe(true);
+    expect(titleQualifierVariant('接口说明 摘要', '接口说明 全文')).toBe(true);
+  });
+
+  test('does not treat versions, periods or identical titles as detail variants', () => {
+    expect(titleQualifierVariant('接口超时规范', '接口超时规范')).toBe(false);
+    expect(titleQualifierVariant('接口超时规范', '接口超时规范（修订）')).toBe(false);
+    expect(titleQualifierVariant('季度报告 2026Q1', '季度报告 2026Q2')).toBe(false);
+    expect(titleQualifierVariant('文档A', '文档B')).toBe(false);
+  });
+
+  test('does not treat a scope qualifier as a detail variant', () => {
+    const globalClaim = claim({ scope: [] });
+    const prodClaim = claim({ scope: ['生产环境'] });
+
+    expect(titleQualifierMatchesScope(
+      '订单服务接口规范',
+      '订单服务接口规范 生产版',
+      [globalClaim],
+      [prodClaim],
+    )).toBe(true);
+    expect(titleQualifierMatchesScope(
+      '方案 精简版',
+      '方案 详细版',
+      [claim({ scope: ['生产环境'] })],
+      [claim({ scope: ['生产环境'] })],
+    )).toBe(false);
   });
 });
 
@@ -221,5 +282,47 @@ describe('matchCandidateClaimPairs', () => {
     const { pairs, truncated } = matchCandidateClaimPairs(d, [d]);
     expect(pairs).toHaveLength(0);
     expect(truncated).toBe(false);
+  });
+
+  test('does not pair generic subjects across unrelated documents', () => {
+    const newDoc = docRef({
+      fileId: 'new',
+      fileName: 'api.md',
+      filePath: '/docs/api.md',
+      keywords: ['接口'],
+      knowledge: knowledge([claim({ subject: '系统', predicate: '状态', value: '启用' })], ['接口']),
+    });
+    const unrelated = docRef({
+      fileId: 'other',
+      fileName: 'contract.md',
+      filePath: '/docs/contract.md',
+      keywords: ['合同'],
+      isHistory: true,
+      knowledge: knowledge([claim({ subject: '系统', predicate: '状态', value: '禁用' })], ['合同']),
+    });
+
+    const { pairs } = matchCandidateClaimPairs(newDoc, [unrelated]);
+    expect(pairs).toHaveLength(0);
+  });
+
+  test('still pairs a specific subject when document-level score is zero', () => {
+    const newDoc = docRef({
+      fileId: 'new',
+      fileName: 'api.md',
+      filePath: '/docs/api.md',
+      keywords: [],
+      knowledge: knowledge([claim({ subject: '订单查询接口', predicate: '超时时间', value: 30 })], []),
+    });
+    const other = docRef({
+      fileId: 'other',
+      fileName: 'orders.md',
+      filePath: '/docs/orders.md',
+      keywords: [],
+      isHistory: true,
+      knowledge: knowledge([claim({ subject: '订单查询接口', predicate: '超时时间', value: 60 })], []),
+    });
+
+    const { pairs } = matchCandidateClaimPairs(newDoc, [other]);
+    expect(pairs).toHaveLength(1);
   });
 });

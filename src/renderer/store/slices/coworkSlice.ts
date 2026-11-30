@@ -47,6 +47,7 @@ import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteS
 import { normalizePersistedSkillKeys } from './skillSlice';
 
 export interface DraftAttachment {
+  imageEdit?: import('../../../shared/imageEditing/types').ImageEditRequest;
   path: string;
   name: string;
   isImage?: boolean;
@@ -64,6 +65,16 @@ export interface DraftAttachment {
    * getCoworkAttachmentImageDataUrls() 取数组，不要各自判断。
    */
   dataUrls?: string[];
+  /** Full text of a large paste shown as a card; path is `pasted:<id>`. */
+  pastedText?: string;
+  /**
+   * 附件预处理进度（0~1）：大文件添加时「读文件 / 渲 PDF 页」耗时数秒到数十秒，
+   * 期间先占位落一张灰卡 + 进度条（AttachmentCard 认这个字段），免得用户以为没传上。
+   * 生命周期：addDraftAttachment 占位（uploadProgress: 0）→ updateDraftAttachmentProgress
+   * 推进 → 完成时 upsertDraftAttachment 升级成正式附件（字段抹掉）。
+   * undefined = 附件就绪。draftAttachments 不持久化，无跨重启残留。
+   */
+  uploadProgress?: number;
 }
 
 export const PlanConfirmationState = {
@@ -101,6 +112,14 @@ interface CoworkState {
   draftSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
   draftCollaborationModes: Record<string, CoworkCollaborationModeType>;
+  /**
+   * 首页手选的工作目录，keyed by agentId（2026-11-28 测试反馈：选了目录、没发消息、
+   * 切到定时任务菜单再新建对话，选的目录丢了）。
+   *
+   * 必须放 redux 而不是 CoworkView 的组件状态：App 里各视图是条件渲染，切菜单时
+   * CoworkView 整个卸载，组件状态随之丢失。与首页草稿（'__home__'）同一道理。
+   */
+  draftHomeWorkingDirectories: Record<string, string>;
   /** Keyed by sessionId, stores the latest proposed plan confirmation UI state. */
   planConfirmations: Record<string, PlanConfirmationStatus>;
   /** Keyed by sessionId, stores ephemeral BTW side-chat windows and messages. */
@@ -161,6 +180,7 @@ const initialState: CoworkState = {
   draftKitIds: {},
   draftSkillIds: {},
   draftCollaborationModes: {},
+  draftHomeWorkingDirectories: {},
   planConfirmations: {},
   btwThreadsBySessionId: {},
   steerDrafts: {},
@@ -1597,6 +1617,20 @@ const coworkSlice = createSlice({
       state.draftAttachments[draftKey] = next;
     },
 
+    updateDraftAttachmentProgress(state, action: PayloadAction<{ draftKey: string; path: string; progress: number }>) {
+      const { draftKey, path, progress } = action.payload;
+      const existing = state.draftAttachments[draftKey];
+      if (!existing) return;
+      const index = existing.findIndex(a => a.path === path);
+      // 找不到 = 用户已删卡或草稿已清：静默忽略，绝不 append（否则会把删掉的占位复活）。
+      if (index === -1) return;
+      const current = existing[index];
+      if (current.uploadProgress === progress) return;
+      const next = [...existing];
+      next[index] = { ...current, uploadProgress: progress };
+      state.draftAttachments[draftKey] = next;
+    },
+
     clearDraftAttachments(state, action: PayloadAction<string>) {
       delete state.draftAttachments[action.payload];
     },
@@ -1695,6 +1729,21 @@ const coworkSlice = createSlice({
       }
     },
 
+    /**
+     * 设置/清除某 agent 在首页手选的工作目录。空串 = 清除。
+     * 放 redux 是为了在 CoworkView 因切菜单被卸载后仍然保留（见 state 字段注释）。
+     */
+    setDraftHomeWorkingDirectory(state, action: PayloadAction<{ agentId: string; workingDirectory: string }>) {
+      const agentId = action.payload.agentId?.trim();
+      if (!agentId) return;
+      const workingDirectory = action.payload.workingDirectory?.trim() ?? '';
+      if (!workingDirectory) {
+        delete state.draftHomeWorkingDirectories[agentId];
+      } else {
+        state.draftHomeWorkingDirectories[agentId] = workingDirectory;
+      }
+    },
+
     setMediaModels(state, action: PayloadAction<{ image: MediaModel[]; video: MediaModel[] }>) {
       state.mediaModels = action.payload;
     },
@@ -1728,6 +1777,7 @@ export const {
   setDraftAttachments,
   addDraftAttachment,
   upsertDraftAttachment,
+  updateDraftAttachmentProgress,
   clearDraftAttachments,
   setDraftSelectedTextSnippets,
   addDraftSelectedTextSnippet,
@@ -1788,6 +1838,7 @@ export const {
   setPlanConfirmationHandled,
   clearPlanConfirmation,
   setDraftKitIds,
+  setDraftHomeWorkingDirectory,
   setDraftSkillIds,
   setDraftCollaborationMode,
   setMediaModels,

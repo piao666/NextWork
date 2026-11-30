@@ -4,6 +4,7 @@ import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
 import { localizeArtifactErrorText } from '../errorText';
+import { dataUrlToArrayBuffer } from '../documentFileContent';
 import { getSheetFileName } from './excelPreprocess';
 import { SheetFallbackRenderer } from './SheetFallbackRenderer';
 
@@ -51,7 +52,7 @@ function useSheetFileContent(artifact: Artifact): { data: ArrayBuffer | null; lo
 
       if (artifact.content) {
         try {
-          const buf = dataUrlToArrayBuffer(artifact.content);
+          const buf = await dataUrlToArrayBuffer(artifact.content);
           if (!cancelled) setData(buf);
         } catch (e) {
           if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
@@ -66,7 +67,7 @@ function useSheetFileContent(artifact: Artifact): { data: ArrayBuffer | null; lo
           const result = await window.electron.dialog.readFileAsDataUrl(normalizeFilePath(artifact.filePath));
           if (cancelled) return;
           if (result?.success && result.dataUrl) {
-            setData(dataUrlToArrayBuffer(result.dataUrl));
+            setData(await dataUrlToArrayBuffer(result.dataUrl));
           } else {
             setError(localizeArtifactErrorText(result?.error) || '读取文件失败');
           }
@@ -87,14 +88,6 @@ function useSheetFileContent(artifact: Artifact): { data: ArrayBuffer | null; lo
   }, [artifact.content, artifact.filePath]);
 
   return { data, loading, error };
-}
-
-function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
-  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes.buffer;
 }
 
 function normalizeFilePath(filePath: string): string {

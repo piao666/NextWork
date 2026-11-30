@@ -36,6 +36,7 @@ import type {
 import { i18nService } from '../../services/i18n';
 import ProposalDetail from './ProposalDetail';
 import {
+  canShowRollbackAction,
   displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
@@ -85,6 +86,8 @@ interface ProposalListProps {
   /** 「修改」被锁住时点下去的回调（锁住仍可点，点了弹一句提示，见 ProposalDetail 同名 prop）。 */
   onAdjustBlocked?: () => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
+  /** 【2026-11-18 S4】已应用提案的「回退上一版」，透传给 ProposalDetail。 */
+  onRollback?: (entry: SkillProposalManifestEntry) => void;
 }
 
 const ProposalList: React.FC<ProposalListProps> = ({
@@ -102,6 +105,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
   onAdjust,
   onAdjustBlocked,
   onReject,
+  onRollback,
 }) => {
   const [activeTab, setActiveTab] = useState<ProposalTabKey>('pending');
   const [search, setSearch] = useState('');
@@ -558,6 +562,10 @@ const ProposalList: React.FC<ProposalListProps> = ({
               onAdjust={onAdjust}
               onAdjustBlocked={onAdjustBlocked}
               onReject={onReject}
+              // 【2026-11-26 用户点名】待处理（pending）详情右下角不出现「回退上一版」：
+              // 入口处就掐掉 —— 只有已应用提案才把 onRollback 交给详情。
+              // 判据与详情内部的渲染闸同源（`canShowRollbackAction`），别再各写一份。
+              onRollback={canShowRollbackAction(selected) ? onRollback : undefined}
             />
           ) : (
             <div className="mx-auto flex min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 items-center justify-center py-4 px-5 text-[13px] text-secondary">

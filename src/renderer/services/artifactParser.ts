@@ -1,4 +1,5 @@
 import { getArtifactTypeByExtension } from '../../shared/artifacts/extensionTypes';
+import { isPptxSlidePartPath } from '../../shared/library/slidePartPolicy';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentProjectCandidate,
@@ -118,11 +119,10 @@ export function toAbsoluteArtifactPath(filePath: string, cwd?: string): string {
  */
 const IGNORED_ARTIFACT_DIRECTORY_NAMES = new Set(['node_modules']);
 
-// Per-slide HTML files that the PPT generation pipeline writes next to / under
-// a .pptx (pptx skill intermediate output). They are working parts, not
-// deliverables: the client converts the .pptx to HTML in memory at share time,
-// so surfacing slideN.html cards only adds noise ("两个html").
-const IGNORED_ARTIFACT_BASENAME_RE = /^slide\d+\.html$/i;
+// PPT 流水线写出的逐页 HTML（pptx 技能的中间产物）：判定与主进程入库闸
+// 同源，见 shared/library/slidePartPolicy。2026-11-26 诊断包 5b27e039：
+// 旧规则只认 slideN.html，模型自拟的 slide1-cover.html 等 9 张中间页全部
+// 漏闸进了作品库。
 
 export function isIgnoredArtifactPath(filePath: string): boolean {
   const normalized = normalizeArtifactFilePath(filePath).replace(/\\/g, '/');
@@ -135,9 +135,7 @@ export function isIgnoredArtifactPath(filePath: string): boolean {
   })) {
     return true;
   }
-  const basename = segments[segments.length - 1];
-  if (basename && IGNORED_ARTIFACT_BASENAME_RE.test(basename)) return true;
-  return false;
+  return isPptxSlidePartPath(normalized);
 }
 
 export function isPathInsideDirectory(filePath: string, directory: string): boolean {

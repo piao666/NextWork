@@ -492,4 +492,65 @@ describe('LibraryLocalStore', () => {
       expect(() => store.list({ cursor })).toThrow(expect.objectContaining({ code: LibraryErrorCode.InvalidCursor }));
     }
   });
+
+  // ── getSessionArtifactFiles（会话产物恢复，2026-11-25 ae60e4c8 治本配套） ──
+  test('returns all registered artifacts of a session ordered by last related time desc', () => {
+    insertSession('session-1', 'Task', 100);
+    insertSession('session-2', 'Other task', 100);
+
+    const upsert = (path: string, type: typeof LibraryArtifactType.Document, relatedAt: number) => {
+      const file = {
+        pathKey: path,
+        filePath: path,
+        fileName: path.split('/').pop()!,
+        extension: '.x',
+        artifactType: type,
+        category: LibraryCategory.Document,
+        sizeBytes: 1,
+        fileMtimeMs: relatedAt,
+        availability: LibraryAvailability.Available,
+        origin: LibraryOrigin.Conversation,
+        verifiedAt: relatedAt,
+      };
+      const item = store.upsertFile(file, {
+        sessionId: 'session-1',
+        messageId: `message-${relatedAt}`,
+        sessionArtifactId: `artifact-media-${relatedAt}`,
+        filePath: path,
+        detectedType: type,
+        relationKind: LibraryRelationKind.Modified,
+        relatedAt,
+        origin: LibraryOrigin.Conversation,
+      });
+      if (!item) throw new Error('Expected upsert to commit.');
+    };
+
+    upsert('/workspace/first.pdf', LibraryArtifactType.Document, 100);
+    upsert('/workspace/second.md', LibraryArtifactType.Markdown, 300);
+    upsert('/workspace/third.png', LibraryArtifactType.Image, 200);
+    // 另一个会话的产物：不该出现在 session-1 的恢复结果里。
+    db.prepare('INSERT INTO library_artifact_sessions SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?')
+      .run(
+        db.prepare('SELECT id FROM library_local_artifacts WHERE path_key = ?').get('/workspace/first.pdf').id,
+        'session-2', LibraryRelationKind.Referenced, 50, 50, null, null, 50, 50,
+      );
+
+    const data = store.getSessionArtifactFiles('session-1');
+    expect(data.sessionId).toBe('session-1');
+    expect(data.files.map(file => file.fileName)).toEqual(['second.md', 'third.png', 'first.pdf']);
+    expect(data.files[0]).toMatchObject({
+      filePath: '/workspace/second.md',
+      artifactType: LibraryArtifactType.Markdown,
+      availability: LibraryAvailability.Available,
+      lastMessageId: 'message-300',
+      sessionArtifactId: 'artifact-media-300',
+      lastRelatedAt: 300,
+    });
+  });
+
+  test('returns an empty artifact list for a session without relations and rejects invalid session ids', () => {
+    insertSession('session-1', 'Task', 100);
+    expect(store.getSessionArtifactFiles('session-1').files).toEqual([]);
+    expect(() => store.getSessionArtifactFiles('')).toThrow();
+  });
 });

@@ -61,6 +61,16 @@ CREATE INDEX IF NOT EXISTS idx_skill_usage_key
 -- 因此它**刻意可空、无默认值**，与 `skill_usage.session_count` 同一套 additive 策略：
 -- 老库靠 `CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS` 现补列，补出来是 NULL；
 -- 读侧用 `COALESCE(use_count, 1)` 兜底（行存在即说明至少调用过一次）。
+--
+-- 2026-11-17 技能自进化（S1）：新增四列承载 applied 判定结果。
+-- `applied_status` 三态：NULL=pending（未判定）→ 'confirmed' / 'read-only'，单向翻转。
+-- `evidence` 存判定 JSON（模型给出的理由与引用样本）。
+-- `root_session_id` 是根会话归因（沿 spawnedBy 回溯）；拿不到 lineage 时 NULL，不阻塞判定。
+-- `session_key` 是**带层级结构**的会话 key（`agent:main:subagent:...`）。`session_id`
+-- 列保持现有语义（sessionId 优先、sessionKey 兜底），因为改它会丢掉只有 sessionId 的
+-- 路径、现有 usage 追踪直接退化；主/子会话判定需要 `session_key`，所以单独存一列。
+-- 四列**刻意可空、无默认值**，与 use_count 同一套 additive 策略（老库现补列后为 NULL，
+-- 读侧一律 IS NULL 守卫，不会被误当成已判定）。
 CREATE TABLE IF NOT EXISTS skill_usage_sessions (
   skill_file TEXT NOT NULL,
   session_id TEXT NOT NULL,
@@ -68,6 +78,10 @@ CREATE TABLE IF NOT EXISTS skill_usage_sessions (
   last_used_at_ms INTEGER NOT NULL,
   agent_id TEXT,
   use_count INTEGER,
+  applied_status TEXT,
+  evidence TEXT,
+  root_session_id TEXT,
+  session_key TEXT,
   PRIMARY KEY (skill_file, session_id)
 ) STRICT;
 
@@ -119,6 +133,29 @@ CREATE TABLE IF NOT EXISTS skill_workshop_proposal_rollbacks (
   support_files_json TEXT,
   FOREIGN KEY (proposal_id) REFERENCES skill_workshop_proposals(proposal_id) ON DELETE CASCADE
 ) STRICT;
+
+-- 2026-11-17 技能自进化（S4）：多级链式版本回退链。
+-- 老表 `skill_workshop_proposal_rollbacks` 主键是 `proposal_id`（一条提案一行快照），
+-- 表达不了「V4→V3→V2→V1」这种按时间排列的多级链条。本表是**新增**的独立链条表：
+--   · 主键 `(target_skill_file, sequence)` —— 同一技能的多代快照按 sequence 递增；
+--   · `applied_at` 冗余存储 —— 回退的 30 天窗口按「应用时刻」判（老表的 written_at
+--     是快照写入时刻，pending 期可达数天，两者差很多）；
+--   · `rolled_back_at` —— 该代被回退的时刻，NULL = 当前活跃版本。
+-- 老表保留不动（应用/回退的现有逻辑继续读写它），新表只承载「多级链」。
+CREATE TABLE IF NOT EXISTS skill_workshop_rollback_chain (
+  target_skill_file TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  proposal_id TEXT NOT NULL,
+  previous_content TEXT,
+  written_at TEXT NOT NULL,
+  rolled_back_at TEXT,
+  applied_at TEXT,
+  PRIMARY KEY (target_skill_file, sequence),
+  FOREIGN KEY (proposal_id) REFERENCES skill_workshop_proposals(proposal_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_skill_workshop_rollback_chain_applied
+  ON skill_workshop_rollback_chain(target_skill_file, applied_at);
 
 CREATE TABLE IF NOT EXISTS skill_workshop_proposal_events (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

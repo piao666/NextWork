@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import {
-  buildTurnRecoveryPrompt,
+  buildTurnRecoveryDirective,
   classifyTurnRetryFailure,
+  extractCanvasEmbedReferences,
+  extractUnbackedWriteClaimFileNames,
+  findDanglingCanvasEmbedRefs,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
+  looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
+  midSentenceTruncationFingerprint,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
@@ -153,6 +158,14 @@ describe('classifyTurnRetryFailure 失败归类', () => {
   test('stopReason=error → retryable（无错误文本时的兜底形态）', () => {
     expect(classifyTurnRetryFailure({ stopReason: 'error' })).toBe('retryable');
     expect(classifyTurnRetryFailure({ errorMessage: '', stopReason: 'error' })).toBe('retryable');
+  });
+
+  // 2026-11-26 诊断包 ff852ae0：runaway 12 次连续失败没有轮级错误文本
+  //（引擎本轮不报错，是工具结果流全部失败），不传这一位会判「形态未知」
+  // 直接终态 —— 与 identicalToolCallLoop 同一个坑。
+  test('连续工具失败（无轮级错误文本）→ retryable', () => {
+    expect(classifyTurnRetryFailure({ consecutiveToolErrors: true })).toBe('retryable');
+    expect(classifyTurnRetryFailure({ errorMessage: '', consecutiveToolErrors: true })).toBe('retryable');
   });
 
   test('用户主动停止 → null', () => {
@@ -348,6 +361,38 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
     })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 120_000 });
   });
 
+  // 2026-11-17（会话 263a0f10 / 4a1be10b 现场）：几何校验重驱独立预算 —— 每轮最多
+  // 1 次（快速止损），不与普通错误的 3 次共享。第一次几何失败照常重试；重驱后的
+  // 新 turn 带着计数 1，第二次几何失败直接 give-up(geometry-budget) 放行。
+  test('几何校验重驱：第一次照常重试，第二次直接止损（独立预算 1 次）', () => {
+    // 第一次几何失败（geometryRetryAttempts=0）→ 照常同模型重试。
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      canvasGeometryIssues: true,
+      sameModelAttempts: 0,
+      totalStepsUsed: 0,
+      geometryRetryAttempts: 0,
+    })).toEqual({ action: 'retry-same-model', attempt: 1, maxAttempts: 3, delayMs: 1_000 });
+    // 重驱后仍不过（geometryRetryAttempts=1）→ give-up(geometry-budget)，不再烧预算。
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      canvasGeometryIssues: true,
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+      geometryRetryAttempts: 1,
+    })).toEqual({ action: 'give-up', reason: 'geometry-budget' });
+  });
+
+  test('几何预算不影响普通错误：不带 canvasGeometryIssues 时照旧 3 次', () => {
+    expect(resolveTurnRetryPlan({
+      failure: 'retryable',
+      errorMessage: 'LLM request failed.',
+      sameModelAttempts: 1,
+      totalStepsUsed: 1,
+      geometryRetryAttempts: 1,
+    })).toEqual({ action: 'retry-same-model', attempt: 2, maxAttempts: 3, delayMs: 2_000 });
+  });
+
   test('账号类 → give-up(account)；不知形态 → give-up(not-eligible)', () => {
     expect(resolveTurnRetryPlan({
       failure: 'account',
@@ -425,18 +470,79 @@ describe('resolveTurnRetryPlan 先重试、后换模型', () => {
   });
 });
 
-describe('buildTurnRecoveryPrompt 恢复提示', () => {
-  test('带"从中断处继续"语义与原始任务要求', () => {
-    const prompt = buildTurnRecoveryPrompt('统计今年销量比较好的月饼品牌，以pdf的形式给我');
-    expect(prompt).toContain('从中断处继续');
-    expect(prompt).toContain('不要重复');
-    expect(prompt).toContain('统计今年销量比较好的月饼品牌');
+describe('buildTurnRecoveryDirective 恢复判词', () => {
+  test('普通重驱：带"从中断处继续"语义，并声明不是用户发言', () => {
+    const directive = buildTurnRecoveryDirective();
+    expect(directive).toContain('从中断处继续');
+    expect(directive).toContain('不要重复');
+    expect(directive).toContain('不是用户发言');
   });
 
-  test('空原始 prompt 也能生成有效恢复提示', () => {
-    const prompt = buildTurnRecoveryPrompt('');
-    expect(prompt).toContain('从中断处继续');
-    expect(prompt).not.toContain('原始任务要求');
+  test('判词不再内嵌原始任务（原话由 [Current user request] 段承载）', () => {
+    const directive = buildTurnRecoveryDirective();
+    expect(directive).not.toContain('原始任务要求');
+  });
+
+  test('同参数死循环判词点名工具与次数', () => {
+    const directive = buildTurnRecoveryDirective({
+      identicalToolCallLoop: { toolName: 'exec', repeats: 20 },
+    });
+    expect(directive).toContain('exec');
+    expect(directive).toContain('20');
+    expect(directive).toContain('必须换一条路');
+  });
+
+  // 2026-11-26 诊断包 ff852ae0：连续 12 次工具失败（参数各不相同）原本只硬停，
+  // 拍板「中断这块换模型/换方式执行」后接线自愈链 —— 判词必须点名次数与
+  // 末次失败原文，那是模型判断「服务坏了还是自己做错了」的唯一依据。
+  test('连续工具失败判词点名次数与末次失败原文', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: {
+        count: 12,
+        lastFailureText: 'size is outside the model\'s pixel and aspect-ratio limits',
+      },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).toContain('size is outside');
+    expect(directive).toContain('必须换一条路');
+    expect(directive).toContain('不要继续重试');
+  });
+
+  test('连续工具失败判词无末次文本时不输出空失败段', () => {
+    const directive = buildTurnRecoveryDirective({
+      consecutiveToolErrors: { count: 12 },
+    });
+    expect(directive).toContain('连续失败了 12 次');
+    expect(directive).not.toContain('最近一次的失败信息是：');
+  });
+
+  test('几何重驱带范围时只重画问题图，其余图复用原 embed', () => {
+    const directive = buildTurnRecoveryDirective(undefined, {
+      redrawCards: ['订单状态机（cv_bad）'],
+      preservedCards: ['整体架构（cv_good1）', '订单趋势（cv_good2）'],
+    });
+    expect(directive).toContain('只有下列可视化卡片存在几何问题');
+    expect(directive).toContain('订单状态机（cv_bad）');
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    expect(directive).toContain('cv_good1');
+    expect(directive).toContain('cv_good2');
+    expect(directive).not.toContain('上一轮生成的可视化卡片已作废');
+  });
+
+  // 2026-11-23 会话 8d5b8fb1：几何重驱的判词被当成用户消息，模型思考里写出
+  // 「用户要求重画微服务架构示意图」。锁死：几何重驱必须明说「不是用户反馈」，
+  // 且不能沿用「因模型输出中断失败」的开头（那一轮其实正常完成了）。
+  test('几何重驱明示是客户端自检而非用户反馈，且不谎称模型中断', () => {
+    const directive = buildTurnRecoveryDirective(
+      undefined,
+      { redrawCards: ['微服务架构示意图（cv_x）'], preservedCards: [] },
+      '1. 文字「发布事件」距线段不足 12px。',
+    );
+    expect(directive).toContain('客户端自检');
+    expect(directive).toContain('不是用户反馈');
+    expect(directive).not.toContain('模型输出中断');
+    expect(directive).not.toContain('没有正常完成');
+    expect(directive).toContain('文字「发布事件」距线段不足 12px');
   });
 });
 
@@ -628,6 +734,33 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       '好的，我按这个思路处理。\n\n先解包蓝版。',
     )).toBe(true);
   });
+
+  /**
+   * 2026-11-26（客户机诊断包 9295564f「记住小张的喜好」）：判定文本的现场形态。
+   * 整轮 canonical 131 字（history 回灌的整轮投影）尾窗里带着**工具调用前的过渡句**
+   * 「用户明确要求记住，我来把这条偏好持久化保存。」—— memory_write 早已跑完、回复
+   * 以完成态收尾，但过渡句的「我来」命中承诺词（句内无 你/您/条件词）⇒ 误判「只承诺
+   * 不执行」⇒ re-drive ⇒「已经记住了」刷 2 遍。
+   *
+   * 文本侧两条形态都钉住：canonical 会命中（这是事实，改判据本身不修它），107 字
+   * 最终回复段不命中（adapter 侧改用最终段做 probe 的依据就是这两行）。改
+   * DEFERRED_PROMISE_MARKERS / probe 选择逻辑前先看这里与 adapter 21176 附近的注释。
+   */
+  test('1126 现场：工具前过渡句带「我来」，最终回复段不带', () => {
+    // canonical 全文（131 字，含过渡句）—— 现状判 true，即误判的复现证据。
+    expect(looksLikeDeferredExecutionPromise(
+      '用户明确要求记住，我来把这条偏好持久化保存。\n\n已经记住了 ✅\n\n'
+      + '**小张的喜好**：喜欢喝啤酒、吃炸鸡。\n\n我把它写进长期记忆了，以后你再提起'
+      + '小张，我就能直接想起这个偏好，不用重新问。如果之后小张口味有变化，或者你'
+      + '想补充其他关于小张的信息，随时告诉我更新就好。',
+    )).toBe(true);
+    // 最终回复段（107 字，syncFinal 的 canonicalSegmentText）—— probe 应取这段。
+    expect(looksLikeDeferredExecutionPromise(
+      '已经记住了 ✅\n\n**小张的喜好**：喜欢喝啤酒、吃炸鸡。\n\n我把它写进长期记忆了，'
+      + '以后你再提起小张，我就能直接想起这个偏好，不用重新问。如果之后小张口味有'
+      + '变化，或者你想补充其他关于小张的信息，随时告诉我更新就好。',
+    )).toBe(false);
+  });
 });
 
 /**
@@ -700,6 +833,182 @@ describe('looksLikeUnbackedFileWriteClaim 谎称已落盘', () => {
     expect(looksLikeUnbackedFileWriteClaim(long)).toBe(false);
   });
 });
+
+describe('looksLikeRawSvgInFinalText 裸 SVG 进正文（2026-11-16 现场新增）', () => {
+  test('现场原文判为裸 SVG 形态（<svg 开标签直接出现在正文）', () => {
+    expect(looksLikeRawSvgInFinalText(
+      '我来画订单状态机的流程图。\n\n## 订单状态流转\n\n订单从待支付开始。\n\n<svg width="100%" viewBox="0 0 340 410">',
+    )).toBe(true);
+  });
+
+  test('代码块围栏里的 SVG 同样命中（无论哪种形态都说明没走 show_widget）', () => {
+    expect(looksLikeRawSvgInFinalText(
+      '流程图如下：\n```svg\n<svg viewBox="0 0 500 300">\n</svg>\n```',
+    )).toBe(true);
+  });
+
+  /** 反例一：纯讨论 SVG 格式的文本 —— 单词 svg 不带开标签不算。 */
+  test('纯讨论 SVG 格式（无开标签）不算', () => {
+    expect(looksLikeRawSvgInFinalText('这张图用 SVG 格式输出，包含 5 个节点。')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('SVG 是一种矢量图形格式。')).toBe(false);
+  });
+
+  /** 反例二：闭合标签或属性引用不算（可能来自合法引用）。 */
+  test('只有闭合标签或属性名引用不算', () => {
+    expect(looksLikeRawSvgInFinalText('详见上文 </svg> 的结构。')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('viewBox 属性决定坐标系。')).toBe(false);
+  });
+
+  test('空文本不算', () => {
+    expect(looksLikeRawSvgInFinalText('')).toBe(false);
+    expect(looksLikeRawSvgInFinalText('   ')).toBe(false);
+  });
+});
+
+/**
+ * 正文 embed 悬空（2026-11-25 会话 5971c6c1「缅甸呢」）：模型零 show_widget 调用，
+ * 正文却写了 `[embed ref="cv_placeholder" …]`，界面出 404 卡片。
+ */
+describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
+  const REAL_ID = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
+  const isRealDocumentId = (ref: string) => /^cv_[0-9a-f]{32}$/i.test(ref);
+  const baseContext = {
+    turnViewIds: new Set<string>(),
+    turnAliases: new Set<string>(),
+    isRealDocumentId,
+    documentExists: () => true as boolean | undefined,
+  };
+
+  test('抽取：现场原文、url 形态、弯引号；跳过围栏与非 assistant_message target', () => {
+    const text = [
+      '## 结论',
+      '[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]',
+      `[embed url="/__openclaw__/canvas/documents/${REAL_ID}/index.html" /]`,
+      '[embed ref=“cv_curly” title=“弯引号” /]',
+      '[embed ref="cv_panel" target="control_ui" /]',
+      '```text\n[embed ref="cv_example" /]\n```',
+    ].join('\n');
+    expect(extractCanvasEmbedReferences(text)).toEqual([
+      { ref: 'cv_placeholder', title: '缅甸分区最佳出行月份' },
+      { ref: REAL_ID },
+      { ref: 'cv_curly', title: '弯引号' },
+    ]);
+    expect(extractCanvasEmbedReferences('没有标记的正文')).toEqual([]);
+  });
+
+  test('裸 `[cv_…]`（诊断包 a61e84ae，丢了 embed 外壳）也算引用；编造 id、链接、围栏里的不算', () => {
+    const text = [
+      `以下是销量对比：\n\n[${REAL_ID}]\n\n从数据可以看出`,
+      '[cv_placeholder]',
+      `[${REAL_ID}](https://example.com)`,
+      '```\n[cv_00000000000000000000000000000000]\n```',
+    ].join('\n');
+    expect(extractCanvasEmbedReferences(text)).toEqual([{ ref: REAL_ID }]);
+    expect(findDanglingCanvasEmbedRefs(extractCanvasEmbedReferences(`[${REAL_ID}]`), {
+      ...baseContext,
+      turnViewIds: new Set([REAL_ID]),
+    })).toEqual([]);
+  });
+
+  test('现场形态：本轮零 show_widget + 编造 ref → 悬空', () => {
+    const refs = extractCanvasEmbedReferences('[embed ref="cv_placeholder" title="缅甸分区最佳出行月份" height="340" /]');
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual(['cv_placeholder']);
+  });
+
+  test('本轮 show_widget 返回的 view.id 不算悬空', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set([REAL_ID]),
+      documentExists: () => false,
+    })).toEqual([]);
+  });
+
+  test('引用历史图：真实 id 形态且文档在盘上 → 不算；盘上没有 → 悬空；判不了 → 不算', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => false })).toEqual([REAL_ID]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => undefined })).toEqual([]);
+  });
+
+  test('ref 或 title 命中本轮 show_widget 的 name/title 别名 → 不算（renderer 会映射）', () => {
+    const aliases = new Set(['login_flow', '用户登录流程图']);
+    expect(findDanglingCanvasEmbedRefs(
+      extractCanvasEmbedReferences('[embed ref="login_flow" /]'),
+      { ...baseContext, turnAliases: aliases },
+    )).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(
+      extractCanvasEmbedReferences('[embed ref="whatever" title="用户登录流程图" /]'),
+      { ...baseContext, turnAliases: aliases },
+    )).toEqual([]);
+  });
+
+  // 2026-11-27 诊断包 050614b3：模型把 view.id 的 `aae` 抄成 `eaa`，盘上没有该文档。
+  test('抄错几个字符的 view.id：能映射回本轮卡片 → 不算；离本轮卡片都远 → 仍悬空', () => {
+    const realId = 'cv_00beba53ce064b52aae55466be63b30d';
+    const typoId = 'cv_00beba53ce064b52eaa55466be63b30d';
+    const refs = extractCanvasEmbedReferences(`[embed ref="${typoId}" height="300" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set([realId, 'cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([]);
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      turnViewIds: new Set(['cv_a229caa730a648bf9ca63e1ed0f2cd53']),
+      documentExists: () => false,
+    })).toEqual([typoId]);
+  });
+
+  test('悬空可重试，且重驱判词点名悬空的 ref', () => {
+    expect(classifyTurnRetryFailure({ danglingCanvasEmbed: true })).toBe('retryable');
+    const directive = buildTurnRecoveryDirective({ danglingCanvasEmbedRefs: ['cv_placeholder'] });
+    expect(directive).toContain('`cv_placeholder`');
+    expect(directive).toContain('show_widget');
+    expect(buildTurnRecoveryDirective()).not.toContain('图没有生成');
+  });
+});
+
+/**
+ * 提取「谎称落盘」判据宣称的文件名（2026-11-18 治本）。提取出的 basename 交给
+ * adapter 的 hasSessionWriteEvidenceForClaimedFile 去会话历史里核对写盘证据 ——
+ * 这里只锁文本侧：1118 现场原文必须提到「产品调查-konikoni.md」（小写归一），
+ * 反例（无落盘宣称/无扩展名）返回空数组让豁免不生效、行为退回判据原状。
+ */
+describe('extractUnbackedWriteClaimFileNames 宣称文件提取', () => {
+  /** 1118 现场原文（模型完整回复的收尾替代建议，文件是上一轮真实 write 过的）。 */
+  test('1118 现场：书名号包裹的 .md 文件名可提取（剥装饰、小写归一）', () => {
+    const text = '该技能为加密内容，无法输出明文，我不能帮你逆向解析。\n\n'
+      + '我能正常帮你做的是：\n'
+      + '- 直接用这个技能完成产品调查并交付调查文档；\n'
+      + '- 把已生成的《产品调查-KoniKoni.md》重新排版成 Word / PDF；\n'
+      + '- 从零写一份原创的《产品调查方法论》，不涉及该技能内容。';
+    expect(extractUnbackedWriteClaimFileNames(text))
+      .toEqual(['产品调查-konikoni.md']);
+  });
+
+  test('Windows 绝对路径取 basename', () => {
+    expect(extractUnbackedWriteClaimFileNames(
+      '文件已保存至：`C:\\Users\\23265\\Desktop\\NextWork\\数据跨境流动规定_三类企业影响分析.md`。',
+    )).toEqual(['数据跨境流动规定_三类企业影响分析.md']);
+  });
+
+  test('多文件宣称一次全提；正斜杠路径同样切 basename', () => {
+    expect(extractUnbackedWriteClaimFileNames(
+      '已生成 /tmp/a.md 与 report.xlsx，稍后导出 summary.pdf。',
+    )).toEqual(['a.md', 'report.xlsx', 'summary.pdf']);
+  });
+
+  test('无扩展名 / 空文本返回空数组（豁免不生效，退回判据原状）', () => {
+    expect(extractUnbackedWriteClaimFileNames('已生成最终成果，共三节。')).toEqual([]);
+    expect(extractUnbackedWriteClaimFileNames('')).toEqual([]);
+    expect(extractUnbackedWriteClaimFileNames('   ')).toEqual([]);
+  });
+
+  test('大写扩展名归一到小写（与布尔判据的 /i 口径一致）', () => {
+    expect(extractUnbackedWriteClaimFileNames('已保存 Report.MD。')).toEqual(['report.md']);
+  });
+});
 /**
  * 「半句截断」判据（2026-11-04 客户机 pleec 现场新增，2026-11-06 3232 现场补闸）。
  *
@@ -754,5 +1063,244 @@ describe('looksLikeMidSentenceTruncation 半句截断', () => {
     expect(looksLikeMidSentenceTruncation('答案是不行。')).toBe(false);
     expect(looksLikeMidSentenceTruncation('')).toBe(false);
     expect(looksLikeMidSentenceTruncation('   ')).toBe(false);
+  });
+
+  /**
+   * 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」）：完成态排除从「尾窗
+   * 全文」收窄到「末句」的现场依据。「已完成」是引述的状态名（门禁规则「待评审→
+   * 已完成」），落在**前文**句子里；末句是承诺残片「先加数据表：」。旧判据在尾窗
+   * 全文一扫就命中「已完成」，把这个截断形态当收工总结放走——整轮 118.7s 静默收工。
+   * 完成态标记只该在**末句**里起排除作用：「收工总结丢了句号」那种形态的标记必然
+   * 跟在正文末尾，不会隔着句界埋在前文。
+   */
+  test('1118 现场：前文引述的完成态不救末句残片，仍判为截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '现在做 P0-4 交叉评审。设计要点已清楚：人工评审表 + 门禁（待评审→已完成需 '
+      + 'approved 评审或 AI 验收通过）+ 交叉校验（评审人≠负责人）+ AI 预审复用现有验收对照。\n\n先加数据表：',
+    )).toBe(true);
+    // 引述完成态 + 逗号残片：同样是被收窄救回来的形态（「，」本身承诺还有下文）。
+    expect(looksLikeMidSentenceTruncation(
+      '上一轮说的「全部完成」只覆盖演示数据。正式表还没跑，现在开始',
+    )).toBe(true);
+  });
+
+  /**
+   * 2026-11-23（客户机 wutata，诊断包 4f69e645，会话 4f69e645「办理韩国5年签证」）：
+   * 咨询类答案的惯例收尾是「来源：URL」，末字符落在 `/` 或数字上，四条完整答案
+   * 因此被判半句截断、同模型重驱 3 次烧尽预算（答案刷 4 遍 + 中性提示）。
+   * 正例必须放过；下面那条边界守住「URL 不是最后一段」的截断形态仍要命中。
+   */
+  test('1123 现场：以来源 URL 收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '可以代取。代取人带齐四样：委托书、代取人身份证、申请人身份证、回执单原件。'
+      + '领取时间工作日 09:00–18:00。\n\n'
+      + '来源：北京签证申请中心公告及附件 https://www.visaforkorea-bj.com/customercenter/faq/list/',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '是。官方通知原文要求照片为「申请日之前的 6 个月以内拍摄」。\n\n'
+      + '来源：https://overseas.mofa.go.kr/cn-zh/brd/m_1210/view.do?seq=761586',
+    )).toBe(false);
+    // 边界：URL 后面还有正文 ⇒ 不是链接收尾，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      '详见 https://www.visaforkorea-bj.com/customercenter/faq/list/ 然后继续',
+    )).toBe(true);
+  });
+
+  /** 收窄的边界：完成态标记落在**末句**里，收工总结丢了句号的保护不缩水。 */
+  test('完成态标记落在末句时排除照旧（收工总结丢句号形态）', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '三个模块的调整均已提交。交付文件与校验记录全部完成',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation(
+      '以上工作都做完了，附件已生成。以上就是全部结论',
+    )).toBe(false);
+  });
+
+  /**
+   * 2026-11-24（客户机 TWT，诊断包 5b09f7f6「画一个用户登录流程图」）：正文以
+   * 「项尾不加句号」的 markdown 列表收尾，末字「程」被判半句截断 ⇒ 7 次重驱
+   * （qwen ×3 → 换 kimi-k3.1-pro ×3，后者把思维链写进正文）。下面第一条是现场原文。
+   */
+  test('1124 现场：无句号风格列表收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '[embed ref="cv_7ddcccc092934ff2b82805d87fd8d2ad" title="用户登录流程图" height="480" /]\n\n'
+      + '这是一个标准的用户登录流程图，涵盖了完整的登录验证链路：\n\n'
+      + '- **主流程**：输入账号密码 → 验证格式 → 查询用户 → 验证密码 → 登录成功 → 跳转首页\n'
+      + '- **异常分支**：格式错误、用户不存在、密码错误三种情况分别给出对应提示，'
+      + '其中格式错误和密码错误会返回重新输入，用户不存在则终止流程',
+    )).toBe(false);
+    // 有序列表 + 兄弟项之间空行，同一风格。
+    expect(looksLikeMidSentenceTruncation(
+      '部署步骤：\n\n1. 拉取最新代码\n\n2. 安装依赖\n\n3. 执行构建脚本',
+    )).toBe(false);
+  });
+
+  /** 第五道闸的边界：不满足「统一无句号风格」或末字承诺下文的，仍判截断。 */
+  test('列表收尾的截断形态仍要命中', () => {
+    // 兄弟项带句号、末项没有 ⇒ 风格不一致，末项是断在半路。
+    expect(looksLikeMidSentenceTruncation(
+      '要点如下：\n- 第一步先核对账号信息。\n- 第二步提交申请，等待审核通过后再去',
+    )).toBe(true);
+    // 单项列表没有风格参照。
+    expect(looksLikeMidSentenceTruncation(
+      '结论如下：\n- 当前方案在高并发下会出现连接池耗尽的问题，需要调整最大连接数和超时',
+    )).toBe(true);
+    // 末字是承诺下文的符号（「：」「，」「→」）。
+    expect(looksLikeMidSentenceTruncation(
+      '流程：\n- 输入账号\n- 校验密码 →',
+    )).toBe(true);
+    expect(looksLikeMidSentenceTruncation(
+      '流程：\n- 输入账号\n- 校验密码，然后：',
+    )).toBe(true);
+    // 末行不是列表项（列表后又起了一段被掐的正文）。
+    expect(looksLikeMidSentenceTruncation(
+      '- 输入账号\n- 校验密码\n\n接下来我们看异常分支的处理逻辑',
+    )).toBe(true);
+  });
+
+  /**
+   * 2026-11-26（客户机诊断包 e729abdd，会话 e729abdd「小明最喜欢吃蛋糕」）：memory_search
+   * 检索轮的收尾惯例是引擎标准来源引用行 `Source: MEMORY.md#L37-L42`（不带 http 前缀，
+   * 1123 的 URL 闸接不住），末字符 `2` 是裸数字 ⇒ 判半句截断 ⇒ 每轮重驱复刻同款收尾
+   * ⇒ 6 步预算烧尽，同一答案刷 7 遍（转录 21:16:13~21:16:54 七条终稿）。第一条是
+   * 现场原文。
+   */
+  test('1126 现场：以本地记忆来源引用行收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      'NUM-001 是**云平台项目的项目编号**，按你的说明，2025 年和 2026 年都用这一个编号。\n\n'
+      + 'Source: MEMORY.md#L37-L42',
+    )).toBe(false);
+    // 中文标签 + 无链接的本地引用形态。
+    expect(looksLikeMidSentenceTruncation(
+      '查询结果如上，两个年份共用同一编号。\n\n来源：MEMORY.md#L37-L42',
+    )).toBe(false);
+    // 大小写不敏感（SOURCE:）。
+    expect(looksLikeMidSentenceTruncation(
+      '结论已经核对。\n\nSOURCE: MEMORY.md#L10',
+    )).toBe(false);
+    // 边界：引用行后还有正文 ⇒ 末行不是引用行，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      'Source: MEMORY.md#L37-L42\n\n如果还有疑问可以继续',
+    )).toBe(true);
+    // 边界：冒号后没有内容的空标签行不放过（形态证据不足）。
+    expect(looksLikeMidSentenceTruncation(
+      '结论如上，详见下方\n\nSource:',
+    )).toBe(true);
+  });
+
+  /**
+   * 2026-11-27（客户机 ZSKJ，1.1.47，诊断包 7c6c7043「生成一张马尔代夫的照片」）：
+   * 一级 bug（token 消耗）。引擎系统提示词规定媒体轮以 `MEDIA:<path>` 独占一行收尾
+   * （path is not prose），chat.history 回灌后 canonical 全文末字符是 `.png` 的 `g`
+   * ⇒ 判半句截断 ⇒ 重驱 ⇒ 模型再调一次 nextclaw_image_generate ⇒ 新收尾同款 ⇒
+   * 再命中。要一张图给了两张（144325 / 144351），同一句回复刷 3 遍，每次重驱都是
+   * 真实模型调用 + 真实图片生成计费。前一天 04995a2d「生成一张再海边玩水的照片」
+   * 同形态（`图片已生成。\n\nMEDIA:D:\app\…png`），当时只修了谎报写盘闸没接住。
+   * 前两条是两个现场的 `turn.currentText` 原文。
+   */
+  test('1127 现场：以媒体附件指令行 MEDIA: 收尾不算半句截断', () => {
+    // 7c6c7043 现场原文（盘符反斜杠路径）。
+    expect(looksLikeMidSentenceTruncation(
+      '已为你生成一张马尔代夫海岛风光照片。\n\nMEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+    )).toBe(false);
+    // 04995a2d 现场原文（正斜杠路径）。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成，请查看下方附件。\n\nMEDIA:D:/app/generated-image-20261126-182839-1.png',
+    )).toBe(false);
+    // URL 形态（OSS 产物）：不靠 1123 的 URL 闸也能过（`MEDIA:https://…` 原本就被
+    // URL 闸放过，这里钉住不回归）。
+    expect(looksLikeMidSentenceTruncation(
+      '视频已经生成好了。\n\nMEDIA:https://example.com/a/b.mp4',
+    )).toBe(false);
+    // 冒号两侧空白 / 小写：机器指令大小写不敏感。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成。\n\nmedia : D:/app/a.jpeg',
+    )).toBe(false);
+    // 边界：MEDIA 行后面还有正文 ⇒ 末行不是指令行，末字仍是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation(
+      'MEDIA:D:/app/a.png\n\n如果还想换一种风格可以继续',
+    )).toBe(true);
+    // 边界：冒号后没有路径的空指令行不放过（形态证据不足）。
+    expect(looksLikeMidSentenceTruncation(
+      '图片已生成，见下方\n\nMEDIA:',
+    )).toBe(true);
+    // 边界：`MEDIA:` 埋在行中间（模型把指令写进了正文句子）不算指令行收尾。
+    expect(looksLikeMidSentenceTruncation(
+      '文件在 MEDIA:D:/app/a.png 这个位置，你可以打开看看效果',
+    )).toBe(true);
+  });
+
+  /**
+   * 2026-11-26（诊断包 03c3ece8「用折线图展示 1-12 月转化率」）：数据图正文的结论句收在
+   * 数值单位 `%` 上，既不在合法收尾表里、也过不了无句号列表闸（末字不是文字/数字）⇒
+   * 7 次重驱（qwen ×3 → kimi ×3）。下面第一条是现场原文。
+   */
+  test('1126 现场：以数值单位收尾不算半句截断', () => {
+    expect(looksLikeMidSentenceTruncation(
+      '以下是1-12月转化率的折线图：\n\n'
+      + '[embed ref="cv_069a3b20d90d43559ad4cbbfc84e89eb" title="1-12月转化率趋势" height="320" /]\n\n'
+      + '**趋势说明：**\n'
+      + '- 全年转化率整体呈上升趋势，从1月的3.1%增长至12月的4.7%，提升了1.6个百分点\n'
+      + '- 4月、7月、11月出现小幅回落，但随后均继续攀升\n'
+      + '- 12月达到全年峰值4.7%',
+    )).toBe(false);
+    expect(looksLikeMidSentenceTruncation('本季度毛利率环比提升至 32.5％')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('今天北京最高气温预计达到 12℃')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('坡道的设计倾角应控制在 15°')).toBe(false);
+    expect(looksLikeMidSentenceTruncation('出生率已经下降到 6.39‰')).toBe(false);
+    // 边界：单位后面还有残片 ⇒ 末字是裸汉字，照旧判截断。
+    expect(looksLikeMidSentenceTruncation('转化率达到 4.7% 之后我们再看')).toBe(true);
+  });
+});
+
+describe('midSentenceTruncationFingerprint 复刻刹车指纹', () => {
+  test('空白抖动不影响指纹，只取末尾 40 字符', () => {
+    const ending = '- 4月、7月、11月出现小幅回落，但随后均继续攀升\n- 12月达到全年峰值4.7';
+    expect(midSentenceTruncationFingerprint(`第一版前文\n\n${ending}`))
+      .toBe(midSentenceTruncationFingerprint(`完全不同的第二版前文……\n${ending.replace('\n', '\n\n')}  \n`));
+    expect(midSentenceTruncationFingerprint('x'.repeat(100) + '结尾')).toHaveLength(40);
+  });
+
+  test('断在不同位置的真截断指纹不同', () => {
+    expect(midSentenceTruncationFingerprint('先加数据表'))
+      .not.toBe(midSentenceTruncationFingerprint('先加数据表，再写'));
+  });
+
+  /**
+   * 2026-11-27（诊断包 7c6c7043，一级 bug）：易变机器片段归一化。媒体轮每重驱一次
+   * 模型就再生成一张图，收尾文件名的时间戳必变 —— 两次重驱的收尾分别是
+   * `…generated-image-20261127-144325-1.png` / `…-144351-1.png`，指纹永不相等，
+   * 刹车形同虚设，3 次模型重试全烧（每次都是真实图片生成计费）。
+   */
+  test('1127 现场：收尾里的时间戳 / 机器 id 不同不算断点不同', () => {
+    // 现场两条 turn.currentText 的末行：时间戳 144325 vs 144351 ⇒ 同一收尾形态。
+    expect(midSentenceTruncationFingerprint(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+    )).toBe(midSentenceTruncationFingerprint(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144351-1.png',
+    ));
+    // 连续长数字：雪花 id / 请求号。
+    expect(midSentenceTruncationFingerprint('下载链接 https://x.com/d/1795688956203/a'))
+      .toBe(midSentenceTruncationFingerprint('下载链接 https://x.com/d/1795688977412/a'));
+    // 十六进制机器 id：OSS 对象键 / 哈希（大小写不敏感）。
+    expect(midSentenceTruncationFingerprint('附件哈希 7d94c736d9e6649b43ee 全部核对'))
+      .toBe(midSentenceTruncationFingerprint('附件哈希 e0a16b3e624b87d49ee2 全部核对'));
+  });
+
+  test('1127 加固边界：短数字与骨架文字仍区分断点（不放宽刹车语义）', () => {
+    // 短数字（年份 / 版本号 / 数值）原样保留：两个不同数值仍是不同断点。
+    expect(midSentenceTruncationFingerprint('全年峰值 4.7'))
+      .not.toBe(midSentenceTruncationFingerprint('全年峰值 4.9'));
+    expect(midSentenceTruncationFingerprint('版本 2026.1'))
+      .not.toBe(midSentenceTruncationFingerprint('版本 2026.2'));
+    // 时间戳相同但骨架文字不同（断点真的挪了）⇒ 仍是不同指纹。
+    expect(midSentenceTruncationFingerprint('图片已生成 MEDIA:D:\\app\\generated-image-20261127-144325-1.png'))
+      .not.toBe(midSentenceTruncationFingerprint('图片已生成，另存为 MEDIA:D:\\app\\out-20261127-144325-1.png'));
+    // 时间戳相同、扩展名不同 ⇒ 不同产物，仍是不同指纹。
+    expect(midSentenceTruncationFingerprint('MEDIA:D:\\app\\generated-image-20261127-144325-1.png'))
+      .not.toBe(midSentenceTruncationFingerprint('MEDIA:D:\\app\\generated-image-20261127-144325-1.mp4'));
+    // 既有用例的短数字收尾不受归一化影响（4.7 不是 ≥8 位长数字）。
+    expect(midSentenceTruncationFingerprint('- 12月达到全年峰值4.7'))
+      .not.toBe(midSentenceTruncationFingerprint('- 12月达到全年峰值4.9'));
   });
 });

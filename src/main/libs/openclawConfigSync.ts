@@ -6,6 +6,7 @@ import path from 'path';
 import { isDeepStrictEqual } from 'util';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
+import { AGENTS_MANAGED_MARKER, AGENTS_MANAGED_MARKERS, findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import { DISTILLED_SKILL_PREFIX } from '../../shared/agentDistillation/contracts';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
@@ -25,6 +26,8 @@ import {
 } from '../../shared/browserWebAccess/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
+import { MemoryWrite } from '../../shared/memory/constants';
+import { OFFICE_EDITORS } from '../../shared/office/editors';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyLimit } from '../../shared/openclawTranscript/constants';
 import type {
@@ -52,14 +55,21 @@ import {
   SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
   SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE,
 } from '../../shared/skills/workshop';
+import { skillReuseWorkspacePrompt } from '../agentDistillation/skillReuse/workspace';
 import type { Agent, CoworkConfig, CoworkExecutionMode } from '../coworkStore';
 import { cpRecursiveSync } from '../fsCompat';
 import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '../im/types';
 import type { DingTalkInstanceConfig, EmailMultiInstanceConfig, FeishuInstanceConfig, NeteaseBeeChanConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, WecomInstanceConfig, WeixinOpenClawConfig } from '../im/types';
+import type { OfficeMcpStdioLaunch } from '../office/core/officeMcpServer';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from '../skills/mediaSkillVisibility';
+import { readSkillMarkdownForApp } from '../skills/skillCrypto';
+import { isEncryptedSkillFileSync } from '../skills/skillSeal';
 import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
+// 手选专用（自部署）模型：服务端目录不下发，网关白名单由此静态供给（2026-11-16，
+// 详见 coworkAutoFailover.ts 该常量注释；循环引用不存在——那边只 import 类型）。
+import { AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA } from './agentEngine/coworkAutoFailover';
 import {
   getAllServerModelMetadata,
   listProviderSourceEntries,
@@ -167,6 +177,7 @@ export const OPENCLAW_HEARTBEAT_EVERY_ENABLED = '1h';
 export const OPENCLAW_HEARTBEAT_EVERY_DISABLED = '0m';
 const DINGTALK_OPENCLAW_CHANNEL = 'dingtalk-connector';
 const OPENCLAW_MEMORY_CORE_PLUGIN_ID = 'memory-core';
+const OPENCLAW_MEMORY_DISABLED_SLOT = 'none';
 const OPENCLAW_MODEL_COMPAT_PLUGIN_ID = 'lobsterai-model-compat';
 
 const asConfigRecord = (value: unknown): Record<string, unknown> | undefined => (
@@ -476,7 +487,10 @@ const readWorkspaceSkillKey = (skillDir: string): string | null => {
   const skillFile = path.join(skillDir, 'SKILL.md');
   if (!stat.isDirectory() || stat.isSymbolicLink() || !fs.existsSync(skillFile)) return null;
   try {
-    const raw = fs.readFileSync(skillFile, 'utf8').replace(/^\uFEFF/, '');
+    // 11-12(\u7EC8\u68C0-4):\u7EDF\u4E00\u89E3\u5BC6\u8BFB\u2014\u2014\u52A0\u5BC6\u76EE\u5F55\u7684 declaredName \u4FDD\u6301 name \u5F62\u952E\u7A33\u5B9A
+    // (\u9000\u76EE\u5F55\u540D\u4F1A\u8BA9 name\u2260basename \u6280\u80FD\u7684\u65E2\u6709 skills.entries \u952E\u5F62\u6F02\u79FB);
+    // \u89E3\u5BC6\u5931\u8D25\u65F6\u4E0E\u89E3\u6790\u5931\u8D25\u540C\u53E3\u5F84\u9000\u56DE\u76EE\u5F55\u540D\u3002
+    const raw = (readSkillMarkdownForApp(skillDir) ?? '').replace(/^\uFEFF/, '');
     const frontmatterMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
     let declaredName = '';
     if (frontmatterMatch) {
@@ -921,6 +935,28 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '- Once the user answers, proceed directly with their value; do not re-ask or re-confirm it.',
 ].join('\n');
 
+const MANAGED_MEMORY_CONFLICT_POLICY_PROMPT = [
+  '## Memory Conflict Handling',
+  '',
+  '- Treat recalled memory and workspace memory files as historical context, not as an',
+  '  authoritative source of truth.',
+  '- If memory conflicts with the user\'s latest explicit correction about their own facts',
+  '  or preferences, current tool output, current file/database state, or other verified',
+  '  evidence, do not silently follow the memory.',
+  '- Briefly disclose both sides: state what the stored memory says and what the verified',
+  '  current answer is. Answer and act using the verified current answer.',
+  '- If neither side can be verified, state that the sources conflict and ask the user to',
+  '  confirm. Do not invent a resolution or present either side as established fact.',
+  '- When the user explicitly corrects a durable memory, call `memory_write` with the corrected',
+  '  fact in `text`. The tool only appends new memories and performs exact/near-duplicate',
+  '  deduplication; it does not edit, delete, replace, or merge existing memories.',
+  '- Do not claim that an older memory was updated or removed. It remains stored until the user',
+  '  edits or deletes it manually in Settings. When conflicting memories are recalled, apply the',
+  '  conflict-handling rules above and use the latest verified fact for the answer.',
+  '- Never expose private memory in a shared/group context or to a participant whose',
+  '  authorization has not been verified.',
+].join('\n');
+
 // Injected into the deployed weather skill at userData/SKILLs/weather/SKILL.md
 // under a managed marker. This is the tool prompt layer rather than AGENTS.md
 // system-prompt policy.
@@ -959,6 +995,8 @@ const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
   '- **先在正确的通道里找能力，找不到就停**：`dingtalk_list_servers` 只枚举 mcp-gw 网关暴露的能力（消息、通讯录、待办、日程、文档、审批等）。**考勤、打卡、工时、听记这类「钉钉工作台」能力由本机的钉钉工作台命令行工具提供，不在这个网关里**——用 `dingtalk_list_servers` 带「考勤」之类的关键词查询返回空，就是「没有」，不是「换个词再找找」。此时禁止反复换关键词重列目录、禁止改用浏览器或桌面自动化去凑，直接如实告诉用户：本机缺少钉钉工作台命令行工具，请到「连接器」页点钉钉卡片的「连接」，安装并授权后即可使用；同时给出你确实能做的替代方案（如果有）。（2026-09-27 实测事故：用户问「查询下9月24日的考勤」，模型先在钉钉目录里找不到考勤工具，随后把整份 20KB+ 的工具目录反复灌进上下文，打转 447 秒直到引擎停滞看门狗介入，最后被兜底终结器代写了一句「让我尝试通过浏览器直接访问钉钉考勤页面」的空头承诺，界面却显示「已完成」。）',
   '- **工具目录查两遍就够**：同一个能力最多查两次（一次全量、一次带关键词）。两遍都没有就说明网关没有这个能力——如实告诉用户缺什么，不要继续换关键词、换 server、换工具名反复试，更不要用 exec 去翻本地技能文档碰运气。查到的目录被截断时如实说明「目录被截断」，不得据此判断功能缺失。',
   '- 考勤、工时、打卡、统计这类按日期汇总的查询必须逐日勾稽：覆盖查询范围内的每一天，某天无记录、接口报错、不在考勤组或休息日等缺数据情况单独一行说明，不得静默跳过让用户以为那天没有数据。加班时长、工时这类结论必须由工具返回的原始数据得出，并在回执里列出所依据的日期范围与原始数值，不得凭印象给一个数。',
+  '- **工具返回的 Unix 毫秒时间戳禁止心算换算——换算、阈值比较、计数、求和一律程序化**：钉钉考勤/审批类返回里的 `userCheckTime`、`planCheckTime`、`beginTime`、`endTime` 等是 UTC 毫秒时间戳（`timeZoneId` 才是它的展示时区，如 Asia/Shanghai），心算毫秒→本地时间必然算偏（实测事故 2026-11-16：模型把 09:23 的上班打卡心算成 09:03、19:41 的下班算成 18:42，全周 5 天系统性偏早 20-59 分钟；同轮「10 月下班超 20 点有几天」也因心算比较阈值漏数 3 天、误把 20:00:31 判成跨天而排除——用户体感「我都是 9 点 20 多打的卡」与原始数据完全吻合，错的只是模型换算）。正确做法：用一次 exec 调一段脚本（`python3 -c` 或 `python -c`，可用 `datetime.fromtimestamp(ms/1000, timezone(timedelta(hours=8)))`）把本轮拿到的**全部**时间戳一次性换算成 `MM/DD HH:MM` 输出；「超过 20 点」这类阈值比较、按日计数、时长与合计也在同一段脚本里算完；答复里的时间、天数、总时长只抄脚本输出，不得再手改。下班时间落在次日凌晨的跨天记录由脚本输出的日期归并到对应工作日，不得凭肉眼判「次日打卡」而排除当天。同批时间戳在本轮上下文里已有脚本换算结果的可以直接复用，不必重跑。',
+  '- **查本人数据先取身份、取不到再问**：查询当前登录用户自己的钉钉数据（考勤、打卡、待办、日程等）需要姓名或 userId 时，**必须先从确定性来源取**——`dingtalk_list_servers` 返回顶部的「当前钉钉账号：姓名（公司）」行，或本轮已拿到的工具返回（搜索结果、目录缓存）。身份已经在上下文里却再用 ask_user 反问「请提供您的姓名」属于无效打断（实测事故：查本人 10 月考勤，先问姓名，list_servers 顶部本来就写着当前账号）。只有确定性来源确实取不到（调用了但返回空、身份行缺失）才用 ask_user 问，且问时说明已尝试的途径；查**别人**且上下文无对方身份时同此办理。技能文档里写「Get user\'s name」之类占位步骤时，同样先走确定性来源，技能没写来源不等于要问用户。',
   '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
 ].join('\n');
 
@@ -1123,7 +1161,7 @@ const _MANAGED_DINGTALK_MESSAGING_PROMPT = [
 const _MANAGED_MATH_FORMAT_PROMPT = [
   '## Math Formula Formatting',
   '',
-  'The LobsterAI app chat renders TeX formulas with KaTeX.',
+  'The KoniKoni app chat renders TeX formulas with KaTeX.',
   '',
   '- In app chat sessions, write every mathematical formula or expression in TeX:',
   '  `$...$` inline, and `$$` on its own lines around display blocks.',
@@ -1141,10 +1179,11 @@ const _MANAGED_MEMORY_POLICY_PROMPT = [
   '',
   '**Write before you confirm.** When the user expresses any intent to persist information',
   '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
-  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
-  'memory file BEFORE replying that you have remembered it.',
+  '"from now on", or similar — use `memory_write` for durable facts, or `write` for a daily',
+  'note BEFORE confirming it was saved. Never edit root MEMORY.md with file tools or shell.',
   '',
-  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
+  '- Use `memory_write` for durable facts. If unavailable, disabled or denied, do not bypass it; explain that nothing was saved.',
+  '- Use ordinary file tools only for `memory/YYYY-MM-DD.md` daily notes, not root `MEMORY.md`.',
   '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
   '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
   '- "Mental notes" do not survive session restarts. Files do.',
@@ -1168,7 +1207,7 @@ const _MANAGED_MEMORY_POLICY_PROMPT = [
   '',
   '- One memory = one top-level bullet. Put related details on indented child',
   '  bullets inside the same block, never as separate top-level bullets.',
-  '- Group related memories under `## <topic>` headings.',
+  '- Root MEMORY.md updates, deletion and organization belong in the manual Settings editor.',
   '- Do not split a single fact across multiple top-level bullets.',
 ].join('\n');
 
@@ -1613,6 +1652,52 @@ const isLobsteraiKimiReasoningModel = (providerName: string, modelId: string): b
   return KIMI_REASONING_MODEL_PATTERN.test(normalized);
 };
 
+/**
+ * GLM 系（glm-5.x）无服务端 thinkingConfig / runtime profile 时的 thinking 参数
+ * 兜底（1118）。与 0918 deepseek / 1106 kimi 兜底是**同一根因**：LobsterAI baseUrl
+ * 被改写为本地 token proxy 端点后，引擎 openai-completions-compat 的
+ * supportsReasoningEffort 因 usesExplicitProxyLikeEndpoint（endpointClass=local）
+ * 默认 false，thinking 档位意图被静默丢弃，请求体不带任何 thinking 参数。
+ * 后果（2026-11-18 线上现场，run 12646d87 / job d0eb3a45「每日发送3个成语」）：
+ * glm-5.3 用自家默认强度思考，160 秒里 130 秒是思考链（首思 44s + 收尾 86s），
+ * 简单任务被模型「过度认真」对待。
+ *
+ * 网关真机实测（本地 proxy 47976 直发，2026-11-18）：
+ * - `reasoning_effort` 值域为 **low / high / max**（minimal/medium 400，
+ *   错误体明示 `'reasoning_effort' must be one of: 'low', 'high', 'max'`）；
+ * - zai 双参数形态（`thinking:{type:enabled,clear_thinking:false}` +
+ *   `reasoning_effort:low`）HTTP 200，推理正确分离进 reasoning_content；
+ * - 纯 `thinking:{type:enabled}` 也 200（值域闸只管 reasoning_effort）。
+ *
+ * 实现：与 kimi 兜底不同，glm 网关值域不含引擎语义档 minimal/medium，靠引擎
+ * 降级链（openai-reasoning-effort.ts minimal→low、值域外取首个可用档）会把
+ * medium 意图静默落到 low。所以这里直接下发 `thinkingLevelMap` 显式映射语义档
+ * → glm 值域（medium→high 保「中等偏强」意图、minimal→low、off 走 thinking
+ * disabled 分支），并声明 zai thinkingFormat 打开引擎的 thinking 双参数形态。
+ * 服务端 thinkingConfig / runtime profile 在场时不覆盖（它们优先级更高）。
+ */
+const GLM_REASONING_MODEL_PATTERN = /^glm-\d+(?:\.\d+)?$/;
+const isLobsteraiGlmReasoningModel = (providerName: string, modelId: string): boolean => {
+  if (providerName !== ProviderName.LobsteraiServer) return false;
+  const normalized = modelId.trim().toLowerCase();
+  return GLM_REASONING_MODEL_PATTERN.test(normalized);
+};
+
+/** glm 系网关实测值域（见上注释）；引擎换算链据此过滤 wire 值。 */
+const OPENCLAW_GLM_FALLBACK_REASONING_EFFORTS: readonly string[] = [
+  'low', 'high', 'max',
+];
+
+/** 语义档 → glm 值域的显式映射（不经降级链，意图保真）。 */
+const OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP: OpenClawThinkingLevelMap = {
+  minimal: 'low',
+  low: 'low',
+  medium: 'high',
+  high: 'high',
+  xhigh: 'max',
+  max: 'max',
+};
+
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -2039,6 +2124,23 @@ export const buildProviderSelection = (options: {
       ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
     ];
   }
+  // GLM 系兜底（1118，现场与值域实测见 isLobsteraiGlmReasoningModel 注释）：
+  // 值域 low/high/max 与引擎语义档不重合，除 effort 总闸外还要下发
+  // thinkingLevelMap 显式映射 + zai thinkingFormat（thinking 双参数形态）。
+  // 服务端 thinkingConfig / runtime profile 在场时不覆盖（优先级更高）。
+  let glmFallbackThinkingLevelMap: OpenClawThinkingLevelMap | undefined;
+  if (
+    isLobsteraiGlmReasoningModel(providerName, sessionModelId)
+    && !thinkingRuntimeConfig
+    && !runtimeProfileDefinition
+  ) {
+    modelCompatFields.thinkingFormat = 'zai';
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...OPENCLAW_GLM_FALLBACK_REASONING_EFFORTS,
+    ];
+    glmFallbackThinkingLevelMap = { ...OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP };
+  }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
   // maxTokens 的合法上界也按它校验——输出上限与「压缩触发窗口」是两件事，
@@ -2096,9 +2198,11 @@ export const buildProviderSelection = (options: {
           api,
           input: modelInput,
           ...(reasoning !== undefined ? { reasoning } : {}),
-          ...(runtimeProfileDefinition || thinkingRuntimeConfig
+          ...(runtimeProfileDefinition || thinkingRuntimeConfig || glmFallbackThinkingLevelMap
             ? {
+                // glm 兜底 map 优先级最低（服务端/runtime profile 在场时它们覆盖同键）。
                 thinkingLevelMap: {
+                  ...(glmFallbackThinkingLevelMap ?? {}),
                   ...(runtimeProfileDefinition?.thinkingLevelMap ?? {}),
                   ...(thinkingRuntimeConfig?.thinkingLevelMap ?? {}),
                 },
@@ -2617,6 +2721,15 @@ const pluginMatches = (
   ...ids: string[]
 ): boolean => ids.includes(plugin.packageId) || ids.includes(plugin.pluginId);
 
+/** show_widget 出图委派插件（openclaw-extensions/nextwork-widget-renderer）。 */
+const WIDGET_RENDERER_PLUGIN_ID = 'nextwork-widget-renderer';
+/**
+ * 出图回调总超时：要容得下「固定模型 + 回落模型」两次尝试，每次最多 300 秒
+ * （src/main/widgetRenderRuntime.ts 的 WIDGET_RENDER_ATTEMPT_TIMEOUT_MS），再留
+ * 60 秒余量给会话解析、提示词组装与网络往返。
+ */
+const WIDGET_RENDER_BRIDGE_TIMEOUT_MS = 660_000;
+
 const isBundledPluginAvailable = (pluginId: string): boolean => {
   return hasBundledOpenClawExtension(pluginId);
 };
@@ -2784,9 +2897,12 @@ type OpenClawConfigSyncDeps = {
   getAskUserCallbackUrl?: () => string | null;
   getMediaCallbackUrl?: () => string | null;
   getWebSearchCallbackUrl?: () => string | null;
+  getWidgetRenderCallbackUrl?: () => string | null;
+  getMemoryWriteCallbackUrl?: () => string | null;
   getBrowserCallbackUrl?: () => string | null;
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
+  getOfficeMcpServers?: () => Record<string, OfficeMcpStdioLaunch>;
   getMcpBridgeSecret?: () => string;
   /** 云平台 Agent-CLI(nextclaw)的登录态 token;未登录返回 null。 */
   getNextclawAccessToken?: () => string | null;
@@ -2818,9 +2934,12 @@ export class OpenClawConfigSync {
   private readonly getAskUserCallbackUrl?: () => string | null;
   private readonly getMediaCallbackUrl?: () => string | null;
   private readonly getWebSearchCallbackUrl?: () => string | null;
+  private readonly getWidgetRenderCallbackUrl?: () => string | null;
+  private readonly getMemoryWriteCallbackUrl?: () => string | null;
   private readonly getBrowserCallbackUrl?: () => string | null;
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
+  private readonly getOfficeMcpServers?: () => Record<string, OfficeMcpStdioLaunch>;
   private readonly getMcpBridgeSecret?: () => string;
   private readonly getNextclawAccessToken?: () => string | null;
   private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
@@ -2852,9 +2971,12 @@ export class OpenClawConfigSync {
     this.getAskUserCallbackUrl = deps.getAskUserCallbackUrl;
     this.getMediaCallbackUrl = deps.getMediaCallbackUrl;
     this.getWebSearchCallbackUrl = deps.getWebSearchCallbackUrl;
+    this.getWidgetRenderCallbackUrl = deps.getWidgetRenderCallbackUrl;
+    this.getMemoryWriteCallbackUrl = deps.getMemoryWriteCallbackUrl;
     this.getBrowserCallbackUrl = deps.getBrowserCallbackUrl;
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
+    this.getOfficeMcpServers = deps.getOfficeMcpServers;
     this.getMcpBridgeSecret = deps.getMcpBridgeSecret;
     this.getNextclawAccessToken = deps.getNextclawAccessToken;
     this.getSkillsList = deps.getSkillsList;
@@ -3154,7 +3276,6 @@ export class OpenClawConfigSync {
         return result;
       }
     }
-
     let allProvidersMap: Record<string, OpenClawProviderSelection['providerConfig']> = {};
     const perModelCustomDefaults: Record<string, OpenClawAgentModelDefault> = {};
     const candidateModelProfiles: Record<string, ModelRuntimeProfileType> = {};
@@ -3323,7 +3444,12 @@ export class OpenClawConfigSync {
           if (serverModels.length === 0) {
             upsertProviderModel(lobsteraiProviderConfig, firstServerSel.providerConfig.models[0]);
           } else {
-            for (const sm of serverModels) {
+            // 手选专用（自部署）模型并进网关白名单（2026-11-16）：用户手选它时
+            // sessions.patch 会把它钉到会话上，网关只认 models.providers[...].models[]
+            // 清单——不在清单里就是 `model not allowed: lobsterai-server/xjyh-ds-flash`
+            // （18:45 实测），请求根本发不到模型层。静态元数据注册；auto 侧的选择
+            // 闸（isAutoFailoverManualOnlyModel）不受影响，这里只解决「手选可见可用」。
+            for (const sm of [...serverModels, ...Object.values(AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA)]) {
               const serverApiType = normalizeServerApiType(sm.apiFormat);
               const serverSel = buildProviderSelection({
                 apiKey: 'proxy-managed',
@@ -3456,8 +3582,12 @@ export class OpenClawConfigSync {
     const taskWorkingDirectory = mainAgentWorkingDirectory || (coworkConfig.workingDirectory || '').trim();
     ensureDir(mainWorkspacePath);
 
+    const hasMemoryWritePlugin = isBundledPluginAvailable(MemoryWrite.PluginId);
     const hasAskUserPlugin = isBundledPluginAvailable('ask-user-question');
     const hasMediaGenPlugin = isBundledPluginAvailable('lobster-media-generation');
+    const widgetRenderCallbackUrl = this.getWidgetRenderCallbackUrl?.() ?? null;
+    const hasWidgetRenderPlugin = Boolean(widgetRenderCallbackUrl)
+      && isBundledPluginAvailable(WIDGET_RENDERER_PLUGIN_ID);
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
     // model compat hooks (e.g. only grok-4.3 accepts reasoningEffort) plus the
     // OAuth refresh hook for credentials in the auth-profiles store. Declare
@@ -3570,7 +3700,7 @@ export class OpenClawConfigSync {
       },
       memory: {
         search: {
-          enabled: true,
+          enabled: coworkConfig.memoryEnabled !== false,
           provider: coworkConfig.embeddingEnabled
             ? (['openai', 'gemini', 'voyage', 'mistral', 'ollama'].includes(coworkConfig.embeddingProvider)
               ? coworkConfig.embeddingProvider
@@ -3702,6 +3832,16 @@ export class OpenClawConfigSync {
               ? coworkConfig.skillWorkshopScanIntervalDays
               : 0,
           },
+          // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进自进化链路——客户端展示层
+          // （市场/已安装/弹层/工坊）早已用 isHiddenCSkill 隐藏，这里把同一份名单
+          // 下发引擎：候选门槛（listConfirmedSessionIdsForScope）与软提示评分
+          // （buildShortboardsForWritableSkills）都会跳过它们。名单来源是渲染层
+          // 常量，为免双处漂移，此处硬编码同一集合（改名单两边同步改）。
+          hiddenSkillKeys: [
+            'youdaonote',
+            'youdaonote-llm-wiki',
+            'youdaonote-okf-wiki',
+          ],
         },
       },
       cron: {
@@ -3828,8 +3968,10 @@ export class OpenClawConfigSync {
           ...(hasPreinstalledPlugin('feishu-openclaw-plugin')
             ? { feishu: { enabled: false } }
             : {}),
+          ...(hasMemoryWritePlugin ? { [MemoryWrite.PluginId]: { enabled: true } } : {}),
           ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
+          ...(hasWidgetRenderPlugin ? { [WIDGET_RENDERER_PLUGIN_ID]: pluginEntryWithDefault(WIDGET_RENDERER_PLUGIN_ID, true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -3875,8 +4017,10 @@ export class OpenClawConfigSync {
           ...existingAllow,
           BUNDLED_BROWSER_PLUGIN_ID,
           OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+          ...(hasMemoryWritePlugin ? [MemoryWrite.PluginId] : []),
           ...(hasAskUserPlugin ? ['ask-user-question'] : []),
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
+          ...(hasWidgetRenderPlugin ? [WIDGET_RENDERER_PLUGIN_ID] : []),
           ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled
@@ -3922,7 +4066,7 @@ export class OpenClawConfigSync {
                 deny: [],
                 slots: {
                   ...((existingPlugins as Record<string, unknown>).slots as Record<string, unknown> | undefined),
-                  memory: OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+                  memory: coworkConfig.memoryEnabled !== false ? OPENCLAW_MEMORY_CORE_PLUGIN_ID : OPENCLAW_MEMORY_DISABLED_SLOT,
                 },
                 entries: pluginEntries,
               },
@@ -3950,6 +4094,13 @@ export class OpenClawConfigSync {
         };
       }
     }
+    for (const [serverName, launch] of Object.entries(this.getOfficeMcpServers?.() ?? {})) {
+      nativeMcpServers[serverName] = {
+        command: launch.command,
+        args: launch.args,
+        ...(Object.keys(launch.env).length > 0 ? { env: launch.env } : {}),
+      };
+    }
     const nativeMcpServerCount = Object.keys(nativeMcpServers).length;
     if (nativeMcpServerCount > 0) {
       (managedConfig as Record<string, unknown>).mcp = {
@@ -3959,6 +4110,19 @@ export class OpenClawConfigSync {
     console.log(`[OpenClawConfigSync] mcp.servers: ${nativeMcpServerCount} server(s)`);
 
     // Sync AskUserQuestion plugin config
+    if (hasMemoryWritePlugin && managedConfig.plugins) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      const callbackUrl = this.getMemoryWriteCallbackUrl?.();
+      entries[MemoryWrite.PluginId] = {
+        enabled: true,
+        config: {
+          allowWrite: coworkConfig.memoryEnabled !== false && Boolean(callbackUrl),
+          ...(callbackUrl ? { callbackUrl, secret: '${LOBSTER_MCP_BRIDGE_SECRET}' } : {}),
+          requestTimeoutMs: 15_000,
+        },
+      };
+    }
     const askUserCallbackUrl = this.getAskUserCallbackUrl?.();
     if (hasAskUserPlugin && askUserCallbackUrl && managedConfig.plugins) {
       const plugins = managedConfig.plugins as Record<string, unknown>;
@@ -4000,6 +4164,21 @@ export class OpenClawConfigSync {
           callbackUrl: mediaCallbackUrl,
           secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
           requestTimeoutMs: 150000,
+        },
+      };
+    }
+
+    // Sync widget renderer plugin config — show_widget drawing is delegated to the
+    // main process (see src/main/libs/agentEngine/widgetRenderService.ts).
+    if (hasWidgetRenderPlugin && widgetRenderCallbackUrl && managedConfig.plugins) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      entries[WIDGET_RENDERER_PLUGIN_ID] = {
+        enabled: true,
+        config: {
+          callbackUrl: widgetRenderCallbackUrl,
+          secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+          requestTimeoutMs: WIDGET_RENDER_BRIDGE_TIMEOUT_MS,
         },
       };
     }
@@ -4797,8 +4976,11 @@ export class OpenClawConfigSync {
     }
 
     // 云平台 Agent-CLI(nextclaw)—— 只被引擎内的 CLI 现读,引擎自身不消费,
-    // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符:代价是 token 轮换不会
-    // 触发引擎重启(规格 §6 的设计,重启客户端即刷新)。
+    // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符。正因如此,它们被
+    // openclawSecretEnv 的 ALWAYS_COMPARE_SECRET_ENV_VAR_KEYS 强制并入
+    // 「是否硬重启」的比较集合(2026-11-16 修复,详见该文件注释):token 从
+    // 空(登出态 fork)翻转到有值(重登)必须触发换进程,否则引擎 env 里的
+    // 空 token 要等冷启动才能洗掉。
     Object.assign(env, buildNextclawAgentCliEnvVars({
       accessToken: this.getNextclawAccessToken?.() ?? null,
     }));
@@ -5092,8 +5274,9 @@ export class OpenClawConfigSync {
     workspaceDir: string,
     coworkConfig: CoworkConfig,
     includeDingTalkPolicies = false,
+    boundSkillIds: readonly string[] = [],
   ): string | undefined {
-    const MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
+    const marker = AGENTS_MANAGED_MARKER;
 
     try {
       ensureDir(workspaceDir);
@@ -5101,11 +5284,16 @@ export class OpenClawConfigSync {
 
       // Build the managed section
       const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
+      const reusePrompt = skillReuseWorkspacePrompt(workspaceDir, boundSkillIds);
+      if (reusePrompt) sections.push(reusePrompt);
       // 紧接身份策略声明功能名例外，避免模型把套件名按品牌一起改写
       sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
-      const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
+      const systemPrompt = AGENTS_MANAGED_MARKERS.reduce(
+        (content, managedMarker) => content.replaceAll(managedMarker, ''),
+        (coworkConfig.systemPrompt || '').trim(),
+      );
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
@@ -5118,7 +5306,13 @@ export class OpenClawConfigSync {
       // continuation of "after writing the plan".
       sections.push(MANAGED_SUBAGENT_DELEGATION_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
+      for (const editor of OFFICE_EDITORS) {
+        if (editor.agent.prompt) sections.push(editor.agent.prompt);
+      }
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
+      if (coworkConfig.memoryEnabled !== false) {
+        sections.push(MANAGED_MEMORY_CONFLICT_POLICY_PROMPT);
+      }
       if (includeDingTalkPolicies) {
         sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);
       }
@@ -5132,7 +5326,7 @@ export class OpenClawConfigSync {
       }
 
       // Extract user content (everything before the marker)
-      const markerIdx = existingContent.indexOf(MARKER);
+      const markerIdx = findAgentsManagedMarkerIndex(existingContent);
       const userContent =
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
       // Older workspaces may already contain the proactive section seeded by
@@ -5160,7 +5354,7 @@ export class OpenClawConfigSync {
         return;
       }
 
-      const managedContent = `${MARKER}\n\n${sections.join('\n\n')}`;
+      const managedContent = `${marker}\n\n${sections.join('\n\n')}`;
       const nextContent = preservedUserContent
         ? `${preservedUserContent}\n\n${managedContent}\n`
         : `${managedContent}\n`;
@@ -5242,8 +5436,15 @@ export class OpenClawConfigSync {
     skillMdPath: string,
     bundledContent?: string,
   ): string | undefined {
-    const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
+    const marker = '<!-- LobsterAI managed skill section: do not edit below this line -->';
     try {
+      // 11-12(§5.7 真冲突防御):加密技能不接受管理段注入——本函数整读整写已部署
+      // SKILL.md,密文被当 utf8 乱码解析后重写会摧毁 GCM 封装。写前魔数嗅探,
+      // 命中即跳过 + 告警(fail-loud;灰度口径本就排除 weather 类技能,这是纵深防御)。
+      if (isEncryptedSkillFileSync(skillMdPath)) {
+        console.warn('[OpenClawConfigSync] weather skill is encrypted; skipping managed-section sync:', skillMdPath);
+        return;
+      }
       let existingContent: string;
       try {
         existingContent = fs.readFileSync(skillMdPath, 'utf8');
@@ -5251,7 +5452,7 @@ export class OpenClawConfigSync {
         // Weather skill not installed at this location — nothing to annotate.
         return;
       }
-      const markerIdx = existingContent.indexOf(MARKER);
+      const markerIdx = existingContent.indexOf(marker);
       const storeContent = bundledContent ?? (
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd()
       );
@@ -5268,7 +5469,7 @@ export class OpenClawConfigSync {
         console.log('[OpenClawConfigSync] weather skill managed section removed:', skillMdPath);
         return;
       }
-      const nextContent = `${storeContent}\n\n${MARKER}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
+      const nextContent = `${storeContent}\n\n${marker}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
       if (existingContent === nextContent) return;
       this.atomicWriteFile(skillMdPath, nextContent);
       console.log('[OpenClawConfigSync] weather skill managed section updated:', skillMdPath);
@@ -5491,7 +5692,7 @@ export class OpenClawConfigSync {
         this.syncAgentsMd(agentWorkspace, {
           ...coworkConfig,
           systemPrompt: coworkConfig.systemPrompt,
-        }, includeDingTalkPolicies);
+        }, includeDingTalkPolicies, agent.skillIds ?? []);
 
         // Ensure memory directory exists
         const memoryDir = path.join(agentWorkspace, 'memory');

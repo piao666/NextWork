@@ -116,13 +116,13 @@ const toolDefinitions = [
     pageId: { type: 'number' },
     accountHint: { type: 'string' },
     reason: { type: 'string' },
-  }, 'Sign in through an isolated LobsterAI login view with a credential saved for the current website. The password is never returned to the Agent. This may ask the user for approval; after approval, continue the task without asking the user to type or paste the password.'],
+  }, 'Sign in through an isolated KoniKoni login view with a credential saved for the current website. The password is never returned to the Agent. This may ask the user for approval; after approval, continue the task without asking the user to type or paste the password.'],
 ];
 const tools = toolDefinitions
   .filter(([name]) => !credentialOnly || name === '${BrowserCredentialLoginTool.Name}')
   .map(([name, properties, description]) => ({
   name,
-  description: description || 'Operate the LobsterAI in-app browser.',
+  description: description || 'Operate the KoniKoni in-app browser.',
   inputSchema: { type: 'object', properties, additionalProperties: true },
   }));
 
@@ -144,7 +144,7 @@ async function callBridge(name, args) {
       + ' bridge=' + formatBridgeEndpoint(bridgeUrl)
       + ' bridgeSecretConfigured=' + Boolean(bridgeSecret),
     );
-    return errorResult('LobsterAI browser bridge is not configured.');
+    return errorResult('KoniKoni browser bridge is not configured.');
   }
   let response;
   try {
@@ -175,7 +175,7 @@ async function callBridge(name, args) {
   if (!response.ok) {
     const message = payload && typeof payload.error === 'string'
       ? payload.error
-      : 'LobsterAI browser bridge returned HTTP ' + response.status + '.';
+      : 'KoniKoni browser bridge returned HTTP ' + response.status + '.';
     writeDiagnostic(
       'bridge-http-error tool=' + JSON.stringify(name)
       + ' bridge=' + formatBridgeEndpoint(bridgeUrl)
@@ -197,7 +197,7 @@ async function callTool(name, args) {
   const format = result?.structuredContent?.format === 'jpeg' ? 'jpeg' : 'png';
   const filePath = typeof args?.filePath === 'string' ? args.filePath : '';
   if (!imageBase64 || !filePath) {
-    return errorResult('LobsterAI browser screenshot data or destination path is missing.');
+    return errorResult('KoniKoni browser screenshot data or destination path is missing.');
   }
   await fs.writeFile(filePath + '.' + format, Buffer.from(imageBase64, 'base64'));
   return {
@@ -222,7 +222,7 @@ async function handleRequest(message) {
   } else if (message.method === 'tools/call') {
     const name = message.params?.name;
     if (typeof name !== 'string' || !tools.some((tool) => tool.name === name)) {
-      result = errorResult('Unknown LobsterAI browser tool.');
+      result = errorResult('Unknown KoniKoni browser tool.');
     } else {
       result = await callTool(name, message.params?.arguments || {});
     }
@@ -327,10 +327,10 @@ const prepareLobsterBrowserMcpRuntime = (
   options: LobsterBrowserMcpLaunchOptions,
 ): PreparedLobsterBrowserMcpRuntime => {
   if (!options.electronNodeRuntimePath.trim()) {
-    throw new Error('LobsterAI browser MCP requires an Electron Node runtime path.');
+    throw new Error('KoniKoni browser MCP requires an Electron Node runtime path.');
   }
   if (!options.bridgeUrl.trim() || !options.bridgeSecret) {
-    throw new Error('LobsterAI browser MCP requires an active browser bridge.');
+    throw new Error('KoniKoni browser MCP requires an active browser bridge.');
   }
 
   const serverDir = path.join(baseDir, 'lobster-browser-mcp');

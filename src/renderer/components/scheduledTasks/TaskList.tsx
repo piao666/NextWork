@@ -35,7 +35,9 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   getTaskPromptText,
+  getTaskQueueAheadCount,
   isScheduledTaskModelUnavailable,
+  isTaskQueuedBehindActiveRun,
   TaskDisplayStatus,
 } from './utils';
 
@@ -144,11 +146,20 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
     (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
   );
   const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
+  // 排队信息（2026-11-16）：同一 IM 机器人被别的任务占着、本任务已到点在等。
+  // null = 没在排队。isRunning 优先：真跑起来后排队徽标就该让位给运行态。
+  const queueAhead = isRunning ? null : getTaskQueueAheadCount(task);
+  const queuedTooltip = queueAhead
+    ? i18nService.t('scheduledTasksQueuedDetail').replace('{count}', String(queueAhead))
+    : i18nService.t('scheduledTasksQueuedDetailNext');
   const promptText = getTaskPromptText(task);
   const nextRunLabel = task.enabled ? formatNextRunRelative(task.state.nextRunAtMs) : null;
   // Saved model no longer resolves: flag it on the card so the problem is
   // visible from the list, not only after opening the edit form.
-  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
+  // [2026-11-24] Auto 兜底恢复受阻（模型下架，任务留在 Auto 跑）同判（显式标记，
+  // 见 TaskDetail 同名注释）。
+  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels)
+    || task.autoFallbackRestoreBlocked === true;
 
   const handleSelectTask = React.useCallback(() => {
     dispatch(selectTask(task.id));
@@ -302,6 +313,48 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
               {i18nService.t('scheduledTasksModelUnavailableChip')}
             </span>
           )}
+          {/* 排队徽标（2026-11-16）：同一 IM 机器人被占、任务已到点在等待。
+              与状态芯片分开摆 —— 芯片回答「上次运行结果」，它回答「为什么还没跑」。 */}
+          {queueAhead !== null && (
+            <span
+              title={queuedTooltip}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-400"
+            >
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M4 6h16M4 12h10M4 18h10"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {i18nService.t('scheduledTasksQueuedAheadChip').replace(
+                '{count}',
+                String(queueAhead + 1),
+              )}
+            </span>
+          )}
+          {/* 同任务执行排队（2026-11-19 产品第 3/4 条）：用户刚触发的执行还在等
+              当前这轮跑完。挂在 isRunning 之外 —— 在飞轮没结束时 isRunning 已为
+              true，徽标只在状态芯片让位（执行结束、排队未消化）时兜底可见。 */}
+          {queueAhead === null && !isRunning && isTaskQueuedBehindActiveRun(task) && (
+            <span
+              title={i18nService.t('scheduledTasksRunQueuedBehindActiveRun')}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-400"
+            >
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M4 6h16M4 12h10M4 18h10"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+              {i18nService.t('scheduledTasksRunQueuedBehindActiveRun')}
+            </span>
+          )}
+          {/* [2026-11-17] Auto 兜底徽标「自动重试 {count}/{max}」按用户要求隐藏不再显示。
+              兜底行为本身（3 败换模型、6 败自动关任务）不受影响，仍在引擎侧运行。 */}
           <TaskStatusChip
             status={isRunning ? TaskDisplayStatus.Running : displayStatus}
             title={

@@ -32,11 +32,9 @@ const DEVICE_PAIRING_JOIN_CODE_SCHEMA_START =
 const DEVICE_PAIRING_JOIN_CODE_SCHEMA_END = "\n) STRICT;";
 const CONFIG_REVISION_KEY_SCHEMA_START = "CREATE TABLE IF NOT EXISTS config_revision_keys (";
 const CONFIG_REVISION_KEY_SCHEMA_END = "\n) STRICT;";
-const SKILL_USAGE_SESSIONS_SCHEMA_START =
-  "CREATE TABLE IF NOT EXISTS skill_usage_sessions (";
+const SKILL_USAGE_SESSIONS_SCHEMA_START = "CREATE TABLE IF NOT EXISTS skill_usage_sessions (";
 // 表与其索引在同一段 DDL 里，切片要以索引的结尾为准。
-const SKILL_USAGE_SESSIONS_SCHEMA_END =
-  "ON skill_usage_sessions(last_used_at_ms, skill_file);";
+const SKILL_USAGE_SESSIONS_SCHEMA_END = "ON skill_usage_sessions(last_used_at_ms, skill_file);";
 
 function secretStoreSchemaSql(): string {
   const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SECRET_STORE_SCHEMA_START);
@@ -106,18 +104,12 @@ export function ensureConfigRevisionKeySchema(database: DatabaseSync): void {
  */
 export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void {
   const start = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SKILL_USAGE_SESSIONS_SCHEMA_START);
-  const endMarkerStart = OPENCLAW_STATE_SCHEMA_SQL.indexOf(
-    SKILL_USAGE_SESSIONS_SCHEMA_END,
-    start,
-  );
+  const endMarkerStart = OPENCLAW_STATE_SCHEMA_SQL.indexOf(SKILL_USAGE_SESSIONS_SCHEMA_END, start);
   if (start < 0 || endMarkerStart < start) {
     throw new Error("OpenClaw skill usage session schema marker is missing.");
   }
   database.exec(
-    OPENCLAW_STATE_SCHEMA_SQL.slice(
-      start,
-      endMarkerStart + SKILL_USAGE_SESSIONS_SCHEMA_END.length,
-    ),
+    OPENCLAW_STATE_SCHEMA_SQL.slice(start, endMarkerStart + SKILL_USAGE_SESSIONS_SCHEMA_END.length),
   ); // sqlite-allow-raw -- Canonical additive DDL only; usage rows use Kysely.
   // `CREATE TABLE IF NOT EXISTS` 不给**已存在**的表补列。老库上这张表可能是 2026-10-30
   // 的老 DDL 建的（没有 `use_count`），而 startup 那轮 `ensureAdditiveStateColumns`
@@ -126,6 +118,13 @@ export function ensureSkillUsageSessionsSchema(database: DatabaseSync): void {
   // 读侧反查同样抛错、退化成全量扫描。
   // 这里是全流程里「表一定已经存在」的那个时刻，必须顺手把列补齐。
   ensureColumn(database, "skill_usage_sessions", "use_count INTEGER");
+  // 2026-11-17 技能自进化 S1：applied 判定四列。同上 —— 老库的表是更早的 DDL 建的，
+  // `CREATE TABLE IF NOT EXISTS` 不补列，startup 那轮又因缺表跳过，必须在这里补。
+  // 四列裸可空无默认，补出来是 NULL，读侧 `IS NULL` 即「未判定」。
+  ensureColumn(database, "skill_usage_sessions", "applied_status TEXT");
+  ensureColumn(database, "skill_usage_sessions", "evidence TEXT");
+  ensureColumn(database, "skill_usage_sessions", "root_session_id TEXT");
+  ensureColumn(database, "skill_usage_sessions", "session_key TEXT");
 }
 
 export function ensureAgentDeletionJournalSchema(database: DatabaseSync): void {

@@ -1,6 +1,7 @@
 import { net } from 'electron';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 
 import {
@@ -27,6 +28,110 @@ import {
 } from './loopbackFixedPort';
 
 const PROXY_BIND_HOST = '127.0.0.1';
+
+// ── [2026-11-16] 自测故障注入：按模型 mock 500（定时任务 Auto 兜底联调）────────
+// 引擎的模型请求全部经本代理（openclaw.json 里 provider baseUrl 指向这里），这是
+// 「让指定模型报错」的唯一必经之路。开关 = 本地一个 JSON 文件，代理每次请求时读
+//（2s 缓存，文件一放就生效、一删就放行，不重启应用）：
+//
+//   { "models": ["glm-5.3"], "status": 500 }
+//
+// 路径：os.tmpdir()/mock-fault.json，或环境变量 OPENCLAW_MOCK_FAULT_FILE 指定。
+// 文件不存在/损坏/字段不合法 = 完全放行（fail-open：自测工具坏掉不能殃及正常
+// 请求）。models 匹配「短 id 相等或剥 provider 前缀后相等」，兼容
+// lobsterai-server/glm-5.3 与 glm-5.3 两种形态。命中即本地构造错误响应，不转发。
+const MOCK_FAULT_FILE_NAME = 'mock-fault.json';
+let mockFaultFileCache: string | null | undefined;
+let mockFaultSpecCache: { at: number; spec: MockFaultSpec | null } | null = null;
+
+interface MockFaultSpec {
+  models: string[];
+  status: number;
+}
+
+function getMockFaultFilePath(): string {
+  if (mockFaultFileCache === undefined) {
+    const fromEnv = process.env.OPENCLAW_MOCK_FAULT_FILE?.trim();
+    mockFaultFileCache = fromEnv || path.join(os.tmpdir(), MOCK_FAULT_FILE_NAME);
+  }
+  return mockFaultFileCache;
+}
+
+/** 读故障注入配置；不存在/损坏/字段不合法返回 null（= 放行）。2s 缓存防高频读盘。 */
+function readMockFaultSpec(): MockFaultSpec | null {
+  const file = getMockFaultFilePath();
+  const now = Date.now();
+  if (mockFaultSpecCache && now - mockFaultSpecCache.at < 2_000) {
+    return mockFaultSpecCache.spec;
+  }
+  let spec: MockFaultSpec | null = null;
+  try {
+    if (fs.existsSync(file)) {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+        models?: unknown;
+        status?: unknown;
+      };
+      const models = Array.isArray(raw.models)
+        ? raw.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : [];
+      const status = typeof raw.status === 'number' && raw.status >= 400 && raw.status <= 599
+        ? Math.floor(raw.status)
+        : 500;
+      if (models.length > 0) spec = { models, status };
+    }
+  } catch {
+    spec = null;
+  }
+  mockFaultSpecCache = { at: now, spec };
+  return spec;
+}
+
+/** 请求模型是否命中故障注入名单（短 id 相等，或剥 provider 前缀后相等）。 */
+function matchesMockFaultModel(requestModel: string, faultModel: string): boolean {
+  const a = requestModel.trim();
+  const b = faultModel.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shortOf = (id: string): string => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id);
+  return shortOf(a) === shortOf(b);
+}
+
+/** 从已收集的请求 body 解析 model 字段（chat/completions 与 /v1/messages 两种形态）。 */
+function parseRequestBodyModel(body: unknown): string | null {
+  if (!Buffer.isBuffer(body)) return null;
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as { model?: unknown };
+    return typeof parsed.model === 'string' ? parsed.model : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 故障注入检查入口：命中名单 → 本地构造错误响应并写回，返回 true（调用方短路，
+ * 不转发上游）。没命中/没配置返回 false。
+ */
+function tryMockFaultInjection(body: unknown, res: http.ServerResponse): boolean {
+  const spec = readMockFaultSpec();
+  if (!spec) return false;
+  const model = parseRequestBodyModel(body);
+  if (!model) return false;
+  const hit = spec.models.some(faultModel => matchesMockFaultModel(model, faultModel));
+  if (!hit) return false;
+  console.warn(
+    `[OpenClawTokenProxy] MOCK FAULT INJECTED: model=${model} → ${spec.status} `
+    + `(mock-fault.json, remove the file to stop injecting)`,
+  );
+  res.writeHead(spec.status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({
+    error: {
+      message: `[mock-fault] Upstream request for model "${model}" failed with status ${spec.status} (injected by local mock-fault.json for scheduled-task auto-fallback testing).`,
+      type: 'server_error',
+      code: spec.status,
+    },
+  }));
+  return true;
+}
 /**
  * 欠费证据的保鲜窗口。
  *
@@ -60,6 +165,13 @@ export const CONTENT_INSPECTION_FRESHNESS_MS = 60_000;
  * 400（请求体确实有问题）会被旧证据翻案成「模型不可用」，把用户支去换模型。
  */
 export const ENDPOINT_CLOSED_FRESHNESS_MS = RECENT_QUOTA_ERROR_TTL_MS;
+/**
+ * [2026-11-27] 断流证据（late_completion_after_downstream_close）的新鲜窗口。
+ * final 的 history 兜底同步在断流后几秒内到达，60s 富余；不取 5 分钟那种宽窗
+ * ——断流指纹本身不带会话身份，窗口越长，别的会话的断流被误对到 cron 轮头上
+ * 的机会越大（后果只是多补跑一轮，但没必要放那么宽）。
+ */
+export const PROXY_STREAM_TRUNCATION_FRESHNESS_MS = 60_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 /**
  * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
@@ -96,6 +208,16 @@ let proxyPort: number | null = null;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
 let recentContentInspectionError: OpenClawTokenProxyContentInspectionError | null = null;
 let recentEndpointClosedError: OpenClawTokenProxyEndpointClosedError | null = null;
+/**
+ * [2026-11-27] 最近一次「上游迟到完成、下游早关」断流的时刻。现场（09:50/09:55
+ * 两轮，各 13/10 字符即断）：模型侧 43 个流事件跑完（terminal=done），引擎↔proxy
+ * 的连接却在 0.7-0.8s 就关闭 → 引擎收到短尸后干净收流（isError=false）→ 轮被
+ * 结算成「成功 · 无内容」，cron 任务从此进入「永远成功、永远没产出」的循环。消费方
+ * （adapter 的断流截断闸）靠时间窗对号：final 兜底同步在断流后几秒内到达，60s
+ * 窗口足够覆盖；同机并发的别的会话断流可能被误对到 cron 轮头上——后果只是多补跑
+ * 一轮（预算内，良性），反向（漏判）不会发生。纯时刻戳，不带会话身份。
+ */
+let recentProxyStreamTruncationAtMs: number | null = null;
 let proxyConfig: OpenClawTokenProxyConfig | null = null;
 let proxyStopping = false;
 
@@ -539,6 +661,17 @@ export function peekFreshOpenClawTokenProxyEndpointClosedError(
   return error;
 }
 
+/**
+ * [2026-11-27] 最近是否有「上游迟到完成、下游早关」的断流（60s 窗口）。消费方是
+ * adapter 的断流截断闸：cron 轮 final 的可见文本超短 + 本证据在场 ⇒ 这轮被断流
+ * 掐成残躯，不是模型正常收尾 ⇒ 删残躯 + 强制补跑（绕频率闸）。见
+ * recentProxyStreamTruncationAtMs 的注释（语义、误对后果都写在那）。
+ */
+export function peekRecentProxyStreamTruncation(now = Date.now()): boolean {
+  return recentProxyStreamTruncationAtMs !== null
+    && now - recentProxyStreamTruncationAtMs <= PROXY_STREAM_TRUNCATION_FRESHNESS_MS;
+}
+
 function collectRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -674,6 +807,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     const body = await collectRequestBody(req);
+    // [2026-11-16] 自测故障注入：mock-fault.json 名单里的模型本地构造错误响应，
+    // 不转发上游（定时任务 Auto 兜底联调）。文件不存在 = 零开销放行。
+    // 放在 preflight 探针之后、token 检查之前：mock 不需要真凭证，且能覆盖
+    // 「凭证还没就绪」的窗口。模型名从请求 body 解析（chat/completions 的
+    // model 字段）。
+    if (tryMockFaultInjection(body, res)) {
+      return;
+    }
     const upstreamBody = shouldHydrateGeminiChatCompletionsBody(req.url)
       ? hydrateGeminiChatCompletionsBody(body)
       : body;
@@ -754,11 +895,32 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       dumpUpstreamRejectedRequestBody(requestBody, upstreamUrl, result.status);
     }
 
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：NewAPI 对流式请求连 400
+    // 错误响应都套 text/event-stream 的 content-type —— isStream=true 让下面的
+    // thinking_budget 修复分支整段跳过，400 原样透给引擎。错误体很小（实测
+    // 215 字节，完整 JSON），先读干成 Buffer 再走同一套修复判定；读干失败就
+    // 维持原样（交给后续透传），只对 status===400 生效，正常流响应不受影响。
+    if (isNewAPI && result.status === 400 && result.isStream && !Buffer.isBuffer(result.body)) {
+      result = await drainUpstreamErrorStreamBody(result);
+    }
+
     if (isNewAPI && result.status === 400 && !result.isStream && Buffer.isBuffer(result.body)) {
       const firstErrorMessage = extractErrorMessageFromBody(result.body);
       const thinkingBudgetFixResult = fixThinkingBudgetConstraintInBuffer(requestBody, firstErrorMessage);
-      if (thinkingBudgetFixResult.changed) {
-        requestBody = thinkingBudgetFixResult.body;
+      // 2026-11-16 现场（报障包 56b96c77）：glm-5.3 上游硬性要求
+      // max_completion_tokens ≤ 131072，引擎按 1M 上下文动态推的输出预算
+      // 88 万+被 400 拒收，3 轮模型重试全是同一枪。与 kimi thinking_budget
+      // 同一条 400 补救轨道：认出上游声明的合法区间 → 钳到上限 → 原样重发。
+      // 两条修复按错误文案互斥（thinking_budget 那句必含 thinking_budget 字样，
+      // 这句必含 Range 字样），先到先得，最多各重试一次。
+      const maxCompletionTokensRangeFixResult = thinkingBudgetFixResult.changed
+        ? { changed: false as const, body: requestBody, clampedTo: undefined }
+        : fixMaxCompletionTokensRangeInBuffer(requestBody, firstErrorMessage);
+      const appliedFix = thinkingBudgetFixResult.changed
+        ? thinkingBudgetFixResult
+        : maxCompletionTokensRangeFixResult;
+      if (appliedFix.changed) {
+        requestBody = appliedFix.body;
         result = await forwardRequestWithTransientRetry(
           upstreamUrl,
           req.method || 'POST',
@@ -767,11 +929,18 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           req.headers,
           clientVersion,
         );
-        console.info(
-          '[OpenClawTokenProxy] Retried request after fixing thinking budget constraint'
-          + ` (thinking_budget=${thinkingBudgetFixResult.adjustedThinkingBudget ?? 'unchanged'}`
-          + `, max_completion_tokens=${thinkingBudgetFixResult.adjustedMaxCompletionTokens ?? 'unchanged'})`,
-        );
+        if (thinkingBudgetFixResult.changed) {
+          console.info(
+            '[OpenClawTokenProxy] Retried request after fixing thinking budget constraint'
+            + ` (thinking_budget=${thinkingBudgetFixResult.adjustedThinkingBudget ?? 'unchanged'}`
+            + `, max_completion_tokens=${thinkingBudgetFixResult.adjustedMaxCompletionTokens ?? 'unchanged'})`,
+          );
+        } else {
+          console.info(
+            '[OpenClawTokenProxy] Retried request after clamping max_completion_tokens'
+            + ` from upstream range error (clampedTo=${maxCompletionTokensRangeFixResult.clampedTo ?? 'unknown'})`,
+          );
+        }
       }
     }
 
@@ -1002,6 +1171,48 @@ function extractErrorMessageFromBody(body: Buffer): string {
   return body.toString('utf8');
 }
 
+/**
+ * 把流式 400 错误响应读干成 Buffer，供 thinking_budget 修复分支统一处理。
+ * 只用于错误响应（体积极小）；读干失败时原样返回，由后续管道透传兜底。
+ */
+async function drainUpstreamErrorStreamBody(result: UpstreamResult): Promise<UpstreamResult> {
+  const chunks: Buffer[] = [];
+  try {
+    if (isNodeReadableStream(result.body)) {
+      await new Promise<void>((resolve, reject) => {
+        const stream = result.body as NodeJS.ReadableStream;
+        stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        stream.on('end', () => resolve());
+        stream.on('error', reject);
+      });
+    } else {
+      const reader = (result.body as unknown as ReadableStream<Uint8Array>).getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(value));
+      }
+    }
+  } catch (err) {
+    console.error('[OpenClawTokenProxy] failed to drain 400 stream body for thinking-budget fix', err);
+    return result;
+  }
+
+  const body = Buffer.concat(chunks);
+  if (body.length === 0) {
+    return result;
+  }
+
+  return {
+    status: result.status,
+    headers: result.headers,
+    body,
+    isStream: false,
+  };
+}
+
 function fixThinkingBudgetConstraintInBuffer(
   body: Buffer,
   errorMessage: string,
@@ -1038,13 +1249,33 @@ function fixThinkingBudgetConstraintInBuffer(
     if (
       maxCompletionTokens === null
       || !Number.isFinite(maxCompletionTokens)
-      || thinkingBudget === null
-      || !Number.isFinite(thinkingBudget)
     ) {
       return { changed: false, body };
     }
 
     const normalizedMaxCompletionTokens = Math.max(1, Math.floor(maxCompletionTokens));
+
+    // 2026-11-12 现场（诊断包 e533d1f0，kimi-k2.6）：body 里根本没有
+    // thinking_budget —— 32768 是 NewAPI 网关按 reasoning 档位替我们注入的，
+    // 注入值反超 max_completion_tokens（16384）直接 400。缺失即显式注入
+    // max - 1：网关尊重 body 里的显式值，带上后冲突即消；若网关哪天改成
+    // 无条件覆盖，重试仍会 400，行为退化为透传（交给上层换模型兜底），不变差。
+    if (
+      thinkingBudget === null
+      || !Number.isFinite(thinkingBudget)
+    ) {
+      if (normalizedMaxCompletionTokens > 1) {
+        const injectedThinkingBudget = normalizedMaxCompletionTokens - 1;
+        parsed.thinking_budget = injectedThinkingBudget;
+        return {
+          changed: true,
+          body: Buffer.from(JSON.stringify(parsed)),
+          adjustedThinkingBudget: injectedThinkingBudget,
+        };
+      }
+      return { changed: false, body };
+    }
+
     const normalizedThinkingBudget = Math.max(0, Math.floor(thinkingBudget));
 
     if (normalizedMaxCompletionTokens > normalizedThinkingBudget) {
@@ -1070,6 +1301,99 @@ function fixThinkingBudgetConstraintInBuffer(
       changed: true,
       body: Buffer.from(JSON.stringify(parsed)),
       adjustedMaxCompletionTokens: nextMaxCompletionTokens,
+    };
+  } catch {
+    return { changed: false, body };
+  }
+}
+
+/**
+ * 2026-11-16 现场（报障包 56b96c77，会话 56b96c77-e13a-4787-b213-ec9744e2153f，
+ * 「查询我上周的考勤时长」）：glm-5.3 走测试 NewAPI 网关
+ * （model-api-test.maas.com.cn）时，引擎对本地 proxy-like 端点会把输出上限
+ * 动态钳到「上下文窗口 − 估算输入」（openai-completions-params.ts 的
+ * remainingBudget 分支）——glm-5.3 声明 1M 窗口，长会话一轮推出
+ * max_completion_tokens=888554；上游硬性要求该参数 ≤ 131072，回
+ *   400 InternalError.Algo.InvalidParameter:
+ *   Range of max_completion_tokens should be [1, 131072]
+ * 引擎的 3 轮模型重试每次重算每次都超（值随错误消息入史递减：888554 → 882736
+ * → 877485 → 872146），全是确定性 400，界面落成「请求内容异常」。
+ *
+ * 修法与 kimi thinking_budget（1112，e533d1f0）同一条补救轨道：认出上游报错里
+ * 声明的合法区间（[min, max] 或 between A and B），把请求体的
+ * max_completion_tokens（兼容 max_tokens 字段）钳到 max，原样重试一次。
+ * - 上游将来放开上限 → 错误不再出现，本分支不触发，零影响；
+ * - 钳后 thinking_budget 若反超新上限，一并压到 max − 1，避免下一枪
+ *   「must be greater than thinking_budget」；
+ * - 区间解析失败 / body 缺字段 / 当前值本就合规 → 原样透传，交给上层换模型兜底。
+ */
+function fixMaxCompletionTokensRangeInBuffer(
+  body: Buffer,
+  errorMessage: string,
+): { changed: boolean; body: Buffer; clampedTo?: number } {
+  const normalized = errorMessage.toLowerCase();
+  if (!normalized.includes('max_completion_tokens')) {
+    return { changed: false, body };
+  }
+  const bracketMatch = /max_completion_tokens[^\]]*\[\s*(\d+)\s*,\s*(\d+)\s*\]/i
+    .exec(errorMessage);
+  const betweenMatch = /max_completion_tokens.*between\s+(\d+)\s*(?:and|-)\s+(\d+)/i
+    .exec(errorMessage);
+  const match = bracketMatch ?? betweenMatch;
+  if (!match) {
+    return { changed: false, body };
+  }
+  const rangeMin = Math.max(1, Number(match[1]));
+  const rangeMax = Math.max(rangeMin, Number(match[2]));
+
+  if (body.length === 0) {
+    return { changed: false, body };
+  }
+
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as unknown;
+    if (!isRecord(parsed)) {
+      return { changed: false, body };
+    }
+
+    const maxCompletionTokensRaw = parsed.max_completion_tokens;
+    const maxTokensRaw = parsed.max_tokens;
+    const currentMaxCompletionTokens = typeof maxCompletionTokensRaw === 'number'
+      ? maxCompletionTokensRaw
+      : typeof maxTokensRaw === 'number'
+        ? maxTokensRaw
+        : null;
+    if (
+      currentMaxCompletionTokens === null
+      || !Number.isFinite(currentMaxCompletionTokens)
+    ) {
+      return { changed: false, body };
+    }
+
+    const normalizedCurrent = Math.max(1, Math.floor(currentMaxCompletionTokens));
+    if (normalizedCurrent <= rangeMax) {
+      return { changed: false, body };
+    }
+
+    const nextMaxCompletionTokens = Math.min(normalizedCurrent, rangeMax);
+    parsed.max_completion_tokens = nextMaxCompletionTokens;
+    if ('max_tokens' in parsed) {
+      delete parsed.max_tokens;
+    }
+    // thinking_budget 反超钳后上限会在下一枪报「must be greater than
+    // thinking_budget」；直接压到 max − 1，省一次 400 往返。
+    const thinkingBudgetRaw = parsed.thinking_budget;
+    if (
+      typeof thinkingBudgetRaw === 'number'
+      && Number.isFinite(thinkingBudgetRaw)
+      && thinkingBudgetRaw >= nextMaxCompletionTokens
+    ) {
+      parsed.thinking_budget = Math.max(0, nextMaxCompletionTokens - 1);
+    }
+    return {
+      changed: true,
+      body: Buffer.from(JSON.stringify(parsed)),
+      clampedTo: nextMaxCompletionTokens,
     };
   } catch {
     return { changed: false, body };
@@ -1759,6 +2083,10 @@ function endProxyResponseAfterScan(
     if (scanState.terminalKind === ProxySSETerminalKind.Error) {
       console.error(formatProxySSEOutcome('late_error_after_downstream_close', scanState));
     } else if (scanState.sawTerminalPacket) {
+      // [2026-11-27] 上游跑完了（terminal 包都在），下游（引擎）却早已断开——
+      // 这就是「断流吞内容」的现场指纹。记下时刻，供 adapter 的断流截断闸在
+      // 秒级窗口内对号（见 recentProxyStreamTruncationAtMs 的注释）。
+      recentProxyStreamTruncationAtMs = Date.now();
       console.warn(formatProxySSEOutcome('late_completion_after_downstream_close', scanState));
     } else {
       console.error(formatProxySSEOutcome('incomplete_end_after_downstream_close', scanState));
@@ -1871,6 +2199,7 @@ export const __openClawTokenProxyTestUtils = {
   extractQuotaErrorFromProxyErrorPayload,
   extractQuotaErrorFromProxySSEPacket,
   fixThinkingBudgetConstraintInBuffer,
+  fixMaxCompletionTokensRangeInBuffer,
   hydrateGeminiChatCompletionsBody,
   hydrateGeminiToolCallThoughtSignatures,
   buildUpstreamRequestHeaders,
@@ -1887,6 +2216,13 @@ export const __openClawTokenProxyTestUtils = {
   clearRecentEndpointClosedErrorForTest: () => {
     recentEndpointClosedError = null;
   },
+  // [2026-11-27] 断流证据槽的测试置位/清场：adapter 的断流截断闸测试需要把
+  // 槽位置成「刚断流」；用例之间也要能清掉（槽位只读不消费）。
+  setRecentProxyStreamTruncationForTest: (atMs: number | null) => {
+    recentProxyStreamTruncationAtMs = atMs;
+  },
+  peekRecentProxyStreamTruncation,
+  PROXY_STREAM_TRUNCATION_FRESHNESS_MS,
   // 过期窗口导出给测试对齐，免得断言里写死一个跟着常量漂移的数字。
   RECENT_QUOTA_ERROR_TTL_MS,
   ENDPOINT_CLOSED_FRESHNESS_MS,

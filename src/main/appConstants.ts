@@ -45,6 +45,7 @@ export const APP_PROFILE = normalizeNextworkAppProfile(process.env.NEXTWORK_APP_
 export const APP_NAME = ProductProfileNames[APP_PROFILE].data;
 /** Display name for tray tooltip, window title, taskbar (use KoniKoni for user-facing UI) */
 export const PRODUCT_NAME = ProductProfileNames[APP_PROFILE].display;
+export const ALL_APP_NAMES: readonly string[] = Object.values(ProductProfileNames).flatMap(profile => [profile.data, ...profile.legacy]);
 export const APP_ID = ({
   dev: 'nextwork-dev',
   'dev-prod': 'nextwork-dev-prod',

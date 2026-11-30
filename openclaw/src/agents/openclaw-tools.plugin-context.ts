@@ -1,6 +1,6 @@
 import {
-  normalizeConversationReadInvocationOrigin,
   type ConversationReadInvocationOrigin,
+  normalizeConversationReadInvocationOrigin,
 } from "../channels/plugins/conversation-read-origin.js";
 /**
  * Runtime context resolver for OpenClaw plugin tools.
@@ -19,6 +19,8 @@ import { resolveWorkspaceRoot } from "./workspace-dir.js";
 export type OpenClawPluginToolOptions = {
   agentSessionKey?: string;
   runId?: string;
+  /** Trusted runtime trigger for this tool run, such as cron or heartbeat. */
+  trigger?: string;
   agentChannel?: string;
   agentAccountId?: string;
   agentTo?: string;
@@ -102,6 +104,7 @@ export function resolveOpenClawPluginToolInputs(params: {
       agentDir: options?.agentDir,
       agentId: sessionAgentId,
       sessionKey: options?.agentSessionKey,
+      trigger: options?.trigger,
       sessionId: options?.sessionId,
       toolBindings: options?.toolBindings,
       activeProjectKeys: options?.activeProjectKeys,

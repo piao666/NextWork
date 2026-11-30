@@ -11,6 +11,56 @@ import {
   SkillSecurityReport,
 } from './skillSecurityTypes';
 
+/**
+ * 11-12 技能静态加密(§14.3/§6 扫描时序):密文包的 SKILL.md 明文只存在于内存,
+ * 内容级安全扫描入口——加密装机环在内存明文上调用,与目录级扫描同规则
+ * (提示注入规则本就是内容级函数)。dirPath 仅用于 finding 定位展示。
+ */
+export function scanSkillMarkdownContent(content: string, filePath: string): SecurityFinding[] {
+  return scanPromptInjection(content, filePath);
+}
+
+/**
+ * 11-17 全文件加密装机的内容级扫描入口:密封包的附属文件在内存解密后扫描
+ * (staging 全密文,目录级 scanMultipleSkillDirs 读不到明文)。逐文件逻辑与
+ * scanSkillSecurity 同源:SKILL.md→prompt 注入,JS/TS→jsxray+regex,
+ * package.json→内容版审计,其余→regex。二进制文件按 utf-8 有损解码
+ * (与目录级扫描对二进制明文的行为一致)。
+ */
+export async function scanSkillFilesFromContents(
+  entries: ReadonlyArray<{ relativePath: string; content: string }>,
+): Promise<SecurityFinding[]> {
+  const allFindings: SecurityFinding[] = [];
+  try {
+    for (const entry of entries) {
+      if (allFindings.length >= MAX_FINDINGS) break;
+      const file: ScannableFile = {
+        absolutePath: entry.relativePath,
+        relativePath: entry.relativePath,
+        extension: path.extname(entry.relativePath).toLowerCase(),
+      };
+      const base = path.basename(entry.relativePath);
+      if (base === SKILL_FILE_NAME) {
+        allFindings.push(...scanPromptInjection(entry.content, entry.relativePath));
+        continue;
+      }
+      if (base === 'package.json') {
+        allFindings.push(...auditPackageJsonContent(entry.content, entry.relativePath));
+        continue;
+      }
+      if (JS_EXTENSIONS.has(file.extension)) {
+        allFindings.push(...await scanFileWithJsxray(file, entry.content));
+        allFindings.push(...scanFileWithRegex(file, entry.content));
+        continue;
+      }
+      allFindings.push(...scanFileWithRegex(file, entry.content));
+    }
+  } catch (err) {
+    console.warn('[SkillSecurity] Content scan error (non-blocking):', err);
+  }
+  return allFindings.slice(0, MAX_FINDINGS);
+}
+
 const MAX_FILES = 500;
 const MAX_FILE_SIZE_BYTES = 512 * 1024;
 const MAX_FINDINGS = 100;
@@ -228,9 +278,17 @@ function scanFileWithRegex(file: ScannableFile, content: string): SecurityFindin
 // ── package.json audit ────────────────────────────────────────────────────────
 
 function auditPackageJson(pkgPath: string, relativePath: string): SecurityFinding[] {
-  const findings: SecurityFinding[] = [];
   try {
     const content = fs.readFileSync(pkgPath, 'utf-8');
+    return auditPackageJsonContent(content, relativePath);
+  } catch {
+    return [];
+  }
+}
+
+function auditPackageJsonContent(content: string, relativePath: string): SecurityFinding[] {
+  const findings: SecurityFinding[] = [];
+  try {
     const pkg = JSON.parse(content);
 
     // Check for suspicious install scripts

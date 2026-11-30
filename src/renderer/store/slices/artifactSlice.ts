@@ -57,6 +57,12 @@ interface UpdateLocalServiceProjectMetadataPayload {
   projectCandidates: ShareDeploymentProjectCandidate[];
 }
 
+interface UpdateArtifactFilePathPayload {
+  sessionId: string;
+  artifactId: string;
+  filePath: string;
+}
+
 interface ArtifactState {
   artifactsBySession: Record<string, Artifact[]>;
   previewTabsBySession: Record<string, ArtifactPreviewTab[]>;
@@ -326,6 +332,13 @@ const artifactSlice = createSlice({
       }
     },
 
+    updateArtifactFilePath(state, action: PayloadAction<UpdateArtifactFilePathPayload>) {
+      const artifact = state.artifactsBySession[action.payload.sessionId]?.find(item => item.id === action.payload.artifactId);
+      if (!artifact) return;
+      artifact.filePath = action.payload.filePath;
+      artifact.fileName = action.payload.filePath.split(/[\\/]/).pop() ?? artifact.fileName;
+    },
+
     updateLocalServiceProjectMetadata(
       state,
       action: PayloadAction<UpdateLocalServiceProjectMetadataPayload>,
@@ -446,6 +459,7 @@ const artifactSlice = createSlice({
 export const {
   setSessionArtifacts,
   addArtifact,
+  updateArtifactFilePath,
   updateLocalServiceProjectMetadata,
   selectArtifact,
   openArtifactPreviewTab,

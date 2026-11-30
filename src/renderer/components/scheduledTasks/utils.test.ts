@@ -17,6 +17,7 @@ import {
   isLocalProviderSkippedError,
   isPromptScheduleFrequencyMismatch,
   isSavedTaskModelRefTrusted,
+  isScheduledTaskBalanceShortageError,
   isScheduledTaskModelUnavailable,
   isValidCronTimeZone,
   localizeScheduledTaskDeliveryError,
@@ -33,6 +34,7 @@ function makeTask(overrides: {
   lastStatus?: ScheduledTask['state']['lastStatus'];
   lastError?: string | null;
   payloadModel?: string;
+  timeoutSeconds?: number;
 }): ScheduledTask {
   return {
     id: 'task-1',
@@ -46,6 +48,7 @@ function makeTask(overrides: {
       kind: 'agentTurn',
       message: 'hello',
       ...(overrides.payloadModel !== undefined ? { model: overrides.payloadModel } : {}),
+      ...(overrides.timeoutSeconds !== undefined ? { timeoutSeconds: overrides.timeoutSeconds } : {}),
     },
     delivery: { mode: 'none' },
     agentId: null,
@@ -70,12 +73,89 @@ function makeServerModel(id: string): Model {
 
 describe('getTaskDisplayStatus', () => {
   test('running wins over everything, including paused', () => {
-    expect(getTaskDisplayStatus(makeTask({ runningAtMs: 123, enabled: false }))).toBe(
-      TaskDisplayStatus.Running,
-    );
+    expect(
+      getTaskDisplayStatus(makeTask({ runningAtMs: Date.now() - 1_000, enabled: false })),
+    ).toBe(TaskDisplayStatus.Running);
     expect(getTaskDisplayStatus(makeTask({ lastStatus: 'running' }))).toBe(
       TaskDisplayStatus.Running,
     );
+  });
+
+  // 2026-11-13 报障（「引擎启动后显示已运行 5m7s」）：引擎冷启动窗口里渲染层拿到
+  // 的是快照残影，里面的 runningAtMs 是上一进程留下的瞬时标记；清空它的那次推送
+  // 丢了（轮询早退 / ready:false 快照回读都不经过引擎活状态）。原来 1018 行那支
+  // 判据「有值就 Running」没有任何时效闸，计时起点从此作废、数字每秒膨胀。
+  test('a concluded run (lastRunAtMs >= runningAtMs) stops counting as running', () => {
+    // 引擎收尾写 lastRunAtMs = 本轮 startedAt —— 与起飞时写的 runningAtMs 同一
+    // 毫秒值（相等或更晚都说明那一轮早收尾了）。顺序执行的前一轮起点必然更早，
+    // 所以真在跑的轮次不会命中这个判据（零误报）。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: 1_700_000_000_000,
+        lastRunAtMs: 1_700_000_000_000,
+        lastStatus: 'success',
+      })),
+    ).toBe(TaskDisplayStatus.Success);
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: 1_700_000_000_000,
+        lastRunAtMs: 1_700_000_000_500,
+        lastStatus: 'error',
+      })),
+    ).toBe(TaskDisplayStatus.Error);
+    // 映射层见 runningAtMs 有值会把 lastStatus 翻成 running（mapGatewayState 的
+    // 合流）：同源污染不得经 lastStatus === 'running' 分支 + 15 分钟闸把 Running
+    // 续回来 —— 收尾态直接走终局分类。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 60_000,
+        lastRunAtMs: Date.now() - 60_000,
+        lastStatus: 'running',
+      })),
+    ).not.toBe(TaskDisplayStatus.Running);
+  });
+
+  test('a runningAtMs beyond the wall-clock timeout stops counting as running', () => {
+    // 缺省上限对齐引擎 agentTurn 安全上限（60 分钟）+ 容差：真在跑的轮次活不到
+    // 这之外，越过它的起点一定不是这一轮。
+    const staleStartMs = Date.now() - (3_600 * 1000 + 60_000);
+    expect(
+      getTaskDisplayStatus(makeTask({ runningAtMs: staleStartMs, lastRunAtMs: null, lastStatus: 'success' })),
+    ).toBe(TaskDisplayStatus.Success);
+  });
+
+  test('the wall-clock limit honors the task timeoutSeconds', () => {
+    // 配了 60s 上限：2 分钟前的起点已经越过上限（+30s 容差），按结论判；
+    // 30 秒前的起点还在墙内，照常 Running。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 120_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 60,
+      })),
+    ).toBe(TaskDisplayStatus.Success);
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 30_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 60,
+      })),
+    ).toBe(TaskDisplayStatus.Running);
+  });
+
+  test('timeoutSeconds <= 0 falls back to the default safety limit', () => {
+    // 引擎把 ≤0 当「无上限」；渲染层不重复引擎分支，按缺省 60 分钟兜底 ——
+    // 与 isScheduledTaskTimeoutFailure 的 effectiveTimeoutSeconds 同一约定。
+    expect(
+      getTaskDisplayStatus(makeTask({
+        runningAtMs: Date.now() - 120_000,
+        lastRunAtMs: null,
+        lastStatus: 'success',
+        timeoutSeconds: 0,
+      })),
+    ).toBe(TaskDisplayStatus.Running);
   });
 
   test('disabled task shows paused regardless of last result', () => {
@@ -445,6 +525,47 @@ describe('formatScheduledTaskLastError', () => {
     expect(formatScheduledTaskRunError(rawError)).toBe(
       i18nService.t('scheduledTasksLegacyWorkspaceData'),
     );
+  });
+
+  test('unifies the pre-deduction-short-of-balance copy with the enterprise balance copy', () => {
+    // [2026-11-26 用户/测试反馈，诊断包 定时 AI行业新闻 e5049c7e] 同一轮失败：
+    // 会话错误卡（main 出口）说「当前余额不足，请企业管理员充值后继续使用」，
+    // 详情页/运行历史却说「本轮预计消耗超出当前余额，可改用消耗更低的模型继续，
+    // 或请企业管理员充值。」—— 并排看是两句。定时任务三处界面统一成企业版那句；
+    // 归类本身仍保留 InsufficientBalanceForModelCost（自动换模型依赖它）。
+    const rawError = '预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166 '
+      + '(request id: 202611260440004249265398268d9d672PFKEqD)';
+    const copy = i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+    expect(formatScheduledTaskLastError(rawError)).toBe(copy);
+    // 运行历史行与运行弹窗走同一 sibling，自动同步。
+    expect(formatScheduledTaskRunError(rawError)).toBe(copy);
+    // 技术详情仍给引擎原文（诊断用），只有展示文案被改写。
+    expect(resolveScheduledTaskErrorDetail(rawError)).toBe(rawError);
+  });
+
+  test('plain insufficient-balance errors keep the same enterprise copy', () => {
+    // 引擎洗过的 billing 模板 2026-11-26 起被 classify 判为 ProviderBillingRejected
+    // （对话页走「充值或切换账号」新文案）；定时任务侧按本会话拍板仍统一企业版
+    // 那句，现场 job.state.lastError 就是这种形态（诊断包 e5049c7e 12:30 那轮）。
+    const rawError = '⚠️ lobsterai-server (deepseek-v4.1-flash-1017) returned a billing error — '
+      + 'your API key has run out of credits or has an insufficient balance. '
+      + 'Check your lobsterai-server billing dashboard and top up or switch to another account.';
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('coworkErrorEnterpriseInsufficientBalance'),
+    );
+  });
+
+  test('isScheduledTaskBalanceShortageError separates balance from other task failures', () => {
+    // 详情页用它把余额类失败整块隐藏（含技术详情）—— 2026-11-26 两次拍板收敛；
+    // 运行历史 / 运行弹窗照常显示统一后的企业版文案。
+    expect(isScheduledTaskBalanceShortageError(
+      '预扣费额度失败, 用户剩余额度: ¥0.007926, 需要预扣费额度: ¥0.037166',
+    )).toBe(true);
+    expect(isScheduledTaskBalanceShortageError(
+      '⚠️ lobsterai-server (qwen3.5-plus) returned a billing error — your API key has run out of credits',
+    )).toBe(true);
+    expect(isScheduledTaskBalanceShortageError('Channel is required (no configured channels detected).')).toBe(false);
+    expect(isScheduledTaskBalanceShortageError('')).toBe(false);
   });
 
   test('falls back to localized copy for unrelated English task errors', () => {

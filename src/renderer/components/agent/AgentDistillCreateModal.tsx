@@ -113,7 +113,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const submitting = useRef(false);
   const [jobId, setJobId] = useState('');
   const [starting, setStarting] = useState(false);
-  const { jobs, refresh } = useDistillationJobs();
+  const { jobs, refresh } = useDistillationJobs(isOpen);
   const job = jobs.find(item => item.id === jobId);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const { availableModels } = useSelector((state: RootState) => state.model);
@@ -379,7 +379,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
 
               <div className="employee-distill-form-section">
                 <label htmlFor="employee-distill-goal">{i18nService.t('employeeDistillGoal')}<span>*</span></label>
-                <textarea id="employee-distill-goal" maxLength={DistillationLimits.Goal} value={goal} placeholder={i18nService.t('employeeDistillGoalPlaceholder')} onChange={(event) => setGoal(event.target.value)} />
+                <textarea id="employee-distill-goal" value={goal} placeholder={i18nService.t('employeeDistillGoalPlaceholder')} onChange={(event) => setGoal(event.target.value)} />
               </div>
 
               <div className="employee-distill-form-section">

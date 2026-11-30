@@ -413,6 +413,75 @@ test('换绑到同一条会话时不改动任何东西', () => {
   expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(source.id);
 });
 
+describe('getMainAgentLastWorkingDirectory（主 agent 上次工作目录，2026-11-28）', () => {
+  const insertWithCwd = (
+    id: string,
+    cwd: string,
+    options: {
+      agentId?: string | null;
+      updatedAt?: number;
+      createdAt?: number;
+      parentSessionId?: string | null;
+      forkMode?: string;
+      scheduledTaskId?: string | null;
+    } = {},
+  ): void => {
+    const now = options.updatedAt ?? Date.now();
+    db.prepare(
+      `INSERT INTO cowork_sessions (
+        id, title, claude_session_id, scheduled_task_id, status, pinned, pin_order, cwd,
+        system_prompt, model_override, execution_mode, active_skill_ids, agent_id,
+        parent_session_id, fork_mode, created_at, updated_at
+      ) VALUES (?, 't', NULL, ?, 'idle', 0, NULL, ?, '', '', 'local', '[]', ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      options.scheduledTaskId ?? null,
+      cwd,
+      options.agentId === undefined ? 'main' : options.agentId,
+      options.parentSessionId ?? null,
+      options.forkMode ?? 'none',
+      options.createdAt ?? now,
+      now,
+    );
+  };
+
+  test('没有历史对话时为空串', () => {
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('');
+  });
+
+  test('取 updated_at 最新的主 agent 对话的 cwd（不看创建时间）', () => {
+    // 好几天前建的旧对话，最近一直在用 ⇒ updated_at 最新 ⇒ 取它。
+    insertWithCwd('old-but-active', 'D:\\test', { createdAt: 1_000, updatedAt: 9_000 });
+    // 昨天新建、但没在用的对话 ⇒ 不取它。
+    insertWithCwd('new-but-idle', 'E:\\other', { createdAt: 8_000, updatedAt: 5_000 });
+    insertWithCwd('older', 'F:\\older', { createdAt: 500, updatedAt: 3_000 });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\test');
+  });
+
+  test('子任务会话、定时任务会话、数字员工会话都不算', () => {
+    insertWithCwd('real', 'D:\\real', { updatedAt: 1_000 });
+    insertWithCwd('child', 'D:\\child', { updatedAt: 5_000, parentSessionId: 'real' });
+    insertWithCwd('cron', 'D:\\cron', { updatedAt: 6_000, scheduledTaskId: 'job-1' });
+    insertWithCwd('employee', 'D:\\employee', { updatedAt: 7_000, agentId: 'writer' });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\real');
+  });
+
+  test('agent_id 为空的旧会话按主 agent 算', () => {
+    insertWithCwd('legacy', 'D:\\legacy', { updatedAt: 1_000, agentId: null });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\legacy');
+  });
+
+  test('cwd 为空的会话被跳过', () => {
+    insertWithCwd('no-cwd', '   ', { updatedAt: 5_000 });
+    insertWithCwd('has-cwd', 'D:\\has-cwd', { updatedAt: 1_000 });
+
+    expect(store.getMainAgentLastWorkingDirectory()).toBe('D:\\has-cwd');
+  });
+});
+
 test('list and search session summaries include IM platform from mappings', () => {
   insertSession('weixin-session', 'main', '[微信] group:o9cq', 2_000);
   insertSession('regular-session', 'main', '[微信] user-written title', 1_000);
@@ -753,6 +822,86 @@ test('replaceConversationMessages preserves existing timestamps and uses gateway
     { type: 'user', content: 'new user', timestamp: 3000 },
   ]);
   expect(session?.updatedAt).toBe(3000);
+});
+
+// 产物的 id 是 `artifact-local-service-${messageId}-${index}`：messageId 一漂移，
+// artifact id 就变，渲染层 `turnMessageIds.has(a.messageId)` 的归属闸门就再也挂不上
+// —— 卡片整片消失（2026-11-13 钉钉私聊 0007ba52 用户报的「之前产出的本地文件结果
+// 不显示了」）。full replace 每次重插都必须沿用本地原 id。
+test('replaceConversationMessages reuses the existing message id for identical content', () => {
+  const sid = 'sess-replace-reuse-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  insertMessage('msg-user-keep', sid, 'user', '帮我看看这个文件', '{}', 1, 1000);
+  insertMessage('msg-assistant-keep', sid, 'assistant', '好的，已生成 http://127.0.0.1:8923/x.html', '{}', 2, 2000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '帮我看看这个文件' },
+    { role: 'assistant', text: '好的，已生成 http://127.0.0.1:8923/x.html' },
+  ]);
+
+  expect(store.getSession(sid)?.messages.map((message) => message.id)).toEqual([
+    'msg-user-keep',
+    'msg-assistant-keep',
+  ]);
+});
+
+test('replaceConversationMessages aligns duplicate content by queue order', () => {
+  const sid = 'sess-replace-dup-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  // 同一 role + 同一正文出现两次（用户连问两遍「继续」是常态）。
+  insertMessage('msg-dup-1', sid, 'user', '继续', '{}', 1, 1000);
+  insertMessage('msg-dup-2', sid, 'user', '继续', '{}', 2, 2000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '继续' },
+    { role: 'user', text: '继续' },
+  ]);
+
+  // 队列语义：按本地原有顺序逐条对位，不串号、不重复消费。
+  expect(store.getSession(sid)?.messages.map((message) => message.id)).toEqual([
+    'msg-dup-1',
+    'msg-dup-2',
+  ]);
+});
+
+test('replaceConversationMessages mints new ids for entries with no local counterpart', () => {
+  const sid = 'sess-replace-new-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  insertMessage('msg-local-only', sid, 'user', '本地旧消息', '{}', 1, 1000);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '本地旧消息' },
+    { role: 'assistant', text: '权威侧新增的回复' },
+  ]);
+
+  const ids = store.getSession(sid)?.messages.map((message) => message.id) ?? [];
+  expect(ids[0]).toBe('msg-local-only');
+  // 没有本地对应项时仍发新 id，且不能与本地 id 撞。
+  expect(ids[1]).not.toBe('msg-local-only');
+  expect(ids[1]).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  );
+});
+
+test('replaceConversationMessages never reuses a preserved (tool/system) message id', () => {
+  const sid = 'sess-replace-preserved-id';
+  insertSession(sid, 'main', 'test', 500);
+
+  // 保留行的 id 不能进复用索引：否则新条目撞上 tool_use 主键，替换直接抛错。
+  insertMessage('msg-user', sid, 'user', '继续', '{}', 1, 1000);
+  insertMessage('tool-1', sid, 'tool_use', '继续', '{}', 2, 1500);
+
+  store.replaceConversationMessages(sid, [
+    { role: 'user', text: '继续' },
+    { role: 'assistant', text: '继续' },
+  ]);
+
+  const messages = store.getSession(sid)?.messages ?? [];
+  expect(new Set(messages.map((message) => message.id)).size).toBe(messages.length);
+  expect(messages.find((message) => message.type === 'tool_use')?.id).toBe('tool-1');
 });
 
 test('replaceConversationMessages never moves the session updated time backwards', () => {
@@ -1304,6 +1453,36 @@ test('agent CRUD stores working directory independently', () => {
   expect(store.getAgent(agent.id)?.workingDirectory).toBe('/tmp/docs-next');
 });
 
+test('the main agent never keeps a per-agent working directory', () => {
+  // 主 agent 新建对话一律用全局默认目录（2026-11-19 拍板）。agents.working_directory
+  // 对它没有含义，数据层不接受任何非空值——包括 profileService.save 那种拿库里
+  // 现值整行写回的调用。
+  //
+  // 2026-11-27 测试机现场：主 agent 那行存着旧首页逻辑留下的 D:\app，设置面板里
+  // 早已没有工作目录入口，用户看不到也改不掉，每次保存还被再写一遍。
+  // 预置主 agent 时夹带目录：不落库。
+  const seeded = store.createAgent({ id: 'main', name: 'Main', workingDirectory: 'D:\\app' });
+  expect(seeded.workingDirectory).toBe('');
+
+  // 更新时夹带目录：不落库，同一次更新里的其它字段照常生效。
+  const updated = store.updateAgent('main', { name: 'Renamed', workingDirectory: 'D:\\app' });
+  expect(updated?.workingDirectory).toBe('');
+  expect(updated?.name).toBe('Renamed');
+  expect(store.getAgent('main')?.workingDirectory).toBe('');
+
+  // 存量脏值：只要这一行再被保存一次（哪怕传的就是脏值本身），就被清成空。
+  db.prepare('UPDATE agents SET working_directory = ? WHERE id = ?').run('D:\\app', 'main');
+  expect(store.getAgent('main')?.workingDirectory).toBe('D:\\app');
+  store.updateAgent('main', { workingDirectory: 'D:\\app' });
+  expect(store.getAgent('main')?.workingDirectory).toBe('');
+
+  // 数字员工不受影响：预设目录照常读写。
+  const employee = store.createAgent({ name: 'Employee', workingDirectory: '/tmp/employee-project' });
+  expect(employee.workingDirectory).toBe('/tmp/employee-project');
+  expect(store.updateAgent(employee.id, { workingDirectory: '/tmp/employee-next' })?.workingDirectory)
+    .toBe('/tmp/employee-next');
+});
+
 test('deleteAgent removes its task history before an agent with the same name is recreated', () => {
   const agent = store.createAgent({ name: 'Docs Agent' });
   const session = store.createSession('Old Docs Task', '/tmp/docs-project', '', 'local', [], agent.id);
@@ -1445,6 +1624,53 @@ test('getConfig defaults OpenClaw heartbeat to disabled when config is missing',
   const config = store.getConfig();
 
   expect(config.openClawHeartbeatEnabled).toBe(false);
+});
+
+/**
+ * 自进化扫描周期的读回口径（2026-11-28）。调试用的 1/5/10 分钟档已从下拉里删除，
+ * 但**存量**落盘的分钟级小数天（1 分钟 = 1/1440 ≈ 0.0006944 天）还会留在库里。
+ * 读回时若原样放行，周期按钮会一直显示「1分钟」（下拉里却已经选不到它）。
+ * 同一个坑 2026-11-01 修过一次（c4cfcc743），11-22 恢复调试档时又改了回去 ——
+ * 这里把它钉住。
+ */
+describe('skillWorkshopScanIntervalDays 读回', () => {
+  const readBack = (raw: string) => {
+    store.setConfig({ skillWorkshopScanIntervalDays: Number(raw) });
+    return store.getConfig().skillWorkshopScanIntervalDays;
+  };
+
+  test('未设置时默认 1 天（不是 0 —— 0 是「不扫」）', () => {
+    expect(store.getConfig().skillWorkshopScanIntervalDays).toBe(1);
+  });
+
+  test('库里残留的 1 分钟（1/1440 天）读回归一到 1 天', () => {
+    expect(readBack('0.0006944444444444445')).toBe(1);
+  });
+
+  test('5 分钟、10 分钟的残留同样归一到 1 天', () => {
+    expect(readBack(String(5 / 1440))).toBe(1);
+    expect(readBack(String(10 / 1440))).toBe(1);
+  });
+
+  test('任何 (0, 1) 的小数天都归一到 1 天', () => {
+    expect(readBack('0.5')).toBe(1);
+    expect(readBack('0.999')).toBe(1);
+  });
+
+  test('0 原样保留 —— 它是「不扫」，是关掉自主进化时下发的合法值', () => {
+    expect(readBack('0')).toBe(0);
+  });
+
+  test('天档 1 / 3 / 7 原样读回', () => {
+    expect(readBack('1')).toBe(1);
+    expect(readBack('3')).toBe(3);
+    expect(readBack('7')).toBe(7);
+  });
+
+  test('超过上限 30 夹到 30；负数夹到 0', () => {
+    expect(readBack('45')).toBe(30);
+    expect(readBack('-2')).toBe(0);
+  });
 });
 
 // 原 `backfillEmptyAgentModels assigns the current default model to empty agents only`

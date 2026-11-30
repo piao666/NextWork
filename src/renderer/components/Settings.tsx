@@ -1,4 +1,4 @@
-import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, BookOpenIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -38,6 +38,7 @@ import { coworkService } from '../services/cowork';
 import { decryptSecret, decryptWithPassword, EncryptedPayload, encryptWithPassword, PasswordEncryptedPayload } from '../services/encryption';
 import { i18nService, LanguageType } from '../services/i18n';
 import { imService } from '../services/im';
+import { sortMemoryEntriesNewestFirst } from '../services/memoryManagement';
 import { formatShortcutForDisplay, getShortcutConflictSignature, getShortcutKeyFromEvent, matchesShortcut } from '../services/shortcuts';
 import {
   type ThemeDefaultChangedDetail,
@@ -70,6 +71,7 @@ import PluginsSettings, { type PluginsSettingsHandle } from './plugins/PluginsSe
 import AboutVersionRow from './settings/AboutVersionRow';
 import AccountSecuritySettings from './settings/AccountSecuritySettings';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
+import KnowledgeBaseSettings, { type KnowledgeBaseSettingsHandle } from './settings/KnowledgeBaseSettings';
 import {
   buildOpenAICompatibleChatCompletionsUrl,
   buildOpenAIConnectionTestRequestBody,
@@ -107,7 +109,7 @@ const SettingsTab = {
   AccountSecurity: 'accountSecurity',
 } as const;
 
-type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'about' | typeof SettingsTab.AccountSecurity;
+type TabType = 'general' | 'appearance' | 'coworkAgentEngine' | 'model' | 'browserWebAccess' | 'coworkMemory' | 'coworkDreaming' | 'shortcuts' | 'im' | 'email' | 'plugins' | 'knowledgeBase' | 'about' | typeof SettingsTab.AccountSecurity;
 
 const CUSTOM_MODEL_SETTINGS_ENABLED = false;
 
@@ -237,6 +239,7 @@ const SETTINGS_TAB_SHORTCUT_ACTIONS: Partial<Record<ShortcutAction, TabType>> = 
   [ShortcutAction.OpenSettingsMemory]: 'coworkMemory',
   [ShortcutAction.OpenSettingsDreaming]: 'coworkDreaming',
   [ShortcutAction.OpenSettingsPlugins]: 'plugins',
+  [ShortcutAction.OpenSettingsKnowledgeBase]: 'knowledgeBase',
   [ShortcutAction.OpenSettingsShortcuts]: 'shortcuts',
   [ShortcutAction.OpenSettingsAbout]: 'about',
 };
@@ -269,6 +272,7 @@ const SETTINGS_TAB_SHORTCUT_COMMANDS: ShortcutCommandDefinition[] = [
   { key: ShortcutAction.OpenSettingsMemory, tabLabelKey: 'coworkMemoryTitle' },
   { key: ShortcutAction.OpenSettingsDreaming, tabLabelKey: 'coworkMemoryTabDreaming' },
   { key: ShortcutAction.OpenSettingsPlugins, tabLabelKey: 'pluginsTab' },
+  { key: ShortcutAction.OpenSettingsKnowledgeBase, tabLabelKey: 'knowledgeBaseGroupTitle' },
   { key: ShortcutAction.OpenSettingsShortcuts, tabLabelKey: 'shortcuts' },
   { key: ShortcutAction.OpenSettingsAbout, tabLabelKey: 'about' },
 ].map(command => ({
@@ -920,6 +924,8 @@ const Settings: React.FC<SettingsProps> = ({
 
   // Plugin settings handle (deferred save)
   const pluginsSettingsRef = useRef<PluginsSettingsHandle>(null);
+  // Knowledge base settings handle (deferred save)：与插件页一致，取消丢弃草稿、保存才落盘。
+  const knowledgeBaseSettingsRef = useRef<KnowledgeBaseSettingsHandle>(null);
 
   // Add state for active provider
   const [activeProvider, setActiveProvider] = useState<ProviderType>(getDefaultActiveProvider());
@@ -1156,6 +1162,8 @@ const Settings: React.FC<SettingsProps> = ({
   const [showMemoryModal, setShowMemoryModal] = useState<boolean>(false);
   const [coworkMemoryRawMode, setCoworkMemoryRawMode] = useState<boolean>(false);
   const [coworkMemoryRawText, setCoworkMemoryRawText] = useState<string>('');
+  const [coworkMemoryRawRevision, setCoworkMemoryRawRevision] = useState('');
+  const [coworkMemoryEditingVersion, setCoworkMemoryEditingVersion] = useState<Pick<CoworkUserMemoryEntry, 'revision' | 'entryRef'>>({});
   const [coworkMemoryRawSaving, setCoworkMemoryRawSaving] = useState<boolean>(false);
   const [coworkMemoryExpandedIds, setCoworkMemoryExpandedIds] = useState<Set<string>>(new Set());
   const [showOpenClawRepairConfirm, setShowOpenClawRepairConfirm] = useState<boolean>(false);
@@ -2340,6 +2348,7 @@ const Settings: React.FC<SettingsProps> = ({
       console.error('Failed to load cowork memory data:', loadError);
       setCoworkMemoryEntries([]);
       setCoworkMemoryStats(null);
+      setError(loadError instanceof Error ? loadError.message : i18nService.t('coworkMemoryOperationFailed'));
     } finally {
       setCoworkMemoryListLoading(false);
     }
@@ -2354,6 +2363,7 @@ const Settings: React.FC<SettingsProps> = ({
 
   const resetCoworkMemoryEditor = () => {
     setCoworkMemoryEditingId(null);
+    setCoworkMemoryEditingVersion({});
     setCoworkMemoryDraftText('');
     setShowMemoryModal(false);
   };
@@ -2364,15 +2374,12 @@ const Settings: React.FC<SettingsProps> = ({
 
     setCoworkMemoryListLoading(true);
     try {
-      if (coworkMemoryEditingId) {
-        await coworkService.updateMemoryEntry({
-          id: coworkMemoryEditingId,
-          text,
-        });
-      } else {
-        await coworkService.createMemoryEntry({
-          text,
-        });
+      const result = coworkMemoryEditingId
+        ? await coworkService.updateMemoryEntry({ id: coworkMemoryEditingId, text, ...coworkMemoryEditingVersion })
+        : await coworkService.createMemoryEntry({ text });
+      if (result.duplicate) {
+        setError(i18nService.t('coworkMemoryDuplicate'));
+        return;
       }
       resetCoworkMemoryEditor();
       await loadCoworkMemoryData();
@@ -2384,7 +2391,9 @@ const Settings: React.FC<SettingsProps> = ({
   };
 
   const handleEditCoworkMemoryEntry = (entry: CoworkUserMemoryEntry) => {
+    setError(null);
     setCoworkMemoryEditingId(entry.id);
+    setCoworkMemoryEditingVersion({ revision: entry.revision, entryRef: entry.entryRef });
     setCoworkMemoryDraftText(entry.text);
     setShowMemoryModal(true);
   };
@@ -2392,8 +2401,8 @@ const Settings: React.FC<SettingsProps> = ({
   const handleDeleteCoworkMemoryEntry = async (entry: CoworkUserMemoryEntry) => {
     setCoworkMemoryListLoading(true);
     try {
-      await coworkService.deleteMemoryEntry({ id: entry.id });
-      if (coworkMemoryEditingId === entry.id) {
+      await coworkService.deleteMemoryEntry({ id: entry.id, revision: entry.revision, entryRef: entry.entryRef });
+      if (coworkMemoryEditingId === entry.id && coworkMemoryEditingVersion.entryRef === entry.entryRef) {
         resetCoworkMemoryEditor();
       }
       await loadCoworkMemoryData();
@@ -2411,13 +2420,14 @@ const Settings: React.FC<SettingsProps> = ({
 
   const handleEnterCoworkMemoryRawMode = async () => {
     setError(null);
-    const content = await coworkService.readMemoryFileRaw();
-    if (content === null) {
-      setError(i18nService.t('coworkMemoryRawLoadFailed'));
-      return;
+    try {
+      const snapshot = await coworkService.readMemoryFileRaw();
+      setCoworkMemoryRawText(snapshot.content);
+      setCoworkMemoryRawRevision(snapshot.revision);
+      setCoworkMemoryRawMode(true);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : i18nService.t('coworkMemoryRawLoadFailed'));
     }
-    setCoworkMemoryRawText(content);
-    setCoworkMemoryRawMode(true);
   };
 
   const handleSaveCoworkMemoryRaw = async () => {
@@ -2425,13 +2435,15 @@ const Settings: React.FC<SettingsProps> = ({
     setError(null);
     setCoworkMemoryRawSaving(true);
     try {
-      const result = await coworkService.writeMemoryFileRaw(coworkMemoryRawText);
+      const result = await coworkService.writeMemoryFileRaw(coworkMemoryRawText, coworkMemoryRawRevision);
       if (!result.success) {
         setError(result.error || i18nService.t('coworkMemoryRawSaveFailed'));
         return;
       }
       setCoworkMemoryRawMode(false);
       await loadCoworkMemoryData();
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : i18nService.t('coworkMemoryRawSaveFailed'));
     } finally {
       setCoworkMemoryRawSaving(false);
     }
@@ -2712,6 +2724,18 @@ const Settings: React.FC<SettingsProps> = ({
         }
       }
 
+      // 天问知识库开关：同样是「草稿 → 保存」——开关只改本地草稿，这里才真正写盘；
+      // 点「取消」走 onClose() 卸载本页、草稿丢弃，不会误保存。
+      if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current) {
+        const pendingChanges = knowledgeBaseSettingsRef.current.getPendingChanges();
+        if (pendingChanges) {
+          // 写前重读：避免用挂载时的旧快照整份覆盖（例如期间写入了 apiKey/kbId）。
+          const stored = (await window.electron?.tianwen?.getConfig()) ?? {};
+          await window.electron?.tianwen?.configure({ ...stored, ...pendingChanges });
+          knowledgeBaseSettingsRef.current.resetDirty();
+        }
+      }
+
       didSaveRef.current = true;
       // 1111 报障：保存成功后弹窗直接关闭、无任何反馈（钉钉开关 →「待保存」黄条 →
       // 点保存后尤其无感）。这里在关闭前发全局 toast；Toast 渲染在 App 层
@@ -2770,14 +2794,20 @@ const Settings: React.FC<SettingsProps> = ({
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => doTabChange(tab))) {
       return;
     }
+    if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current?.guardLeave(() => doTabChange(tab))) {
+      return;
+    }
     doTabChange(tab);
   }, [activeTab, doTabChange, isBackingUpOpenClawData, isRestoringOpenClawData]);
 
-  // Guarded close: check plugin dirty state before closing
+  // Guarded close: check plugin/knowledge-base dirty state before closing
   const guardedClose = useCallback(() => {
     if (accountSecuritySubmittingRef.current) return;
     if (isBackingUpOpenClawData || isRestoringOpenClawData) return;
     if (activeTab === 'plugins' && pluginsSettingsRef.current?.guardLeave(() => onClose())) {
+      return;
+    }
+    if (activeTab === 'knowledgeBase' && knowledgeBaseSettingsRef.current?.guardLeave(() => onClose())) {
       return;
     }
     onClose();
@@ -3566,6 +3596,7 @@ const Settings: React.FC<SettingsProps> = ({
       { key: 'coworkMemory' as TabType,   label: i18nService.t('coworkMemoryTitle'), icon: <BrainIcon className="h-5 w-5" /> },
       { key: 'coworkDreaming' as TabType, label: i18nService.t('coworkMemoryTabDreaming'), icon: <DreamingTabIcon className="h-5 w-5" /> },
       { key: 'plugins' as TabType,        label: i18nService.t('pluginsTab'),     icon: <PlugIcon className="h-5 w-5" /> },
+      { key: 'knowledgeBase' as TabType,  label: i18nService.t('knowledgeBaseGroupTitle'), icon: <BookOpenIcon className="h-5 w-5" /> },
       { key: 'shortcuts' as TabType,      label: i18nService.t('shortcuts'),      icon: <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="h-5 w-5"><rect x="2" y="4" width="20" height="14" rx="2" /><line x1="6" y1="8" x2="8" y2="8" /><line x1="10" y1="8" x2="12" y2="8" /><line x1="14" y1="8" x2="16" y2="8" /><line x1="6" y1="12" x2="8" y2="12" /><line x1="10" y1="12" x2="14" y2="12" /><line x1="16" y1="12" x2="18" y2="12" /><line x1="8" y1="15.5" x2="16" y2="15.5" /></svg> },
       ...(accountSecurityUserKey ? [{ key: SettingsTab.AccountSecurity, label: i18nService.t('enterpriseAuthAccountSecurity'), icon: <span aria-hidden="true" className="block h-5 w-5 bg-current" style={{ mask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat`, WebkitMask: `url("${import.meta.env.BASE_URL}new/NW_icon_safe.svg") center / 16px 16px no-repeat` }} /> }] : []),
       { key: 'about' as TabType,          label: i18nService.t('about'),          icon: <InformationCircleIcon className="h-5 w-5" /> },
@@ -4299,7 +4330,7 @@ const Settings: React.FC<SettingsProps> = ({
           { key: 'embedding' as const, titleKey: 'coworkMemoryTabEmbedding' },
         ];
         const coworkMemoryGroups: Array<{ section?: string; entries: CoworkUserMemoryEntry[] }> = [];
-        for (const entry of coworkMemoryEntries) {
+        for (const entry of sortMemoryEntriesNewestFirst(coworkMemoryEntries)) {
           const lastGroup = coworkMemoryGroups[coworkMemoryGroups.length - 1];
           if (lastGroup && (lastGroup.section ?? '') === (entry.section ?? '')) {
             lastGroup.entries.push(entry);
@@ -4403,7 +4434,7 @@ const Settings: React.FC<SettingsProps> = ({
                                     entry.text.split('\n').length > 3 || entry.text.length > 240;
                                   const isMemoryTextExpanded = coworkMemoryExpandedIds.has(entry.id);
                                   return (
-                                    <div key={entry.id} className="group px-3 py-3 text-xs transition-colors hover:bg-surface-raised/60">
+                                    <div key={entry.id + ':' + entry.entryRef} className="group px-3 py-3 text-xs transition-colors hover:bg-surface-raised/60">
                                       <div className="flex items-start justify-between gap-3">
                                         <div className="flex-1 min-w-0">
                                           <div
@@ -4488,6 +4519,7 @@ const Settings: React.FC<SettingsProps> = ({
                         autoFocus
                         className="min-h-0 w-full flex-1 resize-none bg-transparent px-5 pt-1 pb-4 text-xs font-mono leading-relaxed text-foreground focus:outline-none"
                       />
+                      {error && <p role="alert" className="px-5 pb-3 text-xs text-red-600 dark:text-red-400">{error}</p>}
                       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 px-5 py-3">
                         <button
                           type="button"
@@ -4714,6 +4746,9 @@ const Settings: React.FC<SettingsProps> = ({
             handleRef={pluginsSettingsRef}
           />
         );
+
+      case 'knowledgeBase':
+        return <KnowledgeBaseSettings handleRef={knowledgeBaseSettingsRef} />;
 
       case 'about':
         return (
@@ -5220,6 +5255,7 @@ const Settings: React.FC<SettingsProps> = ({
                   <div className="mt-1.5 text-[11px] leading-relaxed text-secondary">
                     {i18nService.t('coworkMemoryCrudMultilineHint')}
                   </div>
+                  {error && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
                 </div>
 
                 <div className="flex justify-end space-x-2 px-5 py-4">

@@ -14,7 +14,7 @@ function channelConfig(): OpenClawConfig {
 }
 
 describe("gateway startup secret surfaces", () => {
-  it("preserves source while pruning breaker-suppressed startup assignments", () => {
+  it("keeps channels intact while the crash-loop breaker suppresses autostart", () => {
     const config = channelConfig();
     const projection = resolveGatewayStartupSecretProjection({
       config,
@@ -26,10 +26,14 @@ describe("gateway startup secret surfaces", () => {
       env: {},
     });
 
+    // Regression guard: autostart suppression is owned by the channel manager.
+    // Projecting a channel-less config here would leak into the process-wide
+    // runtime snapshot and break cron delivery for the whole suppression window.
     expect(projection.sourceConfig).toBe(config);
-    expect(projection.sourceConfig.channels).toBeDefined();
-    expect(projection.assignmentConfig).toBeDefined();
-    expect(projection.assignmentConfig?.channels).toBeUndefined();
+    expect(projection.sourceConfig.channels).toEqual({
+      telegram: { botToken: "example" },
+    });
+    expect(projection.assignmentConfig).toBeUndefined();
   });
 
   it.each(["reload", "restart-check"] as const)(

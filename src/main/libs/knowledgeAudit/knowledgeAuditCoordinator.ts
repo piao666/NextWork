@@ -24,8 +24,10 @@ import {
   type KnowledgeAuditStatus,
   KnowledgeAuditStatus as Status,
   type KnowledgeAuditSubmitBatchResponse,
+  KnowledgeClaimStatusSignal,
   type KnowledgeConflictKeepChoice,
   type KnowledgeEvidenceView,
+  KnowledgeExtractionMode,
   type KnowledgeResetCloudBindingRequest,
   type KnowledgeResetCloudBindingResponse,
   type KnowledgeStaleReuploadResponse,
@@ -53,7 +55,19 @@ import {
   type TianwenUploadResult,
 } from '../../../shared/tianwen/constants';
 import { type LocalKbService,normalizeSourcePath } from '../docClassify/localKbService';
+import {
+  documentEffectiveDate,
+  hasVersionSignal,
+  isClaimDetailVariant,
+  sharedClaimCount,
+  sharedClaimKeyRatio,
+} from './claimSemantics';
 import { mapLimit } from './concurrency';
+import {
+  DOCUMENT_SIMILARITY_THRESHOLD,
+  documentSignature,
+  similarityOfSignatures,
+} from './documentSimilarity';
 import type { KnowledgeAuditModelClient, ModelJudgeInput, ModelJudgeVerdict } from './knowledgeAuditModelClient';
 import { excludeUnchangedAdmittedFiles } from './knowledgeAuditSubmission';
 import { KnowledgeConflictDecision } from './knowledgeConflictDecision';
@@ -63,9 +77,24 @@ import {
   ModelKnowledgeExtractor,
 } from './knowledgeExtractor';
 import { judgeClaimPair, type JudgeResult } from './localConflictJudge';
-import { isSupportedKnowledgeAuditFile, parseLocalDocument } from './localDocumentParser';
+import { checkTianwenUploadGate, isSupportedKnowledgeAuditFile } from './localDocumentParser';
+import {
+  disposeLocalDocumentParserWorker,
+  parseLocalDocumentInWorker,
+} from './localDocumentParserClient';
 import { LocalKnowledgeAdmission } from './localKnowledgeAdmission';
-import { type CandidateClaimPair, type KnowledgeDocRef, matchCandidateClaimPairs } from './localKnowledgeMatcher';
+import {
+  type CandidateClaimPair,
+  type DocumentFamilyKind,
+  documentFamilyKind,
+  documentTitleFamilyKind,
+  type KnowledgeDocRef,
+  matchCandidateClaimPairs,
+  normalizeDocumentTopic,
+  normalizeFileNameForRelation,
+  titleQualifierMatchesScope,
+  titleQualifierVariant,
+} from './localKnowledgeMatcher';
 import type { KnowledgeAuditJobRow, KnowledgeAuditStore } from './localKnowledgeStore';
 
 // ---------------------------------------------------------------------------
@@ -227,6 +256,19 @@ const toEvidenceViews = (claim: LocalKnowledgeClaim): KnowledgeEvidenceView[] =>
     cellRange: ev.cellRange,
   }));
 
+/** 版本演进卡片优先展示「替代/更新」声明所在的原文，其次退回第一条事实。 */
+const preferredEvidenceClaim = (claims: LocalKnowledgeClaim[]): LocalKnowledgeClaim | undefined =>
+  claims.find((claim) => claim.status === KnowledgeClaimStatusSignal.VersionSignal) ?? claims[0];
+
+/** 解析结果里的标题（解析失败时 undefined）。 */
+const parsedTitleOf = (
+  parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
+  jobId: string,
+): string | undefined => {
+  const result = parsed.get(jobId);
+  return result && result.ok ? result.document.title : undefined;
+};
+
 /** 组装模型裁决输入（§10.4：只发候选事实和证据片段，不发整篇文档）。 */
 const toModelJudgeSide = (side: {
   fileName: string;
@@ -295,6 +337,14 @@ export class KnowledgeAuditCoordinator {
 
   resolveConflictChoice(relationId: string, choice: KnowledgeConflictKeepChoice, comment?: string): { success: true } {
     return this.conflictDecision.resolve(relationId, choice, comment);
+  }
+
+  /**
+   * 应用退出时调：关掉常驻的文档解析 worker 子进程，拒绝在途与排队请求。
+   * 解析已搬到子进程（P0-4-1），不 dispose 会留下孤儿进程。
+   */
+  dispose(): void {
+    disposeLocalDocumentParserWorker();
   }
 
   async addToLocal(request: { batchId: string; fileIds: string[] }): Promise<KnowledgeUploadBatchResult> {
@@ -376,7 +426,29 @@ export class KnowledgeAuditCoordinator {
       throw new Error('提交的文件列表为空');
     }
     const supportedPaths = filePaths.filter(isSupportedKnowledgeAuditFile);
-    const ignoredCount = filePaths.length - supportedPaths.length;
+    // 上传门禁（格式白名单 ∩ 50 MB）**先于** doRunBatch 的冲突检查分支执行：无论
+    // 「自动冲突检查」开关开没开，送检前都要过这道闸。关闭时批次走 runMinimalAuditPhases，
+    // 不调用 parseLocalDocument，没有这道闸超大文件会一路放行到云端；格式白名单同时把
+    // NextWork 本地可解析、天问不接受的 html/htm 挡掉。批大小上限仍按 supportedPaths 计
+    // （只对支持格式做 stat，不 stat 不支持的原始路径，保持现有语义）。legacy /
+    // resumePendingJobs 的历史任务不经过这里，只在 uploadSelected 再 gate 一次。
+    const acceptedPaths: string[] = [];
+    let blockedFormatCount = 0;
+    let oversizedCount = 0;
+    for (const filePath of supportedPaths) {
+      const gate = checkTianwenUploadGate(filePath);
+      if (gate.ok === false) {
+        if (gate.code === KnowledgeAuditErrorCode.FileTooLarge) {
+          oversizedCount += 1;
+        } else {
+          blockedFormatCount += 1;
+        }
+      } else {
+        acceptedPaths.push(filePath);
+      }
+    }
+    // 格式不支持的（含 html/htm）与原本就不支持的一并静默忽略。
+    const ignoredCount = filePaths.length - supportedPaths.length + blockedFormatCount;
     if (supportedPaths.length > KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles) {
       throw new Error(`单批次文件数超过限制 ${KNOWLEDGE_AUDIT_PARSE_LIMITS.maxBatchFiles}`);
     }
@@ -397,7 +469,7 @@ export class KnowledgeAuditCoordinator {
     // 新加入的文档不受影响，照常全量检测。
     const submittedPaths: string[] = [];
     let updatedCount = 0;
-    for (const filePath of supportedPaths) {
+    for (const filePath of acceptedPaths) {
       // 先走更新分支：让本地记录的内容哈希/大小/时间与源文件保持如实（即使这次要建检测任务）。
       const outcome = await this.applyAdmittedDocumentUpdate(filePath, updateScope);
       if (outcome === UpdateOutcome.Updated) updatedCount += 1;
@@ -461,9 +533,10 @@ export class KnowledgeAuditCoordinator {
       batchId,
       jobIds,
       // 内容未变的重复提交（更新分支静默消化 + 判重跳过），如实计入“跳过”。
-      skippedCount: supportedPaths.length - updatedCount - finalPaths.length,
+      skippedCount: acceptedPaths.length - updatedCount - finalPaths.length,
       ...(updatedCount > 0 ? { updatedCount } : {}),
       ...(ignoredCount > 0 ? { ignoredCount } : {}),
+      ...(oversizedCount > 0 ? { oversizedCount } : {}),
     };
   }
 
@@ -706,7 +779,7 @@ export class KnowledgeAuditCoordinator {
       }
     }
     const newFileId = newId('kref');
-    const result = await parseLocalDocument({
+    const result = await parseLocalDocumentInWorker({
       fileId: newFileId,
       filePath: doc.filePath,
       fileHash,
@@ -843,6 +916,9 @@ export class KnowledgeAuditCoordinator {
   private async doRunBatch(batchId: string): Promise<void> {
     if (this.runningBatches.has(batchId)) return;
     this.runningBatches.add(batchId);
+    // 关闭「自动冲突检查」时整条准入流水线（解析 + 提取 + 比较）都不跑，
+    // 直接入库；但仍需算哈希并写最小事实行，admit 才拿得到 fileHash。
+    const conflictDetectionEnabled = this.deps.getTianwenConfig()?.autoConflictCheck === true;
     try {
       this.pruneMissingJobs();
       // 重启恢复（§12.2）：awaiting_review / ready_for_selection / 上传中
@@ -859,14 +935,16 @@ export class KnowledgeAuditCoordinator {
       const jobs = this.deps.store
         .listJobs({ ownerScope: this.deps.getOwnerScope(), batchId })
         .filter((job) => !terminalStatuses.has(job.status));
-      const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>();
+      const parsed = new Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>();
       const knowledgeByJob = new Map<string, LocalDocumentKnowledge>();
 
       // 阶段 1：hashing + parsing + extracting（受限并发，上限 4）。
       // 解析是同步 CPU、提取是网络等待：并发主要让提取请求相互重叠；总并发由
       // mapLimit 封顶，且全局执行队列保证同一时刻只有一个批次在跑。
       await mapLimit(jobs, KNOWLEDGE_AUDIT_MODEL_CONCURRENCY, (job) =>
-        this.runParsingPhases(job, parsed, knowledgeByJob));
+        conflictDetectionEnabled
+          ? this.runParsingPhases(job, parsed, knowledgeByJob)
+          : this.runMinimalAuditPhases(job));
 
       // 阶段 2 前置：收集解析阶段回写的文件哈希（整文件级同内容判定用）。
       const fileHashByJobId = new Map<string, string>();
@@ -878,7 +956,7 @@ export class KnowledgeAuditCoordinator {
       // 阶段 2：批次全部解析完成后再比较（§6.1）。比较/入库的任何异常都不允许
       // 让整批中断或让任务永久卡在「检测中」：出错按「无冲突」放开（fail-open）。
       try {
-        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId);
+        await this.runComparisonPhases(batchId, jobs, knowledgeByJob, fileHashByJobId, parsed, conflictDetectionEnabled);
       } catch (error) {
         console.error(`[KnowledgeAudit] comparison phase aborted; releasing batch as no-conflict: ${batchId}`, error);
       }
@@ -919,9 +997,102 @@ export class KnowledgeAuditCoordinator {
       : this.isJobInvalidated(pair.right.fileId));
   }
 
+  /**
+   * 文档级版本族判断（与事实是否配对无关）：
+   * 1. 文件名/标题带版本号（v1/v2、第 N 版）→ version；
+   * 2. 标题主题相同，且任一侧正文有明确版本信号（替代/更新/延期）或不同生效日期 → version；
+   * 3. 标题只差一个短限定词（精简/详细、北京/上海、摘要/全文）→ variant；
+   * 4. 一篇的事实集合是另一篇的真子集（详略不同，且没有同属性矛盾）→ variant。
+   *
+   * 第 3/4 条不枚举具体词：短限定词用公共前后缀比例判断，详略关系用事实覆盖判断。
+   */
+
+  /** 取文档签名；给了缓存则按 fileId 记忆（比较阶段同一篇会与多个对侧配对）。 */
+  private documentSignatureFor(
+    doc: KnowledgeDocRef,
+    cache?: Map<string, Set<string>>,
+  ): Set<string> {
+    const cached = cache?.get(doc.fileId);
+    if (cached) return cached;
+    const signature = documentSignature({
+      summary: doc.knowledge.summary,
+      keywords: doc.knowledge.keywords,
+      claims: doc.knowledge.claims,
+    });
+    cache?.set(doc.fileId, signature);
+    return signature;
+  }
+
+  private documentFamilyForPair(
+    left: KnowledgeDocRef,
+    right: KnowledgeDocRef,
+    signatureCache?: Map<string, Set<string>>,
+  ): DocumentFamilyKind | null {
+    const fileFamily = documentFamilyKind(
+      normalizeFileNameForRelation(left.fileName),
+      normalizeFileNameForRelation(right.fileName),
+    );
+    if (fileFamily) return fileFamily;
+    const titleFamily = documentTitleFamilyKind(left.title, right.title);
+    if (titleFamily) return titleFamily;
+    const leftTopic = normalizeDocumentTopic(left.title);
+    const rightTopic = normalizeDocumentTopic(right.title);
+    if (leftTopic && leftTopic === rightTopic) {
+      if (hasVersionSignal(left.knowledge.claims) || hasVersionSignal(right.knowledge.claims)) {
+        return 'version';
+      }
+      // 同主题、不同生效日期：后生效的一份替代前一份（如 A口径 / B口径）。
+      // 但不能只凭标题主题撞名 + 日期不同就判版本演进——两个无关项目
+      // （如都叫「项目计划」、都有「上线时间」但内容毫不相干）会因此被误报成
+      // 假版本演进。必须同时满足「同一份东西」的内容证据：
+      // 共享事实键（同主体+同属性）>= 2，或正文摘要相似度达到文档级阈值。
+      const leftFrom = documentEffectiveDate(left.knowledge.claims);
+      const rightFrom = documentEffectiveDate(right.knowledge.claims);
+      if (leftFrom && rightFrom && leftFrom !== rightFrom) {
+        const sharedKeys = sharedClaimCount(left.knowledge.claims, right.knowledge.claims);
+        const contentSimilarity = similarityOfSignatures(
+          this.documentSignatureFor(left, signatureCache),
+          this.documentSignatureFor(right, signatureCache),
+        );
+        if (sharedKeys >= 2 || contentSimilarity >= DOCUMENT_SIMILARITY_THRESHOLD) return 'version';
+        // 同主题 + 日期不同，但内容不相似、也没有共享事实：这是两个无关项目
+        // 恰好撞了标题（如都叫「项目计划」、都写「上线时间」），不是同一份文档。
+        // 当作不同侧面跳过事实比较，避免误报成假版本演进或日期冲突。
+        return 'variant';
+      }
+    }
+
+    // 标题/事实覆盖已经能确认的详略关系。
+    if (isClaimDetailVariant(left.knowledge.claims, right.knowledge.claims)) return 'variant';
+
+    // 文档级相似度：用摘要 + 关键词 + 事实做本地表示，判断两篇是不是在讲同一份东西。
+    const similarity = similarityOfSignatures(
+      this.documentSignatureFor(left, signatureCache),
+      this.documentSignatureFor(right, signatureCache),
+    );
+    const sameDocument = similarity >= DOCUMENT_SIMILARITY_THRESHOLD
+      || titleQualifierVariant(left.title, right.title);
+    if (!sameDocument) return null;
+
+    // 标题差异对应适用范围（生产版/北京版）时，仍按事实比较，不能当详略跳过。
+    if (titleQualifierMatchesScope(left.title, right.title, left.knowledge.claims, right.knowledge.claims)) {
+      return null;
+    }
+
+    // 共享事实键比例低 = 两篇在讲同一主题的不同侧面/不同详细程度；
+    // 比例高 = 同一份文档的不同取值，交给事实级裁决（真实冲突或 same_fact）。
+    // 事实太少（<4 条共享）时比率没有统计意义，只信标题/事实覆盖这类明确信号。
+    const sharedCount = sharedClaimCount(left.knowledge.claims, right.knowledge.claims);
+    if (sharedCount < 4) {
+      return titleQualifierVariant(left.title, right.title) ? 'variant' : null;
+    }
+    if (sharedClaimKeyRatio(left.knowledge.claims, right.knowledge.claims) < 0.6) return 'variant';
+    return null;
+  }
+
   private async runParsingPhases(
     job: KnowledgeAuditJobRow,
-    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocument>>>,
+    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
   ): Promise<void> {
     const store = this.deps.store;
@@ -957,7 +1128,7 @@ export class KnowledgeAuditCoordinator {
       store.updateJob(job.jobId, { status: Status.Parsing });
       this.emit(job.jobId, job.batchId, Status.Parsing);
 
-      const result = await parseLocalDocument({
+      const result = await parseLocalDocumentInWorker({
         fileId: job.jobId,
         filePath: job.filePath,
         fileHash,
@@ -1023,16 +1194,85 @@ export class KnowledgeAuditCoordinator {
     }
   }
 
+  /**
+   * 关闭「自动冲突检查」时的最小准入：不解析、不提取事实，但仍要算文件哈希并写一条
+   * 最小事实行。原因有两条：
+   * 1) admit() 会重算文件哈希并要求与 job.fileHash 相等；submitBatch 建任务时 fileHash
+   *    为空串，不落哈希则准入永远因 HashChanged 失败；
+   * 2) 「未同步」徽标（handlers.getStaleTianwenDocumentId）与覆盖重传的云端句柄结转
+   *    （读 previousRow）都依赖这条事实行。
+   * 直接进 ready_for_selection，比较阶段不再产生任何冲突关系。
+   */
+  private async runMinimalAuditPhases(job: KnowledgeAuditJobRow): Promise<void> {
+    const store = this.deps.store;
+    try {
+      if (this.isJobInvalidated(job.jobId)) return;
+      store.updateJob(job.jobId, { status: Status.Hashing });
+      this.emit(job.jobId, job.batchId, Status.Hashing);
+
+      const fileHash = await sha256OfFile(job.filePath);
+      if (this.isJobInvalidated(job.jobId)) return;
+      const fileMtimeMs = fs.existsSync(job.filePath) ? Math.round(fs.statSync(job.filePath).mtimeMs) : undefined;
+      store.updateJob(job.jobId, { fileHash, fileMtimeMs });
+
+      // 同路径先前行的上传状态结转：与解析阶段一致，不能丢弃云端句柄
+      // （uploadedFileHash 仍描述云端那份内容，构成“不同步”语义）。
+      const previousRow = store.findHistoryDocumentByPath(job.ownerScope, job.filePath);
+      store.saveLocalDocument({
+        fileId: job.jobId,
+        ownerScope: job.ownerScope,
+        tenantId: job.tenantId,
+        knowledgeBaseId: job.knowledgeBaseId,
+        filePath: job.filePath,
+        fileName: job.fileName,
+        fileHash,
+        fileMtimeMs,
+        title: job.fileName,
+        knowledge: {
+          fileId: job.jobId,
+          summary: '',
+          keywords: [],
+          entities: [],
+          claims: [],
+          extractionMode: KnowledgeExtractionMode.Rules,
+          extractionConfidence: 0,
+          extractedAt: Date.now(),
+        },
+        uploaded: previousRow?.uploaded,
+        tianwenDocumentId: previousRow?.tianwenDocumentId,
+        uploadedFileHash: previousRow?.uploadedFileHash,
+      });
+
+      store.updateJob(job.jobId, { status: Status.ReadyForSelection });
+      this.emit(job.jobId, job.batchId, Status.ReadyForSelection);
+    } catch (error) {
+      if (this.isJobInvalidated(job.jobId)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      store.updateJob(job.jobId, {
+        status: Status.Failed,
+        errorCode: KnowledgeAuditErrorCode.Internal,
+        errorMessage: message,
+      });
+      this.emit(job.jobId, job.batchId, Status.Failed);
+    }
+  }
+
   private async runComparisonPhases(
     batchId: string,
     jobs: Array<NonNullable<ReturnType<KnowledgeAuditStore['getJob']>>>,
     knowledgeByJob: Map<string, LocalDocumentKnowledge>,
     fileHashByJobId: Map<string, string>,
+    parsed: Map<string, Awaited<ReturnType<typeof parseLocalDocumentInWorker>>>,
+    conflictDetectionEnabled: boolean,
   ): Promise<void> {
     const store = this.deps.store;
     const ownerScope = this.deps.getOwnerScope();
-
-    for (const job of jobs) {
+    // 「自动冲突检查」关闭时不比较：不写任何冲突关系（等价于“无冲突”），只走下面的终态
+    // 循环把任务放开为 ready_for_selection。事实行已在准入阶段写好（最小或完整），入库不受影响。
+    // 文档签名缓存：同一批文档互为对侧、又各自与历史文档配对，签名按 fileId
+    // 只算一次，避免每个文档对都重建（大批次 × 200 条历史时的主进程同步开销）。
+    const signatureCache = new Map<string, Set<string>>();
+    for (const job of conflictDetectionEnabled ? jobs : []) {
       const knowledge = knowledgeByJob.get(job.jobId);
       if (!knowledge) continue; // 解析失败的 job 不参与比较。
       if (this.isJobInvalidated(job.jobId)) continue; // 已被同路径重提交失效。
@@ -1048,6 +1288,7 @@ export class KnowledgeAuditCoordinator {
           fileId: other.jobId,
           fileName: other.fileName,
           filePath: other.filePath,
+          title: parsedTitleOf(parsed, other.jobId),
           keywords: knowledgeByJob.get(other.jobId)?.keywords ?? [],
           knowledge: knowledgeByJob.get(other.jobId)!,
           isHistory: false,
@@ -1071,6 +1312,7 @@ export class KnowledgeAuditCoordinator {
             fileId: doc.fileId,
             fileName: doc.fileName,
             filePath: doc.filePath,
+            title: doc.title,
             keywords: doc.knowledge.keywords,
             knowledge: doc.knowledge,
             isHistory: true,
@@ -1142,23 +1384,60 @@ export class KnowledgeAuditCoordinator {
         });
       }
 
-      const matchResult = matchCandidateClaimPairs(
-        {
-          fileId: job.jobId,
-          fileName: job.fileName,
-          filePath: job.filePath,
-          keywords: knowledge.keywords,
-          knowledge,
-          isHistory: false,
+      const leftDoc: KnowledgeDocRef = {
+        fileId: job.jobId,
+        fileName: job.fileName,
+        filePath: job.filePath,
+        title: parsedTitleOf(parsed, job.jobId),
+        keywords: knowledge.keywords,
+        knowledge,
+        isHistory: false,
+        jobId: job.jobId,
+        fileHash: leftFileHash,
+      };
+
+      // —— 文档级版本族收口（先于事实级比较）——
+      // 同一份逻辑文档的「版本号」或「详细程度变体」不按事实逐条报冲突：
+      // - version：整对只出一条 supersedes，不展开每条事实差异；
+      // - variant：同一主题的不同详细程度（精简版/详细版），不构成冲突。
+      const comparableDocs: KnowledgeDocRef[] = [];
+      for (const other of representatives) {
+        const family = this.documentFamilyForPair(leftDoc, other, signatureCache);
+        if (!family) {
+          comparableDocs.push(other);
+          continue;
+        }
+        if (family !== 'version') continue;
+        const sameContent = Boolean(leftFileHash && other.fileHash && leftFileHash === other.fileHash);
+        if (sameContent) continue; // 内容相同的一对交给 duplicate 关系。
+        const leftClaim = preferredEvidenceClaim(knowledge.claims);
+        const rightClaim = preferredEvidenceClaim(other.knowledge.claims);
+        store.saveRelation({
+          relationId: `rel-ver-${[job.jobId, other.fileId].sort().join('::')}`,
+          ownerScope,
+          tenantId: job.tenantId,
+          knowledgeBaseId: job.knowledgeBaseId,
+          batchId,
           jobId: job.jobId,
-          fileHash: leftFileHash,
-        },
-        representatives,
-      );
-      const candidates = matchResult.pairs;
-      if (matchResult.truncated) {
-        store.updateJob(job.jobId, { detectionTruncated: true });
+          leftFileId: job.jobId,
+          rightFileId: other.fileId,
+          rightIsHistory: other.isHistory,
+          rightFileName: other.fileName,
+          relationType: KnowledgeRelationType.Supersedes,
+          confidence: 0.85,
+          subject: '文档版本',
+          predicate: '文档版本',
+          scopeOverlap: true,
+          timeOverlap: 'yes',
+          reason: '同一文档的不同版本，按版本演进处理（每个文档对只提示一次）',
+          recommendation: 'suggest_supersedes',
+          leftEvidence: leftClaim ? toEvidenceViews(leftClaim) : [],
+          rightEvidence: rightClaim ? toEvidenceViews(rightClaim) : [],
+        });
       }
+
+      const matchResult = matchCandidateClaimPairs(leftDoc, comparableDocs);
+      const candidates = matchResult.pairs;
 
       // 先同步算规则裁决，并按原始顺序确定性地占用模型裁决预算；
       // 再把需要咨询模型的对按上限并发提交（网络等待），最后按原顺序落库。
@@ -1191,10 +1470,15 @@ export class KnowledgeAuditCoordinator {
           this.deps.modelClient !== null
           && this.deps.modelClient !== undefined
           && modelJudged < KNOWLEDGE_AUDIT_CANDIDATE_BUDGETS.maxModelJudgmentsPerBatch
-          && (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+          && (
+            // 「仅记录、不判定冲突」的 uncertain（版本号差异等）不咨询模型，
+            // 避免模型把它升级成阻断冲突。
+            (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+              && ruleVerdict.recommendation !== 'none')
             || (ruleVerdict.confidence
               >= KNOWLEDGE_AUDIT_CONFIDENCE.possibleThreshold
-              && ruleVerdict.confidence < KNOWLEDGE_AUDIT_CONFIDENCE.highThreshold));
+              && ruleVerdict.confidence < KNOWLEDGE_AUDIT_CONFIDENCE.highThreshold)
+          );
         if (needsModel) modelJudged += 1;
         planned.push({
           pair,
@@ -1230,21 +1514,25 @@ export class KnowledgeAuditCoordinator {
         let verdict = ruleVerdict;
         if (modelInput && modelVerdict) {
           // §8.3 兜底不可绕过：缺双边证据时模型结论不得为 contradicts/supersedes。
+          // 同理，规则已判定「范围不重叠 / 取值不可比」时，不允许模型把差异升级成冲突。
           const lacksEvidence = !ruleVerdict.evidenceBothSides;
           const modelAssertsBlocking =
             modelVerdict.relationType === KnowledgeRelationType.Contradicts
             || modelVerdict.relationType === KnowledgeRelationType.Supersedes;
-          verdict = {
-            ...ruleVerdict,
-            relationType: lacksEvidence && modelAssertsBlocking
-              ? KnowledgeRelationType.Uncertain
-              : modelVerdict.relationType,
-            confidence: modelVerdict.confidence,
-            scopeOverlap: modelVerdict.scopeOverlap,
-            timeOverlap: modelVerdict.timeOverlap,
-            reason: modelVerdict.reason,
-            recommendation: modelVerdict.recommendation,
-          };
+          const ruleAllowsBlocking = ruleVerdict.scopeOverlap
+            && (ruleVerdict.relationType === KnowledgeRelationType.Uncertain
+              || ruleVerdict.relationType === KnowledgeRelationType.Contradicts);
+          verdict = modelAssertsBlocking && (lacksEvidence || !ruleAllowsBlocking)
+            ? ruleVerdict
+            : {
+              ...ruleVerdict,
+              relationType: modelVerdict.relationType,
+              confidence: modelVerdict.confidence,
+              scopeOverlap: modelVerdict.scopeOverlap,
+              timeOverlap: modelVerdict.timeOverlap,
+              reason: modelVerdict.reason,
+              recommendation: modelVerdict.recommendation,
+            };
         }
         // 模型 null（不可用/超时/非 JSON）→ 保留规则结果（§18 降级）。
 
@@ -1291,8 +1579,7 @@ export class KnowledgeAuditCoordinator {
     // 冲突组双侧文档都被阻断（镜像关系归属一侧，双侧判断）。
     for (const job of jobs) {
       if (!knowledgeByJob.has(job.jobId)) continue;
-      // 重读 job：parseCoverage/detectionTruncated 在解析阶段已回写；
-      // 已被外部失效/取消的任务不覆盖终态。
+      // 重读 job：已被外部失效/取消的任务不覆盖终态。
       const current = store.getJob(job.jobId);
       if (!current || current.status === Status.Failed || current.status === Status.Cancelled) continue;
       const unresolved = store.listUnresolvedRelations({ ownerScope, batchId });
@@ -1304,13 +1591,8 @@ export class KnowledgeAuditCoordinator {
           && isBlockingRelation(rel.relationType, rel.confidence),
       );
       const nextStatus = hasBlocking ? Status.AwaitingReview : Status.ReadyForSelection;
-      // §7.1：覆盖率过低不得输出“无冲突”结论 → 标记截断，
-      // 由 UI 明示“检测范围已截断/结果可能不完整”，用户手动选择即承担风险。
-      const lowCoverage = current.parseCoverage !== undefined && current.parseCoverage < 0.5;
-      store.updateJob(job.jobId, {
-        status: nextStatus,
-        ...(lowCoverage || current.detectionTruncated ? { detectionTruncated: true } : {}),
-      });
+      // 暂不用 parseCoverage / detectionTruncated 闸：截断不再阻断自动入库（截断只进 warnings）。
+      store.updateJob(job.jobId, { status: nextStatus });
       this.emit(job.jobId, batchId, nextStatus);
     }
   }
@@ -1404,8 +1686,11 @@ export class KnowledgeAuditCoordinator {
 
       // 上传的就是被检的那份源文件（知识库不存副本，本地记录与任务共用同一条路径）。
       const uploadPath = job.filePath;
-      if (!isSupportedKnowledgeAuditFile(uploadPath)) {
-        results.push({ fileId, ok: false, errorCode: KnowledgeAuditErrorCode.UnsupportedFormat });
+      // 统一上传门禁（格式 ∩ 50 MB）；legacy / resumePendingJobs 的历史任务只在这里被 gate 到。
+      // 文件缺失时门禁放行（ok:true），由下面的 checkUploadGate 报 FileMissing。
+      const uploadGate = checkTianwenUploadGate(uploadPath);
+      if (uploadGate.ok === false) {
+        results.push({ fileId, ok: false, errorCode: uploadGate.code, errorMessage: uploadGate.message });
         continue;
       }
       // 放行校验（主进程重新读取状态和文件哈希，§15）。
@@ -1526,7 +1811,7 @@ export class KnowledgeAuditCoordinator {
 
   // —— 重启恢复（§12.2）——
 
-  async resumePendingJobs(): Promise<number> {
+  async resumePendingJobs(options?: { budgetMs?: number }): Promise<number> {
     this.pruneMissingJobs();
     const jobs = this.deps.store.listResumableJobs(this.deps.getOwnerScope());
 
@@ -1540,11 +1825,25 @@ export class KnowledgeAuditCoordinator {
 
     const rerunnable = jobs.filter((job) => job.status !== Status.Uploading);
     const batches = new Set(rerunnable.map((job) => job.batchId));
+    // 墙钟预算：解析大文档是同步 CPU，启动恢复不能让批次循环无限期占住主进程事件
+    // 循环。超预算即停，剩余批次保持可恢复状态，留给下次启动继续。未传预算时不设限。
+    const deadline = options?.budgetMs != null ? Date.now() + options.budgetMs : Number.POSITIVE_INFINITY;
+    let resumedBatches = 0;
     for (const batchId of batches) {
+      if (Date.now() >= deadline) {
+        console.warn(
+          `[KnowledgeAudit] resume budget exhausted; ${batches.size - resumedBatches} batch(es) deferred to next start`,
+        );
+        break;
+      }
       await this.runBatch(batchId);
+      resumedBatches += 1;
+      // 让出一个宏任务：批次之间给事件循环喘口气（窗口绘制、IPC、定时器才能插进来），
+      // 否则连续批次会把主进程饿死。
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
     this.admission.admitCleanJobs();
-    return batches.size;
+    return resumedBatches;
   }
 
   // —— 推送 ——

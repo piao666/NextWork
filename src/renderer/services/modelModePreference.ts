@@ -771,6 +771,14 @@ export function reconcileSessionModelMode(
   if (!sid) return;
   if (readSessionModelMode(sid) !== 'manual') return;
   if ((sessionModelOverride?.trim() ?? '')) return;
+  // 2026-11-16：手选存档在场 = 不是脏数据。真实病灶形状是「首页手选模型 → 发消息」
+  // 的 temp- 会话窗口：override 要等 startSession 之后的 patchSession 才写进真会话，
+  // temp 名下永远只有 SESSION_MANUAL_MODEL_KEY 存档、没有 override —— 原判据把它当
+  // 脏记录清成 auto，用户的手选意图在提交前就被抹掉（实测：选 xjyh-ds-flash 发
+  // 「你好」，主进程按 auto 跑 agent 默认 deepseek，日志
+  // `reconcile temp-…: manual → auto (no override on the session)`）。真脏记录
+  // （09-28 那批 pin 出来的历史会话）没有手选存档，照样清。
+  if (readSessionManualModel(sid)) return;
   logModeStore(`reconcile ${sid}: manual → auto (no override on the session)`);
   writeSessionModelMode(sid, 'auto');
 }

@@ -7,6 +7,19 @@ official: true
 
 # Requirements for Outputs
 
+## Never quit Office COM (hard rule)
+
+**Never** create an Office COM object (`New-Object -ComObject Excel.Application` / `Word.Application` / `PowerPoint.Application`, `GetTypeFromProgID`, or `CreateObject`) and then call `Application.Quit()`.
+
+Why: on Windows these applications are **single-instance COM servers**. When the user already has Excel open, COM attaches to **the user's running instance**, and `Quit()` closes the user's application window — the workbook they are editing and any unsaved changes are lost.
+
+Do this instead:
+
+- Work on file contents with openpyxl (or this skill's scripts). Excel does not need to be running.
+- If COM is truly required: only call `Workbook.Close()` on the workbook you opened, **never `Application.Quit()`**. Probe first with `[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')` and, when an instance exists, operate only on your own workbook.
+
+The exec layer enforces this: a command that combines Office COM creation with `Quit` is rejected before it runs.
+
 ## All Excel files
 
 ### Zero Formula Errors

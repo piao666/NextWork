@@ -8,18 +8,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
-import { type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
+import { AgentProfileMetadataLimits, type DistillationJob, ProfileFile, type ProfileSnapshot } from '../../../shared/agentDistillation/contracts';
 import { agentService, getMarketEmployeeId } from '../../services/agent';
 import { waitForAgentCollaborationSave } from '../../services/agentCollaboration';
 import { unwrapDistillation } from '../../services/agentDistillation';
 import { getProfileValidationError } from '../../services/agentProfileValidation';
 import { coworkService } from '../../services/cowork';
+import { employeeMarketService, type MarketEmployee, type MarketPrimary } from '../../services/employeeMarket';
+import { finishEmployeeMarketTiming, markEmployeeMarketTiming, MarketStage } from '../../services/employeeMarketPerformance';
 import { getEmployeeInitialProfile, updateEmployeeProfile } from '../../services/employeeProfile';
 import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
-import { type Employee, type EmployeeCascadePrimaryNode, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
+import { type Employee, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
-import { skillService } from '../../services/skill';
+import { buildMarketEncryptedMeta, skillService } from '../../services/skill';
 import { websocketService } from '../../services/websocket';
 import { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
@@ -186,14 +188,17 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const agents = useSelector((state: RootState) => state.agent.agents);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const isLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
+  const marketAccountKey = useSelector((state: RootState) => JSON.stringify([
+    state.login.isLoggedIn, state.login.userInfo?.id, state.login.userInfo?.enterpriseId, state.login.userInfo?.deptId,
+  ]));
 
   // 只有�?currentAgentId 不是 'main' 时才使用它初始化
   const initialSelectedId = currentAgentId !== 'main' ? currentAgentId : null;
   const [activeTab, setActiveTab] = useState<TabType>('pending');
   const [primaryCategories, setPrimaryCategories] = useState<EmployeePrimaryCategory[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(initialSelectedId);
-  const [marketEmployees, setMarketEmployees] = useState<Employee[]>([]); // 当前显示的员工列表（受分类和搜索影响�?
-  const [allMarketEmployees, setAllMarketEmployees] = useState<Employee[]>([]); // 所有员工列表（不受分类和搜索影响）
+  const [marketEmployees, setMarketEmployees] = useState<MarketEmployee[]>([]); // 当前显示的员工列表（受分类和搜索影响�?
+  const [loadedMarketEmployees, setLoadedMarketEmployees] = useState<MarketEmployee[]>([]);
   const [updatableCount, setUpdatableCount] = useState<number>(0); // 可更新的员工数量
   const [categories, setCategories] = useState<EmployeeCategory[]>([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
@@ -251,13 +256,10 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const marketLoadRequestIdRef = useRef(0);
   // 性能埋点：记录最近一次完整市场加载的起点，用于统计"数据→渲染"耗时
   const marketLoadStartRef = useRef(0);
-  const marketPrevLoadingRef = useRef(true);
   const marketRenderLoggedRef = useRef(0);
   const hasAppliedInitialPrimaryTabRef = useRef(false);
   const hasLoadedPrimaryCategoriesRef = useRef(false);
-  // 级联树快照：进入市场时一次拉取「一级→二级→员工」全量，搜索/切tab/更新均从快照派生，
-  // WebSocket 推送时重新拉取刷新快照
-  const cascadeTreeRef = useRef<EmployeeCascadePrimaryNode[]>([]);
+  const cascadeTreeRef = useRef<MarketPrimary[]>([]);
   // 保存最新的 loadEmployeesBySearch，使搜索 effect 仅依赖 searchKeyword，
   // 避免 loadMarketData 写入 selectedCategoryId 导致回调标识变化而触发冗余重载
   const loadEmployeesBySearchRef = useRef<(keyword: string) => void>(() => {});
@@ -266,6 +268,18 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const lastAppliedSearchKeywordRef = useRef('');
   const activePrimaryCategoryId = getPrimaryCategoryIdFromTab(activeTab);
   const currentPrimaryCategoryId = activePrimaryCategoryId;
+
+  // 用户手动切换 tab：初始 tab 的自动应用让位于用户已做出的选择，
+  // 否则市场数据（一级分类）加载完成时会把用户已点开的「我的数字分身」
+  // 覆盖回第一个分类 tab（未加载完成时点击尤其如此）
+  const selectTab = useCallback((tab: TabType) => {
+    hasAppliedInitialPrimaryTabRef.current = true;
+    setActiveTab(tab);
+  }, []);
+  const marketTabRef = useRef(activeTab);
+  marketTabRef.current = activeTab;
+  const marketLifecycleRef = useRef(0);
+  const appliedRefreshRef = useRef(0);
   // @ts-ignore - used in JSX
 
 
@@ -330,142 +344,102 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     };
   }, [updatePrimaryTabScrollButtons]);
 
+  const cancelMarketRequests = useCallback(() => {
+    marketLifecycleRef.current++;
+    marketLoadRequestIdRef.current++;
+  }, []);
+
   const loadPrimaryCategories = useCallback(async () => {
     if (hasLoadedPrimaryCategoriesRef.current) return;
     hasLoadedPrimaryCategoriesRef.current = true;
-    try {
-      setPrimaryCategoriesLoaded(false);
-      // 级联接口一次返回完整市场树，缓存快照供后续搜索/切tab/更新派生
-      const data = await employeesService.fetchEmployeeCascade();
+    const lifecycle = marketLifecycleRef.current;
+    const applySkeleton = (data: MarketPrimary[]) => {
       cascadeTreeRef.current = data;
-      const categories = employeesService.toPrimaryCategories(data);
-      const allEmployees = employeesService.flattenCascadeEmployees(data);
-      console.log('[AgentsView] 级联数据就绪：一级分类', categories.length, '个，全量员工', allEmployees.length, '个');
+      const categories = employeesService.toPrimaryCategories(data.map(node => ({ ...node, children: [] })));
       setPrimaryCategories(categories);
-      setAllMarketEmployees(allEmployees);
+      setPrimaryCategoriesLoaded(true);
+      const firstCategory = orderPrimaryCategoriesForTabs(categories)[0];
+      const firstTab = firstCategory ? getPrimaryTabKey(firstCategory.id) : 'myAgents';
       if (!hasAppliedInitialPrimaryTabRef.current) {
         hasAppliedInitialPrimaryTabRef.current = true;
-        const firstCategory = orderPrimaryCategoriesForTabs(categories)[0];
-        setActiveTab(
-          firstCategory
-            ? getPrimaryTabKey(firstCategory.id)
-            : 'myAgents',
-        );
+        setActiveTab(firstTab);
+      } else {
+        setActiveTab(previous => isEmployeeListTab(previous)
+          && !categories.some(category => category.id === getPrimaryCategoryIdFromTab(previous)) ? firstTab : previous);
       }
+    };
+    try {
+      setPrimaryCategoriesLoaded(false);
+      const data = await employeeMarketService.fetchSkeleton();
+      if (lifecycle !== marketLifecycleRef.current) return;
+      markEmployeeMarketTiming(MarketStage.SkeletonReady);
+      applySkeleton(data);
     } catch (error) {
-      console.error('[AgentsView] 加载员工市场失败', error);
-      setPrimaryCategories([]);
-      setLoadError(error instanceof Error ? error.message : '加载失败');
-      hasAppliedInitialPrimaryTabRef.current = true;
+      console.error('[EmployeeMarket] Skeleton failed:', error);
+      if (lifecycle !== marketLifecycleRef.current) return;
+      finishEmployeeMarketTiming(MarketStage.Failed);
+      setIsLoading(false);
+      setLoadError(error instanceof Error ? error.message : i18nService.t('employeeMarketLoadFailed'));
       hasLoadedPrimaryCategoriesRef.current = false;
     } finally {
-      setPrimaryCategoriesLoaded(true);
+      if (lifecycle === marketLifecycleRef.current) setPrimaryCategoriesLoaded(true);
     }
   }, []);
 
-  const deriveCategoryView = useCallback((
-    tree: EmployeeCascadePrimaryNode[],
-    primaryCategoryId: number | null,
-    preferredCategoryId: number | null,
-  ): { categoriesData: EmployeeCategory[]; defaultCategoryId: number | null; employeesData: Employee[] } => {
-    const primaryNode = primaryCategoryId !== null
-      ? tree.find(node => node.id === primaryCategoryId)
-      : undefined;
-    const secondaryNodes = primaryNode?.children ?? [];
-    const categoriesData = employeesService.toCategories(secondaryNodes);
-    // 查找“精选”分类
-    const featuredCategory = categoriesData.find(cat => cat.categoryName === '精选');
-    const defaultCategoryId = featuredCategory
-      ? featuredCategory.id
-      : (categoriesData.length > 0 ? categoriesData[0].id : null);
-    const effectiveCategoryId = preferredCategoryId ?? defaultCategoryId;
-    const employeesData = effectiveCategoryId !== null
-      ? (secondaryNodes.find(node => node.id === effectiveCategoryId)?.employees ?? [])
-      : [];
-    return { categoriesData, defaultCategoryId, employeesData };
-  }, []);
-
-  // 全量市场员工（去重）+ 可选名称过滤：纯客户端从级联快照派生，不再发起网络请求
-  const fetchVisibleMarketEmployees = useCallback(async (name?: string): Promise<Employee[]> => {
-    const allEmployees = employeesService.flattenCascadeEmployees(cascadeTreeRef.current);
-    if (name === undefined || name === null || name.trim() === '') {
-      return allEmployees;
-    }
-    const keyword = name.trim().toLowerCase();
-    return allEmployees.filter(employee => employee.name?.toLowerCase().includes(keyword));
-  }, []);
-
-  // 重新拉取级联树并刷新快照 + 全量员工（供 WebSocket 推送 / 更新流程取最新数据）
-  const refreshMarketCascade = useCallback(async (): Promise<Employee[]> => {
-    const tree = await employeesService.fetchEmployeeCascade();
+  const refreshMarketCascade = useCallback(async () => {
+    const lifecycle = marketLifecycleRef.current;
+    const tree = await employeeMarketService.fetchSkeleton();
+    if (lifecycle !== marketLifecycleRef.current) return;
     cascadeTreeRef.current = tree;
-    setPrimaryCategories(employeesService.toPrimaryCategories(tree));
-    const allEmployees = employeesService.flattenCascadeEmployees(tree);
-    setAllMarketEmployees(allEmployees);
-    return allEmployees;
+    const categories = employeesService.toPrimaryCategories(tree.map(node => ({ ...node, children: [] })));
+    setPrimaryCategories(categories);
+    setLoadedMarketEmployees([]);
+    setActiveTab(previous => {
+      if (!isEmployeeListTab(previous) || categories.some(category => category.id === getPrimaryCategoryIdFromTab(previous))) return previous;
+      const firstCategory = orderPrimaryCategoriesForTabs(categories)[0];
+      return firstCategory ? getPrimaryTabKey(firstCategory.id) : 'myAgents';
+    });
   }, []);
 
-  const loadMarketData = useCallback(async (onlyRefreshAll: boolean = false) => {
-    const requestId = onlyRefreshAll
-      ? marketLoadRequestIdRef.current
-      : marketLoadRequestIdRef.current + 1;
-    const shouldApplyResult = () => onlyRefreshAll || marketLoadRequestIdRef.current === requestId;
-    const perfT0 = performance.now();
-
-    if (!onlyRefreshAll) {
-      marketLoadRequestIdRef.current = requestId;
-      marketLoadStartRef.current = perfT0;
-      console.log(`[AgentsView][perf] 开始完整加载市场数据 (absoluteT0=${perfT0.toFixed(1)}ms)`);
-      setIsLoading(true);
-      setLoadError(null);
-      setCategories([]);
-      setSelectedCategoryId(null);
-      setMarketEmployees([]);
-    }
+  const loadMarketData = useCallback(async () => {
+    const requestId = ++marketLoadRequestIdRef.current;
+    const shouldApplyResult = () => marketLoadRequestIdRef.current === requestId
+      && getPrimaryCategoryIdFromTab(marketTabRef.current) === currentPrimaryCategoryId;
+    marketLoadStartRef.current = performance.now();
+    setIsLoading(true);
+    setLoadError(null);
+    setMarketEmployees([]);
     try {
-      // 级联树已在 loadPrimaryCategories / refreshMarketCascade 拉取并缓存快照，
-      // 这里直接从快照派生当前一级分类下的二级分类与员工列表（不再单独请求）。
-      // 仅当快照缺失（异常路径）时兜底拉取一次。
-      let tree: EmployeeCascadePrimaryNode[] = cascadeTreeRef.current;
-      if (tree.length === 0) {
-        const fallbackT0 = performance.now();
-        tree = await employeesService.fetchEmployeeCascade();
-        cascadeTreeRef.current = tree;
-        console.log(`[AgentsView][perf] 快照缺失，兜底拉取级联树 +${(performance.now() - fallbackT0).toFixed(1)}ms`);
-      }
-      console.log(`[AgentsView][perf] 级联快照就绪（${tree.length} 个一级分类） +${(performance.now() - perfT0).toFixed(1)}ms`);
-
+      const tree = cascadeTreeRef.current;
       if (!shouldApplyResult()) return;
-
-      // 如果只刷新 allMarketEmployees，直接构建全量员工返回
-      if (onlyRefreshAll) {
-        setAllMarketEmployees(employeesService.flattenCascadeEmployees(tree));
-        console.log('[AgentsView] 只刷新 allMarketEmployees，不重新加载分类和显示列表');
-        return;
-      }
-
-      const { categoriesData, defaultCategoryId, employeesData } = deriveCategoryView(tree, currentPrimaryCategoryId, null);
-      setCategories(categoriesData);
-      console.log(`[AgentsView][perf] 二级分类获取完成（${categoriesData.length} 个） +${(performance.now() - perfT0).toFixed(1)}ms`);
-
-      const allEmployeesData = employeesService.flattenCascadeEmployees(tree);
-      setAllMarketEmployees(allEmployeesData);
+      cascadeTreeRef.current = tree;
+      const primary = tree.find(node => node.id === currentPrimaryCategoryId);
+      const categories = employeesService.toCategories((primary?.children ?? []).map(node => ({ ...node, employees: [] })));
+      const defaultCategoryId = categories.find(category => category.id === -1)?.id ?? categories[0]?.id ?? null;
+      setCategories(categories);
       setSelectedCategoryId(defaultCategoryId);
-      setMarketEmployees(employeesData);
-      console.log(`[AgentsView][perf] 员工数据已就绪（全量 ${allEmployeesData.length} / 当前分类 ${employeesData.length}） +${(performance.now() - perfT0).toFixed(1)}ms`);
+      markEmployeeMarketTiming(MarketStage.ListRequested);
+      const employees = primary && defaultCategoryId !== null
+        ? await employeeMarketService.fetchEmployees(primary.id, defaultCategoryId) : [];
+      if (!shouldApplyResult()) return;
+      setMarketEmployees(employees);
+      markEmployeeMarketTiming(MarketStage.ListReady);
+      setLoadedMarketEmployees(employees);
     } catch (error) {
-      console.error('[AgentsView] 加载员工市场失败:', error);
-      if (!onlyRefreshAll && shouldApplyResult()) {
-        setLoadError(error instanceof Error ? error.message : '加载失败');
-      }
+      console.error('[EmployeeMarket] List failed:', error);
+      if (shouldApplyResult()) finishEmployeeMarketTiming(MarketStage.Failed);
+      if (shouldApplyResult()) setLoadError(error instanceof Error ? error.message : i18nService.t('employeeMarketLoadFailed'));
     } finally {
-      if (!onlyRefreshAll && shouldApplyResult()) {
-        setIsLoading(false);
-      }
+      if (shouldApplyResult()) setIsLoading(false);
     }
-  }, [currentPrimaryCategoryId, deriveCategoryView]);
+  }, [currentPrimaryCategoryId]);
 
   // ==================== useEffect �?====================
+
+  useEffect(() => {
+    markEmployeeMarketTiming(MarketStage.Mounted);
+    return () => finishEmployeeMarketTiming(MarketStage.Cancelled);
+  }, []);
 
   useEffect(() => {
     agentService.loadAgents();
@@ -482,38 +456,31 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   }, [activeTab]);
 
   useEffect(() => {
+    hasLoadedPrimaryCategoriesRef.current = false;
+    hasAppliedInitialPrimaryTabRef.current = false;
+    cascadeTreeRef.current = [];
+    setMarketEmployees([]);
+    setLoadedMarketEmployees([]);
+    setPrimaryCategories([]);
+    setCategories([]);
+    setSelectedCategoryId(null);
+    setPrimaryCategoriesLoaded(false);
+    setActiveTab('pending');
     if (isLoggedIn) {
-      loadPrimaryCategories();
+      void loadPrimaryCategories();
     }
-  }, [isLoggedIn, loadPrimaryCategories]);
-
-  // 当 allMarketEmployees、agents 或 updatableEmployeeIds 变化时，重新计算可更新员工数量
-  // 策略：结合 WebSocket 推送和 updateTime 对比，但过滤掉只有 status 变化的情况
-  useEffect(() => {
-    // 如果 allMarketEmployees 还没加载，先不计算
-    if (allMarketEmployees.length === 0) {
-      console.log('[AgentsView] allMarketEmployees 为空，跳过计算');
-      return;
-    }
-
-    console.log('[AgentsView] ========== 开始计算可更新员工数量 ==========');
-    console.log('[AgentsView] updatableEmployeeIds:', Array.from(updatableEmployeeIds));
-
-    const updatableEmployees = allMarketEmployees.filter(employee => (
-      updatableEmployeeIds.has(employee.id)
-      && agents.some(agent => agent.presetId === `market-${employee.id}` && agent.enabled)
-    ));
-
-    console.log('[AgentsView] 可更新员工数量:', updatableEmployees.length);
-    console.log('[AgentsView] ========== 计算完成 ==========');
-
-    setUpdatableCount(updatableEmployees.length);
-  }, [allMarketEmployees, agents, updatableEmployeeIds]);
+    return cancelMarketRequests;
+  }, [isLoggedIn, marketAccountKey, loadPrimaryCategories, cancelMarketRequests]);
 
   useEffect(() => {
-    if (allMarketEmployees.length === 0 || agents.length === 0) return;
+    setUpdatableCount([...updatableEmployeeIds].filter(employeeId =>
+      agents.some(agent => agent.presetId === `market-${employeeId}` && agent.enabled)).length);
+  }, [agents, updatableEmployeeIds]);
 
-    const agentsToRepair = allMarketEmployees
+  useEffect(() => {
+    if (loadedMarketEmployees.length === 0 || agents.length === 0) return;
+
+    const agentsToRepair = loadedMarketEmployees
       .map((employee) => {
         const avatar = employee.avatar?.trim();
         if (!avatar) return null;
@@ -549,7 +516,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [allMarketEmployees, agents]);
+  }, [loadedMarketEmployees, agents]);
 
   // 监听 WebSocket 连接就绪事件
   useEffect(() => {
@@ -562,12 +529,10 @@ const AgentsView: React.FC<AgentsViewProps> = ({
         return;
       }
 
-      // 主动拉取最新数据，确保首次登录也能获取到最新状态
-      // 无论当前在哪�?tab，都静默拉取 allMarketEmployees（用于计算可更新数量�?
       try {
         await refreshMarketCascade();
-        // allMarketEmployees 已由 refreshMarketCascade 更新
-        console.log('[AgentsView] WebSocket 连接就绪后，级联数据拉取成功');
+        setRefreshMarketTrigger(previous => previous + 1);
+        console.debug('[EmployeeMarket] Skeleton refreshed after reconnect');
       } catch (error) {
         console.error('[AgentsView] WebSocket 连接就绪后，数据拉取失败:', error);
       }
@@ -609,7 +574,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       // 如果 data 为 null 或 undefined，表示收到全局更新通知
       // 这是后端的正常行为，不是错误，不需要提取具体的员工ID
       if (data === null || data === undefined) {
-        console.info('[AgentsView] 收到全局更新通知，不自动刷新员工市场数据');
+        console.debug('[EmployeeMarket] Global update received');
       }
       // 检查后端是否发送了 employeeId
       else if (data && typeof data.employeeId === 'number') {
@@ -631,7 +596,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 
     // 处理员工状态更新（禁用/启用）
     const handleEmployeeStatusUpdate = async () => {
-      console.log('[AgentsView] 收到员工状态更新通知（禁用/启用），不自动刷新员工市场数据');
+      refreshMarketSnapshot();
     };
 
     websocketService.on('employee-update', handleEmployeeUpdate);
@@ -647,41 +612,23 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     };
   }, [refreshMarketCascade]); // 依赖最新的级联刷新逻辑
 
-  // 记录最近一次完整市场加载所属的一级分类，用于判定 tab 间切换是否跨分类
-  const lastLoadedPrimaryCategoryRef = useRef<number | null>(null);
-  const hasInitialMarketLoadedRef = useRef(false);
-
-  // 监听登录状态 / 一级分类变化，决定是否重新加载市场数据。
-  // tab 在同一一级分类内部的切换（如 精选/我的员工 之间）不重新查询，直接复用已有数据；
-  // 只有切换一级分类、或离开本模块再回来（组件重新挂载 reset 状态）时才重新拉取。
   useEffect(() => {
     if (!isLoggedIn || !primaryCategoriesLoaded || !isEmployeeListTab(activeTab)) return;
-    const primaryCategoryId = getPrimaryCategoryIdFromTab(activeTab);
-
-    // 首次挂载或切换了一级分类：全量加载
-    if (!hasInitialMarketLoadedRef.current || lastLoadedPrimaryCategoryRef.current !== primaryCategoryId) {
-      hasInitialMarketLoadedRef.current = true;
-      lastLoadedPrimaryCategoryRef.current = primaryCategoryId;
-      // 全量加载已接管列表展示，清掉旧搜索标记，避免搜索 effect 用旧关键词触发重复加载
-      lastAppliedSearchKeywordRef.current = '';
-      console.log('[AgentsView] (re)加载员工市场数据（首次或切换一级分类）');
-      loadMarketData();
-    }
+    lastAppliedSearchKeywordRef.current = '';
+    void loadMarketData();
   }, [isLoggedIn, primaryCategoriesLoaded, activeTab, loadMarketData]);
 
   // 性能埋点：完整市场加载的数据到位后，等待首屏 render + paint，统计"数据→渲染"耗时
   useEffect(() => {
-    const becameLoaded = marketPrevLoadingRef.current && !isLoading &&
-      (marketEmployees.length > 0 || loadError !== null);
-    marketPrevLoadingRef.current = isLoading;
     const start = marketLoadStartRef.current;
-    if (!becameLoaded || !start) return;
+    if (isLoading || activeTab === 'pending' || !primaryCategoriesLoaded || !start) return;
     if (marketRenderLoggedRef.current === start) return;
-    marketRenderLoggedRef.current = start;
 
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(() => {
+        marketRenderLoggedRef.current = start;
+        finishEmployeeMarketTiming(MarketStage.Painted);
         console.log(`[AgentsView][perf] 数据→首屏渲染完成 +${(performance.now() - start).toFixed(1)}ms`);
       });
     });
@@ -689,7 +636,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       cancelAnimationFrame(raf1);
       cancelAnimationFrame(raf2);
     };
-  }, [isLoading, marketEmployees, loadError]);
+  }, [isLoading, marketEmployees, loadError, activeTab, primaryCategoriesLoaded]);
 
   // �?currentAgentId 变化时，更新选中的员工（排除 main�?
   useEffect(() => {
@@ -698,54 +645,33 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     }
   }, [currentAgentId]);
 
-  const loadEmployeesByCategory = useCallback(async (categoryId: number | null) => {
+  const loadEmployeeList = useCallback(async (categoryId: number | null, keyword: string) => {
+    const requestId = ++marketLoadRequestIdRef.current;
+    const shouldApplyResult = () => marketLoadRequestIdRef.current === requestId
+      && getPrimaryCategoryIdFromTab(marketTabRef.current) === currentPrimaryCategoryId;
     setIsLoading(true);
     setLoadError(null);
     try {
-      if (categoryId === null) {
-        setMarketEmployees([]);
-        return;
-      }
-      const trimmedKeyword = searchKeyword.trim();
-      if (trimmedKeyword) {
-        const employeesData = await fetchVisibleMarketEmployees(trimmedKeyword);
-        setMarketEmployees(employeesData);
-      } else {
-        // 二级分类员工直接从级联快照派生（分类切换不再发网络请求）
-        const primaryNode = currentPrimaryCategoryId !== null
-          ? cascadeTreeRef.current.find(node => node.id === currentPrimaryCategoryId)
-          : undefined;
-        const employeesData = primaryNode
-          ? (primaryNode.children?.find(secondary => secondary.id === categoryId)?.employees ?? [])
-          : [];
-        setMarketEmployees(employeesData);
-      }
+      const employees = keyword.trim()
+        ? await employeeMarketService.search(keyword)
+        : currentPrimaryCategoryId !== null && categoryId !== null
+          ? await employeeMarketService.fetchEmployees(currentPrimaryCategoryId, categoryId) : [];
+      if (!shouldApplyResult()) return;
+      setMarketEmployees(employees);
+      setLoadedMarketEmployees(previous => [...new Map([...previous, ...employees].map(employee => [employee.id, employee])).values()]);
     } catch (error) {
-      console.error('[AgentsView] 加载员工失败:', error);
-      setLoadError(error instanceof Error ? error.message : '加载失败');
+      console.error('[EmployeeMarket] List failed:', error);
+      if (shouldApplyResult()) setLoadError(error instanceof Error ? error.message : i18nService.t('employeeMarketLoadFailed'));
     } finally {
-      setIsLoading(false);
+      if (shouldApplyResult()) setIsLoading(false);
     }
-  }, [currentPrimaryCategoryId, fetchVisibleMarketEmployees, searchKeyword]);
+  }, [currentPrimaryCategoryId]);
 
-  const loadEmployeesBySearch = useCallback(async (keyword: string) => {
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      const trimmedKeyword = keyword.trim();
-      if (trimmedKeyword) {
-        const employeesData = await fetchVisibleMarketEmployees(trimmedKeyword);
-        setMarketEmployees(employeesData);
-      } else {
-        await loadEmployeesByCategory(selectedCategoryId);
-      }
-    } catch (error) {
-      console.error('[AgentsView] 搜索员工失败:', error);
-      setLoadError(error instanceof Error ? error.message : '搜索失败');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchVisibleMarketEmployees, loadEmployeesByCategory, selectedCategoryId]);
+  const loadEmployeesByCategory = useCallback((categoryId: number | null) =>
+    loadEmployeeList(categoryId, searchKeyword), [loadEmployeeList, searchKeyword]);
+
+  const loadEmployeesBySearch = useCallback((keyword: string) =>
+    loadEmployeeList(selectedCategoryId, keyword), [loadEmployeeList, selectedCategoryId]);
 
   // 保持 ref 始终指向最新的 loadEmployeesBySearch
   loadEmployeesBySearchRef.current = loadEmployeesBySearch;
@@ -768,49 +694,24 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     return () => clearTimeout(timer);
   }, [searchKeyword, activeTab]);
 
-  // �?refreshMarketTrigger 变化时，静默重新加载市场数据（用�?WebSocket 实时更新�?
   useEffect(() => {
-    if (refreshMarketTrigger === 0 || !isEmployeeListTab(activeTab)) {
-      return;
-    }
-
-    console.log('[AgentsView] WebSocket 触发市场数据静默刷新');
-
-    // 静默刷新（不显示 loading，减�?UI 闪烁�?
-    const timer = setTimeout(async () => {
-      try {
-        const trimmedKeyword = searchKeyword.trim();
-        if (trimmedKeyword) {
-          const employeesData = await fetchVisibleMarketEmployees(trimmedKeyword);
-          setMarketEmployees(employeesData);
-        } else {
-          // 二级分类员工直接从级联快照派生（WebSocket 静默刷新不再单独请求）
-          const primaryNode = currentPrimaryCategoryId !== null
-            ? cascadeTreeRef.current.find(node => node.id === currentPrimaryCategoryId)
-            : undefined;
-          const employeesData = (selectedCategoryId !== null && primaryNode)
-            ? (primaryNode.children?.find(secondary => secondary.id === selectedCategoryId)?.employees ?? [])
-            : [];
-          setMarketEmployees(employeesData);
-        }
-      } catch (error) {
-        console.error('[AgentsView] WebSocket 静默刷新失败:', error);
-      }
-    }, 300);
-
-    return () => clearTimeout(timer);
-  }, [refreshMarketTrigger, activeTab, searchKeyword, selectedCategoryId, currentPrimaryCategoryId, fetchVisibleMarketEmployees]);
+    if (refreshMarketTrigger === 0 || !isEmployeeListTab(activeTab)) return;
+    if (appliedRefreshRef.current === refreshMarketTrigger) return;
+    appliedRefreshRef.current = refreshMarketTrigger;
+    const primary = cascadeTreeRef.current.find(node => node.id === currentPrimaryCategoryId);
+    const categories = employeesService.toCategories((primary?.children ?? []).map(node => ({ ...node, employees: [] })));
+    setCategories(categories);
+    const categoryId = categories.some(category => category.id === selectedCategoryId)
+      ? selectedCategoryId : categories[0]?.id ?? null;
+    setSelectedCategoryId(categoryId);
+    void loadEmployeeList(categoryId, searchKeyword);
+  }, [refreshMarketTrigger, activeTab, searchKeyword, selectedCategoryId, currentPrimaryCategoryId, loadEmployeeList]);
 
   const enabledAgents = agents.filter((a) => a.enabled && a.id !== 'main');
 
   const handleSwitchAgent = (agentId: string, options?: AgentSwitchOptions) => {
     const agent = agents.find(item => item.id === agentId);
-    const marketEmployeeId = Number(agent?.presetId?.match(/^market-(\d+)$/)?.[1]);
-    const marketEmployee = Number.isFinite(marketEmployeeId)
-      ? allMarketEmployees.find(employee => employee.id === marketEmployeeId)
-      : undefined;
     const prefillPrompt = options?.prefillPrompt
-      || resolveDefaultQuickCommandPrompt(marketEmployee?.quickCommands)
       || resolveDefaultQuickCommandPrompt(agent?.quickCommands);
 
     agentService.switchAgent(agentId);
@@ -828,11 +729,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({
 
   // 获取所有可更新的员工ID列表：只有后台 WSS 推送过的已添加员工才显示更新
   const getUpdatableEmployeeIds = useCallback((): number[] => {
-    return allMarketEmployees
-      .filter(employee => updatableEmployeeIds.has(employee.id))
-      .filter(employee => agents.some(agent => agent.presetId === `market-${employee.id}` && agent.enabled))
-      .map(employee => employee.id);
-  }, [allMarketEmployees, agents, updatableEmployeeIds]);
+    return [...updatableEmployeeIds].filter(employeeId =>
+      agents.some(agent => agent.presetId === `market-${employeeId}` && agent.enabled));
+  }, [agents, updatableEmployeeIds]);
 
   // 处理更新员工
   const handleUpdateEmployee = async (employeeId: number, employeeName: string) => {
@@ -845,15 +744,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     console.log('[AgentsView] 更新员工:', employeeId, employeeName);
 
     try {
-      // 1. 重新获取员工市场列表，获取最新的员工数据
-      const latestEmployees = await refreshMarketCascade();
-
-      // 2. 找到要更新的员工
-      const latestEmployee = latestEmployees.find(e => e.id === employeeId);
-      if (!latestEmployee) {
-        showErrorModal('未找到该员工信息');
-        return;
-      }
+      const latestEmployee = await employeeMarketService.fetchDetail(employeeId, true);
 
       // 3. 找到本地对应 Agent
       const localAgent = agents.find(a => a.presetId === `market-${employeeId}` && a.enabled);
@@ -933,9 +824,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({
     console.log('[AgentsView] 开始批量更新员�?', updatableIds);
 
     try {
-      // 1. 重新获取员工市场列表，获取最新的员工数据
-      const latestEmployees = await refreshMarketCascade();
-
       let successCount = 0;
       let failCount = 0;
       const successfulIds: number[] = [];
@@ -944,7 +832,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       for (const employeeId of updatableIds) {
         try {
           // 找到最新的员工数据
-          const latestEmployee = latestEmployees.find(e => e.id === employeeId);
+          const latestEmployee = await employeeMarketService.fetchDetail(employeeId, true);
           if (!latestEmployee) {
             console.warn('[AgentsView] 未找到员工数�?', employeeId);
             failCount++;
@@ -1072,7 +960,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             className="employee-installed-back non-draggable"
             onClick={() => {
               const firstCategory = orderedPrimaryCategories[0];
-              if (firstCategory) setActiveTab(getPrimaryTabKey(firstCategory.id));
+              if (firstCategory) selectTab(getPrimaryTabKey(firstCategory.id));
               setSearchKeyword('');
             }}
           >
@@ -1109,7 +997,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveTab(tabKey);
+                      selectTab(tabKey);
                       setSearchKeyword('');
                     }}
                     aria-current={activeTab === tabKey ? 'page' : undefined}
@@ -1203,7 +1091,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
             data-employee-added-entry="true"
             aria-label={i18nService.t('employeeAddedEntry')}
             onClick={() => {
-              setActiveTab('myAgents');
+              selectTab('myAgents');
               setSearchKeyword('');
             }}
             aria-pressed={activeTab === 'myAgents'}
@@ -1230,7 +1118,30 @@ const AgentsView: React.FC<AgentsViewProps> = ({
         {/* Content */}
         <div className="flex-1 overflow-hidden min-h-0">
           {activeTab === 'pending' ? (
-            <div className="h-full" />
+            loadError ? (
+              <div className="flex h-full flex-col items-center justify-center gap-4">
+                <p role="alert" className="text-error">{loadError}</p>
+                <button type="button" onClick={() => { setLoadError(null); void loadPrimaryCategories(); }}>{i18nService.t('retry')}</button>
+              </div>
+            ) : (
+              <div data-employee-page-skeleton="true" aria-busy="true" className="h-full overflow-hidden px-5 pb-5">
+                <div aria-hidden="true" className="flex h-11 gap-3 py-2 animate-pulse motion-reduce:animate-none">
+                  {[0, 1, 2, 3].map(index => <div key={index} className="h-6 w-16 rounded bg-surface-raised" />)}
+                </div>
+                <div aria-hidden="true" className={MARKET_CARD_GRID_CLASS_NAME}>
+                  {Array.from({ length: 9 }, (_, index) => (
+                    <div key={index} className="rounded-xl border border-border p-4 space-y-4 animate-pulse motion-reduce:animate-none">
+                      <div className="flex items-center gap-3">
+                        <div className="h-9 w-9 shrink-0 rounded-xl bg-surface-raised" />
+                        <div className="h-4 flex-1 rounded bg-surface-raised" />
+                      </div>
+                      <div className="h-3 rounded bg-surface-raised" />
+                      <div className="h-3 w-4/5 rounded bg-surface-raised" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )
           ) : activeTab === 'myAgents' ? (
             <div className="h-full">
               <MyAgentsTab
@@ -1271,11 +1182,17 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               {/* Market Content - 员工列表区域 */}
               <div className="flex-1 overflow-y-auto">
                 <MarketTab
+                  key={`${marketAccountKey}:${activeTab}`}
                   employees={marketEmployees}
                   categories={categories}
                   selectedCategoryId={selectedCategoryId}
                   isLoading={isLoading}
                   loadError={loadError}
+                  onRetry={() => {
+                    if (!hasLoadedPrimaryCategoriesRef.current) void loadPrimaryCategories();
+                    else if (selectedCategoryId === null) void loadMarketData();
+                    else void loadEmployeeList(selectedCategoryId, searchKeyword);
+                  }}
                   onSwitchAgent={handleSwitchAgent}
                   allAgents={agents}
                   updatableEmployeeIds={updatableEmployeeIds}
@@ -2342,10 +2259,10 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 data-agent-form-field="true"
                 className="employee-basic-input"
                 placeholder={i18nService.t('agentNamePlaceholder')}
-                maxLength={20}
+                maxLength={AgentProfileMetadataLimits.Name}
               />
               <div className="employee-basic-count pointer-events-none">
-                {editedName.length}/20
+                {editedName.length}/{AgentProfileMetadataLimits.Name}
               </div>
             </div>
           </div>
@@ -2363,11 +2280,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 data-agent-form-field="true"
                 className="employee-basic-textarea"
                 placeholder={i18nService.t('agentDescriptionPlaceholder')}
-                maxLength={100}
               />
-              <div className="employee-basic-count pointer-events-none">
-                {editedDescription.length}/100
-              </div>
             </div>
           </div>
 
@@ -2433,6 +2346,12 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               </button>
             ))}
           </div>
+
+          {settingsSubTab === 'role' && (
+            <p className="text-xs text-secondary/60">
+              {i18nService.t('employeeDistillRoleShareHint')}
+            </p>
+          )}
 
           <div className="employee-settings-editor relative">
             {(() => {
@@ -2633,8 +2552,9 @@ const MarketCardDescription: React.FC<{ text: string }> = ({ text }) => (
 /* ── Market Tab ─────────────────────────── */
 
 interface MarketTabProps {
+  onRetry: () => void;
   updatingEmployeeIds: Set<number>;
-  employees: Employee[];
+  employees: MarketEmployee[];
   categories: EmployeeCategory[];
   selectedCategoryId: number | null;
   isLoading: boolean;
@@ -2827,9 +2747,26 @@ const MarketTab: React.FC<MarketTabProps> = ({
   allAgents,
   updatableEmployeeIds,
   updatingEmployeeIds,
-  onShowUpdateConfirm
+  onShowUpdateConfirm,
+  onRetry
 }) => {
   const [selectedEmployee, setSelectedEmployee] = useState<Employee | null>(null);
+  const [detailEmployeeId, setDetailEmployeeId] = useState<number | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const detailRequestRef = useRef(0);
+  useEffect(() => () => { detailRequestRef.current++; }, []);
+  useEffect(() => {
+    if (detailEmployeeId === null) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      detailRequestRef.current++;
+      setDetailEmployeeId(null);
+      setSelectedEmployee(null);
+      setDetailError(null);
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [detailEmployeeId]);
   const [hiringEmployeeIds, setHiringEmployeeIds] = useState<Set<number>>(new Set());
   const hiringEmployeeIdsRef = useRef(new Set<number>());
 
@@ -2854,17 +2791,17 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
   // 不再需要前端过滤，直接使用 employees（已经通过后端接口筛选过了）
 
-  const handleHireEmployee = async (employee: Employee, selectedModel?: string) => {
-    if (hiringEmployeeIdsRef.current.has(employee.id) || isEmployeeAdded(employee.id)) return;
-    hiringEmployeeIdsRef.current.add(employee.id);
-    console.log('[MarketTab] 开始添加数字员�?', employee.name);
-    console.log('[MarketTab] 员工技能列�?', employee.skillIds);
+  const handleHireEmployee = async (summary: MarketEmployee, selectedModel?: string) => {
+    if (hiringEmployeeIdsRef.current.has(summary.id) || isEmployeeAdded(summary.id)) return;
+    hiringEmployeeIdsRef.current.add(summary.id);
+    console.log('[MarketTab] 开始添加数字员�?', summary.name);
     console.log('[MarketTab] 选中的模�?', selectedModel);
 
     // 添加到正在创建的集合�?
-    setHiringEmployeeIds(prev => new Set(prev).add(employee.id));
+    setHiringEmployeeIds(prev => new Set(prev).add(summary.id));
 
     try {
+      const employee = await employeeMarketService.fetchDetail(summary.id, true);
       // 1. 获取当前已安装的技能列�?
       const installedSkills = await window.electron.skills.list();
       const installedSkillIds = installedSkills.success && installedSkills.skills
@@ -2892,7 +2829,11 @@ const MarketTab: React.FC<MarketTabProps> = ({
           if (marketSkill && marketSkill.url) {
             console.log('[MarketTab] 正在安装技�?', marketSkill.name, '(', skillId, ')');
             try {
-              const downloadResult = await skillService.downloadSkill(marketSkill.url, marketSkill.id);
+              const downloadResult = await skillService.downloadSkill(
+                marketSkill.url,
+                marketSkill.id,
+                buildMarketEncryptedMeta(marketSkill),
+              );
 
               if (downloadResult.success) {
                 console.log('[MarketTab] 技能安装成�?', skillId);
@@ -2937,7 +2878,6 @@ const MarketTab: React.FC<MarketTabProps> = ({
       const simplifiedQuickCommands = simplifyQuickCommands(latestQuickCommands);
 
       console.log('[MarketTab] 简化后�?quickCommands:', simplifiedQuickCommands);
-      console.log('[MarketTab] 技能ID列表:', employee.skillIds);
 
       const newAgent = await agentService.createAgent({
         name: employee.name,  // 员工名称
@@ -2953,7 +2893,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
         dialogSubTitle: employee.dialogSubTitle || '',
         quickCommands: simplifiedQuickCommands, // 使用简化后的快捷命�?
         model: selectedModel || employee.defaultModel || '', // 使用选中的模型或默认模型
-        presetId: `market-${employee.id}`, // 保存员工市场ID，用于判断是否已添加
+        presetId: `market-${summary.id}`, // 保存员工市场ID，用于判断是否已添加
         marketUpdateTime: employee.updateTime, // 保存员工的更新时间（所有更新），用于判断是否有新版�?
         marketContentUpdateTime: employee.contentUpdateTime || employee.updateTime, // 保存内容更新时间（只有内容变化）
       });
@@ -2977,7 +2917,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
         // 调用成功回调，显示成功弹�?
         if (onHireSuccess) {
-          onHireSuccess(employee.id);
+          onHireSuccess(summary.id);
         }
       } else {
         console.error('[MarketTab] 数字员工添加失败');
@@ -2990,10 +2930,10 @@ const MarketTab: React.FC<MarketTabProps> = ({
       onHireFailure();
     } finally {
       // 从正在创建的集合中移�?
-      hiringEmployeeIdsRef.current.delete(employee.id);
+      hiringEmployeeIdsRef.current.delete(summary.id);
       setHiringEmployeeIds(prev => {
         const next = new Set(prev);
-        next.delete(employee.id);
+        next.delete(summary.id);
         return next;
       });
     }
@@ -3002,12 +2942,12 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
 
   // 只有后台 WSS 推送过的已添加员工才显示更新
-  const isEmployeeUpdatable = (employee: Employee): boolean => {
+  const isEmployeeUpdatable = (employee: MarketEmployee): boolean => {
     const localAgent = allAgents.find(agent => agent.presetId === `market-${employee.id}` && agent.enabled);
     return Boolean(localAgent) && updatableEmployeeIds.has(employee.id);
   };
 
-  const getEmployeeDisplayData = (employee: Employee): Employee => {
+  const getEmployeeDisplayData = <EmployeeData extends MarketEmployee,>(employee: EmployeeData): EmployeeData => {
     const localAgent = allAgents.find(agent => agent.presetId === `market-${employee.id}` && agent.enabled);
     if (!localAgent) {
       return employee;
@@ -3017,18 +2957,39 @@ const MarketTab: React.FC<MarketTabProps> = ({
       ...employee,
       name: localAgent.name,
       description: localAgent.description,
-      usageExample: localAgent.usageExample || employee.usageExample,
+      usageExample: localAgent.usageExample || ('usageExample' in employee ? employee.usageExample : ''),
       avatar: localAgent.icon || employee.avatar,
       systemPrompt: localAgent.systemPrompt || '',
       employeeIdentity: localAgent.identity || '',
       dialogMainTitle: localAgent.dialogMainTitle || localAgent.name || employee.dialogMainTitle,
       dialogSubTitle: localAgent.dialogSubTitle || localAgent.description || employee.dialogSubTitle,
       quickCommands: localAgent.quickCommands as Employee['quickCommands'],
-      skillIds: localAgent.skillIds || employee.skillIds,
+      skillIds: localAgent.skillIds || ('skillIds' in employee ? employee.skillIds : []),
       defaultModel: localAgent.model || employee.defaultModel,
-      updateTime: localAgent.marketUpdateTime || employee.updateTime,
-      contentUpdateTime: localAgent.marketContentUpdateTime || employee.contentUpdateTime,
+      updateTime: localAgent.marketUpdateTime || ('updateTime' in employee ? employee.updateTime : ''),
+      contentUpdateTime: localAgent.marketContentUpdateTime || ('contentUpdateTime' in employee ? employee.contentUpdateTime : ''),
     };
+  };
+
+  const openEmployeeDetail = async (employeeId: number) => {
+    const requestId = ++detailRequestRef.current;
+    setDetailEmployeeId(employeeId);
+    setSelectedEmployee(null);
+    setDetailError(null);
+    try {
+      const employee = await employeeMarketService.fetchDetail(employeeId);
+      if (detailRequestRef.current === requestId) setSelectedEmployee(getEmployeeDisplayData(employee));
+    } catch (error) {
+      console.error('[EmployeeMarket] Detail failed:', error);
+      if (detailRequestRef.current === requestId) setDetailError(error instanceof Error ? error.message : i18nService.t('employeeMarketLoadFailed'));
+    }
+  };
+
+  const closeEmployeeDetail = () => {
+    detailRequestRef.current++;
+    setDetailEmployeeId(null);
+    setSelectedEmployee(null);
+    setDetailError(null);
   };
 
   if (isLoading) {
@@ -3059,13 +3020,13 @@ const MarketTab: React.FC<MarketTabProps> = ({
   if (loadError) {
     return (
       <div className="flex flex-col items-center justify-center py-16">
-        <div className="text-error mb-4">网络连接中断，请检查网络后重试</div>
+        <div role="alert" className="text-error mb-4">{loadError}</div>
         <button
           type="button"
-          onClick={() => window.location.reload()}
+          onClick={onRetry}
           className="px-4 py-2 text-sm font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors"
         >
-          重新加载
+          {i18nService.t('retry')}
         </button>
       </div>
     );
@@ -3124,7 +3085,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                   data-updatable={isUpdatable && isAdded}
                   aria-busy={isHiring || isUpdatingEmployee}
                   className="group relative flex h-32 w-full min-w-0 grow cursor-pointer flex-col gap-3 rounded-xl border-[0.5px] border-[#DEDEDE] bg-white p-5 transition-shadow hover:shadow-[0_4px_12px_rgba(0,0,0,0.06)] dark:border-border dark:bg-surface"
-                  onClick={() => setSelectedEmployee(displayData)}
+                  onClick={() => void openEmployeeDetail(employee.id)}
                 >
                   <div className="flex h-9 shrink-0 items-start gap-3">
                     <div data-employee-card-avatar="true" className="h-9 w-9 shrink-0 overflow-hidden rounded-xl bg-white dark:bg-surface">
@@ -3201,7 +3162,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                             aria-label={i18nService.t('employeeCardInstall')}
                             onClick={(event) => {
                               event.stopPropagation();
-                              handleHireEmployee(employee, employee.defaultModel);
+                              void handleHireEmployee(employee);
                             }}
                             className={MARKET_CARD_ACTION_CLASS_NAME}
                           >
@@ -3220,15 +3181,52 @@ const MarketTab: React.FC<MarketTabProps> = ({
       </div>
 
       {/* Employee Detail Modal — portal 到 body + fixed 全屏遮罩，压暗含左侧边栏在内的整屏 */}
-      {selectedEmployee && createPortal((
+      {detailEmployeeId !== null && createPortal((
         <div
           className="employee-market-detail-backdrop fixed inset-0 z-[999] flex items-center justify-center"
-          onClick={() => setSelectedEmployee(null)}
+          onClick={closeEmployeeDetail}
         >
           <div
             onClick={(e) => e.stopPropagation()}
           >
-            <EmployeeDetailPanel
+            {!selectedEmployee ? (
+              <div role="dialog" aria-modal="true" aria-busy={!detailError} aria-label={i18nService.t('searchDigitalEmployee')} className="employee-market-detail">
+                <header className="employee-market-detail-header">
+                  {!detailError && (
+                    <div data-employee-detail-header-skeleton="true" aria-hidden="true" className="flex min-w-0 flex-1 gap-4 animate-pulse motion-reduce:animate-none">
+                      <div className="employee-market-detail-avatar-frame bg-surface-raised" />
+                      <div className="employee-market-detail-identity">
+                        <div className="h-6 w-3/4 rounded bg-surface-raised" />
+                        <div className="h-8 w-24 rounded-lg bg-surface-raised" />
+                      </div>
+                    </div>
+                  )}
+                  <button type="button" onClick={closeEmployeeDetail} className="employee-market-detail-close ml-auto" aria-label={i18nService.t('close')}>
+                    <XMarkIcon className="h-5 w-5" aria-hidden="true" />
+                  </button>
+                </header>
+                {detailError ? (
+                  <div>
+                    <p role="alert">{detailError}</p>
+                    <button type="button" className="mt-4" onClick={() => void openEmployeeDetail(detailEmployeeId)}>{i18nService.t('retry')}</button>
+                  </div>
+                ) : (
+                  <div data-employee-detail-skeleton="true" aria-hidden="true" className="space-y-6 animate-pulse motion-reduce:animate-none">
+                    <div className="space-y-3">
+                      <div className="h-4 w-20 rounded bg-surface-raised" />
+                      <div className="h-3 w-full rounded bg-surface-raised" />
+                      <div className="h-3 w-4/5 rounded bg-surface-raised" />
+                    </div>
+                    <div className="space-y-3">
+                      <div className="h-4 w-20 rounded bg-surface-raised" />
+                      <div className="h-3 w-full rounded bg-surface-raised" />
+                      <div className="h-3 w-full rounded bg-surface-raised" />
+                      <div className="h-3 w-3/5 rounded bg-surface-raised" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : <EmployeeDetailPanel
               employee={selectedEmployee}
               onHire={(employee, selectedModel) => {
                 void handleHireEmployee(employee, selectedModel);
@@ -3238,13 +3236,13 @@ const MarketTab: React.FC<MarketTabProps> = ({
                 const agent = allAgents.find(a => a.presetId === `market-${employeeId}` && a.enabled);
                 if (agent) {
                   handleUseInstalledAgent(agent);
-                  setSelectedEmployee(null);
+                  closeEmployeeDetail();
                 }
               }}
-              onClose={() => setSelectedEmployee(null)}
+              onClose={closeEmployeeDetail}
               isHiring={isEmployeeHiring(selectedEmployee.id)}
               isAdded={isEmployeeAdded(selectedEmployee.id)}
-            />
+            />}
           </div>
         </div>
       ), document.body)}
@@ -3328,7 +3326,7 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
               type="button"
               disabled={isHiring}
               aria-busy={isHiring}
-              onClick={() => isAdded ? onUse(employee.id) : onHire(employee, employee.defaultModel)}
+              onClick={() => isAdded ? onUse(employee.id) : onHire(employee)}
               className="employee-primary-action"
             >
               {isHiring ? (

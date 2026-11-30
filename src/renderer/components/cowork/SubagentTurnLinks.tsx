@@ -40,7 +40,7 @@ const SubagentTurnLinks: React.FC<SubagentTurnLinksProps> = ({
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
                 subagent.status === 'running'
-                  ? 'animate-pulse bg-blue-500'
+                  ? 'activity-indicator-dot bg-blue-500'
                   : subagent.status === 'error'
                     ? 'bg-red-500'
                     : 'bg-green-500'

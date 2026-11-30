@@ -36,7 +36,7 @@ import {
   APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateSource,
 } from '../../shared/appUpdate/constants';
-import { APP_PROFILE, APP_USER_MODEL_ID } from '../appConstants';
+import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID } from '../appConstants';
 import { quitAppWithoutConfirmation } from './appQuitConfirmation';
 import {
   AppUpdateUrlUntrustedError,
@@ -358,19 +358,20 @@ function collectMacCleanupApps(sourceBundleName: string, currentAppPath: string 
   return Array.from(cleanupApps);
 }
 
-async function resolveMacInstallPaths(sourceBundleName: string): Promise<{ currentAppPath: string | null; targetApp: string; cleanupApps: string[] }> {
+async function resolveMacInstallPaths(sourceBundleName: string): Promise<{ currentAppPath: string | null; targetApp: string }> {
   const currentAppPathCandidate = path.resolve(process.resourcesPath, '..', '..');
   const currentAppPath = currentAppPathCandidate.endsWith('.app') ? currentAppPathCandidate : null;
   const currentParentDir = currentAppPath ? path.dirname(currentAppPath) : '/Applications';
   const targetApp = path.join(currentParentDir, sourceBundleName);
-  const cleanupCandidates = collectMacCleanupApps(sourceBundleName, currentAppPath, targetApp);
   await assertCanReplaceMacTarget(targetApp);
-  const cleanupApps = await filterOwnedMacCleanupApps(cleanupCandidates, targetApp);
+  // cleanupApps 链路（collect/filter/replaceCommand）随 post-quit helper 一起退役
+  // （2026-11-20：孤儿进程不可靠，见 installMacDmg 内注释）。不再为换包计算
+  // 清理清单；旧名字 bundle 的清理交由 swap 机制的 cleanupSwapLeftovers 及
+  // 后续独立需求处理。函数群保留但无人接线。
 
   return {
     currentAppPath,
     targetApp,
-    cleanupApps,
   };
 }
 
@@ -822,6 +823,101 @@ export function findAttachedDevEntries(json: string, imagePath: string): string[
   return [];
 }
 
+/**
+ * Parse `hdiutil info -plist` (converted to JSON) into a flat list of
+ * { imagePath, devEntries, mountPoint } records, one per attached image.
+ * Used by the pre-attach sweep for leftover attachments from failed installs.
+ */
+export function parseHdiutilInfoImages(json: string): Array<{ imagePath: string; devEntries: string[]; mountPoint: string | null }> {
+  const results: Array<{ imagePath: string; devEntries: string[]; mountPoint: string | null }> = [];
+  try {
+    const data = JSON.parse(json) as { images?: unknown };
+    const images = Array.isArray(data.images) ? data.images : [];
+    for (const image of images) {
+      if (typeof image !== 'object' || image === null) {
+        continue;
+      }
+      const record = image as Record<string, unknown>;
+      const imagePath = record['image-path'];
+      if (typeof imagePath !== 'string' || !imagePath) {
+        continue;
+      }
+      const devEntries: string[] = [];
+      let mountPoint: string | null = null;
+      const entities = Array.isArray(record['system-entities']) ? record['system-entities'] : [];
+      for (const entity of entities) {
+        if (typeof entity !== 'object' || entity === null) {
+          continue;
+        }
+        const entityRecord = entity as Record<string, unknown>;
+        const dev = entityRecord['dev-entry'];
+        if (typeof dev === 'string' && dev) {
+          devEntries.push(dev);
+        }
+        const mp = entityRecord['mount-point'];
+        if (!mountPoint && typeof mp === 'string' && mp) {
+          mountPoint = mp;
+        }
+      }
+      results.push({ imagePath, devEntries, mountPoint });
+    }
+  } catch {
+    // Malformed output: return whatever parsed so far.
+  }
+  return results;
+}
+
+/**
+ * Pre-attach sweep: force-detach leftover attachments from OUR failed installs.
+ *
+ * 2026-11-20 field case: each install attempt whose post-quit helper died
+ * mid-flight leaked its mounted DMG. Attachments accumulated as
+ * "/Volumes/NextWork 1.1.3-arm64", "... 1", "... 2" (macOS appends suffixes
+ * when the base volume name is taken) while the DMG files themselves had been
+ * deleted — zombie mounts nobody owned. The existing cleanupStaleAttachment
+ * only runs after an attach failure and only matches the current DMG path, so
+ * it cannot see these.
+ *
+ * Ownership test is deliberately conservative — an image is ours when its
+ * image-path lives under our updates cache dir, OR its mount point volume name
+ * starts with our app name followed by a space (macOS derives the volume name
+ * from the DMG; suffixed duplicates like "NextWork 1.1.3-arm64 2" still match
+ * the prefix). Anything else (user's own DMGs, installer images) is never
+ * touched.
+ */
+async function sweepLeftoverUpdateAttachments(): Promise<void> {
+  let infoJson: string;
+  try {
+    const infoXml = await execAsync('hdiutil info -plist', HDIUTIL_ATTACH_TIMEOUT_MS);
+    infoJson = await plistToJson(infoXml);
+  } catch (error) {
+    console.warn('[AppUpdate] pre-attach sweep: failed to inspect attached images:', error);
+    return;
+  }
+
+  const updatesDir = path.join(app.getPath('userData'), 'updates') + path.sep;
+  const volumePrefix = `${APP_NAME} `;
+  let swept = 0;
+
+  for (const { imagePath, devEntries, mountPoint } of parseHdiutilInfoImages(infoJson)) {
+    const isOurs =
+      (imagePath + path.sep).startsWith(updatesDir) ||
+      (mountPoint !== null && path.basename(mountPoint).startsWith(volumePrefix));
+    if (!isOurs) {
+      continue;
+    }
+    console.warn(
+      `[AppUpdate] pre-attach sweep: detaching leftover update attachment image=${imagePath} mount=${mountPoint ?? 'none'} (${devEntries.join(', ') || 'no dev entries'})`,
+    );
+    if (await detachDevEntriesBestEffort(devEntries)) {
+      swept += 1;
+    }
+  }
+  if (swept > 0) {
+    console.log(`[AppUpdate] pre-attach sweep detached ${swept} leftover attachment(s)`);
+  }
+}
+
 function plistToJson(xml: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('plutil', ['-convert', 'json', '-o', '-', '-']);
@@ -927,6 +1023,41 @@ async function openDmgForManualInstall(dmgPath: string): Promise<void> {
     }
   } catch (error) {
     console.warn('[AppUpdate] failed to reveal DMG for manual install:', error);
+  }
+}
+
+/**
+ * Clear Dock's cached icon bitmap for the app bundle and restart the Dock.
+ *
+ * macOS caches every app's icon bitmap into Dock's own file:
+ * DARWIN_USER_CACHE_DIR/com.apple.dock.iconcache. DARWIN_USER_CACHE_DIR is the
+ * "C" directory next to "T" (app.getPath('temp')) under
+ * /private/var/folders/<xx>/<yyy>/, so deriving the sibling is enough.
+ *
+ * Why this is mandatory after replacing a bundle: the cache still holds the old
+ * bitmap, and Dock renders the app as a blank white placeholder while Finder
+ * and NSWorkspace resolve the icon fine — the field symptom looks exactly like
+ * "the build lost its icon" and wastes hours in icns/Info.plist/LaunchServices
+ * debugging. `killall Dock` alone does NOT help: the cache file is not rebuilt
+ * when the Dock process exits, it must be deleted first. 2026-10-14 field case
+ * (white Dock icon after an update) was exactly this.
+ *
+ * Formerly embedded in the retired post-quit helper script; moved here when
+ * the macOS install switched to in-process swap.
+ */
+async function clearDockIconCacheAndRestartDock(): Promise<void> {
+  const darwinUserCacheDir = path.join(path.dirname(app.getPath('temp')), 'C');
+  const dockIconCachePath = path.join(darwinUserCacheDir, 'com.apple.dock.iconcache');
+  console.log(`[AppUpdate] clearing Dock icon cache: ${dockIconCachePath}`);
+  try {
+    await fs.promises.rm(dockIconCachePath, { force: true });
+  } catch (error) {
+    console.warn('[AppUpdate] failed to remove Dock icon cache (best effort):', error);
+  }
+  try {
+    await execAsync('killall Dock', 10_000);
+  } catch (error) {
+    console.warn('[AppUpdate] failed to restart Dock (best effort):', error);
   }
 }
 
@@ -1216,6 +1347,12 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
 
   try {
     console.log('[AppUpdate] Mounting DMG...');
+    // 挂载前先清掉自家残留（2026-11-20 事故：六次失败留下三个 zombie 挂载
+    // /Volumes/NextWork 1.1.3-arm64{, 1, 2}，而 dmg 文件早已被删）。不预清
+    // 的话新挂载会被 macOS 命名成「... 2」继续漂移，且 attach 返回空 mount
+    // 走不到 cleanupStaleAttachment（那个只在 attach 失败后才跑、且只认当前
+    // dmg 路径）。见 sweepLeftoverUpdateAttachments。
+    await sweepLeftoverUpdateAttachments();
     let attach = await attachDmg(dmgPath);
     attachedDevEntries = attach.devEntries;
 
@@ -1280,31 +1417,60 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
       );
     }
 
-    const { currentAppPath, targetApp, cleanupApps } = await resolveMacInstallPaths(appBundle);
+    const { currentAppPath, targetApp } = await resolveMacInstallPaths(appBundle);
     console.log(`[AppUpdate] Current app: ${currentAppPath ?? 'N/A'}`);
     console.log(`[AppUpdate] Target app: ${targetApp}`);
-    console.log(`[AppUpdate] Cleanup apps: ${cleanupApps.join(', ') || 'none'}`);
 
-    await scheduleMacPostQuitInstall({
-      sourceApp,
-      targetApp,
-      targetExecutable: metadata.executable || app.getName(),
-      cleanupApps,
-      mountPoint,
-      dmgPath,
-    });
-    // The helper owns the mounted DMG, the downloaded file and the relaunch
-    // from this point on: the script detaches the image, removes the DMG and
-    // starts the new bundle once the copy lands. Doing any of that here races
-    // the helper — unlinking the DMG removes the source it still needs, and
-    // app.relaunch() would start a second instance next to the helper's own.
+    // 2026-11-20 线上案例（线上 1.1.2 → 1.1.3，Mac 客户机 6/6 失败）：此前这里
+    // 走 scheduleMacPostQuitInstall —— 退出应用后靠 detached 孤儿脚本换包。
+    // 那台机器上孤儿 helper 在 spawn 后 ~2 秒内被外部 SIGKILL（helper 日志止步
+    // 于 "clearing leftover processes"，换包命令从未执行，系统日志无击杀者痕迹），
+    // 于是应用回 1.1.2 → 判 ineffective → 重下 613MB → 再失败，无限循环且挂载
+    // 点泄漏。孤儿进程在这类环境下活不到换包，唯一可靠路径是应用还活着时自己
+    // 完成 swap：staging 拷贝 → 原子 mv 换入 → 失败自动回滚（上游 LobsterAI
+    // 2026.9.4 生产同款方案）。swapInstallMacApp 一直在本文件里，只是没人接线。
+    // 运行中换包的风险账：staging 拷贝完成前旧 bundle 绝不动；换入是同目录原子
+    // rename；换完立刻 relaunch + quit，旧进程读半换资源的时间窗趋近于零。
+    await swapInstallMacApp(sourceApp, targetApp);
+    console.log('[AppUpdate] macOS swap install finished, cleaning up mounted DMG');
+
+    // In-process 收尾（原来这些归 helper 管）：卸挂载、删 dmg、清 Dock 图标
+    // 缓存，然后 relaunch 到新 bundle 再退出。任何一步失败都不影响安装结果，
+    // 只影响整洁度 —— 全部 best-effort。
+    try {
+      await execAsync(`hdiutil detach ${shellEscape(mountPoint)} -force`, HDIUTIL_DETACH_TIMEOUT_MS);
+    } catch (error) {
+      console.warn('[AppUpdate] failed to detach DMG after swap install (best effort):', error);
+    }
     mountPoint = null;
     attachedDevEntries = [];
     await removeMountDirBestEffort(explicitMountDir);
     explicitMountDir = null;
 
-    // Quit before replacing the app bundle so the running process never reads
-    // resources from a half-replaced /Applications/NextWork.app.
+    try {
+      await fs.promises.unlink(dmgPath);
+    } catch (error) {
+      console.warn(`[AppUpdate] failed to remove downloaded DMG (best effort): ${dmgPath}`, error);
+    }
+
+    await clearDockIconCacheAndRestartDock();
+
+    // Relaunch 必须指向新 bundle 的可执行文件：app.relaunch() 默认复用
+    // process.execPath，而旧 bundle 已被 swap 成新版本，默认路径恰好也是新的；
+    // 但显式指定可以在 executable 名变化时仍然正确。
+    const newExecutable = metadata.executable || app.getName();
+    const newExecutablePath = path.join(targetApp, 'Contents', 'MacOS', newExecutable);
+    try {
+      await fs.promises.access(newExecutablePath, fs.constants.X_OK);
+      console.log(`[AppUpdate] Relaunching new executable: ${newExecutablePath}`);
+      app.relaunch({ execPath: newExecutablePath });
+    } catch (error) {
+      console.warn('[AppUpdate] new executable not accessible, relaunching via default:', error);
+      app.relaunch();
+    }
+
+    // Swap 完成后旧 bundle 已不在，新 bundle 就位；退出前所有清理已做完，
+    // quit 不会再有「资源来自半换 bundle」的问题。
     quitAppWithoutConfirmation('macOS update install');
   } catch (error) {
     console.error('[AppUpdate] macOS install error:', error);
@@ -1322,6 +1488,12 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
       await detachDevEntriesBestEffort(attachedDevEntries);
     }
     await removeMountDirBestEffort(explicitMountDir);
+    // 安装失败时把 dmg 交给 Finder：用户至少有一条手动安装的出路，而不是
+    // 「应用退出又回来，什么都没发生」（2026-11-20 案例里用户被困在循环里
+    // 只能靠同事手工换包解围）。
+    if (process.platform === 'darwin') {
+      await openDmgForManualInstall(dmgPath);
+    }
     throw error;
   }
 }

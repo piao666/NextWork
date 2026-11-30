@@ -324,6 +324,8 @@ const AllRunsHistory: React.FC = () => {
             // 跨任务列表拿不到所属任务的 timeoutSeconds —— 省略后判据按引擎
             // 缺省 3600s 处理（AGENT_TURN_SAFETY_TIMEOUT_MS）。BUG-004。
             runDurationMs={viewingRun.durationMs}
+            // 台账里本轮实际跑的模型（与列表行同源），弹窗里回填到 assistant 底部。
+            runModel={viewingRun.model}
             onClose={() => setViewingRun(null)}
           />
         )}

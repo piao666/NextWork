@@ -29,6 +29,7 @@ import {
   type LocalKnowledgeEvidence,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { isNonComparableClaim } from './claimSemantics';
 import type { KnowledgeAuditModelConfig } from './knowledgeAuditModelClient';
 import { buildParagraphWindows, type ParagraphWindow } from './localKnowledgeExtractor';
 import { postChatCompletion } from './modelRequest';
@@ -98,10 +99,16 @@ const MODEL_EXTRACTION_SYSTEM_PROMPT = [
   '',
   '【不要抽】',
   '- 网页链接、URL、文件名/文件路径、邮箱、图片或附件名等**标识符**（不是可跨文档比对的事实，只会制造误报）；',
-  '- 文档自身的元信息：**最后更新、更新时间、导出/生成时间、文档日期、来源链接、页数**等（描述的是「这篇文档」、每篇各不相同，不是跨文档可比的事实）；',
+  '- 配置读取顺序、环境变量名、settings.json / product.json 等**配置项与配置文件名**；',
+  '- 文档自身的元信息：**版本号（v2.3.0）、最后更新、更新时间、导出/生成时间、文档日期、来源链接、页数、作者**等（描述的是「这篇文档」、每篇各不相同，不是跨文档可比的事实）；',
   '- 描写、背景、寒暄、目录、页眉页脚、举例说明；',
   '- 只有主体、没有属性或没有取值的句子（无法比对）；',
   '- 同一事实的重复表述（只留信息最完整的一条）。',
+  '',
+  '【只抽业务事实】',
+  '- 只抽「换一篇文档仍然成立、且值得跨文档核对」的业务参数、规则、标准、结论；',
+  '- 版本号、发布日期、更新时间、配置路径、文件名都不是业务事实；',
+  '- 两篇文档对同一事实的措辞可能因 OCR/错别字有细微差异，这类差异不需要你处理，你只需保证同一概念写成同一字符串。',
   '',
   '【字段写法（决定效果，逐条遵守）】',
   '- subject：主体，写**简短规范名**（2~12 字的名词，如「接口」「自动重试」「新产品A」）：去掉「本/该/所有/以上」等指示词与定语从句；同一对象在文档内只用一个名字，跨文档也尽量用同一个通用名，不要给同一对象换称呼。',
@@ -112,7 +119,7 @@ const MODEL_EXTRACTION_SYSTEM_PROMPT = [
   '- scope：适用范围数组，正文限定在哪才生效就写（如 ["生产环境"]、["华东区"]、["iOS 客户端"]）；全文通用则不写；同一范围写同一字符串。',
   '- effective_from / effective_to：生效/失效时间，统一写 YYYY-MM-DD；只有起始只写 from；「长期/永久」不写 to。',
   `- polarity：${MODEL_POLARITIES.join('/')}；肯定/允许/启用写 positive，否定/禁止/禁用写 negative，拿不准写 unknown。`,
-  '- status：仅当正文有明确的版本演进信号（替代/修订/以本版为准/废止上一版）时写 "version_signal"，否则省略。',
+  '- status：仅当正文明确声明**本文档替代/更新/修订了旧版本**（如「本版本替代 v1」「计划更新如下」「因合规延期，计划调整如下」「旧版废止」）时写 "version_signal"；标题里的（修订）/（更新）、以及「最后更新/更新时间/文档日期」这类元信息都不算，否则省略。',
   '- confidence：0~1，你对该条事实的把握。',
   '- evidence：必填，**逐字复制**正文里支撑该条事实的原文片段（不得改写、不得拼接），数组，至多 3 条。给不出原文摘录的，不要输出这条 claim。',
   '',
@@ -235,6 +242,10 @@ function toLocalClaim(
     .map((text): string => (typeof text === 'string' ? text.trim() : ''))
     .filter((text) => text.length > 0);
   if (evidenceTexts.length === 0) return null;
+
+  // 文档元信息 / 配置路径 / 版本号等不可跨文档比较的事实直接丢弃：
+  // 它们是「两篇无关文档也各写一份」的高频误报来源。
+  if (isNonComparableClaim({ subject, predicate, value: raw.value, unit: raw.unit })) return null;
 
   return {
     claimId: `claim-llm-${index}`,

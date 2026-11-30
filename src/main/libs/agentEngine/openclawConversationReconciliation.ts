@@ -77,7 +77,7 @@ const isValidMessageTimestamp = (value: unknown): value is number => {
 
 export const applyLocalTimestampsToEntries = (
   entries: ReconciledConversationEntry[],
-  localEntries: Array<{ role: 'user' | 'assistant'; text: string; timestamp?: number }>,
+  localEntries: ReadonlyArray<{ role: 'user' | 'assistant'; text: string; timestamp?: number }>,
 ): ReconciledConversationEntry[] => {
   const localTimestamps = new Map<string, number[]>();
   for (const entry of localEntries) {
@@ -330,6 +330,74 @@ export const mergePendingScheduledTaskRunEntries = (
 };
 
 /**
+ * 「本地 = 权威 + 唤醒条 + 本地独有尾部」是否已经同步（2026-11-12 方案 A）。
+ *
+ * IM 播报型（announce）cron 镜像会话里，本地与网关权威之间存在**结构性**差异，
+ * 且这个差异永远不会收敛：
+ *
+ *   1. **唤醒条**：每轮 run 开始 app 把任务提示词 surface 成 user 消息
+ *      （pendingScheduledTaskRun 标记）。任务指令不是在 IM 里发的，引擎的
+ *      IM transcript 里永远没有对应项（delivery mirror 只带结果）——本地恒多。
+ *   2. **本地独有尾部**：半截的 streaming/thinking 条（run 死后 isFinal 永远
+ *      false）、或刚从别的通道写进来的消息，权威里同样没有对应项。
+ *
+ * 旧判据（长度相等 + 逐条严格比对）对这种形态永远判「不同步」→ 每次对账都走
+ * full replace 整窗重写（DELETE 全部 user/assistant 再重插）→ notifySessionsChanged
+ * → renderer reloadActive。2026-11-12 钉钉私聊现场（诊断包 b697a64e）：唤醒条
+ * 让 user 锚匹配全灭、对齐点 -1，17:36 一次 full replace 把本地 100 条洗成权威的
+ * 43 条 —— 10:14 之后所有 user 消息（含唤醒条）全没了，assistant/system 失去
+ * user 分轮，buildConversationTurns 把它们归并进同一个 orphan turn 堆成一块；
+ * 剩下的一条本地独有 thinking 尾巴再让此后每 10 秒一次 full replace
+ * （local 44 → auth 43, alignIdx 0, preservedLocalTail 1）刮一整晚的风暴。
+ *
+ * 判稳口径（三步）：
+ *   1. 滤掉唤醒条，得到可比视图 —— 唤醒条是 app 自己写的结构性差异，不算分歧；
+ *   2. 从可比视图尾部剥掉「权威里找不到对应项」的连续独有条 —— full replace
+ *      的 collectLocalOnlyTailEntries 分支本来就把这类尾巴原样保留
+ *      （preservedLocalTail），既然替换后的内容与替换前一模一样，这次替换
+ *      就是纯重写：唯一的效果是 renderer 重载抖动。容忍它 = 判稳跳过；
+ *   3. 剥完之后剩余部分必须与权威**逐条**（含 cron 包装等价、媒体附件键）全等
+ *      —— 权威的全部内容都在本地，且本地多出来的只有上面两类被认可的差异。
+ *
+ * 不满足时的形态（本地比权威多老前缀、权威有本地缺的新条等）交回原有
+ * tail replace / full replace 路径，语义不变。唤醒条的插回/合并仍由
+ * mergePendingScheduledTaskRunEntries 按原有口径（isRunActive 闸）负责。
+ */
+export const isInSyncToleratingCronWakeAndLocalTail = (
+  localEntries: ReadonlyArray<ReconciledConversationEntry>,
+  authEntries: ReadonlyArray<ReconciledConversationEntry>,
+): boolean => {
+  if (authEntries.length === 0) return false;
+
+  const authKeys = new Set(authEntries.map((entry) => historyEntryKey(entry)));
+
+  // 1. 滤掉唤醒条（app 自己 surface 的结构性差异），以及**本地独有且带
+  //    cron run 标记**的条目（见 collectLocalOnlyCronRunEntries：投递失败的
+  //    cron 轮产出只存在于本地，权威转录里永远没有对应项）。这两类都是
+  //    结构性差异，不是分歧；不忍它们会导致「替换后的内容与替换前一模一样，
+  //    却每 10 秒重写一次 + renderer 重载」的抖动风暴。
+  const comparable = localEntries.filter(
+    (entry) => !isPendingScheduledTaskRunEntry(entry)
+      && !(readCronRunMetadataKey(entry.metadata) != null
+        && !authKeys.has(historyEntryKey(entry))),
+  );
+  if (comparable.length < authEntries.length) return false;
+
+  // 2. 从尾部剥掉连续的本地独有条（与 collectLocalOnlyTailEntries 同口径：
+  //    role+text 在权威全集里找不到对应项就继续剥）。
+  let end = comparable.length;
+  while (end > 0 && !authKeys.has(historyEntryKey(comparable[end - 1]))) {
+    end -= 1;
+  }
+
+  // 3. 剥掉独有尾巴后，剩余部分必须与权威逐条全等（含 cron 包装等价）。
+  if (end !== authEntries.length) return false;
+  return authEntries.every((entry, idx) =>
+    isSameReconciledEntryWithCronWrapper(comparable[idx], entry),
+  );
+};
+
+/**
  * 本地独有的**尾部**条目 —— 从本地末尾往前连续收集「gateway 窗口里没有对应项」
  * 的消息，遇到第一个能对上的就停。
  *
@@ -360,6 +428,80 @@ export const collectLocalOnlyTailEntries = (
     tail.unshift(entry);
   }
   return tail;
+};
+
+/**
+ * 本地独有的「定时任务 run 产出」条目 —— **任意位置**，不限于尾部。
+ *
+ * 背景（2026-11-19 歌曲分享会话 2bd592a8 现场，诊断包「微信 主对话框.zip」）：
+ * cron 隔离 run 的产出由 CronRunHistorySync 写进目标 IM 会话，条目带
+ * `openclawCronRunSessionKey`。**微信投递失败时（对方 48h 未说话、上下文过期），
+ * 引擎的 IM transcript 里没有这一轮** —— delivery mirror 只带成功投递的结果。
+ * 于是本地有、权威没有，`chat.history` 对账拿权威整窗覆盖本地。
+ *
+ * collectLocalOnlyTailEntries 只保护**尾部连续**的独有条：失败轮后面若已有
+ * 成功轮落在尾部（权威能对上），扫描第一步就 break，夹在中间的失败轮正文
+ * 在 full replace 里被整段抹掉 —— 用户看到的就是「任务执行成功、运行历史
+ * 有内容、对话框里却什么都没有」。
+ *
+ * 判据必须认 cron run 标记：不带标记的本地独有条（半截 streaming 条、僵尸
+ * 条等）不在这里保护，仍走原有尾部口径，避免养出「对齐点恒 -1、每 10 秒
+ * 一次 full replace」的历史抖动风暴（见 isInSyncToleratingCronWakeAndLocalTail
+ * 的注释）。
+ */
+export const collectLocalOnlyCronRunEntries = (
+  authoritative: ReadonlyArray<ReconciledConversationEntry>,
+  local: ReadonlyArray<ReconciledConversationEntry>,
+): ReconciledConversationEntry[] => {
+  const present = new Set(authoritative.map((entry) => historyEntryKey(entry)));
+  const collected: ReconciledConversationEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of local) {
+    if (isPendingScheduledTaskRunEntry(entry)) continue;
+    if (readCronRunMetadataKey(entry.metadata) == null) continue;
+    const key = historyEntryKey(entry);
+    if (present.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    collected.push(entry);
+  }
+  return collected;
+};
+
+/**
+ * 把本地独有的 cron 轮条目按 timestamp 插回替换结果。
+ *
+ * 不重新整体排序：替换结果里的权威顺序必须原样保留，只把「权威里没有、
+ * 本地 cron 轮产出」的条目插到它按落库时间应在的位置。无时间戳的权威条
+ * （引擎新回灌、本地尚未见过）一律视为「比所有已知时间新」，插回条不会
+ * 越过它们。
+ */
+export const mergeLocalOnlyCronRunEntries = (
+  entries: ReconciledConversationEntry[],
+  localEntries: ReadonlyArray<ReconciledConversationEntry>,
+  authoritative: ReadonlyArray<ReconciledConversationEntry>,
+): ReconciledConversationEntry[] => {
+  const extras = collectLocalOnlyCronRunEntries(authoritative, localEntries);
+  if (extras.length === 0) return entries;
+
+  const existingKeys = new Set(entries.map((entry) => historyEntryKey(entry)));
+  const pending = extras.filter((entry) => !existingKeys.has(historyEntryKey(entry)));
+  if (pending.length === 0) return entries;
+
+  // 先把本地同内容消息的时间戳回填到替换结果上，才能按下标时间插入。
+  // （权威条目常常不带 timestamp，replaceConversationMessages 前的那次回填
+  // 发生在调用方，这里必须自己先做一次，否则插回点会退化成尾部。）
+  const result = applyLocalTimestampsToEntries([...entries], localEntries);
+  for (const extra of pending) {
+    let insertAt = result.length;
+    if (isValidMessageTimestamp(extra.timestamp)) {
+      const idx = result.findIndex(
+        (entry) => isValidMessageTimestamp(entry.timestamp) && entry.timestamp > extra.timestamp!,
+      );
+      if (idx >= 0) insertAt = idx;
+    }
+    result.splice(insertAt, 0, extra);
+  }
+  return result;
 };
 
 /**

@@ -684,3 +684,64 @@ describe("skill_workshop review mode", () => {
     expect(proposalMutationBudget.failedMutations).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 1119（用户拍板：未安装的技能不属于自进化）：review run（proposalOnly）里的
+// revise 拒绝 create 型提案。现场：product-research 从未安装，历史扫描把创建
+// 会话当使用证据、对其 pending 提案落了 revise 反馈。
+// ---------------------------------------------------------------------------
+describe("Skill Workshop review revise excludes uninstalled (create) proposals", () => {
+  it("review run 拒绝对 create 型提案 revise（目标技能从未安装）", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-uninstalled-");
+    // 建一个 create 型提案（技能从未落盘）。
+    const createTool = createSkillWorkshopTool({ workspaceDir });
+    const createResult = await createTool.execute("call-uninstalled-create", {
+      action: "create",
+      name: "Never Installed",
+      description: "Authored in a session but never applied",
+      proposal_content: "# Never Installed\n\nDraft body.\n",
+    });
+    const proposalId = (createResult.details as { id: string }).id;
+
+    // review run（proposalOnly=true，历史扫描/定向回溯形态）里 revise 它 → 拒绝。
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+    });
+    await expect(
+      reviewTool.execute("call-uninstalled-revise", {
+        action: "revise",
+        proposal_id: proposalId,
+        description: "Evolution feedback that should not land",
+      }),
+    ).rejects.toThrow("not installed yet (create proposal)");
+
+    // 提案保持 pending（等用户在工坊处理，未被进化链路动过）。
+    const record = await readSkillProposalRecord(proposalId, { env: testState.env });
+    expect(record?.status).toBe("pending");
+  });
+
+  it("非 review run 的手动 revise 不受影响（用户改自己的 create 提案）", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-manual-revise-");
+    const createTool = createSkillWorkshopTool({ workspaceDir });
+    const createResult = await createTool.execute("call-manual-create", {
+      action: "create",
+      name: "Manual Draft",
+      description: "User will revise this themselves",
+      proposal_content: "# Manual Draft\n\nBody.\n",
+    });
+    const proposalId = (createResult.details as { id: string }).id;
+
+    // 前台工具（无 proposalOnly）= 用户手动路径 → revise 正常放行。
+    const revised = await createTool.execute("call-manual-revise", {
+      action: "revise",
+      proposal_id: proposalId,
+      description: "User's own edit",
+    });
+    const revisedRecord = await readSkillProposalRecord(
+      (revised.details as { id: string }).id,
+      { env: testState.env },
+    );
+    expect(revisedRecord?.description).toBe("User's own edit");
+  });
+});

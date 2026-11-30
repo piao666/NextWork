@@ -123,7 +123,7 @@ describe("cron tool", () => {
   }
 
   it("keeps the minimum one-shot call contract in the compact tool description", () => {
-    const description = createTestCronTool().description.replace(/s+/g, " ").trim().slice(0, 180);
+    const description = createTestCronTool().description.replace(/\s+/g, " ").trim().slice(0, 180);
 
     expect(description).toContain("Required top-level action");
     expect(description).toContain('action:"add"');
@@ -325,6 +325,66 @@ describe("cron tool", () => {
     ).rejects.toThrow("Automations tool is restricted to the current automation.");
 
     expect(callGatewayMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks chat sessions from listing automations with a guidance notice", async () => {
+    // 1124 decision: conversations are add-only. A chat caller asking to
+    // list/count jobs gets a friendly notice instead of data — never a raw
+    // inventory that mixes system jobs (heartbeat, skill scans) into the reply.
+    const tool = createTestCronTool({
+      agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
+    });
+
+    const result = await tool.execute("call-chat-list", { action: "list" });
+
+    expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(result.details).toEqual({ chatQueryBlocked: "list" });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain("任务面板");
+    expect(text).toContain("不能查询已有任务");
+  });
+
+  it("blocks chat sessions from getting or reading the history of a job", async () => {
+    const tool = createTestCronTool({ agentSessionKey: "main" });
+
+    const blockedGet = await tool.execute("call-chat-get", {
+      action: "get",
+      jobId: "job-any",
+    });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(blockedGet.details).toEqual({ chatQueryBlocked: "get" });
+
+    const blockedRuns = await tool.execute("call-chat-runs", {
+      action: "runs",
+      jobId: "job-any",
+    });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(blockedRuns.details).toEqual({ chatQueryBlocked: "runs" });
+  });
+
+  it("keeps scheduler status and add reachable for chat sessions", async () => {
+    callGatewayMock.mockResolvedValueOnce({ enabled: true });
+    const tool = createTestCronTool({ agentSessionKey: "main" });
+
+    await tool.execute("call-chat-status", { action: "status" });
+    expectSingleGatewayCallMethod("cron.status");
+  });
+
+  it("keeps list reachable without an agent session key (operator/CLI surface)", async () => {
+    callGatewayMock.mockResolvedValueOnce({
+      jobs: [],
+      total: 0,
+      offset: 0,
+      limit: 50,
+      hasMore: false,
+      nextOffset: null,
+    });
+    const tool = createTestCronTool();
+
+    const result = await tool.execute("call-bare-list", { action: "list" });
+
+    expect(callGatewayMock).toHaveBeenCalledTimes(1);
+    expect((result.details as { jobs?: unknown[] }).jobs).toEqual([]);
   });
 
   it("allows scoped isolated cron runs to read the current job run history", async () => {
@@ -687,37 +747,35 @@ describe("cron tool", () => {
     expect(callGatewayMock).not.toHaveBeenCalled();
   });
 
-  it("filters cron list by the requester agent session", async () => {
+  it("blocks requester-agent chat sessions from listing with a guidance notice", async () => {
+    // 1124 add-only decision: an agent-session caller (chat/IM) asking to list
+    // gets the panel guidance notice, not a scoped inventory.
     const tool = createTestCronTool({
       agentSessionKey: "agent:agent-123:telegram:direct:channing",
     });
 
-    await tool.execute("call-list", {
+    const result = await tool.execute("call-list", {
       action: "list",
     });
 
-    const params = expectSingleGatewayCallMethod("cron.list");
-    expect(params).toEqual({
-      includeDisabled: false,
-      compact: true,
-      agentId: "agent-123",
-    });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(result.details).toEqual({ chatQueryBlocked: "list" });
+    expect(JSON.stringify(result.content)).toContain("任务面板");
   });
 
-  it("rejects explicit cron list agent id outside the requester session", async () => {
+  it("blocks chat list with a foreign agentId before scope validation", async () => {
     const tool = createTestCronTool({
       agentSessionKey: "agent:agent-123:telegram:direct:channing",
     });
 
-    await expect(
-      tool.execute("call-list-explicit", {
-        action: "list",
-        agentId: "ops",
-        includeDisabled: true,
-      }),
-    ).rejects.toThrow("cron list agentId must match the calling agent");
+    const result = await tool.execute("call-list-explicit", {
+      action: "list",
+      agentId: "ops",
+      includeDisabled: true,
+    });
 
     expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(result.details).toEqual({ chatQueryBlocked: "list" });
   });
 
   it("preserves explicit agentId for sessionless cron list callers", async () => {
@@ -758,17 +816,19 @@ describe("cron tool", () => {
       nextOffset: null,
     };
     callGatewayMock.mockResolvedValueOnce(firstPage).mockResolvedValueOnce(secondPage);
-    const tool = createTestCronTool({
-      agentSessionKey: "agent:agent-123:telegram:direct:channing",
-    });
+    // Sessionless caller: chat sessions are query-blocked (add only), so
+    // pagination mechanics are pinned on the operator/CLI surface instead.
+    const tool = createTestCronTool();
 
     const firstResult = await tool.execute("call-list-first-page", {
       action: "list",
+      agentId: "agent-123",
       limit: 200,
       offset: 0,
     });
     const secondResult = await tool.execute("call-list-second-page", {
       action: "list",
+      agentId: "agent-123",
       limit: 200,
       offset: firstPage.nextOffset,
     });
@@ -827,11 +887,11 @@ describe("cron tool", () => {
         }),
       )
       .mockResolvedValueOnce({ jobs: [] });
-    const tool = createTestCronTool({
-      agentSessionKey: "agent:agent-123:telegram:direct:channing",
-    });
+    // Sessionless caller: chat sessions are query-blocked (add only), so the
+    // mixed-version retry contract is pinned on the operator/CLI surface.
+    const tool = createTestCronTool();
 
-    await tool.execute("call-list-older-gateway", { action: "list" });
+    await tool.execute("call-list-older-gateway", { action: "list", agentId: "agent-123" });
 
     expect(readGatewayCall(0)).toEqual({
       method: "cron.list",

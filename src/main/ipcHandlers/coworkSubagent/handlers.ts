@@ -14,6 +14,7 @@ export interface CoworkSubagentRuntimeAdapter {
     limit: number,
     offset: number,
   ) => { runs: unknown[]; hasMore: boolean };
+  listRunningSubagentParentSessionIds: () => string[];
 }
 
 export interface CoworkSubagentEngineRouter {
@@ -107,6 +108,15 @@ export function registerCoworkSubagentHandlers(deps: CoworkSubagentHandlerDeps):
       return { success: true, ...result, runs };
     },
   );
+
+  ipcMain.handle(CoworkIpcChannel.SubagentRunningParents, async () => {
+    const adapter = getOpenClawRuntimeAdapter();
+    if (!adapter) return { success: true, parentSessionIds: [] };
+    const parentSessionIds = adapter
+      .listRunningSubagentParentSessionIds()
+      .filter(parentSessionId => isSessionAccessibleForCurrentAccount(parentSessionId));
+    return { success: true, parentSessionIds };
+  });
 
   ipcMain.handle(
     CoworkIpcChannel.SubagentDelete,

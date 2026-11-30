@@ -1,3 +1,15 @@
 {
-    "git.ignoreLimitWarning": true
+    "git.ignoreLimitWarning": true,
+    "files.watcherExclude": {
+        "**/release/**": true,
+        "**/build-tar/**": true,
+        "**/dist/**": true,
+        "**/dist-electron/**": true
+    },
+    "search.exclude": {
+        "**/release/**": true,
+        "**/build-tar/**": true,
+        "**/dist/**": true,
+        "**/dist-electron/**": true
+    }
 }

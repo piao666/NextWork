@@ -21,6 +21,19 @@ export const SkillWorkshopIpcChannel = {
   Inspect: 'skillWorkshop:inspect',
   Apply: 'skillWorkshop:apply',
   Reject: 'skillWorkshop:reject',
+  /**
+   * 【2026-11-18 自进化 S4】多级版本回退。把磁盘上的技能退回上一版本（V4→V3→…逐级），
+   * 由 apply 期间追加的回退链决定可退到哪一版（30 天月窗口）。skipped 结果带 reason
+   * （如超窗口、无快照），渲染层直接展示。
+   */
+  Rollback: 'skillWorkshop:rollback',
+  /**
+   * 【2026-11-18 自进化 S5】市场更新融合。调用方传市场包里的 SKILL.md 全文，
+   * 引擎读本地磁盘版本做模型融合，返回融合后的全文（含 frontmatter）。
+   * 失败语义（用户拍板）：不写盘、不兜底、返回 error 由客户端弹「融合失败」，
+   * 用户可再次操作。
+   */
+  MergeMarket: 'skillWorkshop:mergeMarket',
   Evaluate: 'skillWorkshop:evaluate',
   RequestRevision: 'skillWorkshop:requestRevision',
   HistoryStatus: 'skillWorkshop:historyStatus',
@@ -176,6 +189,45 @@ export interface SkillProposalListResult {
   proposals: SkillProposalManifestEntry[];
 }
 
+/**
+ * 1127：回退链摘要（引擎详情附带）。前端点「回退上一版」前的**唯一判据来源**：
+ * 有 previous ⇒ 弹确认窗（文案的版本号取 active.version / previous.version）；
+ * 没有 ⇒ 最后一版，不弹确认窗，交给引擎 ⇒ 插画提示。
+ *
+ * 口径与引擎 rollbackSkillVersion 同一套（活跃版本 = 链上最后一条未回退的行）。
+ * 此前前端拿界面清单推断，但清单做过 dedupeProposals（每技能只留最新一条已采纳），
+ * 旧版本不在清单里 ⇒ 误判最后一版 ⇒ 绕过确认窗真把版本退掉（1127 现场）。
+ */
+export interface SkillProposalRollbackChainSummary {
+  /** 整条链，按 sequence 升序（旧 → 新）。 */
+  entries: {
+    sequence: number;
+    proposalId: string;
+    /** 对应提案的 proposedVersion（提案记录缺失时省略）。 */
+    version?: string;
+    appliedAt: string | null;
+    rolledBackAt: string | null;
+  }[];
+  /** 当前活跃版本（最后一条未回退的）；整条链都已回退时省略。 */
+  active?: { sequence: number; proposalId: string; version?: string };
+  /** 活跃版本在链上的前一条；活跃版本已是第一条时省略。 */
+  previous?: { sequence: number; proposalId: string; version?: string };
+  /**
+   * 1128（产品口径）：能不能退。引擎按回退时的同一套闸判定（有活跃版本 /
+   * 30 天窗口内 / 有快照）。**前端只认这一个字段**：
+   * true ⇒ 弹确认窗；false ⇒ 弹「该技能暂无可回退的版本」。
+   * 回退只有这两种表现，不允许「不弹窗、直接回退」。
+   */
+  canRollback: boolean;
+  /**
+   * 退回去的是哪一版（canRollback=true 时才有）：
+   * - 前面有链记录 ⇒ version = 前一条的真实版本号；
+   * - 活跃版本是链上第一条但有快照（市场自带技能的首次进化）⇒ 退回初始内容，
+   *   isInitial=true、不带 version。
+   */
+  target?: { sequence: number; proposalId: string; version?: string; isInitial: boolean };
+}
+
 export interface SkillProposalInspectResult {
   record: SkillProposalRecord;
   /**
@@ -185,11 +237,44 @@ export interface SkillProposalInspectResult {
   revisionHash?: string;
   content: string;
   supportFiles?: { path: string; content: string }[];
+  /** 1127：回退链摘要；旧引擎 / 链读不到时省略。 */
+  rollbackChain?: SkillProposalRollbackChainSummary;
 }
 
 export interface SkillProposalApplyResult {
   record: SkillProposalRecord;
   targetSkillFile: string;
+}
+
+/**
+ * 【2026-11-18 自进化 S4】回退结果。ok = 磁盘已恢复上一版（restoredSequence =
+ * 被退掉的链序号）；skipped = 闸拦下（reason：无链/超 30 天窗口/无快照等），磁盘未动。
+ *
+ * 【2026-11-25 回退口径】ok 可带 restoredVersion（如 'v2'，与看板卡片外显的
+ * record.proposedVersion 同口径）⇒ 前端弹「已经回退至 V2.0 版本」。
+ *
+ * 【2026-11-25c】撤销/不采纳线已按产品口径删除：最后一个版本（链空/无快照）
+ * 回退维持原版 skipped 灰提示（「该技能还没有可回退的历史版本」等），不做
+ * 撤销、不删技能、提案状态不变。此前的 revoked/revokeKind/needsConfirm
+ * 字段已随之移除。
+ */
+export interface SkillProposalRollbackResult {
+  status: 'ok' | 'skipped';
+  reason?: string;
+  restoredSequence?: number;
+  restoredVersion?: string;
+  targetSkillFile: string;
+}
+
+/**
+ * 【2026-11-18 自进化 S5】市场融合结果。ok = mergedContent（融合后 SKILL.md 全文，
+ * 引擎已剥围栏、frontmatter 三道闸过）；error = 融合失败原文（客户端直接弹）。
+ */
+export interface SkillProposalMergeMarketResult {
+  status: 'ok' | 'error';
+  mergedContent?: string;
+  error?: string;
+  revisedProposalId?: string;
 }
 
 export interface SkillProposalEvaluateResult {
@@ -242,9 +327,11 @@ export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMod
  * 所以只发 mode 不发这个字段 = 引擎读到默认 0 = **永远不扫** —— 界面永远停在「尚未扫描」、
  * 「已审阅 0 个会话」。这正是测试反馈「开了自主进化也检测不到任何技能」的根因。
  * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽：当时为了 1/5/10 分钟调试档位
- * 把「整数天」放开，调试档位于 2026-11-01 连同调试条删除，但放宽保留）。客户端
+ * 把「整数天」放开，调试档位于 2026-11-01 连同调试条删除，但放宽保留；
+ * 11-02、11-22 两度恢复用于测试，2026-11-28 再次删除，口径不变）。客户端
  * 侧对 (0, 1) 的落盘值在读回时归一到 1 天（coworkStore 的
  * parseSkillWorkshopScanIntervalDays——分钟档调试残留），渲染层不会再见到。
+ * 界面上给的天档是 1/3/7 天。
  */
 export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
 
@@ -257,7 +344,7 @@ export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
  *   · 小数天换算分钟必须 `Math.round`：`1 / 1440 * 1440` 在 IEEE754 下是
  *     **0.9999999999999999**，不取整界面上会冒出「2分钟」。
  *
- * 调试分钟档已删（2026-11-01），但小数天依旧合法；若有人把值设成 0.5 天，
+ * 调试分钟档已删（2026-11-01 / 2026-11-28），但小数天依旧合法；若有人把值设成 0.5 天，
  * 显示 `12小时` 而不是 `720分钟`。days > 0 的分钟/小时换算仍用 24*60。
  */
 export const formatScanIntervalDays = (days: number): string => {

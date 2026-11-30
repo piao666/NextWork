@@ -228,6 +228,8 @@ export async function resolveEmbeddedRunTerminal(input: {
    * not a finished task, so consumers must not report it as ordinary completion.
    */
   settledTurnFinalizationAfterFailure?: boolean;
+  /** Failure text preserved from the settled-turn finalizer's closed failure. */
+  settledTurnFinalizationErrorMessage?: string;
   pluginHarnessOwnsTransport: boolean;
   pluginHarnessOwnsAuthBootstrap: boolean;
   reportedModelRef: { provider: string; model: string };
@@ -721,6 +723,10 @@ async function completeEmbeddedRun(
           : {}),
         ...(input.settledTurnFinalizationAfterFailure
           ? { settledTurnFinalizationAfterFailure: true }
+          : {}),
+        ...(input.settledTurnFinalizationOutcome === "failed" &&
+        input.settledTurnFinalizationErrorMessage
+          ? { settledTurnFinalizationErrorMessage: input.settledTurnFinalizationErrorMessage }
           : {}),
       },
       ...copyAttemptDeliveryState(input.attempt),

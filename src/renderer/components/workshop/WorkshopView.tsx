@@ -78,11 +78,15 @@
  *   ⇒ **失败一条都不弹**：引擎英文原文、`UNTRANSLATED_ENGINE_ERROR_MESSAGE` 兜底句、
  *      「尚未取到版本哈希」「建不出修订会话」这些全部退出 toast，改用 `logProposalFailure`
  *      落 `main-*.log`（渲染层 console 不落盘，见该函数的注释）。
- *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表与详情加载这几路**没有收口**（用户选的是
- *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路。
+ *   ⚠️ 扫描完成 / 扫描失败 / 自主进化开关 / 列表加载这几路**没有收口**（用户选的是
+ *      「只收口提案三个动作」），它们仍走 `explainFailure` → 兜底句那条老路，
  *      所以在这几路上看到「操作未完成，请稍后重试」是**预期内的**，别再当 bug 查。
+ *      （详情加载这条路 2026-11-25 起已单独收口：inspect 失败——主因是评估/修订 run
+ *      持有 target lease，inspect 等锁超时——在 `ProposalDetail` 里一律改灰色状态行
+ *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
+ *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -98,8 +102,10 @@ import {
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
+import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
+import Modal from '../common/Modal';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -464,9 +470,9 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  *
  * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
- * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。当年
- * 落盘的分钟级小数值由 coworkStore 读回时归一到 1 天（见 parseSkillWorkshopScanIntervalDays），
- * 不会再到这里显示成「1分钟」。
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。
+ * 【2026-11-28】再次删除（11-02、11-22 两度恢复用于测试，测试完毕），口径不变。
+ * 存量落盘的分钟级小数值由 coworkStore 读回时归一，不会到这里显示成「1分钟」。
  */
 const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> = [
   ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
@@ -551,6 +557,28 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     Record<string, { sessionId: string; startedAt: number }>
   >({});
   const [busy, setBusy] = useState(false);
+
+  /**
+   * 【2026-11-25d 初始版本提示】点回退时技能已是初始版本（链空 / 无快照）——
+   * 不走 toast 灰提示，弹设计稿提示框（插画 + 说明 +「知道了」）。
+   * `noticeText` 由引擎 skipped reason 映射（no rollback chain /
+   * no content snapshot 都是「初始版本」语义）。
+   */
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+
+  /**
+   * 【2026-11-27/28 回退确认窗】引擎说能退（chain.canRollback）时挂起，
+   * 等用户点「确定」后才真执行。文案的版本号都来自引擎读出的真实值：
+   * - currentVersion →「确定后将从 V4.0 …」；
+   * - targetVersion →「… 回退至 V3.0」；targetIsInitial 时退回采纳前的初始内容，
+   *   没有提案版本号，显示「初始版本」。
+   */
+  const [rollbackConfirm, setRollbackConfirm] = useState<{
+    entry: SkillProposalManifestEntry;
+    targetVersion: string;
+    targetIsInitial: boolean;
+    currentVersion: string;
+  } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
@@ -671,7 +699,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         return cached ?? [];
       }
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
-      const next = dedupeProposals(response.data.proposals);
+      // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进工坊——展示层隐藏名单与
+      // 技能中心/技能弹层同一套（isHiddenCSkill），存量提案（引擎侧不知道客户端
+      // 隐藏口径）在渲染层统一滤掉。用户处理不到它们 = 等同不存在。
+      const next = dedupeProposals(response.data.proposals).filter(
+        (entry) => !isHiddenCSkill(entry.skillKey, entry.skillName, entry.skillName),
+      );
       // 【2026-11-07】空结果不回写快照，也不抹掉屏幕上已有的列表（详见 canReplaceListCache）。
       if (!allowEmpty && !canReplaceListCache(cached, next)) {
         console.warn('[WorkshopView] list came back empty while a non-empty snapshot exists (ignored):', cached?.length);
@@ -795,9 +828,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     setActiveTab('pending');
     setBoardIndex(0);
     void loadList().then((next) => {
-      // 待处理默认落在第一条待处理上，没有待处理就停在第一条。
-      const firstPending = next.findIndex((p) => p.status === 'pending');
-      setBoardIndex(firstPending >= 0 ? firstPending : 0);
+      // 归位到**第一条待处理**：`boardIndex` 的消费端（boardCurrent / ProposalBoard 的
+      // currentIndex）全部按 `pendingProposals`（**过滤后**）取值，0 就是第一条待处理。
+      // ⚠️ 【2026-11-18 修「重进工坊自动跳到第二个技能」】旧写法在全量列表 `next` 上
+      //    `findIndex(p => p.status === 'pending')`，算出来的是**全量索引**：列表头部
+      //    排着刚被采纳/拒绝的提案（updatedAt 最新、非 pending）时它会偏移，挂载归位
+      //    就落到 `pendingProposals[1]`（第二个待处理）—— 头上有几条非 pending 偏几格。
+      //    没有待处理时 boardCurrent 本来就是 null（boardIndex 是几都不影响显示），
+      //    所以直接归零即可，不需要在全量列表上找位置。
+      setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
     void loadHistory();
@@ -1359,6 +1398,255 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       'info',
     );
 
+  /**
+   * 【2026-11-18 自进化 S4】回退上一版：磁盘恢复到活跃链版本 apply 之前的内容。
+   *
+   * 【2026-11-25 回退口径】（用户拍板）：
+   * - 已进化过（恢复的是上一条提案的产出）⇒ 引擎带 `restoredVersion`（如 'v2'），
+   *   弹「已经回退至 V2.0 版本」—— 版本号与看板卡片外显同口径同格式；
+   * - 未被进化过 / 首次进化被回退 ⇒ 引擎带 `revoked: true`（撤销这次进化）：
+   *   create 删技能 / update 恢复进化前内容，**提案状态落 rejected（不采纳）**
+   *   —— 与「不采纳」按钮同一终态（toast 同口径）；
+   * - 都没有（理论兜底）⇒ 沿用「已回退到上一版！」。
+   * 版本标签格式化与 `ProposalDetail` 的 `proposedVersionLabel` 同款（v2→V2.0、
+   * 已带点原样）—— 两处口径必须一致，改一处记得同步另一处。
+   *
+   * 提示策略沿用 `runWriteAction` 的两条硬规矩做一处**有依据的偏离**：
+   * - 成功 → 直接报结果（点下去就弹那一套这里没有——回退是已应用态的
+   *   低频操作，直接报结果比预弹更诚实）；
+   * - skipped → **要弹**（info）。这不是引擎故障，是算法定下的安全闸（超 30 天
+   *   月窗口 / 无快照 / 无链），用户点下去没有效果时必须知道为什么——与「失败
+   *   一条都不弹」的规矩不冲突：那条针对引擎报错（自有 main-*.log 留痕），这条
+   *   是产品语义的正常分支。reason 原文是英文机器串（如 "active version is older
+   *   than the 30-day rollback window"），不透传，映射成用户话；未识别的归一到
+   *   一句兜底（真因留日志）。
+   *
+   * 【2026-11-25c 产品口径】撤销/不采纳线已删除：最后一个版本（链空/无快照）
+   * 回退维持原版行为——skipped 弹原灰提示（「该技能还没有可回退的历史版本」/
+   * 「上一版本没有保存快照，无法回退」等），不弹确认框、不动提案状态。
+   * ok 带 restoredVersion 时弹「已经回退至 V1.0 版本」，否则「已回退到上一版！」。
+   */
+  const executeRollback = async (entry: SkillProposalManifestEntry): Promise<void> => {
+    // 强制重取：revisionHash 是乐观锁，确认窗开着期间提案可能被改过；
+    // 缓存里的旧哈希会撞乐观锁报错。这里永远用最新详情。
+    const detail = await loadDetail(entry.id, true);
+    const revisionHash = detail?.revisionHash;
+    if (!revisionHash) {
+      logProposalFailure('rollback:missing-revision-hash', {
+        error: `no revisionHash for ${entry.id}`,
+      });
+      return;
+    }
+    const response = await window.electron.skillWorkshop.rollback({
+      proposalId: entry.id,
+      expectedRevisionHash: revisionHash,
+    });
+    console.warn('[workshop:rollback] 引擎返回', {
+      id: entry.id,
+      success: response?.success,
+      error: response?.error,
+      code: response?.code,
+      outcome: response?.data,
+    });
+    if (!response?.success) {
+      logProposalFailure('rollback', response);
+      return;
+    }
+    const outcome = response.data;
+    if (outcome?.status === 'ok') {
+      const successMessage = outcome.restoredVersion
+        ? `已经回退至 ${rollbackVersionLabel(outcome.restoredVersion)} 版本`
+        : '已回退到上一版！';
+      console.warn('[workshop:rollback] 回退成功 ⇒ 弹成功提示', {
+        id: entry.id,
+        restoredVersion: outcome.restoredVersion ?? '(无：退回的是初始版本)',
+        successMessage,
+        确认窗是否还开着: rollbackConfirm !== null,
+        当前toast: toast ?? '(空)',
+      });
+      notify(successMessage, 'success', 3000);
+    } else {
+      const reason = outcome?.reason ?? '';
+      // 1125d：初始版本（链空 / 无快照）改弹设计稿提示框（插画 +「知道了」），
+      // 其余 skipped 理由（30 天窗口 / 文件缺失）仍走 toast 灰提示。
+      // 1127：补上「all versions already rolled back」—— 链上所有版本都被退过
+      // （逐级退到最后一级再点）时引擎给的是这个原因，同样是「最后一版、退不了」，
+      // 此前漏在这里、落到兜底 toast「当前版本无法回退」。
+      const isLastVersion =
+        reason.includes('no rollback chain') ||
+        reason.includes('no content snapshot') ||
+        reason.includes('all versions already rolled back');
+      console.warn('[workshop:rollback] 结果分支', {
+        id: entry.id,
+        status: outcome?.status,
+        reason,
+        isLastVersion,
+      });
+      if (isLastVersion) {
+        setRollbackNotice('该技能暂无可回退的版本');
+        return;
+      }
+      const copy = reason.includes('30-day')
+        ? '距上次应用已超过 30 天，无法回退'
+        : reason.includes('missing')
+          ? '技能文件不存在，无法回退'
+          : '当前版本无法回退';
+      notify(copy, 'info', 3000);
+    }
+    await refreshAfterMutation(entry.id);
+  };
+
+  /**
+   * 版本号标签：v4 → V4.0（与 ProposalDetail 的 proposedVersionLabel 同款）。
+   * 1127 回退确认框用；成功提示里同格式的那段表达式是同一口径。
+   */
+  const rollbackVersionLabel = (raw: string): string => {
+    const bare = raw.replace(/^v/i, '');
+    return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+  };
+
+  /**
+   * 【2026-11-27 回退确认窗】判据**只来自引擎的回退链摘要**（detail.rollbackChain）。
+   *
+   * 两条规则（用户口径，别再改）：
+   * 1) 链里有 previous（活跃版本不是第一条）⇒ 弹确认窗，文案的版本号取
+   *    active.version / previous.version —— 都是引擎从提案记录里读出来的真实值，
+   *    不做任何推算（v0.34 减一没有意义）；
+   * 2) 没有 previous（已是最后一版）⇒ 不弹确认窗，直接交给引擎 ⇒ 插画提示
+   *    「该技能暂无可回退的版本」。
+   *
+   * ⚠️ 为什么不能从界面清单推断：清单做过 dedupeProposals（每技能只留最新一条
+   * 已采纳提案），旧版本不在清单里。1127 现场：docx 有 v3、v4，清单里只有 v4
+   * ⇒ 前端误判「最后一版」⇒ 绕过确认窗直接调引擎 ⇒ 引擎按完整的链把 v4 真退了。
+   * 界面清单 ≠ 回退链，两边数据源不同，不能互相推断。
+   *
+   * 拿不到链摘要（旧引擎 / 读取失败）：按「没有上一版」处理并留痕 —— 不弹确认窗、
+   * 交给引擎判定。宁可少弹一次确认窗，也不能凭猜测把版本退掉。
+   */
+  const resolveRollbackChain = async (
+    entry: SkillProposalManifestEntry,
+  ): Promise<{
+    detail: SkillProposalInspectResult | null;
+    canRollback: boolean;
+    targetVersion: string;
+    targetIsInitial: boolean;
+  }> => {
+    // 强制重取、不走缓存：回退链是会变的状态（上一次回退、别的窗口的操作都会改它）。
+    // 详情缓存里可能还是回退前的链摘要 —— 拿过期的链判断会弹错窗 / 退错版本。
+    // refreshAfterMutation 回退后也只刷新被退那一条提案的详情，同技能其它提案
+    // （如 v3）的缓存不会更新，所以这里不能信缓存。
+    const detail = await loadDetail(entry.id, true);
+    const chain = detail?.rollbackChain;
+    console.warn('[workshop:rollback] 引擎回退链摘要', {
+      id: entry.id,
+      skillKey: entry.skillKey,
+      有摘要: Boolean(chain),
+      canRollback: chain?.canRollback ?? null,
+      active: chain?.active ?? null,
+      previous: chain?.previous ?? null,
+      target: chain?.target ?? null,
+      entries: chain?.entries ?? null,
+    });
+    if (!chain) {
+      console.warn('[workshop:rollback] 拿不到链摘要（旧引擎 / 读取失败）⇒ 按「不能退」处理', {
+        id: entry.id,
+      });
+      return { detail, canRollback: false, targetVersion: '', targetIsInitial: false };
+    }
+    // 1128（产品口径）：**只认引擎的 canRollback**，前端不再自己判断能不能退。
+    // 回退只有两种表现：能退 ⇒ 弹确认窗；不能退 ⇒ 弹插画。不允许「直接回退」。
+    return {
+      detail,
+      canRollback: chain.canRollback === true,
+      targetVersion: chain.target?.version ?? '',
+      targetIsInitial: chain.target?.isInitial === true,
+    };
+  };
+
+  const handleRollback = (entry: SkillProposalManifestEntry) => {
+    console.warn('[workshop:rollback] 点击「回退上一版」', {
+      id: entry.id,
+      skillKey: entry.skillKey,
+      status: entry.status,
+      busy,
+    });
+    if (busy) {
+      console.warn('[workshop:rollback] 被忽略：busy=true（上一个动作还没结束）', { id: entry.id });
+      return;
+    }
+    void (async () => {
+      setBusy(true);
+      try {
+        // 1128（产品口径，只有这两种表现，别再改）：
+        // 1) 引擎说能退（chain.canRollback）⇒ 弹确认窗；
+        // 2) 引擎说不能退 ⇒ 直接弹插画「该技能暂无可回退的版本」。
+        //    ⚠️ 这里**不调引擎的 rollback**：此前这一支是「调引擎、指望它 skipped」，
+        //    但只要前后端判断有一点不一致（1128 现场：pdf 的 v1 链上只有一条、
+        //    却带着快照），引擎就会真把版本退掉 —— 正是不允许出现的第三种表现。
+        const { detail, canRollback, targetVersion, targetIsInitial } = await resolveRollbackChain(entry);
+        if (!canRollback) {
+          console.warn('[workshop:rollback] 分支：不能退 ⇒ 直接弹插画（不调引擎）', {
+            id: entry.id,
+            skillKey: entry.skillKey,
+          });
+          setRollbackNotice('该技能暂无可回退的版本');
+          return;
+        }
+        // 引擎的 canRollback / target 说的是**链上活跃版本**能不能退、退到哪。
+        // 用户点的必须就是活跃版本，文案和实际退的才对得上；点的是已被回退的
+        // 旧提案时，引擎退的会是活跃版本而不是点的那条 ⇒ 按不能退处理，别退错。
+        const activeProposalId = detail?.rollbackChain?.active?.proposalId ?? '';
+        if (activeProposalId !== entry.id) {
+          console.warn('[workshop:rollback] 分支：点的提案不是链上活跃版本 ⇒ 按不能退处理（不调引擎）', {
+            点的提案: entry.id,
+            链上活跃版本: activeProposalId || '(无)',
+          });
+          setRollbackNotice('该技能暂无可回退的版本');
+          return;
+        }
+        // 当前版本 = 引擎链上活跃版本的版本号（引擎从提案记录里读出的真实值）；
+        // 目标版本 = chain.target.version（真实值）；退回初始内容时 targetIsInitial。
+        const currentVersion = detail?.rollbackChain?.active?.version ?? '';
+        console.warn('[workshop:rollback] 分支：能退 ⇒ 弹确认窗', {
+          id: entry.id,
+          skillKey: entry.skillKey,
+          当前版本: currentVersion,
+          目标版本: targetVersion || '(初始版本)',
+        });
+        setRollbackConfirm({
+          entry,
+          targetVersion,
+          targetIsInitial,
+          currentVersion,
+        });
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  /** 确认框「确定」：关弹窗并真正执行回退。 */
+  const confirmRollback = () => {
+    const pending = rollbackConfirm;
+    setRollbackConfirm(null);
+    console.warn('[workshop:rollback] 确认窗点了「确定」', pending ? {
+      id: pending.entry.id,
+      skillKey: pending.entry.skillKey,
+      当前版本: pending.currentVersion,
+      目标版本: pending.targetIsInitial ? '(初始版本)' : pending.targetVersion,
+      busy,
+    } : { 弹窗状态: '空（异常）' });
+    if (!pending || busy) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        await executeRollback(pending.entry);
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
   /** 修改：提交修订请求，引擎起一个 agent run 生成新版本。 */
   const handleSubmitRevision = async (note: string) => {
     const target = adjustTarget;
@@ -1808,7 +2096,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               选中白正好是 surface(#FFFFFF)，精确命中。 */}
           {/* `non-draggable` 同样降级为双保险（顶栏本层已不挂 `draggable`，见上）。
               留着是为了将来有人在祖先补 drag 时，tab 还能点。 */}
-          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full bg-surface-raised p-1">
+          <div className="non-draggable flex h-10 shrink-0 items-center gap-1 rounded-full border border-[#DEDEDE] bg-surface-raised p-1">
             {WORKSHOP_TABS.map(({ key, label, iconClass }) => (
               <button
                 key={key}
@@ -2055,6 +2343,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
         </header>
+
+        {/* 【2026-11-28】调试条（WorkshopDebugPanel）与 1/5/10 分钟调试档位已再次删除
+            —— 与 2026-11-01 c4cfcc743 同口径（11-02、11-22 两度恢复用于测试，测试完毕）。
+            引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽保留不回滚，天档行为不变。 */}
 
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
@@ -2366,6 +2658,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   onApply={(entry) => void handleApply(entry)}
                   onAdjust={setAdjustTarget}
                   onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
                 />
               )
             ) : activeTab === 'pending' ? (
@@ -2400,6 +2693,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
+                onRollback={handleRollback}
               />
             )}
           </div>
@@ -2421,6 +2715,105 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           onClose={() => setAdjustTarget(null)}
           onSubmit={(note) => void handleSubmitRevision(note)}
         />
+      )}
+
+      {/* 回退确认弹窗：结构与样式按提交 450a0db37（设计稿 2026-11-25）原样找回
+          （.workshop-revoke-* 系列，index.css）。1127 修订：触发条件与文案换成
+          「有上一版可退时确认」（判据见 findPreviousAppliedProposal）——
+          标题「是否确定回退至上一个版本」，描述里的当前版本 / 目标版本号
+          都是真实数据、不写死。取消 / 关闭 = 什么都不发生，磁盘与提案不动。 */}
+      {rollbackConfirm && (
+        <Modal
+          onClose={() => setRollbackConfirm(null)}
+          overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
+          className="modal-content non-draggable relative w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
+        >
+          <div className="workshop-revoke-dialog">
+            {/* 右上角关闭：XMark 20×20、#6B6B6B 灰（深色翻白由挂点类管）。
+                -mr-1 -mt-1 吃掉图标自身的视觉留白，让它贴住弹窗 padding 的右上角。 */}
+            <button
+              type="button"
+              onClick={() => {
+                console.warn('[workshop:rollback] 确认窗点了「关闭」', { id: rollbackConfirm.entry.id });
+                setRollbackConfirm(null);
+              }}
+              aria-label="关闭"
+              className="workshop-revoke-close absolute right-5 top-5 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+            <h2 className="workshop-revoke-dialog-title">是否确定回退至上一个版本</h2>
+            <p className="workshop-revoke-dialog-body">
+              确定后将从{' '}
+              <strong>{rollbackVersionLabel(rollbackConfirm.currentVersion)}</strong>{' '}
+              回退至{' '}
+              <strong>
+                {rollbackConfirm.targetIsInitial
+                  ? '初始版本'
+                  : rollbackVersionLabel(rollbackConfirm.targetVersion)}
+              </strong>
+            </p>
+            <div className="workshop-revoke-dialog-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  console.warn('[workshop:rollback] 确认窗点了「取消」', { id: rollbackConfirm.entry.id });
+                  setRollbackConfirm(null);
+                }}
+                className="workshop-revoke-cancel-button"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmRollback}
+                className="workshop-revoke-confirm-button"
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* 【2026-11-25d 初始版本提示】点回退时已是初始版本——设计稿提示框
+          （.workshop-rollback-notice，index.css）：上下结构 = 插画
+          （skill/versonRlback.webp，166×115、24px 圆角）+ 说明（15px/500/T2、
+          上下 margin 16px 24px）+「知道了」按钮（32px/8px 圆角/左右 20px、
+          #181818 底白字）；弹窗 300×255、16px 圆角、padding 16px、
+          右上角 14×14 关闭。点「知道了」或关闭 = 只是关弹窗，磁盘与提案
+          本来就没动（引擎 skipped）。 */}
+      {rollbackNotice && (
+        <Modal
+          onClose={() => setRollbackNotice(null)}
+          overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
+          className="non-draggable"
+        >
+          <div className="workshop-rollback-notice">
+            <button
+              type="button"
+              onClick={() => setRollbackNotice(null)}
+              aria-label="关闭"
+              className="workshop-rollback-notice-close"
+            >
+              <XMarkIcon className="h-3.5 w-3.5" />
+            </button>
+            <img
+              src={`${import.meta.env.BASE_URL}skill/versonRlback.webp`}
+              className="workshop-rollback-notice-image"
+              alt=""
+              aria-hidden="true"
+            />
+            <p className="workshop-rollback-notice-text">{rollbackNotice}</p>
+            <button
+              type="button"
+              onClick={() => setRollbackNotice(null)}
+              className="workshop-rollback-notice-button"
+            >
+              知道了
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* 设计稿（25）：操作反馈在**顶部居中**，不在右侧。 */}

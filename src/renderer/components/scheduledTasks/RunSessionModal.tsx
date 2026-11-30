@@ -28,6 +28,7 @@ import { isCoworkErrorBearingMessage } from '../cowork/coworkActiveError';
 import {
   buildConversationTurns,
   buildDisplayItems,
+  getMessageModelLabel,
   getTurnMessageIds,
   SILENT_TOKEN_RE,
   sliceMessagesForCronRun,
@@ -37,6 +38,7 @@ import {
   formatDateTime,
   formatScheduledTaskRunError,
   isLocalProviderSkippedError,
+  isSlotOverlappedByManualRunError,
   shouldLoadRunSessionContent,
   stripCronMetadataPrefix,
 } from './utils';
@@ -67,6 +69,15 @@ interface RunSessionModalProps {
   runDurationMs?: number | null;
   /** 任务 payload 的 agentTurn timeoutSeconds；跨任务列表调用方可省略。 */
   runTimeoutSeconds?: number | null;
+  /**
+   * 本轮实际使用的模型名（引擎 cron.runs 台账的 run.model，与列表行同源）。
+   * 弹窗会话是 fetchSessionByKey 现拉的 transient 会话，assistant 消息的
+   * metadata 里没有 model（2026-11-26 线上 1.1.43 报障：列表行有模型名、
+   * 点进详情大部分没有）。这里把台账值回填到本轮最后一条 assistant 的
+   * metadata.model，只补空、不覆盖已有真名。运行中/老记录缺席为 null，
+   * 行为与之前完全一致。
+   */
+  runModel?: string | null;
   onClose: () => void;
 }
 
@@ -98,6 +109,52 @@ function cleanRunMessages(messages: CoworkMessage[]): CoworkMessage[] {
   return cleaned;
 }
 
+/**
+ * 把台账模型名（run.model）回填到本轮最后一条 assistant 正文消息的 metadata.model。
+ *
+ * 为什么需要它（2026-11-26 线上 1.1.43 报障「列表行有模型名、详情弹窗没有」）：
+ * 弹窗会话是 fetchSessionByKey 现拉的 transient 会话，引擎 chat.history / transcript
+ * 里的 model 在 transient 构建链上不透传，assistant 消息 metadata 里没有 model，
+ * 展示层（AssistantMessageMeta → getMessageModelLabel）读不到就不渲染那截标签。
+ * 而「失败轮回落的本地落库会话」「媒体轮 modelOverride」两条路有真名 —— 这正是
+ * 「个别有、大部分没有」的分布来源。台账 run.model 与列表行同源（引擎 cron.runs），
+ * 是这一轮实际跑的模型（含 Auto 兜底换后的），拿它补最稳。
+ *
+ * 契约：
+ * - 只补空：现有 metadata 经 getMessageModelLabel 解析出非 null（真名）就原样返回
+ *   ——本地落库会话、媒体轮都不被动；空串/记账标记（gateway-injected 等，展示层
+ *   本来就会滤成「不显示」）按「没有」处理，允许补。
+ * - 注入目标是「最后一条非 thinking 的 assistant」：与展示侧 isLastAssistant 的
+ *   meta 行同一条，run.model 语义上就是本轮最终回复的模型。
+ * - 无事发生时返回**原数组引用**，下游 useMemo（displayItems/turns/产物检测）
+ *   不失效重算（同文件 EMPTY_MESSAGES 的教训）。
+ */
+function backfillRunModelLabel(
+  messages: CoworkMessage[],
+  runModel: string | null | undefined,
+): CoworkMessage[] {
+  const label = typeof runModel === 'string' ? runModel.trim() : '';
+  if (!label) return messages;
+  let lastIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.type === 'assistant' && message.metadata?.isThinking !== true) {
+      lastIndex = i;
+      break;
+    }
+  }
+  if (lastIndex < 0) return messages;
+  const existing = messages[lastIndex].metadata;
+  // getMessageModelLabel 统一处理三态：真名（null 检查通过）/ 空串 / 记账标记。
+  if (getMessageModelLabel(existing) !== null) return messages;
+  const next = messages.slice();
+  next[lastIndex] = {
+    ...messages[lastIndex],
+    metadata: { ...existing, model: label },
+  };
+  return next;
+}
+
 const MAX_RETRIES = 5;
 const RETRY_INTERVAL_MS = 3000;
 
@@ -119,6 +176,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   runStatus,
   runDurationMs,
   runTimeoutSeconds,
+  runModel,
   onClose,
 }) => {
   const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
@@ -149,8 +207,13 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         timeoutSeconds: runTimeoutSeconds,
       }), tone: 'error' as const };
     }
-    // 与列表行同判据：跳过的 run 只有本地 provider 探活失败那类才带说明（黄字）。
-    if (runStatus === 'skipped' && isLocalProviderSkippedError(runError)) {
+    // 与列表行同判据：跳过的 run 只有值得解释的原因才带说明（黄字）。两类：
+    // 本地 provider 探活失败（原有）；自动 slot 被同任务在飞手动轮盖住
+    //（2026-11-19 产品第 2 条「时间相近已暂停执行」）。
+    if (
+      runStatus === 'skipped'
+      && (isLocalProviderSkippedError(runError) || isSlotOverlappedByManualRunError(runError))
+    ) {
       return { text: formatScheduledTaskRunError(runError, {
         durationMs: runDurationMs,
         timeoutSeconds: runTimeoutSeconds,
@@ -380,13 +443,17 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
     // 失败轮只展示报错信息（2026-11-12 用户口径），真因由顶部错误行按台账给准，
     // 兜底条一律不让它抢话。成功 run（没有顶部错误行）照旧保留 —— 那种轮里它是
     // 唯一的说明。
-    if (!headerNoticePresent) return cleaned;
-    return cleaned.filter(message => !(
-      message.type === 'assistant'
-      && message.metadata?.isThinking !== true
-      && isEngineFailureFallbackText(message.content)
-    ));
-  }, [effectiveMessages, headerNoticePresent]);
+    const withoutFallback = headerNoticePresent
+      ? cleaned.filter(message => !(
+        message.type === 'assistant'
+        && message.metadata?.isThinking !== true
+        && isEngineFailureFallbackText(message.content)
+      ))
+      : cleaned;
+    // 台账模型名回填（见 backfillRunModelLabel 注释）：transient 会话不带 model，
+    // 列表行有 run.model，这里补到本轮最后一条 assistant 上。
+    return backfillRunModelLabel(withoutFallback, runModel);
+  }, [effectiveMessages, headerNoticePresent, runModel]);
   // 切片/时间窗里已经有本轮错误卡（欠费轮落库的 system 错误消息、引擎兜底条——由
   // AssistantTurnBlock 渲染成红卡）时，顶部台账错误行不再重复挂：两处文案同句，
   // 挂两遍用户看到的是「两条报错」。⚠️ 必须只查**实际要显示**的消息：上一版查的

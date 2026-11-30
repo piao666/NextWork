@@ -48,6 +48,7 @@ import {
 } from '../shared/platform';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { reconcileAgentUsage } from './agentUsage';
+import { stringifyCoworkMetadataForStorage } from './coworkMetadataPayload';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -206,21 +207,20 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * 进化周期（天）。夹到引擎 schema 的 [0, 30]；非数字一律回默认 1 天
  * （**不是 0** —— 0 是「不扫」，一个坏值不该把扫描整个关掉）。
  *
- * ⚠️ **2026-10-31：必须用 `Number()`，不能用 `Number.parseInt`。** 界面上新增了
- * 1/5/10 分钟的**调试档位**，它们以小数天下发（1 分钟 = 0.0006944… 天）。
- * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，用户选了分钟档
- * 却发现永远扫不到，且这个错位是无声的（写进去的值在库里是 0.000694 看着还对）。
+ * ⚠️ **必须用 `Number()`，不能用 `Number.parseInt`。** 库里可能存着小数天
+ * （2026-10-31 的 1/5/10 分钟调试档位留下的：1 分钟 = 0.0006944… 天）。
+ * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，且这个错位是无声的。
  *
  * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
  * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
  *
- * ⚠️ **2026-11-01：分钟档调试残留归一。** 1/5/10 分钟调试档已删（连同调试条），
- * 但当年选过它的人库里还躺着 `1/1440` 这类**小于 1 的小数天**——只删选项不动落盘值
- * 的话，界面上周期按钮会显示「1分钟」，且引擎侧 cron 还在**真按 1 分钟扫**（下发
- * 的就是这个原值，见 openclawConfigSync）。所以这里把 (0, 1) 开区间的值一律归到
- * 默认 1 天：能写出这种值的只有已删除的调试 UI，读回来归一后 display 与引擎下发
- * 同时归位。≥1 的非档位值（如 2.5 天）不动——引擎侧「0-30 任意数」的放宽仍保留。
+ * 【2026-11-28】调试分钟档已删（与 2026-11-01 c4cfcc743 同口径；11-02、11-22 两度
+ * 恢复用于测试，测试完毕再次删除）。下拉里已经选不到分钟档，但**存量**落盘的
+ * (0, 1) 小数天若原样读回，按钮会一直显示「1分钟」。所以这里把 (0, 1) 归一到 1 天：
+ *   · **0 保留** —— 它是「不扫」（用户关掉自主进化时下发的合法值），不能被归一成 1 天；
+ *   · (0, 1) → 1（最小的天档），≥ 1 的值原样。
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**不回滚**，天档行为不变。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -229,8 +229,8 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
   const clamped = Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
-  if (clamped > 0 && clamped < 1) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  return clamped;
+  // 分钟档调试残留：(0, 1) 的小数天读回时归一到 1 天；0 = 不扫，原样保留。
+  return clamped > 0 && clamped < 1 ? DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS : clamped;
 }
 
 /**
@@ -672,11 +672,41 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /**
+   * 这条 assistant 消息的流式输出被应用重启拦腰打断，终稿（含模型名）从未落地，
+   * 由 interruptedStreamReconcile 在下次打开会话时收口成终态。渲染侧据此在
+   * meta 行画一行小灰字「应用重启时被中断」（2026-11-25 会话 7d755520 报障，
+   * 同 cron 侧 RuntimeReloaded「重启打断不是用户也不是模型的锅」口径）。
+   * 只在收口路径写，正常轮次永远没有。
+   */
+  interruptedByRestart?: boolean;
+  /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
+  isGenerating?: boolean;
+  /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
+  liveEditDiff?: { added: number; removed: number };
   isCommentary?: boolean;
   skillIds?: string[];
+  /**
+   * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
+   * 用户点名时随最终 assistant 消息下发，渲染层据此在产出文件下方画小灰字提示
+   * 「说明一下路由：…没用上」。普通轮次无此字段。
+   */
+  skillRouteNotice?: {
+    namedSkillId: string;
+    routedSkillId: string;
+    namedDisplayName: string;
+    routedDisplayName: string;
+  };
+  /**
+   * 本轮被自愈重驱作废的正文（2026-11-16 会话 ca7155df）：几何校验/裸 SVG 等
+   * 「引擎报正常、客户端判不合格」的重驱会在同一轮追加新的思考 + 正文 + 卡片，
+   * 旧正文与它 embed 的卡片由此标记退出正文区，只在可折叠过程区里留痕。
+   */
+  supersededByRecovery?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
+  imageEdits?: import('../shared/imageEditing/types').ImageEditMessageSnapshot[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -2385,6 +2415,42 @@ this.writeSessionProjections([id], () => {
     return deduped;
   }
 
+  /**
+   * 主 agent 的「上次工作目录」（2026-11-28 用户拍板）：最近有动静的主 agent 对话的 cwd。
+   *
+   * 主 agent 没有设置默认目录的入口，所以新建对话的默认目录就是上次用的那个。
+   *
+   * 为什么按 updated_at 而不是 created_at：用户可能一直在用好几天前建的旧对话，按创建
+   * 时间取会落到另一个更新建、却没在用的对话上。updated_at 只在一轮对话真实开始/结束
+   * （状态变化）时刷新（见 updateSession），点开看一眼、重命名、改目录都不动它 —— 所以
+   * 「最近有动静」=「最近真的在里面发过消息」。
+   *
+   * 只算主 agent 的顶层对话：数字员工、子任务会话（物化子会话）、定时任务的会话都不算，
+   * 它们的目录不代表用户在主对话里选过的。
+   *
+   * ⚠️ 不能直接复用 listRecentCwds：它不分 agent、不分顶层/子任务，也没有「最近」的概念
+   * （按目录去重后是一组最近用过的目录），取它的第一项会混进子任务和定时任务的目录。
+   *
+   * ⚠️ 顶层判定是「且」：parent_session_id 为空 **且** 不是 fork 出来的分支。别照抄
+   * VISIBLE_SESSION_PREDICATE —— 那个是「或」（子会话只要 fork_mode 是默认值就满足），
+   * 用在这里会把子任务的目录当成主 agent 的上次工作目录。
+   */
+  getMainAgentLastWorkingDirectory(): string {
+    const row = this.getOne<{ cwd: string }>(
+      `SELECT s.cwd
+       FROM cowork_sessions s
+       WHERE (s.agent_id = ? OR s.agent_id IS NULL OR TRIM(s.agent_id) = '')
+         AND s.cwd IS NOT NULL AND TRIM(s.cwd) != ''
+         AND s.parent_session_id IS NULL
+         AND COALESCE(s.fork_mode, 'none') = 'none'
+         AND s.scheduled_task_id IS NULL
+       ORDER BY s.updated_at DESC
+       LIMIT 1`,
+      [AgentId.Main],
+    );
+    return row?.cwd?.trim() || '';
+  }
+
   countSessionMessages(sessionId: string): number {
     const row = this.db
       .prepare('SELECT COUNT(*) as count FROM cowork_messages WHERE session_id = ?')
@@ -2753,7 +2819,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           sequence,
         );
@@ -2822,7 +2888,7 @@ this.writeSessionProjections([id], () => {
           sessionId,
           message.type,
           message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
+          message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           now,
           targetSequence,
         );
@@ -2867,13 +2933,14 @@ this.writeSessionProjections([id], () => {
       const existingRows = this.db
         .prepare(
           `
-          SELECT type, content, created_at, metadata
+          SELECT id, type, content, created_at, metadata
           FROM cowork_messages
           WHERE session_id = ? AND type IN ('user', 'assistant')
           ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
         `,
         )
         .all(sessionId) as Array<{
+          id: string;
           type: 'user' | 'assistant';
           content: string;
           created_at: number;
@@ -2887,6 +2954,28 @@ this.writeSessionProjections([id], () => {
         const timestamps = existingTimestamps.get(key) ?? [];
         timestamps.push(timestamp);
         existingTimestamps.set(key, timestamps);
+      }
+
+      // 与 existingTimestamps / existingModels 完全同构的第三条索引：本地原有的 **id**。
+      // 重插时优先复用它，而不是无脑 uuidv4()。
+      //
+      // 为什么必须保住 id（2026-11-13 钉钉私聊 0007ba52 实证）：产物的 id 是
+      // `artifact-local-service-${messageId}-${index}` —— **messageId 一漂移，artifact
+      // id 就变**，而渲染层的归属闸门是 `turnMessageIds.has(a.messageId)`。full replace
+      // 把每条 user/assistant 全换新 uuid（本地 25 条被削到 20 条那一次），旧消息身上
+      // 的产物就再也挂不到任何 turn 上，卡片整片消失（用户报的「之前产出的本地文件
+      // 结果不显示了」）。同一条内容重插后沿用旧 id，这条链自然稳定。
+      //
+      // 队列语义与 existingTimestamps 一致（同一个 SQL、同一个顺序、shift() 消费），
+      // 所以重复内容的多条消息逐条对位、不会串号；preservedRows（tool_use/tool_result/
+      // system）的 id 不在这个索引里，天然不会撞。
+      const existingIds = new Map<string, string[]>();
+      for (const row of existingRows) {
+        if (!row.id) continue;
+        const key = `${row.type}\x1f${row.content}`;
+        const ids = existingIds.get(key) ?? [];
+        ids.push(row.id);
+        existingIds.set(key, ids);
       }
 
       // 与 existingTimestamps 完全对称的第二条索引：本地原有的**真 model**。
@@ -2967,12 +3056,14 @@ this.writeSessionProjections([id], () => {
       const nowFallbackSamples: string[] = [];
 
       for (const entry of authoritative) {
-        const id = uuidv4();
+        const existingKey = `${entry.role}\x1f${entry.text}`;
+        // 同一条消息（role + 正文全等）沿用本地原 id：产物 id 由 messageId 派生，
+        // id 一漂移卡片就掉（见 existingIds 的注释）。
+        const id = existingIds.get(existingKey)?.shift() ?? uuidv4();
         const baseMetadata = { isStreaming: false, isFinal: true };
         const mergedMetadata: Record<string, unknown> = entry.metadata
           ? { ...baseMetadata, ...entry.metadata }
           : baseMetadata;
-        const existingKey = `${entry.role}\x1f${entry.text}`;
         const matchingExistingTimestamps = existingTimestamps.get(existingKey);
         const existingTimestamp = matchingExistingTimestamps?.shift();
         // 回填本地原有的真 model。权威侧这次若是**空**的就必须回填 —— 引擎 chat.history
@@ -3154,7 +3245,7 @@ this.writeSessionProjections([id], () => {
           id: uuidv4(),
           type: message.type,
           content: message.content,
-          metadata: message.metadata ? JSON.stringify(message.metadata) : null,
+          metadata: message.metadata ? stringifyCoworkMetadataForStorage(message.metadata) : null,
           timestamp: messageTimestamp,
         });
       }
@@ -3235,7 +3326,7 @@ this.writeSessionProjections([id], () => {
     }
     if (updates.metadata !== undefined) {
       setClauses.push('metadata = ?');
-      values.push(updates.metadata ? JSON.stringify(updates.metadata) : null);
+      values.push(updates.metadata ? stringifyCoworkMetadataForStorage(updates.metadata) : null);
     }
 
     if (setClauses.length === 0) return;
@@ -4163,7 +4254,8 @@ this.writeSessionProjections([id], () => {
           request.systemPrompt || '',
           request.identity || '',
           request.model || '',
-          request.workingDirectory || '',
+          // 主 agent 不持有 per-agent 工作目录，理由见 updateAgent 里的同名闸门。
+          id === AgentId.Main ? '' : (request.workingDirectory || ''),
           normalizeAgentAvatarIcon(request.icon),
           JSON.stringify(normalizeStringIdList(request.skillIds)),
           JSON.stringify(normalizeStringIdList(request.subagentAllowAgentIds)),
@@ -4229,8 +4321,22 @@ this.writeSessionProjections([id], () => {
       values.push(updates.model);
     }
     if (updates.workingDirectory !== undefined) {
-      setClauses.push('working_directory = ?');
-      values.push(updates.workingDirectory);
+      // 主 agent 没有默认工作目录这个概念（2026-11-19 用户拍板：主 agent 新建对话
+      // 一律用全局默认目录 cowork_config.workingDirectory；2026-11-27 复核并加本闸）。
+      //
+      // 为什么要在数据层拦：所有写入最终都收口到这里，而调用方绕不过——
+      // profileService.save 用库里的现值拼 nextUpdates 整行写回，渲染层就算不传，
+      // 历史值也会被原样续命。测试机现场（zskjyxgs，测试包）：主 agent 那行存着
+      // 旧首页「记住上次选择」逻辑留下的 D:\app，设置面板里早已没有工作目录
+      // 入口，用户看不到也改不掉，却每次保存都被再写一遍。
+      // 数字员工的预设目录是另一回事，不受影响。
+      const isMainAgent = id.trim() === AgentId.Main;
+      const nextWorkingDirectory = isMainAgent ? '' : updates.workingDirectory;
+      // 值没变就不进 SET：避免主 agent 每次保存都多一列无意义的 updated_at 触发项。
+      if (nextWorkingDirectory !== (existing.workingDirectory || '')) {
+        setClauses.push('working_directory = ?');
+        values.push(nextWorkingDirectory);
+      }
     }
     if (updates.icon !== undefined) {
       setClauses.push('icon = ?');

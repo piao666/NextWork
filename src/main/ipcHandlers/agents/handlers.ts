@@ -13,6 +13,10 @@ import { bindCreatedAgent } from '../../im/agentCreationBindings';
 import type { CoworkEngineRouter } from '../../libs/agentEngine';
 import { recordGatewayConnectionEvent } from '../../libs/agentEngine/gatewayConnectionDiagnostics';
 import { cleanupLegacyAgentsMdIdentityBlockInWorkspace } from '../../libs/openclawAgentsMdIdentityMigration';
+import {
+  isInsideInstallDirectory,
+  WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE,
+} from '../../libs/workingDirectoryGuard';
 import { createAgentWithProfile, type CreateAgentWithProfileRequest } from './createWithProfile';
 
 type SyncOpenClawConfig = (options: {
@@ -29,7 +33,6 @@ export interface AgentHandlerDeps {
   getCoworkStore: () => CoworkStore;
   getCoworkEngineRouter: () => CoworkEngineRouter;
   getIMGatewayManager: () => IMGatewayManager | null;
-  refreshImSessionWorkingDirectoriesForAgent: (agentId: string) => number;
   resolveAgentWorkspacePath: (agentId: string) => string;
   syncOpenClawConfig: SyncOpenClawConfig;
 }
@@ -77,7 +80,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     getCoworkStore,
     getCoworkEngineRouter,
     getIMGatewayManager,
-    refreshImSessionWorkingDirectoriesForAgent,
     syncOpenClawConfig,
   } = deps;
 
@@ -109,6 +111,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Create,
     async (_event, request: CreateAgentWithProfileRequest) => {
       try {
+        // 护栏(2026-11-13 杜英含事故):创建时带的工作目录同样禁止落在安装目录内。
+        if (request?.workingDirectory !== undefined && isInsideInstallDirectory(request.workingDirectory)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const agent = createAgentWithProfile(request, getAgentManager(), deps.resolveAgentWorkspacePath,
           (agentId, bindings) => bindCreatedAgent(getIMGatewayManager, agentId, bindings));
         syncOpenClawConfig({ reason: 'agent-created' }).catch(err => {
@@ -129,6 +135,12 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Update,
     async (_event, id: string, updates: UpdateAgentRequest) => {
       try {
+        // 护栏(2026-11-13 杜英含事故):工作目录禁止落在程序安装目录内,
+        // 否则版本更新时安装器整树替换会把嵌套的产物一并卷走。渲染侧选目录时
+        // 有交互级拦截,这里是主进程闸门,双保险。
+        if (updates.workingDirectory !== undefined && isInsideInstallDirectory(updates.workingDirectory)) {
+          return { success: false, error: WORK_DIR_INSIDE_INSTALL_DIR_MESSAGE };
+        }
         const previousAgent = getAgentManager().getAgent(id);
         const previousWorkingDirectory = previousAgent?.workingDirectory?.trim() || '';
         const nextWorkingDirectory = updates.workingDirectory?.trim() || '';
@@ -137,9 +149,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           && previousAgent !== null
           && previousWorkingDirectory !== nextWorkingDirectory;
         const agent = getAgentManager().updateAgent(id, updates);
-        if (workingDirectoryChanged && agent) {
-          refreshImSessionWorkingDirectoriesForAgent(agent.id);
-        }
+        // [2026-11-20] 单向泵拆除：改 agent 工作目录不再批量改写其 IM 会话 cwd
+        //（refreshImSessionWorkingDirectoriesForAgent 已删，方案 A）。已有会话目录
+        // 自己维护；主进程 config 同步照旧 —— 引擎任务 cwd（非 831 schema 的
+        // agents.defaults.cwd）仍取 main agent 目录，这个不能停。
         const shouldSyncOpenClawConfig = Object.keys(updates).some(
           key => key !== 'pinned' && key !== 'sortOrder',
         );
@@ -151,9 +164,7 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           });
           syncOpenClawConfig({
             reason: workingDirectoryChanged ? 'agent-working-directory-updated' : 'agent-updated',
-            // 方案A: 选文件夹只做 config hot-update,不再整进程 hard-restart。
-            // cwd 变更已由 refreshImSessionWorkingDirectoriesForAgent 热更新;下一条消息
-            // main.ts 会重新读 agent.workingDirectory 并同步到 session.cwd,无需重启 gateway。
+            // cwd 变更走 config hot-update，不再整进程 hard-restart。
             restartGatewayIfRunning: false,
           }).catch(err => {
             console.error('[OpenClaw] config sync after agent update failed:', err);

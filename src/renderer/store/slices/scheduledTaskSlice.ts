@@ -150,8 +150,8 @@ const scheduledTaskSlice = createSlice({
       // 任务没停止，还显示执行 26 分钟」—— 26m30s 正是该实例启动到下一次重启的
       // 间隔，起点压根不是这一轮。
       //
-      // markTaskRunning 只在派发点调用（runManually / onModelAutoSwitched），
-      // 每次调用都对应一次「新的一轮」，所以刷新起点永远是对的。
+      // markTaskRunning 只在派发点调用（runManually），每次调用都对应一次
+      // 「新的一轮」，所以刷新起点永远是对的。
       task.state.runningAtMs = Date.now();
       // 派发出手这一瞬间，上一轮的失败结论就作废了。详情页的红色 lastError 块、
       // 顶部的「模型不可用」黄色 banner 判的都是 lastError —— 不在这里清，它们会

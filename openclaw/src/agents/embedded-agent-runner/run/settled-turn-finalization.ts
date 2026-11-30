@@ -101,6 +101,7 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       lastRunPromptUsage,
       afterTerminalFailure,
       finalizationOutcome: "not-attempted" as const,
+      finalizationErrorMessage: undefined,
     };
   }
   const settledFailureSignal = prepared.failureSignal;
@@ -169,6 +170,7 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       afterTerminalFailure,
       finalizationOutcome:
         finalization.outcome === "empty" ? ("completed-empty" as const) : ("answered" as const),
+      finalizationErrorMessage: undefined,
     };
   } catch (error) {
     log.warn(
@@ -181,6 +183,12 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       lastRunPromptUsage,
       afterTerminalFailure,
       finalizationOutcome: "failed" as const,
+      // 2026-11-13 治本（0007ba52 灰度包）：此前失败只留下 outcome="failed" 落在
+      // run meta 里且无任何消费者读它——cron 结果照判 ok、网关 chat 终态照发
+      // final、应用侧把「补答轮失败」当成「模型主动无需回复」。补答失败的原文
+      // 必须随 result 透传给 host（cron executor 发 error 终态、run-finalize 判
+      // fatal），这条 message 就是唯一载体。
+      finalizationErrorMessage: formatErrorMessage(error),
     };
   }
 }

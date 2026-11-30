@@ -120,6 +120,103 @@ describe('deliverOpenClawConfigToGateway', () => {
     );
   });
 
+  // 2026-11-24 治本第一层（诊断包 b8eab9f1 / accb3f5c，TWT 测试机）：网关在
+  // openclaw.json 锁竞争下等锁 32~120s，客户端 15s 超时先到。超时/锁竞争是
+  // 暂态：走有界延迟重投，不再立刻布防会杀在飞轮的 deferred restart。
+  test('config.set timeout schedules a delayed redelivery instead of arming a restart', async () => {
+    vi.useFakeTimers();
+    try {
+      let setThrows = true;
+      const { client, calls } = createClient({
+        set: () => {
+          if (setThrows) {
+            throw new Error('gateway request timeout for config.set');
+          }
+          return { ok: true };
+        },
+      });
+      const scheduleDeferredRestart = vi.fn();
+      const input = baseInput({
+        ensureRpcClient: async () => client,
+        scheduleDeferredRestart,
+      });
+
+      // 超时先读回确认（3 探针 × 0/1s/2s 延迟 = 假时钟 3s）再判暂态。
+      const deliveryPromise = deliverOpenClawConfigToGateway(input);
+      await vi.advanceTimersByTimeAsync(3_100);
+      const first = await deliveryPromise;
+
+      expect(first.mode).toBe(OpenClawConfigDeliveryMode.Fallback);
+      expect(first.restartScheduled).toBe(false);
+      expect(first.detail).toContain('transient');
+      expect(scheduleDeferredRestart).not.toHaveBeenCalled();
+
+      // 锁让出后重投送达 → 收敛，全程没有布防重启。
+      setThrows = false;
+      await vi.advanceTimersByTimeAsync(30_000 + 10);
+      expect(calls.filter((call) => call.method === 'config.set')).toHaveLength(2);
+      expect(scheduleDeferredRestart).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('definitive file lock timeout goes transient without confirm probes', async () => {
+    const { client, calls } = createClient({
+      set: () => {
+        throw new Error('UNAVAILABLE: Error: file lock timeout for C:\\state\\openclaw.json: code=file_lock_timeout');
+      },
+    });
+    const scheduleDeferredRestart = vi.fn();
+    const result = await deliverOpenClawConfigToGateway(baseInput({
+      ensureRpcClient: async () => client,
+      scheduleDeferredRestart,
+    }));
+
+    expect(result.mode).toBe(OpenClawConfigDeliveryMode.Fallback);
+    expect(result.restartScheduled).toBe(false);
+    expect(result.detail).toContain('transient');
+    expect(scheduleDeferredRestart).not.toHaveBeenCalled();
+    // 网关明确拒绝（必然未应用）→ 不做读回确认：只有取 hash 的 config.get。
+    expect(calls.map((call) => call.method)).toEqual(['config.get', 'config.set']);
+  });
+
+  test('transient redelivery exhausts into a real fallback restart after the retry cap', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { client } = createClient({
+        set: () => {
+          throw new Error('gateway request timeout for config.set');
+        },
+      });
+      const scheduleDeferredRestart = vi.fn();
+      const input = baseInput({
+        ensureRpcClient: async () => client,
+        scheduleDeferredRestart,
+      });
+
+      // 首次失败：排重投（attempt 1），不布防。
+      const firstPromise = deliverOpenClawConfigToGateway(input);
+      await vi.advanceTimersByTimeAsync(3_100);
+      const first = await firstPromise;
+      expect(first.restartScheduled).toBe(false);
+
+      // 反复让重投 fire（每轮 = 30s 延迟 + 3s 确认探测）；预算耗尽后下一次
+      // 暂态失败按原语义降级 fallback，布防 deferred restart。
+      for (let guard = 0; guard < 40 && scheduleDeferredRestart.mock.calls.length === 0; guard++) {
+        await vi.advanceTimersByTimeAsync(33_000);
+      }
+      expect(scheduleDeferredRestart).toHaveBeenCalledTimes(1);
+      expect(scheduleDeferredRestart).toHaveBeenCalledWith('config-delivery-fallback:server-models-updated');
+    } finally {
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   test('second fallback within the rate-limit window does not schedule another restart', async () => {
     const scheduleDeferredRestart = vi.fn();
     let fakeNow = 1_000_000;

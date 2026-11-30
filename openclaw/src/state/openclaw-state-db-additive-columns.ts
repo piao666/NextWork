@@ -53,6 +53,13 @@ export const CLAW_LAZY_ADDITIVE_STATE_COLUMN_DEFINITIONS = [
   // 2026-10-31：门槛再改一次，「同一会话内调用 ≥10 次」需要按 (技能, 会话) 计次。
   // 同上：补出来是 NULL ⇒ 读侧 COALESCE(use_count, 1) 兜底（有行即至少调过 1 次）。
   { columnName: "use_count", dataType: "INTEGER", tableName: "skill_usage_sessions" },
+  // 2026-11-17 技能自进化 S1：applied 判定的四个承载列。四列**一律裸可空、无默认值**，
+  // 老库现补后为 NULL —— 读侧靠 `applied_status IS NULL` 表达「未判定」，不会被误当
+  // 已确认；写侧单向翻转（NULL → confirmed/read-only），幂等。
+  { columnName: "applied_status", dataType: "TEXT", tableName: "skill_usage_sessions" },
+  { columnName: "evidence", dataType: "TEXT", tableName: "skill_usage_sessions" },
+  { columnName: "root_session_id", dataType: "TEXT", tableName: "skill_usage_sessions" },
+  { columnName: "session_key", dataType: "TEXT", tableName: "skill_usage_sessions" },
 ] as const satisfies readonly LazyAdditiveStateColumnDefinition[];
 
 function isFirstUseAdditiveStateColumn({

@@ -5,6 +5,7 @@ import type { StoredJob } from './store';
 
 const detailLimit = 1200;
 const chunkSize = 240;
+const protocolVersion = 'source-and-coverage-recovery-v3';
 export const DistillationDiagnosticEvent = {
   Started: 'started', Result: 'result', File: 'file', Validation: 'validation',
 } as const;
@@ -29,14 +30,14 @@ function write(event: DiagnosticEvent, jobId: string, data: Record<string, unkno
 
 export function logDistillationValidation(job: DistillationJob, issue: NonNullable<DistillationJob['validationIssues']>[number]): void {
   write(DistillationDiagnosticEvent.Validation, job.id, {
-    at: issue.at, stage: issue.stage, phase: job.phase, task: issue.extractionKey, attempt: issue.attempt,
-    modelCall: job.modelCalls, detailChunks: detailChunks(issue.detail),
+    at: issue.at, stage: issue.stage, phase: issue.phase, task: issue.extractionKey, attempt: issue.attempt,
+    modelCall: issue.modelCall, protocolVersion, detailChunks: detailChunks(issue.detail),
   });
 }
 
 export function logDistillationStarted(stored: StoredJob, runId: string, startedAt: number): void {
   write(DistillationDiagnosticEvent.Started, stored.job.id, {
-    runId, startedAt, name: safeText(stored.job.name), agentId: stored.job.agentId,
+    runId, startedAt, protocolVersion, name: safeText(stored.job.name), agentId: stored.job.agentId,
     requestedModel: safeText(stored.input.model || stored.runtimeModel || ''),
     promptVersion: safeText(stored.job.promptVersion), adapterVersion: loadDistillationPrompts().version,
     previousModelCalls: stored.job.modelCalls ?? 0, uploadCount: stored.input.files.length,
@@ -46,7 +47,7 @@ export function logDistillationStarted(stored: StoredJob, runId: string, started
 export function logDistillationResult(stored: StoredJob, runId: string, startedAt?: number): void {
   const job = stored.job;
   write(DistillationDiagnosticEvent.Result, job.id, {
-    runId, at: Date.now(), name: safeText(job.name), agentId: job.agentId,
+    runId, at: Date.now(), protocolVersion, validationCounts: job.validationCounts, name: safeText(job.name), agentId: job.agentId,
     status: job.status, stage: job.stage, phase: job.phase, workflow: stored.workflow, errorCode: job.errorCode,
     model: safeText(job.model || stored.input.model || stored.runtimeModel || ''), promptVersion: safeText(job.promptVersion),
     elapsedMs: startedAt === undefined ? undefined : Math.max(0, Date.now() - startedAt),

@@ -136,12 +136,21 @@ test('does not activate a media skill that the user explicitly rejects', () => {
   })).toEqual([]);
 });
 
-test('honors the model the caller named explicitly', () => {
-  // 客户机包 d3131d3d：nextppt 技能点名 qwen-image-2.0-pro（中文长文本能逐字写对），
-  // 被 auto 兜底的 doubao-seedream-5-0-260128 覆盖后 8 页幻灯片中文全糊。
+test('uses the model the user picked over a model name the caller copied from history', () => {
+  // 2026-11-17 现场：用户手选 g-image-2 后说「再生成一个机器风格的」（省略
+  // "图片"二字）→ 意图判据未命中 → 没注入「必须用 g-image-2」→ 模型从上一轮
+  // tool_call 里抄了 qwen-image-2.0-pro。旧规则「显式优先」让这个抄来的名字
+  // 顶掉了手选，界面标签显示 qwen。
+  // 用户拍板口径：「图片模型是单独的，选择了什么走什么」「视频模型也是一样」。
   expect(resolveEffectiveMediaModel({
     explicitModel: 'qwen-image-2.0-pro',
-    selectionModel: 'doubao-seedream-5-0-260128',
+    selectionModel: 'g-image-2',
+  })).toEqual({ model: 'g-image-2', source: 'selection' });
+});
+
+test('falls back to the caller-named model when the session has no media selection', () => {
+  expect(resolveEffectiveMediaModel({
+    explicitModel: 'qwen-image-2.0-pro',
   })).toEqual({ model: 'qwen-image-2.0-pro', source: 'tool' });
 });
 
@@ -157,9 +166,10 @@ test('reports no model when neither side names one', () => {
     .toEqual({ model: '', source: 'none' });
 });
 
-test('treats a model the caller named that matches the selection as the caller choice', () => {
+test('reports the selection as the source when caller and selection agree', () => {
+  // 2026-11-17 起 selection 是第一优先级，两端一致时 source 归 selection。
   expect(resolveEffectiveMediaModel({
     explicitModel: 'wan2.7-image-pro',
     selectionModel: 'wan2.7-image-pro',
-  })).toEqual({ model: 'wan2.7-image-pro', source: 'tool' });
+  })).toEqual({ model: 'wan2.7-image-pro', source: 'selection' });
 });

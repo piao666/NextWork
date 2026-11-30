@@ -30,6 +30,8 @@ import type { CliSessionBinding } from "../../config/sessions.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { registerCronRunExecSource } from "../../infra/cron-run-exec-source.js";
+import { emitAgentEvent } from "../../infra/agent-events.js";
+import { formatErrorMessage } from "../../infra/errors.js";
 import type { SourceDeliveryPlan } from "../../infra/outbound/source-delivery-plan.js";
 import type { PluginRegistry } from "../../plugins/registry-types.js";
 import {
@@ -46,6 +48,14 @@ import { resolveCronJobConfigRevision } from "../config-revision.js";
 import type { CronRuntimeAuthority } from "../runtime-authority.js";
 import { resolveCronScheduledToolPolicy } from "../scheduled-tool-policy.js";
 import type { CronAgentExecutionPhaseUpdate, CronJob, CronStoredJob } from "../types.js";
+import {
+  createDeferredEmbeddedRunLifecycleManager,
+} from "../../agents/embedded-agent-runner/run/deferred-lifecycle-owner.js";
+import type { EmbeddedAgentRunResult } from "../../agents/embedded-agent-runner/types.js";
+import {
+  buildAgentRunTerminalOutcome,
+  classifyAgentRunTerminalOutcome,
+} from "../../agents/agent-run-terminal-outcome.js";
 import {
   resolveCronChannelOutputPolicy,
   resolveCurrentChannelTarget,
@@ -452,7 +462,80 @@ function createCronPromptExecutor(params: {
     } catch {
       // Non-canonicalizable job config: no grant registration for this run.
     }
-    const fallbackResult = await runWithModelFallback({
+    // 2026-11-13 治本（灰度包 0007ba52 周报静默丢案）：cron isolated 轮此前直调
+    // runEmbeddedAgent 且从不设 deferTerminalLifecycle——主 attempt 的 agent end
+    // 直接以 phase=end 发出去，网关 server-chat 把它桥接成 chat state=final，
+    // 而 run-loop 内部的 settled-turn finalization（补答轮）此刻还没起跑。应用
+    // 侧收到空 final 就按「真静默」结算（模型判断无需回复）；69 秒后补答轮失败
+    // 的真终态再到达时已被当 late event 丢弃。对齐 command 路径
+    // （run-embedded-attempt.ts）的延迟终态：attempt 只发 finishing，整轮（含
+    // finalization 与 fallback 收尾）结束后由本执行器发唯一的 end/error；补答
+    // 失败必须走 error（诚实失败），不得伪装正常完成。
+    const deferredLifecycle = createDeferredEmbeddedRunLifecycleManager({
+      runId,
+      sessionId: params.cronSession.sessionEntry.sessionId,
+      sessionKey: params.runSessionKey,
+      sessionFile,
+      abortSignal: params.abortSignal,
+    });
+    let fallbackResult:
+      | Awaited<ReturnType<typeof runWithModelFallback<CronPromptRunResult | EmbeddedAgentRunResult>>>
+      | undefined;
+    let runPromptFailure: { error: unknown } | undefined;
+    const emitDeferredTerminalLifecycle = () => {
+      const meta = fallbackResult?.result.meta;
+      const finalizationFailed = meta?.settledTurnFinalizationOutcome === "failed";
+      const fallbackExhausted = fallbackResult?.outcome === "exhausted";
+      const errorText = finalizationFailed
+        ? (meta?.settledTurnFinalizationErrorMessage ??
+          "settled-turn finalization failed without a visible answer")
+        : runPromptFailure
+          ? formatErrorMessage(runPromptFailure.error)
+          : (meta?.error?.message ?? undefined);
+      let status: "ok" | "error" | "timeout" = "ok";
+      if (meta?.stopReason === "timeout" || meta?.timeoutPhase) {
+        status = "timeout";
+      } else if (
+        runPromptFailure ||
+        fallbackExhausted ||
+        finalizationFailed ||
+        meta?.aborted === true ||
+        meta?.error ||
+        meta?.stopReason === "error"
+      ) {
+        status = "error";
+      }
+      const outcome = buildAgentRunTerminalOutcome({
+        status,
+        error: errorText,
+        stopReason: meta?.stopReason,
+        livenessState: meta?.livenessState,
+        timeoutPhase: meta?.timeoutPhase,
+        providerStarted: meta?.providerStarted,
+      });
+      const classification = classifyAgentRunTerminalOutcome(outcome);
+      const phase: "end" | "error" =
+        classification === "success" || classification === "cancellation" ? "end" : "error";
+      emitAgentEvent({
+        runId,
+        sessionKey: params.runSessionKey,
+        ...(params.agentId ? { agentId: params.agentId } : {}),
+        stream: "lifecycle",
+        data: {
+          phase,
+          endedAt: Date.now(),
+          ...(outcome.stopReason ? { stopReason: outcome.stopReason } : {}),
+          ...(meta?.aborted === true ? { aborted: true } : {}),
+          ...(meta?.livenessState ? { livenessState: meta.livenessState } : {}),
+          ...(meta?.timeoutPhase ? { timeoutPhase: meta.timeoutPhase } : {}),
+          ...(phase === "error"
+            ? { error: outcome.error ?? "cron isolated agent run failed" }
+            : {}),
+        },
+      });
+    };
+    try {
+      fallbackResult = await runWithModelFallback({
       cfg: params.cfgWithAgentDefaults,
       provider: params.liveSelection.provider,
       model: params.liveSelection.model,
@@ -813,6 +896,10 @@ function createCronPromptExecutor(params: {
           onExecutionStarted: notifyExecutionStarted,
           onExecutionPhase: notifyExecutionPhase,
           onLaneWait: params.onLaneWait,
+          // 见上方 2026-11-13 治本注释：attempt 只发 finishing，本轮唯一的
+          // end/error 终态由 runPrompt 收尾处的 emitDeferredTerminalLifecycle 发出。
+          deferTerminalLifecycle: true,
+          onDeferredLifecycleOwner: deferredLifecycle.adopt,
           bootstrapPromptWarningSignaturesSeen,
           bootstrapPromptWarningSignature,
           userTurnTranscriptRecorder,
@@ -834,35 +921,54 @@ function createCronPromptExecutor(params: {
         unregisterCronRunExecSource();
         preparedRunAdmission.close();
       });
-    try {
-      if (
-        acceptedContextEngineTurnCandidate &&
-        shouldAdvanceCronContextEngineTurn({
-          outcome: fallbackResult.outcome,
-          result: fallbackResult.result,
-        })
-      ) {
-        await finalizeAcceptedContextEngineTurn({
-          facts: acceptedContextEngineTurnCandidate,
-          lease: contextEngineLogicalTurnLease,
-        });
-      }
-    } finally {
-      await contextEngineLogicalTurnLease.dispose();
+    } catch (error) {
+      runPromptFailure = { error };
     }
-    runResult = fallbackResult.result;
-    fallbackProvider = fallbackResult.provider;
-    fallbackModel = fallbackResult.model;
-    params.liveSelection.provider = fallbackResult.provider;
-    params.liveSelection.model = fallbackResult.model;
-    setCronSessionRuntimeModel({
-      entry: params.cronSession.sessionEntry,
-      provider: fallbackResult.provider,
-      model: fallbackResult.model,
-    });
-    await params.persistRunContinuationSession?.();
-    runEndedAt = Date.now();
-    pendingUserTurn = undefined;
+    try {
+      if (runPromptFailure || !fallbackResult) {
+        throw runPromptFailure?.error ?? new Error("cron isolated run produced no result");
+      }
+      try {
+        if (
+          acceptedContextEngineTurnCandidate &&
+          shouldAdvanceCronContextEngineTurn({
+            outcome: fallbackResult.outcome,
+            result: fallbackResult.result,
+          })
+        ) {
+          await finalizeAcceptedContextEngineTurn({
+            facts: acceptedContextEngineTurnCandidate,
+            lease: contextEngineLogicalTurnLease,
+          });
+        }
+      } finally {
+        await contextEngineLogicalTurnLease.dispose();
+      }
+      runResult = fallbackResult.result;
+      fallbackProvider = fallbackResult.provider;
+      fallbackModel = fallbackResult.model;
+      params.liveSelection.provider = fallbackResult.provider;
+      params.liveSelection.model = fallbackResult.model;
+      setCronSessionRuntimeModel({
+        entry: params.cronSession.sessionEntry,
+        provider: fallbackResult.provider,
+        model: fallbackResult.model,
+      });
+      await params.persistRunContinuationSession?.();
+      runEndedAt = Date.now();
+      pendingUserTurn = undefined;
+    } finally {
+      // 延迟终态的唯一出口：无论成败，run 收尾后立刻发出本轮唯一的 end/error，
+      // 再释放 deferred owner。发射本身绝不允许反过来杀掉这轮 run。
+      try {
+        emitDeferredTerminalLifecycle();
+      } catch (emissionError) {
+        logWarn(
+          `[cron:${params.job.id}] failed to emit the deferred terminal lifecycle for run ${runId}: ${formatErrorMessage(emissionError)}`,
+        );
+      }
+      await deferredLifecycle.complete();
+    }
   };
 
   return {

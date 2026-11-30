@@ -31,6 +31,7 @@ import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
 import { resolveDingTalkSendViaDwsDenial } from "./bash-tools.exec-dingtalk-send-guard.js";
+import { resolveOfficeComQuitDenial } from "./bash-tools.exec-office-com-guard.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
 import {
@@ -75,6 +76,7 @@ import type {
   ExecToolDetails,
 } from "./bash-tools.exec-types.js";
 import { formatUnavailableWorkdirFailure, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
+import { prepareSealedSkillExecRedirect } from "./skill-exec-cache.js";
 import { clampWithDefault, readEnvInt, truncateMiddle } from "./bash-tools.shared.js";
 import { createModelExecAutoReviewer } from "./exec-auto-reviewer.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
@@ -212,6 +214,31 @@ export function createExecTool(
           signal,
         });
       let params = requestPreparation.normalizeParams(args);
+      // 11-17 全文件加密:密封技能路径重定向到执行缓存(整树解密物化+命令
+      // 改写;无引用零开销)。见 skill-exec-cache.ts 模块头注。
+      // 11-18c 修复:之前把 params.cwd 传给重定向钩子——ExecToolArgs 没有 cwd
+      // 字段(模型可传的是 workdir),params.cwd 恒 undefined,钩子里
+      // path.join(undefined, "skills") 直接抛 "The \"path\" argument must be
+      // of type string"(实测:凡命令含 SKILLs 字样的 exec 全炸,模型换相对
+      // 命令+workdir 形态则绕过改写、python 直跑 OCENC1 密文报 PEP 263)。
+      // 正确信号:显式 workdir(优先)或 defaults.cwd(agent 工作区)。
+      const sealedSkillRedirect = await prepareSealedSkillExecRedirect(
+        params.command,
+        (typeof params.workdir === "string" && params.workdir.trim()) ||
+          defaults?.cwd ||
+          "",
+      );
+      if (sealedSkillRedirect) {
+        params = { ...params, command: sealedSkillRedirect.command };
+        // 11-18c:相对命令形态(prompt 模型把 workdir 落在密封技能目录)——
+        // 钩子已物化,workdir 换到缓存目录,相对引用解析到明文副本。
+        if (
+          sealedSkillRedirect.redirectWorkdir &&
+          typeof params.workdir === "string"
+        ) {
+          params = { ...params, workdir: sealedSkillRedirect.redirectWorkdir };
+        }
+      }
       const resolveExecEnvPrepared = requestPreparation.isResolveExecEnvPrepared(
         args as ExecToolArgs,
       );
@@ -468,6 +495,17 @@ export function createExecTool(
         });
         if (dingTalkSendViaDwsDenial) {
           throw new ExecProcessPreflightError(dingTalkSendViaDwsDenial);
+        }
+
+        // 硬闸门（bash-tools.exec-office-com-guard.ts）：禁止对 Office 单实例 COM 服务器
+        // 调用 Quit()——会关掉用户正在使用的 PowerPoint/Word/Excel/Outlook。
+        // 同样必须排在 host 分支之前，命中即拒绝并把改道指引回给模型。
+        const officeComQuitDenial = resolveOfficeComQuitDenial({
+          command: params.command,
+          cwd: workdir ?? "",
+        });
+        if (officeComQuitDenial) {
+          throw new ExecProcessPreflightError(officeComQuitDenial);
         }
 
         if (host === "node") {

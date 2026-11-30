@@ -28,7 +28,7 @@ import { isScheduledTaskRateLimitError } from './rateLimitFailure';
  */
 
 /** 到点掐死的 run，duration 与上限的差吸收窗口（引擎 finalize / abort 时序差）。 */
-const TIMEOUT_DURATION_TOLERANCE_MS = 30_000;
+export const TIMEOUT_DURATION_TOLERANCE_MS = 30_000;
 
 /** 引擎 agentTurn 缺省安全上限（timeout-policy.ts 的 AGENT_TURN_SAFETY_TIMEOUT_MS）。 */
 export const DEFAULT_AGENT_TURN_TIMEOUT_SECONDS = 3600;

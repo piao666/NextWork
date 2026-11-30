@@ -84,6 +84,18 @@ export class SubagentMessageStore {
   }
 
   /**
+   * 【2026-11-18 会话 e5ad5292】stale 兜底落 endedAt 用：分身断流前最后一条
+   * 持久化消息的时间，比 Date.now()（兜底触发时刻）更接近真实结束时刻。
+   * 无消息返回 null，由调用方退回 Date.now()。
+   */
+  getLastMessageAt(runId: string): number | null {
+    const row = this.db
+      .prepare('SELECT MAX(created_at) AS lastAt FROM subagent_messages WHERE run_id = ?')
+      .get(runId) as { lastAt: number | null } | undefined;
+    return row?.lastAt ?? null;
+  }
+
+  /**
    * Delete messages for specific runs (used when parent session is deleted).
    */
   deleteByRunIds(runIds: string[]): void {

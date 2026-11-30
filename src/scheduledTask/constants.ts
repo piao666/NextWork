@@ -169,9 +169,6 @@ export const IpcChannel = {
   StatusUpdate: 'scheduledTask:statusUpdate',
   RunUpdate: 'scheduledTask:runUpdate',
   Refresh: 'scheduledTask:refresh',
-  // 兜底换模型：引擎/主进程自己把任务的模型换掉了，渲染层除了重新拉任务列表，
-  // 还得告诉用户「换过了」。任务级别的事件，与上面两个轮询事件分开。
-  ModelAutoSwitched: 'scheduledTask:modelAutoSwitched',
 } as const;
 
 // 鈹€鈹€鈹€ Migration Keys 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -187,3 +184,14 @@ export const RunDeliveryStatus = {
   NotRequested: 'not-requested',
 } as const;
 export type RunDeliveryStatusValue = (typeof RunDeliveryStatus)[keyof typeof RunDeliveryStatus];
+
+/**
+ * [2026-11-16] Auto 兜底的两个阈值（用户拍板口径）：连续失败 ≥3 从下轮起自动换
+ * 模型（Auto 只是切换机制，不改变任务配置里显示的原模型）；累计 6 次任务开关自动
+ * 拨到关闭。渲染层的计数徽标/黄条与 main 侧 CronJobService 判定共用这两个数，
+ * 别在组件里写字面量（曾出现组件写 6、机制改阈值后文案不跟的隐患）。
+ * 阈值本体在 CronJobService 上私有（AUTO_FALLBACK_ERROR_THRESHOLD /
+ * AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS），这里是对外可读的镜像。
+ */
+export const AUTO_FALLBACK_ERROR_THRESHOLD = 3;
+export const AUTO_FALLBACK_MAX_CONSECUTIVE_ERRORS = 6;

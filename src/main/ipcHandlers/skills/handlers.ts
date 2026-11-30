@@ -3,10 +3,19 @@ import { ipcMain } from 'electron';
 import { SkillCatalog } from '../../../shared/skills/constants';
 import { updatePluginSkillIdsFromReport } from '../../skills';
 import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillManager';
+import {
+  fetchDistributionKeysOnce,
+  filterEncryptedMarketplaceByEntitlement,
+  getDistributionKeyring,
+} from '../../skills/skillDistributionKeys';
 
 export interface SkillHandlerDeps {
   getSkillManager: () => SkillManager;
   getSkillStoreUrl: () => string;
+  /** 11-12 技能加密列表过滤:登录态 token(getAuthTokens().accessToken),未登录返回空串。 */
+  getAuthorizationToken: () => string;
+  /** 11-12 §4.5:重置密钥后立即重物化 openclaw 运行时内置技能所需的 runtimeRoot 来源。 */
+  getOpenClawRuntimeRoot: () => string | null;
   getOpenClawRuntimeAdapter: () => {
     connectGatewayIfNeeded: () => Promise<void>;
     getEngineStatusSnapshot: () => { phase: string };
@@ -21,7 +30,7 @@ export interface SkillHandlerDeps {
 }
 
 export function registerSkillHandlers(deps: SkillHandlerDeps): void {
-  const { getSkillManager, getSkillStoreUrl, getOpenClawRuntimeAdapter } = deps;
+  const { getSkillManager, getSkillStoreUrl, getAuthorizationToken, getOpenClawRuntimeRoot, getOpenClawRuntimeAdapter } = deps;
 
   ipcMain.handle('skills:list', () => {
     try {
@@ -85,8 +94,15 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
   // marketplaceId：从市场安装时渲染层带上的市场条目 id。主进程用它把「市场 id →
   // 落地技能 key」这条绑定记进 skills_state（包内 SKILL.md 的 name 可能与市场 id
   // 完全不同，2026-10-28 openpods）。本地导入不传。
-  ipcMain.handle('skills:download', async (_event, source: string, marketplaceId?: string) => {
-    return getSkillManager().downloadSkill(source, marketplaceId);
+  // 11-12：marketMeta 为市场密文包元数据(服务端 §14.6 契约字段;installDir
+  // 是 AAD 三方契约的客户端侧输入)。旧市场记录不传 → 明文包流程零变化。
+  ipcMain.handle('skills:download', async (
+    _event,
+    source: string,
+    marketplaceId?: string,
+    marketMeta?: { encrypted?: boolean; keyId?: string; installDir?: string },
+  ) => {
+    return getSkillManager().downloadSkill(source, marketplaceId, marketMeta);
   });
 
   ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string, marketplaceId?: string) => {
@@ -107,6 +123,29 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       pendingId,
       action as 'install' | 'installDisabled' | 'cancel'
     );
+  });
+
+  // 11-12 §4.5:重置技能解密密钥(锁定态入口)——生成新主钥,bundled 技能删除
+  // 目录并立即重物化(runtimeRoot 由本层提供),marketplace 技能留锁定态引导重装。
+  ipcMain.handle('skills:resetEncryptedKey', async () => {
+    try {
+      const result = await getSkillManager().resetEncryptedSkillsWithNewMasterKey(
+        getOpenClawRuntimeRoot(),
+      );
+      return {
+        success: result.reset,
+        rematerialized: result.rematerialized,
+        locked: result.locked,
+        ...(result.error ? { error: result.error } : {}),
+      };
+    } catch (error) {
+      return {
+        success: false,
+        rematerialized: [],
+        locked: [],
+        error: error instanceof Error ? error.message : 'Failed to reset the skill decryption key',
+      };
+    }
   });
 
   ipcMain.handle('skills:getRoot', () => {
@@ -178,7 +217,15 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     try {
       const https = await import('https');
       const data = await new Promise<string>((resolve, reject) => {
-        const req = https.get(url, { timeout: 10000 }, (res) => {
+        // 11-12 技能加密列表过滤:登录态带 Authorization 头,服务端据此判定
+        // 用户授权(平台级∪企业∪个人)并过滤加密技能;未登录不带(服务端
+        // 静默返回仅明文技能,不报错)。
+        const headers: Record<string, string> = {};
+        const authToken = getAuthorizationToken();
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        const req = https.get(url, { timeout: 10000, headers }, (res) => {
           if (res.statusCode !== 200) {
             reject(new Error(`HTTP ${res.statusCode}`));
             res.resume();
@@ -193,9 +240,34 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
         req.on('error', reject);
         req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
       });
+      // 11-19 企业授权可见性(第二道门):服务端列表过滤是第一道门;这里按
+      // 当前登录的分发钥授权集再滤一次——加密条目(encrypted===true)的
+      // keyId 不在 keyring → 隐藏。兜住行数据滞后(encrypted/key_id/install_dir
+      // 是手工维护的列,重传上架时可能缺失)、服务端过滤延迟等一切上游缺口。
+      // 钥匙全量拉取 best-effort:成功(fetched:true,缓存已 REPLACE 为当前
+      // 登录授权集)才过滤;失败(离线降级)原样返回——离线装机沿用缓存是
+      // 既定语义,可见性跟随同一口径。仅当列表含加密条目时才拉(明文列表
+      // 零额外请求)。
+      let payload = data;
       try {
-        const parsed = JSON.parse(data);
-        const skills = parsed?.data?.value?.marketplace;
+        const parsed = JSON.parse(data) as { data?: { marketplace?: unknown[] } };
+        const marketplace = parsed?.data?.marketplace;
+        if (
+          Array.isArray(marketplace)
+          && marketplace.some((entry) =>
+            !!entry && typeof entry === 'object' && (entry as { encrypted?: unknown }).encrypted === true)
+        ) {
+          const keyFetch = await fetchDistributionKeysOnce({ forceFull: true });
+          if (keyFetch.fetched) {
+            const filtered = filterEncryptedMarketplaceByEntitlement(marketplace, getDistributionKeyring());
+            if (filtered.length !== marketplace.length) {
+              console.log(`[SkillMarketplace] 加密技能授权过滤: 隐藏 ${marketplace.length - filtered.length} 条未授权加密技能`);
+            }
+            parsed.data!.marketplace = filtered;
+            payload = JSON.stringify(parsed);
+          }
+        }
+        const skills = parsed?.data?.marketplace;
         if (Array.isArray(skills)) {
           console.log(`[SkillMarketplace] received ${skills.length} skills, sample:`,
             skills.slice(0, 3).map((s: any) => ({
@@ -206,7 +278,7 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
             })));
         }
       } catch { /* not json or unexpected shape */ }
-      return { success: true, data };
+      return { success: true, data: payload };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to fetch skill marketplace' };
     }

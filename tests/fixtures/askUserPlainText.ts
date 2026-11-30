@@ -66,3 +66,12 @@ export const CUSTOMER_PLAIN_TEXT_ASK_USER_IDS = [
   'current_deployment',
   'data_volume',
 ] as const;
+
+/**
+ * 2026-11-23 诊断包 `32a54bb4`（deepseek-v4.1-flash-1017 / thinking=low）末跳助手正文的**逐字**全文。
+ *
+ * 取自 `engine/transcript-events.jsonl` seq=40 的 text block。形态与上面那份不同：
+ * 没有任何 XML 标签，写成了方括号 `[ask_user questions: [...]`，且 JSON **本身残缺**
+ * （外层数组少一个 `]`、方括号壳也没闭合）—— 模型被截在了自己写的半截调用上。
+ */
+export const CUSTOMER_BRACKET_ASK_USER = "## 先说明原因：折线图要表达的是“随时间变化”\n\n折线图的两个坐标轴分别是时间和数值，每个点对应一个时间截面；一条线至少需要两个不同时间的点才能连起来。2025 年是一个时间点，四个城市是四个对象，所以“2025 年的折线”在数据上只有两种可能的画法，二者对应完全不同的结论，我不想再猜错一次。\n\n[ask_user questions: [{\"id\":\"line_type\",\"header\":\"折线口径\",\"question\":\"2025 年的折线图，你要的是哪一种？\",\"options\":[{\"label\":\"2025 年四个季度累计走势（推荐）\",\"description\":\"横轴为 Q1、上半年、前三季度、全年，看四城在这一年内的增长节奏\"},{\"label\":\"四城横向连线对比\",\"description\":\"横轴为四个城市，用一条线串起 2025 年 GDP，看位次与落差，但严格说这不是趋势\"},{\"label\":\"仍保留三年但只突显 2025\",\"description\":\"数据还是 2023–2025，但把 2023、2024 淡化，只突出 2025 的落点\"}]}";

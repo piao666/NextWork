@@ -25,6 +25,10 @@ import {
   subagentRegistryDeps,
   type SubagentRegistryDeps,
 } from "./subagent-registry-deps.js";
+import {
+  getActiveSubagentGatewayContextResolver,
+  setActiveSubagentGatewayContextResolver,
+} from "./subagent-registry-gateway-context.js";
 import { ANNOUNCE_EXPIRY_MS, reconcileOrphanedRun } from "./subagent-registry-helpers.js";
 import { SubagentLifecycleController } from "./subagent-registry-lifecycle.js";
 import { createSubagentRegistryListener } from "./subagent-registry-listener.js";
@@ -67,7 +71,6 @@ const subagentRegistryBootstrapState: {
 } = {};
 
 const resumeRetryTimers = new Set<ReturnType<typeof setTimeout>>();
-let activeGatewayContextResolver: GatewayContextResolver | undefined;
 const SUBAGENT_ANNOUNCE_TIMEOUT_MS = 120_000;
 const GATEWAY_ADMISSION_RETRY_DELAY_MS = 1_000;
 /** Admission pressure for recoverable completion deliveries; rows are never pruned for capacity. */
@@ -331,7 +334,7 @@ const subagentRestorer = createSubagentRegistryRestorer({
   resumedRuns,
   deps: () => subagentRegistryDeps,
   getGatewayContextResolver: () =>
-    fenceScheduledGatewayContextResolver(activeGatewayContextResolver),
+    fenceScheduledGatewayContextResolver(getActiveSubagentGatewayContextResolver()),
   persist: persistSubagentRuns,
   persistOrThrow: persistSubagentRunsOrThrow,
   settleRequesterTurn: settleRequesterTurnAfterSessionSpawns,
@@ -389,7 +392,7 @@ const subagentSweeper = createSubagentRegistrySweeper({
   clearPendingLifecycleTimeout,
   sweepPendingLifecycle: (now) => pendingLifecycle.sweepExpired(now),
   completeSubagentRunWithRecovery: completionRuntime.completeSubagentRunWithRecovery,
-  getGatewayRecoveryRuntime: () => activeGatewayContextResolver?.()?.recoveryRuntime,
+  getGatewayRecoveryRuntime: () => getActiveSubagentGatewayContextResolver()?.()?.recoveryRuntime,
   abandonSubagentRestartRecoveryLaunch: (params) =>
     subagentRunManager.abandonSubagentRestartRecoveryLaunch(params),
   clearAcceptedSubagentRestartRecovery: (params) =>
@@ -442,7 +445,7 @@ const subagentRunManager = createSubagentRunManager({
   persistOrThrow: persistSubagentRunsOrThrow,
   callGateway: async <T>(request: Parameters<typeof callGateway>[0]) => {
     if (request.method === "agent.wait") {
-      const gatewayRuntime = activeGatewayContextResolver?.()?.recoveryRuntime;
+      const gatewayRuntime = getActiveSubagentGatewayContextResolver()?.()?.recoveryRuntime;
       if (gatewayRuntime) {
         // Registry waits are Gateway-owned lifecycle work. Keep them on the
         // owning instance when one exists; standalone processes authenticate normally.
@@ -483,7 +486,7 @@ export function registerSubagentRun(params: RegisterSubagentRunParams): void {
     ...params,
     gatewayContextResolver:
       params.gatewayContextResolver ??
-      fenceScheduledGatewayContextResolver(activeGatewayContextResolver),
+      fenceScheduledGatewayContextResolver(getActiveSubagentGatewayContextResolver()),
   });
 }
 export const startQueuedSubagentRun = subagentRunManager.startQueuedSubagentRun;
@@ -559,7 +562,7 @@ function resetSubagentRegistryForTests(opts?: { persist?: boolean }) {
   clearSubagentRunsReadCacheForTest();
   subagentSweeper.reset();
   subagentRestorer.reset();
-  activeGatewayContextResolver = undefined;
+  setActiveSubagentGatewayContextResolver(undefined);
   subagentListener.reset();
   if (opts?.persist !== false) {
     persistSubagentRuns();
@@ -618,7 +621,7 @@ export function initSubagentRegistry() {
 export function activateSubagentRegistry(resolveGatewayContext: GatewayContextResolver) {
   const lifecycleGatewayContextResolver =
     fenceScheduledGatewayContextResolver(resolveGatewayContext);
-  activeGatewayContextResolver = resolveGatewayContext;
+  setActiveSubagentGatewayContextResolver(resolveGatewayContext);
   for (const entry of subagentRuns.values()) {
     // Deserialized rows have no in-memory owner. The activating Gateway may
     // claim those rows once, but must not replace a live run's exact owner.

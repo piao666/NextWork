@@ -659,8 +659,10 @@ html:where([data-theme="classic-dark"])
    ⚠️ 挂点 `workshop-adjust-close` 在 `AdjustProposalDialog.tsx` 的 button 上；
       这个弹窗走公共 `Modal`，只有它有 `.workshop-adjust-dialog` 前缀，别的弹窗不受影响。 */
 html:where([data-theme="classic-dark"])
-  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog)
-  .workshop-adjust-close.text-\[\#6B6B6B\] {
+  :is(.workshop-fixed-classic-light, .workshop-adjust-dialog, .workshop-revoke-dialog)
+  .workshop-adjust-close.text-\[\#6B6B6B\],
+html:where([data-theme="classic-dark"])
+  .workshop-revoke-dialog .workshop-revoke-close.text-\[\#6B6B6B\] {
   color: #ffffff;
 }
 
@@ -976,6 +978,203 @@ html:where([data-theme='classic-dark']) .workshop-board-card-title {
 .workshop-adjust-dialog.workshop-scrollbar[data-scroll-active='true']::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.1);
 }
+
+/* ============================================================
+ * 1125 回退确认弹窗（设计稿 2026-11-25，1127 按提交 450a0db37 找回）：
+ * 弹窗统一 padding 24px；标题 17px/500/24px/T1；描述 14px/400，
+ * 其中版本号数值 14px/500（同字阶加粗）；按钮 32px 高、8px 圆角、
+ * 左右 padding 20px。
+ * 颜色口径：设计稿 T1 #000000 / T2 #181818 在本项目都走
+ * text-foreground（浅色近黑、深色翻白，写死纯黑在深色主题变隐形字）；
+ * 取消按钮底色 = 「左侧/菜单hover」rgba(225,227,232,.5)；
+ * 确认按钮底 #181818 走 --lobster-foreground（同口径主题化）。
+ * ============================================================ */
+.workshop-revoke-dialog {
+  padding: 24px;
+}
+
+.workshop-revoke-dialog-title {
+  height: 24px;
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 24px;
+  letter-spacing: 0;
+  color: var(--lobster-foreground);
+}
+
+.workshop-revoke-dialog-body {
+  margin-top: 8px;
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+  letter-spacing: 0;
+  color: var(--lobster-foreground);
+  opacity: 0.9;
+}
+
+/* 描述里的版本号数值（如 V2.0 / V1.0）：同字阶加粗。 */
+.workshop-revoke-dialog-body strong {
+  font-weight: 500;
+}
+
+.workshop-revoke-dialog-actions {
+  margin-top: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* 取消（次按钮）：32px 高、8px 圆角、左右 padding 20px。
+ * 背景色写死 rgba(225,227,232,0.5)（用户 1125 二次修订）。 */
+.workshop-revoke-cancel-button {
+  height: 32px;
+  border-radius: 8px;
+  padding: 0 20px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  background: rgba(225, 227, 232, 0.5);
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 22px;
+  letter-spacing: 0;
+  color: var(--lobster-foreground);
+  transition: opacity 0.15s ease;
+}
+
+.workshop-revoke-cancel-button:hover {
+  opacity: 0.85;
+}
+
+/* 确认（主按钮）：底 #181818、字白，规格同取消按钮。 */
+.workshop-revoke-confirm-button {
+  height: 32px;
+  border-radius: 8px;
+  padding: 0 20px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  background: var(--lobster-foreground);
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 22px;
+  letter-spacing: 0;
+  color: var(--lobster-surface);
+  transition: opacity 0.15s ease;
+}
+
+.workshop-revoke-confirm-button:hover {
+  opacity: 0.85;
+}
+
+/* 详情底部的「回退上一版」按钮（设计稿 2026-11-25）：黑底白字主按钮，
+ * 116×32、8px 圆角、左右 padding 16px（width 不锁死，跟其他动作按钮
+ * 一样按内容自然宽）。基础规格（h-8/rounded-lg/text-sm）由
+ * PROPOSAL_ACTION_BUTTON_CLASS 给，这里只覆盖配色。 */
+.workshop-rollback-primary-button {
+  background: var(--lobster-foreground);
+  color: var(--lobster-surface);
+}
+
+.workshop-rollback-primary-button:hover {
+  background: var(--lobster-foreground);
+  opacity: 0.85;
+}
+
+/* ============================================================
+ * 1125d 初始版本回退提示弹窗（设计稿 2026-11-25，用户逐项给）：
+ * 300×255、16px 圆角、白底、投影 rgba(0,0,0,.08)/4px 12px；
+ * **弹窗 padding 16px**（外框一圈；内容列内间距 24px、上下 24/32 由
+ * 列布局自己给）；上下结构 = 插画（166×115、24px 圆角）+ 说明文字
+ * （15px/500/20px/T2；1125 修订：只留上 margin 16px，左右/下 margin 删）+「知道了」按钮
+ * （32px 高、8px 圆角、左右 padding 20px、#181818 底白字）。
+ * 右上角 14×14 关闭按钮（贴 padding 的角）。
+ * 颜色口径同工坊族：#181818 / #FFFFFF 走主题变量（浅色=黑底白字，
+ * 深色自动反色）；弹窗底设计稿是纯白 #FFFFFF —— 走 bg-surface 主题色
+ * （浅色下即白），与其它弹窗一致。
+ * ============================================================ */
+.workshop-rollback-notice {
+  width: 300px;
+  height: 255px;
+  border-radius: 16px;
+  background: var(--lobster-surface);
+  box-shadow: 0 4px 12px 0 rgba(0, 0, 0, 0.08);
+  padding: 16px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.workshop-rollback-notice-close {
+  position: absolute;
+  right: 16px;
+  top: 16px;
+  width: 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--lobster-text-secondary);
+  transition: background-color 0.15s ease;
+}
+
+.workshop-rollback-notice-close:hover {
+  background: var(--lobster-surface-raised);
+}
+
+.workshop-rollback-notice-image {
+  width: 166px;
+  height: 115px;
+  border-radius: 24px;
+  opacity: 1;
+}
+
+.workshop-rollback-notice-text {
+  margin-top: 16px;
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: center;
+  letter-spacing: 0;
+  color: var(--lobster-foreground);
+}
+
+.workshop-rollback-notice-button {
+  height: 32px;
+  border-radius: 8px;
+  padding: 0 20px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  background: var(--lobster-foreground);
+  font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 22px;
+  letter-spacing: 0;
+  color: var(--lobster-surface);
+  transition: opacity 0.15s ease;
+  margin-top: 24px;
+}
+
+.workshop-rollback-notice-button:hover {
+  opacity: 0.85;
+}
+
+/* 1125 修订（用户）：「知道了」不钉底部（margin-top:auto 已删），跟在说明
+ * 文字后面正常流式排布，上间距 24px；弹窗固定高 255px 之外的剩余空白留在
+ * 按钮下方（不 justify 填充）。 */
 
 .workshop-detail {
   container: workshop-detail / inline-size;
@@ -1336,6 +1535,16 @@ html:where([data-theme="classic-dark"])
   background-color: var(--lobster-scroll-thumb-hover);
 }
 
+/*
+ * 产物预览面板里的视频只用于播放，不要全屏入口（2026-11-23 用户拍板）。
+ * `controlslist="nofullscreen"` 在桌面版 Chromium 上不生效，只能从原生控制条的
+ * 阴影 DOM 里把全屏按钮裁掉；overflow(⋮) 菜单里的「全屏」项也走同一个伪元素，
+ * 一并消失。
+ */
+.artifact-video-preview::-webkit-media-controls-fullscreen-button {
+  display: none !important;
+}
+
 .scrollbar-hidden {
   -ms-overflow-style: none;
   scrollbar-width: none;
@@ -1364,12 +1573,38 @@ html:where([data-theme="classic-light"]):not(.dark)
   width: 100%;
 }
 
+/* Preserve the original row geometry for docking, without a clipped duplicate. */
+.agent-sidebar-tree[data-current-task-dock-position] [data-current-agent-task='true'] {
+  visibility: hidden;
+}
+
 .agent-sidebar-tree[data-has-pinned='true'] [data-skin-sidebar-section='my-tasks'] {
   top: 26px;
 }
 
 .agent-sidebar-tree[data-has-pinned='true'] .agent-sidebar-unpinned {
   --sidebar-agent-top: 52px;
+}
+
+/* Header (26px) + task (30px) + opaque backing gaps (4px on both edges). */
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-pinned {
+  --sidebar-agent-top: 64px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] [data-skin-sidebar-section='my-tasks'] {
+  top: 64px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-section='pinned'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 90px;
+}
+
+.agent-sidebar-tree[data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 64px;
+}
+
+.agent-sidebar-tree[data-has-pinned='true'][data-current-task-dock-section='my-tasks'] .agent-sidebar-unpinned {
+  --sidebar-agent-top: 90px;
 }
 
 .sidebar-section-heading {
@@ -2625,4 +2860,20 @@ html:where([data-theme="classic-light"]):not(.dark) .cowork-assistant-message-me
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   letter-spacing: normal;
+}
+@font-face {
+  font-family: 'nextwork-encrypted-skill-icon';
+  src: url('https://at.alicdn.com/t/c/font_5158110_j42vcwngq2.woff2?t=1794897902781') format('woff2');
+  font-display: block;
+}
+
+.encrypted-skill-icon {
+  font-family: 'nextwork-encrypted-skill-icon' !important;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.icon-NW_icon_jiami::before {
+  content: '\e6fd';
 }

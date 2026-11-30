@@ -849,14 +849,6 @@ describe("cron service ops regressions", () => {
       },
       expectRemoved: true,
     },
-    {
-      mutation: "disabled",
-      reason: "Cron job disabled by operator.",
-      mutate: async (state: ReturnType<typeof createCronServiceState>, jobId: string) => {
-        await update(state, jobId, { enabled: false });
-      },
-      expectRemoved: false,
-    },
   ])("aborts and records a queued isolated job when it is $mutation", async (testCase) => {
     vi.useRealTimers();
     clearCommandLane(CommandLane.Cron);
@@ -963,7 +955,86 @@ describe("cron service ops regressions", () => {
     }
   });
 
-  it("#102238 waits for a disabled run to abort before a re-enabled timer tick", async () => {
+  // NextWork patch: disabling a job must NOT abort the in-flight run. The
+  // enabled flag governs future scheduling only; the switch is enable/disable,
+  // not pause/resume. Upstream aborted with "Cron job disabled by operator."
+  // which surfaced to users as a paused-run error.
+  it("keeps a running isolated job alive through a disable and settles normally", async () => {
+    vi.useRealTimers();
+    clearCommandLane(CommandLane.Cron);
+    setCommandLaneConcurrency(CommandLane.Cron, 1);
+
+    const store = opsRegressionFixtures.makeStorePath();
+    const dueAt = Date.parse("2026-02-06T10:05:04.000Z");
+    const job = createDueIsolatedJob({
+      id: "disable-run-completes",
+      nowMs: dueAt,
+      nextRunAtMs: dueAt,
+    });
+    await saveCronStore(store.storePath, { version: 1, jobs: [job] });
+
+    const started = createDeferred<AbortSignal>();
+    const releaseProvider = createDeferred();
+    const events: CronEvent[] = [];
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => dueAt,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeat: vi.fn(),
+      runIsolatedAgentJob: vi.fn(async ({ abortSignal, onExecutionStarted }) => {
+        if (!abortSignal) {
+          throw new Error("expected isolated cron abort signal");
+        }
+        onExecutionStarted?.();
+        started.resolve(abortSignal);
+        await releaseProvider.promise;
+        return { status: "ok" as const, summary: "provider result after disable" };
+      }),
+      onEvent: (evt) => events.push(evt),
+    });
+
+    const ack = await enqueueRun(state, job.id, "force");
+    const runId = expectQueuedRunAck(ack);
+    const abortSignal = await started.promise;
+
+    try {
+      await update(state, job.id, { enabled: false });
+
+      // The in-flight run stays un-aborted; the switch only stops future ticks.
+      expect(abortSignal.aborted).toBe(false);
+
+      releaseProvider.resolve();
+      await vi.waitFor(() => expect(getTotalQueueSize()).toBe(0), { timeout: 5_000 });
+
+      const terminalEvents = events.filter(
+        (evt) => evt.action === "finished" && evt.runId === runId,
+      );
+      expect(terminalEvents).toEqual([
+        expect.objectContaining({
+          jobId: job.id,
+          status: "ok",
+        }),
+      ]);
+      const storedJob = state.store?.jobs.find((entry) => entry.id === job.id);
+      expect(storedJob).toMatchObject({
+        enabled: false,
+        state: expect.not.objectContaining({ lastError: expect.anything() }),
+      });
+    } finally {
+      releaseProvider.resolve();
+      await vi.waitFor(() => expect(getTotalQueueSize()).toBe(0), { timeout: 5_000 });
+      clearCommandLane(CommandLane.Cron);
+    }
+  });
+
+  // #102238 (NextWork 语义改造): disabling no longer aborts the in-flight
+  // run, so the duplicate-run guard still prevents a re-enabled timer tick
+  // from dispatching while the first run is alive. The first run finishes on
+  // its own; peakInFlight stays 1 because the second tick waits for the
+  // active-run marker instead of racing an aborted core.
+  it("#102238 waits for a disabled run to finish before a re-enabled timer tick", async () => {
     const store = opsRegressionFixtures.makeStorePath();
     const now = Date.parse("2026-07-09T12:00:00.000Z");
     const job = createDueIsolatedJob({
@@ -974,6 +1045,7 @@ describe("cron service ops regressions", () => {
     await saveCronStore(store.storePath, { version: 1, jobs: [job] });
 
     const firstRunStarted = createDeferred<AbortSignal>();
+    const releaseFirstRun = createDeferred();
     let dispatchCount = 0;
     let inFlight = 0;
     let peakInFlight = 0;
@@ -993,13 +1065,7 @@ describe("cron service ops regressions", () => {
             throw new Error("expected isolated cron abort signal");
           }
           firstRunStarted.resolve(abortSignal);
-          await new Promise<void>((resolve) => {
-            if (abortSignal.aborted) {
-              resolve();
-              return;
-            }
-            abortSignal.addEventListener("abort", () => resolve(), { once: true });
-          });
+          await releaseFirstRun.promise;
         }
         inFlight -= 1;
         return { status: "ok" as const, summary: "done" };
@@ -1011,14 +1077,26 @@ describe("cron service ops regressions", () => {
     expect(isCronJobActive(job.id)).toBe(true);
 
     await update(state, job.id, { enabled: false });
-    expect(firstAbortSignal.aborted).toBe(true);
+    // NextWork: disable no longer aborts the in-flight run.
+    expect(firstAbortSignal.aborted).toBe(false);
+
+    releaseFirstRun.resolve();
     await firstRun;
     await update(state, job.id, { enabled: true });
 
     await onTimer(state);
 
-    expect(dispatchCount).toBe(2);
+    // The first (force) run settled with status ok while the job was disabled.
+    // A one-shot "at" job that already ran ok stays consumed even after
+    // re-enable (computeJobNextRunAtMs returns undefined for a past at-time
+    // with lastRunStatus ok), so no second dispatch happens. Upstream aborted
+    // the first run on disable, which made the "abort frees the slot"
+    // refire possible; with the run finishing on its own, the slot is
+    // legitimately consumed.
+    expect(dispatchCount).toBe(1);
     expect(peakInFlight).toBe(1);
+    const storedJob = state.store?.jobs.find((entry) => entry.id === job.id);
+    expect(storedJob?.state.lastStatus).not.toBe("error");
   });
 
   it.each([

@@ -32,6 +32,12 @@ import {
 } from './coworkOpenAICompatProxy';
 import { readOpenAICodexAuthFile } from './openaiCodexAuth';
 import { hasXaiOAuthCredential } from './xaiAuth';
+// 手选专用（自部署）模型：不在服务端目录，主进程静态供给元数据（2026-11-16，
+// 详见 coworkAutoFailover.ts 该常量的注释；循环引用不存在——那边只 import 类型）。
+import {
+  AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA,
+  isAutoFailoverManualOnlyModel,
+} from './agentEngine/coworkAutoFailover';
 
 type LocalProviderConfig = Omit<SharedProviderConfig, 'apiFormat'> & {
   apiFormat?: ApiFormat | 'native';
@@ -359,13 +365,95 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
   console.log('[ClaudeSettings] Default image model:', defaultImageModelId || 'not set');
 
   const next = serializeServerModelMetadata(getComparableServerModelMetadata(nextCache));
+  // [2026-11-25] 目录「缩容」通知：本次刷新里被移除的模型（上一份有、这一份
+  // 没有）。只在两侧都非空时计算——logout/清缓存（clearServerModelMetadata 或
+  // 传入空数组）不是「全部下架」，绝不能触发（否则登录态一变就把在飞轮全杀
+  // 了）。处理器在缓存切换前同步调用，异常各自兜住不许炸 getModels 主流程。
+  if (serverModelMetadataCache.size > 0 && nextCache.size > 0) {
+    const removedModelIds = new Set<string>();
+    for (const modelId of serverModelMetadataCache.keys()) {
+      if (!nextCache.has(modelId)) removedModelIds.add(modelId);
+    }
+    if (removedModelIds.size > 0 && serverCatalogChangeHandlers.size > 0) {
+      for (const handler of serverCatalogChangeHandlers) {
+        try {
+          handler(removedModelIds);
+        } catch (error) {
+          console.warn(
+            '[ClaudeSettings] server catalog change handler failed; continuing.',
+            error,
+          );
+        }
+      }
+    }
+  }
   serverModelMetadataCache = nextCache;
   return previous !== next;
 }
 
+/**
+ * [2026-11-25] 目录变更处理器：入参 = 本次刷新中被移除的模型裸 id 集合（非空
+ * 才会唤起）。用途见 adapter 的 abortCronRunsForRemovedModels——「执行中途模型
+ * 被后台下架 → 在飞 cron run 立即停 + 落条」的第三道闸（前两道都在起跑时刻
+ * 判定，盖不住起跑后才下架的窗口，现场 2026-11-25 16:12 喝水任务复现）。返回
+ * 注销函数。处理器同步调用、异常已兜。
+ */
+export function registerServerCatalogChangeHandler(
+  handler: (removedModelIds: ReadonlySet<string>) => void,
+): () => void {
+  serverCatalogChangeHandlers.add(handler);
+  return () => {
+    serverCatalogChangeHandlers.delete(handler);
+  };
+}
+
+const serverCatalogChangeHandlers = new Set<(removedModelIds: ReadonlySet<string>) => void>();
+
 export function clearServerModelMetadata(): void {
   serverModelMetadataCache.clear();
   defaultImageModelId = null;
+}
+
+/**
+ * [2026-11-25] 判定一个模型 ref 是否仍在**服务端目录**（/api/platform/modellist，
+ * 即 serverModelMetadataCache 的来源）里。口径（产品/算法拍板）：以后端模型列表
+ * 为准——列表里没有 = 不可用，**不以 NewAPI 通道的实际行为为准**。现场反例
+ * （job 5ae2d03a「查询北京天气」）：qwen3.5-plus 已从目录下架，上游通道却仍返回
+ * 200，引擎 allowlist 又因 config 重写漂移而放行 → 任务在「模型不可用」的红字下
+ * 跑出一轮「成功 24.6s」，界面自相矛盾。此函数给主进程两道拦截（发起前预检、
+ * cron started 事件闸）提供统一判据。
+ *
+ * 保守口径（与 main.ts openClawModelAllowedByEnginePolicy 的纪律一致：
+ * 宁可判不了，绝不误判 false）：
+ *   - true：ref 剥掉 provider 前缀与 #profile 后缀后的裸 id 在缓存里；
+ *   - false：缓存非空且裸 id 确定不在（手选专用模型除外，见下）；
+ *   - null：ref 空 / 剥不出裸 id / 缓存整体为空（未登录、getModels 尚未返回、
+ *     拉取失败）—— 判不了，调用方一律放行。
+ *
+ * 手选专用（自部署）模型（AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA，如
+ * xjyh-ds-flash）本就不在服务端目录里，但它是合法可跑的通道（详见
+ * coworkAutoFailover.ts 的注释）—— 永远返回 null（判不了），不参与「目录
+ * 没有 = 不可用」的判定，否则用户钉了手选模型的任务会被误拦。
+ */
+/**
+ * [2026-11-25] 从模型 ref（`provider/model`、可能带 `#profile` 后缀）剥出裸模型
+ * id。isServerCatalogModelAvailable 与目录变更闸（adapter 的
+ * abortCronRunsForRemovedModels）共用同一剥法，避免两处口径漂移。
+ */
+export function serverCatalogModelBareId(modelRef: string | undefined | null): string | null {
+  const ref = (modelRef ?? '').trim().split('#')[0]?.trim() ?? '';
+  if (!ref) return null;
+  const lastSlash = ref.lastIndexOf('/');
+  const bareId = (lastSlash >= 0 ? ref.slice(lastSlash + 1) : ref).trim();
+  return bareId || null;
+}
+
+export function isServerCatalogModelAvailable(modelRef: string | undefined | null): boolean | null {
+  const bareId = serverCatalogModelBareId(modelRef);
+  if (!bareId) return null;
+  if (isAutoFailoverManualOnlyModel(bareId)) return null;
+  if (serverModelMetadataCache.size === 0) return null;
+  return serverModelMetadataCache.has(bareId);
 }
 
 export function getDefaultImageModelId(): string | null {
@@ -448,6 +536,21 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
 
 export function evaluateServerModelRunGate(modelId: string): ServerModelRunGateResult {
   const normalizedModelId = modelId.trim();
+  // 手选专用（自部署）模型不在服务端目录，缓存里自然没有 —— 静态元数据放行
+  // （2026-11-16）。字段口径按「无 runtimeProfile 的服务端模型」那条既有回退：
+  // Kimi-K3 候选走内置档案，其余按 metadata 原样放行（下面的强校验只对「服务端
+  // 明确声明过 runtimeProfile」的模型生效，注释见 MoonshotKimiK3 那段）。静态
+  // 元数据已含 apiFormat=openai / supportsToolCalling / agenticReady，即按无
+  // runtimeProfile 形态放行后链路仍能对齐 direct 通道的最低要求。
+  if (!normalizedModelId || !serverModelMetadataCache.has(normalizedModelId)) {
+    const manualOnlyMetadata = normalizedModelId
+      ? AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[normalizedModelId]
+      : undefined;
+    if (manualOnlyMetadata) {
+      const { modelId: _ignored, ...metadata } = manualOnlyMetadata;
+      return { allowed: true, metadata: { modelId: normalizedModelId, ...metadata } };
+    }
+  }
   const cachedMetadata = normalizedModelId
     ? serverModelMetadataCache.get(normalizedModelId)
     : undefined;
@@ -588,7 +691,12 @@ function buildServerFallbackModels(effectiveModelId: string): NonNullable<LocalP
 
   // 只在清单里确实有这个模型（有元数据）时才补一条。模型已被服务端下架时
   // 补进去等于把一个服务端不认的模型报给引擎，调用必然失败。
-  const cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  // 手选专用（自部署）模型例外（2026-11-16）：服务端目录不下发它是常态，
+  // 用户手选要求跑它就得注册——静态元数据供给，真跑不通由引擎如实报错。
+  let cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  if (!cachedMeta && isAutoFailoverManualOnlyModel(effectiveModelId)) {
+    cachedMeta = AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[effectiveModelId];
+  }
   if (cachedMeta && !models.some(model => model.id === effectiveModelId)) {
     models.unshift({
       id: effectiveModelId,
@@ -782,7 +890,16 @@ function tryLobsteraiServerFallback(modelId?: string): MatchedProvider | null {
   // models.providers[...].models[] entry」并拒绝整个 turn，用户看到的是
   // 模型不可用。回退到清单里的默认文本模型，让 primary 与 allowlist 都落在
   // 可用模型上。
-  let cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  //
+  // 2026-11-16 例外：手选专用（自部署）模型不在服务端目录里是常态而非下架
+  // ——用户手选它就是明确要求跑它（用户口径「非要选择，那是他自己的要求」），
+  // 判成「已下架」无声换成目录默认等于无视手选。这里注入静态元数据放行；
+  // 真跑不通时由引擎/运行时如实报错，用户看得见、可重试。auto 侧不受影响：
+  // 一切 auto 自动选择仍被 isAutoFailoverManualOnlyModel 挡在这批模型之外。
+  let cachedMeta = serverModelMetadataCache.get(effectiveModelId)
+    ?? (isAutoFailoverManualOnlyModel(effectiveModelId)
+      ? AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA[effectiveModelId]
+      : undefined);
   if (!cachedMeta && serverModelMetadataCache.size > 0) {
     const fallbackModelId = resolveCatalogFallbackModelId();
     if (fallbackModelId) {

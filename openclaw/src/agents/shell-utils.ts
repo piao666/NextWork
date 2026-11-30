@@ -279,6 +279,15 @@ export function getShellEncodingPrelude(shell: string): string | undefined {
     `$PSDefaultParameterValues['Set-Content:Encoding']='utf8'`,
     `$PSDefaultParameterValues['Add-Content:Encoding']='utf8'`,
     `$PSDefaultParameterValues['Export-Csv:Encoding']='utf8'`,
+    // Windows PowerShell 把 `curl` 装成了 `Invoke-WebRequest` 的别名，`wget` 同理。
+    // 模型按类 Unix 习惯写 `curl -s -w "\n…%{http_code}" -X POST -H … -d …`，别名一个
+    // 参数都不认，直接抛 `缺少参数"SessionVariable"` —— 请求根本没发出去，而模型会把
+    // 这个解析错误当成「接口不通」（诊断包 ce6ed735 首轮即如此）。删掉别名后 `curl`
+    // 落到 PATH 上的 curl.exe（Win10 1803+ 自带 C:\Windows\System32\curl.exe，Git for
+    // Windows 也有），GNU 语法原样生效。只在 curl.exe 确实存在时删，否则保留别名，
+    // 让报错退化成「找不到命令」而不是更难解释的参数错误。
+    `if (Get-Command curl.exe -ErrorAction SilentlyContinue) { Remove-Item Alias:curl -ErrorAction SilentlyContinue }`,
+    `if (Get-Command wget.exe -ErrorAction SilentlyContinue) { Remove-Item Alias:wget -ErrorAction SilentlyContinue }`,
   ].join(";");
 }
 

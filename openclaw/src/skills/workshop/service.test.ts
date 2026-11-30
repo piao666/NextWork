@@ -61,9 +61,12 @@ beforeEach(async () => {
   vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(stateDir, "openclaw.json"));
   vi.stubEnv("OPENCLAW_AGENT_DIR", undefined);
   const database = openOpenClawStateDatabase({ env: testEnv });
+  // 1118（S4 C1）：apply 现在会写 skill_workshop_rollback_chain（proposal_id
+  // 有 FK 指向 proposals），清库须先删链表再删 proposals，否则 FK 拦 DELETE。
   database.db.exec(`
     DELETE FROM skill_workshop_proposal_events;
     DELETE FROM skill_workshop_proposal_rollbacks;
+    DELETE FROM skill_workshop_rollback_chain;
     DELETE FROM skill_workshop_proposals;
   `);
   await fs.rm(path.join(stateDir, "skill-workshop"), { recursive: true, force: true });

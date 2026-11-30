@@ -18,6 +18,7 @@ import type {
   SkillUsagePath,
 } from "../types.js";
 import { resolveSkillKey } from "./frontmatter.js";
+import { isEncryptedSkillFileSync } from "./skill-crypto.js";
 import { serializeByKey } from "./serialize.js";
 import { resolveSkillTelemetrySource } from "./source.js";
 import { loadMergedWorkspaceSkills, loadWorkspaceSkills } from "./workspace-skill-loader.js";
@@ -206,6 +207,14 @@ export async function syncWorkspaceSkills(params: {
       );
       if (entry.skill.filePath.startsWith("node://")) {
         plans.push({ entry, identity });
+        continue;
+      }
+      // S1: encrypted skills never enter sandbox sync. The sandbox read tool has
+      // no virtual supply, so ciphertext there would only confuse the model; the
+      // magic sniff needs no key. Filtering at plan construction keeps manifest,
+      // usage paths, preserved destinations, and the stale-directory cleanup loop
+      // consistent, and removes directories synced by older builds.
+      if (entry.skill.encrypted === true || isEncryptedSkillFileSync(entry.skill.filePath)) {
         continue;
       }
       let destinationPath: string | null;

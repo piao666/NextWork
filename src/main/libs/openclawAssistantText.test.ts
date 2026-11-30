@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  CUSTOMER_BRACKET_ASK_USER,
   CUSTOMER_PLAIN_TEXT_ASK_USER,
   CUSTOMER_PLAIN_TEXT_ASK_USER_IDS,
 } from '../../../tests/fixtures/askUserPlainText';
@@ -171,6 +172,59 @@ describe('extractAskUserCallFromAssistantText', () => {
   test('does not mine tool-call examples out of fenced code', () => {
     const doc = '```\n<tool_call>\n{"tool_name": "ask_user", "args": {"questions": [{"question": "示例"}]}}\n</tool_call>\n```';
     expect(extractAskUserCallFromAssistantText(doc)).toBeNull();
+  });
+});
+
+describe('方括号形态的 ask_user（2026-11-23 诊断包 32a54bb4 现场）', () => {
+  test('recovers the question from the verbatim, truncated bracket call', () => {
+    const questions = extractAskUserCallFromAssistantText(CUSTOMER_BRACKET_ASK_USER);
+    expect(questions).toHaveLength(1);
+    expect(questions?.[0]).toMatchObject({
+      id: 'line_type',
+      header: '折线口径',
+      question: '2025 年的折线图，你要的是哪一种？',
+    });
+    expect(questions?.[0]?.options as unknown[]).toHaveLength(3);
+  });
+
+  test('strips the bracket call but keeps the explanation prose', () => {
+    const out = stripToolCallXmlFromAssistantText(CUSTOMER_BRACKET_ASK_USER);
+    expect(out).not.toContain('ask_user');
+    expect(out).not.toContain('line_type');
+    expect(out).toContain('## 先说明原因');
+    expect(out.endsWith('我不想再猜错一次。')).toBe(true);
+  });
+
+  test('handles a well-formed bracket call and keeps text after it', () => {
+    const text = '前言\n[ask_user questions: [{"id":"a","question":"选哪个？","options":[{"label":"甲"}]}]]\n后记';
+    expect(extractAskUserCallFromAssistantText(text)).toHaveLength(1);
+    expect(stripToolCallXmlFromAssistantText(text)).toBe('前言\n\n后记');
+  });
+
+  test('accepts an object payload with a questions key', () => {
+    const text = '[ask_user {"questions":[{"question":"选哪个？"}]}]';
+    expect(extractAskUserCallFromAssistantText(text)).toHaveLength(1);
+  });
+
+  test('leaves unrecoverable or unrelated bracket text alone', () => {
+    const noQuestion = '[ask_user questions: [{"id":"a"}]]';
+    expect(extractAskUserCallFromAssistantText(noQuestion)).toBeNull();
+    expect(stripToolCallXmlFromAssistantText(noQuestion)).toBe(noQuestion);
+
+    const midString = '[ask_user questions: [{"question":"选哪';
+    expect(extractAskUserCallFromAssistantText(midString)).toBeNull();
+
+    const prose = '有问题时调用 [ask_user] 工具即可。';
+    expect(stripToolCallXmlFromAssistantText(prose)).toBe(prose);
+
+    const embed = '[embed ref="cv_123" title="图" height="400" /]';
+    expect(stripToolCallXmlFromAssistantText(embed)).toBe(embed);
+  });
+
+  test('does not touch bracket calls inside code', () => {
+    const doc = '示例：\n```\n[ask_user questions: [{"question":"示例"}]]\n```';
+    expect(extractAskUserCallFromAssistantText(doc)).toBeNull();
+    expect(stripToolCallXmlFromAssistantText(doc)).toBe(doc);
   });
 });
 

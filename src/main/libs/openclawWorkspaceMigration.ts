@@ -10,6 +10,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { findAgentsManagedMarkerIndex } from '../../shared/agent/agentsMd';
 import type { SqliteStore } from '../sqliteStore';
 import {
   getMainAgentWorkspacePath,
@@ -19,9 +20,6 @@ import {
 const TAG = '[OpenClaw Migration]';
 const MIGRATION_KEY = 'migration.mainAgentWorkspace.v3.completed';
 
-const AGENTS_MARKER = '<!-- NextClaw managed: do not edit below this line -->';
-const LEGACY_AGENTS_MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
-const AGENTS_MARKERS = [AGENTS_MARKER, LEGACY_AGENTS_MARKER] as const;
 const BOOTSTRAP_FILES = ['IDENTITY.md', 'USER.md', 'SOUL.md', 'TOOLS.md', 'BOOTSTRAP.md'];
 
 type CopyResult = {
@@ -141,16 +139,9 @@ function mergeDirIfNeeded(src: string, dest: string): CopyResult {
 }
 
 function extractAgentsUserContent(content: string): string {
-  const markerIndex = findAgentsMarkerIndex(content);
+  const markerIndex = findAgentsManagedMarkerIndex(content);
   const userContent = markerIndex >= 0 ? content.slice(0, markerIndex) : content;
   return userContent.trim();
-}
-
-function findAgentsMarkerIndex(content: string): number {
-  const indexes = AGENTS_MARKERS
-    .map((marker) => content.indexOf(marker))
-    .filter((index) => index >= 0);
-  return indexes.length > 0 ? Math.min(...indexes) : -1;
 }
 
 function mergeAgentsMdUserContent(src: string, dest: string): CopyResult {
@@ -172,7 +163,7 @@ function mergeAgentsMdUserContent(src: string, dest: string): CopyResult {
       return { changed: false, error: false };
     }
 
-    const markerIndex = findAgentsMarkerIndex(destContent);
+    const markerIndex = findAgentsManagedMarkerIndex(destContent);
     let nextContent: string;
     if (!destContent.trim()) {
       nextContent = `${srcUserContent}\n`;

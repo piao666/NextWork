@@ -1,4 +1,4 @@
-import { ArtifactPreviewProtocol } from '@shared/artifactPreview/constants';
+import { ArtifactLocalFileHost, ArtifactPreviewProtocol } from '@shared/artifactPreview/constants';
 
 function normalizeLocalPath(filePath: string): string {
   let normalized = filePath.trim();
@@ -26,16 +26,17 @@ function normalizeLocalPath(filePath: string): string {
   return normalized.replace(/\\/g, '/');
 }
 
-function buildLocalFileSrc(filePath: string, cacheKey: number): string {
+export function buildLocalFileSrc(filePath: string, cacheKey: number): string {
   const normalized = normalizeLocalPath(filePath);
   const pathForUrl = /^[A-Za-z]:/.test(normalized) || normalized.startsWith('/')
     ? normalized
     : `/${normalized}`;
   const encoded = pathForUrl.split('/').map(encodeURIComponent).join('/');
-  const prefix = /^[A-Za-z]:/.test(pathForUrl)
-    ? `${ArtifactPreviewProtocol.LocalFile}:///`
-    : `${ArtifactPreviewProtocol.LocalFile}://`;
-  return `${prefix}${encoded}?v=${cacheKey}`;
+  // 自定义 scheme 注册成了 standard（main.ts 的 registerSchemesAsPrivileged），
+  // standard scheme 的 URL 必须有 host，否则渲染进程直接判 Invalid URL——详见
+  // ArtifactLocalFileHost 的注释。main 侧解析时会把占位 host 剥掉。
+  const host = ArtifactLocalFileHost.Placeholder;
+  return `${ArtifactPreviewProtocol.LocalFile}://${host}${encoded.startsWith('/') ? encoded : `/${encoded}`}?v=${cacheKey}`;
 }
 
 export function buildVideoSources(

@@ -25,27 +25,6 @@ export interface AgentTurnPayload {
   message: string;
   timeoutSeconds?: number;
   model?: string;
-  /**
-   * 任务钉住的模型不可用、被系统自动换掉时留下的记录（2026-09-28）。
-   * `from` 是用户原本设的那个模型，`to` 是兜底换上的那个。
-   *
-   * 唯一用途：每轮运行前的执行前检查拿它判断「原模型是不是回到模型目录了」，回来了
-   * 就把任务的 model 换回 `from`（见 cronJobService 的 restoreAutoSwitchedModel）——
-   * 即用户 2026-09-28 明确要的「原模型恢复了要自动换回」。
-   *
-   * 界面**不读**这两个字段：模型胶囊一直如实显示 payload.model，也就是引擎实际在跑
-   * 的那一个（包括它是被自动换来的）。当天早些时候曾用它们把胶囊显示成 "Auto"，
-   * 当天下午用户改了口径 ——「不要求切换 auto 模式了，展示切换的模型即可」——
-   * 展示层那段判据已经删掉。**别再往这两个字段上挂显示逻辑**。
-   *
-   * 为什么存在 payload 里而不是 app 侧另建一张表：引擎的 mergeCronPayload 用
-   * `{...existing}` 合并同 kind 的 patch（openclaw/src/cron/service/payload-merge.ts），
-   * 未知字段原样透传且不做 schema 校验 —— payload 里的 toolsAllowIsDefault 是
-   * 同一个口子上的先例。省掉新建表 + 迁移，也不必给 CronJobService 加依赖
-   * （它的构造在 main.ts，加依赖就得改那个文件）。
-   */
-  modelAutoSwitchFrom?: string;
-  modelAutoSwitchTo?: string;
 }
 
 export interface SystemEventPayload {
@@ -80,6 +59,22 @@ export interface TaskState {
    * 「引擎自动停用」与「用户手动暂停」。
    */
   autoDisabled?: boolean;
+  /**
+   * 同一 IM 投递会话上的排队位置：**前面还有几个 run 正在跑**（0 = 下一个就轮到
+   * 它）。null/缺席 = 没在排队。
+   *
+   * 为什么需要它：多个定时任务投到同一个 IM 机器人时，引擎按投递目标串行（2026-11-13
+   * 修复），后到的任务要等前面的跑完。这段等待对用户是**完全不可见**的——任务开着、
+   * 已到点、却没在跑，界面只会显示「上次运行 成功」，用户读成「任务没执行」。
+   * 值来自引擎准入层的进程内队列，不落库（`cron.list` 的读视图现算）。
+   */
+  deliveryQueueAhead?: number | null;
+  /**
+   * 用户触发的执行正在排队等**同一任务**的在飞轮结束（2026-11-19 产品第 3/4 条）：
+   * 手动/对话触发执行时该任务正在跑，引擎不再直接拒绝，改为排队并在在飞轮结束后
+   * 自动执行。true 只在排队期间出现；缺席 = 没在排队。同为引擎内存视图。
+   */
+  queuedBehindActiveRun?: boolean | null;
 }
 
 export interface ScheduledTask {
@@ -103,6 +98,38 @@ export interface ScheduledTask {
   state: TaskState;
   createdAt: string;
   updatedAt: string;
+  /**
+   * [2026-11-16] Auto 兜底期间该任务钉的**原模型**（含 provider 前缀）。
+   *
+   * 机制：连续失败 3 次后任务进入 Auto 兜底（引擎侧 payload.model 被清空，
+   * 引擎自动选模型），成功即恢复。这期间「Auto 只是切换机制，不是显示形态」——
+   * 任务详情/编辑表单的模型名要显示原模型而非空白，靠这个字段回填。
+   *
+   * 只在「payload.model 为空且 kv 台账有记录」时由 CronJobService 附加；
+   * 其余场景（正常钉模型 / 用户显式选 Auto）恒 undefined。运行历史与会话里
+   * 显示的**实际**跑的模型走 run.model，与本字段无关。
+   */
+  autoFallbackOriginalModel?: string;
+  /**
+   * [2026-11-24] Auto 兜底**恢复受阻**：原模型已确定不在引擎 allowlist（模型
+   * 下架/渠道清退），成功后不再恢复，任务留在 Auto 继续跑（见
+   * cronAutoFallbackLedger 的 restoreBlockedNotifiedAtMs）。任务详情/列表据此
+   * 亮「请重新选择模型」黄条（isScheduledTaskModelUnavailable 的口径读
+   * payload.model，Auto 期间为空判不出来，只能靠这个显式标记）。用户重选模型
+   * 或模型回到白名单，标记随台账一起消亡。
+   */
+  autoFallbackRestoreBlocked?: boolean;
+  /**
+   * [2026-11-18] 引擎 job 上挂着触发条件脚本（`job.trigger.script`）。
+   *
+   * 对话里模型创建/更新任务时可能顺手挂上（现场案例：PMO 任务被分身挂了
+   * 触发脚本，从挂上起一次都没 fire）。引擎语义：带 trigger 的 job 每槽先
+   * 评估脚本，`fire:false` 整轮跳过——不执行 agentTurn、不产出、不投递，
+   * run 记 skipped。App 表单不展示也改不动这个字段，用户「更新任务」救不
+   * 回来——所以至少要**看得见**（详情页提示 + 运行行「触发条件未满足」），
+   * 并提供显式移除动作（ScheduledTaskInput.clearTriggerScript）。
+   */
+  hasTriggerScript?: boolean;
 }
 
 export interface ScheduledTaskRun {
@@ -175,6 +202,13 @@ export interface ScheduledTaskInput {
    * 引擎不新建同名 job——修 P-16 迁移非幂等。
    */
   declarationKey?: string;
+  /**
+   * [2026-11-18] 显式清除引擎 job 上的触发条件脚本（cron.update patch
+   * `trigger: null`）。只由详情页的「移除触发条件」按钮置 true——表单保存
+   * 不带它：表单不拥有的字段沿用原值（1112 原则），不能顺手抹掉模型挂的
+   * 条件逻辑；移除必须是用户的显式动作。
+   */
+  clearTriggerScript?: boolean;
 }
 
 export interface ScheduledTaskStatusEvent {
@@ -184,19 +218,6 @@ export interface ScheduledTaskStatusEvent {
 
 export interface ScheduledTaskRunEvent {
   run: ScheduledTaskRunWithName;
-}
-
-/**
- * 兜底换模型：任务原本用的模型跑不通，系统自己换了一个。
- *
- * 手动运行会把结果直接回给调用方（渲染层照 returned.switchedTo 自己弹提示），
- * 自动运行没有那条回路 —— 这个事件就是补上它：`fromModel` 是报错的模型，
- * `toModel` 是换成的那个，两个都带上，用户才看得出「换过了、从谁换到谁」。
- */
-export interface ScheduledTaskModelAutoSwitchEvent {
-  jobId: string;
-  fromModel: string;
-  toModel: string;
 }
 
 export interface ScheduledTaskChannelOption {

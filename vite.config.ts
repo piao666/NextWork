@@ -9,6 +9,7 @@ import renderer from 'vite-plugin-electron-renderer';
 // PORT lets tooling (e.g. browser preview) assign a free port; electron:dev
 // pins 5180 via the --port CLI flag, which overrides server.port anyway.
 const devPort = Number(process.env.PORT ?? '') || 5180;
+const rendererTarget = 'es2022';
 const katexVersion = process.env.npm_package_dependencies_katex?.replace(/^[~^]/, '') || '0.16.0';
 const pdfJsAssetRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
 const pdfJsPublicPath = '/pdfjs/';
@@ -184,10 +185,27 @@ export default defineConfig(({ command }) => ({
         },
         onstart() {},
       },
+      {
+        // 知识审计解析 worker（2026-11-24 冻死案）：把同步 XLSX/DOCX/HTML/CSV
+        // 解析搬离主进程 event loop。自包含入口：解析依赖全部内联进本产物，
+        // 运行时路径由 parseWorkerPool 按 dist-electron 布局探测。
+        entry: 'src/main/libs/knowledgeAudit/parseWorker.ts',
+        vite: {
+          build: {
+            sourcemap: true,
+            outDir: 'dist-electron',
+            minify: false,
+          },
+        },
+        onstart() {},
+      },
     ]),
     renderer(),
   ],
   base: process.env.NODE_ENV === 'development' ? '/' : './',
+  worker: {
+    format: 'es',
+  },
   resolve: {
     alias: {
       '@shared': path.resolve(__dirname, './src/shared'),
@@ -195,6 +213,7 @@ export default defineConfig(({ command }) => ({
     },
   },
   build: {
+    target: rendererTarget,
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,
@@ -225,6 +244,7 @@ export default defineConfig(({ command }) => ({
   optimizeDeps: {
     exclude: ['electron', '@larksuite/openclaw-lark-tools', '@larksuite/openclaw-lark'],
     esbuildOptions: {
+      target: rendererTarget,
       define: {
         __VERSION__: JSON.stringify(katexVersion),
       },

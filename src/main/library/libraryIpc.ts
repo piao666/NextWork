@@ -305,6 +305,22 @@ export const registerLibraryIpcHandlers = ({
     }
   });
 
+  // 会话产物恢复（渲染端 hydrate）：见 LibraryGetSessionArtifactFilesData 的注释。
+  // 只读两张表的 JOIN 投影，不触发索引/校验副作用。
+  ipcMain.handle(LibraryIpc.GetSessionArtifactFiles, (_event, sessionId: unknown) => {
+    try {
+      if (!isLibraryIdentifier(sessionId)) {
+        throw new Error('Invalid session identifier.');
+      }
+      return success(localStore.getSessionArtifactFiles(sessionId));
+    } catch (error) {
+      return failure(
+        error instanceof LibraryLocalDataError ? error.code : LibraryErrorCode.InvalidInput,
+        error instanceof Error ? error.message : 'Invalid session artifacts request.',
+      );
+    }
+  });
+
   ipcMain.handle(LibraryIpc.RecordCandidates, async (_event, input: unknown) => {
     try {
       return success(await indexService.recordCandidates(normalizeCandidates(input)));

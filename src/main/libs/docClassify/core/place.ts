@@ -12,7 +12,7 @@
 import { type ChatClient,chatJson, ChatJsonError } from "./llm";
 import { dateStr, PLACE_B_RANGE_MESSAGE, placeBLine, placeBPrompt, REFUSED, REFUSED_REASON_PREFIX, SYSTEM } from "./prompts";
 import { cpSlice, getItem, getOr, pyInt, pyStr, pyTruthy, valueError } from "./pyCompat";
-import type { Doc, GateB, PlaceAction, PlaceDecision, PlaceDir } from "./types";
+import { type Doc, type GateB, type PlaceAction, type PlaceDecision, type PlaceDir, PlaceOutcome } from "./types";
 
 export const DEFAULT_GATE_B: GateB = { R: 5, tPlace: 0.55, tNew: 0.7 };
 
@@ -39,24 +39,26 @@ export function dirSimilarities(vec: Float64Array, dirs: PlaceDir[], vecOf: (nam
     const c = new Float64Array(vec.length);
     for (const f of d.files) {
       const v = vecOf(f);
+      if (v.length !== c.length || !v.every(Number.isFinite)) continue;
       for (let i = 0; i < c.length; i++) c[i] += v[i];
     }
     for (let i = 0; i < c.length; i++) c[i] = c[i] / d.files.length;
     let sq = 0;
     for (let i = 0; i < c.length; i++) sq += c[i] * c[i];
     const norm = Math.sqrt(sq);
+    if (!Number.isFinite(norm) || norm === 0) continue;
     let s = 0;
     for (let i = 0; i < c.length; i++) s += vec[i] * (c[i] / norm);
-    sims.push({ id: d.id, sim: s });
+    if (Number.isFinite(s)) sims.push({ id: d.id, sim: s });
   }
   return sims.map((x, i) => [x, i] as const).sort((a, b) => b[0].sim - a[0].sim || a[1] - b[1]).map(([x]) => x);
 }
 
 /** evaluate.gate_b：自动处理的判断。 */
 export function gateB(modelChoice: string, rank: number | null, similarity: number | null, topSimilarity: number, g: GateB = DEFAULT_GATE_B): PlaceAction {
-  if (modelChoice === REFUSED) return "待整理";
-  if (modelChoice === "新建") return topSimilarity < g.tNew ? "自动新建" : "待整理";
-  return rank !== null && similarity !== null && rank <= g.R && similarity >= g.tPlace ? "自动归入" : "待整理";
+  if (modelChoice === REFUSED) return PlaceOutcome.NeedsReview;
+  if (modelChoice === "新建") return topSimilarity < g.tNew ? PlaceOutcome.AutoCreate : PlaceOutcome.NeedsReview;
+  return rank !== null && similarity !== null && rank <= g.R && similarity >= g.tPlace ? PlaceOutcome.AutoPlace : PlaceOutcome.NeedsReview;
 }
 
 /**

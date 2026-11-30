@@ -562,7 +562,7 @@ export const getModelPriceLabel = (model: MediaModel): string | null => {
   if (isTokenBillingModel(model)) {
     const estimatedCredits = getEstimatedRequestCredits(model);
     if (!estimatedCredits) return null;
-    return `≈${formatEstimatedCredits(estimatedCredits)} ${i18nService.t('authCreditsUnit')}/${model.unitLabel || '次'}`;
+    return `≈${formatEstimatedCredits(estimatedCredits)} ${i18nService.t('authUsageUnit')}/${model.unitLabel || '次'}`;
   }
   if (isImageIoBillingModel(model)) {
     const outputTierCredits = getImageIoOutputTierCredits(getPricingConfig(model));
@@ -572,11 +572,11 @@ export const getModelPriceLabel = (model: MediaModel): string | null => {
     const creditRange = minCredits === maxCredits
       ? formatCreditAmount(minCredits)
       : `${formatCreditAmount(minCredits)}-${formatCreditAmount(maxCredits)}`;
-    return `x${creditRange} ${i18nService.t('authCreditsUnit')}/${model.unitLabel || '张输出图'}`;
+    return `x${creditRange} ${i18nService.t('authUsageUnit')}/${model.unitLabel || '张输出图'}`;
   }
   const unitCredits = toFiniteNumber(model.unitCredits);
   if (!unitCredits || unitCredits <= 0) return null;
-  return `x${formatCreditAmount(unitCredits)} ${i18nService.t('authCreditsUnit')}/${model.unitLabel || '张'}`;
+  return `x${formatCreditAmount(unitCredits)} ${i18nService.t('authUsageUnit')}/${model.unitLabel || '张'}`;
 };
 
 export const getModelDiscountLabel = (model: MediaModel): string | null => {
@@ -674,7 +674,7 @@ export const getTokenBillingEstimateNotes = (model: MediaModel): string[] => {
     return [i18nService.t('mediaTokenBillingEstimateNote')];
   }
 
-  const creditsUnit = i18nService.t('authCreditsUnit');
+  const creditsUnit = i18nService.t('authUsageUnit');
   const formula = clientEstimate.usageParts
     .map(part => `${formatCreditAmount(part.tokens)}×${formatCreditAmount(part.creditsPerMillion)}/1M`)
     .join(' + ');
@@ -781,7 +781,7 @@ const mapPlatformModelToMediaModel = (
   const provider = readString(item.providerLabel)
     || readString(item.provider)
     || readString(item.group)
-    || 'LobsterAI';
+    || 'KoniKoni';
 
   return normalizeMediaModel({
     modelId,
@@ -1304,7 +1304,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               <thead>
                 <tr className="border-b border-border/50">
                   <th className="text-left font-medium py-0.5 pr-2">{i18nService.t('mediaTierSpecLabel')}</th>
-                  <th className="text-right font-medium py-0.5">{i18nService.t('authCreditsUnit')}</th>
+                  <th className="text-right font-medium py-0.5">{i18nService.t('authUsageUnit')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1331,7 +1331,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                 <tr className="border-b border-border/50">
                   <th className="text-left font-medium py-0.5 pr-2">{i18nService.t('mediaTierSpecLabel')}</th>
                   <th className="text-right font-medium py-0.5">
-                    {i18nService.t('authCreditsUnit')}/{i18nService.t('mediaMillionTokensUnit')}
+                    {i18nService.t('authUsageUnit')}/{i18nService.t('mediaMillionTokensUnit')}
                   </th>
                 </tr>
               </thead>
@@ -1372,7 +1372,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               <tfoot>
                 <tr className="border-t border-border/50">
                   <td colSpan={3} className="text-right pt-0.5 text-[9px] text-tertiary">
-                    {i18nService.t('authCreditsUnit')}/{tierUnitSuffix}
+                    {i18nService.t('authUsageUnit')}/{tierUnitSuffix}
                   </td>
                 </tr>
               </tfoot>
@@ -1382,7 +1382,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               <thead>
                 <tr className="border-b border-border/50">
                   <th className="text-left font-medium py-0.5 pr-2">{i18nService.t('mediaTierSpecLabel')}</th>
-                  <th className="text-right font-medium py-0.5">{i18nService.t('authCreditsUnit')}/{tierUnitSuffix}</th>
+                  <th className="text-right font-medium py-0.5">{i18nService.t('authUsageUnit')}/{tierUnitSuffix}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1397,7 +1397,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
           )
         ) : hoveredModel.unitCredits != null && hoveredModel.unitCredits > 0 ? (
           <div className="mt-2 text-[11px] text-secondary">
-            ({i18nService.t('modelCostMultiplierLabel')} {hoveredModel.unitCredits} {i18nService.t('authCreditsUnit')}/{unitLabel})
+            ({i18nService.t('modelCostMultiplierLabel')} {hoveredModel.unitCredits} {i18nService.t('authUsageUnit')}/{unitLabel})
           </div>
         ) : null}
       </div>

@@ -3,7 +3,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import ExecutionIcon from '../icons/ExecutionIcon';
-import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
+import { ActivityLiveDetailLine, ActivityStepLine } from './ActivityStepLine';
+import type { DiffStats } from './DiffView';
 import {
   type ActivityChunkEntry,
   buildActivityRenderUnits,
@@ -11,38 +12,27 @@ import {
   getActivityGroupExpandedHeaderLabel,
   getActivityGroupHeaderLabel,
   getActivityGroupStatusIcon,
-  normalizeToolName,
+  getActivityLiveDetail,
+  getLiveActivityWindow,
+  isActivityItemLive,
 } from './messageDisplayUtils';
+import { getToolGroupDiffStats } from './toolDiffStats';
 
 // Aggregate +N/-N line stats across the group's edit/write steps, shown in
 // the collapsed header like the Claude Code app. Null when no step changed
-// file content.
+// file content. 2026-11-09：改为走 toolDiffStats 的 getToolGroupDiffStats
+// （live 计数优先 → edit 真 diff → write 按行），与步骤行/上游同源。
 const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null => {
   let added = 0;
   let removed = 0;
   let hasStats = false;
   for (const item of items) {
     if (item.type !== 'tool_group') continue;
-    const rawName = item.group.toolUse.metadata?.toolName;
-    const toolName = typeof rawName === 'string' ? rawName : undefined;
-    const toolInput = item.group.toolUse.metadata?.toolInput;
-    const diffs = extractDiffFromToolInput(toolName, toolInput);
-    if (diffs && diffs.length > 0) {
-      for (const diff of diffs) {
-        const stats = computeDiffStats(diff.oldStr, diff.newStr);
-        added += stats.added;
-        removed += stats.removed;
-      }
-      hasStats = true;
-      continue;
-    }
-    // Write tools create content wholesale; count their lines as additions.
-    const normalized = toolName ? normalizeToolName(toolName) : '';
-    if ((normalized === 'write' || normalized === 'writefile') && typeof toolInput?.content === 'string') {
-      const content = toolInput.content;
-      added += content.length === 0 ? 0 : content.split('\n').length;
-      hasStats = true;
-    }
+    const stats = getToolGroupDiffStats(item.group);
+    if (!stats) continue;
+    added += stats.added;
+    removed += stats.removed;
+    hasStats = true;
   }
   return hasStats && (added > 0 || removed > 0) ? { added, removed } : null;
 };
@@ -66,14 +56,18 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
   isStreamingTail?: boolean;
+  /** 尾部流式文本已静默（卡顿检测）：尾步不再按 live 读。抄自上游 isTailStalled。 */
+  isTailStalled?: boolean;
   renderEntry: (
     entry: ActivityChunkEntry,
     options?: { initiallyExpanded?: boolean; compact?: boolean; repeatBadge?: React.ReactNode },
   ) => React.ReactNode;
-}> = ({ entries, isStreamingTail = false, renderEntry }) => {
+}> = ({ entries, isStreamingTail = false, isTailStalled = false, renderEntry }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   // 已摊开明细的重复行，按代表条目的原索引记（同 buildActivityRenderUnits 的 key）。
   const [expandedRepeatIndexes, setExpandedRepeatIndexes] = useState<number[]>([]);
+  // live 窗口「显示更早的 N 步」的展开态。
+  const [isEarlierExpanded, setIsEarlierExpanded] = useState(false);
 
   const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
@@ -110,6 +104,83 @@ const ActivityGroupBlock: React.FC<{
     // agent steps. Collapse once, when the complete turn stops streaming.
     setIsExpanded(isStreamingTail);
   }, [isStreamingTail]);
+
+  // ── live 窗口（抄自上游 LobsterAI）：流式中只保留最新几步，更早的折进
+  // 一行「显示更早的 N 步」。模型连调工具不写字时不再无限刷屏。 ──
+  const liveWindow = useMemo(
+    () => (isStreamingTail ? getLiveActivityWindow(entries) : null),
+    [entries, isStreamingTail],
+  );
+  if (liveWindow && liveWindow.earlierStepCount > 0) {
+    const { earlier, earlierStepCount, recent } = liveWindow;
+    const earlierLabelKey = isEarlierExpanded
+      ? (earlierStepCount === 1 ? 'coworkActivityHideEarlierStep' : 'coworkActivityHideEarlierSteps')
+      : (earlierStepCount === 1 ? 'coworkActivityShowEarlierStep' : 'coworkActivityShowEarlierSteps');
+    // live 与否最终由 renderEntry 渲染的行自己表现（如 shimmer）；这里不判定。
+    // isTailStalled 卡顿时尾步不按 live 读——尾步的弱化预览随之消失。
+    const liveTailEntry = recent.length > 0 ? recent[recent.length - 1] : null;
+    const liveTailDetail = liveTailEntry && !isTailStalled && isActivityItemLive(liveTailEntry.item)
+      ? getActivityLiveDetail(liveTailEntry.item)
+      : null;
+    const renderLiveStep = (entry: ActivityChunkEntry): React.ReactNode => (
+      <React.Fragment key={`live-step-${entry.index}`}>
+        {renderEntry(entry, { compact: true })}
+      </React.Fragment>
+    );
+    return (
+      <div className="flex flex-col gap-4" data-activity-run="live">
+        <div data-activity-earlier-steps={earlierStepCount}>
+          <ActivityStepLine
+            label={i18nService.t(earlierLabelKey).replace('{count}', String(earlierStepCount))}
+            isExpanded={isEarlierExpanded}
+            onToggle={() => setIsEarlierExpanded(!isEarlierExpanded)}
+            trailing={(
+              <ChevronRightIcon
+                className={`h-[0.9em] w-[0.9em] flex-shrink-0 transition-transform duration-200 ${
+                  isEarlierExpanded ? 'rotate-90' : ''
+                }`}
+                aria-hidden="true"
+              />
+            )}
+          />
+          {isEarlierExpanded && (
+            // 折叠摊开的每一步仍走既有 renderEntry（保留重复行收纳等全部定制），
+            // 只缩进一级、收窄间距。
+            <div className="mt-4 flex flex-col gap-4 pl-3" data-activity-folded-steps>
+              {earlier.map((entry) => (
+                <React.Fragment key={`earlier-step-${entry.index}`}>
+                  {renderEntry(entry, { compact: true })}
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+        </div>
+        {recent.map(renderLiveStep)}
+        {liveTailDetail && liveTailEntry && (
+          // 尾步眼下在干什么：流式思考的尾部 / 命令刚打印的最后一行。
+          // 抄自上游 LobsterAI 的 live 详情行。
+          <div key={`live-detail-${liveTailEntry.index}`} className="-mt-2">
+            <ActivityLiveDetailLine detail={liveTailDetail} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 单条目组不套组头（2026-11-26 测试机报障「思考过程显示顺序不对」）：组头
+  // 折叠态文案抄组内唯一一条的行文案，点开后组头换成「调用了 1 个工具」计数
+  // 摘要、下面再摆一行同文案——用户看到同一句上下两层、组头点开变脸，收起时
+  // 两层一起消失，读起来像顺序错乱。单条目时组头没有任何聚合价值，直接渲染
+  // 那一步骤行本身：行自己可点开输入/输出详情，流式态自行表现 live。
+  // 放在 live 窗口分支之后：多步组的 live 窗口语义不受影响，单步组也不需要
+  // 「显示更早的 N 步」。
+  if (entries.length === 1) {
+    return (
+      <div className="flex flex-col gap-4">
+        {renderEntry(entries[0], { compact: true })}
+      </div>
+    );
+  }
 
   return (
     <div>

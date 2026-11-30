@@ -1,4 +1,4 @@
-import { type DistillationFile, type DistillationJob, DistillationPhase, DistillationStage, DistillationStatus } from '../../shared/agentDistillation/contracts';
+import { type DistillationFile, type DistillationJob, DistillationPhase, DistillationStage, DistillationStatus, isDistillationActive } from '../../shared/agentDistillation/contracts';
 
 export { distillationProgress } from '../../shared/agentDistillation/progress';
 
@@ -8,6 +8,11 @@ export const DISTILLATION_SUCCESS_DURATION_MS = 3000;
 
 export function hasSkippedDistillationFiles(job?: DistillationJob): boolean {
   return job?.status === DistillationStatus.Succeeded && job.files.some(file => Boolean(file.errorCode));
+}
+
+export function shouldShowDistillationJob(job: DistillationJob): boolean {
+  return isDistillationActive(job.status) || job.status === DistillationStatus.Failed
+    || job.status === DistillationStatus.Interrupted || hasSkippedDistillationFiles(job);
 }
 export const DistillationWaitingCopy = {
   Background: 'background', Responsibilities: 'responsibilities', Workflow: 'workflow',
@@ -32,6 +37,14 @@ export function distillationWaitingCopy(elapsedMs: number, stage?: DistillationS
 export function distillationNeedsAttention(job: DistillationJob): boolean {
   return job.status === DistillationStatus.Succeeded
     && (job.warnings.length > 0 || job.files.some(file => file.errorCode) || Boolean(job.pendingCapabilities?.length));
+}
+
+export function distillationJobStatusKey(job: DistillationJob): string {
+  if (hasSkippedDistillationFiles(job)) return 'distillation.completedWithSkippedFiles';
+  if (job.status === DistillationStatus.Succeeded) {
+    return 'distillation.status.succeeded';
+  }
+  return job.errorCode ? `distillation.error.${job.errorCode}` : `distillation.status.${job.status}`;
 }
 
 export function distillationFileSummary(file: DistillationFile, status: DistillationStatus, translate: (key: string) => string): string {

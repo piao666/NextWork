@@ -1,5 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
-import { XMarkIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
+import { ChevronRightIcon,XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -7,6 +7,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { i18nService } from '../../services/i18n';
 import {
+  buildMarketEncryptedMeta,
   compareVersions,
   containsChinese,
   hasYoudaoSkillText,
@@ -24,6 +25,7 @@ import {
 import { RootState } from '../../store';
 import { normalizePersistedSkillKey, setSkills } from '../../store/slices/skillSlice';
 import { MarketplaceSkill, MarketTag, Skill } from '../../types/skill';
+import { EncryptedSkillIndicator } from '../common/EncryptedSkillIcon';
 import Modal from '../common/Modal';
 import EditIcon from '../icons/EditIcon';
 import FolderOpenIcon from '../icons/FolderOpenIcon';
@@ -140,6 +142,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const [pendingInstallId, setPendingInstallId] = useState<string | null>(null);
   const [pendingOperation, setPendingOperation] = useState<'install' | 'upgrade' | null>(null);
   const [, setPendingImportSource] = useState<DirectImportSource | null>(null);
+  /**
+   * 【1118 自进化 S5】市场更新融合确认弹窗。用户口述流程：点「更新」→ 弹窗说明
+   * 「更新的内容会和现有磁盘的进行融合」→ 确认后才走升级（升级内部经引擎网关
+   * 跑模型融合，本地自进化改进不丢）。取消 = 不升级，磁盘不动。
+   */
+  const [mergeUpgradeTarget, setMergeUpgradeTarget] = useState<MarketplaceSkill | null>(null);
   const [isConfirmingInstall, setIsConfirmingInstall] = useState(false);
   const [upgradeState, setUpgradeState] = useState<{
     isActive: boolean;
@@ -566,7 +574,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
    *    等于「没有版本号 = 永远落后 = 永远显示更新」，而更新完版本号还是空，
    *    于是点一次提示一次、点多少次都不消失。宁可这次不提示。
    */
-  const getSkillInstallStatus = (marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
+  const getSkillInstallStatus = useCallback((marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
     const installed = findInstalledMarketplaceSkill(marketplaceSkill);
     if (!installed) return 'not_installed';
     if (installed.isBuiltIn) return 'installed';
@@ -575,7 +583,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (!installed.version) return 'installed';
     if (compareVersions(marketplaceSkill.version, installed.version) > 0) return 'update_available';
     return 'installed';
-  };
+  }, [findInstalledMarketplaceSkill]);
 
   // 「全部更新」也必须和单张卡片同一套判定，否则会出现「卡片没按钮、批量更新却带上它」。
   const updatableSkills = useMemo(() => {
@@ -588,7 +596,28 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     return findInstalledMarketplaceSkill(marketplaceSkill)?.version;
   };
 
-  const handleUpgradeSkill = async (skill: MarketplaceSkill) => {
+  /**
+   * 【1118 自进化 S5】点「更新」只开确认弹窗（用户口述流程），真正执行在
+   * confirmMergeUpgrade。三处调用点（市场卡/列表/详情按钮）语义一致，都走这里。
+   */
+  const handleUpgradeSkill = (skill: MarketplaceSkill) => {
+    if (upgradeState?.isActive) return;
+    if (!hasSkillDownloadUrl(skill)) {
+      showToast(i18nService.t('skillUpgradeDownloadUrlMissing'));
+      return;
+    }
+    setMergeUpgradeTarget(skill);
+  };
+
+  /** 弹窗确认后执行原升级流程（融合在主进程 SkillManager 内完成）。 */
+  const confirmMergeUpgrade = async () => {
+    const skill = mergeUpgradeTarget;
+    if (!skill) return;
+    setMergeUpgradeTarget(null);
+    await executeUpgrade(skill);
+  };
+
+  const executeUpgrade = async (skill: MarketplaceSkill) => {
     if (upgradeState?.isActive) return;
     if (!hasSkillDownloadUrl(skill)) {
       showToast(i18nService.t('skillUpgradeDownloadUrlMissing'));
@@ -724,7 +753,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     try {
       // 第二个参数是市场条目 id：主进程据此把「市场 id → 落地 key」写进 skills_state。
       // 缺了它，包内 name 与市场 id 不一致的技能装完仍会显示「安装」（openpods 现场）。
-      const result = await skillService.downloadSkill(skill.url, skill.id);
+      // 11-12：加密技能带市场元数据（installDir 是 AAD 契约输入），明文技能为 undefined。
+      const result = await skillService.downloadSkill(skill.url, skill.id, buildMarketEncryptedMeta(skill));
       if (!result.success) {
         if (isAlreadyInstalledMessage(result.error)) {
           showToast(i18nService.t('skillAlreadyInstalledHint'));
@@ -1032,6 +1062,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   })()}
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
+                  {skill.encrypted && <EncryptedSkillIndicator />}
                   {!readOnly && !skill.isBuiltIn && (
                     <button
                       type="button"
@@ -1178,7 +1209,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                       );
                     })()}
                   </div>
-                  <div className="flex-shrink-0">
+                  <div className="flex flex-shrink-0 items-center gap-2">
+                    {skill.encrypted && <EncryptedSkillIndicator />}
                     {(() => {
                       const status = getSkillInstallStatus(skill);
                       if (status === 'update_available') {
@@ -1595,6 +1627,60 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           onAction={handleSecurityReportAction}
           isLoading={isConfirmingInstall}
         />
+      )}
+
+      {/* 1118（自进化 S5）：市场更新融合确认弹窗。用户口述流程：点更新 → 说明
+          「更新的内容会和现有磁盘的进行融合」→ 确认后才走升级；取消则磁盘不动。 */}
+      {mergeUpgradeTarget && (
+        <Modal
+          onClose={() => setMergeUpgradeTarget(null)}
+          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-2xl"
+        >
+          <div className="mb-4 flex items-start justify-between">
+            <div className="flex min-w-0 items-center gap-3">
+              <div
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg"
+                style={{ background: 'rgba(0, 135, 255, 0.1)' }}
+              >
+                <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
+              </div>
+              <div className="text-base font-semibold text-foreground truncate">
+                {i18nService.t('skillMarketMergeTitle')}
+                <span className="ml-2 text-sm font-normal text-secondary">
+                  {resolveMarketplaceSkillNameSync(mergeUpgradeTarget)}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMergeUpgradeTarget(null)}
+              className="shrink-0 rounded-lg p-1.5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+              aria-label={i18nService.t('skillMarketMergeCancel')}
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+          </div>
+          <p className="mb-6 text-sm leading-relaxed text-secondary">
+            {i18nService.t('skillMarketMergeBody')}
+          </p>
+          <div className="flex justify-end gap-3">
+            <button
+              type="button"
+              onClick={() => setMergeUpgradeTarget(null)}
+              className="rounded-xl border border-border px-4 py-2 text-sm text-foreground transition-colors hover:bg-surface-raised"
+            >
+              {i18nService.t('skillMarketMergeCancel')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void confirmMergeUpgrade()}
+              className="rounded-xl bg-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+            >
+              {i18nService.t('skillMarketMergeConfirm')}
+            </button>
+          </div>
+        </Modal>
       )}
 
       {upgradeState?.isActive && createPortal(

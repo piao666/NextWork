@@ -12,7 +12,7 @@ import type { ExtractionKey } from '../../shared/agentDistillation/v13';
 import { checkCancelled, DistillationError } from './errors';
 import type { DistillationPrompts } from './prompts';
 
-export interface ModelRequest { system: string; input: string; signal: AbortSignal; image?: string; expectedModel?: string; selectedModel?: string; attempt?: number; extractionKey?: ExtractionKey; stage?: DistillationStage; maxOutputTokens?: number }
+export interface ModelRequest { system: string; input: string; signal: AbortSignal; image?: string; expectedModel?: string; selectedModel?: string; attempt?: number; extractionKey?: ExtractionKey; stage?: DistillationStage; maxOutputTokens?: number; enableThinking?: boolean; reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high'; timeoutMs?: number; outputTokenCeiling?: number }
 export type GenerateText = (request: ModelRequest) => Promise<string>;
 
 export async function generateValidated<Result>(options: {

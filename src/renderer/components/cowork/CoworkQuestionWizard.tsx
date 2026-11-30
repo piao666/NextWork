@@ -682,13 +682,13 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
               免得用户走到最后一题才发现退无可退。 */}
           <div className="mt-3 flex shrink-0 items-center justify-end gap-4">
             {submitError && (
-              <span className="mr-auto text-xs text-danger" role="alert">{submitError}</span>
+              <span className="mr-auto min-w-0 flex-1 text-xs text-danger" role="alert">{submitError}</span>
             )}
             <button
               type="button"
               onClick={handleSkip}
               disabled={isSubmitting}
-              className="inline-flex h-8 items-center justify-center rounded-full bg-surface-raised px-[19px] py-1.5 text-sm font-medium leading-5 text-foreground transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
+              className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full bg-surface-raised px-[19px] py-1.5 text-sm font-medium leading-5 text-foreground transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
             >
               {i18nService.t('coworkQuestionWizardSkip')}
             </button>
@@ -696,7 +696,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
               type="button"
               onClick={handleSubmit}
               disabled={!allResolved || isSubmitting}
-              className="inline-flex h-8 items-center justify-center rounded-full bg-primary px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
+              className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full bg-primary px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
               title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
             >
               {isSubmitting

@@ -7,6 +7,20 @@ official: true
 
 # DOCX creation, editing, and analysis
 
+## Never quit Office COM (hard rule)
+
+**Never** create an Office COM object (`New-Object -ComObject Word.Application` / `PowerPoint.Application` / `Excel.Application`, `GetTypeFromProgID`, or `CreateObject`) and then call `Application.Quit()`.
+
+Why: on Windows these applications are **single-instance COM servers**. When the user already has Word open, COM attaches to **the user's running instance**, and `Quit()` closes the user's application window — the document they are editing and any unsaved changes are lost. This is a real incident (2026-11-18): running a task closed the customer's open presentation.
+
+Do this instead:
+
+- Work on file contents with python-docx / docx-js (or this skill's scripts). Office does not need to be running.
+- Render previews or PDFs with Edge headless, e.g. `msedge --headless --print-to-pdf="out.pdf" "file:///<abs>/page.html"`.
+- If COM is truly required: only call `Document.Close()` on the document you opened, **never `Application.Quit()`**. Probe first with `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` and, when an instance exists, operate only on your own document.
+
+The exec layer enforces this: a command that combines Office COM creation with `Quit` is rejected before it runs.
+
 ## Overview
 
 A user may ask you to create, edit, or analyze the contents of a .docx file. A .docx file is essentially a ZIP archive containing XML files and other resources that you can read or edit. You have different tools and workflows available for different tasks.

@@ -23,6 +23,7 @@ import {
   type LocalKnowledgeEvidence,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { isNonComparableClaim } from './claimSemantics';
 
 // ---------------------------------------------------------------------------
 // 临时段落窗口（开发方案 §5.2）
@@ -211,6 +212,10 @@ const VERSION_SIGNAL_WORDS = [
   '以新版为准',
   '修订',
   '调整',
+  '计划更新',
+  '更新如下',
+  '延期',
+  '变更',
   '旧版',
   '新版',
   '升级',
@@ -363,7 +368,10 @@ export function extractRuleClaims(
     const sentenceEnd = sentenceStart + trimmed.length;
     cursor = sentenceEnd;
     const scope = findScopes(trimmed);
-    const isVersionSignal = VERSION_SIGNAL_WORDS.some((word) => trimmed.includes(word));
+    // 标题里的「（修订）/（更新）」是文档名的一部分，不是正文的版本声明；
+    // 否则 04/05 这类真实冲突会被误判成版本演进。
+    const isHeading = /^\s*#/.test(trimmed);
+    const isVersionSignal = !isHeading && VERSION_SIGNAL_WORDS.some((word) => trimmed.includes(word));
 
     // 数值属性：scope 取数值所在分句（按逗号切分），避免多数值长句混淆。
     const numericPredicate = pickNumericPredicate(trimmed);
@@ -484,6 +492,8 @@ export function extractRuleClaims(
       evidence: [evidence],
       confidence: 0.6,
     };
+    // 文档元信息 / 配置路径等不可跨文档比较的事实不进入事实缓存。
+    if (isNonComparableClaim(claim)) continue;
     const key = claimKeyOf(claim);
     const existing = merged.get(key);
     if (existing) {

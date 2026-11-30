@@ -101,9 +101,12 @@ describe('Quit attribution & expected-interruption ledger (W1-1/W1-3)', () => {
   test('W1-3: config-sync hard-restart write point is the first statement and fail-open', () => {
     const bodyStart = hardRestartGateRegion.indexOf('async () => {');
     expect(bodyStart).toBeGreaterThanOrEqual(0);
-    // 写点必须先于 disconnectGatewayClient（之后的步骤可能撞上硬超时强杀）
+    // 写点必须先于 disconnectGatewayClient（之后的步骤可能撞上硬超时强杀）。
+    // 匹配真实调用形态（2026-11-19 起调用带 options 参数）：无参括号会漏匹配，
+    // 纯方法名前缀又会先撞上写点自己注释里的同名词（「必须先于
+    // disconnectGatewayClient——」），所以按「调用+实参开头」锚定。
     const writeAt = hardRestartGateRegion.indexOf('recordExpectedInterruption(');
-    const disconnectAt = hardRestartGateRegion.indexOf('disconnectGatewayClient()');
+    const disconnectAt = hardRestartGateRegion.indexOf('disconnectGatewayClient({');
     expect(writeAt).toBeGreaterThan(bodyStart);
     expect(disconnectAt).toBeGreaterThan(writeAt);
     expect(hardRestartGateRegion).toContain("cause: 'config-sync-restart'");

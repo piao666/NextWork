@@ -48,6 +48,35 @@ describe("issue #13992 regression - cron jobs skip execution", () => {
       expected: true,
     },
     {
+      name: "slot covered by the last ok run's execution window",
+      // 2026-11-13 cdfeca07: an ok run started before its natural slot and
+      // spanned it (start 2min before the slot, 29min duration). The slot was
+      // consumed by that run, so the past-due timestamp is repairable instead
+      // of staying parked (and re-fireable) forever.
+      state: (now: number, next: number) => ({
+        nextRunAtMs: next,
+        lastRunAtMs: next - 2 * 60_000,
+        lastDurationMs: 29 * 60_000,
+        lastRunStatus: "ok" as const,
+      }),
+      expected: true,
+    },
+    {
+      name: "slot covered only by a failed run's execution window",
+      // A failed run never consumes its slot; its window must not make the
+      // past-due timestamp repairable while a retry is still owed. The run
+      // spanned the slot (ended just after it) and its backoff window
+      // (ended + 30s) has already elapsed.
+      state: (now: number, next: number) => ({
+        nextRunAtMs: next,
+        lastRunAtMs: next - 3 * 60_000,
+        lastDurationMs: 3 * 60_000 + 10_000,
+        lastRunStatus: "error" as const,
+        consecutiveErrors: 1,
+      }),
+      expected: false,
+    },
+    {
       name: "stale backoff slot",
       state: (now: number, next: number) => ({
         nextRunAtMs: next,
@@ -129,6 +158,31 @@ describe("issue #13992 regression - cron jobs skip execution", () => {
       state: {
         nextRunAtMs: pastDue,
         lastRunAtMs: pastDue + 1000,
+      },
+    });
+
+    const state = createMockCronStateForJobs({ jobs: [job], nowMs: now });
+    recomputeNextRunsForMaintenance(state, { recomputeExpired: true });
+
+    expect(typeof job.state.nextRunAtMs).toBe("number");
+    expect((job.state.nextRunAtMs ?? 0) > now).toBe(true);
+  });
+
+  it("advances a past-due slot covered by the last ok run's window", () => {
+    // 2026-11-13 cdfeca07 shape: the slot stayed past-due after an ok run that
+    // started before the slot and spanned it. Without this repair the job
+    // would either re-fire the covered slot forever or sit parked.
+    const now = Date.now();
+    const pastDue = now - 60_000;
+
+    const job = createCronSystemEventJob(now, {
+      createdAtMs: now - 3600_000,
+      updatedAtMs: now - 3600_000,
+      state: {
+        nextRunAtMs: pastDue,
+        lastRunAtMs: pastDue - 2 * 60_000,
+        lastDurationMs: 29 * 60_000,
+        lastRunStatus: "ok",
       },
     });
 

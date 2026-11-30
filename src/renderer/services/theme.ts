@@ -21,6 +21,17 @@ export type ThemeDefaultChangedDetail = ThemeSelection;
 const THEME_ID_STORAGE_KEY = 'lobster-theme-id';
 const DEFAULT_THEME_ID = 'classic-light';
 
+/**
+ * 主题重置取证（2026-11-20）：统一 [ThemeDiag] 前缀并转发进 main-*.log，
+ * 纯 console.log 不保证落盘。转发失败静默（仅取证，不影响行为）。
+ */
+const themeDiagLog = (message: string): void => {
+  console.log(message);
+  try {
+    window.electron?.log?.fromRenderer?.('info', 'ThemeDiag', message);
+  } catch { /* best-effort diagnostics only */ }
+};
+
 const isThemeMode = (value: string): value is ThemeMode => (
   value === 'light' || value === 'dark' || value === 'system'
 );
@@ -66,6 +77,16 @@ class ThemeService {
       const currentManagerTheme = this.manager.getTheme();
       const isSkinDriven =
         currentManagerTheme && currentManagerTheme.meta.appearance !== appearance;
+
+      // 主题重置取证：config 侧的权威值 vs 启动时实际在用的主题。
+      // 若 config.theme=dark 但 managerTheme 是浅色，即为「读取正常但应用
+      // 被跳过/洗掉」；若 config.theme 本身已是 system/light，配合主进程
+      // transition 日志回溯是被谁改的。
+      themeDiagLog(
+        `[ThemeDiag] initialize: config.theme=${config.theme} config.themeId=${config.themeId ?? '(absent)'}`
+        + ` storageThemeId=${this.readLegacyThemeId() ?? '(absent)'} appearance=${appearance}`
+        + ` skinDriven=${String(Boolean(isSkinDriven))} managerTheme=${currentManagerTheme?.meta.id ?? '(none)'}`,
+      );
 
       if (!isSkinDriven) {
         const target = this.resolveThemeForAppearance(appearance, this.defaultThemeId);
@@ -192,6 +213,13 @@ class ThemeService {
       const target =
         (themeId ? this.getThemeDefinition(themeId) : undefined)
         ?? allThemes.find(theme => theme.meta.appearance === appearance);
+      // 主题重置取证：首帧预钉的决策依据。若 storedAppearance/injected 与
+      // config.theme（见 initialize 日志）矛盾，即坐实首帧误钉（嫌疑③）。
+      themeDiagLog(
+        `[ThemeDiag] applyPersistedThemeNow: storedAppearance=${storedAppearance ?? '(absent)'}`
+        + ` injected=${injected ?? '(absent)'} resolvedAppearance=${appearance}`
+        + ` storageThemeId=${themeId ?? '(absent)'} target=${target?.meta.id ?? '(none)'}`,
+      );
       if (target && root.dataset.theme !== target.meta.id) {
         // setTheme() applies synchronously (the await only guards storage.set)
         // and derives html class + appearance from the theme's own meta.

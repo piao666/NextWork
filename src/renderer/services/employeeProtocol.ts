@@ -3,9 +3,10 @@ import type { Agent } from '../types/agent';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../utils/agentQuickCommands';
 import { agentService } from './agent';
 import { coworkService } from './cowork';
+import { employeeMarketService } from './employeeMarket';
 import { getEmployeeInitialProfile } from './employeeProfile';
-import { type Employee, employeesService } from './employees';
-import { skillService } from './skill';
+import type { Employee } from './employees';
+import { buildMarketEncryptedMeta, skillService } from './skill';
 
 export interface EmployeeProtocolOpenRequest {
   employeeId: number;
@@ -35,13 +36,10 @@ const findInstalledAgent = async (employeeId: number): Promise<Agent | null> => 
   return agents?.find((agent: Agent) => agent.enabled && agent.presetId === presetId) ?? null;
 };
 
-const findEmployeeInList = (employees: Employee[], employeeId: number): Employee | null => (
-  employees.find(item => item.id === employeeId) ?? null
-);
-
 const findMarketEmployee = async (employeeId: number): Promise<Employee | null> => {
-  const cascadeNodes = await employeesService.fetchEmployeeCascade();
-  return findEmployeeInList(employeesService.flattenCascadeEmployees(cascadeNodes), employeeId);
+  const employees = await employeeMarketService.search('');
+  if (!employees.some(employee => employee.id === employeeId)) return null;
+  return employeeMarketService.fetchDetail(employeeId, true);
 };
 
 export const findMissingInstalledSkillIds = (
@@ -74,7 +72,11 @@ const installMissingSkills = async (skillIds: string[]): Promise<void> => {
       continue;
     }
 
-    const downloadResult = await skillService.downloadSkill(marketplaceSkill.url, marketplaceSkill.id);
+    const downloadResult = await skillService.downloadSkill(
+      marketplaceSkill.url,
+      marketplaceSkill.id,
+      buildMarketEncryptedMeta(marketplaceSkill),
+    );
     if (!downloadResult.success) {
       console.warn('[EmployeeProtocol] 数字员工关联技能安装失败:', skillId, downloadResult.error);
       continue;

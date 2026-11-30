@@ -13,6 +13,7 @@ import {
   BrowserWebSearchProvider,
   defaultBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { MemoryWrite } from '../../shared/memory/constants';
 import { ProviderName } from '../../shared/providers';
 import { DEFAULT_QQ_CONFIG } from '../im/types';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
@@ -765,7 +766,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.installs).toBeUndefined();
     expect(config.plugins.entries['runtime-injected-plugin']).toEqual({ enabled: true });
     expect(config.plugins.allow).toContain('runtime-injected-plugin');
-    expect(config.plugins.slots.memory).toBe('memory-core');
+    expect(config.plugins.slots.memory).toBe('none');
     expect(config.gateway.port).toBe(18789);
   });
 
@@ -807,6 +808,12 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
     expect(config.memory.search.remote).toBeUndefined();
     expect(config.agents.defaults.memorySearch).toBeUndefined();
+    const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('## Memory Conflict Handling');
+    expect(agentsMd).toContain('state what the stored memory says');
+    expect(agentsMd).toContain('Answer and act using the verified current answer');
+    expect(agentsMd).toContain('complete current memory text in `supersedes`');
+    expect(agentsMd).toContain('Do not append the correction as a second active fact');
   });
 
   test('configures OpenClaw chat image attachment limit to 30MB', async () => {
@@ -1437,7 +1444,11 @@ describe('OpenClawConfigSync runtime config output', () => {
         input: ['text'],
       }),
     ]));
-    expect(provider.models).toHaveLength(7);
+    // 2026-11-17：第 8 个是 xjyh-ds-flash（手选专用静态注册，见
+    // AUTO_FAILOVER_MANUAL_ONLY_MODEL_METADATA 的七道闸提交）；服务端清单 7 个
+    // 之外多出的 manual-only 不影响下方逐项断言——each 只核对已知形态。
+    expect(provider.models).toHaveLength(8);
+    expect(JSON.stringify(provider.models)).toContain('xjyh-ds-flash');
     expect(JSON.stringify(provider.models)).toContain('cacheControlFormat');
     expect(JSON.stringify(provider.models)).not.toContain('supportsLongCacheRetention');
     expect(config.agents.defaults.models).toEqual(expect.objectContaining({
@@ -2438,6 +2449,32 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.allow).toContain('xai');
   });
 
+  test.each([true, false])('syncs memory switch %s without unloading the write protection plugin', async memoryEnabled => {
+    const sync = await createSync({
+      getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled, embeddingEnabled: false }),
+      getMemoryWriteCallbackUrl: () => 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+    });
+    expect(sync.sync('memory-toggle').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.memory.search.enabled).toBe(memoryEnabled);
+    expect(config.plugins.slots.memory).toBe(memoryEnabled ? 'memory-core' : 'none');
+    expect(config.plugins.entries[MemoryWrite.PluginId]).toEqual({ enabled: true, config: {
+      allowWrite: memoryEnabled,
+      callbackUrl: 'http://127.0.0.1:12345' + MemoryWrite.BridgePath,
+      secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+      requestTimeoutMs: 15_000,
+    } });
+    expect(config.plugins.allow).toContain(MemoryWrite.PluginId);
+  });
+
+  test('does not enable writes before the bridge is ready', async () => {
+    const sync = await createSync({ getCoworkConfig: () => ({ workingDirectory: tmpDir, memoryEnabled: true }) });
+    expect(sync.sync('memory-no-bridge').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.plugins.entries[MemoryWrite.PluginId].config.allowWrite).toBe(false);
+    expect(config.plugins.entries[MemoryWrite.PluginId].enabled).toBe(true);
+  });
+
   test('keeps memory-core selected and explicitly disables dreaming when dreaming is off', async () => {
     fs.writeFileSync(configPath, JSON.stringify({
       plugins: {
@@ -2464,7 +2501,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
@@ -2501,7 +2538,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         systemPrompt: '',
         executionMode: 'local',
         agentEngine: 'openclaw',
-        memoryEnabled: false,
+        memoryEnabled: true,
         memoryImplicitUpdateEnabled: false,
         memoryLlmJudgeEnabled: false,
         memoryGuardLevel: 'balanced',
@@ -3723,6 +3760,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## PPTX Build Path');
     expect(agentsMd).not.toContain('## Math Formula Formatting');
     expect(agentsMd).not.toContain('## Memory Policy');
+    expect(agentsMd).not.toContain('## Memory Conflict Handling');
     expect(agentsMd).not.toContain('## Skill Creation');
     expect(agentsMd).not.toContain('## Scheduled Tasks');
     expect(agentsMd).not.toContain('dingtalk_list_servers');

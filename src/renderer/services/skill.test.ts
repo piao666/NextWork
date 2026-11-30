@@ -6,6 +6,7 @@ import {
   containsChinese,
   containsLatinLetter,
   isClassNameLike,
+  isHiddenCSkill,
   isUsableSourceUrl,
   normalizeMarketplaceSkillLocalization,
   resolveInstalledSkillNameParts,
@@ -647,5 +648,29 @@ describe('isUsableSourceUrl', () => {
     ]) {
       expect(isUsableSourceUrl(value)).toBe(true);
     }
+  });
+});
+
+describe('isHiddenCSkill', () => {
+  // 2026-11-24 用户机现场（macOS / test 渠道）：市场卡片 openpods-personal-api 显示
+  // 「安装」，点下去主进程判重命中 already-installed 弹「该技能已安装」，已安装列表
+  // 却看不到 —— 落地 key youdaoopenpods 被「youdao」关键词隐藏，市场条目
+  // （id=openpods-personal-api / name=openpods）两头都躲过了当时的过滤。拍板：
+  // 市场卡片一并隐藏，id + openpods 名字关键词双路匹配，两侧口径对齐。
+  test('有道 OpenPods 市场条目与落地技能都隐藏', () => {
+    // 市场卡片：id 命中 HIDDEN_C_SKILL_IDS
+    expect(isHiddenCSkill('openpods-personal-api', 'openpods', '有道OpenPods')).toBe(true);
+    // 市场卡片（缺 nameZh / 英文展示名）：openpods 关键词兜底
+    expect(isHiddenCSkill('openpods-personal-api', 'openpods')).toBe(true);
+    expect(isHiddenCSkill('some-other-id', 'OpenPods Personal')).toBe(true);
+    // 已安装落地条目：frontmatter name YoudaoOpenPods → youdaoopenpods
+    expect(isHiddenCSkill('youdaoopenpods', 'YoudaoOpenPods')).toBe(true);
+  });
+
+  test('无辜技能不误伤（不含 youdao/openpods 字样）', () => {
+    expect(isHiddenCSkill('docx', 'docx')).toBe(false);
+    expect(isHiddenCSkill('web-search', 'Web Search')).toBe(false);
+    expect(isHiddenCSkill('notepads-pro', 'Notepads Pro')).toBe(false);
+    expect(isHiddenCSkill('openai-whisper', 'OpenAI Whisper')).toBe(false);
   });
 });

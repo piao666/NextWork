@@ -14,21 +14,6 @@ export interface CronJobServiceDeps {
     getGatewayClient: () => GatewayClientLike | null;
     ensureReady: () => Promise<void>;
   } | null;
-  /** Auto-retry hook for run failures a model switch can rescue; mirrors the manual
-   *  retry (refresh model catalog + config sync, then re-run the job). `reason`
-   *  tells the host which shape it is — `context-overflow` must skip the
-   *  retry-current branch and switch models outright (2026-10-15). */
-  onModelUnavailableFailure?: (info: {
-    jobId: string;
-    modelRef: string;
-    reason?: 'model-unavailable' | 'context-overflow';
-  }) => Promise<boolean>;
-  /** Pre-run model check hook; runs shortly BEFORE a job's next scheduled run so
-   *  an unavailable model is switched to a usable one before the run can fail. */
-  onRunPreflightModelCheck?: (info: {
-    jobId: string;
-    modelRef: string;
-  }) => Promise<boolean>;
   /** Rate-limit retry budget exhausted — the host writes a "switch model" notice into
    *  the job's session (2026-10-19). Mirrors the field of the same name on
    *  CronJobService's own deps; this layer is a plain passthrough, so a new hook must
@@ -49,11 +34,38 @@ export interface CronJobServiceDeps {
     jobId: string;
     attempts: number;
   }) => void;
+  /** [2026-11-16] Auto 兜底介入提示（同上纯透传；见 CronJobServiceDeps 同名字段）。 */
+  onAutoFallbackEngaged?: (info: {
+    jobId: string;
+    errorCount: number;
+  }) => void;
+  /** [2026-11-16] 六连败自动关闭结论（同上纯透传）。 */
+  onAutoFallbackExhausted?: (info: {
+    jobId: string;
+    errorCount: number;
+  }) => void;
+  /** [2026-11-24] Auto 兜底恢复受阻（原模型已不在引擎 allowlist，任务留在
+   *  Auto）→ 往会话补「请重新选模型」提示（同上纯透传；见
+   *  CronJobServiceDeps.onAutoFallbackRestoreBlocked）。 */
+  onAutoFallbackRestoreBlocked?: (info: {
+    jobId: string;
+    originalModel: string;
+  }) => void;
+  /** [2026-11-24] 恢复前预检：模型 ref 是否仍在引擎 agents.defaults.
+   *  modelPolicy.allow 白名单（同上纯透传；见
+   *  CronJobServiceDeps.isModelAllowedByEngine——保守三值语义在那边）。 */
+  isModelAllowedByEngine?: (modelRef: string) => boolean | null;
+  /** [2026-11-25] 发起前预检拦截（runJob 所有来路共用）：任务钉的模型确定已不在
+   *  服务端模型目录（口径：以后端 modellist 为准）→ run 不发给引擎，经本钩子往
+   *  任务会话补「模型已不可用」提示条（同上纯透传；见
+   *  CronJobServiceDeps.onPinnedModelUnavailableRunBlocked）。 */
+  onPinnedModelUnavailableRunBlocked?: (info: {
+    jobId: string;
+    model: string;
+  }) => void;
   /**
-   * [S2b/P-04] 模型切换台账 kv 存储的 SQLite 句柄（透传 CronJobServiceDeps.getLedgerDb）。
-   * 缺席 = 台账恒不可用：换模型留痕丢失（"switch record lost"）、原模型恢复后
-   * 永远不换回（restoreAutoSwitchedModel 无据可依）。2026-11-06 报障现场实测：
-   * 此前装配漏了这一项，构造函数兜成恒 null，两次自动换模型全部无痕。
+   * kv 台账存储的 SQLite 句柄（透传 CronJobServiceDeps.getLedgerDb）。
+   * 2026-11-12 随「自动换模型重试」链路删除后仅剩 dropped-run 台账在用。
    */
   getLedgerDb?: () => import('better-sqlite3').Database | null;
   /**
@@ -68,6 +80,10 @@ export interface CronJobServiceDeps {
     startedAtMs: number;
     finishedAtMs: number;
   }) => string | null;
+  /** [2026-11-16] 空产出补跑已接管的主轮 runId（实现 adapter 同名方法；纯透传）。
+   *  listRuns/listAllRuns 用它把「已完成但零产出」的主轮从历史里滤掉（补跑轮是
+   *  这轮任务的交付行）。缺省 = 不过滤。 */
+  getCronEmptyRunSupersededRunIds?: () => ReadonlySet<string> | null;
   /** [2026-11-09] 重启后丢播报对账钩子：轮询观察到 CronRunInterruptedByRestart
    *  失败时通知宿主对账会话（实现 openclawRuntimeAdapter.reconcileUnsurfaced-
    *  InterruptedCronRun）。与 CronJobServiceDeps 同名字段同语义；纯透传。 */
@@ -98,13 +114,17 @@ export function getCronJobService(): CronJobService {
       ensureGatewayReady: () => adapter.ensureReady(),
       appDataName: APP_NAME,
       getLedgerDb: deps.getLedgerDb,
-      onModelUnavailableFailure: deps.onModelUnavailableFailure,
-      onRunPreflightModelCheck: deps.onRunPreflightModelCheck,
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
       onRunTimeoutFailure: deps.onRunTimeoutFailure,
       onTimeoutRetriesExhausted: deps.onTimeoutRetriesExhausted,
+      onAutoFallbackEngaged: deps.onAutoFallbackEngaged,
+      onAutoFallbackExhausted: deps.onAutoFallbackExhausted,
+      onAutoFallbackRestoreBlocked: deps.onAutoFallbackRestoreBlocked,
+      isModelAllowedByEngine: deps.isModelAllowedByEngine,
+      onPinnedModelUnavailableRunBlocked: deps.onPinnedModelUnavailableRunBlocked,
       taskSnapshot: deps.taskSnapshot,
       getSessionModelForRun: deps.getSessionModelForRun,
+      getCronEmptyRunSupersededRunIds: deps.getCronEmptyRunSupersededRunIds,
       onInterruptedRunUnsurfaced: deps.onInterruptedRunUnsurfaced,
     });
   }

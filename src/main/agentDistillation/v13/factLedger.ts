@@ -140,8 +140,8 @@ export function factReviewCatalog(candidate: ExtractionV13, facts: GroundedFact[
   const nearest = new Set([...ranked].sort((left, right) => right.score - left.score).slice(0, 12).filter(entry => entry.score > 0).map(entry => entry.field.path));
   const selected = ranked.filter(entry => expanded || entry.cited || nearest.has(entry.field.path) || !entry.field.path.startsWith('skills['));
   const paths = new Map<string, string>();
-  const clauses = selected.map(({ field }) => {
-    const id = `field_${digest([field.bucket, field.path, field.value]).slice(0, 16)}`;
+  const clauses = selected.map(({ field }, index) => {
+    const id = `field_${index + 1}`;
     paths.set(id, field.path);
     return { _coverageField: id, location: field.path, ...field.value };
   });

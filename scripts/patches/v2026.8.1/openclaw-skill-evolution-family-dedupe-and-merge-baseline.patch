@@ -1,0 +1,97 @@
+diff --git a/src/gateway/server-methods/skills.ts b/src/gateway/server-methods/skills.ts
+index ce46e8fd8..65e342ecc 100644
+--- a/src/gateway/server-methods/skills.ts
++++ b/src/gateway/server-methods/skills.ts
+@@ -82,6 +82,7 @@ import {
+   reviseSkillProposal,
+ } from "../../skills/workshop/service.js";
+ import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
++import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
+ import type { SkillProposalReadResult, SkillProposalRecord } from "../../skills/workshop/types.js";
+ import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
+ import { skillsUploadHandlers } from "./skills-upload.js";
+@@ -736,9 +737,41 @@ export const skillsHandlers: GatewayRequestHandlers = {
+         if (outcome.status === "error") {
+           return { status: "error" as const, error: outcome.error };
+         }
+-        // 融合 run 成功 → 先把融合结果写回磁盘（这一步在网关做，客户端拿到
+-        // mergedContent 后走原 upgrade 路径时，磁盘已经是融合版基线），再 revise
+-        // pending 提案到新基线（失败不影响主结果，market-merge 内部已降级 warn）。
++        // 1118（算法口径答复 Q1）：融合结果作为**基线**落盘——走标准提案链路
++        // （proposeUpdateSkill → applySkillProposal），而不是直接写文件：
++        //  - apply 内部自动追加回退链 seq 记录（previousContent = 融合前磁盘内容，
++        //    即算法说的「市场原始版本快照」最底线可回退）；
++        //  - applied 右移计数窗口 ⇒ 后续进化从融合基线起重新数（「把这个作为
++        //    基线」的语义）；
++        //  - 状态机/事件/安全扫描全套复用，客户端随后走原 upgrade 路径装的
++        //    也是同一份融合内容（prepare 前磁盘已是融合版，提案 target 哈希一致）。
++        // 注意顺序：先 propose+apply（写盘），再 revise pending 提案——revise 的
++        // 基线是「融合后磁盘」，先写盘才对得上。
++        // expectedCurrentContentHash 绑定的是 propose 时磁盘现状（= localContent，
++        // 融合前内容），防「融合 run 期间磁盘被别的路径改了」的竞态。
++        const baselineProposal = await proposeUpdateSkill({
++          agentId: resolved.agentId,
++          workspaceDir: resolved.workspaceDir,
++          skillName: parsedParams.skillKey,
++          content: outcome.mergedContent,
++          description: "marketplace-merge: 市场版本与本地改进的融合基线",
++          createdBy: "skill-workshop",
++          ...(localContent
++            ? { expectedCurrentContentHash: hashSkillProposalContent(localContent) }
++            : {}),
++          config: resolved.cfg,
++        });
++        await applySkillProposal({
++          agentId: resolved.agentId,
++          workspaceDir: resolved.workspaceDir,
++          config: resolved.cfg,
++          proposalId: baselineProposal.record.id,
++          expectedRevisionHash: baselineProposal.revisionHash,
++          eventActor: { type: "gateway" },
++          reason: "marketplace merge baseline",
++        });
++        // 融合基线已落盘 → revise pending 提案到新基线（失败不影响主结果，
++        // market-merge 内部已降级 warn）。
+         const revisedProposalId = await revisePendingProposalAfterMerge({
+           agentId: resolved.agentId,
+           workspaceDir: resolved.workspaceDir,
+diff --git a/src/skills/workshop/curator.ts b/src/skills/workshop/curator.ts
+index cc5f8338b..6d5f2a5e4 100644
+--- a/src/skills/workshop/curator.ts
++++ b/src/skills/workshop/curator.ts
+@@ -384,8 +384,9 @@ function readLastAppliedAtMs(
+  * 2026-11-17 技能自进化 S2（算法 §4.1 计数 SQL）：某个技能在窗口内的 **confirmed 会话数**。
+  *
+  * 口径：
+- * - `COUNT(DISTINCT session_id) WHERE applied_status = 'confirmed'` —— 会话去重，
+- *   同一会话内主/子多次应用只算 1 次（算法 §3.1）；
++ * - `COUNT(DISTINCT COALESCE(root_session_id, session_id)) WHERE confirmed` ——
++ *   **族**去重（1118 算法口径答复）：同一逻辑对话（主 agent + 其子 agent）只算
++ *   1 次；root 缺失的行回退自身 session_id（主会话/老行/cron 孤儿各自成族）；
+  * - 窗口 = `last_applied_at` 之后（算法 §4.1 原文 `last_used_at_ms > COALESCE(last_applied_at, 0)`）；
+  * - `last_applied_at` 取该技能最近一次 applied 提案的 `applied_at`（算法 B1）。
+  *
+@@ -404,9 +405,22 @@ export function readSkillConfirmedSessionCount(
+     return 0;
+   }
+   const lastAppliedAtMs = readLastAppliedAtMs(database, kysely, skillFile);
++  // 1118（算法口径答复）：按**族**去重——同一逻辑对话（主 agent + 它 spawn 的
++  // 子 agent）只计 1 次。族键 = root_session_id（S1 判定时沿 spawnedBy 上溯写入；
++  // 拿不到 lineage 的行该列为 NULL）回退 session_id（自己就是根或老行）。
++  // COALESCE 在 SQLite 里对 NULL 取后者，NULL 行自然落回自身 id ——
++  // 「主会话（无 lineage → root 列 NULL）+ 子会话（root = 主）」折叠成 1 个键。
++  // cron 孤儿 run：每轮一个新 runKey、无 lineage → 各自成族（不同对话），
++  // 仍各计 1 次 —— 与「按对话去重」语义一致（每轮就是独立一次对话）。
+   const windowed = kysely
+     .selectFrom("skill_usage_sessions")
+-    .select((eb) => eb.fn<number>("count", [eb.fn("distinct", ["session_id"])]).as("session_count"))
++    .select((eb) =>
++      eb.fn<number>("count", [
++        eb.fn("distinct", [
++          eb.fn("coalesce", ["root_session_id", "session_id"]),
++        ]),
++      ]).as("session_count"),
++    )
+     .where("skill_file", "=", skillFile)
+     .where("applied_status", "=", "confirmed");
+   const scoped =

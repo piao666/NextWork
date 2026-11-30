@@ -38,11 +38,14 @@ export const APP_QUIT_CANCEL_BUTTON_INDEX = 1;
 
 export class AppQuitConfirmationGate {
   private bypassArmed = false;
+  /** Reason of the armed bypass, for attribution in the cleanup trigger. */
+  private bypassReason: string | null = null;
   private promptOpen = false;
 
   /** Let the next quit request through without a prompt. */
-  armBypass(): void {
+  armBypass(reason?: string): void {
     this.bypassArmed = true;
+    this.bypassReason = reason ?? null;
   }
 
   /**
@@ -68,6 +71,18 @@ export class AppQuitConfirmationGate {
   }
 
   /**
+   * Consume the armed bypass's reason if present. Call immediately after
+   * resolveQuitRequest() returned Bypass so the quit path can attribute the
+   * cleanup trigger to the programmatic caller (e.g. an update install)
+   * instead of the generic "before-quit:bypass".
+   */
+  takeArmedBypassReason(): string | null {
+    const reason = this.bypassReason;
+    this.bypassReason = null;
+    return reason;
+  }
+
+  /**
    * Close the prompt with the user's answer and report the outcome.
    * `proceed` 为 true 的来源必须可区分（归因口径，2026-11-11 W1-1 复核修正）：
    *   - `user-confirmed`：用户在弹窗点了退出；
@@ -82,6 +97,7 @@ export class AppQuitConfirmationGate {
     this.promptOpen = false;
     const bypassArmed = this.bypassArmed;
     this.bypassArmed = false;
+    this.bypassReason = null;
     if (userConfirmed) {
       return { proceed: true, source: 'user-confirmed' };
     }
@@ -153,10 +169,12 @@ export async function showAppQuitConfirmation(): Promise<boolean> {
 /**
  * Quit on behalf of a flow that already carries the user's intent (update
  * install, relaunch). `app.quit()` emits `before-quit` synchronously, which
- * consumes the bypass right away.
+ * consumes the bypass right away. The reason travels with the gate so the
+ * cleanup trigger can be attributed to this caller (see
+ * takeArmedBypassReason).
  */
 export function quitAppWithoutConfirmation(reason: string): void {
   console.log(`[AppQuit] quitting without confirmation (${reason})`);
-  appQuitConfirmationGate.armBypass();
+  appQuitConfirmationGate.armBypass(reason);
   app.quit();
 }

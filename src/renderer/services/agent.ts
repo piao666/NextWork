@@ -20,6 +20,7 @@ import {
   clearCurrentSession,
   clearDraftAttachments,
   clearDraftSelectedTextSnippets,
+  setDraftHomeWorkingDirectory,
   setDraftKitIds,
   setDraftPrompt,
   setDraftSkillIds,
@@ -188,18 +189,20 @@ class AgentService {
 
     this.isRepairingMarketAvatars = true;
     try {
-      const { employeesService } = await import('./employees');
-      const cascadeNodes = await employeesService.fetchEmployeeCascade();
-      const employeesById = new Map(
-        employeesService.flattenCascadeEmployees(cascadeNodes).map(employee => [employee.id, employee]),
-      );
+      const { employeeMarketService } = await import('./employeeMarket');
+      const accountGeneration = store.getState().auth.accountGeneration;
 
       let repairedCount = 0;
       for (const agent of agentsToRepair) {
         const employeeId = getMarketEmployeeId(agent.presetId);
         if (employeeId === null) continue;
 
-        const avatar = employeesById.get(employeeId)?.avatar?.trim();
+        const employee = await employeeMarketService.fetchDetail(employeeId).catch(error => {
+          console.warn('[AgentService] Avatar detail unavailable:', employeeId, error);
+          return null;
+        });
+        if (store.getState().auth.accountGeneration !== accountGeneration) return;
+        const avatar = employee?.avatar?.trim();
         if (!avatar) continue;
 
         const updated = await window.electron?.agents?.update(agent.id, { icon: avatar });
@@ -235,13 +238,10 @@ class AgentService {
 
     this.refreshingMarketAvatarAgentIds.add(agentId);
     try {
-      const { employeesService } = await import('./employees');
-      const cascadeNodes = await employeesService.fetchEmployeeCascade();
-      const avatar = employeesService
-        .flattenCascadeEmployees(cascadeNodes)
-        .find(employee => employee.id === employeeId)
-        ?.avatar
-        ?.trim();
+      const { employeeMarketService } = await import('./employeeMarket');
+      const accountGeneration = store.getState().auth.accountGeneration;
+      const avatar = (await employeeMarketService.fetchDetail(employeeId, true)).avatar?.trim();
+      if (store.getState().auth.accountGeneration !== accountGeneration) return false;
       if (!avatar) return false;
 
       const updated = await window.electron?.agents?.update(agentId, { icon: avatar });
@@ -442,6 +442,12 @@ class AgentService {
     store.dispatch(clearDraftSelectedTextSnippets('__home__'));
     store.dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
     store.dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
+    // 首页手选的工作目录跟其它首页草稿同一口径：换员工就清掉，不带给下一个员工。
+    // ⚠️ 只在员工真的换了时清：handleNewChat 也会走这里调 switchAgent(main)，
+    // 用户刚在首页选好目录就点「新建对话」时，不能把他选的目录清掉。
+    if (previousAgentId !== agentId) {
+      store.dispatch(setDraftHomeWorkingDirectory({ agentId: previousAgentId, workingDirectory: '' }));
+    }
 
     store.dispatch(setCurrentAgentId(agentId));
     // 「新建对话」上下文的模型模式记录（HOME_CONTEXT_KEY）跟着上下文一起换：

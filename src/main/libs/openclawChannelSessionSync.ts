@@ -16,7 +16,7 @@ import { parseImConversationId, PlatformRegistry } from '../../shared/platform';
 import type { CoworkSession, CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
-import type { Platform } from '../im/types';
+import type { IMSessionMapping, Platform } from '../im/types';
 import {
   extractCronAnnounceImTarget,
   extractCronJobName,
@@ -136,6 +136,32 @@ function isChannelNameAsPeerId(platform: Platform, conversationId: string): bool
     .some((name) => name.trim().toLowerCase() === normalized);
 }
 
+/**
+ * 引擎给「投递配置没带 accountId」拼出来的占位账号段。
+ *
+ * 定时任务的 delivery 是可以不带 accountId 的（微信单实例表单保存形态），引擎
+ * 造投递镜像路由键时走 `buildAgentPeerSessionKey` → `normalizeAccountId(undefined)`
+ * → `DEFAULT_ACCOUNT_ID`（`"default"`，openclaw/src/routing/account-id.ts），于是
+ * gateway 里出现 `agent:<agent>:openclaw-weixin:default:direct:<peer>`。
+ * 微信的真实 bot 账号 id 一律是 `<hash>-im-bot`（`resolveWeixinAccount` 对空
+ * accountId 直接抛错），不存在叫 default 的微信账号，所以这条键不对应任何真实
+ * 会话——放行就会在左侧凭空多一条「[微信] 私聊」，而且之后每轮定时任务都往里写
+ * （2026-11-17 现场：同一个人会话 1→2→3，任务结果全落第 3 条）。
+ *
+ * 判据只收窄到微信：`default` 在 dingtalk-connector 等插件里可能是真实的单实例
+ * 账号段，不能一概当占位符。
+ */
+const ENGINE_PLACEHOLDER_ACCOUNT_ID = 'default';
+
+function isEnginePlaceholderAccountConversation(
+  platform: Platform,
+  conversationId: string,
+): boolean {
+  if (platform !== 'weixin') return false;
+  const { accountId } = parseImConversationId(conversationId);
+  return (accountId ?? '').trim().toLowerCase() === ENGINE_PLACEHOLDER_ACCOUNT_ID;
+}
+
 /** parseChannelSessionKey 的统一出口：畸形 key 与解析失败一样返回 null。 */
 function channelSessionKeyResult(
   platform: Platform,
@@ -144,6 +170,50 @@ function channelSessionKeyResult(
   if (!conversationId) return null;
   if (isChannelNameAsPeerId(platform, conversationId)) return null;
   return { platform, conversationId };
+}
+
+/**
+ * 引擎心跳唤醒会话判定（2026-11-19 微信 26ec8f9e 现场新增）。
+ *
+ * 引擎的 wake 触发会在**渠道会话键尾部**拼 `:heartbeat` 隔离兄弟
+ * （openclaw/src/infra/heartbeat-runner-session.ts：`isolatedSessionKey =
+ * ${sessionKey}:heartbeat`），让内部轮询（exec 异步完成事件的自检）不污染
+ * 用户会话。引擎自己把这族键当合成会话处理（config/sessions/store-maintenance.ts
+ * 的 isSyntheticSessionMaintenanceKey：rest === "heartbeat" / endsWith(":heartbeat")）。
+ *
+ * 客户端此前不认识这个后缀：parseChannelSessionKey 把整个尾串并进
+ * conversationId（`...@im.wechat:heartbeat`），映射查不到 → resolveOrCreateSession
+ * 建了一条用户可见的「[微信] 私聊」，心跳轮 final 无正文（模型回 NO_REPLY 被
+ * 引擎剥掉，正常）→ failPureEmptyResponse 落「未收到有效回复」假错误卡 →
+ * 会话 status=error 左侧挂红叉。用户判词「没干嘛却多了个微信报错」。
+ *
+ * 判据：剥掉尾部 `/(:heartbeat)+$/` 后能解析成渠道键 = 心跳派生键。真实渠道
+ * conversationId（@im.wechat / ou_ / 数字）不可能以 `:heartbeat` 结尾，与引擎
+ * store-maintenance 的 endsWith 口径同款。剥不掉、或剥完不是渠道键的（含引擎
+ * types.ts 警告的「用户配置键本身以 :heartbeat 结尾」）一律不是。
+ */
+export function isHeartbeatWakeChannelKey(sessionKey: string): boolean {
+  const key = sessionKey.trim();
+  if (!key) return false;
+  const stripped = key.replace(/(:heartbeat)+$/, '');
+  if (stripped === key || !stripped) return false;
+  return parseChannelSessionKey(stripped) !== null;
+}
+
+/**
+ * 同口径的 mapping 侧判定：im_conversation_id 是 sessionKey 剥掉
+ * `agent:{agentId}:{platform}:` 前缀后的尾串（如
+ * `108e2f3d7b4b-im-bot:direct:o9cq…@im.wechat:heartbeat`），剥掉
+ * `(:heartbeat)+$` 后只要还剩东西（账号:类型:peer 三段式）就算心跳假会话。
+ * 真实 conversationId 不以 `:heartbeat` 结尾（见上）。
+ */
+function isHeartbeatWakeSessionMappingId(imConversationId: string): boolean {
+  const id = imConversationId.trim();
+  if (!id) return false;
+  const stripped = id.replace(/(:heartbeat)+$/, '');
+  // 剩余须仍是多段结构（accountId:peerKind:peerId），单段尾串不算 ——
+  // 宁可漏删一条可疑映射（下次事件还会走会话闸），不可误删真实会话。
+  return stripped !== id && stripped.includes(':');
 }
 
 /** Parse a channel sessionKey into platform + conversationId.
@@ -418,6 +488,13 @@ export interface ChannelSessionSyncDeps {
   getDefaultCwd: (agentId?: string) => string;
   /** Optional synchronous lookup: jobId → human-readable name (for cron session titles). */
   resolveJobName?: (jobId: string) => string | null;
+  /**
+   * 微信账号是否还在引擎的账号索引里（`openclaw-weixin/accounts.json`）。
+   * 重新扫码换绑后插件会按同一 userId 删掉旧 bot 账号，旧账号名下的会话
+   * 永远收不到消息；此时新账号与同一 peer 的会话应当接管那条旧会话，而不是
+   * 再建一条。返回 null = 判不了（未登录/目录结构变了），一律不动。
+   */
+  isWeixinAccountLive?: (accountId: string) => boolean | null;
   /** Optional synchronous lookup: jobId → delivery routing (to suppress local
    *  cron sessions for jobs that announce into an IM conversation). */
   resolveJobDelivery?: (jobId: string) => ScheduledTaskJobDelivery | null;
@@ -439,6 +516,7 @@ export class OpenClawChannelSessionSync {
   private readonly imStore: IMStore;
   private readonly getDefaultCwd: (agentId?: string) => string;
   private readonly resolveJobName: ((jobId: string) => string | null) | null;
+  private readonly isWeixinAccountLive: ((accountId: string) => boolean | null) | null;
   private readonly resolveJobDelivery: ((jobId: string) => ScheduledTaskJobDelivery | null) | null;
   private readonly notifySessionsRemoved: ((sessionIds: string[]) => void) | null;
 
@@ -460,25 +538,61 @@ export class OpenClawChannelSessionSync {
     this.imStore = deps.imStore;
     this.getDefaultCwd = deps.getDefaultCwd;
     this.resolveJobName = deps.resolveJobName ?? null;
+    this.isWeixinAccountLive = deps.isWeixinAccountLive ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
     this.notifySessionsRemoved = deps.notifySessionsRemoved ?? null;
+    this.removeLegacyHeartbeatSessions();
   }
 
-  private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
-    const resolvedCwd = this.getDefaultCwd(agentId).trim();
-    if (!resolvedCwd || session.cwd === resolvedCwd) {
-      return;
-    }
+  /**
+   * 清理修复上线**之前**已经落库的心跳假会话（2026-11-19 微信 26ec8f9e 现场形态：
+   * im_conversation_id 以 `:heartbeat` 结尾、会话 status=error、左侧挂红叉）。
+   *
+   * 判据与 isHeartbeatWakeChannelKey 同口径（mapping 的 conversationId 是
+   * sessionKey 剥掉 `agent:{agentId}:{platform}:` 前缀后的尾串，剥掉
+   * `(:heartbeat)+$` 后剩下的应是对话 ID 本身）。删除必须**双腿**：
+   * coworkStore.deleteSession 不清 im_session_mappings（2026-11-09 定案，
+   * deleteSessionRows 只删 cowork_* 三张表），mapping 得走
+   * deleteSessionMappingByCoworkSessionId，最后 notifySessionsRemoved 广播
+   * —— 否则侧边栏死条目一直挂着（18:59 删的 19:12 还能看见的前科）。
+   *
+   * 测试替身的 imStore/coworkStore 可能缺这些方法（可选链跳过），幂等：
+   * 没有脏数据时是 no-op。
+   */
+  private removeLegacyHeartbeatSessions(): void {
+    try {
+      const listMappings = (this.imStore as {
+        listSessionMappings?: (platform?: Platform) => IMSessionMapping[];
+      }).listSessionMappings;
+      if (typeof listMappings !== 'function') return;
+      const mappings: IMSessionMapping[] = listMappings.call(this.imStore);
+      const stale = mappings.filter((mapping) => isHeartbeatWakeSessionMappingId(mapping.imConversationId));
+      if (stale.length === 0) return;
 
-    const updateSession = (this.coworkStore as { updateSession?: CoworkStore['updateSession'] }).updateSession;
-    if (!updateSession) {
-      return;
+      const deleteSession = (this.coworkStore as { deleteSession?: (id: string) => unknown }).deleteSession;
+      const deleteMappingByCowork = (this.imStore as {
+        deleteSessionMappingByCoworkSessionId?: (id: string) => void;
+      }).deleteSessionMappingByCoworkSessionId;
+      const removedIds: string[] = [];
+      for (const mapping of stale) {
+        if (typeof deleteSession === 'function') {
+          deleteSession.call(this.coworkStore, mapping.coworkSessionId);
+        }
+        if (typeof deleteMappingByCowork === 'function') {
+          deleteMappingByCowork.call(this.imStore, mapping.coworkSessionId);
+        }
+        removedIds.push(mapping.coworkSessionId);
+        this.syncedSessionKeys.delete(mapping.openClawSessionKey ?? '');
+      }
+      console.log(
+        '[ChannelSessionSync] removed legacy heartbeat wake sessions:',
+        removedIds.length,
+        'sessions',
+      );
+      this.notifySessionsRemoved?.(removedIds);
+    } catch (error) {
+      console.warn('[ChannelSessionSync] failed to clean up legacy heartbeat sessions:', error);
     }
-
-    updateSession.call(this.coworkStore, session.id, { cwd: resolvedCwd }, { touchUpdatedAt: false });
-    console.debug(
-      `[ChannelSessionSync] corrected local session ${session.id} cwd for agent ${agentId} to ${resolvedCwd}`,
-    );
   }
 
   private resolveAgentIdForSessionKey(sessionKey: string, platform: Platform): string {
@@ -563,6 +677,15 @@ export class OpenClawChannelSessionSync {
       return null;
     }
 
+    // 1b. 引擎心跳唤醒的隔离兄弟键（渠道键 + `:heartbeat` 尾串）不建会话：
+    // 内部轮询轮（模型被要求回 NO_REPLY）不该出现在用户的会话列表里。
+    // 2026-11-19 微信 26ec8f9e 现场就是这条路建出的假「[微信] 私聊」+ 假错误卡。
+    if (isHeartbeatWakeChannelKey(sessionKey)) {
+      console.log('[ChannelSessionSync] skipped: engine heartbeat wake session:', sessionKey);
+      this.rejectedKeys.add(sessionKey);
+      return null;
+    }
+
     // 2. Check in-memory cache
     const cached = this.syncedSessionKeys.get(sessionKey);
     if (cached) {
@@ -587,6 +710,32 @@ export class OpenClawChannelSessionSync {
       'conversationId=',
       parsed.conversationId,
     );
+
+    // 引擎占位账号（`default`）的投递镜像键不对应任何真实微信账号：按 peer 归并
+    // 到已有会话，绝不新建一条（见 isEnginePlaceholderAccountConversation）。
+    const placeholderPeer = this.resolveEnginePlaceholderPeer(parsed);
+    if (placeholderPeer !== null) {
+      const reused = this.resolveConversationByDeliveryTarget(
+        PlatformRegistry.channelOf(parsed.platform),
+        placeholderPeer,
+      );
+      if (reused) {
+        this.syncedSessionKeys.set(sessionKey, reused.sessionId);
+        console.log(
+          '[ChannelSessionSync] mapped engine placeholder-account session onto existing conversation:',
+          sessionKey,
+          '→',
+          reused.sessionId,
+        );
+        return reused.sessionId;
+      }
+      console.log(
+        '[ChannelSessionSync] skipped engine placeholder-account session without a real conversation:',
+        sessionKey,
+      );
+      this.rejectedKeys.add(sessionKey);
+      return null;
+    }
 
     const agentId = this.resolveAgentIdForSessionKey(sessionKey, parsed.platform);
 
@@ -643,7 +792,9 @@ export class OpenClawChannelSessionSync {
           this.agentChangedSessionIds.add(newSession.id);
           return newSession.id;
         }
-        this.updateLocalSessionCwdIfNeeded(session, currentAgentId);
+        // [2026-11-20] 不再把已有 IM 会话的 cwd 纠正成当前 agent 默认目录（单向泵拆除，
+        // 用户拍板方案 A）：已有会话目录自己维护，丢了由恢复弹窗/主进程静默回退兜底；
+        // agent 默认目录只作为新建会话的初值（createChannelSession 一带）。
         console.log(
           '[ChannelSessionSync] existing cowork session found, reusing:',
           existingMapping.coworkSessionId,
@@ -674,6 +825,19 @@ export class OpenClawChannelSessionSync {
         parsed.platform,
         existingMapping.agentId,
       );
+    }
+
+    // 4b. 微信换绑接管：重扫码后旧 bot 账号被插件按同一 userId 删掉，旧账号名下
+    // 的会话再也收不到消息。此时新账号与同一 peer 的会话应当继续用那条会话，
+    // 而不是在左侧再冒一条「旧对话不再继续」（2026-11-17 现场：会话 1→2→3）。
+    // 只接管「确认已失效」的账号名下的会话；旧账号还活着（多 bot 各聊各的）不动。
+    const reboundSessionId = this.rebindDeadWeixinAccountConversation(
+      parsed,
+      agentId,
+      sessionKey,
+    );
+    if (reboundSessionId) {
+      return reboundSessionId;
     }
 
     // 5. Create new Cowork session
@@ -724,6 +888,21 @@ export class OpenClawChannelSessionSync {
       return null;
     }
 
+    // 引擎占位账号的投递镜像键：只允许归并到 peer 的已有会话，查不到就跳过
+    //（见 isEnginePlaceholderAccountConversation）。
+    const placeholderPeer = this.resolveEnginePlaceholderPeer(parsed);
+    if (placeholderPeer !== null) {
+      const reused = this.resolveConversationByDeliveryTarget(
+        PlatformRegistry.channelOf(parsed.platform),
+        placeholderPeer,
+      );
+      if (reused) {
+        this.syncedSessionKeys.set(sessionKey, reused.sessionId);
+        return reused.sessionId;
+      }
+      return null;
+    }
+
     const agentId = this.resolveAgentIdForSessionKey(sessionKey, parsed.platform);
 
     // Check persistent mapping
@@ -735,9 +914,8 @@ export class OpenClawChannelSessionSync {
       }
     }
     if (existingMapping) {
-      const session = this.coworkStore.getSession(existingMapping.coworkSessionId);
-      if (session) {
-        this.updateLocalSessionCwdIfNeeded(session, existingMapping.agentId);
+      // [2026-11-20] 单向泵拆除：复用已有会话时不再把 cwd 纠正成 agent 默认目录。
+      if (this.coworkStore.getSession(existingMapping.coworkSessionId)) {
         this.syncedSessionKeys.set(sessionKey, existingMapping.coworkSessionId);
         if (
           existingMapping.imConversationId === parsed.conversationId &&
@@ -760,6 +938,80 @@ export class OpenClawChannelSessionSync {
       );
     }
 
+    return null;
+  }
+
+  /**
+   * 解析出引擎占位账号会话键（`...:<channel>:default:direct:<peer>`）对应的
+   * peerId；不是占位键返回 null。
+   *
+   * 见 isEnginePlaceholderAccountConversation 的现场说明。
+   */
+  private resolveEnginePlaceholderPeer(
+    parsed: { platform: Platform; conversationId: string },
+  ): string | null {
+    if (!isEnginePlaceholderAccountConversation(parsed.platform, parsed.conversationId)) {
+      return null;
+    }
+    const { peerId } = parseImConversationId(parsed.conversationId);
+    return peerId.trim() || null;
+  }
+
+  /**
+   * 微信换绑后接管旧账号名下的会话。
+   *
+   * 重新扫码登录时插件 `clearStaleAccountsForUserId` 会按同一 userId 删掉旧
+   * bot 账号（插件正常行为，防同一用户多账号），但 `im_session_mappings` 里那条
+   * 旧账号的映射还指向用户正在看的会话。新账号首条入站消息的会话 id
+   * （`<新accountId>:direct:<peer>`）查不到映射 —— 不接管就会在左侧再建一条
+   * 「[微信] 私聊」，用户看到的正是「旧的没继续对话」（2026-11-17 现场：
+   * 会话 1→2→3，任务结果也落进新壳）。
+   *
+   * 判据刻意收窄：platform=weixin、direct、peer 相同、旧账号**确认已失效**
+   * （`isWeixinAccountLive` 返回 false）、旧会话仍然存在。多个失效映射时取最近
+   * 活跃的一条；任一条件判不了就返回 null，走原来的新建逻辑。
+   */
+  private rebindDeadWeixinAccountConversation(
+    parsed: { platform: Platform; conversationId: string },
+    agentId: string,
+    sessionKey: string,
+  ): string | null {
+    if (parsed.platform !== 'weixin' || !this.isWeixinAccountLive) return null;
+    const current = parseImConversationId(parsed.conversationId);
+    const currentAccountId = current.accountId?.trim();
+    const peer = current.peerId.trim().toLowerCase();
+    if (!currentAccountId || !peer || current.peerKind !== 'direct') return null;
+
+    for (const mapping of this.imStore.listSessionMappings(parsed.platform)) {
+      const mapped = parseImConversationId(mapping.imConversationId);
+      if (mapped.peerKind !== 'direct') continue;
+      if (mapped.peerId.trim().toLowerCase() !== peer) continue;
+      const mappedAccountId = mapped.accountId?.trim();
+      if (!mappedAccountId || mappedAccountId === currentAccountId) continue;
+      if (this.isWeixinAccountLive(mappedAccountId) !== false) continue;
+      if (!this.coworkStore.getSession(mapping.coworkSessionId)) continue;
+      this.imStore.createSessionMapping(
+        parsed.conversationId,
+        parsed.platform,
+        mapping.coworkSessionId,
+        agentId,
+        sessionKey,
+      );
+      this.imStore.updateSessionLastActive(
+        mapping.imConversationId,
+        parsed.platform,
+        mapping.agentId,
+      );
+      this.syncedSessionKeys.set(sessionKey, mapping.coworkSessionId);
+      console.log(
+        '[ChannelSessionSync] rebound weixin conversation after account re-login:',
+        parsed.conversationId,
+        '→',
+        mapping.coworkSessionId,
+        `(dead account ${mappedAccountId})`,
+      );
+      return mapping.coworkSessionId;
+    }
     return null;
   }
 
@@ -794,6 +1046,10 @@ export class OpenClawChannelSessionSync {
     for (const mapping of this.imStore.listSessionMappings(platform)) {
       const parsed = parseImConversationId(mapping.imConversationId);
       if (parsed.peerId.trim().toLowerCase() !== peer) continue;
+      // 引擎占位账号（`default`）下的映射是投递镜像造出来的假会话，不能拿来当
+      // 真实会话复用 —— 否则后续投递会继续被它接走（见
+      // isEnginePlaceholderAccountConversation）。
+      if (isEnginePlaceholderAccountConversation(platform, mapping.imConversationId)) continue;
       if (accountId && parsed.accountId && parsed.accountId !== accountId) continue;
       const sessionKey = mapping.openClawSessionKey?.trim();
       if (!sessionKey) continue;
@@ -1078,14 +1334,23 @@ export class OpenClawChannelSessionSync {
       // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
       // 所以这里不摘，这条路径就永远有这个漏。
       //
-      // 摘绑定，并回收历史上已经建出来的旧 "[定时]" 会话 —— 缓存冷时先建、
+      // 摘绑定，并回收这个 job 名下**多余的**旧 "[定时]" 会话 —— 缓存冷时先建、
       // 之后确认是 IM 播报的那些，就靠这里收尾。见 reclaimLocalCronSessions。
+      //
+      // ⚠️ 2026-11-12 起回收必须带 keep：任务在「不通知」时期攒下的正主会话**保留
+      // 休眠**，不再跟着删。删了的话，用户把通知从微信/钉钉切回「不通知」（每切换
+      // 一次都会走一遍这里），下一轮 run 的持久会话查询（resolveOrCreateCronSession
+      // 复用路径）查不到，只能新建 —— 左侧对话列表每切一次渠道就多一条记录，旧的那
+      // 条在 DB 里已死、点开 not found（1.1.1 灰度包实机：生活妙招分享来回切，旧壳
+      // 全部点不开）。休眠期间事件照旧只归 IM 会话（本分支的返回值不变），切回
+      // 「不通知」后复用路径把这条会话接回来继续写 —— 一个 job 始终只有一条对话。
+      const announceAgentId = cronKey.agentId || DEFAULT_MANAGED_AGENT_ID;
+      const newestLocalSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(cronKey.scheduledTaskId, announceAgentId)
+        : null;
       this.syncedSessionKeys.delete(cronKey.cacheKey);
       this.syncedSessionKeys.delete(sessionKey);
-      this.reclaimLocalCronSessions(
-        cronKey.scheduledTaskId,
-        cronKey.agentId || DEFAULT_MANAGED_AGENT_ID,
-      );
+      this.reclaimLocalCronSessions(cronKey.scheduledTaskId, announceAgentId, newestLocalSessionId ?? undefined);
       return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
 
@@ -1108,7 +1373,7 @@ export class OpenClawChannelSessionSync {
     if (persistedSessionId) {
       const persistedSession = this.coworkStore.getSession(persistedSessionId, 0);
       if (persistedSession) {
-        this.updateLocalSessionCwdIfNeeded(persistedSession, agentId);
+        // [2026-11-20] 单向泵拆除：复用持久化 cron 会话时不再纠正 cwd。
         this.syncedSessionKeys.set(cronKey.cacheKey, persistedSessionId);
         // 同一个任务名下留下过多条本地会话时，只有最近这条会被复用，其余的是死壳
         // —— getSessionIdByScheduledTaskId 的 ORDER BY created_at DESC LIMIT 1。
@@ -1296,30 +1561,61 @@ export class OpenClawChannelSessionSync {
    * 注意与 resolveOrCreateCronSession / findExistingCronSessionId 的区别：那两条是
    * **给 run 找落点**（会新建、要服从投递路由），announce 型必须让位给 IM 会话；
    * 本条只**读**已存在的归属，两类都要认。
+   *
+   * 2026-11-12 起顺序投递感知：announce 型 job 的本地 "[定时]" 会话改为**休眠保留**
+   * （不再删除，见 resolveOrCreateCronSession 的 announce 分支），于是第 1 步
+   * （scheduled_task_id）不再天然为空 —— 不加处理的话，错误/打断对账会落进那条
+   * 休眠会话，而用户在 IM 渠道里盯着的 attributed 会话反而拿不到红叉，等于把
+   * 1111 的修复翻回去。announce 型一律 attributed 优先、休眠会话兜底；
+   * 「不通知」型维持 scheduled 优先（此时 attributed 若有也是上一段播报期的
+   * 残留，不该抢正主的归属）。
    */
   findCronSessionIdByJobId(jobId: string): string | null {
     const normalizedJobId = jobId.trim();
     if (!normalizedJobId) return null;
 
-    const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
-      ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
-      : null;
-    if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
-      return persistedSessionId;
-    }
+    const resolveScheduled = (): string | null => {
+      const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+        ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
+        : null;
+      if (persistedSessionId && this.coworkStore.getSession(persistedSessionId, 0)) {
+        return persistedSessionId;
+      }
+      return null;
+    };
 
     // IM 播报型任务：结果落在 attributed 会话里，那条就是用户盯着的行。
-    const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
-      ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
-      : null;
-    if (!attributedSessionId) return null;
-    if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
-    return attributedSessionId;
+    const resolveAttributed = (): string | null => {
+      const attributedSessionId = typeof this.coworkStore.getSessionIdByAttributedTaskId === 'function'
+        ? this.coworkStore.getSessionIdByAttributedTaskId(normalizedJobId)
+        : null;
+      if (!attributedSessionId) return null;
+      if (!this.coworkStore.getSession(attributedSessionId, 0)) return null;
+      return attributedSessionId;
+    };
+
+    if (this.cronJobAnnouncesToIm(normalizedJobId)) {
+      return resolveAttributed() ?? resolveScheduled();
+    }
+    return resolveScheduled() ?? resolveAttributed();
   }
 
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();
+  }
+
+  /**
+   * job 当前是否把结果播报进 IM 会话（只读投递配置，不碰任何绑定）。
+   *
+   * 给 ChannelSessionSync 之外的归属查询用（如 adapter 的
+   * resolveLocalSessionIdForCronJob）：本地 "[定时]" 会话休眠保留后，「这个 job
+   * 的会话在哪」的答案取决于投递形态 —— announce 型看 attributed_task_id，
+   * 不通知型看 scheduled_task_id —— 两个查询口必须同一个判据，否则弹窗和列表
+   * 各指各的。缓存冷时判不出返回 false，调用方回落既有的兜底顺序。
+   */
+  isCronJobAnnouncingToIm(jobId: string): boolean {
+    return this.cronJobAnnouncesToIm(jobId.trim());
   }
 
   /**
