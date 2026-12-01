@@ -583,6 +583,10 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import {
+  OpenClawConfigSyncDeferral,
+  shouldDeferConfigSyncForGatewayStartup,
+} from './libs/openclawConfigSyncDeferral';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -2977,6 +2981,9 @@ const bindOpenClawStatusForwarder = (): void => {
       console.log(`[CoworkStartTiming] engine running at app-uptime +${uptimeMs}ms (phase=${status.phase})`);
     }
     forwardOpenClawStatus(status);
+    // 引擎离开 starting 了（running，或启动失败退回 ready/error）⇒ 把启动窗口里
+    // 欠下的配置同步补上。内部自己判断是否还在启动中，无欠账时是空操作。
+    openClawConfigSyncDeferral.notifyEngineStateChanged();
   });
   openClawStatusForwarderBound = true;
   forwardOpenClawStatus(manager.getStatus());
@@ -3864,6 +3871,15 @@ type SyncOpenClawConfigResult = {
   changed: boolean;
   status?: OpenClawEngineStatus;
   error?: string;
+  /**
+   * 这次调用**没有写盘**：引擎正在启动，同步被延后，等引擎离开 starting 后重放
+   * （2026-12-01，见 `openClawConfigSyncDeferral.ts`）。
+   *
+   * `success` 仍为 true（没出错），但**盘上配置此刻还不是最新的**。调用方如果在
+   * success 之后要推进「已同步」之类的本地锚点（指纹、lastSynced…），必须先看这个
+   * 字段——锚点提前推进会让那次变更在重放前被当成「已同步」而永久跳过。
+   */
+  deferred?: boolean;
 };
 
 type GatewayConfigApplyState = {
@@ -3872,6 +3888,34 @@ type GatewayConfigApplyState = {
   restartRequired: boolean;
   promise: Promise<void>;
 };
+
+/**
+ * 引擎启动窗口内的配置同步欠账（2026-12-01）。为什么需要它、判据为什么是
+ * 「离开 starting」，见 `openclawConfigSyncDeferral.ts` 文件头——那里有现场的
+ * 完整时间线（引擎两次启动到一半被主进程的写盘作废）。
+ *
+ * ⚠️ 重放走**外层** `syncOpenClawConfig`，不走 `_syncOpenClawConfigImpl`：欠账要重新
+ * 过一遍串行队列与屏障，与任何一次正常调用同等对待。
+ *
+ * ⚠️ `onError` **只记日志，不改引擎状态**。别在这里调 `setExternalError`：它会把 phase
+ * 直接置成 error，而重放时引擎多半已经 running —— 一条重放失败（比如 config.set
+ * 超时）就会让一个健康的引擎在界面上报故障。真正写盘失败的错误状态由
+ * `_syncOpenClawConfigImpl` 自己负责（它拿到的是同步当时的真实上下文）。
+ * 失败怎么到这里来的：`syncOpenClawConfig` 自己不抛（返回 success:false），
+ * 所以下面的 `sync` 把 success:false 显式转成异常，让失败至少留一条带 reason 的日志。
+ */
+const openClawConfigSyncDeferral = new OpenClawConfigSyncDeferral<SyncOpenClawConfigOptions>({
+  isBlocked: () => shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase),
+  sync: async (options, reason) => {
+    // syncOpenClawConfig 失败时返回 success:false 而不抛，这里显式转成异常，
+    // 让重放失败至少留一条带 reason 的日志（否则被静默吞掉、事后无从查起）。
+    const result = await syncOpenClawConfig({ ...options, reason });
+    if (!result.success) throw new Error(result.error || 'deferred config sync failed');
+  },
+  onError: (error, reason) => {
+    console.error(`[OpenClawConfigDeferral] deferred config sync failed (reason=${reason}):`, error);
+  },
+});
 
 let openClawConfigApplyQueue: Promise<void> = Promise.resolve();
 let openClawConfigApplyState: GatewayConfigApplyState | null = null;
@@ -4903,6 +4947,21 @@ const ensureMcpBridgeStarted = async (reason: string): Promise<void> => {
 const syncOpenClawConfig = async (
   options: SyncOpenClawConfigOptions = { reason: 'unknown' },
 ): Promise<SyncOpenClawConfigResult> => {
+  // 引擎正在启动时不写 openclaw.json（2026-12-01）：引擎启动途中发现配置变了会
+  // 直接退出重试，把这次启动作废。欠下的同步等引擎离开 starting 后重放。
+  // ⚠️ 必须排在下面 `++openClawConfigApplyGeneration` / `trackConfigSync` **之前**：
+  // 延后的调用不能占用串行队列与屏障，否则「有同步在飞」的状态会一直挂着，
+  // 所有会话发消息都要白等屏障超时（2026-10-09 那次「整个产品变只读」的形态）。
+  // 返回 success:true 对只判断「有没有出错」的调用方是安全的——真正依赖盘上内容的
+  // 逻辑都在 _syncOpenClawConfigImpl 内部，这里根本没进去。但盘上确实还没更新，
+  // 所以带 `deferred:true`：会推进本地锚点的调用方（IM 指纹）据此不推进。
+  if (shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase)) {
+    console.log(
+      `${gwDiagTs()} ──── syncOpenClawConfig DEFERRED reason=${options.reason} (gateway starting; will replay once it leaves the starting phase)`,
+    );
+    openClawConfigSyncDeferral.defer(options.reason, options);
+    return { success: true, changed: false, deferred: true };
+  }
   const generation = ++openClawConfigApplyGeneration;
   const startAfterPrevious = openClawConfigApplyQueue.catch(() => {});
   const restartRequired =
@@ -17133,6 +17192,17 @@ if (sessionAgentId !== 'main') {
       });
       if (!syncResult.success) {
         throw new Error(syncResult.error || 'OpenClaw config sync failed.');
+      }
+      // 引擎启动中 ⇒ 配置还没写盘（2026-12-01）。此时**不能**推进下面两个锚点：
+      // `lastSynced…Fingerprint` 是下一次变更比对的基准，一旦提前推进，这次未落盘的
+      // 变更就从 diff 里消失、被永久当成「已同步」；`imConfigRestartOnNextSettingsSave`
+      // 同理，留着让下次保存补上那次重启。保存本身是成功的（只是晚几秒生效），
+      // 所以照常返回 success。欠下的同步由 `openClawConfigSyncDeferral` 在引擎
+      // 离开 starting 后重放；重放走 syncOpenClawConfig 直路、不回到这里，锚点保持
+      // 不推进——代价只是下次 IM 变更的 diff 多带上这一段，幂等无害。
+      if (syncResult.deferred) {
+        console.log('[IM] config sync deferred while the gateway is starting; fingerprint not advanced yet');
+        return { success: true };
       }
       lastSyncedImOpenClawConfigFingerprint = getCurrentImOpenClawConfigFingerprint();
       imConfigRestartOnNextSettingsSave = false;
