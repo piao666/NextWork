@@ -8035,7 +8035,9 @@ if (!gotTheLock) {
         mainLogSources: getRecentMainLogEntries(),
         gatewayLogSources: manager.getRecentGatewayLogEntries(),
       });
-      return { success: report.success, ...report };
+      // report 自带 success 字段，直接透传。别写成 `{ success: x, ...report }`：
+      // 后展开的 report 会盖掉前面的 success，两边一旦不一致就悄悄出错。
+      return report;
     } catch (error) {
       console.error('[LogExport] workshop scan log export failed:', error);
       return {
