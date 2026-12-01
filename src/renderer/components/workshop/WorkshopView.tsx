@@ -102,6 +102,7 @@ import {
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
+import { copyTextToClipboardDetailed } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
@@ -2045,6 +2046,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * 当天实测：2.3MB 原始日志 → 17KB / 89 行，关键行（扫描耗时、判定落库、开关变更）全在。
    *
    * 提示走 `info` 档 —— 这不是提案动作的结果，不受 10-28「三个动作只有三句死文案」约束。
+   *
+   * 【2026-12-01 修】写剪贴板改走 `copyTextToClipboardDetailed`（services/clipboard.ts，
+   * 主进程剪贴板 → navigator.clipboard → execCommand 三级兜底）。第一版直接用了
+   * `navigator.clipboard.writeText`：它在窗口失焦 / 渲染进程无权限时会抛，一抛就报
+   * 「拷贝失败，请稍后重试」且**把原因吞了** —— 测试机现场就是这样，只剩一句没有线索的
+   * 提示。项目里早就有带原因的三级兜底，当时没去搜，自己写了最不稳的那个。
+   *
+   * 现在失败时：原因进提示（一句能看懂的）+ 落主进程日志（`[WorkshopView] copy-failed`）。
    */
   const [copyingScanLog, setCopyingScanLog] = useState(false);
   const handleCopyScanLog = async () => {
@@ -2057,7 +2066,22 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         return;
       }
       const totalLines = response.hits.reduce((sum, hit) => sum + hit.lines, 0);
-      await navigator.clipboard.writeText(response.text);
+      const outcome = await copyTextToClipboardDetailed(response.text);
+      if (!outcome.ok) {
+        // 三级都失败。原因留给下次排查：渲染层 console 不进 main-*.log，必须走 fromRenderer。
+        console.warn('[workshop:scanLog] copy failed:', outcome.detail);
+        try {
+          window.electron?.log?.fromRenderer?.(
+            'warn',
+            'WorkshopView',
+            `copy-failed bytes=${response.text.length} lines=${totalLines} detail=${outcome.detail}`,
+          );
+        } catch {
+          // 日志通道缺失不该影响主流程
+        }
+        notify('拷贝失败：剪贴板不可用，请重试或手动导出日志', 'error', 4000);
+        return;
+      }
       notify(
         totalLines > 0
           ? `扫描日志已拷贝（${totalLines} 行），可直接粘贴发送`
@@ -2066,8 +2090,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         3000,
       );
     } catch (error) {
-      // 剪贴板写不进去（窗口失焦 / 权限）或 IPC 抛错。别静默 —— 给一句能照做的话。
-      console.warn('[workshop:scanLog] copy failed:', error);
+      // IPC 抛错（通道不存在 / 主进程异常）。别静默 —— 留痕后给一句能照做的话。
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn('[workshop:scanLog] copy threw:', error);
+      try {
+        window.electron?.log?.fromRenderer?.('warn', 'WorkshopView', `copy-threw detail=${detail}`);
+      } catch {
+        // 同上
+      }
       notify('拷贝失败，请稍后重试', 'error', 3000);
     } finally {
       setCopyingScanLog(false);
