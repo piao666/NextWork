@@ -19,10 +19,11 @@ import { fixWidgetBarScale } from './widgetBarScaleFix';
 import { carryOverChartColors, fixWidgetChartColors } from './widgetChartColorFix';
 import { fixWidgetChartKind } from './widgetChartKindFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
-import { fixWidgetDualAxisScale, fixWidgetLineAxisScale } from './widgetDualAxisFix';
+import { fixWidgetDualAxisScale, fixWidgetLineAxisScale, fixWidgetSingleAxisBarScale } from './widgetDualAxisFix';
 import { compactWidgetFlowRows } from './widgetFlowRowCompact';
 import { fixWidgetGroupedBarLayout } from './widgetGroupedBarLayout';
 import { flattenWidgetGroupTranslates } from './widgetGroupTranslateFlatten';
+import { fixWidgetHorizontalBarLayout } from './widgetHorizontalBarLayout';
 import { gapWidgetLabelLines } from './widgetLabelLineGap';
 import { checkLaneBriefAssignments } from './widgetLaneAssignment';
 import { alignWidgetLegends } from './widgetLegendAlign';
@@ -31,9 +32,12 @@ import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
 import { fixWidgetPieBounds } from './widgetPieBounds';
 import { fixWidgetPieShape } from './widgetPieShapeFix';
+import { fixWidgetRadar } from './widgetRadarFix';
 import {
   briefRequestsColorChange,
+  checkBriefEmphasisBudget,
   checkFlowBriefBudget,
+  countBriefEmphasisItems,
   countBriefFlowDecisions,
   extractWidgetCode,
   parseWidgetInput,
@@ -298,7 +302,7 @@ export class WidgetRenderService {
   private readonly tracker: WidgetDissatisfactionTracker;
   private readonly drafts = new WidgetDraftStore();
   private readonly turnQuota: WidgetTurnQuota;
-  /** 已因泳道归属没写全退回过的图（会话 + 用户消息 + 标题），见 handle 里的门禁。 */
+  /** 已因泳道归属没写全 / 强调项过多退回过的图（门禁类型 + 会话 + 用户消息 + 标题），见 handle 里的门禁。 */
   private readonly laneGateBlocked = new Set<string>();
 
   constructor(private readonly deps: WidgetRenderServiceDeps) {
@@ -348,6 +352,17 @@ export class WidgetRenderService {
         return { action: 'block', reason: laneGap };
       }
       log(`[WidgetRender] swimlane brief still missing lane assignments after one retry, rendering anyway (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}).`);
+    }
+    // 「强调」一次列了多项时退回主模型只留一项（见 checkBriefEmphasisBudget）。同一轮同一张图只退一次。
+    const emphasisOver = checkBriefEmphasisBudget(parsed.brief);
+    if (emphasisOver) {
+      const gateKey = `emphasis\u0000${session?.sessionId ?? request.sessionKey}\u0000${session?.userMessageId ?? ''}\u0000${(request.title ?? '').trim().toLowerCase()}`;
+      if (!this.laneGateBlocked.has(gateKey)) {
+        this.laneGateBlocked.add(gateKey);
+        log(`[WidgetRender] blocked: brief emphasises ${countBriefEmphasisItems(parsed.brief)} items (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}).`);
+        return { action: 'block', reason: emphasisOver };
+      }
+      log(`[WidgetRender] brief still emphasises multiple items after one retry, rendering anyway (session=${session?.sessionId ?? 'unknown'}, title=${request.title ?? ''}).`);
     }
 
     const sessionId = session?.sessionId ?? `key:${request.sessionKey}`;
@@ -473,10 +488,19 @@ export class WidgetRenderService {
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
+          // barScaleFix 判据外的单序列柱状图（刻度没画够、柱高彼此不成比例）：网格线不动，重写刻度、
+          // 重算柱高（见 widgetDualAxisFix.fixWidgetSingleAxisBarScale，2026-11-30 春节旅游现场）。
+          const barAxis = fixWidgetSingleAxisBarScale(code);
+          code = barAxis.code;
           // 程序重排分组柱状图的横向布局（见 widgetGroupedBarLayout，2026-11-27 诊断包 0ff7619e：
           // 组宽大于组间距，相邻两天的柱互相压住）。须在改色之前：改色按 data-series 认系列，与位置无关。
           const groupedBars = fixWidgetGroupedBarLayout(code);
           code = groupedBars.code;
+          // 程序重排单序列横向条形图（见 widgetHorizontalBarLayout，2026-11-28 诊断包 4f3b8cc6：
+          // 柱的 y 按竖向比例尺编码数值，两根柱叠在一起、类目标签与柱错位、数值刻度画在类目轴上，
+          // 几何重驱让 flash 重画一次仍没修好）。
+          const horizontalBars = fixWidgetHorizontalBarLayout(code);
+          code = horizontalBars.code;
           // 程序校正双轴图两侧刻度与各系列位置（见 widgetDualAxisFix），不再为此重画。
           // 须在改色之前：改色按折线顶点与数据点重合来认折线。
           const dualAxis = fixWidgetDualAxisScale(code);
@@ -494,8 +518,13 @@ export class WidgetRenderService {
           // 本轮要求改色 → 保留出图模型画的颜色；上一版同图型就是用户定的配色 → 按 data-x
           // 把上一版颜色逐个带过来（出图模型常按设计规范画回默认配色，光靠提示词留不住）。
           const colorMode = this.resolveColorMode(colorRequested, previousDraft, code);
-          const chartColors = this.applyChartColors(colorMode, previousDraft, code);
+          const chartColors = this.applyChartColors(colorMode, previousDraft, code, parsed.brief);
           code = chartColors.code;
+          // 雷达图：系列多边形填充改成真半透明、按说明书核对点位、面积大的先画（见 widgetRadarFix，
+          // 2026-11-30 诊断包 bd352e19：12% 混卡片底色的不透明浅色互相盖住，绿 / 红两个系列画错了数据）。
+          // 用户本轮点名改颜色时保留出图模型的填充，只修数据与画序。
+          const radar = fixWidgetRadar(code, parsed.brief, { keepFill: colorMode === 'keep' });
+          code = radar.code;
           // 程序补齐单折线图缺的数据点数值标签（见 widgetLineLabelFix），不再为此重画。
           // 须在双轴校正之后：点位挪动后再按新坐标放标签。
           const lineLabels = fixWidgetLineLabels(code);
@@ -527,7 +556,11 @@ export class WidgetRenderService {
             modelRef: fullChain[0], system, title: request.title?.trim() ?? '', brief: parsed.brief, code, signal, log, allowSmooth,
             briefContext,
             remainingMs: remainingBudgetMs(),
-            recolor: (repaired: string) => this.applyChartColors(colorMode, previousDraft, repaired).code,
+            recolor: (repaired: string) => fixWidgetRadar(
+              this.applyChartColors(colorMode, previousDraft, repaired, parsed.brief).code,
+              parsed.brief,
+              { keepFill: colorMode === 'keep' },
+            ).code,
           });
           if (repair) {
             code = repair.code;
@@ -537,7 +570,7 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, grouped bars fixed ${groupedBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
@@ -589,10 +622,10 @@ export class WidgetRenderService {
     return 'unify';
   }
 
-  private applyChartColors(mode: ColorMode, previousDraft: WidgetDraft | null, code: string) {
+  private applyChartColors(mode: ColorMode, previousDraft: WidgetDraft | null, code: string, brief?: string) {
     if (mode === 'keep') return { code, fixed: 0 };
     if (mode === 'carry' && previousDraft) return carryOverChartColors(previousDraft.code, code);
-    return fixWidgetChartColors(code);
+    return fixWidgetChartColors(code, brief);
   }
 
   /**
@@ -649,7 +682,7 @@ export class WidgetRenderService {
       if (!extracted) throw new Error('repair reply contained no svg/html code');
       const snappedResult = snapWidgetConnectors(flattenWidgetGroupTranslates(extracted).code);
       const scaled = fixWidgetLineAxisScale(
-        fixWidgetDualAxisScale(fixWidgetGroupedBarLayout(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code,
+        fixWidgetDualAxisScale(fixWidgetHorizontalBarLayout(fixWidgetGroupedBarLayout(fixWidgetSingleAxisBarScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code).code).code,
       ).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
       const code = gapWidgetLabelLines(alignWidgetLegends(fixWidgetPieShape(

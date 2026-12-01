@@ -356,6 +356,26 @@ const fixSingleAxisLineSvg = (svg: string): { svg: string; fixed: number } => {
 };
 
 /**
+ * 单轴竖向柱状图：比例尺校验报了问题、而 widgetBarScaleFix 判据外的情形（2026-11-30 春节旅游
+ * 「特色目的地订单同比增长」：y 轴只画到 60、最大值 70%，各柱「柱高 ÷ 数值」也不一致）——
+ * 网格线不动，按数据重写刻度（柱从 0 起）、重算全部柱高，柱顶标签跟随。
+ * 重复绘制的强调柱（同类目同几何）一并按同一数值重算，两份始终重合。
+ */
+const fixSingleAxisBarSvg = (svg: string): { svg: string; fixed: number } => {
+  const unchanged = { svg, fixed: 0 };
+  const rootTag = /<svg\b[^>]*>/i.exec(svg)?.[0] ?? '';
+  if ((attr(rootTag, 'data-chart') ?? '').toLowerCase() !== 'bar') return unchanged;
+  if (/\sdata-axis\s*=\s*"right"/i.test(svg)) return unchanged;
+  if (/<(?:g|rect|circle|polyline|path|line)\b[^>]*\stransform\s*=\s*"[^"]*(?:translate|scale|matrix)/i.test(svg)) return unchanged;
+  const elements = parseDataElements(svg);
+  if (!elements || elements.length === 0 || elements.some(e => e.kind !== 'bar' || e.value < 0)) return unchanged;
+  // 多序列（分组 / 堆叠）不归这里：只处理单序列。
+  if (new Set(elements.map(e => e.series)).size > 1) return unchanged;
+  if (!findAxisScaleIssues(svg).some(issue => LINE_RESCALE_TRIGGERS.has(issue.kind))) return unchanged;
+  return rescaleAxes(svg, elements, ['left']);
+};
+
+/**
  * 网格线位置不动，按各侧数据重写刻度、重算点 / 柱，标签与折线顶点跟随（算法见文件头）。
  * `sides` 里每一侧都必须有一列落在网格线上的刻度，否则原样返回。
  */
@@ -486,6 +506,13 @@ export const fixWidgetDualAxisScale = (widgetCode: string): DualAxisFixResult =>
  * 不是单轴折线图、或比例尺校验没报问题时原样返回。
  */
 export const fixWidgetLineAxisScale = (widgetCode: string): DualAxisFixResult => applyToSvgs(widgetCode, fixSingleAxisLineSvg);
+
+/**
+ * 校正单轴单序列竖向柱状图的 y 轴刻度与柱高（2026-11-30 春节旅游现场）：刻度没画够、柱高与刻度
+ * 不成比例时，网格线不动，重写刻度、重算柱高，柱顶标签跟随。比例尺校验没报问题时原样返回。
+ * 放在 widgetBarScaleFix 之后：那边能修的（轴对、个别柱错 / 轴标签不线性）先由它修。
+ */
+export const fixWidgetSingleAxisBarScale = (widgetCode: string): DualAxisFixResult => applyToSvgs(widgetCode, fixSingleAxisBarSvg);
 
 const applyToSvgs = (widgetCode: string, fix: (svg: string) => { svg: string; fixed: number }): DualAxisFixResult => {
   let fixed = 0;

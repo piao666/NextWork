@@ -12630,39 +12630,6 @@ describe('geometry redraw that comes out worse falls back to the previous versio
   });
 });
 
-// 2026-11-26 会话 972c9313「退货流程泳道图」：同轮重画后仍 severe 10，几何预算用尽原样交付，
-// 界面却是正常的「已完成」。补一条中性提示（只带 errorKey、不带 metadata.error）。
-describe('canvas delivered with unresolved geometry issues surfaces a neutral notice (2026-11-26 972c9313)', () => {
-  const setup = () => {
-    const { session, store } = createReconcileStore([
-      { id: 'msg-1', type: 'user', content: '画泳道图展示退货流程', timestamp: 1, metadata: {} },
-    ]);
-    const adapter = new OpenClawRuntimeAdapter(store as never);
-    const inner = adapter as unknown as {
-      surfaceCanvasGeometryUnresolved(sessionId: string, redrawCards: string[]): void;
-    };
-    return { session, inner };
-  };
-
-  test('adds one neutral notice per turn, without metadata.error', () => {
-    const h = setup();
-    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
-    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, ['退货流程泳道图（cv_1）']);
-    const notices = h.session.messages.filter(message => message.type === 'system');
-    expect(notices).toHaveLength(1);
-    const metadata = notices[0].metadata as Record<string, unknown>;
-    expect(metadata.errorKey).toBe(CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice);
-    expect(metadata.error).toBeUndefined();
-    expect(String(notices[0].content)).not.toContain('重试');
-  });
-
-  test('adds nothing when no card needs a redraw', () => {
-    const h = setup();
-    h.inner.surfaceCanvasGeometryUnresolved(h.session.id, []);
-    expect(h.session.messages.filter(message => message.type === 'system')).toHaveLength(0);
-  });
-});
-
 // 2026-11-25 诊断包 a956a423（断网现场）：正文流到一半断网 → 自愈重驱接手。
 //   ① 流到一半的那段正文落库后一直是 isStreaming:true、没有 model —— 气泡缺模型名；
 //   ② 重驱那一轮自己已落中性提示并 emit('error')，重驱的 .catch 又 emit 一次，

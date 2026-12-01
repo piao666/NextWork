@@ -1024,6 +1024,23 @@ test('六连败自动关闭的结论播报在对话流整卡不渲染，真实�
   expect(html).toContain(FAILURE_COPY);
 });
 
+// 2026-11-30 用户要求去掉图上方「这张图的排版可能还有问题…可以让我重新画一版」：
+// 主进程不再落库，旧会话里已落库的那条也不渲染。
+test('图排版提示（CanvasGeometryUnresolvedNotice）存量消息不渲染', () => {
+  const NOTICE_COPY = i18nService.t('coworkErrorCanvasGeometryUnresolvedNotice');
+  const html = renderWithEntry([
+    {
+      id: 'canvas-geometry-notice',
+      type: 'system',
+      content: NOTICE_COPY,
+      timestamp: 2000,
+      metadata: { errorKey: CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice },
+    },
+  ]);
+
+  expect(html).not.toContain(NOTICE_COPY);
+});
+
 // ---------------------------------------------------------------------------
 // 2026-11-12 测试反馈「历史详情显示余额不足，点击进入里面显示已完成」：失败轮同样
 // 是「跑完了」，旧的完成态文案照写「已完成 · Xs」，和同屏的余额不足红卡打架。

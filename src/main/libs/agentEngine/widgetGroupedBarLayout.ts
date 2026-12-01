@@ -16,6 +16,7 @@
  *   - 带 `data-series` 的数据柱至少 2 个系列、2 个类目，同一类目里每个系列最多一根；
  *   - 所有数据柱底边对齐同一条基线（竖向柱；横向条形图、正负柱跳过）；
  *   - 同一类目的柱横向重叠过半视为堆叠柱，跳过；
+ *   - 并排多块小图（类目标签重复出现、同类目柱之间夹着另一块的 y 轴）跳过，见 isSmallMultiples；
  *   - 只在布局确实坏了时才改：不同类目的柱互相重叠、组间空隙不比组内空隙明显大、
  *     同组柱互相压住，或柱子伸出绘图区左右边界。
  */
@@ -237,6 +238,45 @@ const findCategoryLabels = (texts: TextEl[], categories: string[], baseline: num
   return labels;
 };
 
+/**
+ * 同一个 SVG 里并排画了多块小图（small multiples）：每块有自己的 y 轴和 x 轴类目标签。
+ * 2026-12-01 春节旅游「日均热度」：左块日均出游（万人次）、右块日均花费（亿元），两块的类目都是
+ * 2025年 / 2026年、系列各一个。按 data-x 分组会把左右两块的柱凑成「一组」，组宽横跨两块被判成
+ * 布局坏了，四根柱全挤进左块（右块的柱还按右块刻度高），右块只剩空坐标轴。
+ * 判据（任一成立即视为多块小图，不动）：
+ *   - 同一类目名在基线下方出现不止一次（每块各写一份 x 轴标签）；
+ *   - 同一类目的柱之间夹着一条从基线往上的竖线（另一块的 y 轴）。
+ */
+const isSmallMultiples = (svg: string, texts: TextEl[], groups: Map<string, Bar[]>, baseline: number): boolean => {
+  const categories = new Set(groups.keys());
+  const seen = new Map<string, number>();
+  for (const text of texts) {
+    if (text.transformed || text.y <= baseline || !categories.has(text.content)) continue;
+    seen.set(text.content, (seen.get(text.content) ?? 0) + 1);
+  }
+  if ([...seen.values()].some(count => count > 1)) return true;
+  const axisXs: number[] = [];
+  for (const match of svg.matchAll(/<line\b[^>]*>/gi)) {
+    const tag = match[0];
+    const x1 = numAttr(tag, 'x1');
+    const x2 = numAttr(tag, 'x2');
+    const y1 = numAttr(tag, 'y1');
+    const y2 = numAttr(tag, 'y2');
+    if (x1 == null || x2 == null || y1 == null || y2 == null || Math.abs(x1 - x2) > 0.5) continue;
+    if (Math.abs(Math.max(y1, y2) - baseline) > ALIGN_TOLERANCE_PX || Math.abs(y2 - y1) < 20) continue;
+    axisXs.push(x1);
+  }
+  for (const group of groups.values()) {
+    const sorted = [...group].sort((a, b) => a.x - b.x);
+    for (let i = 1; i < sorted.length; i += 1) {
+      const gapLeft = sorted[i - 1].x + sorted[i - 1].w;
+      const gapRight = sorted[i].x;
+      if (axisXs.some(x => x > gapLeft + 0.5 && x < gapRight - 0.5)) return true;
+    }
+  }
+  return false;
+};
+
 type Bands = { centers: number[]; step: number; moveLabels: boolean };
 
 /**
@@ -293,6 +333,9 @@ const fixGroupedBarSvg = (svg: string): { svg: string; fixed: number } => {
       if (overlapOf(group[i - 1], group[i]) > 0.5 * Math.min(group[i - 1].w, group[i].w)) return unchanged;
     }
   }
+
+  // 多块小图并排（每块自己的 y 轴 / x 轴标签）不是分组柱，按分组重排会把柱全挤进第一块。
+  if (isSmallMultiples(svg, texts, groups, baseline)) return unchanged;
 
   const plot = plotRange(svg, rootTag, baseline);
   const centerOf = (group: Bar[]) => group.reduce((s, bar) => s + bar.x + bar.w / 2, 0) / group.length;

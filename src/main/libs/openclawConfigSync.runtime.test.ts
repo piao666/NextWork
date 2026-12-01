@@ -826,6 +826,16 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.agents.defaults.mediaMaxMb).toBe(30);
   });
 
+  test('defaults main-model thinking to medium via agents.defaults.thinkingDefault', async () => {
+    const sync = await createSync();
+
+    const result = sync.sync('thinking-default-medium');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.agents.defaults.thinkingDefault).toBe('medium');
+  });
+
   test('uses the OpenClaw 2026.8.1 active transcript compaction threshold', async () => {
     const sync = await createSync();
 

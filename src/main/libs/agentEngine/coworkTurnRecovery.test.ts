@@ -967,6 +967,17 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(directive).toContain('show_widget');
     expect(buildTurnRecoveryDirective()).not.toContain('图没有生成');
   });
+
+  // 2026-11-30 诊断包 ab1cc7b3：几何重驱那一轮零工具调用、正文照旧 embed 旧卡片。
+  test('几何重驱没重画：可重试，判词点名「上一轮没有调用 show_widget」并带原几何反馈', () => {
+    expect(classifyTurnRetryFailure({ missingGeometryRedraw: true })).toBe('retryable');
+    const scope = { redrawCards: ['耳机筛选链路（cv_8532）'], preservedCards: [] };
+    const directive = buildTurnRecoveryDirective({ missingGeometryRedraw: true }, scope, '1. 文字互相重叠');
+    expect(directive).toContain('上一轮没有重画');
+    expect(directive).toContain('耳机筛选链路（cv_8532）');
+    expect(directive).toContain('1. 文字互相重叠');
+    expect(buildTurnRecoveryDirective(undefined, scope, '1. 文字互相重叠')).not.toContain('上一轮没有重画');
+  });
 });
 
 /**

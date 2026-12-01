@@ -1467,6 +1467,12 @@ type RunTurnOptions = {
    */
   geometryRedrawBaseline?: GeometryCardSeverity[];
   /**
+   * 2026-11-30（诊断包 ab1cc7b3）：几何重驱的重画范围（要重画 / 保留的卡片），随重驱带到新
+   * turn。新 turn 收尾时一次 show_widget 都没调 ⇒ 重画落空，再补打回一次（只一次：补打回时
+   * 不再往下传）。
+   */
+  geometryRedrawPending?: GeometryRedrawPending;
+  /**
    * 2026-11-26（诊断包 03c3ece8）：上一次因「半句截断」重驱时那一轮正文的收尾指纹
    * （midSentenceTruncationFingerprint），随重驱 / 换模型带到新 turn。新 turn 再判半句
    * 截断且指纹相同 ⇒ 模型就是这么收尾，停手按正常完成处理（复刻刹车）。
@@ -1658,6 +1664,8 @@ type ActiveTurn = {
   turnGeometryRetryAttempts?: number;
   /** 几何重驱前各卡片的 severe 数（见 RunTurnOptions.geometryRedrawBaseline）。 */
   geometryRedrawBaseline?: GeometryCardSeverity[];
+  /** 几何重驱的重画范围与反馈（见 RunTurnOptions.geometryRedrawPending）。 */
+  geometryRedrawPending?: GeometryRedrawPending;
   /** 半句截断复刻刹车的收尾指纹（见 RunTurnOptions.midSentenceTruncationFingerprint）。 */
   midSentenceTruncationFingerprint?: string;
   /**
@@ -3353,6 +3361,12 @@ const markTurnErrorSurfaced = (error: Error): void => {
 export const isTurnErrorAlreadySurfaced = (error: unknown): boolean =>
   error instanceof Error
   && (error as Error & { [TURN_ERROR_SURFACED]?: true })[TURN_ERROR_SURFACED] === true;
+
+/** 几何重驱要求重画、尚未核对是否真的重画的卡片范围与原反馈（见 RunTurnOptions.geometryRedrawPending）。 */
+type GeometryRedrawPending = {
+  scope: GeometryRecoveryScope;
+  feedback: string;
+};
 
 /** 一张 canvas 卡片的几何校验结果：按标题把重驱前后的同一张图对上（见 restoreBetterGeometryBaseline）。 */
 type GeometryCardSeverity = {
@@ -6115,6 +6129,24 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (toolName === 'show_widget') return true;
     }
     return false;
+  }
+
+  /**
+   * 本跳（当前这个 ActiveTurn，不含重驱前的那一跳）是否调用过 `show_widget`
+   * （2026-11-30 诊断包 ab1cc7b3）。hasTurnShowWidgetToolCall 按「最后一条用户消息之后」
+   * 数，重驱轮会把上一跳的调用算进来，核对不了「这一跳到底有没有重画」。
+   * 本跳的工具调用都登记在 toolUseMessageIdByToolCallId（重驱前 cleanupSessionTurn 会换新 turn）。
+   */
+  private hasShowWidgetToolCallInCurrentRun(sessionId: string, turn: ActiveTurn): boolean {
+    if (turn.toolUseMessageIdByToolCallId.size === 0) return false;
+    const session = this.store.getSession(sessionId);
+    if (!session) return false;
+    const messageIds = new Set(turn.toolUseMessageIdByToolCallId.values());
+    return session.messages.some((message) => {
+      if (message.type !== 'tool_use' || !messageIds.has(message.id)) return false;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      return typeof metadata.toolName === 'string' && metadata.toolName.trim().toLowerCase() === 'show_widget';
+    });
   }
 
   /**
@@ -11452,6 +11484,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       //（cleanupSessionTurn 后新 turn 归零，不传递就永远数不到 1）。
       turnGeometryRetryAttempts: options.turnGeometryRetryAttempts ?? 0,
       geometryRedrawBaseline: options.geometryRedrawBaseline,
+      geometryRedrawPending: options.geometryRedrawPending,
       midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
@@ -17401,37 +17434,6 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 本轮的图带着几何问题交付时补一条中性提示（2026-11-26 会话 972c9313「退货流程泳道图」）。
-   *
-   * 现场：首版 severe 16 被几何校验打回，同轮重画 severe 10，几何预算用尽原样交付 —— 菱形
-   * 压着节点、「否」写在菱形里、箭头停在空白处，界面上却是正常的「已完成」，没有任何一句
-   * 话告诉用户这张图该重画。
-   *
-   * 与 surfaceStalledTurnRetriesExhausted 同构：`type:'system'` + 只带 errorKey、**不带
-   * `metadata.error`**（不进错误组 / 错误条 / 失败计数），会话 status 不动 —— 图确实交付了，
-   * 只是补一句「可以让我重画」。同一轮只落一条（findAlreadySurfacedError 去重）。
-   */
-  private surfaceCanvasGeometryUnresolved(sessionId: string, redrawCards: string[]): void {
-    if (redrawCards.length === 0 || !this.store.getSession(sessionId)) return;
-
-    const content = t(CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice);
-    if (this.findAlreadySurfacedError(sessionId, content)) return;
-
-    const noticeMessage = this.store.addMessage(sessionId, {
-      type: 'system',
-      content,
-      metadata: { errorKey: CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice },
-    });
-    console.warn(
-      '[OpenClawRuntime] canvas delivered with unresolved geometry issues; surfacing a notice.',
-      `sessionId=${sessionId}`,
-      `cards=${redrawCards.join(',')}`,
-    );
-    this.emit('message', sessionId, noticeMessage);
-    this.notifySessionsChanged(sessionId);
-  }
-
-  /**
    * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
    *
    * 判据两层：
@@ -21817,6 +21819,36 @@ this.logAssistantModelLabel(
       }
     }
 
+    // 2026-11-30（诊断包 ab1cc7b3「耳机选购筛选链路」）：几何重驱那一轮模型零工具调用，正文
+    // 照旧 embed 被打回的旧卡片。上面的 hasTurnShowWidgetToolCall 按「最后一条用户消息之后」
+    // 数，会把重驱前那一跳的 show_widget 算进来；本跳 toolResultTextByToolCallId 又是空的，
+    // 几何校验读不到卡片直接放行 —— 坏图原样交付。这里按「本跳」核对：要求重画却一次
+    // show_widget 都没调，补打回一次（重驱时不再带 geometryRedrawPending，所以只补一次）。
+    // 补打回的重画走 widgetRenderService 的同轮快速重画通道（有总时限，到点退回上一版）。
+    const pendingRedraw = turn.geometryRedrawPending;
+    if (
+      !turn.stopRequested
+      && pendingRedraw
+      && pendingRedraw.scope.redrawCards.length > 0
+      && !this.hasShowWidgetToolCallInCurrentRun(sessionId, turn)
+    ) {
+      turn.geometryRedrawPending = undefined;
+      if (this.maybeAutoRetryTurn(sessionId, turn, {
+        missingGeometryRedraw: true,
+        geometryFeedback: pendingRedraw.feedback,
+        geometryScope: pendingRedraw.scope,
+      })) {
+        this.markTurnAnswersSupersededByRecovery(sessionId);
+        return;
+      }
+      console.warn(
+        '[OpenClawRuntime] geometry re-drive turn did not redraw the flagged cards; completing it as-is.',
+        `sessionId=${sessionId}`,
+        `runId=${payload.runId ?? turn.runId}`,
+        `cards=${pendingRedraw.scope.redrawCards.join(',')}`,
+      );
+    }
+
     // 2026-11-16（几何校验闭环）：本轮有 show_widget 调用时，读 canvas 文档做几何
     // 校验（文字 bbox 与线段/框求交、越界）。发现重叠则走 maybeAutoRetryTurn 重驱，
     // 重发提示带结构化错误（哪个标签、和哪条线/框、怎么修）—— 模型收到具体坐标
@@ -21833,6 +21865,8 @@ this.logAssistantModelLabel(
         // 已有基线（这已是重驱后的那一轮）就保留原值，不能被更差的版本覆盖。
         const hadBaseline = turn.geometryRedrawBaseline !== undefined;
         if (!hadBaseline) turn.geometryRedrawBaseline = geometryFeedback.checkedCards;
+        // 重画范围随重驱带到新 turn，新 turn 收尾时核对有没有真的重画（见上方补打回）。
+        turn.geometryRedrawPending = { scope: geometryFeedback.scope, feedback: geometryFeedback.feedback };
         if (this.maybeAutoRetryTurn(sessionId, turn, {
           canvasGeometryIssues: true,
           geometryFeedback: geometryFeedback.feedback,
@@ -21847,8 +21881,10 @@ this.logAssistantModelLabel(
           return;
         }
         if (!hadBaseline) turn.geometryRedrawBaseline = undefined;
+        turn.geometryRedrawPending = undefined;
         await this.restoreBetterGeometryBaseline(sessionId, turn, geometryFeedback.checkedCards);
-        this.surfaceCanvasGeometryUnresolved(sessionId, geometryFeedback.scope.redrawCards);
+        // 2026-11-30 用户要求去掉图上方「这张图的排版可能还有问题…可以让我重新画一版」
+        // 的提示：不再落 CanvasGeometryUnresolvedNotice，存量消息由 AssistantTurnBlock 过滤。
         console.warn(
           '[OpenClawRuntime] canvas geometry issues found but no auto-retry took over; '
           + 'completing the turn as-is.',
@@ -23341,6 +23377,11 @@ this.logAssistantModelLabel(
        * 错误描述（哪个标签、和哪条线/框、怎么修），重发时带给模型。
        */
       canvasGeometryIssues?: boolean;
+      /**
+       * 几何重驱那一轮没重画（2026-11-30 诊断包 ab1cc7b3）：要求重画的卡片本跳零 show_widget
+       * 调用。判词点名「上一轮没调用」，geometryFeedback / geometryScope 沿用原几何反馈。
+       */
+      missingGeometryRedraw?: boolean;
       geometryFeedback?: string;
       /** 几何校验重驱范围：只重画问题图，其余图复用原 embed ref（2026-11-22）。 */
       geometryScope?: GeometryRecoveryScope;
@@ -23612,6 +23653,7 @@ this.logAssistantModelLabel(
         // 连续计数给出。
         consecutiveToolErrors: input.consecutiveToolErrors !== undefined,
         rawSvgInFinalText: input.rawSvgInFinalText === true,
+        missingGeometryRedraw: input.missingGeometryRedraw === true,
         danglingCanvasEmbed: input.danglingCanvasEmbed === true,
         canvasGeometryIssues: input.canvasGeometryIssues === true,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
@@ -23897,6 +23939,8 @@ this.logAssistantModelLabel(
       consecutiveToolErrors?: { count: number; lastFailureText?: string };
       /** 正文 embed 悬空的 ref（2026-11-25）—— 重发判词点名，模型补调 show_widget。 */
       danglingCanvasEmbedRefs?: string[];
+      /** 几何重驱那一轮没重画（2026-11-30）—— 判词点名「上一轮没调用 show_widget」。 */
+      missingGeometryRedraw?: boolean;
       /** 几何校验闭环（2026-11-16）：canvas 卡片几何重叠的结构化反馈，重发时带给模型。 */
       geometryFeedback?: string;
       /** 几何重驱只重画问题图（2026-11-22）；非几何重驱不传。 */
@@ -23928,6 +23972,7 @@ this.logAssistantModelLabel(
         identicalToolCallLoop: input.identicalToolCallLoop,
         consecutiveToolErrors: input.consecutiveToolErrors,
         danglingCanvasEmbedRefs: input.danglingCanvasEmbedRefs,
+        missingGeometryRedraw: input.missingGeometryRedraw,
       },
       input.geometryScope,
       input.geometryFeedback,
@@ -24004,6 +24049,7 @@ this.logAssistantModelLabel(
       // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
       turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
       geometryRedrawBaseline: turn.geometryRedrawBaseline,
+      geometryRedrawPending: turn.geometryRedrawPending,
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);

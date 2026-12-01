@@ -1462,9 +1462,13 @@ const AssistantTurnBlock: React.FC<{
     // 结论本身在定时任务详情页的黄条（「已连续失败 N 次，任务已自动关闭」）。
     // 恢复受阻（CronAutoFallbackModelUnavailable）仍留在对话流：它带「去改配置」
     // 的待办，详情面板之外对话流是唯一出口。
+    //
+    // [2026-11-30 用户要求] 「这张图的排版可能还有问题…可以让我重新画一版」
+    //（CanvasGeometryUnresolvedNotice）去掉：主进程同日停止落库，这里隐藏存量。
     if (
       errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged
       || errorKey === CoworkErrorI18nKey.CronAutoFallbackExhausted
+      || errorKey === CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice
     ) return null;
     // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
     // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是

@@ -151,6 +151,22 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 接管的图会移除其内全部 `<title>`（根标题先转存到 aria-label），
  * 否则浏览器原生提示会和宿主提示框叠成两层回显。
  *
+ * 2026-11-30（春节旅游柱状图现场：悬浮时 x 轴类目标签被刷成白字、y 轴回显看不见）：浮层 `ov`
+ * 原先在画完准线与徽标之后才挂进 svg，`badge` 里对未挂载节点 `getBBox()` 在 Chromium 下静默返回
+ * 全 0，徽标底色矩形缩成 8×4 落在左上角，只剩白字压在原轴标签上。浮层必须先挂载再画徽标。
+ *
+ * 2026-11-30（同一现场「热门目的地 Top10」横向条形图）：悬浮逻辑只有竖向一套——高亮带竖着横跨
+ * 整根柱、准线从柱中点垂到 x 轴、类目徽标落在数值轴上，`data-y` 徽标又压住左侧城市名。现在按数据柱
+ * 包围盒判横向（`nwIsHorizontalBars`：左边对齐、高度一致、各柱上下分开不重叠）：按指针 y 就近取类目，
+ * 高亮带横向铺满绘图区，准线从柱端垂到 x 轴；类目本身就写在纵轴旁，不再另画
+ * 类目徽标。同一类目重复绘制的强调柱（同数值同几何）只回显一次（`nwDedupeItems`）。
+ * 横向条形图的数值本来就写在柱端、提示框里也有，x 轴上不再画数值徽标（压在刻度上反而挡字），只留准线。
+ *
+ * 2026-11-30（「国内出游规模」左右两个面板：人次 / 花费各一套 2025年、2026年）：按 data-x 分组时
+ * 左右两根「2026年」被当成同一列，高亮带横跨两个面板、提示框把人次和花费并成一个类目、右面板的
+ * 数值回显画到了左面板的 y 轴上。现在同一类目的元素之间夹着别的类目时拆成独立的列（`nwSplitPanels`），
+ * 数值回显画在该列左侧最近的那条竖向实线轴上（`nwPanelAxisX`，没有竖轴时退回绘图区左边界）。
+ *
  * 纯函数（就近列、分组、提示框定位、图型推断）单独放在 HELPERS 里，便于单测。
  */
 const CHART_HOVER_HELPERS = `
@@ -160,6 +176,17 @@ function nwGroupByX(items){const order=[];const map=new Map();for(const it of it
 function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
 function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(k==='bar'||k==='line'||k==='pie')return k;if(!els.length)return null;
 if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return 'pie';if(els.some(e=>e.tag==='rect'))return 'bar';if(els.filter(e=>e.tag==='circle').length>=2)return 'line';return null;}
+function nwIsHorizontalBars(boxes){const b=boxes.filter(Boolean);if(b.length<2)return false;const tol=1.5;
+const left=Math.min(...b.map(r=>r.x0));if(!b.every(r=>Math.abs(r.x0-left)<=tol))return false;
+const h=b[0].y1-b[0].y0;if(!(h>0)||!b.every(r=>Math.abs((r.y1-r.y0)-h)<=tol))return false;
+const ys=[...new Set(b.map(r=>Math.round(r.cy)))].sort((p,q)=>p-q);if(ys.length<2)return false;
+return ys.slice(1).every((y,i)=>y-ys[i]>h+tol);}
+function nwDedupeItems(items){return items.filter((it,i)=>!items.slice(i+1).some(o=>o.v===it.v&&Math.abs(o.b.x0-it.b.x0)<=0.5&&Math.abs(o.b.x1-it.b.x1)<=0.5&&Math.abs(o.b.y0-it.b.y0)<=0.5&&Math.abs(o.b.y1-it.b.y1)<=0.5));}
+function nwSplitPanels(groups,pos){const all=groups.flatMap((g,gi)=>g.items.map(it=>({gi:gi,c:pos(it)})));const out=[];
+groups.forEach((g,gi)=>{const sorted=[...g.items].sort((a,b)=>pos(a)-pos(b));let cur=[];let part=0;
+for(const it of sorted){if(cur.length){const lo=pos(cur[cur.length-1]),hi=pos(it);if(all.some(o=>o.gi!==gi&&o.c>lo+0.5&&o.c<hi-0.5)){out.push({x:g.x,key:g.x+'#'+part,items:cur});part+=1;cur=[];}}cur.push(it);}
+if(cur.length)out.push({x:g.x,key:part?g.x+'#'+part:g.x,items:cur});});return out;}
+function nwPanelAxisX(axisXs,x0,fallback){let best=null;for(const x of axisXs)if(x<=x0+0.5&&(best==null||x>best))best=x;return best==null?fallback:best;}
 `;
 
 const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
@@ -193,25 +220,38 @@ for(const el of svg.querySelectorAll('*'))if(el.getAttributeNames().some(n=>n.st
 const plotOf=(svg,boxes)=>{const p=nwParseBox(svg.getAttribute('data-plot'));if(p)return p;let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
 for(const b of boxes){if(!b)continue;x0=Math.min(x0,b.x0);y0=Math.min(y0,b.y0);x1=Math.max(x1,b.x1);y1=Math.max(y1,b.y1);}return{x0:x0,y0:y0,x1:x1,y1:y1};};
 const topChild=(svg,el)=>{let n=el;while(n&&n.parentNode!==svg)n=n.parentNode;return n;};
+const verticalAxisXs=svg=>{const xs=[];for(const l of svg.querySelectorAll('line')){if(l.closest('[data-nw-overlay]'))continue;
+const x1=Number(l.getAttribute('x1')),x2=Number(l.getAttribute('x2')),y1=Number(l.getAttribute('y1')),y2=Number(l.getAttribute('y2'));
+if(![x1,x2,y1,y2].every(Number.isFinite)||Math.abs(x1-x2)>0.5||Math.abs(y1-y2)<40)continue;const cs=getComputedStyle(l);
+if(String(cs.strokeDasharray||'none')!=='none')continue;if(!xs.some(x=>Math.abs(x-x1)<=1))xs.push(x1);}return xs;};
 const axisMove=(svg,kind,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
 const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
 if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
-const groups=nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),b:boxes[i]})).filter(it=>it.b));if(!groups.length)return;
-const centers=groups.map(g=>g.items.reduce((s,it)=>s+it.b.cx,0)/g.items.length);const idx=nwNearestIndex(centers,p.x);const g=groups[idx];
-const st=svg.__nwChart;if(st.key===g.x){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=g.x;active.add(svg);
-const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});
-if(kind==='bar'){const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
-const band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
+const horiz=kind==='bar'&&nwIsHorizontalBars(boxes);
+const pos=it=>horiz?it.b.cy:it.b.cx;
+const groups=nwSplitPanels(nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),v:el.getAttribute('data-y')||'',b:boxes[i]})).filter(it=>it.b)),pos);if(!groups.length)return;
+const centers=groups.map(g=>g.items.reduce((s,it)=>s+pos(it),0)/g.items.length);const idx=nwNearestIndex(centers,horiz?p.y:p.x);const g=groups[idx];
+const st=svg.__nwChart;if(st.key===g.key){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=g.key;active.add(svg);
+const shown=nwDedupeItems(g.items);
+const panelX0=nwPanelAxisX(st.axisXs||[],Math.min(...g.items.map(it=>it.b.x0)),plot.x0);
+const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});svg.appendChild(ov);
+if(kind==='bar'){let band;
+if(horiz){const gy0=Math.min(...g.items.map(it=>it.b.y0))-4,gy1=Math.max(...g.items.map(it=>it.b.y1))+4;
+band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:plot.x0,y:gy0,width:plot.x1-plot.x0,height:gy1-gy0});}
+else{const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
+band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});}
+band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
 const first=topChild(svg,g.items[0].el);if(first)svg.insertBefore(band,first);else svg.appendChild(band);
 for(const el of list)if(!g.items.some(it=>it.el===el)){remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}}
 else{dash(ov,cx,plot.y0,cx,plot.y1,'var(--muted,#6e6960)');
 for(const it of g.items)if(it.el.tagName.toLowerCase()==='circle'){const r=Number(it.el.getAttribute('r'));if(r>0){remember(it.el,'r',it.el.getAttribute('r'));it.el.setAttribute('r',String(Math.round(r*1.5*10)/10));}}}
-for(const it of g.items){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
-const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:plot.x0;
+if(horiz){for(const it of shown)dash(ov,it.b.x1,it.b.cy,it.b.x1,plot.y1,colorOf(it.el));}
+else{for(const it of shown){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
+const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:panelX0;
 dash(ov,axisX,ay,ax,ay,color);if(kind==='bar')dash(ov,ax,ay,ax,plot.y1,color);
 badge(ov,it.el.getAttribute('data-y')||'',right?axisX+6:axisX-6,ay,right?'start':'end',color,'#fff');}
-badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');
-svg.appendChild(ov);showTip(g.x,g.items.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
+badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');}
+showTip(g.x,shown.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
 const pieMove=(svg,e)=>{const target=e.target&&e.target.closest?e.target.closest('[data-x][data-y]'):null;if(!target||!svg.contains(target)){clear(svg);return;}
 const st=svg.__nwChart;if(st.key===target){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=target;active.add(svg);
 for(const el of items(svg)){if(el===target)continue;remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}
@@ -223,7 +263,7 @@ const descOf=el=>{const dash=el.getAttribute('stroke-dasharray')||(el.style&&el.
 return{tag:el.tagName.toLowerCase(),pct:el.hasAttribute('data-pct'),dashed:!!dash&&!/^\\s*none\\s*$/i.test(dash)};};
 const setup=svg=>{if(svg.__nwChart)return;const kind=nwInferKind(svg.getAttribute('data-chart'),items(svg).map(descOf));if(!kind)return;
 if(svg.getAttribute('data-chart')!==kind)svg.setAttribute('data-chart',kind);
-svg.__nwChart={key:null};
+svg.__nwChart={key:null,axisXs:verticalAxisXs(svg)};
 for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
 const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
 svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};

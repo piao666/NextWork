@@ -50,7 +50,10 @@ import {
   type LobsterAIRequestCapability,
   supportsLobsterAIRequestOptionsV1,
 } from '../../shared/providers/lobsterAIRequestOptions';
-import type { ModelThinkingConfig } from '../../shared/providers/modelThinking';
+import {
+  type ModelThinkingConfig,
+  OpenClawThinkingLevel,
+} from '../../shared/providers/modelThinking';
 import {
   SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
   SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE,
@@ -1697,6 +1700,12 @@ const OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP: OpenClawThinkingLevelMap = {
   xhigh: 'max',
   max: 'max',
 };
+
+/**
+ * 主模型默认思考档，写进 `agents.defaults.thinkingDefault`。会话未显式选档
+ * 时生效；引擎按模型能力回落（非推理模型 → off）。
+ */
+const OPENCLAW_DEFAULT_THINKING_LEVEL = OpenClawThinkingLevel.Medium;
 
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -3750,6 +3759,14 @@ export class OpenClawConfigSync {
           // 7037ms 的 config.set 落地晚于 turn 起跑——已在 turn 起跑侧加闸，
           // 见 src/main/libs/configSyncGate.ts。
           modelSelectionScope: 'session',
+          // 主模型默认思考档（2026-11-30 曾改成高档，2026-12-01 用户要求改回中档）。
+          // 走引擎 agents.defaults.thinkingDefault 而不是每轮 sessions.patch：
+          // patch 显式下发思考档时，不支持推理的模型会被网关直接拒（sessions-patch
+          // 的 isThinkingLevelSupported 校验）；config 默认档则由引擎按模型能力
+          // 回落（get-reply-run-admission 的 resolveSupportedThinkingLevel），
+          // 非推理模型仍为 off。会话级档位优先于它——deepseek-v4 系仍按
+          // resolveSessionDefaultThinkingLevel 走 low，不受影响。
+          thinkingDefault: OPENCLAW_DEFAULT_THINKING_LEVEL,
           // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
           // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
           // 时需要一个理解模型，否则抛 No image model configured（见
