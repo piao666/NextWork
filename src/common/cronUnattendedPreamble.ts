@@ -84,6 +84,19 @@ const ZH_ANNOUNCED_RE =
   /\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用[^）]*）。最终回复的正文就是要送给对方的内容本身[^。]*。/;
 
 /**
+ * 长产物分段规则(2026-12-01 起,引擎侧 run-prepare-runtime.ts 的 longOutput 段):
+ * 任务正文声明的规模达到门槛(行数 ≥ 60 或字数 ≥ 3000)时才追加,位置在 announced /
+ * suppressed 段之后、userInvoked 句之前。数字位一律留捕获 —— 「每段不超过 N 行」的 N
+ * 是引擎常量(CRON_LONG_OUTPUT_SEGMENT_ROWS,当前 50),例子里「第 2/4 段(第 51-100 行)」
+ * 是它派生的(第 2 段 = N+1 ~ 2N),将来调了 N 不用跟改这里。
+ *
+ * 来由(客户机 TWT,job 1e05224a):任务只写「行数很多、内容很长」,模型写到第 50 行
+ * 就正常收尾。没给数的任务不触发这一段,行为与改造前一致。
+ */
+const ZH_LONG_OUTPUT_RE =
+  /\n\n本次任务的产物较长，请分段输出：每段不超过 \d+ 行（表格每段带表头、是一张独立完整的表格），段与段之间空一行，每段开头用一行加粗标题注明这是第几段、共几段、覆盖的序号范围，例如「\*\*第 \d+\/\d+ 段（第 \d+-\d+ 行）\*\*」。各段序号连续衔接、不重复、不遗漏，全部段落输出完之后才算完成——不要输出了一部分就结束，也不要为了缩短篇幅而减少条目。/;
+
+/**
  * 手动触发(测试运行)专用句:引擎在 userInvoked 轮的前言最末尾追加(见
  * run-prepare-runtime.ts 的 userInvokedLine,2026-11-09 拍板加进 prompt)。这句是
  * 给模型看的执行纪律(本轮必须产出、别回 NO_REPLY),对看对话的用户没有意义——
@@ -110,6 +123,7 @@ const EN_ANCHOR = 'This is an unattended scheduled run.';
 const ZH_ANCHOR = '这是一次无人值守的定时任务运行。';
 const ZH_MANUAL_ANCHOR = '本轮为用户手动触发的测试运行';
 const ZH_FOOTER_MANUAL_ANCHOR = '本轮是用户手动触发的立即执行';
+const ZH_LONG_OUTPUT_ANCHOR = '本次任务的产物较长，请分段输出';
 
 /**
  * 把用户消息里引擎拼进去的无人值守前言整段删掉,只留下用户自己的内容。
@@ -121,11 +135,20 @@ export function stripCronUnattendedPreamble(text: string): string {
     || (!text.includes(EN_ANCHOR)
       && !text.includes(ZH_ANCHOR)
       && !text.includes(ZH_MANUAL_ANCHOR)
-      && !text.includes(ZH_FOOTER_MANUAL_ANCHOR))
+      && !text.includes(ZH_FOOTER_MANUAL_ANCHOR)
+      && !text.includes(ZH_LONG_OUTPUT_ANCHOR))
   ) {
     return text;
   }
-  return text
+  // 收尾剪掉尾部空行（2026-12-01 补）：前言各段以 `\n\n` 开头、把自己**前面**的
+  // 分隔换行一并吃掉，但 core 段前面的那两个换行（任务正文与前言之间的分隔）没有
+  // 任何一段认领 —— 投递 / 不投递的任务剥完会留下 `任务正文\n\n`。这是改造前就有的
+  // 老问题（探针实测：只带 announced 段的任务同样残留），现有用例没覆盖到。
+  //
+  // 只在**确实剥掉了东西**时才剪：没命中任何一段时原样返回，用户原文（哪怕自己
+  // 以空行结尾）一字不动 —— 这个函数对不含前言的消息必须是透明的。
+  // 只剪尾部空白，正文内部的空行不动。
+  const stripped = text
     .replace(EN_CORE_RE, '')
     .replace(EN_TRUSTED_RE, '')
     .replace(ZH_CORE_RE, '')
@@ -134,6 +157,8 @@ export function stripCronUnattendedPreamble(text: string): string {
     .replace(ZH_TRUSTED_V3_RE, '')
     .replace(ZH_SUPPRESSED_RE, '')
     .replace(ZH_ANNOUNCED_RE, '')
+    .replace(ZH_LONG_OUTPUT_RE, '')
     .replace(ZH_USER_INVOKED_RE, '')
     .replace(ZH_RECENT_RUN_FOOTER_MANUAL_RE, '');
+  return stripped === text ? text : stripped.replace(/\s+$/, '');
 }
