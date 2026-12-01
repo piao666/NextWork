@@ -72,9 +72,25 @@ export const historyStatsEqual = (a: SkillHistoryScanResult, b: SkillHistoryScan
   return true;
 };
 
-/** 建暂存：内存 + localStorage 双写。写不进 localStorage 不影响主流程，内存仍有效。 */
+/** 模块加载时若在浏览器/Electron 渲染层就有 localStorage；测试或 SSR 环境下为 undefined。 */
+const resolveDefaultStorage = (): Pick<Storage, 'getItem' | 'setItem'> | undefined => {
+  try {
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : undefined;
+  } catch {
+    return undefined; // 隐私模式等禁用存储的情况，当作没有
+  }
+};
+
+/**
+ * 建暂存：内存 + localStorage 双写。写不进 localStorage 不影响主流程，内存仍有效。
+ *
+ * ⚠️ 【2026-12-01 踩坑】`storage` 省略时**必须**落到 `window.localStorage`。
+ * 上一版这里默认是 `undefined`，而调用方（WorkshopView）恰好就是省略调用 ⇒ 暂存只在内存里，
+ * 应用一重启就空，「已审阅」永远显示 `--`。单测没抓到是因为测试全都显式传了假 storage，
+ * 没有一条走「省略参数」这条路 —— 所以下面专门补了默认 storage 的测试。
+ */
 export const createHistoryStatsStore = (
-  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+  storage: Pick<Storage, 'getItem' | 'setItem'> | undefined = resolveDefaultStorage(),
 ): HistoryStatsStore => {
   let cached = storage ? parseCachedHistoryStats(storage.getItem(WORKSHOP_HISTORY_CACHE_KEY)) : null;
   const listeners = new Set<(next: SkillHistoryScanResult) => void>();
@@ -140,8 +156,17 @@ export const commitHistoryStats = (
 export const createHistoryStatsFetcher = (deps: {
   store: HistoryStatsStore;
   fetchRemote: () => Promise<HistoryStatsResponse>;
+  /**
+   * 取数留痕（可选）。传了就每次取数报一条**单行**文本。
+   *
+   * 【为什么要有】2026-12-01 排查「已审阅一直是 `--`」耗了很久：这里的失败分支只有
+   * `console.warn`，**不落主进程日志**；那次 dev 启动又没开调试端口 ⇒ 客户端侧零证据，
+   * 只能靠引擎日志 + 磁盘上的 localStorage 反推。渲染层 `console.*` 一律不落盘，
+   * 要留痕必须走 `window.electron.log.fromRenderer`。
+   */
+  trace?: (message: string) => void;
 }): (() => Promise<SkillHistoryScanResult | null>) => {
-  const { store, fetchRemote } = deps;
+  const { store, fetchRemote, trace } = deps;
   let inFlight: Promise<SkillHistoryScanResult | null> | null = null;
   return () => {
     if (!inFlight) {
@@ -150,11 +175,19 @@ export const createHistoryStatsFetcher = (deps: {
           const response = await fetchRemote();
           if (!response?.success || !response.data) {
             console.warn('[WorkshopView] historyStatus failed (keeping previous):', response?.error);
+            trace?.(
+              `history-fetch-failed success=${String(response?.success)} hasData=${Boolean(response?.data)} keys=${response ? Object.keys(response).join(',') : '(null)'} error=${response?.error ?? '(none)'}`,
+            );
             return null;
           }
-          return commitHistoryStats(store, response.data) ? response.data : null;
+          const committed = commitHistoryStats(store, response.data);
+          trace?.(
+            `history-fetch-ok committed=${committed} reviewedSessions=${response.data.reviewedSessions} hasScanned=${response.data.hasScanned} prev=${store.get()?.reviewedSessions ?? '(none)'}`,
+          );
+          return committed ? response.data : null;
         } catch (error) {
           console.warn('[WorkshopView] historyStatus threw (keeping previous):', error);
+          trace?.(`history-fetch-threw error=${error instanceof Error ? error.message : String(error)}`);
           return null;
         } finally {
           inFlight = null;

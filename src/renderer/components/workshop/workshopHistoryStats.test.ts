@@ -60,6 +60,67 @@ describe('parseCachedHistoryStats', () => {
   });
 });
 
+describe('createHistoryStatsStore 省略 storage 参数（WorkshopView 的真实调用方式）', () => {
+  // 这组测试是为了守住 2026-12-01 的线上 bug：WorkshopView 调的是 `createHistoryStatsStore()`
+  // （不传参数），而当时实现里参数默认是 undefined ⇒ 暂存只在内存里、从不落盘 ⇒
+  // 应用一重启「已审阅」就回到 `--`。上面其它用例都显式传了假 storage，测不到这条路。
+  test('【回归】有 window.localStorage 时，省略参数也必须落盘、重启后能读回', () => {
+    const storage = fakeStorage();
+    const fakeWindow = { localStorage: storage };
+    vi.stubGlobal('window', fakeWindow);
+    try {
+      const store = createHistoryStatsStore();
+      expect(store.get()).toBeNull();
+
+      store.set(stats({ reviewedSessions: 33 }));
+      // 真的写进了 localStorage（不是只在内存里）
+      expect(storage.dump()[WORKSHOP_HISTORY_CACHE_KEY]).toBe(JSON.stringify(stats({ reviewedSessions: 33 })));
+
+      // 「应用重启后再读」= 再建一个 store，能从 localStorage 恢复
+      expect(createHistoryStatsStore().get()?.reviewedSessions).toBe(33);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('【回归】省略参数时，构造函数要从 localStorage 恢复上次暂存的值', () => {
+    const storage = fakeStorage({ [WORKSHOP_HISTORY_CACHE_KEY]: JSON.stringify(stats({ reviewedSessions: 77 })) });
+    vi.stubGlobal('window', { localStorage: storage });
+    try {
+      expect(createHistoryStatsStore().get()?.reviewedSessions).toBe(77);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('没有 window（测试/SSR 环境）⇒ 退化成纯内存，不抛', () => {
+    vi.stubGlobal('window', undefined);
+    try {
+      const store = createHistoryStatsStore();
+      expect(store.get()).toBeNull();
+      expect(() => store.set(stats({ reviewedSessions: 4 }))).not.toThrow();
+      expect(store.get()?.reviewedSessions).toBe(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('访问 window.localStorage 本身抛错（禁用存储）⇒ 退化成纯内存，不抛', () => {
+    const boom = {
+      get localStorage(): never { throw new Error('SecurityError: storage disabled'); },
+    };
+    vi.stubGlobal('window', boom);
+    try {
+      const store = createHistoryStatsStore();
+      expect(store.get()).toBeNull();
+      expect(() => store.set(stats({ reviewedSessions: 6 }))).not.toThrow();
+      expect(store.get()?.reviewedSessions).toBe(6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('isEmptyHistoryShard', () => {
   test('只有「没扫过 且 审阅 0 个」才算空分片', () => {
     expect(isEmptyHistoryShard(stats({ hasScanned: false, reviewedSessions: 0 }))).toBe(true);
@@ -258,5 +319,69 @@ describe('createHistoryStatsFetcher（取数口）', () => {
     await fetchStats();
     await fetchStats();
     expect(fetchRemote).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('createHistoryStatsFetcher 的 trace 留痕', () => {
+  const ok = (data: SkillHistoryScanResult) => ({ success: true, data });
+  const quiet = () => vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+  test('成功并写入 ⇒ 报一行带数字的 ok', async () => {
+    const trace = vi.fn();
+    const fetchStats = createHistoryStatsFetcher({
+      store: createHistoryStatsStore(fakeStorage()),
+      fetchRemote: async () => ok(stats({ reviewedSessions: 9 })),
+      trace,
+    });
+    await fetchStats();
+    expect(trace).toHaveBeenCalledTimes(1);
+    expect(trace.mock.calls[0][0]).toMatch(/^history-fetch-ok committed=true reviewedSessions=9 /);
+  });
+
+  test('被空分片闸拦下 ⇒ committed=false（这一行是排查「数字没更新」的关键）', async () => {
+    const trace = vi.fn();
+    const store = createHistoryStatsStore(fakeStorage());
+    commitHistoryStats(store, stats({ reviewedSessions: 30 }));
+    const warn = quiet();
+    const fetchStats = createHistoryStatsFetcher({
+      store,
+      fetchRemote: async () => ok(stats({ hasScanned: false, reviewedSessions: 0 })),
+      trace,
+    });
+    await fetchStats();
+    expect(trace.mock.calls[0][0]).toMatch(/^history-fetch-ok committed=false reviewedSessions=0 /);
+    warn.mockRestore();
+  });
+
+  test('响应失败 ⇒ 报 failed，带上 success / hasData / 顶层键名（用来认响应的真实形状）', async () => {
+    const trace = vi.fn();
+    const warn = quiet();
+    const fetchStats = createHistoryStatsFetcher({
+      store: createHistoryStatsStore(fakeStorage()),
+      fetchRemote: async () => ({ success: false, error: 'engine not ready' }) as never,
+      trace,
+    });
+    await fetchStats();
+    const line = trace.mock.calls[0][0];
+    expect(line).toMatch(/^history-fetch-failed success=false hasData=false keys=success,error error=engine not ready$/);
+    warn.mockRestore();
+  });
+
+  test('取数抛异常 ⇒ 报 threw；不传 trace 时一切照常', async () => {
+    const warn = quiet();
+    const trace = vi.fn();
+    await createHistoryStatsFetcher({
+      store: createHistoryStatsStore(fakeStorage()),
+      fetchRemote: async () => { throw new Error('ipc timeout'); },
+      trace,
+    })();
+    expect(trace.mock.calls[0][0]).toBe('history-fetch-threw error=ipc timeout');
+
+    const noTrace = createHistoryStatsFetcher({
+      store: createHistoryStatsStore(fakeStorage()),
+      fetchRemote: async () => { throw new Error('ipc timeout'); },
+    });
+    expect(await noTrace()).toBeNull();
+    warn.mockRestore();
   });
 });

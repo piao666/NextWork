@@ -375,9 +375,22 @@ const fetchProposalsShared = () => {
 const commitWorkshopHistoryStats = (next: SkillHistoryScanResult): boolean =>
   commitHistoryStats(workshopHistoryCache, next);
 
+/**
+ * 取数留痕 → 落主进程日志。判据 = `[WorkshopView] history-fetch-`。
+ * 模块加载时 `window.electron.log` 可能还没就绪，所以每次调用时再取、再 try。
+ */
+const traceHistoryFetch = (message: string) => {
+  try {
+    window.electron?.log?.fromRenderer?.('info', 'WorkshopView', message);
+  } catch {
+    // 日志通道缺失不该影响主流程
+  }
+};
+
 const fetchWorkshopHistoryStats = createHistoryStatsFetcher({
   store: workshopHistoryCache,
   fetchRemote: () => window.electron.skillWorkshop.historyStatus(),
+  trace: traceHistoryFetch,
 });
 
 /**
@@ -389,6 +402,10 @@ const fetchWorkshopHistoryStats = createHistoryStatsFetcher({
  */
 export const prefetchWorkshopHistory = (): Promise<SkillHistoryScanResult | null> =>
   fetchWorkshopHistoryStats();
+
+/** 模块加载时暂存里有没有值（用于启动留痕，判据 `[WorkshopView] history-cache-boot`）。 */
+const bootCachedHistory = workshopHistoryCache.get();
+traceHistoryFetch(`history-cache-boot hasCached=${Boolean(bootCachedHistory)} reviewedSessions=${bootCachedHistory?.reviewedSessions ?? '(none)'} hasLocalStorage=${(() => { try { return Boolean(window.localStorage); } catch { return false; } })()}`);
 
 /**
  * 空结果能不能覆盖已有快照（2026-11-07 修「切个 tab 回来待处理数据就没了」）。
