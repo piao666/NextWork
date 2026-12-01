@@ -4200,7 +4200,74 @@ const retryFallbackConfigDeliveryOverRpc = async (reason: string): Promise<boole
     || delivery.mode === OpenClawConfigDeliveryMode.Applied;
 };
 
-const executeDeferredGatewayRestart = async (reason: string) => {
+/**
+ * 硬上限路径专用的「执行前重判」，只有 maybeExecuteOrDeferHardCap 判「杀」后
+ * 的那次执行会调用（executeDeferredGatewayRestart 的 fromHardCap）。空闲轮询
+ * 路径不走这里：没有在飞轮，无可保护，照旧立即重启。
+ *
+ * 判定与真正 SIGTERM 之间有天然空窗——config-delivery 回退的 RPC 重试实测
+ * 22s。2026-11-30 现场（诊断包 f298f26e / af4572b2）：17:48:27 判「杀」，
+ * 17:48:48 网关恢复，两条轮 17:48:54/55 立刻续上，17:49:12 仍照 27 秒前的
+ * 判决杀掉。执行前再看一眼：此刻全部在飞轮健康就重新调度，而不是执行过期
+ * 的判决。
+ *
+ * 复用硬上限的顺延额度（DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS），续满即不再
+ * 顺延——有界，不会退化成「永远重启不了」。
+ *
+ * 返回 true = 已重新调度，调用方必须中止本次重启。
+ */
+const deferHardCapRestartIfStillHealthy = (reason: string): boolean => {
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  if (!snapshot || snapshot.activeTurns === 0) return false;
+  if (deferredHardCapHealthyDeferralRounds >= DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS) {
+    console.warn(
+      `${gwDiagTs()} executeDeferredGatewayRestart: healthy-turn deferral budget exhausted`
+      + ` (${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}), proceeding`
+      + ` (activeTurns=${snapshot.activeTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+    );
+    return false;
+  }
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
+  }
+  const defer = shouldDeferHardCapForHealthyTurns({
+    activeTurns: snapshot.activeTurns,
+    youngActiveTurns: snapshot.youngActiveTurns,
+    progressingActiveTurns: snapshot.progressingActiveTurns,
+    pendingTurnStartups: snapshot.pendingTurnStartups,
+    imActiveSessions: snapshot.im.activeSessions,
+    cronBusy,
+    gatewayTickAgeMs: snapshot.tickAgeMs,
+  });
+  if (!defer) return false;
+
+  const nextRound = deferredHardCapHealthyDeferralRounds + 1;
+  console.log(
+    `${gwDiagTs()} executeDeferredGatewayRestart: verdict re-checked — all active turns healthy now,`
+    + ` deferring again (round ${nextRound}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS})`
+    + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+    + `, progressing=${snapshot.progressingActiveTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+  );
+  // 判决已过期：撤销它，回到完整的延迟重启调度（3s 空闲轮询 + 5 分钟硬上限）
+  // ——轮在顺延窗口内跑完时照常 3s 内重启，而不是干等到点。
+  // 顺序不能反：scheduleDeferredGatewayRestart 会把顺延轮数清零（新调度周期），
+  // 那会让下面的上限失效、退化成无限顺延。所以先调度，再把轮数落回去。
+  scheduleDeferredGatewayRestart(reason);
+  deferredHardCapHealthyDeferralRounds = nextRound;
+  return true;
+};
+
+/**
+ * reason 之后的 `options.fromHardCap` 区分调用来源（见函数注释）：只有硬上限
+ * 路径传 true 才做执行前重判；空闲轮询路径没有在飞轮，无可保护，照旧立即重启。
+ */
+const executeDeferredGatewayRestart = async (
+  reason: string,
+  options: { fromHardCap?: boolean } = {},
+) => {
   clearDeferredRestart();
   deferredRestartReason = null;
 
@@ -4212,6 +4279,9 @@ const executeDeferredGatewayRestart = async (reason: string) => {
     );
     return;
   }
+
+  // 硬上限路径：RPC 重试失败后、真正重启前重判（见函数注释）。
+  if (options.fromHardCap && deferHardCapRestartIfStillHealthy(reason)) return;
 
   console.log(
     `${gwDiagTs()} executeDeferredGatewayRestart: performing deferred restart (reason: ${reason})`,
@@ -4324,6 +4394,7 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       pendingTurnStartups: snapshot.pendingTurnStartups,
       imActiveSessions: snapshot.im.activeSessions,
       cronBusy,
+      gatewayTickAgeMs: snapshot.tickAgeMs,
     })
   ) {
     deferredHardCapHealthyDeferralRounds += 1;
@@ -4331,7 +4402,7 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
       + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
       + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
-      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+      + `, pendingStartups=${snapshot.pendingTurnStartups}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
     );
     // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
     // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
@@ -4340,17 +4411,24 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
     }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
     return;
   }
+  // 判「杀」时把证据一并留下：下次误杀能直接对出当时的 tick 年龄 / 各计数，
+  // 不必再靠「没有 deferred 日志」反推（2026-11-30 取证时的缺口）。
+  const forcingEvidence = snapshot
+    ? ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+      + `, progressing=${snapshot.progressingActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}`
+      + `, im=${snapshot.im.activeSessions}, cronBusy=${cronBusy}, tickAgeMs=${snapshot.tickAgeMs})`
+    : ' (no workload snapshot)';
   if (deferredHardCapHealthyDeferralRounds > 0) {
     console.warn(
       `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
-      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   } else {
     console.warn(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   }
-  void executeDeferredGatewayRestart(reason);
+  void executeDeferredGatewayRestart(reason, { fromHardCap: true });
 };
 
 // F4(重启死循环修复)：restart 后等待 last-good 落盘的时间窗。OpenClaw 网关完整启动

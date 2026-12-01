@@ -52,6 +52,13 @@ export type HardCapWorkloadSnapshot = {
   imActiveSessions: number;
   /** 定时任务在跑（引擎侧有 backoff 重跑兜底，保守不参与顺延）。null = 未知。 */
   cronBusy: boolean | null;
+  /**
+   * 网关心跳（tick）距今的毫秒数，null = 尚未收到过心跳 / 未知。
+   *
+   * 2026-11-30 现场的关键反证：网关自己卡死时，「轮 90s 没产出」不是轮 hang
+   * 的证据——是网关没空转发。见 shouldDeferHardCapForHealthyTurns。
+   */
+  gatewayTickAgeMs?: number | null;
 };
 
 /**
@@ -79,12 +86,27 @@ export function shouldDeferHardCapForYoungTurns(snapshot: HardCapWorkloadSnapsho
  * 活动算进 progressing），所以用 young+progressing ≥ activeTurns 判「全部
  * 健康」，宁可多顺延也不误杀。IM / cron 仍保守不参与（无进度信号）。
  * 消费方是 main.ts 的可续期顺延（有轮数上限，不会退化成死循环）。
+ *
+ * 2026-11-30 补充（诊断包 f298f26e / af4572b2）：网关自身卡死时的静默豁免。
+ * 现场网关启动期 `sidecars.control-ui-assets` 单步耗时 295s、事件循环满载，
+ * 自身心跳迟到 112s；两条在飞轮分别 142s / 104s 无产出，被判成 hang 直接
+ * SIGTERM。实际两条轮都健康——网关 17:48:48 一恢复，它们在 17:48:54/55 立刻
+ * 续上，但判决已在 27 秒前做出。「轮没产出」可能只是网关没空转发，不是轮
+ * hang 的证据：网关心跳也迟到超过静默阈值时，静默归因于网关，不判轮 hang。
+ * 仍须有轮在飞才豁免——没有轮就没有可保护的对象，照旧执行。
  */
 export function shouldDeferHardCapForHealthyTurns(snapshot: HardCapWorkloadSnapshot): boolean {
   if (snapshot.cronBusy === true) return false;
   if (snapshot.imActiveSessions > 0) return false;
   const progressing = snapshot.progressingActiveTurns ?? 0;
   if (snapshot.activeTurns > 0) {
+    // 网关自身停摆：此刻没有任何轮能产出，静默不能算到轮头上。
+    if (
+      snapshot.gatewayTickAgeMs != null
+      && snapshot.gatewayTickAgeMs > GATEWAY_STALL_TICK_AGE_MS
+    ) {
+      return true;
+    }
     // 全部登记轮要么年轻要么在推进 → 健康，可顺延。存在任何一条
     // 「既不年轻又无近期产出」的轮（真 hang）→ 立刻杀，保持原语义。
     return snapshot.youngActiveTurns + progressing >= snapshot.activeTurns;
@@ -92,3 +114,10 @@ export function shouldDeferHardCapForHealthyTurns(snapshot: HardCapWorkloadSnaps
   // 无登记轮：纯起步窗口仍算有活跃证据（与年轻轮判定同口径）。
   return snapshot.pendingTurnStartups > 0;
 }
+
+/**
+ * 网关「自身停摆」的判据：网关心跳距今超过该值。与 adapter 侧轮的进度保鲜期
+ * RESTART_GATE_PROGRESS_STALE_MS（90s）同口径——网关整整一个静默窗口没心跳，
+ * 说明整段静默网关都没在工作，轮没产出不能归因于轮。
+ */
+const GATEWAY_STALL_TICK_AGE_MS = 90_000;
