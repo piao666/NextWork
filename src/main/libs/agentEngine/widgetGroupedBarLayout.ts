@@ -245,7 +245,7 @@ const findCategoryLabels = (texts: TextEl[], categories: string[], baseline: num
  * 布局坏了，四根柱全挤进左块（右块的柱还按右块刻度高），右块只剩空坐标轴。
  * 判据（任一成立即视为多块小图，不动）：
  *   - 同一类目名在基线下方出现不止一次（每块各写一份 x 轴标签）；
- *   - 同一类目的柱之间夹着一条从基线往上的竖线（另一块的 y 轴）。
+ *   - 有一条从基线往上的竖线（另一块的 y 轴）把每个类目的柱都分在它左右两侧。
  */
 const isSmallMultiples = (svg: string, texts: TextEl[], groups: Map<string, Bar[]>, baseline: number): boolean => {
   const categories = new Set(groups.keys());
@@ -266,15 +266,11 @@ const isSmallMultiples = (svg: string, texts: TextEl[], groups: Map<string, Bar[
     if (Math.abs(Math.max(y1, y2) - baseline) > ALIGN_TOLERANCE_PX || Math.abs(y2 - y1) < 20) continue;
     axisXs.push(x1);
   }
-  for (const group of groups.values()) {
-    const sorted = [...group].sort((a, b) => a.x - b.x);
-    for (let i = 1; i < sorted.length; i += 1) {
-      const gapLeft = sorted[i - 1].x + sorted[i - 1].w;
-      const gapRight = sorted[i].x;
-      if (axisXs.some(x => x > gapLeft + 0.5 && x < gapRight - 0.5)) return true;
-    }
-  }
-  return false;
+  // 分隔两块的 y 轴会把「每一个」类目都劈成左右两半。只有个别组跨过去不算：0ff7619e 首组
+  // 第一根柱伸到主 y 轴左边（x=46–58，y 轴 60），主轴就夹在星期一 A / B 之间，那正是要修的坏布局。
+  const splitsGroup = (axisX: number, group: Bar[]) =>
+    group.some(bar => bar.x + bar.w <= axisX - 0.5) && group.some(bar => bar.x >= axisX + 0.5);
+  return axisXs.some(axisX => [...groups.values()].every(group => splitsGroup(axisX, group)));
 };
 
 type Bands = { centers: number[]; step: number; moveLabels: boolean };
