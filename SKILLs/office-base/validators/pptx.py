@@ -9,12 +9,13 @@ from helpers import opc_target, rels_source_part, safe_extract
 
 from .base import BaseSchemaValidator
 
-
 class PPTXSchemaValidator(BaseSchemaValidator):
 
     PRESENTATIONML_NAMESPACE = (
         "http://schemas.openxmlformats.org/presentationml/2006/main"
     )
+
+    DRAWINGML_NAMESPACE = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
     ELEMENT_RELATIONSHIP_TYPES = {
         "sldid": "slide",
@@ -70,6 +71,9 @@ class PPTXSchemaValidator(BaseSchemaValidator):
             all_valid = False
 
         if not self.validate_slides():
+            all_valid = False
+
+        if not self.validate_geometry():
             all_valid = False
 
         return all_valid
@@ -480,6 +484,87 @@ class PPTXSchemaValidator(BaseSchemaValidator):
             if self.verbose:
                 print("PASSED - All slides have exactly one slideLayout reference")
             return True
+
+    def validate_geometry(self):
+        """形状几何的「硬伤」检查（schema 层看不到的那一类）。
+
+        判据与 SKILLs/pptx/scripts/qa_deck.py 同源（后者是本项的主入口，
+        报错更细、可执行）。这里只放两条最严重、且**一定是错误**的：
+          1. 形状 bbox 完全落在画布外（或宽/高为负）—— 用户根本看不见
+          2. <p:sldSz> 缺失（无法确定画布，越界检查全部失效）
+
+        重叠 / 文本溢出 / 字号这类「程度问题」不放在 schema 校验器里：
+        阈值需要按 deck 调整，放进来会让 validate.py 对合格 deck 报 FAIL，
+        应由 qa_deck.py 承担（它带 --overlap-ratio 等参数）。
+        """
+        import lxml.etree
+
+        problems: list[str] = []
+        pres_path = self.unpacked_dir / "ppt" / "presentation.xml"
+        try:
+            pres = lxml.etree.parse(str(pres_path)).getroot()
+        except (OSError, lxml.etree.XMLSyntaxError):
+            pres = None
+
+        ns = {"p": self.PRESENTATIONML_NAMESPACE, "a": self.DRAWINGML_NAMESPACE}
+        sld_sz = pres.find(f"{{{self.PRESENTATIONML_NAMESPACE}}}sldSz") if pres is not None else None
+        if sld_sz is None or sld_sz.get("cx") is None or sld_sz.get("cy") is None:
+            print("FAILED - ppt/presentation.xml has no <p:sldSz cx= cy=>; "
+                  "canvas size is unknown, so no out-of-canvas check can run")
+            print("  Fix: write <p:sldSz cx=\"12192000\" cy=\"6858000\"/> (13.33\"×7.5\") "
+                  "or the size your deck actually uses")
+            return False
+        canvas_w = int(sld_sz.get("cx"))
+        canvas_h = int(sld_sz.get("cy"))
+
+        for slide in sorted(self.unpacked_dir.glob("ppt/slides/slide*.xml")):
+            relative = slide.relative_to(self.unpacked_dir).as_posix()
+            try:
+                root = lxml.etree.parse(str(slide)).getroot()
+            except lxml.etree.XMLSyntaxError:
+                continue
+            for shape in root.xpath(".//p:spTree/*[self::p:sp or self::p:pic or self::p:graphicFrame]", namespaces=ns):
+                name = ""
+                for el in shape.iter():
+                    if el.get("name"):
+                        name = el.get("name")
+                        break
+                xfrm = shape.find(".//a:xfrm", namespaces=ns)
+                if xfrm is None:
+                    continue
+                off = xfrm.find("a:off", namespaces=ns)
+                ext = xfrm.find("a:ext", namespaces=ns)
+                if off is None or ext is None:
+                    continue
+                try:
+                    x = int(off.get("x")); y = int(off.get("y"))
+                    cx = int(ext.get("cx")); cy = int(ext.get("cy"))
+                except (TypeError, ValueError):
+                    continue
+                if cx < 0 or cy < 0:
+                    problems.append(
+                        f"  {relative}: shape {name!r} has a negative size (cx={cx}, cy={cy})"
+                    )
+                    continue
+                # 完全在画布外的形状：用户看不见，几乎总是坐标算错
+                if cx > 0 and cy > 0 and (x >= canvas_w or y >= canvas_h or x + cx <= 0 or y + cy <= 0):
+                    problems.append(
+                        f"  {relative}: shape {name!r} sits entirely outside the "
+                        f"{canvas_w}×{canvas_h} EMU canvas (x={x} y={y} w={cx} h={cy}) — "
+                        f"nobody can see it"
+                    )
+
+        if problems:
+            print(f"FAILED - Found {len(problems)} shape(s) with impossible geometry:")
+            for message in problems:
+                self._print_line(message, 240)
+            print("  Fix: correct the x/y/w/h in the generator; pptxgenjs writes "
+                  "out-of-canvas coordinates without clamping")
+            return False
+
+        if self.verbose:
+            print("PASSED - Every shape sits inside the canvas with a positive size")
+        return True
 
     def validate_notes_slide_references(self):
         import lxml.etree

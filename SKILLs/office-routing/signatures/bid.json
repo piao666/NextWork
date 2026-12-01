@@ -47,12 +47,32 @@
   },
   "fonts": {
     "body": "宋体",
+    "bodyLatin": "Times New Roman",
     "heading1": "黑体",
     "heading2": "黑体",
     "heading3": "宋体",
+    "headingLatin": "Arial",
     "cover": "宋体",
     "table": "宋体",
     "footer": "宋体"
+  },
+  "figure": {
+    "maxWidthPx": 580,
+    "maxHeightPx": 930,
+    "align": "center",
+    "captionPosition": "below",
+    "captionFontSizePt": 9,
+    "captionNumbering": "图 {n}",
+    "wrapInParagraph": true,
+    "requireBase64": true,
+    "preserveAspectRatio": true,
+    "note": "标书版心 157.02mm × 246.2mm ≈ 594 × 930px（96 DPI），比通用文档宽 10.4mm。maxWidthPx 取 580（留 14px 余量），比 general-doc 的 540 宽 40px——技术标里的系统架构图、进度甘特图信息密度高，能放满版心就不要缩。maxHeightPx 930 与 general-doc 相同（同为 A4 纵向、版心高相同）。"
+  },
+  "s3": {
+    "orientation": "portrait",
+    "font": "宋体",
+    "fontSizeHalfPt": 24,
+    "note": "标书正文沿用宋体小四（12pt / 24 half-pt）。**必须显式写**：父签名 general-doc 的 s3.fontSizeHalfPt 已下调到 21（10.5pt），不覆盖会让 S3 用 10.5pt 生成正文，与本文件 body.fontSizePt=12 打架。页边距需跑 apply-signature.py --signature bid 才会生效（convert.mjs 默认边距与标书不同）。"
   },
   "body": {
     "fontSizePt": 12,
@@ -68,7 +88,8 @@
       "spaceBeforePt": 12,
       "spaceAfterPt": 6,
       "pageBreakBefore": true,
-      "note": "一级章节另起页，便于评委翻查与分册打印"
+      "engineSupport": true,
+      "engineSupportNote": "S2 层做不到（引擎不认 CSS page-break-before，见 rules/engine-constraints.md §6），但 apply-signature.py 后处理已实现：按本字段在一级标题段落插 w:pageBreakBefore。2026-12-01 实测生效（bid 产物 pageBreakApplied.h1=1，其他签名为 0）。必须跑后处理才生效，只跑 convert.mjs 不会另起页。"
     },
     "h2": {
       "fontSizePt": 14,

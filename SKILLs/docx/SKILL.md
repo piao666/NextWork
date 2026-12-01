@@ -74,7 +74,9 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 <!-- nextclaw-mod: 2026-11-27 替换上游渲染校验段。原文让模型跑 soffice + pdftoppm，本机两者都没有，
      模型试一遍失败后容易连校验一起放弃。改为直连 office-base 三道门禁（实测两份运行时均可跑）。 -->
 
-**本机没有 `soffice` / `pdftoppm` / `zip`，渲染成图片这条路是死的，不要探测。**
+**本机没有 `soffice` / `pdftoppm` / `zip`，不要探测它们。**
+但**渲染成图片这条路不是死的** —— 走 Windows 上的 Word / WPS COM 导出（见下文
+[产物本体渲染门禁](#产物本体渲染门禁必做与上面的结构校验并列)），那是交付前必做的一步。
 校验一律走 `office-base`（纯 Python + vendored defusedxml，两份运行时实测 PASSED）：
 
 ```bash
@@ -107,6 +109,117 @@ PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
 **通过判据是退出码，不是文字。三个都 0 才算合格。** 任一失败就是交付物不合格，修生成器重出，不得报告成品。
 
 正式文档还应核版式是否等于 signature 声明值（`office-routing/scripts/apply-signature.py` 会输出实测 `textBoxMm`）。
+
+### 产物本体渲染门禁（必做，与上面的结构校验并列）
+
+<!-- nextclaw-mod: 2026-11-30 新增（F-04）。评测结论：Office 专项题里本产品三题 0/3
+     渲染过自己的产物，QA 全部停在 XML / 哈希 / schema 级结构检查；竞品每题都是
+     「渲染成图 → 肉眼看 → 发现问题 → 修 → 重渲染」。上文的四道门禁只能证明包是合法、
+     文本齐全，证明不了那一页排得好不好看。缺的是「用眼睛看」这一步，不是数据。
+     上一版把「转图片」判为整条死路，是漏了 Windows 上 Word / WPS COM 导出这条路。 -->
+
+**结构 QA 通过 ≠ 观感合格。两者都要过；只过前者不算交付。**
+
+> 同目录的 `pptx` 技能自带 `scripts/render_preview.ps1` 已把「产物 → 逐页 PNG」固化下来
+> （三级降级 + 结构化摘要 + 安全关窗）。docx / xlsx 的渲染步骤照上面的路径手跑即可，
+> 需要参考写法或摘要格式时看那个脚本。
+
+上面的四道门禁查的是包结构、文本量、标题串写，**查不出**：正文压到页脚、表格跨页后表头丢失、
+图片被拉伸变形、字号过大导致孤字成行、行高不足把字切掉、段间距把内容挤到下一页、页边距被顶破。
+这些只有把文档渲染成图片、逐页看才能发现。
+
+**交付前必须做：渲染自己的产物 → 用看图工具逐页看 → 发现问题 → 修生成器 → 重渲染。**
+不许只看结构校验通过就交付，也不许用「读 XML 里有没有这段字」冒充看图。
+
+渲染路径（三级降级，按顺序探测，如实报告实际走了哪一级）：
+
+1. **Word COM → PDF → 图片**（首选，真正渲染 DOCX 本体）：
+   ```powershell
+   $word = $null
+   try { $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }
+   catch { $word = New-Object -ComObject Word.Application }
+   $doc = $null
+   try {
+       $doc = $word.Documents.Open($src, $false, $true)   # ReadOnly=$true
+       $doc.ExportAsFixedFormat($pdf, 17)                 # 17 = wdExportFormatPDF
+   } finally {
+       if ($doc) { $doc.Close($false) }                   # 只关自己的文档
+   }
+   ```
+   **PDF → PNG 必须用 Windows 自带的 WinRT PDF 渲染器，不要用 Edge 打开 PDF**：
+   `msedge --screenshot` 打开 `file:///...pdf` 只输出一张空白页（实测；Edge headless 不带
+   PDF 插件）。下面的脚本实测可跑（2026-11-30，`doc.docx` → 1 页 1240px PNG，内容完整），
+   直接抄用、只改开头两个路径，**不要现场重写**。
+   **必须用 Windows PowerShell 5.1 执行**（PowerShell 7 加载不到这些 WinRT 类型）：
+
+   ```powershell
+   # 存成 render_pdf.ps1，然后：
+   # & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File render_pdf.ps1
+   $ErrorActionPreference = 'Stop'
+   Add-Type -AssemblyName System.Runtime.WindowsRuntime
+   $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+   $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+   $null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]
+   $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+   $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+
+   $pdfPath = 'C:\abs\out.pdf'
+   $outDir  = 'C:\abs\preview'
+   if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
+
+   # 取 AsTask 重载：泛型（IAsyncOperation<T>）与无返回值（IAsyncAction）必须分开取，
+   # 混用会报「无法将 ComObject 转换为 IAsyncOperation`1」。
+   $m = [System.WindowsRuntimeSystemExtensions].GetMethods()
+   $asTaskGeneric = ($m | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+       $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+   $asTaskAction  = ($m | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+       $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+
+   function Await($op, $t) {
+       $task = $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result
+   }
+   function AwaitAction($action) { $asTaskAction.Invoke($null, @($action)).Wait() }
+
+   $file   = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+   $pdfDoc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+   for ($i = 0; $i -lt $pdfDoc.PageCount; $i++) {
+       $page   = $pdfDoc.GetPage($i)
+       $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+       $opts   = [Windows.Data.Pdf.PdfPageRenderOptions]::new()
+       $opts.DestinationWidth = [uint32]1240
+       AwaitAction ($page.RenderToStreamAsync($stream, $opts))
+       $stream.Seek(0)
+       $reader = [Windows.Storage.Streams.DataReader]::new($stream)
+       $size   = [uint32]$stream.Size
+       Await ($reader.LoadAsync($size)) ([uint32]) | Out-Null
+       $bytes = New-Object byte[] $size
+       $reader.ReadBytes($bytes)
+       $out = Join-Path $outDir ('page-{0:D2}.png' -f ($i + 1))
+       [System.IO.File]::WriteAllBytes($out, $bytes)
+       $reader.Dispose(); $stream.Dispose()
+       Write-Output $out
+   }
+   # WinRT 在进程退出时偶发 0xC0000005（access violation，退出码 -1073741819），
+   # PNG 其实已经写完了。普通 `exit 0` 压不住，必须用 Environment.Exit(0)。
+   [Environment]::Exit(0)
+   ```
+   两个坑已踩过：`PdfPage` **没有** `Close()` 方法（调了报 MethodNotFound）；
+   `RenderToStreamAsync` 返回的是非泛型 `IAsyncAction`，不能走泛型 `Await`。
+2. **WPS 文字 COM**（次选，同样渲染本体）：ProgID `KWPS.Application`（文字）。
+   方法名与上面一致（`Documents.Open` / `ExportAsFixedFormat` / `Close`）。
+3. **Edge headless 渲染 HTML 等价预览**（兜底）：把段落/表格还原成 HTML 再截图
+   （`msedge --headless=new --screenshot=... --window-size=1240,1754 "file:///C:/abs/page.html"`）。
+   **这一级必须在回复里显式标注「非本体渲染」** —— 它渲染的不是 `.docx` 本体，
+   字体、行高、分页、图文环绕全都不还原，观感结论不得等同于 Word 里的实际效果。
+
+安全条款（与下文「硬规则：绝不退出 Office COM」一致，不得绕过）：**只 `Document.Close()`，
+绝不调用应用的退出方法**。用户已开着 Word 时 COM 会附着到用户正在用的那个实例，
+退出应用等于关掉用户自己的窗口。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')`
+探测，已存在实例时只操作自己打开的那一份。
+
+交付回复里写清一句渲染结论，例如「已渲染 7 页并逐页目检，修掉第 3 页表格压页脚后重渲染」；
+走了兜底级就写「非本体渲染，仅供文字核对，排版仍需 Word / WPS 打开确认」。
+**没渲染就别声称检查过版面。**
 
 ## Editing existing documents
 
@@ -280,7 +393,9 @@ python -c "import sys,zipfile,xml.dom.minidom as m;z=zipfile.ZipFile(sys.argv[1]
 
 打印 `OK` 才说明每个 XML part 都良构。失败就是交付物不合格，改生成器重出，不得报告成品。
 
-**转图片** —— 这条路是死的（`soffice` + `pdftoppm` 都没有），别浪费轮次。要目视核对就退回读 OOXML 文本 + 看文件大小结构；要 PDF 就直接用 `pdf` 技能生成，别从 `.docx` 转。
+**转图片** —— 不要走 `soffice` + `pdftoppm`（都没有），改走 Word / WPS COM 导出 PDF 再转图，
+完整步骤与安全条款见上文 [产物本体渲染门禁](#产物本体渲染门禁必做与上面的结构校验并列)。
+这一步是**交付前必做**，不是可选项。
 
 ### 上游脚本的可用性说明
 

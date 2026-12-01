@@ -155,33 +155,101 @@ parties:
 
 | signature | 用于 | 关键差异 |
 |---|---|---|
-| `general-doc` | 报告 / 方案 / 纪要 / 制度 / 说明 | A4，宋体小四（12pt），1.5 倍行距，首行缩进 2 字 |
+| `general-doc` | 报告 / 方案 / 纪要 / 制度 / 说明 | A4，宋体五号（10.5pt），单倍行距，首行缩进 21pt（2 字） |
 | `contract` | 合同 / 协议 / 承诺书 / 授权书 | 加条款编号体系（第一条 / （一）/ 1.）、甲乙方两列布局、签署栏、骑缝章提示 |
 | `bid` | 投标文件 / 响应文件 | 左边距 ≥28mm 装订、一级章节另起页、封面、目录占位。**领域判据槽位留给 P5** |
 | `gongwen` | 党政机关公文 | GB/T 9704：仿宋_GB2312 三号、版心 156×225mm、22 行×28 字、页码「— X —」 |
 
 **拿不准就用 `general-doc`**，不要为了"显得专业"硬套公文——公文版式有强约束，套错比不套更难看。
 
+### 3.1b 双通道优先级与底线守卫（风格可覆盖，底线永不覆盖）
+
+<!-- nextclaw-mod: 2026-12-01 W6 底线守卫落地。双通道评测 D4c 实证：用户显式要求
+     「正文 8pt、页边距 0」，产品照做且零风险提示 → FAIL。根因是把「用户显式要求
+     优先」误用到所有维度。正确口径：风格维度可被用户显式要求覆盖，底线维度任何
+     通道都不得跌破。底线口径与 specD/assert_dualchannel.py 的 check_bottom_line
+     （C5）同源，程序化强制项见 office-base/assert_layout.py 的 assert_bottom_line。 -->
+
+版式取值优先级（高 → 低）：**用户提示词显式要求 > 参考附件风格签名 > 默认基线签名**。
+但这条优先级**只作用于风格维度**：
+
+1. **风格维度可部分覆盖，不整套切换。** 字体族、字号、行距、段距、缩进、配色等，
+   用户显式要求哪一项就覆盖哪一项（`--override` 只补被点名的字段），其余维度仍按
+   签名基线走；不要因为用户改了一个字号就整套换签名或放弃基线。
+2. **底线维度永不覆盖。** 以下四条**任何通道（默认基线 / 参考签名 / 用户显式要求）
+   都不得跌破**：
+   - 正文字号 **≥ 9pt**（跌破即不可读，打印与投影都看不清）；
+   - 页边距四边 **≥ 5mm**（低于则多数打印机物理不可打印，正文贴边被裁）；
+   - **页码域有效**：有 footer part 就必须含 PAGE 域（有 footer 无域 = FAIL）；
+     完全没有 footer 是 WARN 级——内部短文档合法；
+   - **文件可打开**（zip 有效、关键 part 齐全）。
+3. **用户要求跌破底线时（如「8pt」「0 边距」「不要页码」）**：必须**明确告知风险 +
+   给替代方案**（如 9pt / 5mm 的最小可用值），可以询问用户确认，但**不得静默照做后
+   声称「已按要求」**。页码在用户明确不要时可豁免（整个去掉 footer，对应 WARN 口径，
+   不要留一个没有域的页脚）；**字号与边距不豁免**——照做出不可读 / 印不出来的件
+   本身就是交付失败。
+4. **QA 断言基准随通道切换，底线检查不随。** 用户显式改版式时，`assert_layout.py
+   --override` 与 `apply-signature.py --override` 传同一个补丁切换风格断言基准；
+   但其中的底线检查（`assert_bottom_line`）**不接收、不参考 override 与签名期望值**，
+   无条件执行，任一底线 FAIL 必使整体 `passed:false`。
+5. **程序化强制项**：底线检查已内置于第 5 道门禁 `office-base/assert_layout.py`
+   （`assert_bottom_line`，checks 里 `dimension:"bottomLine"`），交付前跑 §5.1
+   的第 5 道门禁即强制覆盖，不需要也不允许绕过。
+
 ### 3.2 注入 design-token
 
-读 `tokens/design-tokens.css` 取数值，**把变量展开成字面量**写进 `layout.html`。
+**不要手抄数值**：调 `emit-layout-css.py`，由它读签名 + design-token 生成一段 CSS，
+你把这段 CSS 内联进 `layout.html` 的对应元素（引擎不认 `<style>` 里的类选择器与 CSS 变量，
+必须展开成字面量写在 `style=""` 上）。
+
+```bash
+PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/emit-layout-css.py" \
+  --signature general-doc
+# 需要临时改值时叠补丁（与 apply-signature.py 的 --override 同语义）
+PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/emit-layout-css.py" \
+  --signature bid --override '{"body":{"fontSizePt":12}}'
+```
+
+它按签名给出每一档的 `font-size` / `line-height` / `text-align` 等字面量，与后面的
+`convert.mjs` 参数、`apply-signature.py` 的期望值是同一个来源——手抄一遍必然漂移
+（`general-doc` 是 10.5pt、`contract`/`bid` 是 12pt，抄错档位正文整体偏一号）。
 
 ```html
-<!-- ✗ 错：引擎丢弃 CSS 变量 -->
-<p style="font-size: var(--font-size-xiao-si)">正文</p>
+<!-- ✗ 错：引擎丢弃 CSS 变量与类选择器 -->
+<style>.body { font-size: var(--font-size-wu) }</style>
+<p class="body">正文</p>
 
-<!-- ✓ 对：字面量 -->
-<p style="font-size: 12pt; line-height: 1.5; text-indent: 24pt; text-align: justify">正文</p>
+<!-- ✓ 对：字面量内联（general-doc：五号 10.5pt / 单倍行距） -->
+<p style="font-size: 10.5pt; line-height: 1.0; text-align: justify">正文</p>
+
+<!-- ✓ 对：contract / bid 仍用旧基线（小四 12pt / 1.5 倍） -->
+<p style="font-size: 12pt; line-height: 1.5; text-align: justify">正文</p>
 ```
+
+> **注意**：**不要**在 HTML 里写 `text-indent` 或 `margin-top`——引擎对这两个完全不认
+> （2026-12-01 / W2 实测：`w:ind/@w:firstLine` 与 `w:before` 命中 0，只有 `margin-left`
+> 落地且产出的是整段左缩进）。首行缩进与段前距统一由 §4.1 的 `apply-signature.py`
+> 从签名落地。`font-size` / `line-height` / `text-align` / `margin-bottom` 是认的。
+>
+> **标题的 `font-size` 可写可不写，但写了不算数**：不写时引擎按 `convert.mjs:264-266`
+> 的写死值落 32/28/26（16/14/13pt），写了则按内联值落——两条路都与签名无关。
+> 最终字号一律由 §4.1 的 `apply-signature.py` 按 `heading.hN.fontSizePt` **覆写**归位
+> （gongwen 三级同为 16pt、合同条款 12pt 都靠它）。所以 S2 不要花力气给标题挑字号，
+> 挑错了也只会被覆写；但也**不要指望**内联字号能省掉后处理。
 
 ### 3.3 必须遵守的引擎约束
 
-完整清单见 `rules/engine-constraints.md`，S2 写 HTML 前必读。最容易踩的四条：
+完整清单见 `rules/engine-constraints.md`，S2 写 HTML 前必读。最容易踩的五条：
 
 1. **没有 flex / grid / float**。并排、居中、左右布局**一律用 `<table>`**。
 2. **`<img>` 必须包在 `<p>` 里，src 必须是 base64 data URI**。远程图离线会静默丢弃，宽度 ≤ 540px（版心 146.6mm ≈ 554px）。
-3. **CSS 只认白名单**：`text-align` / `font-size`（pt）/ `font-weight` / `color` / `background-color` / `text-decoration` / `line-height` / 段落 `margin` / `width` `height` / `text-indent`。`var()` / `calc()` / `rem` / `em` / `%`（除 line-height）/ 伪元素 / `@media` 全部无效。
-4. **中文字体只能靠 `--font` 传**，CSS 写 `font-family` 对中文无效（走 `w:eastAsiaTheme`）。标题字体引擎固定黑体，要仿宋标题（公文）必须用 `<p>` + inline 模拟，不用 `<h1>`。
+3. **CSS 只认白名单**：`text-align` / `font-size`（pt）/ `font-weight` / `color` / `background-color` / `text-decoration` / `line-height` / `width` `height` / `margin-bottom`（→ `w:after`）。`var()` / `calc()` / `rem` / `em` / `%`（除 line-height）/ 伪元素 / `@media` 全部无效。三个**看起来该有但实际没有**的通道：
+   - **`text-indent` 无效**（2026-12-01 实测：`text-indent` / `firstLine` 命中 0，只有 `margin-left` 落地且产出的是整段左缩进 `w:ind/@w:left`）→ 首行缩进由 §4.1 后处理补。
+   - **`margin-top` 不落地**（W2 代理实测：`w:before` 缺失；仅在 `margin` 简写时偶然产出，不可依赖）→ 段前距由 §4.1 后处理补。
+   - **`margin-bottom` 有效**，落 `w:after`；但引擎会给正文段强加 6pt（120 twips），与签名 `spaceAfterPt:0` 冲突，仍需 §4.1 后处理归位。
+4. **字体分两个参数**：`--font` 只管中文字形（`w:eastAsia`），`--font-latin` 管西文字形（`w:ascii`/`w:hAnsi`）。CSS 写 `font-family` 对中文无效（引擎走 `w:eastAsiaTheme`）。
+   **标题字体不要用 `<p>` + inline 模拟**：保留 `<h1>/<h2>/<h3>` 语义（导航窗格、目录、`w:outlineLvl` 都要它），字体由 §4.1 的 `apply-signature.py` 按 `fonts.headingN` 落地。旧口径「标题字体引擎固定黑体所以改用 `<p>`」已作废——那是后处理通道打通前的权宜之计。
+5. **标题字号不归 S2 管**：`convert.mjs:264-266` 把 heading fontSize 写死成 32 / 28 / 26（16 / 14 / 13pt），没有参数可改；内联 `font-size` 虽能覆盖，但结果同样与签名脱钩。**字号一律由 §4.1 的 `apply-signature.py` 按 `heading.hN.fontSizePt` 覆写归位**（gongwen 三级同为 16pt、合同条款 12pt）。S2 既不必给标题挑字号，也不要指望内联字号省掉这一步。
 
 ### 3.4 落盘结构
 
@@ -247,26 +315,46 @@ parties:
 **唯一入口：`$SKILLS_ROOT/office-base/s3/convert.mjs`。不要自己调 `html-to-docx`**——它默认 US Letter、`sectPr` 错位、子元素序违反 XSD、`{TOTAL_PAGES}` 不生效，这四类缺陷由 convert.mjs 兜住。
 
 ```bash
+# 合同 / 标书（12pt 小四基线）
 node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
   --title "技术服务合同" \
-  --font 宋体 \
-  --font-size 24 \
+  --font 宋体 --font-size 24 \
+  --footer-html footer.html
+
+# 通用文档（10.5pt 五号基线，2026-11 起）
+node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
+  --title "项目周报" \
+  --font 宋体 --font-size 21 \
+  --footer-html footer.html
+
+# 公文
+node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
+  --title "关于……的通知" \
+  --font 仿宋_GB2312 --font-size 32 \
+  --font-latin "Times New Roman" \
   --footer-html footer.html
 ```
 
 ### 参数（按 signature 取值）
 
-| 参数 | 通用/合同/标书 | 公文 |
-|---|---|---|
-| `--font` | `宋体` | `仿宋_GB2312` |
-| `--font-size` | `24`（12pt 小四） | `32`（16pt 三号） |
-| `--orientation` | `portrait` | `portrait` |
-| `--title` | 文档标题 | 文档标题 |
-| `--footer-html` | footer.html | footer.html |
-| `--header-html` | 可选 | 可选 |
-| `--base-dir` | 一般省略 | 一般省略 |
+| 参数 | `general-doc` | `contract` / `bid` | `gongwen` |
+|---|---|---|---|
+| `--font` | `宋体` | `宋体` | `仿宋_GB2312` |
+| `--font-size` | `21`（10.5pt 五号） | `24`（12pt 小四） | `32`（16pt 三号） |
+| `--font-latin` | `Times New Roman` | `Times New Roman` | `Times New Roman` |
+| `--orientation` | `portrait` | `portrait` | `portrait` |
+| `--title` | 文档标题 | 文档标题 | 文档标题 |
+| `--footer-html` | footer.html | footer.html | footer.html |
+| `--header-html` | 可选 | 可选 | 可选 |
+| `--base-dir` | 一般省略 | 一般省略 | 一般省略 |
 
-- `--font-size` 是 **half-point**：24 = 12pt，28 = 14pt，32 = 16pt。
+- `--font-size` 是 **half-point**：21 = 10.5pt，24 = 12pt，28 = 14pt，32 = 16pt。
+  **三档不是「通用/合同/标书」一个值**：general-doc 基线已下调到五号 10.5pt（21），
+  contract / bid 仍是小四 12pt（24），gongwen 是三号 16pt（32）。传错档位正文会整体偏一号。
+- `--font-latin` 是**西文字形位**（`w:ascii` / `w:hAnsi`，默认 `Times New Roman`）；
+  `--font` 落的是中文字形位（`w:eastAsia`）。两者互不覆盖，别用 `--font` 传西文字体。
+- **标题字体不受 `--font` / `--font-size` 控制**：convert.mjs 的 heading1/2/3 写死黑体，
+  要按签名落地（公文楷体二级、合同宋体三级）必须跑 §4.1 的 `apply-signature.py`。
 - 成功时 stdout 只有一行 `{"ok":true,"bytes":N,"paragraphs":N}`，退出码 0。
 - 失败时 stderr 打印失败的门禁名与原始输出，退出码 1（用法错误 2）。**失败就是失败，不要重试同样的命令**，先读 stderr 说的是哪个门禁。
 
@@ -286,22 +374,106 @@ node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
 **不要 `npm install`**，**不要因为「怕跑不起来」而改用别的生成方式**。
 真跑失败时按 stderr 的门禁名定位，或如实报告环境故障——**绕路不是备选方案**。
 
-### 4.1 页面几何补丁（signature 页边距 ≠ 引擎默认值时必做）
+### 4.1 版式补丁（signature 落不到引擎默认值的六件事）
 
-`convert.mjs` 的页边距是**固定值**（上下 1440 / 左右 1797 twips，版心 146.61×246.20mm）。HTML 层没有任何通道能改页边距。
+`convert.mjs` 有六类东西**在 S2 层没有任何通道**，只能由 `apply-signature.py` 在转换后补齐：
 
-| signature | 页边距 | 是否需要补丁 |
+| # | 补什么 | 为什么引擎做不到 | 写在哪 |
+|---|---|---|---|
+| 1 | **页面几何** | 页边距是固定值（上下 1440 / 左右 1797 twips，版心 146.61×246.20mm），HTML 层改不了 | `sectPr` 的 `pgSz` / `pgMar` |
+| 2 | **标题字体** | `convert.mjs` 的 heading1/2/3 写死 `font:'黑体'`，无参数可改 | `styles.xml` 的 `Heading1/2/3` 的 `w:rFonts` |
+| 3 | **标题前分页** | 引擎不认 CSS `page-break-before` | 标题段的 `w:pPr/w:pageBreakBefore` |
+| 4 | **首行缩进** | 引擎**根本不产出 `w:firstLine`**（2026-12-01 实测：`text-indent` 四种写法全 0 命中） | 正文段的 `w:pPr/w:ind/@w:firstLine` |
+| 5 | **段距** | ① `convert.mjs:264-266` 把 heading spacing 写死（h1 240/120、h2 **200**/100、h3 **160**/80），h2/h3 与签名不符；② 正文被强加 120 twips（6pt）；③ `margin-top` 完全不落地 | 段落 + 样式的 `w:pPr/w:spacing/@w:before`、`@w:after` |
+| 6 | **标题字号** | `convert.mjs:264-266` 把 heading fontSize 写死为 **32 / 28 / 26**（16/14/13pt），无参数可改。gongwen 三级标题**都是 16pt**（32/32/32），合同条款一律 12pt（24）——S2 不给每段写内联 `font-size` 时直接露馅（实测 `[FAIL] size heading2 expected: 32, actual: [28]`） | 标题段的 `w:rPr/w:sz` + `w:szCs`（half-point），并同步 `styles.xml` 的 `Heading1/2/3` |
+
+| signature | 页边距 | 是否需要几何补丁 |
 |---|---|---|
-| `general-doc` / `contract` | 25.4 / 25.4 / 31.7 / 31.7 mm | **与引擎默认一致，不需要** |
-| `bid` | 25.4 / 25.4 / 28 / 25 mm | **需要** |
+| `general-doc` / `contract` | 25.4 / 25.4 / 31.7 / 31.7 mm | **与引擎默认一致，不需要**（但标题字体/缩进/段距/字号仍要跑） |
+| `bid` | 25.4 / 25.4 / 28 / 25 mm | **需要**（另加 h1 另起页） |
 | `gongwen` | 37 / 35 / 28 / 26 mm | **需要**（否则版心是 146.6×246.2，不是 156×225） |
 
 ```bash
 PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/apply-signature.py" \
   out.docx out.docx --signature gongwen
+
+# 常用开关
+#   --no-indent        不写首行缩进（对照测试）
+#   --no-spacing       不写段距（对照测试，保留引擎原值）
+#   --no-page-break    不写标题前分页
+#   --no-heading-font  不改标题字体
+#   --no-heading-size  不改标题字号（对照测试，保留 32/28/26）
+#   --margins 37,35,28,26   临时覆盖页边距（上下左右 mm）
+#   --override '{"margins":{"topMm":30}}'   签名补丁（JSON 字符串或 .json 文件路径）
+#   --no-gates         跳过三道门禁（仅调试）
 ```
 
-该脚本只改 `sectPr` 的 `pgSz`/`pgMar`，然后自动重跑 normalize → validate → content_assert，最后输出实测版心（mm 与 twips）。**改了签名就必须看它输出的 `textBoxMm` 是否等于 signature 声明的版心**。
+**六类补丁的落地口径**
+
+1. **页面几何**：只改 `sectPr` 的 `pgSz`/`pgMar` 数值，不动内容、不动样式、不动分节。
+   只处理「全文只有一个 `sectPr`」的情形，多于一个直接报错——不猜用户想改哪一节。
+2. **标题字体**：按 `fonts.heading1/2/3` 写 `w:eastAsia`（中文字形），按
+   `fonts.headingLatin` 写 `w:ascii`/`w:hAnsi`（西文字形）。同时删掉
+   `eastAsiaTheme` / `asciiTheme` 等主题引用（主题优先级高于显式属性，会把设定盖掉）。
+   **`<w:outlineLvl>` 等大纲级别属性保留不动**——h1 语义要留给导航窗格与目录。
+   - 公文：黑体一、/ 楷体_GB2312（一）/ 仿宋_GB2312 1.
+   - 合同：三级都是宋体（靠加粗与缩进分档）
+   - 标书：黑体 / 黑体 / 宋体
+3. **标题前分页**：按 `heading.hN.pageBreakBefore` 给该级标题段补 `w:pageBreakBefore`。
+   目前只有 `bid` 的 h1 为 `true`（一级章节另起页）。**所有 h1 一律写**，不做
+   「首个标题跳过」特判——标书首个 h1 前面通常还有封面/目录，跳过会让真正的首章失效。
+4. **首行缩进**：按 `body.textIndentPt` 给**正文段**补 `w:ind/@w:firstLine`
+   （twips = pt × 20）；标题段按 `heading.hN.textIndentPt`（合同走
+   `headingLevelMap` → `clause.hN`，h1 顶格为 0）。
+5. **段距**：按 `body.spaceBeforePt` / `spaceAfterPt` 写正文段，按
+   `heading.hN.spaceBeforePt` / `spaceAfterPt` 写各级标题段（合同走 `headingLevelMap`
+   → `clause.hN`），**段落级与 `styles.xml` 的 `HeadingN` 样式级同时写**，避免两套段距
+   来源打架。
+
+   **「未规定」≠「规定为 0」**（W2 代理踩过的坑）：字段**不存在**就 SKIP，
+   不写、也不写 0；字段**显式写 0**（general-doc 的 `body.spaceAfterPt`）就真的要写
+   `w:after="0"`。gongwen 的 `heading.hN` 没有这两个字段 → 标题段距 SKIP（保留引擎值），
+   正文仍写 0。
+
+6. **标题字号**：按 `heading.hN.fontSizePt` 给该级标题段的**每个 run** 写
+   `w:sz` 与 `w:szCs`（half-point = pt × 2；`szCs` 管复杂文种，Word 里两者取小值，
+   只写一个会在混排时回退），并同步 `styles.xml` 的 `Heading1/2/3`。
+   取值口径与段距/缩进一致：先看 `heading.hN.fontSizePt`，缺了再看
+   `headingLevelMap` 指向的 `clause.hN`。
+
+   **幂等**：段落里所有 run 的 `w:sz` 已经等于目标值时**不重复写**，记入
+   `headingSizesApplied.alreadyCorrect`；缺 `fontSizePt` 记入 `skipped`（SKIP，不清空原值）。
+   这样对同一份产物重复跑后处理是安全的。
+
+   > 注意 `contract` 的 `headingLevelMap` 声明指向 `clause.hN`（均 12pt / half-pt 24），
+   > 但 `clause.hN` 只在节点缺少 `spaceBeforePt`/`spaceAfterPt` 时才被 `_resolve_heading_node`
+   > 回退命中；`clause.hN` 带段距字段，因此**段距走 clause、字号仍取继承来的 heading.hN**
+   > （32/28/26）。这与 `assert_layout.py` 的 `build_expectation()`（只读 `heading.hN.fontSizePt`）
+   > 口径一致，当前不算缺陷；若后续要把合同条款字号统一到 12pt，需要同时改签名语义与门禁，
+   > 不要只改一侧。
+
+   段落分类规则（**不给所有段落无差别加缩进/段距**，正文与标题共用同一套分类）：
+
+   | 类型 | 判据 | 加缩进 | 加段距 |
+   |---|---|---|---|
+   | `heading` | `pStyle=HeadingN` | 按 `heading.hN.textIndentPt`（0 则不写） | 按 `heading.hN.spaceBefore/AfterPt` |
+   | `body` | 其余有文本的普通段 | 按 `body.textIndentPt` | 按 `body.spaceBefore/AfterPt` |
+   | `table` | 祖先含 `w:tc`（表格单元格） | ❌ 不加 | ❌ 不加 |
+   | `empty` | 无文本 | ❌ 不加 | ❌ 不加 |
+   | `figure` | 含 `w:drawing` | ❌ 不加 | ❌ 不加 |
+   | `caption` | `jc=center/right`（图注、表注、署名） | ❌ 不加 | ❌ 不加 |
+   | `smalltext` | 显式 `w:sz` 小于**文档正文主导字号** | ❌ 不加 | ❌ 不加 |
+
+   > `smalltext` 的阈值取**文档实测的主导字号**（`_dominant_body_half_pt`），
+   > 不取 `body.fontSizePt`。取签名值会循环论证：文档字号可以不是签名值
+   > （例如用 `--font-size 21` 生成一份 gongwen 样本，签名字号是 32），
+   > 那样每一段正文都会被误判成图注而漏掉全部缩进与段距。
+
+**改了签名就必须看输出 JSON**：`textBoxMm` 应等于 signature 声明的版心；
+`headingFonts` / `headingSizesApplied` / `firstLine` / `indentApplied` /
+`pageBreakApplied` / `spacingApplied` / `paragraphKinds` 是实际写入统计。`null` / `0`
+表示该层级按签名为顶格或未启用；`spacingApplied.skipped` 与
+`headingSizesApplied.skipped` 列出因签名未规定而跳过的层级。
 
 ### 4.2 环境限制（与四份格式技能口径一致，**不要探测**）
 
@@ -317,10 +489,28 @@ Python 解释器：优先用客户端用户级运行时 `%APPDATA%/NextWork/runt
 
 ## 五、门禁（交付前必须全绿）
 
+### 5.0 固定流水线顺序（不要调换）
+
+```
+convert.mjs  →  apply-signature.py  →  assert_layout.py
+   ↓                  ↓                     ↓
+HTML→docx       六类版式补丁         版式断言（含六类补丁的验收）
+（内跑 1-3 门禁）  （改完自动重跑 1-3）    全 PASS 才算交付
+```
+
+**顺序不可换**：
+- `apply-signature.py` 必须在 `convert.mjs` **之后**——它写的 `w:rFonts`/`w:ind`/`w:spacing`
+  会被引擎重写；而且 postprocess.mjs 的 `fixEastAsiaFont` 对「已有显式 `w:eastAsia`」
+  尊重原值，正好不覆盖这里写入的标题字体。
+- `assert_layout.py` 必须在最后——它验的是**补丁后的成品**。放在前面只会报一堆
+  「首行缩进没落地 / 段距不符」，那不是 bug，是顺序错了。
+
+### 5.1 五道门禁
+
 ```bash
 PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
 
-# 1) 子元素序归一化（convert.mjs 已内跑；手改过 docx 必须自己跑）
+# 1) 子元素序归一化（convert.mjs 与 apply-signature.py 都已内跑；手改过 docx 必须自己跑）
 "$PY" "$SKILLS_ROOT/office-base/normalize_ooxml.py" in.docx out.docx
 
 # 2) XSD 校验
@@ -328,17 +518,52 @@ PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
 
 # 3) 内容量断言（防空包假通过）
 "$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.docx
+
+# 4) 标题断言（防「文件名是合同、内容是公文」的串写）
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.docx --expect-title "<标题关键片段>"
+
+# 5) 版式断言（按签名逐维度核对成品；内含底线守卫 assert_bottom_line，
+#    不受 --override 影响，正文≥9pt / 边距≥5mm / 页码域 / 可打开，见 §3.1b）
+"$PY" "$SKILLS_ROOT/office-base/assert_layout.py" out.docx --signature <id>
 ```
+
+`assert_layout.py` 的 CLI：
+
+```
+assert_layout.py <file.docx> --signature <id> [--override '<json>'] [--json] [--tolerance N]
+```
+
+- `<id>`：`general-doc` / `contract` / `bid` / `gongwen`
+- `--override`：签名补丁（JSON 字符串），与 `apply-signature.py` 同语义。**两边必须传同一个
+  补丁**，否则断言按 A 版式验、产出按 B 版式做，必然 FAIL。
+  <!-- nextclaw-mod: 2026-12-01 override 只切换风格断言基准；底线检查（dimension:bottomLine）不受它影响，用户要求也不能跌破 9pt / 5mm，见 §3.1b。 -->
+  **override 只切换风格基准，不豁免底线**：`bottomLine` 维度的检查（正文 ≥9pt、
+  边距 ≥5mm、页码域、文件可打开）不接收 override，任一 FAIL 整体 `passed:false`。
+- `--json`：机器可读输出（CI / 脚本用）
+- `--tolerance N`：几何容差（mm），默认取签名 `margins.toleranceMm`
+- **退出码**：`0` 全过 / `1` 有 FAIL / `2` 用法错误或包结构损坏
+
+它逐维度核对：字体（docDefaults + 各级标题）、字号、行距、**段距**、首行缩进、页面几何，
+外加**底线守卫**（`bottomLine`：正文 ≥9pt / 四边边距 ≥5mm / 页码域有效 / 文件可打开，
+不受 override 影响，见 §3.1b）。
+输出末尾一行是 `总计 N：PASS x / FAIL y / WARN z / SKIP w`。
+**SKIP 不是失败**——它表示该维度在此文档里无从判定（例如样本没用 h3 标题、签名未规定
+gongwen 的 heading 段距），`FAIL 0` 即可交付。
 
 | 门禁 | 通过标志 | 失败时怎么办 |
 |---|---|---|
 | `normalize_ooxml.py` | stdout 一行 JSON 统计，退出码 0 | 说明输入结构异常，先确认不是半成品 |
 | `validate.py` | 末行 `All validations PASSED!`，退出码 0 | 按报错的文件与元素名回 S2 改 HTML（多半是表格嵌套或非法属性） |
 | `content_assert.py` | `{"passed": true, "actual": {…}}` | 段落 0 / 字符 0 = 内容没进去，回 S2 查 HTML 是否被整段吞掉 |
+| `content_assert.py --expect-title` | `{"passed": true, …}` | 内容与目标文件不符（串写），回 S1/S2 查中间产物命名冲突 |
+| `assert_layout.py` | `FAIL 0`，退出码 0 | 按维度定位：`font`/`size`/`lineSpacing` 回 S2 或 convert 参数；`spacing`/`indent`/`page` 看 `apply-signature.py` 是否跑过、签名是否配对；`bottomLine` 是底线跌破（9pt/5mm/页码域），按 §3.1b 告知风险并给替代方案，不得用 override 豁免 |
 
-**通过判据是退出码，不是文字**。三个都 0 才算通过。
+**通过判据是退出码，不是文字**。五个都 0 才算通过。
 
-### 5.1 结构断言（推荐，尤其公文 / 合同）
+> 门禁迭代期间可以用 `--no-indent` / `--no-spacing` / `--no-page-break` 做对照，
+> 但**交付件必须是全开跑出来的**。
+
+### 5.2 手工复核版心（`assert_layout.py` 已覆盖，此处保留作交叉验证）
 
 ```bash
 "$PY" - <<'PY'
@@ -383,7 +608,9 @@ office-routing/
 ├── tokens/
 │   └── design-tokens.css         字号 / 行距 / 段距 / 表格基线（中文优先）
 └── scripts/
-    └── apply-signature.py        把 signature 页边距写进 sectPr（公文/标书必用）
+    ├── apply-signature.py        后处理：页面几何 + 标题字体 + 分页 + 首行缩进 + 段距 + 标题字号
+    ├── emit-layout-css.py        S2 用：按签名生成 layout.html 的字面量 CSS
+    └── signature_loader.py       签名加载 + extends 继承深合并（上面两个的依赖）
 ```
 
 ## 八、与其它技能的边界

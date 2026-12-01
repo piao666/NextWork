@@ -1,0 +1,219 @@
+{
+  "id": "general-deck",
+  "label": "通用演示文稿",
+  "extends": null,
+  "domain": "通用（汇报 / 方案 / 培训 / 评审 / 商业提案 / 内部宣讲）",
+  "when": [
+    "用户要一份 PPT / 演示文稿 / 汇报材料，但没有明确到具体品牌模板",
+    "领域识别结果落在「投标路演」「政务汇报」等专有版式之外",
+    "拿不准时用这一份：它是 pptx 所有 signature 的基线，专有版式只在其上覆盖差异项"
+  ],
+  "whenNot": [
+    "用户指定了品牌模板（.potx）—— 此时以模板自带的版式为准，本签名只作字号与几何的兜底判据",
+    "用户明确要求某套字号 / 字体 / 画布比例 —— 用户口径优先，见 override"
+  ],
+
+  "page": {
+    "layout": "wide",
+    "widthIn": 13.3333,
+    "heightIn": 7.5,
+    "widthEmu": 12192000,
+    "heightEmu": 6858000,
+    "alternativeLayout": {
+      "layout": "16x9",
+      "widthIn": 10,
+      "heightIn": 5.625,
+      "widthEmu": 9144000,
+      "heightEmu": 5143500,
+      "note": "16x9 是 wide 的 75% 等比缩放。build_template.js 的 pt() 按 S 等比缩字号并保留 10pt 硬下限，所以在本签名里两套画布的字号判据可以直接套用，不需要第二份阈值。"
+    },
+    "note": "画布尺寸必须与 ppt/presentation.xml 的 <p:sldSz cx= cy=> 一致。qa_deck.py 的 G1 从 sldSz 实算，不读本字段——本字段只用于生成期声明与人工核对。"
+  },
+
+  "margins": {
+    "minEdgeIn": 0.3,
+    "recommendedEdgeIn": 0.5,
+    "gridMarginIn": 0.6,
+    "blockGapIn": 0.33,
+    "note": "0.3\" 是 qa_deck.py G1 的 warning 阈值（内容形状距页边不足即提示）；0.5\" 是上游 Spacing 节给的推荐值；0.6\" 是 build_template.js 的 GRID.margin 实际取值。三者不冲突：0.6 满足 0.5 满足 0.3。"
+  },
+
+  "fonts": {
+    "heading": "微软雅黑",
+    "body": "微软雅黑",
+    "headingLatin": "Arial",
+    "bodyLatin": "Arial",
+    "caption": "微软雅黑",
+    "captionLatin": "Arial",
+    "footer": "微软雅黑",
+    "table": "微软雅黑",
+    "note": "中西配对：中文用「微软雅黑」（Windows 客户机自带，且 Office/WPS 本体渲染下所见即所得），西文配对 Arial（同为 Office 必备字体，字重与雅黑接近，混排不跳字）。",
+    "whyNotUpstreamDefault": "上游 build_template.js 与 SKILL.md 的示例默认 head=Cambria / body=Arial，那是纯西文场景的默认值。中文标题落到 Cambria 会掉进不可控的回退字体（Cambria 没有汉字字形），而 Arial 的中文同样回退——这两者在中文 deck 里都不能作为标题字体使用。",
+    "whyNotSongTi": "正文不用宋体：投影场景下宋体的横细竖粗在小字号下笔画过细，远看发灰；且宋体的西文字形与 Arial 差异较大，中西混排需要两套字重。雅黑是单一字重家族，混排最稳。",
+    "whyNotAptos": "不要默认 Aptos：Office 2023 后的新默认字体，老版本 Office 与多数 WPS 版本都没有，缺字时回退不可控。"
+  },
+
+  "body": {
+    "fontSizePt": 14,
+    "fontSizeMinPt": 14,
+    "fontSizeMaxPt": 24,
+    "lineHeight": 1.2,
+    "align": "left",
+    "note": "正文 14-16pt 区间，14pt 是投影可读性下限（与 SKILL.md 的 Typography 表一致，不引入第二套基线）。24pt 是**上限硬判**：正文超过 24pt 会与标题争视觉层级，此时应改用 big stat callout 显式声明为大字，而不是把正文调大。",
+    "maxFontSizeRationale": "为什么上限是 24 而不是 20 或 28：Section header 是 20-24pt，正文一旦越过 24pt 就与节标题同级，页面层级塌掉。上限判据只对**正文**生效——标题本就 36-44pt，big stat callout 的 60-72pt 是设计手法，都不得被判 FAIL。",
+    "maxFontSizeExempt": [
+      "标题（slide title / section header / cover title）",
+      "大数字指标卡（big stat callout，60-72pt）",
+      "封面 kicker 之外的装饰性大字"
+    ]
+  },
+
+  "heading": {
+    "slideTitle": {
+      "fontSizePt": 36,
+      "fontSizeMaxPt": 44,
+      "bold": true,
+      "align": "left",
+      "anchor": "top",
+      "note": "36-44pt bold，左对齐（上游 Avoid 节：只居中标题，正文一律左对齐；但标题居中在封面/结论页允许）。",
+      "positionStable": true
+    },
+    "sectionHeader": {
+      "fontSizePt": 20,
+      "fontSizeMaxPt": 24,
+      "bold": true,
+      "align": "left",
+      "note": "节标题 20-24pt bold。与正文上限 24pt 同值不是巧合：24pt 是本签名里「非标题文字」的绝对天花板。"
+    },
+    "kicker": {
+      "fontSizePt": 11,
+      "bold": true,
+      "align": "left",
+      "note": "页眉小标签（章节名 / 编号），11pt 加粗。对应 build_template.js 的 GRID.kickerSize。"
+    },
+    "levelContrast": {
+      "titleToBodyRatioMin": 2.25,
+      "note": "标题 / 正文 ≥ 2.25 倍（36/16）。上游 Avoid 节写「titles need 36pt+ to stand out from 14-16pt body」，此处把定性的说法折成可判的比值。"
+    }
+  },
+
+  "text": {
+    "captionFontSizePt": 10,
+    "captionFontSizeMinPt": 10,
+    "note": "图注 / 脚注 / 来源行 10-12pt 弱化色。10pt 是硬下限（qa_deck.py G6 的 --min-font-pt 默认值），再小投影与打印都不可读。"
+  },
+
+  "table": {
+    "fontSizePt": 12,
+    "fontSizeMinPt": 10,
+    "headerBold": true,
+    "headerBackground": "F2F2F2",
+    "zebra": true,
+    "zebraBackground": "F7F9FC",
+    "cellAlign": "left",
+    "numericColumnAlign": "right",
+    "note": "表格字号 12pt（比正文小一档，因为表格密度天然高）；表头加粗 + 浅灰底；隔行底纹用与页面同色系的极浅蓝灰，不用纯灰（纯灰在投影上偏脏）。与 xlsx/general-sheet.json 的隔行色保持同一个值。"
+  },
+
+  "footer": {
+    "template": "{PAGE} / {TOTAL_PAGES}",
+    "fontSizePt": 9,
+    "align": "right",
+    "note": "页码 9pt 右对齐。对应 build_template.js 的 GRID.footerSize=9 与 footerY。注意 9pt 低于 10pt 的字号下限——页码不算「正文」，G6/G7 都不判它。"
+  },
+
+  "figure": {
+    "preserveAspectRatio": true,
+    "fitWithinContentBox": true,
+    "noOverlap": true,
+    "minWidthIn": 1.0,
+    "minHeightIn": 0.75,
+    "captionPosition": "below",
+    "captionFontSizePt": 10,
+    "note": "图片必须保持原始宽高比（pptxgenjs 给 w/h 两者时会拉伸，只给一个才等比）；必须完整落在版心内（x ≥ gridMarginIn、x+w ≤ widthIn-gridMarginIn，y 同理）；不得与任何内容形状重叠。图注在图下方，10pt 弱化色。",
+    "anchoringNote": "pptxgenjs 的 addImage 给 w 和 h 会强制拉伸，只给一个才按原图比例算另一边。要裁切请用 cropping 参数，不要靠改 w/h 实现。"
+  },
+
+  "chart": {
+    "labelFontSizePt": 10,
+    "labelFontSizeMinPt": 10,
+    "labelConsistency": {
+      "sameColorAcrossDeck": true,
+      "sameFontAcrossDeck": true,
+      "sameSizeAcrossDeck": true,
+      "note": "跨图一致：同一本 deck 里所有图表的轴标签与数据标签，颜色 / 字体 / 字号必须一致。变化只允许出现在「某张图确实需要」（第二坐标轴、高亮某个系列、标签压在深色条上）。对应 SKILL.md 的「Don't change how chart labels look from chart to chart」。"
+    }
+  },
+
+  "consistency": {
+    "sameTypeTitlePosition": true,
+    "sameTypeTitleFont": true,
+    "sameTypeTitleSize": true,
+    "sameTypeTitleAlign": true,
+    "differentTypeMayDiffer": true,
+    "note": "同一类型的页（如全部 content 页）标题必须同位置 / 同字体 / 同字号 / 同对齐；换一类页型（如 section divider 把标题放页中）允许不同。这是 qa_deck.py G9 的判据来源。"
+  },
+
+  "override": {
+    "userSpecWins": true,
+    "existingDeckWins": true,
+    "note": "用户明确指定版式（字号 / 字体 / 画布）时，以用户口径为准，本签名只作兜底；编辑既有 deck 时以它原有的约定为准，不要按本签名「修正」回去。qa_deck.py 的 --signature 就是为这条准备的：用户要 24pt 以上正文时，传入改过阈值的签名，断言基准随之切换，而不是把用户的版式判 FAIL。"
+  },
+
+  "checklist": [
+    "画布尺寸是否与 <p:sldSz cx= cy=> 一致（wide 13.3333×7.5 / 16x9 10×5.625）",
+    "正文字号是否在 14-24pt 之间（14pt 下限、24pt 上限，标题与 big stat callout 不判）",
+    "标题是否 36-44pt bold，且与正文的比值 ≥ 2.25",
+    "图注 / 脚注 / 来源行是否 ≥ 10pt",
+    "中文字体是否「微软雅黑」、西文是否配对 Arial（不出现无中文字形的字体承载中文）",
+    "是否出现 Aptos（老版本 Office / 多数 WPS 缺失，回退不可控）",
+    "图片是否保持宽高比、完整落在版心内、未与内容形状重叠",
+    "同一类型页的标题位置 / 字体 / 字号 / 对齐是否跨页一致",
+    "图表轴标签与数据标签的颜色 / 字体 / 字号是否跨图一致",
+    "元素距页边是否 ≥ 0.3\"（推荐 ≥ 0.5\"）",
+    "表格字体是否与正文同族（微软雅黑），表头是否加粗 + 浅底",
+    "页码是否在页脚右下 / 居中（按页型），且不与正文相撞"
+  ],
+
+  "qaGate": {
+    "minFontPt": 10.0,
+    "maxBodyFontPt": 24.0,
+    "targetZhFont": "微软雅黑",
+    "checkConsistency": true,
+    "checkFonts": true,
+    "checkCjkOnWestern": false,
+    "note": "这是 qa_deck.py 的**门禁阈值**，与上面的 body.fontSizeMinPt/maxPt 语义不同：上面是「编写时应落在哪个区间」，这里是「超过多少才判 FAIL」。G6 下限 10pt（再小投影/打印不可读），G7 上限 24pt（越过就与节标题同级）。用户指定版式时，复制本文件改这两个值并用 --signature 传入，断言基准随之切换。",
+    "rationale": "两个口径分开的原因：正文编写区间是 14-16pt，但门禁不能拿 14 当 FAIL 线——图注 10-12pt、页码 9pt 都是合法文字，拿 14 判会把正常 deck 全判红。门禁只拦「真不可读」（<10pt）与「层级塌掉」（正文 >24pt）两类硬缺陷。",
+    "zhFonts": [
+      "微软雅黑", "Microsoft YaHei", "等线", "DengXian", "宋体", "SimSun",
+      "思源黑体", "Source Han Sans", "Noto Sans CJK SC", "苹方", "PingFang SC",
+      "黑体", "SimHei"
+    ],
+    "westernOnlyFonts": [
+      "Arial", "Times New Roman", "Calibri", "Cambria", "Courier New",
+      "Georgia", "Verdana", "Trebuchet MS", "Impact", "Consolas", "Tahoma",
+      "Segoe UI", "Bookman Old Style", "Century Schoolbook",
+      "Palatino Linotype", "Garamond", "Arial Black"
+    ],
+    "noteOnWesternOnly": "westOnly 列表里的字体**都没有中文字形**。承载中文时必然落到系统级回退（不同 Windows / Office / WPS 版本回退结果不同），行高也随之变化。G8 据此报 warning。"
+  },
+
+  "qaProfile": {
+    "engine": "SKILLs/pptx/scripts/qa_deck.py",
+    "dimensions": {
+      "G1": "shape 越界 / 页边距（bbox 超出 sldSz 即 error；距页边 < 0.3\" 报 warning）",
+      "G2": "shape 重叠（两两 bbox 相交，按占较小形状比例分级，≥10% 为 error；容器框自动排除）",
+      "G3": "文本纵向溢出（估算行高 > 文本框可用高度）",
+      "G4": "文本横向溢出（无可断点的长串超出可用宽度）",
+      "G5": "文字互相重叠（两段文字估算 bbox 相交，各内缩 0.75pt）",
+      "G6": "字号过小（正文 < 10pt 报 warning）",
+      "G7": "正文字号上限（正文 > body.maxFontSizePt 报 error；标题与大字报不判）",
+      "G8": "字体名合规（纯西文字体承载中文报 warning；中文字体缺失报 warning）",
+      "G9": "跨页同类元素一致性（同类型页标题位置 / 字体 / 字号 / 对齐；图表标签跨图一致）",
+      "C1": "图表缓存值（c:numCache 与内嵌 workbook 源数据逐点核对）",
+      "S1": "结构 / schema / rels / content-types（office-base/validate.py）",
+      "S2": "内容量（office-base/content_assert.py，挡空包假通过）"
+    },
+    "note": "G1-G6、C1、S1-S2 是既有维度（本签名登记的是它们的现行口径）；G7-G9 由本签名新增，阈值取上面的 body.maxFontSizePt / fonts / consistency。--signature 传入本文件后，G6 的 min-font-pt 与 G7 的上限都从签名读，命令行显式参数优先。"
+  }
+}

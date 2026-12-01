@@ -13,6 +13,10 @@
     "企业内部通知、公告、制度不是公文，用 general-doc",
     "没有机关抬头的主观臆测不要套公文版式：国标版式有强约束，套错反而难看"
   ],
+  "schemaNote": {
+    "headingFontNaming": "fonts.heading1 / heading2 / heading3 是规范字段名，全仓代码只认这套。fonts.h1 / h2 / h3 是历史兼容别名，值与 headingN 完全一致，将在后续版本移除（届时只删 h1/h2/h3 三个键，headingN 不动）。heading.hN.font 是同一事实的第三处写法，属渲染层实际取值，保留。",
+    "compatAliases": "fonts.h1 / fonts.h2 / fonts.h3 为兼容别名，勿在新代码里读取。"
+  },
   "page": {
     "size": "A4",
     "widthMm": 210,
@@ -26,12 +30,17 @@
     "bottomMm": 35,
     "leftMm": 28,
     "rightMm": 26,
+    "headerMm": 20,
+    "footerMm": 28,
     "topTwips": 2098,
     "bottomTwips": 1984,
     "leftTwips": 1587,
     "rightTwips": 1474,
+    "headerTwips": 1134,
+    "footerTwips": 1587,
     "toleranceMm": 1,
-    "standard": "GB/T 9704-2012 §6.2：上白边 37mm±1mm，下白边 35mm±1mm，左白边 28mm±1mm，右白边 26mm±1mm"
+    "standard": "GB/T 9704-2012 §6.2：上白边 37mm±1mm，下白边 35mm±1mm，左白边 28mm±1mm，右白边 26mm±1mm",
+    "headerFooterStandard": "GB/T 9704-2012 §7.3.7：页码「一字线上距版心下边缘 7mm」。推算：版心下边缘距页面底边 = 下白边 35mm(=1984twips)；页码一字线上沿落在 35 − 7 = 28mm 处，即 w:footer 取 28mm = 1587twips（1984 − 397）。这与 Word 中文公文模板「页脚距边界 2.8cm」的通行设置一致。旧实现缺这两个字段，apply-signature.py 会回退到通用默认 footerTwips=992（17.5mm），页码距版心下边缘只剩 7.9mm，且位置随字号漂移。页眉取 20mm = 1134twips：公文版头（发文机关标志 / 发文字号 / 红色分隔线）整体压在版心上边缘之上，20mm 使其底边距版心上边缘留 17mm（≈2 行三号字 + 4mm 红线定位余量），与 Word 公文模板「页眉距边界 2cm」惯例一致。交付前用 office-base/geometry.py 读产出 sectPr 复核 pgMar/header/footer 三值，并在 Word 里确认页码实际落点。"
   },
   "textBox": {
     "nominalWidthMm": 156,
@@ -44,6 +53,11 @@
   },
   "fonts": {
     "body": "仿宋_GB2312",
+    "bodyLatin": "Times New Roman",
+    "heading1": "黑体",
+    "heading2": "楷体_GB2312",
+    "heading3": "仿宋_GB2312",
+    "headingLatin": "Arial",
     "h1": "黑体",
     "h2": "楷体_GB2312",
     "h3": "仿宋_GB2312",
@@ -97,6 +111,24 @@
       "pattern": "1.",
       "note": "三级标题「1.」用仿宋三号加粗。"
     }
+  },
+  "figure": {
+    "maxWidthPx": 576,
+    "maxHeightPx": 850,
+    "align": "center",
+    "captionPosition": "below",
+    "captionFontSizePt": 14,
+    "captionNumbering": "图 {n}",
+    "wrapInParagraph": true,
+    "requireBase64": true,
+    "preserveAspectRatio": true,
+    "note": "公文版心 156.02mm × 225mm ≈ 590 × 850px（96 DPI）。maxWidthPx 取 576 留 14px 余量，防止溢出到白边（engine-constraints.md §2 要求 ≤540px 是基于通用文档版心，公文版心更宽，可放到 576）。图注用四号（14pt），与公文页脚同档；正文三号 16pt，图注降一级符合「图表用字小于正文」的出版惯例。"
+  },
+  "s3": {
+    "orientation": "portrait",
+    "font": "仿宋_GB2312",
+    "fontSizeHalfPt": 32,
+    "note": "convert.mjs 的默认页边距是 1440/1440/1797/1797（版心 146.61×246.2mm），与国标 37/35/28/26（版心 156×225mm）不同，所以公文**必须**在 S3 转换后跑 python SKILLs/office-routing/scripts/apply-signature.py <in.docx> <out.docx> --signature gongwen，由它改写 sectPr 的 pgSz/pgMar 并重跑三道门禁。字体必须走 --font 仿宋_GB2312 + --font-size 32（不是 24）；标题字体引擎固定黑体，公文标题层级要用 <p> + inline，见 engine-constraints.md §7。"
   },
   "titleBlock": {
     "order": [
@@ -164,7 +196,7 @@
     "标题层级是否为 黑体一、→ 楷体（一）→ 仿宋加粗 1.",
     "标题是否二号小标宋、居中、不超过 3 行",
     "成文日期是否「2026 年 11 月 26 日」格式（不补零）",
-    "页码是否「— X —」四号宋体",
+    "页码是否「— X —」四号宋体，且距版心下边缘 7mm（footerTwips=1587）",
     "抄送机关、印发机关和印发日期是否在版记（末页）"
   ]
 }

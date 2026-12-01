@@ -182,7 +182,8 @@ export function dedupeTableGrids(xml) {
 }
 
 /**
- * 中文字体归位（第 5 类引擎缺陷，2026-11-27 实测发现）。
+ * 中文字体归位 + 中西文配对（第 5 类引擎缺陷，2026-11-27 实测发现；
+ * 2026-12-01 更正配对口径）。
  *
  * html-to-docx 把 --font 只写进 w:ascii，同时留下
  *   w:eastAsiaTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"
@@ -191,38 +192,158 @@ export function dedupeTableGrids(xml) {
  * 实测：公文 --font 仿宋_GB2312 产物里 styles.xml 只有 w:ascii="仿宋_GB2312"，
  * 全文零个 w:eastAsia 中文字体声明 —— 国标字体要求完全没落地。
  *
- * 修法：把 rFonts 上的 eastAsiaTheme 换成显式 w:eastAsia=字体名（ascii 已有则复用），
- * hAnsi 同步为同一字体，避免中英混排时两套字形。已有显式 w:eastAsia 的不动。
+ * nextclaw-mod 2026-12-01 更正（原实现的配对口径是反的）：
+ *   原实现把 w:hAnsi 也统一成 --font 的中文字体，注释给的理由是「避免中英混排
+ *   时两套字形」。这个理由本身站不住：中英混排**恰恰就应该两套字形**——
+ *   中文走 w:eastAsia（宋体 / 仿宋_GB2312），西文与数字走 w:ascii / w:hAnsi
+ *   （Times New Roman / Arial），这是排版惯例，不是要消灭的差异。
+ *   把 hAnsi 指到中文字体的实际后果是：英文与数字去中文字体里取西文字形位，
+ *   实测渲染成宋体/仿宋自带的拉丁回退字形（数字发虚、字重偏细、与正文声明的
+ *   西文字体不一致），且无法通过参数纠正。
+ *
+ *   现行口径（CT_Fonts 三个属性各司其职）：
+ *     w:eastAsia = 中文字体（--font，默认宋体）
+ *     w:ascii    = 西文字体（--font-latin，默认 Times New Roman）
+ *     w:hAnsi    = 西文字体（同 w:ascii）
+ *   已有显式 w:eastAsia 的仍尊重原值不动（模板/signature 可能单独指定中文族）。
+ *
  * @param {string} xml
- * @param {string} [font] 期望字体；省略时取该 rFonts 自己的 w:ascii
+ * @param {string} [font] 中文字体；省略时取该 rFonts 自己的 w:ascii
+ * @param {string} [latinFont] 西文字体；省略时用 DEFAULT_LATIN_FONT
  */
-export function fixEastAsiaFont(xml, font) {
+export const DEFAULT_LATIN_FONT = 'Times New Roman';
+
+/** 设置/替换 rFonts 上的一个属性（不存在的追加在 `/>` 前） */
+function setRFontAttr(tag, name, value) {
+  const re = new RegExp(`\\bw:${name}="[^"]*"`);
+  if (re.test(tag)) return tag.replace(re, `w:${name}="${value}"`);
+  return tag.replace(/\/>$/, ` w:${name}="${value}"/>`);
+}
+
+export function fixEastAsiaFont(xml, font, latinFont) {
+  const latin = latinFont || DEFAULT_LATIN_FONT;
   let fixed = 0;
   const out = xml.replace(/<w:rFonts\b[^>]*\/>/g, (tag) => {
     const ascii = /\bw:ascii="([^"]*)"/.exec(tag)?.[1];
     const target = font || ascii;
     if (!target) return tag;
     if (/\bw:eastAsia="/.test(tag)) return tag; // 已显式声明，尊重原值
-    let next = tag.replace(/\s*\bw:eastAsiaTheme="[^"]*"/g, '');
-    next = next.replace(/\s*\bw:hAnsiTheme="[^"]*"/g, '');
-    // hAnsi 若指向别的字体，统一到目标字体
-    next = next.replace(/\bw:hAnsi="[^"]*"/g, `w:hAnsi="${target}"`);
-    if (!/\bw:hAnsi="/.test(next)) {
-      next = next.replace(/\/>$/, ` w:hAnsi="${target}"/>`);
-    }
-    next = next.replace(/\/>$/, ` w:eastAsia="${target}"/>`);
+    // 引擎把 --font 直接 echo 进 w:ascii（中文名占着西文位）才需要改成西文字体；
+    // 若 ascii 已是别的家族（标题被引擎写成 黑体），那是按 heading 配置有意为之，
+    // 保持不动，并让 hAnsi 跟它同族——否则标题西文会被拽回正文字体。
+    const asciiIsEcho = font ? !ascii || ascii === font : !ascii;
+    const latinTarget = asciiIsEcho ? latin : ascii;
+    // 去掉主题引用：主题优先级高于显式属性时会把设定整个盖掉
+    const next = ['eastAsiaTheme', 'hAnsiTheme', 'asciiTheme']
+      .reduce((acc, name) => acc.replace(new RegExp(`\\s*\\bw:${name}="[^"]*"`, 'g'), ''), tag);
+    let patched = setRFontAttr(next, 'ascii', latinTarget);
+    patched = setRFontAttr(patched, 'hAnsi', latinTarget);
+    patched = setRFontAttr(patched, 'eastAsia', target);
     fixed += 1;
-    return next;
+    return patched;
   });
   return { xml: out, fixed };
 }
 
+// ---------------------------------------------------------------------------
+// 图片限高（第 6 类引擎缺陷，2026-12-01 实测发现）
+//
+// @turbodocx/html-to-docx 只按「版心宽」钳制图片，钳宽后重算高，**没有页高校验**。
+// 竖图（如 600×1200）钳到版心宽 554px 后高 = 1108px ≈ 293mm，而 A4 版心高只有
+// 246.2mm → 必然跨页截断。目前靠模型在 S2 主动缩图避开，不是机制保证。
+//
+// 口径：超限就「按高反算宽」（保持宽高比），而不是直接 FAIL——因为缩放是唯一
+// 不损失信息、且不需要模型重新出图的修法。只有拿不到 extent（<img> 没写显式
+// 宽高）时才 FAIL，因为那意味着无从推断原比例，必须回 S2 补。
+//
+// 单位（写死常量，不凭记忆）：
+//   1 inch = 914400 EMU = 1440 twip → 1 twip = 635 EMU
+//   96 DPI              → 1 px   = 9525 EMU
+// ---------------------------------------------------------------------------
+const EMU_PER_TWIP = 635;
+const EMU_PER_PX = 9525;
+
+/** 图片缺陷专用错误：携带「回 S2」的处置建议 */
+export class ImageHeightError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ImageHeightError';
+    this.s2Action = '请在 S2 给 <img> 写显式 width / height（像素字面量），并让高 ≤ 版心高';
+  }
+}
+
+/**
+ * 从 document.xml 的 sectPr 实算版心高（EMU）。取最后一个 sectPr（body 级）。
+ * @param {string} documentXml
+ * @returns {number|null} 版心高（EMU）；sectPr/pgSz/pgMar 缺失时返回 null
+ */
+export function readTextHeightEmu(documentXml) {
+  const sects = [...documentXml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g)];
+  if (sects.length === 0) return null;
+  const sect = sects[sects.length - 1][0];
+  const pgSz = /<w:pgSz\b[^>]*>/.exec(sect);
+  const pgMar = /<w:pgMar\b[^>]*>/.exec(sect);
+  if (!pgSz || !pgMar) return null;
+  const h = Number(/\bw:h="(-?\d+)"/.exec(pgSz[0])?.[1]);
+  const top = Number(/\bw:top="(-?\d+)"/.exec(pgMar[0])?.[1] ?? 0);
+  const bottom = Number(/\bw:bottom="(-?\d+)"/.exec(pgMar[0])?.[1] ?? 0);
+  if (!Number.isFinite(h) || h <= 0) return null;
+  const textH = h - top - bottom;
+  return textH > 0 ? textH * EMU_PER_TWIP : null;
+}
+
+/**
+ * 遍历正文 inline/anchor 图，高超过版心就按高反算宽（保持宽高比）。
+ * 同时改写 wp:extent 与图内 a:ext —— 只改前者 Word 会按 a:ext 渲染。
+ * @param {string} documentXml
+ * @param {number} textHeightEmu 版心高（EMU）
+ * @returns {{xml: string, adjustments: Array<{cx:number,cy:number,newCx:number,newCy:number}>}}
+ */
+export function clampImageHeights(documentXml, textHeightEmu) {
+  const adjustments = [];
+  const out = documentXml.replace(
+    /<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>/g,
+    (drawing) => {
+      const extentTag = /<wp:extent\b[^>]*\/>/.exec(drawing)?.[0];
+      if (!extentTag) {
+        // 有图无 extent：无从得知原始比例，不能瞎猜
+        if (/<a:blip\b/.test(drawing)) {
+          throw new ImageHeightError(
+            '图片缺少 wp:extent（<img> 未写显式 width/height），无法反算限高比例'
+          );
+        }
+        return drawing; // 非图片 drawing（图表/形状），不碰
+      }
+      const cx = Number(/\bcx="(-?\d+)"/.exec(extentTag)?.[1]);
+      const cy = Number(/\bcy="(-?\d+)"/.exec(extentTag)?.[1]);
+      if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx <= 0 || cy <= 0) {
+        throw new ImageHeightError(`wp:extent 的 cx/cy 非法（cx=${cx}, cy=${cy}），无法反算限高比例`);
+      }
+      if (cy <= textHeightEmu) return drawing;
+
+      const newCy = Math.floor(textHeightEmu);
+      const newCx = Math.max(1, Math.round((cx * newCy) / cy));
+      adjustments.push({ cx, cy, newCx, newCy });
+      return drawing
+        .replace(/\bcx="\d+"/g, `cx="${newCx}"`)
+        .replace(/\bcy="\d+"/g, `cy="${newCy}"`);
+    }
+  );
+  return { xml: out, adjustments };
+}
+
+/** EMU -> mm，仅用于告警文案 */
+function emu2mm(v) {
+  return ((v / 914400) * 25.4).toFixed(1);
+}
+
 /**
  * @param {Buffer|Uint8Array} docxBuffer
- * @param {{moduleDirs?: string[], font?: string}} [options]
- * @returns {Promise<{buffer: Buffer, injected: Array<{part: string, instrs: string[]}>}>}
+ * @param {{moduleDirs?: string[], font?: string, latinFont?: string, warn?: (msg: string) => void}} [options]
+ * @returns {Promise<{buffer: Buffer, injected: Array<{part: string, instrs: string[]}>, gridsRemoved: number, fontsFixed: number, imagesClamped: Array<object>}>}
  */
 export async function injectPageNumberFields(docxBuffer, options = {}) {
+  const warn = options.warn ?? ((msg) => console.error(msg));
   const mod = await resolveDependency('jszip', options.moduleDirs);
   const JSZip = mod.default ?? mod;
   const zip = await JSZip.loadAsync(docxBuffer);
@@ -231,11 +352,40 @@ export async function injectPageNumberFields(docxBuffer, options = {}) {
   // 0) 结构修补：重复 tblGrid（必须在 normalize 之前，否则 XSD 门禁先炸）
   const docFile = zip.file('word/document.xml');
   let gridsRemoved = 0;
-  if (docFile) {
-    const fixed = dedupeTableGrids(await docFile.async('string'));
+  let docXml = docFile ? await docFile.async('string') : null;
+  if (docXml !== null) {
+    const fixed = dedupeTableGrids(docXml);
     if (fixed.removed) {
-      zip.file('word/document.xml', fixed.xml);
+      docXml = fixed.xml;
+      zip.file('word/document.xml', docXml);
       gridsRemoved = fixed.removed;
+    }
+  }
+
+  // 0a) 图片限高：竖图按版心高反算宽（宽高比不变）。必须在字体归位前做，
+  //     因为下面按 part 名重读 document.xml。
+  let imagesClamped = [];
+  if (docXml !== null) {
+    const textHeightEmu = readTextHeightEmu(docXml);
+    if (textHeightEmu === null) {
+      // 拿不到版心高就无法判断超限：只在真有图时告警，不阻断（无图文档不受影响）
+      if (/<w:drawing\b[^>]*>[\s\S]*?<a:blip\b/.test(docXml)) {
+        throw new ImageHeightError('document.xml 缺少可用的 sectPr/pgSz/pgMar，无法实算版心高');
+      }
+    } else {
+      const clamped = clampImageHeights(docXml, textHeightEmu);
+      if (clamped.adjustments.length) {
+        docXml = clamped.xml;
+        zip.file('word/document.xml', docXml);
+        imagesClamped = clamped.adjustments;
+        for (const a of clamped.adjustments) {
+          warn(
+            `[S3] 图片超版心高，已按高反算宽：` +
+            `${emu2mm(a.cx)}×${emu2mm(a.cy)}mm → ${emu2mm(a.newCx)}×${emu2mm(a.newCy)}mm` +
+            `（版心高 ${emu2mm(textHeightEmu)}mm；cx ${a.cx}→${a.newCx}, cy ${a.cy}→${a.newCy} EMU）`
+          );
+        }
+      }
     }
   }
 
@@ -244,7 +394,7 @@ export async function injectPageNumberFields(docxBuffer, options = {}) {
   for (const name of ['word/styles.xml', 'word/document.xml', ...Object.keys(zip.files).filter((n) => HF_PART.test(n))]) {
     const file = zip.file(name);
     if (!file || zip.files[name]?.dir) continue;
-    const { xml: next, fixed } = fixEastAsiaFont(await file.async('string'), options.font);
+    const { xml: next, fixed } = fixEastAsiaFont(await file.async('string'), options.font, options.latinFont);
     if (fixed) {
       zip.file(name, next);
       fontsFixed += fixed;
@@ -264,8 +414,8 @@ export async function injectPageNumberFields(docxBuffer, options = {}) {
     }
   }
 
-  if (injected.length === 0 && !gridsRemoved && !fontsFixed) {
-    return { buffer: Buffer.from(docxBuffer), injected, gridsRemoved: 0, fontsFixed: 0 };
+  if (injected.length === 0 && !gridsRemoved && !fontsFixed && imagesClamped.length === 0) {
+    return { buffer: Buffer.from(docxBuffer), injected, gridsRemoved: 0, fontsFixed: 0, imagesClamped };
   }
 
   const out = await zip.generateAsync({
@@ -273,7 +423,7 @@ export async function injectPageNumberFields(docxBuffer, options = {}) {
     compression: 'DEFLATE',
     compressionOptions: { level: 6 },
   });
-  return { buffer: out, injected, gridsRemoved, fontsFixed };
+  return { buffer: out, injected, gridsRemoved, fontsFixed, imagesClamped };
 }
 
 // ---- 独立 CLI：node postprocess.mjs in.docx out.docx ----------------------
@@ -284,7 +434,7 @@ if (process.argv[1] && process.argv[1].endsWith('postprocess.mjs')) {
     process.exit(2);
   }
   const { readFile, writeFile } = await import('node:fs/promises');
-  const { buffer, injected } = await injectPageNumberFields(await readFile(src));
+  const { buffer, injected, imagesClamped } = await injectPageNumberFields(await readFile(src));
   await writeFile(dst, buffer);
-  console.log(JSON.stringify({ ok: true, bytes: buffer.length, injected }));
+  console.log(JSON.stringify({ ok: true, bytes: buffer.length, injected, imagesClamped }));
 }

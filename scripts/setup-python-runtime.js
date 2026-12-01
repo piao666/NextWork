@@ -6,7 +6,8 @@
  * - Supports local offline archive via LOBSTERAI_PORTABLE_PYTHON_ARCHIVE
  * - Supports optional mirror URL via LOBSTERAI_PORTABLE_PYTHON_URL
  * - Can run cross-platform for Windows packaging
- * - Bundles interpreter runtime only (no preinstalled skill dependencies)
+ * - Bundles interpreter runtime, then provisions skill business packages from
+ *   scripts/python-skill-requirements.json (nextclaw-mod 2026-12-01)
  */
 
 'use strict';
@@ -646,6 +647,144 @@ function findPortablePythonExecutable(baseDir = OUTPUT_DIR) {
   return null;
 }
 
+// nextclaw-mod 2026-12-01: business packages for bundled-Python skills
+// (xlsx/docx/pptx/pdf) used to be hand-installed leftovers under
+// resources/python-win/Lib/site-packages on build machines. The runtime zip
+// ships interpreter+pip only, so packaging was not reproducible: a test build
+// shipped without openpyxl while the skill docs claimed it was preinstalled.
+// The pinned manifest below makes provisioning an explicit, repeatable step.
+const SKILL_PYTHON_REQUIREMENTS_PATH = path.join(PROJECT_ROOT, 'scripts', 'python-skill-requirements.json');
+
+function loadSkillPythonRequirements() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(SKILL_PYTHON_REQUIREMENTS_PATH, 'utf8'));
+    const packages = Array.isArray(manifest.packages) ? manifest.packages : [];
+    return packages.filter((entry) => entry
+      && typeof entry.import === 'string' && entry.import
+      && typeof entry.pip === 'string' && entry.pip
+      && typeof entry.version === 'string' && entry.version);
+  } catch (error) {
+    console.warn(
+      `[setup-python-runtime] Cannot read skill python requirements manifest (${SKILL_PYTHON_REQUIREMENTS_PATH}); `
+      + `skipping package provisioning. Reason: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return [];
+  }
+}
+
+// Batch find_spec probe (no heavy imports). Returns the list of missing import
+// names, or null when the probe itself failed.
+function probeSkillPythonPackages(pythonExe, importNames) {
+  const probe = spawnSync(pythonExe, [
+    '-c',
+    [
+      'import importlib.util, json, sys',
+      'names = json.loads(sys.argv[1])',
+      'missing = []',
+      'for name in names:',
+      '    try:',
+      '        spec = importlib.util.find_spec(name)',
+      '    except Exception:',
+      '        spec = None',
+      '    if spec is None:',
+      '        missing.append(name)',
+      'print(json.dumps(missing))',
+    ].join('\n'),
+    JSON.stringify(importNames),
+  ], {
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    timeout: 60_000,
+  });
+
+  if (probe.status !== 0 || !probe.stdout) {
+    return null;
+  }
+  try {
+    const missing = JSON.parse(probe.stdout.trim());
+    return Array.isArray(missing) ? missing : null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureSkillPythonPackages(rootDir) {
+  const requirements = loadSkillPythonRequirements();
+  if (requirements.length === 0) {
+    return;
+  }
+
+  const strict = process.env.LOBSTERAI_PYTHON_SKILL_PACKAGES_REQUIRED === '1';
+  const pythonExe = findPortablePythonExecutable(rootDir);
+  if (!pythonExe) {
+    const message = 'python.exe not found; cannot provision skill python packages.';
+    if (strict) {
+      throw new Error(`[setup-python-runtime] ${message}`);
+    }
+    console.warn(`[setup-python-runtime] ${message}`);
+    return;
+  }
+
+  const importNames = requirements.map((entry) => entry.import);
+  let missing = probeSkillPythonPackages(pythonExe, importNames);
+  if (missing === null) {
+    const message = 'Skill python package probe failed; cannot verify bundled packages.';
+    if (strict) {
+      throw new Error(`[setup-python-runtime] ${message}`);
+    }
+    console.warn(`[setup-python-runtime] ${message}`);
+    return;
+  }
+
+  if (missing.length === 0) {
+    console.log(`[setup-python-runtime] skill python packages present (${requirements.length}/${requirements.length}), skipping`);
+    return;
+  }
+
+  const missingEntries = requirements.filter((entry) => missing.includes(entry.import));
+  console.log(
+    `[setup-python-runtime] skill python packages missing (${missingEntries.length}/${requirements.length}): `
+    + `${missingEntries.map((entry) => entry.import).join(', ')}; installing pinned versions...`
+  );
+  for (const entry of missingEntries) {
+    const spec = `${entry.pip}==${entry.version}`;
+    try {
+      runCommand(pythonExe, [
+        '-m', 'pip', 'install',
+        '--disable-pip-version-check',
+        '--no-warn-script-location',
+        '--retries', '1',
+        '--timeout', '30',
+        spec,
+      ]);
+      console.log(`[setup-python-runtime] Installed ${spec}`);
+    } catch (error) {
+      console.warn(
+        `[setup-python-runtime] pip install ${spec} failed (offline/timeout?). `
+        + `Reason: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  missing = probeSkillPythonPackages(pythonExe, importNames);
+  const stillMissing = missing === null ? missingEntries.map((entry) => entry.import) : missing;
+  if (stillMissing.length === 0) {
+    console.log(`[setup-python-runtime] skill python packages present (${requirements.length}/${requirements.length}) after install`);
+    return;
+  }
+
+  // Offline resilience: pip failure must not block packaging (mirrors the
+  // pre-existing behavior where packages were simply whatever the build
+  // machine happened to have). Strict mode opts into a hard failure.
+  const message = 'Skill python packages still missing after install attempt: '
+    + `${stillMissing.join(', ')}. xlsx/docx/pptx skill scripts will fail to import these `
+    + 'in the packaged app. Provide them offline in resources/python-win or set a reachable pip mirror.';
+  if (strict) {
+    throw new Error(`[setup-python-runtime] ${message}`);
+  }
+  console.warn(`[setup-python-runtime] ${message}`);
+}
+
 async function ensurePortablePythonRuntime(options = {}) {
   const required = Boolean(options.required);
   const shouldRun = process.platform === 'win32'
@@ -664,6 +803,10 @@ async function ensurePortablePythonRuntime(options = {}) {
     if (existingFullHealth.ok) {
       const pythonPath = findPortablePythonExecutable(OUTPUT_DIR);
       console.log(`[setup-python-runtime] Runtime already prepared: ${pythonPath || OUTPUT_DIR}`);
+      // nextclaw-mod 2026-12-01: provision skill business packages on the
+      // keep-existing path too; a healthy interpreter+pip says nothing about
+      // site-packages contents.
+      ensureSkillPythonPackages(OUTPUT_DIR);
       return { ok: true, skipped: false, pythonPath };
     }
     console.warn(
@@ -707,6 +850,10 @@ async function ensurePortablePythonRuntime(options = {}) {
       + finalHealth.missing.join(', ')
     );
   }
+  // nextclaw-mod 2026-12-01: fresh extraction ships interpreter+pip only
+  // (zero site-packages); install pinned skill business packages so packaging
+  // no longer depends on hand-installed leftovers.
+  ensureSkillPythonPackages(OUTPUT_DIR);
   const finalSize = getDirSize(OUTPUT_DIR);
   console.log(`[setup-python-runtime] Portable Python runtime ready: ${pythonPath || OUTPUT_DIR}`);
   console.log(`[setup-python-runtime] Total size: ~${(finalSize / 1024 / 1024).toFixed(1)} MB`);

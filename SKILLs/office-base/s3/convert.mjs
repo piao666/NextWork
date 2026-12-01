@@ -13,7 +13,7 @@
  *   node convert.mjs <input.html> <output.docx> \
  *        [--header-html f] [--footer-html f] [--title t] \
  *        [--orientation portrait|landscape] \
- *        [--font 宋体] [--font-size 24] \
+ *        [--font 宋体] [--font-latin "Times New Roman"] [--font-size 24] \
  *        [--base-dir DIR] [--module-dir DIR] [--no-header] [--no-footer]
  *
  * 环境变量：
@@ -32,7 +32,7 @@ import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { injectPageNumberFields, resolveDependency } from './postprocess.mjs';
+import { injectPageNumberFields, resolveDependency, DEFAULT_LATIN_FONT, ImageHeightError } from './postprocess.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -93,6 +93,9 @@ function parseArgs(argv) {
     title: null,
     orientation: 'portrait',
     font: DEFAULT_FONT,
+    // nextclaw-mod 2026-12-01：西文字体独立于 --font。--font 只落到 w:eastAsia，
+    // 西文与数字走 w:ascii/w:hAnsi，混排本就该是两套字形（见 postprocess.mjs 说明）。
+    fontLatin: DEFAULT_LATIN_FONT,
     fontSize: DEFAULT_FONT_SIZE,
     baseDir: null,
     moduleDirs: [],
@@ -114,6 +117,7 @@ function parseArgs(argv) {
       case '--title': opts.title = take(); break;
       case '--orientation': opts.orientation = take(); break;
       case '--font': opts.font = take(); break;
+      case '--font-latin': opts.fontLatin = take(); break;
       case '--font-size': opts.fontSize = Number(take()); break;
       case '--base-dir': opts.baseDir = take(); break;
       case '--module-dir': opts.moduleDirs.push(path.resolve(take())); break;
@@ -134,6 +138,9 @@ function parseArgs(argv) {
   }
   if (!Number.isFinite(opts.fontSize) || opts.fontSize <= 0) {
     throw new Error('--font-size 必须是正数（half-points，24 = 12pt）');
+  }
+  if (!opts.fontLatin || !opts.fontLatin.trim()) {
+    throw new Error('--font-latin 不能为空（英文段落与数字的字形位，默认 Times New Roman）');
   }
   return opts;
 }
@@ -203,7 +210,8 @@ async function main() {
     console.log(
       'usage: node convert.mjs <input.html> <output.docx> ' +
       '[--header-html f] [--footer-html f] [--title t] ' +
-      '[--orientation portrait|landscape] [--font 宋体] [--font-size 24] [--base-dir DIR]'
+      '[--orientation portrait|landscape] [--font 宋体] ' +
+      '[--font-latin "Times New Roman"] [--font-size 24] [--base-dir DIR]'
     );
     return 0;
   }
@@ -259,13 +267,19 @@ async function main() {
     },
   }, footerHtml);
 
-  // 2) 注入 PAGE / NUMPAGES 域
-  const { buffer, injected, gridsRemoved, fontsFixed } = await injectPageNumberFields(Buffer.from(raw), {
+  // 2) 注入 PAGE / NUMPAGES 域 + 中西文配对 + 图片限高
+  const { buffer, injected, gridsRemoved, fontsFixed, imagesClamped } = await injectPageNumberFields(Buffer.from(raw), {
     moduleDirs: opts.moduleDirs,
-    font: opts.font, // 中文字体归位：引擎只写 w:ascii，汉字字形走 w:eastAsia
+    // 中文字体归位：引擎只写 w:ascii，汉字字形走 w:eastAsia
+    font: opts.font,
+    // 西文字形位（w:ascii / w:hAnsi），与中文字体分开
+    latinFont: opts.fontLatin,
   });
   if (process.env.S3_DEBUG) {
-    console.error(`[S3] 注入域：${JSON.stringify(injected)}；清理重复 tblGrid：${gridsRemoved}；中文字体归位：${fontsFixed}`);
+    console.error(
+      `[S3] 注入域：${JSON.stringify(injected)}；清理重复 tblGrid：${gridsRemoved}；` +
+      `中西文配对：${fontsFixed}；图片限高：${JSON.stringify(imagesClamped)}`
+    );
   }
 
   const tmpRaw = `${output}.raw-${process.pid}.docx`;
@@ -317,6 +331,8 @@ main()
   .then((code) => process.exit(code))
   .catch((err) => {
     console.error(`[S3] 转换失败：${err.message}`);
+    // 图片超版心高且无法安全反算（缺 extent）：明确指向回 S2 补显式宽高
+    if (err instanceof ImageHeightError) console.error(`[S3] ${err.s2Action}`);
     if (err.result) {
       if (err.result.stdout.trim()) console.error(`--- ${err.gateName} stdout ---\n${err.result.stdout.trim()}`);
       if (err.result.stderr.trim()) console.error(`--- ${err.gateName} stderr ---\n${err.result.stderr.trim()}`);

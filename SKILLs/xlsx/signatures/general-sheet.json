@@ -1,0 +1,159 @@
+{
+  "id": "general-sheet",
+  "label": "通用表格",
+  "extends": null,
+  "domain": "通用（报表 / 台账 / 分析底稿 / 数据交付 / 清单）",
+  "when": [
+    "用户要一份 .xlsx / .xlsm / .csv 表格，但没有明确到具体行业模板",
+    "领域识别结果落在「财务模型」「数据清洗底稿」等专有版式之外",
+    "拿不准时用这一份：它是 xlsx 所有 signature 的基线，专有版式只在其上覆盖差异项"
+  ],
+  "whenNot": [
+    "用户提供了既有工作簿 —— 此时以它原有的约定为准，本签名只作兜底判据（见 override）",
+    "用户明确指定字体 / 字号 / 配色 / 是否冻结首行 —— 用户口径优先"
+  ],
+
+  "page": {
+    "orientation": "portrait",
+    "paperSize": "A4",
+    "note": "纸张只影响打印与 PDF 导出（Excel COM → PDF 那一级渲染）。屏幕交付的工作簿不做硬性要求；打印用途时按 A4 纵向，宽表可改横向。",
+    "printSetup": {
+      "fitToWidth": 1,
+      "fitToHeight": 0,
+      "note": "宽表导出 PDF 时设 PageSetup.Zoom=false、FitToPagesWide=1，避免列被切到第二页。只改内存副本，不要保存回用户的源文件。"
+    }
+  },
+
+  "fonts": {
+    "body": "微软雅黑",
+    "bodyLatin": "Arial",
+    "header": "微软雅黑",
+    "headerLatin": "Arial",
+    "number": "Arial",
+    "numberLatin": "Arial",
+    "footer": "微软雅黑",
+    "note": "中西配对：中文正文「微软雅黑」11pt，西文配对 Arial。数字列单独指定 Arial——Arial 数字的等宽性（tabular figures）比雅黑好，右对齐后小数点能对齐。",
+    "whyNotUpstreamDefault": "上游 SKILL.md 原文写「Professional font (Arial, Times New Roman) throughout」，那是纯西文场景的口径。Arial 与 Times New Roman **都没有中文字形**，中文会落到系统级回退（不同 Windows 版本回退到不同字体，可能是宋体、可能是 SimSun-ExtB、也可能整格显示方块）——交付出去的字形不可控，且行高会与设计值不符导致截断。",
+    "whyMicrosoftYaHei": "微软雅黑是 Windows Vista 起的系统自带字体，客户机可用性最高；单一字重家族，表头加粗不会跳字重；与 Arial 混排时 x-height 接近，中文列与数字列并排不显突兀。",
+    "whyNotAptos": "不要默认 Aptos：Office 2023 后的新默认字体，老版本 Office 与多数 WPS 版本都没有，缺字时回退不可控。"
+  },
+
+  "body": {
+    "fontSizePt": 11,
+    "fontSizeMinPt": 9,
+    "fontSizeMaxPt": 14,
+    "note": "正文 11pt（Excel 默认 11pt 的等价口径，中文在 11pt 下清晰且不撑高行高）。9pt 是硬下限（再小打印不可读）；14pt 是上限——正文超过 14pt 会挤掉可见行数，此时应改用「一屏看板」版式而不是把明细表字号调大。"
+  },
+
+  "heading": {
+    "headerRow": {
+      "fontSizePt": 11,
+      "fontSizeMaxPt": 12,
+      "bold": true,
+      "fill": "F2F2F2",
+      "align": "center",
+      "textColor": "1F2329",
+      "note": "表头行：加粗 + 浅灰底（F2F2F2，与 pptx 表头底纹同值）。字号可比正文大一档到 12pt，但不得超过。"
+    },
+    "titleRow": {
+      "fontSizePt": 14,
+      "bold": true,
+      "align": "left",
+      "note": "可选的表名行（表格上方单独一行）。14pt 加粗左对齐；多 sheet 工作簿每张 sheet 各写一行，方便 content_assert.py 的 --expect-title 断言。"
+    },
+    "levelContrast": {
+      "headerToBodyRatioMin": 1.0,
+      "note": "表格的层级靠**加粗 + 底纹**区分，不靠字号差。表头与正文同字号是正常且推荐的——靠字号拉开会让表头在窄列里折行。"
+    }
+  },
+
+  "table": {
+    "showGridLines": false,
+    "headerBold": true,
+    "headerFill": "F2F2F2",
+    "zebra": true,
+    "zebraFill": "F7F9FC",
+    "zebraNote": "隔行底纹用极浅蓝灰（F7F9FC），与 pptx 表格隔行色同值。不用纯灰：屏幕上偏脏，打印后与表头底纹区分不开。",
+    "freezeHeaderRow": true,
+    "freezeNote": "冻结首行（freeze_panes='A2'）。数据行超过一屏时必须冻结，否则向下滚动看不到列名。多级表头时冻结到表头最后一行之下。",
+    "columnWidth": {
+      "mode": "auto",
+      "minChars": 8,
+      "maxChars": 50,
+      "paddingChars": 2,
+      "note": "列宽按内容自适应：取该列最长显示串的字符数 + 2 字符内边距，限制在 8-50 字符之间。中文按 2 个字符宽度折算。超过 50 字符的列应改为自动换行（wrap_text=True）而不是无限加宽。"
+    },
+    "alignment": {
+      "textColumn": "left",
+      "numericColumn": "right",
+      "dateColumn": "center",
+      "headerRow": "center",
+      "note": "数字列右对齐（小数点对齐，便于纵向比较数量级）；文本列左对齐；日期列居中。表头统一居中——表头是标签不是数据，居中在窄列里更整齐。"
+    },
+    "numberFormat": {
+      "currency": "$#,##0",
+      "percent": "0.0%",
+      "multiple": "0.0x",
+      "integer": "#,##0",
+      "note": "每个新公式都要有自己的 number_format——openpyxl 不推断，不写就是 45337 与 0.3。百分比存分数（0.15 渲染 15.0%），存 15 会渲染成 1500.0%。"
+    }
+  },
+
+  "footer": {
+    "template": "第 {PAGE} 页",
+    "fontSizePt": 9,
+    "align": "center",
+    "note": "打印用途时页脚居中写页码（9pt）。屏幕交付可省略。注意 9pt 低于正文下限——页脚不算正文，字号判据不判它。"
+  },
+
+  "figure": {
+    "preserveAspectRatio": true,
+    "fitWithinContentBox": true,
+    "noOverlap": true,
+    "anchorMode": "oneCell",
+    "anchorNote": "图片锚点用 OneCellAnchor 或 TwoCellAnchor，不要用 AbsoluteAnchor——绝对锚点在用户改列宽后会跑到表格外面。锚定单元格后图片随行高列宽移动。",
+    "captionPosition": "below",
+    "captionFontSizePt": 9,
+    "note": "插入的图表 / 图片必须保持原始宽高比（xdr:ext cx/cy 与原图比例一致），不得压住相邻单元格文字。"
+  },
+
+  "dataQuality": {
+    "noHardcodedDerivedValues": true,
+    "auditBeforeCleaning": true,
+    "note": "派生列一律写公式（=H4/G4 而不是算好的数字）；清洗 / 筛选 / 排除行之前先做类型审计并显式报告每列分布。这两条与 SKILL.md 的「Use formulas, never hardcoded results」「清洗 / 筛选 / 排除行必须可审计」同源，本签名只是把它们登记为可断言项。"
+  },
+
+  "override": {
+    "existingFileConventionsWin": true,
+    "userSpecWins": true,
+    "note": "**编辑既有文件时匹配其原有约定优先**（SKILL.md:42「Editing an existing file: match its conventions exactly. They override every guideline here」）。先找它的指定输入单元格（靠字体色 / 填充 / 底纹标记），只往那里写，既有公式一律不动。若原文件用的是宋体 10pt、开着网格线，就照它来——本签名不得作为「修正」既有文件的依据。用户明确指定版式时同理。",
+    "detectionHint": "判定既有约定：读 A1 与表头行的 font.name / font.sz / fill.fgColor，以及 sheet_view.showGridLines。这三个值就是该文件的版式基线，本签名只在它们缺失（新建工作簿）时生效。"
+  },
+
+  "checklist": [
+    "中文是否用「微软雅黑」，西文 / 数字是否配对 Arial（不出现 Arial / Times New Roman 承载中文）",
+    "是否出现 Aptos（老版本 Office / 多数 WPS 缺失，回退不可控）",
+    "正文是否 11pt（9-14pt 区间内），表头是否加粗 + 浅底 F2F2F2",
+    "网格线是否关闭（showGridLines=false），改由表头底纹 + 隔行底纹划分行列",
+    "隔行底纹是否为 F7F9FC（与 pptx 表格同值）",
+    "首行是否冻结（freeze_panes='A2'，多级表头冻结到表头末行之下）",
+    "列宽是否按内容自适应（8-50 字符），超长列是否改为自动换行",
+    "数字列是否右对齐、文本列是否左对齐、表头是否居中",
+    "每个新公式是否配了 number_format（货币 / 百分比 / 倍数 / 整数）",
+    "派生列是否写公式而非写死值（公式数为 0 即不合格）",
+    "清洗 / 排除行前是否做了类型审计并报告每列分布",
+    "编辑既有文件时是否沿用了它原有的字体 / 字号 / 网格线 / 输入单元格约定",
+    "另存是否落到新文件（不原地覆盖用户源文件），保存后是否过了 content_assert.py --baseline 门禁"
+  ],
+
+  "qaProfile": {
+    "structural": [
+      "$SKILLS_ROOT/office-base/validate.py —— XML 良构（xlsx 分支明示未做 XSD 校验）",
+      "$SKILLS_ROOT/office-base/content_assert.py —— 内容量 + media/cellimages/drawings/charts 只增不减（须配 --baseline）",
+      "$SKILLS_ROOT/office-base/xlsx_probe.py —— 编辑前的部件探查（WPS 私有图片风险）"
+    ],
+    "readback": "公式字符串读回自检（openpyxl 默认 data_only=False）：派生列公式数不得为 0。本机无 LibreOffice，缓存值算不出来属正常，Excel / WPS 打开会自动重算。",
+    "render": "产物本体渲染门禁：Excel COM → PDF → WinRT PDF 渲染逐页 PNG；次选 WPS 表格 COM；兜底 Edge headless HTML 等价预览（必须标注「非本体渲染」）。见 SKILL.md「产物本体渲染门禁」。",
+    "note": "本签名不新增 qa 脚本，只登记既有三道门禁的口径与阈值。字体 / 字号 / 对齐 / 冻结 / 网格线这些观感项靠渲染层目检，结构层查不到。"
+  }
+}

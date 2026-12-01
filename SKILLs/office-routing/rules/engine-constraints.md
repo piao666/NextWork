@@ -20,7 +20,7 @@
 **结论**：需要并排、需要垂直居中、需要"左边标签右边值"的地方，**一律用 `<table>`**。
 这是唯一稳定手段，不是偷懒。
 
-## 2. 图片：必须包在 `<p>` 里 + 必须 base64
+## 2. 图片：必须包在 `<p>` 里 + 必须 base64 + 必须限高限宽
 
 ```html
 <!-- 正确 -->
@@ -34,7 +34,19 @@
 ```
 
 - 宽高用**像素字面量**写在属性或 style 里；引擎按 96 DPI 换算
-- 版心宽度 146.6mm ≈ 554px（96 DPI）。图片宽度**不要超过 540px**，否则会溢出到页边距外
+- **宽度**：版心宽 146.6mm ≈ 554px（96 DPI）。图片宽度**不要超过 540px**，否则会溢出到页边距外
+- **高度**：版心高 246.2mm ≈ 930px（96 DPI，A4 + convert.mjs 固定页边距）。**竖图必须限高，高 ≤ 版心高**。
+  引擎只按版心宽钳制、钳完重算高，**不做页高校验**：600×1200 的竖图被钳到版心宽后高约 293mm，
+  超版心高 246mm，必然跨页截断。
+- 两条口径并列，**都要满足**：
+  - 宽 ≤ 540px（避免溢出左右页边距）
+  - 高 ≤ 930px（避免跨页截断）
+  - 竖图（高 > 宽）尤其要自己先算：`高 = 宽 × (原始高/原始宽)`，超 930px 就减宽
+- **S3 后处理会按高反算宽自动限高并告警**：`postprocess.mjs` 从 sectPr 实算版心高，遍历
+  `wp:extent`，超限则保持宽高比缩到版心高内，并在 stderr 输出
+  `[S3] 图片超版心高，已按高反算宽：…→…mm`。这是兜底，不是可以不管的理由——
+  自动限高会把图缩得比你预期小，**主动限高才能控制版面**。
+- 图片**缺显式 width/height** 时 S3 拿不到原始比例，无法反算限高，会直接 FAIL 并提示回 S2 补。
 - 图片必须先下载/生成到本地再转 base64，**不要依赖网络**
 
 ## 3. CSS 白名单：只认这几个
@@ -50,7 +62,9 @@
 | `line-height` | ✅ | 倍数（1.5）或 pt，**不要用 %** |
 | `margin` | ⚠️ 段落级 | 只在 `<p>` / 标题上生效，写 `margin-top` / `margin-bottom` |
 | `width` / `height` | ✅ | 图片、表格 |
-| `text-indent` | ✅ | 用 pt（小四 2 字 = 24pt） |
+| `text-indent` | ❌ | **实测无效**（2026-12-01）：pt / px / em 四种写法全试过，`w:ind` 与 `w:firstLine` 命中均为 0。中文首行缩进必须由 `apply-signature.py` 后处理写入 |
+| `margin-left` | ⚠️ | 落地为 `<w:ind w:left="...">`（**整段左缩进，不是首行缩进**），不要拿它当首行缩进用 |
+| `margin-top` | ❌ | **实测不落地**（`w:before` 缺失）。段前距由 `apply-signature.py` 后处理写入；`margin-bottom` 正常落 `w:after` |
 | `font-family` | ❌ | **对中文完全无效**：中文走 `w:eastAsiaTheme`，字体只能由 `--font` 传 |
 | `padding` | ⚠️ 表格单元格 | 引擎有固定 cell padding，自定义不稳 |
 | `border` | ⚠️ 仅表格 | 表格边框由引擎固定 0.5pt 黑色；`<p>` 的 border 在部分版本有效，不稳 |
@@ -88,10 +102,18 @@
 ## 7. 中文字体怎么设
 
 ```bash
-node SKILLs/office-base/s3/convert.mjs layout.html out.docx --font 宋体 --font-size 24
+node SKILLs/office-base/s3/convert.mjs layout.html out.docx \
+     --font 宋体 --font-latin "Times New Roman" --font-size 24
 ```
 
-- `--font` 写进 `w:ascii` 与 theme 的 `a:latin` / `a:ea`
+- `--font` 是**中文字体**，S3 会落到 `w:eastAsia`（中文汉字的字形位）
+- `--font-latin` 是**西文字体**，S3 会落到 `w:ascii` / `w:hAnsi`（英文与数字的字形位），默认 `Times New Roman`
+- 两者**是两套字形，这是对的**：中英混排的标准做法就是中文宋体 + 西文 Times New Roman。
+  2026-12-01 之前 S3 曾把 `w:hAnsi` 也统一成中文字体，导致英文与数字渲染成宋体的拉丁回退字形
+  （数字发虚、字重不一致），现已更正
+- 引擎本身只写 `w:ascii`，且带 `w:eastAsiaTheme`/`w:hAnsiTheme` 主题引用（中文会回退到西文主题字体）；
+  S3 后处理负责去主题引用 + 补齐三个属性
+- 已有显式 `w:eastAsia` 的 rFonts 不被改写（尊重模板/signature 的原值）
 - `--font-size` 是 **half-point**：24 = 12pt（小四），32 = 16pt（三号），28 = 14pt（四号）
 - 标题字体由引擎固定为黑体（H1 16pt / H2 14pt / H3 13pt），**无法通过参数改**
   - 要标题也用仿宋（公文场景）→ 不用 `<h1>`，用 `<p>` + inline style 模拟标题，并在 signature 里登记字号与间距
@@ -105,6 +127,13 @@ node SKILLs/office-base/s3/convert.mjs layout.html out.docx --font 宋体 --font
 A4 11906 × 16838 twips
 页边距 top=bottom=1440, left=right=1797, header=850, footer=992
 → 版心 8312 × 13958 twips = 146.61 × 246.20 mm
+```
+
+96 DPI 换算（图片宽高用）：
+```
+1 inch = 1440 twip = 914400 EMU = 96 px
+1 twip = 635 EMU   1 px = 9525 EMU   1 pt = 12700 EMU
+版心 8312 × 13958 twips = 5278120 × 8863330 EMU = 146.6 × 246.2 mm = 554 × 930 px
 ```
 
 signature 里页边距与这组值不同时（公文 37/35/28/26、标书 25.4/25.4/28/25），**S3 转换后必须再跑一次页面几何补丁**：
@@ -121,7 +150,9 @@ python SKILLs/office-routing/scripts/apply-signature.py out.docx out2.docx --sig
 |---|---|---|
 | 两栏内容变成上下两段 | 用了 flex / float | 改 `<table>` |
 | 图片跑到文末或消失 | 裸 `<img>` / 远程 URL | 包 `<p>` + base64 |
-| 字体全变宋体 | 在 CSS 写了 `font-family` | 用 `--font` 传 |
+| 竖图被截断成两页 | 只限宽没限高（引擎不校验页高） | 高 ≤ 930px，或读 stderr 的自动限高告警 |
+| 英文与数字发虚、像宋体 | 2026-12-01 前 `w:hAnsi` 被绑到中文字体 | 升级 S3；或显式传 `--font-latin` |
+| 字体全变宋体 | 在 CSS 写了 `font-family` | 用 `--font` / `--font-latin` 传 |
 | 字号忽大忽小 | 用了 em / rem / % | 改 pt 字面量 |
 | 样式全丢 | 写了 `var(--x)` | 展开成字面量 |
 | 表格重复表头 / 边框错乱 | `<thead>` + rowspan 混用 | 去掉 thead，简化合并 |
@@ -137,6 +168,7 @@ python SKILLs/office-routing/scripts/apply-signature.py out.docx out2.docx --sig
 [ ] 全文件搜索 em; / rem; / %（line-height 除外）→ 0 命中
 [ ] 每张 <img> 都在 <p> 内，src 都是 data:image/...;base64
 [ ] 每个 <img> 的 width ≤ 540px
+[ ] 每个 <img> 的 height ≤ 930px（竖图按 宽×(原高/原宽) 自己先算）
 [ ] 所有并排 / 居中版面都是 <table>，没有靠 margin 硬撑
 [ ] 没有 <h1>–<h3>（若 signature 要求非黑体标题）
 [ ] 页脚 HTML 里有 {PAGE} 与 {TOTAL_PAGES}

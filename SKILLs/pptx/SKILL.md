@@ -4,6 +4,7 @@ description: "Use this skill any time a .pptx or .potx file is involved in any w
 license: Complete terms in LICENSE.txt
 ---
 <!-- Modified from anthropics/skills (Apache-2.0), 2026-11-26: §4b notice of changes — (1) rewrote the pptxgenjs "preinstalled" claim for the nextclaw client; (2) marked the soffice / pdftoppm / thumbnail.py / slide_text.py paths unavailable and replaced the Visual QA chain with a degraded content+structure QA flow; (3) corrected the Dependencies section against measured runtime state; (4) annotated that the bundled Windows embeddable Python needs a sys.path bootstrap for scripts with bare imports; (5) appended the "本客户端环境约束（nextclaw 注入）" section, which is nextclaw-authored and not part of upstream. -->
+<!-- nextclaw-mod: 2026-12-01 §4b 追加更正（保留上方 2026-11-26 历史声明不删）：上述 (1) 中早期对 pptxgenjs 的改写曾写成「本机未装」，该结论已过期并于 2026-11-30 校正——pptxgenjs 4.0.1 已装在 SKILLs/pptx/node_modules，实测可用，写脚本直接 require，不要现场 npm install；上述 (2) 的「降级 QA」现口径为：渲染复核不可用时仍必须完成结构级 QA（qa_deck.py）并照常交付 PPT、在交付说明中如实注明未做视觉渲染复核，不得因无法渲染而放弃生成任务。全文统一原则见「本客户端环境约束」节首的 2026-12-01 注释。 -->
 
 # PPTX creation, editing, and analysis
 
@@ -11,9 +12,11 @@ A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 
 | Task | Approach |
 |---|---|
-| **Create** a new deck | Write a `pptxgenjs` script — see gotchas below — and build it as a [structured deck](#structured-decks) unless the user asks for a quick throwaway |
+| **Create** a new deck | **先跑 `scripts/build_template.js`（填 JSON，不要现写框架）** —— 见 [Parametric build](#parametric-build)；只有模板覆盖不到的版式才写 `pptxgenjs` 脚本，并仍按 [structured deck](#structured-decks) 组织 |
 | **Edit** an existing deck, or build from a template | unpack → edit `ppt/slides/slideN.xml` → zip |
 | **Read** content | `python scripts/slide_text.py deck.pptx` (one block per slide under `<!-- Slide number: N -->` markers); visual grid: `python scripts/thumbnail.py deck.pptx` — ⚠️ `slide_text.py` **只在随包运行时可跑**，`thumbnail.py` **完全不可用**；本客户端默认走纯 XML 路径，见 [本客户端环境约束](#本客户端环境约束nextclaw-注入) |
+
+**交付前必跑 `scripts/qa_deck.py`**（结构 + 几何 + 图表缓存，一条命令）：见 [QA](#qa-required)。
 
 ## Scripts
 
@@ -23,22 +26,106 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 
 <!-- nextclaw-mod: 2026-11-26 实测可执行性。本客户端 Python 是 Windows embeddable（_pth），脚本目录不入 sys.path，`from helpers` / `from office.helpers` / `import defusedxml` 这类裸导入会失败，须按文末「引导写法」调用。见文末「本机实测可用 / 不可用」表。 -->
 
-**本客户端可执行性速查**（以客户端默认的用户级运行时为准）：`validate.py` / `clean.py` / `add_slide.py` / `apply_theme.js` 可用（Python 三个需引导）；`content_assert.py`（`$SKILLS_ROOT/office-base/`）可直连；`slide_text.py` / `thumbnail.py` / `soffice.py` 在默认运行时下不可用（`slide_text.py` 换随包运行时可跑）。
+**本客户端可执行性速查**（以客户端默认的用户级运行时为准）：**`build_template.js` / `qa_deck.py` 是首选主路径，已验证可跑**；`pptxgenjs` **已装可用**（`SKILLs/pptx/node_modules` 下 4.0.1，手写脚本直接 `require`，见 [Creating with pptxgenjs](#creating-with-pptxgenjs--gotchas)）；`validate.py` / `clean.py` / `add_slide.py` / `apply_theme.js` 可用（Python 三个需引导）；`content_assert.py`（`$SKILLS_ROOT/office-base/`）可直连；`slide_text.py` / `thumbnail.py` / `soffice.py` 在默认运行时下不可用（`slide_text.py` 换随包运行时可跑）。<!-- nextclaw-mod: 2026-12-01 速查表补上 pptxgenjs 已装可用一行口径，防止读者把「速查表没提」误读成「不可用」而放弃生成 -->
 
 | Script | What it does |
 |---|---|
+| `scripts/build_template.js` | **参数化构建模板（首选路径）**：吃一份 JSON spec，吐出整本 deck。7 种页型、字号自适应、多强调色分发、主题色写回一步到位。模型只填内容，不写坐标。见 [Parametric build](#parametric-build)。 |
+| `scripts/qa_deck.py` | **交付前一体化 QA（必跑）**：结构（schema/rels/content-types）+ 几何（越界/重叠/文本溢出/字压字/字号）+ 图表缓存值核对。输出可执行的结构化报错（第几页、哪个 shape、差多少 EMU），有 error 即非零退出。见 [QA](#qa-required)。 |
+| `scripts/render_preview.ps1` | 把 deck 渲染成预览图做「本体渲染」复核：PowerPoint COM 优先 → WPS 次选 → Edge headless 兜底（兜底会明确声明「非本体渲染」）。见 [Visual QA](#visual-qa)。 |
 | `scripts/slide_text.py deck.pptx` | Every slide's title, text, tables, chart data (scatter and bubble charts: series names only), picture alt text and speaker notes, as markdown. Reads `.potx` too. <!-- nextclaw-mod: 需要 python-pptx。默认的用户级运行时没装（ModuleNotFoundError: No module named 'pptx'）；随包 resources/python-win 里装了，实测能正常输出。都没有时改走文末的纯 XML 路径 --> |
 | `scripts/thumbnail.py deck.pptx [prefix]` | Labeled grid of every slide, for picking template layouts. `.pptx` only. Pass `prefix` — it defaults to `thumbnails`, which overwrites the grids of any other deck done in the same directory. <!-- nextclaw-mod: 依赖 Pillow + soffice + pdftoppm，三者本机全缺，不可用 --> |
 | `scripts/add_slide.py unpacked/ slide2.xml [--after slideN.xml]` | Duplicate a slide (or a `slideLayoutN.xml`) with all the package bookkeeping. Also takes a `.pptx` directly with `-o out.pptx` |
 | `scripts/clean.py unpacked/` | Delete slides, media, and rels no longer referenced. Run **after** `<p:sldIdLst>` is final |
-| `scripts/apply_theme.js` | Node module: `const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js")`. `await applyTheme("deck.pptx", THEME)` after `pres.writeFile()` writes `THEME`'s colors and name (escaped for XML) into the deck's theme, for [structured decks](#structured-decks). Also a CLI: `node scripts/apply_theme.js deck.pptx theme.json`. <!-- nextclaw-mod: 它要从 pptxgenjs 旁边解析 jszip；pptxgenjs 不在仓库 node_modules 时会报 "pptxgenjs and the jszip that comes with it cannot be found"，此时加 NODE_PATH 指向有 pptxgenjs 的 node_modules --> |
+| `scripts/apply_theme.js` | Node module: `const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js")`. `await applyTheme("deck.pptx", THEME)` after `pres.writeFile()` writes `THEME`'s colors and name (escaped for XML) into the deck's theme, for [structured decks](#structured-decks). Also a CLI: `node scripts/apply_theme.js deck.pptx theme.json`. <!-- nextclaw-mod: 它要从 pptxgenjs 旁边解析 jszip；若在解析不到 pptxgenjs 的目录下执行，会报 "pptxgenjs and the jszip that comes with it cannot be found"，此时加 NODE_PATH 指向有 pptxgenjs 的 node_modules --> <!-- nextclaw-mod: 2026-12-01 校正措辞：pptxgenjs 实际装在 SKILLs/pptx/node_modules（4.0.1，实测可用），报错只发生在「从别的目录执行、解析路径没覆盖到」时，用 NODE_PATH 兜底即可，不是「未安装」，不要现场 npm install --> |
 | `scripts/office/validate.py deck.pptx [--original src.pptx]` | Schema, relationship, content-type, chart and slide checks; each failure names its fix. Pass `--original` for any template-derived deck — it baselines the schema checks against the template, so the template's own XSD errors don't read as yours. <!-- nextclaw-mod: 本客户端请走 $SKILLS_ROOT/office-base/validate.py（已验证通过），上游这份需要 defusedxml + 引导调用 --> |
 | `scripts/office/soffice.py --headless --convert-to pdf deck.pptx` | LibreOffice wrapper — bare `soffice` hangs in this sandbox. <!-- nextclaw-mod: 本客户端无 soffice，此路径不可用 --> |
+| `signatures/general-deck.json` | **版式签名（结构化基线）**：画布 / 页边距 / 字体配对 / 各层级字号 / 表格 / 图注 / 图表标签 / 一致性 / `qaGate` 阈值。`qa_deck.py --signature` 读它的 `qaGate` 切断言基准。见 [Typography](#typography) 与 [QA](#qa-required)。 |
+
+<!-- nextclaw-mod: 2026-12-01 新增 signatures/ 目录。背景：office-routing 的版式签名体系（4 套 JSON + 门禁）
+     此前**只覆盖 docx**，pptx/xlsx 的版式基线只以英文散文散落在各自 SKILL.md 里，无结构化取值、无断言、
+     无用户覆盖机制。office-routing/SKILL.md 明写「pptx/xlsx/pdf 各自格式的独立链路，本技能不接管」。
+     本包把 pptx 纳入体系：新建 signatures/general-deck.json，字段命名对齐 docx 签名
+     （id/label/extends/domain/when/fonts/body/heading/table/footer/figure/checklist）。 -->
+
+## Parametric build
+
+<!-- nextclaw-mod: 2026-11-30 新增。实测教训：一场 PPT 能力评测中，被测产品生成 5 页 PPT 耗时 8m47s，
+     竞品 3m40s。拆解耗时发现 **现写两个长脚本的思考时间 189s + 现写 QA 循环 110s，占总耗时 57%** ——
+     一半以上时间花在每次从零造框架和校验脚本上，而不是内容本身。故把「页型骨架 + 栅格 + 字号自适应 +
+     色板分发」和「QA」都固化下来，模型只填内容。 -->
+
+**不要每次现写 `addText`/`addShape` 坐标。** 填一份 JSON，交给 `scripts/build_template.js`：
+
+```bash
+# 1) 看一份完整示例（7 页，含全部 7 种页型）
+node "$SKILLS_ROOT/pptx/scripts/build_template.js" --example > spec.json
+# 2) 改成你的内容，然后生成
+node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx
+# 其他开关
+node "$SKILLS_ROOT/pptx/scripts/build_template.js" --palettes      # 列内置色板
+node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --strict-palette --json
+```
+
+它替你做了这些事，**不要再手写一遍**：
+
+- **版式栅格**：13.3333"×7.5"（`wide`）或 10"×5.625"（`16x9`）两套画布，坐标按设计空间自动缩放。页边距 0.6"、块间距 0.33"，都写在 `GRID` 里。
+- **字号自适应**：`fitSize()` 从起始字号逐级降到下限，保证装进框内；到下限仍装不下会打 warning，告诉你哪页哪块要减字（与 `qa_deck.py` 同一套估算判据）。
+- **多强调色分发**：按 `accents[]` 顺序给「目录序号 / 指标卡 / 卡片 / 图标 / 对比两侧」上不同颜色，不做单色系。
+- **主题色写回**：生成后自动调 `apply_theme.js` 把色板写进 `ppt/theme/theme1.xml`。
+- **每页统一页眉页脚 + 页码 + speaker notes**。
+
+### spec 结构
+
+```jsonc
+{
+  "layout": "wide",                 // wide(默认) | 16x9
+  "meta": { "title": "...", "author": "...", "company": "...", "subject": "...", "footer": "..." },
+  "palette": "teal-exec",           // 见 --palettes；或给 "colors": {...} 覆盖单个槽位
+  "fonts": { "head": "微软雅黑", "body": "微软雅黑" },   // 中文 deck 的默认值；见 Typography 节
+  "theme": true,                    // 是否写回主题色
+  "slides": [ ... ]
+}
+```
+
+### 七种页型
+
+| type | 必填 | 说明 |
+|---|---|---|
+| `cover` | `title` | 深色封面 + 左侧强调色轨。`kicker` / `subtitle` / `meta` / `notes` 可选 |
+| `toc` | `items` | 目录，最多 6 条。`items: [{title, desc}]` 或 `["标题", ...]` |
+| `content` | `title`, `bullets` | 图文页。`visual` 可选：`{type: "stats"\|"cards"\|"icons", items: [...]}` |
+| `chart` | `title`, `chart` | 图表页。`chart: {type, labels, series: [{name, values}]}`；`takeaway` 是右侧结论栏 |
+| `table` | `title`, `headers`, `rows` | 表格页。首列加粗、斑马纹、表头用 `accents[0]` |
+| `compare` | `title`, `left`, `right` | 对比页。两侧各给 `{title, items, tone}`；`tone: "up"` / `"down"` 走语义色（好 / 坏），不给则按 `accentSpread` 取对比色 |
+| `conclusion` | `title`, `points` | 深色结论页，最多 3 个编号要点 + `cta` |
+
+`visual.items` 的结构：`stats` 用 `{value, label}`；`cards` / `icons` 用 `{title, body}`。
+
+### 色板（评测胜因，不得改坏）
+
+`build_template.js` 内置 **10 套色板**，与下方 [Color Palettes](#color-palettes) 表一一对应。**每套都有 5–7 个强调色**，`teal-exec` 的原文是：
+
+```
+accents: 0F766E 0D9488 3B82A0 D97706 B94A55 7C3AED 0891B2
+up 0F766E  down B94A55  warn D97706
+```
+
+评测里该产品拿下 PPT 观感分的核心原因就是这套**多强调色分明**的配色。因此：
+
+- **必须**让一页里出现 ≥3 个对比强调色（重点 / 涨跌 / 分类各用一支），**绝不要**退化成单一色系。
+- **最大单色占比 < 50%**（`qa_deck.py` 会打印配色统计，`max_share` 就是它）。
+- 想换配色就换 `palette` 名或覆盖 `colors`，**不要**把 `accents` 删到 3 个以下 —— `--strict-palette` 会直接报错。
+- 需要品牌色时按同结构覆盖：`bg/surface/ink/muted/line/accents[]/up/down/warn/dark{bg,ink,muted}`，全部 6 位十六进制、不带 `#`。
+
+### 什么时候不用模板
+
+模板覆盖不到的版式（自由排版的信息图、整页大图、时间轴、Sankey 等）才回到下面的 `pptxgenjs` 手写路径，并且**仍然**按 [structured decks](#structured-decks) 组织、**仍然**要跑 `qa_deck.py`。
 
 ## Creating with pptxgenjs — gotchas
 
-<!-- nextclaw-mod: 上游称 preinstalled 是上游沙箱的假设。本客户端把 pptxgenjs 写成根 package.json 依赖，但本机 node_modules 尚未安装它（require 会 MODULE_NOT_FOUND）——此时报告用户，不要现场 npm install。 -->
-`pptxgenjs` is a dependency of this app's root `package.json`. Write the script and `require('pptxgenjs')` directly. If that require fails with `MODULE_NOT_FOUND`, the dependency is not installed in this build — **report that to the user instead of running `npm install` in the middle of a task** (this client is often offline, and a half-installed `node_modules` breaks the app). The model knows the API; these are the footguns:
+<!-- nextclaw-mod: 2026-11-30 校正过期结论。上游称 preinstalled 是上游沙箱的假设；本节此前写「本机 node_modules 尚未安装它（require 会 MODULE_NOT_FOUND）」，该结论**已过期**：实测 SKILLs/pptx/node_modules 下已装 pptxgenjs 4.0.1，`require('pptxgenjs')` 返回 function，可正常 `new` 并 `writeFile`。根目录 node_modules 下也有一份。 -->
+`pptxgenjs` **已安装并实测可用**（`SKILLs/pptx/node_modules/pptxgenjs`，版本 4.0.1，`package.json` 声明 `^4.0.1`）。写脚本直接 `require('pptxgenjs')`。若在别的目录执行、`require` 报 `MODULE_NOT_FOUND`，用 `NODE_PATH=<SKILLs/pptx/node_modules> node script.js`；**不要**现场 `npm install`（客户端常离线，半装的 `node_modules` 会让应用起不来）。The model knows the API; these are the footguns:
 
 <!-- nextclaw-mod: 若 pptxgenjs 只装在别处 node_modules（例如用户自己的工作目录），用 NODE_PATH=<那个 node_modules> node script.js 让 require 找到它；apply_theme.js 同理。实测 NODE_PATH 方式生成 + 主题写回 + 双校验全绿。 -->
 
@@ -67,6 +154,8 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 ### Structured decks
 
 A deck built on a theme, layouts, placeholders and sections can be restyled in one place and edited in PowerPoint without fighting it. Build every new deck this way unless the user asks for a quick throwaway.
+
+> **本客户端捷径**：`scripts/build_template.js` 已经把这七条全部实现好了（theme → 布局栅格 → 占位符式命名 → 页脚位置 → 一键 build）。**除非模板覆盖不到你的版式，否则不要从零写这些步骤**，直接用 [Parametric build](#parametric-build)。下面七条是在手写 `pptxgenjs` 时的规范，读它是为了知道模板为什么这么写、以及你要加新页型时该怎么接。
 
 1. **Theme first:** `const THEME = { name, headFontFace, bodyFontFace, colors: { dk1, lt1, dk2, lt2, accent1 … accent6, hlink, folHlink } }`, colors in hex. `pres.theme` takes the two fonts and nothing else. Name no font after that — titles get the heading font, other text the body font — except on chart text, which is hard-coded Arial: give its `*FontFace` options `"+mn-lt"` (theme body font; `"+mj-lt"` is the heading font).
 2. **`const C = pres.SchemeColor` for every color** — `C.text1`/`C.text2` are `dk1`/`dk2`, `C.background1`/`C.background2` are `lt1`/`lt2`. These take hex only, read from `THEME`: `valGridLine.color`, `catGridLine.color`, `shadow.color`, and on a one-series bar chart `invertedColors` or more than one `chartColors`. A scheme color there is written as `<a:srgbClr val="bg2"/>` without complaint, and being hex, these will not follow a later change of theme.
@@ -143,6 +232,14 @@ Choose colors that match your topic — don't default to generic blue. Use these
 | **Sage Calm** | `84B59F` (sage) | `69A297` (eucalyptus) | `50808E` (slate) |
 | **Cherry Bold** | `990011` (cherry) | `FCF6F5` (off-white) | `2F3C7E` (navy) |
 
+<!-- nextclaw-mod: 2026-11-30 新增映射说明。上表是「配色灵感」，`scripts/build_template.js` 把它落成了 10 套
+     可直接用的色板（每套在 3 色基础上扩到 5–7 个强调色 + 涨跌语义色，因为评测胜因就是多强调色分明）。
+     一一对应：midnight-exec / forest-moss / coral-energy / warm-terracotta / ocean-gradient /
+     charcoal-minimal / teal-exec（Teal Trust 的加强版，评测实际用的是它的 0F766E/0D9488/3B82A0/D97706/B94A55）/
+     berry-cream / sage-calm / cherry-bold。`node build_template.js --palettes` 可列出全部色值。 -->
+
+**`build_template.js` 的 10 套内置色板与上表一一对应**，但每套都扩成了 5–7 个强调色 + `up`/`down`/`warn` 语义色（评测胜因：一页里 ≥3 个对比强调色分明）。用 `node build_template.js --palettes` 看全部色值。上表照旧保留，供手写 `pptxgenjs` 时选色参考。
+
 ### For Each Slide
 
 **Every slide needs a visual element** — image, chart, icon, or shape. Text-only slides are forgettable.
@@ -164,7 +261,66 @@ Choose colors that match your topic — don't default to generic blue. Use these
 
 ### Typography
 
-**Font names you write into the .pptx are rendered by the user's PowerPoint, not by this environment.** Your visual QA renders via LibreOffice, which substitutes fonts it doesn't have — and for some fonts the substitute has different widths, so your QA preview can show text overflow (or fit) that the real deck won't have. To keep your QA trustworthy:
+<!-- nextclaw-mod: 2026-12-01 重写本节的失效推理（P1）。上游原文整套推理是：
+     「Font names you write into the .pptx are rendered by the user's PowerPoint, not by this environment.
+      Your visual QA renders via LibreOffice, which substitutes fonts it doesn't have — and for some fonts
+      the substitute has different widths, so your QA preview can show text overflow (or fit) that the real
+      deck won't have.」
+     这个前提在本机**不成立**：同文件「本机实测可用 / 不可用」表明确 LibreOffice / soffice **不存在**；
+     F-04 新增的 scripts/render_preview.ps1 走 PowerPoint COM → WPS COM → Edge headless 三级降级，
+     前两档是**本体渲染**（由 PowerPoint / WPS 自己排版，字体替换问题根本不会发生）。
+     因此「因为 LibreOffice 替换字体，所以 Georgia / Trebuchet MS / Impact 属于 QA 不可信字体」这条
+     结论在本机**没有适用前提**，继续照抄会让模型无谓地避开一批正常字体，且完全没给中文字体指引
+     （原表 7 个字体全是西文，中文 PPT 无任何可依据的指引）。
+     原西文安全字体表**保留在下方**作为「有 LibreOffice 环境时的参考」，但已明确标注本机不适用——
+     不直接删除上游内容（§4b 修改声明义务）。 -->
+
+**字体归属先说清楚：写进 `.pptx` 的字体名由打开它的 PowerPoint / WPS 渲染，不是由本环境渲染。**
+
+本机视觉复核走 `scripts/render_preview.ps1`，三级降级（顺序固定，脚本用 `RENDER_SUMMARY` 里的 `renderer` 字段如实报告实际走了哪一级）：
+
+| 档位 | `renderer` 值 | 是否本体渲染 | 字体行为 | 溢出判定可不可信 |
+|---|---|---|---|---|
+| 1 | `powerpoint-com` | **是** | PowerPoint 本体的字体引擎与排版引擎，所见即所得 | **可信**。文本框里装不下就是真装不下 |
+| 2 | `wps-com` | **是** | WPS 本体渲染，字体度量与 PowerPoint 极接近 | **可信**。个别字体的行距可能差 1-2%，属可接受误差 |
+| 3 | `edge-html` | **否**（脚本 `RENDER_SUMMARY` 里 `native: false`，语义即"非本体渲染"） | HTML 用 `"Microsoft YaHei","Segoe UI"` 近似，**不加载 .pptx 里写的字体** | **不可信**。字体、换行、行高全与真实 PPT 不同 |
+
+**结论：本体渲染（前两档）下不存在「替字体导致溢出误判」这回事，字体所见即所得。** 只有落到 **Edge headless 兜底档**才有字体 / 换行差异风险，而那一档脚本会明确声明 `native: false` —— 此时**只能**用来粗看文字是否齐全、顺序是否对，**不能**据此断言排版无问题。
+
+#### 中文字体（本客户端主场景）
+
+中文 deck 一律按下面配对，覆盖标题与正文：
+
+| 用途 | 中文 | 西文配对 | 字号 |
+|---|---|---|---|
+| 标题 / 节标题 | 微软雅黑 | Arial | 36-44pt bold / 20-24pt bold |
+| 正文 | 微软雅黑 | Arial | 14-16pt |
+| 图注 / 页脚 | 微软雅黑 | Arial | 10-12pt / 9pt |
+
+- **为什么是微软雅黑**：Windows Vista 起的系统自带字体，客户机可用性最高；单一字重家族，加粗不跳字重；与 Arial 的 x-height 接近，中西混排不显突兀。且本机走 COM 本体渲染时，所见即所得——预览图里是什么样，客户打开就是什么样。
+- **为什么西文单独配 Arial**：雅黑的西文字形偏宽、数字非等宽，表格与数字并列时对不齐。Arial 是 Office 必备字体，数字等宽性好。
+- **不要用 Arial / Times New Roman / Cambria 承载中文**：这三者都**没有中文字形**，中文会落到系统级回退（不同 Windows / Office / WPS 版本回退结果不同，可能是宋体、可能是 SimSun-ExtB，也可能整格方块），行高也会与设计值不符，直接造成溢出或截断。
+
+  <!-- nextclaw-mod: 2026-12-01 这条不是理论风险，是本包实测出来的既有产物状态：`build_template.js`
+       原先默认 `fonts = { head: "Cambria", body: "Arial" }`，而 pptxgenjs 的 fontFace 会把
+       `<a:latin>` / `<a:ea>` / `<a:cs>` 三处写成同一个 typeface。实测 slide3.xml 里就是
+       `<a:latin typeface="Cambria"/><a:ea typeface="Cambria" charset="-122"/>` —— 每一段中文都在
+       向 PowerPoint 声明「请用 Cambria 排中文」。用默认值生成的 7 页样本，qa_deck.py 的 G8 报了
+       **14 处 warning**。故本轮把该默认值改为「微软雅黑」，示例 spec 同步改；spec.fonts 仍可
+       整体覆盖（包含覆盖回 Cambria，供纯西文 deck 使用）。 -->
+
+  **`fontFace` 会同时写 latin / ea / cs 三处**，这就是为什么不能靠「latin 配 Arial、中文另配」的方式混排——pptxgenjs 没有单独的 ea 选项。中文 deck 的 head/body 一律写同一个中文字体（微软雅黑），西文由该字体自带的西文字形承担；需要严格等宽数字时，生成后改 XML 的 `a:ea`，或用 `signatures/general-deck.json` 的 `headingLatin` / `bodyLatin` 约定在后处理里落地。
+- **不要默认 Aptos**：Office 2023 后的新默认字体，老版本 Office 与多数 WPS 版本都没有，缺字时回退不可控。
+- **字体可用性是客户机侧的事**：雅黑 / Arial 在 Windows 上恒有，不必探测；用户点名要别的字体（如思源黑体、苹方）时，先确认该字体在客户机存在，不在就提示用户，**不要**静默替换成别的字体重出。
+
+<!-- nextclaw-mod: 2026-12-01 以下西文安全字体表是**上游原文保留**，仅作「有 LibreOffice + Poppler 环境时」的参考。
+     本机无 LibreOffice（见「本机实测可用 / 不可用」表），这四条结论在本机不适用：
+     本体渲染下字体不会被替换，「QA-unreliable」这个分类在本机恒为空集。
+     保留它是为了换环境（有 LibreOffice）时仍能查到判据，不直接删除上游内容。 -->
+
+#### 上游安全字体表（原文保留 —— 仅适用于有 LibreOffice 的环境，本机不适用）
+
+> ⚠️ **本机不适用**：本机无 `soffice`，视觉复核走 COM 本体渲染，不存在字体替换。下表只在你换到有 LibreOffice 的环境、且 QA 走 `soffice → pdftoppm` 那条链时才成立。
 
 - **Safe fonts** (render true-to-width in QA *and* ship with Office): **Arial, Calibri, Cambria, Times New Roman, Courier New, Bookman Old Style, Century Schoolbook**. Use these for body text and anything where fit matters.
 - **Headers with personality at zero QA risk**: pair a safe-list serif header (Cambria, Bookman Old Style, Century Schoolbook) with a safe-list sans body (Calibri or Arial). You get visual contrast without giving up reliable overflow checks.
@@ -172,12 +328,19 @@ Choose colors that match your topic — don't default to generic blue. Use these
 - **QA-unreliable fonts** (substitute has different widths — overflow checks can be wrong): Georgia, Trebuchet MS, Impact, Arial Black, Garamond, Consolas, Palatino Linotype. Calibri Light substitution varies by environment; treat as QA-unreliable. Fine for titles/accents with slack; don't trust QA text-fit on these.
 - **Never default to Aptos** — Office's post-2023 default has no metric-compatible substitute here *and* is missing from older Office installs, so it's unreliable on both ends.
 
+<!-- nextclaw-mod: 2026-12-01 下表是 pptx 的**唯一字号基线**，signatures/general-deck.json 的取值与它逐项一致
+     （不要引入第二套基线）。补充两条：①正文有 **24pt 上限硬判**（与 Section header 上沿同值，再大就与节标题同级、
+     页面层级塌掉）；14pt 下限与 10pt 图注下限沿用本表。②标题（36-44pt）与 big stat callout（60-72pt）
+     **不参与上限判定**——它们是设计手法，不是「正文写太大」。判据实现在 qa_deck.py 的 G7。 -->
+
 | Element | Size |
 |---------|------|
 | Slide title | 36-44pt bold |
 | Section header | 20-24pt bold |
 | Body text | 14-16pt |
 | Captions | 10-12pt muted |
+
+**字号判定口径**（qa_deck.py G6 下限 / G7 上限）：正文字号必须落在 **14-24pt**（G7 判 > 24pt，G6 判 < 10pt）；标题 36-44pt 与大字报 60-72pt 不判上限。阈值来自 `signatures/general-deck.json` 的 `body.fontSizeMinPt` / `body.fontSizeMaxPt`，可用 `--signature` 换成用户指定的版式基线。
 
 ### Spacing
 
@@ -206,21 +369,89 @@ Choose colors that match your topic — don't default to generic blue. Use these
 
 ## QA (Required)
 
-Your first render usually has a few real issues — overlaps, overflow, misalignment. Find and fix those, re-render only the slides you changed, and stop.
+Your first render usually has a few real issues — overlaps, overflow, misalignment. Find and fix those, re-render only the slides you changed, and stop。
 
-<!-- nextclaw-mod: 2026-11-26 实测重写本节命令。上游的 slide_text.py / validate.py / soffice+pdftoppm 三层链路在本机分别缺 python-pptx、缺 defusedxml+包内裸导入、缺 LibreOffice/Poppler。下面把三条命令换成实测可跑的等价路径，上游原文保留在各小节末尾的 blockquote 里供换环境时参考。 -->
+<!-- nextclaw-mod: 2026-11-30 重写。旧版本节只有「Content QA（导文本）+ File QA（schema）」，全是内容/结构级，
+     查不到任何几何缺陷 —— 实测竞品在一道题里查出 97% 的 shape 重叠率并修复，而本客户端门禁完全没覆盖。
+     现升级为「结构 QA + 几何 QA + 本体渲染」三合一，主入口 scripts/qa_deck.py。原上游命令保留在
+     各小节 blockquote 与 [Converting to Images](#converting-to-images) 里供换环境参考。 -->
+
+**交付前跑这一条就够**（结构 + 几何 + 图表缓存，一次跑完）：
+
+```bash
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx
+```
+
+它把下面三类检查全部串起来，输出结构化报错（第几页、哪个 shape、和哪个 shape、重叠/溢出多少 EMU），
+**有 error 即退出码 1**，可以直接当 CI 门禁：
+
+| 代号 | 检查 | 说明 |
+|---|---|---|
+| `S1` | 结构 / schema / rels / content-types | 调用 `$SKILLS_ROOT/office-base/validate.py`（已含新增的形状几何硬伤检查） |
+| `S2` | 内容量 | 调用 `$SKILLS_ROOT/office-base/content_assert.py`，挡「空包假通过」 |
+| `G1` | shape 越界 / 页边距 | bbox 超出 `<p:sldSz>` 即 error；内容形状距页边 < 0.3" 报 warning |
+| `G2` | shape 重叠 | 两两 bbox 相交，按占较小形状的比例分级（≥10% 为 error）；容器框（包住别的形状的底板）自动排除 |
+| `G3` | 文本纵向溢出 | 估算行高 > 文本框可用高度 → 「需要 X EMU / 只有 Y EMU / 溢出 Z EMU」 |
+| `G4` | 文本横向溢出 | 无可断点的长串（无空格西文）超出可用宽度 |
+| `G5` | 文字互相重叠 | 两段文字估算 bbox 相交（各内缩 0.75pt 吃掉估宽误差） |
+| `G6` | 字号过小 | 正文 < 10pt 报 warning |
+| `G7` | 正文字号上限 | 正文 > 24pt 报 **error**；标题（36-44pt）与 big stat callout（60-72pt）不判 |
+| `G8` | 字体名合规 | 承载中文的字体无中文字形（Arial / Cambria / Times New Roman…）报 warning |
+| `G9` | 跨页同类元素一致性 | 同名元素（`objectName`）在不同页上位置 / 宽度 / 字号 / 对齐漂移报 warning；图表标签跨图不一致同样报 |
+| `C1` | 图表缓存值 | `c:numCache` 与内嵌 workbook 源数据逐点核对；结构自检（ptCount / idx 连续 / 数值可解析）始终执行 |
+
+<!-- nextclaw-mod: 2026-12-01 G7-G9 为新增（本包）。G7 的两条判据边界值得记住：
+     「正文 > 24pt 是错」不等于「> 24pt 都是错」——30pt 的 stat-value、26pt 的目录序号、
+     60-72pt 的大字报都是合法设计手法，G7 靠 objectName（stat-value / toc-num / conclusion-num…）
+     加「短文本 + 含数字 + 加粗」特征把它们排除。反过来，只有主观上想强调才调大正文字号时，
+     正确做法是改成显式指标卡，而不是把 body 字号顶上去。 -->
+
+常用参数：
+
+```bash
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx --json qa.json       # 另存结构化结果
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx --skip-structure      # 只跑几何
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx --overlap-ratio 0.05  # 放宽重叠阈值
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx --min-font-pt 12      # 提高字号下限
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx --max-font-pt 30      # 放宽正文上限
+python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx \
+  --signature "$SKILLS_ROOT/pptx/signatures/general-deck.json"                   # 切版式基线
+```
+
+**`--signature` 是给「用户指定版式」用的**：用户要 28pt 正文时，通用基线（24pt 上限）会判 FAIL，随后这段正文会被"修回" 16pt —— 用户口径反被门禁覆盖。传一份把 `qaGate.maxBodyFontPt` 改到 30 的签名（`extends: "general-deck"` 后只写差异项即可），断言基准随之切换，用户的版式才不会被判错。命令行 `--min-font-pt` / `--max-font-pt` 优先于签名。不传 `--signature` 时行为与引入 G7-G9 之前完全一致（G7/G8/G9 走内置默认阈值）。
+
+**它不需要 `python-pptx` / `Pillow`**：shape 几何由 `$SKILLS_ROOT/office-base/geometry.py` 的 `Pptx` 类直接读 XML（零额外依赖，只用 `zipfile` + `lxml`）。
 
 > **解释器务必指定。** 本机 PATH 上的 `python` 可能是一个**没装任何三方包**的解释器（实测：workbuddy 的 3.13，没有 `lxml`），用它跑校验会得到 `ModuleNotFoundError: No module named 'lxml'`。**优先使用客户端自带的运行时**：
 >
 > - 随包：`resources/python-win/python.exe`（仓库内，含 `lxml` / `python-pptx` / `Pillow`）
 > - 用户级：`%APPDATA%/NextWork/runtimes/python-win/python.exe`（客户端优先使用这份，只含 `lxml` / `python-docx`）
 >
-> 下文命令里的 `python` 都应在你的实际环境里换成上面之一。
+> `qa_deck.py` 两份运行时都能跑（只依赖 `lxml` + 标准库）。下文命令里的 `python` 都应在你的实际环境里换成上面之一。
+
+### 几何报错怎么读
+
+每条问题都写明「差多少」，直接照着改生成代码，不要手改打包后的 XML：
+
+```
+[G3] P1 #3 "overflow-box" 「这一行文字故意写得很长很长很长…」
+    #3 "overflow-box" 的文字估算需要 4114800 EMU 高（15 行 ≈ 4.50"），文本框可用只有
+    1005840 EMU（1.10"），溢出 3108960 EMU。
+    → 减少字数 / 调小字号 / 加高文本框 / 拆页。
+[G2] P2 #3 "card-A" ↔ #4 "card-B"
+    #3 "card-A" 与 #4 "card-B" 重叠 1828800×1371600 EMU（面积 2508382080000 EMU²，
+    占较小形状 30.0%）。
+    → 把其中一个移开（水平或垂直方向至少错开重叠部分 + 0.2"），或缩小尺寸。
+```
+
+**容器框不误报**：背景板 / 分区底板 / 卡片底这类「完整包住另一个形状」的矩形自动从重叠判定里排除
+（判据同 `canvasGeometryValidator.ts:findContainerRects`）——卡片压背景板是正常排版，卡片压卡片才是错。
 
 ### Content QA (required)
 
 <!-- nextclaw-mod: 上游 `python scripts/slide_text.py output.pptx` 只在装 python-pptx 的运行时下可用（随包 resources/python-win 可以，默认用户级不行）。改用纯标准库最稳，不依赖任何三方包。 -->
 
+`qa_deck.py` 的 S2 已覆盖「有没有内容」，但**文字有没有写错、顺序对不对、有没有占位符残留**要另外看。
 用纯标准库把每页可见文本导出来核对（本机实测可跑）：
 
 ```bash
@@ -234,8 +465,6 @@ for n in names:
     print(f'<!-- {n} -->'); print(text)
 " output.pptx
 ```
-
-Check for missing content, typos, wrong order.
 
 **When using templates, check for leftover placeholder text:**
 
@@ -256,7 +485,9 @@ If it prints anything, fix it before declaring success.
 
 ### File QA (required)
 
-<!-- nextclaw-mod: 上游 `python scripts/office/validate.py` 在本机失败于缺 defusedxml；且本机是 Windows embeddable Python，脚本目录不在 sys.path，`from helpers import ...` 会失败。统一改走 $SKILLS_ROOT/office-base/validate.py + 引导包装（已实测 All validations PASSED!）。路径一律相对 `$SKILLS_ROOT`，不是仓库根。 -->
+<!-- nextclaw-mod: 上游 `python scripts/office/validate.py` 在本机失败于缺 defusedxml；且本机是 Windows embeddable Python，脚本目录不在 sys.path，`from helpers import ...` 会失败。统一改走 $SKILLS_ROOT/office-base/validate.py + 引导包装（已实测 All validations PASSED!）。路径一律相对 `$SKILLS_ROOT`，不是仓库根。qa_deck.py 的 S1 内部已经这么调，单独跑时用下面的包装。 -->
+
+`qa_deck.py` 的 S1 已经替你跑了 `validate.py`。需要单独看逐项明细时：
 
 ```bash
 # 1) 结构与 XSD 校验（实测通过）
@@ -283,17 +514,33 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 > 上游原文（换到装好 `lxml` / `defusedxml`、且非 embeddable Python 的环境时可用）：`python scripts/office/validate.py output.pptx [--original src.pptx]`。
 
-### Visual QA — 本客户端不可用
+### Visual QA
 
-> ⚠️ **这一节在本客户端整条是死的，别浪费轮次。** 上游把 PPTX 转图靠 `soffice`（LibreOffice）+ `pdftoppm`（Poppler），本机两者都不存在（`command -v soffice` / `command -v pdftoppm` 均无输出）；`thumbnail.py` 还额外缺 `Pillow`。没有「把幻灯片渲染成图片」的能力，就无法用眼睛核对版面。
->
-> **因此：交付前必须明确告诉用户「未做视觉复核，请用 PowerPoint / WPS 打开确认版面」。** 不要声称已经检查过排版，也不要用读 XML 冒充看图。
+<!-- nextclaw-mod: 2026-11-30 重写。旧版本节写「整条是死的」，只因为当时没有渲染能力。现在：
+     (1) 几何由 qa_deck.py 代码兜底（重叠 / 溢出 / 越界 / 字压字 / 字号 / 图表缓存）；
+     (2) 本体渲染由 render_preview.ps1 提供（PowerPoint COM 优先 / WPS 次选 / Edge headless 兜底）。
+     Edge 兜底走的是 HTML 近似，**必须**声明「非本体渲染」，不能冒充 PowerPoint 真渲染。 -->
 
-能做的替代检查（只能覆盖内容与结构，覆盖不到重叠/溢出/对齐）：
+视觉复核分三层，**从下往上依赖越来越弱**，任何一层都别跳过：
 
-1. 上面 Content QA 的文本导出 —— 确认每页该有的文字都在、顺序对、没有占位符残留。
-2. 逐页算一遍元素边界，找明显越界与重叠：解包后读每个 slide 的 `<a:off x= y=>` / `<a:ext cx= cy=>`（单位 EMU，1" = 914400），与 `ppt/presentation.xml` 的 `<p:sldSz cx= cy=>` 比对，任何 `x + cx > sldSz.cx` 或 `y + cy > sldSz.cy` 都是越界。
-3. 按 [Avoid](#avoid-common-mistakes) 清单人工复查生成代码（边距 ≥0.5"、字号下限、不要 accent 条等）。
+1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G9。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G9（G7-G9 于 2026-12-01 新增），原文只写 G1–G6 已过期 -->
+2. **本体渲染（PowerPoint / WPS）** —— `scripts/render_preview.ps1` 把 deck 逐页渲染成 PNG。参数是**位置式**（`Path`、`OutDir`），不是 `-Deck`：
+
+   ```powershell
+   # 省略输出目录时，默认写到产物同级的 _preview/ 子目录
+   powershell -NoProfile -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx"
+   # 指定输出目录 + 只渲染部分页
+   powershell -NoProfile -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx" "E:/out/_preview" -Pages "1-3,7"
+   ```
+
+   脚本最后一行输出 `RENDER_SUMMARY {...}`，其中 `renderer` 字段是实际用的渲染器（`powerpoint-com` / `wps-com` / `edge-html`）——**先读它再下结论**。
+   - `powerpoint-com` / `wps-com` 是**本体渲染**，所见即所得，可以直接看图核对版面。
+   - `edge-html` 是**兜底近似**：只还原文字内容与顺序，**不还原版面 / 字体 / 图片 / 位置**。此时脚本 `RENDER_SUMMARY` 里的 `native: false` 会标出来，**不能**据此断言「排版没问题」，只能粗看文字是否齐全、顺序是否对。<!-- nextclaw-mod: 2026-12-01 引用校正：render_preview.ps1 实际输出的字段名是 `native`（无 nativeRender 字段），照抄旧字段名会让模型读不到降级标记 -->
+   - **硬规则不变**：渲染脚本**只 `Close()` 自己的文稿，绝不退出 Office 进程**（见 [硬规则](#硬规则绝不退出-office-com)）。没有 PowerPoint/WPS 时它走 Edge，不会去启动并关闭用户的 Office 实例。
+3. **人工清单（按 [Avoid](#avoid-common-mistakes) 复查）** —— 颜色对比度、同类页标题是否齐平、数字与单位有没有被拆行、模板装饰有没有错位。这些几何判据覆盖不到，需要看图 + 读生成代码。
+
+<!-- nextclaw-mod: 2026-12-01 校正降级口径。评测实证（跑次 D6a）：模型把「无法渲染复核」误读成「无法完成任务」，exec=0、零产物直接放弃。故本段明确：渲染复核不可用 ≠ 任务失败——仍必须完成结构级 QA 并照常生成、交付 PPT，只是不得虚称做过视觉检查。「无法做某项复核」永远不构成放弃整个任务的理由。 -->
+**如果三层里只剩第 1 层（既无 PowerPoint/WPS、Edge 也跑不了）**：**照常生成并交付 PPT，不得因此放弃任务**。此时仍必须跑完 `scripts/qa_deck.py` 的全部结构级 + 几何检查并修复其 error，然后在交付说明中如实注明「未做视觉渲染复核，请用 PowerPoint / WPS 打开确认版面」。诚实性要求不变：**不得虚称已做过视觉检查**，不要用读 XML 冒充看图；但「未做渲染复核」只影响交付说明的措辞，不影响交付本身。
 
 用户可见的缺陷清单（有渲染环境时照此逐条看）：文字溢出或截断（最先查）；元素重叠；页脚与正文相撞；间距 <0.3" 或疏密不均；距页边 <0.5"；多列未对齐；低对比度文字/图标；模板装饰错位；文本框过窄导致碎行；同类页标题高度不一致；数字与单位被拆到两行；占位符残留。
 
@@ -318,7 +565,9 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 ## Converting to Images
 
-> ⚠️ **本客户端整节不可用（nextclaw）**：`soffice` 与 `pdftoppm` 都不存在，无法把 PPTX 转成图片。上游四步保留在下面仅供有 LibreOffice + Poppler 的环境参考；本机不要执行，也不要尝试用 `pip install` / 装 Poppler 来补齐。替代做法见 [Visual QA — 本客户端不可用](#visual-qa--本客户端不可用)。
+> ⚠️ **本客户端不要用 `soffice` / `pdftoppm`（nextclaw）**：本机两者都不存在。要出图请走 `scripts/render_preview.ps1`（PowerPoint COM 优先 / WPS 次选 / Edge headless 兜底）——见 [Visual QA](#visual-qa)。**不要**用 `pip install` / 装 Poppler 来补齐；更不要为了渲染去创建 Office COM 实例再 `Quit()`（见 [硬规则](#硬规则绝不退出-office-com)）。
+>
+> 上游四步保留在下面仅供有 LibreOffice + Poppler 的环境参考。
 
 Convert presentations to individual slide images for visual inspection:
 
@@ -335,15 +584,26 @@ ls -1 "$PWD"/slide-*.jpg
 
 ## Dependencies
 
-<!-- nextclaw-mod: 上游这一行按「pip/npm 都装好」写；本客户端实测状态见下。 -->
+<!-- nextclaw-mod: 2026-11-30 校正。pptxgenjs 此前被写成「未装、require 会 MODULE_NOT_FOUND」，该结论已过期：实测 SKILLs/pptx/node_modules 下装了 4.0.1，可正常生成 deck。 -->
 
-`pptxgenjs` (npm — 已列入本客户端根 `package.json` 依赖) · `sharp` / `react` / `react-dom` / `jszip` (npm — 本机已装) · `lxml` (Python — 两份运行时都有) · **默认不可用**：`python-pptx`（`slide_text.py` 需要；仅随包 `resources/python-win` 里有）、`Pillow`（`thumbnail.py` 需要；同上）、`defusedxml`（用 `office-base/vendor/` 副本代替）、LibreOffice（`soffice`）、`pdftoppm`（Poppler）。
+`pptxgenjs` (npm — **已装并实测可用**，`SKILLs/pptx/node_modules/pptxgenjs` 4.0.1) · `sharp` / `react` / `react-dom` / `jszip` (npm — 本机已装) · `lxml` (Python — 两份运行时都有，`scripts/qa_deck.py` 与 `office-base/geometry.py` 只用它) · **默认不可用**：`python-pptx`（`slide_text.py` 需要；仅随包 `resources/python-win` 里有）、`Pillow`（`thumbnail.py` 需要；同上）、`defusedxml`（用 `office-base/vendor/` 副本代替）、LibreOffice（`soffice`）、`pdftoppm`（Poppler）。
+
+**`scripts/qa_deck.py` 零额外依赖**：只用标准库 + `lxml`，不依赖 `python-pptx` / `Pillow`，两份运行时都能跑。
 
 `validate.py` / `clean.py` / `add_slide.py` 在本机可用，但须按 [引导写法](#引导写法windows-embeddable-python) 调用（本机 Python 是 Windows embeddable 版，脚本目录不在 `sys.path`）。
 
 ## 本客户端环境约束（nextclaw 注入）
 
-> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `pptxgenjs` / `playwright` / `react-icons` / `python-pptx` / LibreOffice / Poppler 都已装好；本客户端的实际状态（2026-11-26 逐项实测，见下表）与那个假设有出入，且客户机上**装不上缺的东西**（常离线，`pip install` / `apt-get` / `npm install -g` 均不可用）。下面写清哪些路是死的、改走哪条。
+<!-- nextclaw-mod: 2026-12-01 全文统一原则（评测实证后定稿，与本文件 2026-11-30 两处校正一致）：
+     ① pptxgenjs **已安装可用**（SKILLs/pptx/node_modules/pptxgenjs 4.0.1），写脚本直接 require('pptxgenjs')；
+     ② 在别的目录执行报 MODULE_NOT_FOUND 时，用 NODE_PATH=<SKILLs/pptx/node_modules> 兜底，这是路径问题不是缺包；
+     ③ **不要现场 npm install**（客户端常离线）；
+     ④ **任何「不可用」结论必须先实测（require / import 一次）再下**，不得把文档旧声明当实测事实——
+        评测跑次 D6a 里模型引用旧文档「reportedly missing」直接放弃（exec=0、零产物），而同环境 D6b 正常走通，即为教训；
+     ⑤ 「无法做某项复核」≠「无法完成任务」：渲染复核不可用时仍须完成结构级 QA（qa_deck.py）并照常交付，
+        在交付说明中如实注明未做视觉渲染复核即可，禁止零尝试放弃。 -->
+
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `pptxgenjs` / `playwright` / `react-icons` / `python-pptx` / LibreOffice / Poppler 都已装好；本客户端的实际状态（逐项实测，见下表）与那个假设有出入：**`pptxgenjs` 已装可用（4.0.1，实测），缺的是 `playwright` / `react-icons` 及默认运行时下的 `python-pptx`、LibreOffice、Poppler**。客户机上**装不上缺的东西**（常离线，`pip install` / `apt-get` / `npm install -g` 均不可用）。下面写清哪些辅助路径在本机走不通、各改走哪条替代路——**生成 PPT 的主路径（pptxgenjs / build_template.js）不受影响，任何辅助路径缺失都不构成放弃任务的理由**。<!-- nextclaw-mod: 2026-12-01 校正引言：不再把 pptxgenjs 归入「与上游假设有出入（缺失）」项；「哪些路是死的」改为「哪些辅助路径走不通」，避免整节被读成劝退清单 -->
 
 ### 硬规则：绝不退出 Office COM
 
@@ -359,9 +619,9 @@ ls -1 "$PWD"/slide-*.jpg
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
-### 本机实测可用 / 不可用（2026-11-26）
+### 本机实测可用 / 不可用（2026-11-26 首测；pptxgenjs 行 2026-11-30 复测更新）
 
-这张表是逐项跑出来的，**不要凭直觉改**。两个维度要分开看：Node 依赖装在仓库 `node_modules`；Python 依赖装在客户端自带的 `resources/python-win`（Windows embeddable，`_pth` 模式）。
+这张表是逐项跑出来的，**不要凭直觉改**；同样，**引用本表前先对你实际要用的包/解释器实测一次（require / import），表是快照不是免测通行证**——环境会变，旧「未装」记录可能已过期（pptxgenjs 即为例）。两个维度要分开看：Node 依赖装在仓库 `node_modules`（pptxgenjs 在 `SKILLs/pptx/node_modules`）；Python 依赖装在客户端自带的 `resources/python-win`（Windows embeddable，`_pth` 模式）。<!-- nextclaw-mod: 2026-12-01 补充「先实测再下结论」纪律，并标注 pptxgenjs 行已复测更新，防止旧快照被当成永久事实 -->
 
 **Node（仓库 `node_modules`，`require` 实测）**
 
@@ -370,9 +630,9 @@ ls -1 "$PWD"/slide-*.jpg
 | `sharp` | 可用 | 图像处理 / SVG 栅格化 |
 | `jszip` | 可用 | 解包 / 读 XML（替代 `unzip`） |
 | `react` / `react-dom` | 可用 | 配合 `react-icons` 渲染 SVG |
-| `pptxgenjs` | 已列入根 `package.json` 依赖，但**当前 `node_modules` 里没有**（`require` 报 `MODULE_NOT_FOUND`） | 生成新演示文稿的主路径。缺失时报告用户，不要现场 `npm install` |
+| `pptxgenjs` | **可用**（`SKILLs/pptx/node_modules` 下 4.0.1，`require` 返回 function，实测可 `new` + `writeFile`） | 生成新演示文稿的主路径。`scripts/build_template.js` 已封装；手写脚本时直接 require，别装 |
 | `react-icons` | 未装 | 图标源。没有时用 `sharp` 画几何图形，或请用户装 |
-| `playwright` | 未装 | HTML→PPTX 工作流整条断掉 |
+| `playwright` | 未装（如需此结论请先实测 require 一次） | HTML→PPTX 这条辅助工作流不可走；**生成 PPT 不受影响**，直接走 `pptxgenjs` / `build_template.js` 主路径 <!-- nextclaw-mod: 2026-12-01 去掉「整条断掉」措辞：缺的是辅助路径，不是任务本身，防止模型据此放弃 --> |
 
 **Python —— 两份运行时，能力不同，别混**
 
@@ -392,7 +652,7 @@ ls -1 "$PWD"/slide-*.jpg
 | 工具 | 状态 | 影响 |
 |---|---|---|
 | LibreOffice / `soffice` | **不存在** | PPTX→PDF 转换、legacy `.ppt` 转换全断 |
-| Poppler / `pdftoppm` | **不存在** | PDF→图片，视觉自检整条断 |
+| Poppler / `pdftoppm` | **不存在** | PDF→图片。要出图走 `scripts/render_preview.ps1`（PowerPoint COM / WPS / Edge headless） |
 | `zip` 命令 | 不存在（`unzip` 有） | 重打包用 `zipfile` / `jszip`，别用 `zip -XrDy` |
 
 **盘上还有第二份 Python**：`$SKILLS_ROOT/office-base` 与部分运行路径用的是 `%APPDATA%/NextWork/runtimes/python-win`（用户级，`appendPythonRuntimeToEnv` 会把它排在随包版本前面），两者内容不同：用户级那份只有 `lxml` + `python-docx`，随包那份还有 `python-pptx` + `Pillow` + `pypdf` 等。**判断「能不能跑」请以你实际调用的那个解释器为准，不要只测一个就下结论。**
@@ -444,7 +704,12 @@ with zipfile.ZipFile('out.pptx', 'w', zipfile.ZIP_DEFLATED) as z:
 
 **校验** —— 走 `$SKILLS_ROOT/office-base/validate.py`（本机实测 `All validations PASSED!`）+ `content_assert.py`，命令见 [File QA](#file-qa-required)。路径一律相对 `$SKILLS_ROOT`（客户端注入的技能根目录），不是仓库根；`cd` 到别处执行时同样成立，但**不要**把它改回裸 `SKILLs/...` 相对路径。
 
-**视觉自检** —— 整条路是死的（`soffice` + `pdftoppm` 都没有），别浪费轮次。只能靠读 XML 文本 + 检查占位符残留来替代，并如实告知用户未做视觉复核。
+**视觉自检** —— 分两层，**都不是整条死的**：
+
+1. **几何层（必跑，不依赖渲染）**：`python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" deck.pptx`。越界 / 重叠 / 文本溢出 / 字压字 / 字号 / 图表缓存，全部代码兜底。
+2. **本体渲染层**：`scripts/render_preview.ps1`（PowerPoint COM 优先 → WPS 次选 → Edge headless 兜底）。落到 Edge 兜底时脚本会声明「非本体渲染」，此时只能粗看版式关系，**不能**据此断言排版无问题；字体与换行可能和 PowerPoint 不同。
+
+渲染层拿不到时（既无 PowerPoint/WPS，Edge 也起不来），**仍必须完成第 1 层几何/结构 QA 并照常生成、交付 PPT**，同时在交付说明中如实注明「未做视觉渲染复核，请用 PowerPoint / WPS 打开确认版面」。不得虚称已做过视觉检查、不要用读 XML 冒充看图，也**不得因无法渲染而放弃生成任务**。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：渲染复核不可用 ≠ 无法完成任务，禁止零尝试放弃 -->
 
 ### 引导写法（Windows embeddable Python）
 
@@ -491,7 +756,7 @@ Wrote out.pptx — the new slide is ppt/slides/slide2.xml inside it (unpack to e
 
 ### 上游文档与脚本的可用性说明
 
-- 上游「Creating with pptxgenjs — gotchas」整节**可用**——只要 `pptxgenjs` 装好，那些 footgun 全部适用，逐条照做。
-- 上游「Structured decks」「Design Ideas」的**代码路径可用**（`pptxgenjs` + `apply_theme.js` 都是 Node，本机 `apply_theme.js` 实测能跑通 CLI 与模块导出）；只有「渲染后肉眼核对」那部分做不了。
+- 上游「Creating with pptxgenjs — gotchas」整节**可用**——`pptxgenjs` 已装，那些 footgun 全部适用，逐条照做。
+- 上游「Structured decks」「Design Ideas」的**代码路径可用**（`pptxgenjs` + `apply_theme.js` 都是 Node，本机实测能跑通 CLI 与模块导出）；**首选 `scripts/build_template.js`** 填 JSON，不要从零写框架。渲染核对走 `scripts/render_preview.ps1`（PowerPoint COM / WPS / Edge headless 三级降级）。
 - 上游 `scripts/` 下的 `.py` 脚本本机状态：`clean.py` / `add_slide.py` / `office/validate.py` **可用（需引导）**；`slide_text.py` **随包运行时可跑、默认用户级不行**；`thumbnail.py`（缺 `Pillow` + `soffice`）**不可用**。
-- 若用户坚持要完整的视觉设计稿，需要说明：本机能生成和改文稿，也能做结构/内容校验，但**无法渲染核对版面**，最终排版要用户自己开 PowerPoint / WPS 看。
+- 若用户坚持要完整的视觉设计稿，需要说明：本机能生成和改文稿，能做结构 / 内容 / 几何校验，也能出渲染预览（PowerPoint 或 WPS 在位时是本体渲染；只有 Edge 时是近似渲染）。仅当三者都不可用时，才需要用户自己开 PowerPoint / WPS 确认最终排版——**此时仍照常完成结构级 QA 并交付 PPT，在交付说明中注明「未做视觉渲染复核」即可，不得放弃生成**。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：无法渲染复核 ≠ 无法完成任务 -->

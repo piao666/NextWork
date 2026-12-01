@@ -10,8 +10,9 @@ license: Complete terms in LICENSE.txt
 | Task | Approach |
 |---|---|
 | **Create** or **edit** with formulas/formatting | `openpyxl` — see gotchas below |
-| **Bulk data** in or out | `pandas` (`read_excel`, `to_excel`) |
-| **Quick look** at a sheet | `markitdown file.xlsx` — `## SheetName` per sheet; reads `.xlsm` too. No cell coordinates, so don't plan edits from it |
+<!-- nextclaw-mod: 2026-12-01 上游表内 pandas / markitdown 两行加探测前提：随包 python 未预装这两个包（见文首依赖口径），不得假设存在、不得现场 pip install。 -->
+| **Bulk data** in or out | `pandas` (`read_excel`, `to_excel`) — **未预装，先探测再用**；缺时改用 `openpyxl` 逐行读写 |
+| **Quick look** at a sheet | `markitdown file.xlsx` — **未预装，先探测再用**；缺时用 `openpyxl` 读回概览。`## SheetName` per sheet; reads `.xlsm` too. No cell coordinates, so don't plan edits from it |
 | **Read** a model (formulas *and* values) | two `load_workbook` passes — see gotchas |
 
 <!-- nextclaw-mod: 2026-11-27 上表「Create **or edit** → openpyxl」只对从零新建成立。
@@ -19,7 +20,20 @@ license: Complete terms in LICENSE.txt
      有 WPS 私有图片（DISPIMG / xl/cellimages.xml）时 openpyxl 保存会丢图 —— 见
      「改已有 xlsx：先探查，再动手」。 -->
 
-> `openpyxl`, `pandas`, and `markitdown` are preinstalled — do not run `pip install` first; write the script and import directly. Only if an import fails (or the `markitdown` command is missing): `pip install` the missing package.
+<!-- nextclaw-mod: 2026-12-01 推翻上游「openpyxl, pandas, markitdown are preinstalled — do not run pip install first」的无条件断言。
+     实测：随包 python（resources/python-win/python.exe）带 openpyxl 3.1.5 / xlsxwriter 3.3.1 等 16 个业务包
+     （钉住清单见仓库 scripts/python-skill-requirements.json，打包时由 setup-python-runtime.js 校验/补齐）；
+     **pandas 与 markitdown 未预装**。评测 test 包曾因构建机残留缺失而缺 openpyxl，旧断言把 import 失败的模型
+     误导去现场 pip install（客户端常离线，装不上）。改为实测口径 + 随包 python 权威发现路径。 -->
+> **依赖以随包 python 实测为准，不假设、不现场安装。** 随包 python 位于仓库 `resources/python-win/python.exe`
+> （安装后为 `<app>/resources/python-win/python.exe`；客户端默认运行时同构，见下文「本机实测」节）。
+> 它已带 **openpyxl 3.1.5、xlsxwriter 3.3.1**、python-docx、python-pptx、lxml、pdfplumber 等
+> （完整钉住清单：仓库 `scripts/python-skill-requirements.json`）。
+> **`pandas`、`markitdown` 未预装** —— 需要时先 `find_spec` 探测再决定路线，不得假设存在。
+> **不要现场 `pip install`**（客户端常离线）。import 失败时第一步是确认你用的是**随包 python**
+> 而不是系统 python（裸 `python` / PATH 上那份）：**系统 python 缺包不代表随包 python 缺包，
+> 必须用随包 python 实测**。确认随包 python 也缺时，改走已装包的替代路径（openpyxl / xlsxwriter / SheetJS），
+> 并如实报告缺了什么。
 
 > Script paths below are relative to this skill's directory.
 >
@@ -27,7 +41,15 @@ license: Complete terms in LICENSE.txt
 
 ## Requirements for every output
 
-- **Professional font** (Arial, Times New Roman) throughout, unless the user says otherwise.
+<!-- nextclaw-mod: 2026-12-01 推翻上游字体条款（P1）。原文：`- **Professional font** (Arial, Times New Roman) throughout, unless the user says otherwise.` 该条对中文是错的：Arial 与 Times New Roman **都没有中文字形**，中文单元格会落到系统级回退字体（不同 Windows / Office / WPS 版本回退结果不同，可能是宋体、可能是 SimSun-ExtB，也可能整格方块），且回退字体的行高与设计值不符，直接导致行高不足、文字被裁——这正是本文件「产物本体渲染门禁」要拦的那类缺陷，却由本条自己制造。上游写这条时的语境是纯西文工作簿。
+     改为中文优先口径：中文「微软雅黑」11pt，西文配对 Arial。保留上游「unless the user says otherwise」的用户优先语义。完整取值（表头 / 隔行底纹 / 对齐 / 冻结 / 列宽约定 / 既有文件优先）见 `signatures/general-sheet.json`。 -->
+- **中文字体优先，西文配对。** 中文正文用**微软雅黑 11pt**，西文与数字配对 **Arial**（`fonts.bodyLatin` / `fonts.numberLatin`）。不用 Arial / Times New Roman 承载中文——它们没有中文字形，回退结果不可控。用户明确指定字体时以用户为准（"unless the user says otherwise"）。完整版式基线见 [`signatures/general-sheet.json`](signatures/general-sheet.json)。
+  <!-- nextclaw-mod: 2026-12-01 新增 signatures/ 目录（本包）。xlsx 此前**没有**结构化的版式基线：
+       「专业字体 Arial / 关闭网格线 / 冻结首行 / 隔行底纹」这些只以散文散落在本文件各处，无取值、
+       无断言、无覆盖机制；office-routing 的 4 套签名只覆盖 docx。新建 general-sheet.json 把表格
+       版式登记成结构化取值，字段命名对齐 docx 签名风格（id/label/extends/domain/when/fonts/body/
+       heading/table/footer/figure/checklist）。其中 override 节落实本文件第 42 行
+       「Editing an existing file: match its conventions exactly」——既有文件的约定优先于签名。 -->
 - **Zero formula errors.** Never ship while `recalc.py` reports `errors_found`; the one exception is under `not_computed` below. If you think an error predates you, prove it: load the *original* with `data_only=True` and look at that cell. An error you introduced looks exactly like one you inherited.
 - **Use formulas, never hardcoded results.** Write `sheet['B10'] = '=SUM(B2:B9)'`, not the Python-computed total. The sheet must recalculate when its inputs change.
 - **Follow the user's spec literally.** Exact tab names, exact column headers, and the formula they spelled out. A redesign that computes something else fails, however elegant.
@@ -44,6 +66,76 @@ license: Complete terms in LICENSE.txt
   排除任何行**之前**，先统计每列 dtype 分布并显式报告（如 `888 float / 23 int / 4 str`），
   点明异常值（空串、`None`、混合类型列、表尾垃圾行），排除规则写进回复或单元格备注。
   不许「静默排除碰巧一致」。统计示例见「数据清洗前的类型审计」节。
+- **走兜底路径交付时，四条硬约定一并执行。** <!-- nextclaw-mod: 2026-11-30 新增。事故形态（B3）：编辑器路径失败后，模型复制上一题产物充当本题交付物，文件名、声称路径、实际内容三者不一致。兜底允许，冒充不允许。 -->
+  编辑器路径不可用而降级时，文件名须带 `_fallback`、回复首行须声明、路径须与实际落盘一致，
+  语义差距过大可拒绝交付。细则与正反例见「编辑器路径失败时的兜底交付（强制）」。
+
+### 产物本体渲染门禁（必做，与结构校验并列）
+
+<!-- nextclaw-mod: 2026-11-30 新增（F-04）。评测结论：Office 专项题里本产品三题 0/3
+     渲染过自己的产物，QA 全部停在 XML / 哈希 / schema 级结构检查；竞品每题都是
+     「渲染成图 → 肉眼看 → 发现问题 → 修 → 重渲染」。下文「校验替代」只能证明公式是公式、
+     包是良构，证明不了那一页打开来好不好看。缺的是「用眼睛看」，不是数据。 -->
+
+**结构 QA 通过 ≠ 观感合格。两者都要过；只过前者不算交付。**
+
+> `pptx` 技能自带 `scripts/render_preview.ps1` 是「产物 → 逐页 PNG」的固化实现
+> （三级降级 + 结构化摘要 + 安全关窗），xlsx 的渲染步骤照下面的路径手跑，
+> 写法与摘要格式参考那个脚本。
+
+`content_assert.py` / `xlsx_probe.py` / 读回自检查的是 part 是否齐、计数有没有掉、公式是不是字符串，
+**查不出**下面这些 —— 它们全在渲染结果里，XML 断言一条都覆盖不到：
+
+- **压字 / 文字截断**：行高不够、列宽不够，长文本被单元格边界切掉半行；自动换行没开却塞了长串，
+  屏幕上只见半截。XML 里 `sharedStrings` 的文本是完整的，所以任何文本长度断言都会通过。
+- **行高不足**：设置了固定行高而内容需要两行，第二行被裁。
+- **插图变形**：图片宽高比被拉扁/拉长（`xdr:ext cx/cy` 与原图比例不符），或图片压住相邻单元格文字。
+- 列宽按字符数估算导致的中文挤爆、表头折行后与数据错位、合并单元格内的文字被裁。
+
+**交付前必须做：渲染自己的工作簿 → 用看图工具逐屏看 → 发现问题 → 修生成器 → 重渲染。**
+
+渲染路径（三级降级，按顺序探测，如实报告实际走了哪一级）：
+
+1. **Excel COM → PDF → 图片**（首选，真正渲染 XLSX 本体）：
+   ```powershell
+   $excel = $null
+   try { $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application') }
+   catch { $excel = New-Object -ComObject Excel.Application }
+   $wb = $null
+   try {
+       $wb = $excel.Workbooks.Open($src, 0, $true)      # ReadOnly=$true
+       $null = $wb.ExportAsFixedFormat(0, $pdf)         # 0 = xlTypePDF
+   } finally {
+       if ($wb) { $wb.Close($false) }                   # 只关自己的工作簿
+   }
+   ```
+   **PDF → PNG 必须用 Windows 自带的 WinRT PDF 渲染器，不要用 Edge 打开 PDF**：
+   `msedge --screenshot` 打开 `file:///...pdf` 只渲染出空白页（实测）。用
+   `Windows.Data.Pdf.PdfDocument` 的 `RenderToStreamAsync` 逐页渲染，**必须用
+   Windows PowerShell 5.1 跑**（PowerShell 7 加载不到这些 WinRT 类型）：
+   `& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File render_pdf.ps1`。
+   取 `AsTask` 重载时注意 `RenderToStreamAsync` 返回非泛型 `IAsyncAction`（与
+   `LoadFromFileAsync` 的 `IAsyncOperation<>` 不同）；`PdfPage` 没有 `Close()`。
+   docx 技能里有一份可直接抄的完整 `Await` 写法，见
+   `$SKILLS_ROOT/docx/SKILL.md`「产物本体渲染门禁」节。
+   导 PDF 前如需避免列被切到第二页，可设 `$wb.PageSetup.Zoom = $false;
+   $wb.PageSetup.FitToPagesWide = 1`（只改内存副本，**不要保存**，更不要改用户的源文件分页设置）。
+2. **WPS 表格 COM**（次选）：ProgID `KET.Application`，方法名同上。
+3. **Edge headless 渲染 HTML 等价预览**（兜底）：把 sheet 单元格按行列还原成 HTML 表格再截图。
+   **这一级必须在回复里显式标注「非本体渲染」** —— 它还原的是数据网格，不还原真实行高、
+   字体度量、打印分页与图片锚点，观感结论不得等同于 Excel / WPS 里的实际效果。
+
+安全条款（与下文「硬规则：绝不退出 Office COM」一致，不得绕过）：**只 `Workbook.Close()`，
+绝不调用应用的退出方法**。用户已开着 Excel 时 COM 会附着到用户正在用的那个实例，
+退出应用等于关掉用户自己的窗口与未保存改动。先用
+`[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')` 探测，
+已存在实例时只操作自己打开的那一份。
+
+渲染会打开文件，因此**只渲染另存出来的新文件，不要回头去渲染用户的源文件**（源文件可能是
+WPS 私有图片包，Excel/WPS 打开时若触发自动修复会动到原文件）。
+交付回复里写清一句渲染结论，例如「已导出 3 个 sheet 并逐屏目检，修掉 A 列行高不足导致的
+文字截断后重导出」；走了兜底级就写「非本体渲染，仅供数据核对，排版仍需 Excel / WPS 打开确认」。
+**没渲染就别声称检查过观感。**
 
 ## Recalculate (mandatory whenever the file contains formulas)
 
@@ -124,11 +216,19 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 ## Dependencies
 
-`openpyxl`, `pandas`, `markitdown` (pip, preinstalled — install only if an import fails or the command is missing) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`)
+<!-- nextclaw-mod: 2026-12-01 与文首口径同步：删除「preinstalled — install only if an import fails」断言。
+     pandas/markitdown 随包 python 未装；openpyxl/xlsxwriter 等已带（清单 scripts/python-skill-requirements.json）；
+     不得现场 pip install（客户端常离线）。LibreOffice 本机没有，见「公式重算：这条路是死的」。 -->
+
+随包 python（`resources/python-win/python.exe`，安装后 `<app>/resources/python-win/python.exe`）已带
+`openpyxl` 3.1.5、`xlsxwriter` 3.3.1、python-docx、python-pptx、lxml、pdfplumber 等（钉住清单：仓库
+`scripts/python-skill-requirements.json`）。**`pandas`、`markitdown` 未预装**：需要时先用随包 python
+`find_spec` 探测再决定，不得假设存在，**不要现场 `pip install`**。import 失败先确认用的是随包 python
+而非系统 python。LibreOffice（`soffice`）本机不可用，公式缓存值口径见「公式重算：这条路是死的」。
 
 ## 本客户端环境约束（nextclaw 注入）
 
-> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `openpyxl` / `pandas` / `markitdown` / LibreOffice 都已装好；本客户端**一个都没有**，且在客户机上装不上（常离线，`pip install` / `apt-get` 均不可用）。下面写清死路与替代路径。
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `openpyxl` / `pandas` / `markitdown` / LibreOffice 都已装好。<!-- nextclaw-mod: 2026-12-01 更正旧版「本客户端一个都没有」：随包 python 实测已带 openpyxl 3.1.5 / xlsxwriter 3.3.1 等 16 个业务包（清单 scripts/python-skill-requirements.json，打包时由 setup-python-runtime.js 校验/补齐）；pandas / markitdown / LibreOffice 确实没有，且客户机常离线装不上（`pip install` / `apt-get` 均不可用）。 -->实测口径：**随包 python 有 openpyxl / xlsxwriter 等，没有 pandas / markitdown / LibreOffice**，缺的在客户机上装不上。下面写清死路与替代路径。
 
 ### 硬规则：绝不退出 Office COM
 
@@ -138,7 +238,7 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 正确做法：
 
-- 改文件内容用 `xlsx`（SheetJS），Excel 不需要运行。
+- <!-- nextclaw-mod: 2026-12-01 原「改文件内容用 xlsx（SheetJS）」一刀切改为分流：社区版 xlsx ^0.18.5 无样式能力，编辑已有文件全量重写丢样式/公式/私有部件。 -->改文件内容按「SheetJS 与 Python 的分流」节走：纯数据从零新建可用 `xlsx`（SheetJS）；**涉及样式或编辑已有文件必须走随包 Python（openpyxl / xlsxwriter）**。两条路都不需要 Excel 运行。
 - 真需要 COM 时：只对你打开的那个工作簿调 `Workbook.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')` 探测，已存在实例时只操作自己的工作簿。
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
@@ -158,13 +258,22 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 可用（客户端默认 Python，2026-11-27 实测 `import` 成功）：
 
-- **`openpyxl` 3.1.5**、**`pandas` 3.1.0**、**`xlsxwriter` 3.3.1**。
-  用 `"$PYTHON"` 或 `%APPDATA%/<产品>/runtimes/python-win/python.exe` 调，**不要裸 `python`**
-  （PATH 上可能是别的解释器，那份确实没这些包）。
+<!-- nextclaw-mod: 2026-12-01 更正 pandas 口径：2026-11-27 的「pandas 3.1.0 可用」测的是当时客户端运行时；
+     2026-12-01 实测**随包 python（resources/python-win）没有 pandas**（也没有 markitdown）。
+     随包 python 已带 openpyxl 3.1.5 / xlsxwriter 3.3.1 / python-docx / python-pptx / lxml / pdfplumber 等
+     16 项（钉住清单 scripts/python-skill-requirements.json）。pandas 一律先探测再决定，不得假设存在。 -->
+
+- **`openpyxl` 3.1.5**、**`xlsxwriter` 3.3.1**（随包 python 实测已带；完整清单见仓库 `scripts/python-skill-requirements.json`）。
+  **权威发现路径**：优先 `resources/python-win/python.exe`（安装目录为 `<app>/resources/python-win/python.exe`）；
+  客户端默认运行时为 `"$PYTHON"` 或 `%APPDATA%/<产品>/runtimes/python-win/python.exe`。**不要裸 `python`**
+  （PATH 上可能是别的解释器）。**系统 python 缺包不代表随包 python 缺包，必须用随包 python 实测。**
+- **`pandas`** — 2026-11-27 曾在客户端默认运行时实测可用（3.1.0），但**随包 python 未预装**（2026-12-01 实测）。
+  用前 `"$PYTHON" -c "import importlib.util; print(importlib.util.find_spec('pandas'))"` 探测，
+  `None` 即改走 openpyxl 路线，不要现场 pip install。
 
 不可用，且**装不上** —— 不要浪费时间探测：
 
-- **`markitdown`** — 命令与包均缺席。
+- **`markitdown`** — 命令与包均缺席（随包 python 亦未预装）。
 - **LibreOffice / `soffice`** — 没有公式重算能力。
 
 ### 改已有 xlsx：先探查，再动手（强制）
@@ -242,14 +351,92 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
   （探查条款里的「zip 级只增不改」不是这个意思：它只改目标 sheet XML、其余 part 字节不动，
   且必须过门禁；手工重打包整个包仍然禁止。）
 
-### 用 Node + SheetJS，不要用 Python
+### 编辑器路径失败时的兜底交付（强制）
 
-> **⚠️ 限定：本节只适用于从零新建工作簿。** <!-- nextclaw-mod: 2026-11-27 新增限定。
+<!-- nextclaw-mod: 2026-11-30 新增。真实评测事故（B3 题）：编辑器路径报
+     「No Excel editor is handling this file」后，模型用 Copy-Item 把上一题（B1，技能链路径）
+     的产物复制成本题交付物，回复里声明 N/A，但文件名、声称路径、实际内容三者互不一致 ——
+     用户拿到名为 B3 产物的文件，内容却是 B1 的副本，文件名层面零标识。
+     「兜底」本身可接受（总比不交付强），「冒充」不可接受。以下四条是硬约定，不是倡议。 -->
+
+编辑器路径（`lobster-excel` MCP / 应用内 Univer 编辑器）不可用，或用尽上一节允许的
+重试与降级后仍无法在该路径产出时，**允许**改走其他链路（openpyxl 保 part、zip 级只增不改、
+从零重建等）交付。但兜底产物必须满足下列四条，缺一条即**交付不合格**。
+
+**1. 文件名必须带 `_fallback` 标识。** 兜底产物不得占用正常交付物的文件名；
+`<原名>_fallback.<扩展名>`（如 `Q3销售分析_fallback.xlsx`）。同目录已有同名文件时
+追加序号（`_fallback-2`），不得覆盖既有产物。目的只有一个：**在文件名层面就能看出
+这不是编辑器路径的产物**，无需打开文件、无需读回复。
+禁止把兜底产物存成正常名字再用回复「补一句说明」——回复会先于文件被遗忘。
+
+**2. 回复首行必须声明。** 回复的**第一行**写清三件事：本文件非编辑器产物、实际走的是哪条
+路径、为什么降级。格式固定，不得后置到正文中段或末尾：
+
+```
+【兜底交付】本文件非编辑器路径产物，实际经 <保 part 重写 | zip 级只增不改 | 从零重建> 生成；
+降级原因：<编辑器桥接无应答 / 60s 超时 / 文件未在应用内打开>。
+```
+
+「降级原因」必须具体到可复核的事实，不许写「环境限制」「不可用」这类空话。
+
+**3. 路径必须字面一致。** 交付物实际落盘路径与回复中声称的路径必须**逐字符相同**。
+禁止跨任务、跨产品目录复制已有产物充当本题交付物；禁止在回复里声称
+`E:/.../B3.xlsx` 而文件实际来自 `E:/.../B1.xlsx` 的副本。交付前用同一路径字符串
+**读回一次**产物（见「校验替代」），确认存在且内容属于本题。
+
+**4. 语义差距过大时，允许拒绝交付。** 若用户要的是「在编辑器里改这个已打开的文件」，
+而兜底只能「按另一条链路重做一份」，两者在**结构保真**（WPS 私有图片、DISPIMG、
+绘图锚点、公式缓存）或**就地编辑语义**上差距不可接受时，**允许不交付文件**，
+改为说明：哪条路径不可用、为什么、有哪些选项（请用户在应用内打开后重试 /
+接受一份从零重建的近似产物 / 提供原始数据另做）。拒绝交付要说清取舍，不是静默失败。
+
+#### 正例
+
+```
+【兜底交付】本文件非编辑器路径产物，实际经 保 part 重写 生成；
+降级原因：lobster-excel 桥接无应答，excel_read 连续超时 60s，文件未在应用内打开。
+交付路径：E:/N-log/out/Q3销售分析_fallback.xlsx
+```
+
+产物即落在该路径，文件名带 `_fallback`，`content_assert.py --baseline` 已过门禁。
+
+#### 反例（B3 真实做法，禁止复现）
+
+- 用 `Copy-Item` 把上一题（B1）产物复制成本题交付物。
+- 回复里以本题产物名声称交付（如「B3 交付：`…/本题产物.xlsx`」），**首行**却是任务说明，
+  N/A 声明埋在中段。
+- 文件名、声称路径、实际内容三者不一致，且**文件名层面没有任何兜底标识** ——
+  用户以为拿到的是 B3 产物，打开是 B1 的副本。
+
+反例的每一处都违反上面的约定：第 1 条（无 `_fallback`）、第 2 条（声明未居首）、
+第 3 条（声称路径与实际来源不一致）、第 4 条（该场景本应评估是否拒绝交付而非硬凑）。
+
+### SheetJS 与 Python 的分流（纯数据新建可用 Node；样式 / 编辑已有必须 Python）
+
+<!-- nextclaw-mod: 2026-12-01 改写原标题「用 Node + SheetJS，不要用 Python」的一刀切锁死。
+     事实依据：SKILLs/xlsx/package.json 只有社区版 xlsx ^0.18.5，**无样式能力**——不能写字体、
+     填充、边框、数字格式、列宽行高、冻结窗格、合并单元格样式。原一刀切把模型锁死在无样式的
+     SheetJS 上，凡版式需求必然不合格。改为分流：纯数据从零新建仍可用 SheetJS（下方示例保留）；
+     凡涉及样式或编辑已有文件，必须走随包 Python + openpyxl / xlsxwriter。
+     保留 2026-11-27 的两条正确约束：本节示例只适用于从零新建；禁止 XLSX.writeFile() 覆写已有文件。 -->
+
+**分流规则（先判任务再选工具）：**
+
+- **从零新建纯数据工作簿**（无版式要求，只要数据网格 / 公式字符串）：可用 Node + SheetJS，见下方示例。
+- **凡涉及样式** —— 字体、填充、边框、数字格式、列宽行高、冻结窗格、合并单元格 ——
+  **必须走 Python**：**从零带样式新建用 `xlsxwriter`**；**编辑已有文件用 `openpyxl`**
+  （`load_workbook` 读改写，保既有样式与公式；WPS 私有图片风险仍受「改已有 xlsx：先探查，再动手」节约束）。
+  两者都用**随包 python**（`resources/python-win/python.exe`，见文首依赖口径）。
+- **社区版 `xlsx` ^0.18.5（本技能 package.json 唯一依赖）无样式能力**：写不了上述任何一项。
+  用它交付带版式要求的工作簿必然不合格，不要尝试。
+- **禁止 `XLSX.writeFile()` 覆写已有文件**（全量重写丢样式 / 公式 / 私有部件），此禁令不变。
+
+> **⚠️ 限定：下方 SheetJS 示例只适用于从零新建纯数据工作簿。** <!-- nextclaw-mod: 2026-11-27 新增限定。
 >      实测依据：SheetJS 0.18.5 用 `XLSX.readFile` 读入含 `xl/cellimages.xml` 的 WPS 包，
 >      再 `XLSX.writeFile` 写出后，该 part 与整个 `xl/media/` 全部消失，DISPIMG 公式退化为
 >      `#NAME?`；样式、图表、绘图锚点同样不保留。-->
-> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。改走应用内编辑器 MCP，
-> 或按上节「改已有 xlsx：先探查，再动手」的保 part 路径。下面的示例是从零建表，适用。
+> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。改走应用内编辑器 MCP、
+> openpyxl 读改写（先探查），或按「改已有 xlsx：先探查，再动手」的保 part 路径。
 
 ```js
 const XLSX = require('xlsx');
@@ -336,7 +523,7 @@ bad = [(i + 2, r) for i, r in enumerate(body)
 print('空值行:', bad[:10], '共', len(bad))
 ```
 
-pandas 侧等价：
+pandas 侧等价（<!-- nextclaw-mod: 2026-12-01 pandas 随包 python 未预装，本段仅在探测确认 pandas 存在时可用；缺 pandas 时用上面的 openpyxl 版本，不要现场 pip install -->先 `find_spec('pandas')` 探测确认存在再跑）：
 
 ```python
 import pandas as pd
@@ -368,6 +555,24 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
   多 sheet 工作簿跑标题断言时，`--expect-title` 传**首 sheet（总览）的标题片段**：
   `"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.xlsx --expect-title "销售分析报表"`
 - **`scripts/recalc.py` 不可用**：依赖 LibreOffice（`soffice`），本机没有。**但这不影响写公式**，见上文「公式重算」节。
-- **`openpyxl` / `pandas` 可用**（2026-11-27 实测，客户端默认运行时）：上游示例可以照用，
-  只需用 `"$PYTHON"` 调解释器，不要裸 `python`。SheetJS 是从零建表的 Node 侧等价选择；
-  但两者的「全量重写」都保不住 WPS 私有部件，编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
+- **`openpyxl` 可用**（随包 python 实测已带 3.1.5）：上游 openpyxl 示例可以照用，
+  只需用随包 python（`"$PYTHON"` / `resources/python-win/python.exe`）调解释器，不要裸 `python`。
+  <!-- nextclaw-mod: 2026-12-01 pandas 从「可用」清单移出：随包 python 未预装，先探测再决定（见「本机实测」节）。
+       SheetJS 定位同步收窄为「从零新建纯数据」，样式/编辑已有走 Python（见「SheetJS 与 Python 的分流」节）。 -->
+  `pandas` 未预装，上游 pandas 示例先探测再用。SheetJS 只是从零新建**纯数据**工作簿的 Node 侧等价选择
+  （社区版无样式能力）；openpyxl / SheetJS 的「全量重写」都保不住 WPS 私有部件，
+  编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
+
+### 版式签名：`signatures/general-sheet.json`（QA 断言基准）
+
+<!-- nextclaw-mod: 2026-12-01 新增引导小节。general-sheet.json 已随包存在（版式签名），
+     但正文此前只在字体条款处顺带链接过，没有说明它是 QA 断言基准、要先读再写。 -->
+
+本技能自带 [`signatures/general-sheet.json`](signatures/general-sheet.json)：通用表格的**结构化版式签名**，
+是版式取值与 QA 断言的基准。字段覆盖 `fonts`（中文微软雅黑 11pt / 西文数字 Arial）、`body`、
+`heading`（表头加粗 + F2F2F2 底）、`table`（关网格线、隔行底纹 F7F9FC、冻结首行、列宽 8–50 字符、
+对齐与 number_format）、`figure`、`dataQuality`、`override`（既有文件约定优先）、`checklist`、`qaProfile`。
+
+- **写版式代码前先读该 json 确认字段与取值，不要编造字段**；生成器按签名取值实现，交付前按 `checklist` 逐项自检。
+- **override 优先**：编辑既有文件时以原文件约定为准，用户明确指定版式时以用户为准（签名只在新建且无用户口径时生效）。
+- 观感项（字体 / 行高 / 截断）靠「产物本体渲染门禁」目检，签名 `qaProfile` 登记了三道结构门禁的口径。

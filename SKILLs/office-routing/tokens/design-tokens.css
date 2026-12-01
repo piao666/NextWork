@@ -40,8 +40,8 @@
   --font-size-san: 16pt;        /* 三号 —— 公文正文 */
   --font-size-xiao-san: 15pt;   /* 小三 —— 常用章标题 */
   --font-size-si: 14pt;         /* 四号 —— 公文页码 */
-  --font-size-xiao-si: 12pt;    /* 小四 —— 通用文档正文 */
-  --font-size-wu: 10.5pt;       /* 五号 —— 表格内文字 */
+  --font-size-xiao-si: 12pt;    /* 小四 —— 合同正文（contract 专用；通用文档已改五号） */
+  --font-size-wu: 10.5pt;       /* 五号 —— 通用文档正文、表格内文字 */
   --font-size-xiao-wu: 9pt;     /* 小五 —— 图注、脚注 */
 
   /* ── 3. 字体（中文办公三件套，客户机上都有） ───────────────────────────── */
@@ -55,20 +55,27 @@
   --font-h2-gongwen: 楷体_GB2312;    /* 公文二级标题 */
   --font-cover: 方正小标宋简体;  /* 公文红头/标题（缺失时回退宋体加粗） */
 
+  /* 西文配对（signature 的 fonts.bodyLatin / headingLatin；由 S3 的 --font-latin 传） */
+  --font-body-latin: Times New Roman;  /* 通用文档 / 合同 / 标书 / 公文的西文正文 */
+  --font-heading-latin: Arial;         /* 各级标题里的西文与数字 */
+
   /* ── 4. 行距 ──────────────────────────────────────────────────────────── */
   /* 引擎 line-height 支持倍数写法（1.5 / 2.0），也认 pt 固定值。
      中文正文经验值：
-       小四(12pt) + 1.5 倍  ≈ 27pt   —— 通用文档/合同，阅读舒适
-       三号(16pt) + 固定 29pt        —— 公文国标（22 行 × 29pt = 638pt ≈ 225mm）
-       五号(10.5pt) + 1.15 倍 ≈ 18pt —— 表格内，避免行太高 */
-  --line-height-normal: 1.5;
+       五号(10.5pt) + 单倍 1.0 ≈ 12.5pt —— 通用文档基线（人工好评样本，2026-11 拍板）
+       小四(12pt)   + 1.5 倍  ≈ 27pt    —— 合同，条款密排时 1.5 才不挤
+       三号(16pt)   + 固定 29pt         —— 公文国标（22 行 × 29pt = 638pt ≈ 225mm）
+       五号(10.5pt) + 1.15 倍 ≈ 18pt    —— 表格内，避免行太高 */
+  --line-height-normal: 1.0;    /* 通用文档正文：单倍（随字号收紧） */
+  --line-height-contract: 1.5;  /* 合同正文：1.5 倍 */
   --line-height-tight: 1.15;
   --line-height-gongwen: 29pt;
 
   /* ── 5. 段落间距 ──────────────────────────────────────────────────────── */
   /* 中文文档的首行缩进是 2 个字（不是 2em —— 引擎不认 em，要写 pt 倍数） */
-  --text-indent-2char-xiaosi: 24pt;   /* 小四 12pt × 2 */
-  --text-indent-2char-san: 32pt;      /* 三号 16pt × 2 */
+  --text-indent-2char-wu: 21pt;       /* 五号 10.5pt × 2 —— 通用文档正文 */
+  --text-indent-2char-xiaosi: 24pt;   /* 小四 12pt × 2 —— 合同正文 */
+  --text-indent-2char-san: 32pt;      /* 三号 16pt × 2 —— 公文正文 */
   --para-space-before: 0pt;
   --para-space-after: 0pt;            /* 正文段间不留空，靠行距撑开 */
   --heading-space-before: 12pt;       /* 标题前留白 */
@@ -109,15 +116,18 @@
 /* ============================================================================
  * 展开后的可直接使用值（S2 复制粘贴用；模型也可以直接读这一段）
  *
- * 通用文档（general-doc）
- *   正文    font-size: 12pt;  line-height: 1.5;  text-indent: 24pt
+ * 通用文档（general-doc）—— 2026-11 基线调整：五号 / 单倍
+ *   正文    font-size: 10.5pt;  line-height: 1.0;  text-indent: 21pt
  *   一级标题 font-size: 16pt;  font-weight: bold;  margin: 12pt 0 6pt 0
  *   二级标题 font-size: 14pt;  font-weight: bold;  margin: 12pt 0 6pt 0
  *   三级标题 font-size: 13pt;  font-weight: bold;  margin: 6pt 0 6pt 0
  *   表格    font-size: 10.5pt;  表头 background-color: #f2f2f2
+ *   图片    max-width: 540px;  max-height: 930px;  居中；图注 9pt 在图下方
  *   页脚    font-size: 9pt;  第 {PAGE} 页 / 共 {TOTAL_PAGES} 页
+ *   西文    正文 Times New Roman，标题 Arial（--font-latin）
  *
- * 合同（contract）—— 在通用文档基础上加
+ * 合同（contract）—— 在通用文档基础上加（正文仍小四 / 1.5 倍，不跟通用文档下调）
+ *   正文    font-size: 12pt;  line-height: 1.5;  text-indent: 24pt
  *   条款标题  font-size: 12pt;  font-weight: bold;  text-indent: 0（顶格）
  *   签署栏    两列等宽表格，无边框或仅顶线；单元格左对齐
  *
@@ -125,6 +135,6 @@
  *   正文    font-size: 16pt;  line-height: 29pt;  text-indent: 32pt
  *   一级标题 font-size: 16pt;  font-weight: bold（黑体）
  *   二级标题 font-size: 16pt;  font-weight: normal（楷体，靠字体区分层级）
- *   页脚    font-size: 14pt;  — {PAGE} —
+ *   页脚    font-size: 14pt;  — {PAGE} —（footerTwips 1587 = 页码距版心 7mm）
  *
  * ==========================================================================*/

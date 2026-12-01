@@ -8,6 +8,11 @@
     "领域识别结果落在 contract / bid / gongwen 之外",
     "拿不准时用这一份：它是所有 signature 的基线，其余三份只在它之上覆盖差异项"
   ],
+  "schemaNote": {
+    "headingFontNaming": "fonts.heading1 / heading2 / heading3 是规范字段名（全仓统一，代码只认这套）。历史上 gongwen 用过 fonts.h1/h2/h3，该别名保留一版做兼容，值与 headingN 一致，将在后续版本移除。",
+    "extends": "extends 由 scripts/signature_loader.py 做深合并：子覆盖父；数组整体替换不拼接；null 视为显式清空（不继承父值）。不要指望子签名把父字段抄一遍——父字段统一由 loader 下发。",
+    "compatAliases": "本文件无历史别名。gongwen 额外保留 fonts.h1/h2/h3。"
+  },
   "page": {
     "size": "A4",
     "widthMm": 210,
@@ -37,20 +42,24 @@
   },
   "fonts": {
     "body": "宋体",
+    "bodyLatin": "Times New Roman",
     "heading1": "黑体",
     "heading2": "黑体",
     "heading3": "黑体",
+    "headingLatin": "Arial",
     "table": "宋体",
     "footer": "宋体"
   },
   "body": {
-    "fontSizePt": 12,
-    "fontSizeHalfPt": 24,
-    "lineHeight": 1.5,
-    "textIndentPt": 24,
+    "fontSizePt": 10.5,
+    "fontSizeHalfPt": 21,
+    "chineseSizeName": "五号",
+    "lineHeight": 1.0,
+    "textIndentPt": 21,
     "align": "justify",
     "spaceBeforePt": 0,
-    "spaceAfterPt": 0
+    "spaceAfterPt": 0,
+    "note": "本基线取代旧值「小四 12pt / 1.5 倍行距 / 缩进 24pt」（旧值仍由 contract 沿用）。依据：人工好评样本实测为五号（10.5pt）+ 单倍行距 + 首行缩进 2 字（2 × 10.5pt = 21pt），海总 2026-11 拍板。改动必须三处同步，不得引入第二套基线：①本文件 body/s3 ②tokens/design-tokens.css（--font-size-xiao-si 注释指向、--line-height-normal、--text-indent-2char-wu）③本 note。"
   },
   "heading": {
     "h1": {
@@ -76,6 +85,18 @@
       "align": "left"
     }
   },
+  "figure": {
+    "maxWidthPx": 540,
+    "maxHeightPx": 930,
+    "align": "center",
+    "captionPosition": "below",
+    "captionFontSizePt": 9,
+    "captionNumbering": "图 {n}",
+    "wrapInParagraph": true,
+    "requireBase64": true,
+    "preserveAspectRatio": true,
+    "note": "maxWidthPx 540：版心宽 146.61mm ≈ 554px（引擎按 96 DPI 换算），留 14px 余量防止溢出到页边距外（rules/engine-constraints.md §2）。maxHeightPx 930：A4 版心高 246.2mm ≈ 930px，取满版心高作为上限，单图超过该值须由 S2 等比缩小。其他签名的版心不同，maxWidthPx 在各自文件里覆盖。"
+  },
   "table": {
     "fontSizePt": 10.5,
     "headerBold": true,
@@ -95,7 +116,7 @@
   "s3": {
     "orientation": "portrait",
     "font": "宋体",
-    "fontSizeHalfPt": 24,
-    "note": "convert.mjs 的页边距是固定值（上下 1440 / 左右 1797），与本 signature 一致；换 signature 时若边距不同，须由 S2 用 sectPr 覆盖或接受默认页边距。"
+    "fontSizeHalfPt": 21,
+    "note": "convert.mjs 的页边距是固定值（上下 1440 / 左右 1797），与本 signature 一致，所以通用文档不需要额外的几何补丁；但换到边距不同的 signature（gongwen / bid）时，HTML 层没有任何通道能改页边距（rules/engine-constraints.md §8：不要试图用 HTML 影响页边距），必须在 S3 转换后跑 python SKILLs/office-routing/scripts/apply-signature.py <in.docx> <out.docx> --signature <id>，由它改写 sectPr 的 pgSz/pgMar 并重跑三道门禁。"
   }
 }

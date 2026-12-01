@@ -3,6 +3,7 @@ import type { ICellData, IRange, IStyleData, IWorkbookData, IWorksheetData, Null
 import { type CellRange, cellReference, parseCellReference, parseRangeReference, rangeReference } from './sheetAddress';
 import { SHEET_CHART_COMPONENT } from './sheetChartHost';
 import { mapChartReferences } from './sheetChartSpec';
+import { assertPrivatePartsPreserved, PrivatePartsGuardError } from './sheetPrivatePartsGuard';
 import { isIdentity, laterEditsScope, type StructureOp, transformFormula } from './sheetStructure';
 import { chartPartXml, snapshotChartReader } from './xlsxChartWriter';
 import { conditionalFormatsUnchanged, rewriteConditionalFormats } from './xlsxConditionalFormatExport';
@@ -43,6 +44,8 @@ export const SheetExportIssue = {
   TableHeader: 'table-header',
   /** A shared formula could not be rewritten as a plain formula. */
   Formula: 'formula',
+  /** The saved package would lose WPS's private cell-picture parts. */
+  PrivateParts: 'private-parts',
 } as const;
 export type SheetExportIssue = typeof SheetExportIssue[keyof typeof SheetExportIssue];
 
@@ -1001,5 +1004,17 @@ export function exportXlsx(request: ExportRequest, originalBytes: Uint8Array): E
   if (workbookXml !== baseline.pkg.text(baseline.workbookPart)) files.set(baseline.workbookPart, encoder.encode(workbookXml));
   if (newParts.length || plan.deleted.length) updateWorkbookRelationships(files, baseline, newParts, plan.deleted);
   if (plan.sheetsChanged) dropStaleTitles(files);
+  // Every write leaves through here: the user's save and the automatic flush both go
+  // SheetExporter.export → exportXlsx → OfficeDocument.capture → api.save, so checking the parts
+  // in one place covers both paths. The worker and the session only recognise XlsxExportError,
+  // hence the wrap rather than letting the guard's own error escape.
+  try {
+    assertPrivatePartsPreserved(baseline.pkg.files, files);
+  } catch (error) {
+    if (error instanceof PrivatePartsGuardError) {
+      throw new XlsxExportError(SheetExportIssue.PrivateParts, error.message);
+    }
+    throw error;
+  }
   return { bytes: writePackage(files), changed: true };
 }

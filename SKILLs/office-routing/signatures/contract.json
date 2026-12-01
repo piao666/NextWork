@@ -36,10 +36,22 @@
   },
   "fonts": {
     "body": "宋体",
+    "bodyLatin": "Times New Roman",
+    "heading1": "宋体",
+    "heading2": "宋体",
+    "heading3": "宋体",
+    "headingLatin": "Arial",
     "title": "宋体",
     "clause": "宋体",
     "table": "宋体",
-    "footer": "宋体"
+    "footer": "宋体",
+    "note": "heading1/2/3 是规范字段名（全仓统一），本签名里它们映射到条款层级：heading1 → clause.h1（「第一条」），heading2 → clause.h2（「（一）」），heading3 → clause.h3（「1.」），三档都用宋体、靠加粗与缩进区分，不用黑体。title / clause 是合同专有语义（title = 合同标题二号宋体居中；clause = 条款正文族），与 headingN 并存不冲突，保留不动。"
+  },
+  "headingLevelMap": {
+    "heading1": "clause.h1",
+    "heading2": "clause.h2",
+    "heading3": "clause.h3",
+    "note": "合同没有独立的 heading 节：条款层级即标题层级，字号与间距以 clause.hN 为准（三档均 12pt）。父签名 general-doc 的 heading 节会经 extends 继承下来（16/14/13pt），但合同渲染不读它——S2 写合同时按 clause.hN 展开，不要按 heading.hN 展开，否则会出现「第一条」比正文大 4pt 的错误。"
   },
   "title": {
     "fontSizePt": 22,
@@ -51,12 +63,13 @@
   "body": {
     "fontSizePt": 12,
     "fontSizeHalfPt": 24,
+    "chineseSizeName": "小四",
     "lineHeight": 1.5,
     "textIndentPt": 24,
     "align": "justify",
     "spaceBeforePt": 0,
     "spaceAfterPt": 0,
-    "note": "条款正文首行缩进 2 字 = 24pt。"
+    "note": "条款正文首行缩进 2 字 = 24pt。合同正文保持小四（12pt）/ 1.5 倍行距：这是合同惯例，海总未要求改，也不受 general-doc 基线下调到 10.5pt 的影响——本文件显式覆盖，不继承父值。"
   },
   "parties": {
     "layout": "two-column-label-value",
@@ -101,6 +114,12 @@
       "项用阿拉伯数字加点（1. 2.）",
       "禁止跳号；引用其他条款时写「本合同第X条」，不写「见上文」"
     ]
+  },
+  "s3": {
+    "orientation": "portrait",
+    "font": "宋体",
+    "fontSizeHalfPt": 24,
+    "note": "合同版心与 convert.mjs 默认值一致（上下 1440 / 左右 1797），不需要几何补丁。fontSizeHalfPt 必须显式为 24（12pt）：父签名 general-doc 已下调到 21（10.5pt），不覆盖会让 S3 用 10.5pt 生成正文、与 body.fontSizePt=12 打架。"
   },
   "table": {
     "fontSizePt": 10.5,

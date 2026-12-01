@@ -1,6 +1,7 @@
 import type { ICellData, IRange, IWorksheetData } from '@univerjs/core';
 
 import { type CellRange, cellReference, EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS, parseCellReference, parseRangeReference, rangeReference } from './sheetAddress';
+import { privatePictureParts } from './sheetPrivatePartsGuard';
 import {
   type FormulaScope, isIdentity, mapCell, mapRange, mapRanges, parseSqref, type SheetFate, type SheetMaps, sheetMaps,
   type StructureOp, transformAnchoredFormula, transformFormula, transformSqref,
@@ -1134,7 +1135,12 @@ export function updateWorkbookRelationships(files: Map<string, Uint8Array>, base
     files.delete(relationshipsPath(sheet.part));
   }
   const after = reachableParts(files);
-  const removed = [...before].filter(part => !after.has(part));
+  // WPS keeps cell pictures in private parts (`xl/cellimages.xml`, its rels, `xl/media/*`) that
+  // only WPS's own relationship types reach. Deleting a sheet can leave them briefly unreachable;
+  // reclaiming them would silently destroy every picture in the workbook, so they are never
+  // reclaimed. A few stale bytes are recoverable, a lost picture is not.
+  const privateParts = privatePictureParts(files);
+  const removed = [...before].filter(part => !after.has(part) && !privateParts.has(part));
   for (const part of removed) {
     files.delete(part);
     files.delete(relationshipsPath(part));
