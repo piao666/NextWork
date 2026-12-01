@@ -364,6 +364,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 渲染，旧文案「应用重启导致这次任务被中断…重新运行一次即可」与详情页
     // 「常见原因是运行过程中应用退出或被重启」并排读起来是两种说法。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
+    // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
+    // e9832650）。**模型从未被调用**，文案必须先说清这点 —— 旧兜底「任务执行出错」
+    // 会把人支去怀疑模型。与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorCronSetupTimeout: '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 所以文案必须先说清「已经执行完成」，再指出渠道问题，并明说不是模型的问题 ——
@@ -1093,6 +1098,10 @@ browserCredentialApprovalHeader: 'Saved login',
       'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // Engine startup watchdog killed the isolated agent before the model was ever
+    // called (engine text `cron: isolated agent setup timed out before runner
+    // start`). Same wording as the renderer table.
+    coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',

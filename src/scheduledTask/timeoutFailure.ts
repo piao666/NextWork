@@ -49,6 +49,12 @@ const TIMEOUT_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.ModelResponseTimeout,
   CoworkErrorI18nKey.ModelNoVisibleReply,
   CoworkErrorI18nKey.ModelRequestFailed,
+  // 2026-12-01：引擎启动看门狗掐掉一轮的原文（`cron: isolated agent setup timed
+  // out before runner start`）此前 classify 为 null，靠上面的 `key === null` 放行；
+  // 它归到 CronSetupTimeout 之后补进白名单，让本判据对这句话**逐字不变**
+  // （现场 duration 60s 远小于 3600s 上限，本就在时长闸 return false —— 这里只是
+  // 把「不依赖 null」钉死，免得 timeoutSeconds 配得极短的任务行为发生漂移）。
+  CoworkErrorI18nKey.CronSetupTimeout,
 ]);
 
 export function isScheduledTaskTimeoutFailure(options: {

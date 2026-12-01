@@ -16149,6 +16149,26 @@ this.logAssistantModelLabel(
       };
     }
 
+    // 2026-12-01（诊断包 钉钉私聊 e9832650）：引擎启动看门狗掐掉这一轮的原文
+    // （`cron: isolated agent setup timed out before runner start…`）归到
+    // CronSetupTimeout 后，把**引擎原文**一并落进 errorDetail —— 本出口是
+    // resolveOpenClawRuntimeError 的单参数调用，消息此前恒为 `errorDetail: null`，
+    // 用户点开「技术详情」什么都没有（现场 `errors=[{…"errorDetail":null}]`），
+    // 排查时只能回去翻主进程日志。上面几段注释说的「rawError 原文照旧留在
+    // errorDetail」在这条出口上其实并不成立。
+    //
+    // ⚠️ 只对这一个 key 补，不要扩到全部 cron 失败：errorDetail 一出现，渲染侧
+    // 一串判定都会跟着读它（hasNamedCause 的 engineTexts、并卡分组的详情合并、
+    // 技术详情渲染）—— 那是另一种改动面，不在这条修复里顺手带。原文里没有
+    // provider/model/httpCode（模型从未被调用），所以只带 rawErrorMessage 一个
+    // 字段，技术详情里也就只有「原始错误」一行。
+    // errorDetail 是独立变量、在下面 addMessage 处并入 —— 与 handleChatError 的接法
+    // 同款（ResolvedOpenClawRuntimeError 本身不带这个字段，别去扩那个类型）。
+    const cronSetupErrorDetail =
+      resolvedError.errorKey === CoworkErrorI18nKey.CronSetupTimeout && rawError.trim()
+        ? buildOpenClawRuntimeErrorDetail(rawError, resolvedError.message)
+        : undefined;
+
     // 2026-11-07 治本收敛（用户拍板「不要按文案去重，先执行完一个」）：同一 run
     // 的失败有两条播报出口（本函数 = cron 终态，先到；handleChatError = chat.error
     // 终态，晚十几秒）。此前两边互相靠 findAlreadySurfacedError 按「最近 5 条同
@@ -16192,7 +16212,11 @@ this.logAssistantModelLabel(
       // 差别只在动作 —— 重发走的是普通对话轮（continueSession），没有 job 上下文，
       // 引擎不会按 `delivery.mode = announce` 再投一次钉钉——2026-10-13 用户现场问题②③。
       metadata: {
-        ...buildRuntimeErrorMetadata(resolvedError),
+        ...buildRuntimeErrorMetadata(
+          cronSetupErrorDetail
+            ? { ...resolvedError, errorDetail: cronSetupErrorDetail }
+            : resolvedError,
+        ),
         ...(typeof payload.jobId === 'string' && payload.jobId
           ? { cronJobId: payload.jobId }
           : {}),

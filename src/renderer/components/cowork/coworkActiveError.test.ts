@@ -450,6 +450,100 @@ test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded
   expect(result?.cronJobId).toBe('job-1');
 });
 
+// ─── 2026-12-01 测试反馈（诊断包 钉钉私聊 e9832650，Win 测试机 1.2.1）──────────
+//
+// 用户原话与三条口径：
+//   「任务执行失败，看下这个报错为啥没有走 warning 报错，一下冒出来两个报错？」
+//   1. 最新的报错信息，应该显示 warning 组件报错。
+//   2. 报错信息只应该显示一条。
+//   3. 如果是历史对话报错才显示 error 的文本。
+//
+// 现场：应用冷启动（网关 160 秒才 ready）后 2 分钟手点「运行」，isolated agent 60 秒
+// 没建起来，被引擎启动看门狗掐掉 —— 引擎原文
+// `cron: isolated agent setup timed out before runner start`，**模型从未被调用**。
+// 这句话此前 ERROR_RULES 一条都不认 → main 侧兜底分叉改写成 Unknown → 渲染侧
+// hasNamedCause 把 Unknown 当「说不出原因」→ warning 不弹 → activeError 为空 →
+// suppressFailureActivity 为假 → turn 底部「任务执行失败」行照渲染，与流内卡片
+// 并排两条。日志留痕 `[CoworkError] 错误条未弹（引擎未给出可识别原因）| filtered=1`。
+// 「不弹」与「两条」是同一个原因的两面，不是两个 bug。
+const CRON_SETUP_TIMEOUT_COPY =
+  '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。';
+const CRON_SETUP_TIMEOUT_RAW = 'cron: isolated agent setup timed out before runner start';
+
+const cronSetupTimeoutError = (overrides: Partial<CoworkMessage> = {}): CoworkMessage => message({
+  id: 'e-cron-setup-timeout',
+  type: 'system',
+  content: CRON_SETUP_TIMEOUT_COPY,
+  metadata: {
+    isError: true,
+    error: CRON_SETUP_TIMEOUT_COPY,
+    errorKey: CoworkErrorI18nKey.CronSetupTimeout,
+    cronJobId: 'job-1',
+    // main 侧 surfaceCronRunFailureMessage 现在把引擎原文落进 errorDetail（只带
+    // rawErrorMessage 一个字段 —— 模型从未被调用，没有 provider/model/httpCode）。
+    errorDetail: { rawErrorMessage: CRON_SETUP_TIMEOUT_RAW },
+  },
+  ...overrides,
+});
+
+test('引擎准备超时掐掉任务轮：最新报错上抬 warning（口径 1）', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    cronSetupTimeoutError(),
+  ]);
+
+  // 口径 1：它是已经把这一轮判死的终局，不是「引擎没起来」的系统级事件 ——
+  // 归到 EngineNotReady / ServiceRestart 会被 SYSTEM_LEVEL_ERROR_KEYS 压回对话流，
+  // warning 照样不弹（等于白修）。
+  expect(result?.messageId).toBe('e-cron-setup-timeout');
+  expect(result?.cronJobId).toBe('job-1');
+});
+
+test('引擎准备超时掐掉任务轮：只留一条（口径 2）', () => {
+  const error = cronSetupTimeoutError();
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    error,
+  ]);
+
+  // 口径 2：两处收敛都挂在同一个 activeError 上 ——
+  //   suppressedMessageIds 覆盖这条消息 ⇒ AssistantTurnBlock 不再在流内画卡片；
+  //   Boolean(activeError) ⇒ CoworkSessionDetail 传 suppressFailureActivity=true ⇒
+  //   RuntimeActivityTimeline 收掉底部「任务执行失败」行。
+  // activeError 一旦为 null（修复前的现场），这两处就同时失效、并排两条。
+  expect(result).not.toBeNull();
+  expect(result?.suppressedMessageIds).toEqual(['e-cron-setup-timeout']);
+  expect(Boolean(result)).toBe(true);
+});
+
+test('引擎准备超时掐掉任务轮：历史报错回到消息流，不再挂 warning（口径 3）', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    cronSetupTimeoutError(),
+    // 报错之后对话已推进（用户又发了消息）⇒ 报错属于历史。
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+    message({ id: 'a2', type: 'assistant', content: '好的，这是表格……' }),
+  ]);
+
+  // 口径 3：warning 收掉；这条报错回到消息流，由 AssistantTurnBlock 画成历史卡片。
+  expect(result).toBeNull();
+});
+
+test('引擎准备超时：消息没带 errorKey（旧包落库形态）也靠原文分类弹出 warning', () => {
+  // 2026-10-12 之前 buildRuntimeErrorMetadata 才开始写 errorKey —— 存量消息只有
+  // metadata.error / content 与（本修复后补上的）引擎原文。hasNamedCause 末段的
+  // 原文分类兜底必须认得出这句话，否则旧消息在新包上还是不弹。
+  const legacy = cronSetupTimeoutError({
+    metadata: { isError: true, errorDetail: { rawErrorMessage: CRON_SETUP_TIMEOUT_RAW } },
+  });
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    legacy,
+  ]);
+  expect(result?.messageId).toBe('e-cron-setup-timeout');
+});
+
+
 test('工具执行失败不会点亮模型错误条', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '写个文件' }),

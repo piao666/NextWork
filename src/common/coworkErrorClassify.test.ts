@@ -117,6 +117,59 @@ test('lifecycle: a run cut off by an app restart maps to the restart-interrupted
   );
 });
 
+// 2026-12-01 测试反馈（诊断包 钉钉私聊 e9832650）：定时任务这一轮在 isolated agent
+// 的**准备阶段**被引擎启动看门狗掐掉 —— 应用冷启动（网关 160 秒才 ready）后 2 分钟
+// 手点「运行」，引擎正忙于启动尾段，60 秒没把 agent 建起来，**模型从未被调用**。
+// 引擎原文是固定前缀（openclaw/src/cron/execution-error-constants.ts），这条此前
+// 规则表一条都不认 → main 侧兜底分叉改写成 Unknown → 渲染侧 warning 不弹、turn
+// 底部「任务执行失败」行与流内卡片并排两条。用户原话「为啥没有走 warning 报错，
+// 一下冒出来两个报错」。
+test('lifecycle: a run killed by the engine startup watchdog maps to the cron setup timeout copy', () => {
+  // 两条引擎前缀（与引擎常量逐字对齐）。
+  expect(classifyError('cron: isolated agent setup timed out before runner start')).toBe(
+    'coworkErrorCronSetupTimeout',
+  );
+  expect(classifyError('cron: isolated agent run stalled before execution start')).toBe(
+    'coworkErrorCronSetupTimeout',
+  );
+  // 引擎在 watchdog 路径上会追加阶段名（` (last phase: …)`），后缀不影响结论。
+  expect(classifyError(
+    'cron: isolated agent setup timed out before runner start (last phase: preparing)',
+  )).toBe('coworkErrorCronSetupTimeout');
+  expect(classifyError(
+    'cron: isolated agent run stalled before execution start (last phase: context-engine)',
+  )).toBe('coworkErrorCronSetupTimeout');
+  // ⚠️ 刻意**不**认不带 `cron: ` 前缀的形态 —— 与上面 restart 那条「带/不带前缀都
+  // 收」不同，别照抄过来。引擎常量本身含前缀，构造器（execution-errors.ts 的
+  // setupTimeoutErrorMessage / preExecutionTimeoutErrorMessage）只会原样返回或在
+  // 后面追加阶段名，不存在去前缀的出口；放宽只会在没有真实来源的情况下扩大抢答面。
+  expect(classifyError('isolated agent setup timed out before runner start'))
+    .toBe('isolated agent setup timed out before runner start');
+});
+
+// 上条的边界：这条规则只认「isolated agent + 准备阶段」的完整词组，不能把相邻的
+// 超时 / 运行时判据抢过来 —— 那些各有各的 key 与处置（换模型 / 自动重跑 / 挂起）。
+test('lifecycle: the cron setup timeout rule does not steal neighbouring timeout or runtime verdicts', () => {
+  // 模型响应超时（BUG-004：同模型自动重跑靠它）。
+  expect(classifyError('LLM request timed out')).toBe('coworkErrorModelResponseTimeout');
+  expect(classifyError('LLM request failed.')).toBe('coworkErrorModelRequestFailed');
+  // 插件世代被取代 —— isSelfHealingCronRunError 靠它挂起失败、等引擎补跑。
+  expect(classifyError('prepared model runtime plugin generation was superseded'))
+    .toBe('coworkErrorRuntimeReloaded');
+  // 真正跑到墙钟上限的那条（引擎另一条常量）不归这条规则 —— 它靠「时长贴上限」
+  // 判定（isScheduledTaskTimeoutFailure），classify 仍为 null（本文件的 classifyError
+  // 包装对未命中返回原文，所以这里断言的是原文本身）。
+  expect(classifyError('cron: job execution timed out')).toBe('cron: job execution timed out');
+  expect(classifyError('cron: job execution timed out (last phase: main)'))
+    .toBe('cron: job execution timed out (last phase: main)');
+  // 重启打断仍是它自己的 key。
+  expect(classifyError('cron: job interrupted by gateway restart'))
+    .toBe('coworkErrorCronRunInterruptedByRestart');
+  // 只是带 `timed out` / `stalled` 字样、不是引擎那两句固定措辞的，不被抢答。
+  expect(classifyError('tool timed out after 30000ms')).toBe('tool timed out after 30000ms');
+  expect(classifyError('The request stalled.')).toBe('The request stalled.');
+});
+
 // 操作者在界面上把定时任务停用了，引擎会中止在跑的那一轮，cron 终态原文是
 // `Cron job disabled by operator.`。规则表原本不认识这句话（`disabled` / `operator`
 // 两个词全表都不存在），于是落进 resolveOpenClawRuntimeError 最后那道兜底，写成

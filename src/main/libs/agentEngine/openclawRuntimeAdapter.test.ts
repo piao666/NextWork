@@ -10651,6 +10651,75 @@ test('cron finished: a job the operator disabled settles with the pause notice',
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
+// 2026-12-01 测试反馈（诊断包 钉钉私聊 e9832650，Win 测试机 1.2.1）。用户原话
+// 「任务执行失败，看下这个报错为啥没有走 warning 报错，一下冒出来两个报错？」
+// 口径：① 最新的报错走 warning 组件；② 只显示一条；③ 历史对话里的报错才显示 error 文本。
+//
+// 现场：应用冷启动（网关 160 秒才 ready，legacy-state-migrations 单项 39.6 秒）后
+// 2 分钟手点「运行」，引擎正忙于启动尾段（slow SQLite transaction hold / slow agent
+// database open / heartbeat delayed overdue=23987ms），isolated agent 60 秒没建起来，
+// 被启动看门狗掐掉。**模型从未被调用** —— 引擎没发起 chat，客户端没有 turn
+// （所以本用例刻意不设 activeTurns，还原「准备阶段就被掐」的形态）。
+//
+// 修复前的落库形态（诊断包 messages.jsonl seq=62 原样）：
+//   { type:'system', content:'任务执行出错。可以点「重试」…',
+//     metadata:{ error:'…', errorKey:'coworkErrorUnknown', cronJobId:'…' } }
+// errorKey 是兜底档、errorDetail 为 null → 渲染侧 hasNamedCause 全假 → warning 不弹
+// → turn 底部「任务执行失败」行与流内卡片并排两条。
+test('cron finished: a run killed by the engine startup watchdog lands with the setup-timeout verdict and the engine text', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-setup-timeout' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const errorHandler = vi.fn(); // 与 surfaceCron* 系列同款：emit('error') 需 listener。
+  adapter.on('error', errorHandler);
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => session.id),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  const engineText = 'cron: isolated agent setup timed out before runner start';
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      durationMs: 60_347,
+      error: engineText,
+      jobId: 'job-1201',
+      job: {
+        id: 'job-1201',
+        name: '输出一个行数很多、内容很长的Markdown表格',
+        sessionTarget: 'isolated',
+        agentId: 'main',
+        payload: { kind: 'agentTurn', message: '输出一个行数很长的Markdown表格' },
+      },
+    },
+  });
+
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  // ② 只一条：这是该 run 的第一条（也是唯一一条）失败播报。
+  expect(systemMessages).toHaveLength(1);
+  const landed = systemMessages[0];
+  // ① 说得清原因：不再是兜底 Unknown —— 那是 warning 弹不出来的直接原因。
+  //    hasNamedCause 首行读 errorKey，非兜底 key 即为「有原因」→ 上抬 warning →
+  //    suppressFailureActivity 收掉底部失败行。
+  expect(landed.metadata?.errorKey).toBe('coworkErrorCronSetupTimeout');
+  expect(landed.metadata?.errorKey).not.toBe('coworkErrorUnknown');
+  expect(landed.content).toBe(
+    '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
+  );
+  // 渲染侧错误条据此把按钮动作换成「重跑那个任务」。
+  expect(landed.metadata?.cronJobId).toBe('job-1201');
+  // 证据链：引擎原文落进 errorDetail —— 修复前这条出口恒为 errorDetail:null，用户点开
+  // 「技术详情」什么都没有，排查只能回去翻主进程日志。模型从未被调用，所以不该
+  // 凭空多出服务商 / 模型 / HTTP 状态码这些行。
+  expect(landed.metadata?.errorDetail).toEqual({ rawErrorMessage: engineText });
+  // 左侧任务列表的红叉只认 status==='error'（与其它 cron 失败同路）。
+  expect(session.status).toBe('error');
+  // ① 旧兜底文案不再出现 —— 那句会把人支去怀疑模型。
+  expect(landed.content).not.toContain('任务执行出错');
+});
+
 // 2026-11-07 暂停收口的第二条出口：chat.error 先到 / cron 终态不来的形态。
 // 不拦的话 handleChatError 会置 error 并另落一条错误消息，同一轮说两遍 —— 挡这个的
 // 分叉见 handleChatError 的暂停分支。2026-11-12 起落库形态带 metadata.error

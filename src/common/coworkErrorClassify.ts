@@ -154,6 +154,40 @@ export const CoworkErrorI18nKey = {
    */
   CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
   /**
+   * 定时任务这一轮**还没开始跑就被引擎的启动看门狗掐掉**（isolated agent 的准备
+   * 阶段超时）。引擎原文是固定前缀，后面可带阶段名（与引擎
+   * openclaw/src/cron/execution-error-constants.ts 的三个常量一字不差，改任何一侧
+   * 都要同步另一侧）：
+   *   - `cron: isolated agent setup timed out before runner start`
+   *   - `cron: isolated agent run stalled before execution start`
+   *   - `cron: isolated agent setup timed out before runner start (last phase: …)`
+   *
+   * 为什么必须单独立一条（2026-12-01 测试反馈，诊断包 钉钉私聊 e9832650，Win 测试机
+   * 1.2.1）：这句话此前在 ERROR_RULES 里一条都不认 → `classifyErrorKey === null` →
+   * surfaceCronRunFailureMessage 的兜底分叉把它改写成 Unknown「任务执行出错。可以点
+   * 「重试」…」；渲染侧 hasNamedCause 首行读到 `errorKey=Unknown`（兜底档，不算
+   * 「有原因」），消息里又没有 errorDetail（引擎原文只留在主进程日志）→ 整组判成
+   * 「引擎说不出原因」→ **warning 不弹**；activeError 为空连带 suppressFailureActivity
+   * 为假 → turn 底部那行「任务执行失败」照渲染。用户原话「为啥没有走 warning 报错，
+   * 一下冒出来两个报错」——「不弹」与「两条」是同一个原因的两面。
+   *
+   * 成因与模型 / 额度 / 网络都无关：现场是应用冷启动（网关 160 秒才 ready，其中
+   * legacy-state-migrations 单项 39.6 秒），ready 后 2 分钟用户手点「运行」，引擎正
+   * 忙于启动尾段（`slow SQLite transaction hold` / `slow agent database open` /
+   * `liveness heartbeat delayed overdue=23987ms`），isolated agent 60 秒没建起来。
+   * **模型从未被调用**，稍后重跑即可。
+   *
+   * ⚠️ 不要图省事归到 EngineNotReady / ServiceRestart：那两个 key 在渲染侧的
+   * SYSTEM_LEVEL_ERROR_KEYS 里 —— 归过去 warning 照样不弹，等于白修。这条是**已经把
+   * 用户这一轮判死的终局**（run 结算为 error、CronJobService 无人接手自动重试），
+   * 与 CronRunInterruptedByRestart / RuntimeReloaded 移出系统级集合同一口径：最新 →
+   * 上抬 warning，历史 → 消息流卡片。
+   *
+   * 也不要并进 isSelfHealingCronRunError（挂起不落库）：引擎对这个形态的处理是
+   * 「back off job without gateway restart」，没有任何东西会替用户立刻补跑这一轮。
+   */
+  CronSetupTimeout: 'coworkErrorCronSetupTimeout',
+  /**
    * 操作者在界面上把定时任务**停用**了，正在跑的那一轮因此在半途被引擎中止
    * （引擎原文 `Cron job disabled by operator.`）。
    *
@@ -1198,6 +1232,18 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /job interrupted by gateway restart|interrupted by (?:a )?gateway restart/i,
     CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  ],
+  // 定时任务这一轮在 isolated agent 的**准备阶段**被引擎启动看门狗掐掉（见
+  // CoworkErrorI18nKey.CronSetupTimeout）。两条前缀都收，与引擎常量
+  // （openclaw/src/cron/execution-error-constants.ts）逐字对齐；带不带
+  // `(last phase: …)` 后缀都命中 —— 前缀匹配不锚定结尾。
+  // 2026-12-01 测试现场（诊断包 e9832650）：这句话一条规则都不认，落进兜底被改写成
+  // Unknown，warning 不弹 + turn 底部「任务执行失败」行照渲染，用户原话「一下冒出来
+  // 两个报错」。只认这两个完整词组：`timed out` / `stalled` 单独出现时属于别的
+  // 判据（下面各条超时 / 运行时规则），不能被这里抢走。
+  [
+    /cron:\s*isolated agent (?:setup timed out before runner start|run stalled before execution start)/i,
+    CoworkErrorI18nKey.CronSetupTimeout,
   ],
   // 定时任务在**投递阶段**解析目标渠道失败（见
   // CoworkErrorI18nKey.CronDeliveryTargetUnavailable）。引擎原文固定形如

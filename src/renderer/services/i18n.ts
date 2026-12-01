@@ -2632,6 +2632,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
     // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
+    // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
+    // e9832650）。**模型从未被调用**。与 main 侧同句，改一处必须改另一处 ——
+    // hasNamedCause 靠落库 errorKey 判定，但两表漂移仍会让 isNamedCauseCopy 失配。
+    coworkErrorCronSetupTimeout: '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 与 main 侧同句，改一处必须改另一处。
@@ -7656,6 +7661,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // Engine startup watchdog killed the isolated agent before the model was ever
+    // called. Same wording as the main-process table.
+    coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',
