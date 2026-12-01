@@ -112,6 +112,7 @@ import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
+import { decideAdjustPrefetch } from './adjustPrefetch';
 import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
 import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
@@ -1007,6 +1008,42 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     }, INSPECT_RETRY_DELAY_MS);
     return () => window.clearTimeout(retryTimer);
   }, [activeProposalId, loadDetail]);
+
+  /**
+   * 【2026-12-01】打开「修改」弹窗时预取详情，别让用户点「发送修改」之后才开始等。
+   *
+   * 现场：用户反馈「修改的时候，提交中，感觉这块很慢」。慢的不是提交本身，是提交链路的第一步
+   * `ensureDetail` —— 详情没缓存时它要现发一次 inspect 拿 revisionHash，而 inspect 在
+   * **引擎发「就绪」后的头 30 多秒**里会被启动维护拖到 8~34 秒（本机 73 次启动的引擎日志：
+   * 就绪后 ≤60s 内 inspect 平均 12.3s、最大 34s；+37s 之后稳定 100~300ms）。
+   * 那段时间用户只能盯着按钮上的「提交中…」。
+   *
+   * 做法：弹窗一打开、这条提案还没有可用哈希时就补读。用户读提案、打修订意见的这几秒
+   * 正好把 inspect 消化掉，点「发送修改」时 `ensureDetail` 命中缓存、零等待。
+   * 发不发、去重怎么判，全在 `decideAdjustPrefetch`（分支说明与测试在那边）。
+   *
+   * ⚠️ 这里**刻意直接复用 `loadDetail`**（带 `force`），而不是另写一条静默的请求：
+   * - 读回来的详情写进 `details` ⇒ 弹窗的描述 / 证据段跟着从旧快照换成最新 record；
+   * - 失败走它原有的留痕（`inspect-failed` 落 main-*.log）与错误态，不造第二条静默路径；
+   * - 它是采纳 / 不采纳 / 回退共用的核心路径，**别**为了给这个预取做请求层去重去改它。
+   *
+   * 副作用范围：`loadDetail` 会设 `detailLoadingId` / 清 `detailError`，作用于「这条提案」。
+   * 两条入口都安全 —— 列表路径的「修改」要求有哈希才可点 ⇒ 那条路恒不发请求；
+   * 看板路径下弹窗瞄准的就是当前卡片（用户正看着的那条）⇒ 背后的卡片从「待处理中」
+   * 状态行变成「正在读取提案内容…」，再变回内容，是合理的。
+   *
+   * 与上面 8 秒补读的关系：两者可能各发一次（隔了几秒，不是并发）。多这一次可接受。
+   */
+  const adjustPrefetchedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    const decision = decideAdjustPrefetch({
+      targetId: adjustTarget?.id ?? null,
+      prefetchedFor: adjustPrefetchedForRef.current,
+      hasRevisionHash: adjustTarget ? Boolean(detailsRef.current[adjustTarget.id]?.revisionHash) : false,
+    });
+    adjustPrefetchedForRef.current = decision.nextPrefetchedFor;
+    if (decision.inspectId) void loadDetail(decision.inspectId, true);
+  }, [adjustTarget, details, loadDetail]);
 
   // 提案技能名的中文补译（2026-10-25 用户点名「复用技能界面的翻译逻辑」）：
   // 名单一到就触发，复用 skillService 的 dict-translate / LLM 兜底链与同一套缓存；
