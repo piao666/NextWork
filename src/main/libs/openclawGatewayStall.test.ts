@@ -2,7 +2,9 @@ import { describe, expect, test } from 'vitest';
 
 import {
   describeOpenClawGatewayStall,
+  GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS,
   parseOpenClawGatewayStall,
+  parseOpenClawGatewayStruggle,
 } from './openclawGatewayStall';
 
 // Verbatim gateway output from the 2026-08-18 field report, where moltbot-popo
@@ -75,5 +77,79 @@ describe('describeOpenClawGatewayStall', () => {
     });
 
     expect(summary).toContain('unknown');
+  });
+});
+
+/**
+ * 2026-12-01（诊断包 056f25d7，歌词技能轮被硬上限误杀）：网关自报卡顿的宽口径
+ * 识别。与 parseOpenClawGatewayStall 的区别：这边还认「心跳明显迟到」——现场
+ * 网关 11:14:58 / 11:16:03 两次自报 overdue=26112ms / 35723ms，事件循环占用
+ * 并未满载，旧解析器不认，判定拿不到证据。
+ * 下面的日志行均取自该诊断包 main 日志原文。
+ */
+describe('parseOpenClawGatewayStruggle', () => {
+  const struggleLine = (overdueMs: number, elapsedMs: number): string =>
+    `[diagnostic] liveness heartbeat delayed: overdue=${overdueMs}ms elapsed=${elapsedMs}ms; deferring recovery decisions`;
+
+  test('recognises a clearly delayed heartbeat (the 2026-12-01 incident lines)', () => {
+    expect(parseOpenClawGatewayStruggle(struggleLine(26_112, 56_112))).toEqual({
+      kind: 'heartbeat-delayed',
+      durationMs: 26_112,
+    });
+    expect(parseOpenClawGatewayStruggle(struggleLine(35_723, 65_723))).toEqual({
+      kind: 'heartbeat-delayed',
+      durationMs: 35_723,
+    });
+    // 现场更早的两条（引擎启动被饿）。
+    expect(parseOpenClawGatewayStruggle(struggleLine(65_147, 95_147))).toEqual({
+      kind: 'heartbeat-delayed',
+      durationMs: 65_147,
+    });
+  });
+
+  test('recognises an event-loop-blocked liveness warning as a struggle too', () => {
+    expect(parseOpenClawGatewayStruggle(BLOCKED_LINE)).toEqual({
+      kind: 'event-loop-blocked',
+      durationMs: 62_000,
+    });
+    // 2026-12-01 11:12:59 原文：占用 0.999（过满载阈值 0.95）。
+    const incident = '2026-12-01T11:12:59.124+08:00 [diagnostic] liveness warning: '
+      + 'reasons=event_loop_delay,event_loop_utilization interval=30s degradedFor=60s '
+      + 'eventLoopDelayP99Ms=12230.6 eventLoopDelayMaxMs=12230.6 eventLoopUtilization=0.999 '
+      + 'cpuCoreRatio=0.871 active=1 waiting=0 queued=0';
+    expect(parseOpenClawGatewayStruggle(incident)).toEqual({
+      kind: 'event-loop-blocked',
+      durationMs: 30_000,
+    });
+  });
+
+  test('ignores normal heartbeat jitter (not evidence of a struggle)', () => {
+    // 2026-12-01 11:14:01 原文：overdue=2839ms 是正常抖动，不能当卡顿证据。
+    expect(parseOpenClawGatewayStruggle(struggleLine(2_839, 32_839))).toBeNull();
+    expect(parseOpenClawGatewayStruggle(struggleLine(0, 30_000))).toBeNull();
+    expect(
+      parseOpenClawGatewayStruggle(struggleLine(GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS - 1, 40_000)),
+    ).toBeNull();
+  });
+
+  test('threshold is inclusive: exactly at the threshold counts', () => {
+    expect(
+      parseOpenClawGatewayStruggle(struggleLine(GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS, 40_000)),
+    ).toEqual({ kind: 'heartbeat-delayed', durationMs: GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS });
+  });
+
+  test('ignores busy-but-responsive warnings and non-liveness lines', () => {
+    // 占用 0.061、只是 event_loop_delay —— 网关忙但在响应，不算卡顿。
+    expect(parseOpenClawGatewayStruggle(BUSY_LINE)).toBeNull();
+    expect(parseOpenClawGatewayStruggle(
+      '2026-08-18T10:32:04.173+08:00 [diagnostic] heartbeat: webhooks=0/0/0 active=0 waiting=0 queued=0',
+    )).toBeNull();
+    expect(parseOpenClawGatewayStruggle('[diagnostic] long-running session: sessionId=x age=162s')).toBeNull();
+    expect(parseOpenClawGatewayStruggle('')).toBeNull();
+  });
+
+  test('does not misread a malformed overdue field', () => {
+    expect(parseOpenClawGatewayStruggle('[diagnostic] liveness heartbeat delayed: overdue=abcms')).toBeNull();
+    expect(parseOpenClawGatewayStruggle('[diagnostic] liveness heartbeat delayed: no number here')).toBeNull();
   });
 });

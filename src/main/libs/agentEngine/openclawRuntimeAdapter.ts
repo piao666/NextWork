@@ -9313,6 +9313,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const state = activeTurns > 0 || im.activeSessions > 0 || pendingTurnStartups > 0
       ? ConfigWorkloadState.Busy
       : !connected ? ConfigWorkloadState.Unknown : im.state;
+    // 网关自报卡顿的时效（见 openclawConfigObservation.HardCapWorkloadSnapshot
+    // .gatewayStruggleAgeMs）。引擎管理器没这个方法（旧实现 / 测试 stub）时给
+    // null = 未知 → 判定退回 2026-11-30 版语义，不会因为取不到而多顺延。
+    let gatewayStruggleAgeMs: number | null = null;
+    try {
+      if (typeof this.engineManager?.getGatewayStruggleAgeMs === 'function') {
+        gatewayStruggleAgeMs = this.engineManager.getGatewayStruggleAgeMs();
+      }
+    } catch {
+      // 诊断取值失败不影响快照其余字段。
+    }
     return {
       state,
       activeTurns,
@@ -9323,6 +9334,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       pendingTurnStartups,
       connectionGeneration: this.gatewayClientGeneration,
       tickAgeMs: this.lastTickTimestamp > 0 ? Math.max(0, Date.now() - this.lastTickTimestamp) : null,
+      gatewayStruggleAgeMs,
     };
   }
 

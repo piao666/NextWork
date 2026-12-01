@@ -2740,6 +2740,38 @@ test('config restart workload snapshot counts recently-active turns as progressi
   expect(snapshot.state).toBe('busy');
 });
 
+test('config restart workload snapshot carries the gateway struggle age (2026-12-01 hard-cap waiver input)', () => {
+  // gatewayStruggleAgeMs 是 shouldDeferHardCapForHealthyTurns「网关自报卡顿」豁免的
+  // 输入（诊断包 056f25d7：歌词技能轮 150s 无产出被判杀，而网关 40s 前刚自报
+  // 心跳迟到 35.7s）。它是 main.ts 两个判定点传参的上游——断在这里，豁免就
+  // 会悄悄退化回旧语义，所以钉住三条路径：
+  //   1) 引擎管理器没有这个方法（旧实现 / 测试 stub）→ null（未知，不是 0）；
+  //   2) 有方法、网关从未自报过 → null；
+  //   3) 有方法、网关 40s 前自报过 → 原样带出 40000。
+  // 不能给 0：0 会被判定当成「刚刚自报卡顿」而多顺延。
+  // 构造函数签名：(store, engineManager, options, …)——引擎管理器是第 2 个参数。
+  const makeAdapter = (engineManager: unknown): OpenClawRuntimeAdapter =>
+    new OpenClawRuntimeAdapter({} as never, engineManager as never);
+
+  const legacy = new OpenClawRuntimeAdapter({} as never, {} as never);
+  expect(legacy.getConfigRestartWorkloadSnapshot().gatewayStruggleAgeMs).toBeNull();
+
+  const neverReported = makeAdapter({ getGatewayStruggleAgeMs: () => null });
+  expect(neverReported.getConfigRestartWorkloadSnapshot().gatewayStruggleAgeMs).toBeNull();
+
+  const reported = makeAdapter({ getGatewayStruggleAgeMs: () => 40_000 });
+  expect(reported.getConfigRestartWorkloadSnapshot().gatewayStruggleAgeMs).toBe(40_000);
+
+  // 取值抛错不能连累快照的其余字段（判定还靠 activeTurns 等做主路径）。
+  const throwing = makeAdapter({
+    getGatewayStruggleAgeMs: () => { throw new Error('boom'); },
+  });
+  const snapshot = throwing.getConfigRestartWorkloadSnapshot();
+  expect(snapshot.gatewayStruggleAgeMs).toBeNull();
+  expect(snapshot.activeTurns).toBe(0);
+  expect(snapshot.tickAgeMs).not.toBeUndefined();
+});
+
 test('patchSession uses the persisted IM channel session key after runtime cache is empty', async () => {
   const { adapter, requests } = createPatchAdapter({
     isChannelSession: true,

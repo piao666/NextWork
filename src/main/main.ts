@@ -4241,6 +4241,7 @@ const deferHardCapRestartIfStillHealthy = (reason: string): boolean => {
     imActiveSessions: snapshot.im.activeSessions,
     cronBusy,
     gatewayTickAgeMs: snapshot.tickAgeMs,
+    gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
   });
   if (!defer) return false;
 
@@ -4395,6 +4396,7 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       imActiveSessions: snapshot.im.activeSessions,
       cronBusy,
       gatewayTickAgeMs: snapshot.tickAgeMs,
+      gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
     })
   ) {
     deferredHardCapHealthyDeferralRounds += 1;

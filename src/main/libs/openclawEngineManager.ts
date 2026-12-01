@@ -48,7 +48,11 @@ import {
   spawnOpenClawGatewayProcess,
   stopOpenClawGatewayProcess,
 } from './openclawGatewayProcess';
-import { describeOpenClawGatewayStall, parseOpenClawGatewayStall } from './openclawGatewayStall';
+import {
+  describeOpenClawGatewayStall,
+  parseOpenClawGatewayStall,
+  parseOpenClawGatewayStruggle,
+} from './openclawGatewayStall';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healBrokenThirdPartyExtensionDirs, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
@@ -604,6 +608,12 @@ export class OpenClawEngineManager extends EventEmitter {
   // 进程跟踪，进程退出/更换自动失效）。waitForGatewayReady 用它区分「慢但在
   // 推进」与「静默卡死」——前者不该被 300s 一刀切误杀（见常量区注释）。
   private readonly gatewayLastOutputAt = new WeakMap<GatewayProcess, number>();
+  // 2026-12-01：网关最近一次**自报卡顿**的时间戳（liveness warning 满载 /
+  // heartbeat delayed 超阈值，见 openclawGatewayStall.parseOpenClawGatewayStruggle）。
+  // 与 gatewayLastOutputAt 不同：那个是「网关还有输出」，这个是「网关自己承认
+  // 此刻转不动」。供硬上限顺延判定把轮的静默归因给网关（见
+  // openclawConfigObservation.shouldDeferHardCapForHealthyTurns）。
+  private gatewayLastStruggleAt: number | null = null;
 
   constructor() {
     super();
@@ -819,6 +829,16 @@ export class OpenClawEngineManager extends EventEmitter {
       return null;
     }
     return 'pid' in child && typeof child.pid === 'number' ? child.pid : null;
+  }
+
+  /**
+   * 距网关上一次自报卡顿过了多久（毫秒）；本次网关进程从未自报过则返回 null。
+   * 消费方：硬上限顺延判定（见 shouldDeferHardCapForHealthyTurns 的
+   * gatewayStruggleAgeMs）。只读，不改变引擎管理器自身任何行为。
+   */
+  getGatewayStruggleAgeMs(): number | null {
+    if (this.gatewayLastStruggleAt === null) return null;
+    return Math.max(0, Date.now() - this.gatewayLastStruggleAt);
   }
 
   /**
@@ -1329,6 +1349,8 @@ export class OpenClawEngineManager extends EventEmitter {
     // Every boot re-evaluates its own non-blocking startup warnings: a
     // migration that failed once must stop reporting as soon as it succeeds.
     this.gatewayStartupWarning = null;
+    // 换了网关进程：上一个进程的卡顿记录不带到新进程上。
+    this.gatewayLastStruggleAt = null;
     const t0 = Date.now();
     const elapsed = () => `${Date.now() - t0}ms`;
 
@@ -2952,11 +2974,24 @@ export class OpenClawEngineManager extends EventEmitter {
       }
     };
 
+    // 2026-12-01：网关自报卡顿（满载 / 心跳迟到超阈值）只记一个时间戳，不打
+    // 新日志（满载形态上面已经有 [OpenClawStall]；心跳迟到引擎自己已逐条打出）。
+    // stdout / stderr 两个通道都要过：引擎的 liveness 类输出在两条通道间不固定。
+    const recordGatewayStruggle = (text: string) => {
+      for (const line of text.split(/\r?\n/)) {
+        if (parseOpenClawGatewayStruggle(line)) {
+          this.gatewayLastStruggleAt = Date.now();
+          break;
+        }
+      }
+    };
+
     child.stdout?.on('data', (chunk) => {
       appendLog(chunk, 'stdout');
       const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       logStartupMilestone(text);
       reportGatewayStalls(text);
+      recordGatewayStruggle(text);
       console.log(`[OpenClaw stdout] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
     });
     child.stderr?.on('data', (chunk) => {
@@ -2966,6 +3001,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.recordGatewayFatalFailure(child, recentOutput);
       this.recordChildProcessSpawnBlocked(text);
       logStartupMilestone(text);
+      recordGatewayStruggle(text);
       OpenClawEngineManager.logGatewayStderr(text);
     });
   }
