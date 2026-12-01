@@ -24,9 +24,9 @@ import {
   AuthorLine,
   KindBadge,
   PROPOSAL_ACTION_BUTTON_CLASS,
-  ProposalStatusIndicator,
   proposalActionBlockedClass,
   type ProposalActionBlockedReason,
+  ProposalStatusIndicator,
 } from './ProposalChrome';
 import { BOARD_CARD_COLUMN_CLASS, displayProposalDescription, displayProposalHeading, displayProposalSkillName } from './proposalView';
 import { WorkshopScanningStage } from './WorkshopScanningStage';
@@ -50,11 +50,15 @@ interface ProposalBoardProps {
   detailLoading?: boolean;
   /** 顶栏「自主进化」开关是否开着。没开时的空态是设计稿 26 的缺省引导，版式完全不同。 */
   autonomousEnabled: boolean;
+  /** 顶栏「自主进化」开关的值还没读到（设置与列表同一次才回来）。此时空态按
+      「扫描中」显示，而不是引导版式 —— 理由见空态分支处那段注释（2026-12-01）。 */
+  settingsUnknown?: boolean;
   /** 空态里「开启」按钮的回调（设计稿 26）。**走的是顶栏开关同一个 handler**，
       点它跟拨顶栏那个开关完全等价 —— 所以空态这个按钮是**真 CTA 不是说明**。 */
   onEnableAutonomous?: () => void;
-  /** 首次列表还在拉（引擎冷启动可达 20~40s）。此时空态不说「还没有提案」——
-      那是拉完之后的结论，加载中说它就是误导。文案换成「正在加载」。 */
+  /** 【已停用，2026-12-01】列表首拉不再有独立的加载态（`settingsUnknown` 期间按扫描中显示）。
+      prop 先留着不删：调用点传了它，删 prop 要同步改三处调用，且看板 tab 的 `ProposalList`
+      仍在用同名 prop。工坊这边读都不读。 */
   listLoading?: boolean;
   /**
    * 当前这条提案的修订 run 正在执行（2026-10-29）。锁的范围与 `busy` 一致：
@@ -126,8 +130,9 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   engineStarting,
   detailLoading,
   autonomousEnabled,
+  settingsUnknown,
   onEnableAutonomous,
-  listLoading,
+  listLoading: _listLoading,
   revisionRunning,
   onUse,
   onAdjust,
@@ -160,33 +165,23 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
     });
   }, [safeIndex, total]);
 
+  /**
+   * 列表 / 设置还在拉、且没有任何提案时，主区显示什么。
+   *
+   * 【2026-12-01 用户口径】**只有两种状态：未开启的引导版式、扫描中。**
+   * 原话：「我们只有开启扫描，扫描中的情况没有这种状态」—— 原来那套
+   * 「转圈 + 正在加载提案… / 稍候」的加载态整个删掉。
+   *
+   * ⚠️ 但**不能直接删分支了事**：`settings`（自主进化开没开）与列表是同一时刻才回来的，
+   * 拉回来之前 `autonomousEnabled` 恒为 false。少了这道闸，已开启的用户每次进工坊都会
+   * 先闪一帧「开启自主进化」引导版式、再跳成扫描舞台（引擎冷启动时能闪一两秒）。
+   * 所以口径是：**还没读到开关值之前，按「扫描中」显示** —— 不替用户下「没开」的结论，
+   * 也正好就是「扫描中」这一种状态本身。
+   * 关着开关的用户：`settings` 一回来（引擎热时 ~50ms）就落到引导版式。
+   */
   if (!current) {
-    // 首次加载中：版式照常（插画 + 标题 + 副文案），只换文案——
-    // 「去开自主进化」是**拉完之后**才成立的结论。
-    if (listLoading) {
-      return (
-        <div className="flex h-full flex-col items-center justify-center px-8 text-center">
-          <div className="flex h-[187px] w-[280px] items-center justify-center max-[960px]:h-[131px] max-[960px]:w-[196px]">
-            <span className="h-8 w-8 animate-spin rounded-full border-2 border-muted border-t-transparent" />
-          </div>
-          {/* ⚠️ 2026-10-26：**空态共用同一套排版骨架**（插画 → `mt-6` / 22px / 500 / 32px 标题
-              → `mt-2` / 14px / 400 / 24px 副文案）。用户原话：「这个界面的样式也要同步，
-              不然我切换的时候，感觉位置上下偏移了」—— 字号行高不一致时，`justify-center`
-              的居中基准跟着变，切换就是一次上下跳。**改其中一套的 mt/字号/行高，回头必须同步另一套。**
-              （2026-10-29 起只剩两套：这里的「正在加载」、未开启的引导版式。
-                原先第三套「还没有任何提案 / 待处理的提案都看完了」已删，见下方分支里的注释。） */}
-          <div className="mt-6 text-[22px] font-medium leading-8 text-foreground max-[960px]:text-lg">正在加载提案…</div>
-          <div className="mt-2 w-[min(100%,max(420px,41.18%))] text-[14px] leading-6 text-[#585858]">
-            稍候
-          </div>
-          {/* ⚠️ 2026-10-26 **透明占位**（两套空态都补了这一个）：未开启那套底下有「开启」按钮
-              （36px 高 + 上面 24px 间距 = 60），这一套没有，`justify-center` 的基准就差 30px，
-              开关一开一关整块会上下跳。补一个**尺寸完全对齐按钮那一组**的空标签顶掉这个差。
-              ⚠️ 改按钮的 `mt-*` 或高度时，**这里必须一起改**，否则又对不上了。
-              宽度只为跟按钮同宽好看，纵向不起作用。 */}
-          <div className="mt-6 h-9 w-[92px] shrink-0 invisible" aria-hidden="true" />
-        </div>
-      );
+    if (settingsUnknown) {
+      return <WorkshopScanningStage />;
     }
     // ⚠️ 2026-10-26 `-translate-y-[60px]`：**空态整块不在容器的正中，而是往上抬 60px**。
     // 用户原话：「这块并不是上下去居中的，整体向上偏移 60px」「直接按照我给你的 class，向上 60px」。

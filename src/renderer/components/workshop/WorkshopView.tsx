@@ -567,8 +567,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const handleScrollCapture = useAutoHideScrollbar();
   // 引擎拉回来的提案列表。
   const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
-  const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  /**
+   * 【2026-12-01】上一次 list 是因为「引擎没就绪」被打回的。
+   *
+   * 这不是终态错误：引擎每次冷启动 / 配置同步硬重启都有一段不可用窗口
+   * （本机实测冷启动到稳定 running 长达 4 分钟），期间进的工坊必然撞上。
+   * 旧写法把它直接写成 `listError`（红字 + 手动重试），且**之后不会自动重试** ——
+   * 引擎起来了界面也不动，只能切走再切回。
+   * 现在：引擎未就绪时**不亮错误**，只记这个标记；引擎回到 running 那一刻
+   * （下面的 engine status 订阅）自动重拉一次。真失败才走 `listError`。
+   */
+  const [listBlockedByEngine, setListBlockedByEngine] = useState(false);
 
   const [details, setDetails] = useState<Record<string, SkillProposalInspectResult>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
@@ -727,7 +737,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     options?: { allowEmpty?: boolean },
   ): Promise<SkillProposalManifestEntry[]> => {
     const allowEmpty = options?.allowEmpty === true;
-    setListLoading(true);
     setListError(null);
     // 缓存命中：先瞬开（零等待），再后台校准——数据回来了有 diff 才 setState，
     // 没变化就什么都不做（不闪不跳）。引擎热着时 list 只要 ~50ms，这次校准
@@ -735,7 +744,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     const cached = workshopListCache.get();
     if (cached) {
       setProposals(cached);
-      setListLoading(false);
       setListError(null);
     }
     try {
@@ -745,11 +753,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       if (!response?.success) {
         // 校准失败且**没有缓存可显示**时才亮错误；有缓存时保持现状（上次的数据
         // 好过一条报错，失败只 console 留痕）——用户下次重进自然重试。
-        if (!cached) {
+        if (response?.engineNotReady) {
+          // 引擎没就绪 = 暂时性，不算失败：不亮红字，等引擎 running 自动重拉（见 state 声明处）。
+          setListBlockedByEngine(true);
+        } else if (!cached) {
           setListError(
-            response?.engineNotReady
-              ? ENGINE_NOT_READY_MESSAGE
-              : translateEngineErrorMessage(response?.error, response?.code) || '加载提案失败',
+            translateEngineErrorMessage(response?.error, response?.code) || '加载提案失败',
           );
         } else {
           console.warn('[WorkshopView] list refresh failed (showing cached proposals):', response?.error);
@@ -764,6 +773,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         if (!cached) setListError('加载提案失败');
         return cached ?? [];
       }
+      // 引擎给了合法响应 = 已经可用，撤掉「等引擎就绪重拉」的标记，免得下次引擎重启白拉一次。
+      setListBlockedByEngine(false);
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
       // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进工坊——展示层隐藏名单与
       // 技能中心/技能弹层同一套（isHiddenCSkill），存量提案（引擎侧不知道客户端
@@ -788,8 +799,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         console.warn('[WorkshopView] list refresh threw (showing cached proposals):', error);
       }
       return cached ?? [];
-    } finally {
-      setListLoading(false);
     }
   }, []);
 
@@ -1002,10 +1011,27 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [engineStarting, setEngineStarting] = useState(
     () => coworkService.getOpenClawEngineStatusSnapshot()?.phase !== OpenClawEnginePhase.Running,
   );
+  /**
+   * 引擎回到 running 时要不要补拉一次列表（2026-12-01）。
+   *
+   * 触发源 = `loadList` 因 `engineNotReady` 被打回（见 `listBlockedByEngine` 那段注释）。
+   * 用 ref 而不是把 `loadList` / state 放进下面订阅的 deps：订阅只在挂载时建一次，
+   * 否则每次渲染都要退订重订。ref 每次渲染同步一次，与 `detailsRef` 同一手法。
+   */
+  const listBlockedByEngineRef = useRef(listBlockedByEngine);
+  listBlockedByEngineRef.current = listBlockedByEngine;
   useEffect(
     () => coworkService.onOpenClawEngineStatus((status) => {
-      setEngineStarting(status?.phase !== OpenClawEnginePhase.Running);
+      const running = status?.phase === OpenClawEnginePhase.Running;
+      setEngineStarting(!running);
+      if (running && listBlockedByEngineRef.current) {
+        setListBlockedByEngine(false);
+        window.console.info('[WorkshopView] engine running, retrying blocked proposal list');
+        void loadList();
+      }
     }),
+    // loadList 是 useCallback 稳定引用；放进 deps 会让订阅每次渲染重建，语义上也不需要。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -2893,52 +2919,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   重试
                 </button>
               </div>
-            ) : listLoading && proposals.length === 0 ? (
-              // 首次加载**不整块换成 spinner**（2026-10-25 用户：「结果界面都看不到，不合理」）：
-              // 引擎冷启动要 20~40s，skills.proposals.list 又是 ready 后的首件大事，
-              // 界面不陪它干等 —— 版式（顶栏 / tab / 空态插画）全部照常渲染，
-              // 子组件拿 listLoading 把空态文案换成「正在加载」，数据到了自然顶掉。
-              // 旧的整块「正在加载提案…」分支已删。
-              activeTab === 'pending' ? (
-                <ProposalBoard
-                  proposals={pendingProposals}
-                  currentIndex={boardIndex}
-                  onIndexChange={setBoardIndex}
-                  detail={activeDetail}
-                detailLoading={detailLoadingId === activeProposalId}
-                  busy={busy}
-                engineStarting={engineStarting}
-                  revisionRunning={isRevisionRunning(boardCurrent?.id)}
-                  onAdjustBlocked={handleAdjustBlocked}
-                  onActionBlocked={handleActionBlocked}
-                  autonomousEnabled={autonomousOn}
-                  onEnableAutonomous={handleToggleAutonomous}
-                  listLoading
-                  onUse={(entry) => void handleApply(entry, true)}
-                  onAdjust={setAdjustTarget}
-                  onSkip={(entry) => void handleSkip(entry, true)}
-                />
-              ) : (
-                <ProposalList
-                  proposals={proposals}
-                  selectedId={selectedId}
-                  onSelect={setSelectedId}
-                  detail={activeDetail}
-                detailLoading={detailLoadingId === activeProposalId}
-                  detailError={detailError}
-                  busy={busy}
-                engineStarting={engineStarting}
-                  revisionRunning={isRevisionRunning(activeProposalId)}
-                  onAdjustBlocked={handleAdjustBlocked}
-                  onActionBlocked={handleActionBlocked}
-                  listLoading
-                  onApply={(entry) => void handleApply(entry)}
-                  onAdjust={setAdjustTarget}
-                  onReject={(entry) => void handleReject(entry)}
-                onRollback={handleRollback}
-                />
-              )
             ) : activeTab === 'pending' ? (
+              // 【2026-12-01】原先这里还有一条 `listLoading && proposals.length === 0` 的分支，
+              // 给 ProposalBoard 传 `listLoading` 显示「正在加载提案… / 稍候」—— 按用户口径
+              // 「只有开启扫描、扫描中两种状态」已删。设置还没读到的这段时间主区按扫描舞台
+              // 显示（`settingsUnknown`），渲染与常规分支完全一致，所以不再单列分支。
               <ProposalBoard
                 proposals={pendingProposals}
                 currentIndex={boardIndex}
@@ -2951,6 +2936,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 onAdjustBlocked={handleAdjustBlocked}
                 onActionBlocked={handleActionBlocked}
                 autonomousEnabled={autonomousOn}
+                settingsUnknown={settings === null}
                 onEnableAutonomous={handleToggleAutonomous}
                 onUse={(entry) => void handleApply(entry, true)}
                 onAdjust={setAdjustTarget}
