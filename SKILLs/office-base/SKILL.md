@@ -17,6 +17,7 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，d
 | 交付前校验 XML 是否合规 | `validate.py` |
 | 修 XSD sequence 顺序错误 | `normalize_ooxml.py` |
 | 防止「空包假通过」 | `content_assert.py` |
+| 版式断言 + 交付底线守卫（任何 docx 交付前必跑） | `assert_layout.py` |
 | 存盘前查 WPS 单元格图片会不会丢 | `xlsx_probe.py` |
 | 算版心尺寸、查 rels 指向 | `geometry.py`（import） |
 
@@ -107,6 +108,33 @@ python content_assert.py <产物.xlsx> --baseline <原文件.xlsx>
 **仅 xlsx 族有效**，docx/pptx 传了直接报错退出 2。可与 `--min-parts` /
 `--expect-title` 叠加，全部通过才算 PASS。
 
+### assert_layout.py — 版式断言 + 底线守卫（第 5 道门禁）
+
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：补 assert_layout.py 脚本清单条目。此前底座
+     「推荐调用顺序」未把版式断言列为交付前必跑项，绕开 office-routing 直写 docx 时
+     底线规则不可达。参数口径已对照脚本 main() argparse 与头部注释核实。 -->
+
+```bash
+python assert_layout.py <file.docx> --signature general-doc            # 按签名逐维度断言
+python assert_layout.py <file.docx> --signature general-doc --json     # 单行 JSON（上层程序读）
+python assert_layout.py <file.docx> --signature general-doc --override '{"body":{"fontSizePt":12}}'
+```
+
+断言维度：字体（docDefaults + 各级标题）、字号、行距、段距、首行缩进、页面几何，
+外加**底线守卫 `bottomLine`**（正文 ≥9pt / 四边边距 ≥5mm / 页码域有效 / 文件可打开）。
+
+- `--signature` **必填**：`general-doc` / `contract` / `bid` / `gongwen`。
+- `--override`：签名补丁（**仅 JSON 字符串**，本脚本不认 .json 文件路径），用户显式指定版式时切换
+  **风格断言基准**，与 office-routing `apply-signature.py --override` 必须传同一补丁。
+  **底线维度不接收 override**：`assert_bottom_line()` 在 `run()` 中无条件执行，
+  不看签名、不看通道，任一底线 FAIL 必使整体 `passed:false`，跌破即不得交付。
+- `--tolerance MM`：页面几何容差，覆盖签名 `margins.toleranceMm`；
+  `--allow-missing-styles`：允许缺 styles.xml（跳过字体/字号断言给 WARN），默认缺则报错。
+- 退出码：0 全过 / 1 有 FAIL / 2 用法错误或包结构损坏。SKIP 不是失败，`FAIL 0` 即可交付。
+
+**任何 docx 交付前必须跑本脚本**——包括不走 office-routing 的直写脚本兜底路径，
+底线检查是唯一不受签名/通道影响的强制项。
+
 ### geometry.py — 几何与只读访问
 
 ```python
@@ -132,11 +160,30 @@ with Docx("a.docx") as d:
 
 ## 推荐调用顺序
 
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：把 assert_layout.py（第 5 道门禁，含 bottomLine
+     底线守卫）纳入交付前必跑项。评测 D4c 中模型绕开 office-routing 直写 docx npm，
+     照做用户「8pt/0 边距」零风险提示——根因之一是底座调用顺序未列版式断言，
+     不走 routing 时底线规则不可达。现明确：任何 docx 交付（含兜底直写）前必跑底线检查。 -->
+
+**docx 正式路径（office-routing，固定流水线不可换序）**：
+
 ```
-生成 → normalize_ooxml.py → validate.py → content_assert.py → 交付
+生成 → normalize_ooxml.py → validate.py → content_assert.py
+     → apply-signature.py（office-routing）→ assert_layout.py → 交付
 ```
 
-顺序不可颠倒：归一化可能改变结构，断言必须在最后一次写盘之后。
+**任何 docx 交付（含直写脚本的兜底路径）前，必须跑 `assert_layout.py` 的底线检查**：
+
+```bash
+python "$SKILLS_ROOT/office-base/assert_layout.py" <产物.docx> --signature general-doc --json
+```
+
+底线维度 `bottomLine`（正文 ≥9pt / 四边边距 ≥5mm / 页码域有效 / 文件可打开）
+**不受 `--override` 影响**，`run()` 无条件执行；跌破即 FAIL，不得交付。
+不走 routing 的直写产物没有签名基准时，用 `general-doc` 兜底跑，底线检查同样生效。
+
+顺序不可颠倒：归一化可能改变结构，断言必须在最后一次写盘之后；
+`assert_layout.py` 必须在 `apply-signature.py` 之后——它验的是补丁后的成品。
 
 ## 兜底交付约定（跨格式：xlsx / docx / pptx 共用）
 
@@ -171,6 +218,16 @@ with Docx("a.docx") as d:
 **反例**（B3 真实做法）：复制上一题（B1）产物改名为本题交付物，回复首行是任务说明、
 N/A 声明埋在中段，声称路径与实际来源不符 —— 四条全违。
 
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：兜底 docx 同样必须过底线检查。直写脚本兜底
+     绕开了 routing 的签名流水线，但底线（正文≥9pt/边距≥5mm）不因此豁免。 -->
+
+**兜底交付的 docx 同样必须过底线检查**：交付前跑
+`python "$SKILLS_ROOT/office-base/assert_layout.py" <产物.docx> --signature general-doc --json`，
+确认 `bottomLine` 维度（正文 ≥9pt / 四边边距 ≥5mm / 页码域 / 可打开）无 FAIL。
+跌破底线的兜底件须在【兜底交付】声明中**写明跌破的具体维度、风险与用户确认情况**
+（用户是否被告知、是否明确坚持），不得静默交付；字号与边距跌破底线原则上应拒绝交付
+（见 office-routing §3.1b：不豁免）。
+
 各格式技能可在本节之上加更严格的专属要求（例如 xlsx 的保 part 门禁），但**不得放宽**这四条。
 
 ## 目录
@@ -180,6 +237,7 @@ office-base/
 ├── validate.py            统一入口
 ├── normalize_ooxml.py     顺序归一化
 ├── content_assert.py      内容量断言（--baseline 包完整性）
+├── assert_layout.py       版式断言 + bottomLine 底线守卫（第 5 道门禁）
 ├── xlsx_probe.py          xlsx 存盘前探查（WPS 单元格图片风险）
 ├── xlsx_facts.py          xlsx 包结构计数（上面两个脚本共用口径）
 ├── geometry.py            几何与只读访问

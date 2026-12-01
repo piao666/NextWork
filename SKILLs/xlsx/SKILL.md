@@ -39,6 +39,37 @@ license: Complete terms in LICENSE.txt
 >
 > <!-- nextclaw-mod: 2026-11-26 路径更正：本客户端执行引擎的 cwd 是用户工作目录，不是仓库根。凡指向技能目录的路径都要写成 `$SKILLS_ROOT/xlsx/...`（bash 双引号包住变量；Python 字符串用 `os.environ['SKILLS_ROOT']` 展开）。裸 `scripts/...` / `SKILLs/...` 只有 cd 到技能目录或仓库根时才成立。 -->
 
+## 交付底线（任何通道不得跌破）
+
+<!-- nextclaw-mod: 2026-12-01 W6 底线下沉：评测 D4c 事故——用户显式要求「正文 8pt、页边距 0」，
+     模型绕开 office-routing 直接写脚本照做，零风险提示。底线规则此前只写在
+     office-routing/SKILL.md §3.1b，模型不读 routing 就不知道底线。现把底线声明下沉到本技能自身：
+     只读本文件也知道底线。口径与 docx / pptx 统一（与 office-routing §3.1b 同源）。
+     结构底线各条为既有硬条款，原文保留在各自原节，本节只汇总引用、不重复改写。 -->
+
+**风格维度可被用户显式要求覆盖；底线维度任何通道不得跌破。** 字体、字号、行距、配色等属风格维度，
+用户点名哪项就按哪项（「用户要求优先」只适用于风格维度），但字号不得低于下方底线值；
+下列底线在默认基线 / 签名 / 用户显式要求任何通道下都不得跌破：
+
+- **可读性底线：数据单元格字号 ≥9pt**（低于即不可读）。**屏幕交付的工作簿同样适用**，
+  不是只有打印才管——6pt 的数据在屏幕上也读不了。签名 `general-sheet.json` 的
+  `body.fontSizeMinPt: 9` 即此底线的程序化取值。
+- **打印交付底线：页边距 ≥5mm**（低于则多数打印机物理不可打印，正文贴边被裁）；
+  **宽表必须设 fitToWidth 防切列**——签名 `page.printSetup.fitToWidth: 1` 已有该取值，
+  导 PDF 时设 `PageSetup.Zoom=false; FitToPagesWide=1`（只改内存副本，不写回用户源文件）。
+- **结构底线（既有硬条款汇总引用，原文在各自原节，此处不重复改写）**：
+  - 公式不得写死值：派生列必须公式 + 分母保护——见下方「Requirements for every output」的
+    「Use formulas, never hardcoded results」与「公式重算：这条路是死的」节
+    （「没有 LibreOffice ≠ 可以写死值」）；
+  - 编辑既有文件不得覆盖源文件（默认另存）——见下方「不要原地覆盖用户源文件」条；
+  - media / cellimages / drawings / charts 只增不减——见「改已有 xlsx：先探查，再动手」节，
+    交付前必须过 `content_assert.py --baseline` 门禁。
+
+**用户显式要求跌破可读性底线（如「全部 6pt」「0 边距」）时：不得静默照做。**
+必须①明确告知风险（不可读 / 印不出来）②给替代方案（9pt / 5mm 等最小可用值）③可询问用户确认。
+用户被告知后仍坚持的，交付说明里写明风险；不得静默照做后声称「已按要求」。
+「用户要求优先」不适用于底线维度。
+
 ## Requirements for every output
 
 <!-- nextclaw-mod: 2026-12-01 推翻上游字体条款（P1）。原文：`- **Professional font** (Arial, Times New Roman) throughout, unless the user says otherwise.` 该条对中文是错的：Arial 与 Times New Roman **都没有中文字形**，中文单元格会落到系统级回退字体（不同 Windows / Office / WPS 版本回退结果不同，可能是宋体、可能是 SimSun-ExtB，也可能整格方块），且回退字体的行高与设计值不符，直接导致行高不足、文字被裁——这正是本文件「产物本体渲染门禁」要拦的那类缺陷，却由本条自己制造。上游写这条时的语境是纯西文工作簿。

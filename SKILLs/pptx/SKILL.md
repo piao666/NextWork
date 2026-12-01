@@ -122,6 +122,26 @@ up 0F766E  down B94A55  warn D97706
 
 模板覆盖不到的版式（自由排版的信息图、整页大图、时间轴、Sankey 等）才回到下面的 `pptxgenjs` 手写路径，并且**仍然**按 [structured decks](#structured-decks) 组织、**仍然**要跑 `qa_deck.py`。
 
+## Delivery bottom lines (no generation path may go below these)
+
+<!-- nextclaw-mod: 2026-12-01 W6 底线下沉：评测 D4c 事故——用户显式要求「正文 8pt、页边距 0」，
+     模型绕开 office-routing 直接写脚本照做，零风险提示。底线规则此前只写在
+     office-routing/SKILL.md §3.1b，模型不读 routing 就不知道底线。现把底线声明下沉到本技能自身：
+     只读本文件也知道底线，且适用于任何生成方式（build_template.js / pptxgenjs 手写 / XML 编辑）。
+     口径与 docx / xlsx 统一（与 office-routing §3.1b 同源）：正文要点字号 ≥9pt 是硬底线；
+     用户显式要求跌破底线（如「正文 6pt」）时不得静默照做，必须告知风险 + 给替代方案 + 可询问确认，
+     用户坚持时交付说明写明风险。既有硬条款原文保留在各自原节，
+     本节只汇总引用、不重复改写。正文用英文与本节以外正文一致。 -->
+
+**Style dimensions may be overridden by an explicit user request; bottom-line dimensions may never be breached through any channel.** Font family, color scheme, alignment, and similar choices are style dimensions — honor whichever the user names ("user request wins" applies to style dimensions only). The bottom lines below hold under the default baseline, any signature, and any explicit user request:
+
+- **Body/bullet text ≥ 9pt.** Below 9pt text is unreadable in projection and in print. This is a hard floor, not a recommendation: this skill's recommended body size of 14–16pt and the 24pt body ceiling (Typography table / qa_deck G6–G7) are unchanged — 9pt is the absolute floor beneath them. Applies to screen-viewed decks as well, not only projected/printed ones.
+- **Text must not overflow its text box, must not overlap other text, and must not run off the canvas.** Enforced by `qa_deck.py` G1 (off-canvas), G2 (shape overlap), G3 (vertical overflow) — plus G4/G5 for horizontal overflow and text-on-text. **Run `scripts/qa_deck.py` before delivery** (see [QA](#qa-required)); an error exit means do not ship.
+- **Text-box geometry must not degenerate.** A box with `cx=0` / `cy=0` is a defect, not a "hidden" box: PowerPoint stretches it open and piles the text up (the D6b r3 incident shape). Never write zero-extent text boxes; fix the generator instead.
+- **Chart data must be real — never fabricated.** Every chart's numbers must come from the user's data or a cited source; do not invent figures to fill a chart. The existing chart-integrity gate stays as written in the QA section (`qa_deck.py` C1: `c:numCache` 与内嵌 workbook 源数据逐点核对) — it catches "the chart looks right but the data is wrong"; this clause only aggregates and extends that rule to data provenance, the original text is untouched in its own section.
+
+**When the user explicitly asks to go below a bottom line (e.g. "body text at 6pt"): do not silently comply.** You must (1) state the risk (unreadable in projection/print), (2) offer an alternative (9pt, the minimum usable value), and (3) you may ask the user to confirm. If the user still insists after being told, note the risk explicitly in the delivery notes — never silently comply and then claim "done as requested". Font size and geometry floors are not waivable; producing an unreadable deck is itself a delivery failure.
+
 ## Creating with pptxgenjs — gotchas
 
 <!-- nextclaw-mod: 2026-11-30 校正过期结论。上游称 preinstalled 是上游沙箱的假设；本节此前写「本机 node_modules 尚未安装它（require 会 MODULE_NOT_FOUND）」，该结论**已过期**：实测 SKILLs/pptx/node_modules 下已装 pptxgenjs 4.0.1，`require('pptxgenjs')` 返回 function，可正常 `new` 并 `writeFile`。根目录 node_modules 下也有一份。 -->

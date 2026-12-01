@@ -12,6 +12,33 @@ license: Complete terms in LICENSE.txt
      三道门禁（normalize/validate/content_assert）零执行。产物那次侥幸对是因为模型手抄了 signature
      参数，不是机制保证；同一环境上一轮就漂成 US Letter。故生成族必须先转 office-routing。 -->
 
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：底线条款下沉。评测 D4c 实证：模型只读本文件、
+     未读 office-routing，§3.1b 的「底线永不覆盖」物理不可达，于是照做 8pt/0 边距且零风险
+     提示。底线必须在本文件内自包含，任何通道（含 throwaway 直写）都够得着。
+     口径与 office-routing/SKILL.md §3.1b 及 office-base/assert_layout.py 的
+     assert_bottom_line 同源。 -->
+
+## 交付底线（任何通道、任何生成方式都不得跌破）
+
+**本节自包含，不依赖先读 office-routing。** 以下三条是交付底线，正式路径、throwaway
+直写路径、编辑路径产出的文件一律适用：
+
+- 正文字号 **≥9pt**（低于即不可读，打印与投影都看不清）；
+- 页边距四边 **≥5mm**（低于则多数打印机物理不可打印，正文贴边被裁）；
+- **文件可打开**（zip 有效、关键 part 齐全）。
+
+**用户显式要求跌破底线时（如「8pt」「0 边距」）：不得静默照做。** 必须①明确告知风险
+②给替代方案（最小可用 9pt / 5mm）③可询问用户确认；用户坚持时仍应在交付说明中写明风险，
+不得照做后只说「已按要求」。**「用户要求优先」只适用于风格维度（字体族 / 行距 / 段距 /
+缩进 / 配色等），不适用于底线维度。**
+
+页码：用户明确不要页码可豁免（整个去掉 footer，内部短文档合法；不要留一个没有 PAGE 域
+的空页脚）；**字号与边距不豁免**——照做出不可读 / 印不出来的件本身就是交付失败。
+
+**即使走 `docx` npm 直写路径（throwaway），交付前也必须自查这三条**；正式路径由
+`office-base/assert_layout.py` 的 `assert_bottom_line` 强制断言（不受 `--override`
+影响，任一底线 FAIL 整体 `passed:false`）。完整口径见 `office-routing/SKILL.md` §3.1b。
+
 ## 先判族：生成族一律先走 `office-routing`（L2）
 
 **要从零产出一份正式 Word（合同 / 协议 / 公文 / 红头文件 / 标书 / 报告 / 方案 / 制度 / 纪要），
@@ -25,14 +52,33 @@ license: Complete terms in LICENSE.txt
 
 **本技能负责的是**：编辑族（改既有 docx）、阅读族（读内容）、以及 L2 明确指回来的底层能力调用。
 
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：判族逃逸硬口径。评测 D4c 实证：模型把「用户给了
+     显式版式参数」误当成「无版式要求 / 非正式」，援引下表 throwaway 行绕开 office-routing，
+     直写 docx npm 照做 8pt/0 边距。显式参数是 override 通道的输入，绝不是绕开理由。 -->
+
+**用户提出任何显式版式参数（字号 / 字体 / 行距 / 边距 / 页码等）时，一律先走
+`office-routing` 的 override 通道**——显式要求是「部分覆盖签名基线」的输入
+（`--override` 只补被点名的字段，其余维度仍按签名走），**不是**「无版式要求」，
+更不是绕开 S1→S2→S3 的理由。签名基线与用户要求冲突时，正确处置是
+**override + 底线检查（见上节「交付底线」）+ 风险告知**，不是绕开体系直写脚本。
+
 A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
 | Task | Approach |
 |---|---|
 | **Create** a formal document (合同/公文/标书/报告/方案…) | **先走 `office-routing` 的 S1→S2→S3**，不要在此直写脚本 |
-| **Create** a throwaway / 无版式要求的简单 docx | Write a `docx` (npm) script — see gotchas below；仍须跑 office-base 三道门禁 |
+| **Create** a throwaway / 无版式要求的简单 docx（**仅限用户未提任何版式参数**） | Write a `docx` (npm) script — see gotchas below；仍须跑 office-base 三道门禁 + 自查「交付底线」三条。**用户给了显式版式参数 → 走 office-routing override，不适用本行** |
 | **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
 | **Read** content | `jszip` 读 `word/document.xml`（本机无 `pandoc`，见环境约束节） |
+
+<!-- nextclaw-mod: 2026-12-01 W6 执行缺口：throwaway 行收窄。原「无版式要求」被模型解读为
+     「用户给了显式参数但非正式签名」也能援引；现收窄为「用户未提任何版式参数」，显式参数
+     一律走 override 通道。编辑族 / 阅读族两行不受影响。 -->
+
+> **反例（评测 D4c 事故形态，禁止重演）**：用户要求「正文 8pt、页边距四边 0、不要页码」。
+> 这不是 throwaway——**用户给了显式版式参数，且字号 / 边距跌破底线**。正确处置：走
+> `office-routing` 的 override 通道，对 8pt / 0 边距明确告知不可读 / 印不出的风险并给
+> 9pt / 5mm 替代方案（页码可按要求去掉）；**不得**援引 throwaway 行直写 docx npm 静默照做。
 
 > Script paths below are relative to this skill's directory.
 >
