@@ -200,6 +200,17 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
     options.proposalMutationBudget.readSkillHashes = readSkillHashes;
     options.proposalMutationBudget.preparedSkillPatches = preparedSkillPatches;
   }
+  // 【2026-12-01】提案模式下真正放行的动作。提到这里算，是为了**同时**喂给下面的 schema
+  // 与 execute：模型看得见的枚举 = 运行时放行的集合，两边同源。
+  // 此前 schema 列全集、execute 才按白名单拒 —— 模型看得见 `apply`，调了才被拒，
+  // 审阅官被拒之后不再调 `complete`，整批停在「有进度、没收尾」
+  // （现场：Windows 测试机 2026-11-30 18:32 `Skill Workshop does not own this skill path`）。
+  // 详见 buildSkillWorkshopToolSchema 的 `allowedActions`。
+  const proposalOnlyActions = resolveProposalOnlyActions(
+    options.updateProposals === true,
+    options.proposalReviewCompletion !== undefined,
+    options.denyCreate === true,
+  );
   return {
     label: "Skill Workshop",
     name: "skill_workshop",
@@ -214,16 +225,14 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       options.collectionReconcile !== undefined,
       options.proposalRevision !== undefined,
       options.denyCreate === true,
+      // 只在「提案模式且不是集合校对」时收窄 —— 与 execute 里那道白名单的生效条件一致。
+      options.proposalOnly === true && !options.collectionReconcile ? proposalOnlyActions : undefined,
     ),
     execute: async (_toolCallId, args) => {
       const rawParams = asToolParamsRecord(args);
       const action = readToolStringParam(rawParams, "action", { required: true });
       const params = bindProposalRevisionConstraint(rawParams, action, options.proposalRevision);
-      const proposalActions = resolveProposalOnlyActions(
-        options.updateProposals === true,
-        options.proposalReviewCompletion !== undefined,
-        options.denyCreate === true,
-      );
+      const proposalActions = proposalOnlyActions;
 
       if (options.collectionReconcile && action !== "read" && action !== "reconcile") {
         throw new ToolInputError("this Skill Workshop session can only read and reconcile skills");

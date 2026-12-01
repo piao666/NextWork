@@ -328,12 +328,35 @@ export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMod
  * 「已审阅 0 个会话」。这正是测试反馈「开了自主进化也检测不到任何技能」的根因。
  * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽：当时为了 1/5/10 分钟调试档位
  * 把「整数天」放开，调试档位于 2026-11-01 连同调试条删除，但放宽保留；
- * 11-02、11-22 两度恢复用于测试，2026-11-28 再次删除，口径不变）。客户端
- * 侧对 (0, 1) 的落盘值在读回时归一到 1 天（coworkStore 的
- * parseSkillWorkshopScanIntervalDays——分钟档调试残留），渲染层不会再见到。
- * 界面上给的天档是 1/3/7 天。
+ * 11-02、11-22 两度恢复用于测试，2026-11-28 再次删除）。
+ * 【2026-11-30 第三次恢复，口径换成 1/3/5 分钟】用户原话：「把之前我们技能自己进化的
+ * 测试功能加回来，就是1，3，5分钟扫描周期的」—— 自进化扫描的线上问题（Intel Mac
+ * 1.2.0：过杆技能扫不出来）排查耗时一下午，根因之一就是「1 天档最坏要等近 24 小时
+ * 才轮到定时扫描」，没法快速复现。分钟档让测试能在几分钟内看到定时扫描的结果。
+ * ⚠️ 这次是**长驻**的测试档位，不是用完即删：前两次都是「恢复 → 测完删」，
+ *    下次再出问题又得重新加一遍。要下线请连同 coworkStore 的 parse 一起改。
+ * 界面上给的是 1/3/5 分钟 + 1/3/7 天。
  */
-export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
+export const SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS = [1, 3, 5] as const;
+/** 一天的分钟数：分钟档换算成「天」落同一个字段（引擎侧字段单位是天）。 */
+const MINUTES_PER_DAY = 24 * 60;
+/**
+ * 默认扫描周期：**1 天**。
+ *
+ * ⚠️ 必须单独定义，不能拿档位列表的 `[0]` 当默认 —— 1130 加回分钟档后列表第一项是
+ * 「1 分钟」，拿它当默认等于把所有用户的默认扫描频率从 1 天改成 1 分钟。
+ */
+export const DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 1;
+/**
+ * 完整的档位列表（天）：分钟档在前（从短到长），再接天档。
+ * 分钟档落的是小数天（`分钟数 / 1440`），与天档同一个字段、同一条下发链路。
+ */
+export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS: readonly number[] = [
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => minutes / MINUTES_PER_DAY),
+  1,
+  3,
+  7,
+];
 
 /**
  * 扫描周期（天）→ 界面文案。**天档原样、不足一天换成时/分**。

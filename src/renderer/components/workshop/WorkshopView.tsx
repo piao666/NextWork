@@ -86,12 +86,13 @@
  *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
  *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ClipboardDocumentIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
+  DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS,
   formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
@@ -110,6 +111,7 @@ import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
+import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
 import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
@@ -526,14 +528,18 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
  * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。
  * 【2026-11-28】再次删除（11-02、11-22 两度恢复用于测试，测试完毕），口径不变。
- * 存量落盘的分钟级小数值由 coworkStore 读回时归一，不会到这里显示成「1分钟」。
+ * 【2026-11-30】第三次恢复，换成 **1/3/5 分钟**，且这次是**长驻**的测试档位
+ * （用户原话：「把之前我们技能自己进化的测试功能加回来，就是1，3，5分钟扫描周期的」）。
+ * 动机：自进化扫描的线上问题排查耗时一下午，「1 天档最坏等近 24 小时才轮到定时扫描」
+ * 让问题没法快速复现。分钟档落在同一个字段（小数天），coworkStore 读回时不再归一。
  */
-const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> = [
-  ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> =
+  SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
     days,
-    label: `${days}天`,
-  })),
-];
+    // 【1130】文案走 formatScanIntervalDays，不能裸拼 `${days}天`：分钟档是小数天，
+    // 裸拼会显示成「0.00069444444444444天」。与按钮上的显示同一口径。
+    label: formatScanIntervalDays(days),
+  }));
 
 /**
  * 周期值 → 下拉按钮上的文案。
@@ -650,7 +656,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    */
   const [toastDuration, setToastDuration] = useState<number>(2000);
   // 进化周期下拉的值**不另立 state**：界面显示的永远是真值（settings 还没回来时用默认档兜住）。
-  const evolutionPeriodDays = settings?.scanIntervalDays ?? SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0];
+  // 【1130】默认值用专门的常量，不再拿档位列表的 [0]：分钟档加回后列表首项是「1 分钟」，
+  // 拿它兜底会让设置还没回来时按钮先闪一下「1分钟」。
+  const evolutionPeriodDays =
+    settings?.scanIntervalDays ?? DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
   // 「拨开自主进化后那一枪在飞」的标记。**只用来驱动顶栏那个角标**（进行中显示「扫描中」），
   // 2026-10-26 用户口径：状态就落在这块角标上，**不加按钮**（见文件头 ⛔ 那条）。
@@ -1901,59 +1910,124 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * 失败不回滚 UI（本地设置是权威值，既有哲学见 IPC handler 注释），只报错 toast；
    * 成功也**不用 response.data 回填 UI**——40s 的往返期间用户可能又拨了，回填会把
    * 用户刚拨的新值拉回旧值，只更新 syncedRef 记账即可。
+   *
+   * 【2026-12-01 修】第 ③ 条「终值与已同步值相同就不发」原来只比一句
+   * `next === autonomousSyncedRef.current`，没考虑**上一次同步还在飞**：
+   * 「关」的 setSettings 没返回时用户点了「开」，已同步值仍是「开」⇒ 误判成「拨回原值」
+   * ⇒ 跳过、不发扫描；随后「关」返回把已同步值写成「关」⇒ 终态「界面开、引擎关」。
+   * （Windows 测试机 2026-12-01：`config.set acked elapsedMs=31146`，整个早上零条 historyScan。）
+   * 现在提交/跳过/挂起的决定交给 `autonomousToggleCommitter`：有同步在飞时绝不拿旧值比，
+   * 而是等它返回后重新决定。规则见 `autonomousToggle.ts`，顺序见 `autonomousToggleCommitter.ts`。
+   *
+   * 三条用户口径一条没变：① 乐观更新 ② 1 秒防抖取终值 ③ 拨回原值（在**没有同步在飞**时）零请求。
    */
-  const commitAutonomous = async (next: boolean) => {
-    // 拨回原值：引擎那边已经就是这个状态，零请求零重启。
-    if (next === autonomousSyncedRef.current) {
-      console.log('[workshop:toggle] debounced back to synced value, skip commit');
-      return;
-    }
-    const t0 = performance.now();
-    // 【1130 诊断留痕】线上包主进程日志不记渲染层 console（实测 `[renderer]` 计数为 0），
-    // 「拨开开关后扫描没发出去」这类现场只能事后从引擎侧反推。下面几处关键分支
-    // 都落一条 `main-*.log`，判据 = `[WorkshopView] toggle-trace`。
-    const trace = (step: string, extra?: Record<string, unknown>) => {
-      try {
-        window.electron?.log?.fromRenderer?.(
-          'info',
-          'WorkshopView',
-          `toggle-trace step=${step} next=${next} synced=${autonomousSyncedRef.current} loopBusy=${initialScanLoopRef.current} scanBusy=${scanInFlightRef.current}${
-            extra ? ' ' + Object.entries(extra).map(([k, v]) => `${k}=${String(v)}`).join(' ') : ''
-          }`,
-        );
-      } catch {
-        // 日志通道缺失不该影响主流程
-      }
-    };
-    trace('commit-start');
+  const toggleTrace = (step: string, extra?: Record<string, unknown>) => {
     try {
-      const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
-      console.log(`[workshop:toggle] commit done in ${(performance.now() - t0).toFixed(0)}ms, success=`, response?.success, 'err=', response?.error);
-      if (!response?.success) {
-        trace('commit-failed', { err: response?.error ?? '(none)', code: response?.code ?? '(none)' });
-        notify(explainFailure(response), 'error');
-        return; // UI 不回滚：本地是权威值，下次同步会再带过去
-      }
-      autonomousSyncedRef.current = next;
+      window.electron?.log?.fromRenderer?.(
+        'info',
+        'WorkshopView',
+        `toggle-trace step=${step} synced=${autonomousSyncedRef.current} loopBusy=${initialScanLoopRef.current} scanBusy=${scanInFlightRef.current}${
+          extra ? ' ' + Object.entries(extra).map(([k, v]) => `${k}=${String(v)}`).join(' ') : ''
+        }`,
+      );
+    } catch {
+      // 日志通道缺失不该影响主流程
+    }
+  };
+  // `runInitialScanWhenReady` 每次渲染都是新函数，内部（经 runHistoryScanOnce）会读 state
+  // （`history`，用来算失败后兜底重试的方向 threeState）。而下面的 committer **只建一次**，
+  // 直接把函数传进去会捕获首次渲染那一份 ⇒ 里面的 `history` 永远是初始值。
+  // 所以用「最新引用」写法：每次渲染把最新函数放进 ref，committer 调用时再从 ref 取。
+  const runInitialScanWhenReadyRef = useRef<() => Promise<void>>(async () => {});
+  runInitialScanWhenReadyRef.current = runInitialScanWhenReady;
+  // 用 ref 持有：committer 内部有「在飞 / 挂起」状态，不能随组件重渲染被重建。
+  const toggleCommitterRef = useRef<ReturnType<typeof createAutonomousToggleCommitter> | null>(null);
+  if (toggleCommitterRef.current === null) {
+    toggleCommitterRef.current = createAutonomousToggleCommitter({
+      setSettings: async (next) => {
+        const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
+        if (!response?.success) {
+          toggleTrace('commit-failed', { next, err: response?.error ?? '(none)', code: response?.code ?? '(none)' });
+          notify(explainFailure(response), 'error');
+          return false;
+        }
+        return true;
+      },
+      getSynced: () => autonomousSyncedRef.current,
+      setSynced: (next) => {
+        autonomousSyncedRef.current = next;
+      },
       // 刚打开：补一次「首次立即加载」（2026-10-26 用户定案「首次开启立马加载，后面按周期」）。
-      // **必须放在这里（setSettings 返回之后）**：上面那个 await 返回时，这次配置同步（含引擎
-      // **硬重启**，实测 48.6 秒）已经走完，此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run
-      // 不算「活跃任务」，重启不会为它让路（详见 runInitialScanWhenReady 的注释）。
+      // 在 setSettings **成功返回之后**才调（committer 保证）：那一刻这次配置同步已经走完，
+      // 此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run 不算「活跃任务」，重启不会为它
+      // 让路（详见 runInitialScanWhenReady 的注释）。
       // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚才那段对话」，
       // 理由见 runInitialScanWhenReady 里那段注释。【2026-11-01 起】这是客户端**唯一**的
       // 扫描发起点（switch-on effect 已删），删掉这枪拨开开关就没人扫了。
-      if (next) {
-        trace('commit-ok-scheduling-scan');
-        void runInitialScanWhenReady();
-      } else {
-        trace('commit-ok-no-scan');
+      scheduleScan: () => {
+        toggleTrace('commit-ok-scheduling-scan');
+        void runInitialScanWhenReadyRef.current();
+      },
+      trace: toggleTrace,
+    });
+  }
+  const commitAutonomous = async (next: boolean) => {
+    try {
+      // 渲染期已惰性建好；这里再兜一次 null，是为了不让类型收窄跨闭包（而不是用 `!` 把检查关掉）。
+      const committer = toggleCommitterRef.current;
+      if (!committer) {
+        throw new Error('autonomous toggle committer is not initialized');
       }
-      // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
-      // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
+      await committer.commit(next);
+      // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）。
+      // 失败的 toast 在 committer 的 setSettings 里已经弹过（乐观提示 + 失败报错并存，
+      // 好过静默失败）。
     } catch (error) {
+      // committer 自身不抛；走到这里只可能是 deps 之外的异常（例如 IPC 通道整个断掉）。
       console.warn('[workshop:toggle] commit threw:', error);
-      trace('commit-threw', { err: error instanceof Error ? error.message : String(error) });
+      toggleTrace('commit-threw', { next, err: error instanceof Error ? error.message : String(error) });
       notify('保存失败，稍后配置同步会再尝试', 'error');
+    }
+  };
+
+  /**
+   * 【2026-11-30 用户口径】「一键拷贝扫描日志」。
+   * 原话：「这块调试费劲，我想这块能加一个一键拷贝的功能，拿到这块的扫描日志」。
+   *
+   * 做什么：让主进程把「与自进化扫描有关」的日志行筛成一段纯文本（只读，见
+   * `libs/workshopScanLogExport.ts`），写进剪贴板。用户直接粘到聊天窗口就能发。
+   *
+   * 动机：当天排查「技能过杆却扫不出提案」，测试同事打了 5 次日志压缩包
+   * （每份 280~330KB）才补齐证据链，真正用得上的只有每份里的几十行。
+   * 当天实测：2.3MB 原始日志 → 17KB / 89 行，关键行（扫描耗时、判定落库、开关变更）全在。
+   *
+   * 提示走 `info` 档 —— 这不是提案动作的结果，不受 10-28「三个动作只有三句死文案」约束。
+   */
+  const [copyingScanLog, setCopyingScanLog] = useState(false);
+  const handleCopyScanLog = async () => {
+    if (copyingScanLog) return;
+    setCopyingScanLog(true);
+    try {
+      const response = await window.electron.log.exportWorkshopScanText();
+      if (!response?.success || !response.text) {
+        notify(response?.error ? `拷贝失败：${response.error}` : '拷贝失败，请稍后重试', 'error', 3000);
+        return;
+      }
+      const totalLines = response.hits.reduce((sum, hit) => sum + hit.lines, 0);
+      await navigator.clipboard.writeText(response.text);
+      notify(
+        totalLines > 0
+          ? `扫描日志已拷贝（${totalLines} 行），可直接粘贴发送`
+          : '已拷贝：最近没有扫描相关的记录',
+        'success',
+        3000,
+      );
+    } catch (error) {
+      // 剪贴板写不进去（窗口失焦 / 权限）或 IPC 抛错。别静默 —— 给一句能照做的话。
+      console.warn('[workshop:scanLog] copy failed:', error);
+      notify('拷贝失败，请稍后重试', 'error', 3000);
+    } finally {
+      setCopyingScanLog(false);
     }
   };
 
@@ -2515,6 +2589,31 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 )}
               </div>
             )}
+            {/* 【1130】一键拷贝扫描日志（用户：「这块调试费劲……加一个一键拷贝的功能」）。
+                放在周期下拉右边、顶栏这排的最右。三点说明：
+                · **不受 `autonomousOn` 约束**：「开着开关却扫不出来」和「关着开关想看之前的扫描」
+                  都要能拷，所以它常驻。
+                · 样式对齐左边的周期按钮（32px 高 / 8px 圆角 / 12px 字号），视觉上同一排。
+                · 这**不是扫描触发点**（2026-11-01 定案：触发点只有「拨开开关」+ 引擎 cron），
+                  它只读日志，不触发任何扫描 —— 别把它当成第三个入口删掉。
+                · `non-draggable`：与周期下拉同理，防将来祖先补 drag 时点不动。 */}
+            <button
+              type="button"
+              onClick={() => void handleCopyScanLog()}
+              disabled={copyingScanLog}
+              aria-label="拷贝扫描日志"
+              title="把与自进化扫描有关的日志拷贝到剪贴板，可直接粘贴发送给开发排查"
+              className="non-draggable flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {/* 只有图标、没有文字（2026-11-30 用户：「删除这个文本：拷贝扫描日志」）。
+                  含义靠 `title`（悬停）和 `aria-label`（读屏）给。拷贝中换成转圈，
+                  图标盒子同尺寸，按钮宽度不跳。 */}
+              {copyingScanLog ? (
+                <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+              ) : (
+                <ClipboardDocumentIcon className="h-4 w-4 shrink-0" />
+              )}
+            </button>
             {/* 设计稿（23）顶栏没有关闭按钮——这是主视图，切走靠左侧边栏。
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>

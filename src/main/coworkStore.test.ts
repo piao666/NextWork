@@ -23,6 +23,11 @@ import BetterSqlite3 from 'better-sqlite3';
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { AgentAvatarSvg, DefaultAgentAvatarIcon, encodeAgentAvatarIcon } from '../shared/agent/avatar';
 import { CoworkForkMode } from '../shared/cowork/constants';
+import {
+  DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS,
+  SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
+  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
+} from '../shared/skills/workshop';
 import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { CoworkStore } from './coworkStore';
 import { ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
@@ -1627,11 +1632,16 @@ test('getConfig defaults OpenClaw heartbeat to disabled when config is missing',
 });
 
 /**
- * 自进化扫描周期的读回口径（2026-11-28）。调试用的 1/5/10 分钟档已从下拉里删除，
- * 但**存量**落盘的分钟级小数天（1 分钟 = 1/1440 ≈ 0.0006944 天）还会留在库里。
- * 读回时若原样放行，周期按钮会一直显示「1分钟」（下拉里却已经选不到它）。
- * 同一个坑 2026-11-01 修过一次（c4cfcc743），11-22 恢复调试档时又改了回去 ——
- * 这里把它钉住。
+ * 自进化扫描周期的读回口径。
+ *
+ * 沿革（同一个值来回改过三轮，别再第四次）：
+ *   · 11-01：调试分钟档删除，(0, 1) 归一到 1 天，清存量残留；
+ *   · 11-22：恢复调试档，归一撤掉；
+ *   · 11-28：再次删除，归一加回，本组用例当时钉的是「归一到 1 天」；
+ *   · **11-30：第三次恢复，换成 1/3/5 分钟，且这次是长驻的测试档位** —— 归一**必须撤掉**，
+ *     否则「选 5 分钟 → 存 0.00347 天 → 读回变 1 天」，分钟档形同虚设。
+ *
+ * 现在的口径：(0, 1) 的小数天**原样读回**；0 原样保留（「不扫」）；天档原样；上限 30。
  */
 describe('skillWorkshopScanIntervalDays 读回', () => {
   const readBack = (raw: string) => {
@@ -1639,22 +1649,25 @@ describe('skillWorkshopScanIntervalDays 读回', () => {
     return store.getConfig().skillWorkshopScanIntervalDays;
   };
 
-  test('未设置时默认 1 天（不是 0 —— 0 是「不扫」）', () => {
+  test('未设置时默认 1 天（不是 0 —— 0 是「不扫」；也不是分钟档）', () => {
     expect(store.getConfig().skillWorkshopScanIntervalDays).toBe(1);
   });
 
-  test('库里残留的 1 分钟（1/1440 天）读回归一到 1 天', () => {
-    expect(readBack('0.0006944444444444445')).toBe(1);
+  test('1 / 3 / 5 分钟档原样读回（1130 长驻测试档，不再归一到 1 天）', () => {
+    for (const minutes of SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS) {
+      expect(readBack(String(minutes / 1440))).toBe(minutes / 1440);
+    }
   });
 
-  test('5 分钟、10 分钟的残留同样归一到 1 天', () => {
-    expect(readBack(String(5 / 1440))).toBe(1);
-    expect(readBack(String(10 / 1440))).toBe(1);
+  test('分钟档读回后换算成分钟仍是整数（不会漂成 0.9999…）', () => {
+    for (const minutes of SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS) {
+      expect(Math.round(readBack(String(minutes / 1440)) * 1440)).toBe(minutes);
+    }
   });
 
-  test('任何 (0, 1) 的小数天都归一到 1 天', () => {
-    expect(readBack('0.5')).toBe(1);
-    expect(readBack('0.999')).toBe(1);
+  test('其它 (0, 1) 的小数天同样原样读回（引擎允许 0-30 任意数）', () => {
+    expect(readBack('0.5')).toBe(0.5);
+    expect(readBack('0.999')).toBe(0.999);
   });
 
   test('0 原样保留 —— 它是「不扫」，是关掉自主进化时下发的合法值', () => {
@@ -1670,6 +1683,14 @@ describe('skillWorkshopScanIntervalDays 读回', () => {
   test('超过上限 30 夹到 30；负数夹到 0', () => {
     expect(readBack('45')).toBe(30);
     expect(readBack('-2')).toBe(0);
+  });
+
+  test('档位列表：1/3/5 分钟在前，1/3/7 天在后，默认值是 1 天', () => {
+    // 【1130】默认值必须是 1 天，不能拿列表首项（现在是「1 分钟」）当默认 ——
+    // 否则所有用户的默认扫描频率会被偷偷从 1 天改成 1 分钟。
+    expect(SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0]).toBe(1 / 1440);
+    expect(SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.slice(-3)).toEqual([1, 3, 7]);
+    expect(DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS).toBe(1);
   });
 });
 

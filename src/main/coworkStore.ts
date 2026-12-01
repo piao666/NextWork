@@ -216,11 +216,15 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
  *
  * 【2026-11-28】调试分钟档已删（与 2026-11-01 c4cfcc743 同口径；11-02、11-22 两度
- * 恢复用于测试，测试完毕再次删除）。下拉里已经选不到分钟档，但**存量**落盘的
- * (0, 1) 小数天若原样读回，按钮会一直显示「1分钟」。所以这里把 (0, 1) 归一到 1 天：
- *   · **0 保留** —— 它是「不扫」（用户关掉自主进化时下发的合法值），不能被归一成 1 天；
- *   · (0, 1) → 1（最小的天档），≥ 1 的值原样。
- * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**不回滚**，天档行为不变。
+ * 恢复用于测试，测试完毕再次删除）。当时把 (0, 1) 归一到 1 天，是为了清掉存量落盘的
+ * 分钟档残留（下拉里选不到，按钮却一直显示「1分钟」）。
+ *
+ * 【2026-11-30 第三次恢复，长驻】1/3/5 分钟档加回下拉（见 shared/skills/workshop.ts
+ * 里 SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS 的说明）。上面那道归一**必须一并撤掉**：
+ * 不撤的话「选 5 分钟 → 存 0.00347 天 → 读回被改成 1 天」，按钮显示和实际下发全都错位，
+ * 分钟档形同虚设。现在 (0, 1) 的小数天原样读回；**0 仍然原样保留**（它是「不扫」，
+ * 用户关掉自主进化时下发的合法值，不能被改成任何周期）。
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽不变。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -228,9 +232,8 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   }
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
-  const clamped = Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
-  // 分钟档调试残留：(0, 1) 的小数天读回时归一到 1 天；0 = 不扫，原样保留。
-  return clamped > 0 && clamped < 1 ? DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS : clamped;
+  // 0 = 不扫（关掉自主进化时下发的合法值），原样保留；(0, 1) 是分钟档，同样原样读回。
+  return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
 }
 
 /**
