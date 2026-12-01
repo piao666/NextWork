@@ -5188,6 +5188,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private gatewayClientUrl: string | null = null;
   /**
+   * 当前 gatewayClient 握手时绑定的**网关进程代次**（引擎管理器每次 spawn +1）。
+   * url/version/entryPath 都不变时网关仍可能换了进程（主进程 SIGTERM 后同端口
+   * 重启就是这种），旧 needsNewClient 判「无需新建」→ 复用一个仍指向**上一个
+   * 进程**的客户端。2026-12-01 诊断包 d7c4f5da：网关被杀重启（同端口 18870），
+   * 旧客户端复用，正处在「握手超时 → 内部重连」循环里；重驱在没完成 connect 握手
+   * 的连接上发了业务请求 → 网关 1008 `invalid handshake: first request must be
+   * connect` → 不走容忍路径 → 轮被判死。null = 未知（connection 不带 generation，
+   * 或测试直插 gatewayClient），未知不比对，保持原判定。
+   */
+  private gatewayClientGatewayGeneration: number | null = null;
+  /**
    * True when the running engine uses the v2026.8.x gateway schema, which
    * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
    * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
@@ -12139,11 +12150,24 @@ this.logAssistantModelLabel(
     // 测试直插 gatewayClient 的场景）——未知不比对，保持 version/entryPath 判定。
     const clientUrlDrifted = this.gatewayClientUrl != null
       && this.gatewayClientUrl !== connection.url;
+    // 2026-12-01（诊断包 d7c4f5da）：url/version/entryPath 全没变，但网关换了进程
+    // （代次变了）→ 旧客户端 belongs to 上一个进程，必须重建，见字段注释。
+    // 两边都有代次且不同才成立：connection 不带 generation、或客户端代次未知
+    // （null）时为 false —— 这些路径的判定与改动前完全一致。
+    const gatewayGenerationChanged = this.gatewayClientGatewayGeneration != null
+      && connection.generation !== undefined
+      && this.gatewayClientGatewayGeneration !== connection.generation;
     const needsNewClient = !this.gatewayClient
       || clientUrlDrifted
+      || gatewayGenerationChanged
       || this.gatewayClientVersion !== connection.version
       || this.gatewayClientEntryPath !== connection.clientEntryPath;
-    console.log('[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient, 'hasExistingClient=', !!this.gatewayClient);
+    console.log(
+      '[ChannelSync] ensureGatewayClientReady: needsNewClient=', needsNewClient,
+      'hasExistingClient=', !!this.gatewayClient,
+      'clientGatewayGeneration=', this.gatewayClientGatewayGeneration,
+      'gatewayGeneration=', connection.generation,
+    );
     if (!needsNewClient && this.gatewayReadyPromise) {
       await waitWithTimeout(this.gatewayReadyPromise, GATEWAY_READY_TIMEOUT_MS);
       return;
@@ -12212,6 +12236,7 @@ this.logAssistantModelLabel(
         this.gatewayClientVersion = connection.version;
         this.gatewayClientEntryPath = connection.clientEntryPath;
         this.gatewayClientUrl = connection.url;
+        this.gatewayClientGatewayGeneration = connection.generation ?? null;
         this.gatewayReconnectSuppressed = false;
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
@@ -12417,6 +12442,7 @@ this.logAssistantModelLabel(
     this.gatewayClientVersion = null;
     this.gatewayClientEntryPath = null;
     this.gatewayClientUrl = null;
+    this.gatewayClientGatewayGeneration = null;
     // 容忍窗口挂起的那份 readiness 不是 createGatewayClient 建的那份，它的
     // reject 不走下面的 `gatewayReadyReject`。这里一并收掉，免得调用方悬挂。
     this.settleTolerantReady(false, new Error('OpenClaw gateway client stopped before reconnecting.'));

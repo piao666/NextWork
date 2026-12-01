@@ -17811,6 +17811,199 @@ test('端口漂移: ensureGatewayClientReady 在网关换端口后强制重建�
     vi.useRealTimers();
   }
 });
+
+/** 2026-12-01 诊断包 d7c4f5da 的现场夹具：同端口，代次可变。 */
+const createSamePortGenerationAdapter = async (
+  state: { generation?: number },
+): Promise<{
+  adapter: OpenClawRuntimeAdapter;
+  clientHelpers: ReturnType<typeof createSocketAwareTestClient>;
+  internals: { ensureGatewayClientReady: () => Promise<void> };
+}> => {
+  const clientHelpers = createSocketAwareTestClient();
+  const adapter = new OpenClawRuntimeAdapter({
+    updateSession: () => {},
+    getSession: () => null,
+  } as never, {
+    startGateway: async () => ({ phase: 'running', message: '' }),
+    getGatewayConnectionInfo: () => ({
+      url: 'ws://127.0.0.1:18870',
+      token: 'token',
+      version: 'test-version',
+      clientEntryPath: '/tmp/openclaw-gateway-client.js',
+      port: 18870,
+      ...(state.generation === undefined ? {} : { generation: state.generation }),
+    }),
+    getGatewayProcessPid: () => 4242,
+    noteGatewaySelfRestart: () => {},
+    getLastGatewayFailure: () => null,
+  } as never);
+  adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
+  return {
+    adapter,
+    clientHelpers,
+    internals: adapter as unknown as { ensureGatewayClientReady: () => Promise<void> },
+  };
+};
+
+test('网关换进程: ensureGatewayClientReady 在网关同端口重启（代次变化）后强制重建客户端而不是复用旧进程的客户端', async () => {
+  // 2026-12-01 诊断包 d7c4f5da 现场：主进程 SIGTERM 网关后同端口 18870 重启，url/
+  // version/entryPath 全没变，旧 needsNewClient 判「无需新建」→ 复用仍指向上一个进程
+  // 的客户端；它在「握手超时 → 内部重连」循环里，重驱在未完成 connect 握手的连接上
+  // 发请求 → 网关 1008 → 不走容忍路径 → 轮被判死。
+  vi.useFakeTimers();
+  try {
+    const state = { generation: 5 };
+    const { adapter, clientHelpers, internals } = await createSamePortGenerationAdapter(state);
+
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+    expect(firstClient).not.toBeNull();
+    expect(clientHelpers.isOpen()).toBe(true);
+
+    // 网关被杀重启：同一个端口，只是换了个进程。
+    state.generation = 6;
+
+    await internals.ensureGatewayClientReady();
+    // 旧客户端必须被停掉并换新实例，不能把上一个进程的连接带过来。
+    expect((firstClient as { stopped: boolean }).stopped).toBe(true);
+    expect(adapter.gatewayClient).not.toBe(firstClient);
+    expect(adapter.gatewayClient).not.toBeNull();
+    expect(clientHelpers.isOpen()).toBe(true);
+    // 重建后的客户端真的可用。
+    await expect(adapter.gatewayClient!.request('sessions.patch', {})).resolves.toEqual({
+      subscribed: true,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('网关换进程: 代次未变时重复 ensure 仍走复用（同一进程内的重连不被重建风暴打断）', async () => {
+  // 上一条的反面：引擎**进程内**自重启（1012）pid 不变、代次不变，旧客户端的内部
+  // 重连本来就能接上，这里绝不能被新判定拆掉 —— 否则容忍模式（刀2）白做。
+  vi.useFakeTimers();
+  try {
+    const state = { generation: 5 };
+    const { adapter, clientHelpers, internals } = await createSamePortGenerationAdapter(state);
+
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+
+    // 代次不变。连续 ensure 多次。
+    await internals.ensureGatewayClientReady();
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).toBe(firstClient);
+    expect((firstClient as { stopped: boolean }).stopped).toBe(false);
+    expect(clientHelpers.isOpen()).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('网关换进程: connection 不带 generation 时判定与改动前完全一致（同 url 复用、换 url 重建）', async () => {
+  // generation 是可选字段：引擎管理器mock/旧版本不带它时，gatewayGenerationChanged
+  // 必须恒为 false，needsNewClient 退回「url/version/entryPath」三件套。
+  vi.useFakeTimers();
+  try {
+    const state: { generation?: number } = {};
+    const { adapter, internals } = await createSamePortGenerationAdapter(state);
+
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).toBe(firstClient);
+    expect((firstClient as { stopped: boolean }).stopped).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('网关换进程: 旧客户端代次未知（null）时不因代次重建', async () => {
+  // 字段注释里的口径：null = 未知，未知不比对。首次连接不带 generation、之后带上了
+  // —— 旧客户端代次是 null，不能仅凭「现在有代次」就重建。
+  vi.useFakeTimers();
+  try {
+    const state: { generation?: number } = {};
+    const { adapter, internals } = await createSamePortGenerationAdapter(state);
+
+    await internals.ensureGatewayClientReady();
+    const firstClient = adapter.gatewayClient;
+
+    state.generation = 7;
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).toBe(firstClient);
+    expect((firstClient as { stopped: boolean }).stopped).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('网关换进程: 在飞轮 + 容忍态下因代次重建，新握手后走容忍恢复对账，turn 存活且不报错', async () => {
+  // 诊断包 d7c4f5da 的完整现场（客户端侧）：主进程 SIGTERM 网关 → 旧客户端收
+  // 1006 → 进容忍模式（turn 保留）→ 网关同端口重启（代次变化）→ 代次判定触发重建。
+  // 这条钉住重建与容忍模式的交互：
+  //  - 重建走 stopGatewayClient，它只结算挂起的 readiness，**不清**容忍态
+  //    （tolerantDisconnectStartedAt 仍在）；
+  //  - 所以新客户端 onHelloOk 时必须走 recoverFromTolerantDisconnect —— 清容忍态、
+  //    对每个存活 turn 做 chat.history 对账；
+  //  - 全程 turn 不被判死、不发 error 事件。
+  // 少了任何一条，「重建」就会变成「把断连前还在跑的轮悄悄弄丢」。
+  vi.useFakeTimers();
+  try {
+    const state = { generation: 5 };
+    const { adapter, clientHelpers, internals } = await createSamePortGenerationAdapter(state);
+    const tolerant = adapter as unknown as AdapterInternalsForTolerant;
+    tolerant.activeTurns.set('session-1', {
+      sessionId: 'session-1',
+      sessionKey: 'agent:main:lobsterai:session-1',
+      runId: 'run-1',
+      knownRunIds: new Set(['run-1']),
+    });
+    const errorEvents: unknown[] = [];
+    adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+
+    // 先连上：握手成功，客户端绑定代次 5。
+    await internals.ensureGatewayClientReady();
+    expect(adapter.gatewayClient).not.toBeNull();
+    expect(clientHelpers.isOpen()).toBe(true);
+
+    // 主进程杀网关：旧客户端收到 1006，进程「活着」（pid 仍在）→ 进容忍模式。
+    clientHelpers.triggerClose(1006, '');
+    const oldClient = adapter.gatewayClient as { stopped: boolean };
+    expect(tolerant.tolerantDisconnectStartedAt).not.toBeNull();
+    expect(tolerant.activeTurns.size).toBe(1);
+    expect(errorEvents).toEqual([]);
+
+    // 网关同端口重启完成，代次变了。此刻有人来 ensure（发消息/配置投递）。
+    state.generation = 6;
+    await internals.ensureGatewayClientReady();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 旧客户端被停掉、换成了新实例。
+    expect(oldClient.stopped).toBe(true);
+    expect(adapter.gatewayClient).not.toBe(oldClient as never);
+    expect(adapter.gatewayClient).not.toBeNull();
+    // 容忍态被**新握手**清掉（恢复路径），而不是被重建顺手抹掉。
+    expect(tolerant.tolerantDisconnectStartedAt).toBeNull();
+    // turn 存活、无报错。
+    expect(tolerant.activeTurns.size).toBe(1);
+    expect(errorEvents).toEqual([]);
+
+    // 远超容忍窗口：恢复之后不该再有兜底判死。
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(tolerant.activeTurns.size).toBe(1);
+    expect(errorEvents).toEqual([]);
+
+    // 重建后的客户端真的可用。
+    await expect(adapter.gatewayClient!.request('sessions.patch', {})).resolves.toEqual({
+      subscribed: true,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 test('刀2: service restart close (1012) is transient — keeps turns alive and flags the supervisor', async () => {
   vi.useFakeTimers();
   try {
