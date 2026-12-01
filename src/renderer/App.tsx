@@ -59,7 +59,7 @@ import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeSt
 import WelcomeDialog from './components/WelcomeDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import WindowTitleBar from './components/window/WindowTitleBar';
-import WorkshopView, { prefetchWorkshopList } from './components/workshop/WorkshopView';
+import WorkshopView, { prefetchWorkshopHistory, prefetchWorkshopList } from './components/workshop/WorkshopView';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -287,7 +287,9 @@ const initPassRunningRef = useRef(false);
       // 进化工坊提案列表预热（2026-10-25）：引擎 ready 后台拉一次进缓存，
       // 用户打开工坊时瞬开。与上面 refreshPluginSkillIds 同一模式（ready 边沿触发一次），
       // 失败静默（下次引擎 ready / 用户打开工坊时自然重试），不 await。
+      // 【2026-12-01】「已审阅」统计一并预热，理由同下（扫描完成那处）。
       void prefetchWorkshopList();
+      void prefetchWorkshopHistory();
     });
     const unsubscribe = skillService.onSkillsChanged(() => { void refreshSkills(); });
     // 【2026-10-31】引擎 cron 自动扫描完成 → 工坊页没开着也要把缓存追上：主进程把
@@ -296,8 +298,12 @@ const initPassRunningRef = useRef(false);
     // 上一次）。prefetch 只写缓存不碰 React 状态，与上面 ready 边沿的预热同一口径；
     // 失败静默。放在 effect 体内、引擎状态回调**外面**：订阅跟 App 生命周期走，
     // 不能跟着 ready 边沿走（引擎每重启一次就重复挂一个监听器）。
+    // 【2026-12-01】「已审阅 N 个会话」的统计也在这里追上：它只会在扫描后变，
+    // 扫描完成事件就是它唯一的变更信标，收到就把快照刷新 —— 用户下次进工坊
+    // 第一帧看到的就是扫描后的新数字，不用等 historyStatus 往返。
     const unsubscribeScanFinished = window.electron.skillWorkshop.onHistoryScanFinished(() => {
       void prefetchWorkshopList();
+      void prefetchWorkshopHistory();
     });
     return () => {
       isActive = false;

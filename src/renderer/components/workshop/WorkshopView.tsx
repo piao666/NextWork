@@ -114,6 +114,12 @@ import ProposalBoard from './ProposalBoard';
 import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import {
+  commitHistoryStats,
+  createHistoryStatsFetcher,
+  createHistoryStatsStore,
+  historyStatsEqual,
+} from './workshopHistoryStats';
 
 interface WorkshopViewProps {
   /**
@@ -331,6 +337,13 @@ const revisionNoteCache = (() => {
 })();
 
 /**
+ * 「已审阅 N 个会话」统计的暂存（2026-12-01）。实现与口径都在 `workshopHistoryStats.ts`
+ * （那里有单测），这里只建一份模块级实例 + 提供取数口。调用时机见组件里
+ * `workshopHistoryCache.subscribe` 上方那段注释。
+ */
+const workshopHistoryCache = createHistoryStatsStore();
+
+/**
  * proposals.list 的 in-flight 去重（2026-10-25）：引擎 ready 边沿的 prefetch 和用户
  * 打开工坊触发的 loadList 会在同一窗口并发（真机 13:34 两个 list 同时发、同时 7.8s
  * 超时——引擎侧 Skill Workshop 有 target lease，并发请求互相等锁）。共享同一个
@@ -347,6 +360,33 @@ const fetchProposalsShared = () => {
   }
   return proposalsFetchInFlight;
 };
+
+/**
+ * 「已审阅」统计的写入口与取数口 —— 实现与口径都在 `workshopHistoryStats.ts`
+ * （含来龙去脉与单测，尤其「空分片不覆盖非空」的回归测试）。
+ *
+ * · `commitWorkshopHistoryStats`：写暂存的唯一入口。`historyStatus` 取回来的、
+ *   `historyScan` 扫完返回的，都要从这里进。
+ * · `fetchWorkshopHistoryStats`：打一次 `historyStatus` 并 commit，带 in-flight 去重
+ *   （App 的预热点与扫描失败后的补取可能同一窗口并发，只打引擎一次）。
+ */
+const commitWorkshopHistoryStats = (next: SkillHistoryScanResult): boolean =>
+  commitHistoryStats(workshopHistoryCache, next);
+
+const fetchWorkshopHistoryStats = createHistoryStatsFetcher({
+  store: workshopHistoryCache,
+  fetchRemote: () => window.electron.skillWorkshop.historyStatus(),
+});
+
+/**
+ * 去**本机引擎**取一次「已审阅」统计并写暂存（会发一次 `historyStatus`）。
+ * 只有两个调用时机（2026-12-01 用户口径：打开工坊**不**核对）：
+ *   ① 引擎 ready —— App.tsx 的 ready 边沿；
+ *   ② 扫描完成 —— App.tsx 常驻订阅（引擎 cron 的 finished 事件）。
+ * 引擎没就绪或回空分片时返回 null。fire-and-forget，别 await 它。
+ */
+export const prefetchWorkshopHistory = (): Promise<SkillHistoryScanResult | null> =>
+  fetchWorkshopHistoryStats();
 
 /**
  * 空结果能不能覆盖已有快照（2026-11-07 修「切个 tab 回来待处理数据就没了」）。
@@ -528,15 +568,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [history, setHistory] = useState<SkillHistoryScanResult | null>(null);
   /**
-   * 【2026-11-07】`history` 的同步副本，只给 `loadHistory` 读。
+   * 【2026-12-01】初值直接取模块级暂存（`workshopHistoryCache`，见文件头那段注释）：
+   * 进工坊**第一帧**就显示上次的「已审阅」数，不等引擎、**也不发请求核对**
+   * （用户口径，详见下面订阅 effect 上方那段）。原来的 `useState<...>(null)` 每次挂载
+   * 都从 `--` 等起。
    *
-   * `loadHistory` 是 `useCallback(..., [])`（挂载 effect / 扫描完成订阅都拿它当稳定引用），
-   * 闭包里拿到的 `history` 永远是首次渲染那份 `null` —— 直接读会永远判成「之前没有数据」，
-   * 「空分片不覆盖非空统计」那层保护就等于没写。改用 ref 绕开闭包快照。
+   * 【2026-11-07】原来这里还有一个 `historyRef`（state 的同步副本，给空依赖的
+   * `loadHistory` 读「上一次的值」）。那道「空分片不覆盖非空」的保护连同写暂存一起
+   * 上收到了模块级 `commitHistoryStats`，组件里不再需要 ref —— `setHistory` 只有
+   * `workshopHistoryCache.subscribe` 这一个调用方，没有旁路。
    */
-  const historyRef = useRef<SkillHistoryScanResult | null>(null);
+  const [history, setHistory] = useState<SkillHistoryScanResult | null>(workshopHistoryCache.get);
   const [settings, setSettings] = useState<SkillWorkshopSettings | null>(null);
 
   const [activeTab, setActiveTab] = useState<WorkshopTabKey>('pending');
@@ -806,51 +849,33 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   );
 
   /**
-   * 【2026-11-07】两个「辅助信息」加载器不再**静默失败**。
+   * 【2026-11-07】「辅助信息」不再**静默失败**（`settings` 那条见下面 `loadSettings`）。
    *
-   * 原来的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」在界面上
-   * 长得一模一样：`history` 停在 null，hero 的统计胶囊 `history?.reviewedSessions ?? 0`
-   * 就显示 **0**；`settings` 停在 null，`autonomousOn` 落到 false，于是开关画成「关」、
-   * 周期下拉整块不渲染（`{autonomousOn && ...}`）。用户切个 tab 回来看到的就是
-   * 「开关自己关了 + 周期没了 + 已审阅归零」，而库里其实一行都没变。
+   * 原来 `history` 的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」
+   * 长得一模一样：胶囊 `history?.reviewedSessions ?? 0` 显示 **0**。用户切个 tab 回来
+   * 看到的就是「已审阅归零」，而库里其实一行都没变。口径：没数据就是 null ⇒ 显示 `--`。
    *
-   * 现在：失败**保留上一次的值**（不清空），只留一条 warn。首次就失败时仍是 null，
-   * 界面按「未加载」处理——统计胶囊显示 `--` 而不是 `0`（见下面的 statValue）。
+   * 【2026-12-01 用户口径】**打开工坊只读暂存、不发请求核对。**
+   * 原话：「退出的时候把上次的审阅梳理暂存，然后下次打开的时候，读取」。
+   * 所以组件里**没有任何一处**在挂载时调 `historyStatus`：`useState` 的初值就是暂存值
+   * （第一帧即显示，连 `--` 都不闪），之后只靠下面这个订阅跟上暂存的变化。
+   *
+   * 暂存（`workshopHistoryCache`）的写入只有三条路，全过 `commitHistoryStats` 那道闸：
+   *   ① 引擎 ready —— App.tsx 的 `prefetchWorkshopHistory`（应用启动 / 引擎重启）；
+   *   ② 扫描完成 —— 引擎 cron 的 finished 事件（App.tsx 常驻订阅里预热）；
+   *   ③ 本页拨开关那一枪 —— `runHistoryScanOnce`：成功用 `historyScan` 的响应直接写，
+   *      失败后补取一次（引擎侧可能已推进状态）。
+   * 代价（已告知用户）：①②③ 都没成功时页面会一直显示旧数字，直到下次扫描成功。
    */
-  const loadHistory = useCallback(async () => {
-    try {
-      const response = await window.electron.skillWorkshop.historyStatus();
-      if (!response?.success || !response.data) {
-        console.warn('[WorkshopView] historyStatus failed (keeping previous):', response?.error);
-        return;
-      }
-      // 【2026-11-07】「疑似另一套分片的空统计」不覆盖已有数据。
-      //
-      // 引擎侧扫描状态的 key 是 `${agentId}:sha256(agentId + workspaceDir + storePath)`
-      // （openclaw/src/skills/workshop/history-scan-state.ts），**同一个 agent 换一套
-      // workspace / store 就是另一份独立统计**（真机库里同一个 agent 有 13 个分片，
-      // 只有一条有非零数据）。引擎解析到别的分片时，这里拿到的是
-      // `hasScanned:false + reviewedSessions:0` 的全新空态。
-      //
-      // 空态覆盖非空态 = 用户看到的「已审阅数据没了」。反过来保留旧值最坏只是多显示
-      // 一次陈旧数字（下一次真扫描完成会广播事件、重新拉一遍），代价小得多。
-      const prev = historyRef.current;
-      const incomingLooksEmpty = !response.data.hasScanned && response.data.reviewedSessions === 0;
-      if (incomingLooksEmpty && prev && (prev.hasScanned || prev.reviewedSessions > 0)) {
-        console.warn(
-          '[WorkshopView] historyStatus returned an empty shard while previous stats exist (ignored):',
-          { previous: prev.reviewedSessions },
-        );
-        return;
-      }
-      // ref 与 state 同步写：`loadHistory` 是空依赖的 useCallback，下一次调用读不到
-      // 上一轮 setState 后的闭包值，只能靠 ref（见 historyRef 声明处）。
-      historyRef.current = response.data;
-      setHistory(response.data);
-    } catch (error) {
-      console.warn('[WorkshopView] historyStatus threw (keeping previous):', error);
-    }
-  }, []);
+
+  // 暂存被更新（App 预热 / 扫描完成）→ 页面开着时跟上。只读暂存，不发请求。
+  // 有 diff 才 setState：引擎每次回的都是新对象，不能靠引用比。
+  useEffect(
+    () => workshopHistoryCache.subscribe((next) => {
+      setHistory((prev) => (prev && historyStatsEqual(prev, next) ? prev : next));
+    }),
+    [],
+  );
 
   const loadSettings = useCallback(async () => {
     try {
@@ -889,9 +914,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
-    void loadHistory();
+    // 「已审阅」统计：**这里不发请求**（2026-12-01 口径）。值来自 `useState` 的初值
+    // （= 暂存），之后的更新全靠上面 `workshopHistoryCache.subscribe` 那个订阅 ——
+    // 订阅与本 effect 同一次提交里建立，中间没有「漏掉一次更新」的窗口。
     void loadSettings();
-  }, [loadList, loadHistory, loadSettings]);
+  }, [loadList, loadSettings]);
 
   /**
    * 【2026-10-31】引擎 cron 自动扫描完成 → 强制校准列表与扫描状态。
@@ -908,13 +935,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * · 事件不带扫描结果，空转扫描（游标已最新）也会触发一次校准——list 很便宜，可接受；
    *   刻意不做「只在出提案时才刷」的筛选：事件 payload 里没有 ideas 计数，客户端
    *   自查就得再拉一遍，不如直接拉列表。
+   * · 【2026-12-01】「已审阅」统计**这里不再自己拉**：App.tsx 的常驻订阅在同一事件里
+   *   调 `prefetchWorkshopHistory` 写暂存，本组件通过 `workshopHistoryCache.subscribe`
+   *   跟上（见上面那个 effect）。两边都拉就是同一个请求发两遍。
    */
   useEffect(
     () => window.electron.skillWorkshop.onHistoryScanFinished(() => {
       void loadList();
-      void loadHistory();
     }),
-    [loadList, loadHistory],
+    [loadList],
   );
 
   // 选中项变化就补一次详情（已缓存的直接命中，不重复请求）。
@@ -1173,7 +1202,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       if (response?.success) {
         // 扫完两边都要刷：提案列表、以及「扫描中 / 尚未扫描」角标（都读引擎侧状态）。
         await loadList();
-        await loadHistory();
+        // 【2026-12-01】统计直接用 `historyScan` 的响应，**不再多发一次 historyStatus**：
+        // 引擎 `runSkillHistoryScan` 返回的就是完整的 `SkillHistoryScanResult`（累计值 +
+        // 本批值），与 `historyStatus` 读的是同一份落库状态。写进暂存后，组件靠
+        // `workshopHistoryCache.subscribe` 跟上，下次进工坊第一帧也是这个新数字。
+        if (response.data) commitWorkshopHistoryStats(response.data);
         // 【2026-10-27 用户定案】原话：「我刚才在第一次的时候，来回在技能工坊，点击好几次了，
         // 我看到上面提示说扫描完成了，结果数据没更新你明白么？**要么你更新完了给我提示要么**」。
         //
@@ -1205,12 +1238,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       // 再转下去就是死循环。
       if (response?.engineNotReady) return false;
       if (!silent) notify(explainFailure(response), 'error');
-      void loadHistory();
+      // 扫描失败但引擎侧可能已经推进了状态（扫到一半被掐）⇒ 重新取一次写暂存。
+      void prefetchWorkshopHistory();
       return true;
     } catch (error) {
       console.warn('[workshop:scan] history scan threw:', error);
       if (!silent) notify('扫描失败，稍后可重试', 'error');
-      void loadHistory();
+      void prefetchWorkshopHistory();
       return true;
     } finally {
       scanInFlightRef.current = false;
@@ -1407,13 +1441,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   };
 
   /** 写动作成功后列表与详情都可能变（状态跃迁、reconcile），一起刷新，并把新列表交回调用方。 */
+  // 【2026-12-01】这里不再刷「已审阅」统计：采纳 / 不采纳 / 修改只改提案状态，
+  // 「审阅了多少个会话」是扫描的累计量，不随写动作变 —— 原来那一发 historyStatus 是白发的。
   const refreshAfterMutation = async (proposalId: string): Promise<SkillProposalManifestEntry[]> => {
     setDetails((prev) => {
       const next = { ...prev };
       delete next[proposalId];
       return next;
     });
-    const [next] = await Promise.all([loadList(), loadDetail(proposalId, true), loadHistory()]);
+    const [next] = await Promise.all([loadList(), loadDetail(proposalId, true)]);
     return next;
   };
 
