@@ -68,7 +68,16 @@ export function withManagedOpenClawModelPolicy(
   let deferred = false;
   const managedAllowlist = previousPolicy && Object.keys(previousPolicy).length === 1
     && previousRefs.length > 0 && matchesModelRefs(previousPolicy.allow, previousRefs);
-  if (managedAllowlist || (policy === undefined && previousMigrations?.modelPolicyAllowlist !== true)) {
+  // [2026-12-01] 「白名单不存在 + 迁移标记=true」也必须进刷新块。
+  // 旧条件在这个状态下两支同时为假 → 刷新块永远跳过，白名单再也建不回来，而
+  // 引擎对「无 modelPolicy」的语义是全部放行：服务端下架的模型照样能跑（现场
+  // a797b70c，线上 1.2.0，定时任务在「模型已不可用」红字下跑成「成功」）。
+  // 原设计假设 models 表只会增加；目录会下架模型后该假设不再成立。
+  // 重建内容 = 当前 models 表的全部键；空表 / 含无法物化的 ref 时下方两道守卫
+  // 仍不写白名单（空 allow 在引擎里 = 全部拒绝）。
+  // 用户手写的白名单（policy 存在且不是托管形态）仍由 managedAllowlist===false 且
+  // policy!==undefined 挡在刷新块之外，原样保留。
+  if (managedAllowlist || policy === undefined) {
     deferred = !canMaterializeModelRefs(nextRefs, defaults?.models);
     // Reuse the existing order when the set is unchanged to avoid a write just
     // because OpenClaw serialized an equivalent allowlist in a different order.

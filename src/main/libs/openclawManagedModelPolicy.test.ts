@@ -85,10 +85,56 @@ describe('legacy model policy compatibility', () => {
     expect(next.meta?.migrations?.modelPolicyAllowlist).toBe(true);
   });
 
-  test('keeps a migrated unrestricted model map unrestricted', () => {
+  // [2026-12-01 改口径] 旧行为（「已迁移且无白名单 → 永远保持不受限」）已废：
+  // 那正是服务端下架模型后引擎照样放行的漏洞。现在这个状态会重建白名单，
+  // 见下方「rebuilds the managed allowlist …」用例。这里只剩迁移标记的护栏：
+  // models 表里全是无法物化的 ref 时，不写白名单、并把标记清掉（引擎契约：
+  // 无标记时它自己把 models 表当白名单，不清会让旧表静默降级成元数据）。
+  test('clears the migration marker when a migrated unrestricted map cannot be materialized', () => {
     const previous = fixture(['custom_0/DeepSeek V4 Pro']);
     previous.meta = { migrations: { modelPolicyAllowlist: true } };
     const next = sync(previous);
+    expect(next.agents.defaults.modelPolicy).toBeUndefined();
+    expect(next.meta?.migrations?.modelPolicyAllowlist).toBeUndefined();
+    expect(sync(next)).toEqual(next);
+  });
+
+  // [2026-12-01] 现场 a797b70c（线上 1.2.0）：定时任务钉的模型被服务端目录下架后，
+  // 轮次仍在「模型已不可用」红字下跑成「成功」。客户端三道闸全部命中，但到点轮次是
+  // 引擎调度器自己跑的——唯一能拦住它的，是引擎自带的 modelPolicy.allow（不在白名单
+  // = model not allowed，根本不调模型）。而该机 openclaw.json 里 modelPolicy 整个不存在
+  // + meta.migrations.modelPolicyAllowlist=true：旧逻辑在这个状态下两个入口条件同时为假，
+  // 刷新块永远跳过，白名单再也建不回来 = 引擎对任何模型都放行。
+  // 修复：这个状态也要重建白名单，内容 = 当前 models 表的全部键。
+  test('rebuilds the managed allowlist for a migrated unrestricted model map', () => {
+    const previous = fixture(['custom_0/DeepSeek V4 Pro']);
+    previous.meta = { migrations: { modelPolicyAllowlist: true } };
+    const next = sync(fixture(['qwen/qwen3.6-plus', 'custom_0/deepseek-v4-pro']), previous);
+    expect(next.agents.defaults.modelPolicy).toEqual({
+      allow: Object.keys(next.agents.defaults.models),
+    });
+    expect(next.meta?.migrations?.modelPolicyAllowlist).toBe(true);
+    // 重建后是标准托管态：再同步一次结果不变（不会每轮都写盘）。
+    expect(sync(next)).toEqual(next);
+  });
+
+  // 重建不得把非法 ref 写进白名单（引擎 v2026.8.1 会拒掉整份配置）：
+  // 仍走「整体推迟」的旧语义——不写白名单 + 清迁移标记（引擎契约，见上一条）。
+  test('defers rebuilding a migrated unrestricted map when a model ref cannot be materialized', () => {
+    const previous = fixture(['custom_0/DeepSeek V4 Pro']);
+    previous.meta = { migrations: { modelPolicyAllowlist: true } };
+    const next = sync(fixture(['qwen/qwen3.6-plus', 'custom_0/DeepSeek V4 Pro']), previous);
+    expect(next.agents.defaults.modelPolicy).toBeUndefined();
+    expect(next.meta?.migrations?.modelPolicyAllowlist).toBeUndefined();
+    expect(sync(next)).toEqual(next);
+  });
+
+  // models 表为空的安装（尚未拉到目录）：不建空白名单（引擎里空 allow 的语义是
+  // 「全部拒绝」，写进去会把所有对话拦死）。这是改动前后都必须成立的护栏。
+  test('never writes an empty allowlist when the model map has no entries', () => {
+    const previous = fixture([]);
+    previous.meta = { migrations: { modelPolicyAllowlist: true } };
+    const next = sync(fixture([]), previous);
     expect(next.agents.defaults.modelPolicy).toBeUndefined();
     expect(next.meta?.migrations?.modelPolicyAllowlist).toBe(true);
   });

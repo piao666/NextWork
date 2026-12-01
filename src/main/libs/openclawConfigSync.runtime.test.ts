@@ -361,15 +361,25 @@ describe('OpenClawConfigSync runtime config output', () => {
       expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
     });
 
-    test('keeps a migrated metadata-only model map unrestricted', async () => {
+    // [2026-12-01 改口径] 旧行为「白名单不存在 → 永远保持不受限」已废：引擎对
+    // 「无 modelPolicy」的语义是全部放行，服务端下架的模型照样能跑（现场
+    // a797b70c：定时任务在「模型已不可用」红字下跑成「成功」）。现在这个状态
+    // 会重建白名单，内容 = models 表全部键；重建后是标准托管态，再同步不写盘。
+    test('rebuilds the managed allowlist for a migrated metadata-only model map', async () => {
       const sync = await createSync();
       sync.sync('initial-model-policy');
       const config = writeGatewayModelPolicy();
       delete config.agents.defaults.modelPolicy;
       fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 
-      expect(sync.sync('skills-changed')).toMatchObject({ ok: true, changed: false });
-      expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).agents.defaults.modelPolicy).toBeUndefined();
+      expect(sync.sync('skills-changed')).toMatchObject({ ok: true, changed: true });
+      const rebuilt = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(rebuilt.agents.defaults.modelPolicy).toEqual({
+        allow: Object.keys(rebuilt.agents.defaults.models),
+      });
+      expect(rebuilt.meta.migrations).toEqual({ modelPolicyAllowlist: true });
+      expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual(rebuilt);
     });
 
     test('preserves policy and migration metadata during logout and model recovery', async () => {
