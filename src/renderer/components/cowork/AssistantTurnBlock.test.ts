@@ -912,6 +912,49 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).toContain('任务执行失败');
 });
 
+// 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎被杀
+// 重启，在飞轮落 `OpenClaw gateway client disconnected (tolerant window expired)`
+// （GatewayDisconnected）。界面上两处报错并排、说法还互相冲突：消息流红卡「AI
+// 引擎连接中断，请重试…」+ turn 底部红叉「任务执行失败」。根因在
+// resolveActiveCoworkError（GatewayDisconnected 误归系统级 → warning 不弹 →
+// 两个收起来路都不成立），那边已修；这里对拍钉住**最终效果**：warning 接管后
+// 红卡与失败行必须一起消失，而不是只收掉其中一个。
+const gatewayDisconnectedCopy = i18nService.t('coworkErrorGatewayDisconnected');
+const gatewayDisconnectedMessage: CoworkMessage = {
+  id: 'gw-disconnected',
+  type: 'system',
+  // 现场落库形态：content 是引擎原文，译文由渲染层按 errorKey 给出。
+  content: 'OpenClaw gateway client disconnected (tolerant window expired)',
+  timestamp: 2000,
+  metadata: { error: 'OpenClaw gateway client disconnected (tolerant window expired)' },
+};
+const renderGatewayDisconnectedTurn = (takenOver: boolean) => renderToStaticMarkup(
+  React.createElement(AssistantTurnBlock, {
+    turn: {
+      id: 'turn-gw-disconnected',
+      userMessage: { id: 'user-1', type: 'user', content: '生成一个 xlsx 记录本周开支', timestamp: 1000 },
+      assistantItems: [{ type: 'system' as const, message: gatewayDisconnectedMessage }],
+    },
+    activityTimeline: cronDroppedEntries,
+    // CoworkSessionDetail 的接线：两个属性都由 activeError 是否存在决定。
+    suppressFailureActivity: takenOver,
+    suppressedMessageIds: takenOver ? new Set([gatewayDisconnectedMessage.id]) : undefined,
+  }),
+);
+
+test('GatewayDisconnected: warning 未接管时红卡与「任务执行失败」行并排（修复前的现场形态）', () => {
+  const html = renderGatewayDisconnectedTurn(false);
+  expect(html).toContain(gatewayDisconnectedCopy);
+  expect(html).toContain('任务执行失败');
+});
+
+test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行一起收掉', () => {
+  const html = renderGatewayDisconnectedTurn(true);
+  expect(html).not.toContain(gatewayDisconnectedCopy);
+  expect(html).not.toContain(gatewayDisconnectedMessage.content);
+  expect(html).not.toContain('任务执行失败');
+});
+
 // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
 // 「这个任务已连续失败 3 次，接下来会自动换其他模型运行…」文案由主进程落库
 //（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在

@@ -226,19 +226,80 @@ test('报错之后只跟中性通知（如任务已暂停），warning 照挂', 
   expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
 });
 
+// 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎事件循环
+// 被占满 → 主进程杀网关重启 → 容忍窗口兜底把在飞轮全部判死，落
+// `OpenClaw gateway client disconnected (tolerant window expired)`。它此前误归
+// 系统级，warning 不弹 → 消息流红卡「AI 引擎连接中断，请重试…」与 turn 底部
+// 「任务执行失败」并排两条（用户原话「两个报错冲突了」「报错没有走warning组件」）。
+// 与 RuntimeReloaded / CronRunInterruptedByRestart 移出同款：这条报错只在轮次
+// **已被 reject** 之后才落库（非容忍路径 settleActiveTurnsForGatewayStop、容忍兜底
+// fallbackFromTolerantDisconnect；容忍窗口内恢复成功 recoverFromTolerantDisconnect
+// 不落报错），所以它是当前执行的终局判词，最新时照常上抬 warning。
+test('网关断连打死轮次的报错照常上抬 warning（GatewayDisconnected 非系统级）', () => {
+  const raw = 'OpenClaw gateway client disconnected (tolerant window expired)';
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '生成一个 xlsx 记录本周开支' }),
+    message({
+      id: 'e-gw-fallback',
+      type: 'system',
+      content: raw,
+      metadata: { error: raw },
+    }),
+  ]);
+
+  // 现场落库形态：只有 metadata.error、没有 errorKey（渲染层按原文回落分类）。
+  expect(result?.messageId).toBe('e-gw-fallback');
+  expect(result?.title).toBe(i18nService.t('coworkErrorGatewayDisconnected'));
+});
+
+test('带 errorKey 的 GatewayDisconnected 同样上抬 warning', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-gw-keyed',
+      type: 'system',
+      content: i18nService.t('coworkErrorGatewayDisconnected'),
+      metadata: {
+        isError: true,
+        error: 'OpenClaw gateway client disconnected',
+        errorKey: CoworkErrorI18nKey.GatewayDisconnected,
+      },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-gw-keyed');
+});
+
+test('GatewayDisconnected 之后对话推进，warning 收掉（回到历史卡片）', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-gw-old',
+      type: 'system',
+      content: i18nService.t('coworkErrorGatewayDisconnected'),
+      metadata: { error: 'OpenClaw gateway client disconnected' },
+    }),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
 // 2026-11-11 用户拍板：系统级报错（引擎启动 / 网关 / 会话基础设施，
 // SYSTEM_LEVEL_ERROR_KEYS）不上抬输入框上方的 warning —— warning 只承接
 // 「agent 输入交互 / 上下文输出」链路的报错；系统级报错留在对话流里渲染卡片
 //（AssistantTurnBlock 的 renderSystemMessage 照常出红卡）。
+// 2026-12-01 起样例换用 EngineNotReady：GatewayDisconnected 已移出系统级
+//（见上一组用例）—— 它是「这一轮已被打死」的终局判词，不再属于「引擎没起来」
+// 这类不上抬的基础设施事件。
 test('系统级报错不上抬输入框上方的 warning', () => {
+  const engineNotReadyCopy = i18nService.t('coworkErrorEngineNotReady');
   const gatewayError = message({
-    id: 'e-gateway',
+    id: 'e-engine-not-ready',
     type: 'system',
-    content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+    content: engineNotReadyCopy,
     metadata: {
       isError: true,
-      error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
-      errorKey: 'coworkErrorGatewayDisconnected',
+      error: engineNotReadyCopy,
+      errorKey: CoworkErrorI18nKey.EngineNotReady,
     },
   });
 
@@ -249,20 +310,43 @@ test('系统级报错不上抬输入框上方的 warning', () => {
 });
 
 test('系统级报错之后用户又发了消息，同样不弹 warning', () => {
+  const engineNotReadyCopy = i18nService.t('coworkErrorEngineNotReady');
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
     message({
-      id: 'e-engine',
+      id: 'e-engine-not-ready',
       type: 'system',
-      content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      content: engineNotReadyCopy,
       metadata: {
         isError: true,
-        error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
-        errorKey: 'coworkErrorGatewayDisconnected',
+        error: engineNotReadyCopy,
+        errorKey: CoworkErrorI18nKey.EngineNotReady,
       },
     }),
     message({ id: 'u2', type: 'user', content: '再试一次' }),
   ])).toBeNull();
+});
+
+// 真正「引擎没起来」的系统级事件不受 GatewayDisconnected 移出的影响。
+// ⚠️ GatewayConnectTimeout 不在此列：它 2026-11-17 起刻意不进系统级集合
+//（用户拍板「失败显示 warning 组件」），理由见 coworkErrorClassify.ts 枚举上的说明。
+test('GatewayDraining / ServiceRestart 等系统级 key 仍不上抬 warning', () => {
+  for (const key of [
+    CoworkErrorI18nKey.GatewayDraining,
+    CoworkErrorI18nKey.ServiceRestart,
+    CoworkErrorI18nKey.GatewayHeapOutOfMemory,
+  ]) {
+    const copy = i18nService.t(key);
+    expect(resolveActiveCoworkError([
+      message({ id: `u-${key}`, type: 'user', content: '帮我看下这个' }),
+      message({
+        id: `e-${key}`,
+        type: 'system',
+        content: copy,
+        metadata: { isError: true, error: copy, errorKey: key },
+      }),
+    ]), key).toBeNull();
+  }
 });
 
 // 2026-11-11 报障（历史错重放）：errorKey 落库（2026-10-12）**之前**的旧消息只有

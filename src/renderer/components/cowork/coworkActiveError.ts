@@ -432,8 +432,29 @@ export const isConversationOnlyError = (message: CoworkMessage): boolean => (
 const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   /** 引擎未就绪（会话建立时网关还没起来）。 */
   CoworkErrorI18nKey.EngineNotReady,
-  /** 引擎连接中断 —— 本机 gateway 断了，不是模型请求本身失败。 */
-  CoworkErrorI18nKey.GatewayDisconnected,
+  /**
+   * ⚠️ **不在这个集合里**：GatewayDisconnected「引擎连接中断 —— 已建立的连接
+   * 断了，这一轮被打死」。2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支
+   * 3b418c3a）：引擎事件循环被占满 → 主进程杀网关重启 → 容忍窗口兜底把在飞轮
+   * 全部 reject，落 `OpenClaw gateway client disconnected (tolerant window
+   * expired)`。它留在系统级集合里制造了 RuntimeReloaded / CronRunInterruptedByRestart
+   * 移出前**同款的连环问题**：① warning 不弹（用户原话「报错没有走warning组件」）；
+   * ② activeError 为空 → suppressFailureActivity 为假 → turn 底部「任务执行失败」行
+   * 照渲染，与消息流红卡「AI 引擎连接中断，请重试…」并排两条，且两处说法对不上
+   * （一处让重试、一处说任务失败；用户原话「两个报错冲突了」）。
+   *
+   * 为什么它属于「当前执行的终局判词」而不是「引擎没起来」的系统事件：这条报错
+   * **只在轮次已被 reject 之后才落库** —— 非容忍路径 `settleActiveTurnsForGatewayStop`
+   * 与容忍兜底 `fallbackFromTolerantDisconnect` 都是先结算轮次再 emit error；容忍
+   * 窗口内重连成功的 `recoverFromTolerantDisconnect` 不杀轮次、**不落报错**。所以
+   * 不存在「轮次还活着却挂 warning」的形态，最新时上抬 warning 是准确的。
+   *
+   * 注意分工（别顺手挪别的 key）：
+   *   - EngineNotReady / GatewayDraining / ServiceRestart 等仍留在集合里 —— 那些
+   *     是「引擎没起来 / 正在重启」的基础设施事件；
+   *   - GatewayConnectTimeout 刻意不进集合（2026-11-17 拍板「失败显示 warning
+   *     组件」，见 coworkErrorClassify.ts 枚举上的说明）。
+   */
   /** 引擎正在重启（draining）。 */
   CoworkErrorI18nKey.GatewayDraining,
   /** 引擎内存不足并已自动重启 —— 基础设施事件。 */
