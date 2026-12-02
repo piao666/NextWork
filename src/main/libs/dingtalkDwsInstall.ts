@@ -902,7 +902,7 @@ public class WinRaise {
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-  // HWND_TOPMOST=-1 / HWND_NOTOPMOST=-2；SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE = 0x0001|0x0002|0x0010
+  // HWND_TOPMOST=-1 / HWND_NOTOPMOST=-2. SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE = 0x0001|0x0002|0x0010
   public static readonly IntPtr TOPMOST = new IntPtr(-1);
   public static readonly IntPtr NOTOPMOST = new IntPtr(-2);
   public const uint SWP_NOACTIVATE_KEEP_BOUNDS = 0x0013;
@@ -944,11 +944,15 @@ try {
       if ($raised.Contains($key)) { continue }
       if ([WinRaise]::IsIconic($h)) { [void][WinRaise]::ShowWindow($h, 9) }
       [void][WinRaise]::TryForeground($h)
-      # 2026-12-02：只抬到前台一次不够。我们的授权窗是 modal（模态窗会一直压住其他窗口），
-      # 确认窗一失去焦点就被压回授权窗后面，而这里每个句柄只处理一次、不会再抬。
-      # 所以同时把确认窗设为置顶：不管焦点在哪，它都在最上层。
-      # 取消置顶有两道：主进程在授权结束时调 releaseDwsAuthConfirmWindows（主路径），
-      # 以及本脚本自然退出时的 finally（兜底）。主进程 stop() 是直接 kill，finally 不保证执行。
+      # 2026-12-02: SetForegroundWindow alone is not enough. Our auth window is modal and
+      # keeps covering other windows, so the confirm window drops behind it as soon as it
+      # loses focus, and this loop handles each window handle only once. Also make it
+      # TOPMOST so it stays above everything regardless of focus.
+      # The topmost flag is cleared two ways: releaseDwsAuthConfirmWindows in the main
+      # process when auth ends (primary), and the finally block below (fallback). stop()
+      # kills this process, so finally is not guaranteed to run.
+      # KEEP THIS SCRIPT PURE ASCII. Windows PowerShell 5.1 reads a BOM-less .ps1 in the
+      # system ANSI code page; non-ASCII bytes garble the here-string and Add-Type fails.
       $topmost = [WinRaise]::SetTopmost($h, $true)
       [void]$raised.Add($key)
       try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' raised hwnd=' + $h + ' topmost=' + $topmost) -Encoding UTF8 } catch {}

@@ -1,0 +1,61 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+/**
+ * 守卫：dingtalkDwsInstall.ts 里内嵌的 PowerShell 脚本必须是纯 ASCII。
+ *
+ * 事故（2026-12-02）：给授权确认窗的抬升脚本加置顶功能时，在脚本里写了中文注释。
+ * 脚本由主进程以 writeFileSync(path, body, 'utf8') 落盘（无 BOM），而 Windows
+ * PowerShell 5.1 读取无 BOM 的 .ps1 时按系统 ANSI 代码页（中文系统是 GBK）解析——
+ * UTF-8 的中文字节被读成乱码，一旦里面出现引号之类的字符，here-string 就被破坏，
+ * Add-Type 编译失败，脚本直接退出。结果是：置顶功能在源码里看起来一切正常，
+ * 抬升日志里 topmost= 却总是空的，确认窗始终没有置顶。
+ *
+ * 当时的排查教训：用「把脚本提取成另一个文件再执行」的方式验证是通过的，
+ * 因为那条路径没复现真实的落盘 + 读取过程。所以这条约束用测试直接守住源码。
+ *
+ * 不解析、不执行，只做字节级检查：快，且不依赖 PowerShell。
+ */
+const SOURCE_PATH = path.resolve(__dirname, 'dingtalkDwsInstall.ts');
+
+const source = readFileSync(SOURCE_PATH, 'utf8');
+
+/** 取出 `const NAME = String.raw\`…\`;` 的脚本正文；找不到时让测试直接失败。 */
+const extractRawScript = (name: string): string => {
+  const match = new RegExp(`const ${name} = String\\.raw\`([\\s\\S]*?)\`;`).exec(source);
+  if (!match) {
+    throw new Error(`未找到脚本常量 ${name}——如果它被改名或移走，请同步更新本测试`);
+  }
+  return match[1];
+};
+
+const nonAsciiLines = (script: string): string[] =>
+  script
+    .split('\n')
+    .map((line, index) => ({ line, number: index + 1 }))
+    .filter(({ line }) => /[^\x00-\x7F]/.test(line))
+    .map(({ line, number }) => `第 ${number} 行: ${line.trim().slice(0, 80)}`);
+
+describe('dingtalkDwsInstall 内嵌 PowerShell 脚本', () => {
+  it('授权确认窗抬升脚本是纯 ASCII', () => {
+    const script = extractRawScript('DWS_WINDOW_RAISE_PS1');
+    expect(nonAsciiLines(script)).toEqual([]);
+  });
+
+  it('取消置顶的内联脚本是纯 ASCII', () => {
+    // releaseDwsAuthConfirmWindows 里的那段：同样以 -Command 方式交给 PowerShell 5.1。
+    const script = extractRawScript('ps');
+    expect(nonAsciiLines(script)).toEqual([]);
+  });
+
+  it('抬升脚本确实包含置顶与取消置顶（防止被误删后退回只抬一次前台）', () => {
+    const script = extractRawScript('DWS_WINDOW_RAISE_PS1');
+    // 置顶：确认窗被模态授权窗盖住的问题靠它解决。
+    expect(script).toContain('[WinRaise]::SetTopmost($h, $true)');
+    // 脚本自然退出时取消置顶；主进程 stop() 的取消在 releaseDwsAuthConfirmWindows 里。
+    expect(script).toContain('[WinRaise]::SetTopmost([IntPtr]$h, $false)');
+    expect(script).toMatch(/topmost=' \+ \$topmost/);
+  });
+});
