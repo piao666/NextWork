@@ -132,55 +132,5 @@
 }
 .lobster-slides-chat-action:hover { background: var(--lobster-surface-raised); }
 
-/* The drawn slide. Office emboldens and slants fonts without those faces; the app shell turns
-   synthesis off, so slides turn it back on. */
-.lobster-slide { position: absolute; left: 0; top: 0; overflow: hidden; color: #000; font-synthesis: weight style; user-select: none; cursor: default; }
-.lobster-slide-shape { position: absolute; box-sizing: border-box; }
-.lobster-slide-group { left: 0; top: 0; width: 0; height: 0; overflow: visible; }
-.lobster-slide-geometry, .lobster-slide-fill, .lobster-slide-picture, .lobster-slide-graphic, .lobster-slide-chart { position: absolute; inset: 0; }
-.lobster-slide-chart { overflow: visible; background: #fff; }
-.lobster-slide-chart > svg { display: block; width: 100%; height: 100%; overflow: visible; }
-.lobster-slide-stroke { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.lobster-slide-picture { overflow: hidden; }
-.lobster-slide-picture img { position: absolute; max-width: none; user-select: none; }
-.lobster-slide-graphic {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px dashed rgba(0, 0, 0, .35);
-  background: rgba(0, 0, 0, .04);
-  color: rgba(0, 0, 0, .55);
-  font-size: 14px;
-}
-.lobster-slide-text {
-  position: absolute;
-  left: 0;
-  top: 0;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  overflow: visible;
-  overflow-wrap: break-word;
-  tab-size: 72px;
-  outline: none;
-}
-.lobster-slide-text[contenteditable="true"] { cursor: text; user-select: text; }
-.lobster-slide-paragraph { margin: 0; }
-.lobster-slide-paragraph[data-bullet]::before {
-  content: attr(data-bullet);
-  display: inline-block;
-  min-width: var(--lobster-bullet-width, 0);
-  padding-right: var(--lobster-bullet-gap, 0);
-  text-indent: 0;
-  color: var(--lobster-bullet-color, inherit);
-  font-family: var(--lobster-bullet-font, inherit);
-  font-size: var(--lobster-bullet-size, 1em);
-}
-/* The app styles tables in chat content; a slide's table starts from nothing. */
-.lobster-slide .lobster-slide-table { position: absolute; left: 0; top: 0; margin: 0; border-collapse: collapse; border-spacing: 0; table-layout: fixed; }
-.lobster-slide-cell { box-sizing: border-box; }
-.lobster-slide-text.lobster-slide-cell-text { position: static; display: block; }
-.lobster-slide-prompt { pointer-events: none; color: rgba(0, 0, 0, .45); }
-.lobster-slide-editing .lobster-slide-prompt { display: none; }
-.lobster-slide-empty-placeholder { outline: 1px dashed rgba(0, 0, 0, .3); outline-offset: -1px; }
-.lobster-slide-editing { z-index: 1; }
+/* The drawn slide itself is styled in services/office/slides/slidesSlide.css, which the share
+   snapshot reuses; SlidesFileEditor imports both. */

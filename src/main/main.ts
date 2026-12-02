@@ -11730,8 +11730,12 @@ if (!gotTheLock) {
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
+    const startedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
+      console.info(
+        `[HtmlShare] update from artifact file: share ${options.shareId}, ${options.sourceType}, file ${options.fileName || 'inline'}`,
+      );
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
       const packaged = await packageArtifactFile({
         sourceType: options.sourceType,
@@ -11741,6 +11745,11 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      console.info(
+        `[HtmlShare] update packaged in ${Date.now() - startedAt}ms: entry ${packaged.entryFile}, `
+          + `${packaged.totalBytes} bytes, ${packaged.totalFiles} file(s), sourceSha256 ${packaged.sourceSha256}`
+          + `${packaged.warnings.length ? `, warnings: ${packaged.warnings.join('; ')}` : ''}`,
+      );
       const publicationSourceType = getArtifactFilePublicationSourceType(
         options.sourceType,
         packaged,
