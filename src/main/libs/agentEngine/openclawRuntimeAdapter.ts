@@ -5565,11 +5565,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 那一刻的错误只是中间态。窗口走完仍没有新一轮 run 才判定它真的停了，
    * 落回常规失败路径。
    *
-   * 取值依据（2026-09-28 本机实测）：12:59:31 那一轮失败于插件世代切换窗口
+   * 取值依据（2026-09-28 本机实测）：当时这里还挂起 RuntimeReloaded，取的是它的
+   * 样本 —— 12:59:31 那一轮失败于插件世代切换窗口
    * （`prepared model runtime plugin generation was superseded`），13:02:29
    * 引擎重启完成后同一任务自动补跑，间隔 178 秒 —— 那次的引擎启动本身极慢
    * （`startup milestone (218924ms since spawn)`），属于偏长的一档。5 分钟
    * 在它之上留了余量。
+   *
+   * 2026-12-02 起 RuntimeReloaded 不再挂起（见 isSelfHealingCronRunError），这个
+   * 窗口只服务 AuthMissing（实测 15 秒自愈），沿用 5 分钟未调。
    *
    * 不要再往小调：调小了等于窗口还没走完就落库，用户又会在「还在自动重试」
    * 的时候看到红字报错（这正是这块要修的症状）。
@@ -11813,7 +11817,8 @@ this.logAssistantModelLabel(
    *
    * 权衡（为什么不先等空闲）：重投触发引擎 config reload，理论上可能把**其他**
    * 会话正在跑的轮 supersede（prepared model runtime 换代，见 configSyncGate 的
-   * 0926 案例）。但那种失败可自愈重试（RuntimeReloaded 文案「稍后会自动重试」），
+   * 0926 案例）。但那种失败会如实落 RuntimeReloaded 报错条（输入框上方 warning
+   * 带「重试」，用户点一下即可），
    * 而不重投的代价是本分身在网关下次重启前**完全不可用**——两者不对等。且
    * fallback 延迟重启同样会 reload，副作用本来就有，不因这条恢复路径新增。
    */
@@ -15719,7 +15724,8 @@ this.logAssistantModelLabel(
    *   - payload 不是对象，或 `action !== 'finished'`；
    *   - 解析不出 cron 会话 key，或本地没有/建不出对应会话。
    *   正常路径的终态：
-   *   - 失败但属于「引擎自己会补跑」的那类（`RuntimeReloaded`）→ **挂起**，
+   *   - 失败但属于「引擎自己会补跑」的那类（只剩 `AuthMissing`；`RuntimeReloaded`
+   *     2026-12-02 起走下面那条）→ **挂起**，
    *     既不置状态也不写错误消息，等持有窗口的结果（见
    *     holdSelfHealingCronFailure），然后 return；
    *   - 其它失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条
@@ -17627,15 +17633,13 @@ this.logAssistantModelLabel(
 
   /**
    * 这类 cron 失败是不是「引擎自己会补跑」的
-   *（见 CoworkErrorI18nKey.RuntimeReloaded / CoworkErrorI18nKey.AuthMissing）。
+   *（见 CoworkErrorI18nKey.AuthMissing）。
    *
    * 判据取**归类结果**，不匹配引擎原文措辞 —— 原文随引擎版本变，而归类规则
    * 集中在 coworkErrorClassify 的 ERROR_RULES 里（同一条规则也管普通对话，
    * 语义经 2026-09-27 实机校准过）。
    *
-   * 收两条：
-   *   - RuntimeReloaded：插件世代在准备模型期间被换掉（配置同步、装/卸插件、
-   *     引擎重载都会触发）。2026-09-28 实测 12:59:31 失败 → 13:02:29 引擎补跑。
+   * 收一条：
    *   - AuthMissing（引擎原文 `No API key found for provider "lobsterai-server"`）：
    *     lobsterai-server 的 token 由 token proxy 托管，**不再作为环境变量注入**
    *     （见 claudeSettings.ts 的 resolveAllProviderApiKeys 注释），所以这条错误的
@@ -17647,16 +17651,34 @@ this.logAssistantModelLabel(
    *     后就被下一轮的判词整组顶掉（用户原话：「执行过程中有个报错的啥？
    *     一瞬间又没了？」）。
    *
-   * ⚠️ 只收这两条。CronRunInterruptedByRestart
+   * ⚠️ 不收 RuntimeReloaded（插件世代在准备模型期间被换掉）。2026-09-28 起曾收过
+   *（实测 12:59:31 失败 → 13:02:29 引擎补跑），2026-12-02 摘掉 —— 用户拍板
+   * 「因为我们有重试按钮，报错了用户自己重试就行了」。诊断包 71b61898
+   *「学习总结」（NextWork 1.2.0，09:40 那轮）给出三条理由：
+   *   ①「引擎会补跑」这个前提在这条路上不成立：同一场失败主进程日志原话
+   *     「NO auto-retry hook claims this failure (errorKey=coworkErrorRuntimeReloaded);
+   *     the run stays error until the user re-runs it」，该机近 8 天引擎自己补跑 0 次，
+   *     唯一一次「补跑」是用户手点的重试。
+   *   ② 挂起实际也没挂住：cron finished 事件（09:40:28）走了挂起，引擎迟到的
+   *     chat.error（09:40:43）从 handleChatError 另一条出口进来，那条路不看挂起表，
+   *     照旧置 error + 落报错条。warning 能弹全靠这条迟到事件，纯属碰巧；它不来
+   *     的形态就是转圈 5 分钟、一声不吭。
+   *   ③ 挂起与「最新的报错走 warning 组件」的既定口径（2026-11-11 / 11-20 /
+   *     11-24 / 12-01 多次拍板）正面冲突：挂起期间不落错误消息，warning 没有
+   *     数据源。立刻落条 = warning 立刻弹，按钮恒为「重试」。
+   * 现在这类失败与其余 cron 失败同路：置 error、落带 errorKey 的报错条。
+   *
+   * ⚠️ 也不收 CronRunInterruptedByRestart
    *（「本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行
    *   过程中应用退出或被重启。」，2026-11-11 起与 CronRunNoResult 同句）看着像
    * 同类，其实是**终态** —— 没有任何东西会替用户补跑，必须立刻报出来。
    * 别把这条也并进来，那样用户重启 app 打断的任务会既没结果也不报错。
    */
   private isSelfHealingCronRunError(rawError: string): boolean {
-    const key = classifyErrorKey(rawError);
-    return key === CoworkErrorI18nKey.RuntimeReloaded
-      || key === CoworkErrorI18nKey.AuthMissing;
+    // ⚠️ 这里只剩 AuthMissing。别把 RuntimeReloaded 加回来 —— 理由见上面的注释；
+    // 判据：main 日志「holding the error until the automatic retry window closes」
+    // 不该再跟着 errorKey=coworkErrorRuntimeReloaded 出现。
+    return classifyErrorKey(rawError) === CoworkErrorI18nKey.AuthMissing;
   }
 
   /**
@@ -17714,14 +17736,14 @@ this.logAssistantModelLabel(
    *
    * 为什么必须挂起：这类失败的共同点是**引擎/调度器还会替用户再跑一轮**，当场落错误
    * 只会把一条属于中间态的异常摆到用户面前。
-   *   - RuntimeReloaded 的文案自己就写着「稍后会自动重试」，引擎确实会补跑 ——
-   *     2026-09-28 本机实测，12:59:31 这一轮失败于插件世代切换窗口
-   *    （`prepared model runtime plugin generation was superseded`），13:02:29 引擎
-   *     重启完成后同一任务自动补跑（`Status error -> running`），间隔 178 秒。
    *   - AuthMissing（`No API key found for provider "lobsterai-server"`）是凭证送达
    *     引擎之前的瞬态，文案却是「请重启应用或重新登录」——把用户支去干一件没用的事。
-   *     它的实测证据、为什么必然自愈、以及为什么只收这两条，见
-   *     isSelfHealingCronRunError 的注释。
+   *     它的实测证据、为什么必然自愈，以及为什么现在只收这一条（RuntimeReloaded
+   *     2026-12-02 起不再挂起），见 isSelfHealingCronRunError 的注释。
+   *   - 历史：RuntimeReloaded 曾在这里挂起（2026-09-28～12-02）。当时的依据是文案
+   *     写着「稍后会自动重试」+ 本机实测 12:59:31 失败、13:02:29 引擎重启完成后
+   *     同一任务自动补跑（间隔 178 秒）。线上诊断包 71b61898 推翻了前提：没有
+   *     任何自动重试认领这类失败，挂起 5 分钟只是在用户面前藏起一条该立刻报的错。
    * 旧行为把这条失败当场落成错误条 + 红色状态，用户看到的是「已取消，稍后会自动
    * 重试」和下面「模型仍在响应，请耐心等待… 2m 2s」并排 —— 两条属于**不同 run**
    * 的相反结论堆在一起，用户的判词是「我模型正常，上来就报错」「这块加载过程怎么

@@ -148,12 +148,13 @@ test('lifecycle: a run killed by the engine startup watchdog maps to the cron se
 });
 
 // 上条的边界：这条规则只认「isolated agent + 准备阶段」的完整词组，不能把相邻的
-// 超时 / 运行时判据抢过来 —— 那些各有各的 key 与处置（换模型 / 自动重跑 / 挂起）。
+// 超时 / 运行时判据抢过来 —— 那些各有各的 key 与处置（换模型 / 自动重跑 / 立刻报错）。
 test('lifecycle: the cron setup timeout rule does not steal neighbouring timeout or runtime verdicts', () => {
   // 模型响应超时（BUG-004：同模型自动重跑靠它）。
   expect(classifyError('LLM request timed out')).toBe('coworkErrorModelResponseTimeout');
   expect(classifyError('LLM request failed.')).toBe('coworkErrorModelRequestFailed');
-  // 插件世代被取代 —— isSelfHealingCronRunError 靠它挂起失败、等引擎补跑。
+  // 插件世代被取代 —— 归 RuntimeReloaded（2026-12-02 起不再被 cron 出口挂起，
+  // 立刻落报错条走 warning，见 isSelfHealingCronRunError）。
   expect(classifyError('prepared model runtime plugin generation was superseded'))
     .toBe('coworkErrorRuntimeReloaded');
   // 真正跑到墙钟上限的那条（引擎另一条常量）不归这条规则 —— 它靠「时长贴上限」

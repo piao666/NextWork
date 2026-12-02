@@ -358,7 +358,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 断言「更新了配置或插件」在睡眠场景是谎话——错误串本身（PreparedModelRuntime
     // OwnerNotPublishedError）不含成因证据，分类层无从分辨，所以把成因并列写进
     // 文案。语义红线不动：仍是「可自愈 + 用户不必操作」。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-12-02 用户拍板] 「稍后会自动重试，无需操作」是空头支票，删掉：诊断包
+    // 71b61898（学习总结，09:40:28 那轮）日志原话「NO auto-retry hook claims this
+    // failure (errorKey=coworkErrorRuntimeReloaded)」—— 没有任何自动重试认领这类
+    // 失败，该机近 8 天引擎自己补跑 0 次，用户看到的是一直停着的红字。用户原话
+    // 「因为我们有重试按钮，报错了用户自己重试就行了」：warning 上恒带「重试」，
+    // 文案改指这个出路。同批取消 cron 出口的 5 分钟挂起（isSelfHealingCronRunError）。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。',
     // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被两个页面按两个 key
     // 渲染，旧文案「应用重启导致这次任务被中断…重新运行一次即可」与详情页
@@ -1099,8 +1105,9 @@ browserCredentialApprovalHeader: 'Saved login',
     // in the session as the literal key name and the renderer's isNamedCauseCopy
     // can't match it, so the error banner never shows (see the ⚠️ on the Chinese
     // coworkErrorAuthMissing entry).
+    // [2026-12-02] 与中文同步：不再承诺自动重试，改指错误条上的「重试」。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. Click Retry to run it again.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     // A regular chat turn (not a scheduled task) cut off by the app quitting or

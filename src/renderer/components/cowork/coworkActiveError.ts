@@ -490,6 +490,14 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 重试 —— main 日志原话「the run stays error until the user re-runs it or the
    * next schedule cycle fires」，连「稍后会自动重试」那句文案在这条路上都不成立），
    * 语义上属于终局型执行失败，不是引擎侧可自愈的瞬态。
+   *
+   * [2026-12-02 补齐] 上面这两处「不成立」当天在主进程侧落地（诊断包 71b61898
+   *「学习总结」，用户原话「因为我们有重试按钮，报错了用户自己重试就行了」）：
+   * ① cron 出口不再把 RuntimeReloaded 挂起 5 分钟（isSelfHealingCronRunError 只剩
+   *   AuthMissing）—— 此前它挂起、不落报错条，warning 全靠引擎迟到的 chat.error
+   *   从另一条出口补落，纯属碰巧；现在立刻落条 = warning 立刻有数据源；
+   * ② 文案「稍后会自动重试，无需操作」改为「请点击重试」。
+   * 本文件的判定一行没动：报错条带上 errorKey 落库，这里就上抬 warning。
    */
 
   /**

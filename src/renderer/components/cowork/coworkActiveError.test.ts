@@ -426,7 +426,7 @@ test('应用重启打断任务轮的报错照常上抬 warning', () => {
 // CronRunInterruptedByRestart 当年移出同款：它就是刚点重试那一轮的当前执行报错，
 // 最新时照常上抬 warning —— 两处重复一起收敛。
 test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded 非系统级）', () => {
-  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。';
   const runtimeReloaded = message({
     id: 'e-runtime-reloaded',
     type: 'system',
@@ -448,6 +448,93 @@ test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded
   // 与 suppressedMessageIds（收流内系统卡片）—— 双文案从判定链根上消解。
   expect(result?.messageId).toBe('e-runtime-reloaded');
   expect(result?.cronJobId).toBe('job-1');
+});
+
+// ─── 2026-12-02（诊断包 定时 学习总结 71b61898，线上 NextWork 1.2.0）──────────
+//
+// 用户原话：「这块定时任务执行，报错了，为啥没走warning组件？」→ 拍板「修，应该
+// 走 warning 组件显示」「因为我们有重试按钮，报错了用户自己重试就行了」。
+//
+// 现场形状（messages.jsonl 末尾四条，逐字按诊断包还原）：上一轮收尾的 thinking
+// → 本轮任务入口 user（pendingScheduledTaskRun）→ **一条** system 报错（带
+// errorKey=coworkErrorRuntimeReloaded + cronJobId + errorDetail.rawErrorMessage）
+// → 用户点重试后新一轮的入口 user。这条报错在渲染层本来就会上抬 warning（上一条
+// 用例早已覆盖非系统级）；本案病根在主进程 —— cron 出口把这类失败挂起 5 分钟
+// 等一个不存在的自动重试，报错条全靠引擎迟到的 chat.error 从另一条出口补落。
+// 这组锁的是**拍板后的展示结果**，以及「对话推进后 warning 收掉、报错回到历史」。
+describe('2026-12-02 引擎重启打断定时任务首轮：报错走 warning，出路是重试', () => {
+  // 诊断包里的真实原文。
+  const rawError = 'prepared model runtime plugin generation was superseded for '
+    + 'C:\\Users\\TWT\\AppData\\Roaming\\NextWork\\openclaw-8.1\\state\\agents\\main\\agent';
+  const buildError = (copy: string) => message({
+    id: 'e-71b61898-first-run',
+    type: 'system',
+    content: copy,
+    metadata: {
+      error: copy,
+      errorKey: CoworkErrorI18nKey.RuntimeReloaded,
+      errorDetail: {
+        provider: 'lobsterai-server',
+        model: 'glm-5.3',
+        modelSource: 'lobsterai-plan',
+        rawErrorMessage: rawError,
+      },
+      cronJobId: '2306c101-e9bc-4ae7-b82a-17da9e765624',
+    },
+  });
+  const entry = (id: string, extra: Record<string, unknown> = {}) => message({
+    id,
+    type: 'user',
+    content: '[cron:2306c101-e9bc-4ae7-b82a-17da9e765624 学习总结] 请整理本周（周一至今天）的学习总结…',
+    metadata: extra,
+  });
+
+  test('报错是尾部最新一条时上抬 warning，带上任务 id（按钮动作=重跑该任务）', () => {
+    const error = buildError(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    const result = resolveActiveCoworkError([
+      entry('u-prev-run', { openclawCronRunEntryIndex: 0 }),
+      message({ id: 'a-prev-final', type: 'assistant', content: '上周总结已完成…', metadata: { isFinal: true } }),
+      entry('u-71b61898-first', { pendingScheduledTaskRun: true }),
+      error,
+    ], { sessionId: '71b61898-353a-443e-a19a-843f1714026e' });
+
+    expect(result?.messageId).toBe('e-71b61898-first-run');
+    expect(result?.cronJobId).toBe('2306c101-e9bc-4ae7-b82a-17da9e765624');
+    expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    // warning 接管：流内那张系统卡与底部「任务执行失败」行一并收掉，只显示一条。
+    expect(result?.suppressedMessageIds).toEqual(['e-71b61898-first-run']);
+  });
+
+  test('文案指向「重试」，不再承诺自动重试', () => {
+    const title = i18nService.t(CoworkErrorI18nKey.RuntimeReloaded);
+    // 空头支票（诊断包日志：NO auto-retry hook claims this failure）。
+    expect(title).not.toContain('自动重试');
+    expect(title).not.toContain('无需操作');
+    expect(title).toContain('请点击重试');
+  });
+
+  test('用户点重试、新一轮入口落库后：warning 收掉，报错回到历史', () => {
+    const error = buildError(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    const result = resolveActiveCoworkError([
+      entry('u-71b61898-first', { pendingScheduledTaskRun: true }),
+      error,
+      entry('u-71b61898-retry', { openclawCronRunEntryIndex: 0 }),
+    ], { sessionId: '71b61898-353a-443e-a19a-843f1714026e' });
+
+    expect(result).toBeNull();
+  });
+
+  test('存量会话里落着旧文案（「稍后会自动重试」）的报错条同样上抬 warning', () => {
+    // 1.2.0 及更早的包已经把旧文案写进了用户库（metadata.error / content）。
+    // 归类走 errorKey，不依赖文案 —— 升级后这些历史报错在尾部时照常弹 warning。
+    const legacyCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+    const result = resolveActiveCoworkError([
+      entry('u-legacy-first', { pendingScheduledTaskRun: true }),
+      buildError(legacyCopy),
+    ], { sessionId: 'legacy-session' });
+
+    expect(result?.messageId).toBe('e-71b61898-first-run');
+  });
 });
 
 // ─── 2026-12-01 测试反馈（诊断包 钉钉私聊 e9832650，Win 测试机 1.2.1）──────────

@@ -10200,6 +10200,16 @@ function findSurfacedSystemError(
   return messages.find(m => m.type === 'system' && m.metadata?.error);
 }
 
+function countSystemErrors(
+  store: ReturnType<typeof createReconcileStore>['store'],
+  sessionId: string,
+): number {
+  const messages = (store.getSession(sessionId) as unknown as {
+    messages: Array<{ type: string; metadata?: Record<string, unknown> }>;
+  }).messages;
+  return messages.filter(m => m.type === 'system' && m.metadata?.error).length;
+}
+
 test('a failed cron run classifies the conversation error card with the job-level verdict', () => {
   const { session, store, adapter } = setupFailedCronRunSession();
   // 清掉其他用例残留的全局 proxy 证据：主断言走的是文本自身的 PREDUCTION 数值
@@ -10229,6 +10239,143 @@ test('a failed cron run classifies the conversation error card with the job-leve
   // job 级判词（含两个金额）→ 与任务详情红字同一句「本轮预计消耗超出当前余额」。
   expect(surfaced?.content).toContain('本轮预计消耗超出当前余额');
   expect(surfaced?.content).not.toContain('没有生成回复');
+});
+
+// ─── 2026-12-02（诊断包 定时 学习总结 71b61898，线上 NextWork 1.2.0）──────────
+//
+// 用户原话：「这块定时任务执行，报错了，为啥没走warning组件？」→「修，应该走 warning
+// 组件显示」「因为我们有重试按钮，报错了用户自己重试就行了」。
+//
+// 病根：cron finished 出口把 RuntimeReloaded 挂起 5 分钟（holdSelfHealingCronFailure，
+// 不落报错条、不置 error），等一个不存在的自动重试 —— 同一场失败主进程日志原话
+// 「NO auto-retry hook claims this failure (errorKey=coworkErrorRuntimeReloaded)」。
+// warning 全靠引擎迟到的 chat.error 从 handleChatError 另一条出口补落（09:40:28
+// 挂起 → 09:40:43 才落条），那条路不看挂起表。这组锁：这类失败在 cron 出口**立刻**
+// 落条（= warning 立刻有数据源），挂起机制对 AuthMissing 原样保留。
+const RUNTIME_RELOADED_EVENT_ERROR
+  = 'prepared model runtime plugin generation was superseded for '
+    + 'C:\\Users\\TWT\\AppData\\Roaming\\NextWork\\openclaw-8.1\\state\\agents\\main\\agent';
+const AUTH_MISSING_EVENT_ERROR
+  = 'No API key found for provider "lobsterai-server"';
+
+test('cron run killed by an engine reload surfaces the error at once instead of holding it', () => {
+  const { session, store, adapter } = setupFailedCronRunSession();
+  const consoleLines: string[] = [];
+  const logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    consoleLines.push(args.map(String).join(' '));
+  });
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'error',
+        jobId: 'job-2306c101',
+        job: {
+          id: 'job-2306c101',
+          name: '学习总结',
+          sessionTarget: 'isolated',
+          agentId: 'main',
+          state: { lastError: RUNTIME_RELOADED_EVENT_ERROR, lastStatus: 'error' },
+        },
+        error: RUNTIME_RELOADED_EVENT_ERROR,
+        runId: 'run-0287e3b9',
+        sessionKey: 'agent:main:cron:job-2306c101:run:run-0287e3b9',
+      },
+    });
+
+    // 立刻按失败结算：会话 error + 一条带 errorKey 的 system 报错条。
+    expect(store.getSession(session.id)?.status).toBe('error');
+    const surfaced = findSurfacedSystemError(store, session.id);
+    expect(surfaced).toBeDefined();
+    expect(surfaced?.metadata?.errorKey).toBe(CoworkErrorI18nKey.RuntimeReloaded);
+    expect(surfaced?.metadata?.cronJobId).toBe('job-2306c101');
+    // 文案不再承诺自动重试，出路指向 warning 上的「重试」。
+    expect(surfaced?.content).toContain('请点击重试');
+    expect(surfaced?.content).not.toContain('自动重试');
+    // 没有被挂起：挂起那条日志一行都不该出现，挂起表里也没有这个会话。
+    expect(consoleLines.some(line => line.includes('holding the error until the automatic retry window'))).toBe(false);
+    expect(adapter.pendingSelfHealingCronFailures.has(session.id)).toBe(false);
+  } finally {
+    logSpy.mockRestore();
+    warnSpy.mockRestore();
+  }
+});
+
+test('a late chat error for the same reload-killed run does not add a second error card', () => {
+  // 现场 09:40:43：引擎迟到的 chat.error 照样会到。修复前它才是唯一落条的那条路；
+  // 修复后 cron 出口已经落过，这条路只该合并技术详情，不许再落第二条（否则用户在
+  // warning 和对话流里把同一句话读两遍）。
+  const { session, store, adapter } = setupFailedCronRunSession();
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'error',
+        jobId: 'job-2306c101',
+        job: { id: 'job-2306c101', sessionTarget: 'isolated', agentId: 'main' },
+        error: RUNTIME_RELOADED_EVENT_ERROR,
+        runId: 'run-0287e3b9',
+        sessionKey: 'agent:main:cron:job-2306c101:run:run-0287e3b9',
+      },
+    });
+    const afterCronExit = countSystemErrors(store, session.id);
+    expect(afterCronExit).toBe(1);
+
+    const turn = createActiveTurn(
+      session.id,
+      'agent:main:cron:job-2306c101:run:run-0287e3b9',
+      'run-0287e3b9',
+    );
+    adapter.activeTurns.set(session.id, turn);
+    adapter.handleChatError(session.id, turn, {
+      runId: 'run-0287e3b9',
+      state: 'error',
+      errorMessage: RUNTIME_RELOADED_EVENT_ERROR,
+    });
+
+    expect(countSystemErrors(store, session.id)).toBe(1);
+    expect(store.getSession(session.id)?.status).toBe('error');
+  } finally {
+    warnSpy.mockRestore();
+  }
+});
+
+test('the self-healing hold still covers a missing provider credential', () => {
+  // 只摘了 RuntimeReloaded。AuthMissing 是凭证送达前的瞬态、实测 15 秒自愈，挂起
+  // 原样保留 —— 这条锁住「别把整个挂起机制顺手拆了」。
+  const { session, store, adapter } = setupFailedCronRunSession();
+  const consoleLines: string[] = [];
+  const logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    consoleLines.push(args.map(String).join(' '));
+  });
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'error',
+        jobId: 'job-auth',
+        job: { id: 'job-auth', sessionTarget: 'isolated', agentId: 'main' },
+        error: AUTH_MISSING_EVENT_ERROR,
+        sessionKey: 'agent:main:cron:job-auth:run:run-auth',
+      },
+    });
+
+    expect(consoleLines.some(line => line.includes('holding the error until the automatic retry window'))).toBe(true);
+    expect(adapter.pendingSelfHealingCronFailures.has(session.id)).toBe(true);
+    expect(store.getSession(session.id)?.status).not.toBe('error');
+    expect(findSurfacedSystemError(store, session.id)).toBeUndefined();
+  } finally {
+    // 挂起项带 5 分钟定时器，收尾时清掉，别让它漏到后面的用例。
+    adapter.clearPendingSelfHealingCronFailures();
+    logSpy.mockRestore();
+    warnSpy.mockRestore();
+  }
 });
 
 test('a failed cron run falls back to the event-level error when the job state has none', () => {

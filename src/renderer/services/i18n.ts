@@ -2627,7 +2627,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // [2026-11-11 W1-4] 与 main/i18n 同步加了「或系统刚从睡眠唤醒」成因（1111 诊断
     // 包 04:26 实锤：host-thaw 唤醒渠道重启也会世代翻转杀轮）。两份中文文案必须
     // 一字不差（main 侧 t() 缺词条会落 key 字面量）。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-12-02 用户拍板] 「稍后会自动重试，无需操作」删掉（无自动重试认领这类
+    // 失败，见 main/i18n.ts 同条注释）；文案改指 warning 上的「重试」。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。',
     // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
     // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
@@ -7660,8 +7662,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被
     // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
     // [2026-11-11 W1-4] 与中文段同步补 "system woke from sleep" 成因。
+    // [2026-12-02] 与中文同步：不再承诺自动重试，改指 warning 上的「重试」。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. Click Retry to run it again.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     // A regular chat turn (not a scheduled task) cut off by the app quitting or
