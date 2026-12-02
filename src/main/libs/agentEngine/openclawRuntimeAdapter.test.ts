@@ -5938,6 +5938,87 @@ test('stopSession keeps a settled error status and skips the idle broadcast', ()
   expect(statusListener).not.toHaveBeenCalled();
 });
 
+test('stopSession（用户停止）在本轮最后一条消息上落 stoppedByUser', () => {
+  // 2026-12-01 诊断包 4eab20b0 配套：启动对账 markInterruptedTurns 按尾部形状
+  // 找「被应用打断、没出结果」的轮，而用户亲手停掉的轮尾部形状一模一样
+  // （user → thinking / tool_use，后面没有正文）—— 靠这个落库标记区分。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '做个pptx', timestamp: 1, metadata: {} },
+    { id: 'msg-2', type: 'tool_use', content: 'Using tool: exec', timestamp: 2, metadata: { toolName: 'exec' } },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-stop'));
+
+  adapter.stopSession(session.id);
+
+  // 既有字段保留，只多出标记。
+  expect(session.messages[1].metadata).toEqual({ toolName: 'exec', stoppedByUser: true });
+  // 上一轮的消息（本轮起点之前）不被打标。
+  expect(session.messages[0].metadata).toEqual({});
+});
+
+test('stopSession（用户停止）不打标到本轮起点之前的上一轮尾巴', () => {
+  // 本轮的 user 消息还没落库就已被停掉：尾部那条属于上一轮，不能把标记打到别人身上。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'tool_use', content: 'Using tool: exec', timestamp: 1, metadata: { toolName: 'exec' } },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-stop');
+  turn.startedAtMs = 1000; // 晚于尾部消息的 timestamp(1)
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.stopSession(session.id);
+
+  expect(session.messages[0].metadata).toEqual({ toolName: 'exec' });
+});
+
+test('stopAllSessions（退出应用）不落 stoppedByUser —— 这种轮启动后要补可重试的报错', () => {
+  // 现场 4eab20b0：模型刚发出第一个工具调用，用户退出应用。这一轮是被应用打断的，
+  // 打上 stoppedByUser 会被 markInterruptedTurns 当成「用户本意」排除掉 —— 界面于是
+  // 把「不再运行」显示成「已完成 · 4m 27s」，而模型一个字正文都没出。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '结合视频写个朋友圈文案', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2', type: 'assistant', content: '先检查文件', timestamp: 2,
+      metadata: { isThinking: true, isStreaming: false, isFinal: true },
+    },
+    { id: 'msg-3', type: 'tool_use', content: 'Using tool: exec', timestamp: 3, metadata: { toolName: 'exec' } },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-quit'));
+
+  adapter.stopAllSessions();
+
+  expect(session.messages[2].metadata).toEqual({ toolName: 'exec' });
+  // 停止本身照常生效。
+  expect(session.status).toBe('idle');
+  expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
 test('continueSession broadcasts the error session status when chat.send fails', async () => {
   const { adapter, session } = createRunTurnAdapter({
     chatSendError: new Error('gateway request timeout for chat.send'),

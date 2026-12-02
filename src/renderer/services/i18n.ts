@@ -2632,6 +2632,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
     // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 普通对话轮被应用退出 / 重启打断（不是定时任务）。只由主进程 resetRunningSessions
+    // 补标时落库，没有引擎原文可归类。与 main 侧同句，改一处必须改另一处。
+    coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
     // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
     // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
     // e9832650）。**模型从未被调用**。与 main 侧同句，改一处必须改另一处 ——
@@ -7661,6 +7664,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // A regular chat turn (not a scheduled task) cut off by the app quitting or
+    // restarting. Same wording as the main-process table.
+    coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
     // Engine startup watchdog killed the isolated agent before the model was ever
     // called. Same wording as the main-process table.
     coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',

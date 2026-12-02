@@ -7,6 +7,7 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
+import { CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 // 引擎的记账标记判据（`delivery-mirror` / `gateway-injected` 不是模型名）。
 // 本文件只用它来**识别并跳过**这类值，不产生任何新语义。定义与判据见该文件头。
 import { isOpenClawBookkeepingModel } from '../common/openclawModelMarkers';
@@ -683,6 +684,17 @@ export interface CoworkMessageMetadata {
    * 只在收口路径写，正常轮次永远没有。
    */
   interruptedByRestart?: boolean;
+  /**
+   * 这一轮是**用户亲手点停止**收的尾（2026-12-01 诊断包 4eab20b0 配套）。
+   *
+   * 只由 stopSession 写在这一轮最后一条消息上，落库。它存在的唯一理由是给
+   * resetRunningSessions 的「被打断轮」补标做排除：用户手动停掉的轮与「应用退出
+   * 打断的轮」尾部形状**一模一样**（user → thinking / tool_use，后面没有正文），
+   * 光看形状分不出来 —— 而前者是用户的本意，不该报错、更不该自动重试。
+   * 之前靠「会话状态还是 running」区分，可正常退出时 stopSession 会把状态改成
+   * idle，被打断的轮因此永远扫不到。正常跑完的轮、被应用打断的轮都没有这个字段。
+   */
+  stoppedByUser?: boolean;
   /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
   isGenerating?: boolean;
   /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
@@ -2382,6 +2394,132 @@ this.writeSessionProjections([id], () => {
       });
     }
     return resetCount;
+  }
+
+  /**
+   * 启动时给「被应用退出 / 重启打断、没出结果」的对话轮补一条**可重试**的错误
+   * （2026-12-01 诊断包 4eab20b0「结合视频写朋友圈文案」，Win 测试机 1.2.1）。
+   *
+   * 与上面 resetRunningSessions 的分工：那个负责把 running 复位成 idle，并给
+   * **状态仍是 running** 的会话补一条中性告知。它漏掉了本现场 —— 模型 18:26:37 刚
+   * 发出第一个工具调用，18:26:40 用户退出应用；退出流程的 stopSession 把会话状态
+   * 从 running 改成了 idle，于是那一轮一条标记都没补。渲染层 turn 头的判据是
+   * 「不在流式 且 耗时 > 0 → 已完成」，界面写着「已完成 · 4m 27s」，而模型全程只调了
+   * 一次、一个字正文都没出。用户原话「任务没产出就完成了？」
+   *
+   * 这里按**形状**找，不看会话状态（状态是 running 还是 idle，与这一轮有没有跑完无关）。
+   * 补的那条带 errorKey —— 这是和旧中性告知的本质区别：旧形态只有
+   * `kind: InterruptedTurn`，不 error-bearing、渲染层也没有任何分支认它，落了库界面上
+   * 也只是一行灰字。带上 TurnInterruptedByAppRestart 之后：错误条点亮、「重试」按钮
+   * 出现（重发上一条用户消息，与手动点重试同一条链路）、turn 头改写成「执行失败 · Xs」。
+   * 这一轮**没有任何东西会替用户补跑**（manuallyStoppedSessions 等全是进程内存，重启
+   * 即空），重试是唯一出路，所以必须给出入口。
+   *
+   * 被打断的两种尾部形状：
+   *   A. tool_use 结尾 —— 进程死在工具还在跑的时候；
+   *   B. thinking 结尾且这段思考已收尾 —— 模型卡在「想好了要干什么」与「真的去干」
+   *      之间（本案 18:24:48 → 18:26:37 那一分半，若退出再早几秒就是这个形状）。
+   *
+   * 排除面，每一项对应一种「尾部没有正文、但不该报错」的形态：
+   *   - 本轮带 `stoppedByUser`：用户亲手点停止 —— 是用户的本意，不是故障；
+   *   - 本轮已有 error-bearing 消息（isError / error / errorKey）：早已以失败收场并落过
+   *     报错，再补一条就是同一件事报两遍；
+   *   - 尾部是正常收尾：最后一条是有正文的 assistant、或 system、或 tool_result；
+   *   - 定时任务会话（scheduled_task_id 非空）：各有各的终态对账
+   *     （reconcileUnsurfacedInterruptedCronRun / surfaceDroppedCronRunNotice）。
+   *
+   * 幂等：补的那条自己是 error-bearing，下次启动命中第二个排除项，不会重复补。
+   *
+   * **不自动重试**（2026-12-01 用户拍板：走现成的 warning 组件 + 里面的「重试」按钮，
+   * 由用户点）。这一条补下去之后，输入框上方的 CoworkModelErrorNotice 因 activeError
+   * 非空自动出现，按钮走 handleRetryActiveError —— 重发上一条用户消息，与其它失败轮
+   * 同一条链路，渲染层一行不用改。不自动重发的原因：退出应用不记录意图，分不清
+   * 「被动被打断」与「发现任务写错了主动放弃」—— 后者自动重跑等于违背用户意愿，
+   * 还白白消耗额度。
+   *
+   * 返回补标的会话 id（调用方打日志用）。
+   */
+  markInterruptedTurns(): string[] {
+    const hits: string[] = [];
+    const sessions = this.getAll<{ id: string }>(
+      `
+      SELECT s.id FROM cowork_sessions s
+      WHERE COALESCE(TRIM(s.scheduled_task_id), '') = ''
+        AND EXISTS (
+          SELECT 1 FROM cowork_messages m
+          WHERE m.session_id = s.id
+          ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
+          LIMIT 1
+        )
+        AND (
+          SELECT m.type FROM cowork_messages m
+          WHERE m.session_id = s.id
+          ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
+          LIMIT 1
+        ) IN ('tool_use', 'assistant')
+      `,
+    );
+    for (const { id: sessionId } of sessions) {
+      // 尾部窗口：一轮里工具调用可能有几十个，取大一些以免轮起点落在窗口外。
+      const tail = this.getRecentSessionMessages(sessionId, 400);
+      const interruptedAt = this.findInterruptedTurnAt(tail);
+      if (interruptedAt === null) continue;
+      this.addMessage(sessionId, {
+        type: 'system',
+        content: t('coworkErrorTurnInterruptedByAppRestart'),
+        metadata: {
+          kind: CoworkSystemMessageKind.InterruptedTurn,
+          isError: true,
+          error: t('coworkErrorTurnInterruptedByAppRestart'),
+          errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+        },
+      // 时间戳回填为**被打断那一刻**，而不是现在。turn 头的耗时 = user 消息 → 本轮最后
+      // 一条消息：用现在的时刻会把停机时间整个算进去 —— 用户第二天才开机就会看到
+      // 「执行失败 · 16h」，而那一轮其实只跑了 4m 27s。
+      }, interruptedAt);
+      // 会话标成 error：左侧列表的红叉只认会话状态，与其它失败轮同一个样子。
+      // 不带 touchUpdatedAt —— 侧边栏排序不动。
+      this.updateSession(sessionId, { status: 'error' }, { touchUpdatedAt: false });
+      hits.push(sessionId);
+    }
+    return hits;
+  }
+
+  /**
+   * 这段会话尾部是不是「一轮被应用打断、没出结果」的形状（判据与排除面见
+   * markInterruptedTurns）。纯函数，只读 tail，不落库。
+   * 命中时返回**被打断的时刻**（本轮最后一条消息的时间戳，供补标回填）；否则 null。
+   */
+  private findInterruptedTurnAt(tail: readonly CoworkMessage[]): number | null {
+    const last = tail[tail.length - 1];
+    if (!last) return null;
+
+    const endsWithToolUse = last.type === 'tool_use';
+    const endsWithClosedThinking = last.type === 'assistant'
+      && last.metadata?.isThinking === true
+      && last.metadata?.isFinal === true;
+    if (!endsWithToolUse && !endsWithClosedThinking) return null;
+
+    // 本轮 = 最后一条 user 消息之后。找不到 user（窗口里全是 assistant）按整段算。
+    let turnStart = -1;
+    for (let index = tail.length - 2; index >= 0; index -= 1) {
+      if (tail[index].type === 'user') {
+        turnStart = index;
+        break;
+      }
+    }
+
+    for (let index = turnStart + 1; index < tail.length; index += 1) {
+      const metadata = tail[index].metadata;
+      // 用户亲手停的：不是故障。
+      if (metadata?.stoppedByUser === true) return null;
+      // 已经收过尾（落过报错 / 已经补过）：不重复。
+      if (metadata?.isError === true) return null;
+      if (typeof metadata?.error === 'string' && metadata.error.trim() !== '') return null;
+      if (typeof metadata?.errorKey === 'string' && metadata.errorKey.trim() !== '') return null;
+      if (metadata?.kind === CoworkSystemMessageKind.InterruptedTurn) return null;
+    }
+    return last.timestamp;
   }
 
   listRecentCwds(limit: number = 8): string[] {

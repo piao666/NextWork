@@ -154,6 +154,37 @@ export const CoworkErrorI18nKey = {
    */
   CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
   /**
+   * 普通**对话**的一轮被应用退出 / 重启打断，没有跑完、也没有任何结果
+   * （2026-12-01 测试现场，诊断包 4eab20b0「结合视频写朋友圈文案」，Win 测试机 1.2.1）。
+   *
+   * 与 CronRunInterruptedByRestart 是两回事：那条是**定时任务** run 的失败原文
+   * （引擎 `cron: job interrupted by gateway restart`）的归类；这条不是任何引擎
+   * 原文的归类 —— 它**只由主进程落库**（coworkStore.resetRunningSessions 的补标），
+   * 不进 ERROR_RULES。引擎对这个形态什么都不会说：应用退出把网关进程一起带走，
+   * 这一轮没有终态事件、没有 error、没有 final，对话里最后一条是 tool_use / thinking。
+   *
+   * 为什么必须补这条（现场链条）：模型 18:26:37 刚发出第一个工具调用，18:26:40 用户
+   * 退出应用。退出流程 stopSession 把会话状态从 running 改成 idle；重开后
+   * resetRunningSessions 只扫 `status='running'` 的会话 → 这一轮**永远扫不到**，
+   * 一条中断标记都没有。渲染层 turn 头的判据是「不在流式 且 耗时 > 0 → 已完成」，
+   * 于是界面写着「已完成 · 4m 27s」，而模型全程只被调了一次、一个字正文都没出。
+   * 用户原话「任务没产出就完成了？」。
+   *
+   * ⚠️ 不要并进 CronRunInterruptedByRestart：那条文案说的是「本次定时任务运行
+   * 失败」，普通对话轮顶着一顶定时任务的帽子是错话；两条 key 也分别喂给不同的
+   * 集合（那条在 TERMINAL_RUN_ERROR_KEYS，见 coworkActiveError）。
+   *
+   * ⚠️ 不要放进渲染侧 SYSTEM_LEVEL_ERROR_KEYS / CONVERSATION_ONLY_ERROR_KEYS /
+   * UNNAMED_CAUSE_ERROR_KEYS —— 进任何一个都会让错误条不弹、重试按钮没有
+   *（判据见 hasNamedCause 首行与 resolveActiveCoworkError）。这一轮**没有任何东西
+   * 会替用户补跑**（manuallyStoppedSessions 等全是进程内存，重启即空），重试是
+   * 唯一出路，warning 必须弹。
+   *
+   * 不进 ERROR_RULES 的后果已评估：hasNamedCause 首行按落库的 errorKey 判定
+   *（文案会漂移、key 不会），不需要原文规则。
+   */
+  TurnInterruptedByAppRestart: 'coworkErrorTurnInterruptedByAppRestart',
+  /**
    * 定时任务这一轮**还没开始跑就被引擎的启动看门狗掐掉**（isolated agent 的准备
    * 阶段超时）。引擎原文是固定前缀，后面可带阶段名（与引擎
    * openclaw/src/cron/execution-error-constants.ts 的三个常量一字不差，改任何一侧

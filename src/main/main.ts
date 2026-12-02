@@ -21219,6 +21219,28 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.log(`[Main] Reset ${resetCount} stuck cowork session(s) from running -> idle`);
     }
 
+    // [2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」] 给被应用退出打断、
+    // 没出结果的对话轮补一条**可重试**的报错。上面那个 resetRunningSessions 只处理
+    // 状态仍是 running 的会话 —— 正常退出时 stopSession 已把状态改成 idle，那种轮
+    // 一条标记都没有，界面于是把「不再运行」显示成「已完成 · 4m 27s」。
+    // 这里按尾部形状找（user → thinking / tool_use，后面没有正文），与状态无关。
+    // 必须排在 resetRunningSessions 之后：它会把命中的会话标成 error，先跑会被
+    // 后面的复位覆盖。独立 try —— 补标失败绝不能穿出 initApp（createWindow 永不执行）。
+    try {
+      const interruptedSessionIds = getCoworkStore().markInterruptedTurns();
+      if (interruptedSessionIds.length > 0) {
+        console.log(
+          '[InterruptedTurn] marked turns cut off by an app quit/restart as interrupted '
+          + `(retryable): count=${interruptedSessionIds.length}`,
+        );
+        for (const interruptedSessionId of interruptedSessionIds) {
+          console.log(`[InterruptedTurn] session=${interruptedSessionId}`);
+        }
+      }
+    } catch (error) {
+      console.error('[InterruptedTurn] failed to mark interrupted turns (startup continues):', error);
+    }
+
     // [2026-11-11 二次提速] 启动预读的第二趟：上一进程硬杀留下的
     // `status='running'` 会话刚被上面重置成 idle，reconcile 闸②（「会话还在跑，
     // 别抢答」）这才放行。第一趟没落条的那批在这里补上 —— 整条仍是「引擎冷启动

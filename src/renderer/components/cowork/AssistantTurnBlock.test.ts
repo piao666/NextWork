@@ -10,7 +10,7 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
-import type { ConversationTurn } from './messageDisplayUtils';
+import type { AssistantTurnItem, ConversationTurn } from './messageDisplayUtils';
 
 // renderToStaticMarkup 没有 redux Provider；单条目活动组直渲染步骤行后，
 // ToolCallGroup 的 useSelector 会被真正执行到（旧代码组折叠时行不渲染，
@@ -1077,6 +1077,86 @@ test('a turn settled by a real failure reports 执行失败, not 已完成, in i
   expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
   // 真因照常展示，与 turn 头说的是同一件事。
   expect(html).toContain(balanceCopy);
+});
+
+// 2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」：三条消息取自诊断包
+// messages.jsonl 的原值（时间戳、metadata 一字未改）。模型刚发出第一个工具调用，
+// 用户就退出了应用 —— 耗时 = user 消息 → 最后一条消息 = 4m 27s，与现场截图一致。
+describe('对话轮被应用退出打断的 turn 头（4eab20b0）', () => {
+  const renderHeader = (extraItem?: AssistantTurnItem) => {
+    const turn: ConversationTurn = {
+      id: 'turn-4eab20b0',
+      userMessage: {
+        id: 'ab517378',
+        type: 'user',
+        content: '结合视频，写个适合发朋友圈的文案\n\n输入文件: E:\\TWT\\zhuomianxiazai\\待删\\puppy_4s.mp4',
+        timestamp: 1796120530637,
+      },
+      assistantItems: [
+        {
+          type: 'assistant',
+          message: {
+            id: 'ba59db6c',
+            type: 'assistant',
+            content: '用户要结合视频写朋友圈文案。需要先看视频内容。',
+            timestamp: 1796120797478,
+            metadata: { isThinking: true, isStreaming: false, isFinal: true },
+          },
+        },
+        {
+          type: 'tool_group',
+          // 没有结果 —— 工具调用刚发出，应用就退出了。
+          group: {
+            type: 'tool_group',
+            toolUse: {
+              id: '7e63ef72',
+              type: 'tool_use',
+              content: 'Using tool: exec',
+              timestamp: 1796120797681,
+              metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_8bce' },
+            },
+            toolResult: null,
+          },
+        },
+        ...(extraItem ? [extraItem] : []),
+      ],
+    };
+    return renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+      turn,
+      headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+    }));
+  };
+
+  test('修复前的库形态（没有任何报错）：确实渲染成「已完成 · 4m 27s」', () => {
+    // 钉住 bug 现场：模型全程只调了一次、一个字正文都没出，turn 头却说已完成。
+    const html = renderHeader();
+    expect(html).toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '4m 27s'));
+  });
+
+  test('启动对账补标之后：turn 头改写成「执行失败 · 4m 27s」，耗时如实保留', () => {
+    const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+    const html = renderHeader({
+      type: 'system',
+      message: {
+        id: 'interrupted-notice',
+        type: 'system',
+        content: interruptedCopy,
+        // 补标的时间戳回填为被打断那一刻（主进程 markInterruptedTurns），所以耗时
+        // 仍是 4m 27s —— 不把停机时间算进去。
+        timestamp: 1796120797681,
+        metadata: {
+          kind: 'interrupted_turn',
+          isError: true,
+          error: interruptedCopy,
+          errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+        },
+      },
+    });
+    expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '4m 27s'));
+    expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor'));
+    // 不再说「任务执行失败」那种无出处的兜底话，原因与出路都在卡上。
+    expect(html).toContain(interruptedCopy);
+  });
 });
 
 test('a failure superseded by a later success in the same turn keeps the completed header', () => {

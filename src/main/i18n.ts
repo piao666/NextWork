@@ -364,6 +364,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 渲染，旧文案「应用重启导致这次任务被中断…重新运行一次即可」与详情页
     // 「常见原因是运行过程中应用退出或被重启」并排读起来是两种说法。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 普通对话轮被应用退出 / 重启打断（不是定时任务）。只由主进程 resetRunningSessions
+    // 补标时落库，没有引擎原文可归类。文案先说事实（没跑完、没结果）、再说原因、
+    // 最后给出路 —— 回答现场用户的「任务没产出就完成了？」。刻意不说模型故障：模型没问题。
+    // 与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
     // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
     // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
     // e9832650）。**模型从未被调用**，文案必须先说清这点 —— 旧兜底「任务执行出错」
@@ -1098,6 +1103,10 @@ browserCredentialApprovalHeader: 'Saved login',
       'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // A regular chat turn (not a scheduled task) cut off by the app quitting or
+    // restarting. Written only by resetRunningSessions; no engine text to classify.
+    // Same wording as the renderer table.
+    coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
     // Engine startup watchdog killed the isolated agent before the model was ever
     // called (engine text `cron: isolated agent setup timed out before runner
     // start`). Same wording as the renderer table.

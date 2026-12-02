@@ -20,6 +20,7 @@ vi.mock('electron', () => ({
 // ---------------------------------------------------------------------------
 import BetterSqlite3 from 'better-sqlite3';
 
+import { CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { AgentAvatarSvg, DefaultAgentAvatarIcon, encodeAgentAvatarIcon } from '../shared/agent/avatar';
 import { CoworkForkMode } from '../shared/cowork/constants';
@@ -1802,6 +1803,206 @@ test('resetRunningSessions marks a turn cut off mid-tool-call and leaves a clean
   const clean = lastOf('ended-clean');
   expect(clean.type).toBe('assistant');
   expect(clean.metadata).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// markInterruptedTurns —— 被应用退出打断、没出结果的对话轮补「可重试」的报错
+//（2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」）
+// ---------------------------------------------------------------------------
+
+/** 取会话最后一条消息的原始行。 */
+const lastRowOf = (id: string) => db.prepare(
+  'SELECT type, content, metadata FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
+).get(id) as { type: string; content: string; metadata: string | null } | undefined;
+
+const lastMetadataOf = (id: string) => JSON.parse(lastRowOf(id)?.metadata ?? '{}') as Record<string, unknown>;
+
+test('markInterruptedTurns 补报错：正常退出打断的轮（会话已是 idle，尾部 thinking + tool_use）', () => {
+  // 现场 4eab20b0 的真实形状：退出流程 stopSession 把会话改成 idle，
+  // resetRunningSessions 只扫 running → 一条标记都没有。
+  insertSession('quit-cut', 'main', 'A', 1);
+  store.addMessage('quit-cut', { type: 'user', content: '结合视频写个朋友圈文案' });
+  store.addMessage('quit-cut', {
+    type: 'assistant',
+    content: '用户要结合视频写朋友圈文案。需要先看视频内容。',
+    metadata: { isThinking: true, isStreaming: false, isFinal: true },
+  });
+  store.addMessage('quit-cut', {
+    type: 'tool_use',
+    content: 'Using tool: exec',
+    metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' } },
+  });
+
+  expect(store.markInterruptedTurns()).toEqual(['quit-cut']);
+
+  const marked = lastRowOf('quit-cut');
+  expect(marked?.type).toBe('system');
+  const metadata = lastMetadataOf('quit-cut');
+  expect(metadata.errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
+  expect(metadata.isError).toBe(true);
+  expect(metadata.error).toBe(marked?.content);
+  expect(metadata.kind).toBe(CoworkSystemMessageKind.InterruptedTurn);
+  // 没有任何东西会替用户补跑这一轮 —— 报错必须带「重试」出路。
+  expect(marked?.content).toContain('重试');
+  // 左侧列表的红叉只认会话状态。
+  expect(store.getSession('quit-cut')?.status).toBe('error');
+});
+
+test('markInterruptedTurns 补的那条时间戳回填为被打断那一刻，不含停机时间', () => {
+  // turn 头耗时 = user 消息 → 本轮最后一条消息。用补标时刻的话，用户第二天才开机
+  // 就会看到「执行失败 · 16h」，而那一轮其实只跑了 4m 27s。
+  const startedAt = Date.UTC(2026, 10, 30, 10, 22, 10); // 2026-12-01 18:22:10 北京时间
+  const cutAt = startedAt + 267_044;                    // 4m 27s 后被打断
+  const reopenedNextDay = cutAt + 20 * 60 * 60 * 1000;
+  insertSession('quit-ts', 'main', 'A', 1);
+  store.addMessage('quit-ts', { type: 'user', content: '写个文案' }, startedAt);
+  store.addMessage('quit-ts', { type: 'tool_use', content: 'Using tool: exec' }, cutAt);
+
+  const realNow = Date.now;
+  Date.now = () => reopenedNextDay;
+  try {
+    expect(store.markInterruptedTurns()).toEqual(['quit-ts']);
+  } finally {
+    Date.now = realNow;
+  }
+
+  const notice = store.getRecentSessionMessages('quit-ts', 1)[0];
+  expect(notice.timestamp).toBe(cutAt);
+  expect(notice.timestamp - startedAt).toBe(267_044);
+});
+
+test('markInterruptedTurns 幂等：同一会话再跑一次不重复补', () => {
+  insertSession('quit-idem', 'main', 'A', 1);
+  store.addMessage('quit-idem', { type: 'user', content: '做个pptx' });
+  store.addMessage('quit-idem', { type: 'tool_use', content: 'Using tool: exec' });
+
+  expect(store.markInterruptedTurns()).toEqual(['quit-idem']);
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(db.prepare("SELECT COUNT(*) AS n FROM cowork_messages WHERE session_id = 'quit-idem'").get()
+    .valueOf().n).toBe(3);
+});
+
+test('markInterruptedTurns：尾部只有已收尾的 thinking（模型卡在想和做之间）也算被打断', () => {
+  // 现场 18:24:48 → 18:26:37 那一分半模型毫无输出；退出再早几秒就是这个形状。
+  insertSession('quit-thinking', 'main', 'A', 1);
+  store.addMessage('quit-thinking', { type: 'user', content: '写个文案' });
+  store.addMessage('quit-thinking', {
+    type: 'assistant',
+    content: '先检查文件存在。',
+    metadata: { isThinking: true, isFinal: true },
+  });
+
+  expect(store.markInterruptedTurns()).toEqual(['quit-thinking']);
+});
+
+test('markInterruptedTurns 不误伤：用户亲手点停止的轮', () => {
+  // 与被打断的轮尾部形状一模一样，靠 stopSession 落的 stoppedByUser 区分。
+  insertSession('user-stopped', 'main', 'A', 1);
+  store.addMessage('user-stopped', { type: 'user', content: '做个pptx' });
+  store.addMessage('user-stopped', {
+    type: 'tool_use',
+    content: 'Using tool: exec',
+    metadata: { toolName: 'exec', stoppedByUser: true },
+  });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(lastRowOf('user-stopped')?.type).toBe('tool_use');
+  expect(store.getSession('user-stopped')?.status).toBe('idle');
+});
+
+test('markInterruptedTurns 不误伤：正常跑完的轮 / 已落过报错的轮 / 定时任务会话', () => {
+  // 正常收尾：尾部是有正文的 assistant。
+  insertSession('ok-turn', 'main', 'A', 1);
+  store.addMessage('ok-turn', { type: 'user', content: '你好' });
+  store.addMessage('ok-turn', { type: 'assistant', content: '你好！有什么可以帮你' });
+
+  // 已落过报错：再补一条是同一件事报两遍。
+  insertSession('failed-turn', 'main', 'B', 1);
+  store.addMessage('failed-turn', { type: 'user', content: '查天气' });
+  store.addMessage('failed-turn', {
+    type: 'tool_use',
+    content: 'Using tool: exec',
+    metadata: { toolName: 'exec', isError: true, errorKey: CoworkErrorI18nKey.ModelRequestFailed },
+  });
+
+  // 定时任务会话：各有各的终态对账。
+  insertSession('cron-turn', 'main', 'C', 1);
+  db.prepare("UPDATE cowork_sessions SET scheduled_task_id = 'job-1' WHERE id = 'cron-turn'").run();
+  store.addMessage('cron-turn', { type: 'user', content: '每日早报' });
+  store.addMessage('cron-turn', { type: 'tool_use', content: 'Using tool: exec' });
+
+  // 尾部是工具结果（工具跑完了，只是没有后续正文）—— 不是「工具还在跑」的形状。
+  insertSession('tool-done', 'main', 'D', 1);
+  store.addMessage('tool-done', { type: 'user', content: '读文件' });
+  store.addMessage('tool-done', { type: 'tool_use', content: 'Using tool: read' });
+  store.addMessage('tool-done', { type: 'tool_result', content: '文件内容' });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  for (const id of ['ok-turn', 'failed-turn', 'cron-turn', 'tool-done']) {
+    expect(store.getSession(id)?.status).toBe('idle');
+  }
+  expect(lastRowOf('failed-turn')?.type).toBe('tool_use');
+});
+
+test('markInterruptedTurns 不误伤：本轮已收尾的三种标记各自独立生效', () => {
+  // 每种排除项单独钉一根钉子：标记落在**本轮靠前**的消息上，尾部仍是裸的 tool_use
+  // —— 去掉任何一条排除项，对应的会话都会被误补。
+  const cases: Array<[id: string, metadata: Record<string, unknown>]> = [
+    // 只有 isError（没带 errorKey）。
+    ['only-is-error', { isError: true }],
+    // 只有 errorKey（没带 isError）。
+    ['only-error-key', { errorKey: CoworkErrorI18nKey.ModelRequestFailed }],
+    // 只有 metadata.error 文本。
+    ['only-error-text', { error: '模型请求失败' }],
+    // 旧版已经补过的中性告知（只有 kind，没有 errorKey）。
+    ['legacy-interrupted', { kind: CoworkSystemMessageKind.InterruptedTurn }],
+    // 用户亲手停的（标记打在工具调用上，后面还可以再跟一条思考）。
+    ['user-stopped-early', { stoppedByUser: true }],
+  ];
+  for (const [id, metadata] of cases) {
+    insertSession(id, 'main', 'A', 1);
+    store.addMessage(id, { type: 'user', content: '做一个pptx' });
+    store.addMessage(id, { type: 'tool_use', content: 'Using tool: exec', metadata });
+    store.addMessage(id, {
+      type: 'assistant',
+      content: '正在处理',
+      metadata: { isThinking: true, isFinal: true },
+    });
+  }
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  for (const [id] of cases) {
+    expect(lastRowOf(id)?.type, id).toBe('assistant');
+    expect(store.getSession(id)?.status, id).toBe('idle');
+  }
+});
+
+test('markInterruptedTurns 排除项要扫本轮全部消息：尾部裸 tool_use 之前有报错的轮不补', () => {
+  // 报错落在本轮靠前（例如自愈链失败后引擎又在同一轮起了新尝试），尾部又跟了一条
+  // 裸 tool_use —— 这一轮已经以失败收场过，不能再补一条。
+  insertSession('error-then-tool', 'main', 'A', 1);
+  store.addMessage('error-then-tool', { type: 'user', content: '查天气' });
+  store.addMessage('error-then-tool', {
+    type: 'system',
+    content: '当前余额不足',
+    metadata: { isError: true, error: '当前余额不足', errorKey: CoworkErrorI18nKey.CreditQuotaExhausted },
+  });
+  store.addMessage('error-then-tool', { type: 'tool_use', content: 'Using tool: exec' });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(lastRowOf('error-then-tool')?.type).toBe('tool_use');
+  expect(store.getSession('error-then-tool')?.status).toBe('idle');
+});
+
+test('markInterruptedTurns 只看最后一轮：上一轮被打断、用户后来又发了新消息的不补', () => {
+  // 旧轮之后对话已推进 —— 那轮已是历史，不该在输入框上方弹报错。
+  insertSession('moved-on', 'main', 'A', 1);
+  store.addMessage('moved-on', { type: 'user', content: '第一个任务' });
+  store.addMessage('moved-on', { type: 'tool_use', content: 'Using tool: exec' });
+  store.addMessage('moved-on', { type: 'user', content: '第二个任务' });
+  store.addMessage('moved-on', { type: 'assistant', content: '第二个任务做完了' });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
 });
 
 test('subagent upsert notifies creation and actual repeated running timestamp writes', () => {

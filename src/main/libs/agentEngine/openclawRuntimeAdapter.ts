@@ -9140,13 +9140,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       : {};
   }
 
-  stopSession(sessionId: string): void {
+  /**
+   * @param reason 这次停止的**来路**，决定要不要给这一轮落 `stoppedByUser`：
+   *   - `'app-quit'`：退出应用时的收摊（stopAllSessions）。**不落标记** —— 这种轮
+   *     是被应用打断的、没有任何结果，启动后要由 coworkStore.markInterruptedTurns
+   *     补「被中断、可重试」的报错。给它打上 stoppedByUser 会被那次对账当成
+   *     「用户本意」排除掉，正是 2026-12-01 诊断包 4eab20b0「已完成却没产出」的现场。
+   *   - `'user'`（默认）：其余一切来路 —— 用户亲手点停止，以及适配器内部各处
+   *     主动停轮（计划模式安全闸、工具数超上限、连续工具失败 / 同参数循环的回落）。
+   *     后几种严格说不是用户点的，但它们要么停轮前已落一条「已自动停止：…」的正文
+   *     （尾部不是被打断的形状），要么落了报错（对账按 errorKey 排除）—— 打上标记
+   *     只是多一道保险，不会漏补任何真正被打断的轮。
+   */
+  stopSession(sessionId: string, reason: 'user' | 'app-quit' = 'user'): void {
     this.configRestartImWorkloads.forgetSession(sessionId);
     const turn = this.activeTurns.get(sessionId);
     if (turn) {
       turn.stopRequested = true;
       this.manuallyStoppedSessions.add(sessionId);
       this.finalizeStoppedStreamingMessages(sessionId, turn);
+      if (reason !== 'app-quit') {
+        this.markTailStoppedByUser(sessionId, turn);
+      }
       const client = this.gatewayClient;
       if (client) {
         console.log(`[OpenClawRuntime] user requested stop, aborting gateway run ${turn.runId}.`);
@@ -9301,10 +9316,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     return true;
   }
 
+  /**
+   * 退出应用时收摊所有在飞轮（调用方：main.ts 的 runAppCleanup）。
+   *
+   * 来路传 `'app-quit'`：这些轮是被应用打断的，不是用户点的停止 —— 不落
+   * `stoppedByUser`，启动后由 markInterruptedTurns 补可重试的报错（见 stopSession）。
+   */
   stopAllSessions(): void {
     const activeSessionIds = Array.from(this.activeTurns.keys());
     activeSessionIds.forEach((sessionId) => {
-      this.stopSession(sessionId);
+      this.stopSession(sessionId, 'app-quit');
     });
   }
 
@@ -13307,6 +13328,31 @@ this.logAssistantModelLabel(
       turn.currentAssistantSegmentText || turn.currentText,
       model,
     );
+  }
+
+  /**
+   * 把「这一轮是用户亲手停的」落库（2026-12-01 诊断包 4eab20b0 配套）。
+   *
+   * 写在这一轮最后一条消息的 metadata 上（`stoppedByUser`）。唯一读者是
+   * coworkStore.markInterruptedTurns 的启动对账：用户手动停掉的轮与「应用退出打断的
+   * 轮」尾部形状一模一样（user → thinking / tool_use，后面没有正文），光看形状分不
+   * 出来 —— 而前者是用户的本意，不该补「被中断」的报错、更不该引导重试。
+   *
+   * 只由 stopSession 的非 `'app-quit'` 来路调用；退出应用走 `'app-quit'`，不打这个
+   * 标记（那种轮正是要对账补报错的，见 stopSession 的 reason 参数）。
+   *
+   * 时间下界用 turn.startedAtMs：只标记**本轮开始之后**落库的消息。尾部消息早于
+   * 本轮起点 = 那是上一轮的尾巴（本轮的 user 消息还没落库就已被停掉），不能把标记
+   * 打到别人身上。
+   */
+  private markTailStoppedByUser(sessionId: string, turn: ActiveTurn): void {
+    const tail = this.store.getRecentSessionMessages(sessionId, 1);
+    const last = tail[0];
+    if (!last) return;
+    if (typeof turn.startedAtMs === 'number' && last.timestamp < turn.startedAtMs) return;
+    this.store.updateMessage(sessionId, last.id, {
+      metadata: { ...last.metadata, stoppedByUser: true },
+    });
   }
 
   /**

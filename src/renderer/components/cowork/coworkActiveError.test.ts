@@ -2020,3 +2020,107 @@ describe('resolveCoworkErrorGroupDisplaysByRun', () => {
     expect(groups[0]?.messageIds).toEqual(['e1']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 对话轮被应用退出打断（2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」）
+//
+// 三条消息取自诊断包 messages.jsonl 的原值（时间戳、metadata 一字未改）：模型
+// 18:26:37 刚发出第一个工具调用，18:26:40 用户退出应用。末尾那条系统消息是
+// 主进程启动对账（coworkStore.markInterruptedTurns）补的。
+// ---------------------------------------------------------------------------
+describe('对话轮被应用退出打断 → 可重试的错误', () => {
+  const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+  const transcript = (): CoworkMessage[] => [
+    message({
+      id: 'ab517378', type: 'user', timestamp: 1796120530637,
+      content: '结合视频，写个适合发朋友圈的文案\n\n输入文件: E:\\TWT\\zhuomianxiazai\\待删\\puppy_4s.mp4',
+    }),
+    message({
+      id: 'ba59db6c', type: 'assistant', timestamp: 1796120797478,
+      content: '用户要结合视频写朋友圈文案。需要先看视频内容。',
+      metadata: { isThinking: true, isStreaming: false, isFinal: true },
+    }),
+    message({
+      id: '7e63ef72', type: 'tool_use', timestamp: 1796120797681,
+      content: 'Using tool: exec',
+      metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_8bce' },
+    }),
+  ];
+  const interruptedNotice = (): CoworkMessage => message({
+    id: 'interrupted-notice',
+    type: 'system',
+    timestamp: 1796130000000,
+    content: interruptedCopy,
+    metadata: {
+      kind: 'interrupted_turn',
+      isError: true,
+      error: interruptedCopy,
+      errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+    },
+  });
+
+  test('补标之后：输入框上方弹错误条，重试载荷是原来那条用户消息', () => {
+    // 这就是「这类情况重试行不行」的答案：错误条 + 重试按钮本来就有，只差这一条报错。
+    const active = resolveActiveCoworkError([...transcript(), interruptedNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(interruptedCopy);
+    expect(active?.retryPrompt).toContain('结合视频，写个适合发朋友圈的文案');
+    expect(active?.suppressedMessageIds).toEqual(['interrupted-notice']);
+    // 普通对话轮，不是定时任务：按钮动作是「重发上一条用户消息」，不是重跑任务。
+    expect(active?.cronJobId).toBeNull();
+  });
+
+  test('补标之前（修复前的库形态）：确实没有任何报错 —— 这就是「已完成却没产出」', () => {
+    // 钉住修复前的事实，防止以后有人误以为是渲染层判错了。
+    expect(resolveActiveCoworkError(transcript())).toBeNull();
+  });
+
+  test('文案与主进程落库的那句是同一句（两份文案表不许漂移）', () => {
+    // hasNamedCause 靠 errorKey 判定，但历史卡 / warning 的标题仍走译文 —— 漂移会让
+    // 两处对同一件事说两种话。这里断言 key 能译出来、且不是 key 字面量。
+    expect(interruptedCopy).not.toBe('coworkErrorTurnInterruptedByAppRestart');
+    expect(interruptedCopy).toContain('没有返回结果');
+    expect(interruptedCopy).toContain('重试');
+  });
+
+  test('用户后来又发了消息：报错属于历史，不再拦在输入框上方', () => {
+    const later = [
+      ...transcript(),
+      interruptedNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796130001000, content: '算了，不用了' }),
+    ];
+    expect(resolveActiveCoworkError(later)).toBeNull();
+  });
+
+  test('重试跑成之后：中断报错被同轮成功回复覆盖，不再渲染成失败卡', () => {
+    // superseded 语义对这一类成立吗？—— 不成立也成立的两面都在这里钉住：
+    // 中断报错是**上一轮**的终局，重试是**新的一轮**（错误条重试 = 重发 user 消息）。
+    // 所以重试后它前面隔着一条新的 user 消息，天然归上一轮，不会被当成本轮的错误。
+    const retried = [
+      ...transcript(),
+      interruptedNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796130001000, content: '结合视频，写个适合发朋友圈的文案' }),
+      message({
+        id: 'a2', type: 'assistant', timestamp: 1796130002000,
+        content: '文案：今天也是被小狗治愈的一天 🐶', metadata: { isFinal: true },
+      }),
+    ];
+    expect(resolveActiveCoworkError(retried)).toBeNull();
+    // 历史卡仍如实留在上一轮（那是当时发生的事实），与 warning 是同一句话。
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      retried,
+      { turnStart: retried[0] },
+    );
+    expect(groups.some(group => group.messageIds.includes('interrupted-notice'))).toBe(true);
+    const group = groups.find(entry => entry.messageIds.includes('interrupted-notice'));
+    expect(group?.title).toBe(interruptedCopy);
+  });
+
+  test('这一类不在「系统级 / 仅对话流 / 说不清原因」三个集合里 —— 否则重试按钮出不来', () => {
+    // 进任何一个集合的错误条都不弹。直接用结果说话：能解析出可重试的错误，
+    // 且标题不是兜底那两句。
+    const active = resolveActiveCoworkError([...transcript(), interruptedNotice()]);
+    expect(active?.title).not.toBe(i18nService.t('coworkErrorModelRequestFailed'));
+    expect(active?.title).not.toBe(i18nService.t('coworkErrorUnknown'));
+  });
+});
