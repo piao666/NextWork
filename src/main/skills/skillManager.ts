@@ -456,6 +456,258 @@ function renameSkillDirWithRetrySync(from: string, to: string, context: string):
   return { ok: false, error: lastError, code: lastCode };
 }
 
+const sleepAsync = (ms: number): Promise<void> =>
+  ms <= 0 ? Promise.resolve() : new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Async twin of renameSkillDirWithRetrySync for the startup sync paths
+ * (syncBundledSkillsToUserData / syncOpenClawBundledSkillsToUserData). Those
+ * callers are async on purpose — the event loop must keep servicing IPC while
+ * skills materialize — so the Sync version's Atomics.wait sleep is unusable
+ * here. Same ATTEMPTS/DELAY constants, same failure-only normalization; the
+ * SETTLE window is folded into the first retry backoff (there is no
+ * watcher.close() to wait for on this path, so the happy path pays nothing).
+ * Never throws: the caller decides between rollback and file-level fallback.
+ */
+async function renameSkillDirWithRetryAsync(from: string, to: string, context: string): Promise<{ ok: boolean; error?: unknown; code?: string }> {
+  let lastError: unknown;
+  let lastCode: string | undefined;
+
+  for (let attempt = 1; attempt <= SKILL_DIR_RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      await fs.promises.rename(from, to);
+      if (attempt > 1) {
+        console.warn('[skills] %s: rename succeeded on attempt %d for %s', context, attempt, from);
+      }
+      return { ok: true };
+    } catch (error) {
+      lastError = error;
+      lastCode = (error as NodeJS.ErrnoException).code;
+      if (!isWindowsDeletePermissionError(error)) {
+        return { ok: false, error, code: lastCode };
+      }
+      if (attempt === 1) {
+        // Only on failure: recursive icacls is not free and the happy path
+        // (freshly written skill dir) never needs it. spawnSync is acceptable
+        // here — it runs at most once per blocked rename, never on success.
+        const normalized = normalizeWindowsSkillDirForRename(from);
+        if (!normalized.success) {
+          console.warn('[skills] %s: pre-rename normalization failed for %s: %s', context, from, normalized.detail || 'unknown');
+        }
+      }
+      if (attempt < SKILL_DIR_RENAME_ATTEMPTS) {
+        const delay = SKILL_DIR_RENAME_RETRY_DELAY_MS + (attempt === 1 ? SKILL_DIR_RENAME_SETTLE_MS : 0);
+        console.warn('[skills] %s: rename attempt %d/%d failed (code=%s), retrying in %dms: %s', context, attempt, SKILL_DIR_RENAME_ATTEMPTS, lastCode, delay, from);
+        await sleepAsync(delay);
+      }
+    }
+  }
+
+  console.warn('[skills] %s: rename gave up after %d attempts (code=%s): %s -> %s', context, SKILL_DIR_RENAME_ATTEMPTS, lastCode, from, to);
+  return { ok: false, error: lastError, code: lastCode };
+}
+
+/** One file that could not be copied/removed during the file-level fallback. */
+type SkillSyncFileFailure = { file: string; code?: string; message: string };
+
+/**
+ * File-level copy with the same retry treatment as the directory rename: a
+ * per-file handle (engine, AV, indexer) is usually short-lived, so a few
+ * retries clear most EPERMs without giving up on the whole skill.
+ */
+async function copySkillFileWithRetryAsync(from: string, to: string): Promise<{ ok: boolean; error?: unknown; code?: string }> {
+  let lastError: unknown;
+  let lastCode: string | undefined;
+  for (let attempt = 1; attempt <= SKILL_DIR_RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      await fs.promises.copyFile(from, to);
+      return { ok: true };
+    } catch (error) {
+      lastError = error;
+      lastCode = (error as NodeJS.ErrnoException).code;
+      if (!isWindowsDeletePermissionError(error)) {
+        return { ok: false, error, code: lastCode };
+      }
+      if (attempt < SKILL_DIR_RENAME_ATTEMPTS) {
+        await sleepAsync(SKILL_DIR_RENAME_RETRY_DELAY_MS);
+      }
+    }
+  }
+  return { ok: false, error: lastError, code: lastCode };
+}
+
+async function removeSkillFileWithRetryAsync(target: string): Promise<{ ok: boolean; error?: unknown; code?: string }> {
+  let lastError: unknown;
+  let lastCode: string | undefined;
+  for (let attempt = 1; attempt <= SKILL_DIR_RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      await fs.promises.rm(target, { force: true });
+      return { ok: true };
+    } catch (error) {
+      lastError = error;
+      lastCode = (error as NodeJS.ErrnoException).code;
+      if (!isWindowsDeletePermissionError(error)) {
+        return { ok: false, error, code: lastCode };
+      }
+      if (attempt < SKILL_DIR_RENAME_ATTEMPTS) {
+        await sleepAsync(SKILL_DIR_RENAME_RETRY_DELAY_MS);
+      }
+    }
+  }
+  return { ok: false, error: lastError, code: lastCode };
+}
+
+/** Relative file/dir inventory of a directory tree (forward-slash rel paths). */
+async function listSkillDirEntriesAsync(root: string): Promise<{ files: string[]; dirs: string[] }> {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  const visit = async (rel: string): Promise<void> => {
+    const entries = await fs.promises.readdir(path.join(root, rel), { withFileTypes: true });
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        dirs.push(childRel);
+        await visit(childRel);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        files.push(childRel);
+      }
+    }
+  };
+  await visit('');
+  return { files, dirs };
+}
+
+/**
+ * Last-resort landing when a directory rename stays EPERM after all retries:
+ * overwrite the target file-by-file from staging instead of moving directories.
+ * A held handle on one file no longer blocks the other thirty. Files listed in
+ * `preservedNames` (user credentials: .env / accounts.json) are never touched.
+ * Managed target files absent from staging are removed; every per-file failure
+ * is retried and then reported so the caller can mark the sync as failed.
+ */
+async function overwriteSkillDirFromStagingAsync(
+  stagingDir: string,
+  targetDir: string,
+  preservedNames: ReadonlySet<string>,
+): Promise<{ ok: boolean; failedFiles: SkillSyncFileFailure[] }> {
+  const failedFiles: SkillSyncFileFailure[] = [];
+  const recordFailure = (file: string, error: unknown, code?: string): void => {
+    failedFiles.push({ file, code, message: error instanceof Error ? error.message : String(error) });
+  };
+
+  const stagingEntries = await listSkillDirEntriesAsync(stagingDir);
+  await fs.promises.mkdir(targetDir, { recursive: true });
+
+  const stagingFileSet = new Set(stagingEntries.files);
+  for (const rel of stagingEntries.files) {
+    if (preservedNames.has(rel)) continue;
+    const dest = path.join(targetDir, rel);
+    try {
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+    } catch (error) {
+      recordFailure(rel, error, (error as NodeJS.ErrnoException).code);
+      continue;
+    }
+    const copied = await copySkillFileWithRetryAsync(path.join(stagingDir, rel), dest);
+    if (!copied.ok) recordFailure(rel, copied.error, copied.code);
+  }
+
+  const targetEntries = await listSkillDirEntriesAsync(targetDir);
+  for (const rel of targetEntries.files) {
+    if (preservedNames.has(rel) || stagingFileSet.has(rel)) continue;
+    const removed = await removeSkillFileWithRetryAsync(path.join(targetDir, rel));
+    if (!removed.ok) recordFailure(rel, removed.error, removed.code);
+  }
+  // Stale managed subdirectories, deepest first. A held directory handle only
+  // leaves an empty dir behind — harmless, but still reported as a failure.
+  const stagingDirSet = new Set(stagingEntries.dirs);
+  const staleDirs = targetEntries.dirs
+    .filter(rel => !stagingDirSet.has(rel))
+    .sort((a, b) => b.split('/').length - a.split('/').length);
+  for (const rel of staleDirs) {
+    try {
+      await fs.promises.rm(path.join(targetDir, rel), {
+        recursive: true,
+        force: true,
+        maxRetries: process.platform === 'win32' ? SKILL_DIR_RENAME_ATTEMPTS : 0,
+        retryDelay: SKILL_DIR_RENAME_RETRY_DELAY_MS,
+      });
+    } catch (error) {
+      recordFailure(rel, error, (error as NodeJS.ErrnoException).code);
+    }
+  }
+
+  return { ok: failedFiles.length === 0, failedFiles };
+}
+
+/** Persistent record of a skill that could not be synced, for UI / next launch. */
+type SkillSyncFailureRecord = {
+  skillId: string;
+  channel: 'repository' | 'openclaw';
+  stage: string;
+  code?: string;
+  message: string;
+  failedFiles?: SkillSyncFileFailure[];
+  at: string;
+};
+
+const skillSyncFailuresPath = (userRoot: string): string => path.join(userRoot, '.sync-failures.json');
+
+async function readSkillSyncFailureRecords(userRoot: string): Promise<SkillSyncFailureRecord[]> {
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(skillSyncFailuresPath(userRoot), 'utf8')) as { failures?: unknown };
+    return Array.isArray(parsed.failures) ? parsed.failures as SkillSyncFailureRecord[] : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeSkillSyncFailureRecords(userRoot: string, records: SkillSyncFailureRecord[]): Promise<void> {
+  const file = skillSyncFailuresPath(userRoot);
+  if (records.length === 0) {
+    await fs.promises.rm(file, { force: true });
+    return;
+  }
+  await fs.promises.writeFile(file, `${JSON.stringify({ updatedAt: new Date().toISOString(), failures: records }, null, 2)}\n`, 'utf8');
+}
+
+/**
+ * Failure must be loud: a structured console.error line plus a persistent
+ * marker under the skills root. The old code only console.warn'd and wrote the
+ * stale fingerprint into state, so a blocked skill silently stayed old forever.
+ */
+async function recordSkillSyncFailure(userRoot: string, record: SkillSyncFailureRecord): Promise<void> {
+  console.error('[skills] bundled skill sync FAILED %s', JSON.stringify({
+    skillId: record.skillId,
+    channel: record.channel,
+    stage: record.stage,
+    code: record.code ?? 'unknown',
+    failedFileCount: record.failedFiles?.length ?? 0,
+    message: record.message,
+  }));
+  try {
+    const records = await readSkillSyncFailureRecords(userRoot);
+    const rest = records.filter(entry => !(entry.skillId === record.skillId && entry.channel === record.channel));
+    await writeSkillSyncFailureRecords(userRoot, [...rest, record]);
+  } catch (error) {
+    console.warn('[skills] Failed to persist sync failure marker:', error);
+  }
+}
+
+async function clearSkillSyncFailure(userRoot: string, skillId: string, channel: SkillSyncFailureRecord['channel']): Promise<void> {
+  const file = skillSyncFailuresPath(userRoot);
+  if (!fs.existsSync(file)) return;
+  try {
+    const records = await readSkillSyncFailureRecords(userRoot);
+    const rest = records.filter(entry => !(entry.skillId === skillId && entry.channel === channel));
+    if (rest.length !== records.length) {
+      await writeSkillSyncFailureRecords(userRoot, rest);
+    }
+  } catch (error) {
+    console.warn('[skills] Failed to clear sync failure marker:', error);
+  }
+}
+
 function removeSkillDirectorySync(targetDir: string, context: string): void {
   if (!fs.existsSync(targetDir)) return;
 
@@ -2623,6 +2875,9 @@ export class SkillManager {
     }
     const state = this.loadSkillStateMap();
     const nextState: BundledSkillState = {};
+    // 失败技能绝不写指纹(旧值也不写)——否则下一轮 unchanged 误判、旧技能永久滞留;
+    // 同时保护它们不被下方「清理过期受管技能」的循环误删。
+    const syncFailureIds = new Set<string>();
     const skillEnv = buildSkillEnv();
     const hasAvailableCommand = createCommandAvailabilityCheckerAsync(skillEnv);
 
@@ -2711,6 +2966,7 @@ export class SkillManager {
           nextState[decision.id] = decision.encryptedFingerprint
             ? { fingerprint: decision.fingerprint, encryptedFingerprint: decision.encryptedFingerprint }
             : { fingerprint: decision.fingerprint };
+          await clearSkillSyncFailure(userRoot, decision.id, 'repository');
           continue;
         }
         const { id, dir, targetDir, targetExists, fingerprint: sourceFingerprint } = decision;
@@ -2759,43 +3015,100 @@ export class SkillManager {
             this.encryptStagedSkillDirForTarget(stagingDir, targetDir);
             encryptedFingerprint = await fingerprintSkillDirectoryAsync(stagingDir, REPOSITORY_MANAGED_IGNORED_FILES);
           }
+          let landedViaFileFallback = false;
           if (targetExists) {
-            await fs.promises.rename(targetDir, backupDir);
-          }
-          try {
-            await fs.promises.rename(stagingDir, targetDir);
-          } catch (error) {
-            if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
-              await fs.promises.rename(backupDir, targetDir);
+            const toBackup = await renameSkillDirWithRetryAsync(targetDir, backupDir, `repository sync backup "${id}"`);
+            if (!toBackup.ok) {
+              if (isWindowsDeletePermissionError(toBackup.error)) {
+                // 目标目录被持句柄、整目录挪不动:逐文件覆盖降级(staging 已含
+                // envBackup/accountsBackup 还原的用户凭据,降级路径同样保留)。
+                const fallback = await overwriteSkillDirFromStagingAsync(stagingDir, targetDir, REPOSITORY_MANAGED_IGNORED_FILES);
+                if (!fallback.ok) {
+                  syncFailureIds.add(id);
+                  await recordSkillSyncFailure(userRoot, {
+                    skillId: id,
+                    channel: 'repository',
+                    stage: 'file-fallback',
+                    code: toBackup.code,
+                    message: toBackup.error instanceof Error ? toBackup.error.message : String(toBackup.error),
+                    failedFiles: fallback.failedFiles,
+                    at: new Date().toISOString(),
+                  });
+                  await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+                  continue;
+                }
+                landedViaFileFallback = true;
+              } else {
+                throw toBackup.error ?? new Error(`rename ${targetDir} -> ${backupDir} failed`);
+              }
             }
-            throw error;
           }
-          await fs.promises.rm(backupDir, { recursive: true, force: true });
+          if (!landedViaFileFallback) {
+            const toTarget = await renameSkillDirWithRetryAsync(stagingDir, targetDir, `repository sync land "${id}"`);
+            if (!toTarget.ok) {
+              if (isWindowsDeletePermissionError(toTarget.error) && fs.existsSync(stagingDir)) {
+                const fallback = await overwriteSkillDirFromStagingAsync(stagingDir, targetDir, REPOSITORY_MANAGED_IGNORED_FILES);
+                if (!fallback.ok) {
+                  if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                    await renameSkillDirWithRetryAsync(backupDir, targetDir, `repository sync rollback "${id}"`);
+                  }
+                  syncFailureIds.add(id);
+                  await recordSkillSyncFailure(userRoot, {
+                    skillId: id,
+                    channel: 'repository',
+                    stage: 'file-fallback',
+                    code: toTarget.code,
+                    message: toTarget.error instanceof Error ? toTarget.error.message : String(toTarget.error),
+                    failedFiles: fallback.failedFiles,
+                    at: new Date().toISOString(),
+                  });
+                  await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+                  continue;
+                }
+                landedViaFileFallback = true;
+              } else {
+                if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                  await renameSkillDirWithRetryAsync(backupDir, targetDir, `repository sync rollback "${id}"`);
+                }
+                throw toTarget.error ?? new Error(`rename ${stagingDir} -> ${targetDir} failed`);
+              }
+            }
+          }
+          await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+          await fs.promises.rm(backupDir, { recursive: true, force: true }).catch((cleanupError: unknown): undefined => {
+            console.warn(`[skills] syncBundledSkillsToUserData: leftover backup cleanup failed for "${id}":`, cleanupError);
+            return undefined;
+          });
           nextState[id] = encryptedFingerprint
             ? { fingerprint: sourceFingerprint, encryptedFingerprint }
             : { fingerprint: sourceFingerprint };
+          await clearSkillSyncFailure(userRoot, id, 'repository');
 
-          console.log(`[skills] syncBundledSkillsToUserData: copied "${id}" successfully`);
+          console.log(`[skills] syncBundledSkillsToUserData: copied "${id}" successfully${landedViaFileFallback ? ' (file-level fallback)' : ''}`);
           if (shouldRepair) {
             console.log(`[skills] Replaced local copy of bundled skill "${id}"`);
           }
         } catch (error) {
           await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
           if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
-            await fs.promises.rename(backupDir, targetDir).catch((): undefined => undefined);
+            await renameSkillDirWithRetryAsync(backupDir, targetDir, `repository sync recover "${id}"`);
           }
-          if (fs.existsSync(targetDir)) {
-            const fallbackFingerprint = await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES);
-            nextState[id] = decision.encrypted
-              ? { fingerprint: sourceFingerprint, encryptedFingerprint: fallbackFingerprint }
-              : { fingerprint: fallbackFingerprint };
-          }
-          console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
+          // 失败技能不写任何指纹(旧行为会把旧目录指纹当「已同步」写进 state,
+          // 下一轮 unchanged 误判 → 旧技能永久滞留)。缺指纹也让下方过期清理跳过它。
+          syncFailureIds.add(id);
+          await recordSkillSyncFailure(userRoot, {
+            skillId: id,
+            channel: 'repository',
+            stage: 'sync',
+            code: (error as NodeJS.ErrnoException)?.code,
+            message: error instanceof Error ? error.message : String(error),
+            at: new Date().toISOString(),
+          });
         }
       }
 
       for (const [id, managed] of Object.entries(previousState)) {
-        if (nextState[id]) continue;
+        if (nextState[id] || syncFailureIds.has(id)) continue;
         const targetDir = path.join(userRoot, id);
         if (
           fs.existsSync(targetDir)
@@ -2847,6 +3160,8 @@ export class SkillManager {
     const state = this.loadSkillStateMap();
     const defaults = this.loadSkillsDefaults([targetRoot]);
     const nextState: BundledSkillState = {};
+    // 同 repository 路径:失败技能不写假指纹,并保护其不被阶段 3 过期清理误删。
+    const syncFailureKeys = new Set<string>();
     const skillEnv = buildSkillEnv();
     const hasAvailableCommand = createCommandAvailabilityCheckerAsync(skillEnv);
     // 阶段 1（并发）：判定，见 mapWithConcurrency 注释。
@@ -2948,6 +3263,7 @@ export class SkillManager {
           ? { fingerprint: decision.fingerprint, encryptedFingerprint: decision.encryptedFingerprint }
           : { fingerprint: decision.fingerprint };
         this.openClawBundledSkillIds.add(decision.skillKey);
+        await clearSkillSyncFailure(targetRoot, decision.skillKey, 'openclaw');
         continue;
       }
       const { skillKey, sourceDir, targetDir, targetFingerprint, fingerprint: sourceFingerprint } = decision;
@@ -2966,26 +3282,96 @@ export class SkillManager {
           this.encryptStagedSkillDirForTarget(stagingDir, targetDir);
           encryptedFingerprint = await fingerprintSkillDirectoryAsync(stagingDir);
         }
+        let landedViaFileFallback = false;
         if (targetFingerprint !== null) {
-          await fs.promises.rename(targetDir, backupDir);
-        }
-        try {
-          await fs.promises.rename(stagingDir, targetDir);
-        } catch (error) {
-          if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
-            await fs.promises.rename(backupDir, targetDir);
+          const toBackup = await renameSkillDirWithRetryAsync(targetDir, backupDir, `openclaw sync backup "${skillKey}"`);
+          if (!toBackup.ok) {
+            if (isWindowsDeletePermissionError(toBackup.error)) {
+              // 目录被持句柄:逐文件覆盖降级。该通道无凭据备份逻辑且指纹口径
+              // 不忽略 .env/accounts.json——保留名单传空集,降级后目标内容与
+              // staging 逐字节一致,落地指纹才与「整目录落位」相同。
+              const fallback = await overwriteSkillDirFromStagingAsync(stagingDir, targetDir, new Set());
+              if (!fallback.ok) {
+                syncFailureKeys.add(skillKey);
+                // 与外层 catch 同语义:旧副本原样在位时保留旧所有权指纹(不是假新指纹)。
+                await retainManagedSkillAfterRefreshFailure(previousState, nextState, this.openClawBundledSkillIds, skillKey, targetDir);
+                await recordSkillSyncFailure(targetRoot, {
+                  skillId: skillKey,
+                  channel: 'openclaw',
+                  stage: 'file-fallback',
+                  code: toBackup.code,
+                  message: toBackup.error instanceof Error ? toBackup.error.message : String(toBackup.error),
+                  failedFiles: fallback.failedFiles,
+                  at: new Date().toISOString(),
+                });
+                await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+                continue;
+              }
+              landedViaFileFallback = true;
+            } else {
+              throw toBackup.error ?? new Error(`rename ${targetDir} -> ${backupDir} failed`);
+            }
           }
-          throw error;
         }
-        await fs.promises.rm(backupDir, { recursive: true, force: true });
+        if (!landedViaFileFallback) {
+          const toTarget = await renameSkillDirWithRetryAsync(stagingDir, targetDir, `openclaw sync land "${skillKey}"`);
+          if (!toTarget.ok) {
+            if (isWindowsDeletePermissionError(toTarget.error) && fs.existsSync(stagingDir)) {
+              const fallback = await overwriteSkillDirFromStagingAsync(stagingDir, targetDir, new Set());
+              if (!fallback.ok) {
+                if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                  await renameSkillDirWithRetryAsync(backupDir, targetDir, `openclaw sync rollback "${skillKey}"`);
+                }
+                syncFailureKeys.add(skillKey);
+                await retainManagedSkillAfterRefreshFailure(previousState, nextState, this.openClawBundledSkillIds, skillKey, targetDir);
+                await recordSkillSyncFailure(targetRoot, {
+                  skillId: skillKey,
+                  channel: 'openclaw',
+                  stage: 'file-fallback',
+                  code: toTarget.code,
+                  message: toTarget.error instanceof Error ? toTarget.error.message : String(toTarget.error),
+                  failedFiles: fallback.failedFiles,
+                  at: new Date().toISOString(),
+                });
+                await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+                continue;
+              }
+              landedViaFileFallback = true;
+            } else {
+              if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                await renameSkillDirWithRetryAsync(backupDir, targetDir, `openclaw sync rollback "${skillKey}"`);
+              }
+              throw toTarget.error ?? new Error(`rename ${stagingDir} -> ${targetDir} failed`);
+            }
+          }
+        }
+        await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+        await fs.promises.rm(backupDir, { recursive: true, force: true }).catch((cleanupError: unknown): undefined => {
+          console.warn(`[skills] OpenClaw sync: leftover backup cleanup failed for "${skillKey}":`, cleanupError);
+          return undefined;
+        });
         nextState[skillKey] = encryptedFingerprint
           ? { fingerprint: sourceFingerprint, encryptedFingerprint }
           : { fingerprint: sourceFingerprint };
         this.openClawBundledSkillIds.add(skillKey);
-        console.log(`[skills] Materialized OpenClaw bundled skill "${skillKey}" into the canonical root`);
+        await clearSkillSyncFailure(targetRoot, skillKey, 'openclaw');
+        console.log(`[skills] Materialized OpenClaw bundled skill "${skillKey}" into the canonical root${landedViaFileFallback ? ' (file-level fallback)' : ''}`);
       } catch (error) {
         await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
-        console.warn(`[skills] Failed to materialize OpenClaw bundled skill "${skillKey}":`, error);
+        if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+          await renameSkillDirWithRetryAsync(backupDir, targetDir, `openclaw sync recover "${skillKey}"`);
+        }
+        // 失败显性化:结构化 error 日志 + 持久标记;retainManagedSkillAfterRefreshFailure
+        // 只在旧副本原样在位时保留旧所有权(既有回归测试依赖),不写任何新指纹。
+        syncFailureKeys.add(skillKey);
+        await recordSkillSyncFailure(targetRoot, {
+          skillId: skillKey,
+          channel: 'openclaw',
+          stage: 'sync',
+          code: (error as NodeJS.ErrnoException)?.code,
+          message: error instanceof Error ? error.message : String(error),
+          at: new Date().toISOString(),
+        });
         await retainManagedSkillAfterRefreshFailure(
           previousState,
           nextState,
@@ -3003,7 +3389,7 @@ export class SkillManager {
     // 「源技能真的从 runtime 消失了」（该删）和「用户从市场装了一份同源同版本的拷贝」（绝不能删）——
     // 市场包与 runtime 同源，内容逐字节一致时指纹必然相等。所以先问来源绑定。
     for (const [skillKey, managed] of Object.entries(previousState)) {
-      if (this.openClawBundledSkillIds.has(skillKey)) continue;
+      if (this.openClawBundledSkillIds.has(skillKey) || syncFailureKeys.has(skillKey)) continue;
       const targetDir = path.join(targetRoot, skillKey);
       // 11-12 双轨:加密副本按密文指纹比对。
       if (!fs.existsSync(targetDir)

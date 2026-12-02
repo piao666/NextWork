@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Office 技能运行时预检（F-09 / F-13，nextclaw 注入，2026-12-02）。
+
+背景（评测实证）：C1 lxml 缺失挂起 kill ~50s、C3 四连探路 ~70s；双 Python 运行时
+能力不同（用户级缺 python-pptx/Pillow），模型每次现探。本脚本**一次跑完**环境判定，
+输出 JSON 供模型直接读——技能入口先跑它，以其输出为准，不要自行多轮探路。
+
+用法：
+    python preflight.py --json          # 完整预检，JSON 输出（推荐）
+    python preflight.py                 # 同上（默认即 JSON）
+    python preflight.py --timeout 3     # 单项探测超时秒数（默认 3）
+
+探测面：
+  ① Python 解释器：当前解释器 + 随包/用户级运行时发现（LOBSTERAI_PYTHON_ROOT、
+     PYTHON/PY 环境变量、%APPDATA%/*/runtimes/python-win、仓库 resources/python-win，
+     口径与 src/main/libs/pythonRuntime.ts appendPythonRuntimeToEnv 一致：用户级优先）。
+  ② 关键模块：lxml/openpyxl/Pillow/python-pptx/defusedxml/xlsxwriter/python-docx，
+     每项独立子进程 import 探测，**带超时**（Windows 无 SIGALRM，用 subprocess
+     timeout；挂起的 import 到点 kill，不会拖死整个预检）。defusedxml 额外探
+     office-base/vendor 随包副本。
+  ③ Node 侧：node 版本 + require 探测 pptxgenjs/jszip（sharp/react 顺带），
+     NODE_PATH 兜底口径与各 SKILL.md 一致（SKILLs/pptx/node_modules 优先）。
+  ④ 系统工具：soffice/msedge（where + 常见安装路径）、PowerPoint/WPS/Excel COM
+     （只查注册表 ProgID，**不创建 COM 实例**，快速失败）。
+  ⑤ 每项给 available/path/version/error；总耗时目标 <10s（并行探测）。
+
+退出码：0 预检完成（个别项不可用也在 JSON 里报，不算脚本失败）/ 1 参数错误。
+"""
+
+import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent          # office-base/scripts
+OFFICE_BASE = HERE.parent                       # office-base
+SKILLS_ROOT = OFFICE_BASE.parent                # SKILLs
+REPO_ROOT = SKILLS_ROOT.parent                  # 仓库根（源码布局）
+
+PY_MODULES = ["lxml", "openpyxl", "PIL", "pptx", "defusedxml", "xlsxwriter", "docx"]
+NODE_MODULES = ["pptxgenjs", "jszip", "sharp", "react"]
+COM_PROGIDS = {
+    "powerpoint_com": ["PowerPoint.Application"],
+    "wps_presentation_com": ["KWPP.Application", "WPP.Application"],
+    "excel_com": ["Excel.Application", "KET.Application"],
+    "word_com": ["Word.Application", "KWPS.Application"],
+}
+
+
+def _run(cmd: list[str], timeout: float, env: dict | None = None) -> tuple[int, str, str]:
+    """子进程跑一条探测命令，超时 kill。返回 (returncode, stdout, stderr)；超时 rc=-1。"""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=env, encoding="utf-8", errors="replace")
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return -1, "", f"timeout>{timeout}s（探测已 kill，不挂起）"
+    except OSError as e:
+        return -2, "", f"{type(e).__name__}: {e}"
+
+
+# --- ① Python 运行时发现 ----------------------------------------------------
+
+def discover_pythons() -> list[dict]:
+    """候选解释器列表（去重）。口径与 pythonRuntime.ts 一致：用户级优先于随包。"""
+    candidates: list[tuple[str, Path]] = []
+
+    def add(source: str, p: Path):
+        if p.is_file() and all(p.resolve() != q.resolve() for _, q in candidates):
+            candidates.append((source, p))
+
+    add("current", Path(sys.executable))
+    for var in ("LOBSTERAI_PYTHON_ROOT",):
+        v = os.environ.get(var)
+        if v:
+            add(f"env:{var}", Path(v) / "python.exe")
+    for var in ("PYTHON", "PY"):
+        v = os.environ.get(var)
+        if v:
+            add(f"env:{var}", Path(v))
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        for hit in sorted(glob.glob(os.path.join(appdata, "*", "runtimes", "python-win", "python.exe"))):
+            add("appdata-runtimes", Path(hit))
+    add("repo-bundled", REPO_ROOT / "resources" / "python-win" / "python.exe")
+    # 安装态：<app>/resources/python-win（SKILLS_ROOT 可能在 app/resources/app/SKILLs 下）
+    for up in (SKILLS_ROOT.parent, SKILLS_ROOT.parent.parent):
+        add("app-bundled", up / "resources" / "python-win" / "python.exe")
+    which = shutil.which("python")
+    if which:
+        add("PATH", Path(which))
+
+    out = []
+    for source, p in candidates:
+        rc, so, se = _run([str(p), "-c", "import sys;print(sys.version.split()[0])"], 3)
+        out.append({"source": source, "path": str(p),
+                    "available": rc == 0,
+                    "version": so if rc == 0 else None,
+                    "error": se or None if rc != 0 else None})
+    return out
+
+
+# --- ② Python 模块探测（子进程 + 超时） -------------------------------------
+
+_PROBE_MOD = (
+    "import importlib, json, sys\n"
+    "name = sys.argv[1]\n"
+    "try:\n"
+    "    m = importlib.import_module(name)\n"
+    "    print(json.dumps({'ok': True, 'version': getattr(m, '__version__', None)}))\n"
+    "except Exception as e:\n"
+    "    print(json.dumps({'ok': False, 'error': type(e).__name__ + ': ' + str(e)}))\n"
+)
+
+
+def probe_python_modules(pythons: list[dict], timeout: float) -> dict:
+    """对每个可用解释器探测关键模块。每项独立子进程，超时即 kill（lxml 挂起兜底）。"""
+    results = {}
+    jobs = []
+    for rt in pythons:
+        if not rt["available"]:
+            continue
+        for mod in PY_MODULES:
+            jobs.append((rt["path"], mod))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(_run, [py, "-c", _PROBE_MOD, mod], timeout): (py, mod)
+                for py, mod in jobs}
+        for fut in concurrent.futures.as_completed(futs):
+            py, mod = futs[fut]
+            rc, so, se = fut.result()
+            entry = {"available": False, "version": None, "error": None}
+            if rc == -1:
+                entry["error"] = se  # timeout
+            elif rc == 0:
+                try:
+                    j = json.loads(so)
+                    entry["available"] = bool(j.get("ok"))
+                    entry["version"] = j.get("version")
+                    entry["error"] = j.get("error")
+                except json.JSONDecodeError:
+                    entry["error"] = f"探测输出不可解析: {so[:120]}"
+            else:
+                entry["error"] = se or f"exit={rc}"
+            results.setdefault(py, {})[mod] = entry
+    # defusedxml 随包副本（vendor）——两份运行时都没装时的正路
+    vendor = OFFICE_BASE / "vendor" / "defusedxml"
+    results["_vendor_defusedxml"] = {
+        "available": vendor.is_dir(),
+        "path": str(vendor),
+        "note": "sys.path 前置 office-base/vendor 即可 import（见各 SKILL.md 引导写法）",
+    }
+    return results
+
+
+# --- ③ Node 侧 --------------------------------------------------------------
+
+_PROBE_NODE = (
+    "const fs = require('fs'), path = require('path');\n"
+    "const out={};\n"
+    "for (const name of process.argv.slice(1)) {\n"
+    "  try {\n"
+    "    const m = require(name);\n"
+    # 版本从包目录读 package.json：require.resolve(name+'/package.json') 会被
+    # 新版包的 exports 映射拦下（ERR_PACKAGE_PATH_NOT_EXPORTED），不代表包不可用。
+    "    let dir = path.dirname(require.resolve(name)), version = null;\n"
+    "    for (let i = 0; i < 8; i++) {\n"
+    "      const pj = path.join(dir, 'package.json');\n"
+    "      if (fs.existsSync(pj)) {\n"
+    "        try { const j = JSON.parse(fs.readFileSync(pj, 'utf8'));\n"
+    "              if (j.name === name) { version = j.version; break; } } catch {}\n"
+    "      }\n"
+    "      const up = path.dirname(dir); if (up === dir) break; dir = up;\n"
+    "    }\n"
+    "    out[name] = {available:true, version, type:typeof m};\n"
+    "  } catch (e) { out[name] = {available:false, error:String(e.code||e.message)}; }\n"
+    "}\n"
+    "console.log(JSON.stringify(out));\n"
+)
+
+
+def probe_node(timeout: float) -> dict:
+    node = shutil.which("node")
+    if not node:
+        return {"node": {"available": False, "error": "PATH 上无 node"}, "modules": {}}
+    rc, so, _ = _run([node, "-v"], timeout)
+    info = {"node": {"available": rc == 0, "path": node,
+                     "version": so.lstrip("v") if rc == 0 else None}}
+    # NODE_PATH 兜底口径与 SKILL.md 一致：pptx 技能 node_modules 优先，其次 xlsx/仓库根
+    node_paths = [str(SKILLS_ROOT / "pptx" / "node_modules"),
+                  str(SKILLS_ROOT / "xlsx" / "node_modules"),
+                  str(REPO_ROOT / "node_modules")]
+    existing = os.environ.get("NODE_PATH")
+    if existing:
+        node_paths.insert(0, existing)
+    env = dict(os.environ, NODE_PATH=os.pathsep.join(node_paths))
+    # Node 侧预算放宽到 max(timeout, 5)：sharp 原生绑定冷加载实测 ~1.4s，
+    # 叠加并行负载时 3s 会误杀；Python 模块探测仍用严格 timeout（挂起兜底）。
+    rc, so, se = _run([node, "-e", _PROBE_NODE, *NODE_MODULES], max(timeout, 5.0), env=env)
+    modules = {}
+    if rc == 0:
+        try:
+            modules = json.loads(so)
+        except json.JSONDecodeError:
+            modules = {"_error": {"available": False, "error": so[:200]}}
+    else:
+        modules = {"_error": {"available": False, "error": se or f"exit={rc}"}}
+    info["modules"] = modules
+    info["node_path_used"] = env["NODE_PATH"]
+    return info
+
+
+# --- ④ 系统工具 / COM -------------------------------------------------------
+
+def _which_with_fallbacks(name: str, extra: list[str]) -> dict:
+    hit = shutil.which(name)
+    if hit:
+        return {"available": True, "path": hit}
+    for p in extra:
+        if Path(p).is_file():
+            return {"available": True, "path": p}
+    return {"available": False, "path": None, "error": "where/常见路径均未找到"}
+
+
+def probe_system(timeout: float) -> dict:
+    out = {}
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    out["soffice"] = _which_with_fallbacks("soffice", [
+        rf"{pf}\LibreOffice\program\soffice.exe",
+        rf"{pf86}\LibreOffice\program\soffice.exe",
+    ])
+    out["msedge"] = _which_with_fallbacks("msedge", [
+        rf"{pf86}\Microsoft\Edge\Application\msedge.exe",
+        rf"{pf}\Microsoft\Edge\Application\msedge.exe",
+    ])
+    out["pdftoppm"] = _which_with_fallbacks("pdftoppm", [])
+    # COM：只查注册表 ProgID 注册，不创建实例（创建会附着用户正在用的 Office）
+    if os.name == "nt":
+        import winreg
+        for key, progids in COM_PROGIDS.items():
+            entry = {"available": False, "progid": None, "error": "未注册"}
+            for progid in progids:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + r"\CLSID"):
+                        entry = {"available": True, "progid": progid, "error": None}
+                        break
+                except OSError:
+                    continue
+            entry["note"] = "仅注册表探测；使用时绝不 Application.Quit()（见各 SKILL.md 硬规则）"
+            out[key] = entry
+    else:
+        for key in COM_PROGIDS:
+            out[key] = {"available": False, "error": "非 Windows"}
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Office 技能运行时预检（一次跑完，JSON 输出）")
+    ap.add_argument("--json", action="store_true", help="JSON 输出（默认行为，兼容显式传入）")
+    ap.add_argument("--timeout", type=float, default=3.0, help="单项探测超时秒数（默认 3）")
+    args = ap.parse_args()
+    t0 = time.monotonic()
+
+    pythons = discover_pythons()
+    # 三大块并行：Python 模块 / Node / 系统工具
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        f_mod = ex.submit(probe_python_modules, pythons, args.timeout)
+        f_node = ex.submit(probe_node, args.timeout)
+        f_sys = ex.submit(probe_system, args.timeout)
+        modules, node_info, system = f_mod.result(), f_node.result(), f_sys.result()
+
+    result = {
+        "preflight_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "skills_root": str(SKILLS_ROOT),
+        "python_runtimes": pythons,
+        "python_modules": modules,
+        "node": node_info,
+        "system": system,
+        "usage": "环境判定以本输出为准；available=false 的项走各 SKILL.md 的替代路径，不要现场 pip/npm install。",
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

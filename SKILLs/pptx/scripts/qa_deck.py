@@ -29,10 +29,17 @@
     G3  文本溢出：文本块估算高度 > 文本框可用高度（含内边距）
     G4  文本超出：估算行宽 > 文本框可用宽度（长单词/无空格中文串）
     G5  文本互相重叠：两段文字估算 bbox 相交（文字压字）
-    G6  字号过小：正文字号 < --min-font-pt
+    G6  字号过小：正文字号 < --min-font-pt（kicker/footer/page-num/source/meta
+        等明确装饰命名的元素豁免——它们有各自的位置/存在性检查）
     G7  正文字号上限：正文 > 上限（默认 24pt）报 error；标题 / 大字报不判
     G8  字体名合规：纯西文字体承载中文（无中文字形 → 回退不可控）报 warning
     G9  跨页同类元素一致性：同语义名的元素在同类页上位置/字号/对齐/字体不一致报 warning
+    G10 退化框：sp:ext cx=0 或 cy=0 且形状含文本 / 占位符派生 / 图片图表宿主
+        → error（pptxgenjs 占位符写法错误的典型产物：幽灵文本框、全页文字堆叠）。
+        纯连接线（cxnSp / prst=line）一维为 0 合法，豁免；空 group 容器豁免。
+    G11 数值一致性：备注 / 正文里的「X.X%」与同页图表缓存的百分比值接近但不相等
+        （差 0.01~0.5，疑似舍入错误而非不同指标）→ error。完全相等、正确舍入、
+        或差 >0.5（不同指标）不报；无法建立同页对应关系不报（宁漏勿误报）。
     C1  图表缓存值：chart 的 c:numCache / c:strCache 与内嵌 workbook 一致性
         （内嵌表不可解析时降级为「缓存结构自检」：ptCount 与 <c:pt> 条数、
          idx 是否连续、数值是否可解析）
@@ -409,9 +416,17 @@ def check_text_text_overlap(geom, shrink_emu: int) -> list:
 # ===========================================================================
 # G6 字号过小
 # ===========================================================================
+# 装饰元素命名（D6b r4 残留项）：kicker / footer / 页码 / 来源 / meta 本来就
+# 允许小字号（8-11pt），且各有自己的位置/存在性检查。只豁免明确装饰命名，
+# 不豁免正文（body / takeaway / bullet 等一律照查）。
+_DECOR_NAME_RE = re.compile(r"(kicker|footer|page[-_]?num|source|meta)", re.I)
+
+
 def check_font_size(geom, min_pt: float) -> list:
     issues = []
     for s in geom.texts():
+        if _DECOR_NAME_RE.search(s.name or ""):
+            continue
         sizes = [p.font_size_pt for p in s.paragraphs if p.text.strip()]
         if not sizes:
             continue
@@ -1089,6 +1104,292 @@ def check_chart_cache(pptx_obj: G.Pptx, tol: float) -> list:
 
 
 # ===========================================================================
+# G10 退化框（宽或高为 0）
+#
+# 真实事故（D6b r3）：pptxgenjs 占位符写法错误产生 cx=0/cy=0 的幽灵文本框，
+# 全页文字堆叠到一个点上，G1-G5 全部查不出（0 面积形状被各处 w<=0/h<=0
+# 的守卫直接跳过）。这里直接扫 slide XML 的 shape 树，含 group 内子形状。
+#
+# 豁免：
+#   - 纯连接线（p:cxnSp，或 prstGeom prst="line"/"straightConnector1"）：
+#     水平线 cy=0、垂直线 cx=0 是合法写法；
+#   - 空 group 容器（grpSp 内没有任何子形状）与 spTree 根节点自带的
+#     grpSpPr（其 a:ext 恒为 0×0，不是形状）；
+#   - 既无文本、又非占位符、也非图片/图表宿主的 0 尺寸装饰形状不报
+#     （与几何检查的口径一致：没有内容就没有可堆叠的东西）。
+# ===========================================================================
+_CONNECTOR_PRSTS = {"line", "straightConnector1"}
+
+
+def _iter_degenerate_shapes(block):
+    """递归遍历 spTree/grpSp 的形状节点，yield (元素, 本地标签名)。
+
+    只走 spTree / grpSp 的结构子节点，不进入 txBody / graphicData 内部，
+    避免把表格单元格之类的非形状 xfrm 误当形状。
+    """
+    for child in block:
+        tag = etree.QName(child).localname if isinstance(child.tag, str) else ""
+        if tag == "grpSp":
+            yield child, tag
+            yield from _iter_degenerate_shapes(child)
+        elif tag in ("sp", "pic", "graphicFrame", "cxnSp"):
+            yield child, tag
+
+
+def _own_xfrm(el, tag):
+    """取形状自己的 xfrm（不深搜，防止拿到 group 子形状的 xfrm）。"""
+    if tag == "graphicFrame":
+        return el.find(f"{{{P}}}xfrm")
+    holder = el.find(f"{{{P}}}spPr") if tag != "grpSp" else el.find(f"{{{P}}}grpSpPr")
+    if holder is None:
+        return None
+    return holder.find(f"{{{A}}}xfrm")
+
+
+def check_degenerate_boxes(deck: G.Pptx, geoms) -> list:
+    issues = []
+    for part, geom in zip(deck.slide_parts, geoms):
+        try:
+            root = etree.fromstring(deck.z.read(part))
+        except (etree.XMLSyntaxError, KeyError):
+            continue
+        sp_tree = root.find(f".//{{{P}}}spTree")
+        if sp_tree is None:
+            continue
+        for el, tag in _iter_degenerate_shapes(sp_tree):
+            xfrm = _own_xfrm(el, tag)
+            if xfrm is None:
+                continue    # 占位符从版式继承几何，包内无 ext，不判
+            ext = xfrm.find(f"{{{A}}}ext")
+            if ext is None:
+                continue
+            cx = int(G._num(ext.get("cx")))
+            cy = int(G._num(ext.get("cy")))
+            if cx > 0 and cy > 0:
+                continue
+            cnv = el.find(f".//{{{P}}}cNvPr")
+            sid = cnv.get("id") if cnv is not None else ""
+            name = cnv.get("name") if cnv is not None else ""
+            label = f'#{sid} "{name}"' if name else f"#{sid}"
+            if tag == "cxnSp":
+                continue    # 连接线一维为 0 合法
+            prst_el = el.find(f".//{{{A}}}prstGeom")
+            prst = prst_el.get("prst") if prst_el is not None else None
+            if tag == "sp" and prst in _CONNECTOR_PRSTS:
+                continue    # 用 sp 画的直线同样豁免
+            if tag == "grpSp":
+                # 空 group 容器豁免；非空 group 的 0 外框会把子形状压成一个点
+                if not any(True for _ in _iter_degenerate_shapes(el)):
+                    continue
+            has_text = any((t.text or "").strip()
+                           for t in el.iter(f"{{{A}}}t"))
+            is_ph = el.find(f".//{{{P}}}ph") is not None
+            is_host = tag in ("pic", "graphicFrame")
+            if not (has_text or is_ph or is_host or tag == "grpSp"):
+                continue    # 无内容的 0 尺寸装饰形状：没有可堆叠的东西，不报
+            zero_dims = "、".join(
+                f"{k}=0" for k, v in (("cx", cx), ("cy", cy)) if v == 0)
+            why = ("含文本" if has_text else
+                   "占位符派生" if is_ph else
+                   "图片/图表宿主" if is_host else "非空 group")
+            issues.append(Issue(
+                code="G10", level="error", title="退化框（宽或高为0）",
+                slide=geom.index, shape=label,
+                detail=(f"P{geom.index} {label}（{tag}）的 a:ext {zero_dims}"
+                        f"（cx={cx}, cy={cy} EMU），且{why}。"
+                        "0 宽/高的框会把内容压到一个点或不可见——"
+                        "pptxgenjs 占位符写法错误的典型产物，全页文字可能堆叠。"),
+                fix=("检查生成代码里该元素的 w/h（英寸）：占位符写法要求 "
+                     "placeholder 选项与 x/y/w/h 同时给全；不要用 0 尺寸占位。"
+                     "修复后重建 deck，不要手改打包后的 XML。"),
+                metrics={"cx_emu": cx, "cy_emu": cy, "kind": tag,
+                         "has_text": has_text, "placeholder": is_ph},
+            ))
+    return issues
+
+
+# ===========================================================================
+# G11 数值一致性（备注 ↔ 图表 ↔ 页面文本）
+#
+# 真实事故（A4 跑次）：第 8 页图表数据标签已修成 14.3%，但同页演讲者备注
+# 仍写「内容种草社区：问卷171/1200=14.2%」，G1-G9/C1 全部 passed=true 漏网。
+#
+# 判据（宁漏勿误报）：
+#   1. 只比对「同页」的备注/正文百分比字面量与该页图表缓存值；
+#   2. 图表值必须有百分比语义信号才入池：formatCode 含 %、数据标签
+#      numFmt 含 %、系列名/图表标题含 率/占比/份额/百分比/比例/%、
+#      或 pie/doughnut 的 showPercent=1。没有信号的图（销量/金额/NPS）
+#      不参与——不同指标本来就不该相等；
+#   3. 值域归一：formatCode/numFmt 带 % 时按 OOXML 语义值×100；缓存值
+#      全部落在 [-1,1] 且页面存在百分比字面量时也按 0-1 归一×100；
+#   4. 字面量只取 1-2 位小数的「X.X%/X.XX%」展示值（备注里的全精度中间
+#      计算值如 33.3333333333% 不参与，它们与舍入后的缓存值天然有差）；
+#   5. 与池值完全相等、或恰是某池值按该字面量小数位的正确舍入 → 不报；
+#      差值落在 [0.01, 0.5] → error（疑似舍入/笔误）；差 >0.5 → 不同指标，不报。
+# ===========================================================================
+_PCT_LITERAL_RE = re.compile(r"(?<![\d.])(\d+\.\d{1,2})\s*%")
+_PCT_SEMANTIC_RE = re.compile(r"率|占比|份额|百分比|比例|percent|%", re.I)
+_INT_PCT_RE = re.compile(r"(?<![\d.])\d+\s*%")
+
+
+def _slide_related_parts(deck: G.Pptx, part: str, rel_type: str) -> list:
+    """按关系类型取某 slide 关联的包内 part（chart / notesSlide）。"""
+    out = []
+    for _rid, (short, full) in deck.rels(part).items():
+        if short == rel_type and full in deck.names:
+            out.append(full)
+    return out
+
+
+def _percent_display_scale(fmt_code: str, values: list) -> float:
+    """百分比语义下的缓存值 → 0-100 展示值的放大系数。
+
+    OOXML 里 formatCode 带 % 表示值是小数（0.143 → 14.3%）；但生成器
+    常把 0-100 的值配 General/0.0 格式直接当百分数展示。两种都要覆盖：
+    带 % 且值域 [-1,1] → ×100；带 % 但值已 >1 → 视为已是 0-100，×1。
+    """
+    if "%" not in (fmt_code or ""):
+        return 1.0
+    if values and max(abs(v) for v in values) <= 1.0:
+        return 100.0
+    return 1.0
+
+
+def _chart_percent_pool(deck: G.Pptx, chart_parts: list, page_has_pct: bool) -> set:
+    """收集同页图表里「百分比语义」的缓存值（归一到 0-100），返回 set。"""
+    pool = set()
+    for cp in chart_parts:
+        try:
+            root = etree.fromstring(deck.z.read(cp))
+        except (etree.XMLSyntaxError, KeyError):
+            continue
+        # 图表级信号：标题文本 / pie 的 showPercent
+        title_txt = "".join(t.text or "" for t in root.iter(f"{{{A}}}t"))
+        chart_hint = bool(_PCT_SEMANTIC_RE.search(title_txt))
+        pie_pct = any(e.get("val") in ("1", "true")
+                      for e in root.iter(f"{{{C}}}showPercent"))
+        for ser in root.iter(f"{{{C}}}ser"):
+            tx = ser.find(f"{{{C}}}tx")
+            ser_name = "".join(v.text or "" for v in tx.iter(f"{{{C}}}v")) if tx is not None else ""
+            dl = ser.find(f"{{{C}}}dLbls")
+            dl_fmt = ""
+            if dl is not None:
+                nf = dl.find(f"{{{C}}}numFmt")
+                if nf is not None:
+                    dl_fmt = nf.get("formatCode") or ""
+            hint = chart_hint or pie_pct or bool(_PCT_SEMANTIC_RE.search(ser_name))
+            for num_parent in ser.iter(f"{{{C}}}val", f"{{{C}}}yVal", f"{{{C}}}bubbleSize"):
+                for cache in list(num_parent.iter(f"{{{C}}}numCache")) + \
+                        list(num_parent.iter(f"{{{C}}}numLit")):
+                    fc_el = cache.find(f"{{{C}}}formatCode")
+                    fc = fc_el.text if fc_el is not None else ""
+                    fmt_pct = "%" in (fc or "") or "%" in dl_fmt
+                    if not (hint or fmt_pct):
+                        continue    # 无百分比语义信号 → 不入池
+                    values = []
+                    for pt in cache.findall(f"{{{C}}}pt"):
+                        v = pt.find(f"{{{C}}}v")
+                        x = _norm_num(v.text if v is not None else "")
+                        if x is not None:
+                            values.append(x)
+                    if not values:
+                        continue
+                    scale = _percent_display_scale(fc or dl_fmt, values)
+                    if scale == 1.0 and page_has_pct and max(abs(v) for v in values) <= 1.0:
+                        scale = 100.0   # 0-1 值域 + 页面有 % 字面量 → 归一
+                    for v in values:
+                        pool.add(round(v * scale, 4))
+    return pool
+
+
+def _notes_text(deck: G.Pptx, notes_parts: list) -> str:
+    """备注页的全部可见文本（跳过 sldImg 占位符与页码字段）。"""
+    chunks = []
+    for np in notes_parts:
+        try:
+            root = etree.fromstring(deck.z.read(np))
+        except (etree.XMLSyntaxError, KeyError):
+            continue
+        for sp in root.iter(f"{{{P}}}sp"):
+            ph = sp.find(f".//{{{P}}}ph")
+            if ph is not None and ph.get("type") in ("sldImg", "sldNum", "dt", "ftr"):
+                continue
+            for t in sp.iter(f"{{{A}}}t"):
+                # 页码等字段值（a:fld 内的 a:t）不算正文
+                parent = t.getparent()
+                if parent is not None and etree.QName(parent).localname == "fld":
+                    continue
+                chunks.append(t.text or "")
+    return "\n".join(chunks)
+
+
+def check_numeric_consistency(deck: G.Pptx, geoms) -> tuple:
+    """G11：备注/正文百分比 vs 同页图表缓存。返回 (issues, coverage_note)。"""
+    issues = []
+    covered = []
+    checked_literals = 0
+    for part, geom in zip(deck.slide_parts, geoms):
+        chart_parts = _slide_related_parts(deck, part, "chart")
+        if not chart_parts:
+            continue
+        try:
+            root = etree.fromstring(deck.z.read(part))
+        except (etree.XMLSyntaxError, KeyError):
+            continue
+        body_txt = "\n".join(t.text or "" for t in root.iter(f"{{{A}}}t"))
+        notes_parts = _slide_related_parts(deck, part, "notesSlide")
+        notes_txt = _notes_text(deck, notes_parts)
+        page_has_pct = bool(_INT_PCT_RE.search(body_txt + "\n" + notes_txt))
+        pool = _chart_percent_pool(deck, chart_parts, page_has_pct)
+        if not pool:
+            continue    # 同页没有百分比语义的图表值 → 无法建立对应，不报
+        covered.append(geom.index)
+        seen = set()    # (来源, 字面量, 池值) 去重
+        for source, txt in (("正文", body_txt), ("备注", notes_txt)):
+            if not txt.strip():
+                continue
+            for m in _PCT_LITERAL_RE.finditer(txt):
+                lit = float(m.group(1))
+                checked_literals += 1
+                if any(abs(lit - v) < 1e-9 for v in pool):
+                    continue    # 完全相等
+                dec = len(m.group(1).split(".")[1])
+                if any(abs(round(v, dec) - lit) < 1e-9 for v in pool):
+                    continue    # 恰是某池值的正确舍入（如 67.3160…→67.3）
+                near = sorted((v for v in pool if 0.01 <= abs(lit - v) <= 0.5),
+                              key=lambda v: abs(lit - v))
+                if not near:
+                    continue    # 差 >0.5 视为不同指标；<0.01 视为浮点噪声
+                v = near[0]     # 每个字面量只报最近的一个候选，避免同池近值刷屏
+                diff = abs(lit - v)
+                key = (source, m.group(1))
+                if key in seen:
+                    continue
+                seen.add(key)
+                ctx = txt[max(0, m.start() - 16):m.start()].replace("\n", " ")
+                issues.append(Issue(
+                    code="G11", level="error", title="数值一致性（疑似舍入错误）",
+                    slide=geom.index,
+                    shape=f"{source}「…{ctx}{m.group(0)}」",
+                    other=f"图表缓存 {v:g}%",
+                    detail=(f"P{geom.index} {source} {lit:g}% vs 图表 {v:g}%"
+                            f"（差 {diff:.2f} 个百分点，上下文「{ctx}{m.group(0)}」）。"
+                            "接近但不相等，疑似舍入/笔误而非不同指标——"
+                            "图表数据修过之后，备注与正文里的旧数值没有同步。"),
+                    fix=(f"把{source}里的 {lit:g}% 改成与图表一致的 {v:g}%；"
+                         "若确属不同指标，请在文案里写明口径以免混淆。"),
+                    metrics={"literal_pct": lit, "chart_pct": v,
+                             "diff_pct": round(diff, 4), "source": source,
+                             "candidates_pct": near, "chart_parts": chart_parts},
+                ))
+    note = (f"G11 覆盖 {len(covered)}/{len(deck.slide_parts)} 页"
+            f"（有百分比语义图表缓存的页：{covered or '无'}），"
+            f"共核对 {checked_literals} 个百分比字面量；"
+            "其余页无同页图表对应关系，按宁漏勿误报原则跳过。")
+    return issues, note
+
+
+# ===========================================================================
 # S1 / S2 结构校验（复用 office-base）
 # ===========================================================================
 def _run_python_script(script: Path, args: list, extra_paths: list) -> tuple:
@@ -1230,6 +1531,13 @@ def run_all(deck_path: Path, args) -> dict:
         if not args.skip_chart:
             issues.extend(check_chart_cache(deck, args.chart_tolerance))
 
+        # G10 退化框（宽/高为 0 的幽灵形状）
+        issues.extend(check_degenerate_boxes(deck, geoms))
+
+        # G11 数值一致性（备注/正文百分比 vs 同页图表缓存）
+        g11_issues, g11_note = check_numeric_consistency(deck, geoms)
+        issues.extend(g11_issues)
+
         deck_info["slides"] = slides_summary
         # 色板统计（红线核对用：强调色数量、最大单色占比）
         deck_info["palette"] = _palette_stats(deck)
@@ -1244,6 +1552,7 @@ def run_all(deck_path: Path, args) -> dict:
             "errors": len(errors),
             "warnings": len(warnings),
             "by_code": _count_by_code(issues),
+            "notes": [g11_note],
         },
         "issues": [asdict(i) for i in issues],
     }

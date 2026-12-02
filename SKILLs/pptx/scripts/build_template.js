@@ -23,7 +23,9 @@
  *     "palette": "teal-exec",           // 内置色板名，或给 "colors": {...} 覆盖
  *     "colors": { ... },                // 与内置色板同结构，浅合并
  *     "fonts": { "head": "微软雅黑", "body": "微软雅黑" },   // 默认值；见构造函数里的 nextclaw-mod 说明
- *     "theme": true,                    // 是否把色板写回 ppt/theme（默认 true）
+ *                                       // 可选 "headLatin"/"bodyLatin"（默认 Arial）：只影响主题
+ *                                       // theme1.xml 的 <a:latin>，run 级 fontFace 仍是 head/body
+ *     "theme": true,                    // 是否把色板写回 ppt/theme（默认 true；含字体方案，--no-theme 可关）
  *     "slides": [ { "type": "cover", ... }, ... ]
  *   }
  *
@@ -958,8 +960,13 @@ class DeckBuilder {
 
   async write(outPath) {
     await this.pres.writeFile({ fileName: outPath });
-    // 主题色写回（pptxgenjs 不写主题配色，只能生成后补）
-    if (this.spec.theme !== false) {
+    // 主题写回（pptxgenjs 不写主题配色，只能生成后补）。
+    // nextclaw-mod: 2026-12-01 除配色外强制写回字体方案（D6b r4 残留）：pres.theme 只写
+    // theme1.xml 的 <a:latin>，<a:ea> 为空、script="Hans" 仍是「等线 Light / 等线」。
+    // run 全显式雅黑时暂无影响，但图表 +mn-lt 继承、模板编辑、换机器缺字体时会按 Hans
+    // 映射漂到等线。这里把 major/minor 的 latin+ea+Hans 一起设为 fonts.head/body + Arial
+    // 配对（signatures/general-deck.json fonts.* 同源）。--no-theme / spec.theme:false 关闭。
+    if (this.spec.theme !== false && !this.opts.noTheme) {
       try {
         const { applyTheme } = require(path.join(__dirname, 'apply_theme.js'));
         await applyTheme(outPath, {
@@ -973,9 +980,14 @@ class DeckBuilder {
             accent6: this.palette.accents[5] || this.palette.accents[1],
             hlink: this.palette.accents[2], folHlink: this.palette.muted,
           },
+          fonts: {
+            head: this.fonts.head, body: this.fonts.body,
+            headLatin: this.fonts.headLatin || 'Arial',
+            bodyLatin: this.fonts.bodyLatin || 'Arial',
+          },
         });
       } catch (err) {
-        this.warnings.push(`主题色未写回（${err.message}）—— deck 仍可用，但 scheme 色会退回 Office 默认色。`);
+        this.warnings.push(`主题未写回（${err.message}）—— deck 仍可用，但 scheme 色会退回 Office 默认色、中文主题回退仍是等线。`);
       }
     }
     return this;
@@ -1132,6 +1144,7 @@ function usage(code = 0) {
 选项：
   -o, --out <path>      输出 .pptx 路径（必填，除非 --example/--palettes）
   --strict-palette      色板不合规（强调色 <3 或非法 hex）时直接报错
+  --no-theme            跳过收尾的主题写回（配色 + 字体方案），调试用；默认写回
   --json                把构建报告以 JSON 打到 stdout
   -h, --help            显示本帮助
 
@@ -1159,10 +1172,12 @@ async function main(argv) {
   let outPath = null;
   let strictPalette = false;
   let jsonReport = false;
+  let noTheme = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '-o' || a === '--out') { outPath = args[++i]; continue; }
     if (a === '--strict-palette') { strictPalette = true; continue; }
+    if (a === '--no-theme') { noTheme = true; continue; }
     if (a === '--json') { jsonReport = true; continue; }
     if (a.startsWith('-') && a !== '-') { process.stderr.write(`Error: 未知选项 ${a}\n`); return 2; }
     if (specPath === null) { specPath = a; continue; }
@@ -1193,7 +1208,7 @@ async function main(argv) {
 
   let builder;
   try {
-    builder = new DeckBuilder(spec, { strictPalette });
+    builder = new DeckBuilder(spec, { strictPalette, noTheme });
     builder.build();
     await builder.write(outAbs);
   } catch (err) {

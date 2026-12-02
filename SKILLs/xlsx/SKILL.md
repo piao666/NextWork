@@ -7,6 +7,8 @@ license: Complete terms in LICENSE.txt
 
 # XLSX creation, editing, and analysis
 
+> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；`available:false` 的项按下文替代路径走，不现场 pip/npm install。
+
 | Task | Approach |
 |---|---|
 | **Create** or **edit** with formulas/formatting | `openpyxl` — see gotchas below |
@@ -69,6 +71,36 @@ license: Complete terms in LICENSE.txt
 必须①明确告知风险（不可读 / 印不出来）②给替代方案（9pt / 5mm 等最小可用值）③可询问用户确认。
 用户被告知后仍坚持的，交付说明里写明风险；不得静默照做后声称「已按要求」。
 「用户要求优先」不适用于底线维度。
+
+## 轮次快照纪律（多轮修改同一交付物，每轮必守）
+
+<!-- nextclaw-mod: 2026-12-01 P-2/F-14 技能侧下沉。评测 B4 实证：三轮改同一
+     xlsx，R3 改名输出后 R1/R2 交付物全盘消失（脚本无删除语句）、无快照不可回滚。
+     口径与 office-routing/SKILL.md §3.4b 同源，本节自包含——只读本技能也能看到。 -->
+
+同一会话多轮修改同一 xlsx 时：①**每轮写盘前**先把上一轮产物复制为
+`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘——**保 part 写法
+（zip 级只增不改 / openpyxl 读改写）修改既有文件时同样必须先留快照**，
+openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时，**旧名文件保留不删**
+（rename/move 旧件视为删除）；③回复中逐轮给出本轮产物与上一轮快照的路径；
+④禁止任何清理/重命名机制静默删除历史轮次交付物。
+**另存红线不变**：快照纪律不豁免「不要原地覆盖用户源文件」——默认仍另存新文件，
+用户明确要求改原文件时先备份再写（见下方对应条款），快照是轮次级追加保护，不是替代。
+反例来源：B4 评测（2026-12-01）。
+
+## 数值/文本修复必须全 part 扫描（禁止只修当前 sheet）
+
+<!-- nextclaw-mod: 2026-12-01 P-1 教训下沉。评测 A4 实证：数值修复只扫
+     slide/chart 漏 notesSlides（图表修了 14.3、备注漏 14.2）。xlsx 同口径：
+     修复扫描面必须是整包。与 office-routing/SKILL.md §5.1b 同源，自包含。 -->
+
+凡修复 xlsx 中的数值/文本错误，必须扫描包内**全部** XML part：
+`xl/sharedStrings.xml` + **所有** `xl/worksheets/sheet*.xml`（不能只改活动 sheet）+
+图表缓存（`xl/charts/chart*.xml` 的 `c:numCache`/`c:strCache`）+ 批注
+（`xl/comments*.xml`）。修复后对**修复后的整包**重跑 `validate.py` +
+`content_assert.py --baseline <原文件>`（保 part 门禁不豁免），并在全部 part 里
+复查旧值零残留；禁止只修可见单元格就声称「已修复」。
+反例来源：A4 评测（2026-12-01）。
 
 ## Requirements for every output
 
@@ -593,6 +625,36 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
   `pandas` 未预装，上游 pandas 示例先探测再用。SheetJS 只是从零新建**纯数据**工作簿的 Node 侧等价选择
   （社区版无样式能力）；openpyxl / SheetJS 的「全量重写」都保不住 WPS 私有部件，
   编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
+
+### 插图 anchor：必须 oneCellAnchor + 显式 ext（禁止裸 twoCellAnchor）
+
+<!-- nextclaw-mod: 2026-12-02 F-07 新增。C3 评测实证：xlsxwriter 默认插图写
+     twoCellAnchor 且无 xdr:ext（产物实测 twoCell×10 / ext×0），图片尺寸由 from/to
+     两个单元格锚点推导——用户改列宽/行高，图片跟着拉伸变形。object_position:1
+     只防 UI 手动拖拽，防不住行列尺寸变化。修复脚本 scripts/fix_image_anchors.py
+     把无 ext 的 twoCellAnchor 原位转为 oneCellAnchor + 显式 ext（尺寸优先取
+     pic/spPr/a:xfrm/a:ext 的生成器设计值，无则按当前行列尺寸反算），幂等、
+     只改 drawings part、默认另存不覆盖源。 -->
+
+**插图必须带显式尺寸（`xdr:ext`），禁止裸 twoCellAnchor。** 裸 twoCellAnchor 的宽高由
+行列尺寸推导，用户改列宽即拉伸——这是「产物本体渲染门禁」里「插图变形」缺陷的结构性来源。
+
+- **openpyxl 路径天然满足**：`ws.add_image()` 写的就是 oneCellAnchor + ext，无需后处理。
+- **xlsxwriter 路径生成后必跑**（`insert_image` 默认写裸 twoCellAnchor）：
+
+```bash
+"$PY" "$SKILLS_ROOT/xlsx/scripts/fix_image_anchors.py" --input out.xlsx
+# 默认另存 out_anchored.xlsx（不覆盖源）；--output 可指定路径。
+# 输出 JSON：converted / already_ok / changed_parts；幂等，重跑 converted=0。
+```
+
+- 脚本只处理图片锚点（`xdr:pic`）；图表/形状（`xdr:graphicFrame` / `xdr:sp`）保持原样。
+  已有显式 ext 的锚点一律不动（幂等）。转换后交付的是 `_anchored` 件。
+- 验收口径：产物 drawings XML 里图片锚点为 oneCellAnchor 且带 `ext cx/cy`；
+  改列宽 ±30% 后 ext 不变（2026-12-02 fixture 实测通过，见 `.dev-tmp/f07_anchor_fixture.py`）。
+- 本脚本是 zip 级只改 drawings part 的后处理，其余 part 字节不动；对含 WPS 私有图片
+  （DISPIMG/cellimages）的包同样安全，但「改已有 xlsx：先探查，再动手」节的探查与
+  `content_assert.py --baseline` 门禁不豁免。
 
 ### 版式签名：`signatures/general-sheet.json`（QA 断言基准）
 

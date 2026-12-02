@@ -7,6 +7,8 @@ license: Complete terms in LICENSE.txt
 
 # DOCX creation, editing, and analysis
 
+> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；`available:false` 的项按下文替代路径走，不现场 pip/npm install。
+
 <!-- nextclaw-mod: 2026-11-27 生成族收口到 L2。实测事故：路由把「起草合同」判给 docx（Selected docx），
      模型照下表「Create → 写 docx npm 脚本」自己写 python-docx 直出，S1/S2 走了但 S3 被整个跳过，
      三道门禁（normalize/validate/content_assert）零执行。产物那次侥幸对是因为模型手抄了 signature
@@ -38,6 +40,32 @@ license: Complete terms in LICENSE.txt
 **即使走 `docx` npm 直写路径（throwaway），交付前也必须自查这三条**；正式路径由
 `office-base/assert_layout.py` 的 `assert_bottom_line` 强制断言（不受 `--override`
 影响，任一底线 FAIL 整体 `passed:false`）。完整口径见 `office-routing/SKILL.md` §3.1b。
+
+## 轮次快照纪律（多轮修改同一交付物，每轮必守）
+
+<!-- nextclaw-mod: 2026-12-01 P-2/F-14 技能侧下沉。评测 B4 实证：三轮改同一
+     xlsx，R3 改名输出后 R1/R2 交付物全盘消失、无快照不可回滚。口径与
+     office-routing/SKILL.md §3.4b 同源，本节自包含——只读本技能也能看到。 -->
+
+同一会话多轮修改同一 docx 时：①**每轮写盘前**先把上一轮产物复制为
+`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘；②本轮改名输出时，
+**旧名文件保留不删**（rename/move 旧件视为删除）；③回复中逐轮给出本轮产物与
+上一轮快照的路径；④禁止任何清理/重命名机制静默删除历史轮次交付物。
+编辑族 unpack → 改 XML → pack 的每一次写盘同样适用。
+反例来源：B4 评测（2026-12-01）。
+
+## 数值/文本修复必须全 part 扫描（禁止只修可见正文）
+
+<!-- nextclaw-mod: 2026-12-01 P-1 教训下沉。评测 A4 实证：数值修复只扫
+     slide/chart 漏 notesSlides（图表修了 14.3、备注漏 14.2）。docx 同口径：
+     修复扫描面必须是整包。与 office-routing/SKILL.md §5.1b 同源，自包含。 -->
+
+凡修复 docx 中的数值/文本错误，必须扫描包内**全部** XML part：
+`word/document.xml` 之外，还含 `footnotes.xml` / `endnotes.xml` / `comments.xml` /
+页眉页脚 / 文本框（`w:txbxContent`）。修复后对**修复后的整包**重跑
+`validate.py` + `content_assert.py` + `assert_layout.py`，并在全部 part 里复查
+旧值零残留；禁止只修可见正文就声称「已修复」。
+反例来源：A4 评测（2026-12-01）。
 
 ## 先判族：生成族一律先走 `office-routing`（L2）
 

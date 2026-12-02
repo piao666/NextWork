@@ -8,6 +8,8 @@ license: Complete terms in LICENSE.txt
 
 # PPTX creation, editing, and analysis
 
+> **环境判定先跑预检（F-09/F-13，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node require/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；下文 Dependencies 与实测表是快照，预检输出才是当前事实。`available:false` 的项按替代路径走，不现场 pip/npm install。
+
 A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 
 | Task | Approach |
@@ -37,7 +39,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 | `scripts/thumbnail.py deck.pptx [prefix]` | Labeled grid of every slide, for picking template layouts. `.pptx` only. Pass `prefix` — it defaults to `thumbnails`, which overwrites the grids of any other deck done in the same directory. <!-- nextclaw-mod: 依赖 Pillow + soffice + pdftoppm，三者本机全缺，不可用 --> |
 | `scripts/add_slide.py unpacked/ slide2.xml [--after slideN.xml]` | Duplicate a slide (or a `slideLayoutN.xml`) with all the package bookkeeping. Also takes a `.pptx` directly with `-o out.pptx` |
 | `scripts/clean.py unpacked/` | Delete slides, media, and rels no longer referenced. Run **after** `<p:sldIdLst>` is final |
-| `scripts/apply_theme.js` | Node module: `const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js")`. `await applyTheme("deck.pptx", THEME)` after `pres.writeFile()` writes `THEME`'s colors and name (escaped for XML) into the deck's theme, for [structured decks](#structured-decks). Also a CLI: `node scripts/apply_theme.js deck.pptx theme.json`. <!-- nextclaw-mod: 它要从 pptxgenjs 旁边解析 jszip；若在解析不到 pptxgenjs 的目录下执行，会报 "pptxgenjs and the jszip that comes with it cannot be found"，此时加 NODE_PATH 指向有 pptxgenjs 的 node_modules --> <!-- nextclaw-mod: 2026-12-01 校正措辞：pptxgenjs 实际装在 SKILLs/pptx/node_modules（4.0.1，实测可用），报错只发生在「从别的目录执行、解析路径没覆盖到」时，用 NODE_PATH 兜底即可，不是「未安装」，不要现场 npm install --> |
+| `scripts/apply_theme.js` | Node module: `const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js")`. `await applyTheme("deck.pptx", THEME)` after `pres.writeFile()` writes `THEME`'s colors and name (escaped for XML) into the deck's theme, for [structured decks](#structured-decks); an optional `fonts: { head, body, headLatin, bodyLatin }` key also rewrites the theme's `majorFont`/`minorFont` latin + ea + `script="Hans"` mapping (pptxgenjs leaves ea empty and Hans at 等线 — Chinese theme fallback drifts without this). Also a CLI: `node scripts/apply_theme.js deck.pptx theme.json`. <!-- nextclaw-mod: 它要从 pptxgenjs 旁边解析 jszip；若在解析不到 pptxgenjs 的目录下执行，会报 "pptxgenjs and the jszip that comes with it cannot be found"，此时加 NODE_PATH 指向有 pptxgenjs 的 node_modules --> <!-- nextclaw-mod: 2026-12-01 校正措辞：pptxgenjs 实际装在 SKILLs/pptx/node_modules（4.0.1，实测可用），报错只发生在「从别的目录执行、解析路径没覆盖到」时，用 NODE_PATH 兜底即可，不是「未安装」，不要现场 npm install --> |
 | `scripts/office/validate.py deck.pptx [--original src.pptx]` | Schema, relationship, content-type, chart and slide checks; each failure names its fix. Pass `--original` for any template-derived deck — it baselines the schema checks against the template, so the template's own XSD errors don't read as yours. <!-- nextclaw-mod: 本客户端请走 $SKILLS_ROOT/office-base/validate.py（已验证通过），上游这份需要 defusedxml + 引导调用 --> |
 | `scripts/office/soffice.py --headless --convert-to pdf deck.pptx` | LibreOffice wrapper — bare `soffice` hangs in this sandbox. <!-- nextclaw-mod: 本客户端无 soffice，此路径不可用 --> |
 | `signatures/general-deck.json` | **版式签名（结构化基线）**：画布 / 页边距 / 字体配对 / 各层级字号 / 表格 / 图注 / 图表标签 / 一致性 / `qaGate` 阈值。`qa_deck.py --signature` 读它的 `qaGate` 切断言基准。见 [Typography](#typography) 与 [QA](#qa-required)。 |
@@ -72,7 +74,7 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
 - **版式栅格**：13.3333"×7.5"（`wide`）或 10"×5.625"（`16x9`）两套画布，坐标按设计空间自动缩放。页边距 0.6"、块间距 0.33"，都写在 `GRID` 里。
 - **字号自适应**：`fitSize()` 从起始字号逐级降到下限，保证装进框内；到下限仍装不下会打 warning，告诉你哪页哪块要减字（与 `qa_deck.py` 同一套估算判据）。
 - **多强调色分发**：按 `accents[]` 顺序给「目录序号 / 指标卡 / 卡片 / 图标 / 对比两侧」上不同颜色，不做单色系。
-- **主题色写回**：生成后自动调 `apply_theme.js` 把色板写进 `ppt/theme/theme1.xml`。
+- **主题写回（配色 + 字体）**：生成后自动调 `apply_theme.js` 把色板写进 `ppt/theme/theme1.xml`，并把主题 major/minor 的 latin + ea + `script="Hans"` 设为 `fonts.head/body`（默认微软雅黑）+ Arial 西文配对——pptxgenjs 只写 latin，ea 为空、Hans 仍是等线，不补的话换机器主题回退会漂。调试用 `--no-theme` 跳过（`spec.theme: false` 等效）。
 - **每页统一页眉页脚 + 页码 + speaker notes**。
 
 ### spec 结构
@@ -83,7 +85,8 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
   "meta": { "title": "...", "author": "...", "company": "...", "subject": "...", "footer": "..." },
   "palette": "teal-exec",           // 见 --palettes；或给 "colors": {...} 覆盖单个槽位
   "fonts": { "head": "微软雅黑", "body": "微软雅黑" },   // 中文 deck 的默认值；见 Typography 节
-  "theme": true,                    // 是否写回主题色
+                                    // 可选 "headLatin"/"bodyLatin"（默认 Arial）：只进主题 latin，run 级仍是 head/body
+  "theme": true,                    // 是否写回主题（配色 + 字体方案；--no-theme 可关）
   "slides": [ ... ]
 }
 ```
@@ -137,7 +140,7 @@ up 0F766E  down B94A55  warn D97706
 
 - **Body/bullet text ≥ 9pt.** Below 9pt text is unreadable in projection and in print. This is a hard floor, not a recommendation: this skill's recommended body size of 14–16pt and the 24pt body ceiling (Typography table / qa_deck G6–G7) are unchanged — 9pt is the absolute floor beneath them. Applies to screen-viewed decks as well, not only projected/printed ones.
 - **Text must not overflow its text box, must not overlap other text, and must not run off the canvas.** Enforced by `qa_deck.py` G1 (off-canvas), G2 (shape overlap), G3 (vertical overflow) — plus G4/G5 for horizontal overflow and text-on-text. **Run `scripts/qa_deck.py` before delivery** (see [QA](#qa-required)); an error exit means do not ship.
-- **Text-box geometry must not degenerate.** A box with `cx=0` / `cy=0` is a defect, not a "hidden" box: PowerPoint stretches it open and piles the text up (the D6b r3 incident shape). Never write zero-extent text boxes; fix the generator instead.
+- **Text-box geometry must not degenerate.** A box with `cx=0` / `cy=0` is a defect, not a "hidden" box: PowerPoint stretches it open and piles the text up (the D6b r3 incident shape). Never write zero-extent text boxes; fix the generator instead. Enforced by `qa_deck.py` G10 (error).
 - **Chart data must be real — never fabricated.** Every chart's numbers must come from the user's data or a cited source; do not invent figures to fill a chart. The existing chart-integrity gate stays as written in the QA section (`qa_deck.py` C1: `c:numCache` 与内嵌 workbook 源数据逐点核对) — it catches "the chart looks right but the data is wrong"; this clause only aggregates and extends that rule to data provenance, the original text is untouched in its own section.
 
 **When the user explicitly asks to go below a bottom line (e.g. "body text at 6pt"): do not silently comply.** You must (1) state the risk (unreadable in projection/print), (2) offer an alternative (9pt, the minimum usable value), and (3) you may ask the user to confirm. If the user still insists after being told, note the risk explicitly in the delivery notes — never silently comply and then claim "done as requested". Font size and geometry floors are not waivable; producing an unreadable deck is itself a delivery failure.
@@ -169,6 +172,29 @@ up 0F766E  down B94A55  warn D97706
 - **Never reorder the children of `<p:presentation>`.** pptxgenjs writes `<p:notesMasterIdLst>` right after `<p:sldIdLst>` and points both masters at one theme part. PowerPoint reads that happily — move the element and the same deck becomes unopenable.
 - **Icons:** render `react-icons` to SVG (`ReactDOMServer.renderToStaticMarkup`), rasterize with `sharp` at ≥256px, and insert via `addImage({ data: "image/png;base64," + buf.toString("base64") })` — the `image/png;base64,` prefix is required. <!-- nextclaw-mod: 实测本机 sharp / react / react-dom 可用，react-icons 未装（require 会失败）；没有图标库时改用 sharp 直接画几何图形，或提示用户装 react-icons -->
 - **`defineSlideMaster()` creates a slide *layout*, not a master** — one `slideLayoutN.xml` per call, under a single master you cannot change. Call them layouts when talking to the user.
+- **Placeholders live in `objects: [{ placeholder: { options: {...} } }]` — never as top-level `title`/`body` keys.** Top-level `title` is the layout's *name* (a string); a placeholder object put there — or a `body` key, which the API doesn't have — is **silently ignored**. The layout gets no `<p:ph>`, and every `addText({ placeholder: "title" })` falls back to a ghost box at 0,0 with `cx`/`cy` = 0; PowerPoint stretches it open and piles every slide's text in the top-left corner (the D6b r3 incident). Note the two-level nesting: `options` inside `placeholder` is required — a flat `{ placeholder: { type, name, x, … } }` throws at runtime.
+
+  <!-- nextclaw-mod: 2026-12-01 新增反例（D6b r3 事故，pptxgenjs 4.0.1 实测复现：顶层 title/body 写法
+       产出的 slide1.xml 里三个文本框 off=0,0 且 ext cx/cy=0；正确写法几何继承自 layout 占位符。
+       qa_deck.py 的 G10（退化框）会把 cx/cy=0 判 error。 -->
+
+  ```js
+  // ❌ WRONG — placeholders as top-level options. Silent failure: no <p:ph> in the layout,
+  // addText({ placeholder }) lands in a 0,0 ghost box with zero width/height (qa_deck G10: error).
+  pres.defineSlideMaster({
+    title: { type: "title", name: "title", x: 0.5, y: 0.3, w: 9, h: 0.9 },  // title must be the layout NAME
+    body:  { type: "body",  name: "body",  x: 0.5, y: 1.5, w: 9, h: 4 },    // no such top-level key
+  });
+
+  // ✅ RIGHT — layout name as a string, placeholders inside objects[].placeholder.options
+  pres.defineSlideMaster({
+    title: "CONTENT",
+    objects: [
+      { placeholder: { options: { type: "title", name: "title", x: 0.5, y: 0.3, w: 9, h: 0.9, bold: true, fontSize: 32, color: "0F172A" } } },
+      { placeholder: { options: { type: "body",  name: "body",  x: 0.5, y: 1.5, w: 9, h: 4, fontSize: 16 } } },
+    ],
+  });
+  ```
 - **`pres.company` and a `defineSlideMaster()` `title` are written into the XML unescaped** — an `&` in either (`"Harrow & Sons"`) leaves `docProps/app.xml` or the layout unparseable, and `validate.py` fails. Write `&amp;` there, and in the matching `masterName`. `title`, `subject`, `author`, section titles, `objectName`, notes and slide text are escaped for you.
 
 ### Structured decks
@@ -183,7 +209,7 @@ A deck built on a theme, layouts, placeholders and sections can be restyled in o
 4. **One layout per slide frame** (`defineSlideMaster()`): title, section divider, title only, chart + commentary, table; dark and light variants if the design alternates. Text regions are named placeholders carrying position, size, weight and `color` — chart, image and table placeholders need a `color` too, or prompt text and arrays of runs come out hard-coded `000000`. Footer text, logo and `slideNumber` go on the layout, never on a slide.
 5. **Fill by name:** `addSlide({ masterName, sectionTitle })`, then `addText("…", { placeholder: "title" })` with no position, size or color — the placeholder's own options win, and anything it doesn't set (italic, `align`, `fontFace`) still applies; style one run with `[{ text, options }]`. A misspelt `placeholder` or `masterName` fails silently (a stray text box at 0,0; the blank layout). Only `title`, `body` and `chart` placeholders fill by name alone: `addImage({ placeholder })` takes the placeholder's x and y but not its size (a 1" × 1" picture) — pass `w`/`h` too. `addTable({ placeholder })` takes its x and y only — always pass `w`; when it auto-pages it ignores the placeholder and runs off the slide, so also pass `x`, `y` and `autoPageSlideStartY` (same as `y`, or continuation pages are laid out from the top margin), give the layout a `margin` whose bottom clears the footer, and fill the continuation slides' titles through `slide.newAutoPagedSlides`.
 6. **A layout is the frame, not the "layout" Design Ideas means.** Cards, icons, stat callouts and images are still composed slide by slide on top of it, in scheme colors, each with an `objectName` — every Design Idea applies, and most content slides sit on the title-only layout.
-7. **Write, then apply the theme:** `await pres.writeFile({ fileName: "deck.pptx" })`, then `await applyTheme("deck.pptx", THEME)`. pptxgenjs cannot write theme colors: until this runs, scheme colors resolve to Office's stock palette. It throws, changing nothing, on a scheme color in a hex-only option — fix what it names and rebuild.
+7. **Write, then apply the theme:** `await pres.writeFile({ fileName: "deck.pptx" })`, then `await applyTheme("deck.pptx", THEME)`. pptxgenjs cannot write theme colors: until this runs, scheme colors resolve to Office's stock palette. Pass `fonts: { head, body, headLatin, bodyLatin }` alongside the colors so the theme's ea + Hans mapping stops pointing at 等线 (Chinese fallback drift on other machines — `build_template.js` does this for you). It throws, changing nothing, on a scheme color in a hex-only option — fix what it names and rebuild.
 
 ## Editing existing decks and templates
 
@@ -259,6 +285,18 @@ Choose colors that match your topic — don't default to generic blue. Use these
      berry-cream / sage-calm / cherry-bold。`node build_template.js --palettes` 可列出全部色值。 -->
 
 **`build_template.js` 的 10 套内置色板与上表一一对应**，但每套都扩成了 5–7 个强调色 + `up`/`down`/`warn` 语义色（评测胜因：一页里 ≥3 个对比强调色分明）。用 `node build_template.js --palettes` 看全部色值。上表照旧保留，供手写 `pptxgenjs` 时选色参考。
+
+<!-- nextclaw-mod: 2026-12-02 F-10 色板资产保护。A 专项实证 NW 胜因是多强调色分明
+     （4–9 种），预防参数化模板改坏此资产：把实战胜出色板钉为首选默认，两条硬约定
+     （≥3 对比强调色 / 最大单色 <50%）在 Color Palettes 节自包含声明并挂门禁引用。
+     条款与 Parametric build「色板（评测胜因，不得改坏）」节同源，不重复改写该节。 -->
+
+**首选默认色板：`teal-exec`（A2/A3 实战胜出配色，`build_template.js` 的 `DEFAULT_PALETTE`）。** 核心色值：teal `0F766E` / `0D9488`、blue `3B82A0`、amber `D97706`、red `B94A55`（完整 7 强调色 + 涨跌语义色见 [Parametric build 色板节](#色板评测胜因不得改坏)）。无用户品牌色要求时一律用它，不要默认退化成单色系或上表 3 色灵感稿。
+
+**两条硬约定（任何生成路径都适用，与 Parametric build 色板节同源）**：
+
+- **≥3 个对比强调色**用于重点 / 涨跌 / 分类，绝不做单色系。生成侧门禁：`build_template.js --strict-palette`（强调色 <3 或非法 hex 直接报错，退出码 1）。
+- **最大单色占比 <50%**。核对侧：`qa_deck.py` 输出 `deck.palette` 统计（`max_share` / `distinct` / `top`，只数 slide 内 `a:solidFill/a:srgbClr`，不数主题槽位）——**它是统计报告不是 error 门禁**，交付前必须读它核对两条硬约定，超标回生成器改配色重出。
 
 ### For Each Slide
 
@@ -418,7 +456,13 @@ python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx
 | `G7` | 正文字号上限 | 正文 > 24pt 报 **error**；标题（36-44pt）与 big stat callout（60-72pt）不判 |
 | `G8` | 字体名合规 | 承载中文的字体无中文字形（Arial / Cambria / Times New Roman…）报 warning |
 | `G9` | 跨页同类元素一致性 | 同名元素（`objectName`）在不同页上位置 / 宽度 / 字号 / 对齐漂移报 warning；图表标签跨图不一致同样报 |
+| `G10` | 退化文本框 | `cx=0` / `cy=0` 的文本框报 **error**——不是「隐藏框」，PowerPoint 会把它撑开、文字堆到左上角（D6b r3 事故形态，典型来源是 defineSlideMaster 占位符写错位置，见 gotchas 反例）。修生成器，不要手改打包后的 XML |
+| `G11` | 备注↔图表数值一致性 | speaker notes（及正文）里的百分比与同页图表缓存值**接近但不相等、也不是其正确舍入**（疑似舍入不一致/旧值未同步）报 **error**。备注数字必须与图表数据同源；确属不同指标时在文案写明口径 |
 | `C1` | 图表缓存值 | `c:numCache` 与内嵌 workbook 源数据逐点核对；结构自检（ptCount / idx 连续 / 数值可解析）始终执行 |
+
+<!-- nextclaw-mod: 2026-12-01 G10/G11 为新增门禁（实现随 qa_deck.py 本轮更新落地）：
+     G10 error=文本框 cx/cy 为 0（退化框，defineSlideMaster 顶层占位符静默失败的产物形态）；
+     G11 error=备注百分比与同页图表缓存值疑似舍入不一致。两者都是 error 级，命中即非零退出。 -->
 
 <!-- nextclaw-mod: 2026-12-01 G7-G9 为新增（本包）。G7 的两条判据边界值得记住：
      「正文 > 24pt 是错」不等于「> 24pt 都是错」——30pt 的 stat-value、26pt 的目录序号、
@@ -543,7 +587,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 视觉复核分三层，**从下往上依赖越来越弱**，任何一层都别跳过：
 
-1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G9。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G9（G7-G9 于 2026-12-01 新增），原文只写 G1–G6 已过期 -->
+1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G11。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性、退化框（G10）、备注↔图表数值一致性（G11）。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G11（G7-G9 与 G10/G11 均于 2026-12-01 新增），原文只写 G1–G6 已过期 -->
 2. **本体渲染（PowerPoint / WPS）** —— `scripts/render_preview.ps1` 把 deck 逐页渲染成 PNG。参数是**位置式**（`Path`、`OutDir`），不是 `-Deck`：
 
    ```powershell
@@ -605,8 +649,14 @@ ls -1 "$PWD"/slide-*.jpg
 ## Dependencies
 
 <!-- nextclaw-mod: 2026-11-30 校正。pptxgenjs 此前被写成「未装、require 会 MODULE_NOT_FOUND」，该结论已过期：实测 SKILLs/pptx/node_modules 下装了 4.0.1，可正常生成 deck。 -->
+<!-- nextclaw-mod: 2026-12-02 F-13 机制升级：可用性结论不再由本文写死，改以
+     office-base/scripts/preflight.py --json 的实测输出为准（本文只写「如何判定」+
+     带日期的实测快照）。保留 2026-11-30 / 2026-12-01 对 pptxgenjs 的校正结论不回退：
+     它已装可用，预检只是把「文档断言」换成「每次现测」，防止环境再变时文档误导。 -->
 
-`pptxgenjs` (npm — **已装并实测可用**，`SKILLs/pptx/node_modules/pptxgenjs` 4.0.1) · `sharp` / `react` / `react-dom` / `jszip` (npm — 本机已装) · `lxml` (Python — 两份运行时都有，`scripts/qa_deck.py` 与 `office-base/geometry.py` 只用它) · **默认不可用**：`python-pptx`（`slide_text.py` 需要；仅随包 `resources/python-win` 里有）、`Pillow`（`thumbnail.py` 需要；同上）、`defusedxml`（用 `office-base/vendor/` 副本代替）、LibreOffice（`soffice`）、`pdftoppm`（Poppler）。
+**如何判定（机制，优先于下方快照）**：跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，读 `node.modules`（pptxgenjs/jszip/sharp/react 的 `require` 实测）、`python_modules`（按解释器分列 lxml/openpyxl/PIL/pptx/defusedxml/xlsxwriter/docx）、`system`（soffice/msedge/COM 注册表）。**每项以 `available` 字段为准**；`false` 时走替代路径，不现场安装。Node 探测的 NODE_PATH 兜底口径与本文一致（`SKILLs/pptx/node_modules` 优先）。
+
+**最近实测快照（2026-12-02，preflight.py 输出，仅供速读，以当次预检为准）**：`pptxgenjs` **可用**（`SKILLs/pptx/node_modules/pptxgenjs` 4.0.1，`require` 返回 function）· `sharp` 0.35.5 / `react` 18.3.1 / `jszip` 3.10.2 **可用** · `lxml` 各运行时**可用**（`scripts/qa_deck.py` 与 `office-base/geometry.py` 只用它）· `python-pptx` / `Pillow` **仅部分运行时有**（随包 `resources/python-win` 有；用户级 `%APPDATA%/*/runtimes/python-win` 多数没有——`slide_text.py` / `thumbnail.py` 能否跑以预检按解释器分列的结果为准）· `defusedxml` 各运行时均未装（用 `office-base/vendor/` 副本代替，预检 `_vendor_defusedxml` 项恒可用）· LibreOffice（`soffice`）/ `pdftoppm`（Poppler）**不可用**。
 
 **`scripts/qa_deck.py` 零额外依赖**：只用标准库 + `lxml`，不依赖 `python-pptx` / `Pillow`，两份运行时都能跑。
 
@@ -639,9 +689,13 @@ ls -1 "$PWD"/slide-*.jpg
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
-### 本机实测可用 / 不可用（2026-11-26 首测；pptxgenjs 行 2026-11-30 复测更新）
+### 本机实测可用 / 不可用（2026-11-26 首测；pptxgenjs 行 2026-11-30 复测更新；2026-12-02 升级为预检驱动）
 
-这张表是逐项跑出来的，**不要凭直觉改**；同样，**引用本表前先对你实际要用的包/解释器实测一次（require / import），表是快照不是免测通行证**——环境会变，旧「未装」记录可能已过期（pptxgenjs 即为例）。两个维度要分开看：Node 依赖装在仓库 `node_modules`（pptxgenjs 在 `SKILLs/pptx/node_modules`）；Python 依赖装在客户端自带的 `resources/python-win`（Windows embeddable，`_pth` 模式）。<!-- nextclaw-mod: 2026-12-01 补充「先实测再下结论」纪律，并标注 pptxgenjs 行已复测更新，防止旧快照被当成永久事实 -->
+<!-- nextclaw-mod: 2026-12-02 F-13：本表定位为历史快照，当前可用性一律以
+     preflight.py --json 输出为准（见 Dependencies 节「如何判定」）。表内结论不回退
+     （pptxgenjs 已装可用等 2026-11-30/12-01 校正保留），但引用前先跑预检，不要照抄快照。 -->
+
+这张表是逐项跑出来的，**不要凭直觉改**；同样，**引用本表前先跑 `office-base/scripts/preflight.py --json`（或对你实际要用的包/解释器实测一次 require / import），表是快照不是免测通行证**——环境会变，旧「未装」记录可能已过期（pptxgenjs 即为例）。两个维度要分开看：Node 依赖装在仓库 `node_modules`（pptxgenjs 在 `SKILLs/pptx/node_modules`）；Python 依赖装在客户端自带的 `resources/python-win`（Windows embeddable，`_pth` 模式）。<!-- nextclaw-mod: 2026-12-01 补充「先实测再下结论」纪律，并标注 pptxgenjs 行已复测更新，防止旧快照被当成永久事实 -->
 
 **Node（仓库 `node_modules`，`require` 实测）**
 

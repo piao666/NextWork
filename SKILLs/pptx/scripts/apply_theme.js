@@ -1,13 +1,19 @@
-// Give a deck pptxgenjs wrote its own theme colors and theme name. pptxgenjs sets the theme's
-// two fonts (pres.theme) but hard-codes Office's palette, so scheme colors resolve to Office
-// blue and orange until the deck's colors are written into ppt/theme/theme1.xml.
+// Give a deck pptxgenjs wrote its own theme colors, theme name and theme fonts. pptxgenjs sets
+// the theme's two latin fonts (pres.theme) but hard-codes Office's palette, so scheme colors
+// resolve to Office blue and orange until the deck's colors are written into ppt/theme/theme1.xml.
+// Its fontScheme also ships with an empty <a:ea/> and a Hans script map pointing at 等线 — on a
+// machine without the run-level font, Chinese falls back to that map. Both are fixed here when
+// the theme object carries fonts.
 //
 //   const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js");
 //   await pres.writeFile({ fileName: "deck.pptx" });
 //   await applyTheme("deck.pptx", {
 //     name: "Northwind",
 //     colors: { dk1, lt1, dk2, lt2, accent1, accent2, accent3, accent4, accent5, accent6, hlink, folHlink },
-//   });   // extra keys (headFontFace, ...) are ignored, and the twelve colors may sit beside name instead
+//     // Optional (nextclaw-mod 2026-12-01): rewrite the theme's fontScheme. Without it, fonts
+//     // are left untouched and behavior is identical to before.
+//     fonts: { head: "微软雅黑", body: "微软雅黑", headLatin: "Arial", bodyLatin: "Arial" },
+//   });   // extra keys are ignored, and the twelve colors may sit beside name instead
 //
 //   node scripts/apply_theme.js deck.pptx theme.json [out.pptx]     # the same, from a shell
 //
@@ -37,6 +43,33 @@ const SLOTS = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "acc
 const shown = (s) => JSON.stringify(String(s).slice(0, 80)).replace(/[\p{C}\u2028\u2029]/gu, (c) => "\\u{" + c.codePointAt(0).toString(16) + "}");
 const DASHES = ["solid", "dot", "dash", "lgDash", "dashDot", "lgDashDot", "lgDashDotDot", "sysDash", "sysDot", "sysDashDot", "sysDashDotDot"];
 
+// nextclaw-mod: 2026-12-01 fontScheme rewrite (opt-in via theme.fonts).
+// Why this exists (D6b r4 finding, measured on pptxgenjs 4.0.1): pres.theme writes only
+// <a:latin> in theme1.xml; <a:ea> stays empty and script="Hans" stays 等线 Light / 等线.
+// Runs with an explicit fontFace are fine, but any text that inherits from the theme
+// (charts' +mn-lt on a machine missing the run font, template edits, run-level font stripped)
+// resolves Chinese through the Hans map — i.e. drifts to 等线 on machines without 微软雅黑
+// declared per-run. This sets major/minor latin + ea + Hans to the deck's declared pairing
+// (default 微软雅黑 + Arial, per signatures/general-deck.json fonts.*).
+// Backwards compatible: no theme.fonts key → fontScheme untouched, old behavior exactly.
+function fontSchemeXml(xml, fonts) {
+	const esc = (s) => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+	const head = fonts.head || fonts.headFontFace || "微软雅黑";
+	const body = fonts.body || fonts.bodyFontFace || head;
+	const headLatin = fonts.headLatin || fonts.headFontFace || head;
+	const bodyLatin = fonts.bodyLatin || fonts.bodyFontFace || body;
+	const rewrite = (block, latin, ea) => block
+		.replace(/<a:latin typeface="[^"]*"\s*\/>/, () => `<a:latin typeface="${esc(latin)}"/>`)
+		.replace(/<a:ea typeface="[^"]*"\s*\/>/, () => `<a:ea typeface="${esc(ea)}"/>`)
+		.replace(/(<a:font script="Hans" typeface=")[^"]*(")/, (_, a, b) => `${a}${esc(ea)}${b}`);
+	if (!/<a:majorFont>[\s\S]*?<\/a:majorFont>/.test(xml) || !/<a:minorFont>[\s\S]*?<\/a:minorFont>/.test(xml)) {
+		throw new Error("ppt/theme/theme1.xml has no <a:majorFont>/<a:minorFont> to rewrite; this script expects the theme part pptxgenjs writes. Nothing was changed.");
+	}
+	return xml
+		.replace(/<a:majorFont>[\s\S]*?<\/a:majorFont>/, (m) => rewrite(m, headLatin, head))
+		.replace(/<a:minorFont>[\s\S]*?<\/a:minorFont>/, (m) => rewrite(m, bodyLatin, body));
+}
+
 function themeXml(xml, theme) {
 	if (!theme || !theme.name) throw new Error("theme.name is required. Nothing was changed.");
 	// The name goes into XML attributes: drop control characters, escape & < > and the double quote.
@@ -48,10 +81,12 @@ function themeXml(xml, theme) {
 	const scheme = `<a:clrScheme name="${name}">` + SLOTS.map((k) => `<a:${k}><a:srgbClr val="${String(colors[k]).toUpperCase()}"/></a:${k}>`).join("") + "</a:clrScheme>";
 	// Function replacements, so a "$" in the name is not read as a replacement pattern.
 	// The theme, its color scheme and its font scheme each carry a name; none should still say Office.
-	const out = xml
+	let out = xml
 		.replace(/<a:clrScheme\b[\s\S]*?<\/a:clrScheme>/, () => scheme)
 		.replace(/(<a:(?:theme|fontScheme)\b[^>]*?\bname=")[^"]*"/g, (_, head) => `${head}${name}"`);
 	if (!out.includes(scheme)) throw new Error("ppt/theme/theme1.xml has no <a:clrScheme> to replace; this script expects the theme part pptxgenjs writes. Nothing was changed.");
+	// Opt-in font scheme rewrite; absent theme.fonts keeps the old colors-only behavior.
+	if (theme.fonts && typeof theme.fonts === "object") out = fontSchemeXml(out, theme.fonts);
 	return out;
 }
 

@@ -24,6 +24,17 @@
     计数口径由 xlsx_facts.py 统一提供，与 xlsx_probe.py 完全一致。
     可与 --min-parts / --expect-title 叠加，全部通过才算 PASS。
 
+--expect-round-snapshots <json路径>（多轮产物存续检查，F-14 断言侧）：
+    背景：多轮迭代任务每轮各产一份文件，实测事故（B4）：第 2 轮产物
+    `_价格低于30.xlsx` 在后续轮次中被静默丢失，只剩第 1 轮文件，
+    而单文件门禁只看最终件 → 丢失完全不可见。
+    JSON 形如 {"rounds":[{"path":"...r1.xlsx","sha256":"可选"},
+                        {"path":"...r2.xlsx"}],"final":"...r3.xlsx"}。
+    检查：每轮登记路径必须存在（文件级）；给了 sha256 则校验；
+    final 必须存在且为有效 zip。任一缺失/不符 → FAIL 项 code="ROUND_LOST"，
+    exit 1，actual.round_snapshots 给出逐轮明细。
+    不传该参数时行为完全不变。可与其余参数叠加。
+
 主文档定位：
     docx -> word/document.xml
     pptx -> ppt/presentation.xml 中的 <p:sldIdLst> 引用的每个 slide*.xml 汇总
@@ -42,6 +53,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import sys
 import zipfile
@@ -334,6 +346,70 @@ def _baseline_compare(zf, baseline_path: Path) -> tuple:
     return True, detail, None
 
 
+def _round_snapshots_check(spec_path: Path) -> tuple:
+    """多轮产物存续检查（F-14 断言侧）。返回 (ok, detail, reason)。
+
+    spec JSON: {"rounds":[{"path":"...","sha256":"可选"},...],"final":"..."}
+    每轮路径必须存在；给 sha256 则校验；final 存在且为有效 zip。
+    任一缺失/不符 → ok=False，detail 里逐条 code="ROUND_LOST"。
+    """
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return False, {}, f"cannot read round snapshots spec: {type(e).__name__}: {e}"
+
+    rounds = spec.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        return False, {}, "round snapshots spec: 'rounds' must be a non-empty list"
+
+    detail = {"spec": str(spec_path), "rounds": [], "final": None}
+    lost = []
+
+    for i, r in enumerate(rounds):
+        row = {"index": i, "path": (r or {}).get("path")}
+        p = Path(row["path"]) if row["path"] else None
+        if p is None or not p.is_file():
+            row["exists"] = False
+            row["code"] = "ROUND_LOST"
+            lost.append(f"round[{i}] {row['path']} missing")
+        else:
+            row["exists"] = True
+            want = (r or {}).get("sha256")
+            if want:
+                got = hashlib.sha256(p.read_bytes()).hexdigest()
+                row["sha256"] = got
+                if got.lower() != str(want).lower():
+                    row["code"] = "ROUND_LOST"
+                    lost.append(f"round[{i}] {row['path']} sha256 mismatch "
+                                f"(expect {want}, got {got})")
+        detail["rounds"].append(row)
+
+    fin = spec.get("final")
+    frow = {"path": fin}
+    fp = Path(fin) if fin else None
+    if fp is None or not fp.is_file():
+        frow["exists"] = False
+        frow["code"] = "ROUND_LOST"
+        lost.append(f"final {fin} missing")
+    else:
+        frow["exists"] = True
+        try:
+            with zipfile.ZipFile(fp) as z:
+                bad = z.testzip()
+            if bad is not None:
+                raise zipfile.BadZipFile(f"corrupt member: {bad}")
+            frow["valid_zip"] = True
+        except (zipfile.BadZipFile, OSError) as e:
+            frow["valid_zip"] = False
+            frow["code"] = "ROUND_LOST"
+            lost.append(f"final {fin} not a valid zip: {e}")
+    detail["final"] = frow
+
+    if lost:
+        return False, detail, "round snapshots lost: " + "; ".join(lost)
+    return True, detail, None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Assert minimum content volume in an OOXML package "
@@ -358,14 +434,23 @@ def main() -> int:
     ap.add_argument("--baseline", default=None, metavar="ORIG.xlsx",
                     help="xlsx-family only: original file to compare package "
                          "integrity against (media/drawings/charts must not decrease)")
+    # nextclaw-mod 2026-12-01：拦「多轮产物静默丢失」（F-14 断言侧）。实测事故 B4：
+    # 第 2 轮 _价格低于30.xlsx 丢失，单文件门禁只看最终件 → 完全不可见。
+    # 传登记 JSON（rounds + final），逐轮核存在性/可选 sha256/final 有效 zip。
+    ap.add_argument("--expect-round-snapshots", default=None, metavar="ROUNDS.json",
+                    help="JSON registering per-round product paths (and final); "
+                         "each must exist, optional sha256 verified, final must be "
+                         "a valid zip. Missing -> FAIL code=ROUND_LOST")
     args = ap.parse_args()
 
     path = Path(args.path)
 
-    def emit(passed, actual, reason=None):
+    def emit(passed, actual, reason=None, code=None):
         obj = {"passed": passed, "actual": actual}
         if reason is not None:
             obj["reason"] = reason
+        if code is not None:
+            obj["code"] = code
         print(json.dumps(obj, ensure_ascii=False))
         return 0 if passed else 1
 
@@ -476,6 +561,20 @@ def main() -> int:
             actual["baseline_diff"] = detail
             if not ok:
                 return emit(False, actual, reason)
+
+    # --- 6. 多轮产物存续（仅 --expect-round-snapshots 时生效）-------------
+    # 放在主文件检查之后：即使主文件本身合格，历史轮次产物丢失也必须拦下。
+    if args.expect_round_snapshots is not None:
+        spec_path = Path(args.expect_round_snapshots)
+        if not spec_path.is_file():
+            print(json.dumps({"passed": False,
+                              "reason": f"round snapshots spec not found: {spec_path}",
+                              "actual": {}}, ensure_ascii=False))
+            return 2
+        ok, detail, reason = _round_snapshots_check(spec_path)
+        actual["round_snapshots"] = detail
+        if not ok:
+            return emit(False, actual, reason, code="ROUND_LOST")
 
     return emit(True, actual)
 
