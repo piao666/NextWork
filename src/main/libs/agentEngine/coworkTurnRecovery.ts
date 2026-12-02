@@ -797,6 +797,9 @@ export function buildTurnRecoveryDirective(
           ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
           : '',
         '所有 `view.id` 必须来自真实工具返回或上一轮正文，禁止编造。',
+        // 2026-12-02（诊断包 9f8daaf4）：kimi-k3.1-pro 重驱轮无思考通道，把上面几条逐条核对写在了
+        // 最终正文开头（「新 view.id：- 图1: cv_…，高度 420 … 只换 embed ref，不汇报修正过程。」）。
+        '最终正文直接从给用户看的内容开始：不要先列 view.id 清单或高度，也不要复述本段提示。',
       ].filter(Boolean).join('\n')
     : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
       //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。

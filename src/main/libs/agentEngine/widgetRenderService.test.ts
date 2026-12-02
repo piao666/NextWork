@@ -2,7 +2,13 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { LOGIN_THROUGH_NODE_SVG } from './canvasLoginThroughNode.test.helpers';
 import { LOGIN_CLEAN_SVG, LOGIN_REDRAW_BRIEF, LOGIN_REDRAW_SVG } from './widgetBriefCoverage.test.helpers';
-import { WIDGET_RENDER_PREVIOUS_DRAFT_MODEL, WidgetRenderService, type WidgetRenderServiceDeps } from './widgetRenderService';
+import {
+  PHONE_FLOW_FIRST_BRIEF,
+  PHONE_FLOW_FIRST_SVG,
+  PHONE_FLOW_REDRAW_BRIEF,
+  PHONE_FLOW_WIRES_ONLY_SVG,
+} from './widgetPhoneFlow.test.helpers';
+import { droppedAllPreviousText, WIDGET_RENDER_PREVIOUS_DRAFT_MODEL, WidgetRenderService, type WidgetRenderServiceDeps } from './widgetRenderService';
 import { SCORE_FIELD_BRIEF, SCORE_FIELD_SVG } from './widgetScoreField.test.helpers';
 
 const FLASH = 'lobsterai-server/deepseek-v4.1-flash-1017';
@@ -412,6 +418,58 @@ describe('WidgetRenderService', () => {
       expect(result).toEqual({ action: 'replace', widgetCode: LOGIN, model: FLASH });
       expect(generate.mock.calls.slice(1).map(call => call[0].thinking)).toEqual([true, false]);
     });
+
+    // 2026-12-02 诊断包 832d2314「手机选购筛选主链路」：几何重驱带上一版重画，出图模型只交回连线，
+    // 节点框与文字全没了，校验报 0 个问题、替换了有文字的上一版。
+    describe('改图交回的代码丢光了上一版的文字', () => {
+      test('同轮重画：不采用，退回本轮上一版', async () => {
+        const generate = vi.fn()
+          .mockResolvedValueOnce(PHONE_FLOW_FIRST_SVG)
+          .mockResolvedValueOnce(PHONE_FLOW_WIRES_ONLY_SVG);
+        const logs: string[] = [];
+        const service = new WidgetRenderService({
+          generate,
+          resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+          getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+          getSystemPrompt: () => 'SYSTEM',
+          repairSevereGeometry: false,
+          log: message => logs.push(message),
+        });
+        const title = '手机选购筛选主链路';
+        await service.handle(draw(title, PHONE_FLOW_FIRST_BRIEF));
+        const result = await service.handle(draw(title, PHONE_FLOW_REDRAW_BRIEF));
+        expect(result).toEqual({ action: 'replace', widgetCode: PHONE_FLOW_FIRST_SVG, model: WIDGET_RENDER_PREVIOUS_DRAFT_MODEL });
+        expect(generate).toHaveBeenCalledTimes(2);
+        expect(logs.some(message => message.includes('只交回了改动的部分'))).toBe(true);
+      });
+
+      test('新消息里改图：换下一个候选重画，不交付只剩连线的版本', async () => {
+        const generate = vi.fn()
+          .mockResolvedValueOnce(PHONE_FLOW_FIRST_SVG)
+          .mockResolvedValueOnce(PHONE_FLOW_WIRES_ONLY_SVG)
+          .mockResolvedValueOnce(PHONE_FLOW_FIRST_SVG);
+        const message = { value: 'm1' };
+        const service = new WidgetRenderService({
+          generate,
+          resolveSession: () => ({ sessionId: 's1', userMessageId: message.value }),
+          getFallbackModel: () => 'lobsterai-server/qwen3.6-plus',
+          getSystemPrompt: () => 'SYSTEM',
+          repairSevereGeometry: false,
+        });
+        await service.handle(draw('手机选购筛选主链路', PHONE_FLOW_FIRST_BRIEF));
+        message.value = 'm2';
+        const result = await service.handle(draw('手机选购筛选主链路', PHONE_FLOW_REDRAW_BRIEF));
+        expect(result).toEqual({ action: 'replace', widgetCode: PHONE_FLOW_FIRST_SVG, model: 'lobsterai-server/qwen3.6-plus' });
+      });
+
+      test('改图提示写明必须输出完整代码', async () => {
+        const generate = vi.fn().mockResolvedValue(PHONE_FLOW_FIRST_SVG);
+        const service = createService(generate);
+        await service.handle(draw('手机选购筛选主链路', PHONE_FLOW_FIRST_BRIEF));
+        await service.handle(draw('手机选购筛选主链路', PHONE_FLOW_REDRAW_BRIEF));
+        expect(generate.mock.calls[1][0].input).toContain('必须输出修改后的完整代码');
+      });
+    });
   });
 
   test('用户中途没表达不满，计数清零，不升 pro', async () => {
@@ -754,6 +812,22 @@ describe('WidgetRenderService', () => {
     expect(code).toContain('>6.1</text>');
     expect(code.match(/>6\.2<\/text>/g)).toHaveLength(1);
     expect(log.mock.calls.some(([line]) => String(line).includes('line labels added 2'))).toBe(true);
+  });
+});
+
+describe('droppedAllPreviousText', () => {
+  test('上一版有文字、新版一个字都没有才算丢光', () => {
+    expect(droppedAllPreviousText(PHONE_FLOW_FIRST_SVG, PHONE_FLOW_WIRES_ONLY_SVG)).toBe(true);
+    expect(droppedAllPreviousText(PHONE_FLOW_FIRST_SVG, PHONE_FLOW_FIRST_SVG)).toBe(false);
+    // 上一版本来就没什么文字（如纯图形）：不拦。
+    expect(droppedAllPreviousText(SVG, PHONE_FLOW_WIRES_ONLY_SVG)).toBe(false);
+    // <style> / <script> / <title> 里的内容不算可见文字。
+    expect(droppedAllPreviousText(
+      PHONE_FLOW_FIRST_SVG,
+      '<svg><title>手机选购筛选</title><style>.a{fill:red}</style><path d="M0,0 L1,1"/></svg>',
+    )).toBe(true);
+    // 数据图（数值挂在 data-x / data-y 上）不在这里拦。
+    expect(droppedAllPreviousText(PHONE_FLOW_FIRST_SVG, '<svg data-chart="pie"><circle data-x="A" data-y="1"/></svg>')).toBe(false);
   });
 });
 

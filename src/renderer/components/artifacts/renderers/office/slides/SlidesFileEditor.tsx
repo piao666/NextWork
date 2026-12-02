@@ -1,3 +1,4 @@
+import '@/services/office/slides/slidesSlide.css';
 import './slidesEditor.css';
 
 import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline';

@@ -1,6 +1,7 @@
 import React from 'react';
 import { useSelector } from 'react-redux';
 
+import { stripLeakedCanvasIdPreamble } from '../../../shared/canvas/canvasIdPreamble';
 import {
   type CoworkGoal,
   formatCoworkGoalCompletionDuration,
@@ -33,8 +34,10 @@ export const getAssistantMessageCopyContent = (
 ): string => {
   const rawContent = displayOverride
     ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
-  // 旧版引擎写进正文的内部图片占位行，界面上不显示，复制出来也不该带。
-  const proposedPlan = parseProposedPlanBlock(stripInternalMediaOmissionLines(rawContent));
+  // 旧版引擎写进正文的内部图片占位行、开头漏出的卡片 id 备忘，界面上不显示，复制出来也不该带。
+  const proposedPlan = parseProposedPlanBlock(
+    stripLeakedCanvasIdPreamble(stripInternalMediaOmissionLines(rawContent)),
+  );
   // 与 AssistantMessageItem 同一条剥离:界面上没那条装饰横线,复制出来也不该有。
   // `[embed ...]` 在界面上渲染成卡片，复制时只要文字，不带卡片标记原文。
   const displayContent = stripTrailingDecorativeRules(

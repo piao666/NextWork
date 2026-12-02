@@ -399,6 +399,85 @@ describe('documentShareSnapshot', () => {
     expect(decoded).toContain(`data:image/png;base64,${PNG_BASE64}`);
     expect(decoded).toContain('Sheet1 图片');
   });
+
+  test('keeps xlsx cell fonts edited in the sheet editor (name, bold, italic, underline)', async () => {
+    const { default: JSZip } = await import('jszip');
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+        '</Types>',
+    );
+    zip.file(
+      '_rels/.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '</Relationships>',
+    );
+    zip.file(
+      'xl/workbook.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<sheets><sheet name="安全与管理设备" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    );
+    zip.file(
+      'xl/_rels/workbook.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+        '</Relationships>',
+    );
+    zip.file(
+      'xl/styles.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<fonts count="4"><font><sz val="12"/><name val="宋体"/></font>' +
+        '<font><b/><sz val="12"/><name val="宋体"/></font>' +
+        '<font><i/><sz val="12"/><name val="宋体"/></font>' +
+        '<font><u/><sz val="12"/><name val="宋体"/></font></fonts>' +
+        '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>' +
+        '<borders count="1"><border/></borders>' +
+        '<cellXfs count="5"><xf fontId="0" fillId="0" borderId="0"/><xf fontId="0" fillId="2" borderId="0"/>' +
+        '<xf fontId="1" fillId="0" borderId="0"/><xf fontId="2" fillId="0" borderId="0"/><xf fontId="3" fillId="0" borderId="0"/></cellXfs>' +
+        '</styleSheet>',
+    );
+    zip.file(
+      'xl/worksheets/sheet1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A4"/><sheetData>' +
+        '<row r="1"><c r="A1" s="1" t="inlineStr"><is><t>设备名称</t></is></c></row>' +
+        '<row r="2"><c r="A2" s="2" t="inlineStr"><is><t>校园防火墙</t></is></c></row>' +
+        '<row r="3"><c r="A3" s="3" t="inlineStr"><is><t>入侵检测系统</t></is></c></row>' +
+        '<row r="4"><c r="A4" s="4" t="inlineStr"><is><t>上网行为管理</t></is></c></row>' +
+        '</sheetData></worksheet>',
+    );
+    const out = await zip.generateAsync({ type: 'nodebuffer' });
+    const content = dataUrlFromArrayBuffer(
+      out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+
+    const decoded = decodeSnapshot((await snapshotDocumentShareContent({ fileName: '配置清单.xlsx', content })).content);
+
+    expect(decoded).toContain('<td style="font-weight:normal;background-color:#FFFF00">设备名称</td>');
+    expect(decoded).toContain('<td style="font-weight:bold">校园防火墙</td>');
+    expect(decoded).toContain('<td style="font-weight:normal;font-style:italic">入侵检测系统</td>');
+    expect(decoded).toContain('<td style="font-weight:normal;text-decoration:underline">上网行为管理</td>');
+    // The workbook's default font applies to the whole grid…
+    expect(decoded).toContain('class="sheet-styled"');
+    expect(decoded).toContain('font-family:&#39;宋体&#39;,&#39;SimSun&#39;');
+    // …and the generic bold first row no longer overrides what the file says.
+    expect(decoded).toContain('.sheet table:not(.sheet-styled) tr:first-child td');
+  });
 });
 
 describe('documentShareSnapshot markdown local images', () => {

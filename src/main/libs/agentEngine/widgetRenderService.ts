@@ -159,6 +159,7 @@ const MAX_PREVIOUS_CODE_CHARS = 60_000;
  * 出图模型把 B 从同色浅蓝换成了 --ok。调颜色深浅时只调深浅，沿用上一版各元素的色相。
  */
 const PREVIOUS_CODE_HEADING = '# 上一版 widget 代码（本次是修改它：在它的基础上按说明书改，没要求改的部分保持不变。'
+  + '**必须输出修改后的完整代码**：没改动的节点框、文字、图例照样原样写出来，不要只输出改动的部分（如只交回连线）。'
   + '**说明书没提颜色时，每个数据元素沿用上一版的颜色**（上一版可能是用户点名调过的配色），不要按设计规范的默认配色重画。'
   + '**调颜色深浅时**（加深 / 变浅），每个元素在它上一版的颜色上调深浅、保持原有色相，'
   + '不要给某个元素换成另一种颜色（上一版用同色深浅区分的，改完仍是同色深浅）。'
@@ -181,6 +182,35 @@ const BRIEF_HEADING = '# 绘图说明书（由对话模型撰写，内容与文�
  */
 const GEOMETRY_REPAIR_HEADING = '# 上一版的几何问题（由程序校验得出，必须逐条修正，其余部分保持不变；'
   + '这里给出的坐标是程序算好的，直接采用，不受上面「说明书坐标一律忽略」的约束）';
+
+/**
+ * 上一版至少有这么多可见文字，新版一个字都没有才算「只交回了改动的部分」。
+ *
+ * 2026-12-02 诊断包 832d2314「手机选购筛选主链路」：几何重驱带上一版（9 个节点框、17 段文字）
+ * 开思考重画，flash 只交回 1204 字符 —— `<defs>` 加两组连线，节点框和文字整块没了（按「没要求
+ * 改的部分保持不变」理解成只输出改动部分）。几何校验对没有节点的图报 0 个问题，这版替换了
+ * 有文字的上一版，用户看到一张只有箭头的流程图。
+ */
+const MIN_PREVIOUS_VISIBLE_TEXT_CHARS = 4;
+
+/** 代码里用户能看到的文字长度（去掉脚本、样式、定义、标签与空白；HTML / SVG 通用）。 */
+const visibleTextLength = (code: string): number => code
+  .replace(/<(script|style|defs|title|desc)\b[\s\S]*?<\/\1\s*>/gi, '')
+  .replace(/<[^>]*>/g, '')
+  .replace(/&(?:[a-z]+|#\d+|#x[\da-f]+);/gi, 'x')
+  .replace(/\s+/g, '')
+  .length;
+
+/**
+ * 改图时新版把上一版的文字全部丢了（出图模型只交回了改动的部分）。只查结构图（流程 / 架构等）：
+ * 数据图的数值挂在 data-x / data-y 上，由各数据图修正兜底，不在这里拦。
+ */
+export const droppedAllPreviousText = (previousCode: string, nextCode: string): boolean =>
+  !/\bdata-chart\s*=|\bdata-x\s*=/i.test(nextCode)
+  && visibleTextLength(previousCode) >= MIN_PREVIOUS_VISIBLE_TEXT_CHARS
+  && visibleTextLength(nextCode) === 0;
+
+const DROPPED_TEXT_ERROR = '出图模型只交回了改动的部分：上一版的节点文字全部丢失';
 
 const buildRenderInput = (
   title: string,
@@ -463,6 +493,9 @@ export class WidgetRenderService {
           });
           const extracted = extractWidgetCode(reply);
           if (!extracted) throw new Error('reply contained no svg/html code');
+          // 改图交回的代码丢光了上一版的文字：当作这次失败（同轮重画退回上一版，其余换下一个候选），
+          // 不能拿它替换有文字的上一版（见 droppedAllPreviousText）。
+          if (previousCode && droppedAllPreviousText(previousCode, extracted)) throw new Error(DROPPED_TEXT_ERROR);
           // 平移分组展开成根坐标（见 widgetGroupTranslateFlatten，2026-11-27 诊断包「饼图异常」：
           // 图例项各包一层 translate，下游只读自身坐标，叠字误报、图例全染成 A 色、饼压图例没修）。
           // 须在所有后处理之前：它们都按根坐标系工作。
@@ -680,6 +713,7 @@ export class WidgetRenderService {
       });
       const extracted = extractWidgetCode(reply);
       if (!extracted) throw new Error('repair reply contained no svg/html code');
+      if (droppedAllPreviousText(options.code, extracted)) throw new Error(DROPPED_TEXT_ERROR);
       const snappedResult = snapWidgetConnectors(flattenWidgetGroupTranslates(extracted).code);
       const scaled = fixWidgetLineAxisScale(
         fixWidgetDualAxisScale(fixWidgetHorizontalBarLayout(fixWidgetGroupedBarLayout(fixWidgetSingleAxisBarScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code).code).code,

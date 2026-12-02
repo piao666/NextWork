@@ -529,6 +529,15 @@ describe('buildTurnRecoveryDirective 恢复判词', () => {
     expect(directive).not.toContain('上一轮生成的可视化卡片已作废');
   });
 
+  // 2026-12-02 诊断包 9f8daaf4：无思考通道的模型把 view.id 核对清单写在了最终正文开头。
+  test('几何重驱要求正文不先列 view.id 清单', () => {
+    const directive = buildTurnRecoveryDirective(undefined, {
+      redrawCards: ['筛选链路（cv_bad）'],
+      preservedCards: [],
+    });
+    expect(directive).toContain('不要先列 view.id 清单');
+  });
+
   // 2026-11-23 会话 8d5b8fb1：几何重驱的判词被当成用户消息，模型思考里写出
   // 「用户要求重画微服务架构示意图」。锁死：几何重驱必须明说「不是用户反馈」，
   // 且不能沿用「因模型输出中断失败」的开头（那一轮其实正常完成了）。

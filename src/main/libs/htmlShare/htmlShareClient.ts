@@ -444,19 +444,48 @@ export async function updateHtmlShare(
   form.set('sourceType', input.sourceType);
   appendHtmlShareFormData(form, input, buffer);
 
-  const response = await fetchWithAuth(`${serverBaseUrl}/api/html-shares/${encodeURIComponent(shareId)}`, {
-    method: 'PUT',
-    body: form,
-  });
+  // "Updated, but the public page still shows the old version for a while"
+  // has to be pinned to one side. These lines record when the client finished
+  // uploading, which content hash it sent and the version the server says it
+  // stored, so they can be lined up against when /s/{shareId}/ turns over.
+  const startedAt = Date.now();
+  console.info(
+    `[HtmlShare] update request start: share ${shareId}, ${input.sourceType}, entry ${input.entryFile}, `
+      + `${buffer.length} bytes, sourceSha256 ${input.sourceSha256}`,
+  );
+  let response: Response;
+  try {
+    response = await fetchWithAuth(`${serverBaseUrl}/api/html-shares/${encodeURIComponent(shareId)}`, {
+      method: 'PUT',
+      body: form,
+    });
+  } catch (error) {
+    console.warn(
+      `[HtmlShare] update request failed before a response: share ${shareId}, after ${Date.now() - startedAt}ms:`,
+      error,
+    );
+    throw error;
+  }
   const payload = (await response.json().catch((): null => null)) as HtmlShareApiResponse | null;
   const result = payload ? buildHtmlShareResult(payload, publicBaseUrl) : null;
-if (!response.ok || !isEnvelopeOk(payload) || !result) {
+  const elapsedMs = Date.now() - startedAt;
+  if (!response.ok || !isEnvelopeOk(payload) || !result) {
+    console.warn(
+      `[HtmlShare] update request rejected: share ${shareId}, HTTP ${response.status}, `
+        + `API code ${payload?.code ?? 'missing'}, message ${payload?.message || 'empty'}, ${elapsedMs}ms`,
+    );
     return {
       success: false,
       error: payload?.message || `Share update failed: ${response.status}`,
       code: payload?.code,
     };
   }
+  console.info(
+    `[HtmlShare] update request done: share ${result.shareId || shareId}, HTTP ${response.status}, ${elapsedMs}ms, `
+      + `contentUpdatedAt ${result.contentUpdatedAt ?? 'missing'}, updatedAt ${result.updatedAt ?? 'missing'}, `
+      + `status ${result.status ?? 'missing'}, moderation ${result.moderationStatus ?? 'missing'}, `
+      + `server date ${response.headers.get('date') ?? 'missing'}`,
+  );
   return result;
 }
 
