@@ -71,7 +71,7 @@ describe('dingtalkDwsInstall 内嵌 PowerShell 脚本', () => {
     // 只按标题匹配抬的是我们自己的 976x728 授权窗，真正的确认窗从没被碰到。
     // 排除列表以逗号分隔的字符串传给 C#：PowerShell 5.1 无法把数组转成 UInt32[] 参数。
     expect(script).toContain('param([int]$TimeoutSec = 300, [string]$ExcludePids');
-    expect(script).toContain('[WinRaise]::Collect(\'DingTalk-Workspace\', $excludePids)');
+    expect(script).toContain('[WinRaise]::Collect(\'DingTalk-Workspace\', $excludePids, $DingTalkPids)');
     expect(script).toContain('static bool IsExcluded(uint pid, string excludePids)');
     // 被跳过的自家窗口要留痕，否则「又抬错窗口」时无从发现。
     expect(script).toContain("'SKIP (own window, not raised): '");
@@ -80,5 +80,33 @@ describe('dingtalkDwsInstall 内嵌 PowerShell 脚本', () => {
   it('主进程把应用自身的进程号传给脚本', () => {
     expect(source).toContain('const excludePids = [process.pid, ...ownChildProcessPids()]');
     expect(source).toContain("'-ExcludePids',");
+    expect(source).toContain("'-DingTalkPids',");
+  });
+
+  it('确认窗按「钉钉进程 + Qt 工具窗类名 + 400x500」识别，不只按标题', () => {
+    // 2026-12-02 实测：这台机器上的钉钉，确认窗标题只叫「DingTalk」（和主窗口同名），
+    // 不是文档里写的 DingTalk-Workspace。只按标题找，永远找不到真正的确认窗。
+    const script = extractRawScript('DWS_WINDOW_RAISE_PS1');
+    expect(script).toContain('static bool IsConfirmWindow(IntPtr h, string part, uint pid, string dingtalkPids)');
+    expect(script).toContain('static bool IsDingTalkProcess(uint pid, string dingtalkPids)');
+    expect(script).toContain('c.ToString().StartsWith("Qt")');
+    expect(script).toContain('(r.R - r.L == 400) && (r.B - r.T == 500)');
+  });
+
+  it('读取窗口类名/标题的声明必须带 CharSet.Unicode', () => {
+    // GetClassNameW / GetWindowText 是 UTF-16 入口。声明里不写 CharSet.Unicode 时，.NET 按
+    // 单字节 ANSI 填充 StringBuilder，类名只剩第一个字符（"Q" 而不是 "Qt51511QWindowToolSaveBits"），
+    // 识别条件 StartsWith("Qt") 永远不成立。2026-12-02 就是这个原因导致确认窗一个都认不出来，
+    // 而且不报错、不留痕，只能靠把中间值打印出来才发现。
+    for (const name of extractRawScript('DWS_WINDOW_RAISE_PS1').match(/DllImport\("user32\.dll"[^\]]*\]\s*public static extern int Get(?:ClassNameW|WindowText)\([^\n]*/g) ?? []) {
+      expect(name).toContain('CharSet=CharSet.Unicode');
+    }
+    const raiser = extractRawScript('DWS_WINDOW_RAISE_PS1');
+    expect(raiser).toMatch(/CharSet=CharSet\.Unicode\)\]\s*public static extern int GetClassNameW\(/);
+    expect(raiser).toMatch(/CharSet=CharSet\.Unicode\)\]\s*public static extern int GetWindowText\(/);
+    // 取消置顶那段内联脚本用的是同一套识别条件，必须一起守住。
+    const release = extractRawScript('ps');
+    expect(release).toMatch(/CharSet=CharSet\.Unicode\)\]\s*public static extern int GetClassNameW\(/);
+    expect(release).toMatch(/CharSet=CharSet\.Unicode\)\]\s*public static extern int GetWindowText\(/);
   });
 });
