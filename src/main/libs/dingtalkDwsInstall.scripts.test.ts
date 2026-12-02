@@ -56,6 +56,12 @@ describe('dingtalkDwsInstall 内嵌 PowerShell 脚本', () => {
     expect(script).toContain('[WinRaise]::SetTopmost($h, $true)');
     // 脚本自然退出时取消置顶；主进程 stop() 的取消在 releaseDwsAuthConfirmWindows 里。
     expect(script).toContain('[WinRaise]::SetTopmost([IntPtr]$h, $false)');
-    expect(script).toMatch(/topmost=' \+ \$topmost/);
+    // 置顶结果必须落进日志：这条字段为空就说明置顶那一步没执行到（2026-12-02 就是这样
+    // 发现脚本根本没跑起来的）。
+    expect(script).toContain("'RAISED hwnd=' + $h + ' SetTopmost returned=' + $topmost");
+    // 诊断信息：窗口位置/大小/样式、层叠顺序、置顶后的跟踪。排查「置顶了却看不到」靠这些。
+    expect(script).toContain('[WinRaise]::Describe($h)');
+    expect(script).toContain('[WinRaise]::ZOrder($h)');
+    expect(script).toContain("'TRACK hwnd='");
   });
 });

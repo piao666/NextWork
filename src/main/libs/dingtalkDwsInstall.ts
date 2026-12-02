@@ -902,6 +902,11 @@ public class WinRaise {
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L; public int T; public int R; public int B; }
   // HWND_TOPMOST=-1 / HWND_NOTOPMOST=-2. SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE = 0x0001|0x0002|0x0010
   public static readonly IntPtr TOPMOST = new IntPtr(-1);
   public static readonly IntPtr NOTOPMOST = new IntPtr(-2);
@@ -914,6 +919,53 @@ public class WinRaise {
     return (GetWindowLong(h, -20) & 0x00000008) != 0;
   }
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  // Full window state for diagnostics. Every field answers one "why can't I see it" question:
+  // rect (off-screen? zero size?), exstyle bits (topmost / noactivate / toolwindow), style
+  // (disabled / visible), iconic (minimized), owner (owned windows stay above their owner),
+  // and the process it belongs to (is it the DingTalk client or something else?).
+  public static string Describe(IntPtr h) {
+    if (!IsWindow(h)) return "hwnd=" + h + " (destroyed)";
+    StringBuilder t = new StringBuilder(256); GetWindowText(h, t, 256);
+    StringBuilder c = new StringBuilder(256); GetClassNameW(h, c, 256);
+    RECT r; GetWindowRect(h, out r);
+    int ex = GetWindowLong(h, -20);
+    int st = GetWindowLong(h, -16);
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    return "hwnd=" + h + " pid=" + pid + " class=" + c.ToString()
+      + " rect=" + r.L + "," + r.T + "," + (r.R - r.L) + "x" + (r.B - r.T)
+      + " exstyle=0x" + ex.ToString("X8") + " style=0x" + st.ToString("X8")
+      + " topmost=" + ((ex & 0x8) != 0) + " noactivate=" + ((ex & 0x08000000) != 0)
+      + " tool=" + ((ex & 0x80) != 0) + " layered=" + ((ex & 0x80000) != 0)
+      + " visible=" + IsWindowVisible(h) + " iconic=" + IsIconic(h)
+      + " disabled=" + ((st & 0x08000000) != 0) + " owner=" + GetWindow(h, 4)
+      + " fg=" + (GetForegroundWindow() == h);
+  }
+  // Z-order position of a window among visible top-level windows (0 = frontmost), and the
+  // titles of the visible windows stacked above it. If the confirm window is at z=5 and
+  // "NextWork" is above it, the topmost flag did not take effect.
+  public static string ZOrder(IntPtr target) {
+    int index = -1; int count = 0;
+    List<string> above = new List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      StringBuilder sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      int ex = GetWindowLong(h, -20);
+      bool topmost = (ex & 0x8) != 0;
+      string title = sb.ToString();
+      if (title.Length == 0 && !topmost && h != target) return true;
+      if (h == target) index = count;
+      else if (index < 0 && (title.Length > 0 || topmost)) {
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        above.Add((topmost ? "[TOPMOST]" : "") + (title.Length > 0 ? title : "(no title)") + "(pid " + pid + ")");
+      }
+      count++;
+      return true;
+    }, IntPtr.Zero);
+    string list = above.Count > 6 ? string.Join(" | ", above.GetRange(0, 6).ToArray()) + " | ..." : string.Join(" | ", above.ToArray());
+    return "z=" + index + "/" + count + " above=[" + list + "]";
+  }
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public static List<IntPtr> Collect(string part) {    List<IntPtr> found = new List<IntPtr>();
     EnumWindows(delegate(IntPtr h, IntPtr lp) {
       if (!IsWindowVisible(h)) return true;
@@ -937,13 +989,39 @@ public class WinRaise {
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $raised = New-Object 'System.Collections.Generic.HashSet[long]'
 $logPath = Join-Path $PSScriptRoot 'raise_dws_auth_window.log'
+function Write-RaiseLog([string]$text) {
+  try { Add-Content -Path $logPath -Value ((Get-Date -Format 'HH:mm:ss.fff') + ' ' + $text) -Encoding UTF8 } catch {}
+}
+$processNames = @{}
+function Get-ProcessName([uint32]$procId) {
+  if ($processNames.ContainsKey($procId)) { return $processNames[$procId] }
+  $name = '?'
+  try { $name = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName } catch {}
+  if (-not $name) { $name = '?' }
+  $processNames[$procId] = $name
+  return $name
+}
+Write-RaiseLog ('raiser start pid=' + $PID + ' screen=' + [WinRaise]::GetSystemMetrics(0) + 'x' + [WinRaise]::GetSystemMetrics(1) + ' virtual=' + [WinRaise]::GetSystemMetrics(78) + 'x' + [WinRaise]::GetSystemMetrics(79) + ' timeoutSec=' + $TimeoutSec)
+$scans = 0
+# Handles already raised, with the time they were raised, so the follow-up tracking
+# below can re-describe them a few times and show whether anything changed afterwards.
+$raisedAt = @{}
 try {
   while ((Get-Date) -lt $deadline) {
+    $scans++
     foreach ($h in [WinRaise]::Collect('DingTalk-Workspace')) {
       $key = [long]$h
       if ($raised.Contains($key)) { continue }
-      if ([WinRaise]::IsIconic($h)) { [void][WinRaise]::ShowWindow($h, 9) }
-      [void][WinRaise]::TryForeground($h)
+      $procId = [uint32]0
+      [void][WinRaise]::GetWindowThreadProcessId($h, [ref]$procId)
+      Write-RaiseLog ('FOUND hwnd=' + $h + ' process=' + (Get-ProcessName $procId) + ' scan#' + $scans + ' BEFORE: ' + [WinRaise]::Describe($h))
+      Write-RaiseLog ('FOUND hwnd=' + $h + ' BEFORE z-order: ' + [WinRaise]::ZOrder($h))
+      if ([WinRaise]::IsIconic($h)) {
+        [void][WinRaise]::ShowWindow($h, 9)
+        Write-RaiseLog ('hwnd=' + $h + ' was minimized, restored')
+      }
+      $fg = [WinRaise]::TryForeground($h)
+      Write-RaiseLog ('hwnd=' + $h + ' TryForeground returned=' + $fg)
       # 2026-12-02: SetForegroundWindow alone is not enough. Our auth window is modal and
       # keeps covering other windows, so the confirm window drops behind it as soon as it
       # loses focus, and this loop handles each window handle only once. Also make it
@@ -955,12 +1033,27 @@ try {
       # system ANSI code page; non-ASCII bytes garble the here-string and Add-Type fails.
       $topmost = [WinRaise]::SetTopmost($h, $true)
       [void]$raised.Add($key)
-      try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' raised hwnd=' + $h + ' topmost=' + $topmost) -Encoding UTF8 } catch {}
+      $raisedAt[$key] = Get-Date
+      Write-RaiseLog ('RAISED hwnd=' + $h + ' SetTopmost returned=' + $topmost + ' AFTER: ' + [WinRaise]::Describe($h))
+      Write-RaiseLog ('RAISED hwnd=' + $h + ' AFTER z-order: ' + [WinRaise]::ZOrder($h))
     }
-    Start-Sleep -Milliseconds 700
+    # Follow-up: re-describe each raised window on later passes so the log shows whether it
+    # was moved, hidden, un-topmost'd or destroyed, and what ended up stacked above it.
+    foreach ($key in @($raisedAt.Keys)) {
+      $age = ((Get-Date) - $raisedAt[$key]).TotalSeconds
+      $due = ($age -ge 1 -and $age -lt 1.8) -or ($age -ge 3 -and $age -lt 3.8) -or ($age -ge 8 -and $age -lt 8.8)
+      if (-not $due) { continue }
+      $h = [IntPtr]$key
+      Write-RaiseLog ('TRACK hwnd=' + $h + ' +' + [math]::Round($age, 1) + 's: ' + [WinRaise]::Describe($h))
+      if ([WinRaise]::IsWindow($h)) { Write-RaiseLog ('TRACK hwnd=' + $h + ' +' + [math]::Round($age, 1) + 's z-order: ' + [WinRaise]::ZOrder($h)) }
+    }
+    Start-Sleep -Milliseconds 300
   }
+} catch {
+  Write-RaiseLog ('raiser error: ' + $_.Exception.Message)
 } finally {
   foreach ($h in $raised) { [void][WinRaise]::SetTopmost([IntPtr]$h, $false) }
+  Write-RaiseLog ('raiser exit scans=' + $scans)
 }
 `;
 
