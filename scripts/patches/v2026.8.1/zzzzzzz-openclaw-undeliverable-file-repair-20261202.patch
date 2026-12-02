@@ -1,8 +1,8 @@
-diff --git a/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
+diff --git a/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts b/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
 new file mode 100644
-index 000000000..1aba24eb4
+index 0000000000..1aba24eb49
 --- /dev/null
-+++ b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
++++ b/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
 @@ -0,0 +1,98 @@
 +import { mkdtemp, rm, writeFile } from "node:fs/promises";
 +import { tmpdir } from "node:os";
@@ -102,11 +102,11 @@ index 000000000..1aba24eb4
 +    await expect(findMissingReplyLocalFiles([tempDir])).resolves.toEqual([tempDir]);
 +  });
 +});
-diff --git a/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
+diff --git a/src/agents/embedded-agent-runner/run/reply-local-file-references.ts b/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
 new file mode 100644
-index 000000000..2cbc7dc83
+index 0000000000..2cbc7dc83d
 --- /dev/null
-+++ b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
++++ b/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
 @@ -0,0 +1,60 @@
 +import { stat } from "node:fs/promises";
 +import { fileURLToPath } from "node:url";
@@ -168,10 +168,10 @@ index 000000000..2cbc7dc83
 +  };
 +  return references.filter((_, index) => !isDeliverable(index));
 +}
-diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
-index 6fe170fc5..7ed2ac33a 100644
---- a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
-+++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+diff --git a/src/agents/embedded-agent-runner/run/terminal-resolution.ts b/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+index 6fe170fc5b..7ed2ac33ac 100644
+--- a/src/agents/embedded-agent-runner/run/terminal-resolution.ts
++++ b/src/agents/embedded-agent-runner/run/terminal-resolution.ts
 @@ -45,6 +45,10 @@ import {
  import type { RunEmbeddedAgentInternalParams as TerminalRunParams } from "./internal-params.js";
  import { continueAfterMalformedToolCall } from "./malformed-tool-call-recovery.js";
@@ -243,11 +243,11 @@ index 6fe170fc5..7ed2ac33a 100644
    const beforeFinalizeRevisionReason = attempt.beforeAgentFinalizeRevisionReason;
    if (
      beforeFinalizeRevisionReason &&
-diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
+diff --git a/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts b/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
 new file mode 100644
-index 000000000..36a996f62
+index 0000000000..36a996f62b
 --- /dev/null
-+++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
++++ b/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
 @@ -0,0 +1,219 @@
 +import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 +import { tmpdir } from "node:os";
@@ -468,10 +468,10 @@ index 000000000..36a996f62
 +    expect(input.retryState.undeliverableFileRepairAttempts).toBe(1);
 +  });
 +});
-diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
-index 67af455bd..5d753394d 100644
---- a/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
-+++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+diff --git a/src/agents/embedded-agent-runner/run/terminal-retry-state.ts b/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+index 67af455bd4..5d753394d6 100644
+--- a/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
++++ b/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
 @@ -1,4 +1,6 @@
  export const MAX_BEFORE_AGENT_FINALIZE_REVISIONS = 3;
 +/** One repair pass: a model that repeats the same missing-file link will not converge. */
