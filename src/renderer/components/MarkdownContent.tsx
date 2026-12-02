@@ -13,6 +13,7 @@ import rehypeRaw from 'rehype-raw';
 import remarkMath from 'remark-math';
 
 import { useLocalFileRescue } from '../providers/LocalFileRescueProvider';
+import { resolveFileLinkDisplayText } from '../services/artifactParser';
 import { buildCandidateFromLinkText, type LocalFileRescueResolver } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
@@ -665,6 +666,11 @@ const createMarkdownComponents = (
       const filePath = decodedPath || rawPath;
       const isDirectoryLink = looksLikeDirectory(filePath);
       const fileAppearance = getMarkdownFileLinkAppearance(filePath);
+      // 显示文字：模型把 percent-encode 的路径直接当链接文字写时（见
+      // resolveFileLinkDisplayText），换成文件名。只影响显示，点击仍走 filePath。
+      // 未命中时保持渲染 children，链接文字里的行内 Markdown（加粗等）不被降级成纯文本。
+      const displayText = resolveFileLinkDisplayText(linkText, filePath);
+      const linkLabel = displayText === linkText ? children : displayText;
       const shouldShowRevealInFolderAction = showRevealInFolderAction && !isDirectoryLink;
       // 「同名文件兜底」：模型手写的链接里目录可能被编错（现场见
       // services/artifactPathRescue.ts 顶部注释），打开失败后再按 basename 拉回真实
@@ -818,7 +824,7 @@ const createMarkdownComponents = (
                 className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
               />
             )}
-            <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{children}</span>
+            <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{linkLabel}</span>
           </a>
           {shouldShowRevealInFolderAction && (
             <button
