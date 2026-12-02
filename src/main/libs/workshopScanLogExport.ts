@@ -63,11 +63,21 @@ const MAIN_LOG_PATTERNS: readonly RegExp[] = [
  * - `applied judge`：技能「是否真用了」的判定，写了多少条结论。
  * - `skills.workshop.autonomous`：开关与扫描周期的配置变更时刻。
  * - `Historical skill scan`：引擎侧扫描失败的英文原因。
+ * - `[applied-judge]`：技能判定的逐轮留痕（1201 加）。判定是 fire-and-forget 的
+ *   副作用，每个静默早退都靠它显影 —— `skip: run consumed no skill usage` /
+ *   `no judge candidate … noReadAnchor` 等都是这一族。原先只认 `applied judge`
+ *   （空格）这个旧写法，方括号新标记一条都拷不出来。
+ * - `[skill-filter-empty]` / `[skill-root-empty]`：技能加载与过滤的留痕（1201 加）。
+ *   「对话明明读了 SKILL.md 却不记账」时，它直接回答技能是在加载的哪一步没的：
+ *   目录没扫到 / 被配置或依赖判定拦掉 / 吃了旧缓存。
  */
 const GATEWAY_LOG_PATTERNS: readonly RegExp[] = [
   /skills\.proposals\.(historyScan|historyStatus)/,
   /skill-workshop-history-scan/,
   /applied judge/,
+  /\[applied-judge\]/,
+  /\[skill-filter-empty\]/,
+  /\[skill-root-empty\]/,
   /skills\.workshop\.autonomous/,
   /Historical skill scan/i,
   /skill-history-scan/,

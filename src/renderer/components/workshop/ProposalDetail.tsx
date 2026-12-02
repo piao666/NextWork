@@ -27,7 +27,15 @@ import {
   proposalActionBlockedClass,
   type ProposalActionBlockedReason,
 } from './ProposalChrome';
-import { canShowRollbackAction, displayProposalDescription, displayProposalHeading, displayProposalSkillName, formatEditedAt } from './proposalView';
+import {
+  canShowRollbackAction,
+  displayProposalDescription,
+  displayProposalHeading,
+  displayProposalSkillName,
+  formatEditedAt,
+  formatProposalDetailContent,
+  shouldShowSupportFileCount,
+} from './proposalView';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -108,6 +116,8 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   // 的事后反悔。判据收敛到 `canShowRollbackAction`（唯一口径），下面 canRollback 与
   // 回退按钮行、以及 `ProposalList` 的 onRollback 透传全走它；`pending` 恒 false。
   const isApplied = canShowRollbackAction(entry);
+  // 【2026-12-01 用户点名】「支持文件如果是0，就不显示」—— 判据收敛到 `shouldShowSupportFileCount`
+  // （唯一口径）。**这条推翻了下方元信息行那段 10-28「0 也显示」的注释**，以本条为准。
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
@@ -260,9 +270,12 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           · ⚠️ 设计稿里这行还有一项 **`V1.0`（技能当前版本）**，**仍然没渲染**：
             引擎侧没有这个字段（`SkillProposalTarget` / manifest / record 都没版本号），
             编一个不如不显示 —— **这是已知缺口，等他给数据源**。
-          · ⚠️ 支持文件那段**改成 0 也显示**：设计稿上是「0个支持文件」，
-            原来卡在 `supportFileCount > 0`，一条支持文件都没有时整段消失（他报「这块还少内容」）。
-            只保留 `record` 这个条件（inspect 还没回来时不显示，免得先闪一个 0）。 */}
+          · ⚠️ 支持文件那段（**2026-12-01 用户点名改口径：「支持文件如果是0，就不显示」**）：
+            判据在 `shouldShowSupportFileCount`（record 存在且 ≥1 个才显示）。
+            10-28 那条「0 也显示、只保留 record 条件」的定案**已被本条推翻**，别照旧注释加回去。
+            之所以要改：引擎 record 里 supportFiles 是「**这一版草稿**带几个附带文件」，
+            不是「技能有几个附带文件」—— 同一条提案修订时模型没重传 support_files 就落 0，
+            「1 个 → 0 个」会让用户以为文件丢了（1201 现场：stock-explorer）。 */}
       <div className="workshop-detail-meta mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
         <AuthorLine />
         <MetaSeparator />
@@ -280,7 +293,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             <span className="flex items-center gap-1">{proposedVersionLabel}</span>
           </>
         )}
-        {record && (
+        {shouldShowSupportFileCount(record) && (
           <>
             <MetaSeparator />
             {/* 文件夹图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-Nw_icon_wenjianjia1`）
@@ -302,7 +315,6 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           </>
         )}
       </div>
-
       {/* 正文块：浅灰圆角、**吃满剩余高度**（`flex-1`），内容自己滚。
           底部那道渐隐是**遮罩**不是装饰：滚动到底时最后一行会被冲淡，暗示「下面还有」。
           ⚠️ 渐隐色必须跟正文块底色一致（`#F3F4F6` → 同色 0 alpha），
@@ -367,7 +379,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             className="workshop-scrollbar h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5"
           >
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
-              {detail?.content ?? ''}
+              {formatProposalDetailContent(detail?.content ?? '')}
             </pre>
             {/* 修订依据段（2026-10-28）：早期 `goal` / `evidence` 只写 record、不进 PROPOSAL.md，
                 现场「改了 test1 看板没变化」就是这段没出口。引擎侧现在也会把它们渲染进

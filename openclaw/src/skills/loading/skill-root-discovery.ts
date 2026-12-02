@@ -11,6 +11,52 @@ import { findContainingAllowedSkillSymlinkTarget, tryRealpath } from "./symlink-
 
 const skillsLogger = createSubsystemLogger("skills");
 
+// 1201（诗词技能不进快照定位）：技能根目录「扫出 0 个候选」的原因留痕。
+// 这一步原先完全静默 —— 目录不存在 / 链接目标没被 allowSymlinkTargets 放行 /
+// 目录在但一个 SKILL.md 都没认出来，三者在下游都只表现为过滤后为空。
+// 每个 (目录, 原因) 在进程内只打一次，且**只针对工作区来源**（bundled / managed
+// 等内置来源在精简包里本来就可能为空，不是本案现场）。只记路径与计数。
+const reportedEmptySkillRoots = new Set<string>();
+
+function reportEmptySkillRoot(params: {
+  reason: "dir-missing" | "root-link-not-allowed" | "no-skill-found";
+  dir: string;
+  source: string;
+  extra?: string;
+}): void {
+  if (params.source !== "openclaw-workspace") {
+    return;
+  }
+  const key = `${params.reason}\u0000${params.dir}`;
+  if (reportedEmptySkillRoots.has(key)) {
+    return;
+  }
+  reportedEmptySkillRoots.add(key);
+  let detail = "";
+  if (params.reason === "no-skill-found" && fs.existsSync(params.dir)) {
+    try {
+      const children = fs.readdirSync(params.dir);
+      const dirs = children.filter((child) =>
+        fs.lstatSync(path.join(params.dir, child)).isDirectory(),
+      );
+      const withSkillMd = dirs.filter((child) =>
+        fs.existsSync(path.join(params.dir, child, "SKILL.md")),
+      );
+      const isLink = fs.lstatSync(params.dir).isSymbolicLink();
+      detail =
+        ` childDirs=${dirs.length} withSkillMd=${withSkillMd.length}` +
+        ` rootIsLink=${isLink}` +
+        ` realpath=${compactSkillPath(tryRealpath(params.dir) ?? "-")}`;
+    } catch (error) {
+      detail = ` inspectError=${String(error)}`;
+    }
+  }
+  skillsLogger.info(
+    `[skill-root-empty] reason=${params.reason} source=${params.source}` +
+      ` dir=${compactSkillPath(params.dir)}${params.extra ? ` ${params.extra}` : ""}${detail}`,
+  );
+}
+
 const DEFAULT_MAX_CANDIDATES_PER_ROOT = 300;
 const DEFAULT_MAX_SKILLS_LOADED_PER_SOURCE = 200;
 const DEFAULT_MAX_SKILL_FILE_BYTES = 256_000;
@@ -436,6 +482,7 @@ export function discoverSkillCandidates(params: {
 }): DiscoveredSkillCandidates {
   const rootDir = path.resolve(params.dir);
   if (!fs.existsSync(rootDir)) {
+    reportEmptySkillRoot({ reason: "dir-missing", dir: rootDir, source: params.source });
     return { candidates: [], rootIsSkill: false };
   }
   const rootRealPath = tryRealpath(rootDir) ?? rootDir;
@@ -452,6 +499,19 @@ export function discoverSkillCandidates(params: {
     allowedSymlinkTargetRealPaths: params.allowedSymlinkTargetRealPaths,
   });
   if (!baseDirRealPath) {
+    // 1201：目录在、但它的链接目标不在 allowSymlinkTargets 白名单里 —— Windows 上
+    // `<workspace>/skills` 是指向 userData/SKILLs 的 junction，白名单路径写法与
+    // 磁盘真实路径（大小写/短名/盘符）不一致时就会走到这里，且原先完全静默。
+    reportEmptySkillRoot({
+      reason: "root-link-not-allowed",
+      dir: rootDir,
+      source: params.source,
+      extra:
+        `rootRealPath=${compactSkillPath(rootRealPath)} baseDir=${compactSkillPath(baseDir)}` +
+        ` allowedSymlinkTargets=${params.allowedSymlinkTargetRealPaths
+          .map((target) => compactSkillPath(target))
+          .join("|")}`,
+    });
     return { candidates: [], rootIsSkill: false };
   }
 
@@ -636,6 +696,28 @@ export function discoverSkillCandidates(params: {
       maxCandidatesPerRoot: params.limits.maxCandidatesPerRoot,
       maxSkillsLoadedPerSource: params.limits.maxSkillsLoadedPerSource,
       maxGroupedSkillScanDepth: MAX_GROUPED_SKILL_SCAN_DEPTH,
+    });
+  }
+
+  // 1201：目录在、链接也放行了，但一个带有效 SKILL.md 的子目录都没认出来。
+  // 打出「子目录总数 / 其中有 SKILL.md 的数 / 根目录真实路径」，能直接分辨
+  // 「目录是空的」「SKILL.md 在但解析被拒」「根目录本身是技能却没认出」。
+  if (skillCandidates.length === 0 && !configuredRootCandidate) {
+    // 诊断信息一律容错：这里在每轮每个工作区的热路径上，留痕失败绝不能影响加载。
+    let rootIsLink = "?";
+    try {
+      rootIsLink = String(fs.lstatSync(rootDir).isSymbolicLink());
+    } catch {
+      // 取不到就按未知记，不抛
+    }
+    reportEmptySkillRoot({
+      reason: "no-skill-found",
+      dir: baseDir,
+      source: params.source,
+      extra:
+        `baseDir=${compactSkillPath(baseDir)}` +
+        ` baseDirRealPath=${compactSkillPath(baseDirRealPath)}` +
+        ` rootIsLink=${rootIsLink}`,
     });
   }
 

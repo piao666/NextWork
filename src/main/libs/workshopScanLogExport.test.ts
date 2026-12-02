@@ -125,6 +125,37 @@ describe('workshopScanLogExport', () => {
       expect(report.text).not.toContain('dingtalk-inject');
     });
 
+    test('1201：技能加载/判定的方括号新留痕能被捞出来，正常的过滤行仍不捞', () => {
+      // 现场是「对话明明读了 SKILL.md 却不记账」。原先只认 `applied judge`（空格）这个
+      // 旧写法，`[applied-judge]` 与两条加载留痕一条都拷不出来，测试机点了拷贝等于白点。
+      const gateway = write('gateway-2026-12-01.log', [
+        // 正常轮次的过滤行：每轮都有，捞出来只会挤占 400 行上限
+        '[2026-12-01T09:15:21.353+08:00] [skills] Applying skill filter: docx (workspace=~/state/workspace-main agent=main)',
+        '[2026-12-01T09:15:21.354+08:00] [skills] After skill filter: docx (total 1)',
+        // 判定留痕（方括号新写法）
+        '[2026-12-01T09:29:39.855+08:00] [agents/harness] [applied-judge] session=806b70f5 skip: run consumed no skill usage (runId=658949cd)',
+        '[2026-12-01T09:29:39.889+08:00] [skills/workshop] [applied-judge] session=806b70f5 skip: no judge candidate (usedSkills=0 toolCalls=1)',
+        // 加载留痕：过滤成空 + 根目录扫空
+        '[2026-12-01T09:28:18.514+08:00] [skills] [skill-filter-empty] requested=[poetry-autogen] loaded=71 afterInclusion=0 requestedMissingFromLoad=[poetry-autogen] requestedExcluded=[] lastLoad{ageSec=3 workspaceCount=45}',
+        '[2026-12-01T09:28:18.515+08:00] [skills] [skill-root-empty] reason=no-skill-found source=openclaw-workspace dir=~/state/workspace-main/skills childDirs=138 withSkillMd=45',
+      ].join('\n'));
+
+      const report = buildWorkshopScanLogReport({
+        mainLogSources: [],
+        gatewayLogSources: [{ archiveName: 'gateway-2026-12-01.log', filePath: gateway }],
+      });
+
+      // 四条新留痕都在
+      expect(report.text).toContain('[applied-judge] session=806b70f5 skip: run consumed no skill usage');
+      expect(report.text).toContain('[applied-judge] session=806b70f5 skip: no judge candidate');
+      expect(report.text).toContain('[skill-filter-empty] requested=[poetry-autogen]');
+      expect(report.text).toContain('[skill-root-empty] reason=no-skill-found');
+      expect(report.hits[0]?.lines).toBe(4);
+      // 正常轮次的过滤行仍是噪音，不捞
+      expect(report.text).not.toContain('Applying skill filter: docx');
+      expect(report.text).not.toContain('After skill filter: docx (total 1)');
+    });
+
     test('主进程段在前、引擎段在后（排查第一步是「有没有发扫描」）', () => {
       const main = write('main.log', 'toggle-trace step=scan-send direction=newer');
       const gateway = write('gateway.log', 'applied judge wrote 1 verdict(s)');
