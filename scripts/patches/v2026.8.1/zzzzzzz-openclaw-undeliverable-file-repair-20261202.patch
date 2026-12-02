@@ -1,0 +1,497 @@
+diff --git a/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
+new file mode 100644
+index 000000000..1aba24eb4
+--- /dev/null
++++ b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.test.ts
+@@ -0,0 +1,98 @@
++import { mkdtemp, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { pathToFileURL } from "node:url";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import {
++  collectReplyLocalFileReferences,
++  findMissingReplyLocalFiles,
++} from "./reply-local-file-references.js";
++
++const POEM_PATH = "/Users/fengyan/NextWork/project/静候春归藏字诗.md";
++const POEM_LINK = `file:///Users/fengyan/NextWork/project/%E9%9D%99%E5%80%99%E6%98%A5%E5%BD%92%E8%97%8F%E5%AD%97%E8%AF%97.md`;
++
++/** Reply shape observed in session 33559194: a file link for a file never written. */
++const OBSERVED_REPLY = [
++  `MEDIA:${POEM_PATH}`,
++  "",
++  "这是一首七言绝句：",
++  "",
++  "---",
++  `[静候春归藏字诗.md](${POEM_LINK})`,
++].join("\n");
++
++let tempDir: string;
++
++beforeEach(async () => {
++  tempDir = await mkdtemp(path.join(tmpdir(), "reply-local-file-"));
++});
++
++afterEach(async () => {
++  await rm(tempDir, { recursive: true, force: true });
++});
++
++describe("collectReplyLocalFileReferences", () => {
++  // The directive is platform-neutral, so this pins the incident shape on every
++  // host. Whether the link resolves to that same path is host-dependent.
++  it("keeps the MEDIA directive path from the observed reply", () => {
++    expect(collectReplyLocalFileReferences(OBSERVED_REPLY)).toContain(POEM_PATH);
++  });
++
++  it("maps a file:// link onto the exact path of an existing file", async () => {
++    const existing = path.join(tempDir, "静候春归藏字诗.md");
++    await writeFile(existing, "风停静院夜初长");
++    const href = pathToFileURL(existing).href;
++
++    expect(collectReplyLocalFileReferences(`[静候春归藏字诗.md](${href})`)).toEqual([existing]);
++  });
++
++  it("collapses a MEDIA directive and the file:// link to the same file", async () => {
++    const existing = path.join(tempDir, "report.md");
++    await writeFile(existing, "ok");
++    const text = `MEDIA:${existing}\n\n正文\n\n[report.md](${pathToFileURL(existing).href})`;
++
++    expect(collectReplyLocalFileReferences(text)).toEqual([existing]);
++  });
++
++  it("keeps a file:// link the host cannot map to a path", () => {
++    expect(collectReplyLocalFileReferences("[x](file:///tmp/%E9%9D%99%ZZ.md)")).toEqual([
++      "file:///tmp/%E9%9D%99%ZZ.md",
++    ]);
++  });
++
++  it("ignores remote, data, and relative links", () => {
++    const text = [
++      "[site](https://example.com/a.md)",
++      "[img](data:image/png;base64,AAAA)",
++      "[sibling](./notes/plan.md)",
++      "[anchor](#section)",
++    ].join("\n");
++    expect(collectReplyLocalFileReferences(text)).toEqual([]);
++  });
++
++  it("ignores MEDIA text that is not a standalone directive line", () => {
++    expect(collectReplyLocalFileReferences("Use MEDIA:/tmp/x.md to attach files")).toEqual([]);
++  });
++
++  it("keeps distinct paths and drops duplicates", () => {
++    const text = `MEDIA:/tmp/a.md\nMEDIA:/tmp/b.md\nMEDIA:/tmp/a.md\nMEDIA:/tmp/b.md`;
++    expect(collectReplyLocalFileReferences(text)).toEqual(["/tmp/a.md", "/tmp/b.md"]);
++  });
++
++  it("returns nothing for blank text", () => {
++    expect(collectReplyLocalFileReferences("  \n ")).toEqual([]);
++  });
++});
++
++describe("findMissingReplyLocalFiles", () => {
++  it("reports only references that are not existing files", async () => {
++    const existing = path.join(tempDir, "exists.md");
++    const absent = path.join(tempDir, "absent.md");
++    await writeFile(existing, "ok");
++    await expect(findMissingReplyLocalFiles([existing, absent])).resolves.toEqual([absent]);
++  });
++
++  it("treats a directory as missing", async () => {
++    await expect(findMissingReplyLocalFiles([tempDir])).resolves.toEqual([tempDir]);
++  });
++});
+diff --git a/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
+new file mode 100644
+index 000000000..2cbc7dc83
+--- /dev/null
++++ b/openclaw/src/agents/embedded-agent-runner/run/reply-local-file-references.ts
+@@ -0,0 +1,60 @@
++import { stat } from "node:fs/promises";
++import { fileURLToPath } from "node:url";
++
++// A model can hand-author a delivery line (legacy `MEDIA:` directive or a local
++// markdown link) for a file it never wrote. Delivery then drops the missing
++// attachment or ships a dead link, so the turn ends with a file the user cannot
++// open. Detect that before the run is accepted and let the model repair it.
++const MEDIA_DIRECTIVE_RE = /(?:^|\n)\s*MEDIA:\s*`?([^\n`]+)`?[ \t]*(?=\n|$)/gi;
++const LOCAL_MARKDOWN_LINK_RE = /\]\(\s*(file:\/\/[^)\s]+)\s*\)/g;
++const WINDOWS_ABSOLUTE_PATH_RE = /^[a-zA-Z]:[\\/]/;
++
++/** Resolves a `file://` href to a host path; the raw href stays when it cannot. */
++function resolveFileUrlHref(raw: string): string {
++  try {
++    return fileURLToPath(raw);
++  } catch {
++    // A href this host cannot map to a path (other-platform or malformed) names
++    // no file here. Keep it so the reply is still repaired instead of shipping
++    // a link that can only fail.
++    return raw;
++  }
++}
++
++function isLocalFileReference(value: string | undefined): value is string {
++  return Boolean(
++    value &&
++    (value.startsWith("file://") ||
++      value.startsWith("/") ||
++      value.startsWith("~/") ||
++      WINDOWS_ABSOLUTE_PATH_RE.test(value)),
++  );
++}
++
++/**
++ * Host-local files the final reply hands to the user, as paths or unmappable
++ * `file://` hrefs. A mappable `file://` link becomes the same string as its
++ * plain `MEDIA:` twin so both delivery forms collapse into one reference.
++ */
++export function collectReplyLocalFileReferences(text: string): string[] {
++  const directivePaths = [...text.matchAll(MEDIA_DIRECTIVE_RE)].map((match) => match[1]?.trim());
++  const linkPaths = [...text.matchAll(LOCAL_MARKDOWN_LINK_RE)].map((match) =>
++    resolveFileUrlHref(match[1] ?? ""),
++  );
++  return [...new Set([...directivePaths, ...linkPaths].filter(isLocalFileReference))];
++}
++
++/**
++ * References that do not resolve to an existing regular file. A reference whose
++ * check could not run at all counts as missing: the user still cannot open it.
++ */
++export async function findMissingReplyLocalFiles(references: readonly string[]): Promise<string[]> {
++  const checks = await Promise.allSettled(
++    references.map(async (reference) => (await stat(reference)).isFile()),
++  );
++  const isDeliverable = (index: number): boolean => {
++    const check = checks[index];
++    return check?.status === "fulfilled" && check.value;
++  };
++  return references.filter((_, index) => !isDeliverable(index));
++}
+diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+index 6fe170fc5..7ed2ac33a 100644
+--- a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
++++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+@@ -45,6 +45,10 @@ import {
+ import type { RunEmbeddedAgentInternalParams as TerminalRunParams } from "./internal-params.js";
+ import { continueAfterMalformedToolCall } from "./malformed-tool-call-recovery.js";
+ import { continueAfterRepetitiveOutput } from "./repetitive-output-recovery.js";
++import {
++  collectReplyLocalFileReferences,
++  findMissingReplyLocalFiles,
++} from "./reply-local-file-references.js";
+ import {
+   isEmbeddedRunTerminalAbort,
+   isEmbeddedRunTerminalInterrupted,
+@@ -53,6 +57,7 @@ import {
+ } from "./terminal-outcome.js";
+ import {
+   MAX_BEFORE_AGENT_FINALIZE_REVISIONS,
++  MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS,
+   type EmbeddedRunTerminalRetryState,
+ } from "./terminal-retry-state.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+@@ -62,6 +67,14 @@ const COMPACTION_CONTINUATION_RETRY_INSTRUCTION =
+   "The previous attempt compacted the conversation context before producing a final user-visible answer. Continue from the compacted transcript and produce the final answer now. Do not restart from scratch, do not repeat completed work, and do not rerun tools unless the transcript clearly lacks required evidence.";
+ const BEFORE_AGENT_FINALIZE_RETRY_PROMPT_PREFIX =
+   "Before accepting the previous final answer, apply this revision request and produce the revised final answer. Do not repeat completed work or rerun tools unless the request explicitly requires it.";
++// The earlier reply stays in the transcript, so the model must restate the whole
++// answer: a bare follow-up leaves the unusable link as the last thing the user sees.
++const UNDELIVERABLE_FILE_REPAIR_INSTRUCTION =
++  "Your previous reply offers the user a file that cannot be opened on this machine:\n{paths}\n" +
++  "Each path above is missing or not a regular file, so the link and any `MEDIA:` line for it would be dropped or fail when the user clicks it. " +
++  "Resolve every path: write the file to that exact path if the user asked for a file, or remove the link, the `MEDIA:` line, and any claim that the file exists if they did not. " +
++  "Never point the user at a path you have not verified exists. " +
++  "Then send the complete final reply again, with the same content as before plus this correction.";
+ 
+ type TerminalPresentationObservation = {
+   terminalPresentation?: string;
+@@ -463,6 +476,36 @@ export async function resolveEmbeddedRunTerminal(input: {
+     });
+   }
+ 
++  // The turn looks complete, but it hands the user a file that is not there.
++  // Repair through an internal prompt: it neither replays the user request nor
++  // reruns settled tools, so committed side effects are safe to keep.
++  if (
++    !settledTurnFinalizationAttempted &&
++    !terminalAborted &&
++    !terminalTimedOut &&
++    !terminalInterrupted &&
++    !promptError &&
++    !attempt.lastToolError &&
++    !emptyAssistantReplyIsSilent &&
++    input.finalAssistantRawText &&
++    retryState.undeliverableFileRepairAttempts < MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS
++  ) {
++    const missingFiles = await findMissingReplyLocalFiles(
++      collectReplyLocalFileReferences(input.finalAssistantRawText),
++    );
++    if (missingFiles.length > 0) {
++      retryState.undeliverableFileRepairAttempts += 1;
++      input.activateInternalPrompt(
++        UNDELIVERABLE_FILE_REPAIR_INSTRUCTION.replace("{paths}", missingFiles.join("\n")),
++      );
++      log.warn(
++        `undeliverable file offered in final reply: runId=${runParams.runId} sessionId=${runParams.sessionId} ` +
++          `files=${missingFiles.length} — retrying ${retryState.undeliverableFileRepairAttempts}/${MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS} with file-repair continuation`,
++      );
++      return { action: "retry" };
++    }
++  }
++
+   const beforeFinalizeRevisionReason = attempt.beforeAgentFinalizeRevisionReason;
+   if (
+     beforeFinalizeRevisionReason &&
+diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
+new file mode 100644
+index 000000000..36a996f62
+--- /dev/null
++++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-resolution.undeliverable-file.test.ts
+@@ -0,0 +1,219 @@
++import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { pathToFileURL } from "node:url";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  createMockUsage,
++  makeEmbeddedRunnerAttempt,
++} from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
++import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
++import { resolveEmbeddedRunTerminal } from "./terminal-resolution.js";
++import { createEmbeddedRunTerminalRetryState } from "./terminal-retry-state.js";
++
++vi.mock("./auth-profile-success.js", () => ({
++  markEmbeddedRunAuthProfileSuccess: vi.fn(),
++  reportEmbeddedRunSuccessfulAuthBinding: vi.fn(),
++}));
++
++type TerminalInput = Parameters<typeof resolveEmbeddedRunTerminal>[0];
++
++let tempDir: string;
++
++function linkTo(file: string): string {
++  return pathToFileURL(file).href;
++}
++
++function makeTerminalInput(answer: string, overrides: Partial<TerminalInput> = {}): TerminalInput {
++  const assistant = {
++    role: "assistant" as const,
++    api: "openai-completions",
++    provider: "lobsterai-server",
++    model: "qwen3.6-plus",
++    stopReason: "stop" as const,
++    timestamp: 1,
++    content: [{ type: "text" as const, text: answer }],
++    usage: createMockUsage(23074, 1244),
++  };
++  const attempt = makeEmbeddedRunnerAttempt({
++    assistantTexts: [answer],
++    lastAssistant: assistant,
++    currentAttemptAssistant: assistant,
++    replayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++    currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++  });
++  const profileStore = { version: 1, profiles: {} } as never;
++  return {
++    runParams: {
++      sessionId: "session:undeliverable-file",
++      sessionKey: "agent:main:undeliverable-file",
++      runId: "run:undeliverable-file",
++      agentDir: tempDir,
++      workspaceDir: tempDir,
++    } as TerminalInput["runParams"],
++    retryState: createEmbeddedRunTerminalRetryState(),
++    attempt,
++    attemptAssistant: assistant,
++    activeErrorContext: { provider: "lobsterai-server", model: "qwen3.6-plus" },
++    modelApi: "openai-completions",
++    executionContract: undefined,
++    terminalState: resolveEmbeddedRunAttemptTerminalState({ attempt, assistant }),
++    payloadsWithToolMedia: [{ text: answer }],
++    recoveredFinalAssistantPayloadsAfterPromptTimeout: undefined,
++    finalAssistantVisibleText: answer,
++    finalAssistantRawText: answer,
++    agentMeta: {} as never,
++    attemptToolSummary: undefined,
++    failureSignal: undefined,
++    maxReasoningOnlyRetryAttempts: 2,
++    maxEmptyResponseRetryAttempts: 1,
++    attemptCompactionCount: 0,
++    replayState: { hadPotentialSideEffects: false, replayInvalid: false },
++    activePromptPersisted: true,
++    activateInternalPrompt: vi.fn(),
++    setSuppressNextUserMessagePersistence: vi.fn(),
++    armPostCompactionGuard: vi.fn(),
++    readTerminalToolPresentation: () => undefined,
++    resolveReplayInvalid: () => false,
++    setTerminalLifecycleMeta: vi.fn(),
++    maybeMarkAuthProfileFailure: vi.fn(async () => undefined),
++    assistantProfileFailureReason: null,
++    startedAtMs: Date.now(),
++    provider: "lobsterai-server",
++    modelId: "qwen3.6-plus",
++    modelTransportId: "qwen3.6-plus",
++    modelTransportApi: "openai-completions",
++    requestTransportOverrides: "none",
++    authProfileId: undefined,
++    profileFailureStore: profileStore,
++    attemptAuthProfileStore: profileStore,
++    apiKeyInfo: null,
++    agentHarnessId: "builtin-openclaw",
++    settledTurnFinalizationOutcome: "not-attempted",
++    pluginHarnessOwnsTransport: false,
++    pluginHarnessOwnsAuthBootstrap: false,
++    reportedModelRef: { provider: "lobsterai-server", model: "qwen3.6-plus" },
++    traceAttempts: [],
++    traceAttemptUsesFallback: () => false,
++    thinkLevel: "medium",
++    contextRecoveryState: createEmbeddedRunContextRecoveryState(),
++    ...overrides,
++  };
++}
++
++async function repairedPromptOf(input: TerminalInput): Promise<string> {
++  const resolved = await resolveEmbeddedRunTerminal(input);
++  if (resolved.action !== "retry") {
++    throw new Error(`expected a repair retry, resolved ${resolved.action}`);
++  }
++  expect(input.activateInternalPrompt).toHaveBeenCalledTimes(1);
++  return vi.mocked(input.activateInternalPrompt).mock.calls[0]?.[0] ?? "";
++}
++
++describe("terminal resolution for a reply that offers a file the user cannot open", () => {
++  beforeEach(async () => {
++    vi.clearAllMocks();
++    tempDir = await mkdtemp(path.join(tmpdir(), "undeliverable-file-"));
++  });
++
++  afterEach(async () => {
++    await rm(tempDir, { recursive: true, force: true });
++  });
++
++  // Session 33559194: the model wrote a poem, never called a write tool, and
++  // still attached a MEDIA line plus a file link for a file that was never created.
++  it("repairs a reply whose MEDIA line and file link point at a file that was never written", async () => {
++    const absent = path.join(tempDir, "静候春归藏字诗.md");
++    const answer = [
++      `MEDIA:${absent}`,
++      "",
++      "风停静院夜初长，",
++      "",
++      `[静候春归藏字诗.md](${linkTo(absent)})`,
++    ].join("\n");
++
++    const input = makeTerminalInput(answer);
++    const prompt = await repairedPromptOf(input);
++
++    expect(prompt).toContain(absent);
++    expect(input.retryState.undeliverableFileRepairAttempts).toBe(1);
++  });
++
++  it("repairs a reply that offers the file through a markdown link alone", async () => {
++    const absent = path.join(tempDir, "plan.md");
++    const input = makeTerminalInput(`这是方案：[plan.md](${linkTo(absent)})`);
++
++    expect(await repairedPromptOf(input)).toContain(absent);
++    expect(input.retryState.undeliverableFileRepairAttempts).toBe(1);
++  });
++
++  it("leaves a reply alone when every offered file exists", async () => {
++    const existing = path.join(tempDir, "report.md");
++    await writeFile(existing, "done");
++    const answer = `报告已生成。\n\n[report.md](${linkTo(existing)})`;
++    const input = makeTerminalInput(answer);
++
++    const resolved = await resolveEmbeddedRunTerminal(input);
++
++    expect(resolved.action).toBe("complete");
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++    expect(input.retryState.undeliverableFileRepairAttempts).toBe(0);
++  });
++
++  // Regression guard for drive-letter hosts: decoding the href through
++  // `URL.pathname` yields "/C:/..." there, which `stat` can never open, so every
++  // reply carrying a real file link would be sent back for repair.
++  it("maps a file:// href to a real path on the current host before checking it", async () => {
++    const existing = path.join(tempDir, "方案.docx");
++    await writeFile(existing, "doc");
++    const input = makeTerminalInput(
++      `MEDIA:${existing}\n\n方案见下。\n\n[方案.docx](${linkTo(existing)})`,
++    );
++
++    await expect(resolveEmbeddedRunTerminal(input)).resolves.toMatchObject({ action: "complete" });
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++  });
++
++  it("repairs a reply whose link points at a directory rather than a file", async () => {
++    const directory = path.join(tempDir, "out");
++    await mkdir(directory);
++    const input = makeTerminalInput(`见 [out](${linkTo(directory)})`);
++
++    expect(await repairedPromptOf(input)).toContain(directory);
++  });
++
++  it("accepts the reply once the single repair attempt is used up", async () => {
++    const absent = path.join(tempDir, "still-missing.md");
++    const retryState = createEmbeddedRunTerminalRetryState();
++    retryState.undeliverableFileRepairAttempts = 1;
++    const answer = `[still-missing.md](${linkTo(absent)})`;
++    const input = makeTerminalInput(answer, { retryState });
++
++    const resolved = await resolveEmbeddedRunTerminal(input);
++
++    expect(resolved.action).toBe("complete");
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++    expect(retryState.undeliverableFileRepairAttempts).toBe(1);
++  });
++
++  it("does not inspect files when the reply offers none", async () => {
++    const input = makeTerminalInput("藏字诗如下：风停静院夜初长。");
++
++    await expect(resolveEmbeddedRunTerminal(input)).resolves.toMatchObject({ action: "complete" });
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++  });
++
++  it("lists every missing file in one repair prompt", async () => {
++    const first = path.join(tempDir, "a.md");
++    const second = path.join(tempDir, "b.md");
++    const answer = `[a](${linkTo(first)})\n[b](${linkTo(second)})`;
++    const input = makeTerminalInput(answer);
++
++    const prompt = await repairedPromptOf(input);
++
++    expect(prompt).toContain(first);
++    expect(prompt).toContain(second);
++    expect(input.retryState.undeliverableFileRepairAttempts).toBe(1);
++  });
++});
+diff --git a/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts b/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+index 67af455bd..5d753394d 100644
+--- a/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
++++ b/openclaw/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+@@ -1,4 +1,6 @@
+ export const MAX_BEFORE_AGENT_FINALIZE_REVISIONS = 3;
++/** One repair pass: a model that repeats the same missing-file link will not converge. */
++export const MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS = 1;
+ 
+ export type CodeModeRecoveryCandidate = {
+   blockedActionKeys?: readonly string[];
+@@ -26,6 +28,7 @@ export type EmbeddedRunTerminalRetryState = {
+   compactionContinuationAttempts: number;
+   compactionContinuationInstruction: string | null;
+   beforeFinalizeRevisionAttempts: number;
++  undeliverableFileRepairAttempts: number;
+   codeModeRecovery: CodeModeRecoveryState;
+ };
+ 
+@@ -39,6 +42,7 @@ export function createEmbeddedRunTerminalRetryState(): EmbeddedRunTerminalRetryS
+     compactionContinuationAttempts: 0,
+     compactionContinuationInstruction: null,
+     beforeFinalizeRevisionAttempts: 0,
++    undeliverableFileRepairAttempts: 0,
+     codeModeRecovery: { kind: "idle" },
+   };
+ }
