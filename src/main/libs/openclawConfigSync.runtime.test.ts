@@ -3812,6 +3812,13 @@ describe('OpenClawConfigSync runtime config output', () => {
     // assertions pin them again (reverting the 4dde9a2e5 expectation).
     expect(agentsMd).toContain('dingtalk_list_servers');
     expect(agentsMd).toContain('dingtalk_call');
+    // 钉钉策略段只在钉钉已连接时才进 AGENTS.md，上面那条通用长度用例测的是不含它的
+    // 版本——所以带钉钉段时 20,000 字符预算要在这里单独守住。
+    expect(agentsMd.length).toBeLessThanOrEqual(20_000);
+    // 2026-12-02 线上事故（cd08febe）：模型查同事考勤，接口静默回退成本人数据，
+    // 模型把本人记录冠上同事名字输出。规则与引擎闸门（nextwork-dingtalk-guard）同口径。
+    expect(agentsMd).toContain('考勤只能查本人，不得代查他人');
+    expect(agentsMd).toContain('没有权限查看他人考勤');
   });
 
   // 2026-10-28 live incident: a session restricted to configured agents

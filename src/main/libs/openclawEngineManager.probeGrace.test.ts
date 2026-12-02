@@ -55,6 +55,7 @@ vi.mock('./pythonRuntime', () => ({
 }));
 vi.mock('./dingtalkDwsInstall', () => ({
   injectDwsBinDirToPath: () => undefined,
+  injectDwsGuardIdentityToEnv: () => undefined,
 }));
 
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './openclawEngineManager';

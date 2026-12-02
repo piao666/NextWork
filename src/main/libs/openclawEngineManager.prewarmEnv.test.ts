@@ -48,6 +48,7 @@ vi.mock('./pythonRuntime', () => ({
 // 测试封闭——真实实现会 existsSync 探测 userData、必要时 spawnSync 探 PATH 上的 dws。
 vi.mock('./dingtalkDwsInstall', () => ({
   injectDwsBinDirToPath: () => undefined,
+  injectDwsGuardIdentityToEnv: () => undefined,
 }));
 
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './openclawEngineManager';

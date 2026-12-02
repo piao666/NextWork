@@ -22,7 +22,7 @@ import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConn
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import { writeSkillDecryptKeyfile } from '../skills/skillCrypto';
 import { sweepSkillExecCache } from '../skills/skillExecCache';
-import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
+import { injectDwsBinDirToPath, injectDwsGuardIdentityToEnv } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
   type GatewayLogEntry,
@@ -1757,6 +1757,12 @@ export class OpenClawEngineManager extends EventEmitter {
     // command not found: dws」（2026-11-10 macOS 客户机考勤查询实录）。放在 node shim
     // 之后注入：dws 的 bin 是 `#!/usr/bin/env node` 脚本，node 由 PATH 后段的 shim 解析。
     injectDwsBinDirToPath(env as Record<string, string | undefined>);
+
+    // 钉钉考勤闸门的本人身份：紧跟 PATH 注入——同一次网关启动里 dws 用哪个身份，
+    // 闸门（openclaw-extensions/nextwork-dingtalk-guard）就拿哪个身份判断
+    // 「这条 dws attendance 命令查的是不是本人」。只读快照、不探测，零启动开销。
+    // 没有快照就不注入，闸门进入从严模式（见 lastKnownDwsIdentity 注释）。
+    injectDwsGuardIdentityToEnv(env as Record<string, string | undefined>);
 
     if (isSystemProxyEnabled()) {
       const { proxyUrl, targetUrl } = await resolveSystemProxyUrlForTargets();
