@@ -64,4 +64,21 @@ describe('dingtalkDwsInstall 内嵌 PowerShell 脚本', () => {
     expect(script).toContain('[WinRaise]::ZOrder($h)');
     expect(script).toContain("'TRACK hwnd='");
   });
+
+  it('按进程排除自家窗口（授权窗加载钉钉页后标题也含 DingTalk-Workspace）', () => {
+    const script = extractRawScript('DWS_WINDOW_RAISE_PS1');
+    // 2026-12-02 实测：授权窗里的钉钉登录页把窗口标题改成了「DingTalk-Workspace - 钉钉统一身份认证」，
+    // 只按标题匹配抬的是我们自己的 976x728 授权窗，真正的确认窗从没被碰到。
+    // 排除列表以逗号分隔的字符串传给 C#：PowerShell 5.1 无法把数组转成 UInt32[] 参数。
+    expect(script).toContain('param([int]$TimeoutSec = 300, [string]$ExcludePids');
+    expect(script).toContain('[WinRaise]::Collect(\'DingTalk-Workspace\', $excludePids)');
+    expect(script).toContain('static bool IsExcluded(uint pid, string excludePids)');
+    // 被跳过的自家窗口要留痕，否则「又抬错窗口」时无从发现。
+    expect(script).toContain("'SKIP (own window, not raised): '");
+  });
+
+  it('主进程把应用自身的进程号传给脚本', () => {
+    expect(source).toContain('const excludePids = [process.pid, ...ownChildProcessPids()]');
+    expect(source).toContain("'-ExcludePids',");
+  });
 });

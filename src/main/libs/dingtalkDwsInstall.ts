@@ -882,7 +882,7 @@ const DWS_WINDOW_RAISE_TITLE = 'DingTalk-Workspace';
 // PowerShell 脚本体。刻意纯 ASCII：避免任何编码坑（无 BOM / UTF-16 往返）。
 // C# 侧用 C#2 匿名委托（不用 lambda）：Add-Type 走 .NET Framework 的 csc，按旧
 // 语言版本编译最稳。
-const DWS_WINDOW_RAISE_PS1 = String.raw`param([int]$TimeoutSec = 300)
+const DWS_WINDOW_RAISE_PS1 = String.raw`param([int]$TimeoutSec = 300, [string]$ExcludePids = '')
 $ErrorActionPreference = 'SilentlyContinue'
 if (-not ('WinRaise' -as [type])) {
 Add-Type -TypeDefinition @'
@@ -966,15 +966,44 @@ public class WinRaise {
     return "z=" + index + "/" + count + " above=[" + list + "]";
   }
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  public static List<IntPtr> Collect(string part) {    List<IntPtr> found = new List<IntPtr>();
+  // excludePids is a comma-separated string on purpose: passing a PowerShell array to a
+  // UInt32[] parameter fails to convert under PowerShell 5.1 ("cannot convert value").
+  static bool IsExcluded(uint pid, string excludePids) {
+    if (string.IsNullOrEmpty(excludePids)) return false;
+    foreach (string part in excludePids.Split(',')) {
+      uint x;
+      if (uint.TryParse(part.Trim(), out x) && x == pid) return true;
+    }
+    return false;
+  }
+  public static List<IntPtr> Collect(string part, string excludePids) {
+    List<IntPtr> found = new List<IntPtr>();
     EnumWindows(delegate(IntPtr h, IntPtr lp) {
       if (!IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (IsExcluded(pid, excludePids)) return true;
       StringBuilder sb = new StringBuilder(256);
       GetWindowText(h, sb, 256);
       if (sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) found.Add(h);
       return true;
     }, IntPtr.Zero);
     return found;
+  }
+  // Windows whose title contains the keyword but belong to an excluded process. Logged so
+  // the record shows what was skipped and why (this is how the wrong-window bug was found).
+  public static List<string> Skipped(string part, string excludePids) {
+    List<string> skipped = new List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (!IsExcluded(pid, excludePids)) return true;
+      StringBuilder sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      if (sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) < 0) return true;
+      skipped.Add(Describe(h) + " title=[" + sb.ToString() + "]");
+      return true;
+    }, IntPtr.Zero);
+    return skipped;
   }
   public static bool TryForeground(IntPtr h) {
     if (SetForegroundWindow(h)) return true;
@@ -1001,7 +1030,16 @@ function Get-ProcessName([uint32]$procId) {
   $processNames[$procId] = $name
   return $name
 }
-Write-RaiseLog ('raiser start pid=' + $PID + ' screen=' + [WinRaise]::GetSystemMetrics(0) + 'x' + [WinRaise]::GetSystemMetrics(1) + ' virtual=' + [WinRaise]::GetSystemMetrics(78) + 'x' + [WinRaise]::GetSystemMetrics(79) + ' timeoutSec=' + $TimeoutSec)
+# Process ids whose windows must never be raised. Our own auth window loads the DingTalk
+# login page, whose <title> replaces the window title with "DingTalk-Workspace - ...", so a
+# title-only match hits OUR window. The real confirm window belongs to the DingTalk client.
+# Exclude the app's process tree (passed by the main process) and this script's own process.
+$excludeList = @([uint32]$PID)
+foreach ($p in ($ExcludePids -split ',')) { $n = [uint32]0; if ([uint32]::TryParse($p.Trim(), [ref]$n) -and $n -gt 0) { $excludeList += $n } }
+# Passed to the C# helpers as a string; see WinRaise.IsExcluded for why.
+$excludePids = ($excludeList -join ',')
+Write-RaiseLog ('raiser start pid=' + $PID + ' excludePids=' + ($excludePids -join ',') + ' screen=' + [WinRaise]::GetSystemMetrics(0) + 'x' + [WinRaise]::GetSystemMetrics(1) + ' virtual=' + [WinRaise]::GetSystemMetrics(78) + 'x' + [WinRaise]::GetSystemMetrics(79) + ' timeoutSec=' + $TimeoutSec)
+$skippedLogged = @{}
 $scans = 0
 # Handles already raised, with the time they were raised, so the follow-up tracking
 # below can re-describe them a few times and show whether anything changed afterwards.
@@ -1009,7 +1047,10 @@ $raisedAt = @{}
 try {
   while ((Get-Date) -lt $deadline) {
     $scans++
-    foreach ($h in [WinRaise]::Collect('DingTalk-Workspace')) {
+    foreach ($s in [WinRaise]::Skipped('DingTalk-Workspace', $excludePids)) {
+      if (-not $skippedLogged.ContainsKey($s)) { $skippedLogged[$s] = 1; Write-RaiseLog ('SKIP (own window, not raised): ' + $s) }
+    }
+    foreach ($h in [WinRaise]::Collect('DingTalk-Workspace', $excludePids)) {
       $key = [long]$h
       if ($raised.Contains($key)) { continue }
       $procId = [uint32]0
@@ -1058,6 +1099,41 @@ try {
 `;
 
 let dwsWindowRaiserScriptPath: string | null | undefined;
+
+/**
+ * 应用主进程直接启动的子进程号（Electron 的渲染 / GPU / 工具进程）。
+ * 给抬升脚本做「排除自家窗口」用：Electron 窗口可能挂在主进程名下，也可能挂在
+ * 渲染子进程名下，两个都要排除。用 wmic/CIM 取「父进程 = 本进程」的进程。
+ * 取不到就返回空数组——那时只排除主进程，脚本仍会工作。
+ */
+function ownChildProcessPids(): number[] {
+  if (process.platform !== 'win32') return [];
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psCandidates = [
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+  ];
+  const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c)) ?? 'powershell.exe';
+  const result = spawnSync(
+    psExe,
+    // 纯 ASCII。按父进程号取子进程号，逗号分隔输出。
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${Number(process.pid)}").ProcessId -join ','`,
+    ],
+    { encoding: 'utf-8', timeout: 5000, windowsHide: true },
+  );
+  const out = (result.stdout || '').trim();
+  if (!out) return [];
+  return out
+    .split(',')
+    .map(s => Number(s.trim()))
+    .filter(n => Number.isInteger(n) && n > 0);
+}
 
 /** 把抬升脚本落进 userData/bin（跟 skill_windows_hide.cjs 同目录），落盘一次后缓存。 */
 function ensureDwsWindowRaiserScript(): string | null {
@@ -1112,10 +1188,25 @@ export function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaise
     'powershell.exe',
   ];
   const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c));
+  // 我们自己的窗口绝不能抬：授权窗加载钉钉登录页后，网页标题会把窗口标题变成
+  // 「DingTalk-Workspace - 钉钉统一身份认证」，只按标题匹配会命中它（2026-12-02 实测：
+  // 被置顶的一直是我们自己的 976x728 授权窗，钉钉确认窗从没被碰到）。按进程排除：
+  // 应用主进程 + 它直接启动的子进程（Electron 的渲染/GPU/工具进程都在这一层）。
+  const excludePids = [process.pid, ...ownChildProcessPids()];
   try {
     const child = spawn(
       psExe ?? 'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-TimeoutSec', String(timeoutSec)],
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script,
+        '-TimeoutSec',
+        String(timeoutSec),
+        '-ExcludePids',
+        excludePids.join(','),
+      ],
       { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
     );
     // 脚本早死（Add-Type 失败等）必须留痕：否则「弹窗还是没抬起来」时无从排查。
