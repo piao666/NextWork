@@ -2244,4 +2244,17 @@ describe('对话轮被应用退出打断 → 可重试的错误', () => {
     expect(active?.title).not.toBe(i18nService.t('coworkErrorModelRequestFailed'));
     expect(active?.title).not.toBe(i18nService.t('coworkErrorUnknown'));
   });
+
+  // 2026-12-02 诊断包 b4a96931 同机现场「[任务被中断] 上一轮任务执行到一半时应用退出了…」
+  // 只显示成一行灰字。原因是旧版 resetRunningSessions 落的那条**只带 kind、不带 error**。
+  test('旧版中性灰字（只带 kind）不是报错条：修复前的库形态确实没有任何 warning', () => {
+    // 钉住修复前的事实：渲染层没有任何分支认这条灰字，所以它永远不会变成 warning。
+    // 治理点在主进程（灰字不再落库，统一落带 errorKey 的报错），不在渲染层。
+    const legacyGray = message({
+      id: 'legacy-gray', type: 'system', timestamp: 1796130000000,
+      content: i18nService.t('taskInterruptedByAppRestart'),
+      metadata: { kind: 'interrupted_turn' },
+    });
+    expect(resolveActiveCoworkError([...transcript(), legacyGray])).toBeNull();
+  });
 });

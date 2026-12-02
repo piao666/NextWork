@@ -154,6 +154,34 @@ const DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 1;
 /** 引擎 side schema 的边界：0-30 的整数（见 openclaw zod-schema.root-shape.ts）。 */
 const MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 30;
 
+/**
+ * 「一轮被应用打断、没出结果」时本轮最后一条有效消息的形状：
+ *  - tool_use：进程死在工具还在跑的时候；
+ *  - 已收尾的 thinking：模型卡在「想好了要干什么」与「真的去干」之间。
+ * 见 CoworkStore.markInterruptedTurns。
+ */
+function isInterruptedShape(message: CoworkMessage): boolean {
+  if (message.type === 'tool_use') return true;
+  return message.type === 'assistant'
+    && message.metadata?.isThinking === true
+    && message.metadata?.isFinal === true;
+}
+
+/**
+ * 旧版 resetRunningSessions 落的**中性灰字**：只带 `kind: InterruptedTurn`，没有
+ * error / errorKey。渲染层没有任何分支认它，所以它在界面上永远只是一行灰字。
+ * 一旦被 markInterruptedTurns 升级过（带上 errorKey），就不再是这个形状。
+ */
+function isLegacyInterruptedNotice(message: CoworkMessage): boolean {
+  if (message.type !== 'system') return false;
+  const metadata = message.metadata;
+  if (metadata?.kind !== CoworkSystemMessageKind.InterruptedTurn) return false;
+  if (metadata.isError === true) return false;
+  if (typeof metadata.error === 'string' && metadata.error.trim() !== '') return false;
+  if (typeof metadata.errorKey === 'string' && metadata.errorKey.trim() !== '') return false;
+  return true;
+}
+
 // Regexes and helper inlined from the removed coworkMemoryExtractor module.
 // Used only by shouldAutoDeleteMemoryText() during startup memory cleanup.
 const CHINESE_QUESTION_PREFIX_RE = /^(?:请问|问下|问一下|是否|能否|可否|为什么|为何|怎么|如何|谁|什么|哪(?:里|儿|个)?|几|多少|要不要|会不会|是不是|能不能|可不可以|行不行|对不对|好不好)/u;
@@ -2351,28 +2379,25 @@ this.writeSessionProjections([id], () => {
    * Defensive recovery: an app force-closed during execution leaves sessions
    * flagged `running` forever, so normalize them to `idle` on startup.
    *
-   * Turns cut off mid-tool-call also get a visible marker. Without it the
-   * restart is invisible to everyone: on 2026-09-21 an app restart swallowed a
-   * `node convert.js` result, and the next turn opened with「先检查之前的转换
-   * 是否真的生成了文件」— the agent looked confused because nothing had told
-   * it (or the user) that the process had died under the running turn.
+   * 重启对每个人都是不可见的：2026-09-21 一次应用重启吞掉了 `node convert.js`
+   * 的结果，下一轮开场就是「先检查之前的转换是否真的生成了文件」—— 进程在
+   * 运行中的轮下面死掉了，却没有任何东西告知它（或用户）。
+   *
+   * ⚠️ 本方法**只复位会话状态，不再自己补标记**（2026-12-02）。补标记统一交给
+   * 紧随其后运行的 `markInterruptedTurns`（见 main.ts initApp）—— 那边按尾部
+   * 形状判断、补的是带 errorKey 的可重试报错。此前这里抢先补一条只带
+   * `kind: InterruptedTurn` 的中性告知，`markInterruptedTurns` 一看到「本轮已有
+   * InterruptedTurn」就跳过（findInterruptedTurnAt 的排除项），于是硬杀场景
+   * 永远只落一行灰字：会话标题旁没有红叉，输入框上方也没有 warning 组件。
+   * 诊断包 b4a96931 同机现场「做说唱歌曲」界面上正是这行灰字「[任务被中断]…」。
    */
   resetRunningSessions(): number {
     const now = Date.now();
-    const { resetCount, interruptedSessionIds } = this.runSessionTransaction(() => {
+    const resetCount = this.runSessionTransaction(() => {
       const sessionIds = this.getAll<{ id: string }>(
         "SELECT id FROM cowork_sessions WHERE status = 'running'",
       ).map(row => row.id);
       this.sessionProjectionNotifications.capture(sessionIds);
-      // A turn ends on an assistant message, never on a tool_use. A trailing
-      // tool_use with no result is the signature of a process that died while
-      // its tool was still running.
-      const interruptedSessionIds = sessionIds.filter(
-        id => this.getOne<{ type: string }>(
-          'SELECT type FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
-          [id],
-        )?.type === 'tool_use',
-      );
       const result = this.db
         .prepare(
           `
@@ -2382,17 +2407,8 @@ this.writeSessionProjections([id], () => {
       `,
         )
         .run(now);
-      return { resetCount: result.changes, interruptedSessionIds };
+      return result.changes;
     });
-    // addMessage opens its own projection write, so it stays outside the
-    // reset transaction.
-    for (const sessionId of interruptedSessionIds) {
-      this.addMessage(sessionId, {
-        type: 'system',
-        content: t('taskInterruptedByAppRestart'),
-        metadata: { kind: CoworkSystemMessageKind.InterruptedTurn },
-      });
-    }
     return resetCount;
   }
 
@@ -2456,27 +2472,43 @@ this.writeSessionProjections([id], () => {
           WHERE m.session_id = s.id
           ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
           LIMIT 1
-        ) IN ('tool_use', 'assistant')
+        ) IN ('tool_use', 'assistant', 'system')
       `,
     );
     for (const { id: sessionId } of sessions) {
       // 尾部窗口：一轮里工具调用可能有几十个，取大一些以免轮起点落在窗口外。
       const tail = this.getRecentSessionMessages(sessionId, 400);
-      const interruptedAt = this.findInterruptedTurnAt(tail);
-      if (interruptedAt === null) continue;
-      this.addMessage(sessionId, {
-        type: 'system',
-        content: t('coworkErrorTurnInterruptedByAppRestart'),
-        metadata: {
-          kind: CoworkSystemMessageKind.InterruptedTurn,
-          isError: true,
-          error: t('coworkErrorTurnInterruptedByAppRestart'),
-          errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
-        },
-      // 时间戳回填为**被打断那一刻**，而不是现在。turn 头的耗时 = user 消息 → 本轮最后
-      // 一条消息：用现在的时刻会把停机时间整个算进去 —— 用户第二天才开机就会看到
-      // 「执行失败 · 16h」，而那一轮其实只跑了 4m 27s。
-      }, interruptedAt);
+      const found = this.findInterruptedTurn(tail);
+      if (!found) continue;
+      if (found.legacyNoticeId) {
+        // 存量升级（2026-12-02）：这条轮在旧版本里被 resetRunningSessions 抢先补过一条
+        // **只带 kind 的中性灰字**，界面上一行灰字、没有报错条也没有重试入口。灰字本身
+        // 就是「这一轮被打断」的记录，所以原地改成报错条，而不是再补一条 —— 否则同一轮
+        // 会出现两句提示。时间戳不动（它当初就是按被打断那一刻落的）。
+        this.updateMessage(sessionId, found.legacyNoticeId, {
+          content: t('coworkErrorTurnInterruptedByAppRestart'),
+          metadata: {
+            kind: CoworkSystemMessageKind.InterruptedTurn,
+            isError: true,
+            error: t('coworkErrorTurnInterruptedByAppRestart'),
+            errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+          },
+        });
+      } else {
+        this.addMessage(sessionId, {
+          type: 'system',
+          content: t('coworkErrorTurnInterruptedByAppRestart'),
+          metadata: {
+            kind: CoworkSystemMessageKind.InterruptedTurn,
+            isError: true,
+            error: t('coworkErrorTurnInterruptedByAppRestart'),
+            errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+          },
+        // 时间戳回填为**被打断那一刻**，而不是现在。turn 头的耗时 = user 消息 → 本轮最后
+        // 一条消息：用现在的时刻会把停机时间整个算进去 —— 用户第二天才开机就会看到
+        // 「执行失败 · 16h」，而那一轮其实只跑了 4m 27s。
+        }, found.interruptedAt);
+      }
       // 会话标成 error：左侧列表的红叉只认会话状态，与其它失败轮同一个样子。
       // 不带 touchUpdatedAt —— 侧边栏排序不动。
       this.updateSession(sessionId, { status: 'error' }, { touchUpdatedAt: false });
@@ -2488,28 +2520,41 @@ this.writeSessionProjections([id], () => {
   /**
    * 这段会话尾部是不是「一轮被应用打断、没出结果」的形状（判据与排除面见
    * markInterruptedTurns）。纯函数，只读 tail，不落库。
-   * 命中时返回**被打断的时刻**（本轮最后一条消息的时间戳，供补标回填）；否则 null。
+   *
+   * 两种命中形态：
+   *  - 新补标：尾部是 tool_use 或已收尾的 thinking → `interruptedAt` 为被打断的时刻
+   *    （供补标回填，不含停机时间）；
+   *  - 存量升级（2026-12-02）：尾部是旧版落的**只带 kind 的中性灰字**，它前面紧邻的才是
+   *    被打断的形状 → `legacyNoticeId` 指向那条灰字，由调用方原地改成报错条。
+   *    灰字若已带 error / errorKey（即升级过），落入排除项，不会重复命中。
    */
-  private findInterruptedTurnAt(tail: readonly CoworkMessage[]): number | null {
+  private findInterruptedTurn(
+    tail: readonly CoworkMessage[],
+  ): { interruptedAt: number; legacyNoticeId?: string } | null {
     const last = tail[tail.length - 1];
     if (!last) return null;
 
-    const endsWithToolUse = last.type === 'tool_use';
-    const endsWithClosedThinking = last.type === 'assistant'
-      && last.metadata?.isThinking === true
-      && last.metadata?.isFinal === true;
-    if (!endsWithToolUse && !endsWithClosedThinking) return null;
-
     // 本轮 = 最后一条 user 消息之后。找不到 user（窗口里全是 assistant）按整段算。
-    let turnStart = -1;
-    for (let index = tail.length - 2; index >= 0; index -= 1) {
-      if (tail[index].type === 'user') {
-        turnStart = index;
-        break;
-      }
+    const turnStart = this.lastIndexOfUser(tail);
+
+    let legacyNoticeId: string | undefined;
+    let interruptedAt = last.timestamp;
+
+    if (isLegacyInterruptedNotice(last)) {
+      // 灰字必须紧跟在被打断的形状后面。中间隔着正文 / 工具结果 / 报错的，说明那一轮
+      // 后来又推进过（或早已以别的方式收场），不属于「只落了灰字」的存量。
+      const before = tail[tail.length - 2];
+      if (!before || !isInterruptedShape(before)) return null;
+      legacyNoticeId = last.id;
+      interruptedAt = before.timestamp;
+    } else if (!isInterruptedShape(last)) {
+      return null;
     }
 
-    for (let index = turnStart + 1; index < tail.length; index += 1) {
+    // 排除面扫的是「灰字之前」的本轮消息：灰字自己只有 kind、没有别的，不必扫；
+    // 真正要看的是它前面有没有 stoppedByUser / 已落的报错 / 旧的 InterruptedTurn。
+    const scanEnd = legacyNoticeId ? tail.length - 1 : tail.length;
+    for (let index = turnStart + 1; index < scanEnd; index += 1) {
       const metadata = tail[index].metadata;
       // 用户亲手停的：不是故障。
       if (metadata?.stoppedByUser === true) return null;
@@ -2519,7 +2564,14 @@ this.writeSessionProjections([id], () => {
       if (typeof metadata?.errorKey === 'string' && metadata.errorKey.trim() !== '') return null;
       if (metadata?.kind === CoworkSystemMessageKind.InterruptedTurn) return null;
     }
-    return last.timestamp;
+    return legacyNoticeId ? { interruptedAt, legacyNoticeId } : { interruptedAt };
+  }
+
+  private lastIndexOfUser(tail: readonly CoworkMessage[]): number {
+    for (let index = tail.length - 2; index >= 0; index -= 1) {
+      if (tail[index].type === 'user') return index;
+    }
+    return -1;
   }
 
   listRecentCwds(limit: number = 8): string[] {

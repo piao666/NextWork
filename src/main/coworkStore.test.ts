@@ -1776,7 +1776,11 @@ test('resetRunningSessions batches changed projections and leaves no-op reset si
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
-test('resetRunningSessions marks a turn cut off mid-tool-call and leaves a clean turn unmarked', () => {
+// 2026-12-02 改判：硬杀（会话仍是 running）与正常退出打断（会话已是 idle）走同一条补标
+// 路径。此前 resetRunningSessions 抢先补一条只带 kind 的中性灰字，随后启动对账的
+// markInterruptedTurns 见「本轮已有 InterruptedTurn」就跳过 —— 硬杀场景永远只落灰字，
+// 没有 warning 组件也没有重试入口（诊断包 b4a96931 同机现场「[任务被中断]…」）。
+test('resetRunningSessions 只复位状态；硬杀打断的轮由 markInterruptedTurns 补可重试报错', () => {
   // A turn never ends on a tool_use — that shape means the process died while
   // the tool was still running (2026-09-21: an app restart swallowed a
   // `node convert.js` result and the next turn had no way to know).
@@ -1788,21 +1792,29 @@ test('resetRunningSessions marks a turn cut off mid-tool-call and leaves a clean
   store.addMessage('ended-clean', { type: 'assistant', content: '已完成' });
   db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
 
+  // 启动顺序与 main.ts initApp 一致：先复位，再补标。
   expect(store.resetRunningSessions()).toBe(2);
+  // 复位本身不落任何标记 —— 灰字不能抢在补标之前落库。
+  const afterReset = db.prepare(
+    'SELECT COUNT(*) AS count FROM cowork_messages WHERE session_id = ?',
+  ).get('cut-mid-tool') as { count: number };
+  expect(afterReset.count).toBe(2);
+  expect(store.markInterruptedTurns()).toEqual(['cut-mid-tool']);
 
-  const lastOf = (id: string) => db.prepare(
-    'SELECT type, content, metadata FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
-  ).get(id) as { type: string; content: string; metadata: string | null };
+  const marked = lastRowOf('cut-mid-tool');
+  expect(marked?.type).toBe('system');
+  const metadata = JSON.parse(marked?.metadata ?? '{}') as Record<string, unknown>;
+  expect(metadata.kind).toBe(CoworkSystemMessageKind.InterruptedTurn);
+  expect(metadata.isError).toBe(true);
+  expect(metadata.errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
+  // 旧的中性灰字不应再出现。
+  expect(marked?.content).not.toContain('[任务被中断]');
+  // 补标会把会话标成 error：左侧列表的红叉与其它失败轮同一个样子。
+  expect(store.getSession('cut-mid-tool')?.status).toBe('error');
 
-  const marked = lastOf('cut-mid-tool');
-  expect(marked.type).toBe('system');
-  expect(JSON.parse(marked.metadata ?? '{}').kind).toBe(CoworkSystemMessageKind.InterruptedTurn);
-  expect(marked.content.trim()).not.toBe('');
-  expect(store.getSession('cut-mid-tool')?.status).toBe('idle');
-
-  const clean = lastOf('ended-clean');
-  expect(clean.type).toBe('assistant');
-  expect(clean.metadata).toBeNull();
+  const clean = lastRowOf('ended-clean');
+  expect(clean?.type).toBe('assistant');
+  expect(clean?.metadata).toBeNull();
 });
 
 // ---------------------------------------------------------------------------
@@ -1810,10 +1822,12 @@ test('resetRunningSessions marks a turn cut off mid-tool-call and leaves a clean
 //（2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」）
 // ---------------------------------------------------------------------------
 
-/** 取会话最后一条消息的原始行。 */
-const lastRowOf = (id: string) => db.prepare(
-  'SELECT type, content, metadata FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
-).get(id) as { type: string; content: string; metadata: string | null } | undefined;
+/** 取会话最后一条消息的原始行。函数声明（有提升）：上方 resetRunningSessions 的用例也要用它。 */
+function lastRowOf(id: string) {
+  return db.prepare(
+    'SELECT type, content, metadata FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
+  ).get(id) as { type: string; content: string; metadata: string | null } | undefined;
+}
 
 const lastMetadataOf = (id: string) => JSON.parse(lastRowOf(id)?.metadata ?? '{}') as Record<string, unknown>;
 
@@ -1992,6 +2006,151 @@ test('markInterruptedTurns 排除项要扫本轮全部消息：尾部裸 tool_us
   expect(store.markInterruptedTurns()).toEqual([]);
   expect(lastRowOf('error-then-tool')?.type).toBe('tool_use');
   expect(store.getSession('error-then-tool')?.status).toBe('idle');
+});
+
+// ---------------------------------------------------------------------------
+// markInterruptedTurns 存量升级（2026-12-02）：旧版只落了中性灰字的轮 → 原地改成报错条
+// ---------------------------------------------------------------------------
+
+/** 旧版 resetRunningSessions 落的灰字：只带 kind，没有 error / errorKey。 */
+const addLegacyGrayNotice = (id: string) => {
+  store.addMessage(id, {
+    type: 'system',
+    content: '[任务被中断] 上一轮任务执行到一半时应用退出了，这一轮没有跑完（工具结果没有返回）。可以回复「继续」让我接着做。',
+    metadata: { kind: CoworkSystemMessageKind.InterruptedTurn },
+  });
+};
+
+test('存量升级：尾部是旧灰字（前面是裸 tool_use）→ 原地改成可重试报错，不新增消息', () => {
+  insertSession('legacy-gray', 'main', 'A', 1);
+  store.addMessage('legacy-gray', { type: 'user', content: '做说唱歌曲' });
+  store.addMessage('legacy-gray', { type: 'tool_use', content: 'Using tool: exec' });
+  addLegacyGrayNotice('legacy-gray');
+  const countBefore = db.prepare(
+    'SELECT COUNT(*) AS count FROM cowork_messages WHERE session_id = ?',
+  ).get('legacy-gray') as { count: number };
+
+  expect(store.markInterruptedTurns()).toEqual(['legacy-gray']);
+
+  // 原地改：消息条数不变，灰字那一行自己变成了报错条。
+  const countAfter = db.prepare(
+    'SELECT COUNT(*) AS count FROM cowork_messages WHERE session_id = ?',
+  ).get('legacy-gray') as { count: number };
+  expect(countAfter.count).toBe(countBefore.count);
+  const last = lastRowOf('legacy-gray');
+  expect(last?.type).toBe('system');
+  expect(last?.content).not.toContain('[任务被中断]');
+  const metadata = JSON.parse(last?.metadata ?? '{}') as Record<string, unknown>;
+  expect(metadata.errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
+  expect(metadata.isError).toBe(true);
+  expect(store.getSession('legacy-gray')?.status).toBe('error');
+
+  // 幂等：升级后它已带 errorKey，落入排除项，再跑不会重复处理。
+  expect(store.markInterruptedTurns()).toEqual([]);
+});
+
+test('存量升级：灰字前面是已收尾的 thinking 同样算被打断的形状', () => {
+  insertSession('legacy-thinking', 'main', 'A', 1);
+  store.addMessage('legacy-thinking', { type: 'user', content: '做说唱歌曲' });
+  store.addMessage('legacy-thinking', {
+    type: 'assistant',
+    content: '用户要做说唱歌曲，先读技能',
+    metadata: { isThinking: true, isFinal: true },
+  });
+  addLegacyGrayNotice('legacy-thinking');
+
+  expect(store.markInterruptedTurns()).toEqual(['legacy-thinking']);
+  expect(lastMetadataOf('legacy-thinking').errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
+});
+
+test('存量升级不误伤：灰字前面不是被打断形状的轮不动', () => {
+  // 工具跑完了，只差后续正文 —— 不是「进程死在工具还在跑」的形状。
+  insertSession('gray-after-tool-result', 'main', 'A', 1);
+  store.addMessage('gray-after-tool-result', { type: 'user', content: '做一个pptx' });
+  store.addMessage('gray-after-tool-result', { type: 'tool_use', content: 'Using tool: read' });
+  store.addMessage('gray-after-tool-result', { type: 'tool_result', content: '文件内容' });
+  addLegacyGrayNotice('gray-after-tool-result');
+
+  // 灰字前有最终正文：那一轮其实已经收尾。
+  insertSession('gray-after-final', 'main', 'B', 1);
+  store.addMessage('gray-after-final', { type: 'user', content: '做一个pptx' });
+  store.addMessage('gray-after-final', { type: 'assistant', content: '已经做完了', metadata: { isFinal: true } });
+  addLegacyGrayNotice('gray-after-final');
+
+  // 灰字前已经落过报错：那一轮早已以失败收场，不改。
+  insertSession('gray-after-error', 'main', 'C', 1);
+  store.addMessage('gray-after-error', { type: 'user', content: '查天气' });
+  store.addMessage('gray-after-error', {
+    type: 'system',
+    content: '当前余额不足',
+    metadata: { isError: true, error: '当前余额不足', errorKey: CoworkErrorI18nKey.CreditQuotaExhausted },
+  });
+  store.addMessage('gray-after-error', { type: 'tool_use', content: 'Using tool: exec' });
+  addLegacyGrayNotice('gray-after-error');
+
+  // 会话里只有一条灰字，前面什么都没有。
+  insertSession('gray-only', 'main', 'D', 1);
+  addLegacyGrayNotice('gray-only');
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  for (const id of ['gray-after-tool-result', 'gray-after-final', 'gray-after-error', 'gray-only']) {
+    const last = lastRowOf(id);
+    expect(last?.content, id).toContain('[任务被中断]');
+    expect(JSON.parse(last?.metadata ?? '{}').errorKey, id).toBeUndefined();
+    expect(store.getSession(id)?.status, id).toBe('idle');
+  }
+});
+
+test('存量升级：灰字之后用户又发了消息的不动 —— 那一轮已是历史', () => {
+  // 灰字不在尾部：候选 SQL 的「最后一条是 system/tool_use/assistant」就不会选中，
+  // 即使选中也会因尾型不符而跳过。旧行为保持不变。
+  insertSession('gray-moved-on', 'main', 'A', 1);
+  store.addMessage('gray-moved-on', { type: 'user', content: '做说唱歌曲' });
+  store.addMessage('gray-moved-on', { type: 'tool_use', content: 'Using tool: exec' });
+  addLegacyGrayNotice('gray-moved-on');
+  store.addMessage('gray-moved-on', { type: 'user', content: '算了，换个话题' });
+  store.addMessage('gray-moved-on', { type: 'assistant', content: '好的', metadata: { isFinal: true } });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(store.getSession('gray-moved-on')?.status).toBe('idle');
+});
+
+test('存量升级不误伤：灰字之前的本轮里有 stoppedByUser 的轮不动', () => {
+  insertSession('gray-user-stopped', 'main', 'A', 1);
+  store.addMessage('gray-user-stopped', { type: 'user', content: '做说唱歌曲' });
+  store.addMessage('gray-user-stopped', { type: 'tool_use', content: 'Using tool: exec', metadata: { stoppedByUser: true } });
+  addLegacyGrayNotice('gray-user-stopped');
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(lastRowOf('gray-user-stopped')?.content).toContain('[任务被中断]');
+});
+
+test('存量升级端到端：升级前渲染层没有报错条，升级后弹 warning 且重试载荷是原用户消息', async () => {
+  // 渲染层与主进程各有一份 CoworkMessage 类型，结构兼容；这里故意原样透传。
+  const { resolveActiveCoworkError } = await import('../renderer/components/cowork/coworkActiveError');
+  insertSession('legacy-e2e', 'main', 'A', 1);
+  store.addMessage('legacy-e2e', { type: 'user', content: '做说唱歌曲' });
+  store.addMessage('legacy-e2e', {
+    type: 'assistant',
+    content: '用户要做说唱歌曲，先读技能',
+    metadata: { isThinking: true, isFinal: true },
+  });
+  store.addMessage('legacy-e2e', { type: 'tool_use', content: 'Using tool: read' });
+  addLegacyGrayNotice('legacy-e2e');
+
+  // 升级前：就是用户截图里的样子 —— 只有一行灰字，没有任何 warning。
+  const before = store.getSessionMessages('legacy-e2e') as unknown as Parameters<typeof resolveActiveCoworkError>[0];
+  expect(resolveActiveCoworkError(before)).toBeNull();
+
+  expect(store.markInterruptedTurns()).toEqual(['legacy-e2e']);
+
+  const after = store.getSessionMessages('legacy-e2e') as unknown as Parameters<typeof resolveActiveCoworkError>[0];
+  const active = resolveActiveCoworkError(after);
+  expect(active).not.toBeNull();
+  expect(active?.retryPrompt).toContain('做说唱歌曲');
+  // 旧灰字那一行被 warning 接管，不再在对话流里重复显示。
+  expect(active?.suppressedMessageIds).toEqual([after[after.length - 1].id]);
+  expect(active?.title).not.toContain('[任务被中断]');
 });
 
 test('markInterruptedTurns 只看最后一轮：上一轮被打断、用户后来又发了新消息的不补', () => {
