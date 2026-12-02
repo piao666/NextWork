@@ -18,7 +18,7 @@ official: true
 
 | Style ID | Name | Characteristics | Word Count | Use Cases |
 |----------|------|-----------------|------------|-----------|
-| `deep-analysis` | 深度分析 | Rigorous structure, data-backed | 2000-4000 words | Trend analysis, in-depth reporting |
+| `deep-analysis` | 深度分析 | Rigorous structure, data-backed, **every fact cited to its source** | 2000-4000 words | Trend analysis, in-depth reporting |
 | `practical-guide` | 实用指南 | Clear steps, highly actionable | 1500-3000 words | Tool tutorials, how-to guides |
 | `story-driven` | 故事驱动 | Conversational, emotional resonance | 1500-2500 words | Personal stories, case reviews |
 | `opinion` | 观点评论 | Sharp opening, pros/cons argumentation | 1000-2000 words | Hot takes, controversial topics |
@@ -67,6 +67,12 @@ Organize material list:
 - Reference cases/stories
 - Facts that need verification
 
+**Source-citation rule (mandatory for `deep-analysis`):**
+Every item in the material list must record **where it came from**: the publisher/author, the title, and the URL (take them from the search results or fetched pages). The search results already carry these — keep them when summarizing. A source summarized away as "某团队" / "某文章" / "安全审计" cannot be found or checked by the reader, which makes the data unusable in the article.
+
+- ❌ `| 某电商团队 | Cursor 重构登录模块，代码量减少 60% |`
+- ✅ `| 《标题》· 发布方 · https://example.com/article/123 | 某电商团队用 Cursor 重构登录模块，代码量减少 60%（原文明示数据） |`
+
 ### Step 4: Generate Outline
 
 Generate an outline based on the selected style using the corresponding structure template.
@@ -80,7 +86,16 @@ Generate an outline based on the selected style using the corresponding structur
 ## 分析维度2 (400-600字) — 对比/反面论证
 ## 分析维度3 (400-600字) — 深层原因 + 影响预测
 ## 总结与展望 (200-300字) — 核心观点 + CTA
+## 参考资料 (必填) — 文中每条数据、案例、引用的出处
 ```
+
+**deep-analysis citation rules:**
+A deep-analysis article is read as fact-based reporting. Without a citation on each claim, the reader has no way to tell verified data from estimates, so every claim below carries its source.
+
+1. Every data point, case, or quotation in the body carries an inline citation: `（来源：《标题》· 发布方 · 链接）`, or a numbered marker `[1]` resolved under `## 参考资料`.
+2. `## 参考资料` is mandatory. Each entry lists publisher/author, title, URL, and publication date if known.
+3. Material with no traceable origin must not be presented as fact. Either drop it or mark it `[数据待确认]`.
+4. The material list and outline shown to the user follow the same rule — not only the final article. Users approve the outline, so they need to see the sources before approval, not after the article is written.
 
 #### practical-guide Template
 
@@ -160,6 +175,7 @@ After approval, write content paragraph by paragraph following the outline.
 - If specific data is needed but uncertain, mark `[数据待确认]` and confirm with user
 - Use search tools to verify key facts
 - Can tell fictional stories using "我见过..." or "一个朋友...", but don't fabricate data
+- For `deep-analysis`: every data point, case, or quote in the body carries a source citation (see "deep-analysis citation rules" in Step 4)
 
 ### Step 7: Formatting Optimization
 
@@ -206,6 +222,7 @@ Content...
 ✅ Formatting — Easy to read (short paragraphs, bold, subheadings)
 ✅ Word Count — Within style-specified range
 ✅ CTA — Ending has action prompt
+✅ Sources (deep-analysis) — Every data point/case is cited inline; `## 参考资料` lists each source with URL
 ```
 
 ## Title Optimization Process
