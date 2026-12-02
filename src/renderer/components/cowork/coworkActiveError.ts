@@ -450,8 +450,8 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 不存在「轮次还活着却挂 warning」的形态，最新时上抬 warning 是准确的。
    *
    * 注意分工（别顺手挪别的 key）：
-   *   - EngineNotReady / GatewayDraining / ServiceRestart 等仍留在集合里 —— 那些
-   *     是「引擎没起来 / 正在重启」的基础设施事件；
+   *   - EngineNotReady / GatewayDraining 等仍留在集合里 —— 那些是「引擎没起来 /
+   *     正在重启」的基础设施事件；
    *   - GatewayConnectTimeout 刻意不进集合（2026-11-17 拍板「失败显示 warning
    *     组件」，见 coworkErrorClassify.ts 枚举上的说明）。
    */
@@ -459,8 +459,15 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   CoworkErrorI18nKey.GatewayDraining,
   /** 引擎内存不足并已自动重启 —— 基础设施事件。 */
   CoworkErrorI18nKey.GatewayHeapOutOfMemory,
-  /** 引擎服务正在重启。 */
-  CoworkErrorI18nKey.ServiceRestart,
+  /**
+   * ⚠️ **不在这个集合里**：ServiceRestart「AI 引擎正在重启，请稍后重试」。2026-12-02
+   * 测试反馈（诊断包 619819c9「结合视频写朋友圈文案」）：主进程因配置下发失败硬重启
+   * 网关，在飞的轮被 `settleActiveTurnsForGatewayStop` 逐条 reject，落的就是这条。
+   * 用户原话「引擎启动报错，为啥没显示 warning 组件」。它此前被当成「引擎正在重启」
+   * 的基础设施事件留在集合里，但它和 RuntimeReloaded / CronRunInterruptedByRestart /
+   * GatewayDisconnected 是同一回事：**这一轮已经被判死了**，引擎起来后不会替用户续跑。
+   * 移出后与那三条同口径：最新 → 上抬 warning，历史 → 消息流卡片。
+   */
   /** 会话启动失败（引擎侧 session start 报错）。 */
   CoworkErrorI18nKey.SessionStartFailed,
   /** 会话续发失败（引擎侧 continue 报错，基础设施层）。 */

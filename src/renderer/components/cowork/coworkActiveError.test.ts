@@ -330,10 +330,10 @@ test('系统级报错之后用户又发了消息，同样不弹 warning', () => 
 // 真正「引擎没起来」的系统级事件不受 GatewayDisconnected 移出的影响。
 // ⚠️ GatewayConnectTimeout 不在此列：它 2026-11-17 起刻意不进系统级集合
 //（用户拍板「失败显示 warning 组件」），理由见 coworkErrorClassify.ts 枚举上的说明。
-test('GatewayDraining / ServiceRestart 等系统级 key 仍不上抬 warning', () => {
+// ⚠️ ServiceRestart 也不在此列：2026-12-02 起移出，见下方专门用例。
+test('GatewayDraining 等系统级 key 仍不上抬 warning', () => {
   for (const key of [
     CoworkErrorI18nKey.GatewayDraining,
-    CoworkErrorI18nKey.ServiceRestart,
     CoworkErrorI18nKey.GatewayHeapOutOfMemory,
   ]) {
     const copy = i18nService.t(key);
@@ -347,6 +347,40 @@ test('GatewayDraining / ServiceRestart 等系统级 key 仍不上抬 warning', (
       }),
     ]), key).toBeNull();
   }
+});
+
+// 2026-12-02 测试反馈（诊断包 619819c9「结合视频写朋友圈文案」）：主进程因配置
+// 下发失败硬重启网关，在飞轮被逐条 reject，落「AI 引擎正在重启，请稍后重试。」。
+// 用户原话「引擎启动报错，为啥没显示 warning 组件」——这一轮已经被判死，引擎起来
+// 后不会替用户续跑，它是当前执行的报错，不是「引擎没起来」的系统事件。
+test('ServiceRestart（引擎重启打断了这一轮）是最新报错时上抬 warning', () => {
+  const copy = i18nService.t(CoworkErrorI18nKey.ServiceRestart);
+  const active = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '结合视频写个朋友圈文案' }),
+    message({
+      id: 'e-service-restart',
+      type: 'system',
+      content: copy,
+      metadata: { isError: true, error: copy, errorKey: CoworkErrorI18nKey.ServiceRestart },
+    }),
+  ]);
+  expect(active).not.toBeNull();
+  expect(active?.messageId).toBe('e-service-restart');
+});
+
+// 历史的 ServiceRestart（之后用户又发了消息）仍不上抬：与 RuntimeReloaded 同口径。
+test('ServiceRestart 之后用户又发了消息，不再上抬 warning', () => {
+  const copy = i18nService.t(CoworkErrorI18nKey.ServiceRestart);
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '结合视频写个朋友圈文案' }),
+    message({
+      id: 'e-service-restart',
+      type: 'system',
+      content: copy,
+      metadata: { isError: true, error: copy, errorKey: CoworkErrorI18nKey.ServiceRestart },
+    }),
+    message({ id: 'u2', type: 'user', content: '继续' }),
+  ])).toBeNull();
 });
 
 // 2026-11-11 报障（历史错重放）：errorKey 落库（2026-10-12）**之前**的旧消息只有
