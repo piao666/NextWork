@@ -87,6 +87,14 @@ import {
 } from "./skill-workshop-tool-schema.js";
 
 const SKILL_WORKSHOP_MUTATION_ACTIONS = new Set(["create", "patch", "update", "revise"]);
+/**
+ * 【2026-12-02】改写技能终态的动作 —— 采纳 / 不采纳 / 隔离。
+ * `propose` 模式下这三个动作只属于用户（工坊界面），模型不能自己调，见 execute 里的硬闸。
+ */
+const OPERATOR_ONLY_LIFECYCLE_ACTIONS = new Set(["apply", "reject", "quarantine"]);
+function isOperatorOnlyLifecycleAction(action: string): boolean {
+  return OPERATOR_ONLY_LIFECYCLE_ACTIONS.has(action);
+}
 function requireProposalContent(content: string | undefined): string {
   if (content === undefined) {
     throw new ToolInputError("proposal_content required");
@@ -227,6 +235,9 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       options.denyCreate === true,
       // 只在「提案模式且不是集合校对」时收窄 —— 与 execute 里那道白名单的生效条件一致。
       options.proposalOnly === true && !options.collectionReconcile ? proposalOnlyActions : undefined,
+      // 【2026-12-02】propose 模式下把 apply/reject/quarantine 从动作说明里降级为「仅用户可用」。
+      // 条件与 execute 里那道硬闸完全一致（propose 且非提案模式）。
+      workshopConfig.autonomous.mode === "propose" && options.proposalOnly !== true,
     ),
     execute: async (_toolCallId, args) => {
       const rawParams = asToolParamsRecord(args);
@@ -254,6 +265,24 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       if (options.denyCreate === true && action === "create") {
         throw new ToolInputError(
           "this Skill Workshop session can only update existing skills; creating a new skill is not allowed",
+        );
+      }
+
+      // 【2026-12-02】propose 模式 = 「只出提案，采纳/不采纳由用户在界面上手动确认」。
+      // apply / reject / quarantine 是改写技能终态的动作，模型不能自己做。
+      // 现场：Mac dev，propose 模式，对话里模型给 poetry-generator 建完提案 44 秒后
+      // 自己调了 apply（事件表 actor=agent，14:58:19 created → 14:59:03 applied），
+      // 用户没点过采纳，提案却从「待处理」消失、变成「已采纳」。
+      // 这里是硬闸，不靠工具描述里的一句话约束（描述只是引导，模型可以不遵守）。
+      // ⚠️ 作用范围 = 不是提案模式的普通对话工具。内部审阅 run（proposalOnly）另有
+      //    自己的白名单，本来就到不了这里；auto 模式的自动采纳是既定行为，不动。
+      if (
+        isOperatorOnlyLifecycleAction(action) &&
+        workshopConfig.autonomous.mode === "propose" &&
+        options.proposalOnly !== true
+      ) {
+        throw new ToolInputError(
+          `this Skill Workshop session cannot ${action} a proposal: autonomous mode propose keeps proposals pending until the user decides in Skill Workshop`,
         );
       }
 

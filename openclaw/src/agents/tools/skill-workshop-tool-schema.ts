@@ -111,6 +111,13 @@ export function buildSkillWorkshopToolSchema(
    *    这些枚举会进工具 schema，顺序稳定才好比对、好回归。
    */
   allowedActions?: readonly SkillWorkshopAction[],
+  /**
+   * 【2026-12-02】`propose` 模式：采纳 / 不采纳 / 隔离只属于用户（工坊界面）。
+   * 传 true 时，`action` 字段的说明里不再把 apply/reject/quarantine 当作可用动作介绍，
+   * 改为明确告诉模型不要调用；运行时另有硬闸（见 skill-workshop-tool.ts 的 execute）。
+   * 枚举本身不动 —— 它被大量测试与上游代码共用，硬闸已经兜住。
+   */
+  operatorOnlyLifecycle = false,
 ) {
   const actions = denyCreate
     ? SKILL_WORKSHOP_ACTIONS.filter((action) => action !== "create")
@@ -142,7 +149,9 @@ export function buildSkillWorkshopToolSchema(
                 // 描述里也不能再留 "create = new skill" —— 模型看得见的每个字都是引导。
                 allowedActions
                   ? proposalDescription
-                  : `${denyCreate ? "" : "create = new skill; "}read = existing live skill when complete content fits; prepare_patch = authorize one exact non-empty span and return bounded context, with only one prepared span active per skill; patch = targeted find-and-replace after read or prepare_patch; update = full-body rewrite; history = show up to 20 recent collection review outcomes and drop reasons; restore_collection = restore the collection backup retained by the last cleanup; revise = existing pending proposal; list/inspect discover pending proposals (not filesystem search); evaluate runs plugin evaluators for the exact draft; apply/reject/quarantine are explicit lifecycle actions; complete = finish an internal review when available.`,
+                  : operatorOnlyLifecycle
+                    ? `${denyCreate ? "" : "create = new skill; "}read = existing live skill when complete content fits; prepare_patch = authorize one exact non-empty span and return bounded context, with only one prepared span active per skill; patch = targeted find-and-replace after read or prepare_patch; update = full-body rewrite; history = show up to 20 recent collection review outcomes and drop reasons; restore_collection = restore the collection backup retained by the last cleanup; revise = existing pending proposal; list/inspect discover pending proposals (not filesystem search); evaluate runs plugin evaluators for the exact draft; apply/reject/quarantine are reserved for the user in Skill Workshop — never call them, leave proposals pending; complete = finish an internal review when available.`
+                    : `${denyCreate ? "" : "create = new skill; "}read = existing live skill when complete content fits; prepare_patch = authorize one exact non-empty span and return bounded context, with only one prepared span active per skill; patch = targeted find-and-replace after read or prepare_patch; update = full-body rewrite; history = show up to 20 recent collection review outcomes and drop reasons; restore_collection = restore the collection backup retained by the last cleanup; revise = existing pending proposal; list/inspect discover pending proposals (not filesystem search); evaluate runs plugin evaluators for the exact draft; apply/reject/quarantine are explicit lifecycle actions; complete = finish an internal review when available.`,
         },
       ),
       proposal_id: Type.Optional(
