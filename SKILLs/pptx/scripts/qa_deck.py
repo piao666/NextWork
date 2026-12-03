@@ -40,6 +40,11 @@
     G11 数值一致性：备注 / 正文里的「X.X%」与同页图表缓存的百分比值接近但不相等
         （差 0.01~0.5，疑似舍入错误而非不同指标）→ error。完全相等、正确舍入、
         或差 >0.5（不同指标）不报；无法建立同页对应关系不报（宁漏勿误报）。
+    G12 真值复算：给了 --truth 真值表时，按分子/分母用 Decimal 独立算出应展示值，
+        再与产物正文/备注比对。**G11 只查「三方是否自洽」，查不出「错值先入
+        真值源」**（A4 r2：14.2 在冻结那步就错了，图表/备注/正文全由它派生，
+        三方自洽 → G11 全绿）。正确值缺失且页面上存在错误舍入版 → error；
+        真值表自身 value 与复算不符 → error；指标未出现 → warning。
     C1  图表缓存值：chart 的 c:numCache / c:strCache 与内嵌 workbook 一致性
         （内嵌表不可解析时降级为「缓存结构自检」：ptCount 与 <c:pt> 条数、
          idx 是否连续、数值是否可解析）
@@ -829,6 +834,11 @@ def check_chart_label_consistency(deck: G.Pptx) -> list:
     只在 deck 里有 ≥2 张图时比较。比较单位是「同一挂载点下的 txPr 签名」：
     c:catAx 的轴标签、c:valAx 的轴标签、c:dLbls 的数据标签各自成组——同一张
     图里这三者本来就可以不同，跨图同一挂载点才应该相同。
+
+    **按集合比，不按列表顺序比**：一张图里 dLbls 出现几次取决于有多少系列设了
+    标签（chart8 有 3 个、chart1 有 2 个），列表长度不同不代表样式不一致。
+    原实现直接 `a == b` 比较列表，dLbls 全部是同一个签名时也会因为条数不同
+    报「标签样式不一致」（A4 r2 实测：两侧打印出来完全相同却判 FAIL）。
     """
     issues = []
     parts = deck.chart_parts()
@@ -874,17 +884,23 @@ def check_chart_label_consistency(deck: G.Pptx) -> list:
         for slot in slots:
             a = ref.get(slot)
             b = cur.get(slot)
-            if not a or not b or a == b:
+            if not a or not b:
+                continue
+            # 同一挂载点下的样式集合（去重）相同即一致——条数差异是系列数量不同，
+            # 不是样式漂移。空集合也跳过，避免「都没设标签」被判不一致。
+            if set(a) == set(b):
                 continue
             issues.append(Issue(
                 code="G9", level="warning", title="图表标签跨图不一致",
                 shape=part,
                 detail=(f"{part} 的 {slot} 标签样式与 {ref_part} 不同："
-                        f"{a[:2]} vs {b[:2]}"
+                        f"{sorted(set(a))[:2]} vs {sorted(set(b))[:2]}"
                         "（元素顺序为 latin/ea/sz/color）。"),
                 fix="同一本 deck 的同类图表标签统一颜色、字体、字号；"
                     "确实需要的差异（第二坐标轴、高亮系列）请在该图单独说明。",
-                metrics={"slot": slot, "ref": ref_part},
+                metrics={"slot": slot, "ref": ref_part,
+                         "ref_styles": [list(x) for x in sorted(set(a))],
+                         "cur_styles": [list(x) for x in sorted(set(b))]},
             ))
     return issues
 
@@ -1230,6 +1246,70 @@ def check_degenerate_boxes(deck: G.Pptx, geoms) -> list:
 _PCT_LITERAL_RE = re.compile(r"(?<![\d.])(\d+\.\d{1,2})\s*%")
 _PCT_SEMANTIC_RE = re.compile(r"率|占比|份额|百分比|比例|percent|%", re.I)
 _INT_PCT_RE = re.compile(r"(?<![\d.])\d+\s*%")
+# 备注里自带的「分子/分母」算式：260/1,200 或 25,985,334 ÷ 249,883,333
+_FRACTION_RE = re.compile(r"([\d][\d,]{0,15})\s*[/÷]\s*([\d][\d,]{0,15})")
+
+
+def _self_evident_literal(txt: str, pos: int, lit: float, dec: int) -> bool:
+    """字面量前文是否自带分子/分母，且独立复算恰好等于该字面量。
+
+    G11 的原判据是「字面量与同页图表缓存值接近但不相等 → 疑似舍入错误」。
+    这在**同页有多个指标**时会误报：NW E1 P4 的备注写「凯迪仕 260/1,200 = 21.7%」
+    是**样本持有占比**，而该页图表是**销量份额** 21.2%——两个不同指标，数值碰巧
+    接近（差 0.5pp），原判据报「疑似舍入错误」，实际字面量算得完全正确。
+
+    判据：字面量前 60 字符内如有 `分子/分母`，就独立复算；复算值按该字面量的
+    小数位舍入后与字面量相等 → 字面量自身自洽，属「不同指标」而非「舍入错误」，
+    豁免。复算对不上（说明分子分母抄错或算法不同）→ 不豁免，照常报。
+    """
+    return _recompute_from_context(txt, pos, dec) is not None and \
+        abs(_recompute_from_context(txt, pos, dec) - lit) < 1e-9
+
+
+def _recompute_from_context(txt: str, pos: int, dec: int):
+    """取字面量前文最近的「分子/分母」，独立复算成 percent，返回 float 或 None。"""
+    from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+    window = txt[max(0, pos - 60):pos]
+    matches = list(_FRACTION_RE.finditer(window))
+    if not matches:
+        return None
+    num_s, den_s = matches[-1].group(1), matches[-1].group(2)
+    vals = [v for v in _recompute_all(num_s, den_s)
+            if abs(v - round(v, dec)) < 1e-9]
+    return vals[-1] if vals else None
+
+
+def _recompute_all(num_s: str, den_s: str) -> list:
+    """分子/分母 → 0-100 展示值（1 位与 2 位两种精度都出），Decimal HALF_UP。
+
+    只收 0-100 的百分比语义结果；n/d 明显不是百分比（如 5/2=2.5 也可能是倍数）
+    时保留——调用方按「值相等」匹配，多收几个候选只会更宽松地豁免，
+    但每个候选都必须是**正确舍入**的值，不能用银行家舍入算出伪合法值。
+    """
+    from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+    try:
+        n = Decimal(num_s.replace(",", ""))
+        d = Decimal(den_s.replace(",", ""))
+        if d == 0:
+            return []
+    except (InvalidOperation, ValueError):
+        return []
+    out = []
+    for places in (1, 2):
+        q = Decimal(1).scaleb(-places)
+        for raw in (n * Decimal(100) / d, n / d):
+            v = float(raw.quantize(q, rounding=ROUND_HALF_UP))
+            if 0 <= abs(v) <= 1000:
+                out.append(v)
+    return out
+
+
+# 变动率前缀：+21.7% / −15.5% / ±3% / →11.4% / ↑5%
+# 这些是「增量 / 变化率」，与同页图表里的「存量占比」不是同一指标，
+# 数值接近纯属巧合（WB E1 P9：3 月环比 +21.7% vs 收入份额 21.2%）。
+_DELTA_PREFIX_RE = re.compile(r"[+\-−–—±→↑↓]\s*$")
 
 
 def _slide_related_parts(deck: G.Pptx, part: str, rel_type: str) -> list:
@@ -1328,6 +1408,7 @@ def check_numeric_consistency(deck: G.Pptx, geoms) -> tuple:
     issues = []
     covered = []
     checked_literals = 0
+    excused = 0
     for part, geom in zip(deck.slide_parts, geoms):
         chart_parts = _slide_related_parts(deck, part, "chart")
         if not chart_parts:
@@ -1344,6 +1425,20 @@ def check_numeric_consistency(deck: G.Pptx, geoms) -> tuple:
         if not pool:
             continue    # 同页没有百分比语义的图表值 → 无法建立对应，不报
         covered.append(geom.index)
+        # 本页所有「分子/分母」算式复算出来的值：它们是页面上真实存在的另一族指标
+        # （典型是「样本持有占比」而图表画的是「销量份额」）。同一族里的其它成员
+        # 经常离分母很远（「鹿客 16.7%→11.4%、云米 11.7%」），单看邻近判不出来，
+        # 但值本身在这份集合里 → 属于同一族，豁免。
+        #
+        # 关键：必须用 Decimal + ROUND_HALF_UP，不能用 Python 的 round()。
+        # 后者是银行家舍入，round(14.25, 1) == 14.2 —— 恰好把 171/1200 这个
+        # 真缺陷（正确值 14.3）算成 14.2 并"证明"它合法，等于亲手放走要抓的 bug。
+        _excused_members = set()
+        for txt_ in (body_txt, notes_txt):
+            for fm in _FRACTION_RE.finditer(txt_):
+                for value in _recompute_all(fm.group(1), fm.group(2)):
+                    _excused_members.add(value)
+
         seen = set()    # (来源, 字面量, 池值) 去重
         for source, txt in (("正文", body_txt), ("备注", notes_txt)):
             if not txt.strip():
@@ -1360,6 +1455,20 @@ def check_numeric_consistency(deck: G.Pptx, geoms) -> tuple:
                               key=lambda v: abs(lit - v))
                 if not near:
                     continue    # 差 >0.5 视为不同指标；<0.01 视为浮点噪声
+                # 字面量自带分子/分母且复算自洽 → 是另一个指标，不是舍入错误
+                if _self_evident_literal(txt, m.start(), lit, dec):
+                    excused += 1
+                    continue
+                # 带正负号的百分比是变动率/环比，与存量占比不同指标
+                if _DELTA_PREFIX_RE.search(txt[max(0, m.start() - 3):m.start()]):
+                    excused += 1
+                    continue
+                # 同页已有「分子/分母复算自洽」的成员值 → 这是同一组指标的另一个
+                # 成员（如「鹿客 16.7%→11.4%、云米 11.7%」里的 11.7% 离分母很远），
+                # 整组豁免。只在真的存在自洽成员时才放宽，避免整体丧失判据。
+                if lit in _excused_members:
+                    excused += 1
+                    continue
                 v = near[0]     # 每个字面量只报最近的一个候选，避免同池近值刷屏
                 diff = abs(lit - v)
                 key = (source, m.group(1))
@@ -1384,8 +1493,183 @@ def check_numeric_consistency(deck: G.Pptx, geoms) -> tuple:
                 ))
     note = (f"G11 覆盖 {len(covered)}/{len(deck.slide_parts)} 页"
             f"（有百分比语义图表缓存的页：{covered or '无'}），"
-            f"共核对 {checked_literals} 个百分比字面量；"
+            f"共核对 {checked_literals} 个百分比字面量"
+            f"（其中 {excused} 个自带分子/分母且复算自洽，判为不同指标已豁免）；"
             "其余页无同页图表对应关系，按宁漏勿误报原则跳过。")
+    return issues, note
+
+
+# ===========================================================================
+# G12 真值复算（页面数值 vs 独立真值声明）
+#
+# 为什么 G11 不够（A4 r2 复发，P-7）：G11 只查「备注/正文 ↔ 同页图表」三者是否
+# 自洽。若错值在**冻结那一步**就产生（float 先除再 round：171/1200*100 得
+# 14.249999999999998 → round 成 14.2），错值就进了唯一真值源；随后图表、备注、
+# 正文三处都由这个错值派生 → 三方完全自洽 → G11 报不出来 → 全 63 项自审也过。
+#
+# 要抓这一类，必须有**产物之外**的第二条计算路径。判据：
+#   真值声明（真值表 JSON）里每条指标带 numerator / denominator / rounding /
+#   单位；本脚本用 Decimal 链独立算出 display，再去产物里找这个值。
+#   完全找不到 → error（漏报，产物根本没写出该指标）
+#   找到的是「错误舍入版」（如 14.2 而非 14.3）→ error（真值错，A4 复发形态）
+#   只找到不同指标的量级 → 不报（宁漏勿误报）
+#
+# 真值表格式（最小）：
+#   {"metrics": {"<key>": {"value": 14.3, "unit": "%",
+#                          "numerator": 171, "denominator": 1200}}}
+# value 可省略——省略时由 numerator/denominator + unit 现算，这时它才是
+# 真正独立的复算（value 存在则仅作交叉校验，不一致会单独报 error）。
+# ===========================================================================
+_TRUTH_ROUNDING = ("ROUND_HALF_UP", "HALF_UP", "half_up", None, "half-up")
+
+
+def _truth_expected(metric: dict) -> tuple:
+    """按 unit 独立算出 (期望展示值, 小数位)。返回 (None, None) 表示算不出。
+
+    只支持「分子/分母 + 百分比或比率」这一族——它是评测里真出过事故的形态；
+    聚合类（sum/mean）分子分母语义不同，宁可跳过也不猜。
+    """
+    from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+    unit = (metric.get("unit") or "").strip()
+    num = metric.get("numerator")
+    den = metric.get("denominator")
+    rounding = metric.get("rounding", "ROUND_HALF_UP")
+    if rounding not in _TRUTH_ROUNDING:
+        return None, None
+    if not isinstance(num, (int, float)) or not isinstance(den, (int, float)) or not den:
+        return None, None
+    try:
+        n, d = Decimal(str(num)), Decimal(str(den))
+        if unit in ("%", "％", "percent"):
+            raw = n * Decimal(100) / d
+            places = 1
+        elif unit in ("x", "倍", "ratio"):
+            raw = n / d
+            places = 1
+        else:
+            return None, None
+        q = Decimal(1).scaleb(-places)
+        return float(raw.quantize(q, rounding=ROUND_HALF_UP)), places
+    except (InvalidOperation, ZeroDivisionError):
+        return None, None
+
+
+def _wrong_rounding_variants(expected: float, places: int) -> list:
+    """同一真值的「错误舍入版」——float 路径最常掉的那一档。
+
+    171/1200*100 的 float 值是 14.249999999999998，正确 HALF_UP 得 14.3，
+    float round 得 14.2。两个方向的偏差都要能认出来。
+    """
+    step = 10 ** (-places)
+    out = []
+    for delta in (-step, step):
+        v = round(expected + delta, places)
+        if abs(v - expected) > 1e-9:
+            out.append(round(v, places))
+    return out
+
+
+_DECIMAL_LITERAL_RE = re.compile(r"(?<![\d.])(\d+\.\d{1,3})\s*(%|％)?")
+
+
+def check_truth_recompute(deck: G.Pptx, truth: dict) -> tuple:
+    """G12：产物里的展示值 vs 独立复算真值。返回 (issues, coverage_note)。"""
+    issues = []
+    metrics = (truth or {}).get("metrics") or {}
+    if not isinstance(metrics, dict) or not metrics:
+        return issues, "G12 未提供真值声明，跳过（无法发现「错值先入真值源」类问题）。"
+
+    # 产物全文（正文 + 备注），按页切片后拼一起，用于「在不在」与「错版在不在」
+    page_texts = []
+    for part in deck.slide_parts:
+        try:
+            root = etree.fromstring(deck.z.read(part))
+        except (etree.XMLSyntaxError, KeyError):
+            continue
+        body = "\n".join(t.text or "" for t in root.iter(f"{{{A}}}t"))
+        notes = _notes_text(deck, _slide_related_parts(deck, part, "notesSlide"))
+        page_texts.append(body + "\n" + notes)
+    if not page_texts:
+        return issues, "G12 读不到页面文本。"
+
+    checked = 0
+    skipped = []
+    absent = []
+    for key, metric in metrics.items():
+        expected, places = _truth_expected(metric)
+        declared = metric.get("value")
+        # 声明值与独立复算不一致 → 真值表自身有问题，先报这个（否则后续判据全不可信）
+        if expected is not None and isinstance(declared, (int, float)):
+            if abs(float(declared) - expected) > 1e-9:
+                issues.append(Issue(
+                    code="G12", level="error", title="真值表自相矛盾",
+                    shape=f"metrics[{key}]",
+                    detail=(f"真值表声明 value={declared}，但按 numerator/denominator "
+                            f"独立复算是 {expected}。二者必须一致——"
+                            "不一致说明真值表本身就是错值的来源。"),
+                    fix=("删掉真值表里手写的 value，让工具按 numerator/denominator "
+                         "现算；或核对分子分母是否抄错。"),
+                    metrics={"key": key, "declared": declared, "recomputed": expected},
+                ))
+                continue
+        if expected is None:
+            skipped.append(key)
+            continue
+
+        checked += 1
+        unit = (metric.get("unit") or "").strip()
+        is_pct = unit in ("%", "％", "percent")
+        fmt = f"{expected:.{places}f}" + ("%" if is_pct else "")
+        # 无单位指标（分 / 件 / 元）只按数值匹配，不强求不带后缀
+        ok_exact = any(fmt in t for t in page_texts) if is_pct else any(
+            re.search(rf"(?<![\d.]){re.escape(f'{expected:.{places}f}')}(?![\d])", t)
+            for t in page_texts)
+
+        if ok_exact:
+            continue
+
+        # 没找到正确值 → 看是不是「错误舍入版」在页面上
+        bad_hits = []
+        for wrong in (_wrong_rounding_variants(expected, places) if is_pct else []):
+            wfmt = f"{wrong:.{places}f}%"
+            for idx, t in enumerate(page_texts):
+                if wfmt in t:
+                    pos = t.find(wfmt)
+                    bad_hits.append((idx + 1, wfmt,
+                                     t[max(0, pos - 20):pos + len(wfmt)].replace("\n", " ")))
+        if bad_hits:
+            slide_no, wfmt, ctx = bad_hits[0]
+            issues.append(Issue(
+                code="G12", level="error", title="真值错（错值先入真值源）",
+                slide=slide_no, shape=f"metrics[{key}]「{ctx}」",
+                other=f"独立复算 {fmt}",
+                detail=(f"{key} 的产物值为 {wfmt}，按 numerator/denominator "
+                        f"（{metric.get('numerator')}/{metric.get('denominator')}）"
+                        f"Decimal HALF_UP 复算应为 {fmt}。"
+                        "典型成因：先做 float 除法再 round（171/1200*100 → "
+                        "14.249999999999998 → 14.2）。错值进了真值源后，"
+                        "图表/备注/正文三方自洽，G11 查不出——只有独立复算能抓。"),
+                fix=(f"把 {key} 的冻结值与所有派生展示改成 {fmt}；"
+                     "复算一律用 Decimal(str(分子))*100/Decimal(str(分母)) 后 "
+                     "quantize(ROUND_HALF_UP)，禁止 float 先除再 round。"),
+                metrics={"key": key, "found": wfmt, "expected": fmt,
+                         "numerator": metric.get("numerator"),
+                         "denominator": metric.get("denominator"),
+                         "unit": unit},
+            ))
+            continue
+
+        # 既无正确值也无近似错版 → 该指标没写进产物。
+        # 不报 issue：真值表通常是「可用的全量指标」，产物只展示其中一部分是常态
+        # （A4 r2 的 mom_units_growth / revenue_share_top2_brands 就没用），
+        # 报成 warning 只会把真正的 error 淹掉。只在 summary note 里计数。
+        absent.append((key, fmt))
+
+    note = (f"G12 复算 {checked}/{len(metrics)} 条指标"
+            f"（跳过无法独立复算的：{skipped or '无'}）；"
+            f"未在产物中出现、按「未使用」处理："
+            f"{[k for k, _ in absent] or '无'}。")
     return issues, note
 
 
@@ -1538,12 +1822,22 @@ def run_all(deck_path: Path, args) -> dict:
         g11_issues, g11_note = check_numeric_consistency(deck, geoms)
         issues.extend(g11_issues)
 
+        # G12 真值复算（页面数值 vs 独立真值声明）—— 只有给了真值表才跑
+        g12_note = None
+        truth = getattr(args, "truth", None)
+        if truth:
+            g12_issues, g12_note = check_truth_recompute(deck, truth)
+            issues.extend(g12_issues)
+
         deck_info["slides"] = slides_summary
         # 色板统计（红线核对用：强调色数量、最大单色占比）
         deck_info["palette"] = _palette_stats(deck)
 
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level == "warning"]
+    notes = [g11_note]
+    if g12_note:
+        notes.append(g12_note)
     return {
         "passed": not errors,
         "deck": deck_info,
@@ -1552,7 +1846,7 @@ def run_all(deck_path: Path, args) -> dict:
             "errors": len(errors),
             "warnings": len(warnings),
             "by_code": _count_by_code(issues),
-            "notes": [g11_note],
+            "notes": notes,
         },
         "issues": [asdict(i) for i in issues],
     }
@@ -1686,6 +1980,11 @@ def main(argv=None):
                     help="距页边下限（pt）；0 表示用默认 0.3 英寸")
     ap.add_argument("--chart-tolerance", type=float, default=1e-6,
                     help="图表缓存与源数据的数值容差（默认 1e-6）")
+    ap.add_argument("--truth", metavar="FILE", default=None,
+                    help="独立真值表 JSON（G12）。给了才做「页面数值 vs 独立复算」"
+                         "比对——这是唯一能发现「错值先入真值源」的门禁（G11 只查自洽）。"
+                         "格式：{\"metrics\":{\"<key>\":{\"unit\":\"%%\",\"numerator\":171,"
+                         "\"denominator\":1200}}}；value 可省略，省略时由分子分母现算。")
     args = ap.parse_args(argv)
 
     deck_path = Path(args.deck)
@@ -1700,6 +1999,17 @@ def main(argv=None):
     except zipfile.BadZipFile as e:
         print(f"Error: {deck_path} 不是有效 zip（{e}）", file=sys.stderr)
         return 2
+    if args.truth:
+        tp = Path(args.truth)
+        if not tp.is_file():
+            print(f"Error: 真值表 {tp} 不存在", file=sys.stderr)
+            return 2
+        try:
+            args.truth = json.loads(tp.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            print(f"Error: 真值表 {tp} 不是合法 JSON（{e}）", file=sys.stderr)
+            return 2
+        print(f"真值表：{tp}", file=sys.stderr)
 
     try:
         result = run_all(deck_path, args)

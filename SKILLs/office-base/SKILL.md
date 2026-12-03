@@ -18,6 +18,7 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，d
 | 修 XSD sequence 顺序错误 | `normalize_ooxml.py` |
 | 防止「空包假通过」 | `content_assert.py` |
 | 版式断言 + 交付底线守卫（任何 docx 交付前必跑） | `assert_layout.py` |
+| xlsx 版式门禁（网格线/隔行底纹/冻结/字体/字号，**任何 xlsx 交付前必跑**） | `assert_sheet_layout.py` |
 | 存盘前查 WPS 单元格图片会不会丢 | `xlsx_probe.py` |
 | 算版心尺寸、查 rels 指向 | `geometry.py`（import） |
 
@@ -43,6 +44,10 @@ python validate.py <docx> --original <orig> --author "名字"   # 修订痕迹�
 
 退出码：0 通过 / 1 校验失败 / 2 用法或文件错误。
 
+XSD 全部随包离线加载（含 Dublin Core dc/dcterms/dcmitype/xml.xsd，位于
+`schemas/dublincore/`），校验器禁网络取 schema——**断网环境校验结果不变**。
+若见 `Failed to parse the XML resource 'http://dublincore.org/...'` 说明装的是旧包。
+
 ### normalize_ooxml.py — 子元素顺序归一化
 
 ```bash
@@ -54,6 +59,7 @@ python normalize_ooxml.py <in.docx> <out.docx>
 并把 body 下的 `sectPr` 归位到末尾。输出一行 JSON 统计。
 
 **它不修任何非顺序问题**，schema 类型错误、非法属性值仍需自行修。
+**输入输出必须是不同路径**（同路径会边读边截断成品包，脚本已加守卫直接拒绝，exit 2）。
 
 ### content_assert.py — 内容量断言
 
@@ -135,6 +141,38 @@ python assert_layout.py <file.docx> --signature general-doc --override '{"body":
 **任何 docx 交付前必须跑本脚本**——包括不走 office-routing 的直写脚本兜底路径，
 底线检查是唯一不受签名/通道影响的强制项。
 
+### assert_sheet_layout.py — xlsx 版式门禁（X1–X7）
+
+<!-- nextclaw-mod: 2026-12-02 新增（D7/P2 签名消费补全）。assert_layout.py 只覆盖 docx；
+     xlsx 的版式取值一直只有散文描述、没有代码门禁，D7 实测 X3 网格线 / X5 隔行底纹 /
+     X6 冻结首行三项全缺而无人发现。本脚本把 general-sheet.json 的取值变成可执行断言。 -->
+
+```bash
+python assert_sheet_layout.py <file.xlsx>                              # 默认基线 general-sheet
+python assert_sheet_layout.py <file.xlsx> --signature general-sheet --json
+python assert_sheet_layout.py <file.xlsx> --check-formulas --formula-column 金额
+python assert_sheet_layout.py <file.xlsx> --override '{"table":{"showGridLines":true}}'
+```
+
+| 代号 | 断言 | 失败意味着 |
+|---|---|---|
+| `X1` | 中文字体 = `fonts.body`（微软雅黑） | 用西文字体承载中文，字形回退不可控 |
+| `X2` | 正文字号 = `body.fontSizePt`（11pt） | 与签名基线不符 |
+| `X2b` | 字号 ≥ `body.fontSizeMinPt`（9pt 底线） | 跌破可读底线。**不受 override 影响** |
+| `X3` | `showGridLines == "0"` | 网格线没关，整表灰格 |
+| `X4` / `X4b` | 表头 fill = F2F2F2 / 加粗 | 表头与数据无视觉区分 |
+| `X5` | `zebraFill`（F7F9FC）命中偶数数据行 | 没做隔行底纹（D7 高频漏项） |
+| `X6` | `pane state=frozen` 且 `ySplit≥1` | 没冻结首行，下滚丢列名（D7 高频漏项） |
+| `X7` | 指定列每格有 `<f>`（需 `--check-formulas`） | 派生列写死值，源数据变动不重算 |
+
+- **表头行自动识别**：同一行 ≥2 个非空单元格的最上面一行，兼容「第 1 行大标题、第 3 行表头」。
+- `--override` **仅收 JSON 字符串**（与 `assert_layout.py` 同口径，不认文件路径）。
+- **改既有文件时**以原文件约定为准（`override.existingFileConventionsWin`），
+  不要把用户原有的网格线/冻结强制改掉。用户显式要求某项时用 `--override` 切基准。
+- 退出码：0 全过 / 1 有 FAIL / 2 用法或包结构错误。
+
+**任何新建 xlsx 交付前必须跑本脚本**；渲染目检（压字/截断/变形）与它互补，两者都要做。
+
 ### geometry.py — 几何与只读访问
 
 ```python
@@ -157,6 +195,34 @@ with Docx("a.docx") as d:
 
 若自行调用 `validators/` 或 `helpers/` 子模块，需同样确保 `vendor/` 在
 `sys.path` 中，否则 import defusedxml 会去找系统包。
+
+### Python 解释器：唯一权威是 `preflight.py` 的输出
+
+<!-- nextclaw-mod: 2026-12-02 统一路径发现口径（P3 零碎项）。此前四份 SKILL.md 各写各的：
+     docx 写 %APPDATA%/<产品>/、office-routing 与 pptx 写 %APPDATA%/NextWork/、
+     xlsx 写 %APPDATA%/NextWorkTest/。产品名是构建变体（NextWork / NextWorkTest /
+     开发态各不同），**写死任何一个都只在那一变体上成立**，换变体即失效，
+     而失效表现是「静默降级到缺模块的解释器」（E3 丢筛选的根因形态）。 -->
+
+盘上常有 **2 份以上** Python 运行时，内容不同、可写范围也不同：
+
+| 来源 | 路径写法 | 特点 |
+|---|---|---|
+| 客户端用户级（**优先**） | `%APPDATA%/*/runtimes/python-win/python.exe` | 可写任意用户目录；模块少（多数只有 `lxml` + `python-docx`） |
+| 随包（安装目录） | `<安装目录>/resources/python-win/python.exe` | 模块全（`openpyxl` / `python-pptx` / `Pillow` / `pypdf`）；**只能写仓库内目录**，写到用户工作目录会 `PermissionError` |
+| 环境变量注入 | `$PYTHON` / `$LOBSTERAI_PYTHON_ROOT` | 引擎注入时的权威值 |
+
+**判定规则（不要靠猜，也不要写死产品名）**：
+
+1. **先跑预检**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`。
+   它用 `%APPDATA%/*/runtimes/...` 通配 + 安装盘符扫描发现全部候选，**不需要你猜产品名**。
+2. **看 `recommended_python_for.<模块名>`**：任一解释器带该模块即可用，用它给的
+   `python` 路径调用。**只有所有解释器都缺该模块**才走替代路径（如降级 SheetJS）。
+3. **写路径时用通配**：文档里写 `%APPDATA%/*/runtimes/python-win/python.exe`，
+   不写 `%APPDATA%/NextWork/...` 或 `%APPDATA%/NextWorkTest/...`——产品名随构建变体变化。
+4. 已有 `$PYTHON` 环境变量时直接用它，它才是引擎实际选定的那个。
+
+**绝对不要**：裸 `python`（PATH 上可能是别的版本、缺 `lxml`）；现场 `pip install` / `npm install`。
 
 ## 推荐调用顺序
 
@@ -240,6 +306,45 @@ N/A 声明埋在中段，声称路径与实际来源不符 —— 四条全违�
 （见 office-routing §3.1b：不豁免）。
 
 各格式技能可在本节之上加更严格的专属要求（例如 xlsx 的保 part 门禁），但**不得放宽**这四条。
+
+## 渲染目检工具纪律（跨格式共用）
+
+<!-- nextclaw-mod: 2026-12-02 E1 真实事故：view_image 拒收工作区外路径后，模型先后试
+     file:// / 本机 HTTP / data URI 全部失败，最后决定把 46KB base64 手抄进工具参数——
+     单轮生成 131072 token 撞输出上限（28 分钟），子任务被引擎强制收尾成「未完成」，
+     主会话因此多等 26 分钟。本节把正确路径写死，杜绝绕路。 -->
+
+渲染出的 PNG/JPEG 逐页目检，**只用 `read` 工具直接读图片文件**（多模态模型可直接看图，
+且 read 与 write/exec 同权限域，工作区内产物路径一律可读）：
+
+```
+read {"path": "<产物目录>/preview/page-01.png"}
+```
+
+**禁止的绕路**（每条都有真实事故背书）：
+- ❌ 把图片 base64 抄进 `view_image` 的 data URI 参数 —— 几十 KB 的 base64 会占满单轮
+  输出上限，触发 length 截断，任务被判未完成。**任何情况下不得手抄 base64。**
+- ❌ 为绕过路径限制起本机 HTTP 服务再给 view_image 喂 URL —— SSRF 防护会拦回环地址。
+- ❌ `view_image` 报 "not under an allowed directory" 后反复换姿势重试同一工具 ——
+  该工具的媒体白名单不含工作区产物目录，**换 read，不换姿势**。
+- `view_image` 仅在图片本来就在其白名单目录（如会话媒体目录）内时才可用。
+
+## 并发与 COM 实例纪律（跨格式共用）
+
+<!-- nextclaw-mod: 2026-12-02 E2 真实事故：E1 的 XLSX 子任务与 E2 主任务同时用
+     GetActiveObject('KET.Application') 抓同一个活 WPS 实例，一方崩溃/关簿殃及另一方
+     （0x800706BA RPC 服务器不可用 = 进程级死亡），E2 五次崩溃全走兜底，47 分钟。 -->
+
+- **多任务/多子代理并发期间，COM 一律 `New-Object -ComObject` 新建私有实例**，
+  用完只 `Close()` 自己打开的文稿/工作簿并释放引用；**仍然不得 `Application.Quit()`**
+  （Office COM 是单实例服务器，New-Object 也可能附着到用户活实例——执行层会拒绝
+  创建+Quit 同命令，见各格式技能「硬规则」）。`GetActiveObject` 抓共享活实例仅限
+  「确认全机只有本会话在操作 Office」的单会话场景。
+- 共享实例下任何一方 `Quit`/崩溃都会杀死其他会话的进行中操作；症状是
+  `0x800A01A8 对象丢失`、`0x800706BE RPC 失败`、`0x800706BA RPC 服务器不可用`。
+  见到这三个错误码，先怀疑并发争用，不要反复重试同一实例。
+- 重算/导 PDF 这类短操作优先 zip 级方案或独立实例；编辑器桥接路径超时后
+  按各技能降级阶梯走，不要在同一 COM 实例上无限重试。
 
 ## 目录
 

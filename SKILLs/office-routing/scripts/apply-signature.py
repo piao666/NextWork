@@ -793,6 +793,13 @@ def run_gate(name: str, script: Path, args: list[str]) -> tuple[int, str]:
 
 
 def main() -> int:
+    # nextclaw-mod 2026-12-02: E1 实测 GBK 控制台 print 结果 JSON 时 UnicodeEncodeError，
+    # 工具已写盘成功却被判失败并触发整链重跑。统一 UTF-8 输出。
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(
         description="把 signature 的页面几何 / 标题字体 / 分页 / 首行缩进写进 docx")
     ap.add_argument("input")

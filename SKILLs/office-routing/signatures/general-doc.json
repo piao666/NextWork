@@ -54,12 +54,12 @@
     "fontSizePt": 10.5,
     "fontSizeHalfPt": 21,
     "chineseSizeName": "五号",
-    "lineHeight": 1.0,
+    "lineHeight": 1.5,
     "textIndentPt": 21,
     "align": "justify",
     "spaceBeforePt": 0,
     "spaceAfterPt": 0,
-    "note": "本基线取代旧值「小四 12pt / 1.5 倍行距 / 缩进 24pt」（旧值仍由 contract 沿用）。依据：人工好评样本实测为五号（10.5pt）+ 单倍行距 + 首行缩进 2 字（2 × 10.5pt = 21pt），海总 2026-11 拍板。改动必须三处同步，不得引入第二套基线：①本文件 body/s3 ②tokens/design-tokens.css（--font-size-xiao-si 注释指向、--line-height-normal、--text-indent-2char-wu）③本 note。"
+    "note": "基线：五号（10.5pt）+ 1.5 倍行距 + 首行缩进 2 字（2 × 10.5pt = 21pt）。字号/缩进沿用 2026-11 人工好评样本口径；行距原为单倍 1.0，海总 2026-12-02 复验后拍板改 1.5（单倍视觉太拥挤）。改动必须三处同步，不得引入第二套基线：①本文件 body/s3 ②tokens/design-tokens.css（--font-size-xiao-si 注释指向、--line-height-normal、--text-indent-2char-wu）③本 note。"
   },
   "heading": {
     "h1": {
@@ -118,5 +118,11 @@
     "font": "宋体",
     "fontSizeHalfPt": 21,
     "note": "convert.mjs 的页边距是固定值（上下 1440 / 左右 1797），与本 signature 一致，所以通用文档不需要额外的几何补丁；但换到边距不同的 signature（gongwen / bid）时，HTML 层没有任何通道能改页边距（rules/engine-constraints.md §8：不要试图用 HTML 影响页边距），必须在 S3 转换后跑 python SKILLs/office-routing/scripts/apply-signature.py <in.docx> <out.docx> --signature <id>，由它改写 sectPr 的 pgSz/pgMar 并重跑三道门禁。"
-  }
+  },
+  "checklist": [
+    "人名/负责人/地点/日期/编号/状态是否全部有原文依据（没指派写「待指派」，没说完成写「待启动/待确认」，没提的字段写「原文未注明」或留空）",
+    "日期缺年份时是否保留原文写法并注明（不得自选年份补齐）",
+    "任务要求「可筛选」的清单/跟踪表是否以 xlsx 承载且含 autoFilter/tableParts（解包验证，「用户打开后自己点筛选」不算）",
+    "自查/核对声明是否与产物实际一致（声称无改动前逐条对照原文）"
+  ]
 }

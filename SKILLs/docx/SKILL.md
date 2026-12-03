@@ -7,7 +7,7 @@ license: Complete terms in LICENSE.txt
 
 # DOCX creation, editing, and analysis
 
-> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；`available:false` 的项按下文替代路径走，不现场 pip/npm install。
+> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 
 <!-- nextclaw-mod: 2026-11-27 生成族收口到 L2。实测事故：路由把「起草合同」判给 docx（Selected docx），
      模型照下表「Create → 写 docx npm 脚本」自己写 python-docx 直出，S1/S2 走了但 S3 被整个跳过，
@@ -154,7 +154,7 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 校验一律走 `office-base`（纯 Python + vendored defusedxml，两份运行时实测 PASSED）：
 
 ```bash
-PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
+PY="$PYTHON"   # 或 "%APPDATA%/*/runtimes/python-win/python.exe"
 
 # 1) 子元素序归一化（convert.mjs 已内跑；手改过 docx 必须自己跑）
 "$PY" "$SKILLS_ROOT/office-base/normalize_ooxml.py" in.docx out.docx
@@ -204,6 +204,11 @@ PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
 
 **交付前必须做：渲染自己的产物 → 用看图工具逐页看 → 发现问题 → 修生成器 → 重渲染。**
 不许只看结构校验通过就交付，也不许用「读 XML 里有没有这段字」冒充看图。
+
+> **看图工具用 `read` 直接读 PNG 文件**（工作区产物路径一律可读）。`view_image` 的媒体
+> 白名单不含工作区目录，报 "not under an allowed directory" 时**换 read，不要绕路**；
+> **严禁把图片 base64 手抄进任何工具参数**——会撞单轮输出上限把任务打断（E1 真实事故，
+> 见 office-base「渲染目检工具纪律」）。
 
 渲染路径（三级降级，按顺序探测，如实报告实际走了哪一级）：
 
@@ -313,7 +318,7 @@ PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
 改动无痕，用户无法审阅，属不合格产物。
 
 ```bash
-PY="$PYTHON"   # 或 "%APPDATA%/<产品>/runtimes/python-win/python.exe"
+PY="$PYTHON"   # 客户端注入的权威解释器；未注入时用 "%APPDATA%/*/runtimes/python-win/python.exe"
 
 # 一条命令完成：解包 → 合并碎片 run → 包裹 w:del/w:ins → 重新打包
 "$PY" "$SKILLS_ROOT/docx/scripts/track_replace.py" in.docx out.docx \
@@ -402,6 +407,7 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
 - 改文件内容用 `docx` (npm) 或 `jszip`（本技能自带脚本），不需要 Office 运行。
 - 渲染预览/PDF 用 Edge headless（`msedge` 不在 PATH 里，必须给绝对路径）：`"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --print-to-pdf="out.pdf" "file:///C:/abs/page.html"`。
 - 真需要 COM 时：只对你打开的那个文档调 `Document.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` 探测，已存在实例时只操作自己的文档。
+- **多子代理/多任务并发期间例外**：共享实例会被并行会话同时操作，一方崩溃殃及另一方（E2 真实事故）。并发时改用 `New-Object -ComObject` 新建私有实例，仍只 `Close()` 自己的文档、不写 `Quit()`。见 office-base「并发与 COM 实例纪律」。
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 

@@ -94,6 +94,19 @@ def discover_pythons() -> list[dict]:
     # 安装态：<app>/resources/python-win（SKILLS_ROOT 可能在 app/resources/app/SKILLs 下）
     for up in (SKILLS_ROOT.parent, SKILLS_ROOT.parent.parent):
         add("app-bundled", up / "resources" / "python-win" / "python.exe")
+    # nextclaw-mod 2026-12-02 E1/E3 实测：SKILLs 同步到 %APPDATA%/<app>/SKILLs 后，
+    # 上面两级 parent 都够不到安装目录（D:/Next-test/NextWork/resources/python-win，
+    # 唯一带 openpyxl 的运行时）。用 LOBSTERAI_APP_ROOT / 常见安装盘符兜底发现。
+    for var in ("LOBSTERAI_APP_ROOT", "NEXTWORK_APP_ROOT"):
+        v = os.environ.get(var)
+        if v:
+            add(f"env:{var}", Path(v) / "resources" / "python-win" / "python.exe")
+    for drive in ("C:", "D:", "E:"):
+        for pat in (f"{drive}/Next-test/*/resources/python-win/python.exe",
+                    f"{drive}/NextWork*/resources/python-win/python.exe",
+                    f"{drive}/Program Files/NextWork*/resources/python-win/python.exe"):
+            for hit in sorted(glob.glob(pat)):
+                add("install-dir", Path(hit))
     which = shutil.which("python")
     if which:
         add("PATH", Path(which))
@@ -278,6 +291,16 @@ def main() -> int:
         f_sys = ex.submit(probe_system, args.timeout)
         modules, node_info, system = f_mod.result(), f_node.result(), f_sys.result()
 
+    # nextclaw-mod 2026-12-02 E3 教训：模型只探了 appdata 运行时就断言 openpyxl 不可用，
+    # 降级 SheetJS 导致跟踪表无筛选。这里直接给出「哪个解释器带哪个关键模块」的推荐，
+    # 模块可用性 = 任一解释器可用即可用，调用时选 recommended 里对应解释器。
+    recommended = {}
+    for mod in PY_MODULES:
+        for rt in pythons:
+            entry = modules.get(rt["path"], {}).get(mod)
+            if entry and entry.get("available"):
+                recommended[mod] = {"python": rt["path"], "version": entry.get("version")}
+                break
     result = {
         "preflight_version": 1,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -285,9 +308,11 @@ def main() -> int:
         "skills_root": str(SKILLS_ROOT),
         "python_runtimes": pythons,
         "python_modules": modules,
+        "recommended_python_for": recommended,
         "node": node_info,
         "system": system,
-        "usage": "环境判定以本输出为准；available=false 的项走各 SKILL.md 的替代路径，不要现场 pip/npm install。",
+        "usage": "环境判定以本输出为准；模块可用性看 recommended_python_for（任一解释器带该模块即可用，"
+                 "用对应 python 路径调用）；仅当所有解释器都缺该模块才走替代路径，不要现场 pip/npm install。",
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

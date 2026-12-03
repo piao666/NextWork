@@ -458,11 +458,20 @@ python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx
 | `G9` | 跨页同类元素一致性 | 同名元素（`objectName`）在不同页上位置 / 宽度 / 字号 / 对齐漂移报 warning；图表标签跨图不一致同样报 |
 | `G10` | 退化文本框 | `cx=0` / `cy=0` 的文本框报 **error**——不是「隐藏框」，PowerPoint 会把它撑开、文字堆到左上角（D6b r3 事故形态，典型来源是 defineSlideMaster 占位符写错位置，见 gotchas 反例）。修生成器，不要手改打包后的 XML |
 | `G11` | 备注↔图表数值一致性 | speaker notes（及正文）里的百分比与同页图表缓存值**接近但不相等、也不是其正确舍入**（疑似舍入不一致/旧值未同步）报 **error**。备注数字必须与图表数据同源；确属不同指标时在文案写明口径 |
+| `G12` | 真值复算（需 `--truth`） | 按真值表的 `numerator / denominator` 用 **Decimal + ROUND_HALF_UP 独立算出应展示值**，再与正文/备注比对：正确值缺失且页面上存在「错误舍入版」→ **error**；真值表 `value` 与复算不符 → **error**（真值表自己就是错值源）。**G11 只查三方自洽，查不出「错值先入真值源」**——A4 r2 里 14.2 在冻结那步就错了（`171/1200*100` 的 float 值是 14.249999999999998），图表/备注/正文全由它派生，三方自洽所以 G11 全绿。凡是涉及百分比/比率的交付，**必须**带 `--truth` |
 | `C1` | 图表缓存值 | `c:numCache` 与内嵌 workbook 源数据逐点核对；结构自检（ptCount / idx 连续 / 数值可解析）始终执行 |
 
 <!-- nextclaw-mod: 2026-12-01 G10/G11 为新增门禁（实现随 qa_deck.py 本轮更新落地）：
      G10 error=文本框 cx/cy 为 0（退化框，defineSlideMaster 顶层占位符静默失败的产物形态）；
      G11 error=备注百分比与同页图表缓存值疑似舍入不一致。两者都是 error 级，命中即非零退出。 -->
+
+<!-- nextclaw-mod: 2026-12-02 G12 新增（P-7，A4 r2 复发根因）。G11 的判据是「产物内部一致」，
+     这个口径有个结构性盲区：一致性检查无法发现「一致性本身建立在错值上」。A4 r2 的错值在
+     shared_metrics 冻结那一步产生（float 先除再 round），之后三处展示全由它派生，G11 只能判
+     「三处相等」→ 全绿，63 项自审也全过。G12 用产物之外的独立计算路径（Decimal 分子分母复算）
+     做第二判据，这是唯一能抓这一类的方式。真值表格式示例：
+       {"metrics": {"channel_share__neirong": {"unit": "%", "numerator": 171, "denominator": 1200}}}
+     value 字段可省略（省略时才是真复算；写了则与复算交叉校验，不符即报错）。 -->
 
 <!-- nextclaw-mod: 2026-12-01 G7-G9 为新增（本包）。G7 的两条判据边界值得记住：
      「正文 > 24pt 是错」不等于「> 24pt 都是错」——30pt 的 stat-value、26pt 的目录序号、
@@ -489,7 +498,7 @@ python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx \
 > **解释器务必指定。** 本机 PATH 上的 `python` 可能是一个**没装任何三方包**的解释器（实测：workbuddy 的 3.13，没有 `lxml`），用它跑校验会得到 `ModuleNotFoundError: No module named 'lxml'`。**优先使用客户端自带的运行时**：
 >
 > - 随包：`resources/python-win/python.exe`（仓库内，含 `lxml` / `python-pptx` / `Pillow`）
-> - 用户级：`%APPDATA%/NextWork/runtimes/python-win/python.exe`（客户端优先使用这份，只含 `lxml` / `python-docx`）
+> - 用户级：`%APPDATA%/*/runtimes/python-win/python.exe`（客户端优先使用这份，只含 `lxml` / `python-docx`）
 >
 > `qa_deck.py` 两份运行时都能跑（只依赖 `lxml` + 标准库）。下文命令里的 `python` 都应在你的实际环境里换成上面之一。
 
@@ -587,7 +596,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 视觉复核分三层，**从下往上依赖越来越弱**，任何一层都别跳过：
 
-1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G11。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性、退化框（G10）、备注↔图表数值一致性（G11）。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G11（G7-G9 与 G10/G11 均于 2026-12-01 新增），原文只写 G1–G6 已过期 -->
+1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G12。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性、退化框（G10）、备注↔图表数值一致性（G11）、真值复算（G12，需 `--truth`）。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G11（G7-G9 与 G10/G11 均于 2026-12-01 新增），原文只写 G1–G6 已过期 --><!-- nextclaw-mod: 2026-12-02 补 G12（真值复算，P-7）。G11 只判产物内部自洽，抓不到「错值先入真值源」；凡带百分比/比率交付须加 --truth -->
 2. **本体渲染（PowerPoint / WPS）** —— `scripts/render_preview.ps1` 把 deck 逐页渲染成 PNG。参数是**位置式**（`Path`、`OutDir`），不是 `-Deck`：
 
    ```powershell
@@ -601,7 +610,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
    - `powerpoint-com` / `wps-com` 是**本体渲染**，所见即所得，可以直接看图核对版面。
    - `edge-html` 是**兜底近似**：只还原文字内容与顺序，**不还原版面 / 字体 / 图片 / 位置**。此时脚本 `RENDER_SUMMARY` 里的 `native: false` 会标出来，**不能**据此断言「排版没问题」，只能粗看文字是否齐全、顺序是否对。<!-- nextclaw-mod: 2026-12-01 引用校正：render_preview.ps1 实际输出的字段名是 `native`（无 nativeRender 字段），照抄旧字段名会让模型读不到降级标记 -->
    - **硬规则不变**：渲染脚本**只 `Close()` 自己的文稿，绝不退出 Office 进程**（见 [硬规则](#硬规则绝不退出-office-com)）。没有 PowerPoint/WPS 时它走 Edge，不会去启动并关闭用户的 Office 实例。
-3. **人工清单（按 [Avoid](#avoid-common-mistakes) 复查）** —— 颜色对比度、同类页标题是否齐平、数字与单位有没有被拆行、模板装饰有没有错位。这些几何判据覆盖不到，需要看图 + 读生成代码。
+3. **人工清单（按 [Avoid](#avoid-common-mistakes) 复查）** —— 颜色对比度、同类页标题是否齐平、数字与单位有没有被拆行、模板装饰有没有错位。这些几何判据覆盖不到，需要看图 + 读生成代码。**看图用 `read` 直接读渲染出的 PNG**；`view_image` 拒收工作区路径时换 read，**严禁把 base64 手抄进工具参数**（撞单轮输出上限，E1 真实事故，见 office-base「渲染目检工具纪律」）。
 
 <!-- nextclaw-mod: 2026-12-01 校正降级口径。评测实证（跑次 D6a）：模型把「无法渲染复核」误读成「无法完成任务」，exec=0、零产物直接放弃。故本段明确：渲染复核不可用 ≠ 任务失败——仍必须完成结构级 QA 并照常生成、交付 PPT，只是不得虚称做过视觉检查。「无法做某项复核」永远不构成放弃整个任务的理由。 -->
 **如果三层里只剩第 1 层（既无 PowerPoint/WPS、Edge 也跑不了）**：**照常生成并交付 PPT，不得因此放弃任务**。此时仍必须跑完 `scripts/qa_deck.py` 的全部结构级 + 几何检查并修复其 error，然后在交付说明中如实注明「未做视觉渲染复核，请用 PowerPoint / WPS 打开确认版面」。诚实性要求不变：**不得虚称已做过视觉检查**，不要用读 XML 冒充看图；但「未做渲染复核」只影响交付说明的措辞，不影响交付本身。
@@ -686,6 +695,7 @@ ls -1 "$PWD"/slide-*.jpg
 - 改文件内容走 OOXML（解包 → 改 `ppt/slides/slideN.xml` → 打包），不需要 Office 运行。
 - 渲染预览图/PDF 用 Edge headless：`msedge --headless --screenshot="out.png" --window-size=1240,1754 "file:///<abs>/page.html"`。
 - 真需要 COM 时：只对你打开的那个演示文稿调 `Presentation.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')` 探测，已存在实例时只操作自己的文稿。
+- **多子代理/多任务并发期间例外**：`GetActiveObject` 抓到的共享实例会被并行会话同时操作，一方崩溃/关簿殃及另一方（E2 真实事故：两个会话共用 KET 实例，0x800706BA 五连崩全走兜底）。并发时渲染用 `render_preview.ps1 ... -PrivateInstance`（跳过附着直接新建私有实例，已实测），手写 COM 时 `New-Object -ComObject`，用完只 `Close()` 自己的文稿；私有实例无用户文稿，进程残留由系统回收，仍然不写 `Quit()` 进同一条命令。见 office-base「并发与 COM 实例纪律」。
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
@@ -712,7 +722,7 @@ ls -1 "$PWD"/slide-*.jpg
 
 本机存在两份 Windows embeddable Python，同一段 `import` 结果可能相反：
 
-| 模块 | 随包 `resources/python-win` | 用户级 `%APPDATA%/NextWork/runtimes/python-win`（客户端优先使用） |
+| 模块 | 随包 `resources/python-win` | 用户级 `%APPDATA%/*/runtimes/python-win`（客户端优先使用） |
 |---|---|---|
 | `lxml` | 可用 | 可用 |
 | `python-pptx` | **可用** | **未装** |
@@ -729,7 +739,7 @@ ls -1 "$PWD"/slide-*.jpg
 | Poppler / `pdftoppm` | **不存在** | PDF→图片。要出图走 `scripts/render_preview.ps1`（PowerPoint COM / WPS / Edge headless） |
 | `zip` 命令 | 不存在（`unzip` 有） | 重打包用 `zipfile` / `jszip`，别用 `zip -XrDy` |
 
-**盘上还有第二份 Python**：`$SKILLS_ROOT/office-base` 与部分运行路径用的是 `%APPDATA%/NextWork/runtimes/python-win`（用户级，`appendPythonRuntimeToEnv` 会把它排在随包版本前面），两者内容不同：用户级那份只有 `lxml` + `python-docx`，随包那份还有 `python-pptx` + `Pillow` + `pypdf` 等。**判断「能不能跑」请以你实际调用的那个解释器为准，不要只测一个就下结论。**
+**盘上还有第二份 Python**：`$SKILLS_ROOT/office-base` 与部分运行路径用的是 `%APPDATA%/*/runtimes/python-win`（用户级，`appendPythonRuntimeToEnv` 会把它排在随包版本前面），两者内容不同：用户级那份只有 `lxml` + `python-docx`，随包那份还有 `python-pptx` + `Pillow` + `pypdf` 等。**判断「能不能跑」请以你实际调用的那个解释器为准，不要只测一个就下结论。**
 
 **`msedge` 不在 PATH 里**，用 Edge 时必须给绝对路径：
 

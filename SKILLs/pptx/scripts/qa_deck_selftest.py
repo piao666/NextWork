@@ -198,12 +198,13 @@ def build_deck(path: Path, slides: list):
             z.writestr(name, data)
 
 
-def run_qa(path: Path) -> dict:
+def run_qa(path: Path, extra: list = None) -> dict:
     """以子进程跑 qa_deck（--skip-structure：fixture 无 theme/layout，S1 不适用）。"""
     out_json = path.with_suffix(".qa.json")
-    proc = subprocess.run(
-        [sys.executable, str(_QA), str(path), "--skip-structure", "--json", str(out_json)],
-        capture_output=True, text=True, timeout=120)
+    cmd = [sys.executable, str(_QA), str(path), "--skip-structure", "--json", str(out_json)]
+    if extra:
+        cmd.extend(extra)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if not out_json.is_file():
         raise RuntimeError(f"qa_deck 未产出 JSON（exit={proc.returncode}）：{proc.stdout}\n{proc.stderr}")
     return json.loads(out_json.read_text(encoding="utf-8"))
@@ -376,12 +377,19 @@ def t8_real_regression():
     before = json.loads(before_json.read_text(encoding="utf-8"))
     bk = [_issue_key(i) for i in before["issues"]]
     ak = [_issue_key(i) for i in after["issues"] if i["code"] not in ("G10", "G11")]
-    # G6 豁免是预期差异：after 里允许比 before 少掉装饰命名的 G6
-    removed_g6 = [k for k in bk if k not in ak]
+    # 预期差异（after 允许比 before 少，但不允许**新增**）：
+    #   G6  —— 装饰命名元素（kicker/footer/页码/source/meta）豁免（D6b r4 残留项）
+    #   G9  —— 图表标签「列表比 vs 集合比」假阳性（A4 r2：chart8 有 3 个 dLbls、
+    #          chart1 有 2 个，样式全同却因条数不同被判不一致）
+    _EXPECTED_REMOVED = {"G6", "G9"}
+    removed = [k for k in bk if k not in ak]
     added = [k for k in ak if k not in bk]
-    ok = (not added) and all(k[0] == "G6" and qa_deck._DECOR_NAME_RE.search(k[3] or "") for k in removed_g6)
-    check("T8a 真实件 G1-G9/C1 无回归（G6 装饰豁免除外）", ok,
-          f"before={len(bk)} after(除G10/G11)={len(ak)} 豁免移除={len(removed_g6)} 新增={len(added)}")
+    ok = (not added) and all(
+        k[0] in _EXPECTED_REMOVED
+        and (k[0] != "G6" or qa_deck._DECOR_NAME_RE.search(k[3] or ""))
+        for k in removed)
+    check("T8a 真实件 G1-G9/C1 无回归（G6/G9 假阳性豁免除外）", ok,
+          f"before={len(bk)} after(除G10/G11)={len(ak)} 豁免移除={len(removed)} 新增={len(added)}")
     g10, g11 = codes(after, "G10"), codes(after, "G11")
     print(f"       真实件 G10×{len(g10)} G11×{len(g11)}；"
           f"{after['summary'].get('notes', [''])[0]}")
@@ -407,6 +415,57 @@ def t8_real_regression():
             json.dumps(hit, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def t10_g12_truth_recompute():
+    """G12：错值先入真值源（图表/备注/正文三方自洽）时，只有独立复算能抓。"""
+    truth = _FIXTURES / "t10_truth.json"
+    truth.write_text(json.dumps({"metrics": {
+        # 正确复算 = 14.3（Decimal HALF_UP）；产物里写的是 float 错舍入的 14.2
+        "channel_share__neirong": {"unit": "%", "numerator": 171, "denominator": 1200},
+        # 真值表自己写错 value → 单独报「自相矛盾」
+        "broken_key": {"unit": "%", "numerator": 171, "denominator": 1200, "value": 14.2},
+        # 产物里压根没出现 → 按「未使用」处理，不报 issue
+        "unused_key": {"unit": "%", "numerator": 462, "denominator": 1200},
+    }}, ensure_ascii=False), encoding="utf-8")
+
+    # 三方自洽的错值：图表 14.2 / 备注 14.2% / 正文 14.2% —— G11 不可能报
+    p = _FIXTURES / "t10_g12_selfconsistent_wrong.pptx"
+    build_deck(p, [{"shapes": (
+        _chart_frame(2, "chart-main", "rId1", 548640, 1664208, 7223760, 4389120)
+        + _sp(3, "takeaway", 8284464, 2322576, 3121122, 3511296, "内容种草社区 14.2%")),
+        "chart": {"values": [14.2]},
+        "notes": "内容种草社区：问卷171/1200=14.2%"}])
+
+    r = run_qa(p, ["--truth", str(truth)])
+    g11 = codes(r, "G11")
+    g12 = codes(r, "G12")
+    truth_hit = [i for i in g12 if i["metrics"].get("key") == "channel_share__neirong"]
+    check("T10a 三方自洽的错值 14.2 → G11 不报（验证缺口真实存在）", not g11,
+          f"G11×{len(g11)}")
+    check("T10b 同一产物 → G12 按真值复算抓出 14.3 应然值",
+          bool(truth_hit) and truth_hit[0]["metrics"].get("found") == "14.2%"
+          and truth_hit[0]["metrics"].get("expected") == "14.3%",
+          truth_hit[0]["detail"][:110] if truth_hit else f"G12×{len(g12)}")
+    check("T10c 真值表 value 与复算不符 → G12 报「真值表自相矛盾」",
+          any(i["metrics"].get("key") == "broken_key" for i in g12),
+          [i["title"] for i in g12])
+    check("T10d 未出现的指标不刷 warning（只在 note 计数）",
+          not any(i["metrics"].get("key") == "unused_key" for i in g12),
+          f"G12×{len(g12)}")
+
+    # 正确产物 + 同一真值表 → 不应有 G12 error
+    p2 = _FIXTURES / "t10_g12_correct.pptx"
+    build_deck(p2, [{"shapes": (
+        _chart_frame(2, "chart-main", "rId1", 548640, 1664208, 7223760, 4389120)
+        + _sp(3, "takeaway", 8284464, 2322576, 3121122, 3511296, "内容种草社区 14.3%")),
+        "chart": {"values": [14.3]},
+        "notes": "内容种草社区：问卷171/1200=14.3%"}])
+    r2 = run_qa(p2, ["--truth", str(truth)])
+    g12b = [i for i in codes(r2, "G12") if i["level"] == "error"
+            and i["metrics"].get("key") == "channel_share__neirong"]
+    check("T10e 产物值正确（14.3）→ 该指标无 G12 error", not g12b,
+          [i["title"] for i in g12b])
+
+
 def main():
     _FIXTURES.mkdir(parents=True, exist_ok=True)
     print(f"fixture 目录: {_FIXTURES}")
@@ -418,6 +477,7 @@ def main():
     t6_g11_fraction_norm()
     t7_g6_decor()
     t8_real_regression()
+    t10_g12_truth_recompute()
     print()
     if _FAILURES:
         print(f"SELFTEST FAIL：{len(_FAILURES)} 项未过：{_FAILURES}")

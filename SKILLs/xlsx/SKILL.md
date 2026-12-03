@@ -7,7 +7,16 @@ license: Complete terms in LICENSE.txt
 
 # XLSX creation, editing, and analysis
 
-> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；`available:false` 的项按下文替代路径走，不现场 pip/npm install。
+> **路径优先级（E2 教训，2026-12-02）**：**改已有 xlsx 的首选是 zip 级保 part 直改**
+> （解包→只改目标 sheet XML→原字节复制其余 part→打包→门禁），不是编辑器 MCP。
+> 编辑器/COM 路线在多任务并发下会因共享实例争用反复崩溃（E2 实测 47 分钟五连崩），
+> zip 级方案无 COM 依赖、天然保真（对照端同题 13 分钟零崩溃）。编辑器 MCP 仅在
+> 用户明确开着该工作簿要求就地编辑、且确认无并发任务时使用；超时一次即降级，不重试。
+
+> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
+> <!-- nextclaw-mod 2026-12-02 E3 教训：%APPDATA% 运行时缺 openpyxl ≠ 环境没有 openpyxl——
+>      安装目录 resources/python-win 才带全套业务包，旧 preflight 发现不到它，模型误降级
+>      SheetJS 丢了筛选。新 preflight 已补安装目录发现 + recommended_python_for 推荐。 -->
 
 | Task | Approach |
 |---|---|
@@ -88,6 +97,24 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
 用户明确要求改原文件时先备份再写（见下方对应条款），快照是轮次级追加保护，不是替代。
 反例来源：B4 评测（2026-12-01）。
 
+## 「不动原始数据」= 未指定 sheet 字节级不动（E2 教训）
+
+<!-- nextclaw-mod: 2026-12-02 specE E2 实锤：任务只要求改汇总/筛选 sheet，
+     产物却把原始数据 sheet 全量重写——浮点尾数 88.48999→88.49 等 312 处值漂移 +
+     样式重排。语义"无损"不等于履约：用户说不动就是字节不动。 -->
+
+- 任务限定修改范围（如「只改汇总」「原始数据不许动」）时，**范围外 sheet 的 XML part
+  必须字节不变**。openpyxl/SheetJS 的保存是全量重写，天然违反本条——范围受限时
+  只能走 zip 级保 part 路径（只替换目标 sheet XML，其余 part 原字节复制）。
+- 交付前逐 part 哈希对照：范围外 sheet 与源文件不一致即不合格，回保 part 路径重做。
+- **筛选结果 sheet 只写命中行**，不得保留全表空 row 骨架（E2 实测留 247 个空行）；
+  公式引用范围与实际数据行数一致，不得把空行圈进 `$C$2:$C$301` 这类区间。
+- 「可筛选」是硬要求：产物必须含 `<autoFilter>` 或 tableParts，交付前解包验证。
+  **「用户打开 Excel 后自己点筛选」不算满足**（E3 真实误判）。SheetJS 社区版不写
+  autoFilter——兜底产物用本技能脚本补：
+  `node "$SKILLS_ROOT/xlsx/scripts/add_autofilter.js" <in.xlsx> <out.xlsx> [--sheet 名] [--range A1:E11]`
+  （zip 级只改目标 sheet、其余 part 字节不动、幂等；跑完仍须过门禁）。
+
 ## 数值/文本修复必须全 part 扫描（禁止只修当前 sheet）
 
 <!-- nextclaw-mod: 2026-12-01 P-1 教训下沉。评测 A4 实证：数值修复只扫
@@ -156,6 +183,11 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
 - 列宽按字符数估算导致的中文挤爆、表头折行后与数据错位、合并单元格内的文字被裁。
 
 **交付前必须做：渲染自己的工作簿 → 用看图工具逐屏看 → 发现问题 → 修生成器 → 重渲染。**
+
+> **看图工具用 `read` 直接读 PNG 文件**；`view_image` 拒收工作区路径时换 read，
+> **严禁手抄 base64 进工具参数**（会撞单轮输出上限，E1 真实事故，见 office-base
+> 「渲染目检工具纪律」）。**并发场景 COM 必须 New-Object 私有实例**，禁止
+> GetActiveObject 抓共享活实例（E2 五连崩根因，见 office-base「并发与 COM 实例纪律」）。
 
 渲染路径（三级降级，按顺序探测，如实报告实际走了哪一级）：
 
@@ -303,13 +335,14 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 - <!-- nextclaw-mod: 2026-12-01 原「改文件内容用 xlsx（SheetJS）」一刀切改为分流：社区版 xlsx ^0.18.5 无样式能力，编辑已有文件全量重写丢样式/公式/私有部件。 -->改文件内容按「SheetJS 与 Python 的分流」节走：纯数据从零新建可用 `xlsx`（SheetJS）；**涉及样式或编辑已有文件必须走随包 Python（openpyxl / xlsxwriter）**。两条路都不需要 Excel 运行。
 - 真需要 COM 时：只对你打开的那个工作簿调 `Workbook.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')` 探测，已存在实例时只操作自己的工作簿。
+- **多子代理/多任务并发期间例外**：共享实例（含 KET/WPS）会被并行会话同时操作，一方崩溃/关簿殃及另一方（E2 真实事故：0x800706BA 五连崩）。并发时改用 `New-Object -ComObject` 新建私有实例，仍只 `Close()` 自己的工作簿、不写 `Quit()`。见 office-base「并发与 COM 实例纪律」。
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
 ### 本机实测可用 / 不可用（2026-11-27 复测更正）
 
 <!-- nextclaw-mod: 2026-11-27 更正上一版的错误陈述。原文写「openpyxl/pandas 全部缺席」，
-     实测客户端默认解释器（%APPDATA%/NextWorkTest/runtimes/python-win）里
+     实测客户端默认解释器（%APPDATA%/*/runtimes/python-win）里
      openpyxl 3.1.5 / pandas 3.1.0 / xlsxwriter 3.3.1 **全部可用**。
      错误陈述会把模型推离正路：本轮 xlsx 任务模型既没用 openpyxl 也没用 SheetJS，
      而是自己写 PowerShell 直接拆 OOXML zip（create-price-filter-workbook.ps1），
@@ -328,7 +361,7 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 - **`openpyxl` 3.1.5**、**`xlsxwriter` 3.3.1**（随包 python 实测已带；完整清单见仓库 `scripts/python-skill-requirements.json`）。
   **权威发现路径**：优先 `resources/python-win/python.exe`（安装目录为 `<app>/resources/python-win/python.exe`）；
-  客户端默认运行时为 `"$PYTHON"` 或 `%APPDATA%/<产品>/runtimes/python-win/python.exe`。**不要裸 `python`**
+  客户端默认运行时为 `"$PYTHON"`（权威），未注入时用 `%APPDATA%/*/runtimes/python-win/python.exe`。**不要裸 `python`**
   （PATH 上可能是别的解释器）。**系统 python 缺包不代表随包 python 缺包，必须用随包 python 实测。**
 - **`pandas`** — 2026-11-27 曾在客户端默认运行时实测可用（3.1.0），但**随包 python 未预装**（2026-12-01 实测）。
   用前 `"$PYTHON" -c "import importlib.util; print(importlib.util.find_spec('pandas'))"` 探测，
@@ -669,3 +702,107 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
 - **写版式代码前先读该 json 确认字段与取值，不要编造字段**；生成器按签名取值实现，交付前按 `checklist` 逐项自检。
 - **override 优先**：编辑既有文件时以原文件约定为准，用户明确指定版式时以用户为准（签名只在新建且无用户口径时生效）。
 - 观感项（字体 / 行高 / 截断）靠「产物本体渲染门禁」目检，签名 `qaProfile` 登记了三道结构门禁的口径。
+
+#### 三条最常漏的签名项（D7 实测：只读本文不读 json 就会漏）
+
+<!-- nextclaw-mod: 2026-12-02 新增。D7 跑次实测：模型读了本文件、没读 general-sheet.json 全文，
+     结果 X3 网格线 / X5 隔行底纹 / X6 冻结首行三条全缺（其余 X1/X2/X4/X7 都过）。
+     根因不是「不知道有签名」，而是「签名里这三项的具体取值没有出现在它读到的上下文里」。
+     这里把取值 + 可直接抄的代码写死在正文，不再依赖模型去翻 json。 -->
+
+签名里这三项各有明确取值，**新建工作簿且用户没指定版式时必须全部落地**。
+下表右列是可以直接抄的代码（openpyxl 与 xlsxwriter 两条路径都给）：
+
+| 断言 | 判据（OOXML） | 签名取值 | openpyxl | xlsxwriter |
+|---|---|---|---|---|
+| **X3 关闭网格线** | `sheet1.xml` 的 `sheetView/@showGridLines == "0"` | `table.showGridLines: false` | `ws.sheet_view.showGridLines = False` | `ws.hide_gridlines(2)` |
+| **X5 隔行底纹** | 存在 `fgColor rgb` 含 `F7F9FC` 的 fill，且被偶数数据行引用 | `table.zebraFill: "F7F9FC"` | `PatternFill("solid", fgColor="F7F9FC")` 逐行交替 | `fmt_zebra = wb.add_format({"bg_color": "#F7F9FC"})` 逐行交替 |
+| **X6 冻结首行** | `<pane ySplit="1" topLeftCell="A2" state="frozen"/>` | `table.freezeHeaderRow: true` | `ws.freeze_panes = "A2"` | `ws.freeze_panes(1, 0)` |
+
+**多级表头**冻结到表头最后一行之下（两行表头 → `freeze_panes = "A3"`），不是一律 `A2`。
+
+落地模板（openpyxl，逐行交替底纹 + 关网格 + 冻结，一次写完）：
+
+```python
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
+wb = Workbook()
+ws = wb.active
+
+HEADER_FILL = PatternFill("solid", fgColor="F2F2F2")   # X4 表头底
+ZEBRA_FILL  = PatternFill("solid", fgColor="F7F9FC")   # X5 隔行底纹
+HEADER_FONT = Font(name="微软雅黑", size=11, bold=True) # X1/X2/X4
+BODY_FONT   = Font(name="微软雅黑", size=11)            # X1/X2
+
+ws.sheet_view.showGridLines = False                    # X3 关网格线（漏了 Excel 里全是灰格）
+ws.freeze_panes = "A2"                                 # X6 冻结首行（漏了往下一滚就丢列名）
+
+for c, title in enumerate(headers, start=1):           # 表头行
+    cell = ws.cell(row=1, column=c, value=title)
+    cell.font, cell.fill = HEADER_FONT, HEADER_FILL
+    cell.alignment = Alignment(horizontal="center", vertical="center")
+
+for r, row in enumerate(rows, start=2):                # 数据行
+    zebra = (r % 2 == 0)                               # 偶数数据行 → 底纹
+    for c, v in enumerate(row, start=1):
+        cell = ws.cell(row=r, column=c, value=v)
+        cell.font = BODY_FONT
+        if zebra:
+            cell.fill = ZEBRA_FILL
+```
+
+**判定顺序很重要**：`zebra` 用 `r % 2 == 0`（r 从 2 起，即第 1 条数据行不打底纹）。
+若从第 1 条数据行就开始打底纹，X5 的「被偶数数据行引用」判据会对不上——
+判据看的是**工作表行号**（表头是第 1 行，第一条数据是第 2 行）。
+
+xlsxwriter 路径同样是三行：
+
+```python
+ws.hide_gridlines(2)                                   # X3
+ws.freeze_panes(1, 0)                                  # X6
+fmt_zebra = wb.add_format({"bg_color": "#F7F9FC", "font_name": "微软雅黑", "font_size": 11})
+# 数据行逐行：if r % 2 == 0: ws.write_row(r - 1, 0, row, fmt_zebra)
+```
+
+**这三项都不受「用户指定版式」影响吗？** 受影响。用户明确说「要显示网格线」「不要冻结」
+「不要隔行色」时，按用户来（`override.userSpecWins`）。用户没说就必须落地——
+这是「没说」不是「不要」，签名默认值生效。
+
+**改既有文件时不适用**：既有工作簿沿用其原有约定（`override.existingFileConventionsWin`），
+不要因为签名要求关网格线就把用户原有文件的网格线关掉。判据看 `sheet_view.showGridLines`
+原值——它是什么就保持什么。
+
+#### 交付前跑版式门禁（X1–X7，可执行断言）
+
+<!-- nextclaw-mod: 2026-12-02 新增（P2/D7 签名消费补全）。此前 xlsx 的版式取值
+     只有散文描述、没有任何代码门禁，D7 里 X3/X5/X6 三项缺失无人发现——「写了规则
+     但没写检查」等于没写。本门禁与 docx 的 assert_layout.py 并列，是 xlsx 侧的第 5 道门禁。 -->
+
+```bash
+python "$SKILLS_ROOT/office-base/assert_sheet_layout.py" out.xlsx
+# 带公式列检查（派生的金额/合计列必须是公式，不能写死值）
+python "$SKILLS_ROOT/office-base/assert_sheet_layout.py" out.xlsx \
+    --check-formulas --formula-column 金额
+# 用户显式指定版式时切换断言基准（否则用户口径会被基线判 FAIL 再被「修回去」）
+python "$SKILLS_ROOT/office-base/assert_sheet_layout.py" out.xlsx \
+    --override '{"table":{"showGridLines":true}}'
+```
+
+| 代号 | 检查 | 说明 |
+|---|---|---|
+| `X1` | 中文字体 | 正文首格 `fonts.name` 必须等于签名 `fonts.body`（默认微软雅黑）。用 Arial/Times 承载中文会落到系统级回退 |
+| `X2` | 正文字号 | 必须等于签名 `body.fontSizePt`（默认 11pt） |
+| `X2b` | **字号底线** | ≥ `body.fontSizeMinPt`（9pt）。**底线维度不受 `--override` 影响**——用户要 6pt 也不能给 |
+| `X3` | 关闭网格线 | `showGridLines == "0"`。漏设时 Excel 显示全部灰色网格线 |
+| `X4` | 表头底纹 | 表头行存在 `headerFill`（F2F2F2）的 fill |
+| `X4b` | 表头加粗 | 表头行字体带 `<b/>` |
+| `X5` | 隔行底纹 | `zebraFill`（F7F9FC）命中**偶数数据行**（表头是第 1 行，第一条数据是第 2 行）。漏做则整表无底纹 |
+| `X6` | 冻结首行 | `<pane state="frozen" ySplit≥1/>`。漏设则向下滚动丢失列名 |
+| `X7` | 派生列是公式 | 指定列（`--formula-column`）每格必须有 `<f>`。写死值在源数据变动后不重算 |
+
+**表头行是自动识别的**（同一行 ≥2 个非空单元格的最上面一行），不再假设「第 1 行就是表头」——
+真实产物常见「第 1 行大标题、第 3 行表头」的仪表盘式布局。
+
+**退出码 0 = 全过 / 1 = 有 FAIL**，可直接当 CI 门禁。**X1–X6 与渲染目检是互补的**：
+本门禁查 XML 里写没写对，渲染目检查看起来对不对（压字、截断、变形只有渲染能发现）。

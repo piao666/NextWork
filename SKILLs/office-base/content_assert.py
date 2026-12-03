@@ -411,6 +411,13 @@ def _round_snapshots_check(spec_path: Path) -> tuple:
 
 
 def main() -> int:
+    # nextclaw-mod 2026-12-02: GBK 控制台打印中文结果会 UnicodeEncodeError 假失败，统一 UTF-8。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     ap = argparse.ArgumentParser(
         description="Assert minimum content volume in an OOXML package "
                     "(guards against empty-package false passes)."

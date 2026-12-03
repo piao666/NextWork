@@ -81,10 +81,72 @@ def check(sig_id: str) -> tuple[list[str], dict]:
                 errors.append(f"gongwen fonts.h{n}({fonts.get(f'h{n}')}) != heading{n}({fonts.get(f'heading{n}')})")
         info["alias"] = "h1/h2/h3 与 heading1/2/3 一致"
 
+    # --- 段距/缩进字段的唯一来源 -----------------------------------------
+    # 背景：四签名里标题类段落有两套字段——heading.hN（普通文档）与 clause.hN
+    # （合同条款）。两者都能写 fontSizePt / spaceBeforePt / spaceAfterPt /
+    # textIndentPt，若不指明以谁为准，「第一条」会被按 heading.hN（16pt）渲染
+    # 而正确值在 clause.hN（12pt）里，产物对了反而被判 FAIL。
+    #
+    # 唯一来源规则（apply-signature.py 的 _resolve_heading_node 即按此实现）：
+    #   1) 有 headingLevelMap.headingN → 以映射目标（clause.hN）为唯一来源；
+    #   2) 无映射 → 以 heading.hN 为唯一来源。
+    # 违反的形态有两种，都会被这里拦住：
+    #   a) 同时写了 heading.hN 与 clause.hN 的段距字段，却**没有** headingLevelMap
+    #      → 无法判断用哪套（歧义）。
+    #   b) 写了 headingLevelMap，但映射到一个不存在的节点 → 静默回退到 heading.hN。
+    _STYLE_KEYS = ("fontSizePt", "spaceBeforePt", "spaceAfterPt", "textIndentPt")
+    heading = sig.get("heading") or {}
+    clause = sig.get("clause") or {}
+    level_map = {k: v for k, v in (sig.get("headingLevelMap") or {}).items()
+                 if k != "note"}
+    ignored = []
+    for level in ("1", "2", "3"):
+        h_node = heading.get(f"h{level}") or {}
+        c_node = clause.get(f"h{level}") or {}
+        h_keys = {k for k in _STYLE_KEYS if k in h_node}
+        c_keys = {k for k in _STYLE_KEYS if k in c_node}
+        mapped_to = level_map.get(f"heading{level}")
+
+        if mapped_to:
+            # 映射指向的节点必须真实存在，否则会静默回退
+            sect, _, node = mapped_to.partition(".")
+            target = (sig.get(sect) or {}).get(node)
+            if not isinstance(target, dict) or not target:
+                errors.append(
+                    f"headingLevelMap.heading{level} → {mapped_to} 指向的节点不存在或为空"
+                    f"（会静默回退到 heading.h{level}，与映射意图不符）")
+                continue
+            # 有映射时 heading.hN 与 clause.hN 并存是**正常**的：contract extends
+            # general-doc，heading.hN 是从父签名继承下来的、渲染时被映射覆盖不读。
+            # 这种情况不再判冲突，改为记入 info 提示「已忽略继承值」，避免误报。
+            if h_keys & c_keys:
+                ignored.append(f"h{level}")
+        elif h_keys and c_keys:
+            errors.append(
+                f"heading.h{level} 与 clause.h{level} 同时定义了段距字段"
+                f"（{sorted(h_keys & c_keys)}）却没有 headingLevelMap——无法判断以谁为准")
+
+    # 记录最终解析出的唯一来源，便于人工速读
+    sources = []
+    for level in ("1", "2", "3"):
+        mapped_to = level_map.get(f"heading{level}")
+        sources.append(mapped_to or f"heading.h{level}")
+    info["spacingSource"] = " / ".join(sources)
+    if ignored:
+        info["ignoredHeading"] = (f"{'/'.join(ignored)} 的 heading.hN 存于继承但被 "
+                                  f"headingLevelMap 覆盖，渲染不读")
+
     return errors, info
 
 
 def main() -> int:
+    # nextclaw-mod 2026-12-02: GBK 控制台打印中文结果会 UnicodeEncodeError 假失败，统一 UTF-8。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     failed = 0
     rows = []
     for sig_id in list_signatures():

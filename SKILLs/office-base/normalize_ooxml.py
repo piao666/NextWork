@@ -94,7 +94,20 @@ def normalize(xml_bytes: bytes, stats: dict, is_document: bool):
 
 
 def main():
+    # nextclaw-mod 2026-12-02: 控制台按 GBK 打印中文/替换符会 UnicodeEncodeError 假失败
+    # （E1 实测：签名脚本 print 崩溃被误判为门禁失败）。统一 UTF-8 输出，errors=replace 兜底。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+    # nextclaw-mod 2026-12-02: 同路径读写会边读边截断（E1 实测成品 docx 被截成
+    # BadZipFile: Truncated file header）。输入输出必须分离，同路径直接拒绝。
+    if src.resolve() == dst.resolve():
+        print(json.dumps({"error": "src and dst must differ (in-place normalize truncates the zip)",
+                          "src": str(src)}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
     stats = {}
     zin = zipfile.ZipFile(src)
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:

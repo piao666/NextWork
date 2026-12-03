@@ -26,6 +26,12 @@
 .PARAMETER Height
     导出高度（像素）。0 = 按幻灯片尺寸自动算。
 
+.PARAMETER PrivateInstance
+    并发安全开关（2026-12-02 E2 事故后新增）：跳过 GetActiveObject 附着，
+    直接 New-Object 新建私有 COM 实例。多子代理/多任务并行渲染时必须带此开关——
+    共享活实例被并行会话同时操作会互相殃及（0x800706BA RPC 服务器不可用）。
+    仍然绝不 Quit()，只 Close() 自己的文稿。
+
 .EXAMPLE
     powershell -NoProfile -File render_preview.ps1 "E:/out/deck.pptx" "E:/out/_preview"
 
@@ -52,7 +58,9 @@ param(
 
     [int]$Width = 0,
 
-    [int]$Height = 0
+    [int]$Height = 0,
+
+    [switch]$PrivateInstance
 )
 
 $ErrorActionPreference = 'Stop'
@@ -170,13 +178,16 @@ function Invoke-ComRenderer {
     $attached = $false
 
     # 先探测用户是否已经开着应用：已存在就只附着，绝不影响用户会话。
-    try {
-        $app = [Runtime.InteropServices.Marshal]::GetActiveObject($ProgId)
-        $attached = $true
-    }
-    catch {
-        $app = $null
-        $attached = $false
+    # -PrivateInstance（并发场景）跳过附着，避免多会话共用同一实例互相殃及。
+    if (-not $PrivateInstance) {
+        try {
+            $app = [Runtime.InteropServices.Marshal]::GetActiveObject($ProgId)
+            $attached = $true
+        }
+        catch {
+            $app = $null
+            $attached = $false
+        }
     }
 
     if (-not $app) {

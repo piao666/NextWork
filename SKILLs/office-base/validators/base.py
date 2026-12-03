@@ -16,10 +16,16 @@ from helpers import names_another_root, safe_extract
 
 @lru_cache(maxsize=None)
 def _load_schema(schema_path: str):
-    with open(schema_path, "rb") as xsd_file:
-        xsd_doc = lxml.etree.parse(
-            xsd_file, parser=lxml.etree.XMLParser(), base_url=schema_path
-        )
+    # nextclaw-mod 2026-12-02: ① Windows 反斜杠 base_url 会让 lxml 解析不出相对
+    # schemaLocation（dc.xsd/dcterms.xsd 的 import 全部失败），必须用 file URI；
+    # ② no_network=True 禁远程取 XSD——dc/dcterms/dcmitype/xml.xsd 已随包内置于
+    # schemas/dublincore/，opc-coreProperties.xsd 的 import 已改为本地相对路径。
+    # E1 实测：联网取 dcterms.xsd 失败导致 core.xml 校验间歇性假失败。
+    schema_uri = Path(schema_path).resolve().as_uri()
+    xsd_doc = lxml.etree.parse(
+        schema_uri,
+        parser=lxml.etree.XMLParser(no_network=True, load_dtd=False, resolve_entities=False),
+    )
     return lxml.etree.XMLSchema(xsd_doc)
 
 class BaseSchemaValidator:

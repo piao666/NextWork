@@ -36,6 +36,52 @@ describe("findOfficeComQuitCommand", () => {
     expect(findOfficeComQuitCommand(command)).toEqual({ application });
   });
 
+  // 2026-12-03 扩展①：WPS 三件套（本机渲染/重算大量走 WPS COM，原名单完全放行）。
+  it.each(["KWPS", "KET", "KWPP", "WPS", "ET", "WPP"])(
+    "catches WPS-family %s.Application + Quit",
+    (application) => {
+      const command = `$app = New-Object -ComObject ${application}.Application; $app.Quit()`;
+      expect(findOfficeComQuitCommand(command)).toEqual({ application });
+    },
+  );
+
+  // 2026-12-03 扩展②：GetActiveObject 抓活实例 + Quit——抓来的几乎必然是用户
+  // 正开着的实例，原闸只认「创建+Quit」，这条路径整个绕过。
+  it("catches GetActiveObject attach + Quit (the user's live instance)", () => {
+    const command = [
+      "$word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')",
+      "$word.Quit()",
+    ].join("\n");
+    expect(findOfficeComQuitCommand(command)).toEqual({ application: "Word" });
+  });
+
+  it("catches GetActiveObject + Quit for WPS KET in one line", () => {
+    const command =
+      "$ket = [Runtime.InteropServices.Marshal]::GetActiveObject('KET.Application'); $ket.Quit()";
+    expect(findOfficeComQuitCommand(command)).toEqual({ application: "KET" });
+  });
+
+  it("catches quit without parentheses on an attached instance", () => {
+    const command =
+      "$excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application'); $excel.Quit";
+    expect(findOfficeComQuitCommand(command)).toEqual({ application: "Excel" });
+  });
+
+  it("still allows GetActiveObject probe + closing only our own document", () => {
+    const command = [
+      "$ket = [Runtime.InteropServices.Marshal]::GetActiveObject('KET.Application')",
+      "$wb = $ket.Workbooks.Open('E:\\out\\mine.xlsx', 0, $true)",
+      "$wb.Close($false)",
+    ].join("\n");
+    expect(findOfficeComQuitCommand(command)).toBeNull();
+  });
+
+  it("allows .Quit on non-Office COM even when attached", () => {
+    const command =
+      "$shell = [Runtime.InteropServices.Marshal]::GetActiveObject('Shell.Application'); $shell.Quit()";
+    expect(findOfficeComQuitCommand(command)).toBeNull();
+  });
+
   it("is case insensitive", () => {
     const command = "$p = new-object -comobject powerpoint.application; $p.quit()";
     expect(findOfficeComQuitCommand(command)).toEqual({ application: "powerpoint" });

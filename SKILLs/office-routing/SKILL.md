@@ -9,7 +9,7 @@ official: true
 
 # office-routing —— Word 文档编排层
 
-> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；`available:false` 的项按各技能替代路径走，不现场 pip/npm install。
+> **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 
 你是**编排者**，不是排版脚本。本技能只做三件事：**判断这轮属于哪一族**、**决定走哪条链路**、**决定用哪套版式**；具体执行交给已经就位的四层底座，不要重造。
 
@@ -174,6 +174,27 @@ parties:
 - **不写任何样式**：不写颜色、不写字号、不写"加粗"、不写"居中"。需要强调的，用文字说清楚（「此处应突出」），由 S2 决定怎么呈现。
 - **不删内容凑页数**。排不下是 S2 的问题（调字号、调行距、拆表），不是删条款的理由。
 
+### 内容保真铁律（S1 通用，违反即判编造）
+
+<!-- nextclaw-mod: 2026-12-02 specE 三端评测实锤：E3 把原文只是提问的"小赵"写成行动项
+     负责人、把刚整理完还没发的纪要标"已完成"、编造会议地点；E5 给无条件的知产归属
+     加"自交付之日起"、给未写期限的付款节点加"7日内"、改变保密期起算点，且自查表
+     声称"无改动"。以下条款对纪要/合同/一切从原文改写的任务生效。 -->
+
+1. **原文没有的事实一个字不加**：人名、负责人、地点、日期、编号、状态一律以原文为准。
+   - 原文没指派负责人 → 写「待指派」，不得挑一个原文出现过的人名安上去（出现过 ≠ 被指派）。
+   - 原文没说完成 → 状态写「待启动/待确认」，不得写「已完成/进行中」。「刚整理出纪要」不等于「纪要已发出」。
+   - 原文没提的字段（地点/编号/年份）→ 写「原文未注明」或留空，不得推断补齐。日期缺年份时保留原文写法并注明，不得自选年份。
+2. **不得给原文条款加条件、改起算点、改期限**：原文「知识产权归甲方」就是无条件归属，
+   不得加「自交付之日起」「付清全款后」；原文没写付款期限就不得补「7日内」；
+   保密期「终止后 3 年」不得改成「签订之日起 3 年」。行业惯例补充条款可以加，
+   但必须**单独成条并标注「补充条款」**，不得混入原文条款改写。
+3. **自查表必须逐条如实**：声称「无改动/未新增条件」前，逐条对照原文核对自己写的每一个
+   条件词（自…起/后/内/之日起/付清）。有任何差异就写进自查表，失实自查按编造论处。
+4. **「可筛选」是硬要求不是形容词**：任务说跟踪表/清单「可筛选」，产物必须带
+   autoFilter 或 table（xlsx 落 `<autoFilter>`/tableParts，docx 表格无法筛选时改用 xlsx 承载），
+   交付前解包验证存在，缺失即不合格。
+
 ---
 
 ## 三、S2 排版 → `layout.html`
@@ -186,7 +207,7 @@ parties:
 
 | signature | 用于 | 关键差异 |
 |---|---|---|
-| `general-doc` | 报告 / 方案 / 纪要 / 制度 / 说明 | A4，宋体五号（10.5pt），单倍行距，首行缩进 21pt（2 字） |
+| `general-doc` | 报告 / 方案 / 纪要 / 制度 / 说明 | A4，宋体五号（10.5pt），1.5 倍行距，首行缩进 21pt（2 字） |
 | `contract` | 合同 / 协议 / 承诺书 / 授权书 | 加条款编号体系（第一条 / （一）/ 1.）、甲乙方两列布局、签署栏、骑缝章提示 |
 | `bid` | 投标文件 / 响应文件 | 左边距 ≥28mm 装订、一级章节另起页、封面、目录占位。**领域判据槽位留给 P5** |
 | `gongwen` | 党政机关公文 | GB/T 9704：仿宋_GB2312 三号、版心 156×225mm、22 行×28 字、页码「— X —」 |
@@ -263,8 +284,8 @@ PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/emit-layout
 <style>.body { font-size: var(--font-size-wu) }</style>
 <p class="body">正文</p>
 
-<!-- ✓ 对：字面量内联（general-doc：五号 10.5pt / 单倍行距） -->
-<p style="font-size: 10.5pt; line-height: 1.0; text-align: justify">正文</p>
+<!-- ✓ 对：字面量内联（general-doc：五号 10.5pt / 1.5 倍行距） -->
+<p style="font-size: 10.5pt; line-height: 1.5; text-align: justify">正文</p>
 
 <!-- ✓ 对：contract / bid 仍用旧基线（小四 12pt / 1.5 倍） -->
 <p style="font-size: 12pt; line-height: 1.5; text-align: justify">正文</p>
@@ -513,12 +534,23 @@ PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/apply-signa
    `headingSizesApplied.alreadyCorrect`；缺 `fontSizePt` 记入 `skipped`（SKIP，不清空原值）。
    这样对同一份产物重复跑后处理是安全的。
 
-   > 注意 `contract` 的 `headingLevelMap` 声明指向 `clause.hN`（均 12pt / half-pt 24），
-   > 但 `clause.hN` 只在节点缺少 `spaceBeforePt`/`spaceAfterPt` 时才被 `_resolve_heading_node`
-   > 回退命中；`clause.hN` 带段距字段，因此**段距走 clause、字号仍取继承来的 heading.hN**
-   > （32/28/26）。这与 `assert_layout.py` 的 `build_expectation()`（只读 `heading.hN.fontSizePt`）
-   > 口径一致，当前不算缺陷；若后续要把合同条款字号统一到 12pt，需要同时改签名语义与门禁，
-   > 不要只改一侧。
+   > **段距/字号字段的唯一来源**（口径已与代码核实，2026-12-02 复验）：
+   > 四签名里标题类段落有两套字段——`heading.hN`（普通文档）与 `clause.hN`（合同条款）。
+   > 唯一来源规则是：
+   > 1. **有 `headingLevelMap.headingN`** → 以映射目标（`clause.hN`）为唯一来源，
+   >    字号 / 段距 / 缩进**全部**取它；
+   > 2. **无映射** → 以 `heading.hN` 为唯一来源。
+   >
+   > `_resolve_heading_node()`（段距/缩进）与 `resolve_heading_sizes()`（字号）
+   > 都按这条规则实现，`assert_layout.py` 的 `build_expectation()` 同口径——
+   > **实测 contract 三级标题字号均为 12pt（half-pt 24）**，不是继承来的 16/14/13pt。
+   > 早期文档曾写「段距走 clause、字号仍取 heading.hN（32/28/26）」，那是实现修正前的
+   > 过期描述，已作废：按它理解会在 S2 阶段把「第一条」写成 16pt，比正文大 4pt。
+   >
+   > 并存是正常的：`contract extends general-doc`，`heading.hN` 从父签名继承下来，
+   > 渲染时被映射覆盖不读。`signature_schema_check.py` 会把这几个层级记为
+   > 「已忽略继承值」而**不判冲突**；只有在「两处都定义了段距字段却没有
+   > `headingLevelMap`」时才报歧义错误。
 
    段落分类规则（**不给所有段落无差别加缩进/段距**，正文与标题共用同一套分类）：
 
@@ -551,7 +583,7 @@ PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/apply-signa
 2. **没有 `pandoc`** —— `pandoc -t markdown` 读 docx 不行。读 docx 用 `geometry.py` 或直接解包读 XML。
 3. **绝不退出 Office COM** —— Windows 上 Word/Excel/PowerPoint 是**单实例 COM 服务器**，`Quit()` 关的是**用户正在用的那个窗口**，会丢用户的未保存文档（真实事故）。任何 `New-Object -ComObject Word.Application` 后再 `Quit()` 的写法绝对禁止。
 
-Python 解释器：优先用客户端用户级运行时 `%APPDATA%/NextWork/runtimes/python-win/python.exe`（可写任意用户目录）；随包的 `resources/python-win` 只能写仓库内目录，输出到用户工作目录会 `PermissionError`。PATH 上的 `python` 可能没有 `lxml`。用 `PYTHON` 环境变量显式指定。
+Python 解释器：优先用客户端用户级运行时 `%APPDATA%/*/runtimes/python-win/python.exe`（可写任意用户目录）；随包的 `resources/python-win` 只能写仓库内目录，输出到用户工作目录会 `PermissionError`。PATH 上的 `python` 可能没有 `lxml`。用 `PYTHON` 环境变量显式指定。
 
 ---
 
@@ -576,7 +608,7 @@ HTML→docx       六类版式补丁         版式断言（含六类补丁的�
 ### 5.1 五道门禁
 
 ```bash
-PY="$PYTHON"   # 或 "%APPDATA%/NextWork/runtimes/python-win/python.exe"
+PY="$PYTHON"   # 或 "%APPDATA%/*/runtimes/python-win/python.exe"
 
 # 1) 子元素序归一化（convert.mjs 与 apply-signature.py 都已内跑；手改过 docx 必须自己跑）
 "$PY" "$SKILLS_ROOT/office-base/normalize_ooxml.py" in.docx out.docx
@@ -683,6 +715,13 @@ PY
 1. **合同金额**：「人民币肆拾万元整（¥400,000.00）」两处数字必须一致，程序不查。
 2. **公文成文日期**：`2026 年 11 月 26 日`（不补零、不用 `2026-11-26`、不写中文数字）。
 3. **标书封面字段**：项目名称、招标编号必须与招标文件**逐字**一致，抄错即废标。
+
+第四条（E5 教训，2026-12-02）：**改写/扩写合同的「无改动」自查必须逐条件词核对**。
+从旧合同/参考件扩写新合同时，旧件的签订地点、编号、甲方信息**不得抄入**新件
+（新甲方与旧甲方无关时这些字段留空或标「原文未注明」）；自查表声称「未新增条件」前，
+对每个条款搜「自…起 / …后 / …内 / 之日起 / 付清」并逐一与原文对照——
+E5 实测三端都有给原文条款偷加时间条件的行为，且自查全部声称无改动。
+内容保真铁律见 §二「内容保真铁律」。
 
 ---
 

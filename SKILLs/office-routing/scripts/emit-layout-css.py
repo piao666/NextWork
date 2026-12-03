@@ -431,6 +431,13 @@ def render_html_snippet(model: dict) -> str:
 # ---- CLI ------------------------------------------------------------------
 
 def main() -> int:
+    # nextclaw-mod 2026-12-02: GBK 控制台打印中文结果会 UnicodeEncodeError 假失败，统一 UTF-8。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     ap = argparse.ArgumentParser(
         description="把版式签名展开成已展开字面量的 CSS（S2 直接内联，消除手抄）"
     )
