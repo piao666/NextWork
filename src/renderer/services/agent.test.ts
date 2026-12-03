@@ -8,6 +8,7 @@ import { store } from '../store';
 import { setAgents, setCurrentAgentId } from '../store/slices/agentSlice';
 import {
   clearCurrentSession,
+  setDraftHomeWorkingDirectory,
   setDraftKitIds,
   setDraftSkillIds,
 } from '../store/slices/coworkSlice';
@@ -196,6 +197,28 @@ describe('agentService.switchAgent', () => {
 
     expect(store.getState().cowork.draftKitIds.__home__).toBeUndefined();
     expect(store.getState().cowork.draftSkillIds.__home__).toBeUndefined();
+  });
+
+  // 2026-11-28 测试反馈：首页选了工作目录、没发消息、切到定时任务菜单再新建对话，
+  // 选的目录丢了 —— 原因是它存在 CoworkView 的组件状态里，切菜单时组件被卸载。
+  test('switchAgent keeps a home working directory picked for the same agent', () => {
+    // handleNewChat 走的是 switchAgent(main)：用户刚选好目录就点「新建对话」，不能清掉。
+    store.dispatch(setCurrentAgentId('main'));
+    store.dispatch(setDraftHomeWorkingDirectory({ agentId: 'main', workingDirectory: 'D:\\test' }));
+
+    agentService.switchAgent('main');
+
+    expect(store.getState().cowork.draftHomeWorkingDirectories.main).toBe('D:\\test');
+  });
+
+  test('switchAgent clears the home working directory picked for the previous agent', () => {
+    // 与其它首页草稿同一口径：换员工就清掉，不带给下一个员工。
+    store.dispatch(setCurrentAgentId('main'));
+    store.dispatch(setDraftHomeWorkingDirectory({ agentId: 'main', workingDirectory: 'D:\\test' }));
+
+    agentService.switchAgent('agent-2');
+
+    expect(store.getState().cowork.draftHomeWorkingDirectories.main).toBeUndefined();
   });
 
   test('clears the one-session home model preference before switching agents', () => {

@@ -15,5 +15,8 @@ export default defineConfig({
     // I/O-heavy suites (sqlite fixtures, tar archives) can exceed the 5s
     // default on loaded CI runners; 20s keeps hung tests detectable.
     testTimeout: 20000,
+    // Vitest blanks CSS by default, `?raw` imports included. The share snapshot
+    // inlines the slide stylesheet verbatim, so its tests need the real text.
+    css: { include: [/slidesSlide\.css/] },
   },
 });

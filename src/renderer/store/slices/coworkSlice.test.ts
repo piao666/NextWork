@@ -28,6 +28,7 @@ import coworkReducer, {
   setConfig,
   setCurrentSession,
   setCurrentSessionId,
+  setDraftHomeWorkingDirectory,
   setDraftSkillIds,
   setSessions,
   settleBtwEntry,
@@ -1006,4 +1007,31 @@ test('normalizes confirmed historic skill IDs at draft and session load boundari
     'remotion-best-practices',
     'technology-search',
   ]);
+});
+
+// 首页手选的工作目录（2026-11-28）：放 redux 是为了在 CoworkView 因切菜单被卸载后仍保留。
+// 路径一律写正斜杠：单反斜杠在 JS 字符串里会被当转义（\t 是制表符、\d 直接被吃掉）。
+test('setDraftHomeWorkingDirectory 按 agent 分别记，空串即清除', () => {
+  let state = coworkReducer(undefined, setDraftHomeWorkingDirectory({ agentId: 'main', workingDirectory: '  D:/test  ' }));
+  expect(state.draftHomeWorkingDirectories).toEqual({ main: 'D:/test' });
+
+  // 另一个 agent 的选择互不影响。
+  state = coworkReducer(state, setDraftHomeWorkingDirectory({ agentId: 'writer', workingDirectory: 'E:/docs' }));
+  expect(state.draftHomeWorkingDirectories).toEqual({ main: 'D:/test', writer: 'E:/docs' });
+
+  // 清除 main 不影响 writer。
+  state = coworkReducer(state, setDraftHomeWorkingDirectory({ agentId: 'main', workingDirectory: '' }));
+  expect(state.draftHomeWorkingDirectories).toEqual({ writer: 'E:/docs' });
+
+  // agentId 为空的写入直接忽略，不会凭空造出一个 '' 键。
+  state = coworkReducer(state, setDraftHomeWorkingDirectory({ agentId: '   ', workingDirectory: 'F:/x' }));
+  expect(state.draftHomeWorkingDirectories).toEqual({ writer: 'E:/docs' });
+
+  // 重新选同一个 agent 的目录是覆盖而不是追加。
+  state = coworkReducer(state, setDraftHomeWorkingDirectory({ agentId: 'writer', workingDirectory: 'E:/new' }));
+  expect(state.draftHomeWorkingDirectories.writer).toBe('E:/new');
+});
+
+test('初始状态里没有首页手选的工作目录', () => {
+  expect(coworkReducer(undefined, { type: '@@INIT' }).draftHomeWorkingDirectories).toEqual({});
 });

@@ -35,6 +35,34 @@ import {
 export const PROPOSAL_ACTION_BUTTON_CLASS =
   'h-8 rounded-lg px-4 text-sm font-normal leading-[22px] disabled:opacity-50';
 
+/**
+ * 【2026-11-30】「采纳 / 不采纳」置灰时**点下去**为什么不动作的原因。
+ *
+ * `canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash)`
+ * 里后三个条件任一为假就置灰。这里把「是哪一个」带回调给父组件，好按原因说话 ——
+ * 用户原话：「置灰真的不能点，需要提示消息」。判定顺序 = 用户最能自己解决的原因优先：
+ * 修改任务在跑（等它结束就好）> 读不到提案信息（稍后重试 / 翻卡重读）> 有操作在进行中。
+ */
+export type ProposalActionBlockedReason = 'revision-running' | 'revision-hash-missing' | 'busy';
+
+/**
+ * 各原因对应的一句话。**只在这里写一遍**（`ProposalBoard` 与 `ProposalDetail` 两副壳共用）。
+ * 口径：说「动作没被发起的原因」，用人话，不出现「哈希」「inspect」这类实现词。
+ */
+export const PROPOSAL_ACTION_BLOCKED_MESSAGE: Record<ProposalActionBlockedReason, string> = {
+  'revision-running': '当前修改任务正在执行中，请等修改完成后再操作',
+  'revision-hash-missing': '提案信息还没读取到，请稍后重试',
+  busy: '上一个操作还没完成，请稍候',
+};
+
+/**
+ * 置灰原因 → 灰化类名。`canAct` 为真返回空串（不灰）。
+ * 与 `PROPOSAL_ACTION_BUTTON_CLASS` 里那条 `disabled:opacity-50` 视觉等价 ——
+ * 现在按钮不再用原生 `disabled`，灰化改由这里显式给。
+ */
+export const proposalActionBlockedClass = (canAct: boolean): string =>
+  canAct ? '' : ' cursor-not-allowed opacity-50';
+
 /** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。 */
 export const PROPOSAL_AUTHOR = 'Nextwork';
 

@@ -256,10 +256,19 @@ export const MAX_DETAILED_FLOW_DECISIONS = 4;
 
 const FLOW_BRIEF_RE = /流程图|泳道|flowchart/i;
 const DECISION_QUESTION_RE = /([^\s→\-·•:：、，,（）()]{1,20}[？?])\s*(?:→|->)\s*(?:是|否|Y|N)\s*[/／|]\s*(?:是|否|Y|N)/gi;
+/**
+ * 连线清单写法：`- 优先入耳式？ → 降噪 ≥35dB？ （标签：是）`（2026-11-30 诊断包 ab1cc7b3「耳机
+ * 选购筛选链路」）。问句作为起点、这条出边带「是 / 否」标签，也是一个判定。现场 5 个判定全是这种
+ * 写法，上面那条正则一个都数不到，说明书直接放行，出图模型开思考 150 秒超时、关思考画出的图节点
+ * 叠在一起、连线全部连错。
+ */
+const DECISION_EDGE_RE = /([^\s→\-·•:：、，,（）()]{1,20}[？?])\s*(?:→|->)[^\n]*?[（(]\s*(?:标签\s*[：:]\s*)?(?:是|否)\s*[）)]/gi;
 
 export const countBriefFlowDecisions = (brief: string): number => {
   const questions = new Set<string>();
-  for (const match of brief.matchAll(DECISION_QUESTION_RE)) questions.add(match[1].replace(/[？?]$/, ''));
+  for (const re of [DECISION_QUESTION_RE, DECISION_EDGE_RE]) {
+    for (const match of brief.matchAll(re)) questions.add(match[1].replace(/[？?]$/, ''));
+  }
   return questions.size;
 };
 
@@ -274,5 +283,41 @@ export const checkFlowBriefBudget = (title: string | undefined, brief: string): 
     + `（常识流程 ≤ ${MAX_FLOW_DECISIONS} 个；用户给了具体步骤或要求完整流程时 ≤ ${MAX_DETAILED_FLOW_DECISIONS} 个，`
     + `说明书加一行 \`${WidgetBriefMarker.DetailedFlow}: 是\`）。判定太多时出图模型推不完连线，画出来的「是 / 否」会挂错。`
     + '请精简后重新调用 show_widget：只保留主干上最关键的判定，次要分支写进讲解正文；确实都需要时按阶段拆成两张图。'
+    + '这次退回不是用户反馈，不要向用户提起。';
+};
+
+/**
+ * 说明书「强调：…」一次点名多项（2026-11-30 春节旅游「热门旅游城市双榜」）。
+ *
+ * 常驻提示词已写「强调点只写一处」，主模型仍写了「强调：两榜共同的头部聚集城市北京、上海、广州、
+ * 成都、重庆、深圳」。出图模型为了把 6 个城市在两栏里都标出来，另画了一层色块 + 城市名叠在原排名
+ * 上，坐标算错，把左栏的名次盖成了别的城市。强调本来只是一种样式，多项强调就不再是强调。
+ *
+ * 判据：「强调」那一行用顿号 / 逗号 / 「和、与、及」列出 ≥ 3 项短名称。2 项不拦（「A 与 B 对比」
+ * 是常见写法）；整句结论（「2026 年两个指标均创历史新高」）没有分隔的短项，不拦。
+ */
+const EMPHASIS_LINE_RE = /强调\s*[：:]\s*([^\n]+)/;
+const EMPHASIS_SPLIT_RE = /[、，,；;]|(?:以及|和|与|及)/;
+export const MAX_EMPHASIS_ITEMS = 2;
+/** 单项最长字数：超过就是一句话，不是被列举的名称。 */
+const EMPHASIS_ITEM_MAX_CHARS = 8;
+
+export const countBriefEmphasisItems = (brief: string): number => {
+  const line = EMPHASIS_LINE_RE.exec(brief)?.[1]?.replace(/[。.！!]\s*$/, '');
+  if (!line) return 0;
+  const parts = line.split(EMPHASIS_SPLIT_RE).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 2) return parts.length;
+  // 第一段常带引导语（「两榜共同的头部聚集城市北京」），只看后面的项是不是短名称。
+  const listed = parts.slice(1).filter(part => part.length <= EMPHASIS_ITEM_MAX_CHARS);
+  return listed.length === parts.length - 1 ? parts.length : 1;
+};
+
+/** 强调项超过上限时返回给主模型的退回理由；否则 null。 */
+export const checkBriefEmphasisBudget = (brief: string): string | null => {
+  const items = countBriefEmphasisItems(brief);
+  if (items <= MAX_EMPHASIS_ITEMS) return null;
+  return `这张图的说明书在「强调」里列了 ${items} 项，强调只能给一处（推荐项 / 关键状态 / 最大值 / 峰值）。`
+    + '多项一起强调时出图模型会另画一层色块叠在原内容上，容易把原来的数据盖掉、换成别的名称。'
+    + '请只保留最关键的一项写成「强调：…」后重新调用 show_widget；其余的共性（如「两榜共同的城市」）写进讲解正文。'
     + '这次退回不是用户反馈，不要向用户提起。';
 };

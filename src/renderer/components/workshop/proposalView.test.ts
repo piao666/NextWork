@@ -9,7 +9,10 @@ import {
   displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
+  formatProposalDateTime,
+  formatProposalDetailContent,
   listStatusTextClass,
+  shouldShowSupportFileCount,
 } from './proposalView';
 
 // skill.ts 的翻译兜底链只消费 authService.getAccessToken（须登录）；
@@ -446,5 +449,85 @@ describe('canShowRollbackAction —— 待处理态不显示「回退上一版�
     for (const status of ['rejected', 'quarantined', 'stale'] as const) {
       expect(canShowRollbackAction(entry({ status }))).toBe(false);
     }
+  });
+});
+
+describe('formatProposalDetailContent —— 看板详情正文 date 行换算成年月日时分秒', () => {
+  // 2026-12-01 用户：「看板里面详细：日期处理」——引擎把 ISO 串原样渲染在正文块顶部。
+  const head = (date: string): string =>
+    ['---', 'name: "stock-explorer"', 'description: "Quick market read."', 'status: proposal',
+      'version: "v3"', `date: ${date}`, '---', '', '# Stock Information Explorer', ''].join('\n');
+
+  test('date 行换成「年-月-日 时:分:秒」，按本机时区换算', () => {
+    const iso = '2026-12-01T09:13:06.261Z';
+    const out = formatProposalDetailContent(head(`"${iso}"`));
+    const lines = out.split('\n');
+    expect(lines[5]).toBe(`date: "${formatProposalDateTime(iso)}"`);
+    // 与 new Date(...) 的本机时区分量逐项一致（不写死时区，任何机器上跑都成立）。
+    const d = new Date(iso);
+    expect(lines[5]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+    expect(lines[5]).toContain(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+    // 毫秒与 Z 标记不再出现。
+    expect(lines[5]).not.toMatch(/[.Z]/);
+  });
+
+  test('frontmatter 其它行与正文逐字不动', () => {
+    const before = head('"2026-12-01T09:13:06.261Z"');
+    const after = formatProposalDetailContent(before);
+    const a = after.split('\n');
+    const b = before.split('\n');
+    expect(a.length).toBe(b.length);
+    a.forEach((line, index) => {
+      if (index !== 5) expect(line).toBe(b[index]);
+    });
+  });
+
+  test('只认行首的 date: —— 正文里的 date: 说明不碰', () => {
+    const content = head('"2026-12-01T09:13:06.261Z"')
+      + '\nupdated date: "2026-12-01T09:13:06.261Z"\n- date: "2026-12-01T09:13:06.261Z"\n';
+    const out = formatProposalDetailContent(content).split('\n');
+    expect(out[5]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+    expect(out[10]).toBe('updated date: "2026-12-01T09:13:06.261Z"');
+    // 列表项的 `- ` 前缀使 date 不在行首，但前导空白被允许 —— 断言其保持原样。
+    expect(out[11]).toBe('- date: "2026-12-01T09:13:06.261Z"');
+  });
+
+  test('无毫秒 / 带时区偏移的 ISO 串同样换算', () => {
+    const out = formatProposalDetailContent('---\ndate: "2026-12-01T17:13:06+08:00"\n---\n');
+    expect(out.split('\n')[1]).toBe(`date: "${formatProposalDateTime('2026-12-01T17:13:06+08:00')}"`);
+    const out2 = formatProposalDetailContent('---\ndate: "2026-12-01T09:13:06Z"\n---\n');
+    expect(out2.split('\n')[1]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+  });
+
+  test('值不是合法日期时保留引擎原文，不把这一行弄空', () => {
+    // 形状像 ISO 但月份越界 ⇒ Date.parse 为 NaN ⇒ 原样保留。
+    const bad = '---\ndate: "2026-13-45T09:13:06Z"\n---\n';
+    expect(formatProposalDetailContent(bad)).toBe(bad);
+  });
+
+  test('空内容 / 没有日期行时原样返回', () => {
+    expect(formatProposalDetailContent('')).toBe('');
+    const noDate = '---\nname: "x"\n---\n\nbody\n';
+    expect(formatProposalDetailContent(noDate)).toBe(noDate);
+  });
+
+  test('formatProposalDateTime 解析失败给空串', () => {
+    expect(formatProposalDateTime('not-a-date')).toBe('');
+    expect(formatProposalDateTime(undefined)).toBe('');
+  });
+});
+
+describe('shouldShowSupportFileCount —— 支持文件为 0 就不显示', () => {
+  // 2026-12-01 用户：「支持文件如果是0，就不显示」（推翻 10-28「0 也显示」）。
+  test('0 个 / 没有该字段 / record 未到 ⇒ 不显示', () => {
+    expect(shouldShowSupportFileCount({ supportFiles: [] })).toBe(false);
+    expect(shouldShowSupportFileCount({})).toBe(false);
+    expect(shouldShowSupportFileCount(null)).toBe(false);
+    expect(shouldShowSupportFileCount(undefined)).toBe(false);
+  });
+
+  test('≥1 个才显示', () => {
+    expect(shouldShowSupportFileCount({ supportFiles: [{ path: 'references/a.md' }] })).toBe(true);
+    expect(shouldShowSupportFileCount({ supportFiles: [{ path: 'a' }, { path: 'b' }] })).toBe(true);
   });
 });

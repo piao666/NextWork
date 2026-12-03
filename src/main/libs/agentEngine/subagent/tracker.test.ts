@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { SubagentMessageStore } from '../../../subagentMessageStore';
 import { SubagentRunStore } from '../../../subagentRunStore';
+import { collectBackfillableHistoryToolEntries } from './historyBackfill';
 import { type GatewayClientLike, SubagentTracker } from './tracker';
 
 let db: BetterSqlite3.Database;
@@ -622,6 +623,563 @@ test('Invalid taskName spawn drops the placeholder row instead of recording an e
   const retryRun = runStore.getSubagentRun('call-spawn-taskname-retry');
   expect(retryRun?.status).toBe('running');
   expect(retryRun?.sessionKey).toBe('agent:main:subagent:0b6b356e');
+});
+
+// 2026-11-27 诊断包「权证信息采集-子智能体失败」（会话 e3c8ac06）同族第三洞：
+// 模型连发 7 个 spawn，第 6、7 个撞并发闸（status=forbidden，5/5）。子会话从未
+// 创建（session_key 为空），模型在 yield 唤醒轮里重派即成功。0s 假失败行不得进面板。
+test('max-active-children spawn drops the placeholder row instead of recording an error', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const rejected = JSON.stringify({
+    status: 'forbidden',
+    error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+    role: 'main',
+  });
+
+  tracker.onToolStart('call-spawn-cap-6', {
+    agentId: 'main',
+    task: '提取 job-006',
+    label: 'certify-job-006',
+  }, 'parent-1');
+  expect(runStore.getSubagentRun('call-spawn-cap-6')?.status).toBe('running');
+
+  tracker.onSpawnResult('call-spawn-cap-6', rejected, { agentId: 'main', label: 'certify-job-006' });
+
+  // 子代理从未启动：占位行撤掉，不留 error 终态行。
+  expect(runStore.getSubagentRun('call-spawn-cap-6')).toBeNull();
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([]);
+});
+
+test('history replay of a max-active-children spawn clears the persisted error row', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const toolCallId = 'chatcmpl-tool-991e2e050bd2c45b';
+  // 存量脏行：改动前落库的 0s 假失败（error、无 session_key）。
+  runStore.insertSubagentRun({
+    id: toolCallId,
+    parentSessionId: 'parent-1',
+    sessionKey: null,
+    agentId: 'main',
+    task: '提取 job-006',
+    label: 'certify-job-006',
+    status: 'error',
+    createdAt: 1_795_682_663_961,
+    endedAt: 1_795_682_663_972,
+  });
+
+  tracker.onHistorySpawnResult({
+    toolCallId,
+    args: { agentId: 'main', task: '提取 job-006', label: 'certify-job-006' },
+    resultText: JSON.stringify({
+      status: 'forbidden',
+      error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+      role: 'main',
+    }),
+    parentSessionId: 'parent-1',
+  });
+
+  expect(runStore.getSubagentRun(toolCallId)).toBeNull();
+});
+
+test('duplicate-row gate: realtime spawn is never deduped against itself when its result is delivered twice', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const accepted = JSON.stringify({ status: 'accepted', childSessionKey: 'agent:main:subagent:dup-1' });
+
+  tracker.onToolStart('inner-1', { agentId: 'main', task: 't' }, 'parent-1');
+  tracker.onSpawnResult('inner-1', accepted, { agentId: 'main', task: 't' });
+  // 同一进程内终态回填再喂一遍同一结果（另一条通道 / 另一个 id 都试）。
+  tracker.onBackfillResult('inner-1', accepted);
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([
+    expect.objectContaining({ id: 'inner-1', status: 'running', sessionKey: 'agent:main:subagent:dup-1' }),
+  ]);
+});
+
+test('duplicate-row gate: a wrapped replay of a spawn already tracked in this process does not add a second row', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const childSessionKey = 'agent:main:subagent:dup-2';
+  // 实时路径先入账（内层 id）。
+  tracker.onToolStart('tool_search_code:outer-2:sessions_spawn:1', { agentId: 'main', task: 't', label: 'job' }, 'parent-1');
+  tracker.onSpawnResult(
+    'tool_search_code:outer-2:sessions_spawn:1',
+    JSON.stringify({ status: 'accepted', childSessionKey }),
+    { agentId: 'main', label: 'job' },
+  );
+  // 同一进程的终态回填带外层 id 再来一次。
+  tracker.onHistorySpawnResult({
+    toolCallId: 'outer-2',
+    args: { agentId: 'main', task: 't', label: 'job' },
+    resultText: JSON.stringify({ status: 'accepted', childSessionKey }),
+    parentSessionId: 'parent-1',
+  });
+
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([
+    expect.objectContaining({ id: 'tool_search_code:outer-2:sessions_spawn:1', status: 'running', sessionKey: childSessionKey }),
+  ]);
+  expect(runStore.getSubagentRun('outer-2')).toBeNull();
+});
+
+test('duplicate-row gate: an identical childSessionKey under another parent session is not merged', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const childSessionKey = 'agent:main:subagent:shared';
+  runStore.insertSubagentRun({
+    id: 'legacy-other-parent',
+    parentSessionId: 'parent-OTHER',
+    sessionKey: childSessionKey,
+    agentId: 'main',
+    task: 't',
+    label: 'other',
+    status: 'done',
+    createdAt: 1,
+    endedAt: 2,
+  });
+
+  tracker.onHistorySpawnResult({
+    toolCallId: 'outer-3',
+    args: { agentId: 'main', task: 't', label: 'mine' },
+    resultText: JSON.stringify({ status: 'accepted', childSessionKey }),
+    parentSessionId: 'parent-1',
+  });
+
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([
+    expect.objectContaining({ id: 'outer-3', status: 'running', sessionKey: childSessionKey, label: 'mine' }),
+  ]);
+  expect(runStore.getSubagentRun('legacy-other-parent')?.status).toBe('done');
+});
+
+// 存量清理：改动前库里的假失败行用的是**内层** id（实时事件流登记的
+// `tool_search_code:<外层id>:sessions_spawn:<n>`），历史重放带的是外层 id。
+// 撤行时要顺带把同一父会话下、子会话从未创建（error + 无 session_key）的内层行清掉。
+test('history replay of a rejected wrapped spawn also drops the legacy inner-id error row', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const outer = 'chatcmpl-tool-991e2e050bd2c45b';
+  const inner = 'tool_search_code:chatcmpl-tool-991e2e050bd2c45b:sessions_spawn:7';
+  runStore.insertSubagentRun({
+    id: inner,
+    parentSessionId: 'parent-1',
+    sessionKey: null,
+    agentId: 'main',
+    task: '提取 job-006',
+    label: 'certify-job-006',
+    status: 'error',
+    createdAt: 1_795_682_663_962,
+    endedAt: 1_795_682_663_972,
+  });
+
+  tracker.onHistorySpawnResult({
+    toolCallId: outer,
+    args: { agentId: 'main', task: '提取 job-006', label: 'certify-job-006' },
+    resultText: JSON.stringify({
+      status: 'forbidden',
+      error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+      role: 'main',
+    }),
+    parentSessionId: 'parent-1',
+  });
+
+  expect(runStore.getSubagentRun(outer)).toBeNull();
+  expect(runStore.getSubagentRun(inner)).toBeNull();
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([]);
+});
+
+test('legacy inner-id cleanup is narrow: other spawns, other parents, and real child sessions survive', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const outer = 'chatcmpl-tool-991e2e050bd2c45b';
+  const capError = JSON.stringify({
+    status: 'forbidden',
+    error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+  });
+  const keep = [
+    // 另一次 spawn 的内层行（外层 id 不同）
+    { id: 'tool_search_code:chatcmpl-tool-OTHER1:sessions_spawn:9', parentSessionId: 'parent-1', sessionKey: null, status: 'error' as const },
+    // 同外层 id 但属于别的父会话
+    { id: `${'tool_search_code:' + outer + ':sessions_spawn:7'}`, parentSessionId: 'parent-OTHER', sessionKey: null, status: 'error' as const },
+    // 同外层 id 前缀、子会话真建过（带 session_key）——哪怕是 error 也不碰
+    { id: `${'tool_search_code:' + outer + ':sessions_spawn:7'}`, parentSessionId: 'parent-1', sessionKey: 'agent:main:subagent:real', status: 'error' as const },
+    // 同外层 id 前缀、正在跑
+    { id: `${'tool_search_code:' + outer + ':sessions_spawn:8'}`, parentSessionId: 'parent-1', sessionKey: null, status: 'running' as const },
+  ];
+  for (const [index, row] of keep.entries()) {
+    runStore.insertSubagentRun({
+      id: row.id,
+      parentSessionId: row.parentSessionId,
+      sessionKey: row.sessionKey,
+      agentId: 'main',
+      task: `t${index}`,
+      label: `l${index}`,
+      status: row.status,
+      createdAt: 1000 + index,
+    });
+  }
+
+  tracker.onHistorySpawnResult({
+    toolCallId: outer,
+    args: { agentId: 'main', task: 't' },
+    resultText: capError,
+    parentSessionId: 'parent-1',
+  });
+
+  // 四条全部保留。
+  for (const row of keep) {
+    expect(runStore.getSubagentRun(row.id)?.status).toBe(row.status);
+  }
+  expect(runStore.getSubagentRun(outer)).toBeNull();
+  // 带 session_key 的那条 sessionKey 没被改坏。
+  expect(
+    runStore.getSubagentRun('tool_search_code:chatcmpl-tool-991e2e050bd2c45b:sessions_spawn:7')?.sessionKey,
+  ).toBe('agent:main:subagent:real');
+});
+
+test('the realtime (inner-id) reject path does not scan for legacy rows and does not blacklist the inner id', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const inner = 'tool_search_code:chatcmpl-tool-991e2e050bd2c45b:sessions_spawn:7';
+  tracker.onToolStart(inner, { agentId: 'main', task: 't', label: 'certify-job-006' }, 'parent-1');
+  tracker.onSpawnResult(inner, JSON.stringify({
+    status: 'forbidden',
+    error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+  }), { agentId: 'main', label: 'certify-job-006' });
+
+  expect(runStore.getSubagentRun(inner)).toBeNull();
+  // 内层 id 不进拉黑名单：同 id 的后续事件仍按常规处理，不会被静默吞掉。
+  expect(tracker.listSubagentRuns('parent-1')).toEqual([]);
+});
+
+test('e2e e3c8ac06: full-session replay replaces both legacy error rows with the real respawned runs', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const parent = 'e3c8ac06-8c2d-426d-91a8-1b03b2ee3d48';
+  // 改动前库里的 7 行（全部内层 id，形状取自用户机 subagent-runs.jsonl）。
+  const legacy = [
+    ['tool_search_code:chatcmpl-tool-afd4f811bd4444b9:sessions_spawn:2', 'certify-job-001', 'agent:twin:subagent:14606ddb', 1_795_682_646_090],
+    ['tool_search_code:chatcmpl-tool-bd6f2a402dfa7758:sessions_spawn:3', 'certify-job-002', 'agent:twin:subagent:8fb2e0fe', 1_795_682_646_094],
+    ['tool_search_code:chatcmpl-tool-ac5b0b8712556075:sessions_spawn:4', 'certify-job-003', 'agent:twin:subagent:4dbc90a3', 1_795_682_646_096],
+    ['tool_search_code:chatcmpl-tool-973016d533428338:sessions_spawn:5', 'certify-job-004', 'agent:twin:subagent:f22c2295', 1_795_682_646_098],
+    ['tool_search_code:chatcmpl-tool-a27b6458c68bda17:sessions_spawn:6', 'certify-job-005', 'agent:twin:subagent:dd9e7594', 1_795_682_646_100],
+    ['tool_search_code:chatcmpl-tool-991e2e050bd2c45b:sessions_spawn:7', 'certify-job-006', null, 1_795_682_663_962],
+    ['tool_search_code:chatcmpl-tool-8a4a155e065a01c1:sessions_spawn:8', 'certify-job-007', null, 1_795_682_663_965],
+  ] as const;
+  for (const [id, label, sessionKey, createdAt] of legacy) {
+    runStore.insertSubagentRun({
+      id, parentSessionId: parent, sessionKey, agentId: 'twin', task: label, label,
+      status: sessionKey ? 'done' : 'error', createdAt, endedAt: createdAt + 1,
+    });
+  }
+
+  // 升级后重放该会话历史（真实形状）：5 个首轮成功 + 2 个并发满被拒 + 2 个唤醒轮重派。
+  const wrappedCall = (id: string, label: string) => ({
+    type: 'toolCall', id, name: 'tool_call',
+    arguments: { id: 'openclaw:core:sessions_spawn', args: { task: label, agentId: 'twin', label } },
+  });
+  const wrappedResult = (id: string, inner: Record<string, unknown>, ts: number, isError = false) => ({
+    role: 'toolResult', toolCallId: id, toolName: 'tool_call', timestamp: ts, isError,
+    content: [{ type: 'text', text: JSON.stringify({
+      tool: { id: 'openclaw:core:sessions_spawn', name: 'sessions_spawn' },
+      result: { content: [{ type: 'text', text: JSON.stringify(inner) }] },
+    }) }],
+  });
+  const capReject = {
+    status: 'forbidden',
+    error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+  };
+  const history = [
+    { role: 'user', content: '权证信息采集' },
+    { role: 'assistant', content: [wrappedCall('chatcmpl-tool-afd4f811bd4444b9', 'certify-job-001')] },
+    wrappedResult('chatcmpl-tool-afd4f811bd4444b9', { status: 'accepted', childSessionKey: 'agent:twin:subagent:14606ddb' }, 1),
+    { role: 'assistant', content: [wrappedCall('chatcmpl-tool-991e2e050bd2c45b', 'certify-job-006')] },
+    wrappedResult('chatcmpl-tool-991e2e050bd2c45b', capReject, 2, true),
+    { role: 'assistant', content: [wrappedCall('chatcmpl-tool-8a4a155e065a01c1', 'certify-job-007')] },
+    wrappedResult('chatcmpl-tool-8a4a155e065a01c1', capReject, 3, true),
+    { role: 'assistant', content: [wrappedCall('chatcmpl-tool-8dcd5058121fa4a7', 'certify-job-006')] },
+    wrappedResult('chatcmpl-tool-8dcd5058121fa4a7', { status: 'accepted', childSessionKey: 'agent:twin:subagent:ac80e342' }, 1_795_682_932_225),
+    { role: 'assistant', content: [wrappedCall('chatcmpl-tool-bd4e50a1cefff858', 'certify-job-007')] },
+    wrappedResult('chatcmpl-tool-bd4e50a1cefff858', { status: 'accepted', childSessionKey: 'agent:twin:subagent:d5eede0e' }, 1_795_682_932_232),
+  ];
+  for (const entry of collectBackfillableHistoryToolEntries(history)) {
+    if (entry.toolName !== 'sessions_spawn') continue;
+    tracker.onHistorySpawnResult({
+      toolCallId: entry.toolCallId,
+      args: entry.args,
+      resultText: entry.resultText,
+      parentSessionId: parent,
+      createdAt: entry.resultTimestamp,
+    });
+  }
+
+  const runs = tracker.listSubagentRuns(parent);
+  // 两条存量假失败消失；两条真实重派入账（带 sessionKey）；首轮 5 条成功行原样保留。
+  expect(runs.filter(run => run.label === 'certify-job-006').map(run => [run.status, run.sessionKey])).toEqual([
+    ['running', 'agent:twin:subagent:ac80e342'],
+  ]);
+  expect(runs.filter(run => run.label === 'certify-job-007').map(run => [run.status, run.sessionKey])).toEqual([
+    ['running', 'agent:twin:subagent:d5eede0e'],
+  ]);
+  expect(runs.filter(run => /^certify-job-00[1-5]$/.test(run.label ?? ''))).toHaveLength(5);
+  expect(runs.filter(run => /^certify-job-00[1-5]$/.test(run.label ?? '')).every(run => run.status === 'done')).toBe(true);
+  expect(runs).toHaveLength(7);
+  expect(runs.some(run => run.status === 'error')).toBe(false);
+});
+
+test('a spawn rejected for another reason still records an error (narrow gate)', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  tracker.onToolStart('call-spawn-other', { agentId: 'main', task: 'x' }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-other', JSON.stringify({
+    status: 'forbidden',
+    error: 'agentId "ghost" is not a configured agent',
+  }), { agentId: 'main', task: 'x' });
+
+  // 不在窄判据内的 forbidden：保持原 error 语义。
+  expect(runStore.getSubagentRun('call-spawn-other')?.status).toBe('error');
+});
+
+test('an accepted spawn still records running even though its error text is absent (gate needs !accepted)', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+
+  tracker.onToolStart('call-spawn-ok', { agentId: 'main', task: 'x' }, 'parent-1');
+  tracker.onSpawnResult('call-spawn-ok', JSON.stringify({
+    status: 'accepted',
+    childSessionKey: 'agent:main:subagent:ok',
+    note: 'has reached max active children is a phrase that could appear in a note',
+  }), { agentId: 'main', task: 'x' });
+
+  expect(runStore.getSubagentRun('call-spawn-ok')?.status).toBe('running');
+});
+
+// 2026-11-27 诊断包「权证信息采集-子智能体失败」端到端复刻（会话 e3c8ac06）：
+// 主智能体连发 7 个 spawn，第 6、7 个撞并发闸；sessions_yield 后在唤醒轮
+// （事件不广播，只剩 chat.history 回填）重派 job-006/007 并成功。
+// 形状取自用户机 transcript-events：tool-search 把真实调用包成 tool_call，
+// 真实结果在 result.content[0].text 里。
+test('e2e e3c8ac06: wake-turn respawn is tracked and the concurrency-reject rows are gone', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const parent = 'e3c8ac06-8c2d-426d-91a8-1b03b2ee3d48';
+  const wrappedSpawnCall = (toolCallId: string, job: string) => ({
+    type: 'toolCall',
+    id: toolCallId,
+    name: 'tool_call',
+    arguments: {
+      id: 'openclaw:core:sessions_spawn',
+      args: { task: `你是权证采集的证种子智能体…${job}`, agentId: 'twin-1', label: job, cleanup: 'keep' },
+    },
+  });
+  const wrappedSpawnResult = (toolCallId: string, inner: Record<string, unknown>, timestamp: number) => ({
+    role: 'toolResult',
+    toolCallId,
+    toolName: 'tool_call',
+    timestamp,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        tool: { id: 'openclaw:core:sessions_spawn', source: 'openclaw', name: 'sessions_spawn' },
+        result: { content: [{ type: 'text', text: JSON.stringify(inner) }], details: {} },
+      }),
+    }],
+  });
+  const capReject = {
+    status: 'forbidden',
+    error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+    role: 'twin-1',
+  };
+
+  // ── 第一轮：第 6、7 个 spawn 撞并发闸（实时事件流，内层 toolCallId）──
+  for (const [innerId, job] of [
+    ['tool_search_code:chatcmpl-tool-991e2e050bd2c45b:sessions_spawn:7', 'certify-job-006'],
+    ['tool_search_code:chatcmpl-tool-8a4a155e065a01c1:sessions_spawn:8', 'certify-job-007'],
+  ] as const) {
+    tracker.onToolStart(innerId, { agentId: 'twin-1', task: job, label: job }, parent);
+    tracker.onSpawnResult(innerId, JSON.stringify(capReject), { agentId: 'twin-1', label: job });
+  }
+  expect(tracker.listSubagentRuns(parent)).toEqual([]);
+
+  // ── 唤醒轮：重派成功。事件不广播，只剩终态 chat.history 回填 ──
+  const wakeHistory = [
+    { role: 'user', content: '权证信息采集' },
+    { role: 'assistant', content: [wrappedSpawnCall('chatcmpl-tool-8dcd5058121fa4a7', 'certify-job-006')] },
+    { role: 'assistant', content: [wrappedSpawnCall('chatcmpl-tool-bd4e50a1cefff858', 'certify-job-007')] },
+    wrappedSpawnResult('chatcmpl-tool-8dcd5058121fa4a7', {
+      status: 'accepted',
+      childSessionKey: 'agent:twin-1:subagent:ac80e342-aa7f-4f83-b630-64e0f5171df1',
+      runId: 'c9a6510c-22b5-48e9-ba06-03017a8fefe4',
+      mode: 'run',
+    }, 1_795_682_932_225),
+    wrappedSpawnResult('chatcmpl-tool-bd4e50a1cefff858', {
+      status: 'accepted',
+      childSessionKey: 'agent:twin-1:subagent:d5eede0e-6082-45b8-8d29-b36b6745e5d1',
+      runId: '38a8fb93-31ba-470c-a2ad-6eb0a16bbe11',
+      mode: 'run',
+    }, 1_795_682_932_232),
+  ];
+  for (const entry of collectBackfillableHistoryToolEntries(wakeHistory)) {
+    if (entry.toolName !== 'sessions_spawn') continue;
+    tracker.onHistorySpawnResult({
+      toolCallId: entry.toolCallId,
+      args: entry.args,
+      resultText: entry.resultText,
+      parentSessionId: parent,
+      createdAt: entry.resultTimestamp,
+    });
+  }
+
+  const runs = tracker.listSubagentRuns(parent);
+  expect(runs.map(run => [run.label, run.status])).toEqual([
+    ['certify-job-006', 'running'],
+    ['certify-job-007', 'running'],
+  ]);
+  expect(runs.map(run => run.sessionKey)).toEqual([
+    'agent:twin-1:subagent:ac80e342-aa7f-4f83-b630-64e0f5171df1',
+    'agent:twin-1:subagent:d5eede0e-6082-45b8-8d29-b36b6745e5d1',
+  ]);
+  // createdAt 用引擎结果时刻，行序落在第一轮那批之后。
+  expect(runs[0].createdAt).toBe(1_795_682_932_225);
+
+  // ── 子会话终态事件晚于回填到达：按 sessionKey 命中，收口 done ──
+  expect(tracker.tryMarkTerminalFromSessionKey(
+    'agent:twin-1:subagent:ac80e342-aa7f-4f83-b630-64e0f5171df1',
+    'done',
+  )).toBe(true);
+  expect(tracker.listSubagentRuns(parent).map(run => run.status)).toEqual(['done', 'running']);
+
+  // ── 另一条的终态事件早已丢掉（回填前就到了）：引擎任务账本对账兜底 ──
+  tracker.onTaskEvent({
+    action: 'upserted',
+    task: {
+      childSessionKey: 'agent:twin-1:subagent:d5eede0e-6082-45b8-8d29-b36b6745e5d1',
+      status: 'completed',
+      endedAt: 1_795_683_057_856,
+    },
+  });
+  const settled = tracker.listSubagentRuns(parent);
+  expect(settled.map(run => run.status)).toEqual(['done', 'done']);
+  expect(settled[1].endedAt).toBe(1_795_683_057_856);
+});
+
+test('e2e e3c8ac06: replaying the same wake history twice is idempotent (no duplicate rows)', () => {
+  const tracker = new SubagentTracker(runStore, messageStore, () => null);
+  const parent = 'parent-replay';
+  const history = [
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: [{
+        type: 'toolCall',
+        id: 'chatcmpl-tool-8dcd5058121fa4a7',
+        name: 'tool_call',
+        arguments: { id: 'openclaw:core:sessions_spawn', args: { task: 't', agentId: 'main', label: 'certify-job-006' } },
+      }],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'chatcmpl-tool-8dcd5058121fa4a7',
+      toolName: 'tool_call',
+      timestamp: 1_795_682_932_225,
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          tool: { id: 'openclaw:core:sessions_spawn' },
+          result: { content: [{ type: 'text', text: JSON.stringify({ status: 'accepted', childSessionKey: 'agent:main:subagent:ac80' }) }] },
+        }),
+      }],
+    },
+  ];
+
+  // 终态回填、deferred completion、重连全量同步会各喂一次同样的历史。
+  for (let round = 0; round < 3; round++) {
+    for (const entry of collectBackfillableHistoryToolEntries(history)) {
+      if (entry.toolName !== 'sessions_spawn') continue;
+      tracker.onHistorySpawnResult({
+        toolCallId: entry.toolCallId,
+        args: entry.args,
+        resultText: entry.resultText,
+        parentSessionId: parent,
+        createdAt: entry.resultTimestamp,
+      });
+    }
+  }
+
+  const runs = tracker.listSubagentRuns(parent);
+  expect(runs).toHaveLength(1);
+  expect(runs[0]).toMatchObject({ status: 'running', sessionKey: 'agent:main:subagent:ac80', label: 'certify-job-006' });
+});
+
+// 子会话终态事件早于回填到达而被丢弃：历史重建入库后要主动对一次引擎任务账本，
+// 已完成的当场收口 done，不能挂「运行中」等到下次重连。
+test('history-rebuilt spawn triggers an engine reconcile that settles an already-finished child', async () => {
+  const tasksList = vi.fn(async () => ({
+    tasks: [{
+      childSessionKey: 'agent:main:subagent:ac80e342',
+      status: 'completed',
+      endedAt: 1_795_683_011_999,
+    }],
+  }));
+  const tracker = new SubagentTracker(
+    runStore,
+    messageStore,
+    () => ({ request: tasksList }) as unknown as GatewayClientLike,
+  );
+
+  tracker.onHistorySpawnResult({
+    toolCallId: 'chatcmpl-tool-8dcd5058121fa4a7',
+    args: { agentId: 'main', task: 't', label: 'certify-job-006' },
+    resultText: JSON.stringify({
+      status: 'accepted',
+      childSessionKey: 'agent:main:subagent:ac80e342',
+    }),
+    parentSessionId: 'parent-1',
+    createdAt: 1_795_682_932_225,
+  });
+
+  // 入库为 running，然后发起对账。
+  expect(runStore.getSubagentRun('chatcmpl-tool-8dcd5058121fa4a7')?.status).toBe('running');
+  await vi.waitFor(() => {
+    expect(runStore.getSubagentRun('chatcmpl-tool-8dcd5058121fa4a7')?.status).toBe('done');
+  });
+  expect(tasksList).toHaveBeenCalledWith('tasks.list', { limit: 500 }, { timeoutMs: 30_000 });
+  expect(runStore.getSubagentRun('chatcmpl-tool-8dcd5058121fa4a7')?.endedAt).toBe(1_795_683_011_999);
+});
+
+// 仍在跑的子任务：对账不得误伤（引擎侧 running → 不动），也绝不凭空判死。
+test('history-rebuilt spawn reconcile leaves a still-running child untouched', async () => {
+  const tasksList = vi.fn(async () => ({
+    tasks: [{ childSessionKey: 'agent:main:subagent:still-run', status: 'running' }],
+  }));
+  const tracker = new SubagentTracker(
+    runStore,
+    messageStore,
+    () => ({ request: tasksList }) as unknown as GatewayClientLike,
+  );
+
+  tracker.onHistorySpawnResult({
+    toolCallId: 'chatcmpl-tool-run',
+    args: { agentId: 'main', task: 't' },
+    resultText: JSON.stringify({ status: 'accepted', childSessionKey: 'agent:main:subagent:still-run' }),
+    parentSessionId: 'parent-1',
+  });
+  await vi.waitFor(() => expect(tasksList).toHaveBeenCalled());
+  // 给对账的 await 一轮事件循环落定。
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  expect(runStore.getSubagentRun('chatcmpl-tool-run')).toMatchObject({ status: 'running', endedAt: null });
+});
+
+// 被拒（无 childSessionKey）的 spawn 不发起对账——没有可对账的行，别白打网关。
+test('a rejected history spawn does not trigger an engine reconcile', async () => {
+  const tasksList = vi.fn(async () => ({ tasks: [] }));
+  const tracker = new SubagentTracker(
+    runStore,
+    messageStore,
+    () => ({ request: tasksList }) as unknown as GatewayClientLike,
+  );
+
+  tracker.onHistorySpawnResult({
+    toolCallId: 'chatcmpl-tool-rej',
+    args: { agentId: 'main', task: 't' },
+    resultText: JSON.stringify({
+      status: 'forbidden',
+      error: 'sessions_spawn has reached max active children for this session (5/5; agents.defaults.subagents.maxChildrenPerAgent).',
+    }),
+    parentSessionId: 'parent-1',
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  expect(tasksList).not.toHaveBeenCalled();
+  expect(runStore.getSubagentRun('chatcmpl-tool-rej')).toBeNull();
 });
 
 // ── 引擎任务账本桥接（2026-11-18 会话 e5ad5292 翻案） ──────────────────────

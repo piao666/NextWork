@@ -6,6 +6,10 @@ import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import type { CliDeps } from "../../cli/outbound-send-deps.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createLazyImportLoader } from "../../shared/lazy-promise.js";
+import {
+  buildCronLongOutputDirective,
+  isCronLongOutputCommand,
+} from "./long-output-policy.js";
 import type {
   CronAgentExecutionPhaseUpdate,
   CronAgentExecutionStarted,
@@ -166,6 +170,12 @@ export function appendCronUnattendedRunPreamble(
     deliveryAnnounced?: boolean;
     /** 用户手动触发的测试运行：要求必须实际执行并交付，不回 NO_REPLY。 */
     userInvoked?: boolean;
+    /**
+     * 任务正文声明的产出规模达到门槛（行数 ≥ 60 或字数 ≥ 3000，判据见
+     * long-output-policy.ts）时为 true：追加分段输出规则。默认 false —— 其余任务的
+     * 前言与改造前逐字一致。
+     */
+    longOutput?: boolean;
   },
 ) {
   const core = `这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 ${SILENT_REPLY_TOKEN}。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。`;
@@ -215,5 +225,9 @@ export function appendCronUnattendedRunPreamble(
   const userInvokedLine = opts.userInvoked
     ? "本轮为用户手动触发的测试运行：必须按当前时间实际执行任务并给出结果，不要回复 NO_REPLY。"
     : "";
-  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}${announced}${userInvokedLine}`;
+  // 长产物分段规则（2026-12-01，来由见 long-output-policy.ts）：只对正文声明了
+  // 规模的任务追加，放在 announced 段之后 —— 「最终回复的正文就是要送给对方的内容」
+  // 这句在前，模型才知道分段是投递正文的一部分，而不是另起一份材料。
+  const longOutputDirective = opts.longOutput ? buildCronLongOutputDirective() : "";
+  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}${announced}${longOutputDirective}${userInvokedLine}`;
 }

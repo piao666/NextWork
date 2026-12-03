@@ -789,6 +789,76 @@ describe("skill_workshop tool", () => {
     ).resolves.toBe(0x0a);
   });
 
+  it("keeps proposal lifecycle decisions with the user in autonomous mode propose", async () => {
+    // 【2026-12-02】propose = 只出提案，采纳/不采纳由用户在工坊界面手动确认。
+    // 现场：Mac dev，模型建完 poetry-generator 提案 44 秒后自己调 apply，用户没点过采纳。
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-propose-operator-");
+    const tool = createSkillWorkshopTool({
+      workspaceDir,
+      agentId: "main",
+      config: { skills: { workshop: { autonomous: { mode: "propose" } } } },
+    });
+    const created = await tool.execute("call-create", {
+      action: "create",
+      name: "Operator Decides",
+      description: "Proposals stay pending until the user decides",
+      proposal_content: "# Operator Decides\n\nWait for the user.\n",
+    });
+    const proposalId = (created.details as { id: string }).id;
+    expect(created.details).toMatchObject({ status: "pending" });
+
+    for (const action of ["apply", "reject", "quarantine"] as const) {
+      await expect(
+        tool.execute(`call-${action}`, { action, proposal_id: proposalId }),
+      ).rejects.toThrow(
+        `this Skill Workshop session cannot ${action} a proposal: autonomous mode propose keeps proposals pending until the user decides in Skill Workshop`,
+      );
+    }
+
+    // 技能没有落到工作区 = 提案没被采纳。
+    // ⚠️ 这里不要调 action=list 来核对提案状态：list 会打开状态库连接且不关闭，
+    //    Windows 上收尾清理临时目录时报 EBUSY，会把同文件后面的用例一并判失败。
+    await expect(
+      fs.access(path.join(workspaceDir, "skills", "operator-decides", "SKILL.md")),
+    ).rejects.toThrow();
+
+    // 模型能看到的说明里，这三个动作标明为仅用户可用。
+    expect(tool.description).toContain("never call apply, reject, or quarantine yourself");
+    expect(JSON.stringify(tool.parameters)).toContain(
+      "apply/reject/quarantine are reserved for the user in Skill Workshop",
+    );
+    // 其余动作照常：propose 模式下仍可以修订提案（纯文件操作，不碰状态库连接）。
+    await expect(
+      tool.execute("call-revise", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Operator Decides\n\nWait for the user, then ask again.\n",
+      }),
+    ).resolves.toMatchObject({ details: { id: proposalId, status: "pending" } });
+  });
+
+  it("lets the agent apply proposals when autonomous mode is auto or off", async () => {
+    // 硬闸只管 propose 模式。auto 的自动采纳是既定行为；off 只关前台修复，不关 apply。
+    for (const mode of ["auto", "off"] as const) {
+      const workspaceDir = await tempDirs.make(`openclaw-skill-workshop-lifecycle-${mode}-`);
+      const tool = createSkillWorkshopTool({
+        workspaceDir,
+        agentId: "main",
+        config: { skills: { workshop: { autonomous: { mode } } } },
+      });
+      const created = await tool.execute(`call-create-${mode}`, {
+        action: "create",
+        name: `Lifecycle ${mode}`,
+        description: "Lifecycle actions stay available",
+        proposal_content: `# Lifecycle ${mode}\n\nApplied by the agent.\n`,
+      });
+      const proposalId = (created.details as { id: string }).id;
+      await expect(
+        tool.execute(`call-apply-${mode}`, { action: "apply", proposal_id: proposalId }),
+      ).resolves.toMatchObject({ details: { id: proposalId, status: "applied" } });
+    }
+  });
+
   it("applies, rejects, and quarantines proposals through the workshop service", async () => {
     const workspaceDir = await tempDirs.make("openclaw-skill-workshop-tool-");
     const tool = createSkillWorkshopTool({ workspaceDir, config: {}, agentId: "main" });
@@ -940,13 +1010,22 @@ describe("skill_workshop tool", () => {
         agentId: "main",
         origin: { agentId: "main", runId },
       });
-      const created = await tool.execute("repair-create", {
+      // 【2026-12-02】本用例测的是「前台修复」，不是采纳。被修复的技能经提案安装（和原来一样，
+      // 保持「工坊拥有该技能」这一前提 —— 直接写文件会让 auto 模式的自动采纳把提案留作 pending），
+      // 但安装那一步用 auto 模式的工具做：propose 模式下模型已经不能调 apply。
+      const installer = createSkillWorkshopTool({
+        workspaceDir,
+        config: { skills: { workshop: { autonomous: { mode: "auto" } } } },
+        agentId: "main",
+        origin: { agentId: "main", runId },
+      });
+      const created = await installer.execute("repair-create", {
         action: "create",
         name: skillName,
         description: "Plan around current weather",
         proposal_content: "# Weather Planner\n\nCheck weather before outdoor recommendations.\n",
       });
-      await tool.execute("repair-create-apply", {
+      await installer.execute("repair-create-apply", {
         action: "apply",
         proposal_id: (created.details as { id: string }).id,
       });
@@ -987,14 +1066,15 @@ describe("skill_workshop tool", () => {
         await expect(fs.readFile(skillFile, "utf8")).resolves.toContain(
           "Check weather before outdoor recommendations.",
         );
+        // 【2026-12-02】propose 模式：模型不能自己采纳修复提案，采纳留给用户在工坊里确认。
         await expect(
           tool.execute("repair-apply", {
             action: "apply",
             proposal_id: (patch.details as { id: string }).id,
           }),
-        ).resolves.toMatchObject({ details: { status: "applied" } });
+        ).rejects.toThrow("autonomous mode propose keeps proposals pending");
         await expect(fs.readFile(skillFile, "utf8")).resolves.toContain(
-          "Check weather and alerts before outdoor recommendations.",
+          "Check weather before outdoor recommendations.",
         );
       } else {
         await expect(fs.readFile(skillFile, "utf8")).resolves.toContain(

@@ -51,6 +51,57 @@ afterAll(async () => {
 });
 
 describe("apply → rollback chain integration", () => {
+  /**
+   * 1127 根因回归：复刻测试机的真实局面 —— 链表**根本不存在**。
+   *
+   * 修复前：apply 走到 appendRollbackChainEntry，见表不存在静默 return null，
+   * 采纳「成功」但一条链记录都没留下，之后永远回退不了（上线以来所有已采纳
+   * 提案都中招）。既有用例发现不了，因为测试环境由全局 schema 预建了全表。
+   *
+   * 这里先 DROP 链表再走完整的 propose → apply，断言链记录被写进去 —— 这是
+   * 「今后新采纳的提案能不能回退」的直接保障。
+   */
+  it("链表不存在时 apply 仍能写入链记录（真实建表路径）", async () => {
+    const database = openOpenClawStateDatabase({ env: testEnv });
+    database.db.exec("DROP TABLE IF EXISTS skill_workshop_rollback_chain;");
+    const exists = (): boolean =>
+      Boolean(
+        database.db
+          .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?")
+          .get("skill_workshop_rollback_chain"),
+      );
+    expect(exists()).toBe(false);
+
+    const workspaceDir = await tempDirs.make("openclaw-rollback-apply-hook-real-");
+    const skillDir = path.join(workspaceDir, "skills", "chain-skill");
+    await writeSkill({
+      dir: skillDir,
+      name: "chain-skill",
+      description: "test skill",
+      body: "v1 body\n",
+    });
+    const skillFile = path.join(skillDir, "SKILL.md");
+
+    const proposal = await proposeUpdateSkill({
+      workspaceDir,
+      env: testEnv,
+      skillName: "chain-skill",
+      content: "---\nname: chain-skill\ndescription: test skill\n---\n\nv2 body\n",
+    });
+    await applySkillProposal({
+      workspaceDir,
+      env: testEnv,
+      proposalId: proposal.record.id,
+      eventActor: { type: "gateway" },
+    });
+
+    expect(exists()).toBe(true);
+    const chain = listRollbackChain({ targetSkillFile: skillFile }, { env: testEnv });
+    expect(chain).toHaveLength(1);
+    expect(chain[0]?.proposalId).toBe(proposal.record.id);
+    expect(chain[0]?.previousContent).toContain("v1 body");
+  });
+
   it("applies an update and appends a chain entry with the pre-apply snapshot", async () => {
     const workspaceDir = await tempDirs.make("openclaw-rollback-apply-hook-");
     const skillDir = path.join(workspaceDir, "skills", "chain-skill");

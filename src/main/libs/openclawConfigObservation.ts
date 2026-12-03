@@ -52,6 +52,25 @@ export type HardCapWorkloadSnapshot = {
   imActiveSessions: number;
   /** 定时任务在跑（引擎侧有 backoff 重跑兜底，保守不参与顺延）。null = 未知。 */
   cronBusy: boolean | null;
+  /**
+   * 网关心跳（tick）距今的毫秒数，null = 尚未收到过心跳 / 未知。
+   *
+   * 2026-11-30 现场的关键反证：网关自己卡死时，「轮 90s 没产出」不是轮 hang
+   * 的证据——是网关没空转发。见 shouldDeferHardCapForHealthyTurns。
+   */
+  gatewayTickAgeMs?: number | null;
+  /**
+   * 网关上一次**自报卡顿**距今的毫秒数，null = 本次网关进程从未自报过 / 未知。
+   * 可选字段：缺省时行为与 2026-11-30 版完全一致。
+   *
+   * 2026-12-01 现场的关键缺口（诊断包 056f25d7）：gatewayTickAgeMs 只在网关**整个**
+   * 90s 没有任何事件时才豁免，而任何事件都会刷新它——被占满的网关仍在转发
+   * 别的会话和定时任务的事件，tickAge 始终很小，豁免永远走不到。但网关自己
+   * 每 30s 都在报 `heartbeat delayed: overdue=26112ms / 35723ms`：它活着，只是
+   * 转不动。「轮静默」+「网关自报卡顿」同样是归因给网关，见
+   * shouldDeferHardCapForHealthyTurns。
+   */
+  gatewayStruggleAgeMs?: number | null;
 };
 
 /**
@@ -79,12 +98,45 @@ export function shouldDeferHardCapForYoungTurns(snapshot: HardCapWorkloadSnapsho
  * 活动算进 progressing），所以用 young+progressing ≥ activeTurns 判「全部
  * 健康」，宁可多顺延也不误杀。IM / cron 仍保守不参与（无进度信号）。
  * 消费方是 main.ts 的可续期顺延（有轮数上限，不会退化成死循环）。
+ *
+ * 2026-11-30 补充（诊断包 f298f26e / af4572b2）：网关自身卡死时的静默豁免。
+ * 现场网关启动期 `sidecars.control-ui-assets` 单步耗时 295s、事件循环满载，
+ * 自身心跳迟到 112s；两条在飞轮分别 142s / 104s 无产出，被判成 hang 直接
+ * SIGTERM。实际两条轮都健康——网关 17:48:48 一恢复，它们在 17:48:54/55 立刻
+ * 续上，但判决已在 27 秒前做出。「轮没产出」可能只是网关没空转发，不是轮
+ * hang 的证据：网关心跳也迟到超过静默阈值时，静默归因于网关，不判轮 hang。
+ * 仍须有轮在飞才豁免——没有轮就没有可保护的对象，照旧执行。
+ *
+ * 2026-12-01 补充（诊断包 056f25d7）：上面的豁免有个缺口——tickAge 在网关
+ * 转发**任何**事件时都会刷新。网关被占满时仍在转发别的会话 / cron 的事件，
+ * tickAge 始终只有几秒，豁免永远走不到；而轮的事件恰恰是转发不出来的那些。
+ * 现场：歌词技能轮 11:14:02 写完两个文件，11:14:13 后静默；网关 11:14:58 /
+ * 11:16:03 两次自报心跳迟到 26s / 36s；11:16:43 判定 progressing=0 且
+ * tickAge 很小 → 判杀。引擎自己 11:16:03 的诊断是这一轮
+ * `activeWorkKind=model_call lastProgressAge=0s recovery=none`——完全健康。
+ * 所以再加一条独立证据：网关近期**自己报告过卡顿**。它比 tickAge 豁免更宽
+ * （不必整个静默窗口没事件），但门槛仍然是网关自己承认的，不是主进程猜的。
  */
 export function shouldDeferHardCapForHealthyTurns(snapshot: HardCapWorkloadSnapshot): boolean {
   if (snapshot.cronBusy === true) return false;
   if (snapshot.imActiveSessions > 0) return false;
   const progressing = snapshot.progressingActiveTurns ?? 0;
   if (snapshot.activeTurns > 0) {
+    // 网关自身停摆：此刻没有任何轮能产出，静默不能算到轮头上。
+    if (
+      snapshot.gatewayTickAgeMs != null
+      && snapshot.gatewayTickAgeMs > GATEWAY_STALL_TICK_AGE_MS
+    ) {
+      return true;
+    }
+    // 网关近期自报卡顿（满载 / 心跳明显迟到）：它转发不出轮的事件是必然的，
+    // 轮的静默同样不能算到轮头上。见 gatewayStruggleAgeMs 字段说明。
+    if (
+      snapshot.gatewayStruggleAgeMs != null
+      && snapshot.gatewayStruggleAgeMs <= GATEWAY_STRUGGLE_FRESH_MS
+    ) {
+      return true;
+    }
     // 全部登记轮要么年轻要么在推进 → 健康，可顺延。存在任何一条
     // 「既不年轻又无近期产出」的轮（真 hang）→ 立刻杀，保持原语义。
     return snapshot.youngActiveTurns + progressing >= snapshot.activeTurns;
@@ -92,3 +144,22 @@ export function shouldDeferHardCapForHealthyTurns(snapshot: HardCapWorkloadSnaps
   // 无登记轮：纯起步窗口仍算有活跃证据（与年轻轮判定同口径）。
   return snapshot.pendingTurnStartups > 0;
 }
+
+/**
+ * 网关「自身停摆」的判据：网关心跳距今超过该值。与 adapter 侧轮的进度保鲜期
+ * RESTART_GATE_PROGRESS_STALE_MS（90s）同口径——网关整整一个静默窗口没心跳，
+ * 说明整段静默网关都没在工作，轮没产出不能归因于轮。
+ */
+const GATEWAY_STALL_TICK_AGE_MS = 90_000;
+
+/**
+ * 「网关自报卡顿」证据的保鲜期：距网关上一次自报不超过这么久，轮的静默就
+ * 归因给网关。
+ *
+ * 取值依据：引擎的 liveness 采样间隔是 30s，一条卡顿自报在下一条之前最多
+ * 「迟到量 + 30s」仍然属实。2026-12-01 现场判杀时刻（11:16:43）距上一条自报
+ * （11:16:03，overdue=35723ms）40s。取 90s 与轮进度保鲜期同口径——网关自报
+ * 卡顿后整整一个轮进度窗口内，轮没产出都不该算轮 hang；超过则回到原语义，
+ * 真卡死的轮照样被处理。顺延轮数上限（5 轮）不受影响，不会变成无限等。
+ */
+const GATEWAY_STRUGGLE_FRESH_MS = 90_000;

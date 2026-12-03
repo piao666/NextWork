@@ -83,6 +83,7 @@ export const CoworkIpcChannel = {
   SessionModelOverrideChanged: 'cowork:session:modelOverrideChanged',
   UpdateSessionCwd: 'cowork:session:updateCwd',
   VerifySessionWorkingDirectory: 'cowork:session:verifyWorkingDirectory',
+  ResolveNewSessionWorkingDirectory: 'cowork:session:resolveNewSessionWorkingDirectory',
   SessionsChanged: 'cowork:sessions:changed',
   StreamBtwResult: 'cowork:stream:btwResult',
   StreamGoal: 'cowork:stream:goal',

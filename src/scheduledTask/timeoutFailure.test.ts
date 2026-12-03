@@ -224,4 +224,33 @@ describe('isScheduledTaskTimeoutFailure', () => {
       }),
     ).toBe(false);
   });
+
+  // 2026-12-01（诊断包 钉钉私聊 e9832650）：引擎启动看门狗掐掉一轮的原文归到
+  // CronSetupTimeout 之后，本判据对它必须**逐字不变** —— 加规则前它 classify 为 null、
+  // 靠 `key === null` 放行；加规则后靠白名单放行。两头的结论要一样，否则
+  // logAutoRetryDecision 会从 `timedOut=false` 漂成别的值。
+  test('引擎准备超时（CronSetupTimeout）：判据与它 classify 为 null 时逐字一致', () => {
+    const setupTimeout = 'cron: isolated agent setup timed out before runner start';
+    // 现场形态：duration 60s，远小于缺省 3600s 上限 → 时长闸直接否，不判超时
+    // （主进程日志原话 `timedOut=false … lastErrorReason=timeout`，无人接手自动重试）。
+    expect(
+      isScheduledTaskTimeoutFailure({
+        lastError: setupTimeout,
+        durationMs: 60_347,
+        timeoutSeconds: null,
+      }),
+    ).toBe(false);
+    // 白名单锁：把时长抬到贴上限，结论必须与「classify 为 null 的同类原文」相同
+    // —— 都是 true。少了 TIMEOUT_ERROR_KEYS 里那一项，这里会变 false（行为漂移）。
+    const atLimit = { durationMs: 1_005_428, timeoutSeconds: 1000 };
+    expect(isScheduledTaskTimeoutFailure({ lastError: setupTimeout, ...atLimit })).toBe(true);
+    // 时长不足时仍然不判超时，不会因为进了白名单就变得更容易触发重跑。
+    expect(
+      isScheduledTaskTimeoutFailure({ lastError: setupTimeout, durationMs: 30_000, timeoutSeconds: 1000 }),
+    ).toBe(false);
+    // 没有 duration 证据 → 一律不判（与其它形态一致）。
+    expect(
+      isScheduledTaskTimeoutFailure({ lastError: setupTimeout, durationMs: null, timeoutSeconds: 1000 }),
+    ).toBe(false);
+  });
 });

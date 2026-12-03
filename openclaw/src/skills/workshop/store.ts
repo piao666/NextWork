@@ -9,6 +9,7 @@ import {
 } from "../../infra/kysely-sync.js";
 import { logWarn } from "../../logger.js";
 import { runOpenClawStateWriteTransaction } from "../../state/openclaw-state-db.js";
+import { OpenClawStateLeaseError } from "../../state/openclaw-state-lease.js";
 import { normalizeSkillIndexName } from "../discovery/skill-index.js";
 import {
   assertInsideWorkspace,
@@ -53,7 +54,7 @@ import {
   commitPendingSkillProposalTransition,
   readCommittedSkillProposalTransition,
 } from "./store-sqlite-transition.js";
-import { withSkillProposalTargetLock } from "./target-lock.js";
+import { TARGET_LEASE_READ_WAIT_MS, withSkillProposalTargetLock } from "./target-lock.js";
 import {
   SKILL_WORKSHOP_MANIFEST_SCHEMA,
   type PreparedSkillProposalSupportFile,
@@ -85,6 +86,31 @@ type SkillProposalLookupScope = {
 type SkillProposalReadOptions = {
   config?: OpenClawConfig;
   reconcile?: boolean;
+  /**
+   * 拿不到目标锁时，降级为「返回库里现存的内容」而不是报错。
+   *
+   * 【2026-12-01】默认 false，行为不变。只有**页面读取**（列表 / 详情）传 true。
+   *
+   * 为什么需要它：`readSkillProposal` 默认在目标锁里读（保证读到的是一致状态）。
+   * 但模型在对话里建 / 改提案时，会长时间占着同一个技能的锁（一个对话能跑十几分钟，
+   * 且每 20 秒续租）。这期间页面来读 ——
+   *   · 读列表会对**每一条待处理提案**各拿一次锁，其中一条被占 ⇒ 整个列表卡住；
+   *   · 客户端 20 秒超时放弃，引擎侧实测等了 146 秒才报错。
+   * 后果就是「采纳按钮一直灰、提示数据没读取到」，测试完全没法操作。
+   *
+   * 为什么降级是安全的：锁保护的是**技能文件**，不是提案记录。提案的标题 / 描述 /
+   * 版本号存在库里，读库不需要锁。在锁里读防的是「正在应用的那一瞬间读到半截状态」，
+   * 而这种不一致由两道既有机制兜住：
+   *   ① `reconcileInterruptedApply` 在拿锁**之前**已经跑过（见函数体）；
+   *   ② 真正要改技能文件的操作（apply / revise / rollback）自己会拿锁，并在锁内
+   *      用 `reconcile: false` 重读（service-query.ts:254），不依赖这里的强一致。
+   * 对账晚一次没有坏处：最坏是页面上多显示一会儿「已过期」的旧状态，下次读到再更正。
+   *
+   * ⚠️ 只识别「等锁超时」这一种（`OPENCLAW_STATE_LEASE_TIMEOUT`）。
+   *    锁存储本身坏了（`…_STORAGE_FAILED`）、被中止（`…_ABORTED`）仍然照旧抛错，
+   *    不能把「读不出来」也包装成「读到了」。
+   */
+  tolerateLockTimeout?: boolean;
 };
 
 /** Creates a stable proposal id from skill name, date, and random suffix. */
@@ -205,16 +231,36 @@ export async function readSkillProposal(
       return null;
     }
   }
-  return await withSkillProposalTargetLock(
-    stored.record,
-    async () => {
-      const current = readStoredProposal(proposalId, options);
-      return current && isStoredProposalVisible(current.row, scope)
-        ? await readSkillProposalBundle(current.record, options)
-        : null;
-    },
-    options,
-  );
+  // 读之前再取一次库里的记录：对账可能已经改了它（例如标成 stale）。
+  const readUnderLock = async (): Promise<SkillProposalReadResult | null> => {
+    const current = readStoredProposal(proposalId, options);
+    return current && isStoredProposalVisible(current.row, scope)
+      ? await readSkillProposalBundle(current.record, options)
+      : null;
+  };
+  try {
+    // 降级读取用短等待：锁空闲就照常在锁内读，被占就马上降级，不在每条提案上耗 5 秒。
+    return await withSkillProposalTargetLock(
+      stored.record,
+      readUnderLock,
+      options,
+      readOptions.tolerateLockTimeout === true ? TARGET_LEASE_READ_WAIT_MS : undefined,
+    );
+  } catch (error) {
+    // 【2026-12-01】页面读取 + 只是「等锁超时」⇒ 降级为读库里现存的内容（理由见
+    // `tolerateLockTimeout` 的注释）。其余错误（锁存储坏了 / 被中止 / 读文件失败）照旧抛。
+    if (
+      readOptions.tolerateLockTimeout === true &&
+      error instanceof OpenClawStateLeaseError &&
+      error.code === "OPENCLAW_STATE_LEASE_TIMEOUT"
+    ) {
+      logWarn(
+        `skill workshop: target lease busy for ${stored.record.target.skillKey}; serving stored proposal without re-reading under lock`,
+      );
+      return await readSkillProposalBundle(stored.record, options);
+    }
+    throw error;
+  }
 }
 
 export async function readSkillProposalRecord(

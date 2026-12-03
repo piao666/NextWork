@@ -189,6 +189,45 @@ export interface SkillProposalListResult {
   proposals: SkillProposalManifestEntry[];
 }
 
+/**
+ * 1127：回退链摘要（引擎详情附带）。前端点「回退上一版」前的**唯一判据来源**：
+ * 有 previous ⇒ 弹确认窗（文案的版本号取 active.version / previous.version）；
+ * 没有 ⇒ 最后一版，不弹确认窗，交给引擎 ⇒ 插画提示。
+ *
+ * 口径与引擎 rollbackSkillVersion 同一套（活跃版本 = 链上最后一条未回退的行）。
+ * 此前前端拿界面清单推断，但清单做过 dedupeProposals（每技能只留最新一条已采纳），
+ * 旧版本不在清单里 ⇒ 误判最后一版 ⇒ 绕过确认窗真把版本退掉（1127 现场）。
+ */
+export interface SkillProposalRollbackChainSummary {
+  /** 整条链，按 sequence 升序（旧 → 新）。 */
+  entries: {
+    sequence: number;
+    proposalId: string;
+    /** 对应提案的 proposedVersion（提案记录缺失时省略）。 */
+    version?: string;
+    appliedAt: string | null;
+    rolledBackAt: string | null;
+  }[];
+  /** 当前活跃版本（最后一条未回退的）；整条链都已回退时省略。 */
+  active?: { sequence: number; proposalId: string; version?: string };
+  /** 活跃版本在链上的前一条；活跃版本已是第一条时省略。 */
+  previous?: { sequence: number; proposalId: string; version?: string };
+  /**
+   * 1128（产品口径）：能不能退。引擎按回退时的同一套闸判定（有活跃版本 /
+   * 30 天窗口内 / 有快照）。**前端只认这一个字段**：
+   * true ⇒ 弹确认窗；false ⇒ 弹「该技能暂无可回退的版本」。
+   * 回退只有这两种表现，不允许「不弹窗、直接回退」。
+   */
+  canRollback: boolean;
+  /**
+   * 退回去的是哪一版（canRollback=true 时才有）：
+   * - 前面有链记录 ⇒ version = 前一条的真实版本号；
+   * - 活跃版本是链上第一条但有快照（市场自带技能的首次进化）⇒ 退回初始内容，
+   *   isInitial=true、不带 version。
+   */
+  target?: { sequence: number; proposalId: string; version?: string; isInitial: boolean };
+}
+
 export interface SkillProposalInspectResult {
   record: SkillProposalRecord;
   /**
@@ -198,6 +237,8 @@ export interface SkillProposalInspectResult {
   revisionHash?: string;
   content: string;
   supportFiles?: { path: string; content: string }[];
+  /** 1127：回退链摘要；旧引擎 / 链读不到时省略。 */
+  rollbackChain?: SkillProposalRollbackChainSummary;
 }
 
 export interface SkillProposalApplyResult {
@@ -285,39 +326,37 @@ export const SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE: SkillWorkshopAutonomousMod
  *     直接 `return []`，连 cron job 都不会排（还会把已有的清理掉）。
  * 所以只发 mode 不发这个字段 = 引擎读到默认 0 = **永远不扫** —— 界面永远停在「尚未扫描」、
  * 「已审阅 0 个会话」。这正是测试反馈「开了自主进化也检测不到任何技能」的根因。
- * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽，见下）。
- * 界面上给的天档是 1/3/7 天，另有 1/5/10 分钟的**测试档位**。
+ * 引擎 schema 收 0-30，**允许小数**（2026-10-31 放宽：当时为了 1/5/10 分钟调试档位
+ * 把「整数天」放开，调试档位于 2026-11-01 连同调试条删除，但放宽保留；
+ * 11-02、11-22 两度恢复用于测试，2026-11-28 再次删除）。
+ * 【2026-11-30 第三次恢复，口径换成 1/3/5 分钟】用户原话：「把之前我们技能自己进化的
+ * 测试功能加回来，就是1，3，5分钟扫描周期的」—— 自进化扫描的线上问题（Intel Mac
+ * 1.2.0：过杆技能扫不出来）排查耗时一下午，根因之一就是「1 天档最坏要等近 24 小时
+ * 才轮到定时扫描」，没法快速复现。分钟档让测试能在几分钟内看到定时扫描的结果。
+ * ⚠️ 这次是**长驻**的测试档位，不是用完即删：前两次都是「恢复 → 测完删」，
+ *    下次再出问题又得重新加一遍。要下线请连同 coworkStore 的 parse 一起改。
+ * 界面上给的是 1/3/5 分钟 + 1/3/7 天。
  */
-export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS = [1, 3, 7] as const;
-
+export const SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS = [1, 3, 5] as const;
+/** 一天的分钟数：分钟档换算成「天」落同一个字段（引擎侧字段单位是天）。 */
+const MINUTES_PER_DAY = 24 * 60;
 /**
- * 【2026-10-31】**1/5/10 分钟的测试档位**（需求方原话：「要写一个 3，5，10 分钟的测试扫描时间，
- * 用来测长时间技能开启关闭的功能」，随后又追加「把 3 分钟改成 1 分钟，我着急要」）。
+ * 默认扫描周期：**1 天**。
  *
- * 它是一个一次性调试功能，将来会连同 `WorkshopView` 里那块调试面板一起删掉，
- * 所以**不加任何环境 / testMode 门槛**（需求方明确：「普通用户要能看到」）。
- *
- * 落地方式：仍然用**同一个** `skills.workshop.autonomous.historyScanIntervalDays` 字段，
- * 只是把分钟换算成**小数天**（1 分钟 = 1/1440 ≈ 0.000694 天）。为此引擎侧把
- * `historyScanIntervalDays` 从「整数天」放开成「0-30 之间的任意数」，并把 5 处
- * `< 1` / `Math.trunc` / `.int()` 的「不足一天 = 关闭」判定统一改成「只有 0 = 关闭」。
- *
- * ⚠️ 换算回来时**不能用 `Number.parseInt`**（`parseInt('0.000694')` = 0 = 关闭，
- * 且这个错位是无声的），必须 `Number()`。
+ * ⚠️ 必须单独定义，不能拿档位列表的 `[0]` 当默认 —— 1130 加回分钟档后列表第一项是
+ * 「1 分钟」，拿它当默认等于把所有用户的默认扫描频率从 1 天改成 1 分钟。
  */
-export const SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS = [1, 5, 10] as const;
-
-/** 一天的分钟数。分钟档 ↔ 天档的唯一换算基数。 */
-export const MINUTES_PER_DAY = 24 * 60;
-
-/** 分钟 → 天数（写进 `historyScanIntervalDays` 的值）。 */
-export const minutesToScanIntervalDays = (minutes: number): number => minutes / MINUTES_PER_DAY;
-
+export const DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 1;
 /**
- * 天数 → 分钟（只对分钟档有意义的取整；天档用不到）。
- * 用于界面判断「当前值是不是某个分钟档」以及调试面板的展示。
+ * 完整的档位列表（天）：分钟档在前（从短到长），再接天档。
+ * 分钟档落的是小数天（`分钟数 / 1440`），与天档同一个字段、同一条下发链路。
  */
-export const scanIntervalDaysToMinutes = (days: number): number => Math.round(days * MINUTES_PER_DAY);
+export const SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS: readonly number[] = [
+  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => minutes / MINUTES_PER_DAY),
+  1,
+  3,
+  7,
+];
 
 /**
  * 扫描周期（天）→ 界面文案。**天档原样、不足一天换成时/分**。
@@ -325,15 +364,16 @@ export const scanIntervalDaysToMinutes = (days: number): number => Math.round(da
  * ⚠️ 两点都踩过：
  *   · 不能 `days === 档位` 反查预置列表 —— 引擎侧合法范围是 0-30 的**任意数**，
  *     库里出现 0.5 / 2.5 这类值时反查会落成空串；
- *   · 分钟档是 `分钟数 / 1440`，`1 / 1440 * 1440` 在 IEEE754 下是 **0.9999999999999999**，
- *     必须 `Math.round`，否则界面上会冒出「2分钟」。
+ *   · 小数天换算分钟必须 `Math.round`：`1 / 1440 * 1440` 在 IEEE754 下是
+ *     **0.9999999999999999**，不取整界面上会冒出「2分钟」。
  *
- * 「10 分钟档」显示成 `10分钟`；若有人把值设成 0.5 天，显示 `12小时` 而不是 `720分钟`。
+ * 调试分钟档已删（2026-11-01 / 2026-11-28），但小数天依旧合法；若有人把值设成 0.5 天，
+ * 显示 `12小时` 而不是 `720分钟`。days > 0 的分钟/小时换算仍用 24*60。
  */
 export const formatScanIntervalDays = (days: number): string => {
   if (!Number.isFinite(days) || days <= 0) return '0天（不扫）';
   if (days >= 1) return `${days}天`;
-  const minutes = Math.round(days * MINUTES_PER_DAY);
+  const minutes = Math.round(days * (24 * 60));
   if (minutes < 60) return `${minutes}分钟`;
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;

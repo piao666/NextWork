@@ -33,7 +33,11 @@ import type {
   SkillEntry,
 } from "../types.js";
 import { resolveBundledSkillsDir } from "./bundled-dir.js";
-import { resolveBundledAllowlist, shouldIncludeSkill } from "./config.js";
+import {
+  explainSkillExclusion,
+  resolveBundledAllowlist,
+  shouldIncludeSkill,
+} from "./config.js";
 import {
   resolveSkillManifestMetadata,
   resolveSkillManifestMetadataObject,
@@ -84,6 +88,24 @@ const reportedSkillCollisions = new Map<string, true>();
 // and reused fleet-wide. Bounded at 1024 keys (dirs per generation, not skills).
 const MAX_SKILL_SOURCE_RECORD_CACHE_SIZE = 1024;
 const skillSourceRecordCache = new Map<string, LoadedSkillRecord[]>();
+// 1201（诗词技能不进快照定位）：每个工作区**最近一次** `loadSkillEntries` 的加载方式
+// 与各来源命中数。纯诊断用 —— 不参与任何缓存键、不改变任何返回值；下游
+// 「具名请求过滤成空」那行日志读它，才能看出空结果是「命中了旧缓存」「扫描目录
+// 不对」还是「某个来源扫出 0 个」。只在真实加载（缓存未命中）时写入。
+type SkillLoadTrace = {
+  /** 真实加载的时刻 */
+  at: number;
+  /** 实际扫描的工作区技能目录 */
+  skillsDir: string;
+  workspaceOnly: boolean;
+  /** 工作区来源（openclaw-workspace）扫出的技能数 */
+  workspaceCount: number;
+  /** 合并去重后的总条目数 */
+  mergedCount: number;
+  snapshotVersion: number;
+  changeGeneration: number;
+};
+const skillLoadTraces = new Map<string, SkillLoadTrace>();
 // Per-record entry resolution memo (invocation policy + manifest metadata).
 // resolveSkillEntryMetadata stats and reads the openclaw.skill.json sidecar for
 // every skill on every entries-cache miss; with shared records the resolution
@@ -220,6 +242,8 @@ function filterSkillEntries(
   skillOverrides?: Readonly<Record<string, boolean>>,
   eligibility?: SkillEligibilityContext,
   context?: string,
+  // 1201：仅供「具名请求过滤成空」那行日志按工作区精确取加载方式；不参与任何判定。
+  traceWorkspaceDir?: string,
 ): SkillEntry[] {
   const bundledAllowlist = resolveBundledAllowlist(config);
   // One PATH stat per filter pass: without the shared signature every skill's
@@ -247,8 +271,85 @@ function filterSkillEntries(
     skillsLogger.debug(
       `After skill filter: ${summarizeSkillNames(filtered.map((entry) => entry.skill.name))}`,
     );
+    // 1201（诗词技能不进快照定位）：具名请求过滤成空时，把「加载器交进来多少 /
+    // 启用与依赖判定拦了多少 / 请求的技能在不在加载结果里 / 这次是不是吃了
+    // 旧缓存」显影。只记名字、计数与原因，不记路径与正文；正常轮次不打。
+    // 自带兜底：留痕出任何问题都只是少一行日志，绝不影响过滤结果。
+    if (filtered.length === 0 && normalized.length > 0) {
+      logEmptySkillFilterTrace({
+        requested: normalized,
+        entries,
+        survivedInclusion: filtered.length,
+        config,
+        bundledAllowlist,
+        eligibility,
+        pathProbeSignature,
+        traceWorkspaceDir,
+      });
+    }
   }
   return filtered;
+}
+
+/** `filterSkillEntries` 的空结果留痕；全程容错（见调用处注释）。 */
+function logEmptySkillFilterTrace(params: {
+  requested: readonly string[];
+  entries: readonly SkillEntry[];
+  survivedInclusion: number;
+  config?: OpenClawConfig;
+  bundledAllowlist: ReadonlySet<string> | undefined;
+  eligibility?: SkillEligibilityContext;
+  pathProbeSignature?: string;
+  traceWorkspaceDir?: string;
+}): void {
+  try {
+    const { requested, entries } = params;
+    const matchesRequested = (entry: SkillEntry, name: string) =>
+      entry.skill.name === name || resolveSkillKey(entry.skill, entry) === name;
+    const requestedMissing = requested.filter(
+      (name) => !entries.some((entry) => matchesRequested(entry, name)),
+    );
+    const requestedExcluded = entries
+      .filter((entry) => requested.some((name) => matchesRequested(entry, name)))
+      .map(
+        (entry) =>
+          `${resolveSkillKey(entry.skill, entry)}:${explainSkillExclusion({
+            entry,
+            config: params.config,
+            bundledAllowlist: params.bundledAllowlist,
+            eligibility: params.eligibility,
+            pathProbeSignature: params.pathProbeSignature,
+          })}`,
+      );
+    // 加载方式按 **workspaceDir 精确**取（由调用方传入，不取「全表最新」——
+    // 一台机器上多个分身各有工作区，最新那条很可能是别的分身的，会指错现场）。
+    const loadTrace = params.traceWorkspaceDir
+      ? skillLoadTraces.get(params.traceWorkspaceDir)
+      : undefined;
+    // 真实加载发生在很久以前 ⇒ 这次过滤吃的是条目缓存，不是刚扫的盘。
+    const ageSec = loadTrace ? Math.round((Date.now() - loadTrace.at) / 1000) : 0;
+    skillsLogger.info(
+      `[skill-filter-empty] requested=[${requested.join(",")}] loaded=${entries.length}` +
+        ` afterInclusion=${params.survivedInclusion}` +
+        ` requestedMissingFromLoad=[${requestedMissing.join(",")}]` +
+        ` requestedExcluded=[${requestedExcluded.join(",")}]` +
+        ` loadedSample=[${entries
+          .slice(0, 12)
+          .map((entry) => resolveSkillKey(entry.skill, entry))
+          .join(",")}]` +
+        (loadTrace
+          ? ` lastLoad{ageSec=${ageSec}` +
+            ` workspaceCount=${loadTrace.workspaceCount}` +
+            ` merged=${loadTrace.mergedCount}` +
+            ` workspaceOnly=${loadTrace.workspaceOnly}` +
+            ` snapshotVersion=${loadTrace.snapshotVersion}` +
+            ` changeGeneration=${loadTrace.changeGeneration}` +
+            ` skillsDir=${compactSkillPath(loadTrace.skillsDir)}}`
+          : " lastLoad{none-in-this-process}"),
+    );
+  } catch (error) {
+    skillsLogger.debug(`[skill-filter-empty] trace failed: ${String(error)}`);
+  }
 }
 
 function loadContainedSkillRecords(params: {
@@ -713,6 +814,17 @@ function loadSkillEntries(
     });
   skillEntryCache.set(cacheKey, entries);
   pruneMapToMaxSize(skillEntryCache, MAX_SKILL_ENTRY_CACHE_SIZE);
+  // 1201：记下这次真实加载的方式与各来源命中数（诊断用，见 skillLoadTraces 声明处）。
+  skillLoadTraces.set(workspaceDir, {
+    at: Date.now(),
+    skillsDir: workspaceSkillsDir,
+    workspaceOnly,
+    workspaceCount: workspaceSkills.length,
+    mergedCount: entries.length,
+    snapshotVersion: getSkillsSnapshotVersion(workspaceDir),
+    changeGeneration: getSkillsChangeGeneration(),
+  });
+  pruneMapToMaxSize(skillLoadTraces, MAX_SKILL_ENTRY_CACHE_SIZE);
   return entries;
 }
 
@@ -795,6 +907,7 @@ export function loadWorkspaceSkills(
     opts?.skillOverrides,
     opts?.eligibility,
     describeSkillLoadContext(workspaceDir, opts?.agentId),
+    workspaceDir,
   );
 }
 
@@ -832,6 +945,7 @@ export function loadMergedWorkspaceSkills(
     params.skillOverrides,
     params.eligibility,
     describeSkillLoadContext(agentWorkspaceDir, params.agentId),
+    agentWorkspaceDir,
   );
 }
 
@@ -860,6 +974,7 @@ export function loadVisibleSkills(
     opts?.skillOverrides,
     opts?.eligibility,
     describeSkillLoadContext(workspaceDir, opts?.agentId),
+    workspaceDir,
   );
 }
 
@@ -870,6 +985,8 @@ export function filterWorkspaceSkills(
     skillFilter?: string[];
     skillOverrides?: Record<string, boolean>;
     eligibility?: SkillEligibilityContext;
+    /** 1201：仅供空结果留痕按工作区取加载方式；不参与任何判定。 */
+    traceWorkspaceDir?: string;
   },
 ): SkillEntry[] {
   return filterSkillEntries(
@@ -878,5 +995,7 @@ export function filterWorkspaceSkills(
     opts?.skillFilter,
     opts?.skillOverrides,
     opts?.eligibility,
+    undefined,
+    opts?.traceWorkspaceDir,
   );
 }

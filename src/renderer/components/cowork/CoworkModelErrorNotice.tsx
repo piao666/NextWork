@@ -141,6 +141,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
     <div
       className="-mb-4"
       style={{
+        border: '1px solid #F4E3E3',
         borderRadius: '16px 16px 0px 0px',
         background: '#FFF6F6',
         padding: detailExpanded ? '16px 24px 19px' : '16px 24px 28px',

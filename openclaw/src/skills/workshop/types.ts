@@ -339,11 +339,53 @@ export type SkillProposalEventsListResult = {
   nextSequence?: number;
 };
 
+/**
+ * 1127：回退链摘要（详情接口附带）。前端点「回退上一版」前据此判断
+ * 「有没有上一版、上一版是哪个版本」，口径与 rollbackSkillVersion **完全同一套**：
+ * 活跃版本 = 链上最后一条未回退的行；有上一版 = 活跃版本不是链上第一条。
+ *
+ * 为什么要引擎给：前端此前拿界面清单推断（同技能有没有更早的已采纳提案），
+ * 但清单在渲染层做过 dedupeProposals —— 每个技能只留最新一条已采纳提案，
+ * 旧版本（v3）被滤掉。结果是「前端说没有上一版、引擎的链里明明有」，
+ * 点回退直接绕过确认窗把版本退掉（1127 现场）。
+ */
+export type SkillProposalRollbackChainSummary = {
+  /** 整条链，按 sequence 升序（旧 → 新）。 */
+  entries: Array<{
+    sequence: number;
+    proposalId: string;
+    /** 对应提案的 proposedVersion（提案记录缺失时省略）。 */
+    version?: string;
+    appliedAt: string | null;
+    rolledBackAt: string | null;
+  }>;
+  /** 当前活跃版本（最后一条未回退的）；整条链都已回退时省略。 */
+  active?: { sequence: number; proposalId: string; version?: string };
+  /** 活跃版本在链上的前一条；活跃版本已是第一条时省略。 */
+  previous?: { sequence: number; proposalId: string; version?: string };
+  /**
+   * 1128（产品口径）：能不能退。判定条件逐条照抄 rollbackSkillVersion 里 return ok
+   * 之前的闸（有活跃版本 / 在 30 天窗口内 / 有快照）——
+   * **前端只认这一个字段**：true ⇒ 弹确认窗；false ⇒ 弹「该技能暂无可回退的版本」。
+   * 不允许出现「不弹窗、直接回退」。
+   */
+  canRollback: boolean;
+  /**
+   * 退回去的是哪一版（canRollback=true 时才有），给确认窗文案用：
+   * - 链上前面有记录 ⇒ 前一条的版本（version 为真实存储的 proposedVersion）；
+   * - 活跃版本是链上第一条但有快照（市场自带技能的首次进化）⇒ 退回采纳前的
+   *   初始内容，没有提案版本号 ⇒ isInitial=true、不带 version。
+   */
+  target?: { sequence: number; proposalId: string; version?: string; isInitial: boolean };
+};
+
 export type SkillProposalReadResult = {
   record: SkillProposalRecord;
   revisionHash: string;
   content: string;
   supportFiles?: PreparedSkillProposalSupportFile[];
+  /** 1127：该技能的回退链摘要；链表读不到 / 没有链记录时省略。 */
+  rollbackChain?: SkillProposalRollbackChainSummary;
 };
 
 export type SkillProposalApplyResult = {

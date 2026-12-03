@@ -512,6 +512,11 @@ const AssistantTurnHeader: React.FC<{
   onToggleProcess?: () => void;
   /** 本轮那颗「译成中文」，与耗时同一行、右对齐。 */
   action?: React.ReactNode;
+  /**
+   * 本轮的起点 user 消息不在当前消息窗口里（orphan turn，见 summaryText 处的注释）。
+   * 流式期间不写「已处理 0s」这种假数 —— 真实耗时是十几分钟，只是算不出来。
+   */
+  isOrphanTurn?: boolean;
 }> = ({
   agent,
   processedMs,
@@ -522,6 +527,7 @@ const AssistantTurnHeader: React.FC<{
   canToggleProcess = false,
   onToggleProcess,
   action,
+  isOrphanTurn = false,
 }) => {
   const name = getAgentDisplayName(agent);
   // 这行现在身兼三职（耗时 / 过程折叠开关 / 那颗「译成中文」），所以只要还有
@@ -539,6 +545,7 @@ const AssistantTurnHeader: React.FC<{
   //「这块时间也不对」）。
   // ⚠️ 只加在完成态。isStreaming 分支下面那句 `hasDuration ? processedMs : 0` 是
   // **故意的** —— 刚发出、引擎还没回第一句时按 0s 起算，别顺手一起改掉。
+  // 唯一的例外是 isOrphanTurn（起点消息不在窗口里），见下面 summaryText 处。
   //
   // 2026-09-29 已知问题（用户反馈包 25de0e0b，暂未改，等定文案）：这一行只看
   // 「跑完没跑完」，**不看本轮成没成** —— `!isStreaming && processedMs > 0` 就写
@@ -570,9 +577,23 @@ const AssistantTurnHeader: React.FC<{
         ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
         : null;
   const summaryText = isStreaming
-    ? i18nService.t('coworkTurnProcessedFor')
-      .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
+    ? (hasDuration || !isOrphanTurn
+      ? i18nService.t('coworkTurnProcessedFor')
+        .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
+      : null)
     : completedDurationText ?? i18nService.t('coworkStatusCompleted');
+  // 上面流式分支为什么多一道 isOrphanTurn 闸：
+  // 【2026-11-27 诊断包 a65cb2a6】用户报「执行过程中偶现已处理 0s，一会又正常」。
+  // 会话超过首屏窗口（30 条）后切走再切回，首屏只带最近 30 条，**不含这一轮的
+  // user 消息** —— buildConversationTurns 把它们归成一个 userMessage=null 的
+  // orphan turn。此刻若会话仍在跑（父会话 sessions_yield 后靠在跑的子任务
+  // 撑住 isSessionBusy），流式分支那句 `hasDuration ? processedMs : 0` 把
+  // 「起点不在窗口里」当成「刚发出」写出「已处理 0s」；约 0.5～1 秒后更早的
+  // 消息补进来、turn 换成带 user 的真轮、组件按 turn.id 重挂，才跳回
+  // 「18m 45s」这种真值。用户频繁切会话，于是「偶现」。
+  // 起点**有** user 消息但时间戳坏了才是「算不出来按 0 起算」的原意，保留；
+  // 起点根本不在窗口里（orphan）时不写数字 —— 这一行照常露面（折叠入口 /
+  // 译成中文那颗还在），只把假 0 收掉。
   return (
     <div>
       <div className="flex items-center gap-2">
@@ -1441,9 +1462,13 @@ const AssistantTurnBlock: React.FC<{
     // 结论本身在定时任务详情页的黄条（「已连续失败 N 次，任务已自动关闭」）。
     // 恢复受阻（CronAutoFallbackModelUnavailable）仍留在对话流：它带「去改配置」
     // 的待办，详情面板之外对话流是唯一出口。
+    //
+    // [2026-11-30 用户要求] 「这张图的排版可能还有问题…可以让我重新画一版」
+    //（CanvasGeometryUnresolvedNotice）去掉：主进程同日停止落库，这里隐藏存量。
     if (
       errorKey === CoworkErrorI18nKey.CronAutoFallbackEngaged
       || errorKey === CoworkErrorI18nKey.CronAutoFallbackExhausted
+      || errorKey === CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice
     ) return null;
     // 定时任务「静默完成」是一条**成功**告知（模型回了 NO_REPLY，run 正常结束），落库
     // 形态却是 system 消息 → 走了非错误分支的提示图标（icon-NC_icon_tishiL 视觉上是
@@ -1920,6 +1945,7 @@ const AssistantTurnBlock: React.FC<{
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
                 action={translateAction}
+                isOrphanTurn={!turn.userMessage}
               />
             ) : null}
             <div className={`flex flex-col gap-[10px] [&>.cowork-assistant-message-meta]:mt-1.5${headerAgent ? ' mt-4' : ''}`}>

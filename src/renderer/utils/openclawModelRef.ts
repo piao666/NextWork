@@ -46,7 +46,8 @@ export function resolveOpenClawModelRef<T extends ModelRefInput>(
   if (!normalizedRef) return null;
 
   if (normalizedRef.includes('/')) {
-    const exact = availableModels.find((model) => toOpenClawModelRef(model) === normalizedRef) ?? null;
+    const exactMatches = availableModels.filter((model) => toOpenClawModelRef(model) === normalizedRef);
+    const exact = exactMatches.length > 1 ? pickFromSameRefDuplicates(exactMatches) : exactMatches[0] ?? null;
     if (exact) return exact;
 
     // Only diagnose a genuine mismatch once the *server* model list has been
@@ -91,5 +92,24 @@ export function resolveOpenClawModelRef<T extends ModelRefInput>(
   }
 
   const matchingModels = availableModels.filter((model) => model.id === normalizedRef);
-  return matchingModels.length === 1 ? matchingModels[0] : null;
+  if (matchingModels.length === 1) return matchingModels[0];
+  return pickFromSameRefDuplicates(matchingModels);
+}
+
+/**
+ * 同一个 ref（provider + id 都一样）出现多条时，它们是同一模型的重复条目而非真歧义
+ * （2026-12-02 会话 cf85302b：服务端下发的 xjyh-ds-flash 与本地手选专用静态条目并存，
+ * 消息 metadata 只存裸 id，解析返回 null，底部图标回落成通用立方体）。优先取带图标
+ * 的那条。不同 provider 同 id 仍是真歧义，返回 null。
+ */
+function pickFromSameRefDuplicates<T extends ModelRefInput>(models: T[]): T | null {
+  if (models.length === 0) return null;
+  const ref = toOpenClawModelRef(models[0]);
+  if (!models.every((model) => toOpenClawModelRef(model) === ref)) return null;
+  return models.find((model) => hasModelIcon(model)) ?? models[0];
+}
+
+function hasModelIcon(model: ModelRefInput): boolean {
+  const { iconUrl, iconUrlDark } = model as Partial<Pick<Model, 'iconUrl' | 'iconUrlDark'>>;
+  return Boolean(iconUrl || iconUrlDark);
 }

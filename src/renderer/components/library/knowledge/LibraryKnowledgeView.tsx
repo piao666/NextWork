@@ -51,6 +51,7 @@ import MarkdownContent from '../../MarkdownContent';
 import LibraryLocalKnowledgeView from '../localKnowledge/LibraryLocalKnowledgeView';
 import { KnowledgeAuditPanel } from './KnowledgeAuditPanel';
 import { knowledgeAuditSubmitMessage } from './knowledgeAuditSubmitMessage';
+import { useTianwenAutoConflictCheck } from './useTianwenAutoConflictCheck';
 
 // ---------------------------------------------------------------------------
 // 常量与小工具
@@ -449,6 +450,8 @@ const DocumentsPanel: React.FC<{
   const [uploading, setUploading] = useState(false);
   // 入云前本地审计：当前批次（开发方案 §16.3）
   const [auditBatchId, setAuditBatchId] = useState<string | undefined>(undefined);
+  // 「自动冲突检查」关闭时文档直接入库：提交提示不再描述检测流程。
+  const autoConflictCheck = useTianwenAutoConflictCheck();
 
   const tw = window.electron?.tianwen;
   const ka = window.electron?.knowledgeAudit;
@@ -508,14 +511,14 @@ const DocumentsPanel: React.FC<{
     try {
       const result = await ka?.submitBatch?.({ filePaths, sourceType: KnowledgeAuditSourceType.Manual });
       if (result?.batchId) setAuditBatchId(result.batchId);
-      const message = knowledgeAuditSubmitMessage(result, t) ?? t('knowledgeAuditSubmitFailed');
+      const message = knowledgeAuditSubmitMessage(result, t, 'knowledgeAuditSubmitted', autoConflictCheck) ?? t('knowledgeAuditSubmitFailed');
       if (message) showUploadToast(message);
     } catch {
       showUploadToast(t('knowledgeAuditSubmitFailed'));
     } finally {
       setUploading(false);
     }
-  }, [ka]);
+  }, [autoConflictCheck, ka]);
 
   const handlePickFiles = async () => {
     const files = await tw?.selectKbUploadFiles?.();

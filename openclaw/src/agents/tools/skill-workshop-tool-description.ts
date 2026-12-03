@@ -24,5 +24,11 @@ export function buildSkillWorkshopToolDescription(params: {
       : params.autonomousMode === "propose"
         ? "A foreground patch to a skill used in this run stays pending for review."
         : "A foreground patch to a skill used in this run is scanned and applied immediately.";
-  return `${SKILL_WORKSHOP_TOOL_DISPLAY_SUMMARY} ${params.denyCreate ? "Read, prepare an exact bounded patch, patch, update, revise, inspect, evaluate, and apply reusable-procedure skill proposals to skills that are already installed. Never create a new skill." : "Read, prepare an exact bounded patch, patch, create, update, revise, inspect, evaluate, and apply reusable-procedure skill proposals."} Restore the backup retained by the last collection cleanup when the user asks to undo it. ${repairPolicy}\n\n${SKILL_AUTHORING_STANDARDS_PROMPT}`;
+  // 【2026-12-02】propose = 只出提案，采纳与否由用户在工坊里手动确认。
+  // 描述里明说「不要自己调 apply/reject/quarantine」，与 execute 里的硬闸配套。
+  const lifecyclePolicy =
+    params.autonomousMode === "propose"
+      ? " Applying, rejecting, or quarantining a proposal is reserved for the user in Skill Workshop; never call apply, reject, or quarantine yourself, even if the user asks in chat — leave the proposal pending and tell the user to decide in Skill Workshop."
+      : "";
+  return `${SKILL_WORKSHOP_TOOL_DISPLAY_SUMMARY} ${params.denyCreate ? "Read, prepare an exact bounded patch, patch, update, revise, inspect, evaluate, and apply reusable-procedure skill proposals to skills that are already installed. Never create a new skill." : "Read, prepare an exact bounded patch, patch, create, update, revise, inspect, evaluate, and apply reusable-procedure skill proposals."} Restore the backup retained by the last collection cleanup when the user asks to undo it. ${repairPolicy}${lifecyclePolicy}\n\n${SKILL_AUTHORING_STANDARDS_PROMPT}`;
 }

@@ -161,3 +161,63 @@ export function shouldIncludeSkill(params: {
     isConfigPathTruthy: (configPath) => isSkillConfigPathTruthy(config, configPath),
   });
 }
+
+/**
+ * 1201（诗词技能不进快照定位）：说出 `shouldIncludeSkill` 会把这条技能拦下的**原因**。
+ *
+ * 纯诊断，不改任何判定 —— 与 `shouldIncludeSkill` 同条件、同顺序；放进来只为让
+ * 「具名请求过滤成空」那一刻能看见是哪一道闸。返回 `included` 表示四道闸都过了。
+ * 只产出短标签与元数据摘要，不含路径与技能正文。
+ */
+export function explainSkillExclusion(params: {
+  entry: SkillEntry;
+  config?: OpenClawConfig;
+  bundledAllowlist: ReadonlySet<string> | undefined;
+  eligibility?: SkillEligibilityContext;
+  pathProbeSignature?: string;
+}): string {
+  const { entry, config, bundledAllowlist, eligibility, pathProbeSignature } = params;
+  const skillKey = resolveSkillKey(entry.skill, entry);
+  const skillConfig = resolveSkillConfig(config, skillKey);
+
+  if (skillConfig?.enabled === false) {
+    return "config-disabled";
+  }
+  if (isSkillSecretOwnerUnavailable(skillKey)) {
+    return "secret-owner-unavailable";
+  }
+  if (!isBundledSkillAllowed(entry, bundledAllowlist)) {
+    return `bundled-not-allowed(source=${resolveSkillSource(entry.skill)})`;
+  }
+  const eligible = evaluateRuntimeEligibility({
+    os: entry.metadata?.os,
+    remotePlatforms: eligibility?.remote?.platforms,
+    always: entry.metadata?.always,
+    requires: entry.metadata?.requires,
+    hasBin: pathProbeSignature
+      ? (bin: string) => hasBinary(bin, pathProbeSignature)
+      : hasBinary,
+    hasRemoteBin: eligibility?.remote?.hasBin,
+    hasAnyRemoteBin: eligibility?.remote?.hasAnyRemoteBin,
+    hasEnv: (envName) =>
+      isSkillEnvRequirementSatisfied({
+        envName,
+        skillConfig,
+        primaryEnv: entry.metadata?.primaryEnv,
+      }),
+    isConfigPathTruthy: (configPath) => isSkillConfigPathTruthy(config, configPath),
+  });
+  if (eligible) {
+    return "included";
+  }
+  // 运行环境判定没过：把元数据声明与二进制探测结果一并给出，足够看出缺的是哪一项。
+  const requires = entry.metadata?.requires;
+  const missingBins = (requires?.bins ?? []).filter(
+    (bin) =>
+      !(pathProbeSignature ? hasBinary(bin, pathProbeSignature) : hasBinary(bin)),
+  );
+  return (
+    `runtime-eligibility(os=${entry.metadata?.os ?? "-"},always=${entry.metadata?.always ?? "-"},` +
+    `requires=${JSON.stringify(requires ?? null)},missingBins=[${missingBins.join(",")}])`
+  );
+}

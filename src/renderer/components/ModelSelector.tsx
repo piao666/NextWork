@@ -21,7 +21,7 @@ import Modal from './common/Modal';
 import AutoModeIcon from './icons/AutoModeIcon';
 import ModelSelectionCheckIcon from './icons/ModelSelectionCheckIcon';
 import ModelIcon, { needsDarkInvert } from './ModelIcon';
-import { getModelSelectorModels, getServerModelCategory, MANUAL_ONLY_MODELS, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
+import { getModelSelectorModels, getServerModelCategory, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
 
 /** 轻提示。与仓库既有惯例一致：派发 app:showToast，由 App 顶层统一渲染。 */
 const showToast = (detail: string): void => {
@@ -395,7 +395,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const showAutoModeIcon = !selectedModel && Boolean(autoSwitch);
   const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
-  const { serverModels, userModels, serverModelsByCategory } = React.useMemo(
+  const { serverModels, userModels, serverModelsByCategory, manualOnlyModels } = React.useMemo(
     () => getModelSelectorModels(availableModels),
     [availableModels],
   );
@@ -1111,12 +1111,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   // selectionDisabled（定时任务锁定）时沿用列表既有行为：可看不可点。
   const renderManualOnlySection = () => {
     if (!autoSwitch || autoSwitch.on) return null;
+    if (manualOnlyModels.length === 0) return null;
     return (
       <div className="mb-3 last:mb-0">
         <div className="flex h-6 items-center px-2 py-0.5 text-[12px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
           {i18nService.t('modelGroupManualOnly')}
         </div>
-        {MANUAL_ONLY_MODELS.map(renderServerModelItem)}
+        {manualOnlyModels.map(renderServerModelItem)}
       </div>
     );
   };

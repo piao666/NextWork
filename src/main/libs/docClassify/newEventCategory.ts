@@ -102,6 +102,18 @@ export async function chooseCategories(a: {
   return parsed;
 }
 
+/** Category planning is optional; both organizing and automatic placement can use vectors instead. */
+export async function tryChooseCategories(a: Parameters<typeof chooseCategories>[0]): Promise<CategoryChoice[] | null> {
+  if (!a.categories.length || !a.events.length) return null;
+  try {
+    return await chooseCategories(a);
+  } catch (error) {
+    a.signal?.throwIfAborted();
+    console.warn('[DocClassify] choosing categories for new folders failed, using vectors:', error);
+    return null;
+  }
+}
+
 function cosineToCentroid(vec: number[], members: number[][]): number {
   const dim = vec.length;
   const centroid = new Array<number>(dim).fill(0);

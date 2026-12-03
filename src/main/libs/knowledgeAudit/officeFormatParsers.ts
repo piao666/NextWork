@@ -232,23 +232,114 @@ export interface XlsxParseResult {
   text: string;
   sections: LocalDocumentSection[];
   tables: LocalDocumentTable[];
+  /** 单元格数超限、已按预算截断（行列都被裁剪）。 */
+  truncated: boolean;
 }
 
 export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promise<XlsxParseResult> {
   const XLSX = await import('xlsx');
-  const workbook = XLSX.read(buffer, { type: 'buffer' });
+
+  // 两遍读取：第一遍只解析 1 行做「探测」，用包围盒面积估算单元格上界，超限时在物化前
+  // 先算出裁剪上限——否则 sheet_to_json 会先展开整张表（可能数百万单元格），在主进程上同步
+  // 执行，导致界面卡死数分钟。
+  //
+  // 这是「尽力而为」的快速判断，不是保证：
+  // - 包围盒取 `!fullref ?? !ref`。xlsx 只在「探测截断 + 截断前 !ref 已跨多行」时才写入
+  //   !fullref（保存真实的完整范围），否则退回 !ref。
+  // - 不含 <dimension> 的工作表，parse_ws_xml_data 在探测时会跳过第 1 行之后的行且不更新
+  //   refguess，于是 !ref 坍缩成第 1 行（如 A1:D1），面积偏小、探测不触发；这类文件只能由
+  //   下面的「物化后裁剪」兜住。
+  // - 不能用 sheetRows 的行数上限间接限制单元格——它只约束行、不约束列。
+  // 代价：探测仍会完整解压并扫描一遍工作簿（未超限路径约多 5–10%），并非纯降本。
+  //
+  // 超限时按预算截断（**整个工作簿累计** rows × cols ≤ cellLimit），文档照常入库而不是解析失败。
+  // 逐 sheet 各自 10 万会漏掉「合计超限」（如两张 6 万），与 CSV 的「整文件」口径也不一致。
+  const probe = XLSX.read(buffer, { type: 'buffer', sheetRows: 1 });
+  let truncated = false;
+  // 每个超限工作表的行列上限；物化时通过 sheet_to_json 的 range 裁剪。
+  const sheetCaps = new Map<string, { rowCap: number; colCap: number; startRow: number; startCol: number }>();
+  // 预算耗尽后整体丢弃的工作表（不再物化）。
+  const droppedSheets = new Set<string>();
+  // 全工作簿共用的行数上限（XLSX.read 只有 sheetRows 一个全局行界）。取各表行数上界，避免把
+  // 探测未超限的工作表一并截短。
+  let sheetRows = 0;
+  // 累计剩余预算：按 SheetNames 顺序消耗，前面的表优先完整保留。
+  let remaining = cellLimit;
+  for (const sheetName of probe.SheetNames) {
+    const sheet = probe.Sheets[sheetName];
+    if (!sheet) continue;
+    const ref = sheet['!fullref'] ?? sheet['!ref'];
+    if (!ref) continue; // 空表 / 缺失 !ref
+    const range = XLSX.utils.decode_range(ref);
+    const rows = range.e.r - range.s.r + 1;
+    const cols = range.e.c - range.s.c + 1;
+    if (rows * cols <= remaining) {
+      // 未截断的表要整表读：上界取最后一行的下一行。
+      remaining -= rows * cols;
+      sheetRows = Math.max(sheetRows, range.e.r + 1);
+      continue;
+    }
+    truncated = true;
+    if (remaining <= 0) {
+      // 预算已被前面的表吃满：整表丢弃。
+      droppedSheets.add(sheetName);
+      continue;
+    }
+    const rowCap = Math.max(1, Math.floor(remaining / cols));
+    const colCap = Math.max(1, Math.floor(remaining / rowCap));
+    sheetCaps.set(sheetName, { rowCap, colCap, startRow: range.s.r, startCol: range.s.c });
+    // `sheetRows` 是「行号上界」（读取时行号 >= sheetRows 的单元格被跳过），不是行数：
+    // 表从第 s.r 行开始时，要保留到 s.r + rowCap - 1 行，上界得写 s.r + rowCap。
+    sheetRows = Math.max(sheetRows, range.s.r + rowCap);
+    remaining = 0;
+  }
+
+  // 已知范围缺口（留作后续项，本次不改）：maxFileBytes 限制的是压缩后体积，探测仍会完整解压
+  // zip；knowledgeAudit 层缺少解压/条目预算（可对齐 src/main/agentDistillation/documentParser.ts
+  // 的 validateZipBudget）。同类 xlsx 解析路径也有此缺口：
+  // src/main/agentDistillation/documentParser.ts（!ref 面积校验在 XLSX.read 之后）、
+  // src/main/libs/docClassify/textExtract.ts（SHEET_MAX_ROWS = 200）。
+
+  const workbook = truncated
+    ? XLSX.read(buffer, { type: 'buffer', sheetRows })
+    : XLSX.read(buffer, { type: 'buffer' });
   const tables: LocalDocumentTable[] = [];
   const textParts: string[] = [];
+  // 物化阶段的累计剩余预算（对不含 <dimension> 的工作表是主守卫）。
+  let remainingCells = cellLimit;
 
   for (const sheetName of workbook.SheetNames) {
+    if (droppedSheets.has(sheetName)) continue;
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false, defval: '' });
-    const stringRows = rows.map((row) => (row as unknown[]).map((cell) => String(cell ?? '')));
-    const cellCount = stringRows.length * Math.max(1, ...stringRows.map((r) => r.length), 1);
-    if (cellCount > cellLimit) {
-      throw new Error(`表格单元格数超过限制 ${cellLimit}`);
+    const cap = sheetCaps.get(sheetName);
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      raw: false,
+      defval: '',
+      // 探测命中时按行列上限裁剪；SheetJS 的 read 只约束行，列只能在这里限。
+      ...(cap
+        ? {
+          range: {
+            s: { r: cap.startRow, c: cap.startCol },
+            e: { r: cap.startRow + cap.rowCap - 1, c: cap.startCol + cap.colCap - 1 },
+          },
+        }
+        : {}),
+    });
+    let stringRows = rows.map((row) => (row as unknown[]).map((cell) => String(cell ?? '')));
+    // 物化后裁剪（累计口径）：对不含 <dimension> 的工作表它是**主守卫**（探测的 !ref 会坍缩到
+    // 第 1 行、拿不到真实上界），对普通工作簿是探测命中后的兜底。对**未裁剪**的表，这个口径等于
+    // !ref 包围盒面积——因为 sheet_to_json 用 header: 1、defval: ''（blankrows 默认 true）
+    // 会对 !ref 内每一行产出等长数组，故 numRows * numCols === area；裁剪过的表则不成立
+    //（range 已限定在 rowCap × colCap 内）。若这些选项变化，两个口径会分叉。
+    const numCols = Math.max(1, ...stringRows.map((r) => r.length), 1);
+    const rowsAllowed = Math.max(1, Math.floor(remainingCells / numCols));
+    if (stringRows.length > rowsAllowed) {
+      truncated = true;
+      stringRows = stringRows.slice(0, rowsAllowed);
     }
+    remainingCells = Math.max(0, remainingCells - stringRows.length * numCols);
     const [headers, ...dataRows] = stringRows;
     tables.push({ name: sheetName, headers: headers ?? [], rows: dataRows });
     const textPart = stringRows.map((row) => row.join(' ')).join('\n');
@@ -256,7 +347,7 @@ export async function parseXlsxBuffer(buffer: Buffer, cellLimit: number): Promis
   }
 
   const text = textParts.join('\n');
-  return { text, sections: splitPlainTextIntoSections(text), tables };
+  return { text, sections: splitPlainTextIntoSections(text), tables, truncated };
 }
 
 // ---------------------------------------------------------------------------

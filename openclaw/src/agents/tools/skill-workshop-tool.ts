@@ -87,6 +87,14 @@ import {
 } from "./skill-workshop-tool-schema.js";
 
 const SKILL_WORKSHOP_MUTATION_ACTIONS = new Set(["create", "patch", "update", "revise"]);
+/**
+ * 【2026-12-02】改写技能终态的动作 —— 采纳 / 不采纳 / 隔离。
+ * `propose` 模式下这三个动作只属于用户（工坊界面），模型不能自己调，见 execute 里的硬闸。
+ */
+const OPERATOR_ONLY_LIFECYCLE_ACTIONS = new Set(["apply", "reject", "quarantine"]);
+function isOperatorOnlyLifecycleAction(action: string): boolean {
+  return OPERATOR_ONLY_LIFECYCLE_ACTIONS.has(action);
+}
 function requireProposalContent(content: string | undefined): string {
   if (content === undefined) {
     throw new ToolInputError("proposal_content required");
@@ -200,6 +208,17 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
     options.proposalMutationBudget.readSkillHashes = readSkillHashes;
     options.proposalMutationBudget.preparedSkillPatches = preparedSkillPatches;
   }
+  // 【2026-12-01】提案模式下真正放行的动作。提到这里算，是为了**同时**喂给下面的 schema
+  // 与 execute：模型看得见的枚举 = 运行时放行的集合，两边同源。
+  // 此前 schema 列全集、execute 才按白名单拒 —— 模型看得见 `apply`，调了才被拒，
+  // 审阅官被拒之后不再调 `complete`，整批停在「有进度、没收尾」
+  // （现场：Windows 测试机 2026-11-30 18:32 `Skill Workshop does not own this skill path`）。
+  // 详见 buildSkillWorkshopToolSchema 的 `allowedActions`。
+  const proposalOnlyActions = resolveProposalOnlyActions(
+    options.updateProposals === true,
+    options.proposalReviewCompletion !== undefined,
+    options.denyCreate === true,
+  );
   return {
     label: "Skill Workshop",
     name: "skill_workshop",
@@ -214,16 +233,17 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       options.collectionReconcile !== undefined,
       options.proposalRevision !== undefined,
       options.denyCreate === true,
+      // 只在「提案模式且不是集合校对」时收窄 —— 与 execute 里那道白名单的生效条件一致。
+      options.proposalOnly === true && !options.collectionReconcile ? proposalOnlyActions : undefined,
+      // 【2026-12-02】propose 模式下把 apply/reject/quarantine 从动作说明里降级为「仅用户可用」。
+      // 条件与 execute 里那道硬闸完全一致（propose 且非提案模式）。
+      workshopConfig.autonomous.mode === "propose" && options.proposalOnly !== true,
     ),
     execute: async (_toolCallId, args) => {
       const rawParams = asToolParamsRecord(args);
       const action = readToolStringParam(rawParams, "action", { required: true });
       const params = bindProposalRevisionConstraint(rawParams, action, options.proposalRevision);
-      const proposalActions = resolveProposalOnlyActions(
-        options.updateProposals === true,
-        options.proposalReviewCompletion !== undefined,
-        options.denyCreate === true,
-      );
+      const proposalActions = proposalOnlyActions;
 
       if (options.collectionReconcile && action !== "read" && action !== "reconcile") {
         throw new ToolInputError("this Skill Workshop session can only read and reconcile skills");
@@ -245,6 +265,24 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       if (options.denyCreate === true && action === "create") {
         throw new ToolInputError(
           "this Skill Workshop session can only update existing skills; creating a new skill is not allowed",
+        );
+      }
+
+      // 【2026-12-02】propose 模式 = 「只出提案，采纳/不采纳由用户在界面上手动确认」。
+      // apply / reject / quarantine 是改写技能终态的动作，模型不能自己做。
+      // 现场：Mac dev，propose 模式，对话里模型给 poetry-generator 建完提案 44 秒后
+      // 自己调了 apply（事件表 actor=agent，14:58:19 created → 14:59:03 applied），
+      // 用户没点过采纳，提案却从「待处理」消失、变成「已采纳」。
+      // 这里是硬闸，不靠工具描述里的一句话约束（描述只是引导，模型可以不遵守）。
+      // ⚠️ 作用范围 = 不是提案模式的普通对话工具。内部审阅 run（proposalOnly）另有
+      //    自己的白名单，本来就到不了这里；auto 模式的自动采纳是既定行为，不动。
+      if (
+        isOperatorOnlyLifecycleAction(action) &&
+        workshopConfig.autonomous.mode === "propose" &&
+        options.proposalOnly !== true
+      ) {
+        throw new ToolInputError(
+          `this Skill Workshop session cannot ${action} a proposal: autonomous mode propose keeps proposals pending until the user decides in Skill Workshop`,
         );
       }
 

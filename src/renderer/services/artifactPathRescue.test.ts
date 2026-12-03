@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  buildCandidateFromLinkText,
   buildLocalFileRescueIndex,
   collectRescueSourcePaths,
   createLocalFileRescueResolver,
@@ -115,5 +116,62 @@ describe('collectRescueSourcePaths', () => {
       [REAL_FILE, '/x/other.pdf'],
     );
     expect(paths).toEqual([REAL_FILE, '/x/other.pdf']);
+  });
+});
+
+/**
+ * 现场（2026-11-30 会话 bbe2c7d4，Mac wutata）：模型手写链接的文字是完整文件名，
+ * href 的 percent-encode 漏了一个「场」字。文件真实存在，用户点正文里的引用却报
+ * 「文件不存在：/Users/wutata/NextWork/V2/东南亚家居日用电商市进入方案.docx」。
+ */
+const BBE2_DIR = '/Users/wutata/NextWork/V2';
+const BBE2_WRONG = `${BBE2_DIR}/东南亚家居日用电商市进入方案.docx`;
+const BBE2_TEXT = '东南亚家居日用电商市场进入方案.docx';
+const BBE2_REAL = `${BBE2_DIR}/${BBE2_TEXT}`;
+
+describe('buildCandidateFromLinkText', () => {
+  test('href 漏字、链接文字完整时，用 href 的目录 + 链接文字拼出真实路径', () => {
+    expect(buildCandidateFromLinkText(BBE2_WRONG, BBE2_TEXT)).toBe(BBE2_REAL);
+  });
+
+  test('文字与 href 的文件名一致时不给候选（本来就对，不必再试）', () => {
+    expect(buildCandidateFromLinkText(BBE2_REAL, BBE2_TEXT)).toBeNull();
+  });
+
+  test('清掉文字外层的反引号、引号与首尾空白', () => {
+    expect(buildCandidateFromLinkText(BBE2_WRONG, `  \`${BBE2_TEXT}\` `)).toBe(BBE2_REAL);
+    expect(buildCandidateFromLinkText(BBE2_WRONG, `“${BBE2_TEXT}”`)).toBe(BBE2_REAL);
+  });
+
+  test('文字自己带路径分隔符时不拼（它本身就是一条路径）', () => {
+    expect(buildCandidateFromLinkText(BBE2_WRONG, BBE2_REAL)).toBeNull();
+    expect(buildCandidateFromLinkText(BBE2_WRONG, 'output/报告.docx')).toBeNull();
+    expect(buildCandidateFromLinkText(BBE2_WRONG, 'C:\\out\\报告.docx')).toBeNull();
+  });
+
+  test('文字不是文件名（无扩展名 / 目录 / 普通词）时不拼', () => {
+    expect(buildCandidateFromLinkText(BBE2_WRONG, '点击这里')).toBeNull();
+    expect(buildCandidateFromLinkText(BBE2_WRONG, 'V2/')).toBeNull();
+    expect(buildCandidateFromLinkText(BBE2_WRONG, '')).toBeNull();
+    expect(buildCandidateFromLinkText(BBE2_WRONG, '   ')).toBeNull();
+  });
+
+  test('文字是百分号编码时不拼（那是 href 的另一种写法，拼了只会得到同一条错路径）', () => {
+    expect(buildCandidateFromLinkText(BBE2_WRONG, '%E4%B8%9C%E5%8D%97.docx')).toBeNull();
+  });
+
+  test('没有目录部分或路径为空时返回 null', () => {
+    expect(buildCandidateFromLinkText('报告.docx', BBE2_TEXT)).toBeNull();
+    expect(buildCandidateFromLinkText('', BBE2_TEXT)).toBeNull();
+    expect(buildCandidateFromLinkText('   ', BBE2_TEXT)).toBeNull();
+  });
+
+  test('兼容 Windows 反斜杠路径', () => {
+    expect(buildCandidateFromLinkText('C:\\out\\周报_2026年.docx', '周报_2026-11-27.docx'))
+      .toBe('C:\\out\\周报_2026-11-27.docx');
+  });
+
+  test('仅大小写不同也算同一路径，不给候选', () => {
+    expect(buildCandidateFromLinkText(`${BBE2_DIR}/Report.DOCX`, 'report.docx')).toBeNull();
   });
 });

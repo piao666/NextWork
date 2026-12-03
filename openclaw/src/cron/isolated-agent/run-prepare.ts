@@ -49,6 +49,7 @@ import {
   resolveCronDeliveryContext,
 } from "./run-delivery-trace.js";
 import { resolveCronPreflight } from "./run-fallback-policy.js";
+import { isCronLongOutputCommand } from "./long-output-policy.js";
 import {
   appendCronUnattendedRunPreamble,
   resolveCronAuthSelection,
@@ -618,6 +619,9 @@ export async function prepareCronRunContext(params: {
       // 手动触发的测试运行：前言要求「必须实际执行、不要 NO_REPLY」。只解除
       // 静默出口，其余纪律（不写文件、不自建任务、不自行外发）全部保留。
       userInvoked: input.userInvoked === true,
+      // 长产物分段：只认**任务正文**里声明的规模，不含上面拼进来的近史回灌块、
+      // workspace 记忆块 —— 那些里的数字（历史条数、日期）不是这次的产出规模。
+      longOutput: isCronLongOutputCommand(resolveCronAgentTurnMessage(input)),
     });
 
     const skillsSnapshot = await resolveCronSkillsSnapshot({

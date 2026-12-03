@@ -50,7 +50,10 @@ import {
   type LobsterAIRequestCapability,
   supportsLobsterAIRequestOptionsV1,
 } from '../../shared/providers/lobsterAIRequestOptions';
-import type { ModelThinkingConfig } from '../../shared/providers/modelThinking';
+import {
+  type ModelThinkingConfig,
+  OpenClawThinkingLevel,
+} from '../../shared/providers/modelThinking';
 import {
   SKILL_WORKSHOP_AUTONOMOUS_DISABLED_MODE,
   SKILL_WORKSHOP_AUTONOMOUS_ENABLED_MODE,
@@ -949,7 +952,10 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '- Conversely, when the blocker IS the user\'s own raw content (their notes, requirements,',
   '  error output, data to process, or a file to reference), the card cannot carry it: ask for',
   '  it in one line of prose. That is not a "fallback to prose", and the "never follow the card',
-  '  with more questions in prose" rule above does not apply. Never pad the card with a secondary',
+  '  with more questions in prose" rule above does not apply. This exemption is ONLY for such',
+  '  material — a short request with no topic given ("make a rap song") is NOT missing material,',
+  '  it is missing a topic: give 2-4 likely topic candidates in `options` like any other open',
+  '  value. Never pad the card with a secondary',
   '  enumerable dimension just to have something to ask — the user answers the card and only then',
   '  learns the real material was never supplied.',
   '- You have only 3 slots: spend them on what cannot be defaulted by convention. Whatever does',
@@ -1021,7 +1027,8 @@ const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
   '- **工具目录查两遍就够**：同一个能力最多查两次（一次全量、一次带关键词）。两遍都没有就说明网关没有这个能力——如实告诉用户缺什么，不要继续换关键词、换 server、换工具名反复试，更不要用 exec 去翻本地技能文档碰运气。查到的目录被截断时如实说明「目录被截断」，不得据此判断功能缺失。',
   '- 考勤、工时、打卡、统计这类按日期汇总的查询必须逐日勾稽：覆盖查询范围内的每一天，某天无记录、接口报错、不在考勤组或休息日等缺数据情况单独一行说明，不得静默跳过让用户以为那天没有数据。加班时长、工时这类结论必须由工具返回的原始数据得出，并在回执里列出所依据的日期范围与原始数值，不得凭印象给一个数。',
   '- **工具返回的 Unix 毫秒时间戳禁止心算换算——换算、阈值比较、计数、求和一律程序化**：钉钉考勤/审批类返回里的 `userCheckTime`、`planCheckTime`、`beginTime`、`endTime` 等是 UTC 毫秒时间戳（`timeZoneId` 才是它的展示时区，如 Asia/Shanghai），心算毫秒→本地时间必然算偏（实测事故 2026-11-16：模型把 09:23 的上班打卡心算成 09:03、19:41 的下班算成 18:42，全周 5 天系统性偏早 20-59 分钟；同轮「10 月下班超 20 点有几天」也因心算比较阈值漏数 3 天、误把 20:00:31 判成跨天而排除——用户体感「我都是 9 点 20 多打的卡」与原始数据完全吻合，错的只是模型换算）。正确做法：用一次 exec 调一段脚本（`python3 -c` 或 `python -c`，可用 `datetime.fromtimestamp(ms/1000, timezone(timedelta(hours=8)))`）把本轮拿到的**全部**时间戳一次性换算成 `MM/DD HH:MM` 输出；「超过 20 点」这类阈值比较、按日计数、时长与合计也在同一段脚本里算完；答复里的时间、天数、总时长只抄脚本输出，不得再手改。下班时间落在次日凌晨的跨天记录由脚本输出的日期归并到对应工作日，不得凭肉眼判「次日打卡」而排除当天。同批时间戳在本轮上下文里已有脚本换算结果的可以直接复用，不必重跑。',
-  '- **查本人数据先取身份、取不到再问**：查询当前登录用户自己的钉钉数据（考勤、打卡、待办、日程等）需要姓名或 userId 时，**必须先从确定性来源取**——`dingtalk_list_servers` 返回顶部的「当前钉钉账号：姓名（公司）」行，或本轮已拿到的工具返回（搜索结果、目录缓存）。身份已经在上下文里却再用 ask_user 反问「请提供您的姓名」属于无效打断（实测事故：查本人 10 月考勤，先问姓名，list_servers 顶部本来就写着当前账号）。只有确定性来源确实取不到（调用了但返回空、身份行缺失）才用 ask_user 问，且问时说明已尝试的途径；查**别人**且上下文无对方身份时同此办理。技能文档里写「Get user\'s name」之类占位步骤时，同样先走确定性来源，技能没写来源不等于要问用户。',
+  '- **查本人数据先取身份、取不到再问**：查询当前登录用户自己的钉钉数据（考勤、打卡、待办、日程等）需要姓名或 userId 时，**必须先从确定性来源取**——`dingtalk_list_servers` 返回顶部的「当前钉钉账号：姓名（公司）」行，或本轮已拿到的工具返回（搜索结果、目录缓存）。身份已经在上下文里却再用 ask_user 反问「请提供您的姓名」属于无效打断（实测事故：查本人 10 月考勤，先问姓名，list_servers 顶部本来就写着当前账号）。只有确定性来源确实取不到（调用了但返回空、身份行缺失）才用 ask_user 问，且问时说明已尝试的途径。技能文档里写「Get user\'s name」之类占位步骤时，同样先走确定性来源，技能没写来源不等于要问用户。',
+  '- **考勤只能查本人，不得代查他人（必须遵守）**：打卡、考勤记录、考勤统计这类数据只有本人和考勤管理员能看。用户让你查某位同事的考勤时，**不要去调任何考勤接口**（`dws attendance … --user <对方userId>`、`dingtalk_call` 调考勤类工具都不行），直接如实告诉用户：没有权限查看他人考勤，只能查询自己的；如需查看他人考勤，请联系企业的考勤管理员。如果用户其实想查的是自己的，可以直接说「查我自己的考勤」。（实测事故 2026-12-02：用户让查同事上周考勤，模型用 `dws attendance record get --user <同事userId>`，接口对非管理员不报错、直接返回了**登录账号本人**的打卡数据，返回体里没有任何姓名和 userId，模型就把本人的记录冠上同事的名字制表输出了。）即使某个考勤接口返回了数据，只要查的不是本人，就**不得当作对方的记录展示**。',
   '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
 ].join('\n');
 
@@ -1722,6 +1729,12 @@ const OPENCLAW_GLM_FALLBACK_THINKING_LEVEL_MAP: OpenClawThinkingLevelMap = {
   xhigh: 'max',
   max: 'max',
 };
+
+/**
+ * 主模型默认思考档，写进 `agents.defaults.thinkingDefault`。会话未显式选档
+ * 时生效；引擎按模型能力回落（非推理模型 → off）。
+ */
+const OPENCLAW_DEFAULT_THINKING_LEVEL = OpenClawThinkingLevel.Medium;
 
 const isPositiveModelLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -2749,6 +2762,13 @@ const pluginMatches = (
 /** show_widget 出图委派插件（openclaw-extensions/nextwork-widget-renderer）。 */
 const WIDGET_RENDERER_PLUGIN_ID = 'nextwork-widget-renderer';
 /**
+ * 钉钉考勤闸门插件（openclaw-extensions/nextwork-dingtalk-guard）。
+ * before_tool_call 钩子，拦 exec 里「用 dws 查别人考勤」的命令。
+ * 不带 config：本人身份走网关进程 env（见 dingtalkDwsInstall.injectDwsGuardIdentityToEnv），
+ * 写进 plugins.entries 会让身份刷新触发 MCP 运行时整体重建。
+ */
+const DINGTALK_GUARD_PLUGIN_ID = 'nextwork-dingtalk-guard';
+/**
  * 出图回调总超时：要容得下「固定模型 + 回落模型」两次尝试，每次最多 300 秒
  * （src/main/widgetRenderRuntime.ts 的 WIDGET_RENDER_ATTEMPT_TIMEOUT_MS），再留
  * 60 秒余量给会话解析、提示词组装与网络往返。
@@ -3613,6 +3633,8 @@ export class OpenClawConfigSync {
     const widgetRenderCallbackUrl = this.getWidgetRenderCallbackUrl?.() ?? null;
     const hasWidgetRenderPlugin = Boolean(widgetRenderCallbackUrl)
       && isBundledPluginAvailable(WIDGET_RENDERER_PLUGIN_ID);
+    // 钉钉考勤闸门：不依赖钉钉是否已连接——未连接时同样要拦（那时身份未知，闸门从严）。
+    const hasDingtalkGuardPlugin = isBundledPluginAvailable(DINGTALK_GUARD_PLUGIN_ID);
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
     // model compat hooks (e.g. only grok-4.3 accepts reasoningEffort) plus the
     // OAuth refresh hook for credentials in the auth-profiles store. Declare
@@ -3775,6 +3797,14 @@ export class OpenClawConfigSync {
           // 7037ms 的 config.set 落地晚于 turn 起跑——已在 turn 起跑侧加闸，
           // 见 src/main/libs/configSyncGate.ts。
           modelSelectionScope: 'session',
+          // 主模型默认思考档（2026-11-30 曾改成高档，2026-12-01 用户要求改回中档）。
+          // 走引擎 agents.defaults.thinkingDefault 而不是每轮 sessions.patch：
+          // patch 显式下发思考档时，不支持推理的模型会被网关直接拒（sessions-patch
+          // 的 isThinkingLevelSupported 校验）；config 默认档则由引擎按模型能力
+          // 回落（get-reply-run-admission 的 resolveSupportedThinkingLevel），
+          // 非推理模型仍为 off。会话级档位优先于它——deepseek-v4 系仍按
+          // resolveSessionDefaultThinkingLevel 走 low，不受影响。
+          thinkingDefault: OPENCLAW_DEFAULT_THINKING_LEVEL,
           // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
           // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
           // 时需要一个理解模型，否则抛 No image model configured（见
@@ -3997,6 +4027,7 @@ export class OpenClawConfigSync {
           ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
           ...(hasWidgetRenderPlugin ? { [WIDGET_RENDERER_PLUGIN_ID]: pluginEntryWithDefault(WIDGET_RENDERER_PLUGIN_ID, true) } : {}),
+          ...(hasDingtalkGuardPlugin ? { [DINGTALK_GUARD_PLUGIN_ID]: pluginEntryWithDefault(DINGTALK_GUARD_PLUGIN_ID, true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -4046,6 +4077,7 @@ export class OpenClawConfigSync {
           ...(hasAskUserPlugin ? ['ask-user-question'] : []),
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
           ...(hasWidgetRenderPlugin ? [WIDGET_RENDERER_PLUGIN_ID] : []),
+          ...(hasDingtalkGuardPlugin ? [DINGTALK_GUARD_PLUGIN_ID] : []),
           ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled

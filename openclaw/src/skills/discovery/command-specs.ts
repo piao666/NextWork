@@ -94,6 +94,7 @@ export function buildWorkspaceSkillCommandSpecs(
         config: opts?.config,
         skillFilter: effectiveSkillFilter,
         eligibility: opts?.eligibility,
+        traceWorkspaceDir: workspaceDir,
       })
     : loadVisibleSkills(workspaceDir, {
         config: opts?.config,

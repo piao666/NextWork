@@ -79,6 +79,25 @@ export class OpenClawTurnHistorySync {
     );
   }
 
+  /**
+   * 轮询是否真的在跑（2026-11-28 诊断包 4ba9b3b2）：定时器在 **且** 未超
+   * SETTLE_BACKFILL_POLL_MAX_MS。超时的定时器还没等到下一次 tick 自检清理，
+   * 但实质已停 —— 这里顺手清掉，让调用方随后的 start 能重新起算，而不是被
+   * startSettleBackfillPolling 的幂等判断挡回去。
+   */
+  isSettleBackfillPollingActive(sessionId: string): boolean {
+    const timer = this.settlePollTimers.get(sessionId);
+    if (!timer) return false;
+    const startedAt = this.settlePollStartedAt.get(sessionId);
+    if (startedAt !== undefined && Date.now() - startedAt > SETTLE_BACKFILL_POLL_MAX_MS) {
+      clearInterval(timer);
+      this.settlePollTimers.delete(sessionId);
+      this.settlePollStartedAt.delete(sessionId);
+      return false;
+    }
+    return true;
+  }
+
   stopSettleBackfillPolling(sessionId: string): void {
     this.clearSettlePoll(sessionId);
   }

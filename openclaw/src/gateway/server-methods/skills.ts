@@ -1,5 +1,6 @@
 // Gateway RPC handlers for skill discovery, install/update, and proposal workflows.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   buildClawHubTrustErrorDetails,
   ErrorCodes,
@@ -59,6 +60,7 @@ import {
 } from "../../skills/workshop/curator.js";
 import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
 import {
+  buildRollbackChainSummary,
   rollbackSkillVersion,
 } from "../../skills/workshop/rollback-chain.js";
 import {
@@ -84,7 +86,11 @@ import {
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
 import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
-import type { SkillProposalReadResult, SkillProposalRecord } from "../../skills/workshop/types.js";
+import type {
+  SkillProposalReadResult,
+  SkillProposalRecord,
+  SkillProposalRollbackChainSummary,
+} from "../../skills/workshop/types.js";
 import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
 import { skillsUploadHandlers } from "./skills-upload.js";
 import {
@@ -98,6 +104,9 @@ import { assertValidParams } from "./validation.js";
 
 type ClawHubInstallResult = Awaited<ReturnType<typeof installSkillFromClawHub>>;
 type ClawHubInstallParams = Parameters<typeof installSkillFromClawHub>[0];
+
+// 1127：工坊提案接口的降级留痕（如详情附带的回退链摘要读取失败）。
+const log = createSubsystemLogger("gateway/skills");
 
 const clawHubInstallsInFlight = new Map<string, Promise<ClawHubInstallResult>>();
 
@@ -421,7 +430,14 @@ export const skillsHandlers: GatewayRequestHandlers = {
       context,
       validate: validateSkillsProposalsListParams,
       run: (_parsedParams, resolved) =>
-        listSkillProposals({ agentId: resolved.agentId, workspaceDir: resolved.workspaceDir }),
+        // 【2026-12-01】`"page"`：工坊页面的列表读取。循环里每条待处理提案都要读一次、
+        // （新建类的）对账一次，其中任何一条的锁被占，此前都会让整个列表卡住
+        // （引擎侧实测 146 秒才报错，客户端 20 秒超时）。拿不到锁就跳过这一条。
+        // 详见 listSkillProposals 的 `mode` 参数。其它 6 个调用方保持默认。
+        listSkillProposals(
+          { agentId: resolved.agentId, workspaceDir: resolved.workspaceDir },
+          "page",
+        ),
     });
   },
   "skills.proposals.events.list": async ({ params, respond, context }) => {
@@ -449,10 +465,19 @@ export const skillsHandlers: GatewayRequestHandlers = {
       context,
       validate: validateSkillsProposalInspectParams,
       run: async (parsedParams, resolved) => {
-        const proposal = await inspectSkillProposal(parsedParams.proposalId, {
-          agentId: resolved.agentId,
-          workspaceDir: resolved.workspaceDir,
-        });
+        // 【2026-12-01】`"page"`：这是工坊页面的纯显示读取（采纳按钮亮不亮靠这里的
+        // revisionHash）。拿不到目标锁时降级为读库里现存的内容，不报错、不长等 ——
+        // 此前模型在对话里建 / 改提案时会占着锁十几秒到两分钟，页面一读就超时，
+        // 按钮一直灰、提示「数据没读取到」。详见 inspectSkillProposal 的 `mode` 参数。
+        // ⚠️ 下面的 requestRevision / rollback 是写操作的前置，**不要**跟着改成 page。
+        const proposal = await inspectSkillProposal(
+          parsedParams.proposalId,
+          {
+            agentId: resolved.agentId,
+            workspaceDir: resolved.workspaceDir,
+          },
+          "page",
+        );
         if (!proposal) {
           respond(
             false,
@@ -464,7 +489,26 @@ export const skillsHandlers: GatewayRequestHandlers = {
           );
           return SKILL_PROPOSAL_RESPONSE_HANDLED;
         }
-        return projectGatewaySkillProposalReadResult(proposal);
+        // 1127：附带回退链摘要 —— 前端点「回退上一版」前据此判断有没有上一版、
+        // 上一版是哪个版本。口径与 rollbackSkillVersion 同一套（见
+        // buildRollbackChainSummary 的注释）。读链失败不拖垮详情：不带摘要，
+        // 前端按「拿不到链」处理（不弹确认窗，交给引擎判定）。
+        // ⚠️ buildRollbackChainSummary 是**同步**函数（内部全是 node:sqlite 的同步读），
+        // 不能 `.catch()` —— 1128 现场：对同步函数调 .catch 直接抛
+        // "o3g(...).catch is not a function"，inspect 100% 报错 ⇒ 前端拿不到
+        // revisionHash ⇒ 回退按钮全部置灰。同步调用只能用 try/catch 兜。
+        let rollbackChain: SkillProposalRollbackChainSummary | undefined;
+        try {
+          rollbackChain = buildRollbackChainSummary(proposal.record.target.skillFile);
+        } catch (error) {
+          log.warn(
+            `skills.proposals.inspect: rollback chain summary failed for ${parsedParams.proposalId}: ${String(error)}`,
+          );
+        }
+        return projectGatewaySkillProposalReadResult({
+          ...proposal,
+          ...(rollbackChain ? { rollbackChain } : {}),
+        });
       },
     });
   },

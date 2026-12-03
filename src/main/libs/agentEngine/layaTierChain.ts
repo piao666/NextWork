@@ -26,9 +26,9 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { ClassifyDirectRaceResult } from './directCoworkClassify';
+import type { ClassifyDirectRaceOptions, ClassifyDirectRaceResult } from './directCoworkClassify';
 import type { L2FailureReason, ValidCategory, ValidComplexity } from './directCoworkClassifyContract';
-import { isValidComplexity } from './directCoworkClassifyContract';
+import { isValidComplexity, pickL2Failure } from './directCoworkClassifyContract';
 import { getNativeTraceDir } from './layaNativeTrace';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -56,6 +56,31 @@ const STAGE2_API_KEY_ENV = 'NEXTWORK_LAYA_ACTIVE_API_KEY' as const;
 
 export const DEFAULT_L2_LAYA_TIMEOUT_MS = 2000;
 export const DEFAULT_L2_LAYA_FALLBACK_MODEL = 'ic-model';
+
+/**
+ * 三层降级链的 fallback 阶段预算（2026-11-27 海总裁决：laya 挂 → 双腿竞速 →
+ * 全灭补跑 default 链）。
+ *
+ * **这是 fallback 自己的预算，不扣减 laya 已消耗**：laya 快速失败（500 约
+ * 300~600ms）时兜底应拿到完整窗口；laya 超时吃满 2000ms 时总墙钟封顶
+ * 2000+3500=5500ms，是文档 §3.2 论证过的可接受上限。
+ */
+export const L2_FALLBACK_BUDGET_ENV = 'COWORK_L2_FALLBACK_BUDGET_MS' as const;
+export const DEFAULT_L2_FALLBACK_BUDGET_MS = 3500;
+
+/**
+ * 单腿最小可用预算：低于此值不再开腿（与 turnSkillRouter 的 MIN_LEG_BUDGET_MS
+ * 同口径 —— Stage2 兜底已用「共享截止时间 + 最小腿预算」解过同构问题）。
+ * 宁可返回空判决走 §九 null 兜底，也不拿 200ms 去赌一次必然超时的请求。
+ */
+export const L2_MIN_LEG_BUDGET_MS = 300;
+
+export function readL2FallbackBudgetMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = Number(env[L2_FALLBACK_BUDGET_ENV]);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_L2_FALLBACK_BUDGET_MS;
+}
 
 export type L2LayaCallConfig = {
   endpoint: string | null;
@@ -598,7 +623,39 @@ export function settleShadowRaceTrace(input: {
 // 主链 entry（骨架，Step 3 在 main.ts / adapter 才接 wire）
 // ─────────────────────────────────────────────────────────────────────────
 
-export type L2LayaChainSource = 'laya' | 'llm_fallback';
+export type L2LayaChainSource = 'laya' | 'race_fallback' | 'llm_fallback';
+
+/**
+ * 三层降级链的兜底阶段（2026-11-27 海总裁决）。
+ *
+ * - `race`：双腿竞速（ic-model ‖ ic-model-bk）给出了判决；
+ * - `default_chain`：竞速全灭，race 内部补跑 default 档链 head 后给出判决。
+ *
+ * 顺序即触发顺序；`legCount` 反推口径见 `runL2FallbackChain`。
+ */
+export type L2FallbackStage = 'race' | 'default_chain';
+
+/**
+ * 兜底链产出（原单腿 `runLlmFallback` 的形状扩展）。
+ *
+ * 与 `L2ChainResult` 的分工：本类型只描述**兜底这一段**，不承载 laya 的信息
+ * ——laya 的失败态由 `L2ChainResult.failure` 单独记，避免「laya 不响应」与
+ * 「laya 响应但兜底也挂」在台账里混成一条。
+ */
+export type L2FallbackOutcome = {
+  classification: { category: string; complexity: ValidComplexity } | null;
+  /** 兜底腿自身的最终失败态（laya 的失败态不在这里）。 */
+  failure: L2FailureReason | null;
+  /** 生效模型：竞速胜者 / 补跑模型；全灭为空串。 */
+  model: string;
+  latencyMs: number;
+  /** 实际发出腿数：竞速命中恒 2；default 补跑命中 3；预算不足 0。 */
+  legCount: number;
+  /** 本次兜底实际走的阶段（由 legCount 反推：<3 = race；≥3 = default_chain）。 */
+  stage: L2FallbackStage;
+  /** true = 本轮**没跑** default 补跑腿（预算不足 / abort / 无候选，三者同义）。 */
+  defaultChainSkipped: boolean;
+};
 
 export type L2ChainResult = {
   /**
@@ -629,6 +686,17 @@ export type L2ChainResult = {
   shadowRaceComplexity?: ValidComplexity | null;
   shadowRaceLatencyMs?: number | null;
   shadowRaceLegCount?: number | null;
+  // ── 三层降级链字段（2026-11-27）──────────────────────────────────────
+  // laya 命中时全为空/0；进了兜底才填。与 fallbackApplied / fallbackComplexity
+  // 的分工：那两枚只答「兜底有没有给出判决」，这四枚答「兜底怎么走的、走了多远」。
+  /** 兜底阶段；laya 命中为 null。 */
+  fallbackStage: L2FallbackStage | null;
+  /** 兜底实际发出腿数（laya 命中 0；竞速 2；补跑命中 3；预算不足 0）。 */
+  fallbackLegCount: number;
+  /** 兜底腿自身的最终失败态（laya 的原始失败态仍在 failure）。 */
+  fallbackFailure: L2FailureReason | null;
+  /** 兜底总墙钟（含竞速 + default 补跑）。 */
+  fallbackLatencyMs: number;
 };
 
 /** 失败 Laya 决策 → driver 内部 L2FailureReason。 */
@@ -647,12 +715,91 @@ function toL2Failure(status: L2LayaDecisionStatus): L2FailureReason {
 }
 
 /**
+ * 三层降级链的兜底分派（2026-11-27 海总裁决：laya 挂 → 双腿竞速 → 全灭补跑
+ * default 链）。
+ *
+ * **为什么把分派收在本模块**：direct 与 engine 历史上分叉过
+ * `availableModelIds` 漏传（引擎通道忘了传目录快照，兜底补跑会选中已下架的
+ * 模型）。两处同构的代码必须共享同一份实现，否则同一条兜底链会在两个通道走出
+ * 两种行为。
+ *
+ * **预算语义**：`budgetMs` 是**兜底自己的窗口**，不扣减 laya 已消耗的时间——
+ * 见 `DEFAULT_L2_FALLBACK_BUDGET_MS` 的说明。
+ *
+ * **`classifyRace` 由调用方注入**而不是本模块 import：本文件对
+ * `directCoworkClassify` 只保留 type-only 依赖（文件头「零运行时依赖」的纪律），
+ * 避免将来 `directCoworkClassify → layaTierChain` 一加就成循环。
+ *
+ * **方案 A（补跑固定 1 条）**：竞速两腿并发 + 全灭后补跑 default 档链 head，
+ * 这两层都已在 `classifyDirectComplexityRace` 内部实现（`directCoworkClassify.ts`
+ * 的 `resolveNextAutoFailoverModel({ tier: 'default' })` 那一段）。本函数**不再
+ * 自己补跑一遍**——那会双计费。
+ */
+export async function runL2FallbackChain(input: {
+  budgetMs: number;
+  options: ClassifyDirectRaceOptions;
+  classifyRace: (options: ClassifyDirectRaceOptions) => Promise<ClassifyDirectRaceResult>;
+}): Promise<L2FallbackOutcome> {
+  const startedAt = Date.now();
+  const elapsed = (): number => Date.now() - startedAt;
+  const budgetLeft = input.budgetMs - elapsed();
+  const raceTimeoutMs = Math.min(input.options.timeoutMs ?? budgetLeft, budgetLeft);
+
+  // 预算不足：不开腿，如实返回空判决（调用方进 §九 null 兜底）。
+  // 宁可诚实为 null，也不拿 200ms 去赌一次必然超时的请求。
+  if (raceTimeoutMs < L2_MIN_LEG_BUDGET_MS) {
+    return {
+      classification: null,
+      failure: null,
+      model: '',
+      latencyMs: elapsed(),
+      legCount: 0,
+      stage: 'race',
+      defaultChainSkipped: true,
+    };
+  }
+
+  const raceResult = await input.classifyRace({
+    ...input.options,
+    timeoutMs: raceTimeoutMs,
+  }).catch((): ClassifyDirectRaceResult | null => null);
+
+  // stage 由 race 显式回报的 `chained` 判定，**不能**用 legCount 反推：
+  // 竞速腿数本身可变（primary 与备腿去重后可能是 2 条，也可能 3 条），
+  // legCount === 3 在「3 腿竞速、没补跑」下会误标成 default_chain
+  // （2026-11-27 首轮真机验证实测：竞速发了 laya + ic-model + ic-model-bk
+  // 三条腿，legCount=3，stage 被错记成 default_chain）。
+  const legCount = raceResult?.legCount ?? 0;
+  const chained = raceResult?.chained === true;
+  const stage: L2FallbackStage = chained ? 'default_chain' : 'race';
+  const classification = raceResult?.classification
+    && isValidL2LayaCategory(raceResult.classification.category)
+    ? {
+        category: raceResult.classification.category,
+        complexity: raceResult.classification.complexity as ValidComplexity,
+      }
+    : null;
+
+  return {
+    classification,
+    failure: pickL2Failure([raceResult?.failure ?? null]),
+    model: classification ? (raceResult?.model ?? '') : '',
+    latencyMs: elapsed(),
+    legCount,
+    stage,
+    // 「该跑补跑但没跑」= 竞速全灭 且 没发起补跑（预算不足 / abort / 无候选）。
+    // 竞速命中时不标 skipped —— 补跑本就不需要，标了会把健康路径记成异常。
+    defaultChainSkipped: classification === null && !chained,
+  };
+}
+
+/**
  * 链路 B 主入口（**本 Step 不导出给通道**；Step 3 由 main.ts / adapter 调用）。
  *
  * 不负责触发 race 影子——race 影子由调用方在自己 tick 内独立 fire-and-forget
  * 并发跑，本函数只确保主路径不被影子阻塞。
  *
- * @param deps.runLlmFallback 单腿兜底（默认调用方注入 `classifyDirectComplexityOutcome`）
+ * @param deps.runFallbackChain 三层兜底链（2026-11-27：单腿 → 双腿竞速 + default 补跑）
  */
 export async function classifyDirectByLayaChain(input: {
   taskText: string;
@@ -661,13 +808,11 @@ export async function classifyDirectByLayaChain(input: {
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
   deps: {
-    runLlmFallback: () => Promise<{
-      /** 2026-11-11：兜底腿的真实分类（含 category——动态路由第一环，不能丢）。 */
-      classification: { category: string; complexity: ValidComplexity } | null;
-      failure: L2FailureReason | null;
-      model: string;
-      latencyMs: number;
-    }>;
+    /**
+     * 兜底链（原 `runLlmFallback`）。
+     * @param budgetMs 本阶段可用墙钟预算（见 `readL2FallbackBudgetMs`）
+     */
+    runFallbackChain: (budgetMs: number) => Promise<L2FallbackOutcome>;
   };
 }): Promise<L2ChainResult> {
   const env = input.env ?? process.env;
@@ -694,18 +839,23 @@ export async function classifyDirectByLayaChain(input: {
       failure: null,
       latencyMs: decision.latencyMs,
       modelLatencyMs: decision.modelLatencyMs,
+      // 三层降级链字段：laya 命中即空，兜底未启动。
+      fallbackStage: null,
+      fallbackLegCount: 0,
+      fallbackFailure: null,
+      fallbackLatencyMs: 0,
     };
   }
 
-  // Laya invalid/timeout/http_error/not_ready → 单腿兜底，不走 race。
-  const fb = await input.deps.runLlmFallback();
+  // Laya invalid/timeout/http_error/not_ready → 三层兜底链（双腿竞速 → default 补跑）。
+  const fb = await input.deps.runFallbackChain(readL2FallbackBudgetMs(env));
   // P0 修正（2026-11-10 拍板）：双挂时 `failure` 记**Laya 的原始失败态**——
   // 由 Laya 决策的 status 推（toL2Failure），不取 fb.failure。
   // 理由：本字段是 L2 分类器在台账 `l2Status` 上的唯一签名，若记兜底腿的
   // outcome.failure（transport-error 居多），laya 的真因（timeout 居多）就
   // 完全被覆盖，复盘无法分辨「Laya 不响应」与「Laya 响应但兜底腿挂」。
-  // 兜底腿自己的 failure 已通过其延迟 / 是否给出 classification 在
-  // fallbackApplied / fallbackComplexity / complexity 三字段联合表达。
+  // 兜底腿自己的失败态现在有了独立字段 `fallbackFailure`（2026-11-27），
+  // 两个来源彻底分离，不再靠 fallbackApplied / fallbackComplexity 联合表达。
   return {
     // 2026-11-11（D1 修订）：兜底腿命中时同样产出真实 classification——if 它只给
     // complexity 没给合法 category，则退化为 null（宁可走 §九 null 兜底，也不塞伪值）。
@@ -716,9 +866,15 @@ export async function classifyDirectByLayaChain(input: {
     fallbackApplied: true,
     fallbackComplexity: fb.classification?.complexity ?? null,
     model: fb.model,
-    source: 'llm_fallback',
+    // 2026-11-27：三层链路下兜底来源恒为 race 臂（竞速或 default 补跑）。
+    // `'llm_fallback'` 退役为只读历史值，新代码不再产生。
+    source: 'race_fallback',
     failure: fb.classification ? null : toL2Failure(decision.status),
     latencyMs: decision.latencyMs,
     modelLatencyMs: decision.modelLatencyMs,
+    fallbackStage: fb.stage,
+    fallbackLegCount: fb.legCount,
+    fallbackFailure: fb.failure,
+    fallbackLatencyMs: fb.latencyMs,
   };
 }

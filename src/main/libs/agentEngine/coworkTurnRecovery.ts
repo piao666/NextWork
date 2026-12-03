@@ -301,6 +301,12 @@ export type TurnRetryEligibilityInput = {
    */
   canvasGeometryIssues?: boolean;
   /**
+   * 几何重驱那一轮没有重画（2026-11-30 诊断包 ab1cc7b3「耳机选购筛选链路」）：判词要求
+   * 重新调用 `show_widget`，模型却零工具调用、正文照旧 embed 旧卡片 —— 被打回的图原样交付。
+   * 同族：引擎报 isError=false，只能由客户端判定（判据见 adapter 的 handleChatFinal）。
+   */
+  missingGeometryRedraw?: boolean;
+  /**
    * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
    * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
    * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
@@ -406,6 +412,11 @@ export type TurnRecoveryPromptContext = {
    * 「这张图根本没生成」—— 它以为自己画过了。判词点名这些 ref，模型才会去补调 show_widget。
    */
   danglingCanvasEmbedRefs?: string[];
+  /**
+   * 几何重驱那一轮没重画（2026-11-30 诊断包 ab1cc7b3）：模型零工具调用、正文照旧 embed 旧卡片。
+   * 判词点名「上一轮没有调用 show_widget」—— 模型看不到自己漏了这一步。
+   */
+  missingGeometryRedraw?: boolean;
 };
 
 /**
@@ -498,6 +509,8 @@ export function classifyTurnRetryFailure(
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
+  // 几何重驱轮没重画（2026-11-30）：同族 —— 这一轮明确没拿到结果（图还是被打回的那一版）。
+  if (input.missingGeometryRedraw) return 'retryable';
   // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
   // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
   // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
@@ -784,6 +797,9 @@ export function buildTurnRecoveryDirective(
           ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
           : '',
         '所有 `view.id` 必须来自真实工具返回或上一轮正文，禁止编造。',
+        // 2026-12-02（诊断包 9f8daaf4）：kimi-k3.1-pro 重驱轮无思考通道，把上面几条逐条核对写在了
+        // 最终正文开头（「新 view.id：- 图1: cv_…，高度 420 … 只换 embed ref，不汇报修正过程。」）。
+        '最终正文直接从给用户看的内容开始：不要先列 view.id 清单或高度，也不要复述本段提示。',
       ].filter(Boolean).join('\n')
     : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
       //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。
@@ -797,6 +813,10 @@ export function buildTurnRecoveryDirective(
         '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
         + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
         '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+        ...(context?.missingGeometryRedraw
+          ? ['【上一轮没有重画】上一轮回复没有调用 `show_widget`，正文引用的仍是被打回的旧卡片，用户看到的还是那张有问题的图。'
+            + '本轮必须先调用 `show_widget` 重画下列卡片，拿到新的 `view.id` 后再写正文；不要只改正文里的描述。']
+          : []),
       ]
     : [
         '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',

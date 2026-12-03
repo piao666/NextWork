@@ -86,23 +86,23 @@
  *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
  *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ClipboardDocumentIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
+  DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS,
   formatScanIntervalDays,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
-  SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS,
-  MINUTES_PER_DAY,
   type SkillHistoryScanResult,
   type SkillProposalInspectResult,
   type SkillProposalManifestEntry,
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
+import { copyTextToClipboardDetailed } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
@@ -112,10 +112,18 @@ import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AdjustProposalDialog from './AdjustProposalDialog';
+import { decideAdjustPrefetch } from './adjustPrefetch';
+import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
+import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
-import WorkshopDebugPanel from './WorkshopDebugPanel';
 import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import {
+  commitHistoryStats,
+  createHistoryStatsFetcher,
+  createHistoryStatsStore,
+  historyStatsEqual,
+} from './workshopHistoryStats';
 
 interface WorkshopViewProps {
   /**
@@ -149,6 +157,19 @@ interface WorkshopViewProps {
 /** 引擎没就绪时的统一说法，别让用户以为是操作失败。 */
 const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
+
+/**
+ * 【1130 修】提案详情（inspect）失败后的自动补试间隔：8 秒。
+ *
+ * 取值依据：inspect 被挡的主因之一是评估 / 修订 run 持有 target lease，引擎侧等锁
+ * `TARGET_LEASE_WAIT_MS = 5_000`（openclaw/src/skills/workshop/target-lock.ts）超时后报错。
+ * 首次请求可能已经耗掉这 5 秒，再留 3 秒余量，所以是 8 秒。只补**一次**，见使用处那段注释。
+ *
+ * ⚠️ 能救的范围有限，别当成根治：lease 最长 `TARGET_LEASE_MS = 60_000`，且修订 run 本身
+ * 可达数分钟 —— 被长时间占着时这一枪同样会失败。它的作用是兜住瞬时失败（引擎刚重启、
+ * 网关抖动、run 刚好收尾），失败原因由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
+ */
+const INSPECT_RETRY_DELAY_MS = 8_000;
 
 /**
  * 引擎**已知**英文错误消息 → 中文。
@@ -320,6 +341,13 @@ const revisionNoteCache = (() => {
 })();
 
 /**
+ * 「已审阅 N 个会话」统计的暂存（2026-12-01）。实现与口径都在 `workshopHistoryStats.ts`
+ * （那里有单测），这里只建一份模块级实例 + 提供取数口。调用时机见组件里
+ * `workshopHistoryCache.subscribe` 上方那段注释。
+ */
+const workshopHistoryCache = createHistoryStatsStore();
+
+/**
  * proposals.list 的 in-flight 去重（2026-10-25）：引擎 ready 边沿的 prefetch 和用户
  * 打开工坊触发的 loadList 会在同一窗口并发（真机 13:34 两个 list 同时发、同时 7.8s
  * 超时——引擎侧 Skill Workshop 有 target lease，并发请求互相等锁）。共享同一个
@@ -336,6 +364,50 @@ const fetchProposalsShared = () => {
   }
   return proposalsFetchInFlight;
 };
+
+/**
+ * 「已审阅」统计的写入口与取数口 —— 实现与口径都在 `workshopHistoryStats.ts`
+ * （含来龙去脉与单测，尤其「空分片不覆盖非空」的回归测试）。
+ *
+ * · `commitWorkshopHistoryStats`：写暂存的唯一入口。`historyStatus` 取回来的、
+ *   `historyScan` 扫完返回的，都要从这里进。
+ * · `fetchWorkshopHistoryStats`：打一次 `historyStatus` 并 commit，带 in-flight 去重
+ *   （App 的预热点与扫描失败后的补取可能同一窗口并发，只打引擎一次）。
+ */
+const commitWorkshopHistoryStats = (next: SkillHistoryScanResult): boolean =>
+  commitHistoryStats(workshopHistoryCache, next);
+
+/**
+ * 取数留痕 → 落主进程日志。判据 = `[WorkshopView] history-fetch-`。
+ * 模块加载时 `window.electron.log` 可能还没就绪，所以每次调用时再取、再 try。
+ */
+const traceHistoryFetch = (message: string) => {
+  try {
+    window.electron?.log?.fromRenderer?.('info', 'WorkshopView', message);
+  } catch {
+    // 日志通道缺失不该影响主流程
+  }
+};
+
+const fetchWorkshopHistoryStats = createHistoryStatsFetcher({
+  store: workshopHistoryCache,
+  fetchRemote: () => window.electron.skillWorkshop.historyStatus(),
+  trace: traceHistoryFetch,
+});
+
+/**
+ * 去**本机引擎**取一次「已审阅」统计并写暂存（会发一次 `historyStatus`）。
+ * 只有两个调用时机（2026-12-01 用户口径：打开工坊**不**核对）：
+ *   ① 引擎 ready —— App.tsx 的 ready 边沿；
+ *   ② 扫描完成 —— App.tsx 常驻订阅（引擎 cron 的 finished 事件）。
+ * 引擎没就绪或回空分片时返回 null。fire-and-forget，别 await 它。
+ */
+export const prefetchWorkshopHistory = (): Promise<SkillHistoryScanResult | null> =>
+  fetchWorkshopHistoryStats();
+
+/** 模块加载时暂存里有没有值（用于启动留痕，判据 `[WorkshopView] history-cache-boot`）。 */
+const bootCachedHistory = workshopHistoryCache.get();
+traceHistoryFetch(`history-cache-boot hasCached=${Boolean(bootCachedHistory)} reviewedSessions=${bootCachedHistory?.reviewedSessions ?? '(none)'} hasLocalStorage=${(() => { try { return Boolean(window.localStorage); } catch { return false; } })()}`);
 
 /**
  * 空结果能不能覆盖已有快照（2026-11-07 修「切个 tab 回来待处理数据就没了」）。
@@ -472,27 +544,21 @@ const STAT_VALUE_CLASS = 'text-[14px] font-medium leading-[20px] text-foreground
  * 现在它**已经落盘且生效**：选中写 `CoworkConfig.skillWorkshopScanIntervalDays`，
  * 由 `openclawConfigSync` 随 mode 一起下发。**别再当视觉件删掉。**
  *
- * 【2026-10-31】加 1/5/10 分钟的**调试档位**（需求方：「3，5，10 分钟的测试扫描时间，
- * 用来测长时间技能开启关闭的功能」，随后追改「把 3 分钟改成 1 分钟，我着急要」）。
- * 它们与天档共存于同一下拉，落的是**同一个字段**，
- * 只是值是小数天（1 分钟 = 1/1440 ≈ 0.000694 天）。引擎侧为此把该字段从「整数天」
- * 放宽成「0-30 的任意数」，并把「不足一天 = 关闭」的判定统一改成「只有 0 = 关闭」。
- * 分钟档是**一次性调试功能**，将来删的时候把 `SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS`
- * 这一段从数组里摘掉即可（引擎侧的放宽**不用回滚**，天档行为一个字没变）。
+ * 【2026-11-01】调试档位已删：1/5/10 分钟档（小数天落同一字段）连调试条一起移除，
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽**保留不回滚**（天档行为不变）。
+ * 【2026-11-28】再次删除（11-02、11-22 两度恢复用于测试，测试完毕），口径不变。
+ * 【2026-11-30】第三次恢复，换成 **1/3/5 分钟**，且这次是**长驻**的测试档位
+ * （用户原话：「把之前我们技能自己进化的测试功能加回来，就是1，3，5分钟扫描周期的」）。
+ * 动机：自进化扫描的线上问题排查耗时一下午，「1 天档最坏等近 24 小时才轮到定时扫描」
+ * 让问题没法快速复现。分钟档落在同一个字段（小数天），coworkStore 读回时不再归一。
  */
-const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string; debug: boolean }> = [
-  ...SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS.map((minutes) => ({
-    days: minutes / MINUTES_PER_DAY,
-    // 分钟档单独标「(调试)」：它是一次性测试档位，将来连调试条一起删。
-    label: `${minutes}分钟(调试)`,
-    debug: true,
-  })),
-  ...SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
+const EVOLUTION_PERIODS: ReadonlyArray<{ days: number; label: string }> =
+  SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS.map((days) => ({
     days,
-    label: `${days}天`,
-    debug: false,
-  })),
-];
+    // 【1130】文案走 formatScanIntervalDays，不能裸拼 `${days}天`：分钟档是小数天，
+    // 裸拼会显示成「0.00069444444444444天」。与按钮上的显示同一口径。
+    label: formatScanIntervalDays(days),
+  }));
 
 /**
  * 周期值 → 下拉按钮上的文案。
@@ -520,22 +586,35 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const handleScrollCapture = useAutoHideScrollbar();
   // 引擎拉回来的提案列表。
   const [proposals, setProposals] = useState<SkillProposalManifestEntry[]>([]);
-  const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  /**
+   * 【2026-12-01】上一次 list 是因为「引擎没就绪」被打回的。
+   *
+   * 这不是终态错误：引擎每次冷启动 / 配置同步硬重启都有一段不可用窗口
+   * （本机实测冷启动到稳定 running 长达 4 分钟），期间进的工坊必然撞上。
+   * 旧写法把它直接写成 `listError`（红字 + 手动重试），且**之后不会自动重试** ——
+   * 引擎起来了界面也不动，只能切走再切回。
+   * 现在：引擎未就绪时**不亮错误**，只记这个标记；引擎回到 running 那一刻
+   * （下面的 engine status 订阅）自动重拉一次。真失败才走 `listError`。
+   */
+  const [listBlockedByEngine, setListBlockedByEngine] = useState(false);
 
   const [details, setDetails] = useState<Record<string, SkillProposalInspectResult>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [history, setHistory] = useState<SkillHistoryScanResult | null>(null);
   /**
-   * 【2026-11-07】`history` 的同步副本，只给 `loadHistory` 读。
+   * 【2026-12-01】初值直接取模块级暂存（`workshopHistoryCache`，见文件头那段注释）：
+   * 进工坊**第一帧**就显示上次的「已审阅」数，不等引擎、**也不发请求核对**
+   * （用户口径，详见下面订阅 effect 上方那段）。原来的 `useState<...>(null)` 每次挂载
+   * 都从 `--` 等起。
    *
-   * `loadHistory` 是 `useCallback(..., [])`（挂载 effect / 扫描完成订阅都拿它当稳定引用），
-   * 闭包里拿到的 `history` 永远是首次渲染那份 `null` —— 直接读会永远判成「之前没有数据」，
-   * 「空分片不覆盖非空统计」那层保护就等于没写。改用 ref 绕开闭包快照。
+   * 【2026-11-07】原来这里还有一个 `historyRef`（state 的同步副本，给空依赖的
+   * `loadHistory` 读「上一次的值」）。那道「空分片不覆盖非空」的保护连同写暂存一起
+   * 上收到了模块级 `commitHistoryStats`，组件里不再需要 ref —— `setHistory` 只有
+   * `workshopHistoryCache.subscribe` 这一个调用方，没有旁路。
    */
-  const historyRef = useRef<SkillHistoryScanResult | null>(null);
+  const [history, setHistory] = useState<SkillHistoryScanResult | null>(workshopHistoryCache.get);
   const [settings, setSettings] = useState<SkillWorkshopSettings | null>(null);
 
   const [activeTab, setActiveTab] = useState<WorkshopTabKey>('pending');
@@ -579,6 +658,20 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    */
   const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
 
+  /**
+   * 【2026-11-27/28 回退确认窗】引擎说能退（chain.canRollback）时挂起，
+   * 等用户点「确定」后才真执行。文案的版本号都来自引擎读出的真实值：
+   * - currentVersion →「确定后将从 V4.0 …」；
+   * - targetVersion →「… 回退至 V3.0」；targetIsInitial 时退回采纳前的初始内容，
+   *   没有提案版本号，显示「初始版本」。
+   */
+  const [rollbackConfirm, setRollbackConfirm] = useState<{
+    entry: SkillProposalManifestEntry;
+    targetVersion: string;
+    targetIsInitial: boolean;
+    currentVersion: string;
+  } | null>(null);
+
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'info' | 'error'>('success');
   /**
@@ -592,7 +685,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    */
   const [toastDuration, setToastDuration] = useState<number>(2000);
   // 进化周期下拉的值**不另立 state**：界面显示的永远是真值（settings 还没回来时用默认档兜住）。
-  const evolutionPeriodDays = settings?.scanIntervalDays ?? SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS[0];
+  // 【1130】默认值用专门的常量，不再拿档位列表的 [0]：分钟档加回后列表首项是「1 分钟」，
+  // 拿它兜底会让设置还没回来时按钮先闪一下「1分钟」。
+  const evolutionPeriodDays =
+    settings?.scanIntervalDays ?? DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
   // 「拨开自主进化后那一枪在飞」的标记。**只用来驱动顶栏那个角标**（进行中显示「扫描中」），
   // 2026-10-26 用户口径：状态就落在这块角标上，**不加按钮**（见文件头 ⛔ 那条）。
@@ -660,7 +756,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     options?: { allowEmpty?: boolean },
   ): Promise<SkillProposalManifestEntry[]> => {
     const allowEmpty = options?.allowEmpty === true;
-    setListLoading(true);
     setListError(null);
     // 缓存命中：先瞬开（零等待），再后台校准——数据回来了有 diff 才 setState，
     // 没变化就什么都不做（不闪不跳）。引擎热着时 list 只要 ~50ms，这次校准
@@ -668,7 +763,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     const cached = workshopListCache.get();
     if (cached) {
       setProposals(cached);
-      setListLoading(false);
       setListError(null);
     }
     try {
@@ -678,11 +772,12 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       if (!response?.success) {
         // 校准失败且**没有缓存可显示**时才亮错误；有缓存时保持现状（上次的数据
         // 好过一条报错，失败只 console 留痕）——用户下次重进自然重试。
-        if (!cached) {
+        if (response?.engineNotReady) {
+          // 引擎没就绪 = 暂时性，不算失败：不亮红字，等引擎 running 自动重拉（见 state 声明处）。
+          setListBlockedByEngine(true);
+        } else if (!cached) {
           setListError(
-            response?.engineNotReady
-              ? ENGINE_NOT_READY_MESSAGE
-              : translateEngineErrorMessage(response?.error, response?.code) || '加载提案失败',
+            translateEngineErrorMessage(response?.error, response?.code) || '加载提案失败',
           );
         } else {
           console.warn('[WorkshopView] list refresh failed (showing cached proposals):', response?.error);
@@ -697,6 +792,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         if (!cached) setListError('加载提案失败');
         return cached ?? [];
       }
+      // 引擎给了合法响应 = 已经可用，撤掉「等引擎就绪重拉」的标记，免得下次引擎重启白拉一次。
+      setListBlockedByEngine(false);
       // 去重口径与 prefetch 一致：界面与缓存都不见引擎攒出来的同技能重复条目。
       // 1120：C 端隐藏技能（有道系/淘宝/美团等）不进工坊——展示层隐藏名单与
       // 技能中心/技能弹层同一套（isHiddenCSkill），存量提案（引擎侧不知道客户端
@@ -721,8 +818,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
         console.warn('[WorkshopView] list refresh threw (showing cached proposals):', error);
       }
       return cached ?? [];
-    } finally {
-      setListLoading(false);
     }
   }, []);
 
@@ -734,6 +829,19 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       try {
         const response = await window.electron.skillWorkshop.inspect({ proposalId });
         if (!response?.success || !response.data) {
+          // 【1130 诊断留痕】inspect 失败 ⇒ 拿不到 revisionHash ⇒ 采纳/不采纳/修改全灰，
+          // 且不会自动重试。此前这里只 setDetailError、不落任何日志（渲染层 console 不进
+          // main-*.log），线上「采纳置灰」只能靠用户悬停看到「尚未取到提案版本哈希」，
+          // 事后从引擎日志反查不到原因。判据 = `[WorkshopView] inspect-failed`。
+          try {
+            window.electron?.log?.fromRenderer?.(
+              'warn',
+              'WorkshopView',
+              `inspect-failed id=${proposalId} engineNotReady=${Boolean(response?.engineNotReady)} code=${response?.code ?? '(none)'} error=${response?.error ?? '(none)'}`,
+            );
+          } catch {
+            // 日志通道缺失不该影响主流程
+          }
           setDetailError(
             response?.engineNotReady
               ? ENGINE_NOT_READY_MESSAGE
@@ -742,9 +850,32 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           return null;
         }
         const detail = response.data;
+        if (!detail?.revisionHash) {
+          // 【1130 诊断留痕】接口成功但结果里没有 revisionHash —— 同样会让按钮全灰，
+          // 且界面不会显示任何错误（走的是「有 detail 但无哈希」这条路）。
+          try {
+            window.electron?.log?.fromRenderer?.(
+              'warn',
+              'WorkshopView',
+              `inspect-no-revision-hash id=${proposalId} keys=${detail ? Object.keys(detail).join(',') : '(null)'}`,
+            );
+          } catch {
+            // 日志通道缺失不该影响主流程
+          }
+        }
         setDetails((prev) => ({ ...prev, [proposalId]: detail }));
         return detail;
       } catch (error) {
+        // 【1130 诊断留痕】inspect 抛异常（IPC 超时等）——同上，此前不留痕。
+        try {
+          window.electron?.log?.fromRenderer?.(
+            'warn',
+            'WorkshopView',
+            `inspect-threw id=${proposalId} error=${error instanceof Error ? error.message : String(error)}`,
+          );
+        } catch {
+          // 日志通道缺失不该影响主流程
+        }
         setDetailError(error instanceof Error ? error.message : '读取提案失败');
         return null;
       } finally {
@@ -755,51 +886,33 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   );
 
   /**
-   * 【2026-11-07】两个「辅助信息」加载器不再**静默失败**。
+   * 【2026-11-07】「辅助信息」不再**静默失败**（`settings` 那条见下面 `loadSettings`）。
    *
-   * 原来的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」在界面上
-   * 长得一模一样：`history` 停在 null，hero 的统计胶囊 `history?.reviewedSessions ?? 0`
-   * 就显示 **0**；`settings` 停在 null，`autonomousOn` 落到 false，于是开关画成「关」、
-   * 周期下拉整块不渲染（`{autonomousOn && ...}`）。用户切个 tab 回来看到的就是
-   * 「开关自己关了 + 周期没了 + 已审阅归零」，而库里其实一行都没变。
+   * 原来 `history` 的 `catch {}` 让「引擎没就绪 / 网关超时」与「真的扫描过 0 个会话」
+   * 长得一模一样：胶囊 `history?.reviewedSessions ?? 0` 显示 **0**。用户切个 tab 回来
+   * 看到的就是「已审阅归零」，而库里其实一行都没变。口径：没数据就是 null ⇒ 显示 `--`。
    *
-   * 现在：失败**保留上一次的值**（不清空），只留一条 warn。首次就失败时仍是 null，
-   * 界面按「未加载」处理——统计胶囊显示 `--` 而不是 `0`（见下面的 statValue）。
+   * 【2026-12-01 用户口径】**打开工坊只读暂存、不发请求核对。**
+   * 原话：「退出的时候把上次的审阅梳理暂存，然后下次打开的时候，读取」。
+   * 所以组件里**没有任何一处**在挂载时调 `historyStatus`：`useState` 的初值就是暂存值
+   * （第一帧即显示，连 `--` 都不闪），之后只靠下面这个订阅跟上暂存的变化。
+   *
+   * 暂存（`workshopHistoryCache`）的写入只有三条路，全过 `commitHistoryStats` 那道闸：
+   *   ① 引擎 ready —— App.tsx 的 `prefetchWorkshopHistory`（应用启动 / 引擎重启）；
+   *   ② 扫描完成 —— 引擎 cron 的 finished 事件（App.tsx 常驻订阅里预热）；
+   *   ③ 本页拨开关那一枪 —— `runHistoryScanOnce`：成功用 `historyScan` 的响应直接写，
+   *      失败后补取一次（引擎侧可能已推进状态）。
+   * 代价（已告知用户）：①②③ 都没成功时页面会一直显示旧数字，直到下次扫描成功。
    */
-  const loadHistory = useCallback(async () => {
-    try {
-      const response = await window.electron.skillWorkshop.historyStatus();
-      if (!response?.success || !response.data) {
-        console.warn('[WorkshopView] historyStatus failed (keeping previous):', response?.error);
-        return;
-      }
-      // 【2026-11-07】「疑似另一套分片的空统计」不覆盖已有数据。
-      //
-      // 引擎侧扫描状态的 key 是 `${agentId}:sha256(agentId + workspaceDir + storePath)`
-      // （openclaw/src/skills/workshop/history-scan-state.ts），**同一个 agent 换一套
-      // workspace / store 就是另一份独立统计**（真机库里同一个 agent 有 13 个分片，
-      // 只有一条有非零数据）。引擎解析到别的分片时，这里拿到的是
-      // `hasScanned:false + reviewedSessions:0` 的全新空态。
-      //
-      // 空态覆盖非空态 = 用户看到的「已审阅数据没了」。反过来保留旧值最坏只是多显示
-      // 一次陈旧数字（下一次真扫描完成会广播事件、重新拉一遍），代价小得多。
-      const prev = historyRef.current;
-      const incomingLooksEmpty = !response.data.hasScanned && response.data.reviewedSessions === 0;
-      if (incomingLooksEmpty && prev && (prev.hasScanned || prev.reviewedSessions > 0)) {
-        console.warn(
-          '[WorkshopView] historyStatus returned an empty shard while previous stats exist (ignored):',
-          { previous: prev.reviewedSessions },
-        );
-        return;
-      }
-      // ref 与 state 同步写：`loadHistory` 是空依赖的 useCallback，下一次调用读不到
-      // 上一轮 setState 后的闭包值，只能靠 ref（见 historyRef 声明处）。
-      historyRef.current = response.data;
-      setHistory(response.data);
-    } catch (error) {
-      console.warn('[WorkshopView] historyStatus threw (keeping previous):', error);
-    }
-  }, []);
+
+  // 暂存被更新（App 预热 / 扫描完成）→ 页面开着时跟上。只读暂存，不发请求。
+  // 有 diff 才 setState：引擎每次回的都是新对象，不能靠引用比。
+  useEffect(
+    () => workshopHistoryCache.subscribe((next) => {
+      setHistory((prev) => (prev && historyStatsEqual(prev, next) ? prev : next));
+    }),
+    [],
+  );
 
   const loadSettings = useCallback(async () => {
     try {
@@ -838,9 +951,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       setBoardIndex(0);
       setSelectedId(next[0]?.id ?? null);
     });
-    void loadHistory();
+    // 「已审阅」统计：**这里不发请求**（2026-12-01 口径）。值来自 `useState` 的初值
+    // （= 暂存），之后的更新全靠上面 `workshopHistoryCache.subscribe` 那个订阅 ——
+    // 订阅与本 effect 同一次提交里建立，中间没有「漏掉一次更新」的窗口。
     void loadSettings();
-  }, [loadList, loadHistory, loadSettings]);
+  }, [loadList, loadSettings]);
 
   /**
    * 【2026-10-31】引擎 cron 自动扫描完成 → 强制校准列表与扫描状态。
@@ -857,13 +972,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * · 事件不带扫描结果，空转扫描（游标已最新）也会触发一次校准——list 很便宜，可接受；
    *   刻意不做「只在出提案时才刷」的筛选：事件 payload 里没有 ideas 计数，客户端
    *   自查就得再拉一遍，不如直接拉列表。
+   * · 【2026-12-01】「已审阅」统计**这里不再自己拉**：App.tsx 的常驻订阅在同一事件里
+   *   调 `prefetchWorkshopHistory` 写暂存，本组件通过 `workshopHistoryCache.subscribe`
+   *   跟上（见上面那个 effect）。两边都拉就是同一个请求发两遍。
    */
   useEffect(
     () => window.electron.skillWorkshop.onHistoryScanFinished(() => {
       void loadList();
-      void loadHistory();
     }),
-    [loadList, loadHistory],
+    [loadList],
   );
 
   // 选中项变化就补一次详情（已缓存的直接命中，不重复请求）。
@@ -871,7 +988,62 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     if (!activeProposalId) return;
     if (detailsRef.current[activeProposalId]) return;
     void loadDetail(activeProposalId);
+    // 【1130 修】inspect 失败后自动补一次。
+    //
+    // 现场（Intel Mac 生产 1.2.0）：提案「待处理中」，但「采纳」置灰、悬停提示
+    // 「尚未取到提案版本哈希」—— 按钮点亮靠 revisionHash，它只在 inspect 结果里；
+    // inspect 一失败就全灰。而此前失败后**没有任何重试**：只有翻到别的卡再翻回来
+    // 才会再发。用户看到的就是「待处理中却点不了」，只能干等或反复进出页面。
+    //
+    // inspect 失败的常见主因是瞬时的：评估 / 修订 run 持有 target lease 时读会被挡
+    // （实测锁 5s 超时），run 一结束就恢复。所以这里隔一段时间补一次。
+    //
+    // 约束（避免请求风暴）：
+    // - 只对**当前选中**的提案、只补**一次**；仍失败就停，交给用户翻卡或下次选中；
+    // - 切换选中项即取消（cleanup 清定时器），不会给已经不看的提案发请求；
+    // - 成功后有缓存，上面的 `detailsRef` 短路保证不会再发。
+    const retryTimer = window.setTimeout(() => {
+      if (detailsRef.current[activeProposalId]) return;
+      void loadDetail(activeProposalId, true);
+    }, INSPECT_RETRY_DELAY_MS);
+    return () => window.clearTimeout(retryTimer);
   }, [activeProposalId, loadDetail]);
+
+  /**
+   * 【2026-12-01】打开「修改」弹窗时预取详情，别让用户点「发送修改」之后才开始等。
+   *
+   * 现场：用户反馈「修改的时候，提交中，感觉这块很慢」。慢的不是提交本身，是提交链路的第一步
+   * `ensureDetail` —— 详情没缓存时它要现发一次 inspect 拿 revisionHash，而 inspect 在
+   * **引擎发「就绪」后的头 30 多秒**里会被启动维护拖到 8~34 秒（本机 73 次启动的引擎日志：
+   * 就绪后 ≤60s 内 inspect 平均 12.3s、最大 34s；+37s 之后稳定 100~300ms）。
+   * 那段时间用户只能盯着按钮上的「提交中…」。
+   *
+   * 做法：弹窗一打开、这条提案还没有可用哈希时就补读。用户读提案、打修订意见的这几秒
+   * 正好把 inspect 消化掉，点「发送修改」时 `ensureDetail` 命中缓存、零等待。
+   * 发不发、去重怎么判，全在 `decideAdjustPrefetch`（分支说明与测试在那边）。
+   *
+   * ⚠️ 这里**刻意直接复用 `loadDetail`**（带 `force`），而不是另写一条静默的请求：
+   * - 读回来的详情写进 `details` ⇒ 弹窗的描述 / 证据段跟着从旧快照换成最新 record；
+   * - 失败走它原有的留痕（`inspect-failed` 落 main-*.log）与错误态，不造第二条静默路径；
+   * - 它是采纳 / 不采纳 / 回退共用的核心路径，**别**为了给这个预取做请求层去重去改它。
+   *
+   * 副作用范围：`loadDetail` 会设 `detailLoadingId` / 清 `detailError`，作用于「这条提案」。
+   * 两条入口都安全 —— 列表路径的「修改」要求有哈希才可点 ⇒ 那条路恒不发请求；
+   * 看板路径下弹窗瞄准的就是当前卡片（用户正看着的那条）⇒ 背后的卡片从「待处理中」
+   * 状态行变成「正在读取提案内容…」，再变回内容，是合理的。
+   *
+   * 与上面 8 秒补读的关系：两者可能各发一次（隔了几秒，不是并发）。多这一次可接受。
+   */
+  const adjustPrefetchedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    const decision = decideAdjustPrefetch({
+      targetId: adjustTarget?.id ?? null,
+      prefetchedFor: adjustPrefetchedForRef.current,
+      hasRevisionHash: adjustTarget ? Boolean(detailsRef.current[adjustTarget.id]?.revisionHash) : false,
+    });
+    adjustPrefetchedForRef.current = decision.nextPrefetchedFor;
+    if (decision.inspectId) void loadDetail(decision.inspectId, true);
+  }, [adjustTarget, details, loadDetail]);
 
   // 提案技能名的中文补译（2026-10-25 用户点名「复用技能界面的翻译逻辑」）：
   // 名单一到就触发，复用 skillService 的 dict-translate / LLM 兜底链与同一套缓存；
@@ -894,10 +1066,27 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const [engineStarting, setEngineStarting] = useState(
     () => coworkService.getOpenClawEngineStatusSnapshot()?.phase !== OpenClawEnginePhase.Running,
   );
+  /**
+   * 引擎回到 running 时要不要补拉一次列表（2026-12-01）。
+   *
+   * 触发源 = `loadList` 因 `engineNotReady` 被打回（见 `listBlockedByEngine` 那段注释）。
+   * 用 ref 而不是把 `loadList` / state 放进下面订阅的 deps：订阅只在挂载时建一次，
+   * 否则每次渲染都要退订重订。ref 每次渲染同步一次，与 `detailsRef` 同一手法。
+   */
+  const listBlockedByEngineRef = useRef(listBlockedByEngine);
+  listBlockedByEngineRef.current = listBlockedByEngine;
   useEffect(
     () => coworkService.onOpenClawEngineStatus((status) => {
-      setEngineStarting(status?.phase !== OpenClawEnginePhase.Running);
+      const running = status?.phase === OpenClawEnginePhase.Running;
+      setEngineStarting(!running);
+      if (running && listBlockedByEngineRef.current) {
+        setListBlockedByEngine(false);
+        window.console.info('[WorkshopView] engine running, retrying blocked proposal list');
+        void loadList();
+      }
     }),
+    // loadList 是 useCallback 稳定引用；放进 deps 会让订阅每次渲染重建，语义上也不需要。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -996,6 +1185,23 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   };
 
   /**
+   * 【2026-11-30 用户口径】「采纳 / 不采纳」置灰时**点下去**的提示。
+   * 原话：「采纳的时候不能不可点击，如果置灰，真的不能点，需要提示消息」。
+   *
+   * 此前这两个按钮是原生 `disabled`：点不动、也不触发 click ⇒ 用户对着灰按钮点，
+   * **没有任何反应**，只有悬停才有一句技术用语。生产 1.2.0 现场（提案「待处理中」
+   * 但采纳灰）就是这么被报上来的。
+   *
+   * 文案按原因分，**只在 `ProposalChrome` 写一遍**（两副壳共用）。这里只管播报：
+   * `info` 档、停 3 秒，与 `handleAdjustBlocked` 同规格。
+   * ⚠️ 这句是「动作没被发起」的原因，不是动作结果 —— 10-28「三个动作只有三句死文案、
+   * 失败一条不弹」那条口径管的是结果，这里不碰它（与 `handleAdjustBlocked` 同一先例）。
+   */
+  const handleActionBlocked = (reason: ProposalActionBlockedReason) => {
+    notify(PROPOSAL_ACTION_BLOCKED_MESSAGE[reason], 'info', 3000);
+  };
+
+  /**
    * 发一次历史扫描。
    *
    * 【2026-11-01 用户定案（终版）】调用方**只有一条路**：拨开自主进化那一刻
@@ -1034,11 +1240,30 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     silent = false,
   ): Promise<boolean> => {
     if (scanInFlightRef.current) {
+      // 【1130 诊断留痕】已有扫描在飞时再来一枪会被静默合并（返回 true，调用方以为发过了）。
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'warn',
+          'WorkshopView',
+          'toggle-trace step=scan-skipped-in-flight',
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       return true;
     }
     scanInFlightRef.current = true;
     setScanning(true);
     try {
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'info',
+          'WorkshopView',
+          `toggle-trace step=scan-send direction=${directionOverride ?? 'auto'}`,
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       // 【2026-10-26 用户定案】调用方可以指定方向。开关开启那条路固定传 `'newer'`
       // （见 runInitialScanWhenReady）—— 用户要的是「点开启就扫到我刚聊的那段对话」。
       // 引擎的三态裁决在 `hasMore=true` 时给的是 `'older'`，而 older 的实现是
@@ -1067,7 +1292,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       if (response?.success) {
         // 扫完两边都要刷：提案列表、以及「扫描中 / 尚未扫描」角标（都读引擎侧状态）。
         await loadList();
-        await loadHistory();
+        // 【2026-12-01】统计直接用 `historyScan` 的响应，**不再多发一次 historyStatus**：
+        // 引擎 `runSkillHistoryScan` 返回的就是完整的 `SkillHistoryScanResult`（累计值 +
+        // 本批值），与 `historyStatus` 读的是同一份落库状态。写进暂存后，组件靠
+        // `workshopHistoryCache.subscribe` 跟上，下次进工坊第一帧也是这个新数字。
+        if (response.data) commitWorkshopHistoryStats(response.data);
         // 【2026-10-27 用户定案】原话：「我刚才在第一次的时候，来回在技能工坊，点击好几次了，
         // 我看到上面提示说扫描完成了，结果数据没更新你明白么？**要么你更新完了给我提示要么**」。
         //
@@ -1099,12 +1328,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       // 再转下去就是死循环。
       if (response?.engineNotReady) return false;
       if (!silent) notify(explainFailure(response), 'error');
-      void loadHistory();
+      // 扫描失败但引擎侧可能已经推进了状态（扫到一半被掐）⇒ 重新取一次写暂存。
+      void prefetchWorkshopHistory();
       return true;
     } catch (error) {
       console.warn('[workshop:scan] history scan threw:', error);
       if (!silent) notify('扫描失败，稍后可重试', 'error');
-      void loadHistory();
+      void prefetchWorkshopHistory();
       return true;
     } finally {
       scanInFlightRef.current = false;
@@ -1151,6 +1381,17 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
 
   const runInitialScanWhenReady = async () => {
     if (initialScanLoopRef.current) {
+      // 【1130 诊断留痕】连点开关时第二次「开」会走到这里被静默丢弃 —— 上一枪还在飞
+      // （含「引擎没就绪 → 5s 轮询」那条路），这一枪就不发了。是否合理另议，先留痕。
+      try {
+        window.electron?.log?.fromRenderer?.(
+          'warn',
+          'WorkshopView',
+          'toggle-trace step=initial-scan-skipped-loop-busy',
+        );
+      } catch {
+        // 日志通道缺失不该影响主流程
+      }
       return;
     }
     initialScanLoopRef.current = true;
@@ -1290,13 +1531,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   };
 
   /** 写动作成功后列表与详情都可能变（状态跃迁、reconcile），一起刷新，并把新列表交回调用方。 */
+  // 【2026-12-01】这里不再刷「已审阅」统计：采纳 / 不采纳 / 修改只改提案状态，
+  // 「审阅了多少个会话」是扫描的累计量，不随写动作变 —— 原来那一发 historyStatus 是白发的。
   const refreshAfterMutation = async (proposalId: string): Promise<SkillProposalManifestEntry[]> => {
     setDetails((prev) => {
       const next = { ...prev };
       delete next[proposalId];
       return next;
     });
-    const [next] = await Promise.all([loadList(), loadDetail(proposalId, true), loadHistory()]);
+    const [next] = await Promise.all([loadList(), loadDetail(proposalId, true)]);
     return next;
   };
 
@@ -1426,7 +1669,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * ok 带 restoredVersion 时弹「已经回退至 V1.0 版本」，否则「已回退到上一版！」。
    */
   const executeRollback = async (entry: SkillProposalManifestEntry): Promise<void> => {
-    const detail = await ensureDetail(entry.id);
+    // 强制重取：revisionHash 是乐观锁，确认窗开着期间提案可能被改过；
+    // 缓存里的旧哈希会撞乐观锁报错。这里永远用最新详情。
+    const detail = await loadDetail(entry.id, true);
     const revisionHash = detail?.revisionHash;
     if (!revisionHash) {
       logProposalFailure('rollback:missing-revision-hash', {
@@ -1438,26 +1683,48 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       proposalId: entry.id,
       expectedRevisionHash: revisionHash,
     });
+    console.warn('[workshop:rollback] 引擎返回', {
+      id: entry.id,
+      success: response?.success,
+      error: response?.error,
+      code: response?.code,
+      outcome: response?.data,
+    });
     if (!response?.success) {
       logProposalFailure('rollback', response);
       return;
     }
     const outcome = response.data;
     if (outcome?.status === 'ok') {
-      if (outcome.restoredVersion) {
-        const bare = outcome.restoredVersion.replace(/^v/i, '');
-        notify(
-          `已经回退至 V${/^\d+$/.test(bare) ? `${bare}.0` : bare} 版本`,
-          'success',
-        );
-      } else {
-        notify('已回退到上一版！', 'success');
-      }
+      const successMessage = outcome.restoredVersion
+        ? `已经回退至 ${rollbackVersionLabel(outcome.restoredVersion)} 版本`
+        : '已回退到上一版！';
+      console.warn('[workshop:rollback] 回退成功 ⇒ 弹成功提示', {
+        id: entry.id,
+        restoredVersion: outcome.restoredVersion ?? '(无：退回的是初始版本)',
+        successMessage,
+        确认窗是否还开着: rollbackConfirm !== null,
+        当前toast: toast ?? '(空)',
+      });
+      notify(successMessage, 'success', 3000);
     } else {
       const reason = outcome?.reason ?? '';
       // 1125d：初始版本（链空 / 无快照）改弹设计稿提示框（插画 +「知道了」），
       // 其余 skipped 理由（30 天窗口 / 文件缺失）仍走 toast 灰提示。
-      if (reason.includes('no rollback chain') || reason.includes('no content snapshot')) {
+      // 1127：补上「all versions already rolled back」—— 链上所有版本都被退过
+      // （逐级退到最后一级再点）时引擎给的是这个原因，同样是「最后一版、退不了」，
+      // 此前漏在这里、落到兜底 toast「当前版本无法回退」。
+      const isLastVersion =
+        reason.includes('no rollback chain') ||
+        reason.includes('no content snapshot') ||
+        reason.includes('all versions already rolled back');
+      console.warn('[workshop:rollback] 结果分支', {
+        id: entry.id,
+        status: outcome?.status,
+        reason,
+        isLastVersion,
+      });
+      if (isLastVersion) {
         setRollbackNotice('该技能暂无可回退的版本');
         return;
       }
@@ -1471,12 +1738,151 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     await refreshAfterMutation(entry.id);
   };
 
+  /**
+   * 版本号标签：v4 → V4.0（与 ProposalDetail 的 proposedVersionLabel 同款）。
+   * 1127 回退确认框用；成功提示里同格式的那段表达式是同一口径。
+   */
+  const rollbackVersionLabel = (raw: string): string => {
+    const bare = raw.replace(/^v/i, '');
+    return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+  };
+
+  /**
+   * 【2026-11-27 回退确认窗】判据**只来自引擎的回退链摘要**（detail.rollbackChain）。
+   *
+   * 两条规则（用户口径，别再改）：
+   * 1) 链里有 previous（活跃版本不是第一条）⇒ 弹确认窗，文案的版本号取
+   *    active.version / previous.version —— 都是引擎从提案记录里读出来的真实值，
+   *    不做任何推算（v0.34 减一没有意义）；
+   * 2) 没有 previous（已是最后一版）⇒ 不弹确认窗，直接交给引擎 ⇒ 插画提示
+   *    「该技能暂无可回退的版本」。
+   *
+   * ⚠️ 为什么不能从界面清单推断：清单做过 dedupeProposals（每技能只留最新一条
+   * 已采纳提案），旧版本不在清单里。1127 现场：docx 有 v3、v4，清单里只有 v4
+   * ⇒ 前端误判「最后一版」⇒ 绕过确认窗直接调引擎 ⇒ 引擎按完整的链把 v4 真退了。
+   * 界面清单 ≠ 回退链，两边数据源不同，不能互相推断。
+   *
+   * 拿不到链摘要（旧引擎 / 读取失败）：按「没有上一版」处理并留痕 —— 不弹确认窗、
+   * 交给引擎判定。宁可少弹一次确认窗，也不能凭猜测把版本退掉。
+   */
+  const resolveRollbackChain = async (
+    entry: SkillProposalManifestEntry,
+  ): Promise<{
+    detail: SkillProposalInspectResult | null;
+    canRollback: boolean;
+    targetVersion: string;
+    targetIsInitial: boolean;
+  }> => {
+    // 强制重取、不走缓存：回退链是会变的状态（上一次回退、别的窗口的操作都会改它）。
+    // 详情缓存里可能还是回退前的链摘要 —— 拿过期的链判断会弹错窗 / 退错版本。
+    // refreshAfterMutation 回退后也只刷新被退那一条提案的详情，同技能其它提案
+    // （如 v3）的缓存不会更新，所以这里不能信缓存。
+    const detail = await loadDetail(entry.id, true);
+    const chain = detail?.rollbackChain;
+    console.warn('[workshop:rollback] 引擎回退链摘要', {
+      id: entry.id,
+      skillKey: entry.skillKey,
+      有摘要: Boolean(chain),
+      canRollback: chain?.canRollback ?? null,
+      active: chain?.active ?? null,
+      previous: chain?.previous ?? null,
+      target: chain?.target ?? null,
+      entries: chain?.entries ?? null,
+    });
+    if (!chain) {
+      console.warn('[workshop:rollback] 拿不到链摘要（旧引擎 / 读取失败）⇒ 按「不能退」处理', {
+        id: entry.id,
+      });
+      return { detail, canRollback: false, targetVersion: '', targetIsInitial: false };
+    }
+    // 1128（产品口径）：**只认引擎的 canRollback**，前端不再自己判断能不能退。
+    // 回退只有两种表现：能退 ⇒ 弹确认窗；不能退 ⇒ 弹插画。不允许「直接回退」。
+    return {
+      detail,
+      canRollback: chain.canRollback === true,
+      targetVersion: chain.target?.version ?? '',
+      targetIsInitial: chain.target?.isInitial === true,
+    };
+  };
+
   const handleRollback = (entry: SkillProposalManifestEntry) => {
-    if (busy) return;
+    console.warn('[workshop:rollback] 点击「回退上一版」', {
+      id: entry.id,
+      skillKey: entry.skillKey,
+      status: entry.status,
+      busy,
+    });
+    if (busy) {
+      console.warn('[workshop:rollback] 被忽略：busy=true（上一个动作还没结束）', { id: entry.id });
+      return;
+    }
     void (async () => {
       setBusy(true);
       try {
-        await executeRollback(entry);
+        // 1128（产品口径，只有这两种表现，别再改）：
+        // 1) 引擎说能退（chain.canRollback）⇒ 弹确认窗；
+        // 2) 引擎说不能退 ⇒ 直接弹插画「该技能暂无可回退的版本」。
+        //    ⚠️ 这里**不调引擎的 rollback**：此前这一支是「调引擎、指望它 skipped」，
+        //    但只要前后端判断有一点不一致（1128 现场：pdf 的 v1 链上只有一条、
+        //    却带着快照），引擎就会真把版本退掉 —— 正是不允许出现的第三种表现。
+        const { detail, canRollback, targetVersion, targetIsInitial } = await resolveRollbackChain(entry);
+        if (!canRollback) {
+          console.warn('[workshop:rollback] 分支：不能退 ⇒ 直接弹插画（不调引擎）', {
+            id: entry.id,
+            skillKey: entry.skillKey,
+          });
+          setRollbackNotice('该技能暂无可回退的版本');
+          return;
+        }
+        // 引擎的 canRollback / target 说的是**链上活跃版本**能不能退、退到哪。
+        // 用户点的必须就是活跃版本，文案和实际退的才对得上；点的是已被回退的
+        // 旧提案时，引擎退的会是活跃版本而不是点的那条 ⇒ 按不能退处理，别退错。
+        const activeProposalId = detail?.rollbackChain?.active?.proposalId ?? '';
+        if (activeProposalId !== entry.id) {
+          console.warn('[workshop:rollback] 分支：点的提案不是链上活跃版本 ⇒ 按不能退处理（不调引擎）', {
+            点的提案: entry.id,
+            链上活跃版本: activeProposalId || '(无)',
+          });
+          setRollbackNotice('该技能暂无可回退的版本');
+          return;
+        }
+        // 当前版本 = 引擎链上活跃版本的版本号（引擎从提案记录里读出的真实值）；
+        // 目标版本 = chain.target.version（真实值）；退回初始内容时 targetIsInitial。
+        const currentVersion = detail?.rollbackChain?.active?.version ?? '';
+        console.warn('[workshop:rollback] 分支：能退 ⇒ 弹确认窗', {
+          id: entry.id,
+          skillKey: entry.skillKey,
+          当前版本: currentVersion,
+          目标版本: targetVersion || '(初始版本)',
+        });
+        setRollbackConfirm({
+          entry,
+          targetVersion,
+          targetIsInitial,
+          currentVersion,
+        });
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  /** 确认框「确定」：关弹窗并真正执行回退。 */
+  const confirmRollback = () => {
+    const pending = rollbackConfirm;
+    setRollbackConfirm(null);
+    console.warn('[workshop:rollback] 确认窗点了「确定」', pending ? {
+      id: pending.entry.id,
+      skillKey: pending.entry.skillKey,
+      当前版本: pending.currentVersion,
+      目标版本: pending.targetIsInitial ? '(初始版本)' : pending.targetVersion,
+      busy,
+    } : { 弹窗状态: '空（异常）' });
+    if (!pending || busy) return;
+    void (async () => {
+      setBusy(true);
+      try {
+        await executeRollback(pending.entry);
       } finally {
         setBusy(false);
       }
@@ -1585,35 +1991,153 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * 失败不回滚 UI（本地设置是权威值，既有哲学见 IPC handler 注释），只报错 toast；
    * 成功也**不用 response.data 回填 UI**——40s 的往返期间用户可能又拨了，回填会把
    * 用户刚拨的新值拉回旧值，只更新 syncedRef 记账即可。
+   *
+   * 【2026-12-01 修】第 ③ 条「终值与已同步值相同就不发」原来只比一句
+   * `next === autonomousSyncedRef.current`，没考虑**上一次同步还在飞**：
+   * 「关」的 setSettings 没返回时用户点了「开」，已同步值仍是「开」⇒ 误判成「拨回原值」
+   * ⇒ 跳过、不发扫描；随后「关」返回把已同步值写成「关」⇒ 终态「界面开、引擎关」。
+   * （Windows 测试机 2026-12-01：`config.set acked elapsedMs=31146`，整个早上零条 historyScan。）
+   * 现在提交/跳过/挂起的决定交给 `autonomousToggleCommitter`：有同步在飞时绝不拿旧值比，
+   * 而是等它返回后重新决定。规则见 `autonomousToggle.ts`，顺序见 `autonomousToggleCommitter.ts`。
+   *
+   * 三条用户口径一条没变：① 乐观更新 ② 1 秒防抖取终值 ③ 拨回原值（在**没有同步在飞**时）零请求。
    */
-  const commitAutonomous = async (next: boolean) => {
-    // 拨回原值：引擎那边已经就是这个状态，零请求零重启。
-    if (next === autonomousSyncedRef.current) {
-      console.log('[workshop:toggle] debounced back to synced value, skip commit');
-      return;
-    }
-    const t0 = performance.now();
+  const toggleTrace = (step: string, extra?: Record<string, unknown>) => {
     try {
-      const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
-      console.log(`[workshop:toggle] commit done in ${(performance.now() - t0).toFixed(0)}ms, success=`, response?.success, 'err=', response?.error);
-      if (!response?.success) {
-        notify(explainFailure(response), 'error');
-        return; // UI 不回滚：本地是权威值，下次同步会再带过去
-      }
-      autonomousSyncedRef.current = next;
+      window.electron?.log?.fromRenderer?.(
+        'info',
+        'WorkshopView',
+        `toggle-trace step=${step} synced=${autonomousSyncedRef.current} loopBusy=${initialScanLoopRef.current} scanBusy=${scanInFlightRef.current}${
+          extra ? ' ' + Object.entries(extra).map(([k, v]) => `${k}=${String(v)}`).join(' ') : ''
+        }`,
+      );
+    } catch {
+      // 日志通道缺失不该影响主流程
+    }
+  };
+  // `runInitialScanWhenReady` 每次渲染都是新函数，内部（经 runHistoryScanOnce）会读 state
+  // （`history`，用来算失败后兜底重试的方向 threeState）。而下面的 committer **只建一次**，
+  // 直接把函数传进去会捕获首次渲染那一份 ⇒ 里面的 `history` 永远是初始值。
+  // 所以用「最新引用」写法：每次渲染把最新函数放进 ref，committer 调用时再从 ref 取。
+  const runInitialScanWhenReadyRef = useRef<() => Promise<void>>(async () => {});
+  runInitialScanWhenReadyRef.current = runInitialScanWhenReady;
+  // 用 ref 持有：committer 内部有「在飞 / 挂起」状态，不能随组件重渲染被重建。
+  const toggleCommitterRef = useRef<ReturnType<typeof createAutonomousToggleCommitter> | null>(null);
+  if (toggleCommitterRef.current === null) {
+    toggleCommitterRef.current = createAutonomousToggleCommitter({
+      setSettings: async (next) => {
+        const response = await window.electron.skillWorkshop.setSettings({ autonomousEnabled: next });
+        if (!response?.success) {
+          toggleTrace('commit-failed', { next, err: response?.error ?? '(none)', code: response?.code ?? '(none)' });
+          notify(explainFailure(response), 'error');
+          return false;
+        }
+        return true;
+      },
+      getSynced: () => autonomousSyncedRef.current,
+      setSynced: (next) => {
+        autonomousSyncedRef.current = next;
+      },
       // 刚打开：补一次「首次立即加载」（2026-10-26 用户定案「首次开启立马加载，后面按周期」）。
-      // **必须放在这里（setSettings 返回之后）**：上面那个 await 返回时，这次配置同步（含引擎
-      // **硬重启**，实测 48.6 秒）已经走完，此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run
-      // 不算「活跃任务」，重启不会为它让路（详见 runInitialScanWhenReady 的注释）。
-      // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚聊的那段对话」，
+      // 在 setSettings **成功返回之后**才调（committer 保证）：那一刻这次配置同步已经走完，
+      // 此刻发扫描才不会被重启掐死 —— 引擎内部的扫描 run 不算「活跃任务」，重启不会为它
+      // 让路（详见 runInitialScanWhenReady 的注释）。
+      // 【2026-10-26 方向定案】固定 `'newer'` —— 用户要的是「点开启就扫到我刚才那段对话」，
       // 理由见 runInitialScanWhenReady 里那段注释。【2026-11-01 起】这是客户端**唯一**的
       // 扫描发起点（switch-on effect 已删），删掉这枪拨开开关就没人扫了。
-      if (next) void runInitialScanWhenReady();
-      // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）；
-      // 这里失败时仍弹错误（乐观提示 + 失败报错并存，好过静默失败）。
+      scheduleScan: () => {
+        toggleTrace('commit-ok-scheduling-scan');
+        void runInitialScanWhenReadyRef.current();
+      },
+      trace: toggleTrace,
+    });
+  }
+  const commitAutonomous = async (next: boolean) => {
+    try {
+      // 渲染期已惰性建好；这里再兜一次 null，是为了不让类型收窄跨闭包（而不是用 `!` 把检查关掉）。
+      const committer = toggleCommitterRef.current;
+      if (!committer) {
+        throw new Error('autonomous toggle committer is not initialized');
+      }
+      await committer.commit(next);
+      // 成功不再弹：提示已经在点击那一刻弹过了（见 handleToggleAutonomous）。
+      // 失败的 toast 在 committer 的 setSettings 里已经弹过（乐观提示 + 失败报错并存，
+      // 好过静默失败）。
     } catch (error) {
+      // committer 自身不抛；走到这里只可能是 deps 之外的异常（例如 IPC 通道整个断掉）。
       console.warn('[workshop:toggle] commit threw:', error);
+      toggleTrace('commit-threw', { next, err: error instanceof Error ? error.message : String(error) });
       notify('保存失败，稍后配置同步会再尝试', 'error');
+    }
+  };
+
+  /**
+   * 【2026-11-30 用户口径】「一键拷贝扫描日志」。
+   * 原话：「这块调试费劲，我想这块能加一个一键拷贝的功能，拿到这块的扫描日志」。
+   *
+   * 做什么：让主进程把「与自进化扫描有关」的日志行筛成一段纯文本（只读，见
+   * `libs/workshopScanLogExport.ts`），写进剪贴板。用户直接粘到聊天窗口就能发。
+   *
+   * 动机：当天排查「技能过杆却扫不出提案」，测试同事打了 5 次日志压缩包
+   * （每份 280~330KB）才补齐证据链，真正用得上的只有每份里的几十行。
+   * 当天实测：2.3MB 原始日志 → 17KB / 89 行，关键行（扫描耗时、判定落库、开关变更）全在。
+   *
+   * 提示走 `info` 档 —— 这不是提案动作的结果，不受 10-28「三个动作只有三句死文案」约束。
+   *
+   * 【2026-12-01 修】写剪贴板改走 `copyTextToClipboardDetailed`（services/clipboard.ts，
+   * 主进程剪贴板 → navigator.clipboard → execCommand 三级兜底）。第一版直接用了
+   * `navigator.clipboard.writeText`：它在窗口失焦 / 渲染进程无权限时会抛，一抛就报
+   * 「拷贝失败，请稍后重试」且**把原因吞了** —— 测试机现场就是这样，只剩一句没有线索的
+   * 提示。项目里早就有带原因的三级兜底，当时没去搜，自己写了最不稳的那个。
+   *
+   * 现在失败时：原因进提示（一句能看懂的）+ 落主进程日志（`[WorkshopView] copy-failed`）。
+   */
+  const [copyingScanLog, setCopyingScanLog] = useState(false);
+  const handleCopyScanLog = async () => {
+    if (copyingScanLog) return;
+    setCopyingScanLog(true);
+    try {
+      const response = await window.electron.log.exportWorkshopScanText();
+      if (!response?.success || !response.text) {
+        notify(response?.error ? `拷贝失败：${response.error}` : '拷贝失败，请稍后重试', 'error', 3000);
+        return;
+      }
+      const totalLines = response.hits.reduce((sum, hit) => sum + hit.lines, 0);
+      const outcome = await copyTextToClipboardDetailed(response.text);
+      if (!outcome.ok) {
+        // 三级都失败。原因留给下次排查：渲染层 console 不进 main-*.log，必须走 fromRenderer。
+        console.warn('[workshop:scanLog] copy failed:', outcome.detail);
+        try {
+          window.electron?.log?.fromRenderer?.(
+            'warn',
+            'WorkshopView',
+            `copy-failed bytes=${response.text.length} lines=${totalLines} detail=${outcome.detail}`,
+          );
+        } catch {
+          // 日志通道缺失不该影响主流程
+        }
+        notify('拷贝失败：剪贴板不可用，请重试或手动导出日志', 'error', 4000);
+        return;
+      }
+      notify(
+        totalLines > 0
+          ? `扫描日志已拷贝（${totalLines} 行），可直接粘贴发送`
+          : '已拷贝：最近没有扫描相关的记录',
+        'success',
+        3000,
+      );
+    } catch (error) {
+      // IPC 抛错（通道不存在 / 主进程异常）。别静默 —— 留痕后给一句能照做的话。
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn('[workshop:scanLog] copy threw:', error);
+      try {
+        window.electron?.log?.fromRenderer?.('warn', 'WorkshopView', `copy-threw detail=${detail}`);
+      } catch {
+        // 同上
+      }
+      notify('拷贝失败，请稍后重试', 'error', 3000);
+    } finally {
+      setCopyingScanLog(false);
     }
   };
 
@@ -2175,23 +2699,39 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 )}
               </div>
             )}
+            {/* 【1130】一键拷贝扫描日志（用户：「这块调试费劲……加一个一键拷贝的功能」）。
+                放在周期下拉右边、顶栏这排的最右。三点说明：
+                · **不受 `autonomousOn` 约束**：「开着开关却扫不出来」和「关着开关想看之前的扫描」
+                  都要能拷，所以它常驻。
+                · 样式对齐左边的周期按钮（32px 高 / 8px 圆角 / 12px 字号），视觉上同一排。
+                · 这**不是扫描触发点**（2026-11-01 定案：触发点只有「拨开开关」+ 引擎 cron），
+                  它只读日志，不触发任何扫描 —— 别把它当成第三个入口删掉。
+                · `non-draggable`：与周期下拉同理，防将来祖先补 drag 时点不动。 */}
+            <button
+              type="button"
+              onClick={() => void handleCopyScanLog()}
+              disabled={copyingScanLog}
+              aria-label="拷贝扫描日志"
+              title="把与自进化扫描有关的日志拷贝到剪贴板，可直接粘贴发送给开发排查"
+              className="non-draggable flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {/* 只有图标、没有文字（2026-11-30 用户：「删除这个文本：拷贝扫描日志」）。
+                  含义靠 `title`（悬停）和 `aria-label`（读屏）给。拷贝中换成转圈，
+                  图标盒子同尺寸，按钮宽度不跳。 */}
+              {copyingScanLog ? (
+                <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
+              ) : (
+                <ClipboardDocumentIcon className="h-4 w-4 shrink-0" />
+              )}
+            </button>
             {/* 设计稿（23）顶栏没有关闭按钮——这是主视图，切走靠左侧边栏。
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
         </header>
 
-        {/* 【2026-10-31】调试条：直接摊开三类时间的**原始参数值**（扫描周期 / 上次关闭 /
-            上次扫描）。需求方原话：「要能直接看到这块的参数数据」「普通用户要能看到，
-            这反正是调试测试功能，回头咱还会删除的」。⇒ **不加任何门槛、不折叠**。
-            删除方式与全部口径见 WorkshopDebugPanel.tsx 文件头。
-            放在 header 之后、内容区之前：它属于「页面级参数」而不是某个 tab 的内容。 */}
-        <WorkshopDebugPanel
-          scanIntervalDays={evolutionPeriodDays}
-          autonomousEnabled={autonomousOn}
-          lastDisabledAt={settings?.lastDisabledAt ?? ''}
-          lastScanAt={history?.lastScanAt}
-          hasScanned={Boolean(history?.hasScanned)}
-        />
+        {/* 【2026-11-28】调试条（WorkshopDebugPanel）与 1/5/10 分钟调试档位已再次删除
+            —— 与 2026-11-01 c4cfcc743 同口径（11-02、11-22 两度恢复用于测试，测试完毕）。
+            引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽保留不回滚，天档行为不变。 */}
 
         {/* 内容区列容器：`flex-1` 吃掉剩余高度。
             **2026-10-23 去掉了左右内边距（原 `px-6 max-[960px]:px-4`）**：左右那 24px
@@ -2463,50 +3003,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   重试
                 </button>
               </div>
-            ) : listLoading && proposals.length === 0 ? (
-              // 首次加载**不整块换成 spinner**（2026-10-25 用户：「结果界面都看不到，不合理」）：
-              // 引擎冷启动要 20~40s，skills.proposals.list 又是 ready 后的首件大事，
-              // 界面不陪它干等 —— 版式（顶栏 / tab / 空态插画）全部照常渲染，
-              // 子组件拿 listLoading 把空态文案换成「正在加载」，数据到了自然顶掉。
-              // 旧的整块「正在加载提案…」分支已删。
-              activeTab === 'pending' ? (
-                <ProposalBoard
-                  proposals={pendingProposals}
-                  currentIndex={boardIndex}
-                  onIndexChange={setBoardIndex}
-                  detail={activeDetail}
-                detailLoading={detailLoadingId === activeProposalId}
-                  busy={busy}
-                engineStarting={engineStarting}
-                  revisionRunning={isRevisionRunning(boardCurrent?.id)}
-                  onAdjustBlocked={handleAdjustBlocked}
-                  autonomousEnabled={autonomousOn}
-                  onEnableAutonomous={handleToggleAutonomous}
-                  listLoading
-                  onUse={(entry) => void handleApply(entry, true)}
-                  onAdjust={setAdjustTarget}
-                  onSkip={(entry) => void handleSkip(entry, true)}
-                />
-              ) : (
-                <ProposalList
-                  proposals={proposals}
-                  selectedId={selectedId}
-                  onSelect={setSelectedId}
-                  detail={activeDetail}
-                detailLoading={detailLoadingId === activeProposalId}
-                  detailError={detailError}
-                  busy={busy}
-                engineStarting={engineStarting}
-                  revisionRunning={isRevisionRunning(activeProposalId)}
-                  onAdjustBlocked={handleAdjustBlocked}
-                  listLoading
-                  onApply={(entry) => void handleApply(entry)}
-                  onAdjust={setAdjustTarget}
-                  onReject={(entry) => void handleReject(entry)}
-                onRollback={handleRollback}
-                />
-              )
             ) : activeTab === 'pending' ? (
+              // 【2026-12-01】原先这里还有一条 `listLoading && proposals.length === 0` 的分支，
+              // 给 ProposalBoard 传 `listLoading` 显示「正在加载提案… / 稍候」—— 按用户口径
+              // 「只有开启扫描、扫描中两种状态」已删。设置还没读到的这段时间主区按扫描舞台
+              // 显示（`settingsUnknown`），渲染与常规分支完全一致，所以不再单列分支。
               <ProposalBoard
                 proposals={pendingProposals}
                 currentIndex={boardIndex}
@@ -2517,7 +3018,9 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                 revisionRunning={isRevisionRunning(boardCurrent?.id)}
                 onAdjustBlocked={handleAdjustBlocked}
+                onActionBlocked={handleActionBlocked}
                 autonomousEnabled={autonomousOn}
+                settingsUnknown={settings === null}
                 onEnableAutonomous={handleToggleAutonomous}
                 onUse={(entry) => void handleApply(entry, true)}
                 onAdjust={setAdjustTarget}
@@ -2535,6 +3038,7 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 engineStarting={engineStarting}
                 revisionRunning={isRevisionRunning(activeProposalId)}
                 onAdjustBlocked={handleAdjustBlocked}
+                onActionBlocked={handleActionBlocked}
                 onApply={(entry) => void handleApply(entry)}
                 onAdjust={setAdjustTarget}
                 onReject={(entry) => void handleReject(entry)}
@@ -2560,6 +3064,65 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           onClose={() => setAdjustTarget(null)}
           onSubmit={(note) => void handleSubmitRevision(note)}
         />
+      )}
+
+      {/* 回退确认弹窗：结构与样式按提交 450a0db37（设计稿 2026-11-25）原样找回
+          （.workshop-revoke-* 系列，index.css）。1127 修订：触发条件与文案换成
+          「有上一版可退时确认」（判据见 findPreviousAppliedProposal）——
+          标题「是否确定回退至上一个版本」，描述里的当前版本 / 目标版本号
+          都是真实数据、不写死。取消 / 关闭 = 什么都不发生，磁盘与提案不动。 */}
+      {rollbackConfirm && (
+        <Modal
+          onClose={() => setRollbackConfirm(null)}
+          overlayClassName="fixed inset-0 z-[9999] flex items-center justify-center modal-backdrop px-4"
+          className="modal-content non-draggable relative w-full max-w-sm rounded-2xl border border-border bg-surface shadow-modal overflow-hidden"
+        >
+          <div className="workshop-revoke-dialog">
+            {/* 右上角关闭：XMark 20×20、#6B6B6B 灰（深色翻白由挂点类管）。
+                -mr-1 -mt-1 吃掉图标自身的视觉留白，让它贴住弹窗 padding 的右上角。 */}
+            <button
+              type="button"
+              onClick={() => {
+                console.warn('[workshop:rollback] 确认窗点了「关闭」', { id: rollbackConfirm.entry.id });
+                setRollbackConfirm(null);
+              }}
+              aria-label="关闭"
+              className="workshop-revoke-close absolute right-5 top-5 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg text-[#6B6B6B] transition-colors hover:bg-surface-raised"
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+            <h2 className="workshop-revoke-dialog-title">是否确定回退至上一个版本</h2>
+            <p className="workshop-revoke-dialog-body">
+              确定后将从{' '}
+              <strong>{rollbackVersionLabel(rollbackConfirm.currentVersion)}</strong>{' '}
+              回退至{' '}
+              <strong>
+                {rollbackConfirm.targetIsInitial
+                  ? '初始版本'
+                  : rollbackVersionLabel(rollbackConfirm.targetVersion)}
+              </strong>
+            </p>
+            <div className="workshop-revoke-dialog-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  console.warn('[workshop:rollback] 确认窗点了「取消」', { id: rollbackConfirm.entry.id });
+                  setRollbackConfirm(null);
+                }}
+                className="workshop-revoke-cancel-button"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmRollback}
+                className="workshop-revoke-confirm-button"
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {/* 【2026-11-25d 初始版本提示】点回退时已是初始版本——设计稿提示框

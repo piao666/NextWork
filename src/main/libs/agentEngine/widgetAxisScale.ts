@@ -1,3 +1,4 @@
+import { dedupeBars } from './widgetBarDedupe';
 import { parseDisplayNumber } from './widgetBarScaleFix';
 
 /**
@@ -21,7 +22,8 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  *   - 该系列的数值不远超所属轴刻度范围（超出一个刻度跨度以上）、且不全挤在轴底（排除「轴是万、data-y 写亿」
  *     这类单位不一致）；只略超出刻度范围的值不核对点位，改报一条 `data-out-of-axis-range`（轴没画够）；
  *   - 没写 data-axis 的元素若与另一侧刻度吻合，视为漏标轴，不报；
- *   - 堆叠柱（同一 data-x 的柱横向重叠）不查柱顶：上段柱顶是累计值，不是自身 data-y。
+ *   - 堆叠柱（同一 data-x 的柱横向重叠）不查柱顶：上段柱顶是累计值，不是自身 data-y；
+ *     同一根柱的重复绘制（强调色叠画，类目 / 数值 / 几何全同）先去重，不算堆叠（见 widgetBarDedupe）。
  *
  * 2026-11-26 诊断包 72900738（连续 8 天评分 6.0…6.7）：首版刻度 5.8–6.6、点按 5.9–6.7 算，
  * 报了「超出范围」+「点偏轴（cy 应为 …旧比例尺坐标）」。修复模型照抄旧坐标，第 8 天落到
@@ -74,6 +76,8 @@ type DataEl = {
   y: number;
   x0: number;
   x1: number;
+  /** 柱高（点为 0），仅用于识别重复绘制的柱。 */
+  h: number;
   side: Side;
   /** 自身或同系列元素显式写了 data-axis。 */
   explicitAxis: boolean;
@@ -136,19 +140,30 @@ const parseDataElements = (svg: string): DataEl[] => {
       const cx = numAttr(tag, 'cx');
       const cy = numAttr(tag, 'cy');
       if (cx == null || cy == null) continue;
-      elements.push({ ...common, kind: 'point', y: cy, x0: cx, x1: cx });
+      elements.push({ ...common, kind: 'point', y: cy, x0: cx, x1: cx, h: 0 });
     } else {
       const x = numAttr(tag, 'x');
       const y = numAttr(tag, 'y');
       const w = numAttr(tag, 'width');
       const h = numAttr(tag, 'height');
       if (x == null || y == null || w == null || h == null || value < 0) continue;
-      elements.push({ ...common, kind: 'bar', y, x0: x, x1: x + w });
+      elements.push({ ...common, kind: 'bar', y, x0: x, x1: x + w, h });
     }
   }
   // 同一系列只要有一个元素标了右轴，整个系列都算右轴（模型常只在部分元素上写全属性）。
   const rightSeries = new Set(elements.filter(e => e.side === 'right' && e.series).map(e => e.series));
   return elements.map(e => (e.series && rightSeries.has(e.series) ? { ...e, side: 'right' as const, explicitAxis: true } : e));
+};
+
+/** 去掉重复绘制的柱（强调色叠画同一根柱），点原样保留。 */
+const dedupeDataElements = (elements: DataEl[]): DataEl[] => {
+  const bars = elements.filter(e => e.kind === 'bar');
+  const { duplicates } = dedupeBars(bars.map(e => ({
+    element: e, label: e.label, series: e.series, raw: e.raw, x: e.x0, y: e.y, w: e.x1 - e.x0, h: e.h,
+  })));
+  if (duplicates.length === 0) return elements;
+  const dropped = new Set(duplicates.map(d => d.element));
+  return elements.filter(e => !dropped.has(e));
 };
 
 /**
@@ -292,8 +307,10 @@ const analyze = (rawSvg: string): Analysis | null => {
   if (/<g\b[^>]*\stransform\s*=\s*"[^"]*(?:translate|scale|matrix)/i.test(svg)) return null;
   const all = parseDataElements(svg);
   if (all.length === 0 || (kind != null && kind !== 'bar' && kind !== 'line')) return null;
-  const stacked = hasStackedBars(all.filter(e => e.kind === 'bar'));
-  const elements = stacked ? all.filter(e => e.kind === 'point') : all;
+  // 同一根柱重复绘制（强调色叠画）先去重，否则会被当成堆叠柱、整张图跳过（见 widgetBarDedupe）。
+  const deduped = dedupeDataElements(all);
+  const stacked = hasStackedBars(deduped.filter(e => e.kind === 'bar'));
+  const elements = stacked ? deduped.filter(e => e.kind === 'point') : deduped;
   if (elements.length === 0) return null;
   const plot = parsePlot(svg);
   const { left, right } = plotBounds(plot, all);

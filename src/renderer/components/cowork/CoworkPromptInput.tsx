@@ -177,6 +177,7 @@ import AttachmentCard from './AttachmentCard';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
+import { traceDraftChange } from './draftTrace';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
 import { isImageAttachmentLike, isVisionCapableAttachment, shouldShowImageVisionHint } from './imageVisionHint';
@@ -1046,6 +1047,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
+    // 始终指向最新的输入框内容：事件监听与 effect 的闭包里直接读 `value` 会拿到
+    // 注册当时的旧值，草稿留痕需要的是「改写那一刻」的值。只读，不参与渲染。
+    const valueRef = useRef(value);
+    valueRef.current = value;
+    // 同理，始终指向最新的「是否正在流式输出」。草稿留痕要记这个上下文，但它只供
+    // 日志读取：写进 effect 的依赖数组会改变 effect 原有的触发时机，所以走 ref。
+    const isStreamingRef = useRef(isStreaming);
+    isStreamingRef.current = isStreaming;
     const addMenuButtonRef = useRef<HTMLButtonElement>(null);
     const addMenuRef = useRef<HTMLDivElement>(null);
     const goalEditTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1891,6 +1900,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
       }
       if (detail?.text !== undefined) {
+        traceDraftChange('focus-input-set-text', draftKey, valueRef.current, detail.text, { sessionId: draftKeyRef.current, isStreaming: isStreamingRef.current });
         setValue(detail.text);
         setIsTemplateHeightLocked(false);
         dispatch(clearDraftAttachments(draftKey));
@@ -1898,6 +1908,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         setImageVisionHint(false);
         placeCaretAtEndAfterRestore();
       } else if (shouldClear) {
+        traceDraftChange('focus-input-clear', draftKey, valueRef.current, '', { sessionId: draftKeyRef.current, isStreaming: isStreamingRef.current });
         setValue('');
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
@@ -2148,6 +2159,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // 如果正在切换数字员工，跳过草稿恢复，改为清空
     if (agentSwitchDirtyRef.current) {
       agentSwitchDirtyRef.current = false;
+      traceDraftChange('restore-skipped-agent', draftKey, valueRef.current, '', { sessionId: draftKeyRef.current, isStreaming: isStreamingRef.current });
       setValue('');
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
       dispatch(clearDraftAttachments(draftKey));
@@ -2155,6 +2167,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       setImageVisionHint(false);
       return;
     }
+    // 草稿留痕：会话 key 变化时输入框会被 store 里的草稿重填。若用户刚打的字还没过
+    // 300ms 防抖写进 store，这里就会用旧草稿把它覆盖掉——表现为「字被清空」。
+    traceDraftChange('restore-from-store', draftKey, valueRef.current, draftPrompt, { sessionId: draftKeyRef.current, isStreaming: isStreamingRef.current });
     setValue(draftPrompt);
     setSteerValue(steerDraft);
     setSteerInputActive(false);
@@ -2170,9 +2185,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   // 切换数字员工时清空输入框内容
   useEffect(() => {
     if (prevAgentIdRef.current !== currentAgentId) {
+      const previousAgentId = prevAgentIdRef.current;
       prevAgentIdRef.current = currentAgentId;
       agentSwitchDirtyRef.current = true;
       agentSkillSwitchRef.current = true;
+      traceDraftChange('agent-switch-clear', draftKey, valueRef.current, '', { from: previousAgentId, to: currentAgentId, sessionId: draftKeyRef.current });
       setValue('');
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
       dispatch(clearDraftAttachments(draftKey));
@@ -2192,6 +2209,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   useEffect(() => {
     if (value !== draftPrompt) {
       const timer = setTimeout(() => {
+        // 草稿留痕：输入后 300ms 才落 store。这行没出现之前，store 里还是旧草稿。
+        traceDraftChange('draft-debounced-save', draftKey, draftPrompt, value, { sessionId: draftKeyRef.current });
         dispatch(setDraftPrompt({ sessionId: draftKey, draft: value }));
       }, 300);
       return () => clearTimeout(timer);
@@ -2639,10 +2658,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         return;
       }
       if (steerInputActive) {
+        traceDraftChange('steer-clear', draftKey, steerValue, '', { sessionId, mode: 'explicit' });
         setSteerValue('');
         dispatch(setSteerDraft({ sessionId, draft: '' }));
         setSteerInputActive(false);
       } else {
+        traceDraftChange('steer-clear', draftKey, valueRef.current, '', { sessionId, mode: 'inline' });
         setValue('');
         dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
       }
@@ -2843,6 +2864,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           + `file=${pdfFollowUpBatches[0].fileName}.`,
         );
       }
+      traceDraftChange('queue-followup-clear', draftKey, valueRef.current, '', { sessionId, isStreaming });
       setValue('');
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
       dispatch(clearDraftAttachments(draftKey));
@@ -3113,6 +3135,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // （2026-10-13 用户报，重发一次仍复现）。会话被替换本身就是提交已被接受的信号。
     const sessionBeforeSubmit = store.getState().cowork.currentSession;
     const messagesLengthBeforeSubmit = sessionBeforeSubmit?.messages?.length ?? 0;
+    traceDraftChange('submit-optimistic-clear', draftKey, valueRef.current, '', { sessionId, isStreaming, pendingSteers: store.getState().cowork.pendingSteers?.[draftKey]?.length ?? 0 });
     setValue('');
     dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
 
@@ -3143,6 +3166,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         );
         return;
       }
+      traceDraftChange('submit-rejected-restore', draftKey, valueRef.current, optimisticPromptText, { sessionId, isStreaming });
       setValue(optimisticPromptText);
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: optimisticPromptText }));
       placeCaretAtEndAfterRestore();

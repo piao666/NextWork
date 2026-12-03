@@ -129,7 +129,12 @@ const LOG_TAG = '[KnowledgeAuditModel]';
 // ---------------------------------------------------------------------------
 
 /** 关系判定要点（单组与批量共用）。 */
-const JUDGE_CRITERIA = '判定要点：取值或极性冲突且范围与时间重叠判 contradicts；新文档是旧知识的版本演进判 supersedes；同一事实判 same_fact；佐证或补充判 supports/complements；仅主题相关判 related；范围、时间或证据不足判 uncertain。';
+const JUDGE_CRITERIA = [
+  '判定要点：取值或极性冲突且范围与时间重叠判 contradicts；新文档是旧知识的版本演进判 supersedes；同一事实判 same_fact；佐证或补充判 supports/complements；仅主题相关判 related；范围、时间或证据不足判 uncertain。',
+  '精度优先：只有同一主体、同一属性、同一适用范围与时间窗口内取值确实不兼容（数值、开关或明确枚举不同）才判 contradicts。',
+  '以下情况一律不得判 contradicts：措辞差异、OCR/错别字、配置路径/文件名/URL、版本号、发布日期/更新时间/文档日期等文档元信息、自由文本描述差异；这些应判 same_fact、complements、related 或 uncertain。',
+  '宁可漏报，也不要误报：拿不准时判 uncertain 并下调 confidence。',
+].join('\n');
 
 const MODEL_JUDGE_SYSTEM_PROMPT = [
   '你是企业知识库上传前的知识关系判定器。输入是两条来自不同文档的结构化事实，各含文件名、主语、谓词、取值、适用范围、生效时间与证据摘录。',

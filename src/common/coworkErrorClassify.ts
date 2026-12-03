@@ -154,6 +154,97 @@ export const CoworkErrorI18nKey = {
    */
   CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
   /**
+   * 普通**对话**的一轮被应用退出 / 重启打断，没有跑完、也没有任何结果
+   * （2026-12-01 测试现场，诊断包 4eab20b0「结合视频写朋友圈文案」，Win 测试机 1.2.1）。
+   *
+   * 与 CronRunInterruptedByRestart 是两回事：那条是**定时任务** run 的失败原文
+   * （引擎 `cron: job interrupted by gateway restart`）的归类；这条不是任何引擎
+   * 原文的归类 —— 它**只由主进程落库**（coworkStore.resetRunningSessions 的补标），
+   * 不进 ERROR_RULES。引擎对这个形态什么都不会说：应用退出把网关进程一起带走，
+   * 这一轮没有终态事件、没有 error、没有 final，对话里最后一条是 tool_use / thinking。
+   *
+   * 为什么必须补这条（现场链条）：模型 18:26:37 刚发出第一个工具调用，18:26:40 用户
+   * 退出应用。退出流程 stopSession 把会话状态从 running 改成 idle；重开后
+   * resetRunningSessions 只扫 `status='running'` 的会话 → 这一轮**永远扫不到**，
+   * 一条中断标记都没有。渲染层 turn 头的判据是「不在流式 且 耗时 > 0 → 已完成」，
+   * 于是界面写着「已完成 · 4m 27s」，而模型全程只被调了一次、一个字正文都没出。
+   * 用户原话「任务没产出就完成了？」。
+   *
+   * ⚠️ 不要并进 CronRunInterruptedByRestart：那条文案说的是「本次定时任务运行
+   * 失败」，普通对话轮顶着一顶定时任务的帽子是错话；两条 key 也分别喂给不同的
+   * 集合（那条在 TERMINAL_RUN_ERROR_KEYS，见 coworkActiveError）。
+   *
+   * ⚠️ 不要放进渲染侧 SYSTEM_LEVEL_ERROR_KEYS / CONVERSATION_ONLY_ERROR_KEYS /
+   * UNNAMED_CAUSE_ERROR_KEYS —— 进任何一个都会让错误条不弹、重试按钮没有
+   *（判据见 hasNamedCause 首行与 resolveActiveCoworkError）。这一轮**没有任何东西
+   * 会替用户补跑**（manuallyStoppedSessions 等全是进程内存，重启即空），重试是
+   * 唯一出路，warning 必须弹。
+   *
+   * 不进 ERROR_RULES 的后果已评估：hasNamedCause 首行按落库的 errorKey 判定
+   *（文案会漂移、key 不会），不需要原文规则。
+   */
+  TurnInterruptedByAppRestart: 'coworkErrorTurnInterruptedByAppRestart',
+  /**
+   * 普通对话轮跑满了客户端的硬上限（`agentTimeoutSeconds`，默认 3600s）被停掉
+   * （2026-12-03 测试反馈，诊断包「docx 简述周五北京天气-超时无模型名」，Win 测试机
+   * 1.2.1）。用户原话三连：「报错不是应该走 warning 组件么」「报错信息过长是啥玩野」
+   * 「人家用户以为内容超长实际上一个也没输出」。
+   *
+   * 现场成因：模型一次请求发出后上游一直不回，而这条请求两段都没有超时保护
+   * （引擎侧 timeoutMs 只在配置了代理策略时经 dispatcher 生效，现场 proxy=none；
+   * 本机 token 代理转发上游的 fetch 没设超时），于是挂满 1 小时被硬上限掐掉。
+   * **模型此前正常工作了 3 步（读 docx 技能、读教程、找天气技能），一步产出都没有。**
+   *
+   * 为什么必须新立一条、不能沿用旧做法：此前主进程把它落成一条
+   * `type: 'assistant' + metadata.isTimeout` 的**普通助手消息**再广播 complete ——
+   * 渲染侧没有任何地方认 isTimeout，于是它成了正文里一段文字，外面套着
+   * 「已完成 · 1h 0m」：既没有红卡，warning 也不弹，读起来还像「输出太长被截断」。
+   *
+   * ⚠️ 不要并进 ModelResponseTimeout：那条是单次模型请求超时、语义是「点重试重新
+   * 请求」；这条是整轮被硬上限停掉、可能已经跑了几分钟、应当「继续对话从中断处
+   * 接着做」，两边的后续动作不同。
+   *
+   * ⚠️ 不要放进渲染侧 SYSTEM_LEVEL_ERROR_KEYS / CONVERSATION_ONLY_ERROR_KEYS /
+   * UNNAMED_CAUSE_ERROR_KEYS —— 进任何一个 warning 都不弹（判据见 hasNamedCause
+   * 首行与 resolveActiveCoworkError）。这一轮没有任何东西会替用户补跑，与
+   * TurnInterruptedByAppRestart 同一口径：最新 → 上抬 warning，历史 → 消息流卡片。
+   */
+  TurnTimedOut: 'coworkErrorTurnTimedOut',
+  /**
+   * 定时任务这一轮**还没开始跑就被引擎的启动看门狗掐掉**（isolated agent 的准备
+   * 阶段超时）。引擎原文是固定前缀，后面可带阶段名（与引擎
+   * openclaw/src/cron/execution-error-constants.ts 的三个常量一字不差，改任何一侧
+   * 都要同步另一侧）：
+   *   - `cron: isolated agent setup timed out before runner start`
+   *   - `cron: isolated agent run stalled before execution start`
+   *   - `cron: isolated agent setup timed out before runner start (last phase: …)`
+   *
+   * 为什么必须单独立一条（2026-12-01 测试反馈，诊断包 钉钉私聊 e9832650，Win 测试机
+   * 1.2.1）：这句话此前在 ERROR_RULES 里一条都不认 → `classifyErrorKey === null` →
+   * surfaceCronRunFailureMessage 的兜底分叉把它改写成 Unknown「任务执行出错。可以点
+   * 「重试」…」；渲染侧 hasNamedCause 首行读到 `errorKey=Unknown`（兜底档，不算
+   * 「有原因」），消息里又没有 errorDetail（引擎原文只留在主进程日志）→ 整组判成
+   * 「引擎说不出原因」→ **warning 不弹**；activeError 为空连带 suppressFailureActivity
+   * 为假 → turn 底部那行「任务执行失败」照渲染。用户原话「为啥没有走 warning 报错，
+   * 一下冒出来两个报错」——「不弹」与「两条」是同一个原因的两面。
+   *
+   * 成因与模型 / 额度 / 网络都无关：现场是应用冷启动（网关 160 秒才 ready，其中
+   * legacy-state-migrations 单项 39.6 秒），ready 后 2 分钟用户手点「运行」，引擎正
+   * 忙于启动尾段（`slow SQLite transaction hold` / `slow agent database open` /
+   * `liveness heartbeat delayed overdue=23987ms`），isolated agent 60 秒没建起来。
+   * **模型从未被调用**，稍后重跑即可。
+   *
+   * ⚠️ 不要图省事归到 EngineNotReady / ServiceRestart：那两个 key 在渲染侧的
+   * SYSTEM_LEVEL_ERROR_KEYS 里 —— 归过去 warning 照样不弹，等于白修。这条是**已经把
+   * 用户这一轮判死的终局**（run 结算为 error、CronJobService 无人接手自动重试），
+   * 与 CronRunInterruptedByRestart / RuntimeReloaded 移出系统级集合同一口径：最新 →
+   * 上抬 warning，历史 → 消息流卡片。
+   *
+   * 也不要并进 isSelfHealingCronRunError（挂起不落库）：引擎对这个形态的处理是
+   * 「back off job without gateway restart」，没有任何东西会替用户立刻补跑这一轮。
+   */
+  CronSetupTimeout: 'coworkErrorCronSetupTimeout',
+  /**
    * 操作者在界面上把定时任务**停用**了，正在跑的那一轮因此在半途被引擎中止
    * （引擎原文 `Cron job disabled by operator.`）。
    *
@@ -1198,6 +1289,18 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /job interrupted by gateway restart|interrupted by (?:a )?gateway restart/i,
     CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  ],
+  // 定时任务这一轮在 isolated agent 的**准备阶段**被引擎启动看门狗掐掉（见
+  // CoworkErrorI18nKey.CronSetupTimeout）。两条前缀都收，与引擎常量
+  // （openclaw/src/cron/execution-error-constants.ts）逐字对齐；带不带
+  // `(last phase: …)` 后缀都命中 —— 前缀匹配不锚定结尾。
+  // 2026-12-01 测试现场（诊断包 e9832650）：这句话一条规则都不认，落进兜底被改写成
+  // Unknown，warning 不弹 + turn 底部「任务执行失败」行照渲染，用户原话「一下冒出来
+  // 两个报错」。只认这两个完整词组：`timed out` / `stalled` 单独出现时属于别的
+  // 判据（下面各条超时 / 运行时规则），不能被这里抢走。
+  [
+    /cron:\s*isolated agent (?:setup timed out before runner start|run stalled before execution start)/i,
+    CoworkErrorI18nKey.CronSetupTimeout,
   ],
   // 定时任务在**投递阶段**解析目标渠道失败（见
   // CoworkErrorI18nKey.CronDeliveryTargetUnavailable）。引擎原文固定形如

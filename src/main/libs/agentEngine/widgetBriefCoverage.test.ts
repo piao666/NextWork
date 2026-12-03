@@ -15,6 +15,7 @@ import {
   PAYMENT_REDRAW_BRIEF,
   PAYMENT_REDRAW_SVG,
 } from './widgetBriefCoverage.test.helpers';
+import { PHONE_FLOW_REDRAW_BRIEF, PHONE_FLOW_WIRES_ONLY_SVG } from './widgetPhoneFlow.test.helpers';
 
 const NEW_KINDS = new Set(['node-missing', 'brief-edge-missing', 'node-empty']);
 const newIssues = (svg: string, brief: string, title?: string) =>
@@ -168,5 +169,23 @@ describe('说明书 ↔ 成图核对（2026-11-26 会话 5c1b705d）', () => {
       hasCurvedWires: false,
     });
     expect(issues).toEqual([expect.objectContaining({ kind: 'node-missing', severe: false })]);
+  });
+
+  // 2026-12-02 诊断包 832d2314：重画版只剩连线、一个字都没有，原先整图报 0 个问题。
+  test('图上一个字都没有（只剩连线）：报 severe 的节点全部漏画', () => {
+    const issues = newIssues(PHONE_FLOW_WIRES_ONLY_SVG, PHONE_FLOW_REDRAW_BRIEF, '手机选购筛选主链路');
+    expect(issues).toEqual([expect.objectContaining({ kind: 'node-missing', severe: true })]);
+    expect(issues[0].description).toContain('图上没有任何文字');
+    expect(issues[0].description).toContain('「设定预算区间」');
+  });
+
+  test('图上没有文字、但说明书读不出 3 个以上节点：不报', () => {
+    expect(findBriefCoverageIssues({
+      brief: '图型：流程图\n- 提交 → 审核',
+      texts: [],
+      nodes: [],
+      wires: [],
+      hasCurvedWires: false,
+    })).toEqual([]);
   });
 });

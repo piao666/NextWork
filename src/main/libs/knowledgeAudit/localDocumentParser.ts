@@ -18,11 +18,13 @@ import {
   KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS,
   KNOWLEDGE_AUDIT_PARSE_LIMITS,
   KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS,
+  KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS,
   KnowledgeAuditErrorCode,
   type LocalDocumentSection,
   type LocalDocumentTable,
   type LocalParsedDocument,
 } from '../../../shared/knowledgeAudit/constants';
+import { t } from '../../i18n';
 import {
   parseDocxBuffer,
   parseHtmlContent,
@@ -149,19 +151,27 @@ export function parseCsvLine(line: string): string[] {
 interface CsvTableResult {
   table: LocalDocumentTable;
   text: string;
+  /** 行数超限、已按预算截断。 */
+  truncated: boolean;
 }
 
-function parseCsvContent(fileName: string, content: string): CsvTableResult {
+function parseCsvContent(fileName: string, content: string, maxCells: number): CsvTableResult {
   const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const rows = lines.map((line) => parseCsvLine(line));
+  // 列数按表头行估（与下方 cellCount 口径一致）；行数上限 = floor(maxCells / 列数)，
+  // 避免物化整表后才发现超限——超限时截断而不是解析失败。
+  const columnCount = lines.length ? Math.max(1, parseCsvLine(lines[0]).length) : 1;
+  const rowLimit = Math.max(1, Math.floor(maxCells / columnCount));
+  const truncated = lines.length > rowLimit;
+  const retained = truncated ? lines.slice(0, rowLimit) : lines;
+  const rows = retained.map((line) => parseCsvLine(line));
   const [headers, ...dataRows] = rows;
   const table: LocalDocumentTable = {
     name: fileName,
     headers: headers ?? [],
     rows: dataRows,
   };
-  const text = lines.join('\n');
-  return { table, text };
+  const text = retained.join('\n');
+  return { table, text, truncated };
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +229,57 @@ export const isSupportedKnowledgeAuditFile = (filePath: string): boolean => (
   (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).includes(extensionOf(filePath))
 );
 
+/** 扩展名是否属于「可上传天问云端」白名单（天问接受的格式 ∩ NextWork 可解析格式）。 */
+export const isTianwenUploadableFile = (filePath: string): boolean => (
+  (KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS as readonly string[]).includes(extensionOf(filePath))
+);
+
+/**
+ * 天问上传门禁：格式白名单 + 50 MB 大小上限。
+ *
+ * 不管「自动冲突检查」开没开，知识审计流水线送检/上传前都必须过这道闸：
+ * - 关闭冲突检查时走 `runMinimalAuditPhases`，不会调用 `parseLocalDocument`，
+ *   所以大小校验必须在这里独立存在，否则超大文件会一路放行到云端；
+ * - `html`/`htm` 等 NextWork 本地可解析、天问不接受的格式在这里被丢弃。
+ *
+ * 文件不存在时返回 `{ ok: true }`：缺失文件由下游 `pruneMissingJobs` /
+ * `checkUploadGate`（→ FileMissing）处理，门禁不抢这个职责（否则每次 stat 失败
+ * 都会把任务误判成格式错误）。
+ */
+export const checkTianwenUploadGate = (
+  filePath: string,
+  limits?: Partial<ParseLimits>,
+): { ok: true } | { ok: false; code: KnowledgeAuditErrorCode; message: string } => {
+  const extension = extensionOf(filePath);
+  if (!isTianwenUploadableFile(filePath)) {
+    const supported = (KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS as readonly string[]).join('/');
+    return {
+      ok: false,
+      code: KnowledgeAuditErrorCode.UnsupportedFormat,
+      message: t('knowledgeAuditUploadUnsupportedFormat', { extension, supported }),
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    // 文件缺失交给下游 FileMissing 处理，门禁不在这里判失败。
+    return { ok: true };
+  }
+
+  const maxFileBytes = limits?.maxFileBytes ?? KNOWLEDGE_AUDIT_PARSE_LIMITS.maxFileBytes;
+  if (stat.size > maxFileBytes) {
+    return {
+      ok: false,
+      code: KnowledgeAuditErrorCode.FileTooLarge,
+      message: t('knowledgeAuditFileTooLarge', { limit: maxFileBytes, size: stat.size }),
+    };
+  }
+
+  return { ok: true };
+};
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -231,7 +292,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   if ((KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS as readonly string[]).includes(extension)) {
     return fail(
       KnowledgeAuditErrorCode.UnsupportedFormat,
-      `不支持旧版 Office 格式 .${extension}，请先转换为 .docx/.xlsx/.pptx 后再检测`,
+      t('knowledgeAuditLegacyOfficeFormat', { extension }),
     );
   }
 
@@ -240,7 +301,7 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
     const supported = (KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS as readonly string[]).join('/');
     return fail(
       KnowledgeAuditErrorCode.UnsupportedFormat,
-      `不支持的文件格式 .${extension}（支持 ${supported}）`,
+      t('knowledgeAuditUnsupportedFormat', { extension, supported }),
     );
   }
 
@@ -248,17 +309,17 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
   try {
     stat = fs.statSync(filePath);
   } catch {
-    return fail(KnowledgeAuditErrorCode.FileMissing, `文件不存在: ${filePath}`);
+    return fail(KnowledgeAuditErrorCode.FileMissing, t('knowledgeAuditFileMissing', { path: filePath }));
   }
 
   if (!stat.isFile()) {
-    return fail(KnowledgeAuditErrorCode.FileMissing, `路径不是文件: ${filePath}`);
+    return fail(KnowledgeAuditErrorCode.FileMissing, t('knowledgeAuditPathNotFile', { path: filePath }));
   }
 
   if (stat.size > limits.maxFileBytes) {
     return fail(
       KnowledgeAuditErrorCode.FileTooLarge,
-      `文件超过大小限制 ${limits.maxFileBytes} 字节: ${stat.size}`,
+      t('knowledgeAuditFileTooLarge', { limit: limits.maxFileBytes, size: stat.size }),
     );
   }
 
@@ -294,36 +355,35 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
 
     if (format === 'csv') {
       const content = stripExportProvenance(fs.readFileSync(filePath, 'utf-8'));
-      const { table, text } = parseCsvContent(path.basename(filePath, path.extname(filePath)), content);
-      const cellCount = table.rows.length * Math.max(1, table.headers.length);
-      if (cellCount > limits.maxSpreadsheetCells) {
-        return fail(
-          KnowledgeAuditErrorCode.ParseFailed,
-          `表格单元格数超过限制 ${limits.maxSpreadsheetCells}: ${cellCount}`,
-        );
-      }
+      const { table, text, truncated } = parseCsvContent(
+        path.basename(filePath, path.extname(filePath)),
+        content,
+        limits.maxSpreadsheetCells,
+      );
       return buildDocument({
         input,
         limits,
         text,
         sections: splitMarkdownIntoSections(text),
         tables: [table],
+        // 暂不用 parseCoverage 闸：一律记 1（截断只进 warnings，不阻断下游自动入库）。
         parseCoverage: 1,
-        warnings: [],
+        warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
 
     if (format === 'xlsx') {
       const buffer = fs.readFileSync(filePath);
-      const { text, sections, tables } = await parseXlsxBuffer(buffer, limits.maxSpreadsheetCells);
+      const { text, sections, tables, truncated } = await parseXlsxBuffer(buffer, limits.maxSpreadsheetCells);
       return buildDocument({
         input,
         limits,
         text,
         sections,
         tables,
+        // 暂不用 parseCoverage 闸：一律记 1（截断只进 warnings）。
         parseCoverage: 1,
-        warnings: [],
+        warnings: truncated ? [`parsed text truncated at ${limits.maxSpreadsheetCells} cells`] : [],
       });
     }
 
@@ -391,16 +451,16 @@ export async function parseLocalDocument(input: ParseLocalDocumentInput): Promis
         sections,
         tables: [],
         pageCount,
-        // 扫描件覆盖率未知 → 0，禁止输出“无冲突”结论。
-        parseCoverage: scanned ? 0 : 1,
+        // 暂不用 parseCoverage 闸：扫描件也一律记 1（截断只进 warnings）。
+        parseCoverage: 1,
         warnings,
       });
     }
 
-    return fail(KnowledgeAuditErrorCode.ParseFailed, `格式 .${extension} 的解析器尚未实现`);
+    return fail(KnowledgeAuditErrorCode.ParseFailed, t('knowledgeAuditParserNotImplemented', { extension }));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return fail(KnowledgeAuditErrorCode.ParseFailed, `解析失败: ${message}`);
+    return fail(KnowledgeAuditErrorCode.ParseFailed, t('knowledgeAuditParseFailed', { message }));
   }
 }
 

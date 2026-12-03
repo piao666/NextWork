@@ -7,6 +7,7 @@ import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetData
 import { findLaneAssignmentIssues, type LaneAssignmentIssue } from './widgetLaneAssignment';
 import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
+import { findTextCoverupIssues, type TextCoverupIssue } from './widgetTextCoverup';
 
 /**
  * Canvas Widget 几何校验（2026-11-16 新增）。
@@ -51,6 +52,8 @@ interface SvgTextElement {
   anchor: 'start' | 'middle' | 'end';
   /** 估算 bbox：x, y, width, height（y 是基线，bbox 上移 fontSize*0.8）。 */
   bbox: { x: number; y: number; w: number; h: number };
+  /** 在 SVG 源码里的位置：书写顺序即绘制顺序，后写的盖在上面（见 widgetTextCoverup）。 */
+  offset: number;
 }
 
 interface SvgRectElement {
@@ -103,7 +106,8 @@ export interface CanvasGeometryIssue {
     | AxisScaleIssue['kind']
     | DataMarkBoundsIssue['kind']
     | BriefCoverageIssue['kind']
-    | LaneAssignmentIssue['kind'];
+    | LaneAssignmentIssue['kind']
+    | TextCoverupIssue['kind'];
   description: string;
   /**
    * 给写说明书的对话模型看的说法（不带坐标，点名节点文字）；formatGeometryIssuesForBrief 优先用它。
@@ -308,6 +312,7 @@ export const parseTextElements = (svg: string): SvgTextElement[] => {
         fontSize,
         anchor,
         bbox: { x: x - bboxH / 2, y: y - width / 2, w: bboxH, h: width },
+        offset,
       });
       continue;
     }
@@ -321,6 +326,7 @@ export const parseTextElements = (svg: string): SvgTextElement[] => {
       fontSize,
       anchor,
       bbox: { x: bboxX, y: bboxY, w: width, h: bboxH },
+      offset,
     });
   }
   return texts;
@@ -2315,6 +2321,8 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const dataLabels = analyzeDataPointLabels(svg, texts);
   const isDataChart = /<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg);
   issues.push(...findTextTextOverlaps(texts, dataLabels.hints, isDataChart));
+  // 先写的文字被后画的实心色块盖住、且没有重写（见 widgetTextCoverup）。
+  issues.push(...findTextCoverupIssues(svg, texts));
   issues.push(...dataLabels.issues);
   issues.push(...findDataLineThroughText(svg, texts));
   issues.push(...findConnectorEndpointIssues(svg));
@@ -2423,6 +2431,7 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'data-outside-plot': '数据点 / 柱子跑出绘图区',
   'data-mark-outside-plot': '数据点 / 折线跑出绘图区、末端被裁掉（y 轴刻度没画够）',
   'data-annotation-missing': '数据点 / 柱没写 data-x / data-y 标注',
+  'text-covered-by-later-shape': '后画的强调色块盖住了原来的文字',
   'node-empty': '有节点框里没有文字（空框）',
   'node-missing': '说明书里的节点没有画出来',
   'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',

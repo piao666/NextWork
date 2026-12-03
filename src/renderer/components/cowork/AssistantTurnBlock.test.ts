@@ -10,7 +10,7 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
-import type { ConversationTurn } from './messageDisplayUtils';
+import type { AssistantTurnItem, ConversationTurn } from './messageDisplayUtils';
 
 // renderToStaticMarkup 没有 redux Provider；单条目活动组直渲染步骤行后，
 // ToolCallGroup 的 useSelector 会被真正执行到（旧代码组折叠时行不渲染，
@@ -912,6 +912,49 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
   expect(html).toContain('任务执行失败');
 });
 
+// 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎被杀
+// 重启，在飞轮落 `OpenClaw gateway client disconnected (tolerant window expired)`
+// （GatewayDisconnected）。界面上两处报错并排、说法还互相冲突：消息流红卡「AI
+// 引擎连接中断，请重试…」+ turn 底部红叉「任务执行失败」。根因在
+// resolveActiveCoworkError（GatewayDisconnected 误归系统级 → warning 不弹 →
+// 两个收起来路都不成立），那边已修；这里对拍钉住**最终效果**：warning 接管后
+// 红卡与失败行必须一起消失，而不是只收掉其中一个。
+const gatewayDisconnectedCopy = i18nService.t('coworkErrorGatewayDisconnected');
+const gatewayDisconnectedMessage: CoworkMessage = {
+  id: 'gw-disconnected',
+  type: 'system',
+  // 现场落库形态：content 是引擎原文，译文由渲染层按 errorKey 给出。
+  content: 'OpenClaw gateway client disconnected (tolerant window expired)',
+  timestamp: 2000,
+  metadata: { error: 'OpenClaw gateway client disconnected (tolerant window expired)' },
+};
+const renderGatewayDisconnectedTurn = (takenOver: boolean) => renderToStaticMarkup(
+  React.createElement(AssistantTurnBlock, {
+    turn: {
+      id: 'turn-gw-disconnected',
+      userMessage: { id: 'user-1', type: 'user', content: '生成一个 xlsx 记录本周开支', timestamp: 1000 },
+      assistantItems: [{ type: 'system' as const, message: gatewayDisconnectedMessage }],
+    },
+    activityTimeline: cronDroppedEntries,
+    // CoworkSessionDetail 的接线：两个属性都由 activeError 是否存在决定。
+    suppressFailureActivity: takenOver,
+    suppressedMessageIds: takenOver ? new Set([gatewayDisconnectedMessage.id]) : undefined,
+  }),
+);
+
+test('GatewayDisconnected: warning 未接管时红卡与「任务执行失败」行并排（修复前的现场形态）', () => {
+  const html = renderGatewayDisconnectedTurn(false);
+  expect(html).toContain(gatewayDisconnectedCopy);
+  expect(html).toContain('任务执行失败');
+});
+
+test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行一起收掉', () => {
+  const html = renderGatewayDisconnectedTurn(true);
+  expect(html).not.toContain(gatewayDisconnectedCopy);
+  expect(html).not.toContain(gatewayDisconnectedMessage.content);
+  expect(html).not.toContain('任务执行失败');
+});
+
 // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
 // 「这个任务已连续失败 3 次，接下来会自动换其他模型运行…」文案由主进程落库
 //（content / metadata.error 同句），渲染侧按 errorKey 整卡隐藏 —— 它的展示位在
@@ -981,6 +1024,23 @@ test('六连败自动关闭的结论播报在对话流整卡不渲染，真实�
   expect(html).toContain(FAILURE_COPY);
 });
 
+// 2026-11-30 用户要求去掉图上方「这张图的排版可能还有问题…可以让我重新画一版」：
+// 主进程不再落库，旧会话里已落库的那条也不渲染。
+test('图排版提示（CanvasGeometryUnresolvedNotice）存量消息不渲染', () => {
+  const NOTICE_COPY = i18nService.t('coworkErrorCanvasGeometryUnresolvedNotice');
+  const html = renderWithEntry([
+    {
+      id: 'canvas-geometry-notice',
+      type: 'system',
+      content: NOTICE_COPY,
+      timestamp: 2000,
+      metadata: { errorKey: CoworkErrorI18nKey.CanvasGeometryUnresolvedNotice },
+    },
+  ]);
+
+  expect(html).not.toContain(NOTICE_COPY);
+});
+
 // ---------------------------------------------------------------------------
 // 2026-11-12 测试反馈「历史详情显示余额不足，点击进入里面显示已完成」：失败轮同样
 // 是「跑完了」，旧的完成态文案照写「已完成 · Xs」，和同屏的余额不足红卡打架。
@@ -1017,6 +1077,86 @@ test('a turn settled by a real failure reports 执行失败, not 已完成, in i
   expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '1m 3s'));
   // 真因照常展示，与 turn 头说的是同一件事。
   expect(html).toContain(balanceCopy);
+});
+
+// 2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」：三条消息取自诊断包
+// messages.jsonl 的原值（时间戳、metadata 一字未改）。模型刚发出第一个工具调用，
+// 用户就退出了应用 —— 耗时 = user 消息 → 最后一条消息 = 4m 27s，与现场截图一致。
+describe('对话轮被应用退出打断的 turn 头（4eab20b0）', () => {
+  const renderHeader = (extraItem?: AssistantTurnItem) => {
+    const turn: ConversationTurn = {
+      id: 'turn-4eab20b0',
+      userMessage: {
+        id: 'ab517378',
+        type: 'user',
+        content: '结合视频，写个适合发朋友圈的文案\n\n输入文件: E:\\TWT\\zhuomianxiazai\\待删\\puppy_4s.mp4',
+        timestamp: 1796120530637,
+      },
+      assistantItems: [
+        {
+          type: 'assistant',
+          message: {
+            id: 'ba59db6c',
+            type: 'assistant',
+            content: '用户要结合视频写朋友圈文案。需要先看视频内容。',
+            timestamp: 1796120797478,
+            metadata: { isThinking: true, isStreaming: false, isFinal: true },
+          },
+        },
+        {
+          type: 'tool_group',
+          // 没有结果 —— 工具调用刚发出，应用就退出了。
+          group: {
+            type: 'tool_group',
+            toolUse: {
+              id: '7e63ef72',
+              type: 'tool_use',
+              content: 'Using tool: exec',
+              timestamp: 1796120797681,
+              metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_8bce' },
+            },
+            toolResult: null,
+          },
+        },
+        ...(extraItem ? [extraItem] : []),
+      ],
+    };
+    return renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+      turn,
+      headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+    }));
+  };
+
+  test('修复前的库形态（没有任何报错）：确实渲染成「已完成 · 4m 27s」', () => {
+    // 钉住 bug 现场：模型全程只调了一次、一个字正文都没出，turn 头却说已完成。
+    const html = renderHeader();
+    expect(html).toContain(i18nService.t('coworkTurnCompletedFor').replace('{duration}', '4m 27s'));
+  });
+
+  test('启动对账补标之后：turn 头改写成「执行失败 · 4m 27s」，耗时如实保留', () => {
+    const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+    const html = renderHeader({
+      type: 'system',
+      message: {
+        id: 'interrupted-notice',
+        type: 'system',
+        content: interruptedCopy,
+        // 补标的时间戳回填为被打断那一刻（主进程 markInterruptedTurns），所以耗时
+        // 仍是 4m 27s —— 不把停机时间算进去。
+        timestamp: 1796120797681,
+        metadata: {
+          kind: 'interrupted_turn',
+          isError: true,
+          error: interruptedCopy,
+          errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+        },
+      },
+    });
+    expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '4m 27s'));
+    expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor'));
+    // 不再说「任务执行失败」那种无出处的兜底话，原因与出路都在卡上。
+    expect(html).toContain(interruptedCopy);
+  });
 });
 
 test('a failure superseded by a later success in the same turn keeps the completed header', () => {
@@ -1135,6 +1275,60 @@ test('the engine fallback assistant row still renders when no settled error card
 
   // 兜底条是这一轮唯一的错误信息，照旧归一成 noVisibleReply 文案。
   expect(html).toContain(i18nService.t('coworkErrorModelNoVisibleReply'));
+});
+
+// 2026-11-27 诊断包 a65cb2a6（「执行过程中偶现已处理 0s，一会又正常显示秒数」）。
+// 会话超过首屏窗口后切走再切回：首屏只带最近 30 条、不含这一轮的 user 消息，
+// buildConversationTurns 把它们归成 userMessage=null 的 orphan turn；父会话
+// sessions_yield 后靠在跑的子任务撑住 isSessionBusy，流式分支把「起点不在窗口里」
+// 当成「刚发出」写出「已处理 0s」，补齐后才跳回真实秒数。orphan 流式轮不写假 0。
+test('a streaming orphan turn whose user message is outside the loaded window shows no 已处理 0s', () => {
+  const turn: ConversationTurn = {
+    id: 'orphan-cf80b438-00e2-4317-a26c-d3bf52ea6577',
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: '94a43b3b-706b-4d2c-9b9e-2be3e4d0a111',
+        type: 'assistant',
+        content: '复算底稿已通过回读检查。',
+        timestamp: 1_795_763_817_615,
+        metadata: { isFinal: true },
+      },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  // 假 0 不出现；头部行本身还在（头像 + 名字照常，耗时那一格留空）。
+  expect(html).not.toContain('已处理');
+  expect(html).not.toContain('0s');
+  expect(html).toContain('left-zhuoxiaoxing.png');
+  expect(html).toMatch(/text-secondary"><button[^>]*><span class="truncate"><\/span><\/button>/);
+});
+
+// 对照组：起点 user 消息**在**窗口里的流式轮 —— 引擎还没回第一句（assistantItems
+// 为空，终点取当前时刻）仍写出「已处理 …s」，这是原意，不能被 orphan 闸误伤。
+// renderToStaticMarkup 不跑 effect，终点 = 组件挂载那刻的 Date.now()，秒数取决于
+// 真实时钟，所以只断言「已处理 + 数字s」这个形态，不断言具体数值。
+test('a streaming turn with a loaded user message still shows the running elapsed time', () => {
+  const turn: ConversationTurn = {
+    id: 'user-msg-in-window',
+    userMessage: { id: 'b611a6ce', type: 'user', content: '跑一轮', timestamp: 1 },
+    assistantItems: [],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+    headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+  }));
+
+  expect(html).toMatch(/已处理 \d+(h \d+m|m \d+s|s)/);
 });
 
 // ── Canvas 卡片 title 去重（2026-11-17 会话 9d8bbe22 泳道图现场）──────────────

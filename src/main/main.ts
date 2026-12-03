@@ -313,7 +313,6 @@ import {
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
-  classifyDirectComplexityOutcome,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -361,9 +360,9 @@ import { reconcileInterruptedStreamingMessages } from './libs/agentEngine/interr
 import {
   classifyDirectByLayaChain,
   isL2ShadowRaceEnabled,
-  readL2LayaFallbackModel,
   readL2LayaTimeoutMs,
   resolveL2ChainMode,
+  runL2FallbackChain,
   settleShadowRaceTrace,
 } from './libs/agentEngine/layaTierChain';
 import { readInterruptedCronJobsFromEngineState } from './libs/agentEngine/openclawInterruptedCronPreload';
@@ -524,6 +523,8 @@ import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditM
 import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
+import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
+import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -532,6 +533,7 @@ import {
   resolveLobsterBrowserMcpStdioLaunch,
 } from './libs/lobsterBrowserMcpServer';
 import { exportLogsZip } from './libs/logExport';
+import { buildWorkshopScanLogReport } from './libs/workshopScanLogExport';
 import {
   planMacIconCacheReset,
   scheduleMacIconCacheReset,
@@ -549,6 +551,7 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
@@ -580,6 +583,10 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import {
+  OpenClawConfigSyncDeferral,
+  shouldDeferConfigSyncForGatewayStartup,
+} from './libs/openclawConfigSyncDeferral';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -2974,6 +2981,9 @@ const bindOpenClawStatusForwarder = (): void => {
       console.log(`[CoworkStartTiming] engine running at app-uptime +${uptimeMs}ms (phase=${status.phase})`);
     }
     forwardOpenClawStatus(status);
+    // 引擎离开 starting 了（running，或启动失败退回 ready/error）⇒ 把启动窗口里
+    // 欠下的配置同步补上。内部自己判断是否还在启动中，无欠账时是空操作。
+    openClawConfigSyncDeferral.notifyEngineStateChanged();
   });
   openClawStatusForwarderBound = true;
   forwardOpenClawStatus(manager.getStatus());
@@ -3308,6 +3318,47 @@ const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: strin
   const explicitWorkingDirectory = options.cwd?.trim();
   if (explicitWorkingDirectory) return explicitWorkingDirectory;
   return resolveAgentDefaultWorkingDirectory(options.agentId);
+};
+
+/**
+ * 主 agent 新建对话的工作目录判定（2026-11-28 用户拍板，口径见 newSessionWorkingDirectory.ts）：
+ * 上次工作目录（最近有动静的主 agent 对话的 cwd）还在就用它，已被删除则直接落默认
+ * project 目录，不弹窗、不重建。
+ *
+ * 为什么要抢在 resolveSessionWorkingDirectory / resolveTaskWorkingDirectory 之前：
+ * 后两者遇到不存在的目录会 mkdirSync 递归建出来，刚被用户删掉的目录会被原样重建，
+ * 永远落不到默认 project 目录。
+ *
+ * 只管主 agent。数字员工、显式传了目录（首页手选）一律返回 null，调用方照旧走原解析。
+ *
+ * ⚠️ 必须在 createSession **之前**调用：新会话一落库，它自己就成了 updated_at 最新的
+ * 主 agent 对话，「上次工作目录」会被它自己顶掉。
+ */
+const resolveNewMainAgentSessionWorkingDirectory = (options: { cwd?: string; agentId?: string }): {
+  workingDirectory: string;
+  fellBackToDefaultProject: boolean;
+} | null => {
+  const resolved = resolveNewSessionWorkingDirectory({
+    cwd: options.cwd,
+    agentId: options.agentId,
+    lastWorkingDirectory: getCoworkStore().getMainAgentLastWorkingDirectory(),
+    fallbackWorkingDirectory: getCoworkStore().getConfig().workingDirectory.trim(),
+    defaultProjectDirectory: resolveDefaultProjectDirectory(),
+    isExistingDirectory: (dir) => {
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    },
+  });
+  if (!resolved) return null;
+  if (resolved.fellBackToDefaultProject) {
+    console.warn(
+      `[Cowork] last working directory is missing; new main agent sessions use the default project directory instead: ${resolved.workingDirectory}`,
+    );
+  }
+  return { workingDirectory: resolved.workingDirectory, fellBackToDefaultProject: resolved.fellBackToDefaultProject };
 };
 
 /**
@@ -3820,6 +3871,15 @@ type SyncOpenClawConfigResult = {
   changed: boolean;
   status?: OpenClawEngineStatus;
   error?: string;
+  /**
+   * 这次调用**没有写盘**：引擎正在启动，同步被延后，等引擎离开 starting 后重放
+   * （2026-12-01，见 `openClawConfigSyncDeferral.ts`）。
+   *
+   * `success` 仍为 true（没出错），但**盘上配置此刻还不是最新的**。调用方如果在
+   * success 之后要推进「已同步」之类的本地锚点（指纹、lastSynced…），必须先看这个
+   * 字段——锚点提前推进会让那次变更在重放前被当成「已同步」而永久跳过。
+   */
+  deferred?: boolean;
 };
 
 type GatewayConfigApplyState = {
@@ -3828,6 +3888,34 @@ type GatewayConfigApplyState = {
   restartRequired: boolean;
   promise: Promise<void>;
 };
+
+/**
+ * 引擎启动窗口内的配置同步欠账（2026-12-01）。为什么需要它、判据为什么是
+ * 「离开 starting」，见 `openclawConfigSyncDeferral.ts` 文件头——那里有现场的
+ * 完整时间线（引擎两次启动到一半被主进程的写盘作废）。
+ *
+ * ⚠️ 重放走**外层** `syncOpenClawConfig`，不走 `_syncOpenClawConfigImpl`：欠账要重新
+ * 过一遍串行队列与屏障，与任何一次正常调用同等对待。
+ *
+ * ⚠️ `onError` **只记日志，不改引擎状态**。别在这里调 `setExternalError`：它会把 phase
+ * 直接置成 error，而重放时引擎多半已经 running —— 一条重放失败（比如 config.set
+ * 超时）就会让一个健康的引擎在界面上报故障。真正写盘失败的错误状态由
+ * `_syncOpenClawConfigImpl` 自己负责（它拿到的是同步当时的真实上下文）。
+ * 失败怎么到这里来的：`syncOpenClawConfig` 自己不抛（返回 success:false），
+ * 所以下面的 `sync` 把 success:false 显式转成异常，让失败至少留一条带 reason 的日志。
+ */
+const openClawConfigSyncDeferral = new OpenClawConfigSyncDeferral<SyncOpenClawConfigOptions>({
+  isBlocked: () => shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase),
+  sync: async (options, reason) => {
+    // syncOpenClawConfig 失败时返回 success:false 而不抛，这里显式转成异常，
+    // 让重放失败至少留一条带 reason 的日志（否则被静默吞掉、事后无从查起）。
+    const result = await syncOpenClawConfig({ ...options, reason });
+    if (!result.success) throw new Error(result.error || 'deferred config sync failed');
+  },
+  onError: (error, reason) => {
+    console.error(`[OpenClawConfigDeferral] deferred config sync failed (reason=${reason}):`, error);
+  },
+});
 
 let openClawConfigApplyQueue: Promise<void> = Promise.resolve();
 let openClawConfigApplyState: GatewayConfigApplyState | null = null;
@@ -4156,7 +4244,75 @@ const retryFallbackConfigDeliveryOverRpc = async (reason: string): Promise<boole
     || delivery.mode === OpenClawConfigDeliveryMode.Applied;
 };
 
-const executeDeferredGatewayRestart = async (reason: string) => {
+/**
+ * 硬上限路径专用的「执行前重判」，只有 maybeExecuteOrDeferHardCap 判「杀」后
+ * 的那次执行会调用（executeDeferredGatewayRestart 的 fromHardCap）。空闲轮询
+ * 路径不走这里：没有在飞轮，无可保护，照旧立即重启。
+ *
+ * 判定与真正 SIGTERM 之间有天然空窗——config-delivery 回退的 RPC 重试实测
+ * 22s。2026-11-30 现场（诊断包 f298f26e / af4572b2）：17:48:27 判「杀」，
+ * 17:48:48 网关恢复，两条轮 17:48:54/55 立刻续上，17:49:12 仍照 27 秒前的
+ * 判决杀掉。执行前再看一眼：此刻全部在飞轮健康就重新调度，而不是执行过期
+ * 的判决。
+ *
+ * 复用硬上限的顺延额度（DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS），续满即不再
+ * 顺延——有界，不会退化成「永远重启不了」。
+ *
+ * 返回 true = 已重新调度，调用方必须中止本次重启。
+ */
+const deferHardCapRestartIfStillHealthy = (reason: string): boolean => {
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  if (!snapshot || snapshot.activeTurns === 0) return false;
+  if (deferredHardCapHealthyDeferralRounds >= DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS) {
+    console.warn(
+      `${gwDiagTs()} executeDeferredGatewayRestart: healthy-turn deferral budget exhausted`
+      + ` (${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}), proceeding`
+      + ` (activeTurns=${snapshot.activeTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+    );
+    return false;
+  }
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
+  }
+  const defer = shouldDeferHardCapForHealthyTurns({
+    activeTurns: snapshot.activeTurns,
+    youngActiveTurns: snapshot.youngActiveTurns,
+    progressingActiveTurns: snapshot.progressingActiveTurns,
+    pendingTurnStartups: snapshot.pendingTurnStartups,
+    imActiveSessions: snapshot.im.activeSessions,
+    cronBusy,
+    gatewayTickAgeMs: snapshot.tickAgeMs,
+    gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
+  });
+  if (!defer) return false;
+
+  const nextRound = deferredHardCapHealthyDeferralRounds + 1;
+  console.log(
+    `${gwDiagTs()} executeDeferredGatewayRestart: verdict re-checked — all active turns healthy now,`
+    + ` deferring again (round ${nextRound}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS})`
+    + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+    + `, progressing=${snapshot.progressingActiveTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+  );
+  // 判决已过期：撤销它，回到完整的延迟重启调度（3s 空闲轮询 + 5 分钟硬上限）
+  // ——轮在顺延窗口内跑完时照常 3s 内重启，而不是干等到点。
+  // 顺序不能反：scheduleDeferredGatewayRestart 会把顺延轮数清零（新调度周期），
+  // 那会让下面的上限失效、退化成无限顺延。所以先调度，再把轮数落回去。
+  scheduleDeferredGatewayRestart(reason);
+  deferredHardCapHealthyDeferralRounds = nextRound;
+  return true;
+};
+
+/**
+ * reason 之后的 `options.fromHardCap` 区分调用来源（见函数注释）：只有硬上限
+ * 路径传 true 才做执行前重判；空闲轮询路径没有在飞轮，无可保护，照旧立即重启。
+ */
+const executeDeferredGatewayRestart = async (
+  reason: string,
+  options: { fromHardCap?: boolean } = {},
+) => {
   clearDeferredRestart();
   deferredRestartReason = null;
 
@@ -4168,6 +4324,9 @@ const executeDeferredGatewayRestart = async (reason: string) => {
     );
     return;
   }
+
+  // 硬上限路径：RPC 重试失败后、真正重启前重判（见函数注释）。
+  if (options.fromHardCap && deferHardCapRestartIfStillHealthy(reason)) return;
 
   console.log(
     `${gwDiagTs()} executeDeferredGatewayRestart: performing deferred restart (reason: ${reason})`,
@@ -4280,6 +4439,8 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       pendingTurnStartups: snapshot.pendingTurnStartups,
       imActiveSessions: snapshot.im.activeSessions,
       cronBusy,
+      gatewayTickAgeMs: snapshot.tickAgeMs,
+      gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
     })
   ) {
     deferredHardCapHealthyDeferralRounds += 1;
@@ -4287,7 +4448,7 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
       + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
       + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
-      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+      + `, pendingStartups=${snapshot.pendingTurnStartups}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
     );
     // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
     // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
@@ -4296,17 +4457,24 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
     }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
     return;
   }
+  // 判「杀」时把证据一并留下：下次误杀能直接对出当时的 tick 年龄 / 各计数，
+  // 不必再靠「没有 deferred 日志」反推（2026-11-30 取证时的缺口）。
+  const forcingEvidence = snapshot
+    ? ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+      + `, progressing=${snapshot.progressingActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}`
+      + `, im=${snapshot.im.activeSessions}, cronBusy=${cronBusy}, tickAgeMs=${snapshot.tickAgeMs})`
+    : ' (no workload snapshot)';
   if (deferredHardCapHealthyDeferralRounds > 0) {
     console.warn(
       `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
-      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   } else {
     console.warn(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   }
-  void executeDeferredGatewayRestart(reason);
+  void executeDeferredGatewayRestart(reason, { fromHardCap: true });
 };
 
 // F4(重启死循环修复)：restart 后等待 last-good 落盘的时间窗。OpenClaw 网关完整启动
@@ -4779,6 +4947,21 @@ const ensureMcpBridgeStarted = async (reason: string): Promise<void> => {
 const syncOpenClawConfig = async (
   options: SyncOpenClawConfigOptions = { reason: 'unknown' },
 ): Promise<SyncOpenClawConfigResult> => {
+  // 引擎正在启动时不写 openclaw.json（2026-12-01）：引擎启动途中发现配置变了会
+  // 直接退出重试，把这次启动作废。欠下的同步等引擎离开 starting 后重放。
+  // ⚠️ 必须排在下面 `++openClawConfigApplyGeneration` / `trackConfigSync` **之前**：
+  // 延后的调用不能占用串行队列与屏障，否则「有同步在飞」的状态会一直挂着，
+  // 所有会话发消息都要白等屏障超时（2026-10-09 那次「整个产品变只读」的形态）。
+  // 返回 success:true 对只判断「有没有出错」的调用方是安全的——真正依赖盘上内容的
+  // 逻辑都在 _syncOpenClawConfigImpl 内部，这里根本没进去。但盘上确实还没更新，
+  // 所以带 `deferred:true`：会推进本地锚点的调用方（IM 指纹）据此不推进。
+  if (shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase)) {
+    console.log(
+      `${gwDiagTs()} ──── syncOpenClawConfig DEFERRED reason=${options.reason} (gateway starting; will replay once it leaves the starting phase)`,
+    );
+    openClawConfigSyncDeferral.defer(options.reason, options);
+    return { success: true, changed: false, deferred: true };
+  }
   const generation = ++openClawConfigApplyGeneration;
   const startAfterPrevious = openClawConfigApplyQueue.catch(() => {});
   const restartRequired =
@@ -7191,6 +7374,24 @@ const markMediaTaskHandledByStatusPolling = (sessionId: string, taskId: string):
 const isMediaTaskHandledByStatusPolling = (sessionId: string, taskId: string): boolean =>
   mediaTasksHandledByStatusPolling.has(getMediaStatusPollKey(sessionId, taskId));
 
+// 模型请求的文件名按 `sessionId:taskId` 记。为什么不挂在 `MediaTaskTracker` 上、
+// 以及 2026-11-28 现场 da8db5be 的来龙去脉，见 libs/mediaTaskFileNames.ts。
+const mediaTaskRequestedFileNames = new Map<string, string>();
+
+const rememberMediaTaskFileName = (sessionId: string | null | undefined, taskId: unknown, fileName: unknown): void => {
+  rememberMediaTaskFileNameIn(mediaTaskRequestedFileNames, sessionId, taskId, fileName);
+};
+
+const withMediaTaskRequestedFileName = <T extends object>(
+  assets: T[],
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): T[] => withMediaTaskRequestedFileNameFrom(mediaTaskRequestedFileNames, assets, sessionId, taskId);
+
+const clearMediaTaskFileNamesForSession = (sessionId: string): void => {
+  clearMediaTaskFileNamesForSessionIn(mediaTaskRequestedFileNames, sessionId);
+};
+
 const clearMediaStatusPollCountsForSession = (sessionId: string): void => {
   for (const key of mediaStatusPollCounts.keys()) {
     if (key.startsWith(`${sessionId}:`)) {
@@ -7824,6 +8025,31 @@ if (!gotTheLock) {
     }
   });
 
+  // 【1130】进化工坊「一键拷贝扫描日志」：只读，把与自进化扫描有关的日志行筛成一段
+  // 纯文本返回，渲染层负责写剪贴板。日志文件清单复用「导出日志」那两套来源，
+  // 不另写路径逻辑。筛选规则见 libs/workshopScanLogExport.ts。
+  ipcMain.handle('log:exportWorkshopScanText', () => {
+    try {
+      const manager = getOpenClawEngineManager();
+      const report = buildWorkshopScanLogReport({
+        mainLogSources: getRecentMainLogEntries(),
+        gatewayLogSources: manager.getRecentGatewayLogEntries(),
+      });
+      // report 自带 success 字段，直接透传。别写成 `{ success: x, ...report }`：
+      // 后展开的 report 会盖掉前面的 success，两边一旦不一致就悄悄出错。
+      return report;
+    } catch (error) {
+      console.error('[LogExport] workshop scan log export failed:', error);
+      return {
+        success: false,
+        text: '',
+        hits: [],
+        missing: [],
+        error: error instanceof Error ? error.message : 'Failed to export workshop scan log',
+      };
+    }
+  });
+
   // Auto-launch IPC handlers
   ipcMain.handle(AppSettingsIpc.GetAutoLaunch, () => {
     const stored = getStore().get<boolean>('auto_launch_enabled');
@@ -7914,6 +8140,9 @@ if (!gotTheLock) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
     }
+    // 主界面已画出：此时再恢复知识审计的待跑批次，避免启动期批次推进（任务状态写库、
+    // 启动对账）与首帧抢主线程。（文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
+    startKnowledgeAuditResume();
   });
 
   ipcMain.on('window-minimize', () => {
@@ -8945,7 +9174,10 @@ if (!gotTheLock) {
           let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
           if (status === 'succeeded' && sessionId) {
-            const persistResult = await persistGeneratedVideos(sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              sessionId,
+              withMediaTaskRequestedFileName(assets, sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               detailsAssets = persistResult.saved;
               resultLines = persistResult.saved.map(asset =>
@@ -9035,7 +9267,10 @@ if (!gotTheLock) {
             resultLines = resultUrls.map((url, index) => `  - ![Generated image ${index + 1}](${url})`);
           }
         } else if (status === 'succeeded' && statusMediaType === 'video' && sessionId) {
-          const persistResult = await persistGeneratedVideos(sessionId, assets);
+          const persistResult = await persistGeneratedVideos(
+            sessionId,
+            withMediaTaskRequestedFileName(assets, sessionId, taskId),
+          );
           if (persistResult && persistResult.saved.length > 0) {
             detailsAssets = persistResult.saved;
             resultLines = persistResult.saved.map(asset =>
@@ -9485,6 +9720,10 @@ if (!gotTheLock) {
         }
         const status = (pickFirstString(taskData.status, taskData.state) || 'processing').replace('completed', 'succeeded');
 
+        // 文件名登记独立于下面的 tracker 登记：tracker 只在未终态时才建，
+        // 而任务同步就 succeeded 时同步返回里就会落盘，同样要拿到模型请求的名字。
+        rememberMediaTaskFileName(sessionId, taskId, args.filename);
+
         if (sessionId && !TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
           registerMediaTaskForPolling({
             taskId,
@@ -9702,6 +9941,16 @@ if (!gotTheLock) {
       }
 
       // Register async media tasks for background polling if not already completed.
+      // 文件名按 `sessionId:taskId` 记，status 轮询和后台轮询落盘时再取——
+      // tracker 会被 `markMediaTaskHandledByStatusPolling` 提前删掉，不能挂在它上面。
+      if (sessionId && typeof task.taskId !== 'undefined' && task.taskId !== null) {
+        rememberMediaTaskFileName(sessionId, String(task.taskId), args.filename);
+        // 工具结果给模型看的是 `upstreamTaskId || taskId`，模型会拿它回调 status。
+        // 两者不同（HappyHorse 换模型场景）时只记 taskId 的话 status 查表会 miss。
+        if (task.upstreamTaskId) {
+          rememberMediaTaskFileName(sessionId, String(task.upstreamTaskId), args.filename);
+        }
+      }
       if (status !== 'succeeded' && status !== 'failed' && status !== 'cancelled') {
         if (sessionId) {
           const metadata = task.metadata as Record<string, unknown> | undefined;
@@ -9842,7 +10091,10 @@ if (!gotTheLock) {
             tasksToRemove.push(taskId);
             const assets = resolveDirectNewapiVideoResultAssets({ baseUrl, apiKey, taskId, task, status });
             const resultUrls = assets.map(asset => asset.url);
-            const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              tracker.sessionId,
+              withMediaTaskRequestedFileName(assets, tracker.sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -9953,7 +10205,10 @@ if (!gotTheLock) {
               ].join('\n'));
             }
           } else if (status === 'succeeded' && tracker.mediaType === 'video') {
-            const persistResult = await persistGeneratedVideos(tracker.sessionId, assets);
+            const persistResult = await persistGeneratedVideos(
+              tracker.sessionId,
+              withMediaTaskRequestedFileName(assets, tracker.sessionId, taskId),
+            );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
               emitMediaTaskMessage(
@@ -11476,8 +11731,12 @@ if (!gotTheLock) {
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
+    const startedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
+      console.info(
+        `[HtmlShare] update from artifact file: share ${options.shareId}, ${options.sourceType}, file ${options.fileName || 'inline'}`,
+      );
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
       const packaged = await packageArtifactFile({
         sourceType: options.sourceType,
@@ -11487,6 +11746,11 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      console.info(
+        `[HtmlShare] update packaged in ${Date.now() - startedAt}ms: entry ${packaged.entryFile}, `
+          + `${packaged.totalBytes} bytes, ${packaged.totalFiles} file(s), sourceSha256 ${packaged.sourceSha256}`
+          + `${packaged.warnings.length ? `, warnings: ${packaged.warnings.join('; ')}` : ''}`,
+      );
       const publicationSourceType = getArtifactFilePublicationSourceType(
         options.sourceType,
         packaged,
@@ -12816,6 +13080,8 @@ if (!gotTheLock) {
   registerMcpHandlers({ getMcpRuntime, syncOpenClawConfig });
 
   // 天问知识库集成：IPC handler 注册（能力一/二/三）
+  // 启动恢复（schedule('startup-session-restore')）不在这里调度：它要读 kv 里的
+  // auth_tokens / auth_user，必须等 initApp 里的 initStore() 完成，见那里的调用点。
   registerTianwenHandlers({
     getStore: () => getStore(),
     getAccountOwnerKey: getCurrentOwnerAccountKey,
@@ -12823,7 +13089,6 @@ if (!gotTheLock) {
     getDownloadsPath: () => app.getPath('downloads'),
     syncOpenClawConfig,
   });
-  tianwenAutoConnector.schedule('startup-session-restore');
 
   // 本地知识库文档分类：IPC handler 注册（退出时 dispose）
   const docClassifyService = registerDocClassifyHandlers({
@@ -12853,7 +13118,44 @@ if (!gotTheLock) {
     getCoordinator: () => knowledgeAuditCoordinator,
     getAuditStore: () => knowledgeAuditStore,
     getOwnerScope: getCurrentOwnerAccountKey,
+    getTianwenConfig: () => getTianwenConfig(getStore(), getCurrentOwnerAccountKey()),
   });
+  // 重启恢复的墙钟预算：超预算即停，剩余批次保持可恢复状态，留给下次启动继续。
+  const KNOWLEDGE_AUDIT_RESUME_BUDGET_MS = 10_000;
+  // 重启恢复（§12.2）的一次性触发：恢复批次会在主进程上推进任务状态、做启动对账；
+  // 若在 initApp 里与 createWindow() 并发，会拖慢首帧。因此推迟到窗口首帧
+  // （window:renderer-first-paint）之后，并由兜底定时器保证 renderer 永不首帧时也能
+  // 恢复。一次性守卫保证候选触发点幂等。
+  // （文档解析本身已搬到子进程，见 localDocumentParserClient.ts。）
+  //
+  // 已知限制（有意为之，不打算在本机制里解决）：
+  // 1. setImmediate 只在批次之间让出事件循环；单个超大批次的哈希 / 落库仍会在首帧之后
+  //    占用主线程。病态电子表格的解析本身已由子进程 + officeFormatParsers.ts 的两遍探测
+  //    兜住，不在本机制。
+  // 2. 恢复完成前，知识库面板可能短暂显示上一轮遗留的进行中状态（首帧优先于状态新鲜度）。
+  //
+  // 注意：resumePendingJobs 因预算被截断时，下面的 reconcileExternalCloudBindings()
+  // 仍会无条件运行（与未截断时一致）——启动对账可能在部分批次的本地事实尚未同步时进行。
+  let knowledgeAuditResumeStarted = false;
+  const startKnowledgeAuditResume = (): void => {
+    if (knowledgeAuditResumeStarted) return;
+    const coordinator = knowledgeAuditCoordinator;
+    if (!coordinator) return;
+    knowledgeAuditResumeStarted = true;
+    void coordinator
+      .resumePendingJobs({ budgetMs: KNOWLEDGE_AUDIT_RESUME_BUDGET_MS })
+      .then((batchCount) => {
+        if (batchCount > 0) {
+          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
+        }
+        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
+        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
+        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
+      })
+      .catch((error: unknown) => {
+        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
+      });
+  };
 
   registerDshHandlers({
     getStore: () => getStore(),
@@ -12965,7 +13267,10 @@ if (!gotTheLock) {
         const coworkStoreInstance = getCoworkStore();
         const config = coworkStoreInstance.getConfig();
         const systemPrompt = options.systemPrompt?.trim() || undefined;
-        const selectedTaskDirectory = resolveSessionWorkingDirectory({
+        const selectedTaskDirectory = resolveNewMainAgentSessionWorkingDirectory({
+          cwd: options.cwd,
+          agentId: options.agentId,
+        })?.workingDirectory ?? resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
         });
@@ -14060,6 +14365,13 @@ if (sessionAgentId !== 'main') {
       let l2LayaLatencyMs: number | null = null;
       let l2LayaFallbackApplied = false;
       let l2LayaFallbackComplexity: 'simple' | 'medium' | 'complex' | 'reasoning' | null = null;
+      // 2026-11-27 三层降级链（laya 挂 → 双腿竞速 → default 补跑）。
+      // 与 engine 通道同构：这四枚答「兜底怎么走的、走了多远、最终挂在什么」，
+      // 不参与档位合并，只进台账。
+      let l2FallbackStage: 'race' | 'default_chain' | null = null;
+      let l2FallbackLegCount: number | null = null;
+      let l2FallbackFailure: L2FailureReason | null = null;
+      let l2FallbackLatencyMs: number | null = null;
       // L2-chain 影子 race（C3-radical）：laya 主路径起跑同一 tick 火 off，race
       // promise settle 后 fire-and-forget 写独立 trace（layaTierChain.
       // settleShadowRaceTrace），turn 路径零等待、零串行。
@@ -14153,27 +14465,15 @@ if (sessionAgentId !== 'main') {
               ].join('\n'),
               timeoutMs: readL2LayaTimeoutMs(),
               deps: {
-                runLlmFallback: async () => {
-                  const fallbackStarted = Date.now();
-                  // 单腿兜底：调 classifyDirectComplexityOutcome（race 的单腿版），
-                  // model 由 env 可读（D2 决策，缺省 'ic-model'）。**不走 race**——
-                  // 这是「Laya 失败时回单腿」的最小路径。
-                  const fallbackOutcome = await classifyDirectComplexityOutcome({
-                    ...sharedRaceOptions,
-                    model: readL2LayaFallbackModel(),
-                  });
-                  return {
-                    classification: fallbackOutcome.classification
-                      ? {
-                          category: fallbackOutcome.classification.category,
-                          complexity: fallbackOutcome.classification.complexity,
-                        }
-                      : null,
-                    failure: fallbackOutcome.failure ?? null,
-                    model: readL2LayaFallbackModel(),
-                    latencyMs: Date.now() - fallbackStarted,
-                  };
-                },
+                // 2026-11-27 海总裁决：laya 挂不再回退单腿，改回原双腿竞速；
+                // 竞速全灭后由 race 内部补跑 default 链 head（方案 A，固定 1 条）。
+                // 直接复用 sharedRaceOptions —— 与影子 race 同参数（D8 信息面公平），
+                // 且 availableModelIds 已在上面统一注入。
+                runFallbackChain: async (budgetMs) => runL2FallbackChain({
+                  budgetMs,
+                  options: sharedRaceOptions,
+                  classifyRace: classifyDirectComplexityRace,
+                }),
               },
             });
             // 2026-11-11（D1 修订）：B 臂**产出真实 classification**——category 是
@@ -14201,9 +14501,15 @@ if (sessionAgentId !== 'main') {
             l2LayaLatencyMs = l2.latencyMs;
             l2LayaFallbackApplied = l2.fallbackApplied;
             l2LayaFallbackComplexity = l2.fallbackComplexity;
+            // 2026-11-27 三层降级链字段（与 engine 通道同构）。
+            l2FallbackStage = l2.fallbackStage;
+            l2FallbackLegCount = l2.fallbackLegCount;
+            l2FallbackFailure = l2.fallbackFailure;
+            l2FallbackLatencyMs = l2.fallbackLatencyMs;
             console.log(
               `[CoworkDirect] l2-chain=laya #${requestId} session=${sessionId} ` +
-              `complexity=${l2.complexity ?? 'null'} source=${l2.source} fallback=${l2.fallbackApplied} ` +
+              `complexity=${l2.complexity ?? 'null'} source=${l2.source} ` +
+              `fallback=${l2.fallbackApplied ? `${l2.fallbackStage}/${l2.fallbackLegCount}legs` : 'none'} ` +
               `took=${classifyTookMs}ms layaLatency=${l2.latencyMs}ms`,
             );
           } else {
@@ -14531,6 +14837,11 @@ if (sessionAgentId !== 'main') {
             layaLatencyMs: l2LayaLatencyMs,
             layaFallbackApplied: l2LayaFallbackApplied,
             layaFallbackComplexity: l2LayaFallbackComplexity,
+            // 2026-11-27 三层降级链：兜底怎么走的、走了多远、最终挂在什么。
+            l2FallbackStage,
+            l2FallbackLegCount,
+            l2FallbackFailure,
+            l2FallbackLatencyMs,
             // C3-radical：shadow race 数据走独立 trace 文件（layaTierChain），
             // 台账不写 shadowRace* 字段，避免与 trace 文件双源歧义。
             // P0 修正：routingPolicyVersion 不覆写——B 臂行语义版本仍是
@@ -14667,7 +14978,10 @@ if (sessionAgentId !== 'main') {
         // 产品与 Agent 指令现在由 OpenClaw workspace 承载（app 侧不再拼装），
         // 这里只落库本轮选中的能力上下文，与 'cowork:session:start' 保持一致。
         const systemPrompt = options.systemPrompt?.trim() || undefined;
-        const selectedTaskDirectory = resolveSessionWorkingDirectory({
+        const selectedTaskDirectory = resolveNewMainAgentSessionWorkingDirectory({
+          cwd: options.cwd,
+          agentId: options.agentId,
+        })?.workingDirectory ?? resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
         });
@@ -15176,6 +15490,7 @@ if (sessionAgentId !== 'main') {
         if (key.startsWith(`${sessionId}:`)) mediaTasksHandledByStatusPolling.delete(key);
       }
       clearMediaStatusPollCountsForSession(sessionId);
+      clearMediaTaskFileNamesForSession(sessionId);
       // Clean up IM session mapping so that new channel messages
       // create a fresh session instead of referencing a deleted one.
       try {
@@ -16135,6 +16450,31 @@ if (sessionAgentId !== 'main') {
     }
   });
 
+  /**
+   * 主 agent **新建对话**将使用的默认工作目录（2026-11-28 用户拍板）：上次工作目录
+   * （最近有动静的主 agent 对话的 cwd）还在就返回它；已被删除则返回默认 project 目录。
+   * 给首页回显用——让「显示的目录」与 cowork:session:start 实际落库的 cwd 同源。
+   *
+   * 只读，不建目录、不改库：谁都不会被这条查询改写。
+   */
+  ipcMain.handle(CoworkIpcChannel.ResolveNewSessionWorkingDirectory, async () => {
+    try {
+      const resolved = resolveNewMainAgentSessionWorkingDirectory({ agentId: AgentId.Main });
+      const defaultProjectDirectory = resolveDefaultProjectDirectory();
+      return {
+        success: true,
+        workingDirectory: resolved?.workingDirectory || defaultProjectDirectory,
+        defaultProjectDirectory,
+        fellBackToDefaultProject: resolved?.fellBackToDefaultProject ?? true,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to resolve the working directory',
+      };
+    }
+  });
+
   ipcMain.handle(CoworkIpcChannel.TempStorageUsage, async () => {
     try {
       const preview = await getCoworkTempJanitor().preview();
@@ -16864,6 +17204,17 @@ if (sessionAgentId !== 'main') {
       });
       if (!syncResult.success) {
         throw new Error(syncResult.error || 'OpenClaw config sync failed.');
+      }
+      // 引擎启动中 ⇒ 配置还没写盘（2026-12-01）。此时**不能**推进下面两个锚点：
+      // `lastSynced…Fingerprint` 是下一次变更比对的基准，一旦提前推进，这次未落盘的
+      // 变更就从 diff 里消失、被永久当成「已同步」；`imConfigRestartOnNextSettingsSave`
+      // 同理，留着让下次保存补上那次重启。保存本身是成功的（只是晚几秒生效），
+      // 所以照常返回 success。欠下的同步由 `openClawConfigSyncDeferral` 在引擎
+      // 离开 starting 后重放；重放走 syncOpenClawConfig 直路、不回到这里，锚点保持
+      // 不推进——代价只是下次 IM 变更的 diff 多带上这一段，幂等无害。
+      if (syncResult.deferred) {
+        console.log('[IM] config sync deferred while the gateway is starting; fingerprint not advanced yet');
+        return { success: true };
       }
       lastSyncedImOpenClawConfigFingerprint = getCurrentImOpenClawConfigFingerprint();
       imConfigRestartOnNextSettingsSave = false;
@@ -19636,6 +19987,15 @@ if (sessionAgentId !== 'main') {
       mainWindow.show();
     }, SHOW_FALLBACK_DELAY_MS);
 
+    // 兜底：renderer 始终不首帧（卡死/未挂载）时，知识审计的待跑批次也不能无限期
+    // 饿着。一次性守卫保证与 window:renderer-first-paint 触发幂等。
+    // 该定时器在窗口 closed 时清除（见下方 clearTimeout）：若窗口在首帧前就关闭且不足
+    // 10s，恢复会推迟到下一个窗口或下次启动。
+    const KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS = 10_000;
+    const knowledgeAuditResumeFallbackTimer = setTimeout(() => {
+      startKnowledgeAuditResume();
+    }, KNOWLEDGE_AUDIT_RESUME_FALLBACK_DELAY_MS);
+
     let hasOpenedDevelopmentTools = false;
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
@@ -19855,6 +20215,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       developmentLoadRecovery?.dispose();
       clearLoadWatchdog();
       clearTimeout(showFallbackTimer);
+      clearTimeout(knowledgeAuditResumeFallbackTimer);
       windowStatePersist.cleanup();
       authCallbackRouter.markRendererUnavailable();
       isOpenSessionFromNotificationReady = false;
@@ -20123,11 +20484,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     unsubscribeModelSyncRestart();
     currentAppCleanupStep = 'sync-teardown';
     docClassifyService.dispose();
+    knowledgeAuditCoordinator?.dispose();
     skillManager?.stopWatching();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
     mediaTasksHandledByStatusPolling.clear();
     mediaStatusPollCounts.clear();
+    mediaTaskRequestedFileNames.clear();
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
 
@@ -20589,6 +20952,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
 
+    // 天问知识库「登录态恢复」：必须在 store 赋值之后调度。schedule() 会起一个
+    // 250ms 的 settle 定时器，回调第一句就读 kv（auth_tokens / auth_user）；若像
+    // 以前那样在模块求值期调用，慢机上定时器会抢在 initStore() 之前触发，抛
+    // "Store not initialized" 并落到全局 uncaughtException（2026-11-20 日志 10 次，
+    // 全部满足 app.whenReady() 耗时 > 250ms）。
+    tianwenAutoConnector.schedule('startup-session-restore');
+
     // [PrefCarry] 1120：跨 profile 更新的外观偏好携带。现场：dev（深色）→
     // 安装 2.0.0 test 渠道包 → APP_PROFILE 随安装器签名切成 test → userData
     // 换成 NextWorkTest 旧目录 → 主题「被重置」。深色值在旧库里完好，这里
@@ -20785,19 +21155,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           net.fetch(input.toString(), init as RequestInit & { signal?: AbortSignal })) as unknown as typeof fetch,
       }),
     });
-    void knowledgeAuditCoordinator
-      .resumePendingJobs()
-      .then((batchCount) => {
-        if (batchCount > 0) {
-          console.log(`[KnowledgeAudit] Resumed ${batchCount} pending audit batch(es) after restart`);
-        }
-        // 启动对账：已入库但本地从未上传过的文档，收编外部途径上传的云端旧版
-        // （本地事实刷到位后即可显示“不同步”徽标，点「解析」即覆盖重传）。
-        knowledgeAuditCoordinator?.reconcileExternalCloudBindings();
-      })
-      .catch((error: unknown) => {
-        console.error('[KnowledgeAudit] Failed to resume pending audit jobs', error);
-      });
+    // 审计重启恢复改由窗口首帧（或兜底定时器）触发：见 startKnowledgeAuditResume。
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
@@ -20869,6 +21227,28 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: resetRunningSessions done, count:', resetCount);
     if (resetCount > 0) {
       console.log(`[Main] Reset ${resetCount} stuck cowork session(s) from running -> idle`);
+    }
+
+    // [2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」] 给被应用退出打断、
+    // 没出结果的对话轮补一条**可重试**的报错。上面那个 resetRunningSessions 只处理
+    // 状态仍是 running 的会话 —— 正常退出时 stopSession 已把状态改成 idle，那种轮
+    // 一条标记都没有，界面于是把「不再运行」显示成「已完成 · 4m 27s」。
+    // 这里按尾部形状找（user → thinking / tool_use，后面没有正文），与状态无关。
+    // 必须排在 resetRunningSessions 之后：它会把命中的会话标成 error，先跑会被
+    // 后面的复位覆盖。独立 try —— 补标失败绝不能穿出 initApp（createWindow 永不执行）。
+    try {
+      const interruptedSessionIds = getCoworkStore().markInterruptedTurns();
+      if (interruptedSessionIds.length > 0) {
+        console.log(
+          '[InterruptedTurn] marked turns cut off by an app quit/restart as interrupted '
+          + `(retryable): count=${interruptedSessionIds.length}`,
+        );
+        for (const interruptedSessionId of interruptedSessionIds) {
+          console.log(`[InterruptedTurn] session=${interruptedSessionId}`);
+        }
+      }
+    } catch (error) {
+      console.error('[InterruptedTurn] failed to mark interrupted turns (startup continues):', error);
     }
 
     // [2026-11-11 二次提速] 启动预读的第二趟：上一进程硬杀留下的
@@ -21275,6 +21655,18 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       }
     } catch (err) {
       console.warn('[Main] legacy working-directory path migration failed (non-fatal):', err);
+    }
+
+    // 主 agent 不持有 per-agent 工作目录：清掉 11-19 之前首页「记住上次选择」留下的
+    // 存量值（测试机现场：主 agent 存着 D:\app，会话内兜底读到它 ⇒ 新建对话落到
+    // D:\app）。必须排在上面那次迁移之后——它可能刚改写过同一行的值。
+    try {
+      const cleared = clearMainAgentWorkingDirectory({ db: getStore().getDatabase() });
+      if (cleared.cleared > 0) {
+        console.log('[Main] cleared the main agent working directory left by the legacy home screen:', cleared.cleared);
+      }
+    } catch (err) {
+      console.warn('[Main] main agent working-directory cleanup failed (non-fatal):', err);
     }
 
     // 引擎启动与技能物化并行（不再串行）。

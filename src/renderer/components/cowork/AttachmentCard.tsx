@@ -103,7 +103,7 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove }) => {
 
   return (
     <div
-      className="group relative h-12 w-[186px] shrink-0 overflow-hidden rounded-lg bg-[#F5F5F5] dark:bg-surface-raised"
+      className="group relative h-12 w-[186px] shrink-0 rounded-lg bg-[#F5F5F5] dark:bg-surface-raised"
       data-prompt-image-card="true"
       data-attachment-uploading={uploading ? 'true' : undefined}
       title={attachment.path}

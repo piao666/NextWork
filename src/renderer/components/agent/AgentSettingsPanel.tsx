@@ -281,7 +281,13 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         files,
         updates: {
           name: name.trim(), description: description.trim(), model: model ? toOpenClawModelRef(model) : '',
-          workingDirectory: workingDirectory.trim(), icon: icon.trim(), skillIds, subagentAllowAgentIds,
+          // 主 agent 没有默认工作目录这个概念（2026-11-19 拍板 + 11-27 复核：设置面板
+          // 里的工作目录入口已下线，面板里也没有任何输入项）。它的新建对话一律走
+          // 全局默认目录，见 CoworkView.tsx 首页口径。数据层（CoworkStore）对主 agent
+          // 一律落空串，这里显式传 '' 是同一个口径的调用方声明，省得把库里的历史值
+          // 当成「用户设置的」原样传回去。数字员工的预设目录是另一回事，不受影响。
+          workingDirectory: isMainAgent ? '' : workingDirectory.trim(),
+          icon: icon.trim(), skillIds, subagentAllowAgentIds,
           ...(isMainAgent ? {} : { dialogMainTitle: name.trim(), dialogSubTitle: description.trim() }),
         },
       }));

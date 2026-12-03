@@ -51,6 +51,49 @@ test('keeps the file icon beside a wrapping long path in narrow conversation col
   expect(fileLink).toContain('background-color:rgba(78, 143, 224, 0.12)');
 });
 
+// 现场（2026-12-02 会话 cdeedf83，Mac）：模型把 percent-encode 的整条路径同时写进
+// 链接文字和 href，正文里那串编码原样显示成乱码。href 是对的，只是文字没法看。
+const ENCODED_LINK_DOCX = '/Users/wutata/NextWork/project/%E4%B8%9C%E5%8D%97%E4%BA%9A%E7%94%B5%E5%95%86%E9%A1%B9%E7%9B%AE%E7%AB%8B%E9%A1%B9%E6%96%B9%E6%A1%88.docx';
+
+test('shows the decoded file name when the link text is the percent-encoded path itself', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[${ENCODED_LINK_DOCX}](${ENCODED_LINK_DOCX})`,
+  }));
+  const linkLabel = html.match(/<span class="markdown-file-link[^"]*">([\s\S]*?)<\/span>/)?.[1];
+
+  expect(linkLabel).toBe('东南亚电商项目立项方案.docx');
+  // href 保持编码形式是正确行为，这里只断言显示文字不含编码
+  expect(linkLabel).not.toContain('%');
+  // 打开的目标仍是解码后的真实路径
+  expect(html).toContain('title="/Users/wutata/NextWork/project/东南亚电商项目立项方案.docx"');
+});
+
+test('keeps a readable link text unchanged (only encoded link text is replaced)', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[项目方案（请查收）](/Users/wutata/NextWork/project/东南亚电商项目立项方案.docx)',
+  }));
+  const linkLabel = html.match(/<span class="markdown-file-link[^"]*">([\s\S]*?)<\/span>/)?.[1];
+
+  expect(linkLabel).toBe('项目方案（请查收）');
+});
+
+test('keeps inline markdown formatting in a normal link text', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[**方案**.docx](/Users/wutata/NextWork/project/方案.docx)',
+  }));
+
+  expect(html).toMatch(/<strong class="font-semibold">方案<\/strong>\.docx/);
+});
+
+test('does not treat a literal percent sign in the link text as an encoded path', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[进度100%.docx](/Users/wutata/NextWork/project/进度100%.docx)',
+  }));
+  const linkLabel = html.match(/<span class="markdown-file-link[^"]*">([\s\S]*?)<\/span>/)?.[1];
+
+  expect(linkLabel).toBe('进度100%.docx');
+});
+
 test.each([
   ['jpg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
   ['svg', 'icon-icon_svg', '#F06EAC', '240, 110, 172'],

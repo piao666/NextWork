@@ -7,6 +7,7 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
+import { CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 // 引擎的记账标记判据（`delivery-mirror` / `gateway-injected` 不是模型名）。
 // 本文件只用它来**识别并跳过**这类值，不产生任何新语义。定义与判据见该文件头。
 import { isOpenClawBookkeepingModel } from '../common/openclawModelMarkers';
@@ -161,6 +162,34 @@ const DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 1;
 /** 引擎 side schema 的边界：0-30 的整数（见 openclaw zod-schema.root-shape.ts）。 */
 const MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS = 30;
 
+/**
+ * 「一轮被应用打断、没出结果」时本轮最后一条有效消息的形状：
+ *  - tool_use：进程死在工具还在跑的时候；
+ *  - 已收尾的 thinking：模型卡在「想好了要干什么」与「真的去干」之间。
+ * 见 CoworkStore.markInterruptedTurns。
+ */
+function isInterruptedShape(message: CoworkMessage): boolean {
+  if (message.type === 'tool_use') return true;
+  return message.type === 'assistant'
+    && message.metadata?.isThinking === true
+    && message.metadata?.isFinal === true;
+}
+
+/**
+ * 旧版 resetRunningSessions 落的**中性灰字**：只带 `kind: InterruptedTurn`，没有
+ * error / errorKey。渲染层没有任何分支认它，所以它在界面上永远只是一行灰字。
+ * 一旦被 markInterruptedTurns 升级过（带上 errorKey），就不再是这个形状。
+ */
+function isLegacyInterruptedNotice(message: CoworkMessage): boolean {
+  if (message.type !== 'system') return false;
+  const metadata = message.metadata;
+  if (metadata?.kind !== CoworkSystemMessageKind.InterruptedTurn) return false;
+  if (metadata.isError === true) return false;
+  if (typeof metadata.error === 'string' && metadata.error.trim() !== '') return false;
+  if (typeof metadata.errorKey === 'string' && metadata.errorKey.trim() !== '') return false;
+  return true;
+}
+
 // Regexes and helper inlined from the removed coworkMemoryExtractor module.
 // Used only by shouldAutoDeleteMemoryText() during startup memory cleanup.
 const CHINESE_QUESTION_PREFIX_RE = /^(?:请问|问下|问一下|是否|能否|可否|为什么|为何|怎么|如何|谁|什么|哪(?:里|儿|个)?|几|多少|要不要|会不会|是不是|能不能|可不可以|行不行|对不对|好不好)/u;
@@ -215,14 +244,24 @@ function parseEmbeddingVectorWeight(value: string | undefined): number {
  * 进化周期（天）。夹到引擎 schema 的 [0, 30]；非数字一律回默认 1 天
  * （**不是 0** —— 0 是「不扫」，一个坏值不该把扫描整个关掉）。
  *
- * ⚠️ **2026-10-31：必须用 `Number()`，不能用 `Number.parseInt`。** 界面上新增了
- * 1/5/10 分钟的**调试档位**，它们以小数天下发（1 分钟 = 0.0006944… 天）。
- * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，用户选了分钟档
- * 却发现永远扫不到，且这个错位是无声的（写进去的值在库里是 0.000694 看着还对）。
+ * ⚠️ **必须用 `Number()`，不能用 `Number.parseInt`。** 库里可能存着小数天
+ * （2026-10-31 的 1/5/10 分钟调试档位留下的：1 分钟 = 0.0006944… 天）。
+ * `parseInt('0.0006944')` 返回 **0** —— 读回来就变成「不扫」，且这个错位是无声的。
  *
  * ⚠️ 并且**空值不能交给 `Number('')`**：它返回 0（有限数），于是「用户从没设过」
  * 会被当成「设成了 0 = 不扫」，默认的 1 天永远走不到 —— 界面上表现为打开工坊就是
  * 「0天（不扫）」。所以先判空串/undefined 再回默认，只有真的有值才 `Number()`。
+ *
+ * 【2026-11-28】调试分钟档已删（与 2026-11-01 c4cfcc743 同口径；11-02、11-22 两度
+ * 恢复用于测试，测试完毕再次删除）。当时把 (0, 1) 归一到 1 天，是为了清掉存量落盘的
+ * 分钟档残留（下拉里选不到，按钮却一直显示「1分钟」）。
+ *
+ * 【2026-11-30 第三次恢复，长驻】1/3/5 分钟档加回下拉（见 shared/skills/workshop.ts
+ * 里 SKILL_WORKSHOP_SCAN_INTERVAL_MINUTE_OPTIONS 的说明）。上面那道归一**必须一并撤掉**：
+ * 不撤的话「选 5 分钟 → 存 0.00347 天 → 读回被改成 1 天」，按钮显示和实际下发全都错位，
+ * 分钟档形同虚设。现在 (0, 1) 的小数天原样读回；**0 仍然原样保留**（它是「不扫」，
+ * 用户关掉自主进化时下发的合法值，不能被改成任何周期）。
+ * 引擎侧「0-30 任意数 + 只有 0 = 关闭」的放宽不变。
  */
 function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   if (value === undefined || value.trim() === '') {
@@ -230,6 +269,7 @@ function parseSkillWorkshopScanIntervalDays(value: string | undefined): number {
   }
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS;
+  // 0 = 不扫（关掉自主进化时下发的合法值），原样保留；(0, 1) 是分钟档，同样原样读回。
   return Math.max(0, Math.min(MAX_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS, parsed));
 }
 
@@ -527,6 +567,17 @@ export interface CoworkMessageMetadata {
    * 只在收口路径写，正常轮次永远没有。
    */
   interruptedByRestart?: boolean;
+  /**
+   * 这一轮是**用户亲手点停止**收的尾（2026-12-01 诊断包 4eab20b0 配套）。
+   *
+   * 只由 stopSession 写在这一轮最后一条消息上，落库。它存在的唯一理由是给
+   * resetRunningSessions 的「被打断轮」补标做排除：用户手动停掉的轮与「应用退出
+   * 打断的轮」尾部形状**一模一样**（user → thinking / tool_use，后面没有正文），
+   * 光看形状分不出来 —— 而前者是用户的本意，不该报错、更不该自动重试。
+   * 之前靠「会话状态还是 running」区分，可正常退出时 stopSession 会把状态改成
+   * idle，被打断的轮因此永远扫不到。正常跑完的轮、被应用打断的轮都没有这个字段。
+   */
+  stoppedByUser?: boolean;
   /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
   isGenerating?: boolean;
   /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
@@ -2174,28 +2225,25 @@ this.writeSessionProjections([id], () => {
    * Defensive recovery: an app force-closed during execution leaves sessions
    * flagged `running` forever, so normalize them to `idle` on startup.
    *
-   * Turns cut off mid-tool-call also get a visible marker. Without it the
-   * restart is invisible to everyone: on 2026-09-21 an app restart swallowed a
-   * `node convert.js` result, and the next turn opened with「先检查之前的转换
-   * 是否真的生成了文件」— the agent looked confused because nothing had told
-   * it (or the user) that the process had died under the running turn.
+   * 重启对每个人都是不可见的：2026-09-21 一次应用重启吞掉了 `node convert.js`
+   * 的结果，下一轮开场就是「先检查之前的转换是否真的生成了文件」—— 进程在
+   * 运行中的轮下面死掉了，却没有任何东西告知它（或用户）。
+   *
+   * ⚠️ 本方法**只复位会话状态，不再自己补标记**（2026-12-02）。补标记统一交给
+   * 紧随其后运行的 `markInterruptedTurns`（见 main.ts initApp）—— 那边按尾部
+   * 形状判断、补的是带 errorKey 的可重试报错。此前这里抢先补一条只带
+   * `kind: InterruptedTurn` 的中性告知，`markInterruptedTurns` 一看到「本轮已有
+   * InterruptedTurn」就跳过（findInterruptedTurnAt 的排除项），于是硬杀场景
+   * 永远只落一行灰字：会话标题旁没有红叉，输入框上方也没有 warning 组件。
+   * 诊断包 b4a96931 同机现场「做说唱歌曲」界面上正是这行灰字「[任务被中断]…」。
    */
   resetRunningSessions(): number {
     const now = Date.now();
-    const { resetCount, interruptedSessionIds } = this.runSessionTransaction(() => {
+    const resetCount = this.runSessionTransaction(() => {
       const sessionIds = this.getAll<{ id: string }>(
         "SELECT id FROM cowork_sessions WHERE status = 'running'",
       ).map(row => row.id);
       this.sessionProjectionNotifications.capture(sessionIds);
-      // A turn ends on an assistant message, never on a tool_use. A trailing
-      // tool_use with no result is the signature of a process that died while
-      // its tool was still running.
-      const interruptedSessionIds = sessionIds.filter(
-        id => this.getOne<{ type: string }>(
-          'SELECT type FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
-          [id],
-        )?.type === 'tool_use',
-      );
       const result = this.db
         .prepare(
           `
@@ -2205,18 +2253,171 @@ this.writeSessionProjections([id], () => {
       `,
         )
         .run(now);
-      return { resetCount: result.changes, interruptedSessionIds };
+      return result.changes;
     });
-    // addMessage opens its own projection write, so it stays outside the
-    // reset transaction.
-    for (const sessionId of interruptedSessionIds) {
-      this.addMessage(sessionId, {
-        type: 'system',
-        content: t('taskInterruptedByAppRestart'),
-        metadata: { kind: CoworkSystemMessageKind.InterruptedTurn },
-      });
-    }
     return resetCount;
+  }
+
+  /**
+   * 启动时给「被应用退出 / 重启打断、没出结果」的对话轮补一条**可重试**的错误
+   * （2026-12-01 诊断包 4eab20b0「结合视频写朋友圈文案」，Win 测试机 1.2.1）。
+   *
+   * 与上面 resetRunningSessions 的分工：那个负责把 running 复位成 idle，并给
+   * **状态仍是 running** 的会话补一条中性告知。它漏掉了本现场 —— 模型 18:26:37 刚
+   * 发出第一个工具调用，18:26:40 用户退出应用；退出流程的 stopSession 把会话状态
+   * 从 running 改成了 idle，于是那一轮一条标记都没补。渲染层 turn 头的判据是
+   * 「不在流式 且 耗时 > 0 → 已完成」，界面写着「已完成 · 4m 27s」，而模型全程只调了
+   * 一次、一个字正文都没出。用户原话「任务没产出就完成了？」
+   *
+   * 这里按**形状**找，不看会话状态（状态是 running 还是 idle，与这一轮有没有跑完无关）。
+   * 补的那条带 errorKey —— 这是和旧中性告知的本质区别：旧形态只有
+   * `kind: InterruptedTurn`，不 error-bearing、渲染层也没有任何分支认它，落了库界面上
+   * 也只是一行灰字。带上 TurnInterruptedByAppRestart 之后：错误条点亮、「重试」按钮
+   * 出现（重发上一条用户消息，与手动点重试同一条链路）、turn 头改写成「执行失败 · Xs」。
+   * 这一轮**没有任何东西会替用户补跑**（manuallyStoppedSessions 等全是进程内存，重启
+   * 即空），重试是唯一出路，所以必须给出入口。
+   *
+   * 被打断的两种尾部形状：
+   *   A. tool_use 结尾 —— 进程死在工具还在跑的时候；
+   *   B. thinking 结尾且这段思考已收尾 —— 模型卡在「想好了要干什么」与「真的去干」
+   *      之间（本案 18:24:48 → 18:26:37 那一分半，若退出再早几秒就是这个形状）。
+   *
+   * 排除面，每一项对应一种「尾部没有正文、但不该报错」的形态：
+   *   - 本轮带 `stoppedByUser`：用户亲手点停止 —— 是用户的本意，不是故障；
+   *   - 本轮已有 error-bearing 消息（isError / error / errorKey）：早已以失败收场并落过
+   *     报错，再补一条就是同一件事报两遍；
+   *   - 尾部是正常收尾：最后一条是有正文的 assistant、或 system、或 tool_result；
+   *   - 定时任务会话（scheduled_task_id 非空）：各有各的终态对账
+   *     （reconcileUnsurfacedInterruptedCronRun / surfaceDroppedCronRunNotice）。
+   *
+   * 幂等：补的那条自己是 error-bearing，下次启动命中第二个排除项，不会重复补。
+   *
+   * **不自动重试**（2026-12-01 用户拍板：走现成的 warning 组件 + 里面的「重试」按钮，
+   * 由用户点）。这一条补下去之后，输入框上方的 CoworkModelErrorNotice 因 activeError
+   * 非空自动出现，按钮走 handleRetryActiveError —— 重发上一条用户消息，与其它失败轮
+   * 同一条链路，渲染层一行不用改。不自动重发的原因：退出应用不记录意图，分不清
+   * 「被动被打断」与「发现任务写错了主动放弃」—— 后者自动重跑等于违背用户意愿，
+   * 还白白消耗额度。
+   *
+   * 返回补标的会话 id（调用方打日志用）。
+   */
+  markInterruptedTurns(): string[] {
+    const hits: string[] = [];
+    const sessions = this.getAll<{ id: string }>(
+      `
+      SELECT s.id FROM cowork_sessions s
+      WHERE COALESCE(TRIM(s.scheduled_task_id), '') = ''
+        AND EXISTS (
+          SELECT 1 FROM cowork_messages m
+          WHERE m.session_id = s.id
+          ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
+          LIMIT 1
+        )
+        AND (
+          SELECT m.type FROM cowork_messages m
+          WHERE m.session_id = s.id
+          ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
+          LIMIT 1
+        ) IN ('tool_use', 'assistant', 'system')
+      `,
+    );
+    for (const { id: sessionId } of sessions) {
+      // 尾部窗口：一轮里工具调用可能有几十个，取大一些以免轮起点落在窗口外。
+      const tail = this.getRecentSessionMessages(sessionId, 400);
+      const found = this.findInterruptedTurn(tail);
+      if (!found) continue;
+      if (found.legacyNoticeId) {
+        // 存量升级（2026-12-02）：这条轮在旧版本里被 resetRunningSessions 抢先补过一条
+        // **只带 kind 的中性灰字**，界面上一行灰字、没有报错条也没有重试入口。灰字本身
+        // 就是「这一轮被打断」的记录，所以原地改成报错条，而不是再补一条 —— 否则同一轮
+        // 会出现两句提示。时间戳不动（它当初就是按被打断那一刻落的）。
+        this.updateMessage(sessionId, found.legacyNoticeId, {
+          content: t('coworkErrorTurnInterruptedByAppRestart'),
+          metadata: {
+            kind: CoworkSystemMessageKind.InterruptedTurn,
+            isError: true,
+            error: t('coworkErrorTurnInterruptedByAppRestart'),
+            errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+          },
+        });
+      } else {
+        this.addMessage(sessionId, {
+          type: 'system',
+          content: t('coworkErrorTurnInterruptedByAppRestart'),
+          metadata: {
+            kind: CoworkSystemMessageKind.InterruptedTurn,
+            isError: true,
+            error: t('coworkErrorTurnInterruptedByAppRestart'),
+            errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+          },
+        // 时间戳回填为**被打断那一刻**，而不是现在。turn 头的耗时 = user 消息 → 本轮最后
+        // 一条消息：用现在的时刻会把停机时间整个算进去 —— 用户第二天才开机就会看到
+        // 「执行失败 · 16h」，而那一轮其实只跑了 4m 27s。
+        }, found.interruptedAt);
+      }
+      // 会话标成 error：左侧列表的红叉只认会话状态，与其它失败轮同一个样子。
+      // 不带 touchUpdatedAt —— 侧边栏排序不动。
+      this.updateSession(sessionId, { status: 'error' }, { touchUpdatedAt: false });
+      hits.push(sessionId);
+    }
+    return hits;
+  }
+
+  /**
+   * 这段会话尾部是不是「一轮被应用打断、没出结果」的形状（判据与排除面见
+   * markInterruptedTurns）。纯函数，只读 tail，不落库。
+   *
+   * 两种命中形态：
+   *  - 新补标：尾部是 tool_use 或已收尾的 thinking → `interruptedAt` 为被打断的时刻
+   *    （供补标回填，不含停机时间）；
+   *  - 存量升级（2026-12-02）：尾部是旧版落的**只带 kind 的中性灰字**，它前面紧邻的才是
+   *    被打断的形状 → `legacyNoticeId` 指向那条灰字，由调用方原地改成报错条。
+   *    灰字若已带 error / errorKey（即升级过），落入排除项，不会重复命中。
+   */
+  private findInterruptedTurn(
+    tail: readonly CoworkMessage[],
+  ): { interruptedAt: number; legacyNoticeId?: string } | null {
+    const last = tail[tail.length - 1];
+    if (!last) return null;
+
+    // 本轮 = 最后一条 user 消息之后。找不到 user（窗口里全是 assistant）按整段算。
+    const turnStart = this.lastIndexOfUser(tail);
+
+    let legacyNoticeId: string | undefined;
+    let interruptedAt = last.timestamp;
+
+    if (isLegacyInterruptedNotice(last)) {
+      // 灰字必须紧跟在被打断的形状后面。中间隔着正文 / 工具结果 / 报错的，说明那一轮
+      // 后来又推进过（或早已以别的方式收场），不属于「只落了灰字」的存量。
+      const before = tail[tail.length - 2];
+      if (!before || !isInterruptedShape(before)) return null;
+      legacyNoticeId = last.id;
+      interruptedAt = before.timestamp;
+    } else if (!isInterruptedShape(last)) {
+      return null;
+    }
+
+    // 排除面扫的是「灰字之前」的本轮消息：灰字自己只有 kind、没有别的，不必扫；
+    // 真正要看的是它前面有没有 stoppedByUser / 已落的报错 / 旧的 InterruptedTurn。
+    const scanEnd = legacyNoticeId ? tail.length - 1 : tail.length;
+    for (let index = turnStart + 1; index < scanEnd; index += 1) {
+      const metadata = tail[index].metadata;
+      // 用户亲手停的：不是故障。
+      if (metadata?.stoppedByUser === true) return null;
+      // 已经收过尾（落过报错 / 已经补过）：不重复。
+      if (metadata?.isError === true) return null;
+      if (typeof metadata?.error === 'string' && metadata.error.trim() !== '') return null;
+      if (typeof metadata?.errorKey === 'string' && metadata.errorKey.trim() !== '') return null;
+      if (metadata?.kind === CoworkSystemMessageKind.InterruptedTurn) return null;
+    }
+    return legacyNoticeId ? { interruptedAt, legacyNoticeId } : { interruptedAt };
+  }
+
+  private lastIndexOfUser(tail: readonly CoworkMessage[]): number {
+    for (let index = tail.length - 2; index >= 0; index -= 1) {
+      if (tail[index].type === 'user') return index;
+    }
+    return -1;
   }
 
   listRecentCwds(limit: number = 8): string[] {
@@ -2251,6 +2452,42 @@ this.writeSessionProjections([id], () => {
     }
 
     return deduped;
+  }
+
+  /**
+   * 主 agent 的「上次工作目录」（2026-11-28 用户拍板）：最近有动静的主 agent 对话的 cwd。
+   *
+   * 主 agent 没有设置默认目录的入口，所以新建对话的默认目录就是上次用的那个。
+   *
+   * 为什么按 updated_at 而不是 created_at：用户可能一直在用好几天前建的旧对话，按创建
+   * 时间取会落到另一个更新建、却没在用的对话上。updated_at 只在一轮对话真实开始/结束
+   * （状态变化）时刷新（见 updateSession），点开看一眼、重命名、改目录都不动它 —— 所以
+   * 「最近有动静」=「最近真的在里面发过消息」。
+   *
+   * 只算主 agent 的顶层对话：数字员工、子任务会话（物化子会话）、定时任务的会话都不算，
+   * 它们的目录不代表用户在主对话里选过的。
+   *
+   * ⚠️ 不能直接复用 listRecentCwds：它不分 agent、不分顶层/子任务，也没有「最近」的概念
+   * （按目录去重后是一组最近用过的目录），取它的第一项会混进子任务和定时任务的目录。
+   *
+   * ⚠️ 顶层判定是「且」：parent_session_id 为空 **且** 不是 fork 出来的分支。别照抄
+   * VISIBLE_SESSION_PREDICATE —— 那个是「或」（子会话只要 fork_mode 是默认值就满足），
+   * 用在这里会把子任务的目录当成主 agent 的上次工作目录。
+   */
+  getMainAgentLastWorkingDirectory(): string {
+    const row = this.getOne<{ cwd: string }>(
+      `SELECT s.cwd
+       FROM cowork_sessions s
+       WHERE (s.agent_id = ? OR s.agent_id IS NULL OR TRIM(s.agent_id) = '')
+         AND s.cwd IS NOT NULL AND TRIM(s.cwd) != ''
+         AND s.parent_session_id IS NULL
+         AND COALESCE(s.fork_mode, 'none') = 'none'
+         AND s.scheduled_task_id IS NULL
+       ORDER BY s.updated_at DESC
+       LIMIT 1`,
+      [AgentId.Main],
+    );
+    return row?.cwd?.trim() || '';
   }
 
   countSessionMessages(sessionId: string): number {
@@ -4023,7 +4260,8 @@ this.writeSessionProjections([id], () => {
           request.systemPrompt || '',
           request.identity || '',
           request.model || '',
-          request.workingDirectory || '',
+          // 主 agent 不持有 per-agent 工作目录，理由见 updateAgent 里的同名闸门。
+          id === AgentId.Main ? '' : (request.workingDirectory || ''),
           normalizeAgentAvatarIcon(request.icon),
           JSON.stringify(normalizeStringIdList(request.skillIds)),
           JSON.stringify(normalizeStringIdList(request.subagentAllowAgentIds)),
@@ -4089,8 +4327,22 @@ this.writeSessionProjections([id], () => {
       values.push(updates.model);
     }
     if (updates.workingDirectory !== undefined) {
-      setClauses.push('working_directory = ?');
-      values.push(updates.workingDirectory);
+      // 主 agent 没有默认工作目录这个概念（2026-11-19 用户拍板：主 agent 新建对话
+      // 一律用全局默认目录 cowork_config.workingDirectory；2026-11-27 复核并加本闸）。
+      //
+      // 为什么要在数据层拦：所有写入最终都收口到这里，而调用方绕不过——
+      // profileService.save 用库里的现值拼 nextUpdates 整行写回，渲染层就算不传，
+      // 历史值也会被原样续命。测试机现场（zskjyxgs，测试包）：主 agent 那行存着
+      // 旧首页「记住上次选择」逻辑留下的 D:\app，设置面板里早已没有工作目录
+      // 入口，用户看不到也改不掉，却每次保存都被再写一遍。
+      // 数字员工的预设目录是另一回事，不受影响。
+      const isMainAgent = id.trim() === AgentId.Main;
+      const nextWorkingDirectory = isMainAgent ? '' : updates.workingDirectory;
+      // 值没变就不进 SET：避免主 agent 每次保存都多一列无意义的 updated_at 触发项。
+      if (nextWorkingDirectory !== (existing.workingDirectory || '')) {
+        setClauses.push('working_directory = ?');
+        values.push(nextWorkingDirectory);
+      }
     }
     if (updates.icon !== undefined) {
       setClauses.push('icon = ?');

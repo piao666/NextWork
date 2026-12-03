@@ -120,6 +120,50 @@ export const formatAgeLabel = (iso: string | undefined | null, now: number = Dat
 };
 
 /**
+ * 把 ISO 时间串换算成「年-月-日 时:分:秒」（2026-12-01 用户：「看板里面详细：日期处理」）。
+ * 看板详情正文块顶部那段 frontmatter 里的 `date:` 行用的，原先直接把引擎的 ISO 串
+ * （`"2026-12-01T09:13:06.261Z"`）原样打在屏幕上。**按本机时区换算**，别照抄 UTC 串——
+ * 否则北京时间会比用户表盘慢 8 小时。解析失败返回空串。
+ */
+export const formatProposalDateTime = (iso: string | undefined | null): string => {
+  const ts = toTimestamp(iso);
+  if (!ts) return '';
+  const at = new Date(ts);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} `
+    + `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+};
+
+/** frontmatter `date:` 行：行首 + 带双引号的 ISO 串。引擎 `yamlScalar` 以 JSON 字符串写值，两侧恒为双引号。 */
+const PROPOSAL_DATE_LINE = /^([ \t]*date:[ \t]*)"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"([ \t]*)$/gm;
+
+/**
+ * 看板详情正文块的展示整形（2026-12-01）：frontmatter 里 `date:` 那一行的值换成
+ * 「年-月-日 时:分:秒」。其它任何字符都不动——`---`、`name:` / `description:` / `status:` /
+ * `version:` 以及正文全部原样。
+ *
+ * **纯展示层**：草稿文件（PROPOSAL.md）与引擎 record 一个字节都不改，inspect 给的
+ * `detail.content` 也不改（`## 修订依据` 那段判据还靠它）。
+ * 只认**行首** `date:` —— 正文里出现 `date: xxx`（比如模型写的表格说明）不碰。
+ */
+export const formatProposalDetailContent = (content: string): string => {
+  return content.replace(PROPOSAL_DATE_LINE, (_match, prefix: string, iso: string, suffix: string) => {
+    const formatted = formatProposalDateTime(iso);
+    // 换算不出来就保留引擎原文，别把这一行弄空。
+    return formatted ? `${prefix}"${formatted}"` : `${prefix}"${iso}"${suffix}`;
+  });
+};
+
+/**
+ * 元信息行里「N 个支持文件」要不要显示（2026-12-01 用户：「支持文件如果是0，就不显示」）。
+ * ⚠️ 这**推翻** 2026-10-28 那条「0 也显示」的定案（当时是照设计稿补内容；现在用户点名
+ * 去掉）。record 没拿到（inspect 未返回）同样不显示，免得先闪一个数。
+ */
+export const shouldShowSupportFileCount = (
+  record: { supportFiles?: readonly unknown[] } | null | undefined,
+): boolean => (record?.supportFiles?.length ?? 0) > 0;
+
+/**
  * 列表里右侧那个时间标签（设计稿 2026-10-23 的看板左栏）：
  * **今天的直接给钟点**「11:30」，更早的给相对量「3天前 / 1周前 / 1月前」。
  * 与 `formatAgeLabel`（「刚刚 / 31m / 8d」，看板缩略卡与旧列表用的那套）是**两套口径**，

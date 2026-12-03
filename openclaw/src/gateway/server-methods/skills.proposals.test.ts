@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readSkillProposalEvents } from "../../skills/workshop/store-evaluation.js";
+import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
 import { writeConfigMachineState } from "../../state/config-machine-state.js";
 import {
   createOpenClawTestState,
@@ -726,5 +727,172 @@ describe("skills proposal gateway handlers", () => {
       "Skill proposal is not pending",
     );
     expect(mocks.chatSend).not.toHaveBeenCalled();
+  });
+
+  /**
+   * 1128 回退链摘要走真实网关 handler。
+   *
+   * 为什么要在这个文件里测（而不是只在 rollback-chain.test.ts 里测函数本身）：
+   * 1127 夜里 `buildRollbackChainSummary` 的单元测试 31 个全绿，但网关 handler 里
+   * 对这个**同步**函数写了 `.catch(...)` ⇒ inspect 接口 100% 报
+   * "o3g(...).catch is not a function" ⇒ 前端拿不到 revisionHash ⇒ 回退按钮全部置灰。
+   * 函数本身的测试覆盖不到 handler 里那一行。所以这里必须调真实 handler。
+   */
+  describe("skills.proposals.inspect 附带回退链摘要", () => {
+    type ChainSummary = {
+      active?: { sequence: number; version?: string };
+      previous?: { sequence: number; version?: string };
+      canRollback?: boolean;
+      target?: { version?: string; isInitial: boolean };
+      entries: Array<{ sequence: number; rolledBackAt: string | null }>;
+    };
+    const chainOf = (response: unknown) =>
+      (response as { rollbackChain?: ChainSummary }).rollbackChain;
+
+    it("没有链记录的提案：inspect 正常返回、不带 rollbackChain", async () => {
+      const created = await createPendingProposal("Rollback Chain Fresh");
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: created.record.id,
+      });
+      // 接口本身必须是好的 —— 这一条就是 1128 那个 .catch bug 的哨兵。
+      expect(inspect.ok).toBe(true);
+      expect((inspect.response as { revisionHash?: string }).revisionHash).toBeTruthy();
+      expect(chainOf(inspect.response)).toBeUndefined();
+    });
+
+    it("1128 pdf 现场：市场自带技能的首次进化 ⇒ canRollback=true、退回初始版本", async () => {
+      // 造一个「已存在的技能」：先 create 一条并采纳，技能就落在磁盘上了。
+      // 然后走真实网关对它做首次进化（update）并采纳 —— 链上只有一条、但带着快照。
+      // 旧判据在这里说「没有 previous ⇒ 不能退」，引擎却真退了。
+      const skillName = "rollback-chain-first-evolution";
+      const base = await createPendingProposal(skillName);
+      await applyProposal(base.record.id);
+      const evolved = await createUpdateProposal(skillName);
+      await applyProposal(evolved.record.id);
+
+      // 注意：链上有两条（base 的 create + evolved 的 update）。base 是 create 型，
+      // 快照为 null；所以这里 active=evolved、target=base。
+      const inspectEvolved = await callHandler("skills.proposals.inspect", {
+        proposalId: evolved.record.id,
+      });
+      expect(inspectEvolved.ok).toBe(true);
+      expect(chainOf(inspectEvolved.response)?.canRollback).toBe(true);
+      expect(chainOf(inspectEvolved.response)?.target).toMatchObject({ isInitial: false });
+
+      // 把 base 那条 create 记录从链上拿掉，模拟「市场自带技能」（采纳前就有内容）：
+      // 等价于链上只有 evolved 一条、且它带着采纳前内容的快照。
+      const database = openOpenClawStateDatabase({ env: testState.env });
+      database.db
+        .prepare("UPDATE skill_workshop_rollback_chain SET previous_content = ? WHERE proposal_id = ?")
+        .run("# market original content\n", evolved.record.id);
+      database.db
+        .prepare("DELETE FROM skill_workshop_rollback_chain WHERE proposal_id = ?")
+        .run(base.record.id);
+
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: evolved.record.id,
+      });
+      expect(inspect.ok).toBe(true);
+      const chain = chainOf(inspect.response);
+      expect(chain?.entries).toHaveLength(1);
+      expect(chain?.active).toMatchObject({ sequence: 2, version: evolved.record.proposedVersion });
+      expect(chain?.previous).toBeUndefined();
+      // 关键断言：链上只有一条、但有快照 ⇒ 能退，退回初始内容。
+      expect(chain?.canRollback).toBe(true);
+      expect(chain?.target).toMatchObject({ isInitial: true });
+      expect(chain?.target?.version).toBeUndefined();
+    });
+
+    it("两级都已采纳：active=最新一版、previous=前一版（版本号照真实存储）", async () => {
+      const skillName = "rollback-chain-two-levels";
+      const first = await createPendingProposal(skillName);
+      await applyProposal(first.record.id);
+
+      // 技能已存在 ⇒ 第二个版本必须走 update（create 会报 Skill already exists），
+      // 引擎自动把版本号记为「最新版本 + 1」。
+      const second = await createUpdateProposal(skillName);
+      await applyProposal(second.record.id);
+
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: second.record.id,
+      });
+      expect(inspect.ok).toBe(true);
+      const chain = chainOf(inspect.response);
+      expect(chain?.entries).toHaveLength(2);
+      expect(chain?.active).toMatchObject({ sequence: 2, version: second.record.proposedVersion });
+      expect(chain?.previous).toMatchObject({ sequence: 1, version: first.record.proposedVersion });
+      // 1128：前端只认 canRollback；目标版本 = 前一条的真实版本号。
+      expect(chain?.canRollback).toBe(true);
+      expect(chain?.target).toMatchObject({ version: first.record.proposedVersion, isInitial: false });
+      // 版本号是引擎读出来的真实值：create 首版固定 v1，update 顺延 v2。
+      expect(first.record.proposedVersion).toBe("v1");
+      expect(second.record.proposedVersion).toBe("v2");
+      expect(chain?.entries.every((entry) => entry.rolledBackAt === null)).toBe(true);
+    });
+
+    it("最新一版被回退后再 inspect：active 落到前一版、没有 previous（最后一版）", async () => {
+      const skillName = "rollback-chain-after-rollback";
+      const first = await createPendingProposal(skillName);
+      await applyProposal(first.record.id);
+      const second = await createUpdateProposal(skillName);
+      await applyProposal(second.record.id);
+      const applied = await callHandler("skills.proposals.inspect", {
+        proposalId: second.record.id,
+      });
+      const expectedRevisionHash = (applied.response as { revisionHash: string }).revisionHash;
+
+      const rollback = await callHandler("skills.proposals.rollback", {
+        proposalId: second.record.id,
+        expectedRevisionHash,
+      });
+      expect(rollback.ok).toBe(true);
+      expect((rollback.response as { status: string }).status).toBe("ok");
+
+      // 回退后同技能其它提案的详情必须反映新的链状态。
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: first.record.id,
+      });
+      expect(inspect.ok).toBe(true);
+      const chain = chainOf(inspect.response);
+      expect(chain?.active).toMatchObject({ sequence: 1, version: first.record.proposedVersion });
+      expect(chain?.previous).toBeUndefined();
+      // first 是 create 型（采纳前磁盘没有这个技能）⇒ 快照为空 ⇒ 不能退。
+      // 这就是「退掉最新一版、再点回退 ⇒ 弹暂无可回退的版本」的数据形态。
+      expect(chain?.canRollback).toBe(false);
+      expect(chain?.target).toBeUndefined();
+    });
+
+    async function createPendingProposal(name: string) {
+      const create = await callHandler("skills.proposals.create", {
+        name,
+        description: `${name} description`,
+        content: `# ${name}\n\nInitial body.\n`,
+      });
+      expect(create.ok).toBe(true);
+      return create.response as {
+        record: { id: string; proposedVersion: string; draftFile: string };
+      };
+    }
+
+    /** 技能已存在时出下一版提案（引擎自动顺延版本号）。 */
+    async function createUpdateProposal(skillName: string) {
+      const update = await callHandler("skills.proposals.update", {
+        skillName,
+        content: `# ${skillName}\n\nSecond body.\n`,
+      });
+      expect(update.ok).toBe(true);
+      return update.response as {
+        record: { id: string; proposedVersion: string; draftFile: string };
+      };
+    }
+
+    /** 采纳一条 pending 提案。 */
+    async function applyProposal(proposalId: string): Promise<void> {
+      const inspect = await callHandler("skills.proposals.inspect", { proposalId });
+      expect(inspect.ok).toBe(true);
+      const revisionHash = (inspect.response as { revisionHash: string }).revisionHash;
+      const apply = await callHandler("skills.proposals.apply", { proposalId, expectedRevisionHash: revisionHash });
+      expect(apply.ok).toBe(true);
+    }
   });
 });

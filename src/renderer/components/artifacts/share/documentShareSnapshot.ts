@@ -41,6 +41,7 @@ import { extractSnapshotStyles, preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE }
 import { freezePptxCharts } from './pptxChartSnapshot';
 import { fixPptxData } from './pptxFix';
 import { getPptxPresentationSlideOrder, reorderPptxPreviewSlides } from './pptxSlideOrder';
+import { createSheetCellCssResolver } from './xlsxCellStyleSnapshot';
 
 export interface DocumentSnapshotResult {
   html: string;
@@ -887,7 +888,37 @@ async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<Docume
 
 // --- PPTX ------------------------------------------------------------------
 
+/**
+ * Draw the deck with the in-app slides renderer, so the shared page matches the
+ * editor (charts, bullets, line breaks). pptx-preview stays as the fallback for
+ * a package the editor's model can't read — a deck that shares with some drift
+ * still beats one that falls back to a bare download link.
+ */
 async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
+  try {
+    const { renderPptxSlidesSnapshot } = await import('./pptxSlidesSnapshot');
+    const snapshot = await renderPptxSlidesSnapshot(data, {
+      repackImage: repackImageAsWebp,
+      sanitizeChartSvg: sanitizeInlineChartSvg,
+    });
+    return {
+      html: wrapSnapPage(buildTitle(fileName), snapshot.css, snapshot.body, snapshot.script),
+      warnings: snapshot.warnings,
+    };
+  } catch (error) {
+    console.warn('[DocumentShare] Slides renderer could not draw the deck; falling back to pptx-preview:', error);
+    const fallback = await snapshotPptxWithPptxPreview(fileName, data);
+    return {
+      ...fallback,
+      warnings: [
+        `PPTX was drawn with the fallback renderer (${error instanceof Error ? error.message : String(error)}); it may differ from the in-app view.`,
+        ...fallback.warnings,
+      ],
+    };
+  }
+}
+
+async function snapshotPptxWithPptxPreview(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
   const warnings: string[] = [];
   const iframe = document.createElement('iframe');
   iframe.style.cssText =
@@ -924,10 +955,23 @@ async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<Docume
       mainPreviewer.pptx.slides.map(slide => String(slide.name)),
       presentationSlideOrder,
     );
-    await freezePptxCharts(mainRoot, sanitizeInlineChartSvg);
+    // pptx-preview draws charts with ECharts' SVG renderer *after* preview()
+    // resolves (setTimeout + entry animation), so the chart boxes are still
+    // empty here. Freeze each one to its final-frame SVG before serializing.
+    const charts = await freezePptxCharts(mainRoot, { sanitizeSvg: sanitizeInlineChartSvg });
+    if (charts.keptLive > 0) {
+      warnings.push(`${charts.keptLive} PPTX chart(s) were captured from the live preview after waiting for the animation.`);
+    }
+    if (charts.failed > 0) {
+      warnings.push(`${charts.failed} PPTX chart(s) could not be captured and will be missing from the shared page.`);
+    }
+
+    // memory_test 777d7ec29：PPTX 分享里的 blob: 图片（pptx-preview 解包产物）
+    // 必须内联成 dataURL，否则分享页图片全裂。保留在图表冻结之后执行。
     await inlineBlobResources(mainRoot);
 
-    // Replace canvases (charts / rendered text) with inline images.
+    // Replace any remaining canvases (e.g. raster effects) with inline images.
+    // Charts are SVG and were handled above.
     const canvases = Array.from(mainRoot.querySelectorAll<HTMLCanvasElement>('canvas'));
     for (const canvas of canvases) {
       try {
@@ -1011,7 +1055,7 @@ const FORBIDDEN_INLINE_SVG_TAGS = [
  * the renderer, and the checks below are both defense-in-depth and the safe
  * fallback used by DOM-less unit tests.
  */
-function sanitizeInlineChartSvg(svg: string): string | null {
+export function sanitizeInlineChartSvg(svg: string): string | null {
   const trimmed = svg.trim();
   if (!/^<svg(?:\s|>)/i.test(trimmed) || !/<\/svg>\s*$/i.test(trimmed)) return null;
 
@@ -1160,6 +1204,14 @@ interface EmbeddedSheetObjects {
   images: EmbeddedImageItem[];
   charts: EmbeddedChartItem[];
   unsupportedCharts: number;
+  /**
+   * Per sheet index: cell address -> inline CSS for its formatting. Absent
+   * when the workbook's styles could not be read; the grid then falls back to
+   * whatever SheetJS exposes on `cell.s` (fills only).
+   */
+  cellCss?: Map<number, Map<string, string>>;
+  /** CSS font-family of the workbook's default font. */
+  baseFontFamily?: string;
 }
 
 interface ZipRelationship {
@@ -1268,10 +1320,28 @@ async function collectEmbeddedSheetObjects(data: ArrayBuffer): Promise<EmbeddedS
   };
   let chartRuntimePromise: ReturnType<typeof loadChartRuntime> | undefined;
 
+  // Cell formatting: SheetJS 0.18.5 keeps only fills on `cell.s`, so fonts,
+  // alignment and borders are resolved here from the raw styles.xml.
+  let cellCssResolver: ReturnType<typeof createSheetCellCssResolver> | undefined;
+  let cellCss: Map<number, Map<string, string>> | undefined;
+  if (stylesXml) {
+    try {
+      const { XlsxStyles } = await import('../../../services/office/sheet/xlsxStyles');
+      cellCssResolver = createSheetCellCssResolver(new XlsxStyles(stylesXml, themeXml, i18nService.getLanguage()));
+      cellCss = new Map();
+    } catch (error) {
+      console.warn('[DocumentShare] Could not read Excel cell styles; sharing without fonts:', error);
+    }
+  }
+
   for (let sheetIndex = 0; sheetIndex < sheetOrder.length; sheetIndex += 1) {
     const sheetRelationship = workbookRelationships.get(sheetOrder[sheetIndex]);
     if (!sheetRelationship || !/\/worksheet$/i.test(sheetRelationship.type)) continue;
     const sheetPath = resolveZipRelTarget('xl/workbook.xml', sheetRelationship.target);
+    if (cellCssResolver && cellCss) {
+      const sheetXml = await readZipText(zip, sheetPath);
+      if (sheetXml) cellCss.set(sheetIndex, cellCssResolver.sheetCss(sheetXml).cells);
+    }
     const sheetRelsXml = await readZipText(zip, sheetPathForRels(sheetPath));
     if (!sheetRelsXml) continue;
 
@@ -1340,7 +1410,7 @@ async function collectEmbeddedSheetObjects(data: ArrayBuffer): Promise<EmbeddedS
       }
     }
   }
-  return { images, charts, unsupportedCharts };
+  return { images, charts, unsupportedCharts, cellCss, baseFontFamily: cellCssResolver?.baseFontFamily };
 }
 async function readZipText(zip: import('jszip'), path: string): Promise<string | undefined> {
   const file = zip.file(path);
@@ -1378,6 +1448,23 @@ function imageMimeFromName(name: string): string {
     case 'svg': return 'image/svg+xml';
     default: return 'image/png';
   }
+}
+
+/**
+ * Cell CSS from what SheetJS itself puts on `cell.s` — in 0.18.5 that is the
+ * fill only. Used when the workbook's styles.xml could not be read.
+ */
+function legacyCellStyleCss(raw: unknown): string {
+  const style = raw as
+    | { fgColor?: { rgb?: string }; font?: { color?: { rgb?: string }; bold?: boolean } }
+    | undefined;
+  const parts: string[] = [];
+  if (style?.font?.bold) parts.push('font-weight:bold');
+  const fill = style?.fgColor?.rgb;
+  if (fill && /^[\da-f]{6}$/i.test(fill)) parts.push(`background-color:#${fill}`);
+  const color = style?.font?.color?.rgb;
+  if (color && /^[\da-f]{6}$/i.test(color)) parts.push(`color:#${color}`);
+  return parts.join(';');
 }
 
 async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
@@ -1462,6 +1549,11 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
   const sheetsHtml = workbook.SheetNames.map((sheetName, sheetIndex) => {
     const sheet = workbook.Sheets[sheetName];
     const ref = sheet['!ref'];
+    // Formatting read from styles.xml (fonts, fills, alignment, borders), or
+    // undefined when the workbook carries none we could read.
+    const sheetCellCss = embeddedObjects.cellCss
+      ? embeddedObjects.cellCss.get(sheetIndex) ?? new Map<string, string>()
+      : undefined;
     const rows: string[] = [];
     // Column widths, indexed from the first column of the used range.
     const columnWidths: number[] = [];
@@ -1511,20 +1603,10 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
             recordColumnWidth(columnIndex, null, declaredWidth);
             continue;
           }
-          const style = cell.s as
-            | { fgColor?: { rgb?: string; theme?: number }; font?: { color?: { rgb?: string }; bold?: boolean } }
-            | undefined;
-          const styleParts: string[] = [];
-          if (style?.fgColor?.rgb) {
-            styleParts.push(`background-color:#${style.fgColor.rgb}`);
-          }
-          if (style?.font?.color?.rgb) {
-            styleParts.push(`color:#${style.font.color.rgb}`);
-          }
-          const bold = style?.font?.bold ? 'font-weight:bold;' : '';
           const text = String(cell.w ?? cell.v ?? '');
           const content = renderSpreadsheetCellContent(text);
-          const styleAttr = styleParts.length || bold ? ` style="${bold}${styleParts.join(';')}"` : '';
+          const cellStyle = sheetCellCss ? sheetCellCss.get(addr) ?? '' : legacyCellStyleCss(cell.s);
+          const styleAttr = cellStyle ? ` style="${escapeAttr(cellStyle)}"` : '';
           cells.push(`<td${styleAttr}>${content}</td>`);
           recordColumnWidth(columnIndex, text, declaredWidth);
         }
@@ -1574,11 +1656,18 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
           .map(width => `<col style="width:${width}px">`)
           .join('')}</colgroup>`
       : '';
-    const gridWidthAttr = gridWidth > 0 ? ` style="max-width:${gridWidth}px"` : '';
+    const tableStyles: string[] = [];
+    if (gridWidth > 0) tableStyles.push(`max-width:${gridWidth}px`);
+    if (sheetCellCss && embeddedObjects.baseFontFamily) tableStyles.push(`font-family:${embeddedObjects.baseFontFamily}`);
+    // A styled workbook draws its own header row; the generic bold/grey first
+    // row is only for files that carry no formatting (csv, tsv, xls, or an
+    // xlsx whose styles could not be read).
+    const tableClassAttr = sheetCellCss ? ' class="sheet-styled"' : '';
+    const tableStyleAttr = tableStyles.length ? ` style="${escapeAttr(tableStyles.join(';'))}"` : '';
     const sheetScrollStyle = rightCharts.length > 0 && gridWidth > 0
       ? ` style="width:${gridWidth}px"`
       : '';
-    const gridHtml = `<div class="sheet-scroll"${sheetScrollStyle}><table${gridWidthAttr}>${colgroup}${rows.join('')}</table></div>`;
+    const gridHtml = `<div class="sheet-scroll"${sheetScrollStyle}><table${tableClassAttr}${tableStyleAttr}>${colgroup}${rows.join('')}</table></div>`;
     const gridAndRightChartsHtml = rightChartsHtml
       ? `<div class="sheet-layout">${gridHtml}${rightChartsHtml}</div>`
       : gridHtml;
@@ -1622,7 +1711,7 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
        the fixed widths above stand, and long unbroken strings (ids, urls) still
        break instead of overflowing. */
     .sheet th, .sheet td { border: 1px solid #e5e7eb; padding: 4px 8px; min-width: 60px; white-space: normal; overflow-wrap: break-word; word-break: break-word; vertical-align: top; }
-    .sheet tr:first-child th, .sheet tr:first-child td { font-weight: 600; background: #f9fafb; }
+    .sheet table:not(.sheet-styled) tr:first-child th, .sheet table:not(.sheet-styled) tr:first-child td { font-weight: 600; background: #f9fafb; }
     .cell-img { max-width: 120px; max-height: 120px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; vertical-align: middle; display: inline-block; margin: 2px; }
     .sheet-layout { display: flex; align-items: flex-start; gap: 12px; max-width: 100%; overflow-x: auto; }
     .sheet-layout > .sheet-scroll { flex: 0 0 auto; overflow: visible; }

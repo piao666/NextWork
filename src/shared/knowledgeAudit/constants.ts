@@ -264,7 +264,8 @@ export const KNOWLEDGE_AUDIT_WINDOW_LIMITS = {
 
 /** 解析安全限制（防压缩炸弹、超大表格与主进程阻塞）。 */
 export const KNOWLEDGE_AUDIT_PARSE_LIMITS = {
-  maxFileBytes: 100 * 1024 * 1024,
+  // 50 MB：天问云端默认 MAX_FILE_SIZE_MB 上限（与本地解析保持一致，避免本地通过、云端拒收）。
+  maxFileBytes: 50 * 1024 * 1024,
   maxParsedCharacters: 500_000,
   maxSpreadsheetCells: 100_000,
   maxPdfPages: 300,
@@ -312,6 +313,32 @@ export const KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS = [
 
 /** 阻断自动判定的旧版 Office 扩展名（提示转换格式）。 */
 export const KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS = ['doc', 'ppt', 'xls'] as const;
+
+/**
+ * 知识审计流水线可以上传到天问云端的扩展名（小写）——「天问上传门禁」的白名单。
+ *
+ * 口径 = 天问前端 `DEFAULT_VALID_TYPES` ∩ 本仓库 `KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS`，
+ * 即 `pdf txt md markdown docx pptx csv xlsx`。被排除的类别：
+ * - `html`/`htm`：NextWork 本地解析支持（见 `KNOWLEDGE_AUDIT_SUPPORTED_EXTENSIONS`），
+ *   但天问不接受，上传前必须丢弃；
+ * - `doc`/`ppt`/`xls`：NextWork 已阻断的旧版 Office 格式（见 `KNOWLEDGE_AUDIT_BLOCKED_EXTENSIONS`）；
+ * - 天问前端允许、NextWork 本地不解析的二进制（图片/音频/CAD 等，见 `DEFAULT_VALID_TYPES`）。
+ *
+ * 注意：此集合**有意**不同于 `TIANWEN_AUTO_UPLOAD_EXTENSIONS`
+ * （`src/shared/tianwen/constants.ts`，自动上传路径）与 `KB_UPLOAD_EXTENSIONS`
+ * （`src/main/ipcHandlers/tianwen/handlers.ts`，文件选择器路径）——它们服务别的入口，
+ * 不承担知识审计的上传门禁语义。
+ */
+export const KNOWLEDGE_AUDIT_UPLOADABLE_EXTENSIONS = [
+  'pdf',
+  'txt',
+  'md',
+  'markdown',
+  'docx',
+  'pptx',
+  'csv',
+  'xlsx',
+] as const;
 
 /** 解析器版本（缓存失效判断用）。 */
 export const KNOWLEDGE_AUDIT_PARSER_VERSION = '1';
@@ -467,6 +494,11 @@ export interface KnowledgeAuditSubmitBatchResponse {
   updatedCount?: number;
   /** Unsupported inputs ignored silently before task creation. */
   ignoredCount?: number;
+  /**
+   * Files above the upload size limit, ignored silently before task creation
+   * (the Tianwen upload gate applies even when auto conflict check is off).
+   */
+  oversizedCount?: number;
 }
 
 /** Which documents to retain in a conflict; exclusion applies only to pending admission records. */

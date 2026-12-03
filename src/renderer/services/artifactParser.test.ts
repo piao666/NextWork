@@ -147,6 +147,55 @@ describe('parseFileLinksFromMessage', () => {
   });
 });
 
+describe('parseFileLinksFromMessage — 链接文字是 percent-encode 路径（2026-12-02 会话 cdeedf83）', () => {
+  // 现场原文：模型把编码后的整条路径同时写进链接文字和 href。
+  const ENCODED = '/Users/wutata/NextWork/project/%E4%B8%9C%E5%8D%97%E4%BA%9A%E7%94%B5%E5%95%86%E9%A1%B9%E7%9B%AE%E7%AB%8B%E9%A1%B9%E6%96%B9%E6%A1%88.docx';
+
+  test('链接文字是编码路径时，标题回退为解码后的文件名', () => {
+    const artifacts = parseFileLinksFromMessage(`[${ENCODED}](${ENCODED})`, 'msg1', 'sess1');
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0].title).toBe('东南亚电商项目立项方案.docx');
+    expect(artifacts[0].fileName).toBe('东南亚电商项目立项方案.docx');
+    expect(artifacts[0].filePath).toBe('/Users/wutata/NextWork/project/东南亚电商项目立项方案.docx');
+  });
+
+  test('链接文字是编码路径、href 是已解码路径时，同样回退', () => {
+    const artifacts = parseFileLinksFromMessage(
+      `[${ENCODED}](/Users/wutata/NextWork/project/东南亚电商项目立项方案.docx)`,
+      'msg1',
+      'sess1',
+    );
+    expect(artifacts[0].title).toBe('东南亚电商项目立项方案.docx');
+  });
+
+  test('链接文字是可读文件名时保持原样（1130 那种文字对、href 错的情况不受影响）', () => {
+    const artifacts = parseFileLinksFromMessage(
+      `[东南亚电商项目立项方案.docx](/Users/wutata/NextWork/project/southeast-asia.docx)`,
+      'msg1',
+      'sess1',
+    );
+    expect(artifacts[0].title).toBe('东南亚电商项目立项方案.docx');
+  });
+
+  test('链接文字含百分号但不是目标的编码时保持原样', () => {
+    const artifacts = parseFileLinksFromMessage(
+      '[进度100%.docx](/Users/wutata/NextWork/project/进度100%.docx)',
+      'msg1',
+      'sess1',
+    );
+    expect(artifacts[0].title).toBe('进度100%.docx');
+  });
+
+  test('链接文字编码的是别的文件名时保持原样', () => {
+    const artifacts = parseFileLinksFromMessage(
+      `[%E5%B8%82%E5%9C%BA%E6%8A%A5%E5%91%8A.docx](/Users/wutata/NextWork/project/东南亚电商项目立项方案.docx)`,
+      'msg1',
+      'sess1',
+    );
+    expect(artifacts[0].title).toBe('%E5%B8%82%E5%9C%BA%E6%8A%A5%E5%91%8A.docx');
+  });
+});
+
 describe('parseFilePathsFromText', () => {
   test('strips leading / after file:/// protocol removal on Windows', () => {
     const content = 'output at file:///D:/project/output.pdf done';

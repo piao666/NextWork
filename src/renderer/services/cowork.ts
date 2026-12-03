@@ -255,6 +255,8 @@ export type ManualContextCompactionOutcome = {
 class CoworkService {
   private streamListenerCleanups: Array<() => void> = [];
   private initialized = false;
+  /** 进行中的配置补取，见 ensureConfigLoaded。 */
+  private configLoadInFlight: Promise<void> | null = null;
   private openClawStatus: OpenClawEngineStatus | null = null;
   private openClawStatusListeners = new Set<(status: OpenClawEngineStatus) => void>();
   private openClawEngineListenerAttached = false;
@@ -1688,10 +1690,39 @@ class CoworkService {
     return false;
   }
 
+  /**
+   * 首页发现配置还没进 redux 时补取一次。
+   *
+   * 为什么需要它：init 里的 loadConfig 只跑一次，外面套着 12s 超时闸，超时/报错只打一行
+   * warn 就把 initialized 置 true，之后没有任何人再取配置。2026-11-27 本机现场：启动
+   * 那一刻主进程忙（引擎侧 Maximum call stack 报错那一阵），getConfig 没在窗口内回来，
+   * 首页于是显示「未选择文件夹」——库里的值、IPC、首页显示其实全是好的，在 Console 里
+   * 手动再调一次 loadConfig 立刻恢复。
+   *
+   * 判据用 redux 里的 workingDirectory 为空：getConfig 返回的 workingDirectory 永远非空
+   * （库无此行时主进程兜底 ~/NextWork/project），所以空串只可能是「还没写进来」。
+   * 并发调用去重；补取失败不再抛，交给下一个触发点。
+   */
+  async ensureConfigLoaded(): Promise<void> {
+    if (store.getState().cowork.config.workingDirectory) return;
+    if (!this.configLoadInFlight) {
+      this.configLoadInFlight = this.loadConfig()
+        .catch(error => {
+          this.logDiagnostic('warn', `config reload failed: ${String(error)}`);
+        })
+        .finally(() => {
+          this.configLoadInFlight = null;
+        });
+    }
+    await this.configLoadInFlight;
+  }
+
   async loadConfig(): Promise<void> {
+    // 两个 IPC 各自容错：会话策略取不到不该连累 cowork 配置——它决定首页默认工作目录，
+    // 少了它首页就显示「未选择文件夹」。会话策略取不到时用下面的默认值。
     const [coworkResult, sessionPolicyResult] = await Promise.all([
-      window.electron?.cowork?.getConfig(),
-      window.electron?.openclaw?.sessionPolicy?.get?.(),
+      window.electron?.cowork?.getConfig().catch(() => undefined),
+      window.electron?.openclaw?.sessionPolicy?.get?.().catch(() => undefined),
     ]);
 
     if (coworkResult?.success && coworkResult.config) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
+import { stripLeakedCanvasIdPreamble } from '../../../shared/canvas/canvasIdPreamble';
 import { type CoworkGoal } from '../../../shared/cowork/goal';
 import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
@@ -66,7 +67,9 @@ const AssistantMessageItem: React.FC<{
   // 旧版引擎回放时把展示用图片引用块转成内部英文占位（`[session:history] omitted
   // image payload: …`），已经落进存量消息。展示侧逐行剥掉，不回写 DB。
   const contentWithoutInternalOmits = stripInternalMediaOmissionLines(rawContent);
-  const proposedPlan = parseProposedPlanBlock(contentWithoutInternalOmits);
+  // 模型偶尔把「新 view.id：图1: cv_…」这类卡片 id 备忘写在正文开头（几何重驱轮、无思考
+  // 通道的模型），展示侧剥掉，见 stripLeakedCanvasIdPreamble。
+  const proposedPlan = parseProposedPlanBlock(stripLeakedCanvasIdPreamble(contentWithoutInternalOmits));
   // 模型爱在结尾手打一条装饰横线(全角框线 / `---`),任务正文压根没要求 —— 展示侧统一剥掉。
   // 只动结尾的纯线条行,含汉字/字母/数字的行一律保留,详见 decorativeDivider.ts。
   const displayContent = stripTrailingDecorativeRules(

@@ -354,7 +354,9 @@ contextBridge.exposeInMainWorld('electron', {
     getState: () => ipcRenderer.invoke(DocClassifyIpc.GetState),
     getModelConfigStatus: () => ipcRenderer.invoke(DocClassifyIpc.GetModelConfigStatus),
     addFiles: () => ipcRenderer.invoke(DocClassifyIpc.AddFiles),
+    organize: () => ipcRenderer.invoke(DocClassifyIpc.Organize),
     organizeAll: () => ipcRenderer.invoke(DocClassifyIpc.OrganizeAll),
+    undoOrganize: () => ipcRenderer.invoke(DocClassifyIpc.UndoOrganize),
     placePending: () => ipcRenderer.invoke(DocClassifyIpc.PlacePending),
     moveDocument: (docId: string, eventId: string | null, newEventName?: string) =>
       ipcRenderer.invoke(DocClassifyIpc.MoveDocument, docId, eventId, newEventName),
@@ -853,6 +855,9 @@ contextBridge.exposeInMainWorld('electron', {
     // 会话工作目录只读校验（恢复弹窗数据腿，详见 main.ts 该 handler 的注释）。
     verifyWorkingDirectory: (sessionId: string) =>
       ipcRenderer.invoke(CoworkIpcChannel.VerifySessionWorkingDirectory, sessionId),
+    // 主 agent 新建对话将用的默认工作目录：上次工作目录还在就是它，被删了则是默认 project 目录。
+    resolveNewSessionWorkingDirectory: () =>
+      ipcRenderer.invoke(CoworkIpcChannel.ResolveNewSessionWorkingDirectory),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1563,6 +1568,7 @@ contextBridge.exposeInMainWorld('electron', {
     getPath: () => ipcRenderer.invoke('log:getPath'),
     openFolder: () => ipcRenderer.invoke('log:openFolder'),
     exportZip: () => ipcRenderer.invoke('log:exportZip'),
+    exportWorkshopScanText: () => ipcRenderer.invoke('log:exportWorkshopScanText'),
     fromRenderer: (level: string, tag: string, message: string) =>
       ipcRenderer.send('log:fromRenderer', level, tag, message),
   },

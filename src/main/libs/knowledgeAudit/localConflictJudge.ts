@@ -18,54 +18,16 @@ import {
   KnowledgeRelationType as Relation,
   type LocalKnowledgeClaim,
 } from '../../../shared/knowledgeAudit/constants';
+import {
+  ClaimValueKind,
+  claimValueKind,
+  isNonComparableClaim,
+  valuesComparable,
+  valuesEquivalent,
+} from './claimSemantics';
 
-// ---------------------------------------------------------------------------
-// 单位归一化（开发方案 §10.2）
-// ---------------------------------------------------------------------------
-
-interface NormalizedValue {
-  normalized: number;
-  unit: string;
-}
-
-const TIME_UNIT_TO_MS: Record<string, number> = {
-  毫秒: 1,
-  微秒: 0.001,
-  秒: 1000,
-  分钟: 60_000,
-  小时: 3_600_000,
-  天: 86_400_000,
-  周: 604_800_000,
-  月: 2_592_000_000,
-  年: 31_536_000_000,
-};
-
-const COUNT_UNITS = new Set(['个', '次', '条', '台', '张', '页', '份', '人']);
-
-const STORAGE_UNIT_TO_BYTES: Record<string, number> = {
-  GB: 1024 ** 3,
-  MB: 1024 ** 2,
-  KB: 1024,
-  kB: 1024,
-};
-
-/** 数值 + 单位归一化；无法归一化时原样返回。 */
-export function normalizeClaimValue(value: number, unit?: string): NormalizedValue {
-  if (!unit) return { normalized: value, unit: 'count' };
-  if (TIME_UNIT_TO_MS[unit] !== undefined) {
-    return { normalized: value * TIME_UNIT_TO_MS[unit], unit: 'ms' };
-  }
-  if (STORAGE_UNIT_TO_BYTES[unit] !== undefined) {
-    return { normalized: value * STORAGE_UNIT_TO_BYTES[unit], unit: 'bytes' };
-  }
-  if (COUNT_UNITS.has(unit)) {
-    return { normalized: value, unit: 'count' };
-  }
-  if (unit === '万') return { normalized: value * 10_000, unit: 'count' };
-  if (unit === '亿') return { normalized: value * 100_000_000, unit: 'count' };
-  if (unit === '元') return { normalized: value, unit: 'money' };
-  return { normalized: value, unit };
-}
+// 单位归一化仍在 claimSemantics（取值比较共用）；此处保留导出以兼容既有调用方。
+export { normalizeClaimValue } from './claimSemantics';
 
 // ---------------------------------------------------------------------------
 // 裁决输入 / 输出
@@ -99,8 +61,6 @@ const subjectKey = (subject: string): string => subject.trim().toLowerCase().rep
 
 const valueText = (claim: LocalKnowledgeClaim): string =>
   `${claim.value ?? 'null'}${claim.unit ?? ''}`;
-
-const isNumeric = (value: unknown): value is number => typeof value === 'number' && !Number.isNaN(value);
 
 // ---------------------------------------------------------------------------
 // 范围 / 时间重叠
@@ -198,32 +158,29 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
     leftClaim.status === KnowledgeClaimStatusSignal.VersionSignal
     || rightClaim.status === KnowledgeClaimStatusSignal.VersionSignal;
 
-  // 值兼容性。
-  let valuesCompatible: boolean | 'unknown' = 'unknown';
-  if (leftClaim.normalizedValue !== undefined && rightClaim.normalizedValue !== undefined) {
-    // 模型给出的规范可比值优先：时间/容量/金额已换算、开关已归一到 true/false、
-    // 枚举已规范 —— 「1 分钟」与「60 秒」在这里判为同一值，不再各写各的字符串。
-    valuesCompatible = String(leftClaim.normalizedValue).trim() === String(rightClaim.normalizedValue).trim();
-  } else if (isNumeric(leftClaim.value) && isNumeric(rightClaim.value)) {
-    const leftNorm = normalizeClaimValue(leftClaim.value, leftClaim.unit);
-    const rightNorm = normalizeClaimValue(rightClaim.value, rightClaim.unit);
-    valuesCompatible = leftNorm.unit === rightNorm.unit && leftNorm.normalized === rightNorm.normalized;
-  } else if (typeof leftClaim.value === 'string' && typeof rightClaim.value === 'string') {
-    valuesCompatible = leftClaim.value.trim() === rightClaim.value.trim();
-  } else {
-    valuesCompatible = leftClaim.value === rightClaim.value;
+  // 文档自身元信息与标识符（版本号、发布日期、配置路径、URL）不参与冲突判定。
+  // 这是误报的主要来源：两篇无关文档都会写「最后更新：某日」「版本 v2.x」，
+  // 旧逻辑会把它们当成同一属性的不同取值。
+  if (isNonComparableClaim(leftClaim) || isNonComparableClaim(rightClaim)) {
+    return {
+      ...base,
+      relationType: Relation.Related,
+      confidence: 0.4,
+      scopeOverlap,
+      timeOverlap,
+      reason: '文档元信息或标识符，不参与冲突判定',
+      recommendation: 'none',
+    };
   }
 
-  // 状态相反（允许/禁止、启用/禁用）。
+  // 状态相反（允许/禁止、启用/禁用）优先于取值类型判断。
   const polarityConflict =
     (leftClaim.polarity === 'positive' && rightClaim.polarity === 'negative')
     || (leftClaim.polarity === 'negative' && rightClaim.polarity === 'positive');
 
-  // 相同值 → same_fact。置信度分层：
-  // 1.0 = 文件 SHA-256 相同（内容完全一致）；
-  // 0.9 = 归一化值 + 范围 + 极性全部一致；
-  // 0.85 = 值兼容但范围/极性有差异。
-  if (valuesCompatible === true && !polarityConflict) {
+  // 取值等价 → same_fact。等价包括归一化值相同、分隔符差异（product.json /
+  // productjson）和错别字/OCR 级差异（qwen3.6-flash / qwen3.6-f1ash）。
+  if (valuesEquivalent(leftClaim, rightClaim) && !polarityConflict) {
     const identicalFiles = Boolean(left.fileHash && right.fileHash && left.fileHash === right.fileHash);
     const fullyMatchingClaim = scopeOverlap && leftClaim.polarity === rightClaim.polarity;
     return {
@@ -239,14 +196,17 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
     };
   }
 
-  // 版本演进优先（§10.2：有效期不重叠或明确版本词时优先识别为版本演进）。
-  // §8.3：supersedes 同样要求双边原文证据，缺失时只能输出 uncertain。
-  if (versionSignal || timeOverlap === 'no') {
+  const leftKind = claimValueKind(leftClaim);
+  const rightKind = claimValueKind(rightClaim);
+
+  // 版本演进信号：明确的「替代/修订/以本版本为准」不是冲突。
+  // 必须在等价判断之后：同一取值上的「修订」措辞不应把相同事实判成替代。
+  if (versionSignal) {
     if (!evidenceBothSides) {
       return {
         ...base,
         relationType: Relation.Uncertain,
-        confidence: 0.6,
+        confidence: 0.55,
         scopeOverlap,
         timeOverlap,
         reason: '存在版本演进信号但缺少双边原文证据，无法确认替代关系',
@@ -259,16 +219,70 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
       confidence: 0.85,
       scopeOverlap,
       timeOverlap,
-      reason: versionSignal
-        ? '内容包含明确的版本演进信号（替代/修订/以本版本为准）'
-        : '有效时间不重叠，新旧版本先后生效',
+      reason: '内容包含明确的版本演进信号（替代/修订/以本版本为准）',
       recommendation: 'suggest_supersedes',
     };
   }
 
-  // 真实冲突判定（§10.3 七条件；timeOverlap === 'no' 已由版本演进分支处理）。
-  const conflictCandidate = valuesCompatible === false || polarityConflict;
-  if (conflictCandidate && scopeOverlap) {
+  // 版本号差异只记录，不按冲突阻断：同一文档的版本演进由文档级版本族处理，
+  // 跨文档的版本号差异（发布说明、依赖版本等）不足以证明两份知识互相矛盾。
+  if (leftKind === ClaimValueKind.Version || rightKind === ClaimValueKind.Version) {
+    return {
+      ...base,
+      relationType: Relation.Uncertain,
+      confidence: 0.55,
+      scopeOverlap,
+      timeOverlap,
+      reason: '版本号不同，仅记录版本差异，不判定为冲突',
+      recommendation: 'none',
+    };
+  }
+
+  // 日期取值按普通可比较值处理：文档元信息日期（发布日期/更新时间）已在上面
+  // 过滤；业务日期（上线/生效/截止）不同是真实差异，仍走冲突判定。
+  // 有效期明确不重叠时由下面的 timeOverlap === 'no' 分支判为版本演进。
+
+  // 取值类型/单位族/粒度不可比（如自由文本 vs 数字、时间 vs 计数）：
+  // 只能视为不同侧面的描述，不能判定为冲突。
+  if (!valuesComparable(leftClaim, rightClaim) && !polarityConflict) {
+    return {
+      ...base,
+      relationType: Relation.Complements,
+      confidence: 0.6,
+      scopeOverlap,
+      timeOverlap,
+      reason: '取值类型或粒度不可比，按不同表述处理',
+      recommendation: 'none',
+    };
+  }
+
+  // 版本演进优先（§10.2：有效期不重叠或明确版本词时优先识别为版本演进）。
+  // §8.3：supersedes 同样要求双边原文证据，缺失时只能输出 uncertain。
+  if (timeOverlap === 'no') {
+    if (!evidenceBothSides) {
+      return {
+        ...base,
+        relationType: Relation.Uncertain,
+        confidence: 0.55,
+        scopeOverlap,
+        timeOverlap,
+        reason: '有效时间不重叠但缺少双边原文证据，无法确认替代关系',
+        recommendation: 'request_confirmation',
+      };
+    }
+    return {
+      ...base,
+      relationType: Relation.Supersedes,
+      confidence: 0.85,
+      scopeOverlap,
+      timeOverlap,
+      reason: '有效时间不重叠，新旧版本先后生效',
+      recommendation: 'suggest_supersedes',
+    };
+  }
+
+  // 真实冲突判定（§10.3 七条件）。
+  if (scopeOverlap) {
     if (!evidenceBothSides) {
       // 缺少双边证据 → 只能 uncertain（§8.3）。
       return {
@@ -295,27 +309,14 @@ export function judgeClaimPair(left: JudgeClaimSide, right: JudgeClaimSide): Jud
   }
 
   // 范围不重叠的值差异 → 互补。
-  if (conflictCandidate && !scopeOverlap) {
-    return {
-      ...base,
-      relationType: Relation.Complements,
-      confidence: 0.8,
-      scopeOverlap,
-      timeOverlap,
-      reason: '适用范围不同，降低冲突概率',
-      recommendation: 'none',
-    };
-  }
-
-  // 时间不确定 + 值不兼容 → uncertain。
   return {
     ...base,
-    relationType: Relation.Uncertain,
-    confidence: 0.55,
+    relationType: Relation.Complements,
+    confidence: 0.8,
     scopeOverlap,
     timeOverlap,
-    reason: '值不兼容但时间有效性无法判断',
-    recommendation: 'request_confirmation',
+    reason: '适用范围不同，降低冲突概率',
+    recommendation: 'none',
   };
 }
 

@@ -168,6 +168,30 @@ describe('fixWidgetGroupedBarLayout', () => {
     const line = FIELD_0FF.replace('data-chart="bar"', 'data-chart="line"');
     expect(fixWidgetGroupedBarLayout(line).fixed).toBe(0);
   });
+
+  // 2026-12-01 春节旅游「日均热度仍高于2025年」：左块日均出游（0–8000）、右块日均花费（0–1000）并排，
+  // 类目都是 2025年 / 2026年。之前按 data-x 把两块的柱凑成一组，四根柱全挤进左块，右块只剩空轴。
+  const SMALL_MULTIPLES = '<svg data-chart="bar" viewBox="0 0 680 300">'
+    + '<line x1="60" y1="20" x2="60" y2="240"/><line x1="60" y1="240" x2="300" y2="240"/>'
+    + '<line x1="380" y1="20" x2="380" y2="240"/><line x1="380" y1="240" x2="620" y2="240"/>'
+    + '<rect x="100" y="68" width="60" height="172" data-x="2025年" data-y="6262.5" data-series="日均出游"/>'
+    + '<rect x="200" y="58" width="60" height="182" data-x="2026年" data-y="6622.2" data-series="日均出游"/>'
+    + '<rect x="420" y="54" width="60" height="186" data-x="2025年" data-y="846.3" data-series="日均花费"/>'
+    + '<rect x="520" y="44" width="60" height="196" data-x="2026年" data-y="892.8" data-series="日均花费"/>'
+    + '<text x="130" y="258" text-anchor="middle">2025年</text><text x="230" y="258" text-anchor="middle">2026年</text>'
+    + '<text x="450" y="258" text-anchor="middle">2025年</text><text x="550" y="258" text-anchor="middle">2026年</text>'
+    + '</svg>';
+
+  test('并排两块小图（各自 y 轴、各自类目标签）不当分组柱重排', () => {
+    expect(fixWidgetGroupedBarLayout(SMALL_MULTIPLES)).toEqual({ code: SMALL_MULTIPLES, fixed: 0 });
+  });
+
+  test('并排小图只写一份类目标签时，靠夹在中间的 y 轴认出来', () => {
+    const oneLabelRow = SMALL_MULTIPLES
+      .replace('<text x="450" y="258" text-anchor="middle">2025年</text>', '')
+      .replace('<text x="550" y="258" text-anchor="middle">2026年</text>', '');
+    expect(fixWidgetGroupedBarLayout(oneLabelRow).fixed).toBe(0);
+  });
 });
 
 describe('findAxisScaleIssues 堆叠判定', () => {

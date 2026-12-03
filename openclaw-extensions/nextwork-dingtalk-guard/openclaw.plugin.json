@@ -1,0 +1,13 @@
+{
+  "id": "nextwork-dingtalk-guard",
+  "name": "NextWork DingTalk Attendance Guard",
+  "description": "Blocks DingTalk attendance queries that target an account other than the signed-in user.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

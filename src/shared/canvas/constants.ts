@@ -178,6 +178,26 @@ export const CanvasLayerPalette = {
   EmphasisMixPct: 50,
 } as const;
 
+/**
+ * 雷达图系列多边形填充的唯一数值来源（2026-11-30）。常驻提示词与出图后的程序修正
+ * （widgetRadarFix）同源。
+ *
+ * 现场（诊断包 bd352e19「PDF 工具对比雷达图」）：系列多边形按「形状填充」写成
+ * `color-mix(in srgb, #3b82f6 12%, var(--card))`——与卡片底色混出来的是不透明浅色，
+ * 12% 几乎全白，最后画的多边形把先画的整块盖住，四个系列只看得出一块浅蓝。
+ * 雷达图多边形必然互相重叠，填充必须与 `transparent` 混合（真半透明）。
+ */
+export const CanvasRadarPalette = {
+  /** 普通系列填充：描边色占比（%），其余透明。 */
+  FillMixPct: 20,
+  /** 强调系列（描边最粗的那一个）填充：描边色占比（%）。 */
+  EmphasisFillMixPct: 32,
+} as const;
+
+/** `color-mix(in srgb, <color> N%, transparent)`：半透明填充，重叠处仍能看到下层。 */
+export const canvasAlphaColor = (color: string, pct: number): string =>
+  `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+
 /** `color-mix(in srgb, var(--x) N%, var(--card))`；N ≥ 100 时直接返回 `var(--x)`。 */
 export const canvasMixColor = (token: string, pct: number): string =>
   pct >= 100 ? `var(${token})` : `color-mix(in srgb, var(${token}) ${pct}%, var(--card))`;
