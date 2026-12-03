@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import {
@@ -2256,5 +2256,111 @@ describe('对话轮被应用退出打断 → 可重试的错误', () => {
       metadata: { kind: 'interrupted_turn' },
     });
     expect(resolveActiveCoworkError([...transcript(), legacyGray])).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-03 普通对话轮跑满硬上限被停掉 → 走 warning 的可重试报错
+// 诊断包「docx 简述周五北京天气-超时无模型名」（Win 测试机 1.2.1）：模型读了 docx
+// 技能、读了教程、找到天气技能目录，然后一次模型请求发出后上游不回、两段都没有
+// 超时保护，白挂 58 分钟被 1 小时硬上限掐掉，一个字都没产出。
+// 用户原话三连：「报错不是应该走 warning 组件么」「报错信息过长是啥玩野」「人家用户
+// 以为内容超长实际上一个也没输出」。
+// ---------------------------------------------------------------------------
+describe('对话轮跑满硬上限被停掉 → 走 warning 的可重试报错', () => {
+  // 主进程落库时已把 {{minutes}} 替换成实际时长（取自 agentTimeoutSeconds，默认 3600s）。
+  const timeoutCopy = '这一轮没有跑完，也没有产出任何结果：任务运行超过 60 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。';
+  /** 诊断包里的真实形状：用户提问 → 模型思考 → 读技能/读教程/查目录（4 次工具调用全部成功）。 */
+  const transcript = (): CoworkMessage[] => [
+    message({
+      id: 'a5370d80', type: 'user', timestamp: 1796210691845,
+      content: '帮我生成一个 docx 文件，简述周五北京天气',
+    }),
+    message({
+      id: 'c73941f9', type: 'assistant', timestamp: 1796211201249,
+      content: '用户要求生成一个 docx 文件，简述周五北京天气。让我先读取 docx 技能，同时查询天气。',
+      metadata: { isThinking: true, isStreaming: false, isFinal: true },
+    }),
+    message({
+      id: 'call_cc2844ef', type: 'tool_use', timestamp: 1796211201314,
+      content: 'Using tool: read',
+      metadata: { toolName: 'read', toolInput: { path: 'C:\Users\TWT\AppData\Roaming\NextWorkTest\SKILLs\docx\SKILL.md' }, toolUseId: 'call_cc2844ef' },
+    }),
+    message({
+      id: 'call_c63a7aca', type: 'tool_use', timestamp: 1796212738128,
+      content: 'Using tool: exec',
+      metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_c63a7aca' },
+    }),
+    message({
+      id: 'exec-result', type: 'tool_result', timestamp: 1796212739158,
+      content: 'weather C:\Users\TWT\AppData\Roaming\NextWorkTest\SKILLs\weather',
+    }),
+  ];
+  const timeoutNotice = (): CoworkMessage => message({
+    id: 'timeout-notice',
+    type: 'system',
+    // 诊断包里这一条的时间戳：距最后一次工具结果 3471 秒。
+    timestamp: 1796214330568,
+    content: timeoutCopy,
+    metadata: {
+      kind: 'interrupted_turn',
+      isError: true,
+      error: timeoutCopy,
+      errorKey: CoworkErrorI18nKey.TurnTimedOut,
+    },
+  });
+
+  test('修复前（诊断包里的库形态）：确实弹不出 warning —— 这就是用户看到的问题', () => {
+    // 旧写法把它落成一条 type: 'assistant' + metadata.isTimeout 的普通回复，
+    // 渲染层没有任何分支认 isTimeout → resolveActiveCoworkError 为 null，
+    // 它成了正文里一段文字，外面套着「已完成 · 1h 0m」。钉住这个事实。
+    const legacy = message({
+      id: 'legacy-timeout', type: 'assistant', timestamp: 1796214330568,
+      content: '[任务超时] 任务因超过最大允许时长而被自动停止。你可以继续对话以从中断处继续。',
+      metadata: { isTimeout: true },
+    });
+    expect(resolveActiveCoworkError([...transcript(), legacy])).toBeNull();
+  });
+
+  test('修复后：输入框上方弹 warning，带重试', () => {
+    const active = resolveActiveCoworkError([...transcript(), timeoutNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(timeoutCopy);
+    // 普通对话轮：重试 = 重发原来那条用户消息，不是重跑定时任务。
+    expect(active?.retryPrompt).toContain('帮我生成一个 docx 文件，简述周五北京天气');
+    expect(active?.cronJobId).toBeNull();
+    // 消息流里那条不再重复渲染成第二张卡（上抬 warning 后两处收敛成一处）。
+    expect(active?.suppressedMessageIds).toEqual(['timeout-notice']);
+  });
+
+  test('文案先说「没有产出」，不说「超过最大允许时长」', () => {
+    // 用户原话「人家用户以为内容超长实际上一个也没输出」：旧文案让人以为输出太长被截断。
+    const copy = i18nService.t(CoworkErrorI18nKey.TurnTimedOut);
+    expect(copy).not.toBe(CoworkErrorI18nKey.TurnTimedOut);
+    expect(copy).toContain('没有产出任何结果');
+    expect(copy).not.toContain('最大允许时长');
+    expect(copy).not.toContain('[任务超时]');
+    // 两条出路都要给：继续对话（可能已做了一部分）与重试。
+    expect(copy).toContain('继续对话');
+    expect(copy).toContain('重试');
+  });
+
+  test('新 key 不在任何一个「不弹 warning」的集合里', () => {
+    // 进任何一个集合 warning 都不弹（判据见 hasNamedCause 首行与 resolveActiveCoworkError）。
+    // 这条是防回归：以后有人把它归进「系统级」就等于白修。
+    const stored = timeoutNotice();
+    const classified = classifyErrorKey((stored.metadata?.error as string) ?? '');
+    expect(classified === null || classified === CoworkErrorI18nKey.TurnTimedOut).toBe(true);
+    // 直接验证结果：带这个 errorKey 的报错就是当前执行报错。
+    expect(resolveActiveCoworkError([...transcript(), stored])).not.toBeNull();
+  });
+
+  test('用户继续对话后：超时报错属于历史，不再拦在输入框上方', () => {
+    const later = [
+      ...transcript(),
+      timeoutNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796214400000, content: '继续' }),
+    ];
+    expect(resolveActiveCoworkError(later)).toBeNull();
   });
 });

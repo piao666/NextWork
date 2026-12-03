@@ -22854,21 +22854,39 @@ this.logAssistantModelLabel(
     }
     if (!this.isPrewarmTurnActive(turn) && !turn.stopRequested && !this.manuallyStoppedSessions.has(sessionId)) {
       // The run was aborted without user request — most likely a timeout.
-      // Add a visible hint so the user knows the task was interrupted.
+      // 【2026-12-03 用户口径】这一轮是**被硬上限停掉的失败**，必须走报错条 + 输入框上方的
+      // warning 组件，不能当成一条普通回复。诊断包「docx 简述周五北京天气-超时无模型名」
+      // （Win 测试机 1.2.1）：模型一次请求发出后上游不回、两段都没有超时保护，白挂
+      // 58 分钟后被掐掉；此前这里落的是 `type: 'assistant' + metadata.isTimeout`，
+      // 渲染侧没有任何地方认 isTimeout → 它成了正文里一段文字，外面套着「已完成 · 1h 0m」，
+      // 既没有红卡、warning 也不弹，旧文案「超过最大允许时长」还让人以为输出太长被截断。
+      // 现在与 TurnInterruptedByAppRestart 同一形态落库（key 的口径见枚举上的注释）。
+      const timeoutMinutes = Math.max(1, Math.round(this.agentTimeoutSeconds / 60));
+      const timeoutError = t('coworkErrorTurnTimedOut', { minutes: timeoutMinutes });
       console.warn(
-        `[AbortDiag] showing timeout hint to user`,
+        `[AbortDiag] surfacing turn-timeout error to user`,
         `sessionId=${sessionId}`,
         `runId=${turn.runId}`,
         `elapsed=${elapsedSec}s`,
+        `limitSeconds=${this.agentTimeoutSeconds}`,
         `turnToken=${turn.turnToken}`,
       );
       const hintMessage = this.store.addMessage(sessionId, {
-        type: 'assistant',
-        content: t('taskTimedOut'),
-        metadata: { isTimeout: true },
+        type: 'system',
+        content: timeoutError,
+        metadata: {
+          kind: CoworkSystemMessageKind.InterruptedTurn,
+          error: timeoutError,
+          errorKey: CoworkErrorI18nKey.TurnTimedOut,
+          isError: true,
+        },
       });
+      // 会话标成 error：左侧列表的红叉只认会话状态，与其它失败轮同一个样子
+      // （上面那行 updateSession(idle) 覆盖「用户手动停止」等正常情形，不能动它的条件）。
+      this.store.updateSession(sessionId, { status: 'error' });
       this.emit('message', sessionId, hintMessage);
-      this.emit('complete', sessionId, turn.runId);
+      // 报错而不是完成：界面据此把这一轮收成失败态，warning 才有数据源。
+      this.emit('error', sessionId, timeoutError, turn.runId);
     }
     const abortedSessionKey = turn.sessionKey;
     this.cleanupSessionTurn(sessionId);

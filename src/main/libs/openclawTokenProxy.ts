@@ -172,6 +172,45 @@ export const ENDPOINT_CLOSED_FRESHNESS_MS = RECENT_QUOTA_ERROR_TTL_MS;
  * 的机会越大（后果只是多补跑一轮，但没必要放那么宽）。
  */
 export const PROXY_STREAM_TRUNCATION_FRESHNESS_MS = 60_000;
+
+/**
+ * 【2026-12-03】代理转发上游的两道超时。此前 `forwardRequest` 的 `net.fetch` 不带任何
+ * 中止信号，读流循环也没有空闲看门狗 —— 上游一旦吊住，这个请求就永远挂着。
+ *
+ * 现场（诊断包「docx 简述周五北京天气-超时无模型名」，Win 测试机 1.2.1）：19:27:39
+ * 代理把一次 qwen3.6-plus 请求转发给上游，之后引擎与代理两边都再没有这次请求的
+ * 任何记录 —— 没有响应、没有错误、也没有超时。那一轮于是白挂 58 分钟，直到被
+ * 1 小时的任务硬上限掐掉，一个字都没产出。
+ *
+ * 为什么代理这边必须自己兜：引擎侧日志虽然写着 `timeoutMs=600000`，但那个值只在
+ * 配置了网络代理策略时才经 dispatcher 生效（见 openclaw fetch-guard.ts 里
+ * `...(dispatcher ? { dispatcher } : {})` 那段）；现场是 `proxy=none`，请求上实际
+ * 没有任何超时。两段都没有保护，任何一段补上都能避免这种白等。
+ *
+ * 取值：比引擎侧的模型超时（openclawConfigSync 的
+ * `OPENCLAW_LOBSTERAI_MODEL_TIMEOUT_SECONDS = 600`，此处不 import —— 那个模块已经
+ * import 了本文件，反向引用会形成循环依赖）**宽 60 秒**。让引擎先超时：它知道这一轮
+ * 还要不要继续，能正常落「模型响应超时」并带重试入口；代理这道只是引擎超时失效时的
+ * 兜底，不该抢在引擎前面把请求掐断。两个值要一起改。
+ */
+const UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS = 660_000;
+/**
+ * 流式响应的**空闲**上限：上游回完响应头之后，连续这么久一个字节都不吐就断开。
+ * 与上面同值 —— 正常的模型请求在首包之前本来就可能思考几十秒到几分钟，取短了会
+ * 误杀「还在思考」的健康请求；取与整体上限相同，只兜「彻底不回数据」这一种形态。
+ * 每收到一块数据就重置，所以长输出不受影响。
+ */
+const UPSTREAM_STREAM_IDLE_TIMEOUT_MS = UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS;
+/** 超时发生时写给下游的原因，进引擎日志，便于与上游真错误区分。 */
+const UPSTREAM_TIMEOUT_ERROR_CODE = 'ETIMEDOUT';
+function createUpstreamTimeoutError(stage: 'headers' | 'idle'): Error {
+  const error = new Error(
+    `OpenClawTokenProxy upstream ${stage === 'headers' ? 'response headers' : 'stream idle'}`
+    + ` timed out after ${stage === 'headers' ? UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS : UPSTREAM_STREAM_IDLE_TIMEOUT_MS}ms`,
+  );
+  (error as Error & { code?: string }).code = UPSTREAM_TIMEOUT_ERROR_CODE;
+  return error;
+}
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 /**
  * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
@@ -1803,11 +1842,42 @@ async function forwardRequest(
     clientVersion,
   );
 
-  const resp = await net.fetch(url, {
-    method,
-    headers,
-    body: body.length > 0 ? new Uint8Array(body) : undefined,
-  });
+  // 【2026-12-03】第一道：等响应头的上限。上游连响应头都不回时，net.fetch 的 await
+  // 会永远挂起（现场形态）。
+  //
+  // ⚠️ 必须用「拿到响应头就撤掉」的手动定时器，**不能**写成
+  // `signal: AbortSignal.timeout(N)`：那个信号按绝对时间触发，与流是否空闲无关。
+  // net.fetch 在响应头到达时就 resolve，而 body 是之后才流式读取的 —— 信号若继续
+  // 挂在请求上，一次总时长超过 N 的健康长回答会在读到一半时被掐断。所以定时器只在
+  // 「发出请求 → 响应头到达」这一段存在，之后读流由第二道（空闲看门狗）负责，
+  // 见 pipeStreamingResponseWithQuotaScan。
+  const headersTimeoutController = new AbortController();
+  const headersTimeoutTimer = setTimeout(() => {
+    console.error(
+      `[OpenClawTokenProxy] upstream timeout stage=headers waitedMs=${UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS}`
+      + ` url=${url}`,
+    );
+    headersTimeoutController.abort(createUpstreamTimeoutError('headers'));
+  }, UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS);
+  let resp: Awaited<ReturnType<typeof net.fetch>>;
+  try {
+    resp = await net.fetch(url, {
+      method,
+      headers,
+      body: body.length > 0 ? new Uint8Array(body) : undefined,
+      signal: headersTimeoutController.signal,
+    });
+  } catch (error: unknown) {
+    // 定时器触发时 abort(reason) 的 reason 就是原样抛出的那个 Error；Chromium 在某些
+    // 路径上会把它包一层 AbortError，这里按信号是否已触发来认，不靠错误文案猜。
+    if (headersTimeoutController.signal.aborted) {
+      throw headersTimeoutController.signal.reason ?? createUpstreamTimeoutError('headers');
+    }
+    throw error;
+  } finally {
+    // 响应头到了（或请求失败）：这道超时的职责结束，绝不能让它约束后面的流式读取。
+    clearTimeout(headersTimeoutTimer);
+  }
 
   const contentType = resp.headers.get('content-type') || '';
   const isStream = contentType.includes('text/event-stream');
@@ -2013,13 +2083,20 @@ function pipeStreamingResponseWithQuotaScan(
   // error payload). Anything else is a truncated stream and must not be
   // presented to the client as a cleanly completed response.
   const scanState = createProxySSEStreamScanState();
+  // 【2026-12-03】流式响应的空闲看门狗（语义与取值见 createUpstreamStreamIdleWatchdog）。
+  const idleWatchdog = createUpstreamStreamIdleWatchdog(res);
 
   if (isNodeReadableStream(body)) {
-    pipeNodeReadableResponseWithQuotaScan(body, res, scanState);
+    pipeNodeReadableResponseWithQuotaScan(body, res, scanState, idleWatchdog);
     return;
   }
 
-  pipeWebReadableResponseWithQuotaScan(body as unknown as ReadableStream<Uint8Array>, res, scanState);
+  pipeWebReadableResponseWithQuotaScan(
+    body as unknown as ReadableStream<Uint8Array>,
+    res,
+    scanState,
+    idleWatchdog,
+  );
 }
 
 // Destroying the response mid-stream aborts the chunked encoding, so the
@@ -2120,20 +2197,70 @@ function abortProxyResponseAfterReadError(
   abortProxyResponse(res);
 }
 
+/**
+ * 【2026-12-03】第二道：流式响应的空闲看门狗。上游回了响应头之后若不再吐数据，
+ * 读流循环里的下一次读取会永远挂起 —— 引擎与代理两边都没有记录（现场形态）。
+ *
+ * 语义是**空闲**而不是总时长：每读到一块数据就重置，所以再长的输出也不会被误杀，
+ * 只兜「连续 UPSTREAM_STREAM_IDLE_TIMEOUT_MS 一个字节都没有」这一种形态。
+ * 触发后销毁给下游的响应：引擎一侧看到的是连接被断开（与上游断流同一个表现），
+ * 会按它既有的截断/传输错误处理，而不是继续干等。
+ *
+ * 返回的 touch() 在每次读到数据后调用；done() 在流结束/出错后调用以停表。
+ */
+function createUpstreamStreamIdleWatchdog(res: http.ServerResponse): { touch: () => void; done: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let firstChunkSeen = false;
+  const arm = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      console.error(
+        `[OpenClawTokenProxy] upstream timeout stage=stream-idle`
+        + ` idleMs=${UPSTREAM_STREAM_IDLE_TIMEOUT_MS} firstChunkSeen=${firstChunkSeen}`
+        + ` downstreamDestroyed=${res.destroyed}`,
+      );
+      abortProxyResponse(res);
+    }, UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+  };
+  // 创建即启动：从「响应头到达」到「第一块数据」之间也算空闲（上游回了头却迟迟不吐
+  // 首包，同样会挂住读流循环）。若只在 touch() 里 arm，这一段就是空的。
+  arm();
+  return {
+    touch: () => {
+      firstChunkSeen = true;
+      arm();
+    },
+    done: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
+/** 读流传入的两个读流函数共用的看门狗句柄。 */
+type UpstreamIdleWatchdog = ReturnType<typeof createUpstreamStreamIdleWatchdog>;
+
 function pipeNodeReadableResponseWithQuotaScan(
   stream: NodeJS.ReadableStream,
   res: http.ServerResponse,
   scanState?: ProxySSEStreamScanState,
+  idleWatchdog?: UpstreamIdleWatchdog,
 ): void {
   const decoder = new TextDecoder();
   let sseBuffer = '';
 
   observeProxyResponseClose(res, scanState);
+  // 下游（引擎）先断开时看门狗也该停表，否则会在一个已关闭的响应上再打一行超时日志。
+  res.on('close', () => idleWatchdog?.done());
   res.on('error', (err) => {
     console.debug('[OpenClawTokenProxy] response write error:', err);
   });
 
   stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+    idleWatchdog?.touch();
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     sseBuffer = scanProxySSEBufferForQuotaError(
       sseBuffer + decoder.decode(buffer, { stream: true }),
@@ -2144,12 +2271,14 @@ function pipeNodeReadableResponseWithQuotaScan(
   });
 
   stream.on('end', () => {
+    idleWatchdog?.done();
     const tail = decoder.decode();
     flushProxySSEBufferForQuotaError(sseBuffer + tail, Date.now(), scanState);
     endProxyResponseAfterScan(res, scanState);
   });
 
   stream.on('error', (err) => {
+    idleWatchdog?.done();
     flushProxySSEBufferForQuotaError(sseBuffer + decoder.decode(), Date.now(), scanState);
     abortProxyResponseAfterReadError(res, err, scanState);
   });
@@ -2159,12 +2288,14 @@ function pipeWebReadableResponseWithQuotaScan(
   webStream: ReadableStream<Uint8Array>,
   res: http.ServerResponse,
   scanState?: ProxySSEStreamScanState,
+  idleWatchdog?: UpstreamIdleWatchdog,
 ): void {
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
 
   observeProxyResponseClose(res, scanState);
+  res.on('close', () => idleWatchdog?.done());
   res.on('error', (err) => {
     console.debug('[OpenClawTokenProxy] response write error:', err);
   });
@@ -2172,12 +2303,14 @@ function pipeWebReadableResponseWithQuotaScan(
   const pump = (): void => {
     reader.read().then(({ done, value }) => {
       if (done) {
+        idleWatchdog?.done();
         const tail = decoder.decode();
         flushProxySSEBufferForQuotaError(sseBuffer + tail, Date.now(), scanState);
         endProxyResponseAfterScan(res, scanState);
         return;
       }
 
+      idleWatchdog?.touch();
       sseBuffer = scanProxySSEBufferForQuotaError(
         sseBuffer + decoder.decode(value, { stream: true }),
         Date.now(),
@@ -2186,6 +2319,7 @@ function pipeWebReadableResponseWithQuotaScan(
       writeProxyResponseChunk(res, value);
       pump();
     }).catch((err) => {
+      idleWatchdog?.done();
       flushProxySSEBufferForQuotaError(sseBuffer + decoder.decode(), Date.now(), scanState);
       abortProxyResponseAfterReadError(res, err, scanState);
     });
@@ -2206,6 +2340,13 @@ export const __openClawTokenProxyTestUtils = {
   scanProxySSEBufferForQuotaError,
   flushProxySSEBufferForQuotaError,
   rememberQuotaError,
+  // [2026-12-03] 转发上游的两道超时（见 UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS 的注释）。
+  // forwardRequest 直接测：net.fetch 在测试里是 vi.fn()，可以操纵它何时 resolve，
+  // 配合假定时器验证「到点中止」与「响应头先到则撤表」。
+  forwardRequest,
+  createUpstreamStreamIdleWatchdog,
+  UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS,
+  UPSTREAM_STREAM_IDLE_TIMEOUT_MS,
   // 「endpoint 已被上游关闭」的取证入口 —— 生产调用点只有 pipeUpstreamErrorResponse
   // 的两个分支（非 2xx 才扫）。导出来是为了单测能直接喂 body、直接看槽位，
   // 不必搭一个真的 http.ServerResponse。

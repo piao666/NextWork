@@ -150,8 +150,6 @@ browserCredentialApprovalHeader: '保存的登录信息',
     nimQChat: '圈组',
     nimGroup: '群聊',
 
-    // Timeout hint
-    taskTimedOut: '[任务超时] 任务因超过最大允许时长而被自动停止。你可以继续对话以从中断处继续。',
     imSessionStoppedReply: '任务已被手动停止。你可以继续发送消息开始新的对话。',
 
     // Thinking-only hint
@@ -375,6 +373,18 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 最后给出路 —— 回答现场用户的「任务没产出就完成了？」。刻意不说模型故障：模型没问题。
     // 与 renderer 侧同句，改一处必须改另一处。
     coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
+    // 普通对话轮跑满客户端硬上限（默认 1 小时）被停掉（2026-12-03 诊断包「docx 简述周五
+    // 北京天气-超时无模型名」）。与 renderer 侧同句，改一处必须改另一处。
+    // 文案三点口径（用户原话「人家用户以为内容超长实际上一个也没输出」）：
+    //  ① 先说事实 —— 没跑完、**没有产出任何结果**。旧文案「任务因超过最大允许时长而
+    //     被自动停止」读起来像「输出内容太长被截断」，其实一个字都没输出；
+    //  ② 再说原因 —— 多半是某一步卡住一直没返回。时长用参数（{minutes}，取自
+    //     agentTimeoutSeconds），别写死：配置变了文案就成了错话。也不加「[任务超时]」
+    //     前缀（报错卡自带标题，前缀只会让它更长更怪）；
+    //  ③ 最后给出路 —— 这轮可能已经做了一部分（读文件、查资料），所以是「继续对话
+    //     从中断处接着做」，而不是「点重试从头再来」。报错条上的「重试」按钮会重发
+    //     上一条消息（见 ModelResponseTimeoutNotice 的说明），两条出路都成立。
+    coworkErrorTurnTimedOut: '这一轮没有跑完，也没有产出任何结果：任务运行超过 {minutes} 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。',
     // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
     // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
     // e9832650）。**模型从未被调用**，文案必须先说清这点 —— 旧兜底「任务执行出错」
@@ -949,9 +959,6 @@ browserCredentialApprovalHeader: 'Saved login',
     nimQChat: 'QChat',
     nimGroup: 'Group',
 
-    // Timeout hint
-    taskTimedOut:
-      '[Task timed out] The task was automatically stopped because it exceeded the maximum allowed duration. You can continue the conversation to pick up where it left off.',
     imSessionStoppedReply:
       'The task was manually stopped. You can send a new message to start a fresh conversation.',
 
@@ -1114,6 +1121,11 @@ browserCredentialApprovalHeader: 'Saved login',
     // restarting. Written only by resetRunningSessions; no engine text to classify.
     // Same wording as the renderer table.
     coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
+    // A regular chat turn stopped by the client hard time limit (default 1 hour).
+    // Say first that nothing was produced: the old wording ("exceeded the maximum
+    // allowed duration") read like output being truncated for length. Same wording
+    // as the renderer table.
+    coworkErrorTurnTimedOut: 'This turn did not finish and produced no result: it was still running after {minutes} minutes and was stopped, usually because one step stalled with no response. Continue the conversation to resume from where it stopped, or click "Retry" to run it again.',
     // Engine startup watchdog killed the isolated agent before the model was ever
     // called (engine text `cron: isolated agent setup timed out before runner
     // start`). Same wording as the renderer table.

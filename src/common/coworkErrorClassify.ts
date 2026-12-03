@@ -185,6 +185,32 @@ export const CoworkErrorI18nKey = {
    */
   TurnInterruptedByAppRestart: 'coworkErrorTurnInterruptedByAppRestart',
   /**
+   * 普通对话轮跑满了客户端的硬上限（`agentTimeoutSeconds`，默认 3600s）被停掉
+   * （2026-12-03 测试反馈，诊断包「docx 简述周五北京天气-超时无模型名」，Win 测试机
+   * 1.2.1）。用户原话三连：「报错不是应该走 warning 组件么」「报错信息过长是啥玩野」
+   * 「人家用户以为内容超长实际上一个也没输出」。
+   *
+   * 现场成因：模型一次请求发出后上游一直不回，而这条请求两段都没有超时保护
+   * （引擎侧 timeoutMs 只在配置了代理策略时经 dispatcher 生效，现场 proxy=none；
+   * 本机 token 代理转发上游的 fetch 没设超时），于是挂满 1 小时被硬上限掐掉。
+   * **模型此前正常工作了 3 步（读 docx 技能、读教程、找天气技能），一步产出都没有。**
+   *
+   * 为什么必须新立一条、不能沿用旧做法：此前主进程把它落成一条
+   * `type: 'assistant' + metadata.isTimeout` 的**普通助手消息**再广播 complete ——
+   * 渲染侧没有任何地方认 isTimeout，于是它成了正文里一段文字，外面套着
+   * 「已完成 · 1h 0m」：既没有红卡，warning 也不弹，读起来还像「输出太长被截断」。
+   *
+   * ⚠️ 不要并进 ModelResponseTimeout：那条是单次模型请求超时、语义是「点重试重新
+   * 请求」；这条是整轮被硬上限停掉、可能已经跑了几分钟、应当「继续对话从中断处
+   * 接着做」，两边的后续动作不同。
+   *
+   * ⚠️ 不要放进渲染侧 SYSTEM_LEVEL_ERROR_KEYS / CONVERSATION_ONLY_ERROR_KEYS /
+   * UNNAMED_CAUSE_ERROR_KEYS —— 进任何一个 warning 都不弹（判据见 hasNamedCause
+   * 首行与 resolveActiveCoworkError）。这一轮没有任何东西会替用户补跑，与
+   * TurnInterruptedByAppRestart 同一口径：最新 → 上抬 warning，历史 → 消息流卡片。
+   */
+  TurnTimedOut: 'coworkErrorTurnTimedOut',
+  /**
    * 定时任务这一轮**还没开始跑就被引擎的启动看门狗掐掉**（isolated agent 的准备
    * 阶段超时）。引擎原文是固定前缀，后面可带阶段名（与引擎
    * openclaw/src/cron/execution-error-constants.ts 的三个常量一字不差，改任何一侧

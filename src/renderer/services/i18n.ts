@@ -2637,6 +2637,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 普通对话轮被应用退出 / 重启打断（不是定时任务）。只由主进程 resetRunningSessions
     // 补标时落库，没有引擎原文可归类。与 main 侧同句，改一处必须改另一处。
     coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
+    // 普通对话轮跑满客户端硬上限被停掉（2026-12-03 诊断包「docx 简述周五北京天气-超时
+    // 无模型名」）。{minutes} 由主进程落库时替换（取自 agentTimeoutSeconds）。
+    // 判定靠落库的 errorKey（见 hasNamedCause 首行），这里的文案只用于展示与兜底比对，
+    // 与 main 侧同句同占位符，改一处必须改另一处。
+    coworkErrorTurnTimedOut: '这一轮没有跑完，也没有产出任何结果：任务运行超过 {minutes} 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。',
     // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
     // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
     // e9832650）。**模型从未被调用**。与 main 侧同句，改一处必须改另一处 ——
@@ -7670,6 +7675,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // A regular chat turn (not a scheduled task) cut off by the app quitting or
     // restarting. Same wording as the main-process table.
     coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
+    // A regular chat turn stopped by the client hard time limit. {minutes} is
+    // substituted by the main process when the message is stored (single braces —
+    // the main-process t() only replaces that form). Same wording as the
+    // main-process table.
+    coworkErrorTurnTimedOut: 'This turn did not finish and produced no result: it was still running after {minutes} minutes and was stopped, usually because one step stalled with no response. Continue the conversation to resume from where it stopped, or click "Retry" to run it again.',
     // Engine startup watchdog killed the isolated agent before the model was ever
     // called. Same wording as the main-process table.
     coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',

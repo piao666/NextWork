@@ -16407,7 +16407,13 @@ test('blocked plan mode mutation waits for lifecycle end before safety recovery'
     expect(turn.planModeSafetyRecoveryPending).toBe(false);
     expect(turn.knownRunIds.has('run-plan-safe-recovery')).toBe(true);
     expect(session.status).toBe('running');
+    // [2026-12-03] 超时提示不再带 metadata.isTimeout（改落带 errorKey 的报错条，见
+    // handleChatAborted），原先那条断言因此恒真、失去保护。这里改成直接守不变量：
+    // 安全中止走的是计划模式恢复分支，绝不能顺手落一条「超时」报错。
     expect(session.messages.some((message) => message.metadata?.isTimeout)).toBe(false);
+    expect(session.messages.some(
+      (message) => message.metadata?.errorKey === CoworkErrorI18nKey.TurnTimedOut,
+    )).toBe(false);
 
     const recoveredPlan = '<proposed_plan>\n## Summary\n- Build the bakery page.\n</proposed_plan>';
     adapter.processAgentAssistantText({
@@ -20265,4 +20271,119 @@ describe('requester-settle wake turn keeps the settle backfill poll alive', () =
       teardown();
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-03 对话轮跑满硬上限被停掉：落带 errorKey 的报错条，走 warning
+// 诊断包「docx 简述周五北京天气-超时无模型名」（Win 测试机 1.2.1）：模型一次请求发出后
+// 上游不回、两段都没有超时保护，白挂 58 分钟后被硬上限掐掉，一个字都没产出。
+// 用户原话：「报错不是应该走 warning 组件么」「人家用户以为内容超长实际上一个也没输出」。
+// ---------------------------------------------------------------------------
+test('turn hard-limit timeout lands a keyed error, marks the session failed and emits error not complete', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '帮我生成一个 docx 文件，简述周五北京天气', timestamp: 1, metadata: {} },
+      { id: 'msg-2', type: 'assistant', content: '让我先读取 docx 技能。', timestamp: 2, metadata: { isThinking: true, isFinal: true } },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-timed-out');
+    // 场景：这一轮已经跑了一阵（startedAtMs 很久以前），不是刚发出的。
+    turn.startedAtMs = Date.now() - 3_600_000;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-timed-out', session.id);
+    // 回灌历史会打 chat.history：给个空历史即可（现场引擎那边这 58 分钟本来也是空的）。
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => (method === 'chat.history' ? { messages: [] } : {}),
+    } as unknown as OpenClawRuntimeAdapter['gatewayClient'];
+
+    const emitted: Array<{ event: string; args: unknown[] }> = [];
+    adapter.on('message', (...args: unknown[]) => emitted.push({ event: 'message', args }));
+    adapter.on('complete', (...args: unknown[]) => emitted.push({ event: 'complete', args }));
+    adapter.on('error', (...args: unknown[]) => emitted.push({ event: 'error', args }));
+
+    adapter.handleChatEvent({
+      state: 'aborted',
+      runId: 'run-timed-out',
+      sessionKey,
+      message: 'non-record:undefined',
+    } as never);
+
+    // ① 落的是**报错条**（system + isError + errorKey），不再是普通助手消息。
+    const stored = store.getSession(session.id)?.messages ?? [];
+    const timeoutMessage = stored.find(
+      (message) => message.metadata?.errorKey === CoworkErrorI18nKey.TurnTimedOut,
+    );
+    expect(timeoutMessage).toBeDefined();
+    expect(timeoutMessage?.type).toBe('system');
+    expect(timeoutMessage?.metadata?.isError).toBe(true);
+    expect(timeoutMessage?.metadata?.kind).toBe('interrupted_turn');
+    expect(stored.some((message) => message.metadata?.isTimeout)).toBe(false);
+    // 修复前的库形态（type: 'assistant' 的超时提示）不再出现。
+    expect(stored.some((message) => message.type === 'assistant' && /任务超时/.test(message.content))).toBe(false);
+
+    // ② 文案：时长由 agentTimeoutSeconds 插值（默认 3600s → 60 分钟），且先说「没有产出」。
+    expect(timeoutMessage?.content).toContain('没有产出任何结果');
+    expect(timeoutMessage?.content).toContain('超过 60 分钟');
+    expect(timeoutMessage?.content).not.toContain('{{');
+    expect(timeoutMessage?.content).not.toContain('最大允许时长');
+
+    // ③ 会话标成 error：左侧列表的红叉只认会话状态。
+    expect(store.getSession(session.id)?.status).toBe('error');
+
+    // ④ 发的是 error 而不是 complete：界面据此把这一轮收成失败态，warning 才有数据源。
+    expect(emitted.some((entry) => entry.event === 'error')).toBe(true);
+    expect(emitted.some((entry) => entry.event === 'complete')).toBe(false);
+    // 报错消息本身也推给了界面（带库里真实 id）。
+    expect(emitted.some((entry) => entry.event === 'message' && entry.args[1] === timeoutMessage)).toBe(true);
+
+    // ⑤ 兜底落库不会重复：最外层 error 监听会调 persistCoworkRunErrorMessage，它按
+    //    「同一轮内同文案的 system 消息」去重 —— 这里直接验证该判据能命中。
+    const sameTextSystem = stored.some(
+      (message) => message.type === 'system' && message.metadata?.error === timeoutMessage?.content,
+    );
+    expect(sameTextSystem).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a user-requested stop still lands no timeout error', async () => {
+  // 用户自己点停止（或手动停过的会话）走的是同一个 handleChatAborted，但绝不能落超时报错。
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '随便做点什么', timestamp: 1, metadata: {} },
+    ]);
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-user-stopped');
+    turn.stopRequested = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-user-stopped', session.id);
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string) => (method === 'chat.history' ? { messages: [] } : {}),
+    } as unknown as OpenClawRuntimeAdapter['gatewayClient'];
+
+    adapter.handleChatEvent({
+      state: 'aborted',
+      runId: 'run-user-stopped',
+      sessionKey,
+      message: 'non-record:undefined',
+    } as never);
+
+    const stored = store.getSession(session.id)?.messages ?? [];
+    expect(stored.some((message) => message.metadata?.errorKey === CoworkErrorI18nKey.TurnTimedOut)).toBe(false);
+    // 用户主动停止是正常结束，会话不该被标成失败。
+    expect(store.getSession(session.id)?.status).not.toBe('error');
+  } finally {
+    vi.useRealTimers();
+  }
 });
