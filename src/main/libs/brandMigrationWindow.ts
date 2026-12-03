@@ -1,7 +1,7 @@
 ﻿import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'path';
 
-import { BRAND_MIGRATION_QUERY, BrandMigrationIpc, BrandMigrationPhase, type BrandMigrationState } from '../../shared/branding/migration';
+import { BRAND_MIGRATION_QUERY, BrandMigrationIpc, BrandMigrationPhase, type BrandMigrationState, mergeBrandMigrationState } from '../../shared/branding/migration';
 import { APP_PROFILE, PRODUCT_NAME } from '../appConstants';
 import { buildMainWindowContentSecurityPolicy } from './mainWindowContentSecurityPolicy';
 
@@ -10,7 +10,7 @@ let state: BrandMigrationState = { phase: BrandMigrationPhase.Migrating };
 let handedOff = false;
 
 export function setBrandMigrationState(next: BrandMigrationState): void {
-  state = next;
+  state = mergeBrandMigrationState(state, next);
   if (startupWindow && !startupWindow.isDestroyed()) startupWindow.webContents.send(BrandMigrationIpc.Changed, state);
 }
 

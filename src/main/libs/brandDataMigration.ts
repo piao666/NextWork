@@ -3,10 +3,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { BRAND_MIGRATION_MARKER } from '../../shared/branding/migration';
+import { BRAND_MIGRATION_MARKER, BrandMigrationScope, BrandMigrationStep } from '../../shared/branding/migration';
 import { ProductProfileNames } from '../../shared/branding/product';
 import { CHROMIUM_PROFILE_ITEMS } from './brandBrowserSession';
 import { type BrandPathMapping, remapBrandPath, remapStoredBrandValue } from './brandMigrationPaths';
+import { type BrandMigrationProgressListener, BrandMigrationProgressReporter, BrandMigrationWorkTracker, copyBrandFileWithProgress } from './brandMigrationProgress';
 
 export const BrandMigrationStatus = {
   Fresh: 'fresh',
@@ -90,26 +91,86 @@ function rewriteDatabase(filePath: string, mappings: BrandPathMapping[]): void {
   }
 }
 
-function copyEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean): void {
+function isSqliteSidecar(filePath: string, managed: boolean): boolean {
+  return managed && /(?:-wal|-shm)$/.test(filePath) && isSqlite(filePath.replace(/-(?:wal|shm)$/, ''));
+}
+
+function migrationItems(source: string, managed: boolean): string[] {
+  return fs.readdirSync(source).filter(item => item !== BRAND_MIGRATION_MARKER
+    && !(managed && TRANSIENT_ITEMS.has(item)) && !isSqliteSidecar(path.join(source, item), managed));
+}
+
+/** Same recursion/managed-workspace rules as copyEntry. Database snapshots and
+ * symlinks have no copy-byte progress and are not included in the denominator. */
+function countCopyBytes(source: string, managed: boolean): number {
+  const stat = fs.lstatSync(source);
+  if (stat.isSymbolicLink()) return 0;
+  if (stat.isDirectory()) {
+    const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
+    return fs.readdirSync(source).reduce((sum, item) => {
+      const child = path.join(source, item);
+      return sum + (isSqliteSidecar(child, childManaged) ? 0 : countCopyBytes(child, childManaged));
+    }, 0);
+  }
+  return managed && isSqlite(source) ? 0 : stat.size;
+}
+
+interface MigrationProgressContext {
+  listener: BrandMigrationProgressListener;
+  work: BrandMigrationWorkTracker;
+}
+
+function countCopyTasks(source: string, managed: boolean): number {
+  const stat = fs.lstatSync(source);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return 1;
+  const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
+  const items = fs.readdirSync(source).filter(item => !isSqliteSidecar(path.join(source, item), childManaged));
+  return items.length === 0 ? 1 : items.reduce((sum, item) => sum + countCopyTasks(path.join(source, item), childManaged), 0);
+}
+
+function planMigrationProgress(source: string, target: string, project: BrandPathMapping | null, listener?: BrandMigrationProgressListener): MigrationProgressContext | undefined {
+  if (!listener) return undefined;
+  const directories = [{ source, target, managed: true }, ...(project ? [{ ...project, managed: false }] : [])];
+  const units = directories.reduce((sum, directory) => {
+    // Apply the same root boundary before the planning scan as before copying.
+    if (fs.lstatSync(directory.source).isSymbolicLink()
+      || (fs.existsSync(directory.target) && fs.lstatSync(directory.target).isSymbolicLink())) {
+      throw new Error('Migration roots must be ordinary directories, not symbolic links');
+    }
+    const copies = migrationItems(directory.source, directory.managed)
+      .reduce((count, item) => count + countCopyTasks(path.join(directory.source, item), directory.managed), 0);
+    const merges = directory.source !== directory.target && fs.existsSync(directory.target)
+      ? fs.readdirSync(directory.target).filter(item => item !== BRAND_MIGRATION_MARKER
+        && !(directory.managed && TRANSIENT_ITEMS.has(item))).length : 0;
+    // Validation and publication are counted even for an empty directory.
+    return sum + copies + merges + 2;
+  }, 0);
+  return { listener, work: new BrandMigrationWorkTracker(units) };
+}
+
+function copyEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, progress?: BrandMigrationProgressReporter): void {
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) {
     const absolute = path.resolve(path.dirname(source), fs.readlinkSync(source));
     const remapped = remapBrandPath(absolute, mappings);
     fs.symlinkSync(remapped, target, fs.statSync(source).isDirectory() ? 'junction' : 'file');
+    progress?.completeTask();
     return;
   }
   if (stat.isDirectory()) {
     fs.mkdirSync(target, { recursive: true });
     const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
-    for (const item of fs.readdirSync(source)) {
-      const sourceItem = path.join(source, item);
-      if (childManaged && /(?:-wal|-shm)$/.test(item) && isSqlite(sourceItem.replace(/-(?:wal|shm)$/, ''))) continue;
-      copyEntry(sourceItem, path.join(target, item), mappings, childManaged);
+    const items = fs.readdirSync(source).filter(item => !isSqliteSidecar(path.join(source, item), childManaged));
+    for (const item of items) {
+      copyEntry(path.join(source, item), path.join(target, item), mappings, childManaged, progress);
     }
+    if (items.length === 0) progress?.completeTask();
     return;
   }
   if (!stat.isFile()) throw new Error(`Unsupported migration entry: ${source}`);
+  progress?.beginFile(stat.size);
   if (managed && isSqlite(source)) {
+    progress?.setStep(BrandMigrationStep.Database);
     const database = new Database(source, { readonly: true, fileMustExist: true });
     try {
       database.prepare('VACUUM INTO ?').run(target);
@@ -117,12 +178,19 @@ function copyEntry(source: string, target: string, mappings: BrandPathMapping[],
       database.close();
     }
     rewriteDatabase(target, mappings);
+    progress?.completeTask();
+    progress?.setStep(BrandMigrationStep.Copying);
+    return;
   } else if (managed && path.extname(source) === '.json') {
-    const value = fs.readFileSync(source, 'utf8');
-    fs.writeFileSync(target, remapStoredBrandValue(value, mappings), { mode: stat.mode });
+    const bytes = fs.readFileSync(source);
+    fs.writeFileSync(target, remapStoredBrandValue(bytes.toString('utf8'), mappings), { mode: stat.mode });
+    progress?.advance(bytes.length);
+  } else if (progress) {
+    copyBrandFileWithProgress(source, target, stat.mode, progress);
   } else {
     fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
   }
+  progress?.completeTask();
 }
 
 function mergeEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean): void {
@@ -227,7 +295,10 @@ function publishProfileDirectory(target: string, stage: string, record: Migratio
   recoverProfilePublication(target);
 }
 
-function migrateDirectory(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, validate?: (stage: string) => void): void {
+function migrateDirectory(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, validate?: (stage: string) => void, context?: MigrationProgressContext): void {
+  const progress = context ? new BrandMigrationProgressReporter(
+    managed ? BrandMigrationScope.Profile : BrandMigrationScope.Workspace, context.listener, context.work,
+  ) : undefined;
   if (fs.lstatSync(source).isSymbolicLink() || (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink())) {
     throw new Error('Migration roots must be ordinary directories, not symbolic links');
   }
@@ -250,22 +321,28 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   const record: MigrationRecord = { version: MIGRATION_VERSION, source, target, complete: false, mappings };
   const marker = path.join(stage, BRAND_MIGRATION_MARKER);
   fs.writeFileSync(marker, JSON.stringify(record));
-  for (const item of fs.readdirSync(source)) {
-    if ((managed && TRANSIENT_ITEMS.has(item)) || item === BRAND_MIGRATION_MARKER) continue;
-    const sourceItem = path.join(source, item);
-    if (managed && /(?:-wal|-shm)$/.test(item) && isSqlite(sourceItem.replace(/-(?:wal|shm)$/, ''))) continue;
-    copyEntry(sourceItem, path.join(stage, item), mappings, managed);
+  const items = migrationItems(source, managed);
+  progress?.startCopy(items.reduce((total, item) => total + countCopyBytes(path.join(source, item), managed), 0));
+  for (const item of items) {
+    copyEntry(path.join(source, item), path.join(stage, item), mappings, managed, progress);
   }
   if (source !== target && fs.existsSync(target)) {
+    progress?.setStep(BrandMigrationStep.Merging);
     for (const item of fs.readdirSync(target)) {
       if ((managed && TRANSIENT_ITEMS.has(item)) || item === BRAND_MIGRATION_MARKER) continue;
       const destination = path.join(stage, item);
       mergeEntry(path.join(target, item), destination, mappings, managed);
+      progress?.completeTask();
     }
   }
+  progress?.setStep(BrandMigrationStep.Validating);
   validate?.(stage);
+  progress?.completeTask();
+  progress?.setStep(BrandMigrationStep.Publishing);
   if (source === target) {
     publishProfileDirectory(target, stage, record);
+    progress?.completeTask();
+    progress?.flush();
     return;
   }
   fs.writeFileSync(marker, JSON.stringify({ ...record, complete: true }));
@@ -278,6 +355,8 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
     if (hadTarget && !fs.existsSync(target)) fs.renameSync(previous, target);
     throw error;
   }
+  progress?.completeTask();
+  progress?.flush();
 }
 
 function getDefaultProjectMapping(input: BrandMigrationInput): BrandPathMapping | null {
@@ -288,12 +367,12 @@ function getDefaultProjectMapping(input: BrandMigrationInput): BrandPathMapping 
   };
 }
 
-function migrateDefaultProject(mapping: BrandPathMapping, mappings: BrandPathMapping[]): void {
+function migrateDefaultProject(mapping: BrandPathMapping, mappings: BrandPathMapping[], context?: MigrationProgressContext): void {
   const record = readRecord(mapping.target);
   if (record && (record.version !== MIGRATION_VERSION || !record.complete || record.source !== mapping.source || record.target !== mapping.target)) {
     throw new Error('Unrecognized default project migration record; neither project directory was changed');
   }
-  migrateDirectory(mapping.source, mapping.target, mappings, false);
+  migrateDirectory(mapping.source, mapping.target, mappings, false, undefined, context);
 }
 
 function hasLegacyWorkingDirectory(filePath: string, mapping: BrandPathMapping): boolean {
@@ -312,7 +391,7 @@ function hasLegacyWorkingDirectory(filePath: string, mapping: BrandPathMapping):
   }
 }
 
-function repairDefaultProjectMigration(input: BrandMigrationInput, target: string): boolean {
+function repairDefaultProjectMigration(input: BrandMigrationInput, target: string, onProgress?: BrandMigrationProgressListener): boolean {
   const mapping = getDefaultProjectMapping(input);
   if (!mapping) return false;
   const record = readRecord(target);
@@ -322,10 +401,11 @@ function repairDefaultProjectMigration(input: BrandMigrationInput, target: strin
   if (record?.mappings.some(previous => previous.source === mapping.source && previous.target === mapping.target)) return false;
   if (!fs.existsSync(mapping.source) || !hasLegacyWorkingDirectory(path.join(target, input.dbFilename), mapping)) return false;
   const mappings = [...(record?.mappings ?? []), mapping];
-  migrateDefaultProject(mapping, mappings);
+  const context = planMigrationProgress(target, target, mapping, onProgress);
+  migrateDefaultProject(mapping, mappings, context);
   migrateDirectory(target, target, mappings, true, stage => {
     if (!isSqlite(path.join(stage, input.dbFilename))) throw new Error('Repaired application database is missing');
-  });
+  }, context);
   return true;
 }
 
@@ -347,12 +427,12 @@ export function resolveMigratedBrandPath(filePath: string, userDataPath: string)
   }
 }
 
-export function migrateBrandUserData(input: BrandMigrationInput): typeof BrandMigrationStatus[keyof typeof BrandMigrationStatus] {
+export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: BrandMigrationProgressListener): typeof BrandMigrationStatus[keyof typeof BrandMigrationStatus] {
   const target = path.resolve(input.appDataRoot, input.appName);
   recoverProfilePublication(target);
   if (fs.existsSync(path.join(target, input.dbFilename))) {
     if (!isSqlite(path.join(target, input.dbFilename))) throw new Error('The existing KoniKoni database is invalid; neither data directory was changed');
-    return repairDefaultProjectMigration(input, target) ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
+    return repairDefaultProjectMigration(input, target, onProgress) ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
   }
   const source = findBrandMigrationSource(input);
   if (!source) return BrandMigrationStatus.Fresh;
@@ -369,12 +449,14 @@ export function migrateBrandUserData(input: BrandMigrationInput): typeof BrandMi
   }
   const mappings: BrandPathMapping[] = [{ source, target }];
   const projectMapping = getDefaultProjectMapping(input);
-  if (projectMapping && fs.existsSync(projectMapping.source)) {
-    mappings.push(projectMapping);
-    migrateDefaultProject(projectMapping, mappings);
+  const project = projectMapping && fs.existsSync(projectMapping.source) ? projectMapping : null;
+  const context = planMigrationProgress(source, target, project, onProgress);
+  if (project) {
+    mappings.push(project);
+    migrateDefaultProject(project, mappings, context);
   }
   migrateDirectory(source, target, mappings, true, stage => {
     if (!isSqlite(path.join(stage, input.dbFilename))) throw new Error('Migrated application database is missing');
-  });
+  }, context);
   return BrandMigrationStatus.Migrated;
 }

@@ -13,10 +13,12 @@ if (new URLSearchParams(location.search).has(BRAND_MIGRATION_QUERY)) {
   void import('./components/BrandMigrationPage').then(({ BrandMigrationPage }) => {
     root.render(<BrandMigrationPage onReady={async () => {
       const { mountApplication } = await import('./mountApplication');
-      const url = new URL(location.href);
-      url.searchParams.delete(BRAND_MIGRATION_QUERY);
-      history.replaceState(null, '', url.href);
-      mountApplication(root);
+      return () => {
+        const url = new URL(location.href);
+        url.searchParams.delete(BRAND_MIGRATION_QUERY);
+        history.replaceState(null, '', url.href);
+        mountApplication(root);
+      };
     }} />);
   });
 } else {

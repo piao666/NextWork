@@ -4,7 +4,7 @@ import path from 'path';
 import { Worker } from 'worker_threads';
 
 import { ArtifactPreviewProtocol } from '../shared/artifactPreview/constants';
-import { BrandMigrationPhase } from '../shared/branding/migration';
+import { BrandMigrationPhase, type BrandMigrationProgress } from '../shared/branding/migration';
 import { SkinProtocol } from '../shared/skin/constants';
 import { APP_NAME, DB_FILENAME } from './appConstants';
 import { setLanguage, t } from './i18n';
@@ -55,6 +55,9 @@ async function start(): Promise<void> {
   }
   await new Promise<void>((resolve, reject) => {
     const worker = new Worker(path.join(__dirname, 'libs', 'brandMigrationWorker.js'), { workerData: input });
+    worker.on('message', (progress: BrandMigrationProgress) => {
+      setBrandMigrationState({ phase: BrandMigrationPhase.Migrating, progress });
+    });
     worker.once('error', reject);
     worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`Migration worker exited with code ${code}`)));
   });

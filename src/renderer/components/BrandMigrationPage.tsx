@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 
-import { BrandMigrationPhase, type BrandMigrationState } from '../../shared/branding/migration';
+import { BrandMigrationPhase, type BrandMigrationState, mergeBrandMigrationState } from '../../shared/branding/migration';
 import { i18nService, type LanguageType } from '../services/i18n';
 import { quickActionService } from '../services/quickAction';
 import type { LocalizedQuickAction } from '../types/quickAction';
+import { DEFAULT_SIDEBAR_WIDTH } from './agentSidebar/constants';
+import { BrandMigrationPanel } from './BrandMigrationPanel';
 import { CoworkHomeActions, CoworkHomeContent } from './cowork/CoworkHomeContent';
 import { CoworkHomeHeader } from './cowork/CoworkHomeHeader';
 import QuickActionBar from './quick-actions/QuickActionBar';
@@ -12,7 +14,7 @@ import WindowsAppTitleBar from './window/WindowsAppTitleBar';
 
 const noop = () => {};
 
-export function BrandMigrationPage({ onReady }: { onReady: () => Promise<void> }) {
+export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => void> }) {
   const [state, setState] = useState<BrandMigrationState>({ phase: BrandMigrationPhase.Migrating });
   useState<LanguageType>(() => {
     const hint = localStorage.getItem('lobster-language');
@@ -34,17 +36,45 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<void> }
     let disposed = false;
     let received = false;
     let loading = false;
+    let failed = false;
+    let paintFrame = 0;
+    const fail = (error: unknown) => {
+      console.error('[BrandMigration] Application renderer failed to load', error);
+      failed = true;
+      if (!disposed) setState(previous => ({ ...previous, phase: BrandMigrationPhase.Failed }));
+    };
     const update = (next: BrandMigrationState) => {
-      if (disposed) return;
+      if (disposed || failed) return;
       if (next.phase === BrandMigrationPhase.Ready) {
         if (loading) return;
         loading = true;
-        setState({ phase: BrandMigrationPhase.Initializing });
-        void onReady().catch(error => {
-          console.error('[BrandMigration] Application renderer failed to load', error);
-          if (!disposed) setState({ phase: BrandMigrationPhase.Failed });
+        setState(previous => {
+          const current = mergeBrandMigrationState(previous, next);
+          const progress = current.progress;
+          return {
+            ...current, phase: BrandMigrationPhase.Initializing,
+            // The main process is ready; renderer module preparation is still pending.
+            progress: progress ? { ...progress, work: { ...progress.work,
+              completedUnits: Math.min(progress.work.totalUnits - 1, progress.work.completedUnits + 1),
+            } } : undefined,
+          };
         });
-      } else setState(next);
+        void onReady().then(mount => {
+          if (disposed || failed) return;
+          setState(previous => ({ ...previous, phase: BrandMigrationPhase.Ready }));
+          // Paint the confirmed 100% before replacing this shell. These frames
+          // only order rendering; they never advance the migration percentage.
+          paintFrame = requestAnimationFrame(() => {
+            paintFrame = requestAnimationFrame(() => {
+              if (disposed || failed) return;
+              try { mount(); } catch (error) { fail(error); }
+            });
+          });
+        }).catch(fail);
+      } else if (!loading || next.phase === BrandMigrationPhase.Failed) {
+        failed = next.phase === BrandMigrationPhase.Failed;
+        setState(previous => mergeBrandMigrationState(previous, next));
+      }
     };
     const unsubscribe = window.konikoniMigration.onChanged(next => { received = true; update(next); });
     void window.konikoniMigration.getState().then(next => {
@@ -53,12 +83,15 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<void> }
       console.error('[BrandMigration] Failed to read migration state', error);
       update({ phase: BrandMigrationPhase.Failed });
     });
-    return () => { disposed = true; unsubscribe(); };
+    return () => { disposed = true; cancelAnimationFrame(paintFrame); unsubscribe(); };
   }, [onReady]);
   const failed = state.phase === BrandMigrationPhase.Failed;
-  const initializing = state.phase === BrandMigrationPhase.Initializing;
+  // theme-preset.js only sets the appearance class. Scope the corresponding CSS
+  // variables to this shell until the real app can safely initialize its theme.
+  const theme = document.documentElement.dataset.theme
+    || (document.documentElement.classList.contains('dark') ? 'classic-dark' : 'classic-light');
   return (
-    <div className="app-shell relative flex h-screen flex-col overflow-hidden bg-surface-raised text-text-primary">
+    <div data-theme={theme} className="app-shell relative flex h-screen flex-col overflow-hidden bg-surface-raised text-text-primary">
       <div
         data-brand-migration-home="true"
         ref={element => { element?.setAttribute('inert', ''); }}
@@ -83,12 +116,11 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<void> }
         </div>
       </div>
 
-      {/* Transparent overlay: the home page stays visible underneath, only a
-          small status pill is drawn on top. It disappears when the real App
-          mounts on `ready`. */}
+      {/* Keep the actual home shell locked underneath. Only the right content
+          area is covered by the migration panel; no substitute sidebar/page. */}
       <div
         data-brand-migration-overlay="true"
-        className="non-draggable absolute inset-0 z-[10050] flex items-center justify-center bg-black/[0.05] p-6"
+        className="non-draggable absolute inset-0 z-[10050] flex items-center justify-center p-6"
         aria-busy={!failed}
       >
         {failed ? (
@@ -110,16 +142,12 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<void> }
           </section>
         ) : (
           <div
-            role="status"
-            aria-live="polite"
-            className="pointer-events-none flex max-w-[440px] items-center gap-3 rounded-full border border-black/5 bg-white/90 px-5 py-3 shadow-lg backdrop-blur-[2px] dark:border-white/10 dark:bg-black/70"
+            data-brand-migration-panel-region="true"
+            className="absolute bottom-0 right-0 py-2 pr-2"
+            style={{ left: DEFAULT_SIDEBAR_WIDTH, top: window.electron?.platform === 'win32' ? 64 : 0 }}
           >
-            <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-purple-200 border-t-purple-600" aria-hidden="true" />
-            <div className="min-w-0 text-left">
-              <p className="text-sm font-semibold">{t('brandMigrationTitle')}</p>
-              <p className="mt-0.5 text-xs leading-5 opacity-70">
-                {t(initializing ? 'brandMigrationInitializing' : 'brandMigrationProgress')}
-              </p>
+            <div className="flex h-full items-center justify-center overflow-y-auto rounded-2xl bg-white px-4 dark:bg-[#0F1117]">
+              <BrandMigrationPanel state={state} />
             </div>
           </div>
         )}
