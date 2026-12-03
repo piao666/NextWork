@@ -77,7 +77,7 @@
       }
     }
   },
-  "main": "dist-electron/main/main.js",
+  "main": "dist-electron/main/brandBootstrap.js",
   "engines": {
     "node": ">=24.15.0 <25"
   },

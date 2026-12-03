@@ -19,6 +19,7 @@ import mediaGenAnimation from '../icons/MediaGenIcon.json';
 import ModelSelectionCheckIcon from '../icons/ModelSelectionCheckIcon';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import { resolveSplitMediaPickerState } from './mediaModelPickerInteraction';
+import { MediaModelTrigger } from './MediaModelTrigger';
 
 interface SavedMediaSelection {
   image?: { modelId: string; modelName: string };
@@ -1649,28 +1650,14 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               className="shrink-0"
               contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none"
             >
-              <button
-                ref={mediaType === 'image' ? buttonRef : undefined}
-                type="button"
+              <MediaModelTrigger
+                buttonRef={mediaType === 'image' ? buttonRef : undefined}
                 disabled={disabled}
                 onClick={event => openSplitDropdown(mediaType, event.currentTarget)}
-                aria-label={i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
-                aria-haspopup="menu"
-                aria-expanded={isOpen && activeTab === mediaType}
-                className={`flex h-8 shrink-0 items-center gap-1.5 rounded-2xl px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground ${
-                  isOpen && activeTab === mediaType ? 'bg-surface-raised' : ''
-                }`}
-              >
-                <i
-                  aria-hidden="true"
-                  className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
-                  style={{ fontSize: 16, lineHeight: 1 }}
-                />
-                <span className={compactTriggers ? 'hidden' : 'whitespace-nowrap'}>
-                  {i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
-                </span>
-                {!compactTriggers && <i aria-hidden="true" className={`iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center transition-transform duration-200 ${isOpen && activeTab === mediaType ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />}
-              </button>
+                image={mediaType === 'image'}
+                expanded={isOpen && activeTab === mediaType}
+                compact={compactTriggers}
+              />
             </Tooltip>
           ))}
         </div>

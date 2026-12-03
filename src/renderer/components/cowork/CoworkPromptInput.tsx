@@ -177,6 +177,7 @@ import AttachmentCard from './AttachmentCard';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
+import { CoworkHomeContextButton, CoworkHomePromptView, CoworkHomeSubmitButton, LARGE_PROMPT_SURFACE_CLASS } from './CoworkHomePromptView';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
 import { isImageAttachmentLike, isVisionCapableAttachment, shouldShowImageVisionHint } from './imageVisionHint';
@@ -495,8 +496,6 @@ const ContextLabelMaxLength = {
 
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
-const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = 'h-[42px] rounded-b-2xl pl-[13px] pr-4';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -5579,25 +5578,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const canUseSubmitButton = canSubmit
     && (!isStreaming || streamingSubmitCanRun);
   const largeSubmitButton = (
-    <button
-      type="button"
-      data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-send' : undefined}
-      onClick={() => handleSubmit('button')}
-      disabled={!canUseSubmitButton}
-      className={`flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full transition-all ${
-        canUseSubmitButton
-          ? 'bg-neutral-950 text-white shadow-subtle hover:bg-neutral-800 active:scale-95 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200'
-          : 'cursor-not-allowed bg-neutral-300 text-white dark:bg-neutral-700 dark:text-neutral-500'
-      }`}
-      aria-label={i18nService.t('sendMessage')}
-      title={sendButtonTitle}
-    >
-      <i
-        aria-hidden="true"
-        className={`iconfont icon-NC_icon_fasong inline-flex items-center justify-center ${largeSendIconSizeClass}`}
-        style={{ fontSize: useCompactSendButton ? 16 : 18, lineHeight: 1 }}
-      />
-    </button>
+    <CoworkHomeSubmitButton home={isLarge && useHomeContextLayout} onClick={() => handleSubmit('button')}
+      canUseSubmitButton={canUseSubmitButton} useCompactSendButton={useCompactSendButton} sendButtonTitle={sendButtonTitle} />
   );
 
   const largeSendButton = voiceRecordingUiState.showTaskStopButton
@@ -6365,14 +6347,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         )}
         {isLarge ? (
           useHomeContextLayout ? (
-            <div data-onboarding-target="home-prompt" className="relative">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6] dark:bg-white/[0.05]"
-              />
-              <div
-                className={largePromptSurfaceClass}
-              >
+            <CoworkHomePromptView
+              surfaceClassName={largePromptSurfaceClass}
+              editor={<>
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
                 {browserAnnotationPreview}
@@ -6394,6 +6371,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     onDismiss={() => setMentionPickerOpen(false)}
                   />
                 )}
+              </>}
+              toolbar={
                 <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} pl-3 pr-4 pb-2 pt-1`}>
                   {voiceRecordingUiState.showFooterRecordingStatus && (
                     <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
@@ -6413,38 +6392,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     {largeSendButton}
                   </div>
                 </div>
-              </div>
-              <div
-                data-skin-prompt-context-footer="true"
-                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} relative z-10 flex flex-wrap items-center gap-1 bg-[#F3F4F6] dark:bg-white/[0.05]`}
-              >
+              }
+              contextControls={<>
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
-                    <button
-                      ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
-                      type="button"
-                      onClick={() => {
-                        setShowFolderMenu(!showFolderMenu);
-                      }}
-                      aria-expanded={showFolderMenu}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
-                        showFolderRequiredWarning
-                          ? 'ring-1 ring-warning text-warning animate-shake'
-                          : `${
-                            showFolderMenu ? 'text-foreground' : ''
-                          }`
-                      }`}
-                    >
-                      <i
-                        aria-hidden="true"
-                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
-                        style={{ fontSize: 14, lineHeight: 1 }}
-                      />
-                      <span className="min-w-0 truncate">
-                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-                      </span>
-                      <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
-                    </button>
+                    <CoworkHomeContextButton
+                      buttonRef={folderButtonRef as React.RefObject<HTMLButtonElement>}
+                      folder
+                      onClick={() => setShowFolderMenu(!showFolderMenu)}
+                      expanded={showFolderMenu}
+                      warning={showFolderRequiredWarning}
+                      label={truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+                    />
                     <FolderSelectorPopover
                       isOpen={showFolderMenu}
                       onClose={() => setShowFolderMenu(false)}
@@ -6461,33 +6420,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   </div>
                 )}
                 <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
-                  <button
-                    ref={agentButtonRef}
-                    type="button"
-                    onClick={() => {
-                      setShowAgentMenu(!showAgentMenu);
-                    }}
-                    className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
-                      showAgentMenu ? 'text-foreground' : ''
-                    }`}
-                    aria-expanded={showAgentMenu}
-                    aria-label={i18nService.t('coworkSelectAgent')}
+                  <CoworkHomeContextButton
+                    buttonRef={agentButtonRef}
+                    onClick={() => setShowAgentMenu(!showAgentMenu)}
+                    expanded={showAgentMenu}
+                    label={homeContextAgentName}
                     title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
-                  >
-                    {currentAgentId === 'main' ? (
-                      <img
-                        src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
-                        alt=""
-                        aria-hidden="true"
-                        className="h-4 w-4 shrink-0 object-contain"
-                        draggable={false}
-                      />
-                    ) : (
-                      <AgentContextAvatar agent={currentAgentForDisplay} />
-                    )}
-                    <span className="min-w-0 truncate">{homeContextAgentName}</span>
-                    <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
-                  </button>
+                    icon={currentAgentId === 'main' ? undefined : <AgentContextAvatar agent={currentAgentForDisplay} />}
+                  />
                   {showAgentMenu && (
                     <div
                       ref={agentMenuRef}
@@ -6516,11 +6456,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     </div>
                   )}
                 </div>
-                <span className="ml-auto flex h-full shrink-0 items-center text-[12px] leading-[22px] text-[#B5B5B5]">
-                  {i18nService.t('aiGeneratedDisclaimer')}
-                </span>
-              </div>
-            </div>
+              </>}
+            />
           ) : (
             <>
               {largeAttachmentPreview}

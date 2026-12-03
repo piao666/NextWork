@@ -240,7 +240,14 @@ function validateMacBundleMetadata(metadata: { bundleId: string; executable: str
 
 const PROD_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.app', 'com.nextclaw.app']);
 const TEST_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.test']);
-const LEGACY_MAC_APP_BUNDLE_NAMES = APP_PROFILE === 'test' ? [] : ['NextWork.app', 'NextClaw.app'];
+const LEGACY_MAC_APP_BUNDLE_NAMES = {
+  prod: ['NextWork.app', 'NextClaw.app'],
+  test: ['NextWork Test.app'],
+} as const;
+
+function getLegacyMacAppBundleNames(): readonly string[] {
+  return LEGACY_MAC_APP_BUNDLE_NAMES[APP_PROFILE === 'test' ? 'test' : 'prod'];
+}
 
 function getOwnedMacBundleIds(): Set<string> {
   return APP_PROFILE === 'test' ? TEST_MAC_OWNED_BUNDLE_IDS : PROD_MAC_OWNED_BUNDLE_IDS;
@@ -281,93 +288,14 @@ async function assertCanReplaceMacTarget(targetApp: string): Promise<void> {
   );
 }
 
-async function filterOwnedMacCleanupApps(candidates: string[], targetApp: string): Promise<string[]> {
-  const ownedBundleIds = getOwnedMacBundleIds();
-  const cleanupApps: string[] = [];
-
-  for (const candidate of Array.from(new Set(candidates))) {
-    if (candidate === targetApp || !fs.existsSync(candidate)) {
-      continue;
-    }
-
-    const metadata = await readExistingMacBundleMetadata(candidate);
-    if (!metadata) {
-      console.warn(`[AppUpdate] Skipping macOS cleanup for ${candidate}: no readable app metadata`);
-      continue;
-    }
-
-    if (!ownedBundleIds.has(metadata.bundleId)) {
-      console.warn(
-        `[AppUpdate] Skipping macOS cleanup for ${candidate}: bundleId ${metadata.bundleId || 'unknown'} is not owned by ${APP_USER_MODEL_ID}`,
-      );
-      continue;
-    }
-
-    console.log(`[AppUpdate] macOS cleanup ownership verified: ${candidate}, bundleId=${metadata.bundleId}`);
-    cleanupApps.push(candidate);
-  }
-
-  return cleanupApps;
-}
-
-function safeRealpath(candidate: string): string | null {
-  try {
-    return fs.realpathSync.native(candidate);
-  } catch {
-    return null;
-  }
-}
-
-function collectMacInstallDirs(currentAppPath: string | null): string[] {
-  const dirs = new Set<string>();
-  const addDir = (candidate: string | null) => {
-    if (!candidate) return;
-    dirs.add(candidate);
-    const resolved = safeRealpath(candidate);
-    if (resolved) dirs.add(resolved);
-  };
-
-  addDir(currentAppPath ? path.dirname(currentAppPath) : null);
-  addDir('/Applications');
-  addDir(path.join(app.getPath('home'), 'Applications'));
-
-  return Array.from(dirs);
-}
-
-function collectMacCleanupApps(sourceBundleName: string, currentAppPath: string | null, targetApp: string): string[] {
-  const cleanupApps = new Set<string>();
-
-  if (currentAppPath && currentAppPath !== targetApp) {
-    cleanupApps.add(currentAppPath);
-  }
-
-  for (const installDir of collectMacInstallDirs(currentAppPath)) {
-    const brandedTarget = path.join(installDir, sourceBundleName);
-    if (brandedTarget !== targetApp) {
-      cleanupApps.add(brandedTarget);
-    }
-
-    for (const legacyName of LEGACY_MAC_APP_BUNDLE_NAMES) {
-      const legacyPath = path.join(installDir, legacyName);
-      if (legacyPath !== targetApp) {
-        cleanupApps.add(legacyPath);
-      }
-    }
-  }
-
-  return Array.from(cleanupApps);
-}
-
 async function resolveMacInstallPaths(sourceBundleName: string): Promise<{ currentAppPath: string | null; targetApp: string }> {
   const currentAppPathCandidate = path.resolve(process.resourcesPath, '..', '..');
   const currentAppPath = currentAppPathCandidate.endsWith('.app') ? currentAppPathCandidate : null;
   const currentParentDir = currentAppPath ? path.dirname(currentAppPath) : '/Applications';
   const targetApp = path.join(currentParentDir, sourceBundleName);
   await assertCanReplaceMacTarget(targetApp);
-  // cleanupApps 链路（collect/filter/replaceCommand）随 post-quit helper 一起退役
-  // （2026-11-20：孤儿进程不可靠，见 installMacDmg 内注释）。不再为换包计算
-  // 清理清单；旧名字 bundle 的清理交由 swap 机制的 cleanupSwapLeftovers 及
-  // 后续独立需求处理。函数群保留但无人接线。
+  // Do not reuse the retired helper's broad installation-directory scan.
+  // Only the running legacy bundle may be retired, after the new app is verified.
 
   return {
     currentAppPath,
@@ -375,115 +303,36 @@ async function resolveMacInstallPaths(sourceBundleName: string): Promise<{ curre
   };
 }
 
-function buildMacReplaceCommand(sourceApp: string, targetApp: string, cleanupApps: string[]): string {
-  const removals = Array.from(new Set([...cleanupApps, targetApp]));
-  return `${removals.map((candidate) => `rm -rf ${shellEscape(candidate)}`).join(' && ')} && cp -R ${shellEscape(sourceApp)} ${shellEscape(targetApp)}`;
-}
+/** Retire only this update's legacy bundle; never scan other installs or user data. */
+async function retireCurrentMacLegacyApp(currentAppPath: string | null, targetApp: string): Promise<void> {
+  if (!currentAppPath || currentAppPath === targetApp
+    || path.dirname(currentAppPath) !== path.dirname(targetApp)
+    || !getLegacyMacAppBundleNames().includes(path.basename(currentAppPath))) {
+    return;
+  }
 
-async function scheduleMacPostQuitInstall(options: {
-  sourceApp: string;
-  targetApp: string;
-  targetExecutable: string;
-  cleanupApps: string[];
-  mountPoint: string;
-  dmgPath: string;
-}): Promise<void> {
-  const helperId = Date.now();
-  const helperScriptPath = path.join(app.getPath('temp'), `konikoni-mac-update-${helperId}.sh`);
-  const helperLogPath = path.join(app.getPath('temp'), `konikoni-mac-update-${helperId}.log`);
-  const replaceCommand = buildMacReplaceCommand(options.sourceApp, options.targetApp, options.cleanupApps);
-  const appleScript = `do shell script ${JSON.stringify(replaceCommand)} with administrator privileges`;
+  try {
+    // A symlink/alias is not proof that we own the installation it points at.
+    const currentStat = await fs.promises.lstat(currentAppPath);
+    const targetStat = await fs.promises.lstat(targetApp);
+    if (!currentStat.isDirectory() || currentStat.isSymbolicLink()
+      || !targetStat.isDirectory() || targetStat.isSymbolicLink()) return;
+    const currentRealPath = await fs.promises.realpath(currentAppPath);
+    const targetRealPath = await fs.promises.realpath(targetApp);
+    if (currentRealPath === targetRealPath
+      || path.dirname(currentRealPath) !== path.dirname(targetRealPath)) return;
 
-  // macOS 把每个 app 的图标位图缓存进 Dock 自己的文件：
-  // DARWIN_USER_CACHE_DIR/com.apple.dock.iconcache。DARWIN_USER_CACHE_DIR 就是
-  // /private/var/folders/<xx>/<yyy>/ 下与 "T" 同级的 "C" 目录，而 app.getPath('temp')
-  // 正是 "T"，所以同级推导即可，不必去扫目录树。
-  //
-  // 为什么非清不可：替换 bundle 之后这条缓存仍是旧的，Dock 会把 app 画成一块空白
-  // 白色占位；而 Finder 和 NSWorkspace 都能正常解析出图标 —— 现场看起来完全像
-  // 「打包把图标弄丢了」，会把人耗在 icns / Info.plist / LaunchServices 上。
-  // 另外 `killall Dock` 单独不管用：缓存文件不随 Dock 进程退出而重建，必须先删文件。
-  // 2026-10-14 线上更新后 Dock 图标变白即此因。
-  const darwinUserCacheDir = path.join(path.dirname(app.getPath('temp')), 'C');
-  const dockIconCachePath = path.join(darwinUserCacheDir, 'com.apple.dock.iconcache');
-
-  const script = [
-    '#!/bin/sh',
-    'set +e',
-    `LOG=${shellEscape(helperLogPath)}`,
-    `APP_PID=${process.pid}`,
-    `MOUNT_POINT=${shellEscape(options.mountPoint)}`,
-    `DMG_PATH=${shellEscape(options.dmgPath)}`,
-    `TARGET_APP=${shellEscape(options.targetApp)}`,
-    `TARGET_EXECUTABLE=${shellEscape(options.targetExecutable)}`,
-    `TARGET_APP_PATTERN=${shellEscape(options.targetApp)}`,
-    'log() { printf "[%s] %s\\n" "$(date \'+%Y-%m-%d %H:%M:%S\')" "$*" >> "$LOG"; }',
-    'log "helper started"',
-    'wait_for_quiet_exit() {',
-    '  deadline=$(( $(date +%s) + 120 ))',
-    '  while [ "$(date +%s)" -lt "$deadline" ]; do',
-    '    if ! kill -0 "$APP_PID" 2>/dev/null; then',
-    '      return 0',
-    '    fi',
-    '    sleep 0.5',
-    '  done',
-    '  return 1',
-    '}',
-    'if ! wait_for_quiet_exit; then',
-    '  log "app did not exit cleanly; aborting install"',
-    '  exit 1',
-    'fi',
-    'sleep 1',
-    // Only the main app PID gates completion now (it always exits via the
-    // cleanup watchdog even on a hung shutdown). Chromium helper processes
-    // from the old bundle — whose executable paths live under the app bundle
-    // and therefore match TARGET_APP_PATTERN — can outlive `app.exit()` on
-    // macOS, so forcibly clear any leftovers before replacing the bundle.
-    'log "clearing leftover processes matching $TARGET_APP_PATTERN"',
-    'pkill -9 -f "$TARGET_APP_PATTERN" >/dev/null 2>&1 || true',
-    'sleep 1',
-    `log "copying app bundle from ${options.sourceApp} to ${options.targetApp}"`,
-    `${replaceCommand} >> "$LOG" 2>&1`,
-    'copy_status=$?',
-    'if [ "$copy_status" -ne 0 ]; then',
-    '  log "normal copy failed with status $copy_status; requesting admin privileges"',
-    `  osascript -e ${shellEscape(appleScript)} >> "$LOG" 2>&1`,
-    '  copy_status=$?',
-    'fi',
-    'if [ "$copy_status" -ne 0 ]; then',
-    '  log "install failed with status $copy_status"',
-    '  hdiutil detach "$MOUNT_POINT" -force >> "$LOG" 2>&1',
-    '  exit "$copy_status"',
-    'fi',
-    'log "copy succeeded"',
-    'sync',
-    'sleep 2',
-    'hdiutil detach "$MOUNT_POINT" -force >> "$LOG" 2>&1',
-    'rm -f "$DMG_PATH" >> "$LOG" 2>&1',
-    // Bumping the bundle while leaving Dock's cached icon bitmap in place makes
-    // the new app show up as a blank white placeholder. Drop the cache file and
-    // restart the Dock before relaunching so the fresh icon gets picked up.
-    `DOCK_ICON_CACHE=${shellEscape(dockIconCachePath)}`,
-    'log "clearing Dock icon cache: $DOCK_ICON_CACHE"',
-    'rm -f "$DOCK_ICON_CACHE" >> "$LOG" 2>&1',
-    'killall Dock >> "$LOG" 2>&1',
-    'sleep 1',
-    'RELAUNCH_EXECUTABLE="$TARGET_APP/Contents/MacOS/$TARGET_EXECUTABLE"',
-    'log "relaunching app executable: $RELAUNCH_EXECUTABLE"',
-    '"$RELAUNCH_EXECUTABLE" >> "$LOG" 2>&1 &',
-    'log "helper finished"',
-  ].join('\n');
-
-  await fs.promises.writeFile(helperScriptPath, script, { mode: 0o700 });
-  await fs.promises.chmod(helperScriptPath, 0o700);
-  console.log(`[AppUpdate] Scheduling macOS post-quit installer: ${helperScriptPath}`);
-  console.log(`[AppUpdate] Helper log: ${helperLogPath}`);
-
-  const child = spawn('/bin/sh', [helperScriptPath], {
-    detached: true,
-    stdio: 'ignore',
-  });
-  child.unref();
+    const metadata = await readMacBundleMetadata(currentAppPath);
+    if (!getOwnedMacBundleIds().has(metadata.bundleId)) {
+      console.warn(`[AppUpdate] Keeping legacy bundle from another channel: ${currentAppPath}`);
+      return;
+    }
+    // Recoverable, unlike rm -rf. Failure must not undo the installed new version.
+    await shell.trashItem(currentAppPath);
+    console.log(`[AppUpdate] Retired legacy app to Trash: ${currentAppPath}`);
+  } catch (error) {
+    console.warn(`[AppUpdate] Could not retire legacy app; preserved at ${currentAppPath}`, error);
+  }
 }
 
 /** Minimum interval between progress IPC events (ms). */
@@ -1462,10 +1311,17 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
     const newExecutablePath = path.join(targetApp, 'Contents', 'MacOS', newExecutable);
     try {
       await fs.promises.access(newExecutablePath, fs.constants.X_OK);
+      const installedMetadata = await readMacBundleMetadata(targetApp);
+      validateMacBundleMetadata(installedMetadata, metadata.version);
+      if (installedMetadata.executable !== metadata.executable) {
+        throw new Error(APP_UPDATE_INSTALL_METADATA_READ_ERROR);
+      }
       console.log(`[AppUpdate] Relaunching new executable: ${newExecutablePath}`);
       app.relaunch({ execPath: newExecutablePath });
+      // Schedule the new executable before retiring the old relaunch fallback.
+      await retireCurrentMacLegacyApp(currentAppPath, targetApp);
     } catch (error) {
-      console.warn('[AppUpdate] new executable not accessible, relaunching via default:', error);
+      console.warn('[AppUpdate] installed app verification or relaunch scheduling failed, relaunching via default:', error);
       app.relaunch();
     }
 

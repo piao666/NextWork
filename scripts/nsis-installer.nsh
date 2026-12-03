@@ -3678,6 +3678,63 @@ IfFileExists "$INSTDIR\resources\cfmind\gateway-bundle.mjs" NewInstallPrevalidat
     FileWrite $2 "$8 phase=old-install-commit-complete attempt_id=$lobsterInstallerAttemptId status=$lobsterNewInstallValidationStatus reason=$lobsterNewInstallValidationReason registration=written backup_path=$lobsterOldInstallBackupPath$\r$\n"
     FileClose $2
   InstallFinalizeNoRename:
+    StrCmp $lobsterTrustedPowerShellPath "" LegacyShortcutCleanupDone
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_INSTALL_ROOT", t "$INSTDIR")i'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_PREVIOUS_ROOT", t "$lobsterOldInstallOriginalPath")i'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_REGISTERED_ROOT", t "$lobsterOldInstallRegisteredPath")i'
+    Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
+      $$ErrorActionPreference = \"Stop\";\
+      $$shell = New-Object -ComObject WScript.Shell;\
+      $$root = [IO.Path]::GetFullPath($$env:KONIKONI_INSTALL_ROOT).TrimEnd([char]92);\
+      $$roots = @($$root);\
+      foreach ($$previous in @($$env:KONIKONI_PREVIOUS_ROOT, $$env:KONIKONI_REGISTERED_ROOT)) {\
+        if ($$previous -and [IO.Path]::IsPathRooted($$previous)) { $$roots += [IO.Path]::GetFullPath($$previous).TrimEnd([char]92) }\
+      };\
+      $$parent = [IO.Path]::GetDirectoryName($$root);\
+      if ([IO.Path]::GetFileName($$root) -eq \"${PRODUCT_FILENAME}\" -and [IO.Path]::GetFileName($$parent) -eq \"${KONIKONI_LEGACY_PRODUCT}\") { $$roots += $$parent };\
+      if ([IO.Path]::GetFileName($$root) -eq \"${PRODUCT_FILENAME}\") {\
+        $$sibling = Join-Path $$parent \"${KONIKONI_LEGACY_PRODUCT}\";\
+        $$siblingExe = Join-Path $$sibling \"${KONIKONI_LEGACY_PRODUCT}.exe\";\
+        if ((Test-Path -LiteralPath $$siblingExe) -and (Get-Item -LiteralPath $$siblingExe).VersionInfo.ProductName -eq \"${KONIKONI_LEGACY_PRODUCT}\") { $$roots += $$sibling }\
+      };\
+      $$folders = @([Environment]::GetFolderPath(\"Desktop\"), [Environment]::GetFolderPath(\"CommonDesktopDirectory\"), [Environment]::GetFolderPath(\"Programs\"), [Environment]::GetFolderPath(\"CommonPrograms\"), \"$DESKTOP\", \"$SMPROGRAMS\");\
+      $$cleanupErrors = @();\
+      foreach ($$candidate in ($$roots | Select-Object -Unique)) {\
+      $$directory = [IO.DirectoryInfo]$$candidate;\
+      $$unsafe = $$false;\
+      while ($$null -ne $$directory) { if ($$directory.Exists -and ($$directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $$unsafe = $$true; break }; $$directory = $$directory.Parent };\
+      if ($$unsafe) { continue };\
+      $$expected = Join-Path $$candidate \"${KONIKONI_LEGACY_PRODUCT}.exe\";\
+      if ($$candidate -eq $$root -and (Test-Path -LiteralPath $$expected)) {\
+        $$old = Get-Item -LiteralPath $$expected;\
+        if ($$old.VersionInfo.ProductName -ne \"${KONIKONI_LEGACY_PRODUCT}\" -or ($$old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue };\
+        foreach ($$name in @(\"${KONIKONI_LEGACY_PRODUCT}.exe\", \"Uninstall ${KONIKONI_LEGACY_PRODUCT}.exe\")) {\
+          $$file = Join-Path $$candidate $$name;\
+          if (Test-Path -LiteralPath $$file) {\
+            $$item = Get-Item -LiteralPath $$file;\
+            if ($$item.PSIsContainer -or ($$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue };\
+            Move-Item -LiteralPath $$file -Destination ($$file + \".pre-konikoni-\" + [guid]::NewGuid() + \".bak\") -ErrorAction Stop\
+          }\
+        }\
+      };\
+      foreach ($$folder in ($$folders | Where-Object { $$_ } | Select-Object -Unique)) {\
+      foreach ($$location in @($$folder, (Join-Path $$folder \"${KONIKONI_LEGACY_PRODUCT}\"))) {\
+        $$link = Join-Path $$location \"${KONIKONI_LEGACY_PRODUCT}.lnk\";\
+        if (Test-Path -LiteralPath $$link) {\
+          try { if ($$shell.CreateShortcut($$link).TargetPath -eq $$expected) { Remove-Item -LiteralPath $$link -Force; Write-Output $$link } } catch { $$cleanupErrors += $$_; Write-Output $$_ };\
+        }\
+      }}}; if ($$cleanupErrors.Count) { exit 2 }"'
+    !insertmacro LobsterExecHiddenToStack
+    Pop $0
+    Pop $1
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_INSTALL_ROOT", t "")i'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_PREVIOUS_ROOT", t "")i'
+    System::Call 'Kernel32::SetEnvironmentVariable(t "KONIKONI_REGISTERED_ROOT", t "")i'
+    FileOpen $2 "$nextworkAppDataDir\install-timing.log" a
+    FileSeek $2 0 END
+    FileWrite $2 "phase=legacy-brand-cleanup attempt_id=$lobsterInstallerAttemptId exit_code=$0 result=$1$\r$\n"
+    FileClose $2
+  LegacyShortcutCleanupDone:
 
   ; A successful rename keeps the old tree intact during extraction. Only a
   ; validated commit may schedule deletion, and only for this run's exact
@@ -3734,6 +3791,7 @@ IfFileExists "$INSTDIR\resources\cfmind\gateway-bundle.mjs" NewInstallPrevalidat
         $$conflicts = @();\
         $$failures = @();\
         foreach ($$e in $$entries) {\
+          if ($$e.Name -in @("${KONIKONI_LEGACY_PRODUCT}.exe", "Uninstall ${KONIKONI_LEGACY_PRODUCT}.exe")) { continue };\
           $$dest = Join-Path -Path $$install -ChildPath $$e.Name;\
           if (Test-Path -LiteralPath $$dest) { continue };\
           try { Move-Item -LiteralPath $$e.FullName -Destination $$dest -ErrorAction Stop; $$moved++ }\

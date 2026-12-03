@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { AppUpdateSource } from '../../shared/appUpdate/constants';
 
 const mocks = vi.hoisted(() => ({
+  appProfile: 'prod' as 'prod' | 'test',
+  trashItem: vi.fn(),
   openPath: vi.fn(),
   showItemInFolder: vi.fn(),
   quit: vi.fn(),
@@ -49,10 +51,22 @@ vi.mock('electron', () => ({
     },
   },
   shell: {
+    trashItem: mocks.trashItem,
     openPath: mocks.openPath,
     showItemInFolder: mocks.showItemInFolder,
   },
 }));
+
+vi.mock('../appConstants', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../appConstants')>();
+  return {
+    ...actual,
+    get APP_PROFILE() { return mocks.appProfile; },
+    get APP_USER_MODEL_ID() {
+      return mocks.appProfile === 'test' ? 'com.nextwork.test' : 'com.nextwork.app';
+    },
+  };
+});
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -642,6 +656,7 @@ describe('mac swap builders', () => {
 
 describe('macOS DMG install', () => {
   const originalPlatform = process.platform;
+  const originalArch = process.arch;
   const originalResourcesPath = (process as { resourcesPath?: string }).resourcesPath;
   const USER_DATA = '/Users/test/Library/Application Support/NextWork';
   const DMG_PATH = `${USER_DATA}/updates/nextwork-update-auto-1.dmg`;
@@ -771,6 +786,8 @@ describe('macOS DMG install', () => {
     execCommands = [];
     execOverride = null;
     applicationsEntries = ['NextWork.app'];
+    mocks.appProfile = 'prod';
+    mocks.trashItem.mockReset().mockResolvedValue(undefined);
 
     cpMocks.exec.mockImplementation(
       (
@@ -847,6 +864,8 @@ describe('macOS DMG install', () => {
   afterEach(() => {
     Object.defineProperty(process, 'platform', { value: originalPlatform });
     pathMocks.usePosix = false;
+    Object.defineProperty(process, 'arch', { value: originalArch });
+    mocks.appProfile = 'prod';
     Object.defineProperty(process, 'resourcesPath', {
       value: originalResourcesPath,
       configurable: true,
@@ -887,7 +906,164 @@ describe('macOS DMG install', () => {
     );
     expect(mocks.quit).toHaveBeenCalledOnce();
     expect(mocks.openPath).not.toHaveBeenCalled();
+    expect(mocks.trashItem).not.toHaveBeenCalled();
     expect(fs.promises.mkdir).not.toHaveBeenCalled();
+  });
+
+  describe('cross-brand updates', () => {
+    let legacyApp: string;
+    let brandedApp: string;
+    let executable: string;
+    let bundleId: string;
+    let legacyBundleId: string;
+
+    const prepareRename = (profile: 'prod' | 'test', legacyName?: string) => {
+      mocks.appProfile = profile;
+      executable = profile === 'test' ? 'KoniKoni Test' : 'KoniKoni';
+      bundleId = profile === 'test' ? 'com.nextwork.test' : 'com.nextwork.app';
+      legacyBundleId = bundleId;
+      legacyApp = `/Applications/${legacyName ?? (profile === 'test' ? 'NextWork Test' : 'NextWork')}.app`;
+      brandedApp = `/Applications/${executable}.app`;
+      Object.defineProperty(process, 'resourcesPath', { value: `${legacyApp}/Contents/Resources` });
+      attachResponders = [respondMountedAtVolumes];
+      vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      vi.mocked(fs.promises.lstat).mockResolvedValue({
+        isDirectory: () => true, isSymbolicLink: () => false,
+      } as fs.Stats);
+      vi.spyOn(fs.promises, 'realpath').mockImplementation(async (value) => String(value));
+      vi.mocked(fs.promises.readdir).mockResolvedValue([`${executable}.app`] as never);
+      execOverride = (cmd) => {
+        if (cmd.startsWith('plutil -extract CFBundleIdentifier raw')) {
+          return { stdout: cmd.includes(`${legacyApp}/`) ? legacyBundleId : bundleId };
+        }
+        if (cmd.startsWith('plutil -extract CFBundleExecutable raw')) return { stdout: executable };
+        return undefined;
+      };
+    };
+
+    test.each([
+      ['prod', 'x64'], ['prod', 'arm64'], ['test', 'x64'], ['test', 'arm64'],
+    ] as const)('retires only the running legacy app after %s/%s installs successfully', async (profile, arch) => {
+      Object.defineProperty(process, 'arch', { value: arch });
+      vi.mocked(fs.promises.open).mockResolvedValue(fakeMachOFileHandle());
+      prepareRename(profile);
+      mocks.trashItem.mockImplementation(async () => {
+        expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({ execPath: `${brandedApp}/Contents/MacOS/${executable}` });
+        expect(execCommands.some(cmd => cmd.startsWith('mv ')
+          && cmd.includes(MAC_SWAP_STAGING_INFIX) && cmd.endsWith(`'${brandedApp}'`))).toBe(true);
+        expect(execCommands).toContain(`plutil -extract CFBundleIdentifier raw '${brandedApp}/Contents/Info.plist'`);
+        expect(fs.promises.access).toHaveBeenCalledWith(`${brandedApp}/Contents/MacOS/${executable}`, fs.constants.X_OK);
+      });
+
+      await installUpdate(DMG_PATH);
+
+      expect(mocks.trashItem).toHaveBeenCalledExactlyOnceWith(legacyApp);
+      expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({ execPath: `${brandedApp}/Contents/MacOS/${executable}` });
+      expect(mocks.quit).toHaveBeenCalledOnce();
+      expect(fs.promises.rm).not.toHaveBeenCalledWith(legacyApp, expect.anything());
+    });
+
+    test('accepts the older production NextClaw identity', async () => {
+      prepareRename('prod', 'NextClaw');
+      legacyBundleId = 'com.nextclaw.app';
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).toHaveBeenCalledExactlyOnceWith(legacyApp);
+    });
+
+    test.each(['prod', 'test'] as const)('never retires another channel during a %s update', async profile => {
+      prepareRename(profile);
+      legacyBundleId = profile === 'prod' ? 'com.nextwork.test' : 'com.nextwork.app';
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test('preserves an unrecognized app name even with an owned bundle ID', async () => {
+      prepareRename('prod', 'Other');
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test.each(['legacy', 'target'] as const)('does not retire a %s symlink', async which => {
+      prepareRename('prod');
+      vi.mocked(fs.promises.lstat).mockImplementation(async value => ({
+        isDirectory: () => true,
+        isSymbolicLink: () => String(value) === (which === 'legacy' ? legacyApp : brandedApp),
+      }) as fs.Stats);
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test.each(['same-target', 'different-parent'] as const)('rejects unsafe real paths: %s', async scenario => {
+      prepareRename('prod');
+      vi.mocked(fs.promises.realpath).mockImplementation(async value => String(value) === legacyApp
+        ? (scenario === 'same-target' ? brandedApp : '/Other/NextWork.app') : String(value));
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test('preserves the old app if installed metadata cannot be verified', async () => {
+      prepareRename('prod');
+      const previousOverride = execOverride;
+      execOverride = cmd => cmd.startsWith('plutil -extract CFBundleShortVersionString raw') && cmd.includes(brandedApp)
+        ? { stdout: '1.0.0' } : previousOverride?.(cmd);
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+      expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith();
+    });
+
+    test('preserves the old app if the new executable is inaccessible', async () => {
+      prepareRename('prod');
+      vi.mocked(fs.promises.access).mockImplementation(async value => {
+        if (String(value).includes('/Contents/MacOS/')) throw new Error('Not executable');
+      });
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test('does not retire or relaunch when staging fails', async () => {
+      prepareRename('prod');
+      const previousOverride = execOverride;
+      execOverride = cmd => cmd.startsWith('cp -R') ? { error: new Error('Disk full') } : previousOverride?.(cmd);
+      failPrivilegedInstall('User canceled');
+      await expect(installUpdate(DMG_PATH)).rejects.toThrow();
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+      expect(mocks.relaunch).not.toHaveBeenCalled();
+    });
+
+    test('rejects the wrong architecture without retiring the old app', async () => {
+      prepareRename('prod');
+      Object.defineProperty(process, 'arch', { value: 'arm64' });
+      vi.mocked(fs.promises.open).mockResolvedValue(fakeMachOFileHandle('x86_64'));
+      await expect(installUpdate(DMG_PATH)).rejects.toThrow(/arch-mismatch/);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+    });
+
+    test('preserves the old app if explicit relaunch scheduling fails', async () => {
+      prepareRename('prod');
+      mocks.relaunch.mockImplementationOnce(() => { throw new Error('Cannot schedule relaunch'); });
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+      expect(mocks.relaunch).toHaveBeenLastCalledWith();
+      expect(mocks.quit).toHaveBeenCalledOnce();
+    });
+
+    test('preserves the old app if its ownership metadata cannot be read', async () => {
+      prepareRename('prod');
+      const previousOverride = execOverride;
+      execOverride = cmd => cmd.startsWith('plutil ') && cmd.includes(`${legacyApp}/`)
+        ? { error: new Error('Unreadable metadata') } : previousOverride?.(cmd);
+      await installUpdate(DMG_PATH);
+      expect(mocks.trashItem).not.toHaveBeenCalled();
+      expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({ execPath: `${brandedApp}/Contents/MacOS/${executable}` });
+    });
+
+    test('still launches the new app when moving the old app to Trash fails', async () => {
+      prepareRename('test');
+      mocks.trashItem.mockRejectedValue(new Error('Permission denied'));
+      await installUpdate(DMG_PATH);
+      expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({ execPath: `${brandedApp}/Contents/MacOS/${executable}` });
+      expect(mocks.quit).toHaveBeenCalledOnce();
+    });
   });
 
   test('detaches the stale attachment and retries with an explicit mount point', async () => {

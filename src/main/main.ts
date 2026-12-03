@@ -1,5 +1,3 @@
-import './brandBootstrap';
-
 import crypto from 'crypto';
 import {
   app,
@@ -54,6 +52,7 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
+import { BrandMigrationPhase } from '../shared/branding/migration';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -396,6 +395,7 @@ import {
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
 import { resolveMigratedBrandPath } from './libs/brandDataMigration';
+import { setBrandMigrationState, takeBrandMigrationWindow } from './libs/brandMigrationWindow';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
 import {
@@ -539,6 +539,7 @@ import {
   scheduleMacIconCacheReset,
 } from './libs/macIconCacheReset';
 import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
+import { buildMainWindowContentSecurityPolicy } from './libs/mainWindowContentSecurityPolicy';
 import {
   createDevelopmentMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
@@ -715,7 +716,6 @@ import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
   registerSkinElectronIntegration,
-  SKIN_PRIVILEGED_SCHEME,
   SkinRuntimeController,
 } from './skins';
 import { SqliteStore } from './sqliteStore';
@@ -731,19 +731,6 @@ import {
   resolveInitialAppWindowState,
 } from './windowState';
 import { createWindowStatePersistManager } from './windowStatePersist';
-
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: ArtifactPreviewProtocol.LocalFile,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-    },
-  },
-  SKIN_PRIVILEGED_SCHEME,
-]);
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -2697,7 +2684,7 @@ if (disableGpu) {
   app.commandLine.appendSwitch('disable-gpu');
   app.commandLine.appendSwitch('disable-software-rasterizer');
   // 禁用硬件加速
-  app.disableHardwareAcceleration();
+  if (!app.isReady()) app.disableHardwareAcceleration();
 }
 if (enableVerboseLogging) {
   app.commandLine.appendSwitch('enable-logging');
@@ -2708,7 +2695,7 @@ if (remoteDebuggingPort) {
 }
 
 // 配置网络服务
-app.on('ready', () => {
+void app.whenReady().then(() => {
   // 配置网络服务重启策略
   app.configureHostResolver({
     enableBuiltInResolver: true,
@@ -7354,7 +7341,7 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
 };
 
 // 确保应用程序只有一个实例
-const gotTheLock = app.requestSingleInstanceLock();
+const gotTheLock = app.hasSingleInstanceLock() || app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
   app.quit();
@@ -19575,30 +19562,14 @@ if (sessionAgentId !== 'main') {
       // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
       // application document instead of enabling JavaScript eval for every renderer response.
       // The initial theme is carried in the document query string, which must not affect matching.
-      const wordWasmSource = isMainAppDocument ? " 'wasm-unsafe-eval'" : '';
-      const cspDirectives = [
-        "default-src 'self'",
-        isDev
-          ? `script-src 'self'${wordWasmSource} 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
-          : `script-src 'self'${wordWasmSource}`,
-        "style-src 'self' 'unsafe-inline' https:",
-        `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
-        // 允许连接到所有域名，不做限制。data: 必须显式列出——'*' 只匹配网络
-        // 协议（http/https/ws/wss），不含 data:；文档预览的 dataUrlToArrayBuffer
-        // 用 fetch(dataUrl) 解码 base64（比 atob 逐字节循环快一个量级），
-        // 2026-11-23 诊断包 2eb16678 复测发现被拦后静默退回同步解码并刷
-        // CSP 错误。
-        'connect-src * data:',
-        "font-src 'self' data: blob: https:",
-        `media-src 'self' data: blob: file: https: http: ${ArtifactPreviewProtocol.LocalFile}:`,
-        "worker-src 'self' blob:",
-        "frame-src 'self' file: http://127.0.0.1:*",
-      ];
+      const contentSecurityPolicy = buildMainWindowContentSecurityPolicy({
+        isDev, devPort, allowWordWasm: isMainAppDocument,
+      });
 
       callback({
         responseHeaders: {
           ...sanitizeResponseHeaders(details.responseHeaders),
-          'Content-Security-Policy': cspDirectives.join('; '),
+          'Content-Security-Policy': contentSecurityPolicy,
         },
       });
     });
@@ -19626,7 +19597,8 @@ if (sessionAgentId !== 'main') {
     );
     const { isMaximized: shouldRestoreMaximized, ...initialWindowBounds } = initialWindowState;
 
-    mainWindow = new BrowserWindow({
+    const migrationWindow = takeBrandMigrationWindow();
+    mainWindow = migrationWindow ?? new BrowserWindow({
       ...initialWindowBounds,
       title: PRODUCT_NAME,
       icon: getAppIconPath(),
@@ -19908,7 +19880,7 @@ if (sessionAgentId !== 'main') {
       console.log('[StartupPaint] webContents responsive again');
     });
 
-    mainWindow.webContents.on('did-finish-load', () => {
+    const onMainWindowLoaded = () => {
       developmentLoadRecovery?.handleDidFinishLoad();
       clearLoadWatchdog();
       loadRecoveryAttempts = 0;
@@ -19933,7 +19905,8 @@ if (sessionAgentId !== 'main') {
           openClawEngineManager.getStatus(),
         );
       }
-    });
+    };
+    mainWindow.webContents.on('did-finish-load', onMainWindowLoaded);
 
     // 处理窗口关闭
     mainWindow.on('close', (e) => {
@@ -20011,9 +19984,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       authCallbackRouter.handleNavigationStarted({ isMainFrame, isInPlace });
     });
 
-    if (isDev) {
+    if (!migrationWindow && isDev) {
       developmentLoadRecovery?.start();
-    } else {
+    } else if (!migrationWindow) {
       // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
       // with its src/main/ structure preserved), so __dirname is dist-electron/main
       // and a relative ../dist climb lands in dist-electron/dist — wrong (the
@@ -20046,7 +20019,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 主界面后发 window:renderer-first-paint IPC，由对应 IPC 处理器消费
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
-    mainWindow.once('ready-to-show', () => {
+    const onMainWindowReady = () => {
       // 退出流程里首帧可能刚好赶在 hide 之后到达：再排一次显示会把已经藏掉的
       // 窗口放回来，托盘与 cron 轮询也没必要再起。
       if (isQuitting) return;
@@ -20093,7 +20066,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           console.warn('[Main] Scheduled task run history migration failed:', err);
         });
       })();
-    });
+    };
+    if (migrationWindow) {
+      // The migration renderer has already loaded and shown this same window.
+      onMainWindowLoaded();
+      onMainWindowReady();
+      agentBrowserHost?.setWindowVisible(mainWindow.isVisible());
+      setBrandMigrationState({ phase: BrandMigrationPhase.Ready });
+    } else mainWindow.once('ready-to-show', onMainWindowReady);
   };
 
   ensureMainWindowForReason = (reason: string): BrowserWindow | null => {
@@ -21735,7 +21715,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   };
 
   // 启动应用
-  initApp().catch(console.error);
+  initApp().catch(error => {
+    console.error('[Main] Application initialization failed', error);
+    setBrandMigrationState({ phase: BrandMigrationPhase.Failed });
+  });
 
   // 当所有窗口关闭时退出应用
   app.on('window-all-closed', () => {

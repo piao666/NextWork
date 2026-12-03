@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { ProductProfileNames } from '../../shared/branding/product';
+import { CHROMIUM_PROFILE_ITEMS } from './brandBrowserSession';
 import { type BrandPathMapping, remapBrandPath, remapStoredBrandValue } from './brandMigrationPaths';
 
 export const BrandMigrationStatus = {
@@ -20,6 +21,7 @@ const SQLITE_HEADER = 'SQLite format 3\u0000';
 const TRANSIENT_ITEMS = new Set([
   'Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
   'Crashpad', 'SingletonCookie', 'SingletonLock', 'SingletonSocket', 'lockfile', 'updates', 'logs', 'install-timing.log',
+  'nsis-install-heartbeat.log', 'skill-migrate.log',
 ]);
 const WORKING_DIRECTORY_COLUMNS = [
   { table: 'agents', column: 'working_directory' },
@@ -238,10 +240,10 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   if (fs.existsSync(stage)) {
     if (fs.lstatSync(stage).isSymbolicLink()) throw new Error(`Migration staging directory is a symbolic link: ${stage}`);
     const record = readRecord(stage);
-    if (!record || record.version !== MIGRATION_VERSION || record.source !== source || record.target !== target || path.dirname(path.resolve(stage)) !== path.resolve(parent)) {
+    if ((!record && source === target) || (record && (record.version !== MIGRATION_VERSION || record.source !== source || record.target !== target)) || path.dirname(path.resolve(stage)) !== path.resolve(parent)) {
       throw new Error(`Unrecognized migration staging directory: ${stage}`);
     }
-    fs.rmSync(stage, { recursive: true });
+    fs.renameSync(stage, `${stage}.preserved-${crypto.randomUUID()}`);
   }
   fs.mkdirSync(stage);
   const record: MigrationRecord = { version: MIGRATION_VERSION, source, target, complete: false, mappings };
@@ -354,6 +356,16 @@ export function migrateBrandUserData(input: BrandMigrationInput): typeof BrandMi
   const source = findBrandMigrationSource(input);
   if (!source) return BrandMigrationStatus.Fresh;
   if (!isSqlite(path.join(source, input.dbFilename))) throw new Error('Legacy application database is not a valid SQLite file');
+  // A previous bootstrap could create Chromium state before migration, then fail.
+  // Only retire a known interrupted attempt containing *no* application data.
+  // Preserve the entire directory; never discard Local State or unknown conflicts.
+  const interrupted = readRecord(target + STAGING_SUFFIX);
+  if (fs.existsSync(target) && !fs.lstatSync(target).isSymbolicLink()
+    && interrupted?.version === MIGRATION_VERSION && interrupted.source === source && interrupted.target === target && !interrupted.complete
+    && fs.existsSync(path.join(target, 'Local State'))
+    && fs.readdirSync(target).every(item => CHROMIUM_PROFILE_ITEMS.has(item) || TRANSIENT_ITEMS.has(item))) {
+    fs.renameSync(target, target + '.bootstrap-preserved-' + crypto.randomUUID());
+  }
   const mappings: BrandPathMapping[] = [{ source, target }];
   const projectMapping = getDefaultProjectMapping(input);
   if (projectMapping && fs.existsSync(projectMapping.source)) {

@@ -23,6 +23,7 @@ import type {
   AuthSessionChangedEvent,
   AuthSessionStatus,
 } from '../../shared/auth/constants';
+import type { BrandMigrationBridge } from '../../shared/branding/migration';
 import type {
   BrowserCredentialAvailabilityResponse,
   BrowserCredentialDeleteRequest,
@@ -3299,6 +3300,7 @@ interface IMMessage {
 declare global {
   interface Window {
     electron: IElectronAPI;
+    konikoniMigration: BrandMigrationBridge;
   }
 }
 

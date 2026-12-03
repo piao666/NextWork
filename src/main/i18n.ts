@@ -19,6 +19,8 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    brandMigrationTitle: '正在准备你的 KoniKoni',
+    brandMigrationProgress: '正在迁移历史数据\n\n完成后将自动打开 KoniKoni，请稍候，不要关闭电脑。',
     brandMigrationFailedTitle: 'KoniKoni 数据迁移未完成',
     brandMigrationFailedBody: '原数据仍然保留。请关闭旧版应用，检查磁盘空间和目录权限后重试。如果新旧目录都已有数据，请保留两份并联系支持人员。请勿删除旧数据目录。',
     localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
@@ -804,6 +806,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    brandMigrationTitle: 'Preparing your KoniKoni',
+    brandMigrationProgress: 'Migrating your data\n\nKoniKoni will open automatically when finished. Please keep your computer on.',
     brandMigrationFailedTitle: 'KoniKoni data migration did not finish',
     brandMigrationFailedBody: 'Your original data is preserved. Close the previous app, check free disk space and folder permissions, then retry. If both folders contain data, keep both and contact support. Do not delete the original data folder.',
     localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
