@@ -2239,6 +2239,22 @@ describe('对话轮被应用退出打断 → 可重试的错误', () => {
     expect(resolveActiveCoworkError(transcript())).toBeNull();
   });
 
+  // 2026-12-03 诊断包 26081fbc：零产出被打断的轮。模型请求发出后一个字没回，用户就退出了
+  // 应用 —— 库里本轮只有那条 user 消息。主进程按 user 消息上的 cutOffByAppQuit 补同一条报错。
+  test('零产出被打断（库里只有 user）：补标之后同样弹错误条，重试载荷就是那条用户消息', () => {
+    const zeroOutput = [
+      message({ id: 'b39b86f4', type: 'user', timestamp: 1796277998109, content: '你好' }),
+    ];
+    // 补标之前：没有任何报错 —— 这正是用户看到的「退出再打开，什么提示都没有」。
+    expect(resolveActiveCoworkError(zeroOutput)).toBeNull();
+
+    const active = resolveActiveCoworkError([...zeroOutput, interruptedNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(interruptedCopy);
+    expect(active?.retryPrompt).toBe('你好');
+    expect(active?.cronJobId).toBeNull();
+  });
+
   test('文案与主进程落库的那句是同一句（两份文案表不许漂移）', () => {
     // hasNamedCause 靠 errorKey 判定，但历史卡 / warning 的标题仍走译文 —— 漂移会让
     // 两处对同一件事说两种话。这里断言 key 能译出来、且不是 key 字面量。

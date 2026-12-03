@@ -6019,6 +6019,86 @@ test('stopAllSessions（退出应用）不落 stoppedByUser —— 这种轮启�
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
+test('stopAllSessions（退出应用）在本轮 user 消息上落 cutOffByAppQuit —— 零产出轮启动后才有据可补报错', () => {
+  // 现场 26081fbc（2026-12-03）：发送「你好」→ 引擎 14:09:05 才发出模型请求 → 14:09:40
+  // 用户退出应用。模型一个字都没回来，库里本轮只有那条 user 消息。启动对账原先只认
+  // 「尾部是 tool_use / thinking」，这种轮连候选都进不了 —— 退出再打开，毫无提示。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '你好', timestamp: 5, metadata: {} },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-quit');
+  turn.startedAtMs = 5;
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.stopAllSessions();
+
+  const metadata = session.messages[0].metadata as Record<string, unknown>;
+  expect(metadata.cutOffByAppQuit).toBe(true);
+  // 被打断的时刻一并记下：补标的报错用它当时间戳，耗时才是「真正跑了多久」。
+  expect(typeof metadata.cutOffAt).toBe('number');
+  expect(metadata.cutOffAt as number).toBeGreaterThanOrEqual(5);
+  // 与「用户手停」互斥：绝不能同时打上，否则启动对账会把它当用户本意排除。
+  expect(metadata.stoppedByUser).toBeUndefined();
+});
+
+test('stopAllSessions（退出应用）的标记落在本轮 user 消息上，不动上一轮的提问', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '上一轮的提问', timestamp: 1, metadata: {} },
+    { id: 'msg-2', type: 'assistant', content: '上一轮的回答', timestamp: 2, metadata: { isFinal: true } },
+    { id: 'msg-3', type: 'user', content: '这一轮的提问', timestamp: 10, metadata: {} },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-quit');
+  turn.startedAtMs = 10;
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.stopAllSessions();
+
+  expect(session.messages[0].metadata).toEqual({});
+  expect(session.messages[1].metadata).toEqual({ isFinal: true });
+  expect((session.messages[2].metadata as Record<string, unknown>).cutOffByAppQuit).toBe(true);
+});
+
+test('用户手动停止不落 cutOffByAppQuit（两种标记互斥）', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '你好', timestamp: 5, metadata: {} },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-stop');
+  turn.startedAtMs = 5;
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.stopSession(session.id);
+
+  // 用户本意：落 stoppedByUser，不落 cutOffByAppQuit。
+  expect(session.messages[0].metadata).toEqual({ stoppedByUser: true });
+});
+
 test('continueSession broadcasts the error session status when chat.send fails', async () => {
   const { adapter, session } = createRunTurnAdapter({
     chatSendError: new Error('gateway request timeout for chat.send'),

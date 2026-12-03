@@ -9163,7 +9163,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turn.stopRequested = true;
       this.manuallyStoppedSessions.add(sessionId);
       this.finalizeStoppedStreamingMessages(sessionId, turn);
-      if (reason !== 'app-quit') {
+      if (reason === 'app-quit') {
+        // 退出打断的轮**当场留证**，不靠启动时按尾部形状猜（2026-12-03 诊断包 26081fbc）。
+        // 只靠形状漏掉了「模型一个字都还没吐」的轮：库里本轮只有那条 user 消息，启动对账的
+        // 候选条件（尾部是 tool_use / thinking）根本不选它 —— 用户看到的正是「退出再打开，
+        // 什么提示都没有」。标记落在本轮的 user 消息上（见 markTailStoppedByUser 的孪生说明）。
+        this.markTurnCutOffByAppQuit(sessionId, turn);
+      } else {
         this.markTailStoppedByUser(sessionId, turn);
       }
       const client = this.gatewayClient;
@@ -13357,6 +13363,35 @@ this.logAssistantModelLabel(
     if (typeof turn.startedAtMs === 'number' && last.timestamp < turn.startedAtMs) return;
     this.store.updateMessage(sessionId, last.id, {
       metadata: { ...last.metadata, stoppedByUser: true },
+    });
+  }
+
+  /**
+   * 把「这一轮是被应用退出打断的」落库（2026-12-03 诊断包 26081fbc 配套）。
+   *
+   * 与 markTailStoppedByUser 是一对互斥的孪生：那个记「用户本意」，这个记「被动打断」。
+   *
+   * 为什么不能只靠启动对账按尾部形状认（那是 12-01 / 12-02 两次修复的做法）：形状判据的
+   * 前提是这一轮**已经落了半成品**（thinking / tool_use）。但模型请求发出去到第一个字回来
+   * 之间可能很久，这期间库里本轮只有那条 user 消息 —— 进程在这里被打断，尾部就是 user
+   * 自己，形状判据无从下手。本案「你好」正是如此：引擎 14:09:05 发出模型请求，14:09:40
+   * 用户退出应用，全程零产出，重开两次都没有任何提示。
+   *
+   * 落点：本轮的 **user 消息**（不是尾部）。零产出轮里尾部与它是同一条；有半成品的轮里
+   * 标记也在轮起点上，findInterruptedTurn 的排除面本来就会扫到它。
+   *
+   * 时间下界用 turn.startedAtMs：只标记**本轮开始之后**落库的 user 消息，不能把标记打到
+   * 上一轮的提问上。下界取不到（理论上不会）就不落标记，退回纯形状判据，宁漏勿错。
+   */
+  private markTurnCutOffByAppQuit(sessionId: string, turn: ActiveTurn): void {
+    if (typeof turn.startedAtMs !== 'number') return;
+    const recent = this.store.getRecentSessionMessages(sessionId, 12);
+    const prompt = [...recent].reverse().find(
+      (message) => message.type === 'user' && message.timestamp >= turn.startedAtMs,
+    );
+    if (!prompt) return;
+    this.store.updateMessage(sessionId, prompt.id, {
+      metadata: { ...prompt.metadata, cutOffByAppQuit: true, cutOffAt: Date.now() },
     });
   }
 

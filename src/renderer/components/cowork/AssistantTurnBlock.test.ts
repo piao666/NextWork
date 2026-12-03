@@ -1157,6 +1157,43 @@ describe('对话轮被应用退出打断的 turn 头（4eab20b0）', () => {
     // 不再说「任务执行失败」那种无出处的兜底话，原因与出路都在卡上。
     expect(html).toContain(interruptedCopy);
   });
+
+  // 2026-12-03 诊断包 26081fbc：模型请求发出后一个字没回，用户就退出了应用。本轮在库里
+  // 只有那条 user 消息 —— 连 thinking / tool_use 都没有。数值取自诊断包：14:06:38 发送，
+  // 14:09:40 确认退出，耗时 3m 2s。
+  test('零产出被打断（本轮只有 user 消息）：补标后 turn 头是「执行失败」，不是「已完成」', () => {
+    const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+    const turn: ConversationTurn = {
+      id: 'turn-26081fbc',
+      userMessage: { id: 'b39b86f4', type: 'user', content: '你好', timestamp: 1796277998109 },
+      assistantItems: [
+        {
+          type: 'system',
+          message: {
+            id: 'interrupted-notice',
+            type: 'system',
+            content: interruptedCopy,
+            // 主进程把时间戳回填为被打断那一刻（cutOffAt）。
+            timestamp: 1796278180771,
+            metadata: {
+              kind: 'interrupted_turn',
+              isError: true,
+              error: interruptedCopy,
+              errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+            },
+          },
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+      turn,
+      headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+    }));
+
+    expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '3m 2s'));
+    expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor'));
+    expect(html).toContain(interruptedCopy);
+  });
 });
 
 test('a failure superseded by a later success in the same turn keeps the completed header', () => {
