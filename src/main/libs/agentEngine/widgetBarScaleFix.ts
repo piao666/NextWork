@@ -22,6 +22,8 @@
  *   - 重写坐标轴时：各柱「柱高 ÷ 数值」一致（柱之间自洽，只是比例尺错）。
  */
 
+import { type AxisBarBox, isBarTopLabel, resolvePlot } from './widgetPlotBounds';
+
 export type BarScaleFixResult = {
   code: string;
   /** 被改动的柱与刻度标签个数（柱顶标签跟随平移，不计）。 */
@@ -143,11 +145,13 @@ const fitLinear = (points: Array<{ v: number; y: number }>): { a: number; b: num
 };
 
 /** y 轴刻度：柱左侧、同一列 x（右对齐写法 x 相同）的纯数字文字，取成员最多的一列，按 y 从下到上排。 */
-const findTicks = (texts: TextEl[], plotLeft: number): Tick[] | null => {
+const findTicks = (texts: TextEl[], plotLeft: number, bars: readonly AxisBarBox[]): Tick[] | null => {
   const columns = new Map<number, Tick[]>();
   for (const text of texts) {
     if (text.transformed || text.x >= plotLeft) continue;
     if (!TICK_TEXT_RE.test(text.content)) continue;
+    // 柱顶数值标签可能恰好写在刻度列上，混进来会出现重复数值、量错刻度（见 widgetPlotBounds.isBarTopLabel）。
+    if (isBarTopLabel(text, bars)) continue;
     const v = Number.parseFloat(text.content.replace(/[,%]/g, ''));
     const key = Math.round(text.x);
     const column = columns.get(key) ?? [];
@@ -224,7 +228,10 @@ const fixBarSvg = (svg: string): { svg: string; fixed: number } => {
   if (rects.some(r => Math.abs(r.y + r.h - baseline) > ALIGN_TOLERANCE_PX || r.value < 0)) return unchanged;
 
   const texts = parseTexts(svg);
-  const ticks = findTicks(texts, Math.min(...rects.map(r => r.x)));
+  // 绘图区左边界：根上的 data-plot 优先，缺了从轴线推。不能取「最左那根柱」——首根柱排到 y 轴
+  // 左边时（2026-12-02 诊断包 d922c759），x=52 的刻度列会被当成绘图区内文字丢掉，整张图跳过校正。
+  const plotLeft = resolvePlot(svg)?.x0 ?? Math.min(...rects.map(r => r.x));
+  const ticks = findTicks(texts, plotLeft, rects);
   if (!ticks) return unchanged;
   const valueMax = Math.max(...rects.map(r => r.value));
   if (!(valueMax > 0)) return unchanged;

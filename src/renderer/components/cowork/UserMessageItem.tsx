@@ -241,6 +241,17 @@ const UserMessageItem: React.FC<{
    * 的 Date.now()，显示出来是「打开弹窗的当前时间」（2026-11-06 用户报障）。
    */
   showTimestamp?: boolean;
+  /**
+   * 给悬停操作行（时间 / 重发 / 编辑 / 复制）在底部留出位置。
+   *
+   * 操作行是 `absolute top-full`，自身不占高度（f2808d193 起，避免不悬停时留白），
+   * 平时落在下方助手回复头像行右侧的空白里。但当本轮没有可见的助手回复时
+   * （被中断 / 报错被输入框上方错误条接管），下一条就是另一条用户气泡，
+   * 操作行会伸进它的顶部 —— 气泡带 `z-index: 0` 且排在 DOM 后面，于是
+   * 把时间和按钮的下半截盖掉（2026-11-26 用户截图）。调用方在「本轮无助手块」
+   * 时传 true，正常对话间距不变。
+   */
+  reserveActionRow?: boolean;
 }> = React.memo(({
   message,
   skills,
@@ -250,6 +261,7 @@ const UserMessageItem: React.FC<{
   onResend,
   onLocateSelectedText,
   showTimestamp = true,
+  reserveActionRow = false,
 }) => {
   const handleAutoHideScrollbar = useAutoHideScrollbar();
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
@@ -337,7 +349,8 @@ const UserMessageItem: React.FC<{
 
   return (
     <div
-      className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}
+      // pb-8（32px）≥ 操作行高度（pt-0.5 + 24px 按钮 = 26px），留够不被下一条压住。
+      className={`${reserveActionRow ? 'pt-2 pb-8' : 'py-2'} ${COWORK_DETAIL_GUTTER_CLASS}`}
     >
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div>

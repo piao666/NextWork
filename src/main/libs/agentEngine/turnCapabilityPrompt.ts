@@ -116,7 +116,9 @@ const OFFICE_ACTION_PATTERN = /(?:\.docx\b|\.xlsx\b|\.pptx\b|(?:做成|制作成
 const OFFICE_OUTPUT_PATTERN = /(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx)|(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx).{0,16}(?:创建|生成|制作|编辑|修改|转换|导出)|(?:create|generate|make|edit|modify|convert|export).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file)/i;
 const WEATHER_QUERY_PATTERN = /(?:(?:今天|今日|明天|本周|当前|实时).{0,16}(?:天气|气温|温度|降雨|下雨|下雪)|(?:天气|气温|温度|降雨|下雨|下雪).{0,16}(?:怎么样|如何|多少|几度|情况|预报|实时|今天|今日|明天|当前)|(?:查|查询|看看|告诉我).{0,12}(?:天气|气温|温度|降雨|下雨|下雪)|(?:today(?:'s)?|tomorrow(?:'s)?|current).{0,20}(?:weather|temperature|forecast|rain|snow)|(?:weather|temperature|forecast|rain|snow).{0,20}(?:today|tomorrow|now|current|like|how|what))/i;
 const WEB_SEARCH_DIRECT_TERMS = ['搜索', '搜一下', '查找', '查一下', '查询', '检索', '联网', '网上找', 'search the web', 'web search', 'look up', 'find online'];
-const WEB_SEARCH_RECENCY_TERMS = ['最新', '最近', '近期', '近来', '这几天', '过去几天', '过去一周', '今天', '今日', '今年', '本年', '本年度', '本周', '当前', '实时', 'latest', 'today', 'this year', 'current', 'live'];
+// 「当天 / 当日」：2026-12-02 诊断包 87bcc22c「把当天前5个新闻生成…看板」没命中，网络搜索段没注入，
+// 模型自己去读 web-search 技能跑 search.sh（WSL 路径报错）绕了一圈才改用内置 web_search。
+const WEB_SEARCH_RECENCY_TERMS = ['最新', '最近', '近期', '近来', '这几天', '过去几天', '过去一周', '今天', '今日', '当天', '当日', '今年', '本年', '本年度', '本周', '当前', '实时', 'latest', 'today', 'this year', 'current', 'live'];
 const WEB_SEARCH_INFORMATION_TERMS = ['新闻', '消息', '资讯', '价格', '汇率', '股价', '行情', '赛程', '比分', '路况', '销量', '销售额', '市场份额', '排行', '排名', '榜单', '品牌', '行业', '市场', 'news', 'price', 'exchange rate', 'stock', 'score', 'traffic', 'sales', 'revenue', 'market share', 'ranking', 'brand', 'market'];
 const WEB_SEARCH_EXPLANATION_PATTERN = /(?:(?:介绍|解释|说明).{0,16}(?:网页搜索|网络搜索|联网搜索|web search).{0,16}(?:怎么|如何|原理|工作|机制)|(?:网页搜索|网络搜索|联网搜索|web search).{0,16}(?:怎么|如何|原理|工作|机制)|(?:how|explain).{0,16}(?:web search).{0,16}(?:work|works|working))/i;
 const BROWSER_PATTERN = /(?:浏览器|网页交互|打开.{0,24}(?:网站|网页|后台)|登录.{0,24}(?:网站|网页|后台)|点击|填写.{0,12}(?:表单|网页)|提交.{0,12}(?:表单|网页)|browser|open .{0,24}(?:website|webpage)|log in|sign in|click|fill (?:in |out )?(?:the )?form|submit (?:the )?form)/i;
@@ -130,7 +132,8 @@ const SKILL_CREATION_PATTERN = /(?:(?:创建|新建|制作|修改|编辑|升级|
 const SKILL_CREATION_EXPLANATION_PATTERN = /(?:(?:如何|怎么).{0,12}(?:创建|新建|制作).{0,12}(?:Skill|技能)|(?:Skill|技能).{0,12}(?:如何|怎么).{0,12}(?:创建|新建|制作)|how (?:do (?:i|you) |to )?(?:create|make).{0,16}(?:agent )?skill)/i;
 const FORMULA_PATTERN = /(?:数学公式|公式推导|推导.{0,12}公式|数学证明|LaTeX|TeX|equation|derive.{0,16}formula|mathematical proof)/i;
 const FORMULA_SOURCE_PATTERN = /(?:Excel\s*公式|(?:LaTeX|TeX).{0,12}(?:源码|源代码|原文)|(?:源码|源代码|原文).{0,12}(?:LaTeX|TeX)|(?:raw|source).{0,12}(?:LaTeX|TeX)|(?:Excel|spreadsheet).{0,12}formula)/i;
-const FILE_DELIVERY_PATTERN = /(?:(?:生成|创建|制作|做|写|整理|产出|导出|转换|修改|编辑|保存|存到|放到|重新生成).{0,40}(?:文件|附件|文档|报告|月报|周报|表格|工作簿|演示文稿|网页|海报|封面图|图片|音频|视频|Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b)|(?:把|将).{0,40}(?:保存|存到|放到|整理成|做成|制成).{0,20}(?:文件|附件|文档|报告|表格|Word|Excel|PPT|PowerPoint|PDF|HTML)|(?:把|将).{0,40}(?:存到|放到).{0,16}(?:桌面|工作目录|指定目录|文件夹)|(?:以|用).{0,16}(?:Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b).{0,16}(?:形式|格式).{0,8}(?:给我|交付|输出|导出)|(?:create|generate|make|write|produce|export|convert|edit|modify|save).{0,40}(?:files?|attachments?|documents?|reports?|spreadsheets?|workbooks?|presentations?|webpages?|posters?|cover images?|images?|audio|videos?|Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b))/i;
+// 「看板 / 仪表盘 / 大屏 / dashboard」交付 HTML 文件（见 INLINE_WIDGET_DASHBOARD_RULE），同样要注入文件交付段。
+const FILE_DELIVERY_PATTERN = /(?:(?:生成|创建|制作|做|写|整理|产出|导出|转换|修改|编辑|保存|存到|放到|重新生成).{0,40}(?:文件|附件|文档|报告|月报|周报|表格|工作簿|演示文稿|网页|看板|仪表盘|大屏|海报|封面图|图片|音频|视频|Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b)|(?:把|将).{0,40}(?:保存|存到|放到|整理成|做成|制成).{0,20}(?:文件|附件|文档|报告|表格|Word|Excel|PPT|PowerPoint|PDF|HTML)|(?:把|将).{0,40}(?:存到|放到).{0,16}(?:桌面|工作目录|指定目录|文件夹)|(?:以|用).{0,16}(?:Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b).{0,16}(?:形式|格式).{0,8}(?:给我|交付|输出|导出)|(?:create|generate|make|write|produce|export|convert|edit|modify|save).{0,40}(?:files?|attachments?|documents?|reports?|spreadsheets?|workbooks?|presentations?|webpages?|dashboards?|posters?|cover images?|images?|audio|videos?|Word|Excel|PPT|PowerPoint|PDF|HTML|\.\w{2,8}\b))/i;
 const COMMAND_EXECUTION_PATTERN = /(?:(?:帮我|请|现在|立即|直接).{0,12}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:在本地|在.{0,16}项目).{0,16}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:运行|执行|跑一下)(?:这个|该|以下|本地)?(?:命令|脚本|代码|Python|Node|npm|pnpm|yarn|git)?|\b(?:please\s+)?(?:run|execute)\b)/i;
 const COMMAND_NON_EXECUTION_PATTERN = /(?:解释|说明|介绍|怎么|如何|给我.{0,8}(?:代码|命令|脚本)|只.{0,8}(?:示例|代码)|explain|how (?:do|to)|give me|show me|write (?:a|the).{0,12}(?:command|script|code))/i;
 const LOCAL_INSPECTION_PATTERN = /(?:(?:查找|查看|查一下|找出|列出|显示|获取|给我).{0,24}(?:本机|本地|已安装|技能目录|Skill\s*目录|目录路径|文件路径|安装路径|工作目录|项目目录)|(?:本机|本地|已安装|技能目录|Skill\s*目录|目录路径|文件路径|安装路径|工作目录|项目目录).{0,24}(?:查找|查看|查一下|找出|列出|显示|获取)|(?:find|list|show|inspect|locate).{0,24}(?:installed|local|skill|director(?:y|ies)|file paths?|install paths?))/i;
@@ -451,7 +454,8 @@ const ASK_USER_INTERACTION_PROMPT = [
  *  1. **用户是否明确要求出图**：明说「画 / 做 / 生成 / 用…展示」某种图、要求「可视化
  *     / 画出来 / 用图表示」，或要求改上一轮的图（「换成柱状图」）→ 必须调 `show_widget`。
  *     问画法、问概念（「怎么画流程图」「流程图是什么」）不算；要图片 / 海报 / 文件的
- *     走图片生成或文件交付，也不算。
+ *     走图片生成或文件交付，也不算；要看板 / 仪表盘 / 大屏的交付 HTML 文件，也不算
+ *     （2026-12-02，见 INLINE_WIDGET_DASHBOARD_RULE）。
  *  2. **没明确要图** → 先回顾最近两轮对话（用户提问与你的回复）+ 当前请求，判断「画图
  *     是否比纯文字更有用」，有用才画，没用就文字回答，不要为画而画。
  *
@@ -463,7 +467,7 @@ const ASK_USER_INTERACTION_PROMPT = [
  * 这类问答也被推去出图；而用户追问「那 B 方案呢」这种短指代，单看当前句又判不出
  * 该不该延续上一轮的图 —— 两种偏差都要靠「回看两轮」来纠。
  */
-const INLINE_WIDGET_TRIGGER = '**先判断本轮要不要画图，分两步：**① **用户是否明确要求出图** —— 用户明说要画 / 做 / 生成 / 用某种图展示（流程图、状态机、泳道图、架构图、时间线、柱状图、折线图、饼图、看板、步骤条等），或要求「可视化 / 画出来 / 用图表示」，或要求修改上一轮的图（如「换成柱状图」「把 B 也加进去」），就是明确要求：**必须**在当前对话里调用 `show_widget` 出图，不要改用文字描述、不要先问用户要不要图。只是问画法或概念（「怎么画流程图」「流程图是什么」）不算；要的是图片、海报、照片或文件的，走图片生成或文件交付，也不算。② **用户没有明确要求时，由你判断**：先回顾最近两轮对话（用户的提问和你的回复）再看当前请求，判断「画成图是否比纯文字更有用」。更有用才调用 `show_widget`；否则直接用文字回答，**不要为画而画**，也不要先问用户要不要图。通常适合画图：流程与步骤、系统或架构结构、层级关系、时间线、多项对比、趋势与数据、状态流转、界面布局；通常不适合：纯概念定义与原理讲解、简短事实、结论与建议、代码解释、闲聊。';
+const INLINE_WIDGET_TRIGGER = '**先判断本轮要不要画图，分两步：**① **用户是否明确要求出图** —— 用户明说要画 / 做 / 生成 / 用某种图展示（流程图、状态机、泳道图、架构图、时间线、柱状图、折线图、饼图、步骤条等），或要求「可视化 / 画出来 / 用图表示」，或要求修改上一轮的图（如「换成柱状图」「把 B 也加进去」），就是明确要求：**必须**在当前对话里调用 `show_widget` 出图，不要改用文字描述、不要先问用户要不要图。只是问画法或概念（「怎么画流程图」「流程图是什么」）不算；要的是图片、海报、照片或文件的，走图片生成或文件交付，也不算；要的是**看板 / 仪表盘 / 数据大屏 / dashboard**（含「可视化看板」「数据看板」）的，交付 HTML 文件（见本节「看板」一条），同样不算。② **用户没有明确要求时，由你判断**：先回顾最近两轮对话（用户的提问和你的回复）再看当前请求，判断「画成图是否比纯文字更有用」。更有用才调用 `show_widget`；否则直接用文字回答，**不要为画而画**，也不要先问用户要不要图。通常适合画图：流程与步骤、系统或架构结构、层级关系、时间线、多项对比、趋势与数据、状态流转、界面布局；通常不适合：纯概念定义与原理讲解、简短事实、结论与建议、代码解释、闲聊。';
 
 /**
  * 对话内可视化（inline Widget）触发纪律必须**每轮无条件注入**。
@@ -489,6 +493,20 @@ const INLINE_WIDGET_TRIGGER = '**先判断本轮要不要画图，分两步：**
 const INLINE_WIDGET_CODE_RULE = '`widget_code` 用自包含 SVG 或 HTML，不引外部字体、脚本、图片等远程资源。';
 const INLINE_WIDGET_BRIEF_RULE = '`widget_code` 写绘图说明书（写法见下方「可视化绘图说明书」），不写 SVG / HTML 代码。';
 
+/**
+ * 看板 / 仪表盘 / 大屏 → 交付 HTML 文件（2026-12-02 用户拍板）。
+ *
+ * 诊断包 87bcc22c「把当天前5个新闻生成一个新闻的可视化看板」：触发句把「看板」列在
+ * 「必须调 show_widget」的图型里，下一条又写「不要使用看板/仪表盘形态」，模型只能折中
+ * 成一张 680px 宽的静态 SVG（5 个色块卡片）。技能路由当轮超时 Selected none；即便选中
+ * `frontend-design`（描述就是 websites, pages, dashboards），本节「与技能发现冲突时以本节
+ * 为准」也会压过它。看板要多区块布局、卡片、链接与交互，不是一张对话内的 SVG 能承载的。
+ *
+ * 这里把看板从内联可视化里摘出来：按 `frontend-design` 技能做成单文件 HTML 交付。
+ * 只在看板里放一两张图的诉求（「画个柱状图」）不受影响，仍走 show_widget。
+ */
+const INLINE_WIDGET_DASHBOARD_RULE = '**看板 / 仪表盘 / 数据大屏 / dashboard 不走 `show_widget`，交付 HTML 文件**：用户要「看板」「可视化看板」「数据看板」「仪表盘」「大屏」「dashboard」时，先按技能发现规则读取 `frontend-design` 技能的 `SKILL.md`，做成一个**自包含的单文件 HTML**（样式、脚本、数据全部内联，不依赖外部 CDN 或本地服务），保存到会话工作目录并按文件交付规则给出链接；需要实时数据时先取数（如 `web_search`），把取到的真实数据写进页面，并在页面里保留来源链接。不要用 `show_widget` 画一张图冒充看板，也不要设置 `pin=true`。本条优先于本节的触发判断。';
+
 const INLINE_WIDGET_PROMPT = [
   '## 对话内可视化',
   '',
@@ -497,6 +515,7 @@ const INLINE_WIDGET_PROMPT = [
   // 原先这里是一句无条件「图比文字清楚就**必须**画」，主模型只看当前一句就下判断，
   // 「讲清楚 Attention」这类问答也被推去画图。判据见 INLINE_WIDGET_TRIGGER 的注释。
   INLINE_WIDGET_TRIGGER,
+  INLINE_WIDGET_DASHBOARD_RULE,
   '工具名是 `show_widget`，必填参数是 `title`（这张图的标题）和 `widget_code`。工具列表里直接列出它时直接调用；延迟加载目录下没被直接列出时，**第一次调用前先 `tool_describe` 拿到完整参数结构**，不要靠猜参数。**不要因为没在工具列表里直接看到工具名，就退回纯文本**。',
   // 2026-11-11 实测：一轮只出一张图，剩下的内容全变成文字与代码块，卡片还顶在整轮最前面。
   // 引擎工具描述原生语义是「对话里只留一张临时图，多张走 pin 看板」，而目标形态是
@@ -508,7 +527,7 @@ const INLINE_WIDGET_PROMPT = [
   // 原句「一轮里可以也应该多次调用」把模型推向一概念一图，一轮 5–7 张。出图委派入口按
   // WidgetTurnQuota 硬拦第 5 张（见 widgetRenderRouting）。
   `**按需画图，宁少勿多。** 讲一个多概念的话题、内容确实需要图时，按「一个概念一节」组织：每节先写一两句讲解，紧接着调一次 \`show_widget\` 画这一节的图，再接着写下一节。**每轮最多 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 张图**：用户没要求画图时能少画就少画、没必要就一张都不画；概念多于 ${CanvasLayoutLimits.MaxWidgetsPerTurn} 个时只给最需要图的几个画，其余用文字讲；**只有用户明确要求更多张（如「画 6 张图」「每个模块各画一张」）时，才按用户要求的数量画**。也不要把所有内容挤进一张大图。**图画骨架，正文讲细节。** 每张图只回答一个问题（「有哪些组件、分几层」「状态能怎么走」「峰值在哪」），只画组件、状态、数据这类静态骨架；时序、约束、原因、职责说明、同步 / 异步之分写在图前后的正文里，不要塞进图。`,
-  '**始终留在对话内，不要 `pin`。** 即便出现多张图，也不要设置 `pin=true`、不要使用看板/仪表盘形态 —— 用户要的是在对话里逐节展开，不是跳到另一个面板。',
+  '**始终留在对话内，不要 `pin`。** 即便出现多张图，也不要设置 `pin=true` —— 用户要的是在对话里逐节展开，不是跳到另一个面板（用户要看板时按上面「看板」一条交付 HTML 文件）。',
   // 2026-11-12 实测：模型在 show_widget 返回前就写了 `[embed ref="login_flow" /]`（拿自己传的
   // name 当 ref），拿到结果后又写一次 `[embed ref="cv_…" /]`，界面出现一张 404 + 一张正常的。
   // 2026-11-27 诊断包 a61e84ae：qwen3.6-plus 丢了外壳只写 `[cv_…]`（解析端已兜底，见 findBareCanvasRefs）。
@@ -534,7 +553,7 @@ const INLINE_WIDGET_PROMPT = [
   // 结论，不是修正流水账。总结必须**只在最后一次输出**：中间跳的正文全部被
   // superseded 收进过程区，只有最终跳的正文可见，所以最终跳只写结论。
   '**总结只在最后写一次。** 画图过程中（含几何校验打回重画）不要在正文里汇报「已修正 X 处问题」「重新生成」「本次修正说明」这类过程性内容 —— 修正过程属于工具调用与思考，用户不可见也不需要见。**所有图都通过后，最后一次性输出总结正文**：直接给出图和结论，就像第一次就画对了一样。',
-  '用户说「不要生成文件」「直接在当前对话里画」「不要调用图片生成模型」时，走的仍然是对话内 Widget：它是内联卡片，不是文件，也不是图片生成。此时不要读取 `diagram-maker` 等以产出文件为目标的技能说明，也不要改写成写本地文件；只有用户明确要 SVG/HTML 文件或可编辑白板文件时才走对应技能。本节与「技能发现」段冲突时以本节为准。',
+  '用户说「不要生成文件」「直接在当前对话里画」「不要调用图片生成模型」时，走的仍然是对话内 Widget：它是内联卡片，不是文件，也不是图片生成。此时不要读取 `diagram-maker` 等以产出文件为目标的技能说明，也不要改写成写本地文件；只有用户明确要 SVG/HTML 文件、可编辑白板文件或看板 / 仪表盘时才走对应技能。本节与「技能发现」段冲突时以本节为准。',
   // 2026-11-27 诊断包 04df1110：「帮我做个柱状图 + 图标.xlsx」被路由到 chart-visualization，
   // 模型调外部服务出 PNG 下载成文件，没调 show_widget，用户在对话里看不到图。
   '用户要柱状图、折线图、饼图等数据图表（包括附带 Excel / CSV 数据文件让你画图）时，同样调 `show_widget` 在对话里出图：先读出数据，再把数值写进说明书。不要读取 `chart-visualization` 等出图片文件的技能说明，也不要调外部出图服务再下载图片；只有用户明确要「导出图片 / 保存成 PNG / 生成图片文件」时才走对应技能。',

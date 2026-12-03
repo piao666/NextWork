@@ -31,6 +31,7 @@ import { fixWidgetLineAnnotations } from './widgetLineAnnotateFix';
 import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
 import { fixWidgetPieBounds } from './widgetPieBounds';
+import { fixWidgetPlotBounds } from './widgetPlotBoundsFix';
 import { fixWidgetPieShape } from './widgetPieShapeFix';
 import { fixWidgetRadar } from './widgetRadarFix';
 import {
@@ -513,6 +514,11 @@ export class WidgetRenderService {
           // 下面的柱高、折线轴、配色修正也按它认图，所以放在所有数据图修正之前。
           const chartKind = fixWidgetChartKind(code);
           code = chartKind.code;
+          // 柱子伸出绘图区左右边界（首根强调柱排到 y 轴左边、盖住刻度列）时，在绘图区内等分重排，
+          // 根上漏写 data-plot 的一并补上（见 widgetPlotBoundsFix，2026-12-02 诊断包 d922c759）。
+          // 须在柱高校正之前：那边按 data-plot / 轴线认刻度列，柱盖住刻度列就整张图跳过。
+          const plotBounds = fixWidgetPlotBounds(code);
+          code = plotBounds.code;
           // 单折线图漏写 data-x / data-y 时按 x 轴标签与说明书数值补上，挤歪的类目横向重排
           // （见 widgetLineAnnotateFix，2026-11-26 诊断包 b765184e）：补上后下面的折线轴校正才认得出，
           // 刻度没画够、点冲出绘图区由程序直接重算，不再交给出图模型修。
@@ -603,7 +609,7 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, plot bounds fixed ${plotBounds.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
@@ -715,9 +721,16 @@ export class WidgetRenderService {
       if (!extracted) throw new Error('repair reply contained no svg/html code');
       if (droppedAllPreviousText(options.code, extracted)) throw new Error(DROPPED_TEXT_ERROR);
       const snappedResult = snapWidgetConnectors(flattenWidgetGroupTranslates(extracted).code);
-      const scaled = fixWidgetLineAxisScale(
-        fixWidgetDualAxisScale(fixWidgetHorizontalBarLayout(fixWidgetGroupedBarLayout(fixWidgetSingleAxisBarScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code).code).code,
-      ).code;
+      let scaled = fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code;
+      scaled = fixWidgetLineAnnotations(scaled, options.brief).code;
+      // 与首版同一顺序：先按绘图区把伸出左右边界的柱排回来、补 data-plot，再校正柱高 / 刻度。
+      scaled = fixWidgetPlotBounds(scaled).code;
+      scaled = fixWidgetBarScale(scaled).code;
+      scaled = fixWidgetSingleAxisBarScale(scaled).code;
+      scaled = fixWidgetGroupedBarLayout(scaled).code;
+      scaled = fixWidgetHorizontalBarLayout(scaled).code;
+      scaled = fixWidgetDualAxisScale(scaled).code;
+      scaled = fixWidgetLineAxisScale(scaled).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
       const code = gapWidgetLabelLines(alignWidgetLegends(fixWidgetPieShape(
         fixWidgetPieBounds(fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code).code,

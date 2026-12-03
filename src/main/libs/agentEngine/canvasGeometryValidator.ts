@@ -1,6 +1,7 @@
 import { CanvasDataLabelGeometry, CanvasLabelGeometry, CanvasLayoutLimits } from '../../../shared/canvas/constants';
 import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
 import { type AxisScaleIssue, findAxisScaleIssues } from './widgetAxisScale';
+import { type BarAxisOverlapIssue, findBarAxisOverlapIssues } from './widgetBarAxisOverlap';
 import { type BriefCoverageIssue, type BriefCoverageNode, findBriefCoverageIssues } from './widgetBriefCoverage';
 import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
 import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetDataMarkBounds';
@@ -40,6 +41,7 @@ import { findTextCoverupIssues, type TextCoverupIssue } from './widgetTextCoveru
  *  15. 流程图漏画说明书里的节点 / 连线、节点框里没有文字（2026-11-26 会话 5c1b705d；见 widgetBriefCoverage、
  *      validateSvgAgainstBrief）
  *  16. 泳道图节点画进了说明书没指定的泳道（2026-11-27 会话 6b3aed25；见 widgetLaneAssignment）
+ *  17. 数据柱盖住 y 轴刻度（2026-12-02 诊断包 d922c759：首根强调柱排到轴左边；见 widgetBarAxisOverlap）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -107,7 +109,8 @@ export interface CanvasGeometryIssue {
     | DataMarkBoundsIssue['kind']
     | BriefCoverageIssue['kind']
     | LaneAssignmentIssue['kind']
-    | TextCoverupIssue['kind'];
+    | TextCoverupIssue['kind']
+    | BarAxisOverlapIssue['kind'];
   description: string;
   /**
    * 给写说明书的对话模型看的说法（不带坐标，点名节点文字）；formatGeometryIssuesForBrief 优先用它。
@@ -2339,6 +2342,9 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const axisReportedOutside = axisIssues.some(issue => issue.kind === 'data-outside-plot');
   issues.push(...findDataMarkBoundsIssues(svg)
     .filter(issue => !(axisReportedOutside && issue.kind === 'data-mark-outside-plot')));
+  // 柱盖住 y 轴刻度：「文字压框」跳过带 data-x 的柱、「文字压线」只查带箭头的连线、刻度贴轴被放行，
+  // 三条都看不见这种错（2026-12-02 诊断包 d922c759）。
+  issues.push(...findBarAxisOverlapIssues(svg));
   // 放最前：反馈只列前 8 条，整图级问题不能被几十条局部问题挤掉。
   issues.unshift(...findCanvasScaleIssues(svg, viewW, texts));
   return issues;
@@ -2429,6 +2435,7 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'axis-tick-misplaced': 'y 轴有刻度位置与数值不成比例',
   'axis-ticks-uneven': 'y 轴刻度间距不等',
   'data-outside-plot': '数据点 / 柱子跑出绘图区',
+  'data-bar-over-axis-label': '柱子盖住了 y 轴刻度',
   'data-mark-outside-plot': '数据点 / 折线跑出绘图区、末端被裁掉（y 轴刻度没画够）',
   'data-annotation-missing': '数据点 / 柱没写 data-x / data-y 标注',
   'text-covered-by-later-shape': '后画的强调色块盖住了原来的文字',

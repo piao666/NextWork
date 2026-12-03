@@ -1,5 +1,6 @@
 import { dedupeBars } from './widgetBarDedupe';
 import { parseDisplayNumber } from './widgetBarScaleFix';
+import { type AxisBarBox, isBarTopLabel, resolvePlot } from './widgetPlotBounds';
 
 /**
  * 数据点 / 柱顶与所属 y 轴刻度的比例尺校验（2026-11-25 新增）。
@@ -256,10 +257,19 @@ const fitColumn = (column: TickText[]): AxisFit => {
 };
 
 /** 该侧的 y 轴刻度：同一列（x + 对齐方式相同）的纯数字文字，取成员最多、并列时离绘图区最近的一列。 */
-const findAxisFit = (ticks: TickText[], side: Side, plotLeft: number, plotRight: number): AxisFit | null => {
+const findAxisFit = (
+  ticks: TickText[],
+  side: Side,
+  plotLeft: number,
+  plotRight: number,
+  bars: readonly AxisBarBox[],
+): AxisFit | null => {
   const columns = new Map<string, TickText[]>();
   for (const tick of ticks) {
     if (side === 'left' ? tick.x >= plotLeft : tick.x <= plotRight) continue;
+    // 柱顶数值标签可能恰好写在刻度列上（2026-12-02 诊断包 d922c759：首根柱的「6」在 x=52），
+    // 与真刻度同列同值会让整列被判成「不是刻度」丢掉。
+    if (isBarTopLabel(tick, bars)) continue;
     const key = `${Math.round(tick.x)}|${tick.anchor}`;
     columns.set(key, [...(columns.get(key) ?? []), tick]);
   }
@@ -295,8 +305,21 @@ const AXIS_GUIDE = '每个系列只按自己所属一侧的刻度算位置：y =
 
 type Analysis = {
   elements: DataEl[];
+  /** 根上显式写的 `data-plot`（只用于「跑出绘图区」判定）。 */
   plot: Plot | null;
   axes: Record<Side, AxisFit | null>;
+};
+
+/**
+ * 找刻度列用的左右边界：根上的 `data-plot` 优先，缺了从轴线 / 网格线推（见 widgetPlotBounds）。
+ * 不能退回「数据元素的最左 / 最右 x」——2026-12-02 诊断包 d922c759 的首根柱排到了 y 轴左边
+ * （x=38，轴在 60），刻度列 x=52 因此被判成「绘图区内的文字」整列丢弃，左轴拟合不出来，
+ * 整张图的柱高错误被静默放过。确实认不出轴线时才退回元素范围（保持旧行为）。
+ */
+const resolvePlotBounds = (svg: string, elements: DataEl[]): { left: number; right: number } => {
+  const derived = resolvePlot(svg);
+  if (derived) return { left: derived.x0, right: derived.x1 };
+  return { left: Math.min(...elements.map(e => e.x0)), right: Math.max(...elements.map(e => e.x1)) };
 };
 
 /** 公共前置：不是柱状 / 折线数据图、分组带变换、没有带 data-x / data-y 的元素都返回 null。 */
@@ -313,12 +336,18 @@ const analyze = (rawSvg: string): Analysis | null => {
   const elements = stacked ? deduped.filter(e => e.kind === 'point') : deduped;
   if (elements.length === 0) return null;
   const plot = parsePlot(svg);
-  const { left, right } = plotBounds(plot, all);
+  const { left, right } = resolvePlotBounds(svg, all);
   const ticks = parseTickTexts(svg);
+  const barBoxes = all
+    .filter(element => element.kind === 'bar')
+    .map(element => ({ x: element.x0, y: element.y, w: element.x1 - element.x0, h: element.h }));
   return {
     elements,
     plot,
-    axes: { left: findAxisFit(ticks, 'left', left, right), right: findAxisFit(ticks, 'right', left, right) },
+    axes: {
+      left: findAxisFit(ticks, 'left', left, right, barBoxes),
+      right: findAxisFit(ticks, 'right', left, right, barBoxes),
+    },
   };
 };
 

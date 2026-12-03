@@ -130,6 +130,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
                   marketplaceKits={marketplaceKits}
                   onReEdit={readOnly ? undefined : onReEdit}
                   onResend={readOnly ? undefined : onResend}
+                  reserveActionRow={!showAssistantBlock}
                 />
               </div>
             )}
