@@ -390,6 +390,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // e9832650）。**模型从未被调用**，文案必须先说清这点 —— 旧兜底「任务执行出错」
     // 会把人支去怀疑模型。与 renderer 侧同句，改一处必须改另一处。
     coworkErrorCronSetupTimeout: '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
+    // 定时任务归属的数字员工已被删除（引擎原文 `cron job agent is unavailable:
+    // <agentId>`，2026-12-03 诊断包 e9832650，用户拍板）。**模型从未被调用**，
+    // 文案要说清：是执行员工没了、不是模型的问题，以及系统做了什么（任务已停）、
+    // 用户该做什么（换一个执行员工再开启）。与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorCronAgentDeleted: '本次定时任务未能执行：它原本由一个已被删除的数字员工执行，模型尚未被调用。更换模型也无法解决，任务已自动停止。请编辑任务，改选其他数字员工后再重新开启。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 所以文案必须先说清「已经执行完成」，再指出渠道问题，并明说不是模型的问题 ——
@@ -1130,6 +1135,10 @@ browserCredentialApprovalHeader: 'Saved login',
     // called (engine text `cron: isolated agent setup timed out before runner
     // start`). Same wording as the renderer table.
     coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',
+    // The digital employee that owns this scheduled task has been deleted (engine text
+    // `cron job agent is unavailable: <agentId>`). The model was never called; switching
+    // models cannot help. Same sentence as the renderer table — keep both in sync.
+    coworkErrorCronAgentDeleted: 'This scheduled task could not run: the digital employee it was assigned to has been deleted, so the model was never called. Switching models will not fix this, and the task has been stopped automatically. Edit the task, choose another digital employee, then turn it back on.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',

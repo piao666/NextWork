@@ -245,6 +245,27 @@ export const CoworkErrorI18nKey = {
    */
   CronSetupTimeout: 'coworkErrorCronSetupTimeout',
   /**
+   * 定时任务**归属的数字员工已被删除**（2026-12-03 诊断包 e9832650，用户拍板）。
+   *
+   * 引擎原文固定形如 `cron job agent is unavailable: <agentId>`，三个出口：
+   *   - `openclaw/src/cron/store/run-receipt-store.ts` 的 assertCronRunReceiptCurrent
+   *     —— **运行前的准入检查**：任务归属的 agent 不在引擎配置里就拒绝，这一轮
+   *     在调用模型之前就结束了（现场耗时 19ms）；
+   *   - `openclaw/src/cron/service/ops-mutations.ts` 两处 —— 新建/修改任务时指定了
+   *     不存在的执行员工。
+   *
+   * 现场：任务归属的数字员工前一天被删除，到点连败 4 次后触发了「自动更换模型
+   * 重试」，第 5 次仍以同一句话失败 —— 换模型救不了，因为模型根本没被调用。
+   *
+   * 用户拍板的处置（数字员工有专门的人设、技能和操作指引，改派给普通对话会得到
+   * 不同的结果）：**不换模型、不改派，报错说明原因，并把这个定时任务停掉**。
+   * 停任务的动作在 CronJobService.maybeDisableJobForDeletedAgent，不在这里。
+   *
+   * 正则只认 `cron job agent is unavailable` 这个完整词组，与引擎三处出口逐字
+   * 对齐；冒号后的 agentId 原样留给技术详情。
+   */
+  CronAgentDeleted: 'coworkErrorCronAgentDeleted',
+  /**
    * 操作者在界面上把定时任务**停用**了，正在跑的那一轮因此在半途被引擎中止
    * （引擎原文 `Cron job disabled by operator.`）。
    *
@@ -1301,6 +1322,16 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /cron:\s*isolated agent (?:setup timed out before runner start|run stalled before execution start)/i,
     CoworkErrorI18nKey.CronSetupTimeout,
+  ],
+  // 定时任务归属的数字员工已被删除（见 CoworkErrorI18nKey.CronAgentDeleted）。
+  // 引擎原文 `cron job agent is unavailable: <agentId>`，与 run-receipt-store 的
+  // assertCronRunReceiptCurrent / ops-mutations 的两处出口逐字对齐。2026-12-03
+  // 现场：这句话一条规则都不认，技术详情直透一串 agentId，连败 4 次后还触发了
+  // 「自动更换模型重试」。只认完整词组：单独的 `unavailable` 属于别的判据
+  //（模型/渠道不可用那几条），不能被这里抢走。
+  [
+    /cron\s+job\s+agent\s+is\s+unavailable/i,
+    CoworkErrorI18nKey.CronAgentDeleted,
   ],
   // 定时任务在**投递阶段**解析目标渠道失败（见
   // CoworkErrorI18nKey.CronDeliveryTargetUnavailable）。引擎原文固定形如

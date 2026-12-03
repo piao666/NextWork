@@ -664,6 +664,49 @@ test('引擎准备超时：消息没带 errorKey（旧包落库形态）也靠�
   expect(result?.messageId).toBe('e-cron-setup-timeout');
 });
 
+// 2026-12-03 测试反馈（诊断包 钉钉私聊 e9832650 10:48）：定时任务归属的数字员工已被
+// 删除。这一条与上面那条不同 —— 任务会被主进程自动停掉，所以错误条**不给重试**
+// （重试走 runManually(resumeIfPaused: true)，点下去会把刚停掉的任务重新打开）。
+describe('定时任务归属的数字员工已被删除（CronAgentDeleted）', () => {
+  const CRON_AGENT_DELETED_COPY =
+    '本次定时任务未能执行：它原本由一个已被删除的数字员工执行，模型尚未被调用。更换模型也无法解决，任务已自动停止。请编辑任务，改选其他数字员工后再重新开启。';
+  const CRON_AGENT_DELETED_RAW = 'cron job agent is unavailable: dc864719-943b-4aa4-8a84-78cb988ef9c8';
+
+  const cronAgentDeletedError = (overrides: Partial<CoworkMessage> = {}): CoworkMessage => message({
+    id: 'e-cron-agent-deleted',
+    type: 'system',
+    content: CRON_AGENT_DELETED_COPY,
+    metadata: {
+      isError: true,
+      error: CRON_AGENT_DELETED_COPY,
+      errorKey: CoworkErrorI18nKey.CronAgentDeleted,
+      cronJobId: 'job-1',
+      errorDetail: { rawErrorMessage: CRON_AGENT_DELETED_RAW },
+    },
+    ...overrides,
+  });
+
+  test('最新报错上抬 warning，并标记「不给重试」', () => {
+    const result = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+      cronAgentDeletedError(),
+    ]);
+
+    expect(result?.messageId).toBe('e-cron-agent-deleted');
+    expect(result?.cronJobId).toBe('job-1');
+    expect(result?.cronAgentDeleted).toBe(true);
+  });
+
+  test('别的定时任务失败不误标 cronAgentDeleted', () => {
+    const result = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+      cronSetupTimeoutError(),
+    ]);
+
+    expect(result?.messageId).toBe('e-cron-setup-timeout');
+    expect(result?.cronAgentDeleted).toBe(false);
+  });
+});
 
 test('工具执行失败不会点亮模型错误条', () => {
   expect(resolveActiveCoworkError([

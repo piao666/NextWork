@@ -16209,7 +16209,11 @@ this.logAssistantModelLabel(
     // 排查时只能回去翻主进程日志。上面几段注释说的「rawError 原文照旧留在
     // errorDetail」在这条出口上其实并不成立。
     //
-    // ⚠️ 只对这一个 key 补，不要扩到全部 cron 失败：errorDetail 一出现，渲染侧
+    // 2026-12-03（诊断包 e9832650 10:48）：执行员工已删除的原文
+    // （`cron job agent is unavailable: <agentId>`，归 CronAgentDeleted）同款 —— 只带
+    // rawErrorMessage 一个字段，agentId 留给技术详情排查用。
+    //
+    // ⚠️ 只对这两个 key 补，不要扩到全部 cron 失败：errorDetail 一出现，渲染侧
     // 一串判定都会跟着读它（hasNamedCause 的 engineTexts、并卡分组的详情合并、
     // 技术详情渲染）—— 那是另一种改动面，不在这条修复里顺手带。原文里没有
     // provider/model/httpCode（模型从未被调用），所以只带 rawErrorMessage 一个
@@ -16217,7 +16221,8 @@ this.logAssistantModelLabel(
     // errorDetail 是独立变量、在下面 addMessage 处并入 —— 与 handleChatError 的接法
     // 同款（ResolvedOpenClawRuntimeError 本身不带这个字段，别去扩那个类型）。
     const cronSetupErrorDetail =
-      resolvedError.errorKey === CoworkErrorI18nKey.CronSetupTimeout && rawError.trim()
+      (resolvedError.errorKey === CoworkErrorI18nKey.CronSetupTimeout
+        || resolvedError.errorKey === CoworkErrorI18nKey.CronAgentDeleted) && rawError.trim()
         ? buildOpenClawRuntimeErrorDetail(rawError, resolvedError.message)
         : undefined;
 

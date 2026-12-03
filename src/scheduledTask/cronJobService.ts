@@ -52,6 +52,7 @@ import {
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
 import { resolveCronSessionTargetFix } from './sessionTargetPolicy';
+import { isCronAgentDeletedError } from './scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from './timeoutFailure';
 import type {
   RunFilter,
@@ -2644,6 +2645,7 @@ export class CronJobService {
     console.log(
       `[CronJobService] job ${job.id} run failed → auto-retry decision: `
       + `handled=${handled} rateLimit=${rateLimit} timedOut=${timedOut} `
+      + `agentDeleted=${isCronAgentDeletedError(lastError)} `
       + `errorKey=${errorKey ?? 'none'} lastErrorReason=${lastErrorReason ?? 'none'} `
       + `lastRunAtMs=${task.state.lastRunAtMs ?? 0} `
       + `lastError="${lastError.replace(/\s+/g, ' ').slice(0, 300)}"`,
@@ -2800,6 +2802,13 @@ export class CronJobService {
     // 关闭着的任务不动（六连败自动关闭后 enabled=false，从这条早退静默收场）。
     if (!job.enabled) return;
 
+    // [2026-12-03 用户拍板] 执行员工已删除：这一轮在调用模型之前就被拒绝，换模型
+    // 无济于事 —— 不走 Auto 兜底，直接把任务停掉（见 disableJobForDeletedAgent）。
+    if (isCronAgentDeletedError(task.state.lastError)) {
+      this.disableJobForDeletedAgent(job);
+      return;
+    }
+
     const consecutiveErrors = task.state.consecutiveErrors;
     const lastStatus = task.state.lastStatus;
 
@@ -2892,6 +2901,10 @@ export class CronJobService {
       if (this.autoFallbackActionsInFlight.has(id)) return;
       const job = await this.getJobRaw(id);
       if (!job || !job.enabled) return;
+      // [2026-12-03 用户拍板] 执行员工已删除的任务不走 Auto 兜底（见
+      // maybeEngageAutoFallback 的同名早退）。手动重试入口照常放行到 cron.run，
+      // 那一轮会以同一句话失败，并由 poll 侧把任务停掉。
+      if (isCronAgentDeletedError(job.state.lastError)) return;
       if (job.payload?.kind !== PayloadKind.AgentTurn) return;
       const pinnedModel = (job.payload.model ?? '').trim();
       if (!pinnedModel) return;
@@ -3066,6 +3079,59 @@ export class CronJobService {
         }
       } catch (error) {
         console.warn(`[CronJobService] failed to disable job ${job.id} after exhaustion:`, error);
+      } finally {
+        this.autoFallbackActionsInFlight.delete(job.id);
+      }
+    })();
+  }
+
+  /**
+   * [2026-12-03 用户拍板] 定时任务归属的数字员工已被删除 → **直接停掉任务**。
+   *
+   * 现场（诊断包 e9832650）：任务归属的分身前一天被删，到点连败 4 次后触发
+   * 「自动更换模型重试」，第 5 次仍以 `cron job agent is unavailable` 失败。引擎
+   * 在调用模型之前就拒绝了这一轮，换模型救不了。
+   *
+   * 为什么是「停掉」而不是改派：数字员工有专门的人设、技能和操作指引，改派给
+   * 普通对话继续执行，表现会和之前不同，甚至无法返回期望结果。所以不改派、
+   * 不换模型，报错说明原因，任务保持停止直到用户自己改选执行员工。
+   *
+   * 「停掉」= 与六连败自动关闭同一种动作：开关拨到关闭（enabled=false），任务
+   * 配置、运行历史都保留，用户编辑任务改选执行员工后可手动重开。处于 Auto 兜底
+   * 阶段的（台账有记录）顺带把原模型写回去，与 disableJobAfterAutoFallbackExhausted
+   * 同款 —— 关闭期间模型名显示、以及重开后的起点都是「原来叫什么还是什么」。
+   *
+   * 幂等：已经关着的任务（上一跳已经处理过）不再动。
+   */
+  private disableJobForDeletedAgent(job: GatewayJob): void {
+    if (!job.enabled) return;
+    if (this.autoFallbackActionsInFlight.has(job.id)) return;
+    this.autoFallbackActionsInFlight.add(job.id);
+    console.warn(
+      `[CronJobService] job ${job.id} failed because its agent has been deleted `
+      + `→ disabling the task (switch off; config and history kept).`,
+    );
+    void (async () => {
+      try {
+        const db = this.ledgerDbOrNull();
+        const entry = db ? readAutoFallbackLedger(db, job.id) : null;
+        const message = job.payload?.kind === PayloadKind.AgentTurn ? job.payload.message : '';
+        await this.updateJob(job.id, {
+          enabled: false,
+          ...(entry
+            ? {
+              payload: {
+                kind: PayloadKind.AgentTurn,
+                message,
+                model: entry.originalModel,
+              },
+            }
+            : {}),
+        });
+        if (db && entry) clearAutoFallbackLedger(db, job.id);
+        this.emitFullRefresh();
+      } catch (error) {
+        console.warn(`[CronJobService] failed to disable job ${job.id} (agent deleted):`, error);
       } finally {
         this.autoFallbackActionsInFlight.delete(job.id);
       }

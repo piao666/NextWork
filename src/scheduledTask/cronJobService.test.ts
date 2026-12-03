@@ -2456,6 +2456,77 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     service.stopPolling();
   });
 
+  const AGENT_DELETED_ERROR = 'cron job agent is unavailable: dc864719-943b-4aa4-8a84-78cb988ef9c8';
+  const agentDeletedState = (consecutiveErrors: number, runAtMs: number) => ({
+    ...failureState(consecutiveErrors, runAtMs),
+    lastError: AGENT_DELETED_ERROR,
+    lastDurationMs: 19,
+  });
+
+  test('执行员工已删除：第 1 次失败就把任务停掉，不切 Auto、不写台账', async () => {
+    const job = makeFallbackJob();
+    const engaged = vi.fn();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({
+      job,
+      onAutoFallbackEngaged: engaged,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    setJob({ ...job, state: agentDeletedState(1, 2) } as typeof job);
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true),
+    );
+    // 切 Auto 的动作一个都没发生：没有清 model、没有台账、没有介入提示。
+    expect(cronUpdatePatches.some(patch =>
+      (patch.payload as { model?: string | null } | undefined)?.model === null,
+    )).toBe(false);
+    expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+    expect(engaged).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('执行员工已删除：已在 Auto 阶段（台账有记录）→ 停任务并恢复原模型、清台账', async () => {
+    const job = makeFallbackJob();
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({ job });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 先因别的失败切到 Auto。
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull());
+    // 之后执行员工被删，下一轮以同一句话失败。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report' },
+      state: agentDeletedState(4, 3),
+    } as typeof job);
+    service.notifyGatewayReady();
+
+    // 停任务是 fire-and-forget 的异步动作：等它落地再取 patch（提前取会拿到 undefined）。
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true),
+    );
+    const disablePatch = cronUpdatePatches.find(patch => patch.enabled === false);
+    expect((disablePatch!.payload as { model?: string | null }).model)
+      .toBe('lobsterai-server/qwen3.6-plus');
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    service.stopPolling();
+  });
+
+  test('执行员工已删除：手动重试入口不再切 Auto', async () => {
+    const job = makeFallbackJob();
+    const { service, db, setJob } = makeFallbackHarness({ job });
+    setJob({ ...job, state: agentDeletedState(4, 2) } as typeof job);
+
+    await service['maybeEngageAutoFallbackBeforeManualRun']('job-af1');
+
+    expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull();
+  });
+
   test('读侧回填：Auto 阶段 getJob/listJobs 的 task 带原模型（「原来叫什么还是什么」）', async () => {
     const job = makeFallbackJob();
     const { service, db, setJob } = makeFallbackHarness({ job });

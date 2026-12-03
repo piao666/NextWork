@@ -7474,7 +7474,14 @@ if (isAgentBrowserPreviewTabOpen) {
                 // 点几次被拦几次」。现在改为正常渲染：提示文案已经自己带上了处置
                 // 建议（「请调整相关内容后重新发送」），用户点的这一下由他自己判断，
                 // 界面不再替他把出口拿掉 —— 置灰与藏按钮都算把唯一出口焊死。
-                errorBarCronJobId
+                //
+                // 2026-12-03 唯一的新例外：定时任务归属的数字员工已被删除
+                // （activeError.cronAgentDeleted）。任务已被自动停掉，而这里的「重试」
+                // 走 runManually(resumeIfPaused: true)，点下去等于把任务重新打开、
+                // 再失败一次；文案已写明该去改选执行员工。所以这一条不带按钮。
+                activeError.cronAgentDeleted
+                  ? undefined
+                  : errorBarCronJobId
                   ? () => handleRerunScheduledTask(errorBarCronJobId)
                   : handleRetryActiveError
               }

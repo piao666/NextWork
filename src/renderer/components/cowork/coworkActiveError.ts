@@ -188,6 +188,18 @@ export interface ActiveCoworkError {
    * 普通对话失败两个都没有，恒为 null（按钮照旧「重试」）。
    */
   cronJobId: string | null;
+  /**
+   * 这一轮失败是因为**定时任务归属的数字员工已被删除**（归类 CronAgentDeleted，
+   * 2026-12-03 用户拍板）。
+   *
+   * 与 contentFiltered 不同，这个字段**会**决定按钮：任务已由主进程自动停掉
+   * （CronJobService.disableJobForDeletedAgent），而定时任务轮的「重试」走
+   * runManually(resumeIfPaused: true) —— 点下去等于把刚停掉的任务重新打开，
+   * 再以同一句话失败一次。所以这一条不给重试入口，用户该做的是去编辑任务、
+   * 改选执行员工（文案里已经写明）。数字员工有专门的人设、技能和操作指引，
+   * 也不改成「用普通对话继续」—— 那会得到不一样的结果。
+   */
+  cronAgentDeleted: boolean;
 }
 
 const DETAIL_LINE_MAX_CHARS = 240;
@@ -229,6 +241,15 @@ const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
 const isCronDisabledNotice = (message: CoworkMessage): boolean => (
   message.type === 'system'
   && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
+);
+
+/**
+ * 定时任务归属的数字员工已被删除（CronAgentDeleted，2026-12-03 用户拍板）：任务
+ * 已被主进程自动停掉，错误条据此不给「重试」入口（见 ActiveCoworkError.cronAgentDeleted）。
+ * 只认落库的 errorKey —— 这是主进程我们自己写下的标记，引擎原文里的 agentId 不外露。
+ */
+const isCronAgentDeletedMessage = (message: CoworkMessage): boolean => (
+  message.metadata?.errorKey === CoworkErrorI18nKey.CronAgentDeleted
 );
 
 /**
@@ -1926,6 +1947,7 @@ export const resolveActiveCoworkError = (
         browserAnnotations: retrySource?.metadata?.browserAnnotations,
       },
       cronJobId: resolveCronJobId(errorGroup, retrySource),
+      cronAgentDeleted: errorGroup.some(isCronAgentDeletedMessage),
     };
   }
 
