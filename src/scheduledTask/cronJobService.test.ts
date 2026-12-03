@@ -2517,6 +2517,109 @@ describe('CronJobService auto model fallback (2026-11-16)', () => {
     service.stopPolling();
   });
 
+  // 2026-12-03 评审发现：恢复原模型的补丁只带「提示词 + 模型」，任务内容里的
+  // 超时时长会被清回默认值。引擎对任务内容是逐字段合并，补丁里写了什么才改什么。
+  test('执行员工已删除：停任务并恢复原模型时，保留任务的超时设置', async () => {
+    const base = makeFallbackJob();
+    const job = {
+      ...base,
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'Daily report',
+        model: 'lobsterai-server/qwen3.6-plus',
+        timeoutSeconds: 1200,
+      },
+    } as unknown as typeof base;
+    const { service, db, cronUpdatePatches, setJob } = makeFallbackHarness({ job });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 先因别的失败切到 Auto（引擎保留 timeoutSeconds，只清 model）。
+    setJob({ ...job, state: failureState(3, 2) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).not.toBeNull());
+    // 之后执行员工被删：停任务时要恢复原模型，同时保留超时设置。
+    setJob({
+      ...job,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Daily report', timeoutSeconds: 1200 },
+      state: agentDeletedState(4, 3),
+    } as typeof job);
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true),
+    );
+    const disablePayload = cronUpdatePatches.find(patch => patch.enabled === false)!
+      .payload as { model?: string | null; timeoutSeconds?: number };
+    expect(disablePayload.model).toBe('lobsterai-server/qwen3.6-plus');
+    expect(disablePayload.timeoutSeconds).toBe(1200);
+    await vi.waitFor(() => expect(readAutoFallbackLedger(db, 'job-af1')).toBeNull());
+    service.stopPolling();
+  });
+
+  // 2026-12-03 评审发现：引擎重新开启任务时只清连败计数、不清 lastError。只凭报错
+  // 文字判断，用户改选执行员工、重新开启后，任务会被那句旧报错立刻再停一次。
+  test('执行员工已删除：用户改选员工并重新开启后，那句旧报错不会再把任务停掉', async () => {
+    const job = makeFallbackJob();
+    const { service, cronUpdatePatches, setJob } = makeFallbackHarness({ job });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    // 第 1 轮：执行员工已删除 → 停任务。
+    setJob({ ...job, state: agentDeletedState(1, 100) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true),
+    );
+    const disableCount = cronUpdatePatches.filter(patch => patch.enabled === false).length;
+
+    // 用户改选执行员工并重新开启：引擎清零连败计数，lastError 仍是那句旧错误，
+    // lastRunAtMs 也还是停任务那一轮的时间（还没跑过新一轮）。这次状态跳变了
+    //（enabled 与 consecutiveErrors 都变了），poll 会再看一次 —— 旧实现只看报错
+    // 文字，会在这里把刚重新开启的任务立刻再停掉。
+    setJob({
+      ...job,
+      enabled: true,
+      state: agentDeletedState(0, 100),
+    } as typeof job);
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    expect(cronUpdatePatches.filter(patch => patch.enabled === false).length).toBe(disableCount);
+    // 也没有因为那句旧报错去切 Auto。
+    expect(cronUpdatePatches.some(patch =>
+      (patch.payload as { model?: string | null } | undefined)?.model === null,
+    )).toBe(false);
+    service.stopPolling();
+  });
+
+  test('执行员工已删除：重新开启后如果又因同一原因失败，仍会停掉任务', async () => {
+    const job = makeFallbackJob();
+    const { service, cronUpdatePatches, setJob } = makeFallbackHarness({ job });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(service['firstPollDone']).toBe(true));
+    setJob({ ...job, state: agentDeletedState(1, 100) } as typeof job);
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.some(patch => patch.enabled === false)).toBe(true),
+    );
+    const disableCount = cronUpdatePatches.filter(patch => patch.enabled === false).length;
+
+    // 用户重新开启，但没改执行员工：下一轮到点又以同一句话失败（新一轮，运行时间更新）。
+    setJob({
+      ...job,
+      enabled: true,
+      state: agentDeletedState(1, 200),
+    } as typeof job);
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(cronUpdatePatches.filter(patch => patch.enabled === false).length).toBe(disableCount + 1),
+    );
+    service.stopPolling();
+  });
+
   test('执行员工已删除：手动重试入口不再切 Auto', async () => {
     const job = makeFallbackJob();
     const { service, db, setJob } = makeFallbackHarness({ job });
