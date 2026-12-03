@@ -107,3 +107,50 @@ export function clearMediaTaskFileNamesForSession(
     if (key.startsWith(prefix)) registry.delete(key);
   }
 }
+
+export type MediaTaskDurationRegistry = Map<string, number>;
+
+/**
+ * 记下某个视频任务「用户要求的时长（秒）」。
+ *
+ * 2026-12-03 现场 902972c1：用户要 4 秒，上游实际出了约 5 秒，而模型的最终回复
+ * 照着用户要求写「时长4秒」——因为工具结果里只有文件链接，没有任何时长信息。
+ * 视频是异步任务，真正落盘发生在几十秒到几分钟后的终态轮询，那时 generate
+ * 的入参早已不在手上，所以和文件名一样按 `sessionId:taskId` 单独记一张表。
+ *
+ * 只有用户/模型明确要求了时长才记；没要求的任务不记，汇报时只报实际时长。
+ */
+export function rememberMediaTaskRequestedDurationSeconds(
+  registry: MediaTaskDurationRegistry,
+  sessionId: string | null | undefined,
+  taskId: unknown,
+  durationSeconds: number | undefined,
+): void {
+  const sessionKey = normalizeSessionId(sessionId);
+  const taskKey = normalizeTaskId(taskId);
+  if (!sessionKey || !taskKey || durationSeconds === undefined) return;
+  registry.set(getMediaTaskFileNameKey(sessionId, taskKey), durationSeconds);
+}
+
+export function readMediaTaskRequestedDurationSeconds(
+  registry: MediaTaskDurationRegistry,
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): number | undefined {
+  const sessionKey = normalizeSessionId(sessionId);
+  const taskKey = normalizeTaskId(taskId);
+  if (!sessionKey || !taskKey) return undefined;
+  return registry.get(getMediaTaskFileNameKey(sessionId, taskKey));
+}
+
+export function clearMediaTaskDurationsForSession(
+  registry: MediaTaskDurationRegistry,
+  sessionId: string,
+): void {
+  const sessionKey = normalizeSessionId(sessionId);
+  if (!sessionKey) return;
+  const prefix = `${sessionKey}:`;
+  for (const key of registry.keys()) {
+    if (key.startsWith(prefix)) registry.delete(key);
+  }
+}

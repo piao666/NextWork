@@ -500,6 +500,9 @@ export class McpBridgeServer {
         size: request.args?.size,
         count: request.args?.count,
         durationSeconds: request.args?.durationSeconds,
+        // 2026-12-03 现场 902972c1：模型把时长写成 `duration`，这行日志里看不到它，
+        // 排查时误以为「模型没要求时长」。把常见错名和归一后的值一并打出来。
+        durationAlias: request.args?.duration ?? request.args?.duration_seconds,
       })}`);
 
       if (!request.tool || !request.context?.sessionKey) {

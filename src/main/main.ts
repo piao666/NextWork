@@ -551,8 +551,9 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
-import { clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
+import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionIn, clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, readMediaTaskRequestedDurationSeconds as readMediaTaskRequestedDurationSecondsIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, rememberMediaTaskRequestedDurationSeconds as rememberMediaTaskRequestedDurationSecondsIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
+import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
@@ -7390,6 +7391,78 @@ const withMediaTaskRequestedFileName = <T extends object>(
 
 const clearMediaTaskFileNamesForSession = (sessionId: string): void => {
   clearMediaTaskFileNamesForSessionIn(mediaTaskRequestedFileNames, sessionId);
+  clearMediaTaskDurationsForSessionIn(mediaTaskRequestedDurations, sessionId);
+};
+
+// 视频任务「用户要求的时长（秒）」，同样按 `sessionId:taskId` 记，生命周期与文件名表一致。
+// 2026-12-03 现场 902972c1：工具结果里没有时长，模型照着用户要求回答「时长4秒」，
+// 而视频实际约 5 秒。终态轮询落盘时把要求的时长和视频真实时长一起交给模型。
+const mediaTaskRequestedDurations = new Map<string, number>();
+
+const rememberMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+  durationSeconds: number | undefined,
+): void => {
+  rememberMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId, durationSeconds);
+};
+
+const readMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): number | undefined => readMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId);
+
+/**
+ * 读取已落盘视频的真实时长，生成给模型看的时长说明行。任何一步失败都返回空数组：
+ * 这只是附加信息，不能因为读不到时长让一次成功的生成变成失败。
+ */
+const readPersistedVideoDurationSeconds = async (filePath: unknown): Promise<number | undefined> => {
+  if (typeof filePath !== 'string' || !filePath) return undefined;
+  try {
+    const { readFile, open } = await import('node:fs/promises');
+    // mvhd 在 moov 的开头，而 moov 可能在文件头也可能在文件尾。先读文件头，
+    // 读不到再读文件尾；绝大部分 mp4 这两处之一就能覆盖，不必把整个文件读进内存。
+    const readRegion = async (handle: Awaited<ReturnType<typeof open>>, start: number, end: number) => {
+      const length = Math.max(0, Math.min(end, start + 4 * 1024 * 1024) - start);
+      if (length <= 0) return Buffer.alloc(0);
+      const chunk = Buffer.alloc(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(chunk, filled, length - filled, start + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return chunk.subarray(0, filled);
+    };
+    const handle = await open(filePath, 'r');
+    try {
+      const stats = await handle.stat();
+      const fileSize = stats.size;
+      const head = await readRegion(handle, 0, fileSize);
+      const headDuration = readMp4DurationSeconds(head);
+      if (headDuration !== undefined) return headDuration;
+      const tail = await readRegion(handle, Math.max(0, fileSize - 4 * 1024 * 1024), fileSize);
+      return readMp4DurationSeconds(tail);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    console.warn('[MediaGeneration] failed to read the generated video duration:', serializeForLog({
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    return undefined;
+  }
+};
+
+const buildVideoDurationLinesForAssets = async (
+  savedAssets: Array<{ filePath?: unknown }>,
+  requestedSeconds: number | undefined,
+): Promise<string[]> => {
+  const firstVideo = savedAssets[0];
+  if (!firstVideo) return [];
+  const actualSeconds = await readPersistedVideoDurationSeconds(firstVideo.filePath);
+  return buildVideoDurationReportLines({ actualSeconds, requestedSeconds });
 };
 
 const clearMediaStatusPollCountsForSession = (sessionId: string): void => {
@@ -9173,6 +9246,7 @@ if (!gotTheLock) {
           // 时 detailsAssets 会退回到这一份原始 assets，**必须**先抹掉再往外发。
           let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
+          let durationLines: string[] = [];
           if (status === 'succeeded' && sessionId) {
             const persistResult = await persistGeneratedVideos(
               sessionId,
@@ -9182,6 +9256,10 @@ if (!gotTheLock) {
               detailsAssets = persistResult.saved;
               resultLines = persistResult.saved.map(asset =>
                 `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
+              );
+              durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(sessionId, taskId),
               );
             }
           }
@@ -9211,6 +9289,7 @@ if (!gotTheLock) {
                 `Status: ${status}`,
                 ...(Number.isFinite(progress) ? [`Progress: ${progress}%`] : []),
                 ...(resultLines.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+                ...durationLines,
               ].join('\n'),
             }],
             details,
@@ -9251,6 +9330,7 @@ if (!gotTheLock) {
 
         let resultLines: string[];
         let detailsAssets: unknown[] = assets;
+        let durationLines: string[] = [];
         if (status === 'succeeded' && statusMediaType === 'image' && sessionId) {
           const persistResult = await persistGeneratedImages(
             sessionId,
@@ -9276,6 +9356,10 @@ if (!gotTheLock) {
             resultLines = persistResult.saved.map(asset =>
               `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
             );
+            durationLines = await buildVideoDurationLinesForAssets(
+              persistResult.saved,
+              readMediaTaskRequestedDurationSeconds(sessionId, taskId),
+            );
           } else {
             resultLines = resultUrls.map(url => `  - ${url}`);
           }
@@ -9293,6 +9377,7 @@ if (!gotTheLock) {
           `Status: ${status}`,
           ...(task.progress ? [`Progress: ${task.progress}%`] : []),
           ...(resultUrls.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+          ...durationLines,
           ...(task.errorMessage ? [`Error: ${task.errorMessage}`] : []),
         ];
         const details = {
@@ -9417,7 +9502,14 @@ if (!gotTheLock) {
         if (args.imageSize) params.imageSize = args.imageSize;
       }
       if (args.count) params.count = args.count;
-      if (args.durationSeconds != null) params.durationSeconds = args.durationSeconds;
+      // 2026-12-03 现场 902972c1：模型把时长写成了 `duration: 4`（schema 里只有
+      // `durationSeconds`），这一行此前只读规范名，4 秒被静默丢掉，上游用了默认的
+      // 约 5 秒。这里把常见错名一并认出来，统一成规范名。
+      // 只认 1-60 的整数；`-1`（交给上游定）和非法值不写，保持「没传」的行为。
+      const requestedVideoDurationSeconds = readRequestedVideoDurationSeconds(args);
+      if (requestedVideoDurationSeconds !== undefined) {
+        params.durationSeconds = requestedVideoDurationSeconds;
+      }
       if (args.audio != null) params.audio = args.audio;
       if (args.watermark != null) params.watermark = args.watermark;
       if (args.seed != null) params.seed = args.seed;
@@ -9723,6 +9815,8 @@ if (!gotTheLock) {
         // 文件名登记独立于下面的 tracker 登记：tracker 只在未终态时才建，
         // 而任务同步就 succeeded 时同步返回里就会落盘，同样要拿到模型请求的名字。
         rememberMediaTaskFileName(sessionId, taskId, args.filename);
+        // 时长同理：终态轮询落盘时要拿它和视频真实时长对比，见 mediaTaskRequestedDurations。
+        rememberMediaTaskRequestedDurationSeconds(sessionId, taskId, requestedVideoDurationSeconds);
 
         if (sessionId && !TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
           registerMediaTaskForPolling({
@@ -9893,7 +9987,9 @@ if (!gotTheLock) {
         if (args.count) billing.frozenImages = args.count;
         else if (args.n) billing.frozenImages = args.n;
       } else {
-        if (args.durationSeconds) billing.frozenVideoSeconds = args.durationSeconds;
+        if (requestedVideoDurationSeconds !== undefined) {
+          billing.frozenVideoSeconds = requestedVideoDurationSeconds;
+        }
       }
 
       const lines = [
@@ -9931,6 +10027,8 @@ if (!gotTheLock) {
             `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
           );
           lines.push(`Results:\n${fileLines.join('\n')}`);
+          // 同步就成功的任务：要求的时长此刻就在手上，直接用它，不必查登记表。
+          lines.push(...await buildVideoDurationLinesForAssets(persistResult.saved, requestedVideoDurationSeconds));
         } else if (assets.length > 0) {
           const resultLines = resultUrls.map(url => `  - ${url}`);
           lines.push(`Results:\n${resultLines.join('\n')}`);
@@ -9945,10 +10043,12 @@ if (!gotTheLock) {
       // tracker 会被 `markMediaTaskHandledByStatusPolling` 提前删掉，不能挂在它上面。
       if (sessionId && typeof task.taskId !== 'undefined' && task.taskId !== null) {
         rememberMediaTaskFileName(sessionId, String(task.taskId), args.filename);
+        rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.taskId), requestedVideoDurationSeconds);
         // 工具结果给模型看的是 `upstreamTaskId || taskId`，模型会拿它回调 status。
         // 两者不同（HappyHorse 换模型场景）时只记 taskId 的话 status 查表会 miss。
         if (task.upstreamTaskId) {
           rememberMediaTaskFileName(sessionId, String(task.upstreamTaskId), args.filename);
+          rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.upstreamTaskId), requestedVideoDurationSeconds);
         }
       }
       if (status !== 'succeeded' && status !== 'failed' && status !== 'cancelled') {
@@ -10097,9 +10197,17 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
-                `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:\n${fileLines.join('\n')}`,
+                [
+                  `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:`,
+                  fileLines.join('\n'),
+                  ...durationLines,
+                ].join('\n'),
                 {
                   toolResultDetails: {
                     status: 'succeeded',
@@ -10211,6 +10319,10 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
                 [
@@ -10218,6 +10330,7 @@ if (!gotTheLock) {
                   `Model: ${displayModel}`,
                   ...(modelSelectionReason ? [`Selection reason: ${modelSelectionReason}`] : []),
                   fileLines.join('\n'),
+                  ...durationLines,
                 ].join('\n'),
                 {
                   toolResultDetails: {

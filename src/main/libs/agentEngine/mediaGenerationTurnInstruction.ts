@@ -301,6 +301,12 @@ export const buildMediaGenerationTurnInstruction = (
     }
   } else if (selection.mode === 'video') {
     lines.push('If the current user request asks to create, generate, render, or make a video, you must call `nextclaw_video_generate` exactly once with action="generate" when the user asks for one video. Set every parameter the user cares about (duration, aspect ratio, resolution) in that single call.');
+    // 2026-12-03 诊断包 902972c1（Win 测试机 1.2.1，「生成4秒小猫捉鱼的视频」）：模型把
+    // 时长写成了 `duration: 4`，而工具的参数名是 `durationSeconds`。写进提示词的
+    // 「4秒短片」不会让上游按 4 秒出片，上游用了默认的约 5 秒；模型最后还照着用户
+    // 的要求回答「时长4秒」。所以点名参数名，并要求按工具返回的实际时长汇报。
+    lines.push('When the user states a video length, pass it with the argument `durationSeconds` (for example `durationSeconds: 4` for 4 seconds). Do NOT use `duration` or any other argument name, and do NOT rely on mentioning the length in the prompt text alone.');
+    lines.push('When you report a finished video, state the duration exactly as the tool result reports it under "Actual duration". If the tool says the actual duration differs from what the user asked for, tell the user the actual duration and that it differs; never repeat the requested duration as if it were the actual one.');
     lines.push(...buildSingleDeliveryRules('video'));
     lines.push('Use the current user request and relevant prior conversation as the video prompt.');
     lines.push('Do not answer with only a text prompt when the user asked for a video.');

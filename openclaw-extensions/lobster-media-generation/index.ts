@@ -99,6 +99,12 @@ const sanitizeArgsForLog = (args: Record<string, unknown>): Record<string, unkno
     temperature: args.temperature,
     imageSize: args.imageSize,
     durationSeconds: args.durationSeconds,
+    // 2026-12-03 现场 902972c1：模型把时长写成 `duration: 4`（schema 里只有
+    // `durationSeconds`）。日志只打规范名，排查时看不出模型到底传没传时长。
+    // 这里把常见错名一并打出来；值的归一在主进程的 readRequestedVideoDurationSeconds。
+    ...(args.durationSeconds === undefined ? {
+      durationAlias: args.duration ?? args.duration_seconds,
+    } : {}),
   };
 };
 
@@ -251,7 +257,7 @@ const VideoGenerateSchema = Type.Object({
   videoRoles: Type.Optional(Type.Array(Type.String(), { description: 'Role for each video: "reference_video".' })),
   aspectRatio: Type.Optional(Type.String({ description: 'Aspect ratio: "16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive". Valid values depend on model; use action="list" to check.' })),
   resolution: Type.Optional(Type.String({ description: 'Resolution: "480p", "720p", "768P", "1080p". Valid values depend on model.' })),
-  durationSeconds: Type.Optional(Type.Number({ description: 'Video duration in seconds. Valid range depends on model (e.g. Seedance 2.0: 4-15, MiniMax Hailuo: 6 or 10). Use -1 for auto. Use action="list" to check.', minimum: -1, maximum: 60 })),
+  durationSeconds: Type.Optional(Type.Number({ description: 'Video duration in seconds, passed with this exact argument name (not "duration"). Valid range depends on model (e.g. Seedance 2.0: 4-15, MiniMax Hailuo: 6 or 10). Use -1 for auto. Use action="list" to check.', minimum: -1, maximum: 60 })),
   audio: Type.Optional(Type.Boolean({ description: 'Whether to generate synchronized audio (speech, sound effects, background music). Default: true.' })),
   watermark: Type.Optional(Type.Boolean({ description: 'Whether to include watermark. Default: false.' })),
   seed: Type.Optional(Type.Number({ description: 'Random seed for reproducibility (-1 for random). Same seed + same params produces similar results.' })),
