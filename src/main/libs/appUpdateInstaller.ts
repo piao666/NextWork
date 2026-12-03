@@ -36,6 +36,7 @@ import {
   APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateSource,
 } from '../../shared/appUpdate/constants';
+import { MacBrandProfiles } from '../../shared/branding/mac';
 import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID } from '../appConstants';
 import { quitAppWithoutConfirmation } from './appQuitConfirmation';
 import {
@@ -238,19 +239,13 @@ function validateMacBundleMetadata(metadata: { bundleId: string; executable: str
   }
 }
 
-const PROD_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.app', 'com.nextclaw.app']);
-const TEST_MAC_OWNED_BUNDLE_IDS = new Set(['com.nextwork.test']);
-const LEGACY_MAC_APP_BUNDLE_NAMES = {
-  prod: ['NextWork.app', 'NextClaw.app'],
-  test: ['NextWork Test.app'],
-} as const;
-
 function getLegacyMacAppBundleNames(): readonly string[] {
-  return LEGACY_MAC_APP_BUNDLE_NAMES[APP_PROFILE === 'test' ? 'test' : 'prod'];
+  return Object.keys(MacBrandProfiles[APP_PROFILE === 'test' ? 'test' : 'prod'].legacyBundles);
 }
 
 function getOwnedMacBundleIds(): Set<string> {
-  return APP_PROFILE === 'test' ? TEST_MAC_OWNED_BUNDLE_IDS : PROD_MAC_OWNED_BUNDLE_IDS;
+  const profile = MacBrandProfiles[APP_PROFILE === 'test' ? 'test' : 'prod'];
+  return new Set<string>([profile.bundleId, ...Object.values(profile.legacyBundles)]);
 }
 
 async function readExistingMacBundleMetadata(appBundlePath: string): Promise<{ bundleId: string; executable: string; version: string } | null> {

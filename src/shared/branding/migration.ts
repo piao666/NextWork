@@ -20,3 +20,5 @@ export interface BrandMigrationBridge {
   exit: () => void;
 }
 export const BRAND_MIGRATION_QUERY = 'brandMigration';
+
+export const BRAND_MIGRATION_MARKER = '.konikoni-migration.json';

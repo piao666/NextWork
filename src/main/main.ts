@@ -538,6 +538,7 @@ import {
   planMacIconCacheReset,
   scheduleMacIconCacheReset,
 } from './libs/macIconCacheReset';
+import { createMacLegacyRetirementStartupGate } from './libs/macLegacyAppRetirement';
 import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
 import { buildMainWindowContentSecurityPolicy } from './libs/mainWindowContentSecurityPolicy';
 import {
@@ -7433,6 +7434,7 @@ if (!gotTheLock) {
   // user clicks the desktop icon, second-instance force-showed the blank
   // window). Activation requests arriving before the first frame are queued
   // and honored from ready-to-show / did-finish-load.
+  const macLegacyRetirement = createMacLegacyRetirementStartupGate();
   let hasRenderedFirstFrame = false;
   let pendingShowOnFirstFrame = false;
 
@@ -7956,10 +7958,11 @@ if (!gotTheLock) {
   // 收到后消费 pendingShowOnFirstFrame 排队（focusMainWindow 实施显示），打开瞬间
   // 即是对话界面数据。开机自启场景 ready-to-show 不设 pending，此处仅标记已渲染
   //（供二次实例焦点逻辑使用），不给桌面弹窗。
-  ipcMain.on('window:renderer-first-paint', (event) => {
+  ipcMain.on(AppIpcChannel.RendererFirstPaint, (event) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (event.sender !== mainWindow.webContents) return;
     hasRenderedFirstFrame = true;
+    macLegacyRetirement.onFirstPaint();
     if (pendingShowOnFirstFrame) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
@@ -21715,7 +21718,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   };
 
   // 启动应用
-  initApp().catch(error => {
+  initApp().then(() => {
+    macLegacyRetirement.onStartupComplete();
+  }).catch(error => {
     console.error('[Main] Application initialization failed', error);
     setBrandMigrationState({ phase: BrandMigrationPhase.Failed });
   });

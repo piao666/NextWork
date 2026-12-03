@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import { BRAND_MIGRATION_MARKER } from '../../shared/branding/migration';
 import { ProductProfileNames } from '../../shared/branding/product';
 import { CHROMIUM_PROFILE_ITEMS } from './brandBrowserSession';
 import { type BrandPathMapping, remapBrandPath, remapStoredBrandValue } from './brandMigrationPaths';
@@ -14,7 +15,7 @@ export const BrandMigrationStatus = {
   Repaired: 'repaired',
 } as const;
 
-export const BRAND_MIGRATION_MARKER = '.konikoni-migration.json';
+export { BRAND_MIGRATION_MARKER } from '../../shared/branding/migration';
 const MIGRATION_VERSION = 1;
 const STAGING_SUFFIX = '.konikoni-migration-stage';
 const SQLITE_HEADER = 'SQLite format 3\u0000';

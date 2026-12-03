@@ -1,6 +1,7 @@
 import type { Root } from 'react-dom/client';
 import { Provider } from 'react-redux';
 
+import { AppIpcChannel } from '../shared/app/constants';
 import App from './App';
 import { themeService } from './services/theme';
 import { store } from './store';
@@ -33,7 +34,7 @@ export function mountApplication(root: Root): void {
     const notifyMainFirstPaint = (): void => {
       const electronApi = (window as { electron?: { ipcRenderer?: { send: (channel: string) => void } } }).electron;
       if (electronApi?.ipcRenderer) {
-        electronApi.ipcRenderer.send('window:renderer-first-paint');
+        electronApi.ipcRenderer.send(AppIpcChannel.RendererFirstPaint);
       }
     };
     requestAnimationFrame(notifyMainFirstPaint);
