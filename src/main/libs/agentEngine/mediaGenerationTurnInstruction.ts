@@ -277,8 +277,22 @@ export const buildMediaGenerationTurnInstruction = (
     'Do not run any skill scripts for image or video generation. Use only the NextClaw media tools specified below.',
   ];
 
+  // 2026-12-03 诊断包 014df178（Win 测试机 1.2.1，「生成一个5M的图片」）：同一轮里
+  // 出现两张图。排查结论是模型为凑够「约 5MB」在同一 run 内主动调了两次 generate
+  // （2048×1152 得 3.57MB → 量完不够 → 2560×1440 得 5.23MB），不是客户端重驱，
+  // 也不是落盘丢名或去重失效。当时的指令只有「exactly once」，没有说「结果不满足
+  // 用户要求时怎么办」，模型就自行再生成一张来凑数——每次都真实扣额度。
+  // 所以把「一次」的边界写清楚：用户要一张就只生成一次，参数一次给全；不达标时
+  // 交付现有结果并说明差距；只有调用报错、用户要多张、或用户明确要求重做才可再生成。
+  const buildSingleDeliveryRules = (kind: 'image' | 'video') => [
+    `Generate more than one ${kind} in the same turn ONLY when the first call failed with an error, the user asked for multiple ${kind}s, or the user explicitly asked you to redo it.`,
+    `If a generated ${kind} does not meet a requirement the user stated (for example a target file size or resolution), do NOT generate again to correct it. Deliver what you have and state plainly what you got (actual file size and dimensions) and how it differs from the request.`,
+  ];
+
   if (selection.mode === 'image') {
-    lines.push('If the current user request asks to create, generate, draw, render, or make an image/photo/picture, you must call `nextclaw_image_generate` exactly once with action="generate".');
+    lines.push('If the current user request asks to create, generate, draw, render, or make an image/photo/picture, you must call `nextclaw_image_generate` exactly once with action="generate" when the user asks for one image. Set every parameter the user cares about (size, aspect ratio, quality, output format) in that single call; the file size in MB depends on the image content and cannot be hit by retrying.');
+    lines.push(...buildSingleDeliveryRules('image'));
+    lines.push('Use the current user request and relevant prior conversation as the image prompt.');
     lines.push('Use the current user request and relevant prior conversation as the image prompt.');
     lines.push('Do not answer with only a text prompt when the user asked for an image.');
     const imageModel = selection.imageModelId?.trim() || selection.modelId?.trim();
@@ -286,7 +300,8 @@ export const buildMediaGenerationTurnInstruction = (
       lines.push(`You MUST use model "${imageModel}" for image generation. Do NOT use any other model for the generate action, even if other models appear in the available model list.`);
     }
   } else if (selection.mode === 'video') {
-    lines.push('If the current user request asks to create, generate, render, or make a video, you must call `nextclaw_video_generate` exactly once with action="generate".');
+    lines.push('If the current user request asks to create, generate, render, or make a video, you must call `nextclaw_video_generate` exactly once with action="generate" when the user asks for one video. Set every parameter the user cares about (duration, aspect ratio, resolution) in that single call.');
+    lines.push(...buildSingleDeliveryRules('video'));
     lines.push('Use the current user request and relevant prior conversation as the video prompt.');
     lines.push('Do not answer with only a text prompt when the user asked for a video.');
     const videoModel = selection.videoModelId?.trim() || selection.modelId?.trim();
