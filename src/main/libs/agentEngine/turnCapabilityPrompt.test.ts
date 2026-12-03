@@ -121,6 +121,18 @@ describe('resolveTurnCapabilities', () => {
     ]);
   });
 
+  test('treats a news dashboard request as live search plus HTML file delivery', () => {
+    // 2026-12-02 诊断包 87bcc22c：「当天」没命中搜索、「看板」没命中文件交付。
+    expect(resolveTurnCapabilities({ prompt: '把当天前5个新闻生成一个新闻的可视化看板' })).toEqual([
+      TurnCapability.WebSearch,
+      TurnCapability.FileDelivery,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我做一个销售数据仪表盘' }))
+      .toContain(TurnCapability.FileDelivery);
+    expect(resolveTurnCapabilities({ prompt: 'make a sales dashboard for me' }))
+      .toContain(TurnCapability.FileDelivery);
+  });
+
   test('activates scheduled tasks and memory only for explicit intent', () => {
     expect(resolveTurnCapabilities({ prompt: '定时任务是什么？' })).toEqual([]);
     expect(resolveTurnCapabilities({ prompt: '介绍一下定时任务' })).toEqual([]);
@@ -296,6 +308,24 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).toContain('一节**只有一个标题**');
     expect(prompt).toContain('embed 之后不要再写标题');
     expect(prompt.indexOf('## 对话内可视化')).toBeGreaterThan(prompt.indexOf('## 技能发现'));
+  });
+
+  test('routes dashboard requests to an HTML file via frontend-design, not show_widget', () => {
+    // 2026-12-02 诊断包 87bcc22c：「看板」曾列在「必须调 show_widget」的图型里，
+    // 同时又禁止看板形态，模型只能画一张 5 色块的静态 SVG 冒充看板。
+    for (const widgetRenderDelegated of [false, true]) {
+      const prompt = buildTurnCapabilityPrompt({
+        prompt: '把当天前5个新闻生成一个新闻的可视化看板',
+        widgetRenderDelegated,
+      });
+      expect(prompt).toContain('看板 / 仪表盘 / 数据大屏 / dashboard 不走 `show_widget`，交付 HTML 文件');
+      expect(prompt).toContain('读取 `frontend-design` 技能的 `SKILL.md`');
+      expect(prompt).toContain('自包含的单文件 HTML');
+      expect(prompt).not.toContain('饼图、看板、步骤条');
+      expect(prompt).not.toContain('不要使用看板/仪表盘形态');
+      expect(prompt).toContain('## 文件交付');
+      expect(prompt).toContain('## 网络搜索');
+    }
   });
 
   test('design rules pin a fixed flowchart layout by formulas, without a worked example', () => {

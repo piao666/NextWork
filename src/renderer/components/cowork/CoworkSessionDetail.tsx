@@ -6494,6 +6494,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 onReEdit={remoteManaged ? undefined : handleReEdit}
                 onResend={remoteManaged || isSessionBusy ? undefined : handleResendMessage}
                 onLocateSelectedText={handleLocateSelectedText}
+                reserveActionRow={!showAssistantBlock}
               />
             </div>
           )}
