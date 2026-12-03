@@ -405,7 +405,8 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
   1. 走**应用内编辑器 MCP**（`lobster-excel`，硬前提见下一节：文件必须已在应用内打开）；
   2. **zip 级只增不改** —— 只往包里加新 part 或改目标 sheet XML，绝不重打包整个工作簿。
      （不是让你自己写 PowerShell 拆 zip，那被**下一节**明令禁止；此路仅在确有必要且能保证
-     其余 part 字节不变时使用。）
+     其余 part 字节不变时使用。**可抄的实现见下下节「zip 级只增不改：多 sheet 编辑的
+     保 part 实现」**，含 `write_package()` 与必动的 part 清单。）
 - **`warnings` 为空**也**建议**跑门禁兜底：`drawings_count` / `charts_count` 非 0 时，
   全量重写同样会丢绘图锚点与图表（见「openpyxl gotchas」中「Saving an upload drops its
   text boxes, shapes and slicers」）。
@@ -423,6 +424,91 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 > 与既有条款的关系：本节是「不要原地覆盖用户源文件」的**前置检查**——覆盖保护防的是
 > 「写坏源文件」，本节防的是「另存的新文件已经丢内容」。两道都要过。
+
+### zip 级只增不改：多 sheet 编辑的保 part 实现（E2 实测跑通）
+
+<!-- nextclaw-mod: 2026-12-03 新增。E2 跑次（12-03 14:16）实测：模型自行发明了这个模式，
+     30 分钟交付 4 轮文件，300 张产品图 **300/300 字节一致**、原始两个 sheet 字节不变、
+     R2→R3 仅 4 个部件变更，Excel 真机重算通过。但这是模型临场想的 —— 换模型很可能退回
+     openpyxl 全量重写、把 300 张图全丢掉。这里把它固化成可抄的实现。 -->
+
+上一节说「zip 级只增不改」但只给了一句话。**它的具体做法就是本文这一段**——
+`openpyxl` 保存必然丢 DISPIMG，那就绕开它：**以原文件为 zip 底，只替换需要改的 part 字节，
+其余 part 原样复制（连 `ZipInfo` 元数据一起）**。
+
+**核心函数（直接抄，不要重写）**：
+
+```python
+import zipfile
+from copy import deepcopy
+
+def write_package(base: Path, output: Path, replacements: dict[str, bytes]) -> None:
+    """以 base 为底包，用 replacements 覆盖指定 part，其余字节原样复制。
+    replacements 里不存在于 base 的 key 视为新增 part。"""
+    if output.exists():
+        raise FileExistsError(f"拒绝覆盖已有交付文件: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(base, "r") as zin, \
+         zipfile.ZipFile(output, "w", allowZip64=True) as zout:
+        original = set(zin.namelist())
+        for info in zin.infolist():
+            # 关键：复用原 ZipInfo，保留时间戳/压缩方式/属性；
+            # 用 writestr(name, data) 会重置元数据，某些校验器会因此报包损坏。
+            zout.writestr(deepcopy(info), replacements.get(info.filename, zin.read(info.filename)))
+        for name, data in replacements.items():
+            if name not in original:          # 新增 part
+                zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+```
+
+**为什么必须这样写**（每条都是实测踩出来的）：
+
+| 做法 | 后果 |
+|---|---|
+| `openpyxl.load_workbook()` + `wb.save()` | `xl/cellimages.xml` 整个 part 消失，DISPIMG 全部退化成 `#NAME?`，300 张图归零 |
+| `zipfile.ZipFile(...).writestr(name, data)` | 元数据被重置，部分校验器判「包损坏」；必须传 `ZipInfo` 对象 |
+| 用 `shutil.copy` 复制整包再改 | 无法只改单个 part，只能整包重写 |
+| 自己用 PowerShell `System.IO.Compression` 拆包 | **明令禁止**（见上一节），手工会丢样式/公式缓存 |
+
+**多 sheet 新增要动的 part 清单**（少一个就打不开或丢内容）：
+
+```
+[Content_Types].xml               # 新增 sheet 必须声明 Override，否则 Excel 报错
+xl/workbook.xml                   # <sheets> 加 <sheet name shetId r:id>
+xl/_rels/workbook.xml.rels        # 加 relationship 指向新 sheet
+xl/worksheets/sheetN.xml          # 新 sheet 本体
+xl/worksheets/_rels/sheetN.xml.rels  # 若新 sheet 有 drawing，指向它
+xl/drawings/drawingN.xml          # 图表锚点（复制原 drawing 改引用）
+xl/drawings/_rels/drawingN.xml.rels  # 指向 chart
+xl/charts/chartN.xml              # 图表本体
+xl/styles.xml                     # 新单元格样式（如汇总行的数字格式）
+```
+
+**三条硬纪律**：
+
+1. **改哪个 part 就只放哪个进 `replacements`**。不要为了省事把「读出来又写回去」的 part
+   塞进去——字节相同也白占，还会掩盖真实变更范围。E2 的 R2→R3 只动了 4 个 part
+   （`workbook.xml` / `sheet3` / `sheet4` / `chart2.xml`），这就是正确粒度。
+2. **公式的 `<v>` 缓存必须一起写**。zip 级替换不经过 Excel 计算引擎，只写 `<f>` 不写 `<v>`，
+   `data_only=True` 读出来是 `None`，`pandas` / 预览器全部空白。要么自己算好填 `<v>`，
+   要么交付前用真 Excel 重算一次（见「公式重算」节）。
+3. **交付前必跑门禁**，这是唯一能证明「没丢内容」的手段：
+
+```bash
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"
+```
+
+**验证清单（E2 实测口径，逐条可复现）**：
+
+```python
+# 1) 原始 sheet 字节不变
+zipfile.ZipFile(tgt).read("xl/worksheets/sheet1.xml") == zipfile.ZipFile(src).read("xl/worksheets/sheet1.xml")
+# 2) 媒体文件逐个 md5 一致（E2 实测 300/300）
+# 3) cellimages.xml 与 _rels 字节一致（DISPIMG 机制完好）
+# 4) 真 Excel 重算：B3 总数、各品牌数量/均价与源数据独立复算一致
+```
+
+> **判断依据**：`content_assert.py --baseline` 四类计数只增不减 + 上面第 1/2/3 条字节比对，
+> 全部通过才算保 part 成功。只看「文件能打开」不算——丢图的文件照样能打开。
 
 ### 首选 `lobster-excel` MCP 工具，但它有硬前提
 
@@ -446,6 +532,11 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
   工作簿，丢样式、丢图片、丢公式缓存，且绕过下面全部读回自检 —— 本轮就是这么翻车的。
   （探查条款里的「zip 级只增不改」不是这个意思：它只改目标 sheet XML、其余 part 字节不动，
   且必须过门禁；手工重打包整个包仍然禁止。）
+
+> **两者怎么区分**（容易混，一句话记）：**zip 级只增不改 = Python `zipfile` 按 part 复制、
+> 复用原 `ZipInfo`、只替换点名的那几个 part，且过 `content_assert.py`**；
+> **禁止的是 PowerShell 手搓 zip 条目或整包重新压缩**。前者其余 part 字节可证不变，
+> 后者无法证明。实现见上面「zip 级只增不改：多 sheet 编辑的保 part 实现」。
 
 ### 编辑器路径失败时的兜底交付（强制）
 

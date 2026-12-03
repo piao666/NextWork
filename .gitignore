@@ -54,11 +54,19 @@ SKILLs/**/.server.log
 SKILLs/**/.server.pid
 SKILLs/**/.venv/
 
+# Bundled PortableGit: the .download staging file for the archive above.
+# 只有 .7z.exe 被忽略时，26MB 下载中间文件仍会出现在 untracked 里被误提交。
+resources/PortableGit-*.7z.exe.download
+
 package-lock.json
 
 nul
 .work.env
 .keyfrom-build/
+
+# 技能解密密钥：本机文件，绝不入库、绝不打包。
+# 之前只在 HANDOFF 里写了「永不提交」，但没有 gitignore 兜底 —— 一次 `git add -A` 就会泄漏。
+/skill-decrypt-key
 
 .playwright-mcp/
 .cowork-temp/
@@ -66,6 +74,12 @@ nul
 .dev-run-logs/
 .codex/run-logs/
 /outputs/
+
+# 本地评测/测量产物（output/ 424MB、.dev-tmp/ 464MB）。
+# 注意：原规则只写了 `/outputs/`（复数），实际目录是 `output`（单数），所以一直没生效 ——
+# 每次 `git status` 都挂着两个几百 MB 的未跟踪目录，容易误 add。
+/output/
+/.dev-tmp/
 
 # Local package-manager caches and development logs
 .cache/
