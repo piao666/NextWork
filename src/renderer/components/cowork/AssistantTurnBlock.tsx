@@ -67,6 +67,7 @@ import {
   type CanvasWidgetSource,
   chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
+  collectTurnFailureDisplayModel,
   collectTurnMediaDisplayModel,
   type ConsolidatedItem,
   consolidateMediaPolling,
@@ -1336,6 +1337,13 @@ const AssistantTurnBlock: React.FC<{
     () => collectTurnMediaDisplayModel(consolidatedItems),
     [consolidatedItems],
   );
+  // 【2026-12-03】失败收尾的回退模型名：这一轮只有思考段、没有正文时，最后一条助手
+  // 消息不带 model，回合头部的模型名会是空的。取自轮内报错条上的 metadata.model。
+  // 它是**最后**回退（媒体模型 > 消息自己的模型 > 本值），不改变既有优先级。
+  const turnFailureDisplayModel = useMemo(
+    () => collectTurnFailureDisplayModel(consolidatedItems),
+    [consolidatedItems],
+  );
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -1821,6 +1829,7 @@ const AssistantTurnBlock: React.FC<{
             onFork={isLastAssistant ? onForkMessage : undefined}
             turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
             modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+            failureModelFallback={isLastAssistant ? turnFailureDisplayModel : null}
             completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
             deferMeta={defersMeta}
             renderCanvasEmbed={renderCanvasEmbed}
@@ -2052,6 +2061,7 @@ const AssistantTurnBlock: React.FC<{
                   onFork={isLastAssistant ? onForkMessage : undefined}
                   turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
                   modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+                  failureModelFallback={isLastAssistant ? turnFailureDisplayModel : null}
                   completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
                   deferMeta={deferredMetaTarget?.message.id === item.message.id}
                   renderCanvasEmbed={renderCanvasEmbed}
@@ -2114,6 +2124,7 @@ const AssistantTurnBlock: React.FC<{
                 message={deferredMetaTarget.message}
                 turnMetadata={deferredMetaTarget.turnMetadata}
                 modelOverride={turnMediaDisplayModel}
+                failureModelFallback={turnFailureDisplayModel}
                 completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
                 mapDisplayText={mapDisplayText}
                 displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}

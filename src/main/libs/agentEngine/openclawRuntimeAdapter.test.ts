@@ -20370,6 +20370,8 @@ test('turn hard-limit timeout lands a keyed error, marks the session failed and 
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const sessionKey = `agent:main:lobsterai:${session.id}`;
     const turn = createActiveTurn(session.id, sessionKey, 'run-timed-out');
+    // 现场这一轮用的模型（诊断包 turn-register：after=qwen3.6-plus）。
+    turn.model = 'qwen3.6-plus';
     // 场景：这一轮已经跑了一阵（startedAtMs 很久以前），不是刚发出的。
     turn.startedAtMs = Date.now() - 3_600_000;
     adapter.activeTurns.set(session.id, turn);
@@ -20402,6 +20404,9 @@ test('turn hard-limit timeout lands a keyed error, marks the session failed and 
     expect(timeoutMessage?.type).toBe('system');
     expect(timeoutMessage?.metadata?.isError).toBe(true);
     expect(timeoutMessage?.metadata?.kind).toBe('interrupted_turn');
+    // 报错条记下这一轮实际使用的模型：这一轮只有思考段、没有正文，模型名没有别的地方
+    // 可落（用户反馈「底下失败的时候没显示模型名称」），界面从这里回退读取。
+    expect(timeoutMessage?.metadata?.model).toBe('qwen3.6-plus');
     expect(stored.some((message) => message.metadata?.isTimeout)).toBe(false);
     // 修复前的库形态（type: 'assistant' 的超时提示）不再出现。
     expect(stored.some((message) => message.type === 'assistant' && /任务超时/.test(message.content))).toBe(false);

@@ -8,6 +8,7 @@ import {
   buildActivityRenderUnits,
   buildDisplayItems,
   chunkConsolidatedItemsForDisplay,
+  collectTurnFailureDisplayModel,
   collectTurnMediaDisplayModel,
   type ConsolidatedItem,
   COWORK_DETAIL_CONTENT_CLASS,
@@ -1821,4 +1822,46 @@ test('never renders the automation-result background completion marker as a mode
   expect(getMessageModelLabel({ model: 'gateway-injected' })).toBeNull();
   // 真实模型名照常显示（provider 前缀只留末段）。
   expect(getMessageModelLabel({ model: 'lobsterai-server/qwen3.6-plus' })).toBe('qwen3.6-plus');
+});
+
+// ── 2026-12-03 失败收尾的回合也要显示模型名 ──────────────────────────────
+// 用户反馈「底下失败的时候没显示模型名称」。现场（诊断包「docx 简述周五北京天气-超时无
+// 模型名」）：那一轮只有思考段、没有正文就超时了。模型名只在正文段创建时写入消息，
+// 思考段不带 —— 所以最后一条助手消息没有模型名。主进程现在把这一轮的模型记在超时
+// 报错条上，这里负责把它取出来当回退。
+const systemItem = (metadata: Record<string, unknown>, content = ''): ConsolidatedItem => ({
+  type: 'system',
+  message: { id: `sys-${Math.random()}`, type: 'system', content, timestamp: 1, metadata } as never,
+});
+
+test('failure display model reads the model from the error notice in this turn', () => {
+  const items: ConsolidatedItem[] = [
+    systemItem({ error: '这一轮没有跑完，也没有产出任何结果…', isError: true, model: 'lobsterai-server/qwen3.6-plus' }),
+  ];
+  // 与 getMessageModelLabel 同口径：带 provider 前缀时只显示模型名那一段。
+  expect(collectTurnFailureDisplayModel(items)).toBe('qwen3.6-plus');
+});
+
+test('failure display model returns null when the turn has no error notice carrying a model', () => {
+  // 只有思考段的回合（修复前主进程落的报错条不带 model）：没有可回退的值。
+  expect(collectTurnFailureDisplayModel([])).toBeNull();
+  // 普通系统通知（不带 error）不算报错条，即使带了 model 也不取。
+  expect(collectTurnFailureDisplayModel([systemItem({ model: 'qwen3.6-plus' })])).toBeNull();
+  // 报错条没记模型。
+  expect(collectTurnFailureDisplayModel([
+    systemItem({ error: '出错了', isError: true }),
+  ])).toBeNull();
+  // 引擎的记账标记不是模型名，不能拿来显示。
+  expect(collectTurnFailureDisplayModel([
+    systemItem({ error: '出错了', isError: true, model: 'delivery-mirror' }),
+  ])).toBeNull();
+});
+
+test('failure display model prefers the last error notice in the turn', () => {
+  // 一轮里可能有多条报错（例如先引擎兜底条、后真因条）：取最后一条带模型的。
+  const items: ConsolidatedItem[] = [
+    systemItem({ error: '第一条', isError: true, model: 'deepseek-v4.1-flash-1017' }),
+    systemItem({ error: '第二条', isError: true, model: 'qwen3.6-plus' }),
+  ];
+  expect(collectTurnFailureDisplayModel(items)).toBe('qwen3.6-plus');
 });

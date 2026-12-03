@@ -22919,6 +22919,11 @@ this.logAssistantModelLabel(
           error: timeoutError,
           errorKey: CoworkErrorI18nKey.TurnTimedOut,
           isError: true,
+          // 【2026-12-03 用户反馈】「底下失败的时候没显示模型名称」。这一轮只有思考段、
+          // 没有正文回复时，任何一条助手消息都不会带 model（它只在正文段创建时写入），
+          // 回合头部因此没有模型名可显示。把这一轮实际使用的模型记在报错条上，
+          // 界面在最后一条助手消息没有模型时回退读它。
+          ...(turn.model ? { model: turn.model } : {}),
         },
       });
       // 会话标成 error：左侧列表的红叉只认会话状态，与其它失败轮同一个样子

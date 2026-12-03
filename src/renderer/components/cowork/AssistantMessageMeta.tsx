@@ -90,6 +90,14 @@ const AssistantMessageMeta: React.FC<{
    * 对话模型（2026-10-10 用户要求）。空值时回落 metadata.model，行为与改造前一致。
    */
   modelOverride?: string | null;
+  /**
+   * 这一行显示的模型名的**最后回退**：仅当 modelOverride 与 metadata.model 都取不到
+   * 时才用。给「这一轮只有思考段、没有正文，随后失败收尾」的回合用 —— 模型名只在
+   * 正文段创建时写入消息，那种回合里最后一条助手消息没有模型名（2026-12-03 用户
+   * 反馈「底下失败的时候没显示模型名称」）。值取自轮内报错条上的 metadata.model，
+   * 见 collectTurnFailureDisplayModel。优先级：媒体模型 > 消息自己的模型 > 本值。
+   */
+  failureModelFallback?: string | null;
   completedGoal?: CoworkGoal | null;
   mapDisplayText?: (value: string) => string;
   /** 当前显示的译文（null = 显示原文）。复制按钮跟随界面所见。 */
@@ -107,6 +115,7 @@ const AssistantMessageMeta: React.FC<{
   message,
   turnMetadata,
   modelOverride,
+  failureModelFallback,
   completedGoal,
   mapDisplayText,
   displayOverride,
@@ -115,7 +124,9 @@ const AssistantMessageMeta: React.FC<{
   showTimestamp = true,
 }) => {
   const overrideLabel = typeof modelOverride === 'string' ? modelOverride.trim() : '';
-  const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata);
+  const fallbackLabel = typeof failureModelFallback === 'string' ? failureModelFallback.trim() : '';
+  // 媒体模型 > 消息自己的模型 > 失败回退（见 failureModelFallback 的说明）。
+  const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata) || fallbackLabel || null;
   const modelIconRef = overrideLabel || turnMetadata?.model || modelLabel || '';
   const goalCompletionDuration = completedGoal
     ? formatCoworkGoalCompletionDuration(completedGoal)

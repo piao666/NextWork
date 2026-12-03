@@ -32,6 +32,8 @@ const AssistantMessageItem: React.FC<{
   turnMetadata?: CoworkMessageMetadata | null;
   /** 覆盖 meta 行显示的模型（媒体生成轮传真正干活的媒体模型）。见 AssistantMessageMeta。 */
   modelOverride?: string | null;
+  /** 模型名的最后回退（这一轮只有思考段、没有正文时用）。见 AssistantMessageMeta。 */
+  failureModelFallback?: string | null;
   completedGoal?: CoworkGoal | null;
   forceSearchExpanded?: boolean;
   /**
@@ -53,6 +55,7 @@ const AssistantMessageItem: React.FC<{
   onFork,
   turnMetadata,
   modelOverride,
+  failureModelFallback,
   completedGoal,
   forceSearchExpanded = false,
   deferMeta = false,
@@ -148,6 +151,7 @@ const AssistantMessageItem: React.FC<{
                 message={message}
                 turnMetadata={turnMetadata}
                 modelOverride={modelOverride}
+                failureModelFallback={failureModelFallback}
                 completedGoal={completedGoal}
                 mapDisplayText={mapDisplayText}
                 displayOverride={displayOverride}
@@ -172,6 +176,7 @@ const AssistantMessageItem: React.FC<{
           message={message}
           turnMetadata={turnMetadata}
           modelOverride={modelOverride}
+          failureModelFallback={failureModelFallback}
           completedGoal={completedGoal}
           mapDisplayText={mapDisplayText}
           displayOverride={displayOverride}
