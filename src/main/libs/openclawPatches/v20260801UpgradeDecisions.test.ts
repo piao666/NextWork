@@ -85,11 +85,8 @@ const RETAINED_PATCHES = [
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
   // 2026-11-18（客户 PPT 被关事故）：exec 执行前拦「Office COM 创建 + Application.Quit()」。
-  // Windows 上 PowerPoint/Word/Excel/Outlook 及 WPS（KWPS/KET/KWPP）是单实例 COM 服务器，
-  // Quit() 关的是用户正在使用的应用窗口。拦「COM 获取（创建或 GetActiveObject 抓活实例）
-  // + Quit」；只探测、只 Close 自己文档的命令照常放行。
-  // 2026-12-03 扩展：补 WPS 三件套 + GetActiveObject 附着路径（海总现场：Agent 关掉
-  // 用户正开着的文档——原闸只认微软四件套的「创建+Quit 同命令」，两个口子都漏）。
+  // Windows 上 PowerPoint/Word/Excel/Outlook 是单实例 COM 服务器，Quit() 关的是用户正在
+  // 使用的应用窗口。只拦两者同时命中；只探测、只 Close 自己文档的命令照常放行。
   'openclaw-office-com-quit-hard-gate.patch',
   // 2026-11-18（glm 思考过长案）：zai thinkingFormat 分支补发 reasoning_effort
   // ——GLM 思考强度只受 effort 控制（实测 1759 vs 100 字符），不发等于放任模型
