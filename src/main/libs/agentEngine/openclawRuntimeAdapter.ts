@@ -269,6 +269,7 @@ import {
   looksLikeMidSentenceTruncation,
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
+  hasSameNormalizedEnding,
   midSentenceTruncationFingerprint,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
@@ -1479,6 +1480,13 @@ type RunTurnOptions = {
    */
   midSentenceTruncationFingerprint?: string;
   /**
+   * 2026-12-04（诊断包 795683e4）：上一次因「半句截断」重驱时那一轮的**可见全文**，
+   * 与上面的指纹一同随重驱 / 换模型带到新 turn。指纹是逐字比对，刹不住「重答了一遍、
+   * 个别换了词」的复刻（现场「没有起身」对「不肯起身」）；hasSameNormalizedEnding 拿
+   * 这份全文与本轮全文比字符重合度。只用于复刻刹车，不进任何持久化。
+   */
+  midSentenceTruncationPreviousText?: string;
+  /**
    * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
    * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
    * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
@@ -1668,6 +1676,8 @@ type ActiveTurn = {
   geometryRedrawPending?: GeometryRedrawPending;
   /** 半句截断复刻刹车的收尾指纹（见 RunTurnOptions.midSentenceTruncationFingerprint）。 */
   midSentenceTruncationFingerprint?: string;
+  /** 半句截断复刻刹车的上一轮可见全文（见 RunTurnOptions.midSentenceTruncationPreviousText）。 */
+  midSentenceTruncationPreviousText?: string;
   /**
    * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
    * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
@@ -11528,6 +11538,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       geometryRedrawBaseline: options.geometryRedrawBaseline,
       geometryRedrawPending: options.geometryRedrawPending,
       midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
+      midSentenceTruncationPreviousText: options.midSentenceTruncationPreviousText,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -21844,21 +21855,35 @@ this.logAssistantModelLabel(
       // 上一次半句重驱时的收尾与本轮逐字相同 ⇒ 模型就是这么收尾，不是断流 —— 停手，
       // 按正常完成往下走。指纹只在重驱确实接手后才记，没接手（预算用尽等）不留脏值。
       const fingerprint = midSentenceTruncationFingerprint(visibleFinalTextForDecision);
-      if (turn.midSentenceTruncationFingerprint === fingerprint) {
+      // 2026-12-04（诊断包 795683e4，同一首诗刷 3 遍）：逐字指纹之外再加一条「同款收尾」
+      // —— 重驱后模型重答了一遍、内容相同但个别换了词（现场「没有起身」对「不肯起身」），
+      // 末 40 字对不上，逐字刹车不触发。hasSameNormalizedEnding 比归一化后的字符重合度，
+      // 详见其注释（含对真截断续写不误刹的实算）。两条任一命中即视为复刻 ⇒ 停手。
+      // 两条都只在「上一轮确实因半句截断被重驱过」时才有入参可比（没有上一轮文本时
+      // 只走逐字指纹，行为与原先一致）。
+      const sameEndingAsPrevious = turn.midSentenceTruncationPreviousText
+        ? hasSameNormalizedEnding(turn.midSentenceTruncationPreviousText, visibleFinalTextForDecision)
+        : false;
+      if (turn.midSentenceTruncationFingerprint === fingerprint || sameEndingAsPrevious) {
         console.warn(
           '[OpenClawRuntime] a turn ended "mid-sentence" with the exact same ending as the previous '
           + 're-drive; treating it as the model\'s normal ending and completing it as-is.',
           `sessionId=${sessionId}`,
           `runId=${payload.runId ?? turn.runId}`,
           `ending=${JSON.stringify(fingerprint)}`,
+          `matchedBy=${sameEndingAsPrevious ? 'normalized-overlap' : 'fingerprint'}`,
         );
       } else {
         const previousFingerprint = turn.midSentenceTruncationFingerprint;
+        const previousText = turn.midSentenceTruncationPreviousText;
         turn.midSentenceTruncationFingerprint = fingerprint;
+        // 记本轮全文：下一轮若再被判截断，拿它做同款收尾比对。只留内存、随 turn 回收。
+        turn.midSentenceTruncationPreviousText = visibleFinalTextForDecision;
         if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
           return;
         }
         turn.midSentenceTruncationFingerprint = previousFingerprint;
+        turn.midSentenceTruncationPreviousText = previousText;
         console.warn(
           '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
           + 'completing it as-is.',
@@ -24085,6 +24110,7 @@ this.logAssistantModelLabel(
       turnRetrySameModelAttempts: 0,
       // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
+      midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -24232,6 +24258,7 @@ this.logAssistantModelLabel(
       geometryRedrawBaseline: turn.geometryRedrawBaseline,
       geometryRedrawPending: turn.geometryRedrawPending,
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
+      midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(

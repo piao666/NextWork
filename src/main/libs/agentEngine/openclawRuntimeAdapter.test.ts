@@ -14906,6 +14906,126 @@ test('a mid-sentence re-drive carries the ending fingerprint and an identical en
   }
 });
 
+// 2026-12-04（测试机诊断包 795683e4「以风为线索…造几句清冷、留白很重的诗」，1.2.1）：
+// 同一首《无痕》刷 3 遍。上面那把逐字指纹刹不住的一种复刻 —— 重驱后模型**重答了一遍**，
+// 内容相同但个别换了词（「没有起身」对「不肯起身」）、标点也不同，末 40 字对不上 ⇒
+// 刹车不触发 ⇒ 又跑了第 3 轮。修复：逐字指纹之外再加 hasSameNormalizedEnding（归一化后
+// 比字符重合度，见 coworkTurnRecovery），上一轮全文随重驱带进新 turn。这里用现场原句，
+// 钉住三件事：①首轮重驱把上一轮全文带进新 turn；②换词的同款收尾刹得住；
+// ③真截断续写（补出新内容）仍然继续追 —— 不能为了修误伤把真截断的续写误刹掉。
+describe('mid-sentence re-drive: normalized-overlap brake (2026-12-04)', () => {
+  /** 现场第 1 轮（qwen3.6-plus）：整篇无句读，末字「了」。 */
+  const poemRun1 = '**《无痕》**\n\n窗纸微微鼓起\n又落回去\n案上的纸\n自己翻了一页\n\n——\n\n'
+    + '湖面起了一道细纹\n从这边\n到那边\n白鹭没有飞\n\n——\n\n铃声响过后\n铜舌还在晃\n一下\n一下\n\n——\n\n'
+    + '霜地上扫出几道痕\n像有人走过\n却没有脚印\n\n——\n\n烛火斜了\n墙上的影子\n拉长，又慢慢收回\n\n——\n\n'
+    + '芦苇倒向一边\n迟迟没有起身\n水面已经平了';
+  /** 现场第 2 轮（deepseek-v4.1-flash）：加了标点、换成「不肯起身」、末尾多一道分隔线。 */
+  const poemRun2 = '**《无痕》**\n\n窗纸微微鼓起，\n又落回去。\n案上的纸，\n自己翻了一页。\n\n—\n\n'
+    + '湖面起了一道细纹，\n从这边，到那边。\n白鹭没有飞。\n\n—\n\n铃声响过之后，\n铜舌还在晃。\n一下。\n一下。\n\n—\n\n'
+    + '霜地上扫出几道痕，\n像有人走过，\n却没有脚印。\n\n—\n\n烛火斜了，\n墙上的影子拉长，\n又慢慢收回。\n\n—\n\n'
+    + '芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。\n\n—';
+
+  const setup = (runId: string, previous?: { fingerprint: string; text: string }) => {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '以风为线索，造几句清冷、留白很重的诗。', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    adapter.on('complete', completeSpy);
+    session.status = 'running';
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    turn.model = 'lobsterai-server/qwen3.6-plus';
+    turn.autoFailover = { prompt: '以风为线索，造几句清冷、留白很重的诗。', options: {}, triedModels: [] };
+    if (previous) {
+      turn.midSentenceTruncationFingerprint = previous.fingerprint;
+      turn.midSentenceTruncationPreviousText = previous.text;
+      turn.turnRetrySameModelAttempts = 1;
+    }
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+    return { adapter, session, sessionKey, runTurnSpy, completeSpy };
+  };
+
+  const settle = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(31_000);
+  };
+
+  test('first re-drive carries the previous visible text into the new turn', async () => {
+    vi.useFakeTimers();
+    try {
+      const first = setup('run-overlap-first');
+      first.adapter.handleChatEvent({
+        state: 'final', runId: 'run-overlap-first', sessionKey: first.sessionKey,
+        message: { role: 'assistant', content: poemRun1 },
+      }, 1);
+      await settle();
+      expect(first.runTurnSpy).toHaveBeenCalledOnce();
+      const options = first.runTurnSpy.mock.calls[0]?.[2] as {
+        midSentenceTruncationFingerprint?: string;
+        midSentenceTruncationPreviousText?: string;
+      };
+      expect(options.midSentenceTruncationFingerprint).toBe(midSentenceTruncationFingerprint(poemRun1));
+      expect(options.midSentenceTruncationPreviousText).toBe(poemRun1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a re-answered poem with a different wording brakes the loop (fingerprint alone would not)', async () => {
+    vi.useFakeTimers();
+    try {
+      // 前提自检：这两段逐字指纹确实不同 —— 否则本用例证明不了新判据的作用。
+      expect(midSentenceTruncationFingerprint(poemRun1)).not.toBe(midSentenceTruncationFingerprint(poemRun2));
+      const second = setup('run-overlap-second', {
+        fingerprint: midSentenceTruncationFingerprint(poemRun1),
+        text: poemRun1,
+      });
+      second.adapter.handleChatEvent({
+        state: 'final', runId: 'run-overlap-second', sessionKey: second.sessionKey,
+        message: { role: 'assistant', content: poemRun2 },
+      }, 1);
+      await settle();
+      // 现场在这一步又重驱了一次（第 3 遍）；修复后刹住、按正常完成收工。
+      expect(second.runTurnSpy).not.toHaveBeenCalled();
+      expect(second.completeSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a genuine continuation that adds new content is still re-driven', async () => {
+    vi.useFakeTimers();
+    try {
+      const truncated = '参照 LAP 的框架逻辑与视觉体系，设计渠道合作伙伴拓展手册（CPP）。'
+        + '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、报备保护、激励设计、升降级退出机制——这些是 LAP 没有';
+      const continued = '框架按渠道业务重构：伙伴开发漏斗、两类渠道权益对照、报备保护、激励设计、升降级退出机制——'
+        + '这些是 LAP 没有的能力，需要自建。补充说明：本手册共分十二章，每章对应一个渠道运营环节，下面逐一展开';
+      const next = setup('run-overlap-continue', { fingerprint: midSentenceTruncationFingerprint(truncated), text: truncated });
+      // 续写补出了新内容、但仍以裸汉字收尾（末字「开」）—— 模拟「续写后又停在半句」，应继续追。
+      expect(continued.endsWith('展开')).toBe(true);
+      next.adapter.handleChatEvent({
+        state: 'final', runId: 'run-overlap-continue', sessionKey: next.sessionKey,
+        message: { role: 'assistant', content: continued },
+      }, 1);
+      await settle();
+      expect(next.runTurnSpy).toHaveBeenCalledOnce();
+      expect(next.completeSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s）：
 // **有工具轮**（整轮 exec/edit 多跳）同样以半句形态断掉——末跳 102 字符停在
 // 「……+ AI 预审复用现有验收对照。\n\n先加数据表：」，引擎报 isError=false /

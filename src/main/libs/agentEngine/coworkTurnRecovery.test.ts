@@ -13,6 +13,7 @@ import {
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
   midSentenceTruncationFingerprint,
+  hasSameNormalizedEnding,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
@@ -1322,5 +1323,110 @@ describe('midSentenceTruncationFingerprint 复刻刹车指纹', () => {
     // 既有用例的短数字收尾不受归一化影响（4.7 不是 ≥8 位长数字）。
     expect(midSentenceTruncationFingerprint('- 12月达到全年峰值4.7'))
       .not.toBe(midSentenceTruncationFingerprint('- 12月达到全年峰值4.9'));
+  });
+});
+
+describe('hasSameNormalizedEnding 同款收尾（复刻刹车第二判据，2026-12-04 诊断包 795683e4）', () => {
+  /** 现场第 1 轮（qwen3.6-plus）：整篇无句读，末字「了」。 */
+  const run1 = [
+    '**《无痕》**', '', '窗纸微微鼓起', '又落回去', '案上的纸', '自己翻了一页', '', '——', '',
+    '湖面起了一道细纹', '从这边', '到那边', '白鹭没有飞', '', '——', '',
+    '铃声响过后', '铜舌还在晃', '一下', '一下', '', '——', '',
+    '霜地上扫出几道痕', '像有人走过', '却没有脚印', '', '——', '',
+    '烛火斜了', '墙上的影子', '拉长，又慢慢收回', '', '——', '',
+    '芦苇倒向一边', '迟迟没有起身', '水面已经平了',
+  ].join('\n');
+  /** 现场第 2 轮（deepseek-v4.1-flash）：加了标点，换了词「不肯起身」，末尾多一道分隔线「—」。 */
+  const run2 = [
+    '**《无痕》**', '', '窗纸微微鼓起，', '又落回去。', '案上的纸，', '自己翻了一页。', '', '—', '',
+    '湖面起了一道细纹，', '从这边，到那边。', '白鹭没有飞。', '', '—', '',
+    '铃声响过之后，', '铜舌还在晃。', '一下。', '一下。', '', '—', '',
+    '霜地上扫出几道痕，', '像有人走过，', '却没有脚印。', '', '—', '',
+    '烛火斜了，', '墙上的影子拉长，', '又慢慢收回。', '', '—', '',
+    '芦苇倒向一边，', '迟迟不肯起身。', '水面已经平了。', '', '—',
+  ].join('\n');
+  /** 现场第 3 轮（qwen3.6-plus）：与第 2 轮同款，仅末尾少一道分隔线、多了「。」。 */
+  const run3 = run2.replace('\n\n—', '') + '。';
+
+  test('1204 现场：重答一遍、换了词、标点不同 ⇒ 同款收尾（逐字指纹对不上也判相同）', () => {
+    // 先坐实「逐字指纹确实刹不住」—— 否则本用例证明不了新判据的必要性。
+    expect(midSentenceTruncationFingerprint(run1)).not.toBe(midSentenceTruncationFingerprint(run2));
+    expect(midSentenceTruncationFingerprint(run1)).not.toBe(midSentenceTruncationFingerprint(run3));
+    expect(hasSameNormalizedEnding(run1, run2)).toBe(true);
+    expect(hasSameNormalizedEnding(run1, run3)).toBe(true);
+    expect(hasSameNormalizedEnding(run2, run3)).toBe(true);
+    // 对称性：调用点固定以 (上一轮, 本轮) 传参，但判据本身不应依赖顺序。
+    expect(hasSameNormalizedEnding(run2, run1)).toBe(true);
+  });
+
+  test('真截断续写不被误刹：上一轮残片是本轮前缀、本轮末尾是新内容', () => {
+    // 1103 现场：残片之后补全了后半句。
+    expect(hasSameNormalizedEnding('……现在立即产出。写渠道', '……现在立即产出。写渠道清单，先列三类：')).toBe(false);
+    // 1104 现场。
+    expect(hasSameNormalizedEnding('……这些是 LAP 没有', '……这些是 LAP 没有的能力，需要自建。')).toBe(false);
+    // 1118 现场（有工具轮，收在「先加数据表：」）。
+    expect(hasSameNormalizedEnding(
+      '……+ AI 预审复用现有验收对照。\n\n先加数据表：',
+      '……先加数据表：users / roles / audit。',
+    )).toBe(false);
+    // 残片很短、续写补了长说明。
+    expect(hasSameNormalizedEnding(
+      '……这些是 LAP 没有',
+      '……这些是 LAP 没有的能力。补充说明：本系统包含十二个模块，每个模块各有独立的权限模型，下面逐一说明。',
+    )).toBe(false);
+  });
+
+  test('真截断的三种常见续写形态都不误刹（改码时逐个实算过）', () => {
+    // A. 长正文停在半句，续写补全后继续写了大段新内容。
+    expect(hasSameNormalizedEnding(
+      '一、现状分析。当前系统的渠道体系分为三级：总代、一级代理与二级代理。各级的返点比例不同，报备保护的期限也不同。二、问题所在。现有的激励设计存在两个明显缺陷，其一是',
+      '其一是返点按季度结算，周期过长；其二是报备保护没有递减机制。三、改进建议。将返点改为按月结算，报备保护期设为六个月并逐月递减。',
+    )).toBe(false);
+    // B. 列表写到一半断了，续写把列表写完。
+    expect(hasSameNormalizedEnding(
+      '- 第一步：梳理现有渠道\n- 第二步：确定返点比例\n- 第三步：',
+      '- 第三步：设计报备保护规则\n- 第四步：制定升降级标准\n- 第五步：上线试运行',
+    )).toBe(false);
+    // C. 表格写到一半断了，续写补完并收尾。
+    expect(hasSameNormalizedEnding(
+      '| 模块 | 负责人 | 状态 |\n|---|---|---|\n| 登录 | 张三 | 完成 |\n| 审批 | 李四 | 进行',
+      '| 审批 | 李四 | 进行中 |\n| 报表 | 王五 | 未开始 |\n\n以上是当前进度。',
+    )).toBe(false);
+    // D. 上一轮残片刚过门槛，本轮是全新长文、只是结尾碰巧重现了那几个字 —— 也不能刹。
+    expect(hasSameNormalizedEnding(
+      '芦苇倒向一边迟迟不肯起身湖面已经平了',
+      '下面是完全不同主题的另一段说明文字，讲的是订单审批流的改造方案与排期。芦苇倒向一边迟迟不肯起身湖面已经平了',
+    )).toBe(false);
+  });
+
+  test('断点不同、内容不同 ⇒ 不同款（不因「都是中文」而误判相同）', () => {
+    expect(hasSameNormalizedEnding('先加数据表', '先加数据表，再写')).toBe(false);
+    expect(hasSameNormalizedEnding('全年峰值 4.7', '全年峰值 4.9')).toBe(false);
+    expect(hasSameNormalizedEnding(
+      '这是一段讲湖面与白鹭的清冷短诗，末尾停在水面已经平了',
+      '这是一段讲订单状态机与审批流的说明，末尾停在门禁与预审对照',
+    )).toBe(false);
+  });
+
+  test('易变机器片段仍归一化（与逐字指纹同口径），时间戳不同不算不同款', () => {
+    expect(hasSameNormalizedEnding(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144351-1.png',
+    )).toBe(true);
+  });
+
+  test('残片太短不表态（交回逐字指纹），避免几个字的巧合重合', () => {
+    // 两侧都短：字符重合没有区分度。
+    expect(hasSameNormalizedEnding('水面已经平了', '水面已经平了。')).toBe(false);
+    // 一侧短（<20 字）时整体不比 —— 即便另一方很长且包含它。
+    expect(hasSameNormalizedEnding('水面已经平了', '芦苇倒向一边，迟迟不肯起身。水面已经平了。\n\n—')).toBe(false);
+    // 门槛边界：归一化后恰好 19 字 ⇒ 不比；恰好 20 字 ⇒ 比。用程序构造保证字数，
+    // 不手写整句（整句的字数容易数错，第一次写这条用例就是这么红的）。
+    const nineteen = '字'.repeat(19);
+    const twenty = '字'.repeat(20);
+    expect(hasSameNormalizedEnding(nineteen, nineteen + '，')).toBe(false);
+    expect(hasSameNormalizedEnding(twenty, twenty + '，')).toBe(true);
+    // 另一侧更长也不影响「较短一方达到门槛」：窗口取较短一方。
+    expect(hasSameNormalizedEnding(twenty, '前文不一样的几个字' + twenty)).toBe(true);
   });
 });

@@ -1179,6 +1179,85 @@ export function midSentenceTruncationFingerprint(text: string): string {
 }
 
 /**
+ * 复刻刹车的「同款收尾」比对（2026-12-04，测试机诊断包 795683e4「以风为线索…造几句
+ * 清冷、留白很重的诗」，1.2.1，同一首《无痕》刷 3 遍）。
+ *
+ * 上面那把逐字指纹刹不住的一种复刻：重驱后模型**重答了一遍**，内容相同、措辞略有出入。
+ * 现场三轮收尾分别是
+ *   `…芦苇倒向一边\n迟迟没有起身\n水面已经平了`      （qwen3.6-plus，末字「了」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。\n\n—`（deepseek，末字「—」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。`  （qwen3.6-plus，末字「。」）
+ * 第 1、2 轮的差别不只是标点 —— 「没有起身」对「不肯起身」是换了词；逐字指纹末 40 字
+ * 对不上，刹车不触发，于是又跑了第 3 轮。诗歌这类文体不写句读、以裸汉字收尾是常态，
+ * 末字符判据对它 100% 误伤，刹车是唯一能止损的地方，所以刹车本身要能认「换了个词的
+ * 同一段话」。
+ *
+ * 判据 = 两段正文各自归一化后的**字符重合度**（Dice 系数，1 为完全相同）：
+ *   归一化：易变机器片段（同上）→ 去掉全部标点、符号与空白 → 只剩文字与数字。
+ *   重合度：逐字符取较小出现次数之和 ×2 ÷ 两段总长。不看字序、不看标点，所以
+ *   「没有起身／不肯起身」这种个别换词仍能得到 0.97 以上的重合度。
+ *
+ * 为什么不直接改成「归一化后逐字相同」：本案第 1、2 轮归一化后末 30 字为
+ *   `…迟迟没有起身水面已经平了` / `…迟迟不肯起身水面已经平了`
+ * 仍然不同 —— 那样改完测试全绿、现场行为却一点不变（改码前用真实正文实算过）。
+ *
+ * **只比末尾窗口，不比整段**（与逐字指纹同一口径）：真截断重驱是「续写」，上一轮残片
+ * 是本轮的前缀，整段比会把「前半相同 + 后半是新内容」也算成高重合。取两段归一化后
+ * **较短一方的长度**为窗口，各取末尾这么多字来比；复刻重答的两段几乎等长，窗口即全文；
+ * 续写时短的一方是上一轮残片，本轮末尾是新写的内容，重合度低。
+ *
+ * 最短窗口 `…_MIN_OVERLAP_CHARS`：残片太短时字符重合没有区分度（几个字的收尾
+ * 随便两段话都能对上大半），这种情况交回逐字指纹处理，本判据不表态。
+ *
+ * 实算（改码前，用诊断包真实正文与历史真截断现场）：
+ *   本案 1↔2 = 0.977、1↔3 = 0.977、2↔3 = 1.000  ⇒ 刹车
+ *   真截断续写「…写渠道」→「…写渠道清单，先列三类：」= 0.750、「先加数据表：」→
+ *   「先加数据表：users / roles / audit。」= 0.270、残片后补长说明 = 0.308 ⇒ 不刹
+ *   阈值取 0.95：离本案下限 0.977 有余量，离真截断上限 0.75 很远。
+ *
+ * 取窄代价：正文真在一句长句中间断掉、而续写只补了极少几个字时可能被误刹 —— 那种
+ * 情况下用户看到的是一句几乎完整的话，少追一轮与「宁可漏判少追一轮」的既有取舍一致。
+ */
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE = 0.95;
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS = 20;
+
+/** 归一化时去掉的字符：标点、符号、空白。只留文字与数字（含上面替换出的 `§`）。 */
+const MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP = /[\s\p{P}\p{S}]+/gu;
+
+function normalizeForEndingComparison(text: string): string {
+  const volatileNormalized = MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS.reduce(
+    (acc, pattern) => acc.replace(pattern, MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE),
+    text,
+  );
+  return volatileNormalized.replace(MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP, '');
+}
+
+/**
+ * 两段正文是否以「同一段话」收尾（见上面的说明）。入参是两轮各自的可见全文，
+ * 调用点只在「本轮被判半句截断、且上一轮也因半句截断被重驱过」时调用。
+ */
+export function hasSameNormalizedEnding(previousText: string, currentText: string): boolean {
+  const previous = normalizeForEndingComparison(previousText);
+  const current = normalizeForEndingComparison(currentText);
+  const window = Math.min(previous.length, current.length);
+  if (window < MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS) return false;
+  const previousTail = previous.slice(-window);
+  const currentTail = current.slice(-window);
+  const counts = new Map<string, number>();
+  for (const ch of previousTail) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let intersection = 0;
+  for (const ch of currentTail) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      intersection += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  const dice = (2 * intersection) / (previousTail.length + currentTail.length);
+  return dice >= MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE;
+}
+
+/**
  * 「谎称已经落盘」判据（2026-10-29 客户机 23265 现场）。
  *
  * 现场（会话 ed3e0f60，「数据跨境流动规定」调研）：第一轮 15:57:49 起跑，全程只用了
