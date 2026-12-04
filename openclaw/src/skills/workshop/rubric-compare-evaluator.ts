@@ -25,13 +25,24 @@
  * - 门控降级：读不到内容/评分异常**不 block**（让提案通过，避免阻断正常流程）。
  * - 阈值 ±8 是 dim2/3/4 相关簇的安全边际（修 dim3 时 dim2 常跟涨，可能单维
  *   微降 1-2 步）。
+ *
+ * 【2026-12-04 算法定案】同一份前后评分还用来算「本次已优化 N 个维度」里的 N
+ * （见 computeOptimizedDimensions）。两条口径：
+ * - 评分输入先去掉「修订依据」段 —— 它是引擎写给用户看的说明，不是技能内容；
+ * - N = 前后分数有变化的维度个数（升降都算）；一个都没变时 N = 3（进化前注入的维度数）。
  */
 import type {
   PluginHookSkillBundleSnapshot,
   PluginHookSkillProposalEvaluateResult,
 } from "../../plugins/hook-skill.types.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import { scoreSkillMarkdown } from "./rubric-static-scorer.js";
+import { stripRevisionContextSection } from "./frontmatter.js";
+import type { RubricDimension, RubricScoreResult } from "./rubric-static-scorer.js";
+import {
+  extractShortboards,
+  RUBRIC_HINTED_DIMENSION_COUNT,
+  scoreSkillMarkdown,
+} from "./rubric-static-scorer.js";
 
 const log = createSubsystemLogger("skills/workshop");
 
@@ -136,20 +147,26 @@ function computeRubricDelta(
   delta: number;
   candidateTotal: number;
   baselineTotal: number;
-  candidateScore: ReturnType<typeof scoreSkillMarkdown>;
-  baselineScore: ReturnType<typeof scoreSkillMarkdown>;
+  candidateScore: RubricScoreResult;
+  baselineScore: RubricScoreResult;
 } | null {
   // create 型提案没有 baseline（磁盘上还不存在技能）——无对比对象，不评。
   if (!candidateText?.trim() || !baselineText?.trim()) {
     return null;
   }
   try {
+    // 【2026-12-04】candidate 先去掉「修订依据」段再评分（算法口径，见文件头）。
+    // baseline 是磁盘上的 SKILL.md，不带这一段，不用处理。
+    const candidateBody = stripRevisionContextSection(candidateText);
+    if (!candidateBody.trim()) {
+      return null;
+    }
     const baselineScore = scoreSkillMarkdown(baselineText, {
       // dim6 存在性按 baseline 真实目录评——目录上下文不可得时传 null（评分器
       // 返回 null → 记满分参与总分；对两侧一致，Δ 仍公平）。
       skillDir: null,
     });
-    const candidateScore = scoreSkillMarkdown(candidateText, { skillDir: null });
+    const candidateScore = scoreSkillMarkdown(candidateBody, { skillDir: null });
     // 算法口径：candidate 的 dim6 直接复用 baseline 的值。
     const baselineDim6 = baselineScore.dimensions.find((dim) => dim.dimension === "dim6");
     const candidateDim6 = candidateScore.dimensions.find((dim) => dim.dimension === "dim6");
@@ -167,6 +184,89 @@ function computeRubricDelta(
     log.warn(`rubric compare evaluation failed (gate degraded): ${String(error)}`);
     return null;
   }
+}
+
+/** 提案记录上 `optimizedDimensions` 字段的结构（「本次已优化 N 个维度」的数据来源）。 */
+export type SkillProposalOptimizedDimensions = {
+  /** 显示在界面上的数字，由下面两项按规则推出（见 computeOptimizedDimensions）。 */
+  count: number;
+  /** 进化前后分数有变化的维度个数。 */
+  changedCount: number;
+  /** 进化前注入提示词的维度（得分最低的 3 个）。 */
+  hintedDimensions: string[];
+  /** 进化前后分数有变化的维度。 */
+  changedDimensions: string[];
+  /** 进化前各维度分数，键为维度名（dim1…dim9）。 */
+  baselineScores: Record<string, number>;
+  /** 进化后各维度分数。 */
+  candidateScores: Record<string, number>;
+};
+
+/**
+ * 「本次已优化 N 个维度」里的 N（2026-12-04 算法定案）。
+ *
+ * 输入是 computeRubricDelta 的两侧评分结果（candidate 已按 dim6 复用 baseline 的值），
+ * 以及进化前得分最低的 3 个维度。规则：
+ * - N = 前后分数**有变化**的维度个数，分数升高、降低都算；
+ * - 变化的维度不要求在那 3 个之内 —— 模型实际改了哪个维度就按哪个算；
+ * - 一个维度都没变时 N = 3（进化前注入提示词的维度数）。
+ *
+ * ⚠️ dim6（资源整合度）candidate 一侧照抄 baseline，前后永远相同，不会被计入
+ *    （自进化只改 SKILL.md、不动依赖文件，算法定案 N 最大为 7）。
+ * 每一维的前后分数都存下来：之后规则再调整时不用重新评分，改取值方式即可。
+ */
+export function computeOptimizedDimensions(params: {
+  candidateScore: RubricScoreResult;
+  baselineScore: RubricScoreResult;
+  hintedDimensions: readonly string[];
+}): SkillProposalOptimizedDimensions {
+  const baselineScores: Record<string, number> = {};
+  for (const dim of params.baselineScore.dimensions) {
+    baselineScores[dim.dimension] = dim.score;
+  }
+  const candidateScores: Record<string, number> = {};
+  for (const dim of params.candidateScore.dimensions) {
+    candidateScores[dim.dimension] = dim.score;
+  }
+  const changedDimensions = params.candidateScore.dimensions
+    .filter((dim) => baselineScores[dim.dimension] !== undefined && baselineScores[dim.dimension] !== dim.score)
+    .map((dim) => dim.dimension);
+  const changedCount = changedDimensions.length;
+  return {
+    count: changedCount > 0 ? changedCount : RUBRIC_HINTED_DIMENSION_COUNT,
+    changedCount,
+    hintedDimensions: [...params.hintedDimensions],
+    changedDimensions,
+    baselineScores,
+    candidateScores,
+  };
+}
+
+/** 把一份评分结果按 computeRubricDelta 的 dim6 口径整理后，取出维度名数组（供上面两个函数使用）。 */
+export function hintedDimensionsFromScore(score: RubricScoreResult): string[] {
+  return extractShortboards(score).map((entry) => entry.dimension as RubricDimension);
+}
+
+/**
+ * 对「提案正文 + 磁盘上的 SKILL.md」跑一次完整的对比，直接给出 optimizedDimensions。
+ * null = 算不出来（没有 baseline / 评分降级），调用方不写这个字段。
+ *
+ * 两处调用：提案写入时（结果存到记录上）、读取旧提案时（记录上还没有这个字段，
+ * 当场算一份返回，不写回）。两处必须用同一个函数，保证新旧提案的 N 是同一口径。
+ */
+export function computeOptimizedDimensionsForProposal(params: {
+  candidateText: string | null | undefined;
+  baselineText: string | null | undefined;
+}): SkillProposalOptimizedDimensions | null {
+  const comparison = computeRubricDelta(params.candidateText, params.baselineText);
+  if (!comparison) {
+    return null;
+  }
+  return computeOptimizedDimensions({
+    candidateScore: comparison.candidateScore,
+    baselineScore: comparison.baselineScore,
+    hintedDimensions: hintedDimensionsFromScore(comparison.baselineScore),
+  });
 }
 
 /** evaluator 标识（outcome 归因用）。 */

@@ -72,8 +72,9 @@ export async function runSkillHistoryScanReview(params: {
     skill.description ? { name: skill.name, description: skill.description } : { name: skill.name },
   );
   // 1119（评测闭环 §3 前置评分 + §4 软注入）：对可写技能跑 8 维静态评分，
-  // 提取短板（加权缺口 top-2）渲染软提示段。评分纯代码零 LLM；读取失败
-  // 单技能跳过（评分器内部降级全满分，不产生短板）。无短板 → 空串 →
+  // 取每个技能得分最低的 3 个维度渲染软提示段。
+  // 【2026-12-04 算法定案】固定 3 个、不设门槛（此前是「加权缺口 top-2 + 门槛」，已作废）。
+  // 评分纯代码零 LLM；读取失败单技能跳过。没有任何可写技能（或评分全部降级）→ 空串 →
   // prompt 整段省略（行为与改动前一致）。
   const shortboardsSection = buildShortboardsForWritableSkills(writableSkillSummaries);
   const proposalReviewCompletion = params.onComplete

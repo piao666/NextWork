@@ -895,4 +895,116 @@ describe("skills proposal gateway handlers", () => {
       expect(apply.ok).toBe(true);
     }
   });
+
+  /**
+   * 【2026-12-04 算法定案】`skills.proposals.inspect` 里的「本次已优化 N 个维度」。
+   * 新提案写入时就把 optimizedDimensions 存在记录上；这里验的是另一条路径 ——
+   * 记录上**没有**这个字段的提案（这套计算上线前就已经存在的待审批提案），
+   * 页面读取时按需算一份带回去，且不写回记录。
+   */
+  describe("optimizedDimensions on inspect", () => {
+    const LIVE_BODY = `# Stock Analyzer
+
+## Steps
+
+1. 收集数据：输入 ticker，输出 CSV。
+2. 如果 API 失败则重试三次；仍失败降级为静态数据并告知用户。
+3. 生成报告：三段总结格式。
+
+## 不要
+
+- 不要引用未核实的预测（风险：误导决策）。
+`;
+    const CHANGED_BODY = LIVE_BODY.replace(
+      "3. 生成报告：三段总结格式。",
+      "3. 生成报告：三段总结格式。如果报告生成失败则回退为纯文本输出并告知用户。",
+    );
+
+    /** 建一个已安装的技能，再对它提一条更新提案。 */
+    async function seedSkillWithUpdateProposal() {
+      const create = await callHandler("skills.proposals.create", {
+        name: "Stock Analyzer",
+        description: "Use when the user asks for stock analysis",
+        content: LIVE_BODY,
+      });
+      expect(create.ok).toBe(true);
+      const createdId = (create.response as { record: { id: string } }).record.id;
+      const inspected = await callHandler("skills.proposals.inspect", { proposalId: createdId });
+      const apply = await callHandler("skills.proposals.apply", {
+        proposalId: createdId,
+        expectedRevisionHash: (inspected.response as { revisionHash: string }).revisionHash,
+      });
+      expect(apply.ok).toBe(true);
+
+      const update = await callHandler("skills.proposals.update", {
+        skillName: "stock-analyzer",
+        content: CHANGED_BODY,
+      });
+      expect(update.ok).toBe(true);
+      return (update.response as { record: { id: string } }).record.id;
+    }
+
+    /** 把一条提案记录上的 optimizedDimensions 删掉，模拟「写入时还没有这套计算」的旧提案。 */
+    function stripOptimizedDimensions(proposalId: string): void {
+      const database = openOpenClawStateDatabase({ env: testState.env });
+      const row = database.db
+        .prepare("SELECT record_json FROM skill_workshop_proposals WHERE proposal_id = ?")
+        .get(proposalId) as { record_json: string };
+      const record = JSON.parse(row.record_json) as Record<string, unknown>;
+      delete record.optimizedDimensions;
+      database.db
+        .prepare("UPDATE skill_workshop_proposals SET record_json = ? WHERE proposal_id = ?")
+        .run(JSON.stringify(record), proposalId);
+    }
+
+    function readStoredRecord(proposalId: string): Record<string, unknown> {
+      const database = openOpenClawStateDatabase({ env: testState.env });
+      const row = database.db
+        .prepare("SELECT record_json FROM skill_workshop_proposals WHERE proposal_id = ?")
+        .get(proposalId) as { record_json: string };
+      return JSON.parse(row.record_json) as Record<string, unknown>;
+    }
+
+    it("新提案：记录上带着写入时算好的结果，读取时原样返回", async () => {
+      const proposalId = await seedSkillWithUpdateProposal();
+      const inspect = await callHandler("skills.proposals.inspect", { proposalId });
+      expect(inspect.ok).toBe(true);
+      const optimized = (
+        inspect.response as { record: { optimizedDimensions?: { count: number; changedDimensions: string[] } } }
+      ).record.optimizedDimensions;
+      expect(optimized).toMatchObject({ count: 1, changedDimensions: ["dim3"] });
+    });
+
+    it("旧提案（记录上没有这个字段）：读取时按需算出来，且不写回记录", async () => {
+      const proposalId = await seedSkillWithUpdateProposal();
+      stripOptimizedDimensions(proposalId);
+      expect(readStoredRecord(proposalId).optimizedDimensions).toBeUndefined();
+
+      const inspect = await callHandler("skills.proposals.inspect", { proposalId });
+      expect(inspect.ok).toBe(true);
+      const optimized = (
+        inspect.response as { record: { optimizedDimensions?: { count: number; changedDimensions: string[] } } }
+      ).record.optimizedDimensions;
+      expect(optimized).toMatchObject({ count: 1, changedDimensions: ["dim3"] });
+
+      // 只算不写回：页面读取是只读入口，库里的记录保持原样。
+      expect(readStoredRecord(proposalId).optimizedDimensions).toBeUndefined();
+    });
+
+    it("「新建技能」类提案没有旧版本可比：读取时不带这个字段", async () => {
+      const create = await callHandler("skills.proposals.create", {
+        name: "Brand New Skill",
+        description: "A skill that did not exist before",
+        content: "# Brand New Skill\n\nDo the thing.\n",
+      });
+      expect(create.ok).toBe(true);
+      const proposalId = (create.response as { record: { id: string } }).record.id;
+
+      const inspect = await callHandler("skills.proposals.inspect", { proposalId });
+      expect(inspect.ok).toBe(true);
+      expect(
+        (inspect.response as { record: { optimizedDimensions?: unknown } }).record.optimizedDimensions,
+      ).toBeUndefined();
+    });
+  });
 });

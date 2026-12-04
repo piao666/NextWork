@@ -15,27 +15,28 @@
  * - 底部按钮只有「不采纳 / 修改 / 采纳」三个。旧版这里还有一个「评测」按钮
  *   （`skills.proposals.evaluate`），**设计稿没有它的入口**，已按稿移除。
  */
-import React from 'react';
+import React, { useRef, useState } from 'react';
 
 import { SKILL_PROPOSAL_STATUS_LABEL, type SkillProposalInspectResult, type SkillProposalManifestEntry } from '../../../shared/skills/workshop';
+import { AnchoredPopover } from '../common/AnchoredPopover';
 import {
   AuthorLine,
   KindBadge,
   MetaSeparator,
   PROPOSAL_ACTION_BUTTON_CLASS,
-  ProposalStatusIndicator,
   proposalActionBlockedClass,
   type ProposalActionBlockedReason,
+  ProposalStatusIndicator,
 } from './ProposalChrome';
 import {
   canShowRollbackAction,
-  displayProposalDescription,
+  displayProposalChangeNote,
   displayProposalHeading,
   displayProposalSkillName,
   formatEditedAt,
   formatProposalDetailContent,
-  shouldShowSupportFileCount,
 } from './proposalView';
+import { ScanDetailContent } from './ScanDetailContent';
 
 interface ProposalDetailProps {
   entry: SkillProposalManifestEntry;
@@ -111,13 +112,19 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   onRollback,
 }) => {
   const record = detail?.record ?? null;
+  // 【2026-12-04】「质检详情」弹层（通用组件 `AnchoredPopover`）的开 / 关。
+  const [scanDetailOpen, setScanDetailOpen] = useState(false);
+  // 触发元素：元信息行末尾那个「质检详情」标签。
+  const scanDetailAnchorRef = useRef<HTMLButtonElement | null>(null);
+  // 弹层挂载的容器：必须是**不滚动**的一层（滚动容器会把绝对定位的弹层裁掉半截）。
+  // 本组件原来的根节点自己会滚动，所以外面新包了一层专门给它挂（见 return 处的注释）。
+  const scanDetailContainerRef = useRef<HTMLDivElement | null>(null);
   const isPending = entry.status === 'pending';
   // 【2026-11-26 用户点名】「待处理」右下角不显示「回退上一版」——回退只属于已应用态
   // 的事后反悔。判据收敛到 `canShowRollbackAction`（唯一口径），下面 canRollback 与
   // 回退按钮行、以及 `ProposalList` 的 onRollback 透传全走它；`pending` 恒 false。
   const isApplied = canShowRollbackAction(entry);
-  // 【2026-12-01 用户点名】「支持文件如果是0，就不显示」—— 判据收敛到 `shouldShowSupportFileCount`
-  // （唯一口径）。**这条推翻了下方元信息行那段 10-28「0 也显示」的注释**，以本条为准。
+  // 「N 个支持文件」已于 2026-12-03 整块删除（见下方元信息行处的注释），这里不再有相关判据。
   // 写动作要带乐观锁哈希，哈希只从 inspect 拿。拿不到就禁用，别硬发。
   // 2026-10-29：修订 run 执行中一并算作不可写（理由见 props 里 `revisionRunning` 的注释）。
   const canAct = isPending && !busy && !revisionRunning && Boolean(detail?.revisionHash);
@@ -131,7 +138,6 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
       : 'busy';
   // 1118（S4）：回退只在已应用态可点，闸与写动作同款（引擎网关要求哈希必填）。
   const canRollback = isApplied && !busy && !revisionRunning && Boolean(detail?.revisionHash);
-  const supportFileCount = record?.supportFiles?.length ?? 0;
   // 修订依据（2026-10-28）：`goal` / `evidence` 是 record 上的**独立字段**，
   // 引擎的 `renderProposalMarkdown` 早期只渲染 name/description/content/version/date，
   // **这两个字段不进 PROPOSAL.md** ⇒ `detail.content` 里一个字都看不到。
@@ -212,7 +218,12 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
     //   同一次、同一个诉求）：纯 `95.29%` 在窄窗口下跟着一起缩，两侧多出了原来没有的留白。
     //   现写 `min(100%, max(972px, 95.29%))`：内容盒 <1020 恒 972（= 原 `max-w-[972px]`
     //   在窄窗口下的实际行为），>1020 按比例放大；极窄时外层 `min(100%,…)` 兜底成满宽。
-    <div className="workshop-detail workshop-scrollbar mx-auto flex min-h-0 min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 flex-col overflow-y-auto pt-4 pb-6 px-5">
+    // 【2026-12-04】外面多包了一层（下面这个 `relative` 的 div）：「质检详情」弹层要挂在
+    //   **不滚动**的一层上，而本组件原来的根节点自己会滚动（`overflow-y-auto`）——
+    //   弹层放进去会被裁掉半截。新外层只在父级里占位，宽度和伸缩都沿用原来那一组类；
+    //   里面的滚动、内边距等全部不变。
+    <div ref={scanDetailContainerRef} className="relative mx-auto flex min-h-0 min-w-0 w-[min(100%,max(972px,95.29%))] flex-1 flex-col">
+    <div className="workshop-detail workshop-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pt-4 pb-6 px-5">
       {/* 头部一行：左 kind 胶囊、右状态（待处理给等待时长、终态给胶囊）。
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
@@ -252,7 +263,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           **上间距 4px** ⇒ 字号 `text-[14px]`→**`text-[13px]`**（行高 22 不变）、
           `mt-3`(12px)→**`mt-1`(4px)**。**两个值都改了，别只改一个。** */}
       <p className="mt-1 shrink-0 text-[13px] font-normal leading-[22px] tracking-normal text-[#868686]">
-        {displayProposalDescription(entry)}
+        {displayProposalChangeNote(record, entry)}
       </p>
 
       {/* 元信息行：起草者头像 + 起草者 | 编辑于… | V1.0 | N 个支持文件。
@@ -270,12 +281,11 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           · ⚠️ 设计稿里这行还有一项 **`V1.0`（技能当前版本）**，**仍然没渲染**：
             引擎侧没有这个字段（`SkillProposalTarget` / manifest / record 都没版本号），
             编一个不如不显示 —— **这是已知缺口，等他给数据源**。
-          · ⚠️ 支持文件那段（**2026-12-01 用户点名改口径：「支持文件如果是0，就不显示」**）：
-            判据在 `shouldShowSupportFileCount`（record 存在且 ≥1 个才显示）。
-            10-28 那条「0 也显示、只保留 record 条件」的定案**已被本条推翻**，别照旧注释加回去。
-            之所以要改：引擎 record 里 supportFiles 是「**这一版草稿**带几个附带文件」，
-            不是「技能有几个附带文件」—— 同一条提案修订时模型没重传 support_files 就落 0，
-            「1 个 → 0 个」会让用户以为文件丢了（1201 现场：stock-explorer）。 */}
+          ⚠️ 支持文件那段（「N 个支持文件」）**2026-12-03 整块删除**（用户：「把这部分直接
+            去掉，前端也不要显示」）。它推翻了 12-01「0 个不显示、≥1 个显示」那条口径，
+            10-28「0 也显示」更早已作废。原因：自进化从现在起只改 SKILL.md、不动依赖文件
+            （回退只还原 SKILL.md，依赖文件回不去），这个数字对用户已经没有意义。
+            **别照旧注释把这段加回来。** */}
       <div className="workshop-detail-meta mt-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] leading-[18px] text-[#868686]">
         <AuthorLine />
         <MetaSeparator />
@@ -286,34 +296,50 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
         {proposedVersionLabel && (
           <>
             <MetaSeparator />
-            {/* 版本号（2026-10-28 用户）：位置照截图，「编辑于…」与「N 个支持文件」之间。
+            {/* 版本号（2026-10-28 用户）：位置照截图，「编辑于…」之后（后面的「N 个支持文件」已删）。
                 文字样式跟随父级（12px / 18px / T4 `#868686`），不单独再写一套字阶。
                 数据源是 `record.proposedVersion` ⇒ 只在 inspect 回来之后出现，
-                没拿到 record 时整项不渲染（跟下面支持文件同一个条件，别先闪一个假版本）。 */}
+                没拿到 record 时整项不渲染，别先闪一个假版本。 */}
             <span className="flex items-center gap-1">{proposedVersionLabel}</span>
           </>
         )}
-        {shouldShowSupportFileCount(record) && (
-          <>
-            <MetaSeparator />
-            {/* 文件夹图标 2026-10-23 换成项目自己的图标字体（用户点名 `icon-Nw_icon_wenjianjia1`）
-                —— 原来是 heroicons 的 `FolderIcon`（`h-3.5 w-3.5`）。
-                ⚠️ **大小写别抄错**：这个是 `Nw`，搜索框那颗是 `NW`（`icon-NW_icon_sousuo`），
-                图标字体类名区分大小写，抄错就是一格空白。
-                尺寸仍按 `h-3.5` 那一档 = 14px ⇒ 图标字体是文本，走 `text-[14px] leading-none`
-                （跟搜索框那处同一手法）。
-                ⚠️ **外面的 `span` 必须留着**：图标与「N 个支持文件」是同一个小分组，
-                  间距靠这个 `span` 自己的 `gap-1`（4px）；拆开直接挂在元信息行上的话，
-                  两者会变成父级 flex 的两个子项、被 `gap-x-3` 拉开成 12px。 */}
-            <span className="flex items-center gap-1">
-              <i
-                className="iconfont icon-Nw_icon_wenjianjia1 h-[14px] w-[14px] shrink-0 !text-[14px] leading-none"
-                aria-hidden="true"
-              />
-              {supportFileCount} 个支持文件
+        {/* 【2026-12-04 用户给定】这一行末尾加一个「质检详情」标签：前面先复用一条竖线。
+            规格：宽 74 / 高 22 / 圆角 22 / 内边距 6px 8px / 文字与图片间距 4px /
+            底色 linear-gradient(250deg, #294afb29 15%, #902eff29 100%)。
+            ⚠️ 高度写 22px（`h-[22px]`），**不靠内边距撑**：6px + 文字行高 18px + 6px = 30px，
+              比给定的高度高。所以纵向内边距交给 `items-center` 居中，只保留左右 8px。
+            ⚠️ 宽度不写死：`px-2`（8px×2）+ 文字 + `gap-1`（4px）+ 图片自然撑开；
+              写死的话文字长度一变就会被裁。
+            【2026-12-04】整块是**按钮**：点击打开 / 收起「8维质量体检详情」弹层（通用组件
+              `AnchoredPopover`，见本组件 return 末尾）。打开时右侧箭头图旋转 90°（向右 → 向上），
+              带过渡 —— 用户：「点击的时候，右侧的图片，会旋转，展开收起一样的效果」。 */}
+        <>
+          <MetaSeparator />
+          <button
+            ref={scanDetailAnchorRef}
+            type="button"
+            onClick={() => setScanDetailOpen((open) => !open)}
+            aria-expanded={scanDetailOpen}
+            className="flex h-[22px] shrink-0 items-center gap-1 rounded-full bg-[linear-gradient(250deg,#294afb29_15%,#902eff29_100%)] px-2"
+          >
+            {/* 【2026-12-04 用户给定】文字 = 渐变字：12px / 500 / 蓝紫渐变（256deg，#294afb → #902eff）。
+                做法是把渐变画在文字元素自己的背景上，再裁成字的形状（`bg-clip-text` + 文字透明）。
+                ⚠️ 渐变必须挂在**文字单独的一层**上：外层标签已有浅色底，两者不能叠在同一个元素上。
+                ⚠️ 行高不用设计标注的 10px（比 12px 的字还小，会把字压扁 / 裁掉）——
+                  改用正常行高，由标签的 `items-center` 负责上下居中。 */}
+            <span className="bg-[linear-gradient(256deg,#294afb_15%,#902eff_100%)] bg-clip-text text-[12px] font-medium leading-normal tracking-normal text-transparent [-webkit-text-fill-color:transparent]">
+              质检详情
             </span>
-          </>
-        )}
+            {/* 箭头图：宽度 = 原图一半（10 → 5px），高度按图片比例自适应。
+                打开时逆时针转 90°（向右 → 向上），过渡时长与弹层开关一致。 */}
+            <img
+              src={`${import.meta.env.BASE_URL}skill/arrow.webp`}
+              className={`w-[5px] shrink-0 transition-transform duration-[220ms] ease-out ${scanDetailOpen ? '-rotate-90' : ''}`}
+              alt=""
+              aria-hidden="true"
+            />
+          </button>
+        </>
       </div>
       {/* 正文块：浅灰圆角、**吃满剩余高度**（`flex-1`），内容自己滚。
           底部那道渐隐是**遮罩**不是装饰：滚动到底时最后一行会被冲淡，暗示「下面还有」。
@@ -511,6 +537,22 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           )}
         </div>
       )}
+    </div>
+
+    {/* 「质检详情」弹层（2026-12-04）：复用通用组件 `AnchoredPopover`。
+        挂在上面那个**不滚动**的外层里（是滚动区的兄弟，不在它里面），以「质检详情」标签为锚点。
+        `placement="bottom"`：**朝下**展开 —— 标签在详情区域的顶部，朝上弹会超出可见范围。
+        点弹层外面会关闭（组件默认行为）。内容与「待处理」大卡上那个弹层是同一份。 */}
+    <AnchoredPopover
+      open={scanDetailOpen}
+      onClose={() => setScanDetailOpen(false)}
+      anchorRef={scanDetailAnchorRef}
+      containerRef={scanDetailContainerRef}
+      placement="bottom"
+      title="8维质量体检详情"
+    >
+      <ScanDetailContent />
+    </AnchoredPopover>
     </div>
   );
 };

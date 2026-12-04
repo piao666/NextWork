@@ -12,6 +12,7 @@ import { createSkillProposalEvent, dispatchSkillProposalChanged } from "./plugin
 import { prepareSkillProposalDraft, nextProposalVersion, resolveUpdateProposalDescription } from "./proposal-draft.js";
 import { createSkillProposalGenerationDraftFile } from "./proposal-generation.js";
 import { hashSkillProposalRevision } from "./revision-hash.js";
+import { computeOptimizedDimensionsForProposal } from "./rubric-compare-evaluator.js";
 import {
   createSkillProposalId,
   hashSkillProposalContent,
@@ -301,6 +302,15 @@ export async function proposeUpdateSkill(
     agentId: input.origin?.agentId ?? input.agentId,
   });
   const originRunProvenance = mergeProposalOriginRunProvenance(undefined, origin);
+  // 【2026-12-04 算法定案】「本次已优化 N 个维度」：对「提案正文」与「磁盘上当前的 SKILL.md」
+  // （即上面的 currentContent）各跑一次 8 维评分，算出前后分数有变化的维度个数。
+  // 算不出来时（评分降级）返回 null ⇒ 记录上不带这个字段，界面那条扫描结果条不显示。
+  // ⚠️ 写入前 store.ts 还会再评一次做门控（总分掉 8 分以上拒绝写入），两处用的是同一个
+  //    对比函数，口径一致。
+  const optimizedDimensions = computeOptimizedDimensionsForProposal({
+    candidateText: proposalContent,
+    baselineText: currentContent,
+  });
   const record: SkillProposalRecord = {
     schema: SKILL_WORKSHOP_SCHEMA,
     id,
@@ -331,6 +341,7 @@ export async function proposeUpdateSkill(
       : {}),
     ...(goal ? { goal } : {}),
     ...(evidence ? { evidence } : {}),
+    ...(optimizedDimensions ? { optimizedDimensions } : {}),
   };
   const event = await writeSkillProposal({
     record,

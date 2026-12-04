@@ -17,6 +17,7 @@ import { createSkillProposalEvent, dispatchSkillProposalChanged } from "./plugin
 import { nextProposalVersion, prepareSkillProposalDraft } from "./proposal-draft.js";
 import { createSkillProposalGenerationDraftFile } from "./proposal-generation.js";
 import { hashSkillProposalRevision } from "./revision-hash.js";
+import { computeOptimizedDimensionsForProposal } from "./rubric-compare-evaluator.js";
 import {
   assertExpectedRevisionHash,
   evaluateSkillProposal,
@@ -98,6 +99,9 @@ export async function reviseSkillProposal(
     assertInsideWorkspace(input.workspaceDir, record.target.skillFile, "skill file");
     assertInsideWorkspace(input.workspaceDir, record.target.skillDir, "skill directory");
 
+    // 【2026-12-04】磁盘上当前的 SKILL.md。更新类提案后面算「本次已优化 N 个维度」时要拿它
+    // 当进化前的那一侧（见下方 optimizedDimensions）。create 型没有 baseline，保持 null。
+    let liveSkillContent: string | null = null;
     if (record.kind === "create") {
       const currentContent = await readWorkspaceSkillFile(record.target.skillFile);
       if (currentContent !== null) {
@@ -113,6 +117,7 @@ export async function reviseSkillProposal(
       if (currentContent === null) {
         throw new Error(`Target skill is missing: ${record.target.skillFile}`);
       }
+      liveSkillContent = currentContent;
       if (
         record.target.currentContentHash &&
         hashSkillProposalContent(currentContent) !== record.target.currentContentHash
@@ -191,6 +196,19 @@ export async function reviseSkillProposal(
       revised.evidence = evidence;
     } else {
       delete revised.evidence;
+    }
+    // 【2026-12-04 算法定案】「本次已优化 N 个维度」按**修订后的版本**重新计算（用户拍板：
+    // 和磁盘上的技能比）。`revised` 是从旧记录展开来的，上面可能带着上一版的
+    // optimizedDimensions ⇒ 这里必须明确覆盖或删除，否则新版算不出来时记录上会留着
+    // 上一版的数字，界面显示的就是错的。
+    const optimizedDimensions = computeOptimizedDimensionsForProposal({
+      candidateText: proposalContent,
+      baselineText: liveSkillContent,
+    });
+    if (optimizedDimensions) {
+      revised.optimizedDimensions = optimizedDimensions;
+    } else {
+      delete revised.optimizedDimensions;
     }
     const event = await replaceSkillProposalDraft({
       expected: record,

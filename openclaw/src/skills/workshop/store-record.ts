@@ -127,6 +127,21 @@ const skillProposalSupportFilesSchema = z
       seen.add(normalized);
     }
   });
+/**
+ * 【2026-12-04 算法定案】「本次已优化 N 个维度」的数据来源（record.optimizedDimensions）。
+ * 记录规则是 looseObject：**认识的字段要在这里声明才会被解析出来**，不声明的话
+ * 写进去能存住、读出来却被丢掉 ⇒ 界面永远拿不到数字。结构见 types.ts 的
+ * SkillProposalOptimizedDimensions。维度分数是 1~10 的整数，用宽松的上界做防御性校验。
+ */
+const skillProposalDimensionScoresSchema = z.record(z.string(), z.number().int().min(0).max(10));
+const skillProposalOptimizedDimensionsSchema = z.looseObject({
+  count: z.number().int().min(0).max(16),
+  changedCount: z.number().int().min(0).max(16),
+  hintedDimensions: z.array(z.string()).max(16),
+  changedDimensions: z.array(z.string()).max(16),
+  baselineScores: skillProposalDimensionScoresSchema,
+  candidateScores: skillProposalDimensionScoresSchema,
+});
 const skillProposalRecordSchema = z
   .looseObject({
     schema: z.literal(SKILL_WORKSHOP_SCHEMA),
@@ -145,6 +160,7 @@ const skillProposalRecordSchema = z
     originRunMutationCounts: z.unknown().optional(),
     supportFiles: skillProposalSupportFilesSchema.optional(),
     evaluation: skillProposalEvaluationSchema.optional(),
+    optimizedDimensions: skillProposalOptimizedDimensionsSchema.optional(),
     target: z.looseObject({
       skillName: z.string(),
       skillKey: z.string(),

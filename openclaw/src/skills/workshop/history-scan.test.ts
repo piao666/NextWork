@@ -131,6 +131,13 @@ describe("Skill Workshop history scan", () => {
     expect(prompt).not.toContain("+14155550123");
     expect(prompt).not.toContain("credential-like-private-instance");
     expect(prompt).toContain("NOTHING_TO_LEARN");
+    // 2026-12-03 技能进化描述文案优化：审阅官必须写 `goal` / `evidence`，且写成「这次改了什么」。
+    expect(prompt).toContain("## Writing the improvement note");
+    expect(prompt).toContain("Fill both on every update/revise call");
+    expect(prompt).toContain("write goal and evidence in Chinese");
+    expect(prompt).toContain("no line breaks");
+    // 2026-12-03：自进化只改 SKILL.md，不带依赖文件（回退只还原 SKILL.md）。
+    expect(prompt).toContain("Never pass support_files in this review mode");
 
     const checkpointedPrompt = buildSkillHistoryScanPrompt({
       requireCompletion: true,

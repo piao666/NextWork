@@ -51,6 +51,54 @@ export const SkillWorkshopIpcChannel = {
 } as const;
 
 /**
+ * 【2026-12-04】扫描完成事件的载荷：本次扫描的增量（方案 A）。
+ *
+ * 背景：此前事件不带扫描结果，客户端收到后无从分辨「审了 20 个会话出了 3 条提案」和
+ * 「没有候选、什么都没做」，只能每次都刷新提案列表。测试机上 13 个工作区各有一个扫描
+ * 任务、1 分钟周期，平均每 4~5 秒「完成」一次，列表接口一天被打了 466 次（90 分位 15 秒），
+ * 待处理列表一直在转圈。
+ *
+ * 三个数由引擎在完成事件里给出（见引擎 `CronEvent.skillHistoryScan`）：
+ * - `reviewedSessions`：本次审阅的会话数（所有工作区之和）；
+ * - `ideasFound`：本次产出的提案数（所有工作区之和）；
+ * - `scannedWorkspaces`：本次真正执行了扫描的工作区数。
+ *
+ * **字段缺失 = 未知**：引擎版本较旧、执行失败、或事件不带结果时，这三个数不存在。
+ * 这种情况必须按「需要刷新」处理，宁可多刷一次也不能漏掉真实的变化。
+ */
+export type SkillHistoryScanFinishedPayload = {
+  agentId?: string;
+  reviewedSessions?: number;
+  ideasFound?: number;
+  scannedWorkspaces?: number;
+};
+
+/**
+ * 这次扫描完成要不要刷新提案列表与「已审阅」统计。
+ *
+ * 只有当引擎明确报告「这次什么都没做」（三个数都是 0）时才返回 false —— 空转扫描
+ * 不消耗模型额度、不产生提案，列表和统计都不会变，刷新只是白白给引擎加一次请求。
+ * 任一数字缺失或非数字 ⇒ 未知 ⇒ 刷新。
+ */
+export function shouldRefreshAfterHistoryScan(
+  payload: SkillHistoryScanFinishedPayload | null | undefined,
+): boolean {
+  if (!payload) return true;
+  const { reviewedSessions, ideasFound, scannedWorkspaces } = payload;
+  if (
+    typeof reviewedSessions !== 'number'
+    || typeof ideasFound !== 'number'
+    || typeof scannedWorkspaces !== 'number'
+  ) {
+    return true;
+  }
+  if (!Number.isFinite(reviewedSessions) || !Number.isFinite(ideasFound) || !Number.isFinite(scannedWorkspaces)) {
+    return true;
+  }
+  return reviewedSessions > 0 || ideasFound > 0 || scannedWorkspaces > 0;
+}
+
+/**
  * 提案状态。五处定义等价（引擎类型 / SQLite CHECK / 落盘 zod / 协议 typebox / 前端 union），
  * 我们跟随协议层。
  */
@@ -134,9 +182,24 @@ export interface SkillProposalEvaluation {
   outcomes: SkillProposalEvaluationOutcome[];
 }
 
+/** 「本次已优化 N 个维度」的数据来源，挂在提案记录的 `optimizedDimensions` 上。 */
+export interface SkillProposalOptimizedDimensions {
+  /** 显示在界面上的数字：有变化的维度个数；一个都没变时为 3。 */
+  count: number;
+  /** 进化前后分数有变化的维度个数（分数升高、降低都算）。 */
+  changedCount: number;
+  /** 进化前注入提示词的 3 个维度（得分最低的 3 个），如 ['dim3', 'dim4', 'dim9']。 */
+  hintedDimensions: string[];
+  /** 进化前后分数有变化的维度，如 ['dim3']。 */
+  changedDimensions: string[];
+  /** 进化前各维度分数，键为维度名（dim1…dim9）。 */
+  baselineScores: Record<string, number>;
+  /** 进化后各维度分数。 */
+  candidateScores: Record<string, number>;
+}
+
 /** 提案完整记录，apply / reject / evaluate 的返回主体。 */
-export interface SkillProposalRecord {
-  id: string;
+export interface SkillProposalRecord {  id: string;
   kind: SkillProposalKind;
   status: SkillProposalStatus;
   title: string;
@@ -158,6 +221,15 @@ export interface SkillProposalRecord {
   evaluation?: SkillProposalEvaluation;
   goal?: string;
   evidence?: string;
+  /**
+   * 【2026-12-04 算法定案】「本次已优化 N 个维度」的数据来源。
+   * 引擎在提案写入时对「提案正文」和「磁盘上的 SKILL.md」各评一次 8 维分，
+   * 取前后分数有变化的维度个数作为 `count`（一个都没变则为 3）。
+   * 算不出来时没有这个字段：「新建技能」类提案（没有旧版本可比）、评分出错。
+   * 上线前就已存在的旧提案，由引擎在读取时按需计算并带上（不写回记录）。
+   * 与引擎侧 `SkillProposalOptimizedDimensions`（rubric-compare-evaluator.ts）同结构。
+   */
+  optimizedDimensions?: SkillProposalOptimizedDimensions;
   appliedAt?: string;
   rejectedAt?: string;
   quarantinedAt?: string;

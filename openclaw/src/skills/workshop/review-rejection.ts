@@ -51,6 +51,8 @@ const RECOVERABLE_REJECTION_PREFIXES = [
   "Patch oldString not found in the live skill body.",
   "Patch oldString matches more than once in the live skill body.",
   "Patch newString must not be empty when appending.",
+  // skill-workshop-tool.ts：自进化写提案时没带 `goal`（2026-12-03，补上即可）。
+  "skill proposal is missing the change description:",
 ];
 
 /** 判定用：`instanceof` 对跨副本 / 转译产物不可靠，故同时认 name。 */

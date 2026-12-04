@@ -86,6 +86,7 @@ import {
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
 import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
+import { computeOptimizedDimensionsForProposal } from "../../skills/workshop/rubric-compare-evaluator.js";
 import type {
   SkillProposalReadResult,
   SkillProposalRecord,
@@ -505,9 +506,36 @@ export const skillsHandlers: GatewayRequestHandlers = {
             `skills.proposals.inspect: rollback chain summary failed for ${parsedParams.proposalId}: ${String(error)}`,
           );
         }
+        // 【2026-12-04 算法定案】「本次已优化 N 个维度」—— 记录上还没有这个字段的提案，
+        // 在这里按需算一份带回去。针对的是**这套计算上线之前就已经存在的待审批提案**
+        // （用户拍板：这些也要有数字）。新写入的提案在写入时就算好存在记录上了，不会走到这里。
+        // ⚠️ 只算不写回：本入口是页面的纯显示读取（上面的 `"page"`），设计上不抢锁、不改记录。
+        // ⚠️ 进化前那一侧取的是**磁盘上现在**的 SKILL.md。如果技能在提案生成之后被改过，
+        //    算出的数字和提案刚生成时不完全一样 —— 已知并接受。
+        // ⚠️ 读文件 / 评分失败都不拖垮详情：不带这个字段，界面那条扫描结果条不显示
+        //    （与上面回退链摘要同一处理方式）。computeOptimizedDimensionsForProposal 是
+        //    同步纯计算，内部已自带 try/catch 降级；这里兜的是读磁盘文件那一步。
+        let optimizedDimensions = proposal.record.optimizedDimensions;
+        if (!optimizedDimensions && proposal.record.status === "pending") {
+          try {
+            const liveSkillContent = await readWorkspaceSkillFile(proposal.record.target.skillFile);
+            optimizedDimensions =
+              computeOptimizedDimensionsForProposal({
+                candidateText: proposal.content,
+                baselineText: liveSkillContent,
+              }) ?? undefined;
+          } catch (error) {
+            log.warn(
+              `skills.proposals.inspect: optimized dimensions failed for ${parsedParams.proposalId}: ${String(error)}`,
+            );
+          }
+        }
         return projectGatewaySkillProposalReadResult({
           ...proposal,
           ...(rollbackChain ? { rollbackChain } : {}),
+          ...(optimizedDimensions
+            ? { record: { ...proposal.record, optimizedDimensions } }
+            : {}),
         });
       },
     });

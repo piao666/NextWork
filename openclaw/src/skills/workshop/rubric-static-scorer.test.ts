@@ -2,15 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
   extractShortboards,
   renderShortboardsSection,
+  RUBRIC_DIMENSION_WEIGHTS,
+  RUBRIC_HINTED_DIMENSION_COUNT,
   RUBRIC_MAX_TOTAL,
   scoreSkillMarkdown,
+  type RubricDimension,
   type RubricShortboard,
 } from "./rubric-static-scorer.js";
 
 /**
  * 1119 评测闭环：8 维静态评分器（算法《自进化对接方案》（原《skill评测闭环方案》附录 A/B）移植）。
- * 用例锚定文档口径：满分 77、扣分制保底 1、短板取加权缺口 ≥3.0 且分 ≤6 的 top-2、
- * 软提示段措辞约束（§4.3 三句铁律）。
+ * 用例锚定文档口径：满分 77、扣分制保底 1、软提示段措辞约束（§4.3 三句铁律）。
+ * 【2026-12-04 算法定案】注入提示词的维度改为「固定取得分最低的 3 个、不设门槛」
+ * （原口径「加权缺口 ≥3.0 且分 ≤6 的 top-2」已作废）。
  */
 
 const WELL_FORMED = `---
@@ -80,26 +84,51 @@ describe("scoreSkillMarkdown", () => {
 });
 
 describe("extractShortboards", () => {
-  it("只收加权缺口 ≥3.0 且分数 ≤6 的维度，top-2 降序", () => {
+  // 【2026-12-04 算法定案】固定取得分最低的 3 个维度，不设门槛。
+  // 此前是「只收得分 ≤6 且加权缺口 ≥3.0 的维度，最多 2 个」，那套规则已作废。
+  it("固定选出 3 个，按得分从低到高（不设门槛）", () => {
     const result = scoreSkillMarkdown(GARBAGE);
     const shortboards = extractShortboards(result);
-    expect(shortboards.length).toBeLessThanOrEqual(2);
-    for (const entry of shortboards) {
-      expect(entry.weightedGap).toBeGreaterThanOrEqual(3.0);
-    }
-    // 降序。
+    expect(shortboards).toHaveLength(RUBRIC_HINTED_DIMENSION_COUNT);
+    expect(shortboards).toHaveLength(3);
+    // 得分从低到高 ⇒ 加权缺口从高到低。
     for (let i = 1; i < shortboards.length; i += 1) {
       expect(shortboards[i]!.weightedGap).toBeLessThanOrEqual(shortboards[i - 1]!.weightedGap);
     }
+    // 选出的确实是得分最低的 3 个：不在结果里的维度，得分都不低于选出的最后一个。
+    const selected = new Set(shortboards.map((entry) => entry.dimension));
+    const lowestSelected = Math.min(
+      ...result.dimensions.filter((dim) => selected.has(dim.dimension)).map((dim) => dim.score),
+    );
+    for (const dim of result.dimensions) {
+      if (!selected.has(dim.dimension)) {
+        expect(dim.score).toBeGreaterThanOrEqual(lowestSelected);
+      }
+    }
   });
 
-  it("规范内容无短板", () => {
+  it("各维度都及格的规范内容，同样选出 3 个（不再要求有短板）", () => {
     const result = scoreSkillMarkdown(WELL_FORMED);
     const shortboards = extractShortboards(result);
-    // WELL_FORMED 各维都在及格线上（≥7 或低权重），允许零短板。
-    for (const entry of shortboards) {
-      expect(entry.score ?? 0).toBeLessThanOrEqual(6);
-    }
+    expect(shortboards).toHaveLength(3);
+  });
+
+  it("得分相同时顺序稳定：同一份内容两次选出的维度完全一致", () => {
+    const first = extractShortboards(scoreSkillMarkdown(WELL_FORMED)).map((entry) => entry.dimension);
+    const second = extractShortboards(scoreSkillMarkdown(WELL_FORMED)).map((entry) => entry.dimension);
+    expect(second).toEqual(first);
+  });
+
+  it("评分降级（全维度满分）时返回空数组，不把假结果写进提示词", () => {
+    const degraded = {
+      dimensions: (Object.keys(RUBRIC_DIMENSION_WEIGHTS) as RubricDimension[]).map((dimension) => ({
+        dimension,
+        score: 10,
+        weight: RUBRIC_DIMENSION_WEIGHTS[dimension],
+      })),
+      total: RUBRIC_MAX_TOTAL,
+    };
+    expect(extractShortboards(degraded)).toEqual([]);
   });
 });
 
