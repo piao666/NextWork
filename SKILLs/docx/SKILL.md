@@ -570,7 +570,10 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
 
 ## Dependencies
 
-`docx` (npm, preinstalled — install only if `require('docx')` fails) · `pandoc` · LibreOffice (`soffice`) · `pdftoppm` (Poppler)
+`docx` (npm, preinstalled — install only if `require('docx')` fails) · ~~`pandoc`~~ · ~~LibreOffice (`soffice`)~~ · ~~`pdftoppm` (Poppler)~~
+
+> **上游依赖表原样保留，但后三项本客户端全都没有、也装不上**（见下方「本客户端环境约束」）。
+> 实际怎么走替代路径以那节为准。
 
 ## 本客户端环境约束（nextclaw 注入）
 
@@ -622,9 +625,12 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
   仍建议设 `SKILLS_ROOT`（脚本优先按它定位 office-base；未设时按相对路径回退）。
 - **`accept_changes.py` 不可用**：依赖 `office.soffice`（LibreOffice），本机没有。
   要「接受全部修订」的干净版，请用户在 Word/WPS 里点「接受所有修订」，不要探测 soffice。
-- 两份运行时能力不同：随包 `resources/python-win` 有 `python-pptx`/`Pillow`；用户级
-  `%APPDATA%/<产品>/runtimes/python-win`（客户端默认）有 `lxml`/`python-docx`/`openpyxl`/`pandas`。
-  判断可用性以**实际调用的解释器**为准。
+- 两份运行时能力不同，**且会随环境变化** —— 不要照抄任何清单。
+  跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，
+  读 `python_modules[<解释器>][<模块>].available` 与 `recommended_python_for`。
+  <!-- nextclaw-mod: 2026-12-04 原句写「用户级有 lxml/python-docx/openpyxl/pandas」，
+       实测 2026-12-04 该份用户级运行时：openpyxl 与 pandas **都没有**，但有 PIL。
+       这类绝对化清单必然会过期，改指 preflight。 -->
 
 ### 替代路径
 

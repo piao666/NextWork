@@ -7,6 +7,26 @@ license: Complete terms in LICENSE.txt
 
 # PDF Processing Guide
 
+## 交付底线（任何通道、任何生成方式都不得跌破）
+
+<!-- nextclaw-mod: 2026-12-04 补齐底线节。此前 docx / xlsx / pptx 各有交付底线，
+     唯独 pdf 没有 —— 但 PDF 同样是「发出去的正式文件」，一样会有 8pt 正文、
+     0 边距、印不出来的问题。口径与 office-routing §3.1b 同源，本节自包含。 -->
+
+**本节自包含，不依赖先读 office-routing。** 生成或编辑 PDF 产出时一律适用：
+
+- **正文字号 ≥ 9pt**（低于即不可读，屏幕与打印都看不清）；
+- **页边距四边 ≥ 5mm**（低于则多数打印机物理不可打印，正文贴边被裁）；
+- **文件可打开**（PDF 头尾完整、页数非 0）。
+
+**用户显式要求跌破底线时（如「8pt」「0 边距」）：不得静默照做。**
+必须①告知风险 ②给替代方案（9pt / 5mm 最小可用值）③可询问确认；
+用户坚持时在交付说明写明风险，不得照做后只说「已按要求」。
+**「用户要求优先」只适用于风格维度，不适用于底线维度。**
+
+> **pdf-lib 绘图时的具体落点**：字号在 `drawText({ size })`，边距由
+> `x` / `y` 与页面尺寸算（A4 = 595×842 pt，5mm ≈ 14.2pt）。见下文「pdf-lib 排版纪律」。
+
 ## Overview
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
@@ -316,7 +336,28 @@ with open("encrypted.pdf", "wb") as output:
 
 ## 本客户端环境约束（nextclaw 注入）
 
-> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `pypdf` / `pdfplumber` / `reportlab` / `pdftotext` / `qpdf` 都可用；本客户端**一个都没有**，且在客户机上装不上（常离线，`pip install` / `apt-get` 均不可用）。下面写清死路与替代路径。
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。**
+>
+> 上游正文假定 `pypdf` / `pdfplumber` / `reportlab` / `pdftotext` / `qpdf` 都可用。
+> **本客户端的实际情况与那个假设有出入，但并不是「一个都没有」** ——
+> 具体哪个可用**不要看本文，跑预检**：
+>
+> ```bash
+> "$PY" "$SKILLS_ROOT/office-base/scripts/preflight.py" --json
+> ```
+>
+> 读 `python_modules[<解释器>][<模块>].available` 与 `recommended_python_for`。
+> **任一解释器带该模块即可用**，用 `recommended_python_for` 给的路径调用。
+>
+> <!-- nextclaw-mod: 2026-12-04 修正本节的重大错误。原文写「上游正文假定 pypdf/pdfplumber/
+>      reportlab/pdftotext/qpdf 都可用；本客户端**一个都没有**」——这与实测直接矛盾：
+>      2026-12-04 实测 pypdf 6.21.4/7.0.1 两份运行时都有、pdfplumber 0.11.x 两份都有、
+>      reportlab 5.1.0 随包有。更糟的是同一节下方「不可用的路径」里自己写着「pypdf 可用，
+>      实测读取中文合同 PDF 成功」——**同一节内自相矛盾**，读者会按开头那句放弃全部 PDF 能力。
+>      这是本次通读发现的最严重一处。 -->
+>
+> **已知的固有限制**（不随环境变）：`pdftotext` / `qpdf` / `pdftk` / `pdfimages` 等 CLI 全缺；
+> `soffice` / `pdftoppm` 全缺；`pdf-lib` 未装且装不上。
 
 ### 硬规则：绝不退出 Office COM
 
@@ -328,18 +369,28 @@ with open("encrypted.pdf", "wb") as output:
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
-### 本机实测可用 / 不可用（2026-11-26）
+### 可用与不可用：以预检为准
 
-可用（`node` 可直接 `require`）：本技能**没有任何 PDF 专用的 Node 库可用**。
+<!-- nextclaw-mod: 2026-12-04 删除原「本机实测可用/不可用（2026-11-26）」表。
+     该表把 pypdf / pdfplumber / reportlab 全列为「全部 Python 三方库缺席」，
+     与实测直接矛盾（pypdf 两份都有、pdfplumber 两份都有、reportlab 随包有）。
+     改为只写「不随环境变的固有限制」，其余交给 preflight。 -->
 
-不可用，且**装不上** —— 不要浪费时间探测：
+**固有限制（不随环境变，可以写死）**：
 
-- **`pdf-lib`**、**`@pdf-lib/fontkit`** — 未安装，也不在 `package.json` 依赖里，本机无法 `npm install`。**下文「生成 PDF 用 pdf-lib」的写法本机执行不了**，仅作为换到有该包环境时的参考。
-- **`pypdf`**、**`pdfplumber`**、**`reportlab`**、**`pytesseract`**、**`pdf2image`** — 全部 Python 三方库缺席。
-- **`pdftotext`**、**`qpdf`**、**`pdftk`**、**`pdfimages`** — CLI 全缺。
-- **LibreOffice / `soffice`**、**Poppler / `pdftoppm`** — 全缺。
+| 项 | 状态 | 影响 |
+|---|---|---|
+| `pdf-lib` / `@pdf-lib/fontkit` | 未装，装不上 | 下文 pdf-lib 写法本机执行不了，仅作换环境参考 |
+| `pytesseract` / `pdf2image` | 未装 | OCR、PDF→图片不可用 |
+| `pdftotext` / `qpdf` / `pdftk` / `pdfimages` | CLI 全缺 | 合并拆分走 `pypdf` |
+| `LibreOffice` / `pdftoppm` | 全缺 | 无 PDF→图片渲染自检能力 |
 
-**结论：本机没有能生成或解析 PDF 的现成库路径。** 需要 PDF 时优先绕开：由 `docx` / `xlsx` / `pptx` 技能产出源文件，用 Edge headless 打印成 PDF —— `msedge` 不在 PATH 里，必须用绝对路径：
+**Python 侧（pypdf / pdfplumber / reportlab）哪个能用，跑预检看 `available`，本文不列。**
+按 2026-12-04 实测，`pypdf` 与 `pdfplumber` 在默认运行时可读可用；
+但**这是快照，不是承诺** —— 环境变了就看预检。
+
+**需要产出 PDF、而 Python 侧都不合适时**，可绕开：由 `docx` / `xlsx` / `pptx` 技能产出源文件，
+用 Edge headless 打印成 PDF —— `msedge` 不在 PATH 里，必须用绝对路径：
 
 ```bash
 "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --print-to-pdf="out.pdf" "file:///C:/abs/page.html"
@@ -397,7 +448,10 @@ PDF「能生成」不等于「能看」。超出单行文本时必须遵守：
 
 <!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「pypdf/pdfplumber 全不可用」不成立。两份客户端 embeddable Python 均有 pypdf（随包 6.21.4 / 用户级 7.0.1），已实测真实读取中文 PDF 成功。pdfplumber 仅随包运行时有。 -->
 - **读 PDF 文本 / 合并 / 拆分 / 旋转 / 加密** —— **`pypdf` 可用**（两份运行时都有，实测读取中文合同 PDF 成功）。调用注意：本机 Python 是 Windows embeddable（`_pth`），`pypdf` 是 site-packages 包可直接 import，无需引导；但上游示例若 import 脚本同目录模块则需 runpy 引导（见 docx 技能同款写法）。
-- **抽取表格** —— `pdfplumber` **仅随包 `resources/python-win` 可用**；用户级运行时（客户端默认）没有。默认路径用 `pypdf` 抽文本，表格结构化受限时间用户说明。
+- **抽取表格** —— `pdfplumber` **两份运行时都有**（2026-12-04 实测 0.11.10 / 0.11.11）。
+  用 `recommended_python_for.pdfplumber` 给的路径调用。缺时退回用 `pypdf` 抽文本，
+  表格结构化受限时向用户说明。<!-- nextclaw-mod: 2026-12-04 原句写「仅随包可用、
+  用户级没有」，实测用户级也有。这类结论必须实测，不能沿用。 -->
 - **`qpdf` / `pdftk` 命令行** —— 不存在，合并拆分一律走 `pypdf`。
 - **OCR 扫描件** —— `pytesseract` + `pdf2image` 都缺。
 - **PDF 转图片** —— `pdftoppm` / `pdf2image` 都缺，无法做渲染自检。

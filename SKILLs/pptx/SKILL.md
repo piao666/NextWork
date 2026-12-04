@@ -594,10 +594,15 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
    ```powershell
    # 省略输出目录时，默认写到产物同级的 _preview/ 子目录
-   powershell -NoProfile -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx"
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx"
    # 指定输出目录 + 只渲染部分页
-   powershell -NoProfile -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx" "E:/out/_preview" -Pages "1-3,7"
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:SKILLS_ROOT/pptx/scripts/render_preview.ps1" "E:/out/deck.pptx" "E:/out/_preview" -Pages "1-3,7"
    ```
+
+   > **`-ExecutionPolicy Bypass` 不能省** —— 客户机默认执行策略会拦未签名脚本，
+   > 报 `UnauthorizedAccess`。同理，任何带中文注释的 `.ps1` 必须存成 **UTF-8 with BOM**
+   > （Windows PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文注释会打断语法，
+   > 报 `MissingEndCurlyBrace`）。这两条在 `office-base/scripts/render_pdf.ps1` 上实测踩过。
 
    脚本最后一行输出 `RENDER_SUMMARY {...}`，其中 `renderer` 字段是实际用的渲染器（`powerpoint-com` / `wps-com` / `edge-html`）——**先读它再下结论**。
    - `powerpoint-com` / `wps-com` 是**本体渲染**，所见即所得，可以直接看图核对版面。

@@ -191,9 +191,9 @@ with Docx("a.docx") as d:
 
 不硬编码 14.65cm 一类魔法数字。缺 sectPr 时 `d.page` 为 `None` 而非抛错。
 
-### 交付自检四件套（2026-12-04 新增）
+### 交付自检五件套（2026-12-04 新增）
 
-以下四个脚本服务于 `docx` 技能「五条硬闸」。**通用判据看 `docx/SKILL.md`，
+以下五个脚本服务于 `docx` 技能「五条硬闸」。**通用判据看 `docx/SKILL.md`，
 真实案例看 `references/e12-bid-failures.md`**，本节只列接口。
 
 | 脚本 | 用途 | 关键参数 |
@@ -223,7 +223,7 @@ python extract_layout_facts.py 模板.docx --from-chapter 第六章 -o layout-fa
 
 ## 依赖
 
-- Python 3.12
+- Python 3.11（随包 `resources/python-win` 实测 3.11.9；文档早前写 3.12 是笔误）
 - `lxml`（必需，XSD 与树操作都靠它）
 - defusedxml —— **已随包 vendored 在 `vendor/`**，无需 pip 安装。
   `validate.py` 会在 import 前把 `vendor/` 插入 `sys.path`。
@@ -385,19 +385,30 @@ read {"path": "<产物目录>/preview/page-01.png"}
 
 ```
 office-base/
-├── validate.py            统一入口
-├── normalize_ooxml.py     顺序归一化
-├── content_assert.py      内容量断言（--baseline 包完整性）
-├── assert_layout.py       版式断言 + bottomLine 底线守卫（第 5 道门禁）
-├── xlsx_probe.py          xlsx 存盘前探查（WPS 单元格图片风险）
-├── xlsx_facts.py          xlsx 包结构计数（上面两个脚本共用口径）
-├── geometry.py            几何与只读访问
-├── validators/            上游 XSD 校验器（base/docx/pptx/redlining）
-├── helpers/               上游辅助（安全解包、pptx chart/slide/theme）
-├── schemas/               全套 OOXML XSD（39 文件，1.1 MB）
-├── vendor/defusedxml/     随包 defusedxml 0.7.1
-├── LICENSE.txt            Apache-2.0
-└── NOTICE                 来源与本地修改声明
+├── validate.py                 统一入口
+├── normalize_ooxml.py          顺序归一化
+├── content_assert.py           内容量断言（--baseline 包完整性）
+├── assert_layout.py            版式断言 + bottomLine 底线守卫（docx 第 5 道门禁）
+├── assert_sheet_layout.py      xlsx 版式门禁 X1–X7
+├── xlsx_probe.py               xlsx 存盘前探查（WPS 单元格图片风险）
+├── xlsx_facts.py               xlsx 包结构计数（上面两个脚本共用口径）
+├── geometry.py                 几何与只读访问
+├── assert_field_sources.py     【补】字段来源闸：防「数据没有却自己填」
+├── assert_render_geometry.py   【补】渲染体几何验收（读图不可用时的替代）
+├── assert_toc.py               【补】目录可用性（悬空书签 / 静态页码）
+├── assert_delivery_claims.py   【补】交付声明不得超出实际检查
+├── extract_layout_facts.py     【补】按语义分组统计模板版式
+├── scripts/
+│   ├── preflight.py            环境预检（解释器/模块/Node/系统工具，唯一权威）
+│   └── render_pdf.ps1          WinRT PDF→PNG（docx/xlsx 共用，需 PS 5.1 + BOM）
+├── references/
+│   └── e12-bid-failures.md     标书任务实录（few-shot，非规则）
+├── validators/                 上游 XSD 校验器（base/docx/pptx/redlining）
+├── helpers/                    上游辅助（安全解包、pptx chart/slide/theme）
+├── schemas/                    全套 OOXML XSD（39 文件，1.1 MB）
+├── vendor/defusedxml/          随包 defusedxml 0.7.1
+├── LICENSE.txt                 Apache-2.0
+└── NOTICE                      来源与本地修改声明
 ```
 
 ## 注意

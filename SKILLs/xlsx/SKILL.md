@@ -38,15 +38,12 @@ license: Complete terms in LICENSE.txt
      （钉住清单见仓库 scripts/python-skill-requirements.json，打包时由 setup-python-runtime.js 校验/补齐）；
      **pandas 与 markitdown 未预装**。评测 test 包曾因构建机残留缺失而缺 openpyxl，旧断言把 import 失败的模型
      误导去现场 pip install（客户端常离线，装不上）。改为实测口径 + 随包 python 权威发现路径。 -->
-> **依赖以随包 python 实测为准，不假设、不现场安装。** 随包 python 位于仓库 `resources/python-win/python.exe`
-> （安装后为 `<app>/resources/python-win/python.exe`；客户端默认运行时同构，见下文「环境：先跑预检」节）。
-> 它已带 **openpyxl 3.1.5、xlsxwriter 3.3.1**、python-docx、python-pptx、lxml、pdfplumber 等
-> （完整钉住清单：仓库 `scripts/python-skill-requirements.json`）。
-> **`pandas`、`markitdown` 未预装** —— 需要时先 `find_spec` 探测再决定路线，不得假设存在。
-> **不要现场 `pip install`**（客户端常离线）。import 失败时第一步是确认你用的是**随包 python**
-> 而不是系统 python（裸 `python` / PATH 上那份）：**系统 python 缺包不代表随包 python 缺包，
-> 必须用随包 python 实测**。确认随包 python 也缺时，改走已装包的替代路径（openpyxl / xlsxwriter / SheetJS），
-> 并如实报告缺了什么。
+> **依赖不假设、不现场安装；以 `preflight.py --json` 的实测输出为准**（见下文「环境：先跑预检」节）。
+> 判读三步：①看 `recommended_python_for.<模块>` 拿到**带该模块的解释器路径**，用它调用；
+> ②**任一解释器有即算可用**，不是「默认那个必须有」；③只有全部解释器都缺，才走替代路径
+> （`openpyxl` 逐行读写 / `xlsxwriter` / SheetJS），并如实报告缺了什么。
+> **不要现场 `pip install`**（客户端常离线）。
+> **系统 python 缺包不代表随包 python 缺包** —— 但也不必自己去猜哪份有，预检已经替你测完。
 
 > Script paths below are relative to this skill's directory.
 >
@@ -367,11 +364,16 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
      pandas/markitdown 随包 python 未装；openpyxl/xlsxwriter 等已带（清单 scripts/python-skill-requirements.json）；
      不得现场 pip install（客户端常离线）。LibreOffice 本机没有，见「公式重算：这条路是死的」。 -->
 
-随包 python（`resources/python-win/python.exe`，安装后 `<app>/resources/python-win/python.exe`）已带
-`openpyxl` 3.1.5、`xlsxwriter` 3.3.1、python-docx、python-pptx、lxml、pdfplumber 等（钉住清单：仓库
-`scripts/python-skill-requirements.json`）。**`pandas`、`markitdown` 未预装**：需要时先用随包 python
-`find_spec` 探测再决定，不得假设存在，**不要现场 `pip install`**。import 失败先确认用的是随包 python
-而非系统 python。LibreOffice（`soffice`）本机不可用，公式缓存值口径见「公式重算：这条路是死的」。
+**依赖能力一律以 `preflight.py --json` 实测为准**（口径见文首「环境判定先跑预检」与「环境：先跑预检」节），
+本文件不维护包清单。唯一例外是**固有限制**，可以写死：
+
+- **LibreOffice / `soffice` 在客户机上不存在且装不上** —— 所以 `recalc.py` 恒不可用，
+  公式缓存值只能靠 Excel / WPS 打开时生成，见「公式重算：这条路是死的」。
+- **`markitdown` 未预装**，需要时用 `openpyxl` 自己读。
+
+> <!-- nextclaw-mod: 2026-12-04 原句列了「已带 openpyxl 3.1.5 / xlsxwriter 3.3.1 / …」
+>      与「pandas/markitdown 未预装」，是第 3 份包清单（文首已有一份）。已收敛为
+>      「以 preflight 为准」+ 只保留两条不随环境变的固有限制。 -->
 
 ## 本客户端环境约束（nextclaw 注入）
 
