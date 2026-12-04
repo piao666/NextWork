@@ -107,7 +107,8 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
 
 ### 色板（评测胜因，不得改坏）
 
-`build_template.js` 内置 **10 套色板**，与下方 [Color Palettes](#color-palettes) 表一一对应。**每套都有 5–7 个强调色**，`teal-exec` 的原文是：
+`build_template.js` 内置 **10 套色板**，与 [`references/design-ideas.md`](references/design-ideas.md) 的配色表一一对应
+（**本机用内置套件即可，那张表只是对应关系，不必去读**；只有手写 `pptxgenjs` 自己选色时才看）。**每套都有 5–7 个强调色**，`teal-exec` 的原文是：
 
 ```
 accents: 0F766E 0D9488 3B82A0 D97706 B94A55 7C3AED 0891B2
@@ -213,7 +214,7 @@ A deck built on a theme, layouts, placeholders and sections can be restyled in o
 
 ## Editing existing decks and templates
 
-Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — visual QA needs the full-resolution renders from [Converting to Images](#converting-to-images); it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `slide_text.py` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
+Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — visual QA needs the full-resolution renders from `scripts/render_preview.ps1`; it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `slide_text.py` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
 
 > ⚠️ **本客户端不可用（nextclaw）**：`thumbnail.py` 依赖 `Pillow` + `soffice` + `pdftoppm`，三者全缺（实测 `ModuleNotFoundError: No module named 'PIL'`），换哪个运行时都跑不了。`slide_text.py` 需 `python-pptx`——默认用户级运行时没有，随包 `resources/python-win` 有。挑模板布局请改用：解包后读 `ppt/slideLayouts/slideLayoutN.xml` 里的 `<p:cSld name="...">` 与占位符 `<p:ph type="..."/>`，再用文末的纯 XML 文本提取核对内容。
 
@@ -252,70 +253,25 @@ When filling in a template:
 
 ## Design Ideas
 
-**Don't create boring slides.** Plain bullets on a white background won't impress anyone. Consider ideas from this list for each slide.
+**Don't create boring slides.** Plain bullets on a white background won't impress anyone.
 
-### Before Starting
+**具体灵感（配色选择、每页版面选项、视觉打磨手法）见**
+[`references/design-ideas.md`](references/design-ideas.md)。
+**那是灵感不是判据** —— 不读也能做合格交付，硬判据都在本文（尤其下方 `Avoid` 节）。
 
-- **Pick a bold, content-informed color palette**: The palette should feel designed for THIS topic. If swapping your colors into a completely different presentation would still "work," you haven't made specific enough choices.
-- **Dominance over equality**: One color should dominate (60-70% visual weight), with 1-2 supporting tones and one sharp accent. Never give all colors equal weight.
-- **Dark/light contrast**: Dark backgrounds for title + conclusion slides, light for content ("sandwich" structure). Or commit to dark throughout for a premium feel.
-- **Commit to a visual motif**: Pick ONE distinctive element and repeat it — rounded image frames, icons in colored circles. Carry it across every slide. **Do not use a color bar or accent stripe as your motif** (see Avoid list).
+**几条必须遵守的要点**（这些是判据，不是灵感）：
 
-### Color Palettes
+- 每页都要有视觉元素（图片 / 图表 / 图标 / 图形），不做纯文字页。
+- **色板用 `build_template.js` 的内置套件，首选默认 `teal-exec`** ——
+  见上文「色板（评测胜因，不得改坏）」与「Parametric build」。不要退化成单色系或 3 色灵感稿。
+- 两条硬约定：**≥3 个对比强调色**、**最大单色占比 <50%**。核对靠 `qa_deck.py` 的
+  `deck.palette` 统计（`max_share` / `distinct` / `top`）。
 
-Choose colors that match your topic — don't default to generic blue. Use these palettes as inspiration:
-
-| Theme | Primary | Secondary | Accent |
-|-------|---------|-----------|--------|
-| **Midnight Executive** | `1E2761` (navy) | `CADCFC` (ice blue) | `FFFFFF` (white) |
-| **Forest & Moss** | `2C5F2D` (forest) | `97BC62` (moss) | `F5F5F5` (cream) |
-| **Coral Energy** | `F96167` (coral) | `F9E795` (gold) | `2F3C7E` (navy) |
-| **Warm Terracotta** | `B85042` (terracotta) | `E7E8D1` (sand) | `A7BEAE` (sage) |
-| **Ocean Gradient** | `065A82` (deep blue) | `1C7293` (teal) | `21295C` (midnight) |
-| **Charcoal Minimal** | `36454F` (charcoal) | `F2F2F2` (off-white) | `212121` (black) |
-| **Teal Trust** | `028090` (teal) | `00A896` (seafoam) | `02C39A` (mint) |
-| **Berry & Cream** | `6D2E46` (berry) | `A26769` (dusty rose) | `ECE2D0` (cream) |
-| **Sage Calm** | `84B59F` (sage) | `69A297` (eucalyptus) | `50808E` (slate) |
-| **Cherry Bold** | `990011` (cherry) | `FCF6F5` (off-white) | `2F3C7E` (navy) |
-
-<!-- nextclaw-mod: 2026-11-30 新增映射说明。上表是「配色灵感」，`scripts/build_template.js` 把它落成了 10 套
-     可直接用的色板（每套在 3 色基础上扩到 5–7 个强调色 + 涨跌语义色，因为评测胜因就是多强调色分明）。
-     一一对应：midnight-exec / forest-moss / coral-energy / warm-terracotta / ocean-gradient /
-     charcoal-minimal / teal-exec（Teal Trust 的加强版，评测实际用的是它的 0F766E/0D9488/3B82A0/D97706/B94A55）/
-     berry-cream / sage-calm / cherry-bold。`node build_template.js --palettes` 可列出全部色值。 -->
-
-**`build_template.js` 的 10 套内置色板与上表一一对应**，但每套都扩成了 5–7 个强调色 + `up`/`down`/`warn` 语义色（评测胜因：一页里 ≥3 个对比强调色分明）。用 `node build_template.js --palettes` 看全部色值。上表照旧保留，供手写 `pptxgenjs` 时选色参考。
-
-<!-- nextclaw-mod: 2026-12-02 F-10 色板资产保护。A 专项实证 NW 胜因是多强调色分明
-     （4–9 种），预防参数化模板改坏此资产：把实战胜出色板钉为首选默认，两条硬约定
-     （≥3 对比强调色 / 最大单色 <50%）在 Color Palettes 节自包含声明并挂门禁引用。
-     条款与 Parametric build「色板（评测胜因，不得改坏）」节同源，不重复改写该节。 -->
-
-**首选默认色板：`teal-exec`（A2/A3 实战胜出配色，`build_template.js` 的 `DEFAULT_PALETTE`）。** 核心色值：teal `0F766E` / `0D9488`、blue `3B82A0`、amber `D97706`、red `B94A55`（完整 7 强调色 + 涨跌语义色见 [Parametric build 色板节](#色板评测胜因不得改坏)）。无用户品牌色要求时一律用它，不要默认退化成单色系或上表 3 色灵感稿。
-
-**两条硬约定（任何生成路径都适用，与 Parametric build 色板节同源）**：
-
-- **≥3 个对比强调色**用于重点 / 涨跌 / 分类，绝不做单色系。生成侧门禁：`build_template.js --strict-palette`（强调色 <3 或非法 hex 直接报错，退出码 1）。
-- **最大单色占比 <50%**。核对侧：`qa_deck.py` 输出 `deck.palette` 统计（`max_share` / `distinct` / `top`，只数 slide 内 `a:solidFill/a:srgbClr`，不数主题槽位）——**它是统计报告不是 error 门禁**，交付前必须读它核对两条硬约定，超标回生成器改配色重出。
-
-### For Each Slide
-
-**Every slide needs a visual element** — image, chart, icon, or shape. Text-only slides are forgettable.
-
-**Layout options:**
-- Two-column (text left, illustration on right)
-- Icon + text rows (icon in colored circle, bold header, description below)
-- 2x2 or 2x3 grid (image on one side, grid of content blocks on other)
-- Half-bleed image (full left or right side) with content overlay
-
-**Data display:**
-- Large stat callouts (big numbers 60-72pt with small labels below)
-- Comparison columns (before/after, pros/cons, side-by-side options)
-- Timeline or process flow (numbered steps, arrows)
-
-**Visual polish:**
-- Icons in small colored circles next to section headers
-- Italic accent text for key stats or taglines
+> <!-- nextclaw-mod: 2026-12-04 本节原 175 行（含 10 套 3 色灵感表、四页版面选项、
+>      视觉打磨建议）。已把「灵感」迁至 references/design-ideas.md，
+>      主文档只留判据 + 色板硬约定。
+>      ⚠️ 特别注意：`Avoid (Common Mistakes)` 那 19 行含 16 条 NEVER/Don't
+>      是**硬判据**，绝不能一起迁走 —— 它们留在本文下方。 -->
 
 ### Typography
 
@@ -376,15 +332,20 @@ Choose colors that match your topic — don't default to generic blue. Use these
      本体渲染下字体不会被替换，「QA-unreliable」这个分类在本机恒为空集。
      保留它是为了换环境（有 LibreOffice）时仍能查到判据，不直接删除上游内容。 -->
 
-#### 上游安全字体表（原文保留 —— 仅适用于有 LibreOffice 的环境，本机不适用）
+#### 上游安全字体表（本机不适用，见 references）
 
-> ⚠️ **本机不适用**：本机无 `soffice`，视觉复核走 COM 本体渲染，不存在字体替换。下表只在你换到有 LibreOffice 的环境、且 QA 走 `soffice → pdftoppm` 那条链时才成立。
+<!-- nextclaw-mod: 2026-12-04 原 8 条上游字体清单（Arial/Calibri 安全表、
+     Georgia/Trebuchet 属 QA 不可信 等）已迁至 references/upstream-legacy.md。
+     理由：整条推理的前提是「QA 用 LibreOffice 渲染 → 字体被替换 → 溢出判定失真」，
+     而本机走 PowerPoint/WPS 本体渲染，字体替换问题根本不会发生。
+     继续留在正文会让模型无谓避开一批正常字体，且那 7 个字体全是西文，
+     对中文 PPT 无任何指引（中文字体见下方「中文字体（本客户端主场景）」）。 -->
 
-- **Safe fonts** (render true-to-width in QA *and* ship with Office): **Arial, Calibri, Cambria, Times New Roman, Courier New, Bookman Old Style, Century Schoolbook**. Use these for body text and anything where fit matters.
-- **Headers with personality at zero QA risk**: pair a safe-list serif header (Cambria, Bookman Old Style, Century Schoolbook) with a safe-list sans body (Calibri or Arial). You get visual contrast without giving up reliable overflow checks.
-- **If the user asks for a font outside the safe list** (e.g. Georgia or Trebuchet MS): use it where the user asked, but size those containers with extra slack (~10%) and don't trust QA text-fit on those elements — the preview of that font is approximate. If the user hasn't specified, prefer safe-list fonts for body text.
-- **QA-unreliable fonts** (substitute has different widths — overflow checks can be wrong): Georgia, Trebuchet MS, Impact, Arial Black, Garamond, Consolas, Palatino Linotype. Calibri Light substitution varies by environment; treat as QA-unreliable. Fine for titles/accents with slack; don't trust QA text-fit on these.
-- **Never default to Aptos** — Office's post-2023 default has no metric-compatible substitute here *and* is missing from older Office installs, so it's unreliable on both ends.
+**上游那张「西文安全字体表」在本机不适用**，完整清单与失效理由见
+[`references/upstream-legacy.md`](references/upstream-legacy.md) 第一节。
+**本机不需要它** —— 视觉复核走 COM 本体渲染，不存在字体替换。
+
+**中文字体才是本客户端主场景**，见下方「中文字体（本客户端主场景）」。
 
 <!-- nextclaw-mod: 2026-12-01 下表是 pptx 的**唯一字号基线**，signatures/general-deck.json 的取值与它逐项一致
      （不要引入第二套基线）。补充两条：①正文有 **24pt 上限硬判**（与 Section header 上沿同值，再大就与节标题同级、
@@ -465,7 +426,7 @@ Your first render usually has a few real issues — overlaps, overflow, misalign
 <!-- nextclaw-mod: 2026-11-30 重写。旧版本节只有「Content QA（导文本）+ File QA（schema）」，全是内容/结构级，
      查不到任何几何缺陷 —— 实测竞品在一道题里查出 97% 的 shape 重叠率并修复，而本客户端门禁完全没覆盖。
      现升级为「结构 QA + 几何 QA + 本体渲染」三合一，主入口 scripts/qa_deck.py。原上游命令保留在
-     各小节 blockquote 与 [Converting to Images](#converting-to-images) 里供换环境参考。 -->
+     各小节 blockquote 与 references/upstream-legacy.md 第三节里供换环境参考。 -->
 
 **交付前跑这一条就够**（结构 + 几何 + 图表缓存，一次跑完）：
 
@@ -473,44 +434,37 @@ Your first render usually has a few real issues — overlaps, overflow, misalign
 python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx
 ```
 
-它把下面三类检查全部串起来，输出结构化报错（第几页、哪个 shape、和哪个 shape、重叠/溢出多少 EMU），
-**有 error 即退出码 1**，可以直接当 CI 门禁：
+它把结构（`S1`/`S2`）、几何（`G1`–`G12`）、图表缓存（`C1`）三类检查全部串起来，
+输出结构化报错（第几页、哪个 shape、和哪个 shape、重叠/溢出多少 EMU），
+**有 error 即退出码 1**，可以直接当 CI 门禁。
 
-| 代号 | 检查 | 说明 |
-|---|---|---|
-| `S1` | 结构 / schema / rels / content-types | 调用 `$SKILLS_ROOT/office-base/validate.py`（已含新增的形状几何硬伤检查） |
-| `S2` | 内容量 | 调用 `$SKILLS_ROOT/office-base/content_assert.py`，挡「空包假通过」 |
-| `G1` | shape 越界 / 页边距 | bbox 超出 `<p:sldSz>` 即 error；内容形状距页边 < 0.3" 报 warning |
-| `G2` | shape 重叠 | 两两 bbox 相交，按占较小形状的比例分级（≥10% 为 error）；容器框（包住别的形状的底板）自动排除 |
-| `G3` | 文本纵向溢出 | 估算行高 > 文本框可用高度 → 「需要 X EMU / 只有 Y EMU / 溢出 Z EMU」 |
-| `G4` | 文本横向溢出 | 无可断点的长串（无空格西文）超出可用宽度 |
-| `G5` | 文字互相重叠 | 两段文字估算 bbox 相交（各内缩 0.75pt 吃掉估宽误差） |
-| `G6` | 字号过小 | 正文 < 10pt 报 warning |
-| `G7` | 正文字号上限 | 正文 > 24pt 报 **error**；标题（36-44pt）与 big stat callout（60-72pt）不判 |
-| `G8` | 字体名合规 | 承载中文的字体无中文字形（Arial / Cambria / Times New Roman…）报 warning |
-| `G9` | 跨页同类元素一致性 | 同名元素（`objectName`）在不同页上位置 / 宽度 / 字号 / 对齐漂移报 warning；图表标签跨图不一致同样报 |
-| `G10` | 退化文本框 | `cx=0` / `cy=0` 的文本框报 **error**——不是「隐藏框」，PowerPoint 会把它撑开、文字堆到左上角（D6b r3 事故形态，典型来源是 defineSlideMaster 占位符写错位置，见 gotchas 反例）。修生成器，不要手改打包后的 XML |
-| `G11` | 备注↔图表数值一致性 | speaker notes（及正文）里的百分比与同页图表缓存值**接近但不相等、也不是其正确舍入**（疑似舍入不一致/旧值未同步）报 **error**。备注数字必须与图表数据同源；确属不同指标时在文案写明口径 |
-| `G12` | 真值复算（需 `--truth`） | 按真值表的 `numerator / denominator` 用 **Decimal + ROUND_HALF_UP 独立算出应展示值**，再与正文/备注比对：正确值缺失且页面上存在「错误舍入版」→ **error**；真值表 `value` 与复算不符 → **error**（真值表自己就是错值源）。**G11 只查三方自洽，查不出「错值先入真值源」**——A4 r2 里 14.2 在冻结那步就错了（`171/1200*100` 的 float 值是 14.249999999999998），图表/备注/正文全由它派生，三方自洽所以 G11 全绿。凡是涉及百分比/比率的交付，**必须**带 `--truth` |
-| `C1` | 图表缓存值 | `c:numCache` 与内嵌 workbook 源数据逐点核对；结构自检（ptCount / idx 连续 / 数值可解析）始终执行 |
+**各代号的判据与阈值明细见 [`references/qa-codes.md`](references/qa-codes.md)** ——
+只在看到某个代号想懂它怎么判时才查，日常不用读。三条最常用的：
 
-<!-- nextclaw-mod: 2026-12-01 G10/G11 为新增门禁（实现随 qa_deck.py 本轮更新落地）：
-     G10 error=文本框 cx/cy 为 0（退化框，defineSlideMaster 顶层占位符静默失败的产物形态）；
-     G11 error=备注百分比与同页图表缓存值疑似舍入不一致。两者都是 error 级，命中即非零退出。 -->
+| 代号 | 一句话 |
+|---|---|
+| `G6` | 正文 < **10pt** → warning（**不阻断交付**）；装饰元素白名单放过 |
+| `G7` | 正文 > **24pt** → **error**；标题与大字报不判上限 |
+| `G12` | 真值复算（需 `--truth`）。**涉及百分比/比率的交付必须带** —— G11 只查三方自洽，查不出「错值先入真值源」 |
 
-<!-- nextclaw-mod: 2026-12-02 G12 新增（P-7，A4 r2 复发根因）。G11 的判据是「产物内部一致」，
-     这个口径有个结构性盲区：一致性检查无法发现「一致性本身建立在错值上」。A4 r2 的错值在
-     shared_metrics 冻结那一步产生（float 先除再 round），之后三处展示全由它派生，G11 只能判
-     「三处相等」→ 全绿，63 项自审也全过。G12 用产物之外的独立计算路径（Decimal 分子分母复算）
-     做第二判据，这是唯一能抓这一类的方式。真值表格式示例：
-       {"metrics": {"channel_share__neirong": {"unit": "%", "numerator": 171, "denominator": 1200}}}
-     value 字段可省略（省略时才是真复算；写了则与复算交叉校验，不符即报错）。 -->
+<!-- nextclaw-mod: 2026-12-04 原 15 行 G/S/C 编号表 + 「几何报错怎么读」示例 +
+     G11/G12 的实证说明，已迁至 references/qa-codes.md。
+     理由：那是查阅表，不是操作指引 —— 日常只需一条命令，编号明细只在报错时才需要。
+     主文档保留「跑什么」「哪些是 error 哪些是 warning」这类判据。
 
-<!-- nextclaw-mod: 2026-12-01 G7-G9 为新增（本包）。G7 的两条判据边界值得记住：
-     「正文 > 24pt 是错」不等于「> 24pt 都是错」——30pt 的 stat-value、26pt 的目录序号、
-     60-72pt 的大字报都是合法设计手法，G7 靠 objectName（stat-value / toc-num / conclusion-num…）
-     加「短文本 + 含数字 + 加粗」特征把它们排除。反过来，只有主观上想强调才调大正文字号时，
-     正确做法是改成显式指标卡，而不是把 body 字号顶上去。 -->
+     历次门禁新增的溯源（保留，供查代号来历）：
+     2026-12-01 G10/G11 新增：G10 error = 文本框 cx/cy 为 0（退化框，
+       defineSlideMaster 顶层占位符静默失败的产物形态）；G11 error = 备注百分比与
+       同页图表缓存值疑似舍入不一致。两者都是 error 级，命中即非零退出。
+     2026-12-02 G12 新增（根因：G11 的「产物内部一致」口径有结构性盲区 ——
+       一致性检查无法发现「一致性本身建立在错值上」。某次错值在 shared_metrics 冻结
+       那一步产生（float 先除再 round），之后三处展示全由它派生，G11 只能判「三处相等」
+       → 全绿。G12 用产物之外的独立计算路径（Decimal 分子分母复算）做第二判据。
+       真值表格式：{"metrics": {"x": {"unit":"%","numerator":171,"denominator":1200}}}）
+     2026-12-01 G7-G9 新增：「正文 > 24pt 是错」≠「> 24pt 都是错」——30pt 的 stat-value、
+       26pt 的目录序号、60-72pt 的大字报都是合法设计手法，G7 靠 objectName 加
+       「短文本 + 含数字 + 加粗」特征排除。想强调正文时正确做法是改成显式指标卡，
+       而不是把 body 字号顶上去。 -->
 
 常用参数：
 
@@ -537,21 +491,18 @@ python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx \
 
 ### 几何报错怎么读
 
-每条问题都写明「差多少」，直接照着改生成代码，不要手改打包后的 XML：
+**每条问题都写明「差多少」（第几页、哪个 shape、和哪个 shape、差多少 EMU），
+直接照着改生成代码，不要手改打包后的 XML。**
 
-```
-[G3] P1 #3 "overflow-box" 「这一行文字故意写得很长很长很长…」
-    #3 "overflow-box" 的文字估算需要 4114800 EMU 高（15 行 ≈ 4.50"），文本框可用只有
-    1005840 EMU（1.10"），溢出 3108960 EMU。
-    → 减少字数 / 调小字号 / 加高文本框 / 拆页。
-[G2] P2 #3 "card-A" ↔ #4 "card-B"
-    #3 "card-A" 与 #4 "card-B" 重叠 1828800×1371600 EMU（面积 2508382080000 EMU²，
-    占较小形状 30.0%）。
-    → 把其中一个移开（水平或垂直方向至少错开重叠部分 + 0.2"），或缩小尺寸。
-```
+**报了某个代号、想知道它怎么判时**，查 [`references/qa-codes.md`](references/qa-codes.md)（含完整报错样例与阈值）。
+日常不需要读 —— 跑一条命令看 error 就够了。
 
-**容器框不误报**：背景板 / 分区底板 / 卡片底这类「完整包住另一个形状」的矩形自动从重叠判定里排除
-（判据同 `canvasGeometryValidator.ts:findContainerRects`）——卡片压背景板是正常排版，卡片压卡片才是错。
+一条容易误判的：**容器框不误报** —— 背景板 / 分区底板 / 卡片底这类「完整包住另一个形状」
+的矩形自动从重叠判定里排除。**卡片压背景板是正常排版，卡片压卡片才是错。**
+
+<!-- nextclaw-mod: 2026-12-04 「几何报错怎么读」的 G3/G2 报错样例已并入
+     references/qa-codes.md（那里有完整样例 + 判据）。主文档只留一条最容易误判的
+     「容器框不误报」——这条不是查阅项，是判据边界。 -->
 
 ### Content QA (required)
 
@@ -650,41 +601,17 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 用户可见的缺陷清单（有渲染环境时照此逐条看）：文字溢出或截断（最先查）；元素重叠；页脚与正文相撞；间距 <0.3" 或疏密不均；距页边 <0.5"；多列未对齐；低对比度文字/图标；模板装饰错位；文本框过窄导致碎行；同类页标题高度不一致；数字与单位被拆到两行；占位符残留。
 
-> 上游原文（有 LibreOffice + Poppler 时）：`python scripts/office/soffice.py --headless --convert-to pdf output.pptx` → `pdftoppm -jpeg -r 150 output.pdf slide` → 逐张看图。
-
-#### 上游完整缺陷清单（原文保留）
-
-- **Text overflow or text cut off at a box or slide boundary — check this first.** It is the most common defect and always user-visible. (For a font the previewer renders unreliably per Typography, the preview is approximate: trust the ~10% slack you left, not its apparent fit.)
-- Overlapping elements (text through shapes, lines through words, stacked elements)
-- Source citations or footers colliding with content above
-- Elements too close (< 0.3" gaps) or cards/sections nearly touching
-- Uneven gaps (large empty area in one place, cramped in another)
-- Insufficient margin from slide edges (< 0.5")
-- Columns or similar elements not aligned consistently
-- Low-contrast text (e.g., light gray text on cream-colored background)
-- Template decoration mispositioned after text replacement — e.g., a title underline positioned for one line, but the replaced title wrapped to two
-- Low-contrast icons (e.g., dark icons on dark backgrounds without a contrasting circle)
-- Text boxes too narrow causing excessive wrapping
-- Titles at different heights, or chart labels that look different from chart to chart, across slides of the same type — compare slides with each other, not only each slide with itself
-- A word or number broken across two lines — a word split mid-word, or a figure separated from its unit ("26" on one line, "M" on the next)
-- Leftover placeholder content
-
-## Converting to Images
-
-> ⚠️ **本客户端不要用 `soffice` / `pdftoppm`（nextclaw）**：本机两者都不存在。要出图请走 `scripts/render_preview.ps1`（PowerPoint COM 优先 / WPS 次选 / Edge headless 兜底）——见 [Visual QA](#visual-qa)。**不要**用 `pip install` / 装 Poppler 来补齐；更不要为了渲染去创建 Office COM 实例再 `Quit()`（见 [硬规则](#硬规则绝不退出-office-com)）。
+> 以上 12 项就是完整清单。**上游英文原版（逐条展开、附更细说明）见
+> [`references/upstream-legacy.md`](references/upstream-legacy.md) 第二节** ——
+> 内容与上面一致，只是更啰嗦，需要逐条抠细节时去查。
 >
-> 上游四步保留在下面仅供有 LibreOffice + Poppler 的环境参考。
+> 上游「用 `soffice → pdftoppm` 转图」那条链**本机不可用**（两者都不存在），
+> 同样记在那份参考文件的第三节。本机转图走 `scripts/render_preview.ps1`。
 
-Convert presentations to individual slide images for visual inspection:
-
-```bash
-python scripts/office/soffice.py --headless --convert-to pdf output.pptx
-rm -f slide-*.jpg
-pdftoppm -jpeg -r 150 output.pdf slide
-ls -1 "$PWD"/slide-*.jpg
-```
-
-**Pass the absolute paths printed above directly to the view tool.** The `rm` clears stale images from prior runs. `pdftoppm` zero-pads based on page count: `slide-1.jpg` for decks under 10 pages, `slide-01.jpg` for 10-99, `slide-001.jpg` for 100+.
+> <!-- nextclaw-mod: 2026-12-04 删除本节内 14 行上游英文缺陷清单（与上面中文汇总内容重复，
+>      间隔仅 6 行）与 19 行 `Converting to Images`（soffice+pdftoppm 本机全无）。
+>      两份都迁至 references/upstream-legacy.md。
+>      ⚠️ 中文汇总那 1 行**保留** —— 它是逐条复查时的实际检查表。 -->
 
 **After fixes, rerun all four commands above** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
 

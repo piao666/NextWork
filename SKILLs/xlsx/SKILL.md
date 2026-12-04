@@ -262,44 +262,20 @@ openpyxl writes formulas as strings with **no cached values**. Until you recalcu
 formula cell reads back as `None` to anything reading cached values — `pandas`,
 `load_workbook(data_only=True)`, and most previewers.
 
-<!-- nextclaw-mod: 2026-11-26 本客户端此命令不可执行，先看这里再往下读。recalc.py 通过 soffice 驱动 LibreOffice，本机没有 LibreOffice，装不上 —— 执行必然失败。公式缓存值的实际方案见文末「公式重算：这条路是死的」。保留上游原文供换环境参考。 -->
+**本机没有 LibreOffice，`recalc.py` 跑不了 —— 这条重算路径在客户端恒不可用。**
+正确做法见下文「公式重算：这条路是死的」：仍写公式，缓存值交给 Excel / WPS 打开时生成；
+交付前走「读回自检」核对公式完整性。
 
-```bash
-# ⚠️ 本客户端不可执行（无 LibreOffice / soffice）：以下命令仅供有 LibreOffice 的环境参考
-# python scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
-```
+<!-- nextclaw-mod: 2026-12-04 本节原含 45 行 recalc.py 的 JSON 输出说明
+     （status / total_errors / error_summary / locations_truncated / not_computed /
+     _xlfn 前缀白名单）。这些在本机永远不会产生，通读时纯属噪声。
+     已迁至 references/legacy-recalc.md，仅在「换到有 LibreOffice 的环境」时需要读。
+     主文档只保留一句：无缓存值这个事实 + 本机怎么办。 -->
 
-LibreOffice computes the formulas **on a copy**, only their values go into your file, and you get JSON:
-`status` (`success` | `errors_found`), `total_formulas`, `total_errors`, and an
-`error_summary` naming up to 100 cells per error type (`locations_truncated` says how many it
-withheld — trust `total_errors`, not the length of the list). Fix what it names and run it
-again. **JSON with an `error` key instead of a `status` means nothing was recalculated**, and
-only that case exits non-zero — `errors_found` exits 0, so never treat a clean exit as a clean
-workbook.
-
-<!-- nextclaw-mod: 2026-11-26 下面两段都是在描述 recalc.py 的输出，本客户端跑不到这一步；公式校验改走文末「校验替代」的读回自检。 -->
-
-**A green recalc proves your formulas *evaluate*, not that they are *right*.** An off-by-one
-range or a reference to the wrong row yields a clean, error-free file with wrong numbers.
-Write 2–3 formulas first and check they pull the values you expect, before building out a grid.
-
-**`not_computed` lists formulas LibreOffice cannot evaluate, even on `success`**: a function it lacks
-(`_xlfn.XLOOKUP`, `_xlfn.LET`…) or a link to another workbook (`='[1]Returns Analysis'!$B$2`). They
-keep what they held: after an openpyxl save, nothing until Excel opens it. For their numbers sooner,
-read the original with `data_only=True`; keep the formulas. A sound formula depending on a listed one,
-directly or not, reports `#NAME?` too: leave it and tell the user. A cell that tests one
-(`IFERROR(B1,0)`) gets LibreOffice's fallback, and a kept value may be stale: say so. After editing
-sheet XML, delete each changed formula's `<v>`: a mistake that keeps its value is listed, not reported.
-
-## Choosing formulas that survive verification
-
-LibreOffice implements fewer functions than Excel, and a formula it cannot evaluate has no value
-until Excel opens the file.
-
-- **Prefer Excel-2007-era functions** — `SUMIFS`, `INDEX`, `MATCH`, `IFERROR`, `SUMPRODUCT` — which need no prefix.
-- **Six post-2007 functions work, but only with an `_xlfn.` prefix**, because openpyxl writes your formula into the XML verbatim and Excel stores post-2007 names prefixed (its UI hides the prefix): `_xlfn.TEXTJOIN`, `_xlfn.CONCAT`, `_xlfn.IFS`, `_xlfn.SWITCH`, `_xlfn.MAXIFS`, `_xlfn.MINIFS`. Written bare, each yields `#NAME?`.
-- **Never use `XLOOKUP`, `XMATCH`, `SORT`, `FILTER`, `UNIQUE`, or `SEQUENCE`.** The runtime's LibreOffice cannot evaluate them, and one that can fills only the top-left cell of their result, since an openpyxl-written file has no spill metadata. Use `INDEX`/`MATCH` for lookups, and sort, filter, and de-duplicate in Python before writing the cells.
-- A missing `)` is reported as `unbalanced brackets`. Too few arguments (`=ROUND(A1)`) is not: LibreOffice returns a value, and Excel may offer to repair the file.
+`recalc.py` 的输出格式、`not_computed` 语义、以及「哪些函数 LibreOffice 算不了、
+哪些必须加 `_xlfn.` 前缀」的完整清单，见
+[`references/legacy-recalc.md`](references/legacy-recalc.md)。
+**本机不需要读它**；换到有 LibreOffice 的环境时再查。
 
 ## openpyxl gotchas
 
@@ -459,88 +435,22 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 ### zip 级只增不改：多 sheet 编辑的保 part 实现
 
-<!-- nextclaw-mod: 2026-12-03 新增。E2 跑次（12-03 14:16）实测：模型自行发明了这个模式，
-     30 分钟交付 4 轮文件，300 张产品图 **300/300 字节一致**、原始两个 sheet 字节不变、
-     R2→R3 仅 4 个部件变更，Excel 真机重算通过。但这是模型临场想的 —— 换模型很可能退回
-     openpyxl 全量重写、把 300 张图全丢掉。这里把它固化成可抄的实现。 -->
+**判据**（上一节「改已有 xlsx：先探查，再动手」已给出）：只往包里加新 part 或改目标 sheet XML，
+其余 part 字节不变。
 
-上一节说「zip 级只增不改」但只给了一句话。**它的具体做法就是本文这一段**——
-`openpyxl` 保存必然丢 DISPIMG，那就绕开它：**以原文件为 zip 底，只替换需要改的 part 字节，
-其余 part 原样复制（连 `ZipInfo` 元数据一起）**。
+**实现代码不在本文 —— 需要动手写时读**
+[`references/part-preserving.md`](references/part-preserving.md)，
+里面有可直接抄的 `write_package()`（含复用 `ZipInfo` 的关键点）、
+新增 sheet 必动的 9 个 part 清单、三条硬纪律与可复现的验证清单。
 
-**核心函数（直接抄，不要重写）**：
+**什么时候必须读它**：原文件含 WPS 私有部件（`xl/cellimages.xml` / DISPIMG / drawings / charts），
+而 `openpyxl` 保存会全量重写把它们丢掉时。
+只改一个 sheet 且原文件无私有部件 → **不用读**，直接用 `openpyxl`。
 
-```python
-import zipfile
-from copy import deepcopy
+> <!-- nextclaw-mod: 2026-12-04 本节原为 85 行内联实现代码，已迁至 references/part-preserving.md。
+>      理由：判据（「只增不改」）留在主文档，实现（write_package + part 清单）属细节，
+>      只在特定场景需要，通读全文时是噪声。 -->
 
-def write_package(base: Path, output: Path, replacements: dict[str, bytes]) -> None:
-    """以 base 为底包，用 replacements 覆盖指定 part，其余字节原样复制。
-    replacements 里不存在于 base 的 key 视为新增 part。"""
-    if output.exists():
-        raise FileExistsError(f"拒绝覆盖已有交付文件: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(base, "r") as zin, \
-         zipfile.ZipFile(output, "w", allowZip64=True) as zout:
-        original = set(zin.namelist())
-        for info in zin.infolist():
-            # 关键：复用原 ZipInfo，保留时间戳/压缩方式/属性；
-            # 用 writestr(name, data) 会重置元数据，某些校验器会因此报包损坏。
-            zout.writestr(deepcopy(info), replacements.get(info.filename, zin.read(info.filename)))
-        for name, data in replacements.items():
-            if name not in original:          # 新增 part
-                zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-```
-
-**为什么必须这样写**（每条都是实测踩出来的）：
-
-| 做法 | 后果 |
-|---|---|
-| `openpyxl.load_workbook()` + `wb.save()` | `xl/cellimages.xml` 整个 part 消失，DISPIMG 全部退化成 `#NAME?`，300 张图归零 |
-| `zipfile.ZipFile(...).writestr(name, data)` | 元数据被重置，部分校验器判「包损坏」；必须传 `ZipInfo` 对象 |
-| 用 `shutil.copy` 复制整包再改 | 无法只改单个 part，只能整包重写 |
-| 自己用 PowerShell `System.IO.Compression` 拆包 | **明令禁止**（见上一节），手工会丢样式/公式缓存 |
-
-**多 sheet 新增要动的 part 清单**（少一个就打不开或丢内容）：
-
-```
-[Content_Types].xml               # 新增 sheet 必须声明 Override，否则 Excel 报错
-xl/workbook.xml                   # <sheets> 加 <sheet name shetId r:id>
-xl/_rels/workbook.xml.rels        # 加 relationship 指向新 sheet
-xl/worksheets/sheetN.xml          # 新 sheet 本体
-xl/worksheets/_rels/sheetN.xml.rels  # 若新 sheet 有 drawing，指向它
-xl/drawings/drawingN.xml          # 图表锚点（复制原 drawing 改引用）
-xl/drawings/_rels/drawingN.xml.rels  # 指向 chart
-xl/charts/chartN.xml              # 图表本体
-xl/styles.xml                     # 新单元格样式（如汇总行的数字格式）
-```
-
-**三条硬纪律**：
-
-1. **改哪个 part 就只放哪个进 `replacements`**。不要为了省事把「读出来又写回去」的 part
-   塞进去——字节相同也白占，还会掩盖真实变更范围。E2 的 R2→R3 只动了 4 个 part
-   （`workbook.xml` / `sheet3` / `sheet4` / `chart2.xml`），这就是正确粒度。
-2. **公式的 `<v>` 缓存必须一起写**。zip 级替换不经过 Excel 计算引擎，只写 `<f>` 不写 `<v>`，
-   `data_only=True` 读出来是 `None`，`pandas` / 预览器全部空白。要么自己算好填 `<v>`，
-   要么交付前用真 Excel 重算一次（见「公式重算」节）。
-3. **交付前必跑门禁**，这是唯一能证明「没丢内容」的手段：
-
-```bash
-"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"
-```
-
-**验证清单（E2 实测口径，逐条可复现）**：
-
-```python
-# 1) 原始 sheet 字节不变
-zipfile.ZipFile(tgt).read("xl/worksheets/sheet1.xml") == zipfile.ZipFile(src).read("xl/worksheets/sheet1.xml")
-# 2) 媒体文件逐个 md5 一致（E2 实测 300/300）
-# 3) cellimages.xml 与 _rels 字节一致（DISPIMG 机制完好）
-# 4) 真 Excel 重算：B3 总数、各品牌数量/均价与源数据独立复算一致
-```
-
-> **判断依据**：`content_assert.py --baseline` 四类计数只增不减 + 上面第 1/2/3 条字节比对，
-> 全部通过才算保 part 成功。只看「文件能打开」不算——丢图的文件照样能打开。
 
 ### 首选 `lobster-excel` MCP 工具，但它有硬前提
 
@@ -829,73 +739,28 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
 
 #### 三条最常漏的签名项（只读本文不读 json 就会漏）
 
-<!-- nextclaw-mod: 2026-12-02 新增。D7 跑次实测：模型读了本文件、没读 general-sheet.json 全文，
-     结果 X3 网格线 / X5 隔行底纹 / X6 冻结首行三条全缺（其余 X1/X2/X4/X7 都过）。
-     根因不是「不知道有签名」，而是「签名里这三项的具体取值没有出现在它读到的上下文里」。
-     这里把取值 + 可直接抄的代码写死在正文，不再依赖模型去翻 json。 -->
+**X3 关闭网格线 / X5 隔行底纹 / X6 冻结首行** —— 实测这三项最容易被漏
+（其余 X1/X2/X4/X7 通常都能过），因为签名里它们的具体取值不显眼。
 
-签名里这三项各有明确取值，**新建工作簿且用户没指定版式时必须全部落地**。
-下表右列是可以直接抄的代码（openpyxl 与 xlsxwriter 两条路径都给）：
+**判据与可直接抄的落地代码在**
+[`references/signature-code.md`](references/signature-code.md)**，
+新建工作簿时读它；改既有文件时不适用。**
 
-| 断言 | 判据（OOXML） | 签名取值 | openpyxl | xlsxwriter |
-|---|---|---|---|---|
-| **X3 关闭网格线** | `sheet1.xml` 的 `sheetView/@showGridLines == "0"` | `table.showGridLines: false` | `ws.sheet_view.showGridLines = False` | `ws.hide_gridlines(2)` |
-| **X5 隔行底纹** | 存在 `fgColor rgb` 含 `F7F9FC` 的 fill，且被偶数数据行引用 | `table.zebraFill: "F7F9FC"` | `PatternFill("solid", fgColor="F7F9FC")` 逐行交替 | `fmt_zebra = wb.add_format({"bg_color": "#F7F9FC"})` 逐行交替 |
-| **X6 冻结首行** | `<pane ySplit="1" topLeftCell="A2" state="frozen"/>` | `table.freezeHeaderRow: true` | `ws.freeze_panes = "A2"` | `ws.freeze_panes(1, 0)` |
+三条的要点（完整代码见参考文件）：
 
-**多级表头**冻结到表头最后一行之下（两行表头 → `freeze_panes = "A3"`），不是一律 `A2`。
+| 断言 | 判据 | 签名取值 |
+|---|---|---|
+| **X3 关闭网格线** | `sheetView/@showGridLines == "0"` | `table.showGridLines: false` |
+| **X5 隔行底纹** | 存在 `fgColor` 含 `F7F9FC` 的 fill，且被**偶数数据行**引用 | `table.zebraFill: "F7F9FC"` |
+| **X6 冻结首行** | `<pane ySplit="1" topLeftCell="A2" state="frozen"/>` | `table.freezeHeaderRow: true` |
 
-落地模板（openpyxl，逐行交替底纹 + 关网格 + 冻结，一次写完）：
+**边界**：用户明确指定版式时按用户（`override.userSpecWins`）；
+改既有文件时不适用（`override.existingFileConventionsWin`，既有文件约定优先）。
 
-```python
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+> <!-- nextclaw-mod: 2026-12-04 本节原为 70 行（含 openpyxl + xlsxwriter 两套落地码，
+>      色值硬编码在代码里）。已迁至 references/signature-code.md：
+>      判据与边界留在主文档，落地代码属细节。 -->
 
-wb = Workbook()
-ws = wb.active
-
-HEADER_FILL = PatternFill("solid", fgColor="F2F2F2")   # X4 表头底
-ZEBRA_FILL  = PatternFill("solid", fgColor="F7F9FC")   # X5 隔行底纹
-HEADER_FONT = Font(name="微软雅黑", size=11, bold=True) # X1/X2/X4
-BODY_FONT   = Font(name="微软雅黑", size=11)            # X1/X2
-
-ws.sheet_view.showGridLines = False                    # X3 关网格线（漏了 Excel 里全是灰格）
-ws.freeze_panes = "A2"                                 # X6 冻结首行（漏了往下一滚就丢列名）
-
-for c, title in enumerate(headers, start=1):           # 表头行
-    cell = ws.cell(row=1, column=c, value=title)
-    cell.font, cell.fill = HEADER_FONT, HEADER_FILL
-    cell.alignment = Alignment(horizontal="center", vertical="center")
-
-for r, row in enumerate(rows, start=2):                # 数据行
-    zebra = (r % 2 == 0)                               # 偶数数据行 → 底纹
-    for c, v in enumerate(row, start=1):
-        cell = ws.cell(row=r, column=c, value=v)
-        cell.font = BODY_FONT
-        if zebra:
-            cell.fill = ZEBRA_FILL
-```
-
-**判定顺序很重要**：`zebra` 用 `r % 2 == 0`（r 从 2 起，即第 1 条数据行不打底纹）。
-若从第 1 条数据行就开始打底纹，X5 的「被偶数数据行引用」判据会对不上——
-判据看的是**工作表行号**（表头是第 1 行，第一条数据是第 2 行）。
-
-xlsxwriter 路径同样是三行：
-
-```python
-ws.hide_gridlines(2)                                   # X3
-ws.freeze_panes(1, 0)                                  # X6
-fmt_zebra = wb.add_format({"bg_color": "#F7F9FC", "font_name": "微软雅黑", "font_size": 11})
-# 数据行逐行：if r % 2 == 0: ws.write_row(r - 1, 0, row, fmt_zebra)
-```
-
-**这三项都不受「用户指定版式」影响吗？** 受影响。用户明确说「要显示网格线」「不要冻结」
-「不要隔行色」时，按用户来（`override.userSpecWins`）。用户没说就必须落地——
-这是「没说」不是「不要」，签名默认值生效。
-
-**改既有文件时不适用**：既有工作簿沿用其原有约定（`override.existingFileConventionsWin`），
-不要因为签名要求关网格线就把用户原有文件的网格线关掉。判据看 `sheet_view.showGridLines`
-原值——它是什么就保持什么。
 
 #### 交付前跑版式门禁（X1–X7，可执行断言）
 
