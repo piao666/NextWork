@@ -26,7 +26,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 
 <!-- nextclaw-mod: 2026-11-26 路径更正。执行引擎的 cwd 是用户工作目录，不是仓库根；本文所有指向技能目录的路径一律写成 `$SKILLS_ROOT/...`（bash 里用双引号包住变量，Python 字符串里用 `os.environ['SKILLS_ROOT']` 展开）。裸 `SKILLs/...` 只在仓库根下 cd 过去才成立，照抄会找不到文件。 -->
 
-<!-- nextclaw-mod: 2026-11-26 实测可执行性。本客户端 Python 是 Windows embeddable（_pth），脚本目录不入 sys.path，`from helpers` / `from office.helpers` / `import defusedxml` 这类裸导入会失败，须按文末「引导写法」调用。见文末「本机实测可用 / 不可用」表。 -->
+<!-- nextclaw-mod: 2026-11-26 实测可执行性。本客户端 Python 是 Windows embeddable（_pth），脚本目录不入 sys.path，`from helpers` / `from office.helpers` / `import defusedxml` 这类裸导入会失败，须按文末「引导写法」调用。见文末「环境：先跑预检」节。 -->
 
 **本客户端可执行性速查**（以客户端默认的用户级运行时为准）：**`build_template.js` / `qa_deck.py` 是首选主路径，已验证可跑**；`pptxgenjs` **已装可用**（`SKILLs/pptx/node_modules` 下 4.0.1，手写脚本直接 `require`，见 [Creating with pptxgenjs](#creating-with-pptxgenjs--gotchas)）；`validate.py` / `clean.py` / `add_slide.py` / `apply_theme.js` 可用（Python 三个需引导）；`content_assert.py`（`$SKILLS_ROOT/office-base/`）可直连；`slide_text.py` / `thumbnail.py` / `soffice.py` 在默认运行时下不可用（`slide_text.py` 换随包运行时可跑）。<!-- nextclaw-mod: 2026-12-01 速查表补上 pptxgenjs 已装可用一行口径，防止读者把「速查表没提」误读成「不可用」而放弃生成 -->
 
@@ -324,7 +324,7 @@ Choose colors that match your topic — don't default to generic blue. Use these
       Your visual QA renders via LibreOffice, which substitutes fonts it doesn't have — and for some fonts
       the substitute has different widths, so your QA preview can show text overflow (or fit) that the real
       deck won't have.」
-     这个前提在本机**不成立**：同文件「本机实测可用 / 不可用」表明确 LibreOffice / soffice **不存在**；
+     这个前提在本机**不成立**：`soffice` 在客户机上不存在且装不上（见「环境：先跑预检」）；
      F-04 新增的 scripts/render_preview.ps1 走 PowerPoint COM → WPS COM → Edge headless 三级降级，
      前两档是**本体渲染**（由 PowerPoint / WPS 自己排版，字体替换问题根本不会发生）。
      因此「因为 LibreOffice 替换字体，所以 Georgia / Trebuchet MS / Impact 属于 QA 不可信字体」这条
@@ -372,7 +372,7 @@ Choose colors that match your topic — don't default to generic blue. Use these
 - **字体可用性是客户机侧的事**：雅黑 / Arial 在 Windows 上恒有，不必探测；用户点名要别的字体（如思源黑体、苹方）时，先确认该字体在客户机存在，不在就提示用户，**不要**静默替换成别的字体重出。
 
 <!-- nextclaw-mod: 2026-12-01 以下西文安全字体表是**上游原文保留**，仅作「有 LibreOffice + Poppler 环境时」的参考。
-     本机无 LibreOffice（见「本机实测可用 / 不可用」表），这四条结论在本机不适用：
+     本机无 LibreOffice（见「环境：先跑预检」），这四条结论在本机不适用：
      本体渲染下字体不会被替换，「QA-unreliable」这个分类在本机恒为空集。
      保留它是为了换环境（有 LibreOffice）时仍能查到判据，不直接删除上游内容。 -->
 
@@ -398,7 +398,40 @@ Choose colors that match your topic — don't default to generic blue. Use these
 | Body text | 14-16pt |
 | Captions | 10-12pt muted |
 
-**字号判定口径**（qa_deck.py G6 下限 / G7 上限）：正文字号必须落在 **14-24pt**（G7 判 > 24pt，G6 判 < 10pt）；标题 36-44pt 与大字报 60-72pt 不判上限。阈值来自 `signatures/general-deck.json` 的 `body.fontSizeMinPt` / `body.fontSizeMaxPt`，可用 `--signature` 换成用户指定的版式基线。
+**字号三层口径（三个「下限」不是一回事，别混用）**
+
+<!-- nextclaw-mod: 2026-12-04 新增。此前本节写「正文字号必须落在 14-24pt」读起来像硬要求，
+     但 qa_deck.py 实测 G6（<10pt）只是 warning、不阻断交付，G7（>24pt）才是 error。
+     结果是「11pt 正文字号到底会不会 FAIL」文档里查不到答案。三层分开写死。 -->
+
+| 层 | 数值 | 性质 | 谁判定 |
+|---|---|---|---|
+| **交付底线** | 正文 ≥ **9pt** | **不可破**，用户强求也要告知风险 | 人工（无脚本，见 [Delivery bottom lines](#delivery-bottom-lines-no-generation-path-may-go-below-these)） |
+| **编写建议** | 正文 14–16pt / 图注 10–12pt / 页脚 9pt | 推荐区间，可下调至 9pt | 无（Typography 表） |
+| **门禁阈值** | G6 判 **<10pt → warning**；G7 判 **>24pt → error** | **G6 不阻断交付**，G7 阻断 | `qa_deck.py` |
+
+**直接回答最常见的疑问**：
+
+- **11pt 正文不会 FAIL，甚至不触发 warning** —— G6 的下限是 **10pt**，11pt 在门禁看来完全正常
+  （已用 11pt 实测：G6=0 / G7=0）。它只是低于「编写建议」的 14pt，属于「不够好看」而非「不合格」。
+- **9–10pt 会触发 G6 warning，但仍不阻断交付**（退出码 0）。
+- **低于 9pt 才是交付底线问题** —— 但这条由人工判断，`qa_deck.py` 不会替你拦。
+- **超过 24pt 才 FAIL** —— G7 是 `level="error"`。但 30pt 的 stat-value、26pt 的目录序号
+  由 G7 的白名单放行，不要靠调大正文字号实现大字报。
+- **页脚 9pt / 图注 10pt 是合法文字** —— G6 有白名单放过 kicker / footer / page-num / source / meta。
+- **`--min-font-pt` / `--max-font-pt` 显式传参优先于签名**；用户指定版式时用
+  `--signature <用户签名>.json` 整体切换基线。
+
+阈值来源与「编写区间 vs 门禁线为何要分开」的完整理由，见
+`signatures/general-deck.json` 的 `qaGate.note` / `qaGate.rationale`。
+
+<!-- nextclaw-mod: 2026-12-04 本节三层口径已用 qa_deck.py 实测验证（同一份 deck 只改正文字号）：
+     9pt  → G6=1 (warning)，G7=0
+     11pt → G6=0，G7=0
+     即：11pt 连 warning 都不触发；9pt 触发 warning 但不 error。
+     实测命令（需绕开临时目录，直接调检查函数）：
+       qa_deck.check_font_size(geom, 10.0) / qa_deck.check_body_font_ceiling(geom, 24.0) -->
+
 
 ### Spacing
 
@@ -693,55 +726,67 @@ ls -1 "$PWD"/slide-*.jpg
 正确做法：
 
 - 改文件内容走 OOXML（解包 → 改 `ppt/slides/slideN.xml` → 打包），不需要 Office 运行。
-- 渲染预览图/PDF 用 Edge headless：`msedge --headless --screenshot="out.png" --window-size=1240,1754 "file:///<abs>/page.html"`。
+- 渲染预览图/PDF **优先用 `scripts/render_preview.ps1`**（PowerPoint COM → WPS → Edge 三级降级，
+  见 [Visual QA](#visual-qa)）。只有确实要自己拼 HTML 近似预览、或脚本不可用时才直接调 Edge headless：
+  `msedge --headless --screenshot="out.png" --window-size=1240,1754 "file:///<abs>/page.html"`。
+  **Edge 走的是非本体渲染（`native:false`），不得当成本体渲染声称** —— 它只还原文字内容与顺序，
+  不还原版面/字体/图片位置。
 - 真需要 COM 时：只对你打开的那个演示文稿调 `Presentation.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')` 探测，已存在实例时只操作自己的文稿。
 - **多子代理/多任务并发期间例外**：`GetActiveObject` 抓到的共享实例会被并行会话同时操作，一方崩溃/关簿殃及另一方（E2 真实事故：两个会话共用 KET 实例，0x800706BA 五连崩全走兜底）。并发时渲染用 `render_preview.ps1 ... -PrivateInstance`（跳过附着直接新建私有实例，已实测），手写 COM 时 `New-Object -ComObject`，用完只 `Close()` 自己的文稿；私有实例无用户文稿，进程残留由系统回收，仍然不写 `Quit()` 进同一条命令。见 office-base「并发与 COM 实例纪律」。
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
-### 本机实测可用 / 不可用（2026-11-26 首测；pptxgenjs 行 2026-11-30 复测更新；2026-12-02 升级为预检驱动）
+### 环境：先跑预检，不要照抄快照
 
-<!-- nextclaw-mod: 2026-12-02 F-13：本表定位为历史快照，当前可用性一律以
-     preflight.py --json 输出为准（见 Dependencies 节「如何判定」）。表内结论不回退
-     （pptxgenjs 已装可用等 2026-11-30/12-01 校正保留），但引用前先跑预检，不要照抄快照。 -->
+<!-- nextclaw-mod: 2026-12-04 重写本节，删除手工维护的 Node/Python 可用性表。
+     原因：该表至少在 Pillow 一项上已与实测不符（表里写「用户级未装」，实测 NextWork /
+     NextWorkTest 两份用户级运行时都有 PIL 13.0.0），且「用户级只有 lxml + python-docx」
+     这类绝对化断言一遇环境变化就错。preflight.py 每次现算，available 字段才是权威。 -->
 
-这张表是逐项跑出来的，**不要凭直觉改**；同样，**引用本表前先跑 `office-base/scripts/preflight.py --json`（或对你实际要用的包/解释器实测一次 require / import），表是快照不是免测通行证**——环境会变，旧「未装」记录可能已过期（pptxgenjs 即为例）。两个维度要分开看：Node 依赖装在仓库 `node_modules`（pptxgenjs 在 `SKILLs/pptx/node_modules`）；Python 依赖装在客户端自带的 `resources/python-win`（Windows embeddable，`_pth` 模式）。<!-- nextclaw-mod: 2026-12-01 补充「先实测再下结论」纪律，并标注 pptxgenjs 行已复测更新，防止旧快照被当成永久事实 -->
+改任何代码前先跑一次，**以其 JSON 输出为准**，不要自行多轮探路：
 
-**Node（仓库 `node_modules`，`require` 实测）**
+```bash
+"$PY" "$SKILLS_ROOT/office-base/scripts/preflight.py" --json
+```
 
-| 包 | 状态 | 用途 |
+判读方式：
+
+| 字段 | 用途 |
+|---|---|
+| `python_modules[<解释器>][<模块>].available` | 该解释器上这个包能不能 import（按解释器分列，两份运行时可能相反） |
+| `recommended_python_for` | 哪个解释器带这个模块（**直接给出路径，用那个解释器调用**） |
+| `node.modules` | `pptxgenjs` / `jszip` / `sharp` / `react` 的 `require` 实测结果 |
+| `system` | `soffice` / `msedge` / `pdftoppm` / PowerPoint + WPS 的 COM 注册表 |
+
+- **任一解释器可用即算可用**，用 `recommended_python_for` 给的那条路径调用；
+  只有全部解释器都缺，才走替代路径。
+- **不要现场 `pip install` / `npm install`** —— 客户机常离线。
+- **Node 依赖装在仓库 `node_modules`**（pptxgenjs 在 `SKILLs/pptx/node_modules`），
+  直接 `require`，不要重装。**Python 依赖装在客户端自带的 `resources/python-win`**。
+
+**已知的固有限制**（不随环境变，可以写死）：
+
+| 项 | 状态 | 影响 |
 |---|---|---|
-| `sharp` | 可用 | 图像处理 / SVG 栅格化 |
-| `jszip` | 可用 | 解包 / 读 XML（替代 `unzip`） |
-| `react` / `react-dom` | 可用 | 配合 `react-icons` 渲染 SVG |
-| `pptxgenjs` | **可用**（`SKILLs/pptx/node_modules` 下 4.0.1，`require` 返回 function，实测可 `new` + `writeFile`） | 生成新演示文稿的主路径。`scripts/build_template.js` 已封装；手写脚本时直接 require，别装 |
-| `react-icons` | 未装 | 图标源。没有时用 `sharp` 画几何图形，或请用户装 |
-| `playwright` | 未装（如需此结论请先实测 require 一次） | HTML→PPTX 这条辅助工作流不可走；**生成 PPT 不受影响**，直接走 `pptxgenjs` / `build_template.js` 主路径 <!-- nextclaw-mod: 2026-12-01 去掉「整条断掉」措辞：缺的是辅助路径，不是任务本身，防止模型据此放弃 --> |
-
-**Python —— 两份运行时，能力不同，别混**
-
-本机存在两份 Windows embeddable Python，同一段 `import` 结果可能相反：
-
-| 模块 | 随包 `resources/python-win` | 用户级 `%APPDATA%/*/runtimes/python-win`（客户端优先使用） |
-|---|---|---|
-| `lxml` | 可用 | 可用 |
-| `python-pptx` | **可用** | **未装** |
-| `Pillow` | **可用** | **未装** |
-| `defusedxml` | 未装（`$SKILLS_ROOT/office-base/vendor/` 有随包副本） | 未装（同上） |
-
-**这意味着：** 用随包解释器时 `slide_text.py` 能跑（实测输出正常 markdown）；用用户级解释器时报 `No module named 'pptx'`。文档正文按**用户级那份**（客户端默认）写，所以正文标注 `slide_text.py` 不可用；若你确认调用的是随包那份，它可以跑。
-
-**系统级工具**
-
-| 工具 | 状态 | 影响 |
-|---|---|---|
-| LibreOffice / `soffice` | **不存在** | PPTX→PDF 转换、legacy `.ppt` 转换全断 |
-| Poppler / `pdftoppm` | **不存在** | PDF→图片。要出图走 `scripts/render_preview.ps1`（PowerPoint COM / WPS / Edge headless） |
+| LibreOffice / `soffice` | 客户机上不存在，装不上 | PPTX→PDF、legacy `.ppt` 转换全断。转图走 `scripts/render_preview.ps1` |
+| Poppler / `pdftoppm` | 不存在 | PDF→图片走 `render_preview.ps1`（COM 优先 → WPS → Edge 兜底） |
 | `zip` 命令 | 不存在（`unzip` 有） | 重打包用 `zipfile` / `jszip`，别用 `zip -XrDy` |
+| `defusedxml` | 各运行时均未装 | 用 `$SKILLS_ROOT/office-base/vendor/` 的随包副本 |
 
-**盘上还有第二份 Python**：`$SKILLS_ROOT/office-base` 与部分运行路径用的是 `%APPDATA%/*/runtimes/python-win`（用户级，`appendPythonRuntimeToEnv` 会把它排在随包版本前面），两者内容不同：用户级那份只有 `lxml` + `python-docx`，随包那份还有 `python-pptx` + `Pillow` + `pypdf` 等。**判断「能不能跑」请以你实际调用的那个解释器为准，不要只测一个就下结论。**
+**这份能力判定回答的是「什么能跑」，不是「哪个包有」。** 后者表会过期，预检不会。
 
-**`msedge` 不在 PATH 里**，用 Edge 时必须给绝对路径：
+**缺辅助包 ≠ 任务做不了**（这条最重要，别因为探测到 `false` 就放弃任务）：
+
+| 缺什么 | 影响的是 | 不影响 |
+|---|---|---|
+| `playwright` 未装 | HTML→PPTX 这条**辅助**工作流 | **生成 PPT 本体**，走 `pptxgenjs` / `build_template.js` 主路径即可 |
+| `react-icons` 未装 | 图标源 | 用 `sharp` 画几何图形，或请用户提供图标 |
+| `python-pptx` 缺失 | `slide_text.py`（导文本核对） | 用纯标准库 `zipfile` + `ElementTree`，或 node 的 `jszip` 读（见「替代路径」） |
+| `soffice` / `pdftoppm` 缺失 | PPTX→PDF→图片这条转换链 | 用 `render_preview.ps1` 的 COM 本体渲染 |
+
+**探测到 `available:false` 只说明该走替代路径，不构成放弃任务的理由。**
+
+**`msedge` 不在 PATH 里**，用 Edge 时必须给绝对路径（或从 preflight 的 `system.msedge.path` 取）：
 
 ```bash
 "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --screenshot="out.png" --window-size=1240,1754 "file:///C:/abs/page.html"

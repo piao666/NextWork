@@ -426,9 +426,13 @@ PY="$PYTHON"   # 或 "%APPDATA%/*/runtimes/python-win/python.exe"
 
 1. **Word COM → PDF → 图片**（首选，真正渲染 DOCX 本体）：
    ```powershell
-   $word = $null
-   try { $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }
-   catch { $word = New-Object -ComObject Word.Application }
+   # 默认新建私有实例：并发时 GetActiveObject 抓共享实例会被并行会话互相殃及
+   # （实测 0x800706BA 连崩）。确认无并发且需复用已开实例时才改用 GetActiveObject。
+   $word = New-Object -ComObject Word.Application
+   $word.Visible = $false
+   $word.DisplayAlerts = 0
+   # —— 无并发时可用这个替代上面三行 ——
+   # $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
    $doc = $null
    try {
        $doc = $word.Documents.Open($src, $false, $true)   # ReadOnly=$true
@@ -439,63 +443,22 @@ PY="$PYTHON"   # 或 "%APPDATA%/*/runtimes/python-win/python.exe"
    ```
    **PDF → PNG 必须用 Windows 自带的 WinRT PDF 渲染器，不要用 Edge 打开 PDF**：
    `msedge --screenshot` 打开 `file:///...pdf` 只输出一张空白页（实测；Edge headless 不带
-   PDF 插件）。下面的脚本实测可跑（2026-11-30，`doc.docx` → 1 页 1240px PNG，内容完整），
-   直接抄用、只改开头两个路径，**不要现场重写**。
-   **必须用 Windows PowerShell 5.1 执行**（PowerShell 7 加载不到这些 WinRT 类型）：
+   PDF 插件）。**这段已固化为共享脚本，不要现场重写**（docx / xlsx 共用同一个）：
 
    ```powershell
-   # 存成 render_pdf.ps1，然后：
-   # & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File render_pdf.ps1
-   $ErrorActionPreference = 'Stop'
-   Add-Type -AssemblyName System.Runtime.WindowsRuntime
-   $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-   $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
-   $null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]
-   $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
-   $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
-
-   $pdfPath = 'C:\abs\out.pdf'
-   $outDir  = 'C:\abs\preview'
-   if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
-
-   # 取 AsTask 重载：泛型（IAsyncOperation<T>）与无返回值（IAsyncAction）必须分开取，
-   # 混用会报「无法将 ComObject 转换为 IAsyncOperation`1」。
-   $m = [System.WindowsRuntimeSystemExtensions].GetMethods()
-   $asTaskGeneric = ($m | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-       $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-   $asTaskAction  = ($m | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-       $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
-
-   function Await($op, $t) {
-       $task = $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result
-   }
-   function AwaitAction($action) { $asTaskAction.Invoke($null, @($action)).Wait() }
-
-   $file   = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
-   $pdfDoc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-   for ($i = 0; $i -lt $pdfDoc.PageCount; $i++) {
-       $page   = $pdfDoc.GetPage($i)
-       $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
-       $opts   = [Windows.Data.Pdf.PdfPageRenderOptions]::new()
-       $opts.DestinationWidth = [uint32]1240
-       AwaitAction ($page.RenderToStreamAsync($stream, $opts))
-       $stream.Seek(0)
-       $reader = [Windows.Storage.Streams.DataReader]::new($stream)
-       $size   = [uint32]$stream.Size
-       Await ($reader.LoadAsync($size)) ([uint32]) | Out-Null
-       $bytes = New-Object byte[] $size
-       $reader.ReadBytes($bytes)
-       $out = Join-Path $outDir ('page-{0:D2}.png' -f ($i + 1))
-       [System.IO.File]::WriteAllBytes($out, $bytes)
-       $reader.Dispose(); $stream.Dispose()
-       Write-Output $out
-   }
-   # WinRT 在进程退出时偶发 0xC0000005（access violation，退出码 -1073741819），
-   # PNG 其实已经写完了。普通 `exit 0` 压不住，必须用 Environment.Exit(0)。
-   [Environment]::Exit(0)
+   & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+       -NoProfile -ExecutionPolicy Bypass `
+       -File "$env:SKILLS_ROOT/office-base/scripts/render_pdf.ps1" `
+       -PdfPath "<abs>.pdf" -OutDir "<abs>/_preview" -Pages "1-3,7"
    ```
-   两个坑已踩过：`PdfPage` **没有** `Close()` 方法（调了报 MethodNotFound）；
-   `RenderToStreamAsync` 返回的是非泛型 `IAsyncAction`，不能走泛型 `Await`。
+
+   > 三个必须给的条件（缺一个就跑不起来）：
+   > ① **Windows PowerShell 5.1**（PowerShell 7 加载不到 WinRT 类型）；
+   > ② **`-ExecutionPolicy Bypass`**（否则被执行策略拦住）；
+   > ③ 脚本本身带 **UTF-8 BOM**（5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，中文注释打断语法）。
+   > 脚本末行输出 `RENDER_SUMMARY {...}`，`renderer:"winrt-pdf"` / `native:true`。
+   > 两个已踩过的坑也固化在脚本里：`PdfPage` **没有** `Close()`；
+   > `RenderToStreamAsync` 返回非泛型 `IAsyncAction`，不能走泛型 `Await`。
 2. **WPS 文字 COM**（次选，同样渲染本体）：ProgID `KWPS.Application`（文字）。
    方法名与上面一致（`Documents.Open` / `ExportAsFixedFormat` / `Close`）。
 3. **Edge headless 渲染 HTML 等价预览**（兜底）：把段落/表格还原成 HTML 再截图

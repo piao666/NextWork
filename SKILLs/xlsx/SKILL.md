@@ -39,7 +39,7 @@ license: Complete terms in LICENSE.txt
      **pandas 与 markitdown 未预装**。评测 test 包曾因构建机残留缺失而缺 openpyxl，旧断言把 import 失败的模型
      误导去现场 pip install（客户端常离线，装不上）。改为实测口径 + 随包 python 权威发现路径。 -->
 > **依赖以随包 python 实测为准，不假设、不现场安装。** 随包 python 位于仓库 `resources/python-win/python.exe`
-> （安装后为 `<app>/resources/python-win/python.exe`；客户端默认运行时同构，见下文「本机实测」节）。
+> （安装后为 `<app>/resources/python-win/python.exe`；客户端默认运行时同构，见下文「环境：先跑预检」节）。
 > 它已带 **openpyxl 3.1.5、xlsxwriter 3.3.1**、python-docx、python-pptx、lxml、pdfplumber 等
 > （完整钉住清单：仓库 `scripts/python-skill-requirements.json`）。
 > **`pandas`、`markitdown` 未预装** —— 需要时先 `find_spec` 探测再决定路线，不得假设存在。
@@ -144,7 +144,15 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
        版式登记成结构化取值，字段命名对齐 docx 签名风格（id/label/extends/domain/when/fonts/body/
        heading/table/footer/figure/checklist）。其中 override 节落实本文件第 42 行
        「Editing an existing file: match its conventions exactly」——既有文件的约定优先于签名。 -->
-- **Zero formula errors.** Never ship while `recalc.py` reports `errors_found`; the one exception is under `not_computed` below. If you think an error predates you, prove it: load the *original* with `data_only=True` and look at that cell. An error you introduced looks exactly like one you inherited.
+- **Zero formula errors.** <!-- nextclaw-mod: 2026-12-04 上游原文是「Never ship while `recalc.py`
+  reports `errors_found`」——但 recalc.py 依赖 soffice，本机没有且装不上，这条等于要求一个
+  跑不起来的步骤。改为「读回自检」，这是本机唯一能证明公式没坏的路径。上游原文保留在
+  「Recalculate」节供换环境参考。 -->
+  本机无 LibreOffice，`recalc.py` 跑不了（见「公式重算：这条路是死的」），
+  **改走读回自检**：用 openpyxl 重开产物，逐个公式核 `data_only=True` 是否可读、
+  抽样 2–3 个算式手算核对结果；交付说明写明「公式已读回核对，未做引擎级重算」。
+  如果你在**有 LibreOffice 的环境**，正常跑 `recalc.py` 并要求 `errors_found` 为空。
+  区分「我引入的错」和「我继承的错」的方法不变：用 `data_only=True` 读**原始文件**看那个格子。
 - **Use formulas, never hardcoded results.** Write `sheet['B10'] = '=SUM(B2:B9)'`, not the Python-computed total. The sheet must recalculate when its inputs change.
 - **Follow the user's spec literally.** Exact tab names, exact column headers, and the formula they spelled out. A redesign that computes something else fails, however elegant.
 - **Document every assumption and hardcoded number** where the reader will see it — a cell comment, or an adjacent cell at a table's end. Cite a real source when one exists (`Source: Company 10-K, FY2024, Page 45, Revenue Note, [SEC EDGAR URL]`); when the number came from the user, say so plainly.
@@ -197,9 +205,15 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
 
 1. **Excel COM → PDF → 图片**（首选，真正渲染 XLSX 本体）：
    ```powershell
-   $excel = $null
-   try { $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application') }
-   catch { $excel = New-Object -ComObject Excel.Application }
+   # 默认新建私有实例：多任务/多子代理并发时，GetActiveObject 抓到的共享实例会被
+   # 并行会话同时操作，一方崩溃或关簿会殃及另一方（实测 0x800706BA 连崩）。
+   # 只有在**确认当前无并发**、且用户希望复用已开实例时，才改用 GetActiveObject 附着
+   # （见下方注释），且仍然只 Close() 自己的工作簿。
+   $excel = New-Object -ComObject Excel.Application
+   $excel.Visible = $false
+   $excel.DisplayAlerts = $false
+   # —— 无并发时可用这个替代上面三行 ——
+   # $excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
    $wb = $null
    try {
        $wb = $excel.Workbooks.Open($src, 0, $true)      # ReadOnly=$true
@@ -209,16 +223,22 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
    }
    ```
    **PDF → PNG 必须用 Windows 自带的 WinRT PDF 渲染器，不要用 Edge 打开 PDF**：
-   `msedge --screenshot` 打开 `file:///...pdf` 只渲染出空白页（实测）。用
-   `Windows.Data.Pdf.PdfDocument` 的 `RenderToStreamAsync` 逐页渲染，**必须用
-   Windows PowerShell 5.1 跑**（PowerShell 7 加载不到这些 WinRT 类型）：
-   `& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File render_pdf.ps1`。
-   取 `AsTask` 重载时注意 `RenderToStreamAsync` 返回非泛型 `IAsyncAction`（与
-   `LoadFromFileAsync` 的 `IAsyncOperation<>` 不同）；`PdfPage` 没有 `Close()`。
-   docx 技能里有一份可直接抄的完整 `Await` 写法，见
-   `$SKILLS_ROOT/docx/SKILL.md`「产物本体渲染门禁」节。
-   导 PDF 前如需避免列被切到第二页，可设 `$wb.PageSetup.Zoom = $false;
-   $wb.PageSetup.FitToPagesWide = 1`（只改内存副本，**不要保存**，更不要改用户的源文件分页设置）。
+   `msedge --screenshot` 打开 `file:///...pdf` 只渲染出空白页（实测）。
+   **不要现场重写这段渲染代码** —— 已固化为共享脚本，docx 与 xlsx 共用同一个：
+
+   ```powershell
+   & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+       -NoProfile -ExecutionPolicy Bypass `
+       -File "$env:SKILLS_ROOT/office-base/scripts/render_pdf.ps1" `
+       -PdfPath "<abs>.pdf" -OutDir "<abs>/_preview" -Pages "1-3,7"
+   ```
+
+   > 两个必踩的点已固化在脚本里：必须用 **Windows PowerShell 5.1**（PowerShell 7 加载不到
+   > WinRT 类型）；脚本必须带 **UTF-8 BOM**（5.1 读无 BOM 的 UTF-8 会按 ANSI 解析，
+   > 中文注释会打断语法）。`-ExecutionPolicy Bypass` 也必须给，否则被执行策略拦住。
+   > 脚本最后一行输出 `RENDER_SUMMARY {...}`，`native:true` / `renderer:"winrt-pdf"`。
+   > 导 PDF 前如需避免列被切到第二页，可设 `$wb.PageSetup.Zoom = $false;
+   > $wb.PageSetup.FitToPagesWide = 1`（只改内存副本，**不要保存**，更不要改用户的源文件分页设置）。
 2. **WPS 表格 COM**（次选）：ProgID `KET.Application`，方法名同上。
 3. **Edge headless 渲染 HTML 等价预览**（兜底）：把 sheet 单元格按行列还原成 HTML 表格再截图。
    **这一级必须在回复里显式标注「非本体渲染」** —— 它还原的是数据网格，不还原真实行高、
@@ -285,7 +305,13 @@ until Excel opens the file.
 
 - **Reading a model takes two loads.** `data_only=True` yields cached values with the formulas gone; the default yields formula strings with no values. One pass cannot give you both.
 - **`data_only=True` is destructive if you save.** That workbook has no formulas left, so saving replaces every one with a literal — permanently.
-- **`data_only=True` on a file openpyxl just wrote returns `None` everywhere** — run `recalc.py` first. (A formula whose result is `""` also reads back as `None`.)
+- **`data_only=True` on a file openpyxl just wrote returns `None` everywhere.** <!-- nextclaw-mod: 2026-12-04 上游原文是「run `recalc.py` first」，本机没有 soffice 跑不了，改为本机可行的读回自检。 -->
+  刚写完的文件里只有公式字符串、没有缓存值，所以任何按缓存值读的方式都得到 `None`。
+  本机没有 LibreOffice，无法靠引擎重算填缓存 —— **正确的做法是重开产物做结构核对**
+  （公式字符串在不在、引用范围对不对、有没有 `#REF!`/`#NAME?` 的静态痕迹），
+  并把「缓存值需在 Excel / WPS 打开后自动生成」写进交付说明。**不要自己算好再写死值**
+  （见上条「Use formulas, never hardcoded results」）。
+  （顺带一提：公式结果为 `""` 的格子同样读回 `None`，别把它当缺失。）
 - **Merged cells: write the top-left anchor only.** Every other cell in the range is a `MergedCell` whose `.value` is read-only.
 - **`.xlsm` loses its macros unless you pass `keep_vba=True`** to `load_workbook`.
 - **A sheet name containing a space must be quoted** in a cross-sheet reference: `='Assumptions Inputs'!$B$5`. Unquoted, it evaluates to `#VALUE!`.
@@ -343,38 +369,40 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 执行层已强制：把 Office COM 创建与 `Quit` 写进同一条命令会在运行前被拒绝。
 
-### 本机实测可用 / 不可用（2026-11-27 复测更正）
+### 环境：先跑预检，不要照抄清单
 
-<!-- nextclaw-mod: 2026-11-27 更正上一版的错误陈述。原文写「openpyxl/pandas 全部缺席」，
-     实测客户端默认解释器（%APPDATA%/*/runtimes/python-win）里
-     openpyxl 3.1.5 / pandas 3.1.0 / xlsxwriter 3.3.1 **全部可用**。
-     错误陈述会把模型推离正路：本轮 xlsx 任务模型既没用 openpyxl 也没用 SheetJS，
-     而是自己写 PowerShell 直接拆 OOXML zip（create-price-filter-workbook.ps1），
-     绕过全部读回自检。判断可用性一律以**实际调用的解释器**为准，不要照抄清单。 -->
+<!-- nextclaw-mod: 2026-12-04 重写本节，删除手工维护的「本机实测可用/不可用」快照表。
+     原因：该表在 2026-11-27 与 2026-12-01 两次被环境变化打脸（pandas 先说可用后说未装、
+     Pillow 在不同运行时上结论相反），每次都要回改文档。preflight.py 每次现算，
+     输出的 available 字段才是权威。表会过期，预检不会。 -->
 
-可用（`node` 可直接 `require`）：
+改任何代码前先跑一次，**以其 JSON 输出为准**，不要自行多轮探路：
 
-- **`xlsx`**（SheetJS）— 建表、读写、公式字符串、中文表名与单元格文本。
+```bash
+"$PY" "$SKILLS_ROOT/office-base/scripts/preflight.py" --json
+```
 
-可用（客户端默认 Python，2026-11-27 实测 `import` 成功）：
+判读方式：
 
-<!-- nextclaw-mod: 2026-12-01 更正 pandas 口径：2026-11-27 的「pandas 3.1.0 可用」测的是当时客户端运行时；
-     2026-12-01 实测**随包 python（resources/python-win）没有 pandas**（也没有 markitdown）。
-     随包 python 已带 openpyxl 3.1.5 / xlsxwriter 3.3.1 / python-docx / python-pptx / lxml / pdfplumber 等
-     16 项（钉住清单 scripts/python-skill-requirements.json）。pandas 一律先探测再决定，不得假设存在。 -->
+| 字段 | 用途 |
+|---|---|
+| `python_modules[<解释器>][<模块>].available` | 该解释器上这个包能不能 import |
+| `recommended_python_for` | 哪个解释器带这个模块（**直接给出路径，用那个解释器调用**） |
+| `node.modules` | `xlsx`(SheetJS) / pptxgenjs / jszip / sharp / react 的 `require` 实测 |
+| `system` | `soffice` / `msedge` / `pdftoppm` / 三套 Office COM 注册表 |
 
-- **`openpyxl` 3.1.5**、**`xlsxwriter` 3.3.1**（随包 python 实测已带；完整清单见仓库 `scripts/python-skill-requirements.json`）。
-  **权威发现路径**：优先 `resources/python-win/python.exe`（安装目录为 `<app>/resources/python-win/python.exe`）；
-  客户端默认运行时为 `"$PYTHON"`（权威），未注入时用 `%APPDATA%/*/runtimes/python-win/python.exe`。**不要裸 `python`**
-  （PATH 上可能是别的解释器）。**系统 python 缺包不代表随包 python 缺包，必须用随包 python 实测。**
-- **`pandas`** — 2026-11-27 曾在客户端默认运行时实测可用（3.1.0），但**随包 python 未预装**（2026-12-01 实测）。
-  用前 `"$PYTHON" -c "import importlib.util; print(importlib.util.find_spec('pandas'))"` 探测，
-  `None` 即改走 openpyxl 路线，不要现场 pip install。
+- **任一解释器可用即算可用**，用 `recommended_python_for` 给的那条路径调用；
+  只有全部解释器都缺，才走替代路径。
+- **不要裸 `python`**（PATH 上可能是别的解释器）。**系统 python 缺包不代表随包 python 缺包。**
+- **不要现场 `pip install` / `npm install`** —— 客户机常离线。
+- `available:false` 时按替代路径走（见「公式重算：这条路是死的」与「校验替代」）。
 
-不可用，且**装不上** —— 不要浪费时间探测：
+**已知的固有限制**（这些不随环境变，可以写死）：
 
-- **`markitdown`** — 命令与包均缺席（随包 python 亦未预装）。
-- **LibreOffice / `soffice`** — 没有公式重算能力。
+- **`soffice` / LibreOffice 在客户机上不存在，且装不上** —— 所以 `recalc.py` 这条重算路径
+  恒不可用，公式缓存值只能靠 Excel / WPS 打开时生成。见「公式重算：这条路是死的」。
+- **`markitdown` 未预装**，需要时用 openpyxl 自己读。
+- **`pandas` 不在随包依赖清单里**，用前必须按预检结果判断，缺时改走 openpyxl 逐行读写。
 
 ### 改已有 xlsx：先探查，再动手（强制）
 
@@ -733,11 +761,13 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
 
 ### 上游脚本与文档的可用性说明
 
-<!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「validate.py 本机跑不起来」不成立；recalc.py 确实不可用（依赖 soffice）。
-     2026-11-27 再次更正：上一版写「openpyxl 仅随包有、pandas 两份都未装」也不成立 ——
-     客户端默认解释器实测 openpyxl 3.1.5 / pandas 3.1.0 / xlsxwriter 3.3.1 全部可用。
-     该错误陈述导致模型放弃 openpyxl 正路，改自写 PowerShell 拆 OOXML zip。 -->
-- **校验可用**：走 `$SKILLS_ROOT/office-base/validate.py`（xlsx 分支做 XML 良构检查并明示未做 XSD 校验）+ `content_assert.py`，两份客户端运行时均实测可直连。上游 `scripts/office/validate.py` 保留但不再推荐。
+<!-- nextclaw-mod: 2026-12-04 精简本节：删掉「哪个包可用/不可用」的论断（那属于环境事实，
+     以 preflight.py 输出为准，见「环境：先跑预检」）。本节只保留「上游脚本的行为与
+     本仓替代」——这些是固定事实，不随环境变。
+     历史教训：本节曾三次写错可用性结论（「validate.py 跑不起来」「openpyxl 仅随包有」
+     「pandas 两份都未装」），每次都导致模型放弃正路、自写 PowerShell 拆 OOXML zip。 -->
+- **校验** —— 用 `$SKILLS_ROOT/office-base/validate.py`（xlsx 分支做 XML 良构检查，
+  并**明示未做 XSD 校验**）+ `content_assert.py`。上游 `scripts/office/validate.py` 保留但不推荐。
   <!-- nextclaw-mod: 2026-11-27 第 4 道门禁 --expect-title 对 xlsx 的口径说明（实测假阴性修复）：
        xlsx 的开头文本按「工作簿 sheet 顺序 + 行列序」取（首 sheet 通常是总览，不是明细），
        与 docx 取首段同理。多 sheet 工作簿传首 sheet 标题片段（如「销售分析报表」），
@@ -745,14 +775,13 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
        旧实现只读 sharedStrings，xlsxwriter 产物无该 part 时恒空串误报，已修。 -->
   多 sheet 工作簿跑标题断言时，`--expect-title` 传**首 sheet（总览）的标题片段**：
   `"$PY" "$SKILLS_ROOT/office-base/content_assert.py" out.xlsx --expect-title "销售分析报表"`
-- **`scripts/recalc.py` 不可用**：依赖 LibreOffice（`soffice`），本机没有。**但这不影响写公式**，见上文「公式重算」节。
-- **`openpyxl` 可用**（随包 python 实测已带 3.1.5）：上游 openpyxl 示例可以照用，
-  只需用随包 python（`"$PYTHON"` / `resources/python-win/python.exe`）调解释器，不要裸 `python`。
-  <!-- nextclaw-mod: 2026-12-01 pandas 从「可用」清单移出：随包 python 未预装，先探测再决定（见「本机实测」节）。
-       SheetJS 定位同步收窄为「从零新建纯数据」，样式/编辑已有走 Python（见「SheetJS 与 Python 的分流」节）。 -->
-  `pandas` 未预装，上游 pandas 示例先探测再用。SheetJS 只是从零新建**纯数据**工作簿的 Node 侧等价选择
-  （社区版无样式能力）；openpyxl / SheetJS 的「全量重写」都保不住 WPS 私有部件，
-  编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
+- **`scripts/recalc.py` 本机恒不可用** —— 它依赖 `soffice`，而客户机上没有 LibreOffice 且装不上。
+  **这不影响写公式**：派生列照样写公式，只是缓存值要等 Excel / WPS 打开才生成。
+  见「公式重算：这条路是死的」。
+- **上游 openpyxl 示例可以照用** —— 只需用预检给出的那个解释器路径调用，不要裸 `python`。
+- **上游 pandas 示例要先探测** —— `pandas` 不在随包依赖清单里，缺时改走 openpyxl 逐行读写。
+- **SheetJS 只用于「从零新建纯数据工作簿」** —— 社区版无样式能力；openpyxl / SheetJS 的
+  「全量重写」都保不住 WPS 私有部件，编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
 
 ### 插图 anchor：必须 oneCellAnchor + 显式 ext（禁止裸 twoCellAnchor）
 
