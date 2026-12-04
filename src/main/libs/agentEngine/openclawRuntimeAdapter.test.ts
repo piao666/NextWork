@@ -5,7 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 // 断网闸门用例要改 `net.isOnline()` 的返回值（vi.spyOn）—— 直接 import 拿到的是
 // 上面 vi.mock 工厂造的那个对象，spy 改的就是被测代码看到的那一个。
-import { net } from 'electron';
+import { BrowserWindow, net } from 'electron';
 import { describe, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -20801,4 +20801,92 @@ test('a user-requested stop still lands no timeout error', async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-04 方案 A：扫描完成事件带上本次扫描的增量
+// 空转扫描（没有候选会话、不调模型）也会发完成事件；此前事件不带结果，渲染层只能
+// 每次都刷新提案列表。测试机 13 个工作区 × 1 分钟周期 ⇒ 平均每 4~5 秒一次刷新请求。
+//
+// 被测的是 cron 事件载荷 → 渲染层 IPC 载荷的转换。cron 事件不经过 handleAgentEvent
+// （那条路径处理的是 runId / sessionKey / stream 这类字段），外层分发器看到
+// event === 'cron' 后直接把 payload 交给 notifySkillHistoryScanFinished，所以这里直接调它。
+// ---------------------------------------------------------------------------
+describe('扫描完成事件的转发（notifySkillHistoryScanFinished）', () => {
+  type ScanAdapter = OpenClawRuntimeAdapter & {
+    notifySkillHistoryScanFinished(payload: unknown): void;
+  };
+  const scanPayload = (extra: Record<string, unknown> = {}) => ({
+    jobId: 'job-scan',
+    action: 'finished',
+    job: {
+      id: 'job-scan',
+      declarationKey: 'skill-history-scan:main',
+      name: 'skill-history-scan-main',
+      agentId: 'main',
+      payload: { kind: 'skillHistoryScan' },
+    },
+    ...extra,
+  });
+
+  /** 起一个只带一个假窗口的适配器，返回它收到的「扫描完成」IPC 载荷。 */
+  const collectScanFinished = (payload: unknown): unknown[] => {
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+    const fakeWindow = {
+      isDestroyed: () => false,
+      webContents: {
+        send: (channel: string, data: unknown) => sent.push({ channel, payload: data }),
+      },
+    };
+    const spy = vi.spyOn(BrowserWindow, 'getAllWindows').mockReturnValue([fakeWindow as never]);
+    try {
+      const { store } = createReconcileStore([]);
+      const adapter = new OpenClawRuntimeAdapter(store, {}) as ScanAdapter;
+      adapter.notifySkillHistoryScanFinished(payload);
+    } finally {
+      spy.mockRestore();
+    }
+    return sent
+      .filter((entry) => entry.channel === 'skillWorkshop:historyScanFinished')
+      .map((entry) => entry.payload);
+  };
+
+  test('空转扫描：三个数都是 0 也照常转发，由渲染层决定不刷新', () => {
+    expect(collectScanFinished(scanPayload({
+      skillHistoryScan: { reviewedSessions: 0, ideasFound: 0, scannedWorkspaces: 0 },
+    }))).toEqual([
+      { agentId: 'main', reviewedSessions: 0, ideasFound: 0, scannedWorkspaces: 0 },
+    ]);
+  });
+
+  test('有产出的扫描：三个数原样透传', () => {
+    expect(collectScanFinished(scanPayload({
+      skillHistoryScan: { reviewedSessions: 20, ideasFound: 4, scannedWorkspaces: 2 },
+    }))).toEqual([
+      { agentId: 'main', reviewedSessions: 20, ideasFound: 4, scannedWorkspaces: 2 },
+    ]);
+  });
+
+  test('引擎没给增量（旧版本 / 执行失败）：只带 agentId，渲染层按未知处理照旧刷新', () => {
+    expect(collectScanFinished(scanPayload())).toEqual([{ agentId: 'main' }]);
+  });
+
+  test('增量残缺或非数字：当作没给，不带残缺的数字', () => {
+    // 残缺的载荷若被透传，渲染层可能把「只带了两个 0」误读成空转而漏掉真实变化。
+    expect(collectScanFinished(scanPayload({
+      skillHistoryScan: { reviewedSessions: 0, ideasFound: 0 },
+    }))).toEqual([{ agentId: 'main' }]);
+    expect(collectScanFinished(scanPayload({
+      skillHistoryScan: { reviewedSessions: '3', ideasFound: 1, scannedWorkspaces: 1 },
+    }))).toEqual([{ agentId: 'main' }]);
+  });
+
+  test('不是扫描任务的完成事件、或不是完成动作：不转发', () => {
+    expect(collectScanFinished({
+      jobId: 'job-other',
+      action: 'finished',
+      job: { id: 'job-other', declarationKey: 'heartbeat:main', agentId: 'main', payload: { kind: 'heartbeat' } },
+    })).toEqual([]);
+    expect(collectScanFinished(scanPayload({ action: 'started' }))).toEqual([]);
+  });
 });

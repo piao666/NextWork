@@ -15202,8 +15202,14 @@ this.logAssistantModelLabel(
    *
    * 注意判据用 `startsWith('skill-history-scan')` 而不是全等：declarationKey 是
    * `skill-history-scan:<agentId>`，多 agent 配置下每个空间一份，全等会把其他空间的
-   * 扫描漏掉。payload 不带扫描结果（审了几个/出了几条提案），渲染层拿到事件自己拉
-   * 列表即可——引擎热着时 list 只有 ~50ms。
+   * 扫描漏掉。
+   *
+   * 【2026-12-04 方案 A】事件现在带上本次扫描的增量。此前 payload 不带扫描结果，渲染层
+   * 拿到事件只能无条件拉一次列表 —— 空转扫描（没有候选会话、不调模型）也不例外。测试机
+   * 13 个工作区 × 1 分钟周期时，平均每 4~5 秒就有一次空转完成，列表接口一天被打了 466 次。
+   * 现在把引擎给的 `skillHistoryScan`（审阅会话数 / 提案数 / 扫描工作区数）原样透传，
+   * 渲染层用 `shouldRefreshAfterHistoryScan` 决定要不要刷新。引擎没给这个字段（旧版本 /
+   * 执行失败）时不带，渲染层按「未知」处理 = 照旧刷新，不会漏掉真实变化。
    */
   private notifySkillHistoryScanFinished(payload: unknown): void {
     if (!isRecord(payload) || payload.action !== 'finished') return;
@@ -15211,7 +15217,19 @@ this.logAssistantModelLabel(
     const declarationKey = typeof job?.declarationKey === 'string' ? job.declarationKey : '';
     if (!declarationKey.startsWith('skill-history-scan')) return;
     const agentId = typeof job?.agentId === 'string' ? job.agentId.trim() : '';
-    const scanPayload = agentId ? { agentId } : {};
+    const scanResult = isRecord(payload.skillHistoryScan) ? payload.skillHistoryScan : null;
+    const readCount = (value: unknown): number | undefined =>
+      typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    const reviewedSessions = readCount(scanResult?.reviewedSessions);
+    const ideasFound = readCount(scanResult?.ideasFound);
+    const scannedWorkspaces = readCount(scanResult?.scannedWorkspaces);
+    const scanPayload = {
+      ...(agentId ? { agentId } : {}),
+      // 三个数要么齐全要么都不带：判定函数把「缺失」视为未知，残缺的载荷等同于未知。
+      ...(reviewedSessions !== undefined && ideasFound !== undefined && scannedWorkspaces !== undefined
+        ? { reviewedSessions, ideasFound, scannedWorkspaces }
+        : {}),
+    };
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
         win.webContents.send(SkillWorkshopIpcChannel.HistoryScanFinished, scanPayload);

@@ -65,6 +65,16 @@ export type CronEvent = {
   runId?: string;
   nextRunAtMs?: number;
   triggerFired?: boolean;
+  /**
+   * 【2026-12-04】技能自进化扫描的本次增量，仅 `finished` 且任务类型为 skillHistoryScan
+   * 时有值：`reviewedSessions` 本次审阅的会话数、`ideasFound` 本次产出的提案数、
+   * `scannedWorkspaces` 本次真正执行了扫描的工作区数。
+   *
+   * 给客户端判断「要不要刷新提案列表」用：空转扫描（没有候选会话、不调模型）这三个数
+   * 都是 0，客户端就不必发起列表请求。字段缺失 = 引擎未提供（旧版本或执行失败），
+   * 客户端应按「未知」处理，照旧刷新。
+   */
+  skillHistoryScan?: { reviewedSessions: number; ideasFound: number; scannedWorkspaces: number };
 } & CronRunTelemetry;
 
 /** Transient internal context delivered beside, but never projected into, a CronEvent. */
@@ -196,11 +206,23 @@ export type CronServiceDeps = {
     | { status: "ok" | "skipped"; summary: string }
     | { status: "error"; summary: string; error: string }
   >;
+  /**
+   * 【2026-12-04】扫描任务合并为全局一个：调用时不再按 `agentId` 决定范围，执行函数内部
+   * 依次扫描所有工作区。返回值里的 `reviewedSessions` / `ideasFound` 是本次执行的增量，
+   * 会随完成事件带出去，客户端据此决定要不要刷新提案列表（都是 0 就不刷）。
+   * `agentId` 仍传入以兼容旧签名，执行函数可以忽略。
+   */
   runSkillHistoryScan?: (params: {
     agentId: string;
     abortSignal?: AbortSignal;
   }) => Promise<
-    | { status: "ok" | "skipped"; summary: string }
+    | {
+        status: "ok" | "skipped";
+        summary: string;
+        reviewedSessions?: number;
+        ideasFound?: number;
+        scannedWorkspaces?: number;
+      }
     | { status: "error"; summary: string; error: string }
   >;
   /**

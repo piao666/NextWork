@@ -77,6 +77,40 @@ describe("reconcileSkillHistoryScanJobs", () => {
     expect(remove).toHaveBeenCalledTimes(1);
   });
 
+  // 2026-12-04（扫描任务合并为全局一个）：升级现场 —— 引擎任务库里还留着旧版按工作区
+  // 各建的一个任务（测试机 13 个：main + 12 个分身）。收敛后必须只剩全局那一个，
+  // 其余 12 个全部删除，否则升级后新旧任务并存，刷新频率比修之前还高。
+  it("removes the legacy per-workspace monitors left over from before the merge", async () => {
+    const legacyAgentIds = ["main", "212d8ce7", "27dccb2d", "2aecd660", "53ef56dc", "549fbb5d"];
+    const add = vi.fn(async (input: { declarationKey?: string }) => ({ job: input }));
+    const remove = vi.fn(async () => ({ ok: true }));
+    const list = vi.fn(async () => legacyAgentIds.map((agentId) => monitorJob(agentId)));
+    const cfg = {
+      agents: {
+        list: [
+          { id: "main", default: true, workspace: "/tmp/openclaw-shared" },
+          { id: "212d8ce7", workspace: "/tmp/openclaw-ws-1" },
+          { id: "27dccb2d", workspace: "/tmp/openclaw-ws-2" },
+        ],
+      },
+      skills: { workshop: { autonomous: { historyScanIntervalDays: 3 } } },
+    } as OpenClawConfig;
+
+    await reconcileSkillHistoryScanJobs({
+      cron: { add, list, remove } as never,
+      cfg,
+      logger,
+    });
+
+    // 只收敛出一个全局任务；除 main 以外的旧任务全部删除（main 那个标识不变，原地复用）。
+    expect(add).toHaveBeenCalledOnce();
+    expect(add.mock.calls[0]?.[0]).toMatchObject({ declarationKey: "skill-history-scan:main" });
+    expect(remove.mock.calls.map(([id]) => id)).toEqual(
+      legacyAgentIds.filter((agentId) => agentId !== "main").map((agentId) => `job-${agentId}`),
+    );
+    expect(remove).toHaveBeenCalledTimes(legacyAgentIds.length - 1);
+  });
+
   it("prunes every monitor row once the interval is disabled", async () => {
     const add = vi.fn(async () => ({ ok: true }));
     const remove = vi.fn(async () => ({ ok: true }));
