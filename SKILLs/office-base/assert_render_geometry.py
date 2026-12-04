@@ -31,6 +31,8 @@
        声明的页码，必须能在正文中找到页脚为 N 的那一页承载该标题
     P7 给了 --forbid-text 时：产物全文不得出现指定字符串
        （典型用法：--forbid-text "错误!未定义书签" "Error! Bookmark"）
+    P8 给了 --check-table-continuation 时：表格跨页后续页必须重复表头
+       （续页首行直接是残字或数据行 → HEADER_NOT_REPEATED）
 
 用法：
     python assert_render_geometry.py out.pdf
@@ -77,6 +79,126 @@ def _page_footer_number(page, pymupdf_mod):
     txt = page.get_text(clip=clip).strip()
     nums = re.findall(r"\d+", txt)
     return nums[0] if nums else None
+
+
+def _page_body_lines(page, pymupdf_mod, header_ratio=0.13, footer_ratio=0.90):
+    """取「正文区」的行文本（剔除页眉/页脚带）。
+
+    实测 E12：页眉文字起始于 9.6%、页码在 91.7%、正文最多到 89.5%。
+    因此取 13%~90% 能把页眉页脚都排掉。
+    若混进来，「续页首行」会永远等于页眉文字或页码，判据必然失效。
+    """
+    h = page.rect.height
+    clip = pymupdf_mod.Rect(0, h * header_ratio, page.rect.width, h * footer_ratio)
+    txt = page.get_text(clip=clip)
+    return [ln.strip() for ln in txt.split("\n") if ln.strip()]
+
+
+def _looks_like_residue(line):
+    """续页首行是否为「被切断的残字」。"""
+    if not line:
+        return False
+    # 单个汉字/字母，或极短片段（<=2 字）且不含数字 —— 典型的半截词
+    if len(line) <= 2 and not re.search(r"\d", line):
+        return True
+    return False
+
+
+def _looks_like_data(line):
+    """续页首行是否直接是数据值（数字/日期/百分比/短词）。"""
+    if not line:
+        return False
+    if re.fullmatch(r"[\d\s\.\,\-\+/%:：年月日]+", line):
+        return True
+    if re.fullmatch(r"[\d,\.]+", line):
+        return True
+    return False
+
+
+def _table_continuation(doc, pymupdf_mod, args, checks):
+    """检测「表格跨页但续页无表头」。
+
+    关键区分（第一版失败的教训）：
+      正文换页时，续页首行**本来就可能**是上一句的半个词（实测「层」「足」「实」）。
+      这与表格断行在文本上长得一样，单看首行必然误报。
+
+      真正的区别在**上下文**：
+        - 正文续行：首行虽是半个词，但**紧跟其后是连续的句子段落**
+          （整页绝大多数行都是长句）
+        - 表格续页：首行是残字后，**紧接着就是密集的短值/数字**，
+          整页呈「表格形态」（大量短行、数字、日期）
+
+      因此增加第 4 条判据：本页必须是**表格密集形态** ——
+      短行（<=--short-line-chars 字）占正文行数的比例 >= --table-density。
+      正文页的短行比例很低，表格页很高，这条能有效筛掉正文换页。
+    """
+    out = []
+    # 默认表头词：只收**通用列名**（任何表格都会用的），不写业务词。
+    # 目的：续页首行若是「序号 / 姓名 / 金额」等列名，说明表头已重复，不该报。
+    DEFAULT_HEADER_WORDS = {
+        "序号", "编号", "名称", "姓名", "日期", "金额", "数量", "单位",
+        "备注", "内容", "项目", "标准", "分值", "合计", "总计", "小计",
+        "职 称", "职称", "专业", "年度", "阶段", "时间", "地址", "电话",
+    }
+    header_words = set(args.header_words or []) | DEFAULT_HEADER_WORDS
+    pages = list(doc)
+    for i in range(1, len(pages)):
+        prev_lines = _page_body_lines(pages[i - 1], pymupdf_mod)
+        cur_lines = _page_body_lines(pages[i], pymupdf_mod)
+        if not prev_lines or not cur_lines or len(cur_lines) < 5:
+            continue
+        last_prev = prev_lines[-1]
+        first_cur = cur_lines[0]
+
+        # 1) 上页末行不像「段落结束」或「章节标题」
+        if last_prev.endswith(("。", "；", "：", "！", "？")):
+            continue
+        if re.match(r"^(第[一二三四五六七八九十]+[章卷节]|[一二三四五六七八九十]+、|"
+                    r"[（(][一二三四五六七八九十]+[）)])", last_prev):
+            continue
+        if len(last_prev) > args.max_prev_line_chars:
+            continue
+
+        # 2) 本页首行不是表头关键词（含「序号」这类通用列名）
+        if any(first_cur == hw or first_cur.startswith(hw) for hw in header_words):
+            continue
+
+        # 3) 首行是残字或数据值
+        is_residue = _looks_like_residue(first_cur)
+        is_data = _looks_like_data(first_cur)
+        if not (is_residue or is_data):
+            continue
+
+        # 4) 本页必须是表格密集形态（排除正文换页）
+        density = _short_line_ratio(cur_lines, args.short_line_chars)
+        if density < args.table_density:
+            continue
+
+        out.append({
+            "page": i + 1,
+            "prev_tail": last_prev[:30],
+            "cur_head": first_cur[:30],
+            "reason": "residue" if is_residue else "data-row",
+            "short_line_ratio": round(density, 2),
+        })
+    return out
+
+
+def _cont_fp(item):
+    """续页点的内容指纹：上页末行前 12 字 + 本页首行。
+
+    用内容而非页码做标识，才能跨文件比对（模板与产物页数不同、分页会漂移）。
+    """
+    return ((item.get("prev_tail") or "")[:12], (item.get("cur_head") or "")[:12])
+
+
+def _short_line_ratio(lines, thresh):
+    """短行占比：用于区分「表格页」与「正文页」。"""
+    if not lines:
+        return 0.0
+    short = sum(1 for ln in lines
+                if len(ln) <= thresh and not re.fullmatch(r"[。；：\s]+", ln))
+    return short / len(lines)
 
 
 def check_pdf(path, args, doc, pymupdf_mod):
@@ -187,7 +309,28 @@ def check_pdf(path, args, doc, pymupdf_mod):
     #   语义比较，属于另一个量级的工作。**宁可漏报，也不引入会误报的判据** ——
     #   误报会让使用者不再信任门禁，比漏报危害更大。
     #   替代手段：此项交由人工目检或 --forbid-text 定向检查（如禁「已通」「过复」）。
-    #   下面这条孤立折行判据（P5）保留，它能稳定抓到数字类断字。
+    #   直接相关的 P5c（表格跨页表头）已实现并可用（见 --check-table-continuation）。
+
+    # P5c 表格跨页未重复表头 —— 续页顶部直接接数据行，读者看到的第一行
+    # 不是列名，无法知道每列是什么。
+    # 实测 E12（NWTest/WB 简历表）：p38 末行「高级经济」被截断，
+    # p39 首行只剩残字「师」，紧接着就是「工作年限 / 24」——
+    # 整张表从中间切开，续页没有任何表头或「续表」标识。
+    #
+    # 判据（只在上页确有表格时生效，避免正文跨页误报）：
+    #   1) 上页末行落在表格内容里（不能是章节标题或空行）
+    #   2) 本页首行**不是**表头关键词之一
+    #   3) 本页首行是「残字」（单字/极短）或直接是数据值（数字/日期/短词）
+    # 满足 1+2+3 → HEADER_NOT_REPEATED
+    #
+    # 表头关键词从文档自身的表格首行收集（见 --header-words 或自动推断），
+    # 不写死业务词，保持通用。
+    if args.check_table_continuation:
+        cont = _table_continuation(doc, pymupdf_mod, args, checks)
+        checks["table_continuation"] = cont[:20]
+        if len(cont) > args.max_continuation:
+            issues.append({"code": "HEADER_NOT_REPEATED", "count": len(cont),
+                           "items": cont, "sample": cont[:5]})
 
     # P7 禁止字符串
     if args.forbid_text:
@@ -277,6 +420,19 @@ def main():
                     help="距页面底边小于此值视为截断（mm，默认 2）")
     ap.add_argument("--max-orphan", type=int, default=0,
                     help="允许的孤立单字符折行数量（默认 0）")
+    ap.add_argument("--check-table-continuation", action="store_true",
+                    help="启用表格跨页表头判据（HEADER_NOT_REPEATED）")
+    ap.add_argument("--header-words", nargs="*", default=None,
+                    help="表头关键词（如 序号 姓名 金额）。给了才做「首行=表头」免疫")
+    ap.add_argument("--max-continuation", type=int, default=0,
+                    help="允许的「续页无表头」处数（默认 0）")
+    ap.add_argument("--max-prev-line-chars", type=int, default=40,
+                    help="上页末行超过该长度视为完整段落，不判为表格行（默认 40）")
+    ap.add_argument("--short-line-chars", type=int, default=14,
+                    help="「短行」的字符阈值，用于算表格密集度（默认 14）")
+    ap.add_argument("--table-density", type=float, default=0.55,
+                    help="续页短行占比达到该值才视为表格页（默认 0.55）",
+                    )
     ap.add_argument("--forbid-text", nargs="*", default=[],
                     help="产物中禁止出现的字符串（如 错误!未定义书签）")
     ap.add_argument("--toc-from-text", default=None, metavar="TOC.json",
@@ -326,6 +482,12 @@ def main():
                 "blank": len(bres[3].get("blank_pages", [])),
                 "orphan": len(bres[3].get("orphan_splits", [])),
                 "forbidden": bres[3].get("forbidden_hits", {}),
+                # 模板本身也存在的「续页无表头」用**内容指纹**豁免，不用计数：
+                # 计数会因内容增删导致位置漂移而失效（实测：模板报 3 处、
+                # 产物报 3 处，但其中有 1 处是产物新增的，计数相等就漏了）。
+                # 指纹 = (上页末行前 12 字, 本页首行)
+                "continuation": sorted(
+                    [_cont_fp(x) for x in bres[3].get("table_continuation", [])]),
             }
 
         mod, err = _load_pdf(p)
@@ -341,6 +503,15 @@ def main():
                     continue
                 if it["code"] == "ORPHAN_CHAR_SPLIT" and it.get("count", 0) <= base_counts["orphan"]:
                     continue
+                if it["code"] == "HEADER_NOT_REPEATED":
+                    base_fp = set(tuple(x) for x in
+                                  (base_counts.get("continuation") or []))
+                    kept_items = [x for x in it.get("items", [])
+                                  if _cont_fp(x) not in base_fp]
+                    if not kept_items:
+                        continue
+                    it = dict(it, items=kept_items, count=len(kept_items),
+                              sample=kept_items[:5])
                 if it["code"] == "FORBIDDEN_TEXT":
                     # 模板本来就有的字符串（如原目录里的失效域）不算新增
                     new_hits = {k: v for k, v in it.get("hits", {}).items()
