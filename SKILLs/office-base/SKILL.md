@@ -21,6 +21,11 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，d
 | xlsx 版式门禁（网格线/隔行底纹/冻结/字体/字号，**任何 xlsx 交付前必跑**） | `assert_sheet_layout.py` |
 | 存盘前查 WPS 单元格图片会不会丢 | `xlsx_probe.py` |
 | 算版心尺寸、查 rels 指向 | `geometry.py`（import） |
+| 填模板的任务：防「数据没有却自己填」 | `assert_field_sources.py` |
+| 看不到图时：几何验收替代目检 | `assert_render_geometry.py` |
+| 文档含目录：防悬空书签 / 页码错 | `assert_toc.py` |
+| 写交付说明前：防「一句总结盖过没做的事」 | `assert_delivery_claims.py` |
+| 从既有文档提取版式（不是给定参数） | `extract_layout_facts.py` |
 
 ## 脚本清单
 
@@ -185,6 +190,35 @@ with Docx("a.docx") as d:
 ```
 
 不硬编码 14.65cm 一类魔法数字。缺 sectPr 时 `d.page` 为 `None` 而非抛错。
+
+### 交付自检四件套（2026-12-04 新增）
+
+以下四个脚本服务于 `docx` 技能「五条硬闸」。**通用判据看 `docx/SKILL.md`，
+真实案例看 `references/e12-bid-failures.md`**，本节只列接口。
+
+| 脚本 | 用途 | 关键参数 |
+|---|---|---|
+| `assert_field_sources.py` | 字段来源硬闸：`inferred` 类默认不通过 | `--data` `--doc` `--allow-inferred` |
+| `assert_render_geometry.py` | 渲染体几何验收（读图不可用时的替代） | `--baseline` `--check-table-continuation` `--forbid-text` |
+| `assert_toc.py` | 目录可用性（悬空 PAGEREF / 静态页码） | `--pdf` `--toc-pages` `--allow-dangling` |
+| `assert_delivery_claims.py` | 交付声明不得超出实际检查 | `--doc` `--render-dir` `--reply` |
+| `extract_layout_facts.py` | 按语义分组统计模板版式 | `--from-chapter` `-o` |
+
+```bash
+python assert_field_sources.py out.sources.json --data in.json --doc out.docx
+python assert_render_geometry.py out.pdf --baseline tpl.pdf --check-table-continuation
+python assert_toc.py out.docx --pdf out.pdf
+python assert_delivery_claims.py 交付说明.md --doc out.docx --render-dir work --reply reply.md
+python extract_layout_facts.py 模板.docx --from-chapter 第六章 -o layout-facts.json
+```
+
+**共同约定**：退出码 0 通过 / 1 不达标 / 2 用法或文件错误；stdout 单行 JSON
+（`{"passed":bool,"code":"...","actual":{...}}`），**判据是退出码不是文字**。
+
+**几何验收的 PDF 后端**：优先 `pymupdf`，缺它时 `assert_toc.py` 退回 `pdfplumber`
+（结论会带 `confidence: low`），`assert_render_geometry.py` 则返回
+`PDF_SUPPORT_MISSING` 并提示改传 `.docx` 走文本级回落。
+`pymupdf` 已列入 `scripts/python-skill-requirements.json`，装包时自动 provision。
 
 ## 依赖
 
