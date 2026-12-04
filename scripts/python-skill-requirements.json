@@ -1,11 +1,12 @@
 {
-  "_comment": "nextclaw-mod 2026-12-01: business packages required by bundled-Python skills (xlsx/docx/pptx/pdf). Consumed by scripts/setup-python-runtime.js ensureSkillPythonPackages(): batch find_spec probe against resources/python-win/python.exe; only missing entries are pip-installed at the pinned version. Versions match the actually-installed packages in resources/python-win (probed 2026-12-01); when upgrading the bundled runtime, re-probe and update this manifest in the same change. Historically these packages were hand-installed leftovers on build machines, which made packaging non-reproducible (a test build shipped without openpyxl).",
+  "_comment": "nextclaw-mod 2026-12-01: business packages required by bundled-Python skills (xlsx/docx/pptx/pdf). Consumed by scripts/setup-python-runtime.js ensureSkillPythonPackages(): batch find_spec probe against resources/python-win/python.exe; only missing entries are pip-installed at the pinned version. Versions match the actually-installed packages in resources/python-win (probed 2026-12-01); when upgrading the bundled runtime, re-probe and update this manifest in the same change. Historically these packages were hand-installed leftovers on build machines, which made packaging non-reproducible (a test build shipped without openpyxl). nextclaw-mod 2026-12-04: added pymupdf — office-base/assert_render_geometry.py and assert_toc.py need reliable page geometry (page rect, text blocks with bbox, footer extraction) for the 'render unavailable -> geometry assertion' path; pdfplumber is kept as fallback but its duplicate-number/overlap handling differs from pymupdf on footer page numbers (实测 WB 产物 39 条目录页码, pymupdf 39/39, pdfplumber 36/39), so pymupdf is the authoritative backend and pdfplumber only covers the no-pymupdf case.",
   "packages": [
     { "import": "openpyxl", "pip": "openpyxl", "version": "3.1.5" },
     { "import": "docx", "pip": "python-docx", "version": "1.2.0" },
     { "import": "pptx", "pip": "python-pptx", "version": "1.0.2" },
     { "import": "lxml", "pip": "lxml", "version": "6.1.3" },
     { "import": "et_xmlfile", "pip": "et_xmlfile", "version": "2.0.0" },
+    { "import": "pymupdf", "pip": "pymupdf", "version": "2.2" },
     { "import": "pdfplumber", "pip": "pdfplumber", "version": "0.11.10" },
     { "import": "pdfminer", "pip": "pdfminer.six", "version": "20260107" },
     { "import": "pypdf", "pip": "pypdf", "version": "6.21.4" },

@@ -287,7 +287,17 @@ def main():
 
     suffix = p.suffix.lower()
     if suffix == ".pdf":
-        import pymupdf
+        try:
+            import pymupdf
+        except ImportError:
+            # 不许抛 traceback：门禁缺依赖必须给可读结论，否则调用方
+            # 会把「崩溃」误读成「检查通过」或直接卡住交付流程。
+            return emit(False, {
+                "hint": "PDF 几何验收需要 pymupdf。若不装 pymupdf，"
+                        "请改传 .docx 走文本级回落判据（悬空 PAGEREF / 禁止字符串），"
+                        "并在交付说明写明「未做几何验收」。",
+            }, "pymupdf not installed; cannot run PDF geometry checks",
+                "PDF_SUPPORT_MISSING")
 
         base_counts = None
         if args.baseline:
