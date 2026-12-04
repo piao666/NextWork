@@ -94,6 +94,7 @@ import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS,
   formatScanIntervalDays,
+  shouldRefreshAfterHistoryScan,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
   type SkillHistoryScanResult,
@@ -110,13 +111,13 @@ import Modal from '../common/Modal';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
-import AdjustProposalDialog from './AdjustProposalDialog';
 import { decideAdjustPrefetch } from './adjustPrefetch';
+import AdjustProposalDialog from './AdjustProposalDialog';
 import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
 import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import { BOARD_CARD_COLUMN_CLASS, BOARD_CARD_GUTTER_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 import {
   commitHistoryStats,
   createHistoryStatsFetcher,
@@ -974,9 +975,15 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * · 【2026-12-01】「已审阅」统计**这里不再自己拉**：App.tsx 的常驻订阅在同一事件里
    *   调 `prefetchWorkshopHistory` 写暂存，本组件通过 `workshopHistoryCache.subscribe`
    *   跟上（见上面那个 effect）。两边都拉就是同一个请求发两遍。
+   * · 【2026-12-04 方案 A】**空转扫描不刷新**。事件现在带本次扫描的增量；没有候选会话时
+   *   三个数都是 0，列表不会变，刷新只是白白给引擎加一次请求。测试机 13 个工作区 ×
+   *   1 分钟周期时，平均每 4~5 秒就有一次空转完成，待处理列表因此一直在转圈。
+   *   判定统一走 `shouldRefreshAfterHistoryScan`：引擎没给数字（旧版本 / 执行失败）时
+   *   按未知处理，照旧刷新，不会漏掉真实变化。
    */
   useEffect(
-    () => window.electron.skillWorkshop.onHistoryScanFinished(() => {
+    () => window.electron.skillWorkshop.onHistoryScanFinished((scan) => {
+      if (!shouldRefreshAfterHistoryScan(scan)) return;
       void loadList();
     }),
     [loadList],
@@ -2759,9 +2766,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
           className={`workshop-body workshop-scrollbar flex min-h-0 w-full flex-1 flex-col ${activeTab === 'pending' ? 'overflow-y-auto overflow-x-hidden' : ''} ${
+            // 【2026-12-03 用户：「背后整片内容区的紫色氛围光，颜色淡一点」】
+            //   两段的浓度各降一半：贴底那段 20% → 10%，主雾那段 30% → 15%。
+            //   只动了 color-mix 里的百分比，圆心位置与范围（47% 25% / 40% 43%）没动。
+            //   还嫌浓就继续降这两个数；要恢复原值分别是 20% / 30%。
             activeTab === 'board' || pendingProposals.length === 0
               ? ''
-              : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
+              : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_10%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_15%,transparent)_0%,#ffffff00_100%)]'
           }`}
         >
           {activeTab === 'pending' && (
@@ -2849,7 +2860,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   类名留在这儿、`mt-[30px]` 也留着不删：它是设计值、也是样式没加载时的兜底。 */}
               {pendingCount > 0 && (
                 <div className={`workshop-board-count mt-[30px] shrink-0 ${BOARD_CARD_COLUMN_CLASS}`}>
-                  <div className="workshop-board-count-row mb-5 flex items-center justify-between px-3 leading-6">
+                  {/* 【2026-12-04】加上与大卡相同的左右留白（`BOARD_CARD_GUTTER_CLASS`，各 24px）：
+                      大卡外面有一层留给阴影的留白，这里不加的话计数行会比卡片两侧各宽出 24px、
+                      左右边界对不齐（用户：「这块调整布局，要跟底下的卡片位置一致」）。
+                      原来的 `px-3`（12px）是「文字从卡片边缘往里缩」的量，保留在留白之内。 */}
+                  <div className={`workshop-board-count-row mb-5 flex items-center justify-between ${BOARD_CARD_GUTTER_CLASS} px-3 leading-6`}>
                     {/* ⚠️ 上面这个 `mb-5` **已经不参与排版了**：2026-10-26 用户要求把「计数行→内容区」
                         的两道 margin（这里 20 + 内容区 `mt-3` 12）**合并成一档 28**，落在
                         `index.css` 的 `.workshop-board-content` 上，这一处的 `margin-bottom` 被
