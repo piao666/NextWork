@@ -1487,6 +1487,13 @@ type RunTurnOptions = {
    */
   midSentenceTruncationPreviousText?: string;
   /**
+   * 2026-12-04（诊断包 795683e4）：半句截断重驱链上**首发那一跳**的消息起点，随重驱 /
+   * 换模型一路带到后面的 turn。重驱可能不止一次（现场 A→B→C 三跳才停手），停手时只隐
+   * 「本跳」会留下 A 与 B 两份；要隐的是首发之后的全部重答，所以需要回到链的起点。
+   * 缺省（undefined）表示本跳就是首发。
+   */
+  redriveChainOriginMessageCount?: number;
+  /**
    * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
    * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
    * `[Client recovery directive]` 段，不再冒充 `[Current user request]`
@@ -1678,6 +1685,25 @@ type ActiveTurn = {
   midSentenceTruncationFingerprint?: string;
   /** 半句截断复刻刹车的上一轮可见全文（见 RunTurnOptions.midSentenceTruncationPreviousText）。 */
   midSentenceTruncationPreviousText?: string;
+  /**
+   * 2026-12-04（诊断包 795683e4）：本跳开始时会话里已有的消息数 —— 之后的消息都是本跳
+   * 新增的。复刻刹车停手时据此界定「重答那一轮」的范围（见 hideRedrivenDuplicateAnswers），
+   * 上一跳的回答排在它之前，不受影响。turn 一创建就记，不随重驱携带。
+   */
+  turnStartMessageCount?: number;
+  /**
+   * 2026-12-04：半句截断重驱链的首发起点（见 RunTurnOptions.redriveChainOriginMessageCount）。
+   * 重驱链上的 turn = 传进来的值；首发 turn = 自己的 turnStartMessageCount。
+   */
+  redriveChainOriginMessageCount?: number;
+  /**
+   * 2026-12-04：本跳正在因「半句截断」而被重驱（判据接手时置位）。重驱发起处只认这个
+   * 标记来决定是否把链起点传给下一跳 —— 不能只看 midSentenceTruncationFingerprint 有没有
+   * 值：那个指纹在换模型重发时会原样跨模型保留，半句截断之后若因**别的错误**换模型重发，
+   * 指纹仍在，链起点就会被无关的重驱一路带下去，之后一次停手可能沿着链隐掉多轮回答。
+   * 重驱没接手时复位。
+   */
+  redriveForMidSentenceTruncation?: boolean;
   /**
    * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
    * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
@@ -6214,6 +6240,98 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         `count=${marked}`,
       );
     }
+  }
+
+  /**
+   * 把「复刻刹车」停手的那一跳（重答）从对话流里隐去（2026-12-04，诊断包 795683e4
+   * 「以风为线索…造几句清冷、留白很重的诗」）。
+   *
+   * 现场链条：诗歌不写句读、以裸汉字收尾 ⇒ 被判半句截断 ⇒ 重驱 ⇒ 模型把同一首诗
+   * 重答一遍 ⇒ 刹车停手。刹车只是不再往下重驱，重答本身已经落库 —— 用户看到的仍是
+   * 「深度思考 → 诗 → 深度思考 → 一模一样的诗」。只要末字符判据还在，这种文体就必然
+   * 被误伤一次，重答就必然多出一份；所以要在停手这一刻把重答收掉。
+   *
+   * 为什么是**隐去**而不是删除：复用现成的 `supersededByRecovery` 标记（渲染层
+   * isHiddenTurnItem 对带标记的 assistant 消息整条不渲染，库里保留）。万一重答其实
+   * 和上一跳不同（判据误命中），内容还在库里可查可恢复；删除不可逆。
+   *
+   * 与上面 markTurnAnswersSupersededByRecovery 的方向相反，别混用：那个是重驱**接手
+   * 之前**把旧回答作废（保留重答）；这个是重驱**停手之后**把重答隐去（保留旧回答）。
+   *
+   * 三条边界：
+   *   1. 范围 = 重驱链起点（首发那一跳开始处，redriveChainOriginMessageCount）之后新增的
+   *      全部消息 —— 不只是停手的这一跳。现场是 A→B→C 三跳才停手：只隐 C 会留下 A 与 B
+   *      两份；B 与 C 都是重答，一并隐去，只留首发那份 A。
+   *   2. 链上任何一跳调用过工具就不动（扫范围内的 tool_use / tool_result）：重答时若又生成
+   *      了文件 / 图片 / 卡片，隐去正文会让这些真实产物从界面上消失。只在纯文本重答时生效。
+   *   3. 只给 assistant 消息打标记；工具调用、工具结果、系统提示原样保留。
+   *
+   * 思考消息一并隐去：只隐正文会留下一段孤立的「深度思考」，且它思考的正是「刚才那轮
+   * 似乎被标记为需要恢复，我直接重答」—— 对用户零价值。
+   *
+   * ⚠️ 保险：链起点之前最近的那条回答（即首发回答）如果**本身就是隐藏状态**（已被别的
+   * 重驱判据作废，见 markTurnAnswersSupersededByRecovery），这里不能动手 —— 否则首发和
+   * 重答都被隐去，这一轮用户一条回答都看不到。半句截断这条重驱链目前不会触发那个机制
+   * （已核对：只有 SVG / 悬空卡片 / 几何三类会调），此处只防将来两类判据在同一轮混用。
+   */
+  private hideRedrivenDuplicateAnswers(sessionId: string, turn: ActiveTurn): number {
+    const session = this.store.getSession(sessionId);
+    if (!session) return 0;
+    const start = turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount;
+    if (typeof start !== 'number' || start < 0 || start > session.messages.length) return 0;
+    // 边界 2：范围内出现过任何工具调用 / 工具结果，整条链都不动。
+    if (session.messages.slice(start).some((message) => (
+      message.type === 'tool_use' || message.type === 'tool_result'
+    ))) {
+      console.warn(
+        '[OpenClawRuntime] skipped hiding the re-driven duplicate answer: the re-drive chain '
+        + 'contains tool work.',
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+      );
+      return 0;
+    }
+    const previous = session.messages.slice(0, start);
+    let lastVisibleAnswerHidden: boolean | undefined;
+    for (let index = previous.length - 1; index >= 0; index -= 1) {
+      const message = previous[index];
+      if (message.type === 'user') break;
+      if (message.type !== 'assistant') continue;
+      if (!message.content.trim()) continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      if (metadata.isThinking === true) continue;
+      lastVisibleAnswerHidden = metadata.supersededByRecovery === true;
+      break;
+    }
+    if (lastVisibleAnswerHidden === true) {
+      console.warn(
+        '[OpenClawRuntime] skipped hiding the re-driven duplicate answer: the previous answer '
+        + 'is already hidden by an earlier recovery re-drive.',
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+      );
+      return 0;
+    }
+    let hidden = 0;
+    for (const message of session.messages.slice(start)) {
+      if (message.type !== 'assistant') continue;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      if (metadata.supersededByRecovery === true) continue;
+      if (!message.content.trim()) continue;
+      this.store.updateMessage(sessionId, message.id, {
+        metadata: { ...metadata, supersededByRecovery: true } as CoworkMessageMetadata,
+      });
+      this.emit('messageUpdate', sessionId, message.id, message.content, { supersededByRecovery: true });
+      hidden += 1;
+    }
+    console.debug(
+      '[OpenClawRuntime] hid the re-driven duplicate answer after the mid-sentence brake',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `hidden=${hidden}`,
+      `since=${start}`,
+    );
+    return hidden;
   }
 
   private hasTurnToolWork(sessionId: string, turn: ActiveTurn): boolean {
@@ -11539,6 +11657,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       geometryRedrawPending: options.geometryRedrawPending,
       midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: options.midSentenceTruncationPreviousText,
+      // 本跳起点：此刻库里的消息数（用户消息在上面已落库）。见 ActiveTurn.turnStartMessageCount。
+      turnStartMessageCount: this.store.getSession(sessionId)?.messages.length ?? 0,
+      redriveChainOriginMessageCount: options.redriveChainOriginMessageCount,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -21864,26 +21985,36 @@ this.logAssistantModelLabel(
       const sameEndingAsPrevious = turn.midSentenceTruncationPreviousText
         ? hasSameNormalizedEnding(turn.midSentenceTruncationPreviousText, visibleFinalTextForDecision)
         : false;
-      if (turn.midSentenceTruncationFingerprint === fingerprint || sameEndingAsPrevious) {
+      const matchedByFingerprint = turn.midSentenceTruncationFingerprint === fingerprint;
+      if (matchedByFingerprint || sameEndingAsPrevious) {
         console.warn(
-          '[OpenClawRuntime] a turn ended "mid-sentence" with the exact same ending as the previous '
-          + 're-drive; treating it as the model\'s normal ending and completing it as-is.',
+          '[OpenClawRuntime] a turn ended "mid-sentence" but the re-drive reproduced the previous '
+          + 'answer; treating it as the model\'s normal ending and completing it as-is.',
           `sessionId=${sessionId}`,
           `runId=${payload.runId ?? turn.runId}`,
           `ending=${JSON.stringify(fingerprint)}`,
           `matchedBy=${sameEndingAsPrevious ? 'normalized-overlap' : 'fingerprint'}`,
         );
+        // 2026-12-04（诊断包 795683e4）：停手只是不再往下重驱，重答本身已经落库 ——
+        // 用户仍会看到「思考→诗→思考→一模一样的诗」。这里把重答那一跳隐去，只留上一跳
+        // （它才是首次给出的回答）。为什么隐去而不是删除、以及三条边界，见被调函数注释。
+        this.hideRedrivenDuplicateAnswers(sessionId, turn);
       } else {
         const previousFingerprint = turn.midSentenceTruncationFingerprint;
         const previousText = turn.midSentenceTruncationPreviousText;
+        const previousRedriveFlag = turn.redriveForMidSentenceTruncation;
         turn.midSentenceTruncationFingerprint = fingerprint;
         // 记本轮全文：下一轮若再被判截断，拿它做同款收尾比对。只留内存、随 turn 回收。
         turn.midSentenceTruncationPreviousText = visibleFinalTextForDecision;
+        // 必须在 maybeAutoRetryTurn **之前**置位：重驱在它内部同步发起，发起处读这个标记
+        // 来决定要不要把链起点传给下一跳（见 ActiveTurn.redriveForMidSentenceTruncation）。
+        turn.redriveForMidSentenceTruncation = true;
         if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
           return;
         }
         turn.midSentenceTruncationFingerprint = previousFingerprint;
         turn.midSentenceTruncationPreviousText = previousText;
+        turn.redriveForMidSentenceTruncation = previousRedriveFlag;
         console.warn(
           '[OpenClawRuntime] a zero-tool turn ended mid-sentence but no auto-retry took over; '
           + 'completing it as-is.',
@@ -24111,6 +24242,14 @@ this.logAssistantModelLabel(
       // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+      // 半句截断重驱链：把链的起点带给下一跳（见 RunTurnOptions.redriveChainOriginMessageCount）。
+      // 只认「本跳确实因半句截断被重驱」这个标记。**不能**改用 midSentenceTruncationFingerprint
+      // 是否有值来判断：指纹在换模型重发时会跨模型保留，半句截断之后若因别的错误换模型
+      // 重发，指纹还在，链起点就会被无关的重驱带下去。别的重驱（报错重试 / 承诺句等）
+      // 没有这个标记，不传链起点。
+      redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+        ? turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount
+        : undefined,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -24259,6 +24398,10 @@ this.logAssistantModelLabel(
       geometryRedrawPending: turn.geometryRedrawPending,
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+      // 同换模型那条路径：只在半句截断重驱链上传链起点。
+      redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+        ? turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount
+        : undefined,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(

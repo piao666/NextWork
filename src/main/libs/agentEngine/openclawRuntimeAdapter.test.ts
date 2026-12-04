@@ -15026,6 +15026,216 @@ describe('mid-sentence re-drive: normalized-overlap brake (2026-12-04)', () => {
   });
 });
 
+// 2026-12-04（诊断包 795683e4「以风为线索…造几句清冷、留白很重的诗」）：复刻刹车停手后，
+// 重答本身已经落库 —— 用户仍看到「思考→诗→思考→一模一样的诗」。修复：停手时把重答
+// 标 supersededByRecovery（渲染层整条不渲染，库里保留），只留首发那份。
+// 这里直接检查库里的消息，钉住：①首发回答不被隐去、重答的思考与正文都被隐去、消息不删除；
+// ②三跳链（A→B→C）只留 A；③链上有工具调用时不动；④首发回答本身已被作废时不动。
+describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04)', () => {
+  const POEM = '窗帘鼓了一下\n又落回去\n\n桌上的纸\n翻到空白那页';
+
+  const setup = (seed: (session: { messages: Array<Record<string, unknown>> }) => void) => {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    adapter.on('complete', completeSpy);
+    session.status = 'running';
+    seed(session as { messages: Array<Record<string, unknown>> });
+    const turn = createActiveTurn(session.id, sessionKey, 'run-hide');
+    turn.model = 'lobsterai-server/qwen3.6-plus';
+    turn.autoFailover = { prompt: '以风为线索，造几句清冷、留白很重的诗。', options: {}, triedModels: [] };
+    turn.turnRetrySameModelAttempts = 1;
+    // 停手的前提：上一跳也因半句截断被重驱过，且本轮正文与它逐字相同。
+    turn.midSentenceTruncationFingerprint = midSentenceTruncationFingerprint(POEM);
+    turn.midSentenceTruncationPreviousText = POEM;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set('run-hide', session.id);
+    adapter.rememberSessionKey(session.id, sessionKey);
+    /** 每条助手消息的「内容 → 是否被隐去」，只看有正文的消息。 */
+    const snapshot = () => (session.messages as Array<Record<string, unknown>>)
+      .filter((message) => message.type === 'assistant' && String(message.content ?? '').trim())
+      .map((message) => [
+        String(message.content),
+        (message.metadata as Record<string, unknown> | undefined)?.supersededByRecovery === true,
+      ]);
+    /** 把本轮终态送给适配器并等收尾完成；`finalText` 是本轮 chat.final 的正文（缺省同首发）。 */
+    const finish = async (finalText: string = POEM) => {
+      adapter.handleChatEvent({
+        state: 'final', runId: 'run-hide', sessionKey,
+        message: { role: 'assistant', content: finalText },
+      }, 1);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(31_000);
+    };
+    return { session, turn, runTurnSpy, completeSpy, snapshot, finish };
+  };
+
+  test('the first answer stays visible; the re-driven answer is hidden, not deleted', async () => {
+    vi.useFakeTimers();
+    try {
+      const state = setup((session) => {
+        session.messages.push(
+          { id: 'u', type: 'user', content: '以风为线索，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+          { id: 'think-a', type: 'assistant', content: '首发那一跳的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 2 },
+          { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true, model: 'qwen3.6-plus' }, timestamp: 3 },
+          // 重答这一跳已经落库的思考（正文由 finish 里的 chat.final 落库）。
+          { id: 'think-b', type: 'assistant', content: '刚才那轮似乎被标记为需要恢复，我直接重答', metadata: { isThinking: true, isFinal: true }, timestamp: 4 },
+        );
+      });
+      // 链起点 = user + 思考A + 正文A = 3：之后的都是重答。本跳起点在思考B之前。
+      state.turn.turnStartMessageCount = 4;
+      state.turn.redriveChainOriginMessageCount = 3;
+      await state.finish();
+      expect(state.runTurnSpy).not.toHaveBeenCalled();
+      expect(state.completeSpy).toHaveBeenCalled();
+      const rows = state.snapshot();
+      expect(rows).toHaveLength(4);
+      expect(rows[0]).toEqual(['首发那一跳的思考', false]);
+      expect(rows[1]).toEqual([POEM, false]);
+      expect(rows[2]).toEqual(['刚才那轮似乎被标记为需要恢复，我直接重答', true]);
+      expect(rows[3]).toEqual([POEM, true]);
+      // 是隐去不是删除：消息条数不变。
+      expect(state.session.messages).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a three-hop chain (A → B → C) keeps only the first answer A', async () => {
+    vi.useFakeTimers();
+    try {
+      const POEM_B = '水面起了皱纹\n又慢慢平了\n\n像谁说了句什么\n又咽回去';
+      const state = setup((session) => {
+        session.messages.push(
+          { id: 'u', type: 'user', content: '以风为线索，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+          { id: 'think-a', type: 'assistant', content: 'A 的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 2 },
+          { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true }, timestamp: 3 },
+          // B 与 A 收尾不同 ⇒ 当时没刹住，B 留在了库里。C 才停手。
+          { id: 'think-b', type: 'assistant', content: 'B 的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 4 },
+          { id: 'answer-b', type: 'assistant', content: POEM_B, metadata: { isFinal: true }, timestamp: 5 },
+          { id: 'think-c', type: 'assistant', content: 'C 的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 6 },
+        );
+      });
+      // 本跳（C）的起点在 think-c 之前；链起点仍是首发 A 之后。
+      state.turn.turnStartMessageCount = 6;
+      state.turn.redriveChainOriginMessageCount = 3;
+      // C 与 B 逐字相同 ⇒ 刹车。正文 C 由 chat.final 落库。
+      state.turn.midSentenceTruncationPreviousText = POEM_B;
+      state.turn.midSentenceTruncationFingerprint = midSentenceTruncationFingerprint(POEM_B);
+      await state.finish(POEM_B);
+      const visible = state.snapshot().filter(([, hidden]) => !hidden).map(([content]) => content);
+      expect(visible).toEqual(['A 的思考', POEM]);
+      // 全部消息仍在库里（隐去，不删除）：user + 思考A + A + 思考B + B + 思考C + C。
+      expect(state.session.messages).toHaveLength(7);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a re-drive chain that contains tool work is left untouched', async () => {
+    vi.useFakeTimers();
+    try {
+      const state = setup((session) => {
+        session.messages.push(
+          { id: 'u', type: 'user', content: '以风为线索，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+          { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true }, timestamp: 2 },
+          // 重答那一跳调用了工具（例如又生成了一张图）：不能把正文隐去。
+          { id: 'tool-1', type: 'tool_use', content: '', metadata: { toolName: 'nextclaw_image_generate' }, timestamp: 3 },
+          { id: 'tool-2', type: 'tool_result', content: '{"ok":true}', metadata: { toolName: 'nextclaw_image_generate' }, timestamp: 4 },
+        );
+      });
+      state.turn.turnStartMessageCount = 4;
+      state.turn.redriveChainOriginMessageCount = 2;
+      await state.finish();
+      expect(state.snapshot().every(([, hidden]) => hidden === false)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('nothing is hidden when the first answer itself was already superseded', async () => {
+    vi.useFakeTimers();
+    try {
+      // 重答与首发「同款但不逐字相同」（换了几个词）：
+      //   - 适配器不会把它并进已有的那条消息（逐字相同才会复用），库里是两条独立消息；
+      //   - 刹车靠同款重合度命中，停手成立。
+      const POEM_REWORDED = '窗帘鼓了一下\n又落回去\n\n桌上的纸\n翻到了空白那页';
+      expect(POEM_REWORDED).not.toBe(POEM);
+      const state = setup((session) => {
+        session.messages.push(
+          { id: 'u', type: 'user', content: '以风为线索，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+          // 首发回答已被别的重驱判据作废：若再把重答隐去，用户一条回答都看不到。
+          { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true, supersededByRecovery: true }, timestamp: 2 },
+        );
+      });
+      state.turn.turnStartMessageCount = 2;
+      state.turn.redriveChainOriginMessageCount = 2;
+      await state.finish(POEM_REWORDED);
+      const byId = Object.fromEntries(
+        (state.session.messages as Array<Record<string, unknown>>).map((message) => [message.id, message]),
+      );
+      const isHidden = (id: string) => (byId[id]?.metadata as Record<string, unknown> | undefined)
+        ?.supersededByRecovery === true;
+      // 前提自检：确实停手了，且库里是两条独立消息。
+      expect(state.runTurnSpy).not.toHaveBeenCalled();
+      expect(Object.keys(byId).sort()).toEqual(['answer-a', 'msg-1', 'u']);
+      // 保险生效：重答**不被**隐去。
+      expect(isHidden('msg-1')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // 链起点只沿「半句截断重驱」传递。判据不能是「指纹有没有值」：指纹在换模型重发时
+  // 会跨模型保留，半句截断之后若因别的错误换模型重发，链起点就会被无关的重驱带走，
+  // 之后一次停手可能沿着链隐掉多轮回答。
+  test('the chain origin is passed on only when the re-drive is for a mid-sentence truncation', () => {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-origin');
+    // 指纹还在，但本跳**不是**因半句截断被重驱（标记未置位）。
+    turn.midSentenceTruncationFingerprint = 'stale-fingerprint';
+    turn.turnStartMessageCount = 5;
+    turn.redriveChainOriginMessageCount = 2;
+    adapter.activeTurns.set(session.id, turn);
+    // 走真实的重驱发起路径：换模型重发。
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      switchFailedTurnModel(sessionId: string, turn: unknown, payload: unknown, reason: string, error: string): boolean;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    turn.autoFailover = { prompt: '以风为线索，造几句诗。', options: {}, triedModels: [] };
+    const resend = () => retryAdapter.switchFailedTurnModel(session.id, turn, {
+      prompt: '以风为线索，造几句诗。',
+      options: { skipInitialUserMessage: true },
+      triedModels: ['a'],
+    }, 'model-error', 'boom');
+    const optionsOf = () => runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
+    // ① 无标记：不传链起点。
+    resend();
+    expect(optionsOf().redriveChainOriginMessageCount).toBeUndefined();
+    // ② 有标记：传链起点（沿用已有的链起点）。
+    turn.redriveForMidSentenceTruncation = true;
+    runTurnSpy.mockClear();
+    resend();
+    expect(optionsOf().redriveChainOriginMessageCount).toBe(2);
+    // ③ 有标记但本跳就是链的第一跳：链起点 = 本跳起点。
+    turn.redriveChainOriginMessageCount = undefined;
+    runTurnSpy.mockClear();
+    resend();
+    expect(optionsOf().redriveChainOriginMessageCount).toBe(5);
+  });
+});
+
 // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s）：
 // **有工具轮**（整轮 exec/edit 多跳）同样以半句形态断掉——末跳 102 字符停在
 // 「……+ AI 预审复用现有验收对照。\n\n先加数据表：」，引擎报 isError=false /
