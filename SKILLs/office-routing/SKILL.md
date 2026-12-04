@@ -288,11 +288,12 @@ PYTHON="<python 路径>" python "$SKILLS_ROOT/office-routing/scripts/emit-layout
 <style>.body { font-size: var(--font-size-wu) }</style>
 <p class="body">正文</p>
 
-<!-- ✓ 对：字面量内联（general-doc：五号 10.5pt / 1.5 倍行距） -->
-<p style="font-size: 10.5pt; line-height: 1.5; text-align: justify">正文</p>
+<!-- ✓ 对：字面量内联。下面是**形态示范**，pt/倍数请用 emit-layout-css.py 的实际输出替换，
+     不要照抄这里的数字（数值随签名档位变，抄错就是整体偏一号） -->
+<p style="font-size: <body.fontSizePt>pt; line-height: <body.lineHeight>; text-align: justify">正文</p>
 
-<!-- ✓ 对：contract / bid 仍用旧基线（小四 12pt / 1.5 倍） -->
-<p style="font-size: 12pt; line-height: 1.5; text-align: justify">正文</p>
+<!-- ✓ 对：contract / bid 档位同理，只是取另一组值 -->
+<p style="font-size: <body.fontSizePt>pt; line-height: <body.lineHeight>; text-align: justify">正文</p>
 ```
 
 > **注意**：**不要**在 HTML 里写 `text-indent` 或 `margin-top`——引擎对这两个完全不认

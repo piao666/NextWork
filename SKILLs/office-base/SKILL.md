@@ -34,7 +34,7 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，d
 ```bash
 python validate.py <file>                 # 按扩展名自动分发
 python validate.py <file> -v              # 附带逐文件统计
-python validate.py <file> --auto-repair   # 自动修 xml:space / 非法 ID（原地写回）
+python validate.py <file> --auto-repair   # 自动修 xml:space / 非法 ID（原地写回，见「注意」）
 python validate.py <docx> --original <orig> --author "名字"   # 修订痕迹校验
 ```
 
@@ -218,7 +218,8 @@ python extract_layout_facts.py 模板.docx --from-chapter 第六章 -o layout-fa
 **几何验收的 PDF 后端**：优先 `pymupdf`，缺它时 `assert_toc.py` 退回 `pdfplumber`
 （结论会带 `confidence: low`），`assert_render_geometry.py` 则返回
 `PDF_SUPPORT_MISSING` 并提示改传 `.docx` 走文本级回落。
-`pymupdf` 已列入 `scripts/python-skill-requirements.json`，装包时自动 provision。
+`pymupdf` **已实测可用**（锁定 1.26.6，见 `python-skill-requirements.json` 的 `_comment`：
+2.x 会连带 onnxruntime 等约 190MB 无用 ML 依赖，1.26.6 提供同样的几何 API 但只占 49MB）。
 
 ## 依赖
 
@@ -402,7 +403,11 @@ office-base/
 ## 注意
 
 - 上游校验器对**空包假通过**，永远不要只跑 validate.py 就交付。
-- `--auto-repair` 会**原地修改**输入文件（打包文件直接写回）。批量处理前先备份。
+- `--auto-repair` 会**原地修改**输入文件（打包文件直接写回）。
+  这是**工具能力**，不等于**任务纪律**：交付任务里「不得覆盖用户源文件」
+  （docx/xlsx 技能均有此条）依然优先——不要为了修 xml:space 就把用户的源文件改了。
+  正确顺序是：先另存副本 → 对副本跑 `--auto-repair` → 校验 → 交付副本。
+  确需原地修时先备份，并在交付说明写明改了什么。
 - xlsx 与 pdf 分支的能力远弱于 docx/pptx，报告里不要声称「已 XSD 校验」。
 - 编辑器路径降级走兜底时，四条兜底交付约定（文件名 `_fallback` / 首行声明 / 路径字面一致 /
   差距过大可拒绝）逐条适用，见上文「兜底交付约定」。

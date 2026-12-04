@@ -205,10 +205,11 @@ license: Complete terms in LICENSE.txt
 3. 分页会因内容增删而变 → **迭代到页码稳定**；
 4. 交付说明写明「目录为静态文本，页码已核；后续若再改正文需手工修正」。
 
-**PDF 后端**：页码核验需 `pymupdf`（已写入 `scripts/python-skill-requirements.json`）。
+**PDF 后端**：页码核验用 `pymupdf`（**已实测可用**，见 `python-skill-requirements.json`）。
 缺它时自动退回 `pdfplumber`，结论带 `confidence: low`、
 报错码是 `TOC_PAGE_UNVERIFIED`（存疑）而非 `TOC_PAGE_MISMATCH`（确定失败）。
 **看到 `low` 就换环境用 pymupdf 复核，别直接定性。**
+（实测对照：同一份产物 39 条目录页码，pymupdf 39/39，pdfplumber 36/39。）
 
 ### 闸五：交付声明不得超出实际执行的检查（防「一句总结盖过没做的事」）
 

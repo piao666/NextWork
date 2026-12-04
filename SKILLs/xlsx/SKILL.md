@@ -429,7 +429,7 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 > 与既有条款的关系：本节是「不要原地覆盖用户源文件」的**前置检查**——覆盖保护防的是
 > 「写坏源文件」，本节防的是「另存的新文件已经丢内容」。两道都要过。
 
-### zip 级只增不改：多 sheet 编辑的保 part 实现（E2 实测跑通）
+### zip 级只增不改：多 sheet 编辑的保 part 实现
 
 <!-- nextclaw-mod: 2026-12-03 新增。E2 跑次（12-03 14:16）实测：模型自行发明了这个模式，
      30 分钟交付 4 轮文件，300 张产品图 **300/300 字节一致**、原始两个 sheet 字节不变、
@@ -591,7 +591,7 @@ zipfile.ZipFile(tgt).read("xl/worksheets/sheet1.xml") == zipfile.ZipFile(src).re
 
 产物即落在该路径，文件名带 `_fallback`，`content_assert.py --baseline` 已过门禁。
 
-#### 反例（B3 真实做法，禁止复现）
+#### 反例（禁止复现）：复制上一份产物改名为本次交付
 
 - 用 `Copy-Item` 把上一题（B1）产物复制成本题交付物。
 - 回复里以本题产物名声称交付（如「B3 交付：`…/本题产物.xlsx`」），**首行**却是任务说明，
@@ -798,7 +798,7 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
 - **override 优先**：编辑既有文件时以原文件约定为准，用户明确指定版式时以用户为准（签名只在新建且无用户口径时生效）。
 - 观感项（字体 / 行高 / 截断）靠「产物本体渲染门禁」目检，签名 `qaProfile` 登记了三道结构门禁的口径。
 
-#### 三条最常漏的签名项（D7 实测：只读本文不读 json 就会漏）
+#### 三条最常漏的签名项（只读本文不读 json 就会漏）
 
 <!-- nextclaw-mod: 2026-12-02 新增。D7 跑次实测：模型读了本文件、没读 general-sheet.json 全文，
      结果 X3 网格线 / X5 隔行底纹 / X6 冻结首行三条全缺（其余 X1/X2/X4/X7 都过）。
