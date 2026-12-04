@@ -36,7 +36,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 | `scripts/qa_deck.py` | **交付前一体化 QA（必跑）**：结构（schema/rels/content-types）+ 几何（越界/重叠/文本溢出/字压字/字号）+ 图表缓存值核对。输出可执行的结构化报错（第几页、哪个 shape、差多少 EMU），有 error 即非零退出。见 [QA](#qa-required)。 |
 | `scripts/render_preview.ps1` | 把 deck 渲染成预览图做「本体渲染」复核：PowerPoint COM 优先 → WPS 次选 → Edge headless 兜底（兜底会明确声明「非本体渲染」）。见 [Visual QA](#visual-qa)。 |
 | `scripts/slide_text.py deck.pptx` | Every slide's title, text, tables, chart data (scatter and bubble charts: series names only), picture alt text and speaker notes, as markdown. Reads `.potx` too. <!-- nextclaw-mod: 需要 python-pptx。默认的用户级运行时没装（ModuleNotFoundError: No module named 'pptx'）；随包 resources/python-win 里装了，实测能正常输出。都没有时改走文末的纯 XML 路径 --> |
-| `scripts/thumbnail.py deck.pptx [prefix]` | Labeled grid of every slide, for picking template layouts. `.pptx` only. Pass `prefix` — it defaults to `thumbnails`, which overwrites the grids of any other deck done in the same directory. <!-- nextclaw-mod: 依赖 Pillow + soffice + pdftoppm，三者本机全缺，不可用 --> |
+| `scripts/thumbnail.py deck.pptx [prefix]` | Labeled grid of every slide, for picking template layouts. `.pptx` only. Pass `prefix` — it defaults to `thumbnails`, which overwrites the grids of any other deck done in the same directory. <!-- nextclaw-mod: 2026-12-04 更正归因：卡点是 soffice（Windows 上 socket.AF_UNIX 直接崩），不是 Pillow —— PIL/fitz 实测均可用。无 soffice ⇒ 整条链不可用 --> |
 | `scripts/add_slide.py unpacked/ slide2.xml [--after slideN.xml]` | Duplicate a slide (or a `slideLayoutN.xml`) with all the package bookkeeping. Also takes a `.pptx` directly with `-o out.pptx` |
 | `scripts/clean.py unpacked/` | Delete slides, media, and rels no longer referenced. Run **after** `<p:sldIdLst>` is final |
 | `scripts/apply_theme.js` | Node module: `const { applyTheme } = require("<this skill's directory>/scripts/apply_theme.js")`. `await applyTheme("deck.pptx", THEME)` after `pres.writeFile()` writes `THEME`'s colors and name (escaped for XML) into the deck's theme, for [structured decks](#structured-decks); an optional `fonts: { head, body, headLatin, bodyLatin }` key also rewrites the theme's `majorFont`/`minorFont` latin + ea + `script="Hans"` mapping (pptxgenjs leaves ea empty and Hans at 等线 — Chinese theme fallback drifts without this). Also a CLI: `node scripts/apply_theme.js deck.pptx theme.json`. <!-- nextclaw-mod: 它要从 pptxgenjs 旁边解析 jszip；若在解析不到 pptxgenjs 的目录下执行，会报 "pptxgenjs and the jszip that comes with it cannot be found"，此时加 NODE_PATH 指向有 pptxgenjs 的 node_modules --> <!-- nextclaw-mod: 2026-12-01 校正措辞：pptxgenjs 实际装在 SKILLs/pptx/node_modules（4.0.1，实测可用），报错只发生在「从别的目录执行、解析路径没覆盖到」时，用 NODE_PATH 兜底即可，不是「未安装」，不要现场 npm install --> |
@@ -225,7 +225,20 @@ A deck built on a theme, layouts, placeholders and sections can be restyled in o
 
 Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — visual QA needs the full-resolution renders from `scripts/render_preview.ps1`; it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `slide_text.py` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
 
-> ⚠️ **本客户端不可用（nextclaw）**：`thumbnail.py` 依赖 `Pillow` + `soffice` + `pdftoppm`，三者全缺（实测 `ModuleNotFoundError: No module named 'PIL'`），换哪个运行时都跑不了。`slide_text.py` 需 `python-pptx`——默认用户级运行时没有，随包 `resources/python-win` 有。挑模板布局请改用：解包后读 `ppt/slideLayouts/slideLayoutN.xml` 里的 `<p:cSld name="...">` 与占位符 `<p:ph type="..."/>`，再用文末的纯 XML 文本提取核对内容。
+> ⚠️ **本客户端不可用（nextclaw，2026-12-04 实测更正归因）**：`thumbnail.py` 的失败点**不是 Pillow**
+> —— `PIL` 与 `fitz` 在随包运行时都可用（实测 `PIL OK` / `fitz OK`）。真正卡住的是它走
+> `office.soffice.run_soffice`，而 `soffice.py` 在 Windows 上直接崩：
+> `module 'socket' has no attribute 'AF_UNIX'`（该 wrapper 是为 Linux 写的，用了 Unix socket）。
+> 即便先用「引导写法」B 段把 `sys.path` 补齐，`--help` 能过，一实跑就落到这条崩点。
+> **本机无 `soffice`（也装不上），所以 `thumbnail.py` / `soffice.py` / `thumbnail` 那条链整条不可用**；
+> `slide_text.py` 另需 `python-pptx`（随包有、用户级没有）。挑模板布局请改用：解包后读
+> `ppt/slideLayouts/slideLayoutN.xml` 里的 `<p:cSld name="...">` 与占位符 `<p:ph type="..."/>`，
+> 再用文末的纯 XML 文本提取核对内容。
+>
+> <!-- nextclaw-mod: 2026-12-04 上一版此段写「依赖 Pillow + soffice + pdftoppm，三者全缺（实测
+>      ModuleNotFoundError: PIL）」—— 该实测结论已过期且归因错误：PIL 实际可用，裸跑之所以报
+>      No module named 'PIL' 是更早的环境快照；现在裸跑报的是 defusedxml、引导后报 AF_UNIX。
+>      教训同「环境快照会过期」：把「某次实测的报错首行」当成「根因」写进文档，会同时错两处。 -->
 
 ```bash
 python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('unpacked')" deck.pptx
@@ -236,6 +249,17 @@ python scripts/clean.py unpacked/                                     # after de
 (cd unpacked && rm -f ../out.pptx && zip -XrDy ../out.pptx .)         # zip from INSIDE the dir; rm first or deleted parts survive
 python scripts/office/validate.py out.pptx --original deck.pptx
 ```
+
+> **⚠️ 上面的序列在本客户端有 3 处不可直接执行，照抄会失败（2026-12-04 实测）：**
+>
+> | 行 | 本机状态 | 改用什么 |
+> |---|---|---|
+> | `zip -XrDy` | **无 `zip` 命令** | 用 `jszip` 或 Python `zipfile` 重打包 |
+> | `scripts/office/validate.py` | **裸跑必崩**（`ModuleNotFoundError: defusedxml`，该副本不含 vendor/） | `$SKILLS_ROOT/office-base/validate.py out.pptx --original deck.pptx` |
+> | `scripts/office/soffice.py`（下条） | **无 soffice** | 让用户在 PowerPoint/WPS 里另存，见下条注释 |
+>
+> `add_slide.py` / `clean.py` 本身可用，但需按文末「引导写法」B 段调用
+> （`scripts` 目录 + `office-base/vendor` 都要进 `sys.path`），裸跑同样报 defusedxml。
 
 - **Do all structural work — add, delete, reorder — before editing any slide's content.** `add_slide.py` copies a slide file verbatim, so duplicating after you edit clones the edited content; and `clean.py` deletes any slide missing from `<p:sldIdLst>`, including one you just wrote.
 - **Never copy a slide file by hand** — `add_slide.py` does every registration a new slide needs and reports what it made (`Created ppt/slides/slide17.xml from slide2.xml`). It also works directly on a file: `add_slide.py deck.pptx slide2.xml -o out.pptx` — **pass `-o`, or it rewrites the input deck in place.** A duplicated slide still *references* its source's chart/SmartArt/embedded-object parts rather than cloning them, so editing one slide's chart changes the other's.

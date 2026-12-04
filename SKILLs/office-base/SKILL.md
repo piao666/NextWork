@@ -1,12 +1,17 @@
 ---
 name: office-base
-description: OOXML 共享底座（校验/归一化/内容断言/几何）。供 docx、pptx、xlsx、pdf 技能内部调用，不直接面向用户，用户不应单独触发。
+description: OOXML 共享底座（校验/归一化/内容断言/几何）。供 docx、pptx、xlsx 技能内部调用（pdf 仅用 validate.py 的头尾检查），不直接面向用户，用户不应单独触发。
 ---
 
 # office-base
 
-OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，docx / pptx / xlsx / pdf
-技能通过相对路径调用本目录脚本，避免各技能重复携带同一份 XSD 与校验器。
+OOXML 文档四类确定性工具的共享底座。**这不是用户技能**，docx / pptx / xlsx 技能
+通过相对路径调用本目录脚本，避免各技能重复携带同一份 XSD 与校验器。
+
+> **对 `pdf` 的能力只有一项：`validate.py` 的头尾健全性检查。**
+> PDF 不是 OOXML，`content_assert.py` / `assert_layout.py` / `normalize_ooxml.py`
+> **都不接受 `.pdf`**（实测 `unsupported extension: '.pdf'`）。pdf 技能只调用
+> `validate.py`（+ `preflight.py`），不要以为它享有和 docx 同级的门禁栈。
 
 ## 何时使用
 
@@ -154,10 +159,15 @@ python assert_layout.py <file.docx> --signature general-doc --override '{"body":
 
 ```bash
 python assert_sheet_layout.py <file.xlsx>                              # 默认基线 general-sheet
-python assert_sheet_layout.py <file.xlsx> --signature general-sheet --json
+python assert_sheet_layout.py <file.xlsx> --signature general-sheet --json result.json
 python assert_sheet_layout.py <file.xlsx> --check-formulas --formula-column 金额
 python assert_sheet_layout.py <file.xlsx> --override '{"table":{"showGridLines":true}}'
 ```
+
+> **`--json` 必须带文件路径**（`--json result.json`），它把结构化结果**另存**到该文件，
+> stdout 仍打印人读摘要。**与 `assert_layout.py --json` 不同**——后者是不带值的开关，
+> 直接把单行 JSON 打到 stdout。两个同族脚本参数语义不一致，照抄会报
+> `argument --json: expected one argument`（exit 2）。
 
 | 代号 | 断言 | 失败意味着 |
 |---|---|---|

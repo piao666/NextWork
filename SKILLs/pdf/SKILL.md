@@ -27,6 +27,26 @@ license: Complete terms in LICENSE.txt
 > **pdf-lib 绘图时的具体落点**：字号在 `drawText({ size })`，边距由
 > `x` / `y` 与页面尺寸算（A4 = 595×842 pt，5mm ≈ 14.2pt）。见下文「pdf-lib 排版纪律」。
 
+### PDF 的交付前门禁（唯一可用的一条）
+
+<!-- nextclaw-mod: 2026-12-04 补。此前 pdf 是唯一没有任何门禁调用的格式技能 —— docx/xlsx/pptx
+     都有机器断言，pdf 全靠人工目检。但「文件可打开」这条底线本身是可机器判的，
+     office-base 的 validate.py 已有 .pdf 分支（%PDF- 头 + %%EOF 尾 + 版本号），无需新脚本。 -->
+
+**PDF 不走 OOXML，XSD 校验不适用；能做且必须做的是「包结构健全性」检查**：
+
+```bash
+"$PY" "$SKILLS_ROOT/office-base/validate.py" out.pdf
+```
+
+**通过标志**：末行 `All validations PASSED!`，且中间打印
+`PDF header/trailer OK (version …, N bytes)`；退出码 0。
+**失败标志**：`missing %%EOF trailer in last 2KB (file may be truncated)` → 说明写出过程被截断
+（常见于生成脚本没 flush / 没 close，或磁盘写失败），必须重出，不得交付。
+
+**这条门禁只覆盖「文件可打开」**。字号与边距仍是**人工/脚本自查**（见上），
+`content_assert.py` **不支持 `.pdf`**（只收 OOXML 扩展名），不要拿它验 PDF。
+
 ## Overview
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
