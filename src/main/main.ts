@@ -533,7 +533,6 @@ import {
   resolveLobsterBrowserMcpStdioLaunch,
 } from './libs/lobsterBrowserMcpServer';
 import { exportLogsZip } from './libs/logExport';
-import { buildWorkshopScanLogReport } from './libs/workshopScanLogExport';
 import {
   planMacIconCacheReset,
   scheduleMacIconCacheReset,
@@ -8094,31 +8093,6 @@ if (!gotTheLock) {
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to export logs',
-      };
-    }
-  });
-
-  // 【1130】进化工坊「一键拷贝扫描日志」：只读，把与自进化扫描有关的日志行筛成一段
-  // 纯文本返回，渲染层负责写剪贴板。日志文件清单复用「导出日志」那两套来源，
-  // 不另写路径逻辑。筛选规则见 libs/workshopScanLogExport.ts。
-  ipcMain.handle('log:exportWorkshopScanText', () => {
-    try {
-      const manager = getOpenClawEngineManager();
-      const report = buildWorkshopScanLogReport({
-        mainLogSources: getRecentMainLogEntries(),
-        gatewayLogSources: manager.getRecentGatewayLogEntries(),
-      });
-      // report 自带 success 字段，直接透传。别写成 `{ success: x, ...report }`：
-      // 后展开的 report 会盖掉前面的 success，两边一旦不一致就悄悄出错。
-      return report;
-    } catch (error) {
-      console.error('[LogExport] workshop scan log export failed:', error);
-      return {
-        success: false,
-        text: '',
-        hits: [],
-        missing: [],
-        error: error instanceof Error ? error.message : 'Failed to export workshop scan log',
       };
     }
   });

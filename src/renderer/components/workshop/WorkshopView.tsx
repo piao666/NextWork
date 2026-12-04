@@ -86,7 +86,7 @@
  *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
  *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon, ClipboardDocumentIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -102,7 +102,6 @@ import {
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
-import { copyTextToClipboardDetailed } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
@@ -2072,76 +2071,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   };
 
   /**
-   * 【2026-11-30 用户口径】「一键拷贝扫描日志」。
-   * 原话：「这块调试费劲，我想这块能加一个一键拷贝的功能，拿到这块的扫描日志」。
-   *
-   * 做什么：让主进程把「与自进化扫描有关」的日志行筛成一段纯文本（只读，见
-   * `libs/workshopScanLogExport.ts`），写进剪贴板。用户直接粘到聊天窗口就能发。
-   *
-   * 动机：当天排查「技能过杆却扫不出提案」，测试同事打了 5 次日志压缩包
-   * （每份 280~330KB）才补齐证据链，真正用得上的只有每份里的几十行。
-   * 当天实测：2.3MB 原始日志 → 17KB / 89 行，关键行（扫描耗时、判定落库、开关变更）全在。
-   *
-   * 提示走 `info` 档 —— 这不是提案动作的结果，不受 10-28「三个动作只有三句死文案」约束。
-   *
-   * 【2026-12-01 修】写剪贴板改走 `copyTextToClipboardDetailed`（services/clipboard.ts，
-   * 主进程剪贴板 → navigator.clipboard → execCommand 三级兜底）。第一版直接用了
-   * `navigator.clipboard.writeText`：它在窗口失焦 / 渲染进程无权限时会抛，一抛就报
-   * 「拷贝失败，请稍后重试」且**把原因吞了** —— 测试机现场就是这样，只剩一句没有线索的
-   * 提示。项目里早就有带原因的三级兜底，当时没去搜，自己写了最不稳的那个。
-   *
-   * 现在失败时：原因进提示（一句能看懂的）+ 落主进程日志（`[WorkshopView] copy-failed`）。
-   */
-  const [copyingScanLog, setCopyingScanLog] = useState(false);
-  const handleCopyScanLog = async () => {
-    if (copyingScanLog) return;
-    setCopyingScanLog(true);
-    try {
-      const response = await window.electron.log.exportWorkshopScanText();
-      if (!response?.success || !response.text) {
-        notify(response?.error ? `拷贝失败：${response.error}` : '拷贝失败，请稍后重试', 'error', 3000);
-        return;
-      }
-      const totalLines = response.hits.reduce((sum, hit) => sum + hit.lines, 0);
-      const outcome = await copyTextToClipboardDetailed(response.text);
-      if (!outcome.ok) {
-        // 三级都失败。原因留给下次排查：渲染层 console 不进 main-*.log，必须走 fromRenderer。
-        console.warn('[workshop:scanLog] copy failed:', outcome.detail);
-        try {
-          window.electron?.log?.fromRenderer?.(
-            'warn',
-            'WorkshopView',
-            `copy-failed bytes=${response.text.length} lines=${totalLines} detail=${outcome.detail}`,
-          );
-        } catch {
-          // 日志通道缺失不该影响主流程
-        }
-        notify('拷贝失败：剪贴板不可用，请重试或手动导出日志', 'error', 4000);
-        return;
-      }
-      notify(
-        totalLines > 0
-          ? `扫描日志已拷贝（${totalLines} 行），可直接粘贴发送`
-          : '已拷贝：最近没有扫描相关的记录',
-        'success',
-        3000,
-      );
-    } catch (error) {
-      // IPC 抛错（通道不存在 / 主进程异常）。别静默 —— 留痕后给一句能照做的话。
-      const detail = error instanceof Error ? error.message : String(error);
-      console.warn('[workshop:scanLog] copy threw:', error);
-      try {
-        window.electron?.log?.fromRenderer?.('warn', 'WorkshopView', `copy-threw detail=${detail}`);
-      } catch {
-        // 同上
-      }
-      notify('拷贝失败，请稍后重试', 'error', 3000);
-    } finally {
-      setCopyingScanLog(false);
-    }
-  };
-
-  /**
    * 选「进化周期」。跟开关走同一条提交路径（setSettings → 配置同步 → 引擎侧重新 converge
    * 那个 skill-history-scan 的 cron job），差别只是**不走防抖** —— 下拉是一次点击选定，
    * 没有连点。
@@ -2699,31 +2628,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 )}
               </div>
             )}
-            {/* 【1130】一键拷贝扫描日志（用户：「这块调试费劲……加一个一键拷贝的功能」）。
-                放在周期下拉右边、顶栏这排的最右。三点说明：
-                · **不受 `autonomousOn` 约束**：「开着开关却扫不出来」和「关着开关想看之前的扫描」
-                  都要能拷，所以它常驻。
-                · 样式对齐左边的周期按钮（32px 高 / 8px 圆角 / 12px 字号），视觉上同一排。
-                · 这**不是扫描触发点**（2026-11-01 定案：触发点只有「拨开开关」+ 引擎 cron），
-                  它只读日志，不触发任何扫描 —— 别把它当成第三个入口删掉。
-                · `non-draggable`：与周期下拉同理，防将来祖先补 drag 时点不动。 */}
-            <button
-              type="button"
-              onClick={() => void handleCopyScanLog()}
-              disabled={copyingScanLog}
-              aria-label="拷贝扫描日志"
-              title="把与自进化扫描有关的日志拷贝到剪贴板，可直接粘贴发送给开发排查"
-              className="non-draggable flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {/* 只有图标、没有文字（2026-11-30 用户：「删除这个文本：拷贝扫描日志」）。
-                  含义靠 `title`（悬停）和 `aria-label`（读屏）给。拷贝中换成转圈，
-                  图标盒子同尺寸，按钮宽度不跳。 */}
-              {copyingScanLog ? (
-                <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
-              ) : (
-                <ClipboardDocumentIcon className="h-4 w-4 shrink-0" />
-              )}
-            </button>
             {/* 设计稿（23）顶栏没有关闭按钮——这是主视图，切走靠左侧边栏。
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
