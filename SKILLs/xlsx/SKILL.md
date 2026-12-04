@@ -75,8 +75,9 @@ license: Complete terms in LICENSE.txt
     「Use formulas, never hardcoded results」与「公式重算：这条路是死的」节
     （「没有 LibreOffice ≠ 可以写死值」）；
   - 编辑既有文件不得覆盖源文件（默认另存）——见下方「不要原地覆盖用户源文件」条；
-  - media / cellimages / drawings / charts 只增不减——见「改已有 xlsx：先探查，再动手」节，
+  - `media` / `cellimages` / `drawings` / `charts` 四类 part 只增不减，
     交付前必须过 `content_assert.py --baseline` 门禁。
+    **完整判据与三条落地路径见「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节。**
 
 **用户显式要求跌破可读性底线（如「全部 6pt」「0 边距」）时：不得静默照做。**
 必须①明确告知风险（不可读 / 印不出来）②给替代方案（9pt / 5mm 等最小可用值）③可询问用户确认。
@@ -90,10 +91,10 @@ license: Complete terms in LICENSE.txt
      口径与 office-routing/SKILL.md §3.4b 同源，本节自包含——只读本技能也能看到。 -->
 
 同一会话多轮修改同一 xlsx 时：①**每轮写盘前**先把上一轮产物复制为
-`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘——**保 part 写法
-（zip 级只增不改 / openpyxl 读改写）修改既有文件时同样必须先留快照**，
-openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时，**旧名文件保留不删**
-（rename/move 旧件视为删除）；③回复中逐轮给出本轮产物与上一轮快照的路径；
+`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘——只要动了文件就先留快照，
+不论走哪条保 part 路径；`openpyxl` 保存是全量重写，写坏即不可逆；
+②本轮改名输出时，**旧名文件保留不删**（rename/move 旧件视为删除）；
+③回复中逐轮给出本轮产物与上一轮快照的路径；
 ④禁止任何清理/重命名机制静默删除历史轮次交付物。
 **另存红线不变**：快照纪律不豁免「不要原地覆盖用户源文件」——默认仍另存新文件，
 用户明确要求改原文件时先备份再写（见下方对应条款），快照是轮次级追加保护，不是替代。
@@ -101,23 +102,68 @@ openpyxl 保存是全量重写，写坏即不可逆；②本轮改名输出时�
 
 ## 「不动原始数据」= 范围外 sheet 字节级不动
 
+<!-- nextclaw-mod: 2026-12-04 S-01 判据单点定义。此前「只增不减 / 不得全量重写」
+     这条判据在文件里被复述了 12 次（Requirement / 探查 / SheetJS 分流 / gotchas /
+     zip 级实现 / 兜底交付 …），改一处要改 12 处，且没有一处是「定义」。
+     现在在这里给出唯一完整定义，其余位置只引用本节。 -->
+
+**本节是「保 part」类判据的唯一完整定义。** 后面各节只引用，不再重述。
+
+**判据（三条同时成立才算合格）**：
+
+1. **范围外必须字节不变。** 任务限定修改范围（如「只改汇总」「原始数据不许动」）时，
+   范围外 sheet 的 XML part 必须与源文件**逐字节相同**——不是「语义无损」，是字节不动。
+2. **四类 part 只增不减。** 相对 `--baseline` 原文件，
+   `media` / `cellimages` / `drawings` / `charts` 四类计数任何一类减少即不合格。
+3. **必须机器验证，不能靠「文件能打开」。** 丢图的文件照样能打开。
+
+**为什么这条非有不可**：`openpyxl` 的 `wb.save()` 和 SheetJS 的 `XLSX.writeFile()`
+都是**全量重写**——只写自己认识的 part，其余原样丢弃。WPS 的 `xl/cellimages.xml`（DISPIMG
+单元格图片）、部分绘图锚点、图表都会消失。
 <!-- nextclaw-mod: 2026-12-02 specE E2 实锤：任务只要求改汇总/筛选 sheet，
      产物却把原始数据 sheet 全量重写——浮点尾数 88.48999→88.49 等 312 处值漂移 +
      样式重排。语义"无损"不等于履约：用户说不动就是字节不动。 -->
 
-- 任务限定修改范围（如「只改汇总」「原始数据不许动」）时，**范围外 sheet 的 XML part
-  必须字节不变**。openpyxl/SheetJS 的保存是全量重写，天然违反本条——范围受限时
-  只能走 zip 级保 part 路径（只替换目标 sheet XML，其余 part 原字节复制）。
-- 交付前逐 part 哈希对照：范围外 sheet 与源文件不一致即不合格，回保 part 路径重做。
+**三条落地路径，按优先级**：
+
+| # | 路径 | 何时用 |
+|---|---|---|
+| 1 | **应用内编辑器 MCP**（`lobster-excel`） | 文件已在应用内打开时（硬前提见「首选 `lobster-excel` MCP」节） |
+| 2 | **zip 级只增不改** | 原文件含私有部件、必须保住时。实现见 [`references/part-preserving.md`](references/part-preserving.md) |
+| 3 | `openpyxl` 读改写 | **仅当**探查确认无私有部件（`warnings` 为空且 drawings/charts 计数为 0） |
+
+**唯一验证手段**：
+
+```bash
+"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"
+```
+
+四类计数只增不减 + 范围外 part 哈希一致，全过才合格。**`EXIT` 非 0 不得交付**，
+回退到路径 2 重做。可叠加 `--expect-title "首 sheet 标题片段"` 一次校验两件事。
+
+**其余各节对这条判据的引用**：
+- 「改已有 xlsx：先探查，再动手」→ 判读规则里说明何时必须走路径 2
+- 「SheetJS 与 Python 的分流」→ 说明为什么编辑已有文件不能用 SheetJS
+- 「openpyxl gotchas」→ 列出 `wb.save()` 具体丢哪些部件
+- 兜底交付 → 说明降级后仍不得全量重写
+
+### 与本节相邻但**不属于**保 part 的两条要求
+
+这两条同样是「改已有 xlsx」时的硬要求，但判的是别的事，**不要混进上面的三条判据**：
+
 - **筛选结果 sheet 只写命中行**，不得保留全表空 row 骨架；
   公式引用范围与实际数据行数一致，不得把空行圈进 `$C$2:$C$301` 这类区间。
   （反例：某次筛选后仍留 247 个空 row，公式区间圈到 `$C$2:$C$301`——
   见 `office-base/references/e12-bid-failures.md` 及 xlsx 相关实测记录。）
-- 「可筛选」是硬要求：产物必须含 `<autoFilter>` 或 tableParts，交付前解包验证。
+- **「可筛选」是硬要求**：产物必须含 `<autoFilter>` 或 tableParts，交付前解包验证。
   **「用户打开 Excel 后自己点筛选」不算满足**（E3 真实误判）。SheetJS 社区版不写
   autoFilter——兜底产物用本技能脚本补：
   `node "$SKILLS_ROOT/xlsx/scripts/add_autofilter.js" <in.xlsx> <out.xlsx> [--sheet 名] [--range A1:E11]`
-  （zip 级只改目标 sheet、其余 part 字节不动、幂等；跑完仍须过门禁）。
+  （该脚本内部走 zip 级只改目标 sheet、其余 part 字节不动、幂等；跑完仍须过门禁）。
+
+<!-- nextclaw-mod: 2026-12-04 这两条原本混排在「不动原始数据」节末尾，容易被读成
+     「保 part 判据的一部分」。实际它们判的是「内容完整性」与「功能可用性」，
+     与「字节是否不变」是三件不同的事。移为独立小节，标题写明不属于保 part。 -->
 
 ## 数值/文本修复必须全 part 扫描（禁止只修当前 sheet）
 
@@ -291,7 +337,7 @@ formula cell reads back as `None` to anything reading cached values — `pandas`
 - **Merged cells: write the top-left anchor only.** Every other cell in the range is a `MergedCell` whose `.value` is read-only.
 - **`.xlsm` loses its macros unless you pass `keep_vba=True`** to `load_workbook`.
 - **A sheet name containing a space must be quoted** in a cross-sheet reference: `='Assumptions Inputs'!$B$5`. Unquoted, it evaluates to `#VALUE!`.
-- **Saving an upload drops its text boxes, shapes and slicers.** First search `xl/drawings/` for `<xdr:sp ` (with the space) and look for an `xl/slicers/` part; if found, tell the user or edit the sheet XML directly.
+- **Saving an upload drops its text boxes, shapes and slicers.** First search `xl/drawings/` for `<xdr:sp ` (with the space) and look for an `xl/slicers/` part; if found, tell the user or edit the sheet XML directly. （这条是「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据的具体表现之一：读改写路径丢的部件清单。）
 - **Nothing mends a malformed workbook**: an unclosed quote in a number format (`'0.00 "USD'`), a defined name starting with `=`, or duplicate or empty table headers are saved as written, and Excel may offer to repair the file.
 - **Partly bold or italic cell text is flattened** unless `load_workbook(rich_text=True)`; such a `.value` is then a `CellRichText`, not a `str`.
 - **Every new formula needs its own `number_format`** (date, %, currency): nothing infers it, so a date shows as `45337` and 30% as `0.3`.
@@ -407,28 +453,14 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 判读规则：
 
 - **`warnings` 非空**（`dispimg_cells` > 0 或 `cellimages_part` 存在，即 WPS 私有图片）：
-  **禁止** `openpyxl` 的 `wb.save()`、**禁止** SheetJS 的 `XLSX.writeFile()` —— 两者都是
-  全量重写，只保留自己认识的部件，`xl/cellimages.xml`、DISPIMG、media 全部丢失。
-  正路只有两条：
-  1. 走**应用内编辑器 MCP**（`lobster-excel`，硬前提见下一节：文件必须已在应用内打开）；
-  2. **zip 级只增不改** —— 只往包里加新 part 或改目标 sheet XML，绝不重打包整个工作簿。
-     （不是让你自己写 PowerShell 拆 zip，那被**下一节**明令禁止；此路仅在确有必要且能保证
-     其余 part 字节不变时使用。**可抄的实现见下下节「zip 级只增不改：多 sheet 编辑的
-     保 part 实现」**，含 `write_package()` 与必动的 part 清单。）
+  **禁止**用 `openpyxl` 的 `wb.save()` 和 SheetJS 的 `XLSX.writeFile()`，两者都是全量重写。
+  走「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节里的**路径 1（编辑器 MCP）**
+  或**路径 2（zip 级只增不改，实现见
+  [`references/part-preserving.md`](references/part-preserving.md)）**。
 - **`warnings` 为空**也**建议**跑门禁兜底：`drawings_count` / `charts_count` 非 0 时，
-  全量重写同样会丢绘图锚点与图表（见「openpyxl gotchas」中「Saving an upload drops its
-  text boxes, shapes and slicers」）。
-- 只要动过文件，交付前必须门禁：
-
-```bash
-# 2) 门禁：相对原文件，media / cellimages / drawings / charts 只增不减
-"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"
-```
-
-相对 `--baseline` 指定的原文件，`media` / `cellimages` / `drawings` / `charts` 四类计数
-**只增不减**；任何一类减少即 `EXIT=1`。**`EXIT` 非 0 不得交付**，先回退到保 part 路径重做。
-本条可与第 4 道门禁叠加，一次调用同时校验结构完整性与标题：
-`--expect-title "首 sheet 标题片段"`（口径见下文「上游脚本与文档的可用性说明」）。
+  全量重写同样会丢绘图锚点与图表（具体丢哪些见「openpyxl gotchas」）。
+  此时可用**路径 3（`openpyxl` 读改写）**。
+- 只要动过文件，交付前必须过判据第 3 条的门禁（命令见上节）。
 
 > 与既有条款的关系：本节是「不要原地覆盖用户源文件」的**前置检查**——覆盖保护防的是
 > 「写坏源文件」，本节防的是「另存的新文件已经丢内容」。两道都要过。
@@ -467,9 +499,9 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 - **超时一次就不要再重试同一个文件**。它不是「文件大/还在加载」，而是没有编辑器接管。
   反复重试只会白烧 5 分钟（本轮实测烧了 5×60s）。
-- 正确做法：要么请用户在应用内打开该工作簿后再走 MCP，要么按上节「改已有 xlsx：先探查，
-  再动手」降级 —— 但降级不等于可以全量重写：`warnings` 非空时 `openpyxl` / SheetJS 的
-  保存同样丢图片，只能走保 part 路径，且保存后必须 `content_assert.py --baseline` 过门禁。
+- 正确做法：要么请用户在应用内打开该工作簿后再走 MCP，要么按「改已有 xlsx：先探查，
+  再动手」降级。**但降级不豁免「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据**
+  —— `warnings` 非空时仍只能走路径 1/2，且保存后必须过 `content_assert.py --baseline` 门禁。
 - **禁止自己写 PowerShell / `System.IO.Compression` 拆 OOXML zip 改表**。那等于手工重写
   工作簿，丢样式、丢图片、丢公式缓存，且绕过下面全部读回自检 —— 本轮就是这么翻车的。
   （探查条款里的「zip 级只增不改」不是这个意思：它只改目标 sheet XML、其余 part 字节不动，
@@ -554,18 +586,19 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 - **从零新建纯数据工作簿**（无版式要求，只要数据网格 / 公式字符串）：可用 Node + SheetJS，见下方示例。
 - **凡涉及样式** —— 字体、填充、边框、数字格式、列宽行高、冻结窗格、合并单元格 ——
   **必须走 Python**：**从零带样式新建用 `xlsxwriter`**；**编辑已有文件用 `openpyxl`**
-  （`load_workbook` 读改写，保既有样式与公式；WPS 私有图片风险仍受「改已有 xlsx：先探查，再动手」节约束）。
-  两者都用**随包 python**（`resources/python-win/python.exe`，见文首依赖口径）。
+  （`load_workbook` 读改写，保既有样式与公式；WPS 私有图片风险与保 part 判据见
+  「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节）。两者都用**随包 python**。
 - **社区版 `xlsx` ^0.18.5（本技能 package.json 唯一依赖）无样式能力**：写不了上述任何一项。
   用它交付带版式要求的工作簿必然不合格，不要尝试。
-- **禁止 `XLSX.writeFile()` 覆写已有文件**（全量重写丢样式 / 公式 / 私有部件），此禁令不变。
+- **禁止 `XLSX.writeFile()` 覆写已有文件** —— SheetJS 的保存是全量重写，丢样式 / 公式 /
+  私有部件。这是「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据在 Node 侧的体现。
 
 > **⚠️ 限定：下方 SheetJS 示例只适用于从零新建纯数据工作簿。** <!-- nextclaw-mod: 2026-11-27 新增限定。
 >      实测依据：SheetJS 0.18.5 用 `XLSX.readFile` 读入含 `xl/cellimages.xml` 的 WPS 包，
 >      再 `XLSX.writeFile` 写出后，该 part 与整个 `xl/media/` 全部消失，DISPIMG 公式退化为
 >      `#NAME?`；样式、图表、绘图锚点同样不保留。-->
-> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。改走应用内编辑器 MCP、
-> openpyxl 读改写（先探查），或按「改已有 xlsx：先探查，再动手」的保 part 路径。
+> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。可行路径按
+> 「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节的三条优先级选。
 
 ```js
 const XLSX = require('xlsx');
@@ -652,7 +685,8 @@ bad = [(i + 2, r) for i, r in enumerate(body)
 print('空值行:', bad[:10], '共', len(bad))
 ```
 
-pandas 侧等价（<!-- nextclaw-mod: 2026-12-01 pandas 随包 python 未预装，本段仅在探测确认 pandas 存在时可用；缺 pandas 时用上面的 openpyxl 版本，不要现场 pip install -->先 `find_spec('pandas')` 探测确认存在再跑）：
+pandas 侧等价（`pandas` 未预装 —— 先用 `find_spec('pandas')` 探测，
+确认存在再跑；缺时用上面的 openpyxl 版本，不要现场 pip install。判据见「环境：先跑预检」节）：
 
 ```python
 import pandas as pd
@@ -690,8 +724,8 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
   见「公式重算：这条路是死的」。
 - **上游 openpyxl 示例可以照用** —— 只需用预检给出的那个解释器路径调用，不要裸 `python`。
 - **上游 pandas 示例要先探测** —— `pandas` 不在随包依赖清单里，缺时改走 openpyxl 逐行读写。
-- **SheetJS 只用于「从零新建纯数据工作簿」** —— 社区版无样式能力；openpyxl / SheetJS 的
-  「全量重写」都保不住 WPS 私有部件，编辑已有文件前先看「改已有 xlsx：先探查，再动手」。
+- **SheetJS 只用于「从零新建纯数据工作簿」** —— 社区版无样式能力；编辑已有文件时按
+  「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据选路径。
 
 ### 插图 anchor：必须 oneCellAnchor + 显式 ext（禁止裸 twoCellAnchor）
 
@@ -729,9 +763,17 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
      但正文此前只在字体条款处顺带链接过，没有说明它是 QA 断言基准、要先读再写。 -->
 
 本技能自带 [`signatures/general-sheet.json`](signatures/general-sheet.json)：通用表格的**结构化版式签名**，
-是版式取值与 QA 断言的基准。字段覆盖 `fonts`（中文微软雅黑 11pt / 西文数字 Arial）、`body`、
-`heading`（表头加粗 + F2F2F2 底）、`table`（关网格线、隔行底纹 F7F9FC、冻结首行、列宽 8–50 字符、
-对齐与 number_format）、`figure`、`dataQuality`、`override`（既有文件约定优先）、`checklist`、`qaProfile`。
+是版式取值与 QA 断言的基准。字段覆盖 `fonts`（中文 / 西文数字配对）、`body`、
+`heading`（表头样式）、`table`（网格线 / 隔行底纹 / 冻结 / 列宽 / 对齐 / number_format）、
+`figure`、`dataQuality`、`override`（既有文件约定优先）、`checklist`、`qaProfile`。
+
+> **唯一事实源声明**：**具体数值（色值 / 字号 / 列宽区间 / 对齐）一律以该 json 为准。**
+> 本文与 `references/signature-code.md` 里出现的色值（如 `F7F9FC`、`F2F2F2`、
+> 微软雅黑 11pt）只是**为了能直接抄而写下的当次快照** —— 若 json 改了，
+> 那些地方要跟着改；反之 json 里没写的，以本文没有为准。
+> **改了签名文件不必回来同步本文的散文描述**，因为散文只讲字段用途、不承担取值权威。
+> <!-- nextclaw-mod: 2026-12-04 S-02 唯一事实源。此前取值在正文 7 处重复（字体条款 /
+>      签名节 / X4+X5 门禁表 / references 落地码），改一次签名要改 7 处。 -->
 
 - **写版式代码前先读该 json 确认字段与取值，不要编造字段**；生成器按签名取值实现，交付前按 `checklist` 逐项自检。
 - **override 优先**：编辑既有文件时以原文件约定为准，用户明确指定版式时以用户为准（签名只在新建且无用户口径时生效）。

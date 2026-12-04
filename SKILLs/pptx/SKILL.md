@@ -107,20 +107,29 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
 
 ### 色板（评测胜因，不得改坏）
 
-`build_template.js` 内置 **10 套色板**，与 [`references/design-ideas.md`](references/design-ideas.md) 的配色表一一对应
-（**本机用内置套件即可，那张表只是对应关系，不必去读**；只有手写 `pptxgenjs` 自己选色时才看）。**每套都有 5–7 个强调色**，`teal-exec` 的原文是：
+<!-- nextclaw-mod: 2026-12-04 S-03 唯一事实源。此前色板信息在三处声明：
+     本节（teal-exec 原文）、references/design-ideas.md（10 套 3 色表）、
+     build_template.js 的 PALETTES（10 套 5-7 强调色）。
+     现在明确：**取值以 build_template.js 的 PALETTES 为准**，本节只讲「为什么与怎么做」，
+     不再当第二个取值来源。 -->
 
-```
-accents: 0F766E 0D9488 3B82A0 D97706 B94A55 7C3AED 0891B2
-up 0F766E  down B94A55  warn D97706
-```
+**取值以 `build_template.js` 的 `PALETTES` 为唯一事实源** —— 用
+`node build_template.js --palettes` 列出全部 10 套的完整色值。
+本文提到的 `teal-exec` 具体色号、以及
+[`references/design-ideas.md`](references/design-ideas.md) 的 3 色灵感表，
+都只是**当次快照**，若与前两者不一致，**以 `PALETTES` 为准**。
 
-评测里该产品拿下 PPT 观感分的核心原因就是这套**多强调色分明**的配色。因此：
+**为什么这套色板不能改坏**：评测里该产品拿下 PPT 观感分的核心原因，
+就是这套**多强调色分明**的配色（每套 5–7 个强调色，一页里 ≥3 个对比色）。
+
+因此这三条是**判据**（不是建议）：
 
 - **必须**让一页里出现 ≥3 个对比强调色（重点 / 涨跌 / 分类各用一支），**绝不要**退化成单一色系。
-- **最大单色占比 < 50%**（`qa_deck.py` 会打印配色统计，`max_share` 就是它）。
+- **最大单色占比 < 50%**（`qa_deck.py` 打印的 `deck.palette.max_share` 就是它）。
 - 想换配色就换 `palette` 名或覆盖 `colors`，**不要**把 `accents` 删到 3 个以下 —— `--strict-palette` 会直接报错。
-- 需要品牌色时按同结构覆盖：`bg/surface/ink/muted/line/accents[]/up/down/warn/dark{bg,ink,muted}`，全部 6 位十六进制、不带 `#`。
+
+**需要品牌色时**按同结构覆盖：`bg` / `surface` / `ink` / `muted` / `line` / `accents[]` /
+`up` / `down` / `warn` / `dark{bg,ink,muted}`，全部 6 位十六进制、不带 `#`。
 
 ### 什么时候不用模板
 
@@ -642,7 +651,16 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
      ⑤ 「无法做某项复核」≠「无法完成任务」：渲染复核不可用时仍须完成结构级 QA（qa_deck.py）并照常交付，
         在交付说明中如实注明未做视觉渲染复核即可，禁止零尝试放弃。 -->
 
-> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。** 上游正文假定 `pptxgenjs` / `playwright` / `react-icons` / `python-pptx` / LibreOffice / Poppler 都已装好；本客户端的实际状态（逐项实测，见下表）与那个假设有出入：**`pptxgenjs` 已装可用（4.0.1，实测），缺的是 `playwright` / `react-icons` 及默认运行时下的 `python-pptx`、LibreOffice、Poppler**。客户机上**装不上缺的东西**（常离线，`pip install` / `apt-get` / `npm install -g` 均不可用）。下面写清哪些辅助路径在本机走不通、各改走哪条替代路——**生成 PPT 的主路径（pptxgenjs / build_template.js）不受影响，任何辅助路径缺失都不构成放弃任务的理由**。<!-- nextclaw-mod: 2026-12-01 校正引言：不再把 pptxgenjs 归入「与上游假设有出入（缺失）」项；「哪些路是死的」改为「哪些辅助路径走不通」，避免整节被读成劝退清单 -->
+> **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。**
+>
+> 上游正文假定 `pptxgenjs` / `playwright` / `react-icons` / `python-pptx` /
+> LibreOffice / Poppler 都已装好；本客户端与那个假设有出入。
+> **具体哪些装、哪些没装，不要看本文 —— 跑 `preflight.py --json` 读 `available`**
+> （见「环境：先跑预检」节）。本文只讲**哪些辅助路径走不通时该改走哪条替代路**。
+>
+> **客户机上装不上缺的东西**（常离线，`pip install` / `apt-get` / `npm install -g` 均不可用）。
+>
+> **生成 PPT 的主路径（`pptxgenjs` / `build_template.js`）不受影响，任何辅助路径缺失都不构成放弃任务的理由。**<!-- nextclaw-mod: 2026-12-01 校正引言：不再把 pptxgenjs 归入「与上游假设有出入（缺失）」项；「哪些路是死的」改为「哪些辅助路径走不通」，避免整节被读成劝退清单 -->
 
 ### 硬规则：绝不退出 Office COM
 
