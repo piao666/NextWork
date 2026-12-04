@@ -933,13 +933,35 @@ html:where([data-theme='classic-dark']) .workshop-board-card-title {
   height: 24px;
 }
 
+/* 待处理大卡里两颗 12×12 的小箭头（2026-12-03 用户口径：图标 12×12）：
+   ① 「扫描结果条」末尾的向右箭头；② 「8维质量体检详情」浮层底部「展开」旁的向下箭头。
+   两颗共用这一个类（用户：「尺寸大小不对，可以复用这里」）。
+   用「.iconfont + 专属类」两个类名压过图标字体基类 `.iconfont { font-size: 16px }`
+   （public/iconfont/iconfont.css），**不改全局基类** —— 那条是全应用图标共用的。
+   宽高也在这里定死：字体图标的宽度由字形决定，箭头比高度窄，只靠字号不成正方形
+   （向下箭头此前只写了 `text-[12px]`，所以大小不对）。 */
+.iconfont.workshop-scan-detail-arrow {
+  width: 12px;
+  height: 12px;
+  font-size: 12px;
+  /* 行高必须等于盒子高度（12px），不能写 `1`：字形按字体基线摆放，
+     行盒比盒子矮时它会贴着上沿、看起来没有上下居中（2026-12-03 用户反馈）。 */
+  line-height: 12px;
+}
+
+/* 待处理页左右两颗翻页按钮的阴影。
+   ⚠️ 这里写死的值会**盖掉**按钮 className 上的 `shadow-[…]`（同为单类名，本文件加载更晚）
+      —— 所以真正的阴影值以这里为准，改阴影要改这一处。
+   【2026-12-03 用户给定规格】`0px 4px 16px 0px rgba(18, 33, 112, 0.12)`。
+      此前是 `0 0 12px … 0.08`：四周均匀扩散、透明度只有 8%，在白底上几乎看不见
+      （用户反馈「我看不到阴影」）。 */
 .workshop-card-arrow {
   color: var(--lobster-foreground);
-  box-shadow: 0 0 12px rgba(18, 33, 112, 0.08);
+  box-shadow: 0px 4px 16px 0px rgba(18, 33, 112, 0.12);
 }
 
 .workshop-card-arrow:hover {
-  box-shadow: 0 0 16px rgba(18, 33, 112, 0.12);
+  box-shadow: 0px 4px 16px 0px rgba(18, 33, 112, 0.12);
 }
 
 .workshop-card-arrow[hidden] {
