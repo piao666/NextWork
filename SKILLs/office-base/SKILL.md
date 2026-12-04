@@ -241,6 +241,53 @@ python extract_layout_facts.py 模板.docx --from-chapter 第六章 -o layout-fa
 若自行调用 `validators/` 或 `helpers/` 子模块，需同样确保 `vendor/` 在
 `sys.path` 中，否则 import defusedxml 会去找系统包。
 
+### smoke.py / gate_probe.py — 文档-实现一致性自检（改文档后必跑）
+
+<!-- nextclaw-mod: 2026-12-04 新增。背景：这轮实测发现 4 处「文档写的命令跑不通」的缺陷，
+     全部靠 grep / 读代码都发现不了，必须真敲一遍命令。既然必须真敲，就不该每次人工敲 ——
+     固化成两个脚本：一个验「脚本能不能加载」，一个验「文档的调用形态能不能跑出结论」。 -->
+
+**这两个脚本不是交付门禁，是「改完 SKILL.md 之后的自检」。** 它们验的对象是文档本身。
+
+| 脚本 | 验什么 | 何时跑 | 不需要样本 |
+|---|---|---|---|
+| `scripts/smoke.py` | 每个脚本按它该有的方式能否加载（`--help` / 空跑），按失败首因分档 | 改完任一 SKILL.md 后 | ✅ |
+| `scripts/gate_probe.py` | 门禁脚本按**文档里写的参数形态**能否跑出结论 | 改了门禁调用示例后 | ❌ 需样本产物 |
+
+```bash
+PY="$SKILLS_ROOT/../resources/python-win/python.exe"   # 必须随包 Python，系统 Python 缺包会假失败
+
+# 1) 加载性自检（26 个脚本，约 10 秒）
+"$PY" "$SKILLS_ROOT/office-base/scripts/smoke.py"
+"$PY" "$SKILLS_ROOT/office-base/scripts/smoke.py" --only pptx,xlsx
+"$PY" "$SKILLS_ROOT/office-base/scripts/smoke.py" --update   # 确认新状态无误后写基线
+
+# 2) 文档参数实跑（需一份合格产物）
+"$PY" "$SKILLS_ROOT/office-base/scripts/gate_probe.py" \
+    --docx out.docx --xlsx out.xlsx --pptx deck.pptx --pdf out.pdf --outdir .
+```
+
+**`smoke.py` 的六个状态，只有前两个是「正常」**：
+
+| 状态 | 含义 | 该怎么办 |
+|---|---|---|
+| `OK` | 能加载 | 无 |
+| `NEEDS_BOOTSTRAP` | 缺 `sys.path` 引导（同目录有该模块，只是没进路径） | 文档必须写「引导写法」调它，不能裸跑 |
+| `NO_HELP` | 脚本没有 `--help`（裸 `sys.argv` 风格） | 正常，探针会自动改用空跑 |
+| `MISSING_DEP` | 缺第三方包，且本机装不上 | 文档必须标注「本机不可用 + 替代路径」 |
+| `ENV_LIMIT` | 宿主权限拒绝（临时目录删不掉等） | 环境问题，非脚本缺陷；真机复验 |
+| `OTHER` | 待查异常 | **优先看这个** |
+
+**`gate_probe.py` 的价值在反向测试**：它曾抓住 `assert_sheet_layout.py --json` 的
+接口不一致 —— 同一族里 `assert_layout.py --json` 是开关、`assert_sheet_layout.py --json`
+要 FILE，文档按开关写，照抄报 `rc=2 expected one argument`。
+把 bug 故意注回去，工具能复现抓出；恢复后 14/14 通过。
+
+> **为什么不能进 CI**：这两条都要 Windows + 随包 Python + 真产物样本；
+> CI 跑在 ubuntu 上且没有这些 Office 依赖。**它们是本地开发期工具**，
+> 不是流水线门禁。CI 里的 `build-skills` 只验打包，不验可执行性。
+
+
 ### Python 解释器：唯一权威是 `preflight.py` 的输出
 
 <!-- nextclaw-mod: 2026-12-02 统一路径发现口径（P3 零碎项）。此前四份 SKILL.md 各写各的：
@@ -410,6 +457,9 @@ office-base/
 ├── extract_layout_facts.py     【补】按语义分组统计模板版式
 ├── scripts/
 │   ├── preflight.py            环境预检（解释器/模块/Node/系统工具，唯一权威）
+│   ├── smoke.py                【补】脚本加载性自检（改 SKILL.md 后跑）
+│   ├── smoke-baseline.json     【补】smoke.py 的已知状态基线
+│   ├── gate_probe.py           【补】门禁「文档参数」实跑探针（需样本）
 │   └── render_pdf.ps1          WinRT PDF→PNG（docx/xlsx 共用，需 PS 5.1 + BOM）
 ├── references/
 │   └── e12-bid-failures.md     标书任务实录（few-shot，非规则）
