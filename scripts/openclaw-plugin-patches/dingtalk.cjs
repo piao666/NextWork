@@ -763,6 +763,273 @@ function patchDingtalkProactiveFallbackChunk(messagingPath, label, log) {
   log(`Patched ${label}: sendTextToDingTalk fallback hard-splits >2000 texts (AI Card single-card + batchSend-safe fallback)`);
 }
 
+/**
+ * 2026-12-04：主动发送（定时任务投递等）的 AI Card 成败留痕。只补日志，不改行为。
+ *
+ * 背景：2026-12-03 测试机钉钉私聊收到「竖线文本」形态的长表格（本该是表格），会话库
+ * 内容完整，但诊断包里搜不到任何一条卡片发送记录，无法判断是哪一步、为什么降级。
+ * 原因：这条链路的日志全走 createLoggerFromConfig → info 只有 config.debug=true 才输出
+ * （现场恒为 false），error 又只有外部传入 logger 时才打。
+ *
+ * 修法：在三个关口用 console 直接落日志——引擎子进程的 stdout/stderr 由主进程逐行收进
+ * main-*.log（见 openclawEngineManager 的 logGatewayStderr / appendLog），不受 config.debug
+ * 控制。成功与「尝试」走 console.log（info 级），失败走 console.warn。
+ *   1. sendProactiveInternal 进入 AI Card 分支：记内容长度与是否允许降级；
+ *   2. createAICardForTarget 的 catch：卡片创建接口报错（原先返回 null，无痕）；
+ *   3. finishAICard 的 FINISHED 两个失败出口：卡片写完内容但状态没置成「已完成」
+ *      （原先只 log 不抛，上层照样返回成功——这个行为本次不改，只留痕）。
+ *
+ * 只记长度与错误信息，不记消息正文。src 落在 src/services/messaging.ts 与
+ * src/services/messaging/card.ts 两个文件；dist 把两者合并在同一个 messaging-*.mjs 里，
+ * 三处都在该文件。缩进按各自真实写法逐字对齐（src 空格 / dist tab）。
+ */
+function patchDingtalkDeliveryTrace(cardPath, messagingPath, label, log) {
+  const TRACE = '[DingTalk][Delivery]';
+  const patchMarker = 'dingtalk_delivery_trace_patch';
+  // 日志只记长度、状态码、错误信息这类原始值，不记消息正文，也不记任何对象字段，
+  // 所以这里直接用 JSON.stringify，不需要额外的兜底包装。
+
+  /**
+   * 单文件内做一组「锚点 → 替换」，只计算不写盘。任一锚点缺失或不唯一就返回 null。
+   * 返回 null 表示这个文件本次打不上；返回原文本表示之前已打过（幂等）。
+   */
+  const compute = (filePath, edits) => {
+    if (!fs.existsSync(filePath)) {
+      return null;
+    }
+    const src = fs.readFileSync(filePath, 'utf8');
+    if (src.includes(patchMarker)) {
+      return src;
+    }
+    const eol = src.includes('\r\n') ? '\r\n' : '\n';
+    let next = src;
+    for (const [anchor, lines] of edits) {
+      if (!next.includes(anchor)) {
+        log(`${label}: delivery trace anchor not found (${lines[0].trim().slice(0, 40)}…), skipping`);
+        return null;
+      }
+      if (next.indexOf(anchor) !== next.lastIndexOf(anchor)) {
+        log(`${label}: delivery trace anchor is not unique (${lines[0].trim().slice(0, 40)}…), skipping`);
+        return null;
+      }
+      next = next.replace(anchor, lines.join(eol));
+    }
+    return next;
+  };
+
+  const errFields = (v, i) =>
+    `${i}error: String(${v}?.message ?? ${v}), status: ${v}?.response?.status ?? null, code: ${v}?.response?.data?.code ?? null,`;
+
+  // src：card.ts 与 messaging.ts 是两个文件；dist：两者合并为一个文件，锚点是另一套写法。
+  const isDistBundle = messagingPath.includes(`${path.sep}dist${path.sep}`);
+  const srcCardEdits = [
+    // (2) 创建失败：原来只走 log?.error（debug=false 时无输出）。
+    // createAICardForTarget 在文件顶层，这里的缩进比 finishAICard 里的浅一级（2 空格）。
+    [
+      '  } catch (err: any) {\n    log?.error?.(\n      `[DingTalk][AICard] 创建卡片失败 (${targetDesc}): ${err.message}`,',
+      [
+        '  } catch (err: any) {',
+        `    console.warn('${TRACE} AI Card 创建失败', JSON.stringify({ /* ${patchMarker} */`,
+        `      ${errFields('err', '      ')}`,
+        '      hasResponse: Boolean(err.response),',
+        '    }));',
+        '    log?.error?.(',
+        '      `[DingTalk][AICard] 创建卡片失败 (${targetDesc}): ${err.message}`,',
+      ],
+    ],
+    // (3a) FINISHED：非限流失败
+    [
+      '    } else {\n      log?.error?.(`[DingTalk][AICard] FINISHED 更新失败：${err.message}`);\n    }',
+      [
+        '    } else {',
+        `      console.warn('${TRACE} AI Card FINISHED 失败', JSON.stringify({ /* ${patchMarker} */`,
+        `        ${errFields('err', '        ')}`,
+        '      }));',
+        '      log?.error?.(`[DingTalk][AICard] FINISHED 更新失败：${err.message}`);',
+        '    }',
+      ],
+    ],
+    // (3b) FINISHED：限流退避重试后仍失败
+    [
+      '      } catch (retryErr: any) {\n        log?.error?.(\n          `[DingTalk][AICard] FINISHED 重试失败：${retryErr.message}`,',
+      [
+        '      } catch (retryErr: any) {',
+        `        console.warn('${TRACE} AI Card FINISHED 限流重试仍失败', JSON.stringify({ /* ${patchMarker} */`,
+        `          ${errFields('retryErr', '          ')}`,
+        '        }));',
+        '        log?.error?.(',
+        '          `[DingTalk][AICard] FINISHED 重试失败：${retryErr.message}`,',
+      ],
+    ],
+  ];
+
+  const srcMessagingEdits = [
+    // (1) AI Card 分支：进入 / 成功 / 创建返回 null / 写入抛错
+    [
+      '  if (useAICard && !isMediaMessage) {\n    try {\n      const card = await createAICardForTarget(config, target, externalLog);\n      if (card) {\n        await finishAICard(card, content, config, externalLog);\n        return {',
+      [
+        `  console.log('${TRACE} AI Card 尝试', JSON.stringify({ /* ${patchMarker} */ contentLength: content?.length, fallbackToNormal, targetType: target?.type }));`,
+        '  if (useAICard && !isMediaMessage) {',
+        '    try {',
+        '      const card = await createAICardForTarget(config, target, externalLog);',
+        "      if (card) {\n        await finishAICard(card, content, config, externalLog);\n        console.log('[DingTalk][Delivery] AI Card 成功', JSON.stringify({ cardInstanceId: card.cardInstanceId, contentLength: content?.length }));\n        return {",
+      ],
+    ],
+    [
+      '      if (!fallbackToNormal) {\n        return {\n          ok: false,\n          error: "Failed to create AI Card",',
+      [
+        "      console.warn('[DingTalk][Delivery] AI Card 创建返回空', JSON.stringify({ contentLength: content?.length, fallbackToNormal }));",
+        '      if (!fallbackToNormal) {',
+        '        return {',
+        '          ok: false,',
+        '          error: "Failed to create AI Card",',
+      ],
+    ],
+    [
+      '    } catch (err: any) {\n      externalLog?.error?.(`AI Card 发送失败: ${err.message}`);\n      if (!fallbackToNormal) {\n        return { ok: false, error: err.message, usedAICard: false };',
+      [
+        '    } catch (err: any) {',
+        `      console.warn('${TRACE} AI Card 写入抛错', JSON.stringify({ contentLength: content?.length, fallbackToNormal, ${errFields('err', '')} }));`,
+        '      externalLog?.error?.(`AI Card 发送失败: ${err.message}`);',
+        '      if (!fallbackToNormal) {',
+        '        return { ok: false, error: err.message, usedAICard: false };',
+      ],
+    ],
+    // (4) 降级到普通消息：进入（定时任务长表格最终是以什么形态发出的，看这一条）
+    [
+      "    externalLog?.info?.(\n      `发送${isUser ? '单聊' : '群聊'}消息：${isUser ? 'userIds=' : 'openConversationId='}${targetId}`,\n    );",
+      [
+        "    console.log('[DingTalk][Delivery] 普通消息发送', JSON.stringify({ /* dingtalk_delivery_trace_patch */ contentLength: content?.length, msgType, targetType: target?.type }));",
+        "    externalLog?.info?.(",
+        "      `发送${isUser ? '单聊' : '群聊'}消息：${isUser ? 'userIds=' : 'openConversationId='}${targetId}`,",
+        '    );',
+      ],
+    ],
+    // (4) 普通消息发送失败
+    [
+      '    const msg = `发送${target.type === "user" ? "单聊" : "群聊"}消息失败：${baseMsg}${extra}`;\n    log.error(msg);',
+      [
+        '    const msg = `发送${target.type === "user" ? "单聊" : "群聊"}消息失败：${baseMsg}${extra}`;',
+        `    console.warn('[DingTalk][Delivery] 普通消息发送失败', JSON.stringify({ contentLength: content?.length, msgType, status: status ?? null, error: baseMsg }));`,
+        '    log.error(msg);',
+      ],
+    ],
+  ];
+
+  const T = '\t';
+  const distEdits = [
+    // (2) 创建失败（dist 单行形态）
+    [
+      `${T}} catch (err) {\n${T}${T}log?.error?.(\`[DingTalk][AICard] 创建卡片失败 (\${targetDesc}): \${err.message}\`);`,
+      [
+        `${T}} catch (err) {`,
+        `${T}${T}console.warn('${TRACE} AI Card 创建失败', JSON.stringify({ /* ${patchMarker} */`,
+        `${T}${T}${T}${errFields('err', '')}`,
+        `${T}${T}}));`,
+        `${T}${T}log?.error?.(\`[DingTalk][AICard] 创建卡片失败 (\${targetDesc}): \${err.message}\`);`,
+      ],
+    ],
+    // (3a) FINISHED 非限流失败（dist 的 else 单行形态）
+    [
+      `${T}${T}} else log?.error?.(\`[DingTalk][AICard] FINISHED 更新失败：\${err.message}\`);`,
+      [
+        `${T}${T}} else {`,
+        `${T}${T}${T}console.warn('${TRACE} AI Card FINISHED 失败', JSON.stringify({ /* ${patchMarker} */`,
+        `${T}${T}${T}${T}${errFields('err', '')}`,
+        `${T}${T}${T}}));`,
+        `${T}${T}${T}log?.error?.(\`[DingTalk][AICard] FINISHED 更新失败：\${err.message}\`);`,
+        `${T}${T}}`,
+      ],
+    ],
+    // (3b) FINISHED 限流重试仍失败
+    [
+      `${T}${T}${T}} catch (retryErr) {\n${T}${T}${T}${T}log?.error?.(\`[DingTalk][AICard] FINISHED 重试失败：\${retryErr.message}\`);`,
+      [
+        `${T}${T}${T}} catch (retryErr) {`,
+        `${T}${T}${T}${T}console.warn('${TRACE} AI Card FINISHED 限流重试仍失败', JSON.stringify({ /* ${patchMarker} */`,
+        `${T}${T}${T}${T}${T}${errFields('retryErr', '')}`,
+        `${T}${T}${T}${T}}));`,
+        `${T}${T}${T}${T}log?.error?.(\`[DingTalk][AICard] FINISHED 重试失败：\${retryErr.message}\`);`,
+      ],
+    ],
+    // (1) AI Card 分支：进入 + 成功
+    [
+      `${T}if (useAICard && !isMediaMessage) try {\n${T}${T}const card = await createAICardForTarget(config, target, externalLog);\n${T}${T}if (card) {\n${T}${T}${T}await finishAICard(card, content, config, externalLog);\n${T}${T}${T}return {`,
+      [
+        `${T}console.log('${TRACE} AI Card 尝试', JSON.stringify({ /* ${patchMarker} */ contentLength: content?.length, fallbackToNormal, targetType: target?.type }));`,
+        `${T}if (useAICard && !isMediaMessage) try {`,
+        `${T}${T}const card = await createAICardForTarget(config, target, externalLog);`,
+        `${T}${T}if (card) {`,
+        `${T}${T}${T}await finishAICard(card, content, config, externalLog);`,
+        `${T}${T}${T}console.log('${TRACE} AI Card 成功', JSON.stringify({ cardInstanceId: card.cardInstanceId, contentLength: content?.length }));`,
+        `${T}${T}${T}return {`,
+      ],
+    ],
+    // (1) 创建返回 null
+    [
+      `${T}${T}if (!fallbackToNormal) return {\n${T}${T}${T}ok: false,\n${T}${T}${T}error: "Failed to create AI Card",`,
+      [
+        `${T}${T}console.warn('${TRACE} AI Card 创建返回空', JSON.stringify({ contentLength: content?.length, fallbackToNormal }));`,
+        `${T}${T}if (!fallbackToNormal) return {`,
+        `${T}${T}${T}ok: false,`,
+        `${T}${T}${T}error: "Failed to create AI Card",`,
+      ],
+    ],
+    // (1) 写入抛错
+    [
+      `${T}} catch (err) {\n${T}${T}externalLog?.error?.(\`AI Card 发送失败: \${err.message}\`);\n${T}${T}if (!fallbackToNormal) return {`,
+      [
+        `${T}} catch (err) {`,
+        `${T}${T}console.warn('${TRACE} AI Card 写入抛错', JSON.stringify({ contentLength: content?.length, fallbackToNormal, ${errFields('err', '')} }));`,
+        `${T}${T}externalLog?.error?.(\`AI Card 发送失败: \${err.message}\`);`,
+        `${T}${T}if (!fallbackToNormal) return {`,
+      ],
+    ],
+    // (4) 降级到普通消息：进入（dist 单行形态）
+    [
+      `${T}${T}externalLog?.info?.(\`发送\${isUser ? "单聊" : "群聊"}消息：\${isUser ? "userIds=" : "openConversationId="}\${targetId}\`);`,
+      [
+        `${T}${T}console.log('${TRACE} 普通消息发送', JSON.stringify({ /* ${patchMarker} */ contentLength: content?.length, msgType, targetType: target?.type }));`,
+        `${T}${T}externalLog?.info?.(\`发送\${isUser ? "单聊" : "群聊"}消息：\${isUser ? "userIds=" : "openConversationId="}\${targetId}\`);`,
+      ],
+    ],
+    // (4) 普通消息发送失败
+    [
+      `${T}${T}const msg = \`发送\${target.type === "user" ? "单聊" : "群聊"}消息失败：\${baseMsg}\${extra}\`;\n${T}${T}log.error(msg);`,
+      [
+        `${T}${T}const msg = \`发送\${target.type === "user" ? "单聊" : "群聊"}消息失败：\${baseMsg}\${extra}\`;`,
+        `${T}${T}console.warn('${TRACE} 普通消息发送失败', JSON.stringify({ contentLength: content?.length, msgType, status: status ?? null, error: baseMsg }));`,
+        `${T}${T}log.error(msg);`,
+      ],
+    ],
+  ];
+
+  // 每个文件只跑属于它自己形态的那组锚点。先把全部文件算好、全部命中才一起写盘，
+  // 避免 src 两个文件只写了一个的半打状态（半打之后下次会被幂等判断跳过，永远补不上）。
+  const plan = isDistBundle
+    ? [[messagingPath, compute(messagingPath, distEdits)]]
+    : [
+        [cardPath, compute(cardPath, srcCardEdits)],
+        [messagingPath, compute(messagingPath, srcMessagingEdits)],
+      ];
+  if (plan.some(([, text]) => text === null)) {
+    log(`${label}: AI Card delivery trace patch NOT applied`);
+    return;
+  }
+  let wrote = 0;
+  for (const [filePath, text] of plan) {
+    if (text !== fs.readFileSync(filePath, 'utf8')) {
+      fs.writeFileSync(filePath, text);
+      wrote += 1;
+    }
+  }
+  if (wrote > 0) {
+    log(`Patched ${label}: AI Card delivery trace (create / finish / proactive branch)`);
+  } else {
+    log(`${label} delivery trace patch already applied, skipping`);
+  }
+}
+
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
   if (!fs.existsSync(resolverPath)) {
     return;
@@ -1007,6 +1274,25 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
   );
   for (const messagingBundlePath of findDingtalkDistMessagingBundles(pluginDir)) {
     patchDingtalkProactiveFallbackChunk(
+      messagingBundlePath,
+      `dingtalk-connector/dist/${path.basename(messagingBundlePath)}`,
+      log
+    );
+  }
+
+  // 2026-12-04：定时任务投递的 AI Card 成败留痕（诊断包里能查到为什么降级）。
+  // src 的 card.ts 与 messaging.ts 是两个文件；dist 把两者合并进同一个 messaging-*.mjs，
+  // 所以对 dist 两个参数传同一个文件，函数内部按路径区分该用哪组锚点。
+  const deliveryTraceLabel = 'dingtalk-connector/src/services/messaging';
+  patchDingtalkDeliveryTrace(
+    path.join(pluginDir, 'src', 'services', 'messaging', 'card.ts'),
+    path.join(pluginDir, 'src', 'services', 'messaging.ts'),
+    `${deliveryTraceLabel}.ts(+card.ts)`,
+    log
+  );
+  for (const messagingBundlePath of findDingtalkDistMessagingBundles(pluginDir)) {
+    patchDingtalkDeliveryTrace(
+      messagingBundlePath,
       messagingBundlePath,
       `dingtalk-connector/dist/${path.basename(messagingBundlePath)}`,
       log
