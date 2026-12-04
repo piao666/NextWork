@@ -130,18 +130,18 @@ const isEnterpriseAuthTestMode = () => {
 
 // 自动更新检查 - NextClaw 自定义后端
 export const getUpdateCheckUrl = () => isTestMode()
-  ? 'https://nextclaw-server-test.maas.com.cn/api/check-update'
-  : 'https://nextclaw-server.maas.com.cn/api/check-update';
+  ? 'https://konikoni-server-test.zoellent.com/api/check-update'
+  : 'https://konikoni-server.zoellent.com/api/check-update';
 
 // 手动检查更新 - NextClaw 自定义后端
 export const getManualUpdateCheckUrl = () => isTestMode()
-  ? 'https://nextclaw-server-test.maas.com.cn/api/check-update'
-  : 'https://nextclaw-server.maas.com.cn/api/check-update';
+  ? 'https://konikoni-server-test.zoellent.com/api/check-update'
+  : 'https://konikoni-server.zoellent.com/api/check-update';
 
 // 手动下载页
 export const getFallbackDownloadUrl = () => isTestMode()
-  ? 'https://nextclaw-server-test.maas.com.cn/download-list'
-  : 'https://nextclaw-server.maas.com.cn/download-list';
+  ? 'https://konikoni-server-test.zoellent.com/download-list'
+  : 'https://konikoni-server.zoellent.com/download-list';
 
 // TODO(cxy): 社区 youdao 市场代码，等后端接好即删。后端接口文档见 skill.ts 顶部注释。
 // Skill 商店 - 官方技能市场
@@ -156,20 +156,20 @@ export const getKitStoreUrl = () => isTestMode()
 
 // Skill 商店 - 自定义技能市场
 export const getCustomSkillStoreUrl = () => {
-  const baseUrl = isTestMode() ? 'https://nextclaw-server-test.maas.com.cn' : 'https://nextclaw-server.maas.com.cn';
+  const baseUrl = isTestMode() ? 'https://konikoni-server-test.zoellent.com' : 'https://konikoni-server.zoellent.com';
   return `${baseUrl}/api/skills/list`; // 技能列表接口
 };
 
 // Skill 词典翻译接口（服务端离线词典查表：trim+小写精确匹配，未命中返回空串，公开无需 token）
 export const getSkillDictTranslateUrl = () => {
-  const baseUrl = isTestMode() ? 'https://nextclaw-server-test.maas.com.cn' : 'https://nextclaw-server.maas.com.cn';
+  const baseUrl = isTestMode() ? 'https://konikoni-server-test.zoellent.com' : 'https://konikoni-server.zoellent.com';
   return `${baseUrl}/api/skills/dict-translate`;
 };
 
 // 通用大模型翻译接口（任意文本批量翻译，同步一次 LLM 调用；需登录 Bearer token；慢，响应超时 ≥60s）。
 // 与 dict-translate 完全独立：dict-translate 查不到的老式已装技能名/详情，用这个兜底。
 export const getGeneralTranslateUrl = () => {
-  const baseUrl = isTestMode() ? 'https://nextclaw-server-test.maas.com.cn' : 'https://nextclaw-server.maas.com.cn';
+  const baseUrl = isTestMode() ? 'https://konikoni-server-test.zoellent.com' : 'https://konikoni-server.zoellent.com';
   return `${baseUrl}/api/translate`;
 };
 
@@ -219,8 +219,8 @@ export const getEnterpriseRechargeUrl = (enterpriseId: number) => (
   `${getEnterpriseConsoleBaseUrl(enterpriseId)}/recharge`
 );
 export const getEnterpriseRegisterUrl = () => isTestMode()
-  ? 'https://nextwork-test.maas.com.cn/register'
-  : 'http://nextwork.maas.com.cn/register';
+  ? 'https://konikoni-test.zoellent.com/register'
+  : 'https://konikoni.zoellent.com/register';
 
 // NextClaw 自定义登录接口
 const getEnterpriseAuthBaseUrl = () => isEnterpriseAuthTestMode()
@@ -248,8 +248,8 @@ export const getEnterpriseBalanceUrl = () => isEnterpriseAuthTestMode()
 
 // 获取企业图标（tenantId 从 token 解析）
 export const getEnterpriseLogoUrl = () => isTestMode()
-  ? 'https://nextclaw-server-test.maas.com.cn/api/admin/enterprise/logo'
-  : 'https://nextclaw-server.maas.com.cn/api/admin/enterprise/logo';
+  ? 'https://konikoni-server-test.zoellent.com/api/admin/enterprise/logo'
+  : 'https://konikoni-server.zoellent.com/api/admin/enterprise/logo';
 
 // 获取临时 Token（用于跨端跳转）
 export const getIssueTempTokenUrl = () => isEnterpriseAuthTestMode()
@@ -268,8 +268,8 @@ export const getUserNewapiConfigUrl = () => isEnterpriseAuthTestMode()
 
 // 获取模型列表
 export const getModelChannelsUrl = () => isTestMode()
-  ? 'https://nextclaw-server-test.maas.com.cn/api/platform/modellist'
-  : 'https://nextclaw-server.maas.com.cn/api/platform/modellist';
+  ? 'https://konikoni-server-test.zoellent.com/api/platform/modellist'
+  : 'https://konikoni-server.zoellent.com/api/platform/modellist';
 
 // C1：获取当前登录企业可见的一级分类。
 // 后端从 Authorization token 解析企业 deptId，返回员工市场和该企业绑定的一级分类。
@@ -299,8 +299,8 @@ export const getPublicEmployeeListUrl = () => isTestMode()
 // 已下线（级联接口已内嵌 quickCommands），保留定义。
 export const getEmployeeQuickCommandListUrl = (employeeId: number) => {
   const baseUrl = isTestMode()
-    ? 'https://nextclaw-server-test.maas.com.cn'
-    : 'https://nextclaw-server.maas.com.cn';
+    ? 'https://konikoni-server-test.zoellent.com'
+    : 'https://konikoni-server.zoellent.com';
   return `${baseUrl}/api/admin/digital-employee/employee/${employeeId}/quick-command/list`;
 };
 
@@ -308,12 +308,12 @@ export const getEmployeeQuickCommandListUrl = (employeeId: number) => {
 // 替代旧的 C1(一级分类)/C2(二级分类)/C3(员工列表) 三趟往返。
 export const getEmployeeCascadeUrl = () => {
   const baseUrl = isTestMode()
-    ? 'https://nextclaw-server-test.maas.com.cn'
-    : 'https://nextclaw-server.maas.com.cn';
+    ? 'https://konikoni-server-test.zoellent.com'
+    : 'https://konikoni-server.zoellent.com';
   return `${baseUrl}/api/admin/digital-employee/primary-category/cascade`;
 };
 
 // WebSocket 连接地址
 export const getWebSocketUrl = () => isTestMode()
-  ? 'wss://nextclaw-server-test.maas.com.cn/ws'
-  : 'wss://nextclaw-server.maas.com.cn/ws';
+  ? 'wss://konikoni-server-test.zoellent.com/ws'
+  : 'wss://konikoni-server.zoellent.com/ws';
