@@ -46,6 +46,10 @@ import type { RunEmbeddedAgentInternalParams as TerminalRunParams } from "./inte
 import { continueAfterMalformedToolCall } from "./malformed-tool-call-recovery.js";
 import { continueAfterRepetitiveOutput } from "./repetitive-output-recovery.js";
 import {
+  collectReplyLocalFileReferences,
+  findMissingReplyLocalFiles,
+} from "./reply-local-file-references.js";
+import {
   isEmbeddedRunTerminalAbort,
   isEmbeddedRunTerminalInterrupted,
   isEmbeddedRunTerminalTimeout,
@@ -53,6 +57,7 @@ import {
 } from "./terminal-outcome.js";
 import {
   MAX_BEFORE_AGENT_FINALIZE_REVISIONS,
+  MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS,
   type EmbeddedRunTerminalRetryState,
 } from "./terminal-retry-state.js";
 import type { EmbeddedRunAttemptResult } from "./types.js";
@@ -62,6 +67,14 @@ const COMPACTION_CONTINUATION_RETRY_INSTRUCTION =
   "The previous attempt compacted the conversation context before producing a final user-visible answer. Continue from the compacted transcript and produce the final answer now. Do not restart from scratch, do not repeat completed work, and do not rerun tools unless the transcript clearly lacks required evidence.";
 const BEFORE_AGENT_FINALIZE_RETRY_PROMPT_PREFIX =
   "Before accepting the previous final answer, apply this revision request and produce the revised final answer. Do not repeat completed work or rerun tools unless the request explicitly requires it.";
+// The earlier reply stays in the transcript, so the model must restate the whole
+// answer: a bare follow-up leaves the unusable link as the last thing the user sees.
+const UNDELIVERABLE_FILE_REPAIR_INSTRUCTION =
+  "Your previous reply offers the user a file that cannot be opened on this machine:\n{paths}\n" +
+  "Each path above is missing or not a regular file, so the link and any `MEDIA:` line for it would be dropped or fail when the user clicks it. " +
+  "Resolve every path: write the file to that exact path if the user asked for a file, or remove the link, the `MEDIA:` line, and any claim that the file exists if they did not. " +
+  "Never point the user at a path you have not verified exists. " +
+  "Then send the complete final reply again, with the same content as before plus this correction.";
 
 type TerminalPresentationObservation = {
   terminalPresentation?: string;
@@ -461,6 +474,36 @@ export async function resolveEmbeddedRunTerminal(input: {
       incompleteTurnFallbackSafe,
       terminalToolPresentation,
     });
+  }
+
+  // The turn looks complete, but it hands the user a file that is not there.
+  // Repair through an internal prompt: it neither replays the user request nor
+  // reruns settled tools, so committed side effects are safe to keep.
+  if (
+    !settledTurnFinalizationAttempted &&
+    !terminalAborted &&
+    !terminalTimedOut &&
+    !terminalInterrupted &&
+    !promptError &&
+    !attempt.lastToolError &&
+    !emptyAssistantReplyIsSilent &&
+    input.finalAssistantRawText &&
+    retryState.undeliverableFileRepairAttempts < MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS
+  ) {
+    const missingFiles = await findMissingReplyLocalFiles(
+      collectReplyLocalFileReferences(input.finalAssistantRawText),
+    );
+    if (missingFiles.length > 0) {
+      retryState.undeliverableFileRepairAttempts += 1;
+      input.activateInternalPrompt(
+        UNDELIVERABLE_FILE_REPAIR_INSTRUCTION.replace("{paths}", missingFiles.join("\n")),
+      );
+      log.warn(
+        `undeliverable file offered in final reply: runId=${runParams.runId} sessionId=${runParams.sessionId} ` +
+          `files=${missingFiles.length} — retrying ${retryState.undeliverableFileRepairAttempts}/${MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS} with file-repair continuation`,
+      );
+      return { action: "retry" };
+    }
   }
 
   const beforeFinalizeRevisionReason = attempt.beforeAgentFinalizeRevisionReason;

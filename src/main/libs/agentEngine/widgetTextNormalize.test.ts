@@ -24,6 +24,13 @@ describe('normalizeWidgetText', () => {
     expect(result.code).toContain('style="fill:red;text-anchor:middle;dominant-baseline:central" data-x="1"');
   });
 
+  test('开了引号没闭合、后面的声明接着写进去（2026-11-30 诊断包 ab1cc7b3）', () => {
+    const bad = wrap('<g style="font-size:12px;fill:var(--ok);text-anchor="middle;dominant-baseline:central"><text x="1" y="2">是</text></g>');
+    const result = normalizeWidgetText(bad);
+    expect(result.fixed).toBe(1);
+    expect(result.code).toContain('style="font-size:12px;fill:var(--ok);text-anchor:middle;dominant-baseline:central">');
+  });
+
   test('正确的写法原样不动，独立属性 text-anchor="middle" 也不动', () => {
     const ok = wrap('<g style="font-size:12px;text-anchor:middle"><text x="1" y="2" text-anchor="middle">a</text></g>');
     expect(normalizeWidgetText(ok)).toEqual({ code: ok, fixed: 0 });

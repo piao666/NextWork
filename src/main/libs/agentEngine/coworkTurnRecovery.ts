@@ -301,6 +301,12 @@ export type TurnRetryEligibilityInput = {
    */
   canvasGeometryIssues?: boolean;
   /**
+   * 几何重驱那一轮没有重画（2026-11-30 诊断包 ab1cc7b3「耳机选购筛选链路」）：判词要求
+   * 重新调用 `show_widget`，模型却零工具调用、正文照旧 embed 旧卡片 —— 被打回的图原样交付。
+   * 同族：引擎报 isError=false，只能由客户端判定（判据见 adapter 的 handleChatFinal）。
+   */
+  missingGeometryRedraw?: boolean;
+  /**
    * 输出长度上限截断（2026-11-03 客户机 95223 现场新增，用户口径原话
    * 「哪怕是继续也是咱自己重试」—— 不让用户看到「点继续」的报错再手动救）：
    * stopReason=length 且本轮**有实质部分输出**（模型写到一半被 max_tokens 掐断）。
@@ -406,6 +412,11 @@ export type TurnRecoveryPromptContext = {
    * 「这张图根本没生成」—— 它以为自己画过了。判词点名这些 ref，模型才会去补调 show_widget。
    */
   danglingCanvasEmbedRefs?: string[];
+  /**
+   * 几何重驱那一轮没重画（2026-11-30 诊断包 ab1cc7b3）：模型零工具调用、正文照旧 embed 旧卡片。
+   * 判词点名「上一轮没有调用 show_widget」—— 模型看不到自己漏了这一步。
+   */
+  missingGeometryRedraw?: boolean;
 };
 
 /**
@@ -498,6 +509,8 @@ export function classifyTurnRetryFailure(
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
+  // 几何重驱轮没重画（2026-11-30）：同族 —— 这一轮明确没拿到结果（图还是被打回的那一版）。
+  if (input.missingGeometryRedraw) return 'retryable';
   // 输出长度上限截断（2026-11-03）：与承诺句同族 —— 引擎报 isError=false 时
   // stopReason 拿到的是 length（不是 error），不传这一位会被判「形态未知」而直接
   // 终态。它与 1022/1029 两条一样「明确属于这一轮没拿到结果」，按 2026-10-14
@@ -784,6 +797,9 @@ export function buildTurnRecoveryDirective(
           ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
           : '',
         '所有 `view.id` 必须来自真实工具返回或上一轮正文，禁止编造。',
+        // 2026-12-02（诊断包 9f8daaf4）：kimi-k3.1-pro 重驱轮无思考通道，把上面几条逐条核对写在了
+        // 最终正文开头（「新 view.id：- 图1: cv_…，高度 420 … 只换 embed ref，不汇报修正过程。」）。
+        '最终正文直接从给用户看的内容开始：不要先列 view.id 清单或高度，也不要复述本段提示。',
       ].filter(Boolean).join('\n')
     : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
       //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。
@@ -797,6 +813,10 @@ export function buildTurnRecoveryDirective(
         '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
         + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
         '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+        ...(context?.missingGeometryRedraw
+          ? ['【上一轮没有重画】上一轮回复没有调用 `show_widget`，正文引用的仍是被打回的旧卡片，用户看到的还是那张有问题的图。'
+            + '本轮必须先调用 `show_widget` 重画下列卡片，拿到新的 `view.id` 后再写正文；不要只改正文里的描述。']
+          : []),
       ]
     : [
         '客户端恢复提示：刚才这轮回复没有正常完成（会话已自动恢复）。这段提示由客户端生成，不是用户发言。',
@@ -1156,6 +1176,85 @@ export function midSentenceTruncationFingerprint(text: string): string {
     text,
   );
   return normalized.replace(/\s+/g, ' ').trim().slice(-MID_SENTENCE_TRUNCATION_FINGERPRINT_CHARS);
+}
+
+/**
+ * 复刻刹车的「同款收尾」比对（2026-12-04，测试机诊断包 795683e4「以风为线索…造几句
+ * 清冷、留白很重的诗」，1.2.1，同一首《无痕》刷 3 遍）。
+ *
+ * 上面那把逐字指纹刹不住的一种复刻：重驱后模型**重答了一遍**，内容相同、措辞略有出入。
+ * 现场三轮收尾分别是
+ *   `…芦苇倒向一边\n迟迟没有起身\n水面已经平了`      （qwen3.6-plus，末字「了」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。\n\n—`（deepseek，末字「—」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。`  （qwen3.6-plus，末字「。」）
+ * 第 1、2 轮的差别不只是标点 —— 「没有起身」对「不肯起身」是换了词；逐字指纹末 40 字
+ * 对不上，刹车不触发，于是又跑了第 3 轮。诗歌这类文体不写句读、以裸汉字收尾是常态，
+ * 末字符判据对它 100% 误伤，刹车是唯一能止损的地方，所以刹车本身要能认「换了个词的
+ * 同一段话」。
+ *
+ * 判据 = 两段正文各自归一化后的**字符重合度**（Dice 系数，1 为完全相同）：
+ *   归一化：易变机器片段（同上）→ 去掉全部标点、符号与空白 → 只剩文字与数字。
+ *   重合度：逐字符取较小出现次数之和 ×2 ÷ 两段总长。不看字序、不看标点，所以
+ *   「没有起身／不肯起身」这种个别换词仍能得到 0.97 以上的重合度。
+ *
+ * 为什么不直接改成「归一化后逐字相同」：本案第 1、2 轮归一化后末 30 字为
+ *   `…迟迟没有起身水面已经平了` / `…迟迟不肯起身水面已经平了`
+ * 仍然不同 —— 那样改完测试全绿、现场行为却一点不变（改码前用真实正文实算过）。
+ *
+ * **只比末尾窗口，不比整段**（与逐字指纹同一口径）：真截断重驱是「续写」，上一轮残片
+ * 是本轮的前缀，整段比会把「前半相同 + 后半是新内容」也算成高重合。取两段归一化后
+ * **较短一方的长度**为窗口，各取末尾这么多字来比；复刻重答的两段几乎等长，窗口即全文；
+ * 续写时短的一方是上一轮残片，本轮末尾是新写的内容，重合度低。
+ *
+ * 最短窗口 `…_MIN_OVERLAP_CHARS`：残片太短时字符重合没有区分度（几个字的收尾
+ * 随便两段话都能对上大半），这种情况交回逐字指纹处理，本判据不表态。
+ *
+ * 实算（改码前，用诊断包真实正文与历史真截断现场）：
+ *   本案 1↔2 = 0.977、1↔3 = 0.977、2↔3 = 1.000  ⇒ 刹车
+ *   真截断续写「…写渠道」→「…写渠道清单，先列三类：」= 0.750、「先加数据表：」→
+ *   「先加数据表：users / roles / audit。」= 0.270、残片后补长说明 = 0.308 ⇒ 不刹
+ *   阈值取 0.95：离本案下限 0.977 有余量，离真截断上限 0.75 很远。
+ *
+ * 取窄代价：正文真在一句长句中间断掉、而续写只补了极少几个字时可能被误刹 —— 那种
+ * 情况下用户看到的是一句几乎完整的话，少追一轮与「宁可漏判少追一轮」的既有取舍一致。
+ */
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE = 0.95;
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS = 20;
+
+/** 归一化时去掉的字符：标点、符号、空白。只留文字与数字（含上面替换出的 `§`）。 */
+const MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP = /[\s\p{P}\p{S}]+/gu;
+
+function normalizeForEndingComparison(text: string): string {
+  const volatileNormalized = MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS.reduce(
+    (acc, pattern) => acc.replace(pattern, MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE),
+    text,
+  );
+  return volatileNormalized.replace(MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP, '');
+}
+
+/**
+ * 两段正文是否以「同一段话」收尾（见上面的说明）。入参是两轮各自的可见全文，
+ * 调用点只在「本轮被判半句截断、且上一轮也因半句截断被重驱过」时调用。
+ */
+export function hasSameNormalizedEnding(previousText: string, currentText: string): boolean {
+  const previous = normalizeForEndingComparison(previousText);
+  const current = normalizeForEndingComparison(currentText);
+  const window = Math.min(previous.length, current.length);
+  if (window < MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS) return false;
+  const previousTail = previous.slice(-window);
+  const currentTail = current.slice(-window);
+  const counts = new Map<string, number>();
+  for (const ch of previousTail) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let intersection = 0;
+  for (const ch of currentTail) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      intersection += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  const dice = (2 * intersection) / (previousTail.length + currentTail.length);
+  return dice >= MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE;
 }
 
 /**

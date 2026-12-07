@@ -565,9 +565,18 @@ export class ScheduledTaskService {
     }
   }
 
-  async deleteTask(id: string): Promise<void> {
+  /**
+   * [2026-12-03 测试现场（诊断包 nextwork-logs，任务 1e05224a）] 点「删除」后确认框
+   * 立刻关闭、界面没有任何进行中的表示，干等 30 秒才弹出「删除任务失败:
+   * gateway request timeout for cron.remove」—— 用户原话「点击删除半天没反应」。
+   * 现在：进行中由调用方在确认框上显示「正在删除…」；引擎没在超时内回应时，
+   * 把英文技术信息换成用户看得懂的原因。
+   *
+   * @returns 删除失败时的原因文案；成功返回 null。
+   */
+  async deleteTask(id: string): Promise<string | null> {
     const api = window.electron?.scheduledTasks;
-    if (!api) return;
+    if (!api) return null;
 
     try {
       const result = await api.delete(id);
@@ -575,11 +584,14 @@ export class ScheduledTaskService {
         throw new Error(result?.error || 'Failed to delete task');
       }
       store.dispatch(removeTask(id));
+      return null;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      showToast(`${i18nService.t('scheduledTasksDeleteFailed')}: ${message}`);
-      store.dispatch(setError(message));
-      throw err;
+      const reason = /^gateway request timeout for /i.test(message)
+        ? i18nService.t('scheduledTasksDeleteEngineNoResponse')
+        : `${i18nService.t('scheduledTasksDeleteFailed')}: ${message}`;
+      store.dispatch(setError(reason));
+      return reason;
     }
   }
 

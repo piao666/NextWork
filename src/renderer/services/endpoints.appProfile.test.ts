@@ -21,9 +21,9 @@ vi.mock('./config', () => ({
   },
 }));
 
-const TEST_CASCADE_URL = 'https://nextclaw-server-test.maas.com.cn'
+const TEST_CASCADE_URL = 'https://konikoni-server-test.zoellent.com'
   + '/api/admin/digital-employee/primary-category/cascade';
-const PROD_CASCADE_URL = 'https://nextclaw-server.maas.com.cn'
+const PROD_CASCADE_URL = 'https://konikoni-server.zoellent.com'
   + '/api/admin/digital-employee/primary-category/cascade';
 
 /** 模拟 preload 注入的 `window.electron.appProfile`；undefined = 主进程没注入。 */

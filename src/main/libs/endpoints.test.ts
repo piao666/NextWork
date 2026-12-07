@@ -12,8 +12,8 @@ vi.mock('../appConstants', () => ({ APP_PROFILE: 'dev' }));
 afterEach(() => vi.unstubAllEnvs());
 
 test.each([
-  ['test', 'https://zs-admin-test.maas.com.cn', 'https://nextclaw-server-test.maas.com.cn'],
-  ['prod', 'https://zs-admin.maas.com.cn', 'https://nextclaw-server.maas.com.cn'],
+  ['test', 'https://zs-admin-test.maas.com.cn', 'https://konikoni-server-test.zoellent.com'],
+  ['prod', 'https://zs-admin.maas.com.cn', 'https://konikoni-server.zoellent.com'],
 ])('enterprise refresh and account APIs ignore model endpoints in %s', (environment, adminOrigin, appOrigin) => {
   vi.stubEnv('NEXTWORK_API_ENV', environment);
   refreshEndpointsTestMode({ get: () => ({ apiUrl: 'https://models.example.test' }) } as unknown as SqliteStore);

@@ -154,8 +154,6 @@ browserCredentialApprovalHeader: '保存的登录信息',
     nimQChat: '圈组',
     nimGroup: '群聊',
 
-    // Timeout hint
-    taskTimedOut: '[任务超时] 任务因超过最大允许时长而被自动停止。你可以继续对话以从中断处继续。',
     imSessionStoppedReply: '任务已被手动停止。你可以继续发送消息开始新的对话。',
 
     // Thinking-only hint
@@ -362,12 +360,45 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 断言「更新了配置或插件」在睡眠场景是谎话——错误串本身（PreparedModelRuntime
     // OwnerNotPublishedError）不含成因证据，分类层无从分辨，所以把成因并列写进
     // 文案。语义红线不动：仍是「可自愈 + 用户不必操作」。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-12-02 用户拍板] 「稍后会自动重试，无需操作」是空头支票，删掉：诊断包
+    // 71b61898（学习总结，09:40:28 那轮）日志原话「NO auto-retry hook claims this
+    // failure (errorKey=coworkErrorRuntimeReloaded)」—— 没有任何自动重试认领这类
+    // 失败，该机近 8 天引擎自己补跑 0 次，用户看到的是一直停着的红字。用户原话
+    // 「因为我们有重试按钮，报错了用户自己重试就行了」：warning 上恒带「重试」，
+    // 文案改指这个出路。同批取消 cron 出口的 5 分钟挂起（isSelfHealingCronRunError）。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。',
     // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被两个页面按两个 key
     // 渲染，旧文案「应用重启导致这次任务被中断…重新运行一次即可」与详情页
     // 「常见原因是运行过程中应用退出或被重启」并排读起来是两种说法。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 普通对话轮被应用退出 / 重启打断（不是定时任务）。只由主进程 resetRunningSessions
+    // 补标时落库，没有引擎原文可归类。文案先说事实（没跑完、没结果）、再说原因、
+    // 最后给出路 —— 回答现场用户的「任务没产出就完成了？」。刻意不说模型故障：模型没问题。
+    // 与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
+    // 普通对话轮跑满客户端硬上限（默认 1 小时）被停掉（2026-12-03 诊断包「docx 简述周五
+    // 北京天气-超时无模型名」）。与 renderer 侧同句，改一处必须改另一处。
+    // 文案三点口径（用户原话「人家用户以为内容超长实际上一个也没输出」）：
+    //  ① 先说事实 —— 没跑完、**没有产出任何结果**。旧文案「任务因超过最大允许时长而
+    //     被自动停止」读起来像「输出内容太长被截断」，其实一个字都没输出；
+    //  ② 再说原因 —— 多半是某一步卡住一直没返回。时长用参数（{minutes}，取自
+    //     agentTimeoutSeconds），别写死：配置变了文案就成了错话。也不加「[任务超时]」
+    //     前缀（报错卡自带标题，前缀只会让它更长更怪）；
+    //  ③ 最后给出路 —— 这轮可能已经做了一部分（读文件、查资料），所以是「继续对话
+    //     从中断处接着做」，而不是「点重试从头再来」。报错条上的「重试」按钮会重发
+    //     上一条消息（见 ModelResponseTimeoutNotice 的说明），两条出路都成立。
+    coworkErrorTurnTimedOut: '这一轮没有跑完，也没有产出任何结果：任务运行超过 {minutes} 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。',
+    // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
+    // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
+    // e9832650）。**模型从未被调用**，文案必须先说清这点 —— 旧兜底「任务执行出错」
+    // 会把人支去怀疑模型。与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorCronSetupTimeout: '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
+    // 定时任务归属的数字员工已被删除（引擎原文 `cron job agent is unavailable:
+    // <agentId>`，2026-12-03 诊断包 e9832650，用户拍板）。**模型从未被调用**，
+    // 文案要说清：是执行员工没了、不是模型的问题，以及系统做了什么（任务已停）、
+    // 用户该做什么（换一个执行员工再开启）。与 renderer 侧同句，改一处必须改另一处。
+    coworkErrorCronAgentDeleted: '本次定时任务未能执行：它原本由一个已被删除的数字员工执行，模型尚未被调用。更换模型也无法解决，任务已自动停止。请编辑任务，改选其他数字员工后再重新开启。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 所以文案必须先说清「已经执行完成」，再指出渠道问题，并明说不是模型的问题 ——
@@ -941,9 +972,6 @@ browserCredentialApprovalHeader: 'Saved login',
     nimQChat: 'QChat',
     nimGroup: 'Group',
 
-    // Timeout hint
-    taskTimedOut:
-      '[Task timed out] The task was automatically stopped because it exceeded the maximum allowed duration. You can continue the conversation to pick up where it left off.',
     imSessionStoppedReply:
       'The task was manually stopped. You can send a new message to start a fresh conversation.',
 
@@ -1097,10 +1125,28 @@ browserCredentialApprovalHeader: 'Saved login',
     // in the session as the literal key name and the renderer's isNamedCauseCopy
     // can't match it, so the error banner never shows (see the ⚠️ on the Chinese
     // coworkErrorAuthMissing entry).
+    // [2026-12-02] 与中文同步：不再承诺自动重试，改指错误条上的「重试」。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. Click Retry to run it again.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // A regular chat turn (not a scheduled task) cut off by the app quitting or
+    // restarting. Written only by resetRunningSessions; no engine text to classify.
+    // Same wording as the renderer table.
+    coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
+    // A regular chat turn stopped by the client hard time limit (default 1 hour).
+    // Say first that nothing was produced: the old wording ("exceeded the maximum
+    // allowed duration") read like output being truncated for length. Same wording
+    // as the renderer table.
+    coworkErrorTurnTimedOut: 'This turn did not finish and produced no result: it was still running after {minutes} minutes and was stopped, usually because one step stalled with no response. Continue the conversation to resume from where it stopped, or click "Retry" to run it again.',
+    // Engine startup watchdog killed the isolated agent before the model was ever
+    // called (engine text `cron: isolated agent setup timed out before runner
+    // start`). Same wording as the renderer table.
+    coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',
+    // The digital employee that owns this scheduled task has been deleted (engine text
+    // `cron job agent is unavailable: <agentId>`). The model was never called; switching
+    // models cannot help. Same sentence as the renderer table — keep both in sync.
+    coworkErrorCronAgentDeleted: 'This scheduled task could not run: the digital employee it was assigned to has been deleted, so the model was never called. Switching models will not fix this, and the task has been stopped automatically. Edit the task, choose another digital employee, then turn it back on.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',

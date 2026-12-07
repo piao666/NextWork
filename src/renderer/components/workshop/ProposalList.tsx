@@ -29,6 +29,8 @@
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useLayoutEffect, useMemo, useState } from 'react';
 
+import type { ProposalActionBlockedReason } from './ProposalChrome';
+
 import type {
   SkillProposalInspectResult,
   SkillProposalManifestEntry,
@@ -85,6 +87,8 @@ interface ProposalListProps {
   onAdjust: (entry: SkillProposalManifestEntry) => void;
   /** 「修改」被锁住时点下去的回调（锁住仍可点，点了弹一句提示，见 ProposalDetail 同名 prop）。 */
   onAdjustBlocked?: () => void;
+  /** 「采纳 / 不采纳」被锁住时点下去的回调（1130，透传给 ProposalDetail，理由见那边）。 */
+  onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
   /** 【2026-11-18 S4】已应用提案的「回退上一版」，透传给 ProposalDetail。 */
   onRollback?: (entry: SkillProposalManifestEntry) => void;
@@ -104,6 +108,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
   onApply,
   onAdjust,
   onAdjustBlocked,
+  onActionBlocked,
   onReject,
   onRollback,
 }) => {
@@ -561,6 +566,7 @@ const ProposalList: React.FC<ProposalListProps> = ({
               onApply={onApply}
               onAdjust={onAdjust}
               onAdjustBlocked={onAdjustBlocked}
+              onActionBlocked={onActionBlocked}
               onReject={onReject}
               // 【2026-11-26 用户点名】待处理（pending）详情右下角不出现「回退上一版」：
               // 入口处就掐掉 —— 只有已应用提案才把 onRollback 交给详情。

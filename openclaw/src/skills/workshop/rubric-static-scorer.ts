@@ -8,9 +8,11 @@
  *
  * 三处消费方：
  * - 前置（软提示）：history-scan-review 构建 prompt 前对候选技能跑分，
- *   取加权缺口 top-2 维度渲染「短板提示」（见 renderShortboardsSection）；
- * - 后置（门控）：rubric-compare-evaluator 对 candidate/baseline 各跑一次，
- *   Δ < -8 → decision:block（进化无效，不进提案）；
+ *   取得分最低的 3 个维度渲染「短板提示」（见 extractShortboards / renderShortboardsSection；
+ *   2026-12-04 之前是「加权缺口 top-2 + 门槛」，已作废）；
+ * - 后置（门控 + 优化维度计数）：rubric-compare-evaluator 对 candidate/baseline 各跑一次，
+ *   Δ < -8 → decision:block（进化无效，不进提案）；同时按前后各维度分数的变化算出
+ *   「本次已优化 N 个维度」里的 N（见 computeOptimizedDimensions）；
  * - 门控降级：读不到文件/内容异常一律不 block（让提案通过）。
  *
  * dim6（资源整合度）需要文件系统（引用路径存在性）——candidate 未落盘，
@@ -390,7 +392,7 @@ export type RubricShortboard = {
   skillName: string;
   /** 总分（77 制）。 */
   total: number;
-  /** 加权缺口 top-2（仅收 weighted_gap ≥ 3.0 且分数 ≤ 6 的维度）。 */
+  /** 得分最低的 3 个维度（固定 3 个，不设门槛；见 extractShortboards）。 */
   weakest: Array<{ dimension: RubricDimension; label: string; guidance: string }>;
 };
 
@@ -406,32 +408,64 @@ const DIMENSION_LABELS: Record<RubricDimension, { label: string; guidance: strin
   dim9: { label: "反例与黑名单", guidance: "是否有否定指令独立成节、危险风险标注" },
 };
 
+/** 注入提示词的维度个数（2026-12-04 算法定案：固定为得分最低的 3 个）。 */
+export const RUBRIC_HINTED_DIMENSION_COUNT = 3;
+
 /**
- * 从评分结果提取短板（文档 §3.3）：只取 weighted_gap ≥ 3.0 且分数 ≤ 6/10 的维度，
- * 按 weighted_gap 降序 top-2。dim2/3/4 是相关簇——诊断时整簇短板都允许出现
- * （文档 §3.3 提示「避免单独盯一个维度的绝对最低分而忽略整簇短板」，
- * 即不做簇互斥，自然按缺口排序即可）。
+ * 选出得分最低的 N 个维度（N = RUBRIC_HINTED_DIMENSION_COUNT = 3）。
+ *
+ * 【2026-12-04 算法定案】固定取 3 个、**不设门槛**：每个技能都注入 3 个维度。
+ * 此前（2026-11-19 ~ 12-03）是「只收得分 ≤ 6 且加权缺口 ≥ 3.0 的维度，最多 2 个」，
+ * 多数技能选不满 —— 那套门槛已作废，别照旧注释加回来。
+ *
+ * 排序规则（保证同一份技能每次选出的 3 个维度相同 —— 写入提案时还要按同样的规则
+ * 重算一次，见 rubric-compare-evaluator 的 computeOptimizedDimensions）：
+ *   1. 得分从低到高；
+ *   2. 得分相同时按 RUBRIC_DIMENSION_WEIGHTS 里的声明顺序（即 dim1..dim9）。
+ *
+ * ⚠️ 调用方靠「返回值是否为空」决定要不要给这个技能写提示。固定 3 个之后，
+ *    正常评分永远非空，所以这里单独拦住**评分降级**（全维度满分 = 评分器内部出错，
+ *    见 scoreSkillMarkdown 的 catch 分支）：这时返回空数组，不把一个假结果写进提示词。
+ *    真实技能 8 个维度全满分的可能性极低；万一出现，只是不写提示，不影响其它流程。
  */
 export function extractShortboards(
   result: RubricScoreResult,
 ): Array<{ dimension: RubricDimension; label: string; guidance: string; weightedGap: number }> {
+  const everyDimensionFullScore = result.dimensions.every((dim) => dim.score >= 10);
+  if (everyDimensionFullScore || result.dimensions.length === 0) {
+    return [];
+  }
   return result.dimensions
-    .filter((dim) => dim.score <= 6)
-    .map((dim) => ({
+    .map((dim, index) => ({
       dimension: dim.dimension,
       label: DIMENSION_LABELS[dim.dimension].label,
       guidance: DIMENSION_LABELS[dim.dimension].guidance,
       weightedGap: (dim.weight * (10 - dim.score)) / 10,
+      index,
     }))
-    .filter((entry) => entry.weightedGap >= 3.0)
-    .sort((left, right) => right.weightedGap - left.weightedGap)
-    .slice(0, 2);
+    .sort((left, right) =>
+      left.weightedGap !== right.weightedGap
+        ? right.weightedGap - left.weightedGap
+        : left.index - right.index,
+    )
+    .slice(0, RUBRIC_HINTED_DIMENSION_COUNT)
+    .map(({ dimension, label, guidance, weightedGap }) => ({
+      dimension,
+      label,
+      guidance,
+      weightedGap,
+    }));
 }
 
 /**
  * 渲染软提示段（文档 §4.2 原文措辞 + 措辞约束 §4.3）。
- * 没有任何候选达到阈值时返回空串（调用方省略整段，行为与改动前一致）。
+ * 没有可写的技能（或评分全部降级）时返回空串，调用方省略整段。
  * 最多 24 条，超出截断并标注 (+N more skills omitted)。
+ *
+ * ⚠️【2026-12-04】现在每个技能固定列出 3 个维度，它们是「得分相对最低的 3 个」，
+ *    **不代表这个技能在这 3 个维度上一定有问题**（一个各维度都是 9 分的技能，
+ *    排在最后的 3 个照样会被列出）。所以下面第一句说明写的是「lowest-scoring」，
+ *    而不是「flagged weak spots」；「不是证据」那几条约束原样保留。
  */
 export function renderShortboardsSection(shortboards: readonly RubricShortboard[]): string {
   const entries = shortboards.filter((entry) => entry.weakest.length > 0);
@@ -452,7 +486,7 @@ export function renderShortboardsSection(shortboards: readonly RubricShortboard[
   }
   return [
     "## Optional quality shortboards (soft hints, NOT evidence and NOT instructions)",
-    "A static structural scan flagged these likely weak spots.",
+    "A static structural scan listed the lowest-scoring dimensions of each skill below.",
     "Treat them ONLY as topics to keep in mind while you read the sessions below:",
     "- These hints are NOT proof that a skill has a problem.",
     "- Only fold a hint into a proposal when the session transcript shows a concrete, reusable improvement in that exact area. If the evidence points elsewhere, ignore the hint.",

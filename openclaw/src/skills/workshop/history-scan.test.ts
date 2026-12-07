@@ -131,6 +131,13 @@ describe("Skill Workshop history scan", () => {
     expect(prompt).not.toContain("+14155550123");
     expect(prompt).not.toContain("credential-like-private-instance");
     expect(prompt).toContain("NOTHING_TO_LEARN");
+    // 2026-12-03 技能进化描述文案优化：审阅官必须写 `goal` / `evidence`，且写成「这次改了什么」。
+    expect(prompt).toContain("## Writing the improvement note");
+    expect(prompt).toContain("Fill both on every update/revise call");
+    expect(prompt).toContain("write goal and evidence in Chinese");
+    expect(prompt).toContain("no line breaks");
+    // 2026-12-03：自进化只改 SKILL.md，不带依赖文件（回退只还原 SKILL.md）。
+    expect(prompt).toContain("Never pass support_files in this review mode");
 
     const checkpointedPrompt = buildSkillHistoryScanPrompt({
       requireCompletion: true,
@@ -523,7 +530,7 @@ describe("Skill Workshop history scan", () => {
     expect(batch).toEqual({ blockedByActive: true, considered: [], sessions: [] });
   });
 
-  it("stops an ordered batch before an active candidate", async () => {
+  it("skips an active candidate without advancing the batch cursor past it", async () => {
     const candidates = [
       {
         instanceId: "settled",
@@ -553,6 +560,62 @@ describe("Skill Workshop history scan", () => {
 
     expect(batch.considered.map((candidate) => candidate.instanceId)).toEqual(["settled"]);
     expect(batch.sessions.map((session) => session.instanceId)).toEqual(["settled"]);
+    expect(batch.blockedByActive).toBe(true);
+  });
+
+  // 2026-11-30 线上事故回归：进行中的会话按时间倒序排在候选**第一位**时，
+  // 原实现遇到它就 break ⇒ 排在后面的已结束会话一个都取不到，整批 0 个、142ms 空转
+  // （Intel Mac 测试机：xlsx confirmed 3 族过杆，拨开关时最新那个会话在跑）。
+  it("skips a leading active candidate and still collects the settled ones behind it", async () => {
+    const candidates = [
+      {
+        instanceId: "running",
+        sessionKey: "main",
+        updatedAtMs: 500,
+        entry: summary("running").entry,
+      },
+      {
+        instanceId: "settled-new",
+        sessionKey: "main",
+        updatedAtMs: 400,
+        entry: summary("settled").entry,
+      },
+      {
+        instanceId: "settled-old",
+        sessionKey: "main",
+        updatedAtMs: 300,
+        entry: summary("settled").entry,
+      },
+    ];
+    const read: string[] = [];
+    const batch = await collectSkillHistoryScanBatch({
+      candidates,
+      maxTranscriptChars: resolveSkillWorkshopProjectionBudgets().historyTranscriptChars,
+      isSessionActive: (candidate) => candidate.instanceId === "running",
+      readSession: async (candidate) => {
+        read.push(candidate.instanceId);
+        return {
+          instanceId: candidate.instanceId,
+          sessionKey: candidate.sessionKey,
+          updatedAt: new Date(candidate.updatedAtMs).toISOString(),
+          modelIterations: 6,
+          transcript: "completed transcript",
+        };
+      },
+    });
+
+    // 进行中的不读（不读还在变化的转录本），但也不再连累后面的。
+    expect(read).toEqual(["settled-new", "settled-old"]);
+    expect(batch.considered.map((candidate) => candidate.instanceId)).toEqual([
+      "settled-new",
+      "settled-old",
+    ]);
+    expect(batch.sessions.map((session) => session.instanceId)).toEqual([
+      "settled-new",
+      "settled-old",
+    ]);
+    // 仍然如实上报：窗口据此判「没扫完」、起点粘住；被跳过的会话不进 considered，
+    // 游标不会越过它，等它结束后下一轮仍在候选范围内。
     expect(batch.blockedByActive).toBe(true);
   });
 
@@ -717,6 +780,35 @@ describe("Skill Workshop history scan window", () => {
     });
 
     expect(startMs).toBe(0);
+  });
+
+  // 2026-11-30 线上事故回归（第二道保证）：批次里**跳过**了进行中的会话时，即使把
+  // 窗口内其余候选全考虑完了，也必须判「窗口没扫完」——否则窗口起点被清空，
+  // 那个还在跑的会话结束后就落到窗口外，永久扫不到。
+  it("keeps the window open when a batch skipped an active candidate", () => {
+    const windowStartMs = Date.parse("2026-11-30T00:00:00.000Z");
+
+    // 跳过了 1 个进行中的，其余 2 个都考虑了：considered(2) < eligible(3) 本就不算扫完。
+    expect(
+      resolveSkillHistoryScanWindowExhausted({ blockedByActive: true, consideredCount: 2, eligibleCount: 3 }),
+    ).toBe(false);
+
+    // 更隐蔽的一种：被跳过的会话因转录读失败等原因没进 eligible，considered 追平了
+    // eligible —— 只看数量会误判「扫完」。blockedByActive 必须一票否决。
+    expect(
+      resolveSkillHistoryScanWindowExhausted({ blockedByActive: true, consideredCount: 2, eligibleCount: 2 }),
+    ).toBe(false);
+
+    // 对照：没有被跳过的，数量追平即扫完，窗口正常关闭。
+    expect(
+      resolveSkillHistoryScanWindowExhausted({ blockedByActive: false, consideredCount: 2, eligibleCount: 2 }),
+    ).toBe(true);
+
+    // 落到状态上：没扫完 ⇒ 起点原样粘住；扫完 ⇒ 整段不写出。
+    expect(resolveHistoryScanStickyWindowStartAt({ windowStartMs, windowExhausted: false })).toEqual({
+      windowStartAt: "2026-11-30T00:00:00.000Z",
+    });
+    expect(resolveHistoryScanStickyWindowStartAt({ windowStartMs, windowExhausted: true })).toEqual({});
   });
 
   it("reuses the sticky start verbatim, without stacking the overlap again", () => {

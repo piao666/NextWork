@@ -1,7 +1,7 @@
 import { PassThrough } from 'node:stream';
 
 import http from 'http';
-import { beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { AuthRefreshOutcome } from '../../shared/auth/constants';
 
@@ -9,12 +9,20 @@ vi.mock('electron', () => ({
   net: { fetch: vi.fn() },
 }));
 
+import { net } from 'electron';
+
 import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
 } from './openclawTokenProxy';
 
 const testUtils = __openClawTokenProxyTestUtils;
+
+afterEach(() => {
+  // 超时相关用例会用假定时器；每个用例结束后恢复，避免污染后面的用例。
+  vi.useRealTimers();
+  vi.mocked(net.fetch).mockReset();
+});
 
 beforeEach(() => {
   consumeRecentOpenClawTokenProxyQuotaError();
@@ -894,4 +902,164 @@ test('models probe body lists known server models in OpenAI shape', () => {
 test('models probe body is a valid empty list when no server models are known', () => {
   const body = JSON.parse(testUtils.buildModelsProbeBody([]));
   expect(body).toEqual({ object: 'list', data: [] });
+});
+
+// ── [2026-12-03] 转发上游的两道超时 ──────────────────────────────────────
+// 现场（诊断包「docx 简述周五北京天气-超时无模型名」，Win 测试机 1.2.1）：19:27:39 代理
+// 把一次模型请求转发给上游，之后两边都没有这次请求的任何记录 —— 没响应、没报错、
+// 也没超时。那一轮白挂 58 分钟后被 1 小时硬上限掐掉，一个字都没产出。
+// 根因是两段都没有超时保护：引擎侧的 timeoutMs 只在配置了代理策略时生效（现场
+// proxy=none），代理转发上游的 net.fetch 又不带中止信号。
+
+/** 构造一个最小的 ServerResponse 替身，只带看门狗/读流会用到的成员。 */
+function createFakeServerResponse() {
+  const listeners = new Map<string, Array<(arg?: unknown) => void>>();
+  const res = {
+    destroyed: false,
+    writableEnded: false,
+    on(event: string, handler: (arg?: unknown) => void) {
+      const list = listeners.get(event) ?? [];
+      list.push(handler);
+      listeners.set(event, list);
+      return res;
+    },
+    emit(event: string, arg?: unknown) {
+      for (const handler of listeners.get(event) ?? []) handler(arg);
+    },
+    destroy() {
+      res.destroyed = true;
+    },
+    write() {
+      return true;
+    },
+    end() {
+      res.writableEnded = true;
+    },
+  };
+  return res;
+}
+
+test('upstream headers timeout aborts a request that never gets response headers', async () => {
+  // 现场形态：上游连响应头都不回。此前 net.fetch 的 await 会永远挂起。
+  vi.useFakeTimers();
+  const signalSeenByFetch: AbortSignal[] = [];
+  vi.mocked(net.fetch).mockImplementation(((_url: unknown, init?: RequestInit) => {
+    signalSeenByFetch.push(init?.signal as AbortSignal);
+    // 模拟 Chromium：请求挂在信号上，信号中止时以 reason 拒绝。
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject((init.signal as AbortSignal).reason);
+      }, { once: true });
+    });
+  }) as typeof net.fetch);
+
+  const pending = testUtils.forwardRequest(
+    'https://upstream.example/v1/chat/completions',
+    'POST',
+    'token',
+    Buffer.from('{}'),
+    {},
+    '1.0.0',
+  );
+  const rejection = expect(pending).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+
+  // 快进到上限之前：请求还挂着，信号未触发。
+  await vi.advanceTimersByTimeAsync(testUtils.UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS - 1000);
+  expect(signalSeenByFetch[0]?.aborted).toBe(false);
+
+  // 到点：信号触发，请求以带 code 的超时错误被拒。
+  await vi.advanceTimersByTimeAsync(1000);
+  await rejection;
+  expect(signalSeenByFetch[0]?.aborted).toBe(true);
+});
+
+test('upstream headers timeout is cancelled once response headers arrive', async () => {
+  // 这条是本修复最容易写错的地方：超时**只能在「发出请求 → 响应头到达」这一段**生效。
+  // 若写成 AbortSignal.timeout(N)（按绝对时间触发），一次总时长超过 N 的健康长回答
+  // 会在读到一半时被掐断 —— 所以响应头一到就必须撤表。
+  vi.useFakeTimers();
+  let signalSeenByFetch: AbortSignal | undefined;
+  const fakeResponse = {
+    status: 200,
+    headers: new Map([['content-type', 'application/json']]),
+    arrayBuffer: async () => new TextEncoder().encode('{"ok":true}').buffer,
+  };
+  vi.mocked(net.fetch).mockImplementation(((_url: unknown, init?: RequestInit) => {
+    signalSeenByFetch = init?.signal as AbortSignal;
+    return Promise.resolve(fakeResponse);
+  }) as unknown as typeof net.fetch);
+
+  const result = await testUtils.forwardRequest(
+    'https://upstream.example/v1/models',
+    'POST',
+    'token',
+    Buffer.from('{}'),
+    {},
+    '1.0.0',
+  );
+  expect(result.status).toBe(200);
+
+  // 响应头早已到达：此后无论过多久，信号都不该再触发。
+  await vi.advanceTimersByTimeAsync(testUtils.UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS * 3);
+  expect(signalSeenByFetch?.aborted).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test('upstream stream idle watchdog fires when no data arrives after headers', () => {
+  // 现场的另一种形态：上游回了响应头，之后一个字节都不吐。读流循环里的下一次
+  // reader.read() 会永远挂起。创建即启动看门狗（头到 → 首块之间也算空闲）。
+  vi.useFakeTimers();
+  const res = createFakeServerResponse();
+  testUtils.createUpstreamStreamIdleWatchdog(res);
+
+  expect(res.destroyed).toBe(false);
+  vi.advanceTimersByTime(testUtils.UPSTREAM_STREAM_IDLE_TIMEOUT_MS - 1);
+  expect(res.destroyed).toBe(false);
+  vi.advanceTimersByTime(1);
+  expect(res.destroyed).toBe(true);
+});
+
+test('upstream stream idle watchdog resets on every chunk so long streams are not cut', () => {
+  // 语义是「空闲」不是「总时长」：持续有数据的流，总时长远超上限也不能被掐断。
+  vi.useFakeTimers();
+  const res = createFakeServerResponse();
+  const watchdog = testUtils.createUpstreamStreamIdleWatchdog(res);
+  const step = testUtils.UPSTREAM_STREAM_IDLE_TIMEOUT_MS / 2;
+
+  for (let i = 0; i < 6; i += 1) {
+    vi.advanceTimersByTime(step);
+    watchdog.touch();
+  }
+  // 累计已过 3 倍上限，但每一步之间都有数据，看门狗始终没触发。
+  expect(res.destroyed).toBe(false);
+
+  // 停止喂数据后再空闲满一个上限，才触发。
+  vi.advanceTimersByTime(testUtils.UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+  expect(res.destroyed).toBe(true);
+});
+
+test('upstream stream idle watchdog stops when the stream ends or the downstream closes', () => {
+  // 流正常结束 / 下游（引擎）先断开时必须停表：否则会在一个已结束的响应上
+  // 再打一行超时日志，把一次正常完成误记成超时。
+  vi.useFakeTimers();
+  const ended = createFakeServerResponse();
+  testUtils.createUpstreamStreamIdleWatchdog(ended).done();
+  const closed = createFakeServerResponse();
+  testUtils.createUpstreamStreamIdleWatchdog(closed).done();
+
+  vi.advanceTimersByTime(testUtils.UPSTREAM_STREAM_IDLE_TIMEOUT_MS * 2);
+  expect(ended.destroyed).toBe(false);
+  expect(closed.destroyed).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test('proxy timeout limits sit above the engine model timeout so the engine times out first', () => {
+  // 代理这道只是引擎超时失效时的兜底，不该抢在引擎前面把请求掐断：引擎知道这一轮
+  // 还要不要继续，能正常落「模型响应超时」并带重试入口。引擎侧的值是
+  // openclawConfigSync 的 OPENCLAW_LOBSTERAI_MODEL_TIMEOUT_SECONDS = 600（代理不
+  // import 它，那个模块已 import 本文件）。两处要一起改。
+  const ENGINE_MODEL_TIMEOUT_MS = 600_000;
+  expect(testUtils.UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS).toBeGreaterThan(ENGINE_MODEL_TIMEOUT_MS);
+  expect(testUtils.UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS - ENGINE_MODEL_TIMEOUT_MS).toBe(60_000);
+  expect(testUtils.UPSTREAM_STREAM_IDLE_TIMEOUT_MS).toBe(testUtils.UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS);
 });

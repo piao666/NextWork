@@ -55,6 +55,11 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   const [activeTab, setActiveTab] = useState<TabType>('tasks');
   const [createTemplate, setCreateTemplate] = useState<ScheduledTaskTemplate | null>(null);
   const [deleteTaskInfo, setDeleteTaskInfo] = useState<DeleteTaskInfo | null>(null);
+  /** [2026-12-03] 删除请求进行中 / 失败原因。此前点确认后确认框立刻关闭、界面没有任何
+   *  进行中的表示，引擎没回应时要干等 30 秒才弹英文报错（用户原话「点击删除半天
+   *  没反应」）。现在确认框保持打开，按钮显示「正在删除…」；失败时留在框里显示原因。 */
+  const [deletingTask, setDeletingTask] = useState(false);
+  const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
   const isFormDirtyRef = useRef(false);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const pendingBackActionRef = useRef<(() => void) | null>(null);
@@ -64,24 +69,36 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   }, []);
 
   const handleRequestDelete = useCallback((taskId: string, taskName: string) => {
+    setDeleteTaskError(null);
     setDeleteTaskInfo({ id: taskId, name: taskName });
   }, []);
 
   const handleConfirmDelete = useCallback(async () => {
-    if (!deleteTaskInfo) return;
+    if (!deleteTaskInfo || deletingTask) return;
     const taskId = deleteTaskInfo.id;
-    setDeleteTaskInfo(null);
-    await scheduledTaskService.deleteTask(taskId);
-    // If we were viewing this task's detail, go back to list
-    if (selectedTaskId === taskId) {
-      dispatch(selectTask(null));
-      dispatch(setViewMode('list'));
+    setDeletingTask(true);
+    try {
+      const reason = await scheduledTaskService.deleteTask(taskId);
+      if (reason) {
+        // 失败：确认框留着并显示原因，用户可以直接再试一次。
+        setDeleteTaskError(reason);
+        return;
+      }
+      setDeleteTaskInfo(null);
+      // If we were viewing this task's detail, go back to list
+      if (selectedTaskId === taskId) {
+        dispatch(selectTask(null));
+        dispatch(setViewMode('list'));
+      }
+    } finally {
+      setDeletingTask(false);
     }
-  }, [deleteTaskInfo, selectedTaskId, dispatch]);
+  }, [deleteTaskInfo, deletingTask, selectedTaskId, dispatch]);
 
   const handleCancelDelete = useCallback(() => {
+    if (deletingTask) return;
     setDeleteTaskInfo(null);
-  }, []);
+  }, [deletingTask]);
 
   useEffect(() => {
     scheduledTaskService.loadTasks();
@@ -294,7 +311,9 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
       {deleteTaskInfo && (
         <DeleteConfirmModal
           taskName={deleteTaskInfo.name}
-          onConfirm={handleConfirmDelete}
+          deleting={deletingTask}
+          error={deleteTaskError}
+          onConfirm={() => void handleConfirmDelete()}
           onCancel={handleCancelDelete}
         />
       )}

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import {
@@ -226,19 +226,80 @@ test('报错之后只跟中性通知（如任务已暂停），warning 照挂', 
   expect(result?.title).toBe('当前余额不足，请企业管理员充值后继续使用');
 });
 
+// 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎事件循环
+// 被占满 → 主进程杀网关重启 → 容忍窗口兜底把在飞轮全部判死，落
+// `OpenClaw gateway client disconnected (tolerant window expired)`。它此前误归
+// 系统级，warning 不弹 → 消息流红卡「AI 引擎连接中断，请重试…」与 turn 底部
+// 「任务执行失败」并排两条（用户原话「两个报错冲突了」「报错没有走warning组件」）。
+// 与 RuntimeReloaded / CronRunInterruptedByRestart 移出同款：这条报错只在轮次
+// **已被 reject** 之后才落库（非容忍路径 settleActiveTurnsForGatewayStop、容忍兜底
+// fallbackFromTolerantDisconnect；容忍窗口内恢复成功 recoverFromTolerantDisconnect
+// 不落报错），所以它是当前执行的终局判词，最新时照常上抬 warning。
+test('网关断连打死轮次的报错照常上抬 warning（GatewayDisconnected 非系统级）', () => {
+  const raw = 'OpenClaw gateway client disconnected (tolerant window expired)';
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '生成一个 xlsx 记录本周开支' }),
+    message({
+      id: 'e-gw-fallback',
+      type: 'system',
+      content: raw,
+      metadata: { error: raw },
+    }),
+  ]);
+
+  // 现场落库形态：只有 metadata.error、没有 errorKey（渲染层按原文回落分类）。
+  expect(result?.messageId).toBe('e-gw-fallback');
+  expect(result?.title).toBe(i18nService.t('coworkErrorGatewayDisconnected'));
+});
+
+test('带 errorKey 的 GatewayDisconnected 同样上抬 warning', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-gw-keyed',
+      type: 'system',
+      content: i18nService.t('coworkErrorGatewayDisconnected'),
+      metadata: {
+        isError: true,
+        error: 'OpenClaw gateway client disconnected',
+        errorKey: CoworkErrorI18nKey.GatewayDisconnected,
+      },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e-gw-keyed');
+});
+
+test('GatewayDisconnected 之后对话推进，warning 收掉（回到历史卡片）', () => {
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    message({
+      id: 'e-gw-old',
+      type: 'system',
+      content: i18nService.t('coworkErrorGatewayDisconnected'),
+      metadata: { error: 'OpenClaw gateway client disconnected' },
+    }),
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
 // 2026-11-11 用户拍板：系统级报错（引擎启动 / 网关 / 会话基础设施，
 // SYSTEM_LEVEL_ERROR_KEYS）不上抬输入框上方的 warning —— warning 只承接
 // 「agent 输入交互 / 上下文输出」链路的报错；系统级报错留在对话流里渲染卡片
 //（AssistantTurnBlock 的 renderSystemMessage 照常出红卡）。
+// 2026-12-01 起样例换用 EngineNotReady：GatewayDisconnected 已移出系统级
+//（见上一组用例）—— 它是「这一轮已被打死」的终局判词，不再属于「引擎没起来」
+// 这类不上抬的基础设施事件。
 test('系统级报错不上抬输入框上方的 warning', () => {
+  const engineNotReadyCopy = i18nService.t('coworkErrorEngineNotReady');
   const gatewayError = message({
-    id: 'e-gateway',
+    id: 'e-engine-not-ready',
     type: 'system',
-    content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+    content: engineNotReadyCopy,
     metadata: {
       isError: true,
-      error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
-      errorKey: 'coworkErrorGatewayDisconnected',
+      error: engineNotReadyCopy,
+      errorKey: CoworkErrorI18nKey.EngineNotReady,
     },
   });
 
@@ -249,19 +310,76 @@ test('系统级报错不上抬输入框上方的 warning', () => {
 });
 
 test('系统级报错之后用户又发了消息，同样不弹 warning', () => {
+  const engineNotReadyCopy = i18nService.t('coworkErrorEngineNotReady');
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
     message({
-      id: 'e-engine',
+      id: 'e-engine-not-ready',
       type: 'system',
-      content: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
+      content: engineNotReadyCopy,
       metadata: {
         isError: true,
-        error: 'AI 引擎连接中断，请重试。如果问题持续，请尝试重启应用。',
-        errorKey: 'coworkErrorGatewayDisconnected',
+        error: engineNotReadyCopy,
+        errorKey: CoworkErrorI18nKey.EngineNotReady,
       },
     }),
     message({ id: 'u2', type: 'user', content: '再试一次' }),
+  ])).toBeNull();
+});
+
+// 真正「引擎没起来」的系统级事件不受 GatewayDisconnected 移出的影响。
+// ⚠️ GatewayConnectTimeout 不在此列：它 2026-11-17 起刻意不进系统级集合
+//（用户拍板「失败显示 warning 组件」），理由见 coworkErrorClassify.ts 枚举上的说明。
+// ⚠️ ServiceRestart 也不在此列：2026-12-02 起移出，见下方专门用例。
+test('GatewayDraining 等系统级 key 仍不上抬 warning', () => {
+  for (const key of [
+    CoworkErrorI18nKey.GatewayDraining,
+    CoworkErrorI18nKey.GatewayHeapOutOfMemory,
+  ]) {
+    const copy = i18nService.t(key);
+    expect(resolveActiveCoworkError([
+      message({ id: `u-${key}`, type: 'user', content: '帮我看下这个' }),
+      message({
+        id: `e-${key}`,
+        type: 'system',
+        content: copy,
+        metadata: { isError: true, error: copy, errorKey: key },
+      }),
+    ]), key).toBeNull();
+  }
+});
+
+// 2026-12-02 测试反馈（诊断包 619819c9「结合视频写朋友圈文案」）：主进程因配置
+// 下发失败硬重启网关，在飞轮被逐条 reject，落「AI 引擎正在重启，请稍后重试。」。
+// 用户原话「引擎启动报错，为啥没显示 warning 组件」——这一轮已经被判死，引擎起来
+// 后不会替用户续跑，它是当前执行的报错，不是「引擎没起来」的系统事件。
+test('ServiceRestart（引擎重启打断了这一轮）是最新报错时上抬 warning', () => {
+  const copy = i18nService.t(CoworkErrorI18nKey.ServiceRestart);
+  const active = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '结合视频写个朋友圈文案' }),
+    message({
+      id: 'e-service-restart',
+      type: 'system',
+      content: copy,
+      metadata: { isError: true, error: copy, errorKey: CoworkErrorI18nKey.ServiceRestart },
+    }),
+  ]);
+  expect(active).not.toBeNull();
+  expect(active?.messageId).toBe('e-service-restart');
+});
+
+// 历史的 ServiceRestart（之后用户又发了消息）仍不上抬：与 RuntimeReloaded 同口径。
+test('ServiceRestart 之后用户又发了消息，不再上抬 warning', () => {
+  const copy = i18nService.t(CoworkErrorI18nKey.ServiceRestart);
+  expect(resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '结合视频写个朋友圈文案' }),
+    message({
+      id: 'e-service-restart',
+      type: 'system',
+      content: copy,
+      metadata: { isError: true, error: copy, errorKey: CoworkErrorI18nKey.ServiceRestart },
+    }),
+    message({ id: 'u2', type: 'user', content: '继续' }),
   ])).toBeNull();
 });
 
@@ -342,7 +460,7 @@ test('应用重启打断任务轮的报错照常上抬 warning', () => {
 // CronRunInterruptedByRestart 当年移出同款：它就是刚点重试那一轮的当前执行报错，
 // 最新时照常上抬 warning —— 两处重复一起收敛。
 test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded 非系统级）', () => {
-  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+  const runtimeReloadedCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。';
   const runtimeReloaded = message({
     id: 'e-runtime-reloaded',
     type: 'system',
@@ -364,6 +482,230 @@ test('引擎重启打断重试轮的报错照常上抬 warning（RuntimeReloaded
   // 与 suppressedMessageIds（收流内系统卡片）—— 双文案从判定链根上消解。
   expect(result?.messageId).toBe('e-runtime-reloaded');
   expect(result?.cronJobId).toBe('job-1');
+});
+
+// ─── 2026-12-02（诊断包 定时 学习总结 71b61898，线上 NextWork 1.2.0）──────────
+//
+// 用户原话：「这块定时任务执行，报错了，为啥没走warning组件？」→ 拍板「修，应该
+// 走 warning 组件显示」「因为我们有重试按钮，报错了用户自己重试就行了」。
+//
+// 现场形状（messages.jsonl 末尾四条，逐字按诊断包还原）：上一轮收尾的 thinking
+// → 本轮任务入口 user（pendingScheduledTaskRun）→ **一条** system 报错（带
+// errorKey=coworkErrorRuntimeReloaded + cronJobId + errorDetail.rawErrorMessage）
+// → 用户点重试后新一轮的入口 user。这条报错在渲染层本来就会上抬 warning（上一条
+// 用例早已覆盖非系统级）；本案病根在主进程 —— cron 出口把这类失败挂起 5 分钟
+// 等一个不存在的自动重试，报错条全靠引擎迟到的 chat.error 从另一条出口补落。
+// 这组锁的是**拍板后的展示结果**，以及「对话推进后 warning 收掉、报错回到历史」。
+describe('2026-12-02 引擎重启打断定时任务首轮：报错走 warning，出路是重试', () => {
+  // 诊断包里的真实原文。
+  const rawError = 'prepared model runtime plugin generation was superseded for '
+    + 'C:\\Users\\TWT\\AppData\\Roaming\\NextWork\\openclaw-8.1\\state\\agents\\main\\agent';
+  const buildError = (copy: string) => message({
+    id: 'e-71b61898-first-run',
+    type: 'system',
+    content: copy,
+    metadata: {
+      error: copy,
+      errorKey: CoworkErrorI18nKey.RuntimeReloaded,
+      errorDetail: {
+        provider: 'lobsterai-server',
+        model: 'glm-5.3',
+        modelSource: 'lobsterai-plan',
+        rawErrorMessage: rawError,
+      },
+      cronJobId: '2306c101-e9bc-4ae7-b82a-17da9e765624',
+    },
+  });
+  const entry = (id: string, extra: Record<string, unknown> = {}) => message({
+    id,
+    type: 'user',
+    content: '[cron:2306c101-e9bc-4ae7-b82a-17da9e765624 学习总结] 请整理本周（周一至今天）的学习总结…',
+    metadata: extra,
+  });
+
+  test('报错是尾部最新一条时上抬 warning，带上任务 id（按钮动作=重跑该任务）', () => {
+    const error = buildError(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    const result = resolveActiveCoworkError([
+      entry('u-prev-run', { openclawCronRunEntryIndex: 0 }),
+      message({ id: 'a-prev-final', type: 'assistant', content: '上周总结已完成…', metadata: { isFinal: true } }),
+      entry('u-71b61898-first', { pendingScheduledTaskRun: true }),
+      error,
+    ], { sessionId: '71b61898-353a-443e-a19a-843f1714026e' });
+
+    expect(result?.messageId).toBe('e-71b61898-first-run');
+    expect(result?.cronJobId).toBe('2306c101-e9bc-4ae7-b82a-17da9e765624');
+    expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    // warning 接管：流内那张系统卡与底部「任务执行失败」行一并收掉，只显示一条。
+    expect(result?.suppressedMessageIds).toEqual(['e-71b61898-first-run']);
+  });
+
+  test('文案指向「重试」，不再承诺自动重试', () => {
+    const title = i18nService.t(CoworkErrorI18nKey.RuntimeReloaded);
+    // 空头支票（诊断包日志：NO auto-retry hook claims this failure）。
+    expect(title).not.toContain('自动重试');
+    expect(title).not.toContain('无需操作');
+    expect(title).toContain('请点击重试');
+  });
+
+  test('用户点重试、新一轮入口落库后：warning 收掉，报错回到历史', () => {
+    const error = buildError(i18nService.t(CoworkErrorI18nKey.RuntimeReloaded));
+    const result = resolveActiveCoworkError([
+      entry('u-71b61898-first', { pendingScheduledTaskRun: true }),
+      error,
+      entry('u-71b61898-retry', { openclawCronRunEntryIndex: 0 }),
+    ], { sessionId: '71b61898-353a-443e-a19a-843f1714026e' });
+
+    expect(result).toBeNull();
+  });
+
+  test('存量会话里落着旧文案（「稍后会自动重试」）的报错条同样上抬 warning', () => {
+    // 1.2.0 及更早的包已经把旧文案写进了用户库（metadata.error / content）。
+    // 归类走 errorKey，不依赖文案 —— 升级后这些历史报错在尾部时照常弹 warning。
+    const legacyCopy = '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。';
+    const result = resolveActiveCoworkError([
+      entry('u-legacy-first', { pendingScheduledTaskRun: true }),
+      buildError(legacyCopy),
+    ], { sessionId: 'legacy-session' });
+
+    expect(result?.messageId).toBe('e-71b61898-first-run');
+  });
+});
+
+// ─── 2026-12-01 测试反馈（诊断包 钉钉私聊 e9832650，Win 测试机 1.2.1）──────────
+//
+// 用户原话与三条口径：
+//   「任务执行失败，看下这个报错为啥没有走 warning 报错，一下冒出来两个报错？」
+//   1. 最新的报错信息，应该显示 warning 组件报错。
+//   2. 报错信息只应该显示一条。
+//   3. 如果是历史对话报错才显示 error 的文本。
+//
+// 现场：应用冷启动（网关 160 秒才 ready）后 2 分钟手点「运行」，isolated agent 60 秒
+// 没建起来，被引擎启动看门狗掐掉 —— 引擎原文
+// `cron: isolated agent setup timed out before runner start`，**模型从未被调用**。
+// 这句话此前 ERROR_RULES 一条都不认 → main 侧兜底分叉改写成 Unknown → 渲染侧
+// hasNamedCause 把 Unknown 当「说不出原因」→ warning 不弹 → activeError 为空 →
+// suppressFailureActivity 为假 → turn 底部「任务执行失败」行照渲染，与流内卡片
+// 并排两条。日志留痕 `[CoworkError] 错误条未弹（引擎未给出可识别原因）| filtered=1`。
+// 「不弹」与「两条」是同一个原因的两面，不是两个 bug。
+const CRON_SETUP_TIMEOUT_COPY =
+  '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。';
+const CRON_SETUP_TIMEOUT_RAW = 'cron: isolated agent setup timed out before runner start';
+
+const cronSetupTimeoutError = (overrides: Partial<CoworkMessage> = {}): CoworkMessage => message({
+  id: 'e-cron-setup-timeout',
+  type: 'system',
+  content: CRON_SETUP_TIMEOUT_COPY,
+  metadata: {
+    isError: true,
+    error: CRON_SETUP_TIMEOUT_COPY,
+    errorKey: CoworkErrorI18nKey.CronSetupTimeout,
+    cronJobId: 'job-1',
+    // main 侧 surfaceCronRunFailureMessage 现在把引擎原文落进 errorDetail（只带
+    // rawErrorMessage 一个字段 —— 模型从未被调用，没有 provider/model/httpCode）。
+    errorDetail: { rawErrorMessage: CRON_SETUP_TIMEOUT_RAW },
+  },
+  ...overrides,
+});
+
+test('引擎准备超时掐掉任务轮：最新报错上抬 warning（口径 1）', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    cronSetupTimeoutError(),
+  ]);
+
+  // 口径 1：它是已经把这一轮判死的终局，不是「引擎没起来」的系统级事件 ——
+  // 归到 EngineNotReady / ServiceRestart 会被 SYSTEM_LEVEL_ERROR_KEYS 压回对话流，
+  // warning 照样不弹（等于白修）。
+  expect(result?.messageId).toBe('e-cron-setup-timeout');
+  expect(result?.cronJobId).toBe('job-1');
+});
+
+test('引擎准备超时掐掉任务轮：只留一条（口径 2）', () => {
+  const error = cronSetupTimeoutError();
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    error,
+  ]);
+
+  // 口径 2：两处收敛都挂在同一个 activeError 上 ——
+  //   suppressedMessageIds 覆盖这条消息 ⇒ AssistantTurnBlock 不再在流内画卡片；
+  //   Boolean(activeError) ⇒ CoworkSessionDetail 传 suppressFailureActivity=true ⇒
+  //   RuntimeActivityTimeline 收掉底部「任务执行失败」行。
+  // activeError 一旦为 null（修复前的现场），这两处就同时失效、并排两条。
+  expect(result).not.toBeNull();
+  expect(result?.suppressedMessageIds).toEqual(['e-cron-setup-timeout']);
+  expect(Boolean(result)).toBe(true);
+});
+
+test('引擎准备超时掐掉任务轮：历史报错回到消息流，不再挂 warning（口径 3）', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    cronSetupTimeoutError(),
+    // 报错之后对话已推进（用户又发了消息）⇒ 报错属于历史。
+    message({ id: 'u2', type: 'user', content: '再试一次' }),
+    message({ id: 'a2', type: 'assistant', content: '好的，这是表格……' }),
+  ]);
+
+  // 口径 3：warning 收掉；这条报错回到消息流，由 AssistantTurnBlock 画成历史卡片。
+  expect(result).toBeNull();
+});
+
+test('引擎准备超时：消息没带 errorKey（旧包落库形态）也靠原文分类弹出 warning', () => {
+  // 2026-10-12 之前 buildRuntimeErrorMetadata 才开始写 errorKey —— 存量消息只有
+  // metadata.error / content 与（本修复后补上的）引擎原文。hasNamedCause 末段的
+  // 原文分类兜底必须认得出这句话，否则旧消息在新包上还是不弹。
+  const legacy = cronSetupTimeoutError({
+    metadata: { isError: true, errorDetail: { rawErrorMessage: CRON_SETUP_TIMEOUT_RAW } },
+  });
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+    legacy,
+  ]);
+  expect(result?.messageId).toBe('e-cron-setup-timeout');
+});
+
+// 2026-12-03 测试反馈（诊断包 钉钉私聊 e9832650 10:48）：定时任务归属的数字员工已被
+// 删除。这一条与上面那条不同 —— 任务会被主进程自动停掉，所以错误条**不给重试**
+// （重试走 runManually(resumeIfPaused: true)，点下去会把刚停掉的任务重新打开）。
+describe('定时任务归属的数字员工已被删除（CronAgentDeleted）', () => {
+  const CRON_AGENT_DELETED_COPY =
+    '本次定时任务未能执行：它原本由一个已被删除的数字员工执行，模型尚未被调用。更换模型也无法解决，任务已自动停止。请编辑任务，改选其他数字员工后再重新开启。';
+  const CRON_AGENT_DELETED_RAW = 'cron job agent is unavailable: dc864719-943b-4aa4-8a84-78cb988ef9c8';
+
+  const cronAgentDeletedError = (overrides: Partial<CoworkMessage> = {}): CoworkMessage => message({
+    id: 'e-cron-agent-deleted',
+    type: 'system',
+    content: CRON_AGENT_DELETED_COPY,
+    metadata: {
+      isError: true,
+      error: CRON_AGENT_DELETED_COPY,
+      errorKey: CoworkErrorI18nKey.CronAgentDeleted,
+      cronJobId: 'job-1',
+      errorDetail: { rawErrorMessage: CRON_AGENT_DELETED_RAW },
+    },
+    ...overrides,
+  });
+
+  test('最新报错上抬 warning，并标记「不给重试」', () => {
+    const result = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+      cronAgentDeletedError(),
+    ]);
+
+    expect(result?.messageId).toBe('e-cron-agent-deleted');
+    expect(result?.cronJobId).toBe('job-1');
+    expect(result?.cronAgentDeleted).toBe(true);
+  });
+
+  test('别的定时任务失败不误标 cronAgentDeleted', () => {
+    const result = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '输出一个行数很长的Markdown表格', metadata: { pendingScheduledTaskRun: true } }),
+      cronSetupTimeoutError(),
+    ]);
+
+    expect(result?.messageId).toBe('e-cron-setup-timeout');
+    expect(result?.cronAgentDeleted).toBe(false);
+  });
 });
 
 test('工具执行失败不会点亮模型错误条', () => {
@@ -1840,5 +2182,244 @@ describe('resolveCoworkErrorGroupDisplaysByRun', () => {
     const groups = resolveCoworkErrorGroupDisplaysByRun([notice, balanceError('e1')]);
     expect(groups).toHaveLength(1);
     expect(groups[0]?.messageIds).toEqual(['e1']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 对话轮被应用退出打断（2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」）
+//
+// 三条消息取自诊断包 messages.jsonl 的原值（时间戳、metadata 一字未改）：模型
+// 18:26:37 刚发出第一个工具调用，18:26:40 用户退出应用。末尾那条系统消息是
+// 主进程启动对账（coworkStore.markInterruptedTurns）补的。
+// ---------------------------------------------------------------------------
+describe('对话轮被应用退出打断 → 可重试的错误', () => {
+  const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+  const transcript = (): CoworkMessage[] => [
+    message({
+      id: 'ab517378', type: 'user', timestamp: 1796120530637,
+      content: '结合视频，写个适合发朋友圈的文案\n\n输入文件: E:\\TWT\\zhuomianxiazai\\待删\\puppy_4s.mp4',
+    }),
+    message({
+      id: 'ba59db6c', type: 'assistant', timestamp: 1796120797478,
+      content: '用户要结合视频写朋友圈文案。需要先看视频内容。',
+      metadata: { isThinking: true, isStreaming: false, isFinal: true },
+    }),
+    message({
+      id: '7e63ef72', type: 'tool_use', timestamp: 1796120797681,
+      content: 'Using tool: exec',
+      metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_8bce' },
+    }),
+  ];
+  const interruptedNotice = (): CoworkMessage => message({
+    id: 'interrupted-notice',
+    type: 'system',
+    timestamp: 1796130000000,
+    content: interruptedCopy,
+    metadata: {
+      kind: 'interrupted_turn',
+      isError: true,
+      error: interruptedCopy,
+      errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+    },
+  });
+
+  test('补标之后：输入框上方弹错误条，重试载荷是原来那条用户消息', () => {
+    // 这就是「这类情况重试行不行」的答案：错误条 + 重试按钮本来就有，只差这一条报错。
+    const active = resolveActiveCoworkError([...transcript(), interruptedNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(interruptedCopy);
+    expect(active?.retryPrompt).toContain('结合视频，写个适合发朋友圈的文案');
+    expect(active?.suppressedMessageIds).toEqual(['interrupted-notice']);
+    // 普通对话轮，不是定时任务：按钮动作是「重发上一条用户消息」，不是重跑任务。
+    expect(active?.cronJobId).toBeNull();
+  });
+
+  test('补标之前（修复前的库形态）：确实没有任何报错 —— 这就是「已完成却没产出」', () => {
+    // 钉住修复前的事实，防止以后有人误以为是渲染层判错了。
+    expect(resolveActiveCoworkError(transcript())).toBeNull();
+  });
+
+  // 2026-12-03 诊断包 26081fbc：零产出被打断的轮。模型请求发出后一个字没回，用户就退出了
+  // 应用 —— 库里本轮只有那条 user 消息。主进程按 user 消息上的 cutOffByAppQuit 补同一条报错。
+  test('零产出被打断（库里只有 user）：补标之后同样弹错误条，重试载荷就是那条用户消息', () => {
+    const zeroOutput = [
+      message({ id: 'b39b86f4', type: 'user', timestamp: 1796277998109, content: '你好' }),
+    ];
+    // 补标之前：没有任何报错 —— 这正是用户看到的「退出再打开，什么提示都没有」。
+    expect(resolveActiveCoworkError(zeroOutput)).toBeNull();
+
+    const active = resolveActiveCoworkError([...zeroOutput, interruptedNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(interruptedCopy);
+    expect(active?.retryPrompt).toBe('你好');
+    expect(active?.cronJobId).toBeNull();
+  });
+
+  test('文案与主进程落库的那句是同一句（两份文案表不许漂移）', () => {
+    // hasNamedCause 靠 errorKey 判定，但历史卡 / warning 的标题仍走译文 —— 漂移会让
+    // 两处对同一件事说两种话。这里断言 key 能译出来、且不是 key 字面量。
+    expect(interruptedCopy).not.toBe('coworkErrorTurnInterruptedByAppRestart');
+    expect(interruptedCopy).toContain('没有返回结果');
+    expect(interruptedCopy).toContain('重试');
+  });
+
+  test('用户后来又发了消息：报错属于历史，不再拦在输入框上方', () => {
+    const later = [
+      ...transcript(),
+      interruptedNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796130001000, content: '算了，不用了' }),
+    ];
+    expect(resolveActiveCoworkError(later)).toBeNull();
+  });
+
+  test('重试跑成之后：中断报错被同轮成功回复覆盖，不再渲染成失败卡', () => {
+    // superseded 语义对这一类成立吗？—— 不成立也成立的两面都在这里钉住：
+    // 中断报错是**上一轮**的终局，重试是**新的一轮**（错误条重试 = 重发 user 消息）。
+    // 所以重试后它前面隔着一条新的 user 消息，天然归上一轮，不会被当成本轮的错误。
+    const retried = [
+      ...transcript(),
+      interruptedNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796130001000, content: '结合视频，写个适合发朋友圈的文案' }),
+      message({
+        id: 'a2', type: 'assistant', timestamp: 1796130002000,
+        content: '文案：今天也是被小狗治愈的一天 🐶', metadata: { isFinal: true },
+      }),
+    ];
+    expect(resolveActiveCoworkError(retried)).toBeNull();
+    // 历史卡仍如实留在上一轮（那是当时发生的事实），与 warning 是同一句话。
+    const groups = resolveCoworkErrorGroupDisplaysByRun(
+      retried,
+      { turnStart: retried[0] },
+    );
+    expect(groups.some(group => group.messageIds.includes('interrupted-notice'))).toBe(true);
+    const group = groups.find(entry => entry.messageIds.includes('interrupted-notice'));
+    expect(group?.title).toBe(interruptedCopy);
+  });
+
+  test('这一类不在「系统级 / 仅对话流 / 说不清原因」三个集合里 —— 否则重试按钮出不来', () => {
+    // 进任何一个集合的错误条都不弹。直接用结果说话：能解析出可重试的错误，
+    // 且标题不是兜底那两句。
+    const active = resolveActiveCoworkError([...transcript(), interruptedNotice()]);
+    expect(active?.title).not.toBe(i18nService.t('coworkErrorModelRequestFailed'));
+    expect(active?.title).not.toBe(i18nService.t('coworkErrorUnknown'));
+  });
+
+  // 2026-12-02 诊断包 b4a96931 同机现场「[任务被中断] 上一轮任务执行到一半时应用退出了…」
+  // 只显示成一行灰字。原因是旧版 resetRunningSessions 落的那条**只带 kind、不带 error**。
+  test('旧版中性灰字（只带 kind）不是报错条：修复前的库形态确实没有任何 warning', () => {
+    // 钉住修复前的事实：渲染层没有任何分支认这条灰字，所以它永远不会变成 warning。
+    // 治理点在主进程（灰字不再落库，统一落带 errorKey 的报错），不在渲染层。
+    const legacyGray = message({
+      id: 'legacy-gray', type: 'system', timestamp: 1796130000000,
+      content: i18nService.t('taskInterruptedByAppRestart'),
+      metadata: { kind: 'interrupted_turn' },
+    });
+    expect(resolveActiveCoworkError([...transcript(), legacyGray])).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-03 普通对话轮跑满硬上限被停掉 → 走 warning 的可重试报错
+// 诊断包「docx 简述周五北京天气-超时无模型名」（Win 测试机 1.2.1）：模型读了 docx
+// 技能、读了教程、找到天气技能目录，然后一次模型请求发出后上游不回、两段都没有
+// 超时保护，白挂 58 分钟被 1 小时硬上限掐掉，一个字都没产出。
+// 用户原话三连：「报错不是应该走 warning 组件么」「报错信息过长是啥玩野」「人家用户
+// 以为内容超长实际上一个也没输出」。
+// ---------------------------------------------------------------------------
+describe('对话轮跑满硬上限被停掉 → 走 warning 的可重试报错', () => {
+  // 主进程落库时已把 {{minutes}} 替换成实际时长（取自 agentTimeoutSeconds，默认 3600s）。
+  const timeoutCopy = '这一轮没有跑完，也没有产出任何结果：任务运行超过 60 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。';
+  /** 诊断包里的真实形状：用户提问 → 模型思考 → 读技能/读教程/查目录（4 次工具调用全部成功）。 */
+  const transcript = (): CoworkMessage[] => [
+    message({
+      id: 'a5370d80', type: 'user', timestamp: 1796210691845,
+      content: '帮我生成一个 docx 文件，简述周五北京天气',
+    }),
+    message({
+      id: 'c73941f9', type: 'assistant', timestamp: 1796211201249,
+      content: '用户要求生成一个 docx 文件，简述周五北京天气。让我先读取 docx 技能，同时查询天气。',
+      metadata: { isThinking: true, isStreaming: false, isFinal: true },
+    }),
+    message({
+      id: 'call_cc2844ef', type: 'tool_use', timestamp: 1796211201314,
+      content: 'Using tool: read',
+      metadata: { toolName: 'read', toolInput: { path: 'C:\Users\TWT\AppData\Roaming\NextWorkTest\SKILLs\docx\SKILL.md' }, toolUseId: 'call_cc2844ef' },
+    }),
+    message({
+      id: 'call_c63a7aca', type: 'tool_use', timestamp: 1796212738128,
+      content: 'Using tool: exec',
+      metadata: { toolName: 'exec', toolInput: { command: 'Get-ChildItem' }, toolUseId: 'call_c63a7aca' },
+    }),
+    message({
+      id: 'exec-result', type: 'tool_result', timestamp: 1796212739158,
+      content: 'weather C:\Users\TWT\AppData\Roaming\NextWorkTest\SKILLs\weather',
+    }),
+  ];
+  const timeoutNotice = (): CoworkMessage => message({
+    id: 'timeout-notice',
+    type: 'system',
+    // 诊断包里这一条的时间戳：距最后一次工具结果 3471 秒。
+    timestamp: 1796214330568,
+    content: timeoutCopy,
+    metadata: {
+      kind: 'interrupted_turn',
+      isError: true,
+      error: timeoutCopy,
+      errorKey: CoworkErrorI18nKey.TurnTimedOut,
+    },
+  });
+
+  test('修复前（诊断包里的库形态）：确实弹不出 warning —— 这就是用户看到的问题', () => {
+    // 旧写法把它落成一条 type: 'assistant' + metadata.isTimeout 的普通回复，
+    // 渲染层没有任何分支认 isTimeout → resolveActiveCoworkError 为 null，
+    // 它成了正文里一段文字，外面套着「已完成 · 1h 0m」。钉住这个事实。
+    const legacy = message({
+      id: 'legacy-timeout', type: 'assistant', timestamp: 1796214330568,
+      content: '[任务超时] 任务因超过最大允许时长而被自动停止。你可以继续对话以从中断处继续。',
+      metadata: { isTimeout: true },
+    });
+    expect(resolveActiveCoworkError([...transcript(), legacy])).toBeNull();
+  });
+
+  test('修复后：输入框上方弹 warning，带重试', () => {
+    const active = resolveActiveCoworkError([...transcript(), timeoutNotice()]);
+    expect(active).not.toBeNull();
+    expect(active?.title).toBe(timeoutCopy);
+    // 普通对话轮：重试 = 重发原来那条用户消息，不是重跑定时任务。
+    expect(active?.retryPrompt).toContain('帮我生成一个 docx 文件，简述周五北京天气');
+    expect(active?.cronJobId).toBeNull();
+    // 消息流里那条不再重复渲染成第二张卡（上抬 warning 后两处收敛成一处）。
+    expect(active?.suppressedMessageIds).toEqual(['timeout-notice']);
+  });
+
+  test('文案先说「没有产出」，不说「超过最大允许时长」', () => {
+    // 用户原话「人家用户以为内容超长实际上一个也没输出」：旧文案让人以为输出太长被截断。
+    const copy = i18nService.t(CoworkErrorI18nKey.TurnTimedOut);
+    expect(copy).not.toBe(CoworkErrorI18nKey.TurnTimedOut);
+    expect(copy).toContain('没有产出任何结果');
+    expect(copy).not.toContain('最大允许时长');
+    expect(copy).not.toContain('[任务超时]');
+    // 两条出路都要给：继续对话（可能已做了一部分）与重试。
+    expect(copy).toContain('继续对话');
+    expect(copy).toContain('重试');
+  });
+
+  test('新 key 不在任何一个「不弹 warning」的集合里', () => {
+    // 进任何一个集合 warning 都不弹（判据见 hasNamedCause 首行与 resolveActiveCoworkError）。
+    // 这条是防回归：以后有人把它归进「系统级」就等于白修。
+    const stored = timeoutNotice();
+    const classified = classifyErrorKey((stored.metadata?.error as string) ?? '');
+    expect(classified === null || classified === CoworkErrorI18nKey.TurnTimedOut).toBe(true);
+    // 直接验证结果：带这个 errorKey 的报错就是当前执行报错。
+    expect(resolveActiveCoworkError([...transcript(), stored])).not.toBeNull();
+  });
+
+  test('用户继续对话后：超时报错属于历史，不再拦在输入框上方', () => {
+    const later = [
+      ...transcript(),
+      timeoutNotice(),
+      message({ id: 'u2', type: 'user', timestamp: 1796214400000, content: '继续' }),
+    ];
+    expect(resolveActiveCoworkError(later)).toBeNull();
   });
 });

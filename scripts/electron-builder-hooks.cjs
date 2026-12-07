@@ -359,6 +359,7 @@ function ensureBundledLocalExtensions(runtimeRoot, buildHint) {
     'ask-user-question',
     'lobster-media-generation',
     'nextwork-widget-renderer',
+    'nextwork-dingtalk-guard',
   ];
   const missingCompiledExtensions = requiredLocalExtensions.filter(
     (extensionId) => !hasCompiledLocalExtension(runtimeRoot, extensionId),

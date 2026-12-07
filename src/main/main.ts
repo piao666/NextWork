@@ -554,8 +554,9 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
-import { clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
+import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionIn, clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, readMediaTaskRequestedDurationSeconds as readMediaTaskRequestedDurationSecondsIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, rememberMediaTaskRequestedDurationSeconds as rememberMediaTaskRequestedDurationSecondsIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
+import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
@@ -587,6 +588,10 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import {
+  OpenClawConfigSyncDeferral,
+  shouldDeferConfigSyncForGatewayStartup,
+} from './libs/openclawConfigSyncDeferral';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -2966,6 +2971,9 @@ const bindOpenClawStatusForwarder = (): void => {
       console.log(`[CoworkStartTiming] engine running at app-uptime +${uptimeMs}ms (phase=${status.phase})`);
     }
     forwardOpenClawStatus(status);
+    // 引擎离开 starting 了（running，或启动失败退回 ready/error）⇒ 把启动窗口里
+    // 欠下的配置同步补上。内部自己判断是否还在启动中，无欠账时是空操作。
+    openClawConfigSyncDeferral.notifyEngineStateChanged();
   });
   openClawStatusForwarderBound = true;
   forwardOpenClawStatus(manager.getStatus());
@@ -3853,6 +3861,15 @@ type SyncOpenClawConfigResult = {
   changed: boolean;
   status?: OpenClawEngineStatus;
   error?: string;
+  /**
+   * 这次调用**没有写盘**：引擎正在启动，同步被延后，等引擎离开 starting 后重放
+   * （2026-12-01，见 `openClawConfigSyncDeferral.ts`）。
+   *
+   * `success` 仍为 true（没出错），但**盘上配置此刻还不是最新的**。调用方如果在
+   * success 之后要推进「已同步」之类的本地锚点（指纹、lastSynced…），必须先看这个
+   * 字段——锚点提前推进会让那次变更在重放前被当成「已同步」而永久跳过。
+   */
+  deferred?: boolean;
 };
 
 type GatewayConfigApplyState = {
@@ -3861,6 +3878,34 @@ type GatewayConfigApplyState = {
   restartRequired: boolean;
   promise: Promise<void>;
 };
+
+/**
+ * 引擎启动窗口内的配置同步欠账（2026-12-01）。为什么需要它、判据为什么是
+ * 「离开 starting」，见 `openclawConfigSyncDeferral.ts` 文件头——那里有现场的
+ * 完整时间线（引擎两次启动到一半被主进程的写盘作废）。
+ *
+ * ⚠️ 重放走**外层** `syncOpenClawConfig`，不走 `_syncOpenClawConfigImpl`：欠账要重新
+ * 过一遍串行队列与屏障，与任何一次正常调用同等对待。
+ *
+ * ⚠️ `onError` **只记日志，不改引擎状态**。别在这里调 `setExternalError`：它会把 phase
+ * 直接置成 error，而重放时引擎多半已经 running —— 一条重放失败（比如 config.set
+ * 超时）就会让一个健康的引擎在界面上报故障。真正写盘失败的错误状态由
+ * `_syncOpenClawConfigImpl` 自己负责（它拿到的是同步当时的真实上下文）。
+ * 失败怎么到这里来的：`syncOpenClawConfig` 自己不抛（返回 success:false），
+ * 所以下面的 `sync` 把 success:false 显式转成异常，让失败至少留一条带 reason 的日志。
+ */
+const openClawConfigSyncDeferral = new OpenClawConfigSyncDeferral<SyncOpenClawConfigOptions>({
+  isBlocked: () => shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase),
+  sync: async (options, reason) => {
+    // syncOpenClawConfig 失败时返回 success:false 而不抛，这里显式转成异常，
+    // 让重放失败至少留一条带 reason 的日志（否则被静默吞掉、事后无从查起）。
+    const result = await syncOpenClawConfig({ ...options, reason });
+    if (!result.success) throw new Error(result.error || 'deferred config sync failed');
+  },
+  onError: (error, reason) => {
+    console.error(`[OpenClawConfigDeferral] deferred config sync failed (reason=${reason}):`, error);
+  },
+});
 
 let openClawConfigApplyQueue: Promise<void> = Promise.resolve();
 let openClawConfigApplyState: GatewayConfigApplyState | null = null;
@@ -4189,7 +4234,75 @@ const retryFallbackConfigDeliveryOverRpc = async (reason: string): Promise<boole
     || delivery.mode === OpenClawConfigDeliveryMode.Applied;
 };
 
-const executeDeferredGatewayRestart = async (reason: string) => {
+/**
+ * 硬上限路径专用的「执行前重判」，只有 maybeExecuteOrDeferHardCap 判「杀」后
+ * 的那次执行会调用（executeDeferredGatewayRestart 的 fromHardCap）。空闲轮询
+ * 路径不走这里：没有在飞轮，无可保护，照旧立即重启。
+ *
+ * 判定与真正 SIGTERM 之间有天然空窗——config-delivery 回退的 RPC 重试实测
+ * 22s。2026-11-30 现场（诊断包 f298f26e / af4572b2）：17:48:27 判「杀」，
+ * 17:48:48 网关恢复，两条轮 17:48:54/55 立刻续上，17:49:12 仍照 27 秒前的
+ * 判决杀掉。执行前再看一眼：此刻全部在飞轮健康就重新调度，而不是执行过期
+ * 的判决。
+ *
+ * 复用硬上限的顺延额度（DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS），续满即不再
+ * 顺延——有界，不会退化成「永远重启不了」。
+ *
+ * 返回 true = 已重新调度，调用方必须中止本次重启。
+ */
+const deferHardCapRestartIfStillHealthy = (reason: string): boolean => {
+  const snapshot = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  if (!snapshot || snapshot.activeTurns === 0) return false;
+  if (deferredHardCapHealthyDeferralRounds >= DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS) {
+    console.warn(
+      `${gwDiagTs()} executeDeferredGatewayRestart: healthy-turn deferral budget exhausted`
+      + ` (${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}), proceeding`
+      + ` (activeTurns=${snapshot.activeTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+    );
+    return false;
+  }
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
+  }
+  const defer = shouldDeferHardCapForHealthyTurns({
+    activeTurns: snapshot.activeTurns,
+    youngActiveTurns: snapshot.youngActiveTurns,
+    progressingActiveTurns: snapshot.progressingActiveTurns,
+    pendingTurnStartups: snapshot.pendingTurnStartups,
+    imActiveSessions: snapshot.im.activeSessions,
+    cronBusy,
+    gatewayTickAgeMs: snapshot.tickAgeMs,
+    gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
+  });
+  if (!defer) return false;
+
+  const nextRound = deferredHardCapHealthyDeferralRounds + 1;
+  console.log(
+    `${gwDiagTs()} executeDeferredGatewayRestart: verdict re-checked — all active turns healthy now,`
+    + ` deferring again (round ${nextRound}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS})`
+    + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+    + `, progressing=${snapshot.progressingActiveTurns}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
+  );
+  // 判决已过期：撤销它，回到完整的延迟重启调度（3s 空闲轮询 + 5 分钟硬上限）
+  // ——轮在顺延窗口内跑完时照常 3s 内重启，而不是干等到点。
+  // 顺序不能反：scheduleDeferredGatewayRestart 会把顺延轮数清零（新调度周期），
+  // 那会让下面的上限失效、退化成无限顺延。所以先调度，再把轮数落回去。
+  scheduleDeferredGatewayRestart(reason);
+  deferredHardCapHealthyDeferralRounds = nextRound;
+  return true;
+};
+
+/**
+ * reason 之后的 `options.fromHardCap` 区分调用来源（见函数注释）：只有硬上限
+ * 路径传 true 才做执行前重判；空闲轮询路径没有在飞轮，无可保护，照旧立即重启。
+ */
+const executeDeferredGatewayRestart = async (
+  reason: string,
+  options: { fromHardCap?: boolean } = {},
+) => {
   clearDeferredRestart();
   deferredRestartReason = null;
 
@@ -4201,6 +4314,9 @@ const executeDeferredGatewayRestart = async (reason: string) => {
     );
     return;
   }
+
+  // 硬上限路径：RPC 重试失败后、真正重启前重判（见函数注释）。
+  if (options.fromHardCap && deferHardCapRestartIfStillHealthy(reason)) return;
 
   console.log(
     `${gwDiagTs()} executeDeferredGatewayRestart: performing deferred restart (reason: ${reason})`,
@@ -4313,6 +4429,8 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       pendingTurnStartups: snapshot.pendingTurnStartups,
       imActiveSessions: snapshot.im.activeSessions,
       cronBusy,
+      gatewayTickAgeMs: snapshot.tickAgeMs,
+      gatewayStruggleAgeMs: snapshot.gatewayStruggleAgeMs,
     })
   ) {
     deferredHardCapHealthyDeferralRounds += 1;
@@ -4320,7 +4438,7 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
       `${gwDiagTs()} scheduleDeferredGatewayRestart: hard cap deferred (${DEFERRED_HARD_CAP_HEALTHY_DEFER_MS}ms`
       + `, round ${deferredHardCapHealthyDeferralRounds}/${DEFERRED_HARD_CAP_HEALTHY_MAX_ROUNDS}) — all active turns healthy`
       + ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}, progressing=${snapshot.progressingActiveTurns}`
-      + `, pendingStartups=${snapshot.pendingTurnStartups}). reason=${reason}`,
+      + `, pendingStartups=${snapshot.pendingTurnStartups}, tickAgeMs=${snapshot.tickAgeMs}). reason=${reason}`,
     );
     // 到点重判而非无条件杀：仍健康 → 续下一轮；轮停摆（hang）→ 下一窗口边界
     // 立刻杀；续满上限 → 杀。可续期让长而健康的轮跑完，防 hang 兜底语义不变。
@@ -4329,17 +4447,24 @@ const maybeExecuteOrDeferHardCap = (reason: string) => {
     }, DEFERRED_HARD_CAP_HEALTHY_DEFER_MS);
     return;
   }
+  // 判「杀」时把证据一并留下：下次误杀能直接对出当时的 tick 年龄 / 各计数，
+  // 不必再靠「没有 deferred 日志」反推（2026-11-30 取证时的缺口）。
+  const forcingEvidence = snapshot
+    ? ` (activeTurns=${snapshot.activeTurns}, young=${snapshot.youngActiveTurns}`
+      + `, progressing=${snapshot.progressingActiveTurns}, pendingStartups=${snapshot.pendingTurnStartups}`
+      + `, im=${snapshot.im.activeSessions}, cronBusy=${cronBusy}, tickAgeMs=${snapshot.tickAgeMs})`
+    : ' (no workload snapshot)';
   if (deferredHardCapHealthyDeferralRounds > 0) {
     console.warn(
       `${gwDiagTs()} scheduleDeferredGatewayRestart: healthy-turn deferral exhausted after`
-      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})`,
+      + ` ${deferredHardCapHealthyDeferralRounds} round(s), forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   } else {
     console.warn(
-      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})`,
+      `${gwDiagTs()} scheduleDeferredGatewayRestart: max wait exceeded, forcing restart (reason: ${reason})${forcingEvidence}`,
     );
   }
-  void executeDeferredGatewayRestart(reason);
+  void executeDeferredGatewayRestart(reason, { fromHardCap: true });
 };
 
 // F4(重启死循环修复)：restart 后等待 last-good 落盘的时间窗。OpenClaw 网关完整启动
@@ -4812,6 +4937,21 @@ const ensureMcpBridgeStarted = async (reason: string): Promise<void> => {
 const syncOpenClawConfig = async (
   options: SyncOpenClawConfigOptions = { reason: 'unknown' },
 ): Promise<SyncOpenClawConfigResult> => {
+  // 引擎正在启动时不写 openclaw.json（2026-12-01）：引擎启动途中发现配置变了会
+  // 直接退出重试，把这次启动作废。欠下的同步等引擎离开 starting 后重放。
+  // ⚠️ 必须排在下面 `++openClawConfigApplyGeneration` / `trackConfigSync` **之前**：
+  // 延后的调用不能占用串行队列与屏障，否则「有同步在飞」的状态会一直挂着，
+  // 所有会话发消息都要白等屏障超时（2026-10-09 那次「整个产品变只读」的形态）。
+  // 返回 success:true 对只判断「有没有出错」的调用方是安全的——真正依赖盘上内容的
+  // 逻辑都在 _syncOpenClawConfigImpl 内部，这里根本没进去。但盘上确实还没更新，
+  // 所以带 `deferred:true`：会推进本地锚点的调用方（IM 指纹）据此不推进。
+  if (shouldDeferConfigSyncForGatewayStartup(getOpenClawEngineManager().getStatus().phase)) {
+    console.log(
+      `${gwDiagTs()} ──── syncOpenClawConfig DEFERRED reason=${options.reason} (gateway starting; will replay once it leaves the starting phase)`,
+    );
+    openClawConfigSyncDeferral.defer(options.reason, options);
+    return { success: true, changed: false, deferred: true };
+  }
   const generation = ++openClawConfigApplyGeneration;
   const startAfterPrevious = openClawConfigApplyQueue.catch(() => {});
   const restartRequired =
@@ -7240,6 +7380,78 @@ const withMediaTaskRequestedFileName = <T extends object>(
 
 const clearMediaTaskFileNamesForSession = (sessionId: string): void => {
   clearMediaTaskFileNamesForSessionIn(mediaTaskRequestedFileNames, sessionId);
+  clearMediaTaskDurationsForSessionIn(mediaTaskRequestedDurations, sessionId);
+};
+
+// 视频任务「用户要求的时长（秒）」，同样按 `sessionId:taskId` 记，生命周期与文件名表一致。
+// 2026-12-03 现场 902972c1：工具结果里没有时长，模型照着用户要求回答「时长4秒」，
+// 而视频实际约 5 秒。终态轮询落盘时把要求的时长和视频真实时长一起交给模型。
+const mediaTaskRequestedDurations = new Map<string, number>();
+
+const rememberMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+  durationSeconds: number | undefined,
+): void => {
+  rememberMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId, durationSeconds);
+};
+
+const readMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): number | undefined => readMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId);
+
+/**
+ * 读取已落盘视频的真实时长，生成给模型看的时长说明行。任何一步失败都返回空数组：
+ * 这只是附加信息，不能因为读不到时长让一次成功的生成变成失败。
+ */
+const readPersistedVideoDurationSeconds = async (filePath: unknown): Promise<number | undefined> => {
+  if (typeof filePath !== 'string' || !filePath) return undefined;
+  try {
+    const { readFile, open } = await import('node:fs/promises');
+    // mvhd 在 moov 的开头，而 moov 可能在文件头也可能在文件尾。先读文件头，
+    // 读不到再读文件尾；绝大部分 mp4 这两处之一就能覆盖，不必把整个文件读进内存。
+    const readRegion = async (handle: Awaited<ReturnType<typeof open>>, start: number, end: number) => {
+      const length = Math.max(0, Math.min(end, start + 4 * 1024 * 1024) - start);
+      if (length <= 0) return Buffer.alloc(0);
+      const chunk = Buffer.alloc(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(chunk, filled, length - filled, start + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return chunk.subarray(0, filled);
+    };
+    const handle = await open(filePath, 'r');
+    try {
+      const stats = await handle.stat();
+      const fileSize = stats.size;
+      const head = await readRegion(handle, 0, fileSize);
+      const headDuration = readMp4DurationSeconds(head);
+      if (headDuration !== undefined) return headDuration;
+      const tail = await readRegion(handle, Math.max(0, fileSize - 4 * 1024 * 1024), fileSize);
+      return readMp4DurationSeconds(tail);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    console.warn('[MediaGeneration] failed to read the generated video duration:', serializeForLog({
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    return undefined;
+  }
+};
+
+const buildVideoDurationLinesForAssets = async (
+  savedAssets: Array<{ filePath?: unknown }>,
+  requestedSeconds: number | undefined,
+): Promise<string[]> => {
+  const firstVideo = savedAssets[0];
+  if (!firstVideo) return [];
+  const actualSeconds = await readPersistedVideoDurationSeconds(firstVideo.filePath);
+  return buildVideoDurationReportLines({ actualSeconds, requestedSeconds });
 };
 
 const clearMediaStatusPollCountsForSession = (sessionId: string): void => {
@@ -9000,6 +9212,7 @@ if (!gotTheLock) {
           // 时 detailsAssets 会退回到这一份原始 assets，**必须**先抹掉再往外发。
           let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
+          let durationLines: string[] = [];
           if (status === 'succeeded' && sessionId) {
             const persistResult = await persistGeneratedVideos(
               sessionId,
@@ -9009,6 +9222,10 @@ if (!gotTheLock) {
               detailsAssets = persistResult.saved;
               resultLines = persistResult.saved.map(asset =>
                 `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
+              );
+              durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(sessionId, taskId),
               );
             }
           }
@@ -9038,6 +9255,7 @@ if (!gotTheLock) {
                 `Status: ${status}`,
                 ...(Number.isFinite(progress) ? [`Progress: ${progress}%`] : []),
                 ...(resultLines.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+                ...durationLines,
               ].join('\n'),
             }],
             details,
@@ -9078,6 +9296,7 @@ if (!gotTheLock) {
 
         let resultLines: string[];
         let detailsAssets: unknown[] = assets;
+        let durationLines: string[] = [];
         if (status === 'succeeded' && statusMediaType === 'image' && sessionId) {
           const persistResult = await persistGeneratedImages(
             sessionId,
@@ -9103,6 +9322,10 @@ if (!gotTheLock) {
             resultLines = persistResult.saved.map(asset =>
               `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
             );
+            durationLines = await buildVideoDurationLinesForAssets(
+              persistResult.saved,
+              readMediaTaskRequestedDurationSeconds(sessionId, taskId),
+            );
           } else {
             resultLines = resultUrls.map(url => `  - ${url}`);
           }
@@ -9120,6 +9343,7 @@ if (!gotTheLock) {
           `Status: ${status}`,
           ...(task.progress ? [`Progress: ${task.progress}%`] : []),
           ...(resultUrls.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+          ...durationLines,
           ...(task.errorMessage ? [`Error: ${task.errorMessage}`] : []),
         ];
         const details = {
@@ -9244,7 +9468,14 @@ if (!gotTheLock) {
         if (args.imageSize) params.imageSize = args.imageSize;
       }
       if (args.count) params.count = args.count;
-      if (args.durationSeconds != null) params.durationSeconds = args.durationSeconds;
+      // 2026-12-03 现场 902972c1：模型把时长写成了 `duration: 4`（schema 里只有
+      // `durationSeconds`），这一行此前只读规范名，4 秒被静默丢掉，上游用了默认的
+      // 约 5 秒。这里把常见错名一并认出来，统一成规范名。
+      // 只认 1-60 的整数；`-1`（交给上游定）和非法值不写，保持「没传」的行为。
+      const requestedVideoDurationSeconds = readRequestedVideoDurationSeconds(args);
+      if (requestedVideoDurationSeconds !== undefined) {
+        params.durationSeconds = requestedVideoDurationSeconds;
+      }
       if (args.audio != null) params.audio = args.audio;
       if (args.watermark != null) params.watermark = args.watermark;
       if (args.seed != null) params.seed = args.seed;
@@ -9550,6 +9781,8 @@ if (!gotTheLock) {
         // 文件名登记独立于下面的 tracker 登记：tracker 只在未终态时才建，
         // 而任务同步就 succeeded 时同步返回里就会落盘，同样要拿到模型请求的名字。
         rememberMediaTaskFileName(sessionId, taskId, args.filename);
+        // 时长同理：终态轮询落盘时要拿它和视频真实时长对比，见 mediaTaskRequestedDurations。
+        rememberMediaTaskRequestedDurationSeconds(sessionId, taskId, requestedVideoDurationSeconds);
 
         if (sessionId && !TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
           registerMediaTaskForPolling({
@@ -9720,7 +9953,9 @@ if (!gotTheLock) {
         if (args.count) billing.frozenImages = args.count;
         else if (args.n) billing.frozenImages = args.n;
       } else {
-        if (args.durationSeconds) billing.frozenVideoSeconds = args.durationSeconds;
+        if (requestedVideoDurationSeconds !== undefined) {
+          billing.frozenVideoSeconds = requestedVideoDurationSeconds;
+        }
       }
 
       const lines = [
@@ -9758,6 +9993,8 @@ if (!gotTheLock) {
             `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
           );
           lines.push(`Results:\n${fileLines.join('\n')}`);
+          // 同步就成功的任务：要求的时长此刻就在手上，直接用它，不必查登记表。
+          lines.push(...await buildVideoDurationLinesForAssets(persistResult.saved, requestedVideoDurationSeconds));
         } else if (assets.length > 0) {
           const resultLines = resultUrls.map(url => `  - ${url}`);
           lines.push(`Results:\n${resultLines.join('\n')}`);
@@ -9772,10 +10009,12 @@ if (!gotTheLock) {
       // tracker 会被 `markMediaTaskHandledByStatusPolling` 提前删掉，不能挂在它上面。
       if (sessionId && typeof task.taskId !== 'undefined' && task.taskId !== null) {
         rememberMediaTaskFileName(sessionId, String(task.taskId), args.filename);
+        rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.taskId), requestedVideoDurationSeconds);
         // 工具结果给模型看的是 `upstreamTaskId || taskId`，模型会拿它回调 status。
         // 两者不同（HappyHorse 换模型场景）时只记 taskId 的话 status 查表会 miss。
         if (task.upstreamTaskId) {
           rememberMediaTaskFileName(sessionId, String(task.upstreamTaskId), args.filename);
+          rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.upstreamTaskId), requestedVideoDurationSeconds);
         }
       }
       if (status !== 'succeeded' && status !== 'failed' && status !== 'cancelled') {
@@ -9924,9 +10163,17 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
-                `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:\n${fileLines.join('\n')}`,
+                [
+                  `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:`,
+                  fileLines.join('\n'),
+                  ...durationLines,
+                ].join('\n'),
                 {
                   toolResultDetails: {
                     status: 'succeeded',
@@ -10038,6 +10285,10 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
                 [
@@ -10045,6 +10296,7 @@ if (!gotTheLock) {
                   `Model: ${displayModel}`,
                   ...(modelSelectionReason ? [`Selection reason: ${modelSelectionReason}`] : []),
                   fileLines.join('\n'),
+                  ...durationLines,
                 ].join('\n'),
                 {
                   toolResultDetails: {
@@ -11557,8 +11809,12 @@ if (!gotTheLock) {
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
+    const startedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
+      console.info(
+        `[HtmlShare] update from artifact file: share ${options.shareId}, ${options.sourceType}, file ${options.fileName || 'inline'}`,
+      );
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
       const packaged = await packageArtifactFile({
         sourceType: options.sourceType,
@@ -11568,6 +11824,11 @@ if (!gotTheLock) {
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      console.info(
+        `[HtmlShare] update packaged in ${Date.now() - startedAt}ms: entry ${packaged.entryFile}, `
+          + `${packaged.totalBytes} bytes, ${packaged.totalFiles} file(s), sourceSha256 ${packaged.sourceSha256}`
+          + `${packaged.warnings.length ? `, warnings: ${packaged.warnings.join('; ')}` : ''}`,
+      );
       const publicationSourceType = getArtifactFilePublicationSourceType(
         options.sourceType,
         packaged,
@@ -17022,6 +17283,17 @@ if (sessionAgentId !== 'main') {
       if (!syncResult.success) {
         throw new Error(syncResult.error || 'OpenClaw config sync failed.');
       }
+      // 引擎启动中 ⇒ 配置还没写盘（2026-12-01）。此时**不能**推进下面两个锚点：
+      // `lastSynced…Fingerprint` 是下一次变更比对的基准，一旦提前推进，这次未落盘的
+      // 变更就从 diff 里消失、被永久当成「已同步」；`imConfigRestartOnNextSettingsSave`
+      // 同理，留着让下次保存补上那次重启。保存本身是成功的（只是晚几秒生效），
+      // 所以照常返回 success。欠下的同步由 `openClawConfigSyncDeferral` 在引擎
+      // 离开 starting 后重放；重放走 syncOpenClawConfig 直路、不回到这里，锚点保持
+      // 不推进——代价只是下次 IM 变更的 diff 多带上这一段，幂等无害。
+      if (syncResult.deferred) {
+        console.log('[IM] config sync deferred while the gateway is starting; fingerprint not advanced yet');
+        return { success: true };
+      }
       lastSyncedImOpenClawConfigFingerprint = getCurrentImOpenClawConfigFingerprint();
       imConfigRestartOnNextSettingsSave = false;
       // After config sync, ensure the runtime adapter's WebSocket client
@@ -21003,6 +21275,28 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: resetRunningSessions done, count:', resetCount);
     if (resetCount > 0) {
       console.log(`[Main] Reset ${resetCount} stuck cowork session(s) from running -> idle`);
+    }
+
+    // [2026-12-01 诊断包 4eab20b0「任务没产出就完成了？」] 给被应用退出打断、
+    // 没出结果的对话轮补一条**可重试**的报错。上面那个 resetRunningSessions 只处理
+    // 状态仍是 running 的会话 —— 正常退出时 stopSession 已把状态改成 idle，那种轮
+    // 一条标记都没有，界面于是把「不再运行」显示成「已完成 · 4m 27s」。
+    // 这里按尾部形状找（user → thinking / tool_use，后面没有正文），与状态无关。
+    // 必须排在 resetRunningSessions 之后：它会把命中的会话标成 error，先跑会被
+    // 后面的复位覆盖。独立 try —— 补标失败绝不能穿出 initApp（createWindow 永不执行）。
+    try {
+      const interruptedSessionIds = getCoworkStore().markInterruptedTurns();
+      if (interruptedSessionIds.length > 0) {
+        console.log(
+          '[InterruptedTurn] marked turns cut off by an app quit/restart as interrupted '
+          + `(retryable): count=${interruptedSessionIds.length}`,
+        );
+        for (const interruptedSessionId of interruptedSessionIds) {
+          console.log(`[InterruptedTurn] session=${interruptedSessionId}`);
+        }
+      }
+    } catch (error) {
+      console.error('[InterruptedTurn] failed to mark interrupted turns (startup continues):', error);
     }
 
     // [2026-11-11 二次提速] 启动预读的第二趟：上一进程硬杀留下的

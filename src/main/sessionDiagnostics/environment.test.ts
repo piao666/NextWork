@@ -17,7 +17,7 @@ vi.mock('electron', () => ({
 vi.mock('../libs/endpoints', () => ({
   isTestModeEnabled: () => true,
   isEnterpriseAuthTestMode: () => true,
-  getAppBackendBaseUrl: () => 'https://nextclaw-server-test.maas.com.cn',
+  getAppBackendBaseUrl: () => 'https://konikoni-server-test.zoellent.com',
   // 探针自己炸掉时，这一项要变成可读的失败标记，不能让整个导出失败。
   getServerApiBaseUrl: () => {
     throw new Error('store not ready');
@@ -77,7 +77,7 @@ describe('collectEnvironmentEvidence', () => {
     // vitest's node environment it is undefined and JSON.stringify drops the key.
     expect(parsed.runtime.node).toBeTypeOf('string');
     expect(parsed.endpoints.isTestMode).toBe(true);
-    expect(parsed.endpoints.appBackendBaseUrl).toBe('https://nextclaw-server-test.maas.com.cn');
+    expect(parsed.endpoints.appBackendBaseUrl).toBe('https://konikoni-server-test.zoellent.com');
   });
 
   test('a throwing endpoint probe is recorded, not propagated', () => {

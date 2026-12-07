@@ -188,6 +188,18 @@ export interface ActiveCoworkError {
    * 普通对话失败两个都没有，恒为 null（按钮照旧「重试」）。
    */
   cronJobId: string | null;
+  /**
+   * 这一轮失败是因为**定时任务归属的数字员工已被删除**（归类 CronAgentDeleted，
+   * 2026-12-03 用户拍板）。
+   *
+   * 与 contentFiltered 不同，这个字段**会**决定按钮：任务已由主进程自动停掉
+   * （CronJobService.disableJobForDeletedAgent），而定时任务轮的「重试」走
+   * runManually(resumeIfPaused: true) —— 点下去等于把刚停掉的任务重新打开，
+   * 再以同一句话失败一次。所以这一条不给重试入口，用户该做的是去编辑任务、
+   * 改选执行员工（文案里已经写明）。数字员工有专门的人设、技能和操作指引，
+   * 也不改成「用普通对话继续」—— 那会得到不一样的结果。
+   */
+  cronAgentDeleted: boolean;
 }
 
 const DETAIL_LINE_MAX_CHARS = 240;
@@ -229,6 +241,15 @@ const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
 const isCronDisabledNotice = (message: CoworkMessage): boolean => (
   message.type === 'system'
   && message.metadata?.errorKey === CoworkErrorI18nKey.CronRunDisabledByOperator
+);
+
+/**
+ * 定时任务归属的数字员工已被删除（CronAgentDeleted，2026-12-03 用户拍板）：任务
+ * 已被主进程自动停掉，错误条据此不给「重试」入口（见 ActiveCoworkError.cronAgentDeleted）。
+ * 只认落库的 errorKey —— 这是主进程我们自己写下的标记，引擎原文里的 agentId 不外露。
+ */
+const isCronAgentDeletedMessage = (message: CoworkMessage): boolean => (
+  message.metadata?.errorKey === CoworkErrorI18nKey.CronAgentDeleted
 );
 
 /**
@@ -432,14 +453,42 @@ export const isConversationOnlyError = (message: CoworkMessage): boolean => (
 const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
   /** 引擎未就绪（会话建立时网关还没起来）。 */
   CoworkErrorI18nKey.EngineNotReady,
-  /** 引擎连接中断 —— 本机 gateway 断了，不是模型请求本身失败。 */
-  CoworkErrorI18nKey.GatewayDisconnected,
+  /**
+   * ⚠️ **不在这个集合里**：GatewayDisconnected「引擎连接中断 —— 已建立的连接
+   * 断了，这一轮被打死」。2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支
+   * 3b418c3a）：引擎事件循环被占满 → 主进程杀网关重启 → 容忍窗口兜底把在飞轮
+   * 全部 reject，落 `OpenClaw gateway client disconnected (tolerant window
+   * expired)`。它留在系统级集合里制造了 RuntimeReloaded / CronRunInterruptedByRestart
+   * 移出前**同款的连环问题**：① warning 不弹（用户原话「报错没有走warning组件」）；
+   * ② activeError 为空 → suppressFailureActivity 为假 → turn 底部「任务执行失败」行
+   * 照渲染，与消息流红卡「AI 引擎连接中断，请重试…」并排两条，且两处说法对不上
+   * （一处让重试、一处说任务失败；用户原话「两个报错冲突了」）。
+   *
+   * 为什么它属于「当前执行的终局判词」而不是「引擎没起来」的系统事件：这条报错
+   * **只在轮次已被 reject 之后才落库** —— 非容忍路径 `settleActiveTurnsForGatewayStop`
+   * 与容忍兜底 `fallbackFromTolerantDisconnect` 都是先结算轮次再 emit error；容忍
+   * 窗口内重连成功的 `recoverFromTolerantDisconnect` 不杀轮次、**不落报错**。所以
+   * 不存在「轮次还活着却挂 warning」的形态，最新时上抬 warning 是准确的。
+   *
+   * 注意分工（别顺手挪别的 key）：
+   *   - EngineNotReady / GatewayDraining 等仍留在集合里 —— 那些是「引擎没起来 /
+   *     正在重启」的基础设施事件；
+   *   - GatewayConnectTimeout 刻意不进集合（2026-11-17 拍板「失败显示 warning
+   *     组件」，见 coworkErrorClassify.ts 枚举上的说明）。
+   */
   /** 引擎正在重启（draining）。 */
   CoworkErrorI18nKey.GatewayDraining,
   /** 引擎内存不足并已自动重启 —— 基础设施事件。 */
   CoworkErrorI18nKey.GatewayHeapOutOfMemory,
-  /** 引擎服务正在重启。 */
-  CoworkErrorI18nKey.ServiceRestart,
+  /**
+   * ⚠️ **不在这个集合里**：ServiceRestart「AI 引擎正在重启，请稍后重试」。2026-12-02
+   * 测试反馈（诊断包 619819c9「结合视频写朋友圈文案」）：主进程因配置下发失败硬重启
+   * 网关，在飞的轮被 `settleActiveTurnsForGatewayStop` 逐条 reject，落的就是这条。
+   * 用户原话「引擎启动报错，为啥没显示 warning 组件」。它此前被当成「引擎正在重启」
+   * 的基础设施事件留在集合里，但它和 RuntimeReloaded / CronRunInterruptedByRestart /
+   * GatewayDisconnected 是同一回事：**这一轮已经被判死了**，引擎起来后不会替用户续跑。
+   * 移出后与那三条同口径：最新 → 上抬 warning，历史 → 消息流卡片。
+   */
   /** 会话启动失败（引擎侧 session start 报错）。 */
   CoworkErrorI18nKey.SessionStartFailed,
   /** 会话续发失败（引擎侧 continue 报错，基础设施层）。 */
@@ -469,6 +518,14 @@ const SYSTEM_LEVEL_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
    * 重试 —— main 日志原话「the run stays error until the user re-runs it or the
    * next schedule cycle fires」，连「稍后会自动重试」那句文案在这条路上都不成立），
    * 语义上属于终局型执行失败，不是引擎侧可自愈的瞬态。
+   *
+   * [2026-12-02 补齐] 上面这两处「不成立」当天在主进程侧落地（诊断包 71b61898
+   *「学习总结」，用户原话「因为我们有重试按钮，报错了用户自己重试就行了」）：
+   * ① cron 出口不再把 RuntimeReloaded 挂起 5 分钟（isSelfHealingCronRunError 只剩
+   *   AuthMissing）—— 此前它挂起、不落报错条，warning 全靠引擎迟到的 chat.error
+   *   从另一条出口补落，纯属碰巧；现在立刻落条 = warning 立刻有数据源；
+   * ② 文案「稍后会自动重试，无需操作」改为「请点击重试」。
+   * 本文件的判定一行没动：报错条带上 errorKey 落库，这里就上抬 warning。
    */
 
   /**
@@ -1890,6 +1947,7 @@ export const resolveActiveCoworkError = (
         browserAnnotations: retrySource?.metadata?.browserAnnotations,
       },
       cronJobId: resolveCronJobId(errorGroup, retrySource),
+      cronAgentDeleted: errorGroup.some(isCronAgentDeletedMessage),
     };
   }
 

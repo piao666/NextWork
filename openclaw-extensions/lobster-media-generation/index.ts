@@ -99,6 +99,12 @@ const sanitizeArgsForLog = (args: Record<string, unknown>): Record<string, unkno
     temperature: args.temperature,
     imageSize: args.imageSize,
     durationSeconds: args.durationSeconds,
+    // 2026-12-03 现场 902972c1：模型把时长写成 `duration: 4`（schema 里只有
+    // `durationSeconds`）。日志只打规范名，排查时看不出模型到底传没传时长。
+    // 这里把常见错名一并打出来；值的归一在主进程的 readRequestedVideoDurationSeconds。
+    ...(args.durationSeconds === undefined ? {
+      durationAlias: args.duration ?? args.duration_seconds,
+    } : {}),
   };
 };
 
@@ -209,10 +215,10 @@ const ImageGenerateSchema = Type.Object({
   model: Type.Optional(Type.String({ description: 'Model ID for generation. Use action=list to see available models.' })),
   image: Type.Optional(Type.String({ description: 'Single reference image absolute file path, URL, or data URL for image-to-image generation. If a media reference mapping is provided, use the mapped path; do not pass @ media tokens.' })),
   images: Type.Optional(Type.Array(Type.String(), { description: 'Multiple reference image absolute file paths, URLs, or data URLs for multi-image generation. If a media reference mapping is provided, use mapped paths; do not pass @ media tokens.' })),
-  size: Type.Optional(Type.String({ description: 'Output size, e.g. "1024x1024".' })),
+  size: Type.Optional(Type.String({ description: 'Output size as width and height. Preferred for Qwen image models (ids starting with "qwen-image"), which require a "*" separator, e.g. "2560*1440"; other models may accept "1024x1024". If "imageSize" or "aspectRatio"+"resolution" is rejected with a width*height error, use this parameter instead.' })),
   aspectRatio: Type.Optional(Type.String({ description: 'Aspect ratio, e.g. "1:1", "16:9", "9:16".' })),
   resolution: Type.Optional(Type.String({ description: 'Resolution: "1K", "2K", "4K".' })),
-  imageSize: Type.Optional(Type.String({ description: 'Image size for models that use imageConfig, e.g. "512px", "1K", "2K", "4K".' })),
+  imageSize: Type.Optional(Type.String({ description: 'Image size for models that use imageConfig, e.g. "512px", "1K", "2K", "4K". Not supported by Qwen image models; use "size" instead.' })),
   n: Type.Optional(Type.Number({ description: 'Number of images to generate. Default: 1. Alias of count for models that use n.', minimum: 1, maximum: 10 })),
   count: Type.Optional(Type.Number({ description: 'Number of images to generate. Default: 1.', minimum: 1, maximum: 10 })),
   quality: Type.Optional(Type.String({ description: 'Output quality, e.g. "low", "medium", "high", "auto".' })),
@@ -251,7 +257,7 @@ const VideoGenerateSchema = Type.Object({
   videoRoles: Type.Optional(Type.Array(Type.String(), { description: 'Role for each video: "reference_video".' })),
   aspectRatio: Type.Optional(Type.String({ description: 'Aspect ratio: "16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive". Valid values depend on model; use action="list" to check.' })),
   resolution: Type.Optional(Type.String({ description: 'Resolution: "480p", "720p", "768P", "1080p". Valid values depend on model.' })),
-  durationSeconds: Type.Optional(Type.Number({ description: 'Video duration in seconds. Valid range depends on model (e.g. Seedance 2.0: 4-15, MiniMax Hailuo: 6 or 10). Use -1 for auto. Use action="list" to check.', minimum: -1, maximum: 60 })),
+  durationSeconds: Type.Optional(Type.Number({ description: 'Video duration in seconds, passed with this exact argument name (not "duration"). Valid range depends on model (e.g. Seedance 2.0: 4-15, MiniMax Hailuo: 6 or 10). Use -1 for auto. Use action="list" to check.', minimum: -1, maximum: 60 })),
   audio: Type.Optional(Type.Boolean({ description: 'Whether to generate synchronized audio (speech, sound effects, background music). Default: true.' })),
   watermark: Type.Optional(Type.Boolean({ description: 'Whether to include watermark. Default: false.' })),
   seed: Type.Optional(Type.Number({ description: 'Random seed for reproducibility (-1 for random). Same seed + same params produces similar results.' })),

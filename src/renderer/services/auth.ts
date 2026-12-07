@@ -37,7 +37,7 @@ import {
   clearServerModels,
   setServerModels,
 } from '../store/slices/modelSlice';
-import { MANUAL_ONLY_MODELS } from '../components/modelSelectorModels';
+import { mergeManualOnlyModels } from '../components/modelSelectorModels';
 import {
   getEnterpriseRoleDisplayLabel,
   pickPrimaryEnterpriseRole,
@@ -1331,9 +1331,11 @@ class AuthService {
         // 但「手选列表可见 + 选中后 ref 能解析」都依赖 availableModels 里有这一条 ——
         // 缺了它，resolveOpenClawModelRef 解析不出 xjyh-ds-flash，胶囊回落 agent
         // 默认（deepseek），显示与提交两层同时错位。列表渲染的可见性控制在
-        // ModelSelector（仅非 auto 显示），这里只保证数据在场。
-        store.dispatch(setServerModels([...models, ...MANUAL_ONLY_MODELS]));
-        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels (+${MANUAL_ONLY_MODELS.length} manual-only)`);
+        // ModelSelector（仅非 auto 显示），这里只保证数据在场。服务端已下发同 id 的
+        // 不再重复追加（mergeManualOnlyModels，2026-12-02）。
+        const mergedModels = mergeManualOnlyModels(models);
+        store.dispatch(setServerModels(mergedModels));
+        writeAuthRendererLog('info', `Loaded ${models.length} models from auth:getModels (+${mergedModels.length - models.length} manual-only)`);
       } else {
         writeAuthRendererLog('warn', 'Model loading returned no usable models; login cannot continue');
         return false;

@@ -1,4 +1,6 @@
 export const MAX_BEFORE_AGENT_FINALIZE_REVISIONS = 3;
+/** One repair pass: a model that repeats the same missing-file link will not converge. */
+export const MAX_UNDELIVERABLE_FILE_REPAIR_ATTEMPTS = 1;
 
 export type CodeModeRecoveryCandidate = {
   blockedActionKeys?: readonly string[];
@@ -26,6 +28,7 @@ export type EmbeddedRunTerminalRetryState = {
   compactionContinuationAttempts: number;
   compactionContinuationInstruction: string | null;
   beforeFinalizeRevisionAttempts: number;
+  undeliverableFileRepairAttempts: number;
   codeModeRecovery: CodeModeRecoveryState;
 };
 
@@ -39,6 +42,7 @@ export function createEmbeddedRunTerminalRetryState(): EmbeddedRunTerminalRetryS
     compactionContinuationAttempts: 0,
     compactionContinuationInstruction: null,
     beforeFinalizeRevisionAttempts: 0,
+    undeliverableFileRepairAttempts: 0,
     codeModeRecovery: { kind: "idle" },
   };
 }

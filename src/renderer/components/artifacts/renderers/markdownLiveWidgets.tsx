@@ -10,6 +10,7 @@ import { copyTextToClipboard } from '@/services/clipboard';
 import { i18nService } from '@/services/i18n';
 
 import { lineStructure, type ListMarker, ListMarkerKind, MarkdownSyntax } from './markdownLiveStructure';
+import { isPointerOnScrollbar } from './markdownScrollbarHit';
 
 export interface MarkdownPreviewOptions {
   resolveLocalFilePath?: (href: string, text: string) => string | null;
@@ -150,6 +151,9 @@ export class PreviewBlockWidget extends WidgetType {
       return;
     }
     if (event.button !== 0) return;
+    // A wide table scrolls horizontally inside the block; leave scrollbar drags to
+    // the browser instead of turning them into "edit this block".
+    if (isPointerOnScrollbar(target as HTMLElement, element, event)) return;
     event.preventDefault();
     if (this.live) {
       view.focus();

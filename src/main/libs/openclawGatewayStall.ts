@@ -105,3 +105,50 @@ export function describeOpenClawGatewayStall(stall: OpenClawGatewayStall): strin
     + 'Health checks, the RPC handshake and every timer were stalled for that window.'
   );
 }
+
+/**
+ * 网关自报「心跳迟到」到这个量级才算卡顿证据。
+ *
+ * 心跳的采样间隔是 30s，引擎本身允许小幅迟到（2026-12-01 现场有一条
+ * overdue=2839ms，那是正常抖动，不该当证据）。取 10s：远高于抖动，又明显低于
+ * 轮进度的保鲜期（RESTART_GATE_PROGRESS_STALE_MS=90s）——网关心跳迟到半分钟
+ * 时，它转发不出轮的事件是必然的。
+ */
+export const GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS = 10_000;
+
+/**
+ * 网关自报卡顿的两种形态，供日志与判定归因。
+ * - `event-loop-blocked`：`liveness warning` 且事件循环占用满载（见 parseOpenClawGatewayStall）。
+ * - `heartbeat-delayed`：`liveness heartbeat delayed: overdue=<ms>`。
+ */
+export type OpenClawGatewayStruggleKind = 'event-loop-blocked' | 'heartbeat-delayed';
+
+export type OpenClawGatewayStruggle = {
+  kind: OpenClawGatewayStruggleKind;
+  /** 卡顿持续的时长 / 迟到量，毫秒。 */
+  durationMs: number;
+};
+
+/**
+ * 识别网关「自己报告自己卡了」的一行日志，不是则返回 null。
+ *
+ * 与 parseOpenClawGatewayStall 的分工：那个只认「事件循环被占满」这一种最严重
+ * 的形态，语义是「这扇窗口里网关什么都没干」，别处依赖它打 [OpenClawStall]；
+ * 这里更宽——只要网关自己承认心跳明显迟到或循环满载，都算「此刻它不可靠」。
+ * 两边各自独立判定，改这里不影响那边的既有结论。
+ */
+export function parseOpenClawGatewayStruggle(line: string): OpenClawGatewayStruggle | null {
+  if (!line.includes('liveness')) return null;
+  const stall = parseOpenClawGatewayStall(line);
+  if (stall) {
+    return { kind: 'event-loop-blocked', durationMs: Math.round(stall.intervalSeconds * 1000) };
+  }
+  if (!line.includes('heartbeat delayed')) return null;
+  const overdue = line.match(/\boverdue=([0-9]+)ms\b/);
+  if (!overdue) return null;
+  const durationMs = Number(overdue[1]);
+  if (!Number.isFinite(durationMs) || durationMs < GATEWAY_STALL_HEARTBEAT_OVERDUE_THRESHOLD_MS) {
+    return null;
+  }
+  return { kind: 'heartbeat-delayed', durationMs };
+}

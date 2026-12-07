@@ -17,6 +17,8 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  *   - 柱状图（`data-chart="bar"`）柱有多个 `data-series`：按系列首次出现的顺序取同一色序；
  *   - 单序列柱状图：最大值（并列都算）用 80% 主色，其余 45% 浅色；柱不加描边
  *     （深色描边让柱子显得发黑，和深色文字分不开）。
+ *     2026-11-30（春节旅游 Top10，data-y 写「第N名」）：说明书「强调：X」点名了类目时强调色只给 X；
+ *     data-y 是名次而说明书没点名时不改单序列配色（「第10名」不是最大值）。
  *   - 柱线组合图：柱按上面两条，折线系列接着柱后面的色序（见 fixBar）。
  *   - 图例色块：色块右侧同一行的文字含某个类目 / 系列名时，跟着改成同色；对不上的不动。
  * 纯折线图（没有数据柱）不改。没有 data-* 标注的图原样返回。
@@ -221,14 +223,53 @@ const seriesOrder = (shapes: Shape[]): string[] => {
   return order;
 };
 
-/** 单序列柱：最大值（并列都算）80% 主色，其余 45%；data-y 解析不出时返回 null。 */
-const singleSeriesBarColors = (bars: Shape[]): { colors: string[]; soft: string } | null => {
-  const values = bars.map(bar => parseDisplayNumber(attr(bar.tag, 'data-y') ?? ''));
-  if (values.some(value => value == null)) return null;
-  const max = Math.max(...(values as number[]));
+/**
+ * `data-y` 是名次 / 序号而不是量值（「第3名」「No.2」「TOP1」「#4」）。按最大值取强调色时，
+ * 「第10名」会被当成最大值（2026-11-30 春节旅游 Top10：说明书「强调：北京，第1名」，
+ * 程序把武汉染成了深色）。
+ */
+const ORDINAL_VALUE_RE = /^\s*(?:第\s*\d+\s*(?:名|位|档|级)|(?:No\.?|TOP|#)\s*\d+)\s*$/i;
+
+export const isOrdinalDisplayValue = (raw: string): boolean => ORDINAL_VALUE_RE.test(raw);
+
+/**
+ * 说明书里「强调：…」点名的类目：第一个出现在该行里的 data-x（按最长匹配，免得「北京」命中
+ * 「北京市」时取错）。没写「强调」或点名的不是类目（如「强调：最大值」）返回 null。
+ */
+export const findBriefEmphasisLabel = (brief: string | undefined, labels: string[]): string | null => {
+  if (!brief) return null;
+  const line = /强调\s*[：:]\s*([^\n]+)/.exec(brief)?.[1];
+  if (!line) return null;
+  let best: { label: string; index: number } | null = null;
+  for (const label of new Set(labels.map(l => l.trim()).filter(Boolean))) {
+    const index = line.indexOf(label);
+    if (index < 0) continue;
+    if (!best || index < best.index || (index === best.index && label.length > best.label.length)) {
+      best = { label, index };
+    }
+  }
+  return best?.label ?? null;
+};
+
+/**
+ * 单序列柱：强调色给谁。
+ *   - 说明书「强调：X」点名了某个类目 → 只给 X（以说明书为准，不再按数值猜）；
+ *   - 否则 data-y 是量值 → 最大值（并列都算）；
+ *   - data-y 是名次（第N名）且说明书没点名 → 不判断强调，返回 null，原样保留模型的配色。
+ * 其余 45% 浅色。data-y 解析不出时返回 null。
+ */
+const singleSeriesBarColors = (bars: Shape[], brief?: string): { colors: string[]; soft: string } | null => {
+  const raws = bars.map(bar => attr(bar.tag, 'data-y') ?? '');
+  const labels = bars.map(bar => (attr(bar.tag, 'data-x') ?? '').trim());
   const [token] = CanvasChartPalette.Series;
   const strong = canvasMixColor(token, CanvasChartPalette.BarEmphasisMixPct);
   const soft = canvasMixColor(token, CanvasChartPalette.BarBaseMixPct);
+  const emphasis = findBriefEmphasisLabel(brief, labels);
+  if (emphasis) return { colors: labels.map(label => (label === emphasis ? strong : soft)), soft };
+  if (raws.some(isOrdinalDisplayValue)) return null;
+  const values = raws.map(raw => parseDisplayNumber(raw));
+  if (values.some(value => value == null)) return null;
+  const max = Math.max(...(values as number[]));
   return { colors: values.map(value => (value === max ? strong : soft)), soft };
 };
 
@@ -273,7 +314,7 @@ const fixPie = (svg: string): Map<Shape, string> => {
  *   - 有折线数据点时，折线系列接着柱后面的色序取色（单序列柱之后是 `--ok`），
  *     数据点 fill、串起这些点的折线描边、图例色块 / 短横线一起改。
  */
-const fixBar = (svg: string): Map<Shape, string> => {
+const fixBar = (svg: string, brief?: string): Map<Shape, string> => {
   const edits = new Map<Shape, string>();
   const bars = findShapes(svg, 'rect').filter(shape => /\bdata-x\s*=/.test(shape.tag));
   const points = findShapes(svg, 'circle')
@@ -289,7 +330,7 @@ const fixBar = (svg: string): Map<Shape, string> => {
       if (series) colorByName.set(series, color);
     }
   } else {
-    const single = singleSeriesBarColors(bars);
+    const single = singleSeriesBarColors(bars, brief);
     if (!single) return edits;
     bars.forEach((bar, index) => {
       edits.set(bar, setPaint(bar.tag, { fill: single.colors[index], stroke: 'none' }));
@@ -313,19 +354,22 @@ const fixBar = (svg: string): Map<Shape, string> => {
   return edits;
 };
 
-const fixChartSvg = (svg: string): { svg: string; fixed: number } => {
+const fixChartSvg = (svg: string, brief?: string): { svg: string; fixed: number } => {
   const root = /<svg\b[^>]*>/i.exec(svg)?.[0] ?? '';
   const kind = (attr(root, 'data-chart') ?? '').toLowerCase();
   if (kind === 'pie') return applyEdits(svg, fixPie(svg));
   // 柱线组合图有时根上标 line（2026-11-25 现场第一版），有数据柱就按柱状 / 组合图处理。
-  if (kind === 'bar' || kind === 'line') return applyEdits(svg, fixBar(svg));
+  if (kind === 'bar' || kind === 'line') return applyEdits(svg, fixBar(svg, brief));
   return { svg, fixed: 0 };
 };
 
-export const fixWidgetChartColors = (widgetCode: string): ChartColorFixResult => {
+/**
+ * @param brief 出图说明书：单序列柱状图的强调色优先给「强调：X」点名的类目。
+ */
+export const fixWidgetChartColors = (widgetCode: string, brief?: string): ChartColorFixResult => {
   let fixed = 0;
   const code = widgetCode.replace(/<svg\b[\s\S]*?<\/svg>/gi, (svg) => {
-    const result = fixChartSvg(svg);
+    const result = fixChartSvg(svg, brief);
     fixed += result.fixed;
     return result.svg;
   });

@@ -93,19 +93,28 @@ type JudgeCandidate = {
  *   行保持 pending。
  */
 export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<void> {
+  // 1201（漏判定位）：下面每个「静默 return」都补一行 info —— 判定是 fire-and-forget
+  // 副作用，早退不留痕 ⇒ 现场 52 行 usage 里 31 行永久 pending（60%），日志里却
+  // 一条线索都没有，无法区分卡在哪道门。日志只记路径形态与计数，不记技能正文。
+  const judgeTrace = `[applied-judge] session=${params.sessionId?.trim() || params.sessionKey} `;
   const toolCalls = extractToolCalls(params.messages);
   if (toolCalls.length === 0) {
+    log.info(`${judgeTrace}skip: no tool calls in message snapshot`);
     return;
   }
   const candidates: JudgeCandidate[] = [];
+  const noAnchor: string[] = [];
+  const noFile: string[] = [];
   for (const skill of params.usedSkills) {
     const skillFile = skill.skillFile?.trim();
     if (!skillFile) {
+      noFile.push(skill.name);
       continue;
     }
     const anchor = resolveSkillReadAnchorOrdinal(toolCalls, skillFile);
     if (anchor === undefined) {
       // 没有 read 锚点 = 判定链路的输入不成立（比如 command 激活）。不判，保持 pending。
+      noAnchor.push(`${skill.name}(activation=${skill.activation})`);
       continue;
     }
     candidates.push({
@@ -116,6 +125,19 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     });
   }
   if (candidates.length === 0) {
+    // 锚点没匹配上时，把「本 run 实际 read 过的 path」一并列出 —— 锚点判定是
+    // path.resolve(read.path) === path.resolve(skillFile) 的字面比对，symlink /
+    // 目录切换 / 相对路径都会让它不等。只记路径，不记内容。
+    const readPaths = toolCalls.flatMap((call) => {
+      const raw = (call.args as Record<string, unknown> | undefined)?.path;
+      return typeof raw === "string" ? [raw] : [];
+    });
+    log.info(
+      `${judgeTrace}skip: no judge candidate (usedSkills=${params.usedSkills.length} toolCalls=${toolCalls.length}` +
+        `${noFile.length ? ` noSkillFile=[${noFile.join(",")}]` : ""}` +
+        `${noAnchor.length ? ` noReadAnchor=[${noAnchor.join(",")}]` : ""}` +
+        ` readPaths=[${readPaths.join(" | ")}])`,
+    );
     return;
   }
 
@@ -129,6 +151,8 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
       toolSteps: ReturnType<typeof sliceToolStepsAfterAnchor>;
     }
   > = [];
+  const noBody: string[] = [];
+  const encrypted: string[] = [];
   for (const candidate of candidates) {
     // 1119（加密分支合并对齐）：加密技能不参与 applied 判定——与工坊三道闸
     // （G1/G2/G3，加密分支 98de72b23）同一口径。磁盘是 OCENC1 密文，读进判定
@@ -136,6 +160,7 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     // read 由引擎 read wrapper 虚拟供给解密内容，判定链路拿不到那份。
     if (isEncryptedSkillFileSync(candidate.skillFile)) {
       log.info(`applied judge: skip encrypted skill ${candidate.skillFile}`);
+      encrypted.push(candidate.skillKey);
       continue;
     }
     let content: string | null = null;
@@ -145,6 +170,7 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
       log.warn(`applied judge: cannot read ${candidate.skillFile}: ${String(error)}`);
     }
     if (!content?.trim()) {
+      noBody.push(candidate.skillKey);
       continue;
     }
     judgeInputs.push({
@@ -154,6 +180,10 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     });
   }
   if (judgeInputs.length === 0) {
+    log.info(
+      `${judgeTrace}skip: no judge input (candidates=${candidates.length} encrypted=${encrypted.length}` +
+        `${noBody.length ? ` noBody=[${noBody.join(",")}]` : ""})`,
+    );
     return;
   }
 
@@ -242,7 +272,10 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     );
     if (verdicts.size === 0) {
       // 输出里一个可识别的结论都没有 —— 保持 pending，不做乐观假设。
-      log.debug("applied judge produced no parseable verdicts");
+      // 1201：debug 升 info —— 这一支同样让行永久 pending，排查时必须看得见。
+      log.info(
+        `${judgeTrace}no parseable verdict (skills=${judgeInputs.map((i) => i.skillKey).join(",")} rawChars=${rawOutput.length})`,
+      );
       return;
     }
     const writes = judgeInputs.flatMap((input) => {
@@ -267,6 +300,15 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     });
     const written = writeSkillUsageAppliedVerdicts({ verdicts: writes });
     log.debug(`applied judge wrote ${written} verdict(s)`);
+    // 1201：writes>0 但 written=0 = 判定跑了、结论也有了，却一行都没回写上
+    // （WHERE 的 skill_file / session_id 与插入侧对不上）。这一支最隐蔽，必留痕。
+    if (written < writes.length) {
+      log.info(
+        `${judgeTrace}verdict write miss: expected=${writes.length} written=${written} targets=[${writes
+          .map((w) => `${w.skillFile} @ ${w.sessionId}`)
+          .join(" | ")}]`,
+      );
+    }
   };
 
   await attemptJudgeRun(0);

@@ -29,6 +29,13 @@ type AgentEndSideEffectsParams = Omit<BaseAgentEndSideEffectsParams, "ctx"> & {
 
 async function runCoreAgentEndSideEffects(params: AgentEndSideEffectsParams): Promise<void> {
   const usedSkills = consumeRunSkillUsage(params.ctx.runId);
+  // 1201（漏判定位）：usage 在进判定 runner 之前就被消费 —— 这里若为空，判定链
+  // 连入口都到不了且不留痕。补一行 info 把「钩子进了、usage 是空」这种情况显影。
+  if (usedSkills.length === 0) {
+    log.info(
+      `[applied-judge] session=${params.ctx.sessionId?.trim() || params.ctx.sessionKey?.trim() || "?"} skip: run consumed no skill usage (runId=${params.ctx.runId ?? "?"})`,
+    );
+  }
   // CLI hook contexts omit skillWorkshopAvailable, so isEligibleContext rejects them.
   if (!params.ctx.foregroundPromptContext) {
     return;
@@ -69,6 +76,10 @@ async function runSkillAppliedJudgeSideEffect(
   const sessionKey = params.ctx.sessionKey?.trim();
   const workspaceDir = params.ctx.workspaceDir?.trim();
   if (!foreground || !config || !sessionKey || !workspaceDir) {
+    // 1201（漏判定位）：上下文四缺一也是静默早退，补留痕。
+    log.info(
+      `[applied-judge] session=${params.ctx.sessionId?.trim() || "?"} skip: side-effect context incomplete (foreground=${Boolean(foreground)} config=${Boolean(config)} sessionKey=${Boolean(sessionKey)} workspaceDir=${Boolean(workspaceDir)})`,
+    );
     return;
   }
   try {

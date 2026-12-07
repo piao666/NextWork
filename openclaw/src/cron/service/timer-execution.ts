@@ -60,6 +60,12 @@ export async function executeJobCore(
       scriptStateChanged?: boolean;
       scriptState?: unknown;
       triggerEval?: CronTriggerEvalOutcome;
+      /**
+       * 【2026-12-04】技能自进化扫描的本次增量（仅 skillHistoryScan 任务有值）：
+       * 审阅的会话数、产出的提案数、扫描过的工作区数。随完成事件带出去，
+       * 客户端据此决定要不要刷新提案列表 —— 都是 0（空转）就不刷。
+       */
+      skillHistoryScan?: { reviewedSessions: number; ideasFound: number; scannedWorkspaces: number };
     }
 > {
   const resolveAbortError = () => ({
@@ -213,7 +219,23 @@ export async function executeJobCore(
           ...(abortSignal ? { abortSignal } : {}),
         })
       : { status: "skipped" as const, summary: "skill history scan runner unavailable" };
-    return triggerEval ? { ...result, triggerEval } : result;
+    // 【2026-12-04】把本次增量提到顶层字段，随完成事件带出去（见 executeJobCore 返回类型里
+    // skillHistoryScan 的说明）。执行函数没给计数（旧实现 / 兜底 skipped）时不带该字段，
+    // 客户端按「未知」处理 = 照旧刷新，不会因为缺字段而漏掉真实变化。
+    const reviewedSessions = result.status === "error" ? undefined : result.reviewedSessions;
+    const ideasFound = result.status === "error" ? undefined : result.ideasFound;
+    const scannedWorkspaces = result.status === "error" ? undefined : result.scannedWorkspaces;
+    const skillHistoryScan =
+      typeof reviewedSessions === "number"
+      && typeof ideasFound === "number"
+      && typeof scannedWorkspaces === "number"
+        ? { reviewedSessions, ideasFound, scannedWorkspaces }
+        : undefined;
+    return {
+      ...result,
+      ...(triggerEval ? { triggerEval } : {}),
+      ...(skillHistoryScan ? { skillHistoryScan } : {}),
+    };
   }
 
   const heartbeatTask = isHeartbeatTaskCronJob(effectiveJob) ? effectiveJob : undefined;

@@ -25,6 +25,32 @@ export function skillHistoryScanMonitorAgentId(job: CronJob): string | undefined
   return key.slice(SKILL_HISTORY_SCAN_DECLARATION_PREFIX.length) || undefined;
 }
 
+/**
+ * 2026-12-04（用户拍板）：扫描任务合并为**全局一个**，不再每个工作区各建一个。
+ *
+ * 原先每个工作区一个 cron job（13 个分身 = 13 个任务），周期相同时触发时间相互
+ * 错开，合计完成频率是周期的 N 倍：测试档 1 分钟周期下，13 个工作区平均每 4~5 秒
+ * 就「完成」一次，每次完成客户端都会刷新一遍提案列表（106 分钟内刷新 980 次）。
+ * 现在只有一个任务，任务内部在执行时按工作区逐个扫描（见 runSkillHistoryScanForAll）。
+ *
+ * 任务归属固定为 main：扫描是系统自持的后台维护，不属于任何一个分身。
+ */
+export const SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID = "main";
+export const SKILL_HISTORY_SCAN_GLOBAL_DECLARATION_KEY = `${SKILL_HISTORY_SCAN_DECLARATION_PREFIX}${SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID}`;
+
+/** 需要扫描的工作区对应的 agentId 列表（同一工作区只取一个，顺序稳定）。 */
+export function listSkillHistoryScanAgentIds(cfg: OpenClawConfig): string[] {
+  const seenWorkspaces = new Set<string>();
+  const agentIds: string[] = [];
+  for (const agentId of listAgentIds(cfg)) {
+    const workspaceDir = canonicalizePath(resolveAgentWorkspaceDir(cfg, agentId));
+    if (seenWorkspaces.has(workspaceDir)) continue;
+    seenWorkspaces.add(workspaceDir);
+    agentIds.push(agentId);
+  }
+  return agentIds;
+}
+
 export function resolveSkillHistoryScanMonitorSpecs(
   cfg: OpenClawConfig,
   options: { schedulerSeed?: string } = {},
@@ -41,14 +67,6 @@ export function resolveSkillHistoryScanMonitorSpecs(
     return [];
   }
 
-  const workspaceAgents = new Map<string, string[]>();
-  for (const agentId of listAgentIds(cfg)) {
-    const workspaceDir = canonicalizePath(resolveAgentWorkspaceDir(cfg, agentId));
-    const agentIds = workspaceAgents.get(workspaceDir) ?? [];
-    agentIds.push(agentId);
-    workspaceAgents.set(workspaceDir, agentIds);
-  }
-
   const schedulerSeed = resolveHeartbeatSchedulerSeed(options.schedulerSeed);
   // Math.round, not truncation: 3/5/10-minute intervals are stored as fractional
   // days and land on non-integral ms (3 min = 0.0020833… × 86_400_000 = 179_999.99…).
@@ -56,35 +74,30 @@ export function resolveSkillHistoryScanMonitorSpecs(
   // cycle; the schedule validators also require a safe integer. Round keeps minute
   // presets exact and is a no-op for whole-day intervals.
   const everyMs = Math.max(1, Math.round(intervalDays * MS_PER_DAY));
-  return [...workspaceAgents.values()].flatMap((agentIds) => {
-    const agentId = agentIds[0];
-    if (!agentId) {
-      return [];
-    }
-    return [
-      {
+  const agentId = SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID;
+  return [
+    {
+      agentId,
+      input: {
+        declarationKey: SKILL_HISTORY_SCAN_GLOBAL_DECLARATION_KEY,
+        name: `skill-history-scan-${agentId}`,
+        displayName: "Skill history scan",
         agentId,
-        input: {
-          declarationKey: `${SKILL_HISTORY_SCAN_DECLARATION_PREFIX}${agentId}`,
-          name: `skill-history-scan-${agentId}`,
-          displayName: `Skill history scan (${agentId})`,
-          agentId,
-          enabled: true,
-          schedule: {
-            kind: "every",
-            everyMs,
-            anchorMs: resolveHeartbeatPhaseMs({
-              schedulerSeed,
-              agentId,
-              intervalMs: everyMs,
-            }),
-          },
-          payload: { kind: "skillHistoryScan" },
-          // Main is the only valid target for a no-turn system-owned payload; the timer invokes the runner directly.
-          sessionTarget: "main",
-          wakeMode: "next-heartbeat",
+        enabled: true,
+        schedule: {
+          kind: "every",
+          everyMs,
+          anchorMs: resolveHeartbeatPhaseMs({
+            schedulerSeed,
+            agentId,
+            intervalMs: everyMs,
+          }),
         },
+        payload: { kind: "skillHistoryScan" },
+        // Main is the only valid target for a no-turn system-owned payload; the timer invokes the runner directly.
+        sessionTarget: "main",
+        wakeMode: "next-heartbeat",
       },
-    ];
-  });
+    },
+  ];
 }

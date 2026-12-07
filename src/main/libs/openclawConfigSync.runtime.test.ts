@@ -361,15 +361,25 @@ describe('OpenClawConfigSync runtime config output', () => {
       expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
     });
 
-    test('keeps a migrated metadata-only model map unrestricted', async () => {
+    // [2026-12-01 改口径] 旧行为「白名单不存在 → 永远保持不受限」已废：引擎对
+    // 「无 modelPolicy」的语义是全部放行，服务端下架的模型照样能跑（现场
+    // a797b70c：定时任务在「模型已不可用」红字下跑成「成功」）。现在这个状态
+    // 会重建白名单，内容 = models 表全部键；重建后是标准托管态，再同步不写盘。
+    test('rebuilds the managed allowlist for a migrated metadata-only model map', async () => {
       const sync = await createSync();
       sync.sync('initial-model-policy');
       const config = writeGatewayModelPolicy();
       delete config.agents.defaults.modelPolicy;
       fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 
-      expect(sync.sync('skills-changed')).toMatchObject({ ok: true, changed: false });
-      expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).agents.defaults.modelPolicy).toBeUndefined();
+      expect(sync.sync('skills-changed')).toMatchObject({ ok: true, changed: true });
+      const rebuilt = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(rebuilt.agents.defaults.modelPolicy).toEqual({
+        allow: Object.keys(rebuilt.agents.defaults.models),
+      });
+      expect(rebuilt.meta.migrations).toEqual({ modelPolicyAllowlist: true });
+      expect(sync.sync('unchanged-models')).toMatchObject({ ok: true, changed: false });
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual(rebuilt);
     });
 
     test('preserves policy and migration metadata during logout and model recovery', async () => {
@@ -824,6 +834,16 @@ describe('OpenClawConfigSync runtime config output', () => {
 
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(config.agents.defaults.mediaMaxMb).toBe(30);
+  });
+
+  test('defaults main-model thinking to medium via agents.defaults.thinkingDefault', async () => {
+    const sync = await createSync();
+
+    const result = sync.sync('thinking-default-medium');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.agents.defaults.thinkingDefault).toBe('medium');
   });
 
   test('uses the OpenClaw 2026.8.1 active transcript compaction threshold', async () => {
@@ -3792,6 +3812,13 @@ describe('OpenClawConfigSync runtime config output', () => {
     // assertions pin them again (reverting the 4dde9a2e5 expectation).
     expect(agentsMd).toContain('dingtalk_list_servers');
     expect(agentsMd).toContain('dingtalk_call');
+    // 钉钉策略段只在钉钉已连接时才进 AGENTS.md，上面那条通用长度用例测的是不含它的
+    // 版本——所以带钉钉段时 20,000 字符预算要在这里单独守住。
+    expect(agentsMd.length).toBeLessThanOrEqual(20_000);
+    // 2026-12-02 线上事故（cd08febe）：模型查同事考勤，接口静默回退成本人数据，
+    // 模型把本人记录冠上同事名字输出。规则与引擎闸门（nextwork-dingtalk-guard）同口径。
+    expect(agentsMd).toContain('考勤只能查本人，不得代查他人');
+    expect(agentsMd).toContain('没有权限查看他人考勤');
   });
 
   // 2026-10-28 live incident: a session restricted to configured agents

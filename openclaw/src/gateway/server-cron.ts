@@ -99,7 +99,7 @@ import {
 import { defaultRuntime } from "../runtime.js";
 import { parseAgentSessionKey } from "../sessions/session-key-utils.js";
 import { runSkillCollectionReviewForAgent } from "../skills/workshop/collection-review.js";
-import { runSkillHistoryScanForAgent } from "../skills/workshop/history-scan-cron.js";
+import { runSkillHistoryScanForAllAgents } from "../skills/workshop/history-scan-cron.js";
 import {
   createCronExitWatchers,
   type CronExitResult,
@@ -916,10 +916,12 @@ export function buildGatewayCronService(params: {
         agentId,
         ...(abortSignal ? { abortSignal } : {}),
       }),
+    // 【2026-12-04】扫描任务合并为全局一个：不再按 agentId 只扫一个工作区，执行时
+    // 依次扫描所有工作区（见 runSkillHistoryScanForAllAgents）。
     runSkillHistoryScan: ({ agentId, abortSignal }) =>
-      runSkillHistoryScanForAgent({
+      runSkillHistoryScanForAllAgents({
         config: getRuntimeConfig(),
-        agentId,
+        ...(agentId ? { agentId } : {}),
         ...(abortSignal ? { abortSignal } : {}),
       }),
     runIsolatedAgentJob: async ({

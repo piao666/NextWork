@@ -203,6 +203,44 @@ let dwsAuthCache: { at: number; info: DingtalkDwsAuthInfo } | null = null;
 // 卡片挂载/配置变更都会调，加个短 TTL 缓存避免反复生起进程。
 const DWS_AUTH_CACHE_MS = 30_000;
 
+/**
+ * 最近一次探测到的已登录账号身份（userId / userName），进程级、不过期。
+ *
+ * 给钉钉考勤闸门用（openclaw-extensions/nextwork-dingtalk-guard）：闸门要判断
+ * 「这条 dws attendance 命令查的是不是本人」，需要当前账号的 userId。身份经网关
+ * 进程 env 交给插件，而 env 在网关启动时就固定了——所以这里留一份快照，供
+ * injectDwsGuardIdentityToEnv **只读不探测**地取用。
+ *
+ * 为什么不直接在网关启动时探测：`dws auth status` 实测约 1s（spawn + node 冷启动），
+ * 同步跑在网关启动路径上不可接受。快照由本来就在跑的探测链路顺手喂
+ * （连接器卡片轮询、扫码登录回调都走 getDingtalkDwsAuth）。
+ *
+ * 失败方向：快照缺失 / 过期（换了账号还没被探测到）时闸门按「从严」处理——
+ * 指定的 userId 与快照对不上就拦，而不是放行。宁可误拦，不能把本人数据安到别人头上。
+ */
+let lastKnownDwsIdentity: { userId: string; userName?: string } | null = null;
+
+/**
+ * 把钉钉考勤闸门要用的本人身份写进网关进程 env。**只读快照、不触发探测**，
+ * 没有快照就不写（闸门随之进入从严模式）。与 injectDwsBinDirToPath 同处调用：
+ * 同一次网关启动里 dws 用哪个身份，闸门就拿哪个身份。
+ */
+export function injectDwsGuardIdentityToEnv(env: Record<string, string | undefined>): void {
+  const identity = lastKnownDwsIdentity;
+  if (!identity) {
+    // 显式清掉：env 可能继承自带旧值的环境（开发态 / 重启复用）。
+    delete env.NEXTWORK_DINGTALK_SELF_USER_ID;
+    delete env.NEXTWORK_DINGTALK_SELF_USER_NAME;
+    return;
+  }
+  env.NEXTWORK_DINGTALK_SELF_USER_ID = identity.userId;
+  if (identity.userName) {
+    env.NEXTWORK_DINGTALK_SELF_USER_NAME = identity.userName;
+  } else {
+    delete env.NEXTWORK_DINGTALK_SELF_USER_NAME;
+  }
+}
+
 /** 找到可调用的 dws（userData 安装版优先，其次 PATH 上的全局版）。 */
 function resolveDwsCommand(): string | null {
   const installed = getDwsBinaryPath();
@@ -381,7 +419,17 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
         info.userId = typeof json.user_id === 'string' ? json.user_id : undefined;
         info.userName = typeof json.user_name === 'string' ? json.user_name : undefined;
         info.expiresAt = typeof json.expires_at === 'string' ? json.expires_at : undefined;
+        // 考勤闸门的身份快照：只有拿到 userId 才更新（见 lastKnownDwsIdentity 注释）。
+        if (info.userId) {
+          lastKnownDwsIdentity = { userId: info.userId, ...(info.userName ? { userName: info.userName } : {}) };
+        }
       } else {
+        // dws 明确回答「未登录」才是真登出，这时清掉闸门身份快照。探测本身失败
+        // （dws 跑不起来 / 输出不可解析）不清：那种情况 info.authenticated 也是 false，
+        // 但账号其实没变，清掉只会让闸门误拦本人的查询。
+        if (json && json.authenticated === false) {
+          lastKnownDwsIdentity = null;
+        }
         // 未认证的**原因**必须落盘：dws 秒退（缺 node / 架构不符）时 stdout 是空的，
         // 只知道「未认证」根本分不清是「没授权」还是「dws 压根跑不起来」。
         const stderr = String(result.stderr || '').trim();
@@ -457,6 +505,10 @@ function finishDingtalkDwsReset(loggedOut: boolean): DingtalkDwsResetResult {
   }
 
   clearDingtalkDwsAuthCache();
+  // 用户主动断开 B 轨：闸门身份快照立即作废，不等下一次探测。
+  // 即便 dws auth logout 未生效（loggedOut=false），此时用户意图明确是「断开」，
+  // 下一次探测若仍是已登录会重新把身份喂回来，所以这里清掉是安全的。
+  lastKnownDwsIdentity = null;
   return {
     loggedOut,
     removedLegacyToken,
@@ -830,7 +882,7 @@ const DWS_WINDOW_RAISE_TITLE = 'DingTalk-Workspace';
 // PowerShell 脚本体。刻意纯 ASCII：避免任何编码坑（无 BOM / UTF-16 往返）。
 // C# 侧用 C#2 匿名委托（不用 lambda）：Add-Type 走 .NET Framework 的 csc，按旧
 // 语言版本编译最稳。
-const DWS_WINDOW_RAISE_PS1 = String.raw`param([int]$TimeoutSec = 300)
+const DWS_WINDOW_RAISE_PS1 = String.raw`param([int]$TimeoutSec = 300, [string]$ExcludePids = '', [string]$DingTalkPids = '')
 $ErrorActionPreference = 'SilentlyContinue'
 if (-not ('WinRaise' -as [type])) {
 Add-Type -TypeDefinition @'
@@ -848,16 +900,131 @@ public class WinRaise {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-  public static List<IntPtr> Collect(string part) {
-    List<IntPtr> found = new List<IntPtr>();
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  // CharSet.Unicode is required: GetClassNameW is the UTF-16 entry point. Without it .NET
+  // marshals the StringBuilder as ANSI and the class name is cut to its first character
+  // ("Q" instead of "Qt51511QWindowToolSaveBits"), which silently broke confirm-window
+  // matching (2026-12-02).
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L; public int T; public int R; public int B; }
+  // HWND_TOPMOST=-1 / HWND_NOTOPMOST=-2. SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE = 0x0001|0x0002|0x0010
+  public static readonly IntPtr TOPMOST = new IntPtr(-1);
+  public static readonly IntPtr NOTOPMOST = new IntPtr(-2);
+  public const uint SWP_NOACTIVATE_KEEP_BOUNDS = 0x0013;
+  public static bool SetTopmost(IntPtr h, bool topmost) {
+    if (!IsWindow(h)) return false;
+    return SetWindowPos(h, topmost ? TOPMOST : NOTOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE_KEEP_BOUNDS);
+  }
+  public static bool IsTopmost(IntPtr h) {
+    return (GetWindowLong(h, -20) & 0x00000008) != 0;
+  }
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  // Full window state for diagnostics. Every field answers one "why can't I see it" question:
+  // rect (off-screen? zero size?), exstyle bits (topmost / noactivate / toolwindow), style
+  // (disabled / visible), iconic (minimized), owner (owned windows stay above their owner),
+  // and the process it belongs to (is it the DingTalk client or something else?).
+  public static string Describe(IntPtr h) {
+    if (!IsWindow(h)) return "hwnd=" + h + " (destroyed)";
+    StringBuilder t = new StringBuilder(256); GetWindowText(h, t, 256);
+    StringBuilder c = new StringBuilder(256); GetClassNameW(h, c, 256);
+    RECT r; GetWindowRect(h, out r);
+    int ex = GetWindowLong(h, -20);
+    int st = GetWindowLong(h, -16);
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    return "hwnd=" + h + " pid=" + pid + " class=" + c.ToString()
+      + " rect=" + r.L + "," + r.T + "," + (r.R - r.L) + "x" + (r.B - r.T)
+      + " exstyle=0x" + ex.ToString("X8") + " style=0x" + st.ToString("X8")
+      + " topmost=" + ((ex & 0x8) != 0) + " noactivate=" + ((ex & 0x08000000) != 0)
+      + " tool=" + ((ex & 0x80) != 0) + " layered=" + ((ex & 0x80000) != 0)
+      + " visible=" + IsWindowVisible(h) + " iconic=" + IsIconic(h)
+      + " disabled=" + ((st & 0x08000000) != 0) + " owner=" + GetWindow(h, 4)
+      + " fg=" + (GetForegroundWindow() == h);
+  }
+  // Z-order position of a window among visible top-level windows (0 = frontmost), and the
+  // titles of the visible windows stacked above it. If the confirm window is at z=5 and
+  // "NextWork" is above it, the topmost flag did not take effect.
+  public static string ZOrder(IntPtr target) {
+    int index = -1; int count = 0;
+    List<string> above = new List<string>();
     EnumWindows(delegate(IntPtr h, IntPtr lp) {
       if (!IsWindowVisible(h)) return true;
       StringBuilder sb = new StringBuilder(256);
       GetWindowText(h, sb, 256);
-      if (sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) found.Add(h);
+      int ex = GetWindowLong(h, -20);
+      bool topmost = (ex & 0x8) != 0;
+      string title = sb.ToString();
+      if (title.Length == 0 && !topmost && h != target) return true;
+      if (h == target) index = count;
+      else if (index < 0 && (title.Length > 0 || topmost)) {
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        above.Add((topmost ? "[TOPMOST]" : "") + (title.Length > 0 ? title : "(no title)") + "(pid " + pid + ")");
+      }
+      count++;
+      return true;
+    }, IntPtr.Zero);
+    string list = above.Count > 6 ? string.Join(" | ", above.GetRange(0, 6).ToArray()) + " | ..." : string.Join(" | ", above.ToArray());
+    return "z=" + index + "/" + count + " above=[" + list + "]";
+  }
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  // excludePids is a comma-separated string on purpose: passing a PowerShell array to a
+  // UInt32[] parameter fails to convert under PowerShell 5.1 ("cannot convert value").
+  static bool IsExcluded(uint pid, string excludePids) {
+    if (string.IsNullOrEmpty(excludePids)) return false;
+    foreach (string part in excludePids.Split(',')) {
+      uint x;
+      if (uint.TryParse(part.Trim(), out x) && x == pid) return true;
+    }
+    return false;
+  }
+  // Pids of the DingTalk client. The class+size match is only trusted for windows owned by
+  // one of these, so a 400x500 Qt tool window of some other application is never raised.
+  public static bool IsDingTalkProcess(uint pid, string dingtalkPids) {
+    if (string.IsNullOrEmpty(dingtalkPids)) return false;
+    foreach (string part in dingtalkPids.Split(',')) {
+      uint x;
+      if (uint.TryParse(part.Trim(), out x) && x == pid) return true;
+    }
+    return false;
+  }
+  public static bool IsConfirmWindow(IntPtr h, string part, uint pid, string dingtalkPids) {
+    StringBuilder t = new StringBuilder(256); GetWindowText(h, t, 256);
+    if (t.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+    if (!IsDingTalkProcess(pid, dingtalkPids)) return false;
+    StringBuilder c = new StringBuilder(256); GetClassNameW(h, c, 256);
+    if (!c.ToString().StartsWith("Qt")) return false;
+    RECT r; GetWindowRect(h, out r);
+    return (r.R - r.L == 400) && (r.B - r.T == 500);
+  }
+  public static List<IntPtr> Collect(string part, string excludePids, string dingtalkPids) {
+    List<IntPtr> found = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (IsExcluded(pid, excludePids)) return true;
+      if (IsConfirmWindow(h, part, pid, dingtalkPids)) found.Add(h);
       return true;
     }, IntPtr.Zero);
     return found;
+  }
+  // Windows whose title contains the keyword but belong to an excluded process. Logged so
+  // the record shows what was skipped and why (this is how the wrong-window bug was found).
+  public static List<string> Skipped(string part, string excludePids) {
+    List<string> skipped = new List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (!IsExcluded(pid, excludePids)) return true;
+      StringBuilder sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      if (sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) < 0) return true;
+      skipped.Add(Describe(h) + " title=[" + sb.ToString() + "]");
+      return true;
+    }, IntPtr.Zero);
+    return skipped;
   }
   public static bool TryForeground(IntPtr h) {
     if (SetForegroundWindow(h)) return true;
@@ -872,20 +1039,150 @@ public class WinRaise {
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $raised = New-Object 'System.Collections.Generic.HashSet[long]'
 $logPath = Join-Path $PSScriptRoot 'raise_dws_auth_window.log'
-while ((Get-Date) -lt $deadline) {
-  foreach ($h in [WinRaise]::Collect('DingTalk-Workspace')) {
-    $key = [long]$h
-    if ($raised.Contains($key)) { continue }
-    if ([WinRaise]::IsIconic($h)) { [void][WinRaise]::ShowWindow($h, 9) }
-    [void][WinRaise]::TryForeground($h)
-    [void]$raised.Add($key)
-    try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' raised hwnd=' + $h) -Encoding UTF8 } catch {}
+function Write-RaiseLog([string]$text) {
+  try { Add-Content -Path $logPath -Value ((Get-Date -Format 'HH:mm:ss.fff') + ' ' + $text) -Encoding UTF8 } catch {}
+}
+$processNames = @{}
+function Get-ProcessName([uint32]$procId) {
+  if ($processNames.ContainsKey($procId)) { return $processNames[$procId] }
+  $name = '?'
+  try { $name = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName } catch {}
+  if (-not $name) { $name = '?' }
+  $processNames[$procId] = $name
+  return $name
+}
+# Process ids whose windows must never be raised. Our own auth window loads the DingTalk
+# login page, whose <title> replaces the window title with "DingTalk-Workspace - ...", so a
+# title-only match hits OUR window. The real confirm window belongs to the DingTalk client.
+# Exclude the app's process tree (passed by the main process) and this script's own process.
+$excludeList = @([uint32]$PID)
+foreach ($p in ($ExcludePids -split ',')) { $n = [uint32]0; if ([uint32]::TryParse($p.Trim(), [ref]$n) -and $n -gt 0) { $excludeList += $n } }
+# Passed to the C# helpers as a string; see WinRaise.IsExcluded for why.
+$excludePids = ($excludeList -join ',')
+Write-RaiseLog ('raiser start pid=' + $PID + ' excludePids=' + ($excludePids -join ',') + ' dingtalkPids=' + $DingTalkPids + ' screen=' + [WinRaise]::GetSystemMetrics(0) + 'x' + [WinRaise]::GetSystemMetrics(1) + ' virtual=' + [WinRaise]::GetSystemMetrics(78) + 'x' + [WinRaise]::GetSystemMetrics(79) + ' timeoutSec=' + $TimeoutSec)
+$skippedLogged = @{}
+$scans = 0
+# Handles already raised, with the time they were raised, so the follow-up tracking
+# below can re-describe them a few times and show whether anything changed afterwards.
+$raisedAt = @{}
+try {
+  while ((Get-Date) -lt $deadline) {
+    $scans++
+    foreach ($s in [WinRaise]::Skipped('DingTalk-Workspace', $excludePids)) {
+      if (-not $skippedLogged.ContainsKey($s)) { $skippedLogged[$s] = 1; Write-RaiseLog ('SKIP (own window, not raised): ' + $s) }
+    }
+    foreach ($h in [WinRaise]::Collect('DingTalk-Workspace', $excludePids, $DingTalkPids)) {
+      $key = [long]$h
+      if ($raised.Contains($key)) { continue }
+      $procId = [uint32]0
+      [void][WinRaise]::GetWindowThreadProcessId($h, [ref]$procId)
+      Write-RaiseLog ('FOUND hwnd=' + $h + ' process=' + (Get-ProcessName $procId) + ' scan#' + $scans + ' BEFORE: ' + [WinRaise]::Describe($h))
+      Write-RaiseLog ('FOUND hwnd=' + $h + ' BEFORE z-order: ' + [WinRaise]::ZOrder($h))
+      if ([WinRaise]::IsIconic($h)) {
+        [void][WinRaise]::ShowWindow($h, 9)
+        Write-RaiseLog ('hwnd=' + $h + ' was minimized, restored')
+      }
+      $fg = [WinRaise]::TryForeground($h)
+      Write-RaiseLog ('hwnd=' + $h + ' TryForeground returned=' + $fg)
+      # 2026-12-02: SetForegroundWindow alone is not enough. Our auth window is modal and
+      # keeps covering other windows, so the confirm window drops behind it as soon as it
+      # loses focus, and this loop handles each window handle only once. Also make it
+      # TOPMOST so it stays above everything regardless of focus.
+      # The topmost flag is cleared two ways: releaseDwsAuthConfirmWindows in the main
+      # process when auth ends (primary), and the finally block below (fallback). stop()
+      # kills this process, so finally is not guaranteed to run.
+      # KEEP THIS SCRIPT PURE ASCII. Windows PowerShell 5.1 reads a BOM-less .ps1 in the
+      # system ANSI code page; non-ASCII bytes garble the here-string and Add-Type fails.
+      $topmost = [WinRaise]::SetTopmost($h, $true)
+      [void]$raised.Add($key)
+      $raisedAt[$key] = Get-Date
+      Write-RaiseLog ('RAISED hwnd=' + $h + ' SetTopmost returned=' + $topmost + ' AFTER: ' + [WinRaise]::Describe($h))
+      Write-RaiseLog ('RAISED hwnd=' + $h + ' AFTER z-order: ' + [WinRaise]::ZOrder($h))
+    }
+    # Follow-up: re-describe each raised window on later passes so the log shows whether it
+    # was moved, hidden, un-topmost'd or destroyed, and what ended up stacked above it.
+    foreach ($key in @($raisedAt.Keys)) {
+      $age = ((Get-Date) - $raisedAt[$key]).TotalSeconds
+      $due = ($age -ge 1 -and $age -lt 1.8) -or ($age -ge 3 -and $age -lt 3.8) -or ($age -ge 8 -and $age -lt 8.8)
+      if (-not $due) { continue }
+      $h = [IntPtr]$key
+      Write-RaiseLog ('TRACK hwnd=' + $h + ' +' + [math]::Round($age, 1) + 's: ' + [WinRaise]::Describe($h))
+      if ([WinRaise]::IsWindow($h)) { Write-RaiseLog ('TRACK hwnd=' + $h + ' +' + [math]::Round($age, 1) + 's z-order: ' + [WinRaise]::ZOrder($h)) }
+    }
+    Start-Sleep -Milliseconds 300
   }
-  Start-Sleep -Milliseconds 700
+} catch {
+  Write-RaiseLog ('raiser error: ' + $_.Exception.Message)
+} finally {
+  foreach ($h in $raised) { [void][WinRaise]::SetTopmost([IntPtr]$h, $false) }
+  Write-RaiseLog ('raiser exit scans=' + $scans)
 }
 `;
 
 let dwsWindowRaiserScriptPath: string | null | undefined;
+
+/**
+ * 本机钉钉客户端的进程号。给抬升脚本识别确认窗用：新版钉钉的确认窗标题只叫
+ * 「DingTalk」，和主窗口同名，只能靠「属于钉钉进程 + Qt 工具窗类名 + 400x500」认。
+ * 取不到返回空串——那样脚本只按标题匹配（兼容旧版钉钉的 DingTalk-Workspace 标题）。
+ */
+function dingtalkClientPids(): string {
+  if (process.platform !== 'win32') return '';
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psCandidates = [
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+  ];
+  const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c)) ?? 'powershell.exe';
+  const result = spawnSync(
+    psExe,
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      "(Get-Process -Name DingTalk -ErrorAction SilentlyContinue).Id -join ','",
+    ],
+    { encoding: 'utf-8', timeout: 5000, windowsHide: true },
+  );
+  return (result.stdout || '').replace(/\s+/g, '');
+}
+
+/**
+ * 应用主进程直接启动的子进程号（Electron 的渲染 / GPU / 工具进程）。
+ * 给抬升脚本做「排除自家窗口」用：Electron 窗口可能挂在主进程名下，也可能挂在
+ * 渲染子进程名下，两个都要排除。用 wmic/CIM 取「父进程 = 本进程」的进程。
+ * 取不到就返回空数组——那时只排除主进程，脚本仍会工作。
+ */
+function ownChildProcessPids(): number[] {
+  if (process.platform !== 'win32') return [];
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psCandidates = [
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+  ];
+  const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c)) ?? 'powershell.exe';
+  const result = spawnSync(
+    psExe,
+    // 纯 ASCII。按父进程号取子进程号，逗号分隔输出。
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${Number(process.pid)}").ProcessId -join ','`,
+    ],
+    { encoding: 'utf-8', timeout: 5000, windowsHide: true },
+  );
+  const out = (result.stdout || '').trim();
+  if (!out) return [];
+  return out
+    .split(',')
+    .map(s => Number(s.trim()))
+    .filter(n => Number.isInteger(n) && n > 0);
+}
 
 /** 把抬升脚本落进 userData/bin（跟 skill_windows_hide.cjs 同目录），落盘一次后缓存。 */
 function ensureDwsWindowRaiserScript(): string | null {
@@ -918,8 +1215,18 @@ interface DwsAuthWindowRaiser {
  * 启动窗口抬升轮询（win32 专属；其他平台直接返回 null）。
  * durationMs 内每 700ms 扫一遍顶层窗口；返回的 raiser 由调用方在授权结束时 stop。
  * 抬升失败不影响授权流程本身——最坏情况退回原状（窗仍压在下面）。
+ *
+ * 三条授权链路都要挂（缺一条，那条链路上确认窗就压在底下）：
+ *  - B 轨应用内授权（ensureDingtalkDwsAuth）、B 轨浏览器 CLI 授权（runDingtalkCliLogin）：
+ *    dws.exe 自己弹「DingTalk-Workspace」确认窗；
+ *  - A 轨应用内授权窗（dingtalkMcpAuth.startDingtalkLogin）：窗口里是钉钉网页，用户点
+ *    自己的头像后，网页去调**本机钉钉客户端**，由钉钉客户端弹出同一个标题的确认窗。
+ *    这个窗同样拿不到前台权（2026-12-02 实测：Windows x64，点 13 次授权无一次成功，
+ *    确认窗一直压在下面；钉钉页面轮询 local/login 持续返回 11021 直到用户关窗）。
+ *    11-03 那轮只挂了前两条，文档里把 A 轨判为「自己的窗口、正常拿焦点、不在症状内」，
+ *    漏掉的是「A 轨窗口会间接触发同一个原生确认窗」。
  */
-function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | null {
+export function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | null {
   const script = ensureDwsWindowRaiserScript();
   if (!script) return null;
   const timeoutSec = Math.ceil(durationMs / 1000);
@@ -930,10 +1237,27 @@ function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | nul
     'powershell.exe',
   ];
   const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c));
+  // 我们自己的窗口绝不能抬：授权窗加载钉钉登录页后，网页标题会把窗口标题变成
+  // 「DingTalk-Workspace - 钉钉统一身份认证」，只按标题匹配会命中它（2026-12-02 实测：
+  // 被置顶的一直是我们自己的 976x728 授权窗，钉钉确认窗从没被碰到）。按进程排除：
+  // 应用主进程 + 它直接启动的子进程（Electron 的渲染/GPU/工具进程都在这一层）。
+  const excludePids = [process.pid, ...ownChildProcessPids()];
   try {
     const child = spawn(
       psExe ?? 'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-TimeoutSec', String(timeoutSec)],
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script,
+        '-TimeoutSec',
+        String(timeoutSec),
+        '-ExcludePids',
+        excludePids.join(','),
+        '-DingTalkPids',
+        dingtalkClientPids(),
+      ],
       { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
     );
     // 脚本早死（Add-Type 失败等）必须留痕：否则「弹窗还是没抬起来」时无从排查。
@@ -951,6 +1275,9 @@ function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | nul
     );
     return {
       stop(): void {
+        // 先取消置顶，再杀脚本：脚本是「每个句柄只处理一次」，被 kill 时 finally 不保证
+        // 执行。顺序不能反——先 kill 就没人记得哪些窗口被置顶了。
+        releaseDwsAuthConfirmWindows();
         try { child.kill(); } catch { /* already gone */ }
       },
     };
@@ -961,6 +1288,99 @@ function startDwsAuthWindowRaiser(durationMs: number): DwsAuthWindowRaiser | nul
       `授权弹窗抬升启动失败：${error instanceof Error ? error.message : String(error)}`,
     );
     return null;
+  }
+}
+
+/**
+ * 取消所有「DingTalk-Workspace」确认窗的置顶（授权结束时调用）。
+ *
+ * 抬升脚本会把确认窗设成置顶（否则会被模态授权窗压到后面）。授权结束后必须撤掉：
+ * 否则用户点了「取消登录」却没关掉那个小窗时，它会一直悬在所有应用最上面。
+ * 不依赖脚本来做——stop() 是直接 kill 进程，脚本里的 finally 不保证执行。
+ *
+ * 同步执行（stop() 是同步函数），给 PowerShell 加硬超时；任何失败只记日志，
+ * 不影响授权流程的收尾。非 win32 直接返回。
+ */
+function releaseDwsAuthConfirmWindows(): void {
+  if (process.platform !== 'win32') return;
+  try {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const psCandidates = [
+      join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      'powershell.exe',
+    ];
+    const psExe = psCandidates.find(c => c === 'powershell.exe' || existsSync(c)) ?? 'powershell.exe';
+    // 纯 ASCII。枚举顶层窗口，确认窗就 SetWindowPos(HWND_NOTOPMOST)，不激活、不动位置。
+    // 只处理带置顶标记的窗口，范围很小。确认窗的识别与抬升脚本一致：标题含关键字
+    // （旧版钉钉），或属于钉钉进程的 Qt 工具窗且尺寸 400x500（新版钉钉，标题只叫 DingTalk）。
+    // 只取消置顶、不关窗：关不关由用户（点「取消登录」）或钉钉客户端自己决定。
+    const ps = String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinUnTop {
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+  public delegate bool EnumProc(IntPtr h, IntPtr lp);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  public static readonly IntPtr NOTOPMOST = new IntPtr(-2);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L; public int T; public int R; public int B; }
+  static bool InList(uint pid, string list) {
+    if (string.IsNullOrEmpty(list)) return false;
+    foreach (string part in list.Split(',')) {
+      uint x;
+      if (uint.TryParse(part.Trim(), out x) && x == pid) return true;
+    }
+    return false;
+  }
+  public static int Release(string part, string dingtalkPids) {
+    int n = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr lp) {
+      if (!IsWindowVisible(h)) return true;
+      if ((GetWindowLong(h, -20) & 0x00000008) == 0) return true;
+      StringBuilder sb = new StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      bool byTitle = sb.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0;
+      if (!byTitle) {
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        if (!InList(pid, dingtalkPids)) return true;
+        StringBuilder c = new StringBuilder(256);
+        GetClassNameW(h, c, 256);
+        if (!c.ToString().StartsWith("Qt")) return true;
+        RECT r; GetWindowRect(h, out r);
+        if (!((r.R - r.L == 400) && (r.B - r.T == 500))) return true;
+      }
+      if (SetWindowPos(h, NOTOPMOST, 0, 0, 0, 0, 0x0013)) n++;
+      return true;
+    }, IntPtr.Zero);
+    return n;
+  }
+}
+'@
+$r = [WinUnTop]::Release('${DWS_WINDOW_RAISE_TITLE}', '${dingtalkClientPids()}')
+Write-Output ("untop=" + $r)
+`;
+    const result = spawnSync(
+      psExe,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+      { encoding: 'utf-8', timeout: 8000, windowsHide: true },
+    );
+    const out = (result.stdout || '').trim();
+    const err = (result.stderr || '').trim();
+    coworkLog(
+      'INFO',
+      'dingtalk-dws',
+      `授权结束，已取消确认窗置顶 · ${out || '(无输出)'}${err ? ` · stderr=${err.slice(0, 200)}` : ''}${result.error ? ` · error=${result.error.message}` : ''}`,
+    );
+  } catch (error) {
+    coworkLog('WARN', 'dingtalk-dws', `取消确认窗置顶失败（不影响授权）：${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

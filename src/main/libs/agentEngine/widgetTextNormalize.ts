@@ -33,6 +33,13 @@ const PROP_ALTERNATION = TEXT_STYLE_PROPS.join('|');
  */
 const BROKEN_FOLLOWED_BY_SEMICOLON_RE = new RegExp(`;(${PROP_ALTERNATION})\\s*=\\s*"([^";]*)"(?=;)`, 'gi');
 const BROKEN_AT_END_RE = new RegExp(`;(${PROP_ALTERNATION})\\s*=\\s*"([^";]*)"`, 'gi');
+/**
+ * 另一种写坏法（2026-11-30 诊断包 ab1cc7b3「耳机选购筛选链路」）：开了引号却没闭合，后面的声明接着
+ * 写进去了 —— `…;text-anchor="middle;dominant-baseline:central">`。浏览器把 `="` 的引号当成 style 的
+ * 收尾，居中和基线两条声明一起丢，「是 / 否」标签全部左对齐、偏离出边。去掉那个引号、`=` 改 `:`，
+ * 后面的声明与 style 原本的收尾引号保持不动。只在后面紧跟一条 `名称:值` 声明时才改。
+ */
+const BROKEN_UNCLOSED_RE = new RegExp(`;(${PROP_ALTERNATION})\\s*=\\s*"([^";\\s]+);(?=\\s*[a-z-]+\\s*:[^"]*")`, 'gi');
 
 /** 只在 style="…" 之后的片段里改，标签前面的独立属性（如 `text-anchor="middle"`）不动。 */
 const fixTag = (tag: string): { tag: string; fixed: number } => {
@@ -41,6 +48,10 @@ const fixTag = (tag: string): { tag: string; fixed: number } => {
   const head = tag.slice(0, styleStart);
   let tail = tag.slice(styleStart);
   let fixed = 0;
+  tail = tail.replace(BROKEN_UNCLOSED_RE, (_whole, prop: string, value: string) => {
+    fixed += 1;
+    return `;${prop}:${value};`;
+  });
   tail = tail.replace(BROKEN_FOLLOWED_BY_SEMICOLON_RE, (_whole, prop: string, value: string) => {
     fixed += 1;
     return `;${prop}:${value}`;

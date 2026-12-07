@@ -137,7 +137,11 @@ import {
   type SiteUpdateAccessStatusInput,
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
-import { SkillWorkshopIpcChannel, type SkillWorkshopSettings } from '../shared/skills/workshop';
+import {
+  SkillWorkshopIpcChannel,
+  type SkillHistoryScanFinishedPayload,
+  type SkillWorkshopSettings,
+} from '../shared/skills/workshop';
 import { SkinIpc } from '../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -273,10 +277,12 @@ contextBridge.exposeInMainWorld('electron', {
     /**
      * 【2026-10-31】引擎 cron 自动扫描完成事件（主→渲染单向推送）。
      * 渲染层用它把「引擎自己扫出了新提案」接到工坊列表刷新上，见 shared/skills/workshop.ts
-     * 里 HistoryScanFinished 通道的注释。返回退订函数，与其他 on* 一致。
+     * 里 HistoryScanFinished 通道的注释。
+     * 【2026-12-04】载荷带上本次扫描的增量（审阅会话数 / 提案数 / 扫描工作区数），
+     * 空转扫描三个数都是 0，渲染层据此跳过刷新。返回退订函数，与其他 on* 一致。
      */
-    onHistoryScanFinished: (callback: (data: { agentId?: string }) => void) => {
-      const handler = (_event: unknown, data: { agentId?: string }) => callback(data);
+    onHistoryScanFinished: (callback: (data: SkillHistoryScanFinishedPayload) => void) => {
+      const handler = (_event: unknown, data: SkillHistoryScanFinishedPayload) => callback(data);
       ipcRenderer.on(SkillWorkshopIpcChannel.HistoryScanFinished, handler);
       return () => ipcRenderer.removeListener(SkillWorkshopIpcChannel.HistoryScanFinished, handler);
     },

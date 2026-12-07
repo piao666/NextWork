@@ -51,7 +51,7 @@ test('employee cascade url uses the production backend directly', () => {
   mockTestMode(false);
 
   expect(getEmployeeCascadeUrl()).toBe(
-    'https://nextclaw-server.maas.com.cn/api/admin/digital-employee/primary-category/cascade',
+    'https://konikoni-server.zoellent.com/api/admin/digital-employee/primary-category/cascade',
   );
 });
 
@@ -59,6 +59,6 @@ test('employee cascade url uses the test backend directly', () => {
   mockTestMode(true);
 
   expect(getEmployeeCascadeUrl()).toBe(
-    'https://nextclaw-server-test.maas.com.cn/api/admin/digital-employee/primary-category/cascade',
+    'https://konikoni-server-test.zoellent.com/api/admin/digital-employee/primary-category/cascade',
   );
 });

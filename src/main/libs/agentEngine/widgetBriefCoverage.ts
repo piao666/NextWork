@@ -321,7 +321,22 @@ export const findBriefCoverageIssues = (input: BriefCoverageInput): BriefCoverag
   if (!isPlainFlowBrief(input.brief, input.title)) return [];
   const chains = parseBriefSkeleton(input.brief);
   const drawnTexts = [...input.texts, ...input.nodes.map(node => node.label)].filter(Boolean);
-  if (drawnTexts.length === 0) return [];
+  const required = new Map<string, string>();
+  for (const chain of chains) {
+    for (const token of chain) if (token?.role === 'node') required.set(token.key, token.name);
+  }
+  if (required.size < 3) return [];
+  // 图上一个字都没有：不是「换了说法」，是节点整块没画（2026-12-02 诊断包 832d2314：改图时出图
+  // 模型只交回了连线，下面「大半对不上不报」会把它当成换说法放过，整图报 0 个问题）。
+  if (drawnTexts.length === 0) {
+    const names = [...required.values()];
+    return [{
+      kind: 'node-missing',
+      severe: true,
+      description: `图上没有任何文字：说明书里的 ${names.length} 个节点（${names.slice(0, 6).map(name => `「${name}」`).join('')}${names.length > 6 ? '等' : ''}）`
+        + '一个都没有画出来，只剩连线。请按说明书画出全部节点框并在框内写上节点名，输出完整代码。',
+    }];
+  }
   const nodeBoxOf = new Map<string, number>();
   const resolveNode = (token: SkeletonToken): number => {
     if (!nodeBoxOf.has(token.key)) nodeBoxOf.set(token.key, matchNode(token.name, input.nodes));
@@ -336,12 +351,6 @@ export const findBriefCoverageIssues = (input: BriefCoverageInput): BriefCoverag
     if (index < 0) return false;
     return token.role === 'maybe' || nodeNameScore(token.name, input.nodes[index].label) === 1;
   };
-
-  const required = new Map<string, string>();
-  for (const chain of chains) {
-    for (const token of chain) if (token?.role === 'node') required.set(token.key, token.name);
-  }
-  if (required.size < 3) return [];
 
   const issues: BriefCoverageIssue[] = [];
   const missing = [...required.entries()]

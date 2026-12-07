@@ -1,12 +1,14 @@
 import { CanvasDataLabelGeometry, CanvasLabelGeometry, CanvasLayoutLimits } from '../../../shared/canvas/constants';
 import { readCanvasDocumentHtmlFromDisk } from '../canvasDocumentFetcher';
 import { type AxisScaleIssue, findAxisScaleIssues } from './widgetAxisScale';
+import { type BarAxisOverlapIssue, findBarAxisOverlapIssues } from './widgetBarAxisOverlap';
 import { type BriefCoverageIssue, type BriefCoverageNode, findBriefCoverageIssues } from './widgetBriefCoverage';
 import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
 import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetDataMarkBounds';
 import { findLaneAssignmentIssues, type LaneAssignmentIssue } from './widgetLaneAssignment';
 import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
+import { findTextCoverupIssues, type TextCoverupIssue } from './widgetTextCoverup';
 
 /**
  * Canvas Widget 几何校验（2026-11-16 新增）。
@@ -39,6 +41,7 @@ import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometr
  *  15. 流程图漏画说明书里的节点 / 连线、节点框里没有文字（2026-11-26 会话 5c1b705d；见 widgetBriefCoverage、
  *      validateSvgAgainstBrief）
  *  16. 泳道图节点画进了说明书没指定的泳道（2026-11-27 会话 6b3aed25；见 widgetLaneAssignment）
+ *  17. 数据柱盖住 y 轴刻度（2026-12-02 诊断包 d922c759：首根强调柱排到轴左边；见 widgetBarAxisOverlap）
  *
  * 不查：颜色、token、语义 —— 那些提示词已覆盖且不影响可读性。
  */
@@ -51,6 +54,8 @@ interface SvgTextElement {
   anchor: 'start' | 'middle' | 'end';
   /** 估算 bbox：x, y, width, height（y 是基线，bbox 上移 fontSize*0.8）。 */
   bbox: { x: number; y: number; w: number; h: number };
+  /** 在 SVG 源码里的位置：书写顺序即绘制顺序，后写的盖在上面（见 widgetTextCoverup）。 */
+  offset: number;
 }
 
 interface SvgRectElement {
@@ -103,7 +108,9 @@ export interface CanvasGeometryIssue {
     | AxisScaleIssue['kind']
     | DataMarkBoundsIssue['kind']
     | BriefCoverageIssue['kind']
-    | LaneAssignmentIssue['kind'];
+    | LaneAssignmentIssue['kind']
+    | TextCoverupIssue['kind']
+    | BarAxisOverlapIssue['kind'];
   description: string;
   /**
    * 给写说明书的对话模型看的说法（不带坐标，点名节点文字）；formatGeometryIssuesForBrief 优先用它。
@@ -308,6 +315,7 @@ export const parseTextElements = (svg: string): SvgTextElement[] => {
         fontSize,
         anchor,
         bbox: { x: x - bboxH / 2, y: y - width / 2, w: bboxH, h: width },
+        offset,
       });
       continue;
     }
@@ -321,6 +329,7 @@ export const parseTextElements = (svg: string): SvgTextElement[] => {
       fontSize,
       anchor,
       bbox: { x: bboxX, y: bboxY, w: width, h: bboxH },
+      offset,
     });
   }
   return texts;
@@ -2315,6 +2324,8 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const dataLabels = analyzeDataPointLabels(svg, texts);
   const isDataChart = /<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg);
   issues.push(...findTextTextOverlaps(texts, dataLabels.hints, isDataChart));
+  // 先写的文字被后画的实心色块盖住、且没有重写（见 widgetTextCoverup）。
+  issues.push(...findTextCoverupIssues(svg, texts));
   issues.push(...dataLabels.issues);
   issues.push(...findDataLineThroughText(svg, texts));
   issues.push(...findConnectorEndpointIssues(svg));
@@ -2331,6 +2342,9 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
   const axisReportedOutside = axisIssues.some(issue => issue.kind === 'data-outside-plot');
   issues.push(...findDataMarkBoundsIssues(svg)
     .filter(issue => !(axisReportedOutside && issue.kind === 'data-mark-outside-plot')));
+  // 柱盖住 y 轴刻度：「文字压框」跳过带 data-x 的柱、「文字压线」只查带箭头的连线、刻度贴轴被放行，
+  // 三条都看不见这种错（2026-12-02 诊断包 d922c759）。
+  issues.push(...findBarAxisOverlapIssues(svg));
   // 放最前：反馈只列前 8 条，整图级问题不能被几十条局部问题挤掉。
   issues.unshift(...findCanvasScaleIssues(svg, viewW, texts));
   return issues;
@@ -2421,8 +2435,10 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'axis-tick-misplaced': 'y 轴有刻度位置与数值不成比例',
   'axis-ticks-uneven': 'y 轴刻度间距不等',
   'data-outside-plot': '数据点 / 柱子跑出绘图区',
+  'data-bar-over-axis-label': '柱子盖住了 y 轴刻度',
   'data-mark-outside-plot': '数据点 / 折线跑出绘图区、末端被裁掉（y 轴刻度没画够）',
   'data-annotation-missing': '数据点 / 柱没写 data-x / data-y 标注',
+  'text-covered-by-later-shape': '后画的强调色块盖住了原来的文字',
   'node-empty': '有节点框里没有文字（空框）',
   'node-missing': '说明书里的节点没有画出来',
   'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',

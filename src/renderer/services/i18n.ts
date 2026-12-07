@@ -2643,11 +2643,30 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     // [2026-11-11 W1-4] 与 main/i18n 同步加了「或系统刚从睡眠唤醒」成因（1111 诊断
     // 包 04:26 实锤：host-thaw 唤醒渠道重启也会世代翻转杀轮）。两份中文文案必须
     // 一字不差（main 侧 t() 缺词条会落 key 字面量）。
-    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
+    // [2026-12-02 用户拍板] 「稍后会自动重试，无需操作」删掉（无自动重试认领这类
+    // 失败，见 main/i18n.ts 同条注释）；文案改指 warning 上的「重试」。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，或系统刚从睡眠唤醒，AI 引擎重启了一下，这一轮被中断。请点击重试。',
     // 2026-11-11 用户拍板：文案与定时任务详情页（coworkErrorCronRunNoResult）统一 ——
     // 同一个引擎原文 `cron: job interrupted by gateway restart` 被会话侧与详情页按
     // 两个 key 渲染，统一成同一句话。与 main 侧同句，改一处必须改另一处。
     coworkErrorCronRunInterruptedByRestart: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 普通对话轮被应用退出 / 重启打断（不是定时任务）。只由主进程 resetRunningSessions
+    // 补标时落库，没有引擎原文可归类。与 main 侧同句，改一处必须改另一处。
+    coworkErrorTurnInterruptedByAppRestart: '这一轮没有跑完，也没有返回结果：运行过程中应用退出或被重启，任务被中断。可以点「重试」重新执行。',
+    // 普通对话轮跑满客户端硬上限被停掉（2026-12-03 诊断包「docx 简述周五北京天气-超时
+    // 无模型名」）。{minutes} 由主进程落库时替换（取自 agentTimeoutSeconds）。
+    // 判定靠落库的 errorKey（见 hasNamedCause 首行），这里的文案只用于展示与兜底比对，
+    // 与 main 侧同句同占位符，改一处必须改另一处。
+    coworkErrorTurnTimedOut: '这一轮没有跑完，也没有产出任何结果：任务运行超过 {minutes} 分钟仍未结束，已自动停止，通常是其中某一步卡住一直没返回。可以继续对话，让它从中断处接着做；或点「重试」重新执行。',
+    // 定时任务这一轮在 isolated agent 准备阶段被引擎启动看门狗掐掉（引擎原文
+    // `cron: isolated agent setup timed out before runner start`，2026-12-01 诊断包
+    // e9832650）。**模型从未被调用**。与 main 侧同句，改一处必须改另一处 ——
+    // hasNamedCause 靠落库 errorKey 判定，但两表漂移仍会让 isNamedCauseCopy 失配。
+    coworkErrorCronSetupTimeout: '本次定时任务未能开始执行：AI 引擎还在准备中，等待超时，模型尚未被调用。常见原因是应用刚启动或引擎正忙，请稍后重试。',
+    // 定时任务归属的数字员工已被删除（引擎原文 `cron job agent is unavailable:
+    // <agentId>`，2026-12-03 诊断包 e9832650，用户拍板）。**模型从未被调用**。
+    // 与 main 侧同句，改一处必须改另一处。
+    coworkErrorCronAgentDeleted: '本次定时任务未能执行：它原本由一个已被删除的数字员工执行，模型尚未被调用。更换模型也无法解决，任务已自动停止。请编辑任务，改选其他数字员工后再重新开启。',
     // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
     // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
     // 与 main 侧同句，改一处必须改另一处。
@@ -4768,6 +4787,10 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     scheduledTasksCreateFailed: '创建任务失败',
     scheduledTasksUpdateFailed: '更新任务失败',
     scheduledTasksDeleteFailed: '删除任务失败',
+    // [2026-12-03] 删除请求进行中 / 引擎没在超时内回应。此前确认框点完立刻关闭、
+    // 界面无任何表示，30 秒后才弹「gateway request timeout for cron.remove」。
+    scheduledTasksDeleting: '正在删除…',
+    scheduledTasksDeleteEngineNoResponse: '删除任务失败：AI 引擎暂时没有响应。请稍等片刻后重试；如果反复失败，请重启应用后再删除。',
     scheduledTasksToggleFailed: '切换任务状态失败',
     scheduledTasksRunFailed: '运行任务失败',
     scheduledTasksStopFailed: '停止任务失败',
@@ -7685,10 +7708,23 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被
     // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
     // [2026-11-11 W1-4] 与中文段同步补 "system woke from sleep" 成因。
+    // [2026-12-02] 与中文同步：不再承诺自动重试，改指 warning 上的「重试」。
     coworkErrorRuntimeReloaded:
-      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. It will retry automatically — no action needed.',
+      'The AI engine restarted after a configuration or plugin update, or after the system woke from sleep, so this run was interrupted. Click Retry to run it again.',
     // 2026-11-11: unified with coworkErrorCronRunNoResult (same engine source text).
     coworkErrorCronRunInterruptedByRestart: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    // A regular chat turn (not a scheduled task) cut off by the app quitting or
+    // restarting. Same wording as the main-process table.
+    coworkErrorTurnInterruptedByAppRestart: 'This turn did not finish and returned no result: the app was closed or restarted while it was running, so the task was interrupted. Click "Retry" to run it again.',
+    // A regular chat turn stopped by the client hard time limit. {minutes} is
+    // substituted by the main process when the message is stored (single braces —
+    // the main-process t() only replaces that form). Same wording as the
+    // main-process table.
+    coworkErrorTurnTimedOut: 'This turn did not finish and produced no result: it was still running after {minutes} minutes and was stopped, usually because one step stalled with no response. Continue the conversation to resume from where it stopped, or click "Retry" to run it again.',
+    // Engine startup watchdog killed the isolated agent before the model was ever
+    // called. Same wording as the main-process table.
+    coworkErrorCronSetupTimeout: 'This scheduled run could not start: the AI engine was still preparing and timed out before the model was called. This usually happens right after the app starts or while the engine is busy — please try again later.',
+    coworkErrorCronAgentDeleted: 'This scheduled task could not run: the digital employee it was assigned to has been deleted, so the model was never called. Switching models will not fix this, and the task has been stopped automatically. Edit the task, choose another digital employee, then turn it back on.',
     // Delivery-stage channel unavailable: the task DID run to completion and its reply
     // is already in the conversation — only "send it to the channel" failed.
     coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',
@@ -9855,6 +9891,8 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     scheduledTasksCreateFailed: 'Failed to create task',
     scheduledTasksUpdateFailed: 'Failed to update task',
     scheduledTasksDeleteFailed: 'Failed to delete task',
+    scheduledTasksDeleting: 'Deleting…',
+    scheduledTasksDeleteEngineNoResponse: 'Failed to delete the task: the AI engine is not responding. Wait a moment and try again; if it keeps failing, restart the app and delete it again.',
     scheduledTasksToggleFailed: 'Failed to toggle task',
     scheduledTasksRunFailed: 'Failed to run task',
     scheduledTasksStopFailed: 'Failed to stop task',

@@ -27,6 +27,21 @@ export const MANUAL_ONLY_MODELS: Model[] = [
   },
 ];
 
+/**
+ * 服务端清单并上手选专用模型。服务端已下发同 id 的条目时以服务端那条为准、
+ * 不再追加静态条目（2026-12-02 会话 cf85302b 报障）：服务端后来开始下发
+ * xjyh-ds-flash（带 iconUrl / 倍率 / 分组），静态条目若照样追加，redux 里就有
+ * 两条同 id 的服务端模型 —— 选择器两处都打勾，消息底部按裸 id 解析撞上歧义
+ * 返回 null，图标回落成通用立方体。
+ */
+export function mergeManualOnlyModels(serverModels: Model[]): Model[] {
+  const deliveredIds = new Set(serverModels.map(model => model.id));
+  return [
+    ...serverModels,
+    ...MANUAL_ONLY_MODELS.filter(model => !deliveredIds.has(model.id)),
+  ];
+}
+
 export function getServerModelCategory(model: Model): ServerModelCategory | null {
   if (model.group === '3') return '顶级模型';
   if (model.group === '2') return '主力模型';
@@ -55,6 +70,9 @@ export function getModelSelectorModels(availableModels: Model[]) {
   });
 
   const orderedServerModels = SERVER_MODEL_CATEGORIES.flatMap(category => serverModelsByCategory[category]);
+  // 「自部署模型」小节只列服务端分组里还没出现的手选专用模型，避免同一模型列两遍。
+  const categorizedIds = new Set(orderedServerModels.map(model => model.id));
+  const manualOnlyModels = MANUAL_ONLY_MODELS.filter(model => !categorizedIds.has(model.id));
   const isRestricted = (model: Model) => (
     model.accessible === false && model.providerKey !== ProviderName.LobsteraiServer
   );
@@ -67,6 +85,7 @@ export function getModelSelectorModels(availableModels: Model[]) {
     serverModels,
     userModels,
     serverModelsByCategory,
+    manualOnlyModels,
     orderedModels: serverModels.length > 0
       ? [...orderedServerModels, ...orderedUserModels]
       : [

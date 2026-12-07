@@ -96,17 +96,28 @@ export async function collectSkillHistoryScanBatch(params: {
   const maxTranscriptChars = params.maxTranscriptChars;
   let blockedByActive = false;
   let transcriptChars = 0;
+  // 2026-11-30 线上事故：这里原来是「遇到进行中的会话直接 break」。候选按时间倒序，
+  // 最新（往往正在跑）的排第一 ⇒ 一个在跑的会话把排在它后面所有**已结束、本可审阅**
+  // 的会话全部挡住，整批取到 0 个（Intel Mac 测试机实测：xlsx 已 confirmed 3 族过杆，
+  // 拨开关时其中一个会话在跑 ⇒ 142ms 空转；算法口径「≥3 个 confirmed 会话即触发」
+  // 被这一道实现细节架空）。
+  //
+  // 改为「跳过进行中的，继续往后取」。两条原设计的保证一条不动：
+  // ① 被跳过的会话**不进 `considered`** ⇒ 游标不越过它，下一轮仍在候选范围内；
+  // ② `blockedByActive` 照旧如实上报 ⇒ `resolveSkillHistoryScanWindowExhausted`
+  //    判「窗口没扫完」，窗口起点粘住不清空（见 history-scan-candidates.ts）。
+  // 代价只是这个会话晚一轮被审（等它结束），不再连累后面已结束的会话。
   for (const candidate of params.candidates.slice(0, HISTORY_SCAN_MAX_CANDIDATES)) {
     if (params.isSessionActive?.(candidate)) {
       blockedByActive = true;
-      break;
+      continue;
     }
     const session = await params.readSession(candidate);
     // An active run can claim the session while its transcript is being read.
     // Stop before advancing the cursor so a later scan sees a stable snapshot.
     if (params.isSessionActive?.(candidate)) {
       blockedByActive = true;
-      break;
+      continue;
     }
     if (
       session &&

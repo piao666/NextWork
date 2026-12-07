@@ -17,6 +17,56 @@ describe('buildMediaGenerationTurnInstruction', () => {
     expect(instruction).not.toContain('lobsterai_skin_manage');
   });
 
+  // 2026-12-03 诊断包 014df178：模型为凑「约 5MB」在同一轮主动生成两次。
+  test('tells the model not to regenerate an image in the same turn just to hit a stated requirement', () => {
+    const instruction = buildMediaGenerationTurnInstruction({
+      mode: 'image',
+      imageModelId: 'qwen-image-2.0-pro',
+    }, false, undefined, '生成一个5M的图片');
+
+    expect(instruction).toContain('exactly once with action="generate" when the user asks for one image');
+    expect(instruction).toContain('do NOT generate again to correct it');
+    expect(instruction).toContain('actual file size and dimensions');
+    expect(instruction).toContain('ONLY when the first call failed with an error, the user asked for multiple images, or the user explicitly asked you to redo it');
+    expect(instruction).toContain('cannot be hit by retrying');
+    // 皮肤套装走的是另一套两件套流程，不该被这条单件交付规则覆盖。
+    expect(instruction).not.toContain('two-asset');
+  });
+
+  test('applies the same no-regenerate rule to video generation', () => {
+    const instruction = buildMediaGenerationTurnInstruction({
+      mode: 'video',
+      videoModelId: 'video-model',
+    }, false, undefined, '生成一段5秒的视频');
+
+    expect(instruction).toContain('exactly once with action="generate" when the user asks for one video');
+    expect(instruction).toContain('do NOT generate again to correct it');
+    expect(instruction).toContain('ONLY when the first call failed with an error, the user asked for multiple videos, or the user explicitly asked you to redo it');
+  });
+
+  // 2026-12-03 诊断包 902972c1：模型把 4 秒写成了 `duration: 4`（参数名应为
+  // `durationSeconds`），上游用了默认时长；模型最后还照着用户要求回答「时长4秒」。
+  test('names the durationSeconds argument for video length and requires reporting the actual duration', () => {
+    const instruction = buildMediaGenerationTurnInstruction({
+      mode: 'video',
+      videoModelId: 'doubao-seedance-2-0-260128',
+    }, false, undefined, '生成4秒小猫捉鱼的视频');
+
+    expect(instruction).toContain('pass it with the argument `durationSeconds`');
+    expect(instruction).toContain('Do NOT use `duration` or any other argument name');
+    expect(instruction).toContain('under "Actual duration"');
+    expect(instruction).toContain('never repeat the requested duration as if it were the actual one');
+  });
+
+  test('does not add the video duration argument rule to image generation', () => {
+    const instruction = buildMediaGenerationTurnInstruction({
+      mode: 'image',
+      imageModelId: 'image-model',
+    }, false, undefined, '生成一张海报');
+
+    expect(instruction).not.toContain('`durationSeconds`');
+  });
+
   test('does not override an explicitly requested media skill with the built-in tool', () => {
     const instruction = buildMediaGenerationTurnInstruction(
       { mode: 'image', imageModelId: 'g-image-2' },

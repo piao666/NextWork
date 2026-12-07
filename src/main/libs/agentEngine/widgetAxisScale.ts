@@ -1,4 +1,6 @@
+import { dedupeBars } from './widgetBarDedupe';
 import { parseDisplayNumber } from './widgetBarScaleFix';
+import { type AxisBarBox, isBarTopLabel, resolvePlot } from './widgetPlotBounds';
 
 /**
  * 数据点 / 柱顶与所属 y 轴刻度的比例尺校验（2026-11-25 新增）。
@@ -21,7 +23,8 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  *   - 该系列的数值不远超所属轴刻度范围（超出一个刻度跨度以上）、且不全挤在轴底（排除「轴是万、data-y 写亿」
  *     这类单位不一致）；只略超出刻度范围的值不核对点位，改报一条 `data-out-of-axis-range`（轴没画够）；
  *   - 没写 data-axis 的元素若与另一侧刻度吻合，视为漏标轴，不报；
- *   - 堆叠柱（同一 data-x 的柱横向重叠）不查柱顶：上段柱顶是累计值，不是自身 data-y。
+ *   - 堆叠柱（同一 data-x 的柱横向重叠）不查柱顶：上段柱顶是累计值，不是自身 data-y；
+ *     同一根柱的重复绘制（强调色叠画，类目 / 数值 / 几何全同）先去重，不算堆叠（见 widgetBarDedupe）。
  *
  * 2026-11-26 诊断包 72900738（连续 8 天评分 6.0…6.7）：首版刻度 5.8–6.6、点按 5.9–6.7 算，
  * 报了「超出范围」+「点偏轴（cy 应为 …旧比例尺坐标）」。修复模型照抄旧坐标，第 8 天落到
@@ -74,6 +77,8 @@ type DataEl = {
   y: number;
   x0: number;
   x1: number;
+  /** 柱高（点为 0），仅用于识别重复绘制的柱。 */
+  h: number;
   side: Side;
   /** 自身或同系列元素显式写了 data-axis。 */
   explicitAxis: boolean;
@@ -136,19 +141,30 @@ const parseDataElements = (svg: string): DataEl[] => {
       const cx = numAttr(tag, 'cx');
       const cy = numAttr(tag, 'cy');
       if (cx == null || cy == null) continue;
-      elements.push({ ...common, kind: 'point', y: cy, x0: cx, x1: cx });
+      elements.push({ ...common, kind: 'point', y: cy, x0: cx, x1: cx, h: 0 });
     } else {
       const x = numAttr(tag, 'x');
       const y = numAttr(tag, 'y');
       const w = numAttr(tag, 'width');
       const h = numAttr(tag, 'height');
       if (x == null || y == null || w == null || h == null || value < 0) continue;
-      elements.push({ ...common, kind: 'bar', y, x0: x, x1: x + w });
+      elements.push({ ...common, kind: 'bar', y, x0: x, x1: x + w, h });
     }
   }
   // 同一系列只要有一个元素标了右轴，整个系列都算右轴（模型常只在部分元素上写全属性）。
   const rightSeries = new Set(elements.filter(e => e.side === 'right' && e.series).map(e => e.series));
   return elements.map(e => (e.series && rightSeries.has(e.series) ? { ...e, side: 'right' as const, explicitAxis: true } : e));
+};
+
+/** 去掉重复绘制的柱（强调色叠画同一根柱），点原样保留。 */
+const dedupeDataElements = (elements: DataEl[]): DataEl[] => {
+  const bars = elements.filter(e => e.kind === 'bar');
+  const { duplicates } = dedupeBars(bars.map(e => ({
+    element: e, label: e.label, series: e.series, raw: e.raw, x: e.x0, y: e.y, w: e.x1 - e.x0, h: e.h,
+  })));
+  if (duplicates.length === 0) return elements;
+  const dropped = new Set(duplicates.map(d => d.element));
+  return elements.filter(e => !dropped.has(e));
 };
 
 /**
@@ -241,10 +257,19 @@ const fitColumn = (column: TickText[]): AxisFit => {
 };
 
 /** 该侧的 y 轴刻度：同一列（x + 对齐方式相同）的纯数字文字，取成员最多、并列时离绘图区最近的一列。 */
-const findAxisFit = (ticks: TickText[], side: Side, plotLeft: number, plotRight: number): AxisFit | null => {
+const findAxisFit = (
+  ticks: TickText[],
+  side: Side,
+  plotLeft: number,
+  plotRight: number,
+  bars: readonly AxisBarBox[],
+): AxisFit | null => {
   const columns = new Map<string, TickText[]>();
   for (const tick of ticks) {
     if (side === 'left' ? tick.x >= plotLeft : tick.x <= plotRight) continue;
+    // 柱顶数值标签可能恰好写在刻度列上（2026-12-02 诊断包 d922c759：首根柱的「6」在 x=52），
+    // 与真刻度同列同值会让整列被判成「不是刻度」丢掉。
+    if (isBarTopLabel(tick, bars)) continue;
     const key = `${Math.round(tick.x)}|${tick.anchor}`;
     columns.set(key, [...(columns.get(key) ?? []), tick]);
   }
@@ -280,8 +305,21 @@ const AXIS_GUIDE = '每个系列只按自己所属一侧的刻度算位置：y =
 
 type Analysis = {
   elements: DataEl[];
+  /** 根上显式写的 `data-plot`（只用于「跑出绘图区」判定）。 */
   plot: Plot | null;
   axes: Record<Side, AxisFit | null>;
+};
+
+/**
+ * 找刻度列用的左右边界：根上的 `data-plot` 优先，缺了从轴线 / 网格线推（见 widgetPlotBounds）。
+ * 不能退回「数据元素的最左 / 最右 x」——2026-12-02 诊断包 d922c759 的首根柱排到了 y 轴左边
+ * （x=38，轴在 60），刻度列 x=52 因此被判成「绘图区内的文字」整列丢弃，左轴拟合不出来，
+ * 整张图的柱高错误被静默放过。确实认不出轴线时才退回元素范围（保持旧行为）。
+ */
+const resolvePlotBounds = (svg: string, elements: DataEl[]): { left: number; right: number } => {
+  const derived = resolvePlot(svg);
+  if (derived) return { left: derived.x0, right: derived.x1 };
+  return { left: Math.min(...elements.map(e => e.x0)), right: Math.max(...elements.map(e => e.x1)) };
 };
 
 /** 公共前置：不是柱状 / 折线数据图、分组带变换、没有带 data-x / data-y 的元素都返回 null。 */
@@ -292,16 +330,24 @@ const analyze = (rawSvg: string): Analysis | null => {
   if (/<g\b[^>]*\stransform\s*=\s*"[^"]*(?:translate|scale|matrix)/i.test(svg)) return null;
   const all = parseDataElements(svg);
   if (all.length === 0 || (kind != null && kind !== 'bar' && kind !== 'line')) return null;
-  const stacked = hasStackedBars(all.filter(e => e.kind === 'bar'));
-  const elements = stacked ? all.filter(e => e.kind === 'point') : all;
+  // 同一根柱重复绘制（强调色叠画）先去重，否则会被当成堆叠柱、整张图跳过（见 widgetBarDedupe）。
+  const deduped = dedupeDataElements(all);
+  const stacked = hasStackedBars(deduped.filter(e => e.kind === 'bar'));
+  const elements = stacked ? deduped.filter(e => e.kind === 'point') : deduped;
   if (elements.length === 0) return null;
   const plot = parsePlot(svg);
-  const { left, right } = plotBounds(plot, all);
+  const { left, right } = resolvePlotBounds(svg, all);
   const ticks = parseTickTexts(svg);
+  const barBoxes = all
+    .filter(element => element.kind === 'bar')
+    .map(element => ({ x: element.x0, y: element.y, w: element.x1 - element.x0, h: element.h }));
   return {
     elements,
     plot,
-    axes: { left: findAxisFit(ticks, 'left', left, right), right: findAxisFit(ticks, 'right', left, right) },
+    axes: {
+      left: findAxisFit(ticks, 'left', left, right, barBoxes),
+      right: findAxisFit(ticks, 'right', left, right, barBoxes),
+    },
   };
 };
 

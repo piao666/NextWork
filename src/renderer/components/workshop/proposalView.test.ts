@@ -1,15 +1,25 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import type { SkillProposalManifestEntry } from '../../../shared/skills/workshop';
+import type {
+  SkillProposalManifestEntry,
+  SkillProposalOptimizedDimensions,
+} from '../../../shared/skills/workshop';
 import { resolveInstalledSkillNameParts, skillService } from '../../services/skill';
 import type { Skill } from '../../types/skill';
 import {
   canShowRollbackAction,
+  capitalizeFirstLetter,
   dedupeProposals,
+  displayProposalChangeNote,
+  displayProposalDescription,
   displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
+  formatProposalDateTime,
+  formatProposalDetailContent,
   listStatusTextClass,
+  optimizedDimensionCount,
+  shouldShowScanBar,
 } from './proposalView';
 
 // skill.ts 的翻译兜底链只消费 authService.getAccessToken（须登录）；
@@ -279,7 +289,7 @@ describe('派生前缀回落：不该认的别认（反例同样来自真机）'
       description: 'Financial market data queries: stock quotes, index levels, sector '
         + 'performance, global markets.',
     });
-    expect(displayProposalHeading(proposal)).toBe('nextclaw-financial-query');
+    expect(displayProposalHeading(proposal)).toBe('Nextclaw-financial-query');
   });
 
   test('nextclaw-financial-query 也不挂到 stock-analyzer（正文点名但前缀不匹配）', () => {
@@ -295,7 +305,7 @@ describe('派生前缀回落：不该认的别认（反例同样来自真机）'
       title: 'Create nextclaw-financial-query',
       description: 'Financial market data queries: stock quotes, index levels, sector '
         + 'performance, global markets.',
-    }))).toBe('nextclaw-financial-query');
+    }))).toBe('Nextclaw-financial-query');
   });
 
   test('xlsx style inject 不挂到 xlsx（自身 slug 已从正文剔除，剩下的英文没提 xlsx）', () => {
@@ -309,7 +319,7 @@ describe('派生前缀回落：不该认的别认（反例同样来自真机）'
       title: 'Create xlsx style inject',
       description: 'Excel styling beyond SheetJS defaults: bold headers, colored backgrounds '
         + 'via JSZip post-processing.',
-    }))).toBe('xlsx style inject');
+    }))).toBe('Xlsx style inject');
   });
 
   test('diagram png export 不挂到 diagram-maker（正文点名了，但前缀对不上）', () => {
@@ -320,7 +330,7 @@ describe('派生前缀回落：不该认的别认（反例同样来自真机）'
       skillKey: 'diagram-png-export',
       title: 'Create diagram png export',
       description: 'Export diagram-maker SVG/HTML to PNG via headless browser screenshot.',
-    }))).toBe('diagram png export');
+    }))).toBe('Diagram png export');
   });
 
   test('node-script-execution 不挂到 node-* （真·新技能，两档全 miss）', () => {
@@ -335,7 +345,7 @@ describe('派生前缀回落：不该认的别认（反例同样来自真机）'
       title: 'Create node-script-execution',
       description: 'Node.js script execution in ESM projects: rename .js→.cjs, '
         + 'use PowerShell-native commands',
-    }))).toBe('node-script-execution');
+    }))).toBe('Node-script-execution');
   });
 });
 
@@ -348,7 +358,7 @@ describe('派生前缀回落的边界', () => {
       skillKey: 'pdf-advanced-layout',
       title: 'Create pdf-advanced-layout',
       description: 'Advanced pdf layout tweaks.',
-    }))).toBe('pdf-advanced-layout');
+    }))).toBe('Pdf-advanced-layout');
   });
 
   test('前缀必须断在分隔符上（pdf → pdfx-* 不认）', () => {
@@ -359,7 +369,7 @@ describe('派生前缀回落的边界', () => {
       skillKey: 'pdfdocx-merge',
       title: 'Create pdfdocx-merge',
       description: 'Merge pdfdocx files.',
-    }))).toBe('pdfdocx-merge');
+    }))).toBe('Pdfdocx-merge');
   });
 
   test('多个候选都命中时取最长的（docx-pptx 胜过 docx）', () => {
@@ -380,7 +390,8 @@ describe('派生前缀回落的边界', () => {
 
   test('已装技能表为空时（loadSkills 未完成）不崩，退回 title', () => {
     seedInstalled([]);
-    expect(displayProposalHeading(derivedProposal())).toBe('technology-search-domain-fallback');
+    // 2026-12-03：标题统一首字母大写 ⇒ 退回 title 时也是大写开头。
+    expect(displayProposalHeading(derivedProposal())).toBe('Technology-search-domain-fallback');
   });
 });
 
@@ -414,7 +425,8 @@ describe('displayProposalHeading 兜底', () => {
   test('命中时返回已装技能的英文名，与技能界面 first-line 同源', () => {
     seedInstalled([installedSkill('technology-search')]);
     const skillPage = resolveInstalledSkillNameParts({ id: 'technology-search', name: 'technology-search' });
-    expect(displayProposalHeading(derivedProposal())).toBe(skillPage.en);
+    // 2026-12-03：标题首字母大写 ⇒ 与技能页英文名只差「首字母」这一个字符的大小写。
+    expect(displayProposalHeading(derivedProposal())).toBe(capitalizeFirstLetter(skillPage.en));
   });
 
   test('查不到已装记录时退回 displayProposalTitle（剥掉 Create 前缀）', () => {
@@ -424,13 +436,33 @@ describe('displayProposalHeading 兜底', () => {
       skillName: 'node-script-execution',
       skillKey: 'node-script-execution',
       title: 'Create node-script-execution',
-    }))).toBe(displayProposalTitle('Create node-script-execution'));
+    }))).toBe(capitalizeFirstLetter(displayProposalTitle('Create node-script-execution')));
   });
 
   test('已装记录 name 为空（parts.en 兜底成空串）时退回 title，别让标题行消失', () => {
     // 构造：skillKey 仍能前缀命中，但 name 为空 ⇒ resolveSkillNameParts 返回 { en: '' }。
     seedInstalled([installedSkill('technology-search', { name: '' })]);
-    expect(displayProposalHeading(derivedProposal())).toBe('technology-search-domain-fallback');
+    expect(displayProposalHeading(derivedProposal())).toBe('Technology-search-domain-fallback');
+  });
+});
+
+describe('capitalizeFirstLetter —— 工坊标题的公共首字母大写', () => {
+  // 2026-12-03 用户：「首字母大写」+「建议用一个公共大写的方法」。
+  test('只大写第一个字母，其余字母原样保留（不是 Title Case）', () => {
+    expect(capitalizeFirstLetter('technology-search')).toBe('Technology-search');
+    expect(capitalizeFirstLetter('docx style inject')).toBe('Docx style inject');
+  });
+
+  test('开头已是大写或含连续大写时不被改写', () => {
+    expect(capitalizeFirstLetter('Technology Search')).toBe('Technology Search');
+    expect(capitalizeFirstLetter('PPT builder')).toBe('PPT builder');
+  });
+
+  test('开头不是拉丁字母（中文 / 数字 / 符号 / 空串）原样返回', () => {
+    expect(capitalizeFirstLetter('办公文档输出验证')).toBe('办公文档输出验证');
+    expect(capitalizeFirstLetter('4x4 photo grid')).toBe('4x4 photo grid');
+    expect(capitalizeFirstLetter('(draft) proposal')).toBe('(draft) proposal');
+    expect(capitalizeFirstLetter('')).toBe('');
   });
 });
 
@@ -448,3 +480,139 @@ describe('canShowRollbackAction —— 待处理态不显示「回退上一版�
     }
   });
 });
+
+describe('formatProposalDetailContent —— 看板详情正文 date 行换算成年月日时分秒', () => {
+  // 2026-12-01 用户：「看板里面详细：日期处理」——引擎把 ISO 串原样渲染在正文块顶部。
+  const head = (date: string): string =>
+    ['---', 'name: "stock-explorer"', 'description: "Quick market read."', 'status: proposal',
+      'version: "v3"', `date: ${date}`, '---', '', '# Stock Information Explorer', ''].join('\n');
+
+  test('date 行换成「年-月-日 时:分:秒」，按本机时区换算', () => {
+    const iso = '2026-12-01T09:13:06.261Z';
+    const out = formatProposalDetailContent(head(`"${iso}"`));
+    const lines = out.split('\n');
+    expect(lines[5]).toBe(`date: "${formatProposalDateTime(iso)}"`);
+    // 与 new Date(...) 的本机时区分量逐项一致（不写死时区，任何机器上跑都成立）。
+    const d = new Date(iso);
+    expect(lines[5]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+    expect(lines[5]).toContain(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+    // 毫秒与 Z 标记不再出现。
+    expect(lines[5]).not.toMatch(/[.Z]/);
+  });
+
+  test('frontmatter 其它行与正文逐字不动', () => {
+    const before = head('"2026-12-01T09:13:06.261Z"');
+    const after = formatProposalDetailContent(before);
+    const a = after.split('\n');
+    const b = before.split('\n');
+    expect(a.length).toBe(b.length);
+    a.forEach((line, index) => {
+      if (index !== 5) expect(line).toBe(b[index]);
+    });
+  });
+
+  test('只认行首的 date: —— 正文里的 date: 说明不碰', () => {
+    const content = head('"2026-12-01T09:13:06.261Z"')
+      + '\nupdated date: "2026-12-01T09:13:06.261Z"\n- date: "2026-12-01T09:13:06.261Z"\n';
+    const out = formatProposalDetailContent(content).split('\n');
+    expect(out[5]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+    expect(out[10]).toBe('updated date: "2026-12-01T09:13:06.261Z"');
+    // 列表项的 `- ` 前缀使 date 不在行首，但前导空白被允许 —— 断言其保持原样。
+    expect(out[11]).toBe('- date: "2026-12-01T09:13:06.261Z"');
+  });
+
+  test('无毫秒 / 带时区偏移的 ISO 串同样换算', () => {
+    const out = formatProposalDetailContent('---\ndate: "2026-12-01T17:13:06+08:00"\n---\n');
+    expect(out.split('\n')[1]).toBe(`date: "${formatProposalDateTime('2026-12-01T17:13:06+08:00')}"`);
+    const out2 = formatProposalDetailContent('---\ndate: "2026-12-01T09:13:06Z"\n---\n');
+    expect(out2.split('\n')[1]).toMatch(/^date: "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"$/);
+  });
+
+  test('值不是合法日期时保留引擎原文，不把这一行弄空', () => {
+    // 形状像 ISO 但月份越界 ⇒ Date.parse 为 NaN ⇒ 原样保留。
+    const bad = '---\ndate: "2026-13-45T09:13:06Z"\n---\n';
+    expect(formatProposalDetailContent(bad)).toBe(bad);
+  });
+
+  test('空内容 / 没有日期行时原样返回', () => {
+    expect(formatProposalDetailContent('')).toBe('');
+    const noDate = '---\nname: "x"\n---\n\nbody\n';
+    expect(formatProposalDetailContent(noDate)).toBe(noDate);
+  });
+
+  test('formatProposalDateTime 解析失败给空串', () => {
+    expect(formatProposalDateTime('not-a-date')).toBe('');
+    expect(formatProposalDateTime(undefined)).toBe('');
+  });
+});
+
+describe('displayProposalChangeNote —— 有 goal 显示「这次改了什么」，否则回退技能介绍', () => {
+  // 2026-12-03 技能进化描述文案优化：看板卡片 / 详情页顶部的描述读这个函数。
+  const entryLike = {
+    skillName: 'bid-doc-writer',
+    skillKey: 'bid-doc-writer',
+    description: 'Asset evaluation bid document',
+  };
+
+  test('record 带 goal ⇒ 原样返回 goal（两端空白去掉）', () => {
+    const goal = '交付前强制跑几何校验，越界/溢出/字号超限报错（原来要等交付后返工才发现）';
+    expect(displayProposalChangeNote({ goal: `  ${goal}  ` }, entryLike)).toBe(goal);
+  });
+
+  test('goal 为空串 / 纯空白 / 字段缺失 ⇒ 回退技能描述，与 displayProposalDescription 结果一致', () => {
+    const fallback = displayProposalDescription(entryLike);
+    expect(displayProposalChangeNote({ goal: '' }, entryLike)).toBe(fallback);
+    expect(displayProposalChangeNote({ goal: '   ' }, entryLike)).toBe(fallback);
+    expect(displayProposalChangeNote({}, entryLike)).toBe(fallback);
+  });
+
+  test('record 未到（inspect 未返回，undefined / null）⇒ 回退技能描述，不空白不报错', () => {
+    const fallback = displayProposalDescription(entryLike);
+    expect(displayProposalChangeNote(undefined, entryLike)).toBe(fallback);
+    expect(displayProposalChangeNote(null, entryLike)).toBe(fallback);
+    expect(fallback.length).toBeGreaterThan(0);
+  });
+});
+
+describe('optimizedDimensionCount / shouldShowScanBar —— 「本次已优化 N 个维度」', () => {
+  // 2026-12-04 算法定案：N = 进化前后分数有变化的维度个数，一个都没变则为 3。
+  test('记录上有 optimizedDimensions ⇒ 显示它的 count', () => {
+    expect(optimizedDimensionCount({ record: { optimizedDimensions: dims({ count: 1 }) } })).toBe('1');
+    expect(optimizedDimensionCount({ record: { optimizedDimensions: dims({ count: 3 }) } })).toBe('3');
+    expect(optimizedDimensionCount({ record: { optimizedDimensions: dims({ count: 7 }) } })).toBe('7');
+  });
+
+  test('详情还没加载回来（null）⇒ 显示 -- 占位，结果条照常显示（不先藏后现）', () => {
+    expect(optimizedDimensionCount(null)).toBe('--');
+    expect(shouldShowScanBar(null)).toBe(true);
+  });
+
+  test('详情已加载但没有这个字段（新建技能类提案 / 评分出错）⇒ 结果条整条不显示', () => {
+    expect(optimizedDimensionCount({ record: {} })).toBeNull();
+    expect(shouldShowScanBar({ record: {} })).toBe(false);
+    // 字段在但 count 不是数字（脏数据）同样按「算不出」处理，不显示 NaN。
+    expect(optimizedDimensionCount({ record: { optimizedDimensions: dims({ count: undefined }) } })).toBeNull();
+  });
+
+  test('count 为 0 也照常显示 0 —— 引擎不会给出 0（没变化时给 3），给了就如实显示', () => {
+    expect(optimizedDimensionCount({ record: { optimizedDimensions: dims({ count: 0 }) } })).toBe('0');
+    expect(shouldShowScanBar({ record: { optimizedDimensions: dims({ count: 0 }) } })).toBe(true);
+  });
+
+  test('不再读安全扫描的 info 条数（12-03 的临时取法已作废）', () => {
+    const legacy = { record: { scan: { info: 5 } } } as unknown as Parameters<typeof optimizedDimensionCount>[0];
+    expect(optimizedDimensionCount(legacy)).toBeNull();
+  });
+});
+
+/** 构造一条 optimizedDimensions（只关心 count，其余给合法的占位值）。`count` 如实保留传入的值。 */
+function dims(overrides: { count?: number }): SkillProposalOptimizedDimensions {
+  return {
+    changedCount: 0,
+    hintedDimensions: ['dim3', 'dim4', 'dim9'],
+    changedDimensions: [],
+    baselineScores: {},
+    candidateScores: {},
+    ...overrides,
+  } as SkillProposalOptimizedDimensions;
+}

@@ -13,7 +13,8 @@ import rehypeRaw from 'rehype-raw';
 import remarkMath from 'remark-math';
 
 import { useLocalFileRescue } from '../providers/LocalFileRescueProvider';
-import type { LocalFileRescueResolver } from '../services/artifactPathRescue';
+import { resolveFileLinkDisplayText } from '../services/artifactParser';
+import { buildCandidateFromLinkText, type LocalFileRescueResolver } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
@@ -665,6 +666,11 @@ const createMarkdownComponents = (
       const filePath = decodedPath || rawPath;
       const isDirectoryLink = looksLikeDirectory(filePath);
       const fileAppearance = getMarkdownFileLinkAppearance(filePath);
+      // 显示文字：模型把 percent-encode 的路径直接当链接文字写时（见
+      // resolveFileLinkDisplayText），换成文件名。只影响显示，点击仍走 filePath。
+      // 未命中时保持渲染 children，链接文字里的行内 Markdown（加粗等）不被降级成纯文本。
+      const displayText = resolveFileLinkDisplayText(linkText, filePath);
+      const linkLabel = displayText === linkText ? children : displayText;
       const shouldShowRevealInFolderAction = showRevealInFolderAction && !isDirectoryLink;
       // 「同名文件兜底」：模型手写的链接里目录可能被编错（现场见
       // services/artifactPathRescue.ts 顶部注释），打开失败后再按 basename 拉回真实
@@ -672,6 +678,13 @@ const createMarkdownComponents = (
       // 名字对不上或同名多份），此时行为与改动前完全一致。
       const rescuePath = (targetPath: string): string | null => (
         rescueLocalFilePath ? rescueLocalFilePath(targetPath) : null
+      );
+      // 「链接文字兜底」：href 打不开时，用 href 的目录 + 链接文字再拼一次（见
+      // buildCandidateFromLinkText）。现场（2026-11-30 会话 bbe2c7d4）：模型手写的链接
+      // 文字是完整文件名，href 的 percent-encode 却漏了一个字；文件是 exec 跑脚本生成的，
+      // 不在 write/edit 入参索引里，同名兜底够不着 —— 靠链接文字才拉得回来。
+      const candidateFromText = (targetPath: string): string | null => (
+        buildCandidateFromLinkText(targetPath, linkText)
       );
 
       const handleClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
@@ -699,6 +712,12 @@ const createMarkdownComponents = (
                 const rescuedResult = await window.electron.shell.openPath(rescued);
                 if (rescuedResult?.success) return;
               }
+              // 上文的目录不对时，回到 href 自己的目录，按链接文字再拼一次。
+              const textCandidate = candidateFromText(filePath);
+              if (textCandidate && textCandidate !== fallbackPath) {
+                const candidateResult = await window.electron.shell.openPath(textCandidate);
+                if (candidateResult?.success) return;
+              }
               console.error('Failed to open file (fallback):', fallbackPath, fallbackResult?.error);
               // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
               // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。这里传的是
@@ -711,7 +730,13 @@ const createMarkdownComponents = (
               const rescuedResult = await window.electron.shell.openPath(rescued);
               if (rescuedResult?.success) return;
             }
+            const textCandidate = candidateFromText(filePath);
+            if (textCandidate) {
+              const candidateResult = await window.electron.shell.openPath(textCandidate);
+              if (candidateResult?.success) return;
+            }
             console.error('Failed to open file:', filePath, result?.error);
+            // 报原路径：用户点的就是它，候选只是后台多试的一次。
             showShellFailureToast(result, 'openFileFailed', filePath);
           }
         } catch (error) {
@@ -765,6 +790,12 @@ const createMarkdownComponents = (
             return;
           }
 
+          // 链接文字兜底：回到 href 自己的目录，按链接文字再拼一次（见 candidateFromText）。
+          const textCandidate = candidateFromText(filePath);
+          if (textCandidate && await tryReveal(textCandidate)) {
+            return;
+          }
+
           showShellFailureToast(lastResult, 'showInFolderFailed', lastAttemptedPath);
         } catch (error) {
           console.error('Failed to show item in folder:', filePath, error);
@@ -793,7 +824,7 @@ const createMarkdownComponents = (
                 className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
               />
             )}
-            <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{children}</span>
+            <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{linkLabel}</span>
           </a>
           {shouldShowRevealInFolderAction && (
             <button

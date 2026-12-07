@@ -2541,6 +2541,31 @@ export const collectTurnMediaDisplayModel = (items: ConsolidatedItem[]): string 
   return model;
 };
 
+/**
+ * 这一轮**失败收尾**时实际使用的模型：取自轮内报错条上的 `metadata.model`。
+ *
+ * 【2026-12-03 用户反馈】「底下失败的时候没显示模型名称」。现场（诊断包「docx 简述周五
+ * 北京天气-超时无模型名」）：那一轮只有思考段、没有正文回复，随后超时。模型名只在
+ * 正文段创建时写入消息，思考段不带 —— 所以最后一条助手消息没有模型名，回合头部
+ * 那一行（「已完成 · 1h 0m」旁边）的模型名就是空的。
+ *
+ * 主进程现在会把这一轮的模型记在超时报错条上（见 openclawRuntimeAdapter 的
+ * handleChatAborted）；这里把它取出来作为回退。只认 `type: 'system'` 且带 `error`
+ * 的消息（报错条），不碰普通系统通知；与 collectTurnMediaDisplayModel 互不干扰
+ * （那个只看工具组）。
+ */
+export const collectTurnFailureDisplayModel = (items: ConsolidatedItem[]): string | null => {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.type !== 'system') continue;
+    const { metadata } = item.message;
+    if (!metadata?.error) continue;
+    const value = getMessageModelLabel(metadata);
+    if (value) return value;
+  }
+  return null;
+};
+
 const extractMediaPollStatus = (poll: ToolGroupItem): string | null => {
   const details = getMediaStatusDetails(poll);
   if (typeof details?.status === 'string' && details.status.trim()) {

@@ -230,16 +230,80 @@ describe('injectWidgetBaseline arc segment safety net', () => {
 });
 
 describe('chart hover script', () => {
+  type Box = { x0: number; x1: number; y0: number; y1: number; cx: number; cy: number };
   type Helpers = {
     nwNearestIndex: (centers: number[], x: number) => number;
     nwParseBox: (raw: string | null) => { x0: number; y0: number; x1: number; y1: number } | null;
     nwGroupByX: <T extends { x: string }>(items: T[]) => Array<{ x: string; items: T[] }>;
     nwTooltipPos: (px: number, py: number, w: number, h: number, vw: number, vh: number, gap: number) => { left: number; top: number };
     nwInferKind: (raw: string | null, els: Array<{ tag: string; pct?: boolean; dashed?: boolean }>) => string | null;
+    nwIsHorizontalBars: (boxes: Array<Box | null>) => boolean;
+    nwDedupeItems: <T extends { v: string; b: Box }>(items: T[]) => T[];
+    nwSplitPanels: <T extends { b: Box }>(groups: Array<{ x: string; items: T[] }>, pos: (it: T) => number) => Array<{ x: string; key: string; items: T[] }>;
+    nwPanelAxisX: (axisXs: number[], x0: number, fallback: number) => number;
   };
   const helpers = new Function(
-    `${CHART_HOVER_HELPERS_SOURCE};return {nwNearestIndex,nwParseBox,nwGroupByX,nwTooltipPos,nwInferKind};`,
+    `${CHART_HOVER_HELPERS_SOURCE};return {nwNearestIndex,nwParseBox,nwGroupByX,nwTooltipPos,nwInferKind,nwIsHorizontalBars,nwDedupeItems,nwSplitPanels,nwPanelAxisX};`,
   )() as Helpers;
+
+  // 2026-11-30 春节旅游「国内出游规模」：左右两个面板（人次 / 花费）各有 2025年、2026年两根柱，
+  // 按 data-x 分组后左右两根「2026年」被当成同一列 —— 高亮带横跨两个面板、提示框把人次与花费
+  // 当成同一类目的两个系列、右面板的数值回显画到了左面板的 y 轴上。
+  const bar = (x: number, y: number, w: number, h: number): Box => ({ x0: x, x1: x + w, y0: y, y1: y + h, cx: x + w / 2, cy: y + h / 2 });
+  const panelBars = [
+    { x: '2025年', b: bar(85, 140, 70, 160) },
+    { x: '2025年', b: bar(415, 138, 70, 162) },
+    { x: '2026年', b: bar(205, 109, 70, 191) },
+    { x: '2026年', b: bar(535, 107, 70, 193) },
+  ];
+
+  test('two side-by-side panels are not mistaken for horizontal bars', () => {
+    expect(helpers.nwIsHorizontalBars(panelBars.map(it => it.b))).toBe(false);
+  });
+
+  test('same category in two panels splits into separate columns', () => {
+    const split = helpers.nwSplitPanels(helpers.nwGroupByX(panelBars), it => it.b.cx);
+    expect(split.map(g => [g.x, g.items.map(it => it.b.x0)])).toEqual([
+      ['2025年', [85]], ['2025年', [415]], ['2026年', [205]], ['2026年', [535]],
+    ]);
+    expect(new Set(split.map(g => g.key)).size).toBe(4);
+  });
+
+  test('grouped bars of one category stay together', () => {
+    const grouped = [
+      { x: 'Q1', b: bar(100, 100, 20, 100) }, { x: 'Q1', b: bar(122, 120, 20, 80) },
+      { x: 'Q2', b: bar(200, 90, 20, 110) }, { x: 'Q2', b: bar(222, 110, 20, 90) },
+    ];
+    const split = helpers.nwSplitPanels(helpers.nwGroupByX(grouped), it => it.b.cx);
+    expect(split.map(g => g.items.length)).toEqual([2, 2]);
+    expect(split.map(g => g.key)).toEqual(['Q1', 'Q2']);
+  });
+
+  test('each panel echoes values on its own y axis', () => {
+    expect(helpers.nwPanelAxisX([60, 380], 535, 60)).toBe(380);
+    expect(helpers.nwPanelAxisX([60, 380], 205, 60)).toBe(60);
+    expect(helpers.nwPanelAxisX([], 535, 60)).toBe(60);
+  });
+
+  // 2026-11-30 春节旅游 Top10（横向条形图）：悬浮按竖向柱画，高亮带竖着横跨整根柱、准线垂到 x 轴中点。
+  test('horizontal bars: left-aligned, equal-height bars stacked in separate rows', () => {
+    const row = (y: number, w: number): Box => ({ x0: 56, x1: 56 + w, y0: y, y1: y + 22, cx: 56 + w / 2, cy: y + 11 });
+    expect(helpers.nwIsHorizontalBars([row(48, 470), row(86, 423), row(124, 376)])).toBe(true);
+    // 竖向柱：底边对齐、宽度一致，左边不对齐。
+    const col = (x: number, h: number): Box => ({ x0: x, x1: x + 36, y0: 340 - h, y1: 340, cx: x + 18, cy: 340 - h / 2 });
+    expect(helpers.nwIsHorizontalBars([col(89, 148), col(147, 121), col(205, 100)])).toBe(false);
+    // 只有一根、或两根在同一行（重复绘制）不算。
+    expect(helpers.nwIsHorizontalBars([row(48, 470)])).toBe(false);
+    expect(helpers.nwIsHorizontalBars([row(48, 470), row(48, 470)])).toBe(false);
+  });
+
+  test('duplicate emphasis bars are echoed once', () => {
+    const b: Box = { x0: 89, x1: 125, y0: 192, y1: 340, cx: 107, cy: 266 };
+    const items = [{ v: '70%', b, id: 'base' }, { v: '70%', b: { ...b }, id: 'emphasis' }];
+    expect(helpers.nwDedupeItems(items).map(it => it.id)).toEqual(['emphasis']);
+    const grouped = [{ v: '10', b, id: 'a' }, { v: '8', b: { ...b, x0: 130, x1: 166 }, id: 'b' }];
+    expect(helpers.nwDedupeItems(grouped)).toHaveLength(2);
+  });
 
   // 2026-11-25 诊断包 7cbfcb81：分组柱状图根上漏写 data-chart，悬浮无高亮、无准线。
   test('chart kind: declared kind wins, missing kind is inferred from data elements', () => {
@@ -268,6 +332,17 @@ describe('chart hover script', () => {
     const html = injectWidgetBaseline('<html><head></head><body></body></html>');
     const body = /<script data-nextwork-widget-chart-hover>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
     expect(() => new Function(body)).not.toThrow();
+  });
+
+  test('axis overlay is attached before badges measure their text', () => {
+    // getBBox() on a detached node returns all zeros in Chromium: the badge background collapses
+    // and only white text remains over the axis label.
+    const html = injectWidgetBaseline('<html><head></head><body></body></html>');
+    const body = /<script data-nextwork-widget-chart-hover>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+    const axisMove = body.slice(body.indexOf('const axisMove='), body.indexOf('const pieMove='));
+    const attach = axisMove.indexOf('svg.appendChild(ov)');
+    expect(attach).toBeGreaterThan(-1);
+    expect(attach).toBeLessThan(axisMove.indexOf('badge(ov,'));
   });
 
   test('nearest column picks the closest center', () => {

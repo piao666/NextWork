@@ -3,6 +3,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { PluginHookSkillProposalEvaluationOutcome } from "../../plugins/hook-types.js";
 import type { SkillScanFinding } from "../security/scanner.js";
 import type { SkillCollectionReconcileContext } from "./collection-contracts.js";
+import type { SkillProposalOptimizedDimensions } from "./rubric-compare-evaluator.js";
 
 /** Schema id for persisted skill workshop proposal records. */
 export const SKILL_WORKSHOP_SCHEMA = "openclaw.skill-workshop.proposal.v1" as const;
@@ -192,6 +193,13 @@ export type SkillProposalRecord = {
   evaluation?: SkillProposalEvaluation;
   goal?: string;
   evidence?: string;
+  /**
+   * 【2026-12-04 算法定案】「本次已优化 N 个维度」的数据来源：提案写入时对
+   * 「提案正文」与「磁盘上当前的 SKILL.md」各跑一次 8 维静态评分，取前后分数有变化的
+   * 维度个数（一个都没变则为 3）。算不出来时不带这个字段（create 型没有 baseline / 评分降级）。
+   * 计算见 rubric-compare-evaluator 的 computeOptimizedDimensionsForProposal。
+   */
+  optimizedDimensions?: SkillProposalOptimizedDimensions;
   appliedAt?: string;
   rejectedAt?: string;
   quarantinedAt?: string;

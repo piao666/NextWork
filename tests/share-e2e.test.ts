@@ -20,7 +20,7 @@ import { describe, expect, it } from 'vitest';
 import { packageArtifactFile } from '../src/main/libs/htmlShare/artifactFileSharePackager';
 import { uploadHtmlShare } from '../src/main/libs/htmlShare/htmlShareClient';
 
-const SERVER = 'https://nextclaw-server-test.maas.com.cn';
+const SERVER = 'https://konikoni-server-test.zoellent.com';
 const PUBLIC_BASE = 'https://share.maas.com.cn/s';
 const TOKEN = process.env.SHARE_TEST_TOKEN;
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/share-e2e');

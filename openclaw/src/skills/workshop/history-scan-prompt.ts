@@ -118,6 +118,30 @@ export function buildSkillHistoryScanPrompt(params: {
 - Reading a skill and then abandoning it is not defect evidence, unless the trajectory shows the agent got stuck while following it.
 - Proposal evidence must name the skill that governed the work.`,
     "",
+    // 【2026-12-03 技能进化描述文案优化】审阅官写提案时必须带上 `goal` / `evidence`，
+    // 并写成「这次改了什么」。在此之前这四个 prompt 文件里一次都没出现过 `goal` 这个
+    // 字段名，模型没有理由主动填 ⇒ 工坊卡片上只能退回显示技能功能介绍。
+    // 这一段和工具 schema 里两个字段的说明是同一套口径，改一处要同改另一处。
+    // ⚠️ 别往这段里写 `create/update/revise`、`action=create`、`Do not skip a session …`：
+    // history-scan.test.ts 对这三串有 `not.toContain` 断言。
+    `## Writing the improvement note
+
+goal and evidence are read as the change description, not as metadata. Fill both on every update/revise call.
+
+Language: write goal and evidence in Chinese. They are rendered verbatim to the user and have no translation layer — an English value shows up as English in a Chinese UI.
+
+goal — one sentence naming the step that changes and the symptom it removes:
+- Good: "交付前强制跑几何校验，越界 / 文字溢出 / 字号超限当场报错，而不是等用户看到成品才发现。"
+- Bad: "Improve PPT generation quality." / "Optimize layout handling." / "提升 PPT 生成质量。"
+
+evidence — the observed failure, with session number and date:
+- Good: "第 3 次会话（2026-12-01）：把 title/body 传在 defineSlideMaster 顶层，生成的版式占位符为 0，所有文本框塌到左上角。"
+- Bad: "The user wanted better layout." / "Multiple sessions showed issues." / "用户希望布局更好。"
+
+Test before you submit: delete the skill name and every quality word (improve, optimize, enhance, better / 优化、提升、完善). If the sentence could describe any other change to any other skill, rewrite it. If nothing specific remains, answer NOTHING_TO_LEARN instead of writing a placeholder.
+
+Write goal and evidence as a single line each — no line breaks. goal is shown on the proposal card as one sentence.`,
+    "",
     ...(params.shortboardsSection?.trim() ? [params.shortboardsSection, ""] : []),
     `Use list/inspect before mutation. An interrupted pass may already have durable proposals, so do not duplicate them. Cluster overlapping evidence into one useful proposal.
 
@@ -130,6 +154,7 @@ export function buildSkillHistoryScanPrompt(params: {
     - The existing-skill field is skill_name (snake_case), never skillName.
     - action=update / action=revise do not need a description, and any description you give must be at most 160 bytes.
     - Never use action=prepare_patch or action=patch in this review mode.
+    - Never pass support_files in this review mode: this review only changes SKILL.md, and a change to a support file cannot be rolled back. Put the whole change in proposal_content and leave the skill's existing support files untouched.
 
     Make at most three update/revise calls. Never apply, reject, quarantine, or edit a live skill file directly. Cite only the supporting session number and activity date in proposal evidence. If nothing clears the bar, make no mutation and answer NOTHING_TO_LEARN.${params.requireCompletion ? " After all proposal work, call skill_workshop with action=complete as your final tool call; this is required even when nothing is learned." : ""}`,
     ...renderWritableSkillsSection(params.writableSkills),

@@ -15,6 +15,7 @@ import {
   type SkillProposalManifestEntry,
   type SkillProposalScanState,
   type SkillProposalStatus,
+  type SkillProposalOptimizedDimensions,
 } from '../../../shared/skills/workshop';
 import { resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
 
@@ -118,6 +119,46 @@ export const formatAgeLabel = (iso: string | undefined | null, now: number = Dat
   if (diff < DAY) return `${Math.floor(diff / HOUR)}h`;
   return `${Math.floor(diff / DAY)}d`;
 };
+
+/**
+ * 把 ISO 时间串换算成「年-月-日 时:分:秒」（2026-12-01 用户：「看板里面详细：日期处理」）。
+ * 看板详情正文块顶部那段 frontmatter 里的 `date:` 行用的，原先直接把引擎的 ISO 串
+ * （`"2026-12-01T09:13:06.261Z"`）原样打在屏幕上。**按本机时区换算**，别照抄 UTC 串——
+ * 否则北京时间会比用户表盘慢 8 小时。解析失败返回空串。
+ */
+export const formatProposalDateTime = (iso: string | undefined | null): string => {
+  const ts = toTimestamp(iso);
+  if (!ts) return '';
+  const at = new Date(ts);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} `
+    + `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+};
+
+/** frontmatter `date:` 行：行首 + 带双引号的 ISO 串。引擎 `yamlScalar` 以 JSON 字符串写值，两侧恒为双引号。 */
+const PROPOSAL_DATE_LINE = /^([ \t]*date:[ \t]*)"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"([ \t]*)$/gm;
+
+/**
+ * 看板详情正文块的展示整形（2026-12-01）：frontmatter 里 `date:` 那一行的值换成
+ * 「年-月-日 时:分:秒」。其它任何字符都不动——`---`、`name:` / `description:` / `status:` /
+ * `version:` 以及正文全部原样。
+ *
+ * **纯展示层**：草稿文件（PROPOSAL.md）与引擎 record 一个字节都不改，inspect 给的
+ * `detail.content` 也不改（`## 修订依据` 那段判据还靠它）。
+ * 只认**行首** `date:` —— 正文里出现 `date: xxx`（比如模型写的表格说明）不碰。
+ */
+export const formatProposalDetailContent = (content: string): string => {
+  return content.replace(PROPOSAL_DATE_LINE, (_match, prefix: string, iso: string, suffix: string) => {
+    const formatted = formatProposalDateTime(iso);
+    // 换算不出来就保留引擎原文，别把这一行弄空。
+    return formatted ? `${prefix}"${formatted}"` : `${prefix}"${iso}"${suffix}`;
+  });
+};
+
+/**
+ * 「N 个支持文件」的显示判据 `shouldShowSupportFileCount` 已于 2026-12-03 删除：
+ * 用户定案这一段在前端不再显示（无论几个）。原因见 `ProposalDetail.tsx` 元信息行处的注释。
+ */
 
 /**
  * 列表里右侧那个时间标签（设计稿 2026-10-23 的看板左栏）：
@@ -382,6 +423,14 @@ export const displayProposalSkillName = (entry: ProposalIdentity): string => {
 };
 
 /**
+ * 首字母大写（2026-12-03，工坊标题的公共方法）：**只**把开头的第一个字母转成大写，
+ * 其余字母原样保留 —— 不是按单词逐个的 Title Case。
+ * 开头不是拉丁字母（中文、数字、符号、空串）时原样返回。
+ */
+export const capitalizeFirstLetter = (text: string): string =>
+  text.replace(/^[a-z]/, (first) => first.toUpperCase());
+
+/**
  * 提案卡**第一行**（版式上那行英文标题）的取值。
  *
  * 技能界面的版式是「英文主标题 + 中文副标题」（`SkillsManager` 里 `parts.en` / `parts.zh`），
@@ -394,6 +443,9 @@ export const displayProposalSkillName = (entry: ProposalIdentity): string => {
  *     这时两处本来就没有同一个技能可比，退回原文比编一个假名字诚实。
  * ⚠️ 别把它并入 `displayProposalTitle`：那个还用于搜索匹配与文案兜底，语义是「引擎给的
  * 标题剥前缀」，保留原样。
+ * 【2026-12-03】返回值统一过 `capitalizeFirstLetter`（用户：「首字母大写」+「建议用一个公共
+ * 大写的方法」）：大卡 / 缩略条 / 看板列表 / 看板详情的标题都取自这里，一处改四处一致。
+ * ⚠️ 它只用于渲染，不参与搜索匹配 —— 所以在这里改大小写不会影响匹配。
  */
 export const displayProposalHeading = (
   entry: ProposalIdentity,
@@ -402,14 +454,14 @@ export const displayProposalHeading = (
   // `title` 在 `ProposalIdentity` 上是可选的（列表阶段的入参可能不带），
   // `displayProposalTitle` 只收 string ⇒ 这里先兜底成空串再交出去。
   const fallbackTitle = displayProposalTitle(entry.title ?? '');
-  if (!installed) return fallbackTitle;
+  if (!installed) return capitalizeFirstLetter(fallbackTitle);
   const parts = skillService.resolveInstalledSkillNameParts({
     id: installed.id,
     name: installed.name,
     nameZh: installed.nameZh,
   });
   // parts.en 兜底成空串时（name 为空）退回 title，别让标题行整个消失。
-  return parts.en || fallbackTitle;
+  return capitalizeFirstLetter(parts.en || fallbackTitle);
 };
 
 /**
@@ -456,6 +508,26 @@ export const proposalDescriptionTranslationEntry = (
     description: entry.description,
   };
 };
+
+/**
+ * 提案描述的取值（2026-12-03 技能进化描述文案优化）：有 `goal` 时显示「这次改了什么」，
+ * 没有则回退技能功能介绍（`displayProposalDescription`）。
+ *
+ * 为什么：`description` 回答的是「这个技能是什么」，`goal` 才回答「这次改了什么」。
+ * 看板卡片是用户决定采不采纳的地方，读的应该是后者。
+ *
+ * ⚠️ `goal` 只在 **inspect 结果的 record** 上有（列表接口不带）。切卡后 inspect 回来之前
+ *    record 为空，此时按技能介绍显示，回来后再切换 —— 这是已知且接受的行为。
+ * ⚠️ `goal` 没有翻译链路，引擎写什么这里就显示什么（提示词里已要求写中文）。
+ * ⚠️ 存量提案的 `goal` 为空，会一直显示技能介绍，这是预期行为。
+ *
+ * @param record  inspect 返回的 record，未加载时传 undefined / null
+ * @param entry   提案条目，回退时用
+ */
+export const displayProposalChangeNote = (
+  record: { goal?: string } | null | undefined,
+  entry: { skillName: string; skillKey?: string; description: string },
+): string => record?.goal?.trim() || displayProposalDescription(entry);
 
 /**
  * 详情卡左上角那颗蓝色 pill（设计稿的「SKILL UPDATE」）。
@@ -515,6 +587,14 @@ export const PROPOSAL_KIND_BADGE_CLASS =
  * 上面的计数行（「N 个 SKILLS 等待中 / 当前第 N 个」）共用这个类，左右边界才对得齐。
  */
 export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-[min(100%,max(540px,52.94%))]';
+
+/**
+ * 大卡**左右留白**的宽度类（2026-12-04）：卡片两侧各留 24px 给它的外阴影
+ * （卡片区会滚动、会裁掉溢出的内容，不留边阴影会被切成直边）。
+ * ⚠️ 计数行（`WorkshopView` 的 `.workshop-board-count-row`）要和卡片**左右对齐**，
+ * 所以它也挂这同一个类 —— 两处共用一个来源，改留白时不会一处改了一处没改。
+ */
+export const BOARD_CARD_GUTTER_CLASS = 'px-6';
 
 /**
  * 状态胶囊。`sm` 给列表徽标与详情头部（跟 26px 的 kind 胶囊并排，高度对得上），
@@ -705,3 +785,42 @@ export const countPending = (proposals: SkillProposalManifestEntry[]): number =>
 export const canShowRollbackAction = (
   entry: Pick<SkillProposalManifestEntry, 'status'>,
 ): boolean => entry.status === 'applied';
+
+/** 「本次已优化 N 个维度」取数函数的入参：提案详情里用得到的那一部分（未加载时为 null）。 */
+export type OptimizedDimensionsSource = {
+  record: { optimizedDimensions?: SkillProposalOptimizedDimensions };
+} | null;
+
+/**
+ * 「本次已优化 N 个维度」里的 N（2026-12-04 算法定案，替换掉 12-03 的临时取值）。
+ *
+ * 取 `record.optimizedDimensions.count`：引擎在提案写入时对「提案正文」和「磁盘上的
+ * SKILL.md」各评一次 8 维分，前后分数有变化的维度个数就是 N（一个都没变则为 3）。
+ * 上线前就已存在的旧提案由引擎在读取时按需算好带上，界面不用区分新旧。
+ *
+ * ⚠️ 12-03 的取法是「安全扫描里 info 级问题的条数（`scan.info`）」—— 那只是当时没有
+ *    维度数据时的临时替代数字，和「优化了几个维度」无关，**已作废，别改回去**。
+ *
+ * 返回值分三种：
+ *   - 数字串：拿到了，照常显示；
+ *   - `'--'`：提案详情还没加载回来（`detail` 为 null），占位用，加载回来后会换成真实数字；
+ *   - `null`：详情已加载，但这条提案算不出维度数（「新建技能」类提案没有旧版本可比、
+ *     或评分出错）⇒ 调用方据此把整条扫描结果条隐藏，见 `shouldShowScanBar`。
+ */
+export const optimizedDimensionCount = (detail: OptimizedDimensionsSource): string | null => {
+  if (!detail) return '--';
+  const count = detail.record.optimizedDimensions?.count;
+  return typeof count === 'number' ? String(count) : null;
+};
+
+/**
+ * 待处理大卡底部的扫描结果条要不要显示（2026-12-04）。
+ *
+ * 详情还没回来时**先显示**（数字位置是 `--`）：此时不知道这条提案有没有维度数据，
+ * 先藏起来再出现会让卡片高度跳一下。详情回来后如果没有维度数据，再整条隐藏
+ * （「本次已优化 0 个维度」看起来像进化失败，不如不显示）。
+ * ⚠️ 详情浮层（`AnchoredPopover`）靠结果条上的两个 ref 定位，隐藏结果条时必须连浮层
+ *    一起不渲染（见 `ProposalBoard` 的调用处）。
+ */
+export const shouldShowScanBar = (detail: OptimizedDimensionsSource): boolean =>
+  optimizedDimensionCount(detail) !== null;

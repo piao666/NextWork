@@ -1142,6 +1142,35 @@ export function parseSavedFilePathsFromText(
   return artifacts;
 }
 
+/**
+ * 文件链接的显示文字。
+ *
+ * 现场（2026-12-02 会话 cdeedf83，Mac）：模型把 percent-encode 的整条路径同时写进了
+ * 链接文字和 href —— `[ /…/%E4%B8%9C…方案.docx ]( /…/%E4%B8%9C…方案.docx )`。
+ * href 本身是对的（解码后与工具回执逐字一致，文件也在），只是链接文字没法看：
+ * 卡片标题、正文行内链接都原样显示那串编码。
+ *
+ * 所以只在「链接文字确实是目标的 percent-encoding」时才换成文件名：
+ *   1. 文字里有百分号转义（`%XX`），且解码成功；
+ *   2. 解码后的结果就是目标路径，或它的文件名。
+ * 两个条件把「`进度100%.docx`」这类字面百分号、以及指向别处的文字都排除在外，
+ * 那些情况维持原样（显示模型写的文字）。
+ */
+export function resolveFileLinkDisplayText(linkText: string, filePath: string): string {
+  const text = linkText.trim();
+  if (!text || !/%[0-9A-Fa-f]{2}/.test(text)) return linkText;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(text);
+  } catch {
+    return linkText;
+  }
+  const target = getFileName(filePath).toLowerCase();
+  if (!target) return linkText;
+  const decodedName = getFileName(decoded).toLowerCase();
+  return decodedName === target ? getFileName(filePath) : linkText;
+}
+
 export function parseFileLinksFromMessage(
   messageContent: string,
   messageId: string,
@@ -1167,7 +1196,7 @@ export function parseFileLinksFromMessage(
       messageId,
       sessionId,
       type: artifactType,
-      title: linkText || fileName,
+      title: resolveFileLinkDisplayText(linkText, filePath) || fileName,
       content: '',
       fileName,
       filePath,

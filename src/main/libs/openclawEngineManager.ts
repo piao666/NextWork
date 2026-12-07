@@ -22,7 +22,7 @@ import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConn
 import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import { writeSkillDecryptKeyfile } from '../skills/skillCrypto';
 import { sweepSkillExecCache } from '../skills/skillExecCache';
-import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
+import { injectDwsBinDirToPath, injectDwsGuardIdentityToEnv } from './dingtalkDwsInstall';
 import {
   formatGatewayLogDateKey,
   type GatewayLogEntry,
@@ -48,7 +48,11 @@ import {
   spawnOpenClawGatewayProcess,
   stopOpenClawGatewayProcess,
 } from './openclawGatewayProcess';
-import { describeOpenClawGatewayStall, parseOpenClawGatewayStall } from './openclawGatewayStall';
+import {
+  describeOpenClawGatewayStall,
+  parseOpenClawGatewayStall,
+  parseOpenClawGatewayStruggle,
+} from './openclawGatewayStall';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healBrokenThirdPartyExtensionDirs, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
@@ -119,6 +123,28 @@ const GATEWAY_BOOT_STALL_MS = 90 * 1000;
 // 周期（300s 基线 + 450s 缓冲 = 750s 硬顶）。取值依据：线上 9 连败机器的
 // 正常日启动也在 270s 量级；给足 2.5 倍余量而不无限等。
 const GATEWAY_BOOT_MAX_TIMEOUT_MS = GATEWAY_BOOT_TIMEOUT_MS + 450 * 1000;
+// 2026-12-01（诊断包 d7c4f5da，「生成一个 pdf 周报」空等 7 分钟）：一个**已经在跑**
+// 的网关，事件循环被占满时 /healthz 与 /startupz 探针（各 1.5s）必然超时。
+// doStartGateway 原先把「探针失败」一律当成「进程还没启动完」：等满
+// GATEWAY_BOOT_TIMEOUT_MS 后 SIGTERM 一个健康进程再重启，期间所有 startGateway
+// 调用方（发消息、配置热投递）全部挂在同一个 promise 上。
+//
+// 判据三条同时成立才按 running 处理（见 isGatewayRunningButUnresponsive）：
+//  1. 曾经 ready 过；2. 近期仍有 stdout/stderr 输出（活着、在动）；3. 连续探针
+//     失败未超过 GATEWAY_PROBE_GRACE_MS —— 这一条是安全阀：阵发性被饿时失败
+//     是一轮一轮来的（中间成功过即清零起点），始终豁免；永久卡死但仍在打日志的
+//     进程，失败起点停在第一次，窗口耗尽即落回原来的等待/重启路径，不会被无限期
+//     认成 running。
+//
+// 锚点为什么是「失败起点」而不是「上一次成功」：探针只在 startGateway 里跑，
+// 空闲时没人探。一个健康的网关跑满 5 分钟后「上次成功」必然过期 —— 那种锚点
+// 会让本豁免在最常见的现场（就绪 8 分钟后被饿）完全不生效。
+// 窗口取 GATEWAY_BOOT_TIMEOUT_MS 同值：豁免期不超过原路径本来就会等的时长，
+// 超过之后与原行为一致。冷启动（从未 ready）与静默卡死（无输出）不命中，旧路径不变。
+const GATEWAY_PROBE_GRACE_MS = GATEWAY_BOOT_TIMEOUT_MS;
+// 「近期有输出」的窗口。与 GATEWAY_BOOT_STALL_MS 同值同义（「有输出 = 在推进」），
+// 不引入第二套口径。
+const GATEWAY_RUNNING_OUTPUT_FRESH_MS = GATEWAY_BOOT_STALL_MS;
 /**
  * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
  * 约 15 秒），让上报值跟上真实节奏；只影响 UI 进度展示，不参与任何超时判定。
@@ -597,6 +623,11 @@ export class OpenClawEngineManager extends EventEmitter {
   private gatewayLogPrunedDateKey: string | null = null;
   /** 最近一次网关真正 ready 的时间戳（ready 之后的自愿退出不按启动崩溃计数）。 */
   private lastGatewayReadyAt: number | null = null;
+  // 2026-12-01：当前网关进程**连续探针失败的起点**（doStartGateway 里 /startupz
+  // 与 /healthz 都没过时记下；任一通过即清空）。isGatewayRunningButUnresponsive 用
+  // 它量「已经连续多久回不上探针」，作为豁免的安全阀（见 GATEWAY_PROBE_GRACE_MS）。
+  // 换进程时清空：旧进程的失败/成功都不带到新进程上。
+  private gatewayProbeFailingSince: number | null = null;
   /** post-ready 自愿退出软重启的软上限计数（每窗口最多 3 次，超出回退 crash 路径）。 */
   private postReadyExitSoftRestarts: number[] = [];
   private gatewaySelfRestartNotedAt: number | null = null;
@@ -604,6 +635,12 @@ export class OpenClawEngineManager extends EventEmitter {
   // 进程跟踪，进程退出/更换自动失效）。waitForGatewayReady 用它区分「慢但在
   // 推进」与「静默卡死」——前者不该被 300s 一刀切误杀（见常量区注释）。
   private readonly gatewayLastOutputAt = new WeakMap<GatewayProcess, number>();
+  // 2026-12-01：网关最近一次**自报卡顿**的时间戳（liveness warning 满载 /
+  // heartbeat delayed 超阈值，见 openclawGatewayStall.parseOpenClawGatewayStruggle）。
+  // 与 gatewayLastOutputAt 不同：那个是「网关还有输出」，这个是「网关自己承认
+  // 此刻转不动」。供硬上限顺延判定把轮的静默归因给网关（见
+  // openclawConfigObservation.shouldDeferHardCapForHealthyTurns）。
+  private gatewayLastStruggleAt: number | null = null;
 
   constructor() {
     super();
@@ -819,6 +856,40 @@ export class OpenClawEngineManager extends EventEmitter {
       return null;
     }
     return 'pid' in child && typeof child.pid === 'number' ? child.pid : null;
+  }
+
+  /**
+   * 当前网关进程是否「已在运行、只是回不上探针」（2026-12-01，见
+   * GATEWAY_PROBE_GRACE_MS 的注释）。**只在 doStartGateway 的两个探针都失败之后
+   * 调用**，不改变任何状态。
+   *
+   * 三个条件缺一不可：
+   *  - 曾经 ready 过：`lastGatewayReadyAt` 是跨进程的字段，进程退出时不清，
+   *    单看它会把手杀之后新 fork、尚未就绪的进程误判成「在跑」；
+   *  - 当前进程近期有输出：WeakMap 按进程跟踪，换进程即失效 —— 这一条把
+   *    判定钉在**当前这个进程**上。被占满的事件循环仍在刷日志，所以被饿场景
+   *    下它必然新鲜；真静默卡死则超过窗口、不命中；
+   *  - 连续探针失败未超过豁免窗口：安全阀。永久卡死但仍在打日志的进程，
+   *    失败起点停在第一次，窗口耗尽后不再被认成 running，落回原来的等待/重启路径。
+   */
+  isGatewayRunningButUnresponsive(): boolean {
+    if (this.lastGatewayReadyAt === null) return false;
+    if (this.gatewayProbeFailingSince === null) return false;
+    if (!isGatewayProcessAlive(this.gatewayProcess)) return false;
+    if (Date.now() - this.gatewayProbeFailingSince >= GATEWAY_PROBE_GRACE_MS) return false;
+    const lastOutputAt = this.gatewayLastOutputAt.get(this.gatewayProcess);
+    if (lastOutputAt === undefined) return false;
+    return Date.now() - lastOutputAt < GATEWAY_RUNNING_OUTPUT_FRESH_MS;
+  }
+
+  /**
+   * 距网关上一次自报卡顿过了多久（毫秒）；本次网关进程从未自报过则返回 null。
+   * 消费方：硬上限顺延判定（见 shouldDeferHardCapForHealthyTurns 的
+   * gatewayStruggleAgeMs）。只读，不改变引擎管理器自身任何行为。
+   */
+  getGatewayStruggleAgeMs(): number | null {
+    if (this.gatewayLastStruggleAt === null) return null;
+    return Math.max(0, Date.now() - this.gatewayLastStruggleAt);
   }
 
   /**
@@ -1329,6 +1400,8 @@ export class OpenClawEngineManager extends EventEmitter {
     // Every boot re-evaluates its own non-blocking startup warnings: a
     // migration that failed once must stop reporting as soon as it succeeds.
     this.gatewayStartupWarning = null;
+    // 换了网关进程：上一个进程的卡顿记录不带到新进程上。
+    this.gatewayLastStruggleAt = null;
     const t0 = Date.now();
     const elapsed = () => `${Date.now() - t0}ms`;
 
@@ -1365,6 +1438,7 @@ export class OpenClawEngineManager extends EventEmitter {
         console.log(`[OpenClaw] startGateway: existing process startup check (${elapsed()}), ready=${startupReady}`);
         if (startupReady) {
           this.clearScheduledGatewayRestart();
+          this.gatewayProbeFailingSince = null;
           if (this.status.phase !== 'running') {
             this.setStatus({
               phase: 'running',
@@ -1380,6 +1454,41 @@ export class OpenClawEngineManager extends EventEmitter {
         const live = await this.isGatewayLive(port);
         if (this.shutdownRequested || this.gatewayProcess !== existingChild) return this.getStatus();
         console.log(`[OpenClaw] startGateway: existing process liveness check (${elapsed()}), live=${live}`);
+
+        // 连续探针失败的起点（安全阀的锚点，见 gatewayProbeFailingSince）。「探针
+        // 通过」只认上面的 startupReady —— isGatewayLive 是 `HTTP || TCP 可达`，TCP
+        // 可达只说明端口有人监听，不代表网关能响应（本案现场正是 live=true），不能
+        // 当作恢复证据。startupReady 没过就计时：首次失败记下，之后沿用同一时刻；
+        // 一旦通过（上面那个分支）即清空，下一次再失败从零起算。
+        if (this.gatewayProbeFailingSince === null) {
+          this.gatewayProbeFailingSince = Date.now();
+        }
+
+        // 2026-12-01（诊断包 d7c4f5da）：/startupz 没就绪、/healthz 也没回（TCP 可能
+        // 仍可达，live=true），但这个进程曾经 ready 且近期仍有输出 = 在跑、只是事件
+        // 循环被占满回不上 HTTP 探针。原先落到下面 waitForGatewayReady 空等 300s，
+        // 再 SIGTERM 一个健康进程重启 —— 用户发消息正好落在窗口里就是 7 分钟空跑。
+        // 这里直接认 running，不等待、不杀。`live` 两种取值都要拦：live=true 走的是
+        // 「等待→超时→穿透到杀」，live=false 直接穿透到杀，终点相同。
+        // 冷启动（从未 ready）与静默卡死（无输出超窗口）都到不了这里，旧路径不变。
+        if (this.isGatewayRunningButUnresponsive()) {
+          this.clearScheduledGatewayRestart();
+          console.log(
+            `${gwDiagTs()} startGateway: existing process is unresponsive to probes but recently ready`
+            + ` and still emitting output — treating as running, not restarting (${elapsed()})`,
+          );
+          if (this.status.phase !== 'running') {
+            this.setStatus({
+              phase: 'running',
+              version: this.desiredVersion,
+              progressPercent: 100,
+              message: `OpenClaw gateway is running on loopback:${port}.`,
+              canRetry: false,
+            });
+          }
+          return this.getStatus();
+        }
+
         if (live) {
           // 探针在一次配置热投递/插件加载期间慢一拍，不等于这个进程进入了新的
           // 启动生命周期。原先无条件把 phase 打回 starting，UI 的等待面板（渲染层
@@ -1403,6 +1512,7 @@ export class OpenClawEngineManager extends EventEmitter {
           console.log(`[OpenClaw] startGateway: existing process startup wait (${elapsed()}), ready=${ready}`);
           if (ready) {
             this.clearScheduledGatewayRestart();
+            this.gatewayProbeFailingSince = null;
             this.setStatus({
               phase: 'running',
               version: this.desiredVersion,
@@ -1648,6 +1758,12 @@ export class OpenClawEngineManager extends EventEmitter {
     // 之后注入：dws 的 bin 是 `#!/usr/bin/env node` 脚本，node 由 PATH 后段的 shim 解析。
     injectDwsBinDirToPath(env as Record<string, string | undefined>);
 
+    // 钉钉考勤闸门的本人身份：紧跟 PATH 注入——同一次网关启动里 dws 用哪个身份，
+    // 闸门（openclaw-extensions/nextwork-dingtalk-guard）就拿哪个身份判断
+    // 「这条 dws attendance 命令查的是不是本人」。只读快照、不探测，零启动开销。
+    // 没有快照就不注入，闸门进入从严模式（见 lastKnownDwsIdentity 注释）。
+    injectDwsGuardIdentityToEnv(env as Record<string, string | undefined>);
+
     if (isSystemProxyEnabled()) {
       const { proxyUrl, targetUrl } = await resolveSystemProxyUrlForTargets();
       setActiveSystemProxyUrl(proxyUrl);
@@ -1776,6 +1892,8 @@ export class OpenClawEngineManager extends EventEmitter {
     this.gatewayGeneration += 1;
     this.gatewayGenerationByProcess.set(child, this.gatewayGeneration);
     this.gatewaySpawnedAt = Date.now();
+    // 换进程：旧进程的探针失败/成功都不带到新进程上（见 gatewayProbeFailingSince）。
+    this.gatewayProbeFailingSince = null;
     this.attachGatewayProcessLogs(child);
     this.attachGatewayExitHandlers(child);
 
@@ -2952,11 +3070,24 @@ export class OpenClawEngineManager extends EventEmitter {
       }
     };
 
+    // 2026-12-01：网关自报卡顿（满载 / 心跳迟到超阈值）只记一个时间戳，不打
+    // 新日志（满载形态上面已经有 [OpenClawStall]；心跳迟到引擎自己已逐条打出）。
+    // stdout / stderr 两个通道都要过：引擎的 liveness 类输出在两条通道间不固定。
+    const recordGatewayStruggle = (text: string) => {
+      for (const line of text.split(/\r?\n/)) {
+        if (parseOpenClawGatewayStruggle(line)) {
+          this.gatewayLastStruggleAt = Date.now();
+          break;
+        }
+      }
+    };
+
     child.stdout?.on('data', (chunk) => {
       appendLog(chunk, 'stdout');
       const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       logStartupMilestone(text);
       reportGatewayStalls(text);
+      recordGatewayStruggle(text);
       console.log(`[OpenClaw stdout] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
     });
     child.stderr?.on('data', (chunk) => {
@@ -2966,6 +3097,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.recordGatewayFatalFailure(child, recentOutput);
       this.recordChildProcessSpawnBlocked(text);
       logStartupMilestone(text);
+      recordGatewayStruggle(text);
       OpenClawEngineManager.logGatewayStderr(text);
     });
   }

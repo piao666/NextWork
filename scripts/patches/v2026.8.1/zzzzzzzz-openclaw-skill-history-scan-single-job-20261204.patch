@@ -1,0 +1,671 @@
+diff --git a/src/cron/service/ops-run.ts b/src/cron/service/ops-run.ts
+index 3416e3eb0..15fd1aaa2 100644
+--- a/src/cron/service/ops-run.ts
++++ b/src/cron/service/ops-run.ts
+@@ -335,6 +335,8 @@ async function finishPreparedManualRun(
+           model: coreResult.model,
+           provider: coreResult.provider,
+           usage: coreResult.usage,
++          // 【2026-12-04】技能自进化扫描的本次增量（见 CronEvent.skillHistoryScan）。
++          ...(coreResult.skillHistoryScan ? { skillHistoryScan: coreResult.skillHistoryScan } : {}),
+         },
+         tracker,
+         taskRunId,
+diff --git a/src/cron/service/state.ts b/src/cron/service/state.ts
+index d2cb44da4..48498e438 100644
+--- a/src/cron/service/state.ts
++++ b/src/cron/service/state.ts
+@@ -65,6 +65,16 @@ export type CronEvent = {
+   runId?: string;
+   nextRunAtMs?: number;
+   triggerFired?: boolean;
++  /**
++   * 【2026-12-04】技能自进化扫描的本次增量，仅 `finished` 且任务类型为 skillHistoryScan
++   * 时有值：`reviewedSessions` 本次审阅的会话数、`ideasFound` 本次产出的提案数、
++   * `scannedWorkspaces` 本次真正执行了扫描的工作区数。
++   *
++   * 给客户端判断「要不要刷新提案列表」用：空转扫描（没有候选会话、不调模型）这三个数
++   * 都是 0，客户端就不必发起列表请求。字段缺失 = 引擎未提供（旧版本或执行失败），
++   * 客户端应按「未知」处理，照旧刷新。
++   */
++  skillHistoryScan?: { reviewedSessions: number; ideasFound: number; scannedWorkspaces: number };
+ } & CronRunTelemetry;
+ 
+ /** Transient internal context delivered beside, but never projected into, a CronEvent. */
+@@ -196,11 +206,23 @@ export type CronServiceDeps = {
+     | { status: "ok" | "skipped"; summary: string }
+     | { status: "error"; summary: string; error: string }
+   >;
++  /**
++   * 【2026-12-04】扫描任务合并为全局一个：调用时不再按 `agentId` 决定范围，执行函数内部
++   * 依次扫描所有工作区。返回值里的 `reviewedSessions` / `ideasFound` 是本次执行的增量，
++   * 会随完成事件带出去，客户端据此决定要不要刷新提案列表（都是 0 就不刷）。
++   * `agentId` 仍传入以兼容旧签名，执行函数可以忽略。
++   */
+   runSkillHistoryScan?: (params: {
+     agentId: string;
+     abortSignal?: AbortSignal;
+   }) => Promise<
+-    | { status: "ok" | "skipped"; summary: string }
++    | {
++        status: "ok" | "skipped";
++        summary: string;
++        reviewedSessions?: number;
++        ideasFound?: number;
++        scannedWorkspaces?: number;
++      }
+     | { status: "error"; summary: string; error: string }
+   >;
+   /**
+diff --git a/src/cron/service/timer-execution.ts b/src/cron/service/timer-execution.ts
+index 550d527d6..310177d6e 100644
+--- a/src/cron/service/timer-execution.ts
++++ b/src/cron/service/timer-execution.ts
+@@ -60,6 +60,12 @@ export async function executeJobCore(
+       scriptStateChanged?: boolean;
+       scriptState?: unknown;
+       triggerEval?: CronTriggerEvalOutcome;
++      /**
++       * 【2026-12-04】技能自进化扫描的本次增量（仅 skillHistoryScan 任务有值）：
++       * 审阅的会话数、产出的提案数、扫描过的工作区数。随完成事件带出去，
++       * 客户端据此决定要不要刷新提案列表 —— 都是 0（空转）就不刷。
++       */
++      skillHistoryScan?: { reviewedSessions: number; ideasFound: number; scannedWorkspaces: number };
+     }
+ > {
+   const resolveAbortError = () => ({
+@@ -213,7 +219,23 @@ export async function executeJobCore(
+           ...(abortSignal ? { abortSignal } : {}),
+         })
+       : { status: "skipped" as const, summary: "skill history scan runner unavailable" };
+-    return triggerEval ? { ...result, triggerEval } : result;
++    // 【2026-12-04】把本次增量提到顶层字段，随完成事件带出去（见 executeJobCore 返回类型里
++    // skillHistoryScan 的说明）。执行函数没给计数（旧实现 / 兜底 skipped）时不带该字段，
++    // 客户端按「未知」处理 = 照旧刷新，不会因为缺字段而漏掉真实变化。
++    const reviewedSessions = result.status === "error" ? undefined : result.reviewedSessions;
++    const ideasFound = result.status === "error" ? undefined : result.ideasFound;
++    const scannedWorkspaces = result.status === "error" ? undefined : result.scannedWorkspaces;
++    const skillHistoryScan =
++      typeof reviewedSessions === "number"
++      && typeof ideasFound === "number"
++      && typeof scannedWorkspaces === "number"
++        ? { reviewedSessions, ideasFound, scannedWorkspaces }
++        : undefined;
++    return {
++      ...result,
++      ...(triggerEval ? { triggerEval } : {}),
++      ...(skillHistoryScan ? { skillHistoryScan } : {}),
++    };
+   }
+ 
+   const heartbeatTask = isHeartbeatTaskCronJob(effectiveJob) ? effectiveJob : undefined;
+diff --git a/src/cron/skill-history-scan-monitor.test.ts b/src/cron/skill-history-scan-monitor.test.ts
+index f975de37c..4049d2dc2 100644
+--- a/src/cron/skill-history-scan-monitor.test.ts
++++ b/src/cron/skill-history-scan-monitor.test.ts
+@@ -1,6 +1,9 @@
+ import { describe, expect, it } from "vitest";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+-import { resolveSkillHistoryScanMonitorSpecs } from "./skill-history-scan-monitor.js";
++import {
++  listSkillHistoryScanAgentIds,
++  resolveSkillHistoryScanMonitorSpecs,
++} from "./skill-history-scan-monitor.js";
+ 
+ const AGENTS = {
+   list: [
+@@ -26,19 +29,20 @@ function configFor(historyScanIntervalDays: number | undefined, mode?: string) {
+ }
+ 
+ describe("resolveSkillHistoryScanMonitorSpecs", () => {
+-  it("creates one job per canonical workspace at the configured interval", () => {
++  // 2026-12-04（用户拍板）：扫描任务合并为全局一个。此前每个工作区一个 job，周期相同时
++  // 触发时间相互错开，合计完成频率是周期的 N 倍（测试机 13 个工作区、1 分钟周期 ⇒
++  // 平均每 4~5 秒「完成」一次，每次都让客户端刷新提案列表）。
++  it("creates exactly one global job regardless of how many workspaces exist", () => {
+     const specs = resolveSkillHistoryScanMonitorSpecs(configFor(3), {
+       schedulerSeed: "test-seed",
+     });
+ 
+-    expect(specs.map(({ agentId }) => agentId)).toEqual(["main", "solo"]);
+-    expect(specs.map(({ input }) => input.declarationKey)).toEqual([
+-      "skill-history-scan:main",
+-      "skill-history-scan:solo",
+-    ]);
++    // 配置里有 main / ops / solo 三个分身、两个工作区：仍然只有一个任务。
++    expect(specs.map(({ agentId }) => agentId)).toEqual(["main"]);
++    expect(specs.map(({ input }) => input.declarationKey)).toEqual(["skill-history-scan:main"]);
+     expect(specs[0]?.input).toMatchObject({
+       name: "skill-history-scan-main",
+-      displayName: "Skill history scan (main)",
++      displayName: "Skill history scan",
+       enabled: true,
+       payload: { kind: "skillHistoryScan" },
+       schedule: {
+@@ -51,6 +55,12 @@ describe("resolveSkillHistoryScanMonitorSpecs", () => {
+     });
+   });
+ 
++  it("still enumerates every distinct workspace for the single job to scan", () => {
++    // 任务只有一个，但执行时必须把所有工作区都扫到，否则分身的对话会漏扫。
++    // main 与 ops 共用一个目录 ⇒ 只算一个；solo 是另一个目录。
++    expect(listSkillHistoryScanAgentIds(configFor(3))).toEqual(["main", "solo"]);
++  });
++
+   it.each([1, 3, 7, 30])("converts an interval of %i days into everyMs", (days) => {
+     const [spec] = resolveSkillHistoryScanMonitorSpecs(configFor(days), {
+       schedulerSeed: "test-seed",
+diff --git a/src/cron/skill-history-scan-monitor.ts b/src/cron/skill-history-scan-monitor.ts
+index c623129d4..1b93b75ea 100644
+--- a/src/cron/skill-history-scan-monitor.ts
++++ b/src/cron/skill-history-scan-monitor.ts
+@@ -25,6 +25,32 @@ export function skillHistoryScanMonitorAgentId(job: CronJob): string | undefined
+   return key.slice(SKILL_HISTORY_SCAN_DECLARATION_PREFIX.length) || undefined;
+ }
+ 
++/**
++ * 2026-12-04（用户拍板）：扫描任务合并为**全局一个**，不再每个工作区各建一个。
++ *
++ * 原先每个工作区一个 cron job（13 个分身 = 13 个任务），周期相同时触发时间相互
++ * 错开，合计完成频率是周期的 N 倍：测试档 1 分钟周期下，13 个工作区平均每 4~5 秒
++ * 就「完成」一次，每次完成客户端都会刷新一遍提案列表（106 分钟内刷新 980 次）。
++ * 现在只有一个任务，任务内部在执行时按工作区逐个扫描（见 runSkillHistoryScanForAll）。
++ *
++ * 任务归属固定为 main：扫描是系统自持的后台维护，不属于任何一个分身。
++ */
++export const SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID = "main";
++export const SKILL_HISTORY_SCAN_GLOBAL_DECLARATION_KEY = `${SKILL_HISTORY_SCAN_DECLARATION_PREFIX}${SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID}`;
++
++/** 需要扫描的工作区对应的 agentId 列表（同一工作区只取一个，顺序稳定）。 */
++export function listSkillHistoryScanAgentIds(cfg: OpenClawConfig): string[] {
++  const seenWorkspaces = new Set<string>();
++  const agentIds: string[] = [];
++  for (const agentId of listAgentIds(cfg)) {
++    const workspaceDir = canonicalizePath(resolveAgentWorkspaceDir(cfg, agentId));
++    if (seenWorkspaces.has(workspaceDir)) continue;
++    seenWorkspaces.add(workspaceDir);
++    agentIds.push(agentId);
++  }
++  return agentIds;
++}
++
+ export function resolveSkillHistoryScanMonitorSpecs(
+   cfg: OpenClawConfig,
+   options: { schedulerSeed?: string } = {},
+@@ -41,14 +67,6 @@ export function resolveSkillHistoryScanMonitorSpecs(
+     return [];
+   }
+ 
+-  const workspaceAgents = new Map<string, string[]>();
+-  for (const agentId of listAgentIds(cfg)) {
+-    const workspaceDir = canonicalizePath(resolveAgentWorkspaceDir(cfg, agentId));
+-    const agentIds = workspaceAgents.get(workspaceDir) ?? [];
+-    agentIds.push(agentId);
+-    workspaceAgents.set(workspaceDir, agentIds);
+-  }
+-
+   const schedulerSeed = resolveHeartbeatSchedulerSeed(options.schedulerSeed);
+   // Math.round, not truncation: 3/5/10-minute intervals are stored as fractional
+   // days and land on non-integral ms (3 min = 0.0020833… × 86_400_000 = 179_999.99…).
+@@ -56,35 +74,30 @@ export function resolveSkillHistoryScanMonitorSpecs(
+   // cycle; the schedule validators also require a safe integer. Round keeps minute
+   // presets exact and is a no-op for whole-day intervals.
+   const everyMs = Math.max(1, Math.round(intervalDays * MS_PER_DAY));
+-  return [...workspaceAgents.values()].flatMap((agentIds) => {
+-    const agentId = agentIds[0];
+-    if (!agentId) {
+-      return [];
+-    }
+-    return [
+-      {
++  const agentId = SKILL_HISTORY_SCAN_GLOBAL_AGENT_ID;
++  return [
++    {
++      agentId,
++      input: {
++        declarationKey: SKILL_HISTORY_SCAN_GLOBAL_DECLARATION_KEY,
++        name: `skill-history-scan-${agentId}`,
++        displayName: "Skill history scan",
+         agentId,
+-        input: {
+-          declarationKey: `${SKILL_HISTORY_SCAN_DECLARATION_PREFIX}${agentId}`,
+-          name: `skill-history-scan-${agentId}`,
+-          displayName: `Skill history scan (${agentId})`,
+-          agentId,
+-          enabled: true,
+-          schedule: {
+-            kind: "every",
+-            everyMs,
+-            anchorMs: resolveHeartbeatPhaseMs({
+-              schedulerSeed,
+-              agentId,
+-              intervalMs: everyMs,
+-            }),
+-          },
+-          payload: { kind: "skillHistoryScan" },
+-          // Main is the only valid target for a no-turn system-owned payload; the timer invokes the runner directly.
+-          sessionTarget: "main",
+-          wakeMode: "next-heartbeat",
++        enabled: true,
++        schedule: {
++          kind: "every",
++          everyMs,
++          anchorMs: resolveHeartbeatPhaseMs({
++            schedulerSeed,
++            agentId,
++            intervalMs: everyMs,
++          }),
+         },
++        payload: { kind: "skillHistoryScan" },
++        // Main is the only valid target for a no-turn system-owned payload; the timer invokes the runner directly.
++        sessionTarget: "main",
++        wakeMode: "next-heartbeat",
+       },
+-    ];
+-  });
++    },
++  ];
+ }
+\ No newline at end of file
+diff --git a/src/gateway/server-cron-skill-history-jobs.test.ts b/src/gateway/server-cron-skill-history-jobs.test.ts
+index 98b60efbc..816bd1cf6 100644
+--- a/src/gateway/server-cron-skill-history-jobs.test.ts
++++ b/src/gateway/server-cron-skill-history-jobs.test.ts
+@@ -77,6 +77,40 @@ describe("reconcileSkillHistoryScanJobs", () => {
+     expect(remove).toHaveBeenCalledTimes(1);
+   });
+ 
++  // 2026-12-04（扫描任务合并为全局一个）：升级现场 —— 引擎任务库里还留着旧版按工作区
++  // 各建的一个任务（测试机 13 个：main + 12 个分身）。收敛后必须只剩全局那一个，
++  // 其余 12 个全部删除，否则升级后新旧任务并存，刷新频率比修之前还高。
++  it("removes the legacy per-workspace monitors left over from before the merge", async () => {
++    const legacyAgentIds = ["main", "212d8ce7", "27dccb2d", "2aecd660", "53ef56dc", "549fbb5d"];
++    const add = vi.fn(async (input: { declarationKey?: string }) => ({ job: input }));
++    const remove = vi.fn(async () => ({ ok: true }));
++    const list = vi.fn(async () => legacyAgentIds.map((agentId) => monitorJob(agentId)));
++    const cfg = {
++      agents: {
++        list: [
++          { id: "main", default: true, workspace: "/tmp/openclaw-shared" },
++          { id: "212d8ce7", workspace: "/tmp/openclaw-ws-1" },
++          { id: "27dccb2d", workspace: "/tmp/openclaw-ws-2" },
++        ],
++      },
++      skills: { workshop: { autonomous: { historyScanIntervalDays: 3 } } },
++    } as OpenClawConfig;
++
++    await reconcileSkillHistoryScanJobs({
++      cron: { add, list, remove } as never,
++      cfg,
++      logger,
++    });
++
++    // 只收敛出一个全局任务；除 main 以外的旧任务全部删除（main 那个标识不变，原地复用）。
++    expect(add).toHaveBeenCalledOnce();
++    expect(add.mock.calls[0]?.[0]).toMatchObject({ declarationKey: "skill-history-scan:main" });
++    expect(remove.mock.calls.map(([id]) => id)).toEqual(
++      legacyAgentIds.filter((agentId) => agentId !== "main").map((agentId) => `job-${agentId}`),
++    );
++    expect(remove).toHaveBeenCalledTimes(legacyAgentIds.length - 1);
++  });
++
+   it("prunes every monitor row once the interval is disabled", async () => {
+     const add = vi.fn(async () => ({ ok: true }));
+     const remove = vi.fn(async () => ({ ok: true }));
+diff --git a/src/gateway/server-cron.ts b/src/gateway/server-cron.ts
+index 15aa526f4..752a1cfa1 100644
+--- a/src/gateway/server-cron.ts
++++ b/src/gateway/server-cron.ts
+@@ -99,7 +99,7 @@ import {
+ import { defaultRuntime } from "../runtime.js";
+ import { parseAgentSessionKey } from "../sessions/session-key-utils.js";
+ import { runSkillCollectionReviewForAgent } from "../skills/workshop/collection-review.js";
+-import { runSkillHistoryScanForAgent } from "../skills/workshop/history-scan-cron.js";
++import { runSkillHistoryScanForAllAgents } from "../skills/workshop/history-scan-cron.js";
+ import {
+   createCronExitWatchers,
+   type CronExitResult,
+@@ -916,10 +916,12 @@ export function buildGatewayCronService(params: {
+         agentId,
+         ...(abortSignal ? { abortSignal } : {}),
+       }),
++    // 【2026-12-04】扫描任务合并为全局一个：不再按 agentId 只扫一个工作区，执行时
++    // 依次扫描所有工作区（见 runSkillHistoryScanForAllAgents）。
+     runSkillHistoryScan: ({ agentId, abortSignal }) =>
+-      runSkillHistoryScanForAgent({
++      runSkillHistoryScanForAllAgents({
+         config: getRuntimeConfig(),
+-        agentId,
++        ...(agentId ? { agentId } : {}),
+         ...(abortSignal ? { abortSignal } : {}),
+       }),
+     runIsolatedAgentJob: async ({
+diff --git a/src/skills/workshop/history-scan-cron.test.ts b/src/skills/workshop/history-scan-cron.test.ts
+index 790e9c214..9d129c46c 100644
+--- a/src/skills/workshop/history-scan-cron.test.ts
++++ b/src/skills/workshop/history-scan-cron.test.ts
+@@ -1,6 +1,6 @@
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+-import { runSkillHistoryScanForAgent } from "./history-scan-cron.js";
++import { runSkillHistoryScanForAllAgents, runSkillHistoryScanForAgent } from "./history-scan-cron.js";
+ 
+ const mocks = vi.hoisted(() => ({
+   lookup: vi.fn(),
+@@ -8,7 +8,8 @@ const mocks = vi.hoisted(() => ({
+ }));
+ 
+ vi.mock("../../agents/agent-scope.js", () => ({
+-  resolveAgentWorkspaceDir: () => "/tmp/openclaw-workshop",
++  resolveAgentWorkspaceDir: (_cfg: unknown, agentId: string) => `/tmp/openclaw-workshop-${agentId}`,
++  listAgentIds: () => ["main", "solo"],
+ }));
+ vi.mock("../../agents/utils/paths.js", () => ({ canonicalizePath: (value: string) => value }));
+ vi.mock("../../config/sessions/paths.js", () => ({
+@@ -51,7 +52,7 @@ describe("runSkillHistoryScanForAgent", () => {
+       expect.objectContaining({
+         agentId: "main",
+         direction: "older",
+-        workspaceDir: "/tmp/openclaw-workshop",
++        workspaceDir: "/tmp/openclaw-workshop-main",
+       }),
+     );
+   });
+@@ -113,4 +114,106 @@ describe("runSkillHistoryScanForAgent", () => {
+     ).rejects.toThrow(/cancelled/);
+     expect(mocks.runSkillHistoryScan).not.toHaveBeenCalled();
+   });
+-});
+\ No newline at end of file
++});
++// ── 2026-12-04 全局扫描入口 ──────────────────────────────────────────────
++// 扫描任务合并为全局一个后由它执行：依次扫描所有工作区，并把「本次真正审阅的会话数 /
++// 产出的提案数 / 扫描过的工作区数」带出去。客户端据此决定要不要刷新提案列表。
++describe("runSkillHistoryScanForAllAgents", () => {
++  const stateAt = (lastScanAt: string | undefined, extra: Record<string, unknown> = {}) => ({
++    hasScanned: true,
++    hasMore: false,
++    ...(lastScanAt ? { lastScanAt } : {}),
++    lastScanReviewed: 0,
++    lastScanIdeas: 0,
++    ...extra,
++  });
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++  });
++
++  it("reports zeros when no workspace has candidates (the idle-scan case)", async () => {
++    // 空转：没有技能达到扫描条件 ⇒ 扫描核心返回上一轮状态的拷贝，lastScanAt 不变。
++    // 此前这种情况与「审了 20 个会话出了 3 条提案」返回同一句 ok，客户端只能每次都刷新。
++    const before = stateAt("2026-12-04T01:00:00.000Z");
++    mocks.lookup.mockReturnValue(before);
++    mocks.runSkillHistoryScan.mockResolvedValue(before);
++
++    await expect(
++      runSkillHistoryScanForAllAgents({ config: configFor(3) }),
++    ).resolves.toMatchObject({
++      status: "ok",
++      reviewedSessions: 0,
++      ideasFound: 0,
++      scannedWorkspaces: 0,
++    });
++    // 两个工作区（main / solo）各扫了一次，只是都没有候选。
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledTimes(2);
++  });
++
++  it("sums the per-workspace deltas when workspaces produced proposals", async () => {
++    // 每个工作区：扫描前后 lastScanAt 不同 ⇒ 真跑了一次，取 lastScanReviewed / lastScanIdeas。
++    // 时间戳必须逐次推进：若「扫描后」与下一个工作区的「扫描前」相同，就会被正确地
++    // 判成「这一轮没真跑」，所以这里每调一次扫描核心就往前拨一小时。
++    let hour = 1;
++    const at = () => `2026-12-04T0${hour}:00:00.000Z`;
++    mocks.lookup.mockImplementation(() => stateAt(at(), { lastScanReviewed: 10, lastScanIdeas: 2 }));
++    mocks.runSkillHistoryScan.mockImplementation(async () => {
++      hour += 1;
++    });
++
++    await expect(
++      runSkillHistoryScanForAllAgents({ config: configFor(3) }),
++    ).resolves.toMatchObject({
++      status: "ok",
++      reviewedSessions: 20,
++      ideasFound: 4,
++      scannedWorkspaces: 2,
++    });
++  });
++
++  it("does not count an interrupted-batch recovery as new output", async () => {
++    // 恢复一次被中断的扫描：只把中断前已算出的提案数补进总数，不更新 lastScanAt。
++    // 总数变了但没有产生新提案，不能让客户端误以为有新提案而刷新。
++    const before = stateAt("2026-12-04T01:00:00.000Z", { ideasFound: 3, pending: { direction: "newer" } });
++    mocks.lookup.mockReturnValue(before);
++    mocks.runSkillHistoryScan.mockImplementation(async () => {
++      mocks.lookup.mockReturnValue(stateAt("2026-12-04T01:00:00.000Z", { ideasFound: 5 }));
++    });
++
++    await expect(
++      runSkillHistoryScanForAllAgents({ config: configFor(3) }),
++    ).resolves.toMatchObject({
++      status: "ok",
++      reviewedSessions: 0,
++      ideasFound: 0,
++      scannedWorkspaces: 0,
++    });
++  });
++
++  it("keeps scanning the remaining workspaces when one of them fails", async () => {
++    // 与合并前各任务互不影响一致：一个工作区失败不该让其余工作区这一轮不扫。
++    let call = 0;
++    mocks.runSkillHistoryScan.mockImplementation(async () => {
++      call += 1;
++      if (call === 1) throw new Error("workspace one exploded");
++    });
++
++    const result = await runSkillHistoryScanForAllAgents({ config: configFor(3) });
++
++    expect(result).toMatchObject({ status: "error" });
++    expect(mocks.runSkillHistoryScan).toHaveBeenCalledTimes(2);
++  });
++
++  it("skips entirely while the interval is disabled", async () => {
++    await expect(
++      runSkillHistoryScanForAllAgents({ config: configFor(0) }),
++    ).resolves.toMatchObject({
++      status: "skipped",
++      reviewedSessions: 0,
++      ideasFound: 0,
++      scannedWorkspaces: 0,
++    });
++    expect(mocks.runSkillHistoryScan).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/skills/workshop/history-scan-cron.ts b/src/skills/workshop/history-scan-cron.ts
+index 1c80bc525..6770bb67b 100644
+--- a/src/skills/workshop/history-scan-cron.ts
++++ b/src/skills/workshop/history-scan-cron.ts
+@@ -6,6 +6,7 @@ import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+ import { canonicalizePath } from "../../agents/utils/paths.js";
+ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { listSkillHistoryScanAgentIds } from "../../cron/skill-history-scan-monitor.js";
+ import { resolveSkillWorkshopConfig } from "./config.js";
+ import {
+   historyScanStateKey,
+@@ -16,6 +17,141 @@ import {
+ import { runSkillHistoryScan } from "./history-scan.js";
+ 
+ 
++/**
++ * 一次扫描任务执行完，交给 cron 框架的结果。
++ *
++ * 【2026-12-04】新增 `reviewedSessions` / `ideasFound`：本次执行**真正**审阅的会话数
++ * 与产出的提案数。此前入口对「审了 20 个会话出了 3 条提案」和「没有候选、什么都没做」
++ * 一律返回同一句 `"ok"`，客户端收到完成事件后无从分辨，只能每次都刷新提案列表
++ * （测试档 1 分钟周期 × 13 个工作区 ⇒ 每 4~5 秒一次刷新请求持续打向引擎）。
++ * 现在这两个数会随完成事件带出去，客户端据此决定要不要刷新：都是 0 就不刷。
++ */
++export type SkillHistoryScanRunOutcome = {
++  status: "ok" | "skipped";
++  summary: string;
++  /** 本次执行审阅的会话数（所有工作区之和；空转为 0）。 */
++  reviewedSessions: number;
++  /** 本次执行产出的提案数（所有工作区之和；空转为 0）。 */
++  ideasFound: number;
++  /** 本次执行扫描过的工作区数。 */
++  scannedWorkspaces: number;
++};
++
++/** 单个工作区的本次执行结果（由 lastScanAt 是否变化判定「真的跑了一次」）。 */
++type WorkspaceScanDelta = { ran: boolean; reviewed: number; ideas: number };
++
++/**
++ * 执行一次扫描并返回该工作区的本次增量。
++ *
++ * 为什么不能直接看返回值里的 `lastScanIdeas`：没有候选会话时，扫描核心返回的是
++ * **上一轮状态的拷贝**，`lastScanIdeas` 是上一轮的数字而不是 0；恢复一次被中断的
++ * 扫描时则走另一条路径，只把中断前已算出的提案数补进总数、不更新 `lastScanAt`。
++ * 两种情况都没有产生新提案，所以判据取 `lastScanAt` 是否变化：变了才算真跑了一次。
++ */
++async function runSkillHistoryScanOnce(params: {
++  config: OpenClawConfig;
++  agentId: string;
++  env?: NodeJS.ProcessEnv;
++  abortSignal?: AbortSignal;
++}): Promise<WorkspaceScanDelta> {
++  params.abortSignal?.throwIfAborted();
++  const workspaceDir = canonicalizePath(
++    resolveAgentWorkspaceDir(params.config, params.agentId, params.env),
++  );
++  const direction = resolveHistoryScanDirection({
++    config: params.config,
++    agentId: params.agentId,
++    workspaceDir,
++    ...(params.env ? { env: params.env } : {}),
++  });
++  const storePath = resolveSessionStorePathCore(params.config.session?.store, {
++    agentId: params.agentId,
++    ...(params.env ? { env: params.env } : {}),
++  });
++  const stateKey = historyScanStateKey(params.agentId, workspaceDir, storePath);
++  const previous = historyScanStore(params.env).lookup(stateKey);
++  const previousScanAt = isStoredHistoryScanState(previous) ? previous.lastScanAt : undefined;
++
++  await runSkillHistoryScan({
++    agentId: params.agentId,
++    config: params.config,
++    workspaceDir,
++    direction,
++    ...(params.env ? { env: params.env } : {}),
++  });
++
++  const next = historyScanStore(params.env).lookup(stateKey);
++  if (!isStoredHistoryScanState(next) || next.lastScanAt === previousScanAt) {
++    // 没有候选会话（返回上一轮的拷贝），或只是恢复了一次被中断的扫描：没有新产出。
++    return { ran: false, reviewed: 0, ideas: 0 };
++  }
++  return { ran: true, reviewed: next.lastScanReviewed, ideas: next.lastScanIdeas };
++}
++
++/**
++ * 全局扫描任务的执行入口（2026-12-04）：依次扫描所有工作区。
++ *
++ * 合并前每个工作区各有一个 cron job，各自完成、各自发完成事件；现在只有一个任务，
++ * 执行时按工作区逐个跑。单个工作区失败不影响其余工作区（与合并前各任务互不影响一致）。
++ * `agentId` 参数保留以兼容 cron 框架的调用签名，实际不再决定扫描范围。
++ */
++export async function runSkillHistoryScanForAllAgents(params: {
++  config: OpenClawConfig;
++  agentId?: string;
++  env?: NodeJS.ProcessEnv;
++  abortSignal?: AbortSignal;
++}): Promise<
++  | SkillHistoryScanRunOutcome
++  | { status: "error"; summary: string; error: string }
++> {
++  params.abortSignal?.throwIfAborted();
++  // The interval is the only switch: exactly 0 disables the scan. Sub-day values
++  // are legitimate (the client's 3/5/10-minute test intervals), so this must not
++  // use a `< 1` test — that would treat every minute preset as "disabled".
++  // A disabled interval should not have converged a job at all, so treat it as a
++  // no-op instead of running a scan.
++  if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays <= 0) {
++    return {
++      status: "skipped",
++      summary: "skill history scan disabled",
++      reviewedSessions: 0,
++      ideasFound: 0,
++      scannedWorkspaces: 0,
++    };
++  }
++  const agentIds = listSkillHistoryScanAgentIds(params.config);
++  let reviewedSessions = 0;
++  let ideasFound = 0;
++  let scannedWorkspaces = 0;
++  const failures: string[] = [];
++  for (const agentId of agentIds) {
++    try {
++      const delta = await runSkillHistoryScanOnce({ ...params, agentId });
++      if (!delta.ran) continue;
++      scannedWorkspaces += 1;
++      reviewedSessions += delta.reviewed;
++      ideasFound += delta.ideas;
++    } catch (error) {
++      // 记下来继续扫下一个工作区；有任何一个失败，整体按 error 上报，summary 带上失败明细。
++      failures.push(`${agentId}: ${String(error)}`);
++    }
++  }
++  if (failures.length > 0) {
++    const summary = `Skill history scan failed for ${failures.length} workspace(s): ${failures.join(" | ")}`;
++    return { status: "error", summary, error: summary };
++  }
++  return {
++    status: "ok",
++    summary:
++      `skill history scan completed: workspaces=${scannedWorkspaces}`
++      + ` reviewedSessions=${reviewedSessions} ideasFound=${ideasFound}`,
++    reviewedSessions,
++    ideasFound,
++    scannedWorkspaces,
++  };
++}
++
++/** 兼容旧调用方：只扫描一个工作区（手动触发/单测用）。 */
+ export async function runSkillHistoryScanForAgent(params: {
+   config: OpenClawConfig;
+   agentId: string;
+@@ -39,30 +175,18 @@ export async function runSkillHistoryScanForAgent(params: {
+   if (resolveSkillWorkshopConfig(params.config).autonomous.historyScanIntervalDays <= 0) {
+     return { status: "skipped", summary: "skill history scan disabled" };
+   }
+-  const workspaceDir = canonicalizePath(
+-    resolveAgentWorkspaceDir(params.config, params.agentId, params.env),
+-  );
+   try {
+-    const direction = resolveHistoryScanDirection({
+-      config: params.config,
+-      agentId: params.agentId,
+-      workspaceDir,
+-      ...(params.env ? { env: params.env } : {}),
+-    });
+-    await runSkillHistoryScan({
+-      agentId: params.agentId,
+-      config: params.config,
+-      workspaceDir,
+-      direction,
+-      ...(params.env ? { env: params.env } : {}),
+-    });
+     // 2026-11-20（算法口径：单一链路）：撤掉独立的定向回溯触发（原管线 B）。
+     // 新链路 = 上月 A 的全套机制原样保留（时间窗口/批次/翻页/游标/LLM 审阅
+     // 出提案）+ 候选门槛从旧的 read 暴力计数换成 S1 判定的 confirmed ≥3
+     // （listHistoryScanCandidates 内过滤）。达标技能的深度分析由审阅官在
+     // 同一个审阅 run 里看样本完成，不再另起一条触发链。
++    await runSkillHistoryScanOnce(params);
+     return { status: "ok", summary: "skill history scan completed" };
+   } catch (error) {
++    const workspaceDir = canonicalizePath(
++      resolveAgentWorkspaceDir(params.config, params.agentId, params.env),
++    );
+     const summary = `Skill history scan failed for ${workspaceDir}: ${String(error)}`;
+     return { status: "error", summary, error: summary };
+   }

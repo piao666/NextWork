@@ -281,6 +281,15 @@ const RETAINED_PATCHES = [
   // autolink 整删；代码区（findCodeRegions 掩码）与面向操作者的转录不动。
   // 新文件无叠加冲突，`zzzzzz-` 前缀落位。
   'zzzzzz-openclaw-cron-delivery-loopback-url-strip-20261112.patch',
+  // 2026-12-02（会话 33559194，qwen3.6-plus，「藏字诗」文件链接点开不存在）：模型
+  // 一轮没调任何写工具，却在最终回复里手写了 `MEDIA:` 行和 file:// 链接。投递层
+  // 发现文件不存在后只静默丢弃媒体（`dropping blocked reply media`），正文里的
+  // 死链照常渲染，用户点了 9 次都报「文件不存在」。治本在终态解析：接受回复前
+  // 核对回复引用的本地文件是否真实存在，不存在就注入内部指令让模型补写文件
+  // 或撤掉链接再答一遍（不重放用户请求、不重跑工具，最多 1 次）。
+  // 与 openclaw-malformed-tool-call-continuation / openclaw-repetitive-output-recovery
+  // 同改 terminal-resolution.ts，必须排在这两条之后，`zzzzzzz-` 前缀落位。
+  'zzzzzzz-openclaw-undeliverable-file-repair-20261202.patch',
 ] as const;
 
 const RETIRED_PATCHES = [
