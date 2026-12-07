@@ -516,7 +516,7 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
-import { composesImageEditLocally, ImageEditingService } from './libs/imageEditing';
+import { composesImageEditLocally, ImageEditingService, ImageEditResultError } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
@@ -10066,7 +10066,7 @@ if (!gotTheLock) {
         return { content: [{ type: 'text', text: 'Not logged in. Please log in to use media generation.' }], isError: true };
       }
       console.error('[MediaGeneration] media generation request failed:', error);
-      return { content: [{ type: 'text', text: `Media generation error: ${msg}` }], isError: true };
+      return { content: [{ type: 'text', text: error instanceof ImageEditResultError ? msg : `Media generation error: ${msg}` }], isError: true };
     }
   };
 
