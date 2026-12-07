@@ -748,10 +748,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
               【2026-12-04】扫描结果条不显示时（这条提案算不出维度数），上面那个 24px 也随之
                 消失 ⇒ 那种情况下给本块补 `mt-5`（20px），别让它贴着上方内容。 */}
           <div className={`workshop-board-card-footer flex shrink-0 items-center justify-between gap-3 ${shouldShowScanBar(detail) ? '' : 'mt-5'}`}>
-            {/* 设计稿（23）这行只有「头像 + 起草者 Nextwork」——相对时间不在这里重复：
+            {/* 设计稿（23）这行只有「头像 + 起草者 Konikoni」——相对时间不在这里重复：
                 等待时长在右上角那条状态里已经给过（「已等待 2小时35分钟」）。
                 整组（logo + 文案）挂 `AuthorLine`，与「看板」详情**同一份实现**；
-                「Nextwork」的字重、头像的 18×18 都在那边，别在这边重写。
+                「Konikoni」的字重、头像的 18×18 都在那边，别在这边重写。
                 容器 gap 8px（`gap-x-2`）是头像与文字块之间那一档。
                 ⚠️ **2026-10-28 起这块只有一个 webp 头像**（用户：「原来icon的样式删了，
                 只有一个webp懂么」）：圆标 / 版本号 / 底色那一套全删了，`AuthorLine` 无参。

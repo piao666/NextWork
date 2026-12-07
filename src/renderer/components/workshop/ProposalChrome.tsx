@@ -63,8 +63,9 @@ export const PROPOSAL_ACTION_BLOCKED_MESSAGE: Record<ProposalActionBlockedReason
 export const proposalActionBlockedClass = (canAct: boolean): string =>
   canAct ? '' : ' cursor-not-allowed opacity-50';
 
-/** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。 */
-export const PROPOSAL_AUTHOR = 'Nextwork';
+/** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。
+ *  【2026-12-07 用户】产品名由 Nextwork 改为 Konikoni，工坊内所有出现处一并替换。 */
+export const PROPOSAL_AUTHOR = 'Konikoni';
 
 /**
  * 起草者头像 = **一张 webp，仅此而已**（`public/skill/logo.webp`，36×36 的两倍图
@@ -145,12 +146,12 @@ export const ProposalStatusIndicator: React.FC<{ entry: SkillProposalManifestEnt
 };
 
 /**
- * 「起草者 Nextwork」那一组（头像 + 文案）。
+ * 「起草者 Konikoni」那一组（头像 + 文案）。
  * · 头像与文字块之间 8px（容器 `gap-2`）；
- * · 「起草者」是 文字/T3 `#585858`、「Nextwork」是 文字/T2 且字重 500；**两者间距 4px**
+ * · 「起草者」是 文字/T3 `#585858`、「Konikoni」是 文字/T2 且字重 500；**两者间距 4px**
  *   （`gap-1`，不靠空格 —— 空格宽度随字体变，量不准）。
  * · `#585858` 写精确值：主题 `text-secondary` 是 `#6B7280`（偏蓝灰）对不上；
- *   「Nextwork」保留 `text-foreground`（浅色下 `#0D0D0D`，与设计稿 `#181818` 同属近黑、
+ *   「Konikoni」保留 `text-foreground`（浅色下 `#0D0D0D`，与设计稿 `#181818` 同属近黑、
  *   看不出差别，而它深色主题下会翻白，写死就坏了）。
  * 两处调用点的父级文字色不一样（大卡是卡片正文色、看板元信息行是 `#868686`），
  * 所以这里的颜色**必须写死**，不能靠继承。
