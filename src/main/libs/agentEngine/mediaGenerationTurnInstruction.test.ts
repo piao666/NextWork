@@ -113,7 +113,7 @@ describe('buildMediaGenerationTurnInstruction', () => {
     expect(instruction).toContain('choose one image model');
     expect(instruction).toContain('soft budget of about two serial NextClaw image generation calls');
     expect(instruction).toContain('(count=1 or n=1)');
-    expect(instruction).toContain('LobsterAI skin management tool `lobsterai_skin_manage`');
+    expect(instruction).toContain('KoniKoni skin management tool `lobsterai_skin_manage`');
     expect(instruction).not.toContain('OpenClaw-native image_generate tool');
     expect(instruction).not.toContain('Media generation tools - NOT AVAILABLE');
   });

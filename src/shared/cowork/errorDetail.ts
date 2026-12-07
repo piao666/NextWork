@@ -136,12 +136,13 @@ const COWORK_ERROR_DETAIL_DISPLAY_ORDER: Array<keyof CoworkErrorDetail> = [
 ];
 
 const USER_VISIBLE_ERROR_DETAIL_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\blobsterai-server\b/gi, 'nextwork-server'],
-  [/\blobsterai-plan\b/gi, 'nextwork-plan'],
+  [/\blobsterai-server\b/gi, 'konikoni-server'],
+  [/\blobsterai-plan\b/gi, 'konikoni-plan'],
+  [/\bnextwork\b/gi, 'KoniKoni'],
   // 连写与带空格的两种写法都算（\s* 兼容 `LobsterAI` / `Lobster AI`）。
-  [/\blobster\s*ai\b/gi, 'nextwork'],
+  [/\blobster\s*ai\b/gi, 'KoniKoni'],
   // 引擎名同上，兼收 `open claw` 这种带空格写法；连写交给 branding 那套。
-  [/\bopen\s*claw\b/gi, 'NextWork'],
+  [/\bopen\s*claw\b/gi, 'KoniKoni'],
 ];
 
 /**
@@ -169,6 +170,7 @@ const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
   // modelSource
   'lobsterai-plan': '平台模型',
   'nextwork-plan': '平台模型',
+  'konikoni-plan': '平台模型',
   'coding-plan': 'Coding Plan',
   'custom-provider': '自建服务商',
   'builtin-oauth': '内置登录',

@@ -14,7 +14,7 @@ import { LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngine
 const APP_DATA_DIR_ALIASES = [
   'NextClaw',
   'LobsterAI',
-  'NextWork',
+  'KoniKoni', 'KoniKoniTest', 'KoniKoniDev', 'KoniKoniDevProd', 'NextWork',
   'NextWorkTest',
   'NextWorkDev',
   'NextWorkDevProd',

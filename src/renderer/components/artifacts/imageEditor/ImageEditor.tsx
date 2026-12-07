@@ -30,6 +30,7 @@ import { CompareIcon, DrawIcon, EraserIcon, ReframeIcon, RegionEditIcon, RemoveB
 import { ImageEditJobPhase } from './imageEditJobStatus';
 import { ImageEditPendingVersion, ImageEditProgressCard, ImageEditStageOverlay, useImageEditJobStatus } from './ImageEditProgress';
 import ImageMarkupToolbar from './ImageMarkupToolbar';
+import ImageRegionComposer from './ImageRegionComposer';
 import { isImageStudioAvailable } from './imageStudioAvailability';
 import { imageTextBox } from './imageText';
 import ImageTextBox from './ImageTextBox';
@@ -65,14 +66,6 @@ function ToolButton({ label, icon: Icon, active, children, className = '', ...pr
   </button>;
 }
 const CopiedIcon = ({ className = '' }: { className?: string }) => <MessageCopiedIcon className={`${className} text-success`} />;
-/** Keeps the region composer next to its selection, flipping above it or inside it near the image edges. */
-function composerPosition(region: ImageRegion): React.CSSProperties {
-  const bottom = region.y + region.height;
-  return {
-    ...(bottom < 0.72 ? { top: `calc(${bottom * 100}% + 8px)` } : region.y > 0.28 ? { bottom: `calc(${(1 - region.y) * 100}% + 8px)` } : { bottom: `calc(${(1 - bottom) * 100}% + 8px)` }),
-    ...(region.x + region.width / 2 > 0.5 ? { right: `${(1 - region.x - region.width) * 100}%` } : { left: `${region.x * 100}%` }),
-  };
-}
 
 export default function ImageEditor({ artifact, surface = ImageEditorSurface.Panel, initialOperation, initialVersionId, onClose }: {
   artifact: Artifact; surface?: ImageEditorSurface; initialOperation?: ImageEditOperation; initialVersionId?: string; onClose?: () => void;
@@ -603,10 +596,8 @@ export default function ImageEditor({ artifact, surface = ImageEditorSurface.Pan
               </svg>
             </g>)}
           </svg>}
-          {mode === Mode.Comment && !compare && !job && selection && !selecting && selection.width > 0 && selection.height > 0 && <div
-            onPointerDown={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()}
-            className="absolute z-10 w-72 max-w-[calc(100vw-48px)] animate-scale-in cursor-auto rounded-xl border border-border bg-surface p-2 text-foreground shadow-popover"
-            style={composerPosition(selection)}>
+          {mode === Mode.Comment && !compare && !job && selection && !selecting && selection.width > 0 && selection.height > 0 && <ImageRegionComposer
+            region={selection} viewport={viewport} stage={stage} insets={insets}>
             <textarea ref={regionInput} value={regionText} maxLength={4000} rows={2} placeholder={t('imageEditCommentPlaceholder')}
               onChange={event => setRegionText(event.target.value)}
               onKeyDown={event => {
@@ -620,7 +611,7 @@ export default function ImageEditor({ artifact, surface = ImageEditorSurface.Pan
               <button type="button" className={`${buttonClass} text-secondary hover:bg-black/5 dark:hover:bg-white/10`} onClick={() => setSelection(undefined)}>{t('imageEditCancel')}</button>
               <button type="button" className={primaryClass} disabled={!canSubmitRegion} onClick={submitRegion}>{t('imageEditAddRegion')}</button>
             </div>
-          </div>}
+          </ImageRegionComposer>}
         </div>
       </div>
     </div>
