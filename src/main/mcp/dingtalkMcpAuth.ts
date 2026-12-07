@@ -2,9 +2,7 @@ import crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import http from 'http';
 
-import { APP_PROFILE } from '../appConstants';
 import { loadAuthUrlWithPlaceholder } from '../libs/authWindowPlaceholder';
-import { coworkLog } from '../libs/coworkLogger';
 import {
   attachDingtalkAuthCloseButton,
   dingtalkAuthWebPreferences,
@@ -19,6 +17,9 @@ import {
   loadDingtalkToken,
   saveDingtalkToken,
 } from './dingtalkTokenStore';
+import { APP_PROFILE } from '../appConstants';
+import { coworkLog } from '../libs/coworkLogger';
+
 /** 授权窗排障日志统一走 cowork.log（标签 dingtalk-auth-window），与 [dingtalk-connect]
  *  那条链路按时间对得上。原先这里只有 console.log，落到 main-*.log 且几乎没有
  *  窗口生命周期的记录——客户机报「点了没反应」时，只能看到「开窗」一行。 */
@@ -66,7 +67,7 @@ const QUIET_RESOURCE_TYPES = new Set([
 ]);
 
 /**
- * DingTalk OAuth (scan-to-authorize) for KoniKoni.
+ * DingTalk OAuth (scan-to-authorize) for NextWork.
  *
  * Mirrors qichachaMcpAuth.ts but uses DingTalk's MCP-proxy OAuth flow as
  * reverse-engineered from the dws CLI source (internal/auth/endpoints.go,
@@ -278,9 +279,9 @@ function startCallbackServer(): Promise<{ redirectUri: string; close: () => void
       const code = trimNonEmpty(parsed.searchParams.get('code'));
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(
-        '<!doctype html><html><head><meta charset="utf-8"><title>KoniKoni</title></head>' +
+        '<!doctype html><html><head><meta charset="utf-8"><title>NextWork</title></head>' +
         '<body style="font-family:system-ui;display:flex;height:100vh;align-items:center;justify-content:center;margin:0;color:#0f172a">' +
-        '<div style="text-align:center"><h2>钉钉授权完成</h2><p>已返回 KoniKoni，可关闭此窗口。</p></div>' +
+        '<div style="text-align:center"><h2>钉钉授权完成</h2><p>已返回 NextWork，可关闭此窗口。</p></div>' +
         '</body></html>',
       );
       if (code && codeResolve) {

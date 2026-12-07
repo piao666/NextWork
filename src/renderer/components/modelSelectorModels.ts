@@ -20,7 +20,7 @@ export const MANUAL_ONLY_MODELS: Model[] = [
   {
     id: 'xjyh-ds-flash',
     name: 'xjyh-ds-flash',
-    provider: 'KoniKoni',
+    provider: 'NextWork',
     providerKey: ProviderName.LobsteraiServer,
     isServerModel: true,
     description: '自部署模型，容量有限，不参与 Auto 自动选择',

@@ -53,7 +53,7 @@ describe('UI review rows 40–80', () => {
   });
 
   test('places the pictured home footer below the input without moving the conversation footer', () => {
-    const source = readSource('components/cowork/CoworkPromptInput.tsx') + readSource('components/cowork/CoworkHomePromptView.tsx');
+    const source = readSource('components/cowork/CoworkPromptInput.tsx');
     expect(source).toContain("const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = 'h-[42px] rounded-b-2xl pl-[13px] pr-4'");
     expect(source).toContain('-mt-4 min-h-[50px] rounded-b-2xl pl-[26px] pr-4 pb-0 pt-[22px] grid');
     expect(source).toContain('ml-auto flex h-full shrink-0 items-center text-[12px] leading-[22px] text-[#B5B5B5]');

@@ -16,7 +16,7 @@ const declarationsFor = (selector: string) => {
 
 test('sidebar rows fill their container without doubling its 10px horizontal inset', () => {
   expect(declarationsFor('.agent-sidebar-row-box')).toEqual({ 'box-sizing': 'border-box', width: '100%' });
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain('space-y-0.5 px-[10px]');
   expect(source).toContain('overflow-y-auto px-2.5');
   expect(source).toContain('flex items-center pb-0 pl-5 pr-3 pt-1');
@@ -53,7 +53,7 @@ test('navigation selection uses semibold text while unselected items keep normal
 });
 
 test('new task uses the selected navigation appearance only on the main agent home page', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toMatch(/const isNewTaskSelected = activeView === 'cowork'\s*&& !currentSessionId\s*&& normalizeAgentId\(currentAgentId\) === AgentId\.Main;/);
   const button = source.match(/<button\s+type="button"\s+data-onboarding-target="new-task"[\s\S]*?<\/button>/)?.[0];
   expect(button).toContain('className={isNewTaskSelected ? activeSidebarNavItemClassName : sidebarNavItemClassName}');
@@ -61,7 +61,7 @@ test('new task uses the selected navigation appearance only on the main agent ho
 });
 
 test('sticky employee headers leave the first row hover corners unobstructed', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).not.toContain('data-skin-sidebar-scroll-fade');
   expect(source).not.toContain('agentScrollEdges');
   expect(source).toContain('scrollbar-hidden h-full overflow-y-auto px-2.5 pb-10');
@@ -102,7 +102,7 @@ test('macOS native controls use the same left edge and centerline as the preview
 });
 
 test('sidebar menu glyphs are 16px and settings are 20px without resizing the profile avatar', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain("const sidebarMenuIconClassName = 'sidebar-menu-icon h-4 w-4 shrink-0");
   expect(source).toContain('className={`${sidebarMenuIconClassName} bg-current`}');
   expect(source).toContain("style={{ fontSize: 20, lineHeight: 1 }}");
@@ -129,7 +129,7 @@ test('account action icons center their glyphs without inheriting the text line 
 });
 
 test('only the sidebar navigation uses the requested scheduled task icon', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain('<SidebarScheduledTaskIcon className={sidebarMenuIconClassName} />');
   expect(source).not.toContain('iconfont icon-NW_icon_dingshi');
   expect(source).not.toContain('SidebarMenuIconName.ScheduledTask');
@@ -138,7 +138,7 @@ test('only the sidebar navigation uses the requested scheduled task icon', () =>
 });
 
 test('sidebar file and skill icons use the supplied SVG assets at their original 16px size', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   for (const filename of ['NW_icon_file.svg', 'NW_icon_skill.svg']) {
     const mask = 'url("${import.meta.env.BASE_URL}new/' + filename + '") center / contain no-repeat';
     expect(source).toContain('WebkitMask: `' + mask + '`');
@@ -156,7 +156,7 @@ test('sidebar file and skill icons use the supplied SVG assets at their original
 });
 
 test('task groups keep the reviewed 16px and 8px vertical spacing', () => {
-  const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
   expect(sidebar).toContain("showHeaderRow ? 'shrink-0 pb-4' : 'shrink-0 pb-4 pt-[54px]'");
   expect(tree).toContain('className="w-full min-w-0 pb-3"');
@@ -164,7 +164,7 @@ test('task groups keep the reviewed 16px and 8px vertical spacing', () => {
 });
 
 test('navigation rows and task group headings use the reviewed heights', () => {
-  const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const sidebar = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
   const header = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarHeader.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
@@ -189,14 +189,14 @@ test('task group headings restore their default appearance after hover', () => {
 });
 
 test('enterprise name is bold and the bottom enterprise logo is cropped into a circle', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain('text-[18px] font-bold leading-[22px]');
   expect(source).toMatch(/<WebpLogo\s+iconUrl=\{logoUrl\}\s+className="rounded-full"/);
   expect(source).toContain("style={{ width: 32, height: 32, objectFit: 'cover' }}");
 });
 
 test('the skills flyout uses matching 16px font glyphs and explicit 400-weight labels', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   // 切片终点取紧跟浮层之后的「我的数字员工」按钮点击：原锚点
   // reportSidebarAction('open_agents') 随埋点一起删除，indexOf 恒为 -1 会让切片退化成
   // 近乎整文件、哨兵失效（断言仍会通过，但已测不到浮层本身）。锚点失效时直接变红。
@@ -214,7 +214,7 @@ test('the skills flyout uses matching 16px font glyphs and explicit 400-weight l
 });
 
 test('skills flyout marks the active view with a blue 9 by 7 check instead of a selected background', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8') + readFileSync(path.resolve('src/renderer/components/SidebarView.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   // 切片终点取紧跟浮层之后的「我的数字员工」按钮点击：原锚点
   // reportSidebarAction('open_agents') 随埋点一起删除，indexOf 恒为 -1 会让切片退化成
   // 近乎整文件、哨兵失效（断言仍会通过，但已测不到浮层本身）。锚点失效时直接变红。

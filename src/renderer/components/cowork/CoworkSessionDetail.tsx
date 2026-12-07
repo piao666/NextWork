@@ -607,9 +607,9 @@ const buildRailItems = (
       messageId: primaryMessageId,
       turnIndex: index,
       absoluteIndex: messageOffsetById.get(primaryMessageId) ?? items.length,
-      label: turn.userMessage ? getRailLabel(userContent, `Turn ${index + 1}`) : 'KoniKoni',
+      label: turn.userMessage ? getRailLabel(userContent, `Turn ${index + 1}`) : 'NextWork',
       summary: assistantContent
-        ? getRailLabel(assistantContent, 'KoniKoni', COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH)
+        ? getRailLabel(assistantContent, 'NextWork', COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH)
         : '',
       contentLen: userContent.length + assistantContent.length,
       isUser: false,
@@ -677,7 +677,7 @@ const buildRailItemsFromIndex = (
       messageId: current.messageId,
       turnIndex: loadedTurnIndex,
       absoluteIndex: current.messageOffset,
-      label: 'KoniKoni',
+      label: 'NextWork',
       summary: current.preview,
       contentLen: current.contentLen,
       isUser: false,

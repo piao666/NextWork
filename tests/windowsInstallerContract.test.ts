@@ -6,30 +6,6 @@ import { describe, expect, test } from 'vitest';
 const repoFile = (path: string): string => readFileSync(resolve(process.cwd(), path), 'utf8');
 
 const installerInclude = repoFile('scripts/nsis-installer.nsh');
-test('retires only same-channel legacy executables and exact-target shortcuts', () => {
-  const cleanup = installerInclude.split('  InstallFinalizeNoRename:')[1].split('  LegacyShortcutCleanupDone:')[0];
-  expect(cleanup).toContain('[IO.Path]::GetFileName($$root) -eq');
-  expect(cleanup).toContain('[IO.Path]::GetFileName($$parent) -eq');
-  expect(cleanup).toContain('$$old.VersionInfo.ProductName -ne');
-  expect(cleanup).toContain('[IO.FileAttributes]::ReparsePoint');
-  expect(cleanup).toContain('$$directory = $$directory.Parent');
-  expect(cleanup).toContain('Move-Item -LiteralPath $$file');
-  expect(cleanup).toContain('.pre-konikoni-');
-  expect(cleanup).toContain('$$shell.CreateShortcut($$link).TargetPath -eq $$expected');
-  expect(cleanup).not.toContain('-Recurse');
-  expect(cleanup).toContain('phase=legacy-brand-cleanup attempt_id=');
-});
-
-const assistedTemplate = repoFile('node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh');
-
-test('preserves update and same-channel registered installation paths before applying the new brand suffix', () => {
-  const directoryPre = assistedTemplate.split('Function instFilesPre')[1].split('FunctionEnd')[0];
-  expect(directoryPre).toContain('${If} ${isUpdated}\n        Return');
-  expect(directoryPre).toContain('ReadRegStr $0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation');
-  expect(directoryPre).toContain('GetFullPathName $1 "$INSTDIR"');
-  expect(directoryPre).toContain('${If} $0 == $1\n          Return');
-  expect(directoryPre.indexOf('ReadRegStr')).toBeLessThan(directoryPre.indexOf('${StrContains}'));
-});
 const appBuilderPatch = repoFile('patches/app-builder-lib+24.13.3.patch');
 const stockInstallSection = repoFile(
   'node_modules/app-builder-lib/templates/nsis/installSection.nsh',
@@ -800,9 +776,9 @@ describe('Windows installer hardening contracts', () => {
     const gateDialogs = decodeNsisUnicode(gate);
     expect(gateDialogs).toContain('请先重启 Windows，再运行安装程序。');
     expect(gateDialogs).toContain('恢复目录：$lobsterGhostProbePath');
-    expect(gateDialogs).toContain('KoniKoni 仍在运行，旧版本未被替换。');
-    expect(gateDialogs).toContain('请先手动退出 KoniKoni（含托盘图标），再运行安装程序。');
-    expect(gateDialogs).toContain('有无法结束的 KoniKoni 进程仍占用安装目录，旧版本未被替换。');
+    expect(gateDialogs).toContain('NextWork 仍在运行，旧版本未被替换。');
+    expect(gateDialogs).toContain('请先手动退出 NextWork（含托盘图标），再运行安装程序。');
+    expect(gateDialogs).toContain('有无法结束的 NextWork 进程仍占用安装目录，旧版本未被替换。');
     expect(gateDialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "failed" 0 +3');
     expect(gate).toContain('StrCmp $lobsterGhostProbeStatus "stranded" 0 +3');
@@ -909,7 +885,7 @@ describe('Windows installer hardening contracts', () => {
     );
 
     const dialogs = decodeNsisUnicode(macro);
-    expect(dialogs).toContain('更新已停止：KoniKoni 仍在占用安装目录，旧版本未能完成卸载。');
+    expect(dialogs).toContain('更新已停止：NextWork 仍在占用安装目录，旧版本未能完成卸载。');
     expect(dialogs).toContain('恢复目录：$lobsterProbeLockPath');
     expect(dialogs).toContain('详情日志：$nextworkAppDataDir\\install-timing.log');
   });
@@ -1704,20 +1680,4 @@ describe('Windows installer hardening contracts', () => {
     expect(installUtilTemplate).toContain('UninstallLoop:');
     expect(installUtilTemplate).toContain(String.raw`StrCpy $R5 0`);
   });
-});
-
-test('legacy shortcut cleanup includes previous and sibling installs plus per-user and public shell folders', () => {
-  const cleanup = installerInclude.split('  InstallFinalizeNoRename:')[1].split('  LegacyShortcutCleanupDone:')[0];
-  // The launcher is an NSIS variable, unlike the escaped PowerShell variables.
-  expect(cleanup).toContain('"$lobsterTrustedPowerShellPath" -NoProfile');
-  expect(cleanup).not.toContain('$$lobsterTrustedPowerShellPath');
-  expect(cleanup).toContain('KONIKONI_PREVIOUS_ROOT');
-  expect(cleanup).toContain('KONIKONI_REGISTERED_ROOT');
-  expect(cleanup).toContain('$$sibling = Join-Path $$parent');
-  expect(cleanup).toContain('$$siblingExe).VersionInfo.ProductName -eq');
-  expect(cleanup).toContain('CommonDesktopDirectory');
-  expect(cleanup).toContain('CommonPrograms');
-  expect(cleanup).toContain('$$location in @($$folder');
-  expect(cleanup).toContain('$$directory.Exists');
-  expect(cleanup).not.toMatch(/(?<!\$)\$(?:roots|sibling|previous|folders|candidate)\b/);
 });

@@ -9,7 +9,6 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { i18nService } from '../../services/i18n';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import MediaModelPicker from './MediaModelPicker';
-import { MediaModelTrigger } from './MediaModelTrigger';
 
 vi.mock('../ui/Tooltip', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ui/Tooltip')>();
@@ -55,7 +54,7 @@ test.each(['zh', 'en'] as const)('split triggers have independent top tooltips i
     expect(tooltip.position).toBe(TooltipPosition.Top);
     expect(tooltip.delay).toBe(250);
     expect(tooltip.disabled).toBe(false);
-    expect(React.isValidElement(tooltip.children) && tooltip.children.type).toBe(MediaModelTrigger);
+    expect(React.isValidElement(tooltip.children) && tooltip.children.type).toBe('button');
   }
 });
 
@@ -90,9 +89,7 @@ test('split dropdown arrows constrain the wide iconfont advance to their 12px co
 
 test('each split media arrow rotates only while its own dropdown is open', () => {
   const source = readFileSync(new URL('./MediaModelPicker.tsx', import.meta.url), 'utf8');
-  expect(source).toContain('expanded={isOpen && activeTab === mediaType}');
-  const trigger = readFileSync(new URL('./MediaModelTrigger.tsx', import.meta.url), 'utf8');
-  expect(trigger).toContain("expanded ? 'rotate-180' : ''");
+  expect(source).toContain("isOpen && activeTab === mediaType ? 'rotate-180' : ''");
 });
 
 test.each([false, true])('compact and menu entries keep their existing tooltip behavior when menuEntry=%s', (menuEntry) => {

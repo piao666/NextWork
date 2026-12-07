@@ -85,7 +85,7 @@ const outcomeMessage = (outcome: BrowserCredentialLoginOutcome): string => {
     case BrowserCredentialLoginOutcome.Denied:
       return 'The user did not allow the Agent to use a saved credential.';
     case BrowserCredentialLoginOutcome.Failed:
-      return 'KoniKoni could not complete the saved-credential sign-in.';
+      return 'NextWork could not complete the saved-credential sign-in.';
   }
 };
 

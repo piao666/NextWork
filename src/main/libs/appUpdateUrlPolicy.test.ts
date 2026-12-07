@@ -61,12 +61,6 @@ describe('Windows installer URL policy', () => {
 });
 
 describe('Windows installer channel ownership', () => {
-  test('recognizes the renamed test installer without relying on its parent directory', () => {
-    expect(isForeignChannelWindowsInstallerUrl('https://updates.example.com/KoniKoni-Test-Setup-1.2.0.exe', 'prod')).toBe(true);
-    expect(isForeignChannelWindowsInstallerUrl('https://updates.example.com/KoniKoni-Test-Setup-1.2.0.exe', 'test')).toBe(false);
-    expect(isForeignChannelWindowsInstallerUrl('https://updates.example.com/nextwork-test/KoniKoni-Setup-1.2.0.exe', 'prod')).toBe(false);
-  });
-
   // 真实下发过的两个地址（测试服 2026-10-14 那批）。
   const PROD_INSTALLER_URL =
     'https://nextclaw.oss-cn-hangzhou.aliyuncs.com/NextWorkClient/v0.3.3/NextWork-Setup-0.3.3-x64.exe';

@@ -131,7 +131,7 @@ export async function tianwenNextWorkConnect(
     return {
       userId: body.data.user_id,
       tenantId: String(body.data.tenant_id),
-      tenantName: body.data.tenant_name || 'KoniKoni Workspace',
+      tenantName: body.data.tenant_name || 'NextWork Workspace',
       apiKey: body.data.api_key,
       createdUser: body.data.created_user === true,
       createdTenant: body.data.created_tenant === true,

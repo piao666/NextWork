@@ -9,7 +9,6 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import WindowTitleBar from './WindowTitleBar';
 
 interface WindowsAppTitleBarProps {
-  startupLocked?: boolean;
   isOverlayActive?: boolean;
   isSidebarCollapsed?: boolean;
   sidebarWidth?: number;
@@ -23,7 +22,6 @@ interface WindowsAppTitleBarProps {
 }
 
 const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
-  startupLocked = false,
   isOverlayActive = false,
   isSidebarCollapsed = false,
   sidebarWidth = DEFAULT_SIDEBAR_WIDTH,
@@ -36,7 +34,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   updateBadge,
 }) => {
   useEffect(() => {
-    if (startupLocked || window.electron.platform !== 'win32') return;
+    if (window.electron.platform !== 'win32') return;
 
     const message = 'Windows app title bar mounted';
     console.debug(`[WindowsAppTitleBar] ${message}`);
@@ -45,7 +43,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
     } catch {
       // Best-effort diagnostic only.
     }
-  }, [startupLocked]);
+  }, []);
 
   const handleNewChatClick = useCallback(() => {
     const message = `new chat requested from top bar isSidebarCollapsed=${isSidebarCollapsed}`;
@@ -138,7 +136,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
           </div>
         )}
       </div>
-      <WindowTitleBar inline isOverlayActive={isOverlayActive} startupLocked={startupLocked} />
+      <WindowTitleBar inline isOverlayActive={isOverlayActive} />
     </div>
   );
 };

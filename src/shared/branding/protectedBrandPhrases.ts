@@ -10,9 +10,9 @@
  */
 export const ProtectedBrandPhrase = {
   /** 内置 AI 皮肤套件的中文名，与专家套件市场、工具显示名保持一致 */
-  SkinKitZh: 'KoniKoni 外观定制',
+  SkinKitZh: 'NextWork 外观定制',
   /** 内置 AI 皮肤套件的英文名 */
-  SkinKitEn: 'Customize KoniKoni',
+  SkinKitEn: 'Customize NextWork',
 } as const;
 
 export const PROTECTED_BRAND_PHRASES: readonly string[] = [

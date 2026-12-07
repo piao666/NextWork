@@ -16,7 +16,6 @@ import {
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../main/libs/openclawTokenProxy';
 import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
-import { ProductProfileNames } from '../shared/branding/product';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
 import type {
@@ -507,7 +506,6 @@ type InternalScheduledTaskCandidate = {
 };
 
 const APP_DATA_PATH_ALIASES = [
-  ...Object.values(ProductProfileNames).map(profile => profile.data),
   'NextClaw',
   'LobsterAI',
   'NextWork',
@@ -533,22 +531,24 @@ const APP_DATA_ALIAS_PATTERN = APP_DATA_PATH_ALIASES
 //     engine never reads (2026-10-09 — the daily-log cron's own task text was
 //     one of the paths pointing the model at the old workspace).
 //
+// The `openclaw` group requires a `/state/` immediately after it, so an
+// already-current `openclaw-8.1/state` cannot match and this stays idempotent.
 const MAC_APP_DATA_PATH_RE = new RegExp(
-  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
+  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const WINDOWS_APP_DATA_PATH_RE = new RegExp(
-  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
+  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const LINUX_APP_DATA_PATH_RE = new RegExp(
-  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
+  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 
 export function normalizeScheduledTaskRuntimePaths(
   text: string,
-  appDataName: string = ProductProfileNames.prod.data,
+  appDataName = 'NextWork',
   engineHomeDirName = OPENCLAW_ENGINE_HOME_DIRNAME,
 ): string {
   if (!text) return text;
@@ -1405,7 +1405,7 @@ export class CronJobService {
   constructor(deps: CronJobServiceDeps) {
     this.getGatewayClient = deps.getGatewayClient;
     this.ensureGatewayReady = deps.ensureGatewayReady;
-    this.appDataName = deps.appDataName?.trim() || ProductProfileNames.prod.data;
+    this.appDataName = deps.appDataName?.trim() || 'NextWork';
     this.getLedgerDb = deps.getLedgerDb ?? (() => null);
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
     this.onRunTimeoutFailure = deps.onRunTimeoutFailure;

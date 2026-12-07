@@ -298,7 +298,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 <img
                   src={`${import.meta.env.BASE_URL}secondaryhomeicon-white.png`}
                   className="block dark:hidden"
-                  alt="KoniKoni"
+                  alt="NextWork"
                   style={{
                     height: '36px',
                     width: 'auto',
@@ -310,7 +310,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 />
                 <img
                   src={`${import.meta.env.BASE_URL}secondaryhomeicon-black.png`}
-                  alt="KoniKoni"
+                  alt="NextWork"
                   className="hidden dark:block"
                   style={{ height: '36px', width: 'auto', objectFit: 'contain' }}
                   draggable={false}

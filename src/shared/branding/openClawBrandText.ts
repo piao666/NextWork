@@ -21,7 +21,7 @@ export const replaceOpenClawBrandText = (text?: string | null): string => {
   // 这个函数挂在 i18nService.t 这类高频出口上，先探测再替换，
   // 免得每个无关字符串都跑一遍带 /g 的 replace。
   if (!OPENCLAW_BRAND_PROBE.test(text)) return text;
-  return text.replace(OPENCLAW_BRAND_PATTERN, 'KoniKoni');
+  return text.replace(OPENCLAW_BRAND_PATTERN, 'NextWork');
 };
 
 /**
@@ -51,5 +51,5 @@ export const replaceUserVisibleEngineBrandText = (text?: string | null): string 
   if (!LOOSE_BRAND_PROBE.test(text)) return text;
   return text
     .replace(MODEL_REF_PROVIDER_PREFIX, '')
-    .replace(LOOSE_BRAND_PATTERN, 'KoniKoni');
+    .replace(LOOSE_BRAND_PATTERN, 'NextWork');
 };

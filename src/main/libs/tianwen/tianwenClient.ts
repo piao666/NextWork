@@ -11,7 +11,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { ProductBrand } from '../../../shared/branding/product';
 import {
   TIANWEN_DEFAULT_BASE_URL,
   type TianwenConfig,
@@ -51,7 +50,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  */
 const DELETE_TIMEOUT_MS = 120_000;
 const SEARCH_TOP_K_MAX = 10;
-const PRODUCT_KNOWLEDGE_BASE = { Current: 'KoniKoni知识库', Legacy: 'NextWork知识库' } as const;
+const NEXTWORK_KNOWLEDGE_BASE_NAME = 'NextWork知识库';
 
 type TianwenRawSearchResponse = {
   success?: boolean;
@@ -531,7 +530,7 @@ export async function ensureNextWorkKb(
         const body = (await resp.json().catch(() => ({}))) as {
           data?: { name?: string; vlm_config?: TianwenKbVlmConfig };
         };
-        if (body.data?.name === PRODUCT_KNOWLEDGE_BASE.Current || body.data?.name === PRODUCT_KNOWLEDGE_BASE.Legacy) {
+        if (body.data?.name === NEXTWORK_KNOWLEDGE_BASE_NAME) {
           await ensureKnowledgeBaseVlm(config, config.kbId, body.data.vlm_config);
           return config.kbId;
         }
@@ -544,14 +543,14 @@ export async function ensureNextWorkKb(
   // 当前天问环境/租户中有同名专用库就复用，确保始终只有一个上传目标。
   const kbs = await listKnowledgeBases(config);
   const existing = kbs.find(
-    (kb) => kb.name === PRODUCT_KNOWLEDGE_BASE.Current || kb.name === PRODUCT_KNOWLEDGE_BASE.Legacy,
+    (kb) => kb.name === NEXTWORK_KNOWLEDGE_BASE_NAME,
   );
   if (existing) {
     await ensureKnowledgeBaseVlm(config, existing.id);
     return existing.id;
   }
 
-  const created = await createKnowledgeBase(config, PRODUCT_KNOWLEDGE_BASE.Current);
+  const created = await createKnowledgeBase(config, NEXTWORK_KNOWLEDGE_BASE_NAME);
   return created.id;
 }
 
@@ -709,7 +708,7 @@ export async function listKbTags(
 /**
  * 临时下载目录：历史行为，内部调用方（预览、知识审计收编）与兜底沿用。
  */
-const TIANWEN_TEMP_DOWNLOAD_DIR = path.join(os.tmpdir(), `${ProductBrand.Slug}-tianwen-downloads`);
+const TIANWEN_TEMP_DOWNLOAD_DIR = path.join(os.tmpdir(), 'nextwork-tianwen-downloads');
 
 /**
  * 解析落盘目录。

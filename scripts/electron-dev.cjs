@@ -169,7 +169,7 @@ async function main() {
       : {
           NEXTWORK_OPENCLAW_BASE_DIR: path.join(
             process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-            appProfile === 'dev-prod' ? 'KoniKoniDevProd' : 'KoniKoniDev',
+            'NextWorkDev',
             'openclaw-8.1',
           ),
         }),

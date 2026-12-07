@@ -78,22 +78,7 @@ diff --git a/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh b
 index b7f4752..e11b58f 100644
 --- a/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh
 +++ b/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh
-@@ -33,2 +33,14 @@
-     Function instFilesPre
-+      ${If} ${isUpdated}
-+        Return
-+      ${EndIf}
-+      ReadRegStr $0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-+      ${If} $0 != ""
-+        GetFullPathName $0 "$0"
-+        GetFullPathName $1 "$INSTDIR"
-+        ${If} $0 == $1
-+          Return
-+        ${EndIf}
-+      ${EndIf}
-+
-       ${StrContains} $0 "${APP_FILENAME}" $INSTDIR
-@@ -43,6 +55,18 @@
+@@ -43,6 +43,18 @@
      !insertmacro customPageAfterChangeDir
    !endif
  
@@ -112,7 +97,7 @@ index b7f4752..e11b58f 100644
    !insertmacro MUI_PAGE_INSTFILES
    !ifmacrodef customFinishPage
      !insertmacro customFinishPage
-@@ -60,6 +84,9 @@
+@@ -60,6 +72,9 @@
        !define MUI_FINISHPAGE_RUN
        !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
      !endif

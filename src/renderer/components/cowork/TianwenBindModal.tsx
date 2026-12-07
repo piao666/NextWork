@@ -230,7 +230,7 @@ const TianwenBindModal: React.FC<TianwenBindModalProps> = ({ open, onClose, phon
                 autoFocus
               />
               <p className="mt-1 text-xs text-neutral-400">
-                {phone ? '已自动填入 KoniKoni 登录手机号，可修改' : '当前登录态无手机号，请手动输入'}
+                {phone ? '已自动填入 NextWork 登录手机号，可修改' : '当前登录态无手机号，请手动输入'}
               </p>
             </div>
             <button

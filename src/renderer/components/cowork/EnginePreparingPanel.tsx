@@ -96,7 +96,7 @@ const EnginePreparingPanel: React.FC = () => {
       className="engine-preparing-copy flex w-full flex-col items-center gap-4 px-4 py-6 animate-fade-in motion-reduce:animate-none"
     >
       <img
-        src={`${import.meta.env.BASE_URL}common/loading-main.png`}
+        src="welcome/people.webp"
         alt=""
         aria-hidden="true"
         draggable={false}

@@ -1,6 +1,7 @@
 import { ArrowPathIcon, ArrowUpCircleIcon, Cog6ToothIcon, PlusIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 
 import { i18nService } from '../../services/i18n';
 import PluginConfigPage from './PluginConfigPage';
@@ -685,7 +686,7 @@ export default function PluginsSettings({ handleRef }: PluginsSettingsProps) {
                       value={form.spec}
                       onChange={e => setForm(f => ({ ...f, spec: e.target.value }))}
                       className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                      placeholder={i18nService.t('pluginsPackagePlaceholder')}
+                      placeholder="e.g. nextwork-codex-app-server"
                     />
                   </div>
                 )}

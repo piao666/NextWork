@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 
 import { z } from 'zod';
 
@@ -58,7 +57,6 @@ export function composeAgentsContent(editable: string, previous: string): string
 
 export class AgentProfileService {
   private readonly locks = new Set<string>();
-  private readonly pendingSync = new Set<string>();
 
   constructor(private readonly deps: ProfileDependencies, private readonly store: Pick<DistillationStore, 'saveProfile'>) {}
 
@@ -103,8 +101,7 @@ export class AgentProfileService {
       throw new DistillationError(DistillationErrorCode.ProfileEmpty);
     }
     if (this.locks.has(input.agentId)) throw new DistillationError(DistillationErrorCode.Conflict);
-    const current = this.read(input.agentId);
-    if (current.revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
+    if (this.read(input.agentId).revision !== input.revision) throw new DistillationError(DistillationErrorCode.Conflict);
     if (containsAgentsManagedMarker(input.files[ProfileFile.Agents])) throw new DistillationError(DistillationErrorCode.Security);
     const agent = this.deps.agents.getAgent(input.agentId);
     if (!agent) throw new DistillationError(DistillationErrorCode.NotFound);
@@ -118,34 +115,26 @@ export class AgentProfileService {
     const updates = profileMetadata(agent);
     const next = { ...input.files, [ProfileFile.Agents]: composeAgentsContent(input.files[ProfileFile.Agents], before[ProfileFile.Agents]) };
     const nextUpdates = { ...updates, ...input.updates, systemPrompt: input.files[ProfileFile.Soul].trim(), identity: input.files[ProfileFile.Identity].trim() };
-    // Only a fully unchanged, validated save can skip delivery. A recovered journal
-    // still needs a sync to reconcile the gateway with the restored local state.
-    if (!this.pendingSync.has(input.agentId) && PROFILE_FILES.every(file => before[file] === next[file])
-      && isDeepStrictEqual(updates, nextUpdates)) return current;
     this.locks.add(input.agentId);
     let journalWritten = false;
     try {
       writeProfileText(journalPath, JSON.stringify({ agentId: input.agentId, before, next, updates, nextUpdates }));
       journalWritten = true;
       this.deps.agents.updateAgent(input.agentId, nextUpdates);
-      for (const file of PROFILE_FILES) {
-        if (before[file] !== next[file]) writeProfileText(path.join(directory, file), next[file]);
-      }
+      for (const file of PROFILE_FILES) writeProfileText(path.join(directory, file), next[file]);
       if (!(await this.deps.sync()).success) throw new DistillationError(DistillationErrorCode.PublishFailed);
       this.deps.assertOwner(input.agentId);
       const snapshot = this.read(input.agentId);
       if (PROFILE_FILES.some(file => snapshot.files[file].trim() !== input.files[file].trim())) throw new DistillationError(DistillationErrorCode.Conflict);
       this.store.saveProfile(input.agentId, snapshot.revision, snapshot);
       fs.unlinkSync(journalPath);
-      this.pendingSync.delete(input.agentId);
       // [2026-11-20] agent 目录热更新不再刷 IM 会话 cwd（单向泵拆除，方案 A）。
       return snapshot;
     } catch (error) {
       if (journalWritten) {
         const recovery = this.recover(input.agentId);
         if (recovery === 'preserved') throw new DistillationError(DistillationErrorCode.Conflict, undefined, error);
-        const result = await this.deps.sync().catch(() => ({ success: false }));
-        if (result.success) this.pendingSync.delete(input.agentId);
+        await this.deps.sync().catch(() => ({ success: false }));
       }
       throw error;
     } finally { this.locks.delete(input.agentId); }
@@ -160,8 +149,6 @@ export class AgentProfileService {
     if (fs.statSync(journalPath).size > 20 * 1024 * 1024) throw new DistillationError(DistillationErrorCode.Security);
     const journal = journalSchema.parse(JSON.parse(fs.readFileSync(journalPath, 'utf8')));
     if (journal.agentId !== agentId) throw new DistillationError(DistillationErrorCode.Security);
-    // read() may recover before save(); retain reconciliation work across both entry points.
-    this.pendingSync.add(agentId);
     const current = this.readRaw(agentId);
     const conflicts: string[] = [];
     for (const file of PROFILE_FILES) {

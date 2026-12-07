@@ -866,7 +866,7 @@ function detachStaleProductVolumes() {
   } catch {
     return;
   }
-  const stale = volumes.filter(name => /^(KoniKoni|NextWork|NextClaw|LobsterAI)/.test(name));
+  const stale = volumes.filter(name => /^(NextWork|NextClaw|LobsterAI)/.test(name));
   for (const name of stale) {
     const volPath = path.join('/Volumes', name);
     console.log(`[electron-builder-hooks] Detaching stale dmg volume: ${volPath}`);

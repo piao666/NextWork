@@ -1,7 +1,7 @@
 {
   "appId": "com.nextwork.app",
-  "productName": "KoniKoni",
-  "executableName": "KoniKoni",
+  "productName": "NextWork",
+  "executableName": "NextWork",
   "directories": {
     "output": "release"
   },
@@ -58,7 +58,7 @@
   ],
   "protocols": [
     {
-      "name": "KoniKoni",
+      "name": "NextWork",
       "schemes": ["nextwork-dev", "nextwork-dev-prod", "nextwork-test", "nextclaw-dev", "nextclaw", "lobsterai"]
     }
   ],
@@ -74,9 +74,9 @@
     "entitlementsInherit": "build/entitlements.mac.plist",
     "extendInfo": {
       "CFBundleIconName": "icon",
-      "NSCalendarsUsageDescription": "KoniKoni needs calendar access to help view and manage your schedule.",
-      "NSRemindersUsageDescription": "KoniKoni needs reminders access to help manage your to-do items.",
-      "NSAppleEventsUsageDescription": "KoniKoni uses Apple Events to automate actions in Calendar."
+      "NSCalendarsUsageDescription": "NextWork needs calendar access to help view and manage your schedule.",
+      "NSRemindersUsageDescription": "NextWork needs reminders access to help manage your to-do items.",
+      "NSAppleEventsUsageDescription": "NextWork uses Apple Events to automate actions in Calendar."
     },
     "extraResources": [
       {
@@ -241,13 +241,10 @@
       }
     ],
     "desktop": {
-      "Name": "KoniKoni",
+      "Name": "NextWork",
       "Comment": "AI-assisted coding and productivity tool",
       "Terminal": "false"
     }
-  },
-  "deb": {
-    "packageName": "nextwork"
   },
   "nsis": {
     "oneClick": false,

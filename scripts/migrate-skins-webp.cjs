@@ -25,7 +25,7 @@ const args = process.argv.slice(2);
 const rootIdx = args.indexOf('--root');
 const skinsRoot = rootIdx >= 0
   ? path.resolve(args[rootIdx + 1])
-  : path.join(process.env.APPDATA || '', 'KoniKoniDev', 'skins');
+  : path.join(process.env.APPDATA || '', 'NextWorkDev', 'skins');
 const dryRun = args.includes('--dry-run');
 
 const SLOT_FILE_PREFIX = {
