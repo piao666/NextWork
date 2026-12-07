@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   APPLIED_JUDGE_MAX_SKILL_CHARS,
   APPLIED_JUDGE_OUTPUT_TOOL_CHARS,
@@ -11,6 +14,7 @@ import {
   sliceToolStepsAfterAnchor,
   summarizeToolArguments,
   type AppliedJudgeSkill,
+  type AppliedJudgeToolCall,
   type AppliedJudgeToolStep,
 } from "./applied-model-judge.js";
 
@@ -93,6 +97,82 @@ describe("resolveSkillReadAnchorOrdinal", () => {
         "/w/skills/a/SKILL.md",
       ),
     ).toBeUndefined();
+  });
+});
+
+/**
+ * 【2026-12-07 回归】锚点比对口径与记账侧对齐。
+ *
+ * 现象（Win 测试机）：技能被 read 之后记账成功，判定却因 `noReadAnchor` 跳过，
+ * 使用记录永久停在未判定，工坊「已审阅」数不再增长。
+ *
+ * 成因：同一个技能文件有两条等价路径 —— 技能根目录下的真实路径，以及工作区里的
+ * 链接路径（产品把 `<workspace>/skills` 链到技能根目录）。记账侧两种都认，判定侧
+ * 此前只做字符串全等。这里用真实目录 + 链接复现同一结构。
+ */
+describe("resolveSkillReadAnchorOrdinal（链接路径 / ~ 路径 / 盘符大小写）", () => {
+  let tmpRoot = "";
+  let realSkillFile = "";
+  let linkedSkillFile = "";
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "applied-judge-anchor-"));
+    const skillsRoot = join(tmpRoot, "SKILLs");
+    const skillDir = join(skillsRoot, "demo-skill");
+    mkdirSync(skillDir, { recursive: true });
+    realSkillFile = join(skillDir, "SKILL.md");
+    writeFileSync(realSkillFile, "# demo\n");
+    const workspaceSkills = join(tmpRoot, "workspace-main", "skills");
+    mkdirSync(dirname(workspaceSkills), { recursive: true });
+    symlinkSync(skillsRoot, workspaceSkills, process.platform === "win32" ? "junction" : "dir");
+    linkedSkillFile = join(workspaceSkills, "demo-skill", "SKILL.md");
+  });
+
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const readCall = (path: string): AppliedJudgeToolCall => ({ ordinal: 1, toolName: "read", args: { path } });
+
+  it("登记真实路径、模型读链接路径 ⇒ 能找到锚点", () => {
+    expect(resolveSkillReadAnchorOrdinal([readCall(linkedSkillFile)], realSkillFile)).toBe(1);
+  });
+
+  it("登记链接路径、模型读真实路径 ⇒ 能找到锚点", () => {
+    expect(resolveSkillReadAnchorOrdinal([readCall(realSkillFile)], linkedSkillFile)).toBe(1);
+  });
+
+  it("把分隔符换成另一种写法（正斜杠 / 反斜杠）仍然算同一个文件", () => {
+    const flipped = process.platform === "win32"
+      ? linkedSkillFile.replace(/\\/g, "/")
+      : linkedSkillFile;
+    expect(resolveSkillReadAnchorOrdinal([readCall(flipped)], realSkillFile)).toBe(1);
+  });
+
+  it("模型写 ~/… 形态 ⇒ 展开后能找到锚点", () => {
+    expect(realSkillFile.startsWith(homedir())).toBe(true);
+    const tildePath = `~${realSkillFile.slice(homedir().length)}`;
+    expect(resolveSkillReadAnchorOrdinal([readCall(tildePath)], linkedSkillFile)).toBe(1);
+  });
+
+  it("盘符大小写不同（Windows）仍然算同一个文件", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+    const upperDrive = (value: string): string =>
+      `${value[0]?.toUpperCase()}${value.slice(1)}`;
+    const lowerDrive = (value: string): string =>
+      `${value[0]?.toLowerCase()}${value.slice(1)}`;
+    expect(
+      resolveSkillReadAnchorOrdinal([readCall(upperDrive(linkedSkillFile))], lowerDrive(realSkillFile)),
+    ).toBe(1);
+  });
+
+  it("【反例】不同技能文件不能因为都在链接目录下而误判成同一个", () => {
+    const other = join(dirname(realSkillFile), "..", "other-skill", "SKILL.md");
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(other, "# other\n");
+    expect(resolveSkillReadAnchorOrdinal([readCall(other)], realSkillFile)).toBeUndefined();
   });
 });
 

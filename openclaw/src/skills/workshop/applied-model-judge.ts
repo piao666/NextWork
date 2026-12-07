@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 /**
  * 2026-11-17 技能自进化 S1：applied 判定的纯函数层。
@@ -90,10 +92,57 @@ export function extractToolCalls(messages: readonly unknown[]): AppliedJudgeTool
 }
 
 /**
+ * 技能文件路径的两种等价形态：`path.resolve` 后的原样，以及解链接后的真实路径。
+ *
+ * 为什么两种都要留：真实路径解析不出来（文件已删、无权限）时 `realpath` 会抛，
+ * 这时只有原样形态可用；解析得出时两条形态指向同一文件，都算命中。
+ *
+ * 统一规整成「平台分隔符 + 小写（仅 Windows）」：模型写路径时分隔符与盘符大小写
+ * 都不稳定（同一个文件日志里出现过 `C:\…`、`C:/…`、`~/…` 三种写法），而文件系统
+ * 对分隔符与大小写（Windows）不敏感 —— 比对必须跟上，否则字面不等就误判成没读过。
+ */
+function skillPathForms(value: string): readonly string[] {
+  const normalize = (candidate: string): string => {
+    const unified = candidate.split(/[\\/]+/).join(path.sep);
+    return process.platform === "win32" ? unified.toLowerCase() : unified;
+  };
+  const resolved = normalize(path.resolve(value));
+  try {
+    const real = normalize(realpathSync(resolved));
+    return real === resolved ? [resolved] : [resolved, real];
+  } catch {
+    return [resolved];
+  }
+}
+
+/**
+ * 把模型写的 read 路径规整成绝对路径 —— 与记账侧 `resolveRelativeToolPath` 同口径。
+ *
+ * `~` / `~/…` 展开：模型常写 `~/AppData/…`，`path.resolve` 不认 `~`，会把它当成
+ * 相对当前目录的普通目录名，永远对不上任何技能文件。
+ */
+function expandHomePrefixedPath(value: string): string {
+  if (value === "~") {
+    return homedir();
+  }
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return path.join(homedir(), value.slice(2));
+  }
+  return value;
+}
+
+/**
  * 找到某个技能在本 run 内**第一个** read 的调用序号（锚点）；没读过返回 `undefined`。
  *
- * 算法 A1：每技能取各自第一个 read。读取路径按 `path.resolve` 比对（与
- * `findSkillUsageMatch` 同口径 —— 模型可能写相对路径或 junction 形态）。
+ * 算法 A1：每技能取各自第一个 read。
+ *
+ * 【2026-12-07】比对口径与记账侧（`findSkillUsageMatch`）对齐。此前这里只做
+ * `path.resolve(read.path) === path.resolve(skillFile)` 的字面比对，而同一个技能
+ * 文件在本产品里有两条等价路径：技能根目录 `<userData>/SKILLs/<name>/SKILL.md`
+ * 与工作区里的链接路径 `<workspace>/skills/<name>/SKILL.md`。记账侧两种都认，
+ * 这里不认 ⇒ 记账成功、判定却被 `noReadAnchor` 跳过，使用记录永久停在未判定，
+ * 技能永远凑不够确认会话数（Win 测试机现场：`hot-drama-query` / `film-review`
+ * 10 次读取全部跳过，工坊「已审阅」数不再增长）。
  */
 export function resolveSkillReadAnchorOrdinal(
   calls: readonly AppliedJudgeToolCall[],
@@ -103,7 +152,7 @@ export function resolveSkillReadAnchorOrdinal(
   if (!target) {
     return undefined;
   }
-  const normalizedTarget = safeResolve(target);
+  const normalizedTargets = skillPathForms(expandHomePrefixedPath(target));
   for (const call of calls) {
     if (call.toolName !== "read" || !isRecord(call.args)) {
       continue;
@@ -112,19 +161,13 @@ export function resolveSkillReadAnchorOrdinal(
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       continue;
     }
-    if (safeResolve(rawPath.trim()) === normalizedTarget) {
+    const readForms = skillPathForms(expandHomePrefixedPath(rawPath.trim()));
+    // 两边各取「原样 + 真实路径」做交集：任一形态相等即同一个文件。
+    if (readForms.some((form) => normalizedTargets.includes(form))) {
       return call.ordinal;
     }
   }
   return undefined;
-}
-
-function safeResolve(value: string): string {
-  try {
-    return path.resolve(value);
-  } catch {
-    return value;
-  }
 }
 
 /** 把原始工具调用渲染成判定 prompt 用的步骤列表（产出类工具按字段截断）。 */
