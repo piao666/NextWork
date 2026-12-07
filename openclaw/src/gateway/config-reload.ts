@@ -86,7 +86,28 @@ function resolveChokidarUsePolling(degradedToPolling: boolean): boolean {
  */
 const SKILLS_INVALIDATION_PREFIXES = ["skills"] as const;
 
+/**
+ * `skills.*` paths that are scheduling inputs only and never contribute to a skills
+ * snapshot. The history-scan interval only derives the `skillHistoryScan` cron schedule.
+ *
+ * Invalidating on it made every workspace rebuild its snapshot on each interval change:
+ * one settings edit re-ran the synchronous skill load for every agent workspace, which
+ * stalled the gateway for minutes on hosts with many agents (2026-12-02: 101 distilled
+ * twins, 93-109s of filter work per edit).
+ *
+ * Exact-leaf matches only. `diffConfigPaths` recurses into plain objects, so an
+ * interval edit reports this precise path; when the node is replaced by a non-object
+ * the diff collapses to the parent (`skills.workshop.autonomous`), which is not in
+ * this set and still invalidates.
+ */
+export const SKILLS_SNAPSHOT_EXCLUDED_CONFIG_PATHS = [
+  "skills.workshop.autonomous.historyScanIntervalDays",
+] as const;
+
 function matchesSkillsInvalidationPrefix(path: string): boolean {
+  if ((SKILLS_SNAPSHOT_EXCLUDED_CONFIG_PATHS as readonly string[]).includes(path)) {
+    return false;
+  }
   return SKILLS_INVALIDATION_PREFIXES.some(
     (prefix) => path === prefix || path.startsWith(`${prefix}.`),
   );

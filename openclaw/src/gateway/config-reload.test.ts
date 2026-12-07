@@ -58,6 +58,7 @@ import { resolveGatewayReloadSettings } from "./config-reload-settings.js";
 import {
   type GatewayConfigReloadTransactionOwnership,
   type GatewayReloadPlan,
+  SKILLS_SNAPSHOT_EXCLUDED_CONFIG_PATHS,
   startGatewayConfigReloader,
 } from "./config-reload.js";
 import { commitGatewayConfigWrite } from "./server-methods/config-write-flow.js";
@@ -5584,47 +5585,129 @@ describe("startGatewayConfigReloader skills invalidation", () => {
     resetSkillsRefreshStateForTest();
   });
 
-  it("bumps the skills snapshot version when skills.allowBundled changes", async () => {
+  // Drive changes through the config write notification rather than the watcher mock.
+  // The watcher path normalizes the event path, so on Windows "/tmp/openclaw.json" never
+  // matches the watched set and the reload pass never starts (the assertions below then
+  // pass or fail for the wrong reason). The write notification is also what the client's
+  // config.set delivers, so it is the closer stand-in for a settings change.
+  function makeConfigWrite(config: Record<string, unknown>, persistedHash: string): ConfigWriteNotification {
+    return {
+      configPath: "/tmp/openclaw.json",
+      sourceConfig: config as OpenClawConfig,
+      runtimeConfig: config as OpenClawConfig,
+      persistedHash,
+      revision: 1,
+      fingerprint: `runtime-${persistedHash}`,
+      sourceFingerprint: `source-${persistedHash}`,
+      writtenAtMs: Date.now(),
+    };
+  }
+
+  async function reloadFromWrite(
+    previous: Record<string, unknown>,
+    next: Record<string, unknown>,
+  ): Promise<{ log: { info: ReturnType<typeof vi.fn> }; before: number; after: number }> {
     const before = getSkillsSnapshotVersion();
-    const readSnapshot = vi.fn<() => Promise<ConfigFileSnapshot>>().mockResolvedValueOnce(
-      makeSnapshot({
-        config: {
-          gateway: { reload: {} },
-          skills: { allowBundled: ["gog"] },
-        },
-        hash: "skills-change-1",
-      }),
-    );
-    const { watcher, log, reloader } = createReloaderHarness(readSnapshot);
-
-    watcher.emit("change");
+    const readSnapshot = vi
+      .fn<() => Promise<ConfigFileSnapshot>>()
+      .mockResolvedValueOnce(makeSnapshot({ config: next, hash: "after-write" }));
+    const { log, reloader, emitWrite } = createReloaderHarness(readSnapshot, {
+      initialConfig: previous as OpenClawConfig,
+    });
+    emitWrite(makeConfigWrite(next, "after-write"));
     await vi.runOnlyPendingTimersAsync();
+    await reloader.stop();
+    return { log, before, after: getSkillsSnapshotVersion() };
+  }
 
-    const after = getSkillsSnapshotVersion();
+  it("bumps the skills snapshot version when skills.allowBundled changes", async () => {
+    const { before, after, log } = await reloadFromWrite(
+      { gateway: { reload: {} } },
+      { gateway: { reload: {} }, skills: { allowBundled: ["gog"] } },
+    );
+
     expect(after).toBeGreaterThan(before);
     expect(log.info).toHaveBeenCalledWith("skills snapshot invalidated by config change (skills)");
-
-    await reloader.stop();
   });
 
   it("does not bump the snapshot version when unrelated config changes", async () => {
-    const before = getSkillsSnapshotVersion();
-    const readSnapshot = vi.fn<() => Promise<ConfigFileSnapshot>>().mockResolvedValueOnce(
-      makeSnapshot({
-        config: {
-          gateway: { reload: {}, port: 18790 },
-        },
-        hash: "unrelated-change-1",
-      }),
+    const { before, after } = await reloadFromWrite(
+      { gateway: { reload: {} } },
+      { gateway: { reload: {}, port: 18790 } },
     );
-    const { watcher, reloader } = createReloaderHarness(readSnapshot);
 
-    watcher.emit("change");
-    await vi.runOnlyPendingTimersAsync();
+    expect(after).toBe(before);
+  });
 
-    expect(getSkillsSnapshotVersion()).toBe(before);
+  // 2026-12-07（E1）：扫描周期只驱动 skillHistoryScan cron 的排期，不参与任何技能快照的
+  // 内容。此前它落在 skills.* 前缀下，改一次就让全部工作区的技能快照失效，每个分身
+  // 工作目录都要重新做一遍同步技能加载（12-02 测试机 101 个蒸馏孪生：改一次周期 =
+  // 一批 93~109 秒的技能过滤）。
+  describe("scan interval is not a skills snapshot input", () => {
+    const scanInterval = "skills.workshop.autonomous.historyScanIntervalDays";
+    const withScanInterval = (days: number) => ({
+      gateway: { reload: {} },
+      skills: { workshop: { autonomous: { historyScanIntervalDays: days } } },
+    });
 
-    await reloader.stop();
+    it.each([
+      ["changed", 3, 5],
+      ["set to 0", 3, 0],
+    ])("does not bump the skills snapshot version when the scan interval is %s", async (_case, from, to) => {
+      const { before, after, log } = await reloadFromWrite(withScanInterval(from), withScanInterval(to));
+
+      expect(after).toBe(before);
+      expect(log.info).not.toHaveBeenCalledWith(expect.stringContaining("skills snapshot invalidated"));
+    });
+
+    it("does not bump the skills snapshot version when the scan interval is removed", async () => {
+      const { before, after } = await reloadFromWrite(withScanInterval(3), {
+        gateway: { reload: {} },
+        skills: { workshop: { autonomous: {} } },
+      });
+
+      expect(after).toBe(before);
+    });
+
+    it("still bumps when a real skills setting changes in the same write", async () => {
+      const { before, after, log } = await reloadFromWrite(
+        { ...withScanInterval(3), skills: { allowBundled: [], workshop: { autonomous: { historyScanIntervalDays: 3 } } } },
+        { ...withScanInterval(5), skills: { allowBundled: ["gog"], workshop: { autonomous: { historyScanIntervalDays: 5 } } } },
+      );
+
+      expect(after).toBeGreaterThan(before);
+      expect(log.info).toHaveBeenCalledWith(
+        "skills snapshot invalidated by config change (skills.allowBundled)",
+      );
+    });
+
+    it("still bumps when the autonomous node is replaced by a non-object", async () => {
+      // A non-object replacement collapses the diff to the parent path, so the exclusion
+      // has to match the exact leaf and never a prefix.
+      const { before, after, log } = await reloadFromWrite(withScanInterval(3), {
+        gateway: { reload: {} },
+        skills: { workshop: { autonomous: "off" } },
+      });
+
+      expect(after).toBeGreaterThan(before);
+      expect(log.info).toHaveBeenCalledWith(
+        "skills snapshot invalidated by config change (skills.workshop.autonomous)",
+      );
+    });
+
+    it("still bumps when the autonomous mode changes", async () => {
+      const withMode = (mode: string) => ({
+        gateway: { reload: {} },
+        skills: { workshop: { autonomous: { mode } } },
+      });
+      const { before, after } = await reloadFromWrite(withMode("off"), withMode("auto"));
+
+      expect(after).toBeGreaterThan(before);
+    });
+
+    it("exposes the excluded path so callers cannot drift from the predicate", () => {
+      expect(SKILLS_SNAPSHOT_EXCLUDED_CONFIG_PATHS).toContain(scanInterval);
+    });
   });
 });
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
