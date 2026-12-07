@@ -97,6 +97,18 @@ const SKILL_PROPOSAL_GOAL_REQUIRED_MESSAGE =
   "skill proposal is missing the change description: pass `goal` as one Chinese sentence " +
   "naming the step that changes and the symptom it removes (see \"Writing the improvement note\").";
 /**
+ * 【2026-12-07 测试机 1.2.2】自进化写提案时 `goal` 不含中文字符的拒绝文案。
+ * 工坊卡片原样显示 `goal`、没有翻译层：提示词里的「写中文」只是软约束，模型照写英文时
+ * 中文界面上就出现整段英文（现场：一条等了 3 天的 Docx 提案）。⇒ 与「缺 goal」同一处理，
+ * 模型被拒后重写成中文即可。拒绝文案同步登记在 review-rejection.ts 的前缀表里。
+ */
+const SKILL_PROPOSAL_GOAL_LANGUAGE_MESSAGE =
+  "skill proposal `goal` must be written in Chinese: it is shown verbatim in a Chinese UI and has " +
+  "no translation layer. Rewrite the change description in Chinese and call again " +
+  "(see \"Writing the improvement note\").";
+/** `goal` 是否已写成中文：含任意汉字即算（允许夹带 docx / API 这类产品名与术语）。 */
+const containsHan = (text: string): boolean => /\p{Script=Han}/u.test(text);
+/**
  * 【2026-12-03】自进化写提案时携带依赖文件（`support_files`）的拒绝文案。
  * 自进化只改 SKILL.md：回退链只存 SKILL.md 的快照，依赖文件改了回不去。
  */
@@ -583,6 +595,17 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
       ) {
         throw new ToolInputError(SKILL_PROPOSAL_GOAL_REQUIRED_MESSAGE);
       }
+      // 【2026-12-07】有了 `goal` 还得是中文（理由见 SKILL_PROPOSAL_GOAL_LANGUAGE_MESSAGE）。
+      // 同样发生在扣写机会之前；范围与上面那条一致。
+      if (
+        action === "update" &&
+        options.proposalOnly === true &&
+        options.updateProposals === true &&
+        goal &&
+        !containsHan(goal)
+      ) {
+        throw new ToolInputError(SKILL_PROPOSAL_GOAL_LANGUAGE_MESSAGE);
+      }
       // 【2026-12-03】自进化**只改 SKILL.md，不动依赖文件**（用户口径）。
       // 原因：「回退上一版」只把 SKILL.md 写回上一版（回退链只存 SKILL.md 的快照，见
       // rollback-chain.ts），依赖文件回不去。自进化一旦改了依赖文件，回退后就是
@@ -826,6 +849,12 @@ export function createSkillWorkshopTool(options: SkillWorkshopToolOptions): AnyA
             // 所以这里要等读到原提案之后再判 —— 入参没带、原值也为空才拒绝。
             if (options.updateProposals === true && !goal && !resolved.record.goal?.trim()) {
               throw new ToolInputError(SKILL_PROPOSAL_GOAL_REQUIRED_MESSAGE);
+            }
+            // 语言同理：入参带了就按入参判；没带则沿用原值，原值是英文（存量提案）时
+            // 要求模型这次顺手改成中文 —— 否则修订出的新版仍是英文卡片。
+            const effectiveGoal = goal || resolved.record.goal || "";
+            if (options.updateProposals === true && containsHan(effectiveGoal) === false) {
+              throw new ToolInputError(SKILL_PROPOSAL_GOAL_LANGUAGE_MESSAGE);
             }
           }
           proposal = await reviseSkillProposal({

@@ -51,6 +51,7 @@ afterEach(() => {
     installedKitSkillDescriptions: Map<string, unknown>;
     llmNameZhByKey: Map<string, string>;
     llmDescZhBySkillId: Map<string, string>;
+    goalZhByProposalId: Map<string, string>;
     llmRawByKey: Map<string, string>;
     llmFallbackInFlight: unknown;
     skills: unknown[];
@@ -62,6 +63,7 @@ afterEach(() => {
   svc.installedKitSkillDescriptions.clear();
   svc.llmNameZhByKey.clear();
   svc.llmDescZhBySkillId.clear();
+  svc.goalZhByProposalId.clear();
   svc.llmRawByKey.clear();
   svc.llmFallbackInFlight = null;
   svc.skills = [];
@@ -426,6 +428,62 @@ describe('ensureLlmFallbackTranslations (通用大模型翻译兜底 /api/transl
     ];
     await skillService.ensureLlmFallbackTranslations();
     expect(translateCalls(fetchMock)).toHaveLength(0);
+  });
+
+  // 2026-12-07（测试机 1.2.2：待处理卡片的描述变成整段英文）：改动前写出的存量提案 `goal`
+  // 是英文，卡片原样显示。这里把它们送 /api/translate 补译，按提案 id 缓存。
+  test('ensureGoalTranslations：英文 goal 补译并按提案 id 缓存；中文 / 已译的不重复提交', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        code: 200,
+        data: { [englishGoal]: '补上表格边框恢复步骤：用户因文档没有表格边框退回成稿之后。' },
+      },
+    }));
+    stubApiFetch(fetchMock);
+    const rerender = vi.fn();
+    skillService.onNameTranslationsUpdated(rerender);
+
+    await skillService.ensureGoalTranslations([
+      { id: 'p-english', goal: englishGoal },
+      { id: 'p-chinese', goal: '交付前强制跑几何校验。' },
+      { id: 'p-blank', goal: '   ' },
+    ]);
+
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(JSON.parse(translateCalls(fetchMock)[0].body!)).toEqual({
+      texts: [englishGoal],
+      targetLang: 'zh',
+    });
+    expect(skillService.getGoalZh('p-english')).toBe(
+      '补上表格边框恢复步骤：用户因文档没有表格边框退回成稿之后。',
+    );
+    expect(skillService.getGoalZh('p-chinese')).toBeUndefined();
+    expect(rerender).toHaveBeenCalledTimes(1);
+
+    // 已有译文：不再提交。
+    await skillService.ensureGoalTranslations([{ id: 'p-english', goal: englishGoal }]);
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+  });
+
+  test('ensureGoalTranslations：未登录不调接口；接口未翻出中文不冒充译文', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue(null);
+    const fetchMock = vi.fn();
+    stubApiFetch(fetchMock);
+    await skillService.ensureGoalTranslations([{ id: 'p-x', goal: 'English only.' }]);
+    expect(translateCalls(fetchMock)).toHaveLength(0);
+
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    stubApiFetch(vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: { code: 200, data: { 'English only.': 'English only.' } },
+    })));
+    await skillService.ensureGoalTranslations([{ id: 'p-x', goal: 'English only.' }]);
+    expect(skillService.getGoalZh('p-x')).toBeUndefined();
   });
 
   test('超过 20 条按每批 20 条分批提交（无标点名字走整串批次）', async () => {

@@ -425,6 +425,9 @@ class SkillService {
   // 通用大模型翻译兜底（/api/translate）结果缓存：normalizeSkillNameKey(名) → 译文；localStorage 持久化免重复计费
   private llmNameZhByKey = new Map<string, string>();
   private llmDescZhBySkillId = new Map<string, string>();
+  // 进化工坊提案「这次改了什么」（record.goal）的中文译文：提案 id → 译文，localStorage 持久化。
+  // 单独一张表、按提案 id 建键：llmDescZhBySkillId 按技能 id 建键，两者混用会串文案。
+  private goalZhByProposalId = new Map<string, string>();
   // 通用接口对拆词 token 的原文返回（含不带的品牌保留原文，如 openai→OpenAI），仅用于标点分隔名拆词拼接
   private llmRawByKey = new Map<string, string>();
   private llmFallbackInFlight: Promise<void> | null = null;
@@ -1191,6 +1194,60 @@ class SkillService {
     }
   }
 
+  /** 进化工坊提案 `goal` 的中文译文（见 ensureGoalTranslations），没有则 undefined。 */
+  getGoalZh(proposalId: string): string | undefined {
+    return this.goalZhByProposalId.get(proposalId);
+  }
+
+  /**
+   * 补译进化工坊提案的 `goal`（「这次改了什么」）。
+   *
+   * 【2026-12-07 测试机 1.2.2】卡片原样显示 `goal`、没有翻译层。引擎自 2026-12-07 起会拒绝
+   * 非中文的 `goal`，但在那之前写出的存量提案仍是英文 —— 中文界面上就是整段英文。
+   * 这里只兜存量：`goal` 不含中文的才送 /api/translate，译文按提案 id 缓存。
+   * 与 ensureDescriptionTranslationsForEntries 同一接口、同一批订阅通知；未登录 / 失败静默。
+   * 入参是 inspect 结果的 (提案 id, goal)，已有中文或已有译文的直接跳过。
+   */
+  async ensureGoalTranslations(
+    entries: { id: string; goal: string }[],
+  ): Promise<void> {
+    try {
+      const pending = entries.filter(
+        (entry) =>
+          entry.id.trim() &&
+          entry.goal.trim() &&
+          !containsChinese(entry.goal) &&
+          !this.goalZhByProposalId.has(entry.id),
+      );
+      if (pending.length === 0) return;
+      const accessToken = authService.getAccessToken();
+      if (!accessToken) return;
+      const response = await window.electron.api.fetch({
+        url: getGeneralTranslateUrl(),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ texts: pending.map((entry) => entry.goal), targetLang: 'zh' }),
+      });
+      if (!response.ok) return;
+      const data = response.data as { code?: number; data?: Record<string, string> };
+      if (data?.code !== 200 || !data.data) return;
+      let addedCount = 0;
+      for (const entry of pending) {
+        const zhText = sanitizeUserFacingSkillText(String(data.data[entry.goal] || ''));
+        if (!containsChinese(zhText)) continue; // 原文返回（未翻出中文）不冒充译文
+        this.goalZhByProposalId.set(entry.id, zhText);
+        addedCount += 1;
+      }
+      if (addedCount === 0) return;
+      this.persistLlmCaches();
+      for (const callback of this.runtimeTranslationListeners) {
+        try { callback(); } catch { /* 订阅者渲染异常不影响翻译落地 */ }
+      }
+    } catch (error) {
+      console.warn('[skill:goal-translate] failed (proposal goal stays untranslated):', error);
+    }
+  }
+
   /** ensureNameTranslationsForNames 的 LLM 段：整名 20 条一批 + 拆词 token 独立请求，
    * token 间互不干扰（同 runLlmFallbackTranslations 的口径：品牌词混批会被 LLM 保留不译）；
    * 整串 miss 且拆词译文能拼出中文时拼接。落译写 llmNameZhByKey、持久化并通知订阅者。 */
@@ -1444,6 +1501,7 @@ class SkillService {
 
   private static readonly LLM_NAME_CACHE_KEY = 'skill-llm-name-zh-cache-v1';
   private static readonly LLM_DESC_CACHE_KEY = 'skill-llm-desc-zh-cache-v1';
+  private static readonly GOAL_ZH_CACHE_KEY = 'skill-workshop-goal-zh-cache-v1';
 
   /** 读取 localStorage 里的通用大模型翻译缓存（固定技能文案跨启动复用，防重复计费）。 */
   private loadLlmCaches(): void {
@@ -1463,6 +1521,13 @@ class SkillService {
           if (value && containsChinese(value)) this.llmDescZhBySkillId.set(key, String(value));
         }
       }
+      const goalCache = window.localStorage.getItem(SkillService.GOAL_ZH_CACHE_KEY);
+      if (goalCache) {
+        const parsed = JSON.parse(goalCache) as Record<string, string>;
+        for (const [key, value] of Object.entries(parsed)) {
+          if (value && containsChinese(value)) this.goalZhByProposalId.set(key, String(value));
+        }
+      }
     } catch (error) {
       // 缓存损坏/不可用不影响翻译链路
       console.warn('[skill:llm-translate] failed to load localStorage cache:', error);
@@ -1474,6 +1539,7 @@ class SkillService {
     try {
       window.localStorage.setItem(SkillService.LLM_NAME_CACHE_KEY, JSON.stringify(Object.fromEntries(this.llmNameZhByKey)));
       window.localStorage.setItem(SkillService.LLM_DESC_CACHE_KEY, JSON.stringify(Object.fromEntries(this.llmDescZhBySkillId)));
+      window.localStorage.setItem(SkillService.GOAL_ZH_CACHE_KEY, JSON.stringify(Object.fromEntries(this.goalZhByProposalId)));
     } catch (error) {
       console.warn('[skill:llm-translate] failed to persist localStorage cache:', error);
     }

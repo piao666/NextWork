@@ -17,7 +17,7 @@ import {
   type SkillProposalStatus,
   type SkillProposalOptimizedDimensions,
 } from '../../../shared/skills/workshop';
-import { resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
+import { containsChinese, resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
 
 export { SKILL_PROPOSAL_STATUS_LABEL };
 
@@ -520,14 +520,22 @@ export const proposalDescriptionTranslationEntry = (
  *    record 为空，此时按技能介绍显示，回来后再切换 —— 这是已知且接受的行为。
  * ⚠️ `goal` 没有翻译链路，引擎写什么这里就显示什么（提示词里已要求写中文）。
  * ⚠️ 存量提案的 `goal` 为空，会一直显示技能介绍，这是预期行为。
+ * ⚠️ 【2026-12-07】`goal` 不含中文时不直接显示英文原文：有补译（`skillService.getGoalZh`，
+ *    见 `ensureGoalTranslations`）用译文；译文还没回来（或未登录 / 翻译失败）先回退技能介绍。
+ *    来源是改动前写出的存量提案 —— 引擎自 2026-12-07 起拒绝非中文的 `goal`。
  *
  * @param record  inspect 返回的 record，未加载时传 undefined / null
  * @param entry   提案条目，回退时用
  */
 export const displayProposalChangeNote = (
   record: { goal?: string } | null | undefined,
-  entry: { skillName: string; skillKey?: string; description: string },
-): string => record?.goal?.trim() || displayProposalDescription(entry);
+  entry: { id: string; skillName: string; skillKey?: string; description: string },
+): string => {
+  const goal = record?.goal?.trim();
+  if (!goal) return displayProposalDescription(entry);
+  if (containsChinese(goal)) return goal;
+  return skillService.getGoalZh(entry.id) || displayProposalDescription(entry);
+};
 
 /**
  * 详情卡左上角那颗蓝色 pill（设计稿的「SKILL UPDATE」）。

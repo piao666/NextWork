@@ -864,6 +864,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           }
         }
         setDetails((prev) => ({ ...prev, [proposalId]: detail }));
+        // 【2026-12-07 测试机 1.2.2】`goal` 不含中文（改动前写出的存量提案）⇒ 补译，
+        // 否则中文界面上显示整段英文。译文落地后走 onNameTranslationsUpdated 重渲染。
+        const goal = detail?.record?.goal;
+        if (goal) void skillService.ensureGoalTranslations([{ id: proposalId, goal }]);
         return detail;
       } catch (error) {
         // 【1130 诊断留痕】inspect 抛异常（IPC 超时等）——同上，此前不留痕。

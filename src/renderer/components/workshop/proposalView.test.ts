@@ -198,6 +198,7 @@ afterEach(() => {
     dictZhByWord: Map<string, string>;
     llmNameZhByKey: Map<string, string>;
     llmDescZhBySkillId: Map<string, string>;
+    goalZhByProposalId: Map<string, string>;
     llmRawByKey: Map<string, string>;
   };
   svc.skills = [];
@@ -205,6 +206,7 @@ afterEach(() => {
   svc.dictZhByWord.clear();
   svc.llmNameZhByKey.clear();
   svc.llmDescZhBySkillId.clear();
+  svc.goalZhByProposalId.clear();
   svc.llmRawByKey.clear();
 });
 
@@ -549,6 +551,7 @@ describe('formatProposalDetailContent —— 看板详情正文 date 行换算�
 describe('displayProposalChangeNote —— 有 goal 显示「这次改了什么」，否则回退技能介绍', () => {
   // 2026-12-03 技能进化描述文案优化：看板卡片 / 详情页顶部的描述读这个函数。
   const entryLike = {
+    id: 'bid-doc-writer-p1',
     skillName: 'bid-doc-writer',
     skillKey: 'bid-doc-writer',
     description: 'Asset evaluation bid document',
@@ -571,6 +574,28 @@ describe('displayProposalChangeNote —— 有 goal 显示「这次改了什么�
     expect(displayProposalChangeNote(undefined, entryLike)).toBe(fallback);
     expect(displayProposalChangeNote(null, entryLike)).toBe(fallback);
     expect(fallback.length).toBeGreaterThan(0);
+  });
+
+  // 2026-12-07（测试机 1.2.2：待处理卡片先中文、后变成整段英文）：改动前写出的存量提案
+  // `goal` 是英文，卡片原样显示。中文界面不再直接显示英文原文。
+  describe('goal 不含中文（存量英文提案）', () => {
+    const englishEntry = { ...entryLike, id: 'p-english' };
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    const zh = '补上表格边框恢复步骤：用户因文档没有表格边框退回成稿之后。';
+
+    test('还没有译文 ⇒ 回退技能介绍，不显示英文原文', () => {
+      const fallback = displayProposalDescription(englishEntry);
+      expect(fallback.length).toBeGreaterThan(0);
+      expect(displayProposalChangeNote({ goal: englishGoal }, englishEntry)).toBe(fallback);
+    });
+
+    test('译文落地后 ⇒ 显示译文', () => {
+      (skillService as unknown as { goalZhByProposalId: Map<string, string> }).goalZhByProposalId.set(
+        'p-english',
+        zh,
+      );
+      expect(displayProposalChangeNote({ goal: englishGoal }, englishEntry)).toBe(zh);
+    });
   });
 });
 

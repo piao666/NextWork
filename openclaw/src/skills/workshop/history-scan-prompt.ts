@@ -128,7 +128,7 @@ export function buildSkillHistoryScanPrompt(params: {
 
 goal and evidence are read as the change description, not as metadata. Fill both on every update/revise call.
 
-Language: write goal and evidence in Chinese. They are rendered verbatim to the user and have no translation layer — an English value shows up as English in a Chinese UI.
+Language: write goal and evidence in Chinese. They are rendered verbatim to the user and have no translation layer — an English value shows up as English in a Chinese UI. A goal without any Chinese characters is rejected and the call does not count against your budget.
 
 goal — one sentence naming the step that changes and the symptom it removes:
 - Good: "交付前强制跑几何校验，越界 / 文字溢出 / 字号超限当场报错，而不是等用户看到成品才发现。"

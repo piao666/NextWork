@@ -862,6 +862,114 @@ describe("Skill Workshop review requires a change description (goal)", () => {
     expect(record?.goal).toBe(GOAL);
   });
 
+  // 2026-12-07（测试机 1.2.2：待处理卡片先中文后变成整段英文）：工坊卡片原样显示 `goal`，
+  // 所以 `goal` 不仅要有，还得是中文。只在自进化写提案（proposalOnly + updateProposals）下生效。
+  it("review run 的 update 带英文 goal → 拒绝，且不扣写机会", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-update-");
+    await seedWeatherSkill(workspaceDir);
+    const proposalMutationBudget: SkillWorkshopProposalMutationBudget = { remaining: 3 };
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+      proposalMutationBudget,
+    });
+    await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
+    const englishGoal =
+      "Add the table-border recovery observed when the user rejected a generated document for having no table borders.";
+
+    await expect(
+      reviewTool.execute("update-english-goal", {
+        action: "update",
+        skill_name: "weather-planner",
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: englishGoal,
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+
+    // 拒绝发生在「扣写机会」之前，也不记 failedMutations（同「缺 goal」那条）。
+    expect(proposalMutationBudget.remaining).toBe(3);
+    expect(proposalMutationBudget.failedMutations).toBeUndefined();
+
+    // 中文里夹带产品名 / 术语是允许的。
+    const update = await reviewTool.execute("update-chinese-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "生成 docx 前先核对表格边框，缺边框时补上再交付。",
+    });
+    expect(typeof update.details).toBe("object");
+  });
+
+  it("review run 的 revise：入参 goal 是英文 → 拒绝；沿用存量英文 goal → 也拒绝，补中文即可放行", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-revise-");
+    await seedWeatherSkill(workspaceDir);
+    // 用非自进化的工具造一条 **goal 是英文** 的 update 提案（模拟改动前写出的存量提案）。
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+    const created = await foregroundTool.execute("seed-english-goal-update", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "Add table-border recovery.",
+    });
+    const proposalId = (created.details as { id: string }).id;
+
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+    });
+    // 沿用原值：原值是英文 ⇒ 拒绝。
+    await expect(
+      reviewTool.execute("revise-keep-english-goal", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+    // 显式传英文 ⇒ 同样拒绝。
+    await expect(
+      reviewTool.execute("revise-english-goal", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: "Keep the English one.",
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+
+    // 补上中文 goal 就能过，且 record 上的 goal 被替换成中文。
+    const revised = await reviewTool.execute("revise-chinese-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: GOAL,
+    });
+    expect(revised.details).toMatchObject({ id: proposalId });
+    const record = await readSkillProposalRecord(proposalId, { env: testState.env });
+    expect(record?.goal).toBe(GOAL);
+
+    // 改成中文之后：revise 省略 goal = 沿用原值，不拒绝。
+    const revisedAgain = await reviewTool.execute("revise-keep-chinese-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      description: "Plan around weather alerts",
+    });
+    expect(revisedAgain.details).toMatchObject({ id: proposalId });
+  });
+
+  it("非自进化路径（用户在对话里主动改技能）带英文 goal 不受限", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-foreground-");
+    await seedWeatherSkill(workspaceDir);
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+    const created = await foregroundTool.execute("foreground-english-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "Add table-border recovery.",
+    });
+    expect(typeof created.details).toBe("object");
+  });
+
   it("review run 带 support_files → 拒绝（自进化只改 SKILL.md，依赖文件回退不了）", async () => {
     const workspaceDir = await tempDirs.make("openclaw-skill-workshop-support-files-");
     await seedWeatherSkill(workspaceDir);
