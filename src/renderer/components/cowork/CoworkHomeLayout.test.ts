@@ -5,7 +5,7 @@ import postcss from 'postcss';
 import { expect, test } from 'vitest';
 
 test('centers home composer growth with a 72px top limit without measuring prompt examples', () => {
-  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkHomeContent.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkView.tsx'), 'utf8');
   const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
   const declarations: Record<string, string> = {};
   css.walkRules(rule => {
@@ -26,14 +26,13 @@ test('centers home composer growth with a 72px top limit without measuring promp
 
 test('aligns the home add button with the folder icon and shifts the media controls together', () => {
   const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkPromptInput.tsx'), 'utf8');
-  const homePrompt = source.slice(source.indexOf('<CoworkHomePromptView'));
+  const homePrompt = source.slice(source.indexOf('<div data-onboarding-target="home-prompt"'));
   const toolbar = homePrompt.match(/<div ref=\{largeToolbarRef\}[^>]*>/)?.[0];
   expect(toolbar).toContain('pl-3 pr-4 pb-2 pt-1');
   expect(source).toContain("hasAttachments ? 'pt-1.5' : hasActiveNonSkillContext ? 'pt-2' : 'pt-3'");
   expect(homePrompt).toContain('{voiceRecordingUiState.showLargeInputControls && largeInputToolActions}');
-  const view = readFileSync(path.resolve('src/renderer/components/cowork/CoworkHomePromptView.tsx'), 'utf8');
-  expect(view).toContain("h-[42px] rounded-b-2xl pl-[13px] pr-4");
-  expect(view).toContain('absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6]');
+  expect(source).toContain("h-[42px] rounded-b-2xl pl-[13px] pr-4");
+  expect(homePrompt).toContain('absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6]');
 
   const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
   let addButtonWidth = 0;

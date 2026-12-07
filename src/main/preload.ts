@@ -27,7 +27,6 @@ import {
   type AuthLogoutOptions,
   type AuthSessionChangedEvent,
 } from '../shared/auth/constants';
-import { BrandMigrationIpc, type BrandMigrationState } from '../shared/branding/migration';
 import {
   type BrowserCredentialAvailabilityResponse,
   type BrowserCredentialDeleteRequest,
@@ -169,16 +168,6 @@ const readInjectedAppProfile = (): string => {
 };
 
 // 暴露安全的 API 到渲染进程
-contextBridge.exposeInMainWorld('konikoniMigration', {
-  getState: () => ipcRenderer.invoke(BrandMigrationIpc.GetState),
-  onChanged: (callback: (state: BrandMigrationState) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, state: BrandMigrationState) => callback(state);
-    ipcRenderer.on(BrandMigrationIpc.Changed, handler);
-    return () => ipcRenderer.removeListener(BrandMigrationIpc.Changed, handler);
-  },
-  exit: () => ipcRenderer.send(BrandMigrationIpc.Exit),
-});
-
 contextBridge.exposeInMainWorld('electron', {
   platform: process.platform,
   arch: process.arch,

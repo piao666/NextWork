@@ -7,7 +7,7 @@ const path = require('path');
 
 const repoRoot = path.join(__dirname, '..');
 const releaseDir = path.join(repoRoot, 'release');
-const productExe = 'KoniKoni.exe';
+const productExe = 'NextWork.exe';
 
 function fail(message) {
   console.error(`[VerifyNsisPayload] ${message}`);
@@ -25,7 +25,7 @@ function find7za() {
 function findNewestSetup() {
   if (!fs.existsSync(releaseDir)) return null;
   return fs.readdirSync(releaseDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && /^KoniKoni-Setup-.+\.exe$/i.test(entry.name))
+    .filter((entry) => entry.isFile() && /^NextWork-Setup-.+\.exe$/i.test(entry.name))
     .map((entry) => {
       const filePath = path.join(releaseDir, entry.name);
       return { filePath, mtimeMs: fs.statSync(filePath).mtimeMs };
@@ -54,7 +54,7 @@ if (process.platform !== 'win32') {
 
 const setupPath = findNewestSetup();
 if (!setupPath) {
-  fail('no KoniKoni-Setup installer found under release/.');
+  fail('no NextWork-Setup installer found under release/.');
 }
 
 const sevenZipPath = find7za();

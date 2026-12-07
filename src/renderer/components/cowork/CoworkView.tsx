@@ -16,6 +16,7 @@ import { SkinAssetSlot } from '../../../shared/skin/constants';
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
+import { isDirectoryMissing, isInsideInstallDirectory } from '../../utils/path';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
@@ -59,10 +60,11 @@ import { isAgentImageAvatar } from '../../utils/agentAvatar';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { toOpenClawModelRef } from '../../utils/openclawModelRef';
-import { isDirectoryMissing, isInsideInstallDirectory } from '../../utils/path';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
+import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { PromptPanel, QuickActionBar } from '../quick-actions';
 import type { SettingsOpenOptions } from '../Settings';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
@@ -75,13 +77,12 @@ import {
   useAgentSelectedModel,
 } from './agentModelSelection';
 import { CoworkUiEvent } from './constants';
-import { CoworkHomeActions, CoworkHomeAvatar, CoworkHomeContent } from './CoworkHomeContent';
-import { CoworkHomeHeader } from './CoworkHomeHeader';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { useHomePromptLayout } from './useHomePromptLayout';
 import WorkdirRestoreModal from './WorkdirRestoreModal';
 
 /**
@@ -218,6 +219,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   } | null>(null);
   // Ref for CoworkPromptInput
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
+  const homePromptLayoutRef = useHomePromptLayout();
   const [brandSkillsDownloading, setBrandSkillsDownloading] = useState<Set<string>>(new Set());
   const autoDownloadInitialized = useRef(false);
 
@@ -1977,7 +1979,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       );
     }
 
-    return <CoworkHomeAvatar />;
+    return (
+      <div
+        className="cowork-home-avatar relative flex-shrink-0 overflow-visible"
+      >
+        <img
+          src={`${import.meta.env.BASE_URL}blue_robot.gif`}
+          alt="main agent"
+          draggable={false}
+          className="block h-full w-full object-contain"
+        />
+      </div>
+    );
   };
 
   const homeDialogMainTitle = currentAgent?.dialogMainTitle?.trim()
@@ -2204,8 +2217,30 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEnginePreparing = isEngineStarting || enginePreparingHold;
 
   const homeHeader = (
-    <CoworkHomeHeader isSidebarCollapsed={isSidebarCollapsed} isWindows={isWindows}
-      onToggleSidebar={onToggleSidebar} onNewChat={onNewChat} updateBadge={updateBadge} />
+    <div className="draggable relative z-10 flex h-16 items-center justify-between px-4 shrink-0">
+      <div className="non-draggable h-8 flex items-center">
+        {isSidebarCollapsed && !isWindows && (
+          <div className="flex items-center gap-1 mr-2 pl-[68px]">
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            >
+              <SidebarToggleIcon className="h-4 w-4" isCollapsed={true} />
+            </button>
+            <button
+              type="button"
+              onClick={onNewChat}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+            >
+              <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
+            </button>
+            {updateBadge}
+          </div>
+        )}
+      </div>
+      <div className="non-draggable flex items-center" />
+    </div>
   );
 
 // Non-blocking engine states (ready/not_installed/installing) float below
@@ -2326,11 +2361,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           {/* Header */}
           {homeHeader}
 
-          <CoworkHomeContent
-            avatar={shouldUseHomeEmblem ? (
+          {/* Main content */}
+          <div className="cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0">
+            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start px-4">
+              {/* Welcome Section - staggered entrance animation */}
+              <div data-skin-home-copy="true" className="w-full max-w-[800px] text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-3 animate-fade-in-up">
+                  {shouldUseHomeEmblem ? (
                     <img
                       src={homeEmblemUrl ?? ''}
-                      alt="KoniKoni"
+                      alt="NextWork"
                       draggable={false}
                       onError={() => {
                         if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
@@ -2338,8 +2378,23 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
                     />
                   ) : renderHomeAgentAvatar()}
-            title={currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
-            prompt={
+                  <div className="min-w-0">
+                    <h2
+                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-foreground"
+                      style={{ fontWeight: 650 }}
+                    >
+                      {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
+                    </h2>
+                  </div>
+                </div>
+              </div>
+
+              {/* Prompt Input Area - Large version with folder selector */}
+              <div
+                ref={homePromptLayoutRef}
+                className="cowork-home-prompt relative z-30 w-full max-w-[800px] animate-fade-in-up"
+                style={{ animationDelay: '180ms', animationFillMode: 'both' }}
+              >
                 <CoworkPromptInput
                   ref={promptInputRef}
                   onSubmit={handleStartSession}
@@ -2373,9 +2428,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   onManageKits={() => onShowKits?.()}
                   onGoalCommand={handleStartGoalSession}
                 />
-            }
-            actions={currentAgentId === 'main' ? (
-                <CoworkHomeActions>
+              </div>
+
+              {/* Quick Actions */}
+              {currentAgentId === 'main' ? (
+                <div
+                  className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-col items-start animate-fade-in-up"
+                  style={{ animationDelay: '260ms', animationFillMode: 'both' }}
+                >
                   <QuickActionBar
                     actions={quickActions}
                     selectedActionId={selectedActionId}
@@ -2390,7 +2450,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       />
                     </div>
                   )}
-                </CoworkHomeActions>
+                </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div
                   className="cowork-home-actions relative z-0 flex w-full max-w-[800px] flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
@@ -2416,7 +2476,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   ))}
                 </div>
               ) : null}
-          />
+            </div>
+          </div>
         </>
       )}
     </div>

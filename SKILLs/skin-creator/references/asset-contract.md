@@ -28,8 +28,8 @@ Create a polished desktop application atmosphere backdrop in the shared art dire
 - No words, letters, captions, or imitated product names.
 - Use a full-bleed square composition whose background reaches all four canvas edges.
 - Transparency is optional, not required. An opaque thematic background is valid.
-- Do not bake in rounded corners, an inset card, white or neutral outer canvas, a border, a frame, or padding. KoniKoni owns the displayed corner radius.
-- It is a KoniKoni home skin emblem, not a replacement for the operating-system app icon, startup branding, export watermark, user avatar, or agent avatar.
+- Do not bake in rounded corners, an inset card, white or neutral outer canvas, a border, a frame, or padding. NextWork owns the displayed corner radius.
+- It is a NextWork home skin emblem, not a replacement for the operating-system app icon, startup branding, export watermark, user avatar, or agent avatar.
 
 Prompt suffix template:
 

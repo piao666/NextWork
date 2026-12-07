@@ -86,25 +86,6 @@ describe('writeProfileHandoffMarker', () => {
 });
 
 describe('applyUpdateProfilePrefCarryover', () => {
-  test('does not restore stale preferences from the same profile before rebranding', () => {
-    seedSiblingDb('NextWorkTest', { theme: 'dark' });
-    writeProfileHandoffMarker(path.join(root, 'NextWorkTest'), 'test');
-    targetConfig = { theme: 'light' };
-    const result = applyUpdateProfilePrefCarryover(buildDeps(makeProfileDir('KoniKoniTest')));
-    expect(result).toBeNull();
-    expect(writeCalls).toEqual([]);
-    expect(targetConfig).toEqual({ theme: 'light' });
-  });
-
-  test('carries appearance from a legacy profile into the renamed target profile', () => {
-    seedSiblingDb('NextWorkDev', { theme: 'dark' });
-    writeProfileHandoffMarker(path.join(root, 'NextWorkDev'), 'dev');
-    targetConfig = { theme: 'system', keep: true };
-    const result = applyUpdateProfilePrefCarryover(buildDeps(makeProfileDir('KoniKoniTest')));
-    expect(result?.sourceProfile).toBe('dev');
-    expect(targetConfig).toEqual({ theme: 'dark', keep: true });
-  });
-
   test('1120 现场：dev 深色跨 profile 更新后由 test 档接收', () => {
     // 旧 profile（NextWorkDev）里用户选的深色：
     seedSiblingDb('NextWorkDev', {

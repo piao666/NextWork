@@ -12,7 +12,7 @@ export function imageEditMaskContext(request: ImageEditRequest): string {
   if (request.operation !== ImageEditOperation.Erase || !request.guidePath) return '';
   return 'This is a prepared ERASE request. The attached source image is unmarked. '
     + `Its immutable ${request.source.width} x ${request.source.height} removal mask is already saved at ${JSON.stringify(request.guidePath)}. `
-    + 'WHITE marks the removal area; BLACK marks the area to preserve. KoniKoni automatically sends a close-up of the marked area with this mask to the image model, '
+    + 'WHITE marks the removal area; BLACK marks the area to preserve. NextWork automatically sends a close-up of the marked area with this mask to the image model, '
     + 'uses its own fixed erase prompt, and blends the result back into the source. '
     + 'Do not open, inspect or analyze the mask, and do not describe or guess the marked object: your prompt text is not used for this edit. '
     + 'Call lobsterai_image_generate once with the mapped source path and a short prompt such as "Erase the marked area".';

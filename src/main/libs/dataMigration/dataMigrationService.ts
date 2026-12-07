@@ -5,16 +5,15 @@ import os from 'os';
 import path from 'path';
 import * as tar from 'tar';
 
-import { ProductBrand, ProductProfileNames } from '../../../shared/branding/product';
 import {
   type DataMigrationLastRestoreResult,
   DataMigrationRestoreStatus,
 } from '../../../shared/dataMigration/constants';
-import { APP_NAME, APP_PROFILE, DB_FILENAME } from '../../appConstants';
+import { APP_NAME, DB_FILENAME } from '../../appConstants';
 import { SQLITE_BACKUP_DIR_NAME } from '../sqliteBackup/constants';
 
 const CURRENT_ARCHIVE_ROOT = APP_NAME;
-const LEGACY_ARCHIVE_ROOTS: string[] = [...ProductProfileNames[APP_PROFILE].legacy, 'NextClaw', 'LobsterAI'];
+const LEGACY_ARCHIVE_ROOTS: string[] = ['NextClaw', 'LobsterAI'];
 const SUPPORTED_ARCHIVE_ROOTS: string[] = [
   CURRENT_ARCHIVE_ROOT,
   ...LEGACY_ARCHIVE_ROOTS.filter(root => root !== CURRENT_ARCHIVE_ROOT),
@@ -280,10 +279,10 @@ export const formatDataMigrationTimestamp = (date = new Date()): string => (
 );
 
 export const buildDataMigrationBackupFileName = (date = new Date()): string =>
-  `${ProductBrand.Slug}-backup-${formatDataMigrationTimestamp(date)}.tar.gz`;
+  `nextwork-backup-${formatDataMigrationTimestamp(date)}.tar.gz`;
 
 export const buildDataMigrationRollbackFileName = (date = new Date()): string =>
-  `${ProductBrand.Slug}-rollback-${formatDataMigrationTimestamp(date)}.tar.gz`;
+  `nextwork-rollback-${formatDataMigrationTimestamp(date)}.tar.gz`;
 
 export const ensureTarGzFileName = (filePath: string): string => {
   const trimmed = filePath.trim();

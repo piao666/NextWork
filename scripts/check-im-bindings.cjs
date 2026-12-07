@@ -25,8 +25,8 @@ const MULTI_INSTANCE_PLATFORMS = new Set([
 ]);
 
 const APP_BASE = process.env.APPDATA
-  ? path.join(process.env.APPDATA, 'KoniKoniDev')
-  : path.join(os.homedir(), 'AppData', 'Roaming', 'KoniKoniDev');
+  ? path.join(process.env.APPDATA, 'NextWorkDev')
+  : path.join(os.homedir(), 'AppData', 'Roaming', 'NextWorkDev');
 
 const STATE_DIR = process.env.OPENCLAW_STATE_DIR || path.join(APP_BASE, 'openclaw', 'state');
 const ENGINE_CONFIG_PATH = process.env.OPENCLAW_CONFIG_PATH || path.join(STATE_DIR, 'openclaw.json');

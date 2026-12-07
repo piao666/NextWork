@@ -1,7 +1,7 @@
 {
   "id": "nextwork-web-search",
-  "name": "KoniKoni Web Search",
-  "description": "Managed WebSearch provider backed by the KoniKoni server.",
+  "name": "NextWork Web Search",
+  "description": "Managed WebSearch provider backed by the NextWork server.",
   "contracts": {
     "webSearchProviders": [
       "nextwork"
@@ -17,7 +17,7 @@
     "properties": {
       "callbackUrl": {
         "type": "string",
-        "description": "Authenticated loopback callback URL owned by KoniKoni"
+        "description": "Authenticated loopback callback URL owned by NextWork"
       },
       "secret": {
         "type": "string",

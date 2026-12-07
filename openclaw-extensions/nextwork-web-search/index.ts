@@ -147,7 +147,7 @@ const callSearchBridge = async (
   const controller = new AbortController();
   const onAbort = () => controller.abort(signal?.reason);
   signal?.addEventListener('abort', onAbort, { once: true });
-  const timeout = setTimeout(() => controller.abort(new Error('KoniKoni web search timed out')), config.requestTimeoutMs);
+  const timeout = setTimeout(() => controller.abort(new Error('NextWork web search timed out')), config.requestTimeoutMs);
 
   try {
     signal?.throwIfAborted();
@@ -169,7 +169,7 @@ const callSearchBridge = async (
       const nextAction = error.retryable
         ? 'Retry once with a concise query, then use the browser tool if it still fails.'
         : 'Do not retry this provider; use the browser tool for this search.';
-      throw new Error(`KoniKoni web search failed (${error.code}${retryability}). ${nextAction}`);
+      throw new Error(`NextWork web search failed (${error.code}${retryability}). ${nextAction}`);
     }
 
     const results = Array.isArray(body.results)
@@ -203,11 +203,11 @@ const callSearchBridge = async (
 
 export const createNextWorkWebSearchProvider = (config: PluginConfig): WebSearchProviderPlugin => ({
   id: PROVIDER_ID,
-  label: 'KoniKoni Search',
-  hint: 'Managed Doubao web search through the authenticated KoniKoni service',
+  label: 'NextWork Search',
+  hint: 'Managed Doubao web search through the authenticated NextWork service',
   requiresCredential: false,
   envVars: [],
-  placeholder: '(managed by KoniKoni)',
+  placeholder: '(managed by NextWork)',
   signupUrl: 'https://nextclaw.youdao.com/',
   credentialPath: '',
   autoDetectOrder: 1,
@@ -220,7 +220,7 @@ export const createNextWorkWebSearchProvider = (config: PluginConfig): WebSearch
     if (!config.secret || !isTrustedLoopbackCallback(config.callbackUrl)) return null;
     return {
       description: [
-        'Search the live web through the managed KoniKoni Doubao search service.',
+        'Search the live web through the managed NextWork Doubao search service.',
         'Use for current facts, news, weather, prices, schedules, and source discovery.',
         'For location-dependent questions such as weather, include the city in query; ask one concise clarification if it is unknown.',
         'Returns titles, URLs, snippets, publication time, and source authority metadata when available.',
@@ -233,8 +233,8 @@ export const createNextWorkWebSearchProvider = (config: PluginConfig): WebSearch
 
 export default definePluginEntry({
   id: PLUGIN_ID,
-  name: 'KoniKoni Web Search',
-  description: 'Managed WebSearch provider backed by the KoniKoni server.',
+  name: 'NextWork Web Search',
+  description: 'Managed WebSearch provider backed by the NextWork server.',
   register(api) {
     const config = parsePluginConfig(api.pluginConfig);
     api.registerWebSearchProvider(createNextWorkWebSearchProvider(config));

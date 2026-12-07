@@ -33,7 +33,7 @@ export const createBrandWordPattern = (word: string): RegExp =>
   new RegExp(`(?<!${IDENTIFIER_CHAR_CLASS})${escapeRegExp(word)}(?!${IDENTIFIER_CHAR_CLASS})`, 'gi');
 
 /** 用户可见文本里品牌词的统一下场名。 */
-export const BRAND_WORD_REPLACEMENT = 'KoniKoni';
+export const BRAND_WORD_REPLACEMENT = '企业AI工作台';
 
 /** 品牌词 → 统一下场名，供各清洗器的替换表展开。 */
 export const createBrandWordReplacement = (word: string): [RegExp, string] => [

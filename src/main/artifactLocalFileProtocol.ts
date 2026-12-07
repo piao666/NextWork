@@ -134,9 +134,9 @@ function buildLocalFileBaseHeaders(filePath: string, size: number, mimeType: str
   };
 }
 
-export async function createLocalFileProtocolResponse(request: Request, resolvePath: (filePath: string) => string = filePath => filePath): Promise<Response> {
+export async function createLocalFileProtocolResponse(request: Request): Promise<Response> {
   try {
-    const filePath = resolvePath(getLocalFileProtocolPath(request.url));
+    const filePath = getLocalFileProtocolPath(request.url);
     const stat = await fs.promises.stat(filePath);
     if (!stat.isFile()) {
       return new Response('Not found', { status: 404 });

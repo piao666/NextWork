@@ -57,7 +57,7 @@ const AppUpdateBlockingPanel: React.FC<AppUpdateBlockingPanelProps> = ({ updateS
         <div className="absolute -inset-2 animate-pulse rounded-3xl bg-primary/20 blur-xl" aria-hidden="true" />
         <img
           src="logo.png"
-          alt="KoniKoni"
+          alt="NextWork"
           width={72}
           height={72}
           className="relative select-none rounded-2xl"

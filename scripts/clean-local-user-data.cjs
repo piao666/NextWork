@@ -7,21 +7,21 @@ const path = require('path');
 
 const PROFILES = {
   dev: {
-    appName: 'KoniKoniDev',
-    productName: 'KoniKoni Dev',
-    aliases: ['NextWorkDev', 'NextWork Dev', 'NextClaw Dev'],
+    appName: 'NextWorkDev',
+    productName: 'NextWork Dev',
+    aliases: ['NextClaw Dev'],
     identifiers: ['nextwork-dev', 'nextclaw-dev', 'NextWorkDev', 'NextWork Dev'],
   },
   'dev-prod': {
-    appName: 'KoniKoniDevProd',
-    productName: 'KoniKoni Dev Prod',
-    aliases: ['NextWorkDevProd', 'NextWork Dev Prod'],
+    appName: 'NextWorkDevProd',
+    productName: 'NextWork Dev Prod',
+    aliases: [],
     identifiers: ['nextwork-dev-prod', 'NextWorkDevProd', 'NextWork Dev Prod'],
   },
   test: {
-    appName: 'KoniKoniTest',
-    productName: 'KoniKoni Test',
-    aliases: ['NextWorkTest', 'NextWork Test'],
+    appName: 'NextWorkTest',
+    productName: 'NextWork Test',
+    aliases: [],
     identifiers: ['com.nextwork.test', 'nextwork-test', 'NextWorkTest', 'NextWork Test'],
   },
 };
@@ -81,13 +81,13 @@ function printHelp() {
   node clean-local-user-data.cjs --all --yes
 
 Profiles:
-  dev       KoniKoniDev local source development data (including legacy profiles)
-  dev-prod  KoniKoniDevProd local source development data using production APIs
-  test      KoniKoniTest packaged test-channel data (including legacy profiles)
+  dev       NextWorkDev local source development data
+  dev-prod  NextWorkDevProd local source development data using production APIs
+  test      NextWorkTest packaged test-channel data
 
 Safety:
-  Close KoniKoni before cleaning so SQLite/OpenClaw files are not locked.
-  This script intentionally does not support cleaning production profiles.
+  Close NextWork before cleaning so SQLite/OpenClaw files are not locked.
+  This script intentionally does not support cleaning the production NextClaw/NextWork profile.
   Use --dry-run first to preview the paths before deleting.`);
 }
 

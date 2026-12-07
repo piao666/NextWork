@@ -191,7 +191,7 @@ function getNextSlideShapeId(doc: Document): string {
 
 function hasBackgroundFallback(doc: Document, relId: string): boolean {
   return Array.from(doc.getElementsByTagName('p:cNvPr')).some(
-    node => ['KoniKoni', 'NextWork', 'LobsterAI'].some(
+    node => ['NextWork', 'LobsterAI'].some(
       brand => node.getAttribute('name') === `${brand} Background Fallback ${relId}`,
     ),
   );
@@ -227,7 +227,7 @@ function createBackgroundFallbackPic(
   const nvPicPr = createElement(doc, PPTX_PRESENTATION_NS, 'p:nvPicPr');
   const cNvPr = createElement(doc, PPTX_PRESENTATION_NS, 'p:cNvPr', {
     id: getNextSlideShapeId(doc),
-    name: `KoniKoni Background Fallback ${relId}`,
+    name: `NextWork Background Fallback ${relId}`,
   });
   const cNvPicPr = createElement(doc, PPTX_PRESENTATION_NS, 'p:cNvPicPr');
   const nvPr = createElement(doc, PPTX_PRESENTATION_NS, 'p:nvPr');

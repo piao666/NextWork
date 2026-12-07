@@ -101,10 +101,10 @@ export function createTianwenAutoConnector(
     const accessToken = tokens?.accessToken?.trim() ?? '';
 
     if (!accessToken) {
-      throw new Error('KoniKoni login token is not ready');
+      throw new Error('NextWork login token is not ready');
     }
     if (ownerKey === LOCAL_ACCOUNT_OWNER_KEY) {
-      throw new Error('KoniKoni account identity is not ready');
+      throw new Error('NextWork account identity is not ready');
     }
 
     const environment = getEnvironment();
@@ -158,7 +158,7 @@ export function createTianwenAutoConnector(
       }
 
       if (deps.getAccountOwnerKey() !== ownerKey) {
-        throw new Error('KoniKoni account changed while knowledge base was initializing');
+        throw new Error('NextWork account changed while knowledge base was initializing');
       }
 
       setTianwenConfig(store, ownerKey, completedConfig);
