@@ -29,12 +29,14 @@ import {
   ProposalStatusIndicator,
 } from './ProposalChrome';
 import {
+  activeSkillVersionLabel,
   canShowRollbackAction,
   displayProposalChangeNote,
+  displayProposalDetailContent,
   displayProposalHeading,
   displayProposalSkillName,
   formatEditedAt,
-  formatProposalDetailContent,
+  proposalVersionLabel,
 } from './proposalView';
 import { ScanDetailContent } from './ScanDetailContent';
 
@@ -168,12 +170,18 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
   // ⚠️ 这是**提案版本**（这条提案改到第几版），不是「技能当前安装的版本」——
   // 后者引擎侧仍然没有字段（见文件头那条「刻意不一致」）。名字上别写成 skillVersion。
   // 已经是 `1.0.0` 这类带点的值就原样保留，别硬补成 `V1.0.0.0`。
-  const proposedVersionLabel = (() => {
-    const raw = record?.proposedVersion?.trim();
-    if (!raw) return null;
-    const bare = raw.replace(/^v/i, '');
-    return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
-  })();
+  // 【2026-12-07 产品口径】这一版**已被回退**时，标签改成当前生效的版本号（与正文里的
+  // version 行同源，见 `displayProposalDetailContent`）；否则仍显示提案自己的版本。
+  // 回退不改提案记录，照 record 显示的话回退后这里仍是「V2.0」，与技能实际状态不符。
+  const currentSkill = detail?.currentSkill;
+  const isRolledBack = currentSkill?.rolledBack === true;
+  const proposedVersionLabel = isRolledBack
+    ? activeSkillVersionLabel(currentSkill)
+    : (() => {
+        const raw = record?.proposedVersion?.trim();
+        if (!raw) return null;
+        return proposalVersionLabel(raw);
+      })();
 
   return (
     // `w-full` + `min-w-0 flex-1`（2026-10-23 用户点名这条类串：「这块右侧要能根据客户端的
@@ -228,7 +236,16 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           两样都在 `ProposalChrome.tsx` 里，与「待处理」那张大卡共用同一份实现。 */}
       <div className="flex shrink-0 items-center justify-between gap-3">
         <KindBadge kind={entry.kind} />
-        <ProposalStatusIndicator entry={entry} />
+        {/* 【2026-12-07 产品口径】这一版已被回退 ⇒ 状态显示「已回退」（回退不改提案状态，
+            记录仍是 applied；判定来自引擎的 currentSkill.rolledBack）。其余状态照旧。 */}
+        {isRolledBack ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 px-2 text-xs leading-4 text-[#585858]">
+            <span className="h-2 w-2 shrink-0 rounded-full border border-white bg-[#868686]" />
+            已回退
+          </span>
+        ) : (
+          <ProposalStatusIndicator entry={entry} />
+        )}
       </div>
 
       {/* 标题：设计稿（2026-10-23）是「<英文标识> / <中文名>」**两段**。
@@ -415,7 +432,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             className="workshop-scrollbar h-full overflow-y-auto bg-[#F3F4F6] pt-3 px-4 pb-5"
           >
             <pre className="whitespace-pre-wrap bg-transparent !m-0 !p-0 font-sans text-[12px] leading-[22px] tracking-normal text-[#3D3D3D]">
-              {formatProposalDetailContent(detail?.content ?? '')}
+              {displayProposalDetailContent(detail)}
             </pre>
             {/* 修订依据段（2026-10-28）：早期 `goal` / `evidence` 只写 record、不进 PROPOSAL.md，
                 现场「改了 test1 看板没变化」就是这段没出口。引擎侧现在也会把它们渲染进

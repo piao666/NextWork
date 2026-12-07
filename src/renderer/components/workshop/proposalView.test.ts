@@ -7,11 +7,13 @@ import type {
 import { resolveInstalledSkillNameParts, skillService } from '../../services/skill';
 import type { Skill } from '../../types/skill';
 import {
+  activeSkillVersionLabel,
   canShowRollbackAction,
   capitalizeFirstLetter,
   dedupeProposals,
   displayProposalChangeNote,
   displayProposalDescription,
+  displayProposalDetailContent,
   displayProposalHeading,
   displayProposalSkillName,
   displayProposalTitle,
@@ -545,6 +547,70 @@ describe('formatProposalDetailContent —— 看板详情正文 date 行换算�
   test('formatProposalDateTime 解析失败给空串', () => {
     expect(formatProposalDateTime('not-a-date')).toBe('');
     expect(formatProposalDateTime(undefined)).toBe('');
+  });
+});
+
+describe('displayProposalDetailContent / activeSkillVersionLabel —— 回退后详情显示技能当前内容（2026-12-07）', () => {
+  // 被退那版的提案草稿（引擎给的 detail.content 原样）。
+  const proposalContent = [
+    '---', 'name: "web-search"', 'description: "实时网页搜索。"', 'status: proposal',
+    'version: "v2"', 'date: "2026-12-01T09:13:06.261Z"', '---', '', '# web-search', '', 'v2 的正文', '',
+  ].join('\n');
+  // 采纳写盘时 status / version / date 三行被剥掉，这是磁盘上 SKILL.md 的实际形态。
+  const diskContent = '---\nname: "web-search"\ndescription: "实时网页搜索。"\n---\n\n# web-search\n\nv1 的正文\n';
+  const detailWith = (currentSkill?: { rolledBack: boolean; currentContent?: string; activeVersion?: string }) =>
+    ({ content: proposalContent, ...(currentSkill ? { currentSkill } : {}) });
+
+  test('已被回退：正文换成磁盘上当前的技能内容', () => {
+    const out = displayProposalDetailContent(
+      detailWith({ rolledBack: true, currentContent: diskContent, activeVersion: 'v1' }),
+    );
+    expect(out).toContain('v1 的正文');
+    expect(out).not.toContain('v2 的正文');
+    // 磁盘内容没有 status / version 行 ⇒ 补进现有 frontmatter。
+    const lines = out.split('\n');
+    expect(lines).toContain('status: "已回退"');
+    expect(lines).toContain('version: "V1.0"');
+    // 两行都落在 frontmatter 里面（收尾的 --- 之前）。
+    expect(lines.indexOf('version: "V1.0"')).toBeLessThan(lines.lastIndexOf('---'));
+  });
+
+  test('退回初始内容：version 写「初始版本」', () => {
+    const out = displayProposalDetailContent(
+      detailWith({ rolledBack: true, currentContent: diskContent, activeVersion: undefined }),
+    );
+    expect(out).toContain('version: "初始版本"');
+    expect(activeSkillVersionLabel({ activeVersion: undefined })).toBe('初始版本');
+  });
+
+  test('磁盘内容没有 frontmatter：在开头补一个只含这两行的 frontmatter', () => {
+    const out = displayProposalDetailContent(
+      detailWith({ rolledBack: true, currentContent: '# web-search\n\nv1 的正文\n', activeVersion: 'v1' }),
+    );
+    expect(out.startsWith('---\nstatus: "已回退"\nversion: "V1.0"\n---\n\n# web-search')).toBe(true);
+  });
+
+  test('磁盘内容自带 status / version 行时原地替换，不重复追加', () => {
+    const own = '---\nname: "x"\nstatus: "active"\nversion: "9.9"\n---\n\n正文\n';
+    const out = displayProposalDetailContent(
+      detailWith({ rolledBack: true, currentContent: own, activeVersion: 'v3' }),
+    );
+    expect(out).toBe('---\nname: "x"\nstatus: "已回退"\nversion: "V3.0"\n---\n\n正文\n');
+  });
+
+  test('未被回退、或引擎没给当前状态：原样显示提案内容（行为不变）', () => {
+    expect(displayProposalDetailContent(detailWith({ rolledBack: false, currentContent: diskContent, activeVersion: 'v2' })))
+      .toBe(formatProposalDetailContent(proposalContent));
+    expect(displayProposalDetailContent(detailWith())).toBe(formatProposalDetailContent(proposalContent));
+    expect(displayProposalDetailContent(null)).toBe('');
+    // 标了已回退但没读到磁盘内容：不能显示成空白，退回提案内容。
+    expect(displayProposalDetailContent(detailWith({ rolledBack: true }))).toBe(formatProposalDetailContent(proposalContent));
+  });
+
+  test('activeSkillVersionLabel：有版本号用版本号', () => {
+    expect(activeSkillVersionLabel({ activeVersion: 'v2' })).toBe('V2.0');
+    expect(activeSkillVersionLabel({ activeVersion: '1.2.0' })).toBe('V1.2.0');
+    expect(activeSkillVersionLabel(undefined)).toBe('初始版本');
   });
 });
 

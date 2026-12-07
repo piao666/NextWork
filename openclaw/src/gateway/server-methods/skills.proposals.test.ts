@@ -5,8 +5,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readSkillProposalEvents } from "../../skills/workshop/store-evaluation.js";
-import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
 import { writeConfigMachineState } from "../../state/config-machine-state.js";
+import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
 import {
   createOpenClawTestState,
   type OpenClawTestState,
@@ -783,7 +783,9 @@ describe("skills proposal gateway handlers", () => {
       // 等价于链上只有 evolved 一条、且它带着采纳前内容的快照。
       const database = openOpenClawStateDatabase({ env: testState.env });
       database.db
-        .prepare("UPDATE skill_workshop_rollback_chain SET previous_content = ? WHERE proposal_id = ?")
+        .prepare(
+          "UPDATE skill_workshop_rollback_chain SET previous_content = ? WHERE proposal_id = ?",
+        )
         .run("# market original content\n", evolved.record.id);
       database.db
         .prepare("DELETE FROM skill_workshop_rollback_chain WHERE proposal_id = ?")
@@ -823,7 +825,10 @@ describe("skills proposal gateway handlers", () => {
       expect(chain?.previous).toMatchObject({ sequence: 1, version: first.record.proposedVersion });
       // 1128：前端只认 canRollback；目标版本 = 前一条的真实版本号。
       expect(chain?.canRollback).toBe(true);
-      expect(chain?.target).toMatchObject({ version: first.record.proposedVersion, isInitial: false });
+      expect(chain?.target).toMatchObject({
+        version: first.record.proposedVersion,
+        isInitial: false,
+      });
       // 版本号是引擎读出来的真实值：create 首版固定 v1，update 顺延 v2。
       expect(first.record.proposedVersion).toBe("v1");
       expect(second.record.proposedVersion).toBe("v2");
@@ -862,6 +867,116 @@ describe("skills proposal gateway handlers", () => {
       expect(chain?.target).toBeUndefined();
     });
 
+    /**
+     * 【2026-12-07 产品口径】回退后详情要反映「技能现在是什么」：
+     *   · `rolledBack=true`：这条提案对应的那一版已被回退（提案状态仍是 applied，不改库）；
+     *   · `currentContent`：磁盘上当前的 SKILL.md 内容；
+     *   · `activeVersion`：当前生效的版本号（退回初始内容时省略）。
+     * 判定全部取自回退链摘要，与回退函数同一口径。
+     */
+    type DetailState = {
+      rolledBack?: boolean;
+      currentContent?: string;
+      activeVersion?: string;
+    };
+    const detailStateOf = (response: unknown) =>
+      (response as { currentSkill?: DetailState }).currentSkill ?? {};
+
+    it("回退后被退那版的详情：rolledBack=true，正文与版本号换成当前生效的那一版", async () => {
+      const skillName = "rollback-detail-rolled-back";
+      const first = await createPendingProposal(skillName);
+      await applyProposal(first.record.id);
+      const firstInspect = await callHandler("skills.proposals.inspect", {
+        proposalId: first.record.id,
+      });
+      // 第一版的提案内容 = 回退后磁盘上恢复的内容。
+      const firstContent = (firstInspect.response as { content: string }).content;
+      const second = await createUpdateProposal(skillName);
+      await applyProposal(second.record.id);
+      // 回退之前：这一版仍在生效，详情就是提案本身的内容。
+      const beforeRollback = await callHandler("skills.proposals.inspect", {
+        proposalId: second.record.id,
+      });
+      expect(beforeRollback.ok).toBe(true);
+      expect(detailStateOf(beforeRollback.response).rolledBack).toBe(false);
+      expect((beforeRollback.response as { content: string }).content).toContain("Second body");
+
+      const applied = await callHandler("skills.proposals.inspect", {
+        proposalId: second.record.id,
+      });
+      const expectedRevisionHash = (applied.response as { revisionHash: string }).revisionHash;
+      const rollback = await callHandler("skills.proposals.rollback", {
+        proposalId: second.record.id,
+        expectedRevisionHash,
+      });
+      expect(rollback.ok).toBe(true);
+
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: second.record.id,
+      });
+      expect(inspect.ok).toBe(true);
+      // 状态仍是 applied（回退不改提案状态），「已回退」只体现在 currentSkill.rolledBack 上。
+      expect((inspect.response as { record: { status: string } }).record.status).toBe("applied");
+      expect(detailStateOf(inspect.response).rolledBack).toBe(true);
+      // 顶层 content 仍是这条提案的草稿（提案记录没变）；界面改用 currentContent 显示正文 ——
+      // 它必须是磁盘上恢复后的内容（第一版的产出），不能还是被退那版的提案内容。
+      expect((inspect.response as { content: string }).content).toContain("Second body");
+      const restored = detailStateOf(inspect.response).currentContent ?? "";
+      expect(restored).toContain("Initial body");
+      expect(restored).not.toContain("Second body");
+      expect(detailStateOf(inspect.response).activeVersion).toBe(first.record.proposedVersion);
+      // 当前生效的是第一版，它还在生效。
+      const activeInspect = await callHandler("skills.proposals.inspect", {
+        proposalId: first.record.id,
+      });
+      expect(detailStateOf(activeInspect.response).rolledBack).toBe(false);
+      expect(detailStateOf(activeInspect.response).activeVersion).toBe(
+        first.record.proposedVersion,
+      );
+    });
+
+    it("退到初始版本：详情正文是进化前的内容，activeVersion 省略", async () => {
+      // create 型提案的快照为空、退不了。把它在链上的那条换成「采纳前已有内容」的快照，
+      // 等价于市场自带技能的首次进化（见上面 1128 那条用例的做法）。
+      const skillName = "rollback-detail-to-initial";
+      const created = await createPendingProposal(skillName);
+      await applyProposal(created.record.id);
+      const evolved = await createUpdateProposal(skillName);
+      await applyProposal(evolved.record.id);
+
+      const inspectEvolved = await callHandler("skills.proposals.inspect", {
+        proposalId: evolved.record.id,
+      });
+      await callHandler("skills.proposals.rollback", {
+        proposalId: evolved.record.id,
+        expectedRevisionHash: (inspectEvolved.response as { revisionHash: string }).revisionHash,
+      });
+
+      const database = openOpenClawStateDatabase({ env: testState.env });
+      database.db
+        .prepare(
+          "UPDATE skill_workshop_rollback_chain SET previous_content = ? WHERE proposal_id = ?",
+        )
+        .run("# 市场自带技能的原始内容\n", created.record.id);
+
+      const inspectCreated = await callHandler("skills.proposals.inspect", {
+        proposalId: created.record.id,
+      });
+      const secondRollback = await callHandler("skills.proposals.rollback", {
+        proposalId: created.record.id,
+        expectedRevisionHash: (inspectCreated.response as { revisionHash: string }).revisionHash,
+      });
+      expect((secondRollback.response as { status: string }).status).toBe("ok");
+
+      const inspect = await callHandler("skills.proposals.inspect", {
+        proposalId: created.record.id,
+      });
+      expect(detailStateOf(inspect.response).rolledBack).toBe(true);
+      expect(detailStateOf(inspect.response).currentContent).toContain("市场自带技能的原始内容");
+      // 退回的是初始内容，没有提案版本号。
+      expect(detailStateOf(inspect.response).activeVersion).toBeUndefined();
+    });
+
     async function createPendingProposal(name: string) {
       const create = await callHandler("skills.proposals.create", {
         name,
@@ -891,7 +1006,10 @@ describe("skills proposal gateway handlers", () => {
       const inspect = await callHandler("skills.proposals.inspect", { proposalId });
       expect(inspect.ok).toBe(true);
       const revisionHash = (inspect.response as { revisionHash: string }).revisionHash;
-      const apply = await callHandler("skills.proposals.apply", { proposalId, expectedRevisionHash: revisionHash });
+      const apply = await callHandler("skills.proposals.apply", {
+        proposalId,
+        expectedRevisionHash: revisionHash,
+      });
       expect(apply.ok).toBe(true);
     }
   });
@@ -970,7 +1088,9 @@ describe("skills proposal gateway handlers", () => {
       const inspect = await callHandler("skills.proposals.inspect", { proposalId });
       expect(inspect.ok).toBe(true);
       const optimized = (
-        inspect.response as { record: { optimizedDimensions?: { count: number; changedDimensions: string[] } } }
+        inspect.response as {
+          record: { optimizedDimensions?: { count: number; changedDimensions: string[] } };
+        }
       ).record.optimizedDimensions;
       expect(optimized).toMatchObject({ count: 1, changedDimensions: ["dim3"] });
     });
@@ -983,7 +1103,9 @@ describe("skills proposal gateway handlers", () => {
       const inspect = await callHandler("skills.proposals.inspect", { proposalId });
       expect(inspect.ok).toBe(true);
       const optimized = (
-        inspect.response as { record: { optimizedDimensions?: { count: number; changedDimensions: string[] } } }
+        inspect.response as {
+          record: { optimizedDimensions?: { count: number; changedDimensions: string[] } };
+        }
       ).record.optimizedDimensions;
       expect(optimized).toMatchObject({ count: 1, changedDimensions: ["dim3"] });
 
@@ -1003,7 +1125,8 @@ describe("skills proposal gateway handlers", () => {
       const inspect = await callHandler("skills.proposals.inspect", { proposalId });
       expect(inspect.ok).toBe(true);
       expect(
-        (inspect.response as { record: { optimizedDimensions?: unknown } }).record.optimizedDimensions,
+        (inspect.response as { record: { optimizedDimensions?: unknown } }).record
+          .optimizedDimensions,
       ).toBeUndefined();
     });
   });

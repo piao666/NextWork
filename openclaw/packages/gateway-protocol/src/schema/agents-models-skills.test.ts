@@ -580,6 +580,35 @@ describe("SkillsProposalInspectResultSchema", () => {
       content: result.content,
     });
   });
+
+  // 1207: rollback restores SKILL.md but leaves the proposal record untouched, so the
+  // inspect result carries the skill's current state for the detail view.
+  it("accepts the current skill state and rejects malformed values", () => {
+    const base = {
+      record: proposalRecord(),
+      revisionHash: "a".repeat(64),
+      content: "# Weather Helper\n",
+    };
+    expectAccepted(
+      SkillsProposalInspectResultSchema,
+      { ...base, currentSkill: { rolledBack: true } },
+      {
+        ...base,
+        currentSkill: {
+          rolledBack: true,
+          currentContent: "# Weather Helper\n\nRestored body.\n",
+          activeVersion: "v1",
+        },
+      },
+    );
+    // `rolledBack` is required: the detail view must not guess whether a version was rolled back.
+    expectRejected(
+      SkillsProposalInspectResultSchema,
+      { ...base, currentSkill: {} },
+      { ...base, currentSkill: { rolledBack: "yes" } },
+      { ...base, currentSkill: { rolledBack: true, activeVersion: 1 } },
+    );
+  });
 });
 
 describe("SkillsCuratorStatusResultSchema", () => {

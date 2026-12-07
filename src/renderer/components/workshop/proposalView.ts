@@ -155,6 +155,68 @@ export const formatProposalDetailContent = (content: string): string => {
   });
 };
 
+/** 提案版本号 → 界面标签：v2 → V2.0，已是 `1.0.0` 这类带点的值原样保留。 */
+export const proposalVersionLabel = (raw: string | undefined | null): string => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  const bare = trimmed.replace(/^v/i, '');
+  return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+};
+
+/** 技能当前生效版本的版本号标签：有版本号用版本号，退回初始内容时显示「初始版本」。 */
+export const activeSkillVersionLabel = (
+  currentSkill: { activeVersion?: string } | null | undefined,
+): string => {
+  const label = proposalVersionLabel(currentSkill?.activeVersion);
+  return label || '初始版本';
+};
+
+/** 回退后详情正文 frontmatter 里的 `status` / `version` 行（只认行首，正文里的同名文字不碰）。 */
+const CURRENT_SKILL_STATUS_LINE = /^status:[ \t]*.*$/m;
+const CURRENT_SKILL_VERSION_LINE = /^version:[ \t]*.*$/m;
+
+/**
+ * 详情正文（2026-12-07 产品口径）：回退后显示**技能当前的内容**，而不是被退那一版的提案内容。
+ *
+ * 背景：回退只恢复磁盘上的 SKILL.md，提案记录不变。界面照提案内容显示的话，回退前后
+ * 一字不差，用户无从判断回退是否生效（现场：pptx 回退后详情仍显示 v2 的提案全文）。
+ *
+ * 口径（算法 / 产品已确认）：
+ *   · 这条提案对应的那一版**已被回退** ⇒ 正文换成磁盘上当前的 SKILL.md，并把 frontmatter
+ *     的 `version` 写成当前生效的版本号（没有版本号 = 退回初始内容 ⇒ 写「初始版本」），
+ *     `status` 写成「已回退」。
+ *   · 磁盘上的 SKILL.md 没有这两行（采纳写盘时 `status` / `version` / `date` 被剥掉）：
+ *     有 frontmatter 就补在它里面，没有就在开头加一个只含这两行的 frontmatter。
+ *   · 未被回退、或引擎没给当前状态（旧引擎 / 读盘失败）⇒ 原样显示提案内容，行为不变。
+ *
+ * ⚠️ **纯展示层**：只改界面显示，不改提案记录、不改磁盘文件。
+ */
+export const displayProposalDetailContent = (
+  detail: {
+    content: string;
+    currentSkill?: { rolledBack: boolean; currentContent?: string; activeVersion?: string };
+  } | null | undefined,
+): string => {
+  const proposalContent = formatProposalDetailContent(detail?.content ?? '');
+  const currentSkill = detail?.currentSkill;
+  if (!currentSkill?.rolledBack || !currentSkill.currentContent) return proposalContent;
+  const versionLine = `version: ${JSON.stringify(activeSkillVersionLabel(currentSkill))}`;
+  const statusLine = 'status: "已回退"';
+  let content = currentSkill.currentContent.replace(/\r\n/g, '\n');
+  const hasStatus = CURRENT_SKILL_STATUS_LINE.test(content);
+  const hasVersion = CURRENT_SKILL_VERSION_LINE.test(content);
+  if (hasStatus) content = content.replace(CURRENT_SKILL_STATUS_LINE, statusLine);
+  if (hasVersion) content = content.replace(CURRENT_SKILL_VERSION_LINE, versionLine);
+  if (hasStatus && hasVersion) return content;
+  const extra = [!hasStatus ? statusLine : '', !hasVersion ? versionLine : ''].filter(Boolean);
+  // frontmatter = 文件以 `---` 开头、后面还有一行收尾的 `---`。
+  const frontmatterClose = content.startsWith('---\n') ? content.indexOf('\n---', 4) : -1;
+  if (frontmatterClose >= 0) {
+    return `${content.slice(0, frontmatterClose)}\n${extra.join('\n')}${content.slice(frontmatterClose)}`;
+  }
+  return `---\n${extra.join('\n')}\n---\n\n${content}`;
+};
+
 /**
  * 「N 个支持文件」的显示判据 `shouldShowSupportFileCount` 已于 2026-12-03 删除：
  * 用户定案这一段在前端不再显示（无论几个）。原因见 `ProposalDetail.tsx` 元信息行处的注释。

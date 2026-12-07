@@ -300,6 +300,22 @@ export interface SkillProposalRollbackChainSummary {
   target?: { sequence: number; proposalId: string; version?: string; isInitial: boolean };
 }
 
+/**
+ * 【2026-12-07 产品口径】详情接口附带的「技能当前状态」（引擎 `currentSkill`）。
+ *
+ * 回退只恢复磁盘上的 SKILL.md，不改提案记录（状态仍是 applied、版本号与草稿不变）。
+ * 回退后界面据此把详情显示成**技能当前的样子**，否则与回退前一字不差。
+ * - `rolledBack`：这条提案对应的那一版是否已被回退；
+ * - `currentContent`：磁盘上当前的 SKILL.md；
+ * - `activeVersion`：当前生效的版本号；退回初始内容时没有。
+ * 旧引擎不带这个字段 ⇒ 界面照原样显示提案内容。
+ */
+export interface SkillProposalCurrentSkillState {
+  rolledBack: boolean;
+  currentContent?: string;
+  activeVersion?: string;
+}
+
 export interface SkillProposalInspectResult {
   record: SkillProposalRecord;
   /**
@@ -311,6 +327,8 @@ export interface SkillProposalInspectResult {
   supportFiles?: { path: string; content: string }[];
   /** 1127：回退链摘要；旧引擎 / 链读不到时省略。 */
   rollbackChain?: SkillProposalRollbackChainSummary;
+  /** 【2026-12-07】技能当前状态；没有链记录 / 旧引擎时省略。 */
+  currentSkill?: SkillProposalCurrentSkillState;
 }
 
 export interface SkillProposalApplyResult {

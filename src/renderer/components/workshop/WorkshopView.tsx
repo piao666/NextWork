@@ -1682,15 +1682,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     // 强制重取：revisionHash 是乐观锁，确认窗开着期间提案可能被改过；
     // 缓存里的旧哈希会撞乐观锁报错。这里永远用最新详情。
     const detail = await loadDetail(entry.id, true);
-    const revisionHash = detail?.revisionHash;
+    // 【2026-12-07 产品口径】支持多级回退：回退后看板详情仍停在被退的那条提案上，
+    // 用户再点「回退上一版」要能继续往前退（V3→V2→V1）。引擎的回退请求必须发给
+    // **链上当前生效的那一版**（它带版本哈希、也是引擎判定退到哪一版的依据）。
+    // 此前这里恒发被选中的那条提案：回退一次后它已不是生效版本，再点必然失败。
+    const activeProposalId = detail?.rollbackChain?.active?.proposalId;
+    const requestEntry = activeProposalId && activeProposalId !== entry.id
+      ? { ...entry, id: activeProposalId }
+      : entry;
+    const requestDetail = requestEntry.id === entry.id ? detail : await loadDetail(requestEntry.id, true);
+    const revisionHash = requestDetail?.revisionHash;
     if (!revisionHash) {
       logProposalFailure('rollback:missing-revision-hash', {
-        error: `no revisionHash for ${entry.id}`,
+        error: `no revisionHash for ${requestEntry.id}`,
       });
       return;
     }
     const response = await window.electron.skillWorkshop.rollback({
-      proposalId: entry.id,
+      proposalId: requestEntry.id,
       expectedRevisionHash: revisionHash,
     });
     console.warn('[workshop:rollback] 引擎返回', {
@@ -1844,20 +1853,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           setRollbackNotice('该技能暂无可回退的版本');
           return;
         }
-        // 引擎的 canRollback / target 说的是**链上活跃版本**能不能退、退到哪。
-        // 用户点的必须就是活跃版本，文案和实际退的才对得上；点的是已被回退的
-        // 旧提案时，引擎退的会是活跃版本而不是点的那条 ⇒ 按不能退处理，别退错。
-        const activeProposalId = detail?.rollbackChain?.active?.proposalId ?? '';
-        if (activeProposalId !== entry.id) {
-          console.warn('[workshop:rollback] 分支：点的提案不是链上活跃版本 ⇒ 按不能退处理（不调引擎）', {
-            点的提案: entry.id,
-            链上活跃版本: activeProposalId || '(无)',
-          });
-          setRollbackNotice('该技能暂无可回退的版本');
-          return;
-        }
-        // 当前版本 = 引擎链上活跃版本的版本号（引擎从提案记录里读出的真实值）；
-        // 目标版本 = chain.target.version（真实值）；退回初始内容时 targetIsInitial。
+        // 【2026-12-07 产品口径】多级回退：回退后详情停在被退的那条提案上，用户再点
+        // 「回退上一版」是合法操作 —— 引擎退的是**链上当前生效的那一版**，请求在
+        // executeRollback 里发给它。这里不再要求「点的提案 = 生效版本」，只把确认窗的
+        // 当前版本写成生效版本的版本号，文案才与实际退的那一版对得上。
         const currentVersion = detail?.rollbackChain?.active?.version ?? '';
         console.warn('[workshop:rollback] 分支：能退 ⇒ 弹确认窗', {
           id: entry.id,
