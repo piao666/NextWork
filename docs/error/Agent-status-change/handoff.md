@@ -197,7 +197,7 @@ electron-dev*.log
 electron-restart*.log
 npm-install*.log
 vite-dev.log
-2026-09-08-first-turn-feedback-websearch-analysis.md
+2026-09-08-first-turn-feedback-websearch-analysis.md（2026-12-07 已移入 docs/）
 ```
 
 其中 `src/main/main.ts` 含部分 import 顺序变化，属于混合 diff，后续提交前必须逐块检查，不要整文件覆盖。
