@@ -50,6 +50,20 @@ describe('hasMediaGenerationIntent', () => {
     expect(hasMediaGenerationIntent('生成一段视频')).toBe(true);
   });
 
+  /**
+   * 2026-12-07 诊断包 336e8fdb（Win 测试机 1.2.2）：「生成一张下雪天的北京夜景
+   * 照片」被判成非媒体轮 —— 媒体名词表里有英文 `photo`，却没有中文「照片」。于是
+   * 这一轮既没注入媒体指令，也没走媒体路由。词表只补这一对译词，不扩别的。
+   */
+  test('「照片」是媒体名词（2026-12-07 报障 336e8fdb）', () => {
+    expect(hasMediaGenerationIntent('生成一张下雪天的北京夜景照片')).toBe(true);
+    expect(hasMediaGenerationIntent('画一张照片')).toBe(true);
+    expect(hasMediaGenerationIntent('帮我生成两张夜景照片')).toBe(true);
+    // 只有名词、没有动作词时仍不命中，与「图片」的口径一致。
+    expect(hasMediaGenerationIntent('帮我把这张照片里的文字提取出来')).toBe(false);
+    expect(hasMediaGenerationIntent('分析一下这张照片的构图')).toBe(false);
+  });
+
   test('只有名词、没有生成动作的措辞不命中', () => {
     expect(hasMediaGenerationIntent('这张图片挺好看的')).toBe(false);
     expect(hasMediaGenerationIntent('视频会议怎么开')).toBe(false);

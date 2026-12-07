@@ -29,6 +29,9 @@ describe('buildMediaGenerationTurnInstruction', () => {
     expect(instruction).toContain('actual file size and dimensions');
     expect(instruction).toContain('ONLY when the first call failed with an error, the user asked for multiple images, or the user explicitly asked you to redo it');
     expect(instruction).toContain('cannot be hit by retrying');
+    // 2026-12-07 诊断包 336e8fdb：模型没再生成，但把图放大另存为第二个文件交付。
+    expect(instruction).toContain('Do NOT produce a second image file either by resampling, upscaling, re-saving, changing compression, or converting formats');
+    expect(instruction).toContain('the turn must end with exactly one delivered image file');
     // 皮肤套装走的是另一套两件套流程，不该被这条单件交付规则覆盖。
     expect(instruction).not.toContain('two-asset');
   });
@@ -42,6 +45,8 @@ describe('buildMediaGenerationTurnInstruction', () => {
     expect(instruction).toContain('exactly once with action="generate" when the user asks for one video');
     expect(instruction).toContain('do NOT generate again to correct it');
     expect(instruction).toContain('ONLY when the first call failed with an error, the user asked for multiple videos, or the user explicitly asked you to redo it');
+    expect(instruction).toContain('Do NOT produce a second video file either by resampling, upscaling, re-saving, changing compression, or converting formats');
+    expect(instruction).toContain('the turn must end with exactly one delivered video file');
   });
 
   // 2026-12-03 诊断包 902972c1：模型把 4 秒写成了 `duration: 4`（参数名应为

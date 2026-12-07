@@ -40,7 +40,7 @@ const buildSkinPackInstruction = (selection?: CoworkMediaSelection): string => {
   return lines.join('\n');
 };
 
-const MEDIA_OUTPUT_PATTERN = /图片|图像|海报|logo|插画|壁纸|图标|头像|视频|动画|短视频|image|picture|photo|poster|logo|illustration|wallpaper|icon|avatar|video|clip|animation/i;
+const MEDIA_OUTPUT_PATTERN = /图片|图像|照片|海报|logo|插画|壁纸|图标|头像|视频|动画|短视频|image|picture|photo|poster|logo|illustration|wallpaper|icon|avatar|video|clip|animation/i;
 const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|个|张|幅|出|下)|绘制|渲染|做(?:一|个|张|段|下)|generate|create|make|draw|render/i;
 const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
@@ -284,9 +284,18 @@ export const buildMediaGenerationTurnInstruction = (
   // 用户要求时怎么办」，模型就自行再生成一张来凑数——每次都真实扣额度。
   // 所以把「一次」的边界写清楚：用户要一张就只生成一次，参数一次给全；不达标时
   // 交付现有结果并说明差距；只有调用报错、用户要多张、或用户明确要求重做才可再生成。
+  // 2026-12-07 诊断包 336e8fdb（Win 测试机 1.2.2，「给我一张5M的图片」）：模型只调了
+  // 一次生成（3.98MB），但转而用 PIL 把这张图放大 1.14 倍另存为第二个文件（5.00MB）
+  // 并用 MEDIA 行交付。界面上工具结果卡和交付文件卡各显示一张，用户看到的仍是
+  // 「两张图」。「只生成一次」管的是调用次数，管不住模型写出一个新的交付文件，所以
+  // 把约束补到交付文件个数上。
+  // ⚠️ 同一包的另一处漏判：这两轮都没注入本指令（「照片」当时不在媒体名词表里、
+  // 「给我一张…的图片」没有动作词），模型其实没看到过下面这些规则。词表已补「照片」；
+  // 「给我…」这类无动作词的追加要求仍未覆盖（见 hasMediaGenerationIntent 头注）。
   const buildSingleDeliveryRules = (kind: 'image' | 'video') => [
     `Generate more than one ${kind} in the same turn ONLY when the first call failed with an error, the user asked for multiple ${kind}s, or the user explicitly asked you to redo it.`,
-    `If a generated ${kind} does not meet a requirement the user stated (for example a target file size or resolution), do NOT generate again to correct it. Deliver what you have and state plainly what you got (actual file size and dimensions) and how it differs from the request.`,
+    `If a generated ${kind} does not meet a requirement the user stated (for example a target file size or resolution), do NOT generate again to correct it. Do NOT produce a second ${kind} file either by resampling, upscaling, re-saving, changing compression, or converting formats to hit that requirement. Deliver the file the tool returned and state plainly what you got (actual file size and dimensions) and how it differs from the request.`,
+    `The user asked for one ${kind}, so the turn must end with exactly one delivered ${kind} file. Do NOT copy, rename, or re-encode the generated ${kind} into another file for delivery; reference the original file path in your final answer.`,
   ];
 
   if (selection.mode === 'image') {
