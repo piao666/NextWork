@@ -32,6 +32,8 @@ const TYPE_ICONS: Record<ArtifactType, ArtifactFileIcon> = {
   [ArtifactTypeValue.Svg]: ArtifactFileIcons.Svg,
   [ArtifactTypeValue.Image]: ArtifactFileIcons.Image,
   [ArtifactTypeValue.Video]: ArtifactFileIcons.Video,
+  // 音频暂无专用图标资源（iconfont 里只有 shipin），先复用视频图标。
+  [ArtifactTypeValue.Audio]: ArtifactFileIcons.Video,
   [ArtifactTypeValue.Mermaid]: ArtifactFileIcons.Mermaid,
   [ArtifactTypeValue.Code]: ArtifactFileIcons.Code,
   [ArtifactTypeValue.Markdown]: ArtifactFileIcons.Markdown,

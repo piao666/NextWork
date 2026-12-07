@@ -1,5 +1,5 @@
-import type { LibrarySessionArtifactFile } from '../../shared/library/types';
 import { LibraryAvailability } from '../../shared/library/constants';
+import type { LibrarySessionArtifactFile } from '../../shared/library/types';
 import { type Artifact, type ArtifactType, ArtifactTypeValue } from '../types/artifact';
 import {
   isIgnoredArtifactPath,
@@ -27,6 +27,7 @@ const LIBRARY_TYPE_TO_ARTIFACT_TYPE: Record<string, ArtifactType> = {
   svg: ArtifactTypeValue.Svg,
   image: ArtifactTypeValue.Image,
   video: ArtifactTypeValue.Video,
+  audio: ArtifactTypeValue.Audio,
   mermaid: ArtifactTypeValue.Mermaid,
   code: ArtifactTypeValue.Code,
   markdown: ArtifactTypeValue.Markdown,

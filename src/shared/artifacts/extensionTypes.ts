@@ -22,6 +22,15 @@ export const ARTIFACT_TYPE_BY_EXTENSION = {
   '.mp4': 'video',
   '.webm': 'video',
   '.mov': 'video',
+  // 音频（2026-12-07 会话 2a237ed5）：edge-tts 等技能生成的 mp3 之前不属于任何
+  // 产物类型，模型给出的正确路径（`MEDIA:<path>` 行）在 artifactParser 里被整条
+  // 丢弃，用户手里只剩模型手写编码写坏的正文链接，点开只得到「文件不存在」。
+  '.mp3': 'audio',
+  '.wav': 'audio',
+  '.m4a': 'audio',
+  '.aac': 'audio',
+  '.ogg': 'audio',
+  '.flac': 'audio',
   '.mermaid': 'mermaid',
   '.mmd': 'mermaid',
   '.jsx': 'code',

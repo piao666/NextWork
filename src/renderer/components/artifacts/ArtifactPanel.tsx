@@ -178,12 +178,13 @@ const BROWSER_OPENABLE_TYPES = new Set<ArtifactType>(['html', 'svg', 'mermaid'])
 
 const ENABLE_OFFICIAL_SHARE_ENTRY = ENABLE_ARTIFACT_SHARE;
 
-const SYSTEM_OPENABLE_TYPES = new Set<ArtifactType>(['document', 'video']);
+const SYSTEM_OPENABLE_TYPES = new Set<ArtifactType>(['document', 'video', 'audio']);
 
 const NON_CODE_TYPES = new Set<ArtifactType>([
   'document',
   'image',
   'video',
+  'audio',
   'text',
   ArtifactTypeValue.LocalService,
 ]);
@@ -613,7 +614,7 @@ function hasNodeDeploymentDataFile(persistence?: ShareDeploymentPersistence): bo
 }
 
 function isCopyableArtifact(artifact: Artifact): boolean {
-  if (artifact.type === 'document' || artifact.type === 'video') return false;
+  if (artifact.type === 'document' || artifact.type === 'video' || artifact.type === 'audio') return false;
   if (artifact.type === ArtifactTypeValue.LocalService) return false;
   if (artifact.type === 'image') {
     const filename = artifact.fileName || artifact.filePath || '';

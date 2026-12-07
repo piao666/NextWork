@@ -78,6 +78,52 @@ export function rescueLocalFilePath(
 export type LocalFileRescueResolver = (filePath: string) => string | null;
 
 /**
+ * 「链接的目录和文件名都写坏了」时的兜底：按**链接文字**的文件名去可信索引里找同名文件。
+ *
+ * 2026-12-07 会话 2a237ed5（Win 测试机，诊断包 `推荐几首适合跑步听的歌-2a237ed5-20261207-105534`）：
+ * 模型手写 `[跑步歌单.mp3](E:/TWT/zhuomianxiazai/%E4%BC%8D%E4%B8%89/%E7%AD%89%E8%B7%B9%E5%B9%B4%E7%AD%89)`，
+ * href 解出来是 `…/伍三/等跹年等` —— 目录（「待删」）和文件名（「跑步歌单」，连扩展名
+ * 都丢了）的 percent-encode 全写错了。文件本身由 edge-tts 技能脚本生成得好好的。
+ *
+ * 这时此前两层兜底都够不着：
+ * - 同名索引（rescueLocalFilePath）按 **href 的文件名**查，而 href 的文件名是坏的；
+ * - 链接文字重拼（buildCandidateFromLinkText）沿用 **href 的目录**，而 href 的目录是坏的。
+ *
+ * 唯独**链接文字**是模型没参与拼写的那部分（不用 percent-encode），所以拿它当文件名去
+ * 可信索引里找。索引只含工具回执 / 产物卡这类模型没参与拼写的路径，且同名的多份已被
+ * 整条丢弃（见 buildLocalFileRescueIndex），不会把用户带到另一份文件上。
+ *
+ * 与 rescueLocalFilePath 的区别只在「用哪个文件名查」：那个用 href 的，这个用链接文字的。
+ *
+ * @param index 可信路径索引（buildLocalFileRescueIndex 的产物）
+ * @param filePath href 解码后的路径（打不开的那条）
+ * @param linkText 链接的显示文字
+ * @returns 真实路径；文字不像文件名 / 未命中 / 歧义 / 与原路径相同 / 索引为空时返回 null
+ */
+export function rescueLocalFilePathByLinkText(
+  index: Map<string, string>,
+  filePath: string,
+  linkText: string,
+): string | null {
+  const trimmedPath = typeof filePath === 'string' ? filePath.trim() : '';
+  if (!trimmedPath || index.size === 0) return null;
+
+  const cleanedText = typeof linkText === 'string'
+    ? linkText.trim().replace(/\s+/g, ' ').replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, '').trim()
+    : '';
+  if (!cleanedText) return null;
+  // 与 buildCandidateFromLinkText 同一组排除：文字本身是路径 / 不是文件名 / 是编码残留。
+  if (cleanedText.includes('/') || cleanedText.includes('\\')) return null;
+  if (!hasFileExtension(cleanedText)) return null;
+  if (/%[0-9A-Fa-f]{2}/.test(cleanedText)) return null;
+
+  const candidate = index.get(getArtifactBasenameKey(cleanedText));
+  if (!candidate) return null;
+  if (normalizeFilePathForDedup(candidate) === normalizeFilePathForDedup(trimmedPath)) return null;
+  return candidate;
+}
+
+/**
  * 「链接文字是对的、href 是错的」时的候选路径：用 href 的目录 + 链接文字重新拼一次。
  *
  * 2026-11-30 会话 bbe2c7d4（Mac wutata，诊断现场）：模型手写
@@ -139,6 +185,69 @@ export function createLocalFileRescueResolver(
 }
 
 /**
+ * 链接文字兜底（rescueLocalFilePathByLinkText）的组件树形状。索引为空时返回 null，
+ * 调用方据此跳过。
+ */
+export type LocalFileRescueByLinkTextResolver = (
+  filePath: string,
+  linkText: string,
+) => string | null;
+
+export function createLocalFileRescueByLinkTextResolver(
+  paths: Iterable<string | undefined | null>,
+): LocalFileRescueByLinkTextResolver | null {
+  const index = buildLocalFileRescueIndex(paths);
+  if (index.size === 0) return null;
+  return (filePath: string, linkText: string) => rescueLocalFilePathByLinkText(index, filePath, linkText);
+}
+
+/**
+ * 首选路径打不开之后要依次尝试的候选路径（已去重、保持先后顺序）。
+ *
+ * 点击与「在文件夹中显示」共用这一份顺序，改顺序只改这里。顺序的含义：
+ * 1. `fallbackPath` —— 同一条消息里上文给出的目录（调用方算好传入，可能为 null）；
+ * 2. `rescueByHref(fallbackPath ?? filePath)` —— 按 **href 的文件名** 查可信索引
+ *    （「龙虾/螃蟹」：目录写坏、文件名没坏）。有 fallbackPath 时查它的文件名，
+ *    与点击流程改动前的行为一致；
+ * 3. `buildCandidateFromLinkText(filePath)` —— href 的目录 + 链接文字（漏字那类：
+ *    目录没坏、文件名坏了一两个字符，且文件不在索引里时靠这条）；
+ * 4. `rescueByLinkText(filePath, linkText)` —— 按 **链接文字的文件名** 查可信索引
+ *    （2026-12-07 会话 2a237ed5：目录和文件名都写坏）。
+ *
+ * 候选 4 排在最后：它完全不依赖 href，离用户点的那条链接最远。只在前面更贴近原链接的
+ * 候选都打不开时才用。与首选路径或前面的候选相同（归一化后）的条目会被去掉，
+ * 调用方拿到的列表可以直接逐个尝试。
+ *
+ * 不做存在性判断 —— 由调用方 openPath/showItemInFolder 的结果说话。
+ */
+export function buildFallbackCandidatesForLocalLink(
+  filePath: string,
+  linkText: string,
+  options: {
+    fallbackPath?: string | null;
+    rescueByHref?: ((targetPath: string) => string | null) | null;
+    rescueByLinkText?: LocalFileRescueByLinkTextResolver | null;
+  },
+): string[] {
+  const { fallbackPath = null, rescueByHref = null, rescueByLinkText = null } = options;
+  const dedupKey = normalizeFilePathForDedup(filePath);
+  const candidates: string[] = [];
+  const push = (candidate: string | null | undefined): void => {
+    if (!candidate) return;
+    const key = normalizeFilePathForDedup(candidate);
+    if (key === dedupKey) return;
+    if (candidates.some(existing => normalizeFilePathForDedup(existing) === key)) return;
+    candidates.push(candidate);
+  };
+
+  if (fallbackPath) push(fallbackPath);
+  push(rescueByHref ? rescueByHref(fallbackPath ?? filePath) : null);
+  push(buildCandidateFromLinkText(filePath, linkText));
+  push(rescueByLinkText ? rescueByLinkText(filePath, linkText) : null);
+  return candidates;
+}
+
+/**
  * 从一批**已知落盘**的产物里收集可用于兜底的路径。
  *
  * 只收「工具写盘回执 + 会话产物卡片」这两个来源，也就是模型自己没参与拼写的那两路：
@@ -184,6 +293,9 @@ export function collectRescueSourcePaths(
 const WRITTEN_RECEIPT_RES = [
   /Successfully wrote \d+ bytes to (.+?)\s*$/gm,
   /^written:\s*(.+?)\s+\d+ bytes\s*$/gm,
+  // edge-tts 技能脚本（tts-converter.js）的落盘回执（2026-12-07 会话 2a237ed5）：
+  // `✓ Audio saved to: <path>`。字节数在下一行（`✓ File size: N bytes`），不与本行相邻。
+  /^✓ Audio saved to:\s*(.+?)\s*$/gm,
 ];
 
 export function parseWrittenPathReceipts(toolResultText: string): string[] {

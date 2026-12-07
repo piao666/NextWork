@@ -2,12 +2,15 @@ import { describe, expect, test } from 'vitest';
 
 import {
   buildCandidateFromLinkText,
+  buildFallbackCandidatesForLocalLink,
   buildLocalFileRescueIndex,
   collectRescueSourcePaths,
+  createLocalFileRescueByLinkTextResolver,
   createLocalFileRescueResolver,
   getArtifactBasenameKey,
   parseWrittenPathReceipts,
   rescueLocalFilePath,
+  rescueLocalFilePathByLinkText,
 } from './artifactPathRescue';
 
 /**
@@ -73,6 +76,181 @@ describe('buildLocalFileRescueIndex / rescueLocalFilePath', () => {
     const resolve = createLocalFileRescueResolver([REAL_FILE]);
     expect(resolve(WRONG_FILE)).toBe(REAL_FILE);
     expect(resolve(REAL_FILE)).toBeNull();
+  });
+});
+
+/**
+ * 现场（2026-12-07 会话 2a237ed5，Win 测试机，1.2.2）：edge-tts 技能脚本生成了
+ * `E:\TWT\zhuomianxiazai\待删\跑步歌单.mp3`，模型手写链接
+ * `[跑步歌单.mp3](E:/TWT/zhuomianxiazai/%E4%BC%8D%E4%B8%89/%E7%AD%89%E8%B7%B9%E5%B9%B4%E7%AD%89)`，
+ * href 解出来是 `…/伍三/等跹年等` —— 目录和文件名的编码全错了（连扩展名都丢了）。
+ * 用户点了 5 次全是「文件不存在」。这组用例钉住「按链接文字的文件名去可信索引里找」。
+ */
+const TTS_DIR = 'E:/TWT/zhuomianxiazai/待删';
+const TTS_REAL_FILE = `${TTS_DIR}/跑步歌单.mp3`;
+const TTS_LINK_TEXT = '跑步歌单.mp3';
+const TTS_WRONG_HREF = decodeURIComponent(
+  'E:/TWT/zhuomianxiazai/%E4%BC%8D%E4%B8%89/%E7%AD%89%E8%B7%B9%E5%B9%B4%E7%AD%89',
+);
+const TTS_RECEIPT = [
+  'Converting text to speech...',
+  '  Text: 跑步歌单推荐。第一段，热身起跑：Shape of You…',
+  '  Voice: zh-CN-XiaoxiaoNeural',
+  '  Rate: -5%',
+  '',
+  `✓ Audio saved to: ${TTS_REAL_FILE}`,
+  '✓ File size: 205920 bytes',
+].join('\n');
+
+describe('rescueLocalFilePathByLinkText', () => {
+  test('1207 现场：目录和文件名的编码都写坏时，按链接文字拉回真实文件', () => {
+    // 前提：旧的按 href 文件名查的那条路对这个形态确实无能为力（钉住现场判据）。
+    expect(TTS_WRONG_HREF).toBe('E:/TWT/zhuomianxiazai/伍三/等跹年等');
+    const index = buildLocalFileRescueIndex([TTS_REAL_FILE]);
+    expect(rescueLocalFilePath(index, TTS_WRONG_HREF)).toBeNull();
+
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, TTS_LINK_TEXT)).toBe(TTS_REAL_FILE);
+  });
+
+  test('回执里的真实路径能进索引：edge-tts 的「✓ Audio saved to:」', () => {
+    expect(parseWrittenPathReceipts(TTS_RECEIPT)).toEqual([TTS_REAL_FILE]);
+  });
+
+  test('Windows 反斜杠路径同样能查到（工具回执在 Windows 上就是这种写法）', () => {
+    const index = buildLocalFileRescueIndex(['E:\\TWT\\zhuomianxiazai\\待删\\跑步歌单.mp3']);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, TTS_LINK_TEXT))
+      .toBe('E:\\TWT\\zhuomianxiazai\\待删\\跑步歌单.mp3');
+  });
+
+  test('链接文字带引号/反引号/空白杂质时照样命中', () => {
+    const index = buildLocalFileRescueIndex([TTS_REAL_FILE]);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '  `跑步歌单.mp3` ')).toBe(TTS_REAL_FILE);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '“跑步歌单.mp3”')).toBe(TTS_REAL_FILE);
+  });
+
+  test('链接文字对不上索引里的文件名时返回 null —— 不猜', () => {
+    const index = buildLocalFileRescueIndex([TTS_REAL_FILE]);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '跑步歌单.wav')).toBeNull();
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '点击这里')).toBeNull();
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '')).toBeNull();
+  });
+
+  test('链接文字本身是路径或编码残留时不查 —— 那不是文件名', () => {
+    const index = buildLocalFileRescueIndex([TTS_REAL_FILE]);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, TTS_REAL_FILE)).toBeNull();
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '%E8%B7%91%E6%AD%A5%E6%AD%8C%E5%8D%95.mp3')).toBeNull();
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, '跑步歌单')).toBeNull();
+  });
+
+  test('同名文件出现在两个不同目录时整条作废 —— 不把用户带到另一份文件', () => {
+    const index = buildLocalFileRescueIndex([
+      'E:/TWT/zhuomianxiazai/待删/跑步歌单.mp3',
+      'E:/TWT/zhuomianxiazai/存档/跑步歌单.mp3',
+    ]);
+    expect(rescueLocalFilePathByLinkText(index, TTS_WRONG_HREF, TTS_LINK_TEXT)).toBeNull();
+  });
+
+  test('空索引、空路径都安全返回 null', () => {
+    expect(rescueLocalFilePathByLinkText(new Map(), TTS_WRONG_HREF, TTS_LINK_TEXT)).toBeNull();
+    expect(rescueLocalFilePathByLinkText(buildLocalFileRescueIndex([TTS_REAL_FILE]), '  ', TTS_LINK_TEXT)).toBeNull();
+  });
+
+  test('路径本来就对时不做无谓改写', () => {
+    const index = buildLocalFileRescueIndex([TTS_REAL_FILE]);
+    expect(rescueLocalFilePathByLinkText(index, TTS_REAL_FILE, TTS_LINK_TEXT)).toBeNull();
+  });
+
+  test('createLocalFileRescueByLinkTextResolver：索引为空返回 null，非空可解析', () => {
+    expect(createLocalFileRescueByLinkTextResolver([])).toBeNull();
+    // 全是歧义项的索引等价于空索引。
+    expect(createLocalFileRescueByLinkTextResolver(['/a/x.mp3', '/b/x.mp3'])).toBeNull();
+    const resolve = createLocalFileRescueByLinkTextResolver([TTS_REAL_FILE]);
+    expect(resolve?.(TTS_WRONG_HREF, TTS_LINK_TEXT)).toBe(TTS_REAL_FILE);
+  });
+});
+
+/**
+ * 点击 / 「在文件夹中显示」共用的候选顺序。三个现场各钉一条，再加顺序与去重的边界。
+ */
+describe('buildFallbackCandidatesForLocalLink', () => {
+  const buildResolvers = (paths: string[]) => ({
+    rescueByHref: createLocalFileRescueResolver(paths),
+    rescueByLinkText: createLocalFileRescueByLinkTextResolver(paths),
+  });
+
+  test('1207 现场：目录和文件名都写坏 → 最后一条候选是回执里的真实文件', () => {
+    const { rescueByHref, rescueByLinkText } = buildResolvers([TTS_REAL_FILE]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      TTS_WRONG_HREF,
+      TTS_LINK_TEXT,
+      { rescueByHref, rescueByLinkText },
+    );
+    // 前三条都还在错目录里（或查不到），只有最后一条指向真实文件。
+    expect(candidates).toEqual([
+      'E:/TWT/zhuomianxiazai/伍三/跑步歌单.mp3',
+      TTS_REAL_FILE,
+    ]);
+  });
+
+  test('1104 现场（龙虾/螃蟹）：目录写坏、文件名没坏 → 按 href 文件名查索引即命中', () => {
+    const { rescueByHref, rescueByLinkText } = buildResolvers([REAL_FILE]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      WRONG_FILE,
+      'NextWork案例贡献任务榜_2026-11-04.html',
+      { rescueByHref, rescueByLinkText },
+    );
+    // 链接文字与 href 的文件名相同，重拼出来的还是那条错路径 —— 按设计不出候选。
+    // 两条索引路都指向同一份真实文件，去重后只留一条。
+    expect(candidates).toEqual([REAL_FILE]);
+  });
+
+  test('1130 现场（href 漏字、文件不在索引里）：靠链接文字重拼', () => {
+    const wrong = '/Users/wutata/NextWork/V2/东南亚家居日用电商市进入方案.docx';
+    const real = '/Users/wutata/NextWork/V2/东南亚家居日用电商市场进入方案.docx';
+    const { rescueByHref, rescueByLinkText } = buildResolvers([]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      wrong,
+      '东南亚家居日用电商市场进入方案.docx',
+      { rescueByHref, rescueByLinkText },
+    );
+    expect(candidates).toEqual([real]);
+  });
+
+  test('同一条消息的上文目录排在第一位', () => {
+    const { rescueByHref, rescueByLinkText } = buildResolvers([TTS_REAL_FILE]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      TTS_WRONG_HREF,
+      TTS_LINK_TEXT,
+      { fallbackPath: 'E:/别处/跑步歌单.mp3', rescueByHref, rescueByLinkText },
+    );
+    expect(candidates[0]).toBe('E:/别处/跑步歌单.mp3');
+    expect(candidates).toContain(TTS_REAL_FILE);
+  });
+
+  test('未挂 Provider（两条索引路都没有）时只剩链接文字重拼一路，且照旧返回', () => {
+    const candidates = buildFallbackCandidatesForLocalLink(TTS_WRONG_HREF, TTS_LINK_TEXT, {});
+    expect(candidates).toEqual(['E:/TWT/zhuomianxiazai/伍三/跑步歌单.mp3']);
+  });
+
+  test('候选与首选路径相同、或彼此相同时只保留一条', () => {
+    // 索引里的真实文件恰好就是首选路径 → 两路索引都应因「与原路径相同」被排除。
+    const { rescueByHref, rescueByLinkText } = buildResolvers([TTS_REAL_FILE]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      TTS_REAL_FILE,
+      TTS_LINK_TEXT,
+      { rescueByHref, rescueByLinkText },
+    );
+    expect(candidates).toEqual([]);
+  });
+
+  test('链接文字不像文件名时，依赖链接文字的两路都不出候选', () => {
+    const { rescueByHref, rescueByLinkText } = buildResolvers([TTS_REAL_FILE]);
+    const candidates = buildFallbackCandidatesForLocalLink(
+      TTS_WRONG_HREF,
+      '点击这里',
+      { rescueByHref, rescueByLinkText },
+    );
+    expect(candidates).toEqual([]);
   });
 });
 
