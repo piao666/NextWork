@@ -4,10 +4,13 @@ import {
   buildCandidateFromLinkText,
   buildFallbackCandidatesForLocalLink,
   buildLocalFileRescueIndex,
+  collectListingPathReceipts,
   collectRescueSourcePaths,
   createLocalFileRescueByLinkTextResolver,
   createLocalFileRescueResolver,
+  extractLeadingCdDirectory,
   getArtifactBasenameKey,
+  parseListingPathReceipts,
   parseWrittenPathReceipts,
   rescueLocalFilePath,
   rescueLocalFilePathByLinkText,
@@ -294,6 +297,166 @@ describe('collectRescueSourcePaths', () => {
       [REAL_FILE, '/x/other.pdf'],
     );
     expect(paths).toEqual([REAL_FILE, '/x/other.pdf']);
+  });
+});
+
+/**
+ * 现场（2026-12-07 会话 b629f77c，线上 1.2.0，Mac）：文件由 exec 跑脚本生成，回执只有
+ * `ls -lh *.docx` 列出的**相对文件名**；模型随后手写的链接把文件名编成了另一串汉字
+ * （「体验卡活动」→「術侯牌活枖」）。固定形状的落盘回执一条都对不上，整个会话的
+ * docx 一份都没进索引。这组用例钉住「ls -l 行 + 配对命令开头的 cd 目录」。
+ */
+const B629_DIR = '/Users/qibingyu/Desktop/Next Work/20261206_KoniKoni渠道合作方案';
+const B629_NAME = 'KoniKoni_1元体验卡活动方案_V1.docx';
+const B629_REAL = `${B629_DIR}/${B629_NAME}`;
+const B629_COMMAND = [
+  `cd "${B629_DIR}" && node gen_activity.js && rm gen_activity.js && python3 -c "\nimport zipfile\nprint('XML OK')\n" && ls -lh *.docx`,
+].join('\n');
+const B629_RECEIPT = [
+  'DONE',
+  'XML OK',
+  '-rw-r--r--@ 1 qibingyu  staff    14K Dec  7 14:49 KoniKoni_1元体验卡活动方案_V1.docx',
+  '-rw-r--r--@ 1 qibingyu  staff    21K Dec  7 12:11 KoniKoni渠道合作方案_冲刺版_V1.docx',
+].join('\n');
+const B629_WRONG_HREF = `${B629_DIR}/KoniKoni_1元術侯牌活枖方案_V1.docx`;
+
+describe('extractLeadingCdDirectory', () => {
+  test('认得命令开头的 cd "<绝对目录>" &&（双引号 / 单引号 / 不加引号）', () => {
+    expect(extractLeadingCdDirectory(`cd "${B629_DIR}" && ls`)).toBe(B629_DIR);
+    expect(extractLeadingCdDirectory(`cd '${B629_DIR}' && ls`)).toBe(B629_DIR);
+    expect(extractLeadingCdDirectory('cd /Volumes/WORK/a && ls')).toBe('/Volumes/WORK/a');
+    // 命令前有缩进、目录带尾斜杠
+    expect(extractLeadingCdDirectory(`  cd "${B629_DIR}/" && ls`)).toBe(B629_DIR);
+  });
+
+  test('Windows 绝对目录同样能取到', () => {
+    expect(extractLeadingCdDirectory('cd "E:\\TWT\\zhuomianxiazai\\待删" && dir')).toBe('E:\\TWT\\zhuomianxiazai\\待删');
+  });
+
+  test('相对目录 / 家目录 / 上级目录不认 —— 拼不出确定的绝对路径', () => {
+    expect(extractLeadingCdDirectory('cd ~/Desktop && ls')).toBeNull();
+    expect(extractLeadingCdDirectory('cd .. && ls')).toBeNull();
+    expect(extractLeadingCdDirectory('cd sub && ls')).toBeNull();
+  });
+
+  test('cd 不在命令开头、或后面不是 && 时不认', () => {
+    expect(extractLeadingCdDirectory(`ls && cd "${B629_DIR}" && ls`)).toBeNull();
+    expect(extractLeadingCdDirectory(`cd "${B629_DIR}"; ls`)).toBeNull();
+  });
+
+  test('中途再换目录时不认 —— 回执里的行在哪个目录下输出说不清', () => {
+    expect(extractLeadingCdDirectory(`cd "${B629_DIR}" && cd /tmp && ls -l`)).toBeNull();
+    expect(extractLeadingCdDirectory(`cd "${B629_DIR}" && pushd /tmp && ls -l`)).toBeNull();
+  });
+
+  test('非字符串返回 null', () => {
+    expect(extractLeadingCdDirectory(undefined)).toBeNull();
+    expect(extractLeadingCdDirectory(null)).toBeNull();
+  });
+});
+
+describe('parseListingPathReceipts', () => {
+  test('1207 现场（会话 b629f77c）：ls -lh 的相对文件名 + 配对命令的 cd 目录 → 绝对路径', () => {
+    // 前提：固定形状的落盘回执对这条回执确实无能为力（钉住现场判据）。
+    expect(parseWrittenPathReceipts(B629_RECEIPT)).toEqual([]);
+    expect(parseListingPathReceipts(B629_RECEIPT, B629_COMMAND)).toEqual([
+      B629_REAL,
+      `${B629_DIR}/KoniKoni渠道合作方案_冲刺版_V1.docx`,
+    ]);
+  });
+
+  test('ls -lT（时间列带秒和年份）与 ls -l（只到分钟）都认', () => {
+    const longTime = `-rw-r--r--@ 1 qibingyu  staff  21672 Dec  7 11:32:57 2026 报告.docx`;
+    const shortTime = `-rw-r--r--   1 qibingyu  staff   21672 Dec  7 11:32 报告.docx`;
+    expect(parseListingPathReceipts(longTime, B629_COMMAND)).toEqual([`${B629_DIR}/报告.docx`]);
+    expect(parseListingPathReceipts(shortTime, B629_COMMAND)).toEqual([`${B629_DIR}/报告.docx`]);
+  });
+
+  test('只认长格式行：ls -1 的纯文件名、正文句子、Markdown 表格里的路径都不收', () => {
+    const text = [
+      'v2_024.jpg',
+      'KoniKoni渠道合作方案_厂商渠道版_V1.docx OK',
+      '| `daily-report` | 生成日报 | `/Users/x/SKILLs/daily-report/SKILL.md` |',
+      '已保存 report.docx，请查收。',
+    ].join('\n');
+    expect(parseListingPathReceipts(text, B629_COMMAND)).toEqual([]);
+  });
+
+  test('带路径分隔符的名字、目录、符号链接都不收 —— 只给光秃秃的文件名补目录', () => {
+    const text = [
+      'drwxr-xr-x@ 3 qibingyu  staff   96 Dec  7 14:49 子目录',
+      '-rw-r--r--@ 1 qibingyu  staff 1024 Dec  7 14:49 子目录/报告.docx',
+      'lrwxr-xr-x@ 1 qibingyu  staff   12 Dec  7 14:49 链接.docx -> 真身.docx',
+      '-rw-r--r--@ 1 qibingyu  staff 1024 Dec  7 14:49 .DS_Store',
+    ].join('\n');
+    expect(parseListingPathReceipts(text, B629_COMMAND)).toEqual([]);
+  });
+
+  test('没有配对命令、或命令不是 cd "<绝对目录>" && 开头时，回执里有长格式行也不收', () => {
+    expect(parseListingPathReceipts(B629_RECEIPT, undefined)).toEqual([]);
+    expect(parseListingPathReceipts(B629_RECEIPT, 'ls -lh *.docx')).toEqual([]);
+    expect(parseListingPathReceipts(B629_RECEIPT, `cd "${B629_DIR}" && cd /tmp && ls -l`)).toEqual([]);
+  });
+
+  test('空回执返回空数组', () => {
+    expect(parseListingPathReceipts('', B629_COMMAND)).toEqual([]);
+    expect(parseListingPathReceipts(undefined, B629_COMMAND)).toEqual([]);
+  });
+});
+
+describe('collectListingPathReceipts', () => {
+  const md = (toolUseId: string, extra: Record<string, unknown>) => JSON.stringify({ toolUseId, ...extra });
+
+  test('按 toolUseId 配对 tool_use 与 tool_result，补出绝对路径', () => {
+    const messages = [
+      { type: 'tool_use', content: 'Using tool: exec', metadata: md('call_1', { toolName: 'exec', toolInput: { command: B629_COMMAND } }) },
+      { type: 'tool_result', content: B629_RECEIPT, metadata: md('call_1', { toolName: 'exec' }) },
+    ];
+    expect(collectListingPathReceipts(messages)).toEqual([
+      B629_REAL,
+      `${B629_DIR}/KoniKoni渠道合作方案_冲刺版_V1.docx`,
+    ]);
+  });
+
+  test('tool_result 找不到配对的 tool_use 时跳过', () => {
+    const messages = [
+      { type: 'tool_result', content: B629_RECEIPT, metadata: md('call_missing', {}) },
+    ];
+    expect(collectListingPathReceipts(messages)).toEqual([]);
+  });
+
+  test('已解析成对象的 metadata（子代理 / 定时任务轮次的形状）同样能配对', () => {
+    const messages = [
+      { type: 'tool_use', content: '', metadata: { toolUseId: 'call_1', toolInput: { command: B629_COMMAND } } },
+      { type: 'tool_result', content: B629_RECEIPT, metadata: { toolUseId: 'call_1' } },
+    ];
+    expect(collectListingPathReceipts(messages)).toEqual([
+      B629_REAL,
+      `${B629_DIR}/KoniKoni渠道合作方案_冲刺版_V1.docx`,
+    ]);
+  });
+});
+
+describe('1207 现场（会话 b629f77c）：exec 产物进索引后的候选', () => {
+  test('目录也编错时，按链接文字在索引里找到真实文件（改动前索引里没有这份 docx）', () => {
+    const paths = collectListingPathReceipts([
+      { type: 'tool_use', metadata: { toolUseId: 'call_1', toolInput: { command: B629_COMMAND } } },
+      { type: 'tool_result', content: B629_RECEIPT, metadata: { toolUseId: 'call_1' } },
+    ]);
+    const { rescueByHref, rescueByLinkText } = {
+      rescueByHref: createLocalFileRescueResolver(paths),
+      rescueByLinkText: createLocalFileRescueByLinkTextResolver(paths),
+    };
+    const bothWrong = `/Users/qibingyu/Desktop/Next Work/20261206_KoniKoni渠道合作方按/KoniKoni_1元術侯牌活枖方案_V1.docx`;
+    const candidates = buildFallbackCandidatesForLocalLink(bothWrong, B629_NAME, { rescueByHref, rescueByLinkText });
+    expect(candidates[candidates.length - 1]).toBe(B629_REAL);
+  });
+
+  test('线上用户实际点的那一下（目录对、文件名编错）：靠 href 目录 + 链接文字重拼即命中', () => {
+    // 这一路不依赖索引，所以线上 1.2.0 缺的是它本身（11-30 的 a73c29bc4），不是索引。
+    expect(parseListingPathReceipts(B629_RECEIPT, B629_COMMAND)).toContain(B629_REAL);
+    const candidates = buildFallbackCandidatesForLocalLink(B629_WRONG_HREF, B629_NAME, {});
+    expect(candidates).toEqual([B629_REAL]);
   });
 });
 

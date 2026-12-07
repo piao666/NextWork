@@ -280,6 +280,126 @@ export function collectRescueSourcePaths(
 }
 
 /**
+ * `exec` 命令开头的 `cd "<目录>" && …`：那一次命令是在哪个目录里跑的。
+ *
+ * 2026-12-07 会话 b629f77c（线上 1.2.0，Mac）：模型 `cd "<目录>" && node gen.js && … && ls -lh *.docx`，
+ * 回执是 `ls -l` 的长格式行，文件名是**相对**的。目录只在这条命令里 —— 回执元信息的
+ * cwd 是引擎工作区，不是 `cd` 进去的那个 —— 所以要按 toolUseId 找到配对的命令再从这里取。
+ *
+ * 只认命令**开头**那一个 `cd`，且后面不能再换目录（第二个 `cd` / `pushd` / `popd`）：
+ * 否则回执里某一行到底在哪个目录下输出说不清。`cd ~`、`cd ..` 这类相对目标也不认。
+ *
+ * @returns 去掉尾斜杠的绝对目录；形状不符时返回 null
+ */
+export function extractLeadingCdDirectory(command: string | undefined | null): string | null {
+  if (typeof command !== 'string') return null;
+  const match = /^[ \t]*cd[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^ \t'";&|]+))[ \t]*&&/.exec(command);
+  if (!match) return null;
+  const target = (match[1] ?? match[2] ?? match[3] ?? '').trim().replace(/[\\/]+$/, '');
+  if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(target)) return null;
+  if (/\b(?:cd|pushd|popd)\b/.test(command.slice(match[0].length))) return null;
+  return target;
+}
+
+/**
+ * `ls -l` 长格式行：`-rw-r--r--@ 1 qibingyu  staff  14K Dec  7 14:49 名字.docx`。
+ * macOS 的 `ls -l` / `ls -lh` / `ls -lT` 都是「权限位 + 链接数 + 属主 + 属组 + 大小 + 时间 + 名字」；
+ * 时间列的形状随参数变（`Dec  7 14:49` / `Dec  7 14:49:07 2026`）。权限位是强信号：
+ * 正文里碰巧带扩展名的句子不会长这样。
+ */
+const LS_LONG_LISTING_RE =
+  /^[ \t]*[-dlbcps][rwxsStT-]{9}[.+@]?[ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+\S+[ \t]+[A-Za-z]{3}[ \t]+\d{1,2}[ \t]+(?:\d{1,2}:\d{2}(?::\d{2})?[ \t]+\d{4}|\d{1,2}:\d{2})[ \t]+(.+)$/;
+
+/**
+ * 由**配对的** `exec` 命令与回执补出落盘路径（2026-12-07 会话 b629f77c）。
+ *
+ * 文件由 `exec` 里跑脚本生成时，回执常常只是 `ls -l` 列出来的**相对文件名** ——
+ * parseWrittenPathReceipts 的几条固定回执一条都对不上。那个会话 116 条回执里，
+ * 进索引的 9 条全是脚本和 .md，docx 一份都没有；等模型把链接的目录和文件名都编错时
+ * （同日会话 2a237ed5 的形态），按链接文字查索引也查不到。
+ *
+ * 这里把回执里的 `ls -l` 行与配对命令开头的 `cd` 目录拼成绝对路径。两头都成立才给：
+ * - 行是 `ls -l` 长格式（见 LS_LONG_LISTING_RE）；
+ * - 配对命令是 `cd "<绝对目录>" && …` 且中途不再换目录（见 extractLeadingCdDirectory）。
+ *
+ * 只收光秃秃的文件名：带分隔符的（`ls -l 某目录/` 列出的 `子目录/名字`）和符号链接
+ * （`a -> b`）都跳过，由上面的目录补全才不会拼错。
+ *
+ * @param toolResultText 回执正文
+ * @param pairedCommand 配对的 `exec` 命令（同 toolUseId 的 tool_use 的 command 入参）
+ */
+export function parseListingPathReceipts(
+  toolResultText: string | undefined | null,
+  pairedCommand: string | undefined | null,
+): string[] {
+  const text = typeof toolResultText === 'string' ? toolResultText : '';
+  if (!text) return [];
+  const directory = extractLeadingCdDirectory(pairedCommand);
+  if (!directory) return [];
+
+  const paths: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = LS_LONG_LISTING_RE.exec(line);
+    if (!match) continue;
+    // 目录行 / 符号链接行（`a -> b`）不是一份落盘的文件，名字也不能直接拼目录。
+    if (!/^[-]/.test(line.trim()) || line.includes(' -> ')) continue;
+    const name = match[1].trim();
+    if (!name || name === '.' || name === '..') continue;
+    if (name.includes('/') || name.includes('\\')) continue;
+    if (!hasFileExtension(name)) continue;
+    paths.push(`${directory}/${name}`);
+  }
+  return paths;
+}
+
+/**
+ * 消息的 metadata：主会话里存的是 JSON 字符串，子代理 / 定时任务轮次里可能已是对象。
+ * 两种形状都要认，否则按 toolUseId 配对会整批落空。
+ */
+const readMetadata = (raw: unknown): Record<string, unknown> | null => {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+};
+
+const readToolUseId = (metadata: unknown): string => {
+  const toolUseId = readMetadata(metadata)?.toolUseId;
+  return typeof toolUseId === 'string' ? toolUseId : '';
+};
+
+const readCommandInput = (toolInput: unknown): string | undefined => {
+  const command = readMetadata(toolInput)?.command;
+  return typeof command === 'string' ? command : undefined;
+};
+
+/**
+ * 由一批消息补出「exec 跑脚本落盘」的路径：逐条 tool_result 按 toolUseId 找配对命令，
+ * 再交给 parseListingPathReceipts。三处调用点（主会话 / 子代理 / 定时任务轮次）共用。
+ */
+export function collectListingPathReceipts(
+  messages: Iterable<{ type?: string; content?: string; metadata?: unknown } | undefined | null>,
+): string[] {
+  const commands = new Map<string, string | undefined>();
+  for (const message of messages) {
+    if (!message || message.type !== 'tool_use') continue;
+    const metadata = readMetadata(message.metadata);
+    commands.set(readToolUseId(metadata), readCommandInput(metadata?.toolInput));
+  }
+  const paths: string[] = [];
+  for (const message of messages) {
+    if (!message || message.type !== 'tool_result' || !message.content) continue;
+    paths.push(...parseListingPathReceipts(message.content, commands.get(readToolUseId(message.metadata))));
+  }
+  return paths;
+}
+
+/**
  * 从工具结果正文里抠出「已写盘」的路径（引擎回执原话）。
  *
  * 现场两条回执形态（2026-11-04 诊断包实测）：

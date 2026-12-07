@@ -13,6 +13,7 @@ import {
 } from '../../providers/LocalFileRescueProvider';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
 import {
+  collectListingPathReceipts,
   collectRescueSourcePaths,
   parseWrittenPathReceipts,
 } from '../../services/artifactPathRescue';
@@ -544,6 +545,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
       if (message.type !== 'tool_result' || !message.content) continue;
       receiptPaths.push(...parseWrittenPathReceipts(message.content));
     }
+    receiptPaths.push(...collectListingPathReceipts(cleanedMessages));
     return collectRescueSourcePaths(runArtifacts, receiptPaths);
   }, [cleanedMessages, runArtifacts]);
   const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);

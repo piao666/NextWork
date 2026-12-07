@@ -8,6 +8,7 @@ import {
   useLocalFileRescueResolver,
 } from '../../providers/LocalFileRescueProvider';
 import {
+  collectListingPathReceipts,
   collectRescueSourcePaths,
   parseWrittenPathReceipts,
 } from '../../services/artifactPathRescue';
@@ -127,6 +128,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
       if (message.type !== 'tool_result' || !message.content) continue;
       receiptPaths.push(...parseWrittenPathReceipts(message.content));
     }
+    receiptPaths.push(...collectListingPathReceipts(messages));
     return collectRescueSourcePaths([], receiptPaths);
   }, [messages]);
   const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);

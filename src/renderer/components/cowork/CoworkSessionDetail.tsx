@@ -65,6 +65,7 @@ import {
   parseMediaTokensFromText,
 } from '../../services/artifactParser';
 import {
+  collectListingPathReceipts,
   collectRescueSourcePaths,
   parseWrittenPathReceipts,
 } from '../../services/artifactPathRescue';
@@ -4847,13 +4848,17 @@ if (isAgentBrowserPreviewTabOpen) {
    * 1) 工具写盘回执（`Successfully wrote … to <path>` / `written: <path> … bytes`）；
    * 2) 渲染端从工具入参解析出的产物路径（sessionArtifacts）。
    * 正文里的 markdown 链接**不进**索引 —— 它正是被弄坏的那一路。
+   * 3) exec 里跑脚本后的 `ls -l` 行 + 配对命令开头的 `cd` 目录（2026-12-07 会话 b629f77c：
+   *    回执只有相对文件名，上面两路一条都收不到）。
    */
   const localFileRescuePaths = useMemo(() => {
+    const messages = currentSession?.messages ?? [];
     const receiptPaths: string[] = [];
-    for (const message of currentSession?.messages ?? []) {
+    for (const message of messages) {
       if (message.type !== 'tool_result' || !message.content) continue;
       receiptPaths.push(...parseWrittenPathReceipts(message.content));
     }
+    receiptPaths.push(...collectListingPathReceipts(messages));
     return collectRescueSourcePaths(sessionArtifacts, receiptPaths);
   }, [currentSession?.messages, sessionArtifacts]);
   const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
