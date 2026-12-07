@@ -1114,6 +1114,29 @@ describe("gateway chat metadata runtime", () => {
       expect(canonical.metadata.commands).toEqual([{ name: "command-1-1" }]);
       expect(harness.buildCommands).toHaveBeenCalledTimes(1);
     });
+
+    test("keeps an empty command list, which is a result and not a failed build", async () => {
+      const harness = createChatMetadataHarness();
+      harness.buildCommands.mockResolvedValueOnce({ commands: [] });
+      await harness.runtime.refresh();
+
+      const metadata = await harness.runtime.read({ agentId: "main" });
+
+      expect(metadata.commands).toEqual([]);
+    });
+
+    test("retries a failed command build on the next read", async () => {
+      const harness = createChatMetadataHarness();
+      harness.buildCommands.mockRejectedValueOnce(new Error("skill scan failed"));
+      await harness.runtime.refresh();
+
+      const failed = await harness.runtime.read({ agentId: "main" });
+      expect(failed.commands).toBeUndefined();
+
+      const retried = await harness.runtime.read({ agentId: "main" });
+      expect(retried.commands).toEqual([{ name: "command-1-1" }]);
+      expect(harness.buildCommands).toHaveBeenCalledTimes(2);
+    });
   });
 
   test("omits failed command preparation without losing models", async () => {
