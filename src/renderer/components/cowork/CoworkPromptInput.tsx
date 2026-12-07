@@ -126,7 +126,7 @@ import {
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { isSameModelIdentity, setDefaultSelectedModel, setSelectedModel } from '../../store/slices/modelSlice';
-import { setActiveSkillIds, toggleActiveSkill } from '../../store/slices/skillSlice';
+import { normalizePersistedSkillKeys, setActiveSkillIds, toggleActiveSkill } from '../../store/slices/skillSlice';
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
@@ -177,6 +177,11 @@ import AttachmentCard from './AttachmentCard';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import { getClipboardAttachmentFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
+import { CoworkHomeContextButton, CoworkHomePromptView, CoworkHomeSubmitButton, LARGE_PROMPT_SURFACE_CLASS } from './CoworkHomePromptView';
+import {
+  isDraftSkillHydrationComplete,
+  type PendingDraftSkillHydration,
+} from './draftSkillHydration';
 import { traceDraftChange } from './draftTrace';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
@@ -496,8 +501,6 @@ const ContextLabelMaxLength = {
 
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
-const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = 'h-[42px] rounded-b-2xl pl-[13px] pr-4';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -1078,6 +1081,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const agentSwitchDirtyRef = useRef(false);
     // 标记刚切换过数字员工，用于阻止技能恢复 effect 沿用上个员工的会话草稿技能
     const agentSkillSwitchRef = useRef(false);
+    // Restoring a draft and persisting the global selection are sibling effects.
+    // Keep the target snapshot so the persistence effect cannot write the previous
+    // page/session selection into this draft before Redux publishes the restore.
+    const pendingDraftSkillHydrationRef = useRef<PendingDraftSkillHydration | null>(null);
 
     useEffect(() => {
       if (!sessionInputLocked) {
@@ -2233,37 +2240,42 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // Restore active kit/skill IDs from draft when draftKey changes
   useEffect(() => {
-    // 定时任务会话一律不带技能：既不读该会话草稿里可能残留的技能，也不套当前员工的
-    // 绑定技能（理由见 draftIsScheduledTaskSession 的注释）。
+    const restoreActiveSkillIds = (skillIds: string[]) => {
+      const normalizedSkillIds = normalizePersistedSkillKeys(skillIds);
+      pendingDraftSkillHydrationRef.current = {
+        draftKey,
+        skillIds: normalizedSkillIds,
+      };
+      dispatch(setActiveSkillIds(normalizedSkillIds));
+    };
+
+    // Scheduled-task sessions never restore draft or agent-bound skills.
     if (draftIsScheduledTaskSession) {
       agentSkillSwitchRef.current = false;
-      dispatch(setActiveSkillIds([]));
+      restoreActiveSkillIds([]);
       dispatch(setActiveKitIds(draftKitIdsForKey || []));
       return;
     }
-    // 刚切换过数字员工：忽略旧会话草稿技能，以当前员工绑定技能为准（未配置则为空）
+    // An agent switch starts from that agent's configured skills, not the previous draft.
     if (agentSkillSwitchRef.current) {
       agentSkillSwitchRef.current = false;
       const bindAgent = agents.find((a) => a.id === currentAgentId);
-      dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
+      restoreActiveSkillIds(bindAgent?.skillIds ?? []);
       dispatch(setActiveKitIds(draftKitIdsForKey || []));
       return;
     }
-    // 优先恢复该会话草稿里用户显式勾选的技能
+    // Prefer the skill selection saved for this conversation draft.
     if (draftSkillIdsForKey) {
-      dispatch(setActiveSkillIds(draftSkillIdsForKey));
+      restoreActiveSkillIds(draftSkillIdsForKey);
       return;
     }
-    // 无会话草稿时，以 Agent 绑定技能为标准源兜底，
-    // 避免切员工后被陈旧/空的草稿覆盖导致弹窗不复选。
-    // 2026-11-25 bug2：员工没绑技能时也必须 dispatch（空数组）—— 原来的
-    // `.length` 守卫会整个跳过重置，上一个上下文手选的技能就这么跨会话残留
-    // （「没带技能的员工，新对话却带上了之前选的技能」正是这个形状）。
+    // Without a saved selection, fall back to the agent configuration. Dispatching an
+    // empty array is intentional so a previous conversation's skills cannot leak here.
     const bindAgent = agents.find((a) => a.id === currentAgentId);
-    dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
+    restoreActiveSkillIds(bindAgent?.skillIds ?? []);
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
-    // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
-    // 要重跑一次，把第一帧误灌进来的员工技能清掉。
+    // draftIsScheduledTaskSession is intentionally a dependency because session metadata
+    // can arrive after draftKey and must clear an incorrect first-frame fallback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey, draftIsScheduledTaskSession]); // intentionally only trigger on session/draft switch
 
@@ -2274,7 +2286,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // Persist active skill IDs to draft store
   useEffect(() => {
-    // 定时任务会话不落技能草稿：它的技能本就该恒为空，写进去只会让下次打开时又被恢复。
+    const pendingHydration = pendingDraftSkillHydrationRef.current;
+    if (!isDraftSkillHydrationComplete({
+      draftKey,
+      activeSkillIds,
+      pendingHydration,
+    })) {
+      return;
+    }
+    if (pendingHydration?.draftKey === draftKey) {
+      pendingDraftSkillHydrationRef.current = null;
+    }
+    // Scheduled-task sessions deliberately persist an empty skill selection.
     dispatch(setDraftSkillIds({
       draftKey,
       skillIds: draftIsScheduledTaskSession ? [] : activeSkillIds,
@@ -5603,25 +5626,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const canUseSubmitButton = canSubmit
     && (!isStreaming || streamingSubmitCanRun);
   const largeSubmitButton = (
-    <button
-      type="button"
-      data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-send' : undefined}
-      onClick={() => handleSubmit('button')}
-      disabled={!canUseSubmitButton}
-      className={`flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full transition-all ${
-        canUseSubmitButton
-          ? 'bg-neutral-950 text-white shadow-subtle hover:bg-neutral-800 active:scale-95 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200'
-          : 'cursor-not-allowed bg-neutral-300 text-white dark:bg-neutral-700 dark:text-neutral-500'
-      }`}
-      aria-label={i18nService.t('sendMessage')}
-      title={sendButtonTitle}
-    >
-      <i
-        aria-hidden="true"
-        className={`iconfont icon-NC_icon_fasong inline-flex items-center justify-center ${largeSendIconSizeClass}`}
-        style={{ fontSize: useCompactSendButton ? 16 : 18, lineHeight: 1 }}
-      />
-    </button>
+    <CoworkHomeSubmitButton home={isLarge && useHomeContextLayout} onClick={() => handleSubmit('button')}
+      canUseSubmitButton={canUseSubmitButton} useCompactSendButton={useCompactSendButton} sendButtonTitle={sendButtonTitle} />
   );
 
   const largeSendButton = voiceRecordingUiState.showTaskStopButton
@@ -6389,14 +6395,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         )}
         {isLarge ? (
           useHomeContextLayout ? (
-            <div data-onboarding-target="home-prompt" className="relative">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-[58px] rounded-b-2xl bg-[#F3F4F6] dark:bg-white/[0.05]"
-              />
-              <div
-                className={largePromptSurfaceClass}
-              >
+            <CoworkHomePromptView
+              surfaceClassName={largePromptSurfaceClass}
+              editor={<>
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
                 {browserAnnotationPreview}
@@ -6418,6 +6419,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     onDismiss={() => setMentionPickerOpen(false)}
                   />
                 )}
+              </>}
+              toolbar={
                 <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} pl-3 pr-4 pb-2 pt-1`}>
                   {voiceRecordingUiState.showFooterRecordingStatus && (
                     <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
@@ -6437,38 +6440,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     {largeSendButton}
                   </div>
                 </div>
-              </div>
-              <div
-                data-skin-prompt-context-footer="true"
-                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} relative z-10 flex flex-wrap items-center gap-1 bg-[#F3F4F6] dark:bg-white/[0.05]`}
-              >
+              }
+              contextControls={<>
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
-                    <button
-                      ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
-                      type="button"
-                      onClick={() => {
-                        setShowFolderMenu(!showFolderMenu);
-                      }}
-                      aria-expanded={showFolderMenu}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
-                        showFolderRequiredWarning
-                          ? 'ring-1 ring-warning text-warning animate-shake'
-                          : `${
-                            showFolderMenu ? 'text-foreground' : ''
-                          }`
-                      }`}
-                    >
-                      <i
-                        aria-hidden="true"
-                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
-                        style={{ fontSize: 14, lineHeight: 1 }}
-                      />
-                      <span className="min-w-0 truncate">
-                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-                      </span>
-                      <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showFolderMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
-                    </button>
+                    <CoworkHomeContextButton
+                      buttonRef={folderButtonRef as React.RefObject<HTMLButtonElement>}
+                      folder
+                      onClick={() => setShowFolderMenu(!showFolderMenu)}
+                      expanded={showFolderMenu}
+                      warning={showFolderRequiredWarning}
+                      label={truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+                    />
                     <FolderSelectorPopover
                       isOpen={showFolderMenu}
                       onClose={() => setShowFolderMenu(false)}
@@ -6485,33 +6468,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   </div>
                 )}
                 <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
-                  <button
-                    ref={agentButtonRef}
-                    type="button"
-                    onClick={() => {
-                      setShowAgentMenu(!showAgentMenu);
-                    }}
-                    className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[13px] text-[#585858] transition-colors hover:text-foreground ${
-                      showAgentMenu ? 'text-foreground' : ''
-                    }`}
-                    aria-expanded={showAgentMenu}
-                    aria-label={i18nService.t('coworkSelectAgent')}
+                  <CoworkHomeContextButton
+                    buttonRef={agentButtonRef}
+                    onClick={() => setShowAgentMenu(!showAgentMenu)}
+                    expanded={showAgentMenu}
+                    label={homeContextAgentName}
                     title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
-                  >
-                    {currentAgentId === 'main' ? (
-                      <img
-                        src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
-                        alt=""
-                        aria-hidden="true"
-                        className="h-4 w-4 shrink-0 object-contain"
-                        draggable={false}
-                      />
-                    ) : (
-                      <AgentContextAvatar agent={currentAgentForDisplay} />
-                    )}
-                    <span className="min-w-0 truncate">{homeContextAgentName}</span>
-                    <i aria-hidden="true" className={`iconfont icon-icon_xiala inline-flex h-3 w-3 shrink-0 items-center justify-center transition-transform duration-200 ${showAgentMenu ? 'rotate-180' : ''} [&::before]:w-full [&::before]:shrink-0 [&::before]:text-left`} style={{ fontSize: 12, lineHeight: 1 }} />
-                  </button>
+                    icon={currentAgentId === 'main' ? undefined : <AgentContextAvatar agent={currentAgentForDisplay} />}
+                  />
                   {showAgentMenu && (
                     <div
                       ref={agentMenuRef}
@@ -6540,11 +6504,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                     </div>
                   )}
                 </div>
-                <span className="ml-auto flex h-full shrink-0 items-center text-[12px] leading-[22px] text-[#B5B5B5]">
-                  {i18nService.t('aiGeneratedDisclaimer')}
-                </span>
-              </div>
-            </div>
+              </>}
+            />
           ) : (
             <>
               {largeAttachmentPreview}
