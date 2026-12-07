@@ -206,6 +206,22 @@ describe('resolveTurnCapabilities', () => {
 });
 
 describe('buildTurnCapabilityPrompt', () => {
+  test('injects the answer-every-question rule on every turn, regardless of capabilities', () => {
+    // 2026-12-07（诊断包 9d5165d9）：多子问题只答一个。规则属于提问纪律段，不挂在任何
+    // capability 上 —— 普通问答、文件交付、出图三种轮次都必须带到。
+    const rule = '一条消息里问了多个问题时，逐条用文字回答';
+    for (const prompt of [
+      '解释一下 React 的状态更新机制',
+      '帮我做个ppt',
+      '画一个订单状态流转图',
+    ]) {
+      const built = buildTurnCapabilityPrompt({ prompt });
+      expect(built.split(rule).length, prompt).toBe(2);
+      expect(built.indexOf(rule), prompt).toBeGreaterThan(built.indexOf('## 提问与用户选择'));
+      expect(built.indexOf(rule), prompt).toBeLessThan(built.indexOf('## 对话内可视化'));
+    }
+  });
+
   test('prefers native web tools and keeps browser and skill as fallbacks', () => {
     const prompt = buildTurnCapabilityPrompt({ prompt: 'Search the web for the latest NextWork news' });
     expect(prompt).toContain('优先使用内置 `web_search`');
