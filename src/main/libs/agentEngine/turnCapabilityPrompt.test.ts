@@ -598,6 +598,21 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(built).toContain('**折成两行时一律不画回退线**');
     expect(built).not.toContain('第二行同样从 `x = 20` 往右排');
   });
+
+  // 2026-12-07 用户反馈：仍有流程图主链被画成竖排，节点一多图就拉得很长。规范本来就写
+  // 「流程图都照做」，这里把「节点多」这个最常见的借口点名封掉。
+  test('流程图节点再多也不改成竖排：一行放不下折行，两行放不下拆图', () => {
+    const built = buildTurnCapabilityPrompt({ prompt: '画一个订单从下单到售后的完整流程图' });
+    expect(built).toContain('**流程图横排版式（流程图都照做，不要自己设计布局；不再单列纵向排）**');
+    expect(built).toContain('**流程图节点再多也保持主链横排：一行放不下就按 ④ 折行，两行仍放不下就按阶段拆图；绝不改成竖向单列**');
+    // 禁令插在折行规则之后、标签规则之前，模型读 ④ 时紧接着就能看到。
+    const wrapIndex = built.indexOf('④ **一行放不下（gap < 40');
+    const banIndex = built.indexOf('绝不改成竖向单列');
+    const labelIndex = built.indexOf('⑤ **标签**');
+    expect(wrapIndex).toBeGreaterThan(-1);
+    expect(banIndex).toBeGreaterThan(wrapIndex);
+    expect(banIndex).toBeLessThan(labelIndex);
+  });
 });
 
 describe('标签位置公式与几何校验同源（2026-11-16）', () => {

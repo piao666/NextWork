@@ -757,6 +757,34 @@ describe('validateSvgGeometry 画布过宽 / 文字过小（2026-11-25 会话 cf
     expect(issues.some(issue => issue.kind === 'text-too-small')).toBe(false);
   });
 
+  // 2026-12-07：反馈文案曾建议「把并排节点改成纵向排列」，流程图被打回后主链改成竖排、
+  // 图被拉得很长。放不下的建议必须是「换行」，不能是「改成竖排」。
+  test('画布过宽的反馈建议换行，不再建议把并排节点改成纵向排列', () => {
+    const wide = issues => issues
+      .filter(issue => issue.kind === 'text-too-small' || issue.kind === 'viewbox-too-wide')
+      .map(issue => issue.description);
+    const descriptions = [
+      ...wide(validateSvgGeometry(wideOrgChart)),
+      ...wide(validateSvgGeometry(makeSvg('<rect x="20" y="20" width="200" height="44"/><text x="120" y="42" text-anchor="middle" dominant-baseline="central">节点</text>', 760, 100))),
+    ];
+    expect(descriptions.length).toBeGreaterThan(0);
+    for (const description of descriptions) {
+      expect(description).toContain('换行排');
+      expect(description).toContain('主链横排');
+      // 反向只查「建议」的措辞；「不要把…改成竖向单列」是禁令本身，必须保留。
+      expect(description).not.toContain('或改成纵向排列');
+      expect(description).not.toMatch(/减少同行节点或/);
+    }
+  });
+
+  test('文字越界的反馈同样不再建议改成纵向排列', () => {
+    const svg = makeSvg('<text x="690" y="30" style="font-size:14px">越界文字</text>', 680, 100);
+    const outside = validateSvgGeometry(svg).find(issue => issue.kind === 'text-outside-viewbox');
+    expect(outside).toBeDefined();
+    expect(outside?.description).toContain('换行排');
+    expect(outside?.description).not.toContain('或改成纵向排列');
+  });
+
   test('画布不超宽但字号本身过小（8px）→ text-too-small', () => {
     const svg = makeSvg('<text x="20" y="20" style="font-size:8px">小字</text>', 680, 100);
     expect(validateSvgGeometry(svg).find(issue => issue.kind === 'text-too-small')).toMatchObject({ severe: true });

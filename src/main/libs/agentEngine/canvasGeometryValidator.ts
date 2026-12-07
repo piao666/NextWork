@@ -1907,8 +1907,10 @@ const findCanvasScaleIssues = (
   const tooWide = viewW > MaxViewBoxWidthPx;
   const tooSmall = shownFont < MinTextFontPx;
   if (!tooWide && !tooSmall) return [];
-  const layoutHint = '放不下时缩短节点文字、减少同一行的节点数，或把并排节点改成纵向排列 / 分多行；'
-    + '重写说明书时不要写画布宽度、坐标和字号';
+  // 2026-12-07：原建议写「把并排节点改成纵向排列」，流程图被它打回后主链改成竖排，节点一多
+  // 图就拉得很长。校验器不知道图型，所以改成对图型中性的说法：放不下是换行，不是把横排改竖排。
+  const layoutHint = '放不下时缩短节点文字，或减少同一行的节点数后换行排（流程图按主链横排、放不下折行的版式）；'
+    + '不要把横向的主流程改成竖向单列，重写说明书时不要写画布宽度、坐标和字号';
   if (tooSmall) {
     return [{
       kind: 'text-too-small',
@@ -2290,7 +2292,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
         issues.push({
           kind: 'text-outside-viewbox',
           severe: true,
-          description: `文字「${text.content}」(bbox x=${text.bbox.x.toFixed(0)} y=${text.bbox.y.toFixed(0)} w=${text.bbox.w.toFixed(0)}) 超出 viewBox (0 0 ${viewW} ${viewH})，请移回画布内；放不下时缩短文字、减少同行节点或改成纵向排列，不要加宽画布（宽度上限 ${CanvasLayoutLimits.MaxViewBoxWidthPx}）`,
+          description: `文字「${text.content}」(bbox x=${text.bbox.x.toFixed(0)} y=${text.bbox.y.toFixed(0)} w=${text.bbox.w.toFixed(0)}) 超出 viewBox (0 0 ${viewW} ${viewH})，请移回画布内；放不下时缩短文字、减少同行节点后换行排（流程图按主链横排、放不下折行的版式，不要改成竖向单列），不要加宽画布（宽度上限 ${CanvasLayoutLimits.MaxViewBoxWidthPx}）`,
         });
       }
     }
