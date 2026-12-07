@@ -5,6 +5,7 @@ import path from 'path';
 
 import { BRAND_MIGRATION_MARKER, BrandMigrationScope, BrandMigrationStep } from '../../shared/branding/migration';
 import { ProductProfileNames } from '../../shared/branding/product';
+import { LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME, OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { CHROMIUM_PROFILE_ITEMS } from './brandBrowserSession';
 import { type BrandPathMapping, remapBrandPath, remapStoredBrandValue } from './brandMigrationPaths';
 import { type BrandMigrationProgressListener, BrandMigrationProgressReporter, BrandMigrationWorkTracker, copyBrandFileWithProgress } from './brandMigrationProgress';
@@ -59,22 +60,28 @@ function assertMigrationDirectory(directory: string): void {
   }
 }
 
-function generatedSkillsDirectory(profileRoot: string, managed: boolean): string | undefined {
-  return managed ? path.join(profileRoot, 'openclaw', 'state', 'plugin-skills') : undefined;
+function generatedSkillsDirectories(profileRoot: string, managed: boolean): readonly string[] {
+  // Both engine generations can coexist after an upgrade. Use the shared names
+  // rather than a prefix match, which could discard links in unrelated folders.
+  return managed
+    ? [LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME, OPENCLAW_ENGINE_HOME_DIRNAME]
+      .map(home => path.join(profileRoot, home, 'state', 'plugin-skills'))
+    : [];
 }
 
 // Only direct symlink entries in the profile's runtime publication directory are
 // regenerable. Never filter actual files/directories or similarly named workspaces.
-function copyItems(source: string, managed: boolean, generatedSkillsDir?: string): string[] {
+function copyItems(source: string, managed: boolean, generatedSkillsDirs: readonly string[] = []): string[] {
   return fs.readdirSync(source).filter(item => {
     const child = path.join(source, item);
-    if (source === generatedSkillsDir && fs.lstatSync(child).isSymbolicLink()) return false;
+    if (generatedSkillsDirs.some(directory => path.relative(directory, source) === '') && fs.lstatSync(child).isSymbolicLink()) return false;
     return !isSqliteSidecar(child, managed);
   });
 }
 
 function isSqlite(filePath: string): boolean {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+  // A database must be an ordinary file, never a link into another profile.
+  if (!fs.lstatSync(filePath, { throwIfNoEntry: false })?.isFile()) return false;
   const descriptor = fs.openSync(filePath, 'r');
   try {
     const header = Buffer.alloc(16);
@@ -128,13 +135,13 @@ function migrationItems(source: string, managed: boolean): string[] {
 
 /** Same recursion/managed-workspace rules as copyEntry. Database snapshots and
  * symlinks have no copy-byte progress and are not included in the denominator. */
-function countCopyBytes(source: string, managed: boolean, generatedSkillsDir?: string): number {
+function countCopyBytes(source: string, managed: boolean, generatedSkillsDirs: readonly string[] = []): number {
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) return 0;
   if (stat.isDirectory()) {
     const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
-    return copyItems(source, childManaged, generatedSkillsDir).reduce((sum, item) =>
-      sum + countCopyBytes(path.join(source, item), childManaged, generatedSkillsDir), 0);
+    return copyItems(source, childManaged, generatedSkillsDirs).reduce((sum, item) =>
+      sum + countCopyBytes(path.join(source, item), childManaged, generatedSkillsDirs), 0);
   }
   return managed && isSqlite(source) ? 0 : stat.size;
 }
@@ -144,12 +151,12 @@ interface MigrationProgressContext {
   work: BrandMigrationWorkTracker;
 }
 
-function countCopyTasks(source: string, managed: boolean, generatedSkillsDir?: string): number {
+function countCopyTasks(source: string, managed: boolean, generatedSkillsDirs: readonly string[] = []): number {
   const stat = fs.lstatSync(source);
   if (!stat.isDirectory() || stat.isSymbolicLink()) return 1;
   const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
-  const items = copyItems(source, childManaged, generatedSkillsDir);
-  return items.length === 0 ? 1 : items.reduce((sum, item) => sum + countCopyTasks(path.join(source, item), childManaged, generatedSkillsDir), 0);
+  const items = copyItems(source, childManaged, generatedSkillsDirs);
+  return items.length === 0 ? 1 : items.reduce((sum, item) => sum + countCopyTasks(path.join(source, item), childManaged, generatedSkillsDirs), 0);
 }
 
 function planMigrationProgress(source: string, target: string, project: BrandPathMapping | null, listener?: BrandMigrationProgressListener): MigrationProgressContext | undefined {
@@ -160,7 +167,7 @@ function planMigrationProgress(source: string, target: string, project: BrandPat
     assertMigrationDirectory(directory.source);
     assertMigrationDirectory(directory.target);
     const copies = migrationItems(directory.source, directory.managed)
-      .reduce((count, item) => count + countCopyTasks(path.join(directory.source, item), directory.managed, generatedSkillsDirectory(directory.source, directory.managed)), 0);
+      .reduce((count, item) => count + countCopyTasks(path.join(directory.source, item), directory.managed, generatedSkillsDirectories(directory.source, directory.managed)), 0);
     const merges = directory.source !== directory.target && fs.existsSync(directory.target)
       ? fs.readdirSync(directory.target).filter(item => item !== BRAND_MIGRATION_MARKER
         && !(directory.managed && TRANSIENT_ITEMS.has(item))).length : 0;
@@ -170,7 +177,7 @@ function planMigrationProgress(source: string, target: string, project: BrandPat
   return { listener, work: new BrandMigrationWorkTracker(units) };
 }
 
-function copyEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, progress?: BrandMigrationProgressReporter, generatedSkillsDir?: string): void {
+function copyEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, progress?: BrandMigrationProgressReporter, generatedSkillsDirs: readonly string[] = []): void {
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) {
     const absolute = path.resolve(path.dirname(source), fs.readlinkSync(source));
@@ -192,9 +199,9 @@ function copyEntry(source: string, target: string, mappings: BrandPathMapping[],
   if (stat.isDirectory()) {
     fs.mkdirSync(target, { recursive: true });
     const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
-    const items = copyItems(source, childManaged, generatedSkillsDir);
+    const items = copyItems(source, childManaged, generatedSkillsDirs);
     for (const item of items) {
-      copyEntry(path.join(source, item), path.join(target, item), mappings, childManaged, progress, generatedSkillsDir);
+      copyEntry(path.join(source, item), path.join(target, item), mappings, childManaged, progress, generatedSkillsDirs);
     }
     if (items.length === 0) progress?.completeTask();
     return;
@@ -225,17 +232,17 @@ function copyEntry(source: string, target: string, mappings: BrandPathMapping[],
   progress?.completeTask();
 }
 
-function mergeEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, generatedSkillsDir?: string): void {
+function mergeEntry(source: string, target: string, mappings: BrandPathMapping[], managed: boolean, generatedSkillsDirs: readonly string[] = []): void {
   if (!entryExists(target)) {
-    copyEntry(source, target, mappings, managed, undefined, generatedSkillsDir);
+    copyEntry(source, target, mappings, managed, undefined, generatedSkillsDirs);
     return;
   }
   const sourceStat = fs.lstatSync(source);
   const targetStat = fs.lstatSync(target);
   if (sourceStat.isDirectory() && targetStat.isDirectory()) {
     const childManaged = managed && !/^workspace(?:-|$)/.test(path.basename(source));
-    for (const item of copyItems(source, childManaged, generatedSkillsDir)) {
-      mergeEntry(path.join(source, item), path.join(target, item), mappings, childManaged, generatedSkillsDir);
+    for (const item of copyItems(source, childManaged, generatedSkillsDirs)) {
+      mergeEntry(path.join(source, item), path.join(target, item), mappings, childManaged, generatedSkillsDirs);
     }
     return;
   }
@@ -255,11 +262,15 @@ function readRecord(directory: string): MigrationRecord | null {
   return JSON.parse(fs.readFileSync(marker, 'utf8')) as MigrationRecord;
 }
 
-function estimateBytes(source: string): number {
+function estimateBytes(source: string, profileRoot = false): number {
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) return 0;
   if (!stat.isDirectory()) return stat.size;
-  return fs.readdirSync(source).reduce((total, item) => total + estimateBytes(path.join(source, item)), 0);
+  // Keep WAL sizes in this conservative estimate, but never scan excluded root
+  // caches/logs. Nested workspace directories with these names are user data.
+  return fs.readdirSync(source)
+    .filter(item => !(profileRoot && TRANSIENT_ITEMS.has(item)))
+    .reduce((total, item) => total + estimateBytes(path.join(source, item)), 0);
 }
 
 function recoverProfilePublication(target: string): void {
@@ -341,12 +352,14 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   ) : undefined;
   assertMigrationDirectory(source);
   assertMigrationDirectory(target);
-  const generatedSkillsDir = generatedSkillsDirectory(source, managed);
+  const generatedSkillsDirs = generatedSkillsDirectories(source, managed);
   const stage = `${target}${STAGING_SUFFIX}`;
   const parent = path.dirname(target);
   fs.mkdirSync(parent, { recursive: true });
   const disk = fs.statfsSync(parent);
-  if (disk.bavail * disk.bsize < estimateBytes(source) + 64 * 1024 * 1024) {
+  const requiredBytes = estimateBytes(source, managed)
+    + (source !== target && entryExists(target) ? estimateBytes(target, managed) : 0);
+  if (disk.bavail * disk.bsize < requiredBytes + 64 * 1024 * 1024) {
     throw new Error(`Not enough free space to migrate ${source}`);
   }
   if (entryExists(stage)) {
@@ -362,16 +375,16 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   const marker = path.join(stage, BRAND_MIGRATION_MARKER);
   fs.writeFileSync(marker, JSON.stringify(record));
   const items = migrationItems(source, managed);
-  progress?.startCopy(items.reduce((total, item) => total + countCopyBytes(path.join(source, item), managed, generatedSkillsDir), 0));
+  progress?.startCopy(items.reduce((total, item) => total + countCopyBytes(path.join(source, item), managed, generatedSkillsDirs), 0));
   for (const item of items) {
-    copyEntry(path.join(source, item), path.join(stage, item), mappings, managed, progress, generatedSkillsDir);
+    copyEntry(path.join(source, item), path.join(stage, item), mappings, managed, progress, generatedSkillsDirs);
   }
   if (source !== target && entryExists(target)) {
     progress?.setStep(BrandMigrationStep.Merging);
     for (const item of fs.readdirSync(target)) {
       if ((managed && TRANSIENT_ITEMS.has(item)) || item === BRAND_MIGRATION_MARKER) continue;
       const destination = path.join(stage, item);
-      mergeEntry(path.join(target, item), destination, mappings, managed, generatedSkillsDirectory(target, managed));
+      mergeEntry(path.join(target, item), destination, mappings, managed, generatedSkillsDirectories(target, managed));
       progress?.completeTask();
     }
   }
@@ -453,7 +466,10 @@ export function findBrandMigrationSource(input: BrandMigrationInput): string | n
   const profile = Object.values(ProductProfileNames).find(candidate => candidate.data === input.appName);
   if (!profile) return null;
   return profile.legacy.map(name => path.resolve(input.appDataRoot, name))
-    .find(directory => fs.existsSync(path.join(directory, input.dbFilename))) ?? null;
+    .find(directory => {
+      assertMigrationDirectory(directory);
+      return entryExists(path.join(directory, input.dbFilename));
+    }) ?? null;
 }
 
 export function resolveMigratedBrandPath(filePath: string, userDataPath: string): string {
@@ -471,7 +487,7 @@ export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: Br
   const target = path.resolve(input.appDataRoot, input.appName);
   assertMigrationDirectory(target);
   recoverProfilePublication(target);
-  if (fs.existsSync(path.join(target, input.dbFilename))) {
+  if (entryExists(path.join(target, input.dbFilename))) {
     if (!isSqlite(path.join(target, input.dbFilename))) throw new Error('The existing KoniKoni database is invalid; neither data directory was changed');
     return repairDefaultProjectMigration(input, target, onProgress) ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
   }
