@@ -5,6 +5,7 @@ import {
   type CanvasGeometryIssue,
   formatGeometryIssuesForBrief,
   formatGeometryIssuesForModel,
+  isSvgOnlyWidgetDocument,
   validateSvgGeometry,
 } from './canvasGeometryValidator';
 import { LOGIN_THROUGH_NODE_SVG } from './canvasLoginThroughNode.test.helpers';
@@ -310,7 +311,7 @@ describe('formatGeometryIssuesForBrief（委派模式反馈不带坐标）', () 
   const issues: CanvasGeometryIssue[] = [
     { kind: 'text-rect-overlap', severe: true, description: '文字「系统验证」(bbox x=140 y=606) 与矩形 (x=20 y=594 w=140 h=44) 相交但不是框内标签，请移开或收进框内' },
     { kind: 'text-rect-overlap', severe: true, description: '文字「不存在」(bbox x=21 y=586) 与矩形 (x=20 y=594 w=140 h=44) 相交但不是框内标签，请移开或收进框内' },
-    { kind: 'node-overlap', severe: true, description: '节点框 (x=20 y=594 w=140 h=44)与节点框 (x=60 y=576 w=160 h=80)互相重叠。请重新排布：同一行/列的节点间距 ≥ 24px，必要时加大画布或换行。' },
+    { kind: 'node-overlap', severe: true, description: '节点框 (x=20 y=594 w=140 h=44)与节点框 (x=60 y=576 w=160 h=80)互相重叠。请重新排布：同一行/列的节点之间留出间隙、互不压盖，必要时加大画布或换行。' },
   ];
 
   test('按问题类型归并、列出涉及的文字，不含任何坐标和「采用新坐标」', () => {
@@ -1321,5 +1322,26 @@ describe('登录图连线直穿错误框（2026-11-27 会话 b5b5f7d0）', () =>
     );
     const through = validateSvgGeometry(svg).find(issue => issue.kind === 'connector-through-node');
     expect(through?.briefHint).toBe('「提交」→「归档」的连线从「审核」中间穿过：请让这条线绕开「审核」，或调整节点位置');
+  });
+});
+
+describe('isSvgOnlyWidgetDocument（2026-12-03：HTML 卡片不进 SVG 几何校验）', () => {
+  // 引擎 wrap.ts 的真实形态：body 里先放桥接脚本 / 样式，再放 widget 代码。
+  const wrap = (bodyClass: string, content: string) => `<html><head><style>
+.svg-widget{display:grid;place-items:center}.svg-widget>svg{max-width:100%}
+</style></head><body${bodyClass}><script>(()=>{})();</script>${content}</body></html>`;
+
+  test('纯 SVG widget（body 带 svg-widget 类）→ 校验', () => {
+    expect(isSvgOnlyWidgetDocument(wrap(' class="svg-widget"', '<svg viewBox="0 0 680 200"></svg>'))).toBe(true);
+  });
+
+  test('HTML 卡片里内联 12px 小图标 → 不校验', () => {
+    const card = '<h2 class="sr-only">资讯</h2><ul><li><svg width="12" height="12"><path d="M0 0h12v12z"/></svg>标题</li></ul>';
+    expect(isSvgOnlyWidgetDocument(wrap('', card))).toBe(false);
+  });
+
+  test('没有 body 的片段：以块级标签开头不算纯 SVG，以 <svg> 开头才算', () => {
+    expect(isSvgOnlyWidgetDocument('<div><svg width="12"></svg>标题</div>')).toBe(false);
+    expect(isSvgOnlyWidgetDocument('<style>a{}</style><svg viewBox="0 0 680 200"></svg>')).toBe(true);
   });
 });

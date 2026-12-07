@@ -11,6 +11,7 @@
   "files": [
     "package.json",
     "resources/SYSTEM_PROMPT.md",
+    "resources/widget-guidelines/**",
     "sandbox/agent-runner/AGENT_SYSTEM_PROMPT.md",
     "public/UserAgreement.md",
     "public/PrivacyPolicy.md",

@@ -924,7 +924,7 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
       issues.push({
         kind: 'node-overlap',
         severe: true,
-        description: `${describeBox(a)}与${describeBox(b)}互相重叠。请重新排布：同一行/列的节点间距 ≥ 24px，必要时加大画布或换行。`,
+        description: `${describeBox(a)}与${describeBox(b)}互相重叠。请重新排布：同一行/列的节点之间留出间隙、互不压盖，必要时加大画布或换行。`,
       });
     }
   }
@@ -1237,6 +1237,8 @@ const findFlowConnectivityIssues = (svg: string): CanvasGeometryIssue[] => {
   const issues: CanvasGeometryIssue[] = [];
 
   // 0. 箭头短到看不见（2026-11-25 会话 7ece4db7：(260,52)→(256,52) 只有 4px，比箭头本身还短）
+  //    2026-12-04：反馈文案不再写「间距 ≥ 40px」。校验本身只看连线长度（< 6px 箭头画不出来），
+  //    与节点间距无关；规范已把最小间距放宽到 40px，文案里的数字会把它推回宽松排版。
   for (const points of connectors) {
     let length = 0;
     for (let i = 0; i + 1 < points.length; i += 1) {
@@ -1249,7 +1251,7 @@ const findFlowConnectivityIssues = (svg: string): CanvasGeometryIssue[] => {
       kind: 'connector-too-short',
       severe: true,
       description: `带箭头连线 (${formatCoord(fx)},${formatCoord(fy)})→(${formatCoord(ex)},${formatCoord(ey)}) 只有 ${length.toFixed(0)}px，`
-        + `箭头和线都看不见，两端节点挤在一起。请拉开节点（间距 ≥ 40px），让连线有足够长度。`,
+        + `比箭头本身还短，箭头和线都看不见。请把两端节点拉开，让这根连线有足够长度。`,
     });
   }
 
@@ -1913,8 +1915,8 @@ const findCanvasScaleIssues = (
       severe: true,
       description: tooWide
         ? `画布 viewBox 宽 ${viewW} 超过上限 ${MaxViewBoxWidthPx}，卡片会把整图等比缩小到约 ${Math.round(scale * 100)}%，`
-          + `${minFont}px 文字在屏幕上只剩约 ${shownFont}px，看不清。请把 viewBox 宽控制在 ${MaxViewBoxWidthPx} 以内、文字保持 12–13px；${layoutHint}`
-        : `文字字号 ${minFont}px 在屏幕上约 ${shownFont}px，低于可读下限 ${MinTextFontPx}px。请把节点文字改回 13px、标签 12px；${layoutHint}`,
+          + `${minFont}px 文字在屏幕上只剩约 ${shownFont}px，看不清。请把 viewBox 宽控制在 ${MaxViewBoxWidthPx} 以内、文字保持 12–14px；${layoutHint}`
+        : `文字字号 ${minFont}px 在屏幕上约 ${shownFont}px，低于可读下限 ${MinTextFontPx}px。请把节点文字改回 14px、标签 12px；${layoutHint}`,
     }];
   }
   return [{
@@ -1979,7 +1981,7 @@ const findTextTextOverlaps = (
         severe: true,
         description: isDataChart
           ? `${overlapPrefix}可把「${b.content}」改到 y=${Math.round(b.y - shiftUp)}（上移 ${shiftUp}px），或按「组合图标签避让」规则：只给折线系列写常驻标签（按数据点标签公式），柱顶标签省掉（仅最大值 / 末根且距同列折线点 ≥28px 时可保留），柱值交给悬浮提示。`
-          : `${overlapPrefix}两段文字属于不同节点时，说明这两个节点叠在一起或挨得太近：请把节点拉开（相邻节点间距 ≥ 40px），每段文字只留在自己的节点框里；同一节点的两行文字则上下错开（行距 ≥ 18px）。`,
+          : `${overlapPrefix}两段文字属于不同节点时，说明这两个节点叠在一起或挨得太近：请把节点拉开（节点框之间留出间隙），每段文字只留在自己的节点框里；同一节点的两行文字则上下错开。`,
       });
     }
   }
@@ -2315,7 +2317,7 @@ export const validateSvgGeometry = (svg: string): CanvasGeometryIssue[] => {
           issues.push({
             kind: 'text-tight-gap',
             severe: false,
-            description: `文字「${text.content}」(高 ${text.bbox.h.toFixed(0)}px) 挤在两个节点框之间的窄间隙（间隙 ${gapH.toFixed(0)}px，框底 y=${gapTop} 与框顶 y=${gapBottom}），视觉上与上下框贴死；请把标签移到框外一侧，或拉大节点间距（≥60px）`,
+            description: `文字「${text.content}」(高 ${text.bbox.h.toFixed(0)}px) 挤在两个节点框之间的窄间隙（间隙 ${gapH.toFixed(0)}px，框底 y=${gapTop} 与框顶 y=${gapBottom}），视觉上与上下框贴死；请把标签移到框外一侧，或适当拉大节点间距`,
           });
         }
       }
@@ -2372,6 +2374,31 @@ export const validateSvgAgainstBrief = (svg: string, context?: CanvasBriefContex
 };
 
 /**
+ * 这份文档是不是「整张图就是一个 SVG」（引擎的纯 SVG widget）。
+ *
+ * 引擎产出的文档在 `<body>` 里先放几个桥接脚本 / 样式，再放 widget 代码（见 wrap.ts）：
+ * 纯 SVG widget 的 body 带 `svg-widget` 类，其后第一个元素是 `<svg>`；HTML 卡片
+ * （mockup / interactive）没有这个类，其后第一个元素是 `<h2>` / `<div>` 之类。
+ *
+ * 2026-12-03 P0：不能只看「文档里有没有 `<svg>`」—— HTML 卡片里内联一个小图标
+ * （12px 箭头）也会被抽出来当成整张流程图校验，判出「节点没有连线」「字出画布」这类
+ * 假问题并把卡片打回重画。所以按「body 里第一个真正的元素」判。
+ */
+const BODY_OPEN_TAG_RE = /<body\b[^>]*>/i;
+const BODY_CONTENT_RE = /<body\b[^>]*>([\s\S]*)<\/body>/i;
+const LEADING_SCRIPT_OR_STYLE_RE = /^\s*(?:<(?:script|style)\b[\s\S]*?<\/(?:script|style)>\s*)+/i;
+
+export const isSvgOnlyWidgetDocument = (html: string): boolean => {
+  // 只认 `<body>` 开标签自身的 class。文档的 `<style>` 里有引擎基础样式
+  // `.svg-widget{display:grid;…}`，拿整篇文档匹配会把 HTML 卡片也判成纯 SVG。
+  const bodyOpenTag = BODY_OPEN_TAG_RE.exec(html)?.[0] ?? '';
+  if (/\bsvg-widget\b/i.test(bodyOpenTag)) return true;
+  const body = BODY_CONTENT_RE.exec(html)?.[1] ?? html;
+  const first = body.replace(LEADING_SCRIPT_OR_STYLE_RE, '').trim();
+  return /^<svg\b/i.test(first);
+};
+
+/**
  * 读盘 + 校验一份 canvas 文档（adapter 调用入口）。
  * 读不到文档（路径非法/文件缺失）返回 null —— 校验是尽力而为，不阻塞渲染。
  */
@@ -2382,6 +2409,7 @@ export const validateCanvasDocumentGeometry = async (
 ): Promise<CanvasGeometryReport | null> => {
   const html = await readCanvasDocumentHtmlFromDisk(stateDir, documentPath);
   if (!html) return null;
+  if (!isSvgOnlyWidgetDocument(html)) return null;
   const svg = extractSvg(html);
   if (!svg) return null;
   return { documentPath, issues: validateSvgAgainstBrief(svg, context) };
