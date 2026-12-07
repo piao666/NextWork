@@ -24,6 +24,7 @@ fixture 全部现造在 <repo>/.dev-tmp/qa_deck_fixtures/（untracked，不提�
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,9 @@ _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parent.parent.parent
 _FIXTURES = _REPO / ".dev-tmp" / "qa_deck_fixtures"
 _QA = _HERE / "qa_deck.py"
-_REAL_DECK = Path(r"E:\N-log\out\test_file\eval-runs\A4\nextwork-r1\消费者调研与品牌销量_11页汇报.pptx")
+# 2026-12-07：删掉硬编码的 A4 真实件绝对路径（E:\N-log\out\... 只在开发者本人机器上存在，
+# 装包里必然找不到）。真实件改为 QA_REAL_DECK 环境变量或 fixtures/real_a4.pptx 提供，
+# 都没有时 T8 走 SKIP 而不是 FAIL。
 
 sys.path.insert(0, str(_HERE))
 import qa_deck  # noqa: E402
@@ -349,24 +352,41 @@ def _issue_key(i):
 
 
 def t8_real_regression():
-    if not _REAL_DECK.is_file():
-        check("T8 真实 A4 件存在", False, str(_REAL_DECK))
+    """真实件回归：只在「有真实样本 + 有 git 历史」的开发环境跑。
+
+    2026-12-07 修正：此前这段硬编码 `E:\\N-log\\out\\test_file\\...` 绝对路径，并用
+    `git show HEAD:` 取基线，**在打包产物里必然失败**（装包既没有那个文件，也没有 .git）。
+    自测的价值是「验证脚本自身逻辑」，不该依赖开发机的临时产物路径。故改为：
+      * 真实件路径可由 QA_REAL_DECK 环境变量指定；未指定时用同目录 fixtures 里的副本；
+      * 两者都没有 → SKIP（不算失败），并打印跳过原因；
+      * 基线优先用 fixtures 里的快照 qa_deck_baseline.py；没有快照且不是 git 仓库 → SKIP。
+    这样开发机仍能跑全量回归，装包里只跑能自足的用例。
+    """
+    real = os.environ.get("QA_REAL_DECK")
+    deck = Path(real) if real else (_FIXTURES / "real_a4.pptx")
+    if not deck.is_file():
+        check("T8 真实件回归（样本不存在，跳过）", True,
+              f"SKIP：未提供真实件（{deck}）。开发机可设 QA_REAL_DECK 指到 A4 样本后跑完整回归")
         return
     # 只读副本
     copy = _FIXTURES / "real_a4_copy.pptx"
-    shutil.copyfile(_REAL_DECK, copy)
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(deck, copy)
     after = run_qa(copy)
-    # 修改前基线：git HEAD 版本的 qa_deck（由本脚本现场导出，保证幂等）
-    before_py = _FIXTURES / "qa_deck_before.py"
-    proc = subprocess.run(["git", "show", "HEAD:SKILLs/pptx/scripts/qa_deck.py"],
-                          cwd=str(_REPO), capture_output=True, timeout=60)
-    if proc.returncode != 0:
-        check("T8 导出修改前基线", False, proc.stderr.decode("utf-8", "ignore")[:200])
-        return
-    before_py.write_bytes(proc.stdout)
-    import os
+
+    # 基线来源：① fixtures 里的快照（装包/离线可用）② git HEAD（开发机）
+    before_py = _FIXTURES / "qa_deck_baseline.py"
+    if not before_py.is_file():
+        snap = _FIXTURES / "qa_deck_baseline.py"
+        proc = subprocess.run(["git", "show", "HEAD:SKILLs/pptx/scripts/qa_deck.py"],
+                              cwd=str(_REPO), capture_output=True, timeout=60)
+        if proc.returncode != 0:
+            check("T8 真实件回归（无基线快照，跳过）", True,
+                  "SKIP：既无 fixtures/qa_deck_baseline.py，也不在 git 仓库内")
+            return
+        snap.write_bytes(proc.stdout)
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(_REPO / "SKILLs" / "office-base")
+    env["PYTHONPATH"] = str(_HERE.parent.parent / "office-base")
     before_json = _FIXTURES / "before_real.json"
     proc = subprocess.run(
         [sys.executable, str(before_py), str(copy), "--skip-structure", "--json", str(before_json)],
