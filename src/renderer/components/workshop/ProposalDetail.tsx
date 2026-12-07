@@ -299,8 +299,18 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             {/* 版本号（2026-10-28 用户）：位置照截图，「编辑于…」之后（后面的「N 个支持文件」已删）。
                 文字样式跟随父级（12px / 18px / T4 `#868686`），不单独再写一套字阶。
                 数据源是 `record.proposedVersion` ⇒ 只在 inspect 回来之后出现，
-                没拿到 record 时整项不渲染，别先闪一个假版本。 */}
-            <span className="flex items-center gap-1">{proposedVersionLabel}</span>
+                没拿到 record 时整项不渲染，别先闪一个假版本。
+                【2026-12-07 用户给定】外面加一圈边框：`padding: 3px 6px` + `border: 1px solid #DEDEDE`
+                + `height: 18px` + `border-radius: 4px`（box-sizing 用 Tailwind 默认的 border-box）。
+                ⚠️ 高度写死 18px 后上下内边距不再起作用（18 − 上下边框 2 = 16 < 3 + 18 + 3），
+                文字靠 `items-center` 纵向居中，所以只保留左右 6px。
+                【2026-12-07 用户给定文字样式】12px / normal / 行高 12px / 字距 0 / T3 `#585858`
+                —— 原来跟随父级的 18px 行高与 T4 `#868686`，现在这一项自己给。
+                字体族那行 `PingFang SC` 是导出附带的，沿用本模块惯例不写、继续吃继承的 `font-sans`。
+                ⚠️ **行高实际落成 18px、不是给定的 12px**（同日用户：「这块里面的文字上下居中」）：
+                标签高 18px、行高只有 12px ⇒ 行盒比 12px 的字还矮，字形上下被裁 ⇒ 看着不居中。
+                行高与标签等高后，`items-center` 才有完整的 16px（扣掉上下边框）可居中。 */}
+            <span className="flex h-[18px] items-center gap-1 rounded border border-[#DEDEDE] px-1.5 text-[12px] font-normal leading-[18px] tracking-normal text-[#585858]">{proposedVersionLabel}</span>
           </>
         )}
         {/* 【2026-12-04 用户给定】这一行末尾加一个「质检详情」标签：前面先复用一条竖线。
