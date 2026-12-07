@@ -1,0 +1,3 @@
+# 运行时产物：每次验收会输出 run-<ts>.json / send-<ts>.json
+# 属于本地调试记录，不进仓库
+office-e2e-out/
