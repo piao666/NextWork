@@ -22151,6 +22151,30 @@ this.logAssistantModelLabel(
       }
     }
 
+    // 2026-12-07（诊断包 9d5165d9 同族）：本轮 show_widget 成功出了卡片，最终正文却一个字
+    // 都没有 —— 用户只看到一张没有说明的卡片，这一轮问的其他问题也没有文字答案。
+    // 判据取窄（collectUnreferencedCanvasViewIds 只认「正文为空」），卡片单独展示的
+    // 正常轮次不受影响。重驱时判词点名卡片 id，模型直接复用它们写正文，不必重画。
+    if (!turn.stopRequested) {
+      const unreferencedViewIds = this.collectUnreferencedCanvasViewIds(sessionId, turn, visibleFinalTextForDecision);
+      if (unreferencedViewIds.length > 0) {
+        if (this.maybeAutoRetryTurn(sessionId, turn, {
+          unreferencedCanvasWidgets: true,
+          unreferencedCanvasWidgetIds: unreferencedViewIds,
+        })) {
+          this.markTurnAnswersSupersededByRecovery(sessionId);
+          return;
+        }
+        console.warn(
+          '[OpenClawRuntime] a turn produced canvas widgets but its final text was empty; '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `viewIds=${unreferencedViewIds.join(',')}`,
+        );
+      }
+    }
+
     // 2026-11-30（诊断包 ab1cc7b3「耳机选购筛选链路」）：几何重驱那一轮模型零工具调用，正文
     // 照旧 embed 被打回的旧卡片。上面的 hasTurnShowWidgetToolCall 按「最后一条用户消息之后」
     // 数，会把重驱前那一跳的 show_widget 算进来；本跳 toolResultTextByToolCallId 又是空的，
@@ -22444,6 +22468,37 @@ this.logAssistantModelLabel(
         }
       },
     });
+  }
+
+  /**
+   * 本轮生成成功、最终正文却一张都没引用的卡片 id（2026-12-07）。
+   *
+   * 与 collectDanglingCanvasEmbedRefs 方向相反：那边是「正文引用了不存在的卡片」，
+   * 这边是「卡片确实生成了，正文却没有把它接进来」。
+   *
+   * 判据刻意取窄 —— 只在**最终正文去掉卡片标记后一个字都不剩**时才返回结果：
+   *   - 正文有文字、只是没引用卡片 → 返回空。卡片本来就可以单独展示（「画个图看看」
+   *     这类轮次本来就不需要正文），为它重驱是白跑一轮。
+   *   - 正文已经 embed 了其中一张 → 返回空。多张卡片时模型可能只挑相关的引用，这是正常取舍。
+   *   - 正文引用了全部卡片，只是没有文字 → 返回空。界面已经能看到卡片，不属于「没交付」。
+   * 取窄的代价是漏掉「正文只有一句客套话、其余问题没答」的情况 —— 那种靠提示词
+   * （逐条回答规则）约束，不在这里硬判。
+   */
+  private collectUnreferencedCanvasViewIds(sessionId: string, turn: ActiveTurn, text: string): string[] {
+    const turnViewIds: string[] = [];
+    for (const resultText of turn.toolResultTextByToolCallId.values()) {
+      const re = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/g;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(resultText))) {
+        if (!turnViewIds.includes(match[1])) turnViewIds.push(match[1]);
+      }
+    }
+    if (turnViewIds.length === 0) return [];
+
+    const referenced = new Set(extractCanvasEmbedReferences(text).map(reference => reference.ref));
+    if (turnViewIds.some(viewId => referenced.has(viewId))) return [];
+    if (text.replace(/\[embed\s+[^\]\n]*\]/gi, '').trim().length > 0) return [];
+    return turnViewIds;
   }
 
   private async retryIncompletePlanModeResponse(
@@ -23727,6 +23782,13 @@ this.logAssistantModelLabel(
       danglingCanvasEmbed?: boolean;
       danglingCanvasEmbedRefs?: string[];
       /**
+       * 本轮生成了卡片、最终正文却为空（2026-12-07）：判据见
+       * collectUnreferencedCanvasViewIds（取窄到「正文为空」）；卡片 id 进重驱判词，
+       * 模型直接复用它们写正文，不必重画。
+       */
+      unreferencedCanvasWidgets?: boolean;
+      unreferencedCanvasWidgetIds?: string[];
+      /**
        * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
        * 卡片存在文字与线段/框重叠、文字越界等几何问题。geometryFeedback 携带结构化
        * 错误描述（哪个标签、和哪条线/框、怎么修），重发时带给模型。
@@ -24010,6 +24072,7 @@ this.logAssistantModelLabel(
         rawSvgInFinalText: input.rawSvgInFinalText === true,
         missingGeometryRedraw: input.missingGeometryRedraw === true,
         danglingCanvasEmbed: input.danglingCanvasEmbed === true,
+        unreferencedCanvasWidgets: input.unreferencedCanvasWidgets === true,
         canvasGeometryIssues: input.canvasGeometryIssues === true,
         // 端点关闭是「换模型必解」的一档（switch-now），判据来自 proxy 证据。
         endpointClosed: endpointClosedEvidence !== null,
@@ -24303,6 +24366,8 @@ this.logAssistantModelLabel(
       consecutiveToolErrors?: { count: number; lastFailureText?: string };
       /** 正文 embed 悬空的 ref（2026-11-25）—— 重发判词点名，模型补调 show_widget。 */
       danglingCanvasEmbedRefs?: string[];
+      /** 本轮生成成功但正文为空的卡片 id（2026-12-07）—— 判词点名，模型直接复用。 */
+      unreferencedCanvasWidgetIds?: string[];
       /** 几何重驱那一轮没重画（2026-11-30）—— 判词点名「上一轮没调用 show_widget」。 */
       missingGeometryRedraw?: boolean;
       /** 几何校验闭环（2026-11-16）：canvas 卡片几何重叠的结构化反馈，重发时带给模型。 */
@@ -24336,6 +24401,7 @@ this.logAssistantModelLabel(
         identicalToolCallLoop: input.identicalToolCallLoop,
         consecutiveToolErrors: input.consecutiveToolErrors,
         danglingCanvasEmbedRefs: input.danglingCanvasEmbedRefs,
+        unreferencedCanvasWidgetIds: input.unreferencedCanvasWidgetIds,
         missingGeometryRedraw: input.missingGeometryRedraw,
       },
       input.geometryScope,
