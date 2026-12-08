@@ -15234,6 +15234,112 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
     resend();
     expect(optionsOf().redriveChainOriginMessageCount).toBe(5);
   });
+
+  // 2026-12-08（Win 测试机 1.2.2，诊断包 b532ae5e / 65f45ba6「以风为线索…造几句清冷、留白
+  // 很重的诗」）：三个会话发同一句话，后两个「已完成 · 1m 6s」却一条回复都没有。现场是
+  // 首发那一跳就把诗写完了（qwen3.6-plus，以裸汉字「…水痕未干处」收尾）⇒ 被判半句截断 ⇒
+  // 重驱 ⇒ 重答同款 ⇒ 刹车停手 ⇒ hideRedrivenDuplicateAnswers 把首发的思考与正文也一并
+  // 隐去（日志 `hid the re-driven duplicate answer … hidden=4 since=1`）。
+  //
+  // 成因：链起点此前取 turn.turnStartMessageCount —— 它是 turn 创建时记的「用户消息之后」，
+  // 落在首发回答**之前**。上面的用例都是手工把 redriveChainOriginMessageCount 设成正确值，
+  // 没有一个从真实的重驱发起路径走，所以没拦住。下面两条分别钉住修复的两半。
+  test('the chain origin computed on the real re-drive path lands after the first answer', () => {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      performTurnRecoveryReDrive(
+        sessionId: string,
+        turn: unknown,
+        recoveryPrompt: string,
+        options: Record<string, unknown>,
+        sameModelAttempt: number,
+      ): void;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    // 诊断包 b532ae5e 的落库顺序：用户消息 → 首发思考 → 首发正文（共 3 条）。
+    const POEM_FIRST = '芦花弯成弓\n落叶露出反面\n\n烛泪斜了一寸\n水面碎成细鳞\n\n空衣自摆\n书页停在水痕未干处';
+    session.messages.push(
+      { id: 'u', type: 'user', content: '以风为线索，只取它掠过事物留下的痕迹，不写风本身，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+      { id: 'think-a', type: 'assistant', content: '首发那一跳的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 2 },
+      { id: 'answer-a', type: 'assistant', content: POEM_FIRST, metadata: { isFinal: true, model: 'qwen3.6-plus' }, timestamp: 3 },
+    );
+    // 首发那一跳的 turn：用户消息已落库、助手消息还没有时创建 ⇒ turnStartMessageCount = 1
+    // （与现场一致）。这正是修复前被当成链起点传下去的值。
+    const turn = createActiveTurn(session.id, sessionKey, 'run-first');
+    turn.autoFailover = { prompt: '以风为线索，造几句清冷、留白很重的诗。', options: {}, triedModels: [] };
+    turn.turnStartMessageCount = 1;
+    // 半句截断判据接手时置位（见 runTurn 收尾处的 mid-sentence 分支）。
+    turn.redriveForMidSentenceTruncation = true;
+    adapter.activeTurns.set(session.id, turn);
+    retryAdapter.performTurnRecoveryReDrive(session.id, turn, '以风为线索，造几句清冷、留白很重的诗。', {}, 1);
+    const passed = runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
+    // 链起点必须落在首发正文**之后**（= 3），不能是「用户消息之后」（= 1）。
+    expect(passed?.redriveChainOriginMessageCount).toBe(3);
+    expect(passed?.redriveChainOriginMessageCount).not.toBe(turn.turnStartMessageCount);
+  });
+
+  test('nothing is hidden when a wrong chain origin would leave the turn with no visible answer', async () => {
+    vi.useFakeTimers();
+    try {
+      // 按诊断包 b532ae5e 的落库顺序复现到停手那一刻：首发的思考 + 正文，加本跳（重答）的思考。
+      const state = setup((session) => {
+        session.messages.push(
+          { id: 'u', type: 'user', content: '以风为线索，只取它掠过事物留下的痕迹，不写风本身，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+          { id: 'think-a', type: 'assistant', content: '首发那一跳的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 2 },
+          { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true, model: 'qwen3.6-plus' }, timestamp: 3 },
+          { id: 'think-b', type: 'assistant', content: '刚才那轮似乎被标记为需要恢复，我直接重答', metadata: { isThinking: true, isFinal: true }, timestamp: 4 },
+        );
+      });
+      state.turn.turnStartMessageCount = 4;
+      // 修复前的错误起点：用户消息之后（= 1）。此时首发那首诗落在隐藏范围之内。
+      state.turn.redriveChainOriginMessageCount = 1;
+      await state.finish();
+      // 停手成立（不再重驱），但一条都不能隐：首发的思考与正文都必须还看得见。
+      expect(state.runTurnSpy).not.toHaveBeenCalled();
+      expect(state.completeSpy).toHaveBeenCalled();
+      const visible = state.snapshot().filter(([, hidden]) => !hidden).map(([content]) => content);
+      expect(visible).toEqual(['首发那一跳的思考', POEM, '刚才那轮似乎被标记为需要恢复，我直接重答', POEM]);
+      expect(state.session.messages).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // 没有链起点（例如停手发生在首发那一跳上）同样不隐去，也不退回 turnStartMessageCount。
+  //
+  // 直接调被测函数并断言返回值：走 finish() 的端到端路径时，「至少留一条可见回答」那道
+  // 保险也会拦住同一种情形（见上一条），分不清到底是哪道防线起的作用。
+  test('hideRedrivenDuplicateAnswers returns 0 and hides nothing when the turn has no chain origin', () => {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    session.messages.push(
+      { id: 'u', type: 'user', content: '以风为线索，只取它掠过事物留下的痕迹，不写风本身，造几句清冷、留白很重的诗。', metadata: {}, timestamp: 1 },
+      { id: 'answer-a', type: 'assistant', content: POEM, metadata: { isFinal: true }, timestamp: 2 },
+      { id: 'think-b', type: 'assistant', content: '重答那一跳的思考', metadata: { isThinking: true, isFinal: true }, timestamp: 3 },
+      { id: 'answer-b', type: 'assistant', content: POEM, metadata: { isFinal: true }, timestamp: 4 },
+    );
+    const turn = createActiveTurn(session.id, sessionKey, 'run-no-origin');
+    // 只有「用户消息之后」这一个值可用 —— 修复前的兜底会拿它当起点，把 answer-a / answer-b
+    // 全部隐去。链上没有工具工作，其余防线都不该拦。
+    turn.turnStartMessageCount = 1;
+    turn.redriveChainOriginMessageCount = undefined;
+    const hidden = (adapter as unknown as {
+      hideRedrivenDuplicateAnswers(sessionId: string, turn: unknown): number;
+    }).hideRedrivenDuplicateAnswers(session.id, turn);
+    expect(hidden).toBe(0);
+    const byId = Object.fromEntries(
+      (session.messages as Array<Record<string, unknown>>).map((message) => [message.id, message]),
+    );
+    const isHidden = (id: string) => (byId[id]?.metadata as Record<string, unknown> | undefined)
+      ?.supersededByRecovery === true;
+    expect(isHidden('answer-a')).toBe(false);
+    expect(isHidden('answer-b')).toBe(false);
+    expect(isHidden('think-b')).toBe(false);
+  });
 });
 
 // 2026-11-18（客户机 cmz1990，会话 e2d2ba58「V1.1研发」，run f822bc4e，118.7s）：
