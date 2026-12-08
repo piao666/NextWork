@@ -871,7 +871,11 @@ test('a conversation-only cron failure notice suppresses the 任务执行失败 
   expect(html).not.toContain('任务执行失败');
 });
 
-test('a non conversation-only error keeps the 任务执行失败 row', () => {
+// 【2026-12-07 用户拍板】「同一轮不要显示多个报错内容」—— 底部那行「任务执行失败」
+// 与本轮已显示的报错卡互斥（turnHasVisibleFailure）。此前普通失败的这行只靠
+// 「warning 已接管」来收；一旦 warning 没弹（原因各异），红卡与失败行就并排两条。
+// 现在不管 warning 弹没弹：对话流里已有报错卡，就不再多这一行。
+test('a plain error in the stream suppresses the 任务执行失败 row (one failure, one place)', () => {
   const copy = i18nService.t('coworkErrorModelRequestFailed');
   const html = renderWithEntry([{
     id: 'plain-error',
@@ -881,13 +885,14 @@ test('a non conversation-only error keeps the 任务执行失败 row', () => {
     metadata: { error: copy, errorKey: CoworkErrorI18nKey.ModelRequestFailed, cronJobId: 'job-1' },
   }]);
 
-  // 对照：普通失败不走这条来路（它的收起来路是错误条 / 正文产出），失败行照旧。
-  expect(html).toContain('任务执行失败');
+  // 报错卡本身照常显示，底部不再重复一行「任务执行失败」。
+  expect(html).toContain(copy);
+  expect(html).not.toContain('任务执行失败');
 });
 
 test('a stale conversation-only notice no longer suppresses the 任务执行失败 row', () => {
   // 被背靠背的后续错误取代（staleConversationOnlyErrorIds）：那条告知本身不再渲染，
-  // 失败痕迹不能跟着一起被抹掉 —— 否则「报了两遍」换成「一句都不说」。
+  // 由后面的新报错负责讲清现状 —— 新报错在对话流里显示，失败行同样不再重复。
   const oldCopy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const newCopy = i18nService.t('coworkErrorCronModelPreflightSkipped');
   const html = renderWithEntry([
@@ -907,9 +912,10 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
     },
   ]);
 
+  // 旧告知不渲染、新报错渲染 —— 「报了两遍」既不会换成「一句都不说」，也不会多出一行。
   expect(html).not.toContain(oldCopy);
   expect(html).toContain(newCopy);
-  expect(html).toContain('任务执行失败');
+  expect(html).not.toContain('任务执行失败');
 });
 
 // 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎被杀
@@ -942,10 +948,13 @@ const renderGatewayDisconnectedTurn = (takenOver: boolean) => renderToStaticMark
   }),
 );
 
-test('GatewayDisconnected: warning 未接管时红卡与「任务执行失败」行并排（修复前的现场形态）', () => {
+// 【2026-12-07 用户拍板】同一场景、新口径：即使 warning 没接管（activeError 为空的
+// 任何原因），对话流里有报错卡时底部也**不再**多出「任务执行失败」这一行 ——
+// 「同一轮不要显示多个报错内容」。修复前这里断言的正是并排两条的那个现场形态。
+test('GatewayDisconnected: warning 未接管时只显示红卡，不再并排「任务执行失败」行', () => {
   const html = renderGatewayDisconnectedTurn(false);
   expect(html).toContain(gatewayDisconnectedCopy);
-  expect(html).toContain('任务执行失败');
+  expect(html).not.toContain('任务执行失败');
 });
 
 test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行一起收掉', () => {
@@ -953,6 +962,44 @@ test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行
   expect(html).not.toContain(gatewayDisconnectedCopy);
   expect(html).not.toContain(gatewayDisconnectedMessage.content);
   expect(html).not.toContain('任务执行失败');
+});
+
+// 【2026-12-07 现场】「查询张尊桥上周的考勤」→ 模型响应超时。主进程落的是一条**不带
+// metadata.error 的中性提示**，此前它不算报错：对话流里一条提示卡 + 底部一行红叉
+//「任务执行失败」，并排两条（截图红框的那一行）。现在这条提示算报错（isFailureNoticeMessage），
+// 底部那行随之收掉；它是最新的报错时由输入框上方的 warning 承接（见 coworkActiveError.test.ts）。
+describe('模型响应超时的中性提示：一轮只显示一处报错', () => {
+  const timeoutNotice: CoworkMessage = {
+    id: 'timeout-notice',
+    type: 'system',
+    content: i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice),
+    timestamp: 2000,
+    metadata: { errorKey: CoworkErrorI18nKey.ModelResponseTimeoutNotice },
+  };
+  const renderTimeoutTurn = (takenOver: boolean) => renderToStaticMarkup(
+    React.createElement(AssistantTurnBlock, {
+      turn: {
+        id: 'turn-timeout-notice',
+        userMessage: { id: 'user-1', type: 'user', content: '查询张尊桥上周的考勤', timestamp: 1000 },
+        assistantItems: [{ type: 'system' as const, message: timeoutNotice }],
+      },
+      activityTimeline: cronDroppedEntries,
+      suppressFailureActivity: takenOver,
+      suppressedMessageIds: takenOver ? new Set([timeoutNotice.id]) : undefined,
+    }),
+  );
+
+  test('warning 未接管时：对话流里只有提示卡，没有「任务执行失败」行', () => {
+    const html = renderTimeoutTurn(false);
+    expect(html).toContain(i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice));
+    expect(html).not.toContain('任务执行失败');
+  });
+
+  test('warning 接管后：对话流里两样都不渲染（报错只在 warning 上）', () => {
+    const html = renderTimeoutTurn(true);
+    expect(html).not.toContain(i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice));
+    expect(html).not.toContain('任务执行失败');
+  });
 });
 
 // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：

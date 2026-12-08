@@ -6,6 +6,8 @@ import type { CoworkMessage } from '../../types/cowork';
 import {
   hasSuccessfulReplyAfter,
   hasUserMessageAfter,
+  isCoworkErrorBearingMessage,
+  isFailureNoticeMessage,
   resolveActiveCoworkError,
   resolveCoworkErrorGroupDisplay,
   resolveCoworkErrorGroupDisplaysByRun,
@@ -19,6 +21,80 @@ const message = (
   content: '',
   timestamp: 1,
   ...overrides,
+});
+
+/**
+ * 【2026-12-07 现场】「查询张尊桥上周的考勤」→ 模型响应超时。
+ *
+ * 主进程把这类失败落成一条**不带 metadata.error、只带 errorKey 的中性提示**
+ *（2026-10-22 的做法，为的是不出现「重试」按钮）。此前渲染层因此不把它当报错：
+ * warning 不弹，底部那行「任务执行失败」又因为「warning 没弹」照常显示 → 并排两条。
+ *
+ * 这组用例钉住用户同日拍板的两条口径：
+ *   ① 最新的报错不管什么类型都走 warning（这条也不例外）；
+ *   ② err 与 warning 互斥 —— 报错是最新时走 warning，成为历史后走对话流里的文本卡。
+ */
+const modelResponseTimeoutNotice = (id: string): CoworkMessage => message({
+  id,
+  type: 'system',
+  content: i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice),
+  // 与 openclawRuntimeAdapter handleChatError 的中性提示分支逐字段一致：只有 errorKey。
+  metadata: { errorKey: CoworkErrorI18nKey.ModelResponseTimeoutNotice },
+});
+
+describe('模型响应超时的中性提示（2026-12-07）', () => {
+  test('它是报错：不带 metadata.error 也被认作「这一轮失败了」', () => {
+    const notice = modelResponseTimeoutNotice('n-timeout');
+    expect(notice.metadata?.error).toBeUndefined();
+    expect(isFailureNoticeMessage(notice)).toBe(true);
+    expect(isCoworkErrorBearingMessage(notice)).toBe(true);
+  });
+
+  test('是最新的报错时上抬 warning，且不显示「重试」按钮', () => {
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '查询张尊桥上周的考勤' }),
+      modelResponseTimeoutNotice('n-timeout'),
+    ]);
+    expect(active).not.toBeNull();
+    expect(active?.messageId).toBe('n-timeout');
+    expect(active?.title).toBe('模型响应超时，稍后再试，或更换其他模型。');
+    // 2026-10-22 用户拍板：这类失败不要出现「点击重试」。
+    expect(active?.retrySuppressed).toBe(true);
+  });
+
+  test('网络中断的中性提示同口径', () => {
+    const notice = message({
+      id: 'n-network',
+      type: 'system',
+      content: i18nService.t(CoworkErrorI18nKey.NetworkErrorNotice),
+      metadata: { errorKey: CoworkErrorI18nKey.NetworkErrorNotice },
+    });
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+      notice,
+    ]);
+    expect(active?.messageId).toBe('n-network');
+    expect(active?.retrySuppressed).toBe(true);
+  });
+
+  test('之后用户又发了消息 → 它成为历史，warning 收掉（回到对话流的文本卡）', () => {
+    expect(resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '查询张尊桥上周的考勤' }),
+      modelResponseTimeoutNotice('n-timeout'),
+      message({ id: 'u2', type: 'user', content: '再试一次' }),
+    ])).toBeNull();
+  });
+
+  test('只有这两个中性提示算报错：成功告知（静默完成）不算', () => {
+    const silent = message({
+      id: 'n-silent',
+      type: 'system',
+      content: i18nService.t(CoworkErrorI18nKey.CronSilentCompletion),
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    });
+    expect(isFailureNoticeMessage(silent)).toBe(false);
+    expect(isCoworkErrorBearingMessage(silent)).toBe(false);
+  });
 });
 
 const idleTimeoutError = (id: string): CoworkMessage => message({
@@ -283,30 +359,26 @@ test('GatewayDisconnected 之后对话推进，warning 收掉（回到历史卡�
   ])).toBeNull();
 });
 
-// 2026-11-11 用户拍板：系统级报错（引擎启动 / 网关 / 会话基础设施，
-// SYSTEM_LEVEL_ERROR_KEYS）不上抬输入框上方的 warning —— warning 只承接
-// 「agent 输入交互 / 上下文输出」链路的报错；系统级报错留在对话流里渲染卡片
-//（AssistantTurnBlock 的 renderSystemMessage 照常出红卡）。
-// 2026-12-01 起样例换用 EngineNotReady：GatewayDisconnected 已移出系统级
-//（见上一组用例）—— 它是「这一轮已被打死」的终局判词，不再属于「引擎没起来」
-// 这类不上抬的基础设施事件。
-test('系统级报错不上抬输入框上方的 warning', () => {
+// 【2026-12-07 用户拍板，口径翻转】最新的报错不管什么类型都走 warning —— 此前
+// 被归为「系统级」（引擎启动 / 网关 / 会话基础设施）的报错，是最新的那条时**也上抬**。
+// 决策史见 coworkActiveError.ts 的 RETIRED_SYSTEM_LEVEL_ERROR_KEYS。
+test('引擎未就绪是最新的报错时也上抬 warning（不再按「系统级」例外）', () => {
   const engineNotReadyCopy = i18nService.t('coworkErrorEngineNotReady');
-  const gatewayError = message({
-    id: 'e-engine-not-ready',
-    type: 'system',
-    content: engineNotReadyCopy,
-    metadata: {
-      isError: true,
-      error: engineNotReadyCopy,
-      errorKey: CoworkErrorI18nKey.EngineNotReady,
-    },
-  });
-
-  expect(resolveActiveCoworkError([
+  const active = resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
-    gatewayError,
-  ])).toBeNull();
+    message({
+      id: 'e-engine-not-ready',
+      type: 'system',
+      content: engineNotReadyCopy,
+      metadata: {
+        isError: true,
+        error: engineNotReadyCopy,
+        errorKey: CoworkErrorI18nKey.EngineNotReady,
+      },
+    }),
+  ]);
+  expect(active).not.toBeNull();
+  expect(active?.messageId).toBe('e-engine-not-ready');
 });
 
 test('系统级报错之后用户又发了消息，同样不弹 warning', () => {
@@ -327,17 +399,17 @@ test('系统级报错之后用户又发了消息，同样不弹 warning', () => 
   ])).toBeNull();
 });
 
-// 真正「引擎没起来」的系统级事件不受 GatewayDisconnected 移出的影响。
-// ⚠️ GatewayConnectTimeout 不在此列：它 2026-11-17 起刻意不进系统级集合
-//（用户拍板「失败显示 warning 组件」），理由见 coworkErrorClassify.ts 枚举上的说明。
-// ⚠️ ServiceRestart 也不在此列：2026-12-02 起移出，见下方专门用例。
-test('GatewayDraining 等系统级 key 仍不上抬 warning', () => {
+// 【2026-12-07 用户拍板】「引擎没起来 / 内存不足自动重启」这类报错，最新时同样上抬
+// warning —— 与 EngineNotReady 同口径，不再按「系统级」例外。
+// ⚠️ GatewayConnectTimeout / ServiceRestart 早已不在例外之列（分别见 2026-11-17、
+// 2026-12-02 的拍板），它们的用例在下方，行为不变。
+test('GatewayDraining 等原「系统级」key 是最新报错时也上抬 warning', () => {
   for (const key of [
     CoworkErrorI18nKey.GatewayDraining,
     CoworkErrorI18nKey.GatewayHeapOutOfMemory,
   ]) {
     const copy = i18nService.t(key);
-    expect(resolveActiveCoworkError([
+    const active = resolveActiveCoworkError([
       message({ id: `u-${key}`, type: 'user', content: '帮我看下这个' }),
       message({
         id: `e-${key}`,
@@ -345,7 +417,9 @@ test('GatewayDraining 等系统级 key 仍不上抬 warning', () => {
         content: copy,
         metadata: { isError: true, error: copy, errorKey: key },
       }),
-    ]), key).toBeNull();
+    ]);
+    expect(active, key).not.toBeNull();
+    expect(active?.messageId, key).toBe(`e-${key}`);
   }
 });
 
@@ -383,14 +457,26 @@ test('ServiceRestart 之后用户又发了消息，不再上抬 warning', () => 
   ])).toBeNull();
 });
 
-// 2026-11-11 报障（历史错重放）：errorKey 落库（2026-10-12）**之前**的旧消息只有
-// metadata.error 里的引擎原文 —— 两道闸只认 key 的话整条漏过，11-09 落库的
-// `no longer exists in configuration` 在新包上被反推出 AgentConfigMissing 弹成
-//「当前不可用」warning，把两天前已自愈的瞬时错当成当前错。无 key 的消息要回落
-// 原文分类，分到系统级 key 的与带 key 的同档：不上抬 warning。
-test('无 errorKey 的历史系统级报错（引擎原文）同样不上抬 warning', () => {
+// 【2026-12-07 行为变化，待用户确认】这条报错在会话里**仍是最新的一条**（后面没有
+// 新的用户消息 / 成功回复），所以按「最新的报错走 warning」它会弹 warning —— 哪怕它
+// 是两天前落库的。2026-11-11 那次报障（历史错重放）靠的不再是「系统级」这道闸，
+// 而是只看报错在会话里是不是最新：一旦用户又发了消息，它就回到对话流的历史卡片。
+test('无 errorKey 的历史报错（引擎原文）：仍是最新一条时上抬 warning', () => {
   const agentMissingRaw = 'Agent "twin-70f40262-f0db-4e00-83a3-ea06dd2f955d" no longer exists in configuration';
 
+  const active = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '提取文件重要内容' }),
+    message({
+      id: 'e-agent-config',
+      type: 'system',
+      content: agentMissingRaw,
+      metadata: { isError: true, error: agentMissingRaw },
+    }),
+  ]);
+  expect(active).not.toBeNull();
+  expect(active?.messageId).toBe('e-agent-config');
+
+  // 对话推进后（用户又发了消息）它就是历史，warning 收掉。
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '提取文件重要内容' }),
     message({
@@ -399,6 +485,7 @@ test('无 errorKey 的历史系统级报错（引擎原文）同样不上抬 war
       content: agentMissingRaw,
       metadata: { isError: true, error: agentMissingRaw },
     }),
+    message({ id: 'u2', type: 'user', content: '继续' }),
   ])).toBeNull();
 });
 
@@ -817,12 +904,13 @@ test('尾部已有正常回复时不展示', () => {
   ])).toBeNull();
 });
 
-test('整组错误都没给出具体原因时不弹错误条', () => {
-  // 2026-09-29 用户拍板：引擎认不出问题时只会回落成 GENERIC（"LLM request failed."），
-  // metadata 里的 failoverReason / httpCode / provider 一并全空 —— 这种错误条讲不出
-  // 任何用户能用的东西，把这一轮原样交回对话流即可。
-  // 现场即用户反馈包 25de0e0b：产物已写成功（46676 bytes），收尾轮 LLM 失败。
-  expect(resolveActiveCoworkError([
+// 【2026-12-07 用户拍板，口径翻转】整组报错都说不出具体原因时**照样上 warning**。
+// 此前（2026-09-29）引擎只回一句 GENERIC（"LLM request failed."）时错误条整个不弹：
+// 不弹的后果是 warning 没有数据源，底部那行「任务执行失败」却照常显示，用户看到的是
+// 一句没有任何解释的失败。现在它照常上 warning，标题是兜底文案，重试是合理出路。
+// 现场即用户反馈包 25de0e0b：产物已写成功（46676 bytes），收尾轮 LLM 失败。
+test('整组错误都没给出具体原因时也上抬 warning（标题为兜底文案）', () => {
+  const result = resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '生成产品雷达' }),
     message({
       id: 'e1',
@@ -834,7 +922,9 @@ test('整组错误都没给出具体原因时不弹错误条', () => {
         errorDetail: { model: 'deepseek-v4-pro-0813', rawErrorMessage: 'LLM request failed.' },
       },
     }),
-  ])).toBeNull();
+  ]);
+  expect(result).not.toBeNull();
+  expect(result?.messageId).toBe('e1');
 });
 
 test('引擎明说「没留下原始错误文本」时错误条要弹（d55f55f6 形态）', () => {
@@ -1796,9 +1886,12 @@ test('Auto 兜底介入提示不挡真实失败上抬 warning：倒扫越过它�
   expect(result?.suppressedMessageIds).not.toContain('n1');
 });
 
-// 对照：同族另外两条（恢复受阻 / 六连败自动关闭）不让位 —— 尾部是它们时照旧
-// 不弹 warning，真实失败留在对话流卡片里。
-test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让位给真实失败', () => {
+// 对照：同族另外两条。
+// 【2026-12-07】「六连败自动关闭」改为**让位**（与上面的介入提示同口径）：它是纯状态
+// 播报、连对话流都不进（2026-11-26 拍板），尾部是它时倒扫越过它，由真实的失败判词
+// 上抬 warning。此前它不让位 → warning 不弹、真实失败只留在对话流卡片里，与介入
+// 提示移出前的现场同构。
+test('Auto 兜底「六连败关闭」让位给真实失败；「恢复受阻」仍交回对话流', () => {
   const UNAVAILABLE_COPY = '当前模型已不可用，请重新选择。';
   const EXHAUSTED_COPY = '这个任务已连续失败 6 次，已自动停用。';
   const SERVER_COPY = '服务端出现错误，请稍后重试。';
@@ -1813,6 +1906,7 @@ test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让
     },
   });
 
+  // 恢复受阻：带着「去改配置」的待办，不让位（2026-11-24 拍板不变）。
   expect(resolveActiveCoworkError([
     cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
     failure(),
@@ -1828,7 +1922,8 @@ test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让
     }),
   ])).toBeNull();
 
-  expect(resolveActiveCoworkError([
+  // 六连败关闭：状态播报，让位 → 真实失败上抬 warning。
+  const active = resolveActiveCoworkError([
     cronTurnUser('u1', '每日推荐一个减肥食谱给我'),
     failure(),
     message({
@@ -1841,7 +1936,9 @@ test('Auto 兜底「恢复受阻 / 六连败关闭」仍交回对话流，不让
         cronJobId: 'job-x',
       },
     }),
-  ])).toBeNull();
+  ]);
+  expect(active).not.toBeNull();
+  expect(active?.messageId).toBe('e1');
 });
 //
 // 2026-11-05 现场取自钉钉私聊与 job fa5805df「每日英语学习」共用的一条会话：会话

@@ -858,6 +858,38 @@ const AssistantTurnBlock: React.FC<{
       return !supersededErrorIds.has(message.id) && !staleConversationOnlyErrorIds.has(message.id);
     })
   ), [staleConversationOnlyErrorIds, supersededErrorIds, turn.assistantItems]);
+  /**
+   * 【2026-12-07 用户拍板】「同一轮不要显示多个报错内容」—— 底部那行「任务执行失败」
+   * 与本轮已经显示出来的报错**互斥**。
+   *
+   * 此前这行只看「输入框上方的 warning 有没有弹」（suppressFailureActivity）。可 warning
+   * 上不上去是另一件事：任何一条报错因为任何原因没上 warning，这行就一定多出来，
+   * 与对话流里的报错卡并排两条 —— 这个形状两个月里反复出现（每次的根因都不同，
+   * 见 coworkActiveError.ts 顶部 2026-12-07 那段）。
+   *
+   * 所以这里不再绕道 warning，直接问：**这一轮有没有报错已经显示在别处**？
+   *   - 已被 warning 接管的（suppressedMessageIds）→ 由 warning 讲，这里算「已显示」；
+   *   - 留在对话流里的报错卡 / 失败提示 → 也算「已显示」；
+   * 两者任一成立就收掉这行。这样即使将来再出现没上 warning 的报错类型，界面上也
+   * 只有一处报错，不会再并排两条。
+   *
+   * 判据与「哪些消息算报错」同源：isCoworkErrorBearingMessage（它现在也认超时 /
+   * 断网那两条不带 metadata.error 的中性提示，见 isFailureNoticeMessage）。
+   * 被「同轮后续成功回复」覆盖掉的报错（supersededErrorIds）不算 —— 那一轮其实跑成了。
+   */
+  const turnHasVisibleFailure = useMemo(() => {
+    const takenOverByWarning = suppressedMessageIds ?? null;
+    return turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const current = item.message;
+      if (!isCoworkErrorBearingMessage(current)) return false;
+      if (supersededErrorIds.has(current.id)) return false;
+      // 被 warning 接管的报错不在对话流里，但 warning 已经把「这一轮失败了」讲清楚了。
+      if (takenOverByWarning?.has(current.id)) return true;
+      // 其余报错：只要它在对话流里真的会渲染出一张卡，就算已显示。
+      return !staleConversationOnlyErrorIds.has(current.id);
+    });
+  }, [staleConversationOnlyErrorIds, supersededErrorIds, suppressedMessageIds, turn.assistantItems]);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -2138,7 +2170,7 @@ const AssistantTurnBlock: React.FC<{
                 entries={activityTimeline}
                 messages={activityMessages}
                 subagents={subagents}
-                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice}
+                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice || turnHasVisibleFailure}
                 retrying={retryingActivity}
                 streamStatusLabel={streamStatusLabel}
               />

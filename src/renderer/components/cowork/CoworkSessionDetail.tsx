@@ -7485,7 +7485,12 @@ if (isAgentBrowserPreviewTabOpen) {
                 // （activeError.cronAgentDeleted）。任务已被自动停掉，而这里的「重试」
                 // 走 runManually(resumeIfPaused: true)，点下去等于把任务重新打开、
                 // 再失败一次；文案已写明该去改选执行员工。所以这一条不带按钮。
-                activeError.cronAgentDeleted
+                // 2026-12-07 第二个例外：模型响应超时 / 网络中断（activeError.retrySuppressed）。
+                // 这类报错的文案是「稍后再试，或更换其他模型」，2026-10-22 用户拍板
+                //「这块友好提示不要出现点击重试」—— 那颗按钮重发的是整轮，原样重发往往
+                // 再撞一次。此前为了躲开它，这类失败被落成不带 metadata.error 的中性提示，
+                // 结果连 warning 都不弹；现在照常上 warning，只是不带按钮。
+                activeError.cronAgentDeleted || activeError.retrySuppressed
                   ? undefined
                   : errorBarCronJobId
                   ? () => handleRerunScheduledTask(errorBarCronJobId)
