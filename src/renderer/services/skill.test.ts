@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { Skill } from '../types/skill';
+import { MarketplaceSkill, Skill } from '../types/skill';
 import { authService } from './auth';
 import {
   containsChinese,
@@ -8,6 +8,8 @@ import {
   isClassNameLike,
   isHiddenCSkill,
   isUsableSourceUrl,
+  isYoudaoImportSource,
+  isYoudaoMarketplaceSkill,
   normalizeMarketplaceSkillLocalization,
   resolveInstalledSkillNameParts,
   resolveInstalledSkillNameSync,
@@ -857,5 +859,71 @@ describe('isHiddenCSkill', () => {
     expect(isHiddenCSkill('web-search', 'Web Search')).toBe(false);
     expect(isHiddenCSkill('notepads-pro', 'Notepads Pro')).toBe(false);
     expect(isHiddenCSkill('openai-whisper', 'OpenAI Whisper')).toBe(false);
+  });
+});
+
+describe('isYoudaoMarketplaceSkill / isYoudaoImportSource（有道来源过滤）', () => {
+  // 【2026-12-08 用户口径】「只要是 youdao 安装、搜索，都要做过滤」，范围是「只要包含 youdao」。
+  // 参与判定：下载地址 url，以及来源信息 source.from / source.url / source.author，任一命中即算。
+  // 技能名与描述不参与（那是技能内容）。
+  const base: MarketplaceSkill = { id: 'some-skill', name: 'Some Skill', description: '', url: '', version: '1.0.0', source: { from: '', url: '' } };
+
+  test('来源的 from / url / author 任一字段包含 youdao 即过滤（不分大小写）', () => {
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'youdao', url: '' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'netease-youdao', url: '' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: 'https://youdao.example.com/a.zip' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: '', author: 'Youdao Team' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'GITHUB', url: '', author: 'youdaonote' } })).toBe(true);
+  });
+
+  test('下载地址包含 youdao 即过滤——这是「是不是 youdao 下载的」最直接的依据', () => {
+    expect(isYoudaoMarketplaceSkill({ ...base, url: 'https://youdao.example.com/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, url: 'https://cdn.YOUDAO.com/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } })).toBe(true);
+    // 来源信息完全缺失、只有下载地址时，也照样能拦住
+    expect(isYoudaoMarketplaceSkill({ url: 'https://youdao.example.com/skill.zip' })).toBe(true);
+  });
+
+  test('下载地址与来源都不含 youdao 的技能不过滤——名字、描述不参与判定', () => {
+    // 名字/描述里提到有道不算：那是技能内容，按内容过滤会误伤无关技能
+    const mentionsYoudaoInContent: MarketplaceSkill = { ...base, name: 'Youdao Note Helper', description: '有道云笔记导出', url: 'https://example.com/a.zip', source: { from: 'Github', url: 'https://github.com/a/b' } };
+    expect(isYoudaoMarketplaceSkill(mentionsYoudaoInContent)).toBe(false);
+    // 下载地址与来源里都没有 youdao 字样：不过滤
+    const noYoudaoAnywhere: MarketplaceSkill = { ...base, url: 'https://ydschool-video.nosdn.127.net/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } };
+    expect(isYoudaoMarketplaceSkill(noYoudaoAnywhere)).toBe(false);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: 'https://github.com/openai/whisper' } })).toBe(false);
+  });
+
+  test('下载地址与来源信息都缺失时不误判', () => {
+    expect(isYoudaoMarketplaceSkill({ source: undefined })).toBe(false);
+    expect(isYoudaoMarketplaceSkill({})).toBe(false);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: '', url: '' } })).toBe(false);
+  });
+
+  test('手动导入的来源地址包含 youdao 即拦截', () => {
+    expect(isYoudaoImportSource('https://github.com/youdao/foo')).toBe(true);
+    expect(isYoudaoImportSource('https://YD-YOUDAO.example.com/skill.zip')).toBe(true);
+    expect(isYoudaoImportSource('https://github.com/openai/whisper')).toBe(false);
+    expect(isYoudaoImportSource('')).toBe(false);
+  });
+
+  // 入口过滤：技能市场（列表/搜索/安装）与数字员工的技能列表都读 fetchMarketplaceSkills
+  // 这一份缓存。后端提醒「两处来源一致要同步过滤」——在这一处过滤，两边拿到的就是同一份。
+  test('fetchMarketplaceSkills 取回的列表不含有道的技能（按来源信息或下载地址）', async () => {
+    const market = [
+      { id: 'plain-skill', name: 'Plain Skill', description: '', url: 'https://example.com/a.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/plain-skill' } },
+      { id: 'youdao-openpods', name: 'OpenPods', description: '', url: 'https://example.com/b.zip', version: '1.0.0', source: { from: 'netease-youdao', url: 'https://github.com/youdao/openpods' } },
+      { id: 'youdao-author', name: 'Note Sync', description: '', url: 'https://example.com/c.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/note-sync', author: 'Youdao' } },
+      // 来源信息看起来是普通 GitHub，但安装包从 youdao 的地址下载
+      { id: 'youdao-download', name: 'Downloaded From Youdao', description: '', url: 'https://youdao-cdn.example.com/d.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/d' } },
+    ];
+    const fetchMarketplace = vi.fn(async () => ({
+      success: true,
+      data: JSON.stringify({ data: { marketplace: market, marketTags: [] } }),
+    }));
+    vi.stubGlobal('window', { electron: { skills: { fetchMarketplace } } } as unknown as Window);
+
+    const result = await skillService.fetchMarketplaceSkills(true);
+
+    expect(result.skills.map(skill => skill.id)).toEqual(['plain-skill']);
   });
 });

@@ -229,6 +229,43 @@ export function isHiddenCSkill(id: string, name: string, nameZh?: string): boole
   return HIDDEN_C_SKILL_NAME_KEYWORDS.some(kw => key.includes(normalizeSkillNameKey(kw)));
 }
 
+/**
+ * 市场条目是否属于有道——来源信息或下载地址里任一处包含 youdao 即算。
+ *
+ * 【2026-12-08 用户口径】「只要是 youdao 安装、搜索，都要做过滤」，判定范围是
+ * 「只要包含 youdao」。参与判定的字段：
+ *   - 下载地址 `url`（安装包从哪里下载，是「是不是 youdao 下载的」最直接的依据）
+ *   - `source.from` / `source.url` / `source.author`（来源名、仓库地址、作者）
+ * 以上任一字段包含 youdao（不分大小写）即过滤。技能名和描述不参与：那是技能内容，
+ * 只在正文里提到有道的无关技能不应被误伤。
+ *
+ * 这是市场条目专用的判定，与 isHiddenCSkill（按 id / 展示名）互补：
+ * 有道来源的技能 id 和名字可以是任意值（如 openpods-personal-api），靠名字拦不住。
+ */
+// source 在类型上是必填，但服务端数据可能缺失（2026-12-08 现场：scheduled-task 卡片的
+// 来源区域空白），所以这里按「可能没有」处理。url 同样按可选处理，缺失时只看来源信息。
+export function isYoudaoMarketplaceSkill(
+  skill: { url?: string; source?: MarketplaceSkill['source'] },
+): boolean {
+  const source = skill.source;
+  return [
+    skill.url,
+    source?.from,
+    source?.url,
+    source?.author,
+  ].some(field => hasYoudaoSkillText(field));
+}
+
+/**
+ * 手动导入的来源地址是否属于有道（用户粘贴到「导入技能」里的 GitHub 地址、
+ * zip 下载地址、npm 包名等）。市场列表已按 isYoudaoMarketplaceSkill 过滤，
+ * 但手动导入不经过市场列表，所以这里对用户输入的来源地址单独判一次。
+ * 口径与市场一致：地址里包含 youdao（不分大小写）即拦。
+ */
+export function isYoudaoImportSource(source: string): boolean {
+  return hasYoudaoSkillText(source);
+}
+
 // 技能名称展示：中文环境用服务端下发的 nameZh（兜底 name），英文环境用 name。
 // nameZh 缺失或被下发英文原文时，进入完整兜底链（离线表 → 运行时缓存 → 词典 → 懒翻译），
 // 与 resolveMarketplaceSkillNameParts 行为一致——避免同一技能在市场列表/详情/卡片文案不一致
@@ -819,9 +856,13 @@ class SkillService {
 
       // Deduplicate by id and hide C 端相关技能。同 id 出现多份（服务端偶发下发两版，
       // 先英文后中文）时，优先保留真正含中文描述的条目，避免展示成「zh 字段的英文」。
+      // 有道来源的条目也在这里一并滤掉：loadMarketplaceSkills 是市场数据进客户端的
+      // 唯一入口，技能市场（列表/搜索/安装）与数字员工的技能列表都读同一份缓存，
+      // 所以在这一处过滤，所有调用方拿到的就是同一份过滤后的列表。
       const dedupedSkills: MarketplaceSkill[] = [];
       for (const skill of skills) {
         if (isHiddenCSkill(skill.id, skill.name, skill.nameZh)) continue;
+        if (isYoudaoMarketplaceSkill(skill)) continue;
         const existingIdx = dedupedSkills.findIndex(s => s.id === skill.id);
         if (existingIdx === -1) {
           dedupedSkills.push(skill);

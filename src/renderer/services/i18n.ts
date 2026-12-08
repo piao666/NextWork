@@ -2991,6 +2991,8 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     // 【1208 Mac 测试机 1.2.3】技能市场点 scheduled-task 的「安装」没有任何反应：市场下发给它的
     // 下载地址不可用，点击处理直接静默返回，主进程日志里连一条安装请求都没有。
     skillInstallDownloadUrlMissing: '该技能暂不支持安装，请联系管理员处理。',
+    // 【1208 用户口径】有道来源的技能在市场里过滤掉；手动粘贴有道地址导入时同样拦截。
+    skillYoudaoSourceBlocked: '不支持安装该来源的技能。',
     skillUpgradeDownloadUrlMissing: '该技能暂无可用升级包',
     skillUpgradeAvailable: '有新版本',
     skillUpgradeCancel: '取消更新',
@@ -8025,6 +8027,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     skillFilesLocked: 'The skill files are in use or not writable, so the action could not complete. Quit the app completely and try again; if it still fails, run the app as administrator.',
     skillAlreadyInstalledHint: 'This skill is already installed — nothing to add.',
     skillInstallDownloadUrlMissing: 'This skill cannot be installed yet. Please contact an administrator.',
+    skillYoudaoSourceBlocked: 'Skills from this source cannot be installed.',
     skillUpgradeDownloadUrlMissing: 'No update package is available for this skill',
     skillUpgradeAvailable: 'Update available',
     skillUpgradeCancel: 'Cancel Update',

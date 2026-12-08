@@ -13,6 +13,7 @@ import {
   hasYoudaoSkillText,
   isHiddenCSkill,
   isUsableSourceUrl,
+  isYoudaoImportSource,
   resolveInstalledSkillDescriptionSync,
   resolveInstalledSkillNameSync,
   resolveLocalizedText,
@@ -446,6 +447,17 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const handleAddSkillFromSource = async (source: string, sourceType: DirectImportSource) => {
     const trimmedSource = source.trim();
     if (!trimmedSource) return;
+    // 【1208 用户口径】有道来源的技能不支持安装。市场列表已在取数入口过滤，
+    // 手动导入不经过那里，所以在这一步单独拦住并提示（静默忽略会被当成「点了没反应」）。
+    if (isYoudaoImportSource(trimmedSource)) {
+      window.electron?.log?.fromRenderer?.(
+        'warn',
+        'SkillsManager',
+        `import blocked: youdao source (source=${JSON.stringify(trimmedSource)})`,
+      );
+      showToast(i18nService.t('skillYoudaoSourceBlocked'));
+      return;
+    }
     setIsDownloadingSkill(true);
     const result = await skillService.downloadSkill(trimmedSource);
     setIsDownloadingSkill(false);
