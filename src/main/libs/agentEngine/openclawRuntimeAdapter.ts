@@ -1487,10 +1487,14 @@ type RunTurnOptions = {
    */
   midSentenceTruncationPreviousText?: string;
   /**
-   * 2026-12-04（诊断包 795683e4）：半句截断重驱链上**首发那一跳**的消息起点，随重驱 /
-   * 换模型一路带到后面的 turn。重驱可能不止一次（现场 A→B→C 三跳才停手），停手时只隐
-   * 「本跳」会留下 A 与 B 两份；要隐的是首发之后的全部重答，所以需要回到链的起点。
-   * 缺省（undefined）表示本跳就是首发。
+   * 2026-12-04（诊断包 795683e4）：半句截断重驱链上**第一条重答开始处**的消息下标（即首发
+   * 那一跳的思考与正文全部落库之后的位置），随重驱 / 换模型一路带到后面的 turn。重驱可能
+   * 不止一次（现场 A→B→C 三跳才停手），停手时只隐「本跳」会留下 A 与 B 两份；要隐的是
+   * 首发之后的全部重答，所以需要回到链的起点。缺省（undefined）表示本跳就是首发。
+   *
+   * ⚠️ 它**不是**首发那一跳的 turnStartMessageCount —— 那是「用户消息之后」，落在首发回答
+   * 之前。链起点在重驱发起的那一刻计算（见 resolveRedriveChainOriginMessageCount），链上的
+   * 后续跳沿用收到的值。
    */
   redriveChainOriginMessageCount?: number;
   /**
@@ -1687,13 +1691,19 @@ type ActiveTurn = {
   midSentenceTruncationPreviousText?: string;
   /**
    * 2026-12-04（诊断包 795683e4）：本跳开始时会话里已有的消息数 —— 之后的消息都是本跳
-   * 新增的。复刻刹车停手时据此界定「重答那一轮」的范围（见 hideRedrivenDuplicateAnswers），
-   * 上一跳的回答排在它之前，不受影响。turn 一创建就记，不随重驱携带。
+   * 新增的。turn 一创建就记，不随重驱携带。
+   * ⚠️ 别拿它当重驱链起点（见 ActiveTurn.redriveChainOriginMessageCount）：它落在首发回答
+   * **之前**（用户消息之后），从它往后隐会把首发回答一起隐掉。
    */
   turnStartMessageCount?: number;
   /**
-   * 2026-12-04：半句截断重驱链的首发起点（见 RunTurnOptions.redriveChainOriginMessageCount）。
-   * 重驱链上的 turn = 传进来的值；首发 turn = 自己的 turnStartMessageCount。
+   * 2026-12-04：半句截断重驱链的起点 = **首发回答全部落库之后**的位置（即第一条重答开始处）。
+   * 停手时 hideRedrivenDuplicateAnswers 从它往后隐，只留首发那份。
+   *
+   * ⚠️ 它不等于首发 turn 的 turnStartMessageCount（那是「用户消息之后」，落在首发回答
+   * **之前**）。2026-12-08 就是因为拿 turnStartMessageCount 当链起点，首发回答被一起隐去，
+   * 用户看到「已完成」却一条回复都没有。链起点在**重驱发起的那一刻**计算
+   * （见 resolveRedriveChainOriginMessageCount），链上的后续跳沿用收到的值。
    */
   redriveChainOriginMessageCount?: number;
   /**
@@ -6259,9 +6269,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 之前**把旧回答作废（保留重答）；这个是重驱**停手之后**把重答隐去（保留旧回答）。
    *
    * 三条边界：
-   *   1. 范围 = 重驱链起点（首发那一跳开始处，redriveChainOriginMessageCount）之后新增的
-   *      全部消息 —— 不只是停手的这一跳。现场是 A→B→C 三跳才停手：只隐 C 会留下 A 与 B
+   *   1. 范围 = 重驱链起点（**第一条重答开始处**，redriveChainOriginMessageCount）之后的全部
+   *      消息 —— 不只是停手的这一跳。现场是 A→B→C 三跳才停手：只隐 C 会留下 A 与 B
    *      两份；B 与 C 都是重答，一并隐去，只留首发那份 A。
+   *      ⚠️ 起点不是「首发那一跳开始处」：那样首发那份 A 也在范围里。2026-12-08（诊断包
+   *      b532ae5e / 65f45ba6）就是这样 —— 起点被算成用户消息之后，首发的思考与正文全部
+   *      被隐去，界面「已完成」却一条回复都没有。
    *   2. 链上任何一跳调用过工具就不动（扫范围内的 tool_use / tool_result）：重答时若又生成
    *      了文件 / 图片 / 卡片，隐去正文会让这些真实产物从界面上消失。只在纯文本重答时生效。
    *   3. 只给 assistant 消息打标记；工具调用、工具结果、系统提示原样保留。
@@ -6273,11 +6286,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 重驱判据作废，见 markTurnAnswersSupersededByRecovery），这里不能动手 —— 否则首发和
    * 重答都被隐去，这一轮用户一条回答都看不到。半句截断这条重驱链目前不会触发那个机制
    * （已核对：只有 SVG / 悬空卡片 / 几何三类会调），此处只防将来两类判据在同一轮混用。
+   *
+   * ⚠️ 最后一道保险（与起点怎么算无关）：隐去之后本轮必须还剩至少一条可见的回答，否则
+   * 一条都不隐。上面那道只看链起点**之前**的消息，拦不住「起点算错、首发回答落在范围
+   * 之内」—— 现场正是如此。宁可多显示一份重复的回答，也不能让用户一条回答都看不到。
    */
   private hideRedrivenDuplicateAnswers(sessionId: string, turn: ActiveTurn): number {
     const session = this.store.getSession(sessionId);
     if (!session) return 0;
-    const start = turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount;
+    // 没有链起点就不隐去。**不要**退回 turn.turnStartMessageCount：那是「用户消息之后」，
+    // 落在首发回答之前，拿它当起点会把首发回答一起隐掉（2026-12-08 就是这样丢的回复）。
+    const start = turn.redriveChainOriginMessageCount;
     if (typeof start !== 'number' || start < 0 || start > session.messages.length) return 0;
     // 边界 2：范围内出现过任何工具调用 / 工具结果，整条链都不动。
     if (session.messages.slice(start).some((message) => (
@@ -6309,6 +6328,37 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         + 'is already hidden by an earlier recovery re-drive.',
         `sessionId=${sessionId}`,
         `runId=${turn.runId}`,
+      );
+      return 0;
+    }
+    // ⚠️ 最后一道保险（2026-12-08，诊断包 b532ae5e / 65f45ba6）：隐去之后，本轮（最后一条用户
+    // 消息之后）必须还剩至少一条可见的回答，否则一条都不隐。上面那道「首发回答是否已被
+    // 作废」的检查只看链起点**之前**的消息，拦不住「起点本身算错、首发回答落在范围之内」
+    // —— 现场就是这样：起点被算成用户消息之后，首发的思考与正文全被隐去，界面「已完成」
+    // 却一条回复都没有。这道检查与起点怎么算无关：宁可多显示一份重复的回答，也不能让
+    // 用户一条回答都看不到。
+    const isVisibleAnswer = (message: CoworkMessage): boolean => {
+      if (message.type !== 'assistant' || !message.content.trim()) return false;
+      const metadata = isRecord(message.metadata) ? message.metadata : {};
+      return metadata.isThinking !== true && metadata.supersededByRecovery !== true;
+    };
+    let lastUserIndex = -1;
+    for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+      if (session.messages[index].type === 'user') {
+        lastUserIndex = index;
+        break;
+      }
+    }
+    const willRemainVisible = session.messages
+      .slice(lastUserIndex + 1, start)
+      .some((message) => isVisibleAnswer(message));
+    if (!willRemainVisible) {
+      console.warn(
+        '[OpenClawRuntime] skipped hiding the re-driven duplicate answer: hiding would leave '
+        + 'this turn with no visible answer.',
+        `sessionId=${sessionId}`,
+        `runId=${turn.runId}`,
+        `since=${start}`,
       );
       return 0;
     }
@@ -11658,6 +11708,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: options.midSentenceTruncationPreviousText,
       // 本跳起点：此刻库里的消息数（用户消息在上面已落库）。见 ActiveTurn.turnStartMessageCount。
+      // 它不是重驱链起点，别拿它去隐回答。
       turnStartMessageCount: this.store.getSession(sessionId)?.messages.length ?? 0,
       redriveChainOriginMessageCount: options.redriveChainOriginMessageCount,
       // Re-send payload for the auto failover path (2026-09-17): real turns
@@ -24328,8 +24379,9 @@ this.logAssistantModelLabel(
       // 是否有值来判断：指纹在换模型重发时会跨模型保留，半句截断之后若因别的错误换模型
       // 重发，指纹还在，链起点就会被无关的重驱带下去。别的重驱（报错重试 / 承诺句等）
       // 没有这个标记，不传链起点。
+      // 链起点 = 「首发回答之后」，在重驱发起的这一刻算（见 resolveRedriveChainOriginMessageCount）。
       redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
-        ? turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount
+        ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
         : undefined,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
@@ -24444,6 +24496,30 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 半句截断重驱链的起点：**第一条重答开始处**的消息下标（2026-12-08，诊断包 b532ae5e /
+   * 65f45ba6「以风为线索…造几句清冷、留白很重的诗」—— 三个会话发同一句话，两个「已完成」
+   * 却一条回复都没有）。
+   *
+   * 停手时 hideRedrivenDuplicateAnswers 从这个下标往后隐，只留它之前的首发回答。所以它必须
+   * 落在首发回答**之后**。两种情形取较大值：
+   *   - 重驱跳（现场）：首发的思考与正文已落库，库里的消息数正好是重答开始处（现场 3）。
+   *   - 本跳就是链的第一跳、库里还没有它的回答（例如首发那一跳报错后换模型重发）：用本跳
+   *     自己的起点（turnStartMessageCount），别把之后才落库的回答划进隐藏范围。
+   *
+   * ⚠️ 不能只用 turnStartMessageCount：它是 turn 创建时记的「用户消息之后」，落在首发回答
+   * **之前**（现场 = 1）。修复前传的就是它，首发那首诗被一起隐去，整轮一条回答都不剩。
+   * 已在链上的后续跳沿用收到的值，不重算（否则会把上一跳的重答当成首发留下来）。
+   */
+  private resolveRedriveChainOriginMessageCount(sessionId: string, turn: ActiveTurn): number {
+    if (typeof turn.redriveChainOriginMessageCount === 'number') {
+      return turn.redriveChainOriginMessageCount;
+    }
+    const storedCount = this.store.getSession(sessionId)?.messages.length ?? 0;
+    const ownStart = typeof turn.turnStartMessageCount === 'number' ? turn.turnStartMessageCount : 0;
+    return Math.max(ownStart, storedCount);
+  }
+
+  /**
    * 「cleanup → resolve → 置 running → runTurn」原样搬出来，供立即重驱与延迟重驱
    * 共用（2026-10-09 拆分，逻辑与拆分前逐字一致）。
    */
@@ -24483,8 +24559,11 @@ this.logAssistantModelLabel(
       midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
       // 同换模型那条路径：只在半句截断重驱链上传链起点。
+      // 2026-12-08（诊断包 b532ae5e / 65f45ba6，同一首诗「已完成却无回复」）：链起点落在首发回答
+      // **之前**，停手时把首发的思考与正文也一并隐去了（日志 since=1 hidden=4）。成因与算法见
+      // resolveRedriveChainOriginMessageCount。
       redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
-        ? turn.redriveChainOriginMessageCount ?? turn.turnStartMessageCount
+        ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
         : undefined,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);

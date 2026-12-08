@@ -115,7 +115,12 @@ import { decideAdjustPrefetch } from './adjustPrefetch';
 import AdjustProposalDialog from './AdjustProposalDialog';
 import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
-import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
+import {
+  PROPOSAL_ACTION_BLOCKED_MESSAGE,
+  PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE,
+  type ProposalActionBlockedReason,
+} from './ProposalChrome';
+import { createInspectLoader, createInspectRetryScheduler } from './proposalDetailLoader';
 import ProposalList from './ProposalList';
 import { countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 import {
@@ -159,17 +164,13 @@ const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
 
 /**
- * 【1130 修】提案详情（inspect）失败后的自动补试间隔：8 秒。
+ * 【2026-12-08】提案详情（inspect）读失败后的自动重试：间隔与次数见 `proposalDetailLoader.ts`
+ * （原来这里是「8 秒后只补一次」的常量，规则已挪到那边并有单测）。
  *
- * 取值依据：inspect 被挡的主因之一是评估 / 修订 run 持有 target lease，引擎侧等锁
- * `TARGET_LEASE_WAIT_MS = 5_000`（openclaw/src/skills/workshop/target-lock.ts）超时后报错。
- * 首次请求可能已经耗掉这 5 秒，再留 3 秒余量，所以是 8 秒。只补**一次**，见使用处那段注释。
- *
- * ⚠️ 能救的范围有限，别当成根治：lease 最长 `TARGET_LEASE_MS = 60_000`，且修订 run 本身
- * 可达数分钟 —— 被长时间占着时这一枪同样会失败。它的作用是兜住瞬时失败（引擎刚重启、
- * 网关抖动、run 刚好收尾），失败原因由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
+ * 仍然能救的范围有限，别当成根治：评估 / 修订 run 持有 target lease 时读会被挡，
+ * run 本身可达数分钟 —— 自动重试能撑过引擎刚启动的那段时间，撑不过一整个长修订 run。
+ * 失败原因照旧由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
  */
-const INSPECT_RETRY_DELAY_MS = 8_000;
 
 /**
  * 引擎**已知**英文错误消息 → 中文。
@@ -733,6 +734,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const detailsRef = useRef(details);
   detailsRef.current = details;
 
+  /**
+   * 【2026-12-08 测试机 1.2.3】读详情的重试调度器，给 `loadDetail` 用。
+   * 调度器本身在 `loadDetail` 之后才创建（它的回调要调 `loadDetail`），`loadDetail` 是空依赖
+   * 的 `useCallback`，所以通过这个 ref 找它 —— 每次渲染同步一次，与 `detailsRef` 同一手法。
+   */
+  const inspectRetryRef = useRef<ReturnType<typeof createInspectRetryScheduler> | null>(null);
+
   const notify = (
     message: string,
     type: 'success' | 'info' | 'error' = 'success',
@@ -821,13 +829,52 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     }
   }, []);
 
+  /**
+   * 【2026-12-08 测试机 1.2.3】`skills.proposals.inspect` 的在途合并。
+   *
+   * 现场：同一条提案在 1 毫秒内打出 4 个内容相同的 inspect（引擎日志 4 条 19.8 秒）——
+   * 工坊页挂载读、「修改」弹窗预读、看板页读、8 秒补读各发一次。引擎侧读取要排队，
+   * 多出来的请求互相拖慢，「读得慢」因此更严重。读取要经过 `inspectInFlight`：同一条提案
+   * 在途时后到的请求直接等它的结果，不新发。规则与用例见 `proposalDetailLoader.ts`。
+   */
+  const inspectInFlight = useRef(createInspectLoader(
+    (proposalId: string) => window.electron.skillWorkshop.inspect({ proposalId }),
+  )).current;
+
+  /**
+   * 【2026-12-08 测试机 1.2.3】读失败后的自动重试调度（规则与用例见 `proposalDetailLoader.ts`）。
+   *
+   * `loadDetail` 每次真正失败都 `recordFailure`，到点后重读；读到就 `reset`。
+   * 重试只发给**用户当前正在看的那条提案**（`activeProposalIdRef`）：用户已经翻到别的卡时，
+   * 之前那条不再重试 —— 用户翻回来时「选中项变化就读一次详情」那个 effect 会重新读。
+   * 页面卸载时 `dispose`，不给已经不看的提案发请求。
+   *
+   * ⚠️ 放在 `loadDetail` **之后**定义：重试回调里要调它。`loadDetail` 通过下面的
+   * `inspectRetryRef` 找到调度器 —— 反过来把调度器放进 `loadDetail` 的闭包会让它每次
+   * 渲染都变，所有订阅它的 effect 都会被重建。
+   */
+  const activeProposalIdRef = useRef<string | null>(null);
+  activeProposalIdRef.current = activeProposalId;
+  const inspectRetry = useRef(createInspectRetryScheduler((proposalId) => {
+    if (activeProposalIdRef.current !== proposalId) return;
+    if (detailsRef.current[proposalId]) return;
+    void loadDetail(proposalId, true);
+  })).current;
+  inspectRetryRef.current = inspectRetry;
+  // 【2026-12-08】「这条提案的详情已重试到上限仍读不到」：置灰原因要换成更准确的说法。
+  const [detailRetryExhaustedId, setDetailRetryExhaustedId] = useState<string | null>(null);
+  useEffect(() => () => inspectRetry.dispose(), [inspectRetry]);
+
   const loadDetail = useCallback(
     async (proposalId: string, force = false): Promise<SkillProposalInspectResult | null> => {
       if (!force && detailsRef.current[proposalId]) return detailsRef.current[proposalId];
+      // 【2026-12-08】强制读取 = 有人明确要这条的详情（翻回这张卡 / 点了「修改」/ 写操作后刷新）：
+      // 就算之前已重试到上限，也从这次重新开始计数。
+      if (force) inspectRetryRef.current?.reset(proposalId);
       setDetailLoadingId(proposalId);
       setDetailError(null);
       try {
-        const response = await window.electron.skillWorkshop.inspect({ proposalId });
+        const response = await inspectInFlight(proposalId);
         if (!response?.success || !response.data) {
           // 【1130 诊断留痕】inspect 失败 ⇒ 拿不到 revisionHash ⇒ 采纳/不采纳/修改全灰，
           // 且不会自动重试。此前这里只 setDetailError、不落任何日志（渲染层 console 不进
@@ -847,6 +894,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               ? ENGINE_NOT_READY_MESSAGE
               : translateEngineErrorMessage(response?.error, response?.code) || '读取提案失败',
           );
+          // 【2026-12-08】登记失败，由调度器按间隔重试（见 `inspectRetry` 那段注释）。
+          // 返回 null = 已重试到上限，不再排下一次。
+          if (inspectRetryRef.current?.recordFailure(proposalId) === null) {
+            setDetailRetryExhaustedId(proposalId);
+          }
           return null;
         }
         const detail = response.data;
@@ -863,6 +915,8 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             // 日志通道缺失不该影响主流程
           }
         }
+        inspectRetryRef.current?.reset(proposalId);
+        setDetailRetryExhaustedId((current) => (current === proposalId ? null : current));
         setDetails((prev) => ({ ...prev, [proposalId]: detail }));
         // 【2026-12-07 测试机 1.2.2】`goal` 不含中文（改动前写出的存量提案）⇒ 补译，
         // 否则中文界面上显示整段英文。译文落地后走 onNameTranslationsUpdated 重渲染。
@@ -881,11 +935,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           // 日志通道缺失不该影响主流程
         }
         setDetailError(error instanceof Error ? error.message : '读取提案失败');
+        // 【2026-12-08】抛异常（IPC 超时等）同样是读失败，一样登记重试。
+        if (inspectRetryRef.current?.recordFailure(proposalId) === null) {
+          setDetailRetryExhaustedId(proposalId);
+        }
         return null;
       } finally {
         setDetailLoadingId((current) => (current === proposalId ? null : current));
       }
     },
+    // `inspectInFlight` 是 `useRef(...).current`，首次渲染创建一次、之后引用不变，不进依赖；
+    // `loadDetail` 必须保持引用稳定，否则订阅它的 effect 会在每次渲染时退订重订。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -993,30 +1054,20 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     [loadList],
   );
 
-  // 选中项变化就补一次详情（已缓存的直接命中，不重复请求）。
+  // 选中项变化就读一次详情（已缓存的直接命中，不重复请求）。
+  //
+  // 【2026-12-08 测试机 1.2.3】读失败后的自动重试改由 `inspectRetry` 负责（规则与用例见
+  // `proposalDetailLoader.ts` 的 `createInspectRetryScheduler`）：`loadDetail` 里每次真正
+  // 失败都登记一次，由调度器按间隔回调 `retryInspect` 重读。
+  //
+  // 取代了这里的旧规则「8 秒后补读**一次**，再失败就停」。旧规则的现场：引擎 09:15:47
+  // 刚就绪，读详情在引擎侧成功返回、耗时 19.8 秒，客户端判超时；8 秒后补读又超时；
+  // 于是「采纳」一直灰着，直到用户切走再切回。按钮亮不亮只取决于有没有读到详情，
+  // 读不到就该接着读，不该把「重新读一次」这件事交给用户切标签。
   useEffect(() => {
     if (!activeProposalId) return;
     if (detailsRef.current[activeProposalId]) return;
     void loadDetail(activeProposalId);
-    // 【1130 修】inspect 失败后自动补一次。
-    //
-    // 现场（Intel Mac 生产 1.2.0）：提案「待处理中」，但「采纳」置灰、悬停提示
-    // 「尚未取到提案版本哈希」—— 按钮点亮靠 revisionHash，它只在 inspect 结果里；
-    // inspect 一失败就全灰。而此前失败后**没有任何重试**：只有翻到别的卡再翻回来
-    // 才会再发。用户看到的就是「待处理中却点不了」，只能干等或反复进出页面。
-    //
-    // inspect 失败的常见主因是瞬时的：评估 / 修订 run 持有 target lease 时读会被挡
-    // （实测锁 5s 超时），run 一结束就恢复。所以这里隔一段时间补一次。
-    //
-    // 约束（避免请求风暴）：
-    // - 只对**当前选中**的提案、只补**一次**；仍失败就停，交给用户翻卡或下次选中；
-    // - 切换选中项即取消（cleanup 清定时器），不会给已经不看的提案发请求；
-    // - 成功后有缓存，上面的 `detailsRef` 短路保证不会再发。
-    const retryTimer = window.setTimeout(() => {
-      if (detailsRef.current[activeProposalId]) return;
-      void loadDetail(activeProposalId, true);
-    }, INSPECT_RETRY_DELAY_MS);
-    return () => window.clearTimeout(retryTimer);
   }, [activeProposalId, loadDetail]);
 
   /**
@@ -1207,8 +1258,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * ⚠️ 这句是「动作没被发起」的原因，不是动作结果 —— 10-28「三个动作只有三句死文案、
    * 失败一条不弹」那条口径管的是结果，这里不碰它（与 `handleAdjustBlocked` 同一先例）。
    */
-  const handleActionBlocked = (reason: ProposalActionBlockedReason) => {
-    notify(PROPOSAL_ACTION_BLOCKED_MESSAGE[reason], 'info', 3000);
+  const handleActionBlocked = (reason: ProposalActionBlockedReason, proposalId?: string) => {
+    // 【2026-12-08 测试机 1.2.3】「读不到提案信息」分两种说法：
+    // · 系统正在自动重试（默认）⇒「请稍后重试」，等一会儿按钮会自己亮；
+    // · 已重试到上限仍读不到 ⇒ 等下去不会有变化，告诉用户重新进入页面。
+    const message = reason === 'revision-hash-missing' && proposalId != null && detailRetryExhaustedId === proposalId
+      ? PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE
+      : PROPOSAL_ACTION_BLOCKED_MESSAGE[reason];
+    notify(message, 'info', 3000);
   };
 
   /**

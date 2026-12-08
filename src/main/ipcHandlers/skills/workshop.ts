@@ -63,6 +63,18 @@ export interface SkillWorkshopHandlerDeps {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 /**
+ * 【2026-12-08 测试机 1.2.3】读提案详情（inspect）的等待上限，比默认的 20s 宽。
+ *
+ * 现场：进化工坊后提案已显示出来，但「采纳」置灰，切走再切回才恢复。日志里引擎在
+ * 09:15:47 刚就绪，inspect 在引擎侧**成功**返回、耗时 19800ms；客户端上限是 20s，
+ * 主进程先判了超时 ⇒ 界面拿不到 revisionHash ⇒ 按钮灰。
+ * 引擎刚就绪的头几十秒里请求会被启动收尾拖慢（本机实测就绪后 37 秒内 inspect 平均
+ * 12 秒、最大 34 秒），20s 对这条接口没有余量。inspect 只是读一条提案记录，正常只要
+ * 几十到几百毫秒，放宽上限不会让用户多等 —— 结果一到就返回，上限只在引擎卡住时才生效。
+ * 取 60s：覆盖已观测到的最大值并留出余量，同时仍是「引擎卡住了就失败」的有限等待。
+ */
+const INSPECT_TIMEOUT_MS = 60_000;
+/**
  * historyScan 内部是一个完整模型 run，扫描越多会话越久。既不能像普通 RPC 那样 20s 掐死，
  * 也不该无限等——30 分钟封顶，超出说明引擎卡住了，让它失败比让界面永远转圈好。
  */
@@ -205,6 +217,7 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
       respond<SkillProposalInspectResult>(
         'skills.proposals.inspect',
         withAgent(options?.agentId, { proposalId: options?.proposalId }),
+        INSPECT_TIMEOUT_MS,
       ),
   );
 

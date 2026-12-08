@@ -30,7 +30,6 @@ import {
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
-import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import { extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
@@ -188,7 +187,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,isCoworkErrorBearingMessage,hasSuccessfulReplyAfter,hasUserMessageAfter,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -212,9 +211,9 @@ import {
   resolveOutputLimitChoice,
   resolveOutputLimitPromptMode,
 } from './outputLimitPrompt';
-import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
+import { restoreImageAttachmentsFromMessage } from './restoreImageAttachments';
 import {
   probeScrollJitter,
   probeScrollJitterThrottled,
@@ -860,12 +859,6 @@ const SELECTED_TEXT_ERROR_I18N_KEYS: Record<CoworkSelectedTextValidationError, s
   too_many: 'coworkSelectedTextTooMany',
   total_too_long: 'coworkSelectedTextTotalTooLong',
   duplicate: 'coworkSelectedTextDuplicate',
-};
-
-const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
-  const match = /^data:(.+);base64,(.*)$/s.exec(dataUrl);
-  if (!match) return null;
-  return { mimeType: match[1], base64Data: match[2] };
 };
 
 const showToast = (message: string): void => {
@@ -4868,63 +4861,14 @@ if (isAgentBrowserPreviewTabOpen) {
     if (!ref) return;
     void (async () => {
       const metadata = message.metadata as CoworkMessageMetadata | undefined;
-      const imagePreviews = Array.isArray(metadata?.imageAttachmentPreviews)
-        ? metadata.imageAttachmentPreviews as CoworkImageAttachmentPreview[]
-        : [];
-      let imageAttachments = ((metadata?.imageAttachments ?? []) as CoworkImageAttachment[]);
-
-      if (imagePreviews.length > 0 && imageAttachments.length === 0) {
-        const restoredImages: CoworkImageAttachment[] = [];
-        for (const preview of imagePreviews) {
-          if (!preview.localPath) {
-            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-            return;
-          }
-          const previewPath = preview.localPath;
-
-          // 取回这个附件的图片。PDF 必须按原路径重新渲染全部页 —— 历史里的预览
-          // 只有首页，而 readFileAsDataUrl 读出来的是 PDF 原文（不是页图）。
-          // 渲染出的每一页都带着同一个 localPath，`setImageAttachments` 会按
-          // localPath 把它们合回一个附件。
-          let previewImageDataUrls: string[];
-          try {
-            if (isPdfFilePath(previewPath)) {
-              const rendered = await renderPdfPagesForVision(previewPath);
-              if (!rendered.success) {
-                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-                return;
-              }
-              previewImageDataUrls = rendered.dataUrls;
-            } else {
-              const readResult = await window.electron.dialog.readFileAsDataUrl(previewPath);
-              if (!readResult.success || !readResult.dataUrl) {
-                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-                return;
-              }
-              previewImageDataUrls = [readResult.dataUrl];
-            }
-          } catch (error) {
-            console.warn('[CoworkSessionDetail] failed to restore image attachment for re-edit:', error);
-            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-            return;
-          }
-
-          for (const previewImageDataUrl of previewImageDataUrls) {
-            const extracted = extractBase64FromDataUrl(previewImageDataUrl);
-            if (!extracted) {
-              showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-              return;
-            }
-            restoredImages.push({
-              name: preview.name,
-              mimeType: extracted.mimeType,
-              base64Data: extracted.base64Data,
-              localPath: previewPath,
-            });
-          }
-        }
-        imageAttachments = restoredImages;
+      // 落库的消息里只有预览图（metadata.imageAttachments 不入库），原图按预览图带的
+      // localPath 读回来 —— 与重试/重发共用同一套还原逻辑，见 restoreImageAttachments。
+      const restored = await restoreImageAttachmentsFromMessage(metadata);
+      if (!restored.ok) {
+        showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+        return;
       }
+      const imageAttachments = restored.attachments as CoworkImageAttachment[];
 
       // Restore plain text and large-paste cards separately so internal
       // <pasted_text> transport markers never appear in the composer.
@@ -5438,8 +5382,34 @@ if (isAgentBrowserPreviewTabOpen) {
     const fallbackSource = [...(messages ?? [])].reverse()
       .find(message => message.type === 'user');
     const retryPrompt = pendingError.retryPrompt ?? fallbackSource?.content ?? '';
-    const retryImageAttachments = pendingError.retryPayload.imageAttachments
+    // 【2026-12-08 线上 1.2.0，诊断包「合同内容整理(续1)」】重试必须把**原图**一起带回。
+    // 落库的 user 消息里只有预览图（metadata.imageAttachments 不入库），所以原先这里取到的
+    // imageAttachments 恒为空 —— 带图的那一轮失败后点重试，发出去的是一条没有附件的
+    // 请求，模型只能回「没有看到附件」。现场正是如此：用户发了一份 10 页 PDF（渲成 10
+    // 张页图）要求整理合同，那一轮超时，之后重发出去的请求图片数是 0。
+    // 用户原话：「按道理人家点击重试，肯定是重试之前的模型超时啊」。
+    // 现在按预览图带的 localPath 把原图读回来（restoreImageAttachments）；优先取
+    // activeError 记下的那条出错消息，取不到再退回窗口里最后一条 user 消息。
+    const retryPayloadPreviews = pendingError.retryPayload.imageAttachmentPreviews;
+    const attachmentSource = (
+      retryPayloadPreviews?.length
+        ? { imageAttachmentPreviews: retryPayloadPreviews }
+        : fallbackSource?.metadata
+    );
+    let retryImageAttachments = pendingError.retryPayload.imageAttachments
       ?? fallbackSource?.metadata?.imageAttachments;
+    if (!retryImageAttachments?.length && attachmentSource?.imageAttachmentPreviews?.length) {
+      const restored = await restoreImageAttachmentsFromMessage(attachmentSource);
+      if (!restored.ok) {
+        // 原图读不回来（原文件被移走/删除、网络盘断开）。**不能悄悄丢掉附件继续发**：
+        // 那等于明知模型看不到图还把请求送出去，用户再等一轮，换来的又是「没有看到
+        // 附件」。这里停手并说明原因，错误条原样放回去，用户可以重新选文件后再发。
+        finishResend();
+        showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+        return false;
+      }
+      retryImageAttachments = restored.attachments as CoworkImageAttachment[];
+    }
     const retryBrowserAnnotations = pendingError.retryPayload.browserAnnotations
       ?? fallbackSource?.metadata?.browserAnnotations;
     // 连兜底都取不到载荷（这一轮前面根本没有用户消息，比如 IM / 定时任务之外
@@ -7433,8 +7403,8 @@ if (isAgentBrowserPreviewTabOpen) {
           )}
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
               槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
-              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
-              没有可重发的上一条消息，重试按钮只会误导。
+              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条的「重试」不做重发
+              （没有可重发的上一条消息），点击后提示重新选择模型，见下面的 onRetry。
 
               「这段对话装不下」的三种形态**不在这里**：它们改到下面那个交互槽位去问了
               （见 outputLimitQuestionPermission）。所以只要 outputLimitPromptMode 非空，
@@ -7442,6 +7412,15 @@ if (isAgentBrowserPreviewTabOpen) {
           {modelSwitchFailed ? (
             <CoworkModelErrorNotice
               title={i18nService.t('coworkModelSwitchFailed')}
+              // 2026-12-08 用户拍板「warning 组件必须要有重试按钮」：这条也不例外。但它不是
+              // 「某一轮对话挂了」，没有上一条消息可重发 —— 点「重试」做的是收起提示、把
+              // 光标交回输入框并提示重新选模型（文案本身也写着「请稍后重试」）。真正把
+              // 刚才那次切换重做一遍需要输入框交出失败的上下文，这里不做。
+              onRetry={() => {
+                setModelSwitchFailed(false);
+                promptInputRef.current?.focus();
+                showToast(i18nService.t('coworkModelSwitchRetryHint'));
+              }}
             />
           ) : replyTruncatedFallback && activeError ? (
             /* 「这次回复还没写完」自动重试撞满上限之后的落点（2026-10-19 用户拍板）：
@@ -7467,31 +7446,25 @@ if (isAgentBrowserPreviewTabOpen) {
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
-              // 走到这里的都是其余错误 —— 照旧「重试」；唯一的例外是定时任务
-              // 跑出来的那一轮，按钮的**动作**换成重跑那个任务（见 errorBarCronJobId）。
-              // 文案**不跟着换**：2026-10-21 用户拍板按钮只有「重试」一个说法
-              //（余额不足这类也一视同仁），原先给定时任务轮传的 retryLabel 已删，
-              // 别再把那条分支按「文案不同」复活 —— 这里的差别只在动作。
+              // 2026-12-08 用户拍板「warning 组件必须要有重试按钮」：按钮**恒在**，这里只
+              // 决定点下去做什么，不再有「不显示按钮」的分支（onRetry 已改为必填）。
+              // ① 默认：把上一条用户消息（连同附件）原样重发一次。模型响应超时 / 网络中断
+              //    也走这条 —— 2026-12-08 09:10 的提交 e673f024d 曾把这两类的按钮摘掉
+              //   （理由是「原样重发往往再撞一次」），线上 1.2.3 里超时后输入框上方只剩
+              //    「稍后再试，或更换其他模型」和一块空白。超时之后用户唯一的出路就是重做
+              //    这一轮，而重试现在会带上原图（见 retryActiveErrorOnce）。
+              // ② 定时任务跑出来的那一轮：动作换成**重跑那个任务**（见 errorBarCronJobId），
+              //    因为重发普通对话轮不会投递、也不会留下运行记录。文案不跟着换
+              //   （2026-10-21 用户拍板按钮只有「重试」一个说法）。
+              // ③ 定时任务归属的数字员工已被删除（activeError.cronAgentDeleted，2026-12-03）：
+              //    任务已被自动停掉，重跑等于把它重新打开、再以同一句话失败一次。这里
+              //    **不重跑**，改为把这条报错本身（已写明「请编辑任务…改选执行员工」）
+              //    弹出来 —— 按钮照常有，点下去也有明确回应。
+              // 内容审核拦下的那一轮同样给「重试」（2026-10-27 用户拍板）：文案已带处置
+              // 建议，点不点由用户判断，界面不替他把出口拿掉。
               onRetry={
-                // 2026-10-27 用户拍板：内容审核拦下的这一轮**也照常给「重试」**。
-                // 此前（2026-10-21）这里按 ActiveCoworkError.contentFiltered 传
-                // undefined 把按钮整条摘掉，理由是「拦下它的正是那条用户消息本身，
-                // 点几次被拦几次」。现在改为正常渲染：提示文案已经自己带上了处置
-                // 建议（「请调整相关内容后重新发送」），用户点的这一下由他自己判断，
-                // 界面不再替他把出口拿掉 —— 置灰与藏按钮都算把唯一出口焊死。
-                //
-                // 2026-12-03 唯一的新例外：定时任务归属的数字员工已被删除
-                // （activeError.cronAgentDeleted）。任务已被自动停掉，而这里的「重试」
-                // 走 runManually(resumeIfPaused: true)，点下去等于把任务重新打开、
-                // 再失败一次；文案已写明该去改选执行员工。所以这一条不带按钮。
-                // 2026-12-07 第二个例外：模型响应超时 / 网络中断（activeError.retrySuppressed）。
-                // 这类报错的文案是「稍后再试，或更换其他模型」，2026-10-22 用户拍板
-                //「这块友好提示不要出现点击重试」—— 那颗按钮重发的是整轮，原样重发往往
-                // 再撞一次。此前为了躲开它，这类失败被落成不带 metadata.error 的中性提示，
-                // 结果连 warning 都不弹；现在照常上 warning，只是不带按钮。
-                activeError.cronAgentDeleted || activeError.retrySuppressed
-                  ? undefined
+                activeError.cronAgentDeleted
+                  ? () => showToast(activeError.title)
                   : errorBarCronJobId
                   ? () => handleRerunScheduledTask(errorBarCronJobId)
                   : handleRetryActiveError
