@@ -1,6 +1,8 @@
+import fs from 'fs';
+import path from 'path';
 import { describe, expect, test } from 'vitest';
 
-import { CHART_HOVER_HELPERS_SOURCE, injectWidgetBaseline, readSvgWidgetAspect } from './canvasWidgetBaseline';
+import { buildWidgetBaselineStyle, CHART_HOVER_HELPERS_SOURCE, injectWidgetBaseline, readSvgWidgetAspect } from './canvasWidgetBaseline';
 
 const extractScript = (html: string): string => {
   const match = html.match(/<script data-nextwork-widget-svg-cap>([\s\S]*?)<\/script>/);
@@ -373,8 +375,62 @@ describe('chart hover script', () => {
   });
 });
 
-describe('readSvgWidgetAspect', () => {
-  const wrap = (svg: string, bodyClass = ' class="svg-widget"') =>
+describe('--viz-* 令牌契约（2026-12-03，规范正文改用 resources/widget-guidelines）', () => {
+  const style = buildWidgetBaselineStyle();
+
+  test('语义令牌别名到宿主令牌，随主题自动跟随', () => {
+    expect(style).toContain('--viz-bg-primary:var(--card)');
+    expect(style).toContain('--viz-text-primary:var(--text-strong)');
+    expect(style).toContain('--viz-border-subtle:var(--border)');
+    expect(style).toContain('--viz-info:var(--info)');
+    expect(style).toContain('--viz-success:var(--ok)');
+    expect(style).toContain('--viz-radius-md:var(--radius)');
+    expect(style).toContain('--viz-font-sans:var(--font-body)');
+  });
+
+  test('8 色系 × 6 级都定义为绝对色值', () => {
+    for (const hue of ['neutral', 'blue', 'teal', 'green', 'amber', 'coral', 'red', 'purple']) {
+      for (const level of [50, 100, 300, 500, 700, 900]) {
+        expect(style).toContain(`--viz-${hue}-${level}:`);
+      }
+    }
+    // 抽查数值与 dsh _core.md §2 一致。
+    expect(style).toContain('--viz-blue-500:#3B7DD8');
+    expect(style).toContain('--viz-red-900:#521A1A');
+  });
+
+  test('深色档整体镜像翻转：50↔900、100↔700、300↔500', () => {
+    const dark = /\[data-viz-theme="dark"\]\{([^}]*)\}/.exec(style)?.[1] ?? '';
+    expect(dark).toContain('--viz-blue-50:#12305C');
+    expect(dark).toContain('--viz-blue-900:#EEF5FD');
+    expect(dark).toContain('--viz-blue-100:#1E4E96');
+    expect(dark).toContain('--viz-blue-700:#CFE3F9');
+    // 6 级色阶镜像没有不动点：level 500 映射到浅色档的 300 值，level 300 映射到 500 值。
+    expect(dark).toContain('--viz-blue-500:#8FB8E8');
+    expect(dark).toContain('--viz-blue-300:#3B7DD8');
+  });
+
+  test('注入 data-viz-theme 脚本，并跟随父页面主题消息', () => {
+    const html = injectWidgetBaseline('<html><head></head><body></body></html>');
+    const body = /<script data-nextwork-widget-viz-theme>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+    expect(body).toBeTruthy();
+    expect(body).toContain("setAttribute('data-viz-theme'");
+    expect(body).toContain('openclaw:widget-theme');
+    expect(body).toContain("data.mode==='dark'");
+    expect(() => new Function(body)).not.toThrow();
+  });
+
+  test('主题脚本排在基线样式之后、其他脚本之前', () => {
+    const html = injectWidgetBaseline('<html><head></head><body></body></html>');
+    const styleAt = html.indexOf('data-nextwork-widget-baseline');
+    const vizAt = html.indexOf('data-nextwork-widget-viz-theme');
+    const capAt = html.indexOf('data-nextwork-widget-svg-cap');
+    expect(vizAt).toBeGreaterThan(styleAt);
+    expect(capAt).toBeGreaterThan(vizAt);
+  });
+});
+
+describe('readSvgWidgetAspect', () => {  const wrap = (svg: string, bodyClass = ' class="svg-widget"') =>
     `<!doctype html><html><head><style>svg{}</style></head><body${bodyClass}><script>1</script>${svg}<script>2</script></body></html>`;
 
   test('uses the inline max-width as display width and keeps the viewBox ratio', () => {
@@ -391,5 +447,59 @@ describe('readSvgWidgetAspect', () => {
     expect(readSvgWidgetAspect(wrap('<svg viewBox="0 0 680 340">', ''))).toBeNull();
     expect(readSvgWidgetAspect(wrap('<svg viewBox="0 0 0 340">'))).toBeNull();
     expect(readSvgWidgetAspect(wrap('<svg>'))).toBeNull();
+  });
+});
+
+describe('--viz-accent / --viz-font-serif（规范引用了但此前没有别名）', () => {
+  test('都定义到宿主令牌，随主题跟随', () => {
+    const style = buildWidgetBaselineStyle();
+    expect(style).toContain('--viz-accent:var(--accent)');
+    expect(style).toContain('--viz-accent-fill:var(--accent-fill)');
+    expect(style).toContain('--viz-font-serif:var(--font-body)');
+  });
+
+  test('规范正文里出现的每个 --viz-* 令牌都有定义（只改一处的失误在这里暴露）', () => {
+    const style = buildWidgetBaselineStyle();
+    const defined = new Set(
+      [...style.matchAll(/(--viz-[a-z0-9-]+)\s*:/g)].map(match => match[1]),
+    );
+    for (const hue of ['neutral', 'blue', 'teal', 'green', 'amber', 'coral', 'red', 'purple']) {
+      for (const level of [50, 100, 300, 500, 700, 900]) defined.add(`--viz-${hue}-${level}`);
+    }
+    const guidelinesDir = path.join(process.cwd(), 'resources', 'widget-guidelines');
+    const files = fs.readdirSync(guidelinesDir).filter(file => file.endsWith('.md'));
+    expect(files.length).toBeGreaterThan(0);
+    const missing: string[] = [];
+    // `--viz-bg-*` / `--viz-text-*` / `--viz-border-*` 是文档里指代一整族的写法，不是令牌。
+    const familyPrefix = /^--viz-(bg|text|border)-$/;
+    for (const file of files) {
+      const text = fs.readFileSync(path.join(guidelinesDir, file), 'utf8');
+      for (const match of text.matchAll(/--viz-[a-z0-9-]+/g)) {
+        if (familyPrefix.test(match[0])) continue;
+        if (!defined.has(match[0])) missing.push(`${file}: ${match[0]}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+});
+
+describe('排版与描边默认值对齐规范（2026-12-04，对标 WorkBuddy）', () => {
+  const style = buildWidgetBaselineStyle();
+
+  test('标题字号 h1 15 / h2 14 / h3 13，字重只用 500（覆盖引擎默认的 18/16/14 + 600）', () => {
+    expect(style).toContain('h1,h2,h3{font-weight:500}');
+    expect(style).toContain('h1{font-size:15px}h2{font-size:14px}h3{font-size:13px}');
+    expect(style).toContain('.metric{font-weight:500}');
+  });
+
+  test('表单控件与卡片边框 0.5px（引擎默认 1px）', () => {
+    expect(style).toContain('button,input,select,textarea,.card{border-width:0.5px}');
+  });
+
+  test('基线样式排在引擎样式之后，同优先级选择器才能覆盖', () => {
+    const engine = '<html><head><style>h1{font-size:18px}</style></head><body></body></html>';
+    const html = injectWidgetBaseline(engine);
+    expect(html.indexOf('data-nextwork-widget-baseline')).toBeGreaterThan(html.indexOf('h1{font-size:18px}'));
+    expect(html.indexOf('data-nextwork-widget-baseline')).toBeLessThan(html.indexOf('</head>'));
   });
 });

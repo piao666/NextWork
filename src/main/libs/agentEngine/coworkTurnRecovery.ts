@@ -294,6 +294,16 @@ export type TurnRetryEligibilityInput = {
    */
   danglingCanvasEmbed?: boolean;
   /**
+   * 本轮生成了卡片，最终正文却一个字都没有（2026-12-07 诊断包 9d5165d9 同族）：
+   * 模型调了 `show_widget`，卡片也落盘了，但收尾没有任何可见文字 —— 用户只看到一张
+   * 没有解释的卡片，而这一轮往往还问了别的问题（那部分同样没有答案）。
+   *
+   * 判据刻意取窄（adapter 的 collectUnreferencedCanvasViewIds 只看「正文为空」）：
+   * 正文有内容但没引用卡片不拦 —— 卡片本来就可以单独展示（例如用户只说「画个图」），
+   * 那种轮次重驱只会白跑一轮。引擎报 isError=false，只能由客户端自己判定。
+   */
+  unreferencedCanvasWidgets?: boolean;
+  /**
    * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
    * 卡片存在文字与线段/框重叠、文字越界等几何问题（判据见
    * canvasGeometryValidator）。与上面几条同族：引擎报 isError=false，只能由
@@ -413,6 +423,11 @@ export type TurnRecoveryPromptContext = {
    */
   danglingCanvasEmbedRefs?: string[];
   /**
+   * 本轮生成了卡片、最终正文却为空（2026-12-07）。判词要点名这些卡片的 `view.id`：
+   * 模型看不到「自己一个字没写」，点名后它才会用 embed 把卡片接进正文并补上说明。
+   */
+  unreferencedCanvasWidgetIds?: string[];
+  /**
    * 几何重驱那一轮没重画（2026-11-30 诊断包 ab1cc7b3）：模型零工具调用、正文照旧 embed 旧卡片。
    * 判词点名「上一轮没有调用 show_widget」—— 模型看不到自己漏了这一步。
    */
@@ -506,6 +521,10 @@ export function classifyTurnRetryFailure(
   // 正文 embed 悬空（2026-11-25）：同族 —— 模型没调 show_widget 却写了编造的 ref，
   // 重发时判词点名悬空的 ref，模型补调 show_widget 拿真实 view.id。
   if (input.danglingCanvasEmbed) return 'retryable';
+  // 本轮有卡片、正文为空（2026-12-07）：与上面几条同族 —— 引擎报「一切正常」，但用户
+  // 只拿到一张没有说明的卡片，这一轮的问题没有文字答案。重发时判词点名卡片 id，
+  // 模型补正文并 embed 它们。判据取窄到「正文为空」，所以不会误伤卡片单独展示的轮次。
+  if (input.unreferencedCanvasWidgets) return 'retryable';
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
@@ -788,6 +807,16 @@ export function buildTurnRecoveryDirective(
       + '如果不需要图，就删掉这条 embed 标记，只保留文字。',
     ]
     : [];
+  const unreferencedWidgetIds = context?.unreferencedCanvasWidgetIds?.filter(Boolean) ?? [];
+  const unreferencedWidgetHint = unreferencedWidgetIds.length
+    ? [
+      `【正文是空的】上一轮已经生成了下列可视化卡片：${unreferencedWidgetIds.map(ref => `\`${ref}\``).join('、')}，`
+      + '但最终回复里一个字都没有，用户只看到一张没有说明的卡片。'
+      + '这些卡片已经生成好了，**不要重新调用 `show_widget`**：请直接写最终正文，'
+      + '用 `[embed ref="<上面的 view.id>" /]` 把需要的卡片放进正文，并在正文里用文字回答用户这一轮问的每个问题'
+      + '（一条消息里有多个问题时逐条回答）；不需要的卡片可以不引用。',
+    ]
+    : [];
   const canvasRule = geometryScope
     ? [
         geometryScope.redrawCards.length
@@ -801,12 +830,20 @@ export function buildTurnRecoveryDirective(
         // 最终正文开头（「新 view.id：- 图1: cv_…，高度 420 … 只换 embed ref，不汇报修正过程。」）。
         '最终正文直接从给用户看的内容开始：不要先列 view.id 清单或高度，也不要复述本段提示。',
       ].filter(Boolean).join('\n')
-    : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
+    : unreferencedWidgetIds.length
+      // 2026-12-07：这一种重驱的起因是「卡片画好了、正文没写」，上一跳的卡片是好的 ——
+      // 下面那条「卡片已作废、必须重画」在这里正好说反了（模型会白白再画一遍）。改成
+      // 点名可以直接引用的真实 id，同时保留「禁止编造 id」这条底线。
+      ? [
+        `上一轮的卡片仍然有效，正文里只能引用这些 \`view.id\`：${unreferencedWidgetIds.map(ref => `\`${ref}\``).join('、')}；不要重新调用 \`show_widget\`。`,
+        '所有 `view.id` 必须来自上一轮真实生成的卡片，禁止编造。',
+      ].join('\n')
+      // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
       //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。
       // 重驱意味着上一跳的卡片引用全部作废 —— 必须重新调 show_widget 拿真实
       // view.id，不能凭记忆编。同时禁掉「汇报修正过程」：用户要的是最终结果，
       // 不是「已修正 X 处问题」的流水账（现场三跳正文全是这种汇报）。
-      '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
+      : '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
   const opener = geometryScope
     ? [
         '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
@@ -823,6 +860,7 @@ export function buildTurnRecoveryDirective(
         ...loopHint,
         ...failureHint,
         ...danglingEmbedHint,
+        ...unreferencedWidgetHint,
         '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
       ];
   return [

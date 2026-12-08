@@ -145,3 +145,46 @@ describe('carryOverChartColors（2026-11-25 改数据后丢了用户加深的柱
     expect(carryOverChartColors(bar(DEEP_A, DEEP_B), next)).toEqual({ code: next, fixed: 0 });
   });
 });
+
+describe('fixWidgetChartColors 只补缺失（2026-12-03：模型按规范选的配色不再被覆盖）', () => {
+  const bar = (fill: string) => `<svg viewBox="0 0 520 300" data-chart="bar" data-series="销售额">
+  <rect x="60" y="120" width="60" height="160" style="fill:${fill}" data-x="一月" data-y="160"/>
+  <rect x="180" y="60" width="60" height="220" data-x="二月" data-y="220"/>
+</svg>`;
+
+  test('模型写了颜色的柱保留；没写颜色的柱才补', () => {
+    const { code, fixed } = fixWidgetChartColors(bar('var(--viz-teal-500)'), undefined, { onlyMissing: true });
+    expect(fixed).toBe(1);
+    expect(paintOf(code, /<rect[^>]*data-x="一月"[^>]*>/, 'fill')).toBe('var(--viz-teal-500)');
+    // 「二月」没写颜色、又是最大值：按规范补强调色。
+    expect(paintOf(code, /<rect[^>]*data-x="二月"[^>]*>/, 'fill')).toBe(STRONG);
+  });
+
+  test('默认（不传 onlyMissing）仍是旧行为：统一改色', () => {
+    const { code } = fixWidgetChartColors(bar('var(--viz-teal-500)'));
+    expect(paintOf(code, /<rect[^>]*data-x="一月"[^>]*>/, 'fill')).toBe(SOFT);
+  });
+
+  test('饼图相邻段同色是硬错误：即使写了颜色也重排', () => {
+    const pie = `<svg viewBox="0 0 520 300" data-chart="pie">
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-purple-500)" stroke-width="44" stroke-dasharray="207.4 628.3" data-x="A" data-y="100"/>
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-purple-500)" stroke-width="44" stroke-dasharray="165.5 628.3" stroke-dashoffset="-209.4" data-x="B" data-y="80"/>
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-amber-500)" stroke-width="44" stroke-dasharray="249.3 628.3" stroke-dashoffset="-376.9" data-x="C" data-y="120"/>
+</svg>`;
+    const { code, fixed } = fixWidgetChartColors(pie, undefined, { onlyMissing: true });
+    expect(fixed).toBeGreaterThan(0);
+    const strokeOf = (x: string) => paintOf(code, new RegExp(`<circle[^>]*data-x="${x}"[^>]*>`), 'stroke');
+    expect(strokeOf('A')).not.toBe(strokeOf('B'));
+    // 首尾相接的两段也不能同色
+    expect(strokeOf('A')).not.toBe(strokeOf('C'));
+  });
+
+  test('饼图相邻段都不同色：模型配色原样保留', () => {
+    const pie = `<svg viewBox="0 0 520 300" data-chart="pie">
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-teal-500)" stroke-width="44" stroke-dasharray="207.4 628.3" data-x="A" data-y="100"/>
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-amber-500)" stroke-width="44" stroke-dasharray="165.5 628.3" stroke-dashoffset="-209.4" data-x="B" data-y="80"/>
+  <circle cx="260" cy="130" r="100" fill="none" stroke="var(--viz-purple-500)" stroke-width="44" stroke-dasharray="249.3 628.3" stroke-dashoffset="-376.9" data-x="C" data-y="120"/>
+</svg>`;
+    expect(fixWidgetChartColors(pie, undefined, { onlyMissing: true })).toEqual({ code: pie, fixed: 0 });
+  });
+});

@@ -8579,6 +8579,13 @@ if (!gotTheLock) {
       path.join(app.getAppPath(), 'SKILLs'),
       path.join(process.resourcesPath ?? '', 'SKILLs'),
     ],
+    // 2026-12-03：出图规范正文改由 resources/widget-guidelines/*.md 承载
+    // （对标 dsh-inline-visualizer 的 _core + 模块装配）。读不到时 runtime 退回
+    // 旧的 visualization-guide 全文，不会让出图整体失效。
+    getGuidelinesRoots: () => [
+      path.join(app.getAppPath(), 'resources', 'widget-guidelines'),
+      path.join(process.resourcesPath ?? '', 'resources', 'widget-guidelines'),
+    ],
   });
   getMcpRuntime().setWidgetRenderHandler((request, signal) => widgetRenderService.handle(request, signal));
 

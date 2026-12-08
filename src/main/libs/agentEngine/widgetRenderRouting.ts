@@ -29,11 +29,51 @@ export const WidgetBriefMarker = {
   MoreWidgets: '用户要求多图',
   /** 可选行：用户给了具体步骤或要求完整 / 详细流程时写「是」，判定上限从 3 放宽到 4。 */
   DetailedFlow: '用户要求完整流程',
+  /** 可选行：本张图走哪个模块（diagram / chart / mockup / interactive / art），值不是「是 / 否」。 */
+  Module: '模块',
 } as const;
+
+/**
+ * 出图模块（2026-12-03 P0，对标 dsh-inline-visualizer 的 diagram / chart / mockup /
+ * interactive / art）。**格式由模块决定，不由出图模型猜**：主模型写说明书时按场景点名，
+ * 出图模型照做。判定顺序与 turnCapabilityPrompt 的「模块选择」段逐条对应。
+ */
+export const WidgetModule = {
+  Diagram: 'diagram',
+  Chart: 'chart',
+  Mockup: 'mockup',
+  Interactive: 'interactive',
+  Art: 'art',
+} as const;
+export type WidgetModule = typeof WidgetModule[keyof typeof WidgetModule];
+
+const WIDGET_MODULES = new Set<string>(Object.values(WidgetModule));
+
+/** 走 HTML 的模块：出图后不跑任何 SVG 几何校验与修正（见 widgetRenderKind）。 */
+export const isHtmlWidgetModule = (module: WidgetModule | null | undefined): boolean =>
+  module === WidgetModule.Mockup || module === WidgetModule.Interactive;
+
+/**
+ * 读说明书里的「模块: mockup」行。缺行返回 null（按代码形态推断，见 widgetRenderKind）。
+ * 认不出的值同样返回 null —— 拼错不该悄悄改变出图路径。
+ */
+export const parseWidgetModule = (brief: string): WidgetModule | null => {
+  // 冒号后可能紧跟加粗收尾（`**模块：** mockup`），一并跳过，否则整个模块行读不到。
+  const re = new RegExp(`^[\\s>*-]*${WidgetBriefMarker.Module}\\s*[:：]\\s*[*_\`\\s]*([a-zA-Z]+)`, 'm');
+  const value = re.exec(brief)?.[1]?.trim().toLowerCase();
+  return value && WIDGET_MODULES.has(value) ? value as WidgetModule : null;
+};
 
 export type ParsedWidgetInput =
   | { kind: 'code' }
-  | { kind: 'brief'; revision: boolean; dissatisfied: boolean; moreWidgets: boolean; brief: string };
+  | {
+    kind: 'brief';
+    revision: boolean;
+    dissatisfied: boolean;
+    moreWidgets: boolean;
+    module: WidgetModule | null;
+    brief: string;
+  };
 
 const YES_PATTERN = /^(?:是|yes|true|y)$/i;
 
@@ -47,11 +87,17 @@ const readMarker = (text: string, marker: string): boolean | null => {
 /**
  * 主模型的 `widget_code` 已经是完整图形代码时原样放行（主模型没按说明书写 —— 不坏，
  * 只是这张图不是 flash 画的）；否则当作说明书。
+ *
+ * 2026-12-03 P0：mockup / interactive 模块的 HTML 片段按规范以 `<h2 class="sr-only">` 开头，
+ * 也常以 `<article>` / `<ul>` / `<form>` 等块级标签开头；只认 div / section 时这类片段被当成
+ * 「抽不到代码」，出图直接失败。
  */
+const WIDGET_CODE_START_RE = /^<(?:svg|!doctype|html|div|section|main|style|canvas|article|aside|header|nav|ul|ol|form|table|h[1-6])\b/i;
+
 export const looksLikeWidgetCode = (input: string): boolean => {
   const text = input.trim();
   if (!text.startsWith('<')) return false;
-  return /^<(?:svg|!doctype|html|div|section|main|style|canvas)\b/i.test(text)
+  return WIDGET_CODE_START_RE.test(text)
     || /<svg[\s>]/i.test(text.slice(0, 400));
 };
 
@@ -63,6 +109,7 @@ export const parseWidgetInput = (input: string): ParsedWidgetInput => {
     revision: readMarker(brief, WidgetBriefMarker.Revision) === true,
     dissatisfied: readMarker(brief, WidgetBriefMarker.Dissatisfied) === true,
     moreWidgets: readMarker(brief, WidgetBriefMarker.MoreWidgets) === true,
+    module: parseWidgetModule(brief),
     brief,
   };
 };
@@ -227,6 +274,13 @@ export const extractWidgetCode = (reply: string): string | null => {
   const text = reply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   const fence = /```(?:svg|html|xml)?\s*\n([\s\S]*?)```/i.exec(text);
   const candidate = (fence ? fence[1] : text).trim();
+  // 2026-12-03 P0：HTML 卡片（mockup / interactive）里允许内联小图标（`<svg>` 画箭头 / 图标）。
+  // 原先「有 svg 就返回 svg 块」，一张资讯卡片会被截成只剩那个图标。现在先认「整段就是一个
+  // HTML 片段」：以 HTML 块级标签开头、以闭合标签结尾，且不是以 `<svg` 开头。
+  if (WIDGET_CODE_START_RE.test(candidate) && !/^<svg[\s>]/i.test(candidate)
+    && /<\/[a-z][^>]*>\s*$/i.test(candidate)) {
+    return candidate;
+  }
   const svg = /<svg[\s>][\s\S]*<\/svg>/i.exec(candidate);
   const html = /<(?:!doctype html|html)[\s\S]*<\/html>/i.exec(candidate);
   if (html && (!svg || html.index <= svg.index)) return html[0].trim();
@@ -274,6 +328,9 @@ export const countBriefFlowDecisions = (brief: string): number => {
 
 /** 超预算时返回给主模型的退回理由；不超或不是流程图返回 null。 */
 export const checkFlowBriefBudget = (title: string | undefined, brief: string): string | null => {
+  // HTML 模块（mockup / interactive）不受流程图判定预算约束：循环流程按规范就该用 HTML 步进器
+  // 画，不存在「出图模型推不完连线」的问题；照拦会让这类说明书永远退不回、出不了图。
+  if (isHtmlWidgetModule(parseWidgetModule(brief))) return null;
   if (!FLOW_BRIEF_RE.test(`${title ?? ''}\n${brief}`)) return null;
   const detailed = readMarker(brief, WidgetBriefMarker.DetailedFlow) === true;
   const limit = detailed ? MAX_DETAILED_FLOW_DECISIONS : MAX_FLOW_DECISIONS;
