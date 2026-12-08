@@ -33,11 +33,25 @@ export const notifySkinChanged = (): void => {
   });
 };
 
+let skinAssetHandler: ReturnType<typeof createSkinProtocolHandler> | undefined;
+let skinProtocolRegistered = false;
+
+// Chromium captures available protocol handlers when the renderer is created.
+// Register before the migration window, but bind the store only after migration.
+export function registerSkinAssetProtocol(): void {
+  if (skinProtocolRegistered) return;
+  protocol.handle(SkinProtocol.Scheme, request => skinAssetHandler
+    ? skinAssetHandler(request)
+    : new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } }));
+  skinProtocolRegistered = true;
+}
+
 export function registerSkinElectronIntegration(store: SkinStore): void {
-  protocol.handle(SkinProtocol.Scheme, createSkinProtocolHandler({
+  skinAssetHandler = createSkinProtocolHandler({
     rootDir: store.rootDir,
     resolveAsset: (skinId, slot) => store.resolveProtocolAsset(skinId, slot),
-  }));
+  });
+  registerSkinAssetProtocol();
 
   ipcMain.handle(SkinIpc.GetActive, async (): Promise<SkinGetActiveResponse> => {
     try {

@@ -555,8 +555,8 @@ import {
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionIn, clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, readMediaTaskRequestedDurationSeconds as readMediaTaskRequestedDurationSecondsIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, rememberMediaTaskRequestedDurationSeconds as rememberMediaTaskRequestedDurationSecondsIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
-import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
+import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
@@ -588,11 +588,11 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   OpenClawConfigSyncDeferral,
   shouldDeferConfigSyncForGatewayStartup,
 } from './libs/openclawConfigSyncDeferral';
-import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
   onHardRestartSettled,
@@ -7408,7 +7408,7 @@ const readMediaTaskRequestedDurationSeconds = (
 const readPersistedVideoDurationSeconds = async (filePath: unknown): Promise<number | undefined> => {
   if (typeof filePath !== 'string' || !filePath) return undefined;
   try {
-    const { readFile, open } = await import('node:fs/promises');
+    const { open } = await import('node:fs/promises');
     // mvhd 在 moov 的开头，而 moov 可能在文件头也可能在文件尾。先读文件头，
     // 读不到再读文件尾；绝大部分 mp4 这两处之一就能覆盖，不必把整个文件读进内存。
     const readRegion = async (handle: Awaited<ReturnType<typeof open>>, start: number, end: number) => {
@@ -20976,7 +20976,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: default project dir ensured');
 
     // 注册 localfile:// 自定义协议，用于安全加载本地媒体文件。
-    protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
+    // The migration bootstrap may have registered this before creating its window.
+    if (!await protocol.isProtocolHandled(ArtifactPreviewProtocol.LocalFile)) {
+      protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
+    }
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     // 首帧主题注入优先皮肤外观：在 createWindow 前预读激活皮肤（renderer 皮肤同步

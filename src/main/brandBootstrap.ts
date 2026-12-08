@@ -7,10 +7,12 @@ import { ArtifactPreviewProtocol } from '../shared/artifactPreview/constants';
 import { BrandMigrationPhase, type BrandMigrationProgress } from '../shared/branding/migration';
 import { SkinProtocol } from '../shared/skin/constants';
 import { APP_NAME, DB_FILENAME } from './appConstants';
+import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { setLanguage, t } from './i18n';
 import { prepareBrandBrowserSession } from './libs/brandBrowserSession';
-import { findBrandMigrationSource } from './libs/brandDataMigration';
+import { findBrandMigrationSource, resolveMigratedBrandPath } from './libs/brandDataMigration';
 import { hasBrandMigrationWindow, setBrandMigrationState, showBrandMigrationWindow } from './libs/brandMigrationWindow';
+import { registerSkinAssetProtocol } from './skins/registerSkinElectron';
 
 const appDataRoot = app.getPath('appData');
 const targetPath = path.join(appDataRoot, APP_NAME);
@@ -51,6 +53,11 @@ async function start(): Promise<void> {
   if (migrating) {
     await app.whenReady();
     app.configureHostResolver({ enableBuiltInResolver: true, secureDnsMode: 'off' });
+    // Resource handlers must exist before the renderer that main.ts will reuse.
+    registerSkinAssetProtocol();
+    protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(
+      request, filePath => resolveMigratedBrandPath(filePath, targetPath),
+    ));
     await showBrandMigrationWindow();
   }
   await new Promise<void>((resolve, reject) => {
