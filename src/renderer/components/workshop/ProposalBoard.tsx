@@ -84,7 +84,7 @@ interface ProposalBoardProps {
   /** 「修改」被锁时点下去的回调（用户要求「禁用 + 点击时给消息」，见 ProposalDetail）。 */
   onAdjustBlocked?: () => void;
   /** 「采纳 / 不采纳」被锁时点下去的回调（1130 用户口径，与 ProposalDetail 同款，理由见那边）。 */
-  onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
+  onActionBlocked?: (reason: ProposalActionBlockedReason, proposalId: string) => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
   /**
    * 【2026-12-07 用户定方案】卡片**上方**的内容（现在放的是「N 个 SKILLS 等待中」计数行）。
@@ -847,7 +847,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                 <>
                   <button
                     type="button"
-                    onClick={() => (canAct ? onSkip(current) : onActionBlocked?.(blockedReason))}
+                    onClick={() => (canAct ? onSkip(current) : onActionBlocked?.(blockedReason, current.id))}
                     // 【1130 修】与 ProposalDetail 同一口径：不用原生 `disabled`，用 aria-disabled +
                     // 灰化 + onClick 拦一道 —— 置灰后点了要有一句话。理由见 ProposalDetail。
                     aria-disabled={!canAct}
@@ -871,7 +871,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => (canAct ? onUse(current) : onActionBlocked?.(blockedReason))}
+                    onClick={() => (canAct ? onUse(current) : onActionBlocked?.(blockedReason, current.id))}
                     // 同「不采纳」：aria-disabled + onClick 拦一道，见上。
                     aria-disabled={!canAct}
                     className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90${proposalActionBlockedClass(canAct)}`}

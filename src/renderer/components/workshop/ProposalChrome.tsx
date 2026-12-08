@@ -42,8 +42,20 @@ export const PROPOSAL_ACTION_BUTTON_CLASS =
  * 里后三个条件任一为假就置灰。这里把「是哪一个」带回调给父组件，好按原因说话 ——
  * 用户原话：「置灰真的不能点，需要提示消息」。判定顺序 = 用户最能自己解决的原因优先：
  * 修改任务在跑（等它结束就好）> 读不到提案信息（稍后重试 / 翻卡重读）> 有操作在进行中。
+ *
+ * 回调的第二个参数是**被点的这条提案的 id**（2026-12-08 加）：同一个原因代号下，
+ * 「读不到提案信息」还要按这条提案的重试状态细分成两种说法，工坊页需要知道是哪条。
  */
 export type ProposalActionBlockedReason = 'revision-running' | 'revision-hash-missing' | 'busy';
+
+/**
+ * 【2026-12-08 测试机 1.2.3】读不到提案详情、且自动重试已用尽时的一句话。
+ *
+ * 「提案信息还没读取到，请稍后重试」适用于系统正在自动重试的情况（等一会儿按钮会自己亮）。
+ * 重试到上限仍读不到时，等下去不会有变化，要告诉用户下一步怎么做。
+ * 这句替换上面 `'revision-hash-missing'` 那条，由工坊页按提案的重试状态二选一播报。
+ */
+export const PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE = '提案信息读取失败，请重新进入进化工坊后再试';
 
 /**
  * 各原因对应的一句话。**只在这里写一遍**（`ProposalBoard` 与 `ProposalDetail` 两副壳共用）。

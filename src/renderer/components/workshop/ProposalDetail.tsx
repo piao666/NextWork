@@ -88,7 +88,7 @@ interface ProposalDetailProps {
    * 失败一条不弹」不冲突 —— 那条管的是动作的**结果**，这里不碰结果。
    * 参数 = 具体是哪个条件把 `canAct` 压成 false（判定在本组件里，见 `blockedReason`）。
    */
-  onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
+  onActionBlocked?: (reason: ProposalActionBlockedReason, proposalId: string) => void;
   onReject: (entry: SkillProposalManifestEntry) => void;
   /**
    * 【2026-11-18 自进化 S4】「回退」：已应用提案退回上一版本（V4→V3→…逐级，
@@ -493,7 +493,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
           <>
             <button
               type="button"
-              onClick={() => (canAct ? onReject(entry) : onActionBlocked?.(blockedReason))}
+              onClick={() => (canAct ? onReject(entry) : onActionBlocked?.(blockedReason, entry.id))}
               // 【1130 修】「采纳 / 不采纳」从原生 disabled 改成 aria-disabled + onClick 里拦一道，
               // 与「修改」同一写法。理由（生产 1.2.0 现场）：原生 disabled 的按钮不触发 click，
               // 置灰后用户去点**没有任何反应**，只有悬停才有一句技术用语
@@ -522,7 +522,7 @@ const ProposalDetail: React.FC<ProposalDetailProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => (canAct ? onApply(entry) : onActionBlocked?.(blockedReason))}
+              onClick={() => (canAct ? onApply(entry) : onActionBlocked?.(blockedReason, entry.id))}
               // 同「不采纳」：aria-disabled + onClick 拦一道，见上。
               aria-disabled={!canAct}
               className={`${PROPOSAL_ACTION_BUTTON_CLASS} bg-foreground text-background transition-opacity hover:opacity-90${proposalActionBlockedClass(canAct)}`}
