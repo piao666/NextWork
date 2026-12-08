@@ -11,6 +11,7 @@ import {
   parseCoworkErrorDetail,
   sanitizeCoworkErrorBrandText,
 } from '../../../shared/cowork/errorDetail';
+import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import { parseOpenClawCronSessionKey } from '../../../shared/cowork/openclawCronSessionKey';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
@@ -170,6 +171,12 @@ export interface ActiveCoworkError {
     skillIds?: string[];
     kitIds?: string[];
     imageAttachments?: CoworkImageAttachment[];
+    /**
+     * 出错那条 user 消息落库时留下的**预览图**（2026-12-08）。落库消息里只有它、没有
+     * imageAttachments，所以重试要带回原图只能按它上面的 localPath 重新读文件 —— 见
+     * restoreImageAttachments。
+     */
+    imageAttachmentPreviews?: CoworkImageAttachmentPreview[];
     selectedTextSnippets?: CoworkSelectedTextSnippet[];
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   };
@@ -200,18 +207,6 @@ export interface ActiveCoworkError {
    * 也不改成「用普通对话继续」—— 那会得到不一样的结果。
    */
   cronAgentDeleted: boolean;
-  /**
-   * 这条报错上 warning 时**不显示「重试」按钮**（2026-12-07）。
-   *
-   * 只对模型响应超时 / 网络中断这两类为真：它们的文案是「稍后再试，或更换其他模型」，
-   * 2026-10-22 用户拍板「这块友好提示不要出现点击重试」—— 那颗按钮重发的是**整轮**，
-   * 而这类失败原样重发往往再撞一次，给它等于给了个假出路。
-   *
-   * 2026-12-07 的变化只在**位置**：这类失败此前为了躲开那颗按钮，被落成不带
-   * metadata.error 的中性提示，结果连 warning 都不弹（见 isFailureNoticeMessage）。
-   * 现在它照常上 warning，只是不带按钮。
-   */
-  retrySuppressed: boolean;
 }
 
 const DETAIL_LINE_MAX_CHARS = 240;
@@ -308,8 +303,9 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
  * 落成**不带 metadata.error** 的中性提示 —— 副作用是它不再被当成报错：warning 不弹，
  * 底部那行「任务执行失败」又因为「warning 没弹」而照常显示，于是并排两条。
  *
- * 2026-12-07 起这类失败**同样上 warning**，只是 warning 上不带「重试」按钮（见
- * ActiveCoworkError.retrySuppressed）。它们算失败，所以在这里被认作报错。
+ * 2026-12-07 起这类失败**同样上 warning**。warning 上的「重试」按钮 2026-12-08 恢复
+ * （此前 12-07 ~ 12-08 之间不带，用户拍板「要重试按钮」）：重试现在会带上原图，
+ * 超时后点它就是重做刚才失败的那一轮。它们算失败，所以在这里被认作报错。
  *
  * ⚠️ 名单只有这两个，别顺手加：别的只带 errorKey 的消息都是成功/中性告知。
  */
@@ -2024,12 +2020,12 @@ export const resolveActiveCoworkError = (
         skillIds: retrySource?.metadata?.skillIds,
         kitIds: retrySource?.metadata?.kitIds,
         imageAttachments: retrySource?.metadata?.imageAttachments,
+        imageAttachmentPreviews: retrySource?.metadata?.imageAttachmentPreviews,
         selectedTextSnippets: retrySource?.metadata?.selectedTextSnippets,
         browserAnnotations: retrySource?.metadata?.browserAnnotations,
       },
       cronJobId: resolveCronJobId(errorGroup, retrySource),
       cronAgentDeleted: errorGroup.some(isCronAgentDeletedMessage),
-      retrySuppressed: errorGroup.some(isFailureNoticeMessage),
     };
   }
 

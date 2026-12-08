@@ -4,12 +4,13 @@ import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 
 test('aligns technical detail text with the title and model summary', () => {
   const html = renderToStaticMarkup(
-    <CoworkModelErrorNotice title="请求超时" detailLine="test-model" detailText="服务商: test-provider" />,
+    <CoworkModelErrorNotice title="请求超时" detailLine="test-model" detailText="服务商: test-provider" onRetry={() => {}} />,
   );
 
   expect(html).toContain('flex items-start gap-2');
@@ -24,14 +25,14 @@ test('aligns technical detail text with the title and model summary', () => {
 
 test('uses the requested hover background only for the technical detail copy button', () => {
   const html = renderToStaticMarkup(
-    <CoworkModelErrorNotice title="Error" detailText="Technical details" />,
+    <CoworkModelErrorNotice title="Error" detailText="Technical details" onRetry={() => {}} />,
   );
   expect(html).toContain('class="absolute [&amp;&gt;button:hover]:bg-[#F7CFCF]"');
   expect(html).toContain('text-[#8F5858]');
 });
 
 test('extends the error background underneath the composer rounded corners', () => {
-  const html = renderToStaticMarkup(<CoworkModelErrorNotice title="请求超时" />);
+  const html = renderToStaticMarkup(<CoworkModelErrorNotice title="请求超时" onRetry={() => {}} />);
   expect(html).toContain('class="-mb-4"');
   expect(html).toContain('border-radius:16px 16px 0px 0px');
   expect(html).toContain('background:#FFF6F6');
@@ -66,10 +67,28 @@ test('输出长度上限的按钮已下线：错误条只剩「重试」', () =>
   expect(html).not.toContain(`>${i18nService.t('coworkOutputLimitNewChat')}<`);
 });
 
-test('不传 onRetry 时不渲染任何按钮（纯告知形态，如模型切换失败）', () => {
-  const html = renderToStaticMarkup(<CoworkModelErrorNotice title="模型切换失败" />);
+/**
+ * 「warning 组件必须要有重试按钮」（2026-12-08 用户拍板）。
+ *
+ * 此前组件有两种形态：带重试 / 不带重试（纯告知，如模型切换失败）。而「不带」正是按钮
+ * 反复消失的口子 —— 2026-12-08 09:10 的提交 e673f024d 借它把模型响应超时 / 网络中断的
+ * 按钮摘掉，线上 1.2.3 里超时后输入框上方只剩一句「稍后再试，或更换其他模型」和一块
+ * 空白，用户问「我的 warning 组件原来自带的重试按钮没了？」。
+ *
+ * 这条把「按钮恒在」钉住，用的正是线上那个标题：哪怕这条报错没有可重发的上一条消息，
+ * 按钮也必须在。哪种报错点下去做什么由调用方决定，不再靠摘掉按钮来表达。
+ */
+test('模型响应超时这类纯告知的 warning 上也有「重试」按钮', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice
+      title={i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice)}
+      detailText="raw error"
+      onRetry={() => {}}
+    />,
+  );
 
-  expect(html).not.toContain(`>${i18nService.t('retry')}<`);
+  expect(html).toContain('模型响应超时，稍后再试，或更换其他模型。');
+  expect(html).toContain(`>${i18nService.t('retry')}<`);
   expect(html).not.toContain(`>${i18nService.t('coworkOutputLimitNewChat')}<`);
 });
 

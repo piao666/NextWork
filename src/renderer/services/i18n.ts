@@ -2610,6 +2610,9 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     coworkErrorSessionStartFailed: '会话启动失败：{error}',
     coworkErrorSessionContinueFailed: '发送消息失败：{error}',
     coworkModelSwitchFailed: '模型切换失败，请稍后重试。',
+    // 2026-12-08：warning 上恒有「重试」按钮。模型切换失败不是「某一轮对话挂了」，没有
+    // 上一条消息可重发 —— 点「重试」做的是把光标交回输入框并提示用户重新选一次模型。
+    coworkModelSwitchRetryHint: '请重新选择模型后再发送。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     // 2026-09-28 改文案。尾句原文案是「如果问题持续出现，请检查模型配置」，等于把
     // 人支去查模型 —— 可这条是**未归类**的通用兜底，原因可能是网络、引擎、超时，
@@ -7691,6 +7694,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     coworkErrorSessionStartFailed: 'Failed to start session: {error}',
     coworkErrorSessionContinueFailed: 'Failed to send message: {error}',
     coworkModelSwitchFailed: 'Failed to switch model. Please try again later.',
+    coworkModelSwitchRetryHint: 'Please choose a model again, then send your message.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     // Changed 2026-09-28 — see the Chinese entry above: this key is the
     // *unclassified* fallback, so the old "check your model configuration" tail

@@ -50,7 +50,7 @@ describe('模型响应超时的中性提示（2026-12-07）', () => {
     expect(isCoworkErrorBearingMessage(notice)).toBe(true);
   });
 
-  test('是最新的报错时上抬 warning，且不显示「重试」按钮', () => {
+  test('是最新的报错时上抬 warning，且照常显示「重试」按钮', () => {
     const active = resolveActiveCoworkError([
       message({ id: 'u1', type: 'user', content: '查询张尊桥上周的考勤' }),
       modelResponseTimeoutNotice('n-timeout'),
@@ -58,8 +58,9 @@ describe('模型响应超时的中性提示（2026-12-07）', () => {
     expect(active).not.toBeNull();
     expect(active?.messageId).toBe('n-timeout');
     expect(active?.title).toBe('模型响应超时，稍后再试，或更换其他模型。');
-    // 2026-10-22 用户拍板：这类失败不要出现「点击重试」。
-    expect(active?.retrySuppressed).toBe(true);
+    // 2026-12-08 用户拍板：这类失败恢复「重试」按钮（重试会带回原图），不再有隐藏按钮的标记。
+    expect(active).not.toHaveProperty('retrySuppressed');
+    expect(active?.cronAgentDeleted).toBe(false);
   });
 
   test('网络中断的中性提示同口径', () => {
@@ -74,7 +75,44 @@ describe('模型响应超时的中性提示（2026-12-07）', () => {
       notice,
     ]);
     expect(active?.messageId).toBe('n-network');
-    expect(active?.retrySuppressed).toBe(true);
+    expect(active).not.toHaveProperty('retrySuppressed');
+  });
+
+  test('超时那一轮带了附件：重试载荷里留有预览图，重试据此读回原图', () => {
+    // 2026-12-08 线上现场（诊断包「合同内容整理(续1)」）：带 10 页 PDF 的那一轮超时，之后
+    // 重发出去的请求里一张图都没有，模型回「没有看到附件」。落库的 user 消息里只有预览图
+    // （没有 imageAttachments），所以重试能否带回原图，取决于这里有没有把预览图带上。
+    const previews = [
+      {
+        name: '合同.pdf',
+        mimeType: 'image/webp',
+        base64Data: 'AAAA',
+        originalMimeType: 'image/png',
+        originalSizeBytes: 10,
+        localPath: 'D:\\docs\\合同.pdf',
+        isPreview: true as const,
+      },
+      {
+        name: '合同.pdf',
+        mimeType: 'image/webp',
+        base64Data: 'BBBB',
+        originalMimeType: 'image/png',
+        originalSizeBytes: 10,
+        localPath: 'D:\\docs\\合同.pdf',
+        isPreview: true as const,
+      },
+    ];
+    const active = resolveActiveCoworkError([
+      message({
+        id: 'u1',
+        type: 'user',
+        content: '根据附件用一段话整理合同交付内容，50~100字',
+        metadata: { imageAttachmentPreviews: previews },
+      }),
+      modelResponseTimeoutNotice('n-timeout'),
+    ]);
+    expect(active?.retryPrompt).toBe('根据附件用一段话整理合同交付内容，50~100字');
+    expect(active?.retryPayload.imageAttachmentPreviews).toEqual(previews);
   });
 
   test('之后用户又发了消息 → 它成为历史，warning 收掉（回到对话流的文本卡）', () => {
