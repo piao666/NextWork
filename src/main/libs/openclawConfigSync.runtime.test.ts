@@ -680,22 +680,17 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(sync.sync('skill-discovery-limits').ok).toBe(true);
 
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(config.skills.limits.maxCandidatesPerRoot).toBeGreaterThan(300);
-    expect(config.skills.limits.maxSkillsLoadedPerSource).toBeGreaterThan(283);
-    expect(config.skills.limits).not.toHaveProperty('maxSkillsInPrompt');
-    expect(config.skills.limits).not.toHaveProperty('maxSkillsPromptChars');
+    expect(config.skills.limits).toEqual({ maxCandidatesPerRoot: 35000, maxSkillsLoadedPerSource: 30000 });
   });
 
   test('keeps the raised skill discovery limits in the minimal config', async () => {
     const sync = await createSync();
     sync.sync('initial-skill-discovery-limits');
-    const full = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     mockRuntimeState.rawApiConfig.config = null;
 
     expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
     const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    expect(minimal.skills.limits).toEqual(full.skills.limits);
-    expect(minimal.skills.limits.maxSkillsLoadedPerSource).toBeGreaterThan(283);
+    expect(minimal.skills.limits).toEqual({ maxCandidatesPerRoot: 35000, maxSkillsLoadedPerSource: 30000 });
   });
 
   // 2026-11-09 fengyan 机（dev 包 + 未含 runRetentionDays 补丁的旧 schema runtime）：

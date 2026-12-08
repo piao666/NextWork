@@ -711,9 +711,12 @@ const DISABLED_MANAGED_SKILL_NAMES = Object.entries(MANAGED_SKILL_ENTRY_OVERRIDE
 // lost 83 regular skills including pdf/xlsx/web-search, and those skills never reached the
 // run snapshot, so their usage was never recorded. Both limits must be raised together:
 // `maxCandidatesPerRoot` is checked before loading and would otherwise cut at 300.
+// The load limit far exceeds the skill counts we expect to ship, so it should not need
+// another client release. Note the engine still reads at most 10,000 entries under one
+// skills root (DEFAULT_MAX_RAW_ENTRIES_PER_DIRECTORY_SCAN), which is the effective ceiling.
 const MANAGED_SKILL_LOAD_LIMITS = {
-  maxCandidatesPerRoot: 2500,
-  maxSkillsLoadedPerSource: 2000,
+  maxCandidatesPerRoot: 35000,
+  maxSkillsLoadedPerSource: 30000,
 } as const;
 
 /**
