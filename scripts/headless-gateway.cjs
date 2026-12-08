@@ -5,7 +5,7 @@ const os = require('node:os');
 
 const RUNTIME = path.join(__dirname, '..', 'vendor', 'openclaw-runtime', 'win-x64');
 const EXE = path.join(__dirname, '..', 'node_modules', 'electron', 'dist', 'electron.exe');
-const BASE = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'NextWorkDev', 'openclaw');
+const BASE = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'KoniKoniDev', 'openclaw');
 const STATE = path.join(BASE, 'state');
 const PORT = Number(process.env.HL_PORT || '19877');
 const TOKEN = process.env.HL_TOKEN || 'headless-test-token';

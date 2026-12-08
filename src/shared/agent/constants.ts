@@ -59,7 +59,7 @@ export const LegacyAgentName = {
 } as const;
 
 export const DefaultAgentProfile = {
-  Name: 'NextWork',
+  Name: 'KoniKoni',
 } as const;
 
 export const LegacyDefaultAgentProfile = {

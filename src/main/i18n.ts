@@ -19,6 +19,10 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    brandMigrationTitle: '正在准备你的 KoniKoni',
+    brandMigrationProgress: '正在迁移历史数据\n\n完成后将自动打开 KoniKoni，请稍候，不要关闭电脑。',
+    brandMigrationFailedTitle: 'KoniKoni 数据迁移未完成',
+    brandMigrationFailedBody: '原数据仍然保留。请关闭旧版应用，检查磁盘空间和目录权限后重试。如果新旧目录都已有数据，请保留两份并联系支持人员。请勿删除旧数据目录。',
     localKbDirectoryChanged: '整理期间目录有变动，请重新整理。',
     localKbUndoUnavailable: '目录在整理后又有改动，或者已经撤回过，不能再撤回。',
     // 知识审计：本地文档解析子进程（P0-4-1），并作为任务失败原因展示。
@@ -37,16 +41,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...imageEditingTranslations.zh,
     ...mediaTranslations.zh,
     // Tray menu
-    trayShowWindow: '打开 NextWork',
+    trayShowWindow: '打开 KoniKoni',
     trayNewTask: '新建任务',
     trayViewCompletedTask: '查看完成的任务',
-    trayCompletedTaskTooltip: 'NextWork - {count} 个任务已完成',
+    trayCompletedTaskTooltip: 'KoniKoni - {count} 个任务已完成',
     traySettings: '设置',
     trayQuit: '退出',
 
     // Quit confirmation (native dialog shown on user-initiated quit)
-    appQuitConfirmTitle: '退出 NextWork？',
-    appQuitConfirmDetail: 'NextWork 关闭期间，定时任务不会运行，也无法回复 IM 消息。',
+    appQuitConfirmTitle: '退出 KoniKoni？',
+    appQuitConfirmDetail: 'KoniKoni 关闭期间，定时任务不会运行，也无法回复 IM 消息。',
     appQuitConfirmQuit: '退出',
     appQuitConfirmCancel: '取消',
     taskCompletionNotificationTitle: '任务已完成',
@@ -75,7 +79,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     computerUseAskUserDenyDescription: '不允许此应用。',
 browserCredentialApprovalHeader: '保存的登录信息',
     browserCredentialApprovalTitle: '允许 Agent 自动登录',
-    browserCredentialApprovalSubtitle: 'NextWork 将在隔离页面中填写，密码不会提供给 Agent。',
+    browserCredentialApprovalSubtitle: 'KoniKoni 将在隔离页面中填写，密码不会提供给 Agent。',
     browserCredentialApprovalQuestion: '是否允许 Agent 使用账号 {username} 登录 {origin}？',
     browserCredentialApprovalReason: 'Agent 给出的原因：{reason}',
     browserCredentialApprovalAllow: '允许并继续',
@@ -84,7 +88,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     browserCredentialApprovalDenyDescription: '不使用保存的登录信息',
     browserCredentialSelectionQuestion: '选择允许 Agent 用于登录 {origin} 的账号',
     browserCredentialSelectionTitle: '选择登录账号',
-    browserCredentialSelectionSubtitle: '选定后，NextWork 将自动完成账号密码填写。',
+    browserCredentialSelectionSubtitle: '选定后，KoniKoni 将自动完成账号密码填写。',
     browserCredentialSelectionDescription: '使用该账号继续登录',
     contextMenuCut: '剪切',
     contextMenuCopy: '复制',
@@ -191,7 +195,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // （shared/branding/openClawBrandText 的 replaceUserVisibleEngineBrandText）——
     // 一边写 LobsterAI、一边被换成 NextWork，isNamedCauseCopy 就永远比不中，错误条
     // 弹不出来。写 NextWork 两边都不再被替换，逐字相同。
-    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
+    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 KoniKoni 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
@@ -268,7 +272,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
     coworkErrorCouldNotProcessPdf: '无法处理 PDF 文件。',
     coworkErrorModelNotFound: '请求的模型不存在或不可用。',
-    coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
+    coworkGatewaySessionSyncTimeout: 'KoniKoni 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 KoniKoni 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
     // 引擎的 transcript 投影正在后台重建（SessionTranscriptProjectionUnavailableError）。
     // 几秒内自愈，用户唯一该做的是「稍等重试」——别写成「新建对话」，那不是必需的。
@@ -622,13 +626,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     authPlanStandard: '标准',
 
     // Data migration dialogs
-    dataMigrationBackupDialogTitle: '备份 NextWork 数据',
-    dataMigrationRestoreDialogTitle: '导入 NextWork 数据备份',
-    dataMigrationBackupArchiveFilter: 'NextWork 备份包',
+    dataMigrationBackupDialogTitle: '备份 KoniKoni 数据',
+    dataMigrationRestoreDialogTitle: '导入 KoniKoni 数据备份',
+    dataMigrationBackupArchiveFilter: 'KoniKoni 备份包',
     dataMigrationAllFilesFilter: '所有文件',
     dataMigrationBackupBlockedByActiveWorkloads:
       '当前有正在运行的 Agent 或定时任务，请停止或等待任务完成后再备份。',
-    dataMigrationRestoreProgressTitle: '正在导入 NextWork 数据',
+    dataMigrationRestoreProgressTitle: '正在导入 KoniKoni 数据',
     dataMigrationRestoreProgressDesc: '正在恢复备份并校验数据，完成后应用会自动重启。',
     dataMigrationRestoreProgressWarning: '请不要关闭应用或重启电脑，否则可能中断本次数据迁移。',
 
@@ -667,7 +671,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imUnknownPlatform: '未知平台。',
 
     // QQ
-    imQqOpenClawHint: 'QQ 通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+    imQqOpenClawHint: 'QQ 通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
     imQqMentionHint: '频道中需 @机器人 触发对话，也支持私信和群聊。',
     imQqAuthPassed: 'QQ 鉴权通过（AccessToken 已获取）。',
     imEmailImapAuthPassed: 'IMAP 邮箱登录验证通过。',
@@ -687,7 +691,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imTelegramCheckToken: '请检查 Bot Token 是否正确。',
     imTelegramCheckTokenNetwork: '请检查 Bot Token 是否正确，且网络通畅。',
     imTelegramOpenClawHint:
-      'Telegram 通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+      'Telegram 通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
 
     // Discord
     imDiscordMissingBotToken: '缺少必要配置项: botToken',
@@ -696,7 +700,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imDiscordAuthFailed: 'Discord Bot 鉴权失败: {error}',
     imDiscordCheckTokenNetwork: '请检查 Bot Token 是否正确，且网络通畅。',
     imDiscordOpenClawHint:
-      'Discord 通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+      'Discord 通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
     imDiscordGroupMention: 'Discord 群聊中仅响应 @机器人的消息。',
 
     // Feishu
@@ -705,7 +709,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imFeishuAuthFailed: '飞书鉴权失败: {error}',
     imFeishuCheckAppIdSecret: '请检查 App ID 和 App Secret 是否正确。',
     imFeishuOpenClawHint:
-      '飞书通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+      '飞书通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
     imFeishuGroupMention: '飞书群聊中仅响应 @机器人的消息。',
     imFeishuGroupMentionSuggestion: '请在群聊中使用 @机器人 + 内容触发对话。',
     imFeishuEventSubscription: '飞书需要开启消息事件订阅（im.message.receive_v1）才能收消息。',
@@ -719,7 +723,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imDingtalkCheckClientIdSecret:
       '请检查 Client ID 和 Client Secret 是否正确，且机器人权限已开通。',
     imDingtalkOpenClawHint:
-      '钉钉通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+      '钉钉通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
     imDingtalkBotMembership: '钉钉机器人需被加入目标会话并具备发言权限。',
     imDingtalkBotMembershipSuggestion: '请确认机器人在目标会话中，且企业权限配置允许收发消息。',
 
@@ -727,16 +731,16 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imWecomFillBotIdSecret: '请补全 Bot ID 和 Secret 后重新测试连通性。',
     imWecomConfigReady: '企业微信配置已就绪（Bot ID: {botId}）。',
     imWecomOpenClawHint:
-      '企业微信通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
-    imWecomConfigReadyOpenClaw: '企业微信配置已就绪（Bot ID: {botId}），通过 NextWork 运行。',
+      '企业微信通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
+    imWecomConfigReadyOpenClaw: '企业微信配置已就绪（Bot ID: {botId}），通过 KoniKoni 运行。',
 
     // Weixin
     imWeixinNotEnabled: '微信渠道当前未启用。',
     imWeixinEnableSuggestion: '请启用微信渠道后重新测试连通性。',
     imWeixinConfigReady: '微信配置已就绪。',
     imWeixinOpenClawHint:
-      '微信通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
-    imWeixinConfigReadyOpenClaw: '微信配置已就绪，通过 NextWork 运行。',
+      '微信通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
+    imWeixinConfigReadyOpenClaw: '微信配置已就绪，通过 KoniKoni 运行。',
     // 与 renderer/services/i18n.ts 的同名 key 一致：主进程没有办法复用渲染层
     // 的字典，而 `weixinQrLoginWait` 客户端超时的结果要直接显示给用户看。
     imWeixinQrExpired: '二维码已过期，请重新获取',
@@ -745,7 +749,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // NIM
     imNimFillCredentials: '请补全 AppKey、Account 和 Token 后重新测试连通性。',
     imNimConfigReady: '云信配置已就绪（Account: {account}）。',
-    imNimOpenClawHint: '云信通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
+    imNimOpenClawHint: '云信通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
     imNimP2pOnly: '云信 IM 当前仅支持 P2P（私聊）消息。',
     imNimP2pOnlySuggestion: '请通过私聊方式向机器人账号发送消息触发对话。',
 
@@ -756,8 +760,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imPopoFillWebhookCredentials: '请补全 appKey、appSecret、token 和 aesKey 后重新测试连通性。',
     imPopoFillWsCredentials: '请补全 appKey、appSecret 和 aesKey 后重新测试连通性。',
     imPopoConfigReady: 'POPO 配置已就绪。',
-    imPopoOpenClawHint: 'POPO 通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
-    imPopoConfigReadyOpenClaw: 'POPO 配置已就绪，通过 NextWork 运行。',
+    imPopoOpenClawHint: 'POPO 通过 KoniKoni 运行时运行，Bot 将在 KoniKoni Gateway 启动后自动连接。',
+    imPopoConfigReadyOpenClaw: 'POPO 配置已就绪，通过 KoniKoni 运行。',
 
     // Email Channel
     emailSettings: '邮件设置',
@@ -815,7 +819,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     emailMissingPassword: '实例「{name}」使用 IMAP 模式但未填写密码',
     emailMissingApiKey: '实例「{name}」使用 WebSocket 模式但未填写 API Key',
     emailInvalidApiKey: '实例「{name}」的 API Key 格式不正确（应以 ck_ 开头）',
-    emailGatewayRestarting: '正在重启 NextWork Gateway...',
+    emailGatewayRestarting: '正在重启 KoniKoni Gateway...',
     emailDeleteConfirm: '确定要删除邮箱账号「{name}」吗？',
     emailEnterValidEmailFirst: '请先填写有效的邮箱地址',
     emailVerifyInBrowserAndPaste: '请在浏览器中完成验证，然后将 API Key 粘贴回来',
@@ -833,6 +837,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    brandMigrationTitle: 'Preparing your KoniKoni',
+    brandMigrationProgress: 'Migrating your data\n\nKoniKoni will open automatically when finished. Please keep your computer on.',
+    brandMigrationFailedTitle: 'KoniKoni data migration did not finish',
+    brandMigrationFailedBody: 'Your original data is preserved. Close the previous app, check free disk space and folder permissions, then retry. If both folders contain data, keep both and contact support. Do not delete the original data folder.',
     localKbDirectoryChanged: 'The library changed during organizing. Please try again.',
     localKbUndoUnavailable: 'The folders changed after organizing or were already restored, so this can no longer be undone.',
     // Knowledge audit: local document parser child process (P0-4-1), also surfaced as a job failure reason.
@@ -851,16 +859,16 @@ browserCredentialApprovalHeader: '保存的登录信息',
     ...imageEditingTranslations.en,
     ...mediaTranslations.en,
     // Tray menu
-    trayShowWindow: 'Open NextWork',
+    trayShowWindow: 'Open KoniKoni',
     trayNewTask: 'New Task',
     trayViewCompletedTask: 'View Completed Task',
-    trayCompletedTaskTooltip: 'NextWork - {count} completed task(s)',
+    trayCompletedTaskTooltip: 'KoniKoni - {count} completed task(s)',
     traySettings: 'Settings',
     trayQuit: 'Quit',
 
     // Quit confirmation (native dialog shown on user-initiated quit)
-    appQuitConfirmTitle: 'Quit NextWork?',
-    appQuitConfirmDetail: 'While NextWork is closed, scheduled tasks will not run and IM messages will not be answered.',
+    appQuitConfirmTitle: 'Quit KoniKoni?',
+    appQuitConfirmDetail: 'While KoniKoni is closed, scheduled tasks will not run and IM messages will not be answered.',
     appQuitConfirmQuit: 'Quit',
     appQuitConfirmCancel: 'Cancel',
     taskCompletionNotificationTitle: 'Task Complete',
@@ -889,7 +897,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     computerUseAskUserDenyDescription: 'Do not allow this app.',
 browserCredentialApprovalHeader: 'Saved login',
     browserCredentialApprovalTitle: 'Allow Agent sign-in',
-    browserCredentialApprovalSubtitle: 'NextWork fills the isolated page without revealing the password to the Agent.',
+    browserCredentialApprovalSubtitle: 'KoniKoni fills the isolated page without revealing the password to the Agent.',
     browserCredentialApprovalQuestion: 'Allow the Agent to sign in to {origin} as {username}?',
     browserCredentialApprovalReason: 'Reason from the Agent: {reason}',
     browserCredentialApprovalAllow: 'Allow and continue',
@@ -898,7 +906,7 @@ browserCredentialApprovalHeader: 'Saved login',
     browserCredentialApprovalDenyDescription: 'Do not use the saved login',
     browserCredentialSelectionQuestion: 'Choose an account the Agent may use to sign in to {origin}',
     browserCredentialSelectionTitle: 'Choose a sign-in account',
-    browserCredentialSelectionSubtitle: 'NextWork will fill the selected account automatically.',
+    browserCredentialSelectionSubtitle: 'KoniKoni will fill the selected account automatically.',
     browserCredentialSelectionDescription: 'Continue with this account',
     contextMenuCut: 'Cut',
     contextMenuCopy: 'Copy',
@@ -1001,7 +1009,7 @@ browserCredentialApprovalHeader: 'Saved login',
       'The app was not running when this scheduled task fired. It is ready now — just hit "Retry".',
     // Keep the brand as NextWork — see the note on the Chinese entry above.
     coworkErrorLobsterAILoginExpired:
-      'Your login session has expired. Sign in again to continue using NextWork platform models.',
+      'Your login session has expired. Sign in again to continue using KoniKoni platform models.',
     coworkErrorOAuthInvalid: 'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied: 'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
@@ -1052,7 +1060,7 @@ browserCredentialApprovalHeader: 'Saved login',
       'The current model does not support image input. Switch to a vision-capable model and try again.',
     coworkErrorCouldNotProcessPdf: 'Unable to process the PDF file.',
     coworkErrorModelNotFound: 'The requested model does not exist or is unavailable.',
-    coworkGatewaySessionSyncTimeout: 'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
+    coworkGatewaySessionSyncTimeout: 'The KoniKoni engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add KoniKoni to your antivirus allowlist.',
     coworkErrorTranscriptOversized: 'This task history is too large. The message was not sent to protect the AI engine. Continue in a new task; the original task will be preserved.',
     coworkErrorTranscriptProjectionRebuilding: 'The AI engine is reorganizing this conversation\'s records. Please resend in a few seconds; nothing from this turn is lost.',
     coworkErrorGatewayHeapOutOfMemory: 'The local AI engine ran out of memory and is restarting automatically. This task may be too large; wait for recovery and continue in a new task.',
@@ -1282,15 +1290,15 @@ browserCredentialApprovalHeader: 'Saved login',
     authPlanStandard: 'Standard',
 
     // Data migration dialogs
-    dataMigrationBackupDialogTitle: 'Back Up NextWork Data',
-    dataMigrationRestoreDialogTitle: 'Import NextWork Data Backup',
-    dataMigrationBackupArchiveFilter: 'NextWork Backup',
+    dataMigrationBackupDialogTitle: 'Back Up KoniKoni Data',
+    dataMigrationRestoreDialogTitle: 'Import KoniKoni Data Backup',
+    dataMigrationBackupArchiveFilter: 'KoniKoni Backup',
     dataMigrationAllFilesFilter: 'All Files',
     dataMigrationBackupBlockedByActiveWorkloads:
       'An agent or scheduled task is still running. Stop it or wait for it to finish before backing up.',
-    dataMigrationRestoreProgressTitle: 'Importing NextWork data',
+    dataMigrationRestoreProgressTitle: 'Importing KoniKoni data',
     dataMigrationRestoreProgressDesc:
-      'Restoring the backup and validating data. NextWork will restart automatically when finished.',
+      'Restoring the backup and validating data. KoniKoni will restart automatically when finished.',
     dataMigrationRestoreProgressWarning:
       'Do not close the app or restart the computer, or the migration may be interrupted.',
 
@@ -1338,7 +1346,7 @@ browserCredentialApprovalHeader: 'Saved login',
 
     // QQ
     imQqOpenClawHint:
-      'QQ runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'QQ runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imQqMentionHint:
       '@mention the bot in channels to start a conversation. Direct messages and group chats are also supported.',
     imQqAuthPassed: 'QQ authentication passed (AccessToken obtained).',
@@ -1361,7 +1369,7 @@ browserCredentialApprovalHeader: 'Saved login',
     imTelegramCheckTokenNetwork:
       'Please check that the Bot Token is correct and the network is reachable.',
     imTelegramOpenClawHint:
-      'Telegram runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'Telegram runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
 
     // Discord
     imDiscordMissingBotToken: 'Missing required configuration: botToken',
@@ -1371,7 +1379,7 @@ browserCredentialApprovalHeader: 'Saved login',
     imDiscordCheckTokenNetwork:
       'Please check that the Bot Token is correct and the network is reachable.',
     imDiscordOpenClawHint:
-      'Discord runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'Discord runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imDiscordGroupMention: 'Discord only responds to @mentioned messages in group chats.',
 
     // Feishu
@@ -1381,7 +1389,7 @@ browserCredentialApprovalHeader: 'Saved login',
     imFeishuAuthFailed: 'Feishu authentication failed: {error}',
     imFeishuCheckAppIdSecret: 'Please check that the App ID and App Secret are correct.',
     imFeishuOpenClawHint:
-      'Feishu runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'Feishu runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imFeishuGroupMention: 'Feishu only responds to @mentioned messages in group chats.',
     imFeishuGroupMentionSuggestion:
       'Please @mention the bot in group chats to start a conversation.',
@@ -1399,7 +1407,7 @@ browserCredentialApprovalHeader: 'Saved login',
     imDingtalkCheckClientIdSecret:
       'Please check that the Client ID and Client Secret are correct and that bot permissions are enabled.',
     imDingtalkOpenClawHint:
-      'DingTalk runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'DingTalk runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imDingtalkBotMembership:
       'The DingTalk bot must be added to the target conversation with messaging permissions.',
     imDingtalkBotMembershipSuggestion:
@@ -1409,17 +1417,17 @@ browserCredentialApprovalHeader: 'Saved login',
     imWecomFillBotIdSecret: 'Please provide the Bot ID and Secret and test connectivity again.',
     imWecomConfigReady: 'WeCom configuration is ready (Bot ID: {botId}).',
     imWecomOpenClawHint:
-      'WeCom runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'WeCom runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imWecomConfigReadyOpenClaw:
-      'WeCom configuration is ready (Bot ID: {botId}), running via NextWork.',
+      'WeCom configuration is ready (Bot ID: {botId}), running via KoniKoni.',
 
     // Weixin
     imWeixinNotEnabled: 'WeChat channel is not currently enabled.',
     imWeixinEnableSuggestion: 'Please enable the WeChat channel and test connectivity again.',
     imWeixinConfigReady: 'WeChat configuration is ready.',
     imWeixinOpenClawHint:
-      'WeChat runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
-    imWeixinConfigReadyOpenClaw: 'WeChat configuration is ready, running via NextWork.',
+      'WeChat runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
+    imWeixinConfigReadyOpenClaw: 'WeChat configuration is ready, running via KoniKoni.',
     imWeixinQrExpired: 'QR code expired, please try again',
     imWeixinQrInvalidResponse:
       'Could not get a valid WeChat QR code. Try again; if this continues, update the app.',
@@ -1429,7 +1437,7 @@ browserCredentialApprovalHeader: 'Saved login',
       'Please provide the AppKey, Account, and Token and test connectivity again.',
     imNimConfigReady: 'NIM configuration is ready (Account: {account}).',
     imNimOpenClawHint:
-      'NIM runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
+      'NIM runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
     imNimP2pOnly: 'NIM currently only supports P2P (direct) messages.',
     imNimP2pOnlySuggestion:
       'Please send a direct message to the bot account to start a conversation.',
@@ -1444,8 +1452,8 @@ browserCredentialApprovalHeader: 'Saved login',
       'Please provide the appKey, appSecret, and aesKey and test connectivity again.',
     imPopoConfigReady: 'POPO configuration is ready.',
     imPopoOpenClawHint:
-      'POPO runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
-    imPopoConfigReadyOpenClaw: 'POPO configuration is ready, running via NextWork.',
+      'POPO runs via KoniKoni runtime. The bot will connect automatically when KoniKoni Gateway starts.',
+    imPopoConfigReadyOpenClaw: 'POPO configuration is ready, running via KoniKoni.',
 
     // Email Channel
     emailSettings: 'Email Settings',
@@ -1503,7 +1511,7 @@ browserCredentialApprovalHeader: 'Saved login',
     emailMissingPassword: 'Instance "{name}" uses IMAP mode but password is missing',
     emailMissingApiKey: 'Instance "{name}" uses WebSocket mode but API Key is missing',
     emailInvalidApiKey: 'Instance "{name}" has invalid API Key format (should start with ck_)',
-    emailGatewayRestarting: 'Restarting NextWork engine gateway...',
+    emailGatewayRestarting: 'Restarting KoniKoni engine gateway...',
     emailDeleteConfirm: 'Delete email account "{name}"?',
     emailEnterValidEmailFirst: 'Please enter a valid email address first',
     emailVerifyInBrowserAndPaste:

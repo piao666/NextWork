@@ -52,6 +52,7 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
+import { BrandMigrationPhase } from '../shared/branding/migration';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -213,7 +214,7 @@ import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, D
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
-import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
+import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, migrateAutoLaunchBranding, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
@@ -393,6 +394,8 @@ import {
   AuthSessionManager,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
+import { resolveMigratedBrandPath } from './libs/brandDataMigration';
+import { setBrandMigrationState, takeBrandMigrationWindow } from './libs/brandMigrationWindow';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
 import {
@@ -523,8 +526,6 @@ import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditM
 import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
-import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
-import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -537,6 +538,9 @@ import {
   planMacIconCacheReset,
   scheduleMacIconCacheReset,
 } from './libs/macIconCacheReset';
+import { createMacLegacyRetirementStartupGate } from './libs/macLegacyAppRetirement';
+import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
+import { buildMainWindowContentSecurityPolicy } from './libs/mainWindowContentSecurityPolicy';
 import {
   createDevelopmentMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
@@ -554,6 +558,7 @@ import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionI
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
+import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -665,7 +670,6 @@ import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
 import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
-import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
   isInsideInstallDirectory,
@@ -718,7 +722,6 @@ import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
   registerSkinElectronIntegration,
-  SKIN_PRIVILEGED_SCHEME,
   SkinRuntimeController,
 } from './skins';
 import { SqliteStore } from './sqliteStore';
@@ -734,19 +737,6 @@ import {
   resolveInitialAppWindowState,
 } from './windowState';
 import { createWindowStatePersistManager } from './windowStatePersist';
-
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: ArtifactPreviewProtocol.LocalFile,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-    },
-  },
-  SKIN_PRIVILEGED_SCHEME,
-]);
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -2351,7 +2341,7 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
 // resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
 // 各写一份路径迟早会漂。
-const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
+const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'KoniKoni', 'project');
 
 /**
  * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
@@ -2518,7 +2508,7 @@ function cleanupStaleDisplayNameUserDataPath(): void {
 const ensureDevAgentAuthProfiles = (): void => {
   if (
     process.env.NODE_ENV !== 'development'
-    || (APP_NAME !== 'NextWorkDev' && APP_NAME !== 'NextWorkDevProd')
+    || (APP_NAME !== 'KoniKoniDev' && APP_NAME !== 'KoniKoniDevProd')
   ) {
     return;
   }
@@ -2700,7 +2690,7 @@ if (disableGpu) {
   app.commandLine.appendSwitch('disable-gpu');
   app.commandLine.appendSwitch('disable-software-rasterizer');
   // 禁用硬件加速
-  app.disableHardwareAcceleration();
+  if (!app.isReady()) app.disableHardwareAcceleration();
 }
 if (enableVerboseLogging) {
   app.commandLine.appendSwitch('enable-logging');
@@ -2711,7 +2701,7 @@ if (remoteDebuggingPort) {
 }
 
 // 配置网络服务
-app.on('ready', () => {
+void app.whenReady().then(() => {
   // 配置网络服务重启策略
   app.configureHostResolver({
     enableBuiltInResolver: true,
@@ -6813,7 +6803,7 @@ const fetchPlatformMediaModels = async (
         ...item,
         modelId,
         displayName,
-        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'NextWork',
+        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'KoniKoni',
         mediaType,
       };
     })
@@ -7564,7 +7554,7 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
 };
 
 // 确保应用程序只有一个实例
-const gotTheLock = app.requestSingleInstanceLock();
+const gotTheLock = app.hasSingleInstanceLock() || app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
   app.quit();
@@ -7656,6 +7646,7 @@ if (!gotTheLock) {
   // user clicks the desktop icon, second-instance force-showed the blank
   // window). Activation requests arriving before the first frame are queued
   // and honored from ready-to-show / did-finish-load.
+  const macLegacyRetirement = createMacLegacyRetirementStartupGate();
   let hasRenderedFirstFrame = false;
   let pendingShowOnFirstFrame = false;
 
@@ -8179,10 +8170,11 @@ if (!gotTheLock) {
   // 收到后消费 pendingShowOnFirstFrame 排队（focusMainWindow 实施显示），打开瞬间
   // 即是对话界面数据。开机自启场景 ready-to-show 不设 pending，此处仅标记已渲染
   //（供二次实例焦点逻辑使用），不给桌面弹窗。
-  ipcMain.on('window:renderer-first-paint', (event) => {
+  ipcMain.on(AppIpcChannel.RendererFirstPaint, (event) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (event.sender !== mainWindow.webContents) return;
     hasRenderedFirstFrame = true;
+    macLegacyRetirement.onFirstPaint();
     if (pendingShowOnFirstFrame) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
@@ -12739,7 +12731,7 @@ if (!gotTheLock) {
       console.error('[DataMigration] backup failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up NextWork data',
+        error: error instanceof Error ? error.message : 'Failed to back up KoniKoni data',
       };
     }
   });
@@ -12798,11 +12790,11 @@ if (!gotTheLock) {
         success,
         scheduledRestart: rendererReleased,
         rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import NextWork data backup',
+        error: success ? undefined : restoreResult?.error || 'Failed to import KoniKoni data backup',
       };
     } catch (error) {
       isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import NextWork data backup';
+      const message = error instanceof Error ? error.message : 'Failed to import KoniKoni data backup';
       console.error('[DataMigration] restore scheduling failed:', error);
       if (rendererReleased) {
         dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
@@ -12862,7 +12854,7 @@ if (!gotTheLock) {
       return { success: true, state: await action() };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'NextWork in-app browser action failed.';
+      const message = error instanceof Error ? error.message : 'KoniKoni in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -12963,7 +12955,7 @@ if (!gotTheLock) {
           const host = getAgentBrowserHost();
           const currentState = host.getState();
           const currentTab = currentState.tabs.find(tab => tab.pageId === currentState.selectedPageId);
-          if (!currentTab) throw new Error('No NextWork browser page is open.');
+          if (!currentTab) throw new Error('No KoniKoni browser page is open.');
           const nextFactor = action === AgentBrowserHostMenuAction.ZoomOut
             ? currentTab.zoomFactor - AgentBrowserZoom.Step
             : action === AgentBrowserHostMenuAction.ZoomIn
@@ -19011,7 +19003,7 @@ if (sessionAgentId !== 'main') {
   };
 
   const resolveExistingShellPath = async (filePath: string): Promise<string> => {
-    const normalizedPath = normalizeWindowsShellPath(filePath);
+    const normalizedPath = resolveMigratedBrandPath(normalizeWindowsShellPath(filePath), app.getPath('userData'));
     try {
       await fs.promises.stat(normalizedPath);
       return normalizedPath;
@@ -19845,30 +19837,14 @@ if (sessionAgentId !== 'main') {
       // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
       // application document instead of enabling JavaScript eval for every renderer response.
       // The initial theme is carried in the document query string, which must not affect matching.
-      const wordWasmSource = isMainAppDocument ? " 'wasm-unsafe-eval'" : '';
-      const cspDirectives = [
-        "default-src 'self'",
-        isDev
-          ? `script-src 'self'${wordWasmSource} 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
-          : `script-src 'self'${wordWasmSource}`,
-        "style-src 'self' 'unsafe-inline' https:",
-        `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
-        // 允许连接到所有域名，不做限制。data: 必须显式列出——'*' 只匹配网络
-        // 协议（http/https/ws/wss），不含 data:；文档预览的 dataUrlToArrayBuffer
-        // 用 fetch(dataUrl) 解码 base64（比 atob 逐字节循环快一个量级），
-        // 2026-11-23 诊断包 2eb16678 复测发现被拦后静默退回同步解码并刷
-        // CSP 错误。
-        'connect-src * data:',
-        "font-src 'self' data: blob: https:",
-        `media-src 'self' data: blob: file: https: http: ${ArtifactPreviewProtocol.LocalFile}:`,
-        "worker-src 'self' blob:",
-        "frame-src 'self' file: http://127.0.0.1:*",
-      ];
+      const contentSecurityPolicy = buildMainWindowContentSecurityPolicy({
+        isDev, devPort, allowWordWasm: isMainAppDocument,
+      });
 
       callback({
         responseHeaders: {
           ...sanitizeResponseHeaders(details.responseHeaders),
-          'Content-Security-Policy': cspDirectives.join('; '),
+          'Content-Security-Policy': contentSecurityPolicy,
         },
       });
     });
@@ -19896,7 +19872,8 @@ if (sessionAgentId !== 'main') {
     );
     const { isMaximized: shouldRestoreMaximized, ...initialWindowBounds } = initialWindowState;
 
-    mainWindow = new BrowserWindow({
+    const migrationWindow = takeBrandMigrationWindow();
+    mainWindow = migrationWindow ?? new BrowserWindow({
       ...initialWindowBounds,
       title: PRODUCT_NAME,
       icon: getAppIconPath(),
@@ -20178,7 +20155,7 @@ if (sessionAgentId !== 'main') {
       console.log('[StartupPaint] webContents responsive again');
     });
 
-    mainWindow.webContents.on('did-finish-load', () => {
+    const onMainWindowLoaded = () => {
       developmentLoadRecovery?.handleDidFinishLoad();
       clearLoadWatchdog();
       loadRecoveryAttempts = 0;
@@ -20203,7 +20180,8 @@ if (sessionAgentId !== 'main') {
           openClawEngineManager.getStatus(),
         );
       }
-    });
+    };
+    mainWindow.webContents.on('did-finish-load', onMainWindowLoaded);
 
     // 处理窗口关闭
     mainWindow.on('close', (e) => {
@@ -20281,9 +20259,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       authCallbackRouter.handleNavigationStarted({ isMainFrame, isInPlace });
     });
 
-    if (isDev) {
+    if (!migrationWindow && isDev) {
       developmentLoadRecovery?.start();
-    } else {
+    } else if (!migrationWindow) {
       // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
       // with its src/main/ structure preserved), so __dirname is dist-electron/main
       // and a relative ../dist climb lands in dist-electron/dist — wrong (the
@@ -20316,7 +20294,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 主界面后发 window:renderer-first-paint IPC，由对应 IPC 处理器消费
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
-    mainWindow.once('ready-to-show', () => {
+    const onMainWindowReady = () => {
       // 退出流程里首帧可能刚好赶在 hide 之后到达：再排一次显示会把已经藏掉的
       // 窗口放回来，托盘与 cron 轮询也没必要再起。
       if (isQuitting) return;
@@ -20363,7 +20341,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           console.warn('[Main] Scheduled task run history migration failed:', err);
         });
       })();
-    });
+    };
+    if (migrationWindow) {
+      // The migration renderer has already loaded and shown this same window.
+      onMainWindowLoaded();
+      onMainWindowReady();
+      agentBrowserHost?.setWindowVisible(mainWindow.isVisible());
+      setBrandMigrationState({ phase: BrandMigrationPhase.Ready });
+    } else mainWindow.once('ready-to-show', onMainWindowReady);
   };
 
   ensureMainWindowForReason = (reason: string): BrowserWindow | null => {
@@ -20870,26 +20855,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'));
 
   // 初始化应用
-  const migrateUserDataIfNeeded = async () => {
-    const result = await migrateLegacyUserDataToCurrentApp({
-      appName: APP_NAME,
-      appDataRoot: app.getPath('appData'),
-      targetPath: app.getPath('userData'),
-      dbFilename: DB_FILENAME,
-    });
-
-    if (result.status === 'migrated') {
-      console.log(
-        `[Migration] Successfully migrated user data from ${result.sourceAppName} to ${APP_NAME}; copied=${result.copiedItems.length}, databaseCopied=${result.databaseCopied}`,
-      );
-      return;
-    }
-    if (result.status === 'failed') {
-      console.error(`[Migration] Failed to migrate user data from ${result.sourceAppName} to ${APP_NAME}:`, result.error);
-      return;
-    }
-    console.log(`[Migration] User data migration result: ${result.status}`);
-  };
 
   // ─────────────────────────────────────────────────────────────────────────
   // Test 包 laya 全量 bootstrap（2026-11-16 自 model_router 16c2eaf5 移植）：
@@ -21004,15 +20969,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: default project dir ensured');
 
     // 注册 localfile:// 自定义协议，用于安全加载本地媒体文件。
-    protocol.handle(ArtifactPreviewProtocol.LocalFile, createLocalFileProtocolResponse);
+    protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     // 首帧主题注入优先皮肤外观：在 createWindow 前预读激活皮肤（renderer 皮肤同步
     // 要等初始化后 ~3s 才发生，若首帧只按 config.theme 钉浅色，深色皮肤用户会白→深切换）。
     await preloadActiveSkinAppearance();
-
-    // 执行用户数据迁移（如果需要，从 NextClaw/LobsterAI 迁移到 NextWork）
-    await migrateUserDataIfNeeded();
 
     // macOS：新版本启动时补清 Dock 图标缓存。原先的修法写在 appUpdateInstaller 的
     // post-quit helper 里，而 helper 是「即将被替换掉的旧版本」拼接出来的 —— 修复
@@ -21940,6 +21902,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       });
     }
 
+    if (!getStore().get('konikoni_auto_launch_migrated')) {
+      try {
+        migrateAutoLaunchBranding();
+        getStore().set('konikoni_auto_launch_migrated', true);
+      } catch (error) {
+        console.warn('[AutoLaunch] Brand migration will retry on next startup', error);
+      }
+    }
+
     // 首次启动时默认开启开机自启动，并以系统登录项的实际状态回写本地标记。
     if (!getStore().get('auto_launch_initialized')) {
       getStore().set('auto_launch_initialized', true);
@@ -22041,7 +22012,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   };
 
   // 启动应用
-  initApp().catch(console.error);
+  initApp().then(() => {
+    macLegacyRetirement.onStartupComplete();
+  }).catch(error => {
+    console.error('[Main] Application initialization failed', error);
+    setBrandMigrationState({ phase: BrandMigrationPhase.Failed });
+  });
 
   // 当所有窗口关闭时退出应用
   app.on('window-all-closed', () => {
