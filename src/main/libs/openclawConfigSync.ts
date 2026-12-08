@@ -115,6 +115,11 @@ import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
 import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
 import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
 import { clearQuotaExhaustionEvidence, recordQuotaExhaustionEvidence } from './quotaExhaustionEvidence';
+import {
+  createChangeThrottledLogger,
+  describeManagedSkillLimits,
+  SKILL_LOAD_DIAG_TAG,
+} from './skillLoadDiagnostics';
 import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
 
 const gwDiagTs = (): string => {
@@ -718,6 +723,25 @@ const MANAGED_SKILL_LOAD_LIMITS = {
   maxCandidatesPerRoot: 35000,
   maxSkillsLoadedPerSource: 30000,
 } as const;
+
+/**
+ * 【2026-12-08】技能加载上限的落盘留痕（判据 `[SkillLoadDiag] config`）。
+ *
+ * 配置同步在每次技能变化时都会跑，逐次打印会淹掉日志，所以按「磁盘上的结果」
+ * 限频：结果有变化时立刻打一条，之后每 10 分钟再复述一次现状。这样无论从日志的
+ * 哪一段看起，都能知道当时写进引擎配置的上限是什么。
+ */
+const SKILL_LOAD_DIAG_REPEAT_MS = 10 * 60 * 1000;
+const shouldLogSkillLoadDiagConfig = createChangeThrottledLogger(SKILL_LOAD_DIAG_REPEAT_MS);
+const logSkillLoadDiagConfig = (configPath: string, source: 'full-sync' | 'minimal-sync'): void => {
+  try {
+    const summary = describeManagedSkillLimits(configPath);
+    if (!shouldLogSkillLoadDiagConfig(summary)) return;
+    console.log(`${SKILL_LOAD_DIAG_TAG} config source=${source} ${summary}`);
+  } catch (error) {
+    console.warn(`${SKILL_LOAD_DIAG_TAG} config failed source=${source}:`, error);
+  }
+};
 
 /**
  * Build the env var name for a provider's apiKey.
@@ -4812,6 +4836,10 @@ export class OpenClawConfigSync {
         const stampedContent = `${JSON.stringify(this.stampConfigMeta(managedConfig), null, 2)}\n`;
 	logOpenClawConfigLockDiagnostics(configPath, `managed-config-write:${reason}`, true);
 	this.atomicWriteFile(configPath, stampedContent);
+        // 【2026-12-08】写完后从磁盘读回技能加载上限并留痕。只认磁盘上的内容，不看
+        // `managedConfig`：这次出问题的正是「内存里有、写出去没有」，日志若照抄内存
+        // 对象就会一直显示正常。
+        logSkillLoadDiagConfig(configPath, 'full-sync');
       } catch (error) {
         return {
           ok: false,
@@ -5940,6 +5968,9 @@ export class OpenClawConfigSync {
       ensureDir(path.dirname(configPath));
       const stampedContent = `${JSON.stringify(this.stampConfigMeta(mergedConfig), null, 2)}\n`;
       this.atomicWriteFile(configPath, stampedContent);
+      // 【2026-12-08】最小化配置同样从磁盘读回留痕：它走的是另一条合并路径
+      // （只带基础字段再拼回旧的插件/渠道段），与全量同步分开核对。
+      logSkillLoadDiagConfig(configPath, 'minimal-sync');
       return { ok: true, changed: true, configPath };
     } catch (error) {
       return {

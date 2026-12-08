@@ -655,6 +655,12 @@ import {
   ShareDeploymentAccessSyncOperation,
   ShareDeploymentOperationCoordinator,
 } from './libs/shareDeployment/shareDeploymentOperationCoordinator';
+import {
+  createChangeThrottledLogger,
+  describeUserSkillDirectory,
+  readManagedSkillLimitsFromConfig,
+  SKILL_LOAD_DIAG_TAG,
+} from './libs/skillLoadDiagnostics';
 import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
@@ -2940,6 +2946,28 @@ const waitForExpectedAutoLaunchStatus = async (expectedEnabled: boolean): Promis
   return lastStatus;
 };
 
+/**
+ * 【2026-12-08】技能目录与加载上限的对照留痕（判据 `[SkillLoadDiag] skills dir`）。
+ *
+ * 上限取**引擎配置文件里实际写着的值**，不取客户端常量：配置没写进去时，这里会
+ * 直接显示「limit=200 (engine default)」并列出会被截掉的技能，不用再去测试机取
+ * 配置文件。引擎重启会反复触发，按结果限频（同一结果 10 分钟内不重复）。
+ */
+const shouldLogSkillLoadDiagDirectory = createChangeThrottledLogger(10 * 60 * 1000);
+const logSkillLoadDiagDirectory = (configPath: string): void => {
+  try {
+    const limits = readManagedSkillLimitsFromConfig(configPath).limits;
+    const summary = describeUserSkillDirectory(
+      path.join(app.getPath('userData'), 'SKILLs'),
+      limits?.maxSkillsLoadedPerSource,
+    );
+    if (!shouldLogSkillLoadDiagDirectory(summary)) return;
+    console.log(`${SKILL_LOAD_DIAG_TAG} skills dir ${summary}`);
+  } catch (error) {
+    console.warn(`${SKILL_LOAD_DIAG_TAG} skills dir failed:`, error);
+  }
+};
+
 const getAppUpdateCoordinator = (): AppUpdateCoordinator => {
   if (!appUpdateCoordinator) {
     appUpdateCoordinator = new AppUpdateCoordinator(getStore());
@@ -2966,6 +2994,10 @@ const bindOpenClawStatusForwarder = (): void => {
     if (status.phase === 'running' || status.phase === 'ready') {
       const uptimeMs = Math.round(process.uptime() * 1000);
       console.log(`[CoworkStartTiming] engine running at app-uptime +${uptimeMs}ms (phase=${status.phase})`);
+      // 【2026-12-08】引擎每次进入运行状态（含重启）都核对一次技能目录：磁盘上有多少
+      // 个技能、引擎配置里的加载上限是多少、会不会有技能按字母序被截掉。
+      // 判据 `[SkillLoadDiag] skills dir`。
+      logSkillLoadDiagDirectory(manager.getConfigPath());
     }
     forwardOpenClawStatus(status);
     // 引擎离开 starting 了（running，或启动失败退回 ready/error）⇒ 把启动窗口里

@@ -61,6 +61,13 @@ import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMi
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
 import { appendPythonRuntimeToEnv } from './pythonRuntime';
 import { sanitizeTextForLog } from './sanitizeForLog';
+import {
+  accumulateSkillLoadDiagLine,
+  createSkillLoadDiagAccumulator,
+  SKILL_LOAD_DIAG_TAG,
+  SKILL_LOAD_DIAG_TICK_MS,
+  takeSkillLoadDiagSummary,
+} from './skillLoadDiagnostics';
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -575,6 +582,27 @@ export function buildOpenClawCompileCacheEnv(compileCacheDir: string): NodeJS.Pr
     OPENCLAW_PACKAGED_COMPILE_CACHE_RESPAWNED: '1',
   };
 }
+
+/**
+ * 【2026-12-08】技能链路事件的累计器与汇总定时器（主进程级，跨引擎重启累计）。
+ *
+ * 判据 `[SkillLoadDiag] judge`。有新事件时最多 10 分钟一条；一小时没有任何事件
+ * 也复述一条，好区分「链路健康」与「没在监控」。定时器 `unref()`，不拖住应用退出。
+ */
+const skillLoadDiag = createSkillLoadDiagAccumulator();
+let skillLoadDiagTimer: ReturnType<typeof setInterval> | null = null;
+const ensureSkillLoadDiagTimer = (): void => {
+  if (skillLoadDiagTimer) return;
+  skillLoadDiagTimer = setInterval(() => {
+    try {
+      const summary = takeSkillLoadDiagSummary(skillLoadDiag);
+      if (summary) console.log(`${SKILL_LOAD_DIAG_TAG} judge ${summary}`);
+    } catch (error) {
+      console.warn(`${SKILL_LOAD_DIAG_TAG} judge summary failed:`, error);
+    }
+  }, SKILL_LOAD_DIAG_TICK_MS);
+  skillLoadDiagTimer.unref?.();
+};
 
 export class OpenClawEngineManager extends EventEmitter {
   private readonly baseDir: string;
@@ -3082,12 +3110,29 @@ export class OpenClawEngineManager extends EventEmitter {
       }
     };
 
+    // 【2026-12-08】技能链路事件计数（判据 `[SkillLoadDiag] judge`）。
+    // 引擎的 `[applied-judge]` / `[skill-filter-empty]` 行本来就会进主进程日志，但散在
+    // 几千行里，排查时只能人工数。这里只计数，不复制原文；汇总由模块级定时器
+    // 统一打印（引擎空闲时不一定有输出，打印时机不能挂在输出上）。
+    // 任何异常都吞掉——诊断不能影响引擎日志的正常处理。
+    const recordSkillLoadDiag = (text: string) => {
+      try {
+        for (const line of text.split(/\r?\n/)) {
+          accumulateSkillLoadDiagLine(skillLoadDiag, line);
+        }
+      } catch {
+        // ignore: diagnostics must never break gateway log handling
+      }
+    };
+    ensureSkillLoadDiagTimer();
+
     child.stdout?.on('data', (chunk) => {
       appendLog(chunk, 'stdout');
       const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       logStartupMilestone(text);
       reportGatewayStalls(text);
       recordGatewayStruggle(text);
+      recordSkillLoadDiag(text);
       console.log(`[OpenClaw stdout] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
     });
     child.stderr?.on('data', (chunk) => {
@@ -3098,6 +3143,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.recordChildProcessSpawnBlocked(text);
       logStartupMilestone(text);
       recordGatewayStruggle(text);
+      recordSkillLoadDiag(text);
       OpenClawEngineManager.logGatewayStderr(text);
     });
   }
