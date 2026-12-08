@@ -9,6 +9,7 @@ import { BRAND_MIGRATION_MARKER } from '../../shared/branding/migration';
 import { ProductProfileNames } from '../../shared/branding/product';
 import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE, DB_FILENAME } from '../appConstants';
+import { getAppStoragePaths } from '../appStorage';
 
 const execFileAsync = promisify(execFile);
 const RETRY_DELAY_MS = 5_000;
@@ -21,6 +22,7 @@ export interface MacLegacyRetirementInput {
   currentAppPath: string;
   userDataPath: string;
   version: string;
+  reusedLegacyProfile?: boolean;
 }
 
 interface BundleMetadata {
@@ -65,16 +67,20 @@ async function ordinaryDirectory(directory: string) {
   return stat;
 }
 
-async function hasCompletedMigration(input: MacLegacyRetirementInput): Promise<boolean> {
+async function hasVerifiedExistingData(input: MacLegacyRetirementInput): Promise<boolean> {
   try {
-    const record = JSON.parse(await fs.readFile(path.join(input.userDataPath, BRAND_MIGRATION_MARKER), 'utf8'));
     const target = path.resolve(input.userDataPath);
     const profile = ProductProfileNames[input.profile];
-    if (path.basename(target) !== profile.data || record.version !== 1 || record.complete !== true
-      || record.target !== target || !Array.isArray(record.mappings)) return false;
-    const migrated = record.mappings.some((mapping: { source?: string; target?: string }) =>
-      mapping?.target === target && profile.legacy.some(name => mapping.source === path.join(path.dirname(target), name)));
-    if (!migrated) return false;
+    const reusedLegacy = input.reusedLegacyProfile === true
+      && (profile.legacy as readonly string[]).includes(path.basename(target));
+    if (!reusedLegacy) {
+      const record = JSON.parse(await fs.readFile(path.join(target, BRAND_MIGRATION_MARKER), 'utf8'));
+      if (path.basename(target) !== profile.data || record.version !== 1 || record.complete !== true
+        || record.target !== target || !Array.isArray(record.mappings)) return false;
+      const migrated = record.mappings.some((mapping: { source?: string; target?: string }) =>
+        mapping?.target === target && profile.legacy.some(name => mapping.source === path.join(path.dirname(target), name)));
+      if (!migrated) return false;
+    }
     const database = await fs.open(path.join(target, DB_FILENAME), 'r');
     try {
       const header = Buffer.alloc(16);
@@ -84,7 +90,7 @@ async function hasCompletedMigration(input: MacLegacyRetirementInput): Promise<b
       await database.close();
     }
   } catch {
-    // No proven migration (including fresh installs): keep the old app as a recovery option.
+    // No proven existing profile (including fresh installs): keep the old app as a recovery option.
     return false;
   }
 }
@@ -101,7 +107,7 @@ export async function retireLegacyMacAppsAfterStartup(
   const profile = MacBrandProfiles[input.profile];
   const current = path.resolve(input.currentAppPath);
   if (path.basename(current) !== profile.bundleName || current.startsWith(`${path.resolve('/Volumes')}${path.sep}`)
-    || current.split(path.sep).includes('AppTranslocation') || !await hasCompletedMigration(input)) return false;
+    || current.split(path.sep).includes('AppTranslocation') || !await hasVerifiedExistingData(input)) return false;
 
   await ordinaryDirectory(current);
   const installed = await deps.readMetadata(current);
@@ -152,6 +158,7 @@ export function createMacLegacyRetirementStartupGate(
     currentAppPath: path.resolve(process.resourcesPath, '..', '..'),
     userDataPath: app.getPath('userData'),
     version: app.getVersion(),
+    reusedLegacyProfile: getAppStoragePaths().reusedLegacyProfile,
   }),
 ) {
   let initialized = false;

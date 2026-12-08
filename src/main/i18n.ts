@@ -19,6 +19,8 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    storageStartupFailedTitle:'KoniKoni 无法安全打开本地数据',
+    storageStartupFailedBody: '检测到无法确定的数据目录、损坏数据或尚未完成的历史迁移。本次启动没有搬迁或合并数据。请保留新旧目录、暂存目录和备份，联系支持人员处理，请勿删除任何数据目录。',
     brandMigrationTitle: '正在准备你的 KoniKoni',
     brandMigrationProgress: '正在迁移历史数据\n\n完成后将自动打开 KoniKoni，请稍候，不要关闭电脑。',
     brandMigrationFailedTitle: 'KoniKoni 数据迁移未完成',
@@ -837,6 +839,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dshPlanProviderName: '套餐',
   },
   en: {
+    storageStartupFailedTitle: 'KoniKoni cannot safely open local data',
+    storageStartupFailedBody: 'An ambiguous data profile, damaged data, or unfinished previous migration was detected. No data was moved or merged on this startup. Keep all old/new directories, staging directories and backups, and contact support. Do not delete any data directories.',
     brandMigrationTitle: 'Preparing your KoniKoni',
     brandMigrationProgress: 'Migrating your data\n\nKoniKoni will open automatically when finished. Please keep your computer on.',
     brandMigrationFailedTitle: 'KoniKoni data migration did not finish',

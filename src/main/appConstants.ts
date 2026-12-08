@@ -38,9 +38,8 @@ export const APP_PROFILE = normalizeNextworkAppProfile(process.env.NEXTWORK_APP_
   ?? (IS_LOCAL_DEV ? 'dev' : 'prod');
 
 /**
- * Internal app-data identity used for userData path, backup archive root,
- * and migration compatibility. Keep this stable unless we intentionally
- * migrate storage again.
+ * Branded archive/compatibility identity, NOT the selected userData directory.
+ * Storage is selected once by appStorage; never derive active paths from APP_NAME.
  */
 export const APP_NAME = ProductProfileNames[APP_PROFILE].data;
 /** Display name for tray tooltip, window title, taskbar (use KoniKoni for user-facing UI) */

@@ -13,6 +13,7 @@ import path from 'path';
 
 import { ProductBrand } from '../../../shared/branding/product';
 import {
+  PRODUCT_KNOWLEDGE_BASE_NAME,
   TIANWEN_DEFAULT_BASE_URL,
   type TianwenConfig,
   type TianwenDeleteResult,
@@ -51,7 +52,6 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  */
 const DELETE_TIMEOUT_MS = 120_000;
 const SEARCH_TOP_K_MAX = 10;
-const PRODUCT_KNOWLEDGE_BASE = { Current: 'KoniKoni知识库', Legacy: 'NextWork知识库' } as const;
 
 type TianwenRawSearchResponse = {
   success?: boolean;
@@ -507,16 +507,16 @@ async function ensureKnowledgeBaseVlm(
 }
 
 /**
- * 确保当前天问租户有一个 NextWork 专用知识库（没有就创建），返回 kbId。
+ * 确保当前天问租户有一个产品专用知识库（没有就创建），返回 kbId。
  *
  * 绑定流程的最后一步：拿到 API key 后调此函数，自动建库并回填 kbId。
  * 已保存的 kbId 只有在仍指向同名专用库时才复用，避免旧版本继续把
- * NextWork 文档上传到“我的知识库”或其他天问知识库。
+ * 产品文档上传到“我的知识库”或其他天问知识库。
  */
 export async function ensureNextWorkKb(
   config: TianwenConfig,
 ): Promise<string> {
-  // 如果已配置 kbId，先验证它是否仍指向 NextWork 专用知识库。
+  // 如果已配置 kbId，先验证它是否仍指向产品专用知识库。
   if (config.kbId) {
     try {
       const baseUrl = resolveBaseUrl(config);
@@ -531,7 +531,7 @@ export async function ensureNextWorkKb(
         const body = (await resp.json().catch(() => ({}))) as {
           data?: { name?: string; vlm_config?: TianwenKbVlmConfig };
         };
-        if (body.data?.name === PRODUCT_KNOWLEDGE_BASE.Current || body.data?.name === PRODUCT_KNOWLEDGE_BASE.Legacy) {
+        if (body.data?.name === PRODUCT_KNOWLEDGE_BASE_NAME.Current || body.data?.name === PRODUCT_KNOWLEDGE_BASE_NAME.Legacy) {
           await ensureKnowledgeBaseVlm(config, config.kbId, body.data.vlm_config);
           return config.kbId;
         }
@@ -543,15 +543,14 @@ export async function ensureNextWorkKb(
 
   // 当前天问环境/租户中有同名专用库就复用，确保始终只有一个上传目标。
   const kbs = await listKnowledgeBases(config);
-  const existing = kbs.find(
-    (kb) => kb.name === PRODUCT_KNOWLEDGE_BASE.Current || kb.name === PRODUCT_KNOWLEDGE_BASE.Legacy,
-  );
+  const existing = kbs.find(kb => kb.name === PRODUCT_KNOWLEDGE_BASE_NAME.Current)
+    ?? kbs.find(kb => kb.name === PRODUCT_KNOWLEDGE_BASE_NAME.Legacy);
   if (existing) {
     await ensureKnowledgeBaseVlm(config, existing.id);
     return existing.id;
   }
 
-  const created = await createKnowledgeBase(config, PRODUCT_KNOWLEDGE_BASE.Current);
+  const created = await createKnowledgeBase(config, PRODUCT_KNOWLEDGE_BASE_NAME.Current);
   return created.id;
 }
 

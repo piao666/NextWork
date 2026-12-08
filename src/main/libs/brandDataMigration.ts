@@ -218,6 +218,7 @@ function copyEntry(source: string, target: string, mappings: BrandPathMapping[],
       database.close();
     }
     rewriteDatabase(target, mappings);
+    fs.utimesSync(target, stat.atimeMs / 1000, stat.mtimeMs / 1000);
     progress?.completeTask();
     progress?.setStep(BrandMigrationStep.Copying);
     return;
@@ -230,6 +231,10 @@ function copyEntry(source: string, target: string, mappings: BrandPathMapping[],
   } else {
     fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
   }
+  // Local artifacts use filesystem mtime for display and sorting. Restore the
+  // pre-copy timestamps only after all writes, before reporting completion.
+  // Do not apply utimes to symlinks: it would modify their referents.
+  fs.utimesSync(target, stat.atimeMs / 1000, stat.mtimeMs / 1000);
   progress?.completeTask();
 }
 

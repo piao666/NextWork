@@ -5,6 +5,8 @@
  * 类似 src/shared/mcp/constants.ts 的定位。
  */
 
+import { ProductBrand } from '../branding/product';
+
 // ---------------------------------------------------------------------------
 // API 基址
 // ---------------------------------------------------------------------------
@@ -17,6 +19,16 @@ export const TIANWEN_DEV_BASE_URL = 'https://ai-kb-dev.maas.com.cn/api/v1';
 
 /** NextWork test packages use the Tianwen pre-release service. */
 export const TIANWEN_PRE_BASE_URL = 'https://ai-kb-pre.maas.com.cn/api/v1';
+
+/** 产品专用知识库名称；Legacy 仅用于兼容品牌迁移前创建的知识库。 */
+export const PRODUCT_KNOWLEDGE_BASE_NAME = {
+  Current: `${ProductBrand.Name}知识库`,
+  Legacy: `${ProductBrand.LegacyName}知识库`,
+} as const;
+
+/** 将远端遗留名称映射成当前品牌名称，避免旧库名继续出现在界面中。 */
+export const getProductKnowledgeBaseDisplayName = (name: string): string =>
+  name === PRODUCT_KNOWLEDGE_BASE_NAME.Legacy ? PRODUCT_KNOWLEDGE_BASE_NAME.Current : name;
 
 /** Document formats that NextWork automatically sends to Tianwen for parsing. */
 export const TIANWEN_AUTO_UPLOAD_EXTENSIONS = [

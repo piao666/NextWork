@@ -212,6 +212,7 @@ import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
 import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
+import { configureAppStorage, getAppStoragePaths } from './appStorage';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, migrateAutoLaunchBranding, setAutoLaunchEnabled } from './autoLaunchManager';
@@ -555,8 +556,8 @@ import {
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionIn, clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, readMediaTaskRequestedDurationSeconds as readMediaTaskRequestedDurationSecondsIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, rememberMediaTaskRequestedDurationSeconds as rememberMediaTaskRequestedDurationSecondsIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
-import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
+import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
 import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
@@ -588,11 +589,11 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   OpenClawConfigSyncDeferral,
   shouldDeferConfigSyncForGatewayStartup,
 } from './libs/openclawConfigSyncDeferral';
-import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
   onHardRestartSettled,
@@ -2341,7 +2342,7 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
 // resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
 // 各写一份路径迟早会漂。
-const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'KoniKoni', 'project');
+const resolveDefaultProjectDirectory = (): string => getAppStoragePaths().project;
 
 /**
  * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
@@ -2472,15 +2473,11 @@ const savePngWithDialog = async (
 };
 
 function configureUserDataPath(): void {
-  const appDataPath = app.getPath('appData');
-  const preferredUserDataPath = path.join(appDataPath, APP_NAME);
-
-  app.setPath('userData', preferredUserDataPath);
-  console.log(`[Main] userData path set: ${preferredUserDataPath}`);
+  configureAppStorage();
 }
 
 function cleanupStaleDisplayNameUserDataPath(): void {
-  if (PRODUCT_NAME === APP_NAME) {
+  if (path.join(app.getPath('appData'), PRODUCT_NAME) === app.getPath('userData')) {
     return;
   }
 
@@ -2521,7 +2518,7 @@ const ensureDevAgentAuthProfiles = (): void => {
       path.join(appDataPath, 'NextClaw Dev', 'openclaw', 'state', 'agents', 'main', 'agent', 'auth-profiles.json'),
     ];
     const sourcePath = sourceCandidates.find(candidate => fs.existsSync(candidate));
-    const targetDir = path.join(appDataPath, APP_NAME, 'openclaw', 'state', 'agents', 'main', 'agent');
+    const targetDir = path.join(app.getPath('userData'), 'openclaw', 'state', 'agents', 'main', 'agent');
     const targetPath = path.join(targetDir, 'auth-profiles.json');
 
     if (!sourcePath) {
@@ -3258,6 +3255,7 @@ const getCoworkStore = () => {
   if (!coworkStore) {
     const sqliteStore = getStore();
     coworkStore = new CoworkStore(sqliteStore.getDatabase(), {
+      defaultWorkingDirectory: resolveDefaultProjectDirectory(),
       getOwnerAccountKey: getCurrentOwnerAccountKey,
     });
     const cleaned = coworkStore.autoDeleteNonPersonalMemories();
@@ -7408,7 +7406,7 @@ const readMediaTaskRequestedDurationSeconds = (
 const readPersistedVideoDurationSeconds = async (filePath: unknown): Promise<number | undefined> => {
   if (typeof filePath !== 'string' || !filePath) return undefined;
   try {
-    const { readFile, open } = await import('node:fs/promises');
+    const { open } = await import('node:fs/promises');
     // mvhd 在 moov 的开头，而 moov 可能在文件头也可能在文件尾。先读文件头，
     // 读不到再读文件尾；绝大部分 mp4 这两处之一就能覆盖，不必把整个文件读进内存。
     const readRegion = async (handle: Awaited<ReturnType<typeof open>>, start: number, end: number) => {
@@ -17001,6 +16999,7 @@ if (sessionAgentId !== 'main') {
   // ==================== Scheduled Task IPC Handlers (OpenClaw) ====================
 
   initCronJobServiceManager({
+    appDataName: path.basename(app.getPath('userData')),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     // dropped-run / 台账 kv 的 SQLite 句柄。惰性求值：发生在运行期，store 那时
     // 早已初始化；万一早于 initStore 的极端竞态，兜成 null 走既有「台账不可用」
@@ -20976,7 +20975,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: default project dir ensured');
 
     // 注册 localfile:// 自定义协议，用于安全加载本地媒体文件。
-    protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
+    // The migration bootstrap may have registered this before creating its window.
+    if (!await protocol.isProtocolHandled(ArtifactPreviewProtocol.LocalFile)) {
+      protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
+    }
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     // 首帧主题注入优先皮肤外观：在 createWindow 前预读激活皮肤（renderer 皮肤同步

@@ -39,6 +39,7 @@ import { createPortal } from 'react-dom';
 
 import { KnowledgeAuditSourceType } from '../../../../shared/knowledgeAudit/constants';
 import {
+  getProductKnowledgeBaseDisplayName,
   type TianwenKbChunk,
   type TianwenKbDetail,
   type TianwenKbDocument,
@@ -265,7 +266,7 @@ const LibraryKnowledgeView: React.FC = () => {
           if (!cancelled && Array.isArray(kbs) && kbs.length > 0) {
             const matched = kbs.find(kb => kb.id === preferredKbId);
             nextKbId = matched?.id || kbs[0].id;
-            nextKbName = matched?.name || kbs[0].name || '';
+            nextKbName = getProductKnowledgeBaseDisplayName(matched?.name || kbs[0].name || '');
           }
         } catch {
           // KB 列表拉取失败时仍可用 config.kbId
@@ -296,7 +297,7 @@ const LibraryKnowledgeView: React.FC = () => {
         const detail = await tw?.getKbDetail?.(kbId);
         if (!cancelled) {
           setKbDetail(detail ?? null);
-          if (detail?.name) setKbName(detail.name);
+          if (detail?.name) setKbName(getProductKnowledgeBaseDisplayName(detail.name));
         }
       } catch {
         if (!cancelled) setKbDetail(null);

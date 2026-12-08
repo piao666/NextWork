@@ -1,34 +1,13 @@
-import { app, dialog, protocol } from 'electron';
-import fs from 'fs';
-import path from 'path';
-import { Worker } from 'worker_threads';
+import { app, dialog } from 'electron';
 
-import { ArtifactPreviewProtocol } from '../shared/artifactPreview/constants';
-import { BrandMigrationPhase, type BrandMigrationProgress } from '../shared/branding/migration';
-import { SkinProtocol } from '../shared/skin/constants';
-import { APP_NAME, DB_FILENAME } from './appConstants';
-import { setLanguage, t } from './i18n';
-import { prepareBrandBrowserSession } from './libs/brandBrowserSession';
-import { findBrandMigrationSource } from './libs/brandDataMigration';
-import { hasBrandMigrationWindow, releaseBrandMigrationWindowControls, setBrandMigrationState, showBrandMigrationWindow } from './libs/brandMigrationWindow';
+import { configureAppStorage } from './appStorage';
+import { t } from './i18n';
 
-const appDataRoot = app.getPath('appData');
-const targetPath = path.join(appDataRoot, APP_NAME);
-const input = { appName: APP_NAME, appDataRoot, dbFilename: DB_FILENAME, homePath: app.getPath('home') };
+// The migration implementation remains available on the backup branch and in
+// compatibility modules, but must never run automatically on application startup.
+configureAppStorage();
 
 async function start(): Promise<void> {
-  const source = findBrandMigrationSource(input);
-  fs.mkdirSync(source ?? targetPath, { recursive: true });
-  app.setPath('userData', source ?? targetPath);
-  if (!app.requestSingleInstanceLock()) {
-    app.exit(0);
-    return;
-  }
-  const migrating = Boolean(source) && !fs.existsSync(path.join(targetPath, DB_FILENAME));
-  const browserPath = prepareBrandBrowserSession(targetPath, source ? (migrating ? source : targetPath) : null);
-  fs.mkdirSync(targetPath, { recursive: true });
-  app.setPath('userData', targetPath);
-  app.setPath('sessionData', browserPath);
   if (process.platform === 'win32' || process.platform === 'linux') app.commandLine.appendSwitch('no-sandbox');
   if (process.platform === 'linux') app.commandLine.appendSwitch('disable-dev-shm-usage');
   if (['LOBSTERAI_DISABLE_GPU', 'ELECTRON_DISABLE_GPU'].some(key => ['1', 'true'].includes(process.env[key] ?? ''))) {
@@ -44,41 +23,11 @@ async function start(): Promise<void> {
   if (debuggingPort && /^\d+$/.test(debuggingPort) && Number(debuggingPort)) {
     app.commandLine.appendSwitch('remote-debugging-port', String(Number(debuggingPort)));
   }
-  protocol.registerSchemesAsPrivileged([ArtifactPreviewProtocol.LocalFile, SkinProtocol.Scheme].map(scheme => ({
-    scheme, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
-  })));
-
-  if (migrating) {
-    await app.whenReady();
-    app.configureHostResolver({ enableBuiltInResolver: true, secureDnsMode: 'off' });
-    await showBrandMigrationWindow();
-  }
-  await new Promise<void>((resolve, reject) => {
-    const worker = new Worker(path.join(__dirname, 'libs', 'brandMigrationWorker.js'), { workerData: input });
-    worker.on('message', (progress: BrandMigrationProgress) => {
-      setBrandMigrationState({ phase: BrandMigrationPhase.Migrating, progress });
-    });
-    worker.once('error', reject);
-    worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`Migration worker exited with code ${code}`)));
-  });
-  setBrandMigrationState({ phase: BrandMigrationPhase.Initializing });
-  releaseBrandMigrationWindowControls();
   await import('./main');
 }
 
-setLanguage(Intl.DateTimeFormat().resolvedOptions().locale.startsWith('zh') ? 'zh' : 'en');
 void start().catch(error => {
-  const diagnosticPath = path.join(app.getPath('temp'), 'KoniKoni-brand-migration.log');
-  console.error('[BrandMigration] Startup failed', error);
-  try {
-    fs.appendFileSync(diagnosticPath, `${new Date().toISOString()} ${JSON.stringify(input)}\n${error instanceof Error ? error.stack : String(error)}\n`);
-  } catch (logError) {
-    console.error('[BrandMigration] Failed to write startup diagnostic', logError);
-  }
-  if (hasBrandMigrationWindow()) {
-    setBrandMigrationState({ phase: BrandMigrationPhase.Failed, diagnosticPath });
-    return;
-  }
-  dialog.showErrorBox(t('brandMigrationFailedTitle'), `${t('brandMigrationFailedBody')}\n\n${String(error)}\n${diagnosticPath}`);
+  console.error('[Startup] Application initialization failed', error);
+  dialog.showErrorBox(t('storageStartupFailedTitle'), String(error));
   app.exit(1);
 });
