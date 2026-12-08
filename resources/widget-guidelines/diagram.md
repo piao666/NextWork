@@ -11,7 +11,7 @@
 - **安全区**：`x ∈ [40, 640]`，`y ∈ [40, H-40]`。背景保持透明。
 - 每次调用只画一个 SVG。禁止旋转文字。
 - 连线与箭头**必须** `fill: none`（写在 `style` 里），描边 **1.5px**。
-- **主流程连线颜色一律 `var(--viz-blue-500)`**（蓝，浅色主题约 #1E4E96~#3B7DD8 一带）；**不要用 `--viz-text-secondary` / `--viz-muted` 画连线**（灰且浅，看不清走向，也与 WorkBuddy 的蓝不一致）。
+- **主流程连线颜色一律 `var(--viz-blue-500)`**（蓝，浅色主题约 #1E4E96~#3B7DD8 一带）；**不要用 `--viz-text-secondary` 画连线**（灰且浅，看不清走向，也与 WorkBuddy 的蓝不一致）。
 - 颜色与描边一律写进 `style`：`style="fill: var(--viz-blue-100)"`；写 `fill="var(--viz-blue-100)"` 无效。
 - 节点框、容器、连线加 `vector-effect="non-scaling-stroke"`（被缩小时线宽不变）。
 
