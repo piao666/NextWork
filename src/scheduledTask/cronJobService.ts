@@ -612,18 +612,25 @@ export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate):
  * `Skill history scan failed for <workspace>: ...`。这些是引擎写库的机器
  * 常量而非用户文案，与错误判据靠 code 的原则不冲突。
  *
+ * 成功/关闭两条按**前缀**认，不做全等：2026-12-04 扫描任务合并为全局一个之后
+ * （补丁 zzzzzzzz-openclaw-skill-history-scan-single-job-20261204），成功出口的
+ * summary 多了统计后缀，全等匹配认不出来，这批行就带着「任务已删除」标重新漏进
+ * 用户运行历史（2026-12-08 现场：每分钟一条 "skill history scan completed: ..."）。
+ *
  * 心跳/收藏审阅不在此列：那两个 monitor job 由引擎常驻收敛，没有「关掉开关
  * 即删 job」的出口，孤儿形态没有现场；发现再补，别先放大判面。
  */
-const SKILL_HISTORY_SCAN_RUN_SUMMARIES: ReadonlySet<string> = new Set([
+const SKILL_HISTORY_SCAN_RUN_SUMMARY_PREFIXES: readonly string[] = [
   'skill history scan completed',
   'skill history scan disabled',
-]);
+];
 
 function isOrphanedInternalRunEntry(entry: GatewayRunLogEntry): boolean {
   const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
   if (!summary) return false;
-  if (SKILL_HISTORY_SCAN_RUN_SUMMARIES.has(summary)) return true;
+  if (SKILL_HISTORY_SCAN_RUN_SUMMARY_PREFIXES.some(prefix => summary.startsWith(prefix))) {
+    return true;
+  }
   return summary.startsWith('Skill history scan failed for ');
 }
 

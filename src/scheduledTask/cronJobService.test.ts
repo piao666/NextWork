@@ -292,6 +292,91 @@ describe('CronJobService internal task filtering', () => {
     expect(runs.map(run => run.taskId)).toEqual(['user-job-1']);
   });
 
+  // 2026-12-08 现场（inter 用户机）：扫描任务每分钟跑一次，成功出口的 summary 带统计
+  // 后缀（"skill history scan completed: workspaces=… reviewedSessions=… ideasFound=…"）。
+  // 旧过滤按全等认 summary，认不出新文案 → 每分钟一条、顶着「任务已删除」标混进
+  // 用户运行历史，把用户自己的任务历史挤到后面，看起来像「定时任务数据丢了」。
+  // 行上是否还能对上活任务无关：按 summary 前缀一律滤掉。
+  test('hides skill-history-scan runs whose summary carries the post-merge stats suffix', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const scanSummary = 'skill history scan completed: workspaces=1 reviewedSessions=0 ideasFound=0';
+    const entries = [
+      // 用户自己的任务历史夹在扫描行中间，且时间更早（扫描行每分钟一条，把它挤到后面）。
+      { ts: 5, jobId: 'skill-history-scan-live', status: GatewayStatus.Ok, runAtMs: 5, summary: scanSummary },
+      { ts: 4, jobId: 'skill-history-scan-live', status: GatewayStatus.Ok, runAtMs: 4, summary: scanSummary },
+      { ts: 3, jobId: 'skill-history-scan-live', status: GatewayStatus.Ok, runAtMs: 3, summary: scanSummary },
+      { ts: 2, jobId: 'user-job-1', status: GatewayStatus.Ok, runAtMs: 2, summary: '科技早报 done' },
+      { ts: 1, jobId: 'skill-history-scan-live', status: GatewayStatus.Ok, runAtMs: 1, summary: scanSummary },
+      { ts: 0, jobId: 'skill-history-scan-live', status: GatewayStatus.Ok, runAtMs: 0, summary: scanSummary },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            // 任务列表里只有用户任务：扫描任务不在返回结果里（现场这些行带「任务已删除」标）。
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['user-job-1']);
+    expect(runs[0].taskDeleted).toBe(false);
+  });
+
+  // 反向保险：前缀匹配不能吞掉用户自己的任务。用户任务的 summary 是模型写的自由
+  // 文本，下面两条以相近的英文词开头但都不是引擎那三条出口，必须照常显示。
+  test('keeps user runs whose summary merely looks similar to a scan summary', async () => {
+    const userJob = makeGatewayJob({ id: 'user-job-1', name: 'User task 1' });
+    const entries = [
+      {
+        ts: 2,
+        jobId: 'user-job-1',
+        status: GatewayStatus.Ok,
+        runAtMs: 2,
+        summary: 'skill history scanning finished, 3 new skills indexed',
+      },
+      {
+        ts: 1,
+        jobId: 'user-job-1',
+        status: GatewayStatus.Ok,
+        runAtMs: 1,
+        summary: 'Skill history scans are up to date',
+      },
+    ];
+    const service = new CronJobService({
+      getGatewayClient: () => ({
+        request: async <T>(method: string, params?: unknown) => {
+          if (method === 'cron.list') {
+            return { jobs: [userJob] } as T;
+          }
+          if (method === 'cron.runs') {
+            const runParams = params as { offset?: number; limit?: number } | undefined;
+            const start = runParams?.offset ?? 0;
+            const end = start + (runParams?.limit ?? entries.length);
+            return { entries: entries.slice(start, end) } as T;
+          }
+          return {} as T;
+        },
+      }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const runs = await service.listAllRuns(10, 0);
+
+    expect(runs.map(run => run.taskId)).toEqual(['user-job-1', 'user-job-1']);
+  });
+
   // 用户自己的任务删了之后，历史行照旧显示（打「任务已删除」标）——孤儿过滤
   // 只吃 skill history scan 的三条引擎常量，不能把普通用户历史也吞了。
   test('keeps orphaned user-task runs visible', async () => {
