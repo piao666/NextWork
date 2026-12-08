@@ -86,6 +86,18 @@ interface ProposalBoardProps {
   /** 「采纳 / 不采纳」被锁时点下去的回调（1130 用户口径，与 ProposalDetail 同款，理由见那边）。 */
   onActionBlocked?: (reason: ProposalActionBlockedReason) => void;
   onSkip: (entry: SkillProposalManifestEntry) => void;
+  /**
+   * 【2026-12-07 用户定方案】卡片**上方**的内容（现在放的是「N 个 SKILLS 等待中」计数行）。
+   *
+   * 背景：计数行原来在 `WorkshopView` 里、是网格的独立一行（第 3 行）。网格会把多出来的高度
+   * 平分给每一行，计数行被撑高（一行文字 24px 被撑到 120px），窗口越高离卡片越远。
+   *
+   * 用户定的修法：「卡片层底下再整一个 div 盒子，把标题跟卡片都包住，这个 div flex 居中」，
+   * 随后补充「这块整体得居中」。⇒ 计数行从这里传进来，与卡片在**同一个盒子**里：
+   * 盒子在剩余高度里整体居中，计数行到卡片的距离固定 20px（由盒子内部给，不经过网格），
+   * 计数行自身保持内容高度。不传时（0 条待处理）这里什么都不渲染，与改前一致。
+   */
+  header?: React.ReactNode;
 }
 
 // 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。
@@ -172,6 +184,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
   onAdjustBlocked,
   onActionBlocked,
   onSkip,
+  header,
 }) => {
   const total = proposals.length;
   const safeIndex = total === 0 ? 0 : Math.min(Math.max(currentIndex, 0), total - 1);
@@ -426,10 +439,34 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             裁了之后**彻底不可见也点不到**（宽屏不受影响）。要不要给窄屏另做处置
             （把箭头收进容器 / 改成上下按钮）**等他表态**，别自己动。
           · 别用 `overflow-hidden` 一把梭 —— `overflow-y` 还得是 `auto`，卡片区要高时能滚。 */}
-      {/* 【2026-12-04 重定】本层是网格卡片行的直接子项：那一行现在是 `minmax(100px, 360px)`
+      {/* 【2026-12-04 重定】本层是网格卡片行的直接子项：那一行现在最小 100px
           （`index.css`），窗口矮时会被压到最低 100px —— 所以本层必须 `min-h-0`，否则它有
-          内容最小高度下限、压不下去，整页就会出滚动条。它只负责把高度往里传，自己不滚动。 */}
+          内容最小高度下限、压不下去，整页就会出滚动条。它只负责把高度往里传，自己不滚动。
+          【2026-12-08】本层**不需要层级**：「8维质量体检详情」弹层现在渲染到 `document.body`、
+          用 `fixed` 定位（见 `AnchoredPopover` 文件头），不再挂在本层里面，
+          所以这里不用为了弹层加 `z-*`。下面的 `AnchoredPopover` 只是在 JSX 里写在这里，
+          实际渲染位置在页面最外层。 */}
       <div ref={scanDetailContainerRef} className="relative flex min-h-0 flex-1 flex-col">
+        {/* 【2026-12-07 用户定方案】把「计数行 + 卡片」包进同一个盒子，在剩余高度里**整体纵向居中**。
+            · 盒子吃满外层高度（`flex-1 min-h-0`），`justify-center` 让里面的内容整体居中；
+            · 计数行与卡片之间的 20px 由盒子内部给（`header` 自带 `mb-5`），不再经过网格的间距行，
+              所以窗口再高，计数行自身也不会被撑高；
+            · 多出来的高度上下各半 —— 这是用户要的「整体居中」（上一版把内容顶到上面，被否）。
+            【2026-12-08 用户定方案】**宽度、居中、左右留白只由这一个盒子管**（「按道理放到一个
+              div 盒子里面，控制一个外面的 div 盒子就行了」）。此前计数行和卡片**各带一套**
+              「列宽 + 内边距」，窗口缩小时两套收缩方式不同 ⇒ 左右边界对不齐。
+            ⇒ 现在：本盒子 = 定宽（`BOARD_CARD_COLUMN_CLASS`）+ 居中（`mx-auto`）+ 左右留白 24px
+              （`BOARD_CARD_GUTTER_CLASS`，给卡片阴影留的地方）；计数行与卡片**撑满盒子的内容宽**，
+              自己不再定宽、不再留白。窗口怎么缩，两者永远同宽、同左右边界。
+            ⚠️ 盒子左右各 24px 的留白是给**卡片阴影**的，计数行因此和**卡片本身**左右对齐 —— 这正是
+              用户要的（「卡片里面有个内 padding，所以上面的标题也要加一个内 padding」）。
+            ⚠️ 弹层（下面的 `AnchoredPopover`）挂点仍在这个 `relative` 外层上，**不在**盒子里 ——
+              盒子会随内容移动，挂进去弹层位置会跟着跑。 */}
+        <div
+          data-workshop-board-stage="true"
+          className={`flex min-h-0 flex-1 flex-col justify-center ${BOARD_CARD_COLUMN_CLASS} ${BOARD_CARD_GUTTER_CLASS}`}
+        >
+          {header}
         {/* 详情大卡 + 左右箭头，只在有上/下一条时可用。
             卡片列宽走 BOARD_CARD_COLUMN_CLASS（`min(100%,max(540px,52.94%))`，跟 WorkshopView 的计数行共用同一个类，
             左右边界才始终对齐）。箭头挂在**卡片列自己的**左右外侧 96px 处——
@@ -452,7 +489,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             ⚠️ **不要给本列加 `justify-center`**：卡片比本列高时，居中会让卡片的顶部被推到
               可滚动区域之外、永远滚不到（12-04 试过）。卡片必须从本列顶部开始排。
             ⚠️ 弹层**不挂在这一列**（它比卡片宽，会被这一列的滚动裁剪），挂在外面那一层。 */}
-        <div className={`workshop-board-column workshop-scrollbar relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden ${BOARD_CARD_COLUMN_CLASS}`}>
+        <div className="workshop-board-column workshop-scrollbar relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
         <button
           type="button"
           onClick={() => move(-1)}
@@ -490,7 +527,10 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
             ⚠️ 它**不再决定高度、也不滚动**（上一版把高度范围和滚动放在这里，已按用户口径挪到
               外面那一列 `.workshop-board-column`）。不写 `shrink-0`：窗口矮时它要跟着外面
               一起被压，卡片才能正常滚动。 */}
-        <div className={`workshop-board-card-viewport flex flex-col ${BOARD_CARD_GUTTER_CLASS}`}>
+        {/* 【2026-12-08】左右留白（24px）与定宽**已上移到居中盒子**（`data-workshop-board-stage`），
+            计数行与卡片共用那一处 ⇒ 这里不再带 `BOARD_CARD_GUTTER_CLASS`，卡片直接撑满盒子的内容宽。
+            下面关于「留白给阴影」的说明仍然成立，只是落点换到了外面那一层。 */}
+        <div className="workshop-board-card-viewport flex flex-col">
         <article
           // key 跟着提案走，切换时重放一次淡入，视觉上能看出换了一条。
           key={current.id}
@@ -545,15 +585,27 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
           //     卡内没有任何横向溢出的东西，留着防止窄屏冒出横向滚动条。
           // ⚠️ 「按钮行 → 卡片底边」那段就是本卡的 `padding-bottom`（矮屏 8），
           // **不是挂在底部块上的** —— 用户点名底部块时别改错地方。
-          // 【2026-12-04 用户口径（终版）】卡片**固定高 360px**，自己不滚动。
+          // 【2026-12-04 用户口径（终版）】卡片高度**有下限、自己不滚动**，滚动只发生在卡片列里。
           //   原话：「给这块盒子设置一个最小高度 100、最大 360，里面的卡片固定 360px，
           //   只有里面的这部分滚动，外面的整个界面不滚动」。
-          //   · 高度：写死 360（`h-[360px]`），**不要拉伸、也不要跟外面一起被压**（`shrink-0`）——
-          //     外面那一列（`.workshop-board-column`）在窗口矮时只有 100 ~ 360px 高，卡片保持 360 才能靠它滚动。
+          //   · **不要跟外面一起被压**（`shrink-0`）—— 外面那一列（`.workshop-board-column`）在窗口矮时
+          //     只有 100px 以上，卡片保持自己的高度才能靠它滚动。
           //   · 滚动：只发生在卡片列里；本卡不带任何 `overflow-y-auto`。
           //   ⚠️ 12-03 ~ 12-04 之间改过很多轮（拉伸到底 / 卡内滚动 / 外层滚动盒 360~520 / 居中），
           //      都已被这一版取代，别照旧注释加回去。
-          className="workshop-board-card relative z-10 flex h-[360px] w-full shrink-0 flex-col rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
+          // 【2026-12-08 用户】**大屏幕上卡片适当变高**（「大屏，大于 1920 的时候……上下的间距太大了，
+          //   卡片的高度我们适当大一点」）。原来写死 360px，屏幕越高、卡片上方下方的留白越多。
+          //   ⇒ 高度改成 `clamp(360px, 360px + (屏幕高 − 1080px) × 0.7, 900px)`：
+          //     · 屏幕高 ≤1080：恒为 360，**与改前完全一致**（普通屏幕上看不出任何变化）；
+          //     · 屏幕高 >1080：每多 100px 屏幕高度，卡片高 70px，吃掉多出来留白的大部分；
+          //     · 上限 900px：卡片不再无限长，4K（2160）屏上仍各留约 370px 上下留白。
+          //   复现实测（卡片高 / 单侧留白）：1920×1080 → 360 / 100；2560×1440 → 546 / 187；
+          //   2560×1600 → 658 / 211；3840×2160 → 900 / 370。
+          //   ⚠️ 卡片内部不用改：描述与底部操作区之间本来就有一个吃掉余量的占位块（下面的
+          //      `min-h-0 flex-1`），多出来的高度都落在那里，底部按钮仍贴着卡片底边。
+          //   ⚠️ 这是**屏幕高度**的函数（`vh`），与窗口宽度无关；窗口拖矮时卡片列照样出滚动条。
+          //   要调节奏只改两个数：系数 `0.7`（越大卡片长得越快）与上限 `900px`。 */
+          className="workshop-board-card relative z-10 flex w-full shrink-0 flex-col rounded-3xl border-2 border-surface bg-surface bg-[radial-gradient(27%_58%_at_0%_99%,color-mix(in_srgb,#8d34db_5%,transparent)_0%,transparent_100%),radial-gradient(21%_59%_at_100%_0%,color-mix(in_srgb,var(--lobster-primary)_8%,transparent)_0%,transparent_100%)] p-6 shadow-[0px_2px_20px_10px_rgba(0,0,0,0.02)] max-[960px]:rounded-2xl max-[960px]:p-5"
           aria-live="polite"
         >
           {/* 头部一行：左 kind 胶囊（26px）、右状态（待处理给等待时长、终态给状态胶囊）。
@@ -854,6 +906,7 @@ const ProposalBoard: React.FC<ProposalBoardProps> = ({
         >
           <i className="iconfont icon-NC_icon_jiantouyou text-[16px] leading-none" aria-hidden="true" />
         </button>
+        </div>
         </div>
       {/* 「8维质量体检详情」弹层（2026-12-03）。【2026-12-04 挪到这里】它挂在**滚动区域之外**：
           上一轮把卡片列改成了可滚动（窗口矮时上下滚动），而滚动区域会裁掉所有超出它边界的内容，

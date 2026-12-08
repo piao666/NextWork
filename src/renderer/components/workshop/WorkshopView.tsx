@@ -117,7 +117,7 @@ import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
 import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, BOARD_CARD_GUTTER_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import { countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 import {
   commitHistoryStats,
   createHistoryStatsFetcher,
@@ -2854,49 +2854,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 </div>
               </section>
 
-              {/* 计数行。**0 个时整行不渲染**：设计稿（26，未开启引导）里 hero 下方直接就是
-                  引导版式，没有「0 个 SKILLS 等待中」这一行；只有设计稿（23，有数据）才有。
-                  两层：外层走 BOARD_CARD_COLUMN_CLASS，跟下面的大卡同一列宽，左右边界才对得齐；
-                  里层再收 12px——设计稿（23）里这行文字就是从卡片边缘往里缩约 12px 摆的。
-                  ⚠️ **2026-10-26：上间距 `mt-[30px]` 已由 `index.css` 的 `.workshop-board-count` 接管** ——
-                  **窗口高 < 800px 时**才收紧（连续收到约 9px），≥800 保持这 30px 不动。
-                  类名留在这儿、`mt-[30px]` 也留着不删：它是设计值、也是样式没加载时的兜底。 */}
-              {pendingCount > 0 && (
-                <div className={`workshop-board-count mt-[30px] shrink-0 ${BOARD_CARD_COLUMN_CLASS}`}>
-                  {/* 【2026-12-04】加上与大卡相同的左右留白（`BOARD_CARD_GUTTER_CLASS`，各 24px）：
-                      大卡外面有一层留给阴影的留白，这里不加的话计数行会比卡片两侧各宽出 24px、
-                      左右边界对不齐（用户：「这块调整布局，要跟底下的卡片位置一致」）。
-                      原来的 `px-3`（12px）是「文字从卡片边缘往里缩」的量，保留在留白之内。 */}
-                  <div className={`workshop-board-count-row mb-5 flex items-center justify-between ${BOARD_CARD_GUTTER_CLASS} px-3 leading-6`}>
-                    {/* ⚠️ 上面这个 `mb-5` **已经不参与排版了**：2026-10-26 用户要求把「计数行→内容区」
-                        的两道 margin（这里 20 + 内容区 `mt-3` 12）**合并成一档 28**，落在
-                        `index.css` 的 `.workshop-board-content` 上，这一处的 `margin-bottom` 被
-                        显式归零。类名留着当设计记录 —— **别删、别改值、别在别处补间距**，
-                        否则又变成两个来源互相打架（用户原话：「两个来回调整，费劲不准」）。 */}
-                    {/* 「SKILLS 等待中」14/500/24，T2 色。设计稿导出的 font-family、
-                        text-align:justify、font-variation-settings 都是 Figma 噪音，不落代码。
-                        「个」在设计稿里是**独立的文本节点、字重 400**，比后面那截细一档，所以单独包一层。 */}
-                    <div className="text-[14px] font-medium leading-[24px] tracking-[0.05em] text-[#181818]">
-                      {/* 数字 16/500/24 + 主色 #294AFB（正好是 --lobster-primary，精确命中）。
-                          右侧 4px 用 mr-1，别再和文字之间写空格。 */}
-                      <b className="mr-1 text-[16px] font-medium leading-[24px] tracking-[0.05em] text-primary">
-                        {pendingCount}
-                      </b>
-                      <span className="font-normal">个</span>
-                      SKILLS 等待中
-                    </div>
-                    {pendingProposals.length > 0 && (
-                      // 「当前第」14/400 + #585858（比 T3 再深一点，主题里没有对得上的 token）；
-                      // 中间的序号是主色，左右各 4px 由 mx-1 给。
-                      <div className="text-[14px] font-normal text-[#585858]">
-                        当前第
-                        <b className="mx-1 font-medium text-primary">{safeBoardIndex + 1}</b>
-                        个
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+              {/* 计数行（「N 个 SKILLS 等待中」）**已搬走**（2026-12-07 用户定方案）：
+                  它现在是网格的独立一行，而网格会把多出来的高度平分给每一行 ⇒ 计数行被撑高、
+                  窗口越高离卡片越远。现在它通过 `header` 传给 `ProposalBoard`，
+                  与卡片包在同一个盒子里整体居中（标记见下方 `<ProposalBoard>` 的 `header`）。
+                  **0 个时整行不渲染**：设计稿（26，未开启引导）里 hero 下方直接就是引导版式。 */}
             </>
           )}
 
@@ -2934,6 +2896,44 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 proposals={pendingProposals}
                 currentIndex={boardIndex}
                 onIndexChange={setBoardIndex}
+                // 【2026-12-07】计数行从网格的独立一行搬到这里（用户定方案：与卡片包在同一个盒子
+                // 里整体居中）。标记与原来一致，只有三处变化：
+                // · 外层不再有 `mt-[30px]`：上间距现在由盒子居中给，不再单独设；
+                // · `mb-5`（20px）这次**真的参与排版了** —— 它就是「计数行 → 卡片」的距离，
+                //   由盒子内部给（原来被 `index.css` 的 `.workshop-board-count-row` 归零，
+                //   那条规则现在管不到这里，见那边的注释）。
+                // · 【2026-12-08 用户】去掉文字内缩的 12px（原来是 `BOARD_CARD_GUTTER_CLASS` + `px-3`）：
+                // 【2026-12-08 用户定方案】计数行**不再自己定宽、不再自己留白**
+                //   （「按道理放到一个 div 盒子里面，控制一个外面的 div 盒子就行了」）。
+                //   宽度、居中、左右留白只由 `ProposalBoard` 里的居中盒子管
+                //   （`data-workshop-board-stage`，带 `BOARD_CARD_COLUMN_CLASS` + `BOARD_CARD_GUTTER_CLASS`），
+                //   计数行与卡片都撑满那个盒子的内容宽 ⇒ 窗口怎么缩，两者永远同宽、左右边界一致。
+                //   此前计数行和卡片**各带一套**「列宽 + 内边距」，窗口缩小时两套收缩方式不同 ⇒ 对不齐。
+                //   `mb-5`（20px）是「计数行 → 卡片」的距离，由盒子内部给。
+                // · 【2026-12-08 用户】计数行自己留**左右各 12px 的内边距**（`px-3`，用户：「这块里面
+                //   还有一个固定的左侧内 padding 12px」「加内 padding」）。这是**文字相对卡片边缘的内缩量**，
+                //   与上面那条不冲突：盒子的左右留白（24px）是给卡片阴影的，计数行与卡片仍然同宽；
+                //   这 12px 只让计数行的文字比卡片边缘再往里缩一点。
+                //   ⚠️ 卡片自己的内边距是 24px（`index.css` 的 `.workshop-board-card`），所以计数行文字
+                //      比卡片里的文字靠外 12px。要与卡片里的文字对齐就把这里改成 `px-6`。
+                header={pendingCount > 0 ? (
+                  <div className={`workshop-board-count-row mb-5 flex shrink-0 items-center justify-between px-3 leading-6`}>
+                      <div className="text-[14px] font-medium leading-[24px] tracking-[0.05em] text-[#181818]">
+                        <b className="mr-1 text-[16px] font-medium leading-[24px] tracking-[0.05em] text-primary">
+                          {pendingCount}
+                        </b>
+                        <span className="font-normal">个</span>
+                        SKILLS 等待中
+                      </div>
+                      {pendingProposals.length > 0 && (
+                        <div className="text-[14px] font-normal text-[#585858]">
+                          当前第
+                          <b className="mx-1 font-medium text-primary">{safeBoardIndex + 1}</b>
+                          个
+                        </div>
+                      )}
+                  </div>
+                ) : null}
                 detail={activeDetail}
                 detailLoading={detailLoadingId === activeProposalId}
                 busy={busy}

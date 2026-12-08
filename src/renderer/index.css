@@ -846,11 +846,18 @@ body:has(.workshop-adjust-dialog) .draggable {
   app-region: no-drag;
 }
 
-.workshop-board-count {
+/* 计数行的两道外边距。【2026-12-07 起】这两条**只对「还在网格里」的计数行生效**：
+   计数行已经搬进 `ProposalBoard` 的居中盒子（`data-workshop-board-stage`），
+   那里的上间距由盒子居中给、到卡片的 20px 由它自带的 `mb-5` 给 —— 两条都不能再被这里覆盖：
+   · 上间距若仍是 28px，盒子里的内容上方会比下方多出 28px，就不是「整体居中」了；
+   · 下间距若被归零，计数行会贴着卡片。
+   下面两条选择器都带 `:not([data-workshop-board-stage='true'] *)`，搬进去的那个匹配不到。
+   （现在实际上已经没有「还在网格里」的计数行了；留着这两条是为了样式单独回退时不出缺口。） */
+.workshop-board-count:not([data-workshop-board-stage='true'] *) {
   margin-top: 28px !important;
 }
 
-.workshop-board-count-row {
+.workshop-board-count-row:not([data-workshop-board-stage='true'] *) {
   margin-bottom: 0 !important;
 }
 
@@ -893,20 +900,28 @@ html:where([data-theme='classic-dark']) .workshop-board-content-empty:has(.works
      卡片露出的部分变少，在卡片列里上下滚动查看。
      ⚠️ 下限 100px 是为了**不让整页出滚动条**：这一行能被压下去，其余几行
         （横幅 / 计数行 / 缩略条）就始终放得下。别把它改回 `minmax(360px, …)`，
-        那样窗口一矮整页就会出滚动条（12-04 踩过）。 */
+        那样窗口一矮整页就会出滚动条（12-04 踩过）。
+   【2026-12-07 用户定方案（现行版本）】计数行**搬出网格**，与卡片包在同一个盒子里整体居中。
+     起因（用户报）：「客户端放最大的时候，计数行这块莫名其妙有个高度，本来是内容撑大的」。
+     原因：卡片行上限 360px，窗口高时多出来的高度它吃不下，网格就**平分给其余每一行**
+     —— 计数行本来只有 24px（一行文字），被撑到 120px；横幅也被撑高（140 → 236px）。
+     （中间试过「多余高度只给卡片行、内容顶到上面」那一版，被用户否掉：「这块整体得居中，
+     你现在上移了」。）
+   ⇒ 现在网格是 **4 行**：① 横幅  ② 横幅下方留白 28px  ③ 卡片层（计数行 + 卡片，整体居中）
+     ④ 底部缩略条。计数行与卡片之间的 20px 由卡片层内部的盒子给，不再经过网格。
+   ⇒ 卡片行是 `minmax(100px, 1fr)`：窗口高时**吃掉全部多余高度**，盒子把「计数行 + 卡片」
+     居中摆放（上下留白相等）；窗口矮时这一行被压到最低 100px，计数行仍完整、卡片在自己的
+     列里滚动（见 `.workshop-board-stage` 那段）。 */
 [data-workshop-tab='pending'] .workshop-body:has(.workshop-board) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto 28px auto 20px minmax(100px, 360px) auto;
+  grid-template-rows: auto 28px minmax(100px, 1fr) auto;
 }
 
 [data-workshop-tab='pending'] .workshop-body:has(.workshop-board) > section {
   grid-row: 1;
-}
-
-[data-workshop-tab='pending'] .workshop-body:has(.workshop-board) > .workshop-board-count {
-  grid-row: 3;
-  margin-top: 0 !important;
+  /* 横幅钉在自己那一行的顶部：高度保持写死的 136px，不被多余高度撑开。 */
+  align-self: start;
 }
 
 [data-workshop-tab='pending'] .workshop-board-content:has(.workshop-board),
@@ -914,13 +929,26 @@ html:where([data-theme='classic-dark']) .workshop-board-content-empty:has(.works
   display: contents;
 }
 
+/* 卡片层落在第 3 行、缩略条落在第 4 行。 */
 [data-workshop-tab='pending'] .workshop-board > :first-child {
-  grid-row: 5;
+  grid-row: 3;
 }
 
-/* 卡片落在第 5 行、缩略条落在第 6 行（上面那 7 行 → 6 行的改法见网格那段注释）。 */
 [data-workshop-tab='pending'] .workshop-board > :last-child {
-  grid-row: 6;
+  grid-row: 4;
+  align-self: end;
+}
+
+/* 「计数行 + 卡片」的居中盒子（`ProposalBoard` 里带 `data-workshop-board-stage` 的那一层）。
+   【2026-12-07 用户定方案】「卡片层底下再整一个 div 盒子，把标题跟卡片都包住，这个 div flex 居中」。
+   · 盒子吃满卡片层的高度，`justify-center` 让「计数行 + 卡片」整体上下居中；
+   · 计数行保持内容高度（24px），到卡片的距离固定 20px（计数行自带的 `mb-5`）。
+   ⚠️ 卡片列在盒子里**不能拉伸占满**（它原来的 `flex-1` 会把盒子占满、等于没居中）：
+     改成「按内容高度排、空间不够时允许收缩」（`flex: 0 1 auto`）。
+     窗口矮时卡片列让出高度、在自己内部滚动，计数行不会被挤出可视区、整页也不出滚动条
+     （复现实测：窗口高 673 / 525 时上下留白归零、计数行仍完整、整页溢出 0）。 */
+[data-workshop-board-stage='true'] > .workshop-board-column {
+  flex: 0 1 auto;
 }
 
 .workshop-hero-banner--light {
@@ -932,6 +960,23 @@ html:where([data-theme='classic-dark']) .workshop-board-content-empty:has(.works
 .workshop-board-card {
   padding: 24px;
   animation: workshop-card-in 220ms ease-out;
+}
+
+/* 大卡高度：下限 400、随屏幕高度增长、上限 940。
+   【2026-12-08 用户】「大屏幕，大于 1920 的时候，这块上下的间距太大了……卡片的高度我们适当大一点」。
+   原来写死 360px（`h-[360px]`，已从组件类名里去掉）—— 屏幕越高，「计数行 + 卡片」这组内容上下
+   的留白越多。
+   · 屏幕高 ≤1080：`100vh − 1080px` ≤ 0，取下限 400；
+   · 屏幕高 >1080：每多 100px 屏幕高度，卡片高 70px（系数 0.7 吃掉多出来留白的大部分）；
+   · 上限 940px：4K（2160）屏上到顶，卡片不会无限长。
+   【同日用户：「再大 40px」】⇒ 三个数各加 40：下限 360 → 400、上限 900 → 940。
+   复现实测（卡片高 / 单侧留白）：1920×1080 → 400 / 80；2560×1440 → 586 / 167；
+     2560×1600 → 698 / 191；3840×2160 → 940 / 350。
+   ⚠️ 用的是**屏幕高度**（`100vh`），与窗口宽度无关；窗口拖矮时卡片列照样出滚动条。
+   ⚠️ 只管高度。卡片的收缩行为（`shrink-0`）、滚动位置（卡片列）都不在这里，别顺手改。
+   要调节奏改两个数：系数 `0.7`（越大卡片长得越快）、上限 `940px`。 */
+.workshop-board-card {
+  height: clamp(400px, calc(400px + (100vh - 1080px) * 0.7), 940px);
 }
 
 /* 大卡标题与上方头部行（标签 + 状态）的距离。

@@ -9,8 +9,8 @@
  * ── 怎么定位 ────────────────────────────────────────────────────────────────
  * 弹层**以触发元素为锚**：横向以锚点的中心为中心，纵向贴着锚点、留一段间距。
  * 方向由 `placement` 决定：不传 = 朝上（浮在锚点上方）；传 `'bottom'` = 朝下（落在锚点下方）。
- * 位置不写死：组件内部用 ref 量锚点和容器，窗口大小一变就重量
- * （用 ResizeObserver 盯容器）。调用方只需要把 `anchorRef` 指向触发按钮。
+ * 位置不写死：组件内部用 ref 量锚点在**窗口**里的位置，窗口大小一变、页面一滚动就重量。
+ * 调用方只需要把 `anchorRef` 指向触发按钮。
  *
  * ── 怎么关闭 ────────────────────────────────────────────────────────────────
  * 点右上角的 ×，或者**点弹层外面的空白处**（默认开启，`closeOnOutsideClick` 可关掉）。
@@ -20,12 +20,16 @@
  * 按住弹层拖动可以挪位置（默认开启，`draggable` 可关掉）。位置是一个「相对默认位置的偏移量」，
  * **关闭弹层时偏移清零**，下次打开回到默认位置。拖动过程中位移动画暂时关闭（否则弹层会滞后于鼠标）。
  *
- * ── 为什么需要 `containerRef` ───────────────────────────────────────────────
- * 弹层要挂在**一个带 `position: relative` 的容器**里（通常是锚点所在的那个区域）。
- * 之所以不让调用方直接把它放进任意位置，是因为：如果那个区域自己会滚动
- * （`overflow: auto`），滚动容器会把它里面绝对定位的元素一起裁掉 —— 弹层会被切掉半截。
- * 工坊那边的做法是把弹层挂在卡片**外面**的那一列（卡片的兄弟），所以这里把
- * 「挂在哪个容器」交给调用方指定，而不是自动塞进锚点的父元素里。
+ * ── 渲染在哪里（2026-12-08 起）─────────────────────────────────────────────
+ * 弹层用 `createPortal` 渲染到 `document.body`，并用 `position: fixed` 相对**窗口**定位，
+ * 层级 `z-[90]`。它不挂在任何页面内部的容器里，所以：
+ *   · 不会被页面的滚动区域裁剪（窗口再小，弹层顶部也不会被切掉）；
+ *   · 可以盖住页面顶部的栏（比如工坊的 `workshop-header`）。
+ * 起因：工坊里窗口小时弹层朝上伸出了滚动区域，标题被切平（用户：「弹层上面被遮盖了」
+ * 「层级要在这个之上：workshop-header」）。与项目里公共 `Modal` 的做法一致。
+ * ⚠️ 原来「挂进一个 `position: relative` 的容器」的做法已废弃 —— 只要那个容器在滚动区域内部，
+ *    弹层就会被裁剪，而且盖不到滚动区域外面的元素。`containerRef` 参数因此不再使用（保留是为了
+ *    不改动调用方，见参数说明）。
  *
  * ── 打开 / 关闭的过渡 ──────────────────────────────────────────────────────
  * 弹层**关闭后仍留在页面里**（透明、不可交互、过渡播完后 `visibility: hidden`），
@@ -35,6 +39,7 @@
  */
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 /** 弹层与基准元素之间的间距（px）。 */
 export const ANCHORED_POPOVER_GAP_PX = 12;
@@ -74,10 +79,11 @@ export interface AnchoredPopoverProps {
    */
   draggable?: boolean;
   /**
-   * 弹层挂在哪个容器里。该容器需要 `position: relative`，且**不能是会滚动的元素**
-   * （理由见文件头）。通常是锚点所在区域外层、不裁剪内容的那一层。
+   * 【已废弃，2026-12-08】弹层曾挂在哪个容器里。
+   * 弹层现在渲染到 `document.body` 并相对窗口定位（理由见文件头），**不再使用这个参数**。
+   * 保留它只是为了不改动现有的两处调用；新调用不需要传。传了也不会有任何效果。
    */
-  containerRef: React.RefObject<HTMLElement>;
+  containerRef?: React.RefObject<HTMLElement>;
   /** 标题栏文字。 */
   title: string;
   /** 弹层内容（标题栏以下的部分）。 */
@@ -89,23 +95,24 @@ export interface AnchoredPopoverProps {
 }
 
 /**
- * 量出锚点相对容器的位置：横向取触发元素的中心点；纵向取「纵向基准」的
+ * 量出锚点在**窗口**里的位置：横向取触发元素的中心点；纵向取「纵向基准」的
  * 顶边和底边（没给纵向基准时用触发元素自己的）。任何一个量不到（元素还没渲染）时返回 null。
  * 朝上时用 `top`（弹层底边贴着它），朝下时用 `bottom`（弹层顶边贴着它）。
+ *
+ * 【2026-12-08】返回的是**窗口坐标**（`getBoundingClientRect` 的原值），不再减去容器的偏移 ——
+ * 弹层现在用 `position: fixed` 相对窗口定位（理由见组件里的注释）。
  */
 const measureAnchor = (
   anchor: HTMLElement | null,
   verticalTarget: HTMLElement | null,
-  container: HTMLElement | null,
 ): { centerX: number; top: number; bottom: number } | null => {
-  if (!anchor || !container) return null;
-  const containerRect = container.getBoundingClientRect();
+  if (!anchor) return null;
   const anchorRect = anchor.getBoundingClientRect();
   const targetRect = (verticalTarget ?? anchor).getBoundingClientRect();
   return {
-    centerX: anchorRect.left - containerRect.left + anchorRect.width / 2,
-    top: targetRect.top - containerRect.top,
-    bottom: targetRect.bottom - containerRect.top,
+    centerX: anchorRect.left + anchorRect.width / 2,
+    top: targetRect.top,
+    bottom: targetRect.bottom,
   };
 };
 
@@ -117,7 +124,7 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
   placement = 'top',
   closeOnOutsideClick = true,
   draggable = true,
-  containerRef,
+  // `containerRef` 已废弃、组件内不再读取（见参数说明），所以不从 props 里解构出来。
   title,
   children,
   width = 300,
@@ -180,8 +187,8 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
   };
 
   const remeasure = useCallback(() => {
-    setAnchor(measureAnchor(anchorRef.current, alignBottomToRef?.current ?? null, containerRef.current));
-  }, [anchorRef, alignBottomToRef, containerRef]);
+    setAnchor(measureAnchor(anchorRef.current, alignBottomToRef?.current ?? null));
+  }, [anchorRef, alignBottomToRef]);
 
   // 持续保持位置准确：窗口大小、内容高度一变，锚点的位置就会变。
   // ⚠️ 依赖里必须带 `open`：弹层关闭时它不可见，但锚点可能是在它关闭期间才出现的
@@ -198,13 +205,22 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
     if (open) remeasure();
   }, [open, remeasure]);
 
+  // 【2026-12-08】弹层改成 `position: fixed` 之后**不会跟着页面滚动**（它相对窗口定位，
+  // 而锚点是页面里的元素）。所以页面一滚动就得重新量锚点，否则弹层会留在原地、
+  // 和「查看详情」按钮错开。
+  // · 用捕获阶段的滚动监听（`capture`）：页面里**任何**滚动容器（不限于某一个）滚动都会触发，
+  //   不需要知道锚点到底在哪个滚动容器里。
+  // · 只在弹层打开时监听 —— 关闭状态下弹层不可见，没必要跟着量。
+  // · 同时监听窗口尺寸变化：原来靠监听「容器」的尺寸，现在弹层不再依赖容器，直接监听窗口。
   useEffect(() => {
-    const container = containerRef.current;
-    if (!container || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(remeasure);
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, [containerRef, remeasure]);
+    if (!open) return;
+    window.addEventListener('resize', remeasure);
+    window.addEventListener('scroll', remeasure, true);
+    return () => {
+      window.removeEventListener('resize', remeasure);
+      window.removeEventListener('scroll', remeasure, true);
+    };
+  }, [open, remeasure]);
 
   // 点击弹层外面的空白处时关闭（2026-12-04 用户要求）。
   // 做法：监听整个页面的「鼠标按下」。点的位置既不在弹层内、也不在触发按钮内 ⇒ 关闭。
@@ -226,7 +242,19 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
     return () => document.removeEventListener('pointerdown', handlePointerDown, true);
   }, [open, closeOnOutsideClick, anchorRef, onClose]);
 
-  return (
+  // 【2026-12-08】弹层用 `createPortal` 渲染到页面最外层（`document.body`），并用
+  // `position: fixed` 相对窗口定位。原因（用户：「客户端屏幕小的时候，弹层上面被遮盖了」
+  // 「层级要在这个之上：workshop-header」）：
+  // · 原来：弹层用 `position: absolute` 挂在调用方给的容器里。工坊里那个容器位于页面的滚动区域
+  //   **内部**，而滚动区域会把它里面超出边界的内容裁掉 ⇒ 窗口小的时候弹层朝上伸出了滚动区域，
+  //   顶部（连标题一起）被切平。这不是层级问题，调大 `z-index` 没有用。
+  // · 而且**顶栏在滚动区域之外**，是它的兄弟 —— 弹层待在滚动区域里面，层级再高也盖不到顶栏上。
+  // · 现在：渲染到 `document.body` + `fixed`，不受任何祖先的裁剪影响；层级在**整个窗口**范围比较，
+  //   只要高于顶栏就能盖住它。这与项目里公共 `Modal` 的做法一致（同样是 `createPortal` + `fixed`）。
+  // ⚠️ 用传送门而不是原地改 `fixed`：`fixed` 元素如果有一个带 `transform` / `filter` 的祖先，
+  //    定位基准会变成那个祖先、裁剪问题也会回来；挂到 `body` 下就没有这层风险。
+  // ⚠️ 层级 `z-[90]`：高于工坊里所有浮层与顶栏（工坊内最高 `z-[80]`），低于回退确认弹窗（`z-[9999]`）。
+  const popover = (
     <div
       ref={popoverRef}
       role="dialog"
@@ -236,6 +264,8 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
       style={{
         left: anchor?.centerX ?? 0,
         // 朝上（默认）：弹层底边 = 基准元素顶边往上留一段间距。
+        //   `anchor.top` 是基准元素顶边到**窗口顶部**的距离，所以「窗口高度 − 它 + 间距」
+        //   就是弹层底边到窗口底部的距离。
         // 朝下：弹层顶边 = 基准元素底边往下留一段间距。
         ...(placement === 'top'
           ? { bottom: anchor ? `calc(100% - ${anchor.top}px + ${ANCHORED_POPOVER_GAP_PX}px)` : undefined }
@@ -269,7 +299,7 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
       onPointerMove={handleDragMove}
       onPointerUp={handleDragEnd}
       onPointerCancel={handleDragEnd}
-      className={`absolute z-20 rounded-2xl border border-black/[0.08] bg-white p-4 text-left shadow-[0px_4px_12px_0px_rgba(0,0,0,0.08)] ${className}`}
+      className={`fixed z-[90] rounded-2xl border border-black/[0.08] bg-white p-4 text-left shadow-[0px_4px_12px_0px_rgba(0,0,0,0.08)] ${className}`}
     >
       {/* 标题栏：标题在左，关闭 × 在右。 */}
       <div className="flex items-center justify-between">
@@ -288,6 +318,8 @@ export const AnchoredPopover: React.FC<AnchoredPopoverProps> = ({
       {children}
     </div>
   );
+
+  return createPortal(popover, document.body);
 };
 
 /**
