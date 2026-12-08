@@ -3,7 +3,6 @@
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
-const os = require('os');
 const path = require('path');
 
 const DEFAULT_DEV_PORT = 5180;
@@ -159,20 +158,9 @@ async function main() {
     LOBSTERAI_DEV_PORT: String(devPort),
     ...(apiEnv ? { NEXTWORK_API_ENV: apiEnv } : {}),
     ...(appProfile ? { NEXTWORK_APP_PROFILE: appProfile } : {}),
-    // Engine data-dir isolation: the shared %APPDATA%/NextWorkDev/openclaw is
-    // owned by the 6.1-era runtime (schema 1) still in use by the newElectron
-    // line. This 8.1 (2.0) build writes sqlite schema 15 — keep its gateway
-    // state/logs/agents under a dedicated sibling dir so neither runtime ever
-    // migrates the other's database.
-    ...(process.env.NEXTWORK_OPENCLAW_BASE_DIR
-      ? {}
-      : {
-          NEXTWORK_OPENCLAW_BASE_DIR: path.join(
-            process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-            appProfile === 'dev-prod' ? 'KoniKoniDevProd' : 'KoniKoniDev',
-            'openclaw-8.1',
-          ),
-        }),
+    // Let the runtime resolve <selected userData>/openclaw-8.1 on every OS.
+    // Explicit NEXTWORK_OPENCLAW_BASE_DIR overrides are retained via process.env.
+    // Do not force a renamed profile or mix the 8.1 engine with legacy openclaw.
   };
 
   console.log('[electron:dev] environment:', {

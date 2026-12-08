@@ -154,7 +154,7 @@ const TianwenBindModal: React.FC<TianwenBindModalProps> = ({ open, onClose, phon
         throw new Error('未获取到天问 API key');
       }
 
-      // 确保天问侧“NextWork知识库”存在并一次性保存 apiKey + kbId，避免半绑定状态。
+      // 确保天问侧产品专用知识库存在并一次性保存 apiKey + kbId，避免半绑定状态。
       const config: TianwenConfig = {
         apiKey,
         tianwenTenantId: String(targetTenant.id),

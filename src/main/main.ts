@@ -212,6 +212,7 @@ import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
 import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
+import { configureAppStorage, getAppStoragePaths } from './appStorage';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, migrateAutoLaunchBranding, setAutoLaunchEnabled } from './autoLaunchManager';
@@ -2341,7 +2342,7 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
 // resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
 // 各写一份路径迟早会漂。
-const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'KoniKoni', 'project');
+const resolveDefaultProjectDirectory = (): string => getAppStoragePaths().project;
 
 /**
  * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
@@ -2472,15 +2473,11 @@ const savePngWithDialog = async (
 };
 
 function configureUserDataPath(): void {
-  const appDataPath = app.getPath('appData');
-  const preferredUserDataPath = path.join(appDataPath, APP_NAME);
-
-  app.setPath('userData', preferredUserDataPath);
-  console.log(`[Main] userData path set: ${preferredUserDataPath}`);
+  configureAppStorage();
 }
 
 function cleanupStaleDisplayNameUserDataPath(): void {
-  if (PRODUCT_NAME === APP_NAME) {
+  if (path.join(app.getPath('appData'), PRODUCT_NAME) === app.getPath('userData')) {
     return;
   }
 
@@ -2521,7 +2518,7 @@ const ensureDevAgentAuthProfiles = (): void => {
       path.join(appDataPath, 'NextClaw Dev', 'openclaw', 'state', 'agents', 'main', 'agent', 'auth-profiles.json'),
     ];
     const sourcePath = sourceCandidates.find(candidate => fs.existsSync(candidate));
-    const targetDir = path.join(appDataPath, APP_NAME, 'openclaw', 'state', 'agents', 'main', 'agent');
+    const targetDir = path.join(app.getPath('userData'), 'openclaw', 'state', 'agents', 'main', 'agent');
     const targetPath = path.join(targetDir, 'auth-profiles.json');
 
     if (!sourcePath) {
@@ -3258,6 +3255,7 @@ const getCoworkStore = () => {
   if (!coworkStore) {
     const sqliteStore = getStore();
     coworkStore = new CoworkStore(sqliteStore.getDatabase(), {
+      defaultWorkingDirectory: resolveDefaultProjectDirectory(),
       getOwnerAccountKey: getCurrentOwnerAccountKey,
     });
     const cleaned = coworkStore.autoDeleteNonPersonalMemories();
@@ -17001,6 +16999,7 @@ if (sessionAgentId !== 'main') {
   // ==================== Scheduled Task IPC Handlers (OpenClaw) ====================
 
   initCronJobServiceManager({
+    appDataName: path.basename(app.getPath('userData')),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     // dropped-run / 台账 kv 的 SQLite 句柄。惰性求值：发生在运行期，store 那时
     // 早已初始化；万一早于 initStore 的极端竞态，兜成 null 走既有「台账不可用」

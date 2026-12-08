@@ -6,8 +6,8 @@ import os from 'os';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
-import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { CoworkErrorI18nKey } from '../common/coworkErrorClassify';
+import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 // 引擎的记账标记判据（`delivery-mirror` / `gateway-injected` 不是模型名）。
 // 本文件只用它来**识别并跳过**这类值，不产生任何新语义。定义与判据见该文件头。
 import { isOpenClawBookkeepingModel } from '../common/openclawModelMarkers';
@@ -94,18 +94,8 @@ import { sanitizeUserVisibleBrandText } from './libs/userVisibleBranding';
 const VISIBLE_SESSION_PREDICATE =
   "(s.parent_session_id IS NULL OR COALESCE(s.fork_mode, 'none') <> 'none')";
 
-const DEFAULT_PROJECT_DIR_CANDIDATES = [
-  path.join(os.homedir(), 'KoniKoni', 'project'), path.join(os.homedir(), 'NextWork', 'project'),
-  path.join(os.homedir(), 'nextwork', 'project'),
-  path.join(os.homedir(), 'NextClaw', 'project'),
-  path.join(os.homedir(), 'nextclaw', 'project'),
-  path.join(os.homedir(), 'lobsterai', 'project'),
-];
-
-// Default working directory for new users
-const getDefaultWorkingDirectory = (): string => {
-  return DEFAULT_PROJECT_DIR_CANDIDATES[0];
-};
+// The default is a storage contract, not the user-facing brand name.
+const getDefaultWorkingDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
 
 const TASK_WORKSPACE_CONTAINER_DIR = '.lobsterai-tasks';
 
@@ -1119,9 +1109,11 @@ export class CoworkStore {
    * 默认落 'local'（未登录），不传回调的调用方（测试、离线脚本）保持原行为。
    */
   private readonly getOwnerAccountKey: () => string;
+  private readonly defaultWorkingDirectory: string;
 
-  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string }) {
+  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string; defaultWorkingDirectory?: string }) {
     this.db = db;
+    this.defaultWorkingDirectory = options?.defaultWorkingDirectory ?? getDefaultWorkingDirectory();
     this.getOwnerAccountKey = options?.getOwnerAccountKey ?? (() => LOCAL_ACCOUNT_OWNER_KEY);
     this.sessionProjectionNotifications = new SessionProjectionNotifications({
       runTransaction: operation => this.db.transaction(operation)(),
@@ -3626,7 +3618,7 @@ this.writeSessionProjections([id], () => {
     }
 
     return {
-      workingDirectory: cfg.get('workingDirectory') || getDefaultWorkingDirectory(),
+      workingDirectory: cfg.get('workingDirectory') || this.defaultWorkingDirectory,
       systemPrompt: getDefaultSystemPrompt(),
       executionMode: 'local' as CoworkExecutionMode,
       agentEngine: 'openclaw' as CoworkAgentEngine,
