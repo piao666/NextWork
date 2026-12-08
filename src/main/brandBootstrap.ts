@@ -10,7 +10,7 @@ import { APP_NAME, DB_FILENAME } from './appConstants';
 import { setLanguage, t } from './i18n';
 import { prepareBrandBrowserSession } from './libs/brandBrowserSession';
 import { findBrandMigrationSource } from './libs/brandDataMigration';
-import { hasBrandMigrationWindow, setBrandMigrationState, showBrandMigrationWindow } from './libs/brandMigrationWindow';
+import { hasBrandMigrationWindow, releaseBrandMigrationWindowControls, setBrandMigrationState, showBrandMigrationWindow } from './libs/brandMigrationWindow';
 
 const appDataRoot = app.getPath('appData');
 const targetPath = path.join(appDataRoot, APP_NAME);
@@ -62,6 +62,7 @@ async function start(): Promise<void> {
     worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`Migration worker exited with code ${code}`)));
   });
   setBrandMigrationState({ phase: BrandMigrationPhase.Initializing });
+  releaseBrandMigrationWindowControls();
   await import('./main');
 }
 

@@ -13,6 +13,8 @@ import { SidebarView } from './SidebarView';
 import WindowsAppTitleBar from './window/WindowsAppTitleBar';
 
 const noop = () => {};
+// WindowsAppTitleBar and CoworkHomeHeader are h-16 on every platform.
+const TITLE_BAR_HEIGHT = 64;
 
 export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => void> }) {
   const [state, setState] = useState<BrandMigrationState>({ phase: BrandMigrationPhase.Migrating });
@@ -92,6 +94,21 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => v
     || (document.documentElement.classList.contains('dark') ? 'classic-dark' : 'classic-light');
   return (
     <div data-theme={theme} className="app-shell relative flex h-screen flex-col overflow-hidden bg-surface-raised text-text-primary">
+      {/* The title bar stays outside the locked shell: it is the only way to
+          move or minimize the frameless window while migration is running.
+          Its business buttons stay inert; only the window controls respond. */}
+      {window.electron?.platform === 'win32' && (
+        <div
+          onClickCapture={event => {
+            const target = event.target;
+            if (!(target instanceof Element) || !target.closest('[data-skin-app-titlebar-sidebar]')) return;
+            event.preventDefault();
+            event.stopPropagation();
+          }}
+        >
+          <WindowsAppTitleBar startupLocked isOverlayActive onToggleSidebar={noop} onNewChat={noop} sidebarToggleLabel={t('collapse')} newChatLabel={t('newChat')} />
+        </div>
+      )}
       <div
         data-brand-migration-home="true"
         ref={element => { element?.setAttribute('inert', ''); }}
@@ -102,7 +119,6 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => v
         onDropCapture={event => { event.preventDefault(); event.stopPropagation(); }}
         onDragOverCapture={event => { event.preventDefault(); event.stopPropagation(); }}
       >
-        {window.electron?.platform === 'win32' && <WindowsAppTitleBar startupLocked isOverlayActive onToggleSidebar={noop} onNewChat={noop} sidebarToggleLabel={t('collapse')} newChatLabel={t('newChat')} />}
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
           <SidebarView platform={window.electron?.platform} />
           <div className="flex-1 min-w-0">
@@ -117,10 +133,13 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => v
       </div>
 
       {/* Keep the actual home shell locked underneath. Only the right content
-          area is covered by the migration panel; no substitute sidebar/page. */}
+          area is covered by the migration panel; no substitute sidebar/page.
+          The overlay starts below the title bar: Electron resolves app-region
+          from the topmost element, so covering it would remove window dragging. */}
       <div
         data-brand-migration-overlay="true"
-        className="non-draggable absolute inset-0 z-[10050] flex items-center justify-center p-6"
+        className="non-draggable absolute bottom-0 left-0 right-0 z-[10050] flex items-center justify-center p-6"
+        style={{ top: TITLE_BAR_HEIGHT }}
         aria-busy={!failed}
       >
         {failed ? (
@@ -144,7 +163,7 @@ export function BrandMigrationPage({ onReady }: { onReady: () => Promise<() => v
           <div
             data-brand-migration-panel-region="true"
             className="absolute bottom-0 right-0 py-2 pr-2"
-            style={{ left: DEFAULT_SIDEBAR_WIDTH, top: window.electron?.platform === 'win32' ? 64 : 0 }}
+            style={{ left: DEFAULT_SIDEBAR_WIDTH, top: 0 }}
           >
             <div className="flex h-full items-center justify-center overflow-y-auto rounded-2xl bg-white px-4 dark:bg-[#0F1117]">
               <BrandMigrationPanel state={state} />

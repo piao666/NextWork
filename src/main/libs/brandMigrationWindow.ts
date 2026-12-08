@@ -8,6 +8,7 @@ import { buildMainWindowContentSecurityPolicy } from './mainWindowContentSecurit
 let startupWindow: BrowserWindow | undefined;
 let state: BrandMigrationState = { phase: BrandMigrationPhase.Migrating };
 let handedOff = false;
+let releaseWindowControls: (() => void) | undefined;
 
 export function setBrandMigrationState(next: BrandMigrationState): void {
   state = mergeBrandMigrationState(state, next);
@@ -21,7 +22,63 @@ export function hasBrandMigrationWindow(): boolean {
 export function takeBrandMigrationWindow(): BrowserWindow | undefined {
   if (!startupWindow || startupWindow.isDestroyed() || handedOff) return undefined;
   handedOff = true;
+  // Normally released before main.ts is imported; kept as an idempotent guard.
+  releaseBrandMigrationWindowControls();
   return startupWindow;
+}
+
+/** Must run before main.ts is imported: its module top level registers
+ * `window:isMaximized` with `ipcMain.handle`, and a second handler throws.
+ * The `on` listeners would otherwise minimize the window twice. */
+export function releaseBrandMigrationWindowControls(): void {
+  releaseWindowControls?.();
+  releaseWindowControls = undefined;
+}
+
+// Same renderer channels as main.ts. Until main.ts is imported, these
+// messages have no listener, so the frameless migration window could neither
+// be minimized nor maximized from its own title bar.
+const StartupWindowIpc = {
+  Minimize: 'window-minimize',
+  Maximize: 'window-maximize',
+  IsMaximized: 'window:isMaximized',
+  StateChanged: 'window:state-changed',
+} as const;
+
+function installStartupWindowControls(window: BrowserWindow): () => void {
+  const isOwnWindow = (event: { sender: Electron.WebContents }) => event.sender === window.webContents;
+  const onMinimize = (event: Electron.IpcMainEvent) => { if (isOwnWindow(event)) window.minimize(); };
+  const onMaximize = (event: Electron.IpcMainEvent) => {
+    if (!isOwnWindow(event)) return;
+    if (window.isMaximized()) window.unmaximize();
+    else window.maximize();
+  };
+  const isMaximized = (event: Electron.IpcMainInvokeEvent) => {
+    if (!isOwnWindow(event)) throw new Error('Untrusted startup window request');
+    return window.isMaximized();
+  };
+  ipcMain.on(StartupWindowIpc.Minimize, onMinimize);
+  ipcMain.on(StartupWindowIpc.Maximize, onMaximize);
+  ipcMain.handle(StartupWindowIpc.IsMaximized, isMaximized);
+  const emitState = () => {
+    if (window.isDestroyed()) return;
+    window.webContents.send(StartupWindowIpc.StateChanged, {
+      isMaximized: window.isMaximized(), isFullscreen: window.isFullScreen(), isFocused: window.isFocused(),
+    });
+  };
+  window.on('maximize', emitState);
+  window.on('unmaximize', emitState);
+  window.on('focus', emitState);
+  window.on('blur', emitState);
+  return () => {
+    ipcMain.removeListener(StartupWindowIpc.Minimize, onMinimize);
+    ipcMain.removeListener(StartupWindowIpc.Maximize, onMaximize);
+    ipcMain.removeHandler(StartupWindowIpc.IsMaximized);
+    window.removeListener('maximize', emitState);
+    window.removeListener('unmaximize', emitState);
+    window.removeListener('focus', emitState);
+    window.removeListener('blur', emitState);
+  };
 }
 
 export async function showBrandMigrationWindow(): Promise<BrowserWindow> {
@@ -64,11 +121,14 @@ export async function showBrandMigrationWindow(): Promise<BrowserWindow> {
     if (!handedOff && state.phase !== BrandMigrationPhase.Failed) event.preventDefault();
   });
   window.on('closed', () => {
+    releaseBrandMigrationWindowControls();
     ipcMain.removeHandler(BrandMigrationIpc.GetState);
     ipcMain.removeAllListeners(BrandMigrationIpc.Exit);
     if (!handedOff) app.exit(1);
   });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // The title bar can be used as soon as the window is visible.
+  releaseWindowControls = installStartupWindowControls(window);
   // Only the local renderer is loaded; no business services are imported in migration mode.
   if (isDev) {
     const url = new URL(process.env.ELECTRON_START_URL || 'http://localhost:5180');

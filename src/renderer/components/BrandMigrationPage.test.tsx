@@ -204,7 +204,62 @@ test.each(['win32', 'darwin'])('locks the actual home without business IPC on %s
     expect(event.defaultPrevented).toBe(true);
   }
   expect(invoke).not.toHaveBeenCalled();
-  expect(home.querySelector('[data-skin-app-titlebar]') !== null).toBe(platform === 'win32');
+  // The title bar is rendered outside the inert shell so the window can be
+  // moved and minimized; its business buttons are still blocked.
+  const titleBar = container.querySelector<HTMLElement>('[data-skin-app-titlebar]');
+  expect(titleBar !== null).toBe(platform === 'win32');
+  if (titleBar) {
+    expect(home.contains(titleBar)).toBe(false);
+    const sidebarToggle = titleBar.querySelector<HTMLButtonElement>('[data-skin-app-titlebar-sidebar] button')!;
+    const sidebarToggleClicked = vi.fn();
+    sidebarToggle.addEventListener('click', sidebarToggleClicked);
+    await act(() => sidebarToggle.click());
+    expect(sidebarToggleClicked).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  }
+});
+
+test('window controls stay usable during migration while title bar business buttons stay locked', async () => {
+  const minimize = vi.fn();
+  const invoke = vi.fn(() => { throw new Error('Unexpected startup IPC'); });
+  Object.defineProperty(window, 'electron', {
+    configurable: true,
+    value: {
+      platform: 'win32',
+      window: { minimize, toggleMaximize: invoke, close: invoke, isMaximized: invoke, showSystemMenu: invoke, onStateChanged: invoke },
+    },
+  });
+  await mount();
+
+  const home = container.querySelector<HTMLElement>('[data-brand-migration-home]')!;
+  const titleBar = container.querySelector<HTMLElement>('[data-skin-app-titlebar]')!;
+  // A click inside the inert shell never reaches the control's onClick.
+  expect(home.contains(titleBar)).toBe(false);
+
+  const minimizeButton = titleBar.querySelector<HTMLButtonElement>('button[aria-label="Minimize"]')!;
+  expect(minimizeButton.closest('[inert]')).toBeNull();
+  await act(() => minimizeButton.click());
+  expect(minimize).toHaveBeenCalledOnce();
+
+  const newTask = titleBar.querySelector<HTMLButtonElement>('button[aria-label="newChat"]')!;
+  const newTaskClicked = vi.fn();
+  newTask.addEventListener('click', newTaskClicked);
+  await act(() => newTask.click());
+  expect(newTaskClicked).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  expect(container.textContent).toContain('brandMigrationScanning');
+  expect(container.querySelector('[data-brand-migration-home]')?.hasAttribute('inert')).toBe(true);
+});
+
+test('the migration overlay leaves the title bar draggable', async () => {
+  Object.defineProperty(window, 'electron', { configurable: true, value: { platform: 'win32' } });
+  await mount();
+  const overlay = container.querySelector<HTMLElement>('[data-brand-migration-overlay="true"]')!;
+  // Electron resolves app-region from the topmost element: an overlay that
+  // reaches the title bar would swallow its drag region.
+  expect(overlay.classList.contains('inset-0')).toBe(false);
+  expect(overlay.style.top).toBe('64px');
+  expect(container.querySelector<HTMLElement>('[data-brand-migration-panel-region]')?.style.top).toBe('0px');
 });
 
 test('renderer load failure keeps the home locked and shows the exit action', async () => {
