@@ -46,6 +46,7 @@ interface MigrationRecord {
   complete: boolean;
   mappings: BrandPathMapping[];
   publication?: { id: string; items: string[]; retiredItems: string[] };
+  directoryPublication?: { id: string; hadTarget: boolean };
 }
 
 // Unlike existsSync, this recognizes dangling links and propagates access errors.
@@ -168,7 +169,7 @@ function planMigrationProgress(source: string, target: string, project: BrandPat
     assertMigrationDirectory(directory.target);
     const copies = migrationItems(directory.source, directory.managed)
       .reduce((count, item) => count + countCopyTasks(path.join(directory.source, item), directory.managed, generatedSkillsDirectories(directory.source, directory.managed)), 0);
-    const merges = directory.source !== directory.target && fs.existsSync(directory.target)
+    const merges = directory.managed && directory.source !== directory.target && entryExists(directory.target)
       ? fs.readdirSync(directory.target).filter(item => item !== BRAND_MIGRATION_MARKER
         && !(directory.managed && TRANSIENT_ITEMS.has(item))).length : 0;
     // Validation and publication are counted even for an empty directory.
@@ -253,12 +254,14 @@ function mergeEntry(source: string, target: string, mappings: BrandPathMapping[]
   }
   if (sourceStat.isFile() && targetStat.isFile() && sourceStat.size === targetStat.size
     && fs.readFileSync(source).equals(fs.readFileSync(target))) return;
-  throw new Error(`Both data directories contain different versions of ${path.basename(source)}; neither was overwritten`);
+  throw new Error(`Both data directories contain different versions of ${path.basename(source)}; neither was overwritten; existing entry: ${source}; staged legacy entry: ${target}`);
 }
 
 function readRecord(directory: string): MigrationRecord | null {
   const marker = path.join(directory, BRAND_MIGRATION_MARKER);
-  if (!fs.existsSync(marker)) return null;
+  const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`Migration marker must be an ordinary file: ${marker}`);
   return JSON.parse(fs.readFileSync(marker, 'utf8')) as MigrationRecord;
 }
 
@@ -319,6 +322,42 @@ function recoverProfilePublication(target: string): void {
   fs.writeFileSync(path.join(stage, BRAND_MIGRATION_MARKER), JSON.stringify({ ...record, publication: undefined }));
 }
 
+/** A directory rename is atomic, but the backup + publish pair is not. Restore
+ * the existing target after a crash in that gap before starting a new attempt.
+ * Keep the staged copy and every backup; never infer recovery from filenames alone.
+ */
+function recoverDirectoryPublication(source: string, target: string): void {
+  const stage = `${target}${STAGING_SUFFIX}`;
+  assertMigrationDirectory(stage);
+  if (!entryExists(stage)) return;
+  const record = readRecord(stage);
+  const publication = record?.directoryPublication;
+  if (!publication) return;
+  if (record.version !== MIGRATION_VERSION || record.source !== source || record.target !== target
+    || !record.complete || typeof publication.hadTarget !== 'boolean'
+    || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(publication.id)) {
+    throw new Error(`Unrecognized directory migration publication: ${stage}; no data was changed`);
+  }
+  const previous = `${target}.before-migration-${publication.id}`;
+  assertMigrationDirectory(target);
+  assertMigrationDirectory(previous);
+  if (publication.hadTarget) {
+    if (entryExists(previous)) {
+      if (entryExists(target)) throw new Error(`Migration recovery conflict: ${target}; backup preserved: ${previous}`);
+      fs.renameSync(previous, target);
+    } else if (!entryExists(target)) {
+      throw new Error(`Migration recovery backup is missing: ${previous}`);
+    }
+  } else if (entryExists(target) || entryExists(previous)) {
+    throw new Error(`Unexpected directory during migration recovery: ${target}`);
+  }
+  // If this write fails, the intact target is already restored and recovery can
+  // safely retry. The incomplete stage will be preserved by migrateDirectory.
+  fs.writeFileSync(path.join(stage, BRAND_MIGRATION_MARKER), JSON.stringify({
+    ...record, complete: false, directoryPublication: undefined,
+  }));
+}
+
 function publishProfileDirectory(target: string, stage: string, record: MigrationRecord): void {
   const items = fs.readdirSync(stage).filter(item => item !== BRAND_MIGRATION_MARKER);
   const retiredItems = fs.readdirSync(target).filter(item => !items.includes(item) && /(?:-wal|-shm)$/.test(item)
@@ -358,7 +397,7 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   fs.mkdirSync(parent, { recursive: true });
   const disk = fs.statfsSync(parent);
   const requiredBytes = estimateBytes(source, managed)
-    + (source !== target && entryExists(target) ? estimateBytes(target, managed) : 0);
+    + (managed && source !== target && entryExists(target) ? estimateBytes(target, managed) : 0);
   if (disk.bavail * disk.bsize < requiredBytes + 64 * 1024 * 1024) {
     throw new Error(`Not enough free space to migrate ${source}`);
   }
@@ -379,7 +418,10 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
   for (const item of items) {
     copyEntry(path.join(source, item), path.join(stage, item), mappings, managed, progress, generatedSkillsDirs);
   }
-  if (source !== target && entryExists(target)) {
+  // A default project is a coherent snapshot, not a collection of independent
+  // files. Preserve the entire existing project at publication instead of mixing
+  // its code/configuration with the legacy version (including target-only files).
+  if (managed && source !== target && entryExists(target)) {
     progress?.setStep(BrandMigrationStep.Merging);
     for (const item of fs.readdirSync(target)) {
       if ((managed && TRANSIENT_ITEMS.has(item)) || item === BRAND_MIGRATION_MARKER) continue;
@@ -398,16 +440,24 @@ function migrateDirectory(source: string, target: string, mappings: BrandPathMap
     progress?.flush();
     return;
   }
-  fs.writeFileSync(marker, JSON.stringify({ ...record, complete: true }));
-  const previous = `${target}.before-migration-${crypto.randomUUID()}`;
-  const hadTarget = entryExists(target);
+  const directoryPublication = { id: crypto.randomUUID(), hadTarget: entryExists(target) };
+  const previous = `${target}.before-migration-${directoryPublication.id}`;
+  const hadTarget = directoryPublication.hadTarget;
+  fs.writeFileSync(marker, JSON.stringify({ ...record, complete: true,
+    ...(!managed ? { directoryPublication } : {}),
+  }));
   if (hadTarget) fs.renameSync(target, previous);
   try {
     fs.renameSync(stage, target);
   } catch (error) {
-    if (hadTarget && !entryExists(target)) fs.renameSync(previous, target);
+    if (managed) {
+      if (hadTarget && !entryExists(target)) fs.renameSync(previous, target);
+    } else {
+      recoverDirectoryPublication(source, target);
+    }
     throw error;
   }
+  if (hadTarget) console.log(`[BrandMigration] Preserved previous directory: ${previous}`);
   progress?.completeTask();
   progress?.flush();
 }
@@ -452,7 +502,7 @@ function repairDefaultProjectMigration(input: BrandMigrationInput, target: strin
     throw new Error('Unrecognized application migration record; the current profile was not changed');
   }
   if (record?.mappings.some(previous => previous.source === mapping.source && previous.target === mapping.target)) return false;
-  if (!fs.existsSync(mapping.source) || !hasLegacyWorkingDirectory(path.join(target, input.dbFilename), mapping)) return false;
+  if (!entryExists(mapping.source) || !hasLegacyWorkingDirectory(path.join(target, input.dbFilename), mapping)) return false;
   const mappings = [...(record?.mappings ?? []), mapping];
   const context = planMigrationProgress(target, target, mapping, onProgress);
   migrateDefaultProject(mapping, mappings, context);
@@ -486,6 +536,10 @@ export function resolveMigratedBrandPath(filePath: string, userDataPath: string)
 export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: BrandMigrationProgressListener): typeof BrandMigrationStatus[keyof typeof BrandMigrationStatus] {
   const target = path.resolve(input.appDataRoot, input.appName);
   assertMigrationDirectory(target);
+  // Recover a project publication even if the legacy project was moved/deleted
+  // after the interruption, or the current profile no longer needs path repair.
+  const projectMapping = getDefaultProjectMapping(input);
+  if (projectMapping) recoverDirectoryPublication(projectMapping.source, projectMapping.target);
   recoverProfilePublication(target);
   if (entryExists(path.join(target, input.dbFilename))) {
     if (!isSqlite(path.join(target, input.dbFilename))) throw new Error('The existing KoniKoni database is invalid; neither data directory was changed');
@@ -506,8 +560,7 @@ export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: Br
     fs.renameSync(target, target + '.bootstrap-preserved-' + crypto.randomUUID());
   }
   const mappings: BrandPathMapping[] = [{ source, target }];
-  const projectMapping = getDefaultProjectMapping(input);
-  const project = projectMapping && fs.existsSync(projectMapping.source) ? projectMapping : null;
+  const project = projectMapping && entryExists(projectMapping.source) ? projectMapping : null;
   const context = planMigrationProgress(source, target, project, onProgress);
   if (project) {
     mappings.push(project);
