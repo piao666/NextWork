@@ -880,12 +880,43 @@ describe('WidgetRenderService 用户点名的颜色不被统一改色抹掉（20
     expect(log.mock.calls.some(([line]) => String(line).includes('chart colors fixed carry(2)'))).toBe(true);
   });
 
-  test('首次出图（没有改色要求）仍统一改色', async () => {
-    const generate = vi.fn().mockResolvedValue(bars('var(--accent-fill)', 'var(--muted)'));
+  test('首次出图：模型按规范写的配色保留，只给没写颜色的元素补色（2026-12-03 色板交给规范）', async () => {
+    // 色板从「程序常量」搬进 resources/widget-guidelines 后，覆盖式改色会把模型画对的
+    // 配色抹回默认（诊断包 79739252 的机制）。默认只补缺失。
+    const generate = vi.fn().mockResolvedValue(bars(
+      'color-mix(in srgb, var(--viz-blue-500) 80%, var(--viz-bg-primary))',
+      'var(--viz-red-500)',
+    ));
     const result = await createService(generate).handle(draw('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 80'));
     const code = (result as { widgetCode: string }).widgetCode;
+    // 模型写的颜色原样保留。
+    expect(code).toContain('fill:var(--viz-red-500)');
+    expect(code).toContain('fill:color-mix(in srgb, var(--viz-blue-500) 80%, var(--viz-bg-primary))');
+  });
+
+  test('设置 unifyColorsByDefault 时退回旧行为：按规范统一改色（灰度回退）', async () => {
+    const generate = vi.fn().mockResolvedValue(bars('var(--accent-fill)', 'var(--muted)'));
+    const service = new WidgetRenderService({
+      generate,
+      resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+      getFallbackModel: () => null,
+      getSystemPrompt: () => 'SYSTEM',
+      unifyColorsByDefault: true,
+    });
+    const code = (await service.handle(draw('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 80')) as { widgetCode: string }).widgetCode;
     expect(code).not.toContain('fill:var(--muted)');
     expect(code).toContain('color-mix(in srgb, var(--accent-fill) 80%, var(--card))');
+  });
+
+  test('模型没写颜色时仍按规范补齐', async () => {
+    const noFill = '<svg viewBox="0 0 680 300" data-chart="bar" data-plot="60 40 640 260">'
+      + '<rect x="205" y="76.7" width="90" height="183.3" rx="5" data-x="产品 A" data-y="100万件"/>'
+      + '<rect x="405" y="86.7" width="90" height="173.3" rx="5" data-x="产品 B" data-y="95万件"/>'
+      + '</svg>';
+    const result = await createService(vi.fn().mockResolvedValue(noFill))
+      .handle(draw('修改上一张图: 否\n用户明确不满: 否\n柱状图：A 100、B 95'));
+    const code = (result as { widgetCode: string }).widgetCode;
+    expect(code).toContain('fill:color-mix(in srgb, var(--accent-fill) 80%, var(--card))');
   });
 
   test('用户定的配色只沿用到同图型：改成饼图仍按饼图规范统一改色', async () => {

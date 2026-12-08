@@ -52,11 +52,102 @@ const COLOR_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ['--font-mono', '--font-mono'],
 ];
 
-/** 引擎基础样式里没有、但设计规范依赖的类。 */
+/**
+ * `--viz-*` 语义令牌 → 引擎令牌（2026-12-03）。
+ *
+ * 设计规范正文改由 `resources/widget-guidelines/*.md` 承载（对标 dsh-inline-visualizer
+ * 的 `_core.md` 契约）。那套文档通篇用中立命名空间 `--viz-*`，与宿主的 `--card` /
+ * `--text-strong` 对不上时，模型写出的 `var(--viz-bg-primary)` 会整体失效、元素变透明。
+ * 这里做一层别名，两套命名同时可用：
+ *
+ *  - 语义令牌映射到宿主令牌 → 主题切换时自动跟随，模型不必写深浅两份；
+ *  - 色阶（`--viz-{hue}-{level}`）是绝对色卡，见 VIZ_PALETTE，由本文件按主题翻转。
+ */
+const VIZ_SEMANTIC_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['--viz-bg-primary', '--card'],
+  ['--viz-bg-secondary', '--surface'],
+  ['--viz-bg-tertiary', '--elevated'],
+  ['--viz-text-primary', '--text-strong'],
+  ['--viz-text-secondary', '--muted'],
+  ['--viz-text-tertiary', '--muted'],
+  ['--viz-border-subtle', '--border'],
+  ['--viz-border-default', '--border-strong'],
+  ['--viz-border-strong', '--border-strong'],
+  ['--viz-info', '--info'],
+  ['--viz-success', '--ok'],
+  ['--viz-warning', '--warn'],
+  ['--viz-danger', '--danger'],
+  ['--viz-radius-sm', '--radius'],
+  ['--viz-radius-md', '--radius'],
+  ['--viz-radius-lg', '--radius'],
+  ['--viz-font-sans', '--font-body'],
+  ['--viz-font-serif', '--font-body'],
+  ['--viz-font-mono', '--font-mono'],
+  // diagram.md 的分层配色 / 时间线要求「描边用 `var(--viz-accent-fill)` 对应色」，
+  // 但这两个令牌此前没有别名：模型照规范写就会整块失效（描边 / 圆点消失）。
+  ['--viz-accent', '--accent'],
+  ['--viz-accent-fill', '--accent-fill'],
+];
+
+/**
+ * 8 色系 × 6 级色阶（取自 dsh-inline-visualizer `guidelines/_core.md` §2，实际色值一致）。
+ *
+ * 级别语义固定（规范正文按它引用，改顺序会破坏所有图）：
+ *   50 最浅填充（容器底） / 100 浅填充（卡片、节点） / 300 中间调（深色模式描边）
+ *   500 强调与描边 / 700 浅底上的标题文字 / 900 深底上的文字与深色模式填充
+ *
+ * **深色模式整体镜像翻转**（50↔900、100↔700、300↔500）：模型只需写一份
+ * `var(--viz-blue-100)`，浅色是浅底、深色是深底，不必自己写 `[data-viz-theme]` 分支。
+ * 这与 dsh 的做法不同（它要求模型写两份），但更贴合 WorkBuddy「配色随主题走」的行为，
+ * 也少一类「浅色下发黑」的失败。
+ */
+const VIZ_RAMP_LEVELS = [50, 100, 300, 500, 700, 900] as const;
+
+const VIZ_PALETTE: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['neutral', ['#F7F7F6', '#EDEDEB', '#C6C6C2', '#8B8B86', '#4A4A47', '#232322']],
+  ['blue', ['#EEF5FD', '#CFE3F9', '#8FB8E8', '#3B7DD8', '#1E4E96', '#12305C']],
+  ['teal', ['#E9F6F2', '#C2E7DC', '#7FC9B4', '#1F9E7E', '#106552', '#0A3D33']],
+  ['green', ['#EFF6E8', '#D2E6BE', '#9BC46F', '#5E9427', '#3A6016', '#233C0D']],
+  ['amber', ['#FDF3E2', '#F7DEB0', '#EFB35B', '#C1811B', '#7E530F', '#4C3309']],
+  ['coral', ['#FCEEE9', '#F6CDBE', '#EE9C7C', '#D45E33', '#8A3C20', '#542514']],
+  ['red', ['#FBECEC', '#F4C4C4', '#E88E8E', '#D04545', '#872B2B', '#521A1A']],
+  ['purple', ['#F1EEFC', '#D6CDF5', '#A99BE4', '#7259CE', '#4A3985', '#2D2351']],
+];
+
+/** 浅色档的色阶声明。 */
+const buildVizRampDeclarations = (): string => VIZ_PALETTE
+  .flatMap(([hue, values]) => VIZ_RAMP_LEVELS.map((level, i) => `--viz-${hue}-${level}:${values[i]}`))
+  .join(';');
+
+/** 深色档：同一组色阶按 [900,700,500,300,100,50] 镜像。 */
+const buildVizRampDarkDeclarations = (): string => VIZ_PALETTE
+  .flatMap(([hue, values]) => VIZ_RAMP_LEVELS.map((level, i) => {
+    const mirrored = values[VIZ_RAMP_LEVELS.length - 1 - i];
+    return `--viz-${hue}-${level}:${mirrored}`;
+  }))
+  .join(';');
+
+const buildVizSemanticDeclarations = (): string => VIZ_SEMANTIC_ALIASES
+  .map(([alias, source]) => `${alias}:var(${source})`)
+  .join(';');
+
+/**
+ * 引擎基础样式里没有、但设计规范依赖的类，以及与规范对齐的默认值。
+ *
+ * 2026-12-04：引擎默认是 h1 18 / h2 16 / h3 14、字重 600、边框 1px，而规范（对标
+ * WorkBuddy）是 h1 15 / h2 14 / h3 13、只用 400 / 500 两档字重、边框 0.5px。
+ * 模型不写字号的裸标题、不写边框的表单控件会落到引擎默认值，一张卡片里出现两套口径。
+ * 这里把默认值改成与规范一致（选择器与引擎同为元素选择器，本样式在后，胜出）；
+ * 模型自己写了内联 style 的仍以内联为准。
+ */
 const BASELINE_EXTRA_STYLES = `
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}
 html,body{background:transparent}
 body>svg,body>div>svg{display:block;margin-left:auto;margin-right:auto;max-width:min(100%,760px);height:auto}
+h1,h2,h3{font-weight:500}
+h1{font-size:15px}h2{font-size:14px}h3{font-size:13px}
+.metric{font-weight:500}
+button,input,select,textarea,.card{border-width:0.5px}
 html:has(>body.svg-widget),body.svg-widget{overflow:hidden}
 [data-nw-chart-tip]{position:fixed;z-index:2147483647;pointer-events:none;display:none;max-width:280px;padding:6px 10px;border-radius:6px;background:rgba(24,24,27,.92);color:#fff;font:12px/1.5 var(--font-body,sans-serif);box-shadow:0 4px 12px rgba(0,0,0,.18)}
 [data-nw-chart-tip] .nw-tip-title{font-weight:500;margin-bottom:2px}
@@ -301,8 +392,36 @@ export const buildWidgetBaselineStyle = (): string => {
   const aliasBlock = COLOR_ALIASES
     .map(([alias, source]) => `${alias}:var(${source})`)
     .join(';');
-  return `:root{${aliasBlock}}${BASELINE_EXTRA_STYLES}`;
+  // 规范正文（resources/widget-guidelines）引用的 --viz-* 契约：
+  // 语义别名随主题自动跟随，色阶按主题镜像翻转（见 VIZ_PALETTE 注释）。
+  const vizBlock = [
+    buildVizSemanticDeclarations(),
+    buildVizRampDeclarations(),
+  ].filter(Boolean).join(';');
+  const vizDarkBlock = buildVizRampDarkDeclarations();
+  return `:root{${aliasBlock};${vizBlock}}`
+    + `[data-viz-theme="dark"]{${vizDarkBlock}}`
+    + BASELINE_EXTRA_STYLES;
 };
+
+/**
+ * `data-viz-theme` 属性维护（2026-12-03）。
+ *
+ * 规范正文按 `--viz-*` 写配色，色阶的深浅两套由上面的 CSS 按属性切换。属性由本脚本
+ * 维护：先按浅色初始化，之后跟随父页面已经在发的 `openclaw:widget-theme` 消息
+ * （`CanvasWidgetCard` 推送时带 `mode`）。这样模型只写一份颜色，主题切换自动生效。
+ *
+ * 在没有父窗口（单独打开文档）时不监听，保持浅色默认值。
+ */
+const VIZ_THEME_SCRIPT = `<script data-nextwork-widget-viz-theme>(()=>{
+const set=m=>{document.documentElement.setAttribute('data-viz-theme',m==='dark'?'dark':'light');};
+set('light');
+if(!window.parent||window.parent===window)return;
+addEventListener('message',event=>{
+if(event.source!==window.parent)return;
+const data=event.data;
+if(data&&data.type==='openclaw:widget-theme'&&(data.mode==='light'||data.mode==='dark'))set(data.mode);
+});})();</script>`;
 
 /**
  * 把基线样式注入引擎产出的文档。
@@ -312,7 +431,7 @@ export const buildWidgetBaselineStyle = (): string => {
  */
 export const injectWidgetBaseline = (html: string): string => {
   if (!html) return html;
-  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
+  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${VIZ_THEME_SCRIPT}${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
   const headClose = html.lastIndexOf('</head>');
   if (headClose === -1) {
     return `${styleTag}${html}`;

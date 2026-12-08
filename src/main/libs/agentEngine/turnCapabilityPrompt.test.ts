@@ -206,6 +206,22 @@ describe('resolveTurnCapabilities', () => {
 });
 
 describe('buildTurnCapabilityPrompt', () => {
+  test('injects the answer-every-question rule on every turn, regardless of capabilities', () => {
+    // 2026-12-07（诊断包 9d5165d9）：多子问题只答一个。规则属于提问纪律段，不挂在任何
+    // capability 上 —— 普通问答、文件交付、出图三种轮次都必须带到。
+    const rule = '一条消息里问了多个问题时，逐条用文字回答';
+    for (const prompt of [
+      '解释一下 React 的状态更新机制',
+      '帮我做个ppt',
+      '画一个订单状态流转图',
+    ]) {
+      const built = buildTurnCapabilityPrompt({ prompt });
+      expect(built.split(rule).length, prompt).toBe(2);
+      expect(built.indexOf(rule), prompt).toBeGreaterThan(built.indexOf('## 提问与用户选择'));
+      expect(built.indexOf(rule), prompt).toBeLessThan(built.indexOf('## 对话内可视化'));
+    }
+  });
+
   test('prefers native web tools and keeps browser and skill as fallbacks', () => {
     const prompt = buildTurnCapabilityPrompt({ prompt: 'Search the web for the latest NextWork news' });
     expect(prompt).toContain('优先使用内置 `web_search`');
@@ -293,7 +309,7 @@ describe('buildTurnCapabilityPrompt', () => {
       skillCatalogSkillKeys: ['diagram-maker'],
       skillCatalogIndexPath: 'C:/Users/test/AppData/Roaming/NextWork/openclaw/generated/skill-catalog/INDEX.md',
     });
-    expect(prompt).toContain('用户是否明确要求出图');
+    expect(prompt).toContain('显式触发');
     expect(prompt).not.toContain('{{INLINE_WIDGET_TRIGGER}}');
     expect(prompt).toContain('第一次调用前先 `tool_describe` 拿到完整参数结构');
     expect(prompt).toContain('禁止用 Mermaid、ASCII 图');
@@ -310,17 +326,21 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt.indexOf('## 对话内可视化')).toBeGreaterThan(prompt.indexOf('## 技能发现'));
   });
 
-  test('routes dashboard requests to an HTML file via frontend-design, not show_widget', () => {
+  test('routes dashboard requests to the interactive module as a single-file HTML deliverable', () => {
     // 2026-12-02 诊断包 87bcc22c：「看板」曾列在「必须调 show_widget」的图型里，
     // 同时又禁止看板形态，模型只能画一张 5 色块的静态 SVG 冒充看板。
+    // 2026-12-03 用户定口径：用 interactive 模块的构件规格，产物是单文件 HTML 文件。
     for (const widgetRenderDelegated of [false, true]) {
       const prompt = buildTurnCapabilityPrompt({
         prompt: '把当天前5个新闻生成一个新闻的可视化看板',
         widgetRenderDelegated,
       });
-      expect(prompt).toContain('看板 / 仪表盘 / 数据大屏 / dashboard 不走 `show_widget`，交付 HTML 文件');
-      expect(prompt).toContain('读取 `frontend-design` 技能的 `SKILL.md`');
+      expect(prompt).toContain('按 `interactive` 模块做成单文件 HTML 交付');
+      expect(prompt).toContain('用下面「Mockup & Interactive 规范」的组件与令牌');
       expect(prompt).toContain('自包含的单文件 HTML');
+      expect(prompt).toContain('不要用 `show_widget` 画一张图冒充看板');
+      // 旧的「一律不走 show_widget / 读 frontend-design」口径与双份规范已作废。
+      expect(prompt).not.toContain('读取 `frontend-design` 技能的 `SKILL.md`');
       expect(prompt).not.toContain('饼图、看板、步骤条');
       expect(prompt).not.toContain('不要使用看板/仪表盘形态');
       expect(prompt).toContain('## 文件交付');
@@ -353,7 +373,7 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).not.toContain('节点看起来更大更清楚');
     expect(prompt).toContain('**SVG 属性里不能写 `var()`**');
     expect(prompt).toContain('**没有长度为 0 的线**');
-    expect(prompt).toContain('连线 1px 描边');
+    expect(prompt).toContain('连线 1.5px 描边');
     expect(prompt).not.toContain('连接线 0.5px 描边');
     // 旧的抽象规则已被公式取代，不应残留互相矛盾的说法（如「分支从菱形左顶点出」）。
     expect(prompt).not.toContain('**独立外侧通道**');
@@ -395,12 +415,12 @@ describe('buildTurnCapabilityPrompt', () => {
 
   test('design rules pin the connector group style', () => {
     // 2026-11-13：连线组只写 stroke-width，直线消失、折线被填成黑块。
-    // 2026-11-16：连线/箭头改用 --muted（#6e6960），禁止 --border-strong（浅灰看不清）。
+    // 2026-12-07：对齐 WorkBuddy —— 主流程连线/箭头改 --info（蓝）1.5px，异常分支 --danger（红）虚线。
     const prompt = buildTurnCapabilityPrompt({ prompt: '画一个订单状态机' });
-    expect(prompt).toContain('**连线组必须原样写成** `<g style="fill:none;stroke:var(--muted);stroke-width:1" marker-end="url(#arrow)">`');
+    expect(prompt).toContain('**连线组必须原样写成** `<g style="fill:none;stroke:var(--info);stroke-width:1.5" marker-end="url(#arrow)">`');
     expect(prompt).toContain('**`fill:none`、`stroke` 颜色、`marker-end` 三项缺一不可**');
-    expect(prompt).toContain('连线 `stroke` 和箭头 marker 的 `fill` 都用 `--muted`');
-    expect(prompt).toContain('禁止用 `--border-strong`（浅灰 #d6d0c5）或 `--border`');
+    expect(prompt).toContain('异常分支 / 回退线写 `--danger`（红）+ `stroke-dasharray="4 3"`');
+    expect(prompt).toContain('禁止用 `--border-strong`（浅灰 #d6d0c5）、`--border` 或 `--muted` 画主流程连线');
     expect(prompt).toContain('⑤ 连线 `<g>` 带 `fill:none`、`stroke` 颜色和 `marker-end`');
   });
 
@@ -594,6 +614,21 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(built).toContain('**折成两行时一律不画回退线**');
     expect(built).not.toContain('第二行同样从 `x = 20` 往右排');
   });
+
+  // 2026-12-07 用户反馈：仍有流程图主链被画成竖排，节点一多图就拉得很长。规范本来就写
+  // 「流程图都照做」，这里把「节点多」这个最常见的借口点名封掉。
+  test('流程图节点再多也不改成竖排：一行放不下折行，两行放不下拆图', () => {
+    const built = buildTurnCapabilityPrompt({ prompt: '画一个订单从下单到售后的完整流程图' });
+    expect(built).toContain('**流程图横排版式（流程图都照做，不要自己设计布局；不再单列纵向排）**');
+    expect(built).toContain('**流程图节点再多也保持主链横排：一行放不下就按 ④ 折行，两行仍放不下就按阶段拆图；绝不改成竖向单列**');
+    // 禁令插在折行规则之后、标签规则之前，模型读 ④ 时紧接着就能看到。
+    const wrapIndex = built.indexOf('④ **一行放不下（gap < 40');
+    const banIndex = built.indexOf('绝不改成竖向单列');
+    const labelIndex = built.indexOf('⑤ **标签**');
+    expect(wrapIndex).toBeGreaterThan(-1);
+    expect(banIndex).toBeGreaterThan(wrapIndex);
+    expect(banIndex).toBeLessThan(labelIndex);
+  });
 });
 
 describe('标签位置公式与几何校验同源（2026-11-16）', () => {
@@ -705,35 +740,63 @@ describe('可视化设计规范 P0/P1 补丁', () => {
     expect(built).toContain('分层架构图例外');
     expect(built).not.toContain('分层架构图的层间总线不带箭头');
     expect(built).not.toContain('（分层架构总线除外）');
-    // 箭头模板：refX 对准三角尖、终点不留空，核对清单同步。
-    expect(built).toContain('refX="10" refY="5"');
+    // 箭头模板：开放式 chevron + context-stroke 跟随连线色，refX 对准箭头尖端、终点不留空。
+    expect(built).toContain('refX="8" refY="5"');
     expect(built).toContain('不要为箭头预留空隙');
     expect(built).toContain('没有为箭头留空');
     expect(built).toContain('**不画斜线和曲线**');
-    expect(built).not.toContain('context-stroke');
+    expect(built).toContain('context-stroke');
   });
 });
 
-// 2026-11-18 触发机制改版（方案 B，全部交给模型）：不再用客户端规则判「明确要图」，
-// 每轮注入同一段两步判断 —— ① 用户明确要图 → 必须画；② 没明确要图 → 回看最近两轮
-// 对话，判断画图是否比纯文字更有用。
+// 2026-12-03 触发机制改为四步（显式 / 教育讲解 / 规格 / 回退），对标 WorkBuddy。
+// 每轮注入同一段判断 —— ① 明确要图 → 必须画；② 讲解概念 → 总是配图；③ 名词短语即规格；
+// ④ 都不命中才回看最近两轮对话判断画图是否比纯文字更有用。
 describe('对话内可视化触发判定', () => {
   test.each([
     '画一个用户登录流程图',
     '给我讲清楚 Transformer 的 Attention',
     '你好',
     '那 B 方案呢',
-  ])('每轮注入同一段两步判断，与请求内容无关：%s', (prompt) => {
+  ])('每轮注入同一段四步判断，与请求内容无关：%s', (prompt) => {
     const built = buildTurnCapabilityPrompt({ prompt });
-    // ① 明确要图 → 必须画，并说明哪些不算明确要图。
-    expect(built).toContain('用户是否明确要求出图');
+    // ① 显式触发 → 必须画，并说明哪些不算明确要图。
+    expect(built).toContain('显式触发');
     expect(built).toContain('**必须**在当前对话里调用 `show_widget` 出图');
     expect(built).toContain('只是问画法或概念');
     expect(built).toContain('走图片生成或文件交付，也不算');
-    // ② 没明确要图 → 回看两轮，有用才画。
-    expect(built).toContain('用户没有明确要求时，由你判断');
+    // ② 教育讲解 → 总是画，字典式查词例外。
+    expect(built).toContain('教育讲解触发');
+    expect(built).toContain('**总是用图辅助讲解**');
+    expect(built).toContain('字典式释义');
+    // ③ 规格触发 → 无动词名词短语直接画。
+    expect(built).toContain('规格触发');
+    expect(built).toContain('它就是图的规格说明');
+    // ④ 回退：回看两轮，有用才画。
+    expect(built).toContain('其他情况由你判断');
     expect(built).toContain('先回顾最近两轮对话');
     expect(built).toContain('不要为画而画');
+  });
+
+  test('触发段带上格式与图型路由表，且与说明书模块行同口径', () => {
+    const built = buildTurnCapabilityPrompt({ prompt: '你好' });
+    expect(built).toContain('**输出格式与图型**');
+    // SVG 分支。
+    expect(built).toContain('「X 的架构」「X 有哪些模块 / 组件 / 层」→ 架构图 / 结构图');
+    expect(built).toContain('「X 的时序」「交互序列」「TCP 握手」→ 时序图');
+    expect(built).toContain('「时间线」「里程碑」「X 的发展历程」→ 时间线');
+    // 数据图仍是 SVG（沙箱不引 Chart.js）。
+    expect(built).toContain('**数据图表一律手写 SVG**');
+    // HTML 分支。
+    expect(built).toContain('交互式看板');
+    expect(built).toContain('信息卡片列表');
+    expect(built).toContain('对比卡片');
+    expect(built).toContain('步进器');
+    expect(built).toContain('UI 原型');
+    // 不确定时与两条特殊规则。
+    expect(built).toContain('**不确定时**');
+    expect(built).toContain('mermaid `erDiagram` 语法写成 `.mmd` 文件交付');
+    expect(built).toContain('走图片生成，不走 Widget');
   });
 
   test('触发段对任意请求逐字相同（不再按客户端规则二选一）', () => {
@@ -841,6 +904,17 @@ describe('出图委派模式', () => {
 
     const plain = buildWidgetRenderSystemPrompt(guide, '');
     expect(plain).not.toContain('## 本图型完整设计规范');
+
+    // 2026-12-03 P0：HTML 卡片（mockup / interactive）不注入任何 guide 章节 ——
+    // 章节全是 SVG 版式公式（分层层带、泳道坐标、双轴刻度），注进去会把卡片画回成 SVG。
+    for (const module of ['mockup', 'interactive']) {
+      const html = buildWidgetRenderSystemPrompt(guide, `模块: ${module}\n图型：对比卡片`);
+      expect(html).not.toContain('## 本图型完整设计规范');
+      expect(html).not.toContain('架构章节正文');
+      expect(html).not.toContain('插画章节正文');
+      // HTML 规则本身仍在常驻段里。
+      expect(html).toContain('### Mockup & Interactive 规范');
+    }
   });
 });
 
@@ -867,6 +941,15 @@ describe('widgetRenderNeedsThinking', () => {
   test('default 策略与未传参数行为一致', () => {
     expect(widgetRenderNeedsThinking('电商系统整体架构', 'default')).toBe(true);
     expect(widgetRenderNeedsThinking('24小时订单量趋势 画折线图', 'default')).toBe(false);
+  });
+
+  // 2026-12-03 P0：HTML 卡片（mockup / interactive）没有连线要推，开思考只是把单张图
+  // 从十几秒拖到上百秒。判的是说明书里的模块行，不是图型关键词 —— 步进器的图型写「流程图」。
+  test('HTML 模块一律关思考，不论图型关键词', () => {
+    expect(widgetRenderNeedsThinking('模块: mockup\n图型：资讯卡片列表')).toBe(false);
+    expect(widgetRenderNeedsThinking('模块: interactive\n图型：流程图（循环流程）')).toBe(false);
+    // 同样含「流程图」，但模块是 diagram 时照旧开思考。
+    expect(widgetRenderNeedsThinking('模块: diagram\n图型：流程图（循环流程）')).toBe(true);
   });
 });
 

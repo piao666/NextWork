@@ -171,7 +171,7 @@ export function applyUpdateProfilePrefCarryover(deps: PrefCarryoverDeps): PrefCa
     const siblingDir = path.join(deps.appDataRoot, appName);
     if (path.resolve(siblingDir) === path.resolve(deps.userDataPath)) continue;
     const marker = readMarker(siblingDir);
-    if (!marker || marker.consumedBy) continue;
+    if (!marker || marker.consumedBy || marker.sourceProfile === deps.currentProfile) continue;
     if (!source || marker.writtenAt > source.marker.writtenAt) {
       source = { dir: siblingDir, marker };
     }

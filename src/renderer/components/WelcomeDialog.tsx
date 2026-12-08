@@ -74,7 +74,7 @@ const WelcomeDialog: React.FC<WelcomeDialogProps> = ({
           </div>
           <img
             src="logo.png"
-            alt="NextWork"
+            alt="KoniKoni"
             width={72}
             height={72}
             className="relative rounded-2xl select-none"

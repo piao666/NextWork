@@ -22,7 +22,7 @@ function argValue(name) {
 
 const defaultDir = path.join(
   process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-  'NextWorkDev',
+  'KoniKoniDev',
   'routing-ledger',
 );
 const ledgerDir = argValue('--dir') || defaultDir;

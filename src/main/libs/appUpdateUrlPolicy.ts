@@ -100,7 +100,7 @@ export function isSecureWindowsInstallerOrigin(rawOrigin: string): boolean {
  * 目录在 OSS 上是随便摆的，不是包的身份；文件名前缀才是发版流程打在包上的标识。
  * 旧的 `/nextwork-test/` 目录规则正是误拦这批包的元凶，已删。
  */
-const TEST_CHANNEL_FILENAME_PATTERN = /nextwork-test[-\s]/i;
+const TEST_CHANNEL_FILENAME_PATTERN = /(?:nextwork|konikoni)-test[-\s]/i;
 
 /**
  * 这个 Windows 安装包 URL 是不是**另一个渠道**的。

@@ -380,38 +380,48 @@ export function registerSkillWorkshopHandlers(deps: SkillWorkshopHandlerDeps): v
     },
   );
 
+  // Serialize settings writes with delivery so an older request cannot publish after a newer one.
+  // Keep failed delivery dirty: an unchanged retry must still be able to reach the gateway.
+  let settingsUpdateTail: Promise<unknown> = Promise.resolve();
+  let settingsSyncPending = false;
   ipcMain.handle(
     SkillWorkshopIpcChannel.SetSettings,
-    async (
+    (
       _event,
       patch: Partial<SkillWorkshopSettings>,
     ): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
-      try {
-        deps.saveSettings(patch);
-      } catch (error) {
-        return { success: false, error: errorMessage(error) };
-      }
-      // 配置已经落盘，接下来推给引擎。推失败不回滚本地设置：本地是权威值，下次任意一次
-      // 配置同步都会把它再带过去，回滚只会让用户看到开关自己弹回去。
-      //
-      // 刻意不传 `restartGatewayIfRunning`（2026-10-28 修）：`skills.workshop.autonomous.*`
-      // 引擎侧是明确的 hot 前缀（`config-reload-plan.ts` → `reconcile-skill-review-jobs`），
-      // 文件监听 / `config.set` 就能热应用，不需要换进程。此前这里把它当「确保引擎拿最新
-      // 配置」的惯用手势传了 true，结果是：切开关时若有对话轮在跑 → 客户端
-      // `RESTART DEFERRED (active workloads)` → 5 分钟硬超时 `max wait exceeded, forcing
-      // restart` → SIGTERM 掐掉在跑的轮次（2026-10-26 现场：run 压缩阶段耗时 364s，压缩
-      // 完模型刚弹出 `ask_user` 提问卡，1 分钟后被无谓重启杀掉，界面报
-      // 「AI 引擎连接中断」）。而那次热重载其实在 defer 的同一秒就已经成功应用了。
-      // 现在的路径：`changed=true` + `needsHardRestart=false` → 走 `deliverOpenClawConfigToGateway`
-      // 的 `config.set` 热下发，同样是「引擎拿到最新配置」，且不碰进程。
-      try {
-        await deps.syncOpenClawConfig({
-          reason: 'skill-workshop-settings',
-        });
-      } catch (error) {
-        console.warn('[skill-workshop] config sync after settings change failed:', error);
-      }
-      return { success: true, data: deps.getSettings() };
+      const update = settingsUpdateTail.then(async (): Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>> => {
+        try {
+          const current = deps.getSettings();
+          const changed: Partial<SkillWorkshopSettings> = {};
+          if (patch.autonomousEnabled !== undefined && patch.autonomousEnabled !== current.autonomousEnabled) {
+            changed.autonomousEnabled = patch.autonomousEnabled;
+          }
+          if (patch.scanIntervalDays !== undefined && patch.scanIntervalDays !== current.scanIntervalDays) {
+            changed.scanIntervalDays = patch.scanIntervalDays;
+          }
+          if (Object.keys(changed).length > 0) {
+            deps.saveSettings(changed);
+            settingsSyncPending = true;
+          }
+          if (settingsSyncPending) {
+            // Local settings remain authoritative on failure; retry on the next settings request.
+            // skills.workshop.autonomous.* is hot-reloadable: never request a gateway restart for these settings.
+            try {
+              const result = await deps.syncOpenClawConfig({ reason: 'skill-workshop-settings' });
+              settingsSyncPending = !result.success;
+              if (!result.success) console.warn('[skill-workshop] Settings config delivery was unsuccessful');
+            } catch (error) {
+              console.warn('[skill-workshop] Config sync after settings change failed', error);
+            }
+          }
+          return { success: true, data: deps.getSettings() };
+        } catch (error) {
+          return { success: false, error: errorMessage(error) };
+        }
+      });
+      settingsUpdateTail = update.catch((): undefined => undefined);
+      return update;
     },
   );
 }

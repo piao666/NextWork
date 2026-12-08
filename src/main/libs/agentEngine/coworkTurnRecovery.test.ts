@@ -978,6 +978,24 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(buildTurnRecoveryDirective()).not.toContain('图没有生成');
   });
 
+  // 2026-12-07：本轮生成了卡片、最终正文却为空。判词要点名卡片 id，并且不能带
+  // 「卡片已作废、必须重画」—— 那会让模型把画好的图再画一遍。
+  test('卡片已生成但正文为空：可重试，判词点名卡片 id 且不要求重画', () => {
+    expect(classifyTurnRetryFailure({ unreferencedCanvasWidgets: true })).toBe('retryable');
+    const viewId = 'cv_28d9766b7c0843fa937a953c8ee9ed13';
+    const directive = buildTurnRecoveryDirective({ unreferencedCanvasWidgetIds: [viewId] });
+    expect(directive).toContain('正文是空的');
+    expect(directive).toContain(`\`${viewId}\``);
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    expect(directive).toContain('卡片仍然有效');
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).toContain('禁止编造');
+    // 其他重驱不受影响：默认判词仍要求重新出图，也不带「正文是空的」。
+    const plain = buildTurnRecoveryDirective();
+    expect(plain).toContain('卡片已作废');
+    expect(plain).not.toContain('正文是空的');
+  });
+
   // 2026-11-30 诊断包 ab1cc7b3：几何重驱那一轮零工具调用、正文照旧 embed 旧卡片。
   test('几何重驱没重画：可重试，判词点名「上一轮没有调用 show_widget」并带原几何反馈', () => {
     expect(classifyTurnRetryFailure({ missingGeometryRedraw: true })).toBe('retryable');

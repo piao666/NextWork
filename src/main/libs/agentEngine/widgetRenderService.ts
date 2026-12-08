@@ -31,9 +31,10 @@ import { fixWidgetLineAnnotations } from './widgetLineAnnotateFix';
 import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
 import { fixWidgetPieBounds } from './widgetPieBounds';
-import { fixWidgetPlotBounds } from './widgetPlotBoundsFix';
 import { fixWidgetPieShape } from './widgetPieShapeFix';
+import { fixWidgetPlotBounds } from './widgetPlotBoundsFix';
 import { fixWidgetRadar } from './widgetRadarFix';
+import { resolveWidgetSurface, type WidgetSurface } from './widgetRenderKind';
 import {
   briefRequestsColorChange,
   checkBriefEmphasisBudget,
@@ -106,6 +107,14 @@ export type WidgetRenderServiceDeps = {
   repairSevereGeometry?: boolean;
   repairTimeoutMs?: number;
   /**
+   * 默认按设计规范**统一改色**（旧行为）。不传 / false 时默认走 `fill` 模式 ——
+   * 只给没写颜色的元素补色，模型按 `resources/widget-guidelines` 的色卡自己选的颜色保留。
+   *
+   * 2026-12-03：色板从「程序常量」搬进「模型可见的规范」后，覆盖式改色会把模型画对的
+   * 配色抹回默认（诊断包 79739252 的机制）。留这个开关只为灰度回退。
+   */
+  unifyColorsByDefault?: boolean;
+  /**
    * 同一条用户消息里重画同标题的图（几何重驱重画）时的总时限（含修复）。
    * 不传 = DEFAULT_SAME_TURN_REDRAW_BUDGET_MS。见 handle 里的说明。
    */
@@ -174,7 +183,7 @@ const PREVIOUS_CODE_HEADING = '# 上一版 widget 代码（本次是修改它：
  */
 const BRIEF_HEADING = '# 绘图说明书（由对话模型撰写，内容与文字以此为准；'
   + '其中若写了画布宽高、viewBox、坐标、节点尺寸或字号，一律忽略，按设计规范排版——'
-  + `viewBox 宽不超过 ${CanvasLayoutLimits.MaxViewBoxWidthPx}、节点文字 13px；文字放不下就换纵向 / 多行排列，不要加宽画布或缩小字号）`;
+  + `viewBox 宽不超过 ${CanvasLayoutLimits.MaxViewBoxWidthPx}、节点文字 14px；文字放不下就换纵向 / 多行排列，不要加宽画布或缩小字号）`;
 
 /**
  * 出图后几何修复的问题清单标题。必须与说明书分段（2026-11-25 诊断包 d5fafb2c）：说明书标题
@@ -232,7 +241,10 @@ const buildRenderInput = (
  * severe 几何问题；带上说明书时一并核对流程图有没有漏画节点 / 连线（见 widgetBriefCoverage，
  * 2026-11-26 会话 5c1b705d：重画版丢了两个节点、分支全部连错，几何校验只报 1 处压线）。
  */
-const severeIssuesOf = (code: string, brief?: CanvasBriefContext) => {
+const severeIssuesOf = (code: string, brief?: CanvasBriefContext, surface: WidgetSurface = 'svg') => {
+  // HTML 卡片（mockup / interactive）不走 SVG 几何管线：见 widgetRenderKind 文件头，
+  // 否则流程图图型的 HTML 步进器会被判成「一个节点都没画」直接打回。
+  if (surface === 'html') return [];
   try {
     return validateSvgAgainstBrief(code, brief).filter(issue => issue.severe);
   } catch {
@@ -256,7 +268,8 @@ const hitThinkingBudget = (error: unknown, attemptSignal: AbortSignal, userSigna
  * 不改代码、不影响返回值，校验本身出错也不能拖垮出图。数值与重驱判据同源，
  * severe 才会触发重驱（见 openclawRuntimeAdapter 的 severeOnly）。
  */
-const describeGeometry = (code: string, brief?: CanvasBriefContext): string => {
+const describeGeometry = (code: string, brief?: CanvasBriefContext, surface: WidgetSurface = 'svg'): string => {
+  if (surface === 'html') return 'geometry skipped (html widget)';
   try {
     const issues = validateSvgAgainstBrief(code, brief);
     const severe = issues.filter(issue => issue.severe);
@@ -284,7 +297,8 @@ type WidgetDraft = {
   userMessageId: string | null;
 };
 
-type ColorMode = 'keep' | 'carry' | 'unify';
+/** `fill` = 只补缺失颜色（2026-12-03 起的默认）；`unify` = 按规范统一改色（旧行为）。 */
+type ColorMode = 'keep' | 'carry' | 'fill' | 'unify';
 
 /**
  * 改图底稿按「会话 + 图标题」存（2026-11-25 诊断包 a956a423）。
@@ -333,12 +347,15 @@ export class WidgetRenderService {
   private readonly tracker: WidgetDissatisfactionTracker;
   private readonly drafts = new WidgetDraftStore();
   private readonly turnQuota: WidgetTurnQuota;
+  /** 是否默认按规范统一改色（旧行为）；默认 false = 只补缺失，模型配色保留。 */
+  private readonly unifyColorsByDefault: boolean;
   /** 已因泳道归属没写全 / 强调项过多退回过的图（门禁类型 + 会话 + 用户消息 + 标题），见 handle 里的门禁。 */
   private readonly laneGateBlocked = new Set<string>();
 
   constructor(private readonly deps: WidgetRenderServiceDeps) {
     this.tracker = deps.tracker ?? new WidgetDissatisfactionTracker();
     this.turnQuota = new WidgetTurnQuota(deps.maxWidgetsPerTurn ?? CanvasLayoutLimits.MaxWidgetsPerTurn);
+    this.unifyColorsByDefault = deps.unifyColorsByDefault === true;
   }
 
   async handle(request: WidgetRenderRequest, signal?: AbortSignal): Promise<WidgetRenderResponse> {
@@ -428,6 +445,11 @@ export class WidgetRenderService {
     const system = this.deps.getSystemPrompt(graphHint);
     const graphNeedsThinking = this.deps.shouldThink?.(graphHint) ?? true;
     const briefContext: CanvasBriefContext = { brief: parsed.brief, title: request.title };
+    // 产物形态（2026-12-03 P0）：mockup / interactive 出的 HTML 卡片不走 SVG 几何管线，
+    // 判定规则见 widgetRenderKind。说明书点了模块就以模块为准（格式是写说明书一方的判断），
+    // 没点模块时看代码形态。
+    const briefModule = parsed.kind === 'brief' ? parsed.module : null;
+    const surfaceOf = (code: string): WidgetSurface => resolveWidgetSurface(code, briefModule);
     // 上一版结构图问题太多（见 WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD），或流程本身画错了
     // （漏画节点 / 连线、连错、判定缺分支）：同轮重画仍只用首选模型、仍带上一版，但开思考重新
     // 排版，并放宽总时限；失败或到点照旧退回上一版。
@@ -435,7 +457,7 @@ export class WidgetRenderService {
     // 丢了两个节点、分支全部连错 —— 连线拓扑错了，关思考逐点改坐标修不好。
     // 2026-11-27 会话 b5b5f7d0：连线穿过无关节点同理（要换顶点引出、改走通道），关思考两版同一个错。
     const previousIssues = fastRedraw && graphNeedsThinking && sameTurnDraftAtStart
-      ? severeIssuesOf(sameTurnDraftAtStart.code, briefContext)
+      ? severeIssuesOf(sameTurnDraftAtStart.code, briefContext, surfaceOf(sameTurnDraftAtStart.code))
       : [];
     const previousSevere = previousIssues.length;
     const previousFlow = countFlowSemanticIssues(previousIssues);
@@ -497,6 +519,19 @@ export class WidgetRenderService {
           // 改图交回的代码丢光了上一版的文字：当作这次失败（同轮重画退回上一版，其余换下一个候选），
           // 不能拿它替换有文字的上一版（见 droppedAllPreviousText）。
           if (previousCode && droppedAllPreviousText(previousCode, extracted)) throw new Error(DROPPED_TEXT_ERROR);
+          // HTML 产物（mockup / interactive）：几何校验和下面 30 多个 SVG 修正全部不适用
+          // （切块按 `<svg>…</svg>`、坐标按 viewBox），直接交付。判定见 widgetRenderKind。
+          // 不在这里跑校验是刻意的：HTML 卡片的正确性由模板与规范的组件规格保证，
+          // 用 SVG 判据去量它只会误判（见 widgetRenderKind 文件头的「步进器被判成一个节点都没画」）。
+          if (surfaceOf(extracted) === 'html') {
+            const html = extracted.trim();
+            this.drafts.set(sessionId, request.title, html, false, userMessageId);
+            log(
+              `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
+              + `(${html.length} chars, html widget: geometry skipped, thinking=${thinkingForAttempt}).`,
+            );
+            return { action: 'replace', widgetCode: html, model: modelRef };
+          }
           // 平移分组展开成根坐标（见 widgetGroupTranslateFlatten，2026-11-27 诊断包「饼图异常」：
           // 图例项各包一层 translate，下游只读自身坐标，叠字误报、图例全染成 A 色、饼压图例没修）。
           // 须在所有后处理之前：它们都按根坐标系工作。
@@ -653,17 +688,20 @@ export class WidgetRenderService {
    * 这一版数据图怎么上色：
    *   - `keep`：本轮用户点名改色，保留出图模型画的颜色；
    *   - `carry`：上一版同图型是用户定的配色，按 data-x 把上一版颜色带过来；
-   *   - `unify`：其余情况按设计规范统一改色。
+   *   - `fill`：只给没写颜色的元素补色，模型按规范画对的不覆盖（2026-12-03 起的默认）；
+   *   - `unify`：其余情况按设计规范统一改色（旧行为，由环境变量保留以便回退）。
    */
   private resolveColorMode(colorRequested: boolean, previousDraft: WidgetDraft | null, code: string): ColorMode {
     if (colorRequested) return 'keep';
     if (previousDraft?.userColors && chartKindOf(previousDraft.code) === chartKindOf(code)) return 'carry';
-    return 'unify';
+    return this.unifyColorsByDefault ? 'unify' : 'fill';
   }
 
   private applyChartColors(mode: ColorMode, previousDraft: WidgetDraft | null, code: string, brief?: string) {
     if (mode === 'keep') return { code, fixed: 0 };
     if (mode === 'carry' && previousDraft) return carryOverChartColors(previousDraft.code, code);
+    // fill：只补缺失颜色（WorkBuddy 链路：色板交给模型，程序只兜底没写色的元素）。
+    if (mode === 'fill') return fixWidgetChartColors(code, brief, { onlyMissing: true });
     return fixWidgetChartColors(code, brief);
   }
 

@@ -1,8 +1,8 @@
 {
-  "name": "nextwork",
+  "name": "konikoni",
   "private": true,
   "author": {
-    "name": "NextWork",
+    "name": "KoniKoni",
     "email": "support@nextwork.com"
   },
   "license": "MIT",
@@ -77,7 +77,7 @@
       }
     }
   },
-  "main": "dist-electron/main/main.js",
+  "main": "dist-electron/main/brandBootstrap.js",
   "engines": {
     "node": ">=24.15.0 <25"
   },

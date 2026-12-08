@@ -95,7 +95,7 @@ const VISIBLE_SESSION_PREDICATE =
   "(s.parent_session_id IS NULL OR COALESCE(s.fork_mode, 'none') <> 'none')";
 
 const DEFAULT_PROJECT_DIR_CANDIDATES = [
-  path.join(os.homedir(), 'NextWork', 'project'),
+  path.join(os.homedir(), 'KoniKoni', 'project'), path.join(os.homedir(), 'NextWork', 'project'),
   path.join(os.homedir(), 'nextwork', 'project'),
   path.join(os.homedir(), 'NextClaw', 'project'),
   path.join(os.homedir(), 'nextclaw', 'project'),
@@ -2968,7 +2968,7 @@ this.writeSessionProjections([id], () => {
       timestamp: row.created_at,
       preview: getCoworkRailPreview(
         row.preview_content,
-        row.type === 'user' ? `Turn ${index + 1}` : 'NextWork',
+        row.type === 'user' ? `Turn ${index + 1}` : 'KoniKoni',
         COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
       ),
       contentLen: row.content_len,
