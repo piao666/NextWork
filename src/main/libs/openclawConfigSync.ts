@@ -704,6 +704,18 @@ const DISABLED_MANAGED_SKILL_NAMES = Object.entries(MANAGED_SKILL_ENTRY_OVERRIDE
   .filter(([, value]) => value.enabled === false)
   .map(([name]) => name);
 
+// 2026-12-08: OpenClaw caps discovery at 300 child dirs and loads at most 200 skills per
+// source, keeping the first 200 in name order and silently dropping the rest. Every agent
+// workspace resolves to the same userData/SKILLs root, so that cap applies to the user's
+// whole skill set: a machine with 283 skills (141 of them `distilled-*`, which sort first)
+// lost 83 regular skills including pdf/xlsx/web-search, and those skills never reached the
+// run snapshot, so their usage was never recorded. Both limits must be raised together:
+// `maxCandidatesPerRoot` is checked before loading and would otherwise cut at 300.
+const MANAGED_SKILL_LOAD_LIMITS = {
+  maxCandidatesPerRoot: 2500,
+  maxSkillsLoadedPerSource: 2000,
+} as const;
+
 /**
  * Build the env var name for a provider's apiKey.
  * Must match the key format produced by resolveAllProviderApiKeys() in claudeSettings.ts.
@@ -3843,6 +3855,7 @@ export class OpenClawConfigSync {
           watch: true,
           allowSymlinkTargets: [userDataSkillsDir],
         },
+        limits: { ...MANAGED_SKILL_LOAD_LIMITS },
         workshop: {
           allowSymlinkTargetWrites: true,
           // 技能自进化（进化工坊）。引擎不看这个字段时的默认值是 auto——提案过扫描门控就
@@ -5809,6 +5822,8 @@ export class OpenClawConfigSync {
           watch: true,
           allowSymlinkTargets: [path.join(app.getPath('userData'), 'SKILLs')],
         },
+        // 与全量同步一致：最小化配置同样会让引擎按默认上限丢技能。
+        limits: { ...MANAGED_SKILL_LOAD_LIMITS },
         workshop: {
           allowSymlinkTargetWrites: true,
           // 与全量同步保持一致：最小化配置也不能留给引擎 auto 默认值（那等于自动应用提案）。

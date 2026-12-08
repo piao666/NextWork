@@ -670,6 +670,34 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
   });
 
+  // 2026-12-08: OpenClaw loads at most 200 skills per source by default and drops the rest
+  // in name order. A machine with 283 skills (141 `distilled-*` sorting first) lost 83
+  // regular skills, so routed skills never reached the run snapshot and usage went
+  // unrecorded. Both discovery limits are raised together; the model-facing prompt cap
+  // stays on the engine default on purpose.
+  test('raises OpenClaw skill discovery limits above the engine defaults', async () => {
+    const sync = await createSync();
+    expect(sync.sync('skill-discovery-limits').ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.skills.limits.maxCandidatesPerRoot).toBeGreaterThan(300);
+    expect(config.skills.limits.maxSkillsLoadedPerSource).toBeGreaterThan(283);
+    expect(config.skills.limits).not.toHaveProperty('maxSkillsInPrompt');
+    expect(config.skills.limits).not.toHaveProperty('maxSkillsPromptChars');
+  });
+
+  test('keeps the raised skill discovery limits in the minimal config', async () => {
+    const sync = await createSync();
+    sync.sync('initial-skill-discovery-limits');
+    const full = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    mockRuntimeState.rawApiConfig.config = null;
+
+    expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
+    const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(minimal.skills.limits).toEqual(full.skills.limits);
+    expect(minimal.skills.limits.maxSkillsLoadedPerSource).toBeGreaterThan(283);
+  });
+
   // 2026-11-09 fengyan 机（dev 包 + 未含 runRetentionDays 补丁的旧 schema runtime）：
   // config sync 无条件写 cron.runRetentionDays ⇒ 引擎 config 校验 exit 78
   // 「Unrecognized key: runRetentionDays」⇒ 界面「引擎配置无效，网关启动已停止」，
