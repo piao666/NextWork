@@ -747,7 +747,19 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   };
 
   const handleInstallMarketplaceSkill = async (skill: MarketplaceSkill) => {
-    if (installingSkillId || !hasSkillDownloadUrl(skill)) return;
+    if (!hasSkillDownloadUrl(skill)) {
+      // 【1208 Mac 测试机 1.2.3】市场下发的下载地址不可用（空或占位值）时，这里过去直接
+      // 静默返回：按钮照常显示「安装」，点下去没有任何反应，主进程日志里也没有安装请求，
+      // 现场无从判断是点击没传到还是下载失败。现在给出提示并留痕（与「更新」同口径）。
+      window.electron?.log?.fromRenderer?.(
+        'warn',
+        'SkillsManager',
+        `install ignored: no usable download url (marketplaceId=${skill.id}, url=${JSON.stringify(skill.url ?? null)})`,
+      );
+      showToast(i18nService.t('skillInstallDownloadUrlMissing'));
+      return;
+    }
+    if (installingSkillId) return;
     const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     try {
