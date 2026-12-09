@@ -5,7 +5,6 @@ import path from 'path';
 import { promisify } from 'util';
 
 import { MacBrandProfiles } from '../../shared/branding/mac';
-import { BRAND_MIGRATION_MARKER } from '../../shared/branding/migration';
 import { ProductProfileNames } from '../../shared/branding/product';
 import type { NextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { APP_PROFILE, DB_FILENAME } from '../appConstants';
@@ -71,16 +70,9 @@ async function hasVerifiedExistingData(input: MacLegacyRetirementInput): Promise
   try {
     const target = path.resolve(input.userDataPath);
     const profile = ProductProfileNames[input.profile];
-    const reusedLegacy = input.reusedLegacyProfile === true
-      && (profile.legacy as readonly string[]).includes(path.basename(target));
-    if (!reusedLegacy) {
-      const record = JSON.parse(await fs.readFile(path.join(target, BRAND_MIGRATION_MARKER), 'utf8'));
-      if (path.basename(target) !== profile.data || record.version !== 1 || record.complete !== true
-        || record.target !== target || !Array.isArray(record.mappings)) return false;
-      const migrated = record.mappings.some((mapping: { source?: string; target?: string }) =>
-        mapping?.target === target && profile.legacy.some(name => mapping.source === path.join(path.dirname(target), name)));
-      if (!migrated) return false;
-    }
+    // A brand-migration marker is not evidence for this release. Only retire
+    // the old bundle after startup reused the channel's published data profile.
+    if (input.reusedLegacyProfile !== true || path.basename(target) !== profile.legacy[0]) return false;
     const database = await fs.open(path.join(target, DB_FILENAME), 'r');
     try {
       const header = Buffer.alloc(16);

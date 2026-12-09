@@ -36,7 +36,7 @@ import {
   type BrowserControlGatewayRequest,
   OpenClawBrowserGatewayMethod,
 } from '../../../shared/browserWebAccess/constants';
-import { CANVAS_DOCUMENT_ID_RE, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import {
   buildBrowserAnnotationPromptSection,
   type CoworkBrowserAnnotationMessageBatch,
@@ -263,13 +263,13 @@ import {
   extractUnbackedWriteClaimFileNames,
   findDanglingCanvasEmbedRefs,
   type GeometryRecoveryScope,
+  hasSameNormalizedEnding,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
-  hasSameNormalizedEnding,
   midSentenceTruncationFingerprint,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryPlan,
@@ -22501,6 +22501,9 @@ this.logAssistantModelLabel(
     }
 
     const turnAliases = new Set<string>();
+    // 本用户轮（含几何重驱前那几跳）show_widget 成功返回过的 view.id。重驱轮复用未点名的
+    // 原图时 ref 指向它们；以前用户轮的图不在这里 —— 跨轮引用一律按悬空打回（诊断包 4e27a36c）。
+    const userTurnViewIds = new Set<string>();
     const session = this.store.getSession(sessionId);
     if (session) {
       let lastUserIdx = -1;
@@ -22520,10 +22523,23 @@ this.logAssistantModelLabel(
           if (typeof alias === 'string' && alias.trim()) turnAliases.add(alias.trim());
         }
       };
+      const collectViewIds = (value: unknown) => {
+        if (typeof value !== 'string') return;
+        const re = /\/__openclaw__\/canvas\/documents\/(cv_[A-Za-z0-9_-]+)\/index\.html/g;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(value))) userTurnViewIds.add(match[1]);
+      };
       for (let i = lastUserIdx + 1; i < session.messages.length; i++) {
         const message = session.messages[i];
-        if (message.type !== 'tool_use') continue;
         const metadata = isRecord(message.metadata) ? message.metadata : {};
+        if (message.type === 'tool_result') {
+          if (metadata.isError !== true) {
+            collectViewIds(message.content);
+            collectViewIds(metadata.toolResult);
+          }
+          continue;
+        }
+        if (message.type !== 'tool_use') continue;
         const input = metadata.toolInput;
         collect(input);
         if (isRecord(input)) {
@@ -22532,26 +22548,10 @@ this.logAssistantModelLabel(
       }
     }
 
-    let documentsDir = '';
-    try {
-      const stateDir = this.engineManager.getStateDir();
-      if (stateDir) documentsDir = path.join(stateDir, 'canvas', 'documents');
-    } catch {
-      documentsDir = '';
-    }
-
     return findDanglingCanvasEmbedRefs(references, {
       turnViewIds,
+      userTurnViewIds,
       turnAliases,
-      isRealDocumentId: ref => CANVAS_DOCUMENT_ID_RE.test(ref),
-      documentExists: (ref) => {
-        if (!documentsDir) return undefined;
-        try {
-          return fs.existsSync(path.join(documentsDir, ref));
-        } catch {
-          return undefined;
-        }
-      },
     });
   }
 

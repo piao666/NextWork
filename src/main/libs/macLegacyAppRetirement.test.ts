@@ -28,16 +28,11 @@ function fixture(profile: 'prod' | 'test' = 'test') {
   fs.writeFileSync(path.join(current, 'Contents', 'MacOS', executable), 'test executable', { mode: 0o755 });
   const legacy = Object.keys(identity.legacyBundles).map(name => path.join(root, name));
   for (const bundle of legacy) fs.mkdirSync(bundle);
-  const userData = path.join(root, 'data', ProductProfileNames[profile].data);
+  const userData = path.join(root, 'data', ProductProfileNames[profile].legacy[0]);
   fs.mkdirSync(userData, { recursive: true });
-  const source = path.join(path.dirname(userData), ProductProfileNames[profile].legacy[0]);
-  fs.mkdirSync(source);
-  fs.writeFileSync(path.join(source, DB_FILENAME), 'original user data');
-  const record = { version: 1, complete: true, source, target: userData, mappings: [{ source, target: userData }] };
-  fs.writeFileSync(path.join(userData, BRAND_MIGRATION_MARKER), JSON.stringify(record));
   fs.writeFileSync(path.join(userData, DB_FILENAME), 'SQLite format 3\0fixture');
   const input: MacLegacyRetirementInput = {
-    platform: 'darwin', isPackaged: true, profile, currentAppPath: current, userDataPath: userData, version: '1.2.3',
+    platform: 'darwin', isPackaged: true, profile, currentAppPath: current, userDataPath: userData, version: '1.2.3', reusedLegacyProfile: true,
   };
   const readMetadata = vi.fn(async (bundle: string) => ({
     bundleId: bundle === current ? identity.bundleId
@@ -49,7 +44,7 @@ function fixture(profile: 'prod' | 'test' = 'test') {
     listProcesses: vi.fn(async () => [path.join(current, 'Contents', 'MacOS', executable)]),
     trashItem: vi.fn(async (_bundle: string) => {}),
   } satisfies MacLegacyRetirementDependencies;
-  return { root, current, legacy, userData, source, input, deps, record };
+  return { root, current, legacy, userData, input, deps };
 }
 
 afterEach(() => {
@@ -69,7 +64,6 @@ describe('macOS startup legacy bundle retirement', () => {
     expect(f.deps.trashItem.mock.calls.map(([bundle]) => bundle)).toEqual(f.legacy);
     expect(fs.existsSync(other)).toBe(true);
     expect(fs.existsSync(duplicate)).toBe(true);
-    expect(fs.readFileSync(path.join(f.source, DB_FILENAME), 'utf8')).toBe('original user data');
     expect(fs.readFileSync(path.join(f.userData, DB_FILENAME), 'utf8')).toBe('SQLite format 3\0fixture');
   });
 
@@ -86,20 +80,29 @@ describe('macOS startup legacy bundle retirement', () => {
     expect(f.deps.trashItem).not.toHaveBeenCalled();
   });
 
-  test.each(['missing', 'incomplete', 'wrong-target', 'wrong-source', 'malformed', 'missing-db', 'invalid-db'])
-    ('keeps the recovery app when migration evidence is %s', async problem => {
+  test.each(['unverified', 'wrong-channel', 'missing-db', 'invalid-db'])
+    ('keeps the recovery app when historical profile evidence is %s', async problem => {
       const f = fixture();
-      const marker = path.join(f.userData, BRAND_MIGRATION_MARKER);
-      if (problem === 'missing') fs.unlinkSync(marker);
-      if (problem === 'incomplete') fs.writeFileSync(marker, JSON.stringify({ ...f.record, complete: false }));
-      if (problem === 'wrong-target') fs.writeFileSync(marker, JSON.stringify({ ...f.record, target: f.source }));
-      if (problem === 'wrong-source') fs.writeFileSync(marker, JSON.stringify({ ...f.record, mappings: [] }));
-      if (problem === 'malformed') fs.writeFileSync(marker, '{');
+      if (problem === 'unverified') f.input.reusedLegacyProfile = false;
+      if (problem === 'wrong-channel') f.input.profile = 'prod';
       if (problem === 'missing-db') fs.unlinkSync(path.join(f.userData, DB_FILENAME));
       if (problem === 'invalid-db') fs.writeFileSync(path.join(f.userData, DB_FILENAME), '');
       expect(await retireLegacyMacAppsAfterStartup(f.input, f.deps)).toBe(false);
       expect(f.deps.trashItem).not.toHaveBeenCalled();
     });
+
+  test('a completed experimental migration does not authorize retirement', async () => {
+    const f = fixture();
+    const renamed = path.join(path.dirname(f.userData), ProductProfileNames.test.data);
+    fs.mkdirSync(renamed);
+    fs.writeFileSync(path.join(renamed, DB_FILENAME), 'SQLite format 3\0fixture');
+    fs.writeFileSync(path.join(renamed, BRAND_MIGRATION_MARKER), JSON.stringify({
+      version: 1, complete: true, target: renamed,
+      mappings: [{ source: f.userData, target: renamed }],
+    }));
+    expect(await retireLegacyMacAppsAfterStartup({ ...f.input, userDataPath: renamed }, f.deps)).toBe(false);
+    expect(f.deps.trashItem).not.toHaveBeenCalled();
+  });
 
   test.each(['main', 'helper'])('waits for the old %s process without killing it', async kind => {
     const f = fixture();

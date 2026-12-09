@@ -6,6 +6,7 @@ import {
   extractCanvasEmbedReferences,
   extractUnbackedWriteClaimFileNames,
   findDanglingCanvasEmbedRefs,
+  hasSameNormalizedEnding,
   isOfflineNetworkFailure,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
@@ -13,7 +14,6 @@ import {
   looksLikeRawSvgInFinalText,
   looksLikeUnbackedFileWriteClaim,
   midSentenceTruncationFingerprint,
-  hasSameNormalizedEnding,
   resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
   resolveTurnRetryBackoffMs,
@@ -881,12 +881,10 @@ describe('looksLikeRawSvgInFinalText 裸 SVG 进正文（2026-11-16 现场新增
  */
 describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
   const REAL_ID = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
-  const isRealDocumentId = (ref: string) => /^cv_[0-9a-f]{32}$/i.test(ref);
   const baseContext = {
     turnViewIds: new Set<string>(),
+    userTurnViewIds: new Set<string>(),
     turnAliases: new Set<string>(),
-    isRealDocumentId,
-    documentExists: () => true as boolean | undefined,
   };
 
   test('抽取：现场原文、url 形态、弯引号；跳过围栏与非 assistant_message target', () => {
@@ -930,15 +928,14 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set([REAL_ID]),
-      documentExists: () => false,
     })).toEqual([]);
   });
 
-  test('引用历史图：真实 id 形态且文档在盘上 → 不算；盘上没有 → 悬空；判不了 → 不算', () => {
-    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
-    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([]);
-    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => false })).toEqual([REAL_ID]);
-    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => undefined })).toEqual([]);
+  // 2026-12-08 诊断包 4e27a36c：数据平台那一轮零 show_widget，正文照抄上一轮的 view.id（文档在盘上）。
+  test('跨轮引用：以前用户轮的 view.id 一律悬空；本用户轮几何重驱前那跳的 view.id 不算', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" title="数据平台五层能力分层图" height="420" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([REAL_ID]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, userTurnViewIds: new Set([REAL_ID]) })).toEqual([]);
   });
 
   test('ref 或 title 命中本轮 show_widget 的 name/title 别名 → 不算（renderer 会映射）', () => {
@@ -961,12 +958,15 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set([realId, 'cv_a229caa730a648bf9ca63e1ed0f2cd53']),
-      documentExists: () => false,
+    })).toEqual([]);
+    // 抄错的是重驱前那跳的 view.id 也能映射回去。
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      userTurnViewIds: new Set([realId]),
     })).toEqual([]);
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set(['cv_a229caa730a648bf9ca63e1ed0f2cd53']),
-      documentExists: () => false,
     })).toEqual([typoId]);
   });
 

@@ -8,6 +8,7 @@ import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetData
 import { findLaneAssignmentIssues, type LaneAssignmentIssue } from './widgetLaneAssignment';
 import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
+import { findStateTransitionCoverageIssues, type StateTransitionCoverageIssue } from './widgetStateTransitionCoverage';
 import { findTextCoverupIssues, type TextCoverupIssue } from './widgetTextCoverup';
 
 /**
@@ -96,8 +97,10 @@ export interface CanvasGeometryIssue {
     | 'connector-self-loop'
     | 'node-isolated'
     | 'decision-branch-missing'
+    | 'decision-port-reused'
     | 'branch-label-misplaced'
     | 'connector-through-node'
+    | 'connector-hugs-node'
     | 'node-overlap'
     | 'node-outside-container'
     | 'viewbox-too-wide'
@@ -108,6 +111,7 @@ export interface CanvasGeometryIssue {
     | AxisScaleIssue['kind']
     | DataMarkBoundsIssue['kind']
     | BriefCoverageIssue['kind']
+    | StateTransitionCoverageIssue['kind']
     | LaneAssignmentIssue['kind']
     | TextCoverupIssue['kind']
     | BarAxisOverlapIssue['kind'];
@@ -138,6 +142,7 @@ export interface CanvasGeometryReport {
  */
 export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']> = new Set<CanvasGeometryIssue['kind']>([
   'decision-branch-missing',
+  'decision-port-reused',
   'branch-label-misplaced',
   'node-isolated',
   'connector-endpoint-dangling',
@@ -145,6 +150,10 @@ export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']>
   'node-empty',
   'node-missing',
   'brief-edge-missing',
+  'state-action-as-node',
+  'state-transition-missing',
+  'state-transition-label-missing',
+  'state-transition-route-shared',
   'node-wrong-lane',
 ]);
 
@@ -158,6 +167,8 @@ export const countFlowSemanticIssues = (issues: readonly CanvasGeometryIssue[]):
  */
 export const CONNECTOR_ROUTING_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']> = new Set<CanvasGeometryIssue['kind']>([
   'connector-through-node',
+  // 2026-12-08 诊断包 8425f413：贴边同样要换通道，逐点挪坐标修不好。
+  'connector-hugs-node',
 ]);
 
 export const countConnectorRoutingIssues = (issues: readonly CanvasGeometryIssue[]): number =>
@@ -760,14 +771,23 @@ const findConnectorEndpointIssues = (svg: string): CanvasGeometryIssue[] => {
   return issues;
 };
 
-/** `polygon`：来自多边形 / 菱形 path 的外接框（流程图里就是判定节点）。 */
-type LayoutBox = { x: number; y: number; w: number; h: number; rounded: boolean; polygon?: boolean };
+/**
+ * `polygon`：来自多边形 / 菱形 path 的外接框（流程图里就是判定节点）；`points` 是它的顶点 ——
+ * 线与判定节点的间隙按真实斜边算，不按外接框算（外接框四角是空白）。
+ */
+type LayoutBox = { x: number; y: number; w: number; h: number; rounded: boolean; polygon?: boolean; points?: Array<[number, number]> };
 
 /** 节点框最小尺寸：小于它的是图例色块、徽标、箭头头部等，不当节点。 */
 const LAYOUT_NODE_MIN_W = 40;
 const LAYOUT_NODE_MIN_H = 24;
-/** 连线穿节点：节点框四边各内缩这么多再判，贴边擦过不算穿。 */
-const THROUGH_NODE_INSET_PX = 4;
+/** 连线压进节点框超过这么深才算「穿过」（排除浮点 / 坐标取整级别的误差）。 */
+const THROUGH_NODE_DEPTH_EPSILON_PX = 0.5;
+/**
+ * 连线（中心线）与节点框边至少要隔开的距离（2026-12-08 用户口径：线和框可以离得近，
+ * 但不能贴上，也不能重叠）。线宽 1.5、框描边 0.5，隔 4px 时肉眼还能看到约 2.5px 的缝；
+ * 再近，线和框边就连成一条了。
+ */
+const CONNECTOR_NODE_MIN_GAP_PX = 4;
 /** 连线首尾落在节点框外扩这么多以内，视为「这条线连的就是它」。 */
 const CONNECTED_NODE_PAD_PX = 3;
 /** 两个节点重叠面积超过较小者的这个比例才报（排除描边级别的贴边）。 */
@@ -816,6 +836,14 @@ const parseLayoutLabels = (body: string): Array<{ x: number; y: number; content:
  * 「连线从无关节点中间穿过」，两轮重画都是同一个结构、只挪了坐标。从判定出发且与另一条出边
  * 共用同一个顶点时，直接给出改法（换一个顶点引出）。
  */
+const quoteNodeLabel = (labelOf: (box: LayoutBox) => string, box?: LayoutBox): string => {
+  const label = box ? labelOf(box) : '';
+  return label ? `「${label}」` : '';
+};
+
+const describeConnectorRoute = (from: string, to: string): string =>
+  from && to ? `${from}→${to}的连线` : from ? `从${from}出发的连线` : to ? `连到${to}的连线` : '有一条连线';
+
 const describeThroughNodeForBrief = (options: {
   source?: LayoutBox;
   target?: LayoutBox;
@@ -823,19 +851,98 @@ const describeThroughNodeForBrief = (options: {
   labelOf: (box: LayoutBox) => string;
   sharesStartVertex: boolean;
 }): string | undefined => {
-  const quote = (box?: LayoutBox) => {
-    const label = box ? options.labelOf(box) : '';
-    return label ? `「${label}」` : '';
-  };
-  const crossed = quote(options.crossed);
+  const crossed = quoteNodeLabel(options.labelOf, options.crossed);
   if (!crossed) return undefined;
-  const from = quote(options.source);
-  const to = quote(options.target);
-  const route = from && to ? `${from}→${to}的连线` : from ? `从${from}出发的连线` : to ? `连到${to}的连线` : '有一条连线';
+  const from = quoteNodeLabel(options.labelOf, options.source);
+  const to = quoteNodeLabel(options.labelOf, options.target);
+  const route = describeConnectorRoute(from, to);
+  // 2026-12-08 诊断包 8425f413：绕行竖线先从终点框「领取电脑与工位」中间穿过，再绕到它底边接入。
+  if (options.crossed === options.target) {
+    return `${route}先从${crossed}中间穿过、再绕回来接到它上面：请把绕行通道放到${crossed}外侧并与框边留出间隙，或改从${crossed}离起点最近的一边直接接入`;
+  }
+  if (options.crossed === options.source) {
+    return `${route}离开${crossed}后又从它中间穿了回去：请改从${crossed}朝向目标的那一边引出，引出后与框边留出间隙`;
+  }
   const fix = options.source?.polygon && options.sharesStartVertex
     ? `：${from}的两条出边从同一个顶点引出，其中一条只能直穿${crossed}；请让这条出边改从菱形的另一个顶点（左 / 右）引出，再折线连到${to || '目标节点'}`
     : `：请让这条线绕开${crossed}，或调整节点位置`;
   return `${route}从${crossed}中间穿过${fix}`;
+};
+
+/** 「连线贴着节点框边走」给对话模型的说法（2026-12-08 诊断包 8425f413，用户口径：可以近，但不能贴上）。 */
+const describeHugNodeForBrief = (options: {
+  source?: LayoutBox;
+  target?: LayoutBox;
+  crossed: LayoutBox;
+  labelOf: (box: LayoutBox) => string;
+}): string | undefined => {
+  const crossed = quoteNodeLabel(options.labelOf, options.crossed);
+  if (!crossed) return undefined;
+  const route = describeConnectorRoute(
+    quoteNodeLabel(options.labelOf, options.source),
+    quoteNodeLabel(options.labelOf, options.target),
+  );
+  return `${route}紧贴着${crossed}的边框走，线和框边之间没有缝：请把这段线挪开一点，可以离框近，但不能贴上，也不能压进框里`;
+};
+
+/** 点到节点外形的有符号距离：框外为正（到框边的距离），框内为负（离最近框边的深度），正好在边上为 0。 */
+const signedDistanceToNode = (px: number, py: number, node: LayoutBox): number => {
+  if (node.points && node.points.length >= 3) {
+    let edge = Infinity;
+    for (let i = 0; i < node.points.length; i += 1) {
+      edge = Math.min(edge, distanceToSegment(px, py, node.points[i], node.points[(i + 1) % node.points.length]));
+    }
+    return pointInPolygon(px, py, node.points) ? -edge : edge;
+  }
+  const right = node.x + node.w;
+  const bottom = node.y + node.h;
+  const dx = Math.max(node.x - px, 0, px - right);
+  const dy = Math.max(node.y - py, 0, py - bottom);
+  if (dx > 0 || dy > 0) return Math.hypot(dx, dy);
+  return -Math.min(px - node.x, right - px, py - node.y, bottom - py);
+};
+
+/** 一段连线与节点的最大压入深度和最近间隙（逐 1px 采样；离节点远的段直接跳过）。 */
+const segmentNodeClearance = (
+  [ax, ay]: [number, number],
+  [bx, by]: [number, number],
+  node: LayoutBox,
+): { depth: number; gap: number } => {
+  const reach = CONNECTOR_NODE_MIN_GAP_PX;
+  if (Math.max(ax, bx) < node.x - reach || Math.min(ax, bx) > node.x + node.w + reach
+    || Math.max(ay, by) < node.y - reach || Math.min(ay, by) > node.y + node.h + reach) {
+    return { depth: 0, gap: Infinity };
+  }
+  const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay)));
+  let depth = 0;
+  let gap = Infinity;
+  for (let k = 0; k <= steps; k += 1) {
+    const t = k / steps;
+    const distance = signedDistanceToNode(ax + (bx - ax) * t, ay + (by - ay) * t, node);
+    if (distance < 0) depth = Math.max(depth, -distance);
+    gap = Math.min(gap, Math.max(distance, 0));
+  }
+  return { depth, gap };
+};
+
+/**
+ * 去掉重复点、合并同向共线的相邻段。`M578 74 L578 76 L578 110` 这种写法第一段只有 2px，
+ * 不合并的话第二段（不再豁免）会被当成「贴着起点框」。
+ */
+const simplifyConnectorPoints = (points: Array<[number, number]>): Array<[number, number]> => {
+  const out: Array<[number, number]> = [];
+  for (const point of points) {
+    const last = out[out.length - 1];
+    if (last && last[0] === point[0] && last[1] === point[1]) continue;
+    const prev = out[out.length - 2];
+    const continuesStraight = Boolean(prev && last && (
+      (prev[0] === last[0] && last[0] === point[0] && (last[1] - prev[1]) * (point[1] - last[1]) > 0)
+      || (prev[1] === last[1] && last[1] === point[1] && (last[0] - prev[0]) * (point[0] - last[0]) > 0)
+    ));
+    if (continuesStraight) out[out.length - 1] = point;
+    else out.push(point);
+  }
+  return out;
 };
 
 /**
@@ -866,51 +973,55 @@ const findLayoutIssues = (svg: string): CanvasGeometryIssue[] => {
   const attachedNode = (px: number, py: number): LayoutBox | undefined => nodes
     .find(candidate => pointInBox(px, py, candidate, CONNECTED_NODE_PAD_PX));
 
-  // 1. 连线穿过无关节点
-  for (const points of connectors) {
+  // 1. 连线与节点框：不能穿过，也不能贴着框边走（2026-12-08 诊断包 8425f413）。
+  //    原先线的首或尾只要落在某个节点上，就整条跳过这个节点；「签劳动合同」→「领取电脑与工位」
+  //    的绕行竖线先从终点框中间穿过、再绕到底边接入，因此漏报；同一条竖线离「限期补交材料」
+  //    右边只有 0.66px，又因为「框内缩 4px 再判」被放过。现在只豁免直接接入首尾节点的那一段，
+  //    其余每段都查。用户口径：线和框可以离得近，但不能贴上，也不能重叠 —— 压进框内为
+  //    connector-through-node，离框边不足 CONNECTOR_NODE_MIN_GAP_PX 为 connector-hugs-node。
+  for (const connector of connectors) {
+    const points = simplifyConnectorPoints(connector);
+    if (points.length < 2) continue;
     const [sx, sy] = points[0];
     const [ex, ey] = points[points.length - 1];
+    const lastSegment = points.length - 2;
+    const source = attachedNode(sx, sy);
+    const target = attachedNode(ex, ey);
+    const path = points.map(([px, py]) => `(${formatCoord(px)},${formatCoord(py)})`).join('→');
+    const sharesStartVertex = connectors.some(other => other !== connector
+      && Math.abs(other[0][0] - sx) <= 2 && Math.abs(other[0][1] - sy) <= 2);
     for (const node of nodes) {
-      if (pointInBox(sx, sy, node, CONNECTED_NODE_PAD_PX) || pointInBox(ex, ey, node, CONNECTED_NODE_PAD_PX)) continue;
-      const inner = {
-        x: node.x + THROUGH_NODE_INSET_PX,
-        y: node.y + THROUGH_NODE_INSET_PX,
-        w: node.w - THROUGH_NODE_INSET_PX * 2,
-        h: node.h - THROUGH_NODE_INSET_PX * 2,
-      };
-      let hit = false;
-      for (let i = 0; i + 1 < points.length && !hit; i += 1) {
-        const [ax, ay] = points[i];
-        const [bx, by] = points[i + 1];
-        if (ax === bx) {
-          hit = ax > inner.x && ax < inner.x + inner.w
-            && Math.max(Math.min(ay, by), inner.y) < Math.min(Math.max(ay, by), inner.y + inner.h);
-        } else if (ay === by) {
-          hit = ay > inner.y && ay < inner.y + inner.h
-            && Math.max(Math.min(ax, bx), inner.x) < Math.min(Math.max(ax, bx), inner.x + inner.w);
-        } else {
-          for (let t = 0.05; t < 0.96 && !hit; t += 0.05) {
-            hit = pointInBox(ax + (bx - ax) * t, ay + (by - ay) * t, inner);
-          }
-        }
+      const isStart = pointInBox(sx, sy, node, CONNECTED_NODE_PAD_PX);
+      const isEnd = pointInBox(ex, ey, node, CONNECTED_NODE_PAD_PX);
+      // 首尾都落在同一个节点（自环）另有 connector-self-loop。
+      if (isStart && isEnd) continue;
+      let depth = 0;
+      let gap = Infinity;
+      for (let i = 0; i <= lastSegment; i += 1) {
+        if ((isStart && i === 0) || (isEnd && i === lastSegment)) continue;
+        const clearance = segmentNodeClearance(points[i], points[i + 1], node);
+        depth = Math.max(depth, clearance.depth);
+        gap = Math.min(gap, clearance.gap);
       }
-      if (!hit) continue;
-      const route = points.map(([px, py]) => `(${formatCoord(px)},${formatCoord(py)})`).join('→');
-      const briefHint = describeThroughNodeForBrief({
-        source: attachedNode(sx, sy),
-        target: attachedNode(ex, ey),
-        crossed: node,
-        labelOf,
-        sharesStartVertex: connectors.some(other => other !== points
-          && Math.abs(other[0][0] - sx) <= 2 && Math.abs(other[0][1] - sy) <= 2),
-      });
-      issues.push({
-        kind: 'connector-through-node',
-        severe: true,
-        // 出图模型的修复提示只用 description：坐标之外也点名节点、带上改法。
-        description: `带箭头连线 ${route} 从${describeBox(node)}中间穿过，看起来像连到了它。${briefHint ? `（${briefHint}）` : ''}请改走节点之间的空白通道（用水平/竖直折线绕开，拐点离节点框 ≥ 16px），或者调整节点位置让这条线不经过它。`,
-        briefHint,
-      });
+      const role = isEnd ? '（这是这条线自己的终点框）' : isStart ? '（这是这条线自己的起点框）' : '';
+      if (depth > THROUGH_NODE_DEPTH_EPSILON_PX) {
+        const briefHint = describeThroughNodeForBrief({ source, target, crossed: node, labelOf, sharesStartVertex });
+        issues.push({
+          kind: 'connector-through-node',
+          severe: true,
+          // 出图模型的修复提示只用 description：坐标之外也点名节点、带上改法。
+          description: `带箭头连线 ${path} 从${describeBox(node)}中间穿过${role || '，看起来像连到了它'}。${briefHint ? `（${briefHint}）` : ''}请改走节点之间的空白通道（用水平/竖直折线绕开，线与任何节点框——包括起点、终点框——至少隔开 ${CONNECTOR_NODE_MIN_GAP_PX}px，通道宽裕时留 16px），或者调整节点位置让这条线不经过它。`,
+          briefHint,
+        });
+      } else if (gap < CONNECTOR_NODE_MIN_GAP_PX) {
+        const briefHint = describeHugNodeForBrief({ source, target, crossed: node, labelOf });
+        issues.push({
+          kind: 'connector-hugs-node',
+          severe: true,
+          description: `带箭头连线 ${path} 紧贴${describeBox(node)}的边框经过${role}，最近处离框边只有 ${formatCoord(gap)}px，线和框看起来连在一起。${briefHint ? `（${briefHint}）` : ''}请把这段线挪开，与框边至少隔开 ${CONNECTOR_NODE_MIN_GAP_PX}px：线可以离框近，但不能贴上，也不能压进框里。`,
+          briefHint,
+        });
+      }
     }
   }
 
@@ -989,7 +1100,7 @@ const collectLayoutNodes = (body: string): { containers: LayoutBox[]; nodes: Lay
     const xs = shape.points.map(([px]) => px);
     const ys = shape.points.map(([, py]) => py);
     const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
-    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true, polygon: true });
+    if (box.w >= LAYOUT_NODE_MIN_W && box.h >= LAYOUT_NODE_MIN_H) addBox({ ...box, rounded: true, polygon: true, points: shape.points });
   }
 
   const containers = boxes.filter(outer => boxes.some(inner => inner !== outer
@@ -1163,12 +1274,26 @@ const findBriefCoverageGeometryIssues = (svg: string, brief: string, title?: str
   }));
   const hasCurvedWires = [...body.matchAll(/<path\b[^>]*\bd="([^"]*)"/gi)]
     .some(match => !/[Zz]/.test(match[1]) && tracePathPoints(match[1]) == null);
+  const wires = parseWires(body);
   const coverage: CanvasGeometryIssue[] = findBriefCoverageIssues({
     brief,
     title,
     texts: texts.map(text => text.content),
     nodes: labeledNodes,
-    wires: parseWires(body),
+    wires,
+    hasCurvedWires,
+  });
+  const stateTransitions: CanvasGeometryIssue[] = findStateTransitionCoverageIssues({
+    brief,
+    title,
+    nodes: labeledNodes,
+    texts: parseTextElements(body).map(text => ({
+      content: text.content,
+      x: text.x,
+      y: text.y,
+      bbox: text.bbox,
+    })),
+    wires,
     hasCurvedWires,
   });
   // 泳道归属：泳道区域取「不是节点框」的矩形（泳道背景、表头）。
@@ -1190,7 +1315,7 @@ const findBriefCoverageGeometryIssues = (svg: string, brief: string, title?: str
     nodes: labeledNodes,
     rects: laneRects,
   });
-  return [...lane, ...coverage];
+  return [...stateTransitions, ...lane, ...coverage];
 };
 
 /**
@@ -1450,6 +1575,8 @@ const BRANCH_LABEL_RE = /^(?:是|否|通过|不通过|成功|失败|正确|错�
 const BRANCH_LABEL_MAX_DISTANCE_PX = 36;
 /** 连线端点落在菱形边上 / 外接框附近这么多以内，算连到这个菱形。 */
 const DECISION_ATTACH_PAD_PX = 4;
+/** 端点离菱形顶点不超过此距离时，认为使用了该顶点端口。 */
+const DECISION_VERTEX_ATTACH_PAD_PX = 6;
 
 /**
  * 判定菱形与「是 / 否」标签的语义检查（2026-11-26 诊断包 fef1484c 登录流程图）。
@@ -1462,9 +1589,11 @@ const DECISION_ATTACH_PAD_PX = 4;
  *
  * 只查结构图：至少 2 条带箭头连线、至少 1 个菱形；数据图整图跳过。
  *   1. 每个菱形至少 1 条入边、2 条出边（缺任一判 severe，`decision-branch-missing`）；
- *   2. 每个「是 / 否」类标签必须靠近某个菱形的**出边**（离出边 ≤ 36px），且不在任何菱形内部、
+ *   2. 入边和出边不能复用菱形的同一个顶点，否则出边看起来像从入边中途分叉
+ *      （`decision-port-reused`，severe）；
+ *   3. 每个「是 / 否」类标签必须靠近某个菱形的**出边**（离出边 ≤ 36px），且不在任何菱形内部、
  *      也不是更靠近一条入边（`branch-label-misplaced`，severe）。
- * 两条都只在图里画了菱形时才查：没有菱形的图（如状态机的「成功 / 失败」转移）不受影响。
+ * 三条都只在图里画了菱形时才查：没有菱形的图（如状态机的「成功 / 失败」转移）不受影响。
  */
 const findDecisionBranchIssues = (svg: string): CanvasGeometryIssue[] => {
   if (/<svg\b[^>]*\bdata-chart\s*=/i.test(svg) || /\bdata-x\s*=/.test(svg)) return [];
@@ -1485,6 +1614,36 @@ const findDecisionBranchIssues = (svg: string): CanvasGeometryIssue[] => {
     if (pointInPolygon(px, py, diamond.points)) return true;
     const [bx, by] = closestOnShapeBoundary(px, py, diamond);
     return Math.hypot(bx - px, by - py) <= DECISION_ATTACH_PAD_PX;
+  };
+  const attachedVertexIndex = (
+    [px, py]: [number, number],
+    diamond: Extract<Shape, { kind: 'polygon' }>,
+  ): number | null => {
+    let nearestIndex = -1;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    diamond.points.forEach(([vx, vy], index) => {
+      const distance = Math.hypot(vx - px, vy - py);
+      if (distance < nearestDistance) {
+        nearestIndex = index;
+        nearestDistance = distance;
+      }
+    });
+    return nearestDistance <= DECISION_VERTEX_ATTACH_PAD_PX ? nearestIndex : null;
+  };
+  const describeVertexSide = (
+    diamond: Extract<Shape, { kind: 'polygon' }>,
+    vertexIndex: number,
+  ): '上' | '右' | '下' | '左' => {
+    const [vx, vy] = diamond.points[vertexIndex];
+    const xs = diamond.points.map(([x]) => x);
+    const ys = diamond.points.map(([, y]) => y);
+    const sides = [
+      { side: '上' as const, distance: Math.abs(vy - Math.min(...ys)) },
+      { side: '右' as const, distance: Math.abs(vx - Math.max(...xs)) },
+      { side: '下' as const, distance: Math.abs(vy - Math.max(...ys)) },
+      { side: '左' as const, distance: Math.abs(vx - Math.min(...xs)) },
+    ];
+    return sides.reduce((nearest, current) => current.distance < nearest.distance ? current : nearest).side;
   };
   const texts = parseTextElements(body);
   const diamondName = (diamond: Extract<Shape, { kind: 'polygon' }>): string => texts
@@ -1519,6 +1678,25 @@ const findDecisionBranchIssues = (svg: string): CanvasGeometryIssue[] => {
         severe: true,
         description: `${name}只有 ${outgoing.length} 条出边：判定必须同时画出「是」「否」两条出边，`
           + '各自连到对应的下一步节点（从菱形左右或上下顶点引出），并在每条出边旁标「是 / 否」。',
+      });
+    }
+
+    const incomingVertexIndexes = new Set(incoming
+      .map(points => attachedVertexIndex(points[points.length - 1], diamond))
+      .filter((index): index is number => index != null));
+    const reusedVertexIndex = outgoing
+      .map(points => attachedVertexIndex(points[0], diamond))
+      .find((index): index is number => index != null && incomingVertexIndexes.has(index));
+    if (reusedVertexIndex != null) {
+      const side = describeVertexSide(diamond, reusedVertexIndex);
+      const hint = `${name}的入边和一条出边共用了菱形${side}顶点，出边看起来像从入边中途分叉。`
+        + '请让输入顶点只负责入边，把复用它的出边改从另一个空闲顶点引出；'
+        + '例如下顶点已用于「是」时，把「否」对应节点移到上方并从上顶点接红色虚线，不要绕回输入侧。';
+      issues.push({
+        kind: 'decision-port-reused',
+        severe: true,
+        description: hint,
+        briefHint: hint,
       });
     }
   }
@@ -2451,8 +2629,10 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'connector-self-loop': '箭头起点终点都在同一个节点里（判定节点看不出出边）',
   'node-isolated': '有节点没有任何连线（孤立节点 / 连线漏画）',
   'decision-branch-missing': '判定节点缺入边或缺「是 / 否」出边',
+  'decision-port-reused': '判定节点的入边和出边复用了同一个顶点',
   'branch-label-misplaced': '「是 / 否」标签没有挂在判定的出边上',
   'connector-through-node': '连线从无关节点中间穿过',
+  'connector-hugs-node': '连线紧贴节点边框走（线和框之间没留缝）',
   'node-overlap': '节点互相重叠',
   'node-outside-container': '节点伸出所在分组框',
   'viewbox-too-wide': '画布过宽、整图被缩小',
@@ -2472,6 +2652,10 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'node-empty': '有节点框里没有文字（空框）',
   'node-missing': '说明书里的节点没有画出来',
   'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',
+  'state-action-as-node': '状态机把转移动作画成了状态节点',
+  'state-transition-missing': '状态机转移缺失、方向错误或连到了错误目标',
+  'state-transition-label-missing': '状态转移动作标签缺失或挂在了别的线上',
+  'state-transition-route-shared': '不同状态转移共用了线段或回退总线',
   'node-wrong-lane': '节点画进了说明书没指定的泳道',
 };
 

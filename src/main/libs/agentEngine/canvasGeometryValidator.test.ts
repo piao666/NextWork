@@ -554,7 +554,7 @@ const node = (x: number, y: number, label: string, w = 120, h = 44) =>
   `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#eee" stroke="#999"/>`
   + `<text x="${x + w / 2}" y="${y + h / 2}" text-anchor="middle" dominant-baseline="central">${label}</text>`;
 const arrow = (points: string) => `<polyline points="${points}" fill="none" marker-end="url(#a)"/>`;
-const layoutKinds = ['connector-through-node', 'node-overlap', 'node-outside-container'];
+const layoutKinds = ['connector-through-node', 'connector-hugs-node', 'node-overlap', 'node-outside-container'];
 const layoutIssues = (body: string) => validateSvgGeometry(makeSvg(body, 600, 600))
   .filter(issue => layoutKinds.includes(issue.kind));
 
@@ -578,11 +578,38 @@ describe('validateSvgGeometry 结构图布局', () => {
     )).toHaveLength(0);
   });
 
-  test('贴着节点边擦过（在内缩 4px 以内）不算穿', () => {
-    expect(layoutIssues(
+  // 2026-12-08 诊断包 8425f413（用户口径：线和框可以离得近，但不能贴上，也不能重叠）。
+  // 原先框四边内缩 4px 再判，压进框边 2px 的线被当成「擦过」放行。
+  test('压进节点框内哪怕 2px 也算穿过', () => {
+    const through = layoutIssues(
       node(40, 20, 'A') + node(40, 120, 'B') + node(40, 220, 'C')
       + arrow('42,64 42,220') + arrow('100,164 100,220'),
-    ).filter(issue => issue.kind === 'connector-through-node')).toHaveLength(0);
+    ).filter(issue => issue.kind === 'connector-through-node');
+    expect(through).toHaveLength(1);
+    expect(through[0].description).toContain('x=40 y=120');
+  });
+
+  // A → C 的连线从 B 右侧绕过去，竖段 x 决定离 B 右边（x=160）多远。
+  const aroundB = (x: number) => layoutIssues(
+    node(40, 20, 'A') + node(40, 120, 'B') + node(40, 320, 'C') + node(300, 20, 'D')
+    + arrow(`100,64 100,92 ${x},92 ${x},200 100,200 100,320`)
+    + arrow('160,42 300,42'),
+  );
+
+  test('绕行线贴着节点框边走（间隙 < 4px）报 connector-hugs-node', () => {
+    const issues = aroundB(163);
+    expect(issues.map(issue => issue.kind)).toEqual(['connector-hugs-node']);
+    expect(issues[0].severe).toBe(true);
+    expect(issues[0].description).toContain('x=40 y=120');
+    expect(issues[0].description).toContain('3px');
+  });
+
+  test('离框边 ≥ 4px：可以近，不报', () => {
+    expect(aroundB(164)).toHaveLength(0);
+  });
+
+  test('压进框边：只报穿过，不重复报贴边', () => {
+    expect(aroundB(158).map(issue => issue.kind)).toEqual(['connector-through-node']);
   });
 
   test('两个节点互相重叠（severe）', () => {
@@ -760,7 +787,7 @@ describe('validateSvgGeometry 画布过宽 / 文字过小（2026-11-25 会话 cf
   // 2026-12-07：反馈文案曾建议「把并排节点改成纵向排列」，流程图被打回后主链改成竖排、
   // 图被拉得很长。放不下的建议必须是「换行」，不能是「改成竖排」。
   test('画布过宽的反馈建议换行，不再建议把并排节点改成纵向排列', () => {
-    const wide = issues => issues
+    const wide = (issues: CanvasGeometryIssue[]) => issues
       .filter(issue => issue.kind === 'text-too-small' || issue.kind === 'viewbox-too-wide')
       .map(issue => issue.description);
     const descriptions = [
@@ -1224,10 +1251,37 @@ describe('validateSvgGeometry 判定菱形与「是 / 否」标签（2026-11-26 
     </g>
   `);
   const kinds = (svg: string) => validateSvgGeometry(svg)
-    .filter(issue => issue.kind === 'decision-branch-missing' || issue.kind === 'branch-label-misplaced');
+    .filter(issue => issue.kind === 'decision-branch-missing'
+      || issue.kind === 'decision-port-reused'
+      || issue.kind === 'branch-label-misplaced');
 
   test('规范画法：入边 1 条、出边 2 条、是 / 否各挂在出边旁 → 不报', () => {
     expect(kinds(flow())).toEqual([]);
+  });
+
+  test('入边与「否」出边复用左顶点 → decision-port-reused，并建议改走空闲顶点', () => {
+    const issues = kinds(flow({
+      lines: `
+        <line x1="120" y1="52" x2="160" y2="52"/>
+        <line x1="280" y1="52" x2="340" y2="52"/>
+        <path d="M160,52 L140,52 L140,182 L170,182"/>`,
+      labels: `
+        <text x="310" y="32">是</text>
+        <text x="152" y="122" text-anchor="start">否</text>`,
+    }));
+    const reused = issues.filter(issue => issue.kind === 'decision-port-reused');
+    expect(reused).toHaveLength(1);
+    expect(reused[0]).toMatchObject({ severe: true });
+    expect(reused[0].description).toContain('共用了菱形左顶点');
+    expect(reused[0].briefHint).toContain('把「否」对应节点移到上方并从上顶点接红色虚线');
+  });
+
+  test('左顶点只作输入，「是」走下顶点、「否」走上顶点 → 不报端口复用', () => {
+    const svg = flow({ lines: `
+      <line x1="120" y1="52" x2="160" y2="52"/>
+      <line x1="220" y1="84" x2="220" y2="160"/>
+      <path d="M220,20 L220,8 L390,8 L390,30"/>` });
+    expect(kinds(svg).filter(issue => issue.kind === 'decision-port-reused')).toEqual([]);
   });
 
   test('现场：菱形没有入边（前一步没连过来）→ decision-branch-missing', () => {
@@ -1350,6 +1404,59 @@ describe('登录图连线直穿错误框（2026-11-27 会话 b5b5f7d0）', () =>
     );
     const through = validateSvgGeometry(svg).find(issue => issue.kind === 'connector-through-node');
     expect(through?.briefHint).toBe('「提交」→「归档」的连线从「审核」中间穿过：请让这条线绕开「审核」，或调整节点位置');
+  });
+});
+
+/**
+ * 2026-12-08 诊断包 8425f413「新员工入职报到到上线流程」：「签劳动合同」→「领取电脑与工位」的绕行竖线
+ * x=620 先从终点框（x 517–639）中间穿过、再绕到它底边接入，同时离「限期补交材料」右边（x=619.34）
+ * 只有 0.66px。原判据整条跳过首尾节点、且框内缩 4px 再判，两处都漏报。用户口径：线和框可以离得近，
+ * 但不能贴上，也不能重叠。坐标取自现场 cv_63fe638a…。
+ */
+describe('入职流程图绕行线穿过终点框、贴着分支框（2026-12-08 诊断包 8425f413）', () => {
+  const box = (x: number, y: number, w: number, label: string) =>
+    `<rect x="${x}" y="${y}" width="${w}" height="44" rx="8" style="fill:#dbeafe;stroke:#3b82f6;stroke-width:0.5"/>`
+    + `<text x="${x + w / 2}" y="${y + 22}" text-anchor="middle" dominant-baseline="central">${label}</text>`;
+  const DETOUR = '578,74 578,110 620,110 620,330 578,330 578,298';
+  const onboardingSvg = (detour: string) => makeSvg(
+    box(20, 30, 80, '报到签到') + box(169.67, 30, 80, '资料核验')
+    + '<polygon points="390.34,20 461.34,52 390.34,84 319.34,52" style="fill:#eff6ff;stroke:#3b82f6"/>'
+    + '<text x="390.34" y="52" text-anchor="middle" dominant-baseline="central">资料齐全？</text>'
+    + box(531, 30, 94, '签劳动合同') + box(329.34, 140, 122, '签承诺书先入职') + box(511.34, 140, 108, '限期补交材料')
+    + box(517, 254, 122, '领取电脑与工位') + box(334.33, 254, 108, '开通账号权限') + box(137.66, 254, 122, '入职培训与交接')
+    + '<g style="fill:none;stroke:#3b82f6" marker-end="url(#arrow)">'
+    + '<path d="M100 52 L169.67 52"/><path d="M249.67 52 L319.34 52"/><path d="M461.34 52 L531 52"/>'
+    + `<polyline points="${detour}"/>`
+    + '<path d="M517 276 L442.33 276"/><path d="M334.33 276 L259.66 276"/>'
+    + '<path d="M390.34 84 L390.34 140"/><path d="M451.34 162 L511.34 162"/>'
+    + '</g>'
+    + '<g style="fill:none;stroke:#dc2626" marker-end="url(#arrow)">'
+    + '<polyline points="565.34,184 565.34,208 209.67,208 209.67,74" style="stroke-dasharray: 4 3"/>'
+    + '</g>',
+    680, 360,
+  );
+  const routingIssues = (svg: string) => validateSvgGeometry(svg)
+    .filter(issue => issue.kind === 'connector-through-node' || issue.kind === 'connector-hugs-node');
+
+  test('绕行线穿过自己的终点框「领取电脑与工位」→ connector-through-node', () => {
+    const through = routingIssues(onboardingSvg(DETOUR)).filter(issue => issue.kind === 'connector-through-node');
+    expect(through).toHaveLength(1);
+    expect(through[0].severe).toBe(true);
+    expect(through[0].description).toContain('x=517 y=254');
+    expect(through[0].description).toContain('终点框');
+    expect(through[0].briefHint).toContain('「签劳动合同」→「领取电脑与工位」的连线先从「领取电脑与工位」中间穿过');
+  });
+
+  test('同一条竖线离「限期补交材料」右边 0.66px → connector-hugs-node', () => {
+    const hugs = routingIssues(onboardingSvg(DETOUR)).filter(issue => issue.kind === 'connector-hugs-node');
+    expect(hugs).toHaveLength(1);
+    expect(hugs[0].severe).toBe(true);
+    expect(hugs[0].description).toContain('x=511.34 y=140');
+    expect(hugs[0].briefHint).toContain('紧贴着「限期补交材料」的边框');
+  });
+
+  test('改走终点框外侧（离框 16px）、从侧边接入后不再报', () => {
+    expect(routingIssues(onboardingSvg('578,74 578,110 655,110 655,276 639,276'))).toHaveLength(0);
   });
 });
 

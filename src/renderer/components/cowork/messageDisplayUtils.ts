@@ -10,7 +10,7 @@ import {
   isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
-import { CANVAS_DOCUMENT_ID_RE, findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import {
   CoworkActivityStage,
@@ -1385,9 +1385,12 @@ export const resolveCanvasEmbedPayload = (
     ));
     if (byTitle) return merge(byTitle);
   }
-  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
+  // 本轮找不到对应卡片就不渲染，id 形态再合法也不放行。
   // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
-  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
+  // 2026-12-08（诊断包 4e27a36c）：原先「真实 id 形态」一律当引用历史图放行。数据平台那一轮模型
+  // 零 show_widget，正文照抄上一轮的 `cv_9d21…`，界面显示「数据平台五层能力分层图」，里面却是
+  // 公司层级图 —— 标题对、内容错。`sources` 覆盖本用户轮所有跳（含几何重驱保留的原图），
+  // 映射不上的只能是以前轮次的图或编造的 id，都不该出现在这一轮的回答里。
   return null;
 };
 

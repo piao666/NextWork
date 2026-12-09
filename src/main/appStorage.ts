@@ -6,7 +6,7 @@ import { ArtifactPreviewProtocol } from '../shared/artifactPreview/constants';
 import { SkinProtocol } from '../shared/skin/constants';
 import { APP_PROFILE, DB_FILENAME } from './appConstants';
 import { setLanguage, t } from './i18n';
-import { type BrandStoragePaths,resolveBrandStoragePaths } from './libs/brandStoragePaths';
+import { type BrandStoragePaths, resolveBrandStoragePaths } from './libs/brandStoragePaths';
 
 let selected: BrandStoragePaths | undefined;
 
@@ -32,7 +32,7 @@ export function configureAppStorage(): BrandStoragePaths {
       scheme, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
     })));
     selected = paths;
-    console.log('[AppStorage] Using existing storage paths', paths);
+    console.log('[AppStorage] Using historical channel storage paths', paths);
     return paths;
   } catch (error) {
     setLanguage(Intl.DateTimeFormat().resolvedOptions().locale.startsWith('zh') ? 'zh' : 'en');
