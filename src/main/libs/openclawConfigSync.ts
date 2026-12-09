@@ -3083,9 +3083,11 @@ export class OpenClawConfigSync {
 
   /**
    * Whether the current engine runtime uses the 2026.8.x config schema.
-   * v2026.8.1 rejects 6.1-era keys (agents.defaults.cwd, agents.*.cwd,
-   * cron.skipMissedJobs); older runtimes accept them. Defaults to false so the
-   * 6.1 behaviour is preserved when the version can't be resolved.
+   * v2026.8.1 rejects 6.1-era keys (agents.defaults.cwd, agents.*.cwd);
+   * older runtimes accept them. `cron.skipMissedJobs` is NOT part of that
+   * split any more — it is gated on the runtime bundle instead (see
+   * `engineSupportsSkipMissedJobs`). Defaults to false so the 6.1 behaviour is
+   * preserved when the version can't be resolved.
    */
   private usesOpenClaw831ConfigSchema(): boolean {
     let version: string | null = null;
@@ -3163,6 +3165,74 @@ export class OpenClawConfigSync {
       supported = false;
     }
     this.runRetentionSupportCache.set(cacheKey, supported);
+    return supported;
+  }
+
+  private skipMissedJobsSupportCache = new Map<string, boolean>();
+
+  /**
+   * Whether the resolved engine runtime's config schema recognises
+   * `cron.skipMissedJobs` — the capability gate for writing that key.
+   *
+   * 2026-12-09: the 8.1 branch of `usesOpenClaw831ConfigSchema()` used to drop
+   * this key unconditionally ("8.1 rejects 6.1-era keys"), but the 8.1 patch
+   * `openclaw-cron-skip-missed-jobs.patch` teaches the engine both the zod
+   * schema entry and the fast-forward branch. So on every 2026.8.x runtime the
+   * user's "skip missed jobs" setting (default on) was silently discarded and
+   * the engine kept replaying occurrences missed while the app was closed
+   * (Mac test machine 1.2.5: a 17:30 weekday reminder fired at 14:10 right
+   * after an upgrade).
+   *
+   * Same gate shape as `engineSupportsRunRetentionDays()`: version numbers
+   * cannot attest the key, so byte-search the runtime's own bundle for the
+   * schema literal and fail closed (key omitted → engine default, which is the
+   * pre-existing catch-up behaviour, never an exit-78 dead gateway).
+   *
+   * Pre-2026.8 runtimes skip the probe: the previous code wrote the key to them
+   * unconditionally and their bundles carry the schema entry too, so that path
+   * is left exactly as it was.
+   */
+  private engineSupportsSkipMissedJobs(): boolean {
+    if (!this.usesOpenClaw831ConfigSchema()) {
+      return true;
+    }
+    let root: string | null = null;
+    try {
+      root = this.engineManager.getRuntimeRoot();
+    } catch {
+      return false;
+    }
+    if (!root) {
+      return false;
+    }
+
+    const bundlePath = path.join(root, 'gateway-bundle.mjs');
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(bundlePath).mtimeMs;
+    } catch {
+      return false;
+    }
+    const cacheKey = `${root}\u0000${mtimeMs}`;
+    const cached = this.skipMissedJobsSupportCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let supported = false;
+    try {
+      const bundle = fs.readFileSync(bundlePath);
+      // The zod schema entry is the only place that proves the key is accepted.
+      // The help/label tables carry the same literal in dotted form
+      // ("cron.skipMissedJobs"), so anchor on the bare key followed by a zod
+      // optional() call rather than a plain substring search.
+      supported = /skipMissedJobs:\s*[A-Za-z_$][\w$]*\(\)\.optional\(\)/.test(
+        bundle.toString('latin1'),
+      );
+    } catch {
+      supported = false;
+    }
+    this.skipMissedJobsSupportCache.set(cacheKey, supported);
     return supported;
   }
 
@@ -3921,7 +3991,15 @@ export class OpenClawConfigSync {
         // conversation. The engine admits such turns for scheduling only and
         // never hands them owner/operator authority.
         allowChannelScheduling: true,
-        ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
+        // 2026-12-09: gated on the runtime bundle, not on the 2026.8 schema
+        // split — 2026.8.x runtimes DO accept this key once the
+        // openclaw-cron-skip-missed-jobs patch is applied (see
+        // engineSupportsSkipMissedJobs). Dropping it there left the default-on
+        // "skip missed jobs" setting inert and let the engine replay every
+        // occurrence missed while the app was closed.
+        ...(this.engineSupportsSkipMissedJobs()
+          ? { skipMissedJobs: coworkConfig.skipMissedJobs === true }
+          : {}),
         sessionRetention: '7d',
         // [S4/P-02] 运行历史保留期：默认 90 天（引擎默认 7 天太短——
         // 2026-10-16 事故 P-02/P-22：用户运行历史被 7 天清理静默清掉）
