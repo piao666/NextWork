@@ -9,6 +9,7 @@ import { LEGACY_OPENCLAW_ENGINE_HOME_DIRNAME, OPENCLAW_ENGINE_HOME_DIRNAME } fro
 import { CHROMIUM_PROFILE_ITEMS } from './brandBrowserSession';
 import { type BrandPathMapping, remapBrandPath, remapStoredBrandValue } from './brandMigrationPaths';
 import { type BrandMigrationProgressListener, BrandMigrationProgressReporter, BrandMigrationWorkTracker, copyBrandFileWithProgress } from './brandMigrationProgress';
+import { repairMigratedSkillScanStateKeys } from './brandMigrationSkillScanState';
 
 export const BrandMigrationStatus = {
   Fresh: 'fresh',
@@ -548,7 +549,11 @@ export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: Br
   recoverProfilePublication(target);
   if (entryExists(path.join(target, input.dbFilename))) {
     if (!isSqlite(path.join(target, input.dbFilename))) throw new Error('The existing KoniKoni database is invalid; neither data directory was changed');
-    return repairDefaultProjectMigration(input, target, onProgress) ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
+    const repaired = repairDefaultProjectMigration(input, target, onProgress);
+    // 【2026-12-09】已经迁移过的安装：启动时把技能自进化的扫描进度接到新目录名上。
+    // 第一版迁移漏了这一步，升级后进化工坊的「已审阅」会从原来的数值变成 0。
+    repairMigratedSkillScanState(target);
+    return repaired ? BrandMigrationStatus.Repaired : BrandMigrationStatus.Existing;
   }
   const source = findBrandMigrationSource(input);
   if (!source) return BrandMigrationStatus.Fresh;
@@ -574,5 +579,40 @@ export function migrateBrandUserData(input: BrandMigrationInput, onProgress?: Br
   migrateDirectory(source, target, mappings, true, stage => {
     if (!isSqlite(path.join(stage, input.dbFilename))) throw new Error('Migrated application database is missing');
   }, context);
+  // 【2026-12-09】刚迁移完：同样把技能自进化的扫描进度接到新目录名上（见下方函数说明）。
+  repairMigratedSkillScanState(target);
   return BrandMigrationStatus.Migrated;
+}
+
+/**
+ * 【2026-12-09】把技能自进化的扫描进度，从「按旧目录名算出来的键」接到「按新目录名算出来的键」上。
+ *
+ * 现象（Mac 测试机，1.2.4）：迁移到 `KoniKoniTest` 之后，进化工坊显示「已审阅 0 个会话」，
+ * 迁移前是 22。原因与做法见 brandMigrationSkillScanState.ts。
+ *
+ * 这里只负责找到迁移记录与引擎库，再把活交给它：
+ * - 没有迁移记录（全新安装）⇒ 不处理；
+ * - 引擎库还不存在（引擎还没启动过）⇒ 不处理，下次启动再试；
+ * - 任何出错都只记一条日志，绝不影响应用启动。
+ */
+function repairMigratedSkillScanState(target: string): void {
+  try {
+    const record = readRecord(target);
+    if (!record?.complete || !Array.isArray(record.mappings) || record.mappings.length === 0) return;
+    const engineDbPath = path.join(target, OPENCLAW_ENGINE_HOME_DIRNAME, 'state', 'state', 'openclaw.sqlite');
+    if (!isSqlite(engineDbPath)) return;
+    const database = new Database(engineDbPath);
+    try {
+      const result = repairMigratedSkillScanStateKeys({ database, mappings: record.mappings });
+      if (result && result.stale > 0) {
+        console.log(
+          `[BrandMigration] skill scan state rekeyed: stale=${result.stale} renamed=${result.renamed} merged=${result.merged} staleDiscarded=${result.staleDiscarded}`,
+        );
+      }
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.warn('[BrandMigration] failed to rekey skill scan state (non-fatal):', error);
+  }
 }
