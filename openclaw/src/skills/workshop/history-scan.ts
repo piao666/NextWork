@@ -15,6 +15,7 @@ import {
   selectSkillHistoryScanCandidates,
   type SkillHistoryScanCandidate,
 } from "./history-scan-candidates.js";
+import { readConfirmedSkillsBySessionKey } from "./curator.js";
 import {
   reconcileSkillHistoryScanProgress,
   resolveSkillHistoryScanHasMore,
@@ -362,6 +363,26 @@ async function runSkillHistoryScanCore(
         })),
     },
   });
+  // 【2026-12-09 算法口径】提案归属以模型**真正使用**的技能为准：把每段对话通过了
+  // 使用判定（applied_status = 'confirmed'）的技能直接交给审阅官，它不再按对话内容猜。
+  // 查询失败不阻塞扫描 —— 那时退回「不给这项」，提示词维持改动前的写法。
+  const confirmedSkillsBySessionKey = (() => {
+    try {
+      return readConfirmedSkillsBySessionKey({
+        sessionKeys: batch.sessions.map((session) => session.sessionKey),
+        ...(params.env ? { env: params.env } : {}),
+      });
+    } catch (error) {
+      log.warn(`history scan: failed to read confirmed skills per session: ${String(error)}`);
+      return null;
+    }
+  })();
+  const reviewSessions = confirmedSkillsBySessionKey
+    ? batch.sessions.map((session) => ({
+        ...session,
+        confirmedSkillKeys: confirmedSkillsBySessionKey.get(session.sessionKey) ?? [],
+      }))
+    : batch.sessions;
   let reviewError: unknown;
   try {
     await runSkillHistoryScanReview({
@@ -399,7 +420,7 @@ async function runSkillHistoryScanCore(
         });
       },
       runId,
-      sessions: batch.sessions,
+      sessions: reviewSessions,
       workspaceDir: params.workspaceDir,
     });
   } catch (error) {
