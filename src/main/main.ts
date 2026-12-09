@@ -21952,21 +21952,16 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       }
     }
 
-    // 首次启动时默认开启开机自启动，并以系统登录项的实际状态回写本地标记。
+    // 首次启动不写开机自启动，默认关闭：静默添加开机启动项属于安全软件（360 等）
+    // 判定的风险行为，只能由用户在设置里主动开启。本地标记按系统登录项的实际状态
+    // 回写（改名迁移后登录项可能仍然存在），不在这里改动系统登录项。
     if (!getStore().get('auto_launch_initialized')) {
       getStore().set('auto_launch_initialized', true);
       try {
-        setAutoLaunchEnabled(true);
-        const status = getAutoLaunchStatus();
-        getStore().set('auto_launch_enabled', status.enabled);
-        if (!status.enabled) {
-          console.warn(
-            `[AutoLaunch] default enable did not take effect; ${formatAutoLaunchStatusForLog(status)}`,
-          );
-        }
+        getStore().set('auto_launch_enabled', getAutoLaunchStatus().enabled);
       } catch (error) {
         getStore().set('auto_launch_enabled', false);
-        console.error('[AutoLaunch] default enable failed:', error);
+        console.error('[AutoLaunch] failed to read auto-launch state on first launch:', error);
       }
     }
     // Restore prevent-sleep setting
