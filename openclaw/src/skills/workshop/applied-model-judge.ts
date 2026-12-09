@@ -91,6 +91,36 @@ export function extractToolCalls(messages: readonly unknown[]): AppliedJudgeTool
   return calls;
 }
 
+/** 回复文本在判定 prompt 里的长度上限：判定只需要看「有没有体现技能要求」，不需要全文。 */
+export const APPLIED_JUDGE_MAX_REPLY_CHARS = 6_000;
+
+/**
+ * 【2026-12-09 算法口径】取出模型的回复文本（assistant 消息里的 text 块），按出现顺序拼接。
+ *
+ * 只在「读取技能之后没有任何工具调用」时才会被放进判定 prompt（见
+ * `buildAppliedJudgePrompt`）。有工具调用的轮次维持原口径，不看回复。
+ *
+ * thinking 块不取：那是模型的内部推理，不是给用户的内容。
+ */
+export function extractReplyText(messages: readonly unknown[]): string {
+  const parts: string[] = [];
+  for (const message of messages) {
+    if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isRecord(block) || block.type !== "text") {
+        continue;
+      }
+      const text = typeof block.text === "string" ? block.text.trim() : "";
+      if (text) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.join("\n\n");
+}
+
 /**
  * 技能文件路径的两种等价形态：`path.resolve` 后的原样，以及解链接后的真实路径。
  *
@@ -259,6 +289,22 @@ function renderSteps(steps: readonly AppliedJudgeToolStep[]): string {
 }
 
 /**
+ * 【2026-12-09 算法口径】读取技能之后没有任何工具调用时，改用模型的回复文本作为判定依据。
+ *
+ * 背景：有的技能（写诗、写文案、总结、翻译等）读完 SKILL.md 后是直接在回复里作答的，
+ * 全程不调用工具。原判定只看「read 之后的工具调用」，对这类技能恒为
+ * `[no tool calls after the skill read]`，只能判 read-only —— 测试机上诗词技能
+ * 当天 8 次使用全部被判为未应用，确认会话数始终是 0，进不了审阅池。
+ *
+ * 只在「该技能读取后没有工具调用」时才加回复文本。有工具调用的技能维持原口径，
+ * 不让它因为回复内容而被误判成 applied。
+ */
+const REPLY_ONLY_VERDICT_RULE =
+  "- 若某技能的工具调用序列是 [no tool calls after the skill read]，则以「模型回复」代替工具调用来判断：" +
+  "回复内容体现了该技能要求的格式、结构、术语或表达方式（如三版对比、格律说明、指定字段）即 applied；" +
+  "回复与该技能要求无关，或技能只是被读到而未按其要求作答，则 read-only。";
+
+/**
  * 构造单次判定 prompt（算法 A2：一次请求判全部技能）。
  *
  * 输出契约（模型必须逐行回答）：
@@ -267,9 +313,13 @@ function renderSteps(steps: readonly AppliedJudgeToolStep[]): string {
  * <skillKey>: read-only
  * ```
  * 解析在 `parseAppliedVerdicts`，两处必须同步改。
+ *
+ * `replyText`（可选）：模型的回复文本。只在有技能「读取后没有工具调用」时才会被放进
+ * prompt（见 `REPLY_ONLY_VERDICT_RULE`）；没有这种技能时传了也不会用。
  */
 export function buildAppliedJudgePrompt(params: {
   skills: readonly (AppliedJudgeSkill & { toolSteps: readonly AppliedJudgeToolStep[] })[];
+  replyText?: string;
 }): string {
   const sections: string[] = ["本 run 中 read 了以下技能。请判断每个技能是否被**真正应用**。", ""];
   for (const [index, skill] of params.skills.entries()) {
@@ -286,6 +336,17 @@ export function buildAppliedJudgePrompt(params: {
       "",
     );
   }
+  // 回复文本只对「读取后没有工具调用」的技能有意义；没有这种技能时不放进 prompt，
+  // 避免有工具调用的技能被回复内容带偏。
+  const hasReplyOnlySkill = params.skills.some((skill) => skill.toolSteps.length === 0);
+  const replyText = params.replyText?.trim() ?? "";
+  if (hasReplyOnlySkill && replyText) {
+    sections.push(
+      "===== 模型回复（本轮 assistant 输出的正文，不含思考过程）=====",
+      truncateUtf16Safe(replyText, APPLIED_JUDGE_MAX_REPLY_CHARS),
+      "",
+    );
+  }
   sections.push(
     "===== 判定要求 =====",
     "",
@@ -294,6 +355,7 @@ export function buildAppliedJudgePrompt(params: {
     "  -- concrete 型技能：命令名、文件路径出现在工具调用中；",
     "  -- prose/guidance 型技能：工具调用的输出内容体现了技能要求的格式、术语、表达方式（如「中文表头」「两位小数」「三段总结」「原值-新值-来源」等）。",
     "- read-only：后续工具调用走了完全不同的路径，与所有已读技能均无实质匹配。",
+    ...(hasReplyOnlySkill && replyText ? [REPLY_ONLY_VERDICT_RULE] : []),
     "",
     "只输出判定结论，每行一个技能，格式严格如下（技能 key 原样照抄）：",
     ...params.skills.map((skill) => `${skill.skillKey}: { applied | read-only }`),

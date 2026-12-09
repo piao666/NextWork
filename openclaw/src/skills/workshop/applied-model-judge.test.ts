@@ -3,10 +3,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  APPLIED_JUDGE_MAX_REPLY_CHARS,
   APPLIED_JUDGE_MAX_SKILL_CHARS,
   APPLIED_JUDGE_OUTPUT_TOOL_CHARS,
   appliedVerdictToStatus,
   buildAppliedJudgePrompt,
+  extractReplyText,
   extractToolCalls,
   parseAppliedVerdicts,
   renderToolSteps,
@@ -249,6 +251,113 @@ describe("buildAppliedJudgePrompt", () => {
     });
     expect(prompt).toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS));
     expect(prompt).not.toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS + 1));
+  });
+
+  /**
+   * 【2026-12-09 算法口径】读取技能后没有工具调用的技能，用模型回复作为判定依据。
+   * 现场：诗词技能读完 SKILL.md 直接作答，判定输入恒为
+   * `[no tool calls after the skill read]`，8 次使用全部被判 read-only。
+   */
+  describe("回复文本作为判定依据（读取后无工具调用）", () => {
+    const REPLY = "| 版本 | 体裁 | 押韵 |\n| A 主推 | 七绝 | 平水韵「七阳」 |";
+    const withTools: AppliedJudgeSkill & { toolSteps: AppliedJudgeToolStep[] } = {
+      ...skill("beta"),
+      toolSteps: [{ ordinal: 3, toolName: "web_search", argumentsSummary: "{}" }],
+    };
+
+    it("读取后无工具调用：回复文本与对应判定说明都进 prompt", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: REPLY,
+      });
+      expect(prompt).toContain("===== 模型回复");
+      expect(prompt).toContain(REPLY);
+      expect(prompt).toContain("[no tool calls after the skill read]");
+      expect(prompt).toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("【反例】所有技能都有工具调用：不放入回复文本，也不加判定说明", () => {
+      const prompt = buildAppliedJudgePrompt({ skills: [withTools], replyText: REPLY });
+      expect(prompt).not.toContain("===== 模型回复");
+      expect(prompt).not.toContain(REPLY);
+      expect(prompt).not.toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("没有传回复文本时：prompt 与改动前一致（不出现回复块与判定说明）", () => {
+      const prompt = buildAppliedJudgePrompt({ skills: [skill("poetry-autogen")] });
+      expect(prompt).not.toContain("===== 模型回复");
+      expect(prompt).not.toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("传入空白回复：等同于没有回复", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: "   \n  ",
+      });
+      expect(prompt).not.toContain("===== 模型回复");
+    });
+
+    it("超长回复按上限截断", () => {
+      const long = "诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS + 500);
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: long,
+      });
+      expect(prompt).toContain("诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS));
+      expect(prompt).not.toContain("诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS + 1));
+    });
+
+    it("多个技能里只要有一个读取后无工具调用，回复文本就会进 prompt", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [withTools, skill("poetry-autogen")],
+        replyText: REPLY,
+      });
+      expect(prompt).toContain("===== 模型回复");
+    });
+  });
+});
+
+describe("extractReplyText", () => {
+  it("按顺序拼接 assistant 的 text 块，跳过工具调用与思考过程", () => {
+    const text = extractReplyText([
+      { role: "user", content: [{ type: "text", text: "写一首诗" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "先想韵脚" },
+          { type: "toolCall", name: "read", arguments: { path: "/x/SKILL.md" } },
+        ],
+      },
+      { role: "toolResult", content: [{ type: "text", text: "技能正文" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "  第一段回复  " },
+          { type: "thinking", thinking: "内部推理不取" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "第二段回复" }],
+      },
+    ]);
+    expect(text).toBe("第一段回复\n\n第二段回复");
+  });
+
+  it("字符串形式的 assistant 内容不取（只认 text 块）；没有正文时返回空串", () => {
+    expect(extractReplyText([{ role: "assistant", content: "纯字符串" }])).toBe("");
+    expect(extractReplyText([])).toBe("");
+    expect(
+      extractReplyText([{ role: "assistant", content: [{ type: "text", text: "   " }] }]),
+    ).toBe("");
+  });
+
+  it("text 块不是字符串时跳过", () => {
+    expect(
+      extractReplyText([
+        { role: "assistant", content: [{ type: "text", text: { bad: true } }] },
+      ]),
+    ).toBe("");
   });
 });
 
