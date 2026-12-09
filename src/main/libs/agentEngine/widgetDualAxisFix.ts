@@ -1,5 +1,5 @@
 import { findAxisScaleIssues } from './widgetAxisScale';
-import { parseDisplayNumber } from './widgetBarScaleFix';
+import { AXIS_TICK_TEXT_RE, parseDisplayNumber } from './widgetBarScaleFix';
 import { type AxisBarBox, isBarTopLabel } from './widgetPlotBounds';
 
 /**
@@ -66,7 +66,6 @@ const LABEL_MAX_DISTANCE_PX = 40;
 const MIN_GRID_LINES = 3;
 const DEFAULT_FONT_SIZE = 12;
 const DEFAULT_BASELINE_SHIFT_EM = 0.35;
-const TICK_TEXT_RE = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
 
 const attr = (tag: string, name: string): string | null =>
   new RegExp(`(?:^|\\s)${name}\\s*=\\s*"([^"]*)"`, 'i').exec(tag)?.[1] ?? null;
@@ -215,7 +214,7 @@ const findAxisColumn = (
 ): AxisColumn | null => {
   const columns = new Map<number, TextEl[]>();
   for (const text of texts) {
-    if (!TICK_TEXT_RE.test(text.content)) continue;
+    if (!AXIS_TICK_TEXT_RE.test(text.content)) continue;
     if (side === 'left' ? text.x >= plotLeft : text.x <= plotRight) continue;
     // 柱顶数值标签可能恰好写在刻度列上（2026-12-02 诊断包 d922c759：首根柱的「6」在 x=52）：
     // 混进列里会被当成「不在网格线上的多余刻度」删掉，柱顶数字就丢了。
@@ -246,7 +245,7 @@ type Padding = 'bar' | 'line' | 'none';
 
 /** 已有刻度是等差数列（按网格序号）且补齐后装得下数据：沿用；否则返回 null。 */
 const extendExisting = (column: AxisColumn, n: number, min: number, max: number, padding: Padding): Scale | null => {
-  const entries = [...column.onGrid.entries()].map(([i, text]) => ({ i, v: Number.parseFloat(text.content.replace(/[,%]/g, '')) }));
+  const entries = [...column.onGrid.entries()].map(([i, text]) => ({ i, v: parseDisplayNumber(text.content)! }));
   if (entries.length < 2) return null;
   entries.sort((a, b) => a.i - b.i);
   const step = (entries[1].v - entries[0].v) / (entries[1].i - entries[0].i);

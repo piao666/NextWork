@@ -9,6 +9,7 @@ import {
 import {
   buildTurnCapabilityPrompt,
   buildWidgetRenderSystemPrompt,
+  buildWidgetRenderSystemPromptFromGuidelines,
   resolveTurnCapabilities,
   resolveTurnSkillIds,
   resolveWidgetThinkingPolicy,
@@ -975,3 +976,20 @@ describe('resolveWidgetThinkingPolicy', () => {
   });
 });
 
+
+
+describe('Gantt brief and renderer contract', () => {
+  test('brief carries task labels, dates, assumptions and all critical gates', () => {
+    const prompt = buildTurnCapabilityPrompt({ prompt: '画六周甘特图', widgetRenderDelegated: true });
+    expect(prompt).toContain('逐行写明阶段、起止时间、可见任务标签');
+    expect(prompt).toContain('用户没给具体排期时注明建议方案');
+    expect(prompt).toContain('不为填满图面增加交叠');
+    expect(prompt).toContain('甘特图的明确关键卡点除外');
+  });
+
+  test('renderer role preserves Gantt labels and multiple critical gates', () => {
+    const prompt = buildWidgetRenderSystemPromptFromGuidelines('GANTT RULES', '模块: diagram');
+    expect(prompt).toContain('甘特图例外：保留全部明确的关键卡点、任务标签及里程碑');
+    expect(prompt).toContain('不得移入 title 或省略');
+  });
+});

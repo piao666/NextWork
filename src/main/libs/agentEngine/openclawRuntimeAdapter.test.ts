@@ -54,11 +54,11 @@ import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
 import { setLanguage, t } from '../../i18n';
+import { writeSkillCatalog } from '../../skills/skillCatalog';
 import {
   clearServerModelMetadata,
   updateServerModelMetadata,
 } from '../claudeSettings';
-import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import { OpenClawConfigDeliveryMode } from '../openclawConfigDelivery';
 import {
@@ -81,8 +81,8 @@ import {
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
   extractCronRunIdFromSessionKey,
-  isGeneratedSkillCatalogRead,
   isGatewayCommentaryFallbackMessage,
+  isGeneratedSkillCatalogRead,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
   isOpenClawToolLoopRecoveryTerminatedText,
@@ -20703,7 +20703,7 @@ test('write evidence only counts write-capable tools, not read-only ones', () =>
   // 1029 反向保底：只读过的文件不构成写盘证据 —— 真谎报（文本宣称已保存）
   // 仍要被闸门接住。
   expect(internal.hasSessionWriteEvidenceForClaimedFile('session-1',
-    '文件已保存至 C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md。'))
+    String.raw`文件已保存至 C:\Users\23265\Desktop\NextWork\数据跨境流动规定_三类企业影响分析.md。`))
     .toBe(false);
 });
 
@@ -21548,5 +21548,79 @@ describe('扫描完成事件的转发（notifySkillHistoryScanFinished）', () =
       job: { id: 'job-other', declarationKey: 'heartbeat:main', agentId: 'main', payload: { kind: 'heartbeat' } },
     })).toEqual([]);
     expect(collectScanFinished(scanPayload({ action: 'started' }))).toEqual([]);
+  });
+});
+
+describe('geometry recovery retains successful cards across tool failures (4a9f2bee)', () => {
+  test.each([
+    { consecutiveToolErrors: { count: 12, lastFailureText: "title: must have required property 'title'" } },
+    { identicalToolCallLoop: { toolName: 'show_widget', repeats: 10 } },
+  ])('stops the redraw after a tool loop and carries good cards into subsequent retries: %j', (input) => {
+    const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+    const internals = adapter as unknown as {
+      reDriveFailedTurnOnSameModel: (...args: unknown[]) => boolean;
+      performTurnRecoveryReDrive: ReturnType<typeof vi.fn>;
+      emitActivity: ReturnType<typeof vi.fn>;
+    };
+    internals.performTurnRecoveryReDrive = vi.fn();
+    internals.emitActivity = vi.fn();
+    const turn = {
+      geometryRedrawPending: {
+        scope: { redrawCards: ['traffic (cv_bad)'], preservedCards: ['totals (cv_good)'] },
+        feedback: 'Original geometry feedback requiring a redraw',
+      },
+    };
+    const resend = { prompt: 'Research travel and show charts', options: {}, triedModels: [] };
+    const plan = { attempt: 2, maxAttempts: 3, delayMs: 0 };
+    expect(internals.reDriveFailedTurnOnSameModel('session-1', turn, resend, plan, input)).toBe(true);
+    const options = internals.performTurnRecoveryReDrive.mock.calls[0][3];
+    expect(options.recoveryDirective).toContain('totals (cv_good)');
+    expect(options.recoveryDirective).toContain('traffic (cv_bad)');
+    expect(options.recoveryDirective).toContain('本次停止重画');
+    expect(options.recoveryDirective).not.toContain('卡片已作废');
+    // The final partial answer must not trigger the missing-redraw guard again.
+    expect(turn.geometryRedrawPending.scope.redrawCards).toEqual([]);
+    expect(turn.geometryRedrawPending.scope.preservedCards).toEqual(['totals (cv_good)']);
+    expect(turn.geometryRedrawPending.feedback).toBe('');
+
+    internals.reDriveFailedTurnOnSameModel('session-1', turn, resend, plan, { errorMessage: 'HTTP 503' });
+    const laterOptions = internals.performTurnRecoveryReDrive.mock.calls[1][3];
+    expect(laterOptions.recoveryDirective).toContain('totals (cv_good)');
+    expect(laterOptions.recoveryDirective).not.toContain('卡片已作废');
+    expect(laterOptions.recoveryDirective).not.toContain('需要重新调用 `show_widget` 重画');
+  });
+
+  test('ordinary retry retains pending geometry feedback, while explicit new scope takes precedence', () => {
+    const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
+    const internals = adapter as unknown as {
+      reDriveFailedTurnOnSameModel: (...args: unknown[]) => boolean;
+      performTurnRecoveryReDrive: ReturnType<typeof vi.fn>;
+      emitActivity: ReturnType<typeof vi.fn>;
+    };
+    internals.performTurnRecoveryReDrive = vi.fn();
+    internals.emitActivity = vi.fn();
+    const turn = {
+      geometryRedrawPending: {
+        scope: { redrawCards: ['traffic (cv_bad)'], preservedCards: ['totals (cv_good)'] },
+        feedback: 'Original geometry feedback',
+      },
+    };
+    const resend = { prompt: 'Show charts', options: {}, triedModels: [] };
+    const plan = { attempt: 1, maxAttempts: 3, delayMs: 0 };
+    internals.reDriveFailedTurnOnSameModel('session-1', turn, resend, plan, { errorMessage: 'HTTP 503' });
+    const options = internals.performTurnRecoveryReDrive.mock.calls[0][3];
+    expect(options.recoveryDirective).toContain('totals (cv_good)');
+    expect(options.recoveryDirective).toContain('Original geometry feedback');
+    expect(turn.geometryRedrawPending.scope.redrawCards).toEqual(['traffic (cv_bad)']);
+
+    internals.reDriveFailedTurnOnSameModel('session-1', turn, resend, plan, {
+      geometryScope: { redrawCards: ['new (cv_new)'], preservedCards: [] },
+      geometryFeedback: 'Updated geometry feedback',
+    });
+    const nextOptions = internals.performTurnRecoveryReDrive.mock.calls[1][3];
+    expect(nextOptions.recoveryDirective).toContain('new (cv_new)');
+    expect(nextOptions.recoveryDirective).toContain('Updated geometry feedback');
+    expect(nextOptions.recoveryDirective).not.toContain('Original geometry feedback');
+    expect(nextOptions.recoveryDirective).not.toContain('cv_good');
   });
 });

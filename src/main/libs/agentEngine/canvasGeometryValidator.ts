@@ -5,10 +5,11 @@ import { type BarAxisOverlapIssue, findBarAxisOverlapIssues } from './widgetBarA
 import { type BriefCoverageIssue, type BriefCoverageNode, findBriefCoverageIssues } from './widgetBriefCoverage';
 import { matchDataPointLabels, pointToBoxDistance } from './widgetDataLabelMatch';
 import { type DataMarkBoundsIssue, findDataMarkBoundsIssues } from './widgetDataMarkBounds';
+import { findGanttLayoutIssues, GanttIssueKind, type GanttLayoutIssue } from './widgetGanttLayout';
 import { findLaneAssignmentIssues, type LaneAssignmentIssue } from './widgetLaneAssignment';
 import { findPieBoundsIssues, type PieBoundsIssue } from './widgetPieBounds';
 import { findPieGeometryIssues, type PieGeometryIssue } from './widgetPieGeometry';
-import { findStateTransitionCoverageIssues, type StateTransitionCoverageIssue } from './widgetStateTransitionCoverage';
+import { findStateTransitionCoverageIssues, type StateTransitionCoverageIssue, StateTransitionIssueKind } from './widgetStateTransitionCoverage';
 import { findTextCoverupIssues, type TextCoverupIssue } from './widgetTextCoverup';
 
 /**
@@ -112,6 +113,7 @@ export interface CanvasGeometryIssue {
     | DataMarkBoundsIssue['kind']
     | BriefCoverageIssue['kind']
     | StateTransitionCoverageIssue['kind']
+    | GanttLayoutIssue['kind']
     | LaneAssignmentIssue['kind']
     | TextCoverupIssue['kind']
     | BarAxisOverlapIssue['kind'];
@@ -150,10 +152,11 @@ export const FLOW_SEMANTIC_ISSUE_KINDS: ReadonlySet<CanvasGeometryIssue['kind']>
   'node-empty',
   'node-missing',
   'brief-edge-missing',
-  'state-action-as-node',
-  'state-transition-missing',
-  'state-transition-label-missing',
-  'state-transition-route-shared',
+  StateTransitionIssueKind.ActionAsNode,
+  StateTransitionIssueKind.Missing,
+  StateTransitionIssueKind.LabelMissing,
+  StateTransitionIssueKind.RouteShared,
+  StateTransitionIssueKind.EntryInvalid,
   'node-wrong-lane',
 ]);
 
@@ -2547,6 +2550,16 @@ export const validateSvgAgainstBrief = (svg: string, context?: CanvasBriefContex
   let briefIssues: CanvasGeometryIssue[] = [];
   try {
     briefIssues = findBriefCoverageGeometryIssues(svg, brief, context?.title ?? undefined);
+    const body = stripDefinitions(svg);
+    // Coordinate-only checks cannot safely interpret remaining transforms or hidden content.
+    if (!/\btransform\s*=|display\s*:\s*none|visibility\s*[:=]\s*["']?hidden/i.test(body)) {
+      briefIssues.push(...findGanttLayoutIssues({
+        brief,
+        title: context?.title ?? undefined,
+        texts: parseTextElements(body),
+        rects: parseRectElements(body),
+      }));
+    }
   } catch {
     // 核对是尽力而为：解析出错不影响原有几何校验。
   }
@@ -2645,6 +2658,10 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'axis-tick-misplaced': 'y 轴有刻度位置与数值不成比例',
   'axis-ticks-uneven': 'y 轴刻度间距不等',
   'data-outside-plot': '数据点 / 柱子跑出绘图区',
+  'signed-bar-axis-uncheckable': '正负柱状图的坐标轴无法核对',
+  'signed-bar-category-mismatch': '正负柱状图的柱子与类别错位',
+  'signed-bar-zero-mismatch': '正负柱状图没有从零线起画',
+  'signed-bar-label-detached': '正负柱状图数值标签缺失或错位',
   'data-bar-over-axis-label': '柱子盖住了 y 轴刻度',
   'data-mark-outside-plot': '数据点 / 折线跑出绘图区、末端被裁掉（y 轴刻度没画够）',
   'data-annotation-missing': '数据点 / 柱没写 data-x / data-y 标注',
@@ -2652,10 +2669,13 @@ const BRIEF_ISSUE_PHRASES: Record<CanvasGeometryIssue['kind'], string> = {
   'node-empty': '有节点框里没有文字（空框）',
   'node-missing': '说明书里的节点没有画出来',
   'brief-edge-missing': '说明书要求的连线没画或连到了别的节点',
-  'state-action-as-node': '状态机把转移动作画成了状态节点',
-  'state-transition-missing': '状态机转移缺失、方向错误或连到了错误目标',
-  'state-transition-label-missing': '状态转移动作标签缺失或挂在了别的线上',
-  'state-transition-route-shared': '不同状态转移共用了线段或回退总线',
+  [StateTransitionIssueKind.ActionAsNode]: '状态机把转移动作画成了状态节点',
+  [StateTransitionIssueKind.Missing]: '状态机转移缺失、方向错误或连到了错误目标',
+  [StateTransitionIssueKind.LabelMissing]: '状态转移动作标签缺失或挂在了别的线上',
+  [StateTransitionIssueKind.EntryInvalid]: '状态转移箭头沿目标框边滑行或朝外',
+  [StateTransitionIssueKind.RouteShared]: '不同状态转移共用了线段或回退总线',
+  [GanttIssueKind.LabelMissing]: '甘特图的任务条缺少可见标签',
+  [GanttIssueKind.OutsideTimeline]: '甘特图的任务条超出时间轴',
   'node-wrong-lane': '节点画进了说明书没指定的泳道',
 };
 

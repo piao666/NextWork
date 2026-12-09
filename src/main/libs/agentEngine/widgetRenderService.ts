@@ -53,6 +53,7 @@ import {
   WidgetDissatisfactionTracker,
   WidgetTurnQuota,
 } from './widgetRenderRouting';
+import { fixWidgetSignedBarLayout } from './widgetSignedBarLayout';
 import { normalizeWidgetText } from './widgetTextNormalize';
 
 export type WidgetRenderRequest = {
@@ -585,6 +586,8 @@ export class WidgetRenderService {
           const lineAnnotate = fixWidgetLineAnnotations(code, parsed.brief);
           code = lineAnnotate.code;
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
+          const signedBars = fixWidgetSignedBarLayout(code);
+          code = signedBars.code;
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
           // barScaleFix 判据外的单序列柱状图（刻度没画够、柱高彼此不成比例）：网格线不动，重写刻度、
@@ -672,7 +675,7 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, plot bounds fixed ${plotBounds.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, plot bounds fixed ${plotBounds.fixed}, line annotated ${lineAnnotate.fixed}, signed bars fixed ${signedBars.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
@@ -822,6 +825,7 @@ export class WidgetRenderService {
       scaled = fixWidgetLineAnnotations(scaled, options.brief).code;
       // 与首版同一顺序：先按绘图区把伸出左右边界的柱排回来、补 data-plot，再校正柱高 / 刻度。
       scaled = fixWidgetPlotBounds(scaled).code;
+      scaled = fixWidgetSignedBarLayout(scaled).code;
       scaled = fixWidgetBarScale(scaled).code;
       scaled = fixWidgetSingleAxisBarScale(scaled).code;
       scaled = fixWidgetGroupedBarLayout(scaled).code;

@@ -161,6 +161,18 @@ describe('resources/widget-guidelines 实际资源', () => {
     expect(chart).toContain('Chart.js');
     expect(chart).toContain('不要引入');
     expect(chart).toContain('--viz-blue-500');
+    expect(chart).toContain('其余用 `--viz-blue-300`');
+    expect(chart).toContain('颜色深度不能超过最大值柱');
     expect(chart).toContain('data-chart');
   });
+  test('甘特图规范随 diagram 装载，且覆盖通用节点的间距和单强调规则', () => {
+    const result = buildWidgetGuidelines({ dir: realDir, module: 'diagram' });
+    expect(result.text).toContain('7.1 甘特图 / 横向排期表');
+    expect(result.text).toContain('行高 44–52、条高 28–32');
+    expect(result.text).toContain('每条任务条必须有可见文字');
+    expect(result.text).toContain('不得为了塞字加宽任务条');
+    expect(result.text).toContain('甘特图例外：说明书明确列出的关键卡点全部保留');
+    expect(result.text).toContain('不得为了填满图面延长工期');
+  });
+
 });

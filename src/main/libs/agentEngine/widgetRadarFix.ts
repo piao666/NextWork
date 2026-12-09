@@ -1,4 +1,5 @@
-import { canvasAlphaColor,CanvasRadarPalette } from '../../../shared/canvas/constants';
+import { canvasAlphaColor, CanvasRadarPalette } from '../../../shared/canvas/constants';
+import { fixWidgetRadarGrid } from './widgetRadarGridFix';
 
 /**
  * 出图后程序修正雷达图（2026-11-30 新增）。
@@ -18,9 +19,9 @@ import { canvasAlphaColor,CanvasRadarPalette } from '../../../shared/canvas/cons
  *     核对每个系列的顶点，偏离的按「半径 = 分值 × k」重写，漏画的系列补上多边形与数据点；
  *     k 取说明书写的满分（「0 到 10」「满分 10」「10 分制」），没写时用各多边形拟合。
  *     图上有按系列着色的数值标签时不改数据（标签会和新点位对不上）。
- *   - 画序：面积大的先画、小的后画，强调系列最后画。
+ *   - 画序：面积大的先画、小的后画，强调填充系列最后画，无填充基准线在所有填充之上。
  *
- * 认雷达图：根 `data-chart="radar"`；或至少一个不填色的正多边形网格 + 至少两个填色多边形，
+ * 认雷达图：根 `data-chart="radar"`；或至少一个不填色的正多边形网格 + 至少两个系列多边形（含无填充基准线），
  * 顶点都落在网格的辐条上（同中心）。有 transform 时只改填充（坐标系不一致，不重排、不改数据）。
  */
 export type RadarFixResult = {
@@ -374,12 +375,19 @@ const fixSvg = (svg: string, brief: string, options: RadarFixOptions): { svg: st
   const root = /<svg\b[^>]*>/i.exec(svg)?.[0];
   if (!root) return unchanged;
   const kind = (attr(root, 'data-chart') ?? '').trim().toLowerCase();
-  if (kind && kind !== 'radar') return unchanged;
+  // 出图模型偶尔把雷达图标成 line：宿主的悬浮会按折线图画直角准线（用户看到图上多出虚线）。
+  // line 仍走下面的几何判定，认不出就原样返回；其他图型（pie / bar）直接跳过。
+  if (kind && kind !== 'radar' && kind !== 'line') return unchanged;
   const polygons: Poly[] = findTags(svg, 'polygon')
     .map(tag => ({ ...tag, points: parsePoints(attr(tag.tag, 'points')) }))
     .filter((poly): poly is Poly => poly.points != null);
-  const series = polygons.filter(poly => !isNonePaint(ownProp(poly.tag, 'fill')) && !isNonePaint(ownProp(poly.tag, 'stroke')));
-  const grids = polygons.filter(poly => isNonePaint(ownProp(poly.tag, 'fill')));
+  // A stroke-only benchmark is a series, not a grid. Keep regular unfilled
+  // polygons as grids; an irregular outline must still pass the spoke check.
+  const grids = polygons.filter(poly => isNonePaint(ownProp(poly.tag, 'fill'))
+    && radarGeometry([poly], []) != null);
+  const series = polygons.filter(poly => !isNonePaint(ownProp(poly.tag, 'stroke'))
+    && (!isNonePaint(ownProp(poly.tag, 'fill'))
+      || (ownProp(poly.tag, 'fill') != null && !grids.includes(poly))));
   const hasTransform = /\btransform\s*=/i.test(svg);
   const geometry = radarGeometry(grids, series);
   if (kind !== 'radar' && series.length < 2) return unchanged;
@@ -403,7 +411,7 @@ const fixSvg = (svg: string, brief: string, options: RadarFixOptions): { svg: st
   const fillOf = (color: string, isEmphasis: boolean): string =>
     canvasAlphaColor(color, isEmphasis ? CanvasRadarPalette.EmphasisFillMixPct : CanvasRadarPalette.FillMixPct);
 
-  type Entry = { tag: string; area: number; emphasis: boolean; changed: boolean };
+  type Entry = { tag: string; area: number; emphasis: boolean; outline: boolean; changed: boolean };
   const entries: Entry[] = series.map((poly, index) => {
     let tag = poly.tag;
     let points = poly.points;
@@ -412,7 +420,8 @@ const fixSvg = (svg: string, brief: string, options: RadarFixOptions): { svg: st
       points = rewrite.next;
       tag = setAttr(tag, 'points', formatPoints(points));
     }
-    if (!options.keepFill) {
+    const outline = isNonePaint(ownProp(poly.tag, 'fill'));
+    if (!options.keepFill && !outline) {
       const stroke = ownProp(poly.tag, 'stroke') ?? '';
       const wanted = fillOf(stroke, index === emphasis);
       const opacity = ownProp(tag, 'fill-opacity');
@@ -420,22 +429,24 @@ const fixSvg = (svg: string, brief: string, options: RadarFixOptions): { svg: st
         tag = setStyle(tag, { fill: wanted }, ['fill-opacity']);
       }
     }
-    return { tag, area: polygonArea(points), emphasis: index === emphasis, changed: tag !== poly.tag };
+    return { tag, area: polygonArea(points), emphasis: index === emphasis, outline, changed: tag !== poly.tag };
   });
   const baseWidth = widths.find((_, i) => i !== emphasis) ?? 2;
   const addedEntries: Entry[] = (plan?.added ?? []).map(added => ({
     tag: `<polygon points="${formatPoints(added.points)}" style="fill:${fillOf(added.color, false)};stroke:${added.color};stroke-width:${baseWidth}" vector-effect="non-scaling-stroke"/>`,
     area: polygonArea(added.points),
     emphasis: false,
+    outline: false,
     changed: true,
   }));
 
-  // 画序：面积大的先画，强调系列最后画。只在没有 transform、系列多边形都是兄弟元素时重排。
+  // 画序：填充系列面积大的先画、强调系列随后，无填充基准线最后画。只在没有 transform、系列多边形都是兄弟元素时重排。
   const siblings = series.every((poly, i) => i === 0 || !/<\/?g\b/i.test(svg.slice(series[i - 1].end, poly.start)));
   const canReorder = !hasTransform && siblings;
   const combined = [...entries, ...addedEntries];
   const ordered = canReorder
-    ? [...combined].sort((a, b) => Number(a.emphasis) - Number(b.emphasis) || b.area - a.area)
+    ? [...combined].sort((a, b) => Number(a.outline) - Number(b.outline)
+      || Number(a.emphasis) - Number(b.emphasis) || b.area - a.area)
     : combined;
   const edits: Edit[] = [];
   series.forEach((poly, i) => {
@@ -446,11 +457,32 @@ const fixSvg = (svg: string, brief: string, options: RadarFixOptions): { svg: st
   });
   const reordered = ordered.some((entry, i) => entry !== combined[i]);
   let fixed = combined.filter(entry => entry.changed).length + (reordered ? 1 : 0);
-  // 认出来的雷达图补上 data-chart="radar"：几何校验见到数据图标注就不把 4 轴多边形当成流程图菱形。
-  if (!kind) {
-    const nextRoot = root.replace(/^<svg\b/i, '<svg data-chart="radar"');
+  // 认出来的雷达图补上（或改回）data-chart="radar"：几何校验见到数据图标注就不把 4 轴多边形当成流程图菱形，
+  // 宿主悬浮也才会走「只出提示框、不画直角准线」的雷达分支。
+  if (kind !== 'radar') {
+    const nextRoot = kind
+      ? root.replace(/(\sdata-chart\s*=\s*")[^"]*(")/i, '$1radar$2')
+      : root.replace(/^<svg\b/i, '<svg data-chart="radar"');
     edits.push({ start: 0, end: root.length, text: nextRoot });
     fixed += 1;
+  }
+
+  // Radar rings are a closed scale scaffold, not the faint dashed grid used by
+  // Cartesian charts. Keep their geometry and layer order; only strengthen the
+  // neutral rings. Never recolor a colored, stroke-only benchmark as a grid.
+  if (usable) {
+    for (const grid of grids) {
+      const stroke = ownProp(grid.tag, 'stroke');
+      if (stroke && !/border|grid|neutral|gray|grey|^#([0-9a-f])\1{2}(?:\1{3})?$/i.test(stroke)) continue;
+      const text = setStyle(grid.tag, {
+        fill: 'none', stroke: 'var(--viz-border-default, #cbd5e1)',
+        'stroke-width': '1', 'stroke-dasharray': 'none', 'stroke-opacity': '1', opacity: '1',
+      });
+      if (text !== grid.tag) {
+        edits.push({ start: grid.start, end: grid.end, text });
+        fixed += 1;
+      }
+    }
   }
 
   // 数据点：跟着重写的多边形挪；补画的系列补点。
@@ -505,8 +537,9 @@ export const fixWidgetRadar = (widgetCode: string, brief = '', options: RadarFix
   let fixed = 0;
   let dataFixed = 0;
   const code = widgetCode.replace(/<svg\b[\s\S]*?<\/svg>/gi, (svg) => {
-    const result = fixSvg(svg, brief, options);
-    fixed += result.fixed;
+    const grid = fixWidgetRadarGrid(svg);
+    const result = fixSvg(grid.svg, brief, options);
+    fixed += grid.fixed + result.fixed;
     dataFixed += result.dataFixed;
     return result.svg;
   });

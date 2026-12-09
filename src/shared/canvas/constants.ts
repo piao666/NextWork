@@ -174,8 +174,8 @@ export const CanvasChartPalette = {
   Series: ['--accent-fill', '--ok', '--warn', '--danger', '--muted'],
   /** 单序列柱状图最大值柱：主色占比（%），其余与 --card 混合。 */
   BarEmphasisMixPct: 80,
-  /** 单序列柱状图其余柱：主色占比（%）。 */
-  BarBaseMixPct: 45,
+  /** 单序列柱状图其余柱：主色占比（%），清晰可见但低于最大值强调色。 */
+  BarBaseMixPct: 60,
   /** 饼图段 / 序列超过一轮后的浅色：主色占比（%）。 */
   RepeatMixPct: 55,
 } as const;
@@ -207,6 +207,8 @@ export const CanvasLayerPalette = {
  * 雷达图多边形必然互相重叠，填充必须与 `transparent` 混合（真半透明）。
  */
 export const CanvasRadarPalette = {
+  /** Default equal-interval radar grid, including the outer frame. */
+  GridLevels: 5,
   /** 普通系列填充：描边色占比（%），其余透明。 */
   FillMixPct: 20,
   /** 强调系列（描边最粗的那一个）填充：描边色占比（%）。 */

@@ -281,7 +281,7 @@ describe('chart hover script', () => {
     expect(split.map(g => g.key)).toEqual(['Q1', 'Q2']);
   });
 
-  test('each panel echoes values on its own y axis', () => {
+  test('each panel projects guides to its own y axis', () => {
     expect(helpers.nwPanelAxisX([60, 380], 535, 60)).toBe(380);
     expect(helpers.nwPanelAxisX([60, 380], 205, 60)).toBe(60);
     expect(helpers.nwPanelAxisX([], 535, 60)).toBe(60);
@@ -336,15 +336,15 @@ describe('chart hover script', () => {
     expect(() => new Function(body)).not.toThrow();
   });
 
-  test('axis overlay is attached before badges measure their text', () => {
-    // getBBox() on a detached node returns all zeros in Chromium: the badge background collapses
-    // and only white text remains over the axis label.
+  test('axis hover draws dashed guides without dynamic axis badges', () => {
     const html = injectWidgetBaseline('<html><head></head><body></body></html>');
     const body = /<script data-nextwork-widget-chart-hover>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
     const axisMove = body.slice(body.indexOf('const axisMove='), body.indexOf('const pieMove='));
-    const attach = axisMove.indexOf('svg.appendChild(ov)');
-    expect(attach).toBeGreaterThan(-1);
-    expect(attach).toBeLessThan(axisMove.indexOf('badge(ov,'));
+    expect(axisMove).toContain('dash(ov,');
+    expect(axisMove).toContain('showTip(');
+    expect(body).toContain("'stroke-dasharray':'4 3'");
+    expect(body).not.toContain('badge(');
+    expect(body).not.toContain('const badge=');
   });
 
   test('nearest column picks the closest center', () => {
@@ -397,6 +397,13 @@ describe('--viz-* 令牌契约（2026-12-03，规范正文改用 resources/widge
     // 抽查数值与 dsh _core.md §2 一致。
     expect(style).toContain('--viz-blue-500:#3B7DD8');
     expect(style).toContain('--viz-red-900:#521A1A');
+  });
+
+  test('旧柱状图的浅蓝数据柱提升到中间色，不全局改变节点和卡片色', () => {
+    expect(style).toContain('svg[data-chart="bar"] rect[data-x][data-y]{--viz-blue-100:var(--viz-blue-300)}');
+    expect(style).toContain('--viz-blue-100:#CFE3F9');
+    expect(style).toContain('--viz-blue-300:#8FB8E8');
+    expect(style).toContain('--viz-blue-500:#3B7DD8');
   });
 
   test('深色档整体镜像翻转：50↔900、100↔700、300↔500', () => {

@@ -759,7 +759,7 @@ export type GeometryRecoveryScope = {
  * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
  * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  *
- * `geometryScope` 只在几何校验重驱时传入：默认口径是「上一轮卡片全部作废、必须
+ * `geometryScope` 在几何校验及其后续恢复中传入：默认口径是「上一轮卡片全部作废、必须
  * 全部重调 show_widget」，一轮多图时会把没问题的那几张也重画一遍（2026-11-21
  * 电商链路一轮三次 134s/161s 出图，其中两张本来没问题）。传入范围后改为只重画
  * 问题图，其余图复用原 embed ref。
@@ -818,11 +818,15 @@ export function buildTurnRecoveryDirective(
       + '（一条消息里有多个问题时逐条回答）；不需要的卡片可以不引用。',
     ]
     : [];
+  // A failed redraw must not invalidate cards that already passed validation.
+  const geometryRepairFailed = Boolean(geometryScope && (failureStreak || context?.identicalToolCallLoop));
   const canvasRule = geometryScope
     ? [
-        geometryScope.redrawCards.length
-          ? `本轮只有下列可视化卡片存在几何问题，需要重新调用 \`show_widget\` 重画：${geometryScope.redrawCards.join('、')}。正文只 embed 这些图新返回的 \`view.id\`。`
-          : '本轮没有需要重画的可视化卡片，不要再调用 `show_widget`。',
+        geometryRepairFailed && geometryScope.redrawCards.length
+          ? `下列卡片重画失败，本次停止重画，最终正文不要引用这些旧卡片：${geometryScope.redrawCards.join('、')}。只说明这些图暂未完成，不要把其余已成功卡片说成生成失败。`
+          : geometryScope.redrawCards.length
+            ? `本轮只有下列可视化卡片存在几何问题，需要重新调用 \`show_widget\` 重画：${geometryScope.redrawCards.join('、')}。正文只 embed 这些图新返回的 \`view.id\`。`
+            : '本轮没有需要重画的可视化卡片，不要再调用 `show_widget`。',
         geometryScope.preservedCards.length
           ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
           : '',
@@ -847,11 +851,17 @@ export function buildTurnRecoveryDirective(
       : '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
   const opener = geometryScope
     ? [
-        '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        geometryRepairFailed
+          ? '客户端恢复提示：可视化卡片的重画调用反复失败，本次停止重画并交付已完成的部分。'
+          : '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        ...loopHint,
+        ...failureHint,
         '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
         + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
-        '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
-        ...(context?.missingGeometryRedraw
+        geometryRepairFailed
+          ? '请直接给出最终结果，保留下列通过校验的卡片及其原 embed 标记；只对未完成的图说明失败，不要继续调用工具重画。'
+          : '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+        ...(!geometryRepairFailed && context?.missingGeometryRedraw
           ? ['【上一轮没有重画】上一轮回复没有调用 `show_widget`，正文引用的仍是被打回的旧卡片，用户看到的还是那张有问题的图。'
             + '本轮必须先调用 `show_widget` 重画下列卡片，拿到新的 `view.id` 后再写正文；不要只改正文里的描述。']
           : []),
@@ -868,7 +878,7 @@ export function buildTurnRecoveryDirective(
     ...opener,
     canvasRule,
     '正文直接给出最终结果，**不要汇报修正过程**（不要写「已修正 X 处问题」「重新生成」「本次修正说明」这类过程性描述）—— 用户只需要最终的图和结论。',
-    ...(geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
+    ...(!geometryRepairFailed && geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
   ].join('\n');
 }
 
