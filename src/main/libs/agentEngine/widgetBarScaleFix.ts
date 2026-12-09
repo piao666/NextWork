@@ -76,14 +76,14 @@ const setNumAttr = (tag: string, name: string, value: number): string =>
 
 /** `data-y` 里的数值：「1.2亿」→ 1.2，「12,000 元」→ 12000。取第一个数字，不做单位换算。 */
 export const parseDisplayNumber = (raw: string): number | null => {
-  const match = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/.exec(raw);
+  const match = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/.exec(raw.replace(/−/g, '-'));
   if (!match) return null;
   const value = Number.parseFloat(match[0].replace(/,/g, ''));
   return Number.isFinite(value) ? value : null;
 };
 
 /** 刻度文字必须是纯数字（可带千分位 / 百分号），带单位的字不当刻度。 */
-const TICK_TEXT_RE = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
+export const AXIS_TICK_TEXT_RE = /^[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
 
 const parseRects = (svg: string): Rect[] => {
   const rects: Rect[] = [];
@@ -149,10 +149,10 @@ const findTicks = (texts: TextEl[], plotLeft: number, bars: readonly AxisBarBox[
   const columns = new Map<number, Tick[]>();
   for (const text of texts) {
     if (text.transformed || text.x >= plotLeft) continue;
-    if (!TICK_TEXT_RE.test(text.content)) continue;
+    if (!AXIS_TICK_TEXT_RE.test(text.content)) continue;
     // 柱顶数值标签可能恰好写在刻度列上，混进来会出现重复数值、量错刻度（见 widgetPlotBounds.isBarTopLabel）。
     if (isBarTopLabel(text, bars)) continue;
-    const v = Number.parseFloat(text.content.replace(/[,%]/g, ''));
+    const v = parseDisplayNumber(text.content)!;
     const key = Math.round(text.x);
     const column = columns.get(key) ?? [];
     column.push({ v, y: text.y, text });

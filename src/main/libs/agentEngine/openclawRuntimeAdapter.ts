@@ -24640,6 +24640,11 @@ this.logAssistantModelLabel(
     // 仍是「从中断处继续」。
     // 2026-11-23：判词与用户原话分开传 —— prompt 保持 resendPayload.prompt（用户原话），
     // 判词走 RunTurnOptions.recoveryDirective 进 [Client recovery directive] 段。
+    // Keep the validated cards when a geometry redraw hits another recovery path.
+    const geometryScope = input.geometryScope ?? turn.geometryRedrawPending?.scope;
+    const geometryFeedback = input.geometryScope
+      ? input.geometryFeedback
+      : input.geometryFeedback ?? turn.geometryRedrawPending?.feedback;
     const recoveryDirective = buildTurnRecoveryDirective(
       {
         identicalToolCallLoop: input.identicalToolCallLoop,
@@ -24648,9 +24653,16 @@ this.logAssistantModelLabel(
         unreferencedCanvasWidgetIds: input.unreferencedCanvasWidgetIds,
         missingGeometryRedraw: input.missingGeometryRedraw,
       },
-      input.geometryScope,
-      input.geometryFeedback,
+      geometryScope,
+      geometryFeedback,
     );
+    if (geometryScope && (input.consecutiveToolErrors || input.identicalToolCallLoop)) {
+      // Stop enforcing a failed redraw, but carry the good cards through later retries.
+      turn.geometryRedrawPending = {
+        scope: { redrawCards: [], preservedCards: geometryScope.preservedCards },
+        feedback: '',
+      };
+    }
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `

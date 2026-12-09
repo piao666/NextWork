@@ -67,7 +67,12 @@ describe('fixWidgetChartColors 单序列柱状图（2026-11-24 测试包：四�
     <text x="130" y="296">Q1</text>
   </svg>`;
 
-  test('最大值 80% 主色，其余 45% 浅色；灰色柱被纠正、描边去掉', () => {
+  test('普通柱提高可见度，但与最大值保留至少 20 个百分点的层级', () => {
+    expect(CanvasChartPalette.BarBaseMixPct).toBeGreaterThanOrEqual(60);
+    expect(CanvasChartPalette.BarEmphasisMixPct - CanvasChartPalette.BarBaseMixPct).toBeGreaterThanOrEqual(20);
+  });
+
+  test('最大值 80% 主色，其余 60% 中间色；灰色柱被纠正、描边去掉', () => {
     const { code, fixed } = fixWidgetChartColors(bars([SOFT, SOFT, 'var(--muted)', ACCENT]));
     expect(fixed).toBe(4); // 四根都有描边要去掉
     expect(paintOf(code, /<rect[^>]*data-x="Q3"[^>]*>/, 'fill')).toBe(SOFT);

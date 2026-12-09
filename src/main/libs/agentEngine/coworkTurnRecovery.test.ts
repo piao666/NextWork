@@ -1581,3 +1581,54 @@ describe('hasSameNormalizedEnding 同款收尾（复刻刹车第二判据，2026
     expect(hasSameNormalizedEnding(twenty, '前文不一样的几个字' + twenty)).toBe(true);
   });
 });
+
+describe('geometry redraw failure preserves completed widgets (4a9f2bee)', () => {
+  const scope = {
+    redrawCards: ['客流曲线（cv_bad）'],
+    preservedCards: ['旅游总量（cv_good1）', '热门目的地（cv_good2）', '订单增速（cv_good3）'],
+  };
+  const feedback = '数据折线穿过文字，必须重新调用 show_widget 重画';
+
+  test.each([
+    { consecutiveToolErrors: { count: 12, lastFailureText: "title: must have required property 'title'" } },
+    { identicalToolCallLoop: { toolName: 'show_widget', repeats: 10 } },
+  ])('failed repair delivers good cards without requesting another redraw: %j', (context) => {
+    const directive = buildTurnRecoveryDirective(context, scope, feedback);
+    expect(directive).toContain('必须换一条路');
+    expect(directive).toContain('本次停止重画');
+    expect(directive).toContain('不要引用这些旧卡片：客流曲线（cv_bad）');
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    for (const card of scope.preservedCards) {
+      expect(directive).toContain(card);
+    }
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).not.toContain('上一轮回复已经完成');
+    expect(directive).not.toContain(feedback);
+    expect(directive).not.toContain('需要重新调用 `show_widget` 重画');
+    if (context.consecutiveToolErrors) {
+      expect(directive).toContain('连续失败了 12 次');
+      expect(directive).toContain("title: must have required property 'title'");
+    } else {
+      expect(directive).toContain('连续调用了 10 次');
+    }
+  });
+
+  test('failed repair with no good cards does not invent a successful delivery', () => {
+    const directive = buildTurnRecoveryDirective(
+      { consecutiveToolErrors: { count: 12 } },
+      { redrawCards: scope.redrawCards, preservedCards: [] },
+      feedback,
+    );
+    expect(directive).toContain('本次停止重画');
+    expect(directive).not.toContain('其余卡片几何校验通过');
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).not.toContain(feedback);
+  });
+
+  test('first geometry retry still requests the targeted repair', () => {
+    const directive = buildTurnRecoveryDirective(undefined, scope, feedback);
+    expect(directive).toContain('需要重新调用 `show_widget` 重画');
+    expect(directive).toContain(feedback);
+    expect(directive).not.toContain('本次停止重画');
+  });
+});

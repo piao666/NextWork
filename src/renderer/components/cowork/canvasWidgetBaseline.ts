@@ -153,6 +153,8 @@ html:has(>body.svg-widget),body.svg-widget{overflow:hidden}
 [data-nw-chart-tip] .nw-tip-title{font-weight:500;margin-bottom:2px}
 [data-nw-chart-tip] .nw-tip-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
 [data-nw-chart-tip] .nw-tip-swatch{width:10px;height:10px;border-radius:2px;flex:none;border:1px solid rgba(255,255,255,.7)}
+/* Upgrade legacy pale-blue data bars without changing card/node fills or custom hues. */
+svg[data-chart="bar"] rect[data-x][data-y]{--viz-blue-100:var(--viz-blue-300)}
 svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
 @media (prefers-reduced-motion:reduce){svg[data-chart] [data-y]{transition:none}}
 `;
@@ -226,9 +228,9 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 柱状 / 折线完全没有悬浮；模型自写的交互 JS 质量不稳，实测提示框把「亿元」换算
  * 成「万亿」时错了 10 倍（北京 5.21万亿 显示成 52.1万亿）。
  *
- * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线、轴上回显与
+ * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线与
  * 提示框。**数值原样显示 `data-y` 文本，不做任何单位换算**。约定：
- *   - 根：`<svg data-chart="bar|line|pie" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
+ *   - 根：`<svg data-chart="bar|line|pie|radar" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
  *     缺省时取数据元素的并集包围盒）
  *   - 数据元素：`data-x`（类目）`data-y`（带单位的显示值）`data-series`（系列名，可选）
  *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
@@ -242,11 +244,11 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 接管的图会移除其内全部 `<title>`（根标题先转存到 aria-label），
  * 否则浏览器原生提示会和宿主提示框叠成两层回显。
  *
- * 2026-11-30（春节旅游柱状图现场：悬浮时 x 轴类目标签被刷成白字、y 轴回显看不见）：浮层 `ov`
- * 原先在画完准线与徽标之后才挂进 svg，`badge` 里对未挂载节点 `getBBox()` 在 Chromium 下静默返回
- * 全 0，徽标底色矩形缩成 8×4 落在左上角，只剩白字压在原轴标签上。浮层必须先挂载再画徽标。
+ * 2026-12-09：悬浮或按下数据时，横纵轴只保留定位虚线，不再叠加动态数值、类目或彩色徽标。
+ * 原有刻度、轴标题与浮动提示框保持不变，双轴的准线仍投影到对应一侧。
+ * 雷达图按二维距离选取维度，只显示该维度各系列的提示框，不画直角坐标准线或动态标签。
  *
- * 2026-11-30（同一现场「热门目的地 Top10」横向条形图）：悬浮逻辑只有竖向一套——高亮带竖着横跨
+ * 2026-11-30（「热门目的地 Top10」横向条形图）：悬浮逻辑只有竖向一套——高亮带竖着横跨
  * 整根柱、准线从柱中点垂到 x 轴、类目徽标落在数值轴上，`data-y` 徽标又压住左侧城市名。现在按数据柱
  * 包围盒判横向（`nwIsHorizontalBars`：左边对齐、高度一致、各柱上下分开不重叠）：按指针 y 就近取类目，
  * 高亮带横向铺满绘图区，准线从柱端垂到 x 轴；类目本身就写在纵轴旁，不再另画
@@ -256,17 +258,26 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 2026-11-30（「国内出游规模」左右两个面板：人次 / 花费各一套 2025年、2026年）：按 data-x 分组时
  * 左右两根「2026年」被当成同一列，高亮带横跨两个面板、提示框把人次和花费并成一个类目、右面板的
  * 数值回显画到了左面板的 y 轴上。现在同一类目的元素之间夹着别的类目时拆成独立的列（`nwSplitPanels`），
- * 数值回显画在该列左侧最近的那条竖向实线轴上（`nwPanelAxisX`，没有竖轴时退回绘图区左边界）。
+ * 水平准线投影到该列左侧最近的那条竖向实线轴上（`nwPanelAxisX`，没有竖轴时退回绘图区左边界）。
  *
  * 纯函数（就近列、分组、提示框定位、图型推断）单独放在 HELPERS 里，便于单测。
  */
+export const WidgetChartKind = {
+  Bar: 'bar',
+  Line: 'line',
+  Pie: 'pie',
+  Radar: 'radar',
+} as const;
+export type WidgetChartKind = typeof WidgetChartKind[keyof typeof WidgetChartKind];
+
 const CHART_HOVER_HELPERS = `
+const nwChartKind=${JSON.stringify(WidgetChartKind)};
 function nwNearestIndex(centers,x){let best=-1,dist=Infinity;for(let i=0;i<centers.length;i++){const d=Math.abs(centers[i]-x);if(d<dist){dist=d;best=i;}}return best;}
 function nwParseBox(raw){const v=String(raw||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?{x0:v[0],y0:v[1],x1:v[2],y1:v[3]}:null;}
 function nwGroupByX(items){const order=[];const map=new Map();for(const it of items){if(!map.has(it.x)){map.set(it.x,[]);order.push(it.x);}map.get(it.x).push(it);}return order.map(k=>({x:k,items:map.get(k)}));}
 function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
-function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(k==='bar'||k==='line'||k==='pie')return k;if(!els.length)return null;
-if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return 'pie';if(els.some(e=>e.tag==='rect'))return 'bar';if(els.filter(e=>e.tag==='circle').length>=2)return 'line';return null;}
+function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(Object.values(nwChartKind).includes(k))return k;if(!els.length)return null;
+if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return nwChartKind.Pie;if(els.some(e=>e.tag==='rect'))return nwChartKind.Bar;if(els.filter(e=>e.tag==='circle').length>=2)return nwChartKind.Line;return null;}
 function nwIsHorizontalBars(boxes){const b=boxes.filter(Boolean);if(b.length<2)return false;const tol=1.5;
 const left=Math.min(...b.map(r=>r.x0));if(!b.every(r=>Math.abs(r.x0-left)<=tol))return false;
 const h=b[0].y1-b[0].y0;if(!(h>0)||!b.every(r=>Math.abs((r.y1-r.y0)-h)<=tol))return false;
@@ -278,6 +289,23 @@ groups.forEach((g,gi)=>{const sorted=[...g.items].sort((a,b)=>pos(a)-pos(b));let
 for(const it of sorted){if(cur.length){const lo=pos(cur[cur.length-1]),hi=pos(it);if(all.some(o=>o.gi!==gi&&o.c>lo+0.5&&o.c<hi-0.5)){out.push({x:g.x,key:g.x+'#'+part,items:cur});part+=1;cur=[];}}cur.push(it);}
 if(cur.length)out.push({x:g.x,key:part?g.x+'#'+part:g.x,items:cur});});return out;}
 function nwPanelAxisX(axisXs,x0,fallback){let best=null;for(const x of axisXs)if(x<=x0+0.5&&(best==null||x>best))best=x;return best==null?fallback:best;}
+function nwLineIntersect(a,b){const d=(a.a[0]-a.b[0])*(b.a[1]-b.b[1])-(a.a[1]-a.b[1])*(b.a[0]-b.b[0]);if(Math.abs(d)<1e-6)return null;
+const t=((a.a[0]-b.a[0])*(b.a[1]-b.b[1])-(a.a[1]-b.a[1])*(b.a[0]-b.b[0]))/d;return{x:a.a[0]+t*(a.b[0]-a.a[0]),y:a.a[1]+t*(a.b[1]-a.a[1])};}
+/*
+ * 雷达图的几何签名：同一维度的各系列数据点落在一条过中心的射线上，不同维度的这些线交于同一点。
+ * 折线 / 面积图同一类目的点按 x 竖直排列（各条线平行），交集为空，因此不会被误认成雷达图。
+ * groups = [{pts:[[x,y],…]}]，每个类目一组；认不出返回 null。
+ */
+function nwRadarCenter(groups){const lines=[];for(const g of groups){if(!g.pts||g.pts.length<2)continue;
+const a=g.pts[0],b=g.pts[g.pts.length-1];if(Math.hypot(b[0]-a[0],b[1]-a[1])<1)continue;lines.push({a:a,b:b});}
+if(lines.length<3)return null;const c=nwLineIntersect(lines[0],lines[1]);if(!c||!Number.isFinite(c.x)||!Number.isFinite(c.y))return null;
+for(const l of lines){const dx=l.b[0]-l.a[0],dy=l.b[1]-l.a[1];const d=Math.abs(dx*(c.y-l.a[1])-dy*(c.x-l.a[0]))/Math.hypot(dx,dy);if(d>8)return null;}
+return c;}
+function nwPolyPoints(raw){const v=String(raw||'').trim().split(/[\\s,]+/).filter(Boolean).map(Number);
+if(v.length<6||v.length%2||!v.every(Number.isFinite))return null;const out=[];for(let i=0;i<v.length;i+=2)out.push([v[i],v[i+1]]);return out;}
+function nwRegularCenter(pts){const n=pts.length;if(n<3)return null;let cx=0,cy=0;
+for(const p of pts){cx+=p[0];cy+=p[1];}cx/=n;cy/=n;const rs=pts.map(p=>Math.hypot(p[0]-cx,p[1]-cy));
+const min=Math.min(...rs),max=Math.max(...rs);if(!(min>5)||max/min>1.03)return null;return[cx,cy];}
 `;
 
 const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
@@ -299,9 +327,6 @@ return{x0:Math.min(a.x,b.x),y0:Math.min(a.y,b.y),x1:Math.max(a.x,b.x),y1:Math.ma
 const items=svg=>[...svg.querySelectorAll('[data-x][data-y]')].filter(el=>!el.closest('[data-nw-overlay]'));
 const rowOf=el=>({color:colorOf(el),series:el.getAttribute('data-series')||'',value:el.getAttribute('data-y')||'',pct:el.getAttribute('data-pct')||''});
 const mk=(tag,attrs)=>{const n=document.createElementNS(NS,tag);for(const k in attrs)n.setAttribute(k,String(attrs[k]));return n;};
-const badge=(parent,text,x,y,anchor,bg,fg)=>{const g=mk('g',{});parent.appendChild(g);const rect=mk('rect',{rx:3,fill:bg});g.appendChild(rect);
-const t=mk('text',{x:x,y:y,'text-anchor':anchor,'dominant-baseline':'central'});t.style.cssText='font-size:11px;font-weight:500;fill:'+fg;t.textContent=text;g.appendChild(t);
-let b;try{b=t.getBBox();}catch(e){return;}rect.setAttribute('x',String(b.x-4));rect.setAttribute('y',String(b.y-2));rect.setAttribute('width',String(b.width+8));rect.setAttribute('height',String(b.height+4));};
 const dash=(parent,x1,y1,x2,y2,color)=>{const l=mk('line',{x1:x1,y1:y1,x2:x2,y2:y2,'stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'});l.style.cssText='fill:none;stroke-width:1;stroke:'+color;parent.appendChild(l);};
 const remember=(el,key,value)=>{const k='data-nw-orig-'+key;if(!el.hasAttribute(k))el.setAttribute(k,value==null?'':value);};
 const restore=el=>{for(const name of el.getAttributeNames()){if(!name.startsWith('data-nw-orig-'))continue;const key=name.slice(13),v=el.getAttribute(name);
@@ -318,7 +343,7 @@ if(String(cs.strokeDasharray||'none')!=='none')continue;if(!xs.some(x=>Math.abs(
 const axisMove=(svg,kind,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
 const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
 if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
-const horiz=kind==='bar'&&nwIsHorizontalBars(boxes);
+const horiz=kind===nwChartKind.Bar&&nwIsHorizontalBars(boxes);
 const pos=it=>horiz?it.b.cy:it.b.cx;
 const groups=nwSplitPanels(nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),v:el.getAttribute('data-y')||'',b:boxes[i]})).filter(it=>it.b)),pos);if(!groups.length)return;
 const centers=groups.map(g=>g.items.reduce((s,it)=>s+pos(it),0)/g.items.length);const idx=nwNearestIndex(centers,horiz?p.y:p.x);const g=groups[idx];
@@ -326,23 +351,30 @@ const st=svg.__nwChart;if(st.key===g.key){placeTip(e.clientX,e.clientY);return;}
 const shown=nwDedupeItems(g.items);
 const panelX0=nwPanelAxisX(st.axisXs||[],Math.min(...g.items.map(it=>it.b.x0)),plot.x0);
 const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});svg.appendChild(ov);
-if(kind==='bar'){let band;
+if(kind===nwChartKind.Bar){let band;
 if(horiz){const gy0=Math.min(...g.items.map(it=>it.b.y0))-4,gy1=Math.max(...g.items.map(it=>it.b.y1))+4;
 band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:plot.x0,y:gy0,width:plot.x1-plot.x0,height:gy1-gy0});}
 else{const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
 band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});}
 band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
 const first=topChild(svg,g.items[0].el);if(first)svg.insertBefore(band,first);else svg.appendChild(band);
-for(const el of list)if(!g.items.some(it=>it.el===el)){remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}}
+// Keep bar colors intact: dimming can make the maximum paler than the hovered ordinary bar.
+}
 else{dash(ov,cx,plot.y0,cx,plot.y1,'var(--muted,#6e6960)');
 for(const it of g.items)if(it.el.tagName.toLowerCase()==='circle'){const r=Number(it.el.getAttribute('r'));if(r>0){remember(it.el,'r',it.el.getAttribute('r'));it.el.setAttribute('r',String(Math.round(r*1.5*10)/10));}}}
 if(horiz){for(const it of shown)dash(ov,it.b.x1,it.b.cy,it.b.x1,plot.y1,colorOf(it.el));}
 else{for(const it of shown){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
 const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:panelX0;
-dash(ov,axisX,ay,ax,ay,color);if(kind==='bar')dash(ov,ax,ay,ax,plot.y1,color);
-badge(ov,it.el.getAttribute('data-y')||'',right?axisX+6:axisX-6,ay,right?'start':'end',color,'#fff');}
-badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');}
+dash(ov,axisX,ay,ax,ay,color);if(kind===nwChartKind.Bar)dash(ov,ax,ay,ax,plot.y1,color);
+}}
 showTip(g.x,shown.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
+const radarMove=(svg,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
+const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
+if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
+let nearest=-1,dist=Infinity;for(let i=0;i<boxes.length;i++){const b=boxes[i];if(!b)continue;const d=(b.cx-p.x)**2+(b.cy-p.y)**2;if(d<dist){dist=d;nearest=i;}}
+if(nearest<0){clear(svg);return;}const dimension=list[nearest].getAttribute('data-x');const st=svg.__nwChart;
+if(st.key===dimension){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=dimension;active.add(svg);
+showTip(dimension,list.filter(el=>el.getAttribute('data-x')===dimension).map(rowOf),e.clientX,e.clientY);};
 const pieMove=(svg,e)=>{const target=e.target&&e.target.closest?e.target.closest('[data-x][data-y]'):null;if(!target||!svg.contains(target)){clear(svg);return;}
 const st=svg.__nwChart;if(st.key===target){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=target;active.add(svg);
 for(const el of items(svg)){if(el===target)continue;remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}
@@ -352,11 +384,40 @@ for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttr
 showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
 const descOf=el=>{const dash=el.getAttribute('stroke-dasharray')||(el.style&&el.style.strokeDasharray)||'';
 return{tag:el.tagName.toLowerCase(),pct:el.hasAttribute('data-pct'),dashed:!!dash&&!/^\\s*none\\s*$/i.test(dash)};};
-const setup=svg=>{if(svg.__nwChart)return;const kind=nwInferKind(svg.getAttribute('data-chart'),items(svg).map(descOf));if(!kind)return;
+// Older radar widgets may lack data-chart, and the drawing model sometimes mislabels one as
+// "line". A radar is a set of closed polygons whose vertices sit on the annotated data points,
+// at least two of which cover different series. Line charts can put an area polygon through
+// their points too, but only one, so requiring two disjoint sets keeps those as line charts.
+const radarSeriesPolygons=svg=>{const marks=items(svg).filter(el=>el.tagName.toLowerCase()==='circle');
+if(new Set(marks.map(el=>el.getAttribute('data-x'))).size<3)return 0;const tol=4;const sets=[];
+for(const poly of svg.querySelectorAll('polygon')){const coords=String(poly.getAttribute('points')||'').trim().split(/[\\s,]+/).map(Number);
+if(coords.length<6||coords.length%2||!coords.every(Number.isFinite))continue;const used=new Set();let ok=true;
+for(let i=0;i<coords.length&&ok;i+=2){const hit=marks.findIndex((el,k)=>!used.has(k)
+&&Math.abs(Number(el.getAttribute('cx'))-coords[i])<=tol&&Math.abs(Number(el.getAttribute('cy'))-coords[i+1])<=tol);
+if(hit<0)ok=false;else used.add(hit);}
+if(ok)sets.push(used);}
+let found=0;for(let i=0;i<sets.length;i++)if(!sets.some((s,j)=>j!==i&&[...sets[i]].every(k=>s.has(k))))found+=1;
+return found;};
+// Concentric regular polygon grids are a radar-only construction: a multi-series area chart
+// has no such rings, so this stays false there.
+const hasRadarGrid=svg=>{const centers=[];for(const poly of svg.querySelectorAll('polygon')){
+const pts=nwPolyPoints(poly.getAttribute('points'));if(!pts)continue;const c=nwRegularCenter(pts);if(c)centers.push(c);}
+return centers.some((c,i)=>centers.some((o,j)=>j!==i&&Math.hypot(o[0]-c[0],o[1]-c[1])<=2));};
+// Same-dimension points of every series must lie on one ray through a shared centre.
+const hasRadarCenter=svg=>{const marks=items(svg).filter(el=>el.tagName.toLowerCase()==='circle');
+const groups=new Map();for(const el of marks){const x=el.getAttribute('data-x');const cx=Number(el.getAttribute('cx')),cy=Number(el.getAttribute('cy'));
+if(!Number.isFinite(cx)||!Number.isFinite(cy))continue;if(!groups.has(x))groups.set(x,[]);groups.get(x).push([cx,cy]);}
+if(groups.size<3)return false;return nwRadarCenter([...groups.values()].map(pts=>({pts})));};
+const setup=svg=>{if(svg.__nwChart)return;const declared=(svg.getAttribute('data-chart')||'').trim().toLowerCase();
+// Concentric regular polygon rings only exist on a radar. Without rings, require two series polygons
+// on shared rays, so a line chart's single area polygon never flips the kind.
+const radarGeom=hasRadarGrid(svg)||(radarSeriesPolygons(svg)>=2&&hasRadarCenter(svg));
+const hint=radarGeom?nwChartKind.Radar:declared;
+const kind=nwInferKind(hint,items(svg).map(descOf));if(!kind)return;
 if(svg.getAttribute('data-chart')!==kind)svg.setAttribute('data-chart',kind);
 svg.__nwChart={key:null,axisXs:verticalAxisXs(svg)};
 for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
-const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
+const move=e=>{if(kind===nwChartKind.Pie)pieMove(svg,e);else if(kind===nwChartKind.Radar)radarMove(svg,e);else axisMove(svg,kind,e);};
 svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
 const run=()=>{for(const svg of document.querySelectorAll('svg'))if(!(svg.parentElement&&svg.parentElement.closest('svg')))setup(svg);};
 const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};
