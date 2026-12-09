@@ -1863,6 +1863,47 @@ const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
  * 不参与任何判断：日志里不带上会话 id，下次回收就没法跟用户报的那次对上。
  */
 /**
+ * 【2026-12-09 用户口径】报错所在的这一轮**成功**了 —— 报错属于历史，走对话流里的
+ * 文本，不上输入框上方的 warning。
+ *
+ * 用户原话（同日多次强调）：「如果最终结果执行成功了，报错就走 error，在上下文里面
+ * 显示」。一轮对话会半路报错再继续跑，所以不能只看「这一轮的最后一条是不是报错」，
+ * 要看这一轮**最终有没有做成**。
+ *
+ * 成功的判断标准（用户选定）：这一轮里有**交付文件**。交付文件 = 文档、表格、演示
+ * 文稿、图片、网页、视频、音频、Markdown、文本这类给用户的结果；模型为了抓数据等
+ * 中途写的**脚本（code 类型）不算**。
+ *
+ * 现场（本机会话 0e435a77，kimi-k3.1-pro，14:25 那一轮）：模型查完数据写出了
+ * spring-festival-data.md，之后画图表连续失败、被系统停止，最后一条是「已自动停止」。
+ * 只看最后一条会判成失败，warning 一直挂在输入框上方；而用户已经拿到了调研结果，
+ * 这一轮应当算成功。
+ *
+ * 判据：报错所在的那一轮（从本轮的用户消息之后算起）里，存在一个交付文件，它对应的
+ * 消息不晚于这条报错。按 messageId 对到消息下标再比位置，找不到对应消息的文件不计。
+ */
+export const turnHasDeliverableArtifactBeforeError = (
+  messages: readonly CoworkMessage[],
+  turnStartIndex: number,
+  errorIndex: number,
+  artifacts: readonly { messageId: string; type: string }[],
+): boolean => {
+  const indexOfMessage = new Map<string, number>();
+  for (let index = Math.max(0, turnStartIndex); index <= errorIndex; index += 1) {
+    indexOfMessage.set(messages[index].id, index);
+  }
+  return artifacts.some((artifact) => (
+    isDeliverableArtifactType(artifact.type)
+    && indexOfMessage.has(artifact.messageId)
+  ));
+};
+
+/** 这个产出文件是不是交付文件（脚本等中间产物不算，见 turnHasDeliverableArtifactBeforeError）。 */
+const isDeliverableArtifactType = (type: string): boolean => (
+  type !== 'code' && type !== 'generated_video'
+);
+
+/**
  * 这一轮失败对应的定时任务 jobId，没有则 null（见 ActiveCoworkError.cronJobId）。
  *
  * 先看错误消息自己带的 `metadata.cronJobId`（主进程 cron 失败出口写下的，最直接）；
@@ -1890,7 +1931,16 @@ const resolveCronJobId = (
 
 export const resolveActiveCoworkError = (
   messages?: CoworkMessage[] | null,
-  context?: { sessionId?: string; isPostpaid?: boolean },
+  context?: {
+    sessionId?: string;
+    isPostpaid?: boolean;
+    /**
+     * 本会话的产出文件（2026-12-09 用户口径）。报错所在的这一轮里有交付文件时，这一轮
+     * 算成功，报错走对话流文本、不上 warning —— 见 turnHasDeliverableArtifactBeforeError。
+     * 不传 = 不做这项判断（既有调用方与存量用例的行为不变）。
+     */
+    artifacts?: readonly { messageId: string; type: string }[];
+  },
 ): ActiveCoworkError | null => {
   if (!messages?.length) return null;
 
@@ -1984,6 +2034,16 @@ export const resolveActiveCoworkError = (
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
+    // 【2026-12-09 用户口径】这一轮有交付文件 = 这一轮成功了。报错属于历史，走对话流里的
+    // 文本，不上输入框上方的 warning（判据与现场见 turnHasDeliverableArtifactBeforeError）。
+    // 放在这里而不是更早：上面「报错之后对话有没有推进」的判断原样保留，本条只补充
+    // 「同一轮之内已经做成」这一种情形。
+    if (
+      context?.artifacts
+      && turnHasDeliverableArtifactBeforeError(messages, retrySourceIndex, index, context.artifacts)
+    ) {
+      return null;
+    }
     const errorGroup = collectTurnErrorGroup(messages, index, retrySourceIndex);
     // 这一轮是不是定时任务跑出来的 —— 是的话标题与「说不说得清原因」都先走
     // 定时任务那张专属表，跟详情页说同一句话（2026-10-10 用户拍板方向）。

@@ -331,6 +331,66 @@ describe('执行过程中不显示 warning（2026-12-09）', () => {
   });
 });
 
+/**
+ * 【2026-12-09 用户口径】「最终结果执行成功了，报错就走 error，在上下文里面显示」。
+ *
+ * 报错情况：一轮对话半路报错后继续跑，最终产出了交付文件，但最后一条仍是报错
+ *（现场：本机会话 0e435a77，14:25 那一轮 —— 写出 spring-festival-data.md 之后画图表
+ * 连续失败、被系统停止，最后一条是「已自动停止」）。这一轮算成功：报错走对话流文本，
+ * 不上输入框上方的 warning。
+ * 成功的标准（用户选定）：这一轮里有**交付文件**；中途写的脚本不算。
+ */
+describe('这一轮有交付文件就算成功，报错走对话流文本（2026-12-09）', () => {
+  const STOP_COPY = '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。';
+  const buildTurn = (): CoworkMessage[] => [
+    message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+    message({ id: 'w1', type: 'tool_use', content: 'Using tool: write', metadata: { toolUseId: 'call-write', toolName: 'write' } }),
+    message({ id: 'r1', type: 'tool_result', content: 'Successfully wrote 6823 bytes', metadata: { toolUseId: 'call-write', toolName: 'write' } }),
+    systemStoppedTurn('m-stopped', STOP_COPY),
+  ];
+
+  test('现场还原：有交付文件 → 不上 warning', () => {
+    expect(resolveActiveCoworkError(buildTurn(), {
+      // spring-festival-data.md：界面上那张文件卡片对应的消息。
+      artifacts: [{ messageId: 'r1', type: 'markdown' }],
+    })).toBeNull();
+  });
+
+  test('各种交付文件类型都算：文档、图片、网页、视频、音频、文本', () => {
+    for (const type of ['document', 'image', 'html', 'video', 'audio', 'text', 'markdown', 'svg', 'mermaid']) {
+      expect(resolveActiveCoworkError(buildTurn(), { artifacts: [{ messageId: 'r1', type }] })).toBeNull();
+    }
+  });
+
+  test('只有中途写的脚本（code）→ 不算成功，报错照常上 warning', () => {
+    const active = resolveActiveCoworkError(buildTurn(), { artifacts: [{ messageId: 'r1', type: 'code' }] });
+    expect(active?.messageId).toBe('m-stopped');
+  });
+
+  test('没有任何产出文件 → 报错照常上 warning', () => {
+    const active = resolveActiveCoworkError(buildTurn(), { artifacts: [] });
+    expect(active?.messageId).toBe('m-stopped');
+    // 不传产出文件（存量调用方式）时行为不变。
+    expect(resolveActiveCoworkError(buildTurn())?.messageId).toBe('m-stopped');
+  });
+
+  test('交付文件属于之前某一轮 → 不算本轮成功，本轮的报错照常上 warning', () => {
+    const messages: CoworkMessage[] = [
+      message({ id: 'u0', type: 'user', content: '上一次的请求' }),
+      message({ id: 'r0', type: 'tool_result', content: 'ok', metadata: { toolUseId: 'c0', toolName: 'write' } }),
+      message({ id: 'a0', type: 'assistant', content: '上一次的结果。', metadata: { isFinal: true } }),
+      ...buildTurn(),
+    ];
+    expect(resolveActiveCoworkError(messages, { artifacts: [{ messageId: 'r0', type: 'markdown' }] })?.messageId)
+      .toBe('m-stopped');
+  });
+
+  test('交付文件对应的消息不在对话记录里（已被压缩清掉）→ 不计入', () => {
+    expect(resolveActiveCoworkError(buildTurn(), { artifacts: [{ messageId: 'missing', type: 'markdown' }] })?.messageId)
+      .toBe('m-stopped');
+  });
+});
+
 const idleTimeoutError = (id: string): CoworkMessage => message({
   id,
   type: 'system',
