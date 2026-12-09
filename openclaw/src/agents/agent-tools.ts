@@ -28,7 +28,7 @@ import { getPluginToolMeta } from "../plugins/tool-metadata.js";
 import { getActiveSecretsRuntimeConfigSnapshot } from "../secrets/runtime-state.js";
 import { GATEWAY_OWNER_ONLY_CORE_TOOLS } from "../security/dangerous-tools.js";
 import type { InputProvenance } from "../sessions/input-provenance.js";
-import type { SkillSnapshot, SkillUsagePath } from "../skills/types.js";
+import type { SkillEntry, SkillSnapshot, SkillUsagePath } from "../skills/types.js";
 import type { SkillWorkshopRunOptions } from "../skills/workshop/types.js";
 import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
 import type { OperationalRunInstanceRef } from "./admitted-run-context.js";
@@ -385,6 +385,17 @@ type OpenClawCodingToolsOptions = {
   skillsSnapshot?: SkillSnapshot;
   /** Original identities for sandbox-materialized skill instruction paths. */
   skillUsagePaths?: SkillUsagePath[];
+  /**
+   * 【2026-12-09 算法口径】本轮**不带过滤**的完整技能清单，供「使用了哪个技能」的记账。
+   *
+   * 记账以**模型实际读取了哪个技能文件**为准，而不是路由选中的技能。`skillsSnapshot`
+   * 只含本轮被点名/路由选中的技能：路由超时（treating as no match）或在已有对话上
+   * 追问时它是空的，模型照样读 SKILL.md，却因为没有可核对的登记而无从记账 ——
+   * 实测这类轮次恒为 `[applied-judge] usedSkills=0 … readPaths=[…/SKILL.md]`。
+   * 路由选中了 A、模型却改读 B 时同样如此。所以每轮都给出完整清单，在快照里
+   * 查不到时再按它找一次。
+   */
+  loadedSkillEntries?: SkillEntry[];
   /** Prepared conversation-scoped facts for callers that already resolved this run context. */
   conversationCapabilityProfile?: ResolvedConversationCapabilityProfile;
   /** Trusted conversation policy prepared at channel ingress. */
@@ -1047,6 +1058,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
     workspaceDir: workspaceRoot,
     ...(options?.skillsSnapshot ? { skillsSnapshot: options.skillsSnapshot } : {}),
     ...(options?.skillUsagePaths ? { skillUsagePaths: options.skillUsagePaths } : {}),
+    ...(options?.loadedSkillEntries ? { loadedSkillEntries: options.loadedSkillEntries } : {}),
     ...(sandboxRoot && sandboxFsBridge && allowWorkspaceWrites
       ? { sandbox: { root: sandboxRoot, bridge: sandboxFsBridge } }
       : {}),

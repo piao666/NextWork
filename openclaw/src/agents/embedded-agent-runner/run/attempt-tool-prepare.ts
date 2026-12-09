@@ -74,6 +74,8 @@ export function prepareEmbeddedAttemptToolBase(params: {
   sessionAgentId: string;
   skillUsagePaths: SkillUsagePaths;
   skillsSnapshot: EmbeddedRunAttemptParams["skillsSnapshot"];
+  /** 本轮实际加载的全部技能；供「使用了哪个技能」的记账在快照查不到时兜底。 */
+  loadedSkillEntries?: OpenClawCodingToolsOptions["loadedSkillEntries"];
   codeModeSkills: readonly CodeModeSkill[];
   toolSearchCatalogExecutor: ToolSearchCatalogToolExecutor;
 }) {
@@ -370,6 +372,9 @@ export function prepareEmbeddedAttemptToolBase(params: {
           allocateToolOutcomeOrdinal: attempt.allocateToolOutcomeOrdinal,
           skillsSnapshot: params.skillsSnapshot,
           skillUsagePaths: params.skillUsagePaths,
+          ...(params.loadedSkillEntries?.length
+            ? { loadedSkillEntries: params.loadedSkillEntries }
+            : {}),
           conversationCapabilityProfile: runtimeCapabilityProfile,
           scheduledToolPolicy: attempt.scheduledToolPolicy,
           onYield: params.onYield,

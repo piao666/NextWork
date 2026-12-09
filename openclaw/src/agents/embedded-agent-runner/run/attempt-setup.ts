@@ -491,6 +491,7 @@ export function prepareEmbeddedAttemptSkills(params: {
     return {
       restoreSkillEnv: () => {},
       skillUsagePaths: undefined,
+      loadedSkillEntries: undefined,
       skillsPrompt: "",
       skillsSnapshotForRun: undefined,
       codeModeSkills: [],
@@ -507,8 +508,13 @@ export function prepareEmbeddedAttemptSkills(params: {
     skillsAnchorWorkspace: params.attempt.bootstrapWorkspaceDir ?? params.effectiveWorkspace,
     skillsSnapshot: params.attempt.skillsSnapshot,
   });
-  const { shouldLoadSkillEntries, skillEntries, loadSkillEntries, preserveEntryOrder } =
-    resolveEmbeddedRunSkillEntries({
+  const {
+    shouldLoadSkillEntries,
+    skillEntries,
+    loadSkillEntries,
+    loadAllSkillEntries,
+    preserveEntryOrder,
+  } = resolveEmbeddedRunSkillEntries({
       workspaceDir: skillsWorkspaceDir,
       config: params.attempt.config,
       agentId: params.sessionAgentId,
@@ -579,6 +585,11 @@ export function prepareEmbeddedAttemptSkills(params: {
     return {
       restoreSkillEnv,
       skillUsagePaths,
+      // 【2026-12-09 算法口径】记账以「模型实际读取了哪个技能文件」为准，所以每一轮
+      // 都给出**不带过滤**的完整技能清单：本轮没有指定技能时（路由超时 / 追问）它用来
+      // 兜底；本轮指定了 A、模型却改读 B 时，也要能认出 B。
+      // 没有被指定的技能时，skillEntries 本身就是完整清单，直接复用，不多加载一次。
+      loadedSkillEntries: shouldLoadSkillEntries ? skillEntries : loadAllSkillEntries(),
       skillsPrompt,
       skillsSnapshotForRun: skillsSnapshot,
       codeModeSkills,
