@@ -167,11 +167,28 @@ function getKindKey(displayKind: PreviewCardDisplayKind): string {
   }
 }
 
+// 本地服务卡片按「有没有识别出对应的网页项目」分两种（用户口径 2026-12-09）：
+// - 有项目目录（模型在某个目录里写了网页并启动服务）：与网页类产物一样对待，
+//   显示「项目目录名 · 本地服务」，并提供「打开方式」。
+// - 没有项目目录（技能自带的服务、用户自己已经在跑的服务）：它只是一个地址，
+//   不是文件，副标题显示「网页地址」，不提供「打开方式」。
+// 项目目录只认产物自身识别出的那一个（localService.projectDirectory）；
+// 2026-12-09 之前没有项目目录时会退回会话工作目录，副标题显示成「project · 本地服务」
+// （project 是默认工作目录 ~/NextWork/project 的目录名），测试同学据此去该文件夹里找
+// 这个服务对应的文件，找不到。
+export function isLocalServiceWithoutProject(artifact: Artifact): boolean {
+  if (artifact.type !== ArtifactTypeValue.LocalService) return false;
+  return !artifact.localService?.projectDirectory?.trim();
+}
+
 export function getPreviewCardDescriptor(artifact: Artifact): PreviewCardDescriptor {
   const fileName = getPreferredFileName(artifact);
   const extension = getExtension(fileName);
   const displayKind = getDisplayKind(artifact, extension);
-  const kindKey = getKindKey(displayKind);
+  const localServiceWithoutProject = isLocalServiceWithoutProject(artifact);
+  const kindKey = displayKind === PreviewCardDisplayKind.LocalService && localServiceWithoutProject
+    ? 'artifactFileKindLocalServiceAddress'
+    : getKindKey(displayKind);
   const isBrowserResource = displayKind === PreviewCardDisplayKind.WebPage ||
     displayKind === PreviewCardDisplayKind.LocalService;
   const title = isBrowserResource
@@ -201,10 +218,11 @@ export function getPreviewCardDescriptor(artifact: Artifact): PreviewCardDescrip
     subtitle,
     hoverSubtitle,
     iconFileName,
-    supportsOpenMenu: Boolean(
-      artifact.filePath ||
-        (artifact.type === ArtifactTypeValue.LocalService && (artifact.url || artifact.content)),
-    ),
+    // 没有对应网页项目的本地服务卡片不显示「打开方式」按钮：它指向的是一个地址而不是文件，
+    // 「打开方式」是给文件用的（选应用打开、在文件夹中打开）。
+    // 有对应网页项目的本地服务卡片（模型搭的网站）保留「打开方式」。
+    supportsOpenMenu: Boolean(artifact.filePath) ||
+      (displayKind === PreviewCardDisplayKind.LocalService && !localServiceWithoutProject),
     defaultOpenAction,
   };
 }
