@@ -717,6 +717,28 @@ export const CoworkErrorI18nKey = {
    * 与 ModelUnavailable 分开：那条要用户**换模型**，这条与模型无关，重发就行。
    */
   AgentSelectionRequired: 'coworkErrorAgentSelectionRequired',
+  /**
+   * 客户端主动中止了这一轮（「已自动停止：…」）—— 三种硬停共用这一个 key：
+   *   - 本次对话的工具调用次数超过上限；
+   *   - 连续工具调用失败（默认 12 条）；
+   *   - 同一个工具调用被用完全相同的参数重复。
+   *
+   * 2026-12-09（Mac 测试机 1.2.4，会话 4cbe8ea8「调研一下今年春节旅游聚集地…」）：
+   * 这三句原先以**普通 assistant 正文**落库，不带 `metadata.error` / `errorKey`，
+   * 于是 `isCoworkErrorBearingMessage` 为假 —— 界面上只是一行文字，既不进输入框
+   * 上方的 warning 组件，轮头也不按失败样式显示。用户口径（2026-12-07 起一贯）：
+   * **只要是报错、是中断停止，都要走 warning 组件**。所以落库时带上 `error`（就是
+   * 那句正文本身）与本 key，交给渲染层既有的「最新的报错上抬 warning」规则接管。
+   *
+   * ⚠️ 三句正文都带**运行时数字**（上限 / 失败条数 / 重复次数），没法用 i18n 整句
+   * 替换，所以 `metadata.error` 存的是主进程拼好的原句；本 key 只用于结构化识别，
+   * 两份 i18n 表里的同名条目是给「需要一句通用说法」的场合用的，不参与落库，
+   * 也不参与 warning 标题的选取（2026-12-09 实测：三句硬停上 warning 的标题都是各自的
+   * 原句）。条目文案刻意从「任务」写起、不与三句正文共用「已自动停止」这个开头，
+   * 是为了不让它被卷进渲染层 `isNamedCauseCopy` 的前缀比对（那条比对认的是「这句话
+   * 是不是我们自己给过的判词」）—— 这里是保守起见，不是实测到的故障。
+   */
+  TurnStoppedBySystem: 'coworkErrorTurnStoppedBySystem',
 } as const;
 
 /**

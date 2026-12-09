@@ -19758,12 +19758,10 @@ this.logAssistantModelLabel(
         console.warn(
           `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.toolUseMessageIdByToolCallId.size} distinct tool calls (cap ${maxToolCalls}); stopping the turn.`,
         );
-        const runawayMessage = this.store.addMessage(sessionId, {
-          type: 'assistant',
-          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限）。建议把任务拆成几个更小的步骤再试。`,
-        });
-        this.emit('message', sessionId, runawayMessage);
-        this.stopSession(sessionId);
+        this.stopTurnWithSystemNotice(
+          sessionId,
+          `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限）。建议把任务拆成几个更小的步骤再试。`,
+        );
         return;
       }
       this.splitAssistantSegmentBeforeTool(sessionId, turn, toolCallId);
@@ -20035,9 +20033,47 @@ this.logAssistantModelLabel(
       );
       return;
     }
+    this.stopTurnWithSystemNotice(
+      sessionId,
+      `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。`,
+    );
+  }
+
+  /**
+   * 客户端主动停轮的唯一出口：落下那句「已自动停止：…」，然后停掉这一轮。
+   *
+   * 三种硬停共用（工具调用数超上限 / 连续工具调用失败 / 同参数重复调用）——
+   * 停轮文案与报错标记只在这里写一次，别再各处手写 `store.addMessage`：
+   * 2026-12-09 之前正是三处各写一遍、又都没带报错标记，于是三句「已自动停止」
+   * 在界面上全都只是一行普通文字。
+   *
+   * 为什么带 `metadata.error` + `errorKey`（2026-12-09，Mac 测试机 1.2.4 会话
+   * 4cbe8ea8）：输入框上方 warning 组件的唯一数据源，是转录里
+   * `isCoworkErrorBearingMessage` 为真的消息，而它的判据是 `type` ∈ {system,
+   * assistant} **且**带 `isError` 或 `metadata.error`。原先这条只有一句正文，
+   * 判据为假 —— 用户看到「已完成」加一行灰字，不知道这一轮是失败收场的，也拿不到
+   * 重试按钮。用户口径：**只要是报错、是中断停止，都要走 warning 组件**。带上
+   * `error` 之后，渲染层按既有的「最新的报错上抬 warning、历史的报错回到消息流
+   * 当卡片」规则自动接管，渲染侧一行不用改（与 2026-11-12 暂停通知同一做法：
+   * 带 error 文案、不带 isError）。
+   *
+   * ⚠️ 刻意**不带 `isError`**、也刻意**不动会话 status**：
+   *   - `metadata.error` 单独一项已经足够让 `isCoworkErrorBearingMessage` 为真，
+   *     不需要再叠一个标记；与上面提到的暂停通知保持同一种落库形态。
+   *   - 会话 status 由 stopSession 统一置 idle，三种硬停历来如此；这里不额外置
+   *     error，是为了不在这次改动里顺带改变左侧列表的状态显示。若要红叉，单独决策。
+   *
+   * ⚠️ 调用方**必须**在此之前先问过自愈链（maybeAutoRetryTurn）：stopSession 会写
+   * manuallyStoppedSessions，先停再问等于永远问不出「可以重试」。
+   */
+  private stopTurnWithSystemNotice(sessionId: string, content: string): void {
     const runawayMessage = this.store.addMessage(sessionId, {
       type: 'assistant',
-      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。`,
+      content,
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.TurnStoppedBySystem,
+      },
     });
     this.emit('message', sessionId, runawayMessage);
     this.stopSession(sessionId);
@@ -20282,12 +20318,10 @@ this.logAssistantModelLabel(
         + ` issued ${turn.lastToolArgsRepeatCount} times in a row with byte-identical arguments`
         + ` (stop cap ${resolveMaxIdenticalToolRepeatStop()}); stopping the turn.`,
       );
-      const runawayMessage = this.store.addMessage(sessionId, {
-        type: 'assistant',
-        content: `已自动停止：同一个工具调用被用完全相同的参数重复了 ${turn.lastToolArgsRepeatCount} 次，任务没有继续推进。请确认这一步是不是已经做完了，或调整需求后再试。`,
-      });
-      this.emit('message', sessionId, runawayMessage);
-      this.stopSession(sessionId);
+      this.stopTurnWithSystemNotice(
+        sessionId,
+        `已自动停止：同一个工具调用被用完全相同的参数重复了 ${turn.lastToolArgsRepeatCount} 次，任务没有继续推进。请确认这一步是不是已经做完了，或调整需求后再试。`,
+      );
       return true;
     }
 
@@ -22833,9 +22867,23 @@ this.logAssistantModelLabel(
         if (this.shouldDeferThinkingOnlyHintForSubagents(sessionId, turn, runId)) {
           return;
         }
+        // 2026-12-09（Mac 测试机 1.2.4 会话 4cbe8ea8）：这条提示原先只带正文，渲染层
+        // 不把它当报错 —— 界面上是对话流里一张系统提示卡，输入框上方没有 warning，
+        // 也没有重试按钮，而轮头显示的是「已完成」。用户口径：**只要是报错、是中断
+        // 停止，都要走 warning 组件**。带上 `error` 后由渲染层既有的「最新的报错上抬
+        // warning」规则接管；`errorKey` 用 ModelNoVisibleReply —— 语义正是「模型只出了
+        // 思考、没有可见回复」，渲染层对它已有一条例外（coworkActiveError.ts 的
+        // isModelNoVisibleReplyMessage → 上下文占用到 danger 档时改走「内容太长」的
+        // 提问卡片，2026-10-31 用户拍板），那条口径原样保留，这里不另起分支。
+        // ⚠️ 这一步不改会话 status：这一轮的收尾在别处已经结算，这里只补一句提示。
+        const thinkingOnlyContent = t('taskThinkingOnly');
         const hintMessage = this.store.addMessage(sessionId, {
           type: 'system',
-          content: t('taskThinkingOnly'),
+          content: thinkingOnlyContent,
+          metadata: {
+            error: thinkingOnlyContent,
+            errorKey: CoworkErrorI18nKey.ModelNoVisibleReply,
+          },
         });
         this.emit('message', sessionId, hintMessage);
         console.warn(`[OpenClawRuntime] thinking-only response detected after waiting for follow-up in session ${sessionId}.`);

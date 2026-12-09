@@ -543,6 +543,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
     coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
     coworkErrorCanvasGeometryUnresolvedNotice: '这张图的排版可能还有问题（如节点重叠、连线未接上），可以让我重新画一版。',
+    // 客户端主动中止了这一轮（三种「已自动停止」硬停共用，见 CoworkErrorI18nKey.TurnStoppedBySystem）。
+    // 落库的那句带运行时数字，由 openclawRuntimeAdapter 拼好写进 metadata.error，不走这里；
+    // 本条只给需要一句通用说法的场合，不参与 warning 标题的选取（标题是落库的那句原文）。
+    // 文案从「任务」写起、不与三句正文共用「已自动停止」这个开头（见枚举里的说明）。
+    // ⚠️ 与 renderer 侧一字不差。
+    coworkErrorTurnStoppedBySystem: '任务没能继续推进，已被系统中止。可以重试，或者换一种说法再试。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题（这个对话）、能做什么（重试）、
     // 重试也不行时的退路（新建对话）。**刻意不写「模型」「网络」**——它俩都不是原因，
@@ -1239,7 +1245,11 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
     coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
     coworkErrorCanvasGeometryUnresolvedNotice: 'The layout of this diagram may still have problems (such as overlapping nodes or unconnected lines). You can ask me to draw it again.',
-    // The engine refused a session key that carries no agent namespace (an old conversation
+    // The client stopped this turn (shared by the three "stopped automatically" hard stops; see
+    // CoworkErrorI18nKey.TurnStoppedBySystem). The stored sentence carries runtime numbers and is
+    // written to metadata.error by the main process; this entry is the generic wording only.
+    // Keep identical to renderer/services/i18n.ts.
+    coworkErrorTurnStoppedBySystem: 'The task could not make progress and was stopped by the system. You can retry, or try rephrasing the request.',
     // whose claude_session_id is still a bare uuid on a multi-agent machine). Says only what
     // the user can act on: which conversation, retry, and the fallback if retrying fails.
     // Deliberately says nothing about models or the network — neither is the cause.

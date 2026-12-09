@@ -135,6 +135,117 @@ describe('模型响应超时的中性提示（2026-12-07）', () => {
   });
 });
 
+/**
+ * 【2026-12-09 现场】Mac 测试机 1.2.4，会话「调研一下今年春节旅游聚集地…」。
+ *
+ * 两种「这一轮没成功收场」的提示，主进程原先都只落一句正文、不带 metadata.error：
+ *   - 「已自动停止：连续 12 次工具调用失败…」（三种硬停之一，落成普通 assistant 正文）；
+ *   - 「[模型未输出内容] 模型已完成思考但未生成可见回复…」（落成 system 提示）。
+ * 渲染层因此不把它们当报错：前者是一行灰字，后者是对话流里一张提示卡，输入框上方
+ * 都没有 warning，也没有重试按钮。
+ *
+ * 用户口径：只要是报错、是中断停止，都要走 warning 组件。
+ * 修复在主进程（落库时带 metadata.error + errorKey），渲染层判定一行没改 ——
+ * 这组用例用**与主进程落库逐字段一致**的消息形态，钉住「确实会被接住」。
+ * 对应的主进程用例见 openclawRuntimeAdapter.test.ts：
+ *   - the consecutive-failure hard stop is stored as an error …
+ *   - the thinking-only hint is stored as an error …
+ */
+const systemStoppedTurn = (id: string, content: string): CoworkMessage => message({
+  id,
+  type: 'assistant',
+  content,
+  // 与 openclawRuntimeAdapter.stopTurnWithSystemNotice 逐字段一致。
+  metadata: { error: content, errorKey: CoworkErrorI18nKey.TurnStoppedBySystem },
+});
+
+const thinkingOnlyHint = (id: string): CoworkMessage => {
+  const content = '[模型未输出内容] 模型已完成思考但未生成可见回复。你可以继续对话，让模型重新输出结果。';
+  return message({
+    id,
+    type: 'system',
+    content,
+    // 与 openclawRuntimeAdapter.completeDeferredChatFinalNow 的提示分支逐字段一致。
+    metadata: { error: content, errorKey: CoworkErrorI18nKey.ModelNoVisibleReply },
+  });
+};
+
+describe('系统中止这一轮的提示走 warning（2026-12-09）', () => {
+  test('「已自动停止」是报错：带 metadata.error，被认作「这一轮失败了」', () => {
+    const stopped = systemStoppedTurn(
+      'm-stopped',
+      '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。',
+    );
+    expect(isCoworkErrorBearingMessage(stopped)).toBe(true);
+  });
+
+  test('三种「已自动停止」都是报错 —— 不靠整句文案比对，靠 errorKey + metadata.error', () => {
+    const copies = [
+      '已自动停止：本次对话的工具调用次数超过上限（200 次系统上限）。建议把任务拆成几个更小的步骤再试。',
+      '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。',
+      '已自动停止：同一个工具调用被用完全相同的参数重复了 20 次，任务没有继续推进。请确认这一步是不是已经做完了，或调整需求后再试。',
+    ];
+    for (const copy of copies) {
+      expect(isCoworkErrorBearingMessage(systemStoppedTurn(`m-${copies.indexOf(copy)}`, copy))).toBe(true);
+    }
+  });
+
+  test('它是最新消息时上抬 warning：标题是那句原文，重试重发上一条用户消息', () => {
+    const copy = '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。';
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地及大家出行的热潮，数据类的给我对应的图表展示' }),
+      message({ id: 't1', type: 'tool_use', content: 'Using tool: tool_call', metadata: { toolUseId: 'c1', toolName: 'tool_call' } }),
+      systemStoppedTurn('m-stopped', copy),
+    ]);
+    expect(active).not.toBeNull();
+    expect(active?.messageId).toBe('m-stopped');
+    // 正文带运行时数字，标题就是落库的那句原文，不走 i18n 整句替换。
+    expect(active?.title).toBe(copy);
+    expect(active?.retryPrompt).toBe('调研一下今年春节旅游聚集地及大家出行的热潮，数据类的给我对应的图表展示');
+    // 不属于输出上限 / 上下文溢出那几种形态 —— 那些会被换成提问卡片，不该落到这里。
+    expect(active?.outputLimitStopped).toBe(false);
+    expect(active?.contextOverflow).toBe(false);
+    expect(active?.modelNoVisibleReply).toBe(false);
+  });
+
+  test('修复前的形态（只有正文、不带报错标记）仍然不是报错 —— 钉住修复前后的差别', () => {
+    const legacy = message({
+      id: 'm-legacy',
+      type: 'assistant',
+      content: '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。',
+      metadata: { stoppedByUser: true },
+    });
+    expect(isCoworkErrorBearingMessage(legacy)).toBe(false);
+    // 存量会话里修复前落的那条不会突然弹 warning（它没有报错标记）。
+    expect(resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下' }),
+      legacy,
+    ])).toBeNull();
+  });
+
+  test('之后用户又发了消息 → 它成为历史，warning 收掉', () => {
+    expect(resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下' }),
+      systemStoppedTurn('m-stopped', '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。'),
+      message({ id: 'u2', type: 'user', content: '换一种问法再试' }),
+    ])).toBeNull();
+  });
+
+  test('「[模型未输出内容]」是报错，最新时上抬 warning', () => {
+    const hint = thinkingOnlyHint('m-thinking');
+    expect(isCoworkErrorBearingMessage(hint)).toBe(true);
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+      hint,
+    ]);
+    expect(active?.messageId).toBe('m-thinking');
+    // 归到「模型只出了思考、没有可见回复」这一类：上下文占用到 danger 档时，
+    // CoworkSessionDetail 会据此改走「内容太长」的提问卡片（2026-10-31 用户拍板，口径不变）。
+    expect(active?.modelNoVisibleReply).toBe(true);
+    expect(active?.retryPrompt).toBe('调研一下今年春节旅游聚集地');
+  });
+});
+
 const idleTimeoutError = (id: string): CoworkMessage => message({
   id,
   type: 'system',

@@ -9324,6 +9324,58 @@ test('deferred thinking-only hint still inserts when extra runs were bound befor
   }
 });
 
+// 2026-12-09 Mac 测试机 1.2.4（会话 4cbe8ea8）：界面显示「已完成」+ 一张「[模型未输出内容]」
+// 提示卡，输入框上方没有 warning、没有重试按钮。原因：这条提示只带正文，渲染层
+// isCoworkErrorBearingMessage 判不出它是报错。用户口径：只要是报错、是中断停止，都要走
+// warning 组件 —— 落库时带上 error 与 errorKey（ModelNoVisibleReply：模型只出了思考、
+// 没有可见回复，语义正好对应），渲染层按既有规则接管。
+test('the thinking-only hint is stored as an error so the renderer can lift it into the warning bar', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '查考勤', timestamp: 1, metadata: {} },
+      {
+        id: 'msg-2',
+        type: 'tool_use',
+        content: 'Using tool: sessions_spawn',
+        timestamp: 2,
+        metadata: { toolUseId: 'call-spawn-1', toolName: 'sessions_spawn' },
+      },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '查考勤' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    turn.toolUseMessageIdByToolCallId.set('call-spawn-1', 'msg-2');
+    turn.pendingThinkingOnlyHint = true;
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+    adapter.deferChatFinalCompletion(session.id, turn, 'run-1');
+    vi.spyOn(adapter.subagentTracker, 'listSubagentRuns').mockReturnValue([]);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const hint = session.messages.find((message) => message.content === t('taskThinkingOnly'));
+    expect(hint).toBeDefined();
+    expect(hint?.type).toBe('system');
+    expect(hint?.metadata).toEqual({
+      error: t('taskThinkingOnly'),
+      errorKey: CoworkErrorI18nKey.ModelNoVisibleReply,
+    });
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
 // 2026-11-19（诊断包 9ebe5e6d「明天的天气」，1.1.2 客户机）：chat error 已记录
 // （handleChatError 入口记账）但被中途吞掉 —— 不落错误条、不重发、不清理 turn。
 // 那次现场 60s 兜底把这轮误判成 thinking-only 中性提示 + completed，真因
@@ -12645,6 +12697,62 @@ describe('runaway consecutive-tool-error handoff (ff852ae0)', () => {
     expect(h.runTurnSpy).not.toHaveBeenCalled();
     expect(h.session.messages.some(message =>
       message.type === 'assistant' && String(message.content).includes('已自动停止'))).toBe(true);
+  });
+
+  // 2026-12-09 Mac 测试机 1.2.4（会话 4cbe8ea8「调研一下今年春节旅游聚集地…」）：连续
+  // 12 条工具失败后硬停，界面上只有一行灰字「已自动停止：连续 12 次工具调用失败…」——
+  // 输入框上方没有 warning、没有重试按钮。原因：这条以普通 assistant 正文落库，不带
+  // metadata.error / errorKey，渲染层 isCoworkErrorBearingMessage 判不出它是报错。
+  // 用户口径：只要是报错、是中断停止，都要走 warning 组件。
+  test('the consecutive-failure hard stop is stored as an error so the renderer can lift it into the warning bar', () => {
+    const h = createRunawayHarness('run-runaway-stop-error-bearing');
+    h.turn.mediaGenerationTurn = true;
+    h.turn.mediaGenerationProduced = true;
+
+    h.gated.stopTurnOnConsecutiveToolErrors(h.session.id, h.turn);
+
+    const stopped = h.session.messages.find(message => String(message.content).includes('已自动停止'));
+    expect(stopped).toBeDefined();
+    expect(String(stopped?.content)).toContain('连续 12 次工具调用失败');
+    expect(stopped?.type).toBe('assistant');
+    // 与 2026-11-12 暂停通知同一种落库形态：带 error 文案、不带 isError。
+    // errorKey 是三种硬停共用的结构化标记 —— 渲染侧按 key 识别，不按整句文案比对。
+    expect(stopped?.metadata).toEqual({
+      error: String(stopped?.content),
+      errorKey: CoworkErrorI18nKey.TurnStoppedBySystem,
+    });
+  });
+
+  test('every kind of hard stop goes out through the same error-bearing exit', () => {
+    // 三种硬停共用 stopTurnWithSystemNotice。修复前三处各写一遍 store.addMessage，
+    // 三处都漏了报错标记 —— 这里直接调这个出口，钉住「不管哪一种，落库形态都一样」。
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {}) as unknown as {
+      stopTurnWithSystemNotice(sessionId: string, content: string): void;
+      stopSession(sessionId: string): void;
+    };
+    vi.spyOn(adapter, 'stopSession').mockImplementation(() => undefined);
+
+    const copies = [
+      '已自动停止：本次对话的工具调用次数超过上限（200 次系统上限）。建议把任务拆成几个更小的步骤再试。',
+      '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。',
+      '已自动停止：同一个工具调用被用完全相同的参数重复了 20 次，任务没有继续推进。请确认这一步是不是已经做完了，或调整需求后再试。',
+    ];
+    for (const copy of copies) adapter.stopTurnWithSystemNotice(session.id, copy);
+
+    const stoppedMessages = session.messages.filter(message =>
+      message.metadata?.errorKey === CoworkErrorI18nKey.TurnStoppedBySystem);
+    expect(stoppedMessages.map(message => message.content)).toEqual(copies);
+    for (const message of stoppedMessages) {
+      // 正文里带运行时数字，所以 error 存的就是这句原文，不走 i18n 整句替换。
+      expect(message.type).toBe('assistant');
+      expect(message.metadata?.error).toBe(message.content);
+      expect(message.metadata?.isError).not.toBe(true);
+    }
+    // 停轮动作照旧：出口每被调一次就停一次（stopSession 在这里被打桩，只数次数）。
+    expect(vi.mocked(adapter.stopSession)).toHaveBeenCalledTimes(copies.length);
   });
 
   test('non-media turn is re-driven through the unified recovery chain', async () => {

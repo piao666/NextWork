@@ -2737,6 +2737,11 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     coworkErrorModelResponseTimeoutNotice: '模型响应超时，稍后再试，或更换其他模型。',
     coworkErrorNetworkErrorNotice: '连接中断，稍后再试，或更换其他模型。',
     coworkErrorCanvasGeometryUnresolvedNotice: '这张图的排版可能还有问题（如节点重叠、连线未接上），可以让我重新画一版。',
+    // 客户端主动中止了这一轮（三种「已自动停止」硬停共用，见 CoworkErrorI18nKey.TurnStoppedBySystem）。
+    // 落库的那句带运行时数字，由主进程拼好写进 metadata.error，不走这里；本条也不参与
+    // warning 标题的选取。文案从「任务」写起（见枚举里的说明）。
+    // ⚠️ 与 main 侧一字不差。
+    coworkErrorTurnStoppedBySystem: '任务没能继续推进，已被系统中止。可以重试，或者换一种说法再试。',
     // 引擎拒收了一条没有 agent 归属的会话 key（多 agent 机器上的老会话，claude_session_id
     // 里还是裸 uuid）。文案只讲用户能验证的三件事：谁的问题、能做什么、退路是什么。
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
@@ -7782,6 +7787,10 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     coworkErrorModelResponseTimeoutNotice: 'The model response timed out. Try again later, or switch to a different model.',
     coworkErrorNetworkErrorNotice: 'The connection was interrupted. Try again later, or switch to a different model.',
     coworkErrorCanvasGeometryUnresolvedNotice: 'The layout of this diagram may still have problems (such as overlapping nodes or unconnected lines). You can ask me to draw it again.',
+    // The client stopped this turn (shared by the three "stopped automatically" hard stops; see
+    // CoworkErrorI18nKey.TurnStoppedBySystem). The stored sentence carries runtime numbers and is
+    // written to metadata.error by the main process. Keep identical to main/i18n.ts.
+    coworkErrorTurnStoppedBySystem: 'The task could not make progress and was stopped by the system. You can retry, or try rephrasing the request.',
     // The engine refused a session key that carries no agent namespace. Keep identical to
     // the main-process copy; see CoworkErrorI18nKey.AgentSelectionRequired.
     coworkErrorAgentSelectionRequired: 'This conversation\'s engine session binding is no longer valid, so the message could not be sent. Select "Retry" to send it again; if it keeps failing, start a new conversation.',
