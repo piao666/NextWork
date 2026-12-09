@@ -129,6 +129,22 @@ describe('tool-free model transport', () => {
     } finally { timeout.mockRestore(); }
   });
 
+  // 2026-12-08 诊断包「流程图」：本机断网时 net.fetch 抛 Chromium 的连接错误，原先被统一包成
+  // ModelFailed，调用方分不清「本机断网」与「服务端报错」。
+  test('本机断网（Chromium 连接错误）：抛 ModelNetworkError 并带上传输错误码，而不是笼统的 ModelFailed', async () => {
+    mocks.fetch.mockRejectedValue(Object.assign(new Error('net::ERR_INTERNET_DISCONNECTED'), { code: 'ERR_INTERNET_DISCONNECTED' }));
+    const generate = createDistillationModelClient(() => {});
+    await expect(generate({ system: 'instructions', input: 'data', signal: new AbortController().signal }))
+      .rejects.toMatchObject({ name: 'ModelNetworkError', transportCode: 'ERR_INTERNET_DISCONNECTED' });
+  });
+
+  test('本机断网：错误对象上没有 code 时，按 message 里的 Chromium 错误码识别', async () => {
+    mocks.fetch.mockRejectedValue(new Error('net::ERR_NETWORK_CHANGED'));
+    const generate = createDistillationModelClient(() => {});
+    await expect(generate({ system: 'instructions', input: 'data', signal: new AbortController().signal }))
+      .rejects.toMatchObject({ name: 'ModelNetworkError', transportCode: 'ERR_NETWORK_CHANGED' });
+  });
+
   test('resolves the explicitly selected model and preserves it across retries', async () => {
     const generate = createDistillationModelClient(() => {});
     await generate({ system: 'instructions', input: 'data', signal: new AbortController().signal, selectedModel: 'openai/test-model' });

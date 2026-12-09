@@ -6,7 +6,10 @@
  * 依赖全部注入（模型调用、会话解析、本轮原模型），本文件不碰 electron，方便单测。
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { CanvasLayoutLimits } from '../../../shared/canvas/constants';
+import { networkTransportCode } from '../../agentDistillation/errors';
 import {
   type CanvasBriefContext,
   countConnectorRoutingIssues,
@@ -19,6 +22,7 @@ import { fixWidgetBarScale } from './widgetBarScaleFix';
 import { carryOverChartColors, fixWidgetChartColors } from './widgetChartColorFix';
 import { fixWidgetChartKind } from './widgetChartKindFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
+import { fixWidgetDecisionBranchStyles } from './widgetDecisionBranchStyleFix';
 import { fixWidgetDualAxisScale, fixWidgetLineAxisScale, fixWidgetSingleAxisBarScale } from './widgetDualAxisFix';
 import { compactWidgetFlowRows } from './widgetFlowRowCompact';
 import { fixWidgetGroupedBarLayout } from './widgetGroupedBarLayout';
@@ -93,6 +97,13 @@ export type WidgetRenderServiceDeps = {
   /** 单个模型的生成超时。 */
   attemptTimeoutMs?: number;
   /**
+   * 出图途中本机网络断开时，等多少毫秒再重试一次同一个模型。不传 = 5 秒。
+   * 2026-12-08 诊断包「流程图」：出图途中本机断网约 5 秒，原先网络错误与普通失败同样处理，
+   * 立刻换备用模型，同一个网络下必然再失败一次，最后用户看到的是「出图服务返回异常」。
+   * 只认「请求没发到服务端」的连接类错误；服务端真的返回了 503 时照旧换模型。
+   */
+  networkRetryDelayMs?: number;
+  /**
    * 开思考那一轮的超时（不传 = 同 attemptTimeoutMs）。思考把预算烧光时不会提前告知
    * （非流式请求），只能靠超时止损；到点后同模型关思考重试。
    */
@@ -128,6 +139,15 @@ export type WidgetRenderServiceDeps = {
 };
 
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 75_000;
+/** 本机网络断开时，重试前等待的时间（用户要求：五秒之后重试）。 */
+const DEFAULT_NETWORK_RETRY_DELAY_MS = 5_000;
+/**
+ * 网络重试仍失败时交给主模型的话术：原样转述给用户，不要意译成「出图服务异常」。
+ * 2026-12-08 诊断包「流程图」：本机断网被说成「出图服务返回异常」，排查方向被带偏到后端。
+ */
+const WIDGET_RENDER_NETWORK_HINT = '这是用户设备当前的网络问题，不是出图服务故障：'
+  + '请直接告诉用户「这张图暂时没能画出来，刚才绘制时网络连接中断，请检查网络连接（Wi-Fi 或代理）后重试」，'
+  + '不要说「出图服务返回异常 / 不可用」，不要立即用同一份说明书再调用 show_widget。';
 /**
  * 同轮重画总时限。2026-11-26 诊断包 32374e3b：看板第一版已画好（118 秒），几何重驱打回重画，
  * 重画按候选链 150 + 150 + 300 秒逐个超时，用户干等整整 10 分钟才拿到「没能生成」；
@@ -471,6 +491,7 @@ export class WidgetRenderService {
     );
 
     const attemptTimeoutMs = this.deps.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+    const networkRetryDelayMs = this.deps.networkRetryDelayMs ?? DEFAULT_NETWORK_RETRY_DELAY_MS;
     // 总时限：同轮重画用 sameTurnRedrawBudgetMs（上一版问题太多、开思考重画时用
     // thoroughRedrawBudgetMs；到点都退回上一版），其余用 renderBudgetMs（不传不限）。
     // 每次尝试与修复的超时都截到剩余时间以内。
@@ -483,8 +504,12 @@ export class WidgetRenderService {
     const remainingBudgetMs = () => (deadline == null ? Infinity : deadline - Date.now());
     let budgetExhausted = false;
     const failures: string[] = [];
+    // 本机网络错误：每个候选模型只等 networkRetryDelayMs 重试一次；重试仍失败就不再换下一个模型
+    //（它们走同一个网络），直接告诉主模型是本机网络问题。networkFailure 在循环外读取，所以声明在外面。
+    let networkRetried = false;
+    let networkFailure: string | null = null;
     for (const modelRef of chain) {
-      if (budgetExhausted) break;
+      if (budgetExhausted || networkFailure) break;
       // 同一个模型最多两轮：第一轮按 shouldThink 的判定；开思考的那一轮若把思考预算烧光
       // （输出被截断 / 超时），第二轮在同一个模型上关思考重来，而不是直接回落到慢得多的
       // 原模型（2026-11-22 实测：截断白等 166–228 秒，回落 qwen 又 200–300 秒甚至超时）。
@@ -619,6 +644,9 @@ export class WidgetRenderService {
           // 文字按字母基线写在色块中心线上，整排色块看着浮在字上方）。
           const legendAlign = alignWidgetLegends(code);
           code = legendAlign.code;
+          // 所有精确「否」标签与其唯一对应的判定出边统一改为异常红色虚线。
+          const decisionBranchStyle = fixWidgetDecisionBranchStyles(code);
+          code = decisionBranchStyle.code;
           // 连线压在文字上（泳道名、分支标签）的那一段用遮罩挖掉，不挪坐标（见 widgetLabelLineGap，
           // 2026-11-27「采购申请审批泳道图」）。放在几何修复之前：挖空后不再算压线，不为此白跑一轮修复；
           // 修复版同样会再挖一次。
@@ -649,6 +677,29 @@ export class WidgetRenderService {
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
         } catch (error) {
+          // 本机网络错误（断网、网络切换）：等 networkRetryDelayMs 后重试同一个模型一次。换备用模型
+          // 没有用 —— 它们走同一个网络。2026-12-08 诊断包「流程图」：出图途中断网 5 秒，flash 失败后
+          // 立刻换 pro，pro 1.4 秒后又失败。只认「请求没发到服务端」的连接类错误。
+          const transportCode = signal?.aborted ? undefined : networkTransportCode(error);
+          if (transportCode) {
+            networkFailure = `${modelRef}: 网络连接失败（${transportCode}）`;
+            if (networkRetried) break;
+            networkRetried = true;
+            log(`[WidgetRender] ${modelRef} 出图请求遇到本机网络错误（${transportCode}），${Math.round(networkRetryDelayMs / 1000)} 秒后重试。`);
+            // 等待期间只响应「用户取消」，不受单次出图超时约束。
+            try {
+              await delay(networkRetryDelayMs, undefined, signal ? { signal } : undefined);
+            } catch {
+              return { action: 'block', reason: '出图已取消。' };
+            }
+            if (signal?.aborted) return { action: 'block', reason: '出图已取消。' };
+            if (remainingBudgetMs() <= 0) {
+              budgetExhausted = true;
+              networkFailure = null;
+              break;
+            }
+            continue;
+          }
           // 我们自己的单次超时掐断的，写明「超时 N 秒」：原先只有 `cancelled`，主模型把它
           // 意译成「出图服务当前不可用」（2026-11-26 诊断包 dff1fab5）。
           const timedOut = attemptSignal.aborted && !signal?.aborted;
@@ -662,6 +713,14 @@ export class WidgetRenderService {
           log(`[WidgetRender] ${modelRef} 思考预算耗尽，同模型关思考重试。`);
         }
       }
+    }
+    if (networkFailure) {
+      // 第一次网络错误 → 等待后重试 → 仍失败：不再换模型，直接告诉主模型是本机网络问题。
+      return {
+        action: 'block',
+        reason: `图表生成失败（${networkFailure}；已自动重试一次，仍然失败）。`
+          + WIDGET_RENDER_NETWORK_HINT,
+      };
     }
     if (budgetExhausted && budgetMs != null) {
       failures.push(`${fastRedraw ? '同轮重画' : '出图'}总时限 ${Math.round(budgetMs / 1000)} 秒已用完（超时）`);
@@ -770,10 +829,12 @@ export class WidgetRenderService {
       scaled = fixWidgetDualAxisScale(scaled).code;
       scaled = fixWidgetLineAxisScale(scaled).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
-      const code = gapWidgetLabelLines(alignWidgetLegends(fixWidgetPieShape(
+      const shaped = alignWidgetLegends(fixWidgetPieShape(
         fixWidgetPieBounds(fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code).code,
         [options.title, options.brief].filter(Boolean).join('\n'),
-      ).code).code).code;
+      ).code).code;
+      const decisionBranchStyle = fixWidgetDecisionBranchStyles(shaped).code;
+      const code = gapWidgetLabelLines(decisionBranchStyle).code;
       const snapped = snappedResult.snapped;
       const afterIssues = severeIssuesOf(code, options.briefContext);
       const after = afterIssues.length;

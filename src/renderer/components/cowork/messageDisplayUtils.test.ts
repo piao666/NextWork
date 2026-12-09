@@ -25,7 +25,6 @@ import {
   getToolActivityDetail,
   getToolActivityText,
   getToolDisplayName,
-  type ToolGroupItem,
   getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
@@ -46,6 +45,7 @@ import {
   stripCanvasEmbedMarkers,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
+  type ToolGroupItem,
 } from './messageDisplayUtils';
 
 test('centers the shared conversation and composer column with an 800px maximum width', () => {
@@ -1657,11 +1657,23 @@ test('resolveCanvasEmbedPayload: drops unknown non-id refs instead of rendering 
   const [segment] = splitAssistantContentByCanvasEmbeds('[embed ref="login_flow_main" title="别的图" /]');
   if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
   expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
-  // 真实文档 id 即使本轮没有对应工具结果（例如引用历史图）也照常渲染。
-  const realId = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
-  const [idSegment] = splitAssistantContentByCanvasEmbeds(`[embed ref="${realId}" /]`);
-  if (idSegment.kind !== 'canvas') throw new Error('expected canvas segment');
-  expect(resolveCanvasEmbedPayload(idSegment.payload, [])?.viewId).toBe(realId);
+});
+
+// 2026-12-08（诊断包 4e27a36c）：数据平台那一轮零 show_widget，正文照抄上一轮的 view.id。
+// 原先「真实 id 形态」一律当引用历史图放行，新标题配旧图（公司层级图）。
+test('resolveCanvasEmbedPayload: drops a real view.id that this turn did not produce', () => {
+  const previousTurnId = 'cv_9d21f650fe914b9fad68b25f9606785d';
+  const [segment] = splitAssistantContentByCanvasEmbeds(
+    `[embed ref="${previousTurnId}" title="数据平台五层能力分层图" height="420" /]`,
+  );
+  if (segment.kind !== 'canvas') throw new Error('expected canvas segment');
+  expect(resolveCanvasEmbedPayload(segment.payload, [])).toBeNull();
+  // 本轮有别的卡片、但都对不上时同样不渲染。
+  const otherId = 'cv_a229caa730a648bf9ca63e1ed0f2cd53';
+  expect(resolveCanvasEmbedPayload(segment.payload, [{
+    payload: { url: `/__openclaw__/canvas/documents/${otherId}/index.html`, viewId: otherId, title: '别的图' },
+    aliases: ['别的图'],
+  }])).toBeNull();
 });
 
 // 2026-11-25（会话 5971c6c1「缅甸呢」）：本轮没调 show_widget，正文写了
@@ -1702,11 +1714,11 @@ test('resolveCanvasEmbedPayload: maps a mistyped view.id back to this turn\'s ca
     expect(resolved?.url).toBe(`/__openclaw__/canvas/documents/${realId}/index.html`);
     expect(resolved?.preferredHeight).toBe(300);
   }
-  // 与本轮卡片都差很远的真实 id 仍按「引用历史图」放行，不会被误映射。
+  // 与本轮卡片都差很远的真实 id 不会被误映射，也不再当「引用历史图」放行（诊断包 4e27a36c）。
   const historyId = 'cv_e940905e6906474081e73a9a68591aa4';
   const [history] = splitAssistantContentByCanvasEmbeds(`[embed ref="${historyId}" /]`);
   if (history.kind !== 'canvas') throw new Error('expected canvas segment');
-  expect(resolveCanvasEmbedPayload(history.payload, sources)?.viewId).toBe(historyId);
+  expect(resolveCanvasEmbedPayload(history.payload, sources)).toBeNull();
 });
 
 // 2026-11-20 测试包实锤：「查看（」——命令里抠出来的 target 只剩一个全角开括号，

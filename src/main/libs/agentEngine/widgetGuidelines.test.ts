@@ -140,6 +140,22 @@ describe('resources/widget-guidelines 实际资源', () => {
     expect(interactive).toContain('sr-only');
   });
 
+  test('diagram 模块规定所有精确“否”标签与对应出边统一使用异常样式', () => {
+    const diagram = readGuidelineModule(realDir, 'diagram') ?? '';
+    expect(diagram).toContain('所有精确标签「否」都视为异常分支，无例外');
+    expect(diagram).toContain('两者都用 `var(--viz-danger)`');
+    expect(diagram).toContain('该出边必须加 `stroke-dasharray: 4 3`');
+    expect(diagram).toContain('正常「是」分支保持 `var(--viz-blue-500)` 蓝色实线');
+  });
+
+  test('diagram 模块把状态、动作和独立转移分开，并允许可重新打开的关闭状态有出边', () => {
+    const diagram = readGuidelineModule(realDir, 'diagram') ?? '';
+    expect(diagram).toContain('状态只能放在节点框内，动作只能写在转移线上');
+    expect(diagram).toContain('`来源 --动作--> 目标`');
+    expect(diagram).toContain('禁止不同转移共用线段、回退总线或中途汇线');
+    expect(diagram).toContain('「已关闭」若存在「重新打开」出边，就不是终态');
+  });
+
   test('chart 模块要求查色卡表，且禁止外部图表库', () => {
     const chart = readGuidelineModule(realDir, 'chart') ?? '';
     expect(chart).toContain('Chart.js');

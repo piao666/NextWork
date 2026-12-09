@@ -538,6 +538,18 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(built).toContain('**不画初始实心圆、不画终态双圈**');
   });
 
+  test('状态机说明书逐条写来源、动作、目标，出图禁止动作节点和共享转移线路', () => {
+    const brief = buildTurnCapabilityPrompt({ prompt: '画一个订单状态机', widgetRenderDelegated: true });
+    expect(brief).toContain('每条状态转移必须写成 `来源 --动作--> 目标`');
+    expect(brief).toContain('状态只能放在节点框内，动作只能写在转移线上');
+    expect(brief).toContain('不得为了排版改箭头方向或目标');
+
+    const render = buildWidgetRenderSystemPrompt(null);
+    expect(render).toContain('每条状态转移单独使用一根 `<path>` / `<polyline>`');
+    expect(render).toContain('不同转移不得共用线段、回退总线或中途汇线');
+    expect(render).toContain('「已关闭」若有「重新打开」出边就不是终态');
+  });
+
   // 2026-11-25 用户拍板「泳道图改横向泳道」（「下单到支付完成主流程」13 节点画到 680×872）。
   test('泳道图横排版式：横向泳道、换泳道不换列、不画回退线、高度按泳道数算', () => {
     const built = buildTurnCapabilityPrompt({ prompt: '画一个退货流程泳道图' });

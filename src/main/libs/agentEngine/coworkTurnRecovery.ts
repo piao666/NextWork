@@ -802,7 +802,8 @@ export function buildTurnRecoveryDirective(
   const danglingEmbedHint = danglingRefs.length
     ? [
       `【图没有生成】上一轮正文里的 embed 标记引用了不存在的卡片：${danglingRefs.map(ref => `\`${ref}\``).join('、')}。`
-      + '这些 id 不是本轮 `show_widget` 返回的，也没有对应的文档，界面上显示为加载失败。'
+      + '这些 id 不是本轮 `show_widget` 返回的（可能是以前回答里的图，也可能是编造的），界面上不会显示。'
+      + '以前回答里的图画的是以前的问题，不能拿来回答这一轮。'
       + '如果这张图仍然需要，请先调用 `show_widget` 生成它，再用工具返回的 `view.id` 写 embed；'
       + '如果不需要图，就删掉这条 embed 标记，只保留文字。',
     ]
@@ -1493,30 +1494,31 @@ export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference
  *
  * 一处引用算「能落地」，满足任一即可（与 renderer 的 resolveCanvasEmbedPayload 对齐，
  * 那边能映射上的，这里一律不打回）：
- *   1. ref 是本轮 show_widget 返回的 view.id；
- *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
- *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
- *   4. ref 是真实 id 形态、与本轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
+ *   1. ref 是本用户轮 show_widget 返回的 view.id —— 本跳（turnViewIds）或几何重驱前的
+ *      那几跳（userTurnViewIds，重驱轮复用未点名的原图）；
+ *   2. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
+ *   3. ref 是真实 id 形态、与本用户轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
  *      findNearCanvasDocumentId 映射回原卡片；2026-11-27 诊断包 050614b3）。
  *
- * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
- * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
+ * 2026-12-08（诊断包 4e27a36c）：原先还有一条「真实 id 形态且文档在盘上 → 引用历史图」。
+ * 数据平台那一轮模型零 show_widget，正文照抄上一轮的 `cv_9d21…`；文档在盘上，判据放行，
+ * renderer 也放行，界面上「数据平台五层能力分层图」里装的是公司层级图。以前轮次的图
+ * 回答的是以前的问题，不能拿来回答这一轮，所以这条删掉，按悬空打回补画。
  */
 export function findDanglingCanvasEmbedRefs(
   references: CanvasEmbedReference[],
   context: {
     turnViewIds: ReadonlySet<string>;
+    userTurnViewIds: ReadonlySet<string>;
     turnAliases: ReadonlySet<string>;
-    isRealDocumentId: (ref: string) => boolean;
-    documentExists: (ref: string) => boolean | undefined;
   },
 ): string[] {
+  const knownViewIds = new Set([...context.turnViewIds, ...context.userTurnViewIds]);
   const dangling: string[] = [];
   for (const { ref, title } of references) {
-    if (context.turnViewIds.has(ref)) continue;
+    if (knownViewIds.has(ref)) continue;
     if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
-    if (findNearCanvasDocumentId(ref, context.turnViewIds)) continue;
-    if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
+    if (findNearCanvasDocumentId(ref, knownViewIds)) continue;
     if (!dangling.includes(ref)) dangling.push(ref);
   }
   return dangling;

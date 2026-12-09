@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { LOGIN_THROUGH_NODE_SVG } from './canvasLoginThroughNode.test.helpers';
 import { LOGIN_CLEAN_SVG, LOGIN_REDRAW_BRIEF, LOGIN_REDRAW_SVG } from './widgetBriefCoverage.test.helpers';
+import { fixWidgetDecisionBranchStyles } from './widgetDecisionBranchStyleFix';
 import {
   PHONE_FLOW_FIRST_BRIEF,
   PHONE_FLOW_FIRST_SVG,
@@ -98,6 +99,67 @@ describe('WidgetRenderService', () => {
     expect(reason).toContain('超时（0 秒未出图）');
     expect(reason).toContain('不是出图服务不可用');
     expect(reason).not.toContain('cancelled');
+  });
+
+  // 2026-12-08 诊断包「流程图」：出图途中本机断网约 5 秒，HTTP 503 是本机代理自己包出来的，
+  // 不是服务端返回的；原先立刻换备用模型，同一个网络下必然再失败一次。
+  describe('出图途中本机断网：等 5 秒重试一次，仍失败提示检查网络（2026-12-08 诊断包「流程图」）', () => {
+    const networkError = () => Object.assign(new Error('net::ERR_INTERNET_DISCONNECTED'), { code: 'ERR_INTERNET_DISCONNECTED' });
+
+    test('首次网络错误：等 5 秒后在同一个模型上重试，不换备用模型', async () => {
+      const generate = vi.fn()
+        .mockRejectedValueOnce(networkError())
+        .mockResolvedValueOnce(`\`\`\`svg\n${SVG}\n\`\`\``);
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/kimi-k3',
+        getSystemPrompt: () => 'SYSTEM',
+        shouldThink: () => false,
+        networkRetryDelayMs: 0,
+      });
+      const result = await service.handle(request('画图'));
+      expect(result).toMatchObject({ action: 'replace', model: FLASH });
+      expect(generate.mock.calls.map(call => call[0].modelRef)).toEqual([FLASH, FLASH]);
+    });
+
+    test('重试仍网络错误：不再换备用模型，block 并提示用户检查网络', async () => {
+      const generate = vi.fn().mockRejectedValue(networkError());
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/kimi-k3',
+        getSystemPrompt: () => 'SYSTEM',
+        shouldThink: () => false,
+        networkRetryDelayMs: 0,
+      });
+      const result = await service.handle(request('画图'));
+      expect(result.action).toBe('block');
+      const reason = (result as { reason: string }).reason;
+      expect(reason).toContain('网络连接失败（ERR_INTERNET_DISCONNECTED）');
+      expect(reason).toContain('请检查网络连接');
+      // 提示里引用了「不要说出图服务返回异常」这句禁令，所以只断言它没有被当成失败原因。
+      expect(reason).not.toMatch(/出图服务(返回异常|不可用)[。，；]/);
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(generate.mock.calls.every(call => call[0].modelRef === FLASH)).toBe(true);
+    });
+
+    test('服务端真的返回 503：照旧换备用模型，不等待', async () => {
+      const generate = vi.fn()
+        .mockRejectedValueOnce(new Error('HTTP 503'))
+        .mockResolvedValueOnce(`\`\`\`svg\n${SVG}\n\`\`\``);
+      const service = new WidgetRenderService({
+        generate,
+        resolveSession: () => ({ sessionId: 's1', userMessageId: 'm1' }),
+        getFallbackModel: () => 'lobsterai-server/kimi-k3',
+        getSystemPrompt: () => 'SYSTEM',
+        shouldThink: () => false,
+        networkRetryDelayMs: 60_000,
+      });
+      const result = await service.handle(request('画图'));
+      expect(result).toMatchObject({ action: 'replace', model: 'lobsterai-server/kimi-k3' });
+      expect(generate.mock.calls.map(call => call[0].modelRef)).toEqual([FLASH, 'lobsterai-server/kimi-k3']);
+    });
   });
 
   test('用户选的主模型就是 flash 时，flash 超时后回落到 pro，而不是直接 block（2026-11-20 现场）', async () => {
@@ -992,8 +1054,10 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
     + '<g text-anchor="middle" dominant-baseline="central" style="font-size:12px">'
     + '<text x="310" y="32">是</text><text x="236" y="122" text-anchor="start">否</text></g></svg>';
   const FIXED = NO_IN_EDGE.replace('<line x1="280"', '<line x1="120" y1="52" x2="160" y2="52"/><line x1="280"');
+  const FIXED_OUTPUT = fixWidgetDecisionBranchStyles(FIXED).code;
   // 修复版：入边仍然没画，但多出一处文字越界被模型「修好」—— severe 总数持平、语义没好转。
   const NO_IN_EDGE_WITH_OVERFLOW = NO_IN_EDGE.replace('</svg>', '<text x="600" y="20">多余</text></svg>');
+  const NO_IN_EDGE_WITH_OVERFLOW_OUTPUT = fixWidgetDecisionBranchStyles(NO_IN_EDGE_WITH_OVERFLOW).code;
 
   const make = (generate: WidgetRenderServiceDeps['generate'], extra: Partial<WidgetRenderServiceDeps> = {}) =>
     new WidgetRenderService({
@@ -1007,7 +1071,7 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
   test('出图后判定缺入边：交给修复；修复版补上入边就采用', async () => {
     const generate = vi.fn().mockResolvedValueOnce(NO_IN_EDGE).mockResolvedValueOnce(FIXED);
     const result = await make(generate).handle(flowRequest(BRIEF));
-    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED });
+    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED_OUTPUT });
     expect(generate.mock.calls[1][0].input).toContain('没有入边');
   });
 
@@ -1015,7 +1079,7 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
     const generate = vi.fn().mockResolvedValueOnce(NO_IN_EDGE_WITH_OVERFLOW).mockResolvedValueOnce(NO_IN_EDGE);
     const logs: string[] = [];
     const result = await make(generate, { log: message => logs.push(message) }).handle(flowRequest(BRIEF));
-    expect(result).toMatchObject({ action: 'replace', widgetCode: NO_IN_EDGE_WITH_OVERFLOW });
+    expect(result).toMatchObject({ action: 'replace', widgetCode: NO_IN_EDGE_WITH_OVERFLOW_OUTPUT });
     expect(logs.some(message => message.includes('flow semantics 1->1'))).toBe(true);
   });
 
@@ -1046,7 +1110,7 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
         .mockResolvedValueOnce(NO_IN_EDGE)
         .mockResolvedValueOnce(FIXED);
       const result = await make(generate).handle(flowRequest(BRIEF));
-      expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED, model: FLASH });
+      expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED_OUTPUT, model: FLASH });
     });
 
     test('flash 两轮都失败：才回落 qwen', async () => {
@@ -1068,7 +1132,7 @@ describe('WidgetRenderService 结构图流程语义（2026-11-26 诊断包 fef14
       .mockResolvedValueOnce(NO_IN_EDGE)
       .mockResolvedValueOnce(FIXED);
     const result = await make(generate).handle(flowRequest(BRIEF));
-    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED, model: QWEN });
+    expect(result).toMatchObject({ action: 'replace', widgetCode: FIXED_OUTPUT, model: QWEN });
     expect(generate.mock.calls.map(call => [call[0].modelRef, call[0].thinking])).toEqual([
       [FLASH, true], [QWEN, true], [FLASH, false],
     ]);
