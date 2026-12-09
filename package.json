@@ -6,9 +6,9 @@
     "email": "support@nextwork.com"
   },
   "license": "MIT",
-  "version": "1.2.5",
-  "shortVersion": "1.2.5.0",
-  "shortVersionWindows": "1.2.5.0",
+  "version": "1.2.6",
+  "shortVersion": "1.2.6.0",
+  "shortVersionWindows": "1.2.6.0",
   "openclaw": {
     "version": "v2026.8.1",
     "repo": "https://github.com/openclaw/openclaw.git",
