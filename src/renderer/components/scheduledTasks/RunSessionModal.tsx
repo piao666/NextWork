@@ -22,6 +22,7 @@ import { i18nService } from '../../services/i18n';
 import { RootState } from '../../store';
 import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
+import { formatAssistantDisplayText } from '../../utils/assistantDisplayText';
 import { showShellFailureToast } from '../../utils/localFileActions';
 import type { AgentSelectorOption } from '../cowork/AgentContextAvatar';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
@@ -686,6 +687,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
                         turn={turn}
                         artifacts={turnArtifacts}
                         headerAgent={headerAgent}
+                        mapDisplayText={formatAssistantDisplayText}
                         localServiceDirectory={sessionCwd}
                         onOpenArtifactPreview={handleOpenArtifactPreview}
                         showTypingIndicator={false}
