@@ -1,0 +1,38 @@
+<svg viewBox="0 0 680 360" width="100%" style="max-width:680px;display:block;margin:0 auto" role="img" aria-label="候选人在沟通、技术、业务、执行、学习五项能力上与岗位基准的分差柱状图" data-chart="bar" data-plot="60 40 640 300">
+  <style>
+    .ax { stroke: var(--viz-text-secondary); stroke-width: 1; }
+    .grid { stroke: var(--viz-border-subtle); stroke-width: 0.5; stroke-dasharray: 4 3; }
+    .tick { fill: var(--viz-text-secondary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+    .val { fill: var(--viz-text-secondary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+    .val-em { fill: var(--viz-red-700); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 500; }
+    .cat { fill: var(--viz-text-secondary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+    .axisname { fill: var(--viz-text-secondary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+  </style>
+  <line class="grid" x1="60" y1="40" x2="640" y2="40"/>
+  <line class="grid" x1="60" y1="105" x2="640" y2="105"/>
+  <line class="grid" x1="60" y1="170" x2="640" y2="170"/>
+  <line class="grid" x1="60" y1="235" x2="640" y2="235"/>
+  <line class="grid" x1="60" y1="300" x2="640" y2="300"/>
+  <text class="tick" x="52" y="44" text-anchor="end">+3</text>
+  <text class="tick" x="52" y="109" text-anchor="end">+2</text>
+  <text class="tick" x="52" y="174" text-anchor="end">+1</text>
+  <text class="tick" x="52" y="239" text-anchor="end">0</text>
+  <text class="tick" x="52" y="304" text-anchor="end">-1</text>
+  <text class="val" x="68" y="272" text-anchor="start">+1</text>
+  <text class="val" x="180" y="272" text-anchor="start">+1</text>
+  <text class="val-em" x="408" y="272" text-anchor="start">-2</text>
+  <text class="val" x="524" y="272" text-anchor="start">0</text>
+  <text class="val" x="636" y="272" text-anchor="start">+1</text>
+  <rect x="60" y="235" width="64" height="0" style="fill: var(--viz-blue-300)" data-x="执行" data-y="0"/>
+  <rect x="180" y="170" width="64" height="65" rx="4" style="fill: var(--viz-blue-300)" data-x="技术" data-y="+1"/>
+  <rect x="300" y="105" width="64" height="65" rx="4" style="fill: var(--viz-blue-300)" data-x="沟通" data-y="+1"/>
+  <rect x="420" y="235" width="64" height="65" rx="4" style="fill: var(--viz-blue-300)" data-x="业务" data-y="-2"/>
+  <rect x="540" y="170" width="64" height="65" rx="4" style="fill: var(--viz-blue-300)" data-x="学习" data-y="+1"/>
+  <text class="cat" x="92" y="322" text-anchor="middle">沟通</text>
+  <text class="cat" x="212" y="322" text-anchor="middle">技术</text>
+  <text class="cat" x="332" y="322" text-anchor="middle">业务</text>
+  <text class="cat" x="452" y="322" text-anchor="middle">执行</text>
+  <text class="cat" x="572" y="322" text-anchor="middle">学习</text>
+  <text class="axisname" x="350" y="348" text-anchor="middle">能力维度</text>
+  <text class="axisname" transform="rotate(-90 24 170)" x="24" y="170" text-anchor="middle">与岗位基准的分差（分）</text>
+</svg>
