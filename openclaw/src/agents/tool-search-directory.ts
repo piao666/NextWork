@@ -158,12 +158,25 @@ function renderToolSearchCatalogDirectory(
         ? "Use tool_search to find them, then tool_describe to load a full schema before tool_call."
         : "Call tool_describe with a listed tool name to load its full schema before using tool_call.";
   const footer = omitted > 0 ? `${omitted} additional tools omitted. ${guidance}` : guidance;
+  // 2026-12-09（算法侧回复文档 3.4；现场：Mac 测试机会话 4cbe8ea8，kimi-k3.1-pro）：
+  // 此前这段说明只讲「什么时候用 tool_call」，没讲「参数怎么装」。模型只能从参数结构里
+  // 自己猜，kimi-k3.1-pro 在这个结构上稳定地把 args 丢掉（同会话 21 次调用全部只有 id）。
+  // 这里补上调用格式与示例，所有模型都看得到。
+  const callingConvention =
+    "When calling a deferred tool via tool_call, nest the target tool's arguments inside the `args` field. Examples:\n"
+    + '  tool_call({"id": "web_search", "args": {"query": "your query here"}})\n'
+    + '  tool_call({"id": "show_widget", "args": {"title": "Chart", "widget_code": "..."}})\n'
+    + '  tool_call({"id": "web_fetch", "args": {"url": "https://example.com"}})\n'
+    + "Only omit `args` when the target tool truly has no required parameters. "
+    + "Always call tool_describe first to get the exact parameter names and types.";
   return [
     "Available deferred-schema tools:",
     ...lines,
     "",
     "Policy-approved MCP and client tools may also be discoverable through search.",
     footer,
+    // 代码模式（tool_search_code）的参数写法不同（openclaw.tools.call(id, args)），不适用这段。
+    ...(mode === "code" ? [] : ["", callingConvention]),
   ].join("\n");
 }
 

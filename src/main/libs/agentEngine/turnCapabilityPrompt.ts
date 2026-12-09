@@ -572,6 +572,12 @@ const INLINE_WIDGET_PROMPT = [
   INLINE_WIDGET_TRIGGER,
   INLINE_WIDGET_DASHBOARD_RULE,
   '工具名是 `show_widget`，必填参数是 `title`（这张图的标题）和 `widget_code`。工具列表里直接列出它时直接调用；延迟加载目录下没被直接列出时，**第一次调用前先 `tool_describe` 拿到完整参数结构**，不要靠猜参数。**不要因为没在工具列表里直接看到工具名，就退回纯文本**。',
+  // 2026-12-09（算法侧回复文档 3.4；现场：Mac 测试机会话 4cbe8ea8，kimi-k3.1-pro）：
+  // 上面两句只讲「什么时候用 tool_call」，没讲「参数怎么装」。kimi-k3.1-pro 在这个参数
+  // 结构上稳定地把 args 丢掉（同会话 21 次调用全部只有 id），最后连续 12 条失败、整轮被
+  // 系统停止。这里补上通用调用格式与示例；引擎工具目录说明（tool-search-directory.ts）
+  // 和 tool_call 的工具描述（tool-search.ts）同日一并补了，三处口径一致。
+  '通过 `tool_call` 调用延迟加载的工具时，目标工具的参数必须放在 `args` 对象里，例如 `tool_call({"id": "web_search", "args": {"query": "搜索词"}})`、`tool_call({"id": "show_widget", "args": {"title": "图表标题", "widget_code": "..."}})`。只有目标工具确实不需要任何参数时才可以省略 `args`。',
   // 2026-11-11 实测：一轮只出一张图，剩下的内容全变成文字与代码块，卡片还顶在整轮最前面。
   // 引擎工具描述原生语义是「对话里只留一张临时图，多张走 pin 看板」，而目标形态是
   // 按概念分节、一节一图、图文逐节交替。这里把节奏写死，并且明确不要 pin。

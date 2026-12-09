@@ -69,6 +69,7 @@ import {
   recordQuotaExhaustionEvidence,
   resetQuotaExhaustionEvidenceForTest,
 } from '../quotaExhaustionEvidence';
+import { getAutoFailoverCandidateChains, normalizeModelIdForFailover } from './coworkAutoFailover';
 import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import { midSentenceTruncationFingerprint } from './coworkTurnRecovery';
@@ -9324,12 +9325,12 @@ test('deferred thinking-only hint still inserts when extra runs were bound befor
   }
 });
 
-// 2026-12-09 Mac 测试机 1.2.4（会话 4cbe8ea8）：界面显示「已完成」+ 一张「[模型未输出内容]」
-// 提示卡，输入框上方没有 warning、没有重试按钮。原因：这条提示只带正文，渲染层
-// isCoworkErrorBearingMessage 判不出它是报错。用户口径：只要是报错、是中断停止，都要走
-// warning 组件 —— 落库时带上 error 与 errorKey（ModelNoVisibleReply：模型只出了思考、
-// 没有可见回复，语义正好对应），渲染层按既有规则接管。
-test('the thinking-only hint is stored as an error so the renderer can lift it into the warning bar', async () => {
+// 2026-12-09 用户口径（推翻同日稍早「带上 error 走 warning」的做法，提交 bea38391d 的这一半）：
+// 「[模型未输出内容]」在对话的**执行记录**里显示成一条文本提示，与 1.2.3 及更早版本一致，
+// 不上输入框上方的 warning。它是在一轮还在执行的中间写入的 —— 带上报错标记时，它会和
+// 「正在处理工具结果…」并排挂在输入框上方（Win 测试机 1.2.3「查一下昨天云合霸屏榜前十」、
+// 本机会话 0e435a77 两个现场）。
+test('the thinking-only hint is a plain system notice, not an error — it stays in the transcript and never reaches the warning bar', async () => {
   vi.useFakeTimers();
   try {
     const { session, store } = createReconcileStore([
@@ -9366,10 +9367,10 @@ test('the thinking-only hint is stored as an error so the renderer can lift it i
     const hint = session.messages.find((message) => message.content === t('taskThinkingOnly'));
     expect(hint).toBeDefined();
     expect(hint?.type).toBe('system');
-    expect(hint?.metadata).toEqual({
-      error: t('taskThinkingOnly'),
-      errorKey: CoworkErrorI18nKey.ModelNoVisibleReply,
-    });
+    // 不带任何报错标记：渲染层不把它当报错，只在执行记录里显示成文本提示。
+    expect(hint?.metadata?.error).toBeUndefined();
+    expect(hint?.metadata?.errorKey).toBeUndefined();
+    expect(hint?.metadata?.isError).not.toBe(true);
   } finally {
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -12791,6 +12792,136 @@ describe('runaway consecutive-tool-error handoff (ff852ae0)', () => {
     expect(h.runTurnSpy).not.toHaveBeenCalled();
   });
 });
+  // 2026-12-09（Mac 测试机 1.2.4 会话 4cbe8ea8；本机会话 0e435a77 同款）：自愈链重驱只清理了
+  // 客户端本地的 turn，**没有停引擎里还在跑的原 run**。新发的那条被引擎以 active_run_injected
+  // 立刻结束，客户端拿到空 chat.final，据此误写「[模型未输出内容]」并把会话标成已完成 ——
+  // 用户看到「已完成却还在执行」，warning 与「正在处理工具结果…」并排挂着。
+  // 修复：重驱（同模型 / 换模型）之前，先按原 runId 向引擎发 chat.abort 并等它返回。
+describe('stop the previous engine run before re-driving (2026-12-09)', () => {
+  /** 带可记录网关的重驱脚手架：request 记下每次调用，chat.abort 默认答「已停掉」。 */
+  function createReDriveWithGateway(runId: string, abortReply: { aborted?: boolean } | Error = { aborted: true }) {
+    const h = createTurnRecoveryHarness(runId);
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const order: string[] = [];
+    (h.adapter as unknown as { gatewayClient: unknown }).gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async (method: string, params: Record<string, unknown>) => {
+        requests.push({ method, params });
+        order.push(method);
+        if (method === 'chat.abort') {
+          if (abortReply instanceof Error) throw abortReply;
+          return abortReply;
+        }
+        return {};
+      },
+    };
+    h.runTurnSpy.mockImplementation(async () => {
+      order.push('runTurn');
+    });
+    const gated = h.adapter as unknown as {
+      performTurnRecoveryReDrive(
+        sessionId: string,
+        turn: unknown,
+        recoveryPrompt: string,
+        options: Record<string, unknown>,
+        sameModelAttempt: number,
+      ): Promise<void>;
+    };
+    return { ...h, requests, order, gated };
+  }
+
+  const abortRequests = (h: ReturnType<typeof createReDriveWithGateway>) =>
+    h.requests.filter(request => request.method === 'chat.abort');
+
+  test('the re-drive first aborts the previous run by its own runId, then re-sends', async () => {
+    const h = createReDriveWithGateway('run-redrive-stop-first');
+
+    await h.gated.performTurnRecoveryReDrive(h.session.id, h.turn, '继续', {}, 1);
+
+    expect(abortRequests(h)).toHaveLength(1);
+    expect(abortRequests(h)[0].params).toEqual({ sessionKey: h.sessionKey, runId: 'run-redrive-stop-first' });
+    // 顺序：先停引擎原 run，再发重驱。
+    expect(h.order).toEqual(['chat.abort', 'runTurn']);
+  });
+
+  test('a previous run that already ended (aborted=false) still lets the re-drive go ahead', async () => {
+    // 引擎答「没停掉东西」= 原 run 已经结束（例如报错后正常收尾）。这不构成放弃重驱的理由。
+    const h = createReDriveWithGateway('run-redrive-already-ended', { aborted: false });
+
+    await h.gated.performTurnRecoveryReDrive(h.session.id, h.turn, '继续', {}, 1);
+
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+  });
+
+  test('the re-drive is abandoned and not charged when the session is stopped while waiting for the abort', async () => {
+    // 等待引擎应答期间会话被停掉：一步都没发出去，不该扣重试步数，也不该重发。
+    const h = createReDriveWithGateway('run-redrive-user-stopped');
+    // stoppedSessions 是 Map<会话id, 停止时刻>（不是 Set）—— 写入用 set。
+    (h.adapter as unknown as { stoppedSessions: Map<string, number> }).stoppedSessions.set(h.session.id, Date.now());
+
+    await h.gated.performTurnRecoveryReDrive(h.session.id, h.turn, '继续', {}, 1);
+
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.inner.turnRecoveryStepCounters.get(h.session.id) ?? 0).toBe(0);
+  });
+
+  test('when the abort request itself fails the re-drive still goes ahead (recovery is not wedged)', async () => {
+    const h = createReDriveWithGateway('run-redrive-abort-failed', new Error('gateway disconnected'));
+
+    await h.gated.performTurnRecoveryReDrive(h.session.id, h.turn, '继续', {}, 1);
+
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+  });
+
+  test('no gateway client at all: the re-drive still goes ahead', async () => {
+    // 旧代码从不停原 run 也一直在重驱；网关没连上时不因为这次修复把自愈链堵死。
+    const h = createTurnRecoveryHarness('run-redrive-no-client');
+    const gated = h.adapter as unknown as {
+      performTurnRecoveryReDrive(
+        sessionId: string,
+        turn: unknown,
+        recoveryPrompt: string,
+        options: Record<string, unknown>,
+        sameModelAttempt: number,
+      ): Promise<void>;
+    };
+
+    await gated.performTurnRecoveryReDrive(h.session.id, h.turn, '继续', {}, 1);
+
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+  });
+
+  test('switching models also aborts the previous run before re-sending', async () => {
+    const h = createReDriveWithGateway('run-redrive-switch-model');
+    const gated = h.adapter as unknown as {
+      switchFailedTurnModel(sessionId: string, turn: unknown, payload: unknown, reason: string, error: string): boolean;
+    };
+    // 换模型要选得出下一个候选；拿不到候选时它会诚实地返回 false、不重发。候选来自固定
+    // 的档位表（getAutoFailoverCandidateChains），所以这里从表里读一个默认档的合法成员
+    // 当「可用模型清单」，不写死模型名 —— 表将来调整，这条用例不受影响。
+    const defaultChain = getAutoFailoverCandidateChains().default;
+    expect(defaultChain.length).toBeGreaterThan(0);
+    (h.adapter as unknown as { options: Record<string, unknown> }).options.getAutoFailoverAvailableModelIds = () => new Set(
+      defaultChain.map(id => normalizeModelIdForFailover(id)),
+    );
+
+    const tookOver = gated.switchFailedTurnModel(h.session.id, h.turn, {
+      prompt: '继续',
+      options: {},
+      triedModels: [],
+    }, 'model-error', 'boom');
+
+    expect(tookOver).toBe(true);
+    for (let i = 0; i < 50 && h.order.length < 2; i += 1) {
+      await Promise.resolve();
+    }
+    expect(abortRequests(h)).toHaveLength(1);
+    expect(abortRequests(h)[0].params.runId).toBe('run-redrive-switch-model');
+    expect(h.order).toEqual(['chat.abort', 'runTurn']);
+  });
+});
+
 
 test('chat final error switches the candidate once the same-model attempts are spent', async () => {
   vi.useFakeTimers();
@@ -15305,7 +15436,7 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
   // 链起点只沿「半句截断重驱」传递。判据不能是「指纹有没有值」：指纹在换模型重发时
   // 会跨模型保留，半句截断之后若因别的错误换模型重发，链起点就会被无关的重驱带走，
   // 之后一次停手可能沿着链隐掉多轮回答。
-  test('the chain origin is passed on only when the re-drive is for a mid-sentence truncation', () => {
+  test('the chain origin is passed on only when the re-drive is for a mid-sentence truncation', async () => {
     const { session, store } = createReconcileStore([]);
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const sessionKey = `agent:main:lobsterai:${session.id}`;
@@ -15327,6 +15458,14 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
       options: { skipInitialUserMessage: true },
       triedModels: ['a'],
     }, 'model-error', 'boom');
+    // 2026-12-09 起重发前要先等引擎停掉原 run（异步），所以每次 resend() 之后要等它真正发出。
+    // 不写死「推进几步」：循环到「重发已发出」为止，内部多一个异步步骤也不会漏等。
+    const waitForResend = async () => {
+      for (let i = 0; i < 50 && runTurnSpy.mock.calls.length === 0; i += 1) {
+        await Promise.resolve();
+      }
+      expect(runTurnSpy).toHaveBeenCalledOnce();
+    };
     const optionsOf = () => runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
     // ① 无标记：不传链起点。
     resend();
@@ -15352,7 +15491,7 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
   // 成因：链起点此前取 turn.turnStartMessageCount —— 它是 turn 创建时记的「用户消息之后」，
   // 落在首发回答**之前**。上面的用例都是手工把 redriveChainOriginMessageCount 设成正确值，
   // 没有一个从真实的重驱发起路径走，所以没拦住。下面两条分别钉住修复的两半。
-  test('the chain origin computed on the real re-drive path lands after the first answer', () => {
+  test('the chain origin computed on the real re-drive path lands after the first answer', async () => {
     const { session, store } = createReconcileStore([]);
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const sessionKey = `agent:main:lobsterai:${session.id}`;
@@ -15382,6 +15521,10 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
     // 半句截断判据接手时置位（见 runTurn 收尾处的 mid-sentence 分支）。
     turn.redriveForMidSentenceTruncation = true;
     adapter.activeTurns.set(session.id, turn);
+    // 2026-12-09 起重驱前要先等引擎停掉原 run（异步），等它真正发出再读参数。
+    for (let i = 0; i < 50 && runTurnSpy.mock.calls.length === 0; i += 1) {
+      await Promise.resolve();
+    }
     retryAdapter.performTurnRecoveryReDrive(session.id, turn, '以风为线索，造几句清冷、留白很重的诗。', {}, 1);
     const passed = runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
     // 链起点必须落在首发正文**之后**（= 3），不能是「用户消息之后」（= 1）。

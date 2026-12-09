@@ -20161,7 +20161,20 @@ this.logAssistantModelLabel(
       return;
     }
 
-    turn.consecutiveToolErrorCount += 1;
+    // 2026-12-09（算法侧回复文档 3.5-3；现场：Mac 测试机会话 4cbe8ea8）：一次模型发起的
+    // `tool_call` 调用失败，会回来两条失败结果 —— 外层 `tool_call` 一条、内层目标工具
+    //（web_search / show_widget …）一条。此前两条都计入「连续失败次数」，于是模型只错了
+    // 6 次就到 12 的上限、被系统停止，提示里还写着「连续 12 次工具调用失败」，与用户
+    // 实际看到的调用次数对不上。
+    // 内层调用的编号由引擎生成，固定形如 `tool_search_code:<外层编号>:<目标工具名>:<序号>`
+    //（见 openclaw tool-search-runtime.ts 的 call 实现）—— 以 `tool_search_code:` 开头的
+    // 就是内层。它的失败不再重复计数，一次模型调用只算一次；上限的数值不变。
+    // ⚠️ 只跳过「连续失败次数」这一项。内层的失败原文仍照常记进下面的签名统计，
+    // 「同一个工具反复失败」的纠偏提示不受影响。
+    const isBridgedInnerToolCall = toolCallId.startsWith('tool_search_code:');
+    if (!isBridgedInnerToolCall) {
+      turn.consecutiveToolErrorCount += 1;
+    }
 
     // 最近一次失败的原文（2026-11-26 runaway 接线）：停轮交接给自愈链时带进
     // 重发判词，模型判断「服务坏了还是我做错了」靠它。只留头部一小段 ——
@@ -22867,23 +22880,18 @@ this.logAssistantModelLabel(
         if (this.shouldDeferThinkingOnlyHintForSubagents(sessionId, turn, runId)) {
           return;
         }
-        // 2026-12-09（Mac 测试机 1.2.4 会话 4cbe8ea8）：这条提示原先只带正文，渲染层
-        // 不把它当报错 —— 界面上是对话流里一张系统提示卡，输入框上方没有 warning，
-        // 也没有重试按钮，而轮头显示的是「已完成」。用户口径：**只要是报错、是中断
-        // 停止，都要走 warning 组件**。带上 `error` 后由渲染层既有的「最新的报错上抬
-        // warning」规则接管；`errorKey` 用 ModelNoVisibleReply —— 语义正是「模型只出了
-        // 思考、没有可见回复」，渲染层对它已有一条例外（coworkActiveError.ts 的
-        // isModelNoVisibleReplyMessage → 上下文占用到 danger 档时改走「内容太长」的
-        // 提问卡片，2026-10-31 用户拍板），那条口径原样保留，这里不另起分支。
-        // ⚠️ 这一步不改会话 status：这一轮的收尾在别处已经结算，这里只补一句提示。
-        const thinkingOnlyContent = t('taskThinkingOnly');
+        // ⚠️ 2026-12-09 用户口径（推翻同日稍早「带上 error 走 warning」的做法）：
+        // 这条提示**不带** metadata.error / errorKey，只在对话的执行记录里显示成一条
+        // 文本提示 —— 与 1.2.3 及更早版本一致。
+        // 原因：它是在一轮**还在执行**的中间被写入的（客户端等了一会儿没等到后续输出就
+        // 补这一句，而引擎里那一轮其实还在跑）。带上报错标记时，它会出现在输入框上方
+        // 的 warning 里，和下面的「正在处理工具结果…」并排（Win 测试机 1.2.3「查一下
+        // 昨天云合霸屏榜前十」、本机会话 0e435a77 两个现场）。warning 只属于「这一轮
+        // 已经结束、并且以报错收场」的最新一轮；真正的收场报错（连续失败硬停等）由
+        // 各自的出口落库并照常走 warning，不受这里影响。
         const hintMessage = this.store.addMessage(sessionId, {
           type: 'system',
-          content: thinkingOnlyContent,
-          metadata: {
-            error: thinkingOnlyContent,
-            errorKey: CoworkErrorI18nKey.ModelNoVisibleReply,
-          },
+          content: t('taskThinkingOnly'),
         });
         this.emit('message', sessionId, hintMessage);
         console.warn(`[OpenClawRuntime] thinking-only response detected after waiting for follow-up in session ${sessionId}.`);
@@ -24400,48 +24408,85 @@ this.logAssistantModelLabel(
       + `error=${String(errorMessage ?? '').slice(0, 120)}; `
       + `tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
     );
-    this.finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId, turn);
-    this.cleanupSessionTurn(sessionId);
-    this.resolveTurn(sessionId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
-    // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
+    // 公共重试状态（2026-11-06）：换模型重发同款广播（见 reDriveFailedTurnOnSameModel
+    // 处的同名注释）。**在等引擎停原 run 之前就广播** —— 等待期间界面必须已经显示
+    // 「正在重试」，不能停在上一轮的出错状态上。runTurn 起跑后 PreparingSession
+    // 会以新 runId 重置时间线。预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
-      // 公共重试状态（2026-11-06）：换模型重发同款广播（见 reDriveFailedTurnOnSameModel
-      // 处的同名注释）。runTurn 起跑后 PreparingSession 会以新 runId 重置时间线。
       this.emitActivity(sessionId, CoworkActivityStage.Retrying, turn.runId);
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
     }
-    void this.runTurn(sessionId, resendPayload.prompt, {
-      ...resendPayload.options,
-      // The user message is already persisted from the first attempt.
-      skipInitialUserMessage: true,
-      autoFailoverTriedModels: triedModels,
-      // 换模型 = 新的一次机会：本模型的重试计数归零（每个模型独立 3 次）。
-      turnRetrySameModelAttempts: 0,
-      // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
-      midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
-      midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
-      // 半句截断重驱链：把链的起点带给下一跳（见 RunTurnOptions.redriveChainOriginMessageCount）。
-      // 只认「本跳确实因半句截断被重驱」这个标记。**不能**改用 midSentenceTruncationFingerprint
-      // 是否有值来判断：指纹在换模型重发时会跨模型保留，半句截断之后若因别的错误换模型
-      // 重发，指纹还在，链起点就会被无关的重驱带下去。别的重驱（报错重试 / 承诺句等）
-      // 没有这个标记，不传链起点。
-      // 链起点 = 「首发回答之后」，在重驱发起的这一刻算（见 resolveRedriveChainOriginMessageCount）。
-      redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
-        ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
-        : undefined,
-    }).catch(retryError => {
-      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-      console.error(
-        `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
-        retryError,
-      );
-      this.store.updateSession(sessionId, { status: 'error' });
-      // 重发那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
-      if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
-    });
+    // 2026-12-09：换模型重发与同模型重驱一样，先停引擎里还在跑的原 run 再发
+    // （原因见 stopEngineRunBeforeReDrive）。本函数必须**同步**返回「已接管」——
+    // 调用方（maybeAutoRetryTurn → 各失败出口）拿它的返回值决定要不要走终态 ——
+    // 所以只把「停原 run → 清理本地 turn → 重发」这段放进异步任务，返回值语义不变。
+    void (async () => {
+      try {
+        if (!(await this.stopEngineRunBeforeReDrive(sessionId, turn))) return;
+        this.finishTurnRecoveryReDrive(sessionId, turn, () => {
+          void this.runTurn(sessionId, resendPayload.prompt, {
+            ...resendPayload.options,
+            // The user message is already persisted from the first attempt.
+            skipInitialUserMessage: true,
+            autoFailoverTriedModels: triedModels,
+            // 换模型 = 新的一次机会：本模型的重试计数归零（每个模型独立 3 次）。
+            turnRetrySameModelAttempts: 0,
+            // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
+            midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
+            midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+            // 重答一遍，更说明那是模型的正常收尾。
+            // 半句截断重驱链：把链的起点带给下一跳（见 RunTurnOptions.redriveChainOriginMessageCount）。
+            // 只认「本跳确实因半句截断被重驱」这个标记。**不能**改用 midSentenceTruncationFingerprint
+            // 是否有值来判断：指纹在换模型重发时会跨模型保留，半句截断之后若因别的错误换模型
+            // 重发，指纹还在，链起点就会被无关的重驱带下去。别的重驱（报错重试等）
+            // 没有这个标记，不传链起点。
+            // 链起点 = 「首发回答之后」，在重驱发起的这一刻算（见 resolveRedriveChainOriginMessageCount）。
+            redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+              ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
+              : undefined,
+          }).catch(retryError => {
+            const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+            console.error(
+              `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
+              retryError,
+            );
+            this.store.updateSession(sessionId, { status: 'error' });
+            // 重发那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
+            if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
+          });
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[CoworkAutoFailover] re-send failed for session ${sessionId}:`, error);
+        this.cleanupSessionTurn(sessionId);
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emitSessionStatus(sessionId, 'error');
+        if (!isTurnErrorAlreadySurfaced(error)) this.emit('error', sessionId, message);
+      }
+    })();
     return true;
+  }
+
+  /**
+   * 重驱的公共收尾：清理本地 turn → 执行重发（2026-12-09 抽出）。
+   *
+   * 换模型重发与同模型重驱此前各维护一份，这次「重驱前先停引擎原 run」就是只改了
+   * 同模型那条、漏了换模型那条 —— 两段几乎逐字相同，收成一个出口，以后只改一处。
+   * `send` 里放各自不同的 runTurn 调用（两条路径传给 runTurn 的选项并不一样）。
+   *
+   * ⚠️ 「置回 running / 广播 Retrying」**不在这里**：那一步必须发生在等引擎停原 run
+   * **之前**（等待期间界面就该显示「正在重试」），由两条路径各自在调用本函数前完成。
+   */
+  private finishTurnRecoveryReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+    send: () => void,
+  ): void {
+    this.finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId, turn);
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    send();
   }
 
   /**
@@ -24568,60 +24613,163 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * 重驱之前，先在引擎侧停掉这一轮**还在跑的原 run**（2026-12-09）。
+   *
+   * 现场（Mac 测试机 1.2.4 会话 4cbe8ea8；本机会话 0e435a77 同款）：连续工具失败达到
+   * 上限后走自愈链重驱，而重驱只清理了**客户端本地**的 turn，没有停引擎里那一轮 ——
+   * 原轮继续在跑，新发的那条被引擎以 active_run_injected 立刻结束（塞进原轮的队列），
+   * 客户端拿到一个空的 chat.final，据此误判「模型只思考、没输出正文」：落一条
+   * 「[模型未输出内容]」并把会话标成已完成。随后原轮的事件在关闭标记过期后重新被接收，
+   * 界面又变回执行中 —— 用户看到的就是「已完成却还在执行」，warning 与「正在处理
+   * 工具结果…」并排挂着。
+   *
+   * 做法：按**原 runId** 发 chat.abort 并等它返回，再发重驱。只停这一个 run，不按
+   * sessionKey 整体停（那会连带停掉同会话的侧轮 / 子代理轮）。
+   *
+   * 为什么不用 stopSession：它会写 manuallyStoppedSessions（「用户已停止」），而自愈链
+   * 的 user-stopped 护栏读的正是它 —— 先停再重驱等于把自己的重驱拦掉；它还会把会话
+   * 置 idle 并广播，界面在「正在重试」上闪一下「已结束」。
+   *
+   * 返回值 = 「可以继续重驱」。为 false 的两种情形：
+   *   - 等待期间这一轮已被用户停掉 / 被新一轮顶掉（与延迟重驱定时器同一套复核）；
+   *   - 停止请求本身发不出去（网关没连上）。这时**照旧继续**重驱：旧代码从来没有停过
+   *     原轮也一直在重驱，不因为一次停止失败就把自愈链整个堵死 —— 但要留日志。
+   *
+   * ⚠️ 引擎的 chat.abort 只是发出中止信号并把该 run 从「运行中」登记表移除，**不等**
+   * 这一轮实际收尾完（见 openclaw chat-abort.ts 的 abortChatRunById）。对本修复足够：
+   * 引擎判断「这个会话上是否已有一轮在跑」读的正是那张登记表。原轮被中止后引擎会发
+   * lifecycle end(status=cancelled)，那些事件到达时本 turn 已被 cleanup 标成关闭，按
+   * 「已关闭 run 的迟到事件」丢弃，不会再把会话拉回执行中。
+   */
+  private async stopEngineRunBeforeReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+  ): Promise<boolean> {
+    const turnToken = turn.turnToken;
+    const client = this.gatewayClient;
+    if (!client) {
+      console.warn(
+        `[CoworkTurnRecovery] no gateway client to stop the previous run before re-driving; `
+        + `re-driving anyway. session=${sessionId} runId=${turn.runId}`,
+      );
+      return true;
+    }
+    let aborted = false;
+    try {
+      const result = await client.request<{ aborted?: boolean }>('chat.abort', {
+        sessionKey: turn.sessionKey,
+        runId: turn.runId,
+      });
+      aborted = result?.aborted === true;
+    } catch (error) {
+      console.warn(
+        `[CoworkTurnRecovery] failed to stop the previous run before re-driving; `
+        + `re-driving anyway. session=${sessionId} runId=${turn.runId}:`,
+        error,
+      );
+      return true;
+    }
+    // 等待期间这一轮可能已被用户停掉，或被新一轮顶掉 —— 那就不该再重驱。
+    const currentTurn = this.activeTurns.get(sessionId);
+    if (!currentTurn || currentTurn.turnToken !== turnToken) {
+      console.warn(
+        `[CoworkTurnRecovery] skipping re-drive: the turn changed while stopping the previous run. `
+        + `session=${sessionId} runId=${turn.runId}`,
+      );
+      return false;
+    }
+    if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
+      console.warn(
+        `[CoworkTurnRecovery] skipping re-drive: the session was stopped while stopping the previous run. `
+        + `session=${sessionId} runId=${turn.runId}`,
+      );
+      return false;
+    }
+    console.log(
+      `[CoworkTurnRecovery] stopped the previous engine run before re-driving. `
+      + `session=${sessionId} runId=${turn.runId} wasStillRunning=${aborted}`,
+    );
+    return true;
+  }
+
+  /**
    * 「cleanup → resolve → 置 running → runTurn」原样搬出来，供立即重驱与延迟重驱
    * 共用（2026-10-09 拆分，逻辑与拆分前逐字一致）。
+   *
+   * 2026-12-09 起开头多一步「先停引擎里的原 run」（见 stopEngineRunBeforeReDrive），
+   * 所以本函数改为 async；调用方不 await（与原来的 void 语义一致）。
    */
-  private performTurnRecoveryReDrive(
+  private async performTurnRecoveryReDrive(
     sessionId: string,
     turn: ActiveTurn,
     recoveryPrompt: string,
     options: RunTurnOptions,
     sameModelAttempt: number,
-  ): void {
+  ): Promise<void> {
+    // 本函数改为 async 之后两个调用方都不 await（保持原来的 void 语义），所以异常必须
+    // 在这里兜住：调用前界面已被置成「正在重试」、turn 已标 turnRecoveryInFlight，若在此
+    // 抛出而不收场，界面会一直停在「正在重试」。
+    try {
+      await this.performTurnRecoveryReDriveInner(sessionId, turn, recoveryPrompt, options, sameModelAttempt);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[CoworkTurnRecovery] re-drive failed for session ${sessionId}:`, error);
+      // 与下方 runTurn 的 catch 同款收场；turn 可能已 cleanup，按会话兜底。
+      this.cleanupSessionTurn(sessionId);
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emitSessionStatus(sessionId, 'error');
+      if (!isTurnErrorAlreadySurfaced(error)) this.emit('error', sessionId, message);
+    }
+  }
+
+  private async performTurnRecoveryReDriveInner(
+    sessionId: string,
+    turn: ActiveTurn,
+    recoveryPrompt: string,
+    options: RunTurnOptions,
+    sameModelAttempt: number,
+  ): Promise<void> {
+    if (!(await this.stopEngineRunBeforeReDrive(sessionId, turn))) return;
     // 到这里才是「一步真的发出去了」：扣费收口在唯一的重发出口上，与
     // reDriveFailedTurnOnSameModel 那段注释配套（预算只读→只在这里写）。
+    // 2026-12-09 起这一步在「停引擎原 run」**之后**：等待期间这一轮若已被用户停掉 /
+    // 被新一轮顶掉（上面返回 false），一步都没发出去，不该扣。
     this.turnRecoveryStepCounters.set(
       sessionId,
       (this.turnRecoveryStepCounters.get(sessionId) ?? 0) + 1,
     );
-    this.finalizeInterruptedStreamingMessagesBeforeReDrive(sessionId, turn);
-    this.cleanupSessionTurn(sessionId);
-    this.resolveTurn(sessionId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
-    // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
-    if (!this.isPrewarmTurnActive(turn)) {
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
-    }
-    void this.runTurn(sessionId, recoveryPrompt, {
-      ...options,
-      // The user message is already persisted from the first attempt.
-      skipInitialUserMessage: true,
-      // 计数跟着 turn 走：下一轮再失败时才知道这是本模型的第几次重试。
-      turnRetrySameModelAttempts: sameModelAttempt,
-      // 2026-11-17：几何重驱计数同样传递 —— 重驱后的新 turn 要记得「本用户轮已经
-      // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
-      turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
-      geometryRedrawBaseline: turn.geometryRedrawBaseline,
-      geometryRedrawPending: turn.geometryRedrawPending,
-      midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
-      midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
-      // 同换模型那条路径：只在半句截断重驱链上传链起点。
-      // 2026-12-08（诊断包 b532ae5e / 65f45ba6，同一首诗「已完成却无回复」）：链起点落在首发回答
-      // **之前**，停手时把首发的思考与正文也一并隐去了（日志 since=1 hidden=4）。成因与算法见
-      // resolveRedriveChainOriginMessageCount。
-      redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
-        ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
-        : undefined,
-    }).catch(retryError => {
-      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-      console.error(
-        `[CoworkTurnRecovery] re-drive failed for session ${sessionId}:`,
-        retryError,
-      );
-      this.store.updateSession(sessionId, { status: 'error' });
-      // 重驱那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
-      if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
+    // 「置回 running / 广播 Retrying」已由调用方 reDriveFailedTurnOnSameModel 在排定
+    // 重驱时做过（等待期界面就该是「正在重试」），这里不再重复。
+    this.finishTurnRecoveryReDrive(sessionId, turn, () => {
+      void this.runTurn(sessionId, recoveryPrompt, {
+        ...options,
+        // The user message is already persisted from the first attempt.
+        skipInitialUserMessage: true,
+        // 计数跟着 turn 走：下一轮再失败时才知道这是本模型的第几次重试。
+        turnRetrySameModelAttempts: sameModelAttempt,
+        // 2026-11-17：几何重驱计数同样传递 —— 重驱后的新 turn 要记得「本用户轮已经
+        // 用掉 1 次几何重试」，下一次几何失败直接 give-up(geometry-budget) 止损。
+        turnGeometryRetryAttempts: turn.turnGeometryRetryAttempts ?? 0,
+        geometryRedrawBaseline: turn.geometryRedrawBaseline,
+        geometryRedrawPending: turn.geometryRedrawPending,
+        midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
+        midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+        // 2026-12-08（诊断包 b532ae5e / 65f45ba6，同一首诗「已完成却无回复」）：链起点落在首发回答
+        // **之前**，停手时把首发的思考与正文也一并隐去了（日志 since=1 hidden=4）。成因与算法见
+        // resolveRedriveChainOriginMessageCount。
+        redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+          ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
+          : undefined,
+      }).catch(retryError => {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        console.error(
+          `[CoworkTurnRecovery] re-drive failed for session ${sessionId}:`,
+          retryError,
+        );
+        this.store.updateSession(sessionId, { status: 'error' });
+        // 重驱那一轮已自己落条 + emit('error')，这里再发会多一条错误（见 isTurnErrorAlreadySurfaced）。
+        if (!isTurnErrorAlreadySurfaced(retryError)) this.emit('error', sessionId, retryMessage);
+      });
     });
   }
 
