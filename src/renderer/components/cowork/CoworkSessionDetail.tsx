@@ -5055,7 +5055,14 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
-    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id, isPostpaid });
+    // 2026-12-09（用户口径）：把本会话的产出文件一并传进去 —— 报错所在的这一轮里有交付
+    // 文件时，这一轮算成功，报错走对话流文本、不上 warning。用界面上显示的那份文件列表
+    //（sessionArtifacts，已去重），与文件卡片保持一致。
+    const resolved = resolveActiveCoworkError(messages, {
+      sessionId: currentSession?.id,
+      isPostpaid,
+      artifacts: sessionArtifacts,
+    });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
@@ -5063,7 +5070,7 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     if (resolved) return resolved;
     return null;
-  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
+  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds, sessionArtifacts]);
   // 活动时间线的最后一条是不是「正在重试」。主进程在重试**发起**时会广播它 —— 自动重试
   //（同模型重驱 / 换模型重发）与手动点「重试」走的是同一个广播。
   const isRetryingLatestActivity = currentActivityTimeline[currentActivityTimeline.length - 1]?.stage
