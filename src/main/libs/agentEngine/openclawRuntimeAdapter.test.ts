@@ -15469,16 +15469,21 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
     const optionsOf = () => runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
     // ① 无标记：不传链起点。
     resend();
+    await waitForResend();
     expect(optionsOf().redriveChainOriginMessageCount).toBeUndefined();
     // ② 有标记：传链起点（沿用已有的链起点）。
     turn.redriveForMidSentenceTruncation = true;
     runTurnSpy.mockClear();
+    adapter.activeTurns.set(session.id, turn);
     resend();
+    await waitForResend();
     expect(optionsOf().redriveChainOriginMessageCount).toBe(2);
     // ③ 有标记但本跳就是链的第一跳：链起点 = 本跳起点。
     turn.redriveChainOriginMessageCount = undefined;
     runTurnSpy.mockClear();
+    adapter.activeTurns.set(session.id, turn);
     resend();
+    await waitForResend();
     expect(optionsOf().redriveChainOriginMessageCount).toBe(5);
   });
 
@@ -15526,6 +15531,10 @@ describe('mid-sentence re-drive: hide the re-driven duplicate answer (2026-12-04
       await Promise.resolve();
     }
     retryAdapter.performTurnRecoveryReDrive(session.id, turn, '以风为线索，造几句清冷、留白很重的诗。', {}, 1);
+    // 2026-12-09 起重驱前要先等引擎停掉原 run（异步），等它真正发出再读参数。
+    for (let i = 0; i < 50 && runTurnSpy.mock.calls.length === 0; i += 1) {
+      await Promise.resolve();
+    }
     const passed = runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
     // 链起点必须落在首发正文**之后**（= 3），不能是「用户消息之后」（= 1）。
     expect(passed?.redriveChainOriginMessageCount).toBe(3);
