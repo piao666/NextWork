@@ -265,6 +265,7 @@ import {
   type GeometryRecoveryScope,
   hasSameNormalizedEnding,
   isOfflineNetworkFailure,
+  isRepeatOfDeferredPromiseHop,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
@@ -1497,6 +1498,10 @@ type RunTurnOptions = {
    * 后续跳沿用收到的值。
    */
   redriveChainOriginMessageCount?: number;
+  /** 承诺句复刻刹车的上一轮可见全文（见 ActiveTurn.deferredPromisePreviousText）。 */
+  deferredPromisePreviousText?: string;
+  /** 本跳确实因「承诺句收尾」被重驱（见 ActiveTurn.redriveForDeferredPromise）。 */
+  redriveForDeferredPromise?: boolean;
   /**
    * 2026-11-23（会话 8d5b8fb1）：客户端自愈重驱的判词（buildTurnRecoveryDirective）。
    * 只由 performTurnRecoveryReDrive 设置；prompt 仍是用户原话，判词进独立的
@@ -1714,6 +1719,21 @@ type ActiveTurn = {
    * 重驱没接手时复位。
    */
   redriveForMidSentenceTruncation?: boolean;
+  /**
+   * 2026-12-09（诊断包 ed403ea7「课程进度」）：上一次因「承诺句收尾」重驱时那一轮的
+   * **可见全文**，随重驱 / 换模型带到新 turn。承诺句分支原先没有复刻刹车：回答完整却
+   * 命中承诺词 ⇒ 重驱 ⇒ 模型重答同一段 ⇒ 又命中 ⇒ 6 步预算烧光，同一份回答刷了 8 遍。
+   * 新 turn 收尾再命中承诺词时，拿它与本轮全文比（isRepeatOfDeferredPromiseHop）：是同一段
+   * 话 ⇒ 停手并隐去重答。只用于刹车，不进任何持久化。
+   */
+  deferredPromisePreviousText?: string;
+  /**
+   * 2026-12-09：本跳**确实是因「承诺句收尾」被重驱**（判据接手时置位）。与
+   * redriveForMidSentenceTruncation 同一用途：重驱发起处只认这个标记决定要不要把链起点
+   * 传给下一跳 —— 不能看 deferredPromisePreviousText 有没有值（它在换模型重发时跨模型
+   * 保留，别的重驱会把它和链起点一起带下去）。重驱没接手时复位。
+   */
+  redriveForDeferredPromise?: boolean;
   /**
    * 2026-11-24 文字点名技能仲裁（用户拍板「提示信息在产出文件下方」）：路由赢过
    * 点名时由 runTurn 仲裁产出，最终 assistant 消息落库时带进
@@ -6277,29 +6297,43 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    *      被隐去，界面「已完成」却一条回复都没有。
    *   2. 链上任何一跳调用过工具就不动（扫范围内的 tool_use / tool_result）：重答时若又生成
    *      了文件 / 图片 / 卡片，隐去正文会让这些真实产物从界面上消失。只在纯文本重答时生效。
+   *      2026-12-09 起有一个例外，见下方 `keepToolWork`。
    *   3. 只给 assistant 消息打标记；工具调用、工具结果、系统提示原样保留。
    *
    * 思考消息一并隐去：只隐正文会留下一段孤立的「深度思考」，且它思考的正是「刚才那轮
    * 似乎被标记为需要恢复，我直接重答」—— 对用户零价值。
    *
+   * `keepToolWork`（2026-12-09，诊断包 ed403ea7「课程进度」）：为承诺句分支设的。那条链的
+   * 重驱判词写着「上一轮卡片已作废，必须重画」，所以**每一跳都会重画图** —— 照边界 2
+   * 的口径整条链永远不动，停手之后同一份回答的 8 个副本一份都隐不掉。这里重复是靠
+   * 「本轮全文 ≈ 上一跳全文」判定的（isRepeatOfDeferredPromiseHop），比半句截断那边只看收尾
+   * 更严：既然正文是同一段话，重画的图也就是同一张图，隐去重复的正文不会让用户少看到
+   * 任何内容。所以传 true 时跳过边界 2，工具行本身照旧原样保留（边界 3 不变）。
+   * 首发那一份的卡片还在正文里、照常渲染。
+   *
    * ⚠️ 保险：链起点之前最近的那条回答（即首发回答）如果**本身就是隐藏状态**（已被别的
    * 重驱判据作废，见 markTurnAnswersSupersededByRecovery），这里不能动手 —— 否则首发和
    * 重答都被隐去，这一轮用户一条回答都看不到。半句截断这条重驱链目前不会触发那个机制
    * （已核对：只有 SVG / 悬空卡片 / 几何三类会调），此处只防将来两类判据在同一轮混用。
+   * 承诺句分支同样不调那个机制（已核对）。
    *
    * ⚠️ 最后一道保险（与起点怎么算无关）：隐去之后本轮必须还剩至少一条可见的回答，否则
    * 一条都不隐。上面那道只看链起点**之前**的消息，拦不住「起点算错、首发回答落在范围
    * 之内」—— 现场正是如此。宁可多显示一份重复的回答，也不能让用户一条回答都看不到。
    */
-  private hideRedrivenDuplicateAnswers(sessionId: string, turn: ActiveTurn): number {
+  private hideRedrivenDuplicateAnswers(
+    sessionId: string,
+    turn: ActiveTurn,
+    options: { keepToolWork?: boolean } = {},
+  ): number {
     const session = this.store.getSession(sessionId);
     if (!session) return 0;
     // 没有链起点就不隐去。**不要**退回 turn.turnStartMessageCount：那是「用户消息之后」，
     // 落在首发回答之前，拿它当起点会把首发回答一起隐掉（2026-12-08 就是这样丢的回复）。
     const start = turn.redriveChainOriginMessageCount;
     if (typeof start !== 'number' || start < 0 || start > session.messages.length) return 0;
-    // 边界 2：范围内出现过任何工具调用 / 工具结果，整条链都不动。
-    if (session.messages.slice(start).some((message) => (
+    // 边界 2：范围内出现过任何工具调用 / 工具结果，整条链都不动（keepToolWork 除外）。
+    if (options.keepToolWork !== true && session.messages.slice(start).some((message) => (
       message.type === 'tool_use' || message.type === 'tool_result'
     ))) {
       console.warn(
@@ -6378,6 +6412,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       '[OpenClawRuntime] hid the re-driven duplicate answer after the mid-sentence brake',
       `sessionId=${sessionId}`,
       `runId=${turn.runId}`,
+      `brake=${options.keepToolWork === true ? 'deferred-promise' : 'mid-sentence'}`,
       `hidden=${hidden}`,
       `since=${start}`,
     );
@@ -11707,6 +11742,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       geometryRedrawPending: options.geometryRedrawPending,
       midSentenceTruncationFingerprint: options.midSentenceTruncationFingerprint,
       midSentenceTruncationPreviousText: options.midSentenceTruncationPreviousText,
+      // 2026-12-09：承诺句分支的复刻刹车状态（见 ActiveTurn.deferredPromisePreviousText）。
+      deferredPromisePreviousText: options.deferredPromisePreviousText,
+      redriveForDeferredPromise: options.redriveForDeferredPromise,
       // 本跳起点：此刻库里的消息数（用户消息在上面已落库）。见 ActiveTurn.turnStartMessageCount。
       // 它不是重驱链起点，别拿它去隐回答。
       turnStartMessageCount: this.store.getSession(sessionId)?.messages.length ?? 0,
@@ -22049,16 +22087,64 @@ this.logAssistantModelLabel(
           >= OpenClawRuntimeAdapter.ZERO_TOOL_DEFERRED_PROMISE_MIN_CHARS)
       && looksLikeDeferredExecutionPromise(deferredPromiseProbeText)
     ) {
-      if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
-        return;
+      // 2026-12-09 复刻刹车（Win 测试机诊断包 ed403ea7「课程进度」，同族第四案）：
+      // 上一跳也因承诺句被重驱过，而本轮重答出来的是**同一段话** ⇒ 这就是模型的正常
+      // 收尾，不是「只规划不动手」—— 停手，按正常完成往下走。
+      //
+      // 现场：回答完整（表格 + 三条要点），第三条要点「…是**接下来**的主要工作量」
+      // 命中承诺词 ⇒ 重驱；重驱判词又要求「卡片已作废、必须重画」，于是每一跳都重画
+      // 图、重写整段正文，再命中 ⇒ 同模型 3 次 + 换模型 3 次，6 步预算烧光，同一份
+      // 回答刷了 8 遍、末尾叠一条「自动续写几次仍未推进」。12-04 那道刹车当时只接在
+      // 半句截断分支上，这里没有。
+      //
+      // 比对用 isRepeatOfDeferredPromiseHop（归一化后的**全文**字符重合度，阈值
+      // 0.85），**不是**半句截断那边的 hasSameNormalizedEnding：那个只比末尾窗口、阈值
+      // 0.95，而这里要看的是「这一跳有没有给出与上一跳不同的完整回答」—— 只比收尾会
+      // 把「模型只重复了收尾几句、没给出完整回答」也误判成复刻（实算见该函数注释）。
+      // 入参取**整轮可见全文**（visibleFinalTextForDecision）而不是 probe 文本：probe 是
+      // 最终回复段，可能只剩一两句；带表格的整段回答要比全文才比得准。
+      //
+      // ⚠️ 与半句截断分支的一点差别：那边只在「上一跳也因半句截断被重驱过」时才有入参
+      // 可比，这边同理 —— 没有 deferredPromisePreviousText（首发那一跳）时照旧重驱，
+      // 10-22 的 PPT 真案例（模型只规划不动手）必须仍被追上。
+      const repeatedPreviousHop = turn.deferredPromisePreviousText
+        ? isRepeatOfDeferredPromiseHop(turn.deferredPromisePreviousText, visibleFinalTextForDecision)
+        : false;
+      if (repeatedPreviousHop) {
+        console.warn(
+          '[OpenClawRuntime] a turn ended on a deferred-execution promise but the re-drive '
+          + 'reproduced the previous answer; treating it as the model\'s normal ending and '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+        );
+        // 停手只是不再往下重驱，重答本身已经落库。把重答隐去，只留首发那份 ——
+        // 承诺句链上通常带工具调用（现场每一跳都重画了图），所以不能套用半句截断那边的
+        // 「链上有工具就整条不动」：那样停手之后 8 份重复回答一份都隐不掉。这里只隐
+        // 重复的思考与正文，工具行原样保留（见 hideRedrivenDuplicateAnswers 的参数说明）。
+        this.hideRedrivenDuplicateAnswers(sessionId, turn, { keepToolWork: true });
+      } else {
+        const previousText = turn.deferredPromisePreviousText;
+        const previousRedriveFlag = turn.redriveForDeferredPromise;
+        // 记本轮全文：下一跳若再命中承诺词，拿它做同款比对。只留内存、随 turn 回收。
+        turn.deferredPromisePreviousText = visibleFinalTextForDecision;
+        // 必须在 maybeAutoRetryTurn **之前**置位：重驱在它内部同步发起，发起处读这个
+        // 标记来决定要不要把链起点传给下一跳（同 redriveForMidSentenceTruncation）。
+        turn.redriveForDeferredPromise = true;
+        if (this.maybeAutoRetryTurn(sessionId, turn, { stalledWithoutToolCall: true })) {
+          return;
+        }
+        turn.deferredPromisePreviousText = previousText;
+        turn.redriveForDeferredPromise = previousRedriveFlag;
+        console.warn(
+          '[OpenClawRuntime] a turn ended on a deferred-execution promise but no auto-retry took over; '
+          + 'completing it as-is.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+          `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
+        );
       }
-      console.warn(
-        '[OpenClawRuntime] a turn ended on a deferred-execution promise but no auto-retry took over; '
-        + 'completing it as-is.',
-        `sessionId=${sessionId}`,
-        `runId=${payload.runId ?? turn.runId}`,
-        `visibleTextLen=${visibleFinalTextForDecision.trim().length}`,
-      );
     }
 
     // 2026-11-04（客户机 pleec，会话 3d5a3f6a，kimi-k3）：上面那条 1103 防线拦不到的
@@ -24435,14 +24521,18 @@ this.logAssistantModelLabel(
             // 复刻刹车的指纹跨模型保留：换了模型仍逐字复刻同款收尾，更说明那是合法收尾。
             midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
             midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+            // 2026-12-09：承诺句分支的复刻刹车状态同样跨模型保留 —— 换了模型仍把同一段话
             // 重答一遍，更说明那是模型的正常收尾。
+            deferredPromisePreviousText: turn.deferredPromisePreviousText,
             // 半句截断重驱链：把链的起点带给下一跳（见 RunTurnOptions.redriveChainOriginMessageCount）。
             // 只认「本跳确实因半句截断被重驱」这个标记。**不能**改用 midSentenceTruncationFingerprint
             // 是否有值来判断：指纹在换模型重发时会跨模型保留，半句截断之后若因别的错误换模型
             // 重发，指纹还在，链起点就会被无关的重驱带下去。别的重驱（报错重试等）
             // 没有这个标记，不传链起点。
+            // 2026-12-09 起承诺句分支同理（redriveForDeferredPromise）：它也靠链起点隐去重答。
             // 链起点 = 「首发回答之后」，在重驱发起的这一刻算（见 resolveRedriveChainOriginMessageCount）。
             redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+              || turn.redriveForDeferredPromise === true
               ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
               : undefined,
           }).catch(retryError => {
@@ -24754,10 +24844,15 @@ this.logAssistantModelLabel(
         geometryRedrawPending: turn.geometryRedrawPending,
         midSentenceTruncationFingerprint: turn.midSentenceTruncationFingerprint,
         midSentenceTruncationPreviousText: turn.midSentenceTruncationPreviousText,
+        // 2026-12-09：承诺句分支的复刻刹车状态（见 ActiveTurn.deferredPromisePreviousText）。
+        // redriveForDeferredPromise 不传：它是「本跳因何被重驱」的标记，新 turn 重新开始记。
+        deferredPromisePreviousText: turn.deferredPromisePreviousText,
+        // 同换模型那条路径：只在半句截断 / 承诺句重驱链上传链起点。
         // 2026-12-08（诊断包 b532ae5e / 65f45ba6，同一首诗「已完成却无回复」）：链起点落在首发回答
         // **之前**，停手时把首发的思考与正文也一并隐去了（日志 since=1 hidden=4）。成因与算法见
         // resolveRedriveChainOriginMessageCount。
         redriveChainOriginMessageCount: turn.redriveForMidSentenceTruncation === true
+          || turn.redriveForDeferredPromise === true
           ? this.resolveRedriveChainOriginMessageCount(sessionId, turn)
           : undefined,
       }).catch(retryError => {

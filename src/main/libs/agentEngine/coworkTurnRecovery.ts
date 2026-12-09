@@ -915,12 +915,26 @@ const DEFERRED_PROMISE_TAIL_WINDOW = 160;
  * 写法（主语仍是用户）。模型真自述时也很少只有一个孤零零的「先…」分句 —— 那种
  * 形态漏判只是少一次自动续写，符合本文件「取窄更安全」的取舍。
  *
- * `让我|我来|接下来|下面我` 四位**原样保留**：它们本身已含第一人称或强前指语义，
- * 10-22 那次 PPT 现场就是靠它们命中的，别顺手一起改（改了没有证据支撑，只会削弱
- * 一条已经验证过的判据）。
+ * `让我|我来` 两位**原样保留**：它们本身已含第一人称，10-22 那次 PPT 现场就是靠
+ * 它们命中的，别顺手一起改（改了没有证据支撑，只会削弱一条已经验证过的判据）。
+ *
+ * `接下来|下面我` 改为与「先…」同一句界口径 —— **只在句首才算**（2026-12-09 Win
+ * 测试机诊断包 ed403ea7「课程进度」，同族第四案）。这两个词原先也是裸词，现场
+ * 1.2.5 / deepseek-v4.1-flash-1017 的回答完整正确，第三条要点是
+ *
+ *   「**还有 10 节完全没开始，占四分之一**，是**接下来**的主要工作量，建议…」
+ *
+ * 主语是「10 节课」，`接下来` 只是句中的时间状语；句内没有 你/您/条件词 ⇒ 11-10
+ * 那道逐句排除放不过它 ⇒ 命中 ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次 + 换模型再 3 次，
+ * 每次重驱都重画图、重写整段正文（重驱判词里写着「上一轮卡片已作废」），用户看到
+ * 同一份回答刷了 8 遍、末尾叠一条「自动续写几次仍未推进」。
+ *
+ * 模型自述时这两个词几乎总在句首：「数据核对完毕。接下来我写结论。」「下面我来补充
+ * 图表。」；做定语时前面必有别的字（「是接下来的」「在接下来的几天」）。所以它们与
+ * 「先…」共用句界条件：`^`、`。`、`！`、`？`、`\n`、`；` 之后才算。
  */
 const DEFERRED_PROMISE_MARKERS =
-  /(?:让我|我来|接下来|下面我|(?:^|[。！？\n；])\s*先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
+  /(?:让我|我来|(?:^|[。！？\n；])\s*(?:接下来|下面我|先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读)))/;
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
@@ -1294,6 +1308,65 @@ export function hasSameNormalizedEnding(previousText: string, currentText: strin
   }
   const dice = (2 * intersection) / (previousTail.length + currentTail.length);
   return dice >= MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE;
+}
+
+/**
+ * 「承诺句」重驱后的重答是否是上一跳的复刻（2026-12-09，Win 测试机诊断包 ed403ea7
+ * 「课程一共40节，我完成了26节…进度现在是什么情况？」，1.2.5）。
+ *
+ * 现场：回答完整（表格 + 三条要点），第三条要点「…是**接下来**的主要工作量」命中
+ * 承诺词 ⇒ 判「只承诺不执行」⇒ 重驱；重驱判词要求「卡片已作废、必须重画」，模型于是
+ * 重画图、把同一段正文重写一遍 ⇒ 又命中 ⇒ 同模型 3 次 + 换模型 3 次，6 步预算烧光。
+ * 用户看到同一份回答刷了 8 遍，末尾叠一条「自动续写几次仍未推进」。
+ *
+ * 与 hasSameNormalizedEnding 的差别 —— **不能直接复用它**：
+ * 比**全文**，不只比末尾窗口。半句截断的重驱是「续写」，上一轮残片是本轮的前缀，
+ * 所以那边只比收尾；承诺句的重驱判词是「继续完成任务」，要看的是「这一跳有没有给出
+ * 与上一跳不同的完整回答」。
+ * 只比末尾窗口会出错的一种情形（实测）：上一跳是完整回答，这一跳模型只把收尾那几句
+ * 重复了一遍、没给出完整回答 —— 末尾窗口两边的长度取较短一方，比出来仍是同一段话 ⇒
+ * 误判复刻 ⇒ 停手，用户只得到一句话。比全文时短的那一份只占一小部分，重合度低 ⇒
+ * 判「不重复」⇒ 继续重驱，这才是对的。
+ * （对本案现场本身，两种口径在 0.85 阈值下都能判重复；差别在边界情形。）
+ *
+ * 判据 = 归一化（易变机器片段 → 去标点符号空白）后的**全文**字符重合度（Dice 系数，
+ * 算法同 hasSameNormalizedEnding，不看字序）。带图表的回答每次重驱都重画、
+ * `ref="cv_…"` 每次不同，但 32 位十六进制 id 本来就在「易变机器片段」里被归一化掉，
+ * 所以 `[embed …]` 标记不需要另行剔除。
+ *
+ * 实算（改码前，用诊断包真实正文与各对照组）：
+ *   本案现场相邻两份回答   0.900 / 0.934 / 0.953 / 0.980 / 0.991 / 1.000  ⇒ 重复
+ *   承诺后真的去做、写出结果                                    0.294  ⇒ 不重复
+ *   换个说法仍只是在规划                                        0.432  ⇒ 不重复
+ *   半句截断的残片 → 续写                                       0.628  ⇒ 不重复
+ *   同一会话里不同问题的两份回答                           0.322 / 0.494  ⇒ 不重复
+ * 阈值取 0.85：离现场下限 0.900 留 0.05 余量（再多一两个换词仍能认出），
+ * 离对照组上限 0.628 很远。低于阈值时照旧重驱 —— 那种情况模型确实在给出不同的内容，
+ * 「换个说法仍只规划」正是 10-22 PPT 现场需要被追上的形态。
+ */
+const DEFERRED_PROMISE_REPEAT_DICE = 0.85;
+/** 太短的文本没有区分度（几句客套话随便两段都能对上大半），交给原有的收尾判据处理。 */
+const DEFERRED_PROMISE_REPEAT_MIN_CHARS = 60;
+
+export function isRepeatOfDeferredPromiseHop(previousText: string, currentText: string): boolean {
+  const previous = normalizeForEndingComparison(previousText);
+  const current = normalizeForEndingComparison(currentText);
+  if (previous.length < DEFERRED_PROMISE_REPEAT_MIN_CHARS
+    || current.length < DEFERRED_PROMISE_REPEAT_MIN_CHARS) {
+    return false;
+  }
+  const counts = new Map<string, number>();
+  for (const ch of previous) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let intersection = 0;
+  for (const ch of current) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      intersection += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  const dice = (2 * intersection) / (previous.length + current.length);
+  return dice >= DEFERRED_PROMISE_REPEAT_DICE;
 }
 
 /**
