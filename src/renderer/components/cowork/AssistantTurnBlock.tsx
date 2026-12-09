@@ -1403,6 +1403,11 @@ const AssistantTurnBlock: React.FC<{
   // 判据（哪条正文被摘出）不动，只换渲染位置；流式期正文照旧原位增长，跑完重排。
   // ⚠️ 扫 renderItems 而非 consolidatedItems：已让位给真因错误卡的引擎兜底条
   // （hiddenEngineFallbackIds）不捞回来（否则错误一轮两句话，2026-11-11 拍板回归）。
+  // ⚠️ 2026-12-09：**报错消息一律不当最终正文**。「已自动停止：…」这类系统中止提示是
+  // assistant 类型的消息，此前会被这里挑成最终正文、在文件卡片前单独渲染一遍，绕过了
+  // renderConversationItem 开头那句隐藏检查 —— 它已被输入框上方 warning 接管时，对话里
+  // 仍多出一句；它已是历史报错时，报错卡片之外也多出一句（本机会话 0e435a77 现场）。
+  // 报错由报错卡片或 warning 讲，判据与「哪些消息算报错」同源。
   const deferredFinalAssistantItem = useMemo(() => {
     if (isStreamingTurn) return null;
     for (let index = renderItems.length - 1; index >= 0; index -= 1) {
@@ -1411,6 +1416,7 @@ const AssistantTurnBlock: React.FC<{
       const { metadata } = item.message;
       if (metadata?.isThinking || metadata?.isCommentary) continue;
       if (isSupersededAssistantMessage(item.message)) continue;
+      if (isCoworkErrorBearingMessage(item.message)) continue;
       if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
       const hasToolGroupAfter = renderItems
         .slice(index + 1)

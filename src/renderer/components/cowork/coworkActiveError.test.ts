@@ -8,6 +8,7 @@ import {
   hasUserMessageAfter,
   isCoworkErrorBearingMessage,
   isFailureNoticeMessage,
+  isTranscriptTurnStillRunning,
   resolveActiveCoworkError,
   resolveCoworkErrorGroupDisplay,
   resolveCoworkErrorGroupDisplaysByRun,
@@ -136,20 +137,21 @@ describe('模型响应超时的中性提示（2026-12-07）', () => {
 });
 
 /**
- * 【2026-12-09 现场】Mac 测试机 1.2.4，会话「调研一下今年春节旅游聚集地…」。
+ * 【2026-12-09 用户口径，最终版】
  *
- * 两种「这一轮没成功收场」的提示，主进程原先都只落一句正文、不带 metadata.error：
- *   - 「已自动停止：连续 12 次工具调用失败…」（三种硬停之一，落成普通 assistant 正文）；
- *   - 「[模型未输出内容] 模型已完成思考但未生成可见回复…」（落成 system 提示）。
- * 渲染层因此不把它们当报错：前者是一行灰字，后者是对话流里一张提示卡，输入框上方
- * 都没有 warning，也没有重试按钮。
+ *   - 「已自动停止：连续 12 次工具调用失败…」等三种系统硬停 —— 是这一轮的**收场报错**：
+ *     落库带 metadata.error + errorKey，是最新一轮时上抬 warning，成为历史后在对话流里
+ *     显示文本。
+ *   - 「[模型未输出内容] 模型已完成思考但未生成可见回复…」—— **不是报错**：它在一轮还在
+ *     执行的中间写入，落库只带正文，在对话的执行记录里显示成一条文本提示（与 1.2.3 及更早
+ *     版本一致），永远不上 warning。同日稍早曾让它带上报错标记，结果它和「正在处理工具
+ *     结果…」并排挂在输入框上方（Win 测试机 1.2.3「查一下昨天云合霸屏榜前十」、本机会话
+ *     0e435a77），用户当场推翻。
  *
- * 用户口径：只要是报错、是中断停止，都要走 warning 组件。
- * 修复在主进程（落库时带 metadata.error + errorKey），渲染层判定一行没改 ——
- * 这组用例用**与主进程落库逐字段一致**的消息形态，钉住「确实会被接住」。
+ * 这组用例用与主进程落库逐字段一致的消息形态，把两种提示各自的归属钉住。
  * 对应的主进程用例见 openclawRuntimeAdapter.test.ts：
  *   - the consecutive-failure hard stop is stored as an error …
- *   - the thinking-only hint is stored as an error …
+ *   - the thinking-only hint is a plain system notice, not an error …
  */
 const systemStoppedTurn = (id: string, content: string): CoworkMessage => message({
   id,
@@ -159,16 +161,12 @@ const systemStoppedTurn = (id: string, content: string): CoworkMessage => messag
   metadata: { error: content, errorKey: CoworkErrorI18nKey.TurnStoppedBySystem },
 });
 
-const thinkingOnlyHint = (id: string): CoworkMessage => {
-  const content = '[模型未输出内容] 模型已完成思考但未生成可见回复。你可以继续对话，让模型重新输出结果。';
-  return message({
-    id,
-    type: 'system',
-    content,
-    // 与 openclawRuntimeAdapter.completeDeferredChatFinalNow 的提示分支逐字段一致。
-    metadata: { error: content, errorKey: CoworkErrorI18nKey.ModelNoVisibleReply },
-  });
-};
+const thinkingOnlyHint = (id: string): CoworkMessage => message({
+  id,
+  type: 'system',
+  // 与 openclawRuntimeAdapter.completeDeferredChatFinalNow 的提示分支逐字段一致：只有正文。
+  content: '[模型未输出内容] 模型已完成思考但未生成可见回复。你可以继续对话，让模型重新输出结果。',
+});
 
 describe('系统中止这一轮的提示走 warning（2026-12-09）', () => {
   test('「已自动停止」是报错：带 metadata.error，被认作「这一轮失败了」', () => {
@@ -231,18 +229,105 @@ describe('系统中止这一轮的提示走 warning（2026-12-09）', () => {
     ])).toBeNull();
   });
 
-  test('「[模型未输出内容]」是报错，最新时上抬 warning', () => {
+  test('「[模型未输出内容]」不是报错：只在执行记录里显示文本，永远不上 warning', () => {
+    // 报错情况：一轮还在执行的中途，客户端等了一会儿没等到后续输出，补了这条提示。
+    // 用户口径（2026-12-09）：它在对话的执行记录里跟以前一样显示，不上输入框上方的 warning。
     const hint = thinkingOnlyHint('m-thinking');
-    expect(isCoworkErrorBearingMessage(hint)).toBe(true);
-    const active = resolveActiveCoworkError([
+    expect(isCoworkErrorBearingMessage(hint)).toBe(false);
+    // 即使它是转录的最后一条，也不会被当成「最新的报错」。
+    expect(resolveActiveCoworkError([
       message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
       hint,
+    ])).toBeNull();
+    // 它后面跟着别的消息时，同样不影响前面的报错判定（它是中性提示，不算「对话已推进」）。
+    const stopped = systemStoppedTurn('m-stopped', '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。');
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+      stopped,
+      hint,
     ]);
-    expect(active?.messageId).toBe('m-thinking');
-    // 归到「模型只出了思考、没有可见回复」这一类：上下文占用到 danger 档时，
-    // CoworkSessionDetail 会据此改走「内容太长」的提问卡片（2026-10-31 用户拍板，口径不变）。
-    expect(active?.modelNoVisibleReply).toBe(true);
-    expect(active?.retryPrompt).toBe('调研一下今年春节旅游聚集地');
+    expect(active?.messageId).toBe('m-stopped');
+  });
+});
+
+/**
+ * 【2026-12-09 用户口径】「最新的报错走 warning，历史报错走 error 文本；执行过程中正在
+ * 执行，不要一直显示 warning；执行完成、成功返回了就不要再显示报错。」
+ *
+ * 现场（本机会话 0e435a77）：自动重试拿到空结束 → 客户端误写「[模型未输出内容]」并把
+ * 会话标成已完成 → 52 秒后引擎里还在跑的原轮被重新接收，界面回到「执行中」，可那条
+ * 误报留在转录尾部，warning 在「正在处理工具结果…」上面挂了十分钟。
+ *
+ * 「执行中不显示」的判据收在 isTranscriptTurnStillRunning；「成功后不显示」「历史走
+ * 文本」这两条是 resolveActiveCoworkError 的既有行为，这里一并钉住，三条口径不散架。
+ */
+describe('执行过程中不显示 warning（2026-12-09）', () => {
+  test('会话还在运行 → 仍在执行', () => {
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'running' })).toBe(true);
+  });
+
+  test('会话是「已完成」的终态 → 不算执行中（此时最新的报错就该上 warning）', () => {
+    for (const sessionStatus of ['completed', 'idle', 'error']) {
+      expect(isTranscriptTurnStillRunning({ sessionStatus })).toBe(false);
+    }
+  });
+
+  test('上下文整理中 / 子代理还在跑 → 仍算执行中（即使父会话已被标成完成）', () => {
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'completed', isContextBusy: true })).toBe(true);
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'completed', hasRunningSubagents: true })).toBe(true);
+  });
+
+  test('会话状态未知时不算执行中 —— 状态拿不到不该把 warning 永远挡住', () => {
+    expect(isTranscriptTurnStillRunning({})).toBe(false);
+    expect(isTranscriptTurnStillRunning({ sessionStatus: null })).toBe(false);
+    expect(isTranscriptTurnStillRunning({ sessionStatus: undefined })).toBe(false);
+  });
+
+  test('现场还原：执行中转录尾部有报错 → 报错本身仍被认作最新报错（只是不端上 warning）', () => {
+    // 报错情况：一轮以「已自动停止」收场（这是真正的收场报错），随后会话仍在执行。
+    // activeError 不能因为「执行中」而变空 —— 它还要喂「流式状态残留自动复位」那段自愈。
+    const stopped = systemStoppedTurn('m-stopped', '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。');
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+      message({ id: 't1', type: 'tool_use', content: 'Using tool: exec', metadata: { toolUseId: 'c1', toolName: 'exec' } }),
+      stopped,
+    ]);
+    expect(active?.messageId).toBe('m-stopped');
+    // 执行中：不显示 warning，这组报错回到对话流按文本显示。
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'running' })).toBe(true);
+  });
+
+  // 报错情况：一轮执行到一半报错，随后触发重试（自动或手动）。
+  // 用户口径（2026-12-09，原话「大模型自动重试，跟手动重试没区别……只要任务发出，那么就
+  // 按照对话过程中处理」）：中断的那一刻走 warning；重试一发起，旧报错退到对话流里按
+  // error 文本显示；重试后的新一轮如果又报错，新报错重新走 warning。
+  test('重试一发起（活动时间线末条为「正在重试」）就算执行中 —— 哪怕会话状态还没变成运行中', () => {
+    // 自动重试**发起**的那一刻，主进程只广播 Retrying，会话状态要等重试真正发出去才变
+    // running。所以只靠 sessionStatus 会漏掉这段等待期。
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'completed', isRetrying: true })).toBe(true);
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'idle', isRetrying: true })).toBe(true);
+    // 不在重试、也不在运行 → 不算执行中（最新的报错照常上 warning）。
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'idle', isRetrying: false })).toBe(false);
+  });
+
+  test('执行完成且成功返回 → 不再显示报错（成功回复之后没有新的报错）', () => {
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+      systemStoppedTurn('m-stopped', '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。'),
+      message({ id: 'u2', type: 'user', content: '换一种问法再试' }),
+      message({ id: 'a1', type: 'assistant', content: '今年春节国内出游 5.96 亿人次，下面用图表展示。' }),
+    ]);
+    expect(active).toBeNull();
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'completed' })).toBe(false);
+  });
+
+  test('执行完成、以报错收场 → 最新的报错上 warning', () => {
+    const active = resolveActiveCoworkError([
+      message({ id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地' }),
+      systemStoppedTurn('m-stopped', '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。'),
+    ]);
+    expect(active?.messageId).toBe('m-stopped');
+    expect(isTranscriptTurnStillRunning({ sessionStatus: 'idle' })).toBe(false);
   });
 });
 

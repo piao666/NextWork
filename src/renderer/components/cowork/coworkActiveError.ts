@@ -2031,3 +2031,47 @@ export const resolveActiveCoworkError = (
 
   return null;
 };
+
+/**
+ * 这一轮是否**还在执行** —— 执行中不显示输入框上方的 warning（2026-12-09 用户口径，
+ * 原话「执行过程中，正在执行呢？结果 warning 一直显示？」）。
+ *
+ * warning 只属于「这一轮已经结束、并且是报错收场」的最新一轮。对话还在跑的时候，
+ * 转录尾部即使躺着一条带报错标记的消息，也只按历史报错留在对话流里。
+ *
+ * 现场（本机会话 0e435a77，kimi-k3.1-pro）：自动重试发出后立刻拿到一个空的结束通知，
+ * 客户端据此误写了「[模型未输出内容]」并把会话标成已完成；52 秒后引擎里还在跑的原轮
+ * 被重新接收，界面回到「执行中」，可那条误报已经留在转录尾部 —— warning 就一直挂在
+ * 输入框上方，与「正在处理工具结果…」并排了十分钟。误写的源头在主进程另修
+ * （重驱前先停掉引擎里的原轮）；这里只负责「执行中别把它端上来」。
+ *
+ * 判据刻意用**会话自己的状态**（`sessionStatus === 'running'`），不直接用 isStreaming：
+ * 后者是全局单例、不分会话，且有过残留史（CoworkSessionDetail 的 staleStreamingResetRef
+ * 那段就是为它写的）。拿它当闸，会把「状态残留」误当成「还在执行」，warning 永远出不来。
+ * 上下文整理中 / 子代理还在跑，仍算「还在执行」：引擎可能已经把父会话标成完成，
+ * 但这一轮其实还在收尾，此时弹 warning 会出现「还在收尾、报错已经端上来」的空档。
+ *
+ * ⚠️ 只用于**由转录报错驱动**的那种 warning。模型切换失败、回复没写完撞满重试上限
+ * 这两种是刚发生的操作的即时结果，与「这一轮是否在跑」无关，不经此闸。
+ *
+ * 2026-12-09 用户口径补充（原话「大模型自动重试，跟手动重试没区别……只要任务发出，
+ * 那么就按照对话过程中处理」）：**重试一发起，旧报错就按对话过程中的报错处理** ——
+ * 退到对话流里显示文本，不再挂在输入框上方；warning 留给之后最新的报错。
+ * 手动点「重试」时界面会立刻把那条报错记成「已处理」，自动重试没有这一步，所以这里
+ * 必须认「正在重试」。判据用活动时间线最后一条是不是 Retrying，而不是 isTurnRetrying：
+ * 后者要求末条是 Failed，而自动重试发出的活动是 Retrying，对不上。
+ * 不能只靠 sessionStatus === 'running'：自动重试**发起**的那一刻主进程只广播 Retrying，
+ * 会话状态要等重试真正发出去才变成 running，中间这段等待期会漏掉。
+ */
+export const isTranscriptTurnStillRunning = (state: {
+  sessionStatus?: string | null;
+  isContextBusy?: boolean;
+  hasRunningSubagents?: boolean;
+  /** 活动时间线最后一条是不是「正在重试」（自动重试与手动重试发起时都会发出）。 */
+  isRetrying?: boolean;
+}): boolean => (
+  state.sessionStatus === 'running'
+  || state.isContextBusy === true
+  || state.hasRunningSubagents === true
+  || state.isRetrying === true
+);

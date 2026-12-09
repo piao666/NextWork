@@ -187,7 +187,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,isTranscriptTurnStillRunning,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -5063,6 +5063,59 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved) return resolved;
     return null;
   }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
+  // 活动时间线的最后一条是不是「正在重试」。主进程在重试**发起**时会广播它 —— 自动重试
+  //（同模型重驱 / 换模型重发）与手动点「重试」走的是同一个广播。
+  const isRetryingLatestActivity = currentActivityTimeline[currentActivityTimeline.length - 1]?.stage
+    === CoworkActivityStage.Retrying;
+  // 2026-12-09 用户口径：这一轮还在执行时，由转录报错驱动的那条 warning 不显示（判据与理由见
+  // isTranscriptTurnStillRunning）。⚠️ 只影响「显示」：activeError 本身不动 —— 下面
+  // 「流式状态残留自动复位」那段 effect 需要它非空才能把卡死的执行态复位。
+  const transcriptTurnStillRunning = isTranscriptTurnStillRunning({
+    sessionStatus: currentSession?.status,
+    isContextBusy,
+    hasRunningSubagents,
+    // 自动重试与手动重试发起时，主进程都会广播 Retrying。判据与 isTurnRetrying 不同：
+    // 那个要求末条是 Failed，对不上自动重试发出的 Retrying。
+    isRetrying: isRetryingLatestActivity,
+  });
+  /**
+   * 【2026-12-09 用户口径】适用的报错情况：**一轮执行到一半报错，随后触发了重试**
+   * （典型现场：工具调用连续失败 12 条 → 自愈链自动重试）。
+   *
+   * 用户原话：「中断的那一刻应该走 warning，然后重试的时候，属于是执行过程中了，应该在
+   * 对话过程中显示 error」「大模型自动重试跟手动重试没区别……只要任务发出，那么就按照
+   * 对话过程中处理」。
+   *
+   * 规则：
+   *   ① 报错刚出现、还没有任何重试 → 它是「最新的报错」，走输入框上方的 warning；
+   *   ② 重试一发起（自动或手动）→ 它退到对话流里，按 error 文本显示；
+   *   ③ 重试后的新一轮如果又报错 → 新报错是「最新的报错」，重新走 warning。
+   *
+   * 为什么需要这一步：手动点「重试」时 beginErrorBarResend 会把那条报错记进
+   * dismissedErrorGroupIds（上面 suppressedErrorIds 据此不再隐藏它，它就回到对话流）。
+   * **自动重试没有这一步** —— 而 transcriptTurnStillRunning 只在「正在重试」期间为真，
+   * 重试一结束它就变回 false；重试又不往对话记录里落新的用户消息（skipInitialUserMessage），
+   * 如果重试后的这一轮什么回复都没产生，那条旧报错后面既没有新消息也没有成功回复，
+   * 会被重新当成「最新的报错」弹回 warning。所以在重试发起的那一刻，把当前这条报错按
+   * 「已处理」记下来 —— 与手动重试共用同一份记录、同一条规则。
+   *
+   * ⚠️ 只在「刚开始重试」时记一次（isRetryingLatestActivity 由 false 变 true 的那一帧）：
+   * 记录在重试进行期间必须保持不变，否则上面那段「报错后面有了新消息 / 成功回复就放回
+   * 对话流」的判断会被反复刷新干扰。
+   * ⚠️ 只记**当时正由 warning 显示**的那条（activeError 非空）：重试期间产生的**新**报错
+   * 不在此列 —— 那是新一轮的报错，重试结束后它才是最新的，要走 warning（规则 ③）。
+   */
+  const wasRetryingLatestActivityRef = useRef(false);
+  useEffect(() => {
+    const justStartedRetrying = isRetryingLatestActivity && !wasRetryingLatestActivityRef.current;
+    wasRetryingLatestActivityRef.current = isRetryingLatestActivity;
+    if (!justStartedRetrying || !activeError) return;
+    const groupIds = activeError.suppressedMessageIds;
+    if (groupIds.length === 0) return;
+    setDismissedErrorGroupIds(previous => (
+      previous.length === 0 ? groupIds : [...new Set([...previous, ...groupIds])]
+    ));
+  }, [activeError, isRetryingLatestActivity]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5089,7 +5142,10 @@ if (isAgentBrowserPreviewTabOpen) {
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
   // dismissedErrorGroupIds）。
   const suppressedErrorIds = useMemo(() => {
-    const ids = new Set(activeError?.suppressedMessageIds ?? []);
+    // 2026-12-09：这一轮还在执行时 warning 不显示，它接管的那组报错必须**回到对话流**
+    // —— 用户口径「历史报错走 error 文本的形式」。只藏不显会出现两边都不显示的空档
+    // （与 2026-11-18 那条「重试执行期间上一轮报错必须立即回到对话流」同一个道理）。
+    const ids = new Set(transcriptTurnStillRunning ? [] : activeError?.suppressedMessageIds ?? []);
     // 2026-11-18 拍板（会话 f24ab248 余额现场）：重试**执行期间**上一轮报错必须
     // 立即回到对话流 —— 用户原话「第二个任务都开始执行了，执行过程中第一个后面
     // 异常没有任何返回」「非要第二个任务执行完了，才显示第一个对话的报错信息」。
@@ -5111,7 +5167,7 @@ if (isAgentBrowserPreviewTabOpen) {
       for (const id of resolution.suppressedMessageIds) ids.add(id);
     }
     return ids;
-  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
+  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions, transcriptTurnStillRunning]);
 
   /**
    * [2026-11-26 方案 A] 「已被成功回复超越」的错误消息 id 集合 —— 余额族历史错误卡
@@ -7435,7 +7491,9 @@ if (isAgentBrowserPreviewTabOpen) {
               detailText={activeError.detailText}
               onRetry={handleRetryActiveError}
             />
-          ) : activeError && !outputLimitPromptMode ? (
+          ) : activeError && !outputLimitPromptMode && !transcriptTurnStillRunning ? (
+            // 2026-12-09：这一轮还在执行时不出这条 warning（见 isTranscriptTurnStillRunning）。
+            // 只挡这一种 —— 上面两种是刚发生的操作的即时结果，与这一轮是否在跑无关。
             <CoworkModelErrorNotice
               // 2026-11-20 三次拍板（用户原话「我们不是有余额不足请联系管理员的报错
               // 信息么？为啥不显示那个你要新发明？」）：定时任务会话里的余额族报错照常
