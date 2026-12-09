@@ -960,8 +960,9 @@ const collectEncryptedSkillReadIds = (
  * 完全可以让路。所以：
  *   - `START_DELAY_MS`：技能 promise 建好后先等这么久再发包，让分类器先占上游
  *     （关思考后分类实测 1.0~1.6s，300ms 足够它把请求发出去）。
- *   - `STAGE_TIMEOUT_MS`：shortlist / route 各给 2000ms（原各 2500ms）。两段合计
- *     4000ms，加错开 300ms = 4300ms 最坏，仍落在网关预热的吸收窗口里。
+ *   - `STAGE_TIMEOUT_MS`：shortlist / route 各给 2500ms（2026-10-02 曾调到 2000，
+ *     2026-12-09 调回 2500，依据见本注释末尾）。两段合计 5000ms，加错开 300ms
+ *     = 5300ms 最坏。
  *
  * ⚠️ 实测记录（2026-10-02，调 2000 的依据，别再往下调）：
  *   先按 1500 上线测了 6 轮，其中 3 轮的 `[SkillRouter] Elapsed` 精确落在
@@ -975,9 +976,17 @@ const collectEncryptedSkillReadIds = (
  * 退路（观测后按台账调，别凭感觉）：改成 2000 后若 `Elapsed` 仍密集卡在
  * 4300ms 上限附近，说明 shortlist 本身要更久，考虑把 START_DELAY_MS 改 0
  * （放弃错开、把带宽还给技能，一行）。
+ *
+ * 【2026-12-09】2000 → 2500（算法口径）。测试机与本机当天路由频繁超时：
+ * `[SkillRouter] router request failed; treating as no match`，本机全天 40 次路由
+ * 里 11 次超时，成功的那 29 次平均耗时 2104ms —— 已经贴近 2000 的窗口。
+ * 算法判断当天的集中超时是测试环境模型服务近期不稳定，不是常态，所以只小幅上调、
+ * 不做大幅调整（2500 高于上述平均耗时；两段合计 5000 + 错开 300 = 5300ms 最坏）。
+ * 同日口径：计入「使用了技能」改为以模型实际读取的技能文件为准（见引擎
+ * agent-tools.before-tool-call 的 findSkillUsageMatch），路由超时本身不再导致漏记。
  */
 const SKILL_ROUTE_START_DELAY_MS = 300;
-const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
+const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2500;
 
 /**
  * surfaceCronRunTaskMessage 尾部判重的「刚落」时间窗。唤醒条 run key 缺席时

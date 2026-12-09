@@ -109,9 +109,9 @@ export function isStage2EmptyFallbackEnabled(
  * 兜底腿的最小剩余预算。低于它就不再开下一腿。
  *
  * 为什么是「剩余预算」而不是「每腿各给 timeoutMs」：单段预算
- * SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000 是整段的上限（两段合计 = 错开 300 +
- * 2000 + 2000，见 openclawRuntimeAdapter 的时序注释）。如果每腿各自 2000ms，
- * 三腿最坏就是 6000ms 一段、6300ms 两段，直接破掉那个已经算过的吸收窗口。
+ * SKILL_ROUTE_STAGE_TIMEOUT_MS = 2500 是整段的上限（两段合计 = 错开 300 +
+ * 2500 + 2500，见 openclawRuntimeAdapter 的时序注释）。如果每腿各自 2500ms，
+ * 三腿最坏就是 7500ms 一段、7800ms 两段，直接破掉那个已经算过的吸收窗口。
  *
  * 所以腿之间**共享同一个截止时间**，只在「主腿快速失败」时才真的换腿：
  *   - 主腿 4xx（模型下线 / 403）→ 约 100ms 返回，剩余预算充足 → 兜底腿真跑；
