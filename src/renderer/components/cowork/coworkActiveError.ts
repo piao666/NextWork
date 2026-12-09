@@ -1845,12 +1845,35 @@ const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
 };
 
 /**
- * 返回当前应当展示的错误；没有未处理的错误时返回 null。
+ * 返回当前应当展示的错误（输入框上方 warning 的数据源）；没有要展示的错误时返回 null。
  *
- * 从尾部倒扫，跳过错过的噪声消息后：
- * - 第一条有内容的消息是错误 → 它就是当前错误（整组都没说出具体原因时除外，
- *   见 hasNamedCause 那段）；
- * - 是正常的 user/assistant 回复 → 错误已被后续对话覆盖，不再展示。
+ * ── 报错显示在哪：完整规则（2026-12-09 用户口径，按用户反复强调的原话整理）──
+ *
+ * 判断标准只有一条：**这条报错属不属于「当前这一轮」，以及这一轮最终成没成**。
+ * 一轮对话会半路报错再继续跑，所以不能只看「最后一条是不是报错」。
+ *
+ * | 报错情况 | 显示在哪 |
+ * |---|---|
+ * | 一轮执行到一半报错 / 中断，还没有任何重试 | warning（它是最新的报错） |
+ * | 重试一发起（系统自动重试 或 手动点重试） | 旧报错退到对话流，按 error 文本显示 |
+ * | 重试后的新一轮又报错 | 新报错重新走 warning |
+ * | 重试后的新一轮成功 | 不显示报错 |
+ * | 这一轮有交付文件（文档 / 表格 / 演示文稿 / 图片 / 网页等，脚本不算） | 算成功：之后的报错走对话流文本 |
+ * | 同一对话里之前轮次的报错（后面已发过新消息 / 有成功回复） | 对话流里的 error 文本 |
+ * | 切到别的对话再切回来，最后一轮的报错 | 仍是 warning（用户可点重试） |
+ * | 执行过程中 | 不显示 warning（见 isTranscriptTurnStillRunning，在 CoworkSessionDetail 里生效） |
+ * | 「[模型未输出内容]」 | 不是报错；只在对话的执行记录里显示成文本 |
+ *
+ * 本函数负责其中「这条报错要不要作为当前错误交出去」；「执行中不显示」「重试发起后
+ * 退回对话流」两项由 CoworkSessionDetail 结合会话状态处理（transcriptTurnStillRunning）。
+ *
+ * 从尾部倒扫，跳过噪声消息后：
+ * - 报错之后对话已推进（新的用户消息 / 成功回复）→ 报错属于历史，返回 null；
+ * - 遇到一条报错，且它所在的这一轮有交付文件 → 这一轮算成功，返回 null
+ *   （见 turnHasDeliverableArtifactBeforeError）；
+ * - 遇到一条报错 → 它就是当前错误，返回它。
+ *   （2026-12-07 用户拍板：最新的报错不管什么类型都走 warning。此前「整组都没说出
+ *   具体原因就不弹」的闸已取消。）
  *
  * 2026-09-29 起**不再有「靠会话状态兜底」的第三条出口**。原先「整场会话停在
  * error、尾部挂着一条没人回的用户消息」会给一条 coworkErrorUnknown + 重试，
@@ -1861,6 +1884,7 @@ const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
  *
  * `context.sessionId` 只喂给下面那条「未弹条」日志（见 logUnnamedCauseSuppression），
  * 不参与任何判断：日志里不带上会话 id，下次回收就没法跟用户报的那次对上。
+ * `context.artifacts` 是本会话的产出文件，只用于上面「这一轮有交付文件算成功」的判断。
  */
 /**
  * 【2026-12-09 用户口径】报错所在的这一轮**成功**了 —— 报错属于历史，走对话流里的
@@ -2034,10 +2058,15 @@ export const resolveActiveCoworkError = (
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
-    // 【2026-12-09 用户口径】这一轮有交付文件 = 这一轮成功了。报错属于历史，走对话流里的
-    // 文本，不上输入框上方的 warning（判据与现场见 turnHasDeliverableArtifactBeforeError）。
+    // 【2026-12-09 用户口径】
+    // 报错情况：一轮对话**半路报错后继续跑，最终产出了交付文件**，但这一轮的最后一条
+    // 仍是报错。典型现场：模型查完数据写出 spring-festival-data.md，之后画图表连续
+    // 失败、被系统停止，最后一条是「已自动停止」（本机会话 0e435a77，14:25 那一轮）。
+    // 处理：这一轮有交付文件 = 这一轮成功了。报错属于历史，走对话流里的文本，不上
+    // 输入框上方的 warning。用户原话：「如果最终结果执行成功了，报错就走 error，在
+    // 上下文里面显示」。
     // 放在这里而不是更早：上面「报错之后对话有没有推进」的判断原样保留，本条只补充
-    // 「同一轮之内已经做成」这一种情形。
+    // 「同一轮之内已经做成」这一种情形。判据见 turnHasDeliverableArtifactBeforeError。
     if (
       context?.artifacts
       && turnHasDeliverableArtifactBeforeError(messages, retrySourceIndex, index, context.artifacts)
