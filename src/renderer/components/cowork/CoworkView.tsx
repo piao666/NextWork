@@ -1,4 +1,5 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
+import { AgentId } from '@shared/agent';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -57,6 +58,7 @@ import {
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { isAgentImageAvatar } from '../../utils/agentAvatar';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
+import { replaceProductBrandDisplayText } from '../../utils/brandSanitizer';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { isDirectoryMissing, isInsideInstallDirectory } from '../../utils/path';
@@ -1980,8 +1982,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return <CoworkHomeAvatar />;
   };
 
-  const homeDialogMainTitle = currentAgent?.dialogMainTitle?.trim()
-    || (currentAgentId === 'main' ? '\u6211\u662f\u4e3bAgent' : i18nService.t('coworkWelcome'));
+  const homeDialogMainTitle = replaceProductBrandDisplayText(currentAgent?.dialogMainTitle?.trim())
+    || i18nService.t(currentAgentId === AgentId.Main ? 'defaultAgentGreeting' : 'coworkWelcome');
 
   // Deselect quick action: restore the chip bar and deactivate the auto-enabled skill
   const handleQuickActionDeselect = () => {

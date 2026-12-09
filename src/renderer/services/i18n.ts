@@ -1,10 +1,12 @@
 import { distillationMessages } from '@shared/agentDistillation/messages';
 import { replaceUserVisibleEngineBrandText } from '@shared/branding/openClawBrandText';
+import { ProductBrand } from '@shared/branding/product';
 import { imageEditingTranslations } from '@shared/imageEditing/copy';
 import { markdownEditingTranslations } from '@shared/markdownEditing/copy';
 import { mediaTranslations } from '@shared/media/copy';
 import { officeEditingTranslations } from '@shared/office/copy';
 
+import { replaceProductBrandDisplayText } from '../utils/brandSanitizer';
 import { configService } from './config';
 
 // 支持的语言类型
@@ -45,7 +47,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...mediaTranslations.zh,
     ...officeEditingTranslations.zh,
     enterpriseAuthWelcome: '欢迎登录',
-    enterpriseAuthWorkspaceTitle: '企业级AI工作台',
+    enterpriseAuthWorkspaceTitle: ProductBrand.Name,
     enterpriseAuthWorkspacePrivacy: '本地安全、数据不外泄',
     enterpriseAuthWorkspaceTagline: '让企业AI化从焦虑变为机遇',
     enterpriseAuthLoginButton: '登 录',
@@ -1944,7 +1946,8 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     enterDigitalEmployeeDescription: '请输入数字员工描述',
     digitalEmployeePersonality: '员工的性格、语气和行为准则，会强制数字员工遵循此设定（SOUL.md）',
     digitalEmployeeAdded: '数字员工 <span style="font-weight: 600; color: #2B2B2B">{name}</span> 已添加，快去使用吧！',
-    defaultAgentDisplayName: '主 Agent',
+    defaultAgentDisplayName: ProductBrand.Name,
+    defaultAgentGreeting: '我是 KoniKoni',
     myAgentSidebarPinned: '置顶任务',
     myAgentSidebarExpandMore: '展开显示',
     myAgentSidebarCollapse: '收起',
@@ -2113,7 +2116,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     agentCreateFailed: '创建 Agent 失败',
     agentSaveFailed: '保存 Agent 设置失败',
     agentDeleteFailed: '删除数字员工失败',
-    agentDefaultCannotDelete: '主 Agent 不能删除',
+    agentDefaultCannotDelete: 'KoniKoni 主助手不能删除',
     agentDeleteConfirmTitle: '确认删除数字员工',
     agentDeleteConfirmMessage: '确定要删除数字员工「{name}」及其任务记录吗？此操作不可撤销。',
     agentUnsavedTitle: '未保存的更改',
@@ -3987,7 +3990,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     connecting: '连接中',
     pendingSave: '待保存',
     imAgentBinding: '响应 Agent',
-    imAgentBindingDefault: '默认（主 Agent）',
+    imAgentBindingDefault: '默认（KoniKoni）',
     imAgentBindingHint: '选择用于响应该平台消息的 Agent，不同 Agent 有不同的人设和技能配置。',
     kickedByOtherClient: '账号已在其它地方登录',
     starting: '启动中',
@@ -4598,7 +4601,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     scheduledTasksFormDescription: '描述',
     scheduledTasksFormDescriptionPlaceholder: '可选的任务描述',
     scheduledTasksFormAgentId: 'Agent ID',
-    scheduledTasksFormAgentIdPlaceholder: '可选，留空使用主 Agent',
+    scheduledTasksFormAgentIdPlaceholder: '可选，留空使用 KoniKoni',
     scheduledTasksFormScheduleType: '计划',
     scheduledTasksFormScheduleModeEvery: '每隔',
     scheduledTasksFormScheduleModeAt: '指定时间',
@@ -5038,7 +5041,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     ...mediaTranslations.en,
     ...officeEditingTranslations.en,
     enterpriseAuthWelcome: 'Welcome',
-    enterpriseAuthWorkspaceTitle: 'Enterprise AI workspace',
+    enterpriseAuthWorkspaceTitle: ProductBrand.Name,
     enterpriseAuthWorkspacePrivacy: 'Local security. Your data stays private.',
     enterpriseAuthWorkspaceTagline: 'Turn enterprise AI into opportunity',
     enterpriseAuthLoginButton: 'Sign in',
@@ -7030,7 +7033,8 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     enterDigitalEmployeeDescription: 'Enter digital employee description',
     digitalEmployeePersonality: 'Employee personality, tone and behavior guidelines, will force the digital employee to follow this setting (SOUL.md)',
     digitalEmployeeAdded: 'Digital employee <span style="font-weight: 600; color: #2B2B2B">{name}</span> has been added, go use it!',
-    defaultAgentDisplayName: 'Primary Agent',
+    defaultAgentDisplayName: ProductBrand.Name,
+    defaultAgentGreeting: "I'm KoniKoni",
     myAgentSidebarPinned: 'Pinned Tasks',
     myAgentSidebarExpandMore: 'Show more',
     myAgentSidebarCollapse: 'Show less',
@@ -7200,7 +7204,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     agentCreateFailed: 'Failed to create Agent',
     agentSaveFailed: 'Failed to save Agent settings',
     agentDeleteFailed: 'Failed to delete Agent',
-    agentDefaultCannotDelete: 'The primary Agent cannot be deleted',
+    agentDefaultCannotDelete: 'The KoniKoni primary agent cannot be deleted',
     agentDeleteConfirmTitle: 'Confirm Delete Agent',
     agentDeleteConfirmMessage:
       'Are you sure you want to delete Agent "{name}" and its task history? This action cannot be undone.',
@@ -9060,7 +9064,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     connecting: 'Connecting',
     pendingSave: 'Pending save',
     imAgentBinding: 'Responding Agent',
-    imAgentBindingDefault: 'Default (Primary Agent)',
+    imAgentBindingDefault: 'Default (KoniKoni)',
     imAgentBindingHint:
       'Select the Agent that responds to messages on this platform. Different Agents have different personas and skill configurations.',
     kickedByOtherClient: 'Account logged in elsewhere',
@@ -9721,7 +9725,7 @@ coworkOpenClawError: 'KoniKoni 引擎网关启动失败。',
     scheduledTasksFormDescription: 'Description',
     scheduledTasksFormDescriptionPlaceholder: 'Optional task description',
     scheduledTasksFormAgentId: 'Agent ID',
-    scheduledTasksFormAgentIdPlaceholder: 'Optional, leave blank to use Primary Agent',
+    scheduledTasksFormAgentIdPlaceholder: 'Optional, leave blank to use KoniKoni',
     scheduledTasksFormScheduleType: 'Plan',
     scheduledTasksFormScheduleModeEvery: 'Every',
     scheduledTasksFormScheduleModeAt: 'At',
@@ -10292,9 +10296,9 @@ class I18nService {
       const fallbackTranslation = translations[this.currentLanguage === 'zh' ? 'en' : 'zh'][key];
       // 兜底再走一道引擎名替换：现值里已经没有 openclaw 了，挡的是将来新加的文案。
       // 用扩展闸（含 lobster 系内部名）：这条是全部 UI 文案的唯一总出口，宁可宽一点。
-      return replaceUserVisibleEngineBrandText(fallbackTranslation || key);
+      return replaceProductBrandDisplayText(replaceUserVisibleEngineBrandText(fallbackTranslation || key));
     }
-    return replaceUserVisibleEngineBrandText(translation);
+    return replaceProductBrandDisplayText(replaceUserVisibleEngineBrandText(translation));
   }
 
   subscribe(listener: () => void): () => void {

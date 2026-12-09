@@ -28,6 +28,7 @@ import {
 import { clearAgentSelectedModel } from '../store/slices/modelSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type { Agent, PresetAgent } from '../types/agent';
+import { getAgentDisplayName } from '../utils/agentDisplay';
 import { sanitizeBrandText, sanitizeQuickCommands } from '../utils/brandText';
 import { forgetSessionModelMode, HOME_CONTEXT_KEY } from './modelModePreference';
 
@@ -35,7 +36,7 @@ const toAgentSummary = (agent: Agent) => {
   const skillIds = agent.skillIds ?? [];
   return {
     id: agent.id,
-    name: sanitizeBrandText(agent.name),
+    name: agent.id === AgentId.Main ? getAgentDisplayName(agent) : sanitizeBrandText(agent.name),
     description: sanitizeBrandText(agent.description),
     usageExample: sanitizeBrandText(agent.usageExample),
     systemPrompt: sanitizeBrandText(agent.systemPrompt),

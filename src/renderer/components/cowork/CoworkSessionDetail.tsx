@@ -12,7 +12,6 @@ import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
-import { formatAssistantDisplayText } from '../../../shared/branding/assistantDisplayText';
 import {
   BrowserDisplayMode,
   normalizeBrowserWebAccessConfig,
@@ -150,6 +149,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { isDefaultAgentId } from '../../utils/agentDisplay';
+import { formatAssistantDisplayText } from '../../utils/assistantDisplayText';
 import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
@@ -3717,6 +3717,7 @@ if (isAgentBrowserPreviewTabOpen) {
   // content of the tail message(s) changes on every streaming delta, while
   // messagesLength stays flat once the assistant message object exists — so
   // key detection off the actual content, not the array length.
+  const firstVisibleMessageId = currentSession?.messages?.[0]?.id;
   const messageContentSignature = useMemo(() => {
     const msgs = currentSession?.messages;
     if (!msgs?.length) return '';
@@ -3843,12 +3844,12 @@ if (isAgentBrowserPreviewTabOpen) {
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
   // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
   // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
   // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
   // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
   // 但内容不同的场景（分页页长不同）也能触发。
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
   }, [
     sessionId,
     messageContentSignature,
@@ -3857,7 +3858,7 @@ if (isAgentBrowserPreviewTabOpen) {
     dispatch,
     scheduleArtifactFileLoadRetry,
     currentSession?.messagesOffset,
-    currentSession?.messages?.[0]?.id,
+    firstVisibleMessageId,
   ]);
 
   useEffect(() => {

@@ -2,6 +2,8 @@ import { InformationCircleIcon } from '@heroicons/react/20/solid';
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
+import { replaceProductBrandDisplayText } from '../utils/brandSanitizer';
+
 /**
  * Payload accepted by the global `app:showToast` event. Plain strings remain
  * supported; pass an object to attach an action button (e.g. "Show in Folder"
@@ -40,7 +42,7 @@ const Toast: React.FC<ToastProps> = ({ message, success = false, closeLabel, act
             </div>
           )}
           <div className="min-w-0 flex-1 text-sm font-medium leading-snug [overflow-wrap:anywhere]">
-            {message}
+            {replaceProductBrandDisplayText(message)}
           </div>
           {actionLabel && onAction && (
             <button
