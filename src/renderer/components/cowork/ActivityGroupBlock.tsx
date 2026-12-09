@@ -1,5 +1,5 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import ExecutionIcon from '../icons/ExecutionIcon';
@@ -53,6 +53,32 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
  * 挂「×N」，点徽标才摊开每一次。此前是 N 行一字排开，用户报「别人以为死循环」
  *（2026-10-21）。聚合规则与理由见 buildActivityRenderUnits。
  */
+/**
+ * 这一步的渲染结果是不是「什么都不显示」。
+ *
+ * 2026-12-09（会话 3349ddf2）：流式中 show_widget 的步骤行被调用方吞成 null
+ *（卡片要等整轮结束、正文写好 [embed] 位置才出，见 AssistantTurnBlock 里
+ * renderConversationItem 的 canvas 分支）。可它所在的活动组容器照常渲染，下面
+ * 各分支的 `gap-4` 平铺列表就把这个 null 当成一个子项 —— 模型一步连调 4 次
+ * show_widget，界面在「获取 www.ce.cn」与下一条「深度思考」之间凭空多出 4 段
+ * 间距（实测约 40px），读起来像执行断开了。
+ *
+ * 所以进列表之前先剔掉这类条目：整组都空时连容器也不出。调用方靠返回 null
+ * 表达「这一步不显示」的地方还有几处（被正文 embed 的卡片、合并进思考块的
+ * 过渡正文、作废的旧图），此前每一处都会留一个空档。
+ */
+const isBlankRenderedEntry = (node: React.ReactNode): boolean => {
+  if (node === null || node === undefined || typeof node === 'boolean') return true;
+  if (typeof node === 'string') return node.trim() === '';
+  if (Array.isArray(node)) return node.every(isBlankRenderedEntry);
+  // Fragment 本身没有 DOM，只看它的 children（调用方常拿它当 key 的载体）。
+  if (React.isValidElement(node)) {
+    if (node.type === React.Fragment) return isBlankRenderedEntry(node.props.children);
+    return false;
+  }
+  return false;
+};
+
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
   isStreamingTail?: boolean;
@@ -69,14 +95,24 @@ const ActivityGroupBlock: React.FC<{
   // live 窗口「显示更早的 N 步」的展开态。
   const [isEarlierExpanded, setIsEarlierExpanded] = useState(false);
 
-  const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
-  const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
-  // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
-  const statusIcon = useMemo(() => getActivityGroupStatusIcon(items), [items]);
-  // 展开态的行序列：相邻的重复步骤已经收成一行（2026-10-21）。
-  const units = useMemo(() => buildActivityRenderUnits(entries), [entries]);
-
   const showLiveAction = isStreamingTail;
+  // 每一步先渲染一次、剔掉「什么都不显示」的（见 isBlankRenderedEntry）。下面的组头
+  // 文案 / 图标 / live 窗口 / 展开行全部只看过滤后的条目。节点每次渲染现算，不缓存：
+  // 「这一步显不显示」会随流式状态变（show_widget 跑完一轮后才出卡片），缓存会让它过期。
+  const renderedEntries = entries.map((entry) => ({
+    entry,
+    node: renderEntry(entry, { compact: true }),
+  }));
+  const visibleEntries = renderedEntries.filter((rendered) => !isBlankRenderedEntry(rendered.node));
+  const nodeByEntryIndex = new Map(visibleEntries.map((rendered) => [rendered.entry.index, rendered.node]));
+  const items = visibleEntries.map((rendered) => rendered.entry.item);
+  const visibleChunkEntries = visibleEntries.map((rendered) => rendered.entry);
+  const diffStats = getActivityGroupDiffStats(items);
+  // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
+  const statusIcon = getActivityGroupStatusIcon(items);
+  // 展开态的行序列：相邻的重复步骤已经收成一行（2026-10-21）。
+  const units = buildActivityRenderUnits(visibleChunkEntries);
+
   // 组头文案分两态：折叠/流式镜像态用语义文案（此时它是摘要）；展开态换步骤
   // 计数摘要——语义文案抄的是组内最高分条目的行文案，展开后组头与组内第一行
   // 一字不差，就成了用户看到的「同一句上下两层」（2026-11-06 定案）。
@@ -107,10 +143,11 @@ const ActivityGroupBlock: React.FC<{
 
   // ── live 窗口（抄自上游 LobsterAI）：流式中只保留最新几步，更早的折进
   // 一行「显示更早的 N 步」。模型连调工具不写字时不再无限刷屏。 ──
-  const liveWindow = useMemo(
-    () => (isStreamingTail ? getLiveActivityWindow(entries) : null),
-    [entries, isStreamingTail],
-  );
+  // 条目每次渲染都会重新过滤（见上面 renderedEntries），这里不缓存。
+  const liveWindow = isStreamingTail ? getLiveActivityWindow(visibleChunkEntries) : null;
+  // 整组都空（例如流式中一组全是 show_widget）时连容器都不出：空容器在父级的
+  // gap-[10px] 列表里仍算一个子项，会凭空留一段空白。必须放在全部 hooks 之后。
+  if (visibleEntries.length === 0) return null;
   if (liveWindow && liveWindow.earlierStepCount > 0) {
     const { earlier, earlierStepCount, recent } = liveWindow;
     const earlierLabelKey = isEarlierExpanded
@@ -124,7 +161,7 @@ const ActivityGroupBlock: React.FC<{
       : null;
     const renderLiveStep = (entry: ActivityChunkEntry): React.ReactNode => (
       <React.Fragment key={`live-step-${entry.index}`}>
-        {renderEntry(entry, { compact: true })}
+        {nodeByEntryIndex.get(entry.index)}
       </React.Fragment>
     );
     return (
@@ -149,7 +186,7 @@ const ActivityGroupBlock: React.FC<{
             <div className="mt-4 flex flex-col gap-4 pl-3" data-activity-folded-steps>
               {earlier.map((entry) => (
                 <React.Fragment key={`earlier-step-${entry.index}`}>
-                  {renderEntry(entry, { compact: true })}
+                  {nodeByEntryIndex.get(entry.index)}
                 </React.Fragment>
               ))}
             </div>
@@ -174,10 +211,10 @@ const ActivityGroupBlock: React.FC<{
   // 那一步骤行本身：行自己可点开输入/输出详情，流式态自行表现 live。
   // 放在 live 窗口分支之后：多步组的 live 窗口语义不受影响，单步组也不需要
   // 「显示更早的 N 步」。
-  if (entries.length === 1) {
+  if (visibleEntries.length === 1) {
     return (
       <div className="flex flex-col gap-4">
-        {renderEntry(entries[0], { compact: true })}
+        {visibleEntries[0].node}
       </div>
     );
   }
