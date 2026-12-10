@@ -52,8 +52,18 @@ type PreparedGenerationFacts = {
   agents: PreparedAgentFacts[];
 };
 
+type AgentCommandEntry =
+  | { state: "pending"; promise: Promise<unknown[] | undefined> }
+  | { state: "ready"; commands: unknown[] | undefined };
+
 type PreparedAgentMetadata = PreparedAgentFacts & {
-  commands?: unknown[];
+  /**
+   * This agent's text commands, built on first read instead of for every agent at refresh.
+   * Building them loads that agent's workspace skills, so preparing them eagerly cost one
+   * workspace load per agent per refresh (101 agents = minutes of blocked event loop,
+   * 2026-12-02). One build per agent per generation; concurrent readers share it.
+   */
+  resolveCommands: () => Promise<unknown[] | undefined>;
   swarmEnabled: boolean;
 };
 
@@ -73,6 +83,8 @@ type PreparedMetadataGeneration = {
   agentsById: Map<string, PreparedAgentMetadata>;
   neutralProjectionByAgentId: Map<string, AgentProjectionEntry>;
   sessionProjectionByKey: Map<string, AgentProjectionEntry>;
+  /** Per-generation text command builds, keyed by agent id. */
+  commandsByAgentId: Map<string, AgentCommandEntry>;
 };
 
 type MetadataReplacement = {
@@ -361,7 +373,6 @@ export function createGatewayChatMetadataRuntime(params: {
               modelCatalog,
               metadata: {
                 ...models,
-                ...(agent.commands !== undefined ? { commands: agent.commands } : {}),
                 swarmEnabled: agent.swarmEnabled,
               },
             };
@@ -390,34 +401,80 @@ export function createGatewayChatMetadataRuntime(params: {
     return projection;
   };
 
+  /**
+   * Reads an agent's projection together with its text commands. This is the only place
+   * commands are built: `projectAgent` also runs for every agent while a generation is
+   * prepared, so building there would restore one workspace load per agent per refresh.
+   * A failed build yields metadata without commands and leaves the models unaffected.
+   */
+  const readAgentWithCommands = async (
+    generation: PreparedMetadataGeneration,
+    agent: PreparedAgentMetadata,
+    sessionEntry?: ChatMetadataSessionEntry,
+  ): Promise<PreparedProjection<PreparedAgentProjection>> => {
+    const projection = await projectAgent(generation, agent, sessionEntry);
+    let commands: unknown[] | undefined;
+    try {
+      commands = await agent.resolveCommands();
+    } catch (error) {
+      params.log.warn(
+        `chat metadata continuing without text commands for ${agent.agentId}: ${formatErrorMessage(error)}`,
+      );
+    }
+    if (commands === undefined) {
+      return projection;
+    }
+    return {
+      isCurrent: projection.isCurrent,
+      read: () => {
+        const { modelCatalog, metadata } = projection.read();
+        return { modelCatalog, metadata: { ...metadata, commands } };
+      },
+    };
+  };
+
   const buildGeneration = async (
     facts: PreparedGenerationFacts,
     epoch: number,
   ): Promise<PreparedMetadataGeneration | undefined> => {
-    const agents = await Promise.all(
-      facts.agents.map(async (agent): Promise<PreparedAgentMetadata> => {
-        let commands: unknown[] | undefined;
-        try {
-          commands = (await deps.buildCommands({ cfg: facts.config, agentId: agent.agentId }))
-            .commands;
-        } catch (error) {
-          params.log.warn(
-            `chat metadata continuing without text commands for ${agent.agentId}: ${formatErrorMessage(error)}`,
-          );
+    const commandsByAgentId = new Map<string, AgentCommandEntry>();
+    const agents: PreparedAgentMetadata[] = facts.agents.map((agent) => ({
+      ...agent,
+      resolveCommands: async () => {
+        const existing = commandsByAgentId.get(agent.agentId);
+        if (existing) {
+          return existing.state === "ready" ? existing.commands : existing.promise;
         }
-        return {
-          ...agent,
-          ...(commands !== undefined ? { commands } : {}),
-          swarmEnabled: resolveSwarmConfig(facts.config, agent.agentId).enabled,
-        };
-      }),
-    );
+        const promise = deps
+          .buildCommands({ cfg: facts.config, agentId: agent.agentId })
+          .then((result) => {
+            const commands = result.commands;
+            // Only the build that still owns this entry may settle it; a rejected build
+            // removes its own entry so a later read can retry instead of awaiting it forever.
+            if (commandsByAgentId.get(agent.agentId) === entry) {
+              commandsByAgentId.set(agent.agentId, { state: "ready", commands });
+            }
+            return commands;
+          })
+          .catch((error: unknown) => {
+            if (commandsByAgentId.get(agent.agentId) === entry) {
+              commandsByAgentId.delete(agent.agentId);
+            }
+            throw error;
+          });
+        const entry: AgentCommandEntry = { state: "pending", promise };
+        commandsByAgentId.set(agent.agentId, entry);
+        return promise;
+      },
+      swarmEnabled: resolveSwarmConfig(facts.config, agent.agentId).enabled,
+    }));
     const generation: PreparedMetadataGeneration = {
       epoch,
       facts,
       agentsById: new Map(agents.map((agent) => [agent.agentId, agent])),
       neutralProjectionByAgentId: new Map(),
       sessionProjectionByKey: new Map(),
+      commandsByAgentId,
     };
     if (epoch !== invalidationEpoch) {
       return undefined;
@@ -607,7 +664,7 @@ export function createGatewayChatMetadataRuntime(params: {
           `prepared chat metadata is unavailable for agent "${agentId}"`,
         );
       }
-      const readProjection = await projectAgent(generation, agent, readParams.sessionEntry);
+      const readProjection = await readAgentWithCommands(generation, agent, readParams.sessionEntry);
       return { read: () => readProjection.read().metadata, isCurrent: readProjection.isCurrent };
     });
 
@@ -632,8 +689,10 @@ export function createGatewayChatMetadataRuntime(params: {
           `prepared chat startup projection is unavailable for agent "${agentId}"`,
         );
       }
+      // The canonical path goes through readCurrent, which may wait for a replacement; it is
+      // a real read, so it carries commands. The optional path below deliberately does not.
       const readNeutral = await projectAgent(generation, agent);
-      const readSession = await projectAgent(generation, agent, readParams.sessionEntry);
+      const readSession = await readAgentWithCommands(generation, agent, readParams.sessionEntry);
       return {
         isCurrent: () => readNeutral.isCurrent() && readSession.isCurrent(),
         read: () => {
@@ -677,7 +736,19 @@ export function createGatewayChatMetadataRuntime(params: {
     }
     const neutralProjection = neutral.projection.read();
     const sessionProjection = session === neutral ? neutralProjection : session.projection.read();
-    return assemble(neutralProjection, sessionProjection);
+    // A ready read never starts work, so it cannot build commands. Once a real read has built
+    // them for this agent, though, the ready read returns the same metadata that read returned;
+    // a ready read is only a non-waiting shortcut, not a different view of the agent.
+    const builtCommands = generation.commandsByAgentId.get(agentId);
+    const commands = builtCommands?.state === "ready" ? builtCommands.commands : undefined;
+    if (commands === undefined) {
+      return assemble(neutralProjection, sessionProjection);
+    }
+    return {
+      metadata: { ...sessionProjection.metadata, commands },
+      sessionModelCatalog: sessionProjection.modelCatalog,
+      defaultModelCatalog: neutralProjection.modelCatalog,
+    };
   };
 
   const invalidate = () => {

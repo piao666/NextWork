@@ -86,7 +86,7 @@
  *      「待处理中 / 已应用 / 已拒绝…」（跟 `SKILL_PROPOSAL_STATUS_LABEL` 口径对齐），
  *      不再出任何红字。列表加载那条仍保留红字。）
  */
-import { ChevronDownIcon, ClipboardDocumentIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -94,6 +94,7 @@ import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import {
   DEFAULT_SKILL_WORKSHOP_SCAN_INTERVAL_DAYS,
   formatScanIntervalDays,
+  shouldRefreshAfterHistoryScan,
   SKILL_PROPOSAL_REVISION_CHANGED_CODE,
   SKILL_WORKSHOP_SCAN_INTERVAL_DAY_OPTIONS,
   type SkillHistoryScanResult,
@@ -102,7 +103,6 @@ import {
   type SkillWorkshopSettings,
 } from '../../../shared/skills/workshop';
 import { coworkService } from '../../services/cowork';
-import { copyTextToClipboardDetailed } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
 import { isHiddenCSkill } from '../../services/skill';
 import { skillService } from '../../services/skill';
@@ -111,13 +111,18 @@ import Modal from '../common/Modal';
 import Toast from '../common/Toast';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
-import AdjustProposalDialog from './AdjustProposalDialog';
 import { decideAdjustPrefetch } from './adjustPrefetch';
+import AdjustProposalDialog from './AdjustProposalDialog';
 import { createAutonomousToggleCommitter } from './autonomousToggleCommitter';
 import ProposalBoard from './ProposalBoard';
-import { PROPOSAL_ACTION_BLOCKED_MESSAGE, type ProposalActionBlockedReason } from './ProposalChrome';
+import {
+  PROPOSAL_ACTION_BLOCKED_MESSAGE,
+  PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE,
+  type ProposalActionBlockedReason,
+} from './ProposalChrome';
+import { createInspectLoader, createInspectRetryScheduler } from './proposalDetailLoader';
 import ProposalList from './ProposalList';
-import { BOARD_CARD_COLUMN_CLASS, countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
+import { countEvolvedSkills, countPending, dedupeProposals, displayProposalSkillName, displayProposalTitle, proposalDescriptionTranslationEntry } from './proposalView';
 import {
   commitHistoryStats,
   createHistoryStatsFetcher,
@@ -159,17 +164,13 @@ const ENGINE_NOT_READY_MESSAGE = '引擎尚未就绪，请稍后再试';
 const REVISION_CHANGED_MESSAGE = '该提案已被修改，已为你刷新，请重新操作';
 
 /**
- * 【1130 修】提案详情（inspect）失败后的自动补试间隔：8 秒。
+ * 【2026-12-08】提案详情（inspect）读失败后的自动重试：间隔与次数见 `proposalDetailLoader.ts`
+ * （原来这里是「8 秒后只补一次」的常量，规则已挪到那边并有单测）。
  *
- * 取值依据：inspect 被挡的主因之一是评估 / 修订 run 持有 target lease，引擎侧等锁
- * `TARGET_LEASE_WAIT_MS = 5_000`（openclaw/src/skills/workshop/target-lock.ts）超时后报错。
- * 首次请求可能已经耗掉这 5 秒，再留 3 秒余量，所以是 8 秒。只补**一次**，见使用处那段注释。
- *
- * ⚠️ 能救的范围有限，别当成根治：lease 最长 `TARGET_LEASE_MS = 60_000`，且修订 run 本身
- * 可达数分钟 —— 被长时间占着时这一枪同样会失败。它的作用是兜住瞬时失败（引擎刚重启、
- * 网关抖动、run 刚好收尾），失败原因由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
+ * 仍然能救的范围有限，别当成根治：评估 / 修订 run 持有 target lease 时读会被挡，
+ * run 本身可达数分钟 —— 自动重试能撑过引擎刚启动的那段时间，撑不过一整个长修订 run。
+ * 失败原因照旧由 `inspect-failed` 留痕落到 main-*.log 供事后判读。
  */
-const INSPECT_RETRY_DELAY_MS = 8_000;
 
 /**
  * 引擎**已知**英文错误消息 → 中文。
@@ -733,6 +734,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
   const detailsRef = useRef(details);
   detailsRef.current = details;
 
+  /**
+   * 【2026-12-08 测试机 1.2.3】读详情的重试调度器，给 `loadDetail` 用。
+   * 调度器本身在 `loadDetail` 之后才创建（它的回调要调 `loadDetail`），`loadDetail` 是空依赖
+   * 的 `useCallback`，所以通过这个 ref 找它 —— 每次渲染同步一次，与 `detailsRef` 同一手法。
+   */
+  const inspectRetryRef = useRef<ReturnType<typeof createInspectRetryScheduler> | null>(null);
+
   const notify = (
     message: string,
     type: 'success' | 'info' | 'error' = 'success',
@@ -821,13 +829,52 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     }
   }, []);
 
+  /**
+   * 【2026-12-08 测试机 1.2.3】`skills.proposals.inspect` 的在途合并。
+   *
+   * 现场：同一条提案在 1 毫秒内打出 4 个内容相同的 inspect（引擎日志 4 条 19.8 秒）——
+   * 工坊页挂载读、「修改」弹窗预读、看板页读、8 秒补读各发一次。引擎侧读取要排队，
+   * 多出来的请求互相拖慢，「读得慢」因此更严重。读取要经过 `inspectInFlight`：同一条提案
+   * 在途时后到的请求直接等它的结果，不新发。规则与用例见 `proposalDetailLoader.ts`。
+   */
+  const inspectInFlight = useRef(createInspectLoader(
+    (proposalId: string) => window.electron.skillWorkshop.inspect({ proposalId }),
+  )).current;
+
+  /**
+   * 【2026-12-08 测试机 1.2.3】读失败后的自动重试调度（规则与用例见 `proposalDetailLoader.ts`）。
+   *
+   * `loadDetail` 每次真正失败都 `recordFailure`，到点后重读；读到就 `reset`。
+   * 重试只发给**用户当前正在看的那条提案**（`activeProposalIdRef`）：用户已经翻到别的卡时，
+   * 之前那条不再重试 —— 用户翻回来时「选中项变化就读一次详情」那个 effect 会重新读。
+   * 页面卸载时 `dispose`，不给已经不看的提案发请求。
+   *
+   * ⚠️ 放在 `loadDetail` **之后**定义：重试回调里要调它。`loadDetail` 通过下面的
+   * `inspectRetryRef` 找到调度器 —— 反过来把调度器放进 `loadDetail` 的闭包会让它每次
+   * 渲染都变，所有订阅它的 effect 都会被重建。
+   */
+  const activeProposalIdRef = useRef<string | null>(null);
+  activeProposalIdRef.current = activeProposalId;
+  const inspectRetry = useRef(createInspectRetryScheduler((proposalId) => {
+    if (activeProposalIdRef.current !== proposalId) return;
+    if (detailsRef.current[proposalId]) return;
+    void loadDetail(proposalId, true);
+  })).current;
+  inspectRetryRef.current = inspectRetry;
+  // 【2026-12-08】「这条提案的详情已重试到上限仍读不到」：置灰原因要换成更准确的说法。
+  const [detailRetryExhaustedId, setDetailRetryExhaustedId] = useState<string | null>(null);
+  useEffect(() => () => inspectRetry.dispose(), [inspectRetry]);
+
   const loadDetail = useCallback(
     async (proposalId: string, force = false): Promise<SkillProposalInspectResult | null> => {
       if (!force && detailsRef.current[proposalId]) return detailsRef.current[proposalId];
+      // 【2026-12-08】强制读取 = 有人明确要这条的详情（翻回这张卡 / 点了「修改」/ 写操作后刷新）：
+      // 就算之前已重试到上限，也从这次重新开始计数。
+      if (force) inspectRetryRef.current?.reset(proposalId);
       setDetailLoadingId(proposalId);
       setDetailError(null);
       try {
-        const response = await window.electron.skillWorkshop.inspect({ proposalId });
+        const response = await inspectInFlight(proposalId);
         if (!response?.success || !response.data) {
           // 【1130 诊断留痕】inspect 失败 ⇒ 拿不到 revisionHash ⇒ 采纳/不采纳/修改全灰，
           // 且不会自动重试。此前这里只 setDetailError、不落任何日志（渲染层 console 不进
@@ -847,6 +894,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
               ? ENGINE_NOT_READY_MESSAGE
               : translateEngineErrorMessage(response?.error, response?.code) || '读取提案失败',
           );
+          // 【2026-12-08】登记失败，由调度器按间隔重试（见 `inspectRetry` 那段注释）。
+          // 返回 null = 已重试到上限，不再排下一次。
+          if (inspectRetryRef.current?.recordFailure(proposalId) === null) {
+            setDetailRetryExhaustedId(proposalId);
+          }
           return null;
         }
         const detail = response.data;
@@ -863,7 +915,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
             // 日志通道缺失不该影响主流程
           }
         }
+        inspectRetryRef.current?.reset(proposalId);
+        setDetailRetryExhaustedId((current) => (current === proposalId ? null : current));
         setDetails((prev) => ({ ...prev, [proposalId]: detail }));
+        // 【2026-12-07 测试机 1.2.2】`goal` 不含中文（改动前写出的存量提案）⇒ 补译，
+        // 否则中文界面上显示整段英文。译文落地后走 onNameTranslationsUpdated 重渲染。
+        const goal = detail?.record?.goal;
+        if (goal) void skillService.ensureGoalTranslations([{ id: proposalId, goal }]);
         return detail;
       } catch (error) {
         // 【1130 诊断留痕】inspect 抛异常（IPC 超时等）——同上，此前不留痕。
@@ -877,11 +935,18 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           // 日志通道缺失不该影响主流程
         }
         setDetailError(error instanceof Error ? error.message : '读取提案失败');
+        // 【2026-12-08】抛异常（IPC 超时等）同样是读失败，一样登记重试。
+        if (inspectRetryRef.current?.recordFailure(proposalId) === null) {
+          setDetailRetryExhaustedId(proposalId);
+        }
         return null;
       } finally {
         setDetailLoadingId((current) => (current === proposalId ? null : current));
       }
     },
+    // `inspectInFlight` 是 `useRef(...).current`，首次渲染创建一次、之后引用不变，不进依赖；
+    // `loadDetail` 必须保持引用稳定，否则订阅它的 effect 会在每次渲染时退订重订。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -975,38 +1040,34 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * · 【2026-12-01】「已审阅」统计**这里不再自己拉**：App.tsx 的常驻订阅在同一事件里
    *   调 `prefetchWorkshopHistory` 写暂存，本组件通过 `workshopHistoryCache.subscribe`
    *   跟上（见上面那个 effect）。两边都拉就是同一个请求发两遍。
+   * · 【2026-12-04 方案 A】**空转扫描不刷新**。事件现在带本次扫描的增量；没有候选会话时
+   *   三个数都是 0，列表不会变，刷新只是白白给引擎加一次请求。测试机 13 个工作区 ×
+   *   1 分钟周期时，平均每 4~5 秒就有一次空转完成，待处理列表因此一直在转圈。
+   *   判定统一走 `shouldRefreshAfterHistoryScan`：引擎没给数字（旧版本 / 执行失败）时
+   *   按未知处理，照旧刷新，不会漏掉真实变化。
    */
   useEffect(
-    () => window.electron.skillWorkshop.onHistoryScanFinished(() => {
+    () => window.electron.skillWorkshop.onHistoryScanFinished((scan) => {
+      if (!shouldRefreshAfterHistoryScan(scan)) return;
       void loadList();
     }),
     [loadList],
   );
 
-  // 选中项变化就补一次详情（已缓存的直接命中，不重复请求）。
+  // 选中项变化就读一次详情（已缓存的直接命中，不重复请求）。
+  //
+  // 【2026-12-08 测试机 1.2.3】读失败后的自动重试改由 `inspectRetry` 负责（规则与用例见
+  // `proposalDetailLoader.ts` 的 `createInspectRetryScheduler`）：`loadDetail` 里每次真正
+  // 失败都登记一次，由调度器按间隔回调 `retryInspect` 重读。
+  //
+  // 取代了这里的旧规则「8 秒后补读**一次**，再失败就停」。旧规则的现场：引擎 09:15:47
+  // 刚就绪，读详情在引擎侧成功返回、耗时 19.8 秒，客户端判超时；8 秒后补读又超时；
+  // 于是「采纳」一直灰着，直到用户切走再切回。按钮亮不亮只取决于有没有读到详情，
+  // 读不到就该接着读，不该把「重新读一次」这件事交给用户切标签。
   useEffect(() => {
     if (!activeProposalId) return;
     if (detailsRef.current[activeProposalId]) return;
     void loadDetail(activeProposalId);
-    // 【1130 修】inspect 失败后自动补一次。
-    //
-    // 现场（Intel Mac 生产 1.2.0）：提案「待处理中」，但「采纳」置灰、悬停提示
-    // 「尚未取到提案版本哈希」—— 按钮点亮靠 revisionHash，它只在 inspect 结果里；
-    // inspect 一失败就全灰。而此前失败后**没有任何重试**：只有翻到别的卡再翻回来
-    // 才会再发。用户看到的就是「待处理中却点不了」，只能干等或反复进出页面。
-    //
-    // inspect 失败的常见主因是瞬时的：评估 / 修订 run 持有 target lease 时读会被挡
-    // （实测锁 5s 超时），run 一结束就恢复。所以这里隔一段时间补一次。
-    //
-    // 约束（避免请求风暴）：
-    // - 只对**当前选中**的提案、只补**一次**；仍失败就停，交给用户翻卡或下次选中；
-    // - 切换选中项即取消（cleanup 清定时器），不会给已经不看的提案发请求；
-    // - 成功后有缓存，上面的 `detailsRef` 短路保证不会再发。
-    const retryTimer = window.setTimeout(() => {
-      if (detailsRef.current[activeProposalId]) return;
-      void loadDetail(activeProposalId, true);
-    }, INSPECT_RETRY_DELAY_MS);
-    return () => window.clearTimeout(retryTimer);
   }, [activeProposalId, loadDetail]);
 
   /**
@@ -1197,8 +1258,14 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
    * ⚠️ 这句是「动作没被发起」的原因，不是动作结果 —— 10-28「三个动作只有三句死文案、
    * 失败一条不弹」那条口径管的是结果，这里不碰它（与 `handleAdjustBlocked` 同一先例）。
    */
-  const handleActionBlocked = (reason: ProposalActionBlockedReason) => {
-    notify(PROPOSAL_ACTION_BLOCKED_MESSAGE[reason], 'info', 3000);
+  const handleActionBlocked = (reason: ProposalActionBlockedReason, proposalId?: string) => {
+    // 【2026-12-08 测试机 1.2.3】「读不到提案信息」分两种说法：
+    // · 系统正在自动重试（默认）⇒「请稍后重试」，等一会儿按钮会自己亮；
+    // · 已重试到上限仍读不到 ⇒ 等下去不会有变化，告诉用户重新进入页面。
+    const message = reason === 'revision-hash-missing' && proposalId != null && detailRetryExhaustedId === proposalId
+      ? PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE
+      : PROPOSAL_ACTION_BLOCKED_MESSAGE[reason];
+    notify(message, 'info', 3000);
   };
 
   /**
@@ -1672,15 +1739,24 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
     // 强制重取：revisionHash 是乐观锁，确认窗开着期间提案可能被改过；
     // 缓存里的旧哈希会撞乐观锁报错。这里永远用最新详情。
     const detail = await loadDetail(entry.id, true);
-    const revisionHash = detail?.revisionHash;
+    // 【2026-12-07 产品口径】支持多级回退：回退后看板详情仍停在被退的那条提案上，
+    // 用户再点「回退上一版」要能继续往前退（V3→V2→V1）。引擎的回退请求必须发给
+    // **链上当前生效的那一版**（它带版本哈希、也是引擎判定退到哪一版的依据）。
+    // 此前这里恒发被选中的那条提案：回退一次后它已不是生效版本，再点必然失败。
+    const activeProposalId = detail?.rollbackChain?.active?.proposalId;
+    const requestEntry = activeProposalId && activeProposalId !== entry.id
+      ? { ...entry, id: activeProposalId }
+      : entry;
+    const requestDetail = requestEntry.id === entry.id ? detail : await loadDetail(requestEntry.id, true);
+    const revisionHash = requestDetail?.revisionHash;
     if (!revisionHash) {
       logProposalFailure('rollback:missing-revision-hash', {
-        error: `no revisionHash for ${entry.id}`,
+        error: `no revisionHash for ${requestEntry.id}`,
       });
       return;
     }
     const response = await window.electron.skillWorkshop.rollback({
-      proposalId: entry.id,
+      proposalId: requestEntry.id,
       expectedRevisionHash: revisionHash,
     });
     console.warn('[workshop:rollback] 引擎返回', {
@@ -1834,20 +1910,10 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
           setRollbackNotice('该技能暂无可回退的版本');
           return;
         }
-        // 引擎的 canRollback / target 说的是**链上活跃版本**能不能退、退到哪。
-        // 用户点的必须就是活跃版本，文案和实际退的才对得上；点的是已被回退的
-        // 旧提案时，引擎退的会是活跃版本而不是点的那条 ⇒ 按不能退处理，别退错。
-        const activeProposalId = detail?.rollbackChain?.active?.proposalId ?? '';
-        if (activeProposalId !== entry.id) {
-          console.warn('[workshop:rollback] 分支：点的提案不是链上活跃版本 ⇒ 按不能退处理（不调引擎）', {
-            点的提案: entry.id,
-            链上活跃版本: activeProposalId || '(无)',
-          });
-          setRollbackNotice('该技能暂无可回退的版本');
-          return;
-        }
-        // 当前版本 = 引擎链上活跃版本的版本号（引擎从提案记录里读出的真实值）；
-        // 目标版本 = chain.target.version（真实值）；退回初始内容时 targetIsInitial。
+        // 【2026-12-07 产品口径】多级回退：回退后详情停在被退的那条提案上，用户再点
+        // 「回退上一版」是合法操作 —— 引擎退的是**链上当前生效的那一版**，请求在
+        // executeRollback 里发给它。这里不再要求「点的提案 = 生效版本」，只把确认窗的
+        // 当前版本写成生效版本的版本号，文案才与实际退的那一版对得上。
         const currentVersion = detail?.rollbackChain?.active?.version ?? '';
         console.warn('[workshop:rollback] 分支：能退 ⇒ 弹确认窗', {
           id: entry.id,
@@ -2068,76 +2134,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
       console.warn('[workshop:toggle] commit threw:', error);
       toggleTrace('commit-threw', { next, err: error instanceof Error ? error.message : String(error) });
       notify('保存失败，稍后配置同步会再尝试', 'error');
-    }
-  };
-
-  /**
-   * 【2026-11-30 用户口径】「一键拷贝扫描日志」。
-   * 原话：「这块调试费劲，我想这块能加一个一键拷贝的功能，拿到这块的扫描日志」。
-   *
-   * 做什么：让主进程把「与自进化扫描有关」的日志行筛成一段纯文本（只读，见
-   * `libs/workshopScanLogExport.ts`），写进剪贴板。用户直接粘到聊天窗口就能发。
-   *
-   * 动机：当天排查「技能过杆却扫不出提案」，测试同事打了 5 次日志压缩包
-   * （每份 280~330KB）才补齐证据链，真正用得上的只有每份里的几十行。
-   * 当天实测：2.3MB 原始日志 → 17KB / 89 行，关键行（扫描耗时、判定落库、开关变更）全在。
-   *
-   * 提示走 `info` 档 —— 这不是提案动作的结果，不受 10-28「三个动作只有三句死文案」约束。
-   *
-   * 【2026-12-01 修】写剪贴板改走 `copyTextToClipboardDetailed`（services/clipboard.ts，
-   * 主进程剪贴板 → navigator.clipboard → execCommand 三级兜底）。第一版直接用了
-   * `navigator.clipboard.writeText`：它在窗口失焦 / 渲染进程无权限时会抛，一抛就报
-   * 「拷贝失败，请稍后重试」且**把原因吞了** —— 测试机现场就是这样，只剩一句没有线索的
-   * 提示。项目里早就有带原因的三级兜底，当时没去搜，自己写了最不稳的那个。
-   *
-   * 现在失败时：原因进提示（一句能看懂的）+ 落主进程日志（`[WorkshopView] copy-failed`）。
-   */
-  const [copyingScanLog, setCopyingScanLog] = useState(false);
-  const handleCopyScanLog = async () => {
-    if (copyingScanLog) return;
-    setCopyingScanLog(true);
-    try {
-      const response = await window.electron.log.exportWorkshopScanText();
-      if (!response?.success || !response.text) {
-        notify(response?.error ? `拷贝失败：${response.error}` : '拷贝失败，请稍后重试', 'error', 3000);
-        return;
-      }
-      const totalLines = response.hits.reduce((sum, hit) => sum + hit.lines, 0);
-      const outcome = await copyTextToClipboardDetailed(response.text);
-      if (!outcome.ok) {
-        // 三级都失败。原因留给下次排查：渲染层 console 不进 main-*.log，必须走 fromRenderer。
-        console.warn('[workshop:scanLog] copy failed:', outcome.detail);
-        try {
-          window.electron?.log?.fromRenderer?.(
-            'warn',
-            'WorkshopView',
-            `copy-failed bytes=${response.text.length} lines=${totalLines} detail=${outcome.detail}`,
-          );
-        } catch {
-          // 日志通道缺失不该影响主流程
-        }
-        notify('拷贝失败：剪贴板不可用，请重试或手动导出日志', 'error', 4000);
-        return;
-      }
-      notify(
-        totalLines > 0
-          ? `扫描日志已拷贝（${totalLines} 行），可直接粘贴发送`
-          : '已拷贝：最近没有扫描相关的记录',
-        'success',
-        3000,
-      );
-    } catch (error) {
-      // IPC 抛错（通道不存在 / 主进程异常）。别静默 —— 留痕后给一句能照做的话。
-      const detail = error instanceof Error ? error.message : String(error);
-      console.warn('[workshop:scanLog] copy threw:', error);
-      try {
-        window.electron?.log?.fromRenderer?.('warn', 'WorkshopView', `copy-threw detail=${detail}`);
-      } catch {
-        // 同上
-      }
-      notify('拷贝失败，请稍后重试', 'error', 3000);
-    } finally {
-      setCopyingScanLog(false);
     }
   };
 
@@ -2699,31 +2695,6 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 )}
               </div>
             )}
-            {/* 【1130】一键拷贝扫描日志（用户：「这块调试费劲……加一个一键拷贝的功能」）。
-                放在周期下拉右边、顶栏这排的最右。三点说明：
-                · **不受 `autonomousOn` 约束**：「开着开关却扫不出来」和「关着开关想看之前的扫描」
-                  都要能拷，所以它常驻。
-                · 样式对齐左边的周期按钮（32px 高 / 8px 圆角 / 12px 字号），视觉上同一排。
-                · 这**不是扫描触发点**（2026-11-01 定案：触发点只有「拨开开关」+ 引擎 cron），
-                  它只读日志，不触发任何扫描 —— 别把它当成第三个入口删掉。
-                · `non-draggable`：与周期下拉同理，防将来祖先补 drag 时点不动。 */}
-            <button
-              type="button"
-              onClick={() => void handleCopyScanLog()}
-              disabled={copyingScanLog}
-              aria-label="拷贝扫描日志"
-              title="把与自进化扫描有关的日志拷贝到剪贴板，可直接粘贴发送给开发排查"
-              className="non-draggable flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {/* 只有图标、没有文字（2026-11-30 用户：「删除这个文本：拷贝扫描日志」）。
-                  含义靠 `title`（悬停）和 `aria-label`（读屏）给。拷贝中换成转圈，
-                  图标盒子同尺寸，按钮宽度不跳。 */}
-              {copyingScanLog ? (
-                <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent" />
-              ) : (
-                <ClipboardDocumentIcon className="h-4 w-4 shrink-0" />
-              )}
-            </button>
             {/* 设计稿（23）顶栏没有关闭按钮——这是主视图，切走靠左侧边栏。
                 这里原本的 ✕ 是弹窗形态的遗留，已去掉。 */}
           </div>
@@ -2855,9 +2826,13 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                   （阴影方案已被否掉）；这次是产品点名要的例外，不冲突 —— 但**别再往里加第三种条件**。 */}
         <div
           className={`workshop-body workshop-scrollbar flex min-h-0 w-full flex-1 flex-col ${activeTab === 'pending' ? 'overflow-y-auto overflow-x-hidden' : ''} ${
+            // 【2026-12-03 用户：「背后整片内容区的紫色氛围光，颜色淡一点」】
+            //   两段的浓度各降一半：贴底那段 20% → 10%，主雾那段 30% → 15%。
+            //   只动了 color-mix 里的百分比，圆心位置与范围（47% 25% / 40% 43%）没动。
+            //   还嫌浓就继续降这两个数；要恢复原值分别是 20% / 30%。
             activeTab === 'board' || pendingProposals.length === 0
               ? ''
-              : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_20%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_30%,transparent)_0%,#ffffff00_100%)]'
+              : 'bg-[radial-gradient(47%_25%_at_50%_110%,color-mix(in_srgb,var(--lobster-primary)_10%,transparent)_0%,#294afb00_100%),radial-gradient(40%_43%_at_50%_53%,color-mix(in_srgb,var(--lobster-primary)_15%,transparent)_0%,#ffffff00_100%)]'
           }`}
         >
           {activeTab === 'pending' && (
@@ -2936,45 +2911,11 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 </div>
               </section>
 
-              {/* 计数行。**0 个时整行不渲染**：设计稿（26，未开启引导）里 hero 下方直接就是
-                  引导版式，没有「0 个 SKILLS 等待中」这一行；只有设计稿（23，有数据）才有。
-                  两层：外层走 BOARD_CARD_COLUMN_CLASS，跟下面的大卡同一列宽，左右边界才对得齐；
-                  里层再收 12px——设计稿（23）里这行文字就是从卡片边缘往里缩约 12px 摆的。
-                  ⚠️ **2026-10-26：上间距 `mt-[30px]` 已由 `index.css` 的 `.workshop-board-count` 接管** ——
-                  **窗口高 < 800px 时**才收紧（连续收到约 9px），≥800 保持这 30px 不动。
-                  类名留在这儿、`mt-[30px]` 也留着不删：它是设计值、也是样式没加载时的兜底。 */}
-              {pendingCount > 0 && (
-                <div className={`workshop-board-count mt-[30px] shrink-0 ${BOARD_CARD_COLUMN_CLASS}`}>
-                  <div className="workshop-board-count-row mb-5 flex items-center justify-between px-3 leading-6">
-                    {/* ⚠️ 上面这个 `mb-5` **已经不参与排版了**：2026-10-26 用户要求把「计数行→内容区」
-                        的两道 margin（这里 20 + 内容区 `mt-3` 12）**合并成一档 28**，落在
-                        `index.css` 的 `.workshop-board-content` 上，这一处的 `margin-bottom` 被
-                        显式归零。类名留着当设计记录 —— **别删、别改值、别在别处补间距**，
-                        否则又变成两个来源互相打架（用户原话：「两个来回调整，费劲不准」）。 */}
-                    {/* 「SKILLS 等待中」14/500/24，T2 色。设计稿导出的 font-family、
-                        text-align:justify、font-variation-settings 都是 Figma 噪音，不落代码。
-                        「个」在设计稿里是**独立的文本节点、字重 400**，比后面那截细一档，所以单独包一层。 */}
-                    <div className="text-[14px] font-medium leading-[24px] tracking-[0.05em] text-[#181818]">
-                      {/* 数字 16/500/24 + 主色 #294AFB（正好是 --lobster-primary，精确命中）。
-                          右侧 4px 用 mr-1，别再和文字之间写空格。 */}
-                      <b className="mr-1 text-[16px] font-medium leading-[24px] tracking-[0.05em] text-primary">
-                        {pendingCount}
-                      </b>
-                      <span className="font-normal">个</span>
-                      SKILLS 等待中
-                    </div>
-                    {pendingProposals.length > 0 && (
-                      // 「当前第」14/400 + #585858（比 T3 再深一点，主题里没有对得上的 token）；
-                      // 中间的序号是主色，左右各 4px 由 mx-1 给。
-                      <div className="text-[14px] font-normal text-[#585858]">
-                        当前第
-                        <b className="mx-1 font-medium text-primary">{safeBoardIndex + 1}</b>
-                        个
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+              {/* 计数行（「N 个 SKILLS 等待中」）**已搬走**（2026-12-07 用户定方案）：
+                  它现在是网格的独立一行，而网格会把多出来的高度平分给每一行 ⇒ 计数行被撑高、
+                  窗口越高离卡片越远。现在它通过 `header` 传给 `ProposalBoard`，
+                  与卡片包在同一个盒子里整体居中（标记见下方 `<ProposalBoard>` 的 `header`）。
+                  **0 个时整行不渲染**：设计稿（26，未开启引导）里 hero 下方直接就是引导版式。 */}
             </>
           )}
 
@@ -3012,6 +2953,44 @@ const WorkshopView: React.FC<WorkshopViewProps> = ({
                 proposals={pendingProposals}
                 currentIndex={boardIndex}
                 onIndexChange={setBoardIndex}
+                // 【2026-12-07】计数行从网格的独立一行搬到这里（用户定方案：与卡片包在同一个盒子
+                // 里整体居中）。标记与原来一致，只有三处变化：
+                // · 外层不再有 `mt-[30px]`：上间距现在由盒子居中给，不再单独设；
+                // · `mb-5`（20px）这次**真的参与排版了** —— 它就是「计数行 → 卡片」的距离，
+                //   由盒子内部给（原来被 `index.css` 的 `.workshop-board-count-row` 归零，
+                //   那条规则现在管不到这里，见那边的注释）。
+                // · 【2026-12-08 用户】去掉文字内缩的 12px（原来是 `BOARD_CARD_GUTTER_CLASS` + `px-3`）：
+                // 【2026-12-08 用户定方案】计数行**不再自己定宽、不再自己留白**
+                //   （「按道理放到一个 div 盒子里面，控制一个外面的 div 盒子就行了」）。
+                //   宽度、居中、左右留白只由 `ProposalBoard` 里的居中盒子管
+                //   （`data-workshop-board-stage`，带 `BOARD_CARD_COLUMN_CLASS` + `BOARD_CARD_GUTTER_CLASS`），
+                //   计数行与卡片都撑满那个盒子的内容宽 ⇒ 窗口怎么缩，两者永远同宽、左右边界一致。
+                //   此前计数行和卡片**各带一套**「列宽 + 内边距」，窗口缩小时两套收缩方式不同 ⇒ 对不齐。
+                //   `mb-5`（20px）是「计数行 → 卡片」的距离，由盒子内部给。
+                // · 【2026-12-08 用户】计数行自己留**左右各 12px 的内边距**（`px-3`，用户：「这块里面
+                //   还有一个固定的左侧内 padding 12px」「加内 padding」）。这是**文字相对卡片边缘的内缩量**，
+                //   与上面那条不冲突：盒子的左右留白（24px）是给卡片阴影的，计数行与卡片仍然同宽；
+                //   这 12px 只让计数行的文字比卡片边缘再往里缩一点。
+                //   ⚠️ 卡片自己的内边距是 24px（`index.css` 的 `.workshop-board-card`），所以计数行文字
+                //      比卡片里的文字靠外 12px。要与卡片里的文字对齐就把这里改成 `px-6`。
+                header={pendingCount > 0 ? (
+                  <div className={`workshop-board-count-row mb-5 flex shrink-0 items-center justify-between px-3 leading-6`}>
+                      <div className="text-[14px] font-medium leading-[24px] tracking-[0.05em] text-[#181818]">
+                        <b className="mr-1 text-[16px] font-medium leading-[24px] tracking-[0.05em] text-primary">
+                          {pendingCount}
+                        </b>
+                        <span className="font-normal">个</span>
+                        SKILLS 等待中
+                      </div>
+                      {pendingProposals.length > 0 && (
+                        <div className="text-[14px] font-normal text-[#585858]">
+                          当前第
+                          <b className="mx-1 font-medium text-primary">{safeBoardIndex + 1}</b>
+                          个
+                        </div>
+                      )}
+                  </div>
+                ) : null}
                 detail={activeDetail}
                 detailLoading={detailLoadingId === activeProposalId}
                 busy={busy}

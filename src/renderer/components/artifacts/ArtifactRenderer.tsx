@@ -4,6 +4,7 @@ import type { Artifact } from '@/types/artifact';
 
 import type { ArtifactSelectedTextContext } from './artifactSelectedText';
 import ImageEditor from './imageEditor/ImageEditor';
+import AudioRenderer from './renderers/AudioRenderer';
 import CodeRenderer from './renderers/CodeRenderer';
 import DocumentRenderer from './renderers/DocumentRenderer';
 import HtmlRenderer from './renderers/HtmlRenderer';
@@ -30,6 +31,8 @@ const ArtifactRenderer: React.FC<ArtifactRendererProps> = ({ artifact, selectedT
       return <ImageEditor artifact={artifact} />;
     case 'video':
       return <VideoRenderer artifact={artifact} />;
+    case 'audio':
+      return <AudioRenderer artifact={artifact} />;
     case 'mermaid':
       return <MermaidRenderer artifact={artifact} />;
     case 'markdown':

@@ -81,6 +81,118 @@ test.each([
   expect(html).not.toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
 });
 
+// 2026-12-09（本机会话 0e435a77）：「已自动停止：连续 12 次工具调用失败…」在对话里与
+// 输入框上方 warning **各出现一次**。这条提示是 assistant 类型的消息（与上面 system 类型的
+// 报错不同）：它被 warning 接管后，正常渲染路径会把它藏掉，可「本轮最终正文」的挑选
+// （deferredFinalAssistantItem）只排除思考 / 旁白 / 已被取代的消息，不知道它已被接管 ——
+// 于是把它当成最终正文捞出来、绕过隐藏检查在文件卡片前又渲染了一遍。
+// 用户口径：最新的报错由 warning 讲，对话里不再重复。
+const HARD_STOP_COPY = '已自动停止：连续 12 次工具调用失败，为避免无限重试已中止本轮。请稍后重试，或换一种问法。';
+
+function buildHardStopTurn(): ConversationTurn {
+  const stopMessage: CoworkMessage = {
+    id: 'hard-stop',
+    type: 'assistant',
+    content: HARD_STOP_COPY,
+    timestamp: 4,
+    // 与 openclawRuntimeAdapter.stopTurnWithSystemNotice 落库形态逐字段一致。
+    metadata: { error: HARD_STOP_COPY, errorKey: CoworkErrorI18nKey.TurnStoppedBySystem, stoppedByUser: true },
+  };
+  return {
+    id: 'hard-stop-turn',
+    userMessage: {
+      id: 'u1',
+      type: 'user',
+      content: '调研一下今年春节旅游聚集地',
+      timestamp: 1,
+      metadata: {},
+    },
+    assistantItems: [
+      {
+        type: 'assistant' as const,
+        message: {
+          id: 'think-1',
+          type: 'assistant',
+          content: '正在整理数据',
+          timestamp: 2,
+          metadata: { isThinking: true, isFinal: true },
+        },
+      },
+      {
+        // 工具调用必须包成 tool_group（见 AssistantTurnItem 的定义）。
+        type: 'tool_group' as const,
+        group: {
+          type: 'tool_group' as const,
+          toolUse: {
+            id: 'exec-1-use',
+            type: 'tool_use' as const,
+            content: '',
+            timestamp: 3,
+            metadata: { toolName: 'exec', toolUseId: 'call-1' },
+          },
+          toolResult: {
+            id: 'exec-1-result',
+            type: 'tool_result' as const,
+            content: 'ok',
+            timestamp: 3,
+            metadata: { toolUseId: 'call-1' },
+          },
+        },
+      },
+      { type: 'assistant' as const, message: stopMessage },
+    ],
+  };
+}
+
+test('a system hard-stop notice taken over by the warning bar renders nothing in the conversation flow', () => {
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: buildHardStopTurn(),
+    suppressedMessageIds: new Set(['hard-stop']),
+  }));
+
+  // 对话里一个字都不该出现 —— 这句话只由输入框上方的 warning 讲。
+  expect(html).not.toContain('已自动停止');
+  expect(html).not.toContain('工具调用失败');
+});
+
+test('a system hard-stop notice that is history (not taken over) still renders once in the conversation flow', () => {
+  // 不传 suppressedMessageIds = 没被 warning 接管（用户又发了新消息，它已是历史报错）。
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn: buildHardStopTurn(),
+  }));
+
+  const occurrences = html.split(HARD_STOP_COPY).length - 1;
+  expect(occurrences).toBe(1);
+});
+
+// 上面那条排除条件的边界：只排除**报错消息**，普通的最终回复照旧被挑成最终正文
+// （在文件卡片前渲染一次）。这条钉住「没有误伤正常回复」。
+test('an ordinary final reply is still picked as the final answer and rendered exactly once', () => {
+  const finalReply = '今年春节国内出游 5.96 亿人次，下面用图表展示。';
+  const turn: ConversationTurn = {
+    id: 'ordinary-turn',
+    userMessage: { id: 'u1', type: 'user', content: '调研一下今年春节旅游聚集地', timestamp: 1, metadata: {} },
+    assistantItems: [
+      {
+        type: 'tool_group',
+        group: {
+          type: 'tool_group',
+          toolUse: { id: 'use-1', type: 'tool_use', content: '', timestamp: 2, metadata: { toolName: 'exec', toolUseId: 'call-1' } },
+          toolResult: { id: 'res-1', type: 'tool_result', content: 'ok', timestamp: 2, metadata: { toolUseId: 'call-1' } },
+        },
+      },
+      {
+        type: 'assistant',
+        message: { id: 'final-reply', type: 'assistant', content: finalReply, timestamp: 3, metadata: { isFinal: true } },
+      },
+    ],
+  };
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  // 正文渲染了，且只渲染一次（没有因为摘出重排而丢掉，也没有重复）。
+  expect(html.split(finalReply).length - 1).toBe(1);
+});
+
 // 2026-11-20 三次拍板收口（用户原话「根据这块的文案给我找这个组件调用不要新造」）：
 // 定时任务落库的余额报错（主进程 cron 失败出口带 metadata.cronJobId）在历史轮
 // **直接用既有的 CreditQuotaExhaustedBanner**——与普通对话完全一致，不做特殊
@@ -871,7 +983,11 @@ test('a conversation-only cron failure notice suppresses the 任务执行失败 
   expect(html).not.toContain('任务执行失败');
 });
 
-test('a non conversation-only error keeps the 任务执行失败 row', () => {
+// 【2026-12-07 用户拍板】「同一轮不要显示多个报错内容」—— 底部那行「任务执行失败」
+// 与本轮已显示的报错卡互斥（turnHasVisibleFailure）。此前普通失败的这行只靠
+// 「warning 已接管」来收；一旦 warning 没弹（原因各异），红卡与失败行就并排两条。
+// 现在不管 warning 弹没弹：对话流里已有报错卡，就不再多这一行。
+test('a plain error in the stream suppresses the 任务执行失败 row (one failure, one place)', () => {
   const copy = i18nService.t('coworkErrorModelRequestFailed');
   const html = renderWithEntry([{
     id: 'plain-error',
@@ -881,13 +997,14 @@ test('a non conversation-only error keeps the 任务执行失败 row', () => {
     metadata: { error: copy, errorKey: CoworkErrorI18nKey.ModelRequestFailed, cronJobId: 'job-1' },
   }]);
 
-  // 对照：普通失败不走这条来路（它的收起来路是错误条 / 正文产出），失败行照旧。
-  expect(html).toContain('任务执行失败');
+  // 报错卡本身照常显示，底部不再重复一行「任务执行失败」。
+  expect(html).toContain(copy);
+  expect(html).not.toContain('任务执行失败');
 });
 
 test('a stale conversation-only notice no longer suppresses the 任务执行失败 row', () => {
   // 被背靠背的后续错误取代（staleConversationOnlyErrorIds）：那条告知本身不再渲染，
-  // 失败痕迹不能跟着一起被抹掉 —— 否则「报了两遍」换成「一句都不说」。
+  // 由后面的新报错负责讲清现状 —— 新报错在对话流里显示，失败行同样不再重复。
   const oldCopy = i18nService.t('coworkErrorCronDeliveryTargetUnavailable');
   const newCopy = i18nService.t('coworkErrorCronModelPreflightSkipped');
   const html = renderWithEntry([
@@ -907,9 +1024,10 @@ test('a stale conversation-only notice no longer suppresses the 任务执行失�
     },
   ]);
 
+  // 旧告知不渲染、新报错渲染 —— 「报了两遍」既不会换成「一句都不说」，也不会多出一行。
   expect(html).not.toContain(oldCopy);
   expect(html).toContain(newCopy);
-  expect(html).toContain('任务执行失败');
+  expect(html).not.toContain('任务执行失败');
 });
 
 // 2026-12-01 测试反馈（诊断包 生成一个 xlsx 记录本周开支 3b418c3a）：引擎被杀
@@ -942,10 +1060,13 @@ const renderGatewayDisconnectedTurn = (takenOver: boolean) => renderToStaticMark
   }),
 );
 
-test('GatewayDisconnected: warning 未接管时红卡与「任务执行失败」行并排（修复前的现场形态）', () => {
+// 【2026-12-07 用户拍板】同一场景、新口径：即使 warning 没接管（activeError 为空的
+// 任何原因），对话流里有报错卡时底部也**不再**多出「任务执行失败」这一行 ——
+// 「同一轮不要显示多个报错内容」。修复前这里断言的正是并排两条的那个现场形态。
+test('GatewayDisconnected: warning 未接管时只显示红卡，不再并排「任务执行失败」行', () => {
   const html = renderGatewayDisconnectedTurn(false);
   expect(html).toContain(gatewayDisconnectedCopy);
-  expect(html).toContain('任务执行失败');
+  expect(html).not.toContain('任务执行失败');
 });
 
 test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行一起收掉', () => {
@@ -953,6 +1074,44 @@ test('GatewayDisconnected: warning 接管后红卡与「任务执行失败」行
   expect(html).not.toContain(gatewayDisconnectedCopy);
   expect(html).not.toContain(gatewayDisconnectedMessage.content);
   expect(html).not.toContain('任务执行失败');
+});
+
+// 【2026-12-07 现场】「查询张尊桥上周的考勤」→ 模型响应超时。主进程落的是一条**不带
+// metadata.error 的中性提示**，此前它不算报错：对话流里一条提示卡 + 底部一行红叉
+//「任务执行失败」，并排两条（截图红框的那一行）。现在这条提示算报错（isFailureNoticeMessage），
+// 底部那行随之收掉；它是最新的报错时由输入框上方的 warning 承接（见 coworkActiveError.test.ts）。
+describe('模型响应超时的中性提示：一轮只显示一处报错', () => {
+  const timeoutNotice: CoworkMessage = {
+    id: 'timeout-notice',
+    type: 'system',
+    content: i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice),
+    timestamp: 2000,
+    metadata: { errorKey: CoworkErrorI18nKey.ModelResponseTimeoutNotice },
+  };
+  const renderTimeoutTurn = (takenOver: boolean) => renderToStaticMarkup(
+    React.createElement(AssistantTurnBlock, {
+      turn: {
+        id: 'turn-timeout-notice',
+        userMessage: { id: 'user-1', type: 'user', content: '查询张尊桥上周的考勤', timestamp: 1000 },
+        assistantItems: [{ type: 'system' as const, message: timeoutNotice }],
+      },
+      activityTimeline: cronDroppedEntries,
+      suppressFailureActivity: takenOver,
+      suppressedMessageIds: takenOver ? new Set([timeoutNotice.id]) : undefined,
+    }),
+  );
+
+  test('warning 未接管时：对话流里只有提示卡，没有「任务执行失败」行', () => {
+    const html = renderTimeoutTurn(false);
+    expect(html).toContain(i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice));
+    expect(html).not.toContain('任务执行失败');
+  });
+
+  test('warning 接管后：对话流里两样都不渲染（报错只在 warning 上）', () => {
+    const html = renderTimeoutTurn(true);
+    expect(html).not.toContain(i18nService.t(CoworkErrorI18nKey.ModelResponseTimeoutNotice));
+    expect(html).not.toContain('任务执行失败');
+  });
 });
 
 // [2026-11-24] Auto 兜底介入提示不进对话流（用户拍板「对话里面不要显示这个」）：
@@ -1155,6 +1314,43 @@ describe('对话轮被应用退出打断的 turn 头（4eab20b0）', () => {
     expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '4m 27s'));
     expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor'));
     // 不再说「任务执行失败」那种无出处的兜底话，原因与出路都在卡上。
+    expect(html).toContain(interruptedCopy);
+  });
+
+  // 2026-12-03 诊断包 26081fbc：模型请求发出后一个字没回，用户就退出了应用。本轮在库里
+  // 只有那条 user 消息 —— 连 thinking / tool_use 都没有。数值取自诊断包：14:06:38 发送，
+  // 14:09:40 确认退出，耗时 3m 2s。
+  test('零产出被打断（本轮只有 user 消息）：补标后 turn 头是「执行失败」，不是「已完成」', () => {
+    const interruptedCopy = i18nService.t('coworkErrorTurnInterruptedByAppRestart');
+    const turn: ConversationTurn = {
+      id: 'turn-26081fbc',
+      userMessage: { id: 'b39b86f4', type: 'user', content: '你好', timestamp: 1796277998109 },
+      assistantItems: [
+        {
+          type: 'system',
+          message: {
+            id: 'interrupted-notice',
+            type: 'system',
+            content: interruptedCopy,
+            // 主进程把时间戳回填为被打断那一刻（cutOffAt）。
+            timestamp: 1796278180771,
+            metadata: {
+              kind: 'interrupted_turn',
+              isError: true,
+              error: interruptedCopy,
+              errorKey: CoworkErrorI18nKey.TurnInterruptedByAppRestart,
+            },
+          },
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+      turn,
+      headerAgent: { id: 'main', name: '', icon: '', enabled: true },
+    }));
+
+    expect(html).toContain(i18nService.t('coworkTurnFailedFor').replace('{duration}', '3m 2s'));
+    expect(html).not.toContain(i18nService.t('coworkTurnCompletedFor'));
     expect(html).toContain(interruptedCopy);
   });
 });
@@ -1410,6 +1606,76 @@ test('same-title canvas widgets without an embed still render only the latest on
 
   const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
   expect(countCardHeaders(html, '退货流程泳道图')).toBe(1);
+});
+
+// 2026-12-09（会话 3349ddf2，本机 dev）：执行中「获取 www.ce.cn」与下面的「深度思考」
+// 之间空出约 40px。模型在那一步连调 4 次 show_widget 生成图表；流式中卡片按设计不出
+//（要等整轮结束、正文写好 [embed] 位置），步骤行被 renderEntry 吞成 null，可包着它的
+// 单条目活动组容器（ActivityGroupBlock 的 `flex flex-col gap-4`）照常渲染 —— 父级
+// `gap-[10px]` 把这 4 个空节点当成 4 个子项，凭空多出 4 段 10px 间距。
+const countEmptyActivityContainers = (html: string): number =>
+  (html.match(/<div class="flex flex-col gap-4"><\/div>/g) ?? []).length;
+
+test('streaming turn: canvas tool calls leave no empty activity container in the conversation flow', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-streaming-gap',
+    userMessage: { id: 'user-1', type: 'user', content: '画四张图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_1'), toolResult: canvasToolResult('cv_1', '图一') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_2'), toolResult: canvasToolResult('cv_2', '图二') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_3'), toolResult: canvasToolResult('cv_3', '图三') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_4'), toolResult: canvasToolResult('cv_4', '图四') } },
+      {
+        type: 'assistant',
+        message: { id: 'thinking-1', type: 'assistant', content: '整理图表', timestamp: 2000, metadata: { isThinking: true } },
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    showActivityIndicator: true,
+    isStreamingTurn: true,
+  }));
+
+  expect(countEmptyActivityContainers(html)).toBe(0);
+});
+
+test('finished turn: canvas tool calls that the answer embedded also leave no empty activity container', () => {
+  // 跑完后的形态：正文把 4 张图都 embed 了，tool_result 路径整条跳过（不出第二张卡）。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-finished-gap',
+    userMessage: { id: 'user-1', type: 'user', content: '画四张图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_1'), toolResult: canvasToolResult('cv_1', '图一') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_2'), toolResult: canvasToolResult('cv_2', '图二') } },
+      { type: 'assistant', message: { id: 'answer-1', type: 'assistant', content: '[embed ref="cv_1" /]\n\n[embed ref="cv_2" /]', timestamp: 2000, metadata: { isFinal: true } } },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(countCardHeaders(html, '图一')).toBe(1);
+  expect(countCardHeaders(html, '图二')).toBe(1);
+  expect(countEmptyActivityContainers(html)).toBe(0);
+});
+
+test('finished turn without embeds: canvas tool calls still render their cards', () => {
+  // 对照：正文没有 embed（模型不写 embed 的老形态），卡片照旧按工具时序出现 —— 那条路
+  // 走 CanvasWidgetCard，本来就不经过活动组容器。
+  const turn: ConversationTurn = {
+    id: 'turn-canvas-no-embed-gap',
+    userMessage: { id: 'user-1', type: 'user', content: '画两张图', timestamp: 1000 },
+    assistantItems: [
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_1'), toolResult: canvasToolResult('cv_1', '图一') } },
+      { type: 'tool_group', group: { type: 'tool_group', toolUse: canvasToolUse('cv_2'), toolResult: canvasToolResult('cv_2', '图二') } },
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(countCardHeaders(html, '图一')).toBe(1);
+  expect(countEmptyActivityContainers(html)).toBe(0);
 });
 
 // 2026-11-25 诊断包 a956a423（断网现场）：正文只写到登录图的 embed，退款图的 embed 还没

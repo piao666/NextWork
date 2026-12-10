@@ -16,6 +16,7 @@
  */
 import React from 'react';
 
+import { ProductBrand } from '../../../shared/branding/product';
 import type { SkillProposalKind, SkillProposalManifestEntry } from '../../../shared/skills/workshop';
 import {
   boardStatusDotClass,
@@ -42,8 +43,20 @@ export const PROPOSAL_ACTION_BUTTON_CLASS =
  * 里后三个条件任一为假就置灰。这里把「是哪一个」带回调给父组件，好按原因说话 ——
  * 用户原话：「置灰真的不能点，需要提示消息」。判定顺序 = 用户最能自己解决的原因优先：
  * 修改任务在跑（等它结束就好）> 读不到提案信息（稍后重试 / 翻卡重读）> 有操作在进行中。
+ *
+ * 回调的第二个参数是**被点的这条提案的 id**（2026-12-08 加）：同一个原因代号下，
+ * 「读不到提案信息」还要按这条提案的重试状态细分成两种说法，工坊页需要知道是哪条。
  */
 export type ProposalActionBlockedReason = 'revision-running' | 'revision-hash-missing' | 'busy';
+
+/**
+ * 【2026-12-08 测试机 1.2.3】读不到提案详情、且自动重试已用尽时的一句话。
+ *
+ * 「提案信息还没读取到，请稍后重试」适用于系统正在自动重试的情况（等一会儿按钮会自己亮）。
+ * 重试到上限仍读不到时，等下去不会有变化，要告诉用户下一步怎么做。
+ * 这句替换上面 `'revision-hash-missing'` 那条，由工坊页按提案的重试状态二选一播报。
+ */
+export const PROPOSAL_ACTION_BLOCKED_RETRY_EXHAUSTED_MESSAGE = '提案信息读取失败，请重新进入进化工坊后再试';
 
 /**
  * 各原因对应的一句话。**只在这里写一遍**（`ProposalBoard` 与 `ProposalDetail` 两副壳共用）。
@@ -64,7 +77,7 @@ export const proposalActionBlockedClass = (canAct: boolean): string =>
   canAct ? '' : ' cursor-not-allowed opacity-50';
 
 /** 引擎侧没有「人」的概念，起草者统一写产品名，别造一个假作者。 */
-export const PROPOSAL_AUTHOR = 'Nextwork';
+export const PROPOSAL_AUTHOR = ProductBrand.Name;
 
 /**
  * 起草者头像 = **一张 webp，仅此而已**（`public/skill/logo.webp`，36×36 的两倍图
@@ -145,12 +158,12 @@ export const ProposalStatusIndicator: React.FC<{ entry: SkillProposalManifestEnt
 };
 
 /**
- * 「起草者 Nextwork」那一组（头像 + 文案）。
+ * 「起草者 Konikoni」那一组（头像 + 文案）。
  * · 头像与文字块之间 8px（容器 `gap-2`）；
- * · 「起草者」是 文字/T3 `#585858`、「Nextwork」是 文字/T2 且字重 500；**两者间距 4px**
+ * · 「起草者」是 文字/T3 `#585858`、「Konikoni」是 文字/T2 且字重 500；**两者间距 4px**
  *   （`gap-1`，不靠空格 —— 空格宽度随字体变，量不准）。
  * · `#585858` 写精确值：主题 `text-secondary` 是 `#6B7280`（偏蓝灰）对不上；
- *   「Nextwork」保留 `text-foreground`（浅色下 `#0D0D0D`，与设计稿 `#181818` 同属近黑、
+ *   「Konikoni」保留 `text-foreground`（浅色下 `#0D0D0D`，与设计稿 `#181818` 同属近黑、
  *   看不出差别，而它深色主题下会翻白，写死就坏了）。
  * 两处调用点的父级文字色不一样（大卡是卡片正文色、看板元信息行是 `#868686`），
  * 所以这里的颜色**必须写死**，不能靠继承。

@@ -484,6 +484,34 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
   });
 
+  const defaultCoworkConfig = (overrides: Record<string, unknown> = {}) => ({
+    workingDirectory: tmpDir,
+    systemPrompt: '',
+    executionMode: 'local',
+    agentEngine: 'openclaw',
+    memoryEnabled: false,
+    memoryImplicitUpdateEnabled: false,
+    memoryLlmJudgeEnabled: false,
+    memoryGuardLevel: 'balanced',
+    memoryUserMemoriesMaxItems: 100,
+    skipMissedJobs: false,
+    ...overrides,
+  });
+
+  // The default engineManager mock exposes no version, so
+  // usesOpenClaw831ConfigSchema() treats every sync in this file as a pre-2026.8
+  // runtime. Cases that must exercise the 2026.8.x schema branch use this mock
+  // instead: same shape plus the pinned engine version and a runtime root.
+  const makeV81EngineManagerMock = (runtimeRoot: string) => ({
+    getConfigPath: () => configPath,
+    getGatewayToken: () => 'gateway-token',
+    getStateDir: () => stateDir,
+    getBaseDir: () => tmpDir,
+    getRuntimeRoot: () => runtimeRoot,
+    getStatus: () => ({ version: 'v2026.8.1' }),
+    getDesiredVersion: () => 'v2026.8.1',
+  });
+
   const createSync = async (overrides: Record<string, unknown> = {}) => {
     const { OpenClawConfigSync } = await import('./openclawConfigSync');
 
@@ -494,18 +522,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         getStateDir: () => stateDir,
         getBaseDir: () => tmpDir,
       } as never,
-      getCoworkConfig: () => ({
-        workingDirectory: tmpDir,
-        systemPrompt: '',
-        executionMode: 'local',
-        agentEngine: 'openclaw',
-        memoryEnabled: false,
-        memoryImplicitUpdateEnabled: false,
-        memoryLlmJudgeEnabled: false,
-        memoryGuardLevel: 'balanced',
-        memoryUserMemoriesMaxItems: 100,
-        skipMissedJobs: false,
-      }),
+      getCoworkConfig: () => defaultCoworkConfig(),
       isEnterprise: () => false,
       getTelegramInstances: () => [],
       getDiscordOpenClawConfig: () => null,
@@ -670,6 +687,29 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
   });
 
+  // 2026-12-08: OpenClaw loads at most 200 skills per source by default and drops the rest
+  // in name order. A machine with 283 skills (141 `distilled-*` sorting first) lost 83
+  // regular skills, so routed skills never reached the run snapshot and usage went
+  // unrecorded. Both discovery limits are raised together; the model-facing prompt cap
+  // stays on the engine default on purpose.
+  test('raises OpenClaw skill discovery limits above the engine defaults', async () => {
+    const sync = await createSync();
+    expect(sync.sync('skill-discovery-limits').ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.skills.limits).toEqual({ maxCandidatesPerRoot: 35000, maxSkillsLoadedPerSource: 30000 });
+  });
+
+  test('keeps the raised skill discovery limits in the minimal config', async () => {
+    const sync = await createSync();
+    sync.sync('initial-skill-discovery-limits');
+    mockRuntimeState.rawApiConfig.config = null;
+
+    expect(sync.sync('logout')).toMatchObject({ ok: true, changed: true });
+    const minimal = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(minimal.skills.limits).toEqual({ maxCandidatesPerRoot: 35000, maxSkillsLoadedPerSource: 30000 });
+  });
+
   // 2026-11-09 fengyan 机（dev 包 + 未含 runRetentionDays 补丁的旧 schema runtime）：
   // config sync 无条件写 cron.runRetentionDays ⇒ 引擎 config 校验 exit 78
   // 「Unrecognized key: runRetentionDays」⇒ 界面「引擎配置无效，网关启动已停止」，
@@ -704,6 +744,67 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(newSync.sync('new-runtime-retention-gate')).toMatchObject({ ok: true, changed: true });
     const newConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(newConfig.cron.runRetentionDays).toBe(90);
+  });
+
+  // 2026-12-09 Mac 测试机 1.2.5：「每日工作记录提醒」（工作日 17:30）装完新包
+  // 14:10 就执行了一次。根因：config sync 在 2026.8.x 引擎上无条件丢弃
+  // cron.skipMissedJobs（注释称「8.1 拒绝 6.1 时代的键」），但 8.1 补丁
+  // openclaw-cron-skip-missed-jobs.patch 早已让引擎的 zod schema 接受该键并实现
+  // 跳过。于是默认开启的「跳过未执行任务」形同虚设，引擎一直按默认补跑停机期间
+  // 错过的周期任务。回归锁：2026.8.x 引擎按 bundle 能力探测决定是否下发，而不是
+  // 按版本号一刀切丢弃。
+  test('sends cron.skipMissedJobs to a 2026.8.x runtime whose bundle accepts the key', async () => {
+    const runtimeRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-skip-missed-'));
+    fs.writeFileSync(
+      path.join(runtimeRoot, 'gateway-bundle.mjs'),
+      '// fake patched runtime bundle\nskipMissedJobs: Io().optional(),\n',
+    );
+
+    const sync = await createSync({
+      engineManager: makeV81EngineManagerMock(runtimeRoot),
+      getCoworkConfig: () => defaultCoworkConfig({ skipMissedJobs: true }),
+    });
+
+    expect(sync.sync('skip-missed-jobs-supported-runtime').ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.cron.skipMissedJobs).toBe(true);
+  });
+
+  test('omits cron.skipMissedJobs from a 2026.8.x runtime whose bundle rejects the key', async () => {
+    // 2026.8.x 的 bundle 但没打该补丁：zod schema 不认这个键，写进去会让
+    // 引擎 config 校验失败、网关起不来（exit 78）。探测不到一律不发。
+    const runtimeRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-skip-missed-unpatched-'));
+    fs.writeFileSync(path.join(runtimeRoot, 'gateway-bundle.mjs'), '// fake unpatched bundle\n');
+
+    const sync = await createSync({
+      engineManager: makeV81EngineManagerMock(runtimeRoot),
+      getCoworkConfig: () => defaultCoworkConfig({ skipMissedJobs: true }),
+    });
+
+    expect(sync.sync('skip-missed-jobs-unsupported-runtime').ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.cron).not.toHaveProperty('skipMissedJobs');
+  });
+
+  test('forwards a disabled skipMissedJobs to a 2026.8.x runtime instead of dropping it', async () => {
+    // 用户主动关掉开关 = 明确要「补跑」。只发 true 不发 false 会让关不掉。
+    const runtimeRoot = fs.mkdtempSync(path.join(tmpDir, 'engine-root-skip-missed-off-'));
+    fs.writeFileSync(
+      path.join(runtimeRoot, 'gateway-bundle.mjs'),
+      '// fake patched runtime bundle\nskipMissedJobs: Io().optional(),\n',
+    );
+
+    const sync = await createSync({
+      engineManager: makeV81EngineManagerMock(runtimeRoot),
+      getCoworkConfig: () => defaultCoworkConfig({ skipMissedJobs: false }),
+    });
+
+    expect(sync.sync('skip-missed-jobs-disabled').ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.cron.skipMissedJobs).toBe(false);
   });
 
   test('omits retired OpenClaw model pricing config', async () => {

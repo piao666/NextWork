@@ -13,10 +13,8 @@ import { unwrapDistillation, useDistillationJobs } from '../../services/agentDis
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import type { RootState } from '../../store';
-import type { Model } from '../../store/slices/modelSlice';
 import type { IMGatewayConfig, IMPlatform } from '../../types/im';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
-import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import GeneratedFileTypeIcon from '../artifacts/GeneratedFileTypeIcon';
 import Toast from '../common/Toast';
@@ -25,7 +23,6 @@ import { EmployeeIconName } from '../icons/employeeIconData';
 import AgentAvatarIcon from './AgentAvatarIcon';
 import AgentProfileMarkdownEditor from './AgentProfileMarkdownEditor';
 import AgentSkillSelector from './AgentSkillSelector';
-import DigitalTwinModelSelector from './DigitalTwinModelSelector';
 import DistillationProgressDialog from './DistillationProgressDialog';
 import { EMPLOYEE_AVATAR_PATHS } from './employeeAvatars';
 import EmployeeCreateAvatarPicker from './EmployeeCreateAvatarPicker';
@@ -116,8 +113,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const { jobs, refresh } = useDistillationJobs(isOpen);
   const job = jobs.find(item => item.id === jobId);
   const agents = useSelector((state: RootState) => state.agent.agents);
-  const { availableModels } = useSelector((state: RootState) => state.model);
-  const [selectedModel, setModelOverride] = useState<Model | null>(null);
   const [activeTab, setActiveTab] = useState<DistillTab>(DistillTab.Basic);
   const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSection>(SettingsSection.Role);
   const [icon, setIcon] = useState(EMPLOYEE_AVATAR_PATHS[2]);
@@ -135,8 +130,7 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
   const [collaboratorAgentIds, setCollaboratorAgentIds] = useState<string[]>([]);
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
   const [boundPlatforms, setBoundPlatforms] = useState<Set<string>>(new Set());
-  const modelRef = selectedModel ? toOpenClawModelRef(selectedModel) : '';
-  const inspection = useMaterialInspection(experienceFiles, modelRef, isOpen && !starting && !jobId);
+  const inspection = useMaterialInspection(experienceFiles, '', isOpen && !starting && !jobId);
 
   const resetForm = useCallback(() => {
     requestId.current = crypto.randomUUID();
@@ -146,7 +140,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     setActiveSettingsSection(SettingsSection.Role);
     setIcon(EMPLOYEE_AVATAR_PATHS[2]);
     setName('');
-    setModelOverride(null);
     setGoal('');
     setTaskPlan('');
     setMaterialNote('');
@@ -263,11 +256,9 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
     submitting.current = true;
     setStarting(true);
     try {
-      const model = selectedModel ? toOpenClawModelRef(selectedModel) : '';
-      if (selectedModel && !model) throw new Error(i18nService.t('distillation.error.model_unavailable'));
       const created = await unwrapDistillation(window.electron.agents.distillation.start({
         requestId: submittedRequestId, name: name.trim(), goal: goal.trim(), taskPlan,
-        model,
+        model: '',
         icon, skillIds, collaboratorAgentIds,
         initialProfile, imBindings: [...boundPlatforms],
         files: experienceFiles.map(item => ({
@@ -421,10 +412,11 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                 {experienceFiles.length > 0 && (
                   <div className="employee-distill-file-list">
                     {experienceFiles.map((item, index) => {
-                      const checked = inspection.report?.files[index];
-                      const isUploading = inspection.pending;
-                      const isError = Boolean(checked?.errorCode) || Boolean(!inspection.report && inspection.error);
-                      const fileError = checked?.errorCode ? i18nService.t(`distillation.error.${checked.errorCode}`) : inspection.error;
+                      const fileState = inspection.fileStates[index];
+                      const checked = fileState?.result;
+                      const isUploading = !checked && !fileState?.error;
+                      const isError = Boolean(checked?.errorCode) || Boolean(fileState?.error);
+                      const fileError = checked?.errorCode ? i18nService.t(`distillation.error.${checked.errorCode}`) : fileState?.error;
                       const status = isUploading ? FileUploadStatus.Uploading : isError ? FileUploadStatus.Error : FileUploadStatus.Success;
                       return (
                         <div key={item.id} className="employee-distill-file-row" data-status={status}>
@@ -468,11 +460,6 @@ const AgentDistillCreateModal: React.FC<AgentDistillCreateModalProps> = ({ isOpe
                   <textarea value={materialNote} maxLength={MAX_MATERIAL_NOTE_LENGTH} placeholder={i18nService.t('employeeDistillMaterialNotePlaceholder')} onChange={(event) => setMaterialNote(event.target.value)} />
                   <span>{materialNote.length}/{MAX_MATERIAL_NOTE_LENGTH}</span>
                 </div>
-              </div>
-              <div className="employee-distill-model-section">
-                <label>{i18nService.t('distillation.model')}</label>
-                <DigitalTwinModelSelector availableModels={availableModels} value={selectedModel} onChange={setModelOverride}
-                  placeholder={i18nService.t('distillation.model')} disabled={starting || Boolean(jobId)} compactMenu />
               </div>
             </div>
           </div>

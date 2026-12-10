@@ -15,7 +15,7 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  *   - 饼图 / 环形图（`data-chart="pie"`）：带 data-x 的段按出现顺序取
  *     `--accent-fill` → `--ok` → `--warn` → `--danger` → `--muted`，超过一轮取 55% 浅色；
  *   - 柱状图（`data-chart="bar"`）柱有多个 `data-series`：按系列首次出现的顺序取同一色序；
- *   - 单序列柱状图：最大值（并列都算）用 80% 主色，其余 45% 浅色；柱不加描边
+ *   - 单序列柱状图：最大值（并列都算）用 80% 主色，其余 60% 中间色；柱不加描边
  *     （深色描边让柱子显得发黑，和深色文字分不开）。
  *     2026-11-30（春节旅游 Top10，data-y 写「第N名」）：说明书「强调：X」点名了类目时强调色只给 X；
  *     data-y 是名次而说明书没点名时不改单序列配色（「第10名」不是最大值）。
@@ -354,22 +354,69 @@ const fixBar = (svg: string, brief?: string): Map<Shape, string> => {
   return edits;
 };
 
-const fixChartSvg = (svg: string, brief?: string): { svg: string; fixed: number } => {
+/** 元素是不是已经由出图模型指定过颜色（fill / stroke 之一是具体色值）。 */
+const hasExplicitPaint = (tag: string): boolean => {
+  const isColor = (value: string | null): boolean => {
+    const normalized = normalizePaint(value);
+    return normalized !== ''
+      && normalized !== 'none'
+      && normalized !== 'transparent'
+      && normalized !== 'inherit'
+      && normalized !== 'currentcolor';
+  };
+  return isColor(currentPaint(tag, 'fill')) || isColor(currentPaint(tag, 'stroke'));
+};
+
+/**
+ * 饼图是否出现「相邻段同色」（含首尾相接）—— `_core.md` 与 `chart.md` 都明确禁止。
+ *
+ * 2026-12-03：配色默认改为「只补缺失」后，模型自己写的颜色不再被覆盖。但相邻同色不是
+ * 配色偏好而是硬错误：同色两段在环上连成一片，读不出边界。这类结构错误仍按色序重排。
+ */
+const pieHasAdjacentSameColor = (svg: string): boolean => {
+  const segments = findShapes(svg, 'circle')
+    .filter(shape => /\bdata-x\s*=/.test(shape.tag) && /stroke-dasharray/i.test(shape.tag));
+  if (segments.length < 2) return false;
+  const colors = segments.map(shape => normalizePaint(currentPaint(shape.tag, 'stroke')));
+  if (colors.some(color => !color || color === 'none' || color === 'transparent')) return false;
+  return colors.some((color, index) => color === colors[(index + 1) % colors.length]);
+};
+
+const fixChartSvg = (
+  svg: string,
+  brief?: string,
+  options?: { onlyMissing?: boolean },
+): { svg: string; fixed: number } => {
   const root = /<svg\b[^>]*>/i.exec(svg)?.[0] ?? '';
   const kind = (attr(root, 'data-chart') ?? '').toLowerCase();
-  if (kind === 'pie') return applyEdits(svg, fixPie(svg));
+  let edits: Map<Shape, string>;
+  if (kind === 'pie') edits = fixPie(svg);
   // 柱线组合图有时根上标 line（2026-11-25 现场第一版），有数据柱就按柱状 / 组合图处理。
-  if (kind === 'bar' || kind === 'line') return applyEdits(svg, fixBar(svg, brief));
-  return { svg, fixed: 0 };
+  else if (kind === 'bar' || kind === 'line') edits = fixBar(svg, brief);
+  else return { svg, fixed: 0 };
+  // 2026-12-03：只补缺失（WorkBuddy 链路）。模型按 _core.md 的色卡自己选色写进代码时，
+  // 程序不再覆盖 —— 覆盖会把模型按规范画对的配色抹回默认色，也就是诊断包 79739252
+  // 「用户要深色、程序改回浅色」的机制。没有写颜色的元素仍然按规范补齐。
+  if (options?.onlyMissing) {
+    // 饼图相邻同色是硬错误，即使模型写了颜色也重排（见 pieHasAdjacentSameColor）。
+    if (kind === 'pie' && pieHasAdjacentSameColor(svg)) return applyEdits(svg, edits);
+    edits = new Map([...edits].filter(([shape]) => !hasExplicitPaint(shape.tag)));
+  }
+  return applyEdits(svg, edits);
 };
 
 /**
  * @param brief 出图说明书：单序列柱状图的强调色优先给「强调：X」点名的类目。
+ * @param options.onlyMissing 只给没写颜色的元素补色，不覆盖模型已写的配色（默认 false = 旧行为）。
  */
-export const fixWidgetChartColors = (widgetCode: string, brief?: string): ChartColorFixResult => {
+export const fixWidgetChartColors = (
+  widgetCode: string,
+  brief?: string,
+  options?: { onlyMissing?: boolean },
+): ChartColorFixResult => {
   let fixed = 0;
   const code = widgetCode.replace(/<svg\b[\s\S]*?<\/svg>/gi, (svg) => {
-    const result = fixChartSvg(svg, brief);
+    const result = fixChartSvg(svg, brief, options);
     fixed += result.fixed;
     return result.svg;
   });

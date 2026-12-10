@@ -2063,6 +2063,79 @@ test('存量升级：灰字前面是已收尾的 thinking 同样算被打断的�
   expect(lastMetadataOf('legacy-thinking').errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
 });
 
+// ---------------------------------------------------------------------------
+// markInterruptedTurns 形态 C（2026-12-03 诊断包 26081fbc「你好」）：零产出被打断的轮
+//
+// 引擎 14:09:05 才发出模型请求，14:09:40 用户退出应用 —— 模型一个字都没回来，库里本轮
+// 只有那条 user 消息。前两种形态靠尾部形状认，这一种形状上与「刚发出去、还没开始跑」
+// 没有区别，所以由退出流程当场在 user 消息上落 cutOffByAppQuit，对账只认标记。
+// ---------------------------------------------------------------------------
+
+test('形态 C：零产出被退出打断的轮（库里只有 user）→ 补可重试报错', () => {
+  // 取自诊断包 messages.jsonl 的原值：user 消息 14:06:38，用户 14:09:40 确认退出。
+  const askedAt = 1796277998109;
+  const cutOffAt = 1796278180771;
+  insertSession('zero-output', 'main', 'A', 1);
+  store.addMessage('zero-output', {
+    type: 'user',
+    content: '你好',
+    metadata: { cutOffByAppQuit: true, cutOffAt },
+  }, askedAt);
+
+  expect(store.markInterruptedTurns()).toEqual(['zero-output']);
+
+  const marked = lastRowOf('zero-output');
+  expect(marked?.type).toBe('system');
+  const metadata = JSON.parse(marked?.metadata ?? '{}') as Record<string, unknown>;
+  expect(metadata.errorKey).toBe(CoworkErrorI18nKey.TurnInterruptedByAppRestart);
+  expect(metadata.isError).toBe(true);
+  expect(store.getSession('zero-output')?.status).toBe('error');
+  // 报错的时间戳 = 被打断的那一刻（不含停机时间）。
+  const row = db.prepare('SELECT created_at FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1')
+    .get('zero-output') as { created_at: number };
+  expect(row.created_at).toBe(cutOffAt);
+
+  // 幂等。
+  expect(store.markInterruptedTurns()).toEqual([]);
+});
+
+test('形态 C 不误伤：没有退出打断标记的 user 尾部不动（可能只是还没开始跑）', () => {
+  insertSession('user-tail-unmarked', 'main', 'A', 1);
+  store.addMessage('user-tail-unmarked', { type: 'user', content: '你好' });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(lastRowOf('user-tail-unmarked')?.type).toBe('user');
+  expect(store.getSession('user-tail-unmarked')?.status).toBe('idle');
+});
+
+test('形态 C：用户手停优先 —— 同时带 stoppedByUser 的轮不补报错', () => {
+  insertSession('zero-output-stopped', 'main', 'A', 1);
+  store.addMessage('zero-output-stopped', {
+    type: 'user',
+    content: '你好',
+    metadata: { cutOffByAppQuit: true, stoppedByUser: true },
+  });
+
+  expect(store.markInterruptedTurns()).toEqual([]);
+  expect(lastRowOf('zero-output-stopped')?.type).toBe('user');
+});
+
+test('形态 C：cutOffAt 缺失时退回 user 消息的时间戳', () => {
+  insertSession('zero-output-no-at', 'main', 'A', 1);
+  store.addMessage('zero-output-no-at', {
+    type: 'user',
+    content: '你好',
+    metadata: { cutOffByAppQuit: true },
+  });
+
+  expect(store.markInterruptedTurns()).toEqual(['zero-output-no-at']);
+  const row = db.prepare('SELECT created_at FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1')
+    .get('zero-output-no-at') as { created_at: number };
+  const userRow = db.prepare('SELECT created_at FROM cowork_messages WHERE session_id = ? AND type = ?')
+    .get('zero-output-no-at', 'user') as { created_at: number };
+  expect(row.created_at).toBe(userRow.created_at);
+});
+
 test('存量升级不误伤：灰字前面不是被打断形状的轮不动', () => {
   // 工具跑完了，只差后续正文 —— 不是「进程死在工具还在跑」的形状。
   insertSession('gray-after-tool-result', 'main', 'A', 1);

@@ -12,9 +12,9 @@ import rehypeRaw from 'rehype-raw';
 // @ts-ignore
 import remarkMath from 'remark-math';
 
-import { useLocalFileRescue } from '../providers/LocalFileRescueProvider';
+import { type LocalFileRescue, useLocalFileRescue } from '../providers/LocalFileRescueProvider';
 import { resolveFileLinkDisplayText } from '../services/artifactParser';
-import { buildCandidateFromLinkText, type LocalFileRescueResolver } from '../services/artifactPathRescue';
+import { buildFallbackCandidatesForLocalLink } from '../services/artifactPathRescue';
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { getLocalServiceLinkIcon } from './artifacts/artifactIconPolicy';
@@ -510,7 +510,7 @@ const createMarkdownComponents = (
   showRevealInFolderAction = false,
   onImageClick?: (image: { src: string; alt?: string | null }) => void,
   spacing: MarkdownSpacing = 'normal',
-  rescueLocalFilePath?: LocalFileRescueResolver | null,
+  rescue?: LocalFileRescue | null,
 ) => ({
   details: ({ node: _node, className: _className, children, ...props }: any) => (
     <div className="my-2" {...props}>{children}</div>
@@ -672,19 +672,18 @@ const createMarkdownComponents = (
       const displayText = resolveFileLinkDisplayText(linkText, filePath);
       const linkLabel = displayText === linkText ? children : displayText;
       const shouldShowRevealInFolderAction = showRevealInFolderAction && !isDirectoryLink;
-      // 「同名文件兜底」：模型手写的链接里目录可能被编错（现场见
-      // services/artifactPathRescue.ts 顶部注释），打开失败后再按 basename 拉回真实
-      // 路径重试一次。rescuePath 为 null 表示这条路不在兜底范围内（未挂 Provider、
-      // 名字对不上或同名多份），此时行为与改动前完全一致。
-      const rescuePath = (targetPath: string): string | null => (
-        rescueLocalFilePath ? rescueLocalFilePath(targetPath) : null
-      );
-      // 「链接文字兜底」：href 打不开时，用 href 的目录 + 链接文字再拼一次（见
-      // buildCandidateFromLinkText）。现场（2026-11-30 会话 bbe2c7d4）：模型手写的链接
-      // 文字是完整文件名，href 的 percent-encode 却漏了一个字；文件是 exec 跑脚本生成的，
-      // 不在 write/edit 入参索引里，同名兜底够不着 —— 靠链接文字才拉得回来。
-      const candidateFromText = (targetPath: string): string | null => (
-        buildCandidateFromLinkText(targetPath, linkText)
+      // 首选路径打不开后的候选（按序去重，见 buildFallbackCandidatesForLocalLink）：
+      // 上文目录 → 按 href 文件名查可信索引 → href 目录 + 链接文字 → 按链接文字查索引。
+      // rescue 为 null = 未挂 Provider，两条「查索引」的路跳过，其余两路照旧 ——
+      // 此时行为与接入兜底通道之前完全一致。
+      const buildCandidates = (fallbackPath: string | null): string[] => buildFallbackCandidatesForLocalLink(
+        filePath,
+        linkText,
+        {
+          fallbackPath,
+          rescueByHref: rescue?.byHref ?? null,
+          rescueByLinkText: rescue?.byLinkText ?? null,
+        },
       );
 
       const handleClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
@@ -696,49 +695,30 @@ const createMarkdownComponents = (
             return;
           }
 
-          // 先试同一条消息里上文给出的目录（`findFallbackPathFromContext`），再试同名
-          // 文件兜底。顺序刻意如此：同轮上下文里的目录是模型当轮给出的，比按名字
-          // 匹配更可能是它真正想指的那份。
+          // 先试同一条消息里上文给出的目录（`findFallbackPathFromContext`），再试其余
+          // 候选。顺序刻意如此：同轮上下文里的目录是模型当轮给出的，比按名字匹配更
+          // 可能是它真正想指的那份。buildFallbackCandidatesForLocalLink 把它排在第一位
+          // 并对全部候选去重，这里直接按序尝试即可。
           const fallbackPath = findFallbackPathFromContext(
             anchor,
             linkText,
             resolveLocalFilePath
           );
-          if (fallbackPath) {
-            const fallbackResult = await window.electron.shell.openPath(fallbackPath);
-            if (!fallbackResult?.success) {
-              const rescued = rescuePath(fallbackPath);
-              if (rescued) {
-                const rescuedResult = await window.electron.shell.openPath(rescued);
-                if (rescuedResult?.success) return;
-              }
-              // 上文的目录不对时，回到 href 自己的目录，按链接文字再拼一次。
-              const textCandidate = candidateFromText(filePath);
-              if (textCandidate && textCandidate !== fallbackPath) {
-                const candidateResult = await window.electron.shell.openPath(textCandidate);
-                if (candidateResult?.success) return;
-              }
-              console.error('Failed to open file (fallback):', fallbackPath, fallbackResult?.error);
-              // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
-              // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。这里传的是
-              // fallback 路径 —— 首选的 filePath 已经失败过一次，最后真正没打开的是它。
-              showShellFailureToast(fallbackResult, 'openFileFailed', fallbackPath);
+          // 报错用哪一次的结果：有上文目录时用打开它的结果（改动前即如此），否则用首选路径的。
+          let failedResult = result;
+          let failedPath = filePath;
+          for (const candidate of buildCandidates(fallbackPath)) {
+            const candidateResult = await window.electron.shell.openPath(candidate);
+            if (candidateResult?.success) return;
+            if (candidate === fallbackPath) {
+              failedResult = candidateResult;
+              failedPath = candidate;
             }
-          } else {
-            const rescued = rescuePath(filePath);
-            if (rescued) {
-              const rescuedResult = await window.electron.shell.openPath(rescued);
-              if (rescuedResult?.success) return;
-            }
-            const textCandidate = candidateFromText(filePath);
-            if (textCandidate) {
-              const candidateResult = await window.electron.shell.openPath(textCandidate);
-              if (candidateResult?.success) return;
-            }
-            console.error('Failed to open file:', filePath, result?.error);
-            // 报原路径：用户点的就是它，候选只是后台多试的一次。
-            showShellFailureToast(result, 'openFileFailed', filePath);
           }
+          console.error('Failed to open file:', failedPath, failedResult?.error);
+          // 带上实际试过的路径（2026-10-29）：客户点正文里的文件链接打不开时，提示原先
+          // 只说「文件不存在」，他无法确认说的是哪条路径、也没法念回来核对。
+          showShellFailureToast(failedResult, 'openFileFailed', failedPath);
         } catch (error) {
           console.error('Failed to open file:', filePath, error);
           showToast(i18nService.t('openFileFailed'));
@@ -772,28 +752,19 @@ const createMarkdownComponents = (
             return;
           }
 
+          // 首选路径之后依次尝试的候选与点击流程共用同一份顺序（见
+          // buildFallbackCandidatesForLocalLink）：上文目录 → 按 href 文件名查索引 →
+          // href 目录 + 链接文字 → 按链接文字查索引。buildFallbackCandidatesForLocalLink
+          // 已去掉与首选路径相同的条目，这里直接按序尝试。
           const fallbackPath = findFallbackPathFromContext(
             linkedAnchor,
             linkText,
             resolveLocalFilePath
           );
-          if (fallbackPath && fallbackPath !== filePath && await tryReveal(fallbackPath)) {
-            return;
-          }
-
-          // 同名文件兜底：链接里的目录被模型编错时（见 artifactPathRescue.ts），
-          // 「在文件夹中显示」也一并救回来 —— 否则点了只弹一句「文件不存在」。
-          const rescueTarget = rescueLocalFilePath
-            ? rescueLocalFilePath(fallbackPath ?? filePath)
-            : null;
-          if (rescueTarget && rescueTarget !== lastAttemptedPath && await tryReveal(rescueTarget)) {
-            return;
-          }
-
-          // 链接文字兜底：回到 href 自己的目录，按链接文字再拼一次（见 candidateFromText）。
-          const textCandidate = candidateFromText(filePath);
-          if (textCandidate && await tryReveal(textCandidate)) {
-            return;
+          for (const candidate of buildCandidates(fallbackPath)) {
+            if (await tryReveal(candidate)) {
+              return;
+            }
           }
 
           showShellFailureToast(lastResult, 'showInFolderFailed', lastAttemptedPath);
@@ -1015,7 +986,7 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
   const [isCollapsed, setIsCollapsed] = useState(canUseLargePreview);
   // 同名文件兜底（见 services/artifactPathRescue.ts）。直接从 context 取，不走 prop：
   // 会渲染本地文件链接的入口有七八个，逐层加参数必漏。
-  const rescueLocalFilePath = useLocalFileRescue();
+  const rescue = useLocalFileRescue();
   const collapseAvailable = canUseLargePreview && !forceExpanded;
   const collapsed = collapseAvailable && isCollapsed;
   const components = useMemo(
@@ -1024,9 +995,9 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
       showRevealInFolderAction,
       onImageClick,
       spacing,
-      rescueLocalFilePath,
+      rescue,
     ),
-    [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing, rescueLocalFilePath]
+    [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing, rescue]
   );
   // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
   const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';

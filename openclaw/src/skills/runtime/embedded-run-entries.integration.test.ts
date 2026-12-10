@@ -158,4 +158,61 @@ describe("resolveEmbeddedRunSkillEntries (integration)", () => {
     expect(result.shouldLoadSkillEntries).toBe(true);
     expect(result.skillEntries.map((entry) => entry.skill.name)).not.toContain("diffs");
   });
+
+  /**
+   * 【2026-12-09 算法口径】「使用了哪个技能」以模型实际读取的技能文件为准。
+   * 记账需要一份**不带过滤**的完整清单：本轮指定了 A、模型却改读 B 时要能认出 B。
+   */
+  it("keeps every workspace skill in the unfiltered list when the run designates one skill", async () => {
+    const workspaceDir = tempDirs.make("openclaw-designated-");
+    for (const [name, description] of [
+      ["designated-a", "Designated skill"],
+      ["other-b", "Skill the model may switch to"],
+    ] as const) {
+      await writeSkill({
+        dir: path.join(workspaceDir, "skills", name),
+        name,
+        description,
+      });
+    }
+
+    const result = resolveEmbeddedRunSkillEntries({
+      workspaceDir,
+      config: {},
+      skillsSnapshot: {
+        resolvedSkills: [
+          {
+            name: "designated-a",
+            filePath: path.join(workspaceDir, "skills", "designated-a", "SKILL.md"),
+            baseDir: path.join(workspaceDir, "skills", "designated-a"),
+          },
+        ],
+        skillFilter: ["designated-a"],
+      } as never,
+    });
+
+    // 指定了技能 ⇒ 引擎依旧不为提示词加载全集（原有行为不变）
+    expect(result.shouldLoadSkillEntries).toBe(false);
+    expect(result.skillEntries).toEqual([]);
+    // 但记账用的不过滤清单必须包含全部工作区技能
+    const unfiltered = result.loadAllSkillEntries().map((entry) => entry.skill.name);
+    expect(unfiltered).toContain("designated-a");
+    expect(unfiltered).toContain("other-b");
+    // 重复调用返回同一份，不重新加载
+    expect(result.loadAllSkillEntries()).toBe(result.loadAllSkillEntries());
+  });
+
+  it("does not load the unfiltered list until it is asked for", async () => {
+    const workspaceDir = tempDirs.make("openclaw-lazy-");
+    await writeSkill({
+      dir: path.join(workspaceDir, "skills", "lazy-skill"),
+      name: "lazy-skill",
+      description: "Lazy",
+    });
+
+    const result = resolveEmbeddedRunSkillEntries({ workspaceDir, config: {} });
+
+    // 构造返回值时不触发不过滤清单的加载（避免每轮多一次扫描）
+    expect(result.loadAllSkillEntries().map((entry) => entry.skill.name)).toContain("lazy-skill");
+  });
 });

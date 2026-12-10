@@ -10,7 +10,7 @@ import {
   isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
-import { CANVAS_DOCUMENT_ID_RE, findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
+import { findBareCanvasRefs, hasCanvasEmbedMarker } from '../../../shared/canvas/constants';
 import { findNearCanvasDocumentId } from '../../../shared/canvas/embedRefMatch';
 import {
   CoworkActivityStage,
@@ -1385,9 +1385,12 @@ export const resolveCanvasEmbedPayload = (
     ));
     if (byTitle) return merge(byTitle);
   }
-  // 本轮找不到对应卡片时，只有「真实 id 形态」的 ref 才放行（引用历史图）。
+  // 本轮找不到对应卡片就不渲染，id 形态再合法也不放行。
   // 2026-11-25（会话 5971c6c1）：`cv_placeholder` 这类编造的 ref 曾因前缀相同被放行 → 404 卡片。
-  if (CANVAS_DOCUMENT_ID_RE.test(ref)) return embed;
+  // 2026-12-08（诊断包 4e27a36c）：原先「真实 id 形态」一律当引用历史图放行。数据平台那一轮模型
+  // 零 show_widget，正文照抄上一轮的 `cv_9d21…`，界面显示「数据平台五层能力分层图」，里面却是
+  // 公司层级图 —— 标题对、内容错。`sources` 覆盖本用户轮所有跳（含几何重驱保留的原图），
+  // 映射不上的只能是以前轮次的图或编造的 id，都不该出现在这一轮的回答里。
   return null;
 };
 
@@ -2539,6 +2542,31 @@ export const collectTurnMediaDisplayModel = (items: ConsolidatedItem[]): string 
     }
   }
   return model;
+};
+
+/**
+ * 这一轮**失败收尾**时实际使用的模型：取自轮内报错条上的 `metadata.model`。
+ *
+ * 【2026-12-03 用户反馈】「底下失败的时候没显示模型名称」。现场（诊断包「docx 简述周五
+ * 北京天气-超时无模型名」）：那一轮只有思考段、没有正文回复，随后超时。模型名只在
+ * 正文段创建时写入消息，思考段不带 —— 所以最后一条助手消息没有模型名，回合头部
+ * 那一行（「已完成 · 1h 0m」旁边）的模型名就是空的。
+ *
+ * 主进程现在会把这一轮的模型记在超时报错条上（见 openclawRuntimeAdapter 的
+ * handleChatAborted）；这里把它取出来作为回退。只认 `type: 'system'` 且带 `error`
+ * 的消息（报错条），不碰普通系统通知；与 collectTurnMediaDisplayModel 互不干扰
+ * （那个只看工具组）。
+ */
+export const collectTurnFailureDisplayModel = (items: ConsolidatedItem[]): string | null => {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.type !== 'system') continue;
+    const { metadata } = item.message;
+    if (!metadata?.error) continue;
+    const value = getMessageModelLabel(metadata);
+    if (value) return value;
+  }
+  return null;
 };
 
 const extractMediaPollStatus = (poll: ToolGroupItem): string | null => {

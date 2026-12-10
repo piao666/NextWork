@@ -23,6 +23,7 @@ import type {
   AuthSessionChangedEvent,
   AuthSessionStatus,
 } from '../../shared/auth/constants';
+import type { BrandMigrationBridge } from '../../shared/branding/migration';
 import type {
   BrowserCredentialAvailabilityResponse,
   BrowserCredentialDeleteRequest,
@@ -182,6 +183,7 @@ import type {
   SiteUpdateTitleInput,
 } from '../../shared/site/constants';
 import type {
+  SkillHistoryScanFinishedPayload,
   SkillHistoryScanResult,
   SkillProposalApplyResult,
   SkillProposalEvaluateResult,
@@ -731,8 +733,11 @@ interface IElectronAPI {
       agentId?: string;
       direction?: 'older' | 'newer';
     }) => Promise<SkillWorkshopIpcResponse<SkillHistoryScanResult>>;
-    /** 引擎 cron 自动扫描完成事件（主→渲染推送）。见 preload 的 onHistoryScanFinished。 */
-    onHistoryScanFinished: (callback: (data: { agentId?: string }) => void) => () => void;
+    /**
+     * 引擎 cron 自动扫描完成事件（主→渲染推送）。见 preload 的 onHistoryScanFinished。
+     * 【2026-12-04】载荷带本次扫描的增量；空转（三个数都是 0）时不必刷新。
+     */
+    onHistoryScanFinished: (callback: (data: SkillHistoryScanFinishedPayload) => void) => () => void;
     getSettings: () => Promise<SkillWorkshopIpcResponse<SkillWorkshopSettings>>;
     setSettings: (
       patch: Partial<SkillWorkshopSettings>,
@@ -2072,17 +2077,6 @@ interface IElectronAPI {
       missingEntries?: string[];
       error?: string;
     }>;
-    /**
-     * 【1130】进化工坊「一键拷贝扫描日志」：返回筛好的纯文本，调用方写剪贴板。
-     * `hits` = 各日志文件命中行数；`missing` = 读不到的文件。只读，不产生任何文件。
-     */
-    exportWorkshopScanText: () => Promise<{
-      success: boolean;
-      text: string;
-      hits: Array<{ archiveName: string; lines: number }>;
-      missing: string[];
-      error?: string;
-    }>;
     fromRenderer: (level: string, tag: string, message: string) => void;
   };
   plugins: {
@@ -3310,6 +3304,7 @@ interface IMMessage {
 declare global {
   interface Window {
     electron: IElectronAPI;
+    konikoniMigration: BrandMigrationBridge;
   }
 }
 

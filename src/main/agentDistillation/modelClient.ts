@@ -4,7 +4,7 @@ import { DistillationErrorCode, DistillationLimits } from '../../shared/agentDis
 import { ApiFormat, ProviderName } from '../../shared/providers';
 import { buildAnthropicMessagesUrl, buildGeminiGenerateContentUrl, extractTextFromAnthropicResponse, extractTextFromGeminiResponse } from '../libs/coworkModelApi';
 import { getOpenClawTokenProxyPort } from '../libs/openclawTokenProxy';
-import { checkCancelled, DistillationError, ModelHttpError } from './errors';
+import { checkCancelled, DistillationError, ModelHttpError, ModelNetworkError, networkTransportCode } from './errors';
 import type { GenerateText } from './generation';
 import { assertModelResponseComplete } from './modelResponse';
 import { retryAfterMilliseconds } from './modelRetry';
@@ -108,6 +108,10 @@ export function createDistillationModelClient(onModel: (model: string) => void):
       checkCancelled(signal);
       if (timeout.aborted) throw new DistillationError(DistillationErrorCode.Timeout, `Model request exceeded ${timeoutMs / 1000}s (${extractionKey ?? stage ?? 'generation'})`);
       if (error instanceof DistillationError) throw error;
+      // 连接在本机就失败了（断网、网络切换）：单独报，调用方才知道该等一会儿重试，
+      // 而不是当成服务端错误去换模型（2026-12-08 诊断包「流程图」）。
+      const transportCode = networkTransportCode(error);
+      if (transportCode) throw new ModelNetworkError(transportCode);
       throw new DistillationError(DistillationErrorCode.ModelFailed);
     }
   };

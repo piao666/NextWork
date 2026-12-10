@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 /**
  * 2026-11-17 技能自进化 S1：applied 判定的纯函数层。
@@ -89,11 +91,88 @@ export function extractToolCalls(messages: readonly unknown[]): AppliedJudgeTool
   return calls;
 }
 
+/** 回复文本在判定 prompt 里的长度上限：判定只需要看「有没有体现技能要求」，不需要全文。 */
+export const APPLIED_JUDGE_MAX_REPLY_CHARS = 6_000;
+
+/**
+ * 【2026-12-09 算法口径】取出模型的回复文本（assistant 消息里的 text 块），按出现顺序拼接。
+ *
+ * 只在「读取技能之后没有任何工具调用」时才会被放进判定 prompt（见
+ * `buildAppliedJudgePrompt`）。有工具调用的轮次维持原口径，不看回复。
+ *
+ * thinking 块不取：那是模型的内部推理，不是给用户的内容。
+ */
+export function extractReplyText(messages: readonly unknown[]): string {
+  const parts: string[] = [];
+  for (const message of messages) {
+    if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isRecord(block) || block.type !== "text") {
+        continue;
+      }
+      const text = typeof block.text === "string" ? block.text.trim() : "";
+      if (text) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.join("\n\n");
+}
+
+/**
+ * 技能文件路径的两种等价形态：`path.resolve` 后的原样，以及解链接后的真实路径。
+ *
+ * 为什么两种都要留：真实路径解析不出来（文件已删、无权限）时 `realpath` 会抛，
+ * 这时只有原样形态可用；解析得出时两条形态指向同一文件，都算命中。
+ *
+ * 统一规整成「平台分隔符 + 小写（仅 Windows）」：模型写路径时分隔符与盘符大小写
+ * 都不稳定（同一个文件日志里出现过 `C:\…`、`C:/…`、`~/…` 三种写法），而文件系统
+ * 对分隔符与大小写（Windows）不敏感 —— 比对必须跟上，否则字面不等就误判成没读过。
+ */
+function skillPathForms(value: string): readonly string[] {
+  const normalize = (candidate: string): string => {
+    const unified = candidate.split(/[\\/]+/).join(path.sep);
+    return process.platform === "win32" ? unified.toLowerCase() : unified;
+  };
+  const resolved = normalize(path.resolve(value));
+  try {
+    const real = normalize(realpathSync(resolved));
+    return real === resolved ? [resolved] : [resolved, real];
+  } catch {
+    return [resolved];
+  }
+}
+
+/**
+ * 把模型写的 read 路径规整成绝对路径 —— 与记账侧 `resolveRelativeToolPath` 同口径。
+ *
+ * `~` / `~/…` 展开：模型常写 `~/AppData/…`，`path.resolve` 不认 `~`，会把它当成
+ * 相对当前目录的普通目录名，永远对不上任何技能文件。
+ */
+function expandHomePrefixedPath(value: string): string {
+  if (value === "~") {
+    return homedir();
+  }
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return path.join(homedir(), value.slice(2));
+  }
+  return value;
+}
+
 /**
  * 找到某个技能在本 run 内**第一个** read 的调用序号（锚点）；没读过返回 `undefined`。
  *
- * 算法 A1：每技能取各自第一个 read。读取路径按 `path.resolve` 比对（与
- * `findSkillUsageMatch` 同口径 —— 模型可能写相对路径或 junction 形态）。
+ * 算法 A1：每技能取各自第一个 read。
+ *
+ * 【2026-12-07】比对口径与记账侧（`findSkillUsageMatch`）对齐。此前这里只做
+ * `path.resolve(read.path) === path.resolve(skillFile)` 的字面比对，而同一个技能
+ * 文件在本产品里有两条等价路径：技能根目录 `<userData>/SKILLs/<name>/SKILL.md`
+ * 与工作区里的链接路径 `<workspace>/skills/<name>/SKILL.md`。记账侧两种都认，
+ * 这里不认 ⇒ 记账成功、判定却被 `noReadAnchor` 跳过，使用记录永久停在未判定，
+ * 技能永远凑不够确认会话数（Win 测试机现场：`hot-drama-query` / `film-review`
+ * 10 次读取全部跳过，工坊「已审阅」数不再增长）。
  */
 export function resolveSkillReadAnchorOrdinal(
   calls: readonly AppliedJudgeToolCall[],
@@ -103,7 +182,7 @@ export function resolveSkillReadAnchorOrdinal(
   if (!target) {
     return undefined;
   }
-  const normalizedTarget = safeResolve(target);
+  const normalizedTargets = skillPathForms(expandHomePrefixedPath(target));
   for (const call of calls) {
     if (call.toolName !== "read" || !isRecord(call.args)) {
       continue;
@@ -112,19 +191,13 @@ export function resolveSkillReadAnchorOrdinal(
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       continue;
     }
-    if (safeResolve(rawPath.trim()) === normalizedTarget) {
+    const readForms = skillPathForms(expandHomePrefixedPath(rawPath.trim()));
+    // 两边各取「原样 + 真实路径」做交集：任一形态相等即同一个文件。
+    if (readForms.some((form) => normalizedTargets.includes(form))) {
       return call.ordinal;
     }
   }
   return undefined;
-}
-
-function safeResolve(value: string): string {
-  try {
-    return path.resolve(value);
-  } catch {
-    return value;
-  }
 }
 
 /** 把原始工具调用渲染成判定 prompt 用的步骤列表（产出类工具按字段截断）。 */
@@ -216,6 +289,22 @@ function renderSteps(steps: readonly AppliedJudgeToolStep[]): string {
 }
 
 /**
+ * 【2026-12-09 算法口径】读取技能之后没有任何工具调用时，改用模型的回复文本作为判定依据。
+ *
+ * 背景：有的技能（写诗、写文案、总结、翻译等）读完 SKILL.md 后是直接在回复里作答的，
+ * 全程不调用工具。原判定只看「read 之后的工具调用」，对这类技能恒为
+ * `[no tool calls after the skill read]`，只能判 read-only —— 测试机上诗词技能
+ * 当天 8 次使用全部被判为未应用，确认会话数始终是 0，进不了审阅池。
+ *
+ * 只在「该技能读取后没有工具调用」时才加回复文本。有工具调用的技能维持原口径，
+ * 不让它因为回复内容而被误判成 applied。
+ */
+const REPLY_ONLY_VERDICT_RULE =
+  "- 若某技能的工具调用序列是 [no tool calls after the skill read]，则以「模型回复」代替工具调用来判断：" +
+  "回复内容体现了该技能要求的格式、结构、术语或表达方式（如三版对比、格律说明、指定字段）即 applied；" +
+  "回复与该技能要求无关，或技能只是被读到而未按其要求作答，则 read-only。";
+
+/**
  * 构造单次判定 prompt（算法 A2：一次请求判全部技能）。
  *
  * 输出契约（模型必须逐行回答）：
@@ -224,9 +313,13 @@ function renderSteps(steps: readonly AppliedJudgeToolStep[]): string {
  * <skillKey>: read-only
  * ```
  * 解析在 `parseAppliedVerdicts`，两处必须同步改。
+ *
+ * `replyText`（可选）：模型的回复文本。只在有技能「读取后没有工具调用」时才会被放进
+ * prompt（见 `REPLY_ONLY_VERDICT_RULE`）；没有这种技能时传了也不会用。
  */
 export function buildAppliedJudgePrompt(params: {
   skills: readonly (AppliedJudgeSkill & { toolSteps: readonly AppliedJudgeToolStep[] })[];
+  replyText?: string;
 }): string {
   const sections: string[] = ["本 run 中 read 了以下技能。请判断每个技能是否被**真正应用**。", ""];
   for (const [index, skill] of params.skills.entries()) {
@@ -243,6 +336,17 @@ export function buildAppliedJudgePrompt(params: {
       "",
     );
   }
+  // 回复文本只对「读取后没有工具调用」的技能有意义；没有这种技能时不放进 prompt，
+  // 避免有工具调用的技能被回复内容带偏。
+  const hasReplyOnlySkill = params.skills.some((skill) => skill.toolSteps.length === 0);
+  const replyText = params.replyText?.trim() ?? "";
+  if (hasReplyOnlySkill && replyText) {
+    sections.push(
+      "===== 模型回复（本轮 assistant 输出的正文，不含思考过程）=====",
+      truncateUtf16Safe(replyText, APPLIED_JUDGE_MAX_REPLY_CHARS),
+      "",
+    );
+  }
   sections.push(
     "===== 判定要求 =====",
     "",
@@ -251,6 +355,7 @@ export function buildAppliedJudgePrompt(params: {
     "  -- concrete 型技能：命令名、文件路径出现在工具调用中；",
     "  -- prose/guidance 型技能：工具调用的输出内容体现了技能要求的格式、术语、表达方式（如「中文表头」「两位小数」「三段总结」「原值-新值-来源」等）。",
     "- read-only：后续工具调用走了完全不同的路径，与所有已读技能均无实质匹配。",
+    ...(hasReplyOnlySkill && replyText ? [REPLY_ONLY_VERDICT_RULE] : []),
     "",
     "只输出判定结论，每行一个技能，格式严格如下（技能 key 原样照抄）：",
     ...params.skills.map((skill) => `${skill.skillKey}: { applied | read-only }`),

@@ -3,9 +3,16 @@ import path from 'node:path';
 
 import { app } from 'electron';
 
+import { ProductProfileNames } from '../shared/branding/product';
+import { APP_PROFILE } from './appConstants';
+
 const AUTO_LAUNCH_ARGS = ['--auto-launched'];
-const APP_LAUNCH_ITEM_NAMES = new Set(['nextwork', 'nextclaw', 'lobsterai']);
-const LEGACY_MAC_LOGIN_ITEM_NAMES = ['LobsterAI', 'NextClaw'] as const;
+const LEGACY_LOGIN_ITEM_NAMES = APP_PROFILE === 'test' ? ['NextWork Test']
+  : APP_PROFILE === 'prod' ? ['NextWork', 'NextClaw', 'LobsterAI'] : [];
+const APP_LAUNCH_ITEM_NAMES = new Set([
+  ProductProfileNames[APP_PROFILE].display.toLowerCase(),
+  ...LEGACY_LOGIN_ITEM_NAMES.map(name => name.toLowerCase()),
+]);
 
 const normalizeArgs = (args: string[] | undefined): string[] => (
   Array.isArray(args)
@@ -26,12 +33,12 @@ const isCurrentExecutablePath = (candidatePath: string | undefined): boolean => 
 
 const isCurrentExecutableBasename = (candidatePath: string | undefined): boolean => {
   if (!candidatePath) return false;
-  return path.basename(candidatePath).toLowerCase() === path.basename(process.execPath).toLowerCase();
+  return path.win32.basename(candidatePath).toLowerCase() === path.win32.basename(process.execPath).toLowerCase();
 };
 
 const isKnownAppExecutableBasename = (candidatePath: string | undefined): boolean => {
   if (!candidatePath) return false;
-  return APP_LAUNCH_ITEM_NAMES.has(path.basename(candidatePath, path.extname(candidatePath)).toLowerCase());
+  return APP_LAUNCH_ITEM_NAMES.has(path.win32.basename(candidatePath, path.win32.extname(candidatePath)).toLowerCase());
 };
 
 export type AutoLaunchStatus = {
@@ -156,7 +163,8 @@ const disableWindowsLoginItems = () => {
 };
 
 const disableLegacyMacLoginItems = () => {
-  const deleteStatements = LEGACY_MAC_LOGIN_ITEM_NAMES
+  if (LEGACY_LOGIN_ITEM_NAMES.length === 0) return;
+  const deleteStatements = LEGACY_LOGIN_ITEM_NAMES
     .map(name => `if exists login item "${name}" then delete login item "${name}"`)
     .join('\n');
 
@@ -200,6 +208,28 @@ export function setAutoLaunchEnabled(enabled: boolean): void {
   } catch (error) {
     console.error('Failed to set auto-launch settings:', error);
     throw error;
+  }
+}
+
+export function migrateAutoLaunchBranding(): void {
+  if (!app.isPackaged) return;
+  if (process.platform === 'win32') {
+    const settings = getLoginItemSettings();
+    const launchItems = settings.launchItems ?? [];
+    const legacyNames = new Set(LEGACY_LOGIN_ITEM_NAMES.map(name => name.toLowerCase()));
+    const legacyItems = launchItems.filter(item => legacyNames.has(item.name.trim().toLowerCase())
+      || legacyNames.has(path.win32.basename(item.path, path.win32.extname(item.path)).toLowerCase()));
+    if (legacyItems.length === 0) return;
+    const currentItems = launchItems.filter(item => isCurrentExecutablePath(item.path) && !legacyItems.includes(item));
+    if (currentItems.length === 0 && legacyItems.some(item => item.enabled)) {
+      app.setLoginItemSettings({ openAtLogin: true, args: AUTO_LAUNCH_ARGS });
+    }
+    for (const item of legacyItems) {
+      app.setLoginItemSettings({ openAtLogin: false, path: item.path, args: item.args, name: item.name });
+    }
+  } else if (process.platform === 'darwin' && getAutoLaunchStatus().enabled) {
+    setAutoLaunchEnabled(true);
+    disableLegacyMacLoginItems();
   }
 }
 

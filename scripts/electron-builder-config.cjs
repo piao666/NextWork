@@ -78,7 +78,7 @@ function isTruthyBuildEnv(name) {
 // exact payload the WebSetup stub will fetch.
 function expectedPackageFileName() {
   const version = require('../package.json').version;
-  return `nextwork-${version}-x64.nsis.7z`;
+  return `konikoni-${version}-x64.nsis.7z`;
 }
 
 function normalizeBooleanEnv(value) {
@@ -145,8 +145,8 @@ const profile = normalizeProfile(process.env.NEXTWORK_APP_PROFILE);
 const isTestProfile = profile === 'test';
 const explicitMacNotarize = normalizeBooleanEnv(process.env.NEXTWORK_MAC_NOTARIZE);
 const shouldNotarizeMac = explicitMacNotarize ?? !isTestProfile;
-const productName = isTestProfile ? 'NextWork Test' : config.productName;
-const executableName = isTestProfile ? 'NextWork Test' : config.executableName;
+const productName = isTestProfile ? 'KoniKoni Test' : config.productName;
+const executableName = isTestProfile ? 'KoniKoni Test' : config.executableName;
 const artifactProductName = formatArtifactProductName(productName);
 const artifactBuildTimestamp = formatBuildTimestamp();
 

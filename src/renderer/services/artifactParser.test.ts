@@ -932,6 +932,22 @@ describe('parseMediaTokensFromText', () => {
     expect(artifacts).toHaveLength(0);
   });
 
+  test('1207 现场：MEDIA 行指向 mp3 时识别为音频产物（之前 .mp3 不在类型表里，整条被丢弃）', () => {
+    // 模型最终回复的原样（会话 2a237ed5）：MEDIA 行的路径是对的，正文链接的 href 才是写坏的。
+    const content = [
+      '我已经调用 edge-tts 技能，把上一轮的跑步歌单读成了语音。',
+      '',
+      'MEDIA:E:\\TWT\\zhuomianxiazai\\待删\\跑步歌单.mp3',
+    ].join('\n');
+    const artifacts = parseMediaTokensFromText(content, 'msg1', 'sess1');
+    expect(artifacts).toHaveLength(1);
+    const [artifact] = artifacts;
+    if (!artifact) throw new Error('expected an audio artifact');
+    expect(artifact.type).toBe('audio');
+    expect(artifact.fileName).toBe('跑步歌单.mp3');
+    expect(artifact.filePath?.replace(/\\/g, '/')).toBe('E:/TWT/zhuomianxiazai/待删/跑步歌单.mp3');
+  });
+
   test('trims trailing whitespace from path', () => {
     const content = 'MEDIA: /tmp/output.png   ';
     const artifacts = parseMediaTokensFromText(content, 'msg1', 'sess1');

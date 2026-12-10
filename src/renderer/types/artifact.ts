@@ -5,6 +5,7 @@ export const ArtifactTypeValue = {
   Svg: 'svg',
   Image: 'image',
   Video: 'video',
+  Audio: 'audio',
   Mermaid: 'mermaid',
   Code: 'code',
   Markdown: 'markdown',

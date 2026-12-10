@@ -2,6 +2,7 @@ import { AgentId, DefaultAgentProfile, LegacyAgentName, LegacyDefaultAgentProfil
 import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 
 import { i18nService } from '../services/i18n';
+import { replaceProductBrandDisplayText } from './brandSanitizer';
 
 interface AgentDisplaySource {
   id: string;
@@ -15,11 +16,11 @@ export const isDefaultAgentId = (agentId?: string | null): boolean => {
 
 export const isDefaultAgentProfileName = (agent: Pick<AgentDisplaySource, 'id' | 'name'>): boolean => {
   if (!isDefaultAgentId(agent.id)) return false;
-  const normalizedName = agent.name?.trim() ?? '';
+  const normalizedName = replaceProductBrandDisplayText(agent.name?.trim()).toLowerCase();
   return !normalizedName
-    || normalizedName.toLowerCase() === LegacyAgentName.Main
-    || normalizedName === DefaultAgentProfile.Name
-    || normalizedName === LegacyDefaultAgentProfile.Name;
+    || normalizedName === LegacyAgentName.Main
+    || normalizedName === DefaultAgentProfile.Name.toLowerCase()
+    || normalizedName === LegacyDefaultAgentProfile.Name.toLowerCase();
 };
 
 export const getAgentDisplayName = (agent: Pick<AgentDisplaySource, 'id' | 'name'>): string => {

@@ -1,5 +1,7 @@
 import { dedupeBars } from './widgetBarDedupe';
-import { parseDisplayNumber } from './widgetBarScaleFix';
+import { AXIS_TICK_TEXT_RE, parseDisplayNumber } from './widgetBarScaleFix';
+import { type AxisBarBox, isBarTopLabel, resolvePlot } from './widgetPlotBounds';
+import { findSignedBarLayoutIssues, SignedBarIssueKind, type SignedBarLayoutIssue } from './widgetSignedBarLayout';
 
 /**
  * 数据点 / 柱顶与所属 y 轴刻度的比例尺校验（2026-11-25 新增）。
@@ -37,7 +39,7 @@ import { parseDisplayNumber } from './widgetBarScaleFix';
  */
 
 export type AxisScaleIssue = {
-  kind: 'data-point-off-axis' | 'data-out-of-axis-range' | 'axis-tick-misplaced' | 'axis-ticks-uneven' | 'data-outside-plot';
+  kind: 'data-point-off-axis' | 'data-out-of-axis-range' | 'axis-tick-misplaced' | 'axis-ticks-uneven' | 'data-outside-plot' | SignedBarLayoutIssue['kind'];
   description: string;
   severe: boolean;
 };
@@ -45,6 +47,7 @@ export type AxisScaleIssue = {
 /** 本模块产出的全部问题类型（修复采用判据按「数据 / 坐标轴类问题」整体计数）。 */
 export const AXIS_SCALE_ISSUE_KINDS: ReadonlySet<string> = new Set<AxisScaleIssue['kind']>([
   'data-point-off-axis', 'data-out-of-axis-range', 'axis-tick-misplaced', 'axis-ticks-uneven', 'data-outside-plot',
+  ...Object.values(SignedBarIssueKind),
 ]);
 
 /** 刻度拟合残差容差（px）。 */
@@ -72,7 +75,7 @@ type DataEl = {
   series: string;
   raw: string;
   value: number;
-  /** 点：cy；柱：柱顶 y。 */
+  /** 点：cy；柱：矩形上沿 y，负值的数值端点为 y + h。 */
   y: number;
   x0: number;
   x1: number;
@@ -90,7 +93,6 @@ type Misplaced = { tick: TickText; expectedY: number };
 type AxisFit = { column: TickText[]; fit: Fit | null; misplaced: Misplaced | null; uneven: boolean };
 type Plot = { x0: number; y0: number; x1: number; y1: number };
 
-const TICK_TEXT_RE = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
 
 const attr = (tag: string, name: string): string | null =>
   new RegExp(`(?:^|\\s)${name}\\s*=\\s*"([^"]*)"`, 'i').exec(tag)?.[1] ?? null;
@@ -104,6 +106,8 @@ const numAttr = (tag: string, name: string): number | null => {
 
 const styleValue = (tag: string, name: string): string | null =>
   new RegExp(`(?:^|[;\\s])${name}\\s*:\\s*([^;]+)`, 'i').exec(attr(tag, 'style') ?? '')?.[1]?.trim() ?? null;
+
+const dataY = (element: DataEl): number => element.value < 0 ? element.y + element.h : element.y;
 
 const round = (value: number): number => Math.round(value * 10) / 10;
 
@@ -146,7 +150,7 @@ const parseDataElements = (svg: string): DataEl[] => {
       const y = numAttr(tag, 'y');
       const w = numAttr(tag, 'width');
       const h = numAttr(tag, 'height');
-      if (x == null || y == null || w == null || h == null || value < 0) continue;
+      if (x == null || y == null || w == null || h == null || h < 0) continue;
       elements.push({ ...common, kind: 'bar', y, x0: x, x1: x + w, h });
     }
   }
@@ -183,7 +187,7 @@ const parseTickTexts = (svg: string): TickText[] => {
     const tag = match[1] ?? '';
     if (attr(tag, 'transform') != null) continue;
     const content = (match[2] ?? '').replace(/<[^>]*>/g, '').trim();
-    if (!TICK_TEXT_RE.test(content)) continue;
+    if (!AXIS_TICK_TEXT_RE.test(content)) continue;
     const x = numAttr(tag, 'x');
     const y = numAttr(tag, 'y');
     if (x == null || y == null) continue;
@@ -192,7 +196,7 @@ const parseTickTexts = (svg: string): TickText[] => {
       anchor: (attr(tag, 'text-anchor') ?? styleValue(tag, 'text-anchor') ?? 'start').toLowerCase(),
       y: tickAnchorY(tag, y),
       rawY: y,
-      v: Number.parseFloat(content.replace(/[,%]/g, '')),
+      v: parseDisplayNumber(content)!,
       text: content,
     });
   }
@@ -256,10 +260,19 @@ const fitColumn = (column: TickText[]): AxisFit => {
 };
 
 /** 该侧的 y 轴刻度：同一列（x + 对齐方式相同）的纯数字文字，取成员最多、并列时离绘图区最近的一列。 */
-const findAxisFit = (ticks: TickText[], side: Side, plotLeft: number, plotRight: number): AxisFit | null => {
+const findAxisFit = (
+  ticks: TickText[],
+  side: Side,
+  plotLeft: number,
+  plotRight: number,
+  bars: readonly AxisBarBox[],
+): AxisFit | null => {
   const columns = new Map<string, TickText[]>();
   for (const tick of ticks) {
     if (side === 'left' ? tick.x >= plotLeft : tick.x <= plotRight) continue;
+    // 柱顶数值标签可能恰好写在刻度列上（2026-12-02 诊断包 d922c759：首根柱的「6」在 x=52），
+    // 与真刻度同列同值会让整列被判成「不是刻度」丢掉。
+    if (isBarTopLabel(tick, bars)) continue;
     const key = `${Math.round(tick.x)}|${tick.anchor}`;
     columns.set(key, [...(columns.get(key) ?? []), tick]);
   }
@@ -278,11 +291,6 @@ const parsePlot = (svg: string): Plot | null => {
   return { x0: plot[0], y0: plot[1], x1: plot[2], y1: plot[3] };
 };
 
-const plotBounds = (plot: Plot | null, elements: DataEl[]): { left: number; right: number } => {
-  if (plot) return { left: plot.x0, right: plot.x1 };
-  return { left: Math.min(...elements.map(e => e.x0)), right: Math.max(...elements.map(e => e.x1)) };
-};
-
 const describeAxis = (side: Side, fit: Fit): string => {
   const sorted = [...fit.ticks].sort((p, q) => p.v - q.v);
   const ends = [sorted[0], sorted[sorted.length - 1]];
@@ -295,8 +303,21 @@ const AXIS_GUIDE = '每个系列只按自己所属一侧的刻度算位置：y =
 
 type Analysis = {
   elements: DataEl[];
+  /** 根上显式写的 `data-plot`（只用于「跑出绘图区」判定）。 */
   plot: Plot | null;
   axes: Record<Side, AxisFit | null>;
+};
+
+/**
+ * 找刻度列用的左右边界：根上的 `data-plot` 优先，缺了从轴线 / 网格线推（见 widgetPlotBounds）。
+ * 不能退回「数据元素的最左 / 最右 x」——2026-12-02 诊断包 d922c759 的首根柱排到了 y 轴左边
+ * （x=38，轴在 60），刻度列 x=52 因此被判成「绘图区内的文字」整列丢弃，左轴拟合不出来，
+ * 整张图的柱高错误被静默放过。确实认不出轴线时才退回元素范围（保持旧行为）。
+ */
+const resolvePlotBounds = (svg: string, elements: DataEl[]): { left: number; right: number } => {
+  const derived = resolvePlot(svg);
+  if (derived) return { left: derived.x0, right: derived.x1 };
+  return { left: Math.min(...elements.map(e => e.x0)), right: Math.max(...elements.map(e => e.x1)) };
 };
 
 /** 公共前置：不是柱状 / 折线数据图、分组带变换、没有带 data-x / data-y 的元素都返回 null。 */
@@ -313,12 +334,18 @@ const analyze = (rawSvg: string): Analysis | null => {
   const elements = stacked ? deduped.filter(e => e.kind === 'point') : deduped;
   if (elements.length === 0) return null;
   const plot = parsePlot(svg);
-  const { left, right } = plotBounds(plot, all);
+  const { left, right } = resolvePlotBounds(svg, all);
   const ticks = parseTickTexts(svg);
+  const barBoxes = all
+    .filter(element => element.kind === 'bar')
+    .map(element => ({ x: element.x0, y: element.y, w: element.x1 - element.x0, h: element.h }));
   return {
     elements,
     plot,
-    axes: { left: findAxisFit(ticks, 'left', left, right), right: findAxisFit(ticks, 'right', left, right) },
+    axes: {
+      left: findAxisFit(ticks, 'left', left, right, barBoxes),
+      right: findAxisFit(ticks, 'right', left, right, barBoxes),
+    },
   };
 };
 
@@ -343,7 +370,7 @@ const findOutsidePlot = (elements: DataEl[], plot: Plot | null, fits: Array<Fit 
   const tickYs = fits.flatMap(fit => fit?.ticks.map(t => t.y) ?? []);
   const top = Math.min(plot.y0, ...tickYs) - OUTSIDE_PLOT_TOLERANCE_PX;
   const bottom = Math.max(plot.y1, ...tickYs) + OUTSIDE_PLOT_TOLERANCE_PX;
-  const outside = elements.filter(e => e.y < top || e.y > bottom);
+  const outside = elements.filter(e => dataY(e) < top || dataY(e) > bottom);
   if (outside.length === 0) return null;
   const shown = outside.slice(0, 3)
     .map(e => `${e.kind === 'point' ? '折线点' : '柱'}「${e.label}」data-y="${e.raw}" 画在 ${e.kind === 'point' ? 'cy' : '柱顶 y'}=${round(e.y)}`)
@@ -388,7 +415,7 @@ const findTickIssue = (side: Side, axis: AxisFit, plot: Plot | null): AxisScaleI
 /** 校验数据点 / 柱顶是否落在所属 y 轴刻度对应的位置；不是柱状 / 折线图返回空数组。 */
 export const findAxisScaleIssues = (rawSvg: string): AxisScaleIssue[] => {
   const analysis = analyze(rawSvg);
-  if (!analysis) return [];
+  if (!analysis) return findSignedBarLayoutIssues(rawSvg);
   const { elements, plot, axes } = analysis;
   const fits: Record<Side, Fit | null> = { left: axes.left?.fit ?? null, right: axes.right?.fit ?? null };
   const inRange = (fit: Fit, value: number): boolean => {
@@ -398,7 +425,7 @@ export const findAxisScaleIssues = (rawSvg: string): AxisScaleIssue[] => {
   const matches = (fit: Fit | null, element: DataEl): boolean => {
     if (!fit || !inRange(fit, element.value)) return false;
     const tolerance = Math.max(OFF_MIN_PX, OFF_RATIO * -fit.b * (fit.hi - fit.lo));
-    return Math.abs(element.y - (fit.a + fit.b * element.value)) <= tolerance;
+    return Math.abs(dataY(element) - (fit.a + fit.b * element.value)) <= tolerance;
   };
   /** 整图级问题（刻度写错、超出范围、跑出绘图区）排在逐点问题前：反馈条数有上限。 */
   const headline: AxisScaleIssue[] = [];
@@ -425,7 +452,7 @@ export const findAxisScaleIssues = (rawSvg: string): AxisScaleIssue[] => {
       const series = onSide.filter(e => seriesOf(e) === key);
       const values = series.map(e => e.value);
       const farOut = values.some(v => v > fit.hi + span || v < fit.lo - span);
-      if (farOut || Math.max(...values) < fit.lo + UNIT_MISMATCH_RATIO * span) {
+      if (farOut || (!values.some(v => v < 0) && Math.max(...values) < fit.lo + UNIT_MISMATCH_RATIO * span)) {
         skipped.add(key);
         continue;
       }
@@ -449,16 +476,16 @@ export const findAxisScaleIssues = (rawSvg: string): AxisScaleIssue[] => {
       // 没显式标轴（左轴是缺省）却与另一侧刻度吻合：多半是漏写 data-axis，图本身没画错。
       if (!element.explicitAxis && matches(other, element)) continue;
       const expected = fit.a + fit.b * element.value;
-      const readout = round((element.y - fit.a) / fit.b);
+      const readout = round((dataY(element) - fit.a) / fit.b);
       const what = element.kind === 'point' ? '折线点' : '柱';
-      const where = element.kind === 'point' ? `cy=${round(element.y)}` : `柱顶 y=${round(element.y)}`;
+      const where = element.kind === 'point' ? `cy=${round(element.y)}` : `${element.value < 0 ? '柱底' : '柱顶'} y=${round(dataY(element))}`;
       // 这一侧要重选刻度：旧比例尺下的坐标会和「重选刻度」打架（2026-11-26 诊断包 72900738：
       // 修复模型照抄旧坐标、只补一个刻度，末点跑出绘图区），只说读数不符，不给坐标。
       const fix = rescale
         ? '重选刻度后按新比例尺重算，不要沿用当前刻度下的坐标'
         : element.kind === 'point'
           ? `cy 应为 ${round(expected)}`
-          : `柱顶 y 应为 ${round(expected)}（height 按基线相应重算）`;
+          : `${element.value < 0 ? '柱底' : '柱顶'} y 应为 ${round(expected)}（height 按零基线相应重算）`;
       pointIssues.push({
         kind: 'data-point-off-axis',
         severe: true,
@@ -470,5 +497,5 @@ export const findAxisScaleIssues = (rawSvg: string): AxisScaleIssue[] => {
   }
   const outside = findOutsidePlot(elements, plot, [fits.left, fits.right]);
   if (outside) headline.push(outside);
-  return [...headline, ...pointIssues].slice(0, MAX_ISSUES);
+  return [...headline, ...findSignedBarLayoutIssues(rawSvg), ...pointIssues].slice(0, MAX_ISSUES);
 };

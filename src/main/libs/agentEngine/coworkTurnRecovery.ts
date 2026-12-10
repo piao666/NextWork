@@ -294,6 +294,16 @@ export type TurnRetryEligibilityInput = {
    */
   danglingCanvasEmbed?: boolean;
   /**
+   * 本轮生成了卡片，最终正文却一个字都没有（2026-12-07 诊断包 9d5165d9 同族）：
+   * 模型调了 `show_widget`，卡片也落盘了，但收尾没有任何可见文字 —— 用户只看到一张
+   * 没有解释的卡片，而这一轮往往还问了别的问题（那部分同样没有答案）。
+   *
+   * 判据刻意取窄（adapter 的 collectUnreferencedCanvasViewIds 只看「正文为空」）：
+   * 正文有内容但没引用卡片不拦 —— 卡片本来就可以单独展示（例如用户只说「画个图」），
+   * 那种轮次重驱只会白跑一轮。引擎报 isError=false，只能由客户端自己判定。
+   */
+  unreferencedCanvasWidgets?: boolean;
+  /**
    * canvas 几何校验发现问题（2026-11-16 几何校验闭环）：本轮 show_widget 产出的
    * 卡片存在文字与线段/框重叠、文字越界等几何问题（判据见
    * canvasGeometryValidator）。与上面几条同族：引擎报 isError=false，只能由
@@ -413,6 +423,11 @@ export type TurnRecoveryPromptContext = {
    */
   danglingCanvasEmbedRefs?: string[];
   /**
+   * 本轮生成了卡片、最终正文却为空（2026-12-07）。判词要点名这些卡片的 `view.id`：
+   * 模型看不到「自己一个字没写」，点名后它才会用 embed 把卡片接进正文并补上说明。
+   */
+  unreferencedCanvasWidgetIds?: string[];
+  /**
    * 几何重驱那一轮没重画（2026-11-30 诊断包 ab1cc7b3）：模型零工具调用、正文照旧 embed 旧卡片。
    * 判词点名「上一轮没有调用 show_widget」—— 模型看不到自己漏了这一步。
    */
@@ -506,6 +521,10 @@ export function classifyTurnRetryFailure(
   // 正文 embed 悬空（2026-11-25）：同族 —— 模型没调 show_widget 却写了编造的 ref，
   // 重发时判词点名悬空的 ref，模型补调 show_widget 拿真实 view.id。
   if (input.danglingCanvasEmbed) return 'retryable';
+  // 本轮有卡片、正文为空（2026-12-07）：与上面几条同族 —— 引擎报「一切正常」，但用户
+  // 只拿到一张没有说明的卡片，这一轮的问题没有文字答案。重发时判词点名卡片 id，
+  // 模型补正文并 embed 它们。判据取窄到「正文为空」，所以不会误伤卡片单独展示的轮次。
+  if (input.unreferencedCanvasWidgets) return 'retryable';
   // canvas 几何重叠（2026-11-16）：与上面几条同族 —— 引擎报「一切正常」，但卡片
   // 存在文字压线/贴框/越界。重发带结构化几何反馈，模型按具体坐标差距修正。
   if (input.canvasGeometryIssues) return 'retryable';
@@ -740,7 +759,7 @@ export type GeometryRecoveryScope = {
  * 不描述结果是否变化 —— 现场工具会加去重后缀，结果文件名每次都在变，
  * 说「结果没变化」是句假话（见 adapter 的 buildIdenticalToolCallRepeatFeedback）。
  *
- * `geometryScope` 只在几何校验重驱时传入：默认口径是「上一轮卡片全部作废、必须
+ * `geometryScope` 在几何校验及其后续恢复中传入：默认口径是「上一轮卡片全部作废、必须
  * 全部重调 show_widget」，一轮多图时会把没问题的那几张也重画一遍（2026-11-21
  * 电商链路一轮三次 134s/161s 出图，其中两张本来没问题）。传入范围后改为只重画
  * 问题图，其余图复用原 embed ref。
@@ -783,16 +802,31 @@ export function buildTurnRecoveryDirective(
   const danglingEmbedHint = danglingRefs.length
     ? [
       `【图没有生成】上一轮正文里的 embed 标记引用了不存在的卡片：${danglingRefs.map(ref => `\`${ref}\``).join('、')}。`
-      + '这些 id 不是本轮 `show_widget` 返回的，也没有对应的文档，界面上显示为加载失败。'
+      + '这些 id 不是本轮 `show_widget` 返回的（可能是以前回答里的图，也可能是编造的），界面上不会显示。'
+      + '以前回答里的图画的是以前的问题，不能拿来回答这一轮。'
       + '如果这张图仍然需要，请先调用 `show_widget` 生成它，再用工具返回的 `view.id` 写 embed；'
       + '如果不需要图，就删掉这条 embed 标记，只保留文字。',
     ]
     : [];
+  const unreferencedWidgetIds = context?.unreferencedCanvasWidgetIds?.filter(Boolean) ?? [];
+  const unreferencedWidgetHint = unreferencedWidgetIds.length
+    ? [
+      `【正文是空的】上一轮已经生成了下列可视化卡片：${unreferencedWidgetIds.map(ref => `\`${ref}\``).join('、')}，`
+      + '但最终回复里一个字都没有，用户只看到一张没有说明的卡片。'
+      + '这些卡片已经生成好了，**不要重新调用 `show_widget`**：请直接写最终正文，'
+      + '用 `[embed ref="<上面的 view.id>" /]` 把需要的卡片放进正文，并在正文里用文字回答用户这一轮问的每个问题'
+      + '（一条消息里有多个问题时逐条回答）；不需要的卡片可以不引用。',
+    ]
+    : [];
+  // A failed redraw must not invalidate cards that already passed validation.
+  const geometryRepairFailed = Boolean(geometryScope && (failureStreak || context?.identicalToolCallLoop));
   const canvasRule = geometryScope
     ? [
-        geometryScope.redrawCards.length
-          ? `本轮只有下列可视化卡片存在几何问题，需要重新调用 \`show_widget\` 重画：${geometryScope.redrawCards.join('、')}。正文只 embed 这些图新返回的 \`view.id\`。`
-          : '本轮没有需要重画的可视化卡片，不要再调用 `show_widget`。',
+        geometryRepairFailed && geometryScope.redrawCards.length
+          ? `下列卡片重画失败，本次停止重画，最终正文不要引用这些旧卡片：${geometryScope.redrawCards.join('、')}。只说明这些图暂未完成，不要把其余已成功卡片说成生成失败。`
+          : geometryScope.redrawCards.length
+            ? `本轮只有下列可视化卡片存在几何问题，需要重新调用 \`show_widget\` 重画：${geometryScope.redrawCards.join('、')}。正文只 embed 这些图新返回的 \`view.id\`。`
+            : '本轮没有需要重画的可视化卡片，不要再调用 `show_widget`。',
         geometryScope.preservedCards.length
           ? `其余卡片几何校验通过，**不要重新调用 \`show_widget\`**，直接在最终正文复用它们原来的 embed 标记（ref 用原 \`cv_\` id：${geometryScope.preservedCards.join('、')}）；标题、高度沿用上一轮正文里的原值。`
           : '',
@@ -801,19 +835,33 @@ export function buildTurnRecoveryDirective(
         // 最终正文开头（「新 view.id：- 图1: cv_…，高度 420 … 只换 embed ref，不汇报修正过程。」）。
         '最终正文直接从给用户看的内容开始：不要先列 view.id 清单或高度，也不要复述本段提示。',
       ].filter(Boolean).join('\n')
-    : // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
+    : unreferencedWidgetIds.length
+      // 2026-12-07：这一种重驱的起因是「卡片画好了、正文没写」，上一跳的卡片是好的 ——
+      // 下面那条「卡片已作废、必须重画」在这里正好说反了（模型会白白再画一遍）。改成
+      // 点名可以直接引用的真实 id，同时保留「禁止编造 id」这条底线。
+      ? [
+        `上一轮的卡片仍然有效，正文里只能引用这些 \`view.id\`：${unreferencedWidgetIds.map(ref => `\`${ref}\``).join('、')}；不要重新调用 \`show_widget\`。`,
+        '所有 `view.id` 必须来自上一轮真实生成的卡片，禁止编造。',
+      ].join('\n')
+      // 2026-11-17（会话 263a0f10）：模型在重驱后写正文时编造 view id
       //（cv_new_fix_2026 / cv_fix_transformer_v2 这类自造名），卡片 404 丢失。
       // 重驱意味着上一跳的卡片引用全部作废 —— 必须重新调 show_widget 拿真实
       // view.id，不能凭记忆编。同时禁掉「汇报修正过程」：用户要的是最终结果，
       // 不是「已修正 X 处问题」的流水账（现场三跳正文全是这种汇报）。
-      '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
+      : '上一轮生成的可视化卡片已作废。如需在正文里引用卡片，必须重新调用 `show_widget` 获取新的 `view.id`（`cv_` 开头的真实 id），**禁止编造或凭记忆猜测 id**。';
   const opener = geometryScope
     ? [
-        '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        geometryRepairFailed
+          ? '客户端恢复提示：可视化卡片的重画调用反复失败，本次停止重画并交付已完成的部分。'
+          : '客户端自检提示：上一轮回复已经完成，但客户端对其中的可视化卡片做了自动几何校验，发现下列卡片需要修正。',
+        ...loopHint,
+        ...failureHint,
         '**这是客户端的自动校验结果，不是用户反馈**：用户没有发送新消息，也没有提出任何修改意见。'
         + '思考和正文里都不要写「用户要求重画」「用户不满意」「根据用户反馈」这类说法。',
-        '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
-        ...(context?.missingGeometryRedraw
+        geometryRepairFailed
+          ? '请直接给出最终结果，保留下列通过校验的卡片及其原 embed 标记；只对未完成的图说明失败，不要继续调用工具重画。'
+          : '请在原任务基础上只修正下列问题；已完成的部分不要重复。',
+        ...(!geometryRepairFailed && context?.missingGeometryRedraw
           ? ['【上一轮没有重画】上一轮回复没有调用 `show_widget`，正文引用的仍是被打回的旧卡片，用户看到的还是那张有问题的图。'
             + '本轮必须先调用 `show_widget` 重画下列卡片，拿到新的 `view.id` 后再写正文；不要只改正文里的描述。']
           : []),
@@ -823,13 +871,14 @@ export function buildTurnRecoveryDirective(
         ...loopHint,
         ...failureHint,
         ...danglingEmbedHint,
+        ...unreferencedWidgetHint,
         '请继续完成之前的任务；已完成的部分不要重复，从中断处继续。',
       ];
   return [
     ...opener,
     canvasRule,
     '正文直接给出最终结果，**不要汇报修正过程**（不要写「已修正 X 处问题」「重新生成」「本次修正说明」这类过程性描述）—— 用户只需要最终的图和结论。',
-    ...(geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
+    ...(!geometryRepairFailed && geometryFeedback?.trim() ? ['', geometryFeedback.trim()] : []),
   ].join('\n');
 }
 
@@ -876,12 +925,26 @@ const DEFERRED_PROMISE_TAIL_WINDOW = 160;
  * 写法（主语仍是用户）。模型真自述时也很少只有一个孤零零的「先…」分句 —— 那种
  * 形态漏判只是少一次自动续写，符合本文件「取窄更安全」的取舍。
  *
- * `让我|我来|接下来|下面我` 四位**原样保留**：它们本身已含第一人称或强前指语义，
- * 10-22 那次 PPT 现场就是靠它们命中的，别顺手一起改（改了没有证据支撑，只会削弱
- * 一条已经验证过的判据）。
+ * `让我|我来` 两位**原样保留**：它们本身已含第一人称，10-22 那次 PPT 现场就是靠
+ * 它们命中的，别顺手一起改（改了没有证据支撑，只会削弱一条已经验证过的判据）。
+ *
+ * `接下来|下面我` 改为与「先…」同一句界口径 —— **只在句首才算**（2026-12-09 Win
+ * 测试机诊断包 ed403ea7「课程进度」，同族第四案）。这两个词原先也是裸词，现场
+ * 1.2.5 / deepseek-v4.1-flash-1017 的回答完整正确，第三条要点是
+ *
+ *   「**还有 10 节完全没开始，占四分之一**，是**接下来**的主要工作量，建议…」
+ *
+ * 主语是「10 节课」，`接下来` 只是句中的时间状语；句内没有 你/您/条件词 ⇒ 11-10
+ * 那道逐句排除放不过它 ⇒ 命中 ⇒ 判「只承诺不执行」⇒ 同模型重驱 3 次 + 换模型再 3 次，
+ * 每次重驱都重画图、重写整段正文（重驱判词里写着「上一轮卡片已作废」），用户看到
+ * 同一份回答刷了 8 遍、末尾叠一条「自动续写几次仍未推进」。
+ *
+ * 模型自述时这两个词几乎总在句首：「数据核对完毕。接下来我写结论。」「下面我来补充
+ * 图表。」；做定语时前面必有别的字（「是接下来的」「在接下来的几天」）。所以它们与
+ * 「先…」共用句界条件：`^`、`。`、`！`、`？`、`\n`、`；` 之后才算。
  */
 const DEFERRED_PROMISE_MARKERS =
-  /(?:让我|我来|接下来|下面我|(?:^|[。！？\n；])\s*先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读))/;
+  /(?:让我|我来|(?:^|[。！？\n；])\s*(?:接下来|下面我|先(?:把|去|来|解|看|写|做|处理|构造|生成|执行|打包|跑|试|规划|整理|提取|读)))/;
 /** 完成态标记 —— 尾部出现它们就说明这是收工总结，不是承诺。 */
 const DEFERRED_PROMISE_COMPLETION_MARKERS =
   /(?:已完成|已全部|已经完成|完成了|搞定了|做好了|改好了|打包完成|已生成|已更新|已交付|已保存|已输出)/;
@@ -1179,6 +1242,144 @@ export function midSentenceTruncationFingerprint(text: string): string {
 }
 
 /**
+ * 复刻刹车的「同款收尾」比对（2026-12-04，测试机诊断包 795683e4「以风为线索…造几句
+ * 清冷、留白很重的诗」，1.2.1，同一首《无痕》刷 3 遍）。
+ *
+ * 上面那把逐字指纹刹不住的一种复刻：重驱后模型**重答了一遍**，内容相同、措辞略有出入。
+ * 现场三轮收尾分别是
+ *   `…芦苇倒向一边\n迟迟没有起身\n水面已经平了`      （qwen3.6-plus，末字「了」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。\n\n—`（deepseek，末字「—」）
+ *   `…芦苇倒向一边，\n迟迟不肯起身。\n水面已经平了。`  （qwen3.6-plus，末字「。」）
+ * 第 1、2 轮的差别不只是标点 —— 「没有起身」对「不肯起身」是换了词；逐字指纹末 40 字
+ * 对不上，刹车不触发，于是又跑了第 3 轮。诗歌这类文体不写句读、以裸汉字收尾是常态，
+ * 末字符判据对它 100% 误伤，刹车是唯一能止损的地方，所以刹车本身要能认「换了个词的
+ * 同一段话」。
+ *
+ * 判据 = 两段正文各自归一化后的**字符重合度**（Dice 系数，1 为完全相同）：
+ *   归一化：易变机器片段（同上）→ 去掉全部标点、符号与空白 → 只剩文字与数字。
+ *   重合度：逐字符取较小出现次数之和 ×2 ÷ 两段总长。不看字序、不看标点，所以
+ *   「没有起身／不肯起身」这种个别换词仍能得到 0.97 以上的重合度。
+ *
+ * 为什么不直接改成「归一化后逐字相同」：本案第 1、2 轮归一化后末 30 字为
+ *   `…迟迟没有起身水面已经平了` / `…迟迟不肯起身水面已经平了`
+ * 仍然不同 —— 那样改完测试全绿、现场行为却一点不变（改码前用真实正文实算过）。
+ *
+ * **只比末尾窗口，不比整段**（与逐字指纹同一口径）：真截断重驱是「续写」，上一轮残片
+ * 是本轮的前缀，整段比会把「前半相同 + 后半是新内容」也算成高重合。取两段归一化后
+ * **较短一方的长度**为窗口，各取末尾这么多字来比；复刻重答的两段几乎等长，窗口即全文；
+ * 续写时短的一方是上一轮残片，本轮末尾是新写的内容，重合度低。
+ *
+ * 最短窗口 `…_MIN_OVERLAP_CHARS`：残片太短时字符重合没有区分度（几个字的收尾
+ * 随便两段话都能对上大半），这种情况交回逐字指纹处理，本判据不表态。
+ *
+ * 实算（改码前，用诊断包真实正文与历史真截断现场）：
+ *   本案 1↔2 = 0.977、1↔3 = 0.977、2↔3 = 1.000  ⇒ 刹车
+ *   真截断续写「…写渠道」→「…写渠道清单，先列三类：」= 0.750、「先加数据表：」→
+ *   「先加数据表：users / roles / audit。」= 0.270、残片后补长说明 = 0.308 ⇒ 不刹
+ *   阈值取 0.95：离本案下限 0.977 有余量，离真截断上限 0.75 很远。
+ *
+ * 取窄代价：正文真在一句长句中间断掉、而续写只补了极少几个字时可能被误刹 —— 那种
+ * 情况下用户看到的是一句几乎完整的话，少追一轮与「宁可漏判少追一轮」的既有取舍一致。
+ */
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE = 0.95;
+const MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS = 20;
+
+/** 归一化时去掉的字符：标点、符号、空白。只留文字与数字（含上面替换出的 `§`）。 */
+const MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP = /[\s\p{P}\p{S}]+/gu;
+
+function normalizeForEndingComparison(text: string): string {
+  const volatileNormalized = MID_SENTENCE_TRUNCATION_VOLATILE_SEGMENTS.reduce(
+    (acc, pattern) => acc.replace(pattern, MID_SENTENCE_TRUNCATION_FINGERPRINT_VOLATILE),
+    text,
+  );
+  return volatileNormalized.replace(MID_SENTENCE_TRUNCATION_NORMALIZE_STRIP, '');
+}
+
+/**
+ * 两段正文是否以「同一段话」收尾（见上面的说明）。入参是两轮各自的可见全文，
+ * 调用点只在「本轮被判半句截断、且上一轮也因半句截断被重驱过」时调用。
+ */
+export function hasSameNormalizedEnding(previousText: string, currentText: string): boolean {
+  const previous = normalizeForEndingComparison(previousText);
+  const current = normalizeForEndingComparison(currentText);
+  const window = Math.min(previous.length, current.length);
+  if (window < MID_SENTENCE_TRUNCATION_SAME_ENDING_MIN_OVERLAP_CHARS) return false;
+  const previousTail = previous.slice(-window);
+  const currentTail = current.slice(-window);
+  const counts = new Map<string, number>();
+  for (const ch of previousTail) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let intersection = 0;
+  for (const ch of currentTail) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      intersection += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  const dice = (2 * intersection) / (previousTail.length + currentTail.length);
+  return dice >= MID_SENTENCE_TRUNCATION_SAME_ENDING_DICE;
+}
+
+/**
+ * 「承诺句」重驱后的重答是否是上一跳的复刻（2026-12-09，Win 测试机诊断包 ed403ea7
+ * 「课程一共40节，我完成了26节…进度现在是什么情况？」，1.2.5）。
+ *
+ * 现场：回答完整（表格 + 三条要点），第三条要点「…是**接下来**的主要工作量」命中
+ * 承诺词 ⇒ 判「只承诺不执行」⇒ 重驱；重驱判词要求「卡片已作废、必须重画」，模型于是
+ * 重画图、把同一段正文重写一遍 ⇒ 又命中 ⇒ 同模型 3 次 + 换模型 3 次，6 步预算烧光。
+ * 用户看到同一份回答刷了 8 遍，末尾叠一条「自动续写几次仍未推进」。
+ *
+ * 与 hasSameNormalizedEnding 的差别 —— **不能直接复用它**：
+ * 比**全文**，不只比末尾窗口。半句截断的重驱是「续写」，上一轮残片是本轮的前缀，
+ * 所以那边只比收尾；承诺句的重驱判词是「继续完成任务」，要看的是「这一跳有没有给出
+ * 与上一跳不同的完整回答」。
+ * 只比末尾窗口会出错的一种情形（实测）：上一跳是完整回答，这一跳模型只把收尾那几句
+ * 重复了一遍、没给出完整回答 —— 末尾窗口两边的长度取较短一方，比出来仍是同一段话 ⇒
+ * 误判复刻 ⇒ 停手，用户只得到一句话。比全文时短的那一份只占一小部分，重合度低 ⇒
+ * 判「不重复」⇒ 继续重驱，这才是对的。
+ * （对本案现场本身，两种口径在 0.85 阈值下都能判重复；差别在边界情形。）
+ *
+ * 判据 = 归一化（易变机器片段 → 去标点符号空白）后的**全文**字符重合度（Dice 系数，
+ * 算法同 hasSameNormalizedEnding，不看字序）。带图表的回答每次重驱都重画、
+ * `ref="cv_…"` 每次不同，但 32 位十六进制 id 本来就在「易变机器片段」里被归一化掉，
+ * 所以 `[embed …]` 标记不需要另行剔除。
+ *
+ * 实算（改码前，用诊断包真实正文与各对照组）：
+ *   本案现场相邻两份回答   0.900 / 0.934 / 0.953 / 0.980 / 0.991 / 1.000  ⇒ 重复
+ *   承诺后真的去做、写出结果                                    0.294  ⇒ 不重复
+ *   换个说法仍只是在规划                                        0.432  ⇒ 不重复
+ *   半句截断的残片 → 续写                                       0.628  ⇒ 不重复
+ *   同一会话里不同问题的两份回答                           0.322 / 0.494  ⇒ 不重复
+ * 阈值取 0.85：离现场下限 0.900 留 0.05 余量（再多一两个换词仍能认出），
+ * 离对照组上限 0.628 很远。低于阈值时照旧重驱 —— 那种情况模型确实在给出不同的内容，
+ * 「换个说法仍只规划」正是 10-22 PPT 现场需要被追上的形态。
+ */
+const DEFERRED_PROMISE_REPEAT_DICE = 0.85;
+/** 太短的文本没有区分度（几句客套话随便两段都能对上大半），交给原有的收尾判据处理。 */
+const DEFERRED_PROMISE_REPEAT_MIN_CHARS = 60;
+
+export function isRepeatOfDeferredPromiseHop(previousText: string, currentText: string): boolean {
+  const previous = normalizeForEndingComparison(previousText);
+  const current = normalizeForEndingComparison(currentText);
+  if (previous.length < DEFERRED_PROMISE_REPEAT_MIN_CHARS
+    || current.length < DEFERRED_PROMISE_REPEAT_MIN_CHARS) {
+    return false;
+  }
+  const counts = new Map<string, number>();
+  for (const ch of previous) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let intersection = 0;
+  for (const ch of current) {
+    const remaining = counts.get(ch) ?? 0;
+    if (remaining > 0) {
+      intersection += 1;
+      counts.set(ch, remaining - 1);
+    }
+  }
+  const dice = (2 * intersection) / (previous.length + current.length);
+  return dice >= DEFERRED_PROMISE_REPEAT_DICE;
+}
+
+/**
  * 「谎称已经落盘」判据（2026-10-29 客户机 23265 现场）。
  *
  * 现场（会话 ed3e0f60，「数据跨境流动规定」调研）：第一轮 15:57:49 起跑，全程只用了
@@ -1376,30 +1577,31 @@ export function extractCanvasEmbedReferences(text: string): CanvasEmbedReference
  *
  * 一处引用算「能落地」，满足任一即可（与 renderer 的 resolveCanvasEmbedPayload 对齐，
  * 那边能映射上的，这里一律不打回）：
- *   1. ref 是本轮 show_widget 返回的 view.id；
- *   2. ref 是真实 id 形态且文档在盘上存在（引用历史图 / 几何重驱复用原图）；
- *   3. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
- *   4. ref 是真实 id 形态、与本轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
+ *   1. ref 是本用户轮 show_widget 返回的 view.id —— 本跳（turnViewIds）或几何重驱前的
+ *      那几跳（userTurnViewIds，重驱轮复用未点名的原图）；
+ *   2. ref 或 title 命中本轮 show_widget 调用参数里的 name/title（renderer 按别名映射）；
+ *   3. ref 是真实 id 形态、与本用户轮某个 view.id 只差几个字符（模型抄错 id，renderer 按
  *      findNearCanvasDocumentId 映射回原卡片；2026-11-27 诊断包 050614b3）。
  *
- * `documentExists` 由调用方注入（读盘），返回 undefined 表示「判不了」—— 判不了的
- * 真实 id 形态按能落地处理，宁可漏判也不白跑一轮。
+ * 2026-12-08（诊断包 4e27a36c）：原先还有一条「真实 id 形态且文档在盘上 → 引用历史图」。
+ * 数据平台那一轮模型零 show_widget，正文照抄上一轮的 `cv_9d21…`；文档在盘上，判据放行，
+ * renderer 也放行，界面上「数据平台五层能力分层图」里装的是公司层级图。以前轮次的图
+ * 回答的是以前的问题，不能拿来回答这一轮，所以这条删掉，按悬空打回补画。
  */
 export function findDanglingCanvasEmbedRefs(
   references: CanvasEmbedReference[],
   context: {
     turnViewIds: ReadonlySet<string>;
+    userTurnViewIds: ReadonlySet<string>;
     turnAliases: ReadonlySet<string>;
-    isRealDocumentId: (ref: string) => boolean;
-    documentExists: (ref: string) => boolean | undefined;
   },
 ): string[] {
+  const knownViewIds = new Set([...context.turnViewIds, ...context.userTurnViewIds]);
   const dangling: string[] = [];
   for (const { ref, title } of references) {
-    if (context.turnViewIds.has(ref)) continue;
+    if (knownViewIds.has(ref)) continue;
     if (context.turnAliases.has(ref) || (title && context.turnAliases.has(title))) continue;
-    if (findNearCanvasDocumentId(ref, context.turnViewIds)) continue;
-    if (context.isRealDocumentId(ref) && context.documentExists(ref) !== false) continue;
+    if (findNearCanvasDocumentId(ref, knownViewIds)) continue;
     if (!dangling.includes(ref)) dangling.push(ref);
   }
   return dangling;

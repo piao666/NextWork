@@ -96,13 +96,16 @@ describe("gateway chat metadata runtime", () => {
 
     const firstRead = harness.runtime.read({ agentId: "main" });
     const secondRead = harness.runtime.read({ agentId: "main" });
-    expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+    // Commands are built on the read path, so nothing has been built while the read is
+    // still waiting on the model projection.
+    expect(harness.buildCommands).not.toHaveBeenCalled();
     expect(harness.buildProjection).toHaveBeenCalledTimes(1);
 
     releaseModels.resolve();
     await Promise.all([firstRefresh, secondRefresh]);
     const [first, second] = await Promise.all([firstRead, secondRead]);
     expect(first).toEqual(second);
+    // Both reads share one command build.
     expect(harness.buildCommands).toHaveBeenCalledTimes(1);
     expect(harness.buildProjection).toHaveBeenCalledTimes(1);
   });
@@ -318,14 +321,26 @@ describe("gateway chat metadata runtime", () => {
       } else {
         harness.setSkillsVersion(2);
         if (state === "pending refresh") {
-          harness.buildCommands.mockImplementationOnce(async () => {
+          // Hold the replacement generation's model projection open. Commands are no longer
+          // prepared during a refresh, so they cannot stand in for "a refresh is in flight".
+          harness.buildProjection.mockImplementationOnce(async (params) => {
             await release.promise;
-            return { commands: [] };
+            const modelCatalog = params.facts.modelCatalog;
+            return { modelCatalog: modelCatalog.entries, models: modelCatalog.entries };
           });
+          // Two projections exist before the refresh (the initial generation and the profiled
+          // startup read above), so the held one is the third call.
+          const heldProjectionCall = harness.buildProjection.mock.calls.length + 1;
           refresh = harness.runtime.refresh();
-          await vi.waitFor(() => expect(harness.buildCommands).toHaveBeenCalledTimes(2));
+          await vi.waitFor(() =>
+            expect(harness.buildProjection.mock.calls.length).toBeGreaterThanOrEqual(
+              heldProjectionCall,
+            ),
+          );
         }
       }
+      // The in-flight refresh owns one projection call. The ready reads below must not add any.
+      const projectionsBeforeReadyReads = harness.buildProjection.mock.calls.length;
       try {
         for (const entry of [undefined, sessionEntry]) {
           await expect(
@@ -336,7 +351,7 @@ describe("gateway chat metadata runtime", () => {
             }),
           ).resolves.toBeUndefined();
         }
-        expect(harness.buildProjection).toHaveBeenCalledTimes(2);
+        expect(harness.buildProjection).toHaveBeenCalledTimes(projectionsBeforeReadyReads);
       } finally {
         release.resolve();
         await refresh;
@@ -915,19 +930,23 @@ describe("gateway chat metadata runtime", () => {
   test("resolves the replacement gate after a coalesced second invalidation", async () => {
     const harness = createChatMetadataHarness();
     await harness.runtime.refresh();
-    const releaseCommands = createDeferred();
-    harness.buildCommands.mockImplementationOnce(async () => {
-      await releaseCommands.promise;
-      return { commands: [{ name: "replacement" }] };
+    // Hold the first replacement's model projection open so the second invalidation lands
+    // while that refresh is still in flight. Commands are built on the read path now, so a
+    // held command build no longer keeps a refresh pending.
+    const releaseProjection = createDeferred();
+    harness.buildProjection.mockImplementationOnce(async (params) => {
+      await releaseProjection.promise;
+      const modelCatalog = params.facts.modelCatalog;
+      return { modelCatalog: modelCatalog.entries, models: modelCatalog.entries };
     });
 
     harness.runtime.invalidate();
     const firstRefresh = harness.runtime.refresh();
-    await vi.waitFor(() => expect(harness.buildCommands).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(harness.buildProjection).toHaveBeenCalledTimes(2));
 
     harness.runtime.invalidate();
     const secondRefresh = harness.runtime.refresh();
-    releaseCommands.resolve();
+    releaseProjection.resolve();
     await Promise.all([firstRefresh, secondRefresh]);
 
     const timedOut = Symbol("timed out");
@@ -982,6 +1001,141 @@ describe("gateway chat metadata runtime", () => {
 
     await expect(harness.runtime.read({ agentId: "main" })).resolves.toMatchObject({
       models: [expect.objectContaining({ id: "recovered" })],
+    });
+  });
+
+  // Commands are built on the read path, not while a generation is prepared. Preparing a
+  // generation used to build them for every agent, which is one synchronous workspace skill
+  // load per agent on every refresh (startup, and each skill, auth or model-catalog
+  // publication). On a 101-agent host that held the event loop for minutes (2026-12-02).
+  describe("commands built per read agent", () => {
+    const agentIds = (count: number) =>
+      Array.from({ length: count }, (_, index) => (index === 0 ? "main" : `twin-${index}`));
+
+    function rosterHarness(count: number) {
+      const ids = agentIds(count);
+      const harness = createChatMetadataHarness({
+        agents: {
+          list: ids.map((id) => ({ id, ...(id === "main" ? { default: true } : {}) })),
+        },
+      });
+      // The real lookup resolves an owner per agent; the harness default only knows "main".
+      const owners = new Map(
+        ids.map((id) => [id, createChatMetadataOwner(harness.getPreparedOwner()!.config, id)]),
+      );
+      harness.getPreparedOwner.mockImplementation(
+        (params?: { agentId?: string }) => owners.get(params?.agentId ?? "main"),
+      );
+      return harness;
+    }
+
+    test("prepares a generation without building commands for any agent", async () => {
+      const harness = rosterHarness(101);
+
+      await harness.runtime.refresh();
+
+      expect(harness.buildCommands).not.toHaveBeenCalled();
+    });
+
+    test("builds commands only for the agents that are read", async () => {
+      const harness = rosterHarness(101);
+      await harness.runtime.refresh();
+
+      for (const agentId of ["main", "twin-1", "twin-2"]) {
+        await harness.runtime.read({ agentId });
+      }
+
+      expect(harness.buildCommands).toHaveBeenCalledTimes(3);
+      expect(harness.buildCommands.mock.calls.map(([params]) => params.agentId)).toEqual([
+        "main",
+        "twin-1",
+        "twin-2",
+      ]);
+    });
+
+    test("builds each read agent's commands once per generation", async () => {
+      const harness = rosterHarness(13);
+      await harness.runtime.refresh();
+
+      const reads = await Promise.all(
+        Array.from({ length: 7 }, () => harness.runtime.read({ agentId: "twin-4" })),
+      );
+
+      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+      expect(new Set(reads.map((read) => JSON.stringify(read))).size).toBe(1);
+    });
+
+    test("does not rebuild commands for an equivalent config", async () => {
+      const config = {
+        agents: {
+          list: [{ id: "main", default: true }, { id: "twin-4" }],
+        },
+      };
+      const harness = createChatMetadataHarness(config);
+      await harness.runtime.refresh();
+      await harness.runtime.read({ agentId: "twin-4" });
+
+      // Same content in a new object: not a change to any agent.
+      harness.setConfig(structuredClone(config));
+      await harness.runtime.refresh();
+      await harness.runtime.read({ agentId: "twin-4" });
+
+      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+    });
+
+    test("rebuilds only the read agent's commands after a skills change", async () => {
+      const harness = rosterHarness(13);
+      await harness.runtime.refresh();
+      await harness.runtime.read({ agentId: "twin-4" });
+      harness.setSkillsVersion(2);
+      await harness.runtime.refresh();
+
+      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+      const read = await harness.runtime.read({ agentId: "twin-4" });
+      expect(harness.buildCommands).toHaveBeenCalledTimes(2);
+      expect(read.commands).toEqual([{ name: "command-2-1" }]);
+    });
+
+    test("a ready startup read returns the commands a canonical read built", async () => {
+      const harness = rosterHarness(3);
+      const sessionEntry = {
+        authProfileOverride: "test:session",
+        authProfileOverrideSource: "user" as const,
+      };
+      await harness.runtime.refresh();
+      const params = { agentId: "twin-1", sessionEntry, readPolicy: "ready" as const };
+      const cold = await harness.runtime.readStartup(params);
+      expect(cold?.metadata.commands).toBeUndefined();
+      expect(harness.buildCommands).not.toHaveBeenCalled();
+
+      const canonical = await harness.runtime.readStartup({ agentId: "twin-1", sessionEntry });
+
+      expect(await harness.runtime.readStartup(params)).toEqual(canonical);
+      expect(canonical.metadata.commands).toEqual([{ name: "command-1-1" }]);
+      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+    });
+
+    test("keeps an empty command list, which is a result and not a failed build", async () => {
+      const harness = createChatMetadataHarness();
+      harness.buildCommands.mockResolvedValueOnce({ commands: [] });
+      await harness.runtime.refresh();
+
+      const metadata = await harness.runtime.read({ agentId: "main" });
+
+      expect(metadata.commands).toEqual([]);
+    });
+
+    test("retries a failed command build on the next read", async () => {
+      const harness = createChatMetadataHarness();
+      harness.buildCommands.mockRejectedValueOnce(new Error("skill scan failed"));
+      await harness.runtime.refresh();
+
+      const failed = await harness.runtime.read({ agentId: "main" });
+      expect(failed.commands).toBeUndefined();
+
+      const retried = await harness.runtime.read({ agentId: "main" });
+      expect(retried.commands).toEqual([{ name: "command-1-1" }]);
+      expect(harness.buildCommands).toHaveBeenCalledTimes(2);
     });
   });
 

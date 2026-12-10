@@ -52,16 +52,109 @@ const COLOR_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ['--font-mono', '--font-mono'],
 ];
 
-/** 引擎基础样式里没有、但设计规范依赖的类。 */
+/**
+ * `--viz-*` 语义令牌 → 引擎令牌（2026-12-03）。
+ *
+ * 设计规范正文改由 `resources/widget-guidelines/*.md` 承载（对标 dsh-inline-visualizer
+ * 的 `_core.md` 契约）。那套文档通篇用中立命名空间 `--viz-*`，与宿主的 `--card` /
+ * `--text-strong` 对不上时，模型写出的 `var(--viz-bg-primary)` 会整体失效、元素变透明。
+ * 这里做一层别名，两套命名同时可用：
+ *
+ *  - 语义令牌映射到宿主令牌 → 主题切换时自动跟随，模型不必写深浅两份；
+ *  - 色阶（`--viz-{hue}-{level}`）是绝对色卡，见 VIZ_PALETTE，由本文件按主题翻转。
+ */
+const VIZ_SEMANTIC_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['--viz-bg-primary', '--card'],
+  ['--viz-bg-secondary', '--surface'],
+  ['--viz-bg-tertiary', '--elevated'],
+  ['--viz-text-primary', '--text-strong'],
+  ['--viz-text-secondary', '--muted'],
+  ['--viz-text-tertiary', '--muted'],
+  ['--viz-border-subtle', '--border'],
+  ['--viz-border-default', '--border-strong'],
+  ['--viz-border-strong', '--border-strong'],
+  ['--viz-info', '--info'],
+  ['--viz-success', '--ok'],
+  ['--viz-warning', '--warn'],
+  ['--viz-danger', '--danger'],
+  ['--viz-radius-sm', '--radius'],
+  ['--viz-radius-md', '--radius'],
+  ['--viz-radius-lg', '--radius'],
+  ['--viz-font-sans', '--font-body'],
+  ['--viz-font-serif', '--font-body'],
+  ['--viz-font-mono', '--font-mono'],
+  // diagram.md 的分层配色 / 时间线要求「描边用 `var(--viz-accent-fill)` 对应色」，
+  // 但这两个令牌此前没有别名：模型照规范写就会整块失效（描边 / 圆点消失）。
+  ['--viz-accent', '--accent'],
+  ['--viz-accent-fill', '--accent-fill'],
+];
+
+/**
+ * 8 色系 × 6 级色阶（取自 dsh-inline-visualizer `guidelines/_core.md` §2，实际色值一致）。
+ *
+ * 级别语义固定（规范正文按它引用，改顺序会破坏所有图）：
+ *   50 最浅填充（容器底） / 100 浅填充（卡片、节点） / 300 中间调（深色模式描边）
+ *   500 强调与描边 / 700 浅底上的标题文字 / 900 深底上的文字与深色模式填充
+ *
+ * **深色模式整体镜像翻转**（50↔900、100↔700、300↔500）：模型只需写一份
+ * `var(--viz-blue-100)`，浅色是浅底、深色是深底，不必自己写 `[data-viz-theme]` 分支。
+ * 这与 dsh 的做法不同（它要求模型写两份），但更贴合 WorkBuddy「配色随主题走」的行为，
+ * 也少一类「浅色下发黑」的失败。
+ */
+const VIZ_RAMP_LEVELS = [50, 100, 300, 500, 700, 900] as const;
+
+const VIZ_PALETTE: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['neutral', ['#F7F7F6', '#EDEDEB', '#C6C6C2', '#8B8B86', '#4A4A47', '#232322']],
+  ['blue', ['#EEF5FD', '#CFE3F9', '#8FB8E8', '#3B7DD8', '#1E4E96', '#12305C']],
+  ['teal', ['#E9F6F2', '#C2E7DC', '#7FC9B4', '#1F9E7E', '#106552', '#0A3D33']],
+  ['green', ['#EFF6E8', '#D2E6BE', '#9BC46F', '#5E9427', '#3A6016', '#233C0D']],
+  ['amber', ['#FDF3E2', '#F7DEB0', '#EFB35B', '#C1811B', '#7E530F', '#4C3309']],
+  ['coral', ['#FCEEE9', '#F6CDBE', '#EE9C7C', '#D45E33', '#8A3C20', '#542514']],
+  ['red', ['#FBECEC', '#F4C4C4', '#E88E8E', '#D04545', '#872B2B', '#521A1A']],
+  ['purple', ['#F1EEFC', '#D6CDF5', '#A99BE4', '#7259CE', '#4A3985', '#2D2351']],
+];
+
+/** 浅色档的色阶声明。 */
+const buildVizRampDeclarations = (): string => VIZ_PALETTE
+  .flatMap(([hue, values]) => VIZ_RAMP_LEVELS.map((level, i) => `--viz-${hue}-${level}:${values[i]}`))
+  .join(';');
+
+/** 深色档：同一组色阶按 [900,700,500,300,100,50] 镜像。 */
+const buildVizRampDarkDeclarations = (): string => VIZ_PALETTE
+  .flatMap(([hue, values]) => VIZ_RAMP_LEVELS.map((level, i) => {
+    const mirrored = values[VIZ_RAMP_LEVELS.length - 1 - i];
+    return `--viz-${hue}-${level}:${mirrored}`;
+  }))
+  .join(';');
+
+const buildVizSemanticDeclarations = (): string => VIZ_SEMANTIC_ALIASES
+  .map(([alias, source]) => `${alias}:var(${source})`)
+  .join(';');
+
+/**
+ * 引擎基础样式里没有、但设计规范依赖的类，以及与规范对齐的默认值。
+ *
+ * 2026-12-04：引擎默认是 h1 18 / h2 16 / h3 14、字重 600、边框 1px，而规范（对标
+ * WorkBuddy）是 h1 15 / h2 14 / h3 13、只用 400 / 500 两档字重、边框 0.5px。
+ * 模型不写字号的裸标题、不写边框的表单控件会落到引擎默认值，一张卡片里出现两套口径。
+ * 这里把默认值改成与规范一致（选择器与引擎同为元素选择器，本样式在后，胜出）；
+ * 模型自己写了内联 style 的仍以内联为准。
+ */
 const BASELINE_EXTRA_STYLES = `
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}
 html,body{background:transparent}
 body>svg,body>div>svg{display:block;margin-left:auto;margin-right:auto;max-width:min(100%,760px);height:auto}
+h1,h2,h3{font-weight:500}
+h1{font-size:15px}h2{font-size:14px}h3{font-size:13px}
+.metric{font-weight:500}
+button,input,select,textarea,.card{border-width:0.5px}
 html:has(>body.svg-widget),body.svg-widget{overflow:hidden}
 [data-nw-chart-tip]{position:fixed;z-index:2147483647;pointer-events:none;display:none;max-width:280px;padding:6px 10px;border-radius:6px;background:rgba(24,24,27,.92);color:#fff;font:12px/1.5 var(--font-body,sans-serif);box-shadow:0 4px 12px rgba(0,0,0,.18)}
 [data-nw-chart-tip] .nw-tip-title{font-weight:500;margin-bottom:2px}
 [data-nw-chart-tip] .nw-tip-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
 [data-nw-chart-tip] .nw-tip-swatch{width:10px;height:10px;border-radius:2px;flex:none;border:1px solid rgba(255,255,255,.7)}
+/* Upgrade legacy pale-blue data bars without changing card/node fills or custom hues. */
+svg[data-chart="bar"] rect[data-x][data-y]{--viz-blue-100:var(--viz-blue-300)}
 svg[data-chart] [data-y]{transition:opacity .15s ease,stroke-width .15s ease}
 @media (prefers-reduced-motion:reduce){svg[data-chart] [data-y]{transition:none}}
 `;
@@ -135,9 +228,9 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 柱状 / 折线完全没有悬浮；模型自写的交互 JS 质量不稳，实测提示框把「亿元」换算
  * 成「万亿」时错了 10 倍（北京 5.21万亿 显示成 52.1万亿）。
  *
- * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线、轴上回显与
+ * 改为宿主统一提供：模型只在 SVG 上标 `data-*`，这里负责高亮、准线与
  * 提示框。**数值原样显示 `data-y` 文本，不做任何单位换算**。约定：
- *   - 根：`<svg data-chart="bar|line|pie" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
+ *   - 根：`<svg data-chart="bar|line|pie|radar" data-plot="x0 y0 x1 y1">`（plot = 绘图区，
  *     缺省时取数据元素的并集包围盒）
  *   - 数据元素：`data-x`（类目）`data-y`（带单位的显示值）`data-series`（系列名，可选）
  *     `data-axis="left|right"`（双轴时标右轴）`data-pct`（饼图占比，可选）
@@ -151,11 +244,11 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 接管的图会移除其内全部 `<title>`（根标题先转存到 aria-label），
  * 否则浏览器原生提示会和宿主提示框叠成两层回显。
  *
- * 2026-11-30（春节旅游柱状图现场：悬浮时 x 轴类目标签被刷成白字、y 轴回显看不见）：浮层 `ov`
- * 原先在画完准线与徽标之后才挂进 svg，`badge` 里对未挂载节点 `getBBox()` 在 Chromium 下静默返回
- * 全 0，徽标底色矩形缩成 8×4 落在左上角，只剩白字压在原轴标签上。浮层必须先挂载再画徽标。
+ * 2026-12-09：悬浮或按下数据时，横纵轴只保留定位虚线，不再叠加动态数值、类目或彩色徽标。
+ * 原有刻度、轴标题与浮动提示框保持不变，双轴的准线仍投影到对应一侧。
+ * 雷达图按二维距离选取维度，只显示该维度各系列的提示框，不画直角坐标准线或动态标签。
  *
- * 2026-11-30（同一现场「热门目的地 Top10」横向条形图）：悬浮逻辑只有竖向一套——高亮带竖着横跨
+ * 2026-11-30（「热门目的地 Top10」横向条形图）：悬浮逻辑只有竖向一套——高亮带竖着横跨
  * 整根柱、准线从柱中点垂到 x 轴、类目徽标落在数值轴上，`data-y` 徽标又压住左侧城市名。现在按数据柱
  * 包围盒判横向（`nwIsHorizontalBars`：左边对齐、高度一致、各柱上下分开不重叠）：按指针 y 就近取类目，
  * 高亮带横向铺满绘图区，准线从柱端垂到 x 轴；类目本身就写在纵轴旁，不再另画
@@ -165,17 +258,26 @@ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(run);
  * 2026-11-30（「国内出游规模」左右两个面板：人次 / 花费各一套 2025年、2026年）：按 data-x 分组时
  * 左右两根「2026年」被当成同一列，高亮带横跨两个面板、提示框把人次和花费并成一个类目、右面板的
  * 数值回显画到了左面板的 y 轴上。现在同一类目的元素之间夹着别的类目时拆成独立的列（`nwSplitPanels`），
- * 数值回显画在该列左侧最近的那条竖向实线轴上（`nwPanelAxisX`，没有竖轴时退回绘图区左边界）。
+ * 水平准线投影到该列左侧最近的那条竖向实线轴上（`nwPanelAxisX`，没有竖轴时退回绘图区左边界）。
  *
  * 纯函数（就近列、分组、提示框定位、图型推断）单独放在 HELPERS 里，便于单测。
  */
+export const WidgetChartKind = {
+  Bar: 'bar',
+  Line: 'line',
+  Pie: 'pie',
+  Radar: 'radar',
+} as const;
+export type WidgetChartKind = typeof WidgetChartKind[keyof typeof WidgetChartKind];
+
 const CHART_HOVER_HELPERS = `
+const nwChartKind=${JSON.stringify(WidgetChartKind)};
 function nwNearestIndex(centers,x){let best=-1,dist=Infinity;for(let i=0;i<centers.length;i++){const d=Math.abs(centers[i]-x);if(d<dist){dist=d;best=i;}}return best;}
 function nwParseBox(raw){const v=String(raw||'').trim().split(/[\\s,]+/).map(Number);return v.length===4&&v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?{x0:v[0],y0:v[1],x1:v[2],y1:v[3]}:null;}
 function nwGroupByX(items){const order=[];const map=new Map();for(const it of items){if(!map.has(it.x)){map.set(it.x,[]);order.push(it.x);}map.get(it.x).push(it);}return order.map(k=>({x:k,items:map.get(k)}));}
 function nwTooltipPos(px,py,w,h,vw,vh,gap){let left=px+gap,top=py+gap;if(left+w>vw-4)left=px-gap-w;if(left<4)left=4;if(top+h>vh-4)top=py-gap-h;if(top<4)top=4;return{left:left,top:top};}
-function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(k==='bar'||k==='line'||k==='pie')return k;if(!els.length)return null;
-if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return 'pie';if(els.some(e=>e.tag==='rect'))return 'bar';if(els.filter(e=>e.tag==='circle').length>=2)return 'line';return null;}
+function nwInferKind(raw,els){const k=String(raw||'').trim().toLowerCase();if(Object.values(nwChartKind).includes(k))return k;if(!els.length)return null;
+if(els.some(e=>e.pct||(e.tag==='circle'&&e.dashed)))return nwChartKind.Pie;if(els.some(e=>e.tag==='rect'))return nwChartKind.Bar;if(els.filter(e=>e.tag==='circle').length>=2)return nwChartKind.Line;return null;}
 function nwIsHorizontalBars(boxes){const b=boxes.filter(Boolean);if(b.length<2)return false;const tol=1.5;
 const left=Math.min(...b.map(r=>r.x0));if(!b.every(r=>Math.abs(r.x0-left)<=tol))return false;
 const h=b[0].y1-b[0].y0;if(!(h>0)||!b.every(r=>Math.abs((r.y1-r.y0)-h)<=tol))return false;
@@ -187,6 +289,23 @@ groups.forEach((g,gi)=>{const sorted=[...g.items].sort((a,b)=>pos(a)-pos(b));let
 for(const it of sorted){if(cur.length){const lo=pos(cur[cur.length-1]),hi=pos(it);if(all.some(o=>o.gi!==gi&&o.c>lo+0.5&&o.c<hi-0.5)){out.push({x:g.x,key:g.x+'#'+part,items:cur});part+=1;cur=[];}}cur.push(it);}
 if(cur.length)out.push({x:g.x,key:part?g.x+'#'+part:g.x,items:cur});});return out;}
 function nwPanelAxisX(axisXs,x0,fallback){let best=null;for(const x of axisXs)if(x<=x0+0.5&&(best==null||x>best))best=x;return best==null?fallback:best;}
+function nwLineIntersect(a,b){const d=(a.a[0]-a.b[0])*(b.a[1]-b.b[1])-(a.a[1]-a.b[1])*(b.a[0]-b.b[0]);if(Math.abs(d)<1e-6)return null;
+const t=((a.a[0]-b.a[0])*(b.a[1]-b.b[1])-(a.a[1]-b.a[1])*(b.a[0]-b.b[0]))/d;return{x:a.a[0]+t*(a.b[0]-a.a[0]),y:a.a[1]+t*(a.b[1]-a.a[1])};}
+/*
+ * 雷达图的几何签名：同一维度的各系列数据点落在一条过中心的射线上，不同维度的这些线交于同一点。
+ * 折线 / 面积图同一类目的点按 x 竖直排列（各条线平行），交集为空，因此不会被误认成雷达图。
+ * groups = [{pts:[[x,y],…]}]，每个类目一组；认不出返回 null。
+ */
+function nwRadarCenter(groups){const lines=[];for(const g of groups){if(!g.pts||g.pts.length<2)continue;
+const a=g.pts[0],b=g.pts[g.pts.length-1];if(Math.hypot(b[0]-a[0],b[1]-a[1])<1)continue;lines.push({a:a,b:b});}
+if(lines.length<3)return null;const c=nwLineIntersect(lines[0],lines[1]);if(!c||!Number.isFinite(c.x)||!Number.isFinite(c.y))return null;
+for(const l of lines){const dx=l.b[0]-l.a[0],dy=l.b[1]-l.a[1];const d=Math.abs(dx*(c.y-l.a[1])-dy*(c.x-l.a[0]))/Math.hypot(dx,dy);if(d>8)return null;}
+return c;}
+function nwPolyPoints(raw){const v=String(raw||'').trim().split(/[\\s,]+/).filter(Boolean).map(Number);
+if(v.length<6||v.length%2||!v.every(Number.isFinite))return null;const out=[];for(let i=0;i<v.length;i+=2)out.push([v[i],v[i+1]]);return out;}
+function nwRegularCenter(pts){const n=pts.length;if(n<3)return null;let cx=0,cy=0;
+for(const p of pts){cx+=p[0];cy+=p[1];}cx/=n;cy/=n;const rs=pts.map(p=>Math.hypot(p[0]-cx,p[1]-cy));
+const min=Math.min(...rs),max=Math.max(...rs);if(!(min>5)||max/min>1.03)return null;return[cx,cy];}
 `;
 
 const CHART_HOVER_SCRIPT = `<script data-nextwork-widget-chart-hover>(()=>{
@@ -208,9 +327,6 @@ return{x0:Math.min(a.x,b.x),y0:Math.min(a.y,b.y),x1:Math.max(a.x,b.x),y1:Math.ma
 const items=svg=>[...svg.querySelectorAll('[data-x][data-y]')].filter(el=>!el.closest('[data-nw-overlay]'));
 const rowOf=el=>({color:colorOf(el),series:el.getAttribute('data-series')||'',value:el.getAttribute('data-y')||'',pct:el.getAttribute('data-pct')||''});
 const mk=(tag,attrs)=>{const n=document.createElementNS(NS,tag);for(const k in attrs)n.setAttribute(k,String(attrs[k]));return n;};
-const badge=(parent,text,x,y,anchor,bg,fg)=>{const g=mk('g',{});parent.appendChild(g);const rect=mk('rect',{rx:3,fill:bg});g.appendChild(rect);
-const t=mk('text',{x:x,y:y,'text-anchor':anchor,'dominant-baseline':'central'});t.style.cssText='font-size:11px;font-weight:500;fill:'+fg;t.textContent=text;g.appendChild(t);
-let b;try{b=t.getBBox();}catch(e){return;}rect.setAttribute('x',String(b.x-4));rect.setAttribute('y',String(b.y-2));rect.setAttribute('width',String(b.width+8));rect.setAttribute('height',String(b.height+4));};
 const dash=(parent,x1,y1,x2,y2,color)=>{const l=mk('line',{x1:x1,y1:y1,x2:x2,y2:y2,'stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'});l.style.cssText='fill:none;stroke-width:1;stroke:'+color;parent.appendChild(l);};
 const remember=(el,key,value)=>{const k='data-nw-orig-'+key;if(!el.hasAttribute(k))el.setAttribute(k,value==null?'':value);};
 const restore=el=>{for(const name of el.getAttributeNames()){if(!name.startsWith('data-nw-orig-'))continue;const key=name.slice(13),v=el.getAttribute(name);
@@ -227,7 +343,7 @@ if(String(cs.strokeDasharray||'none')!=='none')continue;if(!xs.some(x=>Math.abs(
 const axisMove=(svg,kind,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
 const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
 if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
-const horiz=kind==='bar'&&nwIsHorizontalBars(boxes);
+const horiz=kind===nwChartKind.Bar&&nwIsHorizontalBars(boxes);
 const pos=it=>horiz?it.b.cy:it.b.cx;
 const groups=nwSplitPanels(nwGroupByX(list.map((el,i)=>({el:el,x:el.getAttribute('data-x'),v:el.getAttribute('data-y')||'',b:boxes[i]})).filter(it=>it.b)),pos);if(!groups.length)return;
 const centers=groups.map(g=>g.items.reduce((s,it)=>s+pos(it),0)/g.items.length);const idx=nwNearestIndex(centers,horiz?p.y:p.x);const g=groups[idx];
@@ -235,23 +351,30 @@ const st=svg.__nwChart;if(st.key===g.key){placeTip(e.clientX,e.clientY);return;}
 const shown=nwDedupeItems(g.items);
 const panelX0=nwPanelAxisX(st.axisXs||[],Math.min(...g.items.map(it=>it.b.x0)),plot.x0);
 const cx=centers[idx];const ov=mk('g',{'data-nw-overlay':'','pointer-events':'none'});svg.appendChild(ov);
-if(kind==='bar'){let band;
+if(kind===nwChartKind.Bar){let band;
 if(horiz){const gy0=Math.min(...g.items.map(it=>it.b.y0))-4,gy1=Math.max(...g.items.map(it=>it.b.y1))+4;
 band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:plot.x0,y:gy0,width:plot.x1-plot.x0,height:gy1-gy0});}
 else{const gx0=Math.min(...g.items.map(it=>it.b.x0))-6,gx1=Math.max(...g.items.map(it=>it.b.x1))+6;
 band=mk('rect',{'data-nw-overlay':'','pointer-events':'none',x:gx0,y:plot.y0,width:gx1-gx0,height:plot.y1-plot.y0});}
 band.style.cssText='fill:var(--muted,#6e6960);opacity:.08';
 const first=topChild(svg,g.items[0].el);if(first)svg.insertBefore(band,first);else svg.appendChild(band);
-for(const el of list)if(!g.items.some(it=>it.el===el)){remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}}
+// Keep bar colors intact: dimming can make the maximum paler than the hovered ordinary bar.
+}
 else{dash(ov,cx,plot.y0,cx,plot.y1,'var(--muted,#6e6960)');
 for(const it of g.items)if(it.el.tagName.toLowerCase()==='circle'){const r=Number(it.el.getAttribute('r'));if(r>0){remember(it.el,'r',it.el.getAttribute('r'));it.el.setAttribute('r',String(Math.round(r*1.5*10)/10));}}}
 if(horiz){for(const it of shown)dash(ov,it.b.x1,it.b.cy,it.b.x1,plot.y1,colorOf(it.el));}
 else{for(const it of shown){const right=it.el.getAttribute('data-axis')==='right';const circle=it.el.tagName.toLowerCase()==='circle';
 const ax=it.b.cx,ay=circle?it.b.cy:it.b.y0;const color=colorOf(it.el);const axisX=right?plot.x1:panelX0;
-dash(ov,axisX,ay,ax,ay,color);if(kind==='bar')dash(ov,ax,ay,ax,plot.y1,color);
-badge(ov,it.el.getAttribute('data-y')||'',right?axisX+6:axisX-6,ay,right?'start':'end',color,'#fff');}
-badge(ov,g.x,cx,plot.y1+12,'middle','var(--text-strong,#1f1f1f)','var(--card,#fff)');}
+dash(ov,axisX,ay,ax,ay,color);if(kind===nwChartKind.Bar)dash(ov,ax,ay,ax,plot.y1,color);
+}}
 showTip(g.x,shown.map(it=>rowOf(it.el)),e.clientX,e.clientY);};
+const radarMove=(svg,e)=>{const list=items(svg);if(!list.length)return;const p=toSvg(svg,e.clientX,e.clientY);if(!p)return;
+const boxes=list.map(el=>boxOf(svg,el));const plot=plotOf(svg,boxes);
+if(p.x<plot.x0-8||p.x>plot.x1+8||p.y<plot.y0-8||p.y>plot.y1+8){clear(svg);return;}
+let nearest=-1,dist=Infinity;for(let i=0;i<boxes.length;i++){const b=boxes[i];if(!b)continue;const d=(b.cx-p.x)**2+(b.cy-p.y)**2;if(d<dist){dist=d;nearest=i;}}
+if(nearest<0){clear(svg);return;}const dimension=list[nearest].getAttribute('data-x');const st=svg.__nwChart;
+if(st.key===dimension){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=dimension;active.add(svg);
+showTip(dimension,list.filter(el=>el.getAttribute('data-x')===dimension).map(rowOf),e.clientX,e.clientY);};
 const pieMove=(svg,e)=>{const target=e.target&&e.target.closest?e.target.closest('[data-x][data-y]'):null;if(!target||!svg.contains(target)){clear(svg);return;}
 const st=svg.__nwChart;if(st.key===target){placeTip(e.clientX,e.clientY);return;}clear(svg);st.key=target;active.add(svg);
 for(const el of items(svg)){if(el===target)continue;remember(el,'opacity',el.style.opacity);el.style.opacity='0.35';}
@@ -261,11 +384,40 @@ for(const t of svg.querySelectorAll('[data-pie-center]')){const v=swap[t.getAttr
 showTip(target.getAttribute('data-x')||'',[rowOf(target)],e.clientX,e.clientY);};
 const descOf=el=>{const dash=el.getAttribute('stroke-dasharray')||(el.style&&el.style.strokeDasharray)||'';
 return{tag:el.tagName.toLowerCase(),pct:el.hasAttribute('data-pct'),dashed:!!dash&&!/^\\s*none\\s*$/i.test(dash)};};
-const setup=svg=>{if(svg.__nwChart)return;const kind=nwInferKind(svg.getAttribute('data-chart'),items(svg).map(descOf));if(!kind)return;
+// Older radar widgets may lack data-chart, and the drawing model sometimes mislabels one as
+// "line". A radar is a set of closed polygons whose vertices sit on the annotated data points,
+// at least two of which cover different series. Line charts can put an area polygon through
+// their points too, but only one, so requiring two disjoint sets keeps those as line charts.
+const radarSeriesPolygons=svg=>{const marks=items(svg).filter(el=>el.tagName.toLowerCase()==='circle');
+if(new Set(marks.map(el=>el.getAttribute('data-x'))).size<3)return 0;const tol=4;const sets=[];
+for(const poly of svg.querySelectorAll('polygon')){const coords=String(poly.getAttribute('points')||'').trim().split(/[\\s,]+/).map(Number);
+if(coords.length<6||coords.length%2||!coords.every(Number.isFinite))continue;const used=new Set();let ok=true;
+for(let i=0;i<coords.length&&ok;i+=2){const hit=marks.findIndex((el,k)=>!used.has(k)
+&&Math.abs(Number(el.getAttribute('cx'))-coords[i])<=tol&&Math.abs(Number(el.getAttribute('cy'))-coords[i+1])<=tol);
+if(hit<0)ok=false;else used.add(hit);}
+if(ok)sets.push(used);}
+let found=0;for(let i=0;i<sets.length;i++)if(!sets.some((s,j)=>j!==i&&[...sets[i]].every(k=>s.has(k))))found+=1;
+return found;};
+// Concentric regular polygon grids are a radar-only construction: a multi-series area chart
+// has no such rings, so this stays false there.
+const hasRadarGrid=svg=>{const centers=[];for(const poly of svg.querySelectorAll('polygon')){
+const pts=nwPolyPoints(poly.getAttribute('points'));if(!pts)continue;const c=nwRegularCenter(pts);if(c)centers.push(c);}
+return centers.some((c,i)=>centers.some((o,j)=>j!==i&&Math.hypot(o[0]-c[0],o[1]-c[1])<=2));};
+// Same-dimension points of every series must lie on one ray through a shared centre.
+const hasRadarCenter=svg=>{const marks=items(svg).filter(el=>el.tagName.toLowerCase()==='circle');
+const groups=new Map();for(const el of marks){const x=el.getAttribute('data-x');const cx=Number(el.getAttribute('cx')),cy=Number(el.getAttribute('cy'));
+if(!Number.isFinite(cx)||!Number.isFinite(cy))continue;if(!groups.has(x))groups.set(x,[]);groups.get(x).push([cx,cy]);}
+if(groups.size<3)return false;return nwRadarCenter([...groups.values()].map(pts=>({pts})));};
+const setup=svg=>{if(svg.__nwChart)return;const declared=(svg.getAttribute('data-chart')||'').trim().toLowerCase();
+// Concentric regular polygon rings only exist on a radar. Without rings, require two series polygons
+// on shared rays, so a line chart's single area polygon never flips the kind.
+const radarGeom=hasRadarGrid(svg)||(radarSeriesPolygons(svg)>=2&&hasRadarCenter(svg));
+const hint=radarGeom?nwChartKind.Radar:declared;
+const kind=nwInferKind(hint,items(svg).map(descOf));if(!kind)return;
 if(svg.getAttribute('data-chart')!==kind)svg.setAttribute('data-chart',kind);
 svg.__nwChart={key:null,axisXs:verticalAxisXs(svg)};
 for(const t of [...svg.querySelectorAll('title')]){if(t.parentNode===svg&&!svg.hasAttribute('aria-label')){const s=(t.textContent||'').trim();if(s)svg.setAttribute('aria-label',s);}t.remove();}
-const move=e=>{if(kind==='pie')pieMove(svg,e);else axisMove(svg,kind,e);};
+const move=e=>{if(kind===nwChartKind.Pie)pieMove(svg,e);else if(kind===nwChartKind.Radar)radarMove(svg,e);else axisMove(svg,kind,e);};
 svg.addEventListener('pointermove',move);svg.addEventListener('pointerdown',move);svg.addEventListener('pointerleave',()=>clear(svg));};
 const run=()=>{for(const svg of document.querySelectorAll('svg'))if(!(svg.parentElement&&svg.parentElement.closest('svg')))setup(svg);};
 const clearAll=()=>{for(const svg of [...active])clear(svg);hideTip();};
@@ -301,8 +453,36 @@ export const buildWidgetBaselineStyle = (): string => {
   const aliasBlock = COLOR_ALIASES
     .map(([alias, source]) => `${alias}:var(${source})`)
     .join(';');
-  return `:root{${aliasBlock}}${BASELINE_EXTRA_STYLES}`;
+  // 规范正文（resources/widget-guidelines）引用的 --viz-* 契约：
+  // 语义别名随主题自动跟随，色阶按主题镜像翻转（见 VIZ_PALETTE 注释）。
+  const vizBlock = [
+    buildVizSemanticDeclarations(),
+    buildVizRampDeclarations(),
+  ].filter(Boolean).join(';');
+  const vizDarkBlock = buildVizRampDarkDeclarations();
+  return `:root{${aliasBlock};${vizBlock}}`
+    + `[data-viz-theme="dark"]{${vizDarkBlock}}`
+    + BASELINE_EXTRA_STYLES;
 };
+
+/**
+ * `data-viz-theme` 属性维护（2026-12-03）。
+ *
+ * 规范正文按 `--viz-*` 写配色，色阶的深浅两套由上面的 CSS 按属性切换。属性由本脚本
+ * 维护：先按浅色初始化，之后跟随父页面已经在发的 `openclaw:widget-theme` 消息
+ * （`CanvasWidgetCard` 推送时带 `mode`）。这样模型只写一份颜色，主题切换自动生效。
+ *
+ * 在没有父窗口（单独打开文档）时不监听，保持浅色默认值。
+ */
+const VIZ_THEME_SCRIPT = `<script data-nextwork-widget-viz-theme>(()=>{
+const set=m=>{document.documentElement.setAttribute('data-viz-theme',m==='dark'?'dark':'light');};
+set('light');
+if(!window.parent||window.parent===window)return;
+addEventListener('message',event=>{
+if(event.source!==window.parent)return;
+const data=event.data;
+if(data&&data.type==='openclaw:widget-theme'&&(data.mode==='light'||data.mode==='dark'))set(data.mode);
+});})();</script>`;
 
 /**
  * 把基线样式注入引擎产出的文档。
@@ -312,7 +492,7 @@ export const buildWidgetBaselineStyle = (): string => {
  */
 export const injectWidgetBaseline = (html: string): string => {
   if (!html) return html;
-  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
+  const styleTag = `<style data-nextwork-widget-baseline>${buildWidgetBaselineStyle()}</style>${VIZ_THEME_SCRIPT}${SVG_NO_UPSCALE_SCRIPT}${CHART_HOVER_SCRIPT}`;
   const headClose = html.lastIndexOf('</head>');
   if (headClose === -1) {
     return `${styleTag}${html}`;

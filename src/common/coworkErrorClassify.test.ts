@@ -147,6 +147,22 @@ test('lifecycle: a run killed by the engine startup watchdog maps to the cron se
     .toBe('isolated agent setup timed out before runner start');
 });
 
+// 2026-12-03 测试反馈（诊断包 钉钉私聊 e9832650 10:48）：定时任务归属的数字员工在前
+// 一天被删除，到点连败 4 次后触发「自动更换模型重试」，第 5 次仍以同一句话失败 ——
+// 引擎在调用模型之前就拒绝了这一轮，换模型救不了。这句此前规则表一条都不认，
+// 落进兜底被改写成 Unknown，技术详情直透一串 agentId。
+test('lifecycle: a run rejected because its owning agent was deleted maps to the agent-deleted copy', () => {
+  // 引擎准入检查的固定措辞（run-receipt-store 的 assertCronRunReceiptCurrent）。
+  expect(classifyError('cron job agent is unavailable: dc864719-943b-4aa4-8a84-78cb988ef9c8'))
+    .toBe('coworkErrorCronAgentDeleted');
+  // 大小写不应改变结论。
+  expect(classifyError('Cron job agent is unavailable: main')).toBe('coworkErrorCronAgentDeleted');
+  // ⚠️ 只认完整词组：单独的 `unavailable` 属于别的判据（模型/渠道不可用那几条），
+  // 不能被这里抢走。
+  expect(classifyError('This automation uses x/y but the local provider preflight failed at http://127.0.0.1:1/v1. The candidate is unavailable for this run'))
+    .not.toBe('coworkErrorCronAgentDeleted');
+});
+
 // 上条的边界：这条规则只认「isolated agent + 准备阶段」的完整词组，不能把相邻的
 // 超时 / 运行时判据抢过来 —— 那些各有各的 key 与处置（换模型 / 自动重跑 / 立刻报错）。
 test('lifecycle: the cron setup timeout rule does not steal neighbouring timeout or runtime verdicts', () => {

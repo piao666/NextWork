@@ -12,7 +12,7 @@ import type {
   PluginHookBeforeToolCallResult,
   PluginHookToolRequesterContext,
 } from "../plugins/types.js";
-import type { SkillSnapshot, SkillTelemetrySource, SkillUsagePath } from "../skills/types.js";
+import type { SkillEntry, SkillSnapshot, SkillTelemetrySource, SkillUsagePath } from "../skills/types.js";
 import type { AgentTool } from "./runtime/index.js";
 import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
 
@@ -58,6 +58,8 @@ export type HookContext = {
   allocateToolOutcomeOrdinal?: (toolCallId?: string) => number;
   skillsSnapshot?: SkillSnapshot;
   skillUsagePaths?: SkillUsagePath[];
+  /** 本轮实际加载的全部技能；记账在快照里查不到时按它兜底（见 agent-tools.ts 的说明）。 */
+  loadedSkillEntries?: SkillEntry[];
   skillCommand?: {
     commandName: string;
     skillFile?: string;

@@ -9,7 +9,7 @@ const { checkPortableGitHealth } = require('./setup-mingit.js');
 const repoRoot = path.join(__dirname, '..');
 const packageVersion = require('../package.json').version;
 const unpackedDir = path.join(repoRoot, 'release', 'win-unpacked');
-const productExe = 'NextWork.exe';
+const productExe = 'KoniKoni.exe';
 const portableGitRoot = path.join(unpackedDir, 'resources', 'mingit');
 const portableGitBashCandidates = [
   path.join(portableGitRoot, 'bin', 'bash.exe'),
@@ -139,9 +139,9 @@ const versionInfo = JSON.parse(execFileSync(
   ],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
 ));
-if (versionInfo.FileDescription !== 'NextWork' || versionInfo.ProductName !== 'NextWork'
-  || versionInfo.CompanyName !== 'NextWork' || versionInfo.FileVersion !== `${packageVersion}.0`) {
-  fail(`NextWork.exe has incorrect release metadata: ${JSON.stringify(versionInfo)}`);
+if (versionInfo.FileDescription !== 'KoniKoni' || versionInfo.ProductName !== 'KoniKoni'
+  || versionInfo.CompanyName !== 'KoniKoni' || versionInfo.FileVersion !== `${packageVersion}.0`) {
+  fail(`KoniKoni.exe has incorrect release metadata: ${JSON.stringify(versionInfo)}`);
 }
 
 console.log(`[VerifyWinSign] verified ${signatures.length} signed exe/dll file(s) in release/win-unpacked.`);

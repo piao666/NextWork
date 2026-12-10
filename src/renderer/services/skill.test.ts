@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { Skill } from '../types/skill';
+import { MarketplaceSkill, Skill } from '../types/skill';
 import { authService } from './auth';
 import {
   containsChinese,
@@ -8,6 +8,8 @@ import {
   isClassNameLike,
   isHiddenCSkill,
   isUsableSourceUrl,
+  isYoudaoImportSource,
+  isYoudaoMarketplaceSkill,
   normalizeMarketplaceSkillLocalization,
   resolveInstalledSkillNameParts,
   resolveInstalledSkillNameSync,
@@ -51,6 +53,9 @@ afterEach(() => {
     installedKitSkillDescriptions: Map<string, unknown>;
     llmNameZhByKey: Map<string, string>;
     llmDescZhBySkillId: Map<string, string>;
+    goalZhByProposalId: Map<string, string>;
+    goalSourceByProposalId: Map<string, string>;
+    goalTranslateInFlightIds: Set<string>;
     llmRawByKey: Map<string, string>;
     llmFallbackInFlight: unknown;
     skills: unknown[];
@@ -62,6 +67,9 @@ afterEach(() => {
   svc.installedKitSkillDescriptions.clear();
   svc.llmNameZhByKey.clear();
   svc.llmDescZhBySkillId.clear();
+  svc.goalZhByProposalId.clear();
+  svc.goalSourceByProposalId.clear();
+  svc.goalTranslateInFlightIds.clear();
   svc.llmRawByKey.clear();
   svc.llmFallbackInFlight = null;
   svc.skills = [];
@@ -428,6 +436,185 @@ describe('ensureLlmFallbackTranslations (通用大模型翻译兜底 /api/transl
     expect(translateCalls(fetchMock)).toHaveLength(0);
   });
 
+  // 2026-12-07（测试机 1.2.2：待处理卡片的描述变成整段英文）：改动前写出的存量提案 `goal`
+  // 是英文，卡片原样显示。这里把它们送 /api/translate 补译，按提案 id 缓存。
+  test('ensureGoalTranslations：英文 goal 补译并按提案 id 缓存；中文 / 已译的不重复提交', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        code: 200,
+        data: { [englishGoal]: '补上表格边框恢复步骤：用户因文档没有表格边框退回成稿之后。' },
+      },
+    }));
+    stubApiFetch(fetchMock);
+    const rerender = vi.fn();
+    skillService.onNameTranslationsUpdated(rerender);
+
+    await skillService.ensureGoalTranslations([
+      { id: 'p-english', goal: englishGoal },
+      { id: 'p-chinese', goal: '交付前强制跑几何校验。' },
+      { id: 'p-blank', goal: '   ' },
+    ]);
+
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(JSON.parse(translateCalls(fetchMock)[0].body!)).toEqual({
+      texts: [englishGoal],
+      targetLang: 'zh',
+    });
+    expect(skillService.getGoalZh('p-english')).toBe(
+      '补上表格边框恢复步骤：用户因文档没有表格边框退回成稿之后。',
+    );
+    expect(skillService.getGoalZh('p-chinese')).toBeUndefined();
+    expect(rerender).toHaveBeenCalledTimes(1);
+
+    // 已有译文：不再提交。
+    await skillService.ensureGoalTranslations([{ id: 'p-english', goal: englishGoal }]);
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+  });
+
+  // 2026-12-08（测试机 1.2.3：同一条待处理提案的描述几次进出工坊后文案不一样）：
+  // `ensureGoalTranslations` 只在请求**成功返回后**才登记译文，而工坊页每次读到提案详情
+  // （挂载 / 弹窗预读 / 8 秒补读 / 切标签重挂）都会调它一次 ⇒ 同一句英文在上一发还没回来
+  // 时又被提交，机器翻译每次措辞不同，卡片跟着最后一次译文变。
+  // 现场：09:21:41~09:22:32 同一句 goal 提交 6 次、返回 3 次、三版中文各不相同。
+  // 口径（算法，霍佳彤转述）：版本号不变的提案，描述不建议每次不同。
+  test('ensureGoalTranslations：上一发还在途时不重复提交，后到的调用复用同一份译文', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async () => {
+      await gate;
+      return {
+        ok: true,
+        status: 200,
+        data: { code: 200, data: { [englishGoal]: '补上表格边框恢复步骤。' } },
+      };
+    });
+    stubApiFetch(fetchMock);
+
+    const first = skillService.ensureGoalTranslations([{ id: 'p-in-flight', goal: englishGoal }]);
+    // 第一发还挂在接口上，此时又读到一次详情。
+    const second = skillService.ensureGoalTranslations([{ id: 'p-in-flight', goal: englishGoal }]);
+    release();
+    await Promise.all([first, second]);
+
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(skillService.getGoalZh('p-in-flight')).toBe('补上表格边框恢复步骤。');
+  });
+
+  // 口径的另一半：版本号变了，描述才跟着变。「修改」提案后版本号 +1 但提案 id 不变、`goal`
+  // 原文变了 —— 此时必须重译，不能把旧版本的译文挂到新版本上。
+  test('ensureGoalTranslations：同一提案的 goal 原文变了（修改后版本号 +1）会重新翻译', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const goalV1 = 'Add the table-border recovery observed when the user rejected a document.';
+    const goalV2 = 'Add the table-border recovery and keep header rows on every page.';
+    const fetchMock = vi.fn(async (init: { body: string }) => {
+      const text = (JSON.parse(init.body) as { texts: string[] }).texts[0];
+      return { ok: true, status: 200, data: { code: 200, data: { [text]: `译文：${text.length}` } } };
+    });
+    stubApiFetch(fetchMock);
+
+    await skillService.ensureGoalTranslations([{ id: 'p-same-id', goal: goalV1 }]);
+    const v1Zh = skillService.getGoalZh('p-same-id');
+    expect(v1Zh).toBeTruthy();
+
+    // 版本号没变：原文相同，不再提交、译文不变。
+    await skillService.ensureGoalTranslations([{ id: 'p-same-id', goal: goalV1 }]);
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(skillService.getGoalZh('p-same-id')).toBe(v1Zh);
+
+    // 版本号变了：原文不同，重新翻译并换成新译文。
+    await skillService.ensureGoalTranslations([{ id: 'p-same-id', goal: goalV2 }]);
+    expect(translateCalls(fetchMock)).toHaveLength(2);
+    expect(JSON.parse(translateCalls(fetchMock)[1].body!).texts).toEqual([goalV2]);
+    expect(skillService.getGoalZh('p-same-id')).not.toBe(v1Zh);
+    expect(skillService.getGoalZh('p-same-id')).toBe(`译文：${goalV2.length}`);
+  });
+
+  // 「每次翻译前先判断，翻过的不要重复翻译」（2026-12-08 用户）：译文落地后，之后每一次
+  // 调用都必须直接命中缓存 —— 不发请求，也不改文案。这里连续模拟 5 次进出工坊。
+  test('ensureGoalTranslations：已有译文后重复调用不再发请求，文案保持不变', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      return { ok: true, status: 200, data: { code: 200, data: { [englishGoal]: `第 ${calls} 版译文` } } };
+    });
+    stubApiFetch(fetchMock);
+
+    await skillService.ensureGoalTranslations([{ id: 'p-stable', goal: englishGoal }]);
+    const first = skillService.getGoalZh('p-stable');
+    expect(first).toBe('第 1 版译文');
+
+    for (let round = 0; round < 5; round += 1) {
+      await skillService.ensureGoalTranslations([{ id: 'p-stable', goal: englishGoal }]);
+    }
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(skillService.getGoalZh('p-stable')).toBe(first);
+  });
+
+  test('ensureGoalTranslations：同一批里同一个提案出现两次只提交一次', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: { code: 200, data: { [englishGoal]: '补上表格边框恢复步骤。' } },
+    }));
+    stubApiFetch(fetchMock);
+
+    await skillService.ensureGoalTranslations([
+      { id: 'p-dup', goal: englishGoal },
+      { id: 'p-dup', goal: englishGoal },
+    ]);
+
+    expect(translateCalls(fetchMock)).toHaveLength(1);
+    expect(JSON.parse(translateCalls(fetchMock)[0].body!).texts).toEqual([englishGoal]);
+  });
+
+  // 在途去重不能把失败「粘住」：这一发没翻出中文（或接口失败）后，下次读到详情还要能重试。
+  test('ensureGoalTranslations：在途的一发没翻出中文时，后续调用仍可重试', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    const englishGoal = 'Add the table-border recovery observed when the user rejected a document.';
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 200, data: { code: 200, data: { [englishGoal]: englishGoal } } })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        data: { code: 200, data: { [englishGoal]: '补上表格边框恢复步骤。' } },
+      });
+    stubApiFetch(fetchMock);
+
+    await skillService.ensureGoalTranslations([{ id: 'p-retry', goal: englishGoal }]);
+    expect(skillService.getGoalZh('p-retry')).toBeUndefined();
+
+    await skillService.ensureGoalTranslations([{ id: 'p-retry', goal: englishGoal }]);
+    expect(translateCalls(fetchMock)).toHaveLength(2);
+    expect(skillService.getGoalZh('p-retry')).toBe('补上表格边框恢复步骤。');
+  });
+
+  test('ensureGoalTranslations：未登录不调接口；接口未翻出中文不冒充译文', async () => {
+    vi.mocked(authService.getAccessToken).mockReturnValue(null);
+    const fetchMock = vi.fn();
+    stubApiFetch(fetchMock);
+    await skillService.ensureGoalTranslations([{ id: 'p-x', goal: 'English only.' }]);
+    expect(translateCalls(fetchMock)).toHaveLength(0);
+
+    vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
+    stubApiFetch(vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: { code: 200, data: { 'English only.': 'English only.' } },
+    })));
+    await skillService.ensureGoalTranslations([{ id: 'p-x', goal: 'English only.' }]);
+    expect(skillService.getGoalZh('p-x')).toBeUndefined();
+  });
+
   test('超过 20 条按每批 20 条分批提交（无标点名字走整串批次）', async () => {
     vi.mocked(authService.getAccessToken).mockReturnValue('test-token');
     const results: Record<string, string> = {};
@@ -672,5 +859,71 @@ describe('isHiddenCSkill', () => {
     expect(isHiddenCSkill('web-search', 'Web Search')).toBe(false);
     expect(isHiddenCSkill('notepads-pro', 'Notepads Pro')).toBe(false);
     expect(isHiddenCSkill('openai-whisper', 'OpenAI Whisper')).toBe(false);
+  });
+});
+
+describe('isYoudaoMarketplaceSkill / isYoudaoImportSource（有道来源过滤）', () => {
+  // 【2026-12-08 用户口径】「只要是 youdao 安装、搜索，都要做过滤」，范围是「只要包含 youdao」。
+  // 参与判定：下载地址 url，以及来源信息 source.from / source.url / source.author，任一命中即算。
+  // 技能名与描述不参与（那是技能内容）。
+  const base: MarketplaceSkill = { id: 'some-skill', name: 'Some Skill', description: '', url: '', version: '1.0.0', source: { from: '', url: '' } };
+
+  test('来源的 from / url / author 任一字段包含 youdao 即过滤（不分大小写）', () => {
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'youdao', url: '' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'netease-youdao', url: '' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: 'https://youdao.example.com/a.zip' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: '', author: 'Youdao Team' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'GITHUB', url: '', author: 'youdaonote' } })).toBe(true);
+  });
+
+  test('下载地址包含 youdao 即过滤——这是「是不是 youdao 下载的」最直接的依据', () => {
+    expect(isYoudaoMarketplaceSkill({ ...base, url: 'https://youdao.example.com/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } })).toBe(true);
+    expect(isYoudaoMarketplaceSkill({ ...base, url: 'https://cdn.YOUDAO.com/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } })).toBe(true);
+    // 来源信息完全缺失、只有下载地址时，也照样能拦住
+    expect(isYoudaoMarketplaceSkill({ url: 'https://youdao.example.com/skill.zip' })).toBe(true);
+  });
+
+  test('下载地址与来源都不含 youdao 的技能不过滤——名字、描述不参与判定', () => {
+    // 名字/描述里提到有道不算：那是技能内容，按内容过滤会误伤无关技能
+    const mentionsYoudaoInContent: MarketplaceSkill = { ...base, name: 'Youdao Note Helper', description: '有道云笔记导出', url: 'https://example.com/a.zip', source: { from: 'Github', url: 'https://github.com/a/b' } };
+    expect(isYoudaoMarketplaceSkill(mentionsYoudaoInContent)).toBe(false);
+    // 下载地址与来源里都没有 youdao 字样：不过滤
+    const noYoudaoAnywhere: MarketplaceSkill = { ...base, url: 'https://ydschool-video.nosdn.127.net/skill.zip', source: { from: 'Github', url: 'https://github.com/a/b' } };
+    expect(isYoudaoMarketplaceSkill(noYoudaoAnywhere)).toBe(false);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: 'Github', url: 'https://github.com/openai/whisper' } })).toBe(false);
+  });
+
+  test('下载地址与来源信息都缺失时不误判', () => {
+    expect(isYoudaoMarketplaceSkill({ source: undefined })).toBe(false);
+    expect(isYoudaoMarketplaceSkill({})).toBe(false);
+    expect(isYoudaoMarketplaceSkill({ ...base, source: { from: '', url: '' } })).toBe(false);
+  });
+
+  test('手动导入的来源地址包含 youdao 即拦截', () => {
+    expect(isYoudaoImportSource('https://github.com/youdao/foo')).toBe(true);
+    expect(isYoudaoImportSource('https://YD-YOUDAO.example.com/skill.zip')).toBe(true);
+    expect(isYoudaoImportSource('https://github.com/openai/whisper')).toBe(false);
+    expect(isYoudaoImportSource('')).toBe(false);
+  });
+
+  // 入口过滤：技能市场（列表/搜索/安装）与数字员工的技能列表都读 fetchMarketplaceSkills
+  // 这一份缓存。后端提醒「两处来源一致要同步过滤」——在这一处过滤，两边拿到的就是同一份。
+  test('fetchMarketplaceSkills 取回的列表不含有道的技能（按来源信息或下载地址）', async () => {
+    const market = [
+      { id: 'plain-skill', name: 'Plain Skill', description: '', url: 'https://example.com/a.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/plain-skill' } },
+      { id: 'youdao-openpods', name: 'OpenPods', description: '', url: 'https://example.com/b.zip', version: '1.0.0', source: { from: 'netease-youdao', url: 'https://github.com/youdao/openpods' } },
+      { id: 'youdao-author', name: 'Note Sync', description: '', url: 'https://example.com/c.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/note-sync', author: 'Youdao' } },
+      // 来源信息看起来是普通 GitHub，但安装包从 youdao 的地址下载
+      { id: 'youdao-download', name: 'Downloaded From Youdao', description: '', url: 'https://youdao-cdn.example.com/d.zip', version: '1.0.0', source: { from: 'Github', url: 'https://github.com/a/d' } },
+    ];
+    const fetchMarketplace = vi.fn(async () => ({
+      success: true,
+      data: JSON.stringify({ data: { marketplace: market, marketTags: [] } }),
+    }));
+    vi.stubGlobal('window', { electron: { skills: { fetchMarketplace } } } as unknown as Window);
+
+    const result = await skillService.fetchMarketplaceSkills(true);
+
+    expect(result.skills.map(skill => skill.id)).toEqual(['plain-skill']);
   });
 });

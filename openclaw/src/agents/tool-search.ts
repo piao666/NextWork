@@ -1,9 +1,12 @@
 /** Tool Search catalog compaction for large OpenClaw, MCP, and client tool inventories. */
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { Type } from "typebox";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { HookContext } from "./agent-tools.before-tool-call.js";
+import { asToolParamsRecord } from "./tools/common.js";
+import { ToolInputError } from "./tool-input-error.js";
 import type { AgentToolResult, AgentToolUpdateCallback } from "./runtime/index.js";
 import type { ToolDefinition } from "./sessions/index.js";
 import { resolveToolResultFailureKind } from "./tool-result-error.js";
@@ -45,6 +48,7 @@ import {
   TOOL_SEARCH_CONTROL_TOOL_NAMES,
   TOOL_SEARCH_RAW_TOOL_NAME,
   type ToolSearchCatalogRef,
+  type ToolSearchCatalogSession,
   type ToolSearchMode,
   type ToolSearchToolContext,
 } from "./tool-search-types.js";
@@ -209,7 +213,28 @@ function shouldExposeControlTool(name: string, mode: ToolSearchMode): boolean {
   return false;
 }
 
-/** Replace visible tools with Tool Search controls and register hidden catalog entries. */
+/**
+ * 目标工具是否有必填参数（2026-12-09，算法侧回复文档 3.2 的修正）。
+ *
+ * `tool_call` 只收到 `id`、没带任何参数时，只有当目标工具**确实需要参数**，才提示模型
+ * 「参数要放在 args 里」。不需要参数的工具，只传 id 就是合法调用，不能拦。
+ *
+ * 参数结构是 JSON Schema（目录条目的 `parameters`）：`required` 是非空数组即有必填参数。
+ * 拿不到结构、或结构不是对象时，按「没有必填参数」处理 —— 宁可放行交给目标工具自己
+ * 报错，也不凭猜测拦截。
+ * 按 id 或 name 在目录里找条目，与 readToolSearchCallArgs 认选择器的方式一致。
+ */
+function catalogToolHasRequiredParameters(
+  catalog: ToolSearchCatalogSession,
+  idOrName: string,
+): boolean {
+  const entry = catalog.entries.find((candidate) => candidate.id === idOrName || candidate.name === idOrName);
+  if (!entry?.parameters) {
+    return false;
+  }
+  const required = isRecord(entry.parameters) ? entry.parameters.required : undefined;
+  return Array.isArray(required) && required.length > 0;
+}
 export function applyToolSearchCatalog(params: {
   tools: AnyAgentTool[];
   config?: OpenClawConfig;
@@ -368,11 +393,24 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
     {
       name: TOOL_CALL_RAW_TOOL_NAME,
       label: "Tool Call",
-      description: "Call an exact Tool Search result id or name through OpenClaw.",
+      // 2026-12-09（算法侧回复文档 3.1；现场：Mac 测试机会话 4cbe8ea8，kimi-k3.1-pro）：
+      // 说明里写明「目标工具的参数必须放在 args 里」并给出示例。此前只有一句「通过
+      // OpenClaw 调用某个工具」，模型只能从参数结构里自己猜怎么装参数；kimi-k3.1-pro
+      // 在这个结构上稳定地把 args 丢掉（同会话 21 次调用全部只有 id），别的模型不受影响。
+      description:
+        "Call an exact Tool Search result id or name through OpenClaw. " +
+        "Target tool arguments MUST be placed inside the `args` object. " +
+        "Example: {\"id\": \"web_search\", \"args\": {\"query\": \"latest news\"}}. " +
+        "Use tool_describe first if you don't know the target tool's parameter names.",
       parameters: Type.Object({
         id: Type.String({ description: "Tool search result id or tool name." }),
         args: Type.Optional(
-          Type.Record(Type.String(), Type.Unknown(), { description: "Tool input." }),
+          Type.Record(Type.String(), Type.Unknown(), {
+            description:
+              "Target tool's input arguments. REQUIRED when the target tool has parameters. " +
+              "Example: for web_search, pass {\"query\": \"search term\"} here. " +
+              "Omit only when the target tool truly requires no input.",
+          }),
         ),
       }),
       prepareArguments: prepareToolSearchDispatcherArguments,
@@ -383,6 +421,27 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
         onUpdate?: AgentToolUpdateCallback,
       ): Promise<AgentToolResult<unknown>> => {
         const call = readToolSearchCallArgs(args, resolveCatalog(ctx));
+        // 2026-12-09（算法侧回复文档 3.2）：模型只传了 `id`、一个目标参数都没带时，直接
+        // 告诉它正确的调用格式，不再把空参数转给目标工具。此前它收到的是目标工具的报错
+        //（`web_search: query: must have required property 'query'`），会以为是搜索服务坏了，
+        // 于是用同样的格式反复重试；现场连续 12 条失败、整轮被系统停止。
+        //
+        // ⚠️ 必须同时满足「目标工具**有必填参数**」。只传 id、不带参数，对不需要参数的工具
+        // 是合法调用；算法文档 3.2 的建议代码只看「包装层有没有参数键」，会把这类调用一并
+        // 拦下（同文件既有 36 条用例靠「只传 id」验证目标工具各自的报错处理，全部会被截胡）。
+        // args 里有参数、只是缺了某个必填项的情形，仍由目标工具如实报错。
+        if (isRecord(call.input) && Object.keys(call.input).length === 0) {
+          const rawParams = asToolParamsRecord(args);
+          const noWrapperArgs = !rawParams.args && !rawParams.input && !rawParams.parameters;
+          if (noWrapperArgs && catalogToolHasRequiredParameters(resolveCatalog(ctx), call.id)) {
+            throw new ToolInputError(
+              `tool_call received only an id "${call.id}" without any target tool arguments. `
+              + `Target tool arguments MUST be wrapped in the "args" object, `
+              + `like: {"id": "${call.id}", "args": { /* target tool params */ }}. `
+              + `Use tool_describe("${call.id}") to see the required parameter schema.`,
+            );
+          }
+        }
         try {
           const callResult = await runtime.call(call.id, call.input, {
             parentToolCallId: toolCallId,

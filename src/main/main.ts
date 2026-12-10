@@ -52,6 +52,7 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
+import { BrandMigrationPhase } from '../shared/branding/migration';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -211,9 +212,10 @@ import { registerDistillationHandlers } from './agentDistillation/integration';
 import { AgentManager } from './agentManager';
 import { ALL_APP_NAMES, APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
+import { configureAppStorage, getAppStoragePaths } from './appStorage';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
-import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
+import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, migrateAutoLaunchBranding, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
@@ -393,6 +395,8 @@ import {
   AuthSessionManager,
   resolveAuthSessionStatusFromError,
 } from './libs/authSessionManager';
+import { resolveMigratedBrandPath } from './libs/brandDataMigration';
+import { setBrandMigrationState, takeBrandMigrationWindow } from './libs/brandMigrationWindow';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
 import {
@@ -516,15 +520,13 @@ import {
   buildArtifactIdentityClientSourceKey,
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
-import { composesImageEditLocally, ImageEditingService,ImageEditResultError } from './libs/imageEditing';
+import { composesImageEditLocally, ImageEditingService, ImageEditResultError } from './libs/imageEditing';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
 import { KnowledgeAuditCoordinator } from './libs/knowledgeAudit/knowledgeAuditCoordinator';
 import { KnowledgeAuditModelClient } from './libs/knowledgeAudit/knowledgeAuditModelClient';
 import { KnowledgeExtractionModelClient } from './libs/knowledgeAudit/knowledgeExtractionModelClient';
 import { KnowledgeAuditStore } from './libs/knowledgeAudit/localKnowledgeStore';
 import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
-import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
-import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -533,11 +535,13 @@ import {
   resolveLobsterBrowserMcpStdioLaunch,
 } from './libs/lobsterBrowserMcpServer';
 import { exportLogsZip } from './libs/logExport';
-import { buildWorkshopScanLogReport } from './libs/workshopScanLogExport';
 import {
   planMacIconCacheReset,
   scheduleMacIconCacheReset,
 } from './libs/macIconCacheReset';
+import { createMacLegacyRetirementStartupGate } from './libs/macLegacyAppRetirement';
+import { clearMainAgentWorkingDirectory } from './libs/mainAgentWorkingDirectoryMigration';
+import { buildMainWindowContentSecurityPolicy } from './libs/mainWindowContentSecurityPolicy';
 import {
   createDevelopmentMainWindowLoadRecovery,
   type DevelopmentMainWindowLoadRecovery,
@@ -551,9 +555,11 @@ import {
   scheduleDingtalkDwsLogout,
 } from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
-import { clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
+import { clearMediaTaskDurationsForSession as clearMediaTaskDurationsForSessionIn, clearMediaTaskFileNamesForSession as clearMediaTaskFileNamesForSessionIn, readMediaTaskRequestedDurationSeconds as readMediaTaskRequestedDurationSecondsIn, rememberMediaTaskFileName as rememberMediaTaskFileNameIn, rememberMediaTaskRequestedDurationSeconds as rememberMediaTaskRequestedDurationSecondsIn, withMediaTaskRequestedFileName as withMediaTaskRequestedFileNameFrom } from './libs/mediaTaskFileNames';
+import { buildVideoDurationReportLines, readMp4DurationSeconds, readRequestedVideoDurationSeconds } from './libs/mediaVideoDuration';
 import { authorizeDesktopMemoryWrite } from './libs/memoryAuthorization';
 import { createMemoryService, registerMemoryIpcHandlers } from './libs/memoryService';
+import resolveNewSessionWorkingDirectory from './libs/newSessionWorkingDirectory';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
@@ -583,11 +589,11 @@ import {
   ConfigWorkloadState,
   shouldDeferHardCapForHealthyTurns,
 } from './libs/openclawConfigObservation';
+import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   OpenClawConfigSyncDeferral,
   shouldDeferConfigSyncForGatewayStartup,
 } from './libs/openclawConfigSyncDeferral';
-import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
   onHardRestartSettled,
@@ -649,6 +655,12 @@ import {
   ShareDeploymentAccessSyncOperation,
   ShareDeploymentOperationCoordinator,
 } from './libs/shareDeployment/shareDeploymentOperationCoordinator';
+import {
+  createChangeThrottledLogger,
+  describeUserSkillDirectory,
+  readManagedSkillLimitsFromConfig,
+  SKILL_LOAD_DIAG_TAG,
+} from './libs/skillLoadDiagnostics';
 import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
@@ -665,7 +677,6 @@ import { createTianwenAutoConnector } from './libs/tianwen/tianwenAutoConnect';
 import { deleteKbDocument, downloadKbDocument, listKbDocuments, uploadFileToKb } from './libs/tianwen/tianwenClient';
 import { getTianwenConfig } from './libs/tianwen/tianwenConfigStore';
 import { applyUpdateProfilePrefCarryover } from './libs/updateProfilePrefCarryover';
-import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import {
   getInstallDirectory,
   isInsideInstallDirectory,
@@ -718,7 +729,6 @@ import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
   registerSkinElectronIntegration,
-  SKIN_PRIVILEGED_SCHEME,
   SkinRuntimeController,
 } from './skins';
 import { SqliteStore } from './sqliteStore';
@@ -734,19 +744,6 @@ import {
   resolveInitialAppWindowState,
 } from './windowState';
 import { createWindowStatePersistManager } from './windowStatePersist';
-
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: ArtifactPreviewProtocol.LocalFile,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      stream: true,
-    },
-  },
-  SKIN_PRIVILEGED_SCHEME,
-]);
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -2351,7 +2348,7 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
 // 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
 // resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
 // 各写一份路径迟早会漂。
-const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
+const resolveDefaultProjectDirectory = (): string => getAppStoragePaths().project;
 
 /**
  * 检查（必要时**创建**）工作目录，并把「这次真的新建了哪几级」一并返回。
@@ -2482,15 +2479,11 @@ const savePngWithDialog = async (
 };
 
 function configureUserDataPath(): void {
-  const appDataPath = app.getPath('appData');
-  const preferredUserDataPath = path.join(appDataPath, APP_NAME);
-
-  app.setPath('userData', preferredUserDataPath);
-  console.log(`[Main] userData path set: ${preferredUserDataPath}`);
+  configureAppStorage();
 }
 
 function cleanupStaleDisplayNameUserDataPath(): void {
-  if (PRODUCT_NAME === APP_NAME) {
+  if (path.join(app.getPath('appData'), PRODUCT_NAME) === app.getPath('userData')) {
     return;
   }
 
@@ -2518,7 +2511,7 @@ function cleanupStaleDisplayNameUserDataPath(): void {
 const ensureDevAgentAuthProfiles = (): void => {
   if (
     process.env.NODE_ENV !== 'development'
-    || (APP_NAME !== 'NextWorkDev' && APP_NAME !== 'NextWorkDevProd')
+    || (APP_NAME !== 'KoniKoniDev' && APP_NAME !== 'KoniKoniDevProd')
   ) {
     return;
   }
@@ -2531,7 +2524,7 @@ const ensureDevAgentAuthProfiles = (): void => {
       path.join(appDataPath, 'NextClaw Dev', 'openclaw', 'state', 'agents', 'main', 'agent', 'auth-profiles.json'),
     ];
     const sourcePath = sourceCandidates.find(candidate => fs.existsSync(candidate));
-    const targetDir = path.join(appDataPath, APP_NAME, 'openclaw', 'state', 'agents', 'main', 'agent');
+    const targetDir = path.join(app.getPath('userData'), 'openclaw', 'state', 'agents', 'main', 'agent');
     const targetPath = path.join(targetDir, 'auth-profiles.json');
 
     if (!sourcePath) {
@@ -2700,7 +2693,7 @@ if (disableGpu) {
   app.commandLine.appendSwitch('disable-gpu');
   app.commandLine.appendSwitch('disable-software-rasterizer');
   // 禁用硬件加速
-  app.disableHardwareAcceleration();
+  if (!app.isReady()) app.disableHardwareAcceleration();
 }
 if (enableVerboseLogging) {
   app.commandLine.appendSwitch('enable-logging');
@@ -2711,7 +2704,7 @@ if (remoteDebuggingPort) {
 }
 
 // 配置网络服务
-app.on('ready', () => {
+void app.whenReady().then(() => {
   // 配置网络服务重启策略
   app.configureHostResolver({
     enableBuiltInResolver: true,
@@ -2953,6 +2946,28 @@ const waitForExpectedAutoLaunchStatus = async (expectedEnabled: boolean): Promis
   return lastStatus;
 };
 
+/**
+ * 【2026-12-08】技能目录与加载上限的对照留痕（判据 `[SkillLoadDiag] skills dir`）。
+ *
+ * 上限取**引擎配置文件里实际写着的值**，不取客户端常量：配置没写进去时，这里会
+ * 直接显示「limit=200 (engine default)」并列出会被截掉的技能，不用再去测试机取
+ * 配置文件。引擎重启会反复触发，按结果限频（同一结果 10 分钟内不重复）。
+ */
+const shouldLogSkillLoadDiagDirectory = createChangeThrottledLogger(10 * 60 * 1000);
+const logSkillLoadDiagDirectory = (configPath: string): void => {
+  try {
+    const limits = readManagedSkillLimitsFromConfig(configPath).limits;
+    const summary = describeUserSkillDirectory(
+      path.join(app.getPath('userData'), 'SKILLs'),
+      limits?.maxSkillsLoadedPerSource,
+    );
+    if (!shouldLogSkillLoadDiagDirectory(summary)) return;
+    console.log(`${SKILL_LOAD_DIAG_TAG} skills dir ${summary}`);
+  } catch (error) {
+    console.warn(`${SKILL_LOAD_DIAG_TAG} skills dir failed:`, error);
+  }
+};
+
 const getAppUpdateCoordinator = (): AppUpdateCoordinator => {
   if (!appUpdateCoordinator) {
     appUpdateCoordinator = new AppUpdateCoordinator(getStore());
@@ -2979,6 +2994,10 @@ const bindOpenClawStatusForwarder = (): void => {
     if (status.phase === 'running' || status.phase === 'ready') {
       const uptimeMs = Math.round(process.uptime() * 1000);
       console.log(`[CoworkStartTiming] engine running at app-uptime +${uptimeMs}ms (phase=${status.phase})`);
+      // 【2026-12-08】引擎每次进入运行状态（含重启）都核对一次技能目录：磁盘上有多少
+      // 个技能、引擎配置里的加载上限是多少、会不会有技能按字母序被截掉。
+      // 判据 `[SkillLoadDiag] skills dir`。
+      logSkillLoadDiagDirectory(manager.getConfigPath());
     }
     forwardOpenClawStatus(status);
     // 引擎离开 starting 了（running，或启动失败退回 ready/error）⇒ 把启动窗口里
@@ -3268,6 +3287,7 @@ const getCoworkStore = () => {
   if (!coworkStore) {
     const sqliteStore = getStore();
     coworkStore = new CoworkStore(sqliteStore.getDatabase(), {
+      defaultWorkingDirectory: resolveDefaultProjectDirectory(),
       getOwnerAccountKey: getCurrentOwnerAccountKey,
     });
     const cleaned = coworkStore.autoDeleteNonPersonalMemories();
@@ -6813,7 +6833,7 @@ const fetchPlatformMediaModels = async (
         ...item,
         modelId,
         displayName,
-        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'NextWork',
+        provider: pickFirstString(item.providerLabel, item.provider, item.group) || 'KoniKoni',
         mediaType,
       };
     })
@@ -7390,6 +7410,78 @@ const withMediaTaskRequestedFileName = <T extends object>(
 
 const clearMediaTaskFileNamesForSession = (sessionId: string): void => {
   clearMediaTaskFileNamesForSessionIn(mediaTaskRequestedFileNames, sessionId);
+  clearMediaTaskDurationsForSessionIn(mediaTaskRequestedDurations, sessionId);
+};
+
+// 视频任务「用户要求的时长（秒）」，同样按 `sessionId:taskId` 记，生命周期与文件名表一致。
+// 2026-12-03 现场 902972c1：工具结果里没有时长，模型照着用户要求回答「时长4秒」，
+// 而视频实际约 5 秒。终态轮询落盘时把要求的时长和视频真实时长一起交给模型。
+const mediaTaskRequestedDurations = new Map<string, number>();
+
+const rememberMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+  durationSeconds: number | undefined,
+): void => {
+  rememberMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId, durationSeconds);
+};
+
+const readMediaTaskRequestedDurationSeconds = (
+  sessionId: string | null | undefined,
+  taskId: unknown,
+): number | undefined => readMediaTaskRequestedDurationSecondsIn(mediaTaskRequestedDurations, sessionId, taskId);
+
+/**
+ * 读取已落盘视频的真实时长，生成给模型看的时长说明行。任何一步失败都返回空数组：
+ * 这只是附加信息，不能因为读不到时长让一次成功的生成变成失败。
+ */
+const readPersistedVideoDurationSeconds = async (filePath: unknown): Promise<number | undefined> => {
+  if (typeof filePath !== 'string' || !filePath) return undefined;
+  try {
+    const { open } = await import('node:fs/promises');
+    // mvhd 在 moov 的开头，而 moov 可能在文件头也可能在文件尾。先读文件头，
+    // 读不到再读文件尾；绝大部分 mp4 这两处之一就能覆盖，不必把整个文件读进内存。
+    const readRegion = async (handle: Awaited<ReturnType<typeof open>>, start: number, end: number) => {
+      const length = Math.max(0, Math.min(end, start + 4 * 1024 * 1024) - start);
+      if (length <= 0) return Buffer.alloc(0);
+      const chunk = Buffer.alloc(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(chunk, filled, length - filled, start + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return chunk.subarray(0, filled);
+    };
+    const handle = await open(filePath, 'r');
+    try {
+      const stats = await handle.stat();
+      const fileSize = stats.size;
+      const head = await readRegion(handle, 0, fileSize);
+      const headDuration = readMp4DurationSeconds(head);
+      if (headDuration !== undefined) return headDuration;
+      const tail = await readRegion(handle, Math.max(0, fileSize - 4 * 1024 * 1024), fileSize);
+      return readMp4DurationSeconds(tail);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    console.warn('[MediaGeneration] failed to read the generated video duration:', serializeForLog({
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    return undefined;
+  }
+};
+
+const buildVideoDurationLinesForAssets = async (
+  savedAssets: Array<{ filePath?: unknown }>,
+  requestedSeconds: number | undefined,
+): Promise<string[]> => {
+  const firstVideo = savedAssets[0];
+  if (!firstVideo) return [];
+  const actualSeconds = await readPersistedVideoDurationSeconds(firstVideo.filePath);
+  return buildVideoDurationReportLines({ actualSeconds, requestedSeconds });
 };
 
 const clearMediaStatusPollCountsForSession = (sessionId: string): void => {
@@ -7492,7 +7584,7 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
 };
 
 // 确保应用程序只有一个实例
-const gotTheLock = app.requestSingleInstanceLock();
+const gotTheLock = app.hasSingleInstanceLock() || app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
   app.quit();
@@ -7584,6 +7676,7 @@ if (!gotTheLock) {
   // user clicks the desktop icon, second-instance force-showed the blank
   // window). Activation requests arriving before the first frame are queued
   // and honored from ready-to-show / did-finish-load.
+  const macLegacyRetirement = createMacLegacyRetirementStartupGate();
   let hasRenderedFirstFrame = false;
   let pendingShowOnFirstFrame = false;
 
@@ -8025,31 +8118,6 @@ if (!gotTheLock) {
     }
   });
 
-  // 【1130】进化工坊「一键拷贝扫描日志」：只读，把与自进化扫描有关的日志行筛成一段
-  // 纯文本返回，渲染层负责写剪贴板。日志文件清单复用「导出日志」那两套来源，
-  // 不另写路径逻辑。筛选规则见 libs/workshopScanLogExport.ts。
-  ipcMain.handle('log:exportWorkshopScanText', () => {
-    try {
-      const manager = getOpenClawEngineManager();
-      const report = buildWorkshopScanLogReport({
-        mainLogSources: getRecentMainLogEntries(),
-        gatewayLogSources: manager.getRecentGatewayLogEntries(),
-      });
-      // report 自带 success 字段，直接透传。别写成 `{ success: x, ...report }`：
-      // 后展开的 report 会盖掉前面的 success，两边一旦不一致就悄悄出错。
-      return report;
-    } catch (error) {
-      console.error('[LogExport] workshop scan log export failed:', error);
-      return {
-        success: false,
-        text: '',
-        hits: [],
-        missing: [],
-        error: error instanceof Error ? error.message : 'Failed to export workshop scan log',
-      };
-    }
-  });
-
   // Auto-launch IPC handlers
   ipcMain.handle(AppSettingsIpc.GetAutoLaunch, () => {
     const stored = getStore().get<boolean>('auto_launch_enabled');
@@ -8132,10 +8200,11 @@ if (!gotTheLock) {
   // 收到后消费 pendingShowOnFirstFrame 排队（focusMainWindow 实施显示），打开瞬间
   // 即是对话界面数据。开机自启场景 ready-to-show 不设 pending，此处仅标记已渲染
   //（供二次实例焦点逻辑使用），不给桌面弹窗。
-  ipcMain.on('window:renderer-first-paint', (event) => {
+  ipcMain.on(AppIpcChannel.RendererFirstPaint, (event) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (event.sender !== mainWindow.webContents) return;
     hasRenderedFirstFrame = true;
+    macLegacyRetirement.onFirstPaint();
     if (pendingShowOnFirstFrame) {
       pendingShowOnFirstFrame = false;
       focusMainWindow('renderer-first-paint');
@@ -8539,6 +8608,13 @@ if (!gotTheLock) {
       getSkillManager().getSkillsRoot(),
       path.join(app.getAppPath(), 'SKILLs'),
       path.join(process.resourcesPath ?? '', 'SKILLs'),
+    ],
+    // 2026-12-03：出图规范正文改由 resources/widget-guidelines/*.md 承载
+    // （对标 dsh-inline-visualizer 的 _core + 模块装配）。读不到时 runtime 退回
+    // 旧的 visualization-guide 全文，不会让出图整体失效。
+    getGuidelinesRoots: () => [
+      path.join(app.getAppPath(), 'resources', 'widget-guidelines'),
+      path.join(process.resourcesPath ?? '', 'resources', 'widget-guidelines'),
     ],
   });
   getMcpRuntime().setWidgetRenderHandler((request, signal) => widgetRenderService.handle(request, signal));
@@ -9173,6 +9249,7 @@ if (!gotTheLock) {
           // 时 detailsAssets 会退回到这一份原始 assets，**必须**先抹掉再往外发。
           let detailsAssets: unknown[] = redactMediaAssetHeaders(assets);
           let resultLines = resultUrls.map(url => `  - ${url}`);
+          let durationLines: string[] = [];
           if (status === 'succeeded' && sessionId) {
             const persistResult = await persistGeneratedVideos(
               sessionId,
@@ -9182,6 +9259,10 @@ if (!gotTheLock) {
               detailsAssets = persistResult.saved;
               resultLines = persistResult.saved.map(asset =>
                 `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
+              );
+              durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(sessionId, taskId),
               );
             }
           }
@@ -9211,6 +9292,7 @@ if (!gotTheLock) {
                 `Status: ${status}`,
                 ...(Number.isFinite(progress) ? [`Progress: ${progress}%`] : []),
                 ...(resultLines.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+                ...durationLines,
               ].join('\n'),
             }],
             details,
@@ -9251,6 +9333,7 @@ if (!gotTheLock) {
 
         let resultLines: string[];
         let detailsAssets: unknown[] = assets;
+        let durationLines: string[] = [];
         if (status === 'succeeded' && statusMediaType === 'image' && sessionId) {
           const persistResult = await persistGeneratedImages(
             sessionId,
@@ -9276,6 +9359,10 @@ if (!gotTheLock) {
             resultLines = persistResult.saved.map(asset =>
               `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
             );
+            durationLines = await buildVideoDurationLinesForAssets(
+              persistResult.saved,
+              readMediaTaskRequestedDurationSeconds(sessionId, taskId),
+            );
           } else {
             resultLines = resultUrls.map(url => `  - ${url}`);
           }
@@ -9293,6 +9380,7 @@ if (!gotTheLock) {
           `Status: ${status}`,
           ...(task.progress ? [`Progress: ${task.progress}%`] : []),
           ...(resultUrls.length > 0 ? [`Results:\n${resultLines.join('\n')}`] : []),
+          ...durationLines,
           ...(task.errorMessage ? [`Error: ${task.errorMessage}`] : []),
         ];
         const details = {
@@ -9417,7 +9505,14 @@ if (!gotTheLock) {
         if (args.imageSize) params.imageSize = args.imageSize;
       }
       if (args.count) params.count = args.count;
-      if (args.durationSeconds != null) params.durationSeconds = args.durationSeconds;
+      // 2026-12-03 现场 902972c1：模型把时长写成了 `duration: 4`（schema 里只有
+      // `durationSeconds`），这一行此前只读规范名，4 秒被静默丢掉，上游用了默认的
+      // 约 5 秒。这里把常见错名一并认出来，统一成规范名。
+      // 只认 1-60 的整数；`-1`（交给上游定）和非法值不写，保持「没传」的行为。
+      const requestedVideoDurationSeconds = readRequestedVideoDurationSeconds(args);
+      if (requestedVideoDurationSeconds !== undefined) {
+        params.durationSeconds = requestedVideoDurationSeconds;
+      }
       if (args.audio != null) params.audio = args.audio;
       if (args.watermark != null) params.watermark = args.watermark;
       if (args.seed != null) params.seed = args.seed;
@@ -9723,6 +9818,8 @@ if (!gotTheLock) {
         // 文件名登记独立于下面的 tracker 登记：tracker 只在未终态时才建，
         // 而任务同步就 succeeded 时同步返回里就会落盘，同样要拿到模型请求的名字。
         rememberMediaTaskFileName(sessionId, taskId, args.filename);
+        // 时长同理：终态轮询落盘时要拿它和视频真实时长对比，见 mediaTaskRequestedDurations。
+        rememberMediaTaskRequestedDurationSeconds(sessionId, taskId, requestedVideoDurationSeconds);
 
         if (sessionId && !TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
           registerMediaTaskForPolling({
@@ -9893,7 +9990,9 @@ if (!gotTheLock) {
         if (args.count) billing.frozenImages = args.count;
         else if (args.n) billing.frozenImages = args.n;
       } else {
-        if (args.durationSeconds) billing.frozenVideoSeconds = args.durationSeconds;
+        if (requestedVideoDurationSeconds !== undefined) {
+          billing.frozenVideoSeconds = requestedVideoDurationSeconds;
+        }
       }
 
       const lines = [
@@ -9931,6 +10030,8 @@ if (!gotTheLock) {
             `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`
           );
           lines.push(`Results:\n${fileLines.join('\n')}`);
+          // 同步就成功的任务：要求的时长此刻就在手上，直接用它，不必查登记表。
+          lines.push(...await buildVideoDurationLinesForAssets(persistResult.saved, requestedVideoDurationSeconds));
         } else if (assets.length > 0) {
           const resultLines = resultUrls.map(url => `  - ${url}`);
           lines.push(`Results:\n${resultLines.join('\n')}`);
@@ -9945,10 +10046,12 @@ if (!gotTheLock) {
       // tracker 会被 `markMediaTaskHandledByStatusPolling` 提前删掉，不能挂在它上面。
       if (sessionId && typeof task.taskId !== 'undefined' && task.taskId !== null) {
         rememberMediaTaskFileName(sessionId, String(task.taskId), args.filename);
+        rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.taskId), requestedVideoDurationSeconds);
         // 工具结果给模型看的是 `upstreamTaskId || taskId`，模型会拿它回调 status。
         // 两者不同（HappyHorse 换模型场景）时只记 taskId 的话 status 查表会 miss。
         if (task.upstreamTaskId) {
           rememberMediaTaskFileName(sessionId, String(task.upstreamTaskId), args.filename);
+          rememberMediaTaskRequestedDurationSeconds(sessionId, String(task.upstreamTaskId), requestedVideoDurationSeconds);
         }
       }
       if (status !== 'succeeded' && status !== 'failed' && status !== 'cancelled') {
@@ -10097,9 +10200,17 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
-                `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:\n${fileLines.join('\n')}`,
+                [
+                  `Saved generated ${persistResult.saved.length === 1 ? 'video' : 'videos'}:`,
+                  fileLines.join('\n'),
+                  ...durationLines,
+                ].join('\n'),
                 {
                   toolResultDetails: {
                     status: 'succeeded',
@@ -10211,6 +10322,10 @@ if (!gotTheLock) {
             );
             if (persistResult && persistResult.saved.length > 0) {
               const fileLines = persistResult.saved.map(asset => `  - [${asset.filename}](${pathToFileURL(asset.filePath).toString()})`);
+              const durationLines = await buildVideoDurationLinesForAssets(
+                persistResult.saved,
+                readMediaTaskRequestedDurationSeconds(tracker.sessionId, taskId),
+              );
               emitMediaTaskMessage(
                 tracker.sessionId,
                 [
@@ -10218,6 +10333,7 @@ if (!gotTheLock) {
                   `Model: ${displayModel}`,
                   ...(modelSelectionReason ? [`Selection reason: ${modelSelectionReason}`] : []),
                   fileLines.join('\n'),
+                  ...durationLines,
                 ].join('\n'),
                 {
                   toolResultDetails: {
@@ -12653,7 +12769,7 @@ if (!gotTheLock) {
       console.error('[DataMigration] backup failed:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to back up NextWork data',
+        error: error instanceof Error ? error.message : 'Failed to back up KoniKoni data',
       };
     }
   });
@@ -12712,11 +12828,11 @@ if (!gotTheLock) {
         success,
         scheduledRestart: rendererReleased,
         rollbackPath: restoreResult?.rollbackPath,
-        error: success ? undefined : restoreResult?.error || 'Failed to import NextWork data backup',
+        error: success ? undefined : restoreResult?.error || 'Failed to import KoniKoni data backup',
       };
     } catch (error) {
       isCleanupInProgress = false;
-      const message = error instanceof Error ? error.message : 'Failed to import NextWork data backup';
+      const message = error instanceof Error ? error.message : 'Failed to import KoniKoni data backup';
       console.error('[DataMigration] restore scheduling failed:', error);
       if (rendererReleased) {
         dialog.showErrorBox(t('dataMigrationRestoreDialogTitle'), message);
@@ -12776,7 +12892,7 @@ if (!gotTheLock) {
       return { success: true, state: await action() };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'NextWork in-app browser action failed.';
+      const message = error instanceof Error ? error.message : 'KoniKoni in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -12877,7 +12993,7 @@ if (!gotTheLock) {
           const host = getAgentBrowserHost();
           const currentState = host.getState();
           const currentTab = currentState.tabs.find(tab => tab.pageId === currentState.selectedPageId);
-          if (!currentTab) throw new Error('No NextWork browser page is open.');
+          if (!currentTab) throw new Error('No KoniKoni browser page is open.');
           const nextFactor = action === AgentBrowserHostMenuAction.ZoomOut
             ? currentTab.zoomFactor - AgentBrowserZoom.Step
             : action === AgentBrowserHostMenuAction.ZoomIn
@@ -16916,6 +17032,7 @@ if (sessionAgentId !== 'main') {
   // ==================== Scheduled Task IPC Handlers (OpenClaw) ====================
 
   initCronJobServiceManager({
+    appDataName: path.basename(app.getPath('userData')),
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     // dropped-run / 台账 kv 的 SQLite 句柄。惰性求值：发生在运行期，store 那时
     // 早已初始化；万一早于 initStore 的极端竞态，兜成 null 走既有「台账不可用」
@@ -18925,7 +19042,7 @@ if (sessionAgentId !== 'main') {
   };
 
   const resolveExistingShellPath = async (filePath: string): Promise<string> => {
-    const normalizedPath = normalizeWindowsShellPath(filePath);
+    const normalizedPath = resolveMigratedBrandPath(normalizeWindowsShellPath(filePath), app.getPath('userData'));
     try {
       await fs.promises.stat(normalizedPath);
       return normalizedPath;
@@ -19759,30 +19876,14 @@ if (sessionAgentId !== 'main') {
       // Word shaping compiles a local HarfBuzz WASM module. Limit that capability to the main
       // application document instead of enabling JavaScript eval for every renderer response.
       // The initial theme is carried in the document query string, which must not affect matching.
-      const wordWasmSource = isMainAppDocument ? " 'wasm-unsafe-eval'" : '';
-      const cspDirectives = [
-        "default-src 'self'",
-        isDev
-          ? `script-src 'self'${wordWasmSource} 'unsafe-inline' http://localhost:${devPort} ws://localhost:${devPort}`
-          : `script-src 'self'${wordWasmSource}`,
-        "style-src 'self' 'unsafe-inline' https:",
-        `img-src 'self' data: blob: https: http: ${ArtifactPreviewProtocol.LocalFile}: ${SKIN_PRIVILEGED_SCHEME.scheme}:`,
-        // 允许连接到所有域名，不做限制。data: 必须显式列出——'*' 只匹配网络
-        // 协议（http/https/ws/wss），不含 data:；文档预览的 dataUrlToArrayBuffer
-        // 用 fetch(dataUrl) 解码 base64（比 atob 逐字节循环快一个量级），
-        // 2026-11-23 诊断包 2eb16678 复测发现被拦后静默退回同步解码并刷
-        // CSP 错误。
-        'connect-src * data:',
-        "font-src 'self' data: blob: https:",
-        `media-src 'self' data: blob: file: https: http: ${ArtifactPreviewProtocol.LocalFile}:`,
-        "worker-src 'self' blob:",
-        "frame-src 'self' file: http://127.0.0.1:*",
-      ];
+      const contentSecurityPolicy = buildMainWindowContentSecurityPolicy({
+        isDev, devPort, allowWordWasm: isMainAppDocument,
+      });
 
       callback({
         responseHeaders: {
           ...sanitizeResponseHeaders(details.responseHeaders),
-          'Content-Security-Policy': cspDirectives.join('; '),
+          'Content-Security-Policy': contentSecurityPolicy,
         },
       });
     });
@@ -19810,7 +19911,8 @@ if (sessionAgentId !== 'main') {
     );
     const { isMaximized: shouldRestoreMaximized, ...initialWindowBounds } = initialWindowState;
 
-    mainWindow = new BrowserWindow({
+    const migrationWindow = takeBrandMigrationWindow();
+    mainWindow = migrationWindow ?? new BrowserWindow({
       ...initialWindowBounds,
       title: PRODUCT_NAME,
       icon: getAppIconPath(),
@@ -20092,7 +20194,7 @@ if (sessionAgentId !== 'main') {
       console.log('[StartupPaint] webContents responsive again');
     });
 
-    mainWindow.webContents.on('did-finish-load', () => {
+    const onMainWindowLoaded = () => {
       developmentLoadRecovery?.handleDidFinishLoad();
       clearLoadWatchdog();
       loadRecoveryAttempts = 0;
@@ -20117,7 +20219,8 @@ if (sessionAgentId !== 'main') {
           openClawEngineManager.getStatus(),
         );
       }
-    });
+    };
+    mainWindow.webContents.on('did-finish-load', onMainWindowLoaded);
 
     // 处理窗口关闭
     mainWindow.on('close', (e) => {
@@ -20195,9 +20298,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       authCallbackRouter.handleNavigationStarted({ isMainFrame, isInPlace });
     });
 
-    if (isDev) {
+    if (!migrationWindow && isDev) {
       developmentLoadRecovery?.start();
-    } else {
+    } else if (!migrationWindow) {
       // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
       // with its src/main/ structure preserved), so __dirname is dist-electron/main
       // and a relative ../dist climb lands in dist-electron/dist — wrong (the
@@ -20230,7 +20333,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 主界面后发 window:renderer-first-paint IPC，由对应 IPC 处理器消费
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
-    mainWindow.once('ready-to-show', () => {
+    const onMainWindowReady = () => {
       // 退出流程里首帧可能刚好赶在 hide 之后到达：再排一次显示会把已经藏掉的
       // 窗口放回来，托盘与 cron 轮询也没必要再起。
       if (isQuitting) return;
@@ -20277,7 +20380,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
           console.warn('[Main] Scheduled task run history migration failed:', err);
         });
       })();
-    });
+    };
+    if (migrationWindow) {
+      // The migration renderer has already loaded and shown this same window.
+      onMainWindowLoaded();
+      onMainWindowReady();
+      agentBrowserHost?.setWindowVisible(mainWindow.isVisible());
+      setBrandMigrationState({ phase: BrandMigrationPhase.Ready });
+    } else mainWindow.once('ready-to-show', onMainWindowReady);
   };
 
   ensureMainWindowForReason = (reason: string): BrowserWindow | null => {
@@ -20784,26 +20894,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'));
 
   // 初始化应用
-  const migrateUserDataIfNeeded = async () => {
-    const result = await migrateLegacyUserDataToCurrentApp({
-      appName: APP_NAME,
-      appDataRoot: app.getPath('appData'),
-      targetPath: app.getPath('userData'),
-      dbFilename: DB_FILENAME,
-    });
-
-    if (result.status === 'migrated') {
-      console.log(
-        `[Migration] Successfully migrated user data from ${result.sourceAppName} to ${APP_NAME}; copied=${result.copiedItems.length}, databaseCopied=${result.databaseCopied}`,
-      );
-      return;
-    }
-    if (result.status === 'failed') {
-      console.error(`[Migration] Failed to migrate user data from ${result.sourceAppName} to ${APP_NAME}:`, result.error);
-      return;
-    }
-    console.log(`[Migration] User data migration result: ${result.status}`);
-  };
 
   // ─────────────────────────────────────────────────────────────────────────
   // Test 包 laya 全量 bootstrap（2026-11-16 自 model_router 16c2eaf5 移植）：
@@ -20918,15 +21008,15 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     console.log('[Main] initApp: default project dir ensured');
 
     // 注册 localfile:// 自定义协议，用于安全加载本地媒体文件。
-    protocol.handle(ArtifactPreviewProtocol.LocalFile, createLocalFileProtocolResponse);
+    // The migration bootstrap may have registered this before creating its window.
+    if (!await protocol.isProtocolHandled(ArtifactPreviewProtocol.LocalFile)) {
+      protocol.handle(ArtifactPreviewProtocol.LocalFile, request => createLocalFileProtocolResponse(request, filePath => resolveMigratedBrandPath(filePath, app.getPath('userData'))));
+    }
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     // 首帧主题注入优先皮肤外观：在 createWindow 前预读激活皮肤（renderer 皮肤同步
     // 要等初始化后 ~3s 才发生，若首帧只按 config.theme 钉浅色，深色皮肤用户会白→深切换）。
     await preloadActiveSkinAppearance();
-
-    // 执行用户数据迁移（如果需要，从 NextClaw/LobsterAI 迁移到 NextWork）
-    await migrateUserDataIfNeeded();
 
     // macOS：新版本启动时补清 Dock 图标缓存。原先的修法写在 appUpdateInstaller 的
     // post-quit helper 里，而 helper 是「即将被替换掉的旧版本」拼接出来的 —— 修复
@@ -21854,21 +21944,25 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       });
     }
 
-    // 首次启动时默认开启开机自启动，并以系统登录项的实际状态回写本地标记。
+    if (!getStore().get('konikoni_auto_launch_migrated')) {
+      try {
+        migrateAutoLaunchBranding();
+        getStore().set('konikoni_auto_launch_migrated', true);
+      } catch (error) {
+        console.warn('[AutoLaunch] Brand migration will retry on next startup', error);
+      }
+    }
+
+    // 首次启动不写开机自启动，默认关闭：静默添加开机启动项属于安全软件（360 等）
+    // 判定的风险行为，只能由用户在设置里主动开启。本地标记按系统登录项的实际状态
+    // 回写（改名迁移后登录项可能仍然存在），不在这里改动系统登录项。
     if (!getStore().get('auto_launch_initialized')) {
       getStore().set('auto_launch_initialized', true);
       try {
-        setAutoLaunchEnabled(true);
-        const status = getAutoLaunchStatus();
-        getStore().set('auto_launch_enabled', status.enabled);
-        if (!status.enabled) {
-          console.warn(
-            `[AutoLaunch] default enable did not take effect; ${formatAutoLaunchStatusForLog(status)}`,
-          );
-        }
+        getStore().set('auto_launch_enabled', getAutoLaunchStatus().enabled);
       } catch (error) {
         getStore().set('auto_launch_enabled', false);
-        console.error('[AutoLaunch] default enable failed:', error);
+        console.error('[AutoLaunch] failed to read auto-launch state on first launch:', error);
       }
     }
     // Restore prevent-sleep setting
@@ -21955,7 +22049,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   };
 
   // 启动应用
-  initApp().catch(console.error);
+  initApp().then(() => {
+    macLegacyRetirement.onStartupComplete();
+  }).catch(error => {
+    console.error('[Main] Application initialization failed', error);
+    setBrandMigrationState({ phase: BrandMigrationPhase.Failed });
+  });
 
   // 当所有窗口关闭时退出应用
   app.on('window-all-closed', () => {

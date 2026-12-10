@@ -1,9 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  APPLIED_JUDGE_MAX_REPLY_CHARS,
   APPLIED_JUDGE_MAX_SKILL_CHARS,
   APPLIED_JUDGE_OUTPUT_TOOL_CHARS,
   appliedVerdictToStatus,
   buildAppliedJudgePrompt,
+  extractReplyText,
   extractToolCalls,
   parseAppliedVerdicts,
   renderToolSteps,
@@ -11,6 +16,7 @@ import {
   sliceToolStepsAfterAnchor,
   summarizeToolArguments,
   type AppliedJudgeSkill,
+  type AppliedJudgeToolCall,
   type AppliedJudgeToolStep,
 } from "./applied-model-judge.js";
 
@@ -96,6 +102,82 @@ describe("resolveSkillReadAnchorOrdinal", () => {
   });
 });
 
+/**
+ * 【2026-12-07 回归】锚点比对口径与记账侧对齐。
+ *
+ * 现象（Win 测试机）：技能被 read 之后记账成功，判定却因 `noReadAnchor` 跳过，
+ * 使用记录永久停在未判定，工坊「已审阅」数不再增长。
+ *
+ * 成因：同一个技能文件有两条等价路径 —— 技能根目录下的真实路径，以及工作区里的
+ * 链接路径（产品把 `<workspace>/skills` 链到技能根目录）。记账侧两种都认，判定侧
+ * 此前只做字符串全等。这里用真实目录 + 链接复现同一结构。
+ */
+describe("resolveSkillReadAnchorOrdinal（链接路径 / ~ 路径 / 盘符大小写）", () => {
+  let tmpRoot = "";
+  let realSkillFile = "";
+  let linkedSkillFile = "";
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "applied-judge-anchor-"));
+    const skillsRoot = join(tmpRoot, "SKILLs");
+    const skillDir = join(skillsRoot, "demo-skill");
+    mkdirSync(skillDir, { recursive: true });
+    realSkillFile = join(skillDir, "SKILL.md");
+    writeFileSync(realSkillFile, "# demo\n");
+    const workspaceSkills = join(tmpRoot, "workspace-main", "skills");
+    mkdirSync(dirname(workspaceSkills), { recursive: true });
+    symlinkSync(skillsRoot, workspaceSkills, process.platform === "win32" ? "junction" : "dir");
+    linkedSkillFile = join(workspaceSkills, "demo-skill", "SKILL.md");
+  });
+
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const readCall = (path: string): AppliedJudgeToolCall => ({ ordinal: 1, toolName: "read", args: { path } });
+
+  it("登记真实路径、模型读链接路径 ⇒ 能找到锚点", () => {
+    expect(resolveSkillReadAnchorOrdinal([readCall(linkedSkillFile)], realSkillFile)).toBe(1);
+  });
+
+  it("登记链接路径、模型读真实路径 ⇒ 能找到锚点", () => {
+    expect(resolveSkillReadAnchorOrdinal([readCall(realSkillFile)], linkedSkillFile)).toBe(1);
+  });
+
+  it("把分隔符换成另一种写法（正斜杠 / 反斜杠）仍然算同一个文件", () => {
+    const flipped = process.platform === "win32"
+      ? linkedSkillFile.replace(/\\/g, "/")
+      : linkedSkillFile;
+    expect(resolveSkillReadAnchorOrdinal([readCall(flipped)], realSkillFile)).toBe(1);
+  });
+
+  it("模型写 ~/… 形态 ⇒ 展开后能找到锚点", () => {
+    expect(realSkillFile.startsWith(homedir())).toBe(true);
+    const tildePath = `~${realSkillFile.slice(homedir().length)}`;
+    expect(resolveSkillReadAnchorOrdinal([readCall(tildePath)], linkedSkillFile)).toBe(1);
+  });
+
+  it("盘符大小写不同（Windows）仍然算同一个文件", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+    const upperDrive = (value: string): string =>
+      `${value[0]?.toUpperCase()}${value.slice(1)}`;
+    const lowerDrive = (value: string): string =>
+      `${value[0]?.toLowerCase()}${value.slice(1)}`;
+    expect(
+      resolveSkillReadAnchorOrdinal([readCall(upperDrive(linkedSkillFile))], lowerDrive(realSkillFile)),
+    ).toBe(1);
+  });
+
+  it("【反例】不同技能文件不能因为都在链接目录下而误判成同一个", () => {
+    const other = join(dirname(realSkillFile), "..", "other-skill", "SKILL.md");
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(other, "# other\n");
+    expect(resolveSkillReadAnchorOrdinal([readCall(other)], realSkillFile)).toBeUndefined();
+  });
+});
+
 describe("renderToolSteps", () => {
   it("产出类工具参数截断", () => {
     const steps = renderToolSteps([
@@ -169,6 +251,113 @@ describe("buildAppliedJudgePrompt", () => {
     });
     expect(prompt).toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS));
     expect(prompt).not.toContain("x".repeat(APPLIED_JUDGE_MAX_SKILL_CHARS + 1));
+  });
+
+  /**
+   * 【2026-12-09 算法口径】读取技能后没有工具调用的技能，用模型回复作为判定依据。
+   * 现场：诗词技能读完 SKILL.md 直接作答，判定输入恒为
+   * `[no tool calls after the skill read]`，8 次使用全部被判 read-only。
+   */
+  describe("回复文本作为判定依据（读取后无工具调用）", () => {
+    const REPLY = "| 版本 | 体裁 | 押韵 |\n| A 主推 | 七绝 | 平水韵「七阳」 |";
+    const withTools: AppliedJudgeSkill & { toolSteps: AppliedJudgeToolStep[] } = {
+      ...skill("beta"),
+      toolSteps: [{ ordinal: 3, toolName: "web_search", argumentsSummary: "{}" }],
+    };
+
+    it("读取后无工具调用：回复文本与对应判定说明都进 prompt", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: REPLY,
+      });
+      expect(prompt).toContain("===== 模型回复");
+      expect(prompt).toContain(REPLY);
+      expect(prompt).toContain("[no tool calls after the skill read]");
+      expect(prompt).toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("【反例】所有技能都有工具调用：不放入回复文本，也不加判定说明", () => {
+      const prompt = buildAppliedJudgePrompt({ skills: [withTools], replyText: REPLY });
+      expect(prompt).not.toContain("===== 模型回复");
+      expect(prompt).not.toContain(REPLY);
+      expect(prompt).not.toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("没有传回复文本时：prompt 与改动前一致（不出现回复块与判定说明）", () => {
+      const prompt = buildAppliedJudgePrompt({ skills: [skill("poetry-autogen")] });
+      expect(prompt).not.toContain("===== 模型回复");
+      expect(prompt).not.toContain("以「模型回复」代替工具调用来判断");
+    });
+
+    it("传入空白回复：等同于没有回复", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: "   \n  ",
+      });
+      expect(prompt).not.toContain("===== 模型回复");
+    });
+
+    it("超长回复按上限截断", () => {
+      const long = "诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS + 500);
+      const prompt = buildAppliedJudgePrompt({
+        skills: [skill("poetry-autogen")],
+        replyText: long,
+      });
+      expect(prompt).toContain("诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS));
+      expect(prompt).not.toContain("诗".repeat(APPLIED_JUDGE_MAX_REPLY_CHARS + 1));
+    });
+
+    it("多个技能里只要有一个读取后无工具调用，回复文本就会进 prompt", () => {
+      const prompt = buildAppliedJudgePrompt({
+        skills: [withTools, skill("poetry-autogen")],
+        replyText: REPLY,
+      });
+      expect(prompt).toContain("===== 模型回复");
+    });
+  });
+});
+
+describe("extractReplyText", () => {
+  it("按顺序拼接 assistant 的 text 块，跳过工具调用与思考过程", () => {
+    const text = extractReplyText([
+      { role: "user", content: [{ type: "text", text: "写一首诗" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "先想韵脚" },
+          { type: "toolCall", name: "read", arguments: { path: "/x/SKILL.md" } },
+        ],
+      },
+      { role: "toolResult", content: [{ type: "text", text: "技能正文" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "  第一段回复  " },
+          { type: "thinking", thinking: "内部推理不取" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "第二段回复" }],
+      },
+    ]);
+    expect(text).toBe("第一段回复\n\n第二段回复");
+  });
+
+  it("字符串形式的 assistant 内容不取（只认 text 块）；没有正文时返回空串", () => {
+    expect(extractReplyText([{ role: "assistant", content: "纯字符串" }])).toBe("");
+    expect(extractReplyText([])).toBe("");
+    expect(
+      extractReplyText([{ role: "assistant", content: [{ type: "text", text: "   " }] }]),
+    ).toBe("");
+  });
+
+  it("text 块不是字符串时跳过", () => {
+    expect(
+      extractReplyText([
+        { role: "assistant", content: [{ type: "text", text: { bad: true } }] },
+      ]),
+    ).toBe("");
   });
 });
 

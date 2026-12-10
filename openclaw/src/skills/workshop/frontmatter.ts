@@ -20,8 +20,17 @@ function yamlScalar(value: string): string {
  */
 const REVISION_CONTEXT_HEADING = "## 修订依据";
 
-/** 把正文里已有的修订依据段剥掉（含标题行的前置换行），避免每次修订越堆越长。 */
-function stripRevisionContextSection(body: string): string {
+/**
+ * 把正文里已有的修订依据段剥掉（含标题行的前置换行），避免每次修订越堆越长。
+ *
+ * 【2026-12-04】导出给评分用（算法定案）：8 维静态评分只评技能正文，
+ * 这一段是引擎写给用户看的说明，不算技能内容 —— 不剥掉的话，它的有无和长短会让
+ * 「整体架构」「反例与黑名单」这类维度的分数跟着变，「本次已优化 N 个维度」里的 N 就不准了。
+ * ⚠️ 只在评分时剥。提案正文、采纳后写进 SKILL.md 的内容都照旧带着这一段（10-28 的用途不变）。
+ * 只认 `## 修订依据\n`（标题独占一行）。正文里恰好出现同样的标题时也会被剥掉，
+ * 这种情况极少，且只影响评分输入，不影响提案内容。
+ */
+export function stripRevisionContextSection(body: string): string {
   const headingIndex = body.indexOf(`${REVISION_CONTEXT_HEADING}\n`);
   if (headingIndex < 0) {
     return body;

@@ -101,3 +101,27 @@ test('renders the resend action only when the caller provides onResend', () => {
   expect(withResend).toContain('cowork-user-message-time');
   expect(withResend.match(/text-\[#6B6B6B\] dark:text-secondary/g)).toHaveLength(3);
 });
+
+// 2026-11-26 用户截图：两条用户消息相邻（中间那轮没有可见的助手回复）时，
+// 绝对定位的悬停操作行伸进下一条气泡顶部被盖住。本轮无助手块时调用方传
+// reserveActionRow，底部留出不小于操作行高度的空间；默认仍是紧凑的 py-2。
+test('reserves bottom space for the absolute action row only when asked', () => {
+  const rootClass = (html: string) => html.match(/^<div class="([^"]*)"/)?.[1] ?? '';
+
+  const compact = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: RESEND_MESSAGE,
+    skills: [],
+  }));
+  expect(rootClass(compact)).toMatch(/(^|\s)py-2(\s|$)/);
+  expect(rootClass(compact)).not.toContain('pb-8');
+
+  const reserved = renderToStaticMarkup(React.createElement(UserMessageItem, {
+    message: RESEND_MESSAGE,
+    skills: [],
+    reserveActionRow: true,
+  }));
+  expect(rootClass(reserved)).toContain('pt-2 pb-8');
+  expect(rootClass(reserved)).not.toMatch(/(^|\s)py-2(\s|$)/);
+  // 操作行仍是绝对定位，不悬停时不额外占位的设计不变。
+  expect(reserved).toContain('absolute right-0 top-full');
+});

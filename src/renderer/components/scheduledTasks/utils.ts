@@ -6,6 +6,7 @@ import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHis
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { stripCronWeekdayAnchorBlock } from '../../../common/cronWeekdayAnchor';
 import { stripCronWorkspaceMemoryBlock } from '../../../common/cronWorkspaceMemory';
+import { DeliveryChannel, DeliveryMode } from '../../../scheduledTask/constants';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import {
   CRON_DELIVERY_CHANNEL_UNAVAILABLE_RE,
@@ -1389,4 +1390,46 @@ export function isPromptScheduleFrequencyMismatch(
   const actual = planTypeImpliedIntervalMs(planType, cronExpr);
   if (actual === null) return false;
   return actual !== expected;
+}
+
+/**
+ * 运行历史的「未投递」徽标是否值得挂出来 —— 只看**用户有没有给任务选投递目标**。
+ *
+ * [2026-12-04 现场] 数字员工对话里建的「每日韩语学习」，通知方式是默认的
+ * 「播报摘要」、没选任何渠道，运行成功后历史行却挂着黄色「未投递 · 请重新连接钉钉」。
+ * 这一轮没有任何真实故障：模型正常跑完，结果也落进了对话。
+ *
+ * 成因有两层，都在引擎侧，客户端不改引擎，只在展示层收口：
+ * ① 任务没写渠道时，引擎会自己挑一个「已配置的渠道」当投递目标（那台机器上
+ *    配过钉钉，就挑中了钉钉），而不是「不投递」；
+ * ② 挑中之后要先把结果落进对话、再往该渠道发一份。往渠道发这一步没成功时，
+ *    整轮就记成 not-delivered —— 尽管「落进对话」本身已经就是投递。
+ *
+ * 于是 run 行上的 deliveryChannel 是**引擎替用户挑的渠道**，不代表用户配置过它；
+ * 照它渲染就等于让用户去修一个自己从没选过的渠道。
+ *
+ * 判据必须落在 task.delivery（用户配置）上，不能用 run.deliveryChannel（引擎推断）。
+ * 与任务级 mapGatewayTaskState 的 hasExplicitDeliveryTarget 同口径：announce 且
+ * channel 不是「最近会话」(last) 才算用户选过目标；none 本来就没有投递。
+ * 用户确实选了渠道时，投递失败照旧显示（他要的通知没到，必须看得见）。
+ */
+export function shouldShowRunDeliveryBadge(
+  delivery: ScheduledTaskDelivery | null | undefined,
+  deliveryStatus: string | null | undefined,
+): boolean {
+  if (deliveryStatus !== 'delivered' && deliveryStatus !== 'not-delivered') {
+    return false;
+  }
+  // 投递成功照常给绿标：没选渠道也可能被引擎投出去，用户看得到结果是好事。
+  if (deliveryStatus === 'delivered') {
+    return true;
+  }
+  if (!delivery) {
+    return false;
+  }
+  if (delivery.mode !== DeliveryMode.Announce) {
+    return false;
+  }
+  const channel = delivery.channel?.trim();
+  return Boolean(channel && channel !== DeliveryChannel.Last);
 }

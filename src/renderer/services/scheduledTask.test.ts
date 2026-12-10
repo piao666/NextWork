@@ -271,6 +271,52 @@ describe('ScheduledTaskService runManually failure orchestration (bug #35)', () 
  * 只挂在错误条重试（resumeIfPaused）上；「立即运行」（详情页 / 列表卡片）不带
  * 旗子——那是「测一轮」，不该顺手把关掉的计划重新武装起来。
  */
+/**
+ * [2026-12-03 测试现场（诊断包 nextwork-logs，任务 1e05224a）] 引擎卡死时点「删除」：
+ * 确认框立刻关闭、界面无任何表示，30 秒后才弹「删除任务失败: gateway request
+ * timeout for cron.remove」—— 用户原话「点击删除半天没反应」。deleteTask 现在
+ * 返回失败原因（不抛错），引擎超时换成中文原因，由确认框留在原地显示。
+ */
+describe('ScheduledTaskService deleteTask (engine no response, 2026-12-03)', () => {
+  test('引擎超时：返回中文原因，不再把英文技术信息给用户', async () => {
+    stubScheduledTaskApi({
+      delete: vi.fn(async () => ({
+        success: false,
+        error: 'gateway request timeout for cron.remove',
+      })),
+    });
+    const service = new ScheduledTaskService();
+
+    const reason = await service.deleteTask('task-a');
+
+    expect(reason).toBe('scheduledTasksDeleteEngineNoResponse');
+    const types = dispatch.mock.calls.map(call => (call[0] as { type: string }).type);
+    expect(types).not.toContain('scheduledTask/removeTask');
+  });
+
+  test('其它失败：保留原始原因，前面带「删除任务失败」', async () => {
+    stubScheduledTaskApi({
+      delete: vi.fn(async () => ({ success: false, error: 'Task not found' })),
+    });
+    const service = new ScheduledTaskService();
+
+    const reason = await service.deleteTask('task-a');
+
+    expect(reason).toBe('scheduledTasksDeleteFailed: Task not found');
+  });
+
+  test('删除成功：返回 null，并从列表移除', async () => {
+    stubScheduledTaskApi({ delete: vi.fn(async () => ({ success: true, result: true })) });
+    const service = new ScheduledTaskService();
+
+    const reason = await service.deleteTask('task-a');
+
+    expect(reason).toBeNull();
+    const types = dispatch.mock.calls.map(call => (call[0] as { type: string }).type);
+    expect(types).toContain('scheduledTask/removeTask');
+  });
+});
+
 describe('ScheduledTaskService runManually resumeIfPaused (cron retry re-enables the task)', () => {
   const getApi = () =>
     (globalThis as { window?: { electron?: { scheduledTasks?: Record<string, unknown> } } }).window

@@ -3,6 +3,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { PluginHookSkillProposalEvaluationOutcome } from "../../plugins/hook-types.js";
 import type { SkillScanFinding } from "../security/scanner.js";
 import type { SkillCollectionReconcileContext } from "./collection-contracts.js";
+import type { SkillProposalOptimizedDimensions } from "./rubric-compare-evaluator.js";
 
 /** Schema id for persisted skill workshop proposal records. */
 export const SKILL_WORKSHOP_SCHEMA = "openclaw.skill-workshop.proposal.v1" as const;
@@ -192,6 +193,13 @@ export type SkillProposalRecord = {
   evaluation?: SkillProposalEvaluation;
   goal?: string;
   evidence?: string;
+  /**
+   * 【2026-12-04 算法定案】「本次已优化 N 个维度」的数据来源：提案写入时对
+   * 「提案正文」与「磁盘上当前的 SKILL.md」各跑一次 8 维静态评分，取前后分数有变化的
+   * 维度个数（一个都没变则为 3）。算不出来时不带这个字段（create 型没有 baseline / 评分降级）。
+   * 计算见 rubric-compare-evaluator 的 computeOptimizedDimensionsForProposal。
+   */
+  optimizedDimensions?: SkillProposalOptimizedDimensions;
   appliedAt?: string;
   rejectedAt?: string;
   quarantinedAt?: string;
@@ -379,6 +387,27 @@ export type SkillProposalRollbackChainSummary = {
   target?: { sequence: number; proposalId: string; version?: string; isInitial: boolean };
 };
 
+/**
+ * 【2026-12-07 产品口径】详情接口附带的「技能当前状态」。
+ *
+ * 回退只恢复磁盘上的 SKILL.md，**不改提案记录**（状态仍是 applied、版本号与草稿原文不变）。
+ * 回退后界面如果继续照提案记录显示，会与回退前一字不差，用户无从判断回退是否生效
+ * （现场：pptx 回退后详情仍显示 v2 的提案全文）。
+ *
+ * 这三个字段回答的是「技能**现在**是什么」，与回退链摘要同一口径（同一个链、同一个
+ * 活跃版本判定），所以：
+ * - 没有链记录（从未采纳过）、或链读取失败时整个对象省略，界面按原样显示提案内容；
+ * - `rolledBack` 只说明「这条提案对应的那一版是否已被回退」，不是提案状态。
+ */
+export type SkillProposalCurrentSkillState = {
+  /** 这条提案对应的那一版是否已被回退。 */
+  rolledBack: boolean;
+  /** 磁盘上当前的 SKILL.md 内容（技能文件不存在时省略）。 */
+  currentContent?: string;
+  /** 当前生效版本的版本号；退回初始内容（没有提案版本号）或整条链都已回退时省略。 */
+  activeVersion?: string;
+};
+
 export type SkillProposalReadResult = {
   record: SkillProposalRecord;
   revisionHash: string;
@@ -386,6 +415,8 @@ export type SkillProposalReadResult = {
   supportFiles?: PreparedSkillProposalSupportFile[];
   /** 1127：该技能的回退链摘要；链表读不到 / 没有链记录时省略。 */
   rollbackChain?: SkillProposalRollbackChainSummary;
+  /** 【2026-12-07】技能当前状态（已回退与否 / 磁盘内容 / 生效版本）；没有链记录时省略。 */
+  currentSkill?: SkillProposalCurrentSkillState;
 };
 
 export type SkillProposalApplyResult = {

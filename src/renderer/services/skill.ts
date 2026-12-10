@@ -235,6 +235,43 @@ export function isHiddenCSkill(id: string, name: string, nameZh?: string): boole
   return HIDDEN_C_SKILL_NAME_KEYWORDS.some(kw => key.includes(normalizeSkillNameKey(kw)));
 }
 
+/**
+ * 市场条目是否属于有道——来源信息或下载地址里任一处包含 youdao 即算。
+ *
+ * 【2026-12-08 用户口径】「只要是 youdao 安装、搜索，都要做过滤」，判定范围是
+ * 「只要包含 youdao」。参与判定的字段：
+ *   - 下载地址 `url`（安装包从哪里下载，是「是不是 youdao 下载的」最直接的依据）
+ *   - `source.from` / `source.url` / `source.author`（来源名、仓库地址、作者）
+ * 以上任一字段包含 youdao（不分大小写）即过滤。技能名和描述不参与：那是技能内容，
+ * 只在正文里提到有道的无关技能不应被误伤。
+ *
+ * 这是市场条目专用的判定，与 isHiddenCSkill（按 id / 展示名）互补：
+ * 有道来源的技能 id 和名字可以是任意值（如 openpods-personal-api），靠名字拦不住。
+ */
+// source 在类型上是必填，但服务端数据可能缺失（2026-12-08 现场：scheduled-task 卡片的
+// 来源区域空白），所以这里按「可能没有」处理。url 同样按可选处理，缺失时只看来源信息。
+export function isYoudaoMarketplaceSkill(
+  skill: { url?: string; source?: MarketplaceSkill['source'] },
+): boolean {
+  const source = skill.source;
+  return [
+    skill.url,
+    source?.from,
+    source?.url,
+    source?.author,
+  ].some(field => hasYoudaoSkillText(field));
+}
+
+/**
+ * 手动导入的来源地址是否属于有道（用户粘贴到「导入技能」里的 GitHub 地址、
+ * zip 下载地址、npm 包名等）。市场列表已按 isYoudaoMarketplaceSkill 过滤，
+ * 但手动导入不经过市场列表，所以这里对用户输入的来源地址单独判一次。
+ * 口径与市场一致：地址里包含 youdao（不分大小写）即拦。
+ */
+export function isYoudaoImportSource(source: string): boolean {
+  return hasYoudaoSkillText(source);
+}
+
 // 技能名称展示：中文环境用服务端下发的 nameZh（兜底 name），英文环境用 name。
 // nameZh 缺失或被下发英文原文时，进入完整兜底链（离线表 → 运行时缓存 → 词典 → 懒翻译），
 // 与 resolveMarketplaceSkillNameParts 行为一致——避免同一技能在市场列表/详情/卡片文案不一致
@@ -431,6 +468,14 @@ class SkillService {
   // 通用大模型翻译兜底（/api/translate）结果缓存：normalizeSkillNameKey(名) → 译文；localStorage 持久化免重复计费
   private llmNameZhByKey = new Map<string, string>();
   private llmDescZhBySkillId = new Map<string, string>();
+  // 进化工坊提案「这次改了什么」（record.goal）的中文译文：提案 id → 译文，localStorage 持久化。
+  // 单独一张表、按提案 id 建键：llmDescZhBySkillId 按技能 id 建键，两者混用会串文案。
+  private goalZhByProposalId = new Map<string, string>();
+  // 上面那份译文对应的 `goal` 原文：提案 id → 原文。「修改」后提案 id 不变而原文会变，
+  // 靠它判断该不该重译（见 `ensureGoalTranslations`）。
+  private goalSourceByProposalId = new Map<string, string>();
+  // 已提交、还没返回的提案 id：在途期间同一提案不重复提交（见 `ensureGoalTranslations`）。
+  private goalTranslateInFlightIds = new Set<string>();
   // 通用接口对拆词 token 的原文返回（含不带的品牌保留原文，如 openai→OpenAI），仅用于标点分隔名拆词拼接
   private llmRawByKey = new Map<string, string>();
   private llmFallbackInFlight: Promise<void> | null = null;
@@ -817,9 +862,13 @@ class SkillService {
 
       // Deduplicate by id and hide C 端相关技能。同 id 出现多份（服务端偶发下发两版，
       // 先英文后中文）时，优先保留真正含中文描述的条目，避免展示成「zh 字段的英文」。
+      // 有道来源的条目也在这里一并滤掉：loadMarketplaceSkills 是市场数据进客户端的
+      // 唯一入口，技能市场（列表/搜索/安装）与数字员工的技能列表都读同一份缓存，
+      // 所以在这一处过滤，所有调用方拿到的就是同一份过滤后的列表。
       const dedupedSkills: MarketplaceSkill[] = [];
       for (const skill of skills) {
         if (isHiddenCSkill(skill.id, skill.name, skill.nameZh)) continue;
+        if (isYoudaoMarketplaceSkill(skill)) continue;
         const existingIdx = dedupedSkills.findIndex(s => s.id === skill.id);
         if (existingIdx === -1) {
           dedupedSkills.push(skill);
@@ -1197,6 +1246,96 @@ class SkillService {
     }
   }
 
+  /** 进化工坊提案 `goal` 的中文译文（见 ensureGoalTranslations），没有则 undefined。 */
+  getGoalZh(proposalId: string): string | undefined {
+    return this.goalZhByProposalId.get(proposalId);
+  }
+
+  /**
+   * 补译进化工坊提案的 `goal`（「这次改了什么」）。
+   *
+   * 【2026-12-07 测试机 1.2.2】卡片原样显示 `goal`、没有翻译层。引擎自 2026-12-07 起会拒绝
+   * 非中文的 `goal`，但在那之前写出的存量提案仍是英文 —— 中文界面上就是整段英文。
+   * 这里只兜存量：`goal` 不含中文的才送 /api/translate，译文按提案 id 缓存。
+   * 与 ensureDescriptionTranslationsForEntries 同一接口、同一批订阅通知；未登录 / 失败静默。
+   * 入参是 inspect 结果的 (提案 id, goal)，已有中文或已有译文的直接跳过。
+   *
+   * 【2026-12-08 测试机 1.2.3】同一条提案的描述几次进出工坊后文案不一样。原因：这里只在
+   * 请求**成功返回后**才登记译文，而工坊页每次读到提案详情（挂载 / 弹窗预读 / 8 秒补读 /
+   * 切标签重挂）都会调一次 ⇒ 上一发还在途时同一句英文又被提交，机器翻译每次措辞不同，
+   * 卡片跟着最后一次译文变（现场 51 秒内提交 3 次、三版中文各不相同）。
+   * 口径（算法）：版本号不变的提案，描述不应每次不同。用户口径：每次翻译前先判断，
+   * 翻过的不要重复翻译。
+   * ⇒ 每次调用先判断下面三件事，全部满足才提交：
+   *   ① 原文是英文（中文不需要翻）；
+   *   ② 这条提案没有在途的翻译（`goalTranslateInFlightIds`）；
+   *   ③ 这条提案还没有对应**同一句原文**的译文。
+   * 在途的提案请求结束（成功或没翻出中文）即移出，所以失败不会被「粘住」。
+   * 同一批里同一个提案出现两次时只留第一条。
+   *
+   * ⚠️ 译文按「提案 id + 原文」认，不能只按 id：「修改」提案后版本号 +1 但提案 id 不变、
+   * `goal` 原文会变 —— 那时必须重译（版本号变了，描述才跟着变）。所以这里同时核对
+   * `goalSourceByProposalId`（该提案译文对应的原文）；原文与已有译文对不上就重新提交。
+   */
+  async ensureGoalTranslations(
+    entries: { id: string; goal: string }[],
+  ): Promise<void> {
+    try {
+      const pending = entries.filter(
+        (entry) =>
+          entry.id.trim() &&
+          entry.goal.trim() &&
+          !containsChinese(entry.goal) &&
+          !this.goalTranslateInFlightIds.has(entry.id) &&
+          !(this.goalZhByProposalId.has(entry.id) && this.goalSourceByProposalId.get(entry.id) === entry.goal),
+      );
+      if (pending.length === 0) return;
+      for (const entry of pending) this.goalTranslateInFlightIds.add(entry.id);
+      try {
+        // 同一批里按提案 id 去重：重复条目与首条原文相同，多发只会多翻一次、多一种措辞。
+        const seen = new Set<string>();
+        const unique = pending.filter((entry) => {
+          if (seen.has(entry.id)) return false;
+          seen.add(entry.id);
+          return true;
+        });
+        await this.submitGoalTranslations(unique);
+      } finally {
+        for (const entry of pending) this.goalTranslateInFlightIds.delete(entry.id);
+      }
+    } catch (error) {
+      console.warn('[skill:goal-translate] failed (proposal goal stays untranslated):', error);
+    }
+  }
+
+  /** 把一批英文 `goal` 提交 /api/translate 并登记译文。调用方负责在途去重（见 `ensureGoalTranslations`）。 */
+  private async submitGoalTranslations(entries: { id: string; goal: string }[]): Promise<void> {
+    const accessToken = authService.getAccessToken();
+    if (!accessToken) return;
+    const response = await window.electron.api.fetch({
+      url: getGeneralTranslateUrl(),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ texts: entries.map((entry) => entry.goal), targetLang: 'zh' }),
+    });
+    if (!response.ok) return;
+    const data = response.data as { code?: number; data?: Record<string, string> };
+    if (data?.code !== 200 || !data.data) return;
+    let addedCount = 0;
+    for (const entry of entries) {
+      const zhText = sanitizeUserFacingSkillText(String(data.data[entry.goal] || ''));
+      if (!containsChinese(zhText)) continue; // 原文返回（未翻出中文）不冒充译文
+      this.goalZhByProposalId.set(entry.id, zhText);
+      this.goalSourceByProposalId.set(entry.id, entry.goal);
+      addedCount += 1;
+    }
+    if (addedCount === 0) return;
+    this.persistLlmCaches();
+    for (const callback of this.runtimeTranslationListeners) {
+      try { callback(); } catch { /* 订阅者渲染异常不影响翻译落地 */ }
+    }
+  }
+
   /** ensureNameTranslationsForNames 的 LLM 段：整名 20 条一批 + 拆词 token 独立请求，
    * token 间互不干扰（同 runLlmFallbackTranslations 的口径：品牌词混批会被 LLM 保留不译）；
    * 整串 miss 且拆词译文能拼出中文时拼接。落译写 llmNameZhByKey、持久化并通知订阅者。 */
@@ -1450,6 +1589,8 @@ class SkillService {
 
   private static readonly LLM_NAME_CACHE_KEY = 'skill-llm-name-zh-cache-v1';
   private static readonly LLM_DESC_CACHE_KEY = 'skill-llm-desc-zh-cache-v1';
+  private static readonly GOAL_ZH_CACHE_KEY = 'skill-workshop-goal-zh-cache-v1';
+  private static readonly GOAL_SOURCE_CACHE_KEY = 'skill-workshop-goal-source-cache-v1';
 
   /** 读取 localStorage 里的通用大模型翻译缓存（固定技能文案跨启动复用，防重复计费）。 */
   private loadLlmCaches(): void {
@@ -1469,6 +1610,20 @@ class SkillService {
           if (value && containsChinese(value)) this.llmDescZhBySkillId.set(key, String(value));
         }
       }
+      const goalCache = window.localStorage.getItem(SkillService.GOAL_ZH_CACHE_KEY);
+      if (goalCache) {
+        const parsed = JSON.parse(goalCache) as Record<string, string>;
+        const sourcesRaw = window.localStorage.getItem(SkillService.GOAL_SOURCE_CACHE_KEY);
+        const goalSources = sourcesRaw ? (JSON.parse(sourcesRaw) as Record<string, string>) : {};
+        for (const [key, value] of Object.entries(parsed)) {
+          if (value && containsChinese(value)) {
+            this.goalZhByProposalId.set(key, String(value));
+            // 老缓存只存了译文、没存原文（12-08 之前写的）：没有原文就没法判断「修改后该不该
+            // 重译」，按「对不上」处理 ⇒ 下次读到详情时重译一次并补上原文。
+            this.goalSourceByProposalId.set(key, goalSources[key] ?? '');
+          }
+        }
+      }
     } catch (error) {
       // 缓存损坏/不可用不影响翻译链路
       console.warn('[skill:llm-translate] failed to load localStorage cache:', error);
@@ -1480,6 +1635,8 @@ class SkillService {
     try {
       window.localStorage.setItem(SkillService.LLM_NAME_CACHE_KEY, JSON.stringify(Object.fromEntries(this.llmNameZhByKey)));
       window.localStorage.setItem(SkillService.LLM_DESC_CACHE_KEY, JSON.stringify(Object.fromEntries(this.llmDescZhBySkillId)));
+      window.localStorage.setItem(SkillService.GOAL_ZH_CACHE_KEY, JSON.stringify(Object.fromEntries(this.goalZhByProposalId)));
+      window.localStorage.setItem(SkillService.GOAL_SOURCE_CACHE_KEY, JSON.stringify(Object.fromEntries(this.goalSourceByProposalId)));
     } catch (error) {
       console.warn('[skill:llm-translate] failed to persist localStorage cache:', error);
     }

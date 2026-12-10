@@ -1876,4 +1876,97 @@ describe("skill workshop proposals", () => {
     ).rejects.toThrow();
   });
 });
+
+/**
+ * 【2026-12-04 算法定案】提案记录上的 `optimizedDimensions`（「本次已优化 N 个维度」）。
+ * - 更新类提案写入时算好存到记录上；
+ * - 提案被修订后，按修订后的版本重新计算；
+ * - 「新建技能」类提案没有旧版本可比，记录上不带这个字段。
+ */
+describe("optimizedDimensions（本次已优化 N 个维度）", () => {
+  const LIVE_BODY = `# Stock Analyzer
+
+## Steps
+
+1. 收集数据：输入 ticker，输出 CSV。
+2. 如果 API 失败则重试三次；仍失败降级为静态数据并告知用户。
+3. 生成报告：三段总结格式。
+
+## 不要
+
+- 不要引用未核实的预测（风险：误导决策）。
+`;
+
+  it("更新类提案写入时就算好，并存到记录上", async () => {
+    const workspaceDir = await makeWorkspace();
+    await createOwnedSkill({
+      workspaceDir,
+      name: "stock-analyzer",
+      description: "Use when the user asks for stock analysis",
+      body: LIVE_BODY,
+    });
+    // 补一个失败分支：只有「失败模式编码」(dim3) 这一个维度的分数会变。
+    const CHANGED_BODY = LIVE_BODY.replace(
+      "3. 生成报告：三段总结格式。",
+      "3. 生成报告：三段总结格式。如果报告生成失败则回退为纯文本输出并告知用户。",
+    );
+    const proposal = await proposeUpdateSkill({
+      workspaceDir,
+      skillName: "stock-analyzer",
+      content: CHANGED_BODY,
+      goal: "生成报告前先准备失败回退，避免报告生成失败时没有任何产出。",
+    });
+
+    const optimized = proposal.record.optimizedDimensions;
+    expect(optimized).toBeDefined();
+    expect(optimized!.changedDimensions).toEqual(["dim3"]);
+    expect(optimized!.count).toBe(1);
+    expect(optimized!.hintedDimensions).toHaveLength(3);
+    // 写入后再读出来，字段还在（记录解析规则里登记过）。
+    const reread = await inspectSkillProposal(proposal.record.id);
+    expect(reread?.record.optimizedDimensions).toEqual(optimized);
+  });
+
+  it("提案被修订后，按修订后的版本重新计算", async () => {
+    const workspaceDir = await makeWorkspace();
+    await createOwnedSkill({
+      workspaceDir,
+      name: "stock-analyzer",
+      description: "Use when the user asks for stock analysis",
+      body: LIVE_BODY,
+    });
+    const CHANGED_BODY = LIVE_BODY.replace(
+      "3. 生成报告：三段总结格式。",
+      "3. 生成报告：三段总结格式。如果报告生成失败则回退为纯文本输出并告知用户。",
+    );
+    const created = await proposeUpdateSkill({
+      workspaceDir,
+      skillName: "stock-analyzer",
+      content: CHANGED_BODY,
+    });
+    expect(created.record.optimizedDimensions?.changedDimensions).toEqual(["dim3"]);
+
+    // 修订成「和磁盘上的技能一模一样」⇒ 没有任何维度变化 ⇒ N = 3。
+    const revised = await reviseSkillProposal({
+      workspaceDir,
+      proposalId: created.record.id,
+      content: LIVE_BODY,
+    });
+    expect(revised.record.optimizedDimensions?.changedCount).toBe(0);
+    expect(revised.record.optimizedDimensions?.count).toBe(3);
+    const reread = await inspectSkillProposal(created.record.id);
+    expect(reread?.record.optimizedDimensions?.count).toBe(3);
+  });
+
+  it("「新建技能」类提案没有旧版本可比，记录上不带这个字段", async () => {
+    const workspaceDir = await makeWorkspace();
+    const created = await proposeCreateSkill({
+      workspaceDir,
+      name: "brand-new-skill",
+      description: "A skill that did not exist before",
+      content: "# Brand New Skill\n\nDo the thing.\n",
+    });
+    expect(created.record.optimizedDimensions).toBeUndefined();
+  });
+});
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

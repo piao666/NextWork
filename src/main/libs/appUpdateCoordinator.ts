@@ -127,7 +127,7 @@ const APP_UPDATE_TEST_CURRENT_VERSION_ENVS = [
   'LOBSTERAI_UPDATE_CURRENT_VERSION',
 ];
 export const APP_UPDATE_READY_FILE_KEY_PREFIX = 'app_update_ready_file';
-const APP_UPDATE_FILE_PREFIXES = ['nextwork-update-', 'lobsterai-update-'];
+const APP_UPDATE_FILE_PREFIXES = ['konikoni-update-', 'nextwork-update-', 'lobsterai-update-'];
 
 type StoredReadyFile = {
   version: string;
@@ -821,7 +821,7 @@ export class AppUpdateCoordinator {
       // 服务端可以只发下载落地页（/download-list、带 # 的官网页面）而不发
       // 安装包直链。落地页是给浏览器打开的，不是能下载执行的 .exe，撞不过
       // 安装包传输层校验——2026-11-04 测试服把 3.0.0 的 windowsX64 指到
-      // https://nextwork-test.maas.com.cn/download-list，这里判
+      // https://konikoni-test.zoellent.com/download-list，这里判
       // invalid-extension 直接 throw，整次更新检查失败，用户连"有新版本"
       // 都看不到。macOS 分支从不校验 URL，落地页一直正常，这是 Windows
       // 一侧独有的缺口。校验只约束能自动下载执行的直链，落地页原样放行，

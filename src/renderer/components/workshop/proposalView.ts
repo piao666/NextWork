@@ -15,8 +15,9 @@ import {
   type SkillProposalManifestEntry,
   type SkillProposalScanState,
   type SkillProposalStatus,
+  type SkillProposalOptimizedDimensions,
 } from '../../../shared/skills/workshop';
-import { resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
+import { containsChinese, resolveInstalledSkillDescriptionSync, skillService } from '../../services/skill';
 
 export { SKILL_PROPOSAL_STATUS_LABEL };
 
@@ -154,14 +155,72 @@ export const formatProposalDetailContent = (content: string): string => {
   });
 };
 
+/** 提案版本号 → 界面标签：v2 → V2.0，已是 `1.0.0` 这类带点的值原样保留。 */
+export const proposalVersionLabel = (raw: string | undefined | null): string => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  const bare = trimmed.replace(/^v/i, '');
+  return `V${/^\d+$/.test(bare) ? `${bare}.0` : bare}`;
+};
+
+/** 技能当前生效版本的版本号标签：有版本号用版本号，退回初始内容时显示「初始版本」。 */
+export const activeSkillVersionLabel = (
+  currentSkill: { activeVersion?: string } | null | undefined,
+): string => {
+  const label = proposalVersionLabel(currentSkill?.activeVersion);
+  return label || '初始版本';
+};
+
+/** 回退后详情正文 frontmatter 里的 `status` / `version` 行（只认行首，正文里的同名文字不碰）。 */
+const CURRENT_SKILL_STATUS_LINE = /^status:[ \t]*.*$/m;
+const CURRENT_SKILL_VERSION_LINE = /^version:[ \t]*.*$/m;
+
 /**
- * 元信息行里「N 个支持文件」要不要显示（2026-12-01 用户：「支持文件如果是0，就不显示」）。
- * ⚠️ 这**推翻** 2026-10-28 那条「0 也显示」的定案（当时是照设计稿补内容；现在用户点名
- * 去掉）。record 没拿到（inspect 未返回）同样不显示，免得先闪一个数。
+ * 详情正文（2026-12-07 产品口径）：回退后显示**技能当前的内容**，而不是被退那一版的提案内容。
+ *
+ * 背景：回退只恢复磁盘上的 SKILL.md，提案记录不变。界面照提案内容显示的话，回退前后
+ * 一字不差，用户无从判断回退是否生效（现场：pptx 回退后详情仍显示 v2 的提案全文）。
+ *
+ * 口径（算法 / 产品已确认）：
+ *   · 这条提案对应的那一版**已被回退** ⇒ 正文换成磁盘上当前的 SKILL.md，并把 frontmatter
+ *     的 `version` 写成当前生效的版本号（没有版本号 = 退回初始内容 ⇒ 写「初始版本」），
+ *     `status` 写成「已回退」。
+ *   · 磁盘上的 SKILL.md 没有这两行（采纳写盘时 `status` / `version` / `date` 被剥掉）：
+ *     有 frontmatter 就补在它里面，没有就在开头加一个只含这两行的 frontmatter。
+ *   · 未被回退、或引擎没给当前状态（旧引擎 / 读盘失败）⇒ 原样显示提案内容，行为不变。
+ *
+ * ⚠️ **纯展示层**：只改界面显示，不改提案记录、不改磁盘文件。
  */
-export const shouldShowSupportFileCount = (
-  record: { supportFiles?: readonly unknown[] } | null | undefined,
-): boolean => (record?.supportFiles?.length ?? 0) > 0;
+export const displayProposalDetailContent = (
+  detail: {
+    content: string;
+    currentSkill?: { rolledBack: boolean; currentContent?: string; activeVersion?: string };
+  } | null | undefined,
+): string => {
+  const proposalContent = formatProposalDetailContent(detail?.content ?? '');
+  const currentSkill = detail?.currentSkill;
+  if (!currentSkill?.rolledBack || !currentSkill.currentContent) return proposalContent;
+  const versionLine = `version: ${JSON.stringify(activeSkillVersionLabel(currentSkill))}`;
+  const statusLine = 'status: "已回退"';
+  let content = currentSkill.currentContent.replace(/\r\n/g, '\n');
+  const hasStatus = CURRENT_SKILL_STATUS_LINE.test(content);
+  const hasVersion = CURRENT_SKILL_VERSION_LINE.test(content);
+  if (hasStatus) content = content.replace(CURRENT_SKILL_STATUS_LINE, statusLine);
+  if (hasVersion) content = content.replace(CURRENT_SKILL_VERSION_LINE, versionLine);
+  if (hasStatus && hasVersion) return content;
+  const extra = [!hasStatus ? statusLine : '', !hasVersion ? versionLine : ''].filter(Boolean);
+  // frontmatter = 文件以 `---` 开头、后面还有一行收尾的 `---`。
+  const frontmatterClose = content.startsWith('---\n') ? content.indexOf('\n---', 4) : -1;
+  if (frontmatterClose >= 0) {
+    return `${content.slice(0, frontmatterClose)}\n${extra.join('\n')}${content.slice(frontmatterClose)}`;
+  }
+  return `---\n${extra.join('\n')}\n---\n\n${content}`;
+};
+
+/**
+ * 「N 个支持文件」的显示判据 `shouldShowSupportFileCount` 已于 2026-12-03 删除：
+ * 用户定案这一段在前端不再显示（无论几个）。原因见 `ProposalDetail.tsx` 元信息行处的注释。
+ */
 
 /**
  * 列表里右侧那个时间标签（设计稿 2026-10-23 的看板左栏）：
@@ -426,6 +485,14 @@ export const displayProposalSkillName = (entry: ProposalIdentity): string => {
 };
 
 /**
+ * 首字母大写（2026-12-03，工坊标题的公共方法）：**只**把开头的第一个字母转成大写，
+ * 其余字母原样保留 —— 不是按单词逐个的 Title Case。
+ * 开头不是拉丁字母（中文、数字、符号、空串）时原样返回。
+ */
+export const capitalizeFirstLetter = (text: string): string =>
+  text.replace(/^[a-z]/, (first) => first.toUpperCase());
+
+/**
  * 提案卡**第一行**（版式上那行英文标题）的取值。
  *
  * 技能界面的版式是「英文主标题 + 中文副标题」（`SkillsManager` 里 `parts.en` / `parts.zh`），
@@ -438,6 +505,9 @@ export const displayProposalSkillName = (entry: ProposalIdentity): string => {
  *     这时两处本来就没有同一个技能可比，退回原文比编一个假名字诚实。
  * ⚠️ 别把它并入 `displayProposalTitle`：那个还用于搜索匹配与文案兜底，语义是「引擎给的
  * 标题剥前缀」，保留原样。
+ * 【2026-12-03】返回值统一过 `capitalizeFirstLetter`（用户：「首字母大写」+「建议用一个公共
+ * 大写的方法」）：大卡 / 缩略条 / 看板列表 / 看板详情的标题都取自这里，一处改四处一致。
+ * ⚠️ 它只用于渲染，不参与搜索匹配 —— 所以在这里改大小写不会影响匹配。
  */
 export const displayProposalHeading = (
   entry: ProposalIdentity,
@@ -446,14 +516,14 @@ export const displayProposalHeading = (
   // `title` 在 `ProposalIdentity` 上是可选的（列表阶段的入参可能不带），
   // `displayProposalTitle` 只收 string ⇒ 这里先兜底成空串再交出去。
   const fallbackTitle = displayProposalTitle(entry.title ?? '');
-  if (!installed) return fallbackTitle;
+  if (!installed) return capitalizeFirstLetter(fallbackTitle);
   const parts = skillService.resolveInstalledSkillNameParts({
     id: installed.id,
     name: installed.name,
     nameZh: installed.nameZh,
   });
   // parts.en 兜底成空串时（name 为空）退回 title，别让标题行整个消失。
-  return parts.en || fallbackTitle;
+  return capitalizeFirstLetter(parts.en || fallbackTitle);
 };
 
 /**
@@ -499,6 +569,34 @@ export const proposalDescriptionTranslationEntry = (
     name: entry.skillName,
     description: entry.description,
   };
+};
+
+/**
+ * 提案描述的取值（2026-12-03 技能进化描述文案优化）：有 `goal` 时显示「这次改了什么」，
+ * 没有则回退技能功能介绍（`displayProposalDescription`）。
+ *
+ * 为什么：`description` 回答的是「这个技能是什么」，`goal` 才回答「这次改了什么」。
+ * 看板卡片是用户决定采不采纳的地方，读的应该是后者。
+ *
+ * ⚠️ `goal` 只在 **inspect 结果的 record** 上有（列表接口不带）。切卡后 inspect 回来之前
+ *    record 为空，此时按技能介绍显示，回来后再切换 —— 这是已知且接受的行为。
+ * ⚠️ `goal` 没有翻译链路，引擎写什么这里就显示什么（提示词里已要求写中文）。
+ * ⚠️ 存量提案的 `goal` 为空，会一直显示技能介绍，这是预期行为。
+ * ⚠️ 【2026-12-07】`goal` 不含中文时不直接显示英文原文：有补译（`skillService.getGoalZh`，
+ *    见 `ensureGoalTranslations`）用译文；译文还没回来（或未登录 / 翻译失败）先回退技能介绍。
+ *    来源是改动前写出的存量提案 —— 引擎自 2026-12-07 起拒绝非中文的 `goal`。
+ *
+ * @param record  inspect 返回的 record，未加载时传 undefined / null
+ * @param entry   提案条目，回退时用
+ */
+export const displayProposalChangeNote = (
+  record: { goal?: string } | null | undefined,
+  entry: { id: string; skillName: string; skillKey?: string; description: string },
+): string => {
+  const goal = record?.goal?.trim();
+  if (!goal) return displayProposalDescription(entry);
+  if (containsChinese(goal)) return goal;
+  return skillService.getGoalZh(entry.id) || displayProposalDescription(entry);
 };
 
 /**
@@ -559,6 +657,14 @@ export const PROPOSAL_KIND_BADGE_CLASS =
  * 上面的计数行（「N 个 SKILLS 等待中 / 当前第 N 个」）共用这个类，左右边界才对得齐。
  */
 export const BOARD_CARD_COLUMN_CLASS = 'mx-auto w-[min(100%,max(540px,52.94%))]';
+
+/**
+ * 大卡**左右留白**的宽度类（2026-12-04）：卡片两侧各留 24px 给它的外阴影
+ * （卡片区会滚动、会裁掉溢出的内容，不留边阴影会被切成直边）。
+ * ⚠️ 计数行（`WorkshopView` 的 `.workshop-board-count-row`）要和卡片**左右对齐**，
+ * 所以它也挂这同一个类 —— 两处共用一个来源，改留白时不会一处改了一处没改。
+ */
+export const BOARD_CARD_GUTTER_CLASS = 'px-6';
 
 /**
  * 状态胶囊。`sm` 给列表徽标与详情头部（跟 26px 的 kind 胶囊并排，高度对得上），
@@ -749,3 +855,42 @@ export const countPending = (proposals: SkillProposalManifestEntry[]): number =>
 export const canShowRollbackAction = (
   entry: Pick<SkillProposalManifestEntry, 'status'>,
 ): boolean => entry.status === 'applied';
+
+/** 「本次已优化 N 个维度」取数函数的入参：提案详情里用得到的那一部分（未加载时为 null）。 */
+export type OptimizedDimensionsSource = {
+  record: { optimizedDimensions?: SkillProposalOptimizedDimensions };
+} | null;
+
+/**
+ * 「本次已优化 N 个维度」里的 N（2026-12-04 算法定案，替换掉 12-03 的临时取值）。
+ *
+ * 取 `record.optimizedDimensions.count`：引擎在提案写入时对「提案正文」和「磁盘上的
+ * SKILL.md」各评一次 8 维分，前后分数有变化的维度个数就是 N（一个都没变则为 3）。
+ * 上线前就已存在的旧提案由引擎在读取时按需算好带上，界面不用区分新旧。
+ *
+ * ⚠️ 12-03 的取法是「安全扫描里 info 级问题的条数（`scan.info`）」—— 那只是当时没有
+ *    维度数据时的临时替代数字，和「优化了几个维度」无关，**已作废，别改回去**。
+ *
+ * 返回值分三种：
+ *   - 数字串：拿到了，照常显示；
+ *   - `'--'`：提案详情还没加载回来（`detail` 为 null），占位用，加载回来后会换成真实数字；
+ *   - `null`：详情已加载，但这条提案算不出维度数（「新建技能」类提案没有旧版本可比、
+ *     或评分出错）⇒ 调用方据此把整条扫描结果条隐藏，见 `shouldShowScanBar`。
+ */
+export const optimizedDimensionCount = (detail: OptimizedDimensionsSource): string | null => {
+  if (!detail) return '--';
+  const count = detail.record.optimizedDimensions?.count;
+  return typeof count === 'number' ? String(count) : null;
+};
+
+/**
+ * 待处理大卡底部的扫描结果条要不要显示（2026-12-04）。
+ *
+ * 详情还没回来时**先显示**（数字位置是 `--`）：此时不知道这条提案有没有维度数据，
+ * 先藏起来再出现会让卡片高度跳一下。详情回来后如果没有维度数据，再整条隐藏
+ * （「本次已优化 0 个维度」看起来像进化失败，不如不显示）。
+ * ⚠️ 详情浮层（`AnchoredPopover`）靠结果条上的两个 ref 定位，隐藏结果条时必须连浮层
+ *    一起不渲染（见 `ProposalBoard` 的调用处）。
+ */
+export const shouldShowScanBar = (detail: OptimizedDimensionsSource): boolean =>
+  optimizedDimensionCount(detail) !== null;

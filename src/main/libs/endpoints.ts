@@ -118,8 +118,8 @@ export const getServerApiBaseUrl = (): string => {
  */
 export const getAppBackendBaseUrl = (): string => {
   return isTestModeEnabled()
-    ? 'https://nextclaw-server-test.maas.com.cn'
-    : 'https://nextclaw-server.maas.com.cn';
+    ? 'https://konikoni-server-test.zoellent.com'
+    : 'https://konikoni-server.zoellent.com';
 };
 
 /**
@@ -148,8 +148,8 @@ export const getEnterpriseRefreshTokenUrl = (refreshToken: string): string => {
  */
 export const getShareApiBaseUrl = (): string => (
   isTestModeEnabled()
-    ? 'https://nextclaw-server-test.maas.com.cn'
-    : 'https://nextclaw-server.maas.com.cn'
+    ? 'https://konikoni-server-test.zoellent.com'
+    : 'https://konikoni-server.zoellent.com'
 );
 
 export const getHtmlSharePublicBaseUrl = (): string => {
@@ -177,16 +177,16 @@ export const getModelChannelsUrl = (): string => {
 // 自动更新 - NextClaw custom backend
 export const getUpdateCheckUrl = (): string => (
   isTestModeEnabled()
-    ? 'https://nextclaw-server-test.maas.com.cn/api/check-update'
-    : 'https://nextclaw-server.maas.com.cn/api/check-update'
+    ? 'https://konikoni-server-test.zoellent.com/api/check-update'
+    : 'https://konikoni-server.zoellent.com/api/check-update'
 );
 
 export const getManualUpdateCheckUrl = (): string => getUpdateCheckUrl();
 
 export const getFallbackDownloadUrl = (): string => (
   isTestModeEnabled()
-    ? 'https://nextclaw-server-test.maas.com.cn/download-list'
-    : 'https://nextclaw-server.maas.com.cn/download-list'
+    ? 'https://konikoni-server-test.zoellent.com/download-list'
+    : 'https://konikoni-server.zoellent.com/download-list'
 );
 
 export const getSkillStoreUrl = (): string => (

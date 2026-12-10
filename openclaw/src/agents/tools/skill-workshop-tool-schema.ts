@@ -290,8 +290,35 @@ export function buildSkillWorkshopToolSchema(
           { description: "Optional support files to store with the proposal." },
         ),
       ),
-      goal: Type.Optional(Type.String({ description: "Proposal or improvement goal." })),
-      evidence: Type.Optional(Type.String({ description: "Short evidence or notes." })),
+      // 【2026-12-03 技能进化描述文案优化】这两个字段是用户在工坊卡片上直接读到的
+      // 「这次改了什么」，不是元数据。说明里把「什么叫好 / 什么叫坏」都摆出来，并锁死
+      // 输出语言 —— 它们没有翻译链路，写英文界面上就是英文原文。
+      goal: Type.Optional(
+        Type.String({
+          description:
+            "Which concrete step of this skill changes, and what failure that prevents. " +
+            "Name the step and the observable symptom it removes — " +
+            "'交付前跑几何校验，越界和文字溢出当场报错' beats '改进版式处理'. " +
+            "Never write a capability restatement ('更好的 PPT 支持'), a generic quality word " +
+            "('优化', '提升', '完善'), or a summary of the skill's purpose — " +
+            "the reader must be able to tell this change apart from any other change to the same skill. " +
+            "Write in Chinese: this value is shown verbatim and has no translation layer. " +
+            "One sentence, no line breaks.",
+        }),
+      ),
+      evidence: Type.Optional(
+        Type.String({
+          description:
+            "What actually went wrong, quoted from the trajectory: the wrong turn, the correction, " +
+            "the repeated failure, or the round trips a stable procedure would have saved. " +
+            "Name the session number and the activity date. " +
+            "Describe the observed failure, never the intended improvement — " +
+            "'第 3 次会话（2026-12-01）：母版占位符写成顶层属性，生成结果占位符为 0，" +
+            "文字全部塌到左上角' is evidence; " +
+            "'版式处理可以更好' is not evidence and must not be written. " +
+            "Write in Chinese: this value is shown verbatim and has no translation layer.",
+        }),
+      ),
       reason: Type.Optional(
         Type.String({
           description: "Optional reason for action=apply, action=reject, or action=quarantine.",

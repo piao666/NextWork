@@ -88,6 +88,25 @@ export const CanvasLabelGeometry = {
 } as const;
 
 /**
+ * 竖向流程图（节点从上到下一列排、相邻节点用竖直箭头连）的箭头长度唯一来源（2026-12-08 用户要求）。
+ *
+ * 现场（「公司组织架构图」集团 → 事业群 → 事业部 → 部门 → 项目组）：模型照通用规则「相邻节点
+ * 垂直间距 60」，五个节点之间每根箭头都是 60px，图被拉得很长。用户口径：竖着的流程图把箭头线画短
+ * 一点，取原来的一半；线上有字时按字的长度适当加长。
+ *   - 无标签：线长 = BareArrowLengthPx（30，原 60 的一半）；
+ *   - 有标签：线长 = max(BareArrowLengthPx, 标签文字长度 + LabelClearancePx)，文字长度按尺寸计算估宽
+ *     （中文 = 字号 × 1、英文数字 = 字号 × 0.6，多行取最长一行），标签放线段中点，上下各留空隙不贴
+ *     节点框（几何校验的「文字挤在两个节点之间」按间隙 < 字高 + 8 判，30px 对 12px 标签也够）。
+ * 常驻提示词、diagram.md 与出图后的程序收紧（widgetFlowRowCompact）三处同源，改数只改这里。
+ */
+export const CanvasVerticalFlowGeometry = {
+  /** 竖向相邻节点之间、线上没有文字时的箭头长度。 */
+  BareArrowLengthPx: 30,
+  /** 线上有文字时，在文字长度之外再留的空隙（上下各一半）。 */
+  LabelClearancePx: 16,
+} as const;
+
+/**
  * 画布尺寸与可读字号的唯一数值来源（2026-11-25 会话 cf018a82，6 层 × 4 个超长部门名
  * 组织架构图）。主模型在说明书里写了 viewBox 宽 2800，出图模型照做，几何校验 0 问题
  * 通过；卡片按约 680 宽等比缩放，13px 节点文字在屏幕上只剩 3–6px。
@@ -155,8 +174,8 @@ export const CanvasChartPalette = {
   Series: ['--accent-fill', '--ok', '--warn', '--danger', '--muted'],
   /** 单序列柱状图最大值柱：主色占比（%），其余与 --card 混合。 */
   BarEmphasisMixPct: 80,
-  /** 单序列柱状图其余柱：主色占比（%）。 */
-  BarBaseMixPct: 45,
+  /** 单序列柱状图其余柱：主色占比（%），清晰可见但低于最大值强调色。 */
+  BarBaseMixPct: 60,
   /** 饼图段 / 序列超过一轮后的浅色：主色占比（%）。 */
   RepeatMixPct: 55,
 } as const;
@@ -188,6 +207,8 @@ export const CanvasLayerPalette = {
  * 雷达图多边形必然互相重叠，填充必须与 `transparent` 混合（真半透明）。
  */
 export const CanvasRadarPalette = {
+  /** Default equal-interval radar grid, including the outer frame. */
+  GridLevels: 5,
   /** 普通系列填充：描边色占比（%），其余透明。 */
   FillMixPct: 20,
   /** 强调系列（描边最粗的那一个）填充：描边色占比（%）。 */

@@ -362,6 +362,377 @@ describe('openclaw DingTalk plugin patches', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 2026-12-04：定时任务投递的 AI Card 成败留痕。
+  // 背景：2026-12-03 测试机钉钉收到「竖线文本」形态的长表格，会话库完整，但诊断包里搜不到
+  // 任何卡片发送记录（这条链路的日志 info 受 config.debug 控制，现场恒为 false）。
+  // patch 后：九个关口用 console 直接落日志（主进程会收进 main-*.log），且只补日志不改行为。
+  test('traces AI Card delivery outcomes in messaging source and dist (trace only, no behavior change)', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-plugin-patch-'));
+    const pluginDir = path.join(tempDir, 'dingtalk-connector');
+    const sourceCard = path.join(pluginDir, 'src', 'services', 'messaging', 'card.ts');
+    const sourceMessaging = path.join(pluginDir, 'src', 'services', 'messaging.ts');
+    const distMessaging = path.join(pluginDir, 'dist', 'messaging-test.mjs');
+    fs.mkdirSync(path.dirname(sourceCard), { recursive: true });
+    fs.mkdirSync(path.dirname(distMessaging), { recursive: true });
+
+    // src card.ts 的真实形态：createAICardForTarget 在文件顶层（2 空格缩进），
+    // finishAICard 的 FINISHED 失败是 `} else {` 多行 + 限流重试 catch。
+    const cardSource = [
+      'export async function createAICardForTarget(config, target, log) {',
+      '  try {',
+      '    return { cardInstanceId: "c" };',
+      '  } catch (err: any) {',
+      '    log?.error?.(',
+      '      `[DingTalk][AICard] 创建卡片失败 (${targetDesc}): ${err.message}`,',
+      '    );',
+      '    return null;',
+      '  }',
+      '}',
+      'export async function finishAICard(card, content, config, log) {',
+      '  try {',
+      '    await putFinished();',
+      '  } catch (err: any) {',
+      '    if (isQpsLimitError(err)) {',
+      '      try {',
+      '        await retry();',
+      '      } catch (retryErr: any) {',
+      '        log?.error?.(',
+      '          `[DingTalk][AICard] FINISHED 重试失败：${retryErr.message}`,',
+      '        );',
+      '      }',
+      '    } else {',
+      '      log?.error?.(`[DingTalk][AICard] FINISHED 更新失败：${err.message}`);',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(sourceCard, cardSource);
+
+    // src messaging.ts 的真实形态：4 空格缩进、多行 return。
+    const messagingSource = [
+      'async function sendProactiveInternal(config, target, content, options) {',
+      '  const log = createLoggerFromConfig(config, "sendProactiveInternal");',
+      '  const { msgType = "text", useAICard = true, fallbackToNormal = true, log: externalLog } = options;',
+      '  const isMediaMessage = MEDIA_MSG_TYPES.has(msgType);',
+      '  if (useAICard && !isMediaMessage) {',
+      '    try {',
+      '      const card = await createAICardForTarget(config, target, externalLog);',
+      '      if (card) {',
+      '        await finishAICard(card, content, config, externalLog);',
+      '        return {',
+      '          ok: true,',
+      '          cardInstanceId: card.cardInstanceId,',
+      '          usedAICard: true,',
+      '        };',
+      '      }',
+      '      if (!fallbackToNormal) {',
+      '        return {',
+      '          ok: false,',
+      '          error: "Failed to create AI Card",',
+      '          usedAICard: false,',
+      '        };',
+      '      }',
+      '    } catch (err: any) {',
+      '      externalLog?.error?.(`AI Card 发送失败: ${err.message}`);',
+      '      if (!fallbackToNormal) {',
+      '        return { ok: false, error: err.message, usedAICard: false };',
+      '      }',
+      '    }',
+      '  }',
+      '  try {',
+      '    const isUser = target.type === "user";',
+      '    const targetId = isUser ? target.userId : target.openConversationId;',
+      "    externalLog?.info?.(",
+      "      `发送${isUser ? '单聊' : '群聊'}消息：${isUser ? 'userIds=' : 'openConversationId='}${targetId}`,",
+      '    );',
+      '    const resp = await post();',
+      '    return { ok: true, usedAICard: false };',
+      '  } catch (err: any) {',
+      '    const status = err?.response?.status;',
+      '    const baseMsg = String(err.message);',
+      '    const extra = "";',
+      '    const msg = `发送${target.type === "user" ? "单聊" : "群聊"}消息失败：${baseMsg}${extra}`;',
+      '    log.error(msg);',
+      '    return { ok: false, error: baseMsg, usedAICard: false };',
+      '  }',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(sourceMessaging, messagingSource);
+
+    // dist 形态：tab 缩进、try 与 if 同行、单行 return；card.ts 与 messaging.ts 合并为一个文件。
+    // 开头的 sendTextToDingTalk 定义体不能省：patchDingtalk 按内容（含该函数名）筛选要打补丁的 dist chunk。
+    const distSource = [
+      'async function sendTextToDingTalk(params) {',
+      '\treturn sendProactive(params.config, params.target, params.text, { msgType: "text" });',
+      '}',
+      'async function createAICardForTarget(config, target, log) {',
+      '\ttry {',
+      '\t\treturn { cardInstanceId: "c" };',
+      '\t} catch (err) {',
+      '\t\tlog?.error?.(`[DingTalk][AICard] 创建卡片失败 (${targetDesc}): ${err.message}`);',
+      '\t\treturn null;',
+      '\t}',
+      '}',
+      'async function finishAICard(card, content, config, log) {',
+      '\ttry {',
+      '\t\tawait putFinished();',
+      '\t} catch (err) {',
+      '\t\tif (isQpsLimitError(err)) {',
+      '\t\t\ttry {',
+      '\t\t\t\tawait retry();',
+      '\t\t\t} catch (retryErr) {',
+      '\t\t\t\tlog?.error?.(`[DingTalk][AICard] FINISHED 重试失败：${retryErr.message}`);',
+      '\t\t\t}',
+      '\t\t} else log?.error?.(`[DingTalk][AICard] FINISHED 更新失败：${err.message}`);',
+      '\t}',
+      '}',
+      'async function sendProactiveInternal(config, target, content, options) {',
+      '\tconst log = createLoggerFromConfig(config, "sendProactiveInternal");',
+      '\tconst { msgType = "text", useAICard = true, fallbackToNormal = true, log: externalLog } = options;',
+      '\tconst isMediaMessage = MEDIA_MSG_TYPES.has(msgType);',
+      '\tif (useAICard && !isMediaMessage) try {',
+      '\t\tconst card = await createAICardForTarget(config, target, externalLog);',
+      '\t\tif (card) {',
+      '\t\t\tawait finishAICard(card, content, config, externalLog);',
+      '\t\t\treturn {',
+      '\t\t\t\tok: true,',
+      '\t\t\t\tcardInstanceId: card.cardInstanceId,',
+      '\t\t\t\tusedAICard: true',
+      '\t\t\t};',
+      '\t\t}',
+      '\t\tif (!fallbackToNormal) return {',
+      '\t\t\tok: false,',
+      '\t\t\terror: "Failed to create AI Card",',
+      '\t\t\tusedAICard: false',
+      '\t\t};',
+      '\t} catch (err) {',
+      '\t\texternalLog?.error?.(`AI Card 发送失败: ${err.message}`);',
+      '\t\tif (!fallbackToNormal) return {',
+      '\t\t\tok: false,',
+      '\t\t\terror: err.message,',
+      '\t\t\tusedAICard: false',
+      '\t\t};',
+      '\t}',
+      '\ttry {',
+      '\t\tconst isUser = target.type === "user";',
+      '\t\tconst targetId = isUser ? target.userId : target.openConversationId;',
+      '\t\texternalLog?.info?.(`发送${isUser ? "单聊" : "群聊"}消息：${isUser ? "userIds=" : "openConversationId="}${targetId}`);',
+      '\t\tconst resp = await post();',
+      '\t\treturn { ok: true, usedAICard: false };',
+      '\t} catch (err) {',
+      '\t\tconst status = err?.response?.status;',
+      '\t\tconst baseMsg = String(err.message);',
+      '\t\tconst extra = "";',
+      '\t\tconst msg = `发送${target.type === "user" ? "单聊" : "群聊"}消息失败：${baseMsg}${extra}`;',
+      '\t\tlog.error(msg);',
+      '\t\treturn { ok: false, error: baseMsg, usedAICard: false };',
+      '\t}',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(distMessaging, distSource);
+
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} });
+    patchDingtalk({ runtimeExtensionsDir: tempDir, log: () => {} }); // 幂等
+
+    // 九个关口：src 分散在两个文件（messaging 6 条 + card 3 条），dist 合并在一个文件（9 条）。
+    const GATES = [
+      'AI Card 尝试',
+      'AI Card 成功',
+      'AI Card 创建返回空',
+      'AI Card 写入抛错',
+      'AI Card 创建失败',
+      'AI Card FINISHED 失败',
+      'AI Card FINISHED 限流重试仍失败',
+      '普通消息发送',
+      '普通消息发送失败',
+    ];
+    const sourceAll = `${fs.readFileSync(sourceMessaging, 'utf-8')}\n${fs.readFileSync(sourceCard, 'utf-8')}`;
+    const distPatched = fs.readFileSync(distMessaging, 'utf-8');
+    for (const gate of GATES) {
+      expect(sourceAll, `src missing gate: ${gate}`).toContain(`[DingTalk][Delivery] ${gate}'`);
+      expect(distPatched, `dist missing gate: ${gate}`).toContain(`[DingTalk][Delivery] ${gate}'`);
+    }
+    // 日志只记长度、状态码、错误信息这类原始值（不记消息正文），直接用 JSON.stringify，不引入辅助函数。
+    for (const file of [sourceMessaging, sourceCard, distMessaging]) {
+      const text = fs.readFileSync(file, 'utf-8');
+      expect(text.startsWith('function safeJson')).toBe(false);
+      expect(text).toContain('dingtalk_delivery_trace_patch');
+    }
+
+    // 行为验证：对 src 与 dist 两种形态各跑同一组用例。两份是同一套逻辑的两种写法，
+    // 只测 dist 的话，src 那份补丁被改坏（级别写错、返回值写错）时测试不会变红。
+    // 只补日志不改行为 —— 返回值必须与补丁前一致。
+    const vm = await import('node:vm');
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const extractFunction = (text: string, name: string): string => {
+      const header = `async function ${name}(`;
+      const start = text.indexOf(header);
+      expect(start, `${name} not found`).toBeGreaterThanOrEqual(0);
+      // 用解析器找函数终点：从声明处逐字加长，第一次能被解析为合法表达式即为终点。
+      // 手写括号计数会被函数体内的字符串 / `?? {}` 带偏。
+      for (let len = header.length; start + len <= text.length; len += 1) {
+        const candidate = text.slice(start, start + len);
+        try {
+          new vm.Script(`(${candidate})`);
+          return candidate;
+        } catch {
+          /* 还没到函数终点 */
+        }
+      }
+      throw new Error(`${name}: end not found`);
+    };
+    const runIn = async (fnSource: string, opts: {
+      createAICard: () => Promise<unknown>;
+      finishAICard: () => Promise<void>;
+      options?: { fallbackToNormal?: boolean; useAICard?: boolean };
+      post?: () => Promise<unknown>;
+    }) => {
+      const logs: Array<{ level: string; text: string }> = [];
+      const record = (level: string) => (...args: unknown[]) => {
+        logs.push({ level, text: args.map(String).join(' ') });
+      };
+      const original = { log: console.log, warn: console.warn };
+      console.log = record('log');
+      console.warn = record('warn');
+      let httpCalls = 0;
+      const stubs: Record<string, unknown> = {
+        createLoggerFromConfig: () => ({
+          info: () => {},
+          warn: () => {},
+          error: () => {},
+          debug: () => {},
+        }),
+        MEDIA_MSG_TYPES: new Set(['image', 'file', 'video', 'voice']),
+        createAICardForTarget: opts.createAICard,
+        finishAICard: opts.finishAICard,
+        post: async () => {
+          httpCalls += 1;
+          if (opts.post) return opts.post();
+          return { status: 200, data: { processQueryKey: 'pk' } };
+        },
+      };
+      let result: unknown;
+      try {
+        // AsyncFunction 构造出的是 async 函数，调用它得到 Promise<函数>，要 await
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        const fn = await new AsyncFunction(
+          ...Object.keys(stubs),
+          `${fnSource}; return sendProactiveInternal;`,
+        )(...Object.values(stubs));
+        result = await (
+          fn as (c: unknown, t: unknown, text: string, o: Record<string, unknown>) => Promise<unknown>
+        )({ clientId: 'x' }, { type: 'user', userId: 'u1' }, 'hello', opts.options ?? {});
+      } finally {
+        console.log = original.log;
+        console.warn = original.warn;
+      }
+      return { logs, result, httpCalls };
+    };
+    const traceOf = (r: { logs: Array<{ level: string; text: string }> }) =>
+      r.logs
+        .filter((l) => l.text.includes('[Delivery]'))
+        .map((l) => l.text.replace(/ \{.*$/s, '').replace('[DingTalk][Delivery] ', ''));
+
+    // src 是带类型标注的 .ts，先去掉类型再提取函数（项目里已有的 esbuild）
+    const esbuild = await import('esbuild');
+    const sourceJs: string = (
+      await esbuild.transform(fs.readFileSync(sourceMessaging, 'utf-8'), { loader: 'ts' })
+    ).code;
+    const forms: Array<[string, string]> = [
+      ['src', sourceJs],
+      ['dist', distPatched],
+    ];
+    for (const [form, text] of forms) {
+      const fnSource = extractFunction(text, 'sendProactiveInternal');
+      expect(fnSource, `${form}: patch marker missing`).toContain('dingtalk_delivery_trace_patch');
+      const run = (opts: Parameters<typeof runIn>[1]) => runIn(fnSource, opts);
+      const why = (name: string) => `[${form}] ${name}`;
+
+      // ① AI Card 成功：尝试 + 成功，不调普通消息接口
+      const ok = await run({
+        createAICard: async () => ({ cardInstanceId: 'c1' }),
+        finishAICard: async () => {},
+      });
+      expect(traceOf(ok), why('成功：日志')).toEqual(['AI Card 尝试', 'AI Card 成功']);
+      expect(ok.result, why('成功：返回')).toEqual({ ok: true, cardInstanceId: 'c1', usedAICard: true });
+      expect(ok.httpCalls, why('成功：不调普通消息接口')).toBe(0);
+      // ② 创建返回空 + 允许降级：降级为普通消息，返回 usedAICard:false（原语义）
+      const created = await run({
+        createAICard: async () => null,
+        finishAICard: async () => {},
+      });
+      expect(traceOf(created), why('创建空→降级：日志')).toEqual(['AI Card 尝试', 'AI Card 创建返回空', '普通消息发送']);
+      expect(created.result, why('创建空→降级：返回')).toEqual({ ok: true, usedAICard: false });
+      // ③ 创建返回空 + 不许降级（补丁 B 的首发，>2000 字）：ok:false 且不发普通消息
+      const refused = await run({
+        createAICard: async () => null,
+        finishAICard: async () => {},
+        options: { fallbackToNormal: false },
+      });
+      expect(traceOf(refused), why('创建空+不许降级：日志')).toEqual(['AI Card 尝试', 'AI Card 创建返回空']);
+      expect(refused.result, why('创建空+不许降级：返回')).toEqual({
+        ok: false,
+        error: 'Failed to create AI Card',
+        usedAICard: false,
+      });
+      expect(refused.httpCalls, why('创建空+不许降级：未发普通消息')).toBe(0);
+      // ④ 写入抛错：日志带 status / code，随后按原语义降级
+      const httpError = Object.assign(new Error('Request failed with status code 400'), {
+        response: { status: 400, data: { code: 'InvalidParameter' } },
+      });
+      const writeFailed = await run({
+        createAICard: async () => ({ cardInstanceId: 'c2' }),
+        finishAICard: async () => {
+          throw httpError;
+        },
+      });
+      expect(traceOf(writeFailed), why('写入抛错→降级：日志')).toEqual(['AI Card 尝试', 'AI Card 写入抛错', '普通消息发送']);
+      expect(writeFailed.logs[1]?.text, why('写入抛错：status')).toContain('"status":400');
+      expect(writeFailed.logs[1]?.text, why('写入抛错：code')).toContain('"code":"InvalidParameter"');
+      expect(writeFailed.result, why('写入抛错→降级：返回')).toEqual({ ok: true, usedAICard: false });
+      // ⑤ 写入抛错 + 不许降级：ok:false（补丁 B 据此硬切）
+      const writeRefused = await run({
+        createAICard: async () => ({ cardInstanceId: 'c3' }),
+        finishAICard: async () => {
+          throw new Error('stream put failed');
+        },
+        options: { fallbackToNormal: false },
+      });
+      expect(traceOf(writeRefused), why('写入抛错+不许降级：日志')).toEqual(['AI Card 尝试', 'AI Card 写入抛错']);
+      expect(writeRefused.result, why('写入抛错+不许降级：返回')).toEqual({
+        ok: false,
+        error: 'stream put failed',
+        usedAICard: false,
+      });
+      // ⑥ 普通消息接口失败：失败日志带 status
+      const postFailed = await run({
+        createAICard: async () => null,
+        finishAICard: async () => {},
+        post: async () => {
+          throw Object.assign(new Error('Request failed with status code 429'), {
+            response: { status: 429, data: { message: 'too many' } },
+          });
+        },
+      });
+      expect(traceOf(postFailed).at(-1), why('普通消息失败：日志')).toBe('普通消息发送失败');
+      expect(postFailed.logs.at(-1)?.text, why('普通消息失败：status')).toContain('"status":429');
+      expect(postFailed.result, why('普通消息失败：返回')).toEqual({
+        ok: false,
+        error: 'Request failed with status code 429',
+        usedAICard: false,
+      });
+      // ⑦ 级别与隐私：尝试 / 成功用 console.log，失败用 console.warn；日志里不出现消息正文
+      expect(ok.logs.map((l) => l.level), why('级别')).toEqual(['log', 'log']);
+      expect(created.logs.map((l) => l.level), why('级别')).toEqual(['log', 'warn', 'log']);
+      expect(writeRefused.logs.map((l) => l.level), why('级别')).toEqual(['log', 'warn']);
+      for (const r of [ok, created, refused, writeFailed, writeRefused, postFailed]) {
+        for (const l of r.logs) expect(l.text, why('不泄露正文')).not.toContain('hello');
+      }
+    }
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
   // ask_user 选项提示：引擎按 kind="tool" + channelData.askUser 投递，插件原先把它静默丢弃，
   // 钉钉端（尤其手机）完全看不到选项。patch 后必须按普通消息发出，且 src / dist 缩进各自一致。
   test('delivers ask_user option prompts as plain messages in source and dist dispatchers', () => {

@@ -6,7 +6,10 @@
  * 依赖全部注入（模型调用、会话解析、本轮原模型），本文件不碰 electron，方便单测。
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { CanvasLayoutLimits } from '../../../shared/canvas/constants';
+import { networkTransportCode } from '../../agentDistillation/errors';
 import {
   type CanvasBriefContext,
   countConnectorRoutingIssues,
@@ -19,6 +22,7 @@ import { fixWidgetBarScale } from './widgetBarScaleFix';
 import { carryOverChartColors, fixWidgetChartColors } from './widgetChartColorFix';
 import { fixWidgetChartKind } from './widgetChartKindFix';
 import { snapWidgetConnectors } from './widgetConnectorSnap';
+import { fixWidgetDecisionBranchStyles } from './widgetDecisionBranchStyleFix';
 import { fixWidgetDualAxisScale, fixWidgetLineAxisScale, fixWidgetSingleAxisBarScale } from './widgetDualAxisFix';
 import { compactWidgetFlowRows } from './widgetFlowRowCompact';
 import { fixWidgetGroupedBarLayout } from './widgetGroupedBarLayout';
@@ -32,7 +36,9 @@ import { fixWidgetLineLabels } from './widgetLineLabelFix';
 import { briefRequestsSmoothLine, straightenWidgetDataLines } from './widgetLineStraighten';
 import { fixWidgetPieBounds } from './widgetPieBounds';
 import { fixWidgetPieShape } from './widgetPieShapeFix';
+import { fixWidgetPlotBounds } from './widgetPlotBoundsFix';
 import { fixWidgetRadar } from './widgetRadarFix';
+import { resolveWidgetSurface, type WidgetSurface } from './widgetRenderKind';
 import {
   briefRequestsColorChange,
   checkBriefEmphasisBudget,
@@ -47,6 +53,7 @@ import {
   WidgetDissatisfactionTracker,
   WidgetTurnQuota,
 } from './widgetRenderRouting';
+import { fixWidgetSignedBarLayout } from './widgetSignedBarLayout';
 import { normalizeWidgetText } from './widgetTextNormalize';
 
 export type WidgetRenderRequest = {
@@ -91,6 +98,13 @@ export type WidgetRenderServiceDeps = {
   /** 单个模型的生成超时。 */
   attemptTimeoutMs?: number;
   /**
+   * 出图途中本机网络断开时，等多少毫秒再重试一次同一个模型。不传 = 5 秒。
+   * 2026-12-08 诊断包「流程图」：出图途中本机断网约 5 秒，原先网络错误与普通失败同样处理，
+   * 立刻换备用模型，同一个网络下必然再失败一次，最后用户看到的是「出图服务返回异常」。
+   * 只认「请求没发到服务端」的连接类错误；服务端真的返回了 503 时照旧换模型。
+   */
+  networkRetryDelayMs?: number;
+  /**
    * 开思考那一轮的超时（不传 = 同 attemptTimeoutMs）。思考把预算烧光时不会提前告知
    * （非流式请求），只能靠超时止损；到点后同模型关思考重试。
    */
@@ -105,6 +119,14 @@ export type WidgetRenderServiceDeps = {
   repairSevereGeometry?: boolean;
   repairTimeoutMs?: number;
   /**
+   * 默认按设计规范**统一改色**（旧行为）。不传 / false 时默认走 `fill` 模式 ——
+   * 只给没写颜色的元素补色，模型按 `resources/widget-guidelines` 的色卡自己选的颜色保留。
+   *
+   * 2026-12-03：色板从「程序常量」搬进「模型可见的规范」后，覆盖式改色会把模型画对的
+   * 配色抹回默认（诊断包 79739252 的机制）。留这个开关只为灰度回退。
+   */
+  unifyColorsByDefault?: boolean;
+  /**
    * 同一条用户消息里重画同标题的图（几何重驱重画）时的总时限（含修复）。
    * 不传 = DEFAULT_SAME_TURN_REDRAW_BUDGET_MS。见 handle 里的说明。
    */
@@ -118,6 +140,15 @@ export type WidgetRenderServiceDeps = {
 };
 
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 75_000;
+/** 本机网络断开时，重试前等待的时间（用户要求：五秒之后重试）。 */
+const DEFAULT_NETWORK_RETRY_DELAY_MS = 5_000;
+/**
+ * 网络重试仍失败时交给主模型的话术：原样转述给用户，不要意译成「出图服务异常」。
+ * 2026-12-08 诊断包「流程图」：本机断网被说成「出图服务返回异常」，排查方向被带偏到后端。
+ */
+const WIDGET_RENDER_NETWORK_HINT = '这是用户设备当前的网络问题，不是出图服务故障：'
+  + '请直接告诉用户「这张图暂时没能画出来，刚才绘制时网络连接中断，请检查网络连接（Wi-Fi 或代理）后重试」，'
+  + '不要说「出图服务返回异常 / 不可用」，不要立即用同一份说明书再调用 show_widget。';
 /**
  * 同轮重画总时限。2026-11-26 诊断包 32374e3b：看板第一版已画好（118 秒），几何重驱打回重画，
  * 重画按候选链 150 + 150 + 300 秒逐个超时，用户干等整整 10 分钟才拿到「没能生成」；
@@ -173,7 +204,7 @@ const PREVIOUS_CODE_HEADING = '# 上一版 widget 代码（本次是修改它：
  */
 const BRIEF_HEADING = '# 绘图说明书（由对话模型撰写，内容与文字以此为准；'
   + '其中若写了画布宽高、viewBox、坐标、节点尺寸或字号，一律忽略，按设计规范排版——'
-  + `viewBox 宽不超过 ${CanvasLayoutLimits.MaxViewBoxWidthPx}、节点文字 13px；文字放不下就换纵向 / 多行排列，不要加宽画布或缩小字号）`;
+  + `viewBox 宽不超过 ${CanvasLayoutLimits.MaxViewBoxWidthPx}、节点文字 14px；文字放不下就换纵向 / 多行排列，不要加宽画布或缩小字号）`;
 
 /**
  * 出图后几何修复的问题清单标题。必须与说明书分段（2026-11-25 诊断包 d5fafb2c）：说明书标题
@@ -231,7 +262,10 @@ const buildRenderInput = (
  * severe 几何问题；带上说明书时一并核对流程图有没有漏画节点 / 连线（见 widgetBriefCoverage，
  * 2026-11-26 会话 5c1b705d：重画版丢了两个节点、分支全部连错，几何校验只报 1 处压线）。
  */
-const severeIssuesOf = (code: string, brief?: CanvasBriefContext) => {
+const severeIssuesOf = (code: string, brief?: CanvasBriefContext, surface: WidgetSurface = 'svg') => {
+  // HTML 卡片（mockup / interactive）不走 SVG 几何管线：见 widgetRenderKind 文件头，
+  // 否则流程图图型的 HTML 步进器会被判成「一个节点都没画」直接打回。
+  if (surface === 'html') return [];
   try {
     return validateSvgAgainstBrief(code, brief).filter(issue => issue.severe);
   } catch {
@@ -255,7 +289,8 @@ const hitThinkingBudget = (error: unknown, attemptSignal: AbortSignal, userSigna
  * 不改代码、不影响返回值，校验本身出错也不能拖垮出图。数值与重驱判据同源，
  * severe 才会触发重驱（见 openclawRuntimeAdapter 的 severeOnly）。
  */
-const describeGeometry = (code: string, brief?: CanvasBriefContext): string => {
+const describeGeometry = (code: string, brief?: CanvasBriefContext, surface: WidgetSurface = 'svg'): string => {
+  if (surface === 'html') return 'geometry skipped (html widget)';
   try {
     const issues = validateSvgAgainstBrief(code, brief);
     const severe = issues.filter(issue => issue.severe);
@@ -283,7 +318,8 @@ type WidgetDraft = {
   userMessageId: string | null;
 };
 
-type ColorMode = 'keep' | 'carry' | 'unify';
+/** `fill` = 只补缺失颜色（2026-12-03 起的默认）；`unify` = 按规范统一改色（旧行为）。 */
+type ColorMode = 'keep' | 'carry' | 'fill' | 'unify';
 
 /**
  * 改图底稿按「会话 + 图标题」存（2026-11-25 诊断包 a956a423）。
@@ -332,12 +368,15 @@ export class WidgetRenderService {
   private readonly tracker: WidgetDissatisfactionTracker;
   private readonly drafts = new WidgetDraftStore();
   private readonly turnQuota: WidgetTurnQuota;
+  /** 是否默认按规范统一改色（旧行为）；默认 false = 只补缺失，模型配色保留。 */
+  private readonly unifyColorsByDefault: boolean;
   /** 已因泳道归属没写全 / 强调项过多退回过的图（门禁类型 + 会话 + 用户消息 + 标题），见 handle 里的门禁。 */
   private readonly laneGateBlocked = new Set<string>();
 
   constructor(private readonly deps: WidgetRenderServiceDeps) {
     this.tracker = deps.tracker ?? new WidgetDissatisfactionTracker();
     this.turnQuota = new WidgetTurnQuota(deps.maxWidgetsPerTurn ?? CanvasLayoutLimits.MaxWidgetsPerTurn);
+    this.unifyColorsByDefault = deps.unifyColorsByDefault === true;
   }
 
   async handle(request: WidgetRenderRequest, signal?: AbortSignal): Promise<WidgetRenderResponse> {
@@ -427,6 +466,11 @@ export class WidgetRenderService {
     const system = this.deps.getSystemPrompt(graphHint);
     const graphNeedsThinking = this.deps.shouldThink?.(graphHint) ?? true;
     const briefContext: CanvasBriefContext = { brief: parsed.brief, title: request.title };
+    // 产物形态（2026-12-03 P0）：mockup / interactive 出的 HTML 卡片不走 SVG 几何管线，
+    // 判定规则见 widgetRenderKind。说明书点了模块就以模块为准（格式是写说明书一方的判断），
+    // 没点模块时看代码形态。
+    const briefModule = parsed.kind === 'brief' ? parsed.module : null;
+    const surfaceOf = (code: string): WidgetSurface => resolveWidgetSurface(code, briefModule);
     // 上一版结构图问题太多（见 WIDGET_RENDER_POOR_DRAFT_SEVERE_THRESHOLD），或流程本身画错了
     // （漏画节点 / 连线、连错、判定缺分支）：同轮重画仍只用首选模型、仍带上一版，但开思考重新
     // 排版，并放宽总时限；失败或到点照旧退回上一版。
@@ -434,7 +478,7 @@ export class WidgetRenderService {
     // 丢了两个节点、分支全部连错 —— 连线拓扑错了，关思考逐点改坐标修不好。
     // 2026-11-27 会话 b5b5f7d0：连线穿过无关节点同理（要换顶点引出、改走通道），关思考两版同一个错。
     const previousIssues = fastRedraw && graphNeedsThinking && sameTurnDraftAtStart
-      ? severeIssuesOf(sameTurnDraftAtStart.code, briefContext)
+      ? severeIssuesOf(sameTurnDraftAtStart.code, briefContext, surfaceOf(sameTurnDraftAtStart.code))
       : [];
     const previousSevere = previousIssues.length;
     const previousFlow = countFlowSemanticIssues(previousIssues);
@@ -448,6 +492,7 @@ export class WidgetRenderService {
     );
 
     const attemptTimeoutMs = this.deps.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+    const networkRetryDelayMs = this.deps.networkRetryDelayMs ?? DEFAULT_NETWORK_RETRY_DELAY_MS;
     // 总时限：同轮重画用 sameTurnRedrawBudgetMs（上一版问题太多、开思考重画时用
     // thoroughRedrawBudgetMs；到点都退回上一版），其余用 renderBudgetMs（不传不限）。
     // 每次尝试与修复的超时都截到剩余时间以内。
@@ -460,8 +505,12 @@ export class WidgetRenderService {
     const remainingBudgetMs = () => (deadline == null ? Infinity : deadline - Date.now());
     let budgetExhausted = false;
     const failures: string[] = [];
+    // 本机网络错误：每个候选模型只等 networkRetryDelayMs 重试一次；重试仍失败就不再换下一个模型
+    //（它们走同一个网络），直接告诉主模型是本机网络问题。networkFailure 在循环外读取，所以声明在外面。
+    let networkRetried = false;
+    let networkFailure: string | null = null;
     for (const modelRef of chain) {
-      if (budgetExhausted) break;
+      if (budgetExhausted || networkFailure) break;
       // 同一个模型最多两轮：第一轮按 shouldThink 的判定；开思考的那一轮若把思考预算烧光
       // （输出被截断 / 超时），第二轮在同一个模型上关思考重来，而不是直接回落到慢得多的
       // 原模型（2026-11-22 实测：截断白等 166–228 秒，回落 qwen 又 200–300 秒甚至超时）。
@@ -496,6 +545,19 @@ export class WidgetRenderService {
           // 改图交回的代码丢光了上一版的文字：当作这次失败（同轮重画退回上一版，其余换下一个候选），
           // 不能拿它替换有文字的上一版（见 droppedAllPreviousText）。
           if (previousCode && droppedAllPreviousText(previousCode, extracted)) throw new Error(DROPPED_TEXT_ERROR);
+          // HTML 产物（mockup / interactive）：几何校验和下面 30 多个 SVG 修正全部不适用
+          // （切块按 `<svg>…</svg>`、坐标按 viewBox），直接交付。判定见 widgetRenderKind。
+          // 不在这里跑校验是刻意的：HTML 卡片的正确性由模板与规范的组件规格保证，
+          // 用 SVG 判据去量它只会误判（见 widgetRenderKind 文件头的「步进器被判成一个节点都没画」）。
+          if (surfaceOf(extracted) === 'html') {
+            const html = extracted.trim();
+            this.drafts.set(sessionId, request.title, html, false, userMessageId);
+            log(
+              `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
+              + `(${html.length} chars, html widget: geometry skipped, thinking=${thinkingForAttempt}).`,
+            );
+            return { action: 'replace', widgetCode: html, model: modelRef };
+          }
           // 平移分组展开成根坐标（见 widgetGroupTranslateFlatten，2026-11-27 诊断包「饼图异常」：
           // 图例项各包一层 translate，下游只读自身坐标，叠字误报、图例全染成 A 色、饼压图例没修）。
           // 须在所有后处理之前：它们都按根坐标系工作。
@@ -513,12 +575,19 @@ export class WidgetRenderService {
           // 下面的柱高、折线轴、配色修正也按它认图，所以放在所有数据图修正之前。
           const chartKind = fixWidgetChartKind(code);
           code = chartKind.code;
+          // 柱子伸出绘图区左右边界（首根强调柱排到 y 轴左边、盖住刻度列）时，在绘图区内等分重排，
+          // 根上漏写 data-plot 的一并补上（见 widgetPlotBoundsFix，2026-12-02 诊断包 d922c759）。
+          // 须在柱高校正之前：那边按 data-plot / 轴线认刻度列，柱盖住刻度列就整张图跳过。
+          const plotBounds = fixWidgetPlotBounds(code);
+          code = plotBounds.code;
           // 单折线图漏写 data-x / data-y 时按 x 轴标签与说明书数值补上，挤歪的类目横向重排
           // （见 widgetLineAnnotateFix，2026-11-26 诊断包 b765184e）：补上后下面的折线轴校正才认得出，
           // 刻度没画够、点冲出绘图区由程序直接重算，不再交给出图模型修。
           const lineAnnotate = fixWidgetLineAnnotations(code, parsed.brief);
           code = lineAnnotate.code;
           // 程序校正柱状图柱高 / y 轴刻度的比例尺（见 widgetBarScaleFix），不再为此重画。
+          const signedBars = fixWidgetSignedBarLayout(code);
+          code = signedBars.code;
           const barScale = fixWidgetBarScale(code);
           code = barScale.code;
           // barScaleFix 判据外的单序列柱状图（刻度没画够、柱高彼此不成比例）：网格线不动，重写刻度、
@@ -578,6 +647,9 @@ export class WidgetRenderService {
           // 文字按字母基线写在色块中心线上，整排色块看着浮在字上方）。
           const legendAlign = alignWidgetLegends(code);
           code = legendAlign.code;
+          // 所有精确「否」标签与其唯一对应的判定出边统一改为异常红色虚线。
+          const decisionBranchStyle = fixWidgetDecisionBranchStyles(code);
+          code = decisionBranchStyle.code;
           // 连线压在文字上（泳道名、分支标签）的那一段用遮罩挖掉，不挪坐标（见 widgetLabelLineGap，
           // 2026-11-27「采购申请审批泳道图」）。放在几何修复之前：挖空后不再算压线，不为此白跑一轮修复；
           // 修复版同样会再挖一次。
@@ -603,11 +675,34 @@ export class WidgetRenderService {
           const colorLog = colorMode === 'unify' ? `${chartColors.fixed}` : `${colorMode}(${chartColors.fixed})`;
           log(
             `[WidgetRender] rendered by ${modelRef} in ${Date.now() - startedAt}ms `
-            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, line annotated ${lineAnnotate.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
+            + `(${code.length} chars, snapped ${snapped} connector endpoints, text fixed ${normalized.fixed}, flow rows compacted ${rowCompact.fixed}, chart kind fixed ${chartKind.fixed}, plot bounds fixed ${plotBounds.fixed}, line annotated ${lineAnnotate.fixed}, signed bars fixed ${signedBars.fixed}, bar scale fixed ${barScale.fixed}, bar axis fixed ${barAxis.fixed}, grouped bars fixed ${groupedBars.fixed}, horizontal bars fixed ${horizontalBars.fixed}, dual axis fixed ${dualAxis.fixed}, line axis fixed ${lineAxis.fixed}, data lines straightened ${straightened.fixed}, chart colors fixed ${colorLog}, radar fixed ${radar.fixed}${radar.dataFixed > 0 ? `(data ${radar.dataFixed})` : ''}, line labels added ${lineLabels.fixed}, arc stroke fixed ${arcStroke.fixed}, pie bounds fixed ${pieBounds.fixed}, pie shape fixed ${pieShape.fixed}, legend aligned ${legendAlign.fixed}, label line gaps ${labelGap.fixed}, thinking=${thinkingForAttempt}, `
             + `${describeGeometry(code, briefContext)}${repair ? `, repaired severe ${repair.before}->${repair.after}` : ''}).`,
           );
           return { action: 'replace', widgetCode: code, model: modelRef };
         } catch (error) {
+          // 本机网络错误（断网、网络切换）：等 networkRetryDelayMs 后重试同一个模型一次。换备用模型
+          // 没有用 —— 它们走同一个网络。2026-12-08 诊断包「流程图」：出图途中断网 5 秒，flash 失败后
+          // 立刻换 pro，pro 1.4 秒后又失败。只认「请求没发到服务端」的连接类错误。
+          const transportCode = signal?.aborted ? undefined : networkTransportCode(error);
+          if (transportCode) {
+            networkFailure = `${modelRef}: 网络连接失败（${transportCode}）`;
+            if (networkRetried) break;
+            networkRetried = true;
+            log(`[WidgetRender] ${modelRef} 出图请求遇到本机网络错误（${transportCode}），${Math.round(networkRetryDelayMs / 1000)} 秒后重试。`);
+            // 等待期间只响应「用户取消」，不受单次出图超时约束。
+            try {
+              await delay(networkRetryDelayMs, undefined, signal ? { signal } : undefined);
+            } catch {
+              return { action: 'block', reason: '出图已取消。' };
+            }
+            if (signal?.aborted) return { action: 'block', reason: '出图已取消。' };
+            if (remainingBudgetMs() <= 0) {
+              budgetExhausted = true;
+              networkFailure = null;
+              break;
+            }
+            continue;
+          }
           // 我们自己的单次超时掐断的，写明「超时 N 秒」：原先只有 `cancelled`，主模型把它
           // 意译成「出图服务当前不可用」（2026-11-26 诊断包 dff1fab5）。
           const timedOut = attemptSignal.aborted && !signal?.aborted;
@@ -621,6 +716,14 @@ export class WidgetRenderService {
           log(`[WidgetRender] ${modelRef} 思考预算耗尽，同模型关思考重试。`);
         }
       }
+    }
+    if (networkFailure) {
+      // 第一次网络错误 → 等待后重试 → 仍失败：不再换模型，直接告诉主模型是本机网络问题。
+      return {
+        action: 'block',
+        reason: `图表生成失败（${networkFailure}；已自动重试一次，仍然失败）。`
+          + WIDGET_RENDER_NETWORK_HINT,
+      };
     }
     if (budgetExhausted && budgetMs != null) {
       failures.push(`${fastRedraw ? '同轮重画' : '出图'}总时限 ${Math.round(budgetMs / 1000)} 秒已用完（超时）`);
@@ -647,17 +750,20 @@ export class WidgetRenderService {
    * 这一版数据图怎么上色：
    *   - `keep`：本轮用户点名改色，保留出图模型画的颜色；
    *   - `carry`：上一版同图型是用户定的配色，按 data-x 把上一版颜色带过来；
-   *   - `unify`：其余情况按设计规范统一改色。
+   *   - `fill`：只给没写颜色的元素补色，模型按规范画对的不覆盖（2026-12-03 起的默认）；
+   *   - `unify`：其余情况按设计规范统一改色（旧行为，由环境变量保留以便回退）。
    */
   private resolveColorMode(colorRequested: boolean, previousDraft: WidgetDraft | null, code: string): ColorMode {
     if (colorRequested) return 'keep';
     if (previousDraft?.userColors && chartKindOf(previousDraft.code) === chartKindOf(code)) return 'carry';
-    return 'unify';
+    return this.unifyColorsByDefault ? 'unify' : 'fill';
   }
 
   private applyChartColors(mode: ColorMode, previousDraft: WidgetDraft | null, code: string, brief?: string) {
     if (mode === 'keep') return { code, fixed: 0 };
     if (mode === 'carry' && previousDraft) return carryOverChartColors(previousDraft.code, code);
+    // fill：只补缺失颜色（WorkBuddy 链路：色板交给模型，程序只兜底没写色的元素）。
+    if (mode === 'fill') return fixWidgetChartColors(code, brief, { onlyMissing: true });
     return fixWidgetChartColors(code, brief);
   }
 
@@ -715,14 +821,24 @@ export class WidgetRenderService {
       if (!extracted) throw new Error('repair reply contained no svg/html code');
       if (droppedAllPreviousText(options.code, extracted)) throw new Error(DROPPED_TEXT_ERROR);
       const snappedResult = snapWidgetConnectors(flattenWidgetGroupTranslates(extracted).code);
-      const scaled = fixWidgetLineAxisScale(
-        fixWidgetDualAxisScale(fixWidgetHorizontalBarLayout(fixWidgetGroupedBarLayout(fixWidgetSingleAxisBarScale(fixWidgetBarScale(fixWidgetLineAnnotations(fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code, options.brief).code).code).code).code).code).code,
-      ).code;
+      let scaled = fixWidgetChartKind(compactWidgetFlowRows(normalizeWidgetText(snappedResult.code).code).code).code;
+      scaled = fixWidgetLineAnnotations(scaled, options.brief).code;
+      // 与首版同一顺序：先按绘图区把伸出左右边界的柱排回来、补 data-plot，再校正柱高 / 刻度。
+      scaled = fixWidgetPlotBounds(scaled).code;
+      scaled = fixWidgetSignedBarLayout(scaled).code;
+      scaled = fixWidgetBarScale(scaled).code;
+      scaled = fixWidgetSingleAxisBarScale(scaled).code;
+      scaled = fixWidgetGroupedBarLayout(scaled).code;
+      scaled = fixWidgetHorizontalBarLayout(scaled).code;
+      scaled = fixWidgetDualAxisScale(scaled).code;
+      scaled = fixWidgetLineAxisScale(scaled).code;
       const colored = options.recolor(straightenWidgetDataLines(scaled, options.allowSmooth ?? false).code);
-      const code = gapWidgetLabelLines(alignWidgetLegends(fixWidgetPieShape(
+      const shaped = alignWidgetLegends(fixWidgetPieShape(
         fixWidgetPieBounds(fixWidgetArcStroke(fixWidgetLineLabels(colored).code).code).code,
         [options.title, options.brief].filter(Boolean).join('\n'),
-      ).code).code).code;
+      ).code).code;
+      const decisionBranchStyle = fixWidgetDecisionBranchStyles(shaped).code;
+      const code = gapWidgetLabelLines(decisionBranchStyle).code;
       const snapped = snappedResult.snapped;
       const afterIssues = severeIssuesOf(code, options.briefContext);
       const after = afterIssues.length;

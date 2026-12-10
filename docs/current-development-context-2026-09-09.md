@@ -34,7 +34,7 @@ OpenClaw：`v2026.8.1`
 - `docs/prompt-engineer-brief-v2026.8.1.md`：提示词工程师任务边界与交付标准。
 - `docs/handoff.md`：对话即时反馈动画的详细交接。
 - `docs/task-runtime-status.md`：当前可展示的真实运行状态和工具状态。
-- `2026-09-08-first-turn-feedback-websearch-analysis.md`：首轮、反馈和 WebSearch 综合分析。
+- `docs/2026-09-08-first-turn-feedback-websearch-analysis.md`：首轮、反馈和 WebSearch 综合分析。
 - 外部调研资料：`D:\zskj\Nextwork调研进度`。
 
 注意：`docs/first-turn-prompt-assembly-v2026.8.1.md` 顶部的“仅分析与方案梳理，未修改业务代码”已经过期。当前已经进入实现阶段。

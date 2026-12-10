@@ -188,6 +188,7 @@ describe("skill_workshop review mode", () => {
         action: "update",
         skill_name: "weather-planner",
         proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: "建稿前先查预警和时段，避免只看天气导致出行安排撞上大风。",
       }),
     ).rejects.toThrow("read the live skill first");
     await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
@@ -196,6 +197,7 @@ describe("skill_workshop review mode", () => {
       skill_name: "weather-planner",
       proposal_content:
         "# Weather Planner\n\nCheck weather before outdoor recommendations.\nCheck alerts and timing.\n",
+      goal: "建稿前先查预警和时段，避免只看天气导致出行安排撞上大风。",
     });
 
     expect(update.details).toMatchObject({
@@ -248,6 +250,7 @@ describe("skill_workshop review mode", () => {
       skill_name: "weather-planner",
       proposal_content:
         "# Weather Planner\n\nCheck weather before outdoor recommendations.\nCheck alerts and timing.\n",
+      goal: "建稿前先查预警和时段，避免只看天气导致出行安排撞上大风。",
     });
     expect(update.details).toMatchObject({ status: "pending", kind: "update" });
   });
@@ -439,6 +442,7 @@ describe("skill_workshop review mode", () => {
         action: "update",
         skill_name: "weather-planner",
         proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: "建稿前先查预警和时段，避免只看天气导致出行安排撞上大风。",
       }),
     ).rejects.toThrow("Skill changed since the reviewer's read");
     expect(proposalMutationBudget.remaining).toBe(1);
@@ -452,6 +456,7 @@ describe("skill_workshop review mode", () => {
       skill_name: "weather-planner",
       proposal_content:
         "# Weather Planner\n\nOperator-edited steps during proposal creation.\nCheck alerts and timing.\n",
+      goal: "建稿前先查预警和时段，避免只看天气导致出行安排撞上大风。",
     });
     expect(update.details).toMatchObject({ status: "pending", kind: "update" });
     expect(proposalMutationBudget.remaining).toBe(0);
@@ -495,6 +500,7 @@ describe("skill_workshop review mode", () => {
         action: "update",
         skill_name: "big-skill",
         proposal_content: `# Big Skill\n\n${"Longer procedure.\n".repeat(2100)}`,
+        goal: "每一步都补上完整的操作说明，避免执行时漏掉前置检查。",
       }),
     ).rejects.toThrow(/autonomous limit is 10,000.*bundled file/);
 
@@ -502,6 +508,7 @@ describe("skill_workshop review mode", () => {
       action: "update",
       skill_name: "big-skill",
       proposal_content: `# Big Skill\n\n${"Shorter procedure.\n".repeat(700)}`,
+      goal: "删掉重复的操作行，避免技能过长被写入上限拒绝。",
     });
     expect(update.details).toMatchObject({ kind: "update", status: "pending" });
   });
@@ -743,5 +750,285 @@ describe("Skill Workshop review revise excludes uninstalled (create) proposals",
       { env: testState.env },
     );
     expect(revisedRecord?.description).toBe("User's own edit");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-03（技能进化描述文案优化）：工坊卡片上的描述改读提案的 `goal`，为空则回退
+// 技能功能介绍。模型不填 `goal`，卡片就悄悄退回老样子且无人察觉 ⇒ 自进化写出的提案
+// 必须带 `goal`。只在自进化写提案（proposalOnly + updateProposals）下生效。
+// ---------------------------------------------------------------------------
+describe("Skill Workshop review requires a change description (goal)", () => {
+  const GOAL = "交付前强制跑几何校验，越界和文字溢出当场报错。";
+
+  async function seedWeatherSkill(workspaceDir: string): Promise<void> {
+    await seedLiveSkill(
+      workspaceDir,
+      "weather-planner",
+      "Plan around the weather forecast",
+      "# Weather Planner\n\nCheck weather before outdoor recommendations.\n",
+    );
+  }
+
+  it("review run 的 update 不带 goal → 拒绝，且不扣写机会", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-update-");
+    await seedWeatherSkill(workspaceDir);
+    const proposalMutationBudget: SkillWorkshopProposalMutationBudget = { remaining: 3 };
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+      proposalMutationBudget,
+    });
+    await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
+
+    await expect(
+      reviewTool.execute("update-without-goal", {
+        action: "update",
+        skill_name: "weather-planner",
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      }),
+    ).rejects.toThrow("missing the change description");
+    // 空白串等同缺失。
+    await expect(
+      reviewTool.execute("update-blank-goal", {
+        action: "update",
+        skill_name: "weather-planner",
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: "   ",
+      }),
+    ).rejects.toThrow("missing the change description");
+
+    // 拒绝发生在「扣写机会」之前（没进到写提案那一段）：写机会一次都没少，
+    // 也不记 failedMutations（后者会让整批扫描被判成「有提案没能保存」）。
+    expect(proposalMutationBudget.remaining).toBe(3);
+    expect(proposalMutationBudget.failedMutations).toBeUndefined();
+
+    // 补上 goal 就能过，且 goal 落到了 record 上（卡片读的就是它）。
+    const update = await reviewTool.execute("update-with-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: GOAL,
+    });
+    const record = await readSkillProposalRecord((update.details as { id: string }).id, {
+      env: testState.env,
+    });
+    expect(record?.goal).toBe(GOAL);
+  });
+
+  it("review run 的 revise：入参与原提案都没有 goal → 拒绝；原提案已有 goal → 沿用", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-revise-");
+    await seedWeatherSkill(workspaceDir);
+    // 用非自进化的工具造一条**没有 goal** 的 update 提案（模拟存量提案）。
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+    const created = await foregroundTool.execute("seed-update", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+    });
+    const proposalId = (created.details as { id: string }).id;
+
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+    });
+    await expect(
+      reviewTool.execute("revise-without-goal", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      }),
+    ).rejects.toThrow("missing the change description");
+
+    // 存量提案没有 goal：revise 时补上即可放行。
+    const revised = await reviewTool.execute("revise-with-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: GOAL,
+    });
+    expect(revised.details).toMatchObject({ id: proposalId });
+
+    // 原提案已有 goal：revise 省略 goal = 沿用原值，不拒绝。
+    const revisedAgain = await reviewTool.execute("revise-keep-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      description: "Plan around weather alerts",
+    });
+    expect(revisedAgain.details).toMatchObject({ id: proposalId });
+    const record = await readSkillProposalRecord(proposalId, { env: testState.env });
+    expect(record?.goal).toBe(GOAL);
+  });
+
+  // 2026-12-07（测试机 1.2.2：待处理卡片先中文后变成整段英文）：工坊卡片原样显示 `goal`，
+  // 所以 `goal` 不仅要有，还得是中文。只在自进化写提案（proposalOnly + updateProposals）下生效。
+  it("review run 的 update 带英文 goal → 拒绝，且不扣写机会", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-update-");
+    await seedWeatherSkill(workspaceDir);
+    const proposalMutationBudget: SkillWorkshopProposalMutationBudget = { remaining: 3 };
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+      proposalMutationBudget,
+    });
+    await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
+    const englishGoal =
+      "Add the table-border recovery observed when the user rejected a generated document for having no table borders.";
+
+    await expect(
+      reviewTool.execute("update-english-goal", {
+        action: "update",
+        skill_name: "weather-planner",
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: englishGoal,
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+
+    // 拒绝发生在「扣写机会」之前，也不记 failedMutations（同「缺 goal」那条）。
+    expect(proposalMutationBudget.remaining).toBe(3);
+    expect(proposalMutationBudget.failedMutations).toBeUndefined();
+
+    // 中文里夹带产品名 / 术语是允许的。
+    const update = await reviewTool.execute("update-chinese-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "生成 docx 前先核对表格边框，缺边框时补上再交付。",
+    });
+    expect(typeof update.details).toBe("object");
+  });
+
+  it("review run 的 revise：入参 goal 是英文 → 拒绝；沿用存量英文 goal → 也拒绝，补中文即可放行", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-revise-");
+    await seedWeatherSkill(workspaceDir);
+    // 用非自进化的工具造一条 **goal 是英文** 的 update 提案（模拟改动前写出的存量提案）。
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+    const created = await foregroundTool.execute("seed-english-goal-update", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "Add table-border recovery.",
+    });
+    const proposalId = (created.details as { id: string }).id;
+
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+    });
+    // 沿用原值：原值是英文 ⇒ 拒绝。
+    await expect(
+      reviewTool.execute("revise-keep-english-goal", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+    // 显式传英文 ⇒ 同样拒绝。
+    await expect(
+      reviewTool.execute("revise-english-goal", {
+        action: "revise",
+        proposal_id: proposalId,
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: "Keep the English one.",
+      }),
+    ).rejects.toThrow("`goal` must be written in Chinese");
+
+    // 补上中文 goal 就能过，且 record 上的 goal 被替换成中文。
+    const revised = await reviewTool.execute("revise-chinese-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: GOAL,
+    });
+    expect(revised.details).toMatchObject({ id: proposalId });
+    const record = await readSkillProposalRecord(proposalId, { env: testState.env });
+    expect(record?.goal).toBe(GOAL);
+
+    // 改成中文之后：revise 省略 goal = 沿用原值，不拒绝。
+    const revisedAgain = await reviewTool.execute("revise-keep-chinese-goal", {
+      action: "revise",
+      proposal_id: proposalId,
+      description: "Plan around weather alerts",
+    });
+    expect(revisedAgain.details).toMatchObject({ id: proposalId });
+  });
+
+  it("非自进化路径（用户在对话里主动改技能）带英文 goal 不受限", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-language-foreground-");
+    await seedWeatherSkill(workspaceDir);
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+    const created = await foregroundTool.execute("foreground-english-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: "Add table-border recovery.",
+    });
+    expect(typeof created.details).toBe("object");
+  });
+
+  it("review run 带 support_files → 拒绝（自进化只改 SKILL.md，依赖文件回退不了）", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-support-files-");
+    await seedWeatherSkill(workspaceDir);
+    const proposalMutationBudget: SkillWorkshopProposalMutationBudget = { remaining: 3 };
+    const reviewTool = createSkillWorkshopTool({
+      workspaceDir,
+      proposalOnly: true,
+      updateProposals: true,
+      proposalMutationBudget,
+    });
+    await reviewTool.execute("review-read", { action: "read", skill_name: "weather-planner" });
+
+    await expect(
+      reviewTool.execute("update-with-support-files", {
+        action: "update",
+        skill_name: "weather-planner",
+        proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+        goal: GOAL,
+        support_files: [{ path: "references/checklist.md", content: "Check alerts.\n" }],
+      }),
+    ).rejects.toThrow("only changes SKILL.md");
+    // 拒绝发生在扣写机会之前：写机会没少，也不记失败。
+    expect(proposalMutationBudget.remaining).toBe(3);
+    expect(proposalMutationBudget.failedMutations).toBeUndefined();
+
+    // 去掉 support_files 就能过；技能目录里没有多出依赖文件。
+    const update = await reviewTool.execute("update-without-support-files", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      goal: GOAL,
+    });
+    expect(update.details).toMatchObject({ status: "pending", kind: "update" });
+  });
+
+  it("非自进化的写入不受影响：用户在对话里让模型改技能，可以带依赖文件", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-support-files-fg-");
+    await seedWeatherSkill(workspaceDir);
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+
+    const update = await foregroundTool.execute("foreground-update-with-support-files", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+      support_files: [{ path: "references/checklist.md", content: "Check alerts.\n" }],
+    });
+    expect(update.details).toMatchObject({ status: "pending", kind: "update" });
+  });
+
+  it("非自进化的写入不受影响：用户在对话里让模型改技能，不带 goal 也能存", async () => {
+    const workspaceDir = await tempDirs.make("openclaw-skill-workshop-goal-foreground-");
+    await seedWeatherSkill(workspaceDir);
+    const foregroundTool = createSkillWorkshopTool({ workspaceDir });
+
+    const update = await foregroundTool.execute("foreground-update-without-goal", {
+      action: "update",
+      skill_name: "weather-planner",
+      proposal_content: "# Weather Planner\n\nCheck alerts and timing.\n",
+    });
+    expect(update.details).toMatchObject({ status: "pending", kind: "update" });
   });
 });

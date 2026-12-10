@@ -18,7 +18,7 @@ import { RootState } from '../../store';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
-import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, isSlotOverlappedByManualRunError, type ScheduledTaskErrorEvidence } from './utils';
+import { formatDateTime, formatDuration, formatScheduledTaskRunError, isLocalProviderSkippedError, isSlotOverlappedByManualRunError, type ScheduledTaskErrorEvidence, shouldShowRunDeliveryBadge } from './utils';
 
 interface TaskRunHistoryProps {
   task: ScheduledTask;
@@ -325,12 +325,21 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     2026-11-18 三次口径（用户拍板）：not-delivered 不再是红色
                     报错，改成黄色行动指引——渠道断了给恢复路径（微信=给机器
                     人发条消息刷新凭证；钉钉=重新连接），任务本体成功、会话
-                    照常可看，按普通定时任务对待。delivered 绿徽标照旧。 */}
-                {(run.deliveryStatus === 'delivered' ||
-                  run.deliveryStatus === 'not-delivered') && (
+                    照常可看，按普通定时任务对待。delivered 绿徽标照旧。
+                    2026-12-04 四次口径：没选渠道的任务，not-delivered 不渲染
+                    ——那一轮没有任何故障（模型跑完、结果已落对话），引擎记的
+                    「未投递」是它替用户自动挑的渠道没发出去，用户从没配过
+                    那个渠道。判据看 task.delivery，别用 run.deliveryChannel
+                    （见 shouldShowRunDeliveryBadge）。 */}
+                {shouldShowRunDeliveryBadge(task.delivery, run.deliveryStatus) && (
                   <span
                     className={`shrink-0 text-xs ${
-                      deliveryBadgeClass[run.deliveryStatus] ?? 'text-secondary/60'
+                      // deliveryStatus 的类型含 null / undefined，不能直接当索引用。
+                      // 上面的 shouldShowRunDeliveryBadge 已保证走到这里时它有值；
+                      // 为空时直接取兜底样式，查表结果与原来一致。
+                      (run.deliveryStatus != null
+                        ? deliveryBadgeClass[run.deliveryStatus]
+                        : undefined) ?? 'text-secondary/60'
                     }`}
                     title={
                       // [1110] 任务降级为「仅通知失败」后，投递错误只落
@@ -344,8 +353,10 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                     {i18nService.t(
                       run.deliveryStatus === 'not-delivered'
                         ? deliveryReconnectKeys(run.deliveryChannel)
-                        : (deliveryStatusKeys[run.deliveryStatus] ??
-                          'scheduledTasksRunDeliveryUnknown'),
+                        : // 同上：状态为空时不查表，直接用「未知」文案兜底。
+                          ((run.deliveryStatus != null
+                            ? deliveryStatusKeys[run.deliveryStatus]
+                            : undefined) ?? 'scheduledTasksRunDeliveryUnknown'),
                     )}
                   </span>
                 )}

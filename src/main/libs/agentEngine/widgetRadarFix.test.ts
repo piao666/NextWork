@@ -158,10 +158,32 @@ describe('fixWidgetRadar', () => {
     expect(fixWidgetRadar(flow, BRIEF)).toEqual({ code: flow, fixed: 0, dataFixed: 0 });
   });
 
-  test('图上有按系列着色的数值标签时不改数据（标签会对不上），仍改填充', () => {
-    const labeled = FINAL_DRAFT.replace('</svg>', '<text x="346" y="196" font-size="10" fill="#22c55e">3</text>\n</svg>');
-    const result = fixWidgetRadar(labeled, BRIEF);
-    expect(result.dataFixed).toBe(0);
+  test('雷达图被误标成 line 时仍按几何认出来并改正标注', () => {
+    // 出图模型把雷达图根节点写成 data-chart="line"：宿主的悬浮会按折线图画直角准线，
+    // 就在这里按网格 + 系列多边形的几何把它改回 radar（认不准时不动）。
+    const mislabeled = FINAL_DRAFT.replace('<svg ', '<svg data-chart="line" ');
+    const result = fixWidgetRadar(mislabeled, BRIEF);
     expect(result.fixed).toBeGreaterThan(0);
+    expect(result.code).toContain('<svg data-chart="radar"');
+    expect(result.code).not.toContain('data-chart="line"');
+    expect(seriesPolygons(result.code).every(p => p.tag.includes('transparent'))).toBe(true);
+  });
+
+  test('折线图的面积多边形不当成雷达图（没有正多边形网格）', () => {
+    const line = `<svg viewBox="0 0 680 300" data-chart="line" xmlns="http://www.w3.org/2000/svg">
+<polygon points="100,200 300,80 500,160 620,60" fill="rgba(59,130,246,0.12)" stroke="#3b82f6" stroke-width="1.5"/>
+<circle cx="100" cy="200" r="3" data-x="1月" data-y="3"/>
+<circle cx="300" cy="80" r="3" data-x="2月" data-y="8"/>
+<circle cx="500" cy="160" r="3" data-x="3月" data-y="5"/>
+<circle cx="620" cy="60" r="3" data-x="4月" data-y="9"/>
+</svg>`;
+    expect(fixWidgetRadar(line, BRIEF)).toEqual({ code: line, fixed: 0, dataFixed: 0 });
+  });
+
+  test('饼图 / 环形图即使带 data-chart 也不被雷达逻辑改动', () => {
+    const pie = `<svg viewBox="0 0 680 300" data-chart="pie" xmlns="http://www.w3.org/2000/svg">
+<circle cx="340" cy="150" r="80" fill="none" stroke="#3b82f6" stroke-width="40" stroke-dasharray="251 251" data-x="A" data-y="50" data-pct="50%"/>
+</svg>`;
+    expect(fixWidgetRadar(pie, BRIEF)).toEqual({ code: pie, fixed: 0, dataFixed: 0 });
   });
 });

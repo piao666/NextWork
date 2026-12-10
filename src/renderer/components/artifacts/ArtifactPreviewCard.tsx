@@ -14,7 +14,7 @@ import { EmployeeIconName } from '../icons/employeeIconData';
 import { useOptionalArtifactFileShare } from './ArtifactFileShareController';
 import { isArtifactFileShareable } from './artifactFileSharePolicy';
 import ArtifactPreviewIdentity, { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
-import { getPreviewCardDescriptor } from './previewCardPolicy';
+import { getPreviewCardDescriptor, isLocalServiceWithoutProject } from './previewCardPolicy';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -284,6 +284,8 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
   );
 };
 
+// 取目录名：先统一分隔符并去掉结尾的斜杠（Windows 目录常以 `\` 结尾），
+// 否则 `C:\a\b\` 取出来的是空串。
 function getDirectoryBaseName(directory?: string): string {
   const normalized = directory?.trim().replace(/\\/g, '/') || '';
   if (!normalized) return '';
@@ -296,6 +298,8 @@ function getDirectoryBaseName(directory?: string): string {
 
 interface ArtifactPreviewCardProps {
   artifact: Artifact;
+  // 已不再参与显示：本地服务卡片的项目目录只认产物自身识别出的那一个。
+  // 保留字段是为了不改上层调用方。
   localServiceDirectory?: string;
   onOpenLocalService?: (artifact: Artifact) => void;
   onDeployLocalService?: (artifact: Artifact) => void;
@@ -309,7 +313,6 @@ interface ArtifactPreviewCardProps {
 
 const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   artifact,
-  localServiceDirectory,
   onOpenLocalService,
   onOpenHtmlFile,
   onOpenPreview,
@@ -349,12 +352,21 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
     ? artifact.url || artifact.content
     : '';
-  const effectiveLocalServiceDirectory = artifact.type === ArtifactTypeValue.LocalService
-    ? artifact.localService?.projectDirectory?.trim() || localServiceDirectory?.trim() || ''
+  // 本地服务卡片按「有没有识别出对应的网页项目」分两种（用户口径 2026-12-09）：
+  // - 有项目目录（模型在某个目录里写了网页并启动服务）：显示「项目目录名 · 本地服务」，
+  //   并保留「打开方式」。
+  // - 没有项目目录（技能自带的服务、用户自己已经在跑的服务）：只显示「网页地址」，
+  //   不显示「打开方式」。
+  // 2026-12-09 之前没有项目目录时会退回会话工作目录，副标题显示成「project · 本地服务」
+  // （project 是默认工作目录 ~/NextWork/project 的目录名），测试同学据此去该文件夹里找
+  // 这个服务对应的文件，找不到。
+  const localServiceProjectDirectory = artifact.type === ArtifactTypeValue.LocalService
+    ? artifact.localService?.projectDirectory?.trim() || ''
     : '';
-  const localServiceProjectName = getDirectoryBaseName(effectiveLocalServiceDirectory);
-  const displaySubtitle = artifact.type === ArtifactTypeValue.LocalService && localServiceProjectName
-    ? `${localServiceProjectName} · ${descriptor.subtitle}`
+  const belongsToWebProject = artifact.type === ArtifactTypeValue.LocalService &&
+    !isLocalServiceWithoutProject(artifact);
+  const displaySubtitle = belongsToWebProject
+    ? `${getDirectoryBaseName(localServiceProjectDirectory)} · ${descriptor.subtitle}`
     : descriptor.subtitle;
   const browserOpenAction = (
     (artifact.type === ArtifactTypeValue.Html && artifact.filePath) ||
@@ -376,7 +388,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           artifact={artifact}
           descriptor={descriptor}
           subtitle={subtitle}
-          subtitleTitle={effectiveLocalServiceDirectory || undefined}
+          subtitleTitle={belongsToWebProject ? localServiceProjectDirectory : undefined}
           iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
           iconClassName={iconClassName}
           titleClassName="text-[16px] font-medium text-foreground truncate"
@@ -424,17 +436,9 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           <OpenDropdown
             anchorRef={dropdownAnchorRef as React.RefObject<HTMLElement>}
             filePath={artifact.filePath}
-            browserUrl={artifact.type === ArtifactTypeValue.LocalService ? localServiceUrl : undefined}
-            browserProjectDirectory={
-              artifact.type === ArtifactTypeValue.LocalService
-                ? effectiveLocalServiceDirectory || undefined
-                : undefined
-            }
-            revealFolderPath={
-              artifact.type === ArtifactTypeValue.LocalService
-                ? effectiveLocalServiceDirectory || undefined
-                : undefined
-            }
+            browserUrl={belongsToWebProject ? localServiceUrl : undefined}
+            browserProjectDirectory={belongsToWebProject ? localServiceProjectDirectory : undefined}
+            revealFolderPath={belongsToWebProject ? localServiceProjectDirectory : undefined}
             browserOpenAction={browserOpenAction}
             onClose={() => setDropdownOpen(false)}
           />
@@ -454,7 +458,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           artifact={artifact}
           descriptor={descriptor}
           subtitle={subtitle}
-          subtitleTitle={effectiveLocalServiceDirectory || undefined}
           iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
           iconClassName={iconClassName}
           contentClassName="flex-1 min-w-0"

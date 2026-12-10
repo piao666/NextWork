@@ -1,0 +1,518 @@
+diff --git a/src/gateway/server-methods/chat-metadata-runtime.test.ts b/src/gateway/server-methods/chat-metadata-runtime.test.ts
+index f93ebdd7a..060004c68 100644
+--- a/src/gateway/server-methods/chat-metadata-runtime.test.ts
++++ b/src/gateway/server-methods/chat-metadata-runtime.test.ts
+@@ -96,13 +96,16 @@ describe("gateway chat metadata runtime", () => {
+ 
+     const firstRead = harness.runtime.read({ agentId: "main" });
+     const secondRead = harness.runtime.read({ agentId: "main" });
+-    expect(harness.buildCommands).toHaveBeenCalledTimes(1);
++    // Commands are built on the read path, so nothing has been built while the read is
++    // still waiting on the model projection.
++    expect(harness.buildCommands).not.toHaveBeenCalled();
+     expect(harness.buildProjection).toHaveBeenCalledTimes(1);
+ 
+     releaseModels.resolve();
+     await Promise.all([firstRefresh, secondRefresh]);
+     const [first, second] = await Promise.all([firstRead, secondRead]);
+     expect(first).toEqual(second);
++    // Both reads share one command build.
+     expect(harness.buildCommands).toHaveBeenCalledTimes(1);
+     expect(harness.buildProjection).toHaveBeenCalledTimes(1);
+   });
+@@ -318,14 +321,26 @@ describe("gateway chat metadata runtime", () => {
+       } else {
+         harness.setSkillsVersion(2);
+         if (state === "pending refresh") {
+-          harness.buildCommands.mockImplementationOnce(async () => {
++          // Hold the replacement generation's model projection open. Commands are no longer
++          // prepared during a refresh, so they cannot stand in for "a refresh is in flight".
++          harness.buildProjection.mockImplementationOnce(async (params) => {
+             await release.promise;
+-            return { commands: [] };
++            const modelCatalog = params.facts.modelCatalog;
++            return { modelCatalog: modelCatalog.entries, models: modelCatalog.entries };
+           });
++          // Two projections exist before the refresh (the initial generation and the profiled
++          // startup read above), so the held one is the third call.
++          const heldProjectionCall = harness.buildProjection.mock.calls.length + 1;
+           refresh = harness.runtime.refresh();
+-          await vi.waitFor(() => expect(harness.buildCommands).toHaveBeenCalledTimes(2));
++          await vi.waitFor(() =>
++            expect(harness.buildProjection.mock.calls.length).toBeGreaterThanOrEqual(
++              heldProjectionCall,
++            ),
++          );
+         }
+       }
++      // The in-flight refresh owns one projection call. The ready reads below must not add any.
++      const projectionsBeforeReadyReads = harness.buildProjection.mock.calls.length;
+       try {
+         for (const entry of [undefined, sessionEntry]) {
+           await expect(
+@@ -336,7 +351,7 @@ describe("gateway chat metadata runtime", () => {
+             }),
+           ).resolves.toBeUndefined();
+         }
+-        expect(harness.buildProjection).toHaveBeenCalledTimes(2);
++        expect(harness.buildProjection).toHaveBeenCalledTimes(projectionsBeforeReadyReads);
+       } finally {
+         release.resolve();
+         await refresh;
+@@ -915,19 +930,23 @@ describe("gateway chat metadata runtime", () => {
+   test("resolves the replacement gate after a coalesced second invalidation", async () => {
+     const harness = createChatMetadataHarness();
+     await harness.runtime.refresh();
+-    const releaseCommands = createDeferred();
+-    harness.buildCommands.mockImplementationOnce(async () => {
+-      await releaseCommands.promise;
+-      return { commands: [{ name: "replacement" }] };
++    // Hold the first replacement's model projection open so the second invalidation lands
++    // while that refresh is still in flight. Commands are built on the read path now, so a
++    // held command build no longer keeps a refresh pending.
++    const releaseProjection = createDeferred();
++    harness.buildProjection.mockImplementationOnce(async (params) => {
++      await releaseProjection.promise;
++      const modelCatalog = params.facts.modelCatalog;
++      return { modelCatalog: modelCatalog.entries, models: modelCatalog.entries };
+     });
+ 
+     harness.runtime.invalidate();
+     const firstRefresh = harness.runtime.refresh();
+-    await vi.waitFor(() => expect(harness.buildCommands).toHaveBeenCalledTimes(2));
++    await vi.waitFor(() => expect(harness.buildProjection).toHaveBeenCalledTimes(2));
+ 
+     harness.runtime.invalidate();
+     const secondRefresh = harness.runtime.refresh();
+-    releaseCommands.resolve();
++    releaseProjection.resolve();
+     await Promise.all([firstRefresh, secondRefresh]);
+ 
+     const timedOut = Symbol("timed out");
+@@ -985,6 +1004,118 @@ describe("gateway chat metadata runtime", () => {
+     });
+   });
+ 
++  // Commands are built on the read path, not while a generation is prepared. Preparing a
++  // generation used to build them for every agent, which is one synchronous workspace skill
++  // load per agent on every refresh (startup, and each skill, auth or model-catalog
++  // publication). On a 101-agent host that held the event loop for minutes (2026-12-02).
++  describe("commands built per read agent", () => {
++    const agentIds = (count: number) =>
++      Array.from({ length: count }, (_, index) => (index === 0 ? "main" : `twin-${index}`));
++
++    function rosterHarness(count: number) {
++      const ids = agentIds(count);
++      const harness = createChatMetadataHarness({
++        agents: {
++          list: ids.map((id) => ({ id, ...(id === "main" ? { default: true } : {}) })),
++        },
++      });
++      // The real lookup resolves an owner per agent; the harness default only knows "main".
++      const owners = new Map(
++        ids.map((id) => [id, createChatMetadataOwner(harness.getPreparedOwner()!.config, id)]),
++      );
++      harness.getPreparedOwner.mockImplementation(
++        (params?: { agentId?: string }) => owners.get(params?.agentId ?? "main"),
++      );
++      return harness;
++    }
++
++    test("prepares a generation without building commands for any agent", async () => {
++      const harness = rosterHarness(101);
++
++      await harness.runtime.refresh();
++
++      expect(harness.buildCommands).not.toHaveBeenCalled();
++    });
++
++    test("builds commands only for the agents that are read", async () => {
++      const harness = rosterHarness(101);
++      await harness.runtime.refresh();
++
++      for (const agentId of ["main", "twin-1", "twin-2"]) {
++        await harness.runtime.read({ agentId });
++      }
++
++      expect(harness.buildCommands).toHaveBeenCalledTimes(3);
++      expect(harness.buildCommands.mock.calls.map(([params]) => params.agentId)).toEqual([
++        "main",
++        "twin-1",
++        "twin-2",
++      ]);
++    });
++
++    test("builds each read agent's commands once per generation", async () => {
++      const harness = rosterHarness(13);
++      await harness.runtime.refresh();
++
++      const reads = await Promise.all(
++        Array.from({ length: 7 }, () => harness.runtime.read({ agentId: "twin-4" })),
++      );
++
++      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
++      expect(new Set(reads.map((read) => JSON.stringify(read))).size).toBe(1);
++    });
++
++    test("does not rebuild commands for an equivalent config", async () => {
++      const config = {
++        agents: {
++          list: [{ id: "main", default: true }, { id: "twin-4" }],
++        },
++      };
++      const harness = createChatMetadataHarness(config);
++      await harness.runtime.refresh();
++      await harness.runtime.read({ agentId: "twin-4" });
++
++      // Same content in a new object: not a change to any agent.
++      harness.setConfig(structuredClone(config));
++      await harness.runtime.refresh();
++      await harness.runtime.read({ agentId: "twin-4" });
++
++      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
++    });
++
++    test("rebuilds only the read agent's commands after a skills change", async () => {
++      const harness = rosterHarness(13);
++      await harness.runtime.refresh();
++      await harness.runtime.read({ agentId: "twin-4" });
++      harness.setSkillsVersion(2);
++      await harness.runtime.refresh();
++
++      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
++      const read = await harness.runtime.read({ agentId: "twin-4" });
++      expect(harness.buildCommands).toHaveBeenCalledTimes(2);
++      expect(read.commands).toEqual([{ name: "command-2-1" }]);
++    });
++
++    test("a ready startup read returns the commands a canonical read built", async () => {
++      const harness = rosterHarness(3);
++      const sessionEntry = {
++        authProfileOverride: "test:session",
++        authProfileOverrideSource: "user" as const,
++      };
++      await harness.runtime.refresh();
++      const params = { agentId: "twin-1", sessionEntry, readPolicy: "ready" as const };
++      const cold = await harness.runtime.readStartup(params);
++      expect(cold?.metadata.commands).toBeUndefined();
++      expect(harness.buildCommands).not.toHaveBeenCalled();
++
++      const canonical = await harness.runtime.readStartup({ agentId: "twin-1", sessionEntry });
++
++      expect(await harness.runtime.readStartup(params)).toEqual(canonical);
++      expect(canonical.metadata.commands).toEqual([{ name: "command-1-1" }]);
++      expect(harness.buildCommands).toHaveBeenCalledTimes(1);
++    });
++  });
++
+   test("omits failed command preparation without losing models", async () => {
+     const harness = createChatMetadataHarness();
+     harness.buildCommands.mockRejectedValueOnce(new Error("skill scan failed"));
+diff --git a/src/gateway/server-methods/chat-metadata-runtime.ts b/src/gateway/server-methods/chat-metadata-runtime.ts
+index 0dea0a479..3125f2304 100644
+--- a/src/gateway/server-methods/chat-metadata-runtime.ts
++++ b/src/gateway/server-methods/chat-metadata-runtime.ts
+@@ -52,8 +52,18 @@ type PreparedGenerationFacts = {
+   agents: PreparedAgentFacts[];
+ };
+ 
++type AgentCommandEntry =
++  | { state: "pending"; promise: Promise<unknown[] | undefined> }
++  | { state: "ready"; commands: unknown[] | undefined };
++
+ type PreparedAgentMetadata = PreparedAgentFacts & {
+-  commands?: unknown[];
++  /**
++   * This agent's text commands, built on first read instead of for every agent at refresh.
++   * Building them loads that agent's workspace skills, so preparing them eagerly cost one
++   * workspace load per agent per refresh (101 agents = minutes of blocked event loop,
++   * 2026-12-02). One build per agent per generation; concurrent readers share it.
++   */
++  resolveCommands: () => Promise<unknown[] | undefined>;
+   swarmEnabled: boolean;
+ };
+ 
+@@ -73,6 +83,8 @@ type PreparedMetadataGeneration = {
+   agentsById: Map<string, PreparedAgentMetadata>;
+   neutralProjectionByAgentId: Map<string, AgentProjectionEntry>;
+   sessionProjectionByKey: Map<string, AgentProjectionEntry>;
++  /** Per-generation text command builds, keyed by agent id. */
++  commandsByAgentId: Map<string, AgentCommandEntry>;
+ };
+ 
+ type MetadataReplacement = {
+@@ -361,7 +373,6 @@ export function createGatewayChatMetadataRuntime(params: {
+               modelCatalog,
+               metadata: {
+                 ...models,
+-                ...(agent.commands !== undefined ? { commands: agent.commands } : {}),
+                 swarmEnabled: agent.swarmEnabled,
+               },
+             };
+@@ -390,34 +401,80 @@ export function createGatewayChatMetadataRuntime(params: {
+     return projection;
+   };
+ 
++  /**
++   * Reads an agent's projection together with its text commands. This is the only place
++   * commands are built: `projectAgent` also runs for every agent while a generation is
++   * prepared, so building there would restore one workspace load per agent per refresh.
++   * A failed build yields metadata without commands and leaves the models unaffected.
++   */
++  const readAgentWithCommands = async (
++    generation: PreparedMetadataGeneration,
++    agent: PreparedAgentMetadata,
++    sessionEntry?: ChatMetadataSessionEntry,
++  ): Promise<PreparedProjection<PreparedAgentProjection>> => {
++    const projection = await projectAgent(generation, agent, sessionEntry);
++    let commands: unknown[] | undefined;
++    try {
++      commands = await agent.resolveCommands();
++    } catch (error) {
++      params.log.warn(
++        `chat metadata continuing without text commands for ${agent.agentId}: ${formatErrorMessage(error)}`,
++      );
++    }
++    if (commands === undefined) {
++      return projection;
++    }
++    return {
++      isCurrent: projection.isCurrent,
++      read: () => {
++        const { modelCatalog, metadata } = projection.read();
++        return { modelCatalog, metadata: { ...metadata, commands } };
++      },
++    };
++  };
++
+   const buildGeneration = async (
+     facts: PreparedGenerationFacts,
+     epoch: number,
+   ): Promise<PreparedMetadataGeneration | undefined> => {
+-    const agents = await Promise.all(
+-      facts.agents.map(async (agent): Promise<PreparedAgentMetadata> => {
+-        let commands: unknown[] | undefined;
+-        try {
+-          commands = (await deps.buildCommands({ cfg: facts.config, agentId: agent.agentId }))
+-            .commands;
+-        } catch (error) {
+-          params.log.warn(
+-            `chat metadata continuing without text commands for ${agent.agentId}: ${formatErrorMessage(error)}`,
+-          );
++    const commandsByAgentId = new Map<string, AgentCommandEntry>();
++    const agents: PreparedAgentMetadata[] = facts.agents.map((agent) => ({
++      ...agent,
++      resolveCommands: async () => {
++        const existing = commandsByAgentId.get(agent.agentId);
++        if (existing) {
++          return existing.state === "ready" ? existing.commands : existing.promise;
+         }
+-        return {
+-          ...agent,
+-          ...(commands !== undefined ? { commands } : {}),
+-          swarmEnabled: resolveSwarmConfig(facts.config, agent.agentId).enabled,
+-        };
+-      }),
+-    );
++        const promise = deps
++          .buildCommands({ cfg: facts.config, agentId: agent.agentId })
++          .then((result) => {
++            const commands = result.commands;
++            // Only the build that still owns this entry may settle it; a rejected build
++            // removes its own entry so a later read can retry instead of awaiting it forever.
++            if (commandsByAgentId.get(agent.agentId) === entry) {
++              commandsByAgentId.set(agent.agentId, { state: "ready", commands });
++            }
++            return commands;
++          })
++          .catch((error: unknown) => {
++            if (commandsByAgentId.get(agent.agentId) === entry) {
++              commandsByAgentId.delete(agent.agentId);
++            }
++            throw error;
++          });
++        const entry: AgentCommandEntry = { state: "pending", promise };
++        commandsByAgentId.set(agent.agentId, entry);
++        return promise;
++      },
++      swarmEnabled: resolveSwarmConfig(facts.config, agent.agentId).enabled,
++    }));
+     const generation: PreparedMetadataGeneration = {
+       epoch,
+       facts,
+       agentsById: new Map(agents.map((agent) => [agent.agentId, agent])),
+       neutralProjectionByAgentId: new Map(),
+       sessionProjectionByKey: new Map(),
++      commandsByAgentId,
+     };
+     if (epoch !== invalidationEpoch) {
+       return undefined;
+@@ -607,7 +664,7 @@ export function createGatewayChatMetadataRuntime(params: {
+           `prepared chat metadata is unavailable for agent "${agentId}"`,
+         );
+       }
+-      const readProjection = await projectAgent(generation, agent, readParams.sessionEntry);
++      const readProjection = await readAgentWithCommands(generation, agent, readParams.sessionEntry);
+       return { read: () => readProjection.read().metadata, isCurrent: readProjection.isCurrent };
+     });
+ 
+@@ -632,8 +689,10 @@ export function createGatewayChatMetadataRuntime(params: {
+           `prepared chat startup projection is unavailable for agent "${agentId}"`,
+         );
+       }
++      // The canonical path goes through readCurrent, which may wait for a replacement; it is
++      // a real read, so it carries commands. The optional path below deliberately does not.
+       const readNeutral = await projectAgent(generation, agent);
+-      const readSession = await projectAgent(generation, agent, readParams.sessionEntry);
++      const readSession = await readAgentWithCommands(generation, agent, readParams.sessionEntry);
+       return {
+         isCurrent: () => readNeutral.isCurrent() && readSession.isCurrent(),
+         read: () => {
+@@ -677,7 +736,19 @@ export function createGatewayChatMetadataRuntime(params: {
+     }
+     const neutralProjection = neutral.projection.read();
+     const sessionProjection = session === neutral ? neutralProjection : session.projection.read();
+-    return assemble(neutralProjection, sessionProjection);
++    // A ready read never starts work, so it cannot build commands. Once a real read has built
++    // them for this agent, though, the ready read returns the same metadata that read returned;
++    // a ready read is only a non-waiting shortcut, not a different view of the agent.
++    const builtCommands = generation.commandsByAgentId.get(agentId);
++    const commands = builtCommands?.state === "ready" ? builtCommands.commands : undefined;
++    if (commands === undefined) {
++      return assemble(neutralProjection, sessionProjection);
++    }
++    return {
++      metadata: { ...sessionProjection.metadata, commands },
++      sessionModelCatalog: sessionProjection.modelCatalog,
++      defaultModelCatalog: neutralProjection.modelCatalog,
++    };
+   };
+ 
+   const invalidate = () => {
+diff --git a/src/skills/loading/skill-filter-caller.ts b/src/skills/loading/skill-filter-caller.ts
+new file mode 100644
+index 000000000..4310a94f3
+--- /dev/null
++++ b/src/skills/loading/skill-filter-caller.ts
+@@ -0,0 +1,35 @@
++/**
++ * 2026-12-07（E0）：技能过滤日志用的调用方描述。
++ *
++ * 技能过滤的 debug 日志每个工作目录打一行，但只看日志分不出这一批是谁发起的：
++ * 一次聊天元数据刷新、一轮对话开始、一次命令列表请求，最后都走到同几个加载入口。
++ * 这里从调用栈里取出第一个位于技能加载器之外、引擎 `src/` 之内的调用方，
++ * 写进那行日志，排查时可以直接按触发来源归类。
++ *
++ * 取栈并解析一次约 0.1 毫秒（本机实测 92 微秒）。一次工作目录冷加载约 1 秒、
++ * 一次热过滤约 4 毫秒，而且只在本来就要打这行日志时才取，所以开销可以忽略。
++ */
++const CALLER_FRAME = /at (?:(\S+) )?\(?.*[\\/]src[\\/](.+?):\d+:\d+\)?/;
++
++/** 技能加载器自身的帧，跳过后才是真正的调用方。 */
++const LOADER_FILE_PREFIX = "skills/loading/workspace-skill-loader";
++
++export function describeSkillFilterCaller(): string {
++  try {
++    const frames = (new Error().stack ?? "").split("\n").slice(2);
++    for (const frame of frames) {
++      const match = CALLER_FRAME.exec(frame);
++      if (!match) {
++        continue;
++      }
++      const file = match[2];
++      if (file.startsWith(LOADER_FILE_PREFIX)) {
++        continue;
++      }
++      return `${match[1] ?? "<anonymous>"} ${file}`;
++    }
++  } catch {
++    // 诊断信息取不到就算了，不影响过滤结果。
++  }
++  return "unknown";
++}
+diff --git a/src/skills/loading/workspace-skill-loader.ts b/src/skills/loading/workspace-skill-loader.ts
+index 8b30cc1d7..d5d519f94 100644
+--- a/src/skills/loading/workspace-skill-loader.ts
++++ b/src/skills/loading/workspace-skill-loader.ts
+@@ -54,6 +54,7 @@ import {
+   resolvePluginSkillRootsFromMetadata,
+   type PluginSkillRoot,
+ } from "./plugin-skills.js";
++import { describeSkillFilterCaller } from "./skill-filter-caller.js";
+ import type { Skill } from "./skill-contract.js";
+ import { compactSkillPath, resolveSkillsUserHomeDir } from "./skill-paths.js";
+ import {
+@@ -235,6 +236,13 @@ function warnSkillPrecedenceCollision(winner: Skill, loser: Skill, workspaceDir:
+   });
+ }
+ 
++type SkillFilterSource =
++  | "workspace-skills"
++  | "merged-workspace-skills"
++  | "visible-skills"
++  | "filter-workspace-skills"
++  | "prompt-entries";
++
+ function filterSkillEntries(
+   entries: SkillEntry[],
+   config?: OpenClawConfig,
+@@ -244,6 +252,10 @@ function filterSkillEntries(
+   context?: string,
+   // 1201：仅供「具名请求过滤成空」那行日志按工作区精确取加载方式；不参与任何判定。
+   traceWorkspaceDir?: string,
++  // 2026-12-07（E0）：这批条目是经哪个入口过滤的。只进日志，不参与任何判定。
++  // 排查「一次刷新让每个分身工作目录都重新加载技能」时，日志里每个工作目录各一行，
++  // 却看不出是谁触发的；带上入口名后可以直接按来源归类，不必再靠时间先后去推断。
++  source?: SkillFilterSource,
+ ): SkillEntry[] {
+   const bundledAllowlist = resolveBundledAllowlist(config);
+   // One PATH stat per filter pass: without the shared signature every skill's
+@@ -257,7 +269,8 @@ function filterSkillEntries(
+     const normalized = normalizeSkillFilter(skillFilter) ?? [];
+     const label = normalized.length > 0 ? normalized.join(", ") : "(none)";
+     skillsLogger.debug(
+-      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`,
++      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`
++        + ` [source=${source ?? "unknown"} caller=${describeSkillFilterCaller()}]`,
+     );
+     const resolvedFilter = skillFilter === undefined ? undefined : normalized;
+     filtered = filtered.filter((entry) =>
+@@ -879,6 +892,7 @@ export function resolveWorkspaceSkillPromptEntries(
+       opts?.skillOverrides,
+       opts?.eligibility,
+       describeSkillLoadContext(workspaceDir, opts?.agentId),
++      "prompt-entries",
+     ),
+     skillFilter,
+   };
+@@ -908,6 +922,7 @@ export function loadWorkspaceSkills(
+     opts?.eligibility,
+     describeSkillLoadContext(workspaceDir, opts?.agentId),
+     workspaceDir,
++    "workspace-skills",
+   );
+ }
+ 
+@@ -946,6 +961,7 @@ export function loadMergedWorkspaceSkills(
+     params.eligibility,
+     describeSkillLoadContext(agentWorkspaceDir, params.agentId),
+     agentWorkspaceDir,
++    "merged-workspace-skills",
+   );
+ }
+ 
+@@ -975,6 +991,7 @@ export function loadVisibleSkills(
+     opts?.eligibility,
+     describeSkillLoadContext(workspaceDir, opts?.agentId),
+     workspaceDir,
++    "visible-skills",
+   );
+ }
+ 
+@@ -997,5 +1014,6 @@ export function filterWorkspaceSkills(
+     opts?.eligibility,
+     undefined,
+     opts?.traceWorkspaceDir,
++    "filter-workspace-skills",
+   );
+ }

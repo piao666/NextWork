@@ -72,9 +72,59 @@ describe('preview card presentation policy', () => {
       displayKind: PreviewCardDisplayKind.LocalService,
       iconKind: PreviewCardIconKind.Globe,
       title: '订单系统',
-      subtitle: '本地服务',
+      subtitle: '网页地址',
+      supportsOpenMenu: false,
       defaultOpenAction: PreviewCardOpenAction.Browser,
     });
+  });
+
+  test('names a local service without a web project as a web address and hides open-with', () => {
+    // 回复里只提到了一个已在运行的地址（技能自带服务、用户自己启动的服务），
+    // 产物上没有项目目录：它只是一个地址而不是文件。
+    const descriptor = getPreviewCardDescriptor(makeArtifact({
+      type: ArtifactTypeValue.LocalService,
+      title: '127.0.0.1:8787',
+      url: 'http://127.0.0.1:8787/',
+      content: 'http://127.0.0.1:8787/',
+    }));
+
+    expect(descriptor.subtitle).toBe('网页地址');
+    expect(descriptor.supportsOpenMenu).toBe(false);
+  });
+
+  test('keeps a local service that belongs to a web project as before', () => {
+    // 模型在某个目录里写了网页并启动服务：与改动前一致，
+    // 副标题是「项目目录名 · 本地服务」（目录名由卡片组件拼接），并提供「打开方式」。
+    const descriptor = getPreviewCardDescriptor(makeArtifact({
+      type: ArtifactTypeValue.LocalService,
+      title: '登录页面',
+      url: 'http://localhost:4173/login-react.html',
+      content: 'http://localhost:4173/login-react.html',
+      localService: {
+        url: 'http://localhost:4173/login-react.html',
+        origin: 'http://localhost:4173',
+        projectDirectory: 'C:\\Users\\me\\Sites\\my-site\\',
+      },
+    }));
+
+    expect(descriptor.subtitle).toBe('本地服务');
+    expect(descriptor.supportsOpenMenu).toBe(true);
+  });
+
+  test('keeps the open-with menu on file cards', () => {
+    const htmlDescriptor = getPreviewCardDescriptor(makeArtifact({
+      fileName: 'welcome.html',
+      filePath: '/tmp/welcome.html',
+    }));
+    const pdfDescriptor = getPreviewCardDescriptor(makeArtifact({
+      type: ArtifactTypeValue.Document,
+      title: '季度报告.pdf',
+      fileName: '季度报告.pdf',
+      filePath: '/tmp/季度报告.pdf',
+    }));
+
+    expect(htmlDescriptor.supportsOpenMenu).toBe(true);
+    expect(pdfDescriptor.supportsOpenMenu).toBe(true);
   });
 
   test('keeps regular files on file icons and preview behavior', () => {

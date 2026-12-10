@@ -104,6 +104,20 @@ const CRON_SLOT_OVERLAPPED_MANUAL_RUN_RE =
 // 的只有定时任务/后台任务，所以收在任务专属表。
 const AUTH_TOKENS_UNAVAILABLE_RE = /No auth tokens available/i;
 
+// 定时任务归属的数字员工已被删除（2026-12-03 诊断包 e9832650，用户拍板）。引擎在
+// **调用模型之前**的准入检查就拒绝这一轮，原文固定形如
+// `cron job agent is unavailable: <agentId>`（出口见 coworkErrorClassify 的
+// CoworkErrorI18nKey.CronAgentDeleted 注释）。判据与分类表那条规则同源（见
+// CRON_AGENT_DELETED_RE 的说明）。
+const CRON_AGENT_DELETED_RE = /cron\s+job\s+agent\s+is\s+unavailable/i;
+
+/** True 当错误原文是「定时任务归属的数字员工已删除」。CronJobService 据此**停掉
+ * 任务**（不换模型、不改派 —— 数字员工有专门的人设/技能/指引，改派给普通对话
+ * 结果会不一样）；渲染侧不直接用它，文案归类走 classifyErrorKey。 */
+export function isCronAgentDeletedError(raw: string | null | undefined): boolean {
+  return CRON_AGENT_DELETED_RE.test((raw ?? '').trim());
+}
+
 /**
  * 2026-11-04 起由 main 侧（surfaceCronRunFailureMessage）共用后新增的责任：
  * 那条链上调用方手里**没有** quota evidence（token proxy 的预扣费证据只有

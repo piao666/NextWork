@@ -1,14 +1,14 @@
 {
-  "name": "nextwork",
+  "name": "konikoni",
   "private": true,
   "author": {
-    "name": "NextWork",
+    "name": "KoniKoni",
     "email": "support@nextwork.com"
   },
   "license": "MIT",
-  "version": "1.2.1",
-  "shortVersion": "1.2.1.0",
-  "shortVersionWindows": "1.2.1.0",
+  "version": "1.2.6",
+  "shortVersion": "1.2.6.0",
+  "shortVersionWindows": "1.2.6.0",
   "openclaw": {
     "version": "v2026.8.1",
     "repo": "https://github.com/openclaw/openclaw.git",
@@ -77,7 +77,7 @@
       }
     }
   },
-  "main": "dist-electron/main/main.js",
+  "main": "dist-electron/main/brandBootstrap.js",
   "engines": {
     "node": ">=24.15.0 <25"
   },

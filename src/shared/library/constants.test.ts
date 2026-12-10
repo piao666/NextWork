@@ -18,6 +18,8 @@ describe('library type policy', () => {
     ['.doc', LibraryCategory.Document],
     ['.svg', LibraryCategory.Image],
     ['.mp4', LibraryCategory.Media],
+    ['.mp3', LibraryCategory.Media],
+    ['.wav', LibraryCategory.Media],
     ['.tsx', LibraryCategory.Other],
     ['.json', LibraryCategory.Other],
   ])('maps %s to its library category', (extension, category) => {
@@ -35,6 +37,10 @@ describe('library type policy', () => {
     ['.tsx', LibraryArtifactType.Code],
     ['.doc', LibraryArtifactType.Document],
     ['.ppt', LibraryArtifactType.Document],
+    ['.mp3', LibraryArtifactType.Audio],
+    ['.wav', LibraryArtifactType.Audio],
+    ['.m4a', LibraryArtifactType.Audio],
+    ['.flac', LibraryArtifactType.Audio],
   ])('accepts %s as an indexable artifact extension', (extension, artifactType) => {
     expect(getLibraryArtifactTypeForExtension(extension)).toBe(artifactType);
   });

@@ -12,7 +12,6 @@ import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
-import { formatAssistantDisplayText } from '../../../shared/branding/assistantDisplayText';
 import {
   BrowserDisplayMode,
   normalizeBrowserWebAccessConfig,
@@ -30,7 +29,6 @@ import {
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
-import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import { extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
@@ -65,6 +63,7 @@ import {
   parseMediaTokensFromText,
 } from '../../services/artifactParser';
 import {
+  collectListingPathReceipts,
   collectRescueSourcePaths,
   parseWrittenPathReceipts,
 } from '../../services/artifactPathRescue';
@@ -150,6 +149,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { isDefaultAgentId } from '../../utils/agentDisplay';
+import { formatAssistantDisplayText } from '../../utils/assistantDisplayText';
 import { stripInternalMediaOmissionLines } from '../../utils/internalMediaOmission';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import { useAutoHideScrollbar } from '../agent/useAutoHideScrollbar';
@@ -188,7 +188,7 @@ import {
   shouldSettleScrollToBottomIntent,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,hasSuccessfulReplyAfter,hasUserMessageAfter,isCoworkErrorBearingMessage,isTranscriptTurnStillRunning,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -212,9 +212,9 @@ import {
   resolveOutputLimitChoice,
   resolveOutputLimitPromptMode,
 } from './outputLimitPrompt';
-import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
+import { restoreImageAttachmentsFromMessage } from './restoreImageAttachments';
 import {
   probeScrollJitter,
   probeScrollJitterThrottled,
@@ -607,9 +607,9 @@ const buildRailItems = (
       messageId: primaryMessageId,
       turnIndex: index,
       absoluteIndex: messageOffsetById.get(primaryMessageId) ?? items.length,
-      label: turn.userMessage ? getRailLabel(userContent, `Turn ${index + 1}`) : 'NextWork',
+      label: turn.userMessage ? getRailLabel(userContent, `Turn ${index + 1}`) : 'KoniKoni',
       summary: assistantContent
-        ? getRailLabel(assistantContent, 'NextWork', COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH)
+        ? getRailLabel(assistantContent, 'KoniKoni', COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH)
         : '',
       contentLen: userContent.length + assistantContent.length,
       isUser: false,
@@ -677,7 +677,7 @@ const buildRailItemsFromIndex = (
       messageId: current.messageId,
       turnIndex: loadedTurnIndex,
       absoluteIndex: current.messageOffset,
-      label: 'NextWork',
+      label: 'KoniKoni',
       summary: current.preview,
       contentLen: current.contentLen,
       isUser: false,
@@ -860,12 +860,6 @@ const SELECTED_TEXT_ERROR_I18N_KEYS: Record<CoworkSelectedTextValidationError, s
   too_many: 'coworkSelectedTextTooMany',
   total_too_long: 'coworkSelectedTextTotalTooLong',
   duplicate: 'coworkSelectedTextDuplicate',
-};
-
-const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
-  const match = /^data:(.+);base64,(.*)$/s.exec(dataUrl);
-  if (!match) return null;
-  return { mimeType: match[1], base64Data: match[2] };
 };
 
 const showToast = (message: string): void => {
@@ -3734,6 +3728,7 @@ if (isAgentBrowserPreviewTabOpen) {
   // content of the tail message(s) changes on every streaming delta, while
   // messagesLength stays flat once the assistant message object exists — so
   // key detection off the actual content, not the array length.
+  const firstVisibleMessageId = currentSession?.messages?.[0]?.id;
   const messageContentSignature = useMemo(() => {
     const msgs = currentSession?.messages;
     if (!msgs?.length) return '';
@@ -3742,7 +3737,6 @@ if (isAgentBrowserPreviewTabOpen) {
       .map(m => `${m.id}:${m.content?.length ?? 0}:${m.content?.slice(-160) ?? ''}`)
       .join('|');
   }, [currentSession?.messages]);
-  const firstCurrentSessionMessageId = currentSession?.messages?.[0]?.id;
 
   // ── 会话产物恢复（library hydrate，2026-11-25 ae60e4c8 治本） ─────────────
   //
@@ -3861,12 +3855,12 @@ if (isAgentBrowserPreviewTabOpen) {
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
-    // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
-    // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
-    // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
-    // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
-    // 但内容不同的场景（分页页长不同）也能触发。
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- signatures drive detection; dispatch/load are idempotent
+  // messagesOffset/尾部消息 id：向上翻历史（prependMessages）只动窗口头部、
+  // 尾部 3 条不变，messageContentSignature 不触发 —— 窗口边界进 deps 才能让
+  // 新进窗口的历史产物锚点也被扫到（2026-11-25 ae60e4c8：翻历史/定位换窗
+  // 之后产物卡片不出现）。尾部首条 id 与 offset 双保险：换窗到相同 offset
+  // 但内容不同的场景（分页页长不同）也能触发。
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- message content drives re-detection on streaming deltas; dispatch/load are idempotent
   }, [
     sessionId,
     messageContentSignature,
@@ -3875,7 +3869,7 @@ if (isAgentBrowserPreviewTabOpen) {
     dispatch,
     scheduleArtifactFileLoadRetry,
     currentSession?.messagesOffset,
-    firstCurrentSessionMessageId,
+    firstVisibleMessageId,
   ]);
 
   useEffect(() => {
@@ -4859,13 +4853,17 @@ if (isAgentBrowserPreviewTabOpen) {
    * 1) 工具写盘回执（`Successfully wrote … to <path>` / `written: <path> … bytes`）；
    * 2) 渲染端从工具入参解析出的产物路径（sessionArtifacts）。
    * 正文里的 markdown 链接**不进**索引 —— 它正是被弄坏的那一路。
+   * 3) exec 里跑脚本后的 `ls -l` 行 + 配对命令开头的 `cd` 目录（2026-12-07 会话 b629f77c：
+   *    回执只有相对文件名，上面两路一条都收不到）。
    */
   const localFileRescuePaths = useMemo(() => {
+    const messages = currentSession?.messages ?? [];
     const receiptPaths: string[] = [];
-    for (const message of currentSession?.messages ?? []) {
+    for (const message of messages) {
       if (message.type !== 'tool_result' || !message.content) continue;
       receiptPaths.push(...parseWrittenPathReceipts(message.content));
     }
+    receiptPaths.push(...collectListingPathReceipts(messages));
     return collectRescueSourcePaths(sessionArtifacts, receiptPaths);
   }, [currentSession?.messages, sessionArtifacts]);
   const localFileRescueResolver = useLocalFileRescueResolver(localFileRescuePaths);
@@ -4875,63 +4873,14 @@ if (isAgentBrowserPreviewTabOpen) {
     if (!ref) return;
     void (async () => {
       const metadata = message.metadata as CoworkMessageMetadata | undefined;
-      const imagePreviews = Array.isArray(metadata?.imageAttachmentPreviews)
-        ? metadata.imageAttachmentPreviews as CoworkImageAttachmentPreview[]
-        : [];
-      let imageAttachments = ((metadata?.imageAttachments ?? []) as CoworkImageAttachment[]);
-
-      if (imagePreviews.length > 0 && imageAttachments.length === 0) {
-        const restoredImages: CoworkImageAttachment[] = [];
-        for (const preview of imagePreviews) {
-          if (!preview.localPath) {
-            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-            return;
-          }
-          const previewPath = preview.localPath;
-
-          // 取回这个附件的图片。PDF 必须按原路径重新渲染全部页 —— 历史里的预览
-          // 只有首页，而 readFileAsDataUrl 读出来的是 PDF 原文（不是页图）。
-          // 渲染出的每一页都带着同一个 localPath，`setImageAttachments` 会按
-          // localPath 把它们合回一个附件。
-          let previewImageDataUrls: string[];
-          try {
-            if (isPdfFilePath(previewPath)) {
-              const rendered = await renderPdfPagesForVision(previewPath);
-              if (!rendered.success) {
-                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-                return;
-              }
-              previewImageDataUrls = rendered.dataUrls;
-            } else {
-              const readResult = await window.electron.dialog.readFileAsDataUrl(previewPath);
-              if (!readResult.success || !readResult.dataUrl) {
-                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-                return;
-              }
-              previewImageDataUrls = [readResult.dataUrl];
-            }
-          } catch (error) {
-            console.warn('[CoworkSessionDetail] failed to restore image attachment for re-edit:', error);
-            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-            return;
-          }
-
-          for (const previewImageDataUrl of previewImageDataUrls) {
-            const extracted = extractBase64FromDataUrl(previewImageDataUrl);
-            if (!extracted) {
-              showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-              return;
-            }
-            restoredImages.push({
-              name: preview.name,
-              mimeType: extracted.mimeType,
-              base64Data: extracted.base64Data,
-              localPath: previewPath,
-            });
-          }
-        }
-        imageAttachments = restoredImages;
+      // 落库的消息里只有预览图（metadata.imageAttachments 不入库），原图按预览图带的
+      // localPath 读回来 —— 与重试/重发共用同一套还原逻辑，见 restoreImageAttachments。
+      const restored = await restoreImageAttachmentsFromMessage(metadata);
+      if (!restored.ok) {
+        showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+        return;
       }
+      const imageAttachments = restored.attachments as CoworkImageAttachment[];
 
       // Restore plain text and large-paste cards separately so internal
       // <pasted_text> transport markers never appear in the composer.
@@ -5117,7 +5066,14 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
-    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id, isPostpaid });
+    // 2026-12-09（用户口径）：把本会话的产出文件一并传进去 —— 报错所在的这一轮里有交付
+    // 文件时，这一轮算成功，报错走对话流文本、不上 warning。用界面上显示的那份文件列表
+    //（sessionArtifacts，已去重），与文件卡片保持一致。
+    const resolved = resolveActiveCoworkError(messages, {
+      sessionId: currentSession?.id,
+      isPostpaid,
+      artifacts: sessionArtifacts,
+    });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
@@ -5125,7 +5081,60 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     if (resolved) return resolved;
     return null;
-  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
+  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds, sessionArtifacts]);
+  // 活动时间线的最后一条是不是「正在重试」。主进程在重试**发起**时会广播它 —— 自动重试
+  //（同模型重驱 / 换模型重发）与手动点「重试」走的是同一个广播。
+  const isRetryingLatestActivity = currentActivityTimeline[currentActivityTimeline.length - 1]?.stage
+    === CoworkActivityStage.Retrying;
+  // 2026-12-09 用户口径：这一轮还在执行时，由转录报错驱动的那条 warning 不显示（判据与理由见
+  // isTranscriptTurnStillRunning）。⚠️ 只影响「显示」：activeError 本身不动 —— 下面
+  // 「流式状态残留自动复位」那段 effect 需要它非空才能把卡死的执行态复位。
+  const transcriptTurnStillRunning = isTranscriptTurnStillRunning({
+    sessionStatus: currentSession?.status,
+    isContextBusy,
+    hasRunningSubagents,
+    // 自动重试与手动重试发起时，主进程都会广播 Retrying。判据与 isTurnRetrying 不同：
+    // 那个要求末条是 Failed，对不上自动重试发出的 Retrying。
+    isRetrying: isRetryingLatestActivity,
+  });
+  /**
+   * 【2026-12-09 用户口径】适用的报错情况：**一轮执行到一半报错，随后触发了重试**
+   * （典型现场：工具调用连续失败 12 条 → 自愈链自动重试）。
+   *
+   * 用户原话：「中断的那一刻应该走 warning，然后重试的时候，属于是执行过程中了，应该在
+   * 对话过程中显示 error」「大模型自动重试跟手动重试没区别……只要任务发出，那么就按照
+   * 对话过程中处理」。
+   *
+   * 规则：
+   *   ① 报错刚出现、还没有任何重试 → 它是「最新的报错」，走输入框上方的 warning；
+   *   ② 重试一发起（自动或手动）→ 它退到对话流里，按 error 文本显示；
+   *   ③ 重试后的新一轮如果又报错 → 新报错是「最新的报错」，重新走 warning。
+   *
+   * 为什么需要这一步：手动点「重试」时 beginErrorBarResend 会把那条报错记进
+   * dismissedErrorGroupIds（上面 suppressedErrorIds 据此不再隐藏它，它就回到对话流）。
+   * **自动重试没有这一步** —— 而 transcriptTurnStillRunning 只在「正在重试」期间为真，
+   * 重试一结束它就变回 false；重试又不往对话记录里落新的用户消息（skipInitialUserMessage），
+   * 如果重试后的这一轮什么回复都没产生，那条旧报错后面既没有新消息也没有成功回复，
+   * 会被重新当成「最新的报错」弹回 warning。所以在重试发起的那一刻，把当前这条报错按
+   * 「已处理」记下来 —— 与手动重试共用同一份记录、同一条规则。
+   *
+   * ⚠️ 只在「刚开始重试」时记一次（isRetryingLatestActivity 由 false 变 true 的那一帧）：
+   * 记录在重试进行期间必须保持不变，否则上面那段「报错后面有了新消息 / 成功回复就放回
+   * 对话流」的判断会被反复刷新干扰。
+   * ⚠️ 只记**当时正由 warning 显示**的那条（activeError 非空）：重试期间产生的**新**报错
+   * 不在此列 —— 那是新一轮的报错，重试结束后它才是最新的，要走 warning（规则 ③）。
+   */
+  const wasRetryingLatestActivityRef = useRef(false);
+  useEffect(() => {
+    const justStartedRetrying = isRetryingLatestActivity && !wasRetryingLatestActivityRef.current;
+    wasRetryingLatestActivityRef.current = isRetryingLatestActivity;
+    if (!justStartedRetrying || !activeError) return;
+    const groupIds = activeError.suppressedMessageIds;
+    if (groupIds.length === 0) return;
+    setDismissedErrorGroupIds(previous => (
+      previous.length === 0 ? groupIds : [...new Set([...previous, ...groupIds])]
+    ));
+  }, [activeError, isRetryingLatestActivity]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5152,7 +5161,10 @@ if (isAgentBrowserPreviewTabOpen) {
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
   // dismissedErrorGroupIds）。
   const suppressedErrorIds = useMemo(() => {
-    const ids = new Set(activeError?.suppressedMessageIds ?? []);
+    // 2026-12-09：这一轮还在执行时 warning 不显示，它接管的那组报错必须**回到对话流**
+    // —— 用户口径「历史报错走 error 文本的形式」。只藏不显会出现两边都不显示的空档
+    // （与 2026-11-18 那条「重试执行期间上一轮报错必须立即回到对话流」同一个道理）。
+    const ids = new Set(transcriptTurnStillRunning ? [] : activeError?.suppressedMessageIds ?? []);
     // 2026-11-18 拍板（会话 f24ab248 余额现场）：重试**执行期间**上一轮报错必须
     // 立即回到对话流 —— 用户原话「第二个任务都开始执行了，执行过程中第一个后面
     // 异常没有任何返回」「非要第二个任务执行完了，才显示第一个对话的报错信息」。
@@ -5174,7 +5186,7 @@ if (isAgentBrowserPreviewTabOpen) {
       for (const id of resolution.suppressedMessageIds) ids.add(id);
     }
     return ids;
-  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions]);
+  }, [activeError, dismissedErrorGroupIds, messages, outputLimitResolutions, transcriptTurnStillRunning]);
 
   /**
    * [2026-11-26 方案 A] 「已被成功回复超越」的错误消息 id 集合 —— 余额族历史错误卡
@@ -5445,8 +5457,34 @@ if (isAgentBrowserPreviewTabOpen) {
     const fallbackSource = [...(messages ?? [])].reverse()
       .find(message => message.type === 'user');
     const retryPrompt = pendingError.retryPrompt ?? fallbackSource?.content ?? '';
-    const retryImageAttachments = pendingError.retryPayload.imageAttachments
+    // 【2026-12-08 线上 1.2.0，诊断包「合同内容整理(续1)」】重试必须把**原图**一起带回。
+    // 落库的 user 消息里只有预览图（metadata.imageAttachments 不入库），所以原先这里取到的
+    // imageAttachments 恒为空 —— 带图的那一轮失败后点重试，发出去的是一条没有附件的
+    // 请求，模型只能回「没有看到附件」。现场正是如此：用户发了一份 10 页 PDF（渲成 10
+    // 张页图）要求整理合同，那一轮超时，之后重发出去的请求图片数是 0。
+    // 用户原话：「按道理人家点击重试，肯定是重试之前的模型超时啊」。
+    // 现在按预览图带的 localPath 把原图读回来（restoreImageAttachments）；优先取
+    // activeError 记下的那条出错消息，取不到再退回窗口里最后一条 user 消息。
+    const retryPayloadPreviews = pendingError.retryPayload.imageAttachmentPreviews;
+    const attachmentSource = (
+      retryPayloadPreviews?.length
+        ? { imageAttachmentPreviews: retryPayloadPreviews }
+        : fallbackSource?.metadata
+    );
+    let retryImageAttachments = pendingError.retryPayload.imageAttachments
       ?? fallbackSource?.metadata?.imageAttachments;
+    if (!retryImageAttachments?.length && attachmentSource?.imageAttachmentPreviews?.length) {
+      const restored = await restoreImageAttachmentsFromMessage(attachmentSource);
+      if (!restored.ok) {
+        // 原图读不回来（原文件被移走/删除、网络盘断开）。**不能悄悄丢掉附件继续发**：
+        // 那等于明知模型看不到图还把请求送出去，用户再等一轮，换来的又是「没有看到
+        // 附件」。这里停手并说明原因，错误条原样放回去，用户可以重新选文件后再发。
+        finishResend();
+        showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+        return false;
+      }
+      retryImageAttachments = restored.attachments as CoworkImageAttachment[];
+    }
     const retryBrowserAnnotations = pendingError.retryPayload.browserAnnotations
       ?? fallbackSource?.metadata?.browserAnnotations;
     // 连兜底都取不到载荷（这一轮前面根本没有用户消息，比如 IM / 定时任务之外
@@ -6506,6 +6544,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 onReEdit={remoteManaged ? undefined : handleReEdit}
                 onResend={remoteManaged || isSessionBusy ? undefined : handleResendMessage}
                 onLocateSelectedText={handleLocateSelectedText}
+                reserveActionRow={!showAssistantBlock}
               />
             </div>
           )}
@@ -7439,8 +7478,8 @@ if (isAgentBrowserPreviewTabOpen) {
           )}
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
               槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
-              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
-              没有可重发的上一条消息，重试按钮只会误导。
+              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条的「重试」不做重发
+              （没有可重发的上一条消息），点击后提示重新选择模型，见下面的 onRetry。
 
               「这段对话装不下」的三种形态**不在这里**：它们改到下面那个交互槽位去问了
               （见 outputLimitQuestionPermission）。所以只要 outputLimitPromptMode 非空，
@@ -7448,6 +7487,15 @@ if (isAgentBrowserPreviewTabOpen) {
           {modelSwitchFailed ? (
             <CoworkModelErrorNotice
               title={i18nService.t('coworkModelSwitchFailed')}
+              // 2026-12-08 用户拍板「warning 组件必须要有重试按钮」：这条也不例外。但它不是
+              // 「某一轮对话挂了」，没有上一条消息可重发 —— 点「重试」做的是收起提示、把
+              // 光标交回输入框并提示重新选模型（文案本身也写着「请稍后重试」）。真正把
+              // 刚才那次切换重做一遍需要输入框交出失败的上下文，这里不做。
+              onRetry={() => {
+                setModelSwitchFailed(false);
+                promptInputRef.current?.focus();
+                showToast(i18nService.t('coworkModelSwitchRetryHint'));
+              }}
             />
           ) : replyTruncatedFallback && activeError ? (
             /* 「这次回复还没写完」自动重试撞满上限之后的落点（2026-10-19 用户拍板）：
@@ -7462,7 +7510,9 @@ if (isAgentBrowserPreviewTabOpen) {
               detailText={activeError.detailText}
               onRetry={handleRetryActiveError}
             />
-          ) : activeError && !outputLimitPromptMode ? (
+          ) : activeError && !outputLimitPromptMode && !transcriptTurnStillRunning ? (
+            // 2026-12-09：这一轮还在执行时不出这条 warning（见 isTranscriptTurnStillRunning）。
+            // 只挡这一种 —— 上面两种是刚发生的操作的即时结果，与这一轮是否在跑无关。
             <CoworkModelErrorNotice
               // 2026-11-20 三次拍板（用户原话「我们不是有余额不足请联系管理员的报错
               // 信息么？为啥不显示那个你要新发明？」）：定时任务会话里的余额族报错照常
@@ -7473,20 +7523,26 @@ if (isAgentBrowserPreviewTabOpen) {
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
-              // 走到这里的都是其余错误 —— 照旧「重试」；唯一的例外是定时任务
-              // 跑出来的那一轮，按钮的**动作**换成重跑那个任务（见 errorBarCronJobId）。
-              // 文案**不跟着换**：2026-10-21 用户拍板按钮只有「重试」一个说法
-              //（余额不足这类也一视同仁），原先给定时任务轮传的 retryLabel 已删，
-              // 别再把那条分支按「文案不同」复活 —— 这里的差别只在动作。
+              // 2026-12-08 用户拍板「warning 组件必须要有重试按钮」：按钮**恒在**，这里只
+              // 决定点下去做什么，不再有「不显示按钮」的分支（onRetry 已改为必填）。
+              // ① 默认：把上一条用户消息（连同附件）原样重发一次。模型响应超时 / 网络中断
+              //    也走这条 —— 2026-12-08 09:10 的提交 e673f024d 曾把这两类的按钮摘掉
+              //   （理由是「原样重发往往再撞一次」），线上 1.2.3 里超时后输入框上方只剩
+              //    「稍后再试，或更换其他模型」和一块空白。超时之后用户唯一的出路就是重做
+              //    这一轮，而重试现在会带上原图（见 retryActiveErrorOnce）。
+              // ② 定时任务跑出来的那一轮：动作换成**重跑那个任务**（见 errorBarCronJobId），
+              //    因为重发普通对话轮不会投递、也不会留下运行记录。文案不跟着换
+              //   （2026-10-21 用户拍板按钮只有「重试」一个说法）。
+              // ③ 定时任务归属的数字员工已被删除（activeError.cronAgentDeleted，2026-12-03）：
+              //    任务已被自动停掉，重跑等于把它重新打开、再以同一句话失败一次。这里
+              //    **不重跑**，改为把这条报错本身（已写明「请编辑任务…改选执行员工」）
+              //    弹出来 —— 按钮照常有，点下去也有明确回应。
+              // 内容审核拦下的那一轮同样给「重试」（2026-10-27 用户拍板）：文案已带处置
+              // 建议，点不点由用户判断，界面不替他把出口拿掉。
               onRetry={
-                // 2026-10-27 用户拍板：内容审核拦下的这一轮**也照常给「重试」**。
-                // 此前（2026-10-21）这里按 ActiveCoworkError.contentFiltered 传
-                // undefined 把按钮整条摘掉，理由是「拦下它的正是那条用户消息本身，
-                // 点几次被拦几次」。现在改为正常渲染：提示文案已经自己带上了处置
-                // 建议（「请调整相关内容后重新发送」），用户点的这一下由他自己判断，
-                // 界面不再替他把出口拿掉 —— 置灰与藏按钮都算把唯一出口焊死。
-                errorBarCronJobId
+                activeError.cronAgentDeleted
+                  ? () => showToast(activeError.title)
+                  : errorBarCronJobId
                   ? () => handleRerunScheduledTask(errorBarCronJobId)
                   : handleRetryActiveError
               }

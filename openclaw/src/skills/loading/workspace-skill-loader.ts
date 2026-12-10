@@ -54,6 +54,7 @@ import {
   resolvePluginSkillRootsFromMetadata,
   type PluginSkillRoot,
 } from "./plugin-skills.js";
+import { describeSkillFilterCaller } from "./skill-filter-caller.js";
 import type { Skill } from "./skill-contract.js";
 import { compactSkillPath, resolveSkillsUserHomeDir } from "./skill-paths.js";
 import {
@@ -235,6 +236,13 @@ function warnSkillPrecedenceCollision(winner: Skill, loser: Skill, workspaceDir:
   });
 }
 
+type SkillFilterSource =
+  | "workspace-skills"
+  | "merged-workspace-skills"
+  | "visible-skills"
+  | "filter-workspace-skills"
+  | "prompt-entries";
+
 function filterSkillEntries(
   entries: SkillEntry[],
   config?: OpenClawConfig,
@@ -244,6 +252,10 @@ function filterSkillEntries(
   context?: string,
   // 1201：仅供「具名请求过滤成空」那行日志按工作区精确取加载方式；不参与任何判定。
   traceWorkspaceDir?: string,
+  // 2026-12-07（E0）：这批条目是经哪个入口过滤的。只进日志，不参与任何判定。
+  // 排查「一次刷新让每个分身工作目录都重新加载技能」时，日志里每个工作目录各一行，
+  // 却看不出是谁触发的；带上入口名后可以直接按来源归类，不必再靠时间先后去推断。
+  source?: SkillFilterSource,
 ): SkillEntry[] {
   const bundledAllowlist = resolveBundledAllowlist(config);
   // One PATH stat per filter pass: without the shared signature every skill's
@@ -257,7 +269,8 @@ function filterSkillEntries(
     const normalized = normalizeSkillFilter(skillFilter) ?? [];
     const label = normalized.length > 0 ? normalized.join(", ") : "(none)";
     skillsLogger.debug(
-      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`,
+      `Applying skill filter: ${label}${context ? ` (${context})` : ""}`
+        + ` [source=${source ?? "unknown"} caller=${describeSkillFilterCaller()}]`,
     );
     const resolvedFilter = skillFilter === undefined ? undefined : normalized;
     filtered = filtered.filter((entry) =>
@@ -879,6 +892,7 @@ export function resolveWorkspaceSkillPromptEntries(
       opts?.skillOverrides,
       opts?.eligibility,
       describeSkillLoadContext(workspaceDir, opts?.agentId),
+      "prompt-entries",
     ),
     skillFilter,
   };
@@ -908,6 +922,7 @@ export function loadWorkspaceSkills(
     opts?.eligibility,
     describeSkillLoadContext(workspaceDir, opts?.agentId),
     workspaceDir,
+    "workspace-skills",
   );
 }
 
@@ -946,6 +961,7 @@ export function loadMergedWorkspaceSkills(
     params.eligibility,
     describeSkillLoadContext(agentWorkspaceDir, params.agentId),
     agentWorkspaceDir,
+    "merged-workspace-skills",
   );
 }
 
@@ -975,6 +991,7 @@ export function loadVisibleSkills(
     opts?.eligibility,
     describeSkillLoadContext(workspaceDir, opts?.agentId),
     workspaceDir,
+    "visible-skills",
   );
 }
 
@@ -997,5 +1014,6 @@ export function filterWorkspaceSkills(
     opts?.eligibility,
     undefined,
     opts?.traceWorkspaceDir,
+    "filter-workspace-skills",
   );
 }

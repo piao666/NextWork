@@ -67,6 +67,7 @@ import {
   type CanvasWidgetSource,
   chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
+  collectTurnFailureDisplayModel,
   collectTurnMediaDisplayModel,
   type ConsolidatedItem,
   consolidateMediaPolling,
@@ -857,6 +858,38 @@ const AssistantTurnBlock: React.FC<{
       return !supersededErrorIds.has(message.id) && !staleConversationOnlyErrorIds.has(message.id);
     })
   ), [staleConversationOnlyErrorIds, supersededErrorIds, turn.assistantItems]);
+  /**
+   * 【2026-12-07 用户拍板】「同一轮不要显示多个报错内容」—— 底部那行「任务执行失败」
+   * 与本轮已经显示出来的报错**互斥**。
+   *
+   * 此前这行只看「输入框上方的 warning 有没有弹」（suppressFailureActivity）。可 warning
+   * 上不上去是另一件事：任何一条报错因为任何原因没上 warning，这行就一定多出来，
+   * 与对话流里的报错卡并排两条 —— 这个形状两个月里反复出现（每次的根因都不同，
+   * 见 coworkActiveError.ts 顶部 2026-12-07 那段）。
+   *
+   * 所以这里不再绕道 warning，直接问：**这一轮有没有报错已经显示在别处**？
+   *   - 已被 warning 接管的（suppressedMessageIds）→ 由 warning 讲，这里算「已显示」；
+   *   - 留在对话流里的报错卡 / 失败提示 → 也算「已显示」；
+   * 两者任一成立就收掉这行。这样即使将来再出现没上 warning 的报错类型，界面上也
+   * 只有一处报错，不会再并排两条。
+   *
+   * 判据与「哪些消息算报错」同源：isCoworkErrorBearingMessage（它现在也认超时 /
+   * 断网那两条不带 metadata.error 的中性提示，见 isFailureNoticeMessage）。
+   * 被「同轮后续成功回复」覆盖掉的报错（supersededErrorIds）不算 —— 那一轮其实跑成了。
+   */
+  const turnHasVisibleFailure = useMemo(() => {
+    const takenOverByWarning = suppressedMessageIds ?? null;
+    return turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const current = item.message;
+      if (!isCoworkErrorBearingMessage(current)) return false;
+      if (supersededErrorIds.has(current.id)) return false;
+      // 被 warning 接管的报错不在对话流里，但 warning 已经把「这一轮失败了」讲清楚了。
+      if (takenOverByWarning?.has(current.id)) return true;
+      // 其余报错：只要它在对话流里真的会渲染出一张卡，就算已显示。
+      return !staleConversationOnlyErrorIds.has(current.id);
+    });
+  }, [staleConversationOnlyErrorIds, supersededErrorIds, suppressedMessageIds, turn.assistantItems]);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -1336,6 +1369,13 @@ const AssistantTurnBlock: React.FC<{
     () => collectTurnMediaDisplayModel(consolidatedItems),
     [consolidatedItems],
   );
+  // 【2026-12-03】失败收尾的回退模型名：这一轮只有思考段、没有正文时，最后一条助手
+  // 消息不带 model，回合头部的模型名会是空的。取自轮内报错条上的 metadata.model。
+  // 它是**最后**回退（媒体模型 > 消息自己的模型 > 本值），不改变既有优先级。
+  const turnFailureDisplayModel = useMemo(
+    () => collectTurnFailureDisplayModel(consolidatedItems),
+    [consolidatedItems],
+  );
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -1363,6 +1403,11 @@ const AssistantTurnBlock: React.FC<{
   // 判据（哪条正文被摘出）不动，只换渲染位置；流式期正文照旧原位增长，跑完重排。
   // ⚠️ 扫 renderItems 而非 consolidatedItems：已让位给真因错误卡的引擎兜底条
   // （hiddenEngineFallbackIds）不捞回来（否则错误一轮两句话，2026-11-11 拍板回归）。
+  // ⚠️ 2026-12-09：**报错消息一律不当最终正文**。「已自动停止：…」这类系统中止提示是
+  // assistant 类型的消息，此前会被这里挑成最终正文、在文件卡片前单独渲染一遍，绕过了
+  // renderConversationItem 开头那句隐藏检查 —— 它已被输入框上方 warning 接管时，对话里
+  // 仍多出一句；它已是历史报错时，报错卡片之外也多出一句（本机会话 0e435a77 现场）。
+  // 报错由报错卡片或 warning 讲，判据与「哪些消息算报错」同源。
   const deferredFinalAssistantItem = useMemo(() => {
     if (isStreamingTurn) return null;
     for (let index = renderItems.length - 1; index >= 0; index -= 1) {
@@ -1371,6 +1416,7 @@ const AssistantTurnBlock: React.FC<{
       const { metadata } = item.message;
       if (metadata?.isThinking || metadata?.isCommentary) continue;
       if (isSupersededAssistantMessage(item.message)) continue;
+      if (isCoworkErrorBearingMessage(item.message)) continue;
       if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
       const hasToolGroupAfter = renderItems
         .slice(index + 1)
@@ -1821,6 +1867,7 @@ const AssistantTurnBlock: React.FC<{
             onFork={isLastAssistant ? onForkMessage : undefined}
             turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
             modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+            failureModelFallback={isLastAssistant ? turnFailureDisplayModel : null}
             completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
             deferMeta={defersMeta}
             renderCanvasEmbed={renderCanvasEmbed}
@@ -2052,6 +2099,7 @@ const AssistantTurnBlock: React.FC<{
                   onFork={isLastAssistant ? onForkMessage : undefined}
                   turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
                   modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
+                  failureModelFallback={isLastAssistant ? turnFailureDisplayModel : null}
                   completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
                   deferMeta={deferredMetaTarget?.message.id === item.message.id}
                   renderCanvasEmbed={renderCanvasEmbed}
@@ -2114,6 +2162,7 @@ const AssistantTurnBlock: React.FC<{
                 message={deferredMetaTarget.message}
                 turnMetadata={deferredMetaTarget.turnMetadata}
                 modelOverride={turnMediaDisplayModel}
+                failureModelFallback={turnFailureDisplayModel}
                 completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
                 mapDisplayText={mapDisplayText}
                 displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}
@@ -2127,7 +2176,7 @@ const AssistantTurnBlock: React.FC<{
                 entries={activityTimeline}
                 messages={activityMessages}
                 subagents={subagents}
-                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice}
+                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion || turnHasCronFailureNotice || turnHasVisibleFailure}
                 retrying={retryingActivity}
                 streamStatusLabel={streamStatusLabel}
               />

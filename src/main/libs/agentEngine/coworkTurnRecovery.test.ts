@@ -6,7 +6,9 @@ import {
   extractCanvasEmbedReferences,
   extractUnbackedWriteClaimFileNames,
   findDanglingCanvasEmbedRefs,
+  hasSameNormalizedEnding,
   isOfflineNetworkFailure,
+  isRepeatOfDeferredPromiseHop,
   isTurnRecoveryEnabled,
   looksLikeDeferredExecutionPromise,
   looksLikeMidSentenceTruncation,
@@ -770,6 +772,138 @@ describe('looksLikeDeferredExecutionPromise 承诺句收尾', () => {
       + '变化，或者你想补充其他关于小张的信息，随时告诉我更新就好。',
     )).toBe(false);
   });
+
+  /**
+   * 2026-12-09（Win 测试机诊断包 ed403ea7「课程一共40节，我完成了26节、学习中4节、
+   * 还没开始10节，进度现在是什么情况？」，1.2.5，deepseek-v4.1-flash-1017）：同一份回答
+   * 在界面出现 8 遍，末尾叠一条「这一轮自动续写几次仍未推进」。
+   *
+   * 回答完整，第三条要点是「**还有 10 节完全没开始，占四分之一，是接下来的主要工作量**」。
+   * 这句的主语是「10 节课」，`接下来` 只是对用户陈述中的时间状语；但句内没有
+   * 你/您/如果/一旦/的话 ⇒ 逐句排除放不过它 ⇒ 命中裸词 `接下来` ⇒ 判「只承诺不执行」
+   * ⇒ 同模型重驱 3 次 + 换模型重驱 3 次，每次重驱都重画图、重写整段正文。
+   *
+   * 收窄口径：`接下来` / `下面我` 与「先…」同一句界口径 —— 只在**句首**（整段开头，
+   * 或句读 / 换行之后）才算模型自述。「是接下来的主要工作量」「接下来的几天」里它在
+   * 句中做定语，主语不是模型，不算。`让我|我来` 不变（它们自带第一人称）。
+   *
+   * 前三条是现场 8 份回答里措辞不同的三种收尾（每份都复刻了这一句，所以连环命中）；
+   * 最后一条是对照：收尾客套「需要的话，我可以…」本身不触发。
+   */
+  test('1209 现场：「是接下来的主要工作量」不算承诺句（主语不是模型）', () => {
+    const hits = [
+      '**还有 10 节完全没开始，占四分之一**，是接下来主要的工作量'
+      + '，建议把这 10 节按内容难度或考试占比排个顺序，先啃硬骨头，避免最后集中赶进度。\n'
+      + '- 如果按每天 1–2 节的速度，剩下 14 节大约 **7–14 天**可以收尾；如果有截止日期，'
+      + '可以用这个倒推一下剩余时间够不够。\n\n'
+      + '需要的话，我可以帮你把剩余 10 节排成一个学习计划表。',
+      '**还有 10 节完全没开始，占四分之一**，是接下来的主要工作量，建议按内容难度或'
+      + '考核占比给这 10 节排个先后，先做难的部分，避免最后集中赶进度。\n'
+      + '- 若按每天 1–2 节，剩余 14 节大约 **7–14 天**能收尾；有截止日期的话可以用这个'
+      + '倒推剩余时间是否够用。\n\n'
+      + '需要的话，我可以把剩余 10 节排成一份带日期的学习计划表。',
+      '- 若按每天 1–2 节，剩余 14 节大约 **7–14 天**能收尾；有截止日期的话可以用这个'
+      + '倒推剩余时间是否够用。\n\n'
+      + '需要的话，我可以把剩余 10 节排成一份带日期的学习计划表。',
+    ];
+    for (const tail of hits) {
+      expect(looksLikeDeferredExecutionPromise(tail)).toBe(false);
+    }
+  });
+
+  test('句首的「接下来 / 下面我」仍判为承诺句（模型自述形态）', () => {
+    expect(looksLikeDeferredExecutionPromise('表格已经列好。接下来我写第三部分的结论。')).toBe(true);
+    expect(looksLikeDeferredExecutionPromise('数据核对完毕。\n\n下面我来补充图表。')).toBe(true);
+    // 「先…」那条句界口径照旧。
+    expect(looksLikeDeferredExecutionPromise('蓝图已确认。先把页面骨架搭起来。')).toBe(true);
+  });
+});
+
+/**
+ * 2026-12-09（诊断包 ed403ea7「课程进度」）：承诺句重驱后的重答是否是上一跳的复刻。
+ * 判据与阈值取值依据见 isRepeatOfDeferredPromiseHop 的注释（改阈值前先看那里的实算）。
+ */
+describe('isRepeatOfDeferredPromiseHop 承诺句重驱的复刻判据', () => {
+  /** 现场第 1 份回答（正文一字不差，卡片 id 取现场的）。 */
+  const SITE_A = '## 课程进度\n\n'
+    + '40 节课里已完成 26 节、学习中 4 节、还没开始 10 节，**整体进度 65%**，已经过了三分之二。\n\n'
+    + '[embed ref="cv_94b90195c44947feab4bfd4a13108a27" title="课程学习进度（共40节）" height="380" /]\n\n'
+    + '| 状态 | 节数 | 占比 |\n|---|---|---|\n| 已完成 | 26 节 | 65% |\n| 学习中 | 4 节 | 10% |\n'
+    + '| 未开始 | 10 节 | 25% |\n| 合计 | 40 节 | 100% |\n\n**进度判断：**\n\n'
+    + '- **已完成 65%**，进到后半程，剩下 14 节（学习中 4 节 + 未开始 10 节）还没收尾。\n'
+    + '- **按“完成度”算 65%，按“已接触”算 75%**（26 + 4 节已在学），说明目前没有卡在某一节上，节奏算稳。\n'
+    + '- **还有 10 节完全没开始，占四分之一**，是接下来主要的工作量。建议把这 10 节按内容难度或考试占比排个顺序，先啃硬骨头，避免最后集中赶进度。\n'
+    + '- 如果按每天 1–2 节的速度，剩下 14 节大约 **7–14 天**可以收尾；如果有截止日期，可以用这个倒推一下剩余时间够不够。\n\n'
+    + '需要的话，我可以帮你把剩余 10 节排成一个学习计划表。';
+  /** 现场第 2 份：换了几个词、卡片重画（id 不同）。相邻重合度是全链最低的一跳。 */
+  const SITE_B = '## 课程进度\n\n'
+    + '40 节课程中已完成 26 节、学习中 4 节、还没开始 10 节，**整体进度 65%**，已经走了三分之二。\n\n'
+    + '[embed ref="cv_4939db04558a4684834d255fc221a934" title="课程学习进度（共40节）" height="380" /]\n\n'
+    + '| 状态 | 节数 | 占比 |\n|---|---|---|\n| 已完成 | 26 节 | 65% |\n| 学习中 | 4 节 | 10% |\n'
+    + '| 未开始 | 10 节 | 25% |\n| 合计 | 40 节 | 100% |\n\n**进度判断：**\n\n'
+    + '- **完成度 65%**，已进入后半程，剩余 14 节（学习中 4 节 + 未开始 10 节）尚未收尾。\n'
+    + '- **按“完成度”算 65%，按“已接触”算 75%**（26 + 4 节已在学），说明目前没有卡在某一节上，节奏是稳的。\n'
+    + '- **还有 10 节完全没开始，占四分之一**，是接下来的主要工作量。建议按内容难度或考核占比给这 10 节排个先后，先做难的部分，避免最后集中赶进度。\n'
+    + '- 若按每天 1–2 节，剩余 14 节大约 **7–14 天**能收尾；有截止日期的话可以用这个倒推剩余时间是否够用。\n\n'
+    + '需要的话，我可以把剩余 10 节排成一份学习计划表。';
+
+  test('1209 现场：重画了图、换了几个词的重答算复刻', () => {
+    // 全链重合度最低的一跳（实算 0.900）—— 阈值必须接得住它。
+    expect(isRepeatOfDeferredPromiseHop(SITE_A, SITE_B)).toBe(true);
+    // 逐字相同。
+    expect(isRepeatOfDeferredPromiseHop(SITE_A, SITE_A)).toBe(true);
+    // 只有卡片 id 不同（同一次回答、图重画了）。
+    expect(isRepeatOfDeferredPromiseHop(
+      SITE_A,
+      SITE_A.replace('cv_94b90195c44947feab4bfd4a13108a27', 'cv_0b2aaaba332c416e981ad1189792aa39'),
+    )).toBe(true);
+  });
+
+  test('对照：这一跳只重复了上一跳的收尾、没给出完整回答，不算复刻', () => {
+    // 上一跳：完整回答 + 模型自述收尾。
+    const previous = SITE_A + '\n\n接下来我把剩余 10 节排成学习计划表。';
+    // 这一跳：模型把上一跳的收尾几句原样重复、再补一句新的，没有重新给出完整回答。
+    // ⚠️ 它必须长过最短长度门槛（归一化后 98 字 > 60），否则函数在比对之前就返回 false，
+    // 这条用例测到的就是长度门槛、而不是下面要钉的那一点。
+    const tailOnly = '如果按每天 1–2 节的速度，剩下 14 节大约 **7–14 天**可以收尾；'
+      + '如果有截止日期，可以用这个倒推一下剩余时间够不够。\n\n'
+      + '需要的话，我可以帮你把剩余 10 节排成一个学习计划表。\n\n'
+      + '接下来我把剩余 10 节排成学习计划表，先按每周 5 节来排。';
+    expect(isRepeatOfDeferredPromiseHop(previous, tailOnly)).toBe(false);
+    // 这条用例钉的是「比全文、不只比末尾窗口」：只比末尾时两边按较短一方取同样长的
+    // 窗口，这一份与上一跳收尾的重合度是 0.918，会被误判成复刻并停手 —— 用户只得到
+    // 几句收尾，没有完整回答。比全文时它只占上一跳的三分之一，重合度低 ⇒ 继续重驱。
+  });
+
+  test('对照：承诺后真的做出结果，不算复刻（10-22 PPT 形态必须仍被追上）', () => {
+    const planning = '我继续处理。先把蓝版文件解包，作为新的工作基准。现在我有蓝版解包目录。'
+      + '先仔细看 slide10 的完整 XML。让我先看一个现有圆角卡片 + 文本框的完整 XML 模板。'
+      + '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录。';
+    const done = '蓝版已解包到工作目录。我核对了 slide10 的样式：圆角卡片 8px、标题 20pt。'
+      + '第 24~40 页已按该样式改完，共 17 页，表格边框与原稿一致，图片位置未动。';
+    expect(isRepeatOfDeferredPromiseHop(planning, done)).toBe(false);
+  });
+
+  test('对照：换个说法仍然只是在规划，不算复刻（继续重驱是对的）', () => {
+    const planning = '我继续处理。先把蓝版文件解包，作为新的工作基准。现在我有蓝版解包目录。'
+      + '先仔细看 slide10 的完整 XML。让我先看一个现有圆角卡片 + 文本框的完整 XML 模板。'
+      + '由于时间关系，我先规划好，然后开始构建。让我先把蓝版整体解到新目录。';
+    const rewordedPlanning = '蓝版已解包到工作目录。我先看 slide10 的完整 XML，然后依次处理第 24~40 页。'
+      + '让我先读取第 24 页的内容，确认占位符的位置之后再动手修改。';
+    expect(isRepeatOfDeferredPromiseHop(planning, rewordedPlanning)).toBe(false);
+  });
+
+  test('对照：同一段话回答不同问题、文本太短，都不算复刻', () => {
+    // 同一会话里不同问题的两份回答（篇幅相近、结构相同，内容不同）。
+    const a = '## 科室构成\n\n本周门诊共 2000 人，内科占近四成。\n\n| 科室 | 人数 | 占比 |\n'
+      + '| 内科 | 760 | 38.0% |\n| 外科 | 480 | 24.0% |\n| 儿科 | 420 | 21.0% |\n| 其他 | 340 | 17.0% |';
+    const b = '## 投诉原因构成\n\n本月投诉高度集中在两个方向。\n\n| 原因 | 占比 |\n'
+      + '| 物流延迟 | 45% |\n| 商品问题 | 30% |\n| 客服态度 | 15% |\n| 其他 | 10% |';
+    expect(isRepeatOfDeferredPromiseHop(a, b)).toBe(false);
+    // 太短的文本没有区分度。
+    expect(isRepeatOfDeferredPromiseHop('好的。', '好的。')).toBe(false);
+    expect(isRepeatOfDeferredPromiseHop('', '')).toBe(false);
+  });
 });
 
 /**
@@ -880,12 +1014,10 @@ describe('looksLikeRawSvgInFinalText 裸 SVG 进正文（2026-11-16 现场新增
  */
 describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
   const REAL_ID = 'cv_e4dc9f6d70084292af00fc0eca1cce44';
-  const isRealDocumentId = (ref: string) => /^cv_[0-9a-f]{32}$/i.test(ref);
   const baseContext = {
     turnViewIds: new Set<string>(),
+    userTurnViewIds: new Set<string>(),
     turnAliases: new Set<string>(),
-    isRealDocumentId,
-    documentExists: () => true as boolean | undefined,
   };
 
   test('抽取：现场原文、url 形态、弯引号；跳过围栏与非 assistant_message target', () => {
@@ -929,15 +1061,14 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set([REAL_ID]),
-      documentExists: () => false,
     })).toEqual([]);
   });
 
-  test('引用历史图：真实 id 形态且文档在盘上 → 不算；盘上没有 → 悬空；判不了 → 不算', () => {
-    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" /]`);
-    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([]);
-    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => false })).toEqual([REAL_ID]);
-    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, documentExists: () => undefined })).toEqual([]);
+  // 2026-12-08 诊断包 4e27a36c：数据平台那一轮零 show_widget，正文照抄上一轮的 view.id（文档在盘上）。
+  test('跨轮引用：以前用户轮的 view.id 一律悬空；本用户轮几何重驱前那跳的 view.id 不算', () => {
+    const refs = extractCanvasEmbedReferences(`[embed ref="${REAL_ID}" title="数据平台五层能力分层图" height="420" /]`);
+    expect(findDanglingCanvasEmbedRefs(refs, baseContext)).toEqual([REAL_ID]);
+    expect(findDanglingCanvasEmbedRefs(refs, { ...baseContext, userTurnViewIds: new Set([REAL_ID]) })).toEqual([]);
   });
 
   test('ref 或 title 命中本轮 show_widget 的 name/title 别名 → 不算（renderer 会映射）', () => {
@@ -960,12 +1091,15 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set([realId, 'cv_a229caa730a648bf9ca63e1ed0f2cd53']),
-      documentExists: () => false,
+    })).toEqual([]);
+    // 抄错的是重驱前那跳的 view.id 也能映射回去。
+    expect(findDanglingCanvasEmbedRefs(refs, {
+      ...baseContext,
+      userTurnViewIds: new Set([realId]),
     })).toEqual([]);
     expect(findDanglingCanvasEmbedRefs(refs, {
       ...baseContext,
       turnViewIds: new Set(['cv_a229caa730a648bf9ca63e1ed0f2cd53']),
-      documentExists: () => false,
     })).toEqual([typoId]);
   });
 
@@ -975,6 +1109,24 @@ describe('悬空 canvas embed 判据（2026-11-25 现场新增）', () => {
     expect(directive).toContain('`cv_placeholder`');
     expect(directive).toContain('show_widget');
     expect(buildTurnRecoveryDirective()).not.toContain('图没有生成');
+  });
+
+  // 2026-12-07：本轮生成了卡片、最终正文却为空。判词要点名卡片 id，并且不能带
+  // 「卡片已作废、必须重画」—— 那会让模型把画好的图再画一遍。
+  test('卡片已生成但正文为空：可重试，判词点名卡片 id 且不要求重画', () => {
+    expect(classifyTurnRetryFailure({ unreferencedCanvasWidgets: true })).toBe('retryable');
+    const viewId = 'cv_28d9766b7c0843fa937a953c8ee9ed13';
+    const directive = buildTurnRecoveryDirective({ unreferencedCanvasWidgetIds: [viewId] });
+    expect(directive).toContain('正文是空的');
+    expect(directive).toContain(`\`${viewId}\``);
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    expect(directive).toContain('卡片仍然有效');
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).toContain('禁止编造');
+    // 其他重驱不受影响：默认判词仍要求重新出图，也不带「正文是空的」。
+    const plain = buildTurnRecoveryDirective();
+    expect(plain).toContain('卡片已作废');
+    expect(plain).not.toContain('正文是空的');
   });
 
   // 2026-11-30 诊断包 ab1cc7b3：几何重驱那一轮零工具调用、正文照旧 embed 旧卡片。
@@ -1322,5 +1474,161 @@ describe('midSentenceTruncationFingerprint 复刻刹车指纹', () => {
     // 既有用例的短数字收尾不受归一化影响（4.7 不是 ≥8 位长数字）。
     expect(midSentenceTruncationFingerprint('- 12月达到全年峰值4.7'))
       .not.toBe(midSentenceTruncationFingerprint('- 12月达到全年峰值4.9'));
+  });
+});
+
+describe('hasSameNormalizedEnding 同款收尾（复刻刹车第二判据，2026-12-04 诊断包 795683e4）', () => {
+  /** 现场第 1 轮（qwen3.6-plus）：整篇无句读，末字「了」。 */
+  const run1 = [
+    '**《无痕》**', '', '窗纸微微鼓起', '又落回去', '案上的纸', '自己翻了一页', '', '——', '',
+    '湖面起了一道细纹', '从这边', '到那边', '白鹭没有飞', '', '——', '',
+    '铃声响过后', '铜舌还在晃', '一下', '一下', '', '——', '',
+    '霜地上扫出几道痕', '像有人走过', '却没有脚印', '', '——', '',
+    '烛火斜了', '墙上的影子', '拉长，又慢慢收回', '', '——', '',
+    '芦苇倒向一边', '迟迟没有起身', '水面已经平了',
+  ].join('\n');
+  /** 现场第 2 轮（deepseek-v4.1-flash）：加了标点，换了词「不肯起身」，末尾多一道分隔线「—」。 */
+  const run2 = [
+    '**《无痕》**', '', '窗纸微微鼓起，', '又落回去。', '案上的纸，', '自己翻了一页。', '', '—', '',
+    '湖面起了一道细纹，', '从这边，到那边。', '白鹭没有飞。', '', '—', '',
+    '铃声响过之后，', '铜舌还在晃。', '一下。', '一下。', '', '—', '',
+    '霜地上扫出几道痕，', '像有人走过，', '却没有脚印。', '', '—', '',
+    '烛火斜了，', '墙上的影子拉长，', '又慢慢收回。', '', '—', '',
+    '芦苇倒向一边，', '迟迟不肯起身。', '水面已经平了。', '', '—',
+  ].join('\n');
+  /** 现场第 3 轮（qwen3.6-plus）：与第 2 轮同款，仅末尾少一道分隔线、多了「。」。 */
+  const run3 = run2.replace('\n\n—', '') + '。';
+
+  test('1204 现场：重答一遍、换了词、标点不同 ⇒ 同款收尾（逐字指纹对不上也判相同）', () => {
+    // 先坐实「逐字指纹确实刹不住」—— 否则本用例证明不了新判据的必要性。
+    expect(midSentenceTruncationFingerprint(run1)).not.toBe(midSentenceTruncationFingerprint(run2));
+    expect(midSentenceTruncationFingerprint(run1)).not.toBe(midSentenceTruncationFingerprint(run3));
+    expect(hasSameNormalizedEnding(run1, run2)).toBe(true);
+    expect(hasSameNormalizedEnding(run1, run3)).toBe(true);
+    expect(hasSameNormalizedEnding(run2, run3)).toBe(true);
+    // 对称性：调用点固定以 (上一轮, 本轮) 传参，但判据本身不应依赖顺序。
+    expect(hasSameNormalizedEnding(run2, run1)).toBe(true);
+  });
+
+  test('真截断续写不被误刹：上一轮残片是本轮前缀、本轮末尾是新内容', () => {
+    // 1103 现场：残片之后补全了后半句。
+    expect(hasSameNormalizedEnding('……现在立即产出。写渠道', '……现在立即产出。写渠道清单，先列三类：')).toBe(false);
+    // 1104 现场。
+    expect(hasSameNormalizedEnding('……这些是 LAP 没有', '……这些是 LAP 没有的能力，需要自建。')).toBe(false);
+    // 1118 现场（有工具轮，收在「先加数据表：」）。
+    expect(hasSameNormalizedEnding(
+      '……+ AI 预审复用现有验收对照。\n\n先加数据表：',
+      '……先加数据表：users / roles / audit。',
+    )).toBe(false);
+    // 残片很短、续写补了长说明。
+    expect(hasSameNormalizedEnding(
+      '……这些是 LAP 没有',
+      '……这些是 LAP 没有的能力。补充说明：本系统包含十二个模块，每个模块各有独立的权限模型，下面逐一说明。',
+    )).toBe(false);
+  });
+
+  test('真截断的三种常见续写形态都不误刹（改码时逐个实算过）', () => {
+    // A. 长正文停在半句，续写补全后继续写了大段新内容。
+    expect(hasSameNormalizedEnding(
+      '一、现状分析。当前系统的渠道体系分为三级：总代、一级代理与二级代理。各级的返点比例不同，报备保护的期限也不同。二、问题所在。现有的激励设计存在两个明显缺陷，其一是',
+      '其一是返点按季度结算，周期过长；其二是报备保护没有递减机制。三、改进建议。将返点改为按月结算，报备保护期设为六个月并逐月递减。',
+    )).toBe(false);
+    // B. 列表写到一半断了，续写把列表写完。
+    expect(hasSameNormalizedEnding(
+      '- 第一步：梳理现有渠道\n- 第二步：确定返点比例\n- 第三步：',
+      '- 第三步：设计报备保护规则\n- 第四步：制定升降级标准\n- 第五步：上线试运行',
+    )).toBe(false);
+    // C. 表格写到一半断了，续写补完并收尾。
+    expect(hasSameNormalizedEnding(
+      '| 模块 | 负责人 | 状态 |\n|---|---|---|\n| 登录 | 张三 | 完成 |\n| 审批 | 李四 | 进行',
+      '| 审批 | 李四 | 进行中 |\n| 报表 | 王五 | 未开始 |\n\n以上是当前进度。',
+    )).toBe(false);
+    // D. 上一轮残片刚过门槛，本轮是全新长文、只是结尾碰巧重现了那几个字 —— 也不能刹。
+    expect(hasSameNormalizedEnding(
+      '芦苇倒向一边迟迟不肯起身湖面已经平了',
+      '下面是完全不同主题的另一段说明文字，讲的是订单审批流的改造方案与排期。芦苇倒向一边迟迟不肯起身湖面已经平了',
+    )).toBe(false);
+  });
+
+  test('断点不同、内容不同 ⇒ 不同款（不因「都是中文」而误判相同）', () => {
+    expect(hasSameNormalizedEnding('先加数据表', '先加数据表，再写')).toBe(false);
+    expect(hasSameNormalizedEnding('全年峰值 4.7', '全年峰值 4.9')).toBe(false);
+    expect(hasSameNormalizedEnding(
+      '这是一段讲湖面与白鹭的清冷短诗，末尾停在水面已经平了',
+      '这是一段讲订单状态机与审批流的说明，末尾停在门禁与预审对照',
+    )).toBe(false);
+  });
+
+  test('易变机器片段仍归一化（与逐字指纹同口径），时间戳不同不算不同款', () => {
+    expect(hasSameNormalizedEnding(
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144325-1.png',
+      '已为你生成一张马尔代夫海岛风光照片。 MEDIA:D:\\app\\generated-image-20261127-144351-1.png',
+    )).toBe(true);
+  });
+
+  test('残片太短不表态（交回逐字指纹），避免几个字的巧合重合', () => {
+    // 两侧都短：字符重合没有区分度。
+    expect(hasSameNormalizedEnding('水面已经平了', '水面已经平了。')).toBe(false);
+    // 一侧短（<20 字）时整体不比 —— 即便另一方很长且包含它。
+    expect(hasSameNormalizedEnding('水面已经平了', '芦苇倒向一边，迟迟不肯起身。水面已经平了。\n\n—')).toBe(false);
+    // 门槛边界：归一化后恰好 19 字 ⇒ 不比；恰好 20 字 ⇒ 比。用程序构造保证字数，
+    // 不手写整句（整句的字数容易数错，第一次写这条用例就是这么红的）。
+    const nineteen = '字'.repeat(19);
+    const twenty = '字'.repeat(20);
+    expect(hasSameNormalizedEnding(nineteen, nineteen + '，')).toBe(false);
+    expect(hasSameNormalizedEnding(twenty, twenty + '，')).toBe(true);
+    // 另一侧更长也不影响「较短一方达到门槛」：窗口取较短一方。
+    expect(hasSameNormalizedEnding(twenty, '前文不一样的几个字' + twenty)).toBe(true);
+  });
+});
+
+describe('geometry redraw failure preserves completed widgets (4a9f2bee)', () => {
+  const scope = {
+    redrawCards: ['客流曲线（cv_bad）'],
+    preservedCards: ['旅游总量（cv_good1）', '热门目的地（cv_good2）', '订单增速（cv_good3）'],
+  };
+  const feedback = '数据折线穿过文字，必须重新调用 show_widget 重画';
+
+  test.each([
+    { consecutiveToolErrors: { count: 12, lastFailureText: "title: must have required property 'title'" } },
+    { identicalToolCallLoop: { toolName: 'show_widget', repeats: 10 } },
+  ])('failed repair delivers good cards without requesting another redraw: %j', (context) => {
+    const directive = buildTurnRecoveryDirective(context, scope, feedback);
+    expect(directive).toContain('必须换一条路');
+    expect(directive).toContain('本次停止重画');
+    expect(directive).toContain('不要引用这些旧卡片：客流曲线（cv_bad）');
+    expect(directive).toContain('不要重新调用 `show_widget`');
+    for (const card of scope.preservedCards) {
+      expect(directive).toContain(card);
+    }
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).not.toContain('上一轮回复已经完成');
+    expect(directive).not.toContain(feedback);
+    expect(directive).not.toContain('需要重新调用 `show_widget` 重画');
+    if (context.consecutiveToolErrors) {
+      expect(directive).toContain('连续失败了 12 次');
+      expect(directive).toContain("title: must have required property 'title'");
+    } else {
+      expect(directive).toContain('连续调用了 10 次');
+    }
+  });
+
+  test('failed repair with no good cards does not invent a successful delivery', () => {
+    const directive = buildTurnRecoveryDirective(
+      { consecutiveToolErrors: { count: 12 } },
+      { redrawCards: scope.redrawCards, preservedCards: [] },
+      feedback,
+    );
+    expect(directive).toContain('本次停止重画');
+    expect(directive).not.toContain('其余卡片几何校验通过');
+    expect(directive).not.toContain('卡片已作废');
+    expect(directive).not.toContain(feedback);
+  });
+
+  test('first geometry retry still requests the targeted repair', () => {
+    const directive = buildTurnRecoveryDirective(undefined, scope, feedback);
+    expect(directive).toContain('需要重新调用 `show_widget` 重画');
+    expect(directive).toContain(feedback);
+    expect(directive).not.toContain('本次停止重画');
   });
 });

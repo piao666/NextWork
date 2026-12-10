@@ -13,6 +13,7 @@
  * `attempt-finalize.ts:385` 对 detached 的 attempt 跳过 `agent_end` 副作用，所以
  * 判定 run 本身不会再触发一次判定 —— 天然防递归，不需要额外闸门。
  */
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { randomUUID } from "node:crypto";
 import { prepareSystemAgentRunAdmission } from "../../agents/admitted-run-context.js";
 import { resolveDefaultModelForAgent } from "../../agents/model-selection-config.js";
@@ -25,6 +26,7 @@ import type { RunSkillUsage } from "../runtime/run-usage.js";
 import {
   appliedVerdictToStatus,
   buildAppliedJudgePrompt,
+  extractReplyText,
   extractToolCalls,
   parseAppliedVerdicts,
   renderToolSteps,
@@ -85,6 +87,31 @@ type JudgeCandidate = {
 };
 
 /**
+ * 判定输入的形状摘要：`角色:块类型[字段名,字段名]/块类型[...]`，按出现顺序。
+ * 只用于日志 —— 不含任何正文，避免把对话内容写进日志。
+ */
+export function describeMessageBlockShapes(messages: readonly unknown[]): string {
+  return messages
+    .flatMap((message) => {
+      if (!isRecord(message)) {
+        return ["?:?"];
+      }
+      const role = typeof message.role === "string" ? message.role : "?";
+      if (!Array.isArray(message.content)) {
+        return [`${role}:(non-array)`];
+      }
+      return message.content.map((block: unknown) => {
+        if (!isRecord(block)) {
+          return `${role}:?`;
+        }
+        const type = typeof block.type === "string" ? block.type : "?";
+        return `${role}:${type}[${Object.keys(block).sort().join(",")}]`;
+      });
+    })
+    .join("/");
+}
+
+/**
  * 判定一次 run（fire-and-forget 调用方，不要 await —— 它是观测性副作用）。
  *
  * 门控（算法 §1 判定分流）：
@@ -98,6 +125,12 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
   // 一条线索都没有，无法区分卡在哪道门。日志只记路径形态与计数，不记技能正文。
   const judgeTrace = `[applied-judge] session=${params.sessionId?.trim() || params.sessionKey} `;
   const toolCalls = extractToolCalls(params.messages);
+  // 2026-12-09：判定输入的形状留痕。只记「每个内容块的类型与字段名」，不记正文 ——
+  // 此前排查「回复文本为什么没被当依据」时，日志里完全看不到判定到底收到了什么。
+  log.info(
+    `${judgeTrace}input shape: messages=${params.messages.length}` +
+      ` blocks=${describeMessageBlockShapes(params.messages)}`,
+  );
   if (toolCalls.length === 0) {
     log.info(`${judgeTrace}skip: no tool calls in message snapshot`);
     return;
@@ -187,7 +220,12 @@ export async function runSkillAppliedJudge(params: AppliedJudgeParams): Promise<
     return;
   }
 
-  const prompt = buildAppliedJudgePrompt({ skills: judgeInputs });
+  // 【2026-12-09 算法口径】读取技能后没有工具调用的技能（写诗、写文案等直接作答型），
+  // 用模型的回复文本作为判定依据。回复从同一份消息快照里取，只取 assistant 的 text 块。
+  const prompt = buildAppliedJudgePrompt({
+    skills: judgeInputs,
+    replyText: extractReplyText(params.messages),
+  });
   const modelRef =
     params.modelRef ?? resolveDefaultModelForAgent({ cfg: params.config, agentId: params.agentId });
 

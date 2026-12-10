@@ -15,8 +15,9 @@ import { MessageCopyButton } from './MessageActionButton';
  * 版式：标题一行；「技术详情」入口跟在一行技术摘要（副标题）右边同一行 ——
  * 没有副标题时它才落到标题那一行。
  *
- * 两种形态：带重试（这一轮任务挂了，重发上一条用户消息）与不带重试（纯告知，
- * 如模型切换失败 —— 没有可重发的内容，见 onRetry 的注释）。
+ * 只有一种形态：**永远带「重试」**（2026-12-08 用户拍板，见下方 onRetry 的注释）。
+ * 早先的「不带重试（纯告知，如模型切换失败）」已取消 —— 那个形态正是按钮能被悄悄
+ * 摘掉的口子。
  *
  * 曾经还有第三种：输出长度上限（stopReason=length）把按钮换成「继续 / 新建对话」
  *（2026-10-10 白天）。当天即被用户收回 —— 它的两种形态都改走输入框槽位的提问卡片
@@ -40,6 +41,13 @@ import { MessageCopyButton } from './MessageActionButton';
  * 原样重发必然再撞的错误也一样。所以 2026-10-13 那个 `retryLabel` prop（定时任务轮曾用它
  * 显示「重新运行该任务」）连同 `coworkErrorRerunScheduledTask` 文案一并删掉。要再区分
  * 文案前先回去看这条决定。
+ *
+ * ⚠️ 2026-12-08 用户拍板：**「warning 组件必须要有重试按钮」**。此前组件有两种形态
+ *（带重试 / 不带重试），而「不带」正是按钮反复消失的口子：12-08 09:10 的提交
+ * e673f024d 借它把模型响应超时 / 网络中断这两类的按钮摘掉，线上 1.2.3 里超时后
+ * 输入框上方只剩一句「稍后再试，或更换其他模型」和一块空白，用户问「我的 warning
+ * 组件原来自带的重试按钮没了？」。所以 `onRetry` 从此**必填**、按钮**无条件渲染**：
+ * 哪种报错不该重试，由调用方决定按钮点下去做什么，而不是把按钮拿掉。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
@@ -49,11 +57,12 @@ interface CoworkModelErrorNoticeProps {
   /** 技术详情全文（多行）；为空时不显示「技术详情」入口。 */
   detailText?: string | null;
   /**
-   * 主按钮的点击入口。**不传就整条不渲染按钮** —— 按钮的动作只有一个：把上一条
-   * 用户消息重发一次。模型切换失败这类纯告知的提示没有可重发的内容，硬塞一个
-   * 按钮就是误导。
+   * 按钮的点击入口。**必填**（2026-12-08 用户拍板「warning 组件必须要有重试按钮」）：
+   * 按钮永远显示，不传在类型检查这一关就过不去。默认动作是把上一条用户消息重发一次；
+   * 不适合原样重发的报错（定时任务归属的数字员工已被删除等）由调用方传一个做了
+   * 对应处置的回调，见 CoworkSessionDetail 里 onRetry 的注释。
    */
-  onRetry?: () => void;
+  onRetry: () => void;
 }
 
 /**
@@ -190,30 +199,28 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             </div>
           )}
         </div>
-        {onRetry ? (
-          <button
-            type="button"
-            onClick={onRetry}
-            // 底色在 hover 下不变（设计稿要求恒定 #8F5858）。2026-10-27 用户拍板
-            // 删掉整条禁用逻辑：限流（429）这类错误条上按钮曾被置灰，用户稍后
-            // 想自己重试也点不动 —— 这个入口是这一轮唯一的人工出口，任何置灰都等于
-            // 把它藏掉。按钮永远可点，载荷兜底见 CoworkSessionDetail 的
-            // retryActiveErrorOnce。
-            className="cowork-error-retry ml-auto flex shrink-0 items-center justify-center text-white transition-colors"
-            style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
-          >
-            {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板
-                「永远都是重试」—— 此前欠费 / 认证 / 模型类换成「去充值」「重新登录」
-                「切换模型」的那版已取消；2026-10-10 给输出长度上限开了唯一的例外
-                （换成「继续 / 新建对话」），当天即收回；2026-10-13 再开一个：
-                定时任务会话换**动作** —— 重跑那个任务（见 CoworkSessionDetail 的
-                errorBarCronJobId），因为重发普通对话轮不会投递钉钉、也不会留下任务记录。
-                ⚠️ 文案一律是这一句：2026-10-21 用户拍板**取消按场景换文案的口子**
-                （余额不足这类也一样，文案就是「重试」），原来的 retryLabel prop 与
-                `coworkErrorRerunScheduledTask` 文案已删 —— 别再把它装回来。 */}
-            {i18nService.t('retry')}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          onClick={onRetry}
+          // 底色在 hover 下不变（设计稿要求恒定 #8F5858）。2026-10-27 用户拍板
+          // 删掉整条禁用逻辑：限流（429）这类错误条上按钮曾被置灰，用户稍后
+          // 想自己重试也点不动 —— 这个入口是这一轮唯一的人工出口，任何置灰都等于
+          // 把它藏掉。按钮永远可点，载荷兜底见 CoworkSessionDetail 的
+          // retryActiveErrorOnce。
+          className="cowork-error-retry ml-auto flex shrink-0 items-center justify-center text-white transition-colors"
+          style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
+        >
+          {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板
+              「永远都是重试」—— 此前欠费 / 认证 / 模型类换成「去充值」「重新登录」
+              「切换模型」的那版已取消；2026-10-10 给输出长度上限开了唯一的例外
+              （换成「继续 / 新建对话」），当天即收回；2026-10-13 再开一个：
+              定时任务会话换**动作** —— 重跑那个任务（见 CoworkSessionDetail 的
+              errorBarCronJobId），因为重发普通对话轮不会投递钉钉、也不会留下任务记录。
+              ⚠️ 文案一律是这一句：2026-10-21 用户拍板**取消按场景换文案的口子**
+              （余额不足这类也一样，文案就是「重试」），原来的 retryLabel prop 与
+              `coworkErrorRerunScheduledTask` 文案已删 —— 别再把它装回来。 */}
+          {i18nService.t('retry')}
+        </button>
       </div>
       {detailText && (
         // 展开/收起沿用侧栏任务组的做法：grid-rows 0fr↔1fr 带过渡，内容不必卸载。

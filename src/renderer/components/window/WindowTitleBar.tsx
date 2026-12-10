@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 
 interface WindowTitleBarProps {
+  startupLocked?: boolean;
   isOverlayActive?: boolean;
   inline?: boolean;
   className?: string;
@@ -40,6 +41,7 @@ const reportWindowControlAction = (action: WindowControlAction): void => {
 };
 
 const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
+  startupLocked = false,
   isOverlayActive = false,
   inline = false,
   className = '',
@@ -50,7 +52,7 @@ const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const [state, setState] = useState<WindowState>(DEFAULT_STATE);
 
   useEffect(() => {
-    if (platform !== 'win32' || !electronWindow) {
+    if (startupLocked || platform !== 'win32' || !electronWindow) {
       return;
     }
 
@@ -71,7 +73,7 @@ const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       disposed = true;
       unsubscribe();
     };
-  }, [electronWindow, platform]);
+  }, [electronWindow, platform, startupLocked]);
 
   const handleMinimize = () => {
     reportWindowControlAction(WindowControlAction.Minimize);

@@ -23,6 +23,7 @@ import {
   localizeScheduledTaskDeliveryError,
   resolveScheduledTaskErrorDetail,
   shouldLoadRunSessionContent,
+  shouldShowRunDeliveryBadge,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -1082,5 +1083,77 @@ describe('shouldLoadRunSessionContent', () => {
     expect(
       shouldLoadRunSessionContent({ runStatus: 'success', sessionId: '   ', sessionKey: '' }),
     ).toBe(false);
+  });
+});
+
+/**
+ * [2026-12-04 现场] 数字员工对话里建的「每日韩语学习」（通知=默认播报摘要、没选
+ * 渠道）运行成功后，历史行挂着黄色「未投递 · 请重新连接钉钉」。那一轮没有任何
+ * 故障：模型跑完、结果已落对话，是引擎替用户自动挑了钉钉当投递目标、没发出去
+ * 才记的 not-delivered。run.deliveryChannel 是引擎推断的，不能作为「用户选过
+ * 渠道」的依据，所以本函数只认 task.delivery。
+ */
+describe('shouldShowRunDeliveryBadge', () => {
+  test('本案：announce + 未选渠道 + 未投递 → 不显示', () => {
+    expect(
+      shouldShowRunDeliveryBadge({ mode: DeliveryMode.Announce }, 'not-delivered'),
+    ).toBe(false);
+  });
+
+  test('没选渠道但引擎投递成功 → 绿标照常显示', () => {
+    expect(
+      shouldShowRunDeliveryBadge({ mode: DeliveryMode.Announce }, 'delivered'),
+    ).toBe(true);
+  });
+
+  test('不通知（none）的任务：未投递不显示，投递成功照常显示', () => {
+    expect(shouldShowRunDeliveryBadge({ mode: DeliveryMode.None }, 'not-delivered')).toBe(
+      false,
+    );
+    expect(shouldShowRunDeliveryBadge({ mode: DeliveryMode.None }, 'delivered')).toBe(true);
+  });
+
+  test('channel=last（最近会话）不算用户选过目标', () => {
+    expect(
+      shouldShowRunDeliveryBadge({ mode: DeliveryMode.Announce, channel: 'last' }, 'not-delivered'),
+    ).toBe(false);
+    expect(
+      shouldShowRunDeliveryBadge(
+        { mode: DeliveryMode.Announce, channel: '  ' },
+        'not-delivered',
+      ),
+    ).toBe(false);
+  });
+
+  test('用户明确选了渠道：未投递照旧显示（他要的通知没到，必须看得见）', () => {
+    expect(
+      shouldShowRunDeliveryBadge(
+        { mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'ou_123' },
+        'not-delivered',
+      ),
+    ).toBe(true);
+    // 只选渠道、没选会话：与「没选渠道」同等对待（2026-12-04 拍板）。
+    expect(
+      shouldShowRunDeliveryBadge(
+        { mode: DeliveryMode.Announce, channel: 'dingtalk-connector' },
+        'not-delivered',
+      ),
+    ).toBe(true);
+  });
+
+  test('delivered / not-delivered 以外的状态一律不显示（维持 2026-11-05 口径）', () => {
+    for (const status of ['unknown', 'not-requested', null, undefined, '']) {
+      expect(
+        shouldShowRunDeliveryBadge(
+          { mode: DeliveryMode.Announce, channel: 'dingtalk-connector', to: 'ou_123' },
+          status,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  test('delivery 缺席时按「没选渠道」处理', () => {
+    expect(shouldShowRunDeliveryBadge(undefined, 'not-delivered')).toBe(false);
+    expect(shouldShowRunDeliveryBadge(null, 'delivered')).toBe(true);
   });
 });

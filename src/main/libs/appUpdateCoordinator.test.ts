@@ -253,7 +253,7 @@ describe('AppUpdateCoordinator', () => {
     // 2026-11-04：测试服把 3.0.0 的 windowsX64 指到 /download-list 落地页，
     // 安装包传输层校验判 invalid-extension 抛错，整次检查失败，用户看不到新版本。
     Object.defineProperty(process, 'platform', { value: 'win32' });
-    const landingPageUrl = 'https://nextwork-test.maas.com.cn/download-list';
+    const landingPageUrl = 'https://konikoni-test.zoellent.com/download-list';
     mocks.fetch.mockResolvedValue({
       ok: true,
       json: async () => ({

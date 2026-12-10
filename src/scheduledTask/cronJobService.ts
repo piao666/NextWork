@@ -16,6 +16,7 @@ import {
   peekRecentOpenClawTokenProxyQuotaError,
 } from '../main/libs/openclawTokenProxy';
 import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
+import { ProductProfileNames } from '../shared/branding/product';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
 import type {
@@ -52,6 +53,7 @@ import {
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { createRunFilter } from './runFilter';
 import { resolveCronSessionTargetFix } from './sessionTargetPolicy';
+import { isCronAgentDeletedError } from './scheduledTaskOnlyErrorKeys';
 import { isScheduledTaskTimeoutFailure } from './timeoutFailure';
 import type {
   RunFilter,
@@ -505,6 +507,7 @@ type InternalScheduledTaskCandidate = {
 };
 
 const APP_DATA_PATH_ALIASES = [
+  ...Object.values(ProductProfileNames).map(profile => profile.data),
   'NextClaw',
   'LobsterAI',
   'NextWork',
@@ -530,24 +533,22 @@ const APP_DATA_ALIAS_PATTERN = APP_DATA_PATH_ALIASES
 //     engine never reads (2026-10-09 — the daily-log cron's own task text was
 //     one of the paths pointing the model at the old workspace).
 //
-// The `openclaw` group requires a `/state/` immediately after it, so an
-// already-current `openclaw-8.1/state` cannot match and this stays idempotent.
 const MAC_APP_DATA_PATH_RE = new RegExp(
-  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
+  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const WINDOWS_APP_DATA_PATH_RE = new RegExp(
-  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
+  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const LINUX_APP_DATA_PATH_RE = new RegExp(
-  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
+  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw(?:-[\\d.]+)?([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 
 export function normalizeScheduledTaskRuntimePaths(
   text: string,
-  appDataName = 'NextWork',
+  appDataName: string = ProductProfileNames.prod.data,
   engineHomeDirName = OPENCLAW_ENGINE_HOME_DIRNAME,
 ): string {
   if (!text) return text;
@@ -611,18 +612,25 @@ export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate):
  * `Skill history scan failed for <workspace>: ...`。这些是引擎写库的机器
  * 常量而非用户文案，与错误判据靠 code 的原则不冲突。
  *
+ * 成功/关闭两条按**前缀**认，不做全等：2026-12-04 扫描任务合并为全局一个之后
+ * （补丁 zzzzzzzz-openclaw-skill-history-scan-single-job-20261204），成功出口的
+ * summary 多了统计后缀，全等匹配认不出来，这批行就带着「任务已删除」标重新漏进
+ * 用户运行历史（2026-12-08 现场：每分钟一条 "skill history scan completed: ..."）。
+ *
  * 心跳/收藏审阅不在此列：那两个 monitor job 由引擎常驻收敛，没有「关掉开关
  * 即删 job」的出口，孤儿形态没有现场；发现再补，别先放大判面。
  */
-const SKILL_HISTORY_SCAN_RUN_SUMMARIES: ReadonlySet<string> = new Set([
+const SKILL_HISTORY_SCAN_RUN_SUMMARY_PREFIXES: readonly string[] = [
   'skill history scan completed',
   'skill history scan disabled',
-]);
+];
 
 function isOrphanedInternalRunEntry(entry: GatewayRunLogEntry): boolean {
   const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
   if (!summary) return false;
-  if (SKILL_HISTORY_SCAN_RUN_SUMMARIES.has(summary)) return true;
+  if (SKILL_HISTORY_SCAN_RUN_SUMMARY_PREFIXES.some(prefix => summary.startsWith(prefix))) {
+    return true;
+  }
   return summary.startsWith('Skill history scan failed for ');
 }
 
@@ -1347,6 +1355,10 @@ export class CronJobService {
   private interruptedRerunAttempts: Map<string, number> = new Map();
   /** [2026-11-27] 正在等延迟触发重跑的 job（去重：同一失败跳变只登记一次）。 */
   private pendingInterruptedReruns: Set<string> = new Set();
+  /** [2026-12-03] jobId → 上次因「执行员工已删除」停掉任务时，那一轮的运行时间
+   *  （job.state.lastRunAtMs）。见 shouldDisableForDeletedAgent：只凭 lastError 的文字
+   *  判断会误停 —— 引擎重新开启任务时只清连败计数、不清 lastError。进程内存态。 */
+  private deletedAgentDisabledRunAtMs: Map<string, number> = new Map();
   /** Synchronous jobId -> name cache, populated during polling. */
   private jobNameCache: Map<string, string> = new Map();
   /** Synchronous jobId → 任务钉住的模型（payload.model）。空串表示这个 job 没钉
@@ -1400,7 +1412,7 @@ export class CronJobService {
   constructor(deps: CronJobServiceDeps) {
     this.getGatewayClient = deps.getGatewayClient;
     this.ensureGatewayReady = deps.ensureGatewayReady;
-    this.appDataName = deps.appDataName?.trim() || 'NextWork';
+    this.appDataName = deps.appDataName?.trim() || ProductProfileNames.prod.data;
     this.getLedgerDb = deps.getLedgerDb ?? (() => null);
     this.onRateLimitRetriesExhausted = deps.onRateLimitRetriesExhausted;
     this.onRunTimeoutFailure = deps.onRunTimeoutFailure;
@@ -2644,6 +2656,7 @@ export class CronJobService {
     console.log(
       `[CronJobService] job ${job.id} run failed → auto-retry decision: `
       + `handled=${handled} rateLimit=${rateLimit} timedOut=${timedOut} `
+      + `agentDeleted=${isCronAgentDeletedError(lastError)} `
       + `errorKey=${errorKey ?? 'none'} lastErrorReason=${lastErrorReason ?? 'none'} `
       + `lastRunAtMs=${task.state.lastRunAtMs ?? 0} `
       + `lastError="${lastError.replace(/\s+/g, ' ').slice(0, 300)}"`,
@@ -2800,6 +2813,16 @@ export class CronJobService {
     // 关闭着的任务不动（六连败自动关闭后 enabled=false，从这条早退静默收场）。
     if (!job.enabled) return;
 
+    // [2026-12-03 用户拍板] 执行员工已删除：这一轮在调用模型之前就被拒绝，换模型
+    // 无济于事 —— 不走 Auto 兜底，直接把任务停掉（见 disableJobForDeletedAgent）。
+    if (this.shouldDisableForDeletedAgent(job, task)) {
+      this.disableJobForDeletedAgent(job, task);
+      return;
+    }
+    // 执行员工已删除但这一轮不是新发生的失败（任务已被重新开启、报错文字还留着）：
+    // 也不走下面的 Auto 兜底 —— 那会让它再切一次模型。连败计数照旧由引擎维护。
+    if (isCronAgentDeletedError(task.state.lastError)) return;
+
     const consecutiveErrors = task.state.consecutiveErrors;
     const lastStatus = task.state.lastStatus;
 
@@ -2892,6 +2915,10 @@ export class CronJobService {
       if (this.autoFallbackActionsInFlight.has(id)) return;
       const job = await this.getJobRaw(id);
       if (!job || !job.enabled) return;
+      // [2026-12-03 用户拍板] 执行员工已删除的任务不走 Auto 兜底（见
+      // maybeEngageAutoFallback 的同名早退）。手动重试入口照常放行到 cron.run，
+      // 那一轮会以同一句话失败，并由 poll 侧把任务停掉。
+      if (isCronAgentDeletedError(job.state.lastError)) return;
       if (job.payload?.kind !== PayloadKind.AgentTurn) return;
       const pinnedModel = (job.payload.model ?? '').trim();
       if (!pinnedModel) return;
@@ -3066,6 +3093,94 @@ export class CronJobService {
         }
       } catch (error) {
         console.warn(`[CronJobService] failed to disable job ${job.id} after exhaustion:`, error);
+      } finally {
+        this.autoFallbackActionsInFlight.delete(job.id);
+      }
+    })();
+  }
+
+  /**
+   * [2026-12-03 用户拍板] 定时任务归属的数字员工已被删除 → **直接停掉任务**。
+   *
+   * 现场（诊断包 e9832650）：任务归属的分身前一天被删，到点连败 4 次后触发
+   * 「自动更换模型重试」，第 5 次仍以 `cron job agent is unavailable` 失败。引擎
+   * 在调用模型之前就拒绝了这一轮，换模型救不了。
+   *
+   * 为什么是「停掉」而不是改派：数字员工有专门的人设、技能和操作指引，改派给
+   * 普通对话继续执行，表现会和之前不同，甚至无法返回期望结果。所以不改派、
+   * 不换模型，报错说明原因，任务保持停止直到用户自己改选执行员工。
+   *
+   * 「停掉」= 与六连败自动关闭同一种动作：开关拨到关闭（enabled=false），任务
+   * 配置、运行历史都保留，用户编辑任务改选执行员工后可手动重开。处于 Auto 兜底
+   * 阶段的（台账有记录）顺带把原模型写回去，与 disableJobAfterAutoFallbackExhausted
+   * 同款 —— 关闭期间模型名显示、以及重开后的起点都是「原来叫什么还是什么」。
+   *
+   * 幂等：已经关着的任务（上一跳已经处理过）不再动。
+   *
+   * ⚠️ 判据不能只看 lastError 的文字（2026-12-03 评审发现）：引擎在任务重新开启时
+   * 只清连败计数、**不清 lastError**（openclaw/src/cron/service/jobs.ts 的
+   * `patch.enabled === true` 分支）。用户按提示改选执行员工、重新开启后，lastError
+   * 仍是那句旧错误 —— 之后任务只要再跳一次状态（哪怕是跑成功了），只看文字就会
+   * 把它立刻再停掉。所以这里额外要求「这一轮是新发生的」：见
+   * shouldDisableForDeletedAgent。
+   */
+  private shouldDisableForDeletedAgent(job: GatewayJob, task: ScheduledTask): boolean {
+    if (!isCronAgentDeletedError(task.state.lastError)) return false;
+    // 必须是一次真实的失败：跑成功了（lastStatus=success）说明执行员工已经没问题。
+    if (task.state.lastStatus !== TaskStatus.Error) return false;
+    // 必须是停掉之后新发生的一轮：同一轮失败只处理一次。
+    const lastRunAtMs = task.state.lastRunAtMs;
+    if (typeof lastRunAtMs !== 'number') return true;
+    const handledRunAtMs = this.deletedAgentDisabledRunAtMs.get(job.id);
+    if (handledRunAtMs !== undefined && lastRunAtMs <= handledRunAtMs) return false;
+    return true;
+  }
+
+  private disableJobForDeletedAgent(job: GatewayJob, task: ScheduledTask): void {
+    if (!job.enabled) return;
+    if (this.autoFallbackActionsInFlight.has(job.id)) return;
+    this.autoFallbackActionsInFlight.add(job.id);
+    // 先记下这一轮：动作是异步的，落库前下一轮 poll 还会看到同一个失败跳变。
+    if (typeof task.state.lastRunAtMs === 'number') {
+      this.deletedAgentDisabledRunAtMs.set(job.id, task.state.lastRunAtMs);
+    }
+    console.warn(
+      `[CronJobService] job ${job.id} failed because its agent has been deleted `
+      + `→ disabling the task (switch off; config and history kept).`,
+    );
+    void (async () => {
+      try {
+        const db = this.ledgerDbOrNull();
+        const entry = db ? readAutoFallbackLedger(db, job.id) : null;
+        // 恢复原模型的补丁必须带上 timeoutSeconds：引擎对 payload 是逐字段合并，
+        // 没带的字段保留 —— 但 updateJob 收到的 input 会先过 toGatewayPayload，
+        // 只有写在这里的字段才会进补丁。漏了它，任务的超时设置就被清回默认值
+        //（2026-12-03 评审发现）。提示词同理，照旧带上当前值。
+        const base = job.payload?.kind === PayloadKind.AgentTurn ? job.payload : null;
+        await this.updateJob(job.id, {
+          enabled: false,
+          ...(entry && base
+            ? {
+              payload: {
+                kind: PayloadKind.AgentTurn,
+                message: base.message,
+                model: entry.originalModel,
+                ...(typeof base.timeoutSeconds === 'number'
+                  ? { timeoutSeconds: base.timeoutSeconds }
+                  : {}),
+              },
+            }
+            : {}),
+        });
+        if (db && entry) clearAutoFallbackLedger(db, job.id);
+        this.emitFullRefresh();
+      } catch (error) {
+        // 没停成就把这一轮的记录撤掉：否则这个任务以后再以同一句失败也不会被停。
+        if (typeof task.state.lastRunAtMs === 'number'
+          && this.deletedAgentDisabledRunAtMs.get(job.id) === task.state.lastRunAtMs) {
+          this.deletedAgentDisabledRunAtMs.delete(job.id);
+        }
+        console.warn(`[CronJobService] failed to disable job ${job.id} (agent deleted):`, error);
       } finally {
         this.autoFallbackActionsInFlight.delete(job.id);
       }

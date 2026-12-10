@@ -127,6 +127,7 @@ export const LibraryArtifactType = {
   Svg: 'svg',
   Image: 'image',
   Video: 'video',
+  Audio: 'audio',
   Mermaid: 'mermaid',
   Code: 'code',
   Markdown: 'markdown',
@@ -236,8 +237,10 @@ export const LibraryLocalFilesSessionId = 'library-local-files';
  *     入索引——nextppt 风格参考图曾随会话 read 结果入库，mtime=技能安装日，把
  *     当天任务组拖进旧日期桶（2026-11-09 环保 PPT 报障）。存量清理走主进程
  *     LibraryIndexService 启动时的一次性 purge，不依赖本重扫。
+ * v5：音频（.mp3/.wav/.m4a/.aac/.ogg/.flac）纳入可入库扩展名，历史上留在
+ *     工作目录里的音频文件靠这次全量重扫补进「我的文件」。
  */
-export const LIBRARY_INDEX_POLICY_VERSION = 4;
+export const LIBRARY_INDEX_POLICY_VERSION = 5;
 
 export const LibraryFavoriteScope = {
   LocalDevice: 'device',
@@ -255,7 +258,10 @@ const SPREADSHEET_EXTENSIONS = new Set([
 const IMAGE_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.svg',
 ]);
-const MEDIA_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
+const MEDIA_EXTENSIONS = new Set([
+  '.mp4', '.webm', '.mov',
+  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac',
+]);
 
 /**
  * 可预览 / 可入库的扩展名与对话产物检测器共用同一张表（见

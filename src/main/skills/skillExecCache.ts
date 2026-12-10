@@ -18,7 +18,7 @@ import path from 'path';
 const SKILL_EXEC_CACHE_DIR_NAME = 'skill-exec-cache';
 
 export function getSkillExecCacheRoot(userDataPath: string): string {
-  const appName = path.basename(path.resolve(userDataPath)) || 'NextWork';
+  const appName = path.basename(path.resolve(userDataPath)) || 'KoniKoni';
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA;
     if (localAppData) return path.join(localAppData, appName, SKILL_EXEC_CACHE_DIR_NAME);

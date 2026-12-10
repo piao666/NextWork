@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { resolveSkillHistoryScanMonitorSpecs } from "./skill-history-scan-monitor.js";
+import {
+  listSkillHistoryScanAgentIds,
+  resolveSkillHistoryScanMonitorSpecs,
+} from "./skill-history-scan-monitor.js";
 
 const AGENTS = {
   list: [
@@ -26,19 +29,20 @@ function configFor(historyScanIntervalDays: number | undefined, mode?: string) {
 }
 
 describe("resolveSkillHistoryScanMonitorSpecs", () => {
-  it("creates one job per canonical workspace at the configured interval", () => {
+  // 2026-12-04（用户拍板）：扫描任务合并为全局一个。此前每个工作区一个 job，周期相同时
+  // 触发时间相互错开，合计完成频率是周期的 N 倍（测试机 13 个工作区、1 分钟周期 ⇒
+  // 平均每 4~5 秒「完成」一次，每次都让客户端刷新提案列表）。
+  it("creates exactly one global job regardless of how many workspaces exist", () => {
     const specs = resolveSkillHistoryScanMonitorSpecs(configFor(3), {
       schedulerSeed: "test-seed",
     });
 
-    expect(specs.map(({ agentId }) => agentId)).toEqual(["main", "solo"]);
-    expect(specs.map(({ input }) => input.declarationKey)).toEqual([
-      "skill-history-scan:main",
-      "skill-history-scan:solo",
-    ]);
+    // 配置里有 main / ops / solo 三个分身、两个工作区：仍然只有一个任务。
+    expect(specs.map(({ agentId }) => agentId)).toEqual(["main"]);
+    expect(specs.map(({ input }) => input.declarationKey)).toEqual(["skill-history-scan:main"]);
     expect(specs[0]?.input).toMatchObject({
       name: "skill-history-scan-main",
-      displayName: "Skill history scan (main)",
+      displayName: "Skill history scan",
       enabled: true,
       payload: { kind: "skillHistoryScan" },
       schedule: {
@@ -49,6 +53,12 @@ describe("resolveSkillHistoryScanMonitorSpecs", () => {
       sessionTarget: "main",
       wakeMode: "next-heartbeat",
     });
+  });
+
+  it("still enumerates every distinct workspace for the single job to scan", () => {
+    // 任务只有一个，但执行时必须把所有工作区都扫到，否则分身的对话会漏扫。
+    // main 与 ops 共用一个目录 ⇒ 只算一个；solo 是另一个目录。
+    expect(listSkillHistoryScanAgentIds(configFor(3))).toEqual(["main", "solo"]);
   });
 
   it.each([1, 3, 7, 30])("converts an interval of %i days into everyMs", (days) => {

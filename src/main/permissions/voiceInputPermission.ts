@@ -2,6 +2,15 @@ import { systemPreferences } from 'electron';
 
 import type { VoiceInputPermissionHandlerOptions } from './types';
 
+export const RendererPermission = {
+  ClipboardRead: 'clipboard-read',
+  ClipboardWrite: 'clipboard-sanitized-write',
+  Media: 'media',
+} as const;
+
+const isClipboardPermission = (permission: string): boolean =>
+  permission === RendererPermission.ClipboardRead || permission === RendererPermission.ClipboardWrite;
+
 const isLocalhost = (hostname: string): boolean =>
   hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
 
@@ -59,8 +68,40 @@ export function registerVoiceInputPermissionHandler({
   isDev,
   startUrl,
 }: VoiceInputPermissionHandlerOptions): void {
+  const isTrustedClipboardRequest = (
+    webContents: Electron.WebContents | null,
+    requestUrl: string | undefined,
+    isMainFrame: boolean,
+  ): boolean => {
+    const mainWindow = getMainWindow();
+    if (!webContents || !mainWindow || mainWindow.webContents !== webContents || !isMainFrame) return false;
+
+    const mainUrl = webContents.getURL();
+    if (!isTrustedRendererMediaUrl(mainUrl, isDev, startUrl) || !requestUrl) return false;
+
+    try {
+      const requestingPage = new URL(requestUrl);
+      const mainPage = new URL(mainUrl);
+      requestingPage.hash = '';
+      mainPage.hash = '';
+      return requestingPage.href === mainPage.href;
+    } catch {
+      return false;
+    }
+  };
+
+  session.setPermissionCheckHandler((webContents, permission, _requestingOrigin, details) => (
+    isClipboardPermission(permission)
+    && isTrustedClipboardRequest(webContents, details.requestingUrl, details.isMainFrame)
+  ));
+
   session.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    if (permission !== 'media') {
+    if (isClipboardPermission(permission)) {
+      callback(isTrustedClipboardRequest(webContents, details.requestingUrl, details.isMainFrame));
+      return;
+    }
+
+    if (permission !== RendererPermission.Media) {
       callback(false);
       return;
     }

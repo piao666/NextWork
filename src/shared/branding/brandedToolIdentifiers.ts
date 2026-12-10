@@ -11,12 +11,13 @@
  * 已知工具翻译成产品显示名，未登记的至少抹掉内部品牌前缀。
  */
 import { getBrandedToolDisplayName } from '../toolDisplayName';
+import { ProductBrand } from './product';
 
 /** 形如 lobsterai_skin_manage 的标识符；前后都不能紧邻路径/标识符字符，避免误伤路径。 */
 const BRANDED_TOOL_IDENTIFIER_RE =
   /(?<![\w.\/\\-])(?:mcp_+)?(?:lobsterai|nextclaw|nextwork)(?:_+[a-z0-9]+)+(?![\w.\/\\-])/gi;
 
-const PUBLIC_BRAND_NAME = '企业AI工作台';
+const PUBLIC_BRAND_NAME = ProductBrand.Name;
 
 /** 未登记的工具标识符兜底：抹掉内部品牌前缀（含 mcp 前缀），不可原样透出。 */
 const stripBrandPrefix = (identifier: string): string => identifier.replace(

@@ -26,7 +26,7 @@ describe('EnginePreparingPanel', () => {
   test('carries the progress bar so the wait reads as progress, not a stall', () => {
     const html = renderToStaticMarkup(<EnginePreparingPanel />);
     expect(html).toContain('role="progressbar"');
-    expect(html).toContain('welcome/people.webp');
+    expect(html).toContain('common/loading-main.png');
   });
 
   test('shows one tip at a time, starting from the first', () => {

@@ -35,7 +35,7 @@ import {
   resolveSkillTelemetrySource,
   resolveSkillTelemetrySourceValue,
 } from "../skills/loading/source.js";
-import type { SkillSnapshot, SkillTelemetrySource, SkillUsagePath } from "../skills/types.js";
+import type { SkillEntry, SkillSnapshot, SkillTelemetrySource, SkillUsagePath } from "../skills/types.js";
 import { isPlainObject, truncateUtf16Safe } from "../utils.js";
 import { buildAdjustedParamsKey } from "./agent-tools.before-tool-call.state.js";
 import type {
@@ -461,13 +461,67 @@ export function findSkillUsageMatch(params: {
   const skillPaths = params.ctx?.skillsSnapshot?.resolvedSkills?.length
     ? skillInstructionPaths(params.ctx.skillsSnapshot)
     : materializedSkillInstructionPaths(params.ctx?.skillUsagePaths);
-  for (const candidate of readToolPathCandidates(params.toolParams, params.ctx)) {
+  const readCandidates = readToolPathCandidates(params.toolParams, params.ctx);
+  for (const candidate of readCandidates) {
     const match = skillPaths.get(candidate);
     if (match) {
       return match;
     }
   }
+  // 【2026-12-09 算法口径】上面那张表只有本轮被点名 / 路由选中的技能。路由超时
+  // （treating as no match）或在已有对话上追问时它是空的，而模型照样会读 SKILL.md
+  // —— 记账以「实际读取了哪个技能文件」为准，所以在完整清单里再找一次。
+  // 顺序是「先查指定的、查不到再查完整的」：读到的正是被指定的技能时结果与原来
+  // 一致；路由选中了 A、模型却改读 B 时，记到实际读取的 B。
+  // 完整清单每一轮都提供（见 attempt-setup），所以有无被指定的技能都能认出 B。
+  // 读取了但没被使用的技能由后面的 applied 判定挡在确认会话之外。
+  const loadedSkillPaths = loadedSkillInstructionPaths(params.ctx?.loadedSkillEntries);
+  if (loadedSkillPaths) {
+    for (const candidate of readCandidates) {
+      const match = loadedSkillPaths.get(candidate);
+      if (match) {
+        return match;
+      }
+    }
+  }
   return undefined;
+}
+
+/**
+ * 本轮实际加载的全部技能 → 「读取路径 → 技能」的匹配表。
+ *
+ * 与 `skillInstructionPaths` 同一种登记方式（原形态 + realpath 各占一个 key），只是
+ * 数据来源换成本轮加载的完整清单。清单为空时不建表（返回 undefined），避免每次
+ * 工具调用都白跑一趟。
+ */
+function loadedSkillInstructionPaths(
+  entries: SkillEntry[] | undefined,
+): Map<string, SkillUsageMatch> | undefined {
+  if (!entries?.length) {
+    return undefined;
+  }
+  const matches = new Map<string, SkillUsageMatch>();
+  for (const entry of entries) {
+    const skill = entry.skill;
+    const skillName = typeof skill.name === "string" ? skill.name.trim() : "";
+    if (!skillName) {
+      continue;
+    }
+    const match = resolvedSkillUsageMatch({ activation: "read", skill });
+    const filePath = typeof skill.filePath === "string" ? skill.filePath.trim() : "";
+    if (filePath) {
+      if (filePath.startsWith("node://")) {
+        matches.set(filePath, match);
+      } else if (path.isAbsolute(filePath)) {
+        registerSkillInstructionPath(matches, filePath, match);
+      }
+    }
+    const baseDir = typeof skill.baseDir === "string" ? skill.baseDir.trim() : "";
+    if (baseDir && path.isAbsolute(baseDir)) {
+      registerSkillInstructionPath(matches, path.resolve(baseDir, "SKILL.md"), match);
+    }
+  }
+  return matches;
 }
 
 export function emitSkillUsedDiagnostic(params: {

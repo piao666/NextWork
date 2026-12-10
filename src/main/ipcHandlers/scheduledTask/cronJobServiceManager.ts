@@ -1,5 +1,6 @@
 import { CronJobService, type ScheduledTaskSnapshotStore } from '../../../scheduledTask/cronJobService';
-import { APP_NAME } from '../../appConstants';
+import { ProductProfileNames } from '../../../shared/branding/product';
+import { APP_PROFILE } from '../../appConstants';
 
 type GatewayClientLike = {
   request: <T = Record<string, unknown>>(
@@ -10,6 +11,7 @@ type GatewayClientLike = {
 };
 
 export interface CronJobServiceDeps {
+  appDataName?: string;
   getOpenClawRuntimeAdapter: () => {
     getGatewayClient: () => GatewayClientLike | null;
     ensureReady: () => Promise<void>;
@@ -112,7 +114,7 @@ export function getCronJobService(): CronJobService {
     cronJobService = new CronJobService({
       getGatewayClient: () => adapter.getGatewayClient(),
       ensureGatewayReady: () => adapter.ensureReady(),
-      appDataName: APP_NAME,
+      appDataName: deps.appDataName ?? ProductProfileNames[APP_PROFILE].legacy[0],
       getLedgerDb: deps.getLedgerDb,
       onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
       onRunTimeoutFailure: deps.onRunTimeoutFailure,

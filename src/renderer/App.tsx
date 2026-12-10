@@ -60,6 +60,7 @@ import WelcomeDialog from './components/WelcomeDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import WindowTitleBar from './components/window/WindowTitleBar';
 import WorkshopView, { prefetchWorkshopHistory, prefetchWorkshopList } from './components/workshop/WorkshopView';
+import { shouldRefreshAfterHistoryScan } from '../shared/skills/workshop';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
@@ -301,7 +302,12 @@ const initPassRunningRef = useRef(false);
     // 【2026-12-01】「已审阅 N 个会话」的统计也在这里追上：它只会在扫描后变，
     // 扫描完成事件就是它唯一的变更信标，收到就把快照刷新 —— 用户下次进工坊
     // 第一帧看到的就是扫描后的新数字，不用等 historyStatus 往返。
-    const unsubscribeScanFinished = window.electron.skillWorkshop.onHistoryScanFinished(() => {
+    // 【2026-12-04 方案 A】空转扫描不预热：事件带上本次扫描的增量，三个数都是 0 说明
+    // 这次既没审会话也没出提案，列表与统计都不会变。此前无论有没有实际工作都预热一次，
+    // 测试机 13 个工作区 × 1 分钟周期时平均每 4~5 秒就打一次列表请求。判定统一走
+    // `shouldRefreshAfterHistoryScan`（引擎没给数字 = 未知 = 照旧刷新），与工坊页同一口径。
+    const unsubscribeScanFinished = window.electron.skillWorkshop.onHistoryScanFinished((scan) => {
+      if (!shouldRefreshAfterHistoryScan(scan)) return;
       void prefetchWorkshopList();
       void prefetchWorkshopHistory();
     });

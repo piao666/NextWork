@@ -822,12 +822,72 @@ export const SkillsProposalInspectParamsSchema = closedObject({
   proposalId: NonEmptyString,
 });
 
+/**
+ * 1127: Rollback-chain summary attached to proposal inspection. The frontend uses
+ * it as the only source for "can this version roll back, and to which version".
+ * `active` = last chain row not rolled back yet; `previous` = the row before it.
+ * `canRollback` mirrors the guards in the engine rollback function so the confirm
+ * dialog and the actual rollback never disagree.
+ */
+const SkillProposalRollbackChainEntrySchema = closedObject({
+  sequence: Type.Integer({ minimum: 1 }),
+  proposalId: NonEmptyString,
+  version: Type.Optional(NonEmptyString),
+  appliedAt: Type.Union([NonEmptyString, Type.Null()]),
+  rolledBackAt: Type.Union([NonEmptyString, Type.Null()]),
+});
+
+export const SkillProposalRollbackChainSummarySchema = closedObject({
+  entries: Type.Array(SkillProposalRollbackChainEntrySchema, { maxItems: 1_024 }),
+  active: Type.Optional(
+    closedObject({
+      sequence: Type.Integer({ minimum: 1 }),
+      proposalId: NonEmptyString,
+      version: Type.Optional(NonEmptyString),
+    }),
+  ),
+  previous: Type.Optional(
+    closedObject({
+      sequence: Type.Integer({ minimum: 1 }),
+      proposalId: NonEmptyString,
+      version: Type.Optional(NonEmptyString),
+    }),
+  ),
+  canRollback: Type.Boolean(),
+  target: Type.Optional(
+    closedObject({
+      sequence: Type.Integer({ minimum: 0 }),
+      proposalId: Type.String(),
+      version: Type.Optional(NonEmptyString),
+      isInitial: Type.Boolean(),
+    }),
+  ),
+});
+
+/**
+ * 1207 (product decision): the skill's current on-disk state, attached to proposal
+ * inspection. A rollback restores SKILL.md but never touches the proposal record
+ * (status stays `applied`; version and draft are unchanged), so without this the
+ * detail view looks identical before and after a rollback. Omitted when the skill
+ * has no rollback chain.
+ */
+export const SkillProposalCurrentSkillStateSchema = closedObject({
+  /** Whether the version this proposal produced has been rolled back. */
+  rolledBack: Type.Boolean(),
+  /** Current SKILL.md content on disk; omitted when the file is missing or unreadable. */
+  currentContent: Type.Optional(Type.String({ maxLength: 1_048_576 })),
+  /** Version label currently active; omitted when rolled back to the initial content. */
+  activeVersion: Type.Optional(NonEmptyString),
+});
+
 /** Full proposal inspection result used before apply/revise decisions. */
 export const SkillsProposalInspectResultSchema = closedObject({
   record: SkillProposalRecordSchema,
   revisionHash: Type.Optional(Sha256String),
   content: Type.String(),
   supportFiles: Type.Optional(Type.Array(SkillProposalSupportFileInputSchema, { maxItems: 64 })),
+  rollbackChain: Type.Optional(SkillProposalRollbackChainSummarySchema),
+  currentSkill: Type.Optional(SkillProposalCurrentSkillStateSchema),
 });
 
 /** Creates a proposal for a new skill. */

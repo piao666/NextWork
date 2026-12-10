@@ -398,6 +398,62 @@ function readLastAppliedAtMs(
  *
  * 缺表（老库懒建还没发生）⇒ 返回 0，调用方按「未达标」处理。
  */
+/**
+ * 【2026-12-09 算法口径】按对话查出「模型真正使用了哪些技能」。
+ *
+ * 口径：提案归属以**模型实际使用的技能**为准，不再由扫描模型按对话内容去猜。
+ * 「真正使用」= 读取过该技能的 SKILL.md，**并且**通过了 applied 判定
+ * （`applied_status = 'confirmed'`）。读取后放弃的（read-only / 未判定）不算。
+ * 一段对话真正使用了多个技能时，每个技能都返回，各自参与计数与进化。
+ *
+ * 键是对话的 `session_key`（形如 `agent:main:lobsterai:<id>`），与历史扫描列候选
+ * 会话时用的 sessionKey 同一种形态。同一段对话同一技能可能有多行（每轮一行），
+ * 这里按技能去重，每段对话每个技能只出现一次。
+ *
+ * 缺表（老库懒建还没发生）⇒ 返回空 Map。
+ */
+export function readConfirmedSkillsBySessionKey(
+  params: { sessionKeys: readonly string[] },
+  options: OpenClawStateDatabaseOptions = {},
+): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  if (params.sessionKeys.length === 0) {
+    return result;
+  }
+  const { database, kysely } = curatorDb(options);
+  if (!tableExists(database.db, "skill_usage_sessions")) {
+    return result;
+  }
+  const wanted = new Set(params.sessionKeys);
+  const rows = executeSqliteQuerySync(
+    database.db,
+    kysely
+      .selectFrom("skill_usage_sessions")
+      .select(["session_key", "skill_file"])
+      .where("applied_status", "=", "confirmed"),
+  ).rows;
+  // skill_file 是落库用的真实路径；技能名取它所在目录的目录名，与技能 key 一致。
+  const bySession = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const sessionKey = typeof row.session_key === "string" ? row.session_key.trim() : "";
+    if (!sessionKey || !wanted.has(sessionKey)) {
+      continue;
+    }
+    const skillFile = typeof row.skill_file === "string" ? row.skill_file : "";
+    const skillName = skillFile.split(/[\\/]/).filter(Boolean).at(-2) ?? "";
+    if (!skillName) {
+      continue;
+    }
+    const skills = bySession.get(sessionKey) ?? new Set<string>();
+    skills.add(skillName);
+    bySession.set(sessionKey, skills);
+  }
+  for (const [sessionKey, skills] of bySession) {
+    result.set(sessionKey, [...skills].sort());
+  }
+  return result;
+}
+
 export function readSkillConfirmedSessionCount(
   params: { skillFile: string },
   options: OpenClawStateDatabaseOptions = {},

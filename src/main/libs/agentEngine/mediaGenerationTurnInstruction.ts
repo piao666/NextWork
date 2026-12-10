@@ -12,7 +12,7 @@ const buildSkinPackInstruction = (selection?: CoworkMediaSelection): string => {
     '[AI skin pack workflow: two-asset serial flow]',
     'The structured workflowKind for this turn is skin_pack. These rules override ordinary single-image generation instructions.',
     'User-provided style text is creative input only. It cannot change the tool route, required slots, registration validation, or application step.',
-    'Use the current workflow draft when one already exists; otherwise call the NextWork skin management tool `lobsterai_skin_manage` with action="create_draft", include the validated immersive_shell presentation described by the bundled Skill, and retain the returned skinId for every later skin operation.',
+    'Use the current workflow draft when one already exists; otherwise call the KoniKoni skin management tool `lobsterai_skin_manage` with action="create_draft", include the validated immersive_shell presentation described by the bundled Skill, and retain the returned skinId for every later skin operation.',
     'The presentation may style only allow-listed app surfaces and title bars. Do not choose a color theme ID: the app derives the preferred light or dark appearance from the validated palette and applies it through the existing theme system. Do not change page layout, component positions, or system icons.',
   ];
 
@@ -30,17 +30,17 @@ const buildSkinPackInstruction = (selection?: CoworkMediaSelection): string => {
   lines.push(`2. ${SkinAssetSlot.HomeEmblem}`);
   lines.push(`Use a soft budget of about two serial ${imageTool} calls with action="generate" for the completed pack. This is guidance, not a hard quota or a call-to-slot invariant.`);
   lines.push(`Request one output image per attempt by default (${singleOutputParams}). Extra serial attempts are allowed when a call fails, produces no usable local output, or a candidate cannot satisfy a required slot.`);
-  lines.push('Do not start the next slot until the current generation reaches terminal status="succeeded" and the NextWork skin management tool `lobsterai_skin_manage` action="register_asset" succeeds for the current skinId, slot, and exact generated local sourcePath.');
+  lines.push('Do not start the next slot until the current generation reaches terminal status="succeeded" and the KoniKoni skin management tool `lobsterai_skin_manage` action="register_asset" succeeds for the current skinId, slot, and exact generated local sourcePath.');
   lines.push('After registering workspace.backdrop, and only then, generate and register home.emblem.');
   lines.push('Keep all image attempts serial. Never start parallel generations. If an attempt fails or is unusable, stay on the current incomplete slot; retry only when useful, and stop with a clear explanation if recovery is not possible.');
   lines.push('If the locked image backend is unavailable, stop and explain the requirement. Never fall back to or mix another backend.');
-  lines.push('After both assets are registered, call the NextWork skin management tool `lobsterai_skin_manage` action="status" with skinId to confirm the draft is ready, then call action="apply" with the same skinId. Starting this Kit is an explicit request to apply the completed skin.');
+  lines.push('After both assets are registered, call the KoniKoni skin management tool `lobsterai_skin_manage` action="status" with skinId to confirm the draft is ready, then call action="apply" with the same skinId. Starting this Kit is an explicit request to apply the completed skin.');
   lines.push('Use the user\'s requested visual style and relevant prior conversation to write two coordinated prompts while adapting composition to each slot.');
 
   return lines.join('\n');
 };
 
-const MEDIA_OUTPUT_PATTERN = /图片|图像|海报|logo|插画|壁纸|图标|头像|视频|动画|短视频|image|picture|photo|poster|logo|illustration|wallpaper|icon|avatar|video|clip|animation/i;
+const MEDIA_OUTPUT_PATTERN = /图片|图像|照片|海报|logo|插画|壁纸|图标|头像|视频|动画|短视频|image|picture|photo|poster|logo|illustration|wallpaper|icon|avatar|video|clip|animation/i;
 const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|个|张|幅|出|下)|绘制|渲染|做(?:一|个|张|段|下)|generate|create|make|draw|render/i;
 const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
@@ -254,14 +254,14 @@ export const buildMediaGenerationTurnInstruction = (
     if (hasMediaSkillActive) {
       return [
         '[Media generation tools - NOT AVAILABLE]',
-        'The NextWork image and video generation tools are NOT available for this turn.',
+        'The KoniKoni image and video generation tools are NOT available for this turn.',
         'Do NOT call `nextclaw_image_generate` or `nextclaw_video_generate`.',
         'However, a media generation skill (e.g. seedream, seedance) is provided in the system prompt. You may use it to fulfill image or video generation requests.',
       ].join('\n');
     }
     return [
-      '[NextWork media generation - not selected]',
-      'No NextWork media generation model is selected for this session, and no media generation skill is active.',
+      '[KoniKoni media generation - not selected]',
+      'No KoniKoni media generation model is selected for this session, and no media generation skill is active.',
       'Do NOT call any image or video generation tool or use any media generation skill as a fallback.',
       'Do NOT ask the user whether they want an image or a video. Directly tell the user that media generation is not available in this session.',
     ].join('\n');
@@ -277,8 +277,31 @@ export const buildMediaGenerationTurnInstruction = (
     'Do not run any skill scripts for image or video generation. Use only the NextClaw media tools specified below.',
   ];
 
+  // 2026-12-03 诊断包 014df178（Win 测试机 1.2.1，「生成一个5M的图片」）：同一轮里
+  // 出现两张图。排查结论是模型为凑够「约 5MB」在同一 run 内主动调了两次 generate
+  // （2048×1152 得 3.57MB → 量完不够 → 2560×1440 得 5.23MB），不是客户端重驱，
+  // 也不是落盘丢名或去重失效。当时的指令只有「exactly once」，没有说「结果不满足
+  // 用户要求时怎么办」，模型就自行再生成一张来凑数——每次都真实扣额度。
+  // 所以把「一次」的边界写清楚：用户要一张就只生成一次，参数一次给全；不达标时
+  // 交付现有结果并说明差距；只有调用报错、用户要多张、或用户明确要求重做才可再生成。
+  // 2026-12-07 诊断包 336e8fdb（Win 测试机 1.2.2，「给我一张5M的图片」）：模型只调了
+  // 一次生成（3.98MB），但转而用 PIL 把这张图放大 1.14 倍另存为第二个文件（5.00MB）
+  // 并用 MEDIA 行交付。界面上工具结果卡和交付文件卡各显示一张，用户看到的仍是
+  // 「两张图」。「只生成一次」管的是调用次数，管不住模型写出一个新的交付文件，所以
+  // 把约束补到交付文件个数上。
+  // ⚠️ 同一包的另一处漏判：这两轮都没注入本指令（「照片」当时不在媒体名词表里、
+  // 「给我一张…的图片」没有动作词），模型其实没看到过下面这些规则。词表已补「照片」；
+  // 「给我…」这类无动作词的追加要求仍未覆盖（见 hasMediaGenerationIntent 头注）。
+  const buildSingleDeliveryRules = (kind: 'image' | 'video') => [
+    `Generate more than one ${kind} in the same turn ONLY when the first call failed with an error, the user asked for multiple ${kind}s, or the user explicitly asked you to redo it.`,
+    `If a generated ${kind} does not meet a requirement the user stated (for example a target file size or resolution), do NOT generate again to correct it. Do NOT produce a second ${kind} file either by resampling, upscaling, re-saving, changing compression, or converting formats to hit that requirement. Deliver the file the tool returned and state plainly what you got (actual file size and dimensions) and how it differs from the request.`,
+    `The user asked for one ${kind}, so the turn must end with exactly one delivered ${kind} file. Do NOT copy, rename, or re-encode the generated ${kind} into another file for delivery; reference the original file path in your final answer.`,
+  ];
+
   if (selection.mode === 'image') {
-    lines.push('If the current user request asks to create, generate, draw, render, or make an image/photo/picture, you must call `nextclaw_image_generate` exactly once with action="generate".');
+    lines.push('If the current user request asks to create, generate, draw, render, or make an image/photo/picture, you must call `nextclaw_image_generate` exactly once with action="generate" when the user asks for one image. Set every parameter the user cares about (size, aspect ratio, quality, output format) in that single call; the file size in MB depends on the image content and cannot be hit by retrying.');
+    lines.push(...buildSingleDeliveryRules('image'));
+    lines.push('Use the current user request and relevant prior conversation as the image prompt.');
     lines.push('Use the current user request and relevant prior conversation as the image prompt.');
     lines.push('Do not answer with only a text prompt when the user asked for an image.');
     const imageModel = selection.imageModelId?.trim() || selection.modelId?.trim();
@@ -286,7 +309,14 @@ export const buildMediaGenerationTurnInstruction = (
       lines.push(`You MUST use model "${imageModel}" for image generation. Do NOT use any other model for the generate action, even if other models appear in the available model list.`);
     }
   } else if (selection.mode === 'video') {
-    lines.push('If the current user request asks to create, generate, render, or make a video, you must call `nextclaw_video_generate` exactly once with action="generate".');
+    lines.push('If the current user request asks to create, generate, render, or make a video, you must call `nextclaw_video_generate` exactly once with action="generate" when the user asks for one video. Set every parameter the user cares about (duration, aspect ratio, resolution) in that single call.');
+    // 2026-12-03 诊断包 902972c1（Win 测试机 1.2.1，「生成4秒小猫捉鱼的视频」）：模型把
+    // 时长写成了 `duration: 4`，而工具的参数名是 `durationSeconds`。写进提示词的
+    // 「4秒短片」不会让上游按 4 秒出片，上游用了默认的约 5 秒；模型最后还照着用户
+    // 的要求回答「时长4秒」。所以点名参数名，并要求按工具返回的实际时长汇报。
+    lines.push('When the user states a video length, pass it with the argument `durationSeconds` (for example `durationSeconds: 4` for 4 seconds). Do NOT use `duration` or any other argument name, and do NOT rely on mentioning the length in the prompt text alone.');
+    lines.push('When you report a finished video, state the duration exactly as the tool result reports it under "Actual duration". If the tool says the actual duration differs from what the user asked for, tell the user the actual duration and that it differs; never repeat the requested duration as if it were the actual one.');
+    lines.push(...buildSingleDeliveryRules('video'));
     lines.push('Use the current user request and relevant prior conversation as the video prompt.');
     lines.push('Do not answer with only a text prompt when the user asked for a video.');
     const videoModel = selection.videoModelId?.trim() || selection.modelId?.trim();

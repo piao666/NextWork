@@ -6,8 +6,8 @@ import os from 'os';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
-import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { CoworkErrorI18nKey } from '../common/coworkErrorClassify';
+import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 // 引擎的记账标记判据（`delivery-mirror` / `gateway-injected` 不是模型名）。
 // 本文件只用它来**识别并跳过**这类值，不产生任何新语义。定义与判据见该文件头。
 import { isOpenClawBookkeepingModel } from '../common/openclawModelMarkers';
@@ -103,18 +103,8 @@ import { sanitizeUserVisibleBrandText } from './libs/userVisibleBranding';
 const VISIBLE_SESSION_PREDICATE =
   "(s.parent_session_id IS NULL OR COALESCE(s.fork_mode, 'none') <> 'none')";
 
-const DEFAULT_PROJECT_DIR_CANDIDATES = [
-  path.join(os.homedir(), 'NextWork', 'project'),
-  path.join(os.homedir(), 'nextwork', 'project'),
-  path.join(os.homedir(), 'NextClaw', 'project'),
-  path.join(os.homedir(), 'nextclaw', 'project'),
-  path.join(os.homedir(), 'lobsterai', 'project'),
-];
-
-// Default working directory for new users
-const getDefaultWorkingDirectory = (): string => {
-  return DEFAULT_PROJECT_DIR_CANDIDATES[0];
-};
+// The default is a storage contract, not the user-facing brand name.
+const getDefaultWorkingDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
 
 const TASK_WORKSPACE_CONTAINER_DIR = '.lobsterai-tasks';
 
@@ -578,6 +568,20 @@ export interface CoworkMessageMetadata {
    * idle，被打断的轮因此永远扫不到。正常跑完的轮、被应用打断的轮都没有这个字段。
    */
   stoppedByUser?: boolean;
+  /**
+   * 这一轮是**被应用退出打断**的（2026-12-03 诊断包 26081fbc 配套）。
+   *
+   * 与 stoppedByUser 是一对互斥的孪生：那个记「用户本意」，这个记「被动打断」。
+   * 只由退出流程（stopAllSessions → stopSession(…, 'app-quit')）写在本轮的 **user 消息**上。
+   *
+   * 为什么形状判据不够：启动对账原先只认「尾部是 tool_use / 已收尾 thinking」，前提是这一轮
+   * 已经落了半成品。可模型请求发出去到第一个字回来之间可能很久，这期间库里本轮只有那条
+   * user 消息 —— 在这里被打断，尾部就是 user 自己，形状上与「刚发出去、还没开始跑」没有
+   * 区别。本案「你好」引擎 14:09:05 发出请求、14:09:40 用户退出，零产出，重开两次毫无提示。
+   */
+  cutOffByAppQuit?: boolean;
+  /** 被应用退出打断的那一刻（cutOffByAppQuit 配套）。补标的报错用它当时间戳，耗时不含停机时间。 */
+  cutOffAt?: number;
   /** 工具调用参数还在流式生成中（引擎 phase: input_delta，上游同名字段）。 */
   isGenerating?: boolean;
   /** 参数流式期间的实时 +N/-N 行数（引擎 input_delta 事件 diff 字段）。 */
@@ -951,9 +955,11 @@ export class CoworkStore {
    * 默认落 'local'（未登录），不传回调的调用方（测试、离线脚本）保持原行为。
    */
   private readonly getOwnerAccountKey: () => string;
+  private readonly defaultWorkingDirectory: string;
 
-  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string }) {
+  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string; defaultWorkingDirectory?: string }) {
     this.db = db;
+    this.defaultWorkingDirectory = options?.defaultWorkingDirectory ?? getDefaultWorkingDirectory();
     this.getOwnerAccountKey = options?.getOwnerAccountKey ?? (() => LOCAL_ACCOUNT_OWNER_KEY);
     this.sessionProjectionNotifications = new SessionProjectionNotifications({
       runTransaction: operation => this.db.transaction(operation)(),
@@ -2277,10 +2283,14 @@ this.writeSessionProjections([id], () => {
    * 这一轮**没有任何东西会替用户补跑**（manuallyStoppedSessions 等全是进程内存，重启
    * 即空），重试是唯一出路，所以必须给出入口。
    *
-   * 被打断的两种尾部形状：
+   * 被打断的三种尾部形态：
    *   A. tool_use 结尾 —— 进程死在工具还在跑的时候；
    *   B. thinking 结尾且这段思考已收尾 —— 模型卡在「想好了要干什么」与「真的去干」
-   *      之间（本案 18:24:48 → 18:26:37 那一分半，若退出再早几秒就是这个形状）。
+   *      之间（本案 18:24:48 → 18:26:37 那一分半，若退出再早几秒就是这个形状）；
+   *   C. user 结尾且带 `cutOffByAppQuit`（2026-12-03 诊断包 26081fbc）—— 模型请求发出去后
+   *      一个字都没回来，进程就被退出打断了。前两种靠形状认；这一种形状上与「刚发出去、
+   *      还没开始跑」没有区别，所以由退出流程当场在 user 消息上落标记（适配器的
+   *      markTurnCutOffByAppQuit），这里只认标记。
    *
    * 排除面，每一项对应一种「尾部没有正文、但不该报错」的形态：
    *   - 本轮带 `stoppedByUser`：用户亲手点停止 —— 是用户的本意，不是故障；
@@ -2314,11 +2324,18 @@ this.writeSessionProjections([id], () => {
           LIMIT 1
         )
         AND (
-          SELECT m.type FROM cowork_messages m
-          WHERE m.session_id = s.id
-          ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
-          LIMIT 1
-        ) IN ('tool_use', 'assistant', 'system')
+          (
+            SELECT m.type FROM cowork_messages m
+            WHERE m.session_id = s.id
+            ORDER BY COALESCE(m.sequence, m.created_at) DESC, m.created_at DESC, m.ROWID DESC
+            LIMIT 1
+          ) IN ('tool_use', 'assistant', 'system')
+          OR EXISTS (
+            SELECT 1 FROM cowork_messages m
+            WHERE m.session_id = s.id AND m.type = 'user'
+              AND m.metadata LIKE '%"cutOffByAppQuit":true%'
+          )
+        )
       `,
     );
     for (const { id: sessionId } of sessions) {
@@ -2394,7 +2411,17 @@ this.writeSessionProjections([id], () => {
       legacyNoticeId = last.id;
       interruptedAt = before.timestamp;
     } else if (!isInterruptedShape(last)) {
-      return null;
+      // 形态 C（2026-12-03 诊断包 26081fbc）：尾部就是本轮的 user 消息 —— 模型请求发出去后
+      // 一个字都没回来，进程就被退出打断了。靠退出流程当场落在 user 消息上的
+      // cutOffByAppQuit 认，不靠形状。没有这个标记的 user 尾部一律不动：那可能只是
+      // 「刚发出去、还没开始跑」，不是被打断。
+      if (last.type !== 'user' || last.metadata?.cutOffByAppQuit !== true) return null;
+      // 形态 C 的定义就是「user 之后一条消息都没有」，尾部是 user 时这一条自然成立。
+      // 被打断的时刻取退出流程当场记下的 cutOffAt；没有就退回 user 消息的时间戳。
+      const cutOffAt = last.metadata?.cutOffAt;
+      interruptedAt = typeof cutOffAt === 'number' && Number.isFinite(cutOffAt) && cutOffAt >= last.timestamp
+        ? cutOffAt
+        : last.timestamp;
     }
 
     // 排除面扫的是「灰字之前」的本轮消息：灰字自己只有 kind、没有别的，不必扫；
@@ -2779,7 +2806,7 @@ this.writeSessionProjections([id], () => {
       timestamp: row.created_at,
       preview: getCoworkRailPreview(
         row.preview_content,
-        row.type === 'user' ? `Turn ${index + 1}` : 'NextWork',
+        row.type === 'user' ? `Turn ${index + 1}` : 'KoniKoni',
         COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
       ),
       contentLen: row.content_len,
@@ -3437,7 +3464,7 @@ this.writeSessionProjections([id], () => {
     }
 
     return {
-      workingDirectory: cfg.get('workingDirectory') || getDefaultWorkingDirectory(),
+      workingDirectory: cfg.get('workingDirectory') || this.defaultWorkingDirectory,
       systemPrompt: getDefaultSystemPrompt(),
       executionMode: 'local' as CoworkExecutionMode,
       agentEngine: 'openclaw' as CoworkAgentEngine,

@@ -15,8 +15,15 @@
  *  - 只收紧最大的一条空白带，且上下两侧各至少有 2 个节点；
  *  - 整体平移（下方元素坐标同减一个数），图内相对几何不变；穿过空白带的竖线只缩短，
  *    不会新增交叉或穿框；贴在竖线旁的标签上移一半，仍在线段中点附近。
+ *
+ * 竖向流程图（2026-12-08 用户要求，「公司组织架构图」集团 → … → 项目组）：节点从上到下一列排、
+ * 相邻节点用竖直箭头连时，模型照通用「垂直间距 60」把每根箭头都画成 60px。这类图另走一条：
+ * 竖直箭头段多于水平箭头段时，**每一条**只有竖直箭头穿过的空白带都收到
+ * max(CanvasVerticalFlowGeometry.BareArrowLengthPx, 带里标签文字长度 + LabelClearancePx)。只缩短、
+ * 不拉长；带里的标签移到收紧后的线段中点。上面的取窄条件同样适用。
  */
 
+import { CanvasVerticalFlowGeometry } from '../../../shared/canvas/constants';
 import {
   buildInheritedMarkerLookup,
   MARKER_END_ATTR_RE,
@@ -29,7 +36,7 @@ type Point = [number, number];
 
 export type FlowRowCompactResult = {
   code: string;
-  /** 收紧的空白带数（每张 SVG 至多 1）。 */
+  /** 收紧的 SVG 张数（每张至多计 1；竖向流程图一张里可能同时收紧多条空白带）。 */
   fixed: number;
 };
 
@@ -37,6 +44,11 @@ export type FlowRowCompactResult = {
 export const ROW_GAP_TARGET_PX = 56;
 /** 少于这个数不动，避免为几像素改写整张图。 */
 const MIN_SHIFT_PX = 12;
+/** 竖向流程图逐段收紧时，单段少于这个数不动（只差几像素的段不必改写）。 */
+const MIN_VERTICAL_FLOW_SHIFT_PX = 4;
+/** 竖向流程图至少这么多个节点、这么多段竖直箭头才按竖向主链收紧。 */
+const VERTICAL_FLOW_MIN_NODES = 3;
+const VERTICAL_FLOW_MIN_ARROWS = 2;
 /** 分支标签离竖线多远仍算「挂在这根线上」。 */
 const ATTACHED_LABEL_MAX_DX_PX = 48;
 /** 节点的尺寸范围（与几何校验对节点的认定同量级）；更大的矩形当背景容器。 */
@@ -93,7 +105,7 @@ const rangesOf = (svg: string, re: RegExp): Array<[number, number]> => {
   return ranges;
 };
 
-type TextItem = { span: Span; offset: number };
+type TextItem = { span: Span; offset: number; width: number };
 type VerticalSegment = { x: number; top: number; bottom: number };
 
 type Layout = {
@@ -104,6 +116,8 @@ type Layout = {
   nodes: Span[];
   texts: TextItem[];
   verticals: VerticalSegment[];
+  /** 带箭头连线里的水平段数（判断主链是不是竖向的）。 */
+  horizontalArrows: number;
 };
 
 /** 解析一张 SVG；遇到处理不了的写法返回 null（整张不动）。 */
@@ -115,13 +129,14 @@ const readLayout = (svg: string, viewBoxW: number, viewBoxH: number): Layout | n
   const skipped = (offset: number) => skip.some(([from, to]) => offset >= from && offset < to);
   const inheritsArrow = buildInheritedMarkerLookup(svg, MARKER_END_ATTR_RE);
 
-  const layout: Layout = { blocks: [], containers: [], nodes: [], texts: [], verticals: [] };
+  const layout: Layout = { blocks: [], containers: [], nodes: [], texts: [], verticals: [], horizontalArrows: 0 };
   const addConnector = (points: Point[]) => {
     for (let i = 0; i + 1 < points.length; i += 1) {
       const [[ax, ay], [bx, by]] = [points[i], points[i + 1]];
       if (Math.abs(ax - bx) <= EPS && Math.abs(ay - by) > EPS) {
         layout.verticals.push({ x: ax, top: Math.min(ay, by), bottom: Math.max(ay, by) });
       } else {
+        if (Math.abs(ay - by) <= EPS && Math.abs(ax - bx) > EPS) layout.horizontalArrows += 1;
         layout.blocks.push(spanOf([points[i], points[i + 1]]));
       }
     }
@@ -187,6 +202,7 @@ const readLayout = (svg: string, viewBoxW: number, viewBoxH: number): Layout | n
       // 基线写法不确定（central / 默认），上下各留余量，宁可算大。
       layout.texts.push({
         offset: match.index,
+        width,
         span: { left, right: left + width, top: y - fontSize, bottom: y + fontSize * 0.6 },
       });
     }
@@ -206,9 +222,70 @@ const findGaps = (blocks: Span[]): Array<{ start: number; end: number }> => {
   return gaps;
 };
 
-type CompactPlan = { gapStart: number; gapEnd: number; shift: number; attachedTextOffsets: Set<number> };
+/** 一条要收紧的空白带：带底以下整体上移 shift；带里挂在竖线旁的标签移到收紧后的带中点。 */
+type GapCut = { gapStart: number; gapEnd: number; shift: number; attachedTextOffsets: Set<number> };
+type CompactPlan = { cuts: GapCut[] };
 
-const planCompaction = (layout: Layout): CompactPlan | null => {
+/**
+ * 一条空白带能不能收紧：竖直箭头要么不碰它、要么从带顶贯穿到带底；带里的文字只能是贴着这些竖线的
+ * 标签；背景容器要么整个包住它、要么不碰它。可以收紧时返回挂在竖线旁的标签，否则返回 null。
+ */
+const checkGap = (layout: Layout, gap: { start: number; end: number }): TextItem[] | null => {
+  // 竖直箭头线段：要么不碰空白带，要么从带顶贯穿到带底（换行线）；停在带里的不动。
+  const crossing: VerticalSegment[] = [];
+  for (const segment of layout.verticals) {
+    if (segment.bottom <= gap.start + EPS || segment.top >= gap.end - EPS) continue;
+    if (segment.top > gap.start + EPS || segment.bottom < gap.end - EPS) return null;
+    crossing.push(segment);
+  }
+  if (crossing.length === 0) return null;
+
+  // 锚点落在带里的文字只能是贴着换行线的分支标签，跟着线段中点移动。锚点在带外的文字
+  // （如第二行横线上方的「是」，字身探进带底几像素）按锚点归属跟着上 / 下两部分走。
+  const attached: TextItem[] = [];
+  for (const text of layout.texts) {
+    const { span } = text;
+    const anchorY = (span.top + span.bottom) / 2;
+    if (anchorY <= gap.start + EPS || anchorY >= gap.end - EPS) continue;
+    const near = crossing.some(segment => {
+      const dx = Math.max(span.left - segment.x, segment.x - span.right, 0);
+      return dx <= ATTACHED_LABEL_MAX_DX_PX;
+    });
+    if (!near) return null;
+    attached.push(text);
+  }
+  // 背景容器必须整个包住空白带（跟着变矮），不能只伸进一半。
+  for (const container of layout.containers) {
+    const touches = container.bottom > gap.start + EPS && container.top < gap.end - EPS;
+    if (touches && (container.top > gap.start + EPS || container.bottom < gap.end - EPS)) return null;
+  }
+  return attached;
+};
+
+/** 竖直箭头段多于水平箭头段，且节点、竖直箭头都够数：主链是竖向的。 */
+const isVerticalFlow = (layout: Layout): boolean => layout.nodes.length >= VERTICAL_FLOW_MIN_NODES
+  && layout.verticals.length >= VERTICAL_FLOW_MIN_ARROWS
+  && layout.verticals.length > layout.horizontalArrows;
+
+/** 竖向流程图：每一条只有竖直箭头穿过的空白带都收到「短箭头」长度（有标签时按标签长度加长）。 */
+const planVerticalFlowCompaction = (layout: Layout): CompactPlan | null => {
+  const cuts: GapCut[] = [];
+  for (const gap of findGaps(layout.blocks)) {
+    const attached = checkGap(layout, gap);
+    if (!attached) continue;
+    const labelLength = attached.reduce((longest, text) => Math.max(longest, text.width), 0);
+    const target = labelLength > 0
+      ? Math.max(CanvasVerticalFlowGeometry.BareArrowLengthPx, Math.ceil(labelLength + CanvasVerticalFlowGeometry.LabelClearancePx))
+      : CanvasVerticalFlowGeometry.BareArrowLengthPx;
+    const shift = Math.floor(gap.end - gap.start - target);
+    if (shift < MIN_VERTICAL_FLOW_SHIFT_PX) continue;
+    cuts.push({ gapStart: gap.start, gapEnd: gap.end, shift, attachedTextOffsets: new Set(attached.map(text => text.offset)) });
+  }
+  return cuts.length > 0 ? { cuts } : null;
+};
+
+/** 横排流程图两行之间：只收紧最大的那一条空白带，收到 ROW_GAP_TARGET_PX。 */
+const planRowCompaction = (layout: Layout): CompactPlan | null => {
   if (layout.nodes.length < 4 || layout.verticals.length === 0) return null;
   const gap = findGaps(layout.blocks).sort((a, b) => (b.end - b.start) - (a.end - a.start))[0];
   if (!gap) return null;
@@ -219,36 +296,14 @@ const planCompaction = (layout: Layout): CompactPlan | null => {
   const below = layout.nodes.filter(node => node.top >= gap.end - EPS).length;
   if (above < 2 || below < 2) return null;
 
-  // 竖直箭头线段：要么不碰空白带，要么从带顶贯穿到带底（换行线）；停在带里的不动。
-  const crossing: VerticalSegment[] = [];
-  for (const segment of layout.verticals) {
-    if (segment.bottom <= gap.start + EPS || segment.top >= gap.end - EPS) continue;
-    if (segment.top > gap.start + EPS || segment.bottom < gap.end - EPS) return null;
-    crossing.push(segment);
-  }
-  if (crossing.length === 0) return null;
-
-  // 锚点落在带里的文字只能是贴着换行线的分支标签，跟着线段中点上移一半。锚点在带外的文字
-  // （如第二行横线上方的「是」，字身探进带底几像素）按锚点归属跟着上 / 下两部分走。
-  const attachedTextOffsets = new Set<number>();
-  for (const text of layout.texts) {
-    const { span } = text;
-    const anchorY = (span.top + span.bottom) / 2;
-    if (anchorY <= gap.start + EPS || anchorY >= gap.end - EPS) continue;
-    const near = crossing.some(segment => {
-      const dx = Math.max(span.left - segment.x, segment.x - span.right, 0);
-      return dx <= ATTACHED_LABEL_MAX_DX_PX;
-    });
-    if (!near) return null;
-    attachedTextOffsets.add(text.offset);
-  }
-  // 背景容器必须整个包住空白带（跟着变矮），不能只伸进一半。
-  for (const container of layout.containers) {
-    const touches = container.bottom > gap.start + EPS && container.top < gap.end - EPS;
-    if (touches && (container.top > gap.start + EPS || container.bottom < gap.end - EPS)) return null;
-  }
-  return { gapStart: gap.start, gapEnd: gap.end, shift, attachedTextOffsets };
+  const attached = checkGap(layout, gap);
+  if (!attached) return null;
+  return { cuts: [{ gapStart: gap.start, gapEnd: gap.end, shift, attachedTextOffsets: new Set(attached.map(text => text.offset)) }] };
 };
+
+const planCompaction = (layout: Layout): CompactPlan | null => (
+  isVerticalFlow(layout) ? planVerticalFlowCompaction(layout) : planRowCompaction(layout)
+);
 
 const toPathData = (points: Point[], closed: boolean): string => {
   const vertices = closed && points.length > 1
@@ -260,11 +315,18 @@ const toPathData = (points: Point[], closed: boolean): string => {
 };
 
 const applyCompaction = (svg: string, plan: CompactPlan, viewBoxH: number, viewBoxW: number): string => {
-  const { gapStart, gapEnd, shift } = plan;
+  const { cuts } = plan;
+  const totalShift = cuts.reduce((sum, cut) => sum + cut.shift, 0);
   const skip = [...rangesOf(svg, /<defs\b[\s\S]*?<\/defs>/gi), ...rangesOf(svg, /<marker\b[\s\S]*?<\/marker>/gi)];
   const skipped = (offset: number) => skip.some(([from, to]) => offset >= from && offset < to);
-  const moveY = (y: number) => (y >= gapEnd - EPS ? y - shift : y);
+  // 原坐标 y 以上所有带的累计位移：y 在某条带底以下，就要减去这条带收掉的高度。
+  const moveY = (y: number) => y - cuts.reduce((sum, cut) => (y >= cut.gapEnd - EPS ? sum + cut.shift : sum), 0);
   const movePoints = (points: Point[]): Point[] => points.map(([px, py]) => [px, moveY(py)] as Point);
+  // 挂在竖线旁的标签：移到收紧后那条带的中点（原中点下移量 = 带上方累计位移 + 本带位移的一半）。
+  const moveAttachedText = (offset: number, y: number): number | null => {
+    const cut = cuts.find(candidate => candidate.attachedTextOffsets.has(offset));
+    return cut ? moveY(y) - cut.shift / 2 : null;
+  };
 
   const elementRe = /<(rect|polygon|polyline|line|path|circle|text)\b([^>]*?)(\/?)>/gi;
   let code = svg.replace(elementRe, (whole, tag: string, attrs: string, selfClose: string, offset: number) => {
@@ -276,15 +338,22 @@ const applyCompaction = (svg: string, plan: CompactPlan, viewBoxH: number, viewB
       const h = readNum(attrs, 'height') ?? 0;
       const w = readNum(attrs, 'width') ?? 0;
       const isContainer = w >= viewBoxW * 0.6 && h >= viewBoxH * 0.6;
-      if (isContainer && y <= gapStart + EPS && y + h >= gapEnd - EPS) next = setNum(attrs, 'height', h - shift);
-      else if (y >= gapEnd - EPS) next = readNum(attrs, 'y') == null ? attrs : setNum(attrs, 'y', y - shift);
+      if (isContainer) {
+        // 背景容器：顶边按位移规则走，底边跟着它包住的带一起收（planCompaction 已保证不会半包）。
+        const top = moveY(y);
+        const bottom = moveY(y + h);
+        if (top !== y && readNum(attrs, 'y') != null) next = setNum(next, 'y', top);
+        if (bottom - top !== h) next = setNum(next, 'height', bottom - top);
+      } else if (readNum(attrs, 'y') != null && moveY(y) !== y) {
+        next = setNum(attrs, 'y', moveY(y));
+      }
     } else if (kind === 'circle') {
       const cy = readNum(attrs, 'cy');
-      if (cy != null && cy >= gapEnd - EPS) next = setNum(attrs, 'cy', cy - shift);
+      if (cy != null && moveY(cy) !== cy) next = setNum(attrs, 'cy', moveY(cy));
     } else if (kind === 'line') {
       for (const name of ['y1', 'y2']) {
         const value = readNum(next, name);
-        if (value != null && value >= gapEnd - EPS) next = setNum(next, name, value - shift);
+        if (value != null && moveY(value) !== value) next = setNum(next, name, moveY(value));
       }
     } else if (kind === 'polygon' || kind === 'polyline') {
       const raw = /\bpoints="([^"]*)"/.exec(attrs);
@@ -295,23 +364,24 @@ const applyCompaction = (svg: string, plan: CompactPlan, viewBoxH: number, viewB
     } else if (kind === 'path') {
       const raw = /\bd="([^"]*)"/.exec(attrs);
       const points = raw ? tracePathPoints(raw[1]) : null;
-      if (raw && points && points.some(([, py]) => py >= gapEnd - EPS)) {
+      if (raw && points && points.some(([, py]) => moveY(py) !== py)) {
         next = attrs.replace(raw[0], `d="${toPathData(movePoints(points), /[Zz]/.test(raw[1]))}"`);
       }
     } else {
       const y = readNum(attrs, 'y');
       if (y == null) return whole;
-      if (plan.attachedTextOffsets.has(offset)) next = setNum(attrs, 'y', y - shift / 2);
-      else if (y >= gapEnd - EPS) next = setNum(attrs, 'y', y - shift);
+      const attachedY = moveAttachedText(offset, y);
+      if (attachedY != null) next = setNum(attrs, 'y', attachedY);
+      else if (moveY(y) !== y) next = setNum(attrs, 'y', moveY(y));
     }
     return next === attrs ? whole : `<${tag}${next}${selfClose}>`;
   });
   // 根节点 viewBox（以及与它相等的数值 height）同步变矮。
   code = code.replace(/^<svg\b[^>]*>/i, (root) => {
     let next = root.replace(/viewBox="([-\d.]+)[\s,]+([-\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)"/i,
-      (_m, x, y, w, h) => `viewBox="${x} ${y} ${w} ${formatCoord(Number.parseFloat(h) - shift)}"`);
+      (_m, x, y, w, h) => `viewBox="${x} ${y} ${w} ${formatCoord(Number.parseFloat(h) - totalShift)}"`);
     const height = readNum(root, 'height');
-    if (height != null && Math.abs(height - viewBoxH) <= EPS) next = setNum(next, 'height', height - shift);
+    if (height != null && Math.abs(height - viewBoxH) <= EPS) next = setNum(next, 'height', height - totalShift);
     return next;
   });
   return code;

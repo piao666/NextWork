@@ -1,6 +1,5 @@
 // Gateway RPC handlers for skill discovery, install/update, and proposal workflows.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   buildClawHubTrustErrorDetails,
   ErrorCodes,
@@ -34,11 +33,13 @@ import { listAgentWorkspaceDirs } from "../../agents/workspace-dirs.js";
 import { redactConfigObject } from "../../config/redact-snapshot.js";
 import { fetchClawHubSkillDetail } from "../../infra/clawhub-skills.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
 import { getOrCreatePromise } from "../../shared/lazy-promise.js";
 import { updateSkillConfigEntry } from "../../skills/config/mutations.js";
 import { collectSkillBins } from "../../skills/discovery/bins.js";
 import { buildWorkspaceSkillStatus } from "../../skills/discovery/status.js";
+import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
 import { parseRequestedClawHubSkillRef } from "../../skills/lifecycle/clawhub-store.js";
 import {
   installSkillFromClawHub,
@@ -48,30 +49,31 @@ import {
 } from "../../skills/lifecycle/clawhub.js";
 import { installSkill } from "../../skills/lifecycle/install.js";
 import { installUploadedSkillArchive } from "../../skills/lifecycle/upload-install.js";
+import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
+import { isEncryptedSkillFileSync } from "../../skills/loading/skill-crypto.js";
+import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
 import { loadWorkspaceSkills } from "../../skills/loading/workspace-skill-loader.js";
 import { getRemoteSkillEligibility } from "../../skills/runtime/remote.js";
 import {
   collectClawHubVerdictTargets,
   fetchOpenClawSkillSecurityVerdicts,
 } from "../../skills/security/clawhub-verdicts.js";
+import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
 import {
   getSkillCuratorStatus,
   SKILL_LIFECYCLE_CURATION_RETIRED_MESSAGE,
 } from "../../skills/workshop/curator.js";
-import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
-import {
-  buildRollbackChainSummary,
-  rollbackSkillVersion,
-} from "../../skills/workshop/rollback-chain.js";
 import {
   mergeMarketSkillVersion,
   revisePendingProposalAfterMerge,
 } from "../../skills/workshop/market-merge.js";
-import { resolveSkillStatusEntry } from "../../skills/discovery/status.js";
-import { readWorkspaceSkillFile } from "../../skills/lifecycle/workspace-skill-write.js";
-import { isEncryptedSkillFileSync } from "../../skills/loading/skill-crypto.js";
-import { resolveSkillWorkshopConfig } from "../../skills/workshop/config.js";
-import { resolveAllowedSkillSymlinkTargetRealPaths } from "../../skills/loading/symlink-targets.js";
+import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
+import {
+  buildRollbackChainSummary,
+  rollbackSkillVersion,
+} from "../../skills/workshop/rollback-chain.js";
+import { computeOptimizedDimensionsForProposal } from "../../skills/workshop/rubric-compare-evaluator.js";
+import { assertExpectedRevisionHash } from "../../skills/workshop/service-evaluation.js";
 import {
   applySkillProposal,
   evaluateSkillProposal,
@@ -85,10 +87,10 @@ import {
   reviseSkillProposal,
 } from "../../skills/workshop/service.js";
 import { PROPOSAL_DRAFT_FILE } from "../../skills/workshop/store-record.js";
-import { hashSkillProposalContent } from "../../skills/workshop/proposal-hash.js";
 import type {
   SkillProposalReadResult,
   SkillProposalRecord,
+  SkillProposalCurrentSkillState,
   SkillProposalRollbackChainSummary,
 } from "../../skills/workshop/types.js";
 import { skillProposalHistoryHandlers } from "./skills-proposal-history.js";
@@ -505,9 +507,61 @@ export const skillsHandlers: GatewayRequestHandlers = {
             `skills.proposals.inspect: rollback chain summary failed for ${parsedParams.proposalId}: ${String(error)}`,
           );
         }
+        // 【2026-12-04 算法定案】「本次已优化 N 个维度」—— 记录上还没有这个字段的提案，
+        // 在这里按需算一份带回去。针对的是**这套计算上线之前就已经存在的待审批提案**
+        // （用户拍板：这些也要有数字）。新写入的提案在写入时就算好存在记录上了，不会走到这里。
+        // ⚠️ 只算不写回：本入口是页面的纯显示读取（上面的 `"page"`），设计上不抢锁、不改记录。
+        // ⚠️ 进化前那一侧取的是**磁盘上现在**的 SKILL.md。如果技能在提案生成之后被改过，
+        //    算出的数字和提案刚生成时不完全一样 —— 已知并接受。
+        // ⚠️ 读文件 / 评分失败都不拖垮详情：不带这个字段，界面那条扫描结果条不显示
+        //    （与上面回退链摘要同一处理方式）。computeOptimizedDimensionsForProposal 是
+        //    同步纯计算，内部已自带 try/catch 降级；这里兜的是读磁盘文件那一步。
+        let optimizedDimensions = proposal.record.optimizedDimensions;
+        if (!optimizedDimensions && proposal.record.status === "pending") {
+          try {
+            const liveSkillContent = await readWorkspaceSkillFile(proposal.record.target.skillFile);
+            optimizedDimensions =
+              computeOptimizedDimensionsForProposal({
+                candidateText: proposal.content,
+                baselineText: liveSkillContent,
+              }) ?? undefined;
+          } catch (error) {
+            log.warn(
+              `skills.proposals.inspect: optimized dimensions failed for ${parsedParams.proposalId}: ${String(error)}`,
+            );
+          }
+        }
+        // 【2026-12-07 产品口径】回退只恢复磁盘、不改提案记录。这里按回退链摘要附带
+        // 「技能当前状态」，界面据此把详情显示成回退后的当前版本（已回退标记 / 当前
+        // 正文 / 生效版本号），而不是继续显示被退那一版的提案内容。
+        // 判定与回退函数同一口径：这条提案 = 链上某一行；那一行标了 rolledBackAt 即已回退。
+        // 读盘失败不拖垮详情（与上面两处同一处理方式）：不带这个字段，界面照提案内容显示。
+        let currentSkill: SkillProposalCurrentSkillState | undefined;
+        if (rollbackChain) {
+          const ownEntry = rollbackChain.entries.find(
+            (chainEntry) => chainEntry.proposalId === proposal.record.id,
+          );
+          const active = rollbackChain.active;
+          if (ownEntry) {
+            try {
+              const diskContent = await readWorkspaceSkillFile(proposal.record.target.skillFile);
+              currentSkill = {
+                rolledBack: ownEntry.rolledBackAt !== null,
+                ...(diskContent !== null ? { currentContent: diskContent } : {}),
+                ...(active?.version ? { activeVersion: active.version } : {}),
+              };
+            } catch (error) {
+              log.warn(
+                `skills.proposals.inspect: current skill state failed for ${parsedParams.proposalId}: ${String(error)}`,
+              );
+            }
+          }
+        }
         return projectGatewaySkillProposalReadResult({
           ...proposal,
           ...(rollbackChain ? { rollbackChain } : {}),
+          ...(currentSkill ? { currentSkill } : {}),
+          ...(optimizedDimensions ? { record: { ...proposal.record, optimizedDimensions } } : {}),
         });
       },
     });

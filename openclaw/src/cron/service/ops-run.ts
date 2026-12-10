@@ -335,6 +335,8 @@ async function finishPreparedManualRun(
           model: coreResult.model,
           provider: coreResult.provider,
           usage: coreResult.usage,
+          // 【2026-12-04】技能自进化扫描的本次增量（见 CronEvent.skillHistoryScan）。
+          ...(coreResult.skillHistoryScan ? { skillHistoryScan: coreResult.skillHistoryScan } : {}),
         },
         tracker,
         taskRunId,

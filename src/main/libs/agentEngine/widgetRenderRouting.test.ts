@@ -5,8 +5,10 @@ import {
   checkFlowBriefBudget,
   countBriefFlowDecisions,
   extractWidgetCode,
+  isHtmlWidgetModule,
   looksLikeWidgetCode,
   parseWidgetInput,
+  parseWidgetModule,
   resolveWidgetRenderModelChain,
   WIDGET_RENDER_FLASH_MODEL,
   WIDGET_RENDER_PRO_MODEL,
@@ -44,6 +46,47 @@ describe('parseWidgetInput', () => {
       .toMatchObject({ kind: 'brief', moreWidgets: true });
     expect(parseWidgetInput('修改上一张图: 否\n用户明确不满: 否\n图型：流程图'))
       .toMatchObject({ kind: 'brief', moreWidgets: false });
+  });
+});
+
+// 2026-12-03 P0：模块决定输出格式（diagram / chart / mockup / interactive / art）。
+describe('模块行（2026-12-03 P0）', () => {
+  test('读出「模块: mockup」，大小写与中文冒号都认', () => {
+    expect(parseWidgetModule('模块: mockup\n问题：新闻汇总')).toBe('mockup');
+    expect(parseWidgetModule('**模块：** interactive\n问题：步骤')).toBe('interactive');
+    expect(parseWidgetModule('- 模块: DIAGRAM')).toBe('diagram');
+  });
+
+  test('缺行或拼错返回 null（不猜，交回按代码形态判定）', () => {
+    expect(parseWidgetModule('修改上一张图: 否\n图型：流程图')).toBeNull();
+    expect(parseWidgetModule('模块: boards')).toBeNull();
+  });
+
+  test('只有 mockup / interactive 是 HTML 产物', () => {
+    expect(isHtmlWidgetModule(parseWidgetModule('模块: mockup'))).toBe(true);
+    expect(isHtmlWidgetModule(parseWidgetModule('模块: interactive'))).toBe(true);
+    for (const module of ['diagram', 'chart', 'art']) {
+      expect(isHtmlWidgetModule(parseWidgetModule(`模块: ${module}`))).toBe(false);
+    }
+    expect(isHtmlWidgetModule(null)).toBe(false);
+  });
+
+  test('HTML 模块不受流程图判定数预算约束', () => {
+    // 循环流程按规范就该用 HTML 步进器画，不存在「推不完连线」的问题。
+    const brief = [
+      '修改上一张图: 否',
+      '用户明确不满: 否',
+      '模块: interactive',
+      '图型：流程图',
+      '- A？ → B （是）',
+      '- B？ → C （是）',
+      '- C？ → D （是）',
+      '- D？ → E （是）',
+      '- E？ → F （是）',
+    ].join('\n');
+    expect(checkFlowBriefBudget('循环流程', brief)).toBeNull();
+    // 同一份说明书去掉模块行，照旧按上限拦。
+    expect(checkFlowBriefBudget('循环流程', brief.replace('模块: interactive\n', ''))).toContain('个判定');
   });
 });
 
@@ -190,6 +233,30 @@ describe('extractWidgetCode', () => {
   test('被截断的输出（没有闭合 svg）视为失败', () => {
     expect(extractWidgetCode('```svg\n<svg viewBox="0 0 10 10"><rect')).toBeNull();
     expect(extractWidgetCode('抱歉，我无法画这张图')).toBeNull();
+  });
+
+  // 2026-12-03 P0：HTML 卡片里允许内联小图标（`<svg>` 画箭头 / 图标）。
+  test('HTML 卡片整段取出，不被内联小图标截断', () => {
+    const card = [
+      '<div style="display:grid;gap:12px">',
+      '<h2 class="sr-only">今日资讯</h2>',
+      '<article style="border:1px solid var(--border-strong)">',
+      '<svg width="12" height="12"><path d="M2 6h8"/></svg>',
+      '标题文字',
+      '</article>',
+      '</div>',
+    ].join('\n');
+    expect(extractWidgetCode(`\`\`\`html\n${card}\n\`\`\``)).toBe(card);
+  });
+
+  test('以 <h2 class="sr-only"> / <form> / <ul> 开头的片段也算代码', () => {
+    expect(looksLikeWidgetCode('<h2 class="sr-only">步进器</h2><div></div>')).toBe(true);
+    expect(looksLikeWidgetCode('<form><input/></form>')).toBe(true);
+    expect(looksLikeWidgetCode('<ul><li>a</li></ul>')).toBe(true);
+    // HTML 文档与 SVG 行为不变。
+    expect(looksLikeWidgetCode('<svg viewBox="0 0 10 10"></svg>')).toBe(true);
+    expect(looksLikeWidgetCode('画个流程图')).toBe(false);
+    expect(looksLikeWidgetCode('<说明>画个图')).toBe(false);
   });
 });
 

@@ -1,0 +1,76 @@
+<svg data-chart="radar" viewBox="0 0 680 400" width="100%" style="max-width:680px;display:block;margin:0 auto" role="img" aria-label="候选人与岗位基准五维雷达图，候选人在业务维度低于基准，其余四维不低于基准">
+  <style>
+    .grid { stroke: var(--viz-border-subtle); stroke-width: 0.5; stroke-dasharray: 4 3; }
+    .axisline { stroke: var(--viz-text-secondary); stroke-width: 1; }
+    .tick { fill: var(--viz-text-secondary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+    .cat { fill: var(--viz-text-primary); font-family: var(--viz-font-sans); font-size: 14px; font-weight: 500; }
+    .val { fill: var(--viz-text-primary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+    .val-em { fill: var(--viz-text-primary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 500; }
+    .legend { fill: var(--viz-text-primary); font-family: var(--viz-font-sans); font-size: 12px; font-weight: 400; }
+  </style>
+
+  <g>
+    <line class="grid" x1="340" y1="180" x2="340" y2="40"/>
+    <line class="grid" x1="340" y1="180" x2="473" y2="137"/>
+    <line class="grid" x1="340" y1="180" x2="422" y2="293"/>
+    <line class="grid" x1="340" y1="180" x2="258" y2="293"/>
+    <line class="grid" x1="340" y1="180" x2="207" y2="137"/>
+
+    <line class="grid" x1="340" y1="152" x2="340" y2="68"/>
+    <line class="grid" x1="340" y1="152" x2="446" y2="117"/>
+    <line class="grid" x1="340" y1="152" x2="406" y2="242"/>
+    <line class="grid" x1="340" y1="152" x2="274" y2="242"/>
+    <line class="grid" x1="340" y1="152" x2="234" y2="117"/>
+
+    <line class="grid" x1="340" y1="124" x2="340" y2="96"/>
+    <line class="grid" x1="340" y1="124" x2="419" y2="98"/>
+    <line class="grid" x1="340" y1="124" x2="390" y2="190"/>
+    <line class="grid" x1="340" y1="124" x2="290" y2="190"/>
+    <line class="grid" x1="340" y1="124" x2="261" y2="98"/>
+  </g>
+
+  <g>
+    <line class="axisline" x1="340" y1="180" x2="340" y2="40"/>
+    <line class="axisline" x1="340" y1="180" x2="473" y2="137"/>
+    <line class="axisline" x1="340" y1="180" x2="422" y2="293"/>
+    <line class="axisline" x1="340" y1="180" x2="258" y2="293"/>
+    <line class="axisline" x1="340" y1="180" x2="207" y2="137"/>
+  </g>
+
+  <text class="tick" x="340" y="128" text-anchor="middle">5</text>
+  <text class="tick" x="340" y="100" text-anchor="middle">8</text>
+  <text class="tick" x="340" y="72" text-anchor="middle">10</text>
+
+  <polygon points="340,68 453,110 406,253 274,253 227,110" style="stroke: var(--viz-teal-500);stroke-width: 2;fill:color-mix(in srgb, var(--viz-teal-500) 20%, transparent)"/>
+
+  <polygon points="340,68 446,117 406,242 274,242 234,117" style="stroke: var(--viz-blue-500);stroke-width: 2;fill:color-mix(in srgb, var(--viz-blue-500) 20%, transparent)"/>
+
+  <circle cx="340" cy="68" r="3.5" style="fill: var(--viz-teal-500)" data-x="沟通" data-y="7分" data-series="岗位基准"/>
+  <circle cx="453" cy="110" r="3.5" style="fill: var(--viz-teal-500)" data-x="技术" data-y="8分" data-series="岗位基准"/>
+  <circle cx="406" cy="253" r="3.5" style="fill: var(--viz-teal-500)" data-x="业务" data-y="8分" data-series="岗位基准"/>
+  <circle cx="274" cy="253" r="3.5" style="fill: var(--viz-teal-500)" data-x="执行" data-y="7分" data-series="岗位基准"/>
+  <circle cx="227" cy="110" r="3.5" style="fill: var(--viz-teal-500)" data-x="学习" data-y="8分" data-series="岗位基准"/>
+
+  <circle cx="340" cy="68" r="3.5" style="fill: var(--viz-blue-500)" data-x="沟通" data-y="8分" data-series="候选人"/>
+  <circle cx="446" cy="117" r="3.5" style="fill: var(--viz-blue-500)" data-x="技术" data-y="9分" data-series="候选人"/>
+  <circle cx="406" cy="242" r="3.5" style="fill: var(--viz-blue-500)" data-x="业务" data-y="6分" data-series="候选人"/>
+  <circle cx="274" cy="242" r="3.5" style="fill: var(--viz-blue-500)" data-x="执行" data-y="7分" data-series="候选人"/>
+  <circle cx="234" cy="117" r="3.5" style="fill: var(--viz-blue-500)" data-x="学习" data-y="9分" data-series="候选人"/>
+
+  <text class="val" x="340" y="56" text-anchor="middle">8</text>
+  <text class="val" x="463" y="103" text-anchor="start">9</text>
+  <text class="val-em" x="418" y="256" text-anchor="start">6</text>
+  <text class="val" x="262" y="256" text-anchor="end">7</text>
+  <text class="val" x="247" y="103" text-anchor="start">9</text>
+
+  <text class="cat" x="340" y="26" text-anchor="middle">沟通</text>
+  <text class="cat" x="497" y="132" text-anchor="start">技术</text>
+  <text class="cat" x="432" y="303" text-anchor="start">业务</text>
+  <text class="cat" x="248" y="303" text-anchor="end">执行</text>
+  <text class="cat" x="193" y="132" text-anchor="end">学习</text>
+
+  <rect x="245" y="356" width="10" height="10" rx="2" style="fill: var(--viz-blue-500)"/>
+  <text class="legend" x="261" y="361" text-anchor="start" dominant-baseline="central">候选人</text>
+  <rect x="330" y="356" width="10" height="10" rx="2" style="fill: var(--viz-teal-500)"/>
+  <text class="legend" x="346" y="361" text-anchor="start" dominant-baseline="central">岗位基准</text>
+</svg>
