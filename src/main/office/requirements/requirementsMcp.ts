@@ -11,7 +11,6 @@ import {
   type OfficeMcpStdioLaunch,
   resolveOfficeMcpStdioLaunch,
 } from '../core/officeMcpServer';
-import { syncPendingAfterSubmit } from './confirmations';
 import type { VersionRelation } from './merge';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
 
@@ -147,8 +146,7 @@ export async function handleRequirementsToolRequest(request: EditorToolRequest):
             confirmReplace: args.confirmReplace === true,
           },
         );
-        const pending = syncPendingAfterSubmit(cwd, taskId, result.pendingConfirmations, []);
-        return textResult({ ...result, pendingConfirmations: pending });
+        return textResult(result);
       }
       case RequirementsTool.GetReport: {
         const report = getTaskReport(String(args.cwd ?? ''), String(args.taskId ?? ''));

@@ -10,6 +10,7 @@
  */
 import type {
   BlockAnchorKind,
+  ConfirmationDecision,
   ConflictResolution,
   ContentCheckStatus,
   ExtractionStatus,
@@ -264,6 +265,13 @@ export interface PendingRelationConfirmation {
   supersededQuote: string;
   addendumQuote: string;
   createdAt: number;
+}
+
+/** 确认决定记录（与台账同快照原子提交；首决定生效，同决定幂等，反决定拒绝）。 */
+export interface RelationDecisionRecord {
+  relationKey: string;
+  decision: ConfirmationDecision;
+  decidedAt: number;
 }
 
 /** 模型/规则提出的要求（validate 阶段输入）：校验状态字段由确定性校验填写，模型不得自填。 */

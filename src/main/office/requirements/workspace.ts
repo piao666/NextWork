@@ -29,6 +29,8 @@ import {
 } from '../../../shared/office/requirements/constants';
 import type {
   ConflictGroup,
+  PendingRelationConfirmation,
+  RelationDecisionRecord,
   Requirement,
   RequirementsTask,
   RequirementsTaskReport,
@@ -46,6 +48,10 @@ export interface TaskWorkspaceFiles {
   conflicts: ConflictGroup[];
   /** 已核验的版本关系（任务数据，每次提交重新核验） */
   relations: VersionRelation[];
+  /** 待用户确认队列（与台账同快照原子提交，P2.0c 一致性） */
+  pending: PendingRelationConfirmation[];
+  /** 确认决定记录（首决定生效；同决定幂等；反决定拒绝） */
+  decided: RelationDecisionRecord[];
   report: RequirementsTaskReport | null;
 }
 
@@ -106,7 +112,7 @@ function readVersionFiles(vdir: string): TaskWorkspaceFiles | null {
     if (!manifest || required.some(name => typeof manifest[name] !== 'string')) return null;
     try {
       for (const [name, digest] of Object.entries(manifest)) {
-        if (!/^(task|blocks|coverage|requirements|conflicts|relations|report)\.json$/.test(name)
+        if (!/^(task|blocks|coverage|requirements|conflicts|relations|report|pending|decided)\.json$/.test(name)
           || createHash('sha256').update(fs.readFileSync(path.join(vdir, name))).digest('hex') !== digest) return null;
       }
       if (fs.existsSync(path.join(vdir, 'report.json')) !== ('report.json' in manifest)) return null;
@@ -123,15 +129,25 @@ function readVersionFiles(vdir: string): TaskWorkspaceFiles | null {
   const relations = !fs.existsSync(relationsPath) && legacy ? [] : readJson<VersionRelation[]>(relationsPath);
   const reportPath = path.join(vdir, 'report.json');
   const report = readJson<RequirementsTaskReport>(reportPath);
+  const pendingRaw = readJson<unknown>(path.join(vdir, 'pending.json'));
+  const decidedRaw = readJson<unknown>(path.join(vdir, 'decided.json'));
+  // 旧布局 pending.json 为 {pending, decided} 合 store；新布局为独立数组文件
+  const legacyStore = !Array.isArray(pendingRaw) && pendingRaw && typeof pendingRaw === 'object'
+    ? pendingRaw as { pending?: unknown; decided?: unknown } : null;
+  const pending = Array.isArray(pendingRaw) ? pendingRaw as PendingRelationConfirmation[]
+    : Array.isArray(legacyStore?.pending) ? legacyStore.pending as PendingRelationConfirmation[] : [];
+  const decided = Array.isArray(decidedRaw) ? decidedRaw as RelationDecisionRecord[]
+    : Array.isArray(legacyStore?.decided) ? legacyStore.decided as RelationDecisionRecord[] : [];
   if (!task || typeof task.taskId !== 'string' || !Number.isInteger(task.schemaVersion)
     || !Number.isInteger(task.ledgerVersion) || !Array.isArray(task.documents) || !Array.isArray(task.errors)
     || !Array.isArray(blocks) || !Array.isArray(coverage) || !Array.isArray(requirements)
     || !Array.isArray(conflicts) || !Array.isArray(relations)
+    || !Array.isArray(pending) || !Array.isArray(decided)
     || (fs.existsSync(reportPath) && (!report || report.task?.taskId !== task.taskId
       || report.task?.ledgerVersion !== task.ledgerVersion))) return null;
   const taskDir = legacy ? vdir : path.dirname(vdir);
   if (task.taskId !== path.basename(taskDir) || path.resolve(task.workspacePath) !== path.resolve(taskDir)) return null;
-  return { task, blocks, coverage, requirements, conflicts, relations, report };
+  return { task, blocks, coverage, requirements, conflicts, relations, pending, decided, report };
 }
 
 function validPointer(pointer: CurrentPointer | null): pointer is CurrentPointer {
@@ -180,7 +196,7 @@ export function createTask(cwd: string, idempotencyKey?: string): { task: Requir
     index[idempotencyKey] = taskId;
     writeJsonAtomic(indexPath, index);
   }
-  saveTaskFiles({ task, blocks: [], coverage: [], requirements: [], conflicts: [], relations: [], report: null });
+  saveTaskFiles({ task, blocks: [], coverage: [], requirements: [], conflicts: [], relations: [], pending: [], decided: [], report: null });
   return { task, reused: false };
 }
 
@@ -252,6 +268,7 @@ function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
   ];
   files.report = null;
   files.relations = [];
+  files.pending = []; // 旧语义关系作废，待确认候选随之清空（decided 保留作历史）
   files.conflicts = [];
   saveTaskFiles(files);
   return files;
@@ -278,9 +295,11 @@ export function saveTaskFiles(files: TaskWorkspaceFiles): void {
   writeJson(path.join(staging, 'requirements.json'), files.requirements);
   writeJson(path.join(staging, 'conflicts.json'), files.conflicts);
   writeJson(path.join(staging, 'relations.json'), files.relations);
+  writeJson(path.join(staging, 'pending.json'), files.pending);
+  writeJson(path.join(staging, 'decided.json'), files.decided);
   if (files.report) writeJson(path.join(staging, 'report.json'), files.report);
   writeJson(path.join(staging, 'task.json'), files.task);
-  const names = ['task.json', 'blocks.json', 'coverage.json', 'requirements.json', 'conflicts.json', 'relations.json'];
+  const names = ['task.json', 'blocks.json', 'coverage.json', 'requirements.json', 'conflicts.json', 'relations.json', 'pending.json', 'decided.json'];
   if (files.report) names.push('report.json');
   const manifest = Object.fromEntries(names.map(name => [name, createHash('sha256').update(fs.readFileSync(path.join(staging, name))).digest('hex')]));
   writeJson(path.join(staging, 'manifest.json'), manifest);
@@ -300,7 +319,7 @@ export function saveTaskFiles(files: TaskWorkspaceFiles): void {
     if (name.startsWith('.staging-')) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
   }
   if (nextVersion > 1 || pointer) {
-    for (const legacy of ['task.json', 'blocks.json', 'coverage.json', 'requirements.json', 'conflicts.json', 'relations.json', 'report.json']) {
+    for (const legacy of ['task.json', 'blocks.json', 'coverage.json', 'requirements.json', 'conflicts.json', 'relations.json', 'report.json', 'pending.json', 'decided.json']) {
       fs.rmSync(path.join(dir, legacy), { force: true });
     }
   }

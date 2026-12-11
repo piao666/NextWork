@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  ConfirmationDecision,
   EvidenceFormat,
   REQUIREMENTS_WORKSPACE_DIR,
   RequirementsErrorClass,
@@ -25,6 +26,7 @@ import {
   SubmitMode,
 } from '../../../shared/office/requirements/constants';
 import type {
+  PendingRelationConfirmation,
   ProposedRequirement,
   Requirement,
   RequirementsTask,
@@ -241,7 +243,7 @@ export async function startTask(request: RequirementsTaskRequest): Promise<Start
   task.documents = documents;
   task.errors = errors;
   task.status = resolveTaskStatus(documents, [], errors.length > 0);
-  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], report: null };
+  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], pending: [], decided: [], report: null };
   saveTaskFiles(files);
   return { task, blocks, coverage, reused: false };
 }
@@ -256,8 +258,8 @@ export interface SubmitOptions {
 export interface SubmitRequirementsResult {
   report: RequirementsTaskReport;
   rejected: Array<{ requirementId?: string; errors: TaskError[] }>;
-  /** 依据可定位但待产品侧用户确认的关系候选（调用方负责入队，见 confirmations） */
-  pendingConfirmations: Array<{ relation: VersionRelation; supersededQuote: string; addendumQuote: string }>;
+  /** 提交后的待确认队列快照（与台账同 commit） */
+  pendingConfirmations: PendingRelationConfirmation[];
 }
 
 /** validate → merge → report 阶段。提交契约见文件头（审查问题 3/4）。 */
@@ -270,6 +272,23 @@ export function submitRequirements(
 ): SubmitRequirementsResult {
   const files = loadTask(cwd, taskId);
   if (!files) throw new Error(`task not found: ${taskId}`);
+  return submitWithFiles(files, proposed, relations, options);
+}
+
+function relationKeyOf(relation: VersionRelation): string {
+  return `${relation.addendumRequirementId}→${relation.supersedesRequirementId}`;
+}
+
+/**
+ * 单 commit 提交核心（P2.0c）：队列变更与台账变更在同一次 saveTaskFiles 原子提交，
+ * 消除"先队列后台账"的一致性窗口；供 submitRequirements 与 resolveConfirmation 共用。
+ */
+export function submitWithFiles(
+  files: TaskWorkspaceFiles,
+  proposed: ProposedRequirement[],
+  relations: VersionRelation[] = [],
+  options: SubmitOptions = {},
+): SubmitRequirementsResult {
   const { task, blocks, coverage } = files;
   const mode = options.mode ?? SubmitMode.Merge;
 
@@ -280,7 +299,7 @@ export function submitRequirements(
     return {
       report,
       rejected: duplicateErrors.map(e => ({ requirementId: e.requirementId, errors: [e] })),
-      pendingConfirmations: [],
+      pendingConfirmations: files.pending,
     };
   }
 
@@ -353,9 +372,34 @@ export function submitRequirements(
   task.ledgerVersion += 1;
   task.status = resolveTaskStatus(task.documents, requirements, errors.length > 0);
   task.errors = errors;
+
+  // 队列同步（内存内，随本次 commit 原子落盘）：已接受/已拒绝键出队；新候选入队；
+  // replace 后指向已删除要求的候选出队。
+  const acceptedKeys = new Set(acceptedRelations.map(relationKeyOf));
+  const rejectedKeys = new Set(files.decided.filter(d => d.decision === ConfirmationDecision.Reject).map(d => d.relationKey));
+  const liveIds = new Set(requirements.map(r => r.id));
+  const kept = files.pending.filter(p =>
+    !acceptedKeys.has(p.relationKey) && !rejectedKeys.has(p.relationKey)
+    && liveIds.has(p.relation.addendumRequirementId) && liveIds.has(p.relation.supersedesRequirementId));
+  const keptKeys = new Set(kept.map(p => p.relationKey));
+  for (const candidate of pendingConfirmations) {
+    const key = relationKeyOf(candidate.relation);
+    if (rejectedKeys.has(key) || acceptedKeys.has(key) || keptKeys.has(key)) continue;
+    kept.push({
+      taskId: task.taskId,
+      relationKey: key,
+      relation: candidate.relation,
+      supersededQuote: candidate.supersededQuote,
+      addendumQuote: candidate.addendumQuote,
+      createdAt: Date.now(),
+    });
+    keptKeys.add(key);
+  }
+  files.pending = kept;
+
   const report = buildReport(task, coverage, requirements, conflicts, TOOL_LIMITATIONS);
-  saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, report });
-  return { report, rejected, pendingConfirmations };
+  saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, pending: files.pending, decided: files.decided, report });
+  return { report, rejected, pendingConfirmations: files.pending };
 }
 
 export function getTaskReport(cwd: string, taskId: string): RequirementsTaskReport | null {

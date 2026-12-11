@@ -104,7 +104,8 @@ describe('trusted confirmation channel', () => {
   test('user reject keeps conflict and persists decision (no re-pending)', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
     const result = resolveConfirmation(cwd, taskId, relationKey, 'reject');
-    expect(result.report).toBeNull();
+    expect(result.report).not.toBeNull();
+    expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.Open)).toBe(true);
     expect(listPendingConfirmations(cwd)).toHaveLength(0);
     // 模型再次提交同一关系：不得重新入队（拒绝决定持久化）
     await handleRequirementsToolRequest({
@@ -146,7 +147,10 @@ describe('trusted confirmation channel', () => {
   test('double resolve is rejected (decision is one-shot)', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
     resolveConfirmation(cwd, taskId, relationKey, 'reject');
-    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'confirm')).toThrow(/不存在或已处理/);
+    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'confirm')).toThrow(/相反决定/);
+    // 同决定重复点击幂等
+    const again = resolveConfirmation(cwd, taskId, relationKey, 'reject');
+    expect(again.idempotent).toBe(true);
   });
 
   test('confirm after replace removed the requirements degrades safely', async () => {
@@ -157,10 +161,9 @@ describe('trusted confirmation channel', () => {
     submitRequirements(cwd, taskId, [bond('REQ-OTHER', 'b-0', '投标保证金须为人民币贰万元整', 20000)], [], {
       mode: 'replace', confirmReplace: true, expectedVersion: ledgerVersion,
     });
-    const result = resolveConfirmation(cwd, taskId, relationKey, 'confirm');
-    // 关系指向的要求已不存在：merge 拒绝，不崩溃、不产生覆盖标记
-    expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(false);
-    expect(result.report!.task.errors.some(e => e.message.includes('不存在'))).toBe(true);
+    // replace 后指向已删除要求的候选已出队：确认请求被拒绝（不崩溃、不产生覆盖标记）
+    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'confirm')).toThrow(/不存在或已处理/);
+    expect(listPendingConfirmations(cwd)).toHaveLength(0);
   });
 
   test('resolve with foreign cwd is rejected (task isolation)', async () => {
@@ -177,5 +180,32 @@ describe('trusted confirmation channel', () => {
     expect(() => assertCwdAllowed(unregistered)).toThrow(/会话归属/);
     expect(() => assertCwdAllowed(cwd)).not.toThrow();
     configureRequirementsBoundary({});
+  });
+
+  test('confirm commits queue+decision+ledger in ONE version snapshot', async () => {
+    const { cwd, taskId, relationKey } = await setupWithPending();
+    const dir = path.join(cwd, '.office-requirements', taskId);
+    const before = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
+    resolveConfirmation(cwd, taskId, relationKey, 'confirm');
+    const after = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
+    expect(after).toBe(before + 1); // 单 commit，非两次
+    const vdir = path.join(dir, `v${after}`);
+    const pending = JSON.parse(fs.readFileSync(path.join(vdir, 'pending.json'), 'utf8'));
+    const decided = JSON.parse(fs.readFileSync(path.join(vdir, 'decided.json'), 'utf8'));
+    const report = JSON.parse(fs.readFileSync(path.join(vdir, 'report.json'), 'utf8'));
+    expect(pending.some((p: { relationKey: string }) => p.relationKey === relationKey)).toBe(false);
+    expect(decided.some((d: { relationKey: string; decision: string }) => d.relationKey === relationKey && d.decision === 'confirm')).toBe(true);
+    expect(report.conflicts.some((c: { resolution: string }) => c.resolution === ConflictResolution.ManuallyResolved)).toBe(true);
+    expect(report.task.ledgerVersion).toBe(JSON.parse(fs.readFileSync(path.join(vdir, 'task.json'), 'utf8')).ledgerVersion);
+  });
+
+  test('failed submission leaves queue and decided untouched (no half-write)', async () => {
+    const { cwd, taskId, relationKey } = await setupWithPending();
+    const dir = path.join(cwd, '.office-requirements', taskId);
+    const before = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
+    expect(() => submitRequirements(cwd, taskId, [], [], { mode: 'replace', confirmReplace: true, expectedVersion: 999 })).toThrow(/版本不匹配/);
+    const after = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
+    expect(after).toBe(before);
+    expect(listPendingConfirmations(cwd).some(p => p.relationKey === relationKey)).toBe(true);
   });
 });
