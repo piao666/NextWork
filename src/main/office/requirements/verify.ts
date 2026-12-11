@@ -33,7 +33,7 @@ import { type EvidenceParseResult,parseDocxEvidence } from './parseAdapter';
 import { buildReport, TOOL_LIMITATIONS } from './report';
 import { withTaskLock } from './taskLock';
 import { CN_FONT_SIZE_PT } from './validate';
-import { loadTask, saveTaskFiles } from './workspace';
+import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
 export const VERIFIER_VERSION = 'p2-first-batch-1';
 const TWIPS_PER_MM = 56.6929;
@@ -107,12 +107,24 @@ function checkRequirement(
     result.limitation = '首批回验仅支持 DOCX 产物；其他格式无法检查';
     return result;
   }
+  // 审查四轮 3：解析失败不能证明缺失；部分解析按检查器可用覆盖范围判断
+  if (parsed.document.readStatus === 'failed') {
+    result.status = VerificationStatus.Uncheckable;
+    result.limitation = `产物解析失败（${parsed.document.readFailureReason ?? '未知'}），不能证明缺失或符合`;
+    return result;
+  }
+  const partial = parsed.document.readStatus === 'partial';
   const subject = requirement.subject;
   const value = requirement.value;
   const key = checkerKeyOf(subject);
   if (key && !SUPPORTED_OPERATORS[key].includes(requirement.operator)) {
     result.status = VerificationStatus.Uncheckable;
     result.limitation = `检查器 ${key} 不支持操作符 ${requirement.operator}（支持：${SUPPORTED_OPERATORS[key].join('/')}）`;
+    return result;
+  }
+  if (partial && key !== 'field') {
+    result.status = VerificationStatus.Uncheckable;
+    result.limitation = '产物部分解析（覆盖不完整），未读到不等于不存在，结构/字号/边距不判通过或失败';
     return result;
   }
 
@@ -202,7 +214,8 @@ function checkRequirement(
     const hitBlock = parsed.blocks.find(b => b.text.replace(/\s+/g, '').includes(needle));
     result.measuredValue = needle || null;
     if (hitBlock) result.artifactAnchor = { kind: 'docx', bodyIndex: hitBlock.anchor.kind === 'docx' ? hitBlock.anchor.bodyIndex : -1, artifactPath };
-    result.status = needle && hitBlock ? VerificationStatus.Passed : VerificationStatus.Failed;
+    result.status = needle && hitBlock ? VerificationStatus.Passed : (partial ? VerificationStatus.Uncheckable : VerificationStatus.Failed);
+    if (partial && !hitBlock) result.limitation = '部分解析：未读到不等于不存在';
     result.limitation = '仅存在性检查；字段位置校验待 P2.2 字段映射';
     return result;
   }
@@ -227,7 +240,17 @@ export interface VerifyTaskResult {
   retryRequired?: boolean;
 }
 
-/** 回验入口：任务级串行化 → 解析产物 → 逐项检查 → 版本校验 → 与台账同快照保存 → 交付门报告。 */
+/** 读取存储提交版本（覆盖每次快照提交，含不递增 ledgerVersion 的拒绝决定）。 */
+function readStorageVersion(cwd: string, taskId: string): number | null {
+  try {
+    const pointer = JSON.parse(fs.readFileSync(path.join(workspaceRoot(cwd), taskId, 'current.json'), 'utf8')) as { storageVersion?: number };
+    return Number.isSafeInteger(pointer.storageVersion) ? pointer.storageVersion as number : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 回验入口：任务级串行化 → 解析产物 → 逐项检查 → 存储版本+产物/模板/规则重核 → 同快照保存 → 交付门报告。 */
 export async function verifyTask(
   cwd: string,
   taskId: string,
@@ -237,7 +260,7 @@ export async function verifyTask(
   return withTaskLock(taskId, async () => {
     const files = loadTask(cwd, taskId);
     if (!files) throw new Error(`task not found: ${taskId}`);
-    const loadedLedgerVersion = files.task.ledgerVersion;
+    const loadedStorageVersion = readStorageVersion(cwd, taskId);
     const artifactBuffer = fs.readFileSync(artifactPath);
     const templateBuffer = templatePath ? fs.readFileSync(templatePath) : undefined;
     const parsed = artifactPath.toLowerCase().endsWith('.docx')
@@ -250,11 +273,24 @@ export async function verifyTask(
     const bindingHash = computeBindingHash(artifactBuffer, active, templateBuffer);
     for (const r of results) r.bindingHash = bindingHash;
     const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
-    // 审查修复三轮 1：保存前校验任务版本；解析期间有新提交/确认则拒绝写回旧快照
-    const fresh = loadTask(cwd, taskId);
-    if (!fresh || fresh.task.ledgerVersion !== loadedLedgerVersion) {
-      return { report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, false), results: [] as VerificationResult[], binding, retryRequired: true };
+    const retry = (): VerifyTaskResult => {
+      const fresh = loadTask(cwd, taskId);
+      return {
+        report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, true, rulesIdentityMissing()),
+        results: [] as VerificationResult[], binding, retryRequired: true,
+      };
+    };
+    // 审查四轮 1：存储版本覆盖每次快照提交（含拒绝决定）；解析期间任何提交/确认/拒绝 → 拒绝写回
+    if (readStorageVersion(cwd, taskId) !== loadedStorageVersion) return retry();
+    // 审查四轮 2：保存/返回前重核产物、模板、规则身份；变化 → 拒绝写回并要求重验
+    try {
+      const freshArtifact = fs.readFileSync(artifactPath);
+      const freshTemplate = templatePath ? fs.readFileSync(templatePath) : undefined;
+      if (computeBindingHash(freshArtifact, active, freshTemplate) !== bindingHash) return retry();
+    } catch {
+      return retry();
     }
+    if ((rulesHashProvider?.() ?? null) !== rulesHash) return retry();
     files.verification = results;
     files.verifyBinding = binding;
     const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false, rulesHash === null);

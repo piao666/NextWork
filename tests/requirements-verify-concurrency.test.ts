@@ -73,3 +73,59 @@ describe('verify/submit concurrency (deterministic gate)', () => {
     expect(second.results).toHaveLength(2);
   });
 });
+
+describe('round4: reject interleaving and artifact swap during parse', () => {
+  test('reject during parse window is not overwritten by verify save', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc4-'));
+    tempDirs.push(dir);
+    const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
+    const source = await writeDocx(dir, 'source.docx', sourceBody);
+    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    submitRequirements(dir, started.task.taskId, [
+      req('R-OLD', 'field.bond', '20000', 'b-2', '投标保证金须为贰万元整'),
+      req('R-NEW', 'field.bond', '30000', 'b-3', '现将投标保证金修改为人民币叁万元整'),
+    ]);
+    submitRequirements(dir, started.task.taskId, [], [{
+      addendumRequirementId: 'R-NEW', supersedesRequirementId: 'R-OLD', basis: '补遗',
+      evidence: { documentId: 'src-1', blockId: 'b-3', quote: '现将投标保证金修改为人民币叁万元整' },
+    }]);
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('保证金30000元。', 24)) + '<w:sectPr><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>');
+    parseGate.promise = new Promise<void>(r => { parseGate.resolve = r; });
+    const verifyPromise = verifyTask(dir, started.task.taskId, artifact);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    // 解析窗口内用户选择保留冲突（reject 不递增 ledgerVersion，但递增存储版本）
+    const { resolveConfirmation, listPendingConfirmations } = await import('../src/main/office/requirements/confirmations');
+    const pending = listPendingConfirmations(dir);
+    expect(pending).toHaveLength(1);
+    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'reject');
+    parseGate.resolve!();
+    const first = await verifyPromise;
+    expect(first.retryRequired).toBe(true);
+    // 拒绝决定保留：待确认队列空且 decided 含 reject
+    expect(listPendingConfirmations(dir)).toHaveLength(0);
+    const files = loadTask(dir, started.task.taskId)!;
+    expect(files.decided.some(d => d.decision === 'reject')).toBe(true);
+    expect(files.requirements.find(r => r.id === 'R-OLD')!.supersededBy).toBeUndefined();
+  });
+
+  test('artifact swapped during parse: first return must not look fresh', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc4b-'));
+    tempDirs.push(dir);
+    const source = await writeDocx(dir, 'source.docx', SOURCE);
+    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    submitRequirements(dir, started.task.taskId, [req('R-FONT', 'body.font_size', 12, 'b-0', '正文须使用小四号字体')]);
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文十二磅。', 24)) + '<w:sectPr><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>');
+    parseGate.promise = new Promise<void>(r => { parseGate.resolve = r; });
+    const verifyPromise = verifyTask(dir, started.task.taskId, artifact);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    // 解析等待期间产物被换为 16pt
+    const swapped = await writeDocx(dir, 'swapped.docx', para(run('正文十六磅。', 32)) + '<w:sectPr><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>');
+    fs.copyFileSync(swapped, artifact);
+    parseGate.resolve!();
+    const first = await verifyPromise;
+    expect(first.retryRequired).toBe(true);
+    expect(first.report.deliveryGate?.stale).not.toBe(false);
+  });
+});

@@ -322,3 +322,32 @@ describe('round3: concurrency, inherited runs, wrapped runs, per-side pgMar, rul
     configureVerifyContext({});
   });
 });
+
+describe('round4: corrupt and partial parse must not prove absence', () => {
+  test('non-DOCX bytes saved as .docx: section check uncheckable not failed', async () => {
+    const dir = tmp();
+    const fake = path.join(dir, 'fake.docx');
+    fs.writeFileSync(fake, 'this is not a zip at all');
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-SEC', 'section.exists', '第一章 总则', { source: { documentId: 'src-1', blockId: 'b-2', quote: '第一章 总则须存在' } })]);
+    const { results } = await verifyTask(cwd, taskId, fake);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+    expect(results[0].limitation).toMatch(/解析失败/);
+  });
+  test('partial parse (sdt): structural checks uncheckable; field presence provable', async () => {
+    const dir = tmp();
+    const body = '<w:sdt><w:sdtContent>' + para(run('第一章 总则', 24)) + '</w:sdtContent></w:sdt>' + para(run('保证金30000元。', 24)) + sect(1440);
+    const artifact = await writeDocx(dir, 'artifact.docx', body);
+    const { cwd, taskId } = await setup(dir, SOURCE, [
+      req('R-SEC', 'section.exists', '第一章 总则', { source: { documentId: 'src-1', blockId: 'b-2', quote: '第一章 总则须存在' } }),
+      req('R-FIELD', 'field.bond', '30000', { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } }),
+      req('R-MISS', 'field.absent', '99999', { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } }),
+    ]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    const sec = results.find(r => r.requirementId === 'R-SEC')!;
+    const field = results.find(r => r.requirementId === 'R-FIELD')!;
+    const miss = results.find(r => r.requirementId === 'R-MISS')!;
+    expect(sec.status).toBe(VerificationStatus.Uncheckable);
+    expect(field.status).toBe(VerificationStatus.Passed);
+    expect(miss.status).toBe(VerificationStatus.Uncheckable);
+  });
+});
