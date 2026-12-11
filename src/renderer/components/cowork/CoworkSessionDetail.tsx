@@ -213,6 +213,7 @@ import {
   resolveOutputLimitPromptMode,
 } from './outputLimitPrompt';
 import PlanConfirmationCard from './PlanConfirmationCard';
+import RequirementsConfirmationCard from './RequirementsConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { restoreImageAttachmentsFromMessage } from './restoreImageAttachments';
 import {
@@ -7594,6 +7595,10 @@ if (isAgentBrowserPreviewTabOpen) {
                 />
               )}
             </div>
+          )}
+          {/* 补遗覆盖关系确认卡片（§12.3 可信用户确认入口）：有待确认关系时显示 */}
+          {sessionWorkingDirectory && (
+            <RequirementsConfirmationCard cwd={sessionWorkingDirectory} />
           )}
           {/* 让位只隐藏不卸载：CoworkPromptInput 内持有附件、录音等本地状态，
               而且 promptInputRef 的重新编辑/聚焦都依赖它保持挂载。 */}

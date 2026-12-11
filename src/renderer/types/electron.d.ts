@@ -1972,6 +1972,19 @@ interface IElectronAPI {
       onError: (callback: (data: VolcAsrErrorEvent) => void) => () => void;
     };
   };
+  officeRequirements: {
+    listPendingConfirmations: (cwd: string) => Promise<import('../../../shared/office/requirements/types').PendingRelationConfirmation[]>;
+    resolveConfirmation: (request: {
+      cwd: string;
+      taskId: string;
+      relationKey: string;
+      decision: import('../../../shared/office/requirements/constants').ConfirmationDecision;
+    }) => Promise<{
+      decision: import('../../../shared/office/requirements/constants').ConfirmationDecision;
+      relationKey: string;
+      report: import('../../../shared/office/requirements/types').RequirementsTaskReport | null;
+    }>;
+  };
   artifact: {
     office: OfficeBridges;
     markdown: MarkdownFileBridge;

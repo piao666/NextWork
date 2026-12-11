@@ -114,6 +114,7 @@ import {
   LocalWebServicesIpc,
 } from '../shared/localWebServices/constants';
 import { McpIpcChannel } from '../shared/mcp/constants';
+import { ConfirmationDecision, RequirementsIpc } from '../shared/office/requirements/constants';
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
 import type { Platform } from '../shared/platform';
@@ -138,8 +139,8 @@ import {
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
 import {
-  SkillWorkshopIpcChannel,
   type SkillHistoryScanFinishedPayload,
+  SkillWorkshopIpcChannel,
   type SkillWorkshopSettings,
 } from '../shared/skills/workshop';
 import { SkinIpc } from '../shared/skin/constants';
@@ -1467,6 +1468,11 @@ contextBridge.exposeInMainWorld('electron', {
         };
       },
     },
+  },
+  officeRequirements: {
+    listPendingConfirmations: (cwd: string) => ipcRenderer.invoke(RequirementsIpc.ListPendingConfirmations, cwd),
+    resolveConfirmation: (request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision }) =>
+      ipcRenderer.invoke(RequirementsIpc.ResolveConfirmation, request),
   },
   artifact: {
     office: createOfficeBridges(ipcRenderer),

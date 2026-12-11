@@ -2100,6 +2100,18 @@ this.writeSessionProjections([id], () => {
   }
 
   /**
+   * 全部会话的工作目录清单（Office 要求台账的会话归属边界用，见 requirements/taskEntry）。
+   * 只读 DISTINCT cwd，不改动任何会话数据。与按 ID 查询的 listSessionCwds 互补。
+   */
+  listAllSessionCwds(limit = 500): string[] {
+    const rows = this.getAll<{ cwd: string }>(
+      'SELECT DISTINCT cwd FROM cowork_sessions WHERE cwd IS NOT NULL AND TRIM(cwd) != \'\' ORDER BY updated_at DESC LIMIT ?',
+      [limit],
+    );
+    return rows.map(row => row.cwd).filter(Boolean);
+  }
+
+  /**
    * 列出面向用户的会话（默认隐藏物化子会话，见 VISIBLE_SESSION_PREDICATE）。
    *
    * `includeSubagentChildren` 只给 library 的历史回填用：那条路径要逐页遍历**全部**

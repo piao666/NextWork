@@ -22,7 +22,10 @@ export interface OfficeMcpStdioLaunch {
 
 const RUNTIME_CONFIG_FILE_NAME = 'runtime.json';
 
-export const buildOfficeMcpServerSource = (spec: OfficeEditorSpec): string => String.raw`import fs from 'node:fs/promises';
+/** MCP server 生成只依赖 editorName + agent 段；完整 OfficeEditorSpec 是其超集（编辑器与要求台账共用）。 */
+export type OfficeMcpServerSpec = Pick<OfficeEditorSpec, 'editorName' | 'agent'>;
+
+export const buildOfficeMcpServerSource = (spec: OfficeMcpServerSpec): string => String.raw`import fs from 'node:fs/promises';
 import readline from 'node:readline';
 
 const serverName = ${JSON.stringify(spec.agent.serverName)};
@@ -134,7 +137,7 @@ const writeFileIfChanged = (filePath: string, contents: string, mode: number): v
 /** Write the server and its bridge credentials under the generated OpenClaw state directory. */
 export const resolveOfficeMcpStdioLaunch = (
   baseDir: string,
-  spec: OfficeEditorSpec,
+  spec: OfficeMcpServerSpec,
   options: OfficeMcpLaunchOptions,
 ): OfficeMcpStdioLaunch => {
   const { serverName } = spec.agent;

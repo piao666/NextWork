@@ -177,6 +177,7 @@ import {
   TaskCompletionNotificationMode,
   WaitingNotificationKind,
 } from '../shared/notifications/constants';
+import { ConfirmationDecision, RequirementsIpc } from '../shared/office/requirements/constants';
 import {
   OpenClawEngineIpc,
   OpenClawEnginePhase,
@@ -711,6 +712,14 @@ import {
 import { isMediaGenerationTurn } from './mediaTurnModelRouting';
 import { MAIN_OFFICE_FORMATS } from './office/formats';
 import { OfficeEditing } from './office/officeEditing';
+import { listPendingConfirmations, resolveConfirmation } from './office/requirements/confirmations';
+import {
+  handleRequirementsToolRequest,
+  REQUIREMENTS_MCP_ROUTE,
+  REQUIREMENTS_MCP_SERVER_NAME,
+  resolveRequirementsMcpLaunch,
+} from './office/requirements/requirementsMcp';
+import { assertCwdAllowed,configureRequirementsBoundary } from './office/requirements/taskEntry';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 import {
@@ -3763,7 +3772,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       },
       getOfficeMcpServers: () => {
         const mcpRuntime = getMcpRuntime();
-        return officeEditing.mcpServers(
+        const servers = officeEditing.mcpServers(
           path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
           {
             electronNodeRuntimePath: getElectronNodeRuntimePath(),
@@ -3771,6 +3780,23 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
             callbackUrl: id => mcpRuntime.getEditorCallbackUrl(id),
           },
         );
+        // 要求台账 MCP（P1）：与编辑器 MCP 同机制并入 mcp.servers；失败不拖累其余配置同步。
+        const requirementsBridgeUrl = mcpRuntime.getEditorCallbackUrl(REQUIREMENTS_MCP_ROUTE);
+        if (requirementsBridgeUrl) {
+          try {
+            servers[REQUIREMENTS_MCP_SERVER_NAME] = resolveRequirementsMcpLaunch(
+              path.join(getOpenClawEngineManager().getStateDir(), 'generated'),
+              {
+                electronNodeRuntimePath: getElectronNodeRuntimePath(),
+                bridgeUrl: requirementsBridgeUrl,
+                bridgeSecret: mcpRuntime.getBridgeSecret(),
+              },
+            );
+          } catch (error) {
+            console.warn('[OfficeRequirements] Could not prepare the requirements MCP server:', error);
+          }
+        }
+        return servers;
       },
       getMcpBridgeSecret: () => getMcpRuntime().getBridgeSecret(),
       getAgents: () => getCoworkStore().listAgents(),
@@ -5961,6 +5987,15 @@ const startAskUserServer = async (): Promise<void> => {
       request => officeEditing.callTool(editor.id, request.tool, request.args),
     );
   }
+  // 要求台账任务入口（P1）：主进程直接应答，不经渲染层编辑器。
+  runtime.setEditorToolHandler(REQUIREMENTS_MCP_ROUTE, 'OfficeRequirements', handleRequirementsToolRequest);
+  // 会话归属边界：cwd 必须属于配置的工作目录或某个真实会话的 cwd（桥请求无会话上下文的补偿控制）。
+  configureRequirementsBoundary({
+    getAllowedCwds: () => {
+      const store = getCoworkStore();
+      return [...new Set([store.getConfig().workingDirectory, ...store.listAllSessionCwds()])].filter(Boolean);
+    },
+  });
   runtime.setMemoryWriteHandler(async request => memoryService.writeFromAgent(request));
 };
 
@@ -19254,6 +19289,15 @@ if (sessionAgentId !== 'main') {
   });
   registerMarkdownEditingHandlers(() => mainWindow);
   officeEditing.register(() => mainWindow);
+  // 要求台账可信确认通道（§12.3）：仅渲染层用户点击可发起；cwd 经会话归属清单校验。
+  ipcMain.handle(RequirementsIpc.ListPendingConfirmations, (_event, cwd: string) => {
+    assertCwdAllowed(cwd);
+    return listPendingConfirmations(cwd);
+  });
+  ipcMain.handle(RequirementsIpc.ResolveConfirmation, (_event, request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision }) => {
+    assertCwdAllowed(request.cwd);
+    return resolveConfirmation(request.cwd, request.taskId, request.relationKey, request.decision);
+  });
   registerImageEditingHandlers(() => mainWindow, imageEditing);
 
   // 2026-09-14 恢复实时（用户要求「一边说一边转」）：火山 sauc 直连实时会话
