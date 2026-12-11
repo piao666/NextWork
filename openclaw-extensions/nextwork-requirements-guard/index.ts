@@ -19,7 +19,14 @@ const plugin = {
   name: 'NextWork Requirements Guard',
   description: 'Trusted session-identity injection for requirements ledger tools; bypass audit for office-source parsing.',
   register(api: OpenClawPluginApi) {
-    api.on('before_tool_call', (event: GuardToolEvent, ctx: GuardCtx) => {
+    api.on('before_tool_call', (event: GuardToolEvent, rawCtx: GuardCtx) => {
+      const ctx: GuardCtx = { ...rawCtx };
+      if (!ctx.workspaceDir && ctx.sessionKey) {
+        try {
+          const entry = (api.runtime as unknown as { session?: { getSessionEntry?: (p: { sessionKey: string }) => { cwd?: string } | undefined } })?.session?.getSessionEntry?.({ sessionKey: ctx.sessionKey });
+          if (entry?.cwd) ctx.workspaceDir = entry.cwd;
+        } catch { /* 观测降级：fallback 审计仍落 */ }
+      }
       const decision = decideGuard(event, ctx);
       if (decision.audit) appendAudit(ctx.workspaceDir, decision.audit);
       if (decision.action === 'block') {

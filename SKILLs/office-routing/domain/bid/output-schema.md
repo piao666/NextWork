@@ -45,8 +45,18 @@ versionRelations（补遗覆盖）：`{addendumRequirementId, supersedesRequirem
 
 返回：`report`（requirementStats/conflicts/needsReview/verificationSummary/toolLimitations）+ `rejected`（逐条失败原因）+ `pendingConfirmations`（待用户界面确认的关系）。
 
-## 状态语义（审查修复轮：引文可定位 ≠ 内容已确认）
+## 回验 subject 词汇（P2.0d：首批检查器按 subject 匹配，中文标签不匹配=uncheckable）
 
+requirements_verify 首批检查器只认以下 subject（value 口径见括号）；其余 subject 判 uncheckable/needs_review：
+- `section.exists`（value=章节标题字符串；检查产物标题含该标题）
+- `body.font_size`（value=pt 数值或中文字号名如"小四"；仅直接格式事实，继承不解析→uncheckable）
+- `page.margins.top|bottom|left|right`（value=mm 数值；单节 sectPr，多节→uncheckable）
+- `field.<名称>`（value=须在产物全文存在的字符串；仅存在性，位置校验待 P2.2）
+
+提交要求时**必须用上述 subject 键**（中文描述放 description/obligation，不放 subject）。
+unit 须与引文量纲一致（引文"毫米"则 unit 写"毫米"，写 mm 会被确定性校验退回）。
+
+## 状态语义（审查修复轮：引文可定位 ≠ 内容已确认）
 - `sourceVerified`：来源锚点+引文已核验（与内容确认分离）。
 - `contentChecks`：value/unit/日期/字号等可确定项与引文的一致性（consistent/inconsistent/unverifiable）。
   数值校验含中文数字（贰万→20000）、万/亿缩放、中文字号↔pt、日期↔ISO。

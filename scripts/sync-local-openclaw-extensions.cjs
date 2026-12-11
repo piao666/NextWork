@@ -30,6 +30,24 @@ function syncLocalOpenClawExtensions(runtimeRoot) {
     copied.push(entry.name);
   }
 
+  // 拷贝源码后必须编译 TS 入口：否则目录缺 index.js，启动期 heal 会把它当
+  // 残缺目录清掉，插件（如 nextwork-requirements-guard 的 before_tool_call 钩子）
+  // 静默不加载。编译放在 sync 内、heal 之前，保证启动路径自洽。
+  if (copied.length > 0) {
+    const { spawnSync } = require('child_process');
+    const precompile = path.join(__dirname, 'precompile-openclaw-extensions.cjs');
+    const result = spawnSync(process.execPath, [precompile, targetRoot], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+    });
+    if (result.status !== 0) {
+      console.warn(
+        `[sync-local-openclaw-extensions] precompile failed (exit ${result.status}):`,
+        (result.stderr || result.stdout || '').slice(0, 300),
+      );
+    }
+  }
+
   return { sourceDir, targetRoot, copied };
 }
 

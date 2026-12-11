@@ -10,6 +10,7 @@
  * 审计落 <cwd>/.office-requirements/guard-audit.jsonl，供绕过监测器消费。
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export interface GuardToolEvent {
@@ -118,12 +119,15 @@ export function decideGuard(event: GuardToolEvent, ctx: GuardCtx): GuardDecision
 }
 
 export function appendAudit(cwd: string | undefined, entry: GuardAuditEntry): void {
-  if (!cwd) return;
-  try {
-    const dir = path.join(cwd, '.office-requirements');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(path.join(dir, 'guard-audit.jsonl'), `${JSON.stringify(entry)}\n`);
-  } catch {
-    // 审计失败不阻断工具调用（监测补偿控制，非安全关键）
+  // ctx 可能缺 workspaceDir：落全局 fallback 审计，保证"hook 是否触发"可观测
+  const targets = cwd ? [path.join(cwd, '.office-requirements')] : [];
+  targets.push(path.join(os.tmpdir(), 'requirements-guard-audit'));
+  for (const dir of targets) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(path.join(dir, 'guard-audit.jsonl'), `${JSON.stringify(entry)}\n`);
+    } catch {
+      // 审计失败不阻断工具调用（监测补偿控制，非安全关键）
+    }
   }
 }

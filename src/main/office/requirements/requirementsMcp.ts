@@ -66,6 +66,7 @@ export const REQUIREMENTS_TOOL_DEFINITIONS: readonly OfficeToolDefinition[] = [
       'CONTRACT: default mode=merge upserts by stable id (batched submissions are safe; an empty batch never clears the ledger).',
       'mode=replace is a full replacement and requires confirmReplace=true plus expectedVersion equal to the current ledgerVersion.',
       'Each item needs id/category/subject/operator/strength/origin and source {documentId, blockId, quote}.',
+      'SUBJECT VOCABULARY for requirements_verify first-batch checkers: section.exists (value=section title), body.font_size (value=pt number or Chinese size name), page.margins.top|bottom|left|right (value=mm number), field.<name> (value=presence string). Other subjects are uncheckable. Put Chinese descriptions in description, not subject. Unit must match the quote dimension (毫米 not mm when quote says 毫米).',
       'confirmed means source anchor verified AND deterministic content checks (number/unit/date/font-size vs quote) all consistent;',
       'semantic values or strength without explicit obligation markers stay needs_review. A wrong value is never confirmed just because the quote exists.',
       'Amendment evidence is only a candidate; this tool cannot supply trusted confirmation. Verified-evidence relations enter a pending queue shown in the product confirmation panel; tell the user to confirm or reject there. Both items remain open until then.',
