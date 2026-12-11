@@ -3,6 +3,7 @@
  * 1 段落内分节/缺 pgMar；2 混合字号/正文范围；3 失效统计与交付门；
  * 4 交付门缺口汇总；5 替代排除/operator 分流；边界：产物锚点定位、pending 损坏恢复。
  */
+import crypto from 'crypto';
 import fs from 'fs';
 import JSZip from 'jszip';
 import os from 'os';
@@ -12,6 +13,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { listPendingConfirmations, resolveConfirmation } from '../src/main/office/requirements/confirmations';
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { configureVerifyContext,verifyTask } from '../src/main/office/requirements/verify';
+import { loadTask } from '../src/main/office/requirements/workspace';
 import { VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
@@ -349,5 +351,88 @@ describe('round4: corrupt and partial parse must not prove absence', () => {
     expect(sec.status).toBe(VerificationStatus.Uncheckable);
     expect(field.status).toBe(VerificationStatus.Passed);
     expect(miss.status).toBe(VerificationStatus.Uncheckable);
+  });
+});
+
+describe('round5: content carriers, textless markers, verifier migration', () => {
+  async function writeAltChunkDocx(dir: string, name: string, inCell: boolean): Promise<string> {
+    const chunk = '<w:altChunk r:id="rIdA"/>';
+    const body = inCell
+      ? '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>' + para(run('表内载体。', 24)) + chunk + '</w:tc></w:tr></w:tbl>' + sect(1440)
+      : para(run('正文。', 24)) + chunk + sect(1440);
+    const zip = new JSZip();
+    zip.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="html" ContentType="text/html"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+    zip.file('_rels/.rels', RELS);
+    zip.file('word/document.xml', `<?xml version="1.0"?><w:document ${W} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body}</w:body></w:document>`);
+    zip.file('word/_rels/document.xml.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.html"/></Relationships>');
+    zip.file('word/afchunk.html', '<html><body><h1>第一章 总则</h1><p>引用内容正文。</p></body></html>');
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    return file;
+  }
+
+  test('altChunk referenced heading: section uncheckable, coverage gap registered', async () => {
+    const dir = tmp();
+    const artifact = await writeAltChunkDocx(dir, 'artifact.docx', false);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-SEC', 'section.exists', '第一章 总则', { source: { documentId: 'src-1', blockId: 'b-2', quote: '第一章 总则须存在' } })]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+    expect(results[0].limitation).toMatch(/部分解析/);
+    const gaps = getTaskReport(cwd, taskId)!.deliveryGate?.gaps.join() ?? '';
+    expect(gaps).toMatch(/altChunk/);
+  });
+
+  test('altChunk inside table cell also registers gap', async () => {
+    const dir = tmp();
+    const artifact = await writeAltChunkDocx(dir, 'artifact.docx', true);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-SEC', 'section.exists', '第一章 总则', { source: { documentId: 'src-1', blockId: 'b-2', quote: '第一章 总则须存在' } })]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.gaps.join()).toMatch(/altChunk/);
+  });
+
+  test('textless markers do not create gaps; true absence still failed', async () => {
+    const dir = tmp();
+    const body = '<w:bookmarkStart w:id="1" w:name="b"/>' + para(run('正文。', 24)) + '<w:bookmarkEnd w:id="1"/>' + sect(1440);
+    const artifact = await writeDocx(dir, 'artifact.docx', body);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-SEC', 'section.exists', '第一章 总则', { source: { documentId: 'src-1', blockId: 'b-2', quote: '第一章 总则须存在' } })]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.gaps.join()).not.toMatch(/部分解析/);
+    expect(results[0].status).toBe(VerificationStatus.Failed);
+  });
+
+  test('old-verifier saved results become stale after verifier bump', async () => {
+    const dir = tmp();
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文十二磅。', 24)) + sect(1440));
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-FONT', 'body.font_size', 12)]);
+    await verifyTask(cwd, taskId, artifact);
+    // 模拟旧验证器保存的结果：bindingHash 为旧版本哈希
+    const taskDir = path.join(dir, '.office-requirements', taskId);
+    const cur = JSON.parse(fs.readFileSync(path.join(taskDir, 'current.json'), 'utf8')).storageVersion;
+    const legacyBinding = JSON.stringify({
+      bindingHash: 'legacy-p2-first-batch-1-hash', artifactPath: artifact, checkedAt: Date.now(),
+    });
+    fs.writeFileSync(path.join(taskDir, `v${cur}`, 'verify-binding.json'), legacyBinding);
+    // 同步 manifest 哈希（否则完整性校验回退备份，模拟不到旧结果）
+    const manifestPath = path.join(taskDir, `v${cur}`, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest['verify-binding.json'] = crypto.createHash('sha256').update(legacyBinding).digest('hex');
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    const report = getTaskReport(cwd, taskId)!;
+    expect(report.deliveryGate?.stale).toBe(true);
+    expect(report.deliveryGate?.reverifyRequired).toBe(true);
+    // 新验证器重验后恢复新鲜
+    await verifyTask(cwd, taskId, artifact);
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.stale).toBe(false);
+  });
+
+  test('partial field absence limitation keeps specific reason', async () => {
+    const dir = tmp();
+    const body = '<w:sdt><w:sdtContent>' + para(run('第一章 总则', 24)) + '</w:sdtContent></w:sdt>' + para(run('保证金30000元。', 24)) + sect(1440);
+    const artifact = await writeDocx(dir, 'artifact.docx', body);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-MISS', 'field.absent', '99999', { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } })]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+    expect(results[0].limitation).toMatch(/部分解析：未读到不等于不存在/);
   });
 });

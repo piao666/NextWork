@@ -186,6 +186,21 @@ function headingLevelOf(pChildren: OrderedNode[]): number | null {
   return null;
 }
 
+/** 内容载体分类（审查五轮 1）：区分"内容未被读入"与"读入但渲染依赖"，
+ * 与无文本标记（bookmarkStart/proofErr 等，忽略不登记）分开。
+ * 载体出现在顶层/表格/段落任何深度都登记缺口 → partial。 */
+const CARRIERS_UNREAD = new Set(['altChunk', 'subDoc', 'object']);
+const CARRIERS_RENDER_DEPENDENT = new Set(['sdt', 'txbxContent', 'customXml', 'fldSimple', 'smartTag', 'pict', 'AlternateContent']);
+
+/** 递归扫描全树登记内容载体（含表格单元格/段落 run 内部）。 */
+function scanContentCarriers(nodes: OrderedNode[], found: Set<string>): void {
+  for (const node of nodes) {
+    const tag = nodeTag(node);
+    if (CARRIERS_UNREAD.has(tag) || CARRIERS_RENDER_DEPENDENT.has(tag)) found.add(tag);
+    if (tag !== '#text') scanContentCarriers(nodeChildren(node), found);
+  }
+}
+
 /** 未识别但可能含文本的结构：显式登记，不静默丢内容。 */
 const UNKNOWN_STRUCTURE_TAGS = new Set(['sdt', 'txbxContent', 'customXml', 'fldSimple', 'smartTag']);
 
@@ -301,6 +316,8 @@ export async function parseDocxEvidence(
   if (!bodyNode) return failed('缺少 w:body');
 
   const state: DocxWalkState = { blocks: [], sectionPath: [], unknownStructures: new Set(), tableCounter: 0, marginsTwips: [] };
+  // 审查五轮 1：全树递归登记内容载体（顶层/表格/段落内部均覆盖）
+  scanContentCarriers(parsed, state.unknownStructures);
   let bodyIndex = 0;
   for (const child of nodeChildren(bodyNode)) {
     const tag = nodeTag(child);
@@ -367,6 +384,7 @@ export async function parseDocxEvidence(
       continue;
     }
     const partParsed = xmlParser.parse(partXml) as OrderedNode[];
+    scanContentCarriers(partParsed, state.unknownStructures);
     const text = collectText(partParsed);
     if (!text.trim()) continue;
     state.blocks.push({

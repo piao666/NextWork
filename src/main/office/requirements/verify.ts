@@ -35,7 +35,7 @@ import { withTaskLock } from './taskLock';
 import { CN_FONT_SIZE_PT } from './validate';
 import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
-export const VERIFIER_VERSION = 'p2-first-batch-1';
+export const VERIFIER_VERSION = 'p2-first-batch-2'; // 审查五轮：判定语义变更必须提升（损坏/部分解析分流、载体缺口）
 const TWIPS_PER_MM = 56.6929;
 const MARGIN_TOLERANCE_MM = 0.5;
 
@@ -215,8 +215,9 @@ function checkRequirement(
     result.measuredValue = needle || null;
     if (hitBlock) result.artifactAnchor = { kind: 'docx', bodyIndex: hitBlock.anchor.kind === 'docx' ? hitBlock.anchor.bodyIndex : -1, artifactPath };
     result.status = needle && hitBlock ? VerificationStatus.Passed : (partial ? VerificationStatus.Uncheckable : VerificationStatus.Failed);
-    if (partial && !hitBlock) result.limitation = '部分解析：未读到不等于不存在';
-    result.limitation = '仅存在性检查；字段位置校验待 P2.2 字段映射';
+    result.limitation = partial && !hitBlock
+      ? '部分解析：未读到不等于不存在；仅存在性检查，字段位置校验待 P2.2 字段映射'
+      : '仅存在性检查；字段位置校验待 P2.2 字段映射';
     return result;
   }
 
@@ -293,7 +294,13 @@ export async function verifyTask(
     if ((rulesHashProvider?.() ?? null) !== rulesHash) return retry();
     files.verification = results;
     files.verifyBinding = binding;
-    const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false, rulesHash === null);
+    const parseGaps: string[] = [];
+    if (parsed && parsed.document.readStatus === 'partial') {
+      parseGaps.push(`产物部分解析：${(parsed.coverage.unparsedRegions ?? []).join('、') || '覆盖不完整'}（未读到不等于不存在）`);
+    } else if (parsed && parsed.document.readStatus === 'failed') {
+      parseGaps.push(`产物解析失败：${parsed.document.readFailureReason ?? '未知'}（不能证明缺失或符合）`);
+    }
+    const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false, rulesHash === null, parseGaps);
     saveTaskFiles({ ...files, report });
     return { report, results, binding };
   });
