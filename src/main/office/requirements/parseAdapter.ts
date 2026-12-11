@@ -193,11 +193,12 @@ const CARRIERS_UNREAD = new Set(['altChunk', 'subDoc', 'object']);
 const CARRIERS_RENDER_DEPENDENT = new Set(['sdt', 'txbxContent', 'customXml', 'fldSimple', 'smartTag', 'pict', 'AlternateContent']);
 
 /** 递归扫描全树登记内容载体（含表格单元格/段落 run 内部）。 */
-function scanContentCarriers(nodes: OrderedNode[], found: Set<string>): void {
+function scanContentCarriers(nodes: OrderedNode[], unreadFound: Set<string>, degradedFound: Set<string>): void {
   for (const node of nodes) {
     const tag = nodeTag(node);
-    if (CARRIERS_UNREAD.has(tag) || CARRIERS_RENDER_DEPENDENT.has(tag)) found.add(tag);
-    if (tag !== '#text') scanContentCarriers(nodeChildren(node), found);
+    if (CARRIERS_UNREAD.has(tag)) unreadFound.add(tag);
+    else if (CARRIERS_RENDER_DEPENDENT.has(tag)) degradedFound.add(tag);
+    if (tag !== '#text') scanContentCarriers(nodeChildren(node), unreadFound, degradedFound);
   }
 }
 
@@ -207,7 +208,8 @@ const UNKNOWN_STRUCTURE_TAGS = new Set(['sdt', 'txbxContent', 'customXml', 'fldS
 interface DocxWalkState {
   blocks: SourceBlock[];
   sectionPath: string[];
-  unknownStructures: Set<string>;
+  unreadCarriers: Set<string>;
+  degradedCarriers: Set<string>;
   tableCounter: number;
   marginsTwips: Array<{ top: number; bottom: number; left: number; right: number }>;
 }
@@ -315,9 +317,9 @@ export async function parseDocxEvidence(
   const bodyNode = documentNode ? findChild(nodeChildren(documentNode), 'body') : undefined;
   if (!bodyNode) return failed('缺少 w:body');
 
-  const state: DocxWalkState = { blocks: [], sectionPath: [], unknownStructures: new Set(), tableCounter: 0, marginsTwips: [] };
+  const state: DocxWalkState = { blocks: [], sectionPath: [], unreadCarriers: new Set(), degradedCarriers: new Set(), tableCounter: 0, marginsTwips: [] };
   // 审查五轮 1：全树递归登记内容载体（顶层/表格/段落内部均覆盖）
-  scanContentCarriers(parsed, state.unknownStructures);
+  scanContentCarriers(parsed, state.unreadCarriers, state.degradedCarriers);
   let bodyIndex = 0;
   for (const child of nodeChildren(bodyNode)) {
     const tag = nodeTag(child);
@@ -354,7 +356,7 @@ export async function parseDocxEvidence(
       // 末节 sectPr；缺 pgMar 记 null（回验判 uncheckable，不默认为 0 通过）
       state.marginsTwips.push(sectMargins(child));
     } else if (UNKNOWN_STRUCTURE_TAGS.has(tag)) {
-      state.unknownStructures.add(tag);
+      state.degradedCarriers.add(tag);
       const text = collectText(children);
       if (text.trim()) {
         state.blocks.push({
@@ -380,11 +382,11 @@ export async function parseDocxEvidence(
     if (!partMatch) continue;
     const partXml = await zip.file(entry)!.async('string');
     if (XMLValidator.validate(partXml) !== true) {
-      state.unknownStructures.add(`${partMatch[1]}${partMatch[2]}(非良构)`);
+      state.degradedCarriers.add(`${partMatch[1]}${partMatch[2]}(非良构)`);
       continue;
     }
     const partParsed = xmlParser.parse(partXml) as OrderedNode[];
-    scanContentCarriers(partParsed, state.unknownStructures);
+    scanContentCarriers(partParsed, state.unreadCarriers, state.degradedCarriers);
     const text = collectText(partParsed);
     if (!text.trim()) continue;
     state.blocks.push({
@@ -399,20 +401,27 @@ export async function parseDocxEvidence(
     });
   }
 
-  const unknownList = [...state.unknownStructures];
-  const partial = unknownList.length > 0;
+  const unreadList = [...state.unreadCarriers];
+  const degradedList = [...state.degradedCarriers];
+  const partial = unreadList.length > 0 || degradedList.length > 0;
+  const reasons: string[] = [];
+  if (unreadList.length > 0) reasons.push(`未读取内容载体：${unreadList.join('、')}（内容缺失，未读到不等于不存在）`);
+  if (degradedList.length > 0) reasons.push(`降级提取结构：${degradedList.join('、')}（读到了文本但无法可靠还原结构/版面）`);
   return {
     document: {
       ...baseDoc,
       readStatus: partial ? SourceReadStatus.Partial : SourceReadStatus.Parsed,
-      readFailureReason: partial ? `存在未完整支持的结构：${unknownList.join('、')}（文本已按纯文本提取，标待复核）` : undefined,
+      readFailureReason: reasons.length > 0 ? reasons.join('；') : undefined,
     },
     blocks: state.blocks,
     layout: { sectionCount: state.marginsTwips.length, marginsTwips: state.marginsTwips },
     coverage: {
       sourceId: '',
       blocksTotal: state.blocks.length,
-      unparsedRegions: partial ? unknownList.map(t => `结构 ${t} 按纯文本降级提取`) : undefined,
+      unparsedRegions: partial ? [
+        ...unreadList.map(t => `内容载体 ${t} 未读取`),
+        ...degradedList.map(t => `结构 ${t} 按纯文本降级提取`),
+      ] : undefined,
     },
   };
 }

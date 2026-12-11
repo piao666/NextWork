@@ -408,7 +408,8 @@ export function getTaskReport(cwd: string, taskId: string): RequirementsTaskRepo
   const stale = isVerificationStale(files);
   // 审查修复 3：失效时重建报告（失效结果不计入有效通过统计，门标须重新回验）
   if (stale) {
-    return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, true, rulesIdentityMissing());
+    const historicalGaps = files.verifyBinding?.parseGaps?.map(g => `[上次回验历史缺口] ${g}（当前产物待重验，覆盖状态未知）`) ?? [];
+    return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, true, rulesIdentityMissing(), historicalGaps);
   }
   if (files.report) return files.report;
   return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, false, rulesIdentityMissing());

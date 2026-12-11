@@ -288,6 +288,8 @@ export interface VerifyBinding {
   artifactPath: string;
   templatePath?: string;
   checkedAt: number;
+  /** 上次回验的产物解析缺口（产物变化后为历史事实，待重验，不冒充当前状态） */
+  parseGaps?: string[];
 }
 
 /** 确认决定记录（与台账同快照原子提交；首决定生效，同决定幂等，反决定拒绝）。 */

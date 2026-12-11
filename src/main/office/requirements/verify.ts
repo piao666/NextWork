@@ -274,10 +274,19 @@ export async function verifyTask(
     const bindingHash = computeBindingHash(artifactBuffer, active, templateBuffer);
     for (const r of results) r.bindingHash = bindingHash;
     const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
+    const parseGaps: string[] = [];
+    if (parsed && parsed.document.readStatus === 'partial') {
+      parseGaps.push(`产物部分解析：${(parsed.coverage.unparsedRegions ?? []).join('、') || '覆盖不完整'}（未读到不等于不存在）`);
+    } else if (parsed && parsed.document.readStatus === 'failed') {
+      parseGaps.push(`产物解析失败：${parsed.document.readFailureReason ?? '未知'}（不能证明缺失或符合）`);
+    }
     const retry = (): VerifyTaskResult => {
       const fresh = loadTask(cwd, taskId);
+      const historicalGaps = binding.parseGaps?.length
+        ? binding.parseGaps.map(g => `[上次回验历史缺口] ${g}（当前产物待重验，覆盖状态未知）`)
+        : [];
       return {
-        report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, true, rulesIdentityMissing()),
+        report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, true, rulesIdentityMissing(), historicalGaps),
         results: [] as VerificationResult[], binding, retryRequired: true,
       };
     };
@@ -292,14 +301,9 @@ export async function verifyTask(
       return retry();
     }
     if ((rulesHashProvider?.() ?? null) !== rulesHash) return retry();
+    binding.parseGaps = parseGaps;
     files.verification = results;
     files.verifyBinding = binding;
-    const parseGaps: string[] = [];
-    if (parsed && parsed.document.readStatus === 'partial') {
-      parseGaps.push(`产物部分解析：${(parsed.coverage.unparsedRegions ?? []).join('、') || '覆盖不完整'}（未读到不等于不存在）`);
-    } else if (parsed && parsed.document.readStatus === 'failed') {
-      parseGaps.push(`产物解析失败：${parsed.document.readFailureReason ?? '未知'}（不能证明缺失或符合）`);
-    }
     const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false, rulesHash === null, parseGaps);
     saveTaskFiles({ ...files, report });
     return { report, results, binding };

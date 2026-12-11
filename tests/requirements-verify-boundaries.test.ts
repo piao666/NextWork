@@ -13,6 +13,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { listPendingConfirmations, resolveConfirmation } from '../src/main/office/requirements/confirmations';
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { configureVerifyContext,verifyTask } from '../src/main/office/requirements/verify';
+import { loadTask } from '../src/main/office/requirements/workspace';
 import { VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
@@ -408,8 +409,18 @@ describe('round5: content carriers, textless markers, verifier migration', () =>
     // 模拟旧验证器保存的结果：bindingHash 为旧版本哈希
     const taskDir = path.join(dir, '.office-requirements', taskId);
     const cur = JSON.parse(fs.readFileSync(path.join(taskDir, 'current.json'), 'utf8')).storageVersion;
+    // 真实旧版绑定：按 p2-first-batch-1 语义计算（requirements 不含 subject/category/operator，
+    // 无 rulesHash 字段），证明"语义变更→验证器版本变化→自动失效"，非人为哈希差异
+    const files0 = loadTask(cwd, taskId)!;
+    const oldHash = crypto.createHash('sha256').update(JSON.stringify({
+      artifact: crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex'),
+      requirements: files0.requirements.map(r => [r.id, r.source.quote, r.value, r.operator, r.strength, r.unit]),
+      template: null,
+      verifier: 'p2-first-batch-1',
+      schema: 4,
+    })).digest('hex');
     const legacyBinding = JSON.stringify({
-      bindingHash: 'legacy-p2-first-batch-1-hash', artifactPath: artifact, checkedAt: Date.now(),
+      bindingHash: oldHash, artifactPath: artifact, checkedAt: Date.now(),
     });
     fs.writeFileSync(path.join(taskDir, `v${cur}`, 'verify-binding.json'), legacyBinding);
     // 同步 manifest 哈希（否则完整性校验回退备份，模拟不到旧结果）
