@@ -129,3 +129,28 @@ describe('round4: reject interleaving and artifact swap during parse', () => {
     expect(first.report.deliveryGate?.stale).not.toBe(false);
   });
 });
+
+
+test('retry reports the last committed parse gap as historical', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-history-'));
+  tempDirs.push(dir);
+  const source = await writeDocx(dir, 'source.docx', SOURCE);
+  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const taskId = started.task.taskId;
+  submitRequirements(dir, taskId, [req('R-FONT', 'body.font_size', 12, 'b-0', '正文须使用小四号字体')]);
+  const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文', 24)) + '<w:altChunk w:id="chunk"/><w:sectPr/>');
+  const previous = await verifyTask(dir, taskId, artifact);
+  expect(previous.report.deliveryGate?.gaps.join()).toContain('altChunk');
+  parseGate.promise = new Promise<void>(r => { parseGate.resolve = r; });
+  const pending = verifyTask(dir, taskId, artifact);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  fs.appendFileSync(artifact, 'changed');
+  parseGate.resolve!();
+  const result = await pending;
+  expect(result.retryRequired).toBe(true);
+  const gaps = result.report.deliveryGate?.gaps.join() ?? '';
+  expect(gaps).toContain('[上次回验历史缺口]');
+  expect(gaps).toContain('altChunk');
+  expect(gaps).toContain('当前产物待重验');
+});

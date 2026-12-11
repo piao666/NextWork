@@ -446,3 +446,18 @@ describe('round5: content carriers, textless markers, verifier migration', () =>
     expect(results[0].limitation).toMatch(/部分解析：未读到不等于不存在/);
   });
 });
+
+
+test.each(['header1', 'footer1'])('malformed %s is reported as unread', async (part) => {
+  const dir = tmp();
+  const source = await writeDocx(dir, 'bad-part.docx', para(run('正文。', 24)) + sect(1440));
+  const zip = await JSZip.loadAsync(fs.readFileSync(source));
+  zip.file(`word/${part}.xml`, '<w:hdr><w:p>bad');
+  fs.writeFileSync(source, await zip.generateAsync({ type: 'nodebuffer' }));
+  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const reason = started.task.documents[0].readFailureReason ?? '';
+  expect(reason).toContain('未读取');
+  expect(reason).toContain(part);
+  expect(reason).not.toContain('读到了文本');
+  expect(started.coverage[0].unparsedRegions?.join()).toContain(`${part}(非良构，解析失败) 未读取`);
+});

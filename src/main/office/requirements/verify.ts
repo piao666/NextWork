@@ -282,9 +282,9 @@ export async function verifyTask(
     }
     const retry = (): VerifyTaskResult => {
       const fresh = loadTask(cwd, taskId);
-      const historicalGaps = binding.parseGaps?.length
-        ? binding.parseGaps.map(g => `[上次回验历史缺口] ${g}（当前产物待重验，覆盖状态未知）`)
-        : [];
+      // 只从已提交快照读取历史缺口；本次 binding 尚未提交。
+      const priorGaps = fresh?.verifyBinding?.parseGaps ?? files.verifyBinding?.parseGaps ?? [];
+      const historicalGaps = priorGaps.map(g => `[上次回验历史缺口] ${g}（当前产物待重验，覆盖状态未知）`);
       return {
         report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, true, rulesIdentityMissing(), historicalGaps),
         results: [] as VerificationResult[], binding, retryRequired: true,

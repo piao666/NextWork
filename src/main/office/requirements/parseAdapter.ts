@@ -382,7 +382,7 @@ export async function parseDocxEvidence(
     if (!partMatch) continue;
     const partXml = await zip.file(entry)!.async('string');
     if (XMLValidator.validate(partXml) !== true) {
-      state.degradedCarriers.add(`${partMatch[1]}${partMatch[2]}(非良构)`);
+      state.unreadCarriers.add(`${partMatch[1]}${partMatch[2]}(非良构，解析失败)`);
       continue;
     }
     const partParsed = xmlParser.parse(partXml) as OrderedNode[];
