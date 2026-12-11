@@ -150,3 +150,6 @@ volcAsrCredentials.local.json
 # 只锚定根目录，且带尾斜杠只匹配目录，避免误伤子目录下同名文件。
 /tmp*/
 /.build-tmp/
+
+# Local experiment evidence archives (P0/P1 reports cite these; reproducible via scripts/requirements-eval)
+logs/
