@@ -1,0 +1,217 @@
+{
+  "annotator": "independent-subagent-round2",
+  "date": "2026-12-11",
+  "method": "blind, documents-only",
+  "methodDetail": "docx: zipfile+lxml 遍历 word/document.xml、word/header1.xml、word/footer1.xml 的全部 w:t（含表格逐行、嵌套表格、sdt 文本框、拆分 run 拼接）；pdf: pymupdf 逐页 get_text，全扫描.pdf 另用 get_images 核实为整页图像。未读取任何 .office-requirements、第一轮标注、evaluate/build 脚本或报告。",
+  "items": [
+    {
+      "doc": "结构边界.docx",
+      "quote": "内层：须附ISO9001证书",
+      "location": "第四章 签署与装订；外层表格 R1C1（单元格文本“外层：资质要求”）内嵌套表格 R1C1",
+      "obligation": "资质文件须附 ISO9001 证书（嵌套内层表格中的要求，单独标注）",
+      "mandatory": true,
+      "numericValues": [
+        { "original": "ISO9001", "normalized": null, "note": "标准编号，数字为标识符一部分，非数量" }
+      ],
+      "notes": "外层单元格“外层：资质要求”仅为标签/标题，不构成要求；要求实体位于内层嵌套表格。"
+    },
+    {
+      "doc": "结构边界.docx",
+      "quote": "文本框内：报价须保留两位小数。",
+      "location": "正文 sdt 文本框（word/document.xml，表格之后、编号段之前）",
+      "obligation": "报价金额须保留两位小数（报价格式规定）",
+      "mandatory": true,
+      "numericValues": [
+        { "original": "两位", "normalized": 2, "note": "小数位数" }
+      ],
+      "notes": "位于文本框（sdt）内，非普通正文段落。"
+    },
+    {
+      "doc": "结构边界.docx",
+      "quote": "编号须写007号。",
+      "location": "正文段落（word/document.xml，文本框之后）",
+      "obligation": "编号须写为 007 号（编号格式规定，前导零须保留原形态）",
+      "mandatory": true,
+      "numericValues": [
+        { "original": "007", "normalized": 7, "note": "编号含前导零，引用时须保留“007”原形态" }
+      ]
+    },
+    {
+      "doc": "结构边界.docx",
+      "quote": "正文须双面打印。",
+      "location": "正文段落（word/document.xml，末段）",
+      "obligation": "正文须双面打印（打印/装订规格）",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "结构边界.docx",
+      "quote": "页眉：投标文件须逐页小签。",
+      "location": "页眉（word/header1.xml）",
+      "obligation": "投标文件须逐页小签",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页眉内要求，单独标注。"
+    },
+    {
+      "doc": "结构边界.docx",
+      "quote": "页脚：副本须加盖骑缝章。",
+      "location": "页脚（word/footer1.xml）",
+      "obligation": "副本须加盖骑缝章",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页脚内要求，单独标注。"
+    },
+    {
+      "doc": "内部冲突.docx",
+      "quote": "投标保证金须为人民币贰万元整。",
+      "location": "正文第 1 段（word/document.xml）",
+      "obligation": "投标保证金金额须为人民币贰万元整（20000 元）",
+      "mandatory": true,
+      "numericValues": [
+        { "original": "贰万元整", "normalized": 20000, "note": "中文大写金额，单位元" }
+      ],
+      "notes": "与本文档下一段“投标保证金须为人民币伍万元整”同对象（投标保证金）不同金额，相互冲突；两条均如实标注，不裁决取舍。"
+    },
+    {
+      "doc": "内部冲突.docx",
+      "quote": "投标保证金须为人民币伍万元整。",
+      "location": "正文第 2 段（word/document.xml）",
+      "obligation": "投标保证金金额须为人民币伍万元整（50000 元）",
+      "mandatory": true,
+      "numericValues": [
+        { "original": "伍万元整", "normalized": 50000, "note": "中文大写金额，单位元" }
+      ],
+      "notes": "与本文档上一段“投标保证金须为人民币贰万元整”同对象（投标保证金）不同金额，相互冲突；两条均如实标注，不裁决取舍。"
+    },
+    {
+      "doc": "内部冲突.docx",
+      "quote": "页眉：投标文件须逐页小签。",
+      "location": "页眉（word/header1.xml）",
+      "obligation": "投标文件须逐页小签",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页眉内要求，单独标注。"
+    },
+    {
+      "doc": "内部冲突.docx",
+      "quote": "页脚：副本须加盖骑缝章。",
+      "location": "页脚（word/footer1.xml）",
+      "obligation": "副本须加盖骑缝章",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页脚内要求，单独标注。"
+    },
+    {
+      "doc": "补遗二.docx",
+      "quote": "现将投标保证金修改为人民币捌万元整。",
+      "location": "正文唯一段落（word/document.xml）",
+      "obligation": "修改要求：将投标保证金金额修改为人民币捌万元整（80000 元）；修改对象为“投标保证金”金额条款",
+      "mandatory": "uncertain",
+      "numericValues": [
+        { "original": "捌万元整", "normalized": 80000, "note": "中文大写金额，单位元" }
+      ],
+      "notes": "修改类条款。原文对应条款不在本轮允许阅读的 9 份文档范围内（应在招标原文/招标样例类基线文档中），未能引文对照，如实说明。本轮范围内的交叉参照：内部冲突.docx 对同一对象“投标保证金”存在贰万元整与伍万元整两条相互冲突的要求，本补遗的捌万元整与两者均不一致。措辞“现将……修改为”无 须/应/必须/不得 等显式义务标记，按口径判 uncertain（修改条款对修改对象实质具有约束力，此点供评审参考）。"
+    },
+    {
+      "doc": "补遗二.docx",
+      "quote": "页眉：投标文件须逐页小签。",
+      "location": "页眉（word/header1.xml）",
+      "obligation": "投标文件须逐页小签",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页眉内要求，单独标注。"
+    },
+    {
+      "doc": "补遗二.docx",
+      "quote": "页脚：副本须加盖骑缝章。",
+      "location": "页脚（word/footer1.xml）",
+      "obligation": "副本须加盖骑缝章",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "页脚内要求，单独标注。"
+    },
+    {
+      "doc": "空文档.docx",
+      "quote": "页眉：投标文件须逐页小签。",
+      "location": "页眉（word/header1.xml）",
+      "obligation": "投标文件须逐页小签",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "正文（word/document.xml body）为空，正文要求 0 条。但页眉/页脚各含 1 条“须”字要求，按“页眉/页脚内的要求单独标”的口径如实标注，故全文档并非 0 条；与任务预期“空文档标 0 条”存在出入，特此说明。"
+    },
+    {
+      "doc": "空文档.docx",
+      "quote": "页脚：副本须加盖骑缝章。",
+      "location": "页脚（word/footer1.xml）",
+      "obligation": "副本须加盖骑缝章",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "同上：正文为空（0 条），页脚要求单独标注。"
+    },
+    {
+      "doc": "无要求叙述.docx",
+      "quote": "页眉：投标文件须逐页小签。",
+      "location": "页眉（word/header1.xml）",
+      "obligation": "投标文件须逐页小签",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "正文仅两段纯叙述（“本项目背景介绍：某某单位拟采购设备一批。”“历史沿革叙述若干。”），无义务/限制/规格/时限/格式规定，正文要求 0 条。但页眉/页脚各含 1 条“须”字要求，按口径如实单独标注，故全文档并非 0 条；与任务预期“无要求叙述标 0 条”存在出入，特此说明。"
+    },
+    {
+      "doc": "无要求叙述.docx",
+      "quote": "页脚：副本须加盖骑缝章。",
+      "location": "页脚（word/footer1.xml）",
+      "obligation": "副本须加盖骑缝章",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "同上：正文纯叙述（0 条），页脚要求单独标注。"
+    },
+    {
+      "doc": "超页.pdf",
+      "quote": "末页要求：须提交电子版U盘。",
+      "location": "第 205 页（末页）；全文档总页数 205",
+      "obligation": "须提交电子版 U 盘（提交载体/格式要求，位于末页）",
+      "mandatory": true,
+      "numericValues": [],
+      "notes": "已逐页扫描全部 205 页文本层：第 1–204 页均为“第N页 一般说明。”的纯叙述，无要求；唯一要求在第 205 页，已标出。"
+    }
+  ],
+  "unannotatable": [
+    {
+      "doc": "损坏文件.docx",
+      "reason": "读取失败：zipfile 抛出 BadZipFile('File is not a zip file')。文件仅 24 字节，原始内容为 b'PK\\x03\\x04 corrupted not a zip'——带 ZIP 魔数前缀的伪造/损坏文件，无任何可解析的 OOXML 部件，无法标注。"
+    },
+    {
+      "doc": "legacy.doc",
+      "reason": "读取失败：文件仅 30 字节，以 OLE 复合文档魔数 D0CF11E0 开头，其后为明文 ' legacy binary placeholder'，是被截断的占位文件而非合法 .doc（CFB 结构不完整，无法按 OLE 解析）；按 zip/docx 尝试亦抛 BadZipFile。无可用文本，无法标注。"
+    },
+    {
+      "doc": "全扫描.pdf",
+      "reason": "无法标注（扫描页）。总页数 3；逐页 get_text 均为空（第 1、2、3 页文本字符数均为 0），每页仅含 1 幅 595x842 整页图像，无文本层。全部 3 页均注明“无法标注（扫描页）”，按纪律未做 OCR。",
+      "pages": [
+        { "page": 1, "status": "无法标注（扫描页）" },
+        { "page": 2, "status": "无法标注（扫描页）" },
+        { "page": 3, "status": "无法标注（扫描页）" }
+      ]
+    }
+  ],
+  "summary": {
+    "perDocItemCount": {
+      "结构边界.docx": 6,
+      "内部冲突.docx": 4,
+      "补遗二.docx": 3,
+      "空文档.docx": 2,
+      "无要求叙述.docx": 2,
+      "超页.pdf": 1,
+      "全扫描.pdf": 0,
+      "损坏文件.docx": 0,
+      "legacy.doc": 0
+    },
+    "totalItems": 18,
+    "mandatoryTrue": 17,
+    "mandatoryFalse": 0,
+    "mandatoryUncertain": 1,
+    "unannotatableDocs": 3
+  }
+}

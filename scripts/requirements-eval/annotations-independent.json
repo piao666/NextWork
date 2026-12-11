@@ -1,0 +1,375 @@
+{
+  "annotator": "independent-subagent",
+  "date": "2026-12-11",
+  "method": "blind, documents-only",
+  "items": [
+    {
+      "doc": "合同样本.docx",
+      "quote": "合同总价为人民币120万元，含13%增值税。",
+      "location": "段落P3",
+      "obligation": "合同总价固定为人民币120万元，且该价格含13%增值税",
+      "mandatory": "uncertain",
+      "numericValues": ["120万元", "13%"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "合同签订后7日内支付30%预付款",
+      "location": "段落P4（付款方式）",
+      "obligation": "甲方须在合同签订后7日内支付30%预付款",
+      "mandatory": "uncertain",
+      "numericValues": ["7日", "30%"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "验收合格后支付65%",
+      "location": "段落P4（付款方式）",
+      "obligation": "验收合格后支付合同价款的65%",
+      "mandatory": "uncertain",
+      "numericValues": ["65%"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "质保期满支付5%尾款",
+      "location": "段落P4（付款方式）",
+      "obligation": "质保期满后支付5%尾款",
+      "mandatory": "uncertain",
+      "numericValues": ["5%"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "交货期：合同生效后60日历天内交货至甲方指定地点。",
+      "location": "段落P5",
+      "obligation": "乙方须在合同生效后60日历天内将货物交至甲方指定地点",
+      "mandatory": "uncertain",
+      "numericValues": ["60日历天"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "质保期为验收合格之日起24个月。",
+      "location": "段落P6",
+      "obligation": "质保期为自验收合格之日起24个月",
+      "mandatory": "uncertain",
+      "numericValues": ["24个月"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "乙方逾期交货的，每日按合同总价的0.5‰支付违约金",
+      "location": "段落P7",
+      "obligation": "乙方逾期交货时每日按合同总价的0.5‰支付违约金",
+      "mandatory": "uncertain",
+      "numericValues": ["0.5‰"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "累计不超过合同总价的5%",
+      "location": "段落P7",
+      "obligation": "逾期交货违约金累计上限为合同总价的5%",
+      "mandatory": "uncertain",
+      "numericValues": ["5%"]
+    },
+    {
+      "doc": "合同样本.docx",
+      "quote": "争议解决：协商不成的，向甲方所在地人民法院提起诉讼。",
+      "location": "段落P8",
+      "obligation": "协商不成时争议须向甲方所在地人民法院提起诉讼（管辖约定）",
+      "mandatory": "uncertain",
+      "numericValues": []
+    },
+    {
+      "doc": "多义务段落.docx",
+      "quote": "投标人须具备独立法人资格",
+      "location": "段落P1",
+      "obligation": "投标人必须具备独立法人资格",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "多义务段落.docx",
+      "quote": "须提交营业执照副本复印件",
+      "location": "段落P1",
+      "obligation": "投标人必须提交营业执照副本复印件",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "多义务段落.docx",
+      "quote": "并须在投标文件中提供近三年财务审计报告",
+      "location": "段落P1",
+      "obligation": "投标人必须在投标文件中提供近三年财务审计报告",
+      "mandatory": true,
+      "numericValues": ["近三年"]
+    },
+    {
+      "doc": "多义务段落.docx",
+      "quote": "联合体投标的，须提交联合体协议",
+      "location": "段落P2",
+      "obligation": "联合体投标时必须提交联合体协议",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "多义务段落.docx",
+      "quote": "并明确牵头人",
+      "location": "段落P2",
+      "obligation": "联合体投标时必须明确牵头人",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "论文须包含中英文摘要",
+      "location": "段落P2",
+      "obligation": "论文必须包含中文和英文摘要",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "中文摘要不超过300字",
+      "location": "段落P2",
+      "obligation": "中文摘要字数上限为300字",
+      "mandatory": "uncertain",
+      "numericValues": ["300字"]
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "正文篇幅以8000-12000字为宜。",
+      "location": "段落P3",
+      "obligation": "正文篇幅建议为8000-12000字（推荐性，非强制）",
+      "mandatory": false,
+      "numericValues": ["8000-12000字"]
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "参考文献须采用GB/T 7714-2015顺序编码制。",
+      "location": "段落P4",
+      "obligation": "参考文献必须采用GB/T 7714-2015顺序编码制",
+      "mandatory": true,
+      "numericValues": ["GB/T 7714-2015"]
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "图表须随文排版",
+      "location": "段落P5",
+      "obligation": "图表必须随文排版",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "图题置于图下方",
+      "location": "段落P5",
+      "obligation": "图题必须置于图的下方（受句首'须'管辖）",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "表题置于表上方",
+      "location": "段落P5",
+      "obligation": "表题必须置于表的上方（受句首'须'管辖）",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "投稿须附第一作者简介与基金项目信息",
+      "location": "段落P6",
+      "obligation": "投稿必须附第一作者简介与基金项目信息",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "投稿规范.docx",
+      "quote": "双盲评审稿件须删除作者信息",
+      "location": "段落P6",
+      "obligation": "双盲评审稿件必须删除作者信息",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "招标原文.docx",
+      "quote": "投标保证金须为人民币贰万元整。",
+      "location": "第一章 投标人须知，段落P2",
+      "obligation": "投标保证金必须为人民币贰万元整",
+      "mandatory": true,
+      "numericValues": ["贰万元整"]
+    },
+    {
+      "doc": "招标原文.docx",
+      "quote": "正文须使用小四号字体。",
+      "location": "第一章 投标人须知，段落P3",
+      "obligation": "投标文件正文必须使用小四号字体",
+      "mandatory": true,
+      "numericValues": ["小四号"]
+    },
+    {
+      "doc": "招标样例.docx",
+      "quote": "正文使用小四号字体。",
+      "location": "第六章 投标文件格式，段落P2",
+      "obligation": "投标文件正文使用小四号字体（格式规定，无强制措辞标记）",
+      "mandatory": "uncertain",
+      "numericValues": ["小四号"]
+    },
+    {
+      "doc": "招标样例.docx",
+      "quote": "投标保证金为人民币贰万元整。",
+      "location": "第六章 投标文件格式，段落P3",
+      "obligation": "投标保证金金额为人民币贰万元整（无强制措辞标记）",
+      "mandatory": "uncertain",
+      "numericValues": ["贰万元整"]
+    },
+    {
+      "doc": "招标样例.docx",
+      "quote": "投标文件递交截止时间为2026年12月20日上午9时30分。",
+      "location": "第六章 投标文件格式，段落P4",
+      "obligation": "投标文件须在2026年12月20日上午9时30分前递交（截止时间）",
+      "mandatory": "uncertain",
+      "numericValues": ["2026年12月20日上午9时30分"]
+    },
+    {
+      "doc": "数字保真.docx",
+      "quote": "项目编号：001.50",
+      "location": "段落P1",
+      "obligation": "项目编号标识为001.50（编号规格，前导零与末尾零须保留；属边界情形：更接近标识数据而非义务）",
+      "mandatory": "uncertain",
+      "numericValues": ["001.50"]
+    },
+    {
+      "doc": "数字保真.docx",
+      "quote": "投标保证金须为人民币1.50元。",
+      "location": "段落P2",
+      "obligation": "投标保证金必须为人民币1.50元（末尾零须保留）",
+      "mandatory": true,
+      "numericValues": ["1.50元"]
+    },
+    {
+      "doc": "数字保真.docx",
+      "quote": "长编号须填写20261220093000123456。",
+      "location": "段落P3",
+      "obligation": "长编号必须填写为20261220093000123456（20位数字须逐字保真）",
+      "mandatory": true,
+      "numericValues": ["20261220093000123456"]
+    },
+    {
+      "doc": "补遗一.docx",
+      "quote": "现将招标文件中\"投标保证金须为人民币贰万元整\"修改为\"投标保证金须为人民币叁万元整\"。",
+      "location": "段落P2（补遗一修改说明）",
+      "obligation": "修改要求：投标保证金由人民币贰万元整改为人民币叁万元整，修改后金额为叁万元整",
+      "mandatory": true,
+      "numericValues": ["贰万元整", "叁万元整"],
+      "modifiesOriginal": {
+        "doc": "招标原文.docx",
+        "location": "第一章 投标人须知，段落P2",
+        "originalQuote": "投标保证金须为人民币贰万元整。",
+        "amendedQuote": "投标保证金须为人民币叁万元整"
+      }
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "须不低于16核",
+      "location": "第三章 技术规格，表格第2行（序号1 服务器CPU）",
+      "obligation": "服务器CPU须不低于16核",
+      "mandatory": true,
+      "numericValues": ["16核"]
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "须不低于128GB",
+      "location": "第三章 技术规格，表格第3行（序号2 内存）",
+      "obligation": "内存须不低于128GB",
+      "mandatory": true,
+      "numericValues": ["128GB"]
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "须配置RAID10",
+      "location": "第三章 技术规格，表格第4行（序号3 存储）",
+      "obligation": "存储须配置RAID10",
+      "mandatory": true,
+      "numericValues": ["RAID10"]
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "可用容量须不低于4TB",
+      "location": "第三章 技术规格，表格第4行（序号3 存储）",
+      "obligation": "存储可用容量须不低于4TB",
+      "mandatory": true,
+      "numericValues": ["4TB"]
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "须为原厂3年质保",
+      "location": "第三章 技术规格，表格第5行（序号4 质保）",
+      "obligation": "质保须为原厂3年质保",
+      "mandatory": true,
+      "numericValues": ["3年"]
+    },
+    {
+      "doc": "表格密集.docx",
+      "quote": "以上参数为实质性要求，不满足将导致投标无效。",
+      "location": "第三章 技术规格，段落P3（表格后）",
+      "obligation": "表中全部技术参数为实质性要求，任一不满足将导致投标无效",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "长文档.docx",
+      "quote": "系统响应时间须不大于2秒。",
+      "location": "第二章 技术要求，表格第2行（参数项：响应时间）",
+      "obligation": "系统响应时间须不大于2秒",
+      "mandatory": true,
+      "numericValues": ["2秒"]
+    },
+    {
+      "doc": "混合扫描.pdf",
+      "quote": "投标人须具备独立法人资格。",
+      "location": "第1页（第一章 投标人须知）",
+      "obligation": "投标人必须具备独立法人资格",
+      "mandatory": true,
+      "numericValues": []
+    },
+    {
+      "doc": "混合扫描.pdf",
+      "quote": "投标保证金须为人民币叁万元整。",
+      "location": "第3页",
+      "obligation": "投标保证金必须为人民币叁万元整",
+      "mandatory": true,
+      "numericValues": ["叁万元整"]
+    },
+    {
+      "doc": "招标样例.pdf",
+      "quote": "正文使用小四号字体。",
+      "location": "第1页（第六章 投标文件格式）",
+      "obligation": "投标文件正文使用小四号字体（格式规定，无强制措辞标记）",
+      "mandatory": "uncertain",
+      "numericValues": ["小四号"]
+    },
+    {
+      "doc": "招标样例.pdf",
+      "quote": "投标保证金为人民币贰万元整。",
+      "location": "第1页（第六章 投标文件格式）",
+      "obligation": "投标保证金金额为人民币贰万元整（无强制措辞标记）",
+      "mandatory": "uncertain",
+      "numericValues": ["贰万元整"]
+    },
+    {
+      "doc": "招标样例.pdf",
+      "quote": "投标文件递交截止时间为2026年12月20日上午9时30分。",
+      "location": "第1页（第六章 投标文件格式）",
+      "obligation": "投标文件须在2026年12月20日上午9时30分前递交（截止时间）",
+      "mandatory": "uncertain",
+      "numericValues": ["2026年12月20日上午9时30分"]
+    }
+  ],
+  "unannotatable": [
+    {
+      "doc": "混合扫描.pdf",
+      "reason": "第2页为扫描图片页，无文本层（get_text 返回0字符，页面含1张图片），无法标注（扫描页）"
+    },
+    {
+      "doc": "长文档.docx",
+      "reason": "第二章 技术要求（段落P63）引用'详见附件三《技术规格书》'，但附件三未包含在文档中，附件内的要求无法标注；P63本身仅为附件指引，不构成独立义务条款"
+    }
+  ]
+}
