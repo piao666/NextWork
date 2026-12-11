@@ -1,0 +1,435 @@
+/**
+ * 证据解析适配器（P1 步骤 1.2，审查修复轮）。
+ *
+ * 与知识解析（knowledgeAudit/officeFormatParsers）的边界：本模块产出**可回溯锚点**
+ * 的块清单，供要求台账引用；不复用其无锚点/漏属性段落的返回值（P0 探针实证）。
+ * 纪律：
+ *  - DOCX 用真 XML 解析（fast-xml-parser，removeNSPrefix）：正确处理嵌套表格与任意
+ *    命名空间前缀；未识别结构显式登记覆盖缺口，不静默返回 parsed（审查问题 6）；
+ *  - PDF 保留逐页文本与页号映射；**逐页**识别空文本页（空白或扫描，待复核），
+ *    部分扫描不得判为完整解析（审查问题 1）；截断/失败必须进覆盖报告；
+ *  - 解析结果绑定文件内容哈希；定位不足处显式失败，不推造锚点。
+ */
+import { createHash } from 'crypto';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import JSZip from 'jszip';
+import path from 'path';
+
+import {
+  BlockAnchorKind,
+  EvidenceFormat,
+  ParseMethod,
+  SourceBlockType,
+  SourceDocumentRole,
+  SourceReadStatus,
+} from '../../../shared/office/requirements/constants';
+import type {
+  SourceBlock,
+  SourceCoverage,
+  SourceDocument,
+} from '../../../shared/office/requirements/types';
+
+export interface EvidenceParseResult {
+  document: SourceDocument;
+  blocks: SourceBlock[];
+  coverage: SourceCoverage;
+}
+
+export const DEFAULT_DOCX_ENTRY_LIMIT = 2000;
+export const DEFAULT_PDF_MAX_PAGES = 200;
+
+export function sha256Of(buffer: Buffer): string {
+  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
+}
+
+// ---------------------------------------------------------------------------
+// DOCX（真 XML 解析）
+// ---------------------------------------------------------------------------
+
+interface OrderedNode {
+  [tagName: string]: OrderedNode[] | string | Record<string, string> | undefined;
+  ':@'?: Record<string, string>;
+}
+
+const xmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  removeNSPrefix: true,
+  preserveOrder: true,
+  ignoreDeclaration: true,
+  ignorePiTags: true,
+  textNodeName: '#text',
+  trimValues: false,
+  // 审查问题 2（第三轮）：禁止文本/属性自动类型转换——
+  // "001.50" 不得变 1.5，前导零/末尾零/长编号必须逐字保真（证据引文口径）。
+  parseTagValue: false,
+  parseAttributeValue: false,
+});
+
+function nodeTag(node: OrderedNode): string {
+  const keys = Object.keys(node).filter(k => k !== ':@');
+  return keys[0] ?? '';
+}
+
+function nodeChildren(node: OrderedNode): OrderedNode[] {
+  const tag = nodeTag(node);
+  const value = node[tag];
+  return Array.isArray(value) ? value : [];
+}
+
+function nodeAttr(node: OrderedNode, name: string): string | undefined {
+  return node[':@']?.[`@_${name}`];
+}
+
+/** 收集子树内全部 t 文本（任意深度，含嵌套结构）。 */
+function collectText(nodes: OrderedNode[]): string {
+  let out = '';
+  for (const node of nodes) {
+    const tag = nodeTag(node);
+    if (tag === '#text') {
+      out += String(node['#text'] ?? '');
+    } else if (tag === 't') {
+      out += collectText(nodeChildren(node));
+    } else {
+      out += collectText(nodeChildren(node));
+    }
+  }
+  return out;
+}
+
+function findChild(nodes: OrderedNode[], tag: string): OrderedNode | undefined {
+  return nodes.find(n => nodeTag(n) === tag);
+}
+
+function headingLevelOf(pChildren: OrderedNode[]): number | null {
+  const ppr = findChild(pChildren, 'pPr');
+  if (!ppr) return null;
+  const pprChildren = nodeChildren(ppr);
+  const pStyle = findChild(pprChildren, 'pStyle');
+  if (pStyle) {
+    const val = nodeAttr(pStyle, 'val') ?? '';
+    const heading = /^(?:Heading|heading)(\d)$/.exec(val);
+    if (heading) return Number(heading[1]);
+    const cn = /^标题\s*(\d)$/.exec(val);
+    if (cn) return Number(cn[1]);
+  }
+  const outline = findChild(pprChildren, 'outlineLvl');
+  if (outline) {
+    const val = Number(nodeAttr(outline, 'val'));
+    if (Number.isInteger(val)) return val + 1;
+  }
+  return null;
+}
+
+/** 未识别但可能含文本的结构：显式登记，不静默丢内容。 */
+const UNKNOWN_STRUCTURE_TAGS = new Set(['sdt', 'txbxContent', 'customXml', 'fldSimple', 'smartTag']);
+
+interface DocxWalkState {
+  blocks: SourceBlock[];
+  sectionPath: string[];
+  unknownStructures: Set<string>;
+  tableCounter: number;
+}
+
+function walkTable(
+  tblChildren: OrderedNode[],
+  bodyIndex: number,
+  tableIndexPath: number[],
+  state: DocxWalkState,
+): void {
+  const tableBlockId = `t-${tableIndexPath.join('.')}`;
+  state.blocks.push({
+    sourceId: '',
+    blockId: tableBlockId,
+    order: state.blocks.length,
+    type: SourceBlockType.Table,
+    text: collectText(tblChildren),
+    sectionPath: [...state.sectionPath],
+    anchor: { kind: BlockAnchorKind.Docx, bodyIndex, tableIndex: tableIndexPath[0], nestedPath: tableIndexPath.slice(1) },
+    parseMethod: ParseMethod.Native,
+  });
+  let rowIndex = 0;
+  for (const row of tblChildren.filter(n => nodeTag(n) === 'tr')) {
+    let cellIndex = 0;
+    for (const cell of nodeChildren(row).filter(n => nodeTag(n) === 'tc')) {
+      const cellChildren = nodeChildren(cell);
+      const nestedTables = cellChildren.filter(n => nodeTag(n) === 'tbl');
+      const text = collectText(cellChildren.filter(n => nodeTag(n) !== 'tbl'));
+      if (text.trim()) {
+        state.blocks.push({
+          sourceId: '',
+          blockId: `${tableBlockId}-r${rowIndex}-c${cellIndex}`,
+          order: state.blocks.length,
+          type: SourceBlockType.Cell,
+          text,
+          sectionPath: [...state.sectionPath],
+          anchor: {
+            kind: BlockAnchorKind.Docx, bodyIndex,
+            tableIndex: tableIndexPath[0], rowIndex, cellIndex,
+            nestedPath: tableIndexPath.slice(1),
+          },
+          parseMethod: ParseMethod.Native,
+        });
+      }
+      // 嵌套表格：递归处理，锚点带完整路径（审查问题 6 反例）
+      for (const nested of nestedTables) {
+        state.tableCounter += 1;
+        walkTable(nodeChildren(nested), bodyIndex, [...tableIndexPath, state.tableCounter], state);
+      }
+      cellIndex += 1;
+    }
+    rowIndex += 1;
+  }
+}
+
+export async function parseDocxEvidence(
+  buffer: Buffer,
+  fileName: string,
+  filePath: string,
+  entryLimit: number = DEFAULT_DOCX_ENTRY_LIMIT,
+): Promise<EvidenceParseResult> {
+  const contentHash = sha256Of(buffer);
+  const baseDoc: SourceDocument = {
+    id: '',
+    fileName,
+    path: filePath,
+    contentHash,
+    role: SourceDocumentRole.Unknown,
+    format: EvidenceFormat.Docx,
+    readStatus: SourceReadStatus.Pending,
+  };
+  const failed = (reason: string, coverage?: Partial<SourceCoverage>): EvidenceParseResult => ({
+    document: { ...baseDoc, readStatus: SourceReadStatus.Failed, readFailureReason: reason },
+    blocks: [],
+    coverage: { sourceId: '', blocksTotal: 0, ...coverage },
+  });
+
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch (error) {
+    return failed(`不是有效的 OOXML 包: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const entries = Object.keys(zip.files);
+  if (entries.length > entryLimit) {
+    return failed(`OOXML 条目数 ${entries.length} 超过限制 ${entryLimit}`, {
+      truncation: { limit: entryLimit, actual: entries.length, unit: 'zip-entries' },
+    });
+  }
+  const documentXml = zip.file('word/document.xml');
+  if (!documentXml) return failed('缺少 word/document.xml');
+  const xml = await documentXml.async('string');
+  const validation = XMLValidator.validate(xml);
+  if (validation !== true) {
+    return failed(`document.xml 非良构 XML: ${JSON.stringify(validation.err)}`);
+  }
+
+  let parsed: OrderedNode[];
+  try {
+    parsed = xmlParser.parse(xml) as OrderedNode[];
+  } catch (error) {
+    return failed(`XML 解析失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const documentNode = findChild(parsed, 'document');
+  const bodyNode = documentNode ? findChild(nodeChildren(documentNode), 'body') : undefined;
+  if (!bodyNode) return failed('缺少 w:body');
+
+  const state: DocxWalkState = { blocks: [], sectionPath: [], unknownStructures: new Set(), tableCounter: 0 };
+  let bodyIndex = 0;
+  for (const child of nodeChildren(bodyNode)) {
+    const tag = nodeTag(child);
+    const children = nodeChildren(child);
+    if (tag === 'p') {
+      const text = collectText(children);
+      if (text.trim()) {
+        const level = headingLevelOf(children);
+        if (level !== null) {
+          state.sectionPath.length = Math.max(0, level - 1);
+          state.sectionPath[level - 1] = text.trim();
+        }
+        state.blocks.push({
+          sourceId: '',
+          blockId: `b-${bodyIndex}`,
+          order: state.blocks.length,
+          type: level !== null ? SourceBlockType.Heading : SourceBlockType.Paragraph,
+          text,
+          sectionPath: level !== null ? state.sectionPath.slice(0, level - 1) : [...state.sectionPath],
+          anchor: { kind: BlockAnchorKind.Docx, bodyIndex },
+          parseMethod: ParseMethod.Native,
+        });
+      }
+      bodyIndex += 1;
+    } else if (tag === 'tbl') {
+      state.tableCounter += 1;
+      walkTable(children, bodyIndex, [state.tableCounter], state);
+      bodyIndex += 1;
+    } else if (tag === 'sectPr') {
+      // 节属性：版式事实归 extract_layout_facts 适配器，这里不产块
+    } else if (UNKNOWN_STRUCTURE_TAGS.has(tag)) {
+      state.unknownStructures.add(tag);
+      const text = collectText(children);
+      if (text.trim()) {
+        state.blocks.push({
+          sourceId: '',
+          blockId: `u-${bodyIndex}`,
+          order: state.blocks.length,
+          type: SourceBlockType.Paragraph,
+          text,
+          sectionPath: [...state.sectionPath],
+          anchor: { kind: BlockAnchorKind.Docx, bodyIndex },
+          parseMethod: ParseMethod.Native,
+          needsReview: true,
+        });
+      }
+      bodyIndex += 1;
+    }
+    // 其余顶层标签（bookmarkStart 等零文本标记）不产块、不计缺口
+  }
+
+  // 页眉/页脚：独立 part 锚点（bodyIndex=-1）
+  for (const entry of entries) {
+    const partMatch = /^word\/(header|footer)(\d*)\.xml$/.exec(entry);
+    if (!partMatch) continue;
+    const partXml = await zip.file(entry)!.async('string');
+    if (XMLValidator.validate(partXml) !== true) {
+      state.unknownStructures.add(`${partMatch[1]}${partMatch[2]}(非良构)`);
+      continue;
+    }
+    const partParsed = xmlParser.parse(partXml) as OrderedNode[];
+    const text = collectText(partParsed);
+    if (!text.trim()) continue;
+    state.blocks.push({
+      sourceId: '',
+      blockId: `part-${partMatch[1]}${partMatch[2]}`,
+      order: state.blocks.length,
+      type: SourceBlockType.Paragraph,
+      text,
+      sectionPath: [partMatch[1]],
+      anchor: { kind: BlockAnchorKind.Docx, bodyIndex: -1, part: `${partMatch[1]}${partMatch[2]}` },
+      parseMethod: ParseMethod.Native,
+    });
+  }
+
+  const unknownList = [...state.unknownStructures];
+  const partial = unknownList.length > 0;
+  return {
+    document: {
+      ...baseDoc,
+      readStatus: partial ? SourceReadStatus.Partial : SourceReadStatus.Parsed,
+      readFailureReason: partial ? `存在未完整支持的结构：${unknownList.join('、')}（文本已按纯文本提取，标待复核）` : undefined,
+    },
+    blocks: state.blocks,
+    coverage: {
+      sourceId: '',
+      blocksTotal: state.blocks.length,
+      unparsedRegions: partial ? unknownList.map(t => `结构 ${t} 按纯文本降级提取`) : undefined,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PDF（逐页缺口识别）
+// ---------------------------------------------------------------------------
+
+function resolvePdfjsAssetDirs(): { cMapUrl?: string; cMapPacked?: boolean; standardFontDataUrl?: string } {
+  try {
+    const pdfRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
+    return {
+      cMapUrl: path.join(pdfRoot, 'cmaps') + path.sep,
+      cMapPacked: true,
+      standardFontDataUrl: path.join(pdfRoot, 'standard_fonts') + path.sep,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** PDF 逐页证据解析：页号映射 + 逐页空文本/失败/截断缺口（审查问题 1）。 */
+export async function parsePdfEvidence(
+  buffer: Buffer,
+  fileName: string,
+  filePath: string,
+  maxPages: number = DEFAULT_PDF_MAX_PAGES,
+): Promise<EvidenceParseResult> {
+  const contentHash = sha256Of(buffer);
+  const baseDoc: SourceDocument = {
+    id: '',
+    fileName,
+    path: filePath,
+    contentHash,
+    role: SourceDocumentRole.Unknown,
+    format: EvidenceFormat.Pdf,
+    readStatus: SourceReadStatus.Pending,
+  };
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  // CMaps/标准字体目录必传：中文 PDF 常用 CID 编码且不内嵌 ToUnicode，缺 CMaps 时
+  // pdfjs 解不出文本，会把有文本层的 PDF 误判为扫描件（P1 自然触发验收实测事故）。
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buffer),
+    useSystemFonts: true,
+    ...resolvePdfjsAssetDirs(),
+  }).promise;
+  const totalPages = doc.numPages;
+  const processedPages = Math.min(totalPages, maxPages);
+  const blocks: SourceBlock[] = [];
+  const failedPages: Array<{ page: number; reason: string }> = [];
+  const reviewPages: Array<{ page: number; reason: string }> = [];
+  let pagesWithText = 0;
+  for (let page = 1; page <= processedPages; page += 1) {
+    try {
+      const pdfPage = await doc.getPage(page);
+      const content = await pdfPage.getTextContent();
+      const text = content.items
+        .map((item: unknown) => (typeof item === 'object' && item !== null && 'str' in item ? String((item as { str: unknown }).str) : ''))
+        .join(' ');
+      const hasText = text.replace(/\s+/g, '').length > 0;
+      if (hasText) pagesWithText += 1;
+      if (!hasText) {
+        // 逐页缺口：无法区分空白页与扫描页 → 待复核（部分扫描不得判为完整解析）
+        reviewPages.push({ page, reason: '无文本：空白页或扫描页，待复核（本机 OCR 不可用）' });
+      }
+      blocks.push({
+        sourceId: '',
+        blockId: `p-${page}`,
+        order: blocks.length,
+        type: SourceBlockType.Paragraph,
+        text,
+        anchor: { kind: BlockAnchorKind.Pdf, page },
+        parseMethod: ParseMethod.Native,
+        needsReview: !hasText,
+      });
+    } catch (error) {
+      failedPages.push({ page, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  await doc.destroy();
+
+  const truncated = totalPages > processedPages;
+  const fullyScanned = processedPages > 0 && pagesWithText === 0;
+  const partial = truncated || failedPages.length > 0 || reviewPages.length > 0;
+  const reasons: string[] = [];
+  if (truncated) reasons.push(`maxPages 截断：${processedPages}/${totalPages} 页`);
+  if (fullyScanned) reasons.push('全文档无文本层（疑似扫描件），OCR 待复核');
+  else if (reviewPages.length > 0) reasons.push(`${reviewPages.length} 页无文本（空白或扫描，待复核）：第 ${reviewPages.map(p => p.page).join('、')} 页`);
+  if (failedPages.length > 0) reasons.push(`${failedPages.length} 页解析失败`);
+
+  return {
+    document: {
+      ...baseDoc,
+      pageCount: totalPages,
+      readStatus: partial ? SourceReadStatus.Partial : SourceReadStatus.Parsed,
+      readFailureReason: reasons.length > 0 ? reasons.join('；') : undefined,
+    },
+    blocks,
+    coverage: {
+      sourceId: '',
+      totalPages,
+      processedPages,
+      failedPages: failedPages.length > 0 ? failedPages : undefined,
+      reviewPages: reviewPages.length > 0 ? reviewPages : undefined,
+      truncation: truncated ? { limit: maxPages, actual: totalPages, unit: 'pages' } : undefined,
+      blocksTotal: blocks.length,
+      unparsedRegions: fullyScanned ? ['全文档无文本层'] : undefined,
+    },
+  };
+}

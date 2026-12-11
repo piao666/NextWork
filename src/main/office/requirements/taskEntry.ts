@@ -1,0 +1,373 @@
+/**
+ * 任务入口（P1 步骤 1.1b/1.2，审查修复轮）：extract → validate → merge → report 调度。
+ * 首个接线验收对象：Agent 经 MCP 桥实际调用本入口并取得结构化结果。
+ *
+ * 提交契约（审查问题 4，显式且强制）：
+ *  - 默认 mode=merge：按稳定 ID 增量 upsert，分批提交安全，空批不清空；
+ *  - mode=replace：全量替换，须 confirmReplace=true 且 expectedVersion 匹配当前台账版本；
+ *  - 每次成功提交 ledgerVersion+1；批内重复 ID 拒绝。
+ *
+ * 边界（审查问题 5）：cwd 必须绝对且存在；来源路径必须绝对、不得位于任何任务工作区内；
+ * taskId 白名单格式 + realpath  containment 由 workspace 层强制。
+ * 与产品权限的关系：本入口经 loopback MCP 桥（secret 鉴权）暴露给网关，网关侧工具策略照常适用；
+ * 桥请求不携带会话上下文，会话级 cwd 归属校验是已知限制（见 P1 报告），结构边界在此强制。
+ */
+import fs from 'fs';
+import path from 'path';
+
+import {
+  EvidenceFormat,
+  REQUIREMENTS_WORKSPACE_DIR,
+  RequirementsErrorClass,
+  RequirementsTaskStage,
+  SourceDocumentRole,
+  SourceReadStatus,
+  SubmitMode,
+} from '../../../shared/office/requirements/constants';
+import type {
+  ProposedRequirement,
+  Requirement,
+  RequirementsTask,
+  RequirementsTaskReport,
+  RequirementsTaskRequest,
+  SourceBlock,
+  SourceCoverage,
+  SourceDocument,
+  TaskError,
+} from '../../../shared/office/requirements/types';
+import { mergeRequirements, type VersionRelation } from './merge';
+import { parseDocxEvidence, parsePdfEvidence } from './parseAdapter';
+import { buildReport, resolveTaskStatus } from './report';
+import { validateProposedRequirement, validateRequirementIds } from './validate';
+import { createTask, loadTask, saveTaskFiles, type TaskWorkspaceFiles,workspaceRoot } from './workspace';
+
+/** 本机能力边界声明（随报告交付；P0 能力矩阵 + P1 修复轮口径）。 */
+export const TOOL_LIMITATIONS = [
+  'DOCX 锚点为正文块序号/表格坐标（含嵌套路径），无渲染页码（未渲染不虚构页码）',
+  'PDF 锚点为页号，无表格坐标；逐页空文本（空白或扫描）标待复核；本机 OCR 不可用',
+  'PDF 超过 maxPages 截断、DOCX 超过条目上限失败、未识别结构降级提取均记入覆盖报告',
+  'confirmed 仅表示来源锚点已核验且可确定字段一致；语义与强制性无明确依据时待人工复核',
+  '语义响应、法律判断、签章真实性只能人工复核，不自动判定废标',
+];
+
+export interface StartTaskResult {
+  task: RequirementsTask;
+  blocks: SourceBlock[];
+  coverage: SourceCoverage[];
+  reused: boolean;
+}
+
+function extensionOf(filePath: string): string {
+  return path.extname(filePath).toLowerCase().replace(/^\./, '');
+}
+
+/** 来源路径边界：绝对路径；词法与真实路径（realpath）均不得位于任何任务工作区内。 */
+function assertSourcePathAllowed(sourcePath: string): string {
+  if (!path.isAbsolute(sourcePath)) {
+    throw new Error(`来源路径必须是绝对路径: ${JSON.stringify(sourcePath)}`);
+  }
+  const resolved = path.resolve(sourcePath);
+  const assertNotInWorkspace = (p: string): void => {
+    if (p.split(path.sep).includes(REQUIREMENTS_WORKSPACE_DIR)) {
+      throw new Error(`来源路径不得位于任务工作区内（跨任务访问被拒绝）: ${sourcePath}`);
+    }
+  };
+  assertNotInWorkspace(resolved);
+  // 符号链接反例（审查问题 5）：工作区外的链接可能指向其他任务目录，须按真实路径校验
+  try {
+    assertNotInWorkspace(fs.realpathSync(resolved));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('任务工作区内')) throw error;
+    // 文件不存在等 IO 错误交给后续读取阶段登记
+  }
+  return resolved;
+}
+
+/**
+ * 会话归属边界钩子（审查问题 5）：桥请求无会话上下文，由接线层（main.ts）注入
+ * "当前有效会话工作目录清单"。配置后 cwd 必须命中清单；未配置时仅结构边界生效（如实记录限制）。
+ */
+let allowedCwdsProvider: (() => string[]) | null = null;
+export function configureRequirementsBoundary(deps: { getAllowedCwds?: () => string[] }): void {
+  allowedCwdsProvider = deps.getAllowedCwds ?? null;
+}
+
+export function assertCwdAllowed(cwd: string): void {
+  if (!allowedCwdsProvider) return;
+  const allowed = allowedCwdsProvider().map(p => path.resolve(p));
+  if (!allowed.includes(path.resolve(cwd))) {
+    throw new Error(`cwd 不属于任何有效会话工作目录（会话归属校验拒绝）: ${cwd}`);
+  }
+}
+
+/** extract 阶段：登记文件清单 + 证据解析 + 覆盖记录。 */
+export async function startTask(request: RequirementsTaskRequest): Promise<StartTaskResult> {
+  const cwd = request.cwd?.trim();
+  if (!cwd || !path.isAbsolute(cwd)) throw new Error('cwd 必须是绝对路径');
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`cwd 不存在或不是目录: ${cwd}`);
+  assertCwdAllowed(cwd);
+  const { task, reused } = createTask(cwd, request.idempotencyKey);
+  if (reused) {
+    const files = loadTask(cwd, task.taskId)!;
+    return { task: files.task, blocks: files.blocks, coverage: files.coverage, reused: true };
+  }
+
+  const documents: SourceDocument[] = [];
+  const blocks: SourceBlock[] = [];
+  const coverage: SourceCoverage[] = [];
+  const errors: TaskError[] = [];
+
+  let index = 0;
+  for (const source of request.sources) {
+    index += 1;
+    const sourceId = `src-${index}`;
+    const fileName = path.basename(source.path);
+    let resolvedPath: string;
+    try {
+      resolvedPath = assertSourcePathAllowed(source.path);
+    } catch (error) {
+      errors.push({
+        stage: RequirementsTaskStage.Extract,
+        errorClass: RequirementsErrorClass.SourceUnreadable,
+        message: error instanceof Error ? error.message : String(error),
+        retryable: false,
+        sourceId,
+      });
+      documents.push({
+        id: sourceId, fileName, path: source.path, contentHash: '',
+        role: source.role ?? SourceDocumentRole.Unknown, format: extensionOf(source.path),
+        readStatus: SourceReadStatus.Failed, readFailureReason: '路径边界校验失败',
+      });
+      continue;
+    }
+    let buffer: Buffer;
+    try {
+      buffer = fs.readFileSync(resolvedPath);
+    } catch (error) {
+      documents.push({
+        id: sourceId,
+        fileName,
+        path: resolvedPath,
+        contentHash: '',
+        role: source.role ?? SourceDocumentRole.Unknown,
+        format: extensionOf(resolvedPath),
+        readStatus: SourceReadStatus.Failed,
+        readFailureReason: `文件不可读: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      errors.push({
+        stage: RequirementsTaskStage.Extract,
+        errorClass: RequirementsErrorClass.SourceMissing,
+        message: `来源文件缺失或不可读: ${resolvedPath}`,
+        retryable: false,
+        sourceId,
+      });
+      continue;
+    }
+    const ext = extensionOf(resolvedPath);
+    try {
+      const parsed = ext === EvidenceFormat.Docx
+        ? await parseDocxEvidence(buffer, fileName, resolvedPath)
+        : ext === EvidenceFormat.Pdf
+          ? await parsePdfEvidence(buffer, fileName, resolvedPath)
+          : null;
+      if (!parsed) {
+        documents.push({
+          id: sourceId, fileName, path: resolvedPath, contentHash: '',
+          role: source.role ?? SourceDocumentRole.Unknown, format: ext,
+          readStatus: SourceReadStatus.Failed, readFailureReason: `不支持的证据格式: .${ext}（P1 仅 docx/pdf）`,
+        });
+        errors.push({
+          stage: RequirementsTaskStage.Extract,
+          errorClass: RequirementsErrorClass.SourceUnreadable,
+          message: `不支持的格式: ${resolvedPath}`,
+          retryable: false,
+          sourceId,
+        });
+        continue;
+      }
+      const document: SourceDocument = {
+        ...parsed.document,
+        id: sourceId,
+        role: source.role ?? SourceDocumentRole.Unknown,
+      };
+      documents.push(document);
+      for (const block of parsed.blocks) {
+        blocks.push({ ...block, sourceId });
+      }
+      coverage.push({ ...parsed.coverage, sourceId });
+      if (document.readFailureReason) {
+        errors.push({
+          stage: RequirementsTaskStage.Extract,
+          errorClass: RequirementsErrorClass.SourceUnreadable,
+          message: document.readFailureReason,
+          retryable: false,
+          sourceId,
+        });
+      }
+    } catch (error) {
+      documents.push({
+        id: sourceId, fileName, path: resolvedPath, contentHash: '',
+        role: source.role ?? SourceDocumentRole.Unknown, format: ext,
+        readStatus: SourceReadStatus.Failed, readFailureReason: error instanceof Error ? error.message : String(error),
+      });
+      errors.push({
+        stage: RequirementsTaskStage.Extract,
+        errorClass: RequirementsErrorClass.SourceUnreadable,
+        message: `解析失败: ${error instanceof Error ? error.message : String(error)}`,
+        retryable: false,
+        sourceId,
+      });
+    }
+  }
+
+  // 显式提及但缺失的附件：登记，不认定内容不存在
+  for (const missing of request.missingAttachments ?? []) {
+    index += 1;
+    const sourceId = `src-${index}`;
+    documents.push({
+      id: sourceId, fileName: missing, path: '', contentHash: '',
+      role: SourceDocumentRole.Unknown, format: extensionOf(missing),
+      readStatus: SourceReadStatus.Failed, readFailureReason: '显式提及但文件缺失', referencedButMissing: true,
+    });
+    errors.push({
+      stage: RequirementsTaskStage.Extract,
+      errorClass: RequirementsErrorClass.SourceMissing,
+      message: `附件缺失: ${missing}`,
+      retryable: false,
+      sourceId,
+    });
+  }
+
+  task.documents = documents;
+  task.errors = errors;
+  task.status = resolveTaskStatus(documents, [], errors.length > 0);
+  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], report: null };
+  saveTaskFiles(files);
+  return { task, blocks, coverage, reused: false };
+}
+
+export interface SubmitOptions {
+  /** 默认 merge（增量 upsert）；replace 须 confirmReplace + expectedVersion */
+  mode?: typeof SubmitMode.Merge | typeof SubmitMode.Replace;
+  expectedVersion?: number;
+  confirmReplace?: boolean;
+}
+
+export interface SubmitRequirementsResult {
+  report: RequirementsTaskReport;
+  rejected: Array<{ requirementId?: string; errors: TaskError[] }>;
+  /** 依据可定位但待产品侧用户确认的关系候选（调用方负责入队，见 confirmations） */
+  pendingConfirmations: Array<{ relation: VersionRelation; supersededQuote: string; addendumQuote: string }>;
+}
+
+/** validate → merge → report 阶段。提交契约见文件头（审查问题 3/4）。 */
+export function submitRequirements(
+  cwd: string,
+  taskId: string,
+  proposed: ProposedRequirement[],
+  relations: VersionRelation[] = [],
+  options: SubmitOptions = {},
+): SubmitRequirementsResult {
+  const files = loadTask(cwd, taskId);
+  if (!files) throw new Error(`task not found: ${taskId}`);
+  const { task, blocks, coverage } = files;
+  const mode = options.mode ?? SubmitMode.Merge;
+
+  // 审查问题 3：批内重复 ID 在任何写入前拒绝整批——台账与版本号保持原样
+  const duplicateErrors = validateRequirementIds(proposed as unknown as Requirement[]);
+  if (duplicateErrors.length > 0) {
+    const report = files.report ?? buildReport(task, coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+    return {
+      report,
+      rejected: duplicateErrors.map(e => ({ requirementId: e.requirementId, errors: [e] })),
+      pendingConfirmations: [],
+    };
+  }
+
+  let base: Requirement[];
+  if (mode === SubmitMode.Replace) {
+    if (options.confirmReplace !== true) {
+      throw new Error('replace 模式须显式 confirmReplace=true（防误清空台账）');
+    }
+    if (options.expectedVersion !== task.ledgerVersion) {
+      throw new Error(`replace 模式版本不匹配：expected=${String(options.expectedVersion)} current=${task.ledgerVersion}`);
+    }
+    base = [];
+  } else {
+    base = files.requirements; // merge：增量 upsert，空批不清空
+  }
+
+  const accepted: Requirement[] = [];
+  const rejected: SubmitRequirementsResult['rejected'] = [];
+  // 重试语义：validate/merge 阶段错误只反映本次提交；extract 缺口持续保留。
+  const errors: TaskError[] = task.errors.filter(
+    e => e.stage !== RequirementsTaskStage.Validate && e.stage !== RequirementsTaskStage.Merge,
+  );
+  if (files.requirements.length > 0 || base.length > 0) task.retryCount += 1;
+
+  for (const item of proposed) {
+    const result = validateProposedRequirement(item, task.documents, blocks);
+    if (result.errors.length > 0) {
+      rejected.push({ requirementId: item.id, errors: result.errors });
+      errors.push(...result.errors);
+    }
+    accepted.push(result.requirement);
+  }
+
+  // 按稳定 ID upsert
+  const byId = new Map(base.map(r => [r.id, r]));
+  for (const requirement of accepted) {
+    byId.set(requirement.id, requirement);
+  }
+  const combined = [...byId.values()];
+
+  // 审查问题 4：已持久化关系 + 本次关系一起重新核验，派生字段全量重算；
+  // 同对关系以最新提交为准；被拒绝/失效的关系不持久化。
+  const relationByPair = new Map<string, VersionRelation>();
+  for (const relation of [...files.relations, ...relations]) {
+    relationByPair.set(`${relation.addendumRequirementId}→${relation.supersedesRequirementId}`, relation);
+  }
+  const { requirements, conflicts, rejectedRelations, acceptedRelations, pendingConfirmations } = mergeRequirements(
+    combined,
+    [...relationByPair.values()],
+    { documents: task.documents, blocks },
+  );
+  for (const rejectedRelation of rejectedRelations) {
+    errors.push({
+      stage: RequirementsTaskStage.Merge,
+      errorClass: RequirementsErrorClass.SchemaInvalid,
+      message: `版本关系被拒绝：${rejectedRelation.reason}（${rejectedRelation.relation.addendumRequirementId} → ${rejectedRelation.relation.supersedesRequirementId}）`,
+      retryable: false,
+    });
+  }
+  // 依据可定位的关系：入待确认队列（产品界面），同时保留可见提示（不自动覆盖）
+  for (const pending of pendingConfirmations) {
+    errors.push({
+      stage: RequirementsTaskStage.Merge,
+      errorClass: RequirementsErrorClass.SchemaInvalid,
+      message: `依据可定位但覆盖关系待可信用户确认；双方保留待复核，已加入界面确认队列（${pending.relation.addendumRequirementId} → ${pending.relation.supersedesRequirementId}）`,
+      retryable: false,
+    });
+  }
+
+  task.ledgerVersion += 1;
+  task.status = resolveTaskStatus(task.documents, requirements, errors.length > 0);
+  task.errors = errors;
+  const report = buildReport(task, coverage, requirements, conflicts, TOOL_LIMITATIONS);
+  saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, report });
+  return { report, rejected, pendingConfirmations };
+}
+
+export function getTaskReport(cwd: string, taskId: string): RequirementsTaskReport | null {
+  const files = loadTask(cwd, taskId);
+  if (!files) return null;
+  if (files.report) return files.report;
+  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+}
+
+/** 供测试与诊断：任务当前 observable 状态。 */
+export function getTaskStatus(cwd: string, taskId: string): RequirementsTask['status'] | null {
+  return loadTask(cwd, taskId)?.task.status ?? null;
+}
+
+export { workspaceRoot };
