@@ -153,3 +153,6 @@ volcAsrCredentials.local.json
 
 # Local experiment evidence archives (P0/P1 reports cite these; reproducible via scripts/requirements-eval)
 logs/
+
+# Phase reports are local-only evidence/guidance (user decision 2026-12-11); never commit
+/docs/121*-*.md
