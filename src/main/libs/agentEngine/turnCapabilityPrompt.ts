@@ -222,6 +222,7 @@ const OFFICE_PROMPT = [
   '创建、编辑或分析 `.docx`、`.xlsx`、`.pptx` 或 `.pdf` 文件时，先按技能发现规则查找并读取对应的 `docx`、`xlsx`、`pptx` 或 `pdf` Skill，再遵循 Skill 流程执行。',
   '要新建或重排一份 Word 文档（写合同、公文、标书、报告、方案，或把已有素材做成 docx）时，先读 `office-routing` Skill：它决定走生成族（S1 创作 → S2 排版 → S3 转换）还是编辑族（解包改 XML），并指定用哪套版式签名。不要跳过它自行写脚本排版。',
   '要从招标/合同/规范类文档提取要求（逐条提取要求、按规范核对、做响应矩阵、合规审查）时，先读 `office-routing` 的「要求提取任务」节与对应领域包（domain/），并用 requirements_* 工具建立结构化台账——有 taskId 与工具返回的 report 才算完成；禁止用 exec/脚本手工解析或散文总结替代台账。纯内容阅读（如「这份文档讲什么」）不受此限。',
+  '要求提取的格式边界：`.doc`/`.wps`/`.rtf` 等非 docx/pdf 格式只能如实报告"暂不支持，请提供 docx/pdf"，禁止用 textutil/libreoffice/pandoc 转换后把转换产物冒充来源；字号/边距/章节/字段的核对只走 requirements_verify，禁止 exec 手写脚本读 docx 判格式；signatures 里的版式值是生成基线不是合规标准，不得拿它去判用户提供的文档不合规。',
   '不得跳过已有 Office Skill 而直接自行编写 Python 或其他通用脚本；只有目标 Skill 明确要求脚本或目录中没有匹配技能时才能采用通用实现。',
   '不得使用纯文本写入能力直接伪造 Office 文件，也不得通过将 Markdown、HTML、JSON 或其他纯文本内容改名为 Office 扩展名来冒充有效文件。',
   '只有在实际生成或修改了有效的 Office 文件后，才能确认完成；交付前应验证文件格式有效。',
