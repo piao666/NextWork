@@ -176,6 +176,9 @@ export async function handleRequirementsToolRequest(request: EditorToolRequest):
           String(args.artifactPath ?? ''),
           typeof args.templatePath === 'string' ? args.templatePath : undefined,
         );
+        if (result.retryRequired) {
+          return errorResult('task version changed during verification; results not saved, retry requirements_verify');
+        }
         return textResult(result);
       }
       case RequirementsTool.GetReport: {

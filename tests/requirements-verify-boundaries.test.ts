@@ -11,7 +11,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 
 import { listPendingConfirmations, resolveConfirmation } from '../src/main/office/requirements/confirmations';
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
-import { verifyTask } from '../src/main/office/requirements/verify';
+import { configureVerifyContext,verifyTask } from '../src/main/office/requirements/verify';
 import { VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
@@ -244,5 +244,81 @@ describe('boundary: pending queue corruption and recovery', () => {
     fs.writeFileSync(path.join(taskDir, `v${cur2}`, 'pending.json'), '{corrupt-again');
     fs.writeFileSync(path.join(taskDir, `v${cur2}`, 'task.json'), '{corrupt-task');
     expect(() => listPendingConfirmations(dir)).toThrow();
+  });
+});
+describe('round3: concurrency, inherited runs, wrapped runs, per-side pgMar, rules hash', () => {
+  test('concurrent confirm during verify retries; two verifies serialize consistently', async () => {
+    const dir = tmp();
+    const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
+    const source = await writeDocx(dir, 'source.docx', sourceBody);
+    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    submitRequirements(dir, started.task.taskId, [
+      req('R-OLD', 'field.bond', '20000', { source: { documentId: 'src-1', blockId: 'b-3', quote: '投标保证金须为贰万元整' } }),
+      req('R-NEW', 'field.bond', '30000', { source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
+    ]);
+    submitRequirements(dir, started.task.taskId, [], [{
+      addendumRequirementId: 'R-NEW', supersedesRequirementId: 'R-OLD', basis: '补遗',
+      evidence: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' },
+    }]);
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('保证金30000元。', 24)) + sect(1440));
+    const verifyPromise = verifyTask(dir, started.task.taskId, artifact);
+    await new Promise(r => setImmediate(r));
+    const pending = listPendingConfirmations(dir);
+    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'confirm');
+    const first = await verifyPromise;
+    expect(first.retryRequired).toBe(true);
+    const [a, b] = await Promise.all([
+      verifyTask(dir, started.task.taskId, artifact),
+      verifyTask(dir, started.task.taskId, artifact),
+    ]);
+    expect(a.results.map(r => r.requirementId)).toEqual(['R-NEW']);
+    expect(b.results.map(r => r.requirementId)).toEqual(['R-NEW']);
+  });
+
+  test('run without direct sz (inheritance) makes paragraph uncheckable', async () => {
+    const dir = tmp();
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('前半直接十二磅。', 24) + run('后半继承字号。')) + sect(1440));
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-FONT', 'body.font_size', 12)]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+  });
+
+  test('hyperlink and ins wrapped runs count for mixed detection', async () => {
+    const dir = tmp();
+    const body = para(run('直接十二磅。', 24) + '<w:hyperlink r:id="rIdX">' + run('链接十六磅。', 32) + '</w:hyperlink>') + sect(1440);
+    const artifact = await writeDocx(dir, 'artifact.docx', body);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-FONT', 'body.font_size', 12)]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Failed);
+    const insBody = para(run('直接十二磅。', 24) + '<w:ins w:id="1" w:author="a" w:date="2026-12-11T00:00:00Z">' + run('修订十六磅。', 32) + '</w:ins>') + sect(1440);
+    const artifact2 = await writeDocx(dir, 'artifact2.docx', insBody);
+    const second = await verifyTask(cwd, taskId, artifact2);
+    expect(second.results[0].status).toBe(VerificationStatus.Failed);
+  });
+
+  test('pgMar with only top attribute: left target 0 → uncheckable not passed', async () => {
+    const dir = tmp();
+    const body = para(run('正文。', 24)) + '<w:sectPr><w:pgMar w:top="1440"/></w:sectPr>';
+    const artifact = await writeDocx(dir, 'artifact.docx', body);
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-MAR', 'page.margins.left', 0, { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } })]);
+    const { results } = await verifyTask(cwd, taskId, artifact);
+    expect(results[0].status).toBe(VerificationStatus.Uncheckable);
+  });
+
+  test('rules content hash change invalidates; unreadable rules identity reported in gaps', async () => {
+    const dir = tmp();
+    const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文十二磅。', 24)) + sect(1440));
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-FONT', 'body.font_size', 12)]);
+    let rulesHash: string | null = 'rules-v1';
+    configureVerifyContext({ getRulesHash: () => rulesHash });
+    await verifyTask(cwd, taskId, artifact);
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.stale).toBe(false);
+    rulesHash = 'rules-v2';
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.stale).toBe(true);
+    expect(getTaskReport(cwd, taskId)!.deliveryGate?.reverifyRequired).toBe(true);
+    rulesHash = null;
+    const report = getTaskReport(cwd, taskId)!;
+    expect(report.deliveryGate?.gaps.join()).toMatch(/规则身份不可读/);
+    configureVerifyContext({});
   });
 });

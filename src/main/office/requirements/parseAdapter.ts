@@ -34,7 +34,7 @@ export interface EvidenceParseResult {
   blocks: SourceBlock[];
   coverage: SourceCoverage;
   /** 节级页面设置（含段落 pPr 内前节 sectPr；null=该节缺 pgMar） */
-  layout?: { sectionCount: number; marginsTwips: Array<{ top: number; bottom: number; left: number; right: number } | null> };
+  layout?: { sectionCount: number; marginsTwips: Array<{ top: number | null; bottom: number | null; left: number | null; right: number | null } | null> };
 }
 
 export const DEFAULT_DOCX_ENTRY_LIMIT = 2000;
@@ -103,10 +103,12 @@ function findChild(nodes: OrderedNode[], tag: string): OrderedNode | undefined {
   return nodes.find(n => nodeTag(n) === tag);
 }
 
-/** 直接格式事实（仅直接属性；继承不解析，缺失=undefined，回验据此判 uncheckable）。
- * 审查修复：扫描**全部**非空 run 的字号；混合字号标 szMixed（不得凭首 run 判整段）。 */
-function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } {
-  const out: { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } = {};
+/** 直接格式事实（仅直接属性；继承不解析）。
+ * 审查修复三轮：扫描**全部后代**非空文本 run（含 hyperlink/ins 等包裹结构）；
+ * 存在非空文本但字号无法确定的 run → szUnresolved（不得凭其他 run 判整段通过）；
+ * 多个不同直接字号 → szMixed。 */
+function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; szMixed?: boolean; szUnresolved?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } {
+  const out: { szHalfPt?: number; szMixed?: boolean; szUnresolved?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } = {};
   const ppr = findChild(pChildren, 'pPr');
   if (ppr) {
     const ind = findChild(nodeChildren(ppr), 'ind');
@@ -114,21 +116,32 @@ function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; szMixed?
     if (firstLine !== undefined && /^\d+$/.test(firstLine)) out.firstLineTwips = Number(firstLine);
   }
   const szValues: number[] = [];
-  for (const run of pChildren.filter(n => nodeTag(n) === 'r')) {
-    const runChildren = nodeChildren(run);
-    const t = findChild(runChildren, 't');
-    const tText = t ? collectText(nodeChildren(t)) : '';
-    if (!tText.trim()) continue;
-    const rpr = findChild(runChildren, 'rPr');
-    const sz = rpr ? findChild(nodeChildren(rpr), 'sz') : undefined;
-    const val = sz ? nodeAttr(sz, 'val') : undefined;
-    if (val !== undefined && /^\d+$/.test(val)) szValues.push(Number(val));
-  }
+  let unresolved = false;
+  const walkRuns = (nodes: OrderedNode[]): void => {
+    for (const node of nodes) {
+      const tag = nodeTag(node);
+      if (tag === 'r') {
+        const runChildren = nodeChildren(node);
+        const tText = collectText(runChildren);
+        if (tText.trim()) {
+          const rpr = findChild(runChildren, 'rPr');
+          const sz = rpr ? findChild(nodeChildren(rpr), 'sz') : undefined;
+          const val = sz ? nodeAttr(sz, 'val') : undefined;
+          if (val !== undefined && /^\d+$/.test(val)) szValues.push(Number(val));
+          else unresolved = true;
+        }
+      } else if (tag !== '#text' && tag !== 'pPr') {
+        walkRuns(nodeChildren(node));
+      }
+    }
+  };
+  walkRuns(pChildren);
+  if (unresolved) out.szUnresolved = true;
   if (szValues.length > 0) {
     const unique = [...new Set(szValues)];
     out.szHalfPtValues = unique;
-    if (unique.length === 1) out.szHalfPt = unique[0];
-    else out.szMixed = true;
+    if (unique.length === 1 && !unresolved) out.szHalfPt = unique[0];
+    else if (unique.length > 1) out.szMixed = true;
   }
   return out;
 }
@@ -142,12 +155,13 @@ function paragraphSectMargins(pChildren: OrderedNode[]): { top: number; bottom: 
   return sectMargins(sect);
 }
 
-function sectMargins(sect: OrderedNode): { top: number; bottom: number; left: number; right: number } | null {
+function sectMargins(sect: OrderedNode): { top: number | null; bottom: number | null; left: number | null; right: number | null } | null {
   const pgMar = findChild(nodeChildren(sect), 'pgMar');
   if (!pgMar) return null;
-  const num = (name: string): number => {
+  // 审查修复三轮：按侧保留"未知"（null），不得以 0 代替缺失/非法属性
+  const num = (name: string): number | null => {
     const v = nodeAttr(pgMar, name);
-    return v !== undefined && /^-?\d+$/.test(v) ? Number(v) : 0;
+    return v !== undefined && /^-?\d+$/.test(v) ? Number(v) : null;
   };
   return { top: num('top'), bottom: num('bottom'), left: num('left'), right: num('right') };
 }

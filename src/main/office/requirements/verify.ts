@@ -31,6 +31,7 @@ import type {
 } from '../../../shared/office/requirements/types';
 import { type EvidenceParseResult,parseDocxEvidence } from './parseAdapter';
 import { buildReport, TOOL_LIMITATIONS } from './report';
+import { withTaskLock } from './taskLock';
 import { CN_FONT_SIZE_PT } from './validate';
 import { loadTask, saveTaskFiles } from './workspace';
 
@@ -42,10 +43,10 @@ function sha(buffer: Buffer): string {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-/** 领域规则版本提供者（主进程接线注入；影响 bindingHash，规则变化→结果失效）。 */
-let rulesVersionProvider: (() => string) | null = null;
-export function configureVerifyContext(deps: { getRulesVersion?: () => string }): void {
-  rulesVersionProvider = deps.getRulesVersion ?? null;
+/** 领域规则内容哈希提供者（主进程接线注入；规则内容变化→结果失效；读不到=null 显式报告）。 */
+let rulesHashProvider: (() => string | null) | null = null;
+export function configureVerifyContext(deps: { getRulesHash?: () => string | null }): void {
+  rulesHashProvider = deps.getRulesHash ?? null;
 }
 
 export function computeBindingHash(
@@ -60,7 +61,7 @@ export function computeBindingHash(
     template: templateBuffer ? sha(templateBuffer) : null,
     verifier: VERIFIER_VERSION,
     schema: REQUIREMENTS_SCHEMA_VERSION,
-    rulesVersion: rulesVersionProvider?.() ?? 'unknown',
+    rulesHash: rulesHashProvider?.() ?? null,
   })));
 }
 
@@ -139,7 +140,14 @@ function checkRequirement(
       result.limitation = '产物无正文段落（正文=顶层段落，不含表格/页眉页脚）';
       return result;
     }
-    // 混合字号：失败（实测值列出）；继承无直接事实：uncheckable
+    // 混合字号：失败（实测值列出）；任一非空 run 字号无法确定：uncheckable
+    const unresolved = paragraphs.filter(p => p.formatting?.szUnresolved);
+    if (unresolved.length > 0) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '存在非空文本 run 字号无法确定（样式继承不解析），不得凭其他 run 判整段通过';
+      result.artifactAnchor = { kind: 'docx', bodyIndex: unresolved[0].anchor.kind === 'docx' ? unresolved[0].anchor.bodyIndex : -1, artifactPath };
+      return result;
+    }
     const mixed = paragraphs.filter(p => p.formatting?.szMixed);
     if (mixed.length > 0) {
       result.status = VerificationStatus.Failed;
@@ -168,9 +176,10 @@ function checkRequirement(
   if (marginMatch) {
     result.method = VerificationMethod.PageMargins;
     const layout = parsed.layout;
-    if (!layout || layout.sectionCount !== 1 || !layout.marginsTwips[0]) {
+    const side = marginMatch[1] as 'top' | 'bottom' | 'left' | 'right';
+    if (!layout || layout.sectionCount !== 1 || !layout.marginsTwips[0] || layout.marginsTwips[0][side] === null) {
       result.status = VerificationStatus.Uncheckable;
-      result.limitation = '多节（含段落 pPr 内前节）或缺 pgMar 事实，无法确认全部节，不判通过';
+      result.limitation = '多节（含段落 pPr 内前节）、缺 pgMar 或目标侧属性缺失/非法，无法确认，不判通过';
       return result;
     }
     if (typeof value !== 'number') {
@@ -178,7 +187,7 @@ function checkRequirement(
       result.limitation = '页边距目标须为 mm 数值';
       return result;
     }
-    const measuredMm = layout.marginsTwips[0]![marginMatch[1] as 'top' | 'bottom' | 'left' | 'right'] / TWIPS_PER_MM;
+    const measuredMm = (layout.marginsTwips[0][side] as number) / TWIPS_PER_MM;
     result.measuredValue = Number(measuredMm.toFixed(2));
     const ok = requirement.operator === 'gte' ? measuredMm >= value - MARGIN_TOLERANCE_MM
       : requirement.operator === 'lte' ? measuredMm <= value + MARGIN_TOLERANCE_MM
@@ -214,33 +223,48 @@ export interface VerifyTaskResult {
   report: RequirementsTaskReport;
   results: VerificationResult[];
   binding: VerifyBinding;
+  /** 解析期间任务版本变化：结果未保存，调用方须重试 */
+  retryRequired?: boolean;
 }
 
-/** 回验入口：解析产物 → 逐项检查 → bindingHash → 与台账同快照保存 → 交付门报告。 */
+/** 回验入口：任务级串行化 → 解析产物 → 逐项检查 → 版本校验 → 与台账同快照保存 → 交付门报告。 */
 export async function verifyTask(
   cwd: string,
   taskId: string,
   artifactPath: string,
   templatePath?: string,
 ): Promise<VerifyTaskResult> {
-  const files = loadTask(cwd, taskId);
-  if (!files) throw new Error(`task not found: ${taskId}`);
-  const artifactBuffer = fs.readFileSync(artifactPath);
-  const templateBuffer = templatePath ? fs.readFileSync(templatePath) : undefined;
-  const parsed = artifactPath.toLowerCase().endsWith('.docx')
-    ? await parseDocxEvidence(artifactBuffer, path.basename(artifactPath), artifactPath)
-    : null;
-  // 审查修复 5：已被可信确认替代的旧要求不作现行要求回验（历史证据保留在台账）
-  const active = files.requirements.filter(r => !r.supersededBy);
-  const results = active.map(r => checkRequirement(r, parsed, artifactPath));
-  const bindingHash = computeBindingHash(artifactBuffer, active, templateBuffer);
-  for (const r of results) r.bindingHash = bindingHash;
-  const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
-  files.verification = results;
-  files.verifyBinding = binding;
-  const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false);
-  saveTaskFiles({ ...files, report });
-  return { report, results, binding };
+  return withTaskLock(taskId, async () => {
+    const files = loadTask(cwd, taskId);
+    if (!files) throw new Error(`task not found: ${taskId}`);
+    const loadedLedgerVersion = files.task.ledgerVersion;
+    const artifactBuffer = fs.readFileSync(artifactPath);
+    const templateBuffer = templatePath ? fs.readFileSync(templatePath) : undefined;
+    const parsed = artifactPath.toLowerCase().endsWith('.docx')
+      ? await parseDocxEvidence(artifactBuffer, path.basename(artifactPath), artifactPath)
+      : null;
+    // 审查修复 5：已被可信确认替代的旧要求不作现行要求回验（历史证据保留在台账）
+    const active = files.requirements.filter(r => !r.supersededBy);
+    const results = active.map(r => checkRequirement(r, parsed, artifactPath));
+    const rulesHash = rulesHashProvider?.() ?? null;
+    const bindingHash = computeBindingHash(artifactBuffer, active, templateBuffer);
+    for (const r of results) r.bindingHash = bindingHash;
+    const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
+    // 审查修复三轮 1：保存前校验任务版本；解析期间有新提交/确认则拒绝写回旧快照
+    const fresh = loadTask(cwd, taskId);
+    if (!fresh || fresh.task.ledgerVersion !== loadedLedgerVersion) {
+      return { report: buildReport(fresh?.task ?? files.task, fresh?.coverage ?? files.coverage, fresh?.requirements ?? files.requirements, fresh?.conflicts ?? files.conflicts, TOOL_LIMITATIONS, [], undefined, false), results: [] as VerificationResult[], binding, retryRequired: true };
+    }
+    files.verification = results;
+    files.verifyBinding = binding;
+    const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false, rulesHash === null);
+    saveTaskFiles({ ...files, report });
+    return { report, results, binding };
+  });
+}
+
+ export function rulesIdentityMissing(): boolean {
+  return (rulesHashProvider?.() ?? null) === null;
 }
 
 /** 结果失效判定：当前产物/要求/模板重算哈希与已存 binding 不一致 → stale。 */

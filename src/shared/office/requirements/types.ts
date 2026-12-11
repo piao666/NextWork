@@ -84,7 +84,7 @@ export interface SourceBlock {
   /** OCR 数字/签章/表格等标待复核 */
   needsReview?: boolean;
   /** 直接格式事实（仅直接属性，不含继承；P2 首批回验输入） */
-  formatting?: { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number };
+  formatting?: { szHalfPt?: number; szMixed?: boolean; szUnresolved?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number };
 }
 
 /** 单文件处理覆盖。"已处理"不等于"要求已全部识别"。 */

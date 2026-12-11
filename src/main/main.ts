@@ -6014,13 +6014,17 @@ const startAskUserServer = async (): Promise<void> => {
     },
   });
   // 回验 bindingHash 纳入领域规则版本（规则变化→结果失效）
+  // 回验 bindingHash 绑定领域规则**内容哈希**（内容变化即失效；读不到=null 显式报告）
   configureVerifyContext({
-    getRulesVersion: () => {
+    getRulesHash: () => {
       try {
-        const manifest = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'SKILLs', 'office-routing', 'domain', 'bid', 'manifest.json'), 'utf8')) as { version?: string };
-        return manifest.version ?? 'unknown';
+        const dir = path.join(app.getPath('userData'), 'SKILLs', 'office-routing', 'domain', 'bid');
+        const files = ['manifest.json', 'workflow.md', 'extraction-checklist.md', 'output-schema.md'];
+        const hash = crypto.createHash('sha256');
+        for (const f of files) hash.update(fs.readFileSync(path.join(dir, f)));
+        return hash.digest('hex');
       } catch {
-        return 'unknown';
+        return null;
       }
     },
   });

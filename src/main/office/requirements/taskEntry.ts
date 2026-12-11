@@ -41,7 +41,7 @@ import { mergeRequirements, type VersionRelation } from './merge';
 import { parseDocxEvidence, parsePdfEvidence } from './parseAdapter';
 import { buildReport, resolveTaskStatus, TOOL_LIMITATIONS } from './report';
 import { validateProposedRequirement, validateRequirementIds } from './validate';
-import { isVerificationStale } from './verify';
+import { isVerificationStale, rulesIdentityMissing } from './verify';
 import { createTask, loadTask, saveTaskFiles, type TaskWorkspaceFiles,workspaceRoot } from './workspace';
 
 /** 本机能力边界声明（随报告交付；定义在 report，避免 verify↔taskEntry 循环依赖）。 */
@@ -392,6 +392,11 @@ export function submitWithFiles(
   }
   files.pending = kept;
 
+  // 审查修复三轮 1：保存前校验任务版本，防并发覆盖
+  const freshCheck = loadTask(path.dirname(path.dirname(task.workspacePath)), task.taskId);
+  if (!freshCheck || freshCheck.task.ledgerVersion !== task.ledgerVersion - 1) {
+    throw new Error('台账版本在提交期间变化，请重试提交');
+  }
   const report = buildReport(task, coverage, requirements, conflicts, TOOL_LIMITATIONS);
   saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, pending: files.pending, decided: files.decided, verification: [], report });
   return { report, rejected, pendingConfirmations: files.pending };
@@ -403,10 +408,10 @@ export function getTaskReport(cwd: string, taskId: string): RequirementsTaskRepo
   const stale = isVerificationStale(files);
   // 审查修复 3：失效时重建报告（失效结果不计入有效通过统计，门标须重新回验）
   if (stale) {
-    return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, true);
+    return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, true, rulesIdentityMissing());
   }
   if (files.report) return files.report;
-  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, false);
+  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, false, rulesIdentityMissing());
 }
 
 /** 供测试与诊断：任务当前 observable 状态。 */

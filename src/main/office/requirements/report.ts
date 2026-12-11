@@ -39,6 +39,7 @@ export function buildReport(
   verification: VerificationResult[] = [],
   bindingHash?: string,
   stale?: boolean,
+  rulesIdentityMissing?: boolean,
 ): RequirementsTaskReport {
   // 审查修复 5：已被替代要求保留历史证据但不作现行要求统计/阻止交付
   const active = requirements.filter(r => !r.supersededBy);
@@ -140,6 +141,10 @@ export function buildReport(
     if (cov.truncation) gaps.push(`来源缺口：${cov.sourceId} 截断 ${cov.truncation.limit}/${cov.truncation.actual} ${cov.truncation.unit}`);
     for (const rp of cov.reviewPages ?? []) gaps.push(`来源缺口：${cov.sourceId} 第 ${rp.page} 页 ${rp.reason}`);
     for (const fp of cov.failedPages ?? []) gaps.push(`来源缺口：${cov.sourceId} 第 ${fp.page} 页解析失败 ${fp.reason}`);
+  }
+  // 审查修复三轮 4：规则身份不可读显式进缺口（不得把 unknown 当稳定版本）
+  if (rulesIdentityMissing) {
+    gaps.push('规则身份不可读：回验绑定不完整，须修复规则读取后重新回验');
   }
   // 未解决冲突进交付门缺口
   for (const conflict of conflicts) {
