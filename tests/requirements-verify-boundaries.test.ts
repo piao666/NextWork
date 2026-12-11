@@ -13,7 +13,6 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { listPendingConfirmations, resolveConfirmation } from '../src/main/office/requirements/confirmations';
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { configureVerifyContext,verifyTask } from '../src/main/office/requirements/verify';
-import { loadTask } from '../src/main/office/requirements/workspace';
 import { VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
